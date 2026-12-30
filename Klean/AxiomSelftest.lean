@@ -1,0 +1,45 @@
+import Klean.AxiomGate
+/-!
+Negative selftest for `AxiomGate`: violating theorems must be rejected.
+-/
+namespace Klean
+namespace AxiomSelftest
+
+theorem ok_standard : 1 + 1 = 2 := rfl
+
+theorem bad_sorry : 1 = 1 := by sorry
+
+theorem bad_native : 1 + 1 = 2 := by native_decide
+
+axiom badAx : 2 = 2
+theorem bad_custom : 2 = 2 := badAx
+
+end AxiomSelftest
+end Klean
+
+open Lean in
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let cs := [
+    (``Klean.AxiomSelftest.ok_standard, true, "standard theorem"),
+    (``Klean.AxiomSelftest.bad_sorry, false, "sorryAx"),
+    (``Klean.AxiomSelftest.bad_native, false, "Lean.ofReduceBool"),
+    (``Klean.AxiomSelftest.bad_custom, false, "custom axiom")]
+  let mut ok := true
+  for (c, expectedPass, why) in cs do
+    let (pass, axs, bad) := Klean.checkConstant env c
+    IO.println s!"{c}: pass={pass} bad={bad} axs={axs}"
+    if pass != expectedPass then
+      IO.println s!"FAIL {c}: expected pass={expectedPass} ({why})"
+      ok := false
+  -- vacuity selftest
+  let triv : Expr := mkConst ``True
+  let fals : Expr := mkConst ``False
+  let real : Expr := mkConst ``Nat
+  if !(Klean.isTriviallyTrue triv) then IO.println "FAIL True post"; ok := false
+  if (Klean.isTriviallyTrue real) then IO.println "FAIL Nat post is not true"; ok := false
+  if !(Klean.isTriviallyFalse fals) then IO.println "FAIL False pre"; ok := false
+  if (Klean.specNonVacuous fals triv) then IO.println "FAIL vacuous spec"; ok := false
+  if !(Klean.specNonVacuous (mkConst ``Nat) (mkConst ``Nat)) then IO.println "FAIL ok spec"; ok := false
+  if !ok then panic! "AxiomSelftest failed"
+  IO.println "AxiomSelftest passed"

@@ -68,6 +68,10 @@ open Lean
     ``Klean.DynptrSet.rdonlySet_specOK,
     ``Klean.DynptrSet.rdonlySet_spec,
     ``Klean.DynptrSet.rdonlySet_safe,
+    ``Klean.DynptrSet.typeSet_specOK,
+    ``Klean.DynptrSet.typeSet_spec,
+    ``Klean.DynptrSet.typeSet_safe,
+    ``Klean.NonVacuity.setType_pre_reached,
     ``Klean.NonVacuity.set_pre_reached,
     ``Klean.NonVacuity.rdonly_pre_reached,
     ``Klean.NonVacuity.size_pre_reached]

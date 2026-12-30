@@ -489,3 +489,41 @@ theorem set_pre_reached (S : ExtSpec) :
   preReached_of_check (noExt_sound S) argSetRdonly_sound set_check
 
 end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.NameIdent
+
+/-- Argument check for `bpf_dynptr_set_type` reached from `main`:
+`ptr = &q_local` with `size = 3`, `type = 1`, writable `size` field. -/
+def argSetType (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: (Val.Vint n :: []) =>
+      decide (b < m.nextblock) && decide (n = (Wrd.repr 32 1 : Wrd 32)) &&
+        loadIs3 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8))) &&
+        (Mem.validAccess m .Mint32 b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8)))
+          .Writable)
+  | _ => false
+
+theorem argSetType_sound (m : Mem) (args : List Val) (h : argSetType m args = true) :
+    ∃ x : Int, Klean.DynptrSet.typeSetSpec.Pre m args x := by
+  unfold argSetType at h
+  split at h
+  · rename_i b ofs n
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨hb, hn⟩, hsize⟩, hva⟩
+    subst hn
+    exact ⟨1, b, ofs, rfl, hb, loadIs3_sound hsize, hva⟩
+  · simp_all
+
+theorem setType_check :
+    checkPreReachedId noExt Klean.Testing.DynptrSet.p
+      (NameIdent.ofString "bpf_dynptr_set_type") argSetType 200 200 = true := by
+  decide +kernel
+
+theorem setType_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.DynptrSet.p "bpf_dynptr_set_type"
+      Klean.DynptrSet.typeSetSpec.Pre :=
+  preReached_of_check (noExt_sound S) argSetType_sound setType_check
+
+end Klean.NonVacuity

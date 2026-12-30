@@ -270,6 +270,204 @@ theorem rdonlySet_body (S : ExtSpec) (hS : LocalStore.ExtHides S)
         (fun o _ _ => by
           exact hbnd) hload
 
+theorem find_type_sym : Genv.findSymbol (globalenvC p).genvGenv
+    (NameIdent.ofString "bpf_dynptr_set_type") = some 58 := by
+  unfold globalenvC CProgram.toProgram
+  simp only [p_defs, p_pub, Genv.findSymbol, Genv.globalenv]
+  decide +kernel
+
+theorem find_type_fd : Genv.findFunctPtr (globalenvC p).genvGenv 58 =
+    some (CFundef.Internal fn_bpf_dynptr_set_type) := by
+  unfold globalenvC CProgram.toProgram Genv.findFunctPtr Genv.findDef
+  simp only [p_defs, p_pub, Genv.globalenv]
+  simp [Genv.addGlobals, Genv.addGlobal, Genv.emptyGenv, defs,
+    PTree.get_set_same, PTree.get_set_ne]
+
+theorem hfd_type : ∀ b fd', Genv.findSymbol (globalenvC p).genvGenv
+    (NameIdent.ofString "bpf_dynptr_set_type") = some b →
+    Genv.findFunctPtr (globalenvC p).genvGenv b = some fd' →
+    fd' = CFundef.Internal fn_bpf_dynptr_set_type := by
+  intro b fd' hb hf
+  rw [find_type_sym] at hb
+  cases hb
+  rw [find_type_fd] at hf
+  cases hf
+  rfl
+
+/-- Spec: on `ptr->size = 3` and `type = 1`, `bpf_dynptr_set_type` stores
+`0x10000003` at `ptr->size` and returns void. -/
+def typeSetSpec : Spec.{0} where
+  X := Int
+  Pre := fun m args _ =>
+    ∃ b ofs, args = [Val.Vptr b ofs, Val.Vint (Wrd.repr 32 1)] ∧ b < m.nextblock ∧
+      Mem.load .Mint32 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8))) =
+        some (Val.Vint (Wrd.repr 32 3)) ∧
+      Mem.validAccess m .Mint32 b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8)))
+        .Writable = true
+  Post := fun _ _ _ t v m' => t = E0 ∧ v = Val.Vundef ∧
+    ∃ b ofs, Mem.load .Mint32 m' b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8))) =
+      some (Val.Vint (Wrd.repr 32 268435459))
+
+theorem typeSet_body (S : ExtSpec) (hS : LocalStore.ExtHides S)
+    (hge : LocalStore.GenvOk (globalenvC p)) :
+    ∀ m args x, typeSetSpec.Pre m args x → Flat (globalenvC p)
+      (CFundef.Internal fn_bpf_dynptr_set_type) m args → ∀ n,
+      Wp (c := { S := S, p := p, hS := hS,
+                 hge := hge, E := fun _ => True, E_mono := fun _ hn => hn })
+        (typeSetSpec.Post x args m) n E0
+        (.Callstate (CFundef.Internal fn_bpf_dynptr_set_type) args .Kstop m) := by
+  intro m args x hpre hflat n
+  rcases hpre with ⟨b, ofs, hargs, hbnd, hsize, hwritable⟩
+  subst hargs
+  apply wp_entry_loc (f := fn_bpf_dynptr_set_type)
+  · show entryCheck (globalenvC p).genvCenv fn_bpf_dynptr_set_type = true; decide
+  · show frameCheck (globalenvC p).genvCenv fn_bpf_dynptr_set_type = true; decide
+  · rfl
+  · exact hflat.1
+  · intro e m₂ hL
+    unfold fn_bpf_dynptr_set_type
+    csp_steps
+    have hj0 : 0 < (decls fn_bpf_dynptr_set_type).length := by decide
+    have ht0 : (decls fn_bpf_dynptr_set_type)[0].2 = T15 := by rfl
+    have hget := hL.get (show idx fn_bpf_dynptr_set_type 374617 <
+        (decls fn_bpf_dynptr_set_type).length from by decide)
+      (by rfl) (show (decls fn_bpf_dynptr_set_type)[idx fn_bpf_dynptr_set_type 374617].2 = T15 from by rfl)
+    have hidx : idx fn_bpf_dynptr_set_type 374617 = 0 := by rfl
+    have hlv : e.get 374617 = some (m.nextblock + 0, T15) := by simpa [hidx] using hget
+    have hvs : (entryVals fn_bpf_dynptr_set_type
+        [Val.Vptr b ofs, Val.Vint (Wrd.repr 32 1)])[0]? =
+        some (some (Val.Vptr b ofs)) := by rfl
+    have harg0 := arg_ptr_eval e m m₂ _ b ofs hj0 ht0 hlv hL hvs
+    -- second parameter `type`
+    have hget1 := hL.get (show idx fn_bpf_dynptr_set_type 20551837 <
+        (decls fn_bpf_dynptr_set_type).length from by decide)
+      (by rfl) (show (decls fn_bpf_dynptr_set_type)[idx fn_bpf_dynptr_set_type 20551837].2 = T2 from by rfl)
+    have hidx1 : idx fn_bpf_dynptr_set_type 20551837 = 1 := by rfl
+    have hlv1 : e.get 20551837 = some (m.nextblock + 1, T2) := by simpa [hidx1] using hget1
+    have hvst : (entryVals fn_bpf_dynptr_set_type
+        [Val.Vptr b ofs, Val.Vint (Wrd.repr 32 1)])[1]? =
+        some (some (Val.Vint (Wrd.repr 32 1))) := by rfl
+    have harg1 : Cstrategy.EvalSimpleRvalue (globalenvC p) e m₂
+        (.Evalof (.Evar 20551837 T2) T2) (Val.Vint (Wrd.repr 32 1)) :=
+      ev_frame (e := e) (f := fn_bpf_dynptr_set_type) (m := m₂) (nb := m.nextblock)
+        (vs := entryVals fn_bpf_dynptr_set_type [Val.Vptr b ofs, Val.Vint (Wrd.repr 32 1)])
+        hL.frame hlv1 (by decide) (show (decls fn_bpf_dynptr_set_type)[1].2 = T2 from by rfl)
+        (chunk := MemoryChunk.Mint32) (by rfl) (by rfl) hvst
+    have hu := frame_mem (f := fn_bpf_dynptr_set_type) e m m₂ _ hL
+    have hbval : Mem.validBlock m b = true := by simp [Mem.validBlock]; omega
+    have hs₂ : Mem.load .Mint32 m₂ b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8))) =
+        some (Val.Vint (Wrd.repr 32 3)) :=
+      Mem.load_unchangedOn hu hbval (fun o _ _ => by omega) hsize
+    have hva : Mem.validAccess m₂ .Mint32 b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8)))
+        .Writable = true := by
+      have h := hwritable
+      simp only [Mem.validAccess] at h ⊢
+      rw [Bool.and_eq_true] at h ⊢
+      refine ⟨?_, h.2⟩
+      rw [LibMem.rangePerm_iff]
+      intro o h1 h2
+      have hp := hu.perm b o .Cur .Writable (by exact hbnd) hbval
+      rw [← hp]
+      exact (LibMem.rangePerm_iff m b .Cur .Writable _ _).1 h.1 o h1 h2
+    have hptrE : Cstrategy.EvalSimpleRvalue (globalenvC p) e m₂
+        (.Evalof (.Efield (.Evalof (.Ederef (.Evalof (.Evar 374617 T15) T15) T14) T14)
+          20591772 T2) T2) (Val.Vint (Wrd.repr 32 3)) := by
+      have hd0 : Cstrategy.EvalSimpleRvalue (globalenvC p) e m₂
+          (.Evalof (.Ederef (.Evalof (.Evar 374617 T15) T15) T14) T14) (Val.Vptr b ofs) := by
+        apply ev_copy
+        · apply lv_deref; exact harg0
+        · rfl
+        · rfl
+        · rfl
+      have hl0 : Cstrategy.EvalSimpleLvalue (globalenvC p) e m₂
+          (.Efield (.Evalof (.Ederef (.Evalof (.Evar 374617 T15) T15) T14) T14)
+            20591772 T2) b (Ptrofs.add ofs (Ptrofs.repr 8)) .Full := by
+        apply lv_field
+        · exact hd0
+        · rfl
+        · exact co_ok
+        · exact field_size_off
+      exact ev_load hl0 rfl rfl rfl (by simpa [Mem.loadv] using hs₂)
+    have hsh : Cstrategy.EvalSimpleRvalue (globalenvC p) e m₂
+        (Expr.Ebinop BinaryOperation.Oshl (Expr.Evalof (Expr.Evar 20551837 T2) T2)
+          (Expr.Eval (Val.Vint (Wrd.repr 32 28)) T7) T2) (Val.Vint (Wrd.repr 32 268435456)) :=
+      ev_binop (v1 := Val.Vint (Wrd.repr 32 1)) (v2 := Val.Vint (Wrd.repr 32 28))
+        (v := Val.Vint (Wrd.repr 32 268435456))
+        harg1 (ev_val _ _) (by rfl)
+    have hor : Cstrategy.EvalSimpleRvalue (globalenvC p) e m₂
+        (Expr.Ebinop BinaryOperation.Oor
+          (Expr.Evalof (Expr.Efield (Expr.Evalof (Expr.Ederef (Expr.Evalof (Expr.Evar 374617 T15) T15) T14) T14)
+            20591772 T2) T2)
+          (Expr.Ebinop BinaryOperation.Oshl (Expr.Evalof (Expr.Evar 20551837 T2) T2)
+            (Expr.Eval (Val.Vint (Wrd.repr 32 28)) T7) T2) T2)
+        (Val.Vint (Wrd.repr 32 268435459)) :=
+      ev_binop (v1 := Val.Vint (Wrd.repr 32 3)) (v2 := Val.Vint (Wrd.repr 32 268435456))
+        (v := Val.Vint (Wrd.repr 32 268435459))
+        hptrE hsh (by rfl)
+    have hd0 : Cstrategy.EvalSimpleRvalue (globalenvC p) e m₂
+        (.Evalof (.Ederef (.Evalof (.Evar 374617 T15) T15) T14) T14) (Val.Vptr b ofs) := by
+      apply ev_copy
+      · apply lv_deref; exact harg0
+      · rfl
+      · rfl
+      · rfl
+    have hl0 : Cstrategy.EvalSimpleLvalue (globalenvC p) e m₂
+        (.Efield (.Evalof (.Ederef (.Evalof (.Evar 374617 T15) T15) T14) T14)
+          20591772 T2) b (Ptrofs.add ofs (Ptrofs.repr 8)) .Full := by
+      apply lv_field
+      · exact hd0
+      · rfl
+      · exact co_ok
+      · exact field_size_off
+    have hex := LibMem.store_exists_of_validAccess hva (Val.Vint (Wrd.repr 32 268435459))
+    obtain ⟨m', hst⟩ := hex
+    refine wp_assign_at (a := Expr.Eassign
+        (Expr.Efield (Expr.Evalof (Expr.Ederef (Expr.Evalof (Expr.Evar 374617 T15) T15) T14) T14)
+          20591772 T2)
+        (Expr.Ebinop BinaryOperation.Oor
+          (Expr.Evalof (Expr.Efield (Expr.Evalof (Expr.Ederef (Expr.Evalof (Expr.Evar 374617 T15) T15) T14) T14)
+            20591772 T2) T2)
+          (Expr.Ebinop BinaryOperation.Oshl (Expr.Evalof (Expr.Evar 20551837 T2) T2)
+            (Expr.Eval (Val.Vint (Wrd.repr 32 28)) T7) T2) T2) T2)
+      (C := fun x => x) (l := Expr.Efield (Expr.Evalof (Expr.Ederef (Expr.Evalof (Expr.Evar 374617 T15) T15) T14) T14)
+          20591772 T2) (ty := T2) (b := b) (ofs := Ptrofs.add ofs (Ptrofs.repr 8))
+      (bf := Bitfield.Full) (v := Val.Vint (Wrd.repr 32 268435459))
+      (v1 := Val.Vint (Wrd.repr 32 268435459)) (m' := m')
+      (v' := Val.Vint (Wrd.repr 32 268435459))
+      (r := Expr.Ebinop BinaryOperation.Oor
+          (Expr.Evalof (Expr.Efield (Expr.Evalof (Expr.Ederef (Expr.Evalof (Expr.Evar 374617 T15) T15) T14) T14)
+            20591772 T2) T2)
+          (Expr.Ebinop BinaryOperation.Oshl (Expr.Evalof (Expr.Evar 20551837 T2) T2)
+            (Expr.Eval (Val.Vint (Wrd.repr 32 28)) T7) T2) T2)
+      ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
+    · rfl
+    · exact hl0
+    · exact hor
+    · rfl
+    · exact AssignLoc.assign_loc_value (Val.Vint (Wrd.repr 32 268435459)) MemoryChunk.Mint32 m' (by rfl) (by rfl) hst
+    · rfl
+    · rfl
+    · have hpos : 1 ≤ b := by
+        have h := hwritable
+        simp only [Mem.validAccess, Bool.and_eq_true] at h
+        have hsize' : 0 < MemoryChunk.Mint32.size := by decide
+        exact hflat.1.block_pos_of_perm (Mem.rangePerm_first (by omega) h.1)
+      have hlt : b < m.nextblock := of_decide_eq_true (by simpa [Mem.validBlock] using hbval)
+      have hloc := loc_store_caller hL hst hpos hlt
+      csp_steps
+      apply wp_skip_ret_loc hloc
+      intro mf h1 h2
+      have hload : Mem.load .Mint32 m' b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8))) =
+          some (Val.Vint (Wrd.repr 32 268435459)) := by
+        have h := Mem.load_store_same (chunk := .Mint32) (m := m₂) (m' := m')
+          (b := b) (ofs := Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8)))
+          (v := Val.Vint (Wrd.repr 32 268435459)) hpos hst
+        simpa [Val.loadResult] using h
+      have hb' : Mem.validBlock m' b = true := by
+        rw [Mem.validBlock_store hst]; exact Mem.validBlock_unchangedOn hu hbval
+      refine ⟨rfl, rfl, b, ofs, ?_⟩
+      exact Mem.load_unchangedOn h2 hb' (fun o _ _ => hbnd) hload
+
 theorem rdonlySet_specOK (S : ExtSpec) (hS : LocalStore.ExtHides S) :
     Transport.SpecOK S p (CFundef.Internal fn_bpf_dynptr_set_rdonly)
       (rdonlySetSpec.full (globalenvC p) (CFundef.Internal fn_bpf_dynptr_set_rdonly)) :=
@@ -287,5 +485,22 @@ theorem rdonlySet_spec (S : ExtSpec) (hS : LocalStore.ExtHides S) :
 theorem rdonlySet_safe (S : ExtSpec) (hS : LocalStore.ExtHides S) :
     CSem_fun_safe S p "bpf_dynptr_set_rdonly" rdonlySetSpec.Pre :=
   AnyClient.fun_safe_of_specOK wf check_p hS hfd_rdonly (rdonlySet_specOK S hS)
+
+
+theorem typeSet_specOK (S : ExtSpec) (hS : LocalStore.ExtHides S) :
+    Transport.SpecOK S p (CFundef.Internal fn_bpf_dynptr_set_type)
+      (typeSetSpec.full (globalenvC p) (CFundef.Internal fn_bpf_dynptr_set_type)) :=
+  specOK_of_wp (c := { S := S, p := p, hS := hS,
+                       hge := LocalStore.genvOk_of_check check_p,
+                       E := fun _ => True, E_mono := fun _ hn => hn })
+    (fun _ => trivial) (typeSet_body S hS (LocalStore.genvOk_of_check check_p))
+
+theorem typeSet_spec (S : ExtSpec) (hS : LocalStore.ExtHides S) :
+    CSem_fun_spec_holds S p "bpf_dynptr_set_type" typeSetSpec.Pre typeSetSpec.Post :=
+  AnyClient.fun_spec_holds_of_specOK wf check_p hS hfd_type (typeSet_specOK S hS)
+
+theorem typeSet_safe (S : ExtSpec) (hS : LocalStore.ExtHides S) :
+    CSem_fun_safe S p "bpf_dynptr_set_type" typeSetSpec.Pre :=
+  AnyClient.fun_safe_of_specOK wf check_p hS hfd_type (typeSet_specOK S hS)
 
 end Klean.DynptrSet

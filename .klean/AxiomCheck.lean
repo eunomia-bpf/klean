@@ -11,6 +11,7 @@ import Klean.Proofs.NonVacuity
 import Klean.Proofs.PreCovers
 import Klean.Proofs.DynptrRdonly
 import Klean.Proofs.DynptrSizeof
+import Klean.Proofs.DynptrSet
 open Lean
 
 #eval show CoreM Unit from do
@@ -64,6 +65,10 @@ open Lean
     ``Klean.DynptrSizeof.size_specOK,
     ``Klean.DynptrSizeof.size_spec,
     ``Klean.DynptrSizeof.size_safe,
+    ``Klean.DynptrSet.rdonlySet_specOK,
+    ``Klean.DynptrSet.rdonlySet_spec,
+    ``Klean.DynptrSet.rdonlySet_safe,
+    ``Klean.NonVacuity.set_pre_reached,
     ``Klean.NonVacuity.rdonly_pre_reached,
     ``Klean.NonVacuity.size_pre_reached]
   let bad := Klean.badAxiomsOf env cs

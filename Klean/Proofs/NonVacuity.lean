@@ -8,6 +8,8 @@ import Klean.Proofs.KernelHelpers
 import Klean.Proofs.DynptrSize
 import Klean.Proofs.DynptrRdonly
 import Klean.Proofs.DynptrSizeof
+import Klean.Proofs.DynptrSet
+import Klean.Testing.DynptrSetProg
 import Klean.Testing.DynptrSizeofProg
 import Klean.Testing.DynptrRdonlyProg
 import Klean.Testing.RingbufRoundProg
@@ -433,5 +435,57 @@ theorem size_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.DynptrSizeof.p "__bpf_dynptr_size"
       Klean.DynptrSizeof.sizeSpec.Pre :=
   preReached_of_check (noExt_sound S) argSize_sound size_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.NameIdent
+
+/-- Load check: the 32-bit load equals `Val.Vint 3`. -/
+def loadIs3 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint (Wrd.repr 32 3))
+  | none => false
+
+theorem loadIs3_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIs3 m b o = true) : Mem.load .Mint32 m b o = some (Val.Vint (Wrd.repr 32 3)) := by
+  unfold loadIs3 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint (Wrd.repr 32 3) := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+/-- Argument/permission check for `bpf_dynptr_set_rdonly` reached from `main`:
+`ptr = &p_local` with `size = 3` and a writable `size` field. -/
+def argSetRdonly (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: [] =>
+      decide (b < m.nextblock) &&
+        loadIs3 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8))) &&
+        (Mem.validAccess m .Mint32 b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8)))
+          .Writable)
+  | _ => false
+
+theorem argSetRdonly_sound (m : Mem) (args : List Val) (h : argSetRdonly m args = true) :
+    ∃ x : Int, Klean.DynptrSet.rdonlySetSpec.Pre m args x := by
+  unfold argSetRdonly at h
+  split at h
+  · rename_i b ofs
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨hb, hsize⟩, hva⟩
+    exact ⟨1, b, ofs, rfl, hb, loadIs3_sound hsize, hva⟩
+  · simp_all
+
+theorem set_check :
+    checkPreReachedId noExt Klean.Testing.DynptrSet.p
+      (NameIdent.ofString "bpf_dynptr_set_rdonly") argSetRdonly 200 200 = true := by
+  decide +kernel
+
+theorem set_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.DynptrSet.p "bpf_dynptr_set_rdonly"
+      Klean.DynptrSet.rdonlySetSpec.Pre :=
+  preReached_of_check (noExt_sound S) argSetRdonly_sound set_check
 
 end Klean.NonVacuity

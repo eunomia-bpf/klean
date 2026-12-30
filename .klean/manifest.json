@@ -1,6 +1,6 @@
 {
   "specsHash": "1663965816278611557",
-  "proofHash": "14131126308080425011",
+  "proofHash": "5725103299275878571",
   "modules": [
     "Klean.Proofs.BoundsStatements",
     "Klean.Proofs.Posix",
@@ -14,7 +14,8 @@
     "bash c/falsify.sh c/kernel/ringbuf_round.c c/kernel/harness_round.c .klean/work/round",
     "bash c/falsify.sh c/kernel/dynptr_size.c c/kernel/harness_dynptr.c .klean/work/dynptr",
     "bash c/falsify.sh c/kernel/dynptr_rdonly.c c/kernel/harness_rdonly.c .klean/work/rdonly",
-    "bash c/falsify.sh c/kernel/dynptr_sizeof.c c/kernel/harness_sizeof.c .klean/work/sizeof"
+    "bash c/falsify.sh c/kernel/dynptr_sizeof.c c/kernel/harness_sizeof.c .klean/work/sizeof",
+    "bash c/falsify.sh c/kernel/dynptr_set.c c/kernel/harness_set.c .klean/work/set"
   ],
   "deps": [
     {
@@ -23,7 +24,7 @@
     },
     {
       "path": ".klean/Proofs.lean",
-      "hash": "14131126308080425011"
+      "hash": "5725103299275878571"
     },
     {
       "path": "Klean/Proofs/Bounds.lean",
@@ -135,7 +136,7 @@
     },
     {
       "path": "Klean/Proofs/NonVacuity.lean",
-      "hash": "7045852806954826368"
+      "hash": "10928608179964504433"
     },
     {
       "path": "Klean/Proofs/PreCovers.lean",
@@ -148,6 +149,10 @@
     {
       "path": "Klean/Proofs/DynptrSizeof.lean",
       "hash": "2556680994713061019"
+    },
+    {
+      "path": "Klean/Proofs/DynptrSet.lean",
+      "hash": "2294219796346117374"
     }
   ],
   "checks": [
@@ -166,6 +171,7 @@
     "lake build Klean.Proofs.NonVacuity",
     "lake build Klean.Proofs.PreCovers",
     "lake build Klean.Proofs.DynptrRdonly",
-    "lake build Klean.Proofs.DynptrSizeof"
+    "lake build Klean.Proofs.DynptrSizeof",
+    "lake build Klean.Proofs.DynptrSet"
   ]
 }

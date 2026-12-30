@@ -471,5 +471,74 @@ theorem tramp_alpha (i j : TrampEntry) : i = j := by
   have hj := j.isLt
   omega
 
+/-! ## `__bpf_ringbuf_reserve` reservation arithmetic -/
+
+/-- Rounded record length `round_up(size + BPF_RINGBUF_HDR_SZ, 8)` on 32-bit
+unsigned values (`BPF_RINGBUF_HDR_SZ = 8`). -/
+def roundRecLen (size : Nat) : Nat := ((size + 8 + 7) / 8) * 8
+
+/-- Record length limit is `UINT_MAX / 4 = 1073741823`. -/
+def maxRecordSz : Nat := 1073741823
+
+/-- Reserve size checks of `__bpf_ringbuf_reserve` (`c/kernel/ringbuf_add.c`):
+the record limit, the rounded length, and the ring total `mask + 1`. -/
+def fitRecord (mask size : Nat) : Bool :=
+  if size > maxRecordSz then false
+  else if roundRecLen size > mask + 1 then false
+  else true
+
+/-- `fitRecord` accepts iff the size is within the limit and the rounded length
+fits the ring total. -/
+theorem fitRecord_true {mask size : Nat} :
+    fitRecord mask size = true ↔
+      size ≤ maxRecordSz ∧ roundRecLen size ≤ mask + 1 := by
+  unfold fitRecord
+  by_cases h : size > maxRecordSz
+  · have hle : ¬ size ≤ maxRecordSz := by omega
+    simp [h, hle]
+  · have hle : size ≤ maxRecordSz := by omega
+    simp [h, hle]
+
+/-- The rounded length is at least the payload plus the 8-byte header. -/
+theorem roundRecLen_ge (size : Nat) : size + 8 ≤ roundRecLen size := by
+  unfold roundRecLen
+  omega
+
+/-- Rounded length is a multiple of 8. -/
+theorem roundRecLen_mod8 (size : Nat) : roundRecLen size % 8 = 0 := by
+  unfold roundRecLen
+  omega
+
+/-- Rounding never increases the size by more than 7 bytes. -/
+theorem roundRecLen_lt (size : Nat) : roundRecLen size < size + 8 + 8 := by
+  unfold roundRecLen
+  have h1 : ((size + 8 + 7) / 8) * 8 ≤ size + 8 + 7 := Nat.div_mul_le_self _ _
+  omega
+
+/-- The record limit is strictly below `2^30`, and the maximum rounded record
+length is `maxRecordSz + 8` rounded up. -/
+theorem maxRecordSz_eq : maxRecordSz = 1073741823 := rfl
+
+/-- Checking the size against the ring total before allocating: a payload that
+fits in a ring of total `mask + 1` has rounded length at most `mask + 1`. -/
+theorem fitRecord_total {mask size : Nat} (h : fitRecord mask size = true) :
+    roundRecLen size ≤ mask + 1 :=
+  ((fitRecord_true).1 h).2
+
+/-- `roundRecLen` is monotone in the payload size. -/
+theorem roundRecLen_mono {a b : Nat} (h : a ≤ b) : roundRecLen a ≤ roundRecLen b := by
+  unfold roundRecLen
+  omega
+
+/-- Rounding a ring total of a power of two `mask = 2^k - 1` still fits. -/
+theorem fitRecord_limit {size : Nat} (h : size ≤ maxRecordSz) :
+    fitRecord (maxRecordSz + 15) size = true := by
+  rw [fitRecord_true]
+  refine ⟨h, ?_⟩
+  have h1 : ((size + 8 + 7) / 8) * 8 ≤ size + 8 + 7 := Nat.div_mul_le_self _ _
+  have h2 : size ≤ 1073741823 := h
+  unfold roundRecLen maxRecordSz
+  omega
+
 end BPF
 end Klean

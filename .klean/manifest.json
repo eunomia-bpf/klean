@@ -1,6 +1,6 @@
 {
   "specsHash": "1663965816278611557",
-  "proofHash": "13997136450950667578",
+  "proofHash": "7340650156806685664",
   "modules": [
     "Klean.Proofs.BoundsStatements",
     "Klean.Proofs.Posix",
@@ -26,7 +26,11 @@
     "bash c/falsify.sh c/kernel/ringbuf_commit_len.c c/kernel/harness_commit.c .klean/work/commit",
     "bash c/falsify.sh c/kernel/ringbuf_wakeup.c c/kernel/harness_wakeup.c .klean/work/wakeup",
     "bash c/falsify.sh c/kernel/ringbuf_hdr_write.c c/kernel/harness_hdrw.c .klean/work/hdrw",
-    "bash c/falsify.sh c/kernel/ringbuf_reserve_pend.c c/kernel/harness_pend.c .klean/work/pend"
+    "bash c/falsify.sh c/kernel/ringbuf_reserve_pend.c c/kernel/harness_pend.c .klean/work/pend",
+    "bash c/falsify.sh c/cve/wq_lifecycle.c c/cve/harness_wq.c .klean/work/wq",
+    "! bash c/falsify.sh c/cve/wq_bug.c c/cve/harness_wq.c .klean/work/wqbug",
+    "bash c/falsify.sh c/cve/tramp_lifecycle.c c/cve/harness_tramp.c .klean/work/tr",
+    "! bash c/falsify.sh c/cve/tramp_bug.c c/cve/harness_tramp_bug.c .klean/work/trbug"
   ],
   "deps": [
     {
@@ -35,7 +39,7 @@
     },
     {
       "path": ".klean/Proofs.lean",
-      "hash": "13997136450950667578"
+      "hash": "7340650156806685664"
     },
     {
       "path": "Klean/Proofs/Bounds.lean",
@@ -51,7 +55,7 @@
     },
     {
       "path": "Klean/Lifecycle.lean",
-      "hash": "15757582449200420814"
+      "hash": "10655942613815281536"
     },
     {
       "path": "Klean/AxiomGate.lean",
@@ -364,6 +368,38 @@
     {
       "path": "c/kernel/harness_pend.c",
       "hash": "18186700704639661792"
+    },
+    {
+      "path": "Klean/Proofs/Showcase.lean",
+      "hash": "10047960955986809186"
+    },
+    {
+      "path": "c/cve/wq_lifecycle.c",
+      "hash": "14748009009614345262"
+    },
+    {
+      "path": "c/cve/wq_bug.c",
+      "hash": "6898417365948680217"
+    },
+    {
+      "path": "c/cve/harness_wq.c",
+      "hash": "15012412048093759751"
+    },
+    {
+      "path": "c/cve/tramp_lifecycle.c",
+      "hash": "10113041430597514783"
+    },
+    {
+      "path": "c/cve/tramp_bug.c",
+      "hash": "12441724375650580778"
+    },
+    {
+      "path": "c/cve/harness_tramp.c",
+      "hash": "12744889151481045737"
+    },
+    {
+      "path": "c/cve/harness_tramp_bug.c",
+      "hash": "4032827726919962170"
     }
   ],
   "checks": [

@@ -1,22 +1,51 @@
-{"specsHash": "1663965816278611557",
- "proofHash": "1411774874122007086",
- "modules":
- ["Klean.Proofs.BoundsStatements", "Klean.Proofs.Posix", "Klean.Lifecycle"],
- "harnesses":
- ["bash c/falsify.sh c/bounds.c c/harness_bounds.c .klean/work/bounds",
-  "bash c/falsify.sh c/ring.c c/harness_ring.c .klean/work/ring"],
- "deps":
- [{"path": ".klean/Specs.lean", "hash": "1663965816278611557"},
-  {"path": ".klean/Proofs.lean", "hash": "1411774874122007086"},
-  {"path": "Klean/Proofs/Bounds.lean", "hash": "16310680124693612471"},
-  {"path": "Klean/Proofs/BoundsStatements.lean",
-   "hash": "12264853603329368045"},
-  {"path": "Klean/Proofs/Posix.lean", "hash": "15242399289837147152"},
-  {"path": "Klean/Lifecycle.lean", "hash": "15757582449200420814"},
-  {"path": "Klean/AxiomGate.lean", "hash": "5467974157673119652"}],
- "checks":
- ["lake build Klean.Proofs.BoundsStatements",
-  "lake build Klean.Proofs.Posix",
-  "lake build Klean.Lifecycle",
-  "lake env lean .klean/AxiomCheck.lean",
-  "lake build Klean.AxiomSelftest"]}
+{
+  "specsHash": "1663965816278611557",
+  "proofHash": "1411774874122007086",
+  "modules": [
+    "Klean.Proofs.BoundsStatements",
+    "Klean.Proofs.Posix",
+    "Klean.Lifecycle"
+  ],
+  "harnesses": [
+    "bash c/falsify.sh c/bounds.c c/harness_bounds.c .klean/work/bounds",
+    "bash c/falsify.sh c/ring.c c/harness_ring.c .klean/work/ring",
+    "bash c/falsify.sh c/posix.c c/harness_posix.c .klean/work/posix"
+  ],
+  "deps": [
+    {
+      "path": ".klean/Specs.lean",
+      "hash": "1663965816278611557"
+    },
+    {
+      "path": ".klean/Proofs.lean",
+      "hash": "1411774874122007086"
+    },
+    {
+      "path": "Klean/Proofs/Bounds.lean",
+      "hash": "16310680124693612471"
+    },
+    {
+      "path": "Klean/Proofs/BoundsStatements.lean",
+      "hash": "12264853603329368045"
+    },
+    {
+      "path": "Klean/Proofs/Posix.lean",
+      "hash": "15242399289837147152"
+    },
+    {
+      "path": "Klean/Lifecycle.lean",
+      "hash": "15757582449200420814"
+    },
+    {
+      "path": "Klean/AxiomGate.lean",
+      "hash": "5467974157673119652"
+    }
+  ],
+  "checks": [
+    "lake build Klean.Proofs.BoundsStatements",
+    "lake build Klean.Proofs.Posix",
+    "lake build Klean.Lifecycle",
+    "lake env lean .klean/AxiomCheck.lean",
+    "lake build Klean.AxiomSelftest"
+  ]
+}

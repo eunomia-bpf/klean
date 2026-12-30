@@ -540,5 +540,95 @@ theorem fitRecord_limit {size : Nat} (h : size ≤ maxRecordSz) :
   unfold roundRecLen maxRecordSz
   omega
 
+/-! ## `bpf_ringbuf_commit` header finalization and wakeup -/
+
+/-- Decoded ringbuf record header: payload length, `BUSY` and `DISCARD` flags. -/
+structure RecHdr where
+  len : Nat
+  busy : Bool
+  discard : Bool
+  deriving DecidableEq, Repr
+
+/-- `bpf_ringbuf_commit(sample, flags, discard)`: clears `BUSY` (the kernel's
+`len ^ BPF_RINGBUF_BUSY_BIT`) and sets `DISCARD` when discarding. -/
+def commitHdr (h : RecHdr) (discard : Bool) : RecHdr :=
+  { len := h.len, busy := false, discard := h.discard || discard }
+
+/-- A committed record is never busy, so a concurrent producer sees the final
+size and the consumer may read it. -/
+theorem commitHdr_not_busy (h : RecHdr) (d : Bool) : (commitHdr h d).busy = false := rfl
+
+/-- Committing preserves the record length prefix. -/
+theorem commitHdr_len (h : RecHdr) (d : Bool) : (commitHdr h d).len = h.len := rfl
+
+/-- Discarding sets the `DISCARD` flag, and a previously discarded record stays
+discarded after another commit. -/
+theorem commitHdr_discard (h : RecHdr) : (commitHdr h true).discard = true := by
+  simp [commitHdr]
+
+/-- A non-discarding commit keeps an existing discard flag. -/
+theorem commitHdr_keep_discard (h : RecHdr) :
+    (commitHdr h false).discard = h.discard := by
+  simp [commitHdr]
+
+/-- `BPF_RB_NO_WAKEUP = 1 << 0`, `BPF_RB_FORCE_WAKEUP = 1 << 1`. -/
+def rbNoWakeup : Nat := 1
+def rbForceWakeup : Nat := 2
+
+/-- Wakeup decision of `bpf_ringbuf_commit`: force-wakeup queues `work`; otherwise
+`work` is queued only when the consumer is exactly at the record position and
+`NO_WAKEUP` is not set. -/
+def commitWakeup (flags recPos consPos : Nat) : Bool :=
+  if flags &&& rbForceWakeup ≠ 0 then true
+  else consPos == recPos && (flags &&& rbNoWakeup == 0)
+
+/-- A forced wakeup always queues the work item. -/
+theorem commitWakeup_force {flags recPos consPos : Nat} (h : flags &&& rbForceWakeup ≠ 0) :
+    commitWakeup flags recPos consPos = true := by
+  unfold commitWakeup; simp [h]
+
+/-- Without force-wakeup the work item is queued only if the consumer caught up
+at the record and `NO_WAKEUP` is clear. -/
+theorem commitWakeup_cases {flags recPos consPos : Nat}
+    (h : commitWakeup flags recPos consPos = true) :
+    flags &&& rbForceWakeup ≠ 0 ∨ (consPos = recPos ∧ flags &&& rbNoWakeup = 0) := by
+  unfold commitWakeup at h
+  split at h
+  · exact Or.inl ‹_›
+  · rename_i hnf
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    exact Or.inr ⟨h.1, h.2⟩
+
+/-- `NO_WAKEUP` suppresses the caught-up wakeup when `FORCE_WAKEUP` is absent. -/
+theorem commitWakeup_no_wakeup {flags recPos consPos : Nat}
+    (hf : flags &&& rbForceWakeup = 0) (hn : flags &&& rbNoWakeup ≠ 0) :
+    commitWakeup flags recPos consPos = false := by
+  unfold commitWakeup
+  simp [hf, hn]
+
+/-! ## `__bpf_user_ringbuf_sample` consumer checks -/
+
+/-- Sample record read from the user ring: header length `hdrLen`, producer and
+consumer positions. The kernel returns `-EINVAL` if positions are not
+8-byte-aligned or the consumer passed the producer, and `-E2BIG` if the
+rounded record does not fit the data area or the dynptr size limit. -/
+def userSampleOk (prod cons hdrLen mask : Nat) : Bool :=
+  decide (prod % 8 = 0 ∧ cons < prod ∧
+    let sampleLen := hdrLen % (2 ^ 32)
+    let totalLen := roundRecLen sampleLen
+    totalLen ≤ prod - cons ∧ totalLen ≤ mask + 1 ∧ sampleLen ≤ 16777215)
+
+/-- An accepted user-ring sample fits the advertised span, the ring data area,
+and the `bpf_dynptr` size limit. -/
+theorem userSampleOk_bounds {prod cons hdrLen mask : Nat}
+    (h : userSampleOk prod cons hdrLen mask = true) :
+    hdrLen % (2 ^ 32) ≤ 16777215 ∧
+      roundRecLen (hdrLen % (2 ^ 32)) ≤ prod - cons ∧
+      roundRecLen (hdrLen % (2 ^ 32)) ≤ mask + 1 := by
+  unfold userSampleOk at h
+  simp only [decide_eq_true_eq] at h
+  rcases h with ⟨_, _, hfit, hring, hdyn⟩
+  exact ⟨hdyn, hfit, hring⟩
+
 end BPF
 end Klean

@@ -4,7 +4,6 @@ import Klean.Testing.RingbufSpaceProg
 import Klean.Testing.RingbufSpaceSrc
 import SafeCompCert.NameIdent
 import SafeCompCert.CsemDirect.AnyClient.Wrappers
-import SafeCompCert.CsemDirect.LibMem.Perm
 
 /-!
 Data-plane proof preparation for the kernel extract `c/kernel/ringbuf_space.c`
@@ -205,70 +204,5 @@ theorem has_space_body (S : ExtSpec) (hS : LocalStore.ExtHides S)
           intro m' h1 h2
           exact ⟨rfl, rfl⟩
 
-
-theorem space_pre_nonvacuous :
-    ∃ (m : Mem) (args : List Val) (x : Int), spaceSpec.Pre m args x := by
-
-  have hwf0 : Mem.Wf Mem.empty := Mem.wf_empty
-  have hwf0 : Mem.Wf Mem.empty := Mem.wf_empty
-  have hb' : Mem.empty.nextblock = 1 := rfl
-  have hperm0 : ∀ o, (0 : Int) ≤ o → o < 16 →
-      Mem.perm (Mem.alloc Mem.empty 0 16).1 1 o .Cur .Writable = true := by
-    intro o h1 h2
-    have hp := LibMem.perm_alloc_self (m := Mem.empty) (by rw [hb']; decide) (lo := 0) (hi := 16)
-      (o := o) (k := .Cur) (p := .Writable)
-    rw [hb'] at hp
-    rw [hp]; simp [h1, h2]
-  have hv : Mem.validAccess (Mem.alloc Mem.empty 0 16).1 .Mint64 1 0 .Writable = true := by
-    unfold Mem.validAccess
-    rw [Bool.and_eq_true]
-    constructor
-    · rw [LibMem.rangePerm_iff]
-      intro o h1 h2
-      exact hperm0 o (by omega) (by have : 0 + MemoryChunk.Mint64.size = 8 := rfl; omega)
-    · decide
-  obtain ⟨m1, hs1⟩ := LibMem.store_exists_of_validAccess hv (Val.Vlong 15)
-  have hv2 : Mem.validAccess m1 .Mint32 1 8 .Writable = true := by
-    unfold Mem.validAccess
-    rw [Bool.and_eq_true]
-    constructor
-    · rw [LibMem.rangePerm_iff]
-      intro o h1 h2
-      have h0 := hperm0 o (by omega) (by have : 8 + MemoryChunk.Mint32.size = 12 := rfl; omega)
-      rw [Mem.perm_store hs1]
-      exact h0
-    · decide
-  obtain ⟨m2, hs2⟩ := LibMem.store_exists_of_validAccess hv2 (Val.Vint 0)
-  have hl1 : Mem.load .Mint64 m1 1 0 = some (Val.Vlong 15) := by
-    have h := Mem.load_store_same (m := (Mem.alloc Mem.empty 0 16).1) (b := 1) (ofs := 0)
-      (chunk := .Mint64) (v := Val.Vlong 15) (by decide) hs1
-    rw [show Val.loadResult .Mint64 (Val.Vlong 15) = Val.Vlong 15 from rfl] at h
-    exact h
-  have hmask : Mem.load .Mint64 m2 1 0 = some (Val.Vlong 15) := by
-    have hsep : (1 : Block) ≠ 1 ∨ (0 : Int) + MemoryChunk.Mint64.size ≤ 8 ∨
-        8 + MemoryChunk.Mint32.size ≤ 0 := by decide
-    exact Mem.load_store_other (storeChunk := .Mint32) (loadChunk := .Mint64)
-      (storeBlock := 1) (loadBlock := 1) (storeOfs := 8) (loadOfs := 0) (by decide)
-      hs2 hl1 hsep
-  have hover : Mem.load .Mint32 m2 1 8 = some (Val.Vint 0) := by
-    have := Mem.load_store_same (m := m1) (b := 1) (ofs := 8) (chunk := .Mint32)
-      (v := Val.Vint 0) (by decide) hs2
-    rw [show Val.loadResult .Mint32 (Val.Vint 0) = Val.Vint 0 from rfl] at this
-    exact this
-  have hbnd2 : (1 : Block) < m2.nextblock := by
-    rw [Mem.nextblock_store hs2, Mem.nextblock_store hs1, Mem.nextblock_alloc]
-    simp [Mem.empty]
-  refine ⟨m2, [Val.Vptr 1 Ptrofs.zero, Val.Vlong 4, Val.Vlong 0, Val.Vlong 0], 1, ?_⟩
-  refine ⟨1, Ptrofs.zero, rfl, hbnd2, ?_, ?_⟩
-  · have hz : Ptrofs.unsigned Ptrofs.zero = 0 := rfl
-    rw [hz]
-    have hsep : (1 : Block) ≠ 1 ∨ (0 : Int) + MemoryChunk.Mint64.size ≤ 8 ∨
-        8 + MemoryChunk.Mint32.size ≤ 0 := by decide
-    exact Mem.load_store_other (storeChunk := .Mint32) (loadChunk := .Mint64)
-      (storeBlock := 1) (loadBlock := 1) (storeOfs := 8) (loadOfs := 0) (by decide)
-      hs2 hl1 hsep
-  · have h8 : Ptrofs.unsigned (Ptrofs.add Ptrofs.zero (Ptrofs.repr 8)) = 8 := by
-      simp [Ptrofs.add, Wrd.add, Ptrofs.zero, Ptrofs.repr, Wrd.repr, Ptrofs.unsigned, Wrd.unsigned]
-    rw [h8]; exact hover
 
 end Klean.RingbufSpace

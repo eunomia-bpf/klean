@@ -30,7 +30,8 @@
     "bash c/falsify.sh c/cve/wq_lifecycle.c c/cve/harness_wq.c .klean/work/wq",
     "! bash c/falsify.sh c/cve/wq_bug.c c/cve/harness_wq.c .klean/work/wqbug",
     "bash c/falsify.sh c/cve/tramp_lifecycle.c c/cve/harness_tramp.c .klean/work/tr",
-    "! bash c/falsify.sh c/cve/tramp_bug.c c/cve/harness_tramp_bug.c .klean/work/trbug"
+    "! bash c/falsify.sh c/cve/tramp_bug.c c/cve/harness_tramp_bug.c .klean/work/trbug",
+    "bash c/falsify.sh c/lib/hex.c c/lib/harness_hex.c .klean/work/hex"
   ],
   "deps": [
     {
@@ -151,7 +152,7 @@
     },
     {
       "path": "Klean/Proofs/NonVacuity.lean",
-      "hash": "5587969087349255044"
+      "hash": "6804329793072738498"
     },
     {
       "path": "Klean/Proofs/PreCovers.lean",
@@ -400,6 +401,30 @@
     {
       "path": "c/cve/harness_tramp_bug.c",
       "hash": "4032827726919962170"
+    },
+    {
+      "path": "Klean/Proofs/HexDigit.lean",
+      "hash": "15239256199475714533"
+    },
+    {
+      "path": "Klean/Testing/HexSrc.lean",
+      "hash": "878279851001794580"
+    },
+    {
+      "path": "Klean/Testing/HexProg.lean",
+      "hash": "3148083969663615603"
+    },
+    {
+      "path": "Klean/Testing/HexNames.lean",
+      "hash": "4835386303654656351"
+    },
+    {
+      "path": "c/lib/hex.c",
+      "hash": "16711341790992619978"
+    },
+    {
+      "path": "c/lib/harness_hex.c",
+      "hash": "15517478448900937347"
     }
   ],
   "checks": [
@@ -429,6 +454,7 @@
     "lake build Klean.Proofs.DynptrAdv",
     "lake build Klean.Proofs.RingbufCommit",
     "lake build Klean.Proofs.RingbufWakeup",
-    "lake build Klean.Proofs.RingbufHdrWrite"
+    "lake build Klean.Proofs.RingbufHdrWrite",
+    "lake build Klean.Proofs.HexDigit"
   ]
 }

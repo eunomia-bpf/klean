@@ -24,6 +24,8 @@ import Klean.Proofs.RingbufCommit
 import Klean.Testing.RingbufCommitProg
 import Klean.Proofs.RingbufWakeup
 import Klean.Testing.RingbufWakeupProg
+import Klean.Proofs.HexDigit
+import Klean.Testing.HexProg
 import Klean.Proofs.RingbufHdrWrite
 import Klean.Testing.RingbufHdrWriteProg
 import Klean.Testing.MinUlProg
@@ -1075,5 +1077,30 @@ theorem hdrWrite_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.RingbufHdrWrite.p "ringbuf_write_hdr"
       Klean.RingbufHdrWrite.hdrWriteSpec.Pre :=
   preReached_of_check (noExt_sound S) argHdrWrite_sound hdrWrite_check
+
+def argHex (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vint c :: [] => valEq (Val.Vint c) (Val.Vint (Wrd.repr 32 55))
+  | _ => false
+
+theorem argHex_sound (m : Mem) (args : List Val) (h : argHex m args = true) :
+    ∃ x : Int, Klean.HexDigit.decSpec.Pre m args x := by
+  unfold argHex at h
+  split at h
+  · rename_i c
+    have hc : Val.Vint c = Val.Vint (Wrd.repr 32 55) := valEq_eq h
+    injection hc with hc'
+    exact ⟨0, by simp [Klean.HexDigit.decSpec, hc']⟩
+  · simp_all
+
+theorem hex_check :
+    checkPreReachedId noExt Klean.Testing.Hex.p
+      (NameIdent.ofString "hex_digit") argHex 400 400 = true := by
+  decide +kernel
+
+theorem hex_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.Hex.p "hex_digit"
+      Klean.HexDigit.decSpec.Pre :=
+  preReached_of_check (noExt_sound S) argHex_sound hex_check
 
 end Klean.NonVacuity

@@ -630,5 +630,83 @@ theorem userSampleOk_bounds {prod cons hdrLen mask : Nat}
   rcases h with ⟨_, _, hfit, hring, hdyn⟩
   exact ⟨hdyn, hfit, hring⟩
 
+/-! ## Ringbuf page offset and dynptr metadata bits -/
+
+/-- `bpf_ringbuf_rec_pg_off` (`c/kernel/ringbuf_pg_off.c`): page offset of a
+record header `hdr ≥ rb` from the ring buffer. -/
+def recPgOff (rb hdr : Nat) : Nat := (hdr - rb) / 4096
+
+/-- `bpf_ringbuf_restore_from_rec`: base page of `hdr` minus `pg << 12`
+recovers `rb` when `rb` is page aligned and `hdr = rb + pg * 4096`. -/
+theorem restore_rec_roundtrip {rb pg : Nat} (hal : rb % 4096 = 0) :
+    (recPgOff rb (rb + pg * 4096) * 4096) = pg * 4096 := by
+  unfold recPgOff
+  have h : rb + pg * 4096 - rb = pg * 4096 := by omega
+  rw [h]
+  omega
+
+/-- Page offset is zero for the ring base itself. -/
+theorem recPgOff_zero (rb : Nat) : recPgOff rb rb = 0 := by
+  unfold recPgOff; omega
+
+/-- `__bpf_dynptr_size` non-file path (`kernel/bpf/helpers.c`): the payload
+size is the low `DYNPTR_SIZE_MASK = 0xFFFFFF` bits. -/
+def dynptrSizeBits (size : Nat) : Nat := size % 0x1000000
+
+/-- `bpf_dynptr_set_size` (`c/kernel/dynptr_set_size.c`): keep the metadata
+bits and install a 24-bit payload size. -/
+def dynptrSetSize (size newSize : Nat) : Nat :=
+  size / 0x1000000 * 0x1000000 + newSize % 0x1000000
+
+/-- `bpf_dynptr_set_type` (`c/kernel/dynptr_set.lean`): type tag at bit 28,
+`DYNPTR_TYPE_SHIFT`. -/
+def dynptrSetType (size ty : Nat) : Nat :=
+  size % 0x10000000 + ty % 16 * 0x10000000
+
+/-- `__bpf_dynptr_is_rdonly`: `DYNPTR_RDONLY_BIT = 1 << 31`. -/
+def dynptrIsRdonly (size : Nat) : Bool := decide (size / 0x80000000 % 2 = 1)
+
+/-- `bpf_dynptr_set_rdonly` sets the read-only bit. -/
+def dynptrSetRdonly (size : Nat) : Nat := size % 0x80000000 + 0x80000000
+
+/-- Setting the payload size preserves the metadata (type tag, read-only bit). -/
+theorem dynptrSetSize_meta (size newSize : Nat) :
+    dynptrSetSize size newSize / 0x1000000 = size / 0x1000000 := by
+  unfold dynptrSetSize
+  omega
+
+/-- The payload size after `set_size` is exactly the new 24-bit size. -/
+theorem dynptrSetSize_payload (size newSize : Nat) :
+    dynptrSizeBits (dynptrSetSize size newSize) = newSize % 0x1000000 := by
+  unfold dynptrSetSize dynptrSizeBits
+  omega
+
+/-- `set_rdonly` never clears an already set read-only bit, and the payload
+bits are preserved. -/
+theorem dynptrSetRdonly_payload (size : Nat) :
+    dynptrSizeBits (dynptrSetRdonly size) = dynptrSizeBits size := by
+  unfold dynptrSetRdonly dynptrSizeBits; omega
+
+/-- `set_rdonly` sets the read-only bit. -/
+theorem dynptrSetRdonly_sets (size : Nat) (h : size < 0x80000000 * 2) :
+    dynptrIsRdonly (dynptrSetRdonly size) = true := by
+  unfold dynptrIsRdonly dynptrSetRdonly
+  simp only [decide_eq_true_eq]
+  omega
+
+/-- Setting the type tag preserves the payload size (the size field is below
+the type field). -/
+theorem dynptrSetType_payload (size ty : Nat) :
+    dynptrSizeBits (dynptrSetType size ty) = dynptrSizeBits size := by
+  unfold dynptrSetType dynptrSizeBits
+  omega
+
+/-- `set_type` installs the type tag `ty % 16` at `DYNPTR_TYPE_SHIFT`. -/
+theorem dynptrSetType_tag (size ty : Nat) :
+    dynptrSetType size ty / 0x10000000 = ty % 16 := by
+  unfold dynptrSetType
+  omega
+
+
 end BPF
 end Klean

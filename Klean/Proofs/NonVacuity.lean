@@ -6,6 +6,8 @@ import Klean.Testing.BoundsProg
 import Klean.Testing.RingProg
 import Klean.Proofs.KernelHelpers
 import Klean.Proofs.DynptrSize
+import Klean.Proofs.DynptrRdonly
+import Klean.Testing.DynptrRdonlyProg
 import Klean.Testing.RingbufRoundProg
 import Klean.Testing.DynptrSizeProg
 import Klean.Proofs.RingbufSpace
@@ -327,5 +329,56 @@ theorem strlen_check :
 theorem strlen_pre_reached (S : ExtSpec) (hS : HasStrlen S) :
     FunPreReached S Klean.Testing.Posix.p "str_len" Klean.Posix.strlenCallSpec.Pre :=
   preReached_of_check (libcExt_sound hS 64) argStr_sound strlen_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.NameIdent
+
+/-- Load check: the 32-bit load equals `Val.Vint 2147483648` (read-only bit). -/
+def loadIsRdonly (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint (Wrd.repr 32 2147483648))
+  | none => false
+
+theorem loadIsRdonly_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsRdonly m b o = true) :
+    Mem.load .Mint32 m b o = some (Val.Vint (Wrd.repr 32 2147483648)) := by
+  unfold loadIsRdonly at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint (Wrd.repr 32 2147483648) := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+/-- Argument/memory check for `__bpf_dynptr_is_rdonly` reached from `main`:
+`ptr = &p_local`, with `size = 0x80000000` at offset 8. -/
+def argRdonly (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: [] =>
+      decide (b < m.nextblock) &&
+        loadIsRdonly m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8)))
+  | _ => false
+
+theorem argRdonly_sound (m : Mem) (args : List Val) (h : argRdonly m args = true) :
+    ∃ x : Int, Klean.DynptrRdonly.rdonlySpec.Pre m args x := by
+  unfold argRdonly at h
+  split at h
+  · rename_i b ofs
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨hb, hsize⟩
+    exact ⟨1, b, ofs, rfl, hb, loadIsRdonly_sound hsize⟩
+  · simp_all
+
+theorem rdonly_check :
+    checkPreReachedId noExt Klean.Testing.DynptrRdonly.p
+      (NameIdent.ofString "__bpf_dynptr_is_rdonly") argRdonly 200 200 = true := by
+  decide +kernel
+
+theorem rdonly_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.DynptrRdonly.p "__bpf_dynptr_is_rdonly"
+      Klean.DynptrRdonly.rdonlySpec.Pre :=
+  preReached_of_check (noExt_sound S) argRdonly_sound rdonly_check
 
 end Klean.NonVacuity

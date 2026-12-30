@@ -9,6 +9,7 @@ import Klean.Proofs.KernelHelpers
 import Klean.Proofs.DynptrSize
 import Klean.Proofs.NonVacuity
 import Klean.Proofs.PreCovers
+import Klean.Proofs.DynptrRdonly
 open Lean
 
 #eval show CoreM Unit from do
@@ -55,7 +56,11 @@ open Lean
     ``Klean.PreCovers.slot_covers,
     ``Klean.PreCovers.mask_covers,
     ``Klean.PreCovers.round_covers,
-    ``Klean.PreCovers.dynptr_covers]
+    ``Klean.PreCovers.dynptr_covers,
+    ``Klean.DynptrRdonly.rdonly_specOK,
+    ``Klean.DynptrRdonly.rdonly_spec,
+    ``Klean.DynptrRdonly.rdonly_safe,
+    ``Klean.NonVacuity.rdonly_pre_reached]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} statements)"

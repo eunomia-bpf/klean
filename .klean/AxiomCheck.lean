@@ -3,6 +3,7 @@ import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
 import Klean.BPF
+import Klean.Proofs.Showcase
 import Klean.Proofs.RingbufSpaceStatements
 import Klean.Proofs.RingbufSpaceGenStatements
 import Klean.Proofs.KernelHelpers
@@ -29,6 +30,15 @@ open Lean
     ``Klean.Posix.str_len_spec,
     ``Klean.Posix.str_len_safe,
     ``Klean.BPF.work_callback_not_freed,
+    ``Klean.Showcase.wqReach_no_uaf,
+    ``Klean.Showcase.showcase_safe_classes,
+    ``Klean.Showcase.wq_bug_repro,
+    ``Klean.Showcase.trLink_inv,
+    ``Klean.Showcase.trUnlink_inv,
+    ``Klean.Showcase.tramp_no_classB,
+    ``Klean.Lifecycle.full_lifecycle,
+    ``Klean.Lifecycle.step_other,
+    ``Klean.Lifecycle.detached_not_freeable,
     ``Klean.BPF.work_not_freed,
     ``Klean.BPF.reserve_ok,
     ``Klean.BPF.queue_complete_rc,

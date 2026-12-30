@@ -42,4 +42,8 @@ jobs:
           bash c/falsify.sh c/kernel/ringbuf_wakeup.c c/kernel/harness_wakeup.c /tmp/klean-wakeup
           bash c/falsify.sh c/kernel/ringbuf_hdr_write.c c/kernel/harness_hdrw.c /tmp/klean-hdrw
           bash c/falsify.sh c/kernel/ringbuf_reserve_pend.c c/kernel/harness_pend.c /tmp/klean-pend
+          bash c/falsify.sh c/cve/wq_lifecycle.c c/cve/harness_wq.c /tmp/klean-wq
+          bash c/falsify.sh c/cve/tramp_lifecycle.c c/cve/harness_tramp.c /tmp/klean-tr
+          ! bash c/falsify.sh c/cve/wq_bug.c c/cve/harness_wq.c /tmp/klean-wqbug
+          ! bash c/falsify.sh c/cve/tramp_bug.c c/cve/harness_tramp_bug.c /tmp/klean-trbug
           ! bash c/falsify.sh c/bounds_bug.c c/harness_bounds.c /tmp/klean-bug

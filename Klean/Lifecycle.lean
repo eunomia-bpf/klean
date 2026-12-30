@@ -247,5 +247,137 @@ theorem freed_stays_freed {N : Nat} {s s' : State N} {op : Op N}
   rw [h] at hr
   cases hs : s'.slot i <;> simp [rank, hs] at hr ⊢
 
+/-- A slot with active readers can be looked up again; the count grows. -/
+theorem lookup_increments {N : Nat} {s s' : State N} {i : Fin N}
+    (h : Step s (.lookup i) s') :
+    s'.readers i = s.readers i + 1 ∧ s'.slot i = s.slot i := by
+  cases h with
+  | lookup j hj => exact ⟨readers_setReaders_self s i _, rfl⟩
+
+/-- Reclaiming a detached slot requires zero readers; with readers it cannot happen. -/
+theorem detached_not_freeable {N : Nat} {s s' : State N} {i : Fin N} (hr : s.readers i > 0)
+    (h : Step s (.rcuFree i) s') : False := by
+  cases h with
+  | rcuFree j hj hz => omega
+
+/-- Detaching preserves readers, so a detached entry with readers is not reclaimable. -/
+theorem detach_keeps_readers {N : Nat} {s s' : State N} {i : Fin N}
+    (h : Step s (.detach i) s') : s'.readers i = s.readers i := by
+  cases h with
+  | detach j hj => rfl
+
+/-- Releasing after a lookup restores the reader count. -/
+theorem lookup_release {N : Nat} {s s' s'' : State N} {i : Fin N}
+    (h1 : Step s (.lookup i) s') (h2 : Step s' (.release i) s'') :
+    s''.readers i = s.readers i ∧ s''.slot i = s.slot i := by
+  cases h1 with
+  | lookup j hj =>
+    cases h2 with
+    | release j hr =>
+      constructor
+      · simp only [readers_setReaders_self, hr]
+        omega
+      · simp [slot_setReaders]
+
+/-- A lookup on entry `j` leaves entry `i` (≠ `j`) untouched. -/
+theorem lookup_preserves_other {N : Nat} {s s' : State N} {i j : Fin N}
+    (h : Step s (.lookup j) s') (hij : i ≠ j) :
+    s'.slot i = s.slot i ∧ s'.readers i = s.readers i := by
+  cases h with
+  | lookup j hj => exact ⟨rfl, readers_setReaders_ne s _ hij⟩
+
+/-- The full lifecycle: allocate, attach, lookup, detach, reclaim frees the slot. -/
+theorem full_lifecycle {N : Nat} {s0 : State N} {i : Fin N}
+    (h0 : s0.slot i = .unused) (hr0 : s0.readers i = 0) :
+    ∃ s1 s2 s3 s4 s5 s6,
+      Step s0 (.alloc i) s1 ∧ s1.slot i = .allocated ∧
+      Step s1 (.attach i) s2 ∧ s2.slot i = .attached ∧
+      Step s2 (.lookup i) s3 ∧ s3.readers i = 1 ∧
+      Step s3 (.release i) s4 ∧ s4.readers i = 0 ∧
+      Step s4 (.detach i) s5 ∧ s5.slot i = .detached ∧
+      Step s5 (.rcuFree i) s6 ∧ s6.slot i = .freed := by
+  let s1 : State N := setSlot s0 i .allocated
+  let s2 : State N := setSlot s1 i .attached
+  let s3 : State N := setReaders s2 i (s2.readers i + 1)
+  let s4 : State N := setReaders s3 i (s3.readers i - 1)
+  let s5 : State N := setSlot s4 i .detached
+  let s6 : State N := setSlot s5 i .freed
+  have hs1 : s1.slot i = .allocated := slot_setSlot_self s0 i _
+  have hs2 : s2.slot i = .attached := slot_setSlot_self s1 i _
+  have hs3 : s3.slot i = .attached := by
+    change (setReaders s2 i _).slot i = .attached
+    rw [slot_setReaders]; exact hs2
+  have hr20 : s2.readers i = 0 := by
+    change (setSlot s1 i .attached).readers i = 0
+    change s1.readers i = 0
+    change s0.readers i = 0
+    exact hr0
+  have hs3r : s3.readers i = 1 := by
+    change (setReaders s2 i (s2.readers i + 1)).readers i = 1
+    rw [readers_setReaders_self, hr20]
+  have hs4r : s4.readers i = 0 := by
+    change (setReaders s3 i (s3.readers i - 1)).readers i = 0
+    rw [readers_setReaders_self, hs3r]
+  have hs4sl : s4.slot i = .attached := by
+    change (setReaders s3 i _).slot i = .attached
+    rw [slot_setReaders]; exact hs3
+  have hs5 : s5.slot i = .detached := slot_setSlot_self s4 i _
+  have hs5r : s5.readers i = 0 := by
+    change s4.readers i = 0; exact hs4r
+  have hs6 : s6.slot i = .freed := slot_setSlot_self s5 i _
+  refine ⟨s1, s2, s3, s4, s5, s6, Step.alloc i h0, hs1, ?_, hs2, ?_, hs3r, ?_, hs4r,
+    ?_, hs5, ?_, hs6⟩
+  · exact Step.attach i (by rw [hs1])
+  · exact Step.lookup i (by rw [hs2])
+  · exact Step.release i (by rw [hs3r]; omega)
+  · exact Step.detach i (by rw [hs4sl])
+  · exact Step.rcuFree i (by rw [hs5]) hs5r
+
+/-- The entry a transition acts on. -/
+def opEntry {N : Nat} : Op N → Fin N
+  | .alloc i => i
+  | .attach i => i
+  | .lookup i => i
+  | .release i => i
+  | .detach i => i
+  | .rcuFree i => i
+
+/-- Operations on another entry leave entry `i`'s slot and reader count unchanged. -/
+theorem step_other {N : Nat} {s s' : State N} {op : Op N} (h : Step s op s')
+    {i : Fin N} (hne : opEntry op ≠ i) :
+    s'.slot i = s.slot i ∧ s'.readers i = s.readers i := by
+  cases h with
+  | alloc j _ => exact ⟨slot_setSlot_ne s .allocated (by intro hh; exact hne (by subst hh; rfl)), rfl⟩
+  | attach j _ => exact ⟨slot_setSlot_ne s .attached (by intro hh; exact hne (by subst hh; rfl)), rfl⟩
+  | lookup j _ => exact ⟨rfl, readers_setReaders_ne s _ (by intro hh; exact hne (by subst hh; rfl))⟩
+  | release j _ => exact ⟨rfl, readers_setReaders_ne s _ (by intro hh; exact hne (by subst hh; rfl))⟩
+  | detach j _ => exact ⟨slot_setSlot_ne s .detached (by intro hh; exact hne (by subst hh; rfl)), rfl⟩
+  | rcuFree j _ _ => exact ⟨slot_setSlot_ne s .freed (by intro hh; exact hne (by subst hh; rfl)), rfl⟩
+
+/-- Under the invariant, a freed entry admits no release (readers are zero). -/
+theorem freed_no_release {N : Nat} {s s' : State N} {i : Fin N}
+    (hs : Inv s) (hf : s.slot i = .freed) (h : Step s (.release i) s') : False := by
+  cases h with
+  | release j h0 => have := hs i hf; omega
+
+/-- Under the invariant, a freed entry admits no lookup. -/
+theorem freed_no_lookup {N : Nat} {s s' : State N} {i : Fin N}
+    (h : Step s (.lookup i) s') (hf : s.slot i = .freed) : False := by
+  cases h with
+  | lookup j h0 => rw [hf] at h0; cases h0
+
+/-- Under the invariant, a freed entry admits no attach. -/
+theorem freed_no_attach {N : Nat} {s s' : State N} {i : Fin N}
+    (h : Step s (.attach i) s') (hf : s.slot i = .freed) : False := by
+  cases h with
+  | attach j h0 => rw [hf] at h0; cases h0
+
+/-- Under the invariant, a freed entry admits no detach. -/
+theorem freed_no_detach {N : Nat} {s s' : State N} {i : Fin N}
+    (h : Step s (.detach i) s') (hf : s.slot i = .freed) : False := by
+  cases h with
+  | detach j h0 => rw [hf] at h0; cases h0
+
+
 end Lifecycle
 end Klean

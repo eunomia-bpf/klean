@@ -148,6 +148,10 @@ open Lean
     ``Klean.RingbufWakeup.wake_spec,
     ``Klean.RingbufWakeup.wake_safe,
     ``Klean.NonVacuity.wake_pre_reached,
+    ``Klean.RingbufHdrWrite.hdrWrite_specOK,
+    ``Klean.RingbufHdrWrite.hdrWrite_spec,
+    ``Klean.RingbufHdrWrite.hdrWrite_safe,
+    ``Klean.NonVacuity.hdrWrite_pre_reached,
     ``Klean.NonVacuity.set_pre_reached,
     ``Klean.NonVacuity.rdonly_pre_reached,
     ``Klean.NonVacuity.size_pre_reached]

@@ -101,6 +101,10 @@ open Lean
     ``Klean.RingbufAvail.minAvail_safe,
     ``Klean.NonVacuity.avail_pre_reached,
     ``Klean.NonVacuity.availOW_pre_reached,
+    ``Klean.RingbufAdd.fit_specOK,
+    ``Klean.RingbufAdd.fit_spec,
+    ``Klean.RingbufAdd.fit_safe,
+    ``Klean.NonVacuity.fit_pre_reached,
     ``Klean.NonVacuity.set_pre_reached,
     ``Klean.NonVacuity.rdonly_pre_reached,
     ``Klean.NonVacuity.size_pre_reached]

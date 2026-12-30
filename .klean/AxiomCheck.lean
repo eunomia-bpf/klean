@@ -124,6 +124,10 @@ open Lean
     ``Klean.DynptrSetSize.setSize_spec,
     ``Klean.DynptrSetSize.setSize_safe,
     ``Klean.NonVacuity.setSize_pre_reached,
+    ``Klean.RingbufPgOff.pgOff_specOK,
+    ``Klean.RingbufPgOff.pgOff_spec,
+    ``Klean.RingbufPgOff.pgOff_safe,
+    ``Klean.NonVacuity.pgOff_pre_reached,
     ``Klean.NonVacuity.set_pre_reached,
     ``Klean.NonVacuity.rdonly_pre_reached,
     ``Klean.NonVacuity.size_pre_reached]

@@ -1,6 +1,6 @@
 {
   "specsHash": "1663965816278611557",
-  "proofHash": "13796860172403106852",
+  "proofHash": "17400804981708532064",
   "modules": [
     "Klean.Proofs.BoundsStatements",
     "Klean.Proofs.Posix",
@@ -20,7 +20,8 @@
     "bash c/falsify.sh c/kernel/min_ul.c c/kernel/harness_min.c .klean/work/min",
     "bash c/falsify.sh c/kernel/ringbuf_avail.c c/kernel/harness_avail.c .klean/work/avail",
     "bash c/falsify.sh c/kernel/ringbuf_add.c c/kernel/harness_add.c .klean/work/add",
-    "bash c/falsify.sh c/kernel/dynptr_set_size.c c/kernel/harness_setsize.c .klean/work/setsize"
+    "bash c/falsify.sh c/kernel/dynptr_set_size.c c/kernel/harness_setsize.c .klean/work/setsize",
+    "bash c/falsify.sh c/kernel/ringbuf_pg_off.c c/kernel/harness_pgoff.c .klean/work/pgoff"
   ],
   "deps": [
     {
@@ -29,7 +30,7 @@
     },
     {
       "path": ".klean/Proofs.lean",
-      "hash": "13796860172403106852"
+      "hash": "17400804981708532064"
     },
     {
       "path": "Klean/Proofs/Bounds.lean",
@@ -141,7 +142,7 @@
     },
     {
       "path": "Klean/Proofs/NonVacuity.lean",
-      "hash": "272782058700360281"
+      "hash": "12079045698574786560"
     },
     {
       "path": "Klean/Proofs/PreCovers.lean",
@@ -218,6 +219,30 @@
     {
       "path": "c/kernel/harness_setsize.c",
       "hash": "4226206779371758654"
+    },
+    {
+      "path": "Klean/Proofs/RingbufPgOff.lean",
+      "hash": "16517246585335948094"
+    },
+    {
+      "path": "Klean/Testing/RingbufPgOffSrc.lean",
+      "hash": "2308825080945412811"
+    },
+    {
+      "path": "Klean/Testing/RingbufPgOffProg.lean",
+      "hash": "17241846568793100213"
+    },
+    {
+      "path": "Klean/Testing/RingbufPgOffNames.lean",
+      "hash": "17038632138632204657"
+    },
+    {
+      "path": "c/kernel/ringbuf_pg_off.c",
+      "hash": "15086958598457430985"
+    },
+    {
+      "path": "c/kernel/harness_pgoff.c",
+      "hash": "12905231905291669701"
     }
   ],
   "checks": [
@@ -242,6 +267,7 @@
     "lake build Klean.Proofs.MinUl",
     "lake build Klean.Proofs.RingbufAvail",
     "lake build Klean.Proofs.RingbufAdd",
-    "lake build Klean.Proofs.DynptrSetSize"
+    "lake build Klean.Proofs.DynptrSetSize",
+    "lake build Klean.Proofs.RingbufPgOff"
   ]
 }

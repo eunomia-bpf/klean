@@ -16,6 +16,8 @@ import Klean.Proofs.RingbufAdd
 import Klean.Testing.RingbufAddProg
 import Klean.Proofs.DynptrSetSize
 import Klean.Testing.DynptrSetSizeProg
+import Klean.Proofs.RingbufPgOff
+import Klean.Testing.RingbufPgOffProg
 import Klean.Testing.MinUlProg
 import Klean.Testing.RingbufTotalProg
 import Klean.Testing.DynptrSetProg
@@ -842,5 +844,37 @@ theorem setSize_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.DynptrSetSize.p "bpf_dynptr_set_size_bits"
       Klean.DynptrSetSize.setSizeSpec.Pre :=
   preReached_of_check (noExt_sound S) argSetSize_sound setSize_check
+
+def argPgOff (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b o1 :: Val.Vptr b' o2 :: [] =>
+      decide (b = b') && valEq (Val.Vptr b o1) (Val.Vptr b Ptrofs.zero) &&
+        valEq (Val.Vptr b' o2) (Val.Vptr b (Ptrofs.repr 8192))
+  | _ => false
+
+theorem argPgOff_sound (m : Mem) (args : List Val) (h : argPgOff m args = true) :
+    ∃ x : Int, Klean.RingbufPgOff.pgOffSpec.Pre m args x := by
+  unfold argPgOff at h
+  split at h
+  · rename_i b o1 b' o2
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨hb, h1⟩, h2⟩
+    subst hb
+    have h1' : Val.Vptr b o1 = Val.Vptr b Ptrofs.zero := valEq_eq h1
+    have h2' : Val.Vptr b o2 = Val.Vptr b (Ptrofs.repr 8192) := valEq_eq h2
+    injection h1' with _ ho1
+    injection h2' with _ ho2
+    exact ⟨0, b, by simp [Klean.RingbufPgOff.pgOffSpec, ho1, ho2]⟩
+  · simp_all
+
+theorem pgOff_check :
+    checkPreReachedId noExt Klean.Testing.RingbufPgOff.p
+      (NameIdent.ofString "bpf_ringbuf_rec_pg_off") argPgOff 400 400 = true := by
+  decide +kernel
+
+theorem pgOff_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufPgOff.p "bpf_ringbuf_rec_pg_off"
+      Klean.RingbufPgOff.pgOffSpec.Pre :=
+  preReached_of_check (noExt_sound S) argPgOff_sound pgOff_check
 
 end Klean.NonVacuity

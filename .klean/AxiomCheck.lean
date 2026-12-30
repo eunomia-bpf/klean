@@ -7,6 +7,8 @@ import Klean.Proofs.RingbufSpaceStatements
 import Klean.Proofs.RingbufSpaceGenStatements
 import Klean.Proofs.KernelHelpers
 import Klean.Proofs.DynptrSize
+import Klean.Proofs.NonVacuity
+import Klean.Proofs.PreCovers
 open Lean
 
 #eval show CoreM Unit from do
@@ -41,7 +43,18 @@ open Lean
     ``Klean.KernelHelpers.Round.round_spec,
     ``Klean.KernelHelpers.Round.round_safe,
     ``Klean.DynptrSize.small_spec,
-    ``Klean.DynptrSize.small_safe]
+    ``Klean.DynptrSize.small_safe,
+    ``Klean.NonVacuity.clamp_pre_reached,
+    ``Klean.NonVacuity.slot_pre_reached,
+    ``Klean.NonVacuity.mask_pre_reached,
+    ``Klean.NonVacuity.round_pre_reached,
+    ``Klean.NonVacuity.dynptr_pre_reached,
+    ``Klean.NonVacuity.space_pre_reached,
+    ``Klean.PreCovers.clamp_covers,
+    ``Klean.PreCovers.slot_covers,
+    ``Klean.PreCovers.mask_covers,
+    ``Klean.PreCovers.round_covers,
+    ``Klean.PreCovers.dynptr_covers]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} statements)"

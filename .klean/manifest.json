@@ -1,6 +1,6 @@
 {
   "specsHash": "1663965816278611557",
-  "proofHash": "13606944055155667996",
+  "proofHash": "6765777571745812283",
   "modules": [
     "Klean.Proofs.BoundsStatements",
     "Klean.Proofs.Posix",
@@ -21,7 +21,7 @@
     },
     {
       "path": ".klean/Proofs.lean",
-      "hash": "13606944055155667996"
+      "hash": "6765777571745812283"
     },
     {
       "path": "Klean/Proofs/Bounds.lean",
@@ -130,6 +130,14 @@
     {
       "path": "c/kernel/dynptr_size.c",
       "hash": "13500539256646670645"
+    },
+    {
+      "path": "Klean/Proofs/NonVacuity.lean",
+      "hash": "17794539814362156982"
+    },
+    {
+      "path": "Klean/Proofs/PreCovers.lean",
+      "hash": "2767154898440250911"
     }
   ],
   "checks": [
@@ -144,6 +152,8 @@
     "lake build Klean.Proofs.RingbufSpaceStatements",
     "lake build Klean.Proofs.RingbufSpaceGenStatements",
     "lake build Klean.Proofs.KernelHelpers",
-    "lake build Klean.Proofs.DynptrSize"
+    "lake build Klean.Proofs.DynptrSize",
+    "lake build Klean.Proofs.NonVacuity",
+    "lake build Klean.Proofs.PreCovers"
   ]
 }

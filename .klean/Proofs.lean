@@ -8,3 +8,5 @@ import Klean.Proofs.RingbufSpaceStatements
 import Klean.Proofs.RingbufSpaceGenStatements
 import Klean.Proofs.KernelHelpers
 import Klean.Proofs.DynptrSize
+import Klean.Proofs.NonVacuity
+import Klean.Proofs.PreCovers

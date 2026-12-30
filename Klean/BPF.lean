@@ -188,6 +188,36 @@ theorem dyn_release_only_acquired {b : Dyn} (h : dynStep b .released) : b = .acq
   · exact ha
 
 
+
+/-! ## Kernel `bpf_ringbuf_has_space` (extract `c/kernel/ringbuf_space.c`) -/
+
+/-- Verbatim logic of `bpf_ringbuf_has_space` from `kernel/bpf/ringbuf.c`:
+no space if the uncommitted span exceeds `mask`; overwrite mode ignores the
+consumer; otherwise producer minus consumer must fit in `mask`. -/
+def hasSpace (mask newProd cons pend : Nat) (overwrite : Bool) : Bool :=
+  if newProd - pend > mask then false
+  else if overwrite then true
+  else if newProd - cons > mask then false
+  else true
+
+/-- `hasSpace` accepts iff both span conditions hold (consumer only in
+non-overwrite mode). -/
+theorem hasSpace_true {mask newProd cons pend : Nat} {overwrite : Bool} :
+    hasSpace mask newProd cons pend overwrite = true ↔
+      newProd - pend ≤ mask ∧ (overwrite = true ∨ newProd - cons ≤ mask) := by
+  unfold hasSpace
+  split <;> simp_all <;> omega
+
+/-- Consumer-position check is required in non-overwrite mode. -/
+theorem hasSpace_non_overwrite {mask newProd cons pend : Nat}
+    (h : hasSpace mask newProd cons pend false = true) :
+    newProd - pend ≤ mask ∧ newProd - cons ≤ mask := by
+  have := (hasSpace_true (overwrite := false)).1 h
+  rcases this with ⟨h1, h2⟩
+  rcases h2 with h2 | h2
+  · cases h2
+  · exact ⟨h1, h2⟩
+
 /-! ## map-in-map + `bpf_wq` asynchronous callback refcount -/
 
 /-- A map-in-map object with an owner reference count and pending work items. -/

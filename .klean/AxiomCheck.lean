@@ -148,6 +148,10 @@ open Lean
     ``Klean.RingbufWakeup.wake_spec,
     ``Klean.RingbufWakeup.wake_safe,
     ``Klean.NonVacuity.wake_pre_reached,
+    ``Klean.HexDigit.dec_specOK,
+    ``Klean.HexDigit.dec_spec,
+    ``Klean.HexDigit.dec_safe,
+    ``Klean.NonVacuity.hex_pre_reached,
     ``Klean.NonVacuity.set_pre_reached,
     ``Klean.NonVacuity.rdonly_pre_reached,
     ``Klean.NonVacuity.size_pre_reached]

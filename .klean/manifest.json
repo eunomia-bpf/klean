@@ -24,7 +24,8 @@
     "bash c/falsify.sh c/kernel/ringbuf_pg_off.c c/kernel/harness_pgoff.c .klean/work/pgoff",
     "bash c/falsify.sh c/kernel/dynptr_adv.c c/kernel/harness_adv.c .klean/work/adv",
     "bash c/falsify.sh c/kernel/ringbuf_commit_len.c c/kernel/harness_commit.c .klean/work/commit",
-    "bash c/falsify.sh c/kernel/ringbuf_wakeup.c c/kernel/harness_wakeup.c .klean/work/wakeup"
+    "bash c/falsify.sh c/kernel/ringbuf_wakeup.c c/kernel/harness_wakeup.c .klean/work/wakeup",
+    "bash c/falsify.sh c/lib/hex.c c/lib/harness_hex.c .klean/work/hex"
   ],
   "deps": [
     {
@@ -145,7 +146,7 @@
     },
     {
       "path": "Klean/Proofs/NonVacuity.lean",
-      "hash": "9942145380542748827"
+      "hash": "17098117487739728927"
     },
     {
       "path": "Klean/Proofs/PreCovers.lean",
@@ -318,6 +319,30 @@
     {
       "path": "c/kernel/harness_wakeup.c",
       "hash": "3209147095513412437"
+    },
+    {
+      "path": "Klean/Proofs/HexDigit.lean",
+      "hash": "15239256199475714533"
+    },
+    {
+      "path": "Klean/Testing/HexSrc.lean",
+      "hash": "878279851001794580"
+    },
+    {
+      "path": "Klean/Testing/HexProg.lean",
+      "hash": "3148083969663615603"
+    },
+    {
+      "path": "Klean/Testing/HexNames.lean",
+      "hash": "4835386303654656351"
+    },
+    {
+      "path": "c/lib/hex.c",
+      "hash": "16711341790992619978"
+    },
+    {
+      "path": "c/lib/harness_hex.c",
+      "hash": "15517478448900937347"
     }
   ],
   "checks": [
@@ -346,6 +371,7 @@
     "lake build Klean.Proofs.RingbufPgOff",
     "lake build Klean.Proofs.DynptrAdv",
     "lake build Klean.Proofs.RingbufCommit",
-    "lake build Klean.Proofs.RingbufWakeup"
+    "lake build Klean.Proofs.RingbufWakeup",
+    "lake build Klean.Proofs.HexDigit"
   ]
 }

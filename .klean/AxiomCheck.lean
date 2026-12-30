@@ -140,6 +140,10 @@ open Lean
     ``Klean.DynptrAdv.adv_spec,
     ``Klean.DynptrAdv.adv_safe,
     ``Klean.NonVacuity.adv_pre_reached,
+    ``Klean.RingbufCommit.commit_specOK,
+    ``Klean.RingbufCommit.commit_spec,
+    ``Klean.RingbufCommit.commit_safe,
+    ``Klean.NonVacuity.commit_pre_reached,
     ``Klean.NonVacuity.set_pre_reached,
     ``Klean.NonVacuity.rdonly_pre_reached,
     ``Klean.NonVacuity.size_pre_reached]

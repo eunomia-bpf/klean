@@ -20,6 +20,8 @@ import Klean.Proofs.RingbufPgOff
 import Klean.Testing.RingbufPgOffProg
 import Klean.Proofs.DynptrAdv
 import Klean.Testing.DynptrAdvProg
+import Klean.Proofs.RingbufCommit
+import Klean.Testing.RingbufCommitProg
 import Klean.Testing.MinUlProg
 import Klean.Testing.RingbufTotalProg
 import Klean.Testing.DynptrSetProg
@@ -924,5 +926,50 @@ theorem adv_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.DynptrAdv.p "bpf_dynptr_advance_offset_bits"
       Klean.DynptrAdv.advSpec.Pre :=
   preReached_of_check (noExt_sound S) argAdv_sound adv_check
+
+def loadIsU32 (m : Mem) (b : Block) (o : Int) (x : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint (Wrd.repr 32 x))
+  | none => false
+
+theorem loadIsU32_sound {m : Mem} {b : Block} {o : Int} {x : Int}
+    (h : loadIsU32 m b o x = true) : Mem.load .Mint32 m b o = some (Val.Vint (Wrd.repr 32 x)) := by
+  unfold loadIsU32 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint (Wrd.repr 32 x) := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def argCommit (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: Val.Vint d :: [] =>
+      decide (b < m.nextblock) && valEq (Val.Vint d) (Val.Vint (Wrd.repr 32 1)) &&
+        loadIsU32 m b (Ptrofs.unsigned ofs) 2147483664 &&
+        decide (Mem.validAccess m .Mint32 b (Ptrofs.unsigned ofs) .Writable = true)
+  | _ => false
+
+theorem argCommit_sound (m : Mem) (args : List Val) (h : argCommit m args = true) :
+    ∃ x : Int, Klean.RingbufCommit.commitSpec.Pre m args x := by
+  unfold argCommit at h
+  split at h
+  · rename_i b ofs d
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨hb, hdv⟩, hlen⟩, hva⟩
+    have hdv' : Val.Vint d = Val.Vint (Wrd.repr 32 1) := valEq_eq hdv
+    injection hdv' with hdv''
+    exact ⟨0, b, ofs, by simp [Klean.RingbufCommit.commitSpec, hdv''], hb,
+      loadIsU32_sound hlen, hva⟩
+  · simp_all
+
+theorem commit_check :
+    checkPreReachedId noExt Klean.Testing.RingbufCommit.p
+      (NameIdent.ofString "bpf_ringbuf_commit_len") argCommit 400 400 = true := by
+  decide +kernel
+
+theorem commit_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufCommit.p "bpf_ringbuf_commit_len"
+      Klean.RingbufCommit.commitSpec.Pre :=
+  preReached_of_check (noExt_sound S) argCommit_sound commit_check
 
 end Klean.NonVacuity

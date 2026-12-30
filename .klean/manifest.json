@@ -1,6 +1,6 @@
 {
   "specsHash": "1663965816278611557",
-  "proofHash": "7340650156806685664",
+  "proofHash": "1776124924347089760",
   "modules": [
     "Klean.Proofs.BoundsStatements",
     "Klean.Proofs.Posix",
@@ -40,7 +40,7 @@
     },
     {
       "path": ".klean/Proofs.lean",
-      "hash": "7340650156806685664"
+      "hash": "1776124924347089760"
     },
     {
       "path": "Klean/Proofs/Bounds.lean",
@@ -425,6 +425,10 @@
     {
       "path": "c/lib/harness_hex.c",
       "hash": "15517478448900937347"
+    },
+    {
+      "path": "Klean/BpfLean.lean",
+      "hash": "13006553172330551852"
     }
   ],
   "checks": [

@@ -3,6 +3,7 @@ import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
 import Klean.BPF
+import Klean.Proofs.RingbufSpaceStatements
 open Lean
 
 #eval show CoreM Unit from do
@@ -28,7 +29,9 @@ open Lean
     ``Klean.Bounds.clamp_pre_nonvacuous,
     ``Klean.Bounds.slot_pre_nonvacuous,
     ``Klean.Bounds.mask_pre_nonvacuous,
-    ``Klean.Posix.strlen_pre_nonvacuous]
+    ``Klean.Posix.strlen_pre_nonvacuous,
+    ``Klean.RingbufSpace.has_space_spec,
+    ``Klean.RingbufSpace.has_space_safe]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} statements)"

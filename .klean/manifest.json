@@ -1,6 +1,6 @@
 {
   "specsHash": "1663965816278611557",
-  "proofHash": "1411774874122007086",
+  "proofHash": "3742782209345067088",
   "modules": [
     "Klean.Proofs.BoundsStatements",
     "Klean.Proofs.Posix",
@@ -19,7 +19,7 @@
     },
     {
       "path": ".klean/Proofs.lean",
-      "hash": "1411774874122007086"
+      "hash": "3742782209345067088"
     },
     {
       "path": "Klean/Proofs/Bounds.lean",
@@ -80,6 +80,14 @@
     {
       "path": "Klean/SpecCheck.lean",
       "hash": "3182931985040421250"
+    },
+    {
+      "path": "Klean/Proofs/RingbufSpace.lean",
+      "hash": "5774574377248567766"
+    },
+    {
+      "path": "Klean/Proofs/RingbufSpaceStatements.lean",
+      "hash": "16280565305003295004"
     }
   ],
   "checks": [
@@ -90,6 +98,7 @@
     "lake build Klean.AxiomSelftest",
     "lake build Klean.BPF",
     "lake build Klean.Testing.RingbufSpaceProg",
-    "lake build Klean.SpecCheck"
+    "lake build Klean.SpecCheck",
+    "lake build Klean.Proofs.RingbufSpaceStatements"
   ]
 }

@@ -201,6 +201,11 @@ theorem hfd_str_len : ∀ b fd', Genv.findSymbol (globalenvC p).genvGenv
   rfl
 
 /-- `str_len` returns the length of the NUL-terminated string (under `libcMini`). -/
+theorem strlen_pre_nonvacuous :
+    ∃ (args : List Val) (x : Nat), strlenCallSpec.Pre LibcStrlen.memA args x := by
+  refine ⟨[Val.Vptr 1 0], 1, 1, 0, rfl, ?_⟩
+  exact ((LibcStrlen.scan_zero_iff _ _ _ _ _).mp LibcStrlen.memA_scan).1
+
 theorem str_len_spec :
     CSem_fun_spec_holds LocalStore.libcMini p "str_len" strlenCallSpec.Pre strlenCallSpec.Post :=
   AnyClient.fun_spec_holds_of_specOK posix_wf posix_check_p LocalStore.libcMini_hides hfd_str_len strlen_specOK

@@ -24,7 +24,11 @@ open Lean
     ``Klean.BPF.trampoline_no_uaf,
     ``Klean.BPF.dyn_released_no_step,
     ``Klean.BPF.hasSpace_true,
-    ``Klean.BPF.hasSpace_non_overwrite]
+    ``Klean.BPF.hasSpace_non_overwrite,
+    ``Klean.Bounds.clamp_pre_nonvacuous,
+    ``Klean.Bounds.slot_pre_nonvacuous,
+    ``Klean.Bounds.mask_pre_nonvacuous,
+    ``Klean.Posix.strlen_pre_nonvacuous]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} statements)"

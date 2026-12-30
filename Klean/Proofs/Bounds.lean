@@ -202,4 +202,17 @@ theorem mask_body (S : ExtSpec) (hS : LocalStore.ExtHides S)
     intro m' h1 h2
     exact ⟨rfl, rfl⟩
 
+/-! ## Non-vacuity witnesses (preconditions are inhabited) -/
+
+theorem clamp_pre_nonvacuous : ∃ (args : List Val) (x : Int), clampSpec.Pre Mem.empty args x :=
+  ⟨[Val.Vint (Wrd.repr 32 3)], 3, ⟨by decide, rfl⟩⟩
+
+theorem slot_pre_nonvacuous : ∃ (args : List Val) (x : Int × Int), slotSpec.Pre Mem.empty args x :=
+  ⟨[Val.Vint (Wrd.repr 32 2), Val.Vint (Wrd.repr 32 4)], (2, 4),
+    ⟨by decide, by decide, rfl⟩⟩
+
+theorem mask_pre_nonvacuous : ∃ (args : List Val) (x : Int × Int), maskSpec.Pre Mem.empty args x :=
+  ⟨[Val.Vint (Wrd.repr 32 7), Val.Vint (Wrd.repr 32 15)], (7, 15),
+    ⟨by decide, by decide, rfl⟩⟩
+
 end Klean.Bounds

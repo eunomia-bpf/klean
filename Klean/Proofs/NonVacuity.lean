@@ -693,4 +693,77 @@ theorem avail_pre_reached (S : ExtSpec) :
       Klean.RingbufAvail.availSpec.Pre :=
   preReached_of_check (noExt_sound S) argAvail_sound avail_check
 
+def loadIsIs1 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint 1)
+  | none => false
+
+theorem loadIsIs1_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsIs1 m b o = true) : Mem.load .Mint32 m b o = some (Val.Vint 1) := by
+  unfold loadIsIs1 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint 1 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def loadIsL4 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong 4)
+  | none => false
+
+theorem loadIsL4_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsL4 m b o = true) : Mem.load .Mint64 m b o = some (Val.Vlong 4) := by
+  unfold loadIsL4 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong 4 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def loadIsL8 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong 8)
+  | none => false
+
+theorem loadIsL8_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsL8 m b o = true) : Mem.load .Mint64 m b o = some (Val.Vlong 8) := by
+  unfold loadIsL8 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong 8 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def argAvailOW (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: [] =>
+      decide (b < m.nextblock) &&
+        loadIsIs1 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8))) &&
+        loadIsL4 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 16))) &&
+        loadIsL12 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 24))) &&
+        loadIsL8 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 32)))
+  | _ => false
+
+theorem argAvailOW_sound (m : Mem) (args : List Val) (h : argAvailOW m args = true) :
+    ∃ x : Int, Klean.RingbufAvail.availSpecOW.Pre m args x := by
+  unfold argAvailOW at h
+  split at h
+  · rename_i b ofs
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨⟨hb, hov⟩, hcons⟩, hprod⟩, hover⟩
+    exact ⟨0, b, ofs, rfl, hb, loadIsIs1_sound hov, loadIsL4_sound hcons,
+      loadIsL12_sound hprod, loadIsL8_sound hover⟩
+  · simp_all
+
+theorem availOW_check :
+    checkPreReachedId noExt Klean.Testing.RingbufAvail.p
+      (NameIdent.ofString "ringbuf_avail_data_sz") argAvailOW 400 400 = true := by
+  decide +kernel
+
+theorem availOW_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufAvail.p "ringbuf_avail_data_sz"
+      Klean.RingbufAvail.availSpecOW.Pre :=
+  preReached_of_check (noExt_sound S) argAvailOW_sound availOW_check
+
 end Klean.NonVacuity

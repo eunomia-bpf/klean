@@ -1,6 +1,6 @@
 {
   "specsHash": "1663965816278611557",
-  "proofHash": "13606944055155667996",
+  "proofHash": "14149699068505370688",
   "modules": [
     "Klean.Proofs.BoundsStatements",
     "Klean.Proofs.Posix",
@@ -12,7 +12,13 @@
     "bash c/falsify.sh c/posix.c c/harness_posix.c .klean/work/posix",
     "bash c/falsify.sh c/kernel/ringbuf_space.c c/kernel/harness_space.c .klean/work/ringspace",
     "bash c/falsify.sh c/kernel/ringbuf_round.c c/kernel/harness_round.c .klean/work/round",
-    "bash c/falsify.sh c/kernel/dynptr_size.c c/kernel/harness_dynptr.c .klean/work/dynptr"
+    "bash c/falsify.sh c/kernel/dynptr_size.c c/kernel/harness_dynptr.c .klean/work/dynptr",
+    "bash c/falsify.sh c/kernel/dynptr_rdonly.c c/kernel/harness_rdonly.c .klean/work/rdonly",
+    "bash c/falsify.sh c/kernel/dynptr_sizeof.c c/kernel/harness_sizeof.c .klean/work/sizeof",
+    "bash c/falsify.sh c/kernel/dynptr_set.c c/kernel/harness_set.c .klean/work/set",
+    "bash c/falsify.sh c/kernel/ringbuf_total.c c/kernel/harness_total.c .klean/work/total",
+    "bash c/falsify.sh c/kernel/min_ul.c c/kernel/harness_min.c .klean/work/min",
+    "bash c/falsify.sh c/kernel/ringbuf_avail.c c/kernel/harness_avail.c .klean/work/avail"
   ],
   "deps": [
     {
@@ -21,7 +27,7 @@
     },
     {
       "path": ".klean/Proofs.lean",
-      "hash": "13606944055155667996"
+      "hash": "14149699068505370688"
     },
     {
       "path": "Klean/Proofs/Bounds.lean",
@@ -65,7 +71,7 @@
     },
     {
       "path": "Klean/BPF.lean",
-      "hash": "13749150189653565339"
+      "hash": "17587886151515618229"
     },
     {
       "path": "Klean/Testing/RingbufSpaceSrc.lean",
@@ -130,6 +136,38 @@
     {
       "path": "c/kernel/dynptr_size.c",
       "hash": "13500539256646670645"
+    },
+    {
+      "path": "Klean/Proofs/NonVacuity.lean",
+      "hash": "17510799236921259817"
+    },
+    {
+      "path": "Klean/Proofs/PreCovers.lean",
+      "hash": "2767154898440250911"
+    },
+    {
+      "path": "Klean/Proofs/DynptrRdonly.lean",
+      "hash": "18145767685282036372"
+    },
+    {
+      "path": "Klean/Proofs/DynptrSizeof.lean",
+      "hash": "2556680994713061019"
+    },
+    {
+      "path": "Klean/Proofs/DynptrSet.lean",
+      "hash": "129808517884167190"
+    },
+    {
+      "path": "Klean/Proofs/RingbufTotal.lean",
+      "hash": "3091828559119152846"
+    },
+    {
+      "path": "Klean/Proofs/MinUl.lean",
+      "hash": "15356093182101364719"
+    },
+    {
+      "path": "Klean/Proofs/RingbufAvail.lean",
+      "hash": "4820367200455502392"
     }
   ],
   "checks": [
@@ -144,6 +182,14 @@
     "lake build Klean.Proofs.RingbufSpaceStatements",
     "lake build Klean.Proofs.RingbufSpaceGenStatements",
     "lake build Klean.Proofs.KernelHelpers",
-    "lake build Klean.Proofs.DynptrSize"
+    "lake build Klean.Proofs.DynptrSize",
+    "lake build Klean.Proofs.NonVacuity",
+    "lake build Klean.Proofs.PreCovers",
+    "lake build Klean.Proofs.DynptrRdonly",
+    "lake build Klean.Proofs.DynptrSizeof",
+    "lake build Klean.Proofs.DynptrSet",
+    "lake build Klean.Proofs.RingbufTotal",
+    "lake build Klean.Proofs.MinUl",
+    "lake build Klean.Proofs.RingbufAvail"
   ]
 }

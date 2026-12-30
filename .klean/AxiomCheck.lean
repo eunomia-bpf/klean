@@ -7,6 +7,14 @@ import Klean.Proofs.RingbufSpaceStatements
 import Klean.Proofs.RingbufSpaceGenStatements
 import Klean.Proofs.KernelHelpers
 import Klean.Proofs.DynptrSize
+import Klean.Proofs.NonVacuity
+import Klean.Proofs.PreCovers
+import Klean.Proofs.DynptrRdonly
+import Klean.Proofs.DynptrSizeof
+import Klean.Proofs.DynptrSet
+import Klean.Proofs.RingbufTotal
+import Klean.Proofs.MinUl
+import Klean.Proofs.RingbufAvail
 open Lean
 
 #eval show CoreM Unit from do
@@ -29,6 +37,13 @@ open Lean
     ``Klean.BPF.dyn_released_no_step,
     ``Klean.BPF.hasSpace_true,
     ``Klean.BPF.hasSpace_non_overwrite,
+    ``Klean.BPF.avail_lt_total_non_overwrite,
+    ``Klean.BPF.avail_room_non_overwrite,
+    ``Klean.BPF.availData_le_used,
+    ``Klean.BPF.availData_overwrite_min,
+    ``Klean.BPF.availData_le_over,
+    ``Klean.BPF.availData_non_overwrite,
+    ``Klean.BPF.availData_poll_user_iff,
     ``Klean.Bounds.clamp_pre_nonvacuous,
     ``Klean.Bounds.slot_pre_nonvacuous,
     ``Klean.Bounds.mask_pre_nonvacuous,
@@ -41,7 +56,50 @@ open Lean
     ``Klean.KernelHelpers.Round.round_spec,
     ``Klean.KernelHelpers.Round.round_safe,
     ``Klean.DynptrSize.small_spec,
-    ``Klean.DynptrSize.small_safe]
+    ``Klean.DynptrSize.small_safe,
+    ``Klean.NonVacuity.clamp_pre_reached,
+    ``Klean.NonVacuity.slot_pre_reached,
+    ``Klean.NonVacuity.mask_pre_reached,
+    ``Klean.NonVacuity.round_pre_reached,
+    ``Klean.NonVacuity.dynptr_pre_reached,
+    ``Klean.NonVacuity.space_pre_reached,
+    ``Klean.NonVacuity.strlen_pre_reached,
+    ``Klean.PreCovers.clamp_covers,
+    ``Klean.PreCovers.slot_covers,
+    ``Klean.PreCovers.mask_covers,
+    ``Klean.PreCovers.round_covers,
+    ``Klean.PreCovers.dynptr_covers,
+    ``Klean.DynptrRdonly.rdonly_specOK,
+    ``Klean.DynptrRdonly.rdonly_spec,
+    ``Klean.DynptrRdonly.rdonly_safe,
+    ``Klean.DynptrSizeof.size_specOK,
+    ``Klean.DynptrSizeof.size_spec,
+    ``Klean.DynptrSizeof.size_safe,
+    ``Klean.DynptrSet.rdonlySet_specOK,
+    ``Klean.DynptrSet.rdonlySet_spec,
+    ``Klean.DynptrSet.rdonlySet_safe,
+    ``Klean.DynptrSet.typeSet_specOK,
+    ``Klean.DynptrSet.typeSet_spec,
+    ``Klean.DynptrSet.typeSet_safe,
+    ``Klean.NonVacuity.setType_pre_reached,
+    ``Klean.RingbufTotal.total_specOK,
+    ``Klean.RingbufTotal.total_spec,
+    ``Klean.RingbufTotal.total_safe,
+    ``Klean.NonVacuity.total_pre_reached,
+    ``Klean.MinUl.min_specOK,
+    ``Klean.MinUl.min_spec,
+    ``Klean.MinUl.min_safe,
+    ``Klean.NonVacuity.min_pre_reached,
+    ``Klean.RingbufAvail.avail_specOK,
+    ``Klean.RingbufAvail.avail_spec,
+    ``Klean.RingbufAvail.avail_safe,
+    ``Klean.RingbufAvail.minAvail_specOK,
+    ``Klean.RingbufAvail.minAvail_spec,
+    ``Klean.RingbufAvail.minAvail_safe,
+    ``Klean.NonVacuity.avail_pre_reached,
+    ``Klean.NonVacuity.set_pre_reached,
+    ``Klean.NonVacuity.rdonly_pre_reached,
+    ``Klean.NonVacuity.size_pre_reached]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} statements)"

@@ -1,0 +1,696 @@
+import SafeCompCert.CsemDirect.Exec.Run
+import SafeCompCert.CsemDirect.LocalStore.LibcHides
+import SafeCompCert.NameIdent
+import Klean.Proofs.Bounds
+import Klean.Testing.BoundsProg
+import Klean.Testing.RingProg
+import Klean.Proofs.KernelHelpers
+import Klean.Proofs.DynptrSize
+import Klean.Proofs.DynptrRdonly
+import Klean.Proofs.DynptrSizeof
+import Klean.Proofs.DynptrSet
+import Klean.Proofs.RingbufTotal
+import Klean.Proofs.MinUl
+import Klean.Proofs.RingbufAvail
+import Klean.Testing.MinUlProg
+import Klean.Testing.RingbufTotalProg
+import Klean.Testing.DynptrSetProg
+import Klean.Testing.DynptrSizeofProg
+import Klean.Testing.DynptrRdonlyProg
+import Klean.Testing.RingbufRoundProg
+import Klean.Testing.DynptrSizeProg
+import Klean.Proofs.RingbufSpace
+import Klean.Testing.RingbufSpaceProg
+import Klean.Proofs.Posix
+import SafeCompCert.CsemDirect.Exec.Libc
+import Klean.Testing.PosixProg
+
+/-!
+ProofCert non-vacuity witnesses: reachable, returning calls satisfying the
+preconditions of the proved C statements (`CSem_fun_pre_reached`), checked in the
+kernel via `Exec.checkPreReachedId`.
+-/
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec
+open SafeCompCert.NameIdent
+
+/-- Any external specification (none is called before the reached call). -/
+def anySpec : ExtSpec := ⟨fun _ _ _ _ _ _ _ _ => False, fun _ _ _ _ _ _ _ _ => False⟩
+
+/-- Argument check for `clamp_nonneg` called from `main` (argument `-3`). -/
+def argMinus3 (_m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vint v :: [] => decide (v = (Wrd.repr 32 (-3) : Wrd 32))
+  | _ => false
+
+theorem argMinus3_sound (m : Mem) (args : List Val) (h : argMinus3 m args = true) :
+    ∃ x : Int, Klean.Bounds.clampSpec.Pre m args x := by
+  unfold argMinus3 at h
+  split at h
+  · rename_i _ ha
+    have h' : ha = (Wrd.repr 32 (-3) : Wrd 32) := of_decide_eq_true h
+    refine ⟨-3, by constructor <;> decide, by simp [h']⟩
+  · cases h
+
+/-- A reachable call of `clamp_nonneg` satisfying its precondition returns. -/
+theorem clamp_check :
+    checkPreReachedId noExt Klean.Testing.Bounds.p
+      (NameIdent.ofString "clamp_nonneg") argMinus3 20 20 = true := by
+  decide +kernel
+
+theorem clamp_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.Bounds.p "clamp_nonneg" Klean.Bounds.clampSpec.Pre :=
+  preReached_of_check (noExt_sound S) argMinus3_sound clamp_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.NameIdent
+
+/-- Argument check for `slot_ok` called from `main` (`2, 4`). -/
+def argSlot (_m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vint a :: (Val.Vint b :: []) =>
+      decide (a = (Wrd.repr 32 2 : Wrd 32) ∧ b = (Wrd.repr 32 4 : Wrd 32))
+  | _ => false
+
+theorem argSlot_sound (m : Mem) (args : List Val) (h : argSlot m args = true) :
+    ∃ x : Int × Int, Klean.Bounds.slotSpec.Pre m args x := by
+  unfold argSlot at h
+  split at h
+  · rename_i a b
+    rcases of_decide_eq_true h with ⟨h1, h2⟩
+    refine ⟨(2, 4), ?_, ?_, ?_⟩
+    · constructor <;> decide
+    · constructor <;> decide
+    · simp [h1, h2]
+  · cases h
+
+theorem slot_check :
+    checkPreReachedId noExt Klean.Testing.Bounds.p
+      (NameIdent.ofString "slot_ok") argSlot 50 50 = true := by
+  decide +kernel
+
+theorem slot_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.Bounds.p "slot_ok" Klean.Bounds.slotSpec.Pre :=
+  preReached_of_check (noExt_sound S) argSlot_sound slot_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.NameIdent
+
+/-- Structural equality on `Val` (no `DecidableEq` instance in CompCert). -/
+def valEq : Val → Val → Bool
+  | .Vint a, .Vint b => a == b
+  | .Vlong a, .Vlong b => a == b
+  | .Vptr a1 o1, .Vptr a2 o2 => a1 == a2 && o1 == o2
+  | .Vundef, .Vundef => true
+  | .Vfloat a, .Vfloat b => a == b
+  | .Vsingle a, .Vsingle b => a == b
+  | _, _ => false
+
+theorem valEq_eq {a b : Val} (h : valEq a b = true) : a = b := by
+  cases a <;> cases b <;> simp_all [valEq]
+
+/-- Argument check for `mask_slot` called from `main` (`7, 15`). -/
+def argMask (_m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vint a :: (Val.Vint b :: []) =>
+      decide (a = (Wrd.repr 32 7 : Wrd 32) ∧ b = (Wrd.repr 32 15 : Wrd 32))
+  | _ => false
+
+theorem argMask_sound (m : Mem) (args : List Val) (h : argMask m args = true) :
+    ∃ x : Int × Int, Klean.Bounds.maskSpec.Pre m args x := by
+  unfold argMask at h
+  split at h
+  · rename_i a b
+    rcases of_decide_eq_true h with ⟨h1, h2⟩
+    refine ⟨(7, 15), ?_, ?_, ?_⟩
+    · constructor <;> decide
+    · constructor <;> decide
+    · simp [h1, h2]
+  · cases h
+
+theorem mask_check :
+    checkPreReachedId noExt Klean.Testing.Ring.p
+      (NameIdent.ofString "mask_slot") argMask 50 50 = true := by
+  decide +kernel
+
+theorem mask_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.Ring.p "mask_slot" Klean.Bounds.maskSpec.Pre :=
+  preReached_of_check (noExt_sound S) argMask_sound mask_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.NameIdent
+
+/-- Argument check for `bpf_ringbuf_round_up_hdr_len` from `main` (argument 8). -/
+def argRound (_m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vint v :: [] => decide (v = (Wrd.repr 32 8 : Wrd 32))
+  | _ => false
+
+theorem argRound_sound (m : Mem) (args : List Val) (h : argRound m args = true) :
+    ∃ x : Int, Klean.KernelHelpers.Round.roundSpec.Pre m args x := by
+  unfold argRound at h
+  split at h
+  · rename_i a
+    have hv : a = (Wrd.repr 32 8 : Wrd 32) := of_decide_eq_true h
+    refine ⟨8, by constructor <;> decide, by simp [hv], rfl⟩
+  · cases h
+
+theorem round_check :
+    checkPreReachedId noExt Klean.Testing.RingbufRound.p
+      (NameIdent.ofString "bpf_ringbuf_round_up_hdr_len") argRound 50 50 = true := by
+  decide +kernel
+
+theorem round_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufRound.p "bpf_ringbuf_round_up_hdr_len"
+      Klean.KernelHelpers.Round.roundSpec.Pre :=
+  preReached_of_check (noExt_sound S) argRound_sound round_check
+
+/-- Argument check for `bpf_dynptr_check_size` from `main` (argument 16). -/
+def argDynptr (_m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vlong v :: [] => decide (v = (Wrd.repr 64 16 : Wrd 64))
+  | _ => false
+
+theorem argDynptr_sound (m : Mem) (args : List Val) (h : argDynptr m args = true) :
+    ∃ x : Int, Klean.DynptrSize.smallSpec.Pre m args x := by
+  unfold argDynptr at h
+  split at h
+  · rename_i a
+    have hv : a = (Wrd.repr 64 16 : Wrd 64) := of_decide_eq_true h
+    refine ⟨16, by constructor <;> decide, by simp [hv], rfl⟩
+  · cases h
+
+theorem dynptr_check :
+    checkPreReachedId noExt Klean.Testing.DynptrSize.p
+      (NameIdent.ofString "bpf_dynptr_check_size") argDynptr 50 50 = true := by
+  decide +kernel
+
+theorem dynptr_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.DynptrSize.p "bpf_dynptr_check_size"
+      Klean.DynptrSize.smallSpec.Pre :=
+  preReached_of_check (noExt_sound S) argDynptr_sound dynptr_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.NameIdent
+
+/-- Load check: the 64-bit load equals `Val.Vlong 15`. -/
+def loadIs15 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong 15)
+  | none => false
+
+theorem loadIs15_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIs15 m b o = true) : Mem.load .Mint64 m b o = some (Val.Vlong 15) := by
+  unfold loadIs15 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong 15 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+/-- Load check: the 32-bit load equals `Val.Vint 0`. -/
+def loadIs0 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint 0)
+  | none => false
+
+theorem loadIs0_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIs0 m b o = true) : Mem.load .Mint32 m b o = some (Val.Vint 0) := by
+  unfold loadIs0 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint 0 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+/-- Argument/memory check for `bpf_ringbuf_has_space` reached from `main`:
+`rb = &rb_local`, positions `4, 0, 0`, `mask = 15`, `overwrite_mode = 0`. -/
+def argSpace (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: Val.Vlong np :: Val.Vlong cp :: (Val.Vlong pp :: []) =>
+      decide (np = (Wrd.repr 64 4 : Wrd 64) ∧ cp = 0 ∧ pp = 0) &&
+        decide (b < m.nextblock) &&
+        loadIs15 m b (Ptrofs.unsigned ofs) &&
+        loadIs0 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8)))
+  | _ => false
+
+theorem argSpace_sound (m : Mem) (args : List Val) (h : argSpace m args = true) :
+    ∃ x : Int, Klean.RingbufSpace.spaceSpec.Pre m args x := by
+  unfold argSpace at h
+  split at h
+  · rename_i b ofs np cp pp
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨⟨hnp, hcp, hpp⟩, hb⟩, hmask⟩, hover⟩
+    subst hnp; subst hcp; subst hpp
+    exact ⟨1, b, ofs, rfl, hb, loadIs15_sound hmask, loadIs0_sound hover⟩
+  · simp_all
+
+theorem space_check :
+    checkPreReachedId noExt Klean.Testing.RingbufSpace.p
+      (NameIdent.ofString "bpf_ringbuf_has_space") argSpace 200 200 = true := by
+  decide +kernel
+
+theorem space_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufSpace.p "bpf_ringbuf_has_space"
+      Klean.RingbufSpace.spaceSpec.Pre :=
+  preReached_of_check (noExt_sound S) argSpace_sound space_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.NameIdent
+
+/-- Read one byte of the string at block 20 (string literal in the initial memory). -/
+def byteAt (m : Mem) (o : Int) : Option Byte :=
+  match Mem.loadbytes m 20 o 1 with
+  | some [Memval.Byte c] => some c
+  | _ => none
+
+/-- Argument check for `str_len` reached from `main`: one pointer (block 20, offset
+0) to the NUL-terminated literal `"abc"` (bytes 97, 98, 99, 0). -/
+def argStr (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: [] =>
+      decide (ofs = 0 && b = 20) &&
+        (byteAt m 0 == some 97) && (byteAt m 1 == some 98) &&
+        (byteAt m 2 == some 99) && (byteAt m 3 == some 0)
+  | _ => false
+
+theorem byteAt_eq {m : Mem} {o : Int} {c : Byte} (h : byteAt m o = some c) :
+    Mem.loadbytes m 20 o 1 = some [Memval.Byte c] := by
+  unfold byteAt at h
+  split at h
+  · rename_i hv
+    simp only [Option.some.injEq] at h
+    subst h
+    exact hv
+  · cases h
+
+theorem argStr_sound (m : Mem) (args : List Val) (h : argStr m args = true) :
+    ∃ x : Nat, Klean.Posix.strlenCallSpec.Pre m args x := by
+  unfold argStr at h
+  match args with
+  | [] => simp at h
+  | [Val.Vint _] => simp at h
+  | [Val.Vlong _] => simp at h
+  | [Val.Vfloat _] => simp at h
+  | [Val.Vsingle _] => simp at h
+  | [Val.Vundef] => simp at h
+  | [Val.Vptr b ofs] =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    rcases h with ⟨⟨⟨⟨⟨hofs, hb'⟩, h1⟩, h2⟩, h3⟩, h4⟩
+    subst hofs; subst hb'
+    refine ⟨3, 20, 0, rfl, ?_⟩
+    have l1 := byteAt_eq h1
+    have l2 := byteAt_eq h2
+    have l3 := byteAt_eq h3
+    have l4 := byteAt_eq h4
+    simp only [Ptrofs.unsigned, Wrd.unsigned]
+    constructor
+    · intro i hi
+      have hsplit : i = 0 ∨ i = 1 ∨ i = 2 := by omega
+      rcases hsplit with rfl | rfl | rfl
+      · exact ⟨97, by decide, by simpa using l1⟩
+      · exact ⟨98, by decide, by simpa using l2⟩
+      · exact ⟨99, by decide, by simpa using l3⟩
+    · simpa using l4
+  | _ :: _ :: _ => simp at h
+
+theorem strlen_check :
+    checkPreReachedId (libcExt 64) Klean.Testing.Posix.p
+      (NameIdent.ofString "str_len") argStr 200 200 = true := by
+  decide +kernel
+
+theorem strlen_pre_reached (S : ExtSpec) (hS : HasStrlen S) :
+    FunPreReached S Klean.Testing.Posix.p "str_len" Klean.Posix.strlenCallSpec.Pre :=
+  preReached_of_check (libcExt_sound hS 64) argStr_sound strlen_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.NameIdent
+
+/-- Load check: the 32-bit load equals `Val.Vint 2147483648` (read-only bit). -/
+def loadIsRdonly (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint (Wrd.repr 32 2147483648))
+  | none => false
+
+theorem loadIsRdonly_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsRdonly m b o = true) :
+    Mem.load .Mint32 m b o = some (Val.Vint (Wrd.repr 32 2147483648)) := by
+  unfold loadIsRdonly at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint (Wrd.repr 32 2147483648) := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+/-- Argument/memory check for `__bpf_dynptr_is_rdonly` reached from `main`:
+`ptr = &p_local`, with `size = 0x80000000` at offset 8. -/
+def argRdonly (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: [] =>
+      decide (b < m.nextblock) &&
+        loadIsRdonly m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8)))
+  | _ => false
+
+theorem argRdonly_sound (m : Mem) (args : List Val) (h : argRdonly m args = true) :
+    ∃ x : Int, Klean.DynptrRdonly.rdonlySpec.Pre m args x := by
+  unfold argRdonly at h
+  split at h
+  · rename_i b ofs
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨hb, hsize⟩
+    exact ⟨1, b, ofs, rfl, hb, loadIsRdonly_sound hsize⟩
+  · simp_all
+
+theorem rdonly_check :
+    checkPreReachedId noExt Klean.Testing.DynptrRdonly.p
+      (NameIdent.ofString "__bpf_dynptr_is_rdonly") argRdonly 200 200 = true := by
+  decide +kernel
+
+theorem rdonly_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.DynptrRdonly.p "__bpf_dynptr_is_rdonly"
+      Klean.DynptrRdonly.rdonlySpec.Pre :=
+  preReached_of_check (noExt_sound S) argRdonly_sound rdonly_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.NameIdent
+
+/-- Load check: the 32-bit load equals `Val.Vint 268435472` (type LOCAL, size 16). -/
+def loadIsLocal (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint (Wrd.repr 32 268435472))
+  | none => false
+
+theorem loadIsLocal_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsLocal m b o = true) :
+    Mem.load .Mint32 m b o = some (Val.Vint (Wrd.repr 32 268435472)) := by
+  unfold loadIsLocal at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint (Wrd.repr 32 268435472) := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+/-- Argument/memory check for `__bpf_dynptr_size` reached from `main`:
+`ptr = &p_local` with `size = 0x10000010` at offset 8. -/
+def argSize (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: [] =>
+      decide (b < m.nextblock) &&
+        loadIsLocal m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8)))
+  | _ => false
+
+theorem argSize_sound (m : Mem) (args : List Val) (h : argSize m args = true) :
+    ∃ x : Int, Klean.DynptrSizeof.sizeSpec.Pre m args x := by
+  unfold argSize at h
+  split at h
+  · rename_i b ofs
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨hb, hsize⟩
+    exact ⟨1, b, ofs, rfl, hb, loadIsLocal_sound hsize⟩
+  · simp_all
+
+theorem size_check :
+    checkPreReachedId noExt Klean.Testing.DynptrSizeof.p
+      (NameIdent.ofString "__bpf_dynptr_size") argSize 200 200 = true := by
+  decide +kernel
+
+theorem size_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.DynptrSizeof.p "__bpf_dynptr_size"
+      Klean.DynptrSizeof.sizeSpec.Pre :=
+  preReached_of_check (noExt_sound S) argSize_sound size_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.NameIdent
+
+/-- Load check: the 32-bit load equals `Val.Vint 3`. -/
+def loadIs3 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint (Wrd.repr 32 3))
+  | none => false
+
+theorem loadIs3_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIs3 m b o = true) : Mem.load .Mint32 m b o = some (Val.Vint (Wrd.repr 32 3)) := by
+  unfold loadIs3 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint (Wrd.repr 32 3) := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+/-- Argument/permission check for `bpf_dynptr_set_rdonly` reached from `main`:
+`ptr = &p_local` with `size = 3` and a writable `size` field. -/
+def argSetRdonly (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: [] =>
+      decide (b < m.nextblock) &&
+        loadIs3 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8))) &&
+        (Mem.validAccess m .Mint32 b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8)))
+          .Writable)
+  | _ => false
+
+theorem argSetRdonly_sound (m : Mem) (args : List Val) (h : argSetRdonly m args = true) :
+    ∃ x : Int, Klean.DynptrSet.rdonlySetSpec.Pre m args x := by
+  unfold argSetRdonly at h
+  split at h
+  · rename_i b ofs
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨hb, hsize⟩, hva⟩
+    exact ⟨1, b, ofs, rfl, hb, loadIs3_sound hsize, hva⟩
+  · simp_all
+
+theorem set_check :
+    checkPreReachedId noExt Klean.Testing.DynptrSet.p
+      (NameIdent.ofString "bpf_dynptr_set_rdonly") argSetRdonly 200 200 = true := by
+  decide +kernel
+
+theorem set_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.DynptrSet.p "bpf_dynptr_set_rdonly"
+      Klean.DynptrSet.rdonlySetSpec.Pre :=
+  preReached_of_check (noExt_sound S) argSetRdonly_sound set_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.NameIdent
+
+/-- Argument check for `bpf_dynptr_set_type` reached from `main`:
+`ptr = &q_local` with `size = 3`, `type = 1`, writable `size` field. -/
+def argSetType (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: (Val.Vint n :: []) =>
+      decide (b < m.nextblock) && decide (n = (Wrd.repr 32 1 : Wrd 32)) &&
+        loadIs3 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8))) &&
+        (Mem.validAccess m .Mint32 b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8)))
+          .Writable)
+  | _ => false
+
+theorem argSetType_sound (m : Mem) (args : List Val) (h : argSetType m args = true) :
+    ∃ x : Int, Klean.DynptrSet.typeSetSpec.Pre m args x := by
+  unfold argSetType at h
+  split at h
+  · rename_i b ofs n
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨hb, hn⟩, hsize⟩, hva⟩
+    subst hn
+    exact ⟨1, b, ofs, rfl, hb, loadIs3_sound hsize, hva⟩
+  · simp_all
+
+theorem setType_check :
+    checkPreReachedId noExt Klean.Testing.DynptrSet.p
+      (NameIdent.ofString "bpf_dynptr_set_type") argSetType 200 200 = true := by
+  decide +kernel
+
+theorem setType_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.DynptrSet.p "bpf_dynptr_set_type"
+      Klean.DynptrSet.typeSetSpec.Pre :=
+  preReached_of_check (noExt_sound S) argSetType_sound setType_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.CsemDirect.WP SafeCompCert.NameIdent
+
+/-- Load check: the 64-bit load equals `Val.Vlong 15`. -/
+def loadIs15' (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong 15)
+  | none => false
+
+theorem loadIs15'_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIs15' m b o = true) : Mem.load .Mint64 m b o = some (Val.Vlong 15) := by
+  unfold loadIs15' at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong 15 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+/-- Argument check for `ringbuf_total_data_sz` reached from `main`:
+`rb = &rb_local` with `mask = 15`. -/
+def argTotal (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: [] =>
+      decide (b < m.nextblock) && loadIs15' m b (Ptrofs.unsigned ofs)
+  | _ => false
+
+theorem argTotal_sound (m : Mem) (args : List Val) (h : argTotal m args = true) :
+    ∃ x : Int, Klean.RingbufTotal.totalSpec.Pre m args x := by
+  unfold argTotal at h
+  split at h
+  · rename_i b ofs
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨hb, hmask⟩
+    exact ⟨1, b, ofs, rfl, hb, loadIs15'_sound hmask⟩
+  · simp_all
+
+theorem total_check :
+    checkPreReachedId noExt Klean.Testing.RingbufTotal.p
+      (NameIdent.ofString "ringbuf_total_data_sz") argTotal 200 200 = true := by
+  decide +kernel
+
+theorem total_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufTotal.p "ringbuf_total_data_sz"
+      Klean.RingbufTotal.totalSpec.Pre :=
+  preReached_of_check (noExt_sound S) argTotal_sound total_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.CsemDirect.WP SafeCompCert.NameIdent
+
+/-- Argument check for `min_ul` reached from `main`: two `unsigned long`s
+`a = 8`, `b = 4`. -/
+def argMin (_m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vlong a :: (Val.Vlong b :: []) =>
+      decide (a = (Wrd.repr 64 8 : Wrd 64) ∧ b = (Wrd.repr 64 4 : Wrd 64))
+  | _ => false
+
+theorem argMin_sound (m : Mem) (args : List Val) (h : argMin m args = true) :
+    ∃ x : Int × Int, Klean.MinUl.minSpec.Pre m args x := by
+  unfold argMin at h
+  split at h
+  · rename_i a b
+    simp only [decide_eq_true_eq] at h
+    rcases h with ⟨ha, hb⟩
+    subst ha; subst hb
+    exact ⟨(8, 4), by constructor <;> decide, by constructor <;> decide, rfl⟩
+  · simp_all
+
+theorem min_check :
+    checkPreReachedId noExt Klean.Testing.MinUl.p
+      (NameIdent.ofString "min_ul") argMin 200 200 = true := by
+  decide +kernel
+
+theorem min_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.MinUl.p "min_ul"
+      Klean.MinUl.minSpec.Pre :=
+  preReached_of_check (noExt_sound S) argMin_sound min_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.CsemDirect.WP SafeCompCert.NameIdent
+
+def loadIsIs0 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint 0)
+  | none => false
+
+theorem loadIsIs0_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsIs0 m b o = true) : Mem.load .Mint32 m b o = some (Val.Vint 0) := by
+  unfold loadIsIs0 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint 0 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def loadIsL0 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong 0)
+  | none => false
+
+theorem loadIsL0_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsL0 m b o = true) : Mem.load .Mint64 m b o = some (Val.Vlong 0) := by
+  unfold loadIsL0 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong 0 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def loadIsL12 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong 12)
+  | none => false
+
+theorem loadIsL12_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsL12 m b o = true) : Mem.load .Mint64 m b o = some (Val.Vlong 12) := by
+  unfold loadIsL12 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong 12 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def argAvail (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: [] =>
+      decide (b < m.nextblock) &&
+        loadIsIs0 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8))) &&
+        loadIsL0 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 16))) &&
+        loadIsL12 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 24)))
+  | _ => false
+
+theorem argAvail_sound (m : Mem) (args : List Val) (h : argAvail m args = true) :
+    ∃ x : Int, Klean.RingbufAvail.availSpec.Pre m args x := by
+  unfold argAvail at h
+  split at h
+  · rename_i b ofs
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨hb, hov⟩, hcons⟩, hprod⟩
+    exact ⟨1, b, ofs, rfl, hb, loadIsIs0_sound hov, loadIsL0_sound hcons,
+      loadIsL12_sound hprod⟩
+  · simp_all
+
+theorem avail_check :
+    checkPreReachedId noExt Klean.Testing.RingbufAvail.p
+      (NameIdent.ofString "ringbuf_avail_data_sz") argAvail 400 400 = true := by
+  decide +kernel
+
+theorem avail_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufAvail.p "ringbuf_avail_data_sz"
+      Klean.RingbufAvail.availSpec.Pre :=
+  preReached_of_check (noExt_sound S) argAvail_sound avail_check
+
+end Klean.NonVacuity

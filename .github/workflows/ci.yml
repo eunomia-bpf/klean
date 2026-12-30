@@ -28,4 +28,10 @@ jobs:
           bash c/falsify.sh c/kernel/ringbuf_space.c c/kernel/harness_space.c /tmp/klean-ringspace
           bash c/falsify.sh c/kernel/ringbuf_round.c c/kernel/harness_round.c /tmp/klean-round
           bash c/falsify.sh c/kernel/dynptr_size.c c/kernel/harness_dynptr.c /tmp/klean-dynptr
+          bash c/falsify.sh c/kernel/dynptr_rdonly.c c/kernel/harness_rdonly.c /tmp/klean-rdonly
+          bash c/falsify.sh c/kernel/dynptr_sizeof.c c/kernel/harness_sizeof.c /tmp/klean-sizeof
+          bash c/falsify.sh c/kernel/dynptr_set.c c/kernel/harness_set.c /tmp/klean-set
+          bash c/falsify.sh c/kernel/ringbuf_total.c c/kernel/harness_total.c /tmp/klean-total
+          bash c/falsify.sh c/kernel/min_ul.c c/kernel/harness_min.c /tmp/klean-min
+          bash c/falsify.sh c/kernel/ringbuf_avail.c c/kernel/harness_avail.c /tmp/klean-avail
           ! bash c/falsify.sh c/bounds_bug.c c/harness_bounds.c /tmp/klean-bug

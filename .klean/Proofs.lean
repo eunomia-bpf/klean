@@ -4,6 +4,7 @@ klean proof bundle. Each statement is checked by `AxiomGate`.
 import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
+import Klean.BpfLean
 import Klean.Proofs.RingbufSpaceStatements
 import Klean.Proofs.RingbufSpaceGenStatements
 import Klean.Proofs.KernelHelpers

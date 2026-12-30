@@ -2,6 +2,7 @@ import Klean.AxiomGate
 import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
+import Klean.BpfLean
 import Klean.BPF
 import Klean.Proofs.RingbufSpaceStatements
 import Klean.Proofs.RingbufSpaceGenStatements
@@ -29,6 +30,10 @@ open Lean
     ``Klean.Posix.str_len_spec,
     ``Klean.Posix.str_len_safe,
     ``Klean.BPF.work_callback_not_freed,
+    ``Klean.BpfLean.mapLookup_no_fault,
+    ``Klean.BpfLean.availOracle_step,
+    ``Klean.BpfLean.helper_functional,
+    ``Klean.BpfLean.reach_call,
     ``Klean.BPF.work_not_freed,
     ``Klean.BPF.reserve_ok,
     ``Klean.BPF.queue_complete_rc,

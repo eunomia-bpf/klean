@@ -21,7 +21,7 @@ def free : Contract :=
 
 def boundsCheck : Contract :=
   ⟨"bounds_check",
-   "pure predicate: index in [0, len) implies no out-of-bounds access",
+   "pure predicate: index in [0, len) implies no out-of-bounds access (EnvSpec.Models.boundsCheck_sound)",
    .verified⟩
 
 def calloc : Contract :=

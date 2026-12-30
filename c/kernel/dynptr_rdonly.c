@@ -1,6 +1,5 @@
 #include <stdint.h>
 typedef uint32_t u32;
-typedef _Bool bool;
 struct bpf_dynptr_kern {
   void *data;
   u32 size;
@@ -8,7 +7,7 @@ struct bpf_dynptr_kern {
 } __attribute__((aligned(8)));
 /* Extract of kernel/bpf/helpers.c `__bpf_dynptr_is_rdonly`:
  * returns ptr->size & DYNPTR_RDONLY_BIT (BIT(31)) as a bool. */
-bool __bpf_dynptr_is_rdonly(const struct bpf_dynptr_kern *ptr)
+_Bool __bpf_dynptr_is_rdonly(const struct bpf_dynptr_kern *ptr)
 {
   return ptr->size & (1u << 31);
 }

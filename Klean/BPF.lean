@@ -218,6 +218,36 @@ theorem hasSpace_non_overwrite {mask newProd cons pend : Nat}
   · cases h2
   · exact ⟨h1, h2⟩
 
+/-- Availability as computed by `ringbuf_avail_data_sz` (`kernel/bpf/ringbuf.c`):
+non-overwrite is the unconsumed span; overwrite is the smaller span limited
+by the overwrite position. -/
+def availData (cons prod over : Nat) (overwrite : Bool) : Nat :=
+  if overwrite then min (prod - cons) (prod - over) else prod - cons
+
+/-- `ringbuf_map_poll_user`: a non-overwrite ring with capacity `mask + 1`
+signals writable exactly when the span leaves room (`≤ mask`). -/
+theorem avail_lt_total_non_overwrite {mask prod cons : Nat} :
+    availData cons prod 0 false < mask + 1 ↔ prod - cons ≤ mask := by
+  unfold availData
+  simp only [Bool.false_eq_true, ite_false]
+  omega
+
+/-- Space left in a ring is `capacity - live span`: poll-user's condition is
+room for one more byte. -/
+theorem avail_room_non_overwrite {mask prod cons : Nat} :
+    mask + 1 - availData cons prod 0 false = mask + 1 - (prod - cons) := by
+  simp [availData]
+
+theorem availData_le_used (cons prod over : Nat) (ow : Bool) :
+    availData cons prod over ow ≤ prod - cons := by
+  unfold availData
+  split
+  · exact Nat.min_le_left _ _
+  · omega
+
+theorem availData_overwrite_min (cons prod over : Nat) :
+    availData cons prod over true = min (prod - cons) (prod - over) := rfl
+
 /-! ## map-in-map + `bpf_wq` asynchronous callback refcount -/
 
 /-- A map-in-map object with an owner reference count and pending work items. -/

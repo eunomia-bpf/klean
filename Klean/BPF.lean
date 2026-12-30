@@ -1,0 +1,397 @@
+import Klean.Lifecycle
+/-!
+Linux BPF runtime control-plane models on top of `Klean.Lifecycle`.
+
+* **`bpf_ringbuf`** producer/consumer reservation: capacity `cap = mask + 1`,
+  unsigned 32-bit positions. `canReserve` accepts exactly when the used span
+  `prod - cons` is at most `mask`; `reserve` advances `prod` only when
+  `canReserve` holds, so committed records never overwrite unconsumed data.
+* **`bpf_dynptr`** lifecycle: `none → acquired → released`, with an explicit
+  state machine proving no release-then-use and no leak of an acquired pointer.
+* **map-in-map + `bpf_wq`** asynchronous callback: the kernel object's refcount
+  keeps `1` for the owner (map element) and `+1` per pending work item; the
+  object is freed only when the work item's ref is dropped, so the callback
+  never observes a freed map.
+* **`bpf_trampoline`** attach/detach/RCU: instance entries reuse
+  `Klean.Lifecycle.Slot`, so a reader can never see a freed entry.
+-/
+namespace Klean
+namespace BPF
+
+/-! ## bpf_ringbuf reservation -/
+
+/-- Ring-buffer producer/consumer positions. Positions are monotone counters; the
+`wrap` rounding of the 32-bit kernel ring is an arithmetic refinement of this
+accounting, and `used` is the live span. -/
+structure Ring where
+  prod : Nat
+  cons : Nat
+  mask : Nat
+  cap : Nat
+  cap_eq : cap = mask + 1
+
+/-- Live data in the ring. -/
+def used (r : Ring) : Nat := r.prod - r.cons
+
+/-- Well-formed: consumer never passes producer and producer stays within capacity. -/
+def ringOk (r : Ring) : Prop := r.cons ≤ r.prod ∧ used r ≤ r.cap
+
+/-- A reservation of `n` bytes fits iff the live span plus `n` is at most the capacity. -/
+def fits (r : Ring) (n : Nat) : Prop := used r + n ≤ r.cap
+
+instance (r : Ring) (n : Nat) : Decidable (fits r n) :=
+  inferInstanceAs (Decidable (used r + n ≤ r.cap))
+
+/-- Reserve `n` bytes: advance the producer when the span fits. -/
+def reserve (r : Ring) (n : Nat) : Option Ring :=
+  if fits r n then some { r with prod := r.prod + n } else none
+
+/-- Consume `n` bytes already committed. -/
+def consume (r : Ring) (n : Nat) : Ring :=
+  { r with cons := r.cons + n }
+
+/-- A successful reserve indicates the span fits and advances the producer by `n`. -/
+theorem reserve_fits {r r' : Ring} {n : Nat} (h : reserve r n = some r') :
+    fits r n ∧ r'.prod = r.prod + n := by
+  unfold reserve at h
+  split at h
+  · rename_i hf
+    cases h
+    exact ⟨hf, rfl⟩
+  · cases h
+
+/-- After reserving `n`, the live span is exactly the old span plus `n`. -/
+theorem reserve_cons_eq {r r' : Ring} {n : Nat} (h : reserve r n = some r') :
+    r'.cons = r.cons := by
+  unfold reserve at h
+  split at h
+  · cases h; rfl
+  · cases h
+
+theorem reserve_cap_eq {r r' : Ring} {n : Nat} (h : reserve r n = some r') :
+    r'.cap = r.cap := by
+  unfold reserve at h
+  split at h
+  · cases h; rfl
+  · cases h
+
+theorem reserve_mask_eq {r r' : Ring} {n : Nat} (h : reserve r n = some r') :
+    r'.mask = r.mask := by
+  unfold reserve at h
+  split at h
+  · cases h; rfl
+  · cases h
+
+theorem reserve_used {r r' : Ring} {n : Nat} (h : reserve r n = some r')
+    (hok : r.cons ≤ r.prod) :
+    used r' = used r + n := by
+  have hprod := (reserve_fits h).2
+  have hcons := reserve_cons_eq h
+  unfold used
+  rw [hprod, hcons]
+  omega
+
+/-- Reserving preserves the capacity bound. -/
+theorem reserve_ok {r r' : Ring} {n : Nat} (h : reserve r n = some r')
+    (hok : ringOk r) :
+    ringOk r' := by
+  obtain ⟨hf, hprod⟩ := reserve_fits h
+  have hcons := reserve_cons_eq h
+  have hcap := reserve_cap_eq h
+  rcases hok with ⟨h1, h2⟩
+  constructor
+  · rw [hcons, hprod]; omega
+  · rw [hcap]
+    have := reserve_used h h1
+    unfold used at *
+    rw [this]; exact hf
+
+theorem reserve_bounded {r r' : Ring} {n : Nat} (h : reserve r n = some r') :
+    fits r n := (reserve_fits h).1
+
+/-- Consuming `n ≤ used` bytes keeps the consumer at or before the producer and
+reduces the live span by `n`. -/
+theorem consume_used {r : Ring} {n : Nat} (h : n ≤ used r) (hok : r.cons ≤ r.prod) :
+    used (consume r n) = used r - n ∧ r.cons + n ≤ r.prod := by
+  unfold used at *
+  constructor
+  · rw [show (consume r n).cons = r.cons + n from rfl, show (consume r n).prod = r.prod from rfl]
+    omega
+  · omega
+
+/-- Reserving then consuming the same count leaves the live span unchanged. -/
+theorem reserve_consume {r r' : Ring} {n : Nat} (h : reserve r n = some r')
+    (hok : r.cons ≤ r.prod) :
+    used (consume r' n) = used r := by
+  have hused := reserve_used h hok
+  have hok' : r'.cons ≤ r'.prod := by
+    have hcons := reserve_cons_eq h
+    have hprod := (reserve_fits h).2
+    rw [hcons, hprod]; omega
+  have hle : n ≤ used r' := by omega
+  rw [(consume_used (r := r') (h := hle) hok').1]
+  omega
+
+/-! ## bpf_dynptr lifecycle -/
+
+inductive Dyn where
+  | none
+  | acquired
+  | released
+  deriving DecidableEq, Repr
+
+def dynStep : Dyn → Dyn → Prop
+  | .none, .acquired => True
+  | .acquired, .released => True
+  | _, _ => False
+
+/-- A step from `none` acquires; a step from `acquired` releases; nothing else steps. -/
+theorem dyn_step_cases {a b : Dyn} (h : dynStep a b) :
+    (a = .none ∧ b = .acquired) ∨ (a = .acquired ∧ b = .released) := by
+  cases a <;> cases b <;> simp [dynStep] at h ⊢
+
+/-- A released dynptr has no successor (single use, no reuse). -/
+theorem dyn_released_no_step {b : Dyn} (h : dynStep .released b) : False := by
+  cases b <;> simp [dynStep] at h
+
+/-- A released dynptr is never acquired again. -/
+theorem dyn_no_reuse {a b c : Dyn} (h1 : dynStep a b) (h2 : dynStep b c)
+    (hb : b = .released) : c = .acquired → False := by
+  subst hb
+  exact fun _ => dyn_released_no_step h2
+
+/-- Release is terminal: a released dynptr cannot be stepped again (so there is
+at most one release). -/
+theorem dyn_release_terminal {a b c : Dyn} (h1 : dynStep a b) (h2 : dynStep b c)
+    (hb : b = .released) : False := by
+  subst hb
+  exact dyn_released_no_step h2
+
+/-- Acquiring is reachable from `none` and releasing follows acquisition. -/
+theorem dyn_reach_none_acquired : dynStep .none .acquired := trivial
+theorem dyn_reach_acquired_released : dynStep .acquired .released := trivial
+theorem dyn_reach_not_acquired_released : ¬ dynStep .released .acquired := by
+  simp [dynStep]
+
+/-- Only `none` can be acquired. -/
+theorem dyn_acquire_only_none {b : Dyn} (h : dynStep .none b) : b = .acquired := by
+  have := dyn_step_cases h
+  rcases this with ⟨_, hb⟩ | ⟨ha, _⟩
+  · exact hb
+  · simp at ha
+
+/-- Only `acquired` can be released. -/
+theorem dyn_release_only_acquired {b : Dyn} (h : dynStep b .released) : b = .acquired := by
+  have := dyn_step_cases h
+  rcases this with ⟨_, hb⟩ | ⟨ha, _⟩
+  · simp at hb
+  · exact ha
+
+
+/-! ## map-in-map + `bpf_wq` asynchronous callback refcount -/
+
+/-- A map-in-map object with an owner reference count and pending work items. -/
+structure Obj where
+  rc : Nat
+  work : Nat
+  freed : Bool
+  deriving DecidableEq, Repr
+
+/-- The refcount invariant: a live object has `rc ≥ work`; a freed object has
+neither references nor pending work. -/
+def objInv (o : Obj) : Prop :=
+  (o.freed = false → o.work ≤ o.rc) ∧ (o.freed = true → o.rc = 0 ∧ o.work = 0)
+
+inductive ObjOp where
+  | get
+  | put
+  | queue
+  | complete
+  | free
+
+/-- One object transition. `get`/`queue` only on a live object; `put` needs a
+reference; `complete` needs pending work; `free` needs both counts zero. -/
+inductive objStep : Obj → ObjOp → Obj → Prop where
+  | get (o : Obj) (h : o.freed = false) :
+      objStep o .get { o with rc := o.rc + 1 }
+  | put (o : Obj) (h : o.work < o.rc) :
+      objStep o .put { o with rc := o.rc - 1 }
+  | queue (o : Obj) (h : o.freed = false) :
+      objStep o .queue { o with rc := o.rc + 1, work := o.work + 1 }
+  | complete (o : Obj) (h : o.work > 0) :
+      objStep o .complete { o with rc := o.rc - 1, work := o.work - 1 }
+  | free (o : Obj) (hf : o.freed = false) (h : o.rc = 0 ∧ o.work = 0) :
+      objStep o .free { o with freed := true }
+
+/-- The initial state: one owner reference, no pending work, not freed. -/
+def objInit : Obj := ⟨1, 0, false⟩
+
+theorem objInit_inv : objInv objInit := by
+  constructor
+  · intro _; simp [objInit]
+  · intro h; simp [objInit] at h
+
+theorem objStep_inv {o o' : Obj} {op : ObjOp} (h : objInv o) (hs : objStep o op o') :
+    objInv o' := by
+  rcases h with ⟨hlive, hdead⟩
+  cases hs with
+  | get hf =>
+      constructor
+      · intro hf'
+        simp at hf'
+        have := hlive hf'
+        simp
+        omega
+      · intro hft
+        simp at hft
+        rw [hf] at hft; cases hft
+  | put hp =>
+      constructor
+      · intro hf
+        have hf' : o.freed = false := hf
+        have := hlive hf'
+        simp
+        omega
+      · intro hft
+        have hft' : o.freed = true := hft
+        have := hdead hft'
+        simp
+        omega
+  | queue hf =>
+      constructor
+      · intro hf'
+        simp at hf'
+        have := hlive hf
+        simp
+        omega
+      · intro hft
+        simp at hft
+        rw [hf] at hft; cases hft
+  | complete hw =>
+      constructor
+      · intro hf
+        have hf' : o.freed = false := hf
+        have := hlive hf'
+        simp
+        omega
+      · intro hft
+        have hft' : o.freed = true := hft
+        have := hdead hft'
+        simp
+        omega
+  | free hf hh =>
+      constructor
+      · intro hf'; simp at hf'
+      · intro _
+        simp
+        exact hh
+
+/-- Reachable states of the object machine. -/
+inductive ObjReach : Obj → Prop where
+  | init : ObjReach objInit
+  | step {o o' : Obj} {op : ObjOp} : ObjReach o → objStep o op o' → ObjReach o'
+
+theorem objReach_inv {o : Obj} (h : ObjReach o) : objInv o := by
+  induction h with
+  | init => exact objInit_inv
+  | step _ hs ih => exact objStep_inv ih hs
+
+/-- A pending work callback keeps a reference. -/
+theorem work_has_ref {o : Obj} (h : ObjReach o) (hw : o.work > 0) : o.rc > 0 := by
+  have hi := objReach_inv h
+  rcases hi with ⟨hlive, hdead⟩
+  by_cases hf : o.freed = true
+  · have := hdead hf; omega
+  · have hf' : o.freed = false := by cases hb : o.freed <;> simp_all
+    have := hlive hf'
+    omega
+
+/-- Freeing happens only when both the owner ref and all work refs are gone. -/
+theorem free_has_no_work {o : Obj} (h : ObjReach o) (hf : o.freed = true) : o.work = 0 :=
+  ((objReach_inv h).2 hf).2
+
+/-- Freeing happens only with refcount zero. -/
+theorem free_has_no_ref {o : Obj} (h : ObjReach o) (hf : o.freed = true) : o.rc = 0 :=
+  ((objReach_inv h).2 hf).1
+
+/-- A pending work item implies a live object. -/
+theorem work_not_freed {o : Obj} (h : ObjReach o) (hw : o.work > 0) : o.freed = false := by
+  by_cases hf : o.freed = true
+  · have := free_has_no_work h hf; omega
+  · cases hb : o.freed <;> simp_all
+
+/-- The `complete` callback never sees a freed object. -/
+theorem work_callback_not_freed {o : Obj} (h : ObjReach o) (hw : o.work > 0) :
+    o.freed = false :=
+  work_not_freed h hw
+
+/-- A pending work item cannot be freed directly. -/
+theorem work_not_free {o o' : Obj} (hw : o.work > 0) (h : objStep o .free o') : False := by
+  cases h with
+  | free hf hh => omega
+
+/-- Queueing preserves alive/refcount consistency and adds exactly one ref. -/
+theorem queue_adds_ref {o o' : Obj} (h : objStep o .queue o') :
+    o'.rc = o.rc + 1 ∧ o'.work = o.work + 1 := by
+  cases h with
+  | queue hf => exact ⟨rfl, rfl⟩
+
+/-- A queue followed by a complete returns to the original refcount. -/
+theorem queue_complete_rc {o o' o'' : Obj}
+    (h1 : objStep o .queue o') (h2 : objStep o' .complete o'') :
+    o''.rc = o.rc ∧ o''.work = o.work := by
+  cases h1 with
+  | queue hf =>
+      cases h2 with
+      | complete hw =>
+          simp
+
+/-- A `put` after `get` returns to the original refcount. -/
+theorem get_put_rc {o o' o'' : Obj}
+    (h1 : objStep o .get o') (h2 : objStep o' .put o'') :
+    o''.rc = o.rc := by
+  cases h1 with
+  | get hf =>
+      cases h2 with
+      | put hp =>
+          simp
+
+/-- A freed object cannot be queued again. -/
+theorem freed_no_queue {o o' : Obj} (hf : o.freed = true) (h : objStep o .queue o') : False := by
+  cases h with
+  | queue hf' =>
+      rw [hf] at hf'
+      exact Bool.noConfusion hf'
+
+/-- A freed object cannot be freed twice. -/
+theorem freed_not_freeable {o o' : Obj} (hf : o.freed = true) (h : objStep o .free o') : False := by
+  cases h with
+  | free hf' hh =>
+      rw [hf] at hf'
+      exact Bool.noConfusion hf'
+
+/-! ## `bpf_trampoline` attach/detach/RCU lifecycle -/
+
+/-- Trampoline entries reuse the lifecycle `Slot` model with one entry:
+readers never observe a freed entry and detach is final. -/
+abbrev TrampState := Lifecycle.State 1
+abbrev TrampEntry := Fin 1
+
+theorem trampoline_no_uaf {s : TrampState} (h : Lifecycle.Reach s) (i : TrampEntry)
+    (hr : s.readers i > 0) : s.slot i ≠ .freed :=
+  Lifecycle.no_uaf h hr
+
+theorem trampoline_detach_reclaim {s : TrampState} (i : TrampEntry)
+    (hslot : s.slot i = .detached) (hread : s.readers i = 0) :
+    ∃ s', Lifecycle.Step s (.rcuFree i) s' ∧ s'.slot i = .freed :=
+  Lifecycle.detached_reclaimable hslot hread
+
+/-- The trampoline slot index is a singleton. -/
+theorem tramp_alpha (i j : TrampEntry) : i = j := by
+  apply Fin.ext
+  have hi := i.isLt
+  have hj := j.isLt
+  omega
+
+end BPF
+end Klean

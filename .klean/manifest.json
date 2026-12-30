@@ -59,6 +59,10 @@
     {
       "path": "docs/m1.md",
       "hash": "287761049139710968"
+    },
+    {
+      "path": "Klean/BPF.lean",
+      "hash": "200584654796123786"
     }
   ],
   "checks": [
@@ -66,6 +70,7 @@
     "lake build Klean.Proofs.Posix",
     "lake build Klean.Lifecycle",
     "lake env lean .klean/AxiomCheck.lean",
-    "lake build Klean.AxiomSelftest"
+    "lake build Klean.AxiomSelftest",
+    "lake build Klean.BPF"
   ]
 }

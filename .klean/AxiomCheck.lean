@@ -2,6 +2,7 @@ import Klean.AxiomGate
 import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
+import Klean.BPF
 open Lean
 
 #eval show CoreM Unit from do
@@ -14,7 +15,14 @@ open Lean
     ``Klean.Bounds.Ring.mask_slot_spec,
     ``Klean.Bounds.Ring.mask_slot_safe,
     ``Klean.Posix.str_len_spec,
-    ``Klean.Posix.str_len_safe]
+    ``Klean.Posix.str_len_safe,
+    ``Klean.BPF.work_callback_not_freed,
+    ``Klean.BPF.work_not_freed,
+    ``Klean.BPF.reserve_ok,
+    ``Klean.BPF.queue_complete_rc,
+    ``Klean.BPF.get_put_rc,
+    ``Klean.BPF.trampoline_no_uaf,
+    ``Klean.BPF.dyn_released_no_step]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} statements)"

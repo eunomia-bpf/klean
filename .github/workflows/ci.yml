@@ -35,4 +35,5 @@ jobs:
           bash c/falsify.sh c/kernel/min_ul.c c/kernel/harness_min.c /tmp/klean-min
           bash c/falsify.sh c/kernel/ringbuf_avail.c c/kernel/harness_avail.c /tmp/klean-avail
           bash c/falsify.sh c/kernel/ringbuf_add.c c/kernel/harness_add.c /tmp/klean-add
+          bash c/falsify.sh c/kernel/dynptr_set_size.c c/kernel/harness_setsize.c /tmp/klean-setsize
           ! bash c/falsify.sh c/bounds_bug.c c/harness_bounds.c /tmp/klean-bug

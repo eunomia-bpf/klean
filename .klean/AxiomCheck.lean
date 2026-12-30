@@ -120,6 +120,10 @@ open Lean
     ``Klean.RingbufAdd.fit_spec,
     ``Klean.RingbufAdd.fit_safe,
     ``Klean.NonVacuity.fit_pre_reached,
+    ``Klean.DynptrSetSize.setSize_specOK,
+    ``Klean.DynptrSetSize.setSize_spec,
+    ``Klean.DynptrSetSize.setSize_safe,
+    ``Klean.NonVacuity.setSize_pre_reached,
     ``Klean.NonVacuity.set_pre_reached,
     ``Klean.NonVacuity.rdonly_pre_reached,
     ``Klean.NonVacuity.size_pre_reached]

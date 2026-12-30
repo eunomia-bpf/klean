@@ -14,6 +14,8 @@ import Klean.Proofs.MinUl
 import Klean.Proofs.RingbufAvail
 import Klean.Proofs.RingbufAdd
 import Klean.Testing.RingbufAddProg
+import Klean.Proofs.DynptrSetSize
+import Klean.Testing.DynptrSetSizeProg
 import Klean.Testing.MinUlProg
 import Klean.Testing.RingbufTotalProg
 import Klean.Testing.DynptrSetProg
@@ -810,5 +812,35 @@ theorem fit_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.RingbufAdd.p "ringbuf_add_record_sz"
       Klean.RingbufAdd.fitSpec.Pre :=
   preReached_of_check (noExt_sound S) argFit_sound fit_check
+
+def argSetSize (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vint sz :: Val.Vlong nl :: [] =>
+      valEq (Val.Vint sz) (Val.Vint (Wrd.repr 32 268435472)) &&
+        valEq (Val.Vlong nl) (Val.Vlong (Wrd.repr 64 32))
+  | _ => false
+
+theorem argSetSize_sound (m : Mem) (args : List Val) (h : argSetSize m args = true) :
+    ∃ x : Int, Klean.DynptrSetSize.setSizeSpec.Pre m args x := by
+  unfold argSetSize at h
+  split at h
+  · rename_i sz nl
+    simp only [Bool.and_eq_true] at h
+    have h1 : Val.Vint sz = Val.Vint (Wrd.repr 32 268435472) := valEq_eq h.1
+    have h2 : Val.Vlong nl = Val.Vlong (Wrd.repr 64 32) := valEq_eq h.2
+    injection h1 with h1
+    injection h2 with h2
+    exact ⟨0, by simp [Klean.DynptrSetSize.setSizeSpec, h1, h2]⟩
+  · simp_all
+
+theorem setSize_check :
+    checkPreReachedId noExt Klean.Testing.DynptrSetSize.p
+      (NameIdent.ofString "bpf_dynptr_set_size_bits") argSetSize 400 400 = true := by
+  decide +kernel
+
+theorem setSize_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.DynptrSetSize.p "bpf_dynptr_set_size_bits"
+      Klean.DynptrSetSize.setSizeSpec.Pre :=
+  preReached_of_check (noExt_sound S) argSetSize_sound setSize_check
 
 end Klean.NonVacuity

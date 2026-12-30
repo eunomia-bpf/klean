@@ -11,6 +11,7 @@ import Klean.Proofs.DynptrSizeof
 import Klean.Proofs.DynptrSet
 import Klean.Proofs.RingbufTotal
 import Klean.Proofs.MinUl
+import Klean.Proofs.RingbufAvail
 import Klean.Testing.MinUlProg
 import Klean.Testing.RingbufTotalProg
 import Klean.Testing.DynptrSetProg
@@ -613,5 +614,83 @@ theorem min_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.MinUl.p "min_ul"
       Klean.MinUl.minSpec.Pre :=
   preReached_of_check (noExt_sound S) argMin_sound min_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.CsemDirect.WP SafeCompCert.NameIdent
+
+def loadIsIs0 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint 0)
+  | none => false
+
+theorem loadIsIs0_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsIs0 m b o = true) : Mem.load .Mint32 m b o = some (Val.Vint 0) := by
+  unfold loadIsIs0 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint 0 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def loadIsL0 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong 0)
+  | none => false
+
+theorem loadIsL0_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsL0 m b o = true) : Mem.load .Mint64 m b o = some (Val.Vlong 0) := by
+  unfold loadIsL0 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong 0 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def loadIsL12 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong 12)
+  | none => false
+
+theorem loadIsL12_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsL12 m b o = true) : Mem.load .Mint64 m b o = some (Val.Vlong 12) := by
+  unfold loadIsL12 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong 12 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def argAvail (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: [] =>
+      decide (b < m.nextblock) &&
+        loadIsIs0 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8))) &&
+        loadIsL0 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 16))) &&
+        loadIsL12 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 24)))
+  | _ => false
+
+theorem argAvail_sound (m : Mem) (args : List Val) (h : argAvail m args = true) :
+    ∃ x : Int, Klean.RingbufAvail.availSpec.Pre m args x := by
+  unfold argAvail at h
+  split at h
+  · rename_i b ofs
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨hb, hov⟩, hcons⟩, hprod⟩
+    exact ⟨1, b, ofs, rfl, hb, loadIsIs0_sound hov, loadIsL0_sound hcons,
+      loadIsL12_sound hprod⟩
+  · simp_all
+
+theorem avail_check :
+    checkPreReachedId noExt Klean.Testing.RingbufAvail.p
+      (NameIdent.ofString "ringbuf_avail_data_sz") argAvail 400 400 = true := by
+  decide +kernel
+
+theorem avail_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufAvail.p "ringbuf_avail_data_sz"
+      Klean.RingbufAvail.availSpec.Pre :=
+  preReached_of_check (noExt_sound S) argAvail_sound avail_check
 
 end Klean.NonVacuity

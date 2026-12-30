@@ -1,6 +1,6 @@
 name = "klean"
 version = "0.1.0"
-defaultTargets = ["Klean"]
+defaultTargets = ["Klean", "EnvSpec"]
 
 [[require]]
 name = "compcertlean-verifier"
@@ -8,4 +8,4 @@ path = "third_party/proofcert/verifier"
 
 [[lean_lib]]
 name = "Klean"
-globs = ["Klean", "Klean.+"]
+globs = ["Klean", "Klean.+", "EnvSpec", "EnvSpec.+"]

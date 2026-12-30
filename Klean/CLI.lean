@@ -132,7 +132,8 @@ def onboard (dir : System.FilePath) (modules : Array String) : IO Unit := do
     "  let bad ← Klean.badAxiomsOf cs\n" ++
     "  if !bad.isEmpty then panic! s!\"bad axioms: {bad}\"\n" ++
     "  IO.println \"AxiomGate ok\"\n"
-  IO.FS.writeFile axiomPath axBody
+  if !(← axiomPath.pathExists) then
+    IO.FS.writeFile axiomPath axBody
   let sh? ← fnv specsPath
   let specsHash := sh?.getD ""
   let ph? ← fnv proofsPath

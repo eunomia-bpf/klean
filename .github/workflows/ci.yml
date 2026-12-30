@@ -11,4 +11,17 @@ jobs:
         run: |
           curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - run: lake build
+      - name: Build klean
+        run: lake build
+      - name: Build CLI
+        run: lake build klean
+      - name: Axiom selftest
+        run: lake build Klean.AxiomSelftest
+      - name: Bundle checks
+        run: |
+          lake env lean .klean/AxiomCheck.lean
+      - name: Compile and attack C examples
+        run: |
+          bash c/falsify.sh c/bounds.c c/harness_bounds.c /tmp/klean-bounds
+          bash c/falsify.sh c/ring.c c/harness_ring.c /tmp/klean-ring
+          ! bash c/falsify.sh c/bounds_bug.c c/harness_bounds.c /tmp/klean-bug

@@ -76,6 +76,10 @@
     {
       "path": "c/kernel/ringbuf_space.c",
       "hash": "10890804157211087362"
+    },
+    {
+      "path": "Klean/SpecCheck.lean",
+      "hash": "3182931985040421250"
     }
   ],
   "checks": [
@@ -85,6 +89,7 @@
     "lake env lean .klean/AxiomCheck.lean",
     "lake build Klean.AxiomSelftest",
     "lake build Klean.BPF",
-    "lake build Klean.Testing.RingbufSpaceProg"
+    "lake build Klean.Testing.RingbufSpaceProg",
+    "lake build Klean.SpecCheck"
   ]
 }

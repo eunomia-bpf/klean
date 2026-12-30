@@ -10,6 +10,9 @@ import Klean.Testing.RingbufRoundProg
 import Klean.Testing.DynptrSizeProg
 import Klean.Proofs.RingbufSpace
 import Klean.Testing.RingbufSpaceProg
+import Klean.Proofs.Posix
+import SafeCompCert.CsemDirect.Exec.Libc
+import Klean.Testing.PosixProg
 
 /-!
 ProofCert non-vacuity witnesses: reachable, returning calls satisfying the
@@ -253,5 +256,76 @@ theorem space_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.RingbufSpace.p "bpf_ringbuf_has_space"
       Klean.RingbufSpace.spaceSpec.Pre :=
   preReached_of_check (noExt_sound S) argSpace_sound space_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.NameIdent
+
+/-- Read one byte of the string at block 20 (string literal in the initial memory). -/
+def byteAt (m : Mem) (o : Int) : Option Byte :=
+  match Mem.loadbytes m 20 o 1 with
+  | some [Memval.Byte c] => some c
+  | _ => none
+
+/-- Argument check for `str_len` reached from `main`: one pointer (block 20, offset
+0) to the NUL-terminated literal `"abc"` (bytes 97, 98, 99, 0). -/
+def argStr (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: [] =>
+      decide (ofs = 0 && b = 20) &&
+        (byteAt m 0 == some 97) && (byteAt m 1 == some 98) &&
+        (byteAt m 2 == some 99) && (byteAt m 3 == some 0)
+  | _ => false
+
+theorem byteAt_eq {m : Mem} {o : Int} {c : Byte} (h : byteAt m o = some c) :
+    Mem.loadbytes m 20 o 1 = some [Memval.Byte c] := by
+  unfold byteAt at h
+  split at h
+  · rename_i hv
+    simp only [Option.some.injEq] at h
+    subst h
+    exact hv
+  · cases h
+
+theorem argStr_sound (m : Mem) (args : List Val) (h : argStr m args = true) :
+    ∃ x : Nat, Klean.Posix.strlenCallSpec.Pre m args x := by
+  unfold argStr at h
+  match args with
+  | [] => simp at h
+  | [Val.Vint _] => simp at h
+  | [Val.Vlong _] => simp at h
+  | [Val.Vfloat _] => simp at h
+  | [Val.Vsingle _] => simp at h
+  | [Val.Vundef] => simp at h
+  | [Val.Vptr b ofs] =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+    rcases h with ⟨⟨⟨⟨⟨hofs, hb'⟩, h1⟩, h2⟩, h3⟩, h4⟩
+    subst hofs; subst hb'
+    refine ⟨3, 20, 0, rfl, ?_⟩
+    have l1 := byteAt_eq h1
+    have l2 := byteAt_eq h2
+    have l3 := byteAt_eq h3
+    have l4 := byteAt_eq h4
+    simp only [Ptrofs.unsigned, Wrd.unsigned]
+    constructor
+    · intro i hi
+      have hsplit : i = 0 ∨ i = 1 ∨ i = 2 := by omega
+      rcases hsplit with rfl | rfl | rfl
+      · exact ⟨97, by decide, by simpa using l1⟩
+      · exact ⟨98, by decide, by simpa using l2⟩
+      · exact ⟨99, by decide, by simpa using l3⟩
+    · simpa using l4
+  | _ :: _ :: _ => simp at h
+
+theorem strlen_check :
+    checkPreReachedId (libcExt 64) Klean.Testing.Posix.p
+      (NameIdent.ofString "str_len") argStr 200 200 = true := by
+  decide +kernel
+
+theorem strlen_pre_reached (S : ExtSpec) (hS : HasStrlen S) :
+    FunPreReached S Klean.Testing.Posix.p "str_len" Klean.Posix.strlenCallSpec.Pre :=
+  preReached_of_check (libcExt_sound hS 64) argStr_sound strlen_check
 
 end Klean.NonVacuity

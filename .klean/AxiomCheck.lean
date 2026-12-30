@@ -50,6 +50,7 @@ open Lean
     ``Klean.NonVacuity.round_pre_reached,
     ``Klean.NonVacuity.dynptr_pre_reached,
     ``Klean.NonVacuity.space_pre_reached,
+    ``Klean.NonVacuity.strlen_pre_reached,
     ``Klean.PreCovers.clamp_covers,
     ``Klean.PreCovers.slot_covers,
     ``Klean.PreCovers.mask_covers,

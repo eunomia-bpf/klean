@@ -41,3 +41,9 @@ modules are committed.
 ## License
 
 Apache-2.0. See `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`.
+
+## BPF runtime models
+
+`Klean/BPF.lean` models ringbuf reservation accounting, kernel
+`bpf_ringbuf_has_space` (`c/kernel/ringbuf_space.c` extract), dynptr lifecycle,
+map-in-map + `bpf_wq` async callback refcount, and trampoline RCU slots.

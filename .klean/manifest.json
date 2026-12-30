@@ -1,6 +1,6 @@
 {
   "specsHash": "1663965816278611557",
-  "proofHash": "6016942925157397659",
+  "proofHash": "13997136450950667578",
   "modules": [
     "Klean.Proofs.BoundsStatements",
     "Klean.Proofs.Posix",
@@ -24,7 +24,9 @@
     "bash c/falsify.sh c/kernel/ringbuf_pg_off.c c/kernel/harness_pgoff.c .klean/work/pgoff",
     "bash c/falsify.sh c/kernel/dynptr_adv.c c/kernel/harness_adv.c .klean/work/adv",
     "bash c/falsify.sh c/kernel/ringbuf_commit_len.c c/kernel/harness_commit.c .klean/work/commit",
-    "bash c/falsify.sh c/kernel/ringbuf_wakeup.c c/kernel/harness_wakeup.c .klean/work/wakeup"
+    "bash c/falsify.sh c/kernel/ringbuf_wakeup.c c/kernel/harness_wakeup.c .klean/work/wakeup",
+    "bash c/falsify.sh c/kernel/ringbuf_hdr_write.c c/kernel/harness_hdrw.c .klean/work/hdrw",
+    "bash c/falsify.sh c/kernel/ringbuf_reserve_pend.c c/kernel/harness_pend.c .klean/work/pend"
   ],
   "deps": [
     {
@@ -33,7 +35,7 @@
     },
     {
       "path": ".klean/Proofs.lean",
-      "hash": "6016942925157397659"
+      "hash": "13997136450950667578"
     },
     {
       "path": "Klean/Proofs/Bounds.lean",
@@ -145,7 +147,7 @@
     },
     {
       "path": "Klean/Proofs/NonVacuity.lean",
-      "hash": "9942145380542748827"
+      "hash": "5587969087349255044"
     },
     {
       "path": "Klean/Proofs/PreCovers.lean",
@@ -318,6 +320,50 @@
     {
       "path": "c/kernel/harness_wakeup.c",
       "hash": "3209147095513412437"
+    },
+    {
+      "path": "Klean/Proofs/RingbufHdrWrite.lean",
+      "hash": "2089756062042647387"
+    },
+    {
+      "path": "Klean/Testing/RingbufHdrWriteSrc.lean",
+      "hash": "13991367381461973850"
+    },
+    {
+      "path": "Klean/Testing/RingbufHdrWriteProg.lean",
+      "hash": "10412281219135214275"
+    },
+    {
+      "path": "Klean/Testing/RingbufHdrWriteNames.lean",
+      "hash": "5136376824979926663"
+    },
+    {
+      "path": "c/kernel/ringbuf_hdr_write.c",
+      "hash": "14989454046039003735"
+    },
+    {
+      "path": "c/kernel/harness_hdrw.c",
+      "hash": "15833735712520702806"
+    },
+    {
+      "path": "Klean/Testing/RingbufPendSrc.lean",
+      "hash": "17496404938171753856"
+    },
+    {
+      "path": "Klean/Testing/RingbufPendProg.lean",
+      "hash": "16021076866419498267"
+    },
+    {
+      "path": "Klean/Testing/RingbufPendNames.lean",
+      "hash": "8243138445269224859"
+    },
+    {
+      "path": "c/kernel/ringbuf_reserve_pend.c",
+      "hash": "8326620176751789950"
+    },
+    {
+      "path": "c/kernel/harness_pend.c",
+      "hash": "18186700704639661792"
     }
   ],
   "checks": [
@@ -346,6 +392,7 @@
     "lake build Klean.Proofs.RingbufPgOff",
     "lake build Klean.Proofs.DynptrAdv",
     "lake build Klean.Proofs.RingbufCommit",
-    "lake build Klean.Proofs.RingbufWakeup"
+    "lake build Klean.Proofs.RingbufWakeup",
+    "lake build Klean.Proofs.RingbufHdrWrite"
   ]
 }

@@ -24,6 +24,8 @@ import Klean.Proofs.RingbufCommit
 import Klean.Testing.RingbufCommitProg
 import Klean.Proofs.RingbufWakeup
 import Klean.Testing.RingbufWakeupProg
+import Klean.Proofs.RingbufHdrWrite
+import Klean.Testing.RingbufHdrWriteProg
 import Klean.Testing.MinUlProg
 import Klean.Testing.RingbufTotalProg
 import Klean.Testing.DynptrSetProg
@@ -1021,5 +1023,57 @@ theorem wake_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.RingbufWakeup.p "ringbuf_commit_wake"
       Klean.RingbufWakeup.wakeSpec.Pre :=
   preReached_of_check (noExt_sound S) argWake_sound wake_check
+
+def loadIsU32b (m : Mem) (b : Block) (o x : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint (Wrd.repr 32 x))
+  | none => false
+
+theorem loadIsU32b_sound {m : Mem} {b : Block} {o x : Int}
+    (h : loadIsU32b m b o x = true) : Mem.load .Mint32 m b o = some (Val.Vint (Wrd.repr 32 x)) := by
+  unfold loadIsU32b at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint (Wrd.repr 32 x) := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def argHdrWrite (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: Val.Vint sz :: Val.Vint goff :: [] =>
+      decide (b < m.nextblock) && valEq (Val.Vint sz) (Val.Vint (Wrd.repr 32 16)) &&
+        valEq (Val.Vint goff) (Val.Vint (Wrd.repr 32 3)) &&
+        loadIsU32b m b (Ptrofs.unsigned ofs) 0 &&
+        loadIsU32b m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 4))) 0 &&
+        decide (Mem.validAccess m .Mint32 b (Ptrofs.unsigned ofs) .Writable = true) &&
+        decide (Mem.validAccess m .Mint32 b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 4)))
+          .Writable = true) &&
+        decide (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 4)) = Ptrofs.unsigned ofs + 4)
+  | _ => false
+
+theorem argHdrWrite_sound (m : Mem) (args : List Val) (h : argHdrWrite m args = true) :
+    ∃ x : Int, Klean.RingbufHdrWrite.hdrWriteSpec.Pre m args x := by
+  unfold argHdrWrite at h
+  split at h
+  · rename_i b ofs sz goff
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨⟨⟨⟨⟨hb, hsz⟩, hgoff⟩, hl0⟩, hl4⟩, hva0⟩, hva4⟩, hofs⟩
+    have hsz' : Val.Vint sz = Val.Vint (Wrd.repr 32 16) := valEq_eq hsz
+    have hgoff' : Val.Vint goff = Val.Vint (Wrd.repr 32 3) := valEq_eq hgoff
+    injection hsz' with hsz''
+    injection hgoff' with hgoff''
+    exact ⟨0, b, ofs, by simp [Klean.RingbufHdrWrite.hdrWriteSpec, hsz'', hgoff''], hb,
+      loadIsU32b_sound hl0, loadIsU32b_sound hl4, hva0, hva4, hofs⟩
+  · simp_all
+
+theorem hdrWrite_check :
+    checkPreReachedId noExt Klean.Testing.RingbufHdrWrite.p
+      (NameIdent.ofString "ringbuf_write_hdr") argHdrWrite 400 400 = true := by
+  decide +kernel
+
+theorem hdrWrite_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufHdrWrite.p "ringbuf_write_hdr"
+      Klean.RingbufHdrWrite.hdrWriteSpec.Pre :=
+  preReached_of_check (noExt_sound S) argHdrWrite_sound hdrWrite_check
 
 end Klean.NonVacuity

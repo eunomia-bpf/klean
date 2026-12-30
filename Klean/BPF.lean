@@ -245,6 +245,24 @@ theorem availData_le_used (cons prod over : Nat) (ow : Bool) :
   · exact Nat.min_le_left _ _
   · omega
 
+/-- In overwrite mode availability is bounded by the overwrite span. -/
+theorem availData_le_over (cons prod over : Nat) :
+    availData cons prod over true ≤ prod - over :=
+  Nat.min_le_right _ _
+
+/-- In non-overwrite mode availability equals the unconsumed span. -/
+theorem availData_non_overwrite (cons prod over : Nat) :
+    availData cons prod over false = prod - cons := by
+  simp [availData]
+
+/-- Availability agrees with the `ringbuf_map_poll_user` room condition: the
+user is writable iff availability is below the total size `mask + 1`. -/
+theorem availData_poll_user_iff {mask cons prod over : Nat} (ow : Bool) :
+    availData cons prod over ow < mask + 1 ↔
+      (if ow then min (prod - cons) (prod - over) else prod - cons) ≤ mask := by
+  unfold availData
+  split <;> omega
+
 theorem availData_overwrite_min (cons prod over : Nat) :
     availData cons prod over true = min (prod - cons) (prod - over) := rfl
 

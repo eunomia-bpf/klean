@@ -12,6 +12,8 @@ import Klean.Proofs.DynptrSet
 import Klean.Proofs.RingbufTotal
 import Klean.Proofs.MinUl
 import Klean.Proofs.RingbufAvail
+import Klean.Proofs.RingbufAdd
+import Klean.Testing.RingbufAddProg
 import Klean.Testing.MinUlProg
 import Klean.Testing.RingbufTotalProg
 import Klean.Testing.DynptrSetProg
@@ -765,5 +767,48 @@ theorem availOW_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.RingbufAvail.p "ringbuf_avail_data_sz"
       Klean.RingbufAvail.availSpecOW.Pre :=
   preReached_of_check (noExt_sound S) argAvailOW_sound availOW_check
+
+def loadIsL15 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong 15)
+  | none => false
+
+theorem loadIsL15_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsL15 m b o = true) : Mem.load .Mint64 m b o = some (Val.Vlong 15) := by
+  unfold loadIsL15 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong 15 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def argFit (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: Val.Vint sz :: [] =>
+      decide (b < m.nextblock) && valEq (Val.Vint sz) (Val.Vint (Wrd.repr 32 8)) &&
+        loadIsL15 m b (Ptrofs.unsigned ofs)
+  | _ => false
+
+theorem argFit_sound (m : Mem) (args : List Val) (h : argFit m args = true) :
+    ∃ x : Int, Klean.RingbufAdd.fitSpec.Pre m args x := by
+  unfold argFit at h
+  split at h
+  · rename_i b ofs sz
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨hb, hsz⟩, hm⟩
+    have hsz' : Val.Vint sz = Val.Vint (Wrd.repr 32 8) := valEq_eq hsz
+    injection hsz' with hsz''
+    exact ⟨0, b, ofs, by simp [hsz''], hb, loadIsL15_sound hm⟩
+  · simp_all
+
+theorem fit_check :
+    checkPreReachedId noExt Klean.Testing.RingbufAdd.p
+      (NameIdent.ofString "ringbuf_add_record_sz") argFit 400 400 = true := by
+  decide +kernel
+
+theorem fit_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufAdd.p "ringbuf_add_record_sz"
+      Klean.RingbufAdd.fitSpec.Pre :=
+  preReached_of_check (noExt_sound S) argFit_sound fit_check
 
 end Klean.NonVacuity

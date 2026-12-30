@@ -47,3 +47,18 @@ Apache-2.0. See `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`.
 `Klean/BPF.lean` models ringbuf reservation accounting, kernel
 `bpf_ringbuf_has_space` (`c/kernel/ringbuf_space.c` extract), dynptr lifecycle,
 map-in-map + `bpf_wq` async callback refcount, and trampoline RCU slots.
+
+## Kernel `bpf_ringbuf_has_space`
+
+`c/kernel/ringbuf_space.c` is the verbatim logic of
+`bpf_ringbuf_has_space` from `kernel/bpf/ringbuf.c`; `klean` proves it in
+`Klean/Proofs/RingbufSpaceGen.lean` for arbitrary mask/overwrite/positions
+(`spaceG_spec`, `spaceG_safe`).
+
+## Kernel helper extracts
+
+`c/kernel/` holds verbatim-logic extracts of `bpf_ringbuf_has_space` (proved in
+general), `bpf_ringbuf_round_up_hdr_len` and `bpf_dynptr_check_size`, each with
+a Lean proof (`Klean/Proofs/RingbufSpaceGen.lean`, `KernelHelpers.lean`,
+`DynptrSize.lean`), ProofCert `CSem_fun_spec_holds`/`CSem_fun_safe`
+statements, and a compiled-C harness.

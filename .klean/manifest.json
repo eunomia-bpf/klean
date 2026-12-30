@@ -62,7 +62,19 @@
     },
     {
       "path": "Klean/BPF.lean",
-      "hash": "200584654796123786"
+      "hash": "13749150189653565339"
+    },
+    {
+      "path": "Klean/Testing/RingbufSpaceSrc.lean",
+      "hash": "1212144033243657122"
+    },
+    {
+      "path": "Klean/Testing/RingbufSpaceProg.lean",
+      "hash": "2741671244465139179"
+    },
+    {
+      "path": "c/kernel/ringbuf_space.c",
+      "hash": "11848218469555669074"
     }
   ],
   "checks": [
@@ -71,6 +83,7 @@
     "lake build Klean.Lifecycle",
     "lake env lean .klean/AxiomCheck.lean",
     "lake build Klean.AxiomSelftest",
-    "lake build Klean.BPF"
+    "lake build Klean.BPF",
+    "lake build Klean.Testing.RingbufSpaceProg"
   ]
 }

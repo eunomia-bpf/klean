@@ -5,7 +5,7 @@ Linux kernel external-symbol contracts relevant to the BPF runtime showcase:
 and the `bpf_map_ops` table.
 
 Contracts marked `verified` have companion proofs in this repository (see
-`Klean/ContractModels.lean`); the rest are explicit assumptions.
+`EnvSpec/Models.lean`); the rest are explicit assumptions.
 -/
 namespace EnvSpec
 namespace LinuxKernel

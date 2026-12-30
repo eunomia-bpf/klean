@@ -39,6 +39,22 @@
     {
       "path": "Klean/AxiomGate.lean",
       "hash": "5467974157673119652"
+    },
+    {
+      "path": "EnvSpec/Provenance.lean",
+      "hash": "9857087979247300680"
+    },
+    {
+      "path": "EnvSpec/Models.lean",
+      "hash": "8500513705028383530"
+    },
+    {
+      "path": "EnvSpec/Posix.lean",
+      "hash": "1176263834469113992"
+    },
+    {
+      "path": "EnvSpec/LinuxKernel.lean",
+      "hash": "4385099240105314673"
     }
   ],
   "checks": [

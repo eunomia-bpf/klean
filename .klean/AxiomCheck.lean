@@ -144,6 +144,10 @@ open Lean
     ``Klean.RingbufCommit.commit_spec,
     ``Klean.RingbufCommit.commit_safe,
     ``Klean.NonVacuity.commit_pre_reached,
+    ``Klean.RingbufWakeup.wake_specOK,
+    ``Klean.RingbufWakeup.wake_spec,
+    ``Klean.RingbufWakeup.wake_safe,
+    ``Klean.NonVacuity.wake_pre_reached,
     ``Klean.NonVacuity.set_pre_reached,
     ``Klean.NonVacuity.rdonly_pre_reached,
     ``Klean.NonVacuity.size_pre_reached]

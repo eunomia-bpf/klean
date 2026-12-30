@@ -1,6 +1,6 @@
 {
   "specsHash": "1663965816278611557",
-  "proofHash": "16618486875183952934",
+  "proofHash": "6016942925157397659",
   "modules": [
     "Klean.Proofs.BoundsStatements",
     "Klean.Proofs.Posix",
@@ -23,7 +23,8 @@
     "bash c/falsify.sh c/kernel/dynptr_set_size.c c/kernel/harness_setsize.c .klean/work/setsize",
     "bash c/falsify.sh c/kernel/ringbuf_pg_off.c c/kernel/harness_pgoff.c .klean/work/pgoff",
     "bash c/falsify.sh c/kernel/dynptr_adv.c c/kernel/harness_adv.c .klean/work/adv",
-    "bash c/falsify.sh c/kernel/ringbuf_commit_len.c c/kernel/harness_commit.c .klean/work/commit"
+    "bash c/falsify.sh c/kernel/ringbuf_commit_len.c c/kernel/harness_commit.c .klean/work/commit",
+    "bash c/falsify.sh c/kernel/ringbuf_wakeup.c c/kernel/harness_wakeup.c .klean/work/wakeup"
   ],
   "deps": [
     {
@@ -32,7 +33,7 @@
     },
     {
       "path": ".klean/Proofs.lean",
-      "hash": "16618486875183952934"
+      "hash": "6016942925157397659"
     },
     {
       "path": "Klean/Proofs/Bounds.lean",
@@ -144,7 +145,7 @@
     },
     {
       "path": "Klean/Proofs/NonVacuity.lean",
-      "hash": "16547190713692617481"
+      "hash": "9942145380542748827"
     },
     {
       "path": "Klean/Proofs/PreCovers.lean",
@@ -293,6 +294,30 @@
     {
       "path": "c/kernel/harness_commit.c",
       "hash": "11637070026086015974"
+    },
+    {
+      "path": "Klean/Proofs/RingbufWakeup.lean",
+      "hash": "7735065005582660309"
+    },
+    {
+      "path": "Klean/Testing/RingbufWakeupSrc.lean",
+      "hash": "4814131978537224880"
+    },
+    {
+      "path": "Klean/Testing/RingbufWakeupProg.lean",
+      "hash": "9168748034571001445"
+    },
+    {
+      "path": "Klean/Testing/RingbufWakeupNames.lean",
+      "hash": "10121597770427381493"
+    },
+    {
+      "path": "c/kernel/ringbuf_wakeup.c",
+      "hash": "403513050281630625"
+    },
+    {
+      "path": "c/kernel/harness_wakeup.c",
+      "hash": "3209147095513412437"
     }
   ],
   "checks": [
@@ -320,6 +345,7 @@
     "lake build Klean.Proofs.DynptrSetSize",
     "lake build Klean.Proofs.RingbufPgOff",
     "lake build Klean.Proofs.DynptrAdv",
-    "lake build Klean.Proofs.RingbufCommit"
+    "lake build Klean.Proofs.RingbufCommit",
+    "lake build Klean.Proofs.RingbufWakeup"
   ]
 }

@@ -22,6 +22,8 @@ import Klean.Proofs.DynptrAdv
 import Klean.Testing.DynptrAdvProg
 import Klean.Proofs.RingbufCommit
 import Klean.Testing.RingbufCommitProg
+import Klean.Proofs.RingbufWakeup
+import Klean.Testing.RingbufWakeupProg
 import Klean.Testing.MinUlProg
 import Klean.Testing.RingbufTotalProg
 import Klean.Testing.DynptrSetProg
@@ -971,5 +973,53 @@ theorem commit_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.RingbufCommit.p "bpf_ringbuf_commit_len"
       Klean.RingbufCommit.commitSpec.Pre :=
   preReached_of_check (noExt_sound S) argCommit_sound commit_check
+
+def loadIsU64 (m : Mem) (b : Block) (o : Int) (x : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong (Wrd.repr 64 x))
+  | none => false
+
+theorem loadIsU64_sound {m : Mem} {b : Block} {o : Int} {x : Int}
+    (h : loadIsU64 m b o x = true) : Mem.load .Mint64 m b o = some (Val.Vlong (Wrd.repr 64 x)) := by
+  unfold loadIsU64 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong (Wrd.repr 64 x) := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def argWake (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: Val.Vlong rec :: Val.Vlong fl :: [] =>
+      decide (b < m.nextblock) && valEq (Val.Vlong rec) (Val.Vlong (Wrd.repr 64 4)) &&
+        valEq (Val.Vlong fl) (Val.Vlong (Wrd.repr 64 0)) &&
+        loadIsU64 m b (Ptrofs.unsigned ofs) 15 &&
+        loadIsU64 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8))) 4
+  | _ => false
+
+theorem argWake_sound (m : Mem) (args : List Val) (h : argWake m args = true) :
+    ∃ x : Int, Klean.RingbufWakeup.wakeSpec.Pre m args x := by
+  unfold argWake at h
+  split at h
+  · rename_i b ofs rec fl
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨⟨hb, hrec⟩, hfl⟩, hmask⟩, hcons⟩
+    have hrec' : Val.Vlong rec = Val.Vlong (Wrd.repr 64 4) := valEq_eq hrec
+    have hfl' : Val.Vlong fl = Val.Vlong (Wrd.repr 64 0) := valEq_eq hfl
+    injection hrec' with hrec''
+    injection hfl' with hfl''
+    exact ⟨0, b, ofs, by simp [Klean.RingbufWakeup.wakeSpec, hrec'', hfl''], hb,
+      loadIsU64_sound hmask, loadIsU64_sound hcons⟩
+  · simp_all
+
+theorem wake_check :
+    checkPreReachedId noExt Klean.Testing.RingbufWakeup.p
+      (NameIdent.ofString "ringbuf_commit_wake") argWake 400 400 = true := by
+  decide +kernel
+
+theorem wake_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufWakeup.p "ringbuf_commit_wake"
+      Klean.RingbufWakeup.wakeSpec.Pre :=
+  preReached_of_check (noExt_sound S) argWake_sound wake_check
 
 end Klean.NonVacuity

@@ -21,3 +21,4 @@ import Klean.Proofs.DynptrSetSize
 import Klean.Proofs.RingbufPgOff
 import Klean.Proofs.DynptrAdv
 import Klean.Proofs.RingbufCommit
+import Klean.Proofs.RingbufWakeup

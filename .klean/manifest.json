@@ -1,6 +1,6 @@
 {
   "specsHash": "1663965816278611557",
-  "proofHash": "14149699068505370688",
+  "proofHash": "6016942925157397659",
   "modules": [
     "Klean.Proofs.BoundsStatements",
     "Klean.Proofs.Posix",
@@ -18,7 +18,13 @@
     "bash c/falsify.sh c/kernel/dynptr_set.c c/kernel/harness_set.c .klean/work/set",
     "bash c/falsify.sh c/kernel/ringbuf_total.c c/kernel/harness_total.c .klean/work/total",
     "bash c/falsify.sh c/kernel/min_ul.c c/kernel/harness_min.c .klean/work/min",
-    "bash c/falsify.sh c/kernel/ringbuf_avail.c c/kernel/harness_avail.c .klean/work/avail"
+    "bash c/falsify.sh c/kernel/ringbuf_avail.c c/kernel/harness_avail.c .klean/work/avail",
+    "bash c/falsify.sh c/kernel/ringbuf_add.c c/kernel/harness_add.c .klean/work/add",
+    "bash c/falsify.sh c/kernel/dynptr_set_size.c c/kernel/harness_setsize.c .klean/work/setsize",
+    "bash c/falsify.sh c/kernel/ringbuf_pg_off.c c/kernel/harness_pgoff.c .klean/work/pgoff",
+    "bash c/falsify.sh c/kernel/dynptr_adv.c c/kernel/harness_adv.c .klean/work/adv",
+    "bash c/falsify.sh c/kernel/ringbuf_commit_len.c c/kernel/harness_commit.c .klean/work/commit",
+    "bash c/falsify.sh c/kernel/ringbuf_wakeup.c c/kernel/harness_wakeup.c .klean/work/wakeup"
   ],
   "deps": [
     {
@@ -27,7 +33,7 @@
     },
     {
       "path": ".klean/Proofs.lean",
-      "hash": "14149699068505370688"
+      "hash": "6016942925157397659"
     },
     {
       "path": "Klean/Proofs/Bounds.lean",
@@ -71,7 +77,7 @@
     },
     {
       "path": "Klean/BPF.lean",
-      "hash": "17587886151515618229"
+      "hash": "10939996291456090394"
     },
     {
       "path": "Klean/Testing/RingbufSpaceSrc.lean",
@@ -139,7 +145,7 @@
     },
     {
       "path": "Klean/Proofs/NonVacuity.lean",
-      "hash": "17510799236921259817"
+      "hash": "9942145380542748827"
     },
     {
       "path": "Klean/Proofs/PreCovers.lean",
@@ -167,7 +173,151 @@
     },
     {
       "path": "Klean/Proofs/RingbufAvail.lean",
-      "hash": "4820367200455502392"
+      "hash": "18388113748750365876"
+    },
+    {
+      "path": "Klean/Proofs/RingbufAdd.lean",
+      "hash": "5242322856551278319"
+    },
+    {
+      "path": "Klean/Testing/RingbufAddSrc.lean",
+      "hash": "16551314059822579511"
+    },
+    {
+      "path": "Klean/Testing/RingbufAddProg.lean",
+      "hash": "9676067064626323567"
+    },
+    {
+      "path": "Klean/Testing/RingbufAddNames.lean",
+      "hash": "5217666882803628207"
+    },
+    {
+      "path": "c/kernel/ringbuf_add.c",
+      "hash": "7926860121658433863"
+    },
+    {
+      "path": "c/kernel/harness_add.c",
+      "hash": "13724768144854434267"
+    },
+    {
+      "path": "Klean/Proofs/DynptrSetSize.lean",
+      "hash": "17772528870734024441"
+    },
+    {
+      "path": "Klean/Testing/DynptrSetSizeSrc.lean",
+      "hash": "2609543413537263503"
+    },
+    {
+      "path": "Klean/Testing/DynptrSetSizeProg.lean",
+      "hash": "2013653504649530567"
+    },
+    {
+      "path": "Klean/Testing/DynptrSetSizeNames.lean",
+      "hash": "11610160314564857175"
+    },
+    {
+      "path": "c/kernel/dynptr_set_size.c",
+      "hash": "7749972354106609829"
+    },
+    {
+      "path": "c/kernel/harness_setsize.c",
+      "hash": "4226206779371758654"
+    },
+    {
+      "path": "Klean/Proofs/RingbufPgOff.lean",
+      "hash": "16517246585335948094"
+    },
+    {
+      "path": "Klean/Testing/RingbufPgOffSrc.lean",
+      "hash": "2308825080945412811"
+    },
+    {
+      "path": "Klean/Testing/RingbufPgOffProg.lean",
+      "hash": "17241846568793100213"
+    },
+    {
+      "path": "Klean/Testing/RingbufPgOffNames.lean",
+      "hash": "17038632138632204657"
+    },
+    {
+      "path": "c/kernel/ringbuf_pg_off.c",
+      "hash": "15086958598457430985"
+    },
+    {
+      "path": "c/kernel/harness_pgoff.c",
+      "hash": "12905231905291669701"
+    },
+    {
+      "path": "Klean/Proofs/DynptrAdv.lean",
+      "hash": "14251701168828622589"
+    },
+    {
+      "path": "Klean/Testing/DynptrAdvSrc.lean",
+      "hash": "7787332669254740751"
+    },
+    {
+      "path": "Klean/Testing/DynptrAdvProg.lean",
+      "hash": "18136432367584530453"
+    },
+    {
+      "path": "Klean/Testing/DynptrAdvNames.lean",
+      "hash": "2256762109717988893"
+    },
+    {
+      "path": "c/kernel/dynptr_adv.c",
+      "hash": "3073403843132986980"
+    },
+    {
+      "path": "c/kernel/harness_adv.c",
+      "hash": "11583532522149555099"
+    },
+    {
+      "path": "Klean/Proofs/RingbufCommit.lean",
+      "hash": "17972867130665738602"
+    },
+    {
+      "path": "Klean/Testing/RingbufCommitSrc.lean",
+      "hash": "13980082813102576151"
+    },
+    {
+      "path": "Klean/Testing/RingbufCommitProg.lean",
+      "hash": "2249627132818834661"
+    },
+    {
+      "path": "Klean/Testing/RingbufCommitNames.lean",
+      "hash": "8439232184013714813"
+    },
+    {
+      "path": "c/kernel/ringbuf_commit_len.c",
+      "hash": "3269952243544477865"
+    },
+    {
+      "path": "c/kernel/harness_commit.c",
+      "hash": "11637070026086015974"
+    },
+    {
+      "path": "Klean/Proofs/RingbufWakeup.lean",
+      "hash": "7735065005582660309"
+    },
+    {
+      "path": "Klean/Testing/RingbufWakeupSrc.lean",
+      "hash": "4814131978537224880"
+    },
+    {
+      "path": "Klean/Testing/RingbufWakeupProg.lean",
+      "hash": "9168748034571001445"
+    },
+    {
+      "path": "Klean/Testing/RingbufWakeupNames.lean",
+      "hash": "10121597770427381493"
+    },
+    {
+      "path": "c/kernel/ringbuf_wakeup.c",
+      "hash": "403513050281630625"
+    },
+    {
+      "path": "c/kernel/harness_wakeup.c",
+      "hash": "3209147095513412437"
     }
   ],
   "checks": [
@@ -190,6 +340,12 @@
     "lake build Klean.Proofs.DynptrSet",
     "lake build Klean.Proofs.RingbufTotal",
     "lake build Klean.Proofs.MinUl",
-    "lake build Klean.Proofs.RingbufAvail"
+    "lake build Klean.Proofs.RingbufAvail",
+    "lake build Klean.Proofs.RingbufAdd",
+    "lake build Klean.Proofs.DynptrSetSize",
+    "lake build Klean.Proofs.RingbufPgOff",
+    "lake build Klean.Proofs.DynptrAdv",
+    "lake build Klean.Proofs.RingbufCommit",
+    "lake build Klean.Proofs.RingbufWakeup"
   ]
 }

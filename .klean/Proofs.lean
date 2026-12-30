@@ -16,3 +16,9 @@ import Klean.Proofs.DynptrSet
 import Klean.Proofs.RingbufTotal
 import Klean.Proofs.MinUl
 import Klean.Proofs.RingbufAvail
+import Klean.Proofs.RingbufAdd
+import Klean.Proofs.DynptrSetSize
+import Klean.Proofs.RingbufPgOff
+import Klean.Proofs.DynptrAdv
+import Klean.Proofs.RingbufCommit
+import Klean.Proofs.RingbufWakeup

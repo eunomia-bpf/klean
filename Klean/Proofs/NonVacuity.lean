@@ -12,6 +12,18 @@ import Klean.Proofs.DynptrSet
 import Klean.Proofs.RingbufTotal
 import Klean.Proofs.MinUl
 import Klean.Proofs.RingbufAvail
+import Klean.Proofs.RingbufAdd
+import Klean.Testing.RingbufAddProg
+import Klean.Proofs.DynptrSetSize
+import Klean.Testing.DynptrSetSizeProg
+import Klean.Proofs.RingbufPgOff
+import Klean.Testing.RingbufPgOffProg
+import Klean.Proofs.DynptrAdv
+import Klean.Testing.DynptrAdvProg
+import Klean.Proofs.RingbufCommit
+import Klean.Testing.RingbufCommitProg
+import Klean.Proofs.RingbufWakeup
+import Klean.Testing.RingbufWakeupProg
 import Klean.Testing.MinUlProg
 import Klean.Testing.RingbufTotalProg
 import Klean.Testing.DynptrSetProg
@@ -692,5 +704,322 @@ theorem avail_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.RingbufAvail.p "ringbuf_avail_data_sz"
       Klean.RingbufAvail.availSpec.Pre :=
   preReached_of_check (noExt_sound S) argAvail_sound avail_check
+
+def loadIsIs1 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint 1)
+  | none => false
+
+theorem loadIsIs1_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsIs1 m b o = true) : Mem.load .Mint32 m b o = some (Val.Vint 1) := by
+  unfold loadIsIs1 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint 1 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def loadIsL4 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong 4)
+  | none => false
+
+theorem loadIsL4_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsL4 m b o = true) : Mem.load .Mint64 m b o = some (Val.Vlong 4) := by
+  unfold loadIsL4 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong 4 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def loadIsL8 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong 8)
+  | none => false
+
+theorem loadIsL8_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsL8 m b o = true) : Mem.load .Mint64 m b o = some (Val.Vlong 8) := by
+  unfold loadIsL8 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong 8 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def argAvailOW (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: [] =>
+      decide (b < m.nextblock) &&
+        loadIsIs1 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8))) &&
+        loadIsL4 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 16))) &&
+        loadIsL12 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 24))) &&
+        loadIsL8 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 32)))
+  | _ => false
+
+theorem argAvailOW_sound (m : Mem) (args : List Val) (h : argAvailOW m args = true) :
+    ∃ x : Int, Klean.RingbufAvail.availSpecOW.Pre m args x := by
+  unfold argAvailOW at h
+  split at h
+  · rename_i b ofs
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨⟨hb, hov⟩, hcons⟩, hprod⟩, hover⟩
+    exact ⟨0, b, ofs, rfl, hb, loadIsIs1_sound hov, loadIsL4_sound hcons,
+      loadIsL12_sound hprod, loadIsL8_sound hover⟩
+  · simp_all
+
+theorem availOW_check :
+    checkPreReachedId noExt Klean.Testing.RingbufAvail.p
+      (NameIdent.ofString "ringbuf_avail_data_sz") argAvailOW 400 400 = true := by
+  decide +kernel
+
+theorem availOW_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufAvail.p "ringbuf_avail_data_sz"
+      Klean.RingbufAvail.availSpecOW.Pre :=
+  preReached_of_check (noExt_sound S) argAvailOW_sound availOW_check
+
+def loadIsL15 (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong 15)
+  | none => false
+
+theorem loadIsL15_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsL15 m b o = true) : Mem.load .Mint64 m b o = some (Val.Vlong 15) := by
+  unfold loadIsL15 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong 15 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def argFit (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: Val.Vint sz :: [] =>
+      decide (b < m.nextblock) && valEq (Val.Vint sz) (Val.Vint (Wrd.repr 32 8)) &&
+        loadIsL15 m b (Ptrofs.unsigned ofs)
+  | _ => false
+
+theorem argFit_sound (m : Mem) (args : List Val) (h : argFit m args = true) :
+    ∃ x : Int, Klean.RingbufAdd.fitSpec.Pre m args x := by
+  unfold argFit at h
+  split at h
+  · rename_i b ofs sz
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨hb, hsz⟩, hm⟩
+    have hsz' : Val.Vint sz = Val.Vint (Wrd.repr 32 8) := valEq_eq hsz
+    injection hsz' with hsz''
+    exact ⟨0, b, ofs, by simp [hsz''], hb, loadIsL15_sound hm⟩
+  · simp_all
+
+theorem fit_check :
+    checkPreReachedId noExt Klean.Testing.RingbufAdd.p
+      (NameIdent.ofString "ringbuf_add_record_sz") argFit 400 400 = true := by
+  decide +kernel
+
+theorem fit_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufAdd.p "ringbuf_add_record_sz"
+      Klean.RingbufAdd.fitSpec.Pre :=
+  preReached_of_check (noExt_sound S) argFit_sound fit_check
+
+def argSetSize (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vint sz :: Val.Vlong nl :: [] =>
+      valEq (Val.Vint sz) (Val.Vint (Wrd.repr 32 268435472)) &&
+        valEq (Val.Vlong nl) (Val.Vlong (Wrd.repr 64 32))
+  | _ => false
+
+theorem argSetSize_sound (m : Mem) (args : List Val) (h : argSetSize m args = true) :
+    ∃ x : Int, Klean.DynptrSetSize.setSizeSpec.Pre m args x := by
+  unfold argSetSize at h
+  split at h
+  · rename_i sz nl
+    simp only [Bool.and_eq_true] at h
+    have h1 : Val.Vint sz = Val.Vint (Wrd.repr 32 268435472) := valEq_eq h.1
+    have h2 : Val.Vlong nl = Val.Vlong (Wrd.repr 64 32) := valEq_eq h.2
+    injection h1 with h1
+    injection h2 with h2
+    exact ⟨0, by simp [Klean.DynptrSetSize.setSizeSpec, h1, h2]⟩
+  · simp_all
+
+theorem setSize_check :
+    checkPreReachedId noExt Klean.Testing.DynptrSetSize.p
+      (NameIdent.ofString "bpf_dynptr_set_size_bits") argSetSize 400 400 = true := by
+  decide +kernel
+
+theorem setSize_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.DynptrSetSize.p "bpf_dynptr_set_size_bits"
+      Klean.DynptrSetSize.setSizeSpec.Pre :=
+  preReached_of_check (noExt_sound S) argSetSize_sound setSize_check
+
+def argPgOff (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b o1 :: Val.Vptr b' o2 :: [] =>
+      decide (b = b') && valEq (Val.Vptr b o1) (Val.Vptr b Ptrofs.zero) &&
+        valEq (Val.Vptr b' o2) (Val.Vptr b (Ptrofs.repr 8192))
+  | _ => false
+
+theorem argPgOff_sound (m : Mem) (args : List Val) (h : argPgOff m args = true) :
+    ∃ x : Int, Klean.RingbufPgOff.pgOffSpec.Pre m args x := by
+  unfold argPgOff at h
+  split at h
+  · rename_i b o1 b' o2
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨hb, h1⟩, h2⟩
+    subst hb
+    have h1' : Val.Vptr b o1 = Val.Vptr b Ptrofs.zero := valEq_eq h1
+    have h2' : Val.Vptr b o2 = Val.Vptr b (Ptrofs.repr 8192) := valEq_eq h2
+    injection h1' with _ ho1
+    injection h2' with _ ho2
+    exact ⟨0, b, by simp [Klean.RingbufPgOff.pgOffSpec, ho1, ho2]⟩
+  · simp_all
+
+theorem pgOff_check :
+    checkPreReachedId noExt Klean.Testing.RingbufPgOff.p
+      (NameIdent.ofString "bpf_ringbuf_rec_pg_off") argPgOff 400 400 = true := by
+  decide +kernel
+
+theorem pgOff_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufPgOff.p "bpf_ringbuf_rec_pg_off"
+      Klean.RingbufPgOff.pgOffSpec.Pre :=
+  preReached_of_check (noExt_sound S) argPgOff_sound pgOff_check
+
+def loadIsIs1adv (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint 1)
+  | none => false
+
+theorem loadIsIs1adv_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsIs1adv m b o = true) : Mem.load .Mint32 m b o = some (Val.Vint 1) := by
+  unfold loadIsIs1adv at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint 1 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def argAdv (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: Val.Vlong off :: [] =>
+      decide (b < m.nextblock) && valEq (Val.Vlong off) (Val.Vlong (Wrd.repr 64 4)) &&
+        loadIsIs1adv m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 12))) &&
+        decide (Mem.validAccess m .Mint32 b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 12)))
+          .Writable = true)
+  | _ => false
+
+theorem argAdv_sound (m : Mem) (args : List Val) (h : argAdv m args = true) :
+    ∃ x : Int, Klean.DynptrAdv.advSpec.Pre m args x := by
+  unfold argAdv at h
+  split at h
+  · rename_i b ofs off
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨hb, hoff⟩, hload⟩, hva⟩
+    have hoff' : Val.Vlong off = Val.Vlong (Wrd.repr 64 4) := valEq_eq hoff
+    injection hoff' with hoff''
+    exact ⟨0, b, ofs, by simp [Klean.DynptrAdv.advSpec, hoff''], hb,
+      loadIsIs1adv_sound hload, hva⟩
+  · simp_all
+
+theorem adv_check :
+    checkPreReachedId noExt Klean.Testing.DynptrAdv.p
+      (NameIdent.ofString "bpf_dynptr_advance_offset_bits") argAdv 400 400 = true := by
+  decide +kernel
+
+theorem adv_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.DynptrAdv.p "bpf_dynptr_advance_offset_bits"
+      Klean.DynptrAdv.advSpec.Pre :=
+  preReached_of_check (noExt_sound S) argAdv_sound adv_check
+
+def loadIsU32 (m : Mem) (b : Block) (o : Int) (x : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint (Wrd.repr 32 x))
+  | none => false
+
+theorem loadIsU32_sound {m : Mem} {b : Block} {o : Int} {x : Int}
+    (h : loadIsU32 m b o x = true) : Mem.load .Mint32 m b o = some (Val.Vint (Wrd.repr 32 x)) := by
+  unfold loadIsU32 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint (Wrd.repr 32 x) := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def argCommit (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: Val.Vint d :: [] =>
+      decide (b < m.nextblock) && valEq (Val.Vint d) (Val.Vint (Wrd.repr 32 1)) &&
+        loadIsU32 m b (Ptrofs.unsigned ofs) 2147483664 &&
+        decide (Mem.validAccess m .Mint32 b (Ptrofs.unsigned ofs) .Writable = true)
+  | _ => false
+
+theorem argCommit_sound (m : Mem) (args : List Val) (h : argCommit m args = true) :
+    ∃ x : Int, Klean.RingbufCommit.commitSpec.Pre m args x := by
+  unfold argCommit at h
+  split at h
+  · rename_i b ofs d
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨hb, hdv⟩, hlen⟩, hva⟩
+    have hdv' : Val.Vint d = Val.Vint (Wrd.repr 32 1) := valEq_eq hdv
+    injection hdv' with hdv''
+    exact ⟨0, b, ofs, by simp [Klean.RingbufCommit.commitSpec, hdv''], hb,
+      loadIsU32_sound hlen, hva⟩
+  · simp_all
+
+theorem commit_check :
+    checkPreReachedId noExt Klean.Testing.RingbufCommit.p
+      (NameIdent.ofString "bpf_ringbuf_commit_len") argCommit 400 400 = true := by
+  decide +kernel
+
+theorem commit_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufCommit.p "bpf_ringbuf_commit_len"
+      Klean.RingbufCommit.commitSpec.Pre :=
+  preReached_of_check (noExt_sound S) argCommit_sound commit_check
+
+def loadIsU64 (m : Mem) (b : Block) (o : Int) (x : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong (Wrd.repr 64 x))
+  | none => false
+
+theorem loadIsU64_sound {m : Mem} {b : Block} {o : Int} {x : Int}
+    (h : loadIsU64 m b o x = true) : Mem.load .Mint64 m b o = some (Val.Vlong (Wrd.repr 64 x)) := by
+  unfold loadIsU64 at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong (Wrd.repr 64 x) := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def argWake (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: Val.Vlong rec :: Val.Vlong fl :: [] =>
+      decide (b < m.nextblock) && valEq (Val.Vlong rec) (Val.Vlong (Wrd.repr 64 4)) &&
+        valEq (Val.Vlong fl) (Val.Vlong (Wrd.repr 64 0)) &&
+        loadIsU64 m b (Ptrofs.unsigned ofs) 15 &&
+        loadIsU64 m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8))) 4
+  | _ => false
+
+theorem argWake_sound (m : Mem) (args : List Val) (h : argWake m args = true) :
+    ∃ x : Int, Klean.RingbufWakeup.wakeSpec.Pre m args x := by
+  unfold argWake at h
+  split at h
+  · rename_i b ofs rec fl
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨⟨hb, hrec⟩, hfl⟩, hmask⟩, hcons⟩
+    have hrec' : Val.Vlong rec = Val.Vlong (Wrd.repr 64 4) := valEq_eq hrec
+    have hfl' : Val.Vlong fl = Val.Vlong (Wrd.repr 64 0) := valEq_eq hfl
+    injection hrec' with hrec''
+    injection hfl' with hfl''
+    exact ⟨0, b, ofs, by simp [Klean.RingbufWakeup.wakeSpec, hrec'', hfl''], hb,
+      loadIsU64_sound hmask, loadIsU64_sound hcons⟩
+  · simp_all
+
+theorem wake_check :
+    checkPreReachedId noExt Klean.Testing.RingbufWakeup.p
+      (NameIdent.ofString "ringbuf_commit_wake") argWake 400 400 = true := by
+  decide +kernel
+
+theorem wake_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufWakeup.p "ringbuf_commit_wake"
+      Klean.RingbufWakeup.wakeSpec.Pre :=
+  preReached_of_check (noExt_sound S) argWake_sound wake_check
 
 end Klean.NonVacuity

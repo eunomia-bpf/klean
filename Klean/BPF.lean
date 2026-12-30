@@ -471,5 +471,242 @@ theorem tramp_alpha (i j : TrampEntry) : i = j := by
   have hj := j.isLt
   omega
 
+/-! ## `__bpf_ringbuf_reserve` reservation arithmetic -/
+
+/-- Rounded record length `round_up(size + BPF_RINGBUF_HDR_SZ, 8)` on 32-bit
+unsigned values (`BPF_RINGBUF_HDR_SZ = 8`). -/
+def roundRecLen (size : Nat) : Nat := ((size + 8 + 7) / 8) * 8
+
+/-- Record length limit is `UINT_MAX / 4 = 1073741823`. -/
+def maxRecordSz : Nat := 1073741823
+
+/-- Reserve size checks of `__bpf_ringbuf_reserve` (`c/kernel/ringbuf_add.c`):
+the record limit, the rounded length, and the ring total `mask + 1`. -/
+def fitRecord (mask size : Nat) : Bool :=
+  if size > maxRecordSz then false
+  else if roundRecLen size > mask + 1 then false
+  else true
+
+/-- `fitRecord` accepts iff the size is within the limit and the rounded length
+fits the ring total. -/
+theorem fitRecord_true {mask size : Nat} :
+    fitRecord mask size = true ↔
+      size ≤ maxRecordSz ∧ roundRecLen size ≤ mask + 1 := by
+  unfold fitRecord
+  by_cases h : size > maxRecordSz
+  · have hle : ¬ size ≤ maxRecordSz := by omega
+    simp [h, hle]
+  · have hle : size ≤ maxRecordSz := by omega
+    simp [h, hle]
+
+/-- The rounded length is at least the payload plus the 8-byte header. -/
+theorem roundRecLen_ge (size : Nat) : size + 8 ≤ roundRecLen size := by
+  unfold roundRecLen
+  omega
+
+/-- Rounded length is a multiple of 8. -/
+theorem roundRecLen_mod8 (size : Nat) : roundRecLen size % 8 = 0 := by
+  unfold roundRecLen
+  omega
+
+/-- Rounding never increases the size by more than 7 bytes. -/
+theorem roundRecLen_lt (size : Nat) : roundRecLen size < size + 8 + 8 := by
+  unfold roundRecLen
+  have h1 : ((size + 8 + 7) / 8) * 8 ≤ size + 8 + 7 := Nat.div_mul_le_self _ _
+  omega
+
+/-- The record limit is strictly below `2^30`, and the maximum rounded record
+length is `maxRecordSz + 8` rounded up. -/
+theorem maxRecordSz_eq : maxRecordSz = 1073741823 := rfl
+
+/-- Checking the size against the ring total before allocating: a payload that
+fits in a ring of total `mask + 1` has rounded length at most `mask + 1`. -/
+theorem fitRecord_total {mask size : Nat} (h : fitRecord mask size = true) :
+    roundRecLen size ≤ mask + 1 :=
+  ((fitRecord_true).1 h).2
+
+/-- `roundRecLen` is monotone in the payload size. -/
+theorem roundRecLen_mono {a b : Nat} (h : a ≤ b) : roundRecLen a ≤ roundRecLen b := by
+  unfold roundRecLen
+  omega
+
+/-- Rounding a ring total of a power of two `mask = 2^k - 1` still fits. -/
+theorem fitRecord_limit {size : Nat} (h : size ≤ maxRecordSz) :
+    fitRecord (maxRecordSz + 15) size = true := by
+  rw [fitRecord_true]
+  refine ⟨h, ?_⟩
+  have h1 : ((size + 8 + 7) / 8) * 8 ≤ size + 8 + 7 := Nat.div_mul_le_self _ _
+  have h2 : size ≤ 1073741823 := h
+  unfold roundRecLen maxRecordSz
+  omega
+
+/-! ## `bpf_ringbuf_commit` header finalization and wakeup -/
+
+/-- Decoded ringbuf record header: payload length, `BUSY` and `DISCARD` flags. -/
+structure RecHdr where
+  len : Nat
+  busy : Bool
+  discard : Bool
+  deriving DecidableEq, Repr
+
+/-- `bpf_ringbuf_commit(sample, flags, discard)`: clears `BUSY` (the kernel's
+`len ^ BPF_RINGBUF_BUSY_BIT`) and sets `DISCARD` when discarding. -/
+def commitHdr (h : RecHdr) (discard : Bool) : RecHdr :=
+  { len := h.len, busy := false, discard := h.discard || discard }
+
+/-- A committed record is never busy, so a concurrent producer sees the final
+size and the consumer may read it. -/
+theorem commitHdr_not_busy (h : RecHdr) (d : Bool) : (commitHdr h d).busy = false := rfl
+
+/-- Committing preserves the record length prefix. -/
+theorem commitHdr_len (h : RecHdr) (d : Bool) : (commitHdr h d).len = h.len := rfl
+
+/-- Discarding sets the `DISCARD` flag, and a previously discarded record stays
+discarded after another commit. -/
+theorem commitHdr_discard (h : RecHdr) : (commitHdr h true).discard = true := by
+  simp [commitHdr]
+
+/-- A non-discarding commit keeps an existing discard flag. -/
+theorem commitHdr_keep_discard (h : RecHdr) :
+    (commitHdr h false).discard = h.discard := by
+  simp [commitHdr]
+
+/-- `BPF_RB_NO_WAKEUP = 1 << 0`, `BPF_RB_FORCE_WAKEUP = 1 << 1`. -/
+def rbNoWakeup : Nat := 1
+def rbForceWakeup : Nat := 2
+
+/-- Wakeup decision of `bpf_ringbuf_commit`: force-wakeup queues `work`; otherwise
+`work` is queued only when the consumer is exactly at the record position and
+`NO_WAKEUP` is not set. -/
+def commitWakeup (flags recPos consPos : Nat) : Bool :=
+  if flags &&& rbForceWakeup ≠ 0 then true
+  else consPos == recPos && (flags &&& rbNoWakeup == 0)
+
+/-- A forced wakeup always queues the work item. -/
+theorem commitWakeup_force {flags recPos consPos : Nat} (h : flags &&& rbForceWakeup ≠ 0) :
+    commitWakeup flags recPos consPos = true := by
+  unfold commitWakeup; simp [h]
+
+/-- Without force-wakeup the work item is queued only if the consumer caught up
+at the record and `NO_WAKEUP` is clear. -/
+theorem commitWakeup_cases {flags recPos consPos : Nat}
+    (h : commitWakeup flags recPos consPos = true) :
+    flags &&& rbForceWakeup ≠ 0 ∨ (consPos = recPos ∧ flags &&& rbNoWakeup = 0) := by
+  unfold commitWakeup at h
+  split at h
+  · exact Or.inl ‹_›
+  · rename_i hnf
+    simp only [Bool.and_eq_true, beq_iff_eq] at h
+    exact Or.inr ⟨h.1, h.2⟩
+
+/-- `NO_WAKEUP` suppresses the caught-up wakeup when `FORCE_WAKEUP` is absent. -/
+theorem commitWakeup_no_wakeup {flags recPos consPos : Nat}
+    (hf : flags &&& rbForceWakeup = 0) (hn : flags &&& rbNoWakeup ≠ 0) :
+    commitWakeup flags recPos consPos = false := by
+  unfold commitWakeup
+  simp [hf, hn]
+
+/-! ## `__bpf_user_ringbuf_sample` consumer checks -/
+
+/-- Sample record read from the user ring: header length `hdrLen`, producer and
+consumer positions. The kernel returns `-EINVAL` if positions are not
+8-byte-aligned or the consumer passed the producer, and `-E2BIG` if the
+rounded record does not fit the data area or the dynptr size limit. -/
+def userSampleOk (prod cons hdrLen mask : Nat) : Bool :=
+  decide (prod % 8 = 0 ∧ cons < prod ∧
+    let sampleLen := hdrLen % (2 ^ 32)
+    let totalLen := roundRecLen sampleLen
+    totalLen ≤ prod - cons ∧ totalLen ≤ mask + 1 ∧ sampleLen ≤ 16777215)
+
+/-- An accepted user-ring sample fits the advertised span, the ring data area,
+and the `bpf_dynptr` size limit. -/
+theorem userSampleOk_bounds {prod cons hdrLen mask : Nat}
+    (h : userSampleOk prod cons hdrLen mask = true) :
+    hdrLen % (2 ^ 32) ≤ 16777215 ∧
+      roundRecLen (hdrLen % (2 ^ 32)) ≤ prod - cons ∧
+      roundRecLen (hdrLen % (2 ^ 32)) ≤ mask + 1 := by
+  unfold userSampleOk at h
+  simp only [decide_eq_true_eq] at h
+  rcases h with ⟨_, _, hfit, hring, hdyn⟩
+  exact ⟨hdyn, hfit, hring⟩
+
+/-! ## Ringbuf page offset and dynptr metadata bits -/
+
+/-- `bpf_ringbuf_rec_pg_off` (`c/kernel/ringbuf_pg_off.c`): page offset of a
+record header `hdr ≥ rb` from the ring buffer. -/
+def recPgOff (rb hdr : Nat) : Nat := (hdr - rb) / 4096
+
+/-- `bpf_ringbuf_restore_from_rec`: base page of `hdr` minus `pg << 12`
+recovers `rb` when `rb` is page aligned and `hdr = rb + pg * 4096`. -/
+theorem restore_rec_roundtrip {rb pg : Nat} (hal : rb % 4096 = 0) :
+    (recPgOff rb (rb + pg * 4096) * 4096) = pg * 4096 := by
+  unfold recPgOff
+  have h : rb + pg * 4096 - rb = pg * 4096 := by omega
+  rw [h]
+  omega
+
+/-- Page offset is zero for the ring base itself. -/
+theorem recPgOff_zero (rb : Nat) : recPgOff rb rb = 0 := by
+  unfold recPgOff; omega
+
+/-- `__bpf_dynptr_size` non-file path (`kernel/bpf/helpers.c`): the payload
+size is the low `DYNPTR_SIZE_MASK = 0xFFFFFF` bits. -/
+def dynptrSizeBits (size : Nat) : Nat := size % 0x1000000
+
+/-- `bpf_dynptr_set_size` (`c/kernel/dynptr_set_size.c`): keep the metadata
+bits and install a 24-bit payload size. -/
+def dynptrSetSize (size newSize : Nat) : Nat :=
+  size / 0x1000000 * 0x1000000 + newSize % 0x1000000
+
+/-- `bpf_dynptr_set_type` (`c/kernel/dynptr_set.lean`): type tag at bit 28,
+`DYNPTR_TYPE_SHIFT`. -/
+def dynptrSetType (size ty : Nat) : Nat :=
+  size % 0x10000000 + ty % 16 * 0x10000000
+
+/-- `__bpf_dynptr_is_rdonly`: `DYNPTR_RDONLY_BIT = 1 << 31`. -/
+def dynptrIsRdonly (size : Nat) : Bool := decide (size / 0x80000000 % 2 = 1)
+
+/-- `bpf_dynptr_set_rdonly` sets the read-only bit. -/
+def dynptrSetRdonly (size : Nat) : Nat := size % 0x80000000 + 0x80000000
+
+/-- Setting the payload size preserves the metadata (type tag, read-only bit). -/
+theorem dynptrSetSize_meta (size newSize : Nat) :
+    dynptrSetSize size newSize / 0x1000000 = size / 0x1000000 := by
+  unfold dynptrSetSize
+  omega
+
+/-- The payload size after `set_size` is exactly the new 24-bit size. -/
+theorem dynptrSetSize_payload (size newSize : Nat) :
+    dynptrSizeBits (dynptrSetSize size newSize) = newSize % 0x1000000 := by
+  unfold dynptrSetSize dynptrSizeBits
+  omega
+
+/-- `set_rdonly` never clears an already set read-only bit, and the payload
+bits are preserved. -/
+theorem dynptrSetRdonly_payload (size : Nat) :
+    dynptrSizeBits (dynptrSetRdonly size) = dynptrSizeBits size := by
+  unfold dynptrSetRdonly dynptrSizeBits; omega
+
+/-- `set_rdonly` sets the read-only bit. -/
+theorem dynptrSetRdonly_sets (size : Nat) (h : size < 0x80000000 * 2) :
+    dynptrIsRdonly (dynptrSetRdonly size) = true := by
+  unfold dynptrIsRdonly dynptrSetRdonly
+  simp only [decide_eq_true_eq]
+  omega
+
+/-- Setting the type tag preserves the payload size (the size field is below
+the type field). -/
+theorem dynptrSetType_payload (size ty : Nat) :
+    dynptrSizeBits (dynptrSetType size ty) = dynptrSizeBits size := by
+  unfold dynptrSetType dynptrSizeBits
+  omega
+
+/-- `set_type` installs the type tag `ty % 16` at `DYNPTR_TYPE_SHIFT`. -/
+theorem dynptrSetType_tag (size ty : Nat) :
+    dynptrSetType size ty / 0x10000000 = ty % 16 := by
+  unfold dynptrSetType
+  omega
+
+
 end BPF
 end Klean

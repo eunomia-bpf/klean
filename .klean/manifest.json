@@ -1,0 +1,104 @@
+{
+  "specsHash": "1663965816278611557",
+  "proofHash": "3742782209345067088",
+  "modules": [
+    "Klean.Proofs.BoundsStatements",
+    "Klean.Proofs.Posix",
+    "Klean.Lifecycle"
+  ],
+  "harnesses": [
+    "bash c/falsify.sh c/bounds.c c/harness_bounds.c .klean/work/bounds",
+    "bash c/falsify.sh c/ring.c c/harness_ring.c .klean/work/ring",
+    "bash c/falsify.sh c/posix.c c/harness_posix.c .klean/work/posix",
+    "bash c/falsify.sh c/kernel/ringbuf_space.c c/kernel/harness_space.c .klean/work/ringspace"
+  ],
+  "deps": [
+    {
+      "path": ".klean/Specs.lean",
+      "hash": "1663965816278611557"
+    },
+    {
+      "path": ".klean/Proofs.lean",
+      "hash": "3742782209345067088"
+    },
+    {
+      "path": "Klean/Proofs/Bounds.lean",
+      "hash": "6121218135450743961"
+    },
+    {
+      "path": "Klean/Proofs/BoundsStatements.lean",
+      "hash": "12264853603329368045"
+    },
+    {
+      "path": "Klean/Proofs/Posix.lean",
+      "hash": "8585232415395927469"
+    },
+    {
+      "path": "Klean/Lifecycle.lean",
+      "hash": "15757582449200420814"
+    },
+    {
+      "path": "Klean/AxiomGate.lean",
+      "hash": "5467974157673119652"
+    },
+    {
+      "path": "EnvSpec/Provenance.lean",
+      "hash": "9857087979247300680"
+    },
+    {
+      "path": "EnvSpec/Models.lean",
+      "hash": "8500513705028383530"
+    },
+    {
+      "path": "EnvSpec/Posix.lean",
+      "hash": "1176263834469113992"
+    },
+    {
+      "path": "EnvSpec/LinuxKernel.lean",
+      "hash": "4385099240105314673"
+    },
+    {
+      "path": "docs/m1.md",
+      "hash": "4708973216666168895"
+    },
+    {
+      "path": "Klean/BPF.lean",
+      "hash": "13749150189653565339"
+    },
+    {
+      "path": "Klean/Testing/RingbufSpaceSrc.lean",
+      "hash": "3454217124979394863"
+    },
+    {
+      "path": "Klean/Testing/RingbufSpaceProg.lean",
+      "hash": "2741671244465139179"
+    },
+    {
+      "path": "c/kernel/ringbuf_space.c",
+      "hash": "10890804157211087362"
+    },
+    {
+      "path": "Klean/SpecCheck.lean",
+      "hash": "3182931985040421250"
+    },
+    {
+      "path": "Klean/Proofs/RingbufSpace.lean",
+      "hash": "15493536882387053583"
+    },
+    {
+      "path": "Klean/Proofs/RingbufSpaceStatements.lean",
+      "hash": "16280565305003295004"
+    }
+  ],
+  "checks": [
+    "lake build Klean.Proofs.BoundsStatements",
+    "lake build Klean.Proofs.Posix",
+    "lake build Klean.Lifecycle",
+    "lake env lean .klean/AxiomCheck.lean",
+    "lake build Klean.AxiomSelftest",
+    "lake build Klean.BPF",
+    "lake build Klean.Testing.RingbufSpaceProg",
+    "lake build Klean.SpecCheck",
+    "lake build Klean.Proofs.RingbufSpaceStatements"
+  ]
+}

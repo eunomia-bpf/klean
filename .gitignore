@@ -10,3 +10,5 @@ target/
 .klean/cache/
 __pycache__/
 *.pyc
+.klean/work/
+.klean/bundle/

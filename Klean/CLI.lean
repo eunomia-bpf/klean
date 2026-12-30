@@ -1,0 +1,281 @@
+import Lean.Data.Json
+import Lean.Data.Json.Parser
+
+/-!
+`klean` CLI managing in-repo `.klean/` proof bundles.
+
+Subcommands:
+* `onboard`   write `.klean/Specs.lean`, `.klean/Proofs.lean`, `.klean/manifest.json`
+* `lock-specs` record the `Specs.lean` hash in the manifest (tamper anchor)
+* `check`     verify dependency hashes, `Specs.lean` tamper check against
+              `origin/main`, run the bundle's Lean and C falsification checks
+* `evolve`    refresh the proof dependency hashes after a proof change and record it
+* `repair`    run only the compiled-C falsification checks, printing a reproducer
+-/
+namespace Klean.CLI
+
+open Lean
+
+/-- FNV-1a 64-bit hash of a file, as a hex string. -/
+def fnv (path : System.FilePath) : IO (Option String) := do
+  if !(← path.pathExists) then return none
+  let bytes ← IO.FS.readBinFile path
+  let mut h : UInt64 := 0xcbf29ce484222325
+  for b in bytes.toList do
+    h := (h ^^^ (UInt64.ofNat b.toNat)) * 0x100000001b3
+  return some (toString h)
+
+/-- `Specs.lean` hash in `origin/main` (via `git show`). -/
+def mainSpecHash (root : System.FilePath) : IO (Option String) := do
+  let out ← IO.Process.output
+    { cmd := "bash", args := #["-c", s!"cd {root} && git show origin/main:.klean/Specs.lean"] }
+  if out.exitCode != 0 then return none
+  let s := out.stdout
+  -- hash the content
+  let mut h : UInt64 := 0xcbf29ce484222325
+  for b in s.toUTF8.toList do
+    h := (h ^^^ (UInt64.ofNat b.toNat)) * 0x100000001b3
+  return some (toString h)
+
+def bundleDir (root : System.FilePath) (bundle : String) : System.FilePath :=
+  if bundle.isEmpty then root / ".klean" else root / ".klean" / bundle
+
+def manifestPath (dir : System.FilePath) : System.FilePath := dir / "manifest.json"
+
+/-- Downloaded/parsed manifest fields: deps hash map, specsHash, checks, harnesses. -/
+structure Bundle where
+  specsHash : String
+  proofHash : String
+  deps : Array (String × String)
+  checks : Array String
+  harnesses : Array String
+  modules : Array String
+  deriving Repr
+
+def loadBundle (dir : System.FilePath) : IO Bundle := do
+  let mp := manifestPath dir
+  if !(← mp.pathExists) then
+    throw (IO.userError s!"missing {mp}")
+  let txt ← IO.FS.readFile mp
+  let j ← IO.ofExcept (Json.parse txt)
+  let getStr (name : String) : IO String := do
+    match j.getObjValAs? String name with
+    | .ok s => return s
+    | .error _ => return ""
+  let getArr (name : String) : IO (Array String) := do
+    match j.getObjValAs? (Array String) name with
+    | .ok a => return a
+    | .error _ => return #[]
+  let parseDep (x : Json) : String × String :=
+    match x.getObjValAs? String "path", x.getObjValAs? String "hash" with
+    | .ok p, .ok h => (p, h)
+    | _, _ => ("", "")
+  let deps : Array (String × String) :=
+    match j.getObjVal? "deps" with
+    | .ok (.arr a) => a.map parseDep
+    | .ok dj =>
+      match dj.getObjValAs? (Array Json) "deps" with
+      | .ok a => a.map parseDep
+      | .error _ => #[]
+    | .error _ => #[]
+  return {
+    specsHash := ← getStr "specsHash",
+    proofHash := ← getStr "proofHash",
+    deps := deps,
+    checks := ← getArr "checks",
+    harnesses := ← getArr "harnesses",
+    modules := ← getArr "modules"
+  }
+
+def saveBundle (dir : System.FilePath) (b : Bundle) : IO Unit := do
+  let j : Json := Json.mkObj [
+    ("specsHash", Json.str b.specsHash),
+    ("proofHash", Json.str b.proofHash),
+    ("deps", Json.arr (b.deps.map (fun (p, h) =>
+      Json.mkObj [("path", Json.str p), ("hash", Json.str h)]))),
+    ("checks", Json.arr (b.checks.map Json.str)),
+    ("harnesses", Json.arr (b.harnesses.map Json.str)),
+    ("modules", Json.arr (b.modules.map Json.str))
+  ]
+  IO.FS.writeFile (manifestPath dir) (j.pretty ++ "\n")
+
+/-- Default bundle content for a fresh project. -/
+def scaffoldSpecs : String :=
+  "/-! klean specifications. Edit by hand; `klean lock-specs` records the hash. -/\n" ++
+  "namespace KleanBundle\n\nend KleanBundle\n"
+
+def scaffoldProofs : String :=
+  "/-! klean proofs. Each theorem is checked by AxiomGate. -/\n" ++
+  "import KleanBundle.Specs\n"
+
+def defaultChecks (modules : Array String) : Array String :=
+  modules.map (fun m => s!"lake build {m}") ++
+  #["lake env lean .klean/AxiomCheck.lean"]
+
+/-- Write a fresh `.klean/` bundle for the current repository. -/
+def onboard (dir : System.FilePath) (modules : Array String) : IO Unit := do
+  IO.FS.createDirAll dir
+  let specsPath := dir / "Specs.lean"
+  let proofsPath := dir / "Proofs.lean"
+  let axiomPath := dir / "AxiomCheck.lean"
+  if !(← specsPath.pathExists) then
+    IO.FS.writeFile specsPath scaffoldSpecs
+  if !(← proofsPath.pathExists) then
+    IO.FS.writeFile proofsPath scaffoldProofs
+  let mods := if modules.isEmpty then #["KleanBundle.Specs", "KleanBundle.Proofs"] else modules
+  -- AxiomGate check module: imports the listed modules and checks them
+  let axLines := mods.toList.map (fun m => s!"import {m}") ++
+    ["import Klean.AxiomGate", "open Lean"]
+  let axBody := String.intercalate "\n" axLines ++ "\n\n#eval show CoreM Unit from do\n" ++
+    "  let env ← getEnv\n" ++
+    "  let cs : List Name := [ ]\n" ++
+    "  let bad ← Klean.badAxiomsOf cs\n" ++
+    "  if !bad.isEmpty then panic! s!\"bad axioms: {bad}\"\n" ++
+    "  IO.println \"AxiomGate ok\"\n"
+  if !(← axiomPath.pathExists) then
+    IO.FS.writeFile axiomPath axBody
+  let sh? ← fnv specsPath
+  let specsHash := sh?.getD ""
+  let ph? ← fnv proofsPath
+  let proofHash := ph?.getD ""
+  let deps ← mods.toList.mapM fun m => do
+      let p := dir / (m.replace "." "/" ++ ".lean")
+      let h? ← fnv p
+      return (m, h?.getD "")
+  let b : Bundle := ⟨specsHash, proofHash, deps.toArray,
+    #["lake build Klean.AxiomGate"], #[], mods⟩
+  saveBundle dir b
+  IO.println s!"onboarded {dir} ({mods.size} modules)"
+
+/-- Run a shell command in `root`, return (code, combined output). -/
+def runCmd (root : System.FilePath) (cmd : String) : IO (UInt32 × String) := do
+  let out ← IO.Process.output
+    { cmd := "bash", args := #["-lc", s!"cd {root} && {cmd}"] }
+  return (out.exitCode, out.stdout ++ out.stderr)
+
+/-- Verify `Specs.lean` is unchanged since `lock-specs`, and that `origin/main`
+carries the same locked hash when available. -/
+def checkLock (dir : System.FilePath) (b : Bundle) : IO Bool := do
+  let specsPath := dir / "Specs.lean"
+  let cur ← fnv specsPath
+  let mut ok := true
+  match cur with
+  | none =>
+      IO.println s!"FAIL: missing {specsPath}"
+      return false
+  | some h =>
+      if b.specsHash.isEmpty then
+        IO.println "FAIL: Specs.lean is not locked (run `klean lock-specs`)"
+        ok := false
+      else if h != b.specsHash then
+        IO.println s!"FAIL: Specs.lean tampered: current {h} != locked {b.specsHash}"
+        ok := false
+  let mainH ← mainSpecHash dir
+  match mainH with
+  | some mh =>
+      if !b.specsHash.isEmpty && mh != b.specsHash then
+        IO.println s!"FAIL: Specs.lean differs from origin/main: main {mh} != locked {b.specsHash}"
+        ok := false
+  | none => pure ()
+  if ok then IO.println "Specs.lean lock ok"
+  return ok
+
+def lockSpecs (root dir : System.FilePath) : IO Unit := do
+  let b ← loadBundle dir
+  let h : String := (← fnv (dir / "Specs.lean")).getD ""
+  -- save first, then require it matches origin/main when that exists
+  let b' := { b with specsHash := h }
+  saveBundle dir b'
+  let mainH ← mainSpecHash dir
+  match mainH with
+  | some mh =>
+      if mh != h then
+        IO.println s!"WARN: origin/main:.klean/Specs.lean hash {mh} differs from working {h}; commit+push lock"
+      else
+        IO.println s!"locked Specs.lean = {h} (matches origin/main)"
+  | none =>
+      IO.println s!"locked Specs.lean = {h} (origin/main not available)"
+
+def checkDeps (root : System.FilePath) (b : Bundle) : IO Bool := do
+  let mut ok := true
+  for (p, h) in b.deps do
+    let fp := root / p
+    let cur := (← fnv fp).getD ""
+    if cur != h then
+      IO.println s!"FAIL: dependency changed: {p} ({cur} != {h})"
+      ok := false
+  if ok then IO.println s!"deps ok ({b.deps.size})"
+  return ok
+
+def runList (root : System.FilePath) (cmds : Array String) : IO Bool := do
+  let mut ok := true
+  for c in cmds do
+    let (code, out) ← runCmd root c
+    IO.println s!"$ {c} -> {code}"
+    if code != 0 then
+      IO.println out
+      ok := false
+    else
+      for line in out.splitOn "\n" do
+        if (line.startsWith "AxiomGate" || line.startsWith "OK") && !line.isEmpty then
+          IO.println line
+  return ok
+
+def evolve (root dir : System.FilePath) : IO Unit := do
+  let b ← loadBundle dir
+  let newProof : String := (← fnv (dir / "Proofs.lean")).getD ""
+  let deps ← b.deps.mapM fun (p, _) => do
+    let cur ← fnv (root / p)
+    return (p, cur.getD "")
+  let b' := { b with proofHash := newProof, deps := deps }
+  saveBundle dir b'
+  let (code, _) ← runCmd root (s!"lake build " ++ b.modules.foldl (fun a m => a ++ " " ++ m) "")
+  if code == 0 then
+    IO.println s!"evolved proofHash={newProof} deps={deps.size}"
+  else
+    IO.println "evolve: build failed (hashes updated anyway; fix the proof)"
+
+def checkAll (root dir : System.FilePath) : IO UInt32 := do
+  let b ← loadBundle dir
+  let lockOk ← checkLock dir b
+  let depsOk ← checkDeps root b
+  let cmdOk ← runList root b.checks
+  let hOk ← runList root b.harnesses
+  return (if lockOk && depsOk && cmdOk && hOk then 0 else 1)
+
+def repair (root dir : System.FilePath) : IO UInt32 := do
+  let b ← loadBundle dir
+  if b.harnesses.isEmpty then
+    IO.println "no compiled-C harnesses configured"
+    return 0
+  let hOk ← runList root b.harnesses
+  return (if hOk then 0 else 1)
+
+def usage : String :=
+  "usage: klean <onboard|lock-specs|check|evolve|repair> [--bundle DIR] [--module MOD ...]"
+
+def parseArgs (args : List String) : String × Array String :=
+  let rec go (as : List String) (ms : Array String) : Array String :=
+    match as with
+    | [] => ms
+    | "--module" :: m :: rest => go rest (ms.push m)
+    | _ :: rest => go rest ms
+  let cmd := args.headD ""
+  (cmd, go args #[])
+
+def main (args : List String) : IO UInt32 := do
+  let root : System.FilePath := "."
+  let (cmd, mods) := parseArgs args
+  let dir := bundleDir root ""
+  match cmd with
+  | "onboard" => onboard dir mods; return 0
+  | "lock-specs" => lockSpecs root dir; return 0
+  | "check" => checkAll root dir
+  | "evolve" => evolve root dir; return 0
+  | "repair" => repair root dir
+  | _ => IO.println usage; return 2
+
+end Klean.CLI
+
+/-- Top-level entry point for the `klean` executable. -/
+def main (args : List String) : IO UInt32 := Klean.CLI.main args

@@ -29,4 +29,5 @@ jobs:
           bash c/falsify.sh c/kernel/ringbuf_round.c c/kernel/harness_round.c /tmp/klean-round
           bash c/falsify.sh c/kernel/dynptr_size.c c/kernel/harness_dynptr.c /tmp/klean-dynptr
           bash c/falsify.sh c/kernel/dynptr_rdonly.c c/kernel/harness_rdonly.c /tmp/klean-rdonly
+          bash c/falsify.sh c/kernel/dynptr_sizeof.c c/kernel/harness_sizeof.c /tmp/klean-sizeof
           ! bash c/falsify.sh c/bounds_bug.c c/harness_bounds.c /tmp/klean-bug

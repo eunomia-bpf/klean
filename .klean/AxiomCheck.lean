@@ -10,6 +10,7 @@ import Klean.Proofs.DynptrSize
 import Klean.Proofs.NonVacuity
 import Klean.Proofs.PreCovers
 import Klean.Proofs.DynptrRdonly
+import Klean.Proofs.DynptrSizeof
 open Lean
 
 #eval show CoreM Unit from do
@@ -60,7 +61,11 @@ open Lean
     ``Klean.DynptrRdonly.rdonly_specOK,
     ``Klean.DynptrRdonly.rdonly_spec,
     ``Klean.DynptrRdonly.rdonly_safe,
-    ``Klean.NonVacuity.rdonly_pre_reached]
+    ``Klean.DynptrSizeof.size_specOK,
+    ``Klean.DynptrSizeof.size_spec,
+    ``Klean.DynptrSizeof.size_safe,
+    ``Klean.NonVacuity.rdonly_pre_reached,
+    ``Klean.NonVacuity.size_pre_reached]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} statements)"

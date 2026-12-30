@@ -11,3 +11,4 @@ import Klean.Proofs.DynptrSize
 import Klean.Proofs.NonVacuity
 import Klean.Proofs.PreCovers
 import Klean.Proofs.DynptrRdonly
+import Klean.Proofs.DynptrSizeof

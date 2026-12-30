@@ -7,6 +7,8 @@ import Klean.Testing.RingProg
 import Klean.Proofs.KernelHelpers
 import Klean.Proofs.DynptrSize
 import Klean.Proofs.DynptrRdonly
+import Klean.Proofs.DynptrSizeof
+import Klean.Testing.DynptrSizeofProg
 import Klean.Testing.DynptrRdonlyProg
 import Klean.Testing.RingbufRoundProg
 import Klean.Testing.DynptrSizeProg
@@ -380,5 +382,56 @@ theorem rdonly_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.DynptrRdonly.p "__bpf_dynptr_is_rdonly"
       Klean.DynptrRdonly.rdonlySpec.Pre :=
   preReached_of_check (noExt_sound S) argRdonly_sound rdonly_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.NameIdent
+
+/-- Load check: the 32-bit load equals `Val.Vint 268435472` (type LOCAL, size 16). -/
+def loadIsLocal (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint (Wrd.repr 32 268435472))
+  | none => false
+
+theorem loadIsLocal_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsLocal m b o = true) :
+    Mem.load .Mint32 m b o = some (Val.Vint (Wrd.repr 32 268435472)) := by
+  unfold loadIsLocal at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint (Wrd.repr 32 268435472) := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+/-- Argument/memory check for `__bpf_dynptr_size` reached from `main`:
+`ptr = &p_local` with `size = 0x10000010` at offset 8. -/
+def argSize (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: [] =>
+      decide (b < m.nextblock) &&
+        loadIsLocal m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 8)))
+  | _ => false
+
+theorem argSize_sound (m : Mem) (args : List Val) (h : argSize m args = true) :
+    ∃ x : Int, Klean.DynptrSizeof.sizeSpec.Pre m args x := by
+  unfold argSize at h
+  split at h
+  · rename_i b ofs
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨hb, hsize⟩
+    exact ⟨1, b, ofs, rfl, hb, loadIsLocal_sound hsize⟩
+  · simp_all
+
+theorem size_check :
+    checkPreReachedId noExt Klean.Testing.DynptrSizeof.p
+      (NameIdent.ofString "__bpf_dynptr_size") argSize 200 200 = true := by
+  decide +kernel
+
+theorem size_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.DynptrSizeof.p "__bpf_dynptr_size"
+      Klean.DynptrSizeof.sizeSpec.Pre :=
+  preReached_of_check (noExt_sound S) argSize_sound size_check
 
 end Klean.NonVacuity

@@ -4,7 +4,7 @@ struct bpf_ringbuf {
   unsigned long mask;
   int overwrite_mode;
 };
-static int bpf_ringbuf_has_space(const struct bpf_ringbuf *rb,
+int bpf_ringbuf_has_space(const struct bpf_ringbuf *rb,
                                  unsigned long new_prod_pos,
                                  unsigned long cons_pos,
                                  unsigned long pend_pos) {

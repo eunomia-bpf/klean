@@ -9,7 +9,8 @@
   "harnesses": [
     "bash c/falsify.sh c/bounds.c c/harness_bounds.c .klean/work/bounds",
     "bash c/falsify.sh c/ring.c c/harness_ring.c .klean/work/ring",
-    "bash c/falsify.sh c/posix.c c/harness_posix.c .klean/work/posix"
+    "bash c/falsify.sh c/posix.c c/harness_posix.c .klean/work/posix",
+    "bash c/falsify.sh c/kernel/ringbuf_space.c c/kernel/harness_space.c .klean/work/ringspace"
   ],
   "deps": [
     {
@@ -66,7 +67,7 @@
     },
     {
       "path": "Klean/Testing/RingbufSpaceSrc.lean",
-      "hash": "1212144033243657122"
+      "hash": "3454217124979394863"
     },
     {
       "path": "Klean/Testing/RingbufSpaceProg.lean",
@@ -74,7 +75,7 @@
     },
     {
       "path": "c/kernel/ringbuf_space.c",
-      "hash": "11848218469555669074"
+      "hash": "10890804157211087362"
     }
   ],
   "checks": [

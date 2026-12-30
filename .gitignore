@@ -1,0 +1,12 @@
+.lake/
+build/
+*.olean
+*.ilean
+*.cmi
+*.o
+*.dylib
+*.so
+target/
+.klean/cache/
+__pycache__/
+*.pyc

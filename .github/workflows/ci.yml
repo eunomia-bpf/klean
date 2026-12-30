@@ -24,4 +24,5 @@ jobs:
           bash c/falsify.sh c/bounds.c c/harness_bounds.c /tmp/klean-bounds
           bash c/falsify.sh c/ring.c c/harness_ring.c /tmp/klean-ring
           bash c/falsify.sh c/posix.c c/harness_posix.c /tmp/klean-posix
+          bash c/falsify.sh c/kernel/ringbuf_space.c c/kernel/harness_space.c /tmp/klean-ringspace
           ! bash c/falsify.sh c/bounds_bug.c c/harness_bounds.c /tmp/klean-bug

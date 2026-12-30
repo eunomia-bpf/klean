@@ -31,7 +31,8 @@ open Lean
     ``Klean.Bounds.mask_pre_nonvacuous,
     ``Klean.Posix.strlen_pre_nonvacuous,
     ``Klean.RingbufSpace.has_space_spec,
-    ``Klean.RingbufSpace.has_space_safe]
+    ``Klean.RingbufSpace.has_space_safe,
+    ``Klean.RingbufSpace.space_pre_nonvacuous]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} statements)"

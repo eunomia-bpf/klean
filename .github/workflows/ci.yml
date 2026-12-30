@@ -46,4 +46,5 @@ jobs:
           bash c/falsify.sh c/cve/tramp_lifecycle.c c/cve/harness_tramp.c /tmp/klean-tr
           ! bash c/falsify.sh c/cve/wq_bug.c c/cve/harness_wq.c /tmp/klean-wqbug
           ! bash c/falsify.sh c/cve/tramp_bug.c c/cve/harness_tramp_bug.c /tmp/klean-trbug
+          bash c/falsify.sh c/lib/hex.c c/lib/harness_hex.c /tmp/klean-hex
           ! bash c/falsify.sh c/bounds_bug.c c/harness_bounds.c /tmp/klean-bug

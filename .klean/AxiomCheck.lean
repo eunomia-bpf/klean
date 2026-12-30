@@ -162,6 +162,10 @@ open Lean
     ``Klean.RingbufHdrWrite.hdrWrite_spec,
     ``Klean.RingbufHdrWrite.hdrWrite_safe,
     ``Klean.NonVacuity.hdrWrite_pre_reached,
+    ``Klean.HexDigit.dec_specOK,
+    ``Klean.HexDigit.dec_spec,
+    ``Klean.HexDigit.dec_safe,
+    ``Klean.NonVacuity.hex_pre_reached,
     ``Klean.NonVacuity.set_pre_reached,
     ``Klean.NonVacuity.rdonly_pre_reached,
     ``Klean.NonVacuity.size_pre_reached]

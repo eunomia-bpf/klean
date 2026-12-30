@@ -5,7 +5,9 @@ import Lean.Data.Json.Parser
 `klean` CLI managing in-repo `.klean/` proof bundles.
 
 Subcommands:
-* `onboard`   write `.klean/Specs.lean`, `.klean/Proofs.lean`, `.klean/manifest.json`
+* `onboard`   write `.klean/Specs.lean`, `.klean/Proofs.lean`, `.klean/manifest.json`;
+              every C source listed in `compile_commands.json` (if present at the
+              project root) is recorded as a manifest dependency
 * `lock-specs` record the `Specs.lean` hash in the manifest (tamper anchor)
 * `check`     verify dependency hashes, `Specs.lean` tamper check against
               `origin/main`, run the bundle's Lean and C falsification checks
@@ -99,6 +101,50 @@ def saveBundle (dir : System.FilePath) (b : Bundle) : IO Unit := do
   ]
   IO.FS.writeFile (manifestPath dir) (j.pretty ++ "\n")
 
+/-- Normalise a path from `compile_commands.json` to a path relative to `root`
+(leading `./` removed). -/
+def relPath (root : System.FilePath) (p : String) : String :=
+  let rootStr := toString root
+  let base := if rootStr.endsWith "/" then (rootStr.dropEnd 1).toString else rootStr
+  let p' := if p.startsWith "./" then (p.drop 2).toString else p
+  let abs :=
+    if p'.startsWith "/" then p'
+    else if base == "." then p'
+    else s!"{base}/{p'}"
+  if base != "." && base != "" && abs.startsWith (base ++ "/") then
+    (abs.drop (base.length + 1)).toString
+  else abs
+
+/-- Read the C source paths from `compile_commands.json` at the project root.
+Entries may be `{file, directory, command}` or `{file, arguments}`; relative
+`file` paths are resolved against the entry's `directory` (or the root). -/
+def readCompileCommands (root : System.FilePath) : IO (Array String) := do
+  let p := root / "compile_commands.json"
+  if !(← p.pathExists) then return #[]
+  let txt ← IO.FS.readFile p
+  let j ← IO.ofExcept (Json.parse txt)
+  let arr := match j with
+    | .arr a => a
+    | _ => #[]
+  let rootStr := toString root
+  let cwd ← IO.currentDir
+  let rootAbs := if rootStr == "." || rootStr == "./" then toString cwd else rootStr
+  let mut out : Array String := #[]
+  for e in arr do
+    let file? := e.getObjValAs? String "file"
+    let dir? := e.getObjValAs? String "directory"
+    match file?, dir? with
+    | .ok f, .ok d =>
+        let joined := if f.startsWith "/" then f else s!"{d}/{f}"
+        let rel := relPath rootAbs joined
+        if !out.contains rel then out := out.push rel
+    | .ok f, .error _ =>
+        let joined := if f.startsWith "/" then f else s!"{rootAbs}/{f}"
+        let rel := relPath rootAbs joined
+        if !out.contains rel then out := out.push rel
+    | _, _ => pure ()
+  return out
+
 /-- Default bundle content for a fresh project. -/
 def scaffoldSpecs : String :=
   "/-! klean specifications. Edit by hand; `klean lock-specs` records the hash. -/\n" ++
@@ -113,7 +159,7 @@ def defaultChecks (modules : Array String) : Array String :=
   #["lake env lean .klean/AxiomCheck.lean"]
 
 /-- Write a fresh `.klean/` bundle for the current repository. -/
-def onboard (dir : System.FilePath) (modules : Array String) : IO Unit := do
+def onboard (root dir : System.FilePath) (modules : Array String) : IO Unit := do
   IO.FS.createDirAll dir
   let specsPath := dir / "Specs.lean"
   let proofsPath := dir / "Proofs.lean"
@@ -142,10 +188,15 @@ def onboard (dir : System.FilePath) (modules : Array String) : IO Unit := do
       let p := dir / (m.replace "." "/" ++ ".lean")
       let h? ← fnv p
       return (m, h?.getD "")
-  let b : Bundle := ⟨specsHash, proofHash, deps.toArray,
+  let ccFiles ← readCompileCommands root
+  let ccDeps ← ccFiles.toList.mapM fun (p : String) => do
+      let f : System.FilePath := p
+      let h? ← fnv (root / f)
+      return (p, h?.getD "")
+  let b : Bundle := ⟨specsHash, proofHash, deps.toArray ++ ccDeps.toArray,
     #["lake build Klean.AxiomGate"], #[], mods⟩
   saveBundle dir b
-  IO.println s!"onboarded {dir} ({mods.size} modules)"
+  IO.println s!"onboarded {dir} ({mods.size} modules, {ccFiles.size} C sources from compile_commands.json)"
 
 /-- Run a shell command in `root`, return (code, combined output). -/
 def runCmd (root : System.FilePath) (cmd : String) : IO (UInt32 × String) := do
@@ -268,7 +319,7 @@ def main (args : List String) : IO UInt32 := do
   let (cmd, mods) := parseArgs args
   let dir := bundleDir root ""
   match cmd with
-  | "onboard" => onboard dir mods; return 0
+  | "onboard" => onboard root dir mods; return 0
   | "lock-specs" => lockSpecs root dir; return 0
   | "check" => checkAll root dir
   | "evolve" => evolve root dir; return 0

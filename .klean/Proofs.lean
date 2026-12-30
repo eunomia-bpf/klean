@@ -5,3 +5,6 @@ import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
 import Klean.Proofs.RingbufSpaceStatements
+import Klean.Proofs.RingbufSpaceGenStatements
+import Klean.Proofs.KernelHelpers
+import Klean.Proofs.DynptrSize

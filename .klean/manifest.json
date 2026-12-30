@@ -1,6 +1,6 @@
 {
   "specsHash": "1663965816278611557",
-  "proofHash": "3742782209345067088",
+  "proofHash": "13606944055155667996",
   "modules": [
     "Klean.Proofs.BoundsStatements",
     "Klean.Proofs.Posix",
@@ -10,7 +10,9 @@
     "bash c/falsify.sh c/bounds.c c/harness_bounds.c .klean/work/bounds",
     "bash c/falsify.sh c/ring.c c/harness_ring.c .klean/work/ring",
     "bash c/falsify.sh c/posix.c c/harness_posix.c .klean/work/posix",
-    "bash c/falsify.sh c/kernel/ringbuf_space.c c/kernel/harness_space.c .klean/work/ringspace"
+    "bash c/falsify.sh c/kernel/ringbuf_space.c c/kernel/harness_space.c .klean/work/ringspace",
+    "bash c/falsify.sh c/kernel/ringbuf_round.c c/kernel/harness_round.c .klean/work/round",
+    "bash c/falsify.sh c/kernel/dynptr_size.c c/kernel/harness_dynptr.c .klean/work/dynptr"
   ],
   "deps": [
     {
@@ -19,7 +21,7 @@
     },
     {
       "path": ".klean/Proofs.lean",
-      "hash": "3742782209345067088"
+      "hash": "13606944055155667996"
     },
     {
       "path": "Klean/Proofs/Bounds.lean",
@@ -59,7 +61,7 @@
     },
     {
       "path": "docs/m1.md",
-      "hash": "4708973216666168895"
+      "hash": "1982108742031719666"
     },
     {
       "path": "Klean/BPF.lean",
@@ -88,6 +90,46 @@
     {
       "path": "Klean/Proofs/RingbufSpaceStatements.lean",
       "hash": "16280565305003295004"
+    },
+    {
+      "path": "Klean/Proofs/RingbufSpaceGen.lean",
+      "hash": "10195686787261041515"
+    },
+    {
+      "path": "Klean/Proofs/RingbufSpaceGenStatements.lean",
+      "hash": "4306335492798164872"
+    },
+    {
+      "path": "Klean/Proofs/KernelHelpers.lean",
+      "hash": "15154849838087034764"
+    },
+    {
+      "path": "Klean/Proofs/DynptrSize.lean",
+      "hash": "3805056109103264853"
+    },
+    {
+      "path": "Klean/Testing/RingbufRoundSrc.lean",
+      "hash": "11211412349410317816"
+    },
+    {
+      "path": "Klean/Testing/RingbufRoundProg.lean",
+      "hash": "13355006021912866111"
+    },
+    {
+      "path": "Klean/Testing/DynptrSizeSrc.lean",
+      "hash": "1760880405838219417"
+    },
+    {
+      "path": "Klean/Testing/DynptrSizeProg.lean",
+      "hash": "5441794321361424203"
+    },
+    {
+      "path": "c/kernel/ringbuf_round.c",
+      "hash": "12801329401160279287"
+    },
+    {
+      "path": "c/kernel/dynptr_size.c",
+      "hash": "13500539256646670645"
     }
   ],
   "checks": [
@@ -99,6 +141,9 @@
     "lake build Klean.BPF",
     "lake build Klean.Testing.RingbufSpaceProg",
     "lake build Klean.SpecCheck",
-    "lake build Klean.Proofs.RingbufSpaceStatements"
+    "lake build Klean.Proofs.RingbufSpaceStatements",
+    "lake build Klean.Proofs.RingbufSpaceGenStatements",
+    "lake build Klean.Proofs.KernelHelpers",
+    "lake build Klean.Proofs.DynptrSize"
   ]
 }

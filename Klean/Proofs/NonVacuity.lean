@@ -9,6 +9,8 @@ import Klean.Proofs.DynptrSize
 import Klean.Proofs.DynptrRdonly
 import Klean.Proofs.DynptrSizeof
 import Klean.Proofs.DynptrSet
+import Klean.Proofs.RingbufTotal
+import Klean.Testing.RingbufTotalProg
 import Klean.Testing.DynptrSetProg
 import Klean.Testing.DynptrSizeofProg
 import Klean.Testing.DynptrRdonlyProg
@@ -525,5 +527,54 @@ theorem setType_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.DynptrSet.p "bpf_dynptr_set_type"
       Klean.DynptrSet.typeSetSpec.Pre :=
   preReached_of_check (noExt_sound S) argSetType_sound setType_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.CsemDirect.WP SafeCompCert.NameIdent
+
+/-- Load check: the 64-bit load equals `Val.Vlong 15`. -/
+def loadIs15' (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint64 m b o with
+  | some v => valEq v (Val.Vlong 15)
+  | none => false
+
+theorem loadIs15'_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIs15' m b o = true) : Mem.load .Mint64 m b o = some (Val.Vlong 15) := by
+  unfold loadIs15' at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vlong 15 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+/-- Argument check for `ringbuf_total_data_sz` reached from `main`:
+`rb = &rb_local` with `mask = 15`. -/
+def argTotal (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: [] =>
+      decide (b < m.nextblock) && loadIs15' m b (Ptrofs.unsigned ofs)
+  | _ => false
+
+theorem argTotal_sound (m : Mem) (args : List Val) (h : argTotal m args = true) :
+    ∃ x : Int, Klean.RingbufTotal.totalSpec.Pre m args x := by
+  unfold argTotal at h
+  split at h
+  · rename_i b ofs
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨hb, hmask⟩
+    exact ⟨1, b, ofs, rfl, hb, loadIs15'_sound hmask⟩
+  · simp_all
+
+theorem total_check :
+    checkPreReachedId noExt Klean.Testing.RingbufTotal.p
+      (NameIdent.ofString "ringbuf_total_data_sz") argTotal 200 200 = true := by
+  decide +kernel
+
+theorem total_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.RingbufTotal.p "ringbuf_total_data_sz"
+      Klean.RingbufTotal.totalSpec.Pre :=
+  preReached_of_check (noExt_sound S) argTotal_sound total_check
 
 end Klean.NonVacuity

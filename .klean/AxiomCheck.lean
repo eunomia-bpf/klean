@@ -12,6 +12,7 @@ import Klean.Proofs.PreCovers
 import Klean.Proofs.DynptrRdonly
 import Klean.Proofs.DynptrSizeof
 import Klean.Proofs.DynptrSet
+import Klean.Proofs.RingbufTotal
 open Lean
 
 #eval show CoreM Unit from do
@@ -72,6 +73,10 @@ open Lean
     ``Klean.DynptrSet.typeSet_spec,
     ``Klean.DynptrSet.typeSet_safe,
     ``Klean.NonVacuity.setType_pre_reached,
+    ``Klean.RingbufTotal.total_specOK,
+    ``Klean.RingbufTotal.total_spec,
+    ``Klean.RingbufTotal.total_safe,
+    ``Klean.NonVacuity.total_pre_reached,
     ``Klean.NonVacuity.set_pre_reached,
     ``Klean.NonVacuity.rdonly_pre_reached,
     ``Klean.NonVacuity.size_pre_reached]

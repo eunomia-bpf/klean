@@ -13,3 +13,4 @@ import Klean.Proofs.PreCovers
 import Klean.Proofs.DynptrRdonly
 import Klean.Proofs.DynptrSizeof
 import Klean.Proofs.DynptrSet
+import Klean.Proofs.RingbufTotal

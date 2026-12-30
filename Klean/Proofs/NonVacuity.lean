@@ -18,6 +18,8 @@ import Klean.Proofs.DynptrSetSize
 import Klean.Testing.DynptrSetSizeProg
 import Klean.Proofs.RingbufPgOff
 import Klean.Testing.RingbufPgOffProg
+import Klean.Proofs.DynptrAdv
+import Klean.Testing.DynptrAdvProg
 import Klean.Testing.MinUlProg
 import Klean.Testing.RingbufTotalProg
 import Klean.Testing.DynptrSetProg
@@ -876,5 +878,51 @@ theorem pgOff_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.RingbufPgOff.p "bpf_ringbuf_rec_pg_off"
       Klean.RingbufPgOff.pgOffSpec.Pre :=
   preReached_of_check (noExt_sound S) argPgOff_sound pgOff_check
+
+def loadIsIs1adv (m : Mem) (b : Block) (o : Int) : Bool :=
+  match Mem.load .Mint32 m b o with
+  | some v => valEq v (Val.Vint 1)
+  | none => false
+
+theorem loadIsIs1adv_sound {m : Mem} {b : Block} {o : Int}
+    (h : loadIsIs1adv m b o = true) : Mem.load .Mint32 m b o = some (Val.Vint 1) := by
+  unfold loadIsIs1adv at h
+  split at h
+  · rename_i v vv hv
+    have hv' : vv = Val.Vint 1 := valEq_eq h
+    rw [hv, hv']
+  · cases h
+
+def argAdv (m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vptr b ofs :: Val.Vlong off :: [] =>
+      decide (b < m.nextblock) && valEq (Val.Vlong off) (Val.Vlong (Wrd.repr 64 4)) &&
+        loadIsIs1adv m b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 12))) &&
+        decide (Mem.validAccess m .Mint32 b (Ptrofs.unsigned (Ptrofs.add ofs (Ptrofs.repr 12)))
+          .Writable = true)
+  | _ => false
+
+theorem argAdv_sound (m : Mem) (args : List Val) (h : argAdv m args = true) :
+    ∃ x : Int, Klean.DynptrAdv.advSpec.Pre m args x := by
+  unfold argAdv at h
+  split at h
+  · rename_i b ofs off
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    rcases h with ⟨⟨⟨hb, hoff⟩, hload⟩, hva⟩
+    have hoff' : Val.Vlong off = Val.Vlong (Wrd.repr 64 4) := valEq_eq hoff
+    injection hoff' with hoff''
+    exact ⟨0, b, ofs, by simp [Klean.DynptrAdv.advSpec, hoff''], hb,
+      loadIsIs1adv_sound hload, hva⟩
+  · simp_all
+
+theorem adv_check :
+    checkPreReachedId noExt Klean.Testing.DynptrAdv.p
+      (NameIdent.ofString "bpf_dynptr_advance_offset_bits") argAdv 400 400 = true := by
+  decide +kernel
+
+theorem adv_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.DynptrAdv.p "bpf_dynptr_advance_offset_bits"
+      Klean.DynptrAdv.advSpec.Pre :=
+  preReached_of_check (noExt_sound S) argAdv_sound adv_check
 
 end Klean.NonVacuity

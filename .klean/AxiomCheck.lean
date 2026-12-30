@@ -128,6 +128,10 @@ open Lean
     ``Klean.RingbufPgOff.pgOff_spec,
     ``Klean.RingbufPgOff.pgOff_safe,
     ``Klean.NonVacuity.pgOff_pre_reached,
+    ``Klean.DynptrAdv.adv_specOK,
+    ``Klean.DynptrAdv.adv_spec,
+    ``Klean.DynptrAdv.adv_safe,
+    ``Klean.NonVacuity.adv_pre_reached,
     ``Klean.NonVacuity.set_pre_reached,
     ``Klean.NonVacuity.rdonly_pre_reached,
     ``Klean.NonVacuity.size_pre_reached]

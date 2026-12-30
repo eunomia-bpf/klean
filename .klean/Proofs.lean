@@ -14,3 +14,4 @@ import Klean.Proofs.DynptrRdonly
 import Klean.Proofs.DynptrSizeof
 import Klean.Proofs.DynptrSet
 import Klean.Proofs.RingbufTotal
+import Klean.Proofs.MinUl

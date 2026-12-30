@@ -13,6 +13,7 @@ import Klean.Proofs.DynptrRdonly
 import Klean.Proofs.DynptrSizeof
 import Klean.Proofs.DynptrSet
 import Klean.Proofs.RingbufTotal
+import Klean.Proofs.MinUl
 open Lean
 
 #eval show CoreM Unit from do
@@ -77,6 +78,10 @@ open Lean
     ``Klean.RingbufTotal.total_spec,
     ``Klean.RingbufTotal.total_safe,
     ``Klean.NonVacuity.total_pre_reached,
+    ``Klean.MinUl.min_specOK,
+    ``Klean.MinUl.min_spec,
+    ``Klean.MinUl.min_safe,
+    ``Klean.NonVacuity.min_pre_reached,
     ``Klean.NonVacuity.set_pre_reached,
     ``Klean.NonVacuity.rdonly_pre_reached,
     ``Klean.NonVacuity.size_pre_reached]

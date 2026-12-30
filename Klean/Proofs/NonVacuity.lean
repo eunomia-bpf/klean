@@ -10,6 +10,8 @@ import Klean.Proofs.DynptrRdonly
 import Klean.Proofs.DynptrSizeof
 import Klean.Proofs.DynptrSet
 import Klean.Proofs.RingbufTotal
+import Klean.Proofs.MinUl
+import Klean.Testing.MinUlProg
 import Klean.Testing.RingbufTotalProg
 import Klean.Testing.DynptrSetProg
 import Klean.Testing.DynptrSizeofProg
@@ -576,5 +578,40 @@ theorem total_pre_reached (S : ExtSpec) :
     FunPreReached S Klean.Testing.RingbufTotal.p "ringbuf_total_data_sz"
       Klean.RingbufTotal.totalSpec.Pre :=
   preReached_of_check (noExt_sound S) argTotal_sound total_check
+
+end Klean.NonVacuity
+
+namespace Klean.NonVacuity
+
+open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.Exec SafeCompCert.CsemDirect.WP SafeCompCert.NameIdent
+
+/-- Argument check for `min_ul` reached from `main`: two `unsigned long`s
+`a = 8`, `b = 4`. -/
+def argMin (_m : Mem) (args : List Val) : Bool :=
+  match args with
+  | Val.Vlong a :: (Val.Vlong b :: []) =>
+      decide (a = (Wrd.repr 64 8 : Wrd 64) ∧ b = (Wrd.repr 64 4 : Wrd 64))
+  | _ => false
+
+theorem argMin_sound (m : Mem) (args : List Val) (h : argMin m args = true) :
+    ∃ x : Int × Int, Klean.MinUl.minSpec.Pre m args x := by
+  unfold argMin at h
+  split at h
+  · rename_i a b
+    simp only [decide_eq_true_eq] at h
+    rcases h with ⟨ha, hb⟩
+    subst ha; subst hb
+    exact ⟨(8, 4), by constructor <;> decide, by constructor <;> decide, rfl⟩
+  · simp_all
+
+theorem min_check :
+    checkPreReachedId noExt Klean.Testing.MinUl.p
+      (NameIdent.ofString "min_ul") argMin 200 200 = true := by
+  decide +kernel
+
+theorem min_pre_reached (S : ExtSpec) :
+    FunPreReached S Klean.Testing.MinUl.p "min_ul"
+      Klean.MinUl.minSpec.Pre :=
+  preReached_of_check (noExt_sound S) argMin_sound min_check
 
 end Klean.NonVacuity

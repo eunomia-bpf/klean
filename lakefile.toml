@@ -9,3 +9,7 @@ path = "third_party/proofcert/verifier"
 [[lean_lib]]
 name = "Klean"
 globs = ["Klean", "Klean.+", "EnvSpec", "EnvSpec.+"]
+
+[[lean_exe]]
+name = "klean"
+root = "Klean.CLI"

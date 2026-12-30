@@ -2,6 +2,9 @@ import SafeCompCert.CsemDirect.WP.Tactics
 import SafeCompCert.LibcSpecMay
 import Klean.Testing.BoundsSrc
 import Klean.Testing.BoundsProg
+import Klean.Testing.RingSrc
+import Klean.Testing.RingProg
+import SafeCompCert.CsemDirect.WP.Ints
 
 /-!
 Data-plane proof for the bounds helper module `bounds.c`:
@@ -162,5 +165,41 @@ theorem slot_body (S : ExtSpec) (hS : LocalStore.ExtHides S)
       intro m3 hu1 hu2
       dsimp [slotSpec]
       exact ⟨rfl, by simp [show ¬(0 ≤ x.1 ∧ x.1 < x.2) by omega]⟩
+
+/-- `mask_slot` specification: bitwise AND of two 32-bit masks. -/
+def maskSpec : Spec.{0} where
+  X := Int × Int
+  Pre := fun _ args x =>
+    InInt x.1 ∧ InInt x.2 ∧
+      args = [Val.Vint (Wrd.repr 32 x.1), Val.Vint (Wrd.repr 32 x.2)]
+  Post := fun x _ _ t v _ =>
+    t = E0 ∧ v = Val.Vint (Wrd.and (Wrd.repr 32 x.1) (Wrd.repr 32 x.2))
+
+theorem mask_body (S : ExtSpec) (hS : LocalStore.ExtHides S)
+    (hge : LocalStore.GenvOk (globalenvC Klean.Testing.Ring.p)) :
+    ∀ m args x, maskSpec.Pre m args x →
+      Flat (globalenvC Klean.Testing.Ring.p) (CFundef.Internal Klean.Testing.RingSrc.fn_mask_slot) m args → ∀ n,
+      Wp (c := { S := S, p := Klean.Testing.Ring.p, hS := hS, hge := hge, E := fun _ => True,
+                 E_mono := fun _ hn => hn })
+        (maskSpec.Post x args m) n E0
+        (.Callstate (CFundef.Internal Klean.Testing.RingSrc.fn_mask_slot) args .Kstop m) := by
+  intro m args x hargs hflat n
+  rcases hargs with ⟨hx1, hx2, hargs⟩
+  dsimp [maskSpec] at x hx1 hx2
+  subst hargs
+  apply wp_entry_loc (f := Klean.Testing.RingSrc.fn_mask_slot)
+  · show entryCheck (globalenvC Klean.Testing.Ring.p).genvCenv Klean.Testing.RingSrc.fn_mask_slot = true
+    decide
+  · show frameCheck (globalenvC Klean.Testing.Ring.p).genvCenv Klean.Testing.RingSrc.fn_mask_slot = true
+    decide
+  · rfl
+  · exact hflat.1
+  · intro e m₂ hL
+    unfold Klean.Testing.RingSrc.fn_mask_slot
+    csp_steps
+    csp_simple
+    csp_ret
+    intro m' h1 h2
+    exact ⟨rfl, rfl⟩
 
 end Klean.Bounds

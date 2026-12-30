@@ -7,6 +7,8 @@ import SafeCompCert.NameIdent
 import SafeCompCert.CsemDirect.AnyClient.Wrappers
 open CompCert SafeCompCert SafeCompCert.CsemDirect SafeCompCert.CsemDirect.WP
 open Klean.Testing.PosixSrc
+namespace Klean.Posix
+
 set_option maxRecDepth 100000
 
 abbrev p : CsyntaxProgram := Klean.Testing.Posix.p
@@ -207,3 +209,5 @@ theorem str_len_spec :
 theorem str_len_safe :
     CSem_fun_safe LocalStore.libcMini p "str_len" strlenCallSpec.Pre :=
   AnyClient.fun_safe_of_specOK posix_wf posix_check_p LocalStore.libcMini_hides hfd_str_len strlen_specOK
+
+end Klean.Posix

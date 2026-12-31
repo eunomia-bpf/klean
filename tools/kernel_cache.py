@@ -152,12 +152,13 @@ def shards(items, size):
 
 
 LIB = ROOT / ".lake/build/lib/lean"
-HEADER = "import Klean.Flow\nopen Klean.Flow\nset_option maxRecDepth 100000\n"
+HEADER = "import EnvSpec.FlowScan\nopen Klean.Flow\nset_option maxRecDepth 100000\n"
 
 
 def checker_id():
     version = subprocess.check_output(["lean", "--version"], cwd=ROOT, text=True)
-    checker = fingerprint([summary.__file__, ROOT / "Klean/Flow.lean", LIB / "Klean/Flow.olean"])
+    checker = fingerprint([summary.__file__, ROOT / "Klean/Flow.lean", LIB / "Klean/Flow.olean",
+                           ROOT / "EnvSpec/FlowScan.lean", LIB / "EnvSpec/FlowScan.olean"])
     return digest([version, HEADER, checker])
 
 

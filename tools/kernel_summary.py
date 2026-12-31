@@ -113,11 +113,32 @@ def summarize(text):
                    status=status, spec_hash=digest([status, interface]), proof=proof)
 
 
+def state_function(inv):
+    """Encode runs of equal block states as a balanced decision tree."""
+    starts = [i for i, held in enumerate(inv) if not i or held != inv[i - 1]]
+
+    def tree(lo, hi):
+        if hi - lo == 1:
+            held = inv[starts[lo]]
+            return "none" if held is None else "some " + json.dumps(held)
+        mid = (lo + hi) // 2
+        return f"(if b < {starts[mid]} then {tree(lo, mid)} else {tree(mid, hi)})"
+
+    if not starts:
+        return "fun _ => none"
+    if len(starts) == 1:
+        return "fun _ => " + tree(0, 1)
+    return "fun b => " + tree(0, len(starts))
+
+
 def render(index, proof):
-    """Only the compact CFG and held states enter the generated Lean source."""
+    """Keep the original CFG and prove checkInvE by sequential replay."""
     cfg, inv, entry, post = proof
-    states = ", ".join("none" if h is None else "some " + json.dumps(h) for h in inv)
+    if len(inv) != cfg["n"]:
+        raise ValueError("expected one invariant state per block")
     return (flow.lean_cfg(f"f{index}", cfg) + "\n"
-            f"def inv_{index} : Inv := #[{states}]\n"
+            f"def state_{index} : EnvSpec.FlowScan.State := {state_function(inv)}\n"
+            f"def inv_{index} : Inv := EnvSpec.FlowScan.table cfg_f{index}.n state_{index}\n"
             f"theorem cert_{index} : checkInvE cfg_f{index} inv_{index} "
-            f"{json.dumps(entry)} {json.dumps(post)} = true := by decide +kernel\n")
+            f"{json.dumps(entry)} {json.dumps(post)} = true := by\n"
+            "  apply EnvSpec.FlowScan.sound\n  decide +kernel\n")

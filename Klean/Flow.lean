@@ -111,15 +111,17 @@ def boolOk (cfg : Cfg) (inv : Inv) (b : Nat) : Bool :=
        | none => false
        | some _ => true)
 
-/-- Obligation 2: exits leave nothing held. -/
-def boolExit (cfg : Cfg) (inv : Inv) (b : Nat) : Bool :=
+/-- Obligation 2: exits leave the postcondition held state `hE` (`[]` when a
+function releases everything; the accumulated hold-on-return state for lock
+helpers; caller-held prefix restored for lock-taking helpers). -/
+def boolExit (cfg : Cfg) (inv : Inv) (hE : List String) (b : Nat) : Bool :=
   match invAt inv b with
   | none => true
   | some h =>
       (!isExit cfg b) ||
       (match blockEffect h (actionsAt cfg b) with
        | none => false
-       | some h' => h' == [])
+       | some h' => h' == hE)
 
 /-- Obligation 3: every successor's invariant equals the block's result. -/
 def boolSucc (cfg : Cfg) (inv : Inv) (b : Nat) : Bool :=
@@ -136,11 +138,18 @@ def boolShape (cfg : Cfg) (b : Nat) : Bool :=
   (succs cfg b).all (fun b' => decide (b' < cfg.n)) &&
   decide (b < cfg.n)
 
-/-- The full certificate check.  Total. -/
-def checkInv (cfg : Cfg) (inv : Inv) : Bool :=
-  decide (invAt inv cfg.entry = some []) &&
+/-- General certificate: entry state `h0` and exit state `hE`. -/
+def checkInvE (cfg : Cfg) (inv : Inv) (h0 hE : List String) : Bool :=
+  decide (invAt inv cfg.entry = some h0) &&
   (List.range cfg.n).all (fun b =>
-    boolOk cfg inv b && boolExit cfg inv b && boolSucc cfg inv b && boolShape cfg b)
+    boolOk cfg inv b && boolExit cfg inv hE b && boolSucc cfg inv b && boolShape cfg b)
+
+/-- Enter with `h0` and return with `h0` (resource-neutral function). -/
+def checkInvH (cfg : Cfg) (inv : Inv) (h0 : List String) : Bool :=
+  checkInvE cfg inv h0 h0
+
+/-- Entry with no resource held and exit with none (`[]`). -/
+def checkInv (cfg : Cfg) (inv : Inv) : Bool := checkInvE cfg inv [] []
 
 /-! ## Executable replay of a walk -/
 
@@ -192,21 +201,41 @@ theorem foldExcludes_cons (cfg : Cfg) (b : Nat) (rest : List Nat)
         | some h1 => foldExcludes cfg rest h1
       else false := rfl
 
-theorem checkInv_entry (cfg : Cfg) (inv : Inv) (h : checkInv cfg inv = true) :
-    invAt inv cfg.entry = some [] := by
-  unfold checkInv at h
+theorem checkInvE_entry (cfg : Cfg) (inv : Inv) (h0 hE : List String)
+    (h : checkInvE cfg inv h0 hE = true) : invAt inv cfg.entry = some h0 := by
+  unfold checkInvE at h
   rw [Bool.and_eq_true] at h
   exact of_decide_eq_true h.1
 
-theorem checkInv_mem (cfg : Cfg) (inv : Inv) (h : checkInv cfg inv = true)
-    (b : Nat) (hn : b < cfg.n) :
-    boolOk cfg inv b = true ∧ boolExit cfg inv b = true ∧
+theorem checkInvH_entry (cfg : Cfg) (inv : Inv) (h0 : List String)
+    (h : checkInvH cfg inv h0 = true) : invAt inv cfg.entry = some h0 :=
+  checkInvE_entry cfg inv h0 h0 h
+
+theorem checkInv_entry (cfg : Cfg) (inv : Inv) (h : checkInv cfg inv = true) :
+    invAt inv cfg.entry = some [] :=
+  checkInvH_entry cfg inv [] h
+
+theorem checkInvE_mem (cfg : Cfg) (inv : Inv) (h0 hE : List String)
+    (h : checkInvE cfg inv h0 hE = true) (b : Nat) (hn : b < cfg.n) :
+    boolOk cfg inv b = true ∧ boolExit cfg inv hE b = true ∧
     boolSucc cfg inv b = true ∧ boolShape cfg b = true := by
-  unfold checkInv at h
+  unfold checkInvE at h
   rw [Bool.and_eq_true, List.all_eq_true] at h
   have hb := h.2 b (List.mem_range.mpr hn)
   simp only [Bool.and_eq_true] at hb
   exact ⟨hb.1.1.1, hb.1.1.2, hb.1.2, hb.2⟩
+
+theorem checkInvH_mem (cfg : Cfg) (inv : Inv) (h0 : List String)
+    (h : checkInvH cfg inv h0 = true) (b : Nat) (hn : b < cfg.n) :
+    boolOk cfg inv b = true ∧ boolExit cfg inv h0 b = true ∧
+    boolSucc cfg inv b = true ∧ boolShape cfg b = true :=
+  checkInvE_mem cfg inv h0 h0 h b hn
+
+theorem checkInv_mem (cfg : Cfg) (inv : Inv) (h : checkInv cfg inv = true)
+    (b : Nat) (hn : b < cfg.n) :
+    boolOk cfg inv b = true ∧ boolExit cfg inv [] b = true ∧
+    boolSucc cfg inv b = true ∧ boolShape cfg b = true :=
+  checkInvH_mem cfg inv [] h b hn
 
 theorem shape_bounds (cfg : Cfg) (hsh : boolShape cfg b = true)
     (hedge : (b, b') ∈ cfg.edges) : b' < cfg.n := by
@@ -226,13 +255,14 @@ theorem blockOk_effect (cfg : Cfg) (inv : Inv) (b : Nat) (h0 : List String)
   | none => simp [he] at hok
   | some h' => exact ⟨h', rfl⟩
 
-theorem checkInv_step (cfg : Cfg) (inv : Inv) (h : checkInv cfg inv = true)
+theorem checkInvE_step (cfg : Cfg) (inv : Inv) (he0 heE : List String)
+    (h : checkInvE cfg inv he0 heE = true)
     (b b' : Nat) (hn : b < cfg.n) (hb : invAt inv b = some h0)
     (hedge : (b, b') ∈ cfg.edges) :
     excludesList h0 (actionsAt cfg b) = true ∧
     ∃ h', blockEffect h0 (actionsAt cfg b) = some h' ∧
       invAt inv b' = some h' := by
-  obtain ⟨hok, hexi, hsucc, hsh⟩ := checkInv_mem cfg inv h b hn
+  obtain ⟨hok, hexi, hsucc, hsh⟩ := checkInvE_mem cfg inv he0 heE h b hn
   obtain ⟨hex, h'⟩ := blockOk_effect cfg inv b h0 hb hok
   have hnb := shape_bounds cfg hsh hedge
   refine ⟨hex, ?_⟩
@@ -242,18 +272,40 @@ theorem checkInv_step (cfg : Cfg) (inv : Inv) (h : checkInv cfg inv = true)
   have := (List.all_eq_true.mp hsucc) b' hmem
   exact ⟨h', he, by simpa using of_decide_eq_true this⟩
 
-theorem checkInv_exit (cfg : Cfg) (inv : Inv) (h : checkInv cfg inv = true)
+theorem checkInv_step (cfg : Cfg) (inv : Inv)
+    (h : checkInv cfg inv = true)
+    (b b' : Nat) (hn : b < cfg.n) (hb : invAt inv b = some h0)
+    (hedge : (b, b') ∈ cfg.edges) :
+    excludesList h0 (actionsAt cfg b) = true ∧
+    ∃ h', blockEffect h0 (actionsAt cfg b) = some h' ∧
+      invAt inv b' = some h' :=
+  checkInvE_step cfg inv [] [] h b b' hn hb hedge
+
+theorem checkInvE_exit (cfg : Cfg) (inv : Inv) (he0 heE : List String)
+    (h : checkInvE cfg inv he0 heE = true)
     (b : Nat) (hn : b < cfg.n) (hb : invAt inv b = some h0)
     (hx : isExit cfg b = true) :
-    blockEffect h0 (actionsAt cfg b) = some [] := by
-  obtain ⟨hok, hexi, _, _⟩ := checkInv_mem cfg inv h b hn
+    blockEffect h0 (actionsAt cfg b) = some heE := by
+  obtain ⟨hok, hexi, _, _⟩ := checkInvE_mem cfg inv he0 heE h b hn
   obtain ⟨_, h'⟩ := blockOk_effect cfg inv b h0 hb hok
   obtain ⟨h', he⟩ := h'
   simp only [boolExit, hb, he] at hexi
   simp [hx] at hexi
-  -- hexi : (some h' == []) = true
-  have : h' = [] := by simpa using hexi
+  have : h' = heE := by simpa using hexi
   rw [he, this]
+
+theorem checkInvH_exit (cfg : Cfg) (inv : Inv) (he0 : List String)
+    (h : checkInvH cfg inv he0 = true)
+    (b : Nat) (hn : b < cfg.n) (hb : invAt inv b = some h0)
+    (hx : isExit cfg b = true) :
+    blockEffect h0 (actionsAt cfg b) = some he0 :=
+  checkInvE_exit cfg inv he0 he0 h b hn hb hx
+
+theorem checkInv_exit (cfg : Cfg) (inv : Inv) (h : checkInv cfg inv = true)
+    (b : Nat) (hn : b < cfg.n) (hb : invAt inv b = some h0)
+    (hx : isExit cfg b = true) :
+    blockEffect h0 (actionsAt cfg b) = some [] :=
+  checkInvE_exit cfg inv [] [] h b hn hb hx
 
 /-- Soundness along every finite walk: `checkInv` implies that replaying any
 walk from the entry never fails, never executes an excluded action, and returns
@@ -263,32 +315,33 @@ theorem getLast!_cons_cons {α : Type} [Inhabited α] (a b : α) (l : List α) :
     (a :: b :: l).getLast! = (b :: l).getLast! := by
   simp [List.getLast!]
 
-theorem checkInv_sound (cfg : Cfg) (inv : Inv) (hcheck : checkInv cfg inv = true) :
+theorem checkInvE_sound (cfg : Cfg) (inv : Inv) (he0 heE : List String)
+    (hcheck : checkInvE cfg inv he0 heE = true) :
     ∀ (b0 : Nat) (bs : List Nat) (h0 : List String),
       WalkFrom cfg b0 bs → b0 < cfg.n → invAt inv b0 = some h0 →
       (∃ hf, foldEffects cfg bs h0 = some hf) ∧
       foldExcludes cfg bs h0 = true ∧
       (isExit cfg (bs.getLast!) = true →
-        ∃ hf, foldEffects cfg bs h0 = some hf ∧ hf = []) := by
+        ∃ hf, foldEffects cfg bs h0 = some hf ∧ hf = heE) := by
   intro b0 bs h0 hw
   revert h0
   induction hw with
   | here b0 =>
       intro h0 hn hb
-      obtain ⟨hok, _, _, _⟩ := checkInv_mem cfg inv hcheck b0 hn
+      obtain ⟨hok, _, _, _⟩ := checkInvE_mem cfg inv he0 heE hcheck b0 hn
       obtain ⟨hex, h'⟩ := blockOk_effect cfg inv b0 h0 hb hok
       obtain ⟨h', he⟩ := h'
       refine ⟨⟨h', by simp [foldEffects, he]⟩, ?_, ?_⟩
       · rw [foldExcludes_cons]
         simp [hex, he, foldExcludes]
       · intro hx
-        have hexit := checkInv_exit cfg inv hcheck b0 hn hb hx
-        exact ⟨[], by simp [foldEffects, hexit], rfl⟩
+        have hexit := checkInvE_exit cfg inv he0 heE hcheck b0 hn hb hx
+        exact ⟨heE, by simp [foldEffects, hexit], rfl⟩
   | @step b0 b' rest hedge hw' ih =>
       intro h0 hn hb
-      obtain ⟨hex, h', he, hinv'⟩ := checkInv_step cfg inv hcheck b0 b' hn hb hedge
+      obtain ⟨hex, h', he, hinv'⟩ := checkInvE_step cfg inv he0 heE hcheck b0 b' hn hb hedge
       have hbn : b' < cfg.n := by
-        obtain ⟨_, _, _, hsh⟩ := checkInv_mem cfg inv hcheck b0 hn
+        obtain ⟨_, _, _, hsh⟩ := checkInvE_mem cfg inv he0 heE hcheck b0 hn
         exact shape_bounds cfg hsh hedge
       obtain ⟨hfold, hexcl, hexit⟩ := ih h' hbn hinv'
       refine ⟨?_, ?_, ?_⟩
@@ -306,5 +359,27 @@ theorem checkInv_sound (cfg : Cfg) (inv : Inv) (hcheck : checkInv cfg inv = true
         show foldEffects cfg (b0 :: b' :: rest) h0 = some hf
         simp only [foldEffects, he]
         exact hfold' 
+
+/-- Soundness with empty entry state: `checkInv` implies, along every finite
+walk from any block whose certificate state is `h0`, the replay never fails,
+never executes an excluded action, and every exit returns with `[]` held. -/
+theorem checkInv_sound (cfg : Cfg) (inv : Inv) (hcheck : checkInv cfg inv = true) :
+    ∀ (b0 : Nat) (bs : List Nat) (h0 : List String),
+      WalkFrom cfg b0 bs → b0 < cfg.n → invAt inv b0 = some h0 →
+      (∃ hf, foldEffects cfg bs h0 = some hf) ∧
+      foldExcludes cfg bs h0 = true ∧
+      (isExit cfg (bs.getLast!) = true →
+        ∃ hf, foldEffects cfg bs h0 = some hf ∧ hf = []) :=
+  checkInvE_sound cfg inv [] [] hcheck
+
+theorem checkInvH_sound (cfg : Cfg) (inv : Inv) (he0 : List String)
+    (hcheck : checkInvH cfg inv he0 = true) :
+    ∀ (b0 : Nat) (bs : List Nat) (h0 : List String),
+      WalkFrom cfg b0 bs → b0 < cfg.n → invAt inv b0 = some h0 →
+      (∃ hf, foldEffects cfg bs h0 = some hf) ∧
+      foldExcludes cfg bs h0 = true ∧
+      (isExit cfg (bs.getLast!) = true →
+        ∃ hf, foldEffects cfg bs h0 = some hf ∧ hf = he0) :=
+  checkInvE_sound cfg inv he0 he0 hcheck
 
 end Klean.Flow

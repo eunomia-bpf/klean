@@ -25,6 +25,13 @@ def badCfg : Cfg :=
                 (1, "rel:spinlock"), (1, "ret")] }
 def badInv : Inv := #[some [], some []]
 
+-- Caller-held spinlock: function only takes/releases RCU; entry state is
+-- `["spinlock"]` and the exit must return the same state.
+def heldCfg : Cfg :=
+  { n := 2, entry := 0, edges := [(0, 1)],
+    actions := [(0, "acq:rcu"), (0, "rel:rcu"), (1, "ret")] }
+def heldInv : Inv := #[some ["spinlock"], some ["spinlock"]]
+
 -- `kCfg`: block 0 takes spinlock; arm 0->1 takes+releases RCU and reaches
 -- exit 3 still holding spinlock (leak); arm 0->2 releases spinlock.
 def kCfg : Cfg :=
@@ -66,6 +73,20 @@ theorem kCfg_leak_rejected : checkInv kCfg kInvLeak = false := by decide
 theorem loop_balanced : checkInv loopCfg loopInv = true := by decide
 theorem grow_rejected : checkInv growCfg growInv = false := by decide
 theorem sleep_atomic_rejected : checkInv sleepCfg sleepInv = false := by decide
+theorem held_balanced : checkInvH heldCfg heldInv ["spinlock"] = true := by decide
+theorem held_entry_rejected : checkInvH heldCfg heldInv ["rcu"] = false := by decide
+-- Lock taker: entry `[]`, exit `["spinlock"]`.
+def takeCfg : Cfg :=
+  { n := 1, entry := 0, edges := [],
+    actions := [(0, "acq:spinlock"), (0, "ret")] }
+def takeInv : Inv := #[some []]
+theorem take_balanced : checkInvE takeCfg takeInv [] ["spinlock"] = true := by decide
+-- Lock releaser: entry `["spinlock"]`, exit `[]`.
+def relCfg : Cfg :=
+  { n := 1, entry := 0, edges := [],
+    actions := [(0, "rel:spinlock"), (0, "ret")] }
+def relInv : Inv := #[some ["spinlock"]]
+theorem rel_balanced : checkInvE relCfg relInv ["spinlock"] [] = true := by decide
 
 -- Soundness statements usable by clients.
 theorem ok_sound :

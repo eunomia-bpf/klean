@@ -232,19 +232,38 @@ def main():
         if bad:
             return bad[0], None
         cert = []
-        if not h0 and not hold_on_return:
-            okc = True
+        okc = True
+        for b in range(cfg["n"]):
+            st = inv.get(b)
+            if st is None:
+                cert.append(None)
+            elif len(st) == 1:
+                cert.append(list(next(iter(st))))
+            else:
+                okc = False
+                break
+        if okc:
+            # exit state: unique held list at all ret blocks (if consistent)
+            exits = set()
             for b in range(cfg["n"]):
-                st = inv.get(b)
-                if st is None:
-                    cert.append(None)
-                elif len(st) == 1:
-                    cert.append(list(next(iter(st))))
-                else:
-                    okc = False
-                    break
-            if okc:
-                return "ok", cert
+                if any(a == "ret" for bb, a in cfg["actions"] if bb == b):
+                    st = inv.get(b)
+                    if st is None or len(st) != 1:
+                        return "ok", (cert, None)
+                    h1 = list(next(iter(st)))
+                    # apply block effect for ret block
+                    for bb, a in cfg["actions"]:
+                        if bb != b:
+                            continue
+                        if a.startswith("acq:"):
+                            h1 = [a[4:]] + h1
+                        elif a.startswith("rel:"):
+                            k = a[4:]
+                            if k in h1:
+                                h1 = [x for x in h1 if x != k]
+                    exits.add(tuple(h1))
+            he = list(next(iter(exits))) if len(exits) == 1 else None
+            return "ok", (cert, he)
         return "ok", None
 
     verdicts = []
@@ -262,8 +281,8 @@ def main():
             verdicts.append({"file": os.path.basename(f), "fn": fn["name"],
                              "blocks": cfg["n"], "verdict": v,
                              "entry_held": eh, "certified": cert is not None})
-            if cert is not None:
-                certs.append((fn["name"], cfg, cert))
+            if cert is not None and isinstance(cert, tuple):
+                certs.append((fn["name"], cfg, cert[0], cert[1]))
     if args.emit_lean:
         os.makedirs(args.emit_lean, exist_ok=True)
         shard = args.shard_size
@@ -272,7 +291,7 @@ def main():
             chunk = certs[si * shard:(si + 1) * shard]
             lines = ["import Klean.Flow", "open Klean.Flow", "",
                      "set_option maxRecDepth 100000", "", f"namespace FlowShard{si}", ""]
-            for j, (nm, cfg, cert) in enumerate(chunk):
+            for j, (nm, cfg, cert, he) in enumerate(chunk):
                 lines.append(lean_cfg(f"f{j}", cfg))
                 inv_items = []
                 for k in range(cfg["n"]):
@@ -282,7 +301,14 @@ def main():
                     else:
                         inv_items.append("some [" + ", ".join(json.dumps(x) for x in c) + "]")
                 lines.append(f"def inv_f{j} : Inv := #[{', '.join(inv_items)}]")
-                lines.append(f"theorem cert_{j} : checkInv cfg_f{j} inv_f{j} = true := by decide")
+                eh = sorted({a[4:] for _, a in cfg["actions"] if a.startswith("rel:")}
+                            - {a[4:] for _, a in cfg["actions"] if a.startswith("acq:")})
+                h0s = "[" + ", ".join(json.dumps(x) for x in eh) + "]"
+                hes = "[" + ", ".join(json.dumps(x) for x in (he or [])) + "]"
+                if eh or (he or []):
+                    lines.append(f"theorem cert_{j} : checkInvE cfg_f{j} inv_f{j} {h0s} {hes} = true := by decide")
+                else:
+                    lines.append(f"theorem cert_{j} : checkInv cfg_f{j} inv_f{j} = true := by decide")
             lines.append("")
             lines.append(f"end FlowShard{si}")
             open(os.path.join(args.emit_lean, f"Shard{si}.lean"), "w").write("\n".join(lines) + "\n")

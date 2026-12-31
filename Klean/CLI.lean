@@ -1,5 +1,7 @@
 import Lean.Data.Json
 import Lean.Data.Json.Parser
+import Klean.Frontend.Extract
+import Klean.Frontend.Inspect
 
 /-!
 `klean` CLI managing in-repo `.klean/` proof bundles.
@@ -145,6 +147,60 @@ def readCompileCommands (root : System.FilePath) : IO (Array String) := do
     | _, _ => pure ()
   return out
 
+
+/-- Parse compiler flags from a `compile_commands.json` entry: keeps include
+(`-I`, `-isystem`), define (`-D`), `-include` flags; drops `-c`, `-o out`,
+dependency flags and input/output files. -/
+def flagsOfCommand (cmd : String) : Array String :=
+  let toks := (cmd.splitOn " ").map (fun t => t)
+  let rec go (ts : List String) (skipNext : Bool) (acc : Array String) : Array String :=
+    match ts with
+    | [] => acc
+    | t :: rest =>
+        if skipNext then go rest false acc
+        else if t == "-c" || t == "-MD" || t == "-MMD" then go rest false acc
+        else if t == "-o" || t == "-MF" || t == "-MT" then go rest true acc
+        else if t.startsWith "-I" || t.startsWith "-D" || t.startsWith "-isystem" ||
+          t.startsWith "-include" || t.startsWith "-std=" then
+          if (t == "-I" || t == "-D" || t == "-isystem" || t == "-include") then
+            match rest with
+            | v :: r => go r false (acc.push (t ++ v))
+            | [] => go [] false acc
+          else go rest false (acc.push t)
+        else if t.startsWith "-" then go rest false acc
+        else go rest false acc
+  go toks false #[]
+
+/-- Read `(file, flags)` for every source in `compile_commands.json`. -/
+def readCompileCommandsFlags (root : System.FilePath) : IO (Array (String × Array String)) := do
+  let p := root / "compile_commands.json"
+  if !(← p.pathExists) then return #[]
+  let txt ← IO.FS.readFile p
+  let j ← IO.ofExcept (Json.parse txt)
+  let arr := match j with
+    | .arr a => a
+    | _ => #[]
+  let rootStr := toString root
+  let cwd ← IO.currentDir
+  let rootAbs := if rootStr == "." || rootStr == "./" then toString cwd else rootStr
+  let mut out : Array (String × Array String) := #[]
+  for e in arr do
+    let file? := e.getObjValAs? String "file"
+    let dir? := e.getObjValAs? String "directory"
+    let cmd? := e.getObjValAs? String "command"
+    match file?, dir? with
+    | .ok f, .ok d =>
+        let joined := if f.startsWith "/" then f else s!"{d}/{f}"
+        let rel := relPath rootAbs joined
+        let fl := match cmd? with
+          | .ok c => flagsOfCommand c
+          | .error _ => #[]
+        match out.find? (fun x => x.1 == rel) with
+        | some _ => pure ()
+        | none => out := out.push (rel, fl)
+    | _, _ => pure ()
+  return out
+
 /-- Default bundle content for a fresh project. -/
 def scaffoldSpecs : String :=
   "/-! klean specifications. Edit by hand; `klean lock-specs` records the hash. -/\n" ++
@@ -157,6 +213,86 @@ def scaffoldProofs : String :=
 def defaultChecks (modules : Array String) : Array String :=
   modules.map (fun m => s!"lake build {m}") ++
   #["lake env lean .klean/AxiomCheck.lean"]
+
+
+/-- Capitalise the first character of a string (module-name component). -/
+def cap (s : String) : String :=
+  match s.toList with
+  | [] => ""
+  | c :: rest => (String.mk [c.toUpper]) ++ String.mk rest
+
+/-- Module name for an extracted C file: basename without extension, sanitised
+(non-alphanumeric becomes `_`), capitalised. -/
+def modNameOf (p : String) : String :=
+  let base := (p.splitOn "/").getLastD p
+  let stem := (base.splitOn ".").getD 0 base
+  let clean := stem.toList.map (fun c => if c.isAlphanum then c else '_')
+  cap (String.mk clean)
+
+/-- Extract every C source from `compile_commands.json` into `dir/ast` and inspect
+the exported programs: returns (modules, function deps, external names). -/
+def extractAndInspect (root dir : System.FilePath) (ccFiles : Array String) :
+    IO (Array String × Array (String × String) × Array String) := do
+  let flagEntries ← readCompileCommandsFlags root
+  let flagsFor (f : String) : Array String :=
+    ((flagEntries.find? (fun x => x.1 == f)).map (fun x => x.2)).getD #[]
+  -- include paths are relative to the compile directory; make them absolute
+  let absFlag (root : System.FilePath) (fl : Array String) : Array String :=
+    let rootStr := toString root
+    fl.map fun t =>
+      if t.startsWith "-I" && t.length > 2 && !(t.drop 2 |>.toString |>.startsWith "/") then
+        s!"-I{rootStr}/{t.drop 2}"
+      else t
+  let mut mods : Array String := #[]
+  let mut lines : Array String := #["import Klean.Frontend.Inspect"]
+  for f in ccFiles do
+    let m := modNameOf f
+    let ns := s!"KleanBundle.{m}"
+    if mods.contains m then continue
+    let ast := root / "KleanBundle" / m
+    IO.FS.createDirAll ast
+    let (ok, msg) ← Klean.Frontend.extract root f ns m (absFlag root (flagsFor f)) ast
+    if !ok then
+      IO.println s!"extract failed for {f}: {msg}"
+      continue
+    mods := mods.push m
+    lines := lines.push s!"import {ns}.{m}Src"
+    lines := lines.push s!"import {ns}.{m}Prog"
+  let mut body : Array String := lines
+  body := body.push "open Klean.Frontend"
+  body := body.push "#eval show IO Unit from do"
+  for m in mods do
+    let ns := s!"KleanBundle.{m}"
+    body := body.push s!"  IO.println (((programJson {ns}.{m}.p {ns}.{m}Src.names)).compress)"
+  IO.FS.writeFile (dir / "AstReport.lean") (String.intercalate "\n" body.toList ++ "\n")
+  let modArgs := mods.toList.map (fun m => s!"KleanBundle.{m}.{m}Prog") 
+  let bld ← IO.Process.output
+    { cmd := "bash", args := #["-lc", s!"cd '{root}' && lake build " ++ String.intercalate " " modArgs] }
+  let _ := bld
+  let out ← IO.Process.output
+    { cmd := "bash", args := #["-lc", s!"cd '{root}' && lake env lean '.klean/AstReport.lean'"] }
+  let mut fns : Array (String × String) := #[]
+  let mut exts : Array String := #[]
+  for line in out.stdout.splitOn "\n" do
+    if line.startsWith "{" then
+      match Json.parse line with
+      | .ok j =>
+          match j.getObjVal? "functions" with
+          | .ok (.arr a) =>
+              for fn in a do
+                match fn.getObjValAs? String "name", fn.getObjValAs? String "hash" with
+                | .ok n, .ok h => fns := fns.push (n, h)
+                | _, _ => pure ()
+          | _ => pure ()
+          match j.getObjVal? "externals" with
+          | .ok (.arr a) =>
+              for e in a do
+                match e.getObjValAs? String "name" with
+                | .ok n => if !exts.contains n then exts := exts.push n
+                | _ => pure ()
+          | _ => pure ()
+      | _ => pure ()
+  return (mods, fns, exts)
 
 /-- Write a fresh `.klean/` bundle for the current repository. -/
 def onboard (root dir : System.FilePath) (modules : Array String) : IO Unit := do
@@ -193,10 +329,26 @@ def onboard (root dir : System.FilePath) (modules : Array String) : IO Unit := d
       let f : System.FilePath := p
       let h? ← fnv (root / f)
       return (p, h?.getD "")
-  let b : Bundle := ⟨specsHash, proofHash, deps.toArray ++ ccDeps.toArray,
-    #["lake build Klean.AxiomGate"], #[], mods⟩
+  let (extMods, fnDeps, exts) ← extractAndInspect root dir ccFiles
+  let astDeps ← extMods.toList.mapM fun m => do
+      let mut out : List (String × String) := []
+      for suff in ["Src", "Prog", "Names"] do
+        let rel := s!"KleanBundle/{m}/{m}{suff}.lean"
+        let h? ← fnv (root / rel)
+        out := out ++ [(rel, h?.getD "")]
+      return out
+  let astFlat := astDeps.flatten
+  let fnEntries := fnDeps.toList.map fun (n, h) => (s!"fn:{n}", h)
+  let b : Bundle := ⟨specsHash, proofHash, deps.toArray ++ ccDeps.toArray ++ astFlat.toArray ++ fnEntries.toArray,
+    #["lake build Klean.AxiomGate"], #[], mods ++ extMods.map (fun m => s!"KleanBundle.{m}.Prog")⟩
+  let mut assumed : Array String := #[]
+  for e in exts do
+    if !(e.startsWith "__compcert" || e.startsWith "__builtin" || e == "main") then assumed := assumed.push e
   saveBundle dir b
-  IO.println s!"onboarded {dir} ({mods.size} modules, {ccFiles.size} C sources from compile_commands.json)"
+  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile (manifestPath dir)))
+  let j' := j.setObjVal! "assumed" (Json.arr (assumed.map Json.str))
+  IO.FS.writeFile (manifestPath dir) (j'.pretty ++ "\n")
+  IO.println s!"onboarded {dir} ({mods.size} modules, {ccFiles.size} C sources, {fnDeps.size} functions, {assumed.size} assumed externals)"
 
 /-- Run a shell command in `root`, return (code, combined output). -/
 def runCmd (root : System.FilePath) (cmd : String) : IO (UInt32 × String) := do
@@ -302,8 +454,60 @@ def repair (root dir : System.FilePath) : IO UInt32 := do
   let hOk ← runList root b.harnesses
   return (if hOk then 0 else 1)
 
+/-- `klean extract <C> <Mod> [--ns NS] [--out-dir DIR] [--cflag FLAG]...`:
+extract an unmodified C file to CompCert `Csyntax` Lean modules. -/
+def cmdExtract (root : System.FilePath) (args : List String) :
+    IO (Bool × String) := do
+  let rec loop (as : List String) (file? mod? : Option String)
+      (ns : String) (out : String) (flags : Array String) :
+      (Option String) × (Option String) × String × String × Array String :=
+    match as with
+    | [] => (file?, mod?, ns, out, flags)
+    | "--ns" :: v :: rest => loop rest file? mod? v out flags
+    | "--out-dir" :: v :: rest => loop rest file? mod? ns v flags
+    | "--cflag" :: v :: rest => loop rest file? mod? ns out (flags.push v)
+    | v :: rest =>
+        if file?.isNone then loop rest (some v) mod? ns out flags
+        else if mod?.isNone then loop rest file? (some v) ns out flags
+        else loop rest file? mod? ns out flags
+  let (file?, mod?, ns, out, flags) := loop args none none "KleanBundle.Exported" ".klean/ast" #[]
+  match file?, mod? with
+  | some f, some m =>
+      let res ← Klean.Frontend.extract root f ns m flags out
+      if res.1 then
+        return (true, s!"extracted {f} -> {out}/{m}Src.lean ({ns}.{m})")
+      else
+        return (false, res.2)
+  | _, _ => return (false, "usage: klean extract <file.c> <Mod> [--ns NS] [--out-dir DIR] [--cflag FLAG]...")
+
+/-- `klean attack <impl.c> <harness.c> <workdir> [--cflag FLAG]...`: compile the
+implementation and harness with `-fsanitize=address,undefined` and run it; a
+failing run prints the harness source as the counterexample reproducer. -/
+def cmdAttack (root : System.FilePath) (args : List String) : IO (Bool × String) := do
+  let rec loop (as : List String) (pos : List String) (flags : Array String) :
+      List String × Array String :=
+    match as with
+    | [] => (pos, flags)
+    | "--cflag" :: v :: rest => loop rest pos (flags.push v)
+    | v :: rest => loop rest (pos ++ [v]) flags
+  let (pos, flags) := loop args [] #[]
+  match pos with
+  | impl :: harness :: work :: _ =>
+      let san := "-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1"
+      let cf := String.intercalate " " (flags.toList.map (fun f => "'" ++ f.replace "'" "'\\''" ++ "'"))
+      let cmd := s!"mkdir -p '{work}' && gcc {san} {cf} -Dmain=klean_impl_main -c '{impl}' -o '{work}/impl.o' && " ++
+        s!"gcc {san} {cf} '{harness}' '{work}/impl.o' -o '{work}/harness' && " ++
+        s!"'{work}/harness'"
+      let (code, out) ← runCmd root cmd
+      if code == 0 then
+        return (true, s!"attack ok: {impl}")
+      else
+        let hs ← IO.FS.readFile (root / harness)
+        return (false, s!"attack FAILED (exit {code}): {impl}\n--- sanitizer output ---\n{out}\n--- harness ---\n{hs}")
+  | _ => return (false, "usage: klean attack <impl.c> <harness.c> <workdir> [--cflag FLAG]...")
+
 def usage : String :=
-  "usage: klean <onboard|lock-specs|check|evolve|repair> [--bundle DIR] [--module MOD ...]"
+  "usage: klean <onboard|extract|lock-specs|check|evolve|repair> [--bundle DIR] [--module MOD ...]"
 
 def parseArgs (args : List String) : String × Array String :=
   let rec go (as : List String) (ms : Array String) : Array String :=
@@ -320,6 +524,14 @@ def main (args : List String) : IO UInt32 := do
   let dir := bundleDir root ""
   match cmd with
   | "onboard" => onboard root dir mods; return 0
+  | "extract" =>
+      let (ok, msg) ← cmdExtract root (args.tail)
+      IO.println msg
+      return (if ok then 0 else 1)
+  | "attack" =>
+      let (ok, msg) ← cmdAttack root (args.tail)
+      IO.println msg
+      return (if ok then 0 else 1)
   | "lock-specs" => lockSpecs root dir; return 0
   | "check" => checkAll root dir
   | "evolve" => evolve root dir; return 0

@@ -1,6 +1,6 @@
 {
   "specsHash": "1663965816278611557",
-  "proofHash": "1776124924347089760",
+  "proofHash": "4927258290999201138",
   "modules": [
     "Klean.Proofs.BoundsStatements",
     "Klean.Proofs.Posix",
@@ -40,7 +40,7 @@
     },
     {
       "path": ".klean/Proofs.lean",
-      "hash": "1776124924347089760"
+      "hash": "4927258290999201138"
     },
     {
       "path": "Klean/Proofs/Bounds.lean",
@@ -56,7 +56,7 @@
     },
     {
       "path": "Klean/Lifecycle.lean",
-      "hash": "10655942613815281536"
+      "hash": "8640692530555224499"
     },
     {
       "path": "Klean/AxiomGate.lean",
@@ -372,7 +372,7 @@
     },
     {
       "path": "Klean/Proofs/Showcase.lean",
-      "hash": "2846236646052881560"
+      "hash": "9246430737659220059"
     },
     {
       "path": "c/cve/wq_lifecycle.c",
@@ -445,6 +445,34 @@
     {
       "path": "Klean/Proofs/RingbufUniversal.lean",
       "hash": "9809602948979576886"
+    },
+    {
+      "path": "Klean/Frontend/Extract.lean",
+      "hash": "4584683285825054042"
+    },
+    {
+      "path": "Klean/Frontend/Inspect.lean",
+      "hash": "10012285118515176459"
+    },
+    {
+      "path": "examples/multi/src/add.c",
+      "hash": "15396496823976603971"
+    },
+    {
+      "path": "examples/multi/src/hex.c",
+      "hash": "2300896234431361714"
+    },
+    {
+      "path": "examples/multi/test/main.c",
+      "hash": "13767957235215269000"
+    },
+    {
+      "path": "examples/multi/include/multi_arith.h",
+      "hash": "4591885097140430115"
+    },
+    {
+      "path": "examples/multi/compile_commands.json",
+      "hash": "10264525384785568461"
     },
     {
       "path": "Klean/Lifecycle/Protocol.lean",

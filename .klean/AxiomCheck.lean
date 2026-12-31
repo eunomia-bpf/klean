@@ -52,6 +52,8 @@ open Lean
     ``Klean.Lifecycle.reader_commute,
     ``Klean.Lifecycle.readerStep_preserves,
     ``Klean.Lifecycle.advanceStep_preserves,
+    ``Klean.Lifecycle.lookup_commute,
+    ``Klean.Lifecycle.attach_lookup_commute,
     ``Klean.Tactics.add_u32,
     ``Klean.Tactics.or_u32,
     ``Klean.Tactics.cmp_eq_u32,

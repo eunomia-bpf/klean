@@ -205,8 +205,7 @@ def cveClassAsyncRefcount : Prop := WqBug
 /-- Class B (trampoline detach/RCU): linked program with no reference. -/
 def cveClassTrampDetach : Prop := ∃ t : Tramp, t.progs > 0 ∧ t.refs = 0
 
-/-- Class C (ringbuf record publication): a record header that is both busy and
-published committed (the busy bit is cleared when the commit store lands). -/
+/-- Class C (ringbuf record publication): a record both busy and committed. -/
 def cveClassRingbufBusy : Prop := ∃ h : RecHdr, h.busy = true ∧ (commitHdr h false).busy = true
 
 /-- Committing clears the busy bit, so a committed record is never still busy. -/

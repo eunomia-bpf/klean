@@ -6,7 +6,9 @@ hardcoded path or `CONFIG_*` lists), re-emits each translation unit as textual
 LLVM IR (`-S -emit-llvm`) into an ephemeral work directory, parses all defined
 functions into a structured SSA form matching `Klean/Llvm/Syntax.lean`, and
 reports whole-kernel extraction coverage, per-function AST hashes, call graph,
-inline-asm and atomic counts.
+inline-asm and atomic counts. The JSON `gep_fields` list records resolved
+struct member paths with bit offsets relative to the struct. These are debug
+annotations only and do not affect execution or function hashes.
 
 Usage:
   python3 tools/kernel_extract.py --build-dir /path/to/build \
@@ -599,6 +601,183 @@ DEF_RE = re.compile(r'^define\s+(.*?)@([A-Za-z0-9_.$]+)\((.*)\)\s*([^{]*)\{\s*$'
 TYPE_RE = re.compile(r"^%([A-Za-z0-9_.$]+)\s*=\s*type\s+(.*)$")
 
 
+# Clang emits both structured GEPs and byte offsets on pointers whose type
+# survives only in debug bindings. Metadata IDs are local to one module.
+DEBUG_NODE = re.compile(
+    r'^(!\d+) = (?:distinct )?!(DICompositeType|DIDerivedType|DILocalVariable)\((.*)\)$')
+DEBUG_BINDING = re.compile(
+    r'(?:#dbg_(value|declare)\(ptr |(?:tail )?call void @llvm\.dbg\.(value|declare)\(metadata ptr )'
+    r'(%[\w.$-]+), (?:metadata )?(!\d+), (?:metadata )?!DIExpression\(\)')
+QUALIFIERS = {"DW_TAG_typedef", "DW_TAG_const_type", "DW_TAG_volatile_type",
+              "DW_TAG_restrict_type", "DW_TAG_atomic_type"}
+
+
+class DebugFields:
+    """Resolve exact member starts. Leave incomplete or ambiguous paths unnamed."""
+
+    def __init__(self, lines):
+        self.nodes = {}
+        self.types = {}
+        self.named = {}
+        self.elements = {}
+        self.records = {}
+        for line in lines:
+            if line.startswith("%"):
+                m = TYPE_RE.match(line)
+                if m:
+                    self.types["%" + m[1]] = m[2]
+            elif line.startswith("!"):
+                m = DEBUG_NODE.match(line)
+                if m:
+                    self.nodes[m[1]] = m[3]
+                    if m[2] == "DICompositeType" and "DW_TAG_structure_type" in m[3]:
+                        node = self.node(m[1])
+                        if "name" in node and "elements" in node:
+                            self.named.setdefault("%struct." + node["name"], []).append(m[1])
+                elif " = !{!" in line and line.endswith("}"):
+                    key, _, elements = line.partition(" = !{")
+                    self.elements[key] = elements[:-1]
+
+    def node(self, ref):
+        # Decode only the small subset reachable from GEP bases.
+        raw = self.nodes.get(ref, {})
+        if isinstance(raw, str):
+            raw = dict(re.findall(r'(\w+): ("[^"]*"|[^,]+)', raw))
+            if "name" in raw:
+                raw["name"] = raw["name"].strip('"')
+            self.nodes[ref] = raw
+        return raw
+
+    def unwrap(self, ref):
+        seen = set()
+        while self.node(ref).get("tag") in QUALIFIERS:
+            if ref in seen:
+                return None
+            seen.add(ref)
+            ref = self.node(ref).get("baseType")
+        return ref
+
+    def bindings(self, body):
+        refs = {}
+        for line in body:
+            m = DEBUG_BINDING.match(line.lstrip())
+            if not m:
+                continue
+            record, intrinsic, reg, local = m.groups()
+            ref = self.unwrap(self.node(local).get("type"))
+            # A declaration describes storage, a value describes the pointer.
+            if (record or intrinsic) == "value":
+                ptr = self.node(ref)
+                if ptr.get("tag") != "DW_TAG_pointer_type":
+                    ref = None
+                else:
+                    ref = self.unwrap(ptr.get("baseType"))
+            refs.setdefault(reg, set()).add(ref)
+        return {reg: next(iter(ids)) for reg, ids in refs.items() if len(ids) == 1}
+
+    def members(self, ref):
+        if ref in self.records:
+            return self.records[ref]
+        node = self.node(ref)
+        if node.get("tag") != "DW_TAG_structure_type":
+            return []
+        elements = self.elements.get(node.get("elements"))
+        if not elements:
+            return []
+        fields = []
+        for member in elements.split(","):
+            field = self.node(member.strip())
+            if field.get("tag") != "DW_TAG_member" or field.get("scope", ref) != ref:
+                return []
+            offset, size = field.get("offset", "0"), field.get("size", "0")
+            if not offset.isdigit() or not size.isdigit():
+                return []
+            fields.append((int(offset), int(size), field))
+        self.records[ref] = fields
+        return fields
+
+    def byte_path(self, ref, bits):
+        path = []
+        seen = set()
+        while ref and ref not in seen:
+            seen.add(ref)
+            matches = [(start, field) for start, size, field in self.members(ref)
+                       if start <= bits < start + size]
+            if len(matches) != 1:
+                return None
+            start, field = matches[0]
+            if not field.get("name") or "DIFlagBitField" in field.get("flags", ""):
+                return None
+            path.append(field["name"])
+            if bits == start:
+                return path
+            bits -= start
+            ref = self.unwrap(field.get("baseType"))
+
+    def typed_path(self, ty, indices):
+        # Only use ordinals when every LLVM slot corresponds to one C member.
+        # Explicit padding, packed bit fields and type-name collisions invalidate
+        # this correspondence. Implicit padding is reflected in DWARF offsets.
+        path, bits = [], 0
+        for index in indices:
+            refs = self.named.get(ty, [])
+            layout = self.types.get(ty, "")
+            if len(refs) != 1:
+                return None
+            if layout.startswith("<{") and layout.endswith("}>"):
+                layout = layout[1:-1]
+            if not layout.startswith("{") or not layout.endswith("}"):
+                return None
+            slots = [s.strip() for s in split_top(layout[1:-1])]
+            fields = self.members(refs[0])
+            if len(slots) != len(fields) or index >= len(fields):
+                return None
+            end = 0
+            for slot, (offset, size, field) in zip(slots, fields):
+                if not size or offset < end or "DIFlagBitField" in field.get("flags", ""):
+                    return None
+                end = offset + size
+                if slot == "ptr":
+                    base = self.node(self.unwrap(field.get("baseType")))
+                    if base.get("tag") != "DW_TAG_pointer_type":
+                        return None
+                elif slot.startswith("%struct."):
+                    if self.named.get(slot) != [self.unwrap(field.get("baseType"))]:
+                        return None
+                elif slot != f"i{size}":
+                    return None
+            start, _, field = fields[index]
+            if not field.get("name"):
+                return None
+            path.append(field["name"])
+            bits += start
+            ty = slots[index]
+        return path, bits
+
+    def annotate(self, body, blocks):
+        bindings = None
+        for _, instructions in blocks:
+            for ins in instructions:
+                if ins["op"] != "gep":
+                    continue
+                ty, steps = ins["elem"], ins["steps"]
+                if ty == "i8" and len(steps) == 1 and steps[0][1].isdigit():
+                    if bindings is None:
+                        bindings = self.bindings(body)
+                    ref = bindings.get(ins["base"])
+                    name = self.node(ref).get("name")
+                    bits = int(steps[0][1]) * 8
+                    path = self.byte_path(ref, bits) if name and bits else None
+                    if path:
+                        ins["field"] = dict(struct=name, path=path, offset_bits=bits, via="dbg")
+                elif (ty.startswith("%struct.") and len(steps) > 1
+                      and all(t == "i32" and v.isdigit() for t, v in steps[1:])):
+                    result = self.typed_path(ty, [int(v) for _, v in steps[1:]])
+                    if result:
+                        path, bits = result
+                        ins["field"] = dict(struct=ty[8:], path=path, offset_bits=bits, via="type")
+
+
 def parse_types(text):
     """Parse named composite type definitions (`%struct.foo = type { i32, ptr }`)."""
     out = []
@@ -621,6 +800,7 @@ def iter_functions(text):
     lines = text.split("\n")
     i = 0
     n = len(lines)
+    debug = DebugFields(lines) if "!DICompositeType(" in text else None
     while i < n:
         line = lines[i]
         if line.startswith("define "):
@@ -650,6 +830,8 @@ def iter_functions(text):
                     vm = re.match(r"^(%[A-Za-z0-9_.$-]+|@[A-Za-z0-9_.$-]+)", vp)
                     ptypes.append(str(ty))
                     pnames.append(vm.group(1) if vm else "")
+            if debug:
+                debug.annotate(body, blocks)
             # return type: first type token after linkage/calling-convention keywords
             ret_ty = "void"
             pre = line[:line.find("@" + (name or ""))]
@@ -968,6 +1150,7 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args()
 
+    report_path = args.json
     build_dir = os.path.abspath(args.build_dir)
     cc_path = os.path.join(build_dir, "compile_commands.json")
     with open(cc_path) as db:
@@ -1013,6 +1196,7 @@ def summarize(cc, work, emit_time, report_path, sites, lean):
     """Stream site records and Lean definitions as each unit is parsed."""
     t1 = time.time()
     total_fns = 0
+    gep_fields = []
     parsed_fns = 0
     ops = Counter()
     all_calls = []
@@ -1044,6 +1228,9 @@ def summarize(cc, work, emit_time, report_path, sites, lean):
             for ins in insns:
                 op = ins.get("op", "?")
                 ops[op] += 1
+                if report_path and "field" in ins:
+                    gep_fields.append({"source": e["file"], "function": fn["name"],
+                                       "result": ins["result"], "base": ins["base"], **ins["field"]})
                 if op == "extram":
                     bad = True
                 if op == "call" and report_path:
@@ -1064,6 +1251,7 @@ def summarize(cc, work, emit_time, report_path, sites, lean):
     report = {
         "config_sources": len(cc),
         "tus_parsed": tus_parsed,
+        "gep_fields": gep_fields,
         "functions_total": total_fns,
         "functions_extracted": parsed_fns,
         "coverage_pct": round(100.0 * parsed_fns / total_fns, 3) if total_fns else 0.0,

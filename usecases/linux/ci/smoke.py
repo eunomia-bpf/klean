@@ -71,11 +71,15 @@ def check_profiles(directory, lean):
         report = replay.extract(directory, options, command)
         reports.append(report)
         expected = {"raw_sleep": ["raw"]}
+        missing = {}
         if profile == "preempt-rt":
-            expected.update(raw_then_spin=["raw"], irq_then_spin=["irq"])
+            expected.update(raw_then_spin=["raw"], irq_then_spin=["irq"],
+                            raw_irqsave_then_spin=["raw", "irq"])
+            missing["spin_irqsave_guard"] = ["irq"]
             with checks.assertRaisesRegex(ValueError, "unexpected plain operation"):
                 replay.extract(directory, {}, command)
         assert report["sleep_in_atomic"] == expected
+        assert report["missing_required"] == missing
         if profile == "minimal-boot":
             with checks.assertRaisesRegex(ValueError, "CONFIG_SMP"):
                 verify.check_config(directory, "up")
@@ -89,6 +93,32 @@ def check_profiles(directory, lean):
     config.write_text(config.read_text().replace("CONFIG_TEST=m", "CONFIG_TEST=y"))
     with checks.assertRaisesRegex(ValueError, "CONFIG_TEST"):
         verify.check_config(directory, None)
+
+
+def check_irqsave():
+    ir = """define void @spin_then_raw_irqsave(ptr %raw, ptr %plain) {
+entry:
+  call void @_raw_spin_lock(ptr %plain)
+  %flags = call i64 @_raw_spin_lock_irqsave(ptr %raw)
+  call void @requires_irqs_disabled()
+  call void @_raw_spin_unlock_irqrestore(ptr %raw, i64 %flags)
+  call void @_raw_spin_unlock(ptr %plain)
+  ret void
+}
+"""
+    spec = replay.PACK["probes"]["spin_then_raw_irqsave"]
+
+    def project(text):
+        fn, = kernel_extract.iter_functions(text)
+        return list(replay.events(fn, spec, replay.PACK["resources"]))
+
+    assert project(ir) == spec["trace"]
+    restore = "call void @_raw_spin_unlock_irqrestore(ptr %raw, i64 %flags)"
+    for replacement in (restore.replace("%flags", "0"), restore.replace("%raw", "%plain")):
+        with unittest.TestCase().assertRaisesRegex(ValueError, "wrong IRQ restore"):
+            project(ir.replace(restore, replacement))
+    with unittest.TestCase().assertRaisesRegex(ValueError, "missing IRQ restore"):
+        project(ir.replace(restore, ""))
 
 
 def check_map_fd(rt):
@@ -356,6 +386,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="linux smoke ") as temp:
         check_sequence(Path(temp))
         check_profiles(Path(temp), args.lean)
+        check_irqsave()
         check_pillars(Path(temp))
         check_idr(Path(temp), args.lean)
         check_bounds(Path(temp))

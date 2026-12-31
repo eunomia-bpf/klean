@@ -9,6 +9,7 @@ import kernel_extract
 import kernel_flow
 
 SPEC = tomllib.loads((replay.HERE / "idr.toml").read_text())
+SPEC["irqsave"] = replay.PACK["irqsave"]
 
 
 def calls(fn):

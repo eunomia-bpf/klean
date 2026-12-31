@@ -19,6 +19,8 @@ def events(fn, spec, resources):
     if len(fn["blocks"]) != 1 or fn["blocks"][0][1][-1]["op"] != "ret":
         raise ValueError(f"expected a single returning block in {fn['name']}")
     params = dict(zip(fn["pnames"], spec["params"], strict=True))
+    irqsave = PACK["irqsave"]
+    saved = None
     for ins in fn["blocks"][0][1][:-1]:
         if ins["op"] == "call_asm":
             kind, symbol = "irq", ins["site"]["kind"]
@@ -27,9 +29,27 @@ def events(fn, spec, resources):
             if symbol in PACK["sleep"] and not ins["args"]:
                 yield "sleep"
                 continue
-            if len(ins["args"]) != 1 or ins["args"][0] not in params:
+            args = ins["args"]
+            if symbol in PACK["requires"] and not args:
+                yield "requires:" + PACK["requires"][symbol]
+                continue
+            if symbol == irqsave["release"]:
+                if saved is None or args != saved:
+                    raise ValueError(f"{fn['name']}: wrong IRQ restore lock or flags")
+                yield "rel:" + params[args[0]]
+                yield "rel:irq"
+                saved = None
+                continue
+            if len(args) != 1 or args[0] not in params:
                 raise ValueError(f"unexpected arguments to {symbol}")
-            kind = params[ins["args"][0]]
+            kind = params[args[0]]
+            if symbol == irqsave["acquire"]:
+                if saved is not None or not ins["result"]:
+                    raise ValueError(f"{fn['name']}: expected a single saved IRQ state")
+                saved = [args[0], ins["result"]]
+                yield "acq:irq"
+                yield "acq:" + kind
+                continue
         else:
             raise ValueError(f"unexpected operation in {fn['name']}: {ins['op']}")
         rule = resources[kind]
@@ -39,6 +59,8 @@ def events(fn, spec, resources):
             yield "rel:" + kind
         else:
             raise ValueError(f"unexpected {kind} operation in {fn['name']}: {symbol}")
+    if saved is not None:
+        raise ValueError(f"{fn['name']}: missing IRQ restore")
 
 
 def extract(work, options, command):
@@ -50,26 +72,31 @@ def extract(work, options, command):
     status, error = kernel_extract.emit_ll(shlex.join(command), work, str(ir))
     if status:
         raise ValueError(error)
-    traces, violations = {}, {}
+    traces, violations, missing = {}, {}, {}
     for fn in kernel_extract.iter_functions(ir.read_text()):
         name = fn["name"]
         if name not in PACK["probes"] or name in traces:
             raise ValueError(f"unexpected probe {name}")
         spec = PACK["probes"][name]
         observed = list(events(fn, spec, resources))
-        if observed != spec["trace"]:
+        expected = spec.get("trace_rt", spec["trace"]) if rt else spec["trace"]
+        if observed != expected:
             raise ValueError(f"unexpected trace for {name}: {observed}")
         trace, held = [], set()
         for action in observed:
             if action == "sleep" or (action.startswith("acq:") and
                                      resources[action[4:]].get("may_sleep")):
                 trace.append("sleep")
-                if conflict := held.intersection(atomic):
-                    violations[name] = sorted(conflict)
+                if conflict := [kind for kind in atomic if kind in held]:
+                    violations[name] = conflict
             if action.startswith("acq:"):
                 held.add(action[4:])
             elif action.startswith("rel:"):
                 held.remove(action[4:])
+            elif action.startswith("requires:"):
+                required = action.removeprefix("requires:")
+                if required not in held:
+                    missing[name] = [required]
             if action != "sleep":
                 trace.append(action)
         if held:
@@ -77,22 +104,29 @@ def extract(work, options, command):
         traces[name] = trace
     if traces.keys() != PACK["probes"].keys():
         raise ValueError("missing lock probe")
-    return dict(preempt_rt=rt, forbid_while=atomic, traces=traces, sleep_in_atomic=violations)
+    return dict(preempt_rt=rt, forbid_while=atomic, traces=traces,
+                sleep_in_atomic=violations, missing_required=missing)
 
 
 def prove(reports):
-    # Check the extracted lists against the exact inputs of the four theorems.
+    # Keep names attached to the traces and independently replay both findings.
     if {r["preempt_rt"] for r in reports} != {False, True}:
         raise ValueError("both RT and non-RT traces are required")
     source = (HERE / "Invariance.lean").read_text() + "\nopen LinuxLocks\n"
+    names = PACK["probes"].keys()
     for i, report in enumerate(reports):
         t = report["traces"]
+        conflicts = report["sleep_in_atomic"]
+        missing = report["missing_required"]
+        if t.keys() != names or (conflicts.keys() | missing.keys()) - names:
+            raise ValueError("inconsistent lock probe coverage")
         rt = json.dumps(report["preempt_rt"])
-        observed = [t["spin_then_raw"], t["raw_then_spin"], t["irq_then_spin"], t["raw_sleep"]]
+        observed = ", ".join(f"({json.dumps(n)}, {json.dumps(t[n])})" for n in names)
+        findings = ", ".join(f"({json.dumps(n)}, {json.dumps(conflicts.get(n, []))}, "
+                             f"{json.dumps(missing.get(n, []))})" for n in names)
         source += f"""
 theorem extracted_{i} : atomicKinds {rt} = {json.dumps(report['forbid_while'])} ∧
-    ({json.dumps(observed)} : List Trace) =
-    [spin {rt} (raw []), raw (spin {rt} []), irq (spin {rt} []), raw ["sleep"]] := by decide
+    probes {rt} = [{observed}] ∧ findings {rt} = [{findings}] := by decide
 open Lean in
 #eval show CoreM Unit from do
   unless Klean.constantOk (← getEnv) ``extracted_{i} do throwError "AxiomGate failed"

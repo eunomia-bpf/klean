@@ -6,17 +6,25 @@ typedef struct raw_spinlock raw_spinlock_t;
 typedef struct spinlock spinlock_t;
 extern void _raw_spin_lock(void *);
 extern void _raw_spin_unlock(void *);
+extern unsigned long _raw_spin_lock_irqsave(void *);
+extern void _raw_spin_unlock_irqrestore(void *, unsigned long);
 extern void rt_spin_lock(void *);
 extern void rt_spin_unlock(void *);
 extern void schedule(void);
 #define raw_spin_lock _raw_spin_lock
 #define raw_spin_unlock _raw_spin_unlock
+#define raw_spin_lock_irqsave(lock, flags) ((flags) = _raw_spin_lock_irqsave(lock))
+#define raw_spin_unlock_irqrestore _raw_spin_unlock_irqrestore
 #ifdef CONFIG_PREEMPT_RT
 #define spin_lock rt_spin_lock
 #define spin_unlock rt_spin_unlock
+#define spin_lock_irqsave(lock, flags) ((flags) = 0, rt_spin_lock(lock))
+#define spin_unlock_irqrestore(lock, flags) ((void)(flags), rt_spin_unlock(lock))
 #else
 #define spin_lock raw_spin_lock
 #define spin_unlock raw_spin_unlock
+#define spin_lock_irqsave raw_spin_lock_irqsave
+#define spin_unlock_irqrestore raw_spin_unlock_irqrestore
 #endif
 #define local_irq_disable() __asm__ volatile("cli" ::: "memory")
 #define local_irq_enable() __asm__ volatile("sti" ::: "memory")
@@ -51,4 +59,46 @@ void raw_sleep(raw_spinlock_t *raw)
     raw_spin_lock(raw);
     schedule();
     raw_spin_unlock(raw);
+}
+
+/* A nonblocking operation whose caller must mask hard interrupts. */
+extern void requires_irqs_disabled(void);
+
+void raw_irqsave_guard(raw_spinlock_t *raw)
+{
+    unsigned long flags;
+
+    raw_spin_lock_irqsave(raw, flags);
+    requires_irqs_disabled();
+    raw_spin_unlock_irqrestore(raw, flags);
+}
+
+void spin_irqsave_guard(spinlock_t *plain)
+{
+    unsigned long flags;
+
+    spin_lock_irqsave(plain, flags);
+    requires_irqs_disabled();
+    spin_unlock_irqrestore(plain, flags);
+}
+
+void spin_then_raw_irqsave(raw_spinlock_t *raw, spinlock_t *plain)
+{
+    unsigned long flags;
+
+    spin_lock(plain);
+    raw_spin_lock_irqsave(raw, flags);
+    requires_irqs_disabled();
+    raw_spin_unlock_irqrestore(raw, flags);
+    spin_unlock(plain);
+}
+
+void raw_irqsave_then_spin(raw_spinlock_t *raw, spinlock_t *plain)
+{
+    unsigned long flags;
+
+    raw_spin_lock_irqsave(raw, flags);
+    spin_lock(plain);
+    spin_unlock(plain);
+    raw_spin_unlock_irqrestore(raw, flags);
 }

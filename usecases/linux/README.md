@@ -156,18 +156,33 @@ fail the replay.
 | Acquire a raw lock, then an ordinary lock | Pass | Reject |
 | Disable IRQs, then acquire an ordinary lock | Pass | Reject |
 | Call `schedule()` under a raw lock | Reject | Reject |
+| Require masked IRQs under `raw_spin_lock_irqsave` | Pass | Pass |
+| Require masked IRQs under `spin_lock_irqsave` | Pass | Reject |
+| Acquire an ordinary lock, then use `raw_spin_lock_irqsave` for the guarded call | Pass | Pass |
+| Acquire an ordinary lock inside `raw_spin_lock_irqsave` | Pass | Reject |
 
-Each report includes `bounds` and `locks` with the observed traces and
-`sleep_in_atomic` findings. With `--lean`, the script checks the traces and
-atomic kinds from all profiles against [the proofs](cross_config/Invariance.lean)
+The probes enter with hard IRQs enabled. On non-RT, both `irqsave` forms
+mask them. On RT, only the raw form does. The ordinary form lowers to
+`rt_spin_lock` and `rt_spin_unlock`. The pair alone passes, but it cannot
+establish the precondition of `requires_irqs_disabled()`, a nonblocking
+test call. Flow checks that precondition by consuming and immediately
+returning the IRQ token. Where the compiler emits a save and restore,
+the extractor checks that the restore uses the same lock and saved SSA value.
+
+Each report includes `bounds` and `locks`. Under `locks`, `missing_required`
+records the unsatisfied IRQ guard separately from `sleep_in_atomic`.
+On RT, `raw_irqsave_then_spin` reports both `raw` and `irq` at the potentially
+blocking acquisition. With `--lean`, the script checks all 56 named traces,
+atomic kinds and both findings against [the proofs](cross_config/Invariance.lean)
 after writing the JSON lines. Check the command's exit status. Without
 `--lean`, the reports contain extraction results only.
 
 The proofs check each atomic kind separately using `Klean.Flow`. Successful
 certificates imply exclusion safety and empty exit state. For a forbidden
 order, a failing replay rules out **every** certificate. The scope is the
-four straight-line traces, one resource per kind. The C compiler, IR extraction
-and mapping from calls to actions are trusted. The separate `flow` counts for
+eight straight-line probes, one resource per kind and at most one IRQ guard
+per probe. The C compiler, IR extraction and mapping from calls to actions
+are trusted. The separate `flow` counts for
 the sampled kernel files use the general scanner, which does not recognize
 `rt_spin_lock`. A lower RT count can reflect that difference in coverage.
 

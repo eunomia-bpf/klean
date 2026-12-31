@@ -14,7 +14,10 @@ def project (kind : String) (trace : Trace) : Cfg :=
     if a == "acq:" ++ kind then "acq:spinlock"
     else if a == "rel:" ++ kind then "rel:spinlock"
     else a
-  ⟨1, 0, [], (trace.map fun a => (0, rename a)) ++ [(0, "ret")]⟩
+  -- A guard borrows the IRQ token without changing the interrupt state.
+  let acts := trace.flatMap fun a =>
+    if a == "requires:irq" then ["rel:irq", "acq:irq"] else [a]
+  ⟨1, 0, [], (acts.map fun a => (0, rename a)) ++ [(0, "ret")]⟩
 
 def atomicKinds (rt : Bool) : List String :=
   if rt then ["raw", "irq"] else ["raw", "irq", "plain"]
@@ -67,11 +70,61 @@ theorem irq_then_spin (rt : Bool) : Certified rt (irq (spin rt [])) ↔ rt = fal
 theorem raw_sleep (rt : Bool) : ¬ Certified rt (raw ["sleep"]) := by
   cases rt <;> exact reject "raw" (by decide) (by decide)
 
+def rawIrqsave (body : Trace) := irq (raw body)
+
+def spinIrqsave (rt : Bool) (body : Trace) :=
+  if rt then spin rt body else irq (spin rt body)
+
+theorem raw_irqsave_guard (rt : Bool) : Certified rt (rawIrqsave ["requires:irq"]) := by
+  apply certify
+  cases rt <;> decide
+
+theorem spin_irqsave_balanced (rt : Bool) : Certified rt (spinIrqsave rt []) := by
+  apply certify
+  cases rt <;> decide
+
+theorem spin_irqsave_guard (rt : Bool) :
+    Certified rt (spinIrqsave rt ["requires:irq"]) ↔ rt = false := by
+  cases rt
+  · exact iff_of_true (certify (by decide)) rfl
+  · refine iff_of_false (fun h => ?_) (by decide)
+    have bad : foldEffects (project "irq" (spinIrqsave true ["requires:irq"])) [0] [] =
+        none := by decide
+    cases bad.symm.trans (sound h "irq" (by decide)).2
+
+theorem spin_then_raw_irqsave (rt : Bool) :
+    Certified rt (spin rt (rawIrqsave ["requires:irq"])) := by
+  apply certify
+  cases rt <;> decide
+
+theorem raw_irqsave_then_spin (rt : Bool) :
+    Certified rt (rawIrqsave (spin rt [])) ↔ rt = false := by
+  cases rt
+  · exact iff_of_true (certify (by decide)) rfl
+  · exact iff_of_false (reject "raw" (by decide) (by decide)) (by decide)
+
+def probes (rt : Bool) : List (String × Trace) :=
+  [("spin_then_raw", spin rt (raw [])), ("raw_then_spin", raw (spin rt [])),
+   ("irq_then_spin", irq (spin rt [])), ("raw_sleep", raw ["sleep"]),
+   ("raw_irqsave_guard", rawIrqsave ["requires:irq"]),
+   ("spin_irqsave_guard", spinIrqsave rt ["requires:irq"]),
+   ("spin_then_raw_irqsave", spin rt (rawIrqsave ["requires:irq"])),
+   ("raw_irqsave_then_spin", rawIrqsave (spin rt []))]
+
+def findings (rt : Bool) : List (String × List String × List String) :=
+  (probes rt).map fun (name, t) =>
+    let conflicts := (atomicKinds rt).filter fun k => !foldExcludes (project k t) [0] []
+    let before := t.takeWhile (· != "requires:irq")
+    let held := (foldEffects (project "irq" before) [0] []).getD []
+    let missing := t.contains "requires:irq" && !held.contains "spinlock"
+    (name, conflicts, if missing then ["irq"] else [])
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for c in [``sound, ``certify, ``reject, ``spin_then_raw, ``raw_then_spin,
-            ``irq_then_spin, ``raw_sleep] do
+            ``irq_then_spin, ``raw_sleep, ``raw_irqsave_guard, ``spin_irqsave_balanced,
+            ``spin_irqsave_guard, ``spin_then_raw_irqsave, ``raw_irqsave_then_spin] do
     unless Klean.constantOk env c do throwError "AxiomGate failed on {c}"
 
 end LinuxLocks

@@ -3,11 +3,6 @@ requires = "CONFIG_BPF_SYSCALL"
 neutral_calls = ["llvm.assume"]
 neutral_asm = ["lea 0(%rip), $0", "lock cmpxchgq $3, $1", "cmpxchgq $3, $1"]
 
-[irqsave]
-acquire = "_raw_spin_lock_irqsave"
-release = "_raw_spin_unlock_irqrestore"
-save_flags = true
-
 [bh]
 acquire = "_raw_spin_lock_bh"
 release = "_raw_spin_unlock_bh"

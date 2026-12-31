@@ -2,6 +2,14 @@
 sleep = ["schedule"]
 forbid_while = ["raw", "irq", "plain"]
 
+[requires]
+requires_irqs_disabled = "irq"
+
+[irqsave]
+acquire = "_raw_spin_lock_irqsave"
+release = "_raw_spin_unlock_irqrestore"
+save_flags = true
+
 [resources.raw]
 acquire = "_raw_spin_lock"
 release = "_raw_spin_unlock"
@@ -37,3 +45,20 @@ trace = ["acq:irq", "acq:plain", "rel:plain", "rel:irq"]
 [probes.raw_sleep]
 params = ["raw"]
 trace = ["acq:raw", "sleep", "rel:raw"]
+
+[probes.raw_irqsave_guard]
+params = ["raw"]
+trace = ["acq:irq", "acq:raw", "requires:irq", "rel:raw", "rel:irq"]
+
+[probes.spin_irqsave_guard]
+params = ["plain"]
+trace = ["acq:irq", "acq:plain", "requires:irq", "rel:plain", "rel:irq"]
+trace_rt = ["acq:plain", "requires:irq", "rel:plain"]
+
+[probes.spin_then_raw_irqsave]
+params = ["raw", "plain"]
+trace = ["acq:plain", "acq:irq", "acq:raw", "requires:irq", "rel:raw", "rel:irq", "rel:plain"]
+
+[probes.raw_irqsave_then_spin]
+params = ["raw", "plain"]
+trace = ["acq:irq", "acq:raw", "acq:plain", "rel:plain", "rel:raw", "rel:irq"]

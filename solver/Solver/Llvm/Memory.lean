@@ -14,6 +14,7 @@ structure Data where
   /-- One bit per byte: `true` once the byte has been written.  Fresh
   allocations start uninitialised so loads from them are detected. -/
   init : List Bool := []
+  poison : List Bool := []
   deriving Repr, Inhabited, BEq
 
 structure Mem where
@@ -26,7 +27,7 @@ def Mem.empty : Mem := ⟨1, []⟩
 /-- Allocate a fresh block of `size` bytes (all uninitialised). -/
 def Mem.alloc (m : Mem) (size : Nat) : Mem × Nat :=
   let b := m.next
-  let d : Data := ⟨List.replicate size 0, List.replicate size false⟩
+  let d : Data := ⟨List.replicate size 0, List.replicate size false, List.replicate size false⟩
   let m' : Mem := { m with next := m.next + 1, blocks := (b, d) :: m.blocks }
   (m', b)
 
@@ -50,7 +51,7 @@ def Mem.readByte (m : Mem) (b ofs : Nat) : Option UInt8 :=
       if blk.init[ofs]? == some true then blk.bytes[ofs]? else none
 
 /-- Write a byte (marking it initialised); `none` if out of bounds. -/
-def Mem.writeByte (m : Mem) (b ofs : Nat) (v : UInt8) : Option Mem :=
+def Mem.writeByte (m : Mem) (b ofs : Nat) (v : UInt8) (poison := false) : Option Mem :=
   match m.block? b with
   | none => none
   | some blk =>
@@ -60,7 +61,7 @@ def Mem.writeByte (m : Mem) (b ofs : Nat) (v : UInt8) : Option Mem :=
           let bytes := blk.bytes.set ofs v
           let init := blk.init.set ofs true
           some { m with blocks := m.blocks.map (fun x =>
-            if x.1 == b then (b, { bytes := bytes, init := init }) else x) }
+            if x.1 == b then (b, { bytes, init, poison := blk.poison.set ofs poison }) else x) }
 
 /-- Little-endian load of `w` bytes; `fuel` bounds the loop.
 Uninitialised or out-of-bounds bytes give `none`. -/
@@ -77,7 +78,7 @@ def Mem.loadLE (m : Mem) (b ofs w : Nat) : Option Nat :=
   go (w + 1) 0 0
 
 /-- Little-endian store of the low `w` bytes of `v`. -/
-def Mem.storeLE (m : Mem) (b ofs w : Nat) (v : Nat) : Option Mem :=
+def Mem.storeLE (m : Mem) (b ofs w : Nat) (v : Nat) (poison := false) : Option Mem :=
   let rec go (fuel i : Nat) (acc : Mem) : Option Mem :=
     match fuel with
     | 0 => if i = w then some acc else none
@@ -85,10 +86,16 @@ def Mem.storeLE (m : Mem) (b ofs w : Nat) (v : Nat) : Option Mem :=
         if i = w then some acc
         else
           let byte : UInt8 := UInt8.ofNat ((v / 2 ^ (8 * i)) % 256)
-          match acc.writeByte b (ofs + i) byte with
+          match acc.writeByte b (ofs + i) byte poison with
           | none => none
           | some acc' => go fuel' (i + 1) acc'
   go (w + 1) 0 m
+
+/-- A scalar load overlapping even one poisoned byte is poisoned. -/
+def Mem.hasPoison (m : Mem) (b ofs w : Nat) : Bool :=
+  match m.block? b with
+  | some blk => ((blk.poison.drop ofs).take w).any id
+  | none => false
 
 /-- Round `x` up to a multiple of `a` (identity for `a = 0`). -/
 def alignTo (x a : Nat) : Nat :=

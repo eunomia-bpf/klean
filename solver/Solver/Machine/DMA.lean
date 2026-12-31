@@ -1,0 +1,354 @@
+import Solver.Machine.Bus
+import Solver.Machine.IOMMU
+import Solver.Machine.MMU
+
+namespace Solver.Machine.DMA
+open Solver.Core
+
+/-- The allocator tracks physical granules independently of translation caches.
+References include interrupt contexts on each CPU. -/
+structure Allocation where
+  tables : CpuId → PageTable
+  refs : CpuId → List PhysAddr
+  freed : Region
+
+abbrev platform (base : Platform) (d : DeviceSpec) : Platform :=
+  { base with
+    TlbState := Tlb
+    MemoryState := Allocation
+    DeviceState := d.State
+    IrqState := List (DeviceId × Nat)
+    BusState := DeviceId → Bus.Queue
+    IommuState := IommuState }
+
+abbrev State (base : Platform) (d : DeviceSpec) := MachineState (platform base d)
+
+variable {base : Platform} {d : DeviceSpec}
+
+def update {α : Type} (f : Nat → α) (n : Nat) (v : α) : Nat → α :=
+  fun k => if k = n then v else f k
+
+def transferEvent (t : Transfer) : Event :=
+  if t.payload.isSome then .dmaWrite t.dev t.va.addr t.pa 1
+  else .dmaRead t.dev t.va.addr t.pa 1
+
+def commit (mem : PhysicalMemory) (t : Transfer) : PhysicalMemory :=
+  match t.payload with
+  | none => mem
+  | some b => fun p => if p = t.pa then b else mem p
+
+/-- The release protocol removes all aliases, then performs an acknowledged
+global CPU and I/O flush. This is a sufficient teardown sequence. Neither
+operation changes outstanding transfers or live CPU references. -/
+def revokeRegion (s : State base d) (r : Region) : State base d :=
+  { s with
+    memorySys := { s.memorySys with
+      tables := fun c v => (s.memorySys.tables c v).filter (fun p => !r p) }
+    iommu := { s.iommu with
+      translations := fun n v => (s.iommu.translations n v).filter (fun m => !r m.pa) } }
+
+def flushAll (s : State base d) : State base d :=
+  { s with
+    cpus := fun c => { s.cpus c with tlb := fun _ => none }
+    iommu := { s.iommu with iotlb := fun _ _ => none } }
+
+/-- Hardware permits stale translations and outstanding writes after free.
+Only a completion removes a transaction. IRQ delivery is a separate obligation. -/
+inductive Step (base : Platform) (d : DeviceSpec) :
+    State base d → Label → State base d → Prop where
+  | io (s : State base d) (c dev : Nat) (a : Bus.Access) (t : d.State) (q : Bus.Queue)
+      (h : Bus.issue d (s.devices dev) (s.bus dev) a = some (t, q)) :
+      Step base d s (.vis (a.event c dev))
+        { s with devices := update s.devices dev t, bus := update s.bus dev q }
+  | flush (s : State base d) (dev : Nat) (t : d.State) (q : Bus.Queue)
+      (h : Bus.flush d (s.devices dev) (s.bus dev) = some (t, q)) :
+      Step base d s .tau { s with devices := update s.devices dev t, bus := update s.bus dev q }
+  | autonomous (s : State base d) (dev : Nat) (a : Action) (t : d.State)
+      (kind : a = .tick ∨ a = .reset ∨ a = .cancel)
+      (h : d.transition (s.devices dev) a t) :
+      Step base d s .tau { s with devices := update s.devices dev t }
+  | raise (s : State base d) (dev vector : Nat) (t : d.State)
+      (h : d.transition (s.devices dev) (.raise vector) t) :
+      Step base d s (.vis (.irqRaise dev vector))
+        { s with devices := update s.devices dev t, irq := (dev, vector) :: s.irq }
+  | issue (s : State base d) (dev id : Nat) (v : DeviceVA) (data : Option UInt8)
+      (t : Transfer) (next : IommuState)
+      (permit : d.dmaAllowed (s.devices dev) v.addr data.isSome = true)
+      (h : IommuState.submit s.iommu dev id v data = some (t, next)) :
+      Step base d s (.vis (transferEvent t)) { s with iommu := next }
+  | complete (s : State base d) (t : Transfer) (next : d.State)
+      (pending : t ∈ IommuState.outstanding s.iommu)
+      (h : d.transition (s.devices t.dev) (.complete t.id (s.memory t.pa)) next) :
+      Step base d s (.vis (.dmaCompletion t.dev t.id))
+        { s with
+          devices := update s.devices t.dev next
+          memory := commit s.memory t
+          iommu := { (s.iommu : IommuState) with outstanding := s.iommu.outstanding.erase t } }
+  | revoke (s : State base d) (domain : Nat) (v : DeviceVA) :
+      Step base d s .tau { s with iommu := IommuState.unmap s.iommu domain v }
+  | invalidate (s : State base d) (dev : Nat) (v : Option DeviceVA) :
+      Step base d s (.vis (.iommuInvalidate dev (v.map DeviceVA.addr)))
+        { s with iommu := IommuState.invalidate s.iommu dev v }
+  | cpuRead (s : State base d) (c : CpuId) (v : CpuVA) (p : PhysAddr)
+      (hit : (s.cpus c).tlb v = some p) :
+      Step base d s (.vis (.memRead c .normal p 1 (s.memory p).toUInt64 .none)) s
+  | cpuWrite (s : State base d) (c : CpuId) (v : CpuVA) (p : PhysAddr) (b : UInt8)
+      (hit : (s.cpus c).tlb v = some p) :
+      Step base d s (.vis (.memWrite c .normal p 1 b.toUInt64 .none))
+        { s with memory := fun a => if a = p then b else s.memory a }
+  | dropRef (s : State base d) (c : CpuId) (p : PhysAddr) :
+      Step base d s .tau { s with memorySys := { s.memorySys with
+        refs := update s.memorySys.refs c ((s.memorySys.refs c).erase p) } }
+  | unmap (s : State base d) (c : CpuId) (v : CpuVA) :
+      Step base d s .tau { s with memorySys := { (s.memorySys : Allocation) with
+        tables := update s.memorySys.tables c (MMU.invlpg (s.memorySys.tables c) v) } }
+  | walk (s : State base d) (c : CpuId) (v : CpuVA)
+      (miss : (s.cpus c).tlb v = none) :
+      Step base d s (.vis (.pageWalk c v.addr (MMU.walk (s.memorySys.tables c) v)))
+        { s with cpus := update s.cpus c { s.cpus c with
+          tlb := (MMU.translate (s.memorySys.tables c) (s.cpus c).tlb v).2 } }
+  | invlpg (s : State base d) (c : CpuId) (v : CpuVA) :
+      Step base d s (.vis (.tlbInvalidate c (some v.addr)))
+        { s with cpus := update s.cpus c { s.cpus c with tlb := MMU.invlpg (s.cpus c).tlb v } }
+  | shootdown (s : State base d) (ack : CpuId → Bool) (v : CpuVA) :
+      Step base d s .tau { s with cpus := fun c => { s.cpus c with
+        tlb := MMU.shootdown (fun k => (s.cpus k).tlb) ack v c } }
+  | revokeAll (s : State base d) (r : Region) :
+      Step base d s .tau (revokeRegion s r)
+  | flushCaches (s : State base d) :
+      Step base d s .tau (flushAll s)
+  | free (s : State base d) (r : Region) :
+      Step base d s .tau { s with memorySys := { (s.memorySys : Allocation) with
+        freed := fun p => r p || s.memorySys.freed p } }
+
+def machine (base : Platform) (d : DeviceSpec) : MachineSemantics (platform base d) :=
+  ⟨Step base d⟩
+
+def Free (s : State base d) (r : Region) : Prop :=
+  ∀ p, r p = true → s.memorySys.freed p = true
+
+def NoLiveCPU (s : State base d) (r : Region) : Prop :=
+  (∀ c p, p ∈ s.memorySys.refs c → r p = false) ∧
+  ∀ c v p, s.memorySys.tables c v = some p → r p = false
+
+def NoDeviceRights (s : State base d) (r : Region) : Prop :=
+  ∀ n v m, s.iommu.translations n v = some m → r m.pa = false
+
+def NoOutstandingDMA (s : State base d) (r : Region) : Prop :=
+  ∀ t ∈ s.iommu.outstanding, r t.pa = false
+
+def NoStaleTranslations (s : State base d) (r : Region) : Prop :=
+  (∀ c v p, (s.cpus c).tlb v = some p → r p = false) ∧
+  ∀ dev v m, s.iommu.iotlb dev v = some m → r m.pa = false
+
+def Isolated (s : State base d) (r : Region) : Prop :=
+  NoLiveCPU s r ∧ NoDeviceRights s r ∧ NoOutstandingDMA s r ∧ NoStaleTranslations s r
+
+private theorem lookup_safe (s : State base d) (r : Region) (h : Isolated s r)
+    (dev : DeviceId) (v : DeviceVA) (m : Mapping)
+    (hit : IommuState.lookup s.iommu dev v = some m) : r m.pa = false := by
+  unfold IommuState.lookup at hit
+  cases hc : s.iommu.iotlb dev v with
+  | some x =>
+    simp [hc] at hit
+    exact h.2.2.2.2 dev v m (hit ▸ hc)
+  | none =>
+    simp [hc] at hit
+    cases hd : s.iommu.domains dev with
+    | none => simp [hd] at hit
+    | some n =>
+      simp [hd] at hit
+      exact h.2.1 n v m hit
+
+/-- Neither a refill nor a new autonomous request can reintroduce a reference
+to an isolated region. This statement does not require the allocator to be safe. -/
+theorem isolated_step {s t : State base d} {l : Label} {r : Region}
+    (safe : Isolated s r) (hs : Step base d s l t) : Isolated t r := by
+  obtain ⟨⟨refs, pt⟩, rights, pending, cpu, io⟩ := safe
+  cases hs with
+  | issue dev id v data tx next permit submit =>
+    obtain ⟨m, hit, dest, queued, tables, cached⟩ := IommuState.submit_spec submit
+    have good := lookup_safe s r ⟨⟨refs, pt⟩, rights, pending, cpu, io⟩ dev v m hit
+    refine ⟨⟨refs, pt⟩, ?_, ?_, cpu, ?_⟩
+    · intro k a x hx
+      exact rights k a x (by simpa only [tables] using hx)
+    · intro x hx
+      simp only [queued, List.mem_cons] at hx
+      rcases hx with rfl | hx
+      · exact dest.symm ▸ good
+      · exact pending x hx
+    · intro k a x hx
+      simp only [cached] at hx
+      split at hx
+      · exact (Option.some.inj hx) ▸ good
+      · exact io k a x hx
+  | complete tx next ht h =>
+    exact ⟨⟨refs, pt⟩, rights, fun x hx => pending x (List.mem_of_mem_erase hx), cpu, io⟩
+  | revoke n v =>
+    refine ⟨⟨refs, pt⟩, ?_, pending, cpu, io⟩
+    intro k a m h
+    simp only [IommuState.unmap] at h
+    split at h
+    · contradiction
+    · exact rights k a m h
+  | invalidate dev v =>
+    refine ⟨⟨refs, pt⟩, rights, pending, cpu, ?_⟩
+    intro k a m h
+    simp only [IommuState.invalidate] at h
+    split at h
+    · contradiction
+    · exact io k a m h
+  | dropRef c p =>
+    refine ⟨⟨?_, pt⟩, rights, pending, cpu, io⟩
+    intro k a h
+    simp only [update] at h
+    split at h
+    · exact refs c a (List.mem_of_mem_erase h)
+    · exact refs k a h
+  | unmap c v =>
+    refine ⟨⟨refs, ?_⟩, rights, pending, cpu, io⟩
+    intro k a p h
+    simp only [update] at h
+    split at h
+    · simp only [MMU.invlpg] at h
+      split at h
+      · contradiction
+      · exact pt c a p h
+    · exact pt k a p h
+  | walk c v miss =>
+    refine ⟨⟨refs, pt⟩, rights, pending, ?_, io⟩
+    intro k a p h
+    simp only [update, MMU.translate, miss, MMU.walk] at h
+    split at h
+    · simp only at h
+      split at h
+      · exact pt c v p h
+      · exact cpu c a p h
+    · exact cpu k a p h
+  | invlpg c v =>
+    refine ⟨⟨refs, pt⟩, rights, pending, ?_, io⟩
+    intro k a p h
+    simp only [update] at h
+    split at h
+    · simp only [MMU.invlpg] at h
+      split at h
+      · contradiction
+      · exact cpu c a p h
+    · exact cpu k a p h
+  | shootdown ack v =>
+    refine ⟨⟨refs, pt⟩, rights, pending, ?_, io⟩
+    intro k a p h
+    simp only [MMU.shootdown] at h
+    split at h
+    · simp only [MMU.invlpg] at h
+      split at h
+      · contradiction
+      · exact cpu k a p h
+    · exact cpu k a p h
+  | revokeAll region =>
+    refine ⟨⟨refs, ?_⟩, ?_, pending, cpu, io⟩
+    · intro c v p hp
+      simp [revokeRegion, Option.filter_eq_some_iff] at hp
+      exact pt c v p hp.1
+    · intro n v m hm
+      simp [revokeRegion, Option.filter_eq_some_iff] at hm
+      exact rights n v m hm.1
+  | flushCaches =>
+    exact ⟨⟨refs, pt⟩, rights, pending, by simp [NoStaleTranslations, flushAll]⟩
+  | _ => exact ⟨⟨refs, pt⟩, rights, pending, cpu, io⟩
+
+/-- RAM requests in this machine are single bytes. MMIO and port accesses
+belong to device register space. Completion labels carry only an identifier,
+so memory preservation must also account for pending transactions. -/
+def Avoids (r : Region) : Label → Prop
+  | .vis (.memRead _ _ p ..) | .vis (.memWrite _ _ p ..)
+  | .vis (.dmaRead _ _ p _) | .vis (.dmaWrite _ _ p _) => r p = false
+  | _ => True
+
+theorem isolated_access {s t : State base d} {l : Label} {r : Region}
+    (safe : Isolated s r) (hs : Step base d s l t) :
+    Avoids r l ∧ ∀ p, r p = true → t.memory p = s.memory p := by
+  have after := isolated_step safe hs
+  cases hs with
+  | io c dev a _ _ _ => cases a with
+    | mk space addr width value write => cases space <;> cases write <;> exact ⟨trivial, fun _ _ => rfl⟩
+  | issue dev id v data tx next _ submit =>
+    obtain ⟨_, _, _, queued, _⟩ := IommuState.submit_spec submit
+    have good := after.2.2.1 tx (by simp [queued])
+    unfold transferEvent
+    split <;> exact ⟨good, fun _ _ => rfl⟩
+  | complete tx _ ht _ =>
+    refine ⟨trivial, fun p hp => ?_⟩
+    have ne : p ≠ tx.pa := by
+      intro eq
+      rw [eq, safe.2.2.1 tx ht] at hp
+      contradiction
+    simp only [commit]
+    cases tx.payload <;> simp [ne]
+  | cpuRead c v p hit => exact ⟨safe.2.2.2.1 c v p hit, fun _ _ => rfl⟩
+  | cpuWrite c v p _ hit =>
+    have good := safe.2.2.2.1 c v p hit
+    refine ⟨good, fun a ha => ?_⟩
+    have ne : a ≠ p := by intro eq; rw [eq, good] at ha; contradiction
+    simp [ne]
+  | _ => exact ⟨trivial, fun _ _ => rfl⟩
+
+def drained (s : State base d) (r : Region) : Prop :=
+  (∀ c, (s.memorySys.refs c).any r = false) ∧
+  s.iommu.outstanding.any (fun t => r t.pa) = false
+
+theorem teardown_isolated (s : State base d) (r : Region) (h : drained s r) :
+    Isolated (flushAll (revokeRegion s r)) r := by
+  obtain ⟨hc, hd⟩ := h
+  simp [List.any_eq_false] at hc hd
+  refine ⟨⟨hc, ?_⟩, ?_, hd, ?_, ?_⟩
+  · intro c v p hp
+    simp [flushAll, revokeRegion, Option.filter_eq_some_iff] at hp
+    exact hp.2
+  · intro n v m hm
+    simp [flushAll, revokeRegion, Option.filter_eq_some_iff] at hm
+    exact hm.2
+  · simp [flushAll]
+  · simp [flushAll]
+
+/-- The teardown establishes a reachable free state for any drained input,
+including one with stale translations before the shootdown. -/
+theorem teardown_reaches_free (s : State base d) (r : Region) (h : drained s r) :
+    ∃ t, Steps (machine base d) s [.tau, .tau, .tau] t ∧ Free t r ∧ Isolated t r := by
+  have release := Step.free (flushAll (revokeRegion s r)) r
+  refine ⟨_, .step (.revokeAll s r) (.step (.flushCaches _) (.single release)),
+    ?_, isolated_step (teardown_isolated s r h) release⟩
+  intro p hp
+  simp [hp]
+
+/-- Program steps may change local execution state independently of the
+hardware as long as they preserve isolation once established. -/
+theorem reclamation_of_preservation (M : MachineSemantics (platform base d))
+    (init : State base d) (r : Region) (allocated : ¬ Free init r)
+    (preserve : ∀ s l t, Isolated s r → M.step s l t → Isolated t r)
+    (order : ∀ s l t, M.step s l t → ¬ Free s r → Free t r →
+      ∃ before : State base d, drained before r ∧ s = flushAll (revokeRegion before r)) :
+    ∀ t, Reachable M init t → Free t r → Isolated t r := by
+  apply Reachable.invariant_induction (Inv := fun u => Free u r → Isolated u r)
+  · exact fun h => False.elim (allocated h)
+  intro s l t ih hs freed
+  apply preserve s l t _ hs
+  by_cases already : Free s r
+  · exact ih already
+  obtain ⟨before, drain, rfl⟩ := order s l t hs already freed
+  exact teardown_isolated before r drain
+
+/-- The enclosing program must refine hardware steps and show that the
+first release follows a drain, revocation and acknowledged flush. The raw
+hardware relation alone permits an unsafe release. -/
+theorem reclamation_invariant (M : MachineSemantics (platform base d))
+    (init : State base d) (r : Region) (allocated : ¬ Free init r)
+    (hardware : ∀ s l t, M.step s l t → (machine base d).step s l t)
+    (order : ∀ s l t, M.step s l t → ¬ Free s r → Free t r →
+      ∃ before : State base d, drained before r ∧ s = flushAll (revokeRegion before r)) :
+    ∀ t, Reachable M init t → Free t r →
+      NoLiveCPU t r ∧ NoDeviceRights t r ∧ NoOutstandingDMA t r ∧ NoStaleTranslations t r := by
+  exact reclamation_of_preservation M init r allocated
+    (fun s l t safe hs => isolated_step safe (hardware s l t hs)) order
+
+end Solver.Machine.DMA

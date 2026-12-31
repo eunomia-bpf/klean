@@ -6,14 +6,14 @@ import Solver.Flow
 /-!
 # Relational semantics for LLVM SSA functions (old vs new)
 
-Domain-agnostic relational layer over `Klean.Llvm.runEntry`, usable for
+Domain-agnostic relational layer over `Klean.Llvm.runEntryValue`, usable for
 livepatch verification and for C bugfix / refactor equivalence checks:
 
 * `ObsEq` / `obsEqB` compare two evaluations observationally: either both
-  trap (`none`) or both return the same word.
+  fail (`none`) or both return the same scalar.
 * `Refines old new` says every defined result of `old` is produced by `new`
   on the same input, fuel and initial state; `new` may be defined where
-  `old` traps (e.g. dropping `nsw` flags widens definedness).
+  `old` fails. Returned poison is distinct from failure.
 * `Equiv old new` is observational equivalence on all inputs.
 * `checkVectors` evaluates both functions on a finite list of input vectors;
   every vector it accepts is proved observationally equal.
@@ -23,72 +23,43 @@ livepatch verification and for C bugfix / refactor equivalence checks:
 namespace Klean.Llvm
 
 /-- Observational equality of two evaluator results. -/
-def ObsEq : Option Word → Option Word → Prop
+def ObsEq : Option Scalar → Option Scalar → Prop
   | none, none => True
   | some a, some b => a = b
   | _, _ => False
 
 /-- Boolean observational equality. -/
-def obsEqB (o1 o2 : Option Word) : Bool :=
+def obsEqB (o1 o2 : Option Scalar) : Bool :=
   match o1, o2 with
   | none, none => true
-  | some a, some b => a == b
+  | some a, some b => decide (a = b)
   | _, _ => false
 
-theorem obsEqB_iff (o1 o2 : Option Word) : obsEqB o1 o2 = true ↔ ObsEq o1 o2 := by
+theorem obsEqB_iff (o1 o2 : Option Scalar) : obsEqB o1 o2 = true ↔ ObsEq o1 o2 := by
   cases o1 with
   | none => cases o2 <;> simp [obsEqB, ObsEq]
-  | some a => cases o2 <;> simp [obsEqB, ObsEq, beq_iff_eq]
+  | some a => cases o2 <;> simp [obsEqB, ObsEq]
 
 /-- More fuel never changes an already-successful result. -/
-theorem runFn_mono (f : Fn) : ∀ (k k' : Nat) (r : Rt) (l : String) (v : Word),
+theorem runFn_mono (f : Fn) : ∀ (k k' : Nat) (r : Rt) (l : String) (v : Scalar),
     k ≤ k' → runFn f k r l = some v → runFn f k' r l = some v := by
   intro k
   induction k with
-  | zero =>
-      intro k' r l v _ h
-      rw [runFn.eq_1] at h; simp at h
+  | zero => simp [runFn]
   | succ k ih =>
-      intro k' r l v hle h
-      match k' with
-      | 0 => omega
-      | k2 + 1 =>
-          have hle' : k ≤ k2 := by omega
-          rw [runFn.eq_2] at h
-          rw [runFn.eq_2]
-          cases hfind : f.blocks.find? (fun b => b.label == l) with
-          | none =>
-              simp only [hfind] at h ⊢
-              exact h
-          | some blk =>
-              simp only [hfind] at h ⊢
-              cases hblk : runBlock r blk with
-              | none =>
-                  simp only [hblk] at h ⊢
-                  exact h
-              | some p =>
-                  obtain ⟨r', term⟩ := p
-                  simp only [hblk] at h ⊢
-                  cases term with
-                  | ret v' =>
-                      simp only [Option.map] at h ⊢
-                      exact h
-                  | br t =>
-                      simp only at h ⊢
-                      exact ih k2 _ _ v hle' h
-                  | cbr c t e =>
-                      simp only at h ⊢
-                      exact ih k2 _ _ v hle' h
-                  | switch v' d cs =>
-                      simp only at h ⊢
-                      exact ih k2 _ _ v hle' h
-                  | unreachable => simp at h
-                  | callbr c t e =>
-                      simp only at h ⊢
-                      exact ih k2 _ _ v hle' h
+    intro k' r l v hle h
+    cases k' with
+    | zero => omega
+    | succ k' =>
+      simp only [runFn, Option.bind_eq_bind, Option.bind] at h ⊢
+      split at h <;> simp_all only
+      split at h <;> simp_all only
+      split at h <;> simp_all only
+      split at h <;> try assumption
+      exact ih k' _ _ v (by omega) h
 
-theorem runEntry_mono (f : Fn) (k k' : Nat) (args : List Word) (r : Rt) (v : Word)
-    (hle : k ≤ k') (h : runEntry f k args r = some v) : runEntry f k' args r = some v :=
+theorem runEntry_mono (f : Fn) (k k' : Nat) (args : List Word) (r : Rt) (v : Scalar)
+    (hle : k ≤ k') (h : runEntryValue f k args r = some v) : runEntryValue f k' args r = some v :=
   runFn_mono f k k' _ "entry" v hle h
 
 /-- Flag implication: every flag set in `b` is also set in `a`.  Weakening
@@ -139,27 +110,20 @@ def memFn : Fn :=
     ] }
 
 /-- Non-vacuity: a plain constant add evaluates to the wrapped sum. -/
-theorem runEntry_add_const : runEntry (addFn noFlags) 2 [] = some 16 := by
-  simp [addFn, runEntry, runFn, runBlock, applyInstr, evalVal, evalBinop, Rt.set, Rt.get,
-    maskU, mask]
+theorem runEntry_add_const : runEntryValue (addFn noFlags) 2 [] = some (.word 16) := rfl
 
-/-- Non-vacuity: a trapping udiv by zero returns `none` through `runEntry`. -/
-theorem runEntry_udiv_zero : runEntry udivFn 2 [] = none := by
-  simp [udivFn, runEntry, runFn, runBlock, applyInstr, evalVal, evalBinop, maskU, mask]
+/-- Non-vacuity: a trapping udiv by zero returns `none` through `runEntryValue`. -/
+theorem runEntry_udiv_zero : runEntryValue udivFn 2 [] = none := rfl
 
 /-- Non-vacuity: an alloca followed by a store and a load of the same type
 returns the stored word (initialised memory). -/
-theorem runEntry_alloca_store_load : runEntry memFn 4 [] = some 42 := by
-  simp [memFn, runEntry, runFn, runBlock, applyInstr, evalVal, evalBinop, Rt.set, Rt.get,
-    maskU, mask, Mem.loadLE, Mem.storeLE, Mem.alloc, typeSize, layout, layoutAux, tyDepth,
-    alignTo]
-  decide
+theorem runEntry_alloca_store_load : runEntryValue memFn 4 [] = some (.word 42) := rfl
 
 /-- Pointwise refinement: every defined result of `old` is produced by `new`
 on the same input, fuel and initial runtime state. -/
 def Refines (old new : Fn) : Prop :=
-  ∀ (fuel : Nat) (args : List Word) (r : Rt) (v : Word),
-    runEntry old fuel args r = some v → runEntry new fuel args r = some v
+  ∀ (fuel : Nat) (args : List Word) (r : Rt) (v : Scalar),
+    runEntryValue old fuel args r = some v → runEntryValue new fuel args r = some v
 
 theorem refines_refl (f : Fn) : Refines f f :=
   fun _ _ _ _ h => h
@@ -173,11 +137,21 @@ theorem refines_of_eq {a b : Fn} (h : a = b) : Refines a b :=
 /-- Observational equivalence on all inputs. -/
 def Equiv (a b : Fn) : Prop :=
   ∀ (fuel : Nat) (args : List Word) (r : Rt),
-    ObsEq (runEntry a fuel args r) (runEntry b fuel args r)
+    ObsEq (runEntryValue a fuel args r) (runEntryValue b fuel args r)
+
+/-- Scalar equivalence also suffices for clients observing concrete words. -/
+theorem Equiv.concrete {a b : Fn} (h : Equiv a b) (fuel : Nat) (args : List Word) (r : Rt) :
+    runEntry a fuel args r = runEntry b fuel args r := by
+  have same := h fuel args r
+  have eq : runEntryValue a fuel args r = runEntryValue b fuel args r := by
+    cases ha : runEntryValue a fuel args r <;> cases hb : runEntryValue b fuel args r <;>
+      simp [ObsEq, ha, hb] at same ⊢
+    exact same
+  simp [runEntry, eq]
 
 theorem equiv_refl (f : Fn) : Equiv f f := by
   intro fuel args r
-  cases runEntry f fuel args r <;> simp [ObsEq]
+  cases runEntryValue f fuel args r <;> simp [ObsEq]
 
 /-- Structural equality supplies equivalence for every input, runtime and fuel. -/
 theorem equiv_of_eq {a b : Fn} (h : a = b) : Equiv a b :=
@@ -186,7 +160,7 @@ theorem equiv_of_eq {a b : Fn} (h : a = b) : Equiv a b :=
 theorem equiv_symm {a b : Fn} (h : Equiv a b) : Equiv b a := by
   intro fuel args r
   have h' := h fuel args r
-  cases ha : runEntry a fuel args r <;> cases hb : runEntry b fuel args r <;>
+  cases ha : runEntryValue a fuel args r <;> cases hb : runEntryValue b fuel args r <;>
     simp [ObsEq, ha, hb] at h' ⊢
   exact h'.symm
 
@@ -194,8 +168,8 @@ theorem equiv_trans {a b c : Fn} (hab : Equiv a b) (hbc : Equiv b c) : Equiv a c
   intro fuel args r
   have h1 := hab fuel args r
   have h2 := hbc fuel args r
-  cases ha : runEntry a fuel args r <;> cases hb : runEntry b fuel args r <;>
-    cases hc : runEntry c fuel args r <;> simp [ObsEq, ha, hb, hc] at h1 h2 ⊢
+  cases ha : runEntryValue a fuel args r <;> cases hb : runEntryValue b fuel args r <;>
+    cases hc : runEntryValue c fuel args r <;> simp [ObsEq, ha, hb, hc] at h1 h2 ⊢
   exact h1.trans h2
 
 /-- A concrete differential input vector: arguments, fuel bound and initial state. -/
@@ -208,11 +182,11 @@ structure TestVec where
 /-- Evaluate both functions on a list of vectors; `true` when every vector
 agrees observationally. -/
 def checkVectors (a b : Fn) (vs : List TestVec) : Bool :=
-  vs.all (fun t => obsEqB (runEntry a t.fuel t.args t.rt) (runEntry b t.fuel t.args t.rt))
+  vs.all (fun t => obsEqB (runEntryValue a t.fuel t.args t.rt) (runEntryValue b t.fuel t.args t.rt))
 
 theorem checkVectors_sound (a b : Fn) (vs : List TestVec)
     (h : checkVectors a b vs = true) :
-    ∀ t ∈ vs, ObsEq (runEntry a t.fuel t.args t.rt) (runEntry b t.fuel t.args t.rt) := by
+    ∀ t ∈ vs, ObsEq (runEntryValue a t.fuel t.args t.rt) (runEntryValue b t.fuel t.args t.rt) := by
   intro t ht
   exact (obsEqB_iff _ _).1 (List.all_eq_true.mp h t ht)
 
@@ -225,50 +199,40 @@ theorem evalBinop_add_7_9 (fl : Flags) : evalBinop .add fl 32 7 9 = some 16 := b
 
 /-- Dropping `nsw` from an add of 7 and 9 refines it: every defined result
 of the stricter function is still produced by the weaker one. -/
-theorem runEntry_addFn_nsw : runEntry (addFn { nsw := true }) 2 [] = some 16 := by
-  simp [addFn, runEntry, runFn, runBlock, applyInstr, evalVal, evalBinop,
-    Rt.set, Rt.get, maskU, mask]
-  decide
+theorem runEntry_addFn_nsw : runEntryValue (addFn { nsw := true }) 2 [] = some (.word 16) := rfl
 
-theorem runEntry_addFn_nsw1 : runEntry (addFn { nsw := true }) 1 [] = some 16 := by
-  simp [addFn, runEntry, runFn, runBlock, applyInstr, evalVal, evalBinop,
-    Rt.set, Rt.get, maskU, mask]
-  decide
+theorem runEntry_addFn_nsw1 : runEntryValue (addFn { nsw := true }) 1 [] = some (.word 16) := rfl
 
-theorem runEntry_addFn_noFlags1 : runEntry (addFn noFlags) 1 [] = some 16 := by
-  simp [addFn, runEntry, runFn, runBlock, applyInstr, evalVal, evalBinop,
-    Rt.set, Rt.get, maskU, mask]
+theorem runEntry_addFn_noFlags1 : runEntryValue (addFn noFlags) 1 [] = some (.word 16) := rfl
 
 /-- Dropping `nsw` from an add of 7 and 9 refines it: every defined result
 of the stricter function is still produced by the weaker one. -/
 theorem refines_addFn_drop_nsw : Refines (addFn { nsw := true }) (addFn noFlags) := by
   intro fuel args r v h
   match fuel with
-  | 0 => rw [runEntry, runFn.eq_1] at h; simp at h
+  | 0 => rw [runEntryValue, runFn.eq_1] at h; simp at h
   | f + 1 =>
-      have h2 := runEntry_mono (addFn { nsw := true }) 1 (f + 1) args r 16 (Nat.succ_le_succ (Nat.zero_le f)) runEntry_addFn_nsw1
+      have h2 := runEntry_mono (addFn { nsw := true }) 1 (f + 1) args r (.word 16) (Nat.succ_le_succ (Nat.zero_le f)) runEntry_addFn_nsw1
       rw [h2] at h
-      exact Option.some.inj h ▸ runEntry_mono (addFn noFlags) 1 (f + 1) args r 16 (Nat.succ_le_succ (Nat.zero_le f)) runEntry_addFn_noFlags1
+      exact Option.some.inj h ▸ runEntry_mono (addFn noFlags) 1 (f + 1) args r (.word 16) (Nat.succ_le_succ (Nat.zero_le f)) runEntry_addFn_noFlags1
 
 theorem checkVectors_self_add :
-    checkVectors (addFn noFlags) (addFn noFlags) [{ args := [], fuel := 2 }] = true := by
-  simp [checkVectors, obsEqB, addFn, runEntry, runFn, runBlock, applyInstr, evalVal,
-    evalBinop, Rt.set, Rt.get, maskU, mask]
+    checkVectors (addFn noFlags) (addFn noFlags) [{ args := [], fuel := 2 }] = true := rfl
 
 /-- `checkVectors` on a single vector implies the two results are equal or
 both trap. -/
 theorem checkVectors_agree (a b : Fn) (v : TestVec)
     (h : checkVectors a b [v] = true) :
-    (∃ w, runEntry a v.fuel v.args v.rt = some w ∧ runEntry b v.fuel v.args v.rt = some w) ∨
-      (runEntry a v.fuel v.args v.rt = none ∧ runEntry b v.fuel v.args v.rt = none) := by
+    (∃ w, runEntryValue a v.fuel v.args v.rt = some w ∧ runEntryValue b v.fuel v.args v.rt = some w) ∨
+      (runEntryValue a v.fuel v.args v.rt = none ∧ runEntryValue b v.fuel v.args v.rt = none) := by
   have hobs := checkVectors_sound a b [v] h v (List.mem_singleton_self v)
-  cases ha : runEntry a v.fuel v.args v.rt with
+  cases ha : runEntryValue a v.fuel v.args v.rt with
   | none =>
-      cases hb : runEntry b v.fuel v.args v.rt with
+      cases hb : runEntryValue b v.fuel v.args v.rt with
       | none => exact Or.inr ⟨rfl, rfl⟩
       | some w => simp [ObsEq, ha, hb] at hobs
   | some w =>
-      cases hb : runEntry b v.fuel v.args v.rt with
+      cases hb : runEntryValue b v.fuel v.args v.rt with
       | none => simp [ObsEq, ha, hb] at hobs
       | some w' =>
           rw [ha, hb] at hobs
@@ -278,11 +242,11 @@ theorem checkVectors_agree (a b : Fn) (v : TestVec)
 /-- A finite input box: every listed argument vector is checked at one fuel
 and one initial state. -/
 def agreesOnBox (a b : Fn) (fuel : Nat) (rt : Rt) (inputs : List (List Word)) : Bool :=
-  inputs.all (fun args => obsEqB (runEntry a fuel args rt) (runEntry b fuel args rt))
+  inputs.all (fun args => obsEqB (runEntryValue a fuel args rt) (runEntryValue b fuel args rt))
 
 theorem agreesOnBox_sound (a b : Fn) (fuel : Nat) (rt : Rt)
     (inputs : List (List Word)) (h : agreesOnBox a b fuel rt inputs = true) :
-    ∀ args ∈ inputs, ObsEq (runEntry a fuel args rt) (runEntry b fuel args rt) := by
+    ∀ args ∈ inputs, ObsEq (runEntryValue a fuel args rt) (runEntryValue b fuel args rt) := by
   intro args hmem
   exact (obsEqB_iff _ _).1 (List.all_eq_true.mp h args hmem)
 
@@ -293,7 +257,7 @@ def agreesOnGrid (a b : Fn) (cases : List (Nat × Rt × List (List Word))) : Boo
 theorem agreesOnGrid_sound (a b : Fn) (cases : List (Nat × Rt × List (List Word)))
     (h : agreesOnGrid a b cases = true) :
     ∀ fuel rt inputs, (fuel, rt, inputs) ∈ cases →
-      ∀ args ∈ inputs, ObsEq (runEntry a fuel args rt) (runEntry b fuel args rt) := by
+      ∀ args ∈ inputs, ObsEq (runEntryValue a fuel args rt) (runEntryValue b fuel args rt) := by
   intro fuel rt inputs hmem args ha
   have hc := List.all_eq_true.mp h (fuel, rt, inputs) hmem
   exact agreesOnBox_sound a b fuel rt inputs hc args ha
@@ -301,7 +265,7 @@ theorem agreesOnGrid_sound (a b : Fn) (cases : List (Nat × Rt × List (List Wor
 /-- `old` traps wherever `new` traps: non-regression for UB cases. -/
 def UBImpl (old new : Fn) : Prop :=
   ∀ (fuel : Nat) (args : List Word) (r : Rt),
-    runEntry old fuel args r = none → runEntry new fuel args r = none
+    runEntryValue old fuel args r = none → runEntryValue new fuel args r = none
 
 theorem ubImpl_refl (f : Fn) : UBImpl f f := fun _ _ _ h => h
 
@@ -313,7 +277,7 @@ observational equivalence. -/
 theorem equiv_of_refines_ubImpl {a b : Fn} (h1 : Refines a b) (h2 : UBImpl a b) :
     Equiv a b := by
   intro fuel args r
-  cases ha : runEntry a fuel args r with
+  cases ha : runEntryValue a fuel args r with
   | some v =>
       have hb := h1 fuel args r v ha
       rw [hb]; simp [ObsEq]
@@ -364,11 +328,14 @@ def mixedSimulation (ctx : CallContext P) {pairs : List (Fn × Fn)} (h : Matched
     · exact Or.inl hb
     refine Or.inr ⟨c, pair, v, hp, hi, ?_⟩
     have eq := h pair hp v.fuel v.args v.rt
-    have same : runEntry pair.1 v.fuel v.args v.rt = runEntry pair.2 v.fuel v.args v.rt := by
-      cases ha : runEntry pair.1 v.fuel v.args v.rt <;>
-        cases hb : runEntry pair.2 v.fuel v.args v.rt <;>
+    have sameVal :
+        runEntryValue pair.1 v.fuel v.args v.rt = runEntryValue pair.2 v.fuel v.args v.rt := by
+      cases ha : runEntryValue pair.1 v.fuel v.args v.rt <;>
+        cases hb : runEntryValue pair.2 v.fuel v.args v.rt <;>
         simp [ObsEq, ha, hb] at eq ⊢
       exact eq
+    have same : runEntry pair.1 v.fuel v.args v.rt = runEntry pair.2 v.fuel v.args v.rt := by
+      simp [runEntry, sameVal]
     cases hv : ctx.patched s c <;> simpa [hv, same] using hr
 
 /-- Every finite mixed-version trace has an old-only execution with the

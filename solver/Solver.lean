@@ -9,6 +9,8 @@ import Solver.FlowCheck
 import Solver.Llvm.Syntax
 import Solver.Llvm.Memory
 import Solver.Llvm.Semantics
+import Solver.Llvm.Effect
+import Solver.Machine.DMA
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
 import Solver.Llvm.Equiv

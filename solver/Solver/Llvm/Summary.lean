@@ -49,14 +49,14 @@ theorem evalBinop_ne_none_of_binopSafe (op : BinOp) (fl : Flags) (m : Nat)
   obtain ⟨v, hv⟩ := h
   rw [hv]; exact Option.some_ne_none v
 
-/-- Trap witnesses: each concrete UB shape of `evalBinop` evaluates to `none`. -/
+/-- Immediate UB and deferred poison witnesses. -/
 theorem trap_udiv_zero : evalBinop .udiv {} 32 5 0 = none := rfl
 theorem trap_sdiv_zero : evalBinop .sdiv {} 32 5 0 = none := rfl
 theorem trap_srem_zero : evalBinop .srem {} 32 5 0 = none := rfl
 theorem trap_sdiv_intmin : evalBinop .sdiv {} 32 (2 ^ 31) (2 ^ 32 - 1) = none := rfl
-theorem trap_shl_range : evalBinop .shl {} 32 1 32 = none := rfl
-theorem trap_add_nsw : evalBinop .add { nsw := true } 32 (2 ^ 31 - 1) 1 = none := rfl
-theorem trap_sub_nuw : evalBinop .sub { nuw := true } 32 0 1 = none := rfl
+theorem poison_shl_range : evalBinary .shl {} 32 (.word 1) (.word 32) = some .poison := rfl
+theorem poison_add_nsw : evalBinary .add { nsw := true } 32 (.word (2 ^ 31 - 1)) (.word 1) = some .poison := rfl
+theorem poison_sub_nuw : evalBinary .sub { nuw := true } 32 (.word 0) (.word 1) = some .poison := rfl
 theorem wrap_add_wide : evalBinop .add {} 32 (2 ^ 31 - 1) 1 = some (2 ^ 31) := rfl
 
 /-- Memory initialisation: a fresh allocation reads back `none` until written,
@@ -94,7 +94,7 @@ def cval (e : CEnv) (m : Nat) : Val → Option Word
   | .int _ v => some (mask m v)
   | .null => some 0
   | .undef => some 0
-  | .poison => some 0
+  | .poison => none
   | .unit => some 0
 
 /-- Constant propagation over one block: an instruction with constant
@@ -136,7 +136,7 @@ def fnSafe (f : Fn) : Bool :=
 /-- A runtime state agrees with a constant environment at width `m` when
 every register listed in the environment holds the masked constant. -/
 def AgreeAt (e : CEnv) (r : Rt) (m : Nat) : Prop :=
-  ∀ n w, e.lookup n = some w → r.get n = some (maskU m w)
+  ∀ n w, e.lookup n = some w → r.get n = some (.word (maskU m w))
 
 /-- Under agreement, a constant-propagated operand evaluates to its
 propagated constant. -/
@@ -152,14 +152,14 @@ theorem evalVal_of_cval (e : CEnv) (r : Rt) (m : Nat) (h : AgreeAt e r m) :
           rw [hl] at hmap
           simp only [Option.map_some, Option.some.injEq] at hmap
           rw [← hmap]
-          exact h n w hl
+          simp [evalVal, evalScalar, h n w hl, Scalar.concrete]
   | arg _ => simp [cval] at hc
   | glob _ => simp [cval] at hc
-  | int _ _ => simp [cval, evalVal] at hc ⊢; exact hc
-  | null => simp [cval, evalVal] at hc ⊢; exact hc
-  | undef => simp [cval, evalVal] at hc ⊢; exact hc
-  | poison => simp [cval, evalVal] at hc ⊢; exact hc
-  | unit => simp [cval, evalVal] at hc ⊢; exact hc
+  | int _ _ => simp [cval, evalVal, evalScalar, Scalar.concrete] at hc ⊢; exact hc
+  | null => simp [cval, evalVal, evalScalar, Scalar.concrete] at hc ⊢; exact hc
+  | undef => simp [cval, evalVal, evalScalar, Scalar.concrete] at hc ⊢; exact hc
+  | poison => simp [cval] at hc
+  | unit => simp [cval, evalVal, evalScalar, Scalar.concrete] at hc ⊢; exact hc
 
 /-- A binop accepted by `instrSafe` never traps on operands that evaluate
 to words, provided the runtime state agrees with the propagated constants. -/
@@ -217,8 +217,14 @@ theorem applyInstr_binop_safe (e : CEnv) (r : Rt) (name : Option String)
   cases hv : evalBinop op fl (if w == 0 then 32 else w) x y with
   | none => exact absurd hv hne
   | some v =>
-      simp only [applyInstr, hx, hy, hv]
-      cases name <;> simp
+      have concrete (v : Val) (n x : Nat) (h : evalVal r n v = some x) :
+          evalScalar r n v = some (.word x) := by
+        unfold evalVal at h
+        cases hs : evalScalar r n v with
+        | none => simp [hs] at h
+        | some a => cases a <;> simp [hs, Scalar.concrete] at h <;> simp [h]
+      simp only [applyInstr, concrete _ _ _ hx, concrete _ _ _ hy, Option.bind_eq_bind, Option.bind, evalBinary, hv]
+      rfl
 
 /-- Call targets of a function, in program order. -/
 def calleeNames (f : Fn) : List String :=

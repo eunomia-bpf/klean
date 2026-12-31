@@ -15,7 +15,7 @@ def replay(code):
     return subprocess.run(
         ["lean", "-j1", "-M3328", "--stdin"], cwd=ROOT,
         env=dict(os.environ, LEAN_PATH=str(cache.LIB)), text=True,
-        input="import Klean.AxiomGate\n" + cache.HEADER + code,
+        input="import Klean.AxiomGate\n" + cache.SCAN_HEADER + code,
         capture_output=True)
 
 
@@ -26,7 +26,7 @@ class FlowScanTest(unittest.TestCase):
                    actions=[(0, "rel:x"), (1, "acq:x"), (3, "rel:x"), (4, "ret"),
                             (5, "rel:x"), (5, "acq:y"), (5, "rel:y"), (6, "ret")])
         states = [None, [], ["x"], ["x"], [], ["x"], []]
-        code = summary.render(0, [cfg, states, [], []]) + """
+        code = summary.render_scan(0, [cfg, states, [], []]) + """
 example : inv_0 = #[none, some [], some ["x"], some ["x"], some [], some ["x"], some []] :=
   by decide +kernel
 example : checkInvE cfg_f0 inv_0 [] [] = true := cert_0
@@ -38,7 +38,12 @@ example : checkInvE cfg_f0 inv_0 [] [] = true := cert_0
         result = replay(code)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         with self.assertRaisesRegex(ValueError, "one invariant state"):
-            summary.render(1, [cfg, states[:-1], [], []])
+            summary.render_scan(1, [cfg, states[:-1], [], []])
+
+    def test_extended_actions_keep_their_renderer(self):
+        cfg = dict(n=1, entry=0, edges=[], actions=[(0, "extension:x"), (0, "ret")])
+        proof = [cfg, [[]], [], []]
+        self.assertEqual(summary.render_scan(0, proof), summary.render(0, proof))
 
     def test_invalid_certificates(self):
         result = replay("""
@@ -64,7 +69,7 @@ def graph : Cfg := ⟨2, 0, [(0, 1)], [(1, "ret")]⟩
 
     def test_bad_exit_fails_in_kernel(self):
         cfg = dict(n=1, entry=0, edges=[], actions=[(0, "ret")])
-        result = replay(summary.render(0, [cfg, [[]], [], ["x"]]))
+        result = replay(summary.render_scan(0, [cfg, [[]], [], ["x"]]))
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("decide", result.stdout + result.stderr)
 

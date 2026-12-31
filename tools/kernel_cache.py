@@ -152,18 +152,25 @@ def shards(items, size):
 
 
 LIB = ROOT / ".lake/build/lib/lean"
-HEADER = "import EnvSpec.FlowScan\nopen Klean.Flow\nset_option maxRecDepth 100000\n"
+HEADER = "import Klean.Flow\nopen Klean.Flow\nset_option maxRecDepth 100000\n"
 
 
-def checker_id():
+def flow_id():
     version = subprocess.check_output(["lean", "--version"], cwd=ROOT, text=True)
-    checker = fingerprint([summary.__file__, ROOT / "Klean/Flow.lean", LIB / "Klean/Flow.olean",
-                           ROOT / "EnvSpec/FlowScan.lean", LIB / "EnvSpec/FlowScan.olean"])
+    checker = fingerprint([summary.__file__, ROOT / "Klean/Flow.lean", LIB / "Klean/Flow.olean"])
     return digest([version, HEADER, checker])
 
 
+SCAN_HEADER = "import EnvSpec.FlowScan\n" + HEADER
+
+
+def checker_id():
+    scan = fingerprint([ROOT / "EnvSpec/FlowScan.lean", LIB / "EnvSpec/FlowScan.olean"])
+    return digest([flow_id(), SCAN_HEADER, scan])
+
+
 def verify(chunk, memory):
-    code = HEADER + "".join(summary.render(i, item[3]) for i, item in enumerate(chunk))
+    code = SCAN_HEADER + "".join(summary.render_scan(i, item[3]) for i, item in enumerate(chunk))
     # Each subprocess loads the Lean environment. Bound both its heap and
     # concurrency, feed stdin directly and leave no generated modules behind.
     subprocess.run(["lean", "-j1", f"-M{memory}", "--stdin"], input=code, text=True,

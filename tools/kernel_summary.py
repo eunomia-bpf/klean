@@ -131,14 +131,29 @@ def state_function(inv):
     return "fun b => " + tree(0, len(starts))
 
 
-def render(index, proof):
+def render_scan(index, proof):
     """Keep the original CFG and prove checkInvE by sequential replay."""
     cfg, inv, entry, post = proof
     if len(inv) != cfg["n"]:
         raise ValueError("expected one invariant state per block")
+    # Extensions may have stronger obligations than checkInvE. Leave them
+    # to the general renderer, even when the base checker treats them as neutral.
+    if any(a not in ("ret", "sleep") and not a.startswith(("acq:", "rel:"))
+           for _, a in cfg["actions"]):
+        return render(index, proof)
     return (flow.lean_cfg(f"f{index}", cfg) + "\n"
             f"def state_{index} : EnvSpec.FlowScan.State := {state_function(inv)}\n"
             f"def inv_{index} : Inv := EnvSpec.FlowScan.table cfg_f{index}.n state_{index}\n"
             f"theorem cert_{index} : checkInvE cfg_f{index} inv_{index} "
             f"{json.dumps(entry)} {json.dumps(post)} = true := by\n"
             "  apply EnvSpec.FlowScan.sound\n  decide +kernel\n")
+
+
+def render(index, proof):
+    """Only the compact CFG and held states enter the generated Lean source."""
+    cfg, inv, entry, post = proof
+    states = ", ".join("none" if h is None else "some " + json.dumps(h) for h in inv)
+    return (flow.lean_cfg(f"f{index}", cfg) + "\n"
+            f"def inv_{index} : Inv := #[{states}]\n"
+            f"theorem cert_{index} : checkInvE cfg_f{index} inv_{index} "
+            f"{json.dumps(entry)} {json.dumps(post)} = true := by decide +kernel\n")

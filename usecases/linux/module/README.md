@@ -11,7 +11,8 @@ required.
 Run from the repository root with Lean 4.35, Python 3.11 or newer, GNU Make
 and the LLVM installation used for the kernel on `PATH`. Set `BUILD` to the
 existing x86-64 Kbuild output directory with its `source` link, compilation
-database and `System.map`. The second argument is a fresh output directory.
+database and `System.map`. The module IR needs debug types for the procfs
+layout check (`CONFIG_DEBUG_INFO=y` here). Use a fresh output directory.
 Run the Python command directly so Lake's bundled Clang does not override
 the kernel compiler.
 
@@ -22,12 +23,17 @@ python3 usecases/linux/module/replay.py "$BUILD" "$out"
 (cd "$out" && sha256sum -c verified.sha256)
 ```
 
-To check the standalone statements without a kernel tree, run both files
-after the build. They are outside the default Lake library targets.
+To check the standalone statements without a kernel tree, compile
+`Snapshot` for the import in `Buffer`. These files are outside the default
+Lake library targets.
 
 ```sh
-lake env lean usecases/linux/module/Snapshot.lean
-lake env lean usecases/linux/module/Rundown.lean
+out="$(mktemp -d)"
+export LEAN_PATH="$out:$(lake env printenv LEAN_PATH)"
+cd usecases/linux/module
+lean -o "$out/Snapshot.olean" Snapshot.lean
+lean Buffer.lean
+lean Rundown.lean
 ```
 
 The tested kernel was Linux 7.4.0+ at
@@ -65,6 +71,20 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
   against the writes. A separate 29-block, 51-edge Flow certificate proves
   pin balance on all finite exit walks and absence of a pin on every walk
   reaching either user copy, including retries.
+- **Buffer lifetime and return value.** Replay checks the module's
+  `proc_ops` and `proc_ioctl_arg` offsets against its LLVM debug types.
+  In the dispatcher it follows the descriptor loads through the size
+  phis, unsigned maximum and zero extension to the allocator. It checks
+  the buffer phi, indirect call target, argument selection, signed guards,
+  user pointer, copy length, cleanup pointer and both return phis.
+  `Buffer.lean` uses the ten extracted branch polarities and the singleton
+  table to rule out a second descriptor and an inbound copy. The command's
+  14-bit size fits the signed guard. Every outbound copy follows a command
+  match, successful allocation and nonnegative callback result. Every
+  returning path frees a successful allocation exactly once, including
+  failure of the second pin. A nonzero copy residue returns `-EFAULT`.
+  Concrete walks cover both copy outcomes and show how reversing the
+  residue test would hide a short copy.
 - **Procfs removal.** For a removable entry, replay follows both inlined
   pin loops, including each failed compare-exchange's old value, through
   the signed retry guard. It checks the matching `pde_unpin` decrement
@@ -90,18 +110,21 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
 ## Trust boundary
 
 `Replay.lean` records the projected evidence and names each module build
-theorem with the SHA-256 of its artifact. AxiomGate checks 27 standalone
-statements and six fresh projection theorems. Only after replay and a final
-digest comparison does the script write `verified.sha256`. Keep the digest with a trusted
-build record. It identifies the checked bytes and does not authenticate
-their origin.
+theorem with the SHA-256 of its artifact. AxiomGate checks 37 standalone
+statements and ten fresh projection theorems. Only after replay and a final
+digest comparison does the script write `verified.sha256`. Keep the digest
+with a trusted build record. The digest identifies the checked bytes. It
+does not authenticate their origin.
 
 The proofs concern this fixture's extracted traces and the procfs graph.
 Kbuild, the compiler, the extractor, the projection and the link between IR
 and machine code remain trusted. The script compares the two compilation
-commands and checks reviewed kernel function bodies for drift. The procfs
-contract assumes dispatch through the registered descriptor, allocation of
-`max(in, out)` bytes and copying `out` bytes on success.
+commands and checks reviewed kernel function bodies for drift. The dispatcher
+proof assumes the same registered operations and descriptor for the two
+successful pins, with stable contents during each pin. A successful allocation supplies a valid, non-error pointer
+to the requested extent until freed. The copy primitive respects the
+supplied length and reports uncopied bytes. A short copy may already have
+transferred a prefix. The proof covers the entire requested range.
 
 The counter proof covers finite interleavings on one initially unused,
 nonpermanent entry with one removal, fewer than 2³¹ simultaneous pins and

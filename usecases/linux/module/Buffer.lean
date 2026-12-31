@@ -134,6 +134,22 @@ theorem returned {e : Evidence} (ok : accept e = true)
     {q s} (path : Reach reviewed e q 28 s) : s ∈ returns q :=
   invariant ok path
 
+/-- Count the matching free, including when pinning fails after allocation.
+    The return value for a partial copy must override the callback result. -/
+theorem cleanup_safe {e : Evidence} (ok : accept e = true)
+    {q s} (path : Reach reviewed e q 28 s) :
+    s.1.count 15 = s.1.count 27 ∧ s.1.count 27 ≤ 1 ∧
+    (15 ∈ s.1 → s.1.getLast? = some 27) ∧
+    (24 ∈ s.1 → s.2 = if q.complete then .callback else .efault) := by
+  have checked : ∀ t ∈ returns q,
+      t.1.count 15 = t.1.count 27 ∧ t.1.count 27 ≤ 1 ∧
+      (15 ∈ t.1 → t.1.getLast? = some 27) ∧
+      (24 ∈ t.1 → t.2 = if q.complete then .callback else .efault) := by
+    clear path
+    rcases q with ⟨a,b,c,d⟩
+    cases a <;> cases b <;> cases c <;> cases d <;> decide
+  exact checked s (returned ok path)
+
 theorem no_input {e : Evidence} (ok : accept e = true) (q s) :
     ¬Reach reviewed e q 17 s := by
   intro path
@@ -192,7 +208,7 @@ theorem copy_outcomes :
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  let names := [``closed, ``sizes, ``same_edges, ``invariant, ``returned, ``no_input,
+  let names := [``closed, ``sizes, ``same_edges, ``invariant, ``returned, ``cleanup_safe, ``no_input,
                 ``copy_safe, ``follow_sound, ``copy_outcomes]
   for n in names do
     unless Klean.constantOk env n do throwError "AxiomGate failed for {n}"

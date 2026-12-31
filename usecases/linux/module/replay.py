@@ -161,6 +161,25 @@ def handler(path, functions):
     return actions, writes
 
 
+def ioctl_layout(text):
+    """Relate the module's initializer slots to the kernel's byte offsets."""
+    spec = SPEC["buffer"]
+    debug = llvm.DebugFields(text.splitlines())
+    ops = re.search(r"^@snapshot_ops = internal constant %struct.proc_ops [{] (.*) }", text, re.M)
+    require(ops, "missing proc_ops")
+    slots = [s.strip() for s in llvm.split_top(ops[1])]
+    require(slots[0] == "i32 0" and slots[-3:] ==
+            ["ptr @snapshot_ioctl", "ptr @commands", "i32 1"], "ioctl bindings")
+    for index, name, offset in ((-3, "proc_ioctl_buf", "method"), (-2, "proc_ioctl_args", "table"),
+                                (-1, "proc_nr_ioctl_args", "count")):
+        path = debug.typed_path("%struct.proc_ops", [len(slots) + index])
+        require(path == ([name], 8 * spec[offset]), name)
+    for index, (name, offset) in enumerate((("cmd", 0), ("in", spec["input"]),
+                                            ("out", spec["output"]))):
+        path = debug.typed_path("%struct.proc_ioctl_arg", [index])
+        require(path == ([name], 8 * offset), name)
+
+
 def module(text):
     functions = {f["name"]: f for f in llvm.iter_functions(text)}
     pair, callbacks = SPEC["init_exit_pair"], SPEC["handlers"]
@@ -169,9 +188,8 @@ def module(text):
             r'@.str = private unnamed_addr constant [9 x i8] c"snapshot\00"' in text,
             "initial values")
     require("@reboot_hook = internal global %struct.notifier_block { ptr @on_reboot," in text
-            and re.search(r"^@snapshot_ops = internal constant %struct.proc_ops [{] i32 0, .*"
-                          r"ptr @snapshot_ioctl, ptr @commands, i32 1 }", text, re.M)
             and functions[callbacks["ioctl"]]["pnames"][-1] == "%buf", "callback tables")
+    ioctl_layout(text)
     require("%struct.proc_ioctl_arg = type { i32, i32, i32 }" in text and
             functions[callbacks["ioctl"]]["ptypes"] == ["ptr", "i32", "ptr"] and
             functions[callbacks["ioctl"]]["ret"] == "i64", "ioctl ABI")
@@ -558,9 +576,11 @@ theorem {name} :
 """)
     names.extend(["buffer_result", "buffer_copy", "no_copy_in"])
     lines.append("""theorem buffer_result {q s} (path : Buffer.Reach routing goodData q 28 s) :
-    s ∈ Buffer.returns q := by
+    s ∈ Buffer.returns q ∧ s.1.count 15 = s.1.count 27 ∧ s.1.count 27 ≤ 1 ∧
+    (15 ∈ s.1 → s.1.getLast? = some 27) ∧
+    (24 ∈ s.1 → s.2 = if q.complete then .callback else .efault) := by
   rw [routing_match] at path
-  exact Buffer.returned (by decide) path
+  exact ⟨Buffer.returned (by decide) path, Buffer.cleanup_safe (by decide) path⟩
 
 theorem buffer_copy {cmd allocated rv left s}
     (path : Buffer.Reach routing goodData (Buffer.observe goodData cmd allocated rv left) 24 s) :

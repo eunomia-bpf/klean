@@ -93,24 +93,35 @@ private def arguments (entry : Json) : Except String (Array String) := do
     return ← fromJson? args
   splitCommand (← entry.getObjValAs? String "command")
 
-/-- Preserve the order of preprocessor options. Leave dialect and exporter
-options to ProofCert, including its diagnostics for unsupported switches. -/
-def ofArgs (target : String) (directory : FilePath) (args : Array String) :
-    Except String CompileUnit := do
-  if args.isEmpty then throw "empty compiler invocation"
+/-- Collect the primary input in the same pass that consumes option values.
+An include, macro value or output can itself be the name of a C file. -/
+private def parseInvocation (target : String) (directory : FilePath) (args : Array String) :
+    Except String (CompileUnit × String) := do
+  if (args[0]?.getD "").isEmpty then throw "empty compiler invocation"
   let mut unit : CompileUnit := { target, directory }
+  let mut input : Option String := none
+  let mut positional := false
   let mut pending : Option String := none
   let outputs := ["-o", "-MF", "-MT", "-MQ", "-MJ"]
   let paired := ["-I", "-D", "-U", "-include", "-imacros", "-iquote", "-isystem", "-idirafter"]
   for arg in args[1:] do
     if arg.startsWith "@" then throw "response files are unsupported"
     if let some opt := pending then
-      if !outputs.contains opt then unit := { unit with cpp := unit.cpp.push arg }
+      if opt == "-x" then
+        if arg != "c" then throw s!"unsupported input language {arg}"
+      else if !outputs.contains opt then unit := { unit with cpp := unit.cpp.push arg }
       pending := none
-    else if outputs.contains arg then
+    else if positional || !arg.startsWith "-" || arg == "-" then
+      if arg.isEmpty || arg == "-" then throw "expected a named source input"
+      if let some prev := input then
+        throw s!"multiple source inputs: {prev} and {arg}"
+      input := some arg
+    else if arg == "--" then
+      positional := true
+    else if outputs.contains arg || arg == "-x" then
       pending := some arg
     else if outputs.any (arg.startsWith ·) ||
-        ["-c", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM"].contains arg then
+        ["-c", "-xc", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM"].contains arg then
       continue
     else if paired.any (arg.startsWith ·) || arg.startsWith "-O" ||
         ["-pthread", "-nostdinc", "-undef"].contains arg then
@@ -118,12 +129,19 @@ def ofArgs (target : String) (directory : FilePath) (args : Array String) :
       if paired.contains arg then pending := some arg
     else if ["-g", "-g0", "-g1", "-g2", "-g3"].contains arg then
       continue
-    else if arg.startsWith "-" then
+    else
       if arg.startsWith "-Wp," || arg.toList.any (fun c => c.isWhitespace || "*?[".contains c) then
         throw s!"unsupported exporter argument {arg}"
       unit := { unit with exporter := unit.exporter.push arg }
   if let some opt := pending then throw s!"missing argument for {opt}"
-  return unit
+  let some source := input | throw "missing source input"
+  return (unit, source)
+
+/-- Parse the flags of a single-input invocation. Database readers also check
+the input against the entry's file in its compilation directory. -/
+def ofArgs (target : String) (directory : FilePath) (args : Array String) :
+    Except String CompileUnit :=
+  (parseInvocation target directory args).map Prod.fst
 
 /-- Keep the source basename, even when the file is a symlink. The directory
 of the named file matters for relative includes. -/
@@ -159,8 +177,10 @@ def read (project db : FilePath) (targets : List String := []) (required := fals
     let some target := if targets.isEmpty then
         some (resolved.toString.dropPrefix (root.toString ++ "/")).toString
       else requested[resolved]? | continue
-    let unit ← IO.ofExcept ((arguments entry >>= ofArgs target (← IO.FS.realPath directory)).mapError
+    let (unit, input) ← IO.ofExcept ((arguments entry >>= parseInvocation target (← IO.FS.realPath directory)).mapError
       fun msg => s!"{path}: {target}: {msg}")
+    if (← sourcePath (directory / input)) != resolved then
+      throw (IO.userError s!"{path}: {target}: compiler input {input} does not match file {file} in {directory}")
     if let some old := units[target]? then
       if old != unit then throw (IO.userError s!"ambiguous compile commands for {target}")
     else

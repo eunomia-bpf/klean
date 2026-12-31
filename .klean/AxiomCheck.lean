@@ -1,5 +1,6 @@
 import Solver.AxiomGate
 import Solver.Core
+import Solver.Certificate.Transaction
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
 import Solver.Lifecycle.Machine
@@ -48,6 +49,12 @@ open Lean
     ``Solver.Core.dischargeAssumption,
     ``Solver.Core.contract_discharge_sound,
     ``Solver.Core.semantic_certificate_compose,
+    ``Solver.EndToEnd.discharge,
+    ``Solver.EndToEnd.Projection.sound,
+    ``Solver.EndToEnd.Projection.compose,
+    ``Solver.Machine.Transaction.reachable_safe,
+    ``Solver.Machine.Transaction.driver_no_access_after_free,
+    ``Solver.Machine.Transaction.verified_implementation,
     ``Solver.Machine.Interrupt.raise_pending,
     ``Solver.Machine.Interrupt.delivery_requires,
     ``Solver.Machine.Interrupt.blocked_raise,

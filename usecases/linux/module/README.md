@@ -65,6 +65,15 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
   followed by unload must balance. Releases match the acquired storage
   and unwind in reverse order. At each `kfree`, only the allocation can
   still be live. The timer and notifier are registered before procfs.
+- **Character device reservation.** Replay checks the two exported
+  wrappers and both internal helpers in `fs/char_dev.c`. The 26-block
+  registration graph includes both countdowns in the dynamic major search.
+  `Device.lean` proves the selected major is at most 511. Allocation failure
+  returns an error without locking. Exhaustion and overlap unlock and free
+  the temporary record. In each case the pointer error truncates to a
+  nonzero i32. Only publication saves a device number. Both insertion
+  branches initialize the key and save the successor before publication.
+  Reversing the cleanup test skips the free on the exhaustion path.
 - **Character device release.** Replay follows the saved device number
   from `alloc_chrdev_region` to both calls of `unregister_chrdev_region`.
   For a major at most 511 and a single minor starting at zero, `Device.lean`
@@ -225,8 +234,8 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
 ## Trust boundary
 
 `Replay.lean` records the projected evidence and names each module build
-theorem with the SHA-256 of its artifact. AxiomGate checks 93 standalone
-statements and 36 fresh projection theorems. Replay also audits every
+theorem with the SHA-256 of its artifact. AxiomGate checks 100 standalone
+statements and 37 fresh projection theorems. Replay also audits every
 declaration in the ten imported proof files. Only after replay and a final
 digest comparison does the script write `verified.sha256`. Keep the digest
 with a trusted build record. The digest identifies the checked bytes. It
@@ -265,10 +274,13 @@ owned reference and fewer than 2³¹ references. String operations, allocator
 semantics and the behavior of other reference holders remain contracts.
 The result does not require all inode references to disappear at unload.
 
-The device proof assumes the major bound and a well-formed, mutex-protected
-bucket containing the unique reservation at removal. Its links and the
-saved device number must remain valid. The module reserves a number only.
-It does not install file operations on a character device.
+The device proof assumes a valid non-error pointer on allocation success,
+a well-formed list under the mutex and a stable device number. The bucket
+at removal must still contain that record with no earlier match for the
+same key. The proof allows other records to change between calls. It leaves
+occupancy and overlap tests unconstrained and does not prove global range
+uniqueness. The module reserves a number only. It does not install file
+operations on a character device.
 
 The timer proof covers finite interleavings for one initialized timer with
 no rearming or replacement of the function. Timer wheel selection, correct

@@ -59,6 +59,8 @@ def lifetime(path):
             elif op == "load":
                 m = re.fullmatch(r"load (?:volatile )?\w+, ptr (@\w+), align \d+", ins["raw"])
                 require(m, ins)
+                if m[1] == "@number":
+                    load(ins, "@number", "i32", 4)
                 values[result] = "*" + m[1]
             elif op == "store":
                 require(guard and "store" in guard[1], ins)
@@ -92,6 +94,8 @@ def lifetime(path):
                         test["result"] == ins["cond"] and test["lhs"] == value and
                         test["rhs"] == ("0" if zero else "null"), ins)
                 success = (edge == "t") == zero
+                if rule["kind"] == "dev":
+                    require(test["ty"] == "i32" and "*@number" not in values.values(), test)
                 if success:
                     actions.append("acq:" + rule["kind"])
                 values[value] = "0" if success else "error"
@@ -190,6 +194,7 @@ def module(text):
     functions = {f["name"]: f for f in llvm.iter_functions(text)}
     pair, callbacks = SPEC["init_exit_pair"], SPEC["handlers"]
     require(set(functions) == {*pair.values(), *callbacks.values(), "settle"}, functions.keys())
+    require("@number = internal global i32 0, align 4," in text, "device number storage")
     require("@reads = internal unnamed_addr global i32 0," in text and
             r'@.str = private unnamed_addr constant [9 x i8] c"snapshot\00"' in text,
             "initial values")
@@ -701,25 +706,45 @@ theorem {name} :
     names.extend(["buffer_result", "buffer_copy", "no_copy_in",
                   "timer_match", "timer_locks", "timer_shutdown", "irq_match", "nested_lock"])
     names.extend(["hooks_match", "hook_locked", "hook_shutdown"])
-    names.extend(["devices_match", "device_release"])
-    lines.append("""theorem device_release {t ds u} {m : Device.Word} (addr : Nat)
+    names.extend(["devices_match", "device_init", "device_release"])
+    lines.append("""theorem device_init {ds t m us u ptr}
+    (valid : Device.isError ptr = false)
+    (path : Device.register devices.reserve 0 [] 0 ds = some (25,t,m))
+    (wrap : Entry.run devices.alloc (fun _ => some (Device.isError (Device.result t ptr)))
+      0 [] us = some (3,u)) :
+    ((t = [] ∨ t = Device.failed) ∧ u = ["register","errno"] ∧
+      (Device.result t ptr).setWidth 32 ≠ 0) ∨
+    (t = Device.published ∧ u = ["register","save"] ∧ m.toNat ≤ 511) := by
+  rw [devices_match] at path wrap
+  exact Device.outcome valid path wrap
+
+theorem device_release {t ds u us v} {m : Device.Word} (ptr : BitVec 64)
     (before after : List Device.Node) (buckets : Nat → List Device.Node)
     (path : t ∈ goodData.errors ++ [goodData.success ++ goodData.exitTrace])
     (reserved : "acq:dev" ∈ t)
-    (saved : Entry.run devices.alloc (fun _ => some false) 0 [] ds = some (3,u))
-    (limit : m.toNat ≤ 511)
-    (linked : buckets (m.toNat %% 255) = before ++ ⟨addr,⟨m,0,1⟩⟩ :: after)
+    (valid : Device.isError ptr = false)
+    (init : Device.register devices.reserve 0 [] 0 ds = some (25,v,m))
+    (wrap : Entry.run devices.alloc (fun _ => some (Device.isError (Device.result v ptr)))
+      0 [] us = some (3,u))
+    (success : Device.isError (Device.result v ptr) = false)
+    (linked : buckets (m.toNat %% 255) = before ++ ⟨ptr.toNat,⟨m,0,1⟩⟩ :: after)
     (unique : ∀ a ∈ before, a.key ≠ ⟨m,0,1⟩) :
-    u = ["register","save"] ∧ t.count "rel:dev" = 1 ∧
+    v = Device.published ∧ u = ["register","save"] ∧ t.count "rel:dev" = 1 ∧
     t.drop (t.length - 3) = ["rel:timer","rel:dev","rel:label"] ∧
     Device.release devices (Device.number m) buckets =
-      some (⟨addr,⟨m,0,1⟩⟩,before ++ after) := by
+      some (⟨ptr.toNat,⟨m,0,1⟩⟩,before ++ after) := by
   have paths : ∀ a ∈ goodData.errors ++ [goodData.success ++ goodData.exitTrace],
       "acq:dev" ∈ a → a.count "rel:dev" = 1 ∧
       a.drop (a.length - 3) = ["rel:timer","rel:dev","rel:label"] := by decide
-  rw [devices_match] at saved ⊢
+  have outcome := device_init valid init wrap
+  rw [devices_match] at wrap ⊢
+  rw [success] at wrap
+  have saved : u = ["register","save"] := Device.allocated wrap
   obtain ⟨once, order⟩ := paths t path reserved
-  exact ⟨Device.allocated saved, once, order, Device.released limit addr before after buckets linked unique⟩
+  rcases outcome with failure | ⟨published, _, limit⟩
+  · simp [saved] at failure
+  · exact ⟨published, saved, once, order,
+      Device.released limit ptr.toNat before after buckets linked unique⟩
 
 theorem hook_locked {bs} (walk : WalkFrom hooks.read.graph 0 bs)
     (callback : bs.getLast! = 3) :

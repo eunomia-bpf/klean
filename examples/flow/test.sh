@@ -68,3 +68,48 @@ printf 'backend = "llvm"\ntargets = ["fresh.ll"]\n' > ir.toml
 "$cli" verify --config ir.toml
 echo 'invalid IR' >> fresh.ll
 reject 'LLVM extraction failed' --config ir.toml
+
+# Replaying a later shard can fail after an earlier one passed. Provisional
+# verdicts must stay out of the published reports.
+reports=.klean/work/verify
+no_reports() {
+    test ! -e "$reports/flow.jsonl"
+    test ! -e "$reports/asm.jsonl"
+    test -z "$(find "$reports" -name '*.tmp' -print -quit)"
+}
+no_reports
+cat > critical.c <<'C'
+extern void spin_lock(void *), spin_unlock(void *);
+C
+for i in {1..65}; do
+    echo "void check$i(void *p) { spin_lock(p); spin_unlock(p); }" >> critical.c
+done
+mkdir bin
+REAL_LAKE=$(command -v lake)
+export REAL_LAKE
+cat > bin/lake <<'SH'
+#!/bin/sh
+if test -e "$PROJECT_DIR/first-shard"; then
+    echo 'second replay interrupted' >&2
+    exit 1
+fi
+touch "$PROJECT_DIR/first-shard"
+exec "$REAL_LAKE" "$@"
+SH
+chmod +x bin/lake
+PROJECT_DIR=$work PATH="$work/bin:$PATH" reject 'second replay interrupted'
+no_reports
+grep -Fq 'Verification incomplete' klean-summary.md
+
+# A completed analysis with only findings is still a failure in report mode.
+echo 'extern void spin_unlock(void *); void drop(void *p) { spin_unlock(p); }' > critical.c
+reject 'no verified Flow certificates' --flow-report
+grep -Fq '0 kernel-checked Flow certificates, 1 findings' klean-summary.md
+grep -Fq 'release-unheld' "$reports/flow.jsonl"
+test -f "$reports/asm.jsonl"
+test ! -s "$reports/asm.jsonl"
+
+# Invalidate reports even before backend selection or successful extraction.
+reject 'missing config' --config absent.toml
+no_reports
+test ! -e klean-summary.md

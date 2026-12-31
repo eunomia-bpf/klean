@@ -14,6 +14,8 @@ theorem bad_native : 1 + 1 = 2 := by native_decide
 axiom badAx : 2 = 2
 theorem bad_custom : 2 = 2 := badAx
 
+opaque bad_opaque : Nat := 3
+
 end AxiomSelftest
 end Klean
 
@@ -24,7 +26,8 @@ open Lean in
     (``Klean.AxiomSelftest.ok_standard, true, "standard theorem"),
     (``Klean.AxiomSelftest.bad_sorry, false, "sorryAx"),
     (``Klean.AxiomSelftest.bad_native, false, "Lean.ofReduceBool"),
-    (``Klean.AxiomSelftest.bad_custom, false, "custom axiom")]
+    (``Klean.AxiomSelftest.bad_custom, false, "custom axiom"),
+    (``Klean.AxiomSelftest.bad_opaque, false, "opaque")]
   let mut ok := true
   for (c, expectedPass, why) in cs do
     let (pass, axs, bad) := Klean.checkConstant env c
@@ -41,5 +44,12 @@ open Lean in
   if !(Klean.isTriviallyFalse fals) then IO.println "FAIL False pre"; ok := false
   if (Klean.specNonVacuous fals triv) then IO.println "FAIL vacuous spec"; ok := false
   if !(Klean.specNonVacuous (mkConst ``Nat) (mkConst ``Nat)) then IO.println "FAIL ok spec"; ok := false
+  -- forbidden-token scan
+  if Klean.scanForbidden "theorem a := by bv_decide" != ["bv_decide"] then
+    IO.println "FAIL bv_decide scan"; ok := false
+  if Klean.scanForbidden "theorem a := rfl -- sorry" != [] then
+    IO.println "FAIL comment scan"; ok := false
+  if Klean.scanForbidden "theorem a := by native_decide" != ["native_decide"] then
+    IO.println "FAIL native_decide scan"; ok := false
   if !ok then panic! "AxiomSelftest failed"
   IO.println "AxiomSelftest passed"

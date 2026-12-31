@@ -25,7 +25,7 @@ partial def collectAxiomsLoop (env : Environment) (c : Name)
       | .axiomInfo v => step (seen, axs.insert c) v.type
       | .defnInfo v => step (step (seen, axs) v.type) v.value
       | .thmInfo v => step (step (seen, axs) v.type) v.value
-      | .opaqueInfo v => step (step (seen, axs) v.type) v.value
+      | .opaqueInfo v => step (step (seen, axs.insert c) v.type) v.value
       | .inductInfo v =>
         let st := step (seen, axs) v.type
         v.ctors.foldl (fun st ctor => collectAxiomsLoop env ctor st.1 st.2) st
@@ -50,6 +50,31 @@ def constantOk (env : Environment) (c : Name) : Bool :=
 /-- Check a list of constants; returns all offending axioms. -/
 def badAxiomsOf (env : Environment) (cs : List Name) : Array Name :=
   cs.foldl (fun acc c => acc ++ (checkConstant env c).2.2) #[]
+
+/-! ## Forbidden proof constructs
+
+`native_decide`/`bv_decide` are checked textually on module source as well: they
+can produce proofs whose axioms are standard, so the axiom set alone does not
+distinguish them.  `sorry`/`admit` are rejected both textually and via
+`sorryAx`; `axiom`/`opaque` are rejected via `collectAxiomsOf`. -/
+
+/-- Strip `--` line comments from a piece of Lean source (approximate, adequate
+for the tactic tokens we forbid). -/
+def stripComments (s : String) : String :=
+  String.intercalate "\n" (s.splitOn "\n" |>.map fun line =>
+    match line.splitOn "--" with
+    | x :: _ => x
+    | [] => "")
+
+/-- Tokens forbidden in proof modules (outside `AxiomSelftest.lean`). -/
+def forbiddenTokens : List String :=
+  ["sorry", "admit", "native_decide", "bv_decide"]
+
+/-- Find forbidden tokens in a proof module's source, one entry per hit. -/
+def scanForbidden (s : String) : List String :=
+  let code := stripComments s
+  (forbiddenTokens.filter (fun tok => (code.splitOn tok).length > 1))
+    |>.map (fun tok => tok)
 
 /-! ## Vacuity checks -/
 

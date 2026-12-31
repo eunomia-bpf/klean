@@ -395,9 +395,8 @@ def buffer_flow(fn, ptr):
     field(method, target, val(reload), "method")
     test(null, "eq", "ptr", val(buf), "null")
     require(raw[val(select)] == f"select i1 {val(null)}, ptr {val(user)}, ptr {val(buf)}", select)
-    # The extractor represents every indirect callee with the same tag.
     require(raw[val(invoke)].startswith(f"tail call i64 {val(target)}("), invoke)
-    call(invoke, "indirect", [file, cmd, val(select)])
+    procfs.indirect_call(invoke, val(target), [file, cmd, val(select)])
     call(drop, "pde_unpin", [ptr])
     test(ok, "sgt", "i64", val(invoke), "-1")
     test(nonzero, "ne", "i32", val(out_size), "0")
@@ -483,7 +482,8 @@ def kernel(build, out):
                     if i in joins:
                         actions.append((i, "acq:pin"))
                     for ins in block:
-                        action = SPEC["dispatch"]["calls"].get(ins.get("callee"))
+                        action = (SPEC["dispatch"]["indirect"] if ins.get("indirect") else
+                                  SPEC["dispatch"]["calls"].get(ins.get("callee")))
                         if action == "rel:pin":
                             require(ins["args"] == [ptr], ins)
                         if action:

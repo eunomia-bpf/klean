@@ -40,6 +40,11 @@ def call(ins, name, args):
     require(ins["op"] == "call" and ins["callee"] == name and ins["args"] == args, ins)
 
 
+def indirect_call(ins, target, args):
+    require(ins["op"] == "call" and ins["indirect"] and ins["callee"] is None and
+            ins["operand"] == target and ins["args"] == args, ins)
+
+
 def blocks(fn):
     return [b for _, b in fn["blocks"]]
 

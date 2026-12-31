@@ -1,0 +1,180 @@
+# Explicit local resource projection. Callee effects are assumptions.
+# Conditional acquisitions remain unclassified until edge effects are available.
+# Function interfaces default to empty; helper contracts require explicit entries.
+
+[calls.__might_resched]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.__might_sleep]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.__schedule]
+forbid_while = ["spinlock", "rcu"]
+
+[calls._copy_from_user]
+forbid_while = ["spinlock", "rcu"]
+
+[calls._copy_to_user]
+forbid_while = ["spinlock", "rcu"]
+
+[calls._raw_spin_lock]
+acquire = "spinlock"
+
+[calls._raw_spin_lock_bh]
+acquire = "spinlock"
+
+[calls._raw_spin_lock_irq]
+acquire = "spinlock"
+
+[calls._raw_spin_lock_irqsave]
+acquire = "spinlock"
+
+[calls._raw_spin_unlock]
+release = "spinlock"
+
+[calls._raw_spin_unlock_bh]
+release = "spinlock"
+
+[calls._raw_spin_unlock_irq]
+release = "spinlock"
+
+[calls._raw_spin_unlock_irqrestore]
+release = "spinlock"
+
+[calls.cond_resched]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.cond_resched_lock]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.cond_resched_rwlock_read]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.cond_resched_rwlock_write]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.copy_from_user_nofault]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.copy_to_user_nofault]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.do_nanosleep]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.down_read]
+acquire = "rwsem"
+
+[calls.down_write]
+acquire = "rwsem"
+
+[calls.io_schedule]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.io_schedule_timeout]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.kref_get]
+acquire = "refcount"
+
+[calls.kref_put]
+release = "refcount"
+
+[calls.might_sleep]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.msleep]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.msleep_interruptible]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.mutex_lock]
+acquire = "mutex"
+
+[calls.mutex_unlock]
+release = "mutex"
+
+[calls.rcu_read_lock]
+acquire = "rcu"
+
+[calls.rcu_read_lock_bh]
+acquire = "rcu"
+
+[calls.rcu_read_unlock]
+release = "rcu"
+
+[calls.rcu_read_unlock_bh]
+release = "rcu"
+
+[calls.refcount_dec]
+release = "refcount"
+
+[calls.refcount_dec_and_test]
+release = "refcount"
+
+[calls.refcount_inc]
+acquire = "refcount"
+
+[calls.schedule]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.schedule_hrtimeout]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.schedule_hrtimeout_range]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.schedule_hrtimeout_range_clock]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.schedule_preempt_disabled]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.schedule_timeout]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.schedule_timeout_interruptible]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.schedule_timeout_killable]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.schedule_timeout_uninterruptible]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.spin_lock]
+acquire = "spinlock"
+
+[calls.spin_lock_bh]
+acquire = "spinlock"
+
+[calls.spin_lock_irq]
+acquire = "spinlock"
+
+[calls.spin_lock_irqsave]
+acquire = "spinlock"
+
+[calls.spin_unlock]
+release = "spinlock"
+
+[calls.spin_unlock_bh]
+release = "spinlock"
+
+[calls.spin_unlock_irq]
+release = "spinlock"
+
+[calls.spin_unlock_irqrestore]
+release = "spinlock"
+
+[calls.up_read]
+release = "rwsem"
+
+[calls.up_write]
+release = "rwsem"
+
+[calls.usleep_range]
+forbid_while = ["spinlock", "rcu"]
+
+[calls.usleep_range_state]
+forbid_while = ["spinlock", "rcu"]

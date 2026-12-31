@@ -1,4 +1,5 @@
 import Solver.Core
+import Solver.EndToEnd.Semantic
 
 /-! Machine-level replay. A graph receipt alone supplies neither a simulation
 nor an implementation proof for a contract. -/
@@ -74,4 +75,40 @@ theorem compose (left right : α → Bool) (n : Nat)
     ⟨Reachable.refl init, p.initial h⟩ ⟨Reachable.refl init, p.initial h⟩ h h
 
 end Projection
+
+/-- Remove just one index from the premise list. Identically named contracts
+in other slots, device assumptions and duplicate uses remain well defined. -/
+def TcbLedger.exceptSlot (l : TcbLedger) (i : Nat) : List Assumption :=
+  ((List.range l.slots.size).filter (· != i)).filterMap l.lookup
+
+/-- The reflected closure still checks every dependency against the original
+slots. Only its semantic premises may shrink, and only for the exact proof. -/
+theorem checkClosure_discharge {l : TcbLedger} {cs : List (Certificate M init l.slots)}
+    {i : Nat} {name : String} {c : Contract P}
+    (checked : checkClosure l cs = true)
+    (slot : l.lookup i = some (requiresContract M init name c))
+    (sat : ContractSatisfied M init c)
+    (rest : AllAssumptionsHold (l.exceptSlot i)) :
+    ∀ s, Reachable M init s → ∀ cert ∈ cs, cert.safe s := by
+  refine discharge (name := name) ?_ sat rest
+  intro h
+  apply checkClosure_sound checked
+  suffices restore : ∀ xs : List Nat,
+      AllAssumptionsHold ((xs.filter (· != i)).filterMap l.lookup) →
+      AllAssumptionsHold (xs.filterMap l.lookup) from
+    restore _ h.2
+  intro xs
+  induction xs with
+  | nil => exact id
+  | cons j xs ih =>
+    by_cases eq : j = i
+    · subst j
+      simp only [List.filter_cons, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
+        List.filterMap_cons, slot]
+      exact fun tail => ⟨h.1, ih tail⟩
+    · simp [eq, List.filterMap_cons]
+      cases l.lookup j with
+      | none => exact ih
+      | some a => exact fun tail => ⟨tail.1, ih tail.2⟩
+
 end Solver.EndToEnd

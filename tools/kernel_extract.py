@@ -58,6 +58,7 @@ def ir_command(cmd_str, out_ll):
             raise ValueError("separate dependency output from other -Wp options")
     out = []
     i = 0
+    has_emit = False
     while i < len(toks):
         t = toks[i]
         # Compilation databases often direct dependency files back into the
@@ -72,6 +73,8 @@ def ir_command(cmd_str, out_ll):
             i += 1
             continue
         if t == "-c":
+            out += ["-S", "-emit-llvm"]
+            has_emit = True
             i += 1
             continue
         if t == "--":
@@ -86,8 +89,10 @@ def ir_command(cmd_str, out_ll):
             continue
         out.append(t)
         i += 1
+    if not has_emit:
+        out += ["-S", "-emit-llvm"]
     # Clang uses the last output option, including for joined -oFILE.
-    return out + ["-S", "-emit-llvm", "-o", out_ll] + toks[i:]
+    return out + ["-o", out_ll] + toks[i:]
 
 
 def emit_ll(cmd_str, build_dir, out_ll, ccache_dir=None):

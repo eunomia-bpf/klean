@@ -133,7 +133,7 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt :=
     | some n => some (r.set n v)
     | none => some r
   match i with
-  | .binop op _ w a b =>
+  | .binop op fl w a b =>
       let m := if w == 0 then 32 else w
       match evalVal r m a, evalVal r m b with
       | some x, some y =>
@@ -155,7 +155,16 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt :=
           | .srem => if y == 0 then 0 else
               let q := Int.fdiv (signedOf m x) (signedOf m y)
               mask m (signedOf m x - q * signedOf m y)
-        bind out
+        -- `nsw`/`nuw` overflow traps (nil = UB)
+        let ok : Bool :=
+          if op == .add then
+            (!fl.nuw || x + y < 2 ^ m) && (!fl.nsw || (let sx := signedOf m x; let sy := signedOf m y; let r := sx + sy; -(2 ^ (m - 1) : Int) ≤ r && r < 2 ^ (m - 1)))
+          else if op == .sub then
+            (!fl.nuw || x ≥ y) && (!fl.nsw || (let sx := signedOf m x; let sy := signedOf m y; let r := sx - sy; -(2 ^ (m - 1) : Int) ≤ r && r < 2 ^ (m - 1)))
+          else if op == .mul then
+            (!fl.nuw || x * y < 2 ^ m) && (!fl.nsw || (let sx := signedOf m x; let sy := signedOf m y; let r := sx * sy; -(2 ^ (m - 1) : Int) ≤ r && r < 2 ^ (m - 1)))
+          else true
+        if ok then bind out else none
       | _, _ => none
   | .icmp pred w a b =>
       let m := if w == 0 then 32 else w

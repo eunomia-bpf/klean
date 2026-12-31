@@ -1,0 +1,31 @@
+name: 'klean verify (CI-first)'
+description: 'Extract target C sources fresh, verify proofs, and write a Job Summary'
+inputs:
+  config:
+    description: 'Path to .klean.toml'
+    required: false
+    default: '.klean.toml'
+  platform:
+    description: 'Run in the prebuilt Docker image (docker|host)'
+    required: false
+    default: 'host'
+outputs:
+  summary:
+    description: 'Path of the generated summary markdown'
+    value: 'klean-summary.md'
+runs:
+  using: 'composite'
+  steps:
+    - name: klean verify
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ "${{ inputs.platform }}" = "docker" ]; then
+          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work \
+            -e KLEAN_ROOT=/opt/klean \
+            klean-verify:latest verify --config "${{ inputs.config }}"
+        else
+          KLEAN_ROOT="${KLEAN_ROOT:-$GITHUB_WORKSPACE}" \
+            "$GITHUB_WORKSPACE/.lake/build/bin/klean" verify --config "${{ inputs.config }}"
+        fi
+        cat klean-summary.md >> "$GITHUB_STEP_SUMMARY"

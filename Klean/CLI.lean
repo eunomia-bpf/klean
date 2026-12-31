@@ -3,6 +3,7 @@ import Lean.Data.Json.Parser
 import Klean.Frontend.Extract
 import Klean.Frontend.Inspect
 import Klean.Conformance
+import Klean.Verify
 
 /-!
 `klean` CLI managing in-repo `.klean/` proof bundles.
@@ -546,7 +547,7 @@ def cmdConformance (args : List String) : IO UInt32 := do
   return 0
 
 def usage : String :=
-  "usage: klean <onboard|extract|lock-specs|check|evolve|repair> [--bundle DIR] [--module MOD ...]"
+  "usage: klean <onboard|extract|verify|lock-specs|check|evolve|repair|conformance|attack> [--bundle DIR] [--module MOD ...]"
 
 def parseArgs (args : List String) : String × Array String :=
   let rec go (as : List String) (ms : Array String) : Array String :=
@@ -575,6 +576,15 @@ def main (args : List String) : IO UInt32 := do
   | "check" => checkAll root dir
   | "evolve" => evolve root dir; return 0
   | "conformance" => cmdConformance (args.tail)
+  | "verify" =>
+      let rec loop (as : List String) (cfg : String) (upd : Bool) : String × Bool :=
+        match as with
+        | "--config" :: v :: rest => loop rest v upd
+        | "--update-store" :: rest => loop rest cfg true
+        | _ :: rest => loop rest cfg upd
+        | [] => (cfg, upd)
+      let (cfg, upd) := loop args.tail ".klean.toml" false
+      Klean.Verify.runVerify root cfg upd
   | "repair" => repair root dir
   | _ => IO.println usage; return 2
 

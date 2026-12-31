@@ -101,7 +101,7 @@ inductive Instr where
   | call (c : Call)
   | extractvalue (v : Val) (idx : Nat)
   | insertvalue (v : Val) (insert : Val) (idx : Nat)
-  | freeze (v : Val)
+  | freeze (ty : Ty) (v : Val)
   | extram (op : String) (bits : Bits) (lhs rhs : Val)
   deriving Repr, Inhabited, BEq
 

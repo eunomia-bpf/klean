@@ -1,0 +1,34 @@
+[device]
+name = "test"
+dma_first = 16
+dma_last = 31
+dma_read = true
+dma_write = true
+
+[registers.status]
+space = "mmio"
+address = 64
+width = 2
+reset = 255
+r2c = true
+w1c = true
+posted = true
+nondeterministic = false
+
+[registers.input]
+space = "pio"
+address = 64
+width = 1
+reset = 0
+r2c = false
+w1c = false
+posted = false
+nondeterministic = true
+
+[protocol]
+reset = true
+cancel = true
+
+[protocol.irq]
+vector = 9
+completion_before_irq = true

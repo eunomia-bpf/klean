@@ -2,6 +2,8 @@ import Solver.AxiomGate
 import Solver.Core
 import Solver.Flow
 import Solver.FlowCheck
+import Solver.Machine.DMA
+import Solver.Llvm.Effect
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
 import Solver.Llvm.Equiv
@@ -42,6 +44,19 @@ open Lean
     ``Solver.Core.dischargeAssumption,
     ``Solver.Core.contract_discharge_sound,
     ``Solver.Core.semantic_certificate_compose,
+    ``Klean.Llvm.Effect.project,
+    ``Solver.Machine.MMU.stale_hit_without_ack,
+    ``Solver.Machine.MMU.no_stale_translation_after_reclaim,
+    ``Solver.Machine.IommuState.unmap_preserves_hit,
+    ``Solver.Machine.IommuState.invalidate_preserves_dma,
+    ``Solver.Machine.DeviceConfig.irq_requires_completion,
+    ``Solver.Machine.DeviceConfig.external_irq_order,
+    ``Solver.Machine.Bus.posted_invisible,
+    ``Solver.Machine.DMA.isolated_step,
+    ``Solver.Machine.DMA.teardown_isolated,
+    ``Solver.Machine.DMA.teardown_reaches_free,
+    ``Solver.Machine.DMA.reclamation_invariant,
+    ``Klean.Llvm.Equiv.concrete,
     ``Klean.Llvm.equiv_of_eq,
     ``Klean.Flow.checkInv_sound,
     ``Klean.Flow.checkInv_step,
@@ -118,8 +133,11 @@ open Lean
     ``Klean.Llvm.evalBinop_ne_none_of_opSafeWide,
     ``Klean.Llvm.evalBinop_ne_none_of_binopSafe,
     ``Klean.Llvm.trap_sdiv_intmin,
-    ``Klean.Llvm.trap_shl_range,
-    ``Klean.Llvm.trap_add_nsw,
+    ``Klean.Llvm.poison_shl_range,
+    ``Klean.Llvm.poison_add_nsw,
+    ``Klean.Llvm.poison_sub_nuw,
+    ``Klean.Llvm.overflow_is_poison,
+    ``Klean.Llvm.freeze_defined,
     ``Klean.Llvm.fresh_alloc_read_none,
     ``Klean.Llvm.store_then_load,
     ``Klean.Llvm.load_oob_none,

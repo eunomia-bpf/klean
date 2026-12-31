@@ -684,7 +684,8 @@ def parse_one_insn(text, triple=""):
         c, _ = read_val(parts[0], 0)
         t, _ = read_val(parts[1], 0)
         f, _ = read_val(parts[2], 0)
-        return {"result": result, "op": "select", "cond": c[0], "t": t[0], "f": f[0]}
+        return {"result": result, "op": "select", "ty": read_ty(parts[1].strip(), 0)[0],
+                "cond": c[0], "t": t[0], "f": f[0]}
     if kw == "phi":
         rest = s[len("phi"):].strip()
         ty, i = read_ty(rest, 0)
@@ -697,7 +698,7 @@ def parse_one_insn(text, triple=""):
     if kw == "freeze":
         rest = s[len("freeze"):].strip()
         v, _ = read_val(rest, 0)
-        return {"result": result, "op": "freeze", "v": v[0]}
+        return {"result": result, "op": "freeze", "ty": read_ty(rest, 0)[0], "v": v[0]}
     if kw in ("extractvalue", "insertvalue"):
         rest = s[len(kw):].strip()
         m = re.match(r"^(.*?),\s*([^.]+)\.\.\.|^(.*)$", rest)
@@ -1471,7 +1472,7 @@ def canon_insn(ins, norm):
     if op == "icmp":
         return f"{ins['result']} = icmp {ins['pred']} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
     if op == "select":
-        return f"{ins['result']} = select {norm(ins['cond'])} {norm(ins['t'])} {norm(ins['f'])}"
+        return f"{ins['result']} = select {ins.get('ty')} {norm(ins['cond'])} {norm(ins['t'])} {norm(ins['f'])}"
     if op == "gep":
         st = ",".join(f"{ty}:{norm(v)}" for ty, v in ins.get('steps', []))
         return f"{ins['result']} = gep {ins.get('elem')} {norm(ins['base'])} {st}"
@@ -1485,7 +1486,7 @@ def canon_insn(ins, norm):
     if op in ("zext", "sext", "trunc", "bitcast", "inttoptr", "ptrtoint", "addrspacecast"):
         return f"{ins['result']} = {op} {ins.get('from')}->{ins.get('to')} {norm(ins.get('v'))}"
     if op == "freeze":
-        return f"{ins['result']} = freeze {norm(ins.get('v'))}"
+        return f"{ins['result']} = freeze {ins['ty']} {norm(ins.get('v'))}"
     if op == "alloca":
         return f"{ins['result']} = alloca {ins.get('raw')}"
     if op in ("load", "store"):
@@ -1651,7 +1652,7 @@ def emit_insn(ins, entry_slot=None):
             for v, lbl in ins.get("incoming", []))
         body = f"Instr.phi {lean_ty(ins.get('ty'))} [{incs}]"
     elif op == "freeze":
-        body = f"Instr.freeze {lean_val(ins.get('v'))}"
+        body = f"Instr.freeze {lean_ty(ins['ty'])} {lean_val(ins.get('v'), iw(ins['ty']))}"
     elif op == "call":
         body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":

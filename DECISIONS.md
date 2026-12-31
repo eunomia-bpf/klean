@@ -59,3 +59,11 @@ Every use case (Linux kernel modules/livepatches/`kfunc`/subsystems, `ubpf` JIT/
 
 - Lean `v4.35.0`, zero Mathlib, zero `"type": "path"` entries in `lake-manifest.json`, zero external kernel Git submodules (`.gitmodules` prohibited).
 - Allowed axioms strictly `{propext, Classical.choice, Quot.sound}` — zero `sorry`, `admit`, `native_decide`, `bv_decide`, `opaque`, or custom `axiom` outside `Klean/AxiomSelftest.lean`, and zero `partial def` in verification semantics or checkers.
+
+---
+
+## ADR-005: Confirmed Upstream Bug Fixes Live Strictly in `patches/`
+
+- Upstream source trees (such as the read-only Linux kernel checkout) are never mutated to silence findings.
+- Confirmed real bugs discovered by `klean-extract` + `klean-solve` are maintained as standard unified diffs under `patches/<target>/` (indexed in `patches/README.md`) with reproducible before/after verification commands.
+- Zero `.lean` files are permitted under `patches/` (enforced by `scripts/check_generic_only.py`).

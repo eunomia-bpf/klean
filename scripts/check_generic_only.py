@@ -24,10 +24,11 @@ for req in [
 if (ROOT / "tools").exists():
     ERRORS.append("legacy tools/ directory is prohibited; place extraction under extractor/ and solving under solver/")
 
-usecases = ROOT / "usecases"
-if usecases.exists():
-    for lean_file in sorted(usecases.rglob("*.lean")):
-        ERRORS.append(f"prohibited hand-written Lean file under usecases/: {lean_file.relative_to(ROOT)}")
+for folder in ("usecases", "patches"):
+    target_dir = ROOT / folder
+    if target_dir.exists():
+        for lean_file in sorted(target_dir.rglob("*.lean")):
+            ERRORS.append(f"prohibited hand-written Lean file under {folder}/: {lean_file.relative_to(ROOT)}")
 
 for top in ("Klean", "extractor", "solver", "EnvSpec"):
     base = ROOT / top

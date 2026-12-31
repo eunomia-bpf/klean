@@ -1,4 +1,5 @@
 import Solver.AxiomGate
+import Solver.Core
 import Solver.Flow
 import Solver.FlowCheck
 import Solver.Llvm.Summary
@@ -23,6 +24,22 @@ open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
+    ``Solver.Core.Steps.single,
+    ``Solver.Core.Steps.trans,
+    ``Solver.Core.Reachable.step,
+    ``Solver.Core.Reachable.invariant_induction,
+    ``Solver.Core.GhostErasure.erase_steps,
+    ``Solver.Core.GhostErasure.lift_steps,
+    ``Solver.Core.ForwardSim.sound_steps,
+    ``Solver.Core.ForwardSim.sound_safety,
+    ``Solver.Core.ForwardSim.comp,
+    ``Solver.Core.View.sound_reachable,
+    ``Solver.Core.View.sound_certificate,
+    ``Solver.Core.View.frameLift_sound,
+    ``Solver.Core.View.product_sound,
+    ``Solver.Core.dischargeAssumption,
+    ``Solver.Core.contract_discharge_sound,
+    ``Solver.Core.semantic_certificate_compose,
     ``Klean.Llvm.equiv_of_eq,
     ``Klean.Flow.checkInv_sound,
     ``Klean.Flow.checkInv_step,

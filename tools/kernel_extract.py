@@ -9,8 +9,10 @@ reports whole-kernel extraction coverage, per-function AST hashes, call graph,
 inline-asm and atomic counts. The JSON `gep_fields` list records resolved
 struct member paths with bit offsets relative to the struct. Byte offsets
 through anonymous structures use the promoted C member name. Constant array
-subscripts stay on the member, e.g. ["table[1][2]", "value"]. These are
-debug annotations only and do not affect execution or function hashes.
+subscripts stay on the member, e.g. ["table[1][2]", "value"]. A "dbg_load"
+path uses the declared pointee type of a loaded pointer. Its offset is
+relative to that pointee. These are debug annotations only and do not
+affect execution or function hashes.
 
 Usage:
   python3 tools/kernel_extract.py --build-dir /path/to/build \
@@ -729,6 +731,8 @@ DEBUG_BINDING = re.compile(
     r'(%[\w.$-]+), (?:metadata )?(!\d+), (?:metadata )?!DIExpression\(\)')
 DEBUG_ASSIGN = re.compile(
     r'(?:#dbg_assign|(?:tail )?call void @llvm\.dbg\.assign)\((.*)\)')
+POINTER_LOAD = re.compile(
+    r'load (?:atomic )?(?:volatile )?ptr, ptr (%[\w.$-]+)(?=,| |$)')
 QUALIFIERS = {"DW_TAG_typedef", "DW_TAG_const_type", "DW_TAG_volatile_type",
               "DW_TAG_restrict_type", "DW_TAG_atomic_type"}
 
@@ -758,8 +762,13 @@ class DebugFields:
         self.elements = {}
         self.counts = {}
         self.records = {}
+        # LLVM's default pointer size is 64 bits unless overridden for AS0.
+        self.pointer_bits = "64"
         for line in lines:
-            if line.startswith("%"):
+            if line.startswith("target datalayout"):
+                if match := re.search(r'["-]p0?:(\d+):', line):
+                    self.pointer_bits = match[1]
+            elif line.startswith("%"):
                 m = TYPE_RE.match(line)
                 if m:
                     self.types["%" + m[1]] = m[2]
@@ -812,7 +821,43 @@ class DebugFields:
                 else:
                     ref = self.unwrap(ptr.get("baseType"))
             refs.setdefault(reg, set()).add(ref)
-        return {reg: next(iter(ids)) for reg, ids in refs.items() if len(ids) == 1}
+        # Keep conflicts explicit so inference cannot fill them in later.
+        return {reg: next(iter(ids)) if len(ids) == 1 else None for reg, ids in refs.items()}
+
+    def loaded_bindings(self, blocks, bindings):
+        """Follow SSA pointer loads from known storage, independent of block order."""
+        offsets = {}
+        loads = []
+        for _, instructions in blocks:
+            for ins in instructions:
+                result = ins["result"]
+                if not result or result in bindings:
+                    continue
+                if ins["op"] == "gep" and ins["elem"] == "i8" and len(ins["steps"]) == 1:
+                    index = ins["steps"][0][1]
+                    if index.isdigit():
+                        offsets[result] = ins["base"], int(index) * 8
+                elif ins["op"] == "load" and (match := POINTER_LOAD.match(ins["raw"])):
+                    loads.append((result, match[1]))
+
+        uses = {}
+        for result, address in loads:
+            base, bits = offsets.get(address, (address, 0))
+            uses.setdefault(base, []).append((result, bits))
+        pending = [(reg, bindings[reg]) for reg in uses if reg in bindings]
+        inferred = {}
+        while pending:
+            reg, ref = pending.pop()
+            for result, bits in uses.get(reg, ()):
+                if result in inferred:
+                    continue
+                storage = self.locate(ref, bits, pointer=True)
+                if storage:
+                    pointee = self.unwrap(self.node(storage[1]).get("baseType"))
+                    if pointee:
+                        inferred[result] = pointee
+                        pending.append((result, pointee))
+        return inferred
 
     def members(self, ref):
         if ref in self.records:
@@ -855,11 +900,19 @@ class DebugFields:
             return None
         return "".join(subscripts), elem, bits
 
-    def byte_path(self, ref, bits):
+    def locate(self, ref, bits, *, pointer=False):
+        """Find the shortest named path, or descend to an exact pointer slot."""
         path = []
         seen = set()
         while ref and ref not in seen:
             seen.add(ref)
+            if pointer:
+                node = self.node(ref)
+                if node.get("tag") == "DW_TAG_pointer_type":
+                    if (not bits and node.get("size") == self.pointer_bits
+                            and node.get("dwarfAddressSpace", "0") == "0"):
+                        return path, ref
+                    return None
             matches = [(start, size, field) for start, size, field in self.members(ref)
                        if start <= bits < start + size]
             if len(matches) != 1:
@@ -869,6 +922,8 @@ class DebugFields:
                 return None
             bits -= start
             ref = self.unwrap(field.get("baseType"))
+            if pointer and self.node(ref).get("size") != str(size):
+                return None
             if not field.get("name"):
                 # An anonymous struct promotes its members. A union cannot
                 # identify its active alternative from a byte offset.
@@ -877,8 +932,8 @@ class DebugFields:
                     return None
                 continue
             path.append(field["name"])
-            if not bits:
-                return path
+            if not bits and not pointer:
+                return path, ref
             inner = self.node(ref)
             if inner.get("tag") == "DW_TAG_array_type":
                 element = self.array_element(inner, size, bits)
@@ -886,8 +941,8 @@ class DebugFields:
                     return None
                 suffix, ref, bits = element
                 path[-1] += suffix
-                if not bits:
-                    return path
+                if not bits and not pointer:
+                    return path, ref
 
     def typed_path(self, ty, indices):
         # Only use ordinals when every LLVM slot corresponds to one C member.
@@ -939,12 +994,15 @@ class DebugFields:
                 if ty == "i8" and len(steps) == 1 and steps[0][1].isdigit():
                     if bindings is None:
                         bindings = self.bindings(body)
-                    ref = bindings.get(ins["base"])
+                        loaded = self.loaded_bindings(blocks, bindings)
+                    base = ins["base"]
+                    ref = bindings.get(base, loaded.get(base))
                     name = self.node(ref).get("name")
                     bits = int(steps[0][1]) * 8
-                    path = self.byte_path(ref, bits) if name and bits else None
-                    if path:
-                        ins["field"] = dict(struct=name, path=path, offset_bits=bits, via="dbg")
+                    member = self.locate(ref, bits) if name and bits else None
+                    if member:
+                        via = "dbg_load" if base in loaded else "dbg"
+                        ins["field"] = dict(struct=name, path=member[0], offset_bits=bits, via=via)
                 elif (ty.startswith("%struct.") and len(steps) > 1
                       and all(t == "i32" and v.isdigit() for t, v in steps[1:])):
                     result = self.typed_path(ty, [int(v) for _, v in steps[1:]])

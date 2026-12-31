@@ -1,0 +1,10 @@
+# Example binary discipline for non-nested counter increments and decrements.
+[asm_globals]
+__preempt_count = "preempt"
+
+[asm.preemptInc]
+forbid_while = ["pinned"]
+acquire = "pinned"
+
+[asm.preemptDec]
+release = "pinned"

@@ -14,12 +14,12 @@ python3 -m unittest discover -s tests/extractor
 [Aggregate counts](linux-7.4-asm.json) use the same compile database as
 the [whole-kernel scoreboard](../../docs/whole-kernel-scoreboard.md).
 Set `BUILD` to the existing build directory and `WORK` to an empty scratch
-directory. Using fresh IR matters because the extractor reuses existing
-files by path. The input digest includes absolute source paths.
+directory. Use the [counter bindings](preempt.toml) to reproduce the
+original site kinds. The input digest includes absolute source paths.
 
 ```sh
 python3 tools/kernel_extract.py --build-dir "$BUILD" --work-dir "$WORK/ir" \
-  --jobs 4 --asm-jsonl "$WORK/sites.jsonl" &&
+  --jobs 4 --pack tests/extractor/preempt.toml --asm-jsonl "$WORK/sites.jsonl" &&
 python3 tools/asm_discharge.py "$WORK/sites.jsonl" --json "$WORK/report.json" \
   --mapping "$WORK/index.jsonl" --lean-dir "$WORK/proofs"
 ```
@@ -118,6 +118,41 @@ The local cache records the rule names each module can match, even those
 absent from the current pack. Adding, changing or deleting a rule refreshes
 only matching modules. Within them, the exact CFG, invariant, interface,
 definition, direct callee contracts and checker identity determine reuse.
+
+### Binding assembly operands to globals
+
+Pass the same TOML file to both tools with `--pack`. The extractor reads
+only `[asm_globals]` and requires that table when given a pack. Flow also
+needs at least one action or function contract. For example, a library
+can designate a counter and check for a release without a prior acquisition.
+
+```toml
+[asm_globals]
+depth = "preempt"
+
+[asm.preemptInc]
+acquire = "pinned"
+
+[asm.preemptDec]
+release = "pinned"
+```
+
+The key is the exact LLVM symbol spelling without `@`, including any
+LLVM quotes. The binding applies in every unit. The supported role
+`preempt` classifies single x86-64 AT&T GS-relative increment, decrement,
+add, subtract, read, exchange-add, compare-exchange, AND and OR templates.
+The memory constraint referenced by the template must point directly to
+that global. An unbound access stays `unknown`, including when no pack is
+supplied. Existing users of `preempt*` kinds should supply the binding
+when regenerating reports or replaying Flow rules.
+
+The [example](preempt.toml) also forbids nested acquisition. It projects
+increments and decrements onto a binary resource. The other operations
+retain their site kinds but have no actions in this example. This checks
+the projected local paths only. It does not establish counter arithmetic,
+the meaning of a global, or instruction effects. Changing a binding refreshes
+only units whose selected actions change, including transitions to or from
+an `asm.unknown` rule.
 
 `EnvSpec.Flow.check_sound` proves that the guards hold on every finite
 walk from a certified block state. The theorem is about the projected CFG.

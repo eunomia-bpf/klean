@@ -19,6 +19,8 @@ Usage:
 --asm-jsonl streams one EnvSpec.Asm.Site per line with source and function.
 The same sites accompany each function in --emit-lean output. Kinds describe
 instruction syntax only. Unknown templates still require explicit contracts.
+--pack reads the [asm_globals] bindings from a TOML resource pack. Without
+a binding, a GS-relative counter access has no inferred resource role.
 
 Commands in the compilation database are trusted. By default each invocation
 refreshes the selected IR, including when the work directory already exists.
@@ -319,6 +321,58 @@ def asm_text(site):
                   lambda m: "\\" if m[1] == "\\" else chr(int(m[1], 16)), site["text"])
 
 
+def asm_global_rules(table):
+    """Map exact printed LLVM global names (without @) to counter roles."""
+    if not isinstance(table, dict) or not table:
+        raise ValueError("expected a nonempty [asm_globals] table")
+    rules = {}
+    for name, role in table.items():
+        if not re.fullmatch(SYMBOL, name) or role != "preempt":
+            raise ValueError(f"invalid asm_globals binding: {name} = {role!r}")
+        rules["asm_globals", name] = role
+    return rules
+
+
+def asm_selector(site):
+    """Return a syntax selector independent of the currently loaded pack."""
+    fallback = ("asm", site["kind"])
+    if (site["kind"] != "unknown" or site["triple"].partition("-")[0] != "x86_64"
+            or "inteldialect" in site["flags"]):
+        return fallback
+    text = asm_text(site).strip().lower().rstrip(";").strip()
+    if "%gs:" not in text:
+        return fallback
+    # Template slots count register outputs and labels. LLVM call arguments
+    # skip those slots, but do include indirect outputs such as =*m.
+    inputs = iter(site["operands"])
+    for i, constraint in enumerate(site["constraints"].split(",")):
+        if constraint.startswith(("~", "!")) or (
+                constraint.startswith("=") and "*" not in constraint):
+            continue
+        operand = next(inputs, "")
+        if "*" not in constraint or not (symbol := re.search(rf" @({SYMBOL})$", operand)):
+            continue
+        mem = rf"%gs:\${i}"
+        if m := re.fullmatch(rf"(inc|dec)[lq]\s+{mem}", text):
+            op = m[1]
+        elif m := re.fullmatch(rf"(add|sub|xadd|cmpxchg|and|or)[lq]\s+[^,;\n]+,\s*{mem}", text):
+            op = m[1]
+        elif re.fullmatch(rf"mov[lq]\s+{mem},\s*\$\d+", text):
+            op = "read"
+        else:
+            continue
+        return ("asm_globals", symbol[1], op)
+    return fallback
+
+
+def selected_kind(selector, rules):
+    """Only a declared counter can specialize a GS-relative operation."""
+    if selector[0] == "asm":
+        return selector[1]
+    role = rules.get(selector[:2])
+    return role + selector[2].capitalize() if role else "unknown"
+
+
 def asm_kind(site):
     """Decode single-instruction templates in the module's target dialect."""
     arch = site["triple"].partition("-")[0]
@@ -336,24 +390,6 @@ def asm_kind(site):
         if locked:
             return {"xadd": "x86LockXadd", "cmpxchg": "x86LockCmpxchg"}.get(
                 locked[1] or locked[2], "x86LockRmw")
-        # The same per-CPU templates also update unrelated counters. Resolve
-        # the memory constraint to its actual input, skipping register outputs.
-        if "inteldialect" not in site["flags"] and "%gs:" in text:
-            inputs = iter(site["operands"])
-            for i, constraint in enumerate(site["constraints"].split(",")):
-                if constraint.startswith(("~", "!")) or (
-                        constraint.startswith("=") and "*" not in constraint):
-                    continue
-                operand = next(inputs, "")
-                if "*" not in constraint or not operand.endswith(" @__preempt_count"):
-                    continue
-                mem = rf"%gs:\${i}"
-                if m := re.fullmatch(rf"(inc|dec)[lq]\s+{mem}", text):
-                    return "preemptInc" if m[1] == "inc" else "preemptDec"
-                if m := re.fullmatch(rf"(add|sub|xadd|cmpxchg|and|or)[lq]\s+[^,;\n]+,\s*{mem}", text):
-                    return "preempt" + m[1].capitalize()
-                if re.fullmatch(rf"mov[lq]\s+{mem},\s*\$\d+", text):
-                    return "preemptRead"
     elif arch == "aarch64":
         if re.fullmatch(r"(?:\.arch_extension\s+lse\s+)?"
                         r"(?:(?:cas|swp|ld(?:add|clr|eor|set))a?l?|st(?:add|clr|eor|set)l?)"
@@ -963,12 +999,12 @@ def parse_types(text):
     return out
 
 
-def parse_ll(text):
+def parse_ll(text, *, asm_rules=None):
     """Parse all defined functions of a textual LLVM IR module."""
-    return list(iter_functions(text))
+    return list(iter_functions(text, asm_rules=asm_rules))
 
 
-def iter_functions(text):
+def iter_functions(text, *, asm_rules=None):
     """Yield one function at a time for streaming exports."""
     target = TRIPLE.search(text)
     triple = target[1] if target else ""
@@ -1016,6 +1052,12 @@ def iter_functions(text):
             first = next((s for line_ in body if (s := line_.strip())
                           and not s.startswith((";", "#"))), "")
             entry_slot = None if LABEL_RE.match(first) else f"%{next_slot}"
+            if asm_rules:
+                for _, block in blocks:
+                    for ins in block:
+                        if "site" in ins:
+                            site = ins["site"]
+                            site["kind"] = selected_kind(asm_selector(site), asm_rules)
             if debug:
                 debug.annotate(body, blocks)
             # return type: first type token after linkage/calling-convention keywords
@@ -1345,13 +1387,22 @@ def main():
     ap.add_argument("--ccache-dir", help="use a trusted local ccache directory for Clang replay")
     ap.add_argument("--json", default=None)
     ap.add_argument("--asm-jsonl", help="stream all inline assembly sites, including unknowns")
+    ap.add_argument("--pack", help="read [asm_globals] from a TOML resource pack")
     ap.add_argument("--emit-lean", default=None)
     ap.add_argument("--module-name", default="Extracted")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args()
 
-    if args.emit_only and (args.json or args.asm_jsonl or args.emit_lean):
-        ap.error("--emit-only cannot produce parsed outputs")
+    if args.emit_only and (args.json or args.asm_jsonl or args.emit_lean or args.pack):
+        ap.error("--emit-only cannot produce parsed outputs or apply a pack")
+    asm_rules = None
+    if args.pack:
+        import tomllib
+        try:
+            with open(args.pack, "rb") as src:
+                asm_rules = asm_global_rules(tomllib.load(src).get("asm_globals"))
+        except (OSError, ValueError) as err:
+            ap.error(f"--pack: {err}")
     if args.ir_only and args.ccache_dir:
         ap.error("--ir-only does not invoke the compiler")
     if args.jobs < 1:
@@ -1414,7 +1465,7 @@ def main():
         if lean:
             lean.write("import Klean.Llvm.Semantics\nimport EnvSpec.Asm\nopen Klean.Llvm\n\n"
                        f"namespace {args.module_name}\n\n")
-        status = summarize(cc, work, emit_time, args.json, sites, lean)
+        status = summarize(cc, work, emit_time, args.json, sites, lean, asm_rules)
         if emit_fail:
             status = 1
         if lean:
@@ -1422,7 +1473,7 @@ def main():
         return status
 
 
-def summarize(cc, work, emit_time, report_path, sites, lean):
+def summarize(cc, work, emit_time, report_path, sites, lean, asm_rules=None):
     """Stream site records and Lean definitions as each unit is parsed."""
     t1 = time.time()
     total_fns = 0
@@ -1440,7 +1491,7 @@ def summarize(cc, work, emit_time, report_path, sites, lean):
             continue
         tus_parsed += 1
         with open(p, errors="replace") as ir:
-            functions = iter_functions(ir.read())
+            functions = iter_functions(ir.read(), asm_rules=asm_rules)
         for fn in functions:
             total_fns += 1
             if lean:

@@ -32,6 +32,7 @@ def load_pack(path):
     rules = {}
     with path.open("rb") as src:
         data = tomllib.load(src)
+    bindings = extract.asm_global_rules(data.pop("asm_globals")) if "asm_globals" in data else {}
     for section, table in data.items():
         if section not in ("calls", "asm", "functions") or not isinstance(table, dict):
             raise ValueError(f"invalid Flow section: {section}")
@@ -56,7 +57,14 @@ def load_pack(path):
             rules[section, name] = actions
     if not rules:
         raise ValueError("empty Flow pack")
-    return rules
+    return {**rules, **bindings}
+
+
+def lookup(selector, rules):
+    """Use the same effective rule for a cold projection and a cached unit."""
+    if selector[0] == "asm_globals":
+        selector = ("asm", extract.selected_kind(selector, rules))
+    return rules.get(selector)
 
 
 def project(fn, rules, selectors):
@@ -65,7 +73,7 @@ def project(fn, rules, selectors):
     for b, (_, block) in enumerate(fn["blocks"]):
         for ins in block:
             if "site" in ins:
-                key = ("asm", ins["site"]["kind"])
+                key = extract.asm_selector(ins["site"])
             elif ins["op"] in ("call", "callbr", "invoke") and not ins["indirect"]:
                 key = ("calls", ins["callee"])
             else:
@@ -73,7 +81,7 @@ def project(fn, rules, selectors):
                     actions.append((b, "ret"))
                 continue
             selectors.add(key)
-            actions.extend((b, a) for a in rules.get(key, ()))
+            actions.extend((b, a) for a in lookup(key, rules) or ())
     key = ("functions", fn["name"])
     selectors.add(key)
     return actions, rules.get(key)

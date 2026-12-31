@@ -14,7 +14,7 @@ by source path. Regenerate stale IR before running either mode.
 even for leaves. Calls list candidate definitions and counts. Unresolved calls
 (including aliases), indirect calls and ambiguous symbols remain explicit.
 --specs accepts a JSON object mapping external symbols to contract revisions.
---pack selects TOML resource rules for direct calls and EnvSpec.Asm kinds
+--pack selects TOML rules for direct calls, assembly globals and EnvSpec.Asm kinds
 instead of kernel_flow's defaults. See tests/extractor/README.md. Pack
 contracts default to empty entry and exit states.
 Lean processes share a 6656 MiB allocation budget. Use --jobs 1 to give a
@@ -67,7 +67,7 @@ def inputs(work, build):
 
 
 def packed_key(key, selectors, rules):
-    return digest([key, [(s, rules.get(tuple(s))) for s in selectors]])
+    return digest([key, [(s, summary.lookup(tuple(s), rules)) for s in selectors]])
 
 
 def index(db, inputs, stats, rules=None):

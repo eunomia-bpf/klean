@@ -1,0 +1,150 @@
+"""After lake build, run python3 -m unittest discover -s tests/extractor."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "tools"))
+import asm_discharge as D
+import kernel_extract as K
+
+
+def extract(body, target="x86_64"):
+    ir = f'''target triple = "{target}-linux-gnu"
+define void @f(ptr %p, i32 %v) {{
+entry:
+  {body}
+  ret void
+}}
+'''
+    fn, = K.iter_functions(ir)
+    return [dict(source="sample.c", function="f", **site) for site in K.asm_sites(fn)]
+
+
+X86 = r'''call void asm sideeffect "", "~{memory}"()
+  call void asm sideeffect "incq %gs:$0", "=*m,*m"(ptr elementtype(i64) %p, ptr elementtype(i64) %p)
+  %a = call i32 asm "lock;\0A\09xaddl $0, $1", "=r,=*m,0,*m"(ptr elementtype(i32) %p, i32 %v, ptr elementtype(i32) %p)
+  %b = call i32 asm "lock xaddl %0, %1", "=r,=*m,0,*m"(ptr elementtype(i32) %p, i32 %a, ptr elementtype(i32) %p)
+  %c = call i32 asm "lock cmpxchgl $2,$1", "={ax},=*m,r,0,*m"(ptr elementtype(i32) %p, i32 %a, i32 %b, ptr elementtype(i32) %p)
+  %d = call i32 asm "bsfl $1,$0", "=r,r"(i32 %c)
+  %e = call i32 asm "bsrl $1,$0", "=r,r"(i32 %d)
+  %f = call i32 asm "bswap $0", "=r,0"(i32 %e)
+  call void asm "lock btsl $1,$0", "=*m,I,*m"(ptr elementtype(i32) %p, i32 8, ptr elementtype(i32) %p)
+  callbr void asm sideeffect "jmp ${0:l}", "!i"()
+          to label %fall [label %exit]
+fall:
+  call void asm sideeffect "cli", "~{memory}"()
+  br label %exit
+exit:
+  call void asm sideeffect "mfence", "~{memory}"()'''
+
+ARM = r'''%a = call i32 asm "add ${0:w}, ${1:w}, ${2:w}", "=r,r,r"(i32 %v, i32 3)
+  call void asm sideeffect "eor x0,x1,x2", "~{x0}"()
+  call void asm sideeffect "nop", ""()
+  call void asm sideeffect "dmb ish", "~{memory}"()
+  %b = call i32 asm ".arch_extension lse\0A\09ldaddal ${2:w}, ${0:w}, $1", "=r,=*Q,r,*Q"(ptr elementtype(i32) %p, i32 %a, ptr elementtype(i32) %p)'''
+
+
+class DischargeTest(unittest.TestCase):
+    def test_both_isa_steps(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            sites = work / "sites.jsonl"
+            report, index = work / "report.json", work / "index.jsonl"
+            rows = extract(X86) + [dict(row, source="arm.c") for row in extract(ARM, "aarch64")]
+            sites.write_text("".join(json.dumps(row) + "\n" for row in rows))
+            subprocess.run([sys.executable, D.__file__, sites, "--json", report,
+                            "--mapping", index, "--lean-dir", work], check=True)
+            data = json.loads(report.read_text())
+            self.assertEqual(data["counts"], {"sites": 17, "emptyMemoryClobber": 1,
+                                              "x86lean": 8, "LNSym": 3, "PrivAsmTCB": 5})
+            self.assertEqual(data["through_first_callbr"]["sites"], 15)
+            self.assertEqual(data["certificates"], 10)
+            mapped = [json.loads(line) for line in index.read_text().splitlines()]
+            self.assertEqual(len(mapped), len(rows))
+            self.assertEqual(mapped[2]["instruction"], mapped[3]["instruction"])
+            self.assertEqual(mapped[9]["reason"], "callbr")
+            evidence = data["instructions"]
+            gs, xadd, arm = [evidence[mapped[i]["instruction"]] for i in (1, 2, 12)]
+            self.assertIn("seg := some .gs", gs["instr"])
+            self.assertEqual(gs["bytes"], "6548ff06")
+            self.assertIn("lock := true", xadd["instr"])
+            self.assertEqual(xadd["bytes"], "f00fc10e")
+            self.assertEqual(arm["word"], "0x0b020020")
+            self.assertEqual(arm["bytes"], "2000020b")
+            self.assertEqual(evidence[mapped[-1]["instruction"]]["reason"], "lse")
+            self.assertNotIn("theorem", evidence[mapped[-1]["instruction"]])
+
+    def test_unhandled_templates(self):
+        for text in ("lock btl $1,$0", "lock addl $0,$1", "movl $1,$0; cli",
+                     "movl $1,$0; nop", "movl $9,$0", "lock cmpxchg16b $0",
+                     "rdmsr", "mov %cr4,$0", "sti", ".byte 0x90", "movl $1,$0 # comment"):
+            row, = extract(f'call void asm "{text}", "=*m,r"(ptr %p, i32 %v)')
+            with self.subTest(text=text):
+                self.assertIsInstance(D.lower(row), str)
+                self.assertNotEqual(D.lower(row), D.BARRIER)
+        row, = extract('call void asm inteldialect "nop", ""()')
+        self.assertEqual(D.lower(row), "dialect")
+        self.assertEqual(D.lower(dict(row, flags=[], triple="riscv64")), "target")
+
+    def test_reject_incomplete_or_mismatched_encoding(self):
+        case = D.Case("x86_64", "nop", ".nop none")
+        for result in ("[0x90]\n# encoding: [0x90]", "[A]", "[]"):
+            with patch("subprocess.run") as run, self.assertRaises(ValueError):
+                run.return_value.stdout = "# encoding: " + result
+                D.encode(case, "llvm-mc")
+        with self.assertRaisesRegex(ValueError, "round trip"):
+            D.encode(D.Case("x86_64", "nop # extra"), "llvm-mc")
+
+    def test_lean_rejects_wrong_segment_and_bad_word(self):
+        gs = D.lower(extract(X86)[1])
+        arm = D.lower(extract(ARM, "aarch64")[0])
+        source = D.PRELUDE + D.certificate(gs, D.encode(gs, "llvm-mc"), "wrongSegment")
+        source = source.replace("seg := some .gs", "seg := some .fs", 1)
+        source += D.certificate(arm, bytes(4), "badWord")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "Negative.lean"
+            path.write_text(source)
+            result = subprocess.run(["lake", "env", "lean", "-j2", path], cwd=ROOT,
+                                    text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("wrongSegment", result.stdout)
+            self.assertIn("badWord", result.stdout)
+
+    def test_clang_templates(self):
+        source = r'''
+unsigned accumulate(unsigned x, unsigned y, unsigned *p) {
+    unsigned tmp;
+    __asm__("add %w0, %w1, %w2" : "=r"(tmp) : "r"(x), "r"(y));
+    __asm__ volatile("ldaddal %w2, %w0, %1" : "=r"(x), "+Q"(*p) : "r"(tmp) : "memory");
+    return x;
+}
+'''
+        result = subprocess.run(["clang", "-target", "aarch64-linux-gnu", "-march=armv8.1-a+lse",
+                                 "-S", "-emit-llvm", "-O2", "-x", "c", "-", "-o", "-"],
+                                input=source, text=True, capture_output=True, check=True)
+        fn, = K.iter_functions(result.stdout)
+        add, lse = map(D.lower, K.asm_sites(fn))
+        self.assertEqual(add.asm, "add w0, w1, w2")
+        self.assertEqual(lse.asm, "ldaddal w2, w0, [x30]")
+        self.assertEqual(lse.reason, "lse")
+
+    def test_replay_keeps_build_dependencies_intact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "test.c").write_text('void test(void) { __asm__("nop"); }')
+            (p / "test.d").write_text("unchanged")
+            for flags in ("-Wp,-MMD,test.d", "-MMD -MF test.d -MT test.o"):
+                cmd = f"clang {flags} -c -o test.o test.c"
+                self.assertEqual(K.emit_ll(cmd, p, str(p / "out.ll")), (0, ""))
+                self.assertEqual((p / "test.d").read_text(), "unchanged")
+                self.assertFalse((p / "test.o").exists())
+                self.assertIn('asm sideeffect "nop"', (p / "out.ll").read_text())
+
+
+if __name__ == "__main__":
+    unittest.main()

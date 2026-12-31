@@ -558,7 +558,7 @@ def compile_case(build, out, case, linked, symbols):
 
 
 def certificate(graph, cases):
-    lines = ["import Buffer", "import Inode", "import Timer", "import Spin", "import Hook", "import Device",
+    lines = ["import Buffer", "import Inode", "import Timer", "import Spin", "import Hook", "import Major",
              "open Snapshot Klean.Flow", graph,
              "theorem devices_match : devices = Device.reviewed := by decide",
              "theorem hooks_match : hooks = Hook.reviewed := by decide",
@@ -734,6 +734,7 @@ theorem {name} :
                   "timer_match", "timer_locks", "timer_shutdown", "irq_match", "nested_lock"])
     names.extend(["hooks_match", "hook_locked", "hook_shutdown"])
     names.extend(["devices_match", "device_init", "device_release"])
+    names.extend(["device_order", "device_search", "device_roundtrip"])
     lines.append("""theorem device_init {ds t m us u ptr}
     (valid : Device.isError ptr = false)
     (path : Device.register devices.reserve 0 [] 0 ds = some (25,t,m))
@@ -744,6 +745,10 @@ theorem {name} :
     (t = Device.published ∧ u = ["register","save"] ∧ m.toNat ≤ 511) := by
   rw [devices_match] at path wrap
   exact Device.outcome valid path wrap
+
+theorem device_order : ∀ a ∈ goodData.errors ++ [goodData.success ++ goodData.exitTrace],
+      "acq:dev" ∈ a → a.count "rel:dev" = 1 ∧
+      a.drop (a.length - 3) = ["rel:timer","rel:dev","rel:label"] := by decide
 
 theorem device_release {t ds u us v} {m : Device.Word} (ptr : BitVec 64)
     (before after : List Device.Node) (buckets : Nat → List Device.Node)
@@ -760,18 +765,44 @@ theorem device_release {t ds u us v} {m : Device.Word} (ptr : BitVec 64)
     t.drop (t.length - 3) = ["rel:timer","rel:dev","rel:label"] ∧
     Device.release devices (Device.number m) buckets =
       some (⟨ptr.toNat,⟨m,0,1⟩⟩,before ++ after) := by
-  have paths : ∀ a ∈ goodData.errors ++ [goodData.success ++ goodData.exitTrace],
-      "acq:dev" ∈ a → a.count "rel:dev" = 1 ∧
-      a.drop (a.length - 3) = ["rel:timer","rel:dev","rel:label"] := by decide
   have outcome := device_init valid init wrap
   rw [devices_match] at wrap ⊢
   rw [success] at wrap
   have saved : u = ["register","save"] := Device.allocated wrap
-  obtain ⟨once, order⟩ := paths t path reserved
+  obtain ⟨once, order⟩ := device_order t path reserved
   rcases outcome with failure | ⟨published, _, limit⟩
   · simp [saved] at failure
   · exact ⟨published, saved, once, order,
       Device.released limit ptr.toNat before after buckets linked unique⟩
+
+theorem device_search (buckets : Device.Buckets) :
+    Device.register devices.reserve 0 [] 0 (Device.successors devices.reserve buckets) =
+      some (Device.terminal (Device.choose devices.reserve buckets Device.candidates).2) := by
+  rw [devices_match]
+  exact Device.reservation buckets
+
+/-- The snapshot obtained the number and the selected bucket stays
+    unchanged until rollback or unload. Compute the actual insertion point. -/
+theorem device_roundtrip {t us u m} (ptr : BitVec 64) (buckets : Device.Buckets)
+    (path : t ∈ goodData.errors ++ [goodData.success ++ goodData.exitTrace])
+    (reserved : "acq:dev" ∈ t)
+    (valid : Device.isError ptr = false)
+    (selected : (Device.choose devices.reserve buckets Device.candidates).2 = some m)
+    (wrap : Entry.run devices.alloc (fun _ => some (Device.isError ptr)) 0 [] us = some (3,u)) :
+    (∀ n ∈ buckets (Device.index m), n.key.major ≠ m) ∧
+    Device.register devices.reserve 0 [] 0 (Device.successors devices.reserve buckets) =
+      some (25,Device.published,m) ∧
+    u = ["register","save"] ∧ t.count "rel:dev" = 1 ∧
+    t.drop (t.length - 3) = ["rel:timer","rel:dev","rel:label"] ∧
+    Device.release devices (Device.number m) (Device.publish buckets m ptr.toNat) =
+      some (Device.record m ptr.toNat, buckets (Device.index m)) := by
+  have init := device_search buckets
+  rw [selected] at init
+  rw [devices_match] at init selected wrap ⊢
+  rw [valid] at wrap
+  obtain ⟨once, order⟩ := device_order t path reserved
+  exact ⟨(Device.fresh_major selected).2, init, Device.allocated wrap, once, order,
+    Device.roundtrip ptr.toNat selected⟩
 
 theorem hook_locked {bs} (walk : WalkFrom hooks.read.graph 0 bs)
     (callback : bs.getLast! = 3) :
@@ -914,7 +945,7 @@ theorem no_copy_in (q s) : ¬Buffer.Reach routing goodData q 17 s := by
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  let audit ← Klean.auditProofModules [`Snapshot, `Rundown, `Buffer, `Entry, `Reclaim, `Inode, `Timer, `Spin, `Hook, `Device]
+  let audit ← Klean.auditProofModules [`Snapshot, `Rundown, `Buffer, `Entry, `Reclaim, `Inode, `Timer, `Spin, `Hook, `Device, `Major]
   IO.println audit.summary
   for n in [%s] do
     unless Klean.constantOk env n do throwError "AxiomGate failed for {n}"
@@ -943,7 +974,7 @@ def main():
     lean_path = subprocess.check_output(["lake", "env", "printenv", "LEAN_PATH"],
                                         cwd=ROOT, text=True).strip()
     env = dict(os.environ, LEAN_PATH=str(out) + os.pathsep + lean_path)
-    for name in ("Snapshot", "Rundown", "Buffer", "Entry", "Reclaim", "Inode", "Timer", "Spin", "Hook", "Device"):
+    for name in ("Snapshot", "Rundown", "Buffer", "Entry", "Reclaim", "Inode", "Timer", "Spin", "Hook", "Device", "Major"):
         subprocess.run(["lean", "-o", out / f"{name}.olean", f"{name}.lean"],
                        cwd=HERE, env=env, check=True)
     subprocess.run(["lean", proof], cwd=ROOT, env=env, check=True)

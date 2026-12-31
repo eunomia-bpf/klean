@@ -1,5 +1,6 @@
 """Project the pinned BPF ID helpers onto their guarded access graphs."""
 
+import json
 import subprocess
 import sys
 import tomllib
@@ -9,6 +10,7 @@ import kernel_extract
 import kernel_flow
 
 SPEC = tomllib.loads((replay.HERE / "idr.toml").read_text())
+SPEC["irqsave"] = replay.PACK["irqsave"]
 
 
 def calls(fn):
@@ -31,9 +33,10 @@ def calls(fn):
 
 def strip_bh(name, sites):
     (first, disable), *inner, (last, enable) = sites
-    if (disable["callee"] != SPEC["rt_bh"]["disable"] or
-            enable["callee"] != SPEC["rt_bh"]["enable"] or
-            not disable["args"] or disable["args"] != enable["args"] or
+    if (disable["callee"] != SPEC["rt_bh"]["acquire"] or
+            enable["callee"] != SPEC["rt_bh"]["release"] or
+            len(disable["args"]) != 2 or disable["args"][1] != str(SPEC["rt_bh"]["count"]) or
+            disable["args"] != enable["args"] or
             first != inner[0][0] or last != inner[-1][0]):
         raise ValueError(f"{name}: mismatched BH pair")
     return inner
@@ -43,6 +46,19 @@ def with_returns(fn, actions):
     cfg = kernel_flow.cfg_of_fn(fn)
     actions.extend((b, a) for b, a in cfg["actions"] if a == "ret")
     return dict(cfg, actions=sorted(actions, key=lambda pair: pair[0]))
+
+
+def guard_actions(fn, cfg):
+    """Read interrupt transitions from the original calls, including the RT BH pair."""
+    fd = SPEC["map_fd"]
+    events = {fd["lookup"]: "access", fd["inc"]: "inc", fd["fd"]: "fd", fd["put"]: "put"}
+    for variant, token in SPEC["guards"].items():
+        events[SPEC[variant]["acquire"]] = "acq:" + token
+        events[SPEC[variant]["release"]] = "rel:" + token
+    events.update({access: "access" for _, _, access, _ in SPEC["functions"].values()})
+    actions = [(b, events[ins["callee"]]) for b, ins in calls(fn) if ins["callee"] in events]
+    actions.extend((b, a) for b, a in cfg["actions"] if a == "ret")
+    return sorted(actions, key=lambda pair: pair[0])
 
 
 def project(fn, rt):
@@ -160,9 +176,9 @@ def extract(work, commands, options):
     if enabled != (SPEC["source"] in commands):
         raise ValueError("BPF ID source selection disagrees with Kconfig")
     if not enabled:
-        return {}, None
+        return {}, None, {}
     path = kernel_extract.ll_path(work / "ir", commands[SPEC["source"]])
-    graphs = {}
+    graphs, guards = {}, {}
     fd = SPEC["map_fd"]["function"]
     required = set(SPEC["functions"]) | {fd}
     rt = options.get("CONFIG_PREEMPT_RT") == "y"
@@ -173,11 +189,12 @@ def extract(work, commands, options):
                 if name in graphs:
                     raise ValueError(f"duplicate helper {name}")
                 graphs[name] = project_map_fd(fn, rt) if name == fd else project(fn, rt)
+                guards[name] = guard_actions(fn, graphs[name])
     missing = required - graphs.keys()
     if missing:
         raise ValueError(f"missing ID helpers: {sorted(missing)}")
     fd_graph = graphs.pop(fd)
-    return graphs, fd_graph
+    return graphs, fd_graph, guards
 
 
 def atomic_conflicts(rt, graphs):
@@ -199,15 +216,22 @@ def atomic_conflicts(rt, graphs):
     return paths
 
 
+def lean_guards(actions):
+    return "[" + ", ".join(f"({b}, {json.dumps(a)})" for b, a in actions) + "]"
+
+
 def prove(reports):
-    if {rt for rt, graphs, _, _ in reports if graphs} != {False, True}:
+    if {rt for rt, graphs, _, _, _ in reports if graphs} != {False, True}:
         raise ValueError("both RT and non-RT ID graphs are required")
     source = [(replay.HERE / "Idr.lean").read_text(), "open Klean.Flow LinuxIdr"]
-    for i, (rt, graphs, conflicts, fd) in enumerate(reports):
+    for i, (rt, graphs, conflicts, fd, guards) in enumerate(reports):
         if conflicts.keys() - graphs.keys():
             raise ValueError("atomic conflict without an ID graph")
         if bool(graphs) != (fd is not None):
             raise ValueError("inconsistent map FD coverage")
+        required = set(graphs) | ({SPEC["map_fd"]["function"]} if fd is not None else set())
+        if guards.keys() != required:
+            raise ValueError("inconsistent interrupt guard coverage")
         mode = str(rt).lower()
         if fd is not None:
             source.append(kernel_flow.lean_cfg(f"{i}_map_fd", fd))
@@ -217,10 +241,11 @@ def prove(reports):
 theorem replay_{i}_map_fd :
     FdResult {mode} cfg_{i}_map_fd ∧
     ReferenceResult {mode} cfg_{i}_map_fd [{branches}]
-      {spec['miss_errno']} {spec['error_threshold']} := by
+      {spec['miss_errno']} {spec['error_threshold']} ∧
+    GuardResult cfg_{i}_map_fd {lean_guards(guards[spec["function"]])} (some .bh) := by
   have matchGraph : cfg_{i}_map_fd = mapFdGraph {mode} := by rfl
   rw [matchGraph]
-  exact ⟨mapFd {mode}, references {mode}⟩
+  exact ⟨mapFd {mode}, references {mode}, fdInterrupts {mode}⟩
 
 open Lean in
 #eval show CoreM Unit from do
@@ -228,16 +253,18 @@ open Lean in
 """)
         for name, cfg in graphs.items():
             key = f"{i}_{name}"
-            shape = SPEC["functions"][name][3]
+            _, variant, _, shape = SPEC["functions"][name]
             path = f"(some {conflicts[name]})" if name in conflicts else "none"
             source.append(kernel_flow.lean_cfg(key, cfg))
             source.append(f"""
 theorem replay_{key} :
     Safe (lower {mode} false cfg_{key}) [] ∧
-    AtomicResult (lower {mode} true cfg_{key}) {path} := by
+    AtomicResult (lower {mode} true cfg_{key}) {path} ∧
+    GuardResult cfg_{key} {lean_guards(guards[name])} (provided {mode} .{variant}) := by
   have matchGraph : cfg_{key} = graph .{shape} := by rfl
   rw [matchGraph]
-  exact ⟨safe .{shape} {mode}, atomicResult .{shape} {mode}⟩
+  exact ⟨safe .{shape} {mode}, atomicResult .{shape} {mode},
+         interrupts .{shape} (provided {mode} .{variant})⟩
 
 open Lean in
 #eval show CoreM Unit from do

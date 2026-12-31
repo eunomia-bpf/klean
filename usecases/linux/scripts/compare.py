@@ -118,7 +118,7 @@ def main():
     clang = subprocess.check_output(["clang", "--version"], text=True).splitlines()[0]
     reports = []
     idr_reports = []
-    profiles = list(verify.PIN["fragments"])
+    profiles = list(verify.PROFILES)
     profiles.remove("minimal-boot")
     for profile in ["minimal-boot", *profiles]:
         with tempfile.TemporaryDirectory(prefix="klean-sample-") as temp:
@@ -129,16 +129,18 @@ def main():
             entries = sample(db, src, build, work, sources)
             flags = probe_flags(entries[0], build)
             config["bounds"] = bounds(src, work, flags)
-            locks = replay.extract(work, options, [*flags, "-c", "-o", "locks.o",
-                                                   str(replay.HERE / "locks.c")])
+            # Use the exported migration calls for the probes. Built-in code
+            # inlines scheduler internals from linux/sched.h instead.
+            command = [*flags, "-DMODULE", "-c", "-o", "locks.o", str(replay.HERE / "locks.c")]
+            locks = replay.extract(work, options, command)
             reports.append(locks)
             hashes = {}
             result = verify.analyze(src, build, work, args.jobs,
                                     entries=entries, hashes=hashes)
             commands = json.loads((work / verify.CONFIG["compile_commands"]).read_text())
-            graphs, fd = idr.extract(work, dict(zip(sources, commands, strict=True)), options)
+            graphs, fd, guards = idr.extract(work, dict(zip(sources, commands, strict=True)), options)
             conflicts = idr.atomic_conflicts(locks["preempt_rt"], graphs)
-            idr_reports.append((locks["preempt_rt"], graphs, conflicts, fd))
+            idr_reports.append((locks["preempt_rt"], graphs, conflicts, fd, guards))
             if profile == "minimal-boot":
                 base_graphs = graphs
                 base_options, base_hashes = options, hashes
@@ -146,12 +148,14 @@ def main():
                 raise ValueError(f"{profile}: ID control flow differs from minimal")
             print(json.dumps({
                 "scope": "fixed-sample", "locks": locks, "sources": sources,
-                "map_fd_graph": fd, "idr_graphs": graphs, "idr_atomic_conflicts": conflicts,
+                "map_fd_graph": fd, "idr_graphs": graphs,
+                "idr_guards": guards, "idr_atomic_conflicts": conflicts,
                 "commit": verify.PIN["commit"],
                 "build_config_sha256": baseline["config_sha256"], "clang": clang, **config,
                 "options_vs_minimal": delta(base_options, options),
                 "functions_vs_minimal": delta(base_hashes, hashes), **result,
             }), flush=True)
+    replay.check_matrix(reports)
     if args.lean:
         replay.prove(reports)
         idr.prove(idr_reports)

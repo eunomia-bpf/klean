@@ -229,11 +229,94 @@ theorem missingRelease (rt success : Bool) :
   · cases rt <;> cases success <;> repeat' first | exact .here _ | refine .step (by decide) ?_
   · cases rt <;> cases success <;> decide
 
+/- Separate the two interrupt contracts from lock ownership. In particular
+the RT irqsave expansion has no hard IRQ transitions. A BH pair has its
+own token, even when it surrounds a potentially blocking RT acquisition. -/
+inductive Guard where
+  | irq | bh
+  deriving DecidableEq
+
+def Guard.token : Guard → String
+  | .irq => "irq"
+  | .bh => "bh"
+
+inductive Variant where
+  | irqsave | bh
+
+def provided (rt : Bool) : Variant → Option Guard
+  | .irqsave => if rt then none else some .irq
+  | .bh => some .bh
+
+abbrev Sites := List (Nat × String)
+
+def intervals (g : Cfg) (held : Option Guard) : Sites :=
+  g.actions.flatMap fun (b, a) =>
+    match a with
+    | "lock" => held.toList.map fun k => (b, "acq:" ++ k.token)
+    | "unlock" => held.toList.map fun k => (b, "rel:" ++ k.token)
+    | _ => [(b, a)]
+
+/- Borrow the requested token at each registry operation and reference
+attempt. With no request, only balance and restoration are checked. -/
+def requireAtAccess (g : Cfg) (sites : Sites) (request : Option Guard) : Cfg :=
+  { g with actions := sites.flatMap fun (b, a) =>
+      match a, request with
+      | "access", some k | "inc", some k =>
+        [(b, "rel:" ++ k.token), (b, "acq:" ++ k.token)]
+      | _, _ => [(b, a)] }
+
+def GuardResult (g : Cfg) (sites : Sites) (held : Option Guard) : Prop :=
+  sites = intervals g held ∧
+    ∀ request, Safe (requireAtAccess g sites request) [] ↔ request = none ∨ request = held
+
+theorem interrupts (s : Shape) (held : Option Guard) :
+    GuardResult (graph s) (intervals (graph s) held) held := by
+  refine ⟨rfl, fun request => ?_⟩
+  let g := requireAtAccess (graph s) (intervals (graph s) held) request
+  constructor
+  · intro safe
+    have walk : WalkFrom g g.entry (lockPath s) := by
+      cases s
+      · exact .step (by change (0, 1) ∈ (graph .removeId).edges; decide) (.here 1)
+      · exact .here 0
+      · exact .here 0
+    obtain ⟨_, ok⟩ := (safe _ walk).1
+    have necessary : (foldEffects g (lockPath s) []).isSome = true →
+        request = none ∨ request = held := by
+      rcases held with _ | (_ | _) <;> rcases request with _ | (_ | _) <;> cases s <;> decide
+    exact necessary (congrArg Option.isSome ok)
+  · intro valid
+    let inv : Inv := Array.ofFn fun i : Fin (graph s).n =>
+      some (match s with
+        | .removeId => []
+        | _ => if i.val == 0 then [] else held.toList.map Guard.token)
+    apply sound _ _ inv (by change (graph s).entry < (graph s).n; cases s <;> decide)
+    rcases valid with h | h <;> rw [h] <;> rcases held with _ | (_ | _) <;> cases s <;> decide
+
+theorem fdInterrupts (rt : Bool) :
+    GuardResult (mapFdGraph rt) (intervals (mapFdGraph rt) (some .bh)) (some .bh) := by
+  refine ⟨rfl, fun request => ?_⟩
+  let g := requireAtAccess (mapFdGraph rt) (intervals (mapFdGraph rt) (some .bh)) request
+  constructor
+  · intro safe
+    have walk : WalkFrom g g.entry [0, 1, 2, 3] := by
+      repeat' first | exact .here _ | refine .step (by simp [g, requireAtAccess, mapFdGraph]) ?_
+    obtain ⟨_, ok⟩ := (safe _ walk).1
+    have necessary : (foldEffects g [0, 1, 2, 3] []).isSome = true →
+        request = none ∨ request = some .bh := by
+      rcases request with _ | (_ | _) <;> cases rt <;> decide
+    exact necessary (congrArg Option.isSome ok)
+  · intro valid
+    let inv : Inv := Array.ofFn fun i : Fin 10 =>
+      some (if i.val == 4 || i.val == 5 then ["bh"] else [])
+    apply sound _ _ inv (by change 0 < 10; decide)
+    rcases valid with rfl | rfl <;> cases rt <;> decide
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for c in [``access_requires_lock, ``sound, ``safe, ``bypass, ``atomicResult,
-            ``fdGuards, ``mapFd, ``references, ``missingRelease] do
+            ``fdGuards, ``mapFd, ``references, ``missingRelease, ``interrupts, ``fdInterrupts] do
     unless Klean.constantOk env c do throwError "AxiomGate failed on {c}"
 
 end LinuxIdr

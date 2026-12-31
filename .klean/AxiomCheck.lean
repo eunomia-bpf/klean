@@ -47,6 +47,8 @@ open Lean
     ``Klean.Lifecycle.full_lifecycle,
     ``Klean.Conformance.vectors_check,
     ``Klean.Conformance.vector_agrees,
+    ``Klean.Lifecycle.lookup_commute,
+    ``Klean.Lifecycle.attach_lookup_commute,
     ``Klean.Tactics.add_u32,
     ``Klean.Tactics.or_u32,
     ``Klean.Tactics.cmp_eq_u32,

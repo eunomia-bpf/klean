@@ -39,20 +39,38 @@ def check(project):
 import VerifyBundle.Entry.EntryProg
 theorem entry : VerifyBundle.Entry.EntrySrc.fn_main.fnParams.length = 0 := rfl
 """)
-    config = 'compile_commands = "commands.json"\nproofs = "proofs"\n'
+    config = """compile_commands = 'commands #1,rev=2.json' # relative to the project
+proofs = "proofs"
+proof_store = "store #1,rev=2"
+"""
     (project / ".klean.toml").write_text(config)
-    db = project / "commands.json"
+    db = project / "commands #1,rev=2.json"
     argv = ["cc", "-I", "include dir", "-DDISABLED", "-U", "DISABLED",
             "-include", "forced header.h", "-D", "VALUE=1 + 2", "-O2", "-g",
             "-MMD", "-MF", "entry.d", "-c", "../entry.c", "-o", "entry.o"]
     entry = {"directory": build.name, "file": "../entry.c", "arguments": argv}
     db.write_text(json.dumps([entry]))
     verify("--update-store")
-    store = project / "proofs/ast-hashes.json"
+    store = project / "store #1,rev=2/ast-hashes.json"
     saved = store.read_bytes()
     assert json.loads(saved)["functions"][0]["target"] == "entry.c"
 
-    (project / ".klean.toml").write_text(config + 'targets = ["entry.c"]\n')
+    # Invalid settings must fail before extraction, even during a store update.
+    for extra, message in [
+        ('[other]\ntargets = ["entry.c"]', "unknown key other"),
+        ('"compile_commands" = "other.json"', "cannot redefine value key `compile_commands`"),
+        ('targets = ["entry.c", 2]', "key targets: expected string"),
+        ('targets = ["entry.c"', "unexpected end of input"),
+        (r'targets = ["entry.c\u0000other"]', "key targets: unexpected NUL"),
+        ('env_packs = [true]', "key env_packs: expected string"),
+        ('backend = ["llvm"]', "key backend: expected string"),
+        ('target = "entry.c"', "unknown key target"),
+    ]:
+        (project / ".klean.toml").write_text(config + extra + "\n")
+        verify("--update-store", failure=message)
+        assert saved == store.read_bytes()
+
+    (project / ".klean.toml").write_text(config + 'targets = "entry.c"\n')
     other = {"directory": str(build), "file": "entry.c", "command": "cc -c entry.c"}
     quoted = {"directory": str(build), "file": str(project / "entry.c"),
               "command": shlex.join(argv)}
@@ -73,8 +91,6 @@ theorem entry : VerifyBundle.Entry.EntrySrc.fn_main.fnParams.length = 0 := rfl
     verify("--update-store", failure="missing argument for -D")
     db.unlink()
     verify("--update-store", failure="missing compilation database")
-    (project / ".klean.toml").write_text(config + 'compile_commands = "other.json"\n')
-    verify("--update-store", failure="duplicate key compile_commands")
     assert saved == store.read_bytes()
 
 

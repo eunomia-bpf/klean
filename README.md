@@ -77,6 +77,29 @@ the mounted project. Run the composite step tests with Python 3.9+ and PyYAML
 using `python3 examples/ci/test.py` or
 `python3 examples/ci/test.py --image klean-verify:latest`.
 
+## Configure verification
+
+Both backends read a flat TOML file. Run `klean verify --config FILE` from
+the project root. The default file is `.klean.toml`. Here is a Csyntax
+configuration for the [multi-file example](examples/multi).
+
+```toml
+compile_commands = "compile_commands.json"
+targets = [
+  "src/add.c",
+  "src/hex.c",
+]
+proofs = "proofs"
+proof_store = "proofs"
+```
+
+Use quoted strings for paths. A single target can be a string or a
+one-element array. Comments and trailing commas are allowed in multiline
+arrays. Characters such as `#`, `,` and `=` inside a quoted path are part
+of the filename. The verifier rejects tables, unknown or duplicate keys,
+invalid value types and embedded NUL characters before extraction or any
+proof store update. Diagnostics identify the file, line and column.
+
 ## Verify C directly in CI
 
 After the build, run the ring-buffer example from the repository root.

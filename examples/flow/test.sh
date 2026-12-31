@@ -26,6 +26,13 @@ grep -Fq '2 kernel-checked Flow certificates, 0 findings' klean-summary.md
 grep -Fq 'emptyMemoryClobber' .klean/work/verify/asm.jsonl
 test "$(cat critical.d)" = keep
 test "$(cat critical.o)" = keep
+{ echo '[other]'; cat .klean.toml; } > table.toml
+reject 'table.toml:1:0: unknown key other' --config table.toml
+cat > nul.toml <<'EOF'
+backend = "llvm"
+compile_commands = "compile_commands.json\u0000other"
+EOF
+reject 'key compile_commands: unexpected NUL' --config nul.toml
 reject 'cannot use Csyntax' --update-store
 sed 's/critical.c/missing.c/' .klean.toml > missing.toml
 reject 'missing compile commands' --config missing.toml
@@ -63,8 +70,14 @@ reject 'LLVM extraction failed' --flow-report
 grep -Fq 'Verification incomplete' klean-summary.md
 
 # Replay an explicit IR target without a compilation database.
-clang -O1 -S -emit-llvm "$here/critical.c" -o fresh.ll
-printf 'backend = "llvm"\ntargets = ["fresh.ll"]\n' > ir.toml
-"$cli" verify --config ir.toml
-echo 'invalid IR' >> fresh.ll
+clang -O1 -S -emit-llvm "$here/critical.c" -o 'fresh #1,rev=2.ll'
+cat > ir.toml <<'EOF'
+backend = 'llvm'
+targets = [
+    "fresh \u00231,rev=2.ll", # one path
+]
+EOF
+"$cli" verify --config "$work/ir.toml"
+grep -Fq 'fresh #1,rev=2.ll' .klean/work/verify/flow.jsonl
+echo 'invalid IR' >> 'fresh #1,rev=2.ll'
 reject 'LLVM extraction failed' --config ir.toml

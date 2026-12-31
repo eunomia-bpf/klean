@@ -1,4 +1,6 @@
 import Lean
+import Lake.Toml.Load
+import Lake.Toml.Decode
 import Lean.Data.Json
 import Klean.AxiomGate
 import Klean.Frontend.Extract
@@ -41,60 +43,58 @@ structure Config where
   errors : List String := []
   deriving Repr
 
-def stripSpace (s : String) : String := s.trimAscii.toString
+private def proofKeys : List Name := [`env_packs, `specs, `proofs, `proof_store]
 
-def unquote (s : String) : String :=
-  let s := stripSpace s
-  if s.length >= 2 && s.startsWith "\"" && s.endsWith "\"" then
-    (s.drop 1 |>.dropEnd 1).toString
-  else if s.length >= 2 && s.startsWith "[" && s.endsWith "]" then
-    ((s.drop 1).dropEnd 1).toString
-  else s
+/-- A single quoted target or pack also denotes a one-element list. -/
+private def strings (table : Lake.Toml.Table) (key : Name) : Lake.Toml.DecodeM (List String) := do
+  if let some (.string _ s) := table.find? key then return [s]
+  let values : Array String ← Lake.Toml.tryDecode (table.decodeD key #[])
+  return values.toList
 
-def splitList (s : String) : List String :=
-  let s := stripSpace s
-  let inner := if s.startsWith "[" && s.endsWith "]" then (s.drop 1 |>.dropEnd 1).toString else s
-  if stripSpace inner == "" then []
-  else (inner.splitOn ",").map (fun x => unquote x)
+private def decodeConfig (table : Lake.Toml.Table) : Lake.Toml.DecodeM Config := do
+  let defaults : Config := {}
+  let keys := [`backend, `compile_commands, `targets] ++ proofKeys
+  for (key, value) in table.items do
+    unless keys.contains key do
+      Lake.Toml.logDecodeErrorAt value.ref s!"unknown key {key}"
+      continue
+    -- Escaped NUL is valid TOML, but file and process APIs truncate at NUL.
+    let values := match value with
+      | .array _ xs => xs
+      | v => #[v]
+    for v in values do
+      if let .string ref s := v then
+        if s.contains '\x00' then
+          Lake.Toml.logDecodeErrorAt ref s!"key {key}: unexpected NUL in string"
+  return {
+    backend := ← Lake.Toml.tryDecode (table.decode? `backend)
+    hasProofSettings := proofKeys.any (table.contains ·)
+    compileCommands := ← Lake.Toml.tryDecode (table.decodeD `compile_commands defaults.compileCommands)
+    requireCommands := table.contains `compile_commands
+    targets := ← strings table `targets
+    envPacks := ← strings table `env_packs
+    specs := ← Lake.Toml.tryDecode (table.decodeD `specs "")
+    proofs := ← Lake.Toml.tryDecode (table.decodeD `proofs "")
+    proofStore := ← Lake.Toml.tryDecode (table.decodeD `proof_store defaults.proofStore)
+  }
 
-/-- Parse the subset of TOML used by `.klean.toml`: `key = "str"` or
-`key = ["str", ...]`, with comments. -/
-def parseConfig (txt : String) : Config := Id.run do
-  let mut c : Config := {}
-  let mut keys : List String := []
-  for rawLine in txt.splitOn "\n" do
-    let line0 := match rawLine.splitOn "#" with
-      | x :: _ => x
-      | [] => ""
-    let line := stripSpace line0
-    if line.isEmpty || line.startsWith "[" then continue
-    match line.splitOn "=" with
-    | [k, v] =>
-        let key := stripSpace k
-        if keys.contains key then
-          c := { c with errors := c.errors ++ [s!"duplicate key {key}"] }
-          continue
-        keys := key :: keys
-        let val := stripSpace v
-        if ["env_packs", "specs", "proofs", "proof_store"].contains key then
-          c := { c with hasProofSettings := true }
-        match key with
-        | "backend" => c := { c with backend := some (unquote val) }
-        | "compile_commands" => c := { c with compileCommands := unquote val }
-        | "targets" => c := { c with targets := splitList val }
-        | "env_packs" => c := { c with envPacks := splitList val }
-        | "specs" => c := { c with specs := unquote val }
-        | "proofs" => c := { c with proofs := unquote val }
-        | "proof_store" => c := { c with proofStore := unquote val }
-        | _ => c := { c with errors := c.errors ++ [s!"unknown key {key}"] }
-    | _ => c := { c with errors := c.errors ++ [s!"bad line: {line}"] }
-  return { c with requireCommands := keys.contains "compile_commands" }
+/-- Parse the flat verification schema with the toolchain's TOML reader.
+Discard partially decoded settings on error, before selecting a backend. -/
+def parseConfig (txt : String) (fileName := ".klean.toml") : IO Config := do
+  let ctx := Parser.mkInputContext txt fileName
+  match ← (Lake.Toml.loadToml ctx).toBaseIO with
+  | .error log => return { errors := ← log.toList.mapM (·.toString) }
+  | .ok table =>
+    let .ok cfg errors := (decodeConfig table).run #[]
+    if errors.isEmpty then return cfg
+    return { errors := errors.toList.map fun e =>
+      let pos := ctx.fileMap.toPosition (e.ref.getPos?.getD 0)
+      s!"{fileName}:{pos.line}:{pos.column}: {e.msg}" }
 
 def readConfig (root : System.FilePath) (path : String) : IO Config := do
-  let p := if path.startsWith "/" then (path : System.FilePath) else root / path
-  if !(← p.pathExists) then
-    throw (IO.userError s!"missing config {p}")
-  return parseConfig (← IO.FS.readFile p)
+  let p := root / path
+  if !(← p.pathExists) then return { errors := [s!"missing config {p}"] }
+  parseConfig (← IO.FS.readFile p) p.toString
 
 /-- Locate the `klean` package root for an ephemeral Lake workspace: explicit env
 `KLEAN_ROOT`, the project's `.lake/packages/klean`, or the current directory. -/
@@ -172,7 +172,7 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
   let root ← IO.FS.realPath root
   let cfg ← readConfig root cfgPath
   if !cfg.errors.isEmpty then
-    IO.println s!"config errors: {cfg.errors}"
+    for msg in cfg.errors do IO.eprintln s!"verify: {msg.trimAscii}"
     return 1
   let build ← IO.getEnv "KLEAN_LLVM_BUILD_DIR"
   let discovery := cfg.targets.isEmpty && !cfg.hasProofSettings

@@ -7,8 +7,10 @@ LLVM IR (`-S -emit-llvm`) into an ephemeral work directory, parses all defined
 functions into a structured SSA form matching `Klean/Llvm/Syntax.lean`, and
 reports whole-kernel extraction coverage, per-function AST hashes, call graph,
 inline-asm and atomic counts. The JSON `gep_fields` list records resolved
-struct member paths with bit offsets relative to the struct. These are debug
-annotations only and do not affect execution or function hashes.
+struct member paths with bit offsets relative to the struct. Byte offsets
+through anonymous structures use the promoted C member name. Constant array
+subscripts stay on the member, e.g. ["table[1][2]", "value"]. These are
+debug annotations only and do not affect execution or function hashes.
 
 Usage:
   python3 tools/kernel_extract.py --build-dir /path/to/build \
@@ -680,12 +682,30 @@ TYPE_RE = re.compile(r"^%([A-Za-z0-9_.$]+)\s*=\s*type\s+(.*)$")
 # Clang emits both structured GEPs and byte offsets on pointers whose type
 # survives only in debug bindings. Metadata IDs are local to one module.
 DEBUG_NODE = re.compile(
-    r'^(!\d+) = (?:distinct )?!(DICompositeType|DIDerivedType|DILocalVariable)\((.*)\)$')
+    r'^(!\d+) = (?:distinct )?!(DICompositeType|DIDerivedType|DIBasicType|DILocalVariable)\((.*)\)$')
+DEBUG_RANGE = re.compile(r'^(!\d+) = !DISubrange\(count: ([1-9]\d*)(?:, lowerBound: 0)?\)$')
 DEBUG_BINDING = re.compile(
     r'(?:#dbg_(value|declare)\(ptr |(?:tail )?call void @llvm\.dbg\.(value|declare)\(metadata ptr )'
     r'(%[\w.$-]+), (?:metadata )?(!\d+), (?:metadata )?!DIExpression\(\)')
+DEBUG_ASSIGN = re.compile(
+    r'(?:#dbg_assign|(?:tail )?call void @llvm\.dbg\.assign)\((.*)\)')
 QUALIFIERS = {"DW_TAG_typedef", "DW_TAG_const_type", "DW_TAG_volatile_type",
               "DW_TAG_restrict_type", "DW_TAG_atomic_type"}
+
+
+def debug_binding(line):
+    """Return the register, variable and whether it denotes storage or a value."""
+    if match := DEBUG_BINDING.match(line):
+        record, intrinsic, reg, local = match.groups()
+        return reg, local, (record or intrinsic) == "value"
+    # Assignment tracking describes both the stored value and its address.
+    # Only whole-object assignments with unchanged addresses can describe
+    # storage like dbg.declare. The value itself may contain nested commas.
+    if "assign" in line and (assign := DEBUG_ASSIGN.match(line)):
+        args = [a.strip().removeprefix("metadata ") for a in split_top(assign[1])]
+        if (len(args) in (6, 7) and args[2] == args[5] == "!DIExpression()"
+                and (address := re.fullmatch(r"ptr (%[\w.$-]+)", args[4]))):
+            return address[1], args[1], False
 
 
 class DebugFields:
@@ -696,6 +716,7 @@ class DebugFields:
         self.types = {}
         self.named = {}
         self.elements = {}
+        self.counts = {}
         self.records = {}
         for line in lines:
             if line.startswith("%"):
@@ -710,6 +731,8 @@ class DebugFields:
                         node = self.node(m[1])
                         if "name" in node and "elements" in node:
                             self.named.setdefault("%struct." + node["name"], []).append(m[1])
+                elif match := DEBUG_RANGE.match(line):
+                    self.counts[match[1]] = int(match[2])
                 elif " = !{!" in line and line.endswith("}"):
                     key, _, elements = line.partition(" = !{")
                     self.elements[key] = elements[:-1]
@@ -736,13 +759,13 @@ class DebugFields:
     def bindings(self, body):
         refs = {}
         for line in body:
-            m = DEBUG_BINDING.match(line.lstrip())
-            if not m:
+            binding = debug_binding(line.lstrip())
+            if not binding:
                 continue
-            record, intrinsic, reg, local = m.groups()
+            reg, local, is_value = binding
             ref = self.unwrap(self.node(local).get("type"))
             # A declaration describes storage, a value describes the pointer.
-            if (record or intrinsic) == "value":
+            if is_value:
                 ptr = self.node(ref)
                 if ptr.get("tag") != "DW_TAG_pointer_type":
                     ref = None
@@ -772,23 +795,59 @@ class DebugFields:
         self.records[ref] = fields
         return fields
 
+    def array_element(self, array, size, bits):
+        """Invert fixed, zero-based C dimensions only with exact storage sizes."""
+        ranges = self.elements.get(array.get("elements"))
+        if (not ranges or array.get("size") != str(size)
+                or array.keys() & {"dataLocation", "rank", "bitStride", "allocated", "associated"}
+                or "DIFlagVector" in array.get("flags", "")):
+            return None
+        subscripts = []
+        for bound in ranges.split(","):
+            count = self.counts.get(bound.strip())
+            if not count or size % count:
+                return None
+            size //= count
+            index, bits = divmod(bits, size)
+            subscripts.append(f"[{index}]")
+        elem = self.unwrap(array.get("baseType"))
+        if self.node(elem).get("size") != str(size):
+            return None
+        return "".join(subscripts), elem, bits
+
     def byte_path(self, ref, bits):
         path = []
         seen = set()
         while ref and ref not in seen:
             seen.add(ref)
-            matches = [(start, field) for start, size, field in self.members(ref)
+            matches = [(start, size, field) for start, size, field in self.members(ref)
                        if start <= bits < start + size]
             if len(matches) != 1:
                 return None
-            start, field = matches[0]
-            if not field.get("name") or "DIFlagBitField" in field.get("flags", ""):
+            start, size, field = matches[0]
+            if "DIFlagBitField" in field.get("flags", ""):
                 return None
-            path.append(field["name"])
-            if bits == start:
-                return path
             bits -= start
             ref = self.unwrap(field.get("baseType"))
+            if not field.get("name"):
+                # An anonymous struct promotes its members. A union cannot
+                # identify its active alternative from a byte offset.
+                inner = self.node(ref)
+                if inner.get("tag") != "DW_TAG_structure_type" or inner.get("size") != str(size):
+                    return None
+                continue
+            path.append(field["name"])
+            if not bits:
+                return path
+            inner = self.node(ref)
+            if inner.get("tag") == "DW_TAG_array_type":
+                element = self.array_element(inner, size, bits)
+                if not element:
+                    return None
+                suffix, ref, bits = element
+                path[-1] += suffix
+                if not bits:
+                    return path
 
     def typed_path(self, ty, indices):
         # Only use ordinals when every LLVM slot corresponds to one C member.

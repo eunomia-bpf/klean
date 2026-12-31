@@ -35,6 +35,15 @@ DEBUG = """
 BIND = "#dbg_value(ptr %p, !1, !DIExpression(), !20)"
 BYTE = "%v = getelementptr inbounds i8, ptr %p, i64 12"
 TYPED = "%v = getelementptr %struct.record, ptr %p, i64 0, i32 1, i32 1"
+ASSIGN = "#dbg_assign(i1 undef, !13, !DIExpression(), !25, ptr %p, !DIExpression(), !20)"
+ARRAY = DEBUG.replace("size: 128", "size: 448").replace(
+    'name: "pair", scope: !5, baseType: !9, size: 64',
+    'name: "table", scope: !5, baseType: !14, size: 384') + """
+!14 = !DICompositeType(tag: DW_TAG_array_type, baseType: !9, size: 384, elements: !15)
+!15 = !{!16, !17}
+!16 = !DISubrange(count: 2)
+!17 = !DISubrange(count: 3, lowerBound: 0)
+"""
 
 
 def module(gep=BYTE, binding=BIND, debug=DEBUG, types=TYPES):
@@ -53,6 +62,57 @@ def geps(ir):
 
 
 class GepFields(unittest.TestCase):
+    def test_assignment_storage(self):
+        legacy = ("call void @llvm.dbg.assign(metadata i1 undef, metadata !13, "
+                  "metadata !DIExpression(), metadata !25, metadata ptr %p, "
+                  "metadata !DIExpression()), !dbg !20")
+        for binding in (ASSIGN, legacy, ASSIGN.replace("i1 undef", "{ i32, i32 } undef")):
+            with self.subTest(binding=binding):
+                ins, = geps(module(binding=binding))
+                self.assertEqual(ins["field"]["path"], ["pair", "value"])
+        for binding in (
+                ASSIGN.replace("DIExpression()", "DIExpression(DW_OP_LLVM_fragment, 0, 8)", 1),
+                ASSIGN.replace("ptr %p, !DIExpression()", "ptr %p, !DIExpression(DW_OP_plus_uconst, 4)"),
+                ASSIGN.replace("i1 undef", "ptr %p").replace("!25, ptr %p", "!25, ptr %q"),
+                ASSIGN.replace("!13,", "!1,"),
+                ASSIGN + "\n  #dbg_declare(ptr %p, !1, !DIExpression(), !20)"):
+            with self.subTest(binding=binding):
+                ins, = geps(module(binding=binding))
+                self.assertNotIn("field", ins)
+
+    def test_promoted_members(self):
+        debug = DEBUG.replace('name: "pair", ', '').replace('name: "inner", ', '')
+        for offset, name in ((8, "c"), (12, "value")):
+            ins, = geps(module(BYTE.replace("12", str(offset)), debug=debug))
+            self.assertEqual(ins["field"]["path"], [name])
+        for invalid in (
+                debug.replace("DW_TAG_structure_type, size: 64", "DW_TAG_union_type, size: 64"),
+                debug.replace("size: 64, elements: !10", "size: 32, elements: !10"),
+                debug.replace("baseType: !9", "baseType: !5")):
+            ins, = geps(module(debug=invalid))
+            self.assertNotIn("field", ins)
+
+    def test_fixed_array(self):
+        for offset, path in ((8, ["table"]), (12, ["table[0][0]", "value"]),
+                             (32, ["table[1][0]"]), (52, ["table[1][2]", "value"])):
+            ins, = geps(module(BYTE.replace("12", str(offset)), debug=ARRAY))
+            self.assertEqual(ins["field"], dict(struct="record", path=path,
+                                                offset_bits=offset * 8, via="dbg"))
+        for offset in (9, 49, 53, 56):
+            ins, = geps(module(BYTE.replace("12", str(offset)), debug=ARRAY))
+            self.assertNotIn("field", ins)
+        for invalid in (
+                ARRAY.replace("count: 2", "count: -1"), ARRAY.replace("count: 2", "count: !99"),
+                ARRAY.replace("count: 2", "count: 4"), ARRAY.replace("count: 2", "count: 5"),
+                ARRAY.replace("lowerBound: 0", "lowerBound: 1"),
+                ARRAY.replace("lowerBound: 0", "stride: 16"),
+                ARRAY.replace("!16, !17", "!16, !99"),
+                ARRAY.replace("size: 384, elements", "size: 192, elements"),
+                ARRAY.replace("elements: !15", "flags: DIFlagVector, elements: !15")):
+            with self.subTest(debug=invalid):
+                ins, = geps(module(debug=invalid))
+                self.assertNotIn("field", ins)
+
     def test_bindings(self):
         for binding in (BIND, "#dbg_declare(ptr %p, !13, !DIExpression(), !20)",
                         "call void @llvm.dbg.value(metadata ptr %p, metadata !1, metadata !DIExpression())",
@@ -121,6 +181,26 @@ class GepFields(unittest.TestCase):
                 dict(source=e["file"], function="get", result="%v", base="%p",
                      struct="record", path=["pair", "value"], offset_bits=96, via="dbg")
                 for e in db])
+
+    @unittest.skipUnless(shutil.which("clang"), "requires clang")
+    def test_clang_optimized_arrays(self):
+        c = """
+        struct pair { char a; int value; };
+        struct rec { int id; struct { int x; struct pair table[2][3]; }; int data[4]; };
+        extern void escape(struct rec *);
+        int local(void) { struct rec r = {0}; escape(&r); return r.table[1][2].value; }
+        int get(const struct rec *p) { return p->table[1][2].value; }
+        int scalar(const struct rec *p) { return p->data[2]; }
+        _Static_assert(__builtin_offsetof(struct rec, table[1][2].value) == 52, "table");
+        _Static_assert(__builtin_offsetof(struct rec, data[2]) == 64, "data");
+        """
+        for target in ("x86_64-linux-gnu", "aarch64-linux-gnu"):
+            with self.subTest(target=target):
+                ir = subprocess.check_output(
+                    ["clang", "--target=" + target, "-g", "-O2", "-S", "-emit-llvm",
+                     "-x", "c", "-", "-o", "-"], text=True, input=c)
+                fields = [(i["field"]["path"], i["field"]["offset_bits"]) for i in geps(ir)]
+                self.assertEqual(fields, [(["table[1][2]", "value"], 416)] * 2 + [(["data[2]"], 512)])
 
     @unittest.skipUnless(shutil.which("clang"), "requires clang")
     def test_clang(self):

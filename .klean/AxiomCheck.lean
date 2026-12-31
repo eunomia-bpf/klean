@@ -2,9 +2,13 @@ import Klean.AxiomGate
 import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
+import Klean.Isa.Bytes
+import Klean.Isa.AsmContract
+import Klean.Isa.JitRefinement
+import Klean.Isa.X86
+import Klean.Isa.Arm
 import Klean.BpfLeanReal
 import EnvSpec.Asm
-import Klean.Isa
 import Klean.Tactics.BitArith
 import Klean.Proofs.RingbufUniversal
 import Klean.BpfLean
@@ -47,13 +51,22 @@ open Lean
     ``Klean.Showcase.trUnlink_inv,
     ``Klean.Showcase.tramp_no_classB,
     ``Klean.Lifecycle.full_lifecycle,
+    ``Klean.Isa.bytesOf_length,
+    ``Klean.Isa.bytesOfWith_succ,
+    ``Klean.Isa.bytesOf_head,
+    ``Klean.Isa.asmDischarges_of_find,
+    ``Klean.Isa.env_discharges_of_find,
+    ``Klean.Isa.runProg_mono,
+    ``Klean.Isa.stepProg_mono,
+    ``Klean.Isa.X86.nop_step,
+    ``Klean.Isa.X86.run_nil,
+    ``Klean.Isa.X86.step_stopped,
+    ``Klean.Isa.Arm.run_zero,
+    ``Klean.Isa.Arm.pc_default,
     ``Klean.BpfLeanReal.step_callHelper_ok,
     ``Klean.BpfLeanReal.constOracle_total,
     ``EnvSpec.wordBytes_length,
     ``EnvSpec.discharges_of_find,
-    ``Klean.Isa.bytesOf_length,
-    ``Klean.Isa.runProg_mono,
-    ``Klean.Isa.runByte_mono,
     ``Klean.Tactics.add_u32,
     ``Klean.Tactics.or_u32,
     ``Klean.Tactics.cmp_eq_u32,

@@ -452,11 +452,31 @@
     },
     {
       "path": "Klean/Isa.lean",
-      "hash": "14788150147003101445"
+      "hash": "3068059136241678597"
     },
     {
       "path": "EnvSpec/Asm.lean",
       "hash": "3183348406808986955"
+    },
+    {
+      "path": "Klean/Isa/Bytes.lean",
+      "hash": "15431407213853643083"
+    },
+    {
+      "path": "Klean/Isa/AsmContract.lean",
+      "hash": "5444025305671236007"
+    },
+    {
+      "path": "Klean/Isa/JitRefinement.lean",
+      "hash": "18127457745355120001"
+    },
+    {
+      "path": "Klean/Isa/X86.lean",
+      "hash": "7134350160857893488"
+    },
+    {
+      "path": "Klean/Isa/Arm.lean",
+      "hash": "5098475395153285906"
     }
   ],
   "checks": [

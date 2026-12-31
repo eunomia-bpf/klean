@@ -2,9 +2,11 @@ import Solver.AxiomGate
 import Solver.Flow
 import Solver.FlowCheck
 import Solver.Llvm.Summary
+import Solver.Llvm.Buffer
 import Solver.Llvm.Equiv
 import Solver.Lifecycle
 import Solver.Lifecycle.Protocol
+import Solver.Lifecycle.Drain
 import Solver.Conformance
 import Solver.BpfLean
 import Solver.BpfLeanReal
@@ -41,6 +43,8 @@ open Lean
     ``Klean.FlowCheck.take_balanced,
     ``Klean.FlowCheck.rel_balanced,
     ``Klean.Lifecycle.full_lifecycle,
+    ``Klean.Lifecycle.Drain.check_sound,
+    ``Klean.Flow.checkRank_sound,
     ``Klean.Lifecycle.readerStep_other,
     ``Klean.Lifecycle.releaseStep_other,
     ``Klean.Lifecycle.advanceStep_other,
@@ -89,6 +93,8 @@ open Lean
     ``Klean.Tactics.cast_u32_id,
     ``Klean.Tactics.shl_u32,
     ``Klean.Llvm.summarize_ranked,
+    ``Klean.Llvm.Buffer.check_sound,
+    ``Klean.Llvm.Buffer.validGuard_sound,
     ``Klean.Llvm.evalVal_of_cval,
     ``Klean.Llvm.evalBinop_of_instrSafe,
     ``Klean.Llvm.applyInstr_binop_safe,

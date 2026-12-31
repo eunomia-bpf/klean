@@ -55,3 +55,55 @@ existing call-return oracle; resource effects come from the supplied Flow pack.
 Missing call rules contribute no resource effects and remain outside that
 projection's guarantee. Differing bodies can remain unproved even when their
 behavior is equivalent.
+
+## Callback and teardown protocols
+
+`klean-solve protocol protocol.toml --ir input.ll` checks one translation unit.
+An optional `protocol_pack = "protocol.toml"` under `[equiv]` adds the same
+checks independently to both worlds of a relational replay. Relative paths
+are resolved from the file declaring them. All certificates in the combined
+result share one kernel replay and axiom audit.
+
+```toml
+flow_pack = "resources.toml"
+[teardown]
+function = "finish"
+free = ["dispose", "*@object"]
+[readers]
+queue = { close = ["unpublish"], drain = ["join"] }
+timer = { sync = ["stop_sync", "@timer"] }
+[callbacks]
+finish = ["rel:object"]
+fill = ["acq:guard", "rel:guard"]
+[buffers.fill]
+"arg:0" = [8, 0, 8]
+```
+
+- Events match a direct callee and its complete argument list. `@x` denotes a
+  global and `*@x` a direct load from that global. For each source, project
+  straight-line teardown to close, drain, free. A synchronous operation
+  supplies close and drain. The theorem permits unbounded reader counts and
+  arbitrary entry and exit interleavings. It assumes successful closure,
+  drain waiting for zero, and no reopening. Free itself has no guard.
+- Callback arrays require the listed effects to occur in reachable blocks.
+  Flow checks the resulting CFG on every path. An optional `[templates]`
+  binds assembly kinds by exact template and operands. Other instructions
+  without declared effects are neutral in this projection. The block bound
+  uses a strictly decreasing rank on every edge and assumes calls and blocks
+  complete. Scalar binary operations must satisfy `opSafeWide` for all inputs.
+- Optional `[setup]` names an acyclic constructor. Its `acquire` table maps
+  a direct call to `{ on = "zero", resource = "object" }`. Also supported
+  are `nonnull` for nullable returns and `valid` for a combined null and
+  unsigned high-sentinel rejection. The latter assumes an address-width
+  integer cutoff and checks it against the Flow pack's `target.err_ptr_range`.
+  Direct tests specialize successor states. Return phis resolve per path.
+  A zero return transfers the teardown entry resources. Other returns must
+  release everything. Path expansion is intended for small initializers.
+- A buffer triple gives the available, initially written and exported byte
+  counts. Arguments are zero-based. The projection assumes distinct live
+  objects, stable global pointers and no implicit writes through callees.
+  It checks direct entry-block integer reads and writes with constant byte
+  offsets. Scalar stack slots start unwritten. The final check covers every
+  exported byte, including padding. Conditional accesses and variable offsets
+  are unsupported. The proof covers the projected accesses, with extraction,
+  aliasing assumptions and primitive contracts in the trust base.

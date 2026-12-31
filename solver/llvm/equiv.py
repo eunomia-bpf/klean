@@ -26,6 +26,7 @@ sys.path.insert(0, str(ROOT / "solver/flow"))
 import extract
 import summary
 import cache
+import protocol
 
 OPS = frozenset(("add sub mul and or xor shl lshr ashr udiv sdiv urem srem "
                  "icmp select zext sext trunc phi call br cbr switch ret unreachable").split())
@@ -33,19 +34,6 @@ OPS = frozenset(("add sub mul and or xor shl lshr ashr udiv sdiv urem srem "
 
 def scalar(ty):
     return isinstance(ty, str) and re.fullmatch(r"i[1-9][0-9]*", ty) is not None
-
-
-def select(path, names):
-    found = {}
-    for fn in extract.iter_functions(path.read_text()):
-        if fn["name"] in names:
-            if fn["name"] in found:
-                raise ValueError(f"duplicate function {fn['name']}")
-            found[fn["name"]] = fn
-    missing = names - found.keys()
-    if missing:
-        raise ValueError(f"missing functions: {sorted(missing)}")
-    return found
 
 
 def definition(fn, name):
@@ -108,7 +96,7 @@ def main(argv=None):
         spec = tomllib.loads(args.pack.read_text())
         config = spec.get("equiv")
         if (set(spec) != {"equiv"} or not isinstance(config, dict) or
-                set(config) - {"pairs", "flow_pack"} or
+                set(config) - {"pairs", "flow_pack", "protocol_pack"} or
                 not isinstance(config.get("flow_pack"), str) or not config["flow_pack"]):
             raise ValueError("expected [equiv] with pairs and a flow_pack path")
         pairs = [[args.fn, args.fn]] if args.fn else config.get("pairs")
@@ -119,11 +107,24 @@ def main(argv=None):
         if len({tuple(p) for p in pairs}) != len(pairs):
             raise ValueError("duplicate relational pair")
         rules = summary.load_pack(args.pack.parent / config["flow_pack"])
-        before = select(args.old, {p[0] for p in pairs})
-        after = select(args.new, {p[1] for p in pairs})
+        names, contracts = set(), None
+        if "protocol_pack" in config:
+            if not isinstance(config["protocol_pack"], str):
+                raise ValueError("expected a protocol pack path")
+            names, contracts = protocol.load(args.pack.parent / config["protocol_pack"])
+        before = protocol.select(args.old, names | {p[0] for p in pairs})
+        after = protocol.select(args.new, names | {p[1] for p in pairs})
         code, verdicts = certificate(pairs, [(before[a], after[b]) for a, b in pairs], rules)
-        cache.run_lean(code, 4 * len(verdicts), cache.MEMORY_MIB)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as err:
+        count = 4 * len(verdicts)
+        worlds = {}
+        if contracts:
+            code = protocol.IMPORTS + code
+            for side, functions in (("old", before), ("new", after)):
+                extra, worlds[side] = protocol.obligations(functions, contracts, count)
+                count += worlds[side]["certificates"]
+                code += extra
+        cache.run_lean(code, count, cache.MEMORY_MIB)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as err:
         print(f"equivalence unproved: {err}", file=sys.stderr)
         if args.json:
             args.json.write_text(json.dumps(dict(status="unproved", method="structural")) + "\n")
@@ -131,6 +132,8 @@ def main(argv=None):
     report = dict(status="proved", method="structural", pairs=verdicts,
                   flow_certificates=2 * len(verdicts), flow_relation="equal-entry-exit",
                   observation="return-or-trap")
+    if worlds:
+        report["protocol"] = worlds
     if args.json:
         args.json.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, sort_keys=True))

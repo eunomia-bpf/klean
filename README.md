@@ -67,6 +67,52 @@ the typed function body and declarations. The store is replaced only after
 the proofs and audit pass. In CI, omit `--update-store` to check the recorded
 hashes.
 
+## Verify LLVM resource use
+
+Build the CLI as above. The LLVM backend needs Python 3.10+ and Clang.
+Run `bash examples/flow/test.sh` for a spinlock branch, an RCU section,
+inline assembly and failure cases. The example uses this configuration.
+
+```toml
+backend = "llvm"
+compile_commands = "compile_commands.json"
+targets = ["critical.c"]
+```
+
+Run from the project root. Use a trusted compilation database with Clang
+`command` or `arguments` entries. The verifier replays each selected C command
+in its recorded directory, sends IR to stdout and strips Kbuild dependency
+outputs. Set `targets = []` for every C entry. Explicit C targets match the
+database file spelling or a path from the project root. An all-`.ll` list
+instead reads those files directly through LLVM `opt` without a database.
+
+For a Linux build, point `KLEAN_LLVM_BUILD_DIR` at the directory containing
+`compile_commands.json`. This also selects LLVM for a discovery config with
+only `compile_commands` and `targets = []`, such as `usecases/linux/klean.toml`.
+
+```sh
+export KLEAN_LLVM_BUILD_DIR=/path/to/linux-build
+.lake/build/bin/klean verify --config examples/flow/linux.toml
+```
+
+The default check fails on any Flow finding. Add `--flow-report` to inventory
+an entire build with unresolved findings. Both modes require successful
+extraction, at least one verified graph and successful Lean replay and axiom
+checks for every generated certificate. Neither mode uses a proof store.
+Existing ProofCert configs keep the Csyntax backend. Set `backend = "csyntax"`
+explicitly to pin it even for a discovery config.
+
+The summary counts all functions and separately counts checked graphs and
+findings. The checker covers the direct resource and sleep calls recognized
+by `tools/kernel_flow.py`. It assumes an empty entry state and requires an
+empty state on return. Intentional handoffs and joins with multiple states
+can therefore produce findings. Each certificate proves `Klean.Flow.checkInv`
+on the extracted graph. The compiler and lowering remain trusted. The proof
+does not cover C functional correctness, lock identity or assembly semantics.
+See `.klean/work/verify/flow.jsonl` for function verdicts and
+`.klean/work/verify/asm.jsonl` for `EnvSpec.Asm.Site` obligations, including
+unknown templates. Generated Lean shards live only for the run.
+
 ## License
 
 Apache-2.0. See `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`.

@@ -1,0 +1,4 @@
+[
+  {"directory": ".", "file": "critical.c",
+   "command": "clang -O1 -Wp,-MMD,critical.d -c critical.c -o critical.o"}
+]

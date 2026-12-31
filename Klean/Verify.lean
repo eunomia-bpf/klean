@@ -2,6 +2,7 @@ import Lean
 import Lean.Data.Json
 import Klean.Frontend.Extract
 import Klean.Frontend.Inspect
+import Klean.Frontend.Flow
 
 /-!
 # `Klean.Verify`: CI-first zero-generated-AST verification
@@ -17,6 +18,9 @@ current commit on every run into an ephemeral, gitignored work directory
   statement (no dead or shadow-only extractions);
 * function-level AST hashes are compared with the recorded proof-store hashes;
   any mismatch is a hard failure (never a stale proof accepted).
+
+The LLVM backend instead replays Flow certificates over fresh IR, with
+typed inline assembly obligations reported separately.
 -/
 namespace Klean.Verify
 
@@ -24,13 +28,14 @@ open Lean
 
 /-- The tiny target config (`.klean.toml`). -/
 structure Config where
+  backend : Option String := none
+  hasProofSettings : Bool := false
   compileCommands : String := "compile_commands.json"
   targets : List String := []
   envPacks : List String := []
   specs : String := ""
   proofs : String := ""
   proofStore : String := "proofs"
-  /-- `true` when and only when every key was understood. -/
   errors : List String := []
   deriving Repr
 
@@ -64,7 +69,10 @@ def parseConfig (txt : String) : Config := Id.run do
     | [k, v] =>
         let key := stripSpace k
         let val := stripSpace v
+        if ["env_packs", "specs", "proofs", "proof_store"].contains key then
+          c := { c with hasProofSettings := true }
         match key with
+        | "backend" => c := { c with backend := some (unquote val) }
         | "compile_commands" => c := { c with compileCommands := unquote val }
         | "targets" => c := { c with targets := splitList val }
         | "env_packs" => c := { c with envPacks := splitList val }
@@ -175,11 +183,34 @@ def modOfTarget (t : String) : String :=
 
 /-- Verify config at `root / cfgPath`: extract targets fresh, build the bundle
 against the fresh ASTs, run the meta-audit, and fail hard on any mismatch. -/
-def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : IO UInt32 := do
+def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
+    (flowReport := false) : IO UInt32 := do
   let root ← IO.FS.realPath root
   let cfg ← readConfig root cfgPath
   if !cfg.errors.isEmpty then
     IO.println s!"config errors: {cfg.errors}"
+    return 1
+  let build ← IO.getEnv "KLEAN_LLVM_BUILD_DIR"
+  let discovery := cfg.targets.isEmpty && !cfg.hasProofSettings
+  let defaultBackend := if build.isSome && discovery then "llvm" else "csyntax"
+  match cfg.backend.getD defaultBackend with
+  | "llvm" =>
+    if writeStore || cfg.hasProofSettings then
+      IO.println "verify: LLVM generates fresh certificates and cannot use Csyntax proof settings or --update-store"
+      return 1
+    let db := root / build.getD "." / cfg.compileCommands
+    let kroot ← IO.FS.realPath (← kleanRoot root)
+    try
+      return ← Klean.Frontend.Flow.verify kroot root (root / verifyWork) db cfg.targets flowReport
+    catch e =>
+      IO.eprintln s!"verify: {e}"
+      return 1
+  | "csyntax" =>
+    if flowReport then
+      IO.println "verify: --flow-report requires the LLVM backend"
+      return 1
+  | other =>
+    IO.println s!"verify: unsupported backend {other}"
     return 1
   -- 1. compile_commands: targets list; if omitted, all translated C files
   let ccPath := if cfg.compileCommands.startsWith "/" then cfg.compileCommands

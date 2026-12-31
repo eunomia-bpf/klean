@@ -1,0 +1,4 @@
+# Resolve the database relative to KLEAN_LLVM_BUILD_DIR.
+backend = "llvm"
+compile_commands = "compile_commands.json"
+targets = []

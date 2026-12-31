@@ -59,7 +59,12 @@ unsigned previous_locked(unsigned x)
 
 unsigned replacement_locked(unsigned x)
 {
+#ifdef BROKEN_PATCH_OBJECT
+    extern struct raw_spinlock other_lock;
+    _raw_spin_lock(&other_lock);
+#else
     _raw_spin_lock(&lock);
+#endif
 #ifdef BROKEN_RESULT
     x += 2;
 #else

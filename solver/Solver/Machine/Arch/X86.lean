@@ -1,4 +1,5 @@
 import Solver.Core.Cpu
+import Solver.Machine.Interrupt
 import Solver.Isa.X86
 
 /-! Successful long-mode transitions. The ISA byte store is a local virtual
@@ -272,5 +273,49 @@ theorem control_preserved (cfg : Config) (i : CpuId) (c : CpuState (platform p))
   cases op <;> try rfl
   simp only [execute]
   split <;> rfl
+
+
+/-- Bind the controller to the architectural IF, shadow and gate transitions.
+A controller return without a matching IRQ frame needs an explicit platform
+response (for example, fault entry). It cannot restore an exception frame. -/
+def irqPorts (count : Nat) (gate : Nat → State → Gate) (badReturn : Nat → State → State) :
+    Interrupt.Ports (platform p) where
+  cpuCount := count
+  enabled c := irqEnabled c.arch
+  shadow c := (c.arch : State).shadow
+  enter v c := { c with arch := enter c.arch (gate v c.arch) v none }
+  resume v c :=
+    let a : State := c.arch
+    let b := match a.frames with
+      | f :: rest => if f.vector = v ∧ f.error = none then iretq a f rest else badReturn v a
+      | [] => badReturn v a
+    { c with arch := b }
+
+/-- A pending request is retained across a blocked delivery immediately
+after STI. Raising the request is not the retirement of the next instruction. -/
+theorem sti_pending (count : Nat) (gate : Nat → State → Gate) (badReturn : Nat → State → State)
+    (s : MachineState (Interrupt.platform (platform p))) (i : CpuId) (dev : DeviceId) (v : Nat)
+    (a : State) (off : irqEnabled a = false)
+    (after : (s.cpus i).arch = { sti a with isa := a.isa.advance 1 }) :
+    let M := Interrupt.semantics (irqPorts (p := p) count gate badReturn)
+    ∃ t, M.step s (.vis (.irqRaise dev v)) t ∧ t.irq.pending dev v = true ∧
+      ∀ u, ¬ M.step t (.vis (.irqDeliver i v)) u := by
+  apply Interrupt.blocked_raise
+  right
+  right
+  change ((s.cpus i).arch : State).shadow = true
+  rw [after]
+  simp [sti, off]
+
+theorem irq_roundtrip (count : Nat) (gate : Nat → State → Gate) (badReturn : Nat → State → State)
+    (c : CpuState (Interrupt.platform (platform p))) (v : Nat) :
+    let ports := irqPorts (p := p) count gate badReturn
+    let t : State := (ports.resume v (ports.enter v c)).arch
+    let a : State := c.arch
+    t.isa.rip = a.isa.rip ∧ t.mode = a.mode ∧ t.frames = a.frames ∧
+      irqEnabled t = irqEnabled a := by
+  cases h : (gate v c.arch).mask <;>
+    simp [irqPorts, enter, h, cli, iretq, restore, Cpu.setFlags, Cpu.setRip,
+      irqEnabled, flags, bit, apply_ite (fun x : Val => x[9])]
 
 end Solver.Machine.Arch.X86

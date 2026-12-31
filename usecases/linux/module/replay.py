@@ -582,11 +582,20 @@ def certificate(graph, cases):
                   "unload_result", "refs_match", "inode_result", "failure_cleanup",
                   "ref_lifetime", "unload_reclaim", "vfs_match", "lookup_miss",
                   "lookup_hit", "inode_put", "lookup_balance", "held_over_unload"])
-    names.extend(["subdir_match", "name_collision", "named_lookup"])
+    names.extend(["subdir_match", "name_collision", "linked_directory", "named_lookup"])
     lines.append("""theorem name_collision {t : ProcTree.Tree} (ok : ProcTree.Ordered t) (p : Nat) :
     ProcTree.link registration p t = none ↔ ∃ a, ProcTree.Has ProcTree.target a t := by
   rw [register_match, ProcTree.duplicate, Option.isSome_iff_exists]
   exact exists_congr fun a => ProcTree.exact_lookup ok a
+
+theorem linked_directory {old linked p} (ok : ProcTree.Ordered old)
+    (insert : ProcTree.link registration p old = some linked) :
+    ProcTree.Ordered linked ∧ ProcTree.find subdir linked = some p ∧
+    ∀ q a, ProcTree.Has q a linked ↔ (q = ProcTree.target ∧ a = p) ∨ ProcTree.Has q a old := by
+  rw [register_match] at insert
+  rw [subdir_match]
+  have ordered := ProcTree.ordered_link ok insert
+  exact ⟨ordered, (ProcTree.published insert id ordered).2, ProcTree.contents insert⟩
 
 theorem named_lookup {old linked locked p}
     (insert : ProcTree.link registration p old = some linked)

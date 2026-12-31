@@ -212,5 +212,6 @@ def project(functions, spec):
     find, delta = lookup(functions["proc_lookup_de"], spec)
     bind, regular = install(functions["proc_get_inode"], spec)
     free = destroy(functions["proc_free_inode"], spec)
-    return "\n".join([search(functions["pde_subdir_find"], spec), find, bind, free, "def vfs : Inode.Protocol := "
+    subdir = search(functions["pde_subdir_find"], spec)
+    return "\n".join([subdir, find, bind, free, "def vfs : Inode.Protocol := "
                       f"⟨lookupEntry, installInode, destroyInode, {delta}, {regular}⟩"])

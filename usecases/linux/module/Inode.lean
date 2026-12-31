@@ -232,7 +232,8 @@ theorem same (a b : Key) : order a b = .eq ↔ a = b := by
 
 /-- Edges to the left child (offset 16), right child (offset 8) and
     duplicate or hit. The signs of defined memcmp results suffice. -/
-def branch (r : Route) (b d : Nat) (test : Bool) := r.yes.contains (b,d) == test
+def branch (r : Route) (b d : Nat) (test : Bool) :=
+  enabled r (fun _ => some test) b d
 
 def writer (r : Route) (longer shorter : Bool) (sign : Ordering) : Ordering :=
   if branch r 49 47 longer then .lt
@@ -265,6 +266,36 @@ theorem directions (k : Key) :
   rw [byte, wide, eight, show target.bytes.length = 8 by decide]
   simpa only [decide_eq_true_eq] using steps (decide (8 < k.bytes.length))
     (decide (k.bytes.length < 8)) (compare target.bytes k.bytes)
+
+/-- Replay the path to the child phi, duplicate cleanup or hit. Only
+    equal lengths execute memcmp. Each list starts after the current node phi. -/
+def segment (longer shorter : Bool) (sign : Ordering) : Prop :=
+  let tests : Guard
+    | 49 | 2 => some longer
+    | 50 | 3 => some shorter
+    | 46 | 4 => some (sign == .lt)
+    | 51 | 5 => some (sign == .eq)
+    | _ => none
+  let writePath := if longer then [47,48] else if shorter then [50,48] else
+    match sign with
+    | .lt => [50,51,46,47,48]
+    | .gt => [50,51,46,48]
+    | .eq => [50,51,55]
+  let readPath := if longer then [6] else if shorter then [3,6] else
+    match sign with
+    | .lt => [3,4,6]
+    | .gt => [3,4,5,6]
+    | .eq => [3,4,5,7]
+  run register tests 49 [] writePath =
+    some (if writer register longer shorter sign == .eq then 55 else 48, []) ∧
+  run search tests 2 [] readPath =
+    some (if reader search longer shorter sign == .eq then 7 else 6,
+          if longer || shorter then [] else ["compare"])
+
+set_option maxHeartbeats 1200000 in
+theorem segments (longer shorter : Bool) (sign : Ordering) : segment longer shorter sign := by
+  unfold segment
+  cases longer <;> cases shorter <;> cases sign <;> decide
 
 /-- Both empty tests distinguish the root from the loop back edge.
     At a null slot the writer links the new node and the reader returns null. -/
@@ -324,20 +355,50 @@ theorem exact_lookup {t : Tree} (ok : Ordered t) (p : Nat) :
     have hr := right target p
     cases h : order target k <;> simp only [ihl ol, ihr orr, Option.some.injEq] <;> grind
 
-theorem linked {t u : Tree} {p} (success : link register p t = some u) :
-    Has target p u := by
+/-- The link adds precisely one binding before any rebalancing. -/
+theorem contents {t u : Tree} {p} (success : link register p t = some u) (q : Key) (a : Nat) :
+    Has q a u ↔ (q = target ∧ a = p) ∨ Has q a t := by
   induction t generalizing u with
   | empty =>
     simp only [link, Option.some.injEq] at success
     subst u
-    exact Or.inl ⟨rfl,rfl⟩
-  | node l k a r ihl ihr =>
+    simp [Has]
+  | node l k ptr r ihl ihr =>
     rw [link] at success
     split at success
     · obtain ⟨_, h, rfl⟩ := Option.map_eq_some_iff.mp success
-      exact Or.inr (Or.inl (ihl h))
+      rw [Has, ihl h, Has]
+      grind
     · obtain ⟨_, h, rfl⟩ := Option.map_eq_some_iff.mp success
-      exact Or.inr (Or.inr (ihr h))
+      rw [Has, ihr h, Has]
+      grind
+    · contradiction
+
+theorem ordered_link {t u : Tree} {p} (ok : Ordered t) (success : link register p t = some u) :
+    Ordered u := by
+  induction t generalizing u with
+  | empty =>
+    simp only [link, Option.some.injEq] at success
+    subst u
+    simp [Ordered, Has]
+  | node l k ptr r ihl ihr =>
+    obtain ⟨ol, orr, left, right⟩ := ok
+    rw [link, (directions k).1] at success
+    split at success
+    · rename_i lt
+      obtain ⟨_, h, rfl⟩ := Option.map_eq_some_iff.mp success
+      refine ⟨ihl ol h, orr, ?_, right⟩
+      intro q a present
+      rcases (contents h q a).mp present with ⟨rfl,rfl⟩ | old
+      · exact lt
+      · exact left q a old
+    · rename_i gt
+      obtain ⟨_, h, rfl⟩ := Option.map_eq_some_iff.mp success
+      refine ⟨ol, ihr orr h, left, ?_⟩
+      intro q a present
+      rcases (contents h q a).mp present with ⟨rfl,rfl⟩ | old
+      · exact gt
+      · exact right q a old
     · contradiction
 
 theorem duplicate (t : Tree) (p : Nat) :
@@ -353,12 +414,13 @@ theorem published {t u v : Tree} {p}
     (success : link register p t = some u)
     (kept : Has target p u → Has target p v) (ok : Ordered v) :
     find search t = none ∧ find search v = some p := by
-  refine ⟨?_, (exact_lookup ok p).mpr (kept (linked success))⟩
+  refine ⟨?_, (exact_lookup ok p).mpr (kept ((contents success target p).mpr (.inl ⟨rfl,rfl⟩)))⟩
   have h := duplicate t p
   rw [success] at h
   cases e : find search t <;> simp_all
 
 def peer : Key := ⟨"snapshou".toUTF8.data.toList, by decide⟩
+def earlier : Key := ⟨"snapshos".toUTF8.data.toList, by decide⟩
 def short : Key := ⟨"z".toUTF8.data.toList, by decide⟩
 def original := Tree.node .empty short 10 (.node .empty peer 20 .empty)
 def inserted := Tree.node .empty short 10
@@ -370,17 +432,18 @@ theorem examples :
     find search original = none ∧ link register 30 original = some inserted ∧
     find search inserted = some 30 ∧ link register 40 inserted = none := by decide
 
-theorem reversed_sign :
+theorem reversed_tests :
     find {search with yes := search.yes.set 3 (4,5)} inserted = none ∧
-    find {search with yes := search.yes.set 4 (5,6)} (.node .empty peer 20 .empty) = none ∧
+    find {search with yes := search.yes.set 4 (5,6)} (.node .empty earlier 40 .empty) = some 40 ∧
     find {search with yes := search.yes.set 4 (5,6)} (.node .empty target 30 .empty) = none := by
   decide
 
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  let names := [``lengths, ``same, ``directions, ``slots, ``exact_lookup, ``linked,
-    ``duplicate, ``published, ``examples, ``reversed_sign]
+  let names := [``lengths, ``same, ``directions, ``segments, ``slots, ``exact_lookup,
+    ``contents, ``ordered_link,
+    ``duplicate, ``published, ``examples, ``reversed_tests]
   for n in names do
     unless Klean.constantOk env n do throwError "AxiomGate failed for {n}"
   IO.println s!"AxiomGate ok ({names.length} directory statements)"

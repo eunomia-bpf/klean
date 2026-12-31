@@ -372,7 +372,7 @@
     },
     {
       "path": "Klean/Proofs/Showcase.lean",
-      "hash": "10047960955986809186"
+      "hash": "2846236646052881560"
     },
     {
       "path": "c/cve/wq_lifecycle.c",
@@ -445,6 +445,10 @@
     {
       "path": "Klean/Proofs/RingbufUniversal.lean",
       "hash": "9809602948979576886"
+    },
+    {
+      "path": "Klean/Lifecycle/Protocol.lean",
+      "hash": "13042104786513324260"
     }
   ],
   "checks": [

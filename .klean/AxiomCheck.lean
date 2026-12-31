@@ -2,6 +2,7 @@ import Klean.AxiomGate
 import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
+import Klean.Lifecycle.Protocol
 import Klean.Tactics.BitArith
 import Klean.Proofs.RingbufUniversal
 import Klean.BpfLean
@@ -44,6 +45,12 @@ open Lean
     ``Klean.Showcase.trUnlink_inv,
     ``Klean.Showcase.tramp_no_classB,
     ``Klean.Lifecycle.full_lifecycle,
+    ``Klean.Lifecycle.PStep_reader_other,
+    ``Klean.Lifecycle.advanceStep_other,
+    ``Klean.Lifecycle.release_only_positive,
+    ``Klean.Lifecycle.reader_commute,
+    ``Klean.Lifecycle.readerStep_preserves,
+    ``Klean.Lifecycle.advanceStep_preserves,
     ``Klean.Tactics.add_u32,
     ``Klean.Tactics.or_u32,
     ``Klean.Tactics.cmp_eq_u32,

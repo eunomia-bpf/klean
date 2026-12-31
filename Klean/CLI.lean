@@ -160,6 +160,76 @@ def defaultChecks (modules : Array String) : Array String :=
   modules.map (fun m => s!"lake build {m}") ++
   #["lake env lean .klean/AxiomCheck.lean"]
 
+
+/-- Capitalise the first character of a string (module-name component). -/
+def cap (s : String) : String :=
+  match s.toList with
+  | [] => ""
+  | c :: rest => (String.mk [c.toUpper]) ++ String.mk rest
+
+/-- Module name for an extracted C file: basename without extension, sanitised
+(non-alphanumeric becomes `_`), capitalised. -/
+def modNameOf (p : String) : String :=
+  let base := (p.splitOn "/").getLastD p
+  let stem := (base.splitOn ".").getD 0 base
+  let clean := stem.toList.map (fun c => if c.isAlphanum then c else '_')
+  cap (String.mk clean)
+
+/-- Extract every C source from `compile_commands.json` into `dir/ast` and inspect
+the exported programs: returns (modules, function deps, external names). -/
+def extractAndInspect (root dir : System.FilePath) (ccFiles : Array String) :
+    IO (Array String × Array (String × String) × Array String) := do
+  let mut mods : Array String := #[]
+  let mut lines : Array String := #["import Klean.Frontend.Inspect"]
+  for f in ccFiles do
+    let m := modNameOf f
+    let ns := s!"KleanBundle.{m}"
+    if mods.contains m then continue
+    let ast := root / "KleanBundle" / m
+    IO.FS.createDirAll ast
+    let (ok, msg) ← Klean.Frontend.extract root f ns m #[] ast
+    if !ok then
+      IO.println s!"extract failed for {f}: {msg}"
+      continue
+    mods := mods.push m
+    lines := lines.push s!"import {ns}.{m}Src"
+    lines := lines.push s!"import {ns}.{m}Prog"
+  let mut body : Array String := lines
+  body := body.push "open Klean.Frontend"
+  body := body.push "#eval show IO Unit from do"
+  for m in mods do
+    let ns := s!"KleanBundle.{m}"
+    body := body.push s!"  IO.println (((programJson {ns}.{m}.p {ns}.{m}Src.names)).compress)"
+  IO.FS.writeFile (dir / "AstReport.lean") (String.intercalate "\n" body.toList ++ "\n")
+  let modArgs := mods.toList.map (fun m => s!"KleanBundle.{m}.{m}Prog") 
+  let bld ← IO.Process.output
+    { cmd := "bash", args := #["-lc", s!"cd '{root}' && lake build " ++ String.intercalate " " modArgs] }
+  let _ := bld
+  let out ← IO.Process.output
+    { cmd := "bash", args := #["-lc", s!"cd '{root}' && lake env lean '.klean/AstReport.lean'"] }
+  let mut fns : Array (String × String) := #[]
+  let mut exts : Array String := #[]
+  for line in out.stdout.splitOn "\n" do
+    if line.startsWith "{" then
+      match Json.parse line with
+      | .ok j =>
+          match j.getObjVal? "functions" with
+          | .ok (.arr a) =>
+              for fn in a do
+                match fn.getObjValAs? String "name", fn.getObjValAs? String "hash" with
+                | .ok n, .ok h => fns := fns.push (n, h)
+                | _, _ => pure ()
+          | _ => pure ()
+          match j.getObjVal? "externals" with
+          | .ok (.arr a) =>
+              for e in a do
+                match e.getObjValAs? String "name" with
+                | .ok n => if !exts.contains n then exts := exts.push n
+                | _ => pure ()
+          | _ => pure ()
+      | _ => pure ()
+  return (mods, fns, exts)
+
 /-- Write a fresh `.klean/` bundle for the current repository. -/
 def onboard (root dir : System.FilePath) (modules : Array String) : IO Unit := do
   IO.FS.createDirAll dir
@@ -195,10 +265,26 @@ def onboard (root dir : System.FilePath) (modules : Array String) : IO Unit := d
       let f : System.FilePath := p
       let h? ← fnv (root / f)
       return (p, h?.getD "")
-  let b : Bundle := ⟨specsHash, proofHash, deps.toArray ++ ccDeps.toArray,
-    #["lake build Klean.AxiomGate"], #[], mods⟩
+  let (extMods, fnDeps, exts) ← extractAndInspect root dir ccFiles
+  let astDeps ← extMods.toList.mapM fun m => do
+      let mut out : List (String × String) := []
+      for suff in ["Src", "Prog", "Names"] do
+        let rel := s!"KleanBundle/{m}/{m}{suff}.lean"
+        let h? ← fnv (root / rel)
+        out := out ++ [(rel, h?.getD "")]
+      return out
+  let astFlat := astDeps.flatten
+  let fnEntries := fnDeps.toList.map fun (n, h) => (s!"fn:{n}", h)
+  let b : Bundle := ⟨specsHash, proofHash, deps.toArray ++ ccDeps.toArray ++ astFlat.toArray ++ fnEntries.toArray,
+    #["lake build Klean.AxiomGate"], #[], mods ++ extMods.map (fun m => s!"KleanBundle.{m}.Prog")⟩
+  let mut assumed : Array String := #[]
+  for e in exts do
+    if !(e.startsWith "__compcert" || e.startsWith "__builtin" || e == "main") then assumed := assumed.push e
   saveBundle dir b
-  IO.println s!"onboarded {dir} ({mods.size} modules, {ccFiles.size} C sources from compile_commands.json)"
+  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile (manifestPath dir)))
+  let j' := j.setObjVal! "assumed" (Json.arr (assumed.map Json.str))
+  IO.FS.writeFile (manifestPath dir) (j'.pretty ++ "\n")
+  IO.println s!"onboarded {dir} ({mods.size} modules, {ccFiles.size} C sources, {fnDeps.size} functions, {assumed.size} assumed externals)"
 
 /-- Run a shell command in `root`, return (code, combined output). -/
 def runCmd (root : System.FilePath) (cmd : String) : IO (UInt32 × String) := do

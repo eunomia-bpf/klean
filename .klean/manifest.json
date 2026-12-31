@@ -453,6 +453,26 @@
     {
       "path": "Klean/Frontend/Inspect.lean",
       "hash": "10012285118515176459"
+    },
+    {
+      "path": "examples/multi/src/add.c",
+      "hash": "15396496823976603971"
+    },
+    {
+      "path": "examples/multi/src/hex.c",
+      "hash": "2300896234431361714"
+    },
+    {
+      "path": "examples/multi/test/main.c",
+      "hash": "13767957235215269000"
+    },
+    {
+      "path": "examples/multi/include/multi_arith.h",
+      "hash": "4591885097140430115"
+    },
+    {
+      "path": "examples/multi/compile_commands.json",
+      "hash": "10264525384785568461"
     }
   ],
   "checks": [

@@ -1,13 +1,13 @@
 # Story & Vision (`STORY.md`)
 
 **Status:** Frozen v2.0 (2026-12-31)
-**Companion Documents:** [DESIGN.md](DESIGN.md) (frozen v2.0 technical specification) · [DECISIONS.md](DECISIONS.md) (ADR-001..010)
+**Companion Documents:** [DESIGN.md](DESIGN.md) (frozen v2.0 technical specification) · [DECISIONS.md](DECISIONS.md) (ADR-001..011)
 
 ---
 
 ## 1. Primary Thesis: Formally Modeling and Verifying the Entire Unmodified Linux Kernel
 
-The north-star mission of `klean` is **formally modeling and verifying the entire unmodified Linux kernel**—across real mainline builds (`LLVM=1`), concrete `.config` profiles (`minimal-boot`, `UP`, `SMP`, `PREEMPT_RT`, `BPF`, `fs/mm/sched/locking`), real inline assembly, and **first-class hardware interaction mechanisms** (interrupts/IRQ, MMIO/PIO, DMA/IOMMU, MMU/page tables/TLB, privileged CPU registers, and concurrent memory ordering)—with every machine-checked proof verified inside the **Lean 4 kernel** under three standard axioms only (`propext`, `Classical.choice`, `Quot.sound`).
+The north-star mission of **Leancc** (formerly `klean`) is **formally modeling and verifying the entire bootable unmodified Linux kernel** while building a **massively scalable, domain-agnostic core verification kernel** for OS behavior, hardware interaction, C/C++, and LLVM-compiled code (including future self-bootstrapping)—across real mainline builds (`LLVM=1`), concrete `.config` profiles (`minimal-boot`, `UP`, `SMP`, `PREEMPT_RT`, `BPF`, `fs/mm/sched/locking`), real inline assembly, and **first-class hardware interaction mechanisms** (interrupts/IRQ, MMIO/PIO, DMA/IOMMU, MMU/page tables/TLB, privileged CPU registers, and concurrent memory ordering)—with every machine-checked proof verified inside the **Lean 4 kernel** under three standard axioms only (`propext`, `Classical.choice`, `Quot.sound`).
 
 Traditional verification paths break down at Linux scale for three distinct reasons:
 

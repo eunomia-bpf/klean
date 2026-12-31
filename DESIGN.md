@@ -8,7 +8,7 @@
 
 ## 1. Frozen v2.0 System Architecture: One Authoritative Machine Semantics, Multiple Sound Views
 
-`klean` preserves strict **two-directory / two-command separation** (`extractor/` + `solver/`), **zero `.lean` under `usecases/` or `patches/`**, and **zero target-specific struct/symbol hardcoding**—while replacing fragmented per-engine islands with **one unified kernel-hardware execution semantics (`solver/Solver/Core/`)**:
+**Leancc** (formerly `klean`) preserves strict **two-directory / two-command separation** (`extractor/` + `solver/`), **zero `.lean` under `usecases/` or `patches/`**, and **zero target-specific struct/symbol hardcoding**—while replacing fragmented per-engine islands with **one unified kernel-hardware execution semantics (`solver/Solver/Core/`)**:
 
 ```text
 Unmodified C / compile_commands.json / Kbuild (LLVM=1) / ELF

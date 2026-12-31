@@ -97,10 +97,11 @@ class AsmTest(unittest.TestCase):
 
     def test_outputs(self):
         ir = r'''target triple = "x86_64-linux-gnu"
+@__preempt_count = external global i64
 define void @sample(ptr %p, i64 %v) {
 entry:
   %pair = tail call { i8, i64 } asm sideeffect "lock cmpxchgq $3, $1", "={@ccz},=*m,={ax},r,*m,2,~{memory}"(ptr elementtype(i64) %p, i64 %v, ptr elementtype(i64) %p, i64 0)
-  call void asm sideeffect "incq %gs:$0", "=*m,*m"(ptr @__preempt_count, ptr @__preempt_count)
+  call void asm sideeffect "incq %gs:$0", "=*m,*m"(ptr elementtype(i64) @__preempt_count, ptr elementtype(i64) @__preempt_count)
   callbr void asm sideeffect "jmp ${0:l}\0A", "!i,!i,~{memory}"() #1
           to label %fall [label %jump, label %extra]
 fall:

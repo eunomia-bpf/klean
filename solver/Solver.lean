@@ -1,4 +1,7 @@
 import Solver.Core
+import Solver.Machine.Interrupt
+import Solver.Machine.Memory
+import Solver.Lifecycle.Machine
 import Solver.AxiomGate
 import Solver.Flow
 import Solver.FlowCheck

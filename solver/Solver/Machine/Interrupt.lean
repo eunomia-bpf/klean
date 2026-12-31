@@ -1,0 +1,110 @@
+import Solver.Core
+
+/-! Routed, maskable interrupts. A vector has one pending bit per source.
+Higher numeric priority wins, with nondeterministic ties. -/
+namespace Solver.Machine.Interrupt
+open Solver.Core
+
+structure Controller where
+  pending : DeviceId → Nat → Bool
+  inService : CpuId → List Nat
+  masks : CpuId → Nat → Bool
+  routing : DeviceId → Nat → CpuId → Bool
+  priority : Nat → Nat
+
+def platform (P : Platform) : Platform := { P with IrqState := Controller }
+
+variable {P : Platform}
+
+/-- Entry saves the interrupted continuation, and return restores it, according
+to the architecture. Enable and instruction shadow are independent inputs. -/
+structure Ports (P : Platform) where
+  cpuCount : Nat
+  enabled : CpuState (platform P) → Bool
+  shadow : CpuState (platform P) → Bool
+  enter : Nat → CpuState (platform P) → CpuState (platform P)
+  resume : Nat → CpuState (platform P) → CpuState (platform P)
+
+def Controller.raise (q : Controller) (d : DeviceId) (v : Nat) : Controller :=
+  { q with pending := fun x y => (x == d && y == v) || q.pending x y }
+
+def Eligible (q : Controller) (c : CpuId) (d : DeviceId) (v : Nat) : Prop :=
+  q.pending d v = true ∧ q.routing d v c = true ∧ q.masks c v = false ∧
+  ∀ w ∈ q.inService c, q.priority w < q.priority v
+
+def Deliverable (ports : Ports P) (s : MachineState (platform P))
+    (c : CpuId) (d : DeviceId) (v : Nat) : Prop :=
+  c < ports.cpuCount ∧ ports.enabled (s.cpus c) = true ∧ ports.shadow (s.cpus c) = false ∧
+  Eligible s.irq c d v ∧ ∀ x w, Eligible s.irq c x w → s.irq.priority w ≤ s.irq.priority v
+
+def switch (s : MachineState (platform P)) (c : CpuId)
+    (cpu : CpuState (platform P)) (stack : List Nat) : MachineState (platform P) :=
+  { s with cpus := fun i => if i = c then cpu else s.cpus i
+           irq := { s.irq with inService := fun i => if i = c then stack else s.irq.inService i } }
+
+def deliver (ports : Ports P) (s : MachineState (platform P))
+    (c : CpuId) (d : DeviceId) (v : Nat) : MachineState (platform P) :=
+  let t := switch s c (ports.enter v (s.cpus c)) (v :: s.irq.inService c)
+  { t with irq := { t.irq with pending := fun x y =>
+      if x = d ∧ y = v then false else s.irq.pending x y } }
+
+inductive Step (ports : Ports P) :
+    MachineState (platform P) → Label → MachineState (platform P) → Prop where
+  | raise (s : MachineState (platform P)) (d v : Nat) :
+      Step ports s (.vis (.irqRaise d v)) { s with irq := Controller.raise s.irq d v }
+  | deliverIRQ (h : Deliverable ports s c d v) :
+      Step ports s (.vis (.irqDeliver c v)) (deliver ports s c d v)
+  | returnIRQ (s : MachineState (platform P)) (c v : Nat) (rest : List Nat)
+      (online : c < ports.cpuCount) (top : s.irq.inService c = v :: rest) :
+      Step ports s (.vis (.irqReturn c v)) (switch s c (ports.resume v (s.cpus c)) rest)
+
+def semantics (ports : Ports P) : MachineSemantics (platform P) := ⟨Step ports⟩
+
+variable {p : Ports P} {s t : MachineState (platform P)} {c d v : Nat}
+
+theorem raise_pending (h : (semantics p).step s (.vis (.irqRaise d v)) t) :
+    t.irq.pending d v = true ∧ t.cpus = s.cpus ∧ t.irq.inService = s.irq.inService := by
+  cases h
+  simp [Controller.raise]
+
+theorem delivery_requires (h : (semantics p).step s (.vis (.irqDeliver c v)) t) :
+    ∃ src, Deliverable p s c src v ∧ t.irq.pending src v = false ∧
+      t.irq.inService c = v :: s.irq.inService c := by
+  cases h with
+  | deliverIRQ hd => exact ⟨_, hd, by simp [deliver, switch]⟩
+
+/-- Masking, disabled acceptance and an instruction shadow prevent
+delivery without preventing the source from setting its pending bit. -/
+theorem blocked_raise (p : Ports P) (s : MachineState (platform P)) (c d v : Nat)
+    (blocked : s.irq.masks c v = true ∨ p.enabled (s.cpus c) = false ∨
+      p.shadow (s.cpus c) = true) :
+    ∃ t, (semantics p).step s (.vis (.irqRaise d v)) t ∧ t.irq.pending d v = true ∧
+      ∀ u, ¬ (semantics p).step t (.vis (.irqDeliver c v)) u := by
+  refine ⟨_, Step.raise s d v, by simp [Controller.raise], ?_⟩
+  intro u h
+  obtain ⟨_, ⟨_, enabled, clear, ⟨_, _, unmasked, _⟩, _⟩, _⟩ := delivery_requires h
+  simp only [Controller.raise] at enabled clear unmasked
+  grind
+
+/-- The same CPU can leave normal execution even on a uniprocessor. -/
+theorem up_reentrant (one : p.cpuCount = 1) (normal : s.irq.inService c = [])
+    (hd : Deliverable p s c d v) :
+    c = 0 ∧ ∃ t, (semantics p).step s (.vis (.irqDeliver c v)) t ∧
+      t.irq.inService c = [v] := by
+  have hc := hd.1
+  rw [one] at hc
+  change c < 1 at hc
+  exact ⟨by omega, _, Step.deliverIRQ hd, by simp [deliver, switch, normal]⟩
+
+theorem delivery_frames_other (h : (semantics p).step s (.vis (.irqDeliver c v)) t)
+    {other : CpuId} (hne : other ≠ c) :
+    t.cpus other = s.cpus other ∧ t.irq.inService other = s.irq.inService other := by
+  cases h
+  simp [deliver, switch, hne]
+
+theorem return_restores_stack (h : (semantics p).step s (.vis (.irqReturn c v)) t) :
+    s.irq.inService c = v :: t.irq.inService c := by
+  cases h with
+  | returnIRQ _ _ _ _ top => simpa [switch] using top
+
+end Solver.Machine.Interrupt

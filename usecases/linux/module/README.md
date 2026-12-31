@@ -24,7 +24,7 @@ python3 usecases/linux/module/replay.py "$BUILD" "$out"
 ```
 
 To check the standalone statements without a kernel tree, compile
-the imports for `Buffer`, `Entry` and `Reclaim` in dependency order.
+the imports for `Buffer`, `Entry`, `Reclaim` and `Inode` in dependency order.
 These files are outside the default Lake library targets.
 
 ```sh
@@ -35,7 +35,8 @@ lean -o "$out/Snapshot.olean" Snapshot.lean
 lean Buffer.lean
 lean -o "$out/Rundown.olean" Rundown.lean
 lean -o "$out/Entry.olean" Entry.lean
-lean Reclaim.lean
+lean -o "$out/Reclaim.olean" Reclaim.lean
+lean Inode.lean
 ```
 
 The tested kernel was Linux 7.4.0+ at
@@ -97,6 +98,24 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
   A duplicate unlocks, releases the number and frees the entry. Only
   insertion followed by unlock returns the entry. Its flags enable the
   dispatcher and leave the permanent bit clear.
+- **Lookup and inode ownership.** In the 12-block `proc_lookup_de` graph,
+  a miss unlocks with no reference change. A hit increments the entry's
+  reference count under the read lock and unlocks before calling
+  `proc_get_inode`. For a positive count with room for one more reference,
+  `Inode.lean` proves the 32-bit increment and the signed test of
+  `(old + 1) | old` bypass both warnings. In the 19-block inode constructor,
+  allocation failure drops that reference. Success saves the same entry,
+  copies the regular mode and selects `proc_reg_file_ops`. All three
+  splice paths pass the returned inode to the VFS.
+- **Dispatch and destruction.** Replay checks the allocation and free hooks
+  in `proc_sops` and the ioctl slot in `proc_reg_file_ops` against debug
+  member names and offsets. The embedded inode begins 72 bytes into the
+  allocation. The saved pointer at inode offset −48 is initially cleared,
+  then written by the constructor and read by both the ioctl dispatcher
+  and `proc_free_inode`. The five-block destructor drops the reference
+  before freeing the inode container. Reversing the pointer test skips
+  this put. For a completed lookup lifetime, allocation failure and
+  destruction together account for exactly one put per hit.
 - **Leaf teardown.** Replay follows the saved pointer into `proc_remove`,
   the write lock and the 19-block `__remove_proc_subtree` graph. It checks
   the empty-node test, parent tree, first loop phi and child test. For a
@@ -128,7 +147,11 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
   and entry exactly once when the old count is one. With more references,
   it frees neither. A nonpositive old count selects the warning path.
   A checked example keeps a second reference across removal and drops it
-  later. Reversing the last-reference test frees the entry at count two.
+  later. The combined `held_over_unload` theorem starts with the tree's
+  single reference, follows a successful lookup, then checks removal and
+  inode destruction with no intervening reference updates. At unload,
+  no pins remain and the entry stays allocated. The inode's final put
+  reclaims the entry. Reversing the last-reference test frees it at count two.
 - **Storage and inode number.** Replay follows the slash-free name through
   `__xlate_proc_name` and the nine-byte copy into the entry. The regular
   file skips both the symlink-data free and the separate name free.
@@ -147,9 +170,9 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
 ## Trust boundary
 
 `Replay.lean` records the projected evidence and names each module build
-theorem with the SHA-256 of its artifact. AxiomGate checks 52 standalone
-statements and 20 fresh projection theorems. Replay also audits every
-declaration in the five imported proof files. Only after replay and a final
+theorem with the SHA-256 of its artifact. AxiomGate checks 59 standalone
+statements and 26 fresh projection theorems. Replay also audits every
+declaration in the six imported proof files. Only after replay and a final
 digest comparison does the script write `verified.sha256`. Keep the digest
 with a trusted build record. The digest identifies the checked bytes. It
 does not authenticate their origin.
@@ -176,8 +199,13 @@ The entry proof assumes zeroed fresh storage, valid inode allocation,
 the kernel tree and locking contracts, and stable mode, flags and operations
 after publication. No other caller removes the leaf or inserts children.
 The proof tracks the entry passed between calls. It does not verify tree
-balancing, name ordering or file-to-inode lookup. The reference history
-assumes linearizable updates, a live reference for each get, one put per
+balancing or name ordering. A hit assumes `pde_subdir_find` returns the
+registered entry under the lock. The VFS supplies a fresh inode on successful
+allocation, preserves its saved pointer, associates the file with that inode
+and calls the destructor once at the end of its lifetime. The proof covers
+all three splice branches without relying on a particular splice result.
+It does not establish eventual destruction. The reference history assumes
+linearizable updates, a live reference for each get, one put per
 owned reference and fewer than 2³¹ references. String operations, allocator
 semantics and the behavior of other reference holders remain contracts.
 The result does not require all inode references to disappear at unload.

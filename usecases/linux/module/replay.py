@@ -547,7 +547,7 @@ def certificate(graph, cases):
     names.extend(["register_match", "subtree_match", "masks_match", "register_result",
                   "unload_result", "refs_match", "inode_result", "failure_cleanup",
                   "ref_lifetime", "unload_reclaim", "vfs_match", "lookup_miss",
-                  "lookup_hit", "inode_put"])
+                  "lookup_hit", "inode_put", "lookup_balance", "held_over_unload"])
     lines.append("""theorem register_result {force ds t}
     (path : Entry.run registration (Entry.setup masks force) 0 [] ds = some (59,t)) :
     t = Entry.published ∨ t = Entry.duplicate ∨ t = Entry.failed := by
@@ -621,6 +621,27 @@ theorem lookup_hit {w n prior force allocated ds t setup u}
   obtain ⟨rfl, history⟩ := Inode.found live room path
   exact ⟨rfl, history, Inode.installed (called (by cases allocated <;> decide))⟩
 
+theorem lookup_balance {w n prior force allocated ds t setup u free v}
+    (live : Reclaim.History refs w (n+1) prior) (room : n+2 < 2147483648)
+    (path : Entry.run vfs.find (Inode.lookup true (w == 0) (Inode.signOK vfs w) allocated)
+      0 [] ds = some (11,t))
+    (called : "getInode" ∈ t → Entry.run (Inode.regularFile vfs)
+      (Inode.building masks force allocated) 0 [] setup = some (18,u))
+    (finish : if "save" ∈ u then
+        Entry.run vfs.destroy (Inode.destroying true) 0 [] free = some (4,v)
+      else v = []) :
+    t.count "get" = 1 ∧ u.count "put" + v.count "put" = 1 := by
+  obtain ⟨rfl, _, rfl⟩ := lookup_hit live room path called
+  cases allocated
+  · simp [Inode.failed] at finish
+    subst v
+    decide
+  · rw [ite_eq_left (by decide), vfs_match] at finish
+    have eq := Inode.destroyed finish
+    have put : v = ["put"] := List.append_cancel_right (bs := ["cache","ret"]) eq
+    rw [put]
+    decide
+
 theorem inode_put {ds t w other prior events}
     (path : Entry.run vfs.destroy (Inode.destroying true) 0 [] ds = some (4,t))
     (live : Reclaim.History refs w (other+1) prior)
@@ -668,6 +689,34 @@ theorem {name} :
   have empty : prior = [] := by simpa using (ref_lifetime before).2.2
   have after := ref_lifetime (Reclaim.History.put before (drop (by decide)))
   exact ⟨zero, empty, after.2.1, by simpa [empty] using after.2.2⟩
+
+/-- Trace one lookup from publication with the initial tree reference,
+    then removal and inode destruction, without intervening refcount updates. -/
+theorem held_over_unload {force init exit t u pins ds a setup b free c events last}
+    (success : "acq:proc" ∈ goodData.success →
+      Entry.run registration (Entry.setup masks force) 0 [] init = some (59,t))
+    (nonnull : t.getLast? = some "entry")
+    (hit : Entry.run vfs.find (Inode.lookup true false (Inode.signOK vfs 1) true)
+      0 [] ds = some (11,a))
+    (called : "getInode" ∈ a → Entry.run (Inode.regularFile vfs)
+      (Inode.building masks force true) 0 [] setup = some (18,b))
+    (path : "rel:proc" ∈ goodData.exitTrace →
+      Entry.run subtree (Entry.leaf masks force) 0 [] exit = some (18,u))
+    (done : Entry.Returned extracted u pins)
+    (tree : "put" ∈ u → Reclaim.Release refs (Rundown.add32 1 vfs.delta) events)
+    (finish : "save" ∈ b → Entry.run vfs.destroy (Inode.destroying true) 0 [] free = some (4,c))
+    (drop : "put" ∈ c → Reclaim.Release refs 1 last) :
+    b = Inode.bound ∧ pins = 0 ∧ events = [] ∧ last = Reclaim.reclaimed := by
+  have initialRef : Reclaim.History refs 1 (0+1) [] := .start
+  obtain ⟨_, got, rfl⟩ := lookup_hit initialRef (by decide) (allocated := true) hit called
+  obtain ⟨zero, _, one, keep⟩ := unload_reclaim success nonnull path done got tree
+  have after := Reclaim.History.put got (tree (by
+    have h := unload_result (success (by decide)) nonnull (path (by decide)) done
+    rw [h.2.2.2.1]
+    decide))
+  rw [one] at after
+  have final := inode_put (other := 0) (finish (by decide)) after drop
+  exact ⟨rfl, zero, keep, final.2.2⟩
 
 theorem buffer_result {q s} (path : Buffer.Reach routing goodData q 28 s) :
     s ∈ Buffer.returns q ∧ s.1.count 15 = s.1.count 27 ∧ s.1.count 27 ≤ 1 ∧

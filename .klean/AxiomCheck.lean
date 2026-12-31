@@ -2,13 +2,13 @@ import Klean.AxiomGate
 import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
+import Klean.BpfLeanReal
+import EnvSpec.Asm
 import Klean.Isa.Bytes
 import Klean.Isa.AsmContract
 import Klean.Isa.JitRefinement
 import Klean.Isa.X86
 import Klean.Isa.Arm
-import Klean.BpfLeanReal
-import EnvSpec.Asm
 import Klean.Tactics.BitArith
 import Klean.Proofs.RingbufUniversal
 import Klean.BpfLean
@@ -67,6 +67,8 @@ open Lean
     ``Klean.BpfLeanReal.constOracle_total,
     ``EnvSpec.wordBytes_length,
     ``EnvSpec.discharges_of_find,
+    ``Klean.Lifecycle.lookup_commute,
+    ``Klean.Lifecycle.attach_lookup_commute,
     ``Klean.Tactics.add_u32,
     ``Klean.Tactics.or_u32,
     ``Klean.Tactics.cmp_eq_u32,

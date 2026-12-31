@@ -14,10 +14,11 @@ namespace Asm
 /-- Syntactic classes of LLVM inline assembly. Classification alone does
 not discharge an ISA contract. -/
 inductive Kind where
-  | unknown
+  | unknown | emptyMemoryClobber
   | x86LockXadd | x86LockCmpxchg | x86LockRmw
   | x86Cli | x86Sti | x86Mfence
   | preemptInc | preemptDec | preemptAdd | preemptSub | preemptRead
+  | preemptXadd | preemptCmpxchg | preemptAnd | preemptOr
   | armLse | armDmb | armDsb | armIsb | armIrqMask | armIrqUnmask
   deriving Repr, BEq
 

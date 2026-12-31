@@ -24,6 +24,7 @@ class AsmTest(unittest.TestCase):
             ("cli", "x86Cli"), ("sti", "x86Sti"), ("mfence", "x86Mfence"),
             (r"lock;\0A\09xaddl $0, $1", "x86LockXadd"),
             ("lock cmpxchgq $3, $1", "x86LockCmpxchg"),
+            ("lock cmpxchg16b $1", "x86LockCmpxchg"),
             ("lock decl $0", "x86LockRmw"), ("lock orb ${1:b},$0", "x86LockRmw"),
             ("xaddl $0, $1", "unknown"), ("cli; sti", "unknown"),
             (r"lock xaddq $0,$1\0Asti", "unknown"), ("# cli", "unknown"),
@@ -32,6 +33,12 @@ class AsmTest(unittest.TestCase):
                 self.assertEqual(kind(template), expected)
                 self.assertEqual(kind(template, ARM), "unknown")
         self.assertEqual(kind("mfence", ""), "unknown")
+
+    def test_empty_memory_clobber(self):
+        for triple in (ARM, X86):
+            line = 'call void asm sideeffect "", "~{memory}"()'
+            self.assertEqual(K.parse_one_insn(line, triple)["site"]["kind"], "emptyMemoryClobber")
+            self.assertEqual(kind("", triple), "unknown")
 
     def test_arm(self):
         for template, expected in [
@@ -53,6 +60,10 @@ class AsmTest(unittest.TestCase):
             self.assertEqual(K.parse_one_insn(line, X86)["site"]["kind"], expected)
             unrelated = line.replace("@__preempt_count", "@other_count", 1)
             self.assertEqual(K.parse_one_insn(unrelated, X86)["site"]["kind"], "unknown")
+        for op in ("xadd", "cmpxchg", "and", "or"):
+            line = (f'%v = call i64 asm "{op}q $2, %gs:$1", "=r,=*m,r,*m"'
+                    '(ptr @__preempt_count, i64 1, ptr @__preempt_count)')
+            self.assertEqual(K.parse_one_insn(line, X86)["site"]["kind"], "preempt" + op.capitalize())
         read = '%r = call i64 asm "movq %gs:$1, $0", "=r,*m"(ptr @__preempt_count)'
         self.assertEqual(K.parse_one_insn(read, X86)["site"]["kind"], "preemptRead")
 
@@ -90,11 +101,13 @@ define void @sample(ptr %p, i64 %v) {
 entry:
   %pair = tail call { i8, i64 } asm sideeffect "lock cmpxchgq $3, $1", "={@ccz},=*m,={ax},r,*m,2,~{memory}"(ptr elementtype(i64) %p, i64 %v, ptr elementtype(i64) %p, i64 0)
   call void asm sideeffect "incq %gs:$0", "=*m,*m"(ptr @__preempt_count, ptr @__preempt_count)
-  callbr void asm sideeffect "jmp ${0:l}\0A", "!i,~{memory}"() #1
-          to label %fall [label %jump]
+  callbr void asm sideeffect "jmp ${0:l}\0A", "!i,!i,~{memory}"() #1
+          to label %fall [label %jump, label %extra]
 fall:
   ret void
 jump:
+  ret void
+extra:
   ret void
 }
 '''
@@ -114,7 +127,7 @@ jump:
                              [("sample", "entry", i) for i in range(3)])
             self.assertEqual(rows[0]["signature"], "{ i8, i64 }")
             self.assertEqual(rows[0]["result"], "%pair")
-            self.assertEqual(rows[2]["successors"], ["%fall", "%jump"])
+            self.assertEqual(rows[2]["successors"], ["%fall", "%jump", "%extra"])
             self.assertTrue(rows[2]["callbr"])
             self.assertEqual(rows[2]["kind"], "unknown")
             self.assertIn("Term.callbr", lean.read_text())

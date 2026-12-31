@@ -244,6 +244,9 @@ TRIPLE = re.compile(r'^target triple\s*=\s*"([^"]+)"', re.M)
 def asm_kind(site):
     """Decode single-instruction templates in the module's target dialect."""
     arch = site["triple"].partition("-")[0]
+    if (not site["text"].strip() and "memory" in site["clobbers"]
+            and "sideeffect" in site["flags"]):
+        return "emptyMemoryClobber"
     # Decode LLVM byte escapes for matching only. Keep the exact contract key.
     text = re.sub(r'\\([0-9a-fA-F]{2})', lambda m: chr(int(m[1], 16)), site["text"])
     text = text.strip().lower().rstrip(";").strip()
@@ -252,11 +255,11 @@ def asm_kind(site):
         if text in simple:
             return simple[text]
         locked = re.fullmatch(
-            r"lock(?:\s*;\s*|\s+)(xadd|cmpxchg|add|sub|inc|dec|and|or|xor|bts|btr|btc)"
-            r"[bwlq]?[ \t]+[^;\n#]+", text)
+            r"lock(?:\s*;\s*|\s+)(?:(cmpxchg)(?:8b|16b|[bwlq])?|"
+            r"(xadd|add|sub|inc|dec|and|or|xor|bts|btr|btc)[bwlq]?)[ \t]+[^;\n#]+", text)
         if locked:
             return {"xadd": "x86LockXadd", "cmpxchg": "x86LockCmpxchg"}.get(
-                locked[1], "x86LockRmw")
+                locked[1] or locked[2], "x86LockRmw")
         # The same per-CPU templates also update unrelated counters. Resolve
         # the memory constraint to its actual input, skipping register outputs.
         if "inteldialect" not in site["flags"] and "%gs:" in text:
@@ -271,8 +274,8 @@ def asm_kind(site):
                 mem = rf"%gs:\${i}"
                 if m := re.fullmatch(rf"(inc|dec)[lq]\s+{mem}", text):
                     return "preemptInc" if m[1] == "inc" else "preemptDec"
-                if m := re.fullmatch(rf"(add|sub)[lq]\s+[^,;\n]+,\s*{mem}", text):
-                    return "preemptAdd" if m[1] == "add" else "preemptSub"
+                if m := re.fullmatch(rf"(add|sub|xadd|cmpxchg|and|or)[lq]\s+[^,;\n]+,\s*{mem}", text):
+                    return "preempt" + m[1].capitalize()
                 if re.fullmatch(rf"mov[lq]\s+{mem},\s*\$\d+", text):
                     return "preemptRead"
     elif arch == "aarch64":

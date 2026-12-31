@@ -78,11 +78,19 @@ def idxVal (r : Rt) (s : GepStep) : Option Int :=
   | _ => none
 
 /-- GEP over a composite type: first index scales by `typeSize elem`, later
-indices descend into aggregate fields / array elements using the layout. -/
-def gepOf (elem : Ty) (base : Word) (r : Rt) (steps : List GepStep) : Option Word :=
+indices descend into aggregate fields / array elements using the layout.
+Null-base with a non-zero offset and out-of-block offsets are UB. -/
+def gepOf (m : Mem) (elem : Ty) (base : Word) (r : Rt) (steps : List GepStep) : Option Word :=
+  let startOfs := ofsOf base
   let rec loop (i : Nat) (curObj : Ty) (acc : Word) (ss : List GepStep) : Option Word :=
     match ss with
-    | [] => some acc
+    | [] =>
+        let b := blockOf acc
+        let o := ofsOf acc
+        if b == 0 then if o == startOfs then some acc else none
+        else match m.block? b with
+          | some blk => if o < blk.bytes.length then some acc else none
+          | none => some acc
     | s :: rest =>
         match idxVal r s with
         | none => none
@@ -127,6 +135,58 @@ def intrinsic (name : String) (args : List Word) : Option Word :=
   | "llvm.ctpop.i32", [a] => some (maskU 32 (a % 2 + (a / 2) % 2 + (a / 4) % 2 + (a / 8) % 2))
   | _, _ => none
 
+/-- Evaluate a width-`m` binary operation with full UB semantics:
+`nsw`/`nuw` signed/unsigned overflow, shift amount `≥ m`, `exact`
+non-exact shifts, division/remainder by zero and `INT_MIN / -1` all
+yield `none` (UB). -/
+def evalBinop (op : BinOp) (fl : Flags) (m : Nat) (x y : Word) : Option Word :=
+  let x := maskU m x
+  let y := maskU m y
+  let sx := signedOf m x
+  let sy := signedOf m y
+  let smin : Int := -(2 ^ (m - 1) : Int)
+  let smax : Int := 2 ^ (m - 1) - 1
+  match op with
+  | .add =>
+      if fl.nuw && ¬(x + y < 2 ^ m) then none
+      else if fl.nsw && ¬(smin ≤ sx + sy ∧ sx + sy ≤ smax) then none
+      else some (maskU m (x + y))
+  | .sub =>
+      if fl.nuw && ¬(y ≤ x) then none
+      else if fl.nsw && ¬(smin ≤ sx - sy ∧ sx - sy ≤ smax) then none
+      else some (maskU m (x + 2 ^ m - y))
+  | .mul =>
+      if fl.nuw && ¬(x * y < 2 ^ m) then none
+      else if fl.nsw && ¬(smin ≤ sx * sy ∧ sx * sy ≤ smax) then none
+      else some (maskU m (x * y))
+  | .and => some (x &&& y)
+  | .or => some (x ||| y)
+  | .xor => some (x ^^^ y)
+  | .shl =>
+      if y ≥ m then none
+      else if fl.exact && ¬(x % 2 ^ (m - y) = 0) then none
+      else some (maskU m (x * 2 ^ y))
+  | .lshr =>
+      if y ≥ m then none
+      else if fl.exact && ¬(x % 2 ^ y = 0) then none
+      else some (x / 2 ^ y)
+  | .ashr =>
+      if y ≥ m then none
+      else if fl.exact && ¬(x % 2 ^ y = 0) then none
+      else some (mask m (Int.fdiv sx (2 ^ y : Int)))
+  | .udiv =>
+      if y == 0 then none else some (x / y)
+  | .urem =>
+      if y == 0 then none else some (x % y)
+  | .sdiv =>
+      if sy = 0 then none
+      else if sx = smin ∧ sy = -1 then none
+      else some (mask m (Int.tdiv sx sy))
+  | .srem =>
+      if sy = 0 then none
+      else if sx = smin ∧ sy = -1 then none
+      else some (mask m (sx - Int.tdiv sx sy * sy))
+
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt :=
   let bind (v : Word) : Option Rt := match name with
@@ -137,34 +197,9 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt :=
       let m := if w == 0 then 32 else w
       match evalVal r m a, evalVal r m b with
       | some x, some y =>
-        let out : Word := match op with
-          | .add => maskU m (x + y)
-          | .sub => maskU m (x + 2 ^ m - y)
-          | .mul => maskU m (x * y)
-          | .and => x &&& y
-          | .or => x ||| y
-          | .xor => x ^^^ y
-          | .shl => maskU m (x * 2 ^ (y % 64))
-          | .lshr => x / 2 ^ (y % 64)
-          | .ashr =>
-              let s := signedOf m x
-              mask m (s / (2 ^ (y % 64) : Int))
-          | .udiv => if y == 0 then 0 else x / y
-          | .sdiv => if y == 0 then 0 else mask m (Int.fdiv (signedOf m x) (signedOf m y))
-          | .urem => if y == 0 then 0 else x % y
-          | .srem => if y == 0 then 0 else
-              let q := Int.fdiv (signedOf m x) (signedOf m y)
-              mask m (signedOf m x - q * signedOf m y)
-        -- `nsw`/`nuw` overflow traps (nil = UB)
-        let ok : Bool :=
-          if op == .add then
-            (!fl.nuw || x + y < 2 ^ m) && (!fl.nsw || (let sx := signedOf m x; let sy := signedOf m y; let r := sx + sy; -(2 ^ (m - 1) : Int) ≤ r && r < 2 ^ (m - 1)))
-          else if op == .sub then
-            (!fl.nuw || x ≥ y) && (!fl.nsw || (let sx := signedOf m x; let sy := signedOf m y; let r := sx - sy; -(2 ^ (m - 1) : Int) ≤ r && r < 2 ^ (m - 1)))
-          else if op == .mul then
-            (!fl.nuw || x * y < 2 ^ m) && (!fl.nsw || (let sx := signedOf m x; let sy := signedOf m y; let r := sx * sy; -(2 ^ (m - 1) : Int) ≤ r && r < 2 ^ (m - 1)))
-          else true
-        if ok then bind out else none
+          match evalBinop op fl m x y with
+          | some out => bind out
+          | none => none
       | _, _ => none
   | .icmp pred w a b =>
       let m := if w == 0 then 32 else w
@@ -207,7 +242,7 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt :=
   | .gep elem base steps =>
       match evalVal r 64 base with
       | some b =>
-          match gepOf elem b r steps with
+          match gepOf r.mem elem b r steps with
           | some off => bind off
           | none => none
       | none => none
@@ -225,12 +260,13 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt :=
       | some p, some v =>
           match r.mem.storeLE (blockOf p) (ofsOf p) w v with
           | some mem => some { r with mem := mem }
-          | none => some r
+          | none => none
       | _, _ => none
-  | .alloca _ count =>
+  | .alloca elem count =>
+      let es := typeSize elem
       let n : Nat := match count with
-        | some c => (evalVal r 64 c).getD 0
-        | none => 8
+        | some c => es * (evalVal r 64 c).getD 0
+        | none => es
       let n' := if n == 0 then 8 else n
       let (mem, b) := r.mem.alloc n'
       match name with
@@ -285,7 +321,7 @@ def runBlock (r : Rt) (blk : Block) : Option (Rt × Term) :=
 abbrev CallHook := String → List Word → Option (Option Word × Bool)
 
 /-- Step one per basic block; `br` follows to the declared target. -/
-partial def runFn (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") :
+def runFn (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") :
     Option Word :=
   match fuel with
   | 0 => none
@@ -309,7 +345,7 @@ partial def runFn (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") :
                     | none => default
                   runFn f fuel' { r' with pred := blk.label } tgt
               | .unreachable => none
-              | .callbr _ t e =>
+              | .callbr _ t _ =>
                   -- primary return path of a kernel altinstr callbr is the
                   -- fall-through label; the exceptional path is alternate
                   runFn f fuel' { r' with pred := blk.label } t

@@ -1,4 +1,5 @@
 import Klean.AxiomGate
+import Klean.Llvm.Summary
 import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
@@ -255,7 +256,18 @@ open Lean
     ``Klean.NonVacuity.hex_pre_reached,
     ``Klean.NonVacuity.set_pre_reached,
     ``Klean.NonVacuity.rdonly_pre_reached,
-    ``Klean.NonVacuity.size_pre_reached]
+    ``Klean.NonVacuity.size_pre_reached,
+    ``Klean.Llvm.summarize_ranked,
+    ``Klean.Llvm.evalBinop_ne_none_of_opSafeWide,
+    ``Klean.Llvm.evalBinop_ne_none_of_binopSafe,
+    ``Klean.Llvm.trap_sdiv_intmin,
+    ``Klean.Llvm.trap_shl_range,
+    ``Klean.Llvm.trap_add_nsw,
+    ``Klean.Llvm.fresh_alloc_read_none,
+    ``Klean.Llvm.store_then_load,
+    ``Klean.Llvm.load_oob_none,
+    ``Klean.Llvm.layout_pair,
+    ``Klean.Llvm.fieldOffset_pair]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} statements)"

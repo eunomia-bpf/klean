@@ -34,6 +34,8 @@ expect_failure() {
 verify
 test ! -e VerifyBundle
 test ! -e KleanBundle
+grep -Fxq 'Declared theorems: 9' klean-summary.md
+grep -Fxq 'Axioms used by the proof bundle: propext, Classical.choice, Quot.sound' klean-summary.md
 
 # Changing only the operator must invalidate the stored AST before proof checking.
 unlink ring.h
@@ -53,3 +55,13 @@ ln -sf "$here/proofs/Specs.lean" proofs/Specs.lean
 # Alter the stored digest independently of the C source.
 sed 's/"hash": "[0-9]*"/"hash": "0"/g' "$here/$store" > "$store"
 expect_failure "stale/mismatched AST for ring_count"
+
+# The audit also covers unused definitions. A failed update must leave even
+# a stale store untouched.
+cat > proofs/Helper.lean <<'EOF'
+import Klean.AxiomSelftest
+def unusedWitness : { n : Nat // n = 2 } := ⟨2, Klean.AxiomSelftest.bad_custom⟩
+EOF
+cp "$store" before.json
+expect_failure "axiom-dep Klean.AxiomSelftest.badAx in unusedWitness" --update-store
+cmp "$store" before.json

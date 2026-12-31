@@ -92,13 +92,15 @@ capacity and a mask of `capacity - 1`, the result is the wrapped distance
 modulo capacity. The C harness tests empty, full and wraparound cases.
 Its Lean contract checks the entry signature. Run
 `lake env bash examples/ring/test.sh` to compile the harness and exercise
-verification, stale hashes, failed updates and coverage checks.
+verification, stale hashes, failed updates, coverage and axiom checks.
 
 Run `verify` from the C project root. Keep the config, handwritten Lean proofs
 and `proofs/ast-hashes.json` in version control. Generated modules stay under
-`.klean/work/verify/`. The summary in `klean-summary.md` counts functions
-referenced by theorem statements in each target. The
-[multi-file example](examples/multi) demonstrates interface checks.
+`.klean/work/verify/`. The summary in `klean-summary.md` reports the number
+of declared theorems and the axioms used across the proof bundle. AxiomGate
+checks every declaration in the proof modules, including unused helpers.
+Only references in source theorem statements count toward function coverage.
+The [multi-file example](examples/multi) demonstrates interface checks.
 
 For Csyntax, `verify` and `onboard` read both `arguments` arrays and quoted
 `command` strings in [compile_commands.json](examples/multi/compile_commands.json).

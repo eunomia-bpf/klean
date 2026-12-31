@@ -1,6 +1,6 @@
 import Lean
 /-!
-AxiomGate: checks that a theorem depends only on the standard Lean axioms
+AxiomGate checks that declarations depend only on the standard Lean axioms
 `propext`, `Classical.choice`, `Quot.sound`.
 -/
 namespace Klean
@@ -10,53 +10,80 @@ open Lean
 /-- Axioms permitted in verified statements. -/
 def allowedAxioms : List Name := [``propext, ``Classical.choice, ``Quot.sound]
 
-/-- Traverse constants and collect every axiom used, with a visited set to terminate. -/
-partial def collectAxiomsLoop (env : Environment) (c : Name)
-    (seen : NameSet) (axs : NameSet) : NameSet × NameSet :=
-  if seen.contains c then (seen, axs)
-  else
-    let seen := seen.insert c
-    match env.find? c with
-    | none => (seen, axs)
-    | some ci =>
-      let step (st : NameSet × NameSet) (e : Expr) : NameSet × NameSet :=
-        e.getUsedConstants.foldl (fun st d => collectAxiomsLoop env d st.1 st.2) st
-      match ci with
-      | .axiomInfo v => step (seen, axs.insert c) v.type
-      | .defnInfo v => step (step (seen, axs) v.type) v.value
-      | .thmInfo v => step (step (seen, axs) v.type) v.value
-      | .opaqueInfo v => step (step (seen, axs) v.type) v.value
-      | .inductInfo v =>
-        let st := step (seen, axs) v.type
-        v.ctors.foldl (fun st ctor => collectAxiomsLoop env ctor st.1 st.2) st
-      | .ctorInfo v => step (seen, axs) v.type
-      | .recInfo v => step (seen, axs) v.type
-      | .quotInfo _ => (seen, axs)
-
-/-- The set of axiom dependencies of `c`. -/
+/-- Use the same dependency information as Lean's `#print axioms`. Imported
+declarations have precomputed dependencies, even when their bodies are hidden.
+Local declarations are checked against the kernel environment. -/
 def collectAxiomsOf (env : Environment) (c : Name) : Array Name :=
-  (collectAxiomsLoop env c {} {}).2.toList.foldl (fun acc a => acc.push a) #[]
+  letI : MonadEnv (StateM Environment) := { getEnv := get, modifyEnv := modify }
+  (Lean.collectAxioms c : StateM Environment (Array Name)).run' env
 
-/-- Check one constant: `(ok, axioms, offending axioms)`. -/
+/-- Check one constant, reporting a missing declaration under its own name. -/
 def checkConstant (env : Environment) (c : Name) : Bool × Array Name × Array Name :=
-  let axs := collectAxiomsOf env c
-  let bad := axs.filter (fun a => !allowedAxioms.contains a)
-  (env.contains c && bad.isEmpty, axs, bad)
+  if !env.contains c then (false, #[], #[c])
+  else
+    let axs := collectAxiomsOf env c
+    let bad := axs.filter (fun a => !allowedAxioms.contains a)
+    (bad.isEmpty, axs, bad)
 
 /-- `true` iff `c` exists and uses only allowed axioms. -/
 def constantOk (env : Environment) (c : Name) : Bool :=
   (checkConstant env c).1
 
-/-- Check a list of constants; returns all offending axioms. -/
+/-- Report forbidden dependencies and missing declarations in a batch. -/
 def badAxiomsOf (env : Environment) (cs : List Name) : Array Name :=
   cs.foldl (fun acc c => acc ++ (checkConstant env c).2.2) #[]
+
+/-- Coverage counts only source theorems. Dependencies include all declarations
+in the proof modules, including helpers that no theorem uses. -/
+structure ProofAudit where
+  theoremCount : Nat := 0
+  used : NameSet := {}
+  axioms : NameSet := {}
+
+/-- Bundle-wide totals in a stable order, independent of module traversal. -/
+def ProofAudit.summary (audit : ProofAudit) : String :=
+  let axs := allowedAxioms.filter audit.axioms.contains
+  let names := if axs.isEmpty then "none" else String.intercalate ", " (axs.map toString)
+  s!"Declared theorems: {audit.theoremCount}\n\nAxioms used by the proof bundle: {names}\n"
+
+/-- Visit each imported proof module directly. Unrelated dependencies can
+contain nonstandard declarations, so only follow them through actual uses. -/
+def auditProofModules (mods : List Name) : CoreM ProofAudit := do
+  let env ← getEnv
+  let mut audit : ProofAudit := {}
+  let mut bad := #[]
+  for mod in mods do
+    let some idx := env.getModuleIdx? mod
+      | throwError "META-AUDIT FAIL: missing proof module {mod}"
+    let some data := env.header.moduleData[idx.toNat]?
+      | throwError "META-AUDIT FAIL: missing declaration data for {mod}"
+    for ci in data.constants do
+      let n := ci.name
+      match ci with
+      | .axiomInfo _ => bad := bad.push s!"axiom {n}"
+      | .opaqueInfo _ => bad := bad.push s!"opaque {n}"
+      | _ =>
+        let (_, axs, rejected) := checkConstant env n
+        for a in rejected do
+          bad := bad.push s!"axiom-dep {a} in {n}"
+        audit := { audit with axioms := axs.foldl (·.insert ·) audit.axioms }
+      -- Unfolding a program generates equations mentioning every function.
+      -- These have no source theorem declaration and cannot supply coverage.
+      if let .thmInfo v := ci then
+        if (← findDeclarationRanges? n).isSome then
+          audit := { audit with
+            theoremCount := audit.theoremCount + 1
+            used := v.type.getUsedConstants.foldl (·.insert ·) audit.used }
+  unless bad.isEmpty do
+    throwError "META-AUDIT FAIL: {bad.toList.take 20}"
+  return audit
 
 /-! ## Forbidden proof constructs
 
 `native_decide`/`bv_decide` are checked textually on module source as well: they
 can produce proofs whose axioms are standard, so the axiom set alone does not
 distinguish them.  `sorry`/`admit` are rejected both textually and via
-`sorryAx`; `axiom`/`opaque` are rejected via `collectAxiomsOf`. -/
+`sorryAx`; `axiom`/`opaque` are rejected by `auditProofModules`. -/
 
 /-- Strip `--` line comments from a piece of Lean source (approximate, adequate
 for the tactic tokens we forbid). -/
@@ -78,13 +105,12 @@ def scanOpaque (s : String) : Bool :=
 /-- Find forbidden tokens in a proof module's source, one entry per hit. -/
 def scanForbidden (s : String) : List String :=
   let code := stripComments s
-  (forbiddenTokens.filter (fun tok => (code.splitOn tok).length > 1))
-    |>.map (fun tok => tok)
+  forbiddenTokens.filter (fun tok => (code.splitOn tok).length > 1)
 
 /-! ## Vacuity checks -/
 
 /-- Strip leading lambdas from a predicate expression. -/
-partial def stripLambdas (e : Expr) : Expr :=
+def stripLambdas (e : Expr) : Expr :=
   match e with
   | .lam _ _ b _ => stripLambdas b
   | _ => e

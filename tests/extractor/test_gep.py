@@ -44,11 +44,26 @@ ARRAY = DEBUG.replace("size: 128", "size: 448").replace(
 !16 = !DISubrange(count: 2)
 !17 = !DISubrange(count: 3, lowerBound: 0)
 """
-LINK = DEBUG.replace('name: "pair", scope: !5, baseType: !9',
-                     'name: "next", scope: !5, baseType: !2')
+LINK_FIELD = ('name: "pair", scope: !5, baseType: !9', 'name: "next", scope: !5, baseType: !2')
+LINK = DEBUG.replace(*LINK_FIELD)
 FOLLOW = """%addr = getelementptr inbounds i8, ptr %p, i64 8
   %next = load ptr, ptr %addr, align 8
   %v = getelementptr inbounds i8, ptr %next, i64 8"""
+FRAMES = DEBUG.replace('name: "p",', 'name: "p", scope: !30,') + """
+!14 = !DILocalVariable(name: "q", scope: !31, type: !15)
+!15 = !DIDerivedType(tag: DW_TAG_pointer_type, baseType: !9, size: 64)
+!20 = !DILocation(line: 0, scope: !30)
+!21 = !DILocation(line: 0, scope: !31, inlinedAt: !22)
+!22 = distinct !DILocation(line: 4, scope: !30)
+!23 = !DILocation(line: 3, scope: !32, inlinedAt: !22)
+!24 = distinct !DILocation(line: 5, scope: !30)
+!30 = distinct !DISubprogram(name: "get")
+!31 = distinct !DISubprogram(name: "read")
+!32 = !DILexicalBlockFile(scope: !33, file: !40, discriminator: 1)
+!33 = distinct !DILexicalBlock(scope: !31, line: 3)
+"""
+INLINE = "#dbg_value(ptr %p, !14, !DIExpression(), !21)"
+INNER = BYTE.replace("12", "4") + ", !dbg !23"
 
 
 def module(gep=BYTE, binding=BIND, debug=DEBUG, types=TYPES):
@@ -67,6 +82,84 @@ def geps(ir):
 
 
 class GepFields(unittest.TestCase):
+    def test_frame_local_types(self):
+        code = INNER.replace("%v", "%x") + "\n  " + BYTE + ", !dbg !24"
+        legacy = ("tail call void @llvm.dbg.value(metadata ptr %p, metadata !14, "
+                  "metadata !DIExpression()), !dbg !21")
+        storage = "#dbg_declare(ptr %p, !13, !DIExpression(), !20)"
+        debug = FRAMES.replace('name: "r",', 'name: "r", scope: !30,')
+        for records in ((BIND, INLINE), (INLINE, BIND), (BIND, legacy),
+                        (storage, INLINE), (ASSIGN, INLINE)):
+            with self.subTest(records=records):
+                inner, outer = geps(module(code, "\n  ".join(records), debug))
+                self.assertEqual(inner["field"], dict(struct="inner", path=["value"],
+                                                      offset_bits=32, via="dbg_frame"))
+                self.assertEqual(outer["field"], dict(struct="record", path=["pair", "value"],
+                                                      offset_bits=96, via="dbg_frame"))
+
+    def test_frame_requires_unambiguous_visible_binding(self):
+        bindings = BIND + "\n  " + INLINE
+        ir = module(INNER, bindings, FRAMES)
+        for invalid in (
+                ir.replace(", !dbg !23", ""),
+                ir.replace(", !dbg !23", " ; comment, !dbg !23"),
+                ir.replace("line: 4, scope: !30)", "line: 4, scope: !30, inlinedAt: !22)"),
+                ir.replace("line: 4, scope: !30)", "line: 4, scope: !30, inlinedAt: !99)"),
+                ir.replace(", !dbg !23", ", !dbg !99"),
+                ir.replace(", !20)", ")"),
+                ir.replace("inlinedAt: !22", "inlinedAt: !24", 1),
+                ir.replace("inlinedAt: !22", "inlinedAt: !99"),
+                ir.replace("scope: !33", "scope: !32"),
+                ir.replace("scope: !33", "scope: !99"),
+                ir.replace('name: "q", scope: !31', 'name: "q", scope: !30'),
+                ir.replace('name: "q", scope: !31', 'name: "q", scope: !34')
+                .replace("line: 0, scope: !31", "line: 0, scope: !34") +
+                '!34 = distinct !DILexicalBlock(scope: !31, line: 4)\n',
+                ir.replace(INLINE, INLINE + "\n  " + INLINE.replace("!14,", "!16,")) +
+                '!16 = !DILocalVariable(name: "r", scope: !31, type: !2)\n'):
+            with self.subTest(ir=invalid):
+                self.assertNotIn("field", geps(invalid)[0])
+
+    def test_same_program_at_distinct_call_sites(self):
+        # A second call to the same helper uses %p with a different type.
+        debug = FRAMES + """
+!41 = !DILocation(line: 0, scope: !31, inlinedAt: !24)
+!42 = !DILocalVariable(name: "r", scope: !31, type: !2)
+!43 = !DILocation(line: 3, scope: !32, inlinedAt: !24)
+"""
+        other = INLINE.replace("!14,", "!42,").replace("!21)", "!41)")
+        code = INNER.replace("%v", "%x") + "\n  " + BYTE + ", !dbg !43"
+        first, second = geps(module(code, INLINE + "\n  " + other, debug))
+        self.assertEqual(first["field"]["struct"], "inner")
+        self.assertEqual(second["field"]["struct"], "record")
+
+    def test_frame_does_not_propagate_through_load(self):
+        code = FOLLOW.replace("i64 8", "i64 8, !dbg !24", 1)
+        src, dst = geps(module(code, BIND + "\n  " + INLINE, FRAMES.replace(*LINK_FIELD)))
+        self.assertEqual(src["field"]["via"], "dbg_frame")
+        self.assertNotIn("field", dst)
+
+    @unittest.skipUnless(shutil.which("clang"), "requires clang")
+    def test_clang_inline_first_member(self):
+        c = """
+        struct pair { unsigned a, b; };
+        struct record { struct pair p; unsigned c; };
+        static inline __attribute__((always_inline)) unsigned sum(const struct pair *s) {
+            return s->a + s->b;
+        }
+        unsigned get(const struct record *r) { return sum(&r->p) + r->c; }
+        _Static_assert(__builtin_offsetof(struct pair, b) == 4, "b");
+        _Static_assert(__builtin_offsetof(struct record, c) == 8, "c");
+        """
+        for target in ("x86_64-linux-gnu", "aarch64-linux-gnu"):
+            with self.subTest(target=target):
+                ir = subprocess.check_output(
+                    ["clang", "--target=" + target, "-g", "-O2", "-S", "-emit-llvm",
+                     "-x", "c", "-", "-o", "-"], text=True, input=c)
+                self.assertCountEqual([i["field"] for i in geps(ir)], [
+                    dict(struct="pair", path=["b"], offset_bits=32, via="dbg_frame"),
+                    dict(struct="record", path=["c"], offset_bits=64, via="dbg_frame")])
+
     def test_pointer_loads(self):
         for load in ("load", "load volatile", "load atomic volatile"):
             code = FOLLOW.replace("load", load)

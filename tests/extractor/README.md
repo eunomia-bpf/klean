@@ -9,6 +9,22 @@ lake build
 python3 -m unittest discover -s tests/extractor
 ```
 
+## Struct fields after inlining
+
+With Clang debug information, `kernel_extract.py --json` reports
+`gep_fields` for byte offsets that start at a known member. For example,
+an inlined function taking `&record->pair` may reuse the register for
+`record` when `pair` is its first member. The same register then has two
+declared types.
+
+For these conflicts, `via: "dbg_frame"` identifies an annotation selected
+using the GEP's subprogram and exact `inlinedAt` location. The variable's
+scope must enclose the use. Conflicts within that instance and incomplete
+scope chains leave the field unresolved. The offset is relative to the
+selected struct. This choice applies only at the GEP and never propagates
+through a pointer load. Field annotations describe debug layouts and do
+not establish pointer provenance or change Lean execution.
+
 ## Indirect call sites
 
 Use the same compilation database and scratch directory for both reports.

@@ -167,25 +167,21 @@ theorem isolated_step {s t : State base d} {l : Label} {r : Region}
   obtain ⟨⟨refs, pt⟩, rights, pending, cpu, io⟩ := safe
   cases hs with
   | issue dev id v data tx next permit submit =>
-    have bound := lookup_safe s r ⟨⟨refs, pt⟩, rights, pending, cpu, io⟩ dev v
-    cases hm : IommuState.lookup s.iommu dev v with
-    | none => simp [IommuState.submit, hm] at submit
-    | some m =>
-      have good := bound m hm
-      simp only [IommuState.submit, hm, Option.bind_eq_bind, Option.bind_some, guard, failure] at submit
-      repeat' first | simp at submit | split at submit
-      all_goals
-        obtain ⟨rfl, rfl⟩ := submit
-        refine ⟨⟨refs, pt⟩, rights, ?_, cpu, ?_⟩
-        · intro x hx
-          rcases List.mem_cons.mp hx with rfl | hx
-          · exact good
-          · exact pending x hx
-        · intro k a x hx
-          simp only at hx
-          split at hx
-          · exact (Option.some.inj hx) ▸ good
-          · exact io k a x hx
+    obtain ⟨m, hit, dest, queued, tables, cached⟩ := IommuState.submit_spec submit
+    have good := lookup_safe s r ⟨⟨refs, pt⟩, rights, pending, cpu, io⟩ dev v m hit
+    refine ⟨⟨refs, pt⟩, ?_, ?_, cpu, ?_⟩
+    · intro k a x hx
+      exact rights k a x (by simpa only [tables] using hx)
+    · intro x hx
+      simp only [queued, List.mem_cons] at hx
+      rcases hx with rfl | hx
+      · exact dest.symm ▸ good
+      · exact pending x hx
+    · intro k a x hx
+      simp only [cached] at hx
+      split at hx
+      · exact (Option.some.inj hx) ▸ good
+      · exact io k a x hx
   | complete tx next ht h =>
     exact ⟨⟨refs, pt⟩, rights, fun x hx => pending x (List.mem_of_mem_erase hx), cpu, io⟩
   | revoke n v =>
@@ -261,6 +257,42 @@ theorem isolated_step {s t : State base d} {l : Label} {r : Region}
     exact ⟨⟨refs, pt⟩, rights, pending, by simp [NoStaleTranslations, flushAll]⟩
   | _ => exact ⟨⟨refs, pt⟩, rights, pending, cpu, io⟩
 
+/-- RAM requests in this machine are single bytes. MMIO and port accesses
+belong to device register space. Completion labels carry only an identifier,
+so memory preservation must also account for pending transactions. -/
+def Avoids (r : Region) : Label → Prop
+  | .vis (.memRead _ _ p ..) | .vis (.memWrite _ _ p ..)
+  | .vis (.dmaRead _ _ p _) | .vis (.dmaWrite _ _ p _) => r p = false
+  | _ => True
+
+theorem isolated_access {s t : State base d} {l : Label} {r : Region}
+    (safe : Isolated s r) (hs : Step base d s l t) :
+    Avoids r l ∧ ∀ p, r p = true → t.memory p = s.memory p := by
+  have after := isolated_step safe hs
+  cases hs with
+  | io c dev a _ _ _ => cases a with
+    | mk space addr width value write => cases space <;> cases write <;> exact ⟨trivial, fun _ _ => rfl⟩
+  | issue dev id v data tx next _ submit =>
+    obtain ⟨_, _, _, queued, _⟩ := IommuState.submit_spec submit
+    have good := after.2.2.1 tx (by simp [queued])
+    unfold transferEvent
+    split <;> exact ⟨good, fun _ _ => rfl⟩
+  | complete tx _ ht _ =>
+    refine ⟨trivial, fun p hp => ?_⟩
+    have ne : p ≠ tx.pa := by
+      intro eq
+      rw [eq, safe.2.2.1 tx ht] at hp
+      contradiction
+    simp only [commit]
+    cases tx.payload <;> simp [ne]
+  | cpuRead c v p hit => exact ⟨safe.2.2.2.1 c v p hit, fun _ _ => rfl⟩
+  | cpuWrite c v p _ hit =>
+    have good := safe.2.2.2.1 c v p hit
+    refine ⟨good, fun a ha => ?_⟩
+    have ne : a ≠ p := by intro eq; rw [eq, good] at ha; contradiction
+    simp [ne]
+  | _ => exact ⟨trivial, fun _ _ => rfl⟩
+
 def drained (s : State base d) (r : Region) : Prop :=
   (∀ c, (s.memorySys.refs c).any r = false) ∧
   s.iommu.outstanding.any (fun t => r t.pa) = false
@@ -289,6 +321,23 @@ theorem teardown_reaches_free (s : State base d) (r : Region) (h : drained s r) 
   intro p hp
   simp [hp]
 
+/-- Program steps may change local execution state independently of the
+hardware as long as they preserve isolation once established. -/
+theorem reclamation_of_preservation (M : MachineSemantics (platform base d))
+    (init : State base d) (r : Region) (allocated : ¬ Free init r)
+    (preserve : ∀ s l t, Isolated s r → M.step s l t → Isolated t r)
+    (order : ∀ s l t, M.step s l t → ¬ Free s r → Free t r →
+      ∃ before : State base d, drained before r ∧ s = flushAll (revokeRegion before r)) :
+    ∀ t, Reachable M init t → Free t r → Isolated t r := by
+  apply Reachable.invariant_induction (Inv := fun u => Free u r → Isolated u r)
+  · exact fun h => False.elim (allocated h)
+  intro s l t ih hs freed
+  apply preserve s l t _ hs
+  by_cases already : Free s r
+  · exact ih already
+  obtain ⟨before, drain, rfl⟩ := order s l t hs already freed
+  exact teardown_isolated before r drain
+
 /-- The enclosing program must refine hardware steps and show that the
 first release follows a drain, revocation and acknowledged flush. The raw
 hardware relation alone permits an unsafe release. -/
@@ -299,13 +348,7 @@ theorem reclamation_invariant (M : MachineSemantics (platform base d))
       ∃ before : State base d, drained before r ∧ s = flushAll (revokeRegion before r)) :
     ∀ t, Reachable M init t → Free t r →
       NoLiveCPU t r ∧ NoDeviceRights t r ∧ NoOutstandingDMA t r ∧ NoStaleTranslations t r := by
-  apply Reachable.invariant_induction (Inv := fun u => Free u r → Isolated u r)
-  · exact fun h => False.elim (allocated h)
-  intro s l t ih hs freed
-  apply isolated_step _ (hardware s l t hs)
-  by_cases already : Free s r
-  · exact ih already
-  obtain ⟨before, drain, rfl⟩ := order s l t hs already freed
-  exact teardown_isolated before r drain
+  exact reclamation_of_preservation M init r allocated
+    (fun s l t safe hs => isolated_step safe (hardware s l t hs)) order
 
 end Solver.Machine.DMA

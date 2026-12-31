@@ -13,7 +13,20 @@ ir = os.path.join(work, "ub.ll")
 subprocess.run(["clang", "-O1", "-S", "-emit-llvm", "-o", ir,
                 os.path.join(ROOT, "tests/llvm/ub.c")], check=True)
 fns = {f["name"]: f for f in K.parse_ll(open(ir).read())}
-lines = ["import Klean.Llvm.Semantics", "open Klean.Llvm", ""]
+lines = ["""import Solver.Llvm.Effect
+open Klean.Llvm
+
+def pureSteps : Nat → Effect.Control → Option Scalar
+  | fuel + 1, .running frame =>
+    match Effect.next (fun _ _ _ => none) frame with
+    | .tau t => pureSteps fuel t
+    | .ret x => some x
+    | .vis .. => none
+  | _, _ => none
+
+def observed (f : Fn) (x : Word) : Option Scalar := do
+  pureSteps 10 (← Effect.enter f [x] { mem := Mem.empty })
+"""]
 for name in ("ov", "nv"):
     fn = fns[name]
     blocks = ", ".join(K.emit_block(b, fn) for b in fn["blocks"])
@@ -65,7 +78,9 @@ for opt in ("-O0", "-O2"):
         call.argtypes = [ctypes.c_uint32]
         call.restype = ctypes.c_uint32
         for x in (0, 7, 2147483647, 4294967295):
-            lines.append(f"#guard runEntry fn_{name} 4 [{x}] == some {call(x)}")
+            expected = call(x)
+            lines.append(f"#guard runEntry fn_{name} 4 [{x}] == some {expected}")
+            lines.append(f"#guard observed fn_{name} {x} == some (.word {expected})")
 open(os.path.join(work, "UB.lean"), "w").write("\n".join(lines) + "\n")
 r = subprocess.run(["lake", "env", "lean", os.path.join(work, "UB.lean")],
                    cwd=ROOT, capture_output=True, text=True)

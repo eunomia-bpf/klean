@@ -1,6 +1,6 @@
 {
   "specsHash": "1663965816278611557",
-  "proofHash": "1776124924347089760",
+  "proofHash": "4927258290999201138",
   "modules": [
     "Klean.Proofs.BoundsStatements",
     "Klean.Proofs.Posix",
@@ -40,7 +40,7 @@
     },
     {
       "path": ".klean/Proofs.lean",
-      "hash": "1776124924347089760"
+      "hash": "4927258290999201138"
     },
     {
       "path": "Klean/Proofs/Bounds.lean",
@@ -372,7 +372,7 @@
     },
     {
       "path": "Klean/Proofs/Showcase.lean",
-      "hash": "10047960955986809186"
+      "hash": "9246430737659220059"
     },
     {
       "path": "c/cve/wq_lifecycle.c",
@@ -473,6 +473,10 @@
     {
       "path": "examples/multi/compile_commands.json",
       "hash": "10264525384785568461"
+    },
+    {
+      "path": "Klean/Lifecycle/Protocol.lean",
+      "hash": "13042104786513324260"
     }
   ],
   "checks": [

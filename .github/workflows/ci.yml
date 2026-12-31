@@ -18,6 +18,11 @@ jobs:
       - name: Bundle checks
         run: |
           lake env lean .klean/AxiomCheck.lean
+      - name: Conformance cross-check (Lean models vs compiled C)
+        run: |
+          lake build klean
+          .lake/build/bin/klean conformance /tmp/klean-conformance.json
+          python3 scripts/check_conformance.py /tmp/klean-conformance.json
       - name: Compile and attack C examples
         run: |
           bash c/falsify.sh c/bounds.c c/harness_bounds.c /tmp/klean-bounds

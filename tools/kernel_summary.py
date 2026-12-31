@@ -13,11 +13,6 @@ import kernel_extract as extract
 import kernel_flow as flow
 
 
-def digest(value):
-    data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
-    return hashlib.sha256(data).hexdigest()
-
-
 # Clang prints one record per line. Keep quoted operands (including assembly
 # and metadata strings) intact even when their contents look like references.
 IR_TOKEN = re.compile(
@@ -77,6 +72,11 @@ def local_ir(definition, records):
         else:
             table.append(IR_TOKEN.sub(rewrite, value))
     return body, table
+
+
+def digest(value):
+    data = json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(data).hexdigest()
 
 
 def invariant(cfg):

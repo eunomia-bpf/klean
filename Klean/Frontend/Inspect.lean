@@ -24,8 +24,15 @@ structure FnInfo where
 def strHash (s : String) : UInt64 :=
   s.toUTF8.foldl (fun h b => (h ^^^ (UInt64.ofNat b.toNat)) * 0x100000001b3) 0xcbf29ce484222325
 
-/-- Structural key of a function (params, vars). -/
-def fnKey (f : CompCert.Function) : String := s!"{f.fnParams.length}:{f.fnVars.length}"
+-- Render the typed tree itself, independent of the exporter's Lean aliases,
+-- source locations and whitespace. Floating constants retain their bit patterns.
+deriving instance Repr for Val
+deriving instance Repr for CompCert.Expr, Exprlist
+deriving instance Repr for Statement, LabeledStatements
+deriving instance Repr for CompCert.Function
+
+/-- The return type, calling convention, declarations and entire statement tree. -/
+def fnKey (f : CompCert.Function) : String := reprStr f
 
 /-- Names from the exporter's identifier table. -/
 def keyOfName? (names : List (CompCert.Ident × String)) (id : CompCert.Ident) : Option String :=

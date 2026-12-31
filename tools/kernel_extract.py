@@ -10,13 +10,17 @@ inline-asm and atomic counts.
 
 Usage:
   python3 tools/kernel_extract.py --build-dir /path/to/build \
-      [--work-dir DIR] [--jobs N] [--emit-lean OUT.lean] [--json OUT.json]
+      [--work-dir DIR] [--jobs N] [--emit-lean OUT.lean] [--json OUT.json] [--asm-jsonl SITES.jsonl]
+
+--asm-jsonl streams one EnvSpec.Asm.Site per line with source and function.
+The same sites accompany each function in --emit-lean output. Kinds describe
+instruction syntax only. Unknown templates still require explicit contracts.
 
 Nothing here is specific to a kernel version or configuration.
 """
 import argparse
 import concurrent.futures
-import glob
+import contextlib
 import hashlib
 import json
 import os
@@ -25,7 +29,7 @@ import shlex
 import subprocess
 import sys
 import time
-from collections import Counter, defaultdict
+from collections import Counter
 
 # ---------------------------------------------------------------- re-emission
 
@@ -69,7 +73,7 @@ def split_top(s, sep=","):
     """Split on `sep` at nesting depth 0 of (), [], {}, <>."""
     parts, cur = [], []
     d = 0
-    for c in s:
+    for c in (re.findall(rf'{QUOTED}|.', s) if '"' in s else s):
         if c in "([{<":
             d += 1
         elif c in ")]}>":
@@ -83,33 +87,13 @@ def split_top(s, sep=","):
     return parts
 
 
+QUOTED = r'"(?:[^"\\]|\\.)*"'
+META = re.compile(rf'({QUOTED})|,\s*![A-Za-z0-9_.]+ ![0-9]+|\s#[0-9]+\b')
+
+
 def strip_meta(s):
-    """Remove trailing `, !dbg !N, ...` metadata and attribute groups."""
-    # split off quoted strings so asm text is untouched
-    out = []
-    i = 0
-    n = len(s)
-    while i < n:
-        c = s[i]
-        if c == '"':
-            j = i + 1
-            while j < n:
-                if s[j] == "\\":
-                    j += 2
-                    continue
-                if s[j] == '"':
-                    j += 1
-                    break
-                j += 1
-            out.append(s[i:j])
-            i = j
-            continue
-        out.append(c)
-        i += 1
-    t = "".join(out)
-    t = re.sub(r",\s*![A-Za-z0-9_.]+ ![0-9]+", "", t)
-    t = re.sub(r"\s#([0-9]+)\b", "", t)
-    return t.strip()
+    """Remove metadata and attribute groups only outside quoted strings."""
+    return META.sub(lambda m: m.group(1) or "", s).strip()
 
 
 def read_ty(s, i):
@@ -218,9 +202,11 @@ def read_val(s, i):
         while i < n and s[i] == " ":
             i += 1
         while True:
-            m = re.match(r"^([a-z_]+)\b\s*(\([^)]*\)|[0-9]+)?\s*", s[i:])
-            if m and (m.group(1) in SKIP_PARAM_ATTRS or m.group(1).startswith("range")):
+            m = re.match(r"^([a-z_]+)\b(?:\([^)]*\))?\s*", s[i:])
+            if m and m.group(1) in SKIP_PARAM_ATTRS:
                 i += m.end()
+                if m[1] == "align" and (alignment := re.match(r"\d+\s*", s[i:])):
+                    i += alignment.end()
                 continue
             break
     m = re.match(r"%[A-Za-z0-9_.$-]+", s[i:])
@@ -249,7 +235,94 @@ def parse_gep_extra(s, i):
     return read_val(s, i)
 
 
-def parse_one_insn(text):
+INLINE_ASM = re.compile(
+    rf'(?<!\S)asm\s+((?:(?:sideeffect|alignstack|inteldialect|unwind)\s+)*)'
+    rf'({QUOTED})\s*,\s*({QUOTED})\s*\(')
+TRIPLE = re.compile(r'^target triple\s*=\s*"([^"]+)"', re.M)
+
+
+def asm_kind(site):
+    """Decode single-instruction templates in the module's target dialect."""
+    arch = site["triple"].partition("-")[0]
+    if (not site["text"].strip() and "memory" in site["clobbers"]
+            and "sideeffect" in site["flags"]):
+        return "emptyMemoryClobber"
+    # Decode LLVM byte escapes for matching only. Keep the exact contract key.
+    text = re.sub(r'\\([0-9a-fA-F]{2})', lambda m: chr(int(m[1], 16)), site["text"])
+    text = text.strip().lower().rstrip(";").strip()
+    if arch == "x86_64":
+        simple = {"cli": "x86Cli", "sti": "x86Sti", "mfence": "x86Mfence"}
+        if text in simple:
+            return simple[text]
+        locked = re.fullmatch(
+            r"lock(?:\s*;\s*|\s+)(?:(cmpxchg)(?:8b|16b|[bwlq])?|"
+            r"(xadd|add|sub|inc|dec|and|or|xor|bts|btr|btc)[bwlq]?)[ \t]+[^;\n#]+", text)
+        if locked:
+            return {"xadd": "x86LockXadd", "cmpxchg": "x86LockCmpxchg"}.get(
+                locked[1] or locked[2], "x86LockRmw")
+        # The same per-CPU templates also update unrelated counters. Resolve
+        # the memory constraint to its actual input, skipping register outputs.
+        if "inteldialect" not in site["flags"] and "%gs:" in text:
+            inputs = iter(site["operands"])
+            for i, constraint in enumerate(site["constraints"].split(",")):
+                if constraint.startswith(("~", "!")) or (
+                        constraint.startswith("=") and "*" not in constraint):
+                    continue
+                operand = next(inputs, "")
+                if "*" not in constraint or not operand.endswith(" @__preempt_count"):
+                    continue
+                mem = rf"%gs:\${i}"
+                if m := re.fullmatch(rf"(inc|dec)[lq]\s+{mem}", text):
+                    return "preemptInc" if m[1] == "inc" else "preemptDec"
+                if m := re.fullmatch(rf"(add|sub|xadd|cmpxchg|and|or)[lq]\s+[^,;\n]+,\s*{mem}", text):
+                    return "preempt" + m[1].capitalize()
+                if re.fullmatch(rf"mov[lq]\s+{mem},\s*\$\d+", text):
+                    return "preemptRead"
+    elif arch == "aarch64":
+        if re.fullmatch(r"(?:\.arch_extension\s+lse\s+)?"
+                        r"(?:(?:cas|swp|ld(?:add|clr|eor|set))a?l?|st(?:add|clr|eor|set)l?)"
+                        r"[bh]?[ \t]+[^;\n]+", text):
+            return "armLse"
+        if m := re.fullmatch(r"(dmb|dsb|isb)(?:\s+\w+)?", text):
+            return {"dmb": "armDmb", "dsb": "armDsb", "isb": "armIsb"}[m[1]]
+        if m := re.fullmatch(r"msr\s+daif(set|clr),\s*#2", text):
+            return "armIrqMask" if m[1] == "set" else "armIrqUnmask"
+    return "unknown"
+
+
+def parse_inline_asm(body, result, triple, callbr=False):
+    """Read both quoted fields and the balanced argument list before attributes."""
+    if "asm" not in body:
+        return None
+    match = INLINE_ASM.search(body)
+    if not match:
+        return None
+    depth = 1
+    start = match.end()
+    for token in re.finditer(rf'{QUOTED}|[()]', body[start:]):
+        if token[0] == "(":
+            depth += 1
+        elif token[0] == ")":
+            depth -= 1
+            if not depth:
+                break
+    if depth:
+        return {"result": result, "op": "extram", "raw": body}
+    operands = [a.strip() for a in split_top(body[start:start + token.start()]) if a.strip()]
+    flags = match[1].split()
+    text, constraints = match[2][1:-1], match[3][1:-1]
+    site = {
+        "triple": triple, "callbr": callbr, "text": text, "flags": flags,
+        "constraints": constraints, "clobbers": re.findall(r"~\{([^}]+)\}", constraints),
+        "signature": body[:match.start()].strip(), "operands": operands,
+    }
+    site["kind"] = asm_kind(site)
+    return {"result": result, "op": "callbr" if callbr else "call_asm",
+            "asm" if callbr else "text": text, "sideeffect": "sideeffect" in flags,
+            "args": [read_val(a, 0)[0][0] for a in operands], "site": site}
+
+
+def parse_one_insn(text, triple=""):
     """Parse one instruction (all continuation lines joined). Returns dict or None."""
     s = " ".join(x.strip() for x in text.split("\n"))
     s = strip_meta(s)
@@ -293,7 +366,7 @@ def parse_one_insn(text):
             cases.append((line[0].strip(), line[1]))
         return {"result": result, "op": "switch", "default": default, "cases": cases}
     if kw == "callbr":
-        mi = s.find(" to label ")
+        mi = s.rfind(" to label ")
         if mi < 0:
             return {"result": result, "op": "extram", "raw": s[:200]}
         head, tail = s[:mi], s[mi + len(" to label "):]
@@ -302,10 +375,9 @@ def parse_one_insn(text):
             return {"result": result, "op": "extram", "raw": s[:200]}
         t = mm.group(1)
         other = re.findall(r"label (%[A-Za-z0-9_.$-]+)", mm.group(2))
-        am = re.search(r"\basm\s+(sideeffect\s+)?\"((?:[^\"\\]|\\.)*)\"", head, re.S)
-        if am:
-            return {"result": result, "op": "callbr", "asm": am.group(2),
-                    "sideeffect": bool(am.group(1)), "t": t, "other": other}
+        asm = parse_inline_asm(head[len("callbr"):].strip(), result, triple, callbr=True)
+        if asm:
+            return {**asm, "t": t, "other": other}
         cm = re.search(r"@([A-Za-z0-9_.$-]+)\s*\(", head)
         if cm:
             return {"result": result, "op": "callbr", "callee": cm.group(1), "t": t, "other": other}
@@ -313,11 +385,9 @@ def parse_one_insn(text):
     if kw in ("call",):
         m = re.match(r"^call\s+(.*)$", s)
         body = m.group(1)
-        asm = re.search(r"\basm\s+(sideeffect\s+)?\"((?:[^\"\\]|\\.)*)\"", body)
+        asm = parse_inline_asm(body, result, triple)
         if asm:
-            # trivially parse the callee text and argument list
-            return {"result": result, "op": "call_asm", "text": asm.group(2),
-                    "sideeffect": bool(asm.group(1)), "raw": body[:200]}
+            return asm
         # named callee
         mc = re.search(r"@([A-Za-z0-9_.$-]+)\s*\(", body)
         if mc:
@@ -486,13 +556,13 @@ def balanced(s):
 LABEL_RE = re.compile(r"^(%?[A-Za-z0-9_.$-]+):(\s|$)")
 
 
-def parse_fn_body(lines):
+def parse_fn_body(lines, triple=""):
     """Split function body lines into labelled blocks of parsed instructions."""
     blocks = []
     buf = None
 
     def push_insn(t):
-        ins = parse_one_insn(t)
+        ins = parse_one_insn(t, triple)
         if ins is None:
             return
         if not blocks:
@@ -512,7 +582,8 @@ def parse_fn_body(lines):
                 blocks.append((lbl, []))
                 continue
         buf = st if buf is None else buf + "\n" + st
-        if "callbr" in buf and " to label " not in buf:
+        if "callbr" in buf and re.match(r"^(?:%[\w.$-]+\s*=\s*)?callbr\s", buf) and not re.search(
+                r"\bto label ", re.sub(QUOTED, "", buf)):
             continue
         if balanced(buf):
             push_insn(buf)
@@ -540,7 +611,13 @@ def parse_types(text):
 
 def parse_ll(text):
     """Parse all defined functions of a textual LLVM IR module."""
-    fns = []
+    return list(iter_functions(text))
+
+
+def iter_functions(text):
+    """Yield one function at a time for streaming exports."""
+    target = TRIPLE.search(text)
+    triple = target[1] if target else ""
     lines = text.split("\n")
     i = 0
     n = len(lines)
@@ -561,7 +638,7 @@ def parse_ll(text):
             while j < n and not lines[j].startswith("}"):
                 body.append(lines[j])
                 j += 1
-            blocks = parse_fn_body(body)
+            blocks = parse_fn_body(body, triple)
             # parameters: name list and types
             ptypes = []
             pnames = []
@@ -587,12 +664,11 @@ def parse_ll(text):
             pre = strip_attrs(pre)
             rt, _ = read_ty(pre, 0)
             ret_ty = str(rt) if rt else "void"
-            fns.append({"name": name, "header": line, "body": body, "blocks": blocks,
-                        "ptypes": ptypes, "pnames": pnames, "ret": ret_ty})
+            yield {"name": name, "header": line, "body": body, "blocks": blocks,
+                   "ptypes": ptypes, "pnames": pnames, "ret": ret_ty}
             i = j + 1
             continue
         i += 1
-    return fns
 
 
 def canon_fn(fn):
@@ -619,6 +695,8 @@ def canon_fn(fn):
 
 def canon_insn(ins, norm):
     op = ins.get("op")
+    if "site" in ins:
+        return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)
         d.pop("raw", None)
@@ -652,10 +730,8 @@ def canon_insn(ins, norm):
         return f"{ins['result']} = phi {ins.get('ty')} [{inc}]"
     if op in ("call",):
         return f"{ins['result']} = call {ins.get('callee')}({','.join(norm(a) for a in ins.get('args', []))})"
-    if op in ("call_asm",):
-        return f"{ins['result']} = asm {ins.get('text')} se={ins.get('sideeffect')}"
     if op == "callbr":
-        return f"{ins['result']} = callbr {ins.get('asm') or ins.get('callee')} -> {ins['t']} {ins.get('other')}"
+        return f"{ins['result']} = callbr {ins.get('callee')} -> {ins['t']} {ins.get('other')}"
     if op in ("zext", "sext", "trunc", "bitcast", "inttoptr", "ptrtoint", "addrspacecast"):
         return f"{ins['result']} = {op} {ins.get('from')}->{ins.get('to')} {norm(ins.get('v'))}"
     if op == "freeze":
@@ -704,8 +780,7 @@ def lean_val(x, bits=64):
     if isinstance(x, tuple):
         x = x[0]
     x = str(x).strip()
-    if x.startswith("%"):
-        mreg = re.match(r"^%([A-Za-z0-9_.$-]+)", x)
+    if mreg := re.match(r"^%([A-Za-z0-9_.$-]+)", x):
         return f"(Val.reg {json.dumps(mreg.group(1))})"
     if x.startswith("@"):
         return f"Val.glob {json.dumps(x[1:])}"
@@ -728,6 +803,36 @@ def iw(ty, default=64):
     if ty.startswith("i") and ty[1:].isdigit():
         return ty[1:]
     return str(default)
+
+
+def asm_sites(fn):
+    for block, insns in fn["blocks"]:
+        for index, ins in enumerate(insns):
+            if "site" in ins:
+                successors = [ins["t"], *ins["other"]] if ins["op"] == "callbr" else []
+                yield {"block": block, "index": index, "result": ins["result"],
+                       "successors": successors, **ins["site"]}
+
+
+def lean_site(site):
+    fields = [f"{key} := {json.dumps(value)}" for key, value in site.items()
+              if key not in ("kind", "result")]
+    fields.append(f"kind := .{site['kind']}")
+    fields.append(f"result := {lean_str(site['result'])}")
+    return "{ " + ", ".join(fields) + " }"
+
+
+def lean_asm_call(ins):
+    site = ins["site"]
+    args = [lean_val(value, iw(read_ty(operand, 0)[0]))
+            for value, operand in zip(ins["args"], site["operands"])]
+    ty = strip_attrs(site["signature"])
+    if ty.startswith("{") and ty.endswith("}"):
+        ret = "some (Ty.agg " + lean_list(lean_ty(t) for t in split_top(ty[1:-1])) + ")"
+    else:
+        ret = "none" if ty == "void" else "some " + lean_ty(ty)
+    return (f"{{ callee := Callee.asm {json.dumps(site['text'])} "
+            f"{str(ins['sideeffect']).lower()}, args := {lean_list(args)}, ret := {ret} }}")
 
 
 def emit_insn(ins):
@@ -787,8 +892,7 @@ def emit_insn(ins):
         body = (f"Instr.call {{ callee := Callee.fn {json.dumps(ins.get('callee') or 'indirect')}, "
                 f"args := [{args}], ret := some (Ty.i 64) }}")
     elif op == "call_asm":
-        body = (f"Instr.call {{ callee := Callee.asm {json.dumps(ins.get('text', ''))} "
-                f"{str(bool(ins.get('sideeffect'))).lower()}, args := [], ret := none }}")
+        body = "Instr.call " + lean_asm_call(ins)
     else:
         body = "Instr.extram \"other\" 0 Val.undef Val.undef"
     return f"{{ result := {res}, body := {body} }}"
@@ -805,7 +909,7 @@ def emit_block(blk, fn):
     term = "Term.unreachable"
     for ins in insns:
         op = ins.get("op")
-        if op in terms and ins.get("result") is None:
+        if op in terms:
             if op == "br":
                 term = f"Term.br {json.dumps(ins['target'].lstrip('%'))}"
             elif op == "cbr":
@@ -825,9 +929,9 @@ def emit_block(blk, fn):
             elif op == "callbr":
                 t = ins["t"].lstrip("%")
                 other = (ins.get("other") or [t])[0].lstrip("%")
-                text = ins.get("asm", "")
-                term = (f"Term.callbr {{ callee := Callee.asm {json.dumps(text)} true, "
-                        f"args := [], ret := none }} {json.dumps(t)} {json.dumps(other)}")
+                call = (lean_asm_call(ins) if "site" in ins else
+                        f"{{ callee := Callee.fn {json.dumps(ins['callee'])}, args := [], ret := none }}")
+                term = f"Term.callbr {call} {json.dumps(t)} {json.dumps(other)}"
             else:
                 term = "Term.unreachable"
             continue
@@ -836,24 +940,17 @@ def emit_block(blk, fn):
             f"term := {term} }}")
 
 
-def emit_lean(out_path, mod, cc, work, hashes):
-    """Write a small Lean module with the extracted functions for `--limit` runs."""
-    lines = ["import Klean.Llvm.Semantics", "open Klean.Llvm", "", f"namespace {mod}", ""]
-    for e in cc:
-        p = ll_path(work, e)
-        if not os.path.exists(p):
-            continue
-        for fn in parse_ll(open(p, errors="replace").read()):
-            blocks = ", ".join(emit_block(b, fn) for b in fn["blocks"])
-            name = fn["name"].replace("-", "_")
-            ps = ", ".join(f"({json.dumps(pn[1:] if pn.startswith('%') else pn)}, {lean_ty(pt)})"
-                            for pt, pn in zip(fn["ptypes"], fn["pnames"]))
-            lines.append(f"def fn_{name} : Fn := {{ name := {json.dumps(fn['name'])}, "
-                         f"params := [{ps}], ret := {lean_ty(fn.get('ret'))}, "
-                         f"blocks := [{blocks}] }}")
-    lines.append("")
-    lines.append(f"end {mod}")
-    open(out_path, "w").write("\n".join(lines) + "\n")
+def emit_lean_fn(out, fn):
+    """Emit the SSA function and its separately inspectable asm obligations."""
+    blocks = ", ".join(emit_block(b, fn) for b in fn["blocks"])
+    name = fn["name"].replace("-", "_")
+    ps = ", ".join(f"({json.dumps(pn[1:] if pn.startswith('%') else pn)}, {lean_ty(pt)})"
+                   for pt, pn in zip(fn["ptypes"], fn["pnames"]))
+    out.write(f"def fn_{name} : Fn := {{ name := {json.dumps(fn['name'])}, "
+              f"params := [{ps}], ret := {lean_ty(fn.get('ret'))}, "
+              f"blocks := [{blocks}] }}\n")
+    sites = lean_list(lean_site(site) for site in asm_sites(fn))
+    out.write(f"def asmSites_{name} : List EnvSpec.Asm.Site := {sites}\n")
 
 
 # ---------------------------------------------------------------- driver
@@ -863,8 +960,9 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--build-dir", required=True)
     ap.add_argument("--work-dir", default=None)
-    ap.add_argument("--jobs", type=int, default=min(24, os.cpu_count() or 4))
+    ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 4))
     ap.add_argument("--json", default=None)
+    ap.add_argument("--asm-jsonl", help="stream all inline assembly sites, including unknowns")
     ap.add_argument("--emit-lean", default=None)
     ap.add_argument("--module-name", default="Extracted")
     ap.add_argument("--limit", type=int, default=0)
@@ -872,7 +970,8 @@ def main():
 
     build_dir = os.path.abspath(args.build_dir)
     cc_path = os.path.join(build_dir, "compile_commands.json")
-    cc = json.load(open(cc_path))
+    with open(cc_path) as db:
+        cc = json.load(db)
     if args.limit:
         cc = cc[: args.limit]
     work = args.work_dir or os.path.join(build_dir, ".klean_ll")
@@ -898,15 +997,27 @@ def main():
         for f, err in emit_fail[:5]:
             print(" ", f, err, file=sys.stderr)
 
-    # 2. parse all .ll
+    with contextlib.ExitStack() as outputs:
+        sites = outputs.enter_context(open(args.asm_jsonl, "w")) if args.asm_jsonl else None
+        lean = outputs.enter_context(open(args.emit_lean, "w")) if args.emit_lean else None
+        if lean:
+            lean.write("import Klean.Llvm.Semantics\nimport EnvSpec.Asm\nopen Klean.Llvm\n\n"
+                       f"namespace {args.module_name}\n\n")
+        status = summarize(cc, work, emit_time, args.json, sites, lean)
+        if lean:
+            lean.write(f"\nend {args.module_name}\n")
+        return status
+
+
+def summarize(cc, work, emit_time, report_path, sites, lean):
+    """Stream site records and Lean definitions as each unit is parsed."""
     t1 = time.time()
     total_fns = 0
     parsed_fns = 0
     ops = Counter()
-    calls = defaultdict(set)
     all_calls = []
     hashes = {}
-    asm_count = 0
+    asm_kinds = Counter()
     atomic_count = 0
     tus_parsed = 0
     for e in cc:
@@ -914,11 +1025,17 @@ def main():
         if not os.path.exists(p):
             continue
         tus_parsed += 1
-        txt = open(p, errors="replace").read()
-        fns = parse_ll(txt)
-        sn = hashes
-        for fn in fns:
+        with open(p, errors="replace") as ir:
+            functions = iter_functions(ir.read())
+        for fn in functions:
             total_fns += 1
+            if lean:
+                emit_lean_fn(lean, fn)
+            for site in asm_sites(fn):
+                asm_kinds[site["kind"]] += 1
+                if sites:
+                    record = {"source": e["file"], "function": fn["name"], **site}
+                    print(json.dumps(record), file=sites)
             insns = [x for _, b in fn["blocks"] for x in b]
             if not fn["blocks"]:
                 ops["unparsed"] += 1
@@ -929,12 +1046,9 @@ def main():
                 ops[op] += 1
                 if op == "extram":
                     bad = True
-                if op == "call":
-                    all_calls.append((fn["name"], ins.get("callee"), ins.get("args", [])))
-                if op in ("call_asm", "callbr"):
-                    asm_count += 1
-                if op in ("callbr",):
-                    pass
+                if op == "call" and report_path:
+                    all_calls.append({"caller": fn["name"], "callee": ins.get("callee"),
+                                      "argc": len(ins.get("args", []))})
                 if op in ("atomicrmw", "cmpxchg", "fence"):
                     atomic_count += 1
             if not bad:
@@ -944,6 +1058,7 @@ def main():
             hashes[f"{fn['name']}@{os.path.basename(e['file'])}"] = h
     parse_time = time.time() - t1
 
+    asm_count = sum(asm_kinds.values())
     total_ops = sum(ops.values())
     unknown = ops.get("extram", 0)
     report = {
@@ -955,12 +1070,13 @@ def main():
         "ops_total": total_ops,
         "ops_unknown": unknown,
         "inline_asm_calls": asm_count,
+        "asm_kinds": dict(asm_kinds.most_common()),
         "atomic_ops": atomic_count,
         "op_counts": dict(ops.most_common()),
         "emit_seconds": round(emit_time, 1),
         "parse_seconds": round(parse_time, 1),
         "function_hashes": hashes,
-        "calls": [{"caller": f, "callee": c, "argc": len(a)} for f, c, a in all_calls],
+        "calls": all_calls,
     }
     print(
         f"TUs={tus_parsed} funcs={total_fns} extracted={parsed_fns} "
@@ -968,10 +1084,9 @@ def main():
         f"asm={asm_count} atomics={atomic_count} "
         f"emit={emit_time:.1f}s parse={parse_time:.1f}s"
     )
-    if args.json:
-        json.dump(report, open(args.json, "w"), indent=1)
-    if args.emit_lean:
-        emit_lean(args.emit_lean, args.module_name, cc, work, hashes)
+    if report_path:
+        with open(report_path, "w") as out:
+            json.dump(report, out, indent=1)
     return 0 if unknown == 0 and parsed_fns == total_fns else 1
 
 

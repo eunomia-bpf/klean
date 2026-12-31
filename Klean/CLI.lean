@@ -226,7 +226,7 @@ def extractInspectMarker (s : String) : Bool :=
 def cap (s : String) : String :=
   match s.toList with
   | [] => ""
-  | c :: rest => (String.mk [c.toUpper]) ++ String.mk rest
+  | c :: rest => String.ofList (c.toUpper :: rest)
 
 /-- Module name for an extracted C file: basename without extension, sanitised
 (non-alphanumeric becomes `_`), capitalised. -/
@@ -234,7 +234,7 @@ def modNameOf (p : String) : String :=
   let base := (p.splitOn "/").getLastD p
   let stem := (base.splitOn ".").getD 0 base
   let clean := stem.toList.map (fun c => if c.isAlphanum then c else '_')
-  cap (String.mk clean)
+  cap (String.ofList clean)
 
 /-- Extract every C source from `compile_commands.json` into `dir/ast` and inspect
 the exported programs: returns (modules, function deps, external names). -/
@@ -408,7 +408,7 @@ def checkLock (dir : System.FilePath) (b : Bundle) : IO Bool := do
   if ok then IO.println "Specs.lean lock ok"
   return ok
 
-def lockSpecs (root dir : System.FilePath) : IO Unit := do
+def lockSpecs (_root dir : System.FilePath) : IO Unit := do
   let b ← loadBundle dir
   let h : String := (← fnv (dir / "Specs.lean")).getD ""
   -- save first, then require it matches origin/main when that exists

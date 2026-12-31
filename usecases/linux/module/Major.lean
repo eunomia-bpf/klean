@@ -90,6 +90,21 @@ theorem first_available (buckets : Buckets) (ms : List Word) :
         obtain ⟨xs,ys,rfl,earlier,free⟩ := ih
         exact ⟨k :: xs, ys, rfl, List.forall_mem_cons.mpr ⟨taken,earlier⟩, free⟩
 
+/-- Both loop latches add -1 with the LLVM signed no-wrap flag,
+    even on the last iteration. The selected-major phi is nonnegative. -/
+theorem candidate_safe {m : Word} (mem : m ∈ candidates) :
+    m.toNat ≤ 511 ∧ 0 ≤ m.toInt ∧ m.saddOverflow (-1) = false := by
+  have bounds : 234 ≤ m.toNat ∧ m.toNat ≤ 511 := by
+    simp only [candidates, List.mem_map, List.mem_append, List.mem_reverse, List.mem_range'] at mem
+    obtain ⟨k, range, rfl⟩ := mem
+    rw [BitVec.toNat_ofNat]
+    rcases range with ⟨i,hi,rfl⟩ | ⟨i,hi,rfl⟩ <;> omega
+  have pos := BitVec.toInt_eq_toNat_of_lt (x := m) (by omega)
+  refine ⟨bounds.2, by omega, ?_⟩
+  simp only [BitVec.saddOverflow, pos, show (-1 : Word).toInt = -1 from rfl,
+    Bool.or_eq_false_iff, decide_eq_false_iff_not]
+  omega
+
 theorem fresh_major {buckets : Buckets} {m : Word}
     (selected : (choose reviewed.reserve buckets candidates).2 = some m) :
     m.toNat ≤ 511 ∧ ∀ n ∈ buckets (index m), n.key.major ≠ m := by
@@ -97,11 +112,7 @@ theorem fresh_major {buckets : Buckets} {m : Word}
   rw [selected] at h
   obtain ⟨xs,ys,split,_,free⟩ := h
   have mem : m ∈ candidates := by rw [split]; simp
-  simp only [candidates, List.mem_map, List.mem_append, List.mem_reverse, List.mem_range'] at mem
-  obtain ⟨k, range, rfl⟩ := mem
-  refine ⟨?_, ?_⟩
-  · rw [BitVec.toNat_ofNat]
-    rcases range with ⟨i,hi,rfl⟩ | ⟨i,hi,rfl⟩ <;> omega
+  refine ⟨(candidate_safe mem).1, ?_⟩
   unfold Available at free
   split at free
   · rename_i small
@@ -109,6 +120,17 @@ theorem fresh_major {buckets : Buckets} {m : Word}
     rw [Nat.mod_eq_of_lt small, free]
     simp
   · exact free
+
+/-- If records are stored in the bucket for their major, the locked
+    search rules out this major everywhere in the original table. -/
+theorem table_fresh {buckets : Buckets} {m : Word}
+    (hashed : ∀ i, ∀ n ∈ buckets i, index n.key.major = i)
+    (selected : (choose reviewed.reserve buckets candidates).2 = some m) :
+    ∀ i, ∀ n ∈ buckets i, n.key.major ≠ m := by
+  intro i n hn same
+  have eq := hashed i n hn
+  rw [same] at eq
+  exact (fresh_major selected).2 n (eq.symm ▸ hn) same
 
 /-- At block 20 the last skipped node is prev, and the first remaining
     node is curr. A null prev selects the head store in block 21. -/
@@ -267,7 +289,6 @@ theorem publish_path (m : Word) (buckets : Buckets) :
   rw [slot_path _ _ _ 14 (.inl rfl)]
   split <;> rfl
 
-
 def terminal : Option Word → Nat × Trace × Word
   | none => (25,failed,384)
   | some m => (25,published,m)
@@ -318,6 +339,23 @@ theorem collision :
     release reviewed (number 510) (publish collisions 510 300) =
       some (record 510 300, [record 255 3]) := by decide
 
+/-- Cover both end points of the extended range. Hash collisions with
+    extended majors also occupy all 21 direct slots. -/
+def full (i : Nat) : List Node :=
+  if i < 2 then [record (BitVec.ofNat 32 (i + 510)) (i + 1)]
+  else if 129 ≤ i then [record (BitVec.ofNat 32 (i + 255)) (i + 1)]
+  else []
+
+set_option maxRecDepth 4096 in
+set_option maxHeartbeats 1500000 in
+theorem exhausted :
+    register reviewed.reserve 0 [] 0 (successors reviewed.reserve full) =
+      some (25,failed,384) := by
+  rw [reservation]
+  have h : (choose reviewed.reserve full candidates).2 = none := by decide
+  rw [h]
+  rfl
+
 theorem reversed_major :
     let bad := {reviewed.reserve with yes := reviewed.reserve.yes.set 7 (10,9)}
     probe reviewed.reserve 511 [record 511 1] = ([10,11], false) ∧
@@ -326,9 +364,10 @@ theorem reversed_major :
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  let names := [``probed, ``tried, ``first_available, ``fresh_major, ``located, ``roundtrip,
+  let names := [``probed, ``tried, ``first_available, ``candidate_safe, ``fresh_major,
+    ``table_fresh, ``located, ``roundtrip,
     ``countdown, ``append_path, ``probe_path, ``trial_path, ``slot_path, ``publish_path,
-    ``choose_path, ``reservation, ``collision, ``reversed_major]
+    ``choose_path, ``reservation, ``collision, ``exhausted, ``reversed_major]
   for n in names do
     unless Klean.constantOk env n do throwError "AxiomGate failed for {n}"
   IO.println s!"AxiomGate ok ({names.length} dynamic major statements)"

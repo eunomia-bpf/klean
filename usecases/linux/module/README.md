@@ -25,7 +25,7 @@ python3 usecases/linux/module/replay.py "$BUILD" "$out"
 
 To check the standalone statements without a kernel tree, compile
 the imports in dependency order. `Inode`, `Timer`, `Spin`, `Hook` and `Device` use
-`Entry`.
+`Entry`. `Major` imports `Device`.
 These files are outside the default Lake library targets.
 
 ```sh
@@ -41,7 +41,8 @@ lean Inode.lean
 lean Timer.lean
 lean Spin.lean
 lean Hook.lean
-lean Device.lean
+lean -o "$out/Device.olean" Device.lean
+lean Major.lean
 ```
 
 The tested kernel was Linux 7.4.0+ at
@@ -74,13 +75,27 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
   nonzero i32. Only publication saves a device number. Both insertion
   branches initialize the key and save the successor before publication.
   Reversing the cleanup test skips the free on the exhaustion path.
+- **Dynamic major search.** `Major.lean` computes a walk of the registration
+  graph from the bucket contents under the mutex. Majors 254 through 234
+  need an empty bucket. Majors 511 through 384 need only the absence of that
+  major in the chain at index `major % 255`. For every table the walk
+  selects the first available candidate or follows the exhaustion path.
+  The proof checks both signed decrements for overflow, the transition
+  between ranges and all 149 retry decisions. With correct hashing the
+  chosen major is absent from the entire table. Its insertion skips smaller
+  majors and stops at a larger one or the end, so it never enters the
+  equal-major overlap checks. A test places 511 behind 256 and inserts
+  510 after 255. Reversing the equality branch in the chain traversal
+  accepts an occupied major.
 - **Character device release.** Replay follows the saved device number
   from `alloc_chrdev_region` to both calls of `unregister_chrdev_region`.
   For a major at most 511 and a single minor starting at zero, `Device.lean`
   proves the unsigned range loop runs once and recovers all three fields.
   It checks the bucket search for any number of preceding entries with
   different keys. The matching node is spliced under the mutex and passed
-  to `kfree` after unlock. The other entries retain their order. Each path
+  to `kfree` after unlock. If the published bucket stays unchanged until
+  release, the proof derives the insertion position and recovers the
+  original bucket in order, including after hash collisions. Each path
   that acquired the number releases it once between timer shutdown and
   label release.
 - **Atomic context.** Both ioctl paths, the timer and the notifier are
@@ -234,9 +249,9 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
 ## Trust boundary
 
 `Replay.lean` records the projected evidence and names each module build
-theorem with the SHA-256 of its artifact. AxiomGate checks 100 standalone
-statements and 37 fresh projection theorems. Replay also audits every
-declaration in the ten imported proof files. Only after replay and a final
+theorem with the SHA-256 of its artifact. AxiomGate checks 119 standalone
+statements and 40 fresh projection theorems. Replay also audits every
+declaration in the eleven imported proof files. Only after replay and a final
 digest comparison does the script write `verified.sha256`. Keep the digest
 with a trusted build record. The digest identifies the checked bytes. It
 does not authenticate their origin.
@@ -274,13 +289,16 @@ owned reference and fewer than 2³¹ references. String operations, allocator
 semantics and the behavior of other reference holders remain contracts.
 The result does not require all inode references to disappear at unload.
 
-The device proof assumes a valid non-error pointer on allocation success,
-a well-formed list under the mutex and a stable device number. The bucket
-at removal must still contain that record with no earlier match for the
-same key. The proof allows other records to change between calls. It leaves
-occupancy and overlap tests unconstrained and does not prove global range
-uniqueness. The module reserves a number only. It does not install file
-operations on a character device.
+The device proof assumes a fresh non-error allocation on success,
+well-formed lists under the mutex and a stable device number. The search
+uses one locked snapshot. Table-wide freshness at selection assumes that
+each record is in its hash bucket. `device_roundtrip` uses the published
+bucket at removal and needs no separate premise about earlier matches.
+If that bucket changes between calls, `device_release` still applies
+provided the record remains linked with no earlier match for its key.
+The proof does not address concurrent changes outside the locking protocol
+or general minor-range allocation. The module reserves a number only.
+It does not install file operations on a character device.
 
 The timer proof covers finite interleavings for one initialized timer with
 no rearming or replacement of the function. Timer wheel selection, correct

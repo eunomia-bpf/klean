@@ -1,6 +1,9 @@
 """Exercise declarative Linux fixtures using the generic extractor and solver."""
 
 import argparse
+import itertools
+import json
+import shlex
 from pathlib import Path
 import subprocess
 import sys
@@ -20,6 +23,8 @@ import compare
 import verify
 from cross_config import profiles
 import extract as llvm_extract
+import cache as flow_cache
+import summary as flow_summary
 
 
 def check_sequence(directory):
@@ -98,15 +103,113 @@ def check_pillars(directory):
         assert (drop["args"] == [take["result"]]) == (not broken)
 
 
+def compile_fixture(directory, source, flags=()):
+    directory.mkdir(parents=True, exist_ok=True)
+    command = ["clang", "-O1", *flags, "-c", str(source), "-o", "fixture.o"]
+    (directory / "compile_commands.json").write_text(json.dumps([
+        dict(directory=str(directory), file=str(source), command=shlex.join(command))]))
+    work = directory / "ir"
+    subprocess.run([str(ROOT / ".lake/build/bin/klean-extract"), "llvm", "--build-dir",
+                    str(directory), "--work-dir", str(work), "--json",
+                    str(directory / "extract.json")], check=True, capture_output=True, text=True)
+    path, = work.glob("*.ll")
+    return path, {fn["name"]: fn for fn in llvm_extract.iter_functions(path.read_text())}
+
+
+def flow_obligation(fn, rules):
+    return flow_summary.obligation(fn, flow_summary.project(fn, rules, set()))
+
+
+def replay(proofs, expected=True):
+    code = flow_cache.SCAN_HEADER + "".join(
+        flow_summary.render_scan(i, proof) for i, proof in enumerate(proofs))
+    if expected:
+        flow_cache.run_lean(code, len(proofs), flow_cache.MEMORY_MIB)
+    else:
+        audited = flow_cache.AUDIT_IMPORT + code + flow_cache.AUDIT.format(len(proofs))
+        result = subprocess.run(["lake", "env", "lean", "-j1",
+                                 f"-M{flow_cache.MEMORY_MIB}", "--stdin"], cwd=ROOT,
+                                input=audited, text=True, capture_output=True)
+        assert result.returncode != 0 and "is false" in result.stdout, result.stdout + result.stderr
+
+
+def check_safety(directory, extensive):
+    spec = tomllib.loads((HERE / "pillars.toml").read_text())["safety"]
+    rules = flow_summary.load_pack(HERE / spec["flow_pack"])
+    path, fns = compile_fixture(directory / "safe", HERE / spec["source"])
+    proofs = {}
+    for name in spec["functions"]:
+        status, proof = flow_obligation(fns[name], rules)
+        assert status == "candidate", (name, status)
+        proofs[name] = proof
+    replay(list(proofs.values()))
+    for mutation, name in spec["mutations"].items():
+        _, broken = compile_fixture(directory / mutation, HERE / spec["source"],
+                                    ["-D" + mutation])
+        assert flow_obligation(broken[name], rules)[0] != "candidate", mutation
+        if extensive:
+            actions, _ = flow_summary.project(broken[name], rules, set())
+            cfg = dict(proofs[name][0], actions=actions)
+            replay([[cfg, *proofs[name][1:]]], expected=False)
+
+    command = [str(ROOT / ".lake/build/bin/klean-solve"), "equiv", str(path), str(path),
+               "--pack", str(HERE / spec["relational_pack"])]
+    result = subprocess.run(command, check=True, text=True, capture_output=True)
+    report = json.loads(result.stdout)
+    assert report["status"] == "proved" and report["flow_certificates"] == 2
+    for mutation in ("BROKEN_RESULT", "BROKEN_PATCH_LEAK"):
+        changed, _ = compile_fixture(directory / mutation, HERE / spec["source"],
+                                     ["-D" + mutation])
+        failed = subprocess.run([*command[:3], str(changed), *command[4:]],
+                                text=True, capture_output=True)
+        assert failed.returncode != 0, mutation
+
+    # Independently valid resource interfaces must agree across the transition.
+    flow = directory / "different-flow.toml"
+    flow.write_text('[calls._raw_spin_lock]\nacquire = "raw"\n'
+                    '[calls._raw_spin_unlock]\nrelease = "raw"\n'
+                    '[functions.previous_locked]\nentry = ["ambient"]\nexit = ["ambient"]\n')
+    pair = directory / "different-pair.toml"
+    pair.write_text('[equiv]\npairs = [["previous_locked", "replacement_locked"]]\n'
+                    'flow_pack = "different-flow.toml"\n')
+    failed = subprocess.run([*command[:-1], str(pair)], text=True, capture_output=True)
+    assert failed.returncode != 0 and "Flow boundary mismatch" in failed.stderr
+
+
+def check_flow_matrix(directory):
+    spec = tomllib.loads((HERE / "pillars.toml").read_text())["cross_config"]
+    rules = flow_summary.load_pack(HERE / spec["flow_pack"])
+    proofs = []
+    observations = set()
+    for bits in itertools.product((False, True), repeat=len(spec["selectors"])):
+        settings = dict(zip(spec["selectors"], bits, strict=True))
+        flags = ["-D" + key for key, enabled in settings.items() if enabled]
+        _, fns = compile_fixture(directory / str(len(observations)), HERE / spec["source"], flags)
+        status, proof = flow_obligation(fns[spec["function"]], rules)
+        assert (status == "candidate") == settings[spec["safe_when"]], (settings, status)
+        if proof:
+            proofs.append(proof)
+        observation = fns[spec["observation"]]
+        insns = [ins for _, block in observation["blocks"] for ins in block]
+        assert len(insns) == 1 and insns[0]["op"] == "ret"
+        value = int(insns[0]["v"])
+        assert value == sum(int(bit) << (len(bits) - i - 1) for i, bit in enumerate(bits))
+        observations.add(value)
+    assert len(observations) == 2 ** len(spec["selectors"])
+    replay(proofs)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--lean", action="store_true", help="Unused compatibility flag")
-    ap.parse_args(argv)
+    ap.add_argument("--lean", action="store_true", help="Also replay invalid resource certificates and require rejection")
+    args = ap.parse_args(argv)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         check_sequence(root / "seq")
         check_profiles(root / "prof")
         check_pillars(root / "pillars")
+        check_safety(root / "safety", args.lean)
+        check_flow_matrix(root / "matrix")
     print("linux declarative smoke ok")
 
 

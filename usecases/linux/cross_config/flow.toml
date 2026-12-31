@@ -1,0 +1,16 @@
+# Raw locks remain atomic; the ordinary RT lock may block before acquisition.
+[calls._raw_spin_lock]
+acquire = "raw"
+[calls._raw_spin_unlock]
+release = "raw"
+[calls.rt_spin_lock]
+forbid_while = ["raw"]
+acquire = "plain"
+[calls.rt_spin_unlock]
+release = "plain"
+[calls.schedule]
+forbid_while = ["raw"]
+
+[functions.spin_sleep]
+entry = []
+exit = []

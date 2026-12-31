@@ -125,6 +125,12 @@ kind = "<resource>"                    # binds %gs:/per-CPU asm sites to resourc
 [functions.<symbol>]
 entry = ["<r1>"]                       # resources expected held on function entry
 exit = ["<r1>"]                        # resources expected held on normal return
+
+# Target-agnostic pointer, taint, and resource parameters (zero kernel hardcoding in solver/)
+[target]
+err_ptr_range = [-4095, -1]            # configurable sentinel error-pointer range (e.g. Linux ERR_PTR)
+untrusted_addrspaces = [1]             # configurable untrusted pointer address spaces (e.g. __user)
+stack_limit_bytes = 8192               # configurable call-graph stack upper bound
 ```
 *(Frozen v1.1 pack extensions)*:
 - `[calls.<symbol>].cond_acquire = { on = "nonzero" | "zero" | "nonnull" | "not_is_err", resource = "<r>" }` for path-sensitive `trylock` / allocation / `IS_ERR` branches;

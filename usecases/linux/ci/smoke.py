@@ -15,7 +15,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "scripts"))
 import compare
 import verify
-from cross_config import replay
+from cross_config import idr, replay
 import kernel_extract
 
 
@@ -89,6 +89,67 @@ def check_profiles(directory, lean):
     config.write_text(config.read_text().replace("CONFIG_TEST=m", "CONFIG_TEST=y"))
     with checks.assertRaisesRegex(ValueError, "CONFIG_TEST"):
         verify.check_config(directory, None)
+
+
+def check_idr(directory, lean):
+    checks = unittest.TestCase()
+    assert idr.extract(directory, {}, {}) == {}
+    with checks.assertRaisesRegex(ValueError, "source selection"):
+        idr.extract(directory, {}, {"CONFIG_BPF_SYSCALL": "y"})
+
+    reports = []
+    for rt in (False, True):
+        if rt:
+            take = "call void @rt_spin_lock(ptr @map_idr_lock)"
+            drop = "call void @rt_spin_unlock(ptr @map_idr_lock)"
+        else:
+            take = "%flags = call i64 @_raw_spin_lock_irqsave(ptr @map_idr_lock)"
+            drop = "call void @_raw_spin_unlock_irqrestore(ptr @map_idr_lock, i64 %flags)"
+        ir = f"""define void @bpf_map_free_id(i1 %empty) {{
+entry:
+  br i1 %empty, label %exit, label %remove
+remove:
+  {take}
+  call ptr @idr_remove(ptr @map_idr, i64 1)
+  {drop}
+  br label %exit
+exit:
+  ret void
+}}
+"""
+
+        def project(text):
+            fn, = kernel_extract.iter_functions(text)
+            return idr.project(fn, rt)
+
+        cfg = project(ir)
+        assert cfg["edges"] == [(0, 1), (0, 2), (1, 2)]
+        reports.append((rt, {"bpf_map_free_id": cfg}))
+        for before, after, error in [
+            (take, take.replace("@map_idr_lock", "@prog_idr_lock"), "acquisition"),
+            ("@map_idr,", "@link_idr,", "ID access"),
+            (drop, "", "call count"),
+            ("br label %exit", "br label %lost", "successor"),
+            (drop, "call void @schedule()\n  " + drop, "call count"),
+        ]:
+            with checks.assertRaisesRegex(ValueError, error):
+                project(ir.replace(before, after))
+        if not rt:
+            with checks.assertRaisesRegex(ValueError, "IRQ flags"):
+                project(ir.replace("i64 %flags", "i64 0"))
+        else:
+            disable = "call void @__local_bh_disable_ip(i64 1, i32 512)"
+            enable = "call void @__local_bh_enable_ip(i64 1, i32 512)"
+            link = ir.replace(take, disable + "\n  " + take).replace(drop, drop + "\n  " + enable)
+            link = link.replace("map", "link")
+            assert project(link) == cfg
+            with checks.assertRaisesRegex(ValueError, "BH pair"):
+                project(link.replace("enable_ip(i64 1", "enable_ip(i64 2"))
+    assert reports[0][1] == reports[1][1]
+    with checks.assertRaisesRegex(ValueError, "both RT and non-RT"):
+        idr.prove([reports[0], (True, {})])
+    if lean:
+        idr.prove(reports)
 
 
 def check_pillars(directory):
@@ -207,6 +268,7 @@ if __name__ == "__main__":
         check_sequence(Path(temp))
         check_profiles(Path(temp), args.lean)
         check_pillars(Path(temp))
+        check_idr(Path(temp), args.lean)
         check_bounds(Path(temp))
         check_sample(Path(temp))
         check(Path(temp), args.lean)

@@ -12,7 +12,7 @@ import tempfile
 import verify
 
 sys.path.insert(0, str(verify.PACKAGE))
-from cross_config import replay
+from cross_config import idr, replay
 
 # Keep the optional files last so the common hashes retain their database indices.
 SOURCES = ("kernel/seccomp.c", "kernel/fork.c", "fs/open.c", "fs/read_write.c",
@@ -108,7 +108,7 @@ def main():
     parser.add_argument("--linux-src", type=Path, required=True)
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--jobs", type=int, choices=range(1, 5), default=2)
-    parser.add_argument("--lean", action="store_true", help="prove the extracted lock traces")
+    parser.add_argument("--lean", action="store_true", help="check lock traces and BPF ID graphs")
     args = parser.parse_args()
     src, build = args.linux_src.resolve(), args.build_dir.resolve()
     verify.check_source(src)
@@ -117,6 +117,7 @@ def main():
     db = json.loads((build / verify.CONFIG["compile_commands"]).read_text())
     clang = subprocess.check_output(["clang", "--version"], text=True).splitlines()[0]
     reports = []
+    idr_reports = []
     profiles = list(verify.PIN["fragments"])
     profiles.remove("minimal-boot")
     for profile in ["minimal-boot", *profiles]:
@@ -134,10 +135,17 @@ def main():
             hashes = {}
             result = verify.analyze(src, build, work, args.jobs,
                                     entries=entries, hashes=hashes)
+            commands = json.loads((work / verify.CONFIG["compile_commands"]).read_text())
+            graphs = idr.extract(work, dict(zip(sources, commands, strict=True)), options)
+            idr_reports.append((locks["preempt_rt"], graphs))
             if profile == "minimal-boot":
+                base_graphs = graphs
                 base_options, base_hashes = options, hashes
+            elif graphs and graphs != base_graphs:
+                raise ValueError(f"{profile}: ID control flow differs from minimal")
             print(json.dumps({
                 "scope": "fixed-sample", "locks": locks, "sources": sources,
+                "idr_graphs": graphs,
                 "commit": verify.PIN["commit"],
                 "build_config_sha256": baseline["config_sha256"], "clang": clang, **config,
                 "options_vs_minimal": delta(base_options, options),
@@ -145,6 +153,7 @@ def main():
             }), flush=True)
     if args.lean:
         replay.prove(reports)
+        idr.prove(idr_reports)
 
 
 if __name__ == "__main__":

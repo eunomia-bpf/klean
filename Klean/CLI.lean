@@ -1,5 +1,6 @@
 import Lean.Data.Json
 import Lean.Data.Json.Parser
+import Klean.Conformance
 
 /-!
 `klean` CLI managing in-repo `.klean/` proof bundles.
@@ -302,6 +303,18 @@ def repair (root dir : System.FilePath) : IO UInt32 := do
   let hOk ← runList root b.harnesses
   return (if hOk then 0 else 1)
 
+/-- `klean conformance [OUT.json]`: write the deterministic conformance vectors
+derived from the verified `Klean.BPF` models. -/
+def cmdConformance (args : List String) : IO UInt32 := do
+  let json := Klean.Conformance.vectorsJsonText
+  let txt := json
+  match args with
+  | out :: _ =>
+      IO.FS.writeFile out txt
+      IO.println s!"wrote {out}"
+  | [] => IO.println txt
+  return 0
+
 def usage : String :=
   "usage: klean <onboard|lock-specs|check|evolve|repair> [--bundle DIR] [--module MOD ...]"
 
@@ -323,6 +336,7 @@ def main (args : List String) : IO UInt32 := do
   | "lock-specs" => lockSpecs root dir; return 0
   | "check" => checkAll root dir
   | "evolve" => evolve root dir; return 0
+  | "conformance" => cmdConformance (args.tail)
   | "repair" => repair root dir
   | _ => IO.println usage; return 2
 

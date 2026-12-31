@@ -2,6 +2,7 @@ import Klean.AxiomGate
 import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
+import Klean.Conformance
 import Klean.Tactics.BitArith
 import Klean.Proofs.RingbufUniversal
 import Klean.BpfLean
@@ -44,6 +45,8 @@ open Lean
     ``Klean.Showcase.trUnlink_inv,
     ``Klean.Showcase.tramp_no_classB,
     ``Klean.Lifecycle.full_lifecycle,
+    ``Klean.Conformance.vectors_check,
+    ``Klean.Conformance.vector_agrees,
     ``Klean.Tactics.add_u32,
     ``Klean.Tactics.or_u32,
     ``Klean.Tactics.cmp_eq_u32,

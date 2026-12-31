@@ -62,7 +62,12 @@ msleep = ["sleep"]
 "" = []
 
 [dispatch]
-pins = [5, 22]
+# Each region is the permanent test, initial read, cmpxchg, retry,
+# successful join and failure exit, in that order.
+pin_regions = [[1, 2, 3, 4, 5, 28], [18, 19, 20, 21, 22, 26]]
+entry_ptr = "%1"
+flags_offset = 154
+permanent_mask = 1
 [dispatch.calls]
 pde_unpin = "rel:pin"
 indirect = "invoke"
@@ -72,6 +77,8 @@ _copy_to_user = "copyOut"
 # Review anchors for the procfs buffer dataflow, pin branches, removal and
 # timeout summaries. Hashes exclude debug records and attribute group numbers.
 [kernel."fs/proc/inode.c"]
+pde_unpin = "cc5803bf42baeaa17cb147c54c26e2d266a542cef8077cf2044755a6468a1c17"
+proc_entry_rundown = "14f8e8c7445fb098a4783b223eab6110e3a46bc41771e749a42c45ae63cb64f5"
 proc_reg_unlocked_ioctl = "afce64c5b746eadf636a9864d25be1f38c5d19b2290df199d39eb9324fb03263"
 [kernel."fs/proc/generic.c"]
 proc_remove = "013c8114794bd235745065938af8edbb49cf98ce0f7bec44acdbb65cf2f40979"

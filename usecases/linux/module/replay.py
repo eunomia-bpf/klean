@@ -169,7 +169,7 @@ def module(text):
             r'@.str = private unnamed_addr constant [9 x i8] c"snapshot\00"' in text,
             "initial values")
     require("@reboot_hook = internal global %struct.notifier_block { ptr @on_reboot," in text
-            and re.search(r"^@snapshot_ops = internal constant %struct.proc_ops .*"
+            and re.search(r"^@snapshot_ops = internal constant %struct.proc_ops [{] i32 0, .*"
                           r"ptr @snapshot_ioctl, ptr @commands, i32 1 }", text, re.M)
             and functions[callbacks["ioctl"]]["pnames"][-1] == "%buf", "callback tables")
     cmd = re.search(r"^@commands = .*?\[1 x %struct.proc_ioctl_arg\] "
@@ -197,6 +197,112 @@ def module(text):
             command % 2**32, size_in, size_out, list(writes))
 
 
+def branch(fn, index, value):
+    """Keep true and false successors distinct even when Flow sorts edges."""
+    blocks = fn["blocks"]
+    labels = ["%" + label for label, _ in blocks]
+    term = blocks[index][1][-1]
+    require(term["op"] == "cbr" and term["cond"] == value["result"], term)
+    return labels.index(term["t"]), labels.index(term["f"])
+
+
+def comparison(fn, index, value, pred, ty="i32"):
+    test = fn["blocks"][index][1][-2]
+    require(test["op"] == "icmp" and test["pred"] == pred and
+            test["ty"] == ty and test["lhs"] == value["result"], test)
+    return int(test["rhs"]), branch(fn, index, test)
+
+
+def removable(fn, index, ptr):
+    """Test bit zero of the same entry's flags, including the hoisted load."""
+    spec = SPEC["dispatch"]
+    mask = fn["blocks"][index][1][-3]
+    defs = {i["result"]: i for _, block in fn["blocks"] for i in block if i["result"]}
+    require(mask["op"] == "and" and mask["ty"] == "i16" and
+            int(mask["rhs"]) == spec["permanent_mask"], mask)
+    load = defs[mask["lhs"]]
+    [flags] = [i for i in defs.values() if i["op"] == "gep" and i["base"] == ptr and
+               i["elem"] == "i8" and i["steps"] == [("i64", str(spec["flags_offset"]))]]
+    require(load["raw"] == f"load i16, ptr {flags['result']}, align 2", load)
+    zero, edges = comparison(fn, index, mask, "eq", "i16")
+    require(zero == 0, mask)
+    return edges
+
+
+def counter_load(load, ptr):
+    require(load["op"] == "load" and
+            load["raw"] == f"load volatile i32, ptr {ptr}, align 4", load)
+
+
+def pin_loop(fn, region, ptr):
+    """Follow both signed guards and the value fed back after a failed CAS."""
+    start, read, attempt, retry, join, fail = region
+    blocks = fn["blocks"]
+    require(removable(fn, start, ptr) == (read, join), region)
+    load, _, _ = blocks[read][1]
+    counter_load(load, ptr)
+    threshold, edges = comparison(fn, read, load, "sgt")
+    require(edges == (attempt, fail), region)
+    phi, add, cas, flag, bound, assume, bit, _ = blocks[attempt][1]
+    old, _, _ = blocks[retry][1]
+    require(comparison(fn, retry, old, "sgt") == (threshold, edges), region)
+    require(phi["op"] == "phi" and phi["ty"] == "i32" and
+            sorted(phi["incoming"]) == sorted([(old["result"], "%" + blocks[retry][0]),
+                                               (load["result"], "%" + blocks[read][0])]), phi)
+    require(add["op"] == "add" and add["ty"] == "i32" and add["lhs"] == phi["result"], add)
+    require(cas["op"] == "call_asm" and cas["sideeffect"] and
+            cas["site"]["kind"] == "x86LockCmpxchg" and
+            cas["args"] == [ptr, add["result"], ptr, phi["result"]], cas)
+    for i, value in enumerate((flag, old)):
+        require(value["raw"] == f"extractvalue {{ i8, i32 }} {cas['result']}, {i}", value)
+    require(bound["op"] == "icmp" and bound["pred"] == "ult" and bound["ty"] == "i8" and
+            bound["lhs"] == flag["result"] and bound["rhs"] == "2" and
+            assume["callee"] == "llvm.assume" and assume["args"] == [bound["result"]] and
+            bit["op"] == "trunc" and bit["v"] == flag["result"] and
+            bit["from"] == "i8" and bit["to"] == "i1" and
+            branch(fn, attempt, bit) == (join, retry), region)
+    return threshold, int(add["rhs"])
+
+
+def xadd(fn, index, ptr):
+    op = fn["blocks"][index][1][-3]
+    require(op["op"] == "call_asm" and op["sideeffect"] and
+            op["site"]["kind"] == "x86LockXadd" and
+            op["args"][::2] == [ptr, ptr] and len(op["args"]) == 3, op)
+    old, edges = comparison(fn, index, op, "eq")
+    return int(op["args"][1]), old, edges
+
+
+def unpin(fn):
+    [ptr] = fn["pnames"]
+    require(removable(fn, 0, ptr) == (1, 3), "unpin flags")
+    delta, old, edges = xadd(fn, 1, ptr)
+    wake, jump = fn["blocks"][2][1]
+    require(edges == (2, 3) and wake["callee"] == "wake_up_var" and wake["args"] == [ptr]
+            and jump["target"] == "%" + fn["blocks"][3][0], "unpin wake")
+    return delta, old
+
+
+def rundown(fn):
+    [ptr] = fn["pnames"]
+    bias, old, (empty, _) = xadd(fn, 0, ptr)
+    equal = [(0, empty)]
+    targets = set()
+    for i in (1, 2, 3):
+        load, fence, _, _ = fn["blocks"][i][1][-4:]
+        counter_load(load, ptr)
+        require(fence["op"] == "call_asm" and fence["sideeffect"] and
+                fence["site"]["kind"] == "emptyMemoryClobber", fence)
+        target, (done, _) = comparison(fn, i, load, "eq")
+        targets.add(target)
+        equal.append((i, done))
+    [drained] = targets
+    graph = flow.cfg_of_fn(fn)
+    graph["actions"] = [(i, "ret") for i, (_, b) in enumerate(fn["blocks"])
+                        if b[-1]["op"] == "ret"]
+    return flow.lean_cfg("removal", graph), (bias, old, drained, equal)
+
+
 def kernel(build, out):
     """Re-emit only the three reviewed translation units, without in-tree deps."""
     database = json.loads((build / "compile_commands.json").read_text())
@@ -217,23 +323,35 @@ def kernel(build, out):
             require(hashlib.sha256(body.encode()).hexdigest() == expected[name],
                     f"review {source}:{name} before reusing its contract")
             if name == "proc_reg_unlocked_ioctl":
+                regions = SPEC["dispatch"]["pin_regions"]
+                ptr = SPEC["dispatch"]["entry_ptr"]
+                [pin] = {pin_loop(fn, r, ptr) for r in regions}
+                joins = {r[4] for r in regions}
                 graph = flow.cfg_of_fn(fn)
                 actions = []
                 for i, (_, block) in enumerate(fn["blocks"]):
-                    if i in SPEC["dispatch"]["pins"]:
+                    if i in joins:
                         actions.append((i, "acq:pin"))
                     for ins in block:
                         action = SPEC["dispatch"]["calls"].get(ins.get("callee"))
+                        if action == "rel:pin":
+                            require(ins["args"] == [ptr], ins)
                         if action:
                             actions.append((i, action))
                         if ins["op"] == "ret":
                             actions.append((i, "ret"))
                 graph["actions"] = actions
+            elif name == "pde_unpin":
+                drop = unpin(fn)
+            elif name == "proc_entry_rundown":
+                removal, wait = rundown(fn)
             else:
                 calls = [i.get("callee") for _, b in fn["blocks"] for i in b]
                 require(SPEC["kernel_calls"][name] in calls, name)
         require(found == expected.keys(), source)
-    return flow.lean_cfg("proc", graph)
+    values = ", ".join(map(str, (*pin, *drop, *wait)))
+    return "\n".join([flow.lean_cfg("proc", graph), removal,
+                      f"def extracted : Rundown.Protocol := ⟨cfg_removal, {values}⟩"])
 
 
 def exports(build, linked):
@@ -283,9 +401,14 @@ def compile_case(build, out, case, linked, symbols):
 
 
 def certificate(graph, cases):
-    lines = ["import Snapshot", "open Snapshot Klean.Flow", graph,
-             "theorem proc_match : cfg_proc = dispatch := by decide"]
-    names = ["proc_match"]
+    lines = ["import Snapshot", "import Rundown", "open Snapshot Klean.Flow", graph,
+             "theorem proc_match : cfg_proc = dispatch := by decide",
+             "theorem protocol_match : extracted = Rundown.reviewed := by decide",
+             """theorem removal_safe {b w n} (r : Rundown.Reach extracted b w n)
+    (exit : isExit extracted.graph b = true) : n = 0 ∧ w = extracted.bias := by
+  rw [protocol_match] at r exit ⊢
+  exact Rundown.returned r exit"""]
+    names = ["proc_match", "protocol_match", "removal_safe"]
     for case, (digest, data) in cases.items():
         errors, success, exit_trace, timer, hook, reads, cmd, size_in, size_out, writes = data
         exit_ref = "leak" if case == "leak" else "unload"
@@ -333,8 +456,9 @@ def main():
     lean_path = subprocess.check_output(["lake", "env", "printenv", "LEAN_PATH"],
                                         cwd=ROOT, text=True).strip()
     env = dict(os.environ, LEAN_PATH=str(out) + os.pathsep + lean_path)
-    subprocess.run(["lean", "-o", out / "Snapshot.olean", "Snapshot.lean"],
-                   cwd=HERE, env=env, check=True)
+    for name in ("Snapshot", "Rundown"):
+        subprocess.run(["lean", "-o", out / f"{name}.olean", f"{name}.lean"],
+                       cwd=HERE, env=env, check=True)
     subprocess.run(["lean", proof], cwd=ROOT, env=env, check=True)
     artifact = out / ("snapshot.ko" if linked else "snapshot.o")
     digest = cases["good"][0]

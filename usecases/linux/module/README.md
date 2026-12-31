@@ -22,9 +22,13 @@ python3 usecases/linux/module/replay.py "$BUILD" "$out"
 (cd "$out" && sha256sum -c verified.sha256)
 ```
 
-To check the standalone statements without a kernel tree, run
-`lake env lean usecases/linux/module/Snapshot.lean` after the build.
-These files are outside the default Lake library targets.
+To check the standalone statements without a kernel tree, run both files
+after the build. They are outside the default Lake library targets.
+
+```sh
+lake env lean usecases/linux/module/Snapshot.lean
+lake env lean usecases/linux/module/Rundown.lean
+```
 
 The tested kernel was Linux 7.4.0+ at
 `f69035c81d74357401522b7e4275fa6d7f482a85` with Clang 19.1.7.
@@ -61,6 +65,17 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
   against the writes. A separate 29-block, 51-edge Flow certificate proves
   pin balance on all finite exit walks and absence of a pin on every walk
   reaching either user copy, including retries.
+- **Procfs removal.** For a removable entry, replay follows both inlined
+  pin loops, including each failed compare-exchange's old value, through
+  the signed retry guard. It checks the matching `pde_unpin` decrement
+  and wake condition. In `proc_entry_rundown` it extracts the 13 blocks,
+  21 edges, bias addition and three wait tests. The equality edges are
+  recorded separately because sorting the graph loses branch polarity.
+  Lean proves that once removal adds the bias, even a caller that read
+  the old count earlier cannot acquire a new pin. Only the last unpin
+  during removal selects the wake path. Every return has zero outstanding
+  pins. A second proof follows a contended wait to completion. Reversing
+  just the first wait test gives a return with one outstanding pin.
 - **Negative builds.** `TEST_LEAK` skips the final free. `TEST_SLEEP` moves
   the helper under the IRQ-saving spinlock inside RCU. Lean proves each
   compiled projection matches its intended fault and fails acceptance.
@@ -69,8 +84,8 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
 
 ## Trust boundary
 
-`Replay.lean` records the projected evidence and names each theorem with the
-SHA-256 of its artifact. AxiomGate checks 18 standalone statements and four
+`Replay.lean` records the projected evidence and names each module build theorem with the
+SHA-256 of its artifact. AxiomGate checks 25 standalone statements and six
 fresh projection theorems. Only after replay and a final digest comparison
 does the script write `verified.sha256`. Keep the digest with a trusted
 build record. It identifies the checked bytes and does not authenticate
@@ -81,9 +96,16 @@ Kbuild, the compiler, the extractor, the projection and the link between IR
 and machine code remain trusted. The script compares the two compilation
 commands and checks reviewed kernel function bodies for drift. The procfs
 contract assumes dispatch through the registered descriptor, allocation of
-`max(in, out)` bytes and copying `out` bytes on success. It assumes the pin
-operations work, and that `proc_remove`, `unregister_reboot_notifier` and
-`timer_shutdown_sync` drain their respective callbacks. The removal path
-through `__remove_proc_subtree` to `proc_entry_rundown` is checked for
-presence. The synchronization primitives themselves, arbitrary indirect
-calls, user address validity and the full kernel are outside this proof.
+`max(in, out)` bytes and copying `out` bytes on success.
+
+The counter proof covers finite interleavings on one initially unused,
+nonpermanent entry with one removal, fewer than 2³¹ simultaneous pins and
+one release per held pin. It assumes linearizable x86 atomic operations
+and coherent counter loads. The ghost count represents outstanding pins,
+including other users of the same protocol. The proof does not establish
+eventual progress or the scheduler's wakeup behavior. Replay checks the
+call edges from `proc_remove` through `__remove_proc_subtree` to
+`proc_entry_rundown`. Applying the result to this module assumes removal
+reaches rundown for the registered entry and that its flags stay stable.
+Notifier and timer draining remain contracts. Arbitrary indirect calls,
+user address validity and the full kernel are outside this proof.

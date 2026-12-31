@@ -30,9 +30,9 @@ not establish pointer provenance or change Lean execution.
 Use the same compilation database and scratch directory for both reports.
 
 ```sh
-python3 tools/kernel_extract.py --build-dir "$BUILD" --work-dir "$WORK/ir" \
+python3 extractor/llvm/extract.py --build-dir "$BUILD" --work-dir "$WORK/ir" \
   --jobs 4 --json "$WORK/sites.json" &&
-python3 tools/kernel_cache.py --build-dir "$BUILD" --work-dir "$WORK/ir" \
+python3 solver/flow/cache.py --build-dir "$BUILD" --work-dir "$WORK/ir" \
   --cache "$WORK/flow.sqlite" --graph-only --graph-jsonl "$WORK/graph.jsonl"
 ```
 
@@ -61,9 +61,9 @@ directory. Use the [counter bindings](preempt.toml) to reproduce the
 original site kinds. The input digest includes absolute source paths.
 
 ```sh
-python3 tools/kernel_extract.py --build-dir "$BUILD" --work-dir "$WORK/ir" \
+python3 extractor/llvm/extract.py --build-dir "$BUILD" --work-dir "$WORK/ir" \
   --jobs 4 --pack tests/extractor/preempt.toml --asm-jsonl "$WORK/sites.jsonl" &&
-python3 tools/asm_discharge.py "$WORK/sites.jsonl" --json "$WORK/report.json" \
+python3 solver/isa/discharge.py "$WORK/sites.jsonl" --json "$WORK/report.json" \
   --mapping "$WORK/index.jsonl" --lean-dir "$WORK/proofs"
 ```
 
@@ -117,7 +117,7 @@ Clang LLVM modules. The [example pack](irq.toml) gives interrupt masking
 the same resource name on x86-64 and AArch64.
 
 ```sh
-python3 tools/kernel_cache.py --work-dir "$WORK/ir" --cache "$WORK/flow.db" \
+python3 solver/flow/cache.py --work-dir "$WORK/ir" --cache "$WORK/flow.db" \
   --pack tests/extractor/irq.toml --graph-jsonl "$WORK/graph.jsonl"
 ```
 

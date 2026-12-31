@@ -11,8 +11,10 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-sys.path.insert(0, os.path.join(ROOT, "tools"))
-import kernel_extract as K  # noqa: E402
+sys.path.insert(0, os.path.join(ROOT, "extractor", "llvm"))
+sys.path.insert(0, os.path.join(ROOT, "solver", "flow"))
+sys.path.insert(0, os.path.join(ROOT, "solver", "isa"))
+import extract as K  # noqa: E402
 
 
 def emit_lean(ir, out, namespace="Arith"):

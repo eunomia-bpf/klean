@@ -1,68 +1,33 @@
-import Klean.AxiomGate
-import Klean.Llvm.Summary
-import Klean.Llvm.Equiv
-import Klean.Proofs.BoundsStatements
-import Klean.Proofs.Posix
-import Klean.Lifecycle
-import Klean.Lifecycle.Protocol
-import Klean.Conformance
-import Klean.Flow
-import Klean.FlowCheck
-import Klean.Multi.Proofs
-import Klean.BpfLeanReal
+import Solver.AxiomGate
+import Solver.Flow
+import Solver.FlowCheck
+import Solver.Llvm.Summary
+import Solver.Llvm.Equiv
+import Solver.Lifecycle
+import Solver.Lifecycle.Protocol
+import Solver.Conformance
+import Solver.BpfLean
+import Solver.BpfLeanReal
+import Solver.BPF
+import Solver.Isa.Bytes
+import Solver.Isa.AsmContract
+import Solver.Isa.JitRefinement
+import Solver.Isa.X86
+import Solver.Isa.Arm
+import Solver.Tactics.BitArith
 import EnvSpec.Asm
-import Klean.Isa.Bytes
-import Klean.Isa.AsmContract
-import Klean.Isa.JitRefinement
-import Klean.Isa.X86
-import Klean.Isa.Arm
-import Klean.Tactics.BitArith
-import Klean.Proofs.RingbufUniversal
-import Klean.BpfLean
-import Klean.BPF
-import Klean.Proofs.Showcase
-import Klean.Proofs.RingbufSpaceStatements
-import Klean.Proofs.RingbufSpaceGenStatements
-import Klean.Proofs.KernelHelpers
-import Klean.Proofs.DynptrSize
-import Klean.Proofs.NonVacuity
-import Klean.Proofs.PreCovers
-import Klean.Proofs.DynptrRdonly
-import Klean.Proofs.DynptrSizeof
-import Klean.Proofs.DynptrSet
-import Klean.Proofs.RingbufTotal
-import Klean.Proofs.MinUl
-import Klean.Proofs.RingbufAvail
+import EnvSpec.Flow
+import EnvSpec.FlowScan
 open Lean
 
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
-    ``Klean.Bounds.clamp_nonneg_spec,
-    ``Klean.Bounds.clamp_nonneg_safe,
-    ``Klean.Bounds.slot_ok_spec,
-    ``Klean.Bounds.slot_ok_safe,
-    ``Klean.Bounds.Ring.mask_slot_spec,
-    ``Klean.Bounds.Ring.mask_slot_safe,
-    ``Klean.Posix.str_len_spec,
-    ``Klean.Posix.str_len_safe,
-    ``Klean.BPF.work_callback_not_freed,
-    ``Klean.BpfLean.mapLookup_no_fault,
-    ``Klean.BpfLean.availOracle_step,
-    ``Klean.BpfLean.helper_functional,
-    ``Klean.BpfLean.reach_call,
-    ``Klean.Showcase.wqReach_no_uaf,
-    ``Klean.Showcase.showcase_safe_classes,
-    ``Klean.Showcase.wq_bug_repro,
-    ``Klean.Showcase.trLink_inv,
-    ``Klean.Showcase.trUnlink_inv,
-    ``Klean.Showcase.tramp_no_classB,
-    ``Klean.Lifecycle.full_lifecycle,
-    ``Klean.Conformance.vectors_check,
-    ``Klean.Conformance.vector_agrees,
     ``Klean.Flow.checkInv_sound,
     ``Klean.Flow.checkInv_step,
     ``Klean.Flow.checkInv_exit,
+    ``Klean.Flow.checkInvH_sound,
+    ``Klean.Flow.checkInvE_sound,
     ``Klean.FlowCheck.ok_balanced,
     ``Klean.FlowCheck.leak_rejected,
     ``Klean.FlowCheck.double_release_rejected,
@@ -70,12 +35,11 @@ open Lean
     ``Klean.FlowCheck.loop_balanced,
     ``Klean.FlowCheck.grow_rejected,
     ``Klean.FlowCheck.sleep_atomic_rejected,
-    ``Klean.Flow.checkInvH_sound,
     ``Klean.FlowCheck.held_balanced,
     ``Klean.FlowCheck.held_entry_rejected,
-    ``Klean.Flow.checkInvE_sound,
     ``Klean.FlowCheck.take_balanced,
     ``Klean.FlowCheck.rel_balanced,
+    ``Klean.Lifecycle.full_lifecycle,
     ``Klean.Lifecycle.readerStep_other,
     ``Klean.Lifecycle.releaseStep_other,
     ``Klean.Lifecycle.advanceStep_other,
@@ -83,13 +47,20 @@ open Lean
     ``Klean.Lifecycle.reader_commute,
     ``Klean.Lifecycle.readerStep_preserves,
     ``Klean.Lifecycle.advanceStep_preserves,
-    ``Klean.Multi.Add.add_specOK,
-    ``Klean.Multi.Add.add_spec,
-    ``Klean.Multi.Hex.add_one_external,
+    ``Klean.Lifecycle.lookup_commute,
+    ``Klean.Lifecycle.attach_lookup_commute,
+    ``Klean.Lifecycle.step_other,
+    ``Klean.Lifecycle.detached_not_freeable,
     ``Klean.BpfLeanReal.step_callHelper_ok,
     ``Klean.BpfLeanReal.run_add,
     ``Klean.BpfLeanReal.run_stopped,
     ``Klean.BpfLeanReal.ja_branch,
+    ``Klean.BpfLean.mapLookup_no_fault,
+    ``Klean.BpfLean.availOracle_step,
+    ``Klean.BpfLean.helper_functional,
+    ``Klean.BpfLean.reach_call,
+    ``Klean.Conformance.vectors_check,
+    ``Klean.Conformance.vector_agrees,
     ``EnvSpec.wordBytes_length,
     ``EnvSpec.discharges_of_find,
     ``Klean.Isa.bytesOf_length,
@@ -111,153 +82,11 @@ open Lean
     ``Klean.Isa.Arm.run_add,
     ``Klean.Isa.Arm.run_invariant,
     ``Klean.Isa.Arm.run_error_stuck,
-    ``Klean.Lifecycle.lookup_commute,
-    ``Klean.Lifecycle.attach_lookup_commute,
     ``Klean.Tactics.add_u32,
     ``Klean.Tactics.or_u32,
     ``Klean.Tactics.cmp_eq_u32,
     ``Klean.Tactics.cast_u32_id,
-    ``Klean.Universal.SetSize.setSizeU_spec,
-    ``Klean.Universal.SetSize.setSizeU_safe,
-    ``Klean.Universal.Total.totalU_spec,
-    ``Klean.Universal.Total.totalU_safe,
-    ``Klean.Universal.HdrWrite.hdr_spec,
-    ``Klean.Universal.HdrWrite.hdr_safe,
-    ``Klean.Universal.DynptrType.dynTypeU_spec,
-    ``Klean.Universal.DynptrType.dynTypeU_safe,
     ``Klean.Tactics.shl_u32,
-    ``Klean.Lifecycle.step_other,
-    ``Klean.Lifecycle.detached_not_freeable,
-    ``Klean.BPF.work_not_freed,
-    ``Klean.BPF.reserve_ok,
-    ``Klean.BPF.queue_complete_rc,
-    ``Klean.BPF.get_put_rc,
-    ``Klean.BPF.trampoline_no_uaf,
-    ``Klean.BPF.dyn_released_no_step,
-    ``Klean.BPF.hasSpace_true,
-    ``Klean.BPF.hasSpace_non_overwrite,
-    ``Klean.BPF.avail_lt_total_non_overwrite,
-    ``Klean.BPF.avail_room_non_overwrite,
-    ``Klean.BPF.availData_le_used,
-    ``Klean.BPF.availData_overwrite_min,
-    ``Klean.BPF.availData_le_over,
-    ``Klean.BPF.availData_non_overwrite,
-    ``Klean.BPF.availData_poll_user_iff,
-    ``Klean.BPF.fitRecord_true,
-    ``Klean.BPF.roundRecLen_ge,
-    ``Klean.BPF.roundRecLen_mod8,
-    ``Klean.BPF.roundRecLen_lt,
-    ``Klean.BPF.fitRecord_total,
-    ``Klean.BPF.roundRecLen_mono,
-    ``Klean.BPF.fitRecord_limit,
-    ``Klean.BPF.commitHdr_not_busy,
-    ``Klean.BPF.commitHdr_len,
-    ``Klean.BPF.commitHdr_discard,
-    ``Klean.BPF.commitHdr_keep_discard,
-    ``Klean.BPF.commitWakeup_force,
-    ``Klean.BPF.commitWakeup_cases,
-    ``Klean.BPF.commitWakeup_no_wakeup,
-    ``Klean.BPF.userSampleOk_bounds,
-    ``Klean.BPF.restore_rec_roundtrip,
-    ``Klean.BPF.recPgOff_zero,
-    ``Klean.BPF.dynptrSetSize_meta,
-    ``Klean.BPF.dynptrSetSize_payload,
-    ``Klean.BPF.dynptrSetRdonly_payload,
-    ``Klean.BPF.dynptrSetRdonly_sets,
-    ``Klean.BPF.dynptrSetType_payload,
-    ``Klean.BPF.dynptrSetType_tag,
-    ``Klean.Bounds.clamp_pre_nonvacuous,
-    ``Klean.Bounds.slot_pre_nonvacuous,
-    ``Klean.Bounds.mask_pre_nonvacuous,
-    ``Klean.Posix.strlen_pre_nonvacuous,
-    ``Klean.RingbufSpace.has_space_spec,
-    ``Klean.RingbufSpace.has_space_safe,
-    ``Klean.RingbufSpace.space_pre_nonvacuous,
-    ``Klean.RingbufSpaceGen.spaceG_spec,
-    ``Klean.RingbufSpaceGen.spaceG_safe,
-    ``Klean.KernelHelpers.Round.round_spec,
-    ``Klean.KernelHelpers.Round.round_safe,
-    ``Klean.DynptrSize.small_spec,
-    ``Klean.DynptrSize.small_safe,
-    ``Klean.NonVacuity.clamp_pre_reached,
-    ``Klean.NonVacuity.slot_pre_reached,
-    ``Klean.NonVacuity.mask_pre_reached,
-    ``Klean.NonVacuity.round_pre_reached,
-    ``Klean.NonVacuity.dynptr_pre_reached,
-    ``Klean.NonVacuity.space_pre_reached,
-    ``Klean.NonVacuity.strlen_pre_reached,
-    ``Klean.PreCovers.clamp_covers,
-    ``Klean.PreCovers.slot_covers,
-    ``Klean.PreCovers.mask_covers,
-    ``Klean.PreCovers.round_covers,
-    ``Klean.PreCovers.dynptr_covers,
-    ``Klean.DynptrRdonly.rdonly_specOK,
-    ``Klean.DynptrRdonly.rdonly_spec,
-    ``Klean.DynptrRdonly.rdonly_safe,
-    ``Klean.DynptrSizeof.size_specOK,
-    ``Klean.DynptrSizeof.size_spec,
-    ``Klean.DynptrSizeof.size_safe,
-    ``Klean.DynptrSet.rdonlySet_specOK,
-    ``Klean.DynptrSet.rdonlySet_spec,
-    ``Klean.DynptrSet.rdonlySet_safe,
-    ``Klean.DynptrSet.typeSet_specOK,
-    ``Klean.DynptrSet.typeSet_spec,
-    ``Klean.DynptrSet.typeSet_safe,
-    ``Klean.NonVacuity.setType_pre_reached,
-    ``Klean.RingbufTotal.total_specOK,
-    ``Klean.RingbufTotal.total_spec,
-    ``Klean.RingbufTotal.total_safe,
-    ``Klean.NonVacuity.total_pre_reached,
-    ``Klean.MinUl.min_specOK,
-    ``Klean.MinUl.min_spec,
-    ``Klean.MinUl.min_safe,
-    ``Klean.NonVacuity.min_pre_reached,
-    ``Klean.RingbufAvail.avail_specOK,
-    ``Klean.RingbufAvail.avail_spec,
-    ``Klean.RingbufAvail.avail_safe,
-    ``Klean.RingbufAvail.overwrite_specOK,
-    ``Klean.RingbufAvail.overwrite_spec,
-    ``Klean.RingbufAvail.overwrite_safe,
-    ``Klean.RingbufAvail.minAvail_specOK,
-    ``Klean.RingbufAvail.minAvail_spec,
-    ``Klean.RingbufAvail.minAvail_safe,
-    ``Klean.NonVacuity.avail_pre_reached,
-    ``Klean.NonVacuity.availOW_pre_reached,
-    ``Klean.RingbufAdd.fit_specOK,
-    ``Klean.RingbufAdd.fit_spec,
-    ``Klean.RingbufAdd.fit_safe,
-    ``Klean.NonVacuity.fit_pre_reached,
-    ``Klean.DynptrSetSize.setSize_specOK,
-    ``Klean.DynptrSetSize.setSize_spec,
-    ``Klean.DynptrSetSize.setSize_safe,
-    ``Klean.NonVacuity.setSize_pre_reached,
-    ``Klean.RingbufPgOff.pgOff_specOK,
-    ``Klean.RingbufPgOff.pgOff_spec,
-    ``Klean.RingbufPgOff.pgOff_safe,
-    ``Klean.NonVacuity.pgOff_pre_reached,
-    ``Klean.DynptrAdv.adv_specOK,
-    ``Klean.DynptrAdv.adv_spec,
-    ``Klean.DynptrAdv.adv_safe,
-    ``Klean.NonVacuity.adv_pre_reached,
-    ``Klean.RingbufCommit.commit_specOK,
-    ``Klean.RingbufCommit.commit_spec,
-    ``Klean.RingbufCommit.commit_safe,
-    ``Klean.NonVacuity.commit_pre_reached,
-    ``Klean.RingbufWakeup.wake_specOK,
-    ``Klean.RingbufWakeup.wake_spec,
-    ``Klean.RingbufWakeup.wake_safe,
-    ``Klean.NonVacuity.wake_pre_reached,
-    ``Klean.RingbufHdrWrite.hdrWrite_specOK,
-    ``Klean.RingbufHdrWrite.hdrWrite_spec,
-    ``Klean.RingbufHdrWrite.hdrWrite_safe,
-    ``Klean.NonVacuity.hdrWrite_pre_reached,
-    ``Klean.HexDigit.dec_specOK,
-    ``Klean.HexDigit.dec_spec,
-    ``Klean.HexDigit.dec_safe,
-    ``Klean.NonVacuity.hex_pre_reached,
-    ``Klean.NonVacuity.set_pre_reached,
-    ``Klean.NonVacuity.rdonly_pre_reached,
-    ``Klean.NonVacuity.size_pre_reached,
     ``Klean.Llvm.summarize_ranked,
     ``Klean.Llvm.evalVal_of_cval,
     ``Klean.Llvm.evalBinop_of_instrSafe,
@@ -286,4 +115,4 @@ open Lean
     ``Klean.Llvm.refines_addFn_drop_nsw]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
-  IO.println s!"AxiomGate ok ({cs.length} statements)"
+  IO.println s!"AxiomGate ok ({cs.length} generic solver statements)"

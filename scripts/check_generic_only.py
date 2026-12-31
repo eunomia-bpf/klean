@@ -1,0 +1,74 @@
+#!/usr/bin/env python3
+"""Enforce DECISIONS.md architectural boundaries in CI."""
+
+from pathlib import Path
+import re
+import sys
+
+ROOT = Path(__file__).resolve().parents[1]
+ERRORS = []
+
+for req in [
+    "DECISIONS.md",
+    "extractor/Extractor/CLI.lean",
+    "extractor/llvm/extract.py",
+    "solver/Solver/CLI.lean",
+    "solver/flow/solve.py",
+    "solver/isa/discharge.py",
+]:
+    if not (ROOT / req).exists():
+        ERRORS.append(f"missing required architecture file: {req}")
+
+if (ROOT / "tools").exists():
+    ERRORS.append("legacy tools/ directory is prohibited; place extraction under extractor/ and solving under solver/")
+
+usecases = ROOT / "usecases"
+if usecases.exists():
+    for lean_file in sorted(usecases.rglob("*.lean")):
+        ERRORS.append(f"prohibited hand-written Lean file under usecases/: {lean_file.relative_to(ROOT)}")
+
+for top in ("Klean", "extractor", "solver", "EnvSpec"):
+    base = ROOT / top
+    if not base.exists():
+        continue
+    for lean_file in sorted(base.rglob("*.lean")):
+        if lean_file.name.endswith(("Src.lean", "Prog.lean", "Names.lean")):
+            ERRORS.append(f"prohibited checked-in generated AST module: {lean_file.relative_to(ROOT)}")
+
+if (ROOT / ".gitmodules").exists():
+    ERRORS.append(".gitmodules is prohibited (no external kernel submodule)")
+manifest = ROOT / "lake-manifest.json"
+if manifest.exists() and '"type": "path"' in manifest.read_text(encoding="utf-8"):
+    ERRORS.append('lake-manifest.json must not contain "type": "path" entries')
+
+bad_kw = re.compile(r'\b(sorry|admit|native_decide|bv_decide|partial\s+def)\b|^\s*(axiom|opaque)\b')
+for top in ("extractor", "solver", "EnvSpec", "Klean"):
+    base = ROOT / top
+    if not base.exists():
+        continue
+    for lean_file in sorted(base.rglob("*.lean")):
+        rel = lean_file.relative_to(ROOT).as_posix()
+        if rel.endswith("AxiomSelftest.lean"):
+            continue
+        in_block = False
+        for lineno, line in enumerate(lean_file.read_text(encoding="utf-8").splitlines(), 1):
+            if "/-" in line and "-/" not in line:
+                in_block = True
+                continue
+            if "-/" in line:
+                in_block = False
+                continue
+            if in_block:
+                continue
+            code = line.split("--", 1)[0]
+            code_no_str = re.sub(r'"(?:\\.|[^"\\])*"', '""', code)
+            if bad_kw.search(code_no_str):
+                ERRORS.append(f"forbidden Lean construct in {rel}:{lineno}: {line.strip()}")
+
+if ERRORS:
+    print("check_generic_only FAILED:", file=sys.stderr)
+    for err in ERRORS:
+        print(f"  - {err}", file=sys.stderr)
+    sys.exit(1)
+
+print("check_generic_only PASSED (extractor/ & solver/ split verified, zero hand-written usecase Lean, zero AST dumps)")

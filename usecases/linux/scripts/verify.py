@@ -186,7 +186,7 @@ def analyze(src, build, work, jobs, shards=None, *, entries=None, hashes=None):
     extract = work / "extract.json"
     flow = work / "flow.json"
     start = monotonic()
-    run(sys.executable, ROOT / "tools/kernel_extract.py", "--build-dir", work,
+    run(sys.executable, ROOT / "extractor/llvm/extract.py", "--build-dir", work,
         "--jobs", str(jobs), "--work-dir", ir, "--json", extract)
     extracted = monotonic()
     report = json.loads(extract.read_text())
@@ -201,7 +201,7 @@ def analyze(src, build, work, jobs, shards=None, *, entries=None, hashes=None):
     del report
     extra = ["--emit-lean", shards] if shards else []
     flow_start = monotonic()
-    run(sys.executable, ROOT / "tools/kernel_flow.py", "--work-dir", ir,
+    run(sys.executable, ROOT / "solver/flow/solve.py", "--work-dir", ir,
         "--json", flow, *extra)
     finished = monotonic()
     result = json.loads(flow.read_text())

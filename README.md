@@ -1,8 +1,11 @@
 # klean
 
-Zero-intrusion formal verification and continuous proof evolution for unmodified C
-and Linux kernel subsystems, built on ProofCert (CompCert 3.17 C semantics ported
-to Lean 4).
+A generic, zero-intrusion **C / LLVM IR / Assembly -> Lean 4** formal verification framework built on two strictly separated top-level components:
+
+- **`extractor/` (`klean-extract` / `klean extract`)**: extracts unmodified C (`compile_commands.json` -> ProofCert `Csyntax`), Clang LLVM IR SSA/CFG/DWARF, and inline-assembly sites with content-addressed fingerprints.
+- **`solver/` (`klean-solve` / `klean solve`)**: houses generic formal semantics, Flow invariant solvers & total Lean kernel verifiers, LLVM UB summaries & relational equivalence, hardware ISA discharge (`x86lean` / `LNSym`), parameterized concurrency/lifecycle checking, reusable WP tactics, and `AxiomGate`.
+
+> **Architectural Policy**: Read [**DECISIONS.md**](DECISIONS.md). `klean` strictly enforces **generic modeling and automatic solvers only** — hand-written per-target Lean models under `usecases/`, hand-copied CFG graphs, checked-in generated AST dumps, and manual per-function WP proof walls are prohibited and rejected by CI (`scripts/check_generic_only.py`).
 
 ## M1 components
 
@@ -297,7 +300,7 @@ explicitly to pin it even for a discovery config.
 
 The summary counts all functions and separately counts checked graphs and
 findings. By default the checker covers direct resource and sleep calls
-recognized by `tools/kernel_flow.py`. It assumes an empty entry state and
+recognized by `solver/flow/solve.py`. It assumes an empty entry state and
 requires an empty state on return. Intentional handoffs and joins with multiple states
 can therefore produce findings. Each certificate proves `EnvSpec.Flow.check`
 on the extracted graph, including resource balance and guards. The compiler

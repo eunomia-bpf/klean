@@ -10,9 +10,11 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools"))
-import kernel_cache as cache
-import kernel_extract as extract
+sys.path.insert(0, str(ROOT / "extractor" / "llvm"))
+sys.path.insert(0, str(ROOT / "solver" / "flow"))
+sys.path.insert(0, str(ROOT / "solver" / "isa"))
+import cache as cache
+import extract as extract
 
 
 IR = '''declare i64 @indirect(i64)

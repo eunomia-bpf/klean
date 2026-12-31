@@ -22,11 +22,12 @@ RUN lake build CompCert.Driver.Load \
     && cargo build --release --locked --offline \
     && test -x target/release/csyntax2sexp-rs
 
-COPY Klean.lean EnvSpec.lean LICENSE NOTICE THIRD_PARTY_NOTICES.md ./
+COPY Klean.lean EnvSpec.lean DECISIONS.md LICENSE NOTICE THIRD_PARTY_NOTICES.md ./
+COPY extractor/ extractor/
+COPY solver/ solver/
 COPY Klean/ Klean/
 COPY EnvSpec/ EnvSpec/
-COPY tools/*.py tools/
-RUN lake build && lake build klean
+RUN lake build && lake build klean-extract klean-solve klean
 
 # Exercise extraction, proof compilation and the audit without network access.
 # The writable mount discards generated files when this step finishes.

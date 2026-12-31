@@ -1,6 +1,6 @@
 name = "klean"
 version = "0.1.0"
-defaultTargets = ["Klean", "EnvSpec"]
+defaultTargets = ["Solver", "EnvSpec", "Extractor", "Klean"]
 
 [[require]]
 name = "compcertlean"
@@ -31,8 +31,32 @@ git = "https://github.com/leanprover/LNSym.git"
 rev = "9dbef107d4ffc5d1e9b0816c5b3f70d97c4de57e"
 
 [[lean_lib]]
+name = "Solver"
+srcDir = "solver"
+globs = ["Solver", "Solver.+"]
+
+[[lean_lib]]
+name = "EnvSpec"
+globs = ["EnvSpec", "EnvSpec.+"]
+
+[[lean_lib]]
+name = "Extractor"
+srcDir = "extractor"
+globs = ["Extractor", "Extractor.+"]
+
+[[lean_lib]]
 name = "Klean"
-globs = ["Klean", "Klean.+", "EnvSpec", "EnvSpec.+"]
+globs = ["Klean", "Klean.+"]
+
+[[lean_exe]]
+name = "klean-extract"
+srcDir = "extractor"
+root = "Extractor.Main"
+
+[[lean_exe]]
+name = "klean-solve"
+srcDir = "solver"
+root = "Solver.Main"
 
 [[lean_exe]]
 name = "klean"

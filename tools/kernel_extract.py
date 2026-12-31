@@ -398,6 +398,53 @@ def parse_inline_asm(body, result, triple, callbr=False):
             "args": [read_val(a, 0)[0][0] for a in operands], "site": site}
 
 
+SWITCH_HEAD = re.compile(
+    r"switch\s+(i[1-9]\d?)\s+(%[A-Za-z0-9_.$-]+|-?\d+|true|false)\s*,\s*"
+    r"label\s+(%[A-Za-z0-9_.$-]+)\s*\[(.*)\]")
+SWITCH_CASE = re.compile(
+    r"\s*(i\d+)\s+(-?\d+|true|false)\s*,\s*label\s+(%[A-Za-z0-9_.$-]+)(?=\s|$)")
+
+
+def parse_switch(s):
+    """Read the complete table or reject the terminator. Never drop a CFG edge."""
+    match = SWITCH_HEAD.fullmatch(s)
+    if not match:
+        return None
+    ty, selector, default, table = match.groups()
+    bits = int(ty[1:])
+    if bits > 64:
+        return None  # Term.switch compares 64-bit words.
+
+    def word(token):
+        if token in ("true", "false"):
+            return int(token == "true") if bits == 1 else None
+        # LLVM may print the high bit as a negative decimal. Case.value.toNat
+        # would map every such value to zero in the evaluator.
+        return int(token) % (1 << bits)
+
+    if not selector.startswith("%"):
+        value = word(selector)
+        if value is None:
+            return None
+        selector = str(value)
+    cases = []
+    seen = set()
+    pos = 0
+    table = table.rstrip()
+    while pos < len(table):
+        case = SWITCH_CASE.match(table, pos)
+        if not case or case[1] != ty:
+            return None
+        value = word(case[2])
+        if value is None or value in seen:
+            return None
+        seen.add(value)
+        cases.append((value, case[3]))
+        pos = case.end()
+    return {"result": None, "op": "switch", "ty": ty, "v": selector,
+            "default": default, "cases": cases}
+
+
 def parse_one_insn(text, triple=""):
     """Parse one instruction (all continuation lines joined). Returns dict or None."""
     s = " ".join(x.strip() for x in text.split("\n"))
@@ -432,15 +479,8 @@ def parse_one_insn(text, triple=""):
         return {"result": result, "op": "ret", "v": v[0]}
     if kw == "unreachable":
         return {"result": result, "op": "unreachable"}
-    if kw in ("switch",):
-        m = re.match(r"^switch .*?, label (%[^\s\[]+)\s*\[(.*)\]\s*$", s, re.S)
-        if not m:
-            return {"result": result, "op": "extram", "raw": s[:200]}
-        default, body = m.group(1), m.group(2)
-        cases = []
-        for line in re.findall(r"([^,]+),\s*label\s+(%[A-Za-z0-9_.$-]+)", body):
-            cases.append((line[0].strip(), line[1]))
-        return {"result": result, "op": "switch", "default": default, "cases": cases}
+    if kw == "switch":
+        return parse_switch(s) or {"result": result, "op": "extram", "raw": s}
     if kw == "callbr":
         mi = s.rfind(" to label ")
         if mi < 0:
@@ -959,14 +999,23 @@ def iter_functions(text):
             # parameters: name list and types
             ptypes = []
             pnames = []
+            next_slot = 0
             if params.strip():
-                for pi, piece in enumerate(split_top(params)):
+                for piece in split_top(params):
                     piece = strip_attrs(piece)
                     ty, k = read_ty(piece, 0)
                     vp = strip_attrs(piece[k:].strip())
                     vm = re.match(r"^(%[A-Za-z0-9_.$-]+|@[A-Za-z0-9_.$-]+)", vp)
                     ptypes.append(str(ty))
                     pnames.append(vm.group(1) if vm else "")
+                    if (vm and vm[1][1:].isdigit()) or (not vp and piece != "..."):
+                        next_slot += 1
+            # LLVM numbers an unnamed entry after the unnamed arguments.
+            # Keep original phi labels in the AST and translate this one
+            # predecessor to the evaluator's synthetic "entry" at emission.
+            first = next((s for line_ in body if (s := line_.strip())
+                          and not s.startswith((";", "#"))), "")
+            entry_slot = None if LABEL_RE.match(first) else f"%{next_slot}"
             if debug:
                 debug.annotate(body, blocks)
             # return type: first type token after linkage/calling-convention keywords
@@ -984,7 +1033,7 @@ def iter_functions(text):
             rt, _ = read_ty(pre, 0)
             ret_ty = str(rt) if rt else "void"
             yield {"name": name, "header": line, "body": body, "blocks": blocks,
-                   "ptypes": ptypes, "pnames": pnames, "ret": ret_ty}
+                   "ptypes": ptypes, "pnames": pnames, "ret": ret_ty, "entry_slot": entry_slot}
             i = j + 1
             continue
         i += 1
@@ -1032,7 +1081,7 @@ def canon_insn(ins, norm):
         return f"{ins['result']} = {op} {norm(v)}" if op == "ret" else "unreachable"
     if op == "switch":
         cs = ",".join(f"{c}->{t}" for c, t in ins["cases"])
-        return f"{ins['result']} = switch {ins['default']} [{cs}]"
+        return f"switch {ins['ty']} {ins['v']} {ins['default']} [{cs}]"
     if op in ("binop", "add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
         fl = ins.get("flags", {})
         fs = "".join(k for k in ("nsw", "nuw", "exact") if fl.get(k))
@@ -1154,7 +1203,7 @@ def lean_asm_call(ins):
             f"{str(ins['sideeffect']).lower()}, args := {lean_list(args)}, ret := {ret} }}")
 
 
-def emit_insn(ins):
+def emit_insn(ins, entry_slot=None):
     r = ins.get("result")
     res = "some " + json.dumps(r[1:]) if r and r.startswith("%") else "none"
     op = ins.get("op")
@@ -1201,7 +1250,7 @@ def emit_insn(ins):
         body = f"Instr.alloca {lean_ty(ty)} none"
     elif op == "phi":
         incs = ", ".join(
-            f"({lean_val(v)}, {json.dumps(lbl.lstrip('%'))})"
+            f"({lean_val(v)}, {json.dumps('entry' if lbl == entry_slot else lbl.lstrip('%'))})"
             for v, lbl in ins.get("incoming", []))
         body = f"Instr.phi {lean_ty(ins.get('ty'))} [{incs}]"
     elif op == "freeze":
@@ -1240,11 +1289,21 @@ def emit_block(blk, fn):
                 else:
                     term = "Term.ret none"
             elif op == "switch":
+                bits = int(ins["ty"][1:])
+                selector = lean_val(ins["v"], bits)
+                if bits < 64 and ins["v"].startswith("%"):
+                    # The evaluator reads registers as words even for narrow
+                    # phi inputs. Reserve a name outside the LLVM identifier
+                    # alphabet and narrow immediately before dispatch.
+                    tmp = json.dumps(f"#switch.{lbl}")
+                    stmts.append(f"{{ result := some {tmp}, body := "
+                                 f"Instr.trunc 64 {bits} {selector} }}")
+                    selector = f"(Val.reg {tmp})"
                 cs = ", ".join(
-                    f"{{ value := {int(c.strip(), 0)}, target := {json.dumps(t.lstrip('%'))} }}"
-                    for c, t in ins.get("cases", []))
-                term = (f"Term.switch {lean_val(ins.get('v'))} "
-                        f"{json.dumps(ins.get('default', 'entry').lstrip('%'))} [{cs}]")
+                    f"{{ value := {c}, target := {json.dumps(t.lstrip('%'))} }}"
+                    for c, t in ins["cases"])
+                term = (f"Term.switch {selector} "
+                        f"{json.dumps(ins['default'].lstrip('%'))} [{cs}]")
             elif op == "callbr":
                 t = ins["t"].lstrip("%")
                 other = (ins.get("other") or [t])[0].lstrip("%")
@@ -1254,7 +1313,7 @@ def emit_block(blk, fn):
             else:
                 term = "Term.unreachable"
             continue
-        stmts.append(emit_insn(ins))
+        stmts.append(emit_insn(ins, fn.get("entry_slot")))
     return (f"{{ label := {json.dumps(lbl)}, body := {lean_list(stmts)}, "
             f"term := {term} }}")
 

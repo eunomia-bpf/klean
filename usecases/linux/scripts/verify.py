@@ -71,7 +71,7 @@ def check_config(build, profile):
         # The pinned tiny configuration has no networking by default.
         if requested.get("CONFIG_NET") != "y" and config.get("CONFIG_NET") != "y":
             requested.pop("CONFIG_SECCOMP_FILTER", None)
-        missing = [k for k, v in requested.items() if config.get(k) != v]
+        missing = [k for k, v in requested.items() if config.get(k, "n") != v]
         if missing:
             raise ValueError(f"{profile} settings not satisfied: {', '.join(missing)}")
     sha = digest(build / ".config")

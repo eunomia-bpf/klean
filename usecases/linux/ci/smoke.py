@@ -54,9 +54,11 @@ def check_profiles(directory):
             options.update(verify.settings(path))
         if profile != "bpf-seccomp-net":
             del options["CONFIG_SECCOMP_FILTER"]
-        config.write_text("".join(f"{k}=y\n" for k in options)
+        options = {k: v for k, v in options.items() if v != "n"}
+        config.write_text("".join(f"{k}={v}\n" for k, v in options.items())
                           + 'CONFIG_TEST=m\nCONFIG_LABEL="test build"\nCONFIG_SIZE=10\n')
-        header.write_text("".join(f"#define {k} 1\n" for k in options)
+        header.write_text("".join(f"#define {k} {1 if v == 'y' else v}\n"
+                                  for k, v in options.items())
                           + '#define CONFIG_TEST_MODULE 1\n#define CONFIG_LABEL "test build"\n'
                           + '#define CONFIG_SIZE 10\n')
         assert verify.check_config(directory, profile)["profile"] == profile

@@ -1,4 +1,4 @@
-"""Compare a fixed set of Linux translation units under three Kconfig profiles."""
+"""Compare a fixed set of Linux translation units under pinned Kconfig profiles."""
 
 import argparse
 import json
@@ -11,8 +11,10 @@ import tempfile
 
 import verify
 
-SOURCES = ("kernel/bpf/core.c", "kernel/bpf/syscall.c", "kernel/seccomp.c",
-           "kernel/fork.c", "fs/open.c", "fs/read_write.c", "mm/memory.c", "mm/page_alloc.c")
+# Keep the optional files last so the common hashes retain their database indices.
+SOURCES = ("kernel/seccomp.c", "kernel/fork.c", "fs/open.c", "fs/read_write.c",
+           "mm/memory.c", "mm/page_alloc.c")
+BPF_SOURCES = ("kernel/bpf/core.c", "kernel/bpf/syscall.c")
 
 
 def configure(src, build, work, profile, clang):
@@ -44,9 +46,9 @@ def configure(src, build, work, profile, clang):
     return verify.check_config(work, profile)
 
 
-def sample(entries, src, build, work):
+def sample(entries, src, build, work, sources=None):
     # Keep the same indices in each run. The extractor keys hashes by name and file.
-    wanted = [src / name for name in SOURCES]
+    wanted = [src / name for name in (sources or SOURCES)]
     selected = {}
     for entry in entries:
         path = (build / entry["file"]).resolve()
@@ -82,18 +84,19 @@ def main():
     baseline = verify.check_config(build, "minimal-boot")
     db = json.loads((build / verify.CONFIG["compile_commands"]).read_text())
     clang = subprocess.check_output(["clang", "--version"], text=True).splitlines()[0]
-    for profile in ("minimal-boot", "bpf-seccomp-net", "fs-mm-debug"):
+    for profile in verify.PIN["fragments"]:
         with tempfile.TemporaryDirectory(prefix="klean-sample-") as temp:
             work = Path(temp)
             config = configure(src, build, work, profile, clang)
             options = verify.settings(work / ".config")
+            sources = SOURCES + (BPF_SOURCES if options.get("CONFIG_BPF_SYSCALL") == "y" else ())
             hashes = {}
             result = verify.analyze(src, build, work, args.jobs,
-                                    entries=sample(db, src, build, work), hashes=hashes)
+                                    entries=sample(db, src, build, work, sources), hashes=hashes)
             if profile == "minimal-boot":
                 base_options, base_hashes = options, hashes
             print(json.dumps({
-                "scope": "fixed-sample", "sources": SOURCES, "commit": verify.PIN["commit"],
+                "scope": "fixed-sample", "sources": sources, "commit": verify.PIN["commit"],
                 "build_config_sha256": baseline["config_sha256"], "clang": clang, **config,
                 "options_vs_minimal": delta(base_options, options),
                 "functions_vs_minimal": delta(base_hashes, hashes), **result,

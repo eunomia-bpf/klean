@@ -14,7 +14,8 @@ struct member paths with bit offsets relative to the struct. Byte offsets
 through anonymous structures use the promoted C member name. Constant array
 subscripts stay on the member, e.g. ["table[1][2]", "value"]. A "dbg_load"
 path uses the declared pointee type of a loaded pointer. Its offset is
-relative to that pointee. These are debug annotations only and do not
+relative to that pointee. A "dbg_frame" path disambiguates conflicting
+types by the GEP's inline instance. These are debug annotations only and do not
 affect execution or function hashes.
 
 Usage:
@@ -803,6 +804,9 @@ TYPE_RE = re.compile(r"^%([A-Za-z0-9_.$]+)\s*=\s*type\s+(.*)$")
 DEBUG_NODE = re.compile(
     r'^(!\d+) = (?:distinct )?!(DICompositeType|DIDerivedType|DIBasicType|DILocalVariable)\((.*)\)$')
 DEBUG_RANGE = re.compile(r'^(!\d+) = !DISubrange\(count: ([1-9]\d*)(?:, lowerBound: 0)?\)$')
+DEBUG_CONTEXT = re.compile(
+    r'^(!\d+) = (?:distinct )?!(DISubprogram|DILexicalBlock(?:File)?|DILocation)\((.*)\)$')
+DEBUG_GEP = re.compile(r'^\s*(%[\w.$-]+) = getelementptr ')
 DEBUG_BINDING = re.compile(
     r'(?:#dbg_(value|declare)\(ptr |(?:tail )?call void @llvm\.dbg\.(value|declare)\(metadata ptr )'
     r'(%[\w.$-]+), (?:metadata )?(!\d+), (?:metadata )?!DIExpression\(\)')
@@ -812,6 +816,15 @@ POINTER_LOAD = re.compile(
     r'load (?:atomic )?(?:volatile )?ptr, ptr (%[\w.$-]+)(?=,| |$)')
 QUALIFIERS = {"DW_TAG_typedef", "DW_TAG_const_type", "DW_TAG_volatile_type",
               "DW_TAG_restrict_type", "DW_TAG_atomic_type"}
+
+
+def debug_location(line):
+    if line.startswith("#dbg_"):
+        match = re.search(r', (!\d+)\)$', line)
+    else:
+        code = re.sub(QUOTED, "", line).partition(";")[0]
+        match = re.search(r', !dbg (!\d+)\b', code)
+    return match[1] if match else None
 
 
 def debug_binding(line):
@@ -839,6 +852,7 @@ class DebugFields:
         self.elements = {}
         self.counts = {}
         self.records = {}
+        self.context = {}
         # LLVM's default pointer size is 64 bits unless overridden for AS0.
         self.pointer_bits = "64"
         for line in lines:
@@ -859,6 +873,8 @@ class DebugFields:
                             self.named.setdefault("%struct." + node["name"], []).append(m[1])
                 elif match := DEBUG_RANGE.match(line):
                     self.counts[match[1]] = int(match[2])
+                elif match := DEBUG_CONTEXT.match(line):
+                    self.context[match[1]] = match[2], match[3]
                 elif " = !{!" in line and line.endswith("}"):
                     key, _, elements = line.partition(" = !{")
                     self.elements[key] = elements[:-1]
@@ -882,6 +898,54 @@ class DebugFields:
             ref = self.node(ref).get("baseType")
         return ref
 
+    def scope_chain(self, raw):
+        scopes = set()
+        while parent := re.search(r'\bscope: (!\d+)', raw):
+            scope = parent[1]
+            if scope in scopes:
+                return None
+            scopes.add(scope)
+            kind, raw = self.context.get(scope, (None, ""))
+            if kind == "DISubprogram":
+                return scope, scopes
+            if kind not in ("DILexicalBlock", "DILexicalBlockFile"):
+                return None
+
+    def frame(self, location):
+        """Use the exact call site ID, including nested inline history."""
+        seen = set()
+        frame = None
+        while location:
+            kind, raw = self.context.get(location, (None, ""))
+            if kind != "DILocation" or location in seen:
+                return None
+            seen.add(location)
+            chain = self.scope_chain(raw)
+            if not chain:
+                return None
+            program, scopes = chain
+            site = re.search(r'\binlinedAt: (!\d+)', raw)
+            location = site[1] if site else None
+            if frame is None:
+                frame = (program, location), scopes
+        return frame
+
+    def frame_bindings(self, entries):
+        """Never choose between conflicting types in the same instance."""
+        frames = {}
+        for ref, scope, line in entries:
+            context = self.frame(debug_location(line))
+            if not context:
+                return {}
+            key, visible = context
+            if scope not in visible:
+                return {}
+            types, scopes = frames.setdefault(key, (set(), set()))
+            types.add(ref)
+            scopes.add(scope)
+        return {key: (next(iter(types)), scopes) for key, (types, scopes) in frames.items()
+                if len(types) == 1}
+
     def bindings(self, body):
         refs = {}
         for line in body:
@@ -897,9 +961,19 @@ class DebugFields:
                     ref = None
                 else:
                     ref = self.unwrap(ptr.get("baseType"))
-            refs.setdefault(reg, set()).add(ref)
-        # Keep conflicts explicit so inference cannot fill them in later.
-        return {reg: next(iter(ids)) if len(ids) == 1 else None for reg, ids in refs.items()}
+            refs.setdefault(reg, []).append((ref, self.node(local).get("scope"), line.strip()))
+        bindings, frames = {}, {}
+        for reg, entries in refs.items():
+            types = {ref for ref, _, _ in entries}
+            # Keep conflicts explicit for pointer loads. A frame-specific
+            # binding applies only at the instruction with that location.
+            bindings[reg] = next(iter(types)) if len(types) == 1 else None
+            if len(types) > 1 and (scoped := self.frame_bindings(entries)):
+                frames[reg] = scoped
+        locations = {}
+        if frames:
+            locations = {m[1]: debug_location(line) for line in body if (m := DEBUG_GEP.match(line))}
+        return bindings, frames, locations
 
     def loaded_bindings(self, blocks, bindings):
         """Follow SSA pointer loads from known storage, independent of block order."""
@@ -1070,15 +1144,19 @@ class DebugFields:
                 ty, steps = ins["elem"], ins["steps"]
                 if ty == "i8" and len(steps) == 1 and steps[0][1].isdigit():
                     if bindings is None:
-                        bindings = self.bindings(body)
+                        bindings, frames, locations = self.bindings(body)
                         loaded = self.loaded_bindings(blocks, bindings)
                     base = ins["base"]
                     ref = bindings.get(base, loaded.get(base))
+                    via = "dbg_load" if base in loaded else "dbg"
+                    if base in frames and (context := self.frame(locations.get(ins["result"]))):
+                        key, scopes = context
+                        if (entry := frames[base].get(key)) and scopes & entry[1]:
+                            ref, via = entry[0], "dbg_frame"
                     name = self.node(ref).get("name")
                     bits = int(steps[0][1]) * 8
                     member = self.locate(ref, bits) if name and bits else None
                     if member:
-                        via = "dbg_load" if base in loaded else "dbg"
                         ins["field"] = dict(struct=name, path=member[0], offset_bits=bits, via=via)
                 elif (ty.startswith("%struct.") and len(steps) > 1
                       and all(t == "i32" and v.isdigit() for t, v in steps[1:])):

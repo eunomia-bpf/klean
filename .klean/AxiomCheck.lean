@@ -2,6 +2,9 @@ import Klean.AxiomGate
 import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
+import Klean.BpfLeanReal
+import EnvSpec.Asm
+import Klean.Isa
 import Klean.Tactics.BitArith
 import Klean.Proofs.RingbufUniversal
 import Klean.BpfLean
@@ -44,6 +47,13 @@ open Lean
     ``Klean.Showcase.trUnlink_inv,
     ``Klean.Showcase.tramp_no_classB,
     ``Klean.Lifecycle.full_lifecycle,
+    ``Klean.BpfLeanReal.step_callHelper_ok,
+    ``Klean.BpfLeanReal.constOracle_total,
+    ``EnvSpec.wordBytes_length,
+    ``EnvSpec.discharges_of_find,
+    ``Klean.Isa.bytesOf_length,
+    ``Klean.Isa.runProg_mono,
+    ``Klean.Isa.runByte_mono,
     ``Klean.Tactics.add_u32,
     ``Klean.Tactics.or_u32,
     ``Klean.Tactics.cmp_eq_u32,

@@ -15,4 +15,6 @@ x86lean, LNSym and bpflean in one module. It also calls the helper theorem
 by named arguments. The interrupt certificate rejects a missing frame premise, and the ledger
 check rejects a new assumption in a second word. The CLI/STI subrelation
 supplies the frame proof for the shadow certificate. The fetched AArch64
-NOP trace preserves every compiler marker. AxiomGate audits all ten results.
+NOP trace preserves every compiler marker. The port trace transfers each
+hardware event and compiler marker under a typed device response premise.
+AxiomGate audits all eleven results.

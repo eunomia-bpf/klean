@@ -77,9 +77,9 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks both
 the general effect theorem and a concrete execution. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `622b513`.
-The 126 distinct certificates cover 20,520 local sites (92.98%).
-The remaining 1,549 sites include control-flow, ISA, privilege,
+The aggregate compares the same ordered 22,069 sites with `e9382d3`.
+The 165 distinct certificates cover 20,862 local sites (94.53%).
+The remaining 1,207 sites include control-flow, ISA, privilege,
 interrupt and device gaps. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
@@ -105,7 +105,7 @@ from an existing proof requires separate evidence.
   and platform. Each instruction is checked separately. No proof of the
   patched layout or path composition is implied. Relative transfers use
   `llvm-mc` and `llvm-objcopy` for a resolved sample displacement.
-- `x86System` counts 1,472 local interface checks separately from x86lean.
+- `x86System` counts 1,814 local interface checks separately from x86lean.
   The IF/shadow projection has a conditional `Solver.Core` proof. The
   machine-specific frame premise remains open for this artifact. CR and
   MSR operations expose typed requests, successful register effects and
@@ -118,6 +118,17 @@ from an existing proof requires separate evidence.
   translations with the same platform page key on the issuing CPU.
   Remote TLBs remain unchanged. Bind page keys, CR invalidation policy,
   register indices and virtual memory to the actual platform separately.
+- The 338 scalar IN/OUT sites use DX or an unsigned immediate byte. Each
+  canonical encoding is checked against the instruction's direction,
+  accumulator width and port form. A successful step requires a matching
+  bus response and preserves its device and bus updates. The event carries
+  the accumulator view after IN or before OUT. The mapping retains
+  `device_spec = "external"` on these paths. The 11 remaining local device
+  gaps are separate from this response premise. String I/O, implicit
+  register dependencies and 16-bit targets remain outside this check.
+- Four SWAPGS sites exchange both GS bases in kernel mode. SWAPGS and
+  scalar port instructions consume the STI shadow and preserve IF and
+  software control. Access faults and instruction binding remain external.
 - The mapping records `compiler_barrier` and `binary_binding` per site.
   A memory clobber emits a compiler marker even for an empty template.
   A hardware event may precede this marker. The marker alone does not

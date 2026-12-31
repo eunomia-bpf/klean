@@ -107,4 +107,22 @@ theorem return_restores_stack (h : (semantics p).step s (.vis (.irqReturn c v)) 
   cases h with
   | returnIRQ _ _ _ _ top => simpa [switch] using top
 
+/-- A second request can arrive during service, but cannot reenter
+the same vector on this CPU. Another CPU has its own service stack. -/
+theorem pending_during_service (p : Ports P) (s : MachineState (platform P))
+    (c d v : Nat) (active : v ∈ s.irq.inService c) :
+    ∃ t, (semantics p).step s (.vis (.irqRaise d v)) t ∧ t.irq.pending d v = true ∧
+      ∀ u w, (semantics p).step t (.vis (.irqDeliver c w)) u →
+        s.irq.priority v < s.irq.priority w := by
+  refine ⟨_, Step.raise s d v, by simp [Controller.raise], ?_⟩
+  intro u w hw
+  obtain ⟨_, ⟨_, _, _, ⟨_, _, _, higher⟩, _⟩, _⟩ := delivery_requires hw
+  exact higher v active
+
+/-- Controller transitions cannot commit a suspended store or publish
+a dirty byte. Both queues belong to the memory system across nesting. -/
+theorem memory_frame {l : Label} (h : Step p s l t) :
+    t.memory = s.memory ∧ t.memorySys = s.memorySys := by
+  cases h <;> exact ⟨rfl, rfl⟩
+
 end Solver.Machine.Interrupt

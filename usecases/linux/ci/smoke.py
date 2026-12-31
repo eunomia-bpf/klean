@@ -158,12 +158,14 @@ def check_safety(directory, extensive):
                "--pack", str(HERE / spec["relational_pack"])]
     result = subprocess.run(command, check=True, text=True, capture_output=True)
     report = json.loads(result.stdout)
-    assert report["status"] == "proved" and report["flow_certificates"] == 2
+    assert report["status"] == "proved" and report["flow_certificates"] == 4
     assert report["transition"] == "mixed-version-call-boundary"
     assert report["mixed_reader_sources"] == ["proc", "timer"]
-    pair, = report["pairs"]
+    assert report["interleaving"] == "per-instruction-shared-context"
+    pair, selector = report["pairs"]
+    assert selector["old"] == selector["new"] == "configuration"
     assert pair["repeatable"] and not pair["unprojected_calls"]
-    assert report["coverage"] == dict(Extracted=1, LocallyCertified=1,
+    assert report["coverage"] == dict(Extracted=2, LocallyCertified=2,
                                       ConditionallyMachineVerified=0, ClosedForProperty=0)
     for world in ("old", "new"):
         result = report["protocol"][world]
@@ -172,7 +174,7 @@ def check_safety(directory, extensive):
         assert result["block_bounds"]["callback"] == 1
     changes = ["BROKEN_RESULT", "BROKEN_PATCH_LEAK", "BROKEN_DRAIN"]
     if extensive:
-        changes.append("BROKEN_PATCH_OBJECT")
+        changes.extend(["BROKEN_PATCH_OBJECT", "CONFIG_SMP"])
     for mutation in changes:
         changed, mutated = compile_fixture(directory / mutation, HERE / spec["source"],
                                            ["-D" + mutation])
@@ -184,6 +186,18 @@ def check_safety(directory, extensive):
         assert failed.returncode != 0, mutation
         if mutation == "BROKEN_DRAIN":
             assert "is false" in failed.stderr, failed.stderr
+
+    # The two packs must agree on effects of a shared callback, even if
+    # both independently balance the same acquisition and release.
+    alternate = directory / "alternate.toml"
+    alternate.write_text((HERE / spec["flow_pack"]).read_text().replace('"raw"', '"other"'))
+    manifest = directory / "conflict.toml"
+    relational = (HERE / spec["relational_pack"]).resolve()
+    transition = relational.parent / tomllib.loads(relational.read_text())["equiv"]["protocol_pack"]
+    manifest.write_text('[equiv]\npairs = [["previous_locked", "replacement_locked"]]\n'
+                        f'flow_pack = "alternate.toml"\nprotocol_pack = "{transition}"\n')
+    conflict = subprocess.run([*command[:-1], str(manifest)], text=True, capture_output=True)
+    assert conflict.returncode != 0 and "inconsistent Flow contract" in conflict.stderr
 
     # Independently valid resource interfaces must agree across the transition.
     flow = directory / "different-flow.toml"

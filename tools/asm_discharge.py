@@ -325,10 +325,16 @@ def arm(site, text):
 
 def lower(site):
     """Return a canonical instruction or a reason for leaving the site open."""
-    if site["callbr"]:
+    if site["callbr"] or site.get("successors"):
         return "callbr"
-    if asm_kind(site) == BARRIER and site["signature"] == "void" and "=" not in site["constraints"]:
-        return BARRIER
+    # Match the compiler-barrier boundary. Empty statements with inputs
+    # still carry an operand dependency that the identity proof omits.
+    if asm_kind(site) == BARRIER:
+        clobbers = ",".join("~{" + c + "}" for c in site["clobbers"])
+        if (site["signature"] == "void" and site.get("result") is None and not site["operands"]
+                and site["constraints"] == clobbers and site.get("kind") == BARRIER):
+            return BARRIER
+        return "empty-with-operands"
     if "inteldialect" in site["flags"]:
         return "dialect"
     arch = site["triple"].partition("-")[0]
@@ -492,7 +498,9 @@ def discharge(sites, work, mc, mapping=None):
         after_branch |= site["callbr"]
         if mapping:
             row = {k: site[k] for k in ("source", "function", "block", "index")}
-            row.update(category=category, instruction=name)
+            # Include all key fields, even when several sites share one ISA proof.
+            key = json.dumps(site, sort_keys=True, separators=(",", ":")).encode()
+            row.update(site_sha256=hashlib.sha256(key).hexdigest(), category=category, instruction=name)
             if category == TCB:
                 row["reason"] = reason
             print(json.dumps(row), file=mapping)

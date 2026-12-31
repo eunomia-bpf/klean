@@ -13,17 +13,17 @@
   "input_sha256": "1002fef04e1e2e36631e78f454aee0a9d973198ab475baa0a3d1109d9278c00e",
   "counts": {
     "sites": 22069,
-    "emptyMemoryClobber": 4459,
+    "emptyMemoryClobber": 4427,
     "x86lean": 11365,
     "LNSym": 0,
-    "PrivAsmTCB": 6245
+    "PrivAsmTCB": 6277
   },
   "through_first_callbr": {
     "sites": 20436,
-    "emptyMemoryClobber": 4223,
+    "emptyMemoryClobber": 4194,
     "x86lean": 10902,
     "LNSym": 0,
-    "PrivAsmTCB": 5311
+    "PrivAsmTCB": 5340
   },
   "targets": {
     "i386-unknown-linux-code16": 66,
@@ -50,6 +50,7 @@
     "wrmsr": 302,
     "sfence": 4,
     "mfence": 13,
+    "empty-with-operands": 32,
     "cmpxchg16b": 2
   },
   "certificates": 87

@@ -25,11 +25,11 @@ python3 tools/asm_discharge.py "$WORK/sites.jsonl" --json "$WORK/report.json" \
 ```
 
 The index maps each source, function, block and instruction to its category
-and, where applicable, a key in the report's `instructions` table. Each
-distinct canonical instruction is assembled once. Lean checks shards of
-up to 32 instructions, including the axiom dependencies of both the
-general effect theorem and a concrete execution. Omit `--lean-dir` to
-discard these shards automatically.
+and, where applicable, a key in the report's `instructions` table.
+`site_sha256` covers the full input record including operands and constraints
+using sorted keys and compact JSON. Each distinct canonical instruction
+is assembled once. Lean checks shards of up to 32 instructions. AxiomGate checks both the general effect theorem
+and a concrete execution. Omit `--lean-dir` to discard the shards.
 
 The scoreboard at `50d2d11` joined the continuation of a multiline
 `callbr` with the rest of the function. The ordered subsequence ending at
@@ -40,14 +40,17 @@ no LLVM functions. ARM64 tests are separate from the kernel totals.
 
 ## What is checked
 
-- An empty side-effecting memory clobber with no output emits zero
-  instructions. It remains a compiler barrier.
+- An empty side-effecting memory clobber with only clobber constraints
+  emits zero instructions. The 32 empty statements with input dependencies
+  remain in the trusted category.
 - On x86-64, LLVM assembles and disassembles a canonical AT&T instance.
   The translation to `X86.Instr` and LLVM's byte decoding are trusted.
   For arbitrary running states, Lean checks the general registers,
   memory, instruction pointer and stop status after `X86.step`. The
   concrete checks also exercise selected flags. The `lock` prefix is
-  recorded for sequential execution. Concurrency is outside this proof.
+  recorded for sequential execution. Indexed memory bit tests include the
+  noncanonical address fault. A data effect can describe a fault and does
+  not establish success on every state. Concurrency is outside this proof.
 - On AArch64, Lean decodes the assembled word, proves error-free
   progression for any error-free state fetching that word, and checks a
   concrete `stepi`. Barriers and LSE operations retain encodings in the

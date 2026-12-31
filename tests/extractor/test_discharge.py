@@ -67,6 +67,7 @@ class DischargeTest(unittest.TestCase):
             mapped = [json.loads(line) for line in index.read_text().splitlines()]
             self.assertEqual(len(mapped), len(rows))
             self.assertEqual(mapped[2]["instruction"], mapped[3]["instruction"])
+            self.assertNotEqual(mapped[2]["site_sha256"], mapped[3]["site_sha256"])
             self.assertEqual(mapped[9]["reason"], "callbr")
             evidence = data["instructions"]
             gs, xadd, arm = [evidence[mapped[i]["instruction"]] for i in (1, 2, 12)]
@@ -78,6 +79,14 @@ class DischargeTest(unittest.TestCase):
             self.assertEqual(arm["bytes"], "2000020b")
             self.assertEqual(evidence[mapped[-1]["instruction"]]["reason"], "lse")
             self.assertNotIn("theorem", evidence[mapped[-1]["instruction"]])
+
+    def test_barrier_requires_clobbers_only(self):
+        barrier, = extract('call void asm sideeffect "", "~{memory},~{flags}"()')
+        dependent, = extract('call void asm sideeffect "", "r,~{memory}"(i32 %v)')
+        self.assertEqual(D.lower(barrier), D.BARRIER)
+        self.assertEqual(D.lower(dependent), "empty-with-operands")
+        self.assertEqual(D.lower(dict(barrier, successors=["%jump"])), "callbr")
+        self.assertNotEqual(D.lower(dict(barrier, result="%v")), D.BARRIER)
 
     def test_literal_backslash_precedes_hex_escape(self):
         row, = extract(r'call void asm "a\\0Ab\0A\09\\reg", ""()')

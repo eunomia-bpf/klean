@@ -1,0 +1,3 @@
+backend = "llvm"
+compile_commands = "compile_commands.json"
+targets = ["critical.c"]

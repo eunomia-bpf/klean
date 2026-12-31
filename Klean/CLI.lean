@@ -577,14 +577,16 @@ def main (args : List String) : IO UInt32 := do
   | "evolve" => evolve root dir; return 0
   | "conformance" => cmdConformance (args.tail)
   | "verify" =>
-      let rec loop (as : List String) (cfg : String) (upd : Bool) : String × Bool :=
+      let rec loop (as : List String) (cfg : String) (upd report : Bool) : IO UInt32 :=
         match as with
-        | "--config" :: v :: rest => loop rest v upd
-        | "--update-store" :: rest => loop rest cfg true
-        | _ :: rest => loop rest cfg upd
-        | [] => (cfg, upd)
-      let (cfg, upd) := loop args.tail ".klean.toml" false
-      Klean.Verify.runVerify root cfg upd
+        | "--config" :: v :: rest => loop rest v upd report
+        | "--update-store" :: rest => loop rest cfg true report
+        | "--flow-report" :: rest => loop rest cfg upd true
+        | [] => Klean.Verify.runVerify root cfg upd report
+        | _ => do
+          IO.eprintln "usage: klean verify [--config FILE] [--update-store | --flow-report]"
+          return 2
+      loop args.tail ".klean.toml" false false
   | "repair" => repair root dir
   | _ => IO.println usage; return 2
 

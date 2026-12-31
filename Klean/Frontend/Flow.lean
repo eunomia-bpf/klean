@@ -1,0 +1,136 @@
+import EnvSpec.Asm
+import Klean.Flow
+import Klean.AxiomGate
+
+/-! Fresh LLVM extraction and replay of resource-neutral Flow certificates. -/
+namespace Klean.Frontend.Flow
+
+open Lean Klean.Flow
+
+deriving instance FromJson, ToJson for EnvSpec.Asm.Kind
+deriving instance FromJson, ToJson for EnvSpec.Asm.Site
+deriving instance FromJson for Klean.Flow.Cfg
+
+private structure Function where
+  source : String
+  function : String
+  cfg : Option Cfg
+  sites : List EnvSpec.Asm.Site
+  deriving FromJson
+
+/-- Assign each reachable block its unique incoming state. A join with
+different states cannot have a single-state certificate. Never infer permission
+to release a caller's lock or to return with a resource held. -/
+def inferInv (cfg : Cfg) : Except String Inv := do
+  if cfg.entry >= cfg.n then throw "missing entry"
+  let mut inv : Inv := Array.replicate cfg.n none
+  inv := inv.set! cfg.entry (some [])
+  let mut queue := #[cfg.entry]
+  -- Each block enters the queue at most once, on the transition from none.
+  for i in [:cfg.n] do
+    let some b := queue[i]? | break
+    let some held := invAt inv b | throw "missing incoming state"
+    let acts := actionsAt cfg b
+    if !excludesList held acts then throw s!"sleep-in-atomic at block {b}"
+    let some next := blockEffect held acts | throw s!"release-unheld at block {b}"
+    if isExit cfg b && !next.isEmpty then throw s!"held on return at block {b}: {next}"
+    for dst in succs cfg b do
+      if dst >= cfg.n then throw s!"invalid successor of block {b}"
+      match invAt inv dst with
+      | none =>
+        inv := inv.set! dst (some next)
+        queue := queue.push dst
+      | some old =>
+        if old != next then throw s!"state conflict at block {dst}"
+  return inv
+
+-- Use only typed certificate data in Lean syntax, never file or symbol names.
+private def theoremText (i : Nat) (cfg : Cfg) (inv : Inv) : String :=
+  s!"def graph{i} : Cfg :=\n  Cfg.mk {cfg.n} {cfg.entry}\n" ++
+  s!"    {repr cfg.edges}\n    {repr cfg.actions}\n" ++
+  s!"def states{i} : Inv := {repr inv}\n" ++
+  s!"theorem cert{i} : checkInv graph{i} states{i} = true := by decide\n"
+
+private def replay (root tmp : System.FilePath) (proofs : Array String) : IO Unit := do
+  if proofs.isEmpty then return
+  let path := tmp / "Certificates.lean"
+  IO.FS.writeFile path <| "import Klean.Flow\nimport Klean.AxiomGate\nopen Lean Klean.Flow\n" ++
+    "set_option maxRecDepth 100000\nset_option maxHeartbeats 4000000\n" ++
+    String.join proofs.toList ++
+    "#eval show CoreM Unit from do\n  let env ← getEnv\n" ++
+    s!"  for i in [:{proofs.size}] do\n" ++
+    "    let n := Name.mkSimple (\"cert\" ++ toString i)\n" ++
+    "    unless Klean.constantOk env n do throwError m!\"audit failed for {n}\"\n" ++
+    "  IO.println \"Flow audit passed\"\n"
+  let result ← IO.Process.output {
+    cmd := "lake", cwd := some root,
+    args := #["env", "lean", "-j2", toString path] }
+  if result.exitCode != 0 || !result.stdout.contains "Flow audit passed" then
+    throw (IO.userError s!"Flow certificate replay failed:\n{result.stdout}\n{result.stderr}")
+
+private def check (root tmp work summaryPath : System.FilePath) (units : Nat)
+    (report : Bool) : IO UInt32 := do
+  let input ← IO.FS.Handle.mk (tmp / "functions.jsonl") .read
+  let sites ← IO.FS.Handle.mk (work / "asm.jsonl") .write
+  let results ← IO.FS.Handle.mk (work / "flow.jsonl") .write
+  let mut functions := 0
+  let mut assembly := 0
+  let mut unknown := 0
+  let mut proofs := #[]
+  let mut checked := 0
+  let mut findings := 0
+  repeat
+    let line ← input.getLine
+    if line.isEmpty then break
+    let j ← IO.ofExcept (Json.parse line)
+    let fn : Function ← IO.ofExcept (fromJson? j)
+    functions := functions + 1
+    let key := [("source", toJson fn.source), ("function", toJson fn.function)]
+    for site in fn.sites do
+      assembly := assembly + 1
+      if site.kind == .unknown then unknown := unknown + 1
+      sites.putStrLn (Json.mkObj (("site", toJson site) :: key)).compress
+    let some cfg := fn.cfg | continue
+    let verdict ← match inferInv cfg with
+      | .error msg => do
+        findings := findings + 1
+        if findings <= 10 then IO.println s!"{fn.source} {fn.function}: {msg}"
+        pure msg
+      | .ok inv => do
+        if !checkInv cfg inv then throw (IO.userError s!"invalid certificate for {fn.function}")
+        proofs := proofs.push (theoremText proofs.size cfg inv)
+        if proofs.size == 64 then
+          replay root tmp proofs
+          proofs := #[]
+        checked := checked + 1
+        pure "balanced"
+    results.putStrLn (Json.mkObj (("verdict", toJson verdict) :: key)).compress
+  replay root tmp proofs
+  if checked == 0 then throw (IO.userError "no verified Flow certificates")
+  let ok := findings == 0
+  let label := if report then "Flow report" else if ok then "verify ok" else "verify failed"
+  let summary := s!"{label}: {units} targets, {functions} functions, {checked} kernel-checked Flow certificates, {findings} findings"
+  let asmInfo := s!"{assembly} inline assembly sites ({unknown} unknown), no ISA contracts discharged"
+  IO.println summary
+  IO.println asmInfo
+  IO.FS.writeFile summaryPath s!"# klean LLVM\n\n{summary}\n\n{asmInfo}\n"
+  return if report || ok then 0 else 1
+
+def verify (root project work db : System.FilePath) (targets : List String) (report : Bool) : IO UInt32 := do
+  IO.FS.createDirAll work
+  let summary := project / "klean-summary.md"
+  IO.FS.writeFile summary "# klean LLVM\n\nVerification incomplete.\n"
+  IO.FS.withTempDir fun tmp => do
+    let helper := root / "Klean" / "Frontend" / "llvm_verify.py"
+    let result ← IO.Process.output {
+      cmd := "python3", cwd := some project,
+      args := #["-B", toString helper, toString db, (toJson targets).compress,
+                toString (tmp / "functions.jsonl")] }
+    if result.exitCode != 0 then
+      throw (IO.userError s!"LLVM extraction failed:\n{result.stderr}")
+    let some units := result.stdout.trimAscii.toString.toNat?
+      | throw (IO.userError "missing LLVM extraction count")
+    if units == 0 then throw (IO.userError "no LLVM targets")
+    check root tmp work summary units report
+
+end Klean.Frontend.Flow

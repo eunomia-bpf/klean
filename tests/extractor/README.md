@@ -27,9 +27,12 @@ python3 tools/asm_discharge.py "$WORK/sites.jsonl" --json "$WORK/report.json" \
 The index maps each source, function, block and instruction to its category
 and, where applicable, a key in the report's `instructions` table.
 `site_sha256` covers the full input record including operands and constraints
-using sorted keys and compact JSON. Each distinct canonical instruction
-is assembled once. Lean checks shards of up to 32 instructions. AxiomGate checks both the general effect theorem
-and a concrete execution. Omit `--lean-dir` to discard the shards.
+using sorted keys and compact JSON. The replay also accepts a nested
+`Asm.Key` with `source`, `function` and `site`, normalizing to the flat
+layout for this digest. Each distinct canonical instruction is assembled
+once. Lean checks shards of up to 32 instructions. AxiomGate checks both
+the general effect theorem and a concrete execution. Omit `--lean-dir`
+to discard the shards.
 
 The scoreboard at `50d2d11` joined the continuation of a multiline
 `callbr` with the rest of the function. The ordered subsequence ending at

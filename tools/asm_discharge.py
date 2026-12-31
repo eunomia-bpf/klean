@@ -111,6 +111,12 @@ def memory(base, disp, seg, lock):
     return Operand(text, f"(.mem {ea})", MEM_VALUE, address=addr, ea=ea)
 
 
+def register(name, suffix, value):
+    printed = {"q": "r" + name, "l": "e" + name, "w": name,
+               "b": name.rstrip("x") + "l"}[suffix]
+    return Operand("%" + printed, f"(.reg .r{name})", value, "r" + name)
+
+
 def x86_operand(token, site, suffix, lock):
     seg = ""
     if token.startswith(("%gs:", "%fs:")):
@@ -132,10 +138,7 @@ def x86_operand(token, site, suffix, lock):
         require(not seg)
         if re.fullmatch("[riqeI]+", c) and ("r" in c or "q" in c):
             require(i < len(REGS) and view in (None, "k" if suffix == "l" else suffix))
-            name = REGS[i]
-            printed = {"q": "r" + name, "l": "e" + name, "w": name,
-                       "b": name.rstrip("x") + "l"}[suffix]
-            return Operand("%" + printed, f"(.reg .r{name})", i + 3, "r" + name)
+            return register(REGS[i], suffix, i + 3)
         require(c in ("i", "I") and view is None)
         args = iter(site["operands"])
         arg = ""
@@ -230,10 +233,19 @@ def x86(site, text):
     mask = (1 << n) - 1
     tokens = [arg.strip() for arg in args.split(",")]
     require(len(tokens) == (1 if mnemonic in (*UNARY, "bswap") else 2))
-    dst = x86_operand(tokens[-1], site, suffix, bool(lock))
+    # Explicit register operands need no allocation. Keep them separate
+    # from numbered slots so an allocation cannot alias a literal register.
+    fixed = {}
+    if not any(SLOT.search(token) for token in tokens):
+        for name, value in [("ax", MEM_VALUE), *zip(REGS, range(3, 3 + len(REGS)))]:
+            reg = register(name, suffix, value)
+            fixed[reg.text] = reg
+    dst = fixed.get(tokens[-1]) or x86_operand(tokens[-1], site, suffix, bool(lock))
     require(dst.reg or dst.address is not None)
     require(not lock or (mnemonic in LOCKABLE and dst.address is not None), "invalid-lock")
-    src = x86_operand(tokens[0], site, suffix, False) if len(tokens) == 2 else dst
+    src = dst
+    if len(tokens) == 2:
+        src = fixed.get(tokens[0]) or x86_operand(tokens[0], site, suffix, False)
     require(len(tokens) == 1 or src.address is None or dst.address is None)
     asm = ("lock " if lock else "") + mnemonic + suffix + " "
     asm += (src.text + ", " if len(tokens) == 2 else "") + dst.text
@@ -294,7 +306,7 @@ def arm(site, text):
         return Case("aarch64", text)
     if re.fullmatch(r"(?:dmb|dsb) (?:sy|st|ld|(?:ish|osh|nsh)(?:ld|st)?)|isb(?: sy)?"
                     r"|msr daif(?:set|clr),\s*#2", text):
-        return Case("aarch64", text, reason="system")
+        return Case("aarch64", text, reason=text.split()[0])
     if asm_kind(site) == "armLse":
         text = re.sub(r"^\.arch_extension\s+lse\s+", "", text)
         op, args = text.split(None, 1)
@@ -310,15 +322,19 @@ def arm(site, text):
         require("x30" not in operands and "w30" not in operands)
         return Case("aarch64", op + " " + ", ".join([*operands, addr]), reason="lse")
     parts = text.split(None, 1)
-    require(len(parts) == 2 and parts[0] in ("add", "sub", "eor", "orr", "and"), "unsupported")
+    require(len(parts) == 2 and parts[0] in ("add", "sub", "eor", "orr", "and", "rev"), "unsupported")
     op, args = parts
     regs = [arm_reg(arg.strip(), site) for arg in args.split(",")]
-    require(len(regs) == 3 and len({w for w, _ in regs}) == 1)
-    (width, dst), (_, a), (_, b) = regs
-    # The proof initializes Xn to n+3 for each referenced source.
-    x, y = a + 3, b + 3
+    require(len(regs) == (2 if op == "rev" else 3) and len({w for w, _ in regs}) == 1)
+    width, dst = regs[0]
     bits = 64 if width == "x" else 32
-    result = {"add": x + y, "sub": x - y, "eor": x ^ y, "orr": x | y, "and": x & y}[op]
+    # The proof initializes Xn to n+3 for each referenced source.
+    x = regs[1][1] + 3
+    if op == "rev":
+        result = int.from_bytes(x.to_bytes(bits // 8, "little"), "big")
+    else:
+        y = regs[2][1] + 3
+        result = {"add": x + y, "sub": x - y, "eor": x ^ y, "orr": x | y, "and": x & y}[op]
     asm = op + " " + ", ".join(f"{w}{i}" for w, i in regs)
     return Case("aarch64", asm, post=f"read_gpr 64 {dst} t = {result % (1 << bits)}")
 
@@ -465,8 +481,10 @@ def discharge(sites, work, mc, mapping=None):
     last = None
     for line in sites:
         digest.update(line.encode())
-        site = json.loads(line)
-        fn = site["source"], site["function"]
+        row = json.loads(line)
+        # Accept both the flat extractor stream and the nested Asm.Key layout.
+        fn = row["source"], row["function"]
+        site = row.get("site", row)
         if fn != last:
             after_branch = False
             last = fn
@@ -497,9 +515,10 @@ def discharge(sites, work, mc, mapping=None):
             prefix[category] += 1
         after_branch |= site["callbr"]
         if mapping:
-            row = {k: site[k] for k in ("source", "function", "block", "index")}
-            # Include all key fields, even when several sites share one ISA proof.
-            key = json.dumps(site, sort_keys=True, separators=(",", ":")).encode()
+            row = dict(source=fn[0], function=fn[1], block=site["block"], index=site["index"])
+            # Normalize to the flat layout before hashing the complete key.
+            fields = dict(site, source=fn[0], function=fn[1])
+            key = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
             row.update(site_sha256=hashlib.sha256(key).hexdigest(), category=category, instruction=name)
             if category == TCB:
                 row["reason"] = reason

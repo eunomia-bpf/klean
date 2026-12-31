@@ -56,14 +56,17 @@ class DischargeTest(unittest.TestCase):
             sites = work / "sites.jsonl"
             report, index = work / "report.json", work / "index.jsonl"
             rows = extract(X86) + [dict(row, source="arm.c") for row in extract(ARM, "aarch64")]
+            for template, arch in (("bswapq %rax", "x86_64"), ("rev x0, x1", "aarch64")):
+                row, = extract(f'call void asm sideeffect "{template}", ""()', arch)
+                rows.append(dict(source=row.pop("source"), function=row.pop("function"), site=row))
             sites.write_text("".join(json.dumps(row) + "\n" for row in rows))
             subprocess.run([sys.executable, D.__file__, sites, "--json", report,
                             "--mapping", index, "--lean-dir", work], check=True)
             data = json.loads(report.read_text())
-            self.assertEqual(data["counts"], {"sites": 17, "emptyMemoryClobber": 1,
-                                              "x86lean": 8, "LNSym": 3, "PrivAsmTCB": 5})
-            self.assertEqual(data["through_first_callbr"]["sites"], 15)
-            self.assertEqual(data["certificates"], 10)
+            self.assertEqual(data["counts"], {"sites": 19, "emptyMemoryClobber": 1,
+                                              "x86lean": 9, "LNSym": 4, "PrivAsmTCB": 5})
+            self.assertEqual(data["through_first_callbr"]["sites"], 17)
+            self.assertEqual(data["certificates"], 12)
             mapped = [json.loads(line) for line in index.read_text().splitlines()]
             self.assertEqual(len(mapped), len(rows))
             self.assertEqual(mapped[2]["instruction"], mapped[3]["instruction"])
@@ -77,8 +80,11 @@ class DischargeTest(unittest.TestCase):
             self.assertEqual(xadd["bytes"], "f00fc10e")
             self.assertEqual(arm["word"], "0x0b020020")
             self.assertEqual(arm["bytes"], "2000020b")
-            self.assertEqual(evidence[mapped[-1]["instruction"]]["reason"], "lse")
-            self.assertNotIn("theorem", evidence[mapped[-1]["instruction"]])
+            self.assertEqual(evidence[mapped[16]["instruction"]]["reason"], "lse")
+            self.assertNotIn("theorem", evidence[mapped[16]["instruction"]])
+
+            self.assertEqual(evidence[mapped[17]["instruction"]]["bytes"], "480fc8")
+            self.assertEqual(evidence[mapped[18]["instruction"]]["word"], "0xdac00c20")
 
     def test_barrier_requires_clobbers_only(self):
         barrier, = extract('call void asm sideeffect "", "~{memory},~{flags}"()')

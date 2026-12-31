@@ -18,6 +18,7 @@ import kernel_extract as llvm
 import kernel_flow as flow
 import inode
 import procfs
+import spin
 import timer as timer_ir
 from procfs import branch, call, load, phi, require, test, val
 
@@ -113,7 +114,7 @@ def handler(path, functions):
             op = ins["op"]
             if op == "call_asm":
                 if ins["text"] in ("incq %gs:$0", "decq %gs:$0"):
-                    require(ins["args"] == ["@__preempt_count"] * 2, ins)
+                    require(ins["args"] == [SPEC["irqsave"]["counter"]] * 2, ins)
                 actions.extend(SPEC["asm"][ins["text"]])
             elif op == "call":
                 name = ins["callee"]
@@ -437,16 +438,20 @@ def kernel(build, out):
             inode.tables(text)
         elif source == "kernel/time/timer.c":
             timer_ir.fields(llvm.DebugFields(text.splitlines()), SPEC["timer"], kernel=True)
+        elif source == "kernel/locking/spinlock.c":
+            [rsp] = re.findall(r'^(![0-9]+) = !\{!"rsp"\}$', text, re.M)
         for fn in llvm.iter_functions(text):
             name = fn["name"]
             if name not in expected:
                 continue
             found.add(name)
-            body = "\n".join(llvm.strip_meta(t.split(";")[0]) for t in fn["body"] + ["}"]
-                             if t.strip() and not t.strip().startswith("#"))
+            # A semicolon in the inline assembly string separates instructions.
+            body = "\n".join(llvm.strip_meta(t if " asm " in t else t.split(";")[0])
+                             for t in fn["body"] + ["}"] if t.strip() and not t.strip().startswith("#"))
             require(hashlib.sha256(body.encode()).hexdigest() == expected[name],
                     f"review {source}:{name} before reusing its contract")
-            if source in ("fs/proc/generic.c", "kernel/time/timer.c") or name in (
+            if source in ("fs/proc/generic.c", "kernel/time/timer.c",
+                          "kernel/locking/spinlock.c") or name in (
                     "proc_alloc_inode", "proc_get_inode", "proc_free_inode"):
                 functions[name] = fn
             elif name == "proc_reg_unlocked_ioctl":
@@ -484,6 +489,7 @@ def kernel(build, out):
                       procfs.project(functions, SPEC, dispatch),
                       inode.project(functions, SPEC),
                       timer_ir.project(functions, SPEC["timer"]),
+                      spin.project(functions, SPEC["irqsave"], "metadata " + rsp),
                       f"def routing : Buffer.Routing := ⟨cfg_proc, {tests}⟩",
                       f"def extracted : Rundown.Protocol := ⟨cfg_removal, {values}⟩"])
 
@@ -535,7 +541,9 @@ def compile_case(build, out, case, linked, symbols):
 
 
 def certificate(graph, cases):
-    lines = ["import Buffer", "import Inode", "import Timer", "open Snapshot Klean.Flow", graph,
+    lines = ["import Buffer", "import Inode", "import Timer", "import Spin",
+             "open Snapshot Klean.Flow", graph,
+             "theorem irq_match : irq = Spin.reviewed := by decide",
              "theorem timer_match : timers = Timer.reviewed := by decide",
              "theorem register_match : registration = Entry.register := by decide",
              "theorem subtree_match : subtree = Entry.remove := by decide",
@@ -679,8 +687,22 @@ theorem {name} :
     accept {case}Data = {expected} := by decide
 """)
     names.extend(["buffer_result", "buffer_copy", "no_copy_in",
-                  "timer_match", "timer_locks", "timer_shutdown"])
-    lines.append("""theorem timer_locks :
+                  "timer_match", "timer_locks", "timer_shutdown", "irq_match", "nested_lock"])
+    lines.append("""/-- The timer runs in softirq context. The ioctl has already entered
+    its RCU section. Each supplies a nonzero outer preemption depth. -/
+theorem nested_lock {won ds t us u d} (before after : Bool) (flags : BitVec 64)
+    (live : 0 < d) (room : d + 1 < 2^63)
+    (take : Entry.run irq.save (Spin.fast won) 0 [] ds = some (2,t))
+    (drop : Entry.run irq.restore (Spin.guards (flags &&& irq.mask == 0)
+      (Spin.word (d+1) after - 1 == 0)) 0 [] us = some (4,u)) :
+    t = Spin.saving won ∧ Spin.word d before + 1 = Spin.word (d+1) before ∧
+    Spin.word (d+1) after - 1 = Spin.word d after ∧
+    u = Spin.restored (flags &&& 512 == 0) ∧ ("sti" ∈ u ↔ flags &&& 512 ≠ 0) ∧
+    "preempt" ∉ u := by
+  rw [irq_match] at take drop
+  exact ⟨(Spin.saved take).1, Spin.inc _ _, Spin.dec _ _, Spin.nested live room drop⟩
+
+theorem timer_locks :
     checkInvE timers.base Timer.baseInv [] Timer.held = true ∧
     checkInv timers.expiry.graph Timer.expiryInv = true := by
   rw [timer_match]
@@ -770,11 +792,11 @@ theorem no_copy_in (q s) : ¬Buffer.Reach routing goodData q 17 s := by
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  let audit ← Klean.auditProofModules [`Snapshot, `Rundown, `Buffer, `Entry, `Reclaim, `Inode, `Timer]
+  let audit ← Klean.auditProofModules [`Snapshot, `Rundown, `Buffer, `Entry, `Reclaim, `Inode, `Timer, `Spin]
   IO.println audit.summary
   for n in [%s] do
     unless Klean.constantOk env n do throwError "AxiomGate failed for {n}"
-  IO.println "AxiomGate ok (procfs, timer and three compiled projections)"
+  IO.println "AxiomGate ok (procfs, timer, IRQ and three compiled projections)"
 """ % ", ".join("``" + n for n in names))
     return "\n".join(lines)
 
@@ -799,7 +821,7 @@ def main():
     lean_path = subprocess.check_output(["lake", "env", "printenv", "LEAN_PATH"],
                                         cwd=ROOT, text=True).strip()
     env = dict(os.environ, LEAN_PATH=str(out) + os.pathsep + lean_path)
-    for name in ("Snapshot", "Rundown", "Buffer", "Entry", "Reclaim", "Inode", "Timer"):
+    for name in ("Snapshot", "Rundown", "Buffer", "Entry", "Reclaim", "Inode", "Timer", "Spin"):
         subprocess.run(["lean", "-o", out / f"{name}.olean", f"{name}.lean"],
                        cwd=HERE, env=env, check=True)
     subprocess.run(["lean", proof], cwd=ROOT, env=env, check=True)

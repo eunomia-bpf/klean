@@ -199,3 +199,12 @@ __try_to_del_timer_sync = "49807c574cfec506504126ec9940837dd4c268bbf3a151eb7060e
 detach_if_pending = "3ff2239c963281568b429ccf8da24c82772515cf4dc6bcbbc17d39405bb73b30"
 run_timer_softirq = "6c83ab73c714309202d7e90fb7b2bb137d60b52942241ab35b955bd448ffc274"
 call_timer_fn = "741a740a6e0959172cdbd2dd29bb49dd956293d939118f7c1ee10135defd3293"
+
+[kernel."kernel/locking/spinlock.c"]
+_raw_spin_lock_irqsave = "1a9599a08fa7e55420996345295279a2c51c07d1a0c8eb303a9a3953ae1bafbf"
+_raw_spin_unlock_irqrestore = "74167abf4dd39fb2e1de0057f1057430b16af7a2dfd4753b4afea932535eea18"
+
+[irqsave]
+counter = "@__preempt_count"
+slow = "queued_spin_lock_slowpath"
+save = '# __raw_save_flags\0A\09pushf ; pop $0'

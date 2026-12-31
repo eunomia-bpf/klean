@@ -1,7 +1,8 @@
 """Project the timer base handoff, callback interval and synchronous shutdown."""
 import kernel_extract as llvm
 import kernel_flow as flow
-from procfs import binary, blocks, branch, call, gep, load, phi, require, store, test, val
+from procfs import (binary, blocks, branch, call, gep, load, phi, require, returns,
+                    store, test, trace_route, val)
 
 
 def fields(debug, layout, *, kernel):
@@ -32,17 +33,6 @@ def volatile_read(ins, addr, ty="ptr"):
 def link(ins, addr, value):
     require(ins["op"] == "store" and
             ins["raw"] == f"store volatile ptr {value}, ptr {val(addr)}, align 8", ins)
-
-
-def returns(ret, value):
-    require(ret["op"] == "ret" and ret["v"] == val(value), ret)
-
-
-def route(fn, name, actions, guards):
-    graph = flow.cfg_of_fn(fn)
-    graph["actions"] = actions
-    yes = [(i, branch(fn, i, cond)[0]) for i, cond in guards.items()]
-    return flow.lean_cfg(name, graph) + f"\ndef {name} : Entry.Route := ⟨cfg_{name}, {yes}⟩"
 
 
 def setup(fn, layout):
@@ -108,8 +98,8 @@ def attempt(fn, layout):
     load(saved, val(flags), "i64")
     call(unlock, "_raw_spin_unlock_irqrestore", [val(base), val(saved)])
     returns(ret, result)
-    return route(fn, "timerTry", [(0, "lock"), (1, "detach"), (2, "disable"), (3, "unlock")],
-                 {0: same, 1: {"result": shutdown}})
+    actions = [(0, "lock"), (1, "detach"), (2, "disable"), (3, "unlock")]
+    return trace_route(fn, "timerTry", actions, {0: same, 1: {"result": shutdown}})
 
 
 def detach(fn, layout):
@@ -139,8 +129,8 @@ def detach(fn, layout):
     result, ret = b[10]
     phi(fn, result, "i32", {0: "0", 9: "1"})
     returns(ret, result)
-    return route(fn, "timerDetach", [(2, "unlink"), (4, "unlink"), (5, "unlink"),
-                 (8, "clear"), (9, "one")], {0: empty, 7: {"result": clear}})
+    actions = [(2, "unlink"), (4, "unlink"), (5, "unlink"), (8, "clear"), (9, "one")]
+    return trace_route(fn, "timerDetach", actions, {0: empty, 7: {"result": clear}})
 
 
 def expiry(fn, invoke, layout):
@@ -197,7 +187,7 @@ def expiry(fn, invoke, layout):
     for i in (27, 28):
         actions.extend([(i, "rel:spinlock"), (i, "invoke"), (i, "acq:spinlock")])
     actions.extend([(29, "forget"), (31, "rel:spinlock"), (32, "ret")])
-    return route(fn, "timerExpiry", actions, {25: null})
+    return trace_route(fn, "timerExpiry", actions, {25: null})
 
 
 def project(functions, layout):

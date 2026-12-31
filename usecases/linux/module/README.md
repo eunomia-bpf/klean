@@ -24,7 +24,7 @@ python3 usecases/linux/module/replay.py "$BUILD" "$out"
 ```
 
 To check the standalone statements without a kernel tree, compile
-the imports for `Buffer`, `Entry`, `Reclaim` and `Inode` in dependency order.
+the imports in dependency order. `Inode`, `Timer` and `Spin` use `Entry`.
 These files are outside the default Lake library targets.
 
 ```sh
@@ -37,6 +37,8 @@ lean -o "$out/Rundown.olean" Rundown.lean
 lean -o "$out/Entry.olean" Entry.lean
 lean -o "$out/Reclaim.olean" Reclaim.lean
 lean Inode.lean
+lean Timer.lean
+lean Spin.lean
 ```
 
 The tested kernel was Linux 7.4.0+ at
@@ -66,6 +68,33 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
   section. It expands `settle` at its call site and checks the edge from
   exported `msleep` to `schedule_timeout` in the kernel. The optional
   preemption thunk after RCU unlock also counts as a potential sleep.
+- **Exported IRQ helpers.** Replay checks the saved flags, compare-exchange
+  and slow path of `_raw_spin_lock_irqsave` in `kernel/locking/spinlock.c`.
+  In `_raw_spin_unlock_irqrestore`, the unlock store precedes the test of
+  bit 9 of the saved flags. Only a set bit leads to `sti`. The decrement
+  of the per-CPU preemption counter can separately trigger the preemption
+  thunk. `Spin.lean` proves that a positive outer count excludes that
+  branch, even if the high reschedule bit changes during the critical
+  section. A zero outer count can reach the thunk after unlock. Reversing
+  the zero test permits the thunk with a live outer count.
+- **Timer expiry.** Replay checks the timer layout against debug fields in
+  both translation units. It follows the callback from `timer_init_key`
+  through the function slot to the indirect call in `call_timer_fn`.
+  Flow checks the base lock on all 33 blocks of `run_timer_softirq`.
+  Both callback paths mark the running timer and unlink it before dropping
+  the lock. The lock is taken again before clearing the running pointer.
+  A null function skips the callback.
+- **Timer shutdown.** `Timer.lean` checks the lock handoff across retries
+  in `lock_timer_base`. When the same timer is running, the attempt returns
+  −1 without detaching it. Both signed tests in `__timer_delete_sync`
+  retry that result. Otherwise, `detach_if_pending` returns zero for an
+  idle timer or unlinks the pending timer, clears its back link and returns
+  one. Shutdown clears the function slot before restoring the IRQ flags.
+  Each compiled path that arms the timer calls shutdown once before
+  releasing the device number and label. Every return leaves the timer
+  unqueued, with no running callback and a null function. Witnesses cover
+  cancellation and two busy retries. Reversing only the second sign test
+  permits a return during the callback.
 - **User copy.** Linux delegates the copy to `proc_reg_unlocked_ioctl`
   in `fs/proc/inode.c`. For command `0x80087301` the table specifies no
   input and eight output bytes. Replay traces the two i32 writes back
@@ -170,14 +199,14 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
 ## Trust boundary
 
 `Replay.lean` records the projected evidence and names each module build
-theorem with the SHA-256 of its artifact. AxiomGate checks 59 standalone
-statements and 26 fresh projection theorems. Replay also audits every
-declaration in the six imported proof files. Only after replay and a final
+theorem with the SHA-256 of its artifact. AxiomGate checks 76 standalone
+statements and 31 fresh projection theorems. Replay also audits every
+declaration in the eight imported proof files. Only after replay and a final
 digest comparison does the script write `verified.sha256`. Keep the digest
 with a trusted build record. The digest identifies the checked bytes. It
 does not authenticate their origin.
 
-The proofs concern this fixture's extracted traces and the procfs graph.
+The proofs concern this fixture's extracted traces and the reviewed kernel graphs.
 Kbuild, the compiler, the extractor, the projection and the link between IR
 and machine code remain trusted. The script compares the two compilation
 commands and checks reviewed kernel function bodies for drift. The dispatcher
@@ -209,5 +238,15 @@ linearizable updates, a live reference for each get, one put per
 owned reference and fewer than 2³¹ references. String operations, allocator
 semantics and the behavior of other reference holders remain contracts.
 The result does not require all inode references to disappear at unload.
-Notifier and timer draining remain contracts. Arbitrary indirect
-calls, user address validity and the full kernel are outside this proof.
+
+The timer proof covers finite interleavings for one initialized timer with
+no rearming or replacement of the function. Timer wheel selection, correct
+base ownership across migration, well-formed lists, serialized critical
+sections and synchronous invocation of the selected callback are contracts.
+The proof does not establish eventual return. The IRQ proof assumes the
+x86 instruction effects, a nonblocking queued lock slow path, and a stable
+outer preemption count with room for the increment below 2⁶³. A nonzero
+outer count applies in timer softirq context and inside the ioctl's RCU
+section. It is not required of the reboot notifier. Notifier drainage,
+arbitrary indirect calls, user address validity and the full kernel remain
+outside this proof.

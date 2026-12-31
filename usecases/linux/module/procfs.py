@@ -1,4 +1,4 @@
-"""SSA operands and control flow for the snapshot procfs entry."""
+"""SSA and control-flow helpers and the snapshot procfs entry projection."""
 import kernel_flow as flow
 
 
@@ -178,8 +178,18 @@ def create(functions, spec):
     return set_flag(b[18][2:], old, addr), initialize(f, alloc, spec["entry"])
 
 
-def route(fn, name, spec, guards, extra):
+def returns(ret, value):
+    require(ret["op"] == "ret" and ret["v"] == val(value), ret)
+
+
+def trace_route(fn, name, actions, guards):
     graph = flow.cfg_of_fn(fn)
+    graph["actions"] = actions
+    yes = [(i, branch(fn, i, cond)[0]) for i, cond in sorted(guards.items())]
+    return flow.lean_cfg(name, graph) + f"\ndef {name} : Entry.Route := ⟨cfg_{name}, {yes}⟩"
+
+
+def route(fn, name, spec, guards, extra):
     events = spec["entry"]["events"]
     actions = []
     for i, body in enumerate(blocks(fn)):
@@ -193,9 +203,7 @@ def route(fn, name, spec, guards, extra):
                 actions.append((i, "ret"))
         if i in extra:
             actions.append((i, extra[i]))
-    graph["actions"] = actions
-    yes = [(i, branch(fn, i, cond)[0]) for i, cond in sorted(guards.items())]
-    return flow.lean_cfg(name, graph) + f"\ndef {name} : Entry.Route := ⟨cfg_{name}, {yes}⟩"
+    return trace_route(fn, name, actions, guards)
 
 
 def directory(body, mode):

@@ -10,6 +10,7 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import kernel_extract as llvm
 import kernel_flow as flow
+import kernel_summary as summary
 
 
 def source_path(path):
@@ -64,7 +65,7 @@ def compile_ir(entry, directory, source):
     return ir
 
 
-def lower(fn):
+def lower(fn, rules):
     # cfg_of_fn skips unresolved edge labels. Reject incomplete projections.
     labels = {label for label, _ in fn["blocks"]}
     if not fn["name"] or not labels or len(labels) != len(fn["blocks"]):
@@ -92,7 +93,15 @@ def lower(fn):
         if any(t.lstrip("%") not in labels for t in targets):
             raise ValueError(f"unresolved branch in {label}")
     cfg = flow.cfg_of_fn(fn)
-    return cfg if any(a != "ret" for _, a in cfg["actions"]) else None
+    contract = None
+    if rules is not None:
+        # Use the same ordered projection as cached replay, replacing all
+        # default actions. A contract alone also creates an obligation.
+        cfg["actions"], contract = summary.project(fn, rules, set())
+    if contract is None and all(a == "ret" for _, a in cfg["actions"]):
+        return None, [], []
+    entry, post = contract or ([], [])
+    return cfg, entry, post
 
 
 def select_commands(database, targets):
@@ -142,7 +151,15 @@ def units(database, targets):
         yield str(source), compile_ir(entry, directory, source)
 
 
-def main(database, targets, output):
+def main(database, targets, output, pack=None):
+    rules = None
+    if pack is not None:
+        if sys.version_info < (3, 11):
+            raise ValueError("flow_pack requires Python 3.11 or later")
+        try:
+            rules = summary.load_pack(Path(pack))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"flow_pack {pack!r}: {exc}") from exc
     count = 0
     with open(output, "w") as stream:
         for source, ir in units(Path(database), targets):
@@ -153,10 +170,10 @@ def main(database, targets, output):
             for fn in llvm.iter_functions(ir):
                 functions += 1
                 try:
-                    cfg = lower(fn)
+                    cfg, entry, post = lower(fn, rules)
                 except ValueError as exc:
                     raise ValueError(f"{source} {fn['name']}: {exc}") from exc
-                record = dict(source=source, function=fn["name"], cfg=cfg,
+                record = dict(source=source, function=fn["name"], cfg=cfg, entry=entry, post=post,
                               sites=list(llvm.asm_sites(fn)))
                 print(json.dumps(record), file=stream)
             if functions != sum(line.startswith("define ") for line in ir.splitlines()):
@@ -166,6 +183,6 @@ def main(database, targets, output):
 
 if __name__ == "__main__":
     try:
-        main(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3])
+        main(sys.argv[1], json.loads(sys.argv[2]), *sys.argv[3:])
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         sys.exit(str(exc))

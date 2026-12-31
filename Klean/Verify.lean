@@ -33,6 +33,7 @@ open Lean
 /-- The tiny target config (`.klean.toml`). -/
 structure Config where
   backend : Option String := none
+  flowPack : Option String := none
   hasProofSettings : Bool := false
   compileCommands : String := "compile_commands.json"
   targets : List String := []
@@ -54,7 +55,7 @@ private def strings (table : Lake.Toml.Table) (key : Name) : Lake.Toml.DecodeM (
 
 private def decodeConfig (table : Lake.Toml.Table) : Lake.Toml.DecodeM Config := do
   let defaults : Config := {}
-  let keys := [`backend, `compile_commands, `targets] ++ proofKeys
+  let keys := [`backend, `compile_commands, `targets, `flow_pack] ++ proofKeys
   for (key, value) in table.items do
     unless keys.contains key do
       Lake.Toml.logDecodeErrorAt value.ref s!"unknown key {key}"
@@ -69,6 +70,7 @@ private def decodeConfig (table : Lake.Toml.Table) : Lake.Toml.DecodeM Config :=
           Lake.Toml.logDecodeErrorAt ref s!"key {key}: unexpected NUL in string"
   return {
     backend := ← Lake.Toml.tryDecode (table.decode? `backend)
+    flowPack := ← Lake.Toml.tryDecode (table.decode? `flow_pack)
     hasProofSettings := proofKeys.any (table.contains ·)
     compileCommands := ← Lake.Toml.tryDecode (table.decodeD `compile_commands defaults.compileCommands)
     requireCommands := table.contains `compile_commands
@@ -218,11 +220,14 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
     let db := root / build.getD "." / cfg.compileCommands
     let kroot ← IO.FS.realPath (← kleanRoot root)
     try
-      return ← Klean.Frontend.Flow.verify kroot root (root / verifyWork) db cfg.targets flowReport
+      return ← Klean.Frontend.Flow.verify kroot root (root / verifyWork) db cfg.targets flowReport cfg.flowPack
     catch e =>
       IO.eprintln s!"verify: {e}"
       return 1
   | "csyntax" =>
+    if cfg.flowPack.isSome then
+      IO.println "verify: flow_pack requires the LLVM backend"
+      return 1
     if flowReport then
       IO.println "verify: --flow-report requires the LLVM backend"
       return 1

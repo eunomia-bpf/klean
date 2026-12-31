@@ -1,0 +1,3 @@
+[
+  {"directory": ".", "file": "queue.c", "arguments": ["clang", "-O1", "-c", "queue.c"]}
+]

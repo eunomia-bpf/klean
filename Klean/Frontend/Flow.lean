@@ -1,8 +1,9 @@
 import EnvSpec.Asm
+import EnvSpec.Flow
 import Klean.Flow
 import Klean.AxiomGate
 
-/-! Fresh LLVM extraction and replay of resource-neutral Flow certificates. -/
+/-! Fresh LLVM extraction and replay of Flow certificates with local contracts. -/
 namespace Klean.Frontend.Flow
 
 open Lean Klean.Flow
@@ -15,25 +16,33 @@ private structure Function where
   source : String
   function : String
   cfg : Option Cfg
+  entry : List String
+  post : List String
   sites : List EnvSpec.Asm.Site
   deriving FromJson
 
-/-- Assign each reachable block its unique incoming state. A join with
-different states cannot have a single-state certificate. Never infer permission
-to release a caller's lock or to return with a resource held. -/
-def inferInv (cfg : Cfg) : Except String Inv := do
+/-- Assign each reachable block its unique incoming state. Only an explicit
+contract can grant resources on entry or allow a handoff on return. -/
+def inferInv (cfg : Cfg) (entry : List String := []) (post : List String := []) : Except String Inv := do
   if cfg.entry >= cfg.n then throw "missing entry"
   let mut inv : Inv := Array.replicate cfg.n none
-  inv := inv.set! cfg.entry (some [])
+  inv := inv.set! cfg.entry (some entry)
   let mut queue := #[cfg.entry]
   -- Each block enters the queue at most once, on the transition from none.
   for i in [:cfg.n] do
     let some b := queue[i]? | break
     let some held := invAt inv b | throw "missing incoming state"
-    let acts := actionsAt cfg b
-    if !excludesList held acts then throw s!"sleep-in-atomic at block {b}"
-    let some next := blockEffect held acts | throw s!"release-unheld at block {b}"
-    if isExit cfg b && !next.isEmpty then throw s!"held on return at block {b}: {next}"
+    let mut next := held
+    for act in actionsAt cfg b do
+      if !excludes next act then throw s!"sleep-in-atomic at block {b}"
+      if !EnvSpec.Flow.permits next act then
+        let why := if act.startsWith "req:" then "missing-required" else "forbidden-held"
+        throw s!"{why} at block {b}: {act}"
+      let some after := balanceStepK next act | throw s!"release-unheld at block {b}: {act}"
+      next := after
+    if isExit cfg b && next != post then
+      if post.isEmpty then throw s!"held on return at block {b}: {next}"
+      throw s!"exit-conflict at block {b}: expected {post}, got {next}"
     for dst in succs cfg b do
       if dst >= cfg.n then throw s!"invalid successor of block {b}"
       match invAt inv dst with
@@ -45,16 +54,16 @@ def inferInv (cfg : Cfg) : Except String Inv := do
   return inv
 
 -- Use only typed certificate data in Lean syntax, never file or symbol names.
-private def theoremText (i : Nat) (cfg : Cfg) (inv : Inv) : String :=
+private def theoremText (i : Nat) (cfg : Cfg) (inv : Inv) (entry post : List String) : String :=
   s!"def graph{i} : Cfg :=\n  Cfg.mk {cfg.n} {cfg.entry}\n" ++
   s!"    {repr cfg.edges}\n    {repr cfg.actions}\n" ++
   s!"def states{i} : Inv := {repr inv}\n" ++
-  s!"theorem cert{i} : checkInv graph{i} states{i} = true := by decide\n"
+  s!"theorem cert{i} : EnvSpec.Flow.check graph{i} states{i} {repr entry} {repr post} = true := by decide\n"
 
 private def replay (root tmp : System.FilePath) (proofs : Array String) : IO Unit := do
   if proofs.isEmpty then return
   let path := tmp / "Certificates.lean"
-  IO.FS.writeFile path <| "import Klean.Flow\nimport Klean.AxiomGate\nopen Lean Klean.Flow\n" ++
+  IO.FS.writeFile path <| "import EnvSpec.Flow\nimport Klean.AxiomGate\nopen Lean Klean.Flow\n" ++
     "set_option maxRecDepth 100000\nset_option maxHeartbeats 4000000\n" ++
     String.join proofs.toList ++
     "#eval show CoreM Unit from do\n  let env ← getEnv\n" ++
@@ -69,7 +78,7 @@ private def replay (root tmp : System.FilePath) (proofs : Array String) : IO Uni
     throw (IO.userError s!"Flow certificate replay failed:\n{result.stdout}\n{result.stderr}")
 
 private def check (root tmp asmPath flowPath : System.FilePath) (units : Nat)
-    (report : Bool) : IO (UInt32 × String) := do
+    (report : Bool) (pack : Option String) : IO (UInt32 × String) := do
   let input ← IO.FS.Handle.mk (tmp / "functions.jsonl") .read
   let sites ← IO.FS.Handle.mk asmPath .write
   let results ← IO.FS.Handle.mk flowPath .write
@@ -91,19 +100,24 @@ private def check (root tmp asmPath flowPath : System.FilePath) (units : Nat)
       if site.kind == .unknown then unknown := unknown + 1
       sites.putStrLn (Json.mkObj (("site", toJson site) :: key)).compress
     let some cfg := fn.cfg | continue
-    let verdict ← match inferInv cfg with
+    let key := match pack with
+      | none => key
+      | some path => [("flow_pack", toJson path), ("entry", toJson fn.entry),
+          ("exit", toJson fn.post), ("actions", toJson cfg.actions)] ++ key
+    let verdict ← match inferInv cfg fn.entry fn.post with
       | .error msg => do
         findings := findings + 1
         if findings <= 10 then IO.println s!"{fn.source} {fn.function}: {msg}"
         pure msg
       | .ok inv => do
-        if !checkInv cfg inv then throw (IO.userError s!"invalid certificate for {fn.function}")
-        proofs := proofs.push (theoremText proofs.size cfg inv)
+        if !EnvSpec.Flow.check cfg inv fn.entry fn.post then
+          throw (IO.userError s!"invalid certificate for {fn.function}")
+        proofs := proofs.push (theoremText proofs.size cfg inv fn.entry fn.post)
         if proofs.size == 64 then
           replay root tmp proofs
           proofs := #[]
         checked := checked + 1
-        pure "balanced"
+        pure (if fn.entry.isEmpty && fn.post.isEmpty then "balanced" else "contract-satisfied")
     results.putStrLn (Json.mkObj (("verdict", toJson verdict) :: key)).compress
   replay root tmp proofs
   sites.flush
@@ -115,6 +129,8 @@ private def check (root tmp asmPath flowPath : System.FilePath) (units : Nat)
   IO.println summary
   IO.println asmInfo
   let mut md := s!"# klean LLVM\n\n{summary}\n\n{asmInfo}\n"
+  if let some path := pack then
+    md := md ++ s!"\nFlow pack: {repr path}. Local contracts assume the declared entry state.\n"
   if checked == 0 then
     IO.eprintln "no verified Flow certificates"
     md := md ++ "\nNo verified Flow certificates. Both modes require at least one.\n"
@@ -131,7 +147,8 @@ def clearReports (work : System.FilePath) : IO Unit := do
   removeReport (work / "asm.jsonl")
   removeReport (work / "flow.jsonl")
 
-def verify (root project work db : System.FilePath) (targets : List String) (report : Bool) : IO UInt32 := do
+def verify (root project work db : System.FilePath) (targets : List String) (report : Bool)
+    (pack : Option String := none) : IO UInt32 := do
   IO.FS.createDirAll work
   let summary := project / "klean-summary.md"
   IO.FS.writeFile summary "# klean LLVM\n\nVerification incomplete.\n"
@@ -140,7 +157,7 @@ def verify (root project work db : System.FilePath) (targets : List String) (rep
     let result ← IO.Process.output {
       cmd := "python3", cwd := some project,
       args := #["-B", toString helper, toString db, (toJson targets).compress,
-                toString (tmp / "functions.jsonl")] }
+                toString (tmp / "functions.jsonl")] ++ pack.toArray }
     if result.exitCode != 0 then
       throw (IO.userError s!"LLVM extraction failed:\n{result.stderr}")
     let some units := result.stdout.trimAscii.toString.toNat?
@@ -155,7 +172,7 @@ def verify (root project work db : System.FilePath) (targets : List String) (rep
     let asmTmp := asmPath.addExtension suffix
     let flowTmp := flowPath.addExtension suffix
     try
-      let (status, md) ← check root tmp asmTmp flowTmp units report
+      let (status, md) ← check root tmp asmTmp flowTmp units report pack
       IO.FS.rename asmTmp asmPath
       IO.FS.rename flowTmp flowPath
       IO.FS.writeFile summary md

@@ -343,16 +343,21 @@ def registration(fn, spec):
             int(number["rhs"]), decode)
 
 
-def put_entry(fn, spec, decode):
-    """xadd returns the old refcnt, distinct from the in_use pin word."""
-    [entry] = fn["pnames"]
-    layout = spec["entry"]
-    (ref, old, last, _), (bad, _), (warn, _), final, (ret,) = blocks(fn)
+def ref_update(ref, old, entry, layout):
     gep(ref, entry, layout["refcnt"])
     require(ref["field"]["path"] == ["refcnt"] and old["op"] == "call_asm" and
             old["sideeffect"] and old["site"]["kind"] == "x86LockXadd" and
             old["site"]["signature"] == "i32" and old["text"] == "lock xaddl $0, $1" and
             len(old["args"]) == 3 and old["args"][::2] == [val(ref), val(ref)], old)
+    return int(old["args"][1])
+
+
+def put_entry(fn, spec, decode):
+    """xadd returns the old refcnt, distinct from the in_use pin word."""
+    [entry] = fn["pnames"]
+    layout = spec["entry"]
+    (ref, old, last, _), (bad, _), (warn, _), final, (ret,) = blocks(fn)
+    delta = ref_update(ref, old, entry, layout)
     test(last, "eq", "i32", val(old), "1")
     test(bad, "slt", "i32", val(old), "1")
     call(warn, "refcount_warn_saturate", [val(ref), "3"])
@@ -363,7 +368,7 @@ def put_entry(fn, spec, decode):
     require(free_number((read, add, release), ino) == decode, add)
     call(free, "pde_free", [entry])
     require(ret["op"] == "ret", ret)
-    return route(fn, "putEntry", spec, {0: last, 1: bad}, {}), int(old["args"][1])
+    return route(fn, "putEntry", spec, {0: last, 1: bad}, {}), delta
 
 
 def free_entry(fn, spec):

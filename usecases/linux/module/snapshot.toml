@@ -77,10 +77,14 @@ _copy_to_user = "copyOut"
 # Review anchors for the procfs buffer dataflow, pin branches, removal and
 # timeout summaries. Hashes exclude debug records and attribute group numbers.
 [kernel."fs/proc/inode.c"]
+proc_alloc_inode = "0a52e4c09a1f6b0e9935b95ea8f45d1c9e16ec3545d8126749f99c5383c41524"
+proc_get_inode = "664e09cfd17e00993a0fceeea7145237b487aac107e4a8681195a392d447b811"
+proc_free_inode = "f4ebbdfdbfcb44f743d2d32a3fd3a60c24fff6388e1c97020d2515676936fa48"
 pde_unpin = "cc5803bf42baeaa17cb147c54c26e2d266a542cef8077cf2044755a6468a1c17"
 proc_entry_rundown = "14f8e8c7445fb098a4783b223eab6110e3a46bc41771e749a42c45ae63cb64f5"
 proc_reg_unlocked_ioctl = "afce64c5b746eadf636a9864d25be1f38c5d19b2290df199d39eb9324fb03263"
 [kernel."fs/proc/generic.c"]
+proc_lookup_de = "e5ace536bf4c346cd3bf200b0e749c3cf32989aab83a830c9d1900317a2bca94"
 __xlate_proc_name = "68d9374a7668cf288600f6f3c4a528819512944420752e38ab43a57b21d91195"
 pde_put = "2f0693ee1f8efe06e398cb17b1c86b665e3fe0506021dc4b1df904bcbf94114b"
 pde_free = "8a418a1eee56abdc86bc4c8dc5e0c52dc30e134e03c7768cd2deeaa17ae23093"
@@ -158,3 +162,21 @@ pde_put = "put"
 refcount_warn_saturate = "warn"
 kfree = "kfree"
 kmem_cache_free = "cache"
+_raw_read_lock = "readLock"
+_raw_read_unlock = "readUnlock"
+pde_subdir_find = "find"
+proc_get_inode = "getInode"
+d_splice_alias_ops = "splice"
+new_inode = "newInode"
+
+# Offsets relative to the VFS inode, its procfs container and the file.
+[inode]
+vfs = 72
+pde = -48
+sb = 24
+ino = 40
+fop = 304
+file_inode = 32
+dentry_name = 40
+dentry_len = 36
+dentry_lock = 144

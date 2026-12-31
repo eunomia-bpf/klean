@@ -16,6 +16,7 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import kernel_extract as llvm
 import kernel_flow as flow
+import inode
 import procfs
 from procfs import branch, call, load, phi, require, test, val
 
@@ -421,7 +422,7 @@ def buffer_flow(fn, ptr):
 def kernel(build, out):
     """Re-emit only the three reviewed translation units, without in-tree deps."""
     database = json.loads((build / "compile_commands.json").read_text())
-    generic = {}
+    functions = {}
     for source, expected in SPEC["kernel"].items():
         [entry] = [e for e in database if e["file"].endswith("/" + source)]
         args = [t for t in shlex.split(entry["command"]) if not t.startswith("-Wp,-MMD")]
@@ -429,7 +430,10 @@ def kernel(build, out):
         rc, err = llvm.emit_ll(shlex.join(args + ["-fno-discard-value-names"]), build, path)
         require(rc == 0, err)
         found = set()
-        for fn in llvm.iter_functions(path.read_text()):
+        text = path.read_text()
+        if source == "fs/proc/inode.c":
+            inode.tables(text)
+        for fn in llvm.iter_functions(text):
             name = fn["name"]
             if name not in expected:
                 continue
@@ -438,9 +442,11 @@ def kernel(build, out):
                              if t.strip() and not t.strip().startswith("#"))
             require(hashlib.sha256(body.encode()).hexdigest() == expected[name],
                     f"review {source}:{name} before reusing its contract")
-            if source == "fs/proc/generic.c":
-                generic[name] = fn
+            if source == "fs/proc/generic.c" or name in (
+                    "proc_alloc_inode", "proc_get_inode", "proc_free_inode"):
+                functions[name] = fn
             elif name == "proc_reg_unlocked_ioctl":
+                inode.dispatch(fn, SPEC)
                 dispatch = procfs.dispatch_mask(fn, SPEC["dispatch"])
                 regions = SPEC["dispatch"]["pin_regions"]
                 ptr = SPEC["dispatch"]["entry_ptr"]
@@ -471,7 +477,8 @@ def kernel(build, out):
         require(found == expected.keys(), source)
     values = ", ".join(map(str, (*pin, *drop, *wait)))
     return "\n".join([flow.lean_cfg("proc", graph), removal,
-                      procfs.project(generic, SPEC, dispatch),
+                      procfs.project(functions, SPEC, dispatch),
+                      inode.project(functions, SPEC),
                       f"def routing : Buffer.Routing := ⟨cfg_proc, {tests}⟩",
                       f"def extracted : Rundown.Protocol := ⟨cfg_removal, {values}⟩"])
 
@@ -523,10 +530,11 @@ def compile_case(build, out, case, linked, symbols):
 
 
 def certificate(graph, cases):
-    lines = ["import Buffer", "import Reclaim", "open Snapshot Klean.Flow", graph,
+    lines = ["import Buffer", "import Inode", "open Snapshot Klean.Flow", graph,
              "theorem register_match : registration = Entry.register := by decide",
              "theorem subtree_match : subtree = Entry.remove := by decide",
              "theorem masks_match : masks = Entry.bits := by decide",
+             "theorem vfs_match : vfs = Inode.reviewed := by decide",
              "theorem refs_match : refs = Reclaim.reviewed := by decide",
              "theorem proc_match : cfg_proc = dispatch := by decide",
              "theorem routing_match : routing = Buffer.reviewed := by decide",
@@ -538,7 +546,8 @@ def certificate(graph, cases):
     names = ["proc_match", "routing_match", "protocol_match", "removal_safe"]
     names.extend(["register_match", "subtree_match", "masks_match", "register_result",
                   "unload_result", "refs_match", "inode_result", "failure_cleanup",
-                  "ref_lifetime", "unload_reclaim"])
+                  "ref_lifetime", "unload_reclaim", "vfs_match", "lookup_miss",
+                  "lookup_hit", "inode_put"])
     lines.append("""theorem register_result {force ds t}
     (path : Entry.run registration (Entry.setup masks force) 0 [] ds = some (59,t)) :
     t = Entry.published ∨ t = Entry.duplicate ∨ t = Entry.failed := by
@@ -588,7 +597,43 @@ theorem failure_cleanup {force ds t events}
 theorem ref_lifetime {w n t} (h : Reclaim.History refs w n t) :
     n < 2147483648 ∧ w = n ∧ t = if n = 0 then Reclaim.reclaimed else [] := by
   rw [refs_match] at h
-  exact Reclaim.lifetime h""")
+  exact Reclaim.lifetime h
+
+theorem lookup_miss {zero ok allocated ds t}
+    (path : Entry.run vfs.find (Inode.lookup false zero ok allocated) 0 [] ds = some (11,t)) :
+    t = Inode.miss := by
+  rw [vfs_match] at path
+  exact Inode.missed path
+
+theorem lookup_hit {w n prior force allocated ds t setup u}
+    (live : Reclaim.History refs w (n+1) prior) (room : n+2 < 2147483648)
+    (path : Entry.run vfs.find (Inode.lookup true (w == 0) (Inode.signOK vfs w) allocated)
+      0 [] ds = some (11,t))
+    (called : "getInode" ∈ t → Entry.run (Inode.regularFile vfs)
+      (Inode.building masks force allocated) 0 [] setup = some (18,u)) :
+    t = Inode.result allocated ∧
+    Reclaim.History refs (Rundown.add32 w vfs.delta) (n+2) prior ∧
+    u = if allocated then Inode.bound else Inode.failed := by
+  rw [vfs_match] at path
+  rw [refs_match] at live
+  rw [vfs_match, masks_match] at called
+  rw [refs_match, vfs_match]
+  obtain ⟨rfl, history⟩ := Inode.found live room path
+  exact ⟨rfl, history, Inode.installed (called (by cases allocated <;> decide))⟩
+
+theorem inode_put {ds t w other prior events}
+    (path : Entry.run vfs.destroy (Inode.destroying true) 0 [] ds = some (4,t))
+    (live : Reclaim.History refs w (other+1) prior)
+    (drop : "put" ∈ t → Reclaim.Release refs w events) :
+    t ++ actionsAt vfs.destroy.graph 4 = ["put","cache","ret"] ∧
+    Rundown.add32 w refs.delta = other ∧
+    events = if other = 0 then Reclaim.reclaimed else [] := by
+  rw [vfs_match] at path ⊢
+  have eq := Inode.destroyed path
+  have put : t = ["put"] := List.append_cancel_right (bs := ["cache","ret"]) eq
+  have empty : prior = [] := by simpa using (ref_lifetime live).2.2
+  have after := ref_lifetime (Reclaim.History.put live (drop (by simp [put])))
+  exact ⟨eq, after.2.1, by simpa [empty] using after.2.2⟩""")
     for case, (digest, data) in cases.items():
         errors, success, exit_trace, timer, hook, reads, cmd, size_in, size_out, writes = data
         exit_ref = "leak" if case == "leak" else "unload"
@@ -648,7 +693,7 @@ theorem no_copy_in (q s) : ¬Buffer.Reach routing goodData q 17 s := by
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  let audit ← Klean.auditProofModules [`Snapshot, `Rundown, `Buffer, `Entry, `Reclaim]
+  let audit ← Klean.auditProofModules [`Snapshot, `Rundown, `Buffer, `Entry, `Reclaim, `Inode]
   IO.println audit.summary
   for n in [%s] do
     unless Klean.constantOk env n do throwError "AxiomGate failed for {n}"
@@ -677,7 +722,7 @@ def main():
     lean_path = subprocess.check_output(["lake", "env", "printenv", "LEAN_PATH"],
                                         cwd=ROOT, text=True).strip()
     env = dict(os.environ, LEAN_PATH=str(out) + os.pathsep + lean_path)
-    for name in ("Snapshot", "Rundown", "Buffer", "Entry", "Reclaim"):
+    for name in ("Snapshot", "Rundown", "Buffer", "Entry", "Reclaim", "Inode"):
         subprocess.run(["lean", "-o", out / f"{name}.olean", f"{name}.lean"],
                        cwd=HERE, env=env, check=True)
     subprocess.run(["lean", proof], cwd=ROOT, env=env, check=True)

@@ -1,0 +1,99 @@
+# Single-instance resources. A zero integer or a non-null pointer indicates
+# success. Dereferenced globals are represented by * and their storage names.
+[init_exit_pair]
+init = "init_module"
+exit = "cleanup_module"
+
+[acquire.kstrdup]
+kind = "label"
+success = "nonnull"
+store = "@label"
+args = ["@.str", "3264"]
+
+[acquire.alloc_chrdev_region]
+kind = "dev"
+success = "zero"
+args = ["@number", "0", "1", "@.str"]
+
+[acquire.mod_timer]
+kind = "timer"
+success = "always"
+requires = "timer_init_key"
+args = ["@reset_timer", "%add"]
+
+[acquire.register_reboot_notifier]
+kind = "hook"
+success = "zero"
+args = ["@reboot_hook"]
+
+[acquire.proc_create]
+kind = "proc"
+success = "nonnull"
+store = "@entry"
+args = ["@.str", "292", "null", "@snapshot_ops"]
+
+[release]
+proc_remove = {kind = "proc", args = ["*@entry"]}
+unregister_reboot_notifier = {kind = "hook", args = ["@reboot_hook"]}
+timer_shutdown_sync = {kind = "timer", args = ["@reset_timer"]}
+unregister_chrdev_region = {kind = "dev", args = ["*@number", "1"]}
+kfree = {kind = "label", args = ["*@label"]}
+
+[setup]
+timer_init_key = ["@reset_timer", "@reset_count", "0", "null", "null"]
+
+[handlers]
+timer = "reset_count"
+hook = "on_reboot"
+ioctl = "snapshot_ioctl"
+
+[calls]
+_raw_spin_lock_irqsave = ["acq:irq", "acq:spinlock"]
+_raw_spin_unlock_irqrestore = ["rel:spinlock", "rel:irq"]
+msleep = ["sleep"]
+"llvm.assume" = []
+"llvm.read_register.i64" = []
+"llvm.write_register.i64" = []
+
+[asm]
+"incq %gs:$0" = ["acq:rcu"]
+"decq %gs:$0" = ["rel:rcu"]
+"call preempt_schedule_thunk" = ["sleep"]
+"" = []
+
+[dispatch]
+pins = [5, 22]
+[dispatch.calls]
+pde_unpin = "rel:pin"
+indirect = "invoke"
+_copy_from_user = "copyIn"
+_copy_to_user = "copyOut"
+
+# Review anchors for the procfs buffer dataflow, pin branches, removal and
+# timeout summaries. Hashes exclude debug records and attribute group numbers.
+[kernel."fs/proc/inode.c"]
+proc_reg_unlocked_ioctl = "afce64c5b746eadf636a9864d25be1f38c5d19b2290df199d39eb9324fb03263"
+[kernel."fs/proc/generic.c"]
+proc_remove = "013c8114794bd235745065938af8edbb49cf98ce0f7bec44acdbb65cf2f40979"
+__remove_proc_subtree = "fb609c4bd237d0aa8a36d8958c4194ed0254e9cbfe92329b6bfaeb6eb834d75c"
+[kernel."kernel/time/sleep_timeout.c"]
+msleep = "602a1e86ab87d830da1799b71d48984a0e5d6eef42694ae1167af497cb464d49"
+
+[kernel_calls]
+msleep = "schedule_timeout"
+proc_remove = "__remove_proc_subtree"
+__remove_proc_subtree = "proc_entry_rundown"
+
+[exports]
+"arch/x86/entry/thunk.S" = ["preempt_schedule_thunk"]
+"arch/x86/kernel/cpu/common.c" = ["__preempt_count"]
+"fs/char_dev.c" = ["alloc_chrdev_region", "unregister_chrdev_region"]
+"fs/proc/generic.c" = ["proc_create", "proc_remove"]
+"fs/read_write.c" = ["noop_llseek"]
+"kernel/locking/spinlock.c" = ["_raw_spin_lock_irqsave", "_raw_spin_unlock_irqrestore"]
+"kernel/reboot.c" = ["register_reboot_notifier", "unregister_reboot_notifier"]
+"kernel/time/jiffies.c" = ["jiffies"]
+"kernel/time/sleep_timeout.c" = ["msleep"]
+"kernel/time/timer.c" = ["timer_init_key", "mod_timer", "timer_shutdown_sync"]
+"mm/slub.c" = ["kfree"]
+"mm/util.c" = ["kstrdup"]

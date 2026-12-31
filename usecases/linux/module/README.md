@@ -1,0 +1,89 @@
+# Proof-carrying procfs module
+
+`snapshot.c` is an external Linux module with a procfs ioctl, a reserved
+character device number, a one-shot timer and a reboot notifier. The same
+C source goes through Kbuild for code and LLVM IR. The proofs and artifact
+digest stay outside the object. No runtime checks or loader changes are
+required.
+
+## Replay
+
+Run from the repository root with Lean 4.35, Python 3.11 or newer, GNU Make
+and the LLVM installation used for the kernel on `PATH`. Set `BUILD` to the
+existing x86-64 Kbuild output directory with its `source` link, compilation
+database and `System.map`. The second argument is a fresh output directory.
+Run the Python command directly so Lake's bundled Clang does not override
+the kernel compiler.
+
+```sh
+lake build
+out="$(mktemp -d)/snapshot"
+python3 usecases/linux/module/replay.py "$BUILD" "$out"
+(cd "$out" && sha256sum -c verified.sha256)
+```
+
+To check the standalone statements without a kernel tree, run
+`lake env lean usecases/linux/module/Snapshot.lean` after the build.
+These files are outside the default Lake library targets.
+
+The tested kernel was Linux 7.4.0+ at
+`f69035c81d74357401522b7e4275fa6d7f482a85` with Clang 19.1.7.
+**This build has CONFIG_MODULES disabled.** Kbuild produced a real
+`-DMODULE` object with `init_module` and `cleanup_module`. The replay checked
+all 18 undefined symbols against export declarations and `System.map`.
+The empty export table cannot establish loadability. No link, insertion or
+removal was tested on this build.
+
+For a compatible build with `CONFIG_MODULES=y` and `CONFIG_MODULE_UNLOAD=y`,
+the script also requires the imports in the vmlinux rows of `Module.symvers`,
+runs Kbuild's `modules` target and records the digest of `snapshot.ko`.
+This branch remains untested. Changes in configuration or compiler may
+require reviewing the IR and updating the contracts in `snapshot.toml`.
+
+## What the certificate checks
+
+- **Ownership.** Replay follows both polarities of each acquisition test
+  and resolves the return phis. Four init failures and the success path
+  followed by unload must balance. Releases match the acquired storage
+  and unwind in reverse order. At each `kfree`, only the allocation can
+  still be live. The timer and notifier are registered before procfs.
+- **Atomic context.** Both ioctl paths, the timer and the notifier are
+  checked with `Klean.Flow`. Replay matches the saved IRQ flags, the lock
+  operand and the x86 preemption count operations for this RCU read
+  section. It expands `settle` at its call site and checks the edge from
+  exported `msleep` to `schedule_timeout` in the kernel. The optional
+  preemption thunk after RCU unlock also counts as a potential sleep.
+- **User copy.** Linux delegates the copy to `proc_reg_unlocked_ioctl`
+  in `fs/proc/inode.c`. For command `0x80087301` the table specifies no
+  input and eight output bytes. Replay traces the two i32 writes back
+  to the initialized label and counter. Lean checks the encoded direction
+  and size, every write against the allocation and every output byte
+  against the writes. A separate 29-block, 51-edge Flow certificate proves
+  pin balance on all finite exit walks and absence of a pin on every walk
+  reaching either user copy, including retries.
+- **Negative builds.** `TEST_LEAK` skips the final free. `TEST_SLEEP` moves
+  the helper under the IRQ-saving spinlock inside RCU. Lean proves each
+  compiled projection matches its intended fault and fails acceptance.
+  Both builds are overwritten by the good case. A compilation or extraction
+  failure fails the run.
+
+## Trust boundary
+
+`Replay.lean` records the projected evidence and names each theorem with the
+SHA-256 of its artifact. AxiomGate checks 18 standalone statements and four
+fresh projection theorems. Only after replay and a final digest comparison
+does the script write `verified.sha256`. Keep the digest with a trusted
+build record. It identifies the checked bytes and does not authenticate
+their origin.
+
+The proofs concern this fixture's extracted traces and the procfs graph.
+Kbuild, the compiler, the extractor, the projection and the link between IR
+and machine code remain trusted. The script compares the two compilation
+commands and checks reviewed kernel function bodies for drift. The procfs
+contract assumes dispatch through the registered descriptor, allocation of
+`max(in, out)` bytes and copying `out` bytes on success. It assumes the pin
+operations work, and that `proc_remove`, `unregister_reboot_notifier` and
+`timer_shutdown_sync` drain their respective callbacks. The removal path
+through `__remove_proc_subtree` to `proc_entry_rundown` is checked for
+presence. The synchronization primitives themselves, arbitrary indirect
+calls, user address validity and the full kernel are outside this proof.

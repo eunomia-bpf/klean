@@ -14,7 +14,10 @@ This document defines hard architectural boundaries for `klean`. All contributio
 2. **No hand-copied CFG block indices or manual helper tables**: Do not copy LLVM/C basic block numbers or manual `Helper` effect lists into Lean files (e.g., `Core.lean`, `Vma.lean`) to patch over functions that the automatic solver cannot yet discharge.
 3. **No hand-unfolded per-function WP proof walls**: Do not write 100+ lines of repetitive manual `wp_seq`/`wp_if`/cast stepping per small C function. Build reusable reflective VCG / WP tactics (`solver/Solver/Tactics/`) backed by kernel-checked automation (`grind`, `omega`, abstract interpretation).
 4. **No checked-in generated C/LLVM AST dumps**: Do not commit generated `*Src.lean`, `*Prog.lean`, `*Names.lean`, or multi-MB `.ll`/`.json` dumps into Git. Extraction is ephemeral and CI-first.
-5. **No target-specific hardcoding in `extractor/` or `solver/`**: Linux, POSIX, eBPF, or library-specific symbols belong strictly in declarative rule packs, never hardcoded inside engine passes.
+5. **No coupling to kernel-specific or target-specific code and data structures in `extractor/` or `solver/`**:
+   - NEVER hardcode target-specific struct definitions or field offsets (e.g. `task_struct`, `mm_struct`, `vm_area_struct`, `bpf_ringbuf`), symbol names (`_raw_spin_lock`, `mmput`, `copy_from_user`), error-pointer ranges (`-4095..-1`), address-space numbers (`addrspace(1)`), stack limits, or build macros (`CONFIG_PREEMPT_RT`, `BTF_ID_FLAGS`) inside `extractor/` or `solver/`.
+   - Recover all struct layouts, field names, and offsets automatically from Clang LLVM IR `%struct.*` definitions and DWARF debug metadata.
+   - Parameterize every target convention (`err_ptr_range`, `untrusted_addrspaces`, `stack_limit_bytes`, resource effects, security-check dominators, and symbol tags) strictly via external declarative `.toml` packs.
 
 ### Required Workflow When a Target Fails Automatic Verification
 When a real C or kernel function fails automatic checking (for example due to `trylock` branch sensitivity, interprocedural helper effects, multi-resource lock/IRQ interactions, arithmetic/bitvector bounds, or concurrent interleaving):

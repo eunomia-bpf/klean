@@ -186,8 +186,8 @@ the projected Flow obligation.
 ### Binding assembly operands to globals
 
 Pass the same TOML file to both tools with `--pack`. The extractor reads
-only `[asm_globals]` and requires that table when given a pack. Flow also
-needs at least one action or function contract. For example, a library
+the optional `[target]` and `[asm_globals]` tables. Flow also accepts
+a target-only pack; it assigns no resource effects. For example, a library
 can designate a counter and check for a release without a prior acquisition.
 
 ```toml
@@ -224,6 +224,60 @@ The mapping from IR to actions is trusted. For example, the sample pack
 does not account for saved interrupt flags, conditional restoration or
 the initial hardware state. An inconclusive projection alone establishes
 no source defect.
+
+
+### Explicit target conventions and resource effects
+
+The extractor and both Flow commands accept the same optional target table:
+
+```toml
+[target]
+err_ptr_range = [-31, -7]
+untrusted_addrspaces = [2, 9]
+stack_limit_bytes = 2048
+```
+
+Bounds are inclusive and ordered integers. Address spaces are distinct unsigned
+24-bit LLVM identifiers; order is insignificant. The stack limit is a positive
+byte count. Booleans, unknown target fields and malformed values are rejected.
+Omitted settings remain unspecified: there are no platform defaults.
+
+Extraction reports and graph rows preserve the effective target conventions.
+Every convention participates in function fingerprints and cache selection;
+changing one rechecks all active local obligations. Unrelated resource rules
+still preserve receipts. These settings are carried for downstream consumers;
+a Flow certificate establishes only resource and guard safety, not pointer,
+address-space or stack safety.
+
+Neither `solver/flow/solve.py` nor `solver/flow/cache.py` infers resource effects
+from symbol names. Without `--pack`, graph export remains available and Flow
+functions are inactive. Supply explicit actions and function entry/exit
+contracts to analyze them. For example, a blocking operation can declare
+`forbid_while = ["busy"]`; any arbitrary resource name works. The underlying
+Flow exclusion primitive checks explicit `ban:<resource>` actions. The former
+implicit `sleep` classification has no special meaning. Both commands use the
+same projection, invariant inference and guarded certificate renderer.
+
+### Streaming LLVM and DWARF layouts
+
+`extractor/llvm/extract.py --layout-jsonl layouts.jsonl` emits one source-qualified
+type record at a time, independently of function export. Records with
+`format = "llvm"` preserve named LLVM type bodies. Records with
+`format = "dwarf"` preserve local type references, tags, names, available size
+and alignment in bits, and structure members with bit offsets, storage sizes,
+flags and declared type references. References are local to their `source`.
+Use that pair for identity, including duplicate names and anonymous types.
+
+A structure's `complete` flag requires a size and a fully decoded member list;
+forward declarations and unsupported lists remain incomplete. Bit-field flags
+remain explicit. Missing sizes or alignments remain absent, rather than being
+inferred from a target convention. LLVM bodies without debug metadata have no
+reported physical offsets. These descriptions and the existing GEP annotations
+do not establish pointer provenance or change the executable Lean semantics.
+
+The target tests compile POSIX resource calls and ordinary C structures on
+x86-64, AArch64 and i386, compare DWARF layouts with Clang `sizeof` and
+`__builtin_offsetof` constants, and replay generated Flow certificates.
 
 ## Sequential hints and typed implicit widths
 

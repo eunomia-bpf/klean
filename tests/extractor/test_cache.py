@@ -32,12 +32,34 @@ class CacheTest(unittest.TestCase):
         self.graph = self.work / "graph.jsonl"
         self.a = self.work / "a.ll"
         self.b = self.work / "b.ll"
+        self.default_pack = self.work / "default.toml"
+        self.default_pack.write_text('''
+[calls.borrow]
+acquire = "item"
+[calls.give_back]
+release = "item"
+[calls.begin_section]
+acquire = "busy"
+[calls.end_section]
+release = "busy"
+[calls.wait]
+forbid_while = ["busy"]
+[calls.pause]
+forbid_while = ["busy"]
+[functions.helper]
+exit = ["item"]
+[functions.take]
+exit = ["item"]
+[functions.drop]
+entry = ["item"]
+''')
 
     def run_cache(self, *args, rc=0):
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             argv = ["--work-dir", self.work, "--cache", self.work / "cache.db",
-                    "--graph-jsonl", self.graph, *args]
+                    "--graph-jsonl", self.graph,
+                    *([] if "--pack" in args else ["--pack", self.default_pack]), *args]
             status = cache.main(list(map(str, argv)))
         self.assertEqual(status, rc)
         self.rows = {(r["unit"], r["name"]): r for r in
@@ -94,10 +116,10 @@ define void @f(ptr %cb) {
     def test_other_call_forms(self):
         self.a.write_text('''
 declare i32 @personality(...)
-declare void @schedule()
+declare void @wait()
 declare void @maybe()
 define void @caller() personality ptr @personality {
-  call void @schedule()
+  call void @wait()
   invoke void @maybe() to label %ok unwind label %err
 ok:
   callbr void asm sideeffect "", "!i"() to label %done [label %skip]
@@ -113,11 +135,11 @@ done:
         stats = self.run_cache("--graph-only")
         self.assertEqual(stats["unsupported"], 1)
         edges = self.rows["a.ll", "caller"]["calls"]
-        self.assertEqual([e["callee"] for e in edges], ["schedule", "maybe"])
+        self.assertEqual([e["callee"] for e in edges], ["wait", "maybe"])
 
     def test_incremental_contracts(self):
-        self.a.write_text(function("caller", "helper", "schedule") + function("other", "msleep"))
-        self.b.write_text(function("helper", "mutex_lock"))
+        self.a.write_text(function("caller", "helper", "wait") + function("other", "pause"))
+        self.b.write_text(function("helper", "borrow"))
         seen = []
 
         def record(chunk, memory):
@@ -134,11 +156,13 @@ done:
         with patch.object(cache, "verify", record), patch.object(cache, "checker_id", return_value="v1"):
             check("caller", "helper", "other")
             self.assertEqual(check(args=("--shard-size", "1"))["unit_hits"], 2)
-            self.b.write_text(function("helper", "msleep", "mutex_lock"))
+            self.b.write_text(function("helper", "pause", "borrow"))
             self.assertEqual(check("helper")["unit_hits"], 1)
-            self.b.write_text(function("helper", "mutex_unlock"))
+            self.b.write_text(function("helper", "give_back"))
+            self.default_pack.write_text(self.default_pack.read_text().replace(
+                '[functions.helper]\nexit = ["item"]', '[functions.helper]\nentry = ["item"]'))
             check("helper", "caller")
-            self.assertEqual(self.rows["b.ll", "helper"]["contract"], {"entry": ["mutex"], "exit": []})
+            self.assertEqual(self.rows["b.ll", "helper"]["contract"], {"entry": ["item"], "exit": []})
             self.b.unlink()
             check("caller")
             specs = self.work / "specs.json"
@@ -166,37 +190,37 @@ attributes #0 = { noinline }
             fingerprint(base.split("}")[0])
 
     def test_one_definition_changed_in_recursive_unit(self):
-        a = function("a", "b", "msleep")
-        b = function("b", "a", "msleep")
+        a = function("a", "b", "pause")
+        b = function("b", "a", "pause")
         self.a.write_text(a + b)
         with patch.object(cache, "verify") as verify:
             self.assertEqual(self.run_cache()["checked"], 2)
-            self.a.write_text(a.replace("msleep", "schedule") + b)
+            self.a.write_text(a.replace("pause", "wait") + b)
             stats = self.run_cache()
             self.assertEqual((stats["hits"], stats["checked"]), (1, 1))
             self.assertEqual(verify.call_args.args[0][0][2], "a")
 
     def test_inconclusive(self):
-        self.a.write_text(function("bad", "spin_lock", "schedule", "spin_unlock") + '''
+        self.a.write_text(function("bad", "begin_section", "wait", "end_section") + '''
 define void @loop() {
 entry:
-  call void @mutex_lock()
+  call void @borrow()
   br label %entry
 }
 define void @missing() {
-  call void @schedule()
+  call void @wait()
   br label %gone
 }
 ''')
         with patch.object(cache, "verify", side_effect=AssertionError):
             stats = self.run_cache()
         self.assertEqual(stats["candidate"], 0)
-        self.assertEqual(stats["sleep-in-atomic"], 1)
+        self.assertEqual(stats["forbidden-held"], 1)
         self.assertEqual(stats["state-conflict"], 1)
         self.assertEqual(stats["unsupported"], 1)
 
     def test_failed_shard_retried(self):
-        self.a.write_text(function("good", "schedule") + function("retry", "msleep"))
+        self.a.write_text(function("good", "wait") + function("retry", "pause"))
 
         def reject(chunk, memory):
             if chunk[0][2] == "retry":
@@ -236,7 +260,7 @@ entry = ["buffer"]
             + function("twice", "borrow", "borrow", "give_back")
             + function("start", "borrow") + function("stop", "give_back")
             + function("missing", "give_back") + function("leak", "borrow")
-            + function("untouched", "schedule"))
+            + function("untouched", "wait"))
         stats = self.run_cache("--pack", pack)
         self.assertEqual(stats["checked"], 3)
         self.assertEqual(stats["missing-required"], 2)
@@ -388,7 +412,7 @@ open Lean
                        cwd=ROOT, env=dict(os.environ, LEAN_PATH=str(cache.LIB)))
 
     def test_lean_replay(self):
-        self.a.write_text(function("take", "mutex_lock") + function("drop", "mutex_unlock"))
+        self.a.write_text(function("take", "borrow") + function("drop", "give_back"))
         stats = self.run_cache("--shard-size", "1")
         self.assertEqual((stats["checked"], stats["shards"]), (2, 2))
         graph = self.graph.read_bytes()

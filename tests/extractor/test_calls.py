@@ -119,24 +119,26 @@ open Extracted Klean.Llvm
   ret void
 }
 define void @caller(ptr %cb) {
-  call void @schedule()
+  call void @checkpoint()
   call void %cb(), !callees !0
   call void %cb(), !callees !0
   call void %cb()
   ret void
 }
 define void @unrelated() {
-  call void @schedule()
+  call void @checkpoint()
   ret void
 }
 !0 = distinct !{null, ptr @local, ptr @shared, ptr @external}
 ''')
             provider.write_text("define void @local() {\n  ret void\n}\n")
             specs.write_text("{}")
+            pack = work / "rules.toml"
+            pack.write_text('[calls.checkpoint]\nforbid_while = ["busy"]\n')
 
             def check(*expected):
                 argv = ["--work-dir", work, "--cache", work / "cache.db", "--specs", specs,
-                        "--graph-jsonl", graph]
+                        "--graph-jsonl", graph, "--pack", pack]
                 out = io.StringIO()
                 with patch.object(cache, "verify") as verify, contextlib.redirect_stdout(out):
                     self.assertEqual(cache.main(list(map(str, argv))), 0)
@@ -165,7 +167,7 @@ define void @unrelated() {
             definition = "define void @shared() {\n  ret void\n}\n"
             provider.write_text(definition)
             self.assertEqual(check("caller")[2]["targets"], ["b.ll"])
-            provider.write_text(definition.replace("  ret", "  call void @schedule()\n  ret"))
+            provider.write_text(definition.replace("  ret", "  call void @checkpoint()\n  ret"))
             check("caller", "shared")
             (work / "c.ll").write_text(definition)
             self.assertEqual(check("caller")[2]["kind"], "ambiguous")

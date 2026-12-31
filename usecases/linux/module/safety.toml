@@ -1,0 +1,42 @@
+# Abstract resource contracts for the unlinked ci/safety.c fixture.
+# These are assumptions about the external primitives, not their proofs.
+[calls._raw_spin_lock]
+acquire = "raw"
+[calls._raw_spin_unlock]
+release = "raw"
+[calls.rcu_read_lock]
+acquire = "rcu_read"
+[calls.rcu_read_unlock]
+release = "rcu_read"
+[calls.refcount_inc]
+acquire = "reference"
+[calls.refcount_dec]
+release = "reference"
+[calls.schedule]
+forbid_while = ["raw", "rcu_read"]
+
+# Removing the entry closes dispatch; synchronous shutdown drains callbacks.
+# Freeing requires both transitions and consumes the remaining allocation.
+[calls.proc_remove]
+release = "published"
+acquire = "detached"
+[calls.timer_shutdown_sync]
+requires = ["detached"]
+release = "timer"
+acquire = "drained"
+[calls.kfree]
+requires = ["detached", "drained"]
+release = "allocation"
+
+[functions.callback]
+entry = []
+exit = []
+[functions.teardown]
+entry = ["published", "timer", "allocation"]
+exit = ["drained", "detached"]
+[functions.previous_locked]
+entry = []
+exit = []
+[functions.replacement_locked]
+entry = []
+exit = []

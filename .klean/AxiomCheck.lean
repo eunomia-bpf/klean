@@ -34,6 +34,7 @@ open Lean
     ``Solver.EndToEnd.checkMonotonic_sound,
     ``Solver.EndToEnd.monotonic_trans,
     ``Klean.Isa.IsaDischarge.x86Hint,
+    ``Klean.Llvm.equiv_of_eq,
     ``Klean.Flow.checkInv_sound,
     ``Klean.Flow.checkInv_step,
     ``Klean.Flow.checkInv_exit,

@@ -11,8 +11,8 @@ block carrying an ordered list of resource actions (`acq:<kind>`, `rel:<kind>`,
 * `inv[entry]?` is `some []` (entry starts with no resources held);
 * for every block `b` with `inv[b] = some h`, executing the block's actions
   (in order) never releases an unheld kind and never executes an action
-  excluded while holding that state (`sleep` while a spinlock or RCU read
-  section is held), yielding `some h'`;
+  excluded while holding that state (`ban:<kind>` checks an arbitrary
+  resource declared by the input pack), yielding `some h'`;
 * if the block ends in `ret`, then `h' = []` (no leaked resource on any exit);
 * for every edge `(b, b')` from a block with `inv[b] = some h`, the
   successor invariant is `inv[b'] = some h'` (exact agreement across all
@@ -67,10 +67,11 @@ def balanceListK (held : List String) (acts : List String) : Option (List String
       | none => none
       | some h => balanceListK h rest
 
-/-- `Excludes`: `sleep` is forbidden while a spinlock or RCU read section is
-held. -/
+/-- Explicit exclusion guard over an arbitrary resource name. -/
 def excludes (held : List String) (a : String) : Bool :=
-  (a != "sleep") || (!(held.contains "spinlock") && !(held.contains "rcu"))
+  match a.toList with
+  | 'b' :: 'a' :: 'n' :: ':' :: kind => !(held.contains (String.ofList kind))
+  | _ => true
 
 /-- All actions are excluded-safe in order from `held`; the state evolves by
 `balanceStepK`. -/
@@ -102,7 +103,7 @@ def isExit (cfg : Cfg) (b : Nat) : Bool :=
   (actionsAt cfg b).contains "ret"
 
 /-- Obligation 1: the actions of `b` never release an unheld kind and never
-sleep while atomic. -/
+violate an explicit exclusion guard. -/
 def boolOk (cfg : Cfg) (inv : Inv) (b : Nat) : Bool :=
   match invAt inv b with
   | none => true

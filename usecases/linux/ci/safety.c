@@ -1,0 +1,106 @@
+/* Unlinked contract fixtures; external primitive bodies are assumptions. */
+struct raw_spinlock;
+struct spinlock;
+struct timer_list;
+struct proc_dir_entry;
+struct refcount_struct;
+extern struct raw_spinlock lock;
+extern struct refcount_struct reference;
+extern struct spinlock plain;
+extern void _raw_spin_lock(struct raw_spinlock *);
+extern void _raw_spin_unlock(struct raw_spinlock *);
+extern void rt_spin_lock(struct spinlock *);
+extern void rt_spin_unlock(struct spinlock *);
+extern void rcu_read_lock(void);
+extern void rcu_read_unlock(void);
+extern void refcount_inc(struct refcount_struct *);
+extern void refcount_dec(struct refcount_struct *);
+extern void schedule(void);
+extern void proc_remove(struct proc_dir_entry *);
+extern int timer_shutdown_sync(struct timer_list *);
+extern void kfree(const void *);
+extern struct proc_dir_entry *entry;
+extern struct timer_list *timer;
+extern void *label;
+
+void callback(void)
+{
+    _raw_spin_lock(&lock);
+    rcu_read_lock();
+    refcount_inc(&reference);
+#ifdef BROKEN_SLEEP
+    schedule();
+#endif
+#ifndef BROKEN_REF
+    refcount_dec(&reference);
+#endif
+    rcu_read_unlock();
+#ifndef BROKEN_LEAK
+    _raw_spin_unlock(&lock);
+#endif
+}
+
+void teardown(void)
+{
+    proc_remove(entry);
+#ifndef BROKEN_DRAIN
+    timer_shutdown_sync(timer);
+#endif
+    kfree(label);
+}
+
+unsigned previous_locked(unsigned x)
+{
+    _raw_spin_lock(&lock);
+    x += 1;
+    _raw_spin_unlock(&lock);
+    return x;
+}
+
+unsigned replacement_locked(unsigned x)
+{
+    _raw_spin_lock(&lock);
+#ifdef BROKEN_RESULT
+    x += 2;
+#else
+    x += 1;
+#endif
+#ifndef BROKEN_PATCH_LEAK
+    _raw_spin_unlock(&lock);
+#endif
+    return x;
+}
+
+#ifdef CONFIG_PREEMPT_RT
+#define plain_object plain
+#define plain_lock rt_spin_lock
+#define plain_unlock rt_spin_unlock
+#define RT_BIT 4
+#else
+#define plain_object lock
+#define plain_lock _raw_spin_lock
+#define plain_unlock _raw_spin_unlock
+#define RT_BIT 0
+#endif
+#ifdef CONFIG_SMP
+#define SMP_BIT 2
+#else
+#define SMP_BIT 0
+#endif
+#ifdef CONFIG_BPF
+#define BPF_BIT 1
+#else
+#define BPF_BIT 0
+#endif
+
+void spin_sleep(void)
+{
+    plain_lock(&plain_object);
+    schedule();
+    plain_unlock(&plain_object);
+}
+
+unsigned configuration(void)
+{
+    return RT_BIT + SMP_BIT + BPF_BIT;
+}

@@ -120,4 +120,4 @@ def render(index, proof):
     return (flow.lean_cfg(f"f{index}", cfg) + "\n"
             f"def inv_{index} : Inv := #[{states}]\n"
             f"theorem cert_{index} : checkInvE cfg_f{index} inv_{index} "
-            f"{json.dumps(entry)} {json.dumps(post)} = true := by decide\n")
+            f"{json.dumps(entry)} {json.dumps(post)} = true := by decide +kernel\n")

@@ -14,6 +14,8 @@ by source path. Regenerate stale IR before running either mode.
 even for leaves. Calls list candidate definitions and counts. Unresolved calls
 (including aliases), indirect calls and ambiguous symbols remain explicit.
 --specs accepts a JSON object mapping external symbols to contract revisions.
+Lean processes share a 6656 MiB allocation budget. Use --jobs 1 to give a
+large obligation the whole budget on retry.
 
 The database is a trusted local build cache. A hit reports a previous Lean
 check of the same local CFG obligation. It is not proof of link resolution,
@@ -150,21 +152,21 @@ def shards(items, size):
 
 
 LIB = ROOT / ".lake/build/lib/lean"
+HEADER = "import Klean.Flow\nopen Klean.Flow\nset_option maxRecDepth 100000\n"
 
 
 def checker_id():
     version = subprocess.check_output(["lean", "--version"], cwd=ROOT, text=True)
-    return digest([version, fingerprint([__file__, summary.__file__, ROOT / "Klean/Flow.lean",
-                                         LIB / "Klean/Flow.olean"])])
+    checker = fingerprint([summary.__file__, ROOT / "Klean/Flow.lean", LIB / "Klean/Flow.olean"])
+    return digest([version, HEADER, checker])
 
 
-def verify(chunk):
-    header = "import Klean.Flow\nopen Klean.Flow\nset_option maxRecDepth 100000\n"
-    code = header + "".join(summary.render(i, item[3]) for i, item in enumerate(chunk))
+def verify(chunk, memory):
+    code = HEADER + "".join(summary.render(i, item[3]) for i, item in enumerate(chunk))
     # Each subprocess loads the Lean environment. Bound both its heap and
     # concurrency, feed stdin directly and leave no generated modules behind.
-    subprocess.run(["lean", "-j1", "-M2800", "--stdin"], input=code, text=True,
-                   env=dict(os.environ, LEAN_PATH=str(LIB)), cwd=ROOT, check=True)
+    subprocess.run(["lean", "-j1", f"-M{memory}", "--stdin"], input=code, text=True,
+                   stdout=sys.stderr, env=dict(os.environ, LEAN_PATH=str(LIB)), cwd=ROOT, check=True)
 
 
 def check_shards(db, chunks, jobs, stats):
@@ -187,7 +189,7 @@ def check_shards(db, chunks, jobs, stats):
     pending = {}
     with ThreadPoolExecutor(jobs) as pool:
         for chunk in chunks:
-            pending[pool.submit(verify, chunk)] = chunk
+            pending[pool.submit(verify, chunk, 6656 // jobs)] = chunk
             stats["shards"] += 1
             if len(pending) == jobs:
                 collect(pending)

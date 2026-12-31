@@ -117,7 +117,8 @@ done:
         self.b.write_text(function("helper", "mutex_lock"))
         seen = []
 
-        def record(chunk):
+        def record(chunk, memory):
+            self.assertEqual(memory, 3328)
             seen.extend(item[2] for item in chunk)
 
         def check(*names, args=()):
@@ -194,7 +195,7 @@ define void @missing() {
     def test_failed_shard_retried(self):
         self.a.write_text(function("good", "schedule") + function("retry", "msleep"))
 
-        def reject(chunk):
+        def reject(chunk, memory):
             if chunk[0][2] == "retry":
                 raise subprocess.CalledProcessError(1, "lean")
 
@@ -202,8 +203,9 @@ define void @missing() {
             stats = self.run_cache("--shard-size", "1", rc=1)
         self.assertEqual((stats["failed_shards"], stats["checked"]), (1, 1))
         with patch.object(cache, "verify") as verify:
-            stats = self.run_cache()
+            stats = self.run_cache("--jobs", "1")
             self.assertEqual(verify.call_args.args[0][0][2], "retry")
+            self.assertEqual(verify.call_args.args[1], 6656)
             self.assertEqual(stats["hits"], 1)
 
     def test_lean_replay(self):

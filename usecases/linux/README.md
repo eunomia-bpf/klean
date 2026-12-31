@@ -6,21 +6,38 @@ source, build, initramfs and generated IR stay outside this repository.
 
 ## Quick regression test
 
-From the repository root, with Python 3.11+, GNU coreutils and Clang, run
+From the repository root on x86-64 Linux with Python 3.11+, GNU coreutils,
+Clang and readelf, run
 
 ```sh
 python3 -B usecases/linux/ci/smoke.py
 ```
 
-This compiles a small atomic increment twice with different preprocessor
-flags. Flow must accept the balanced paths and flag both an extra unlock
-and a call to `schedule()` inside an RCU read section. The test also dry-runs
-the three-profile build sequence, checks for a mismatched profile and a
-stale C header, and verifies that changing the selected header changes the
-extracted functions and Flow findings.
-After `lake build`, add `--lean` to check the two generated certificates.
-Neither test needs Linux or QEMU. A GitHub Actions job can run the fast test
-after checkout with `- uses: ./usecases/linux/ci`.
+The [composite action](ci/action.yml) runs the same smoke test. Its small
+C inputs include both passing and deliberately broken cases.
+
+| Fixture | What the smoke test checks |
+| --- | --- |
+| Module | ELF init and exit sections, registration and cleanup of the same device |
+| Livepatch | Matching LLVM signatures and canonical bodies, then a changed constant |
+| BPF kfunc | The release call receives the SSA result of the acquire call |
+| Cross-configuration | The lock traces below, including rejection of a mismatched RT header |
+
+The module fixture is an unlinked relocatable object. These tests exercise
+extraction without loading a module, applying a patch or running a BPF program.
+They also dry-run the sequential build recipe, reject stale configuration
+headers, and test double release and sleep inside an RCU read section.
+
+After `lake build`, add `--lean` for the lock proofs and two generated Flow
+certificates. To use the composite action in a GitHub Actions job after
+checkout and build, add the following step. Omit `with` for the fast test
+without Lean. Neither mode fetches Linux or needs QEMU.
+
+```yaml
+- uses: ./usecases/linux/ci
+  with:
+    lean: "true"
+```
 
 ## Verify an existing build
 
@@ -88,23 +105,31 @@ overlay, and runs `olddefconfig` before building `bzImage`.
 | `minimal-boot` (default) | SMP, serial console, gzip initramfs, BPF syscall and seccomp |
 | `bpf-seccomp-net` | Networking, TCP/IP, packet sockets, netfilter and seccomp filters |
 | `fs-mm-debug` | Block devices, ext4, debugfs, VM and list checks |
+| `smp` | SMP with an eight-CPU limit |
+| `up` | SMP disabled, debug spinlocks to preserve out-of-line lock calls |
+| `preempt-rt` | Expert options and real-time preemption |
+| `no-bpf` | BPF syscall and BPF disabled |
 
-### Compare the same eight files without rebuilding
+### Compare the shared files without rebuilding
 
 With an existing minimal build, its `scripts/kconfig/conf` executable and
-the LLVM build tools on `PATH`, run
+the LLVM build tools on `PATH`, run the following after `lake build`.
 
 ```sh
 python3 -B usecases/linux/scripts/compare.py \
-  --linux-src "$LINUX" --build-dir "$BUILD" --jobs 2 > /tmp/linux-sample.jsonl
+  --linux-src "$LINUX" --build-dir "$BUILD" --jobs 2 --lean > /tmp/linux-sample.jsonl
 ```
 
-For each profile the script resolves Kconfig in temporary storage and puts
-its generated `autoconf.h` first on Clang's include path. It replays the
-same eight commands from the minimal database across BPF, seccomp, process
-creation, filesystems and memory management. All other generated headers
-and compiler flags stay fixed. This measures conditional compilation within
-the sample. It omits newly selected files and does not build or boot images.
+For each profile the script resolves Kconfig in temporary storage and
+derives `generated/bounds.h` from Clang's assembly output for
+`kernel/bounds.c`. This matters because both the CPU limit and the spinlock
+layout can change. The scratch include directory takes precedence for
+`autoconf.h` and `bounds.h`. Other generated headers and compiler flags
+stay fixed. The comparison covers six shared files in seccomp, process
+creation, filesystems and memory management. It also includes BPF core and
+syscall code when enabled. The `no-bpf` delta counts functions in the two
+omitted files as removed. Newly selected files are outside the sample.
+The replay builds no kernel images.
 
 Each `fixed-sample` JSON line lists the sources, Clang version, original
 `build_config_sha256` and resolved `config_sha256`. The baseline for
@@ -113,6 +138,38 @@ profile. The former compares assigned Kconfig values. The latter matches
 functions by file and name and counts additions, removals and changes to
 the extractor's canonical IR hashes. A changed hash alone says nothing
 about behavioral equivalence.
+
+### Lock invariance across profiles
+
+[The probes](cross_config/locks.c) compile against the pinned kernel headers
+with each resolved configuration. The fast test substitutes external declarations.
+[The rules](cross_config/locks.toml) identify the raw and ordinary locks by
+parameter, even when both use `_raw_spin_lock`. On RT, acquiring the ordinary
+lock calls `rt_spin_lock` and may block. The extractor inserts a sleep event
+**before** that acquisition. It recognizes x86 `cli` and `sti` as the boundaries
+of the IRQ-disabled interval. Unexpected calls, extra blocks or missing probes
+fail the replay.
+
+| Probe | Non-RT | RT |
+| --- | --- | --- |
+| Acquire an ordinary lock, then a raw lock | Pass | Pass |
+| Acquire a raw lock, then an ordinary lock | Pass | Reject |
+| Disable IRQs, then acquire an ordinary lock | Pass | Reject |
+| Call `schedule()` under a raw lock | Reject | Reject |
+
+Each report includes `bounds` and `locks` with the observed traces and
+`sleep_in_atomic` findings. With `--lean`, the script checks the traces and
+atomic kinds from all profiles against [the proofs](cross_config/Invariance.lean)
+after writing the JSON lines. Check the command's exit status. Without
+`--lean`, the reports contain extraction results only.
+
+The proofs check each atomic kind separately using `Klean.Flow`. Successful
+certificates imply exclusion safety and empty exit state. For a forbidden
+order, a failing replay rules out **every** certificate. The scope is the
+four straight-line traces, one resource per kind. The C compiler, IR extraction
+and mapping from calls to actions are trusted. The separate `flow` counts for
+the sampled kernel files use the general scanner, which does not recognize
+`rt_spin_lock`. A lower RT count can reflect that difference in coverage.
 
 ### Build and boot each profile
 
@@ -123,7 +180,8 @@ command above. On a shared host, set `BUILD_LOCK` to the common lock file.
 ```sh
 flock "${BUILD_LOCK:-$HOME/build.lock}" usecases/linux/scripts/fetch-and-verify.sh \
   --fetch "$HOME/linux-check" --initrd "$INITRD" \
-  --profile minimal-boot --profile bpf-seccomp-net --profile fs-mm-debug \
+  --profile minimal-boot --profile smp --profile up --profile preempt-rt \
+  --profile bpf-seccomp-net --profile fs-mm-debug --profile no-bpf \
   > /tmp/linux-profiles.jsonl
 ```
 

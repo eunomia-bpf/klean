@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "scripts"))
+import compare
 import verify
 
 
@@ -68,6 +69,34 @@ def check_profiles(directory):
         verify.check_config(directory, None)
 
 
+def check_sample(directory):
+    # Both runs use the same input and command, changing only the generated header.
+    fixture = HERE / "locking.c"
+    cmd = ["clang", "-O1", "-Iinclude", "-include", "generated/autoconf.h",
+           "-c", "-o", "fixture.o", str(fixture)]
+    entry = dict(directory=str(directory), file=str(fixture), command=shlex.join(cmd))
+    checks = unittest.TestCase()
+    with patch.object(compare, "SOURCES", (fixture.name,)):
+        with checks.assertRaisesRegex(ValueError, "missing compilation"):
+            compare.sample([], HERE, directory, directory)
+        with checks.assertRaisesRegex(ValueError, "expected one"):
+            compare.sample([entry, entry], HERE, directory, directory)
+        versions = []
+        for index, header in enumerate(("", "#define CONFIG_LOCK_TESTS 1\n")):
+            work = directory / f"sample-{index}"
+            generated = work / "include/generated"
+            generated.mkdir(parents=True)
+            (generated / "autoconf.h").write_text(header)
+            entries = compare.sample([entry], HERE, directory, work)
+            hashes = {}
+            result = verify.analyze(HERE, directory, work, 1, entries=entries, hashes=hashes)
+            assert result["flow"]["suspects"] == 2 * index
+            assert result["jobs"] == 1 and set(result["seconds"]) == {"extract", "flow"}
+            versions.append(hashes)
+        assert compare.delta(*versions) == dict(added=2, removed=0, changed=0)
+        assert compare.delta({"x": 0, "y": 1}, {"x": 2}) == dict(added=0, removed=1, changed=1)
+
+
 def check(directory, lean):
     fixture = HERE / "locking.c"
     db = []
@@ -109,5 +138,6 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="linux smoke ") as temp:
         check_sequence(Path(temp))
         check_profiles(Path(temp))
+        check_sample(Path(temp))
         check(Path(temp), args.lean)
     print("Linux smoke passed")

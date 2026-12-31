@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+from time import monotonic
 import tomllib
 
 PACKAGE = Path(__file__).resolve().parents[1]
@@ -92,6 +93,13 @@ def check_source(src):
         raise ValueError(f"expected a clean Linux checkout at {PIN['commit']}")
 
 
+def check_build(src, build):
+    if (build / "source").resolve() != src:
+        raise ValueError("expected an out-of-tree build of the selected source")
+    if (build / "include/config/kernel.release").read_text().strip() != PIN["version"]:
+        raise ValueError(f"expected kernel release {PIN['version']}")
+
+
 def build_profiles(directory, profiles, jobs):
     """Yield each fresh build for verification before replacing it in place."""
     if directory.is_relative_to(ROOT) or directory.exists():
@@ -156,9 +164,10 @@ def replay_command(entry, build):
     return shlex.join(["env", "-C", str(build), *flags])
 
 
-def analyze(src, build, work, jobs, shards=None):
+def analyze(src, build, work, jobs, shards=None, *, entries=None, hashes=None):
     db = CONFIG["compile_commands"]
-    entries = json.loads((build / db).read_text())
+    if entries is None:
+        entries = json.loads((build / db).read_text())
     commands = []
     for i, entry in enumerate(entries):
         path = (build / entry["file"]).resolve()
@@ -175,8 +184,10 @@ def analyze(src, build, work, jobs, shards=None):
     ir = work / "ir"
     extract = work / "extract.json"
     flow = work / "flow.json"
+    start = monotonic()
     run(sys.executable, ROOT / "tools/kernel_extract.py", "--build-dir", work,
         "--jobs", str(jobs), "--work-dir", ir, "--json", extract)
+    extracted = monotonic()
     report = json.loads(extract.read_text())
     if report["tus_parsed"] != len(commands) or not report["functions_extracted"]:
         raise ValueError("incomplete or empty IR extraction")
@@ -184,12 +195,19 @@ def analyze(src, build, work, jobs, shards=None):
         "tus_parsed", "functions_total", "functions_extracted", "ops_total", "ops_unknown",
         "inline_asm_calls", "atomic_ops",
     )}
+    if hashes is not None:
+        hashes.update(report["function_hashes"])
     del report
     extra = ["--emit-lean", shards] if shards else []
+    flow_start = monotonic()
     run(sys.executable, ROOT / "tools/kernel_flow.py", "--work-dir", ir,
         "--json", flow, *extra)
+    finished = monotonic()
     result = json.loads(flow.read_text())
     return {
+        "jobs": jobs,
+        "seconds": {"extract": round(extracted - start, 3),
+                    "flow": round(finished - flow_start, 3)},
         "database_entries": len(entries),
         "non_c_skipped": len(entries) - len(commands),
         "extraction": summary,
@@ -229,10 +247,7 @@ def main():
         builds = [(src, build, args.profile[0] if args.profile else None)]
 
     for src, build, profile in builds:
-        if (build / "source").resolve() != src:
-            parser.error("expected an out-of-tree build of the selected source")
-        if (build / "include/config/kernel.release").read_text().strip() != PIN["version"]:
-            parser.error(f"expected kernel release {PIN['version']}")
+        check_build(src, build)
         config = check_config(build, profile)
         marker = boot(build, args.initrd)
         with tempfile.TemporaryDirectory(prefix="klean-linux-") as temp:

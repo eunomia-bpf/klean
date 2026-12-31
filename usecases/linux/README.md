@@ -15,8 +15,9 @@ python3 -B usecases/linux/ci/smoke.py
 This compiles a small atomic increment twice with different preprocessor
 flags. Flow must accept the balanced paths and flag both an extra unlock
 and a call to `schedule()` inside an RCU read section. The test also dry-runs
-the three-profile build sequence and checks configuration fixtures for a
-mismatched profile and a stale C header.
+the three-profile build sequence, checks for a mismatched profile and a
+stale C header, and verifies that changing the selected header changes the
+extracted functions and Flow findings.
 After `lake build`, add `--lean` to check the two generated certificates.
 Neither test needs Linux or QEMU. A GitHub Actions job can run the fast test
 after checkout with `- uses: ./usecases/linux/ci`.
@@ -88,12 +89,39 @@ overlay, and runs `olddefconfig` before building `bzImage`.
 | `bpf-seccomp-net` | Networking, TCP/IP, packet sockets, netfilter and seccomp filters |
 | `fs-mm-debug` | Block devices, ext4, debugfs, VM and list checks |
 
-For a fresh checkout, repeat `--profile` in a single `--fetch` invocation
-to compare profiles in order. Use this in place of the single-profile
-command above.
+### Compare the same eight files without rebuilding
+
+With an existing minimal build, its `scripts/kconfig/conf` executable and
+the LLVM build tools on `PATH`, run
 
 ```sh
-usecases/linux/scripts/fetch-and-verify.sh \
+python3 -B usecases/linux/scripts/compare.py \
+  --linux-src "$LINUX" --build-dir "$BUILD" --jobs 2 > /tmp/linux-sample.jsonl
+```
+
+For each profile the script resolves Kconfig in temporary storage and puts
+its generated `autoconf.h` first on Clang's include path. It replays the
+same eight commands from the minimal database across BPF, seccomp, process
+creation, filesystems and memory management. All other generated headers
+and compiler flags stay fixed. This measures conditional compilation within
+the sample. It omits newly selected files and does not build or boot images.
+
+Each `fixed-sample` JSON line lists the sources, Clang version, original
+`build_config_sha256` and resolved `config_sha256`. The baseline for
+`options_vs_minimal` and `functions_vs_minimal` is the first resolved
+profile. The former compares assigned Kconfig values. The latter matches
+functions by file and name and counts additions, removals and changes to
+the extractor's canonical IR hashes. A changed hash alone says nothing
+about behavioral equivalence.
+
+### Build and boot each profile
+
+For a fresh checkout, repeat `--profile` in a single `--fetch` invocation
+to compare profiles in order. Use this in place of the single-profile
+command above. On a shared host, set `BUILD_LOCK` to the common lock file.
+
+```sh
+flock "${BUILD_LOCK:-$HOME/build.lock}" usecases/linux/scripts/fetch-and-verify.sh \
   --fetch "$HOME/linux-check" --initrd "$INITRD" \
   --profile minimal-boot --profile bpf-seccomp-net --profile fs-mm-debug \
   > /tmp/linux-profiles.jsonl
@@ -131,7 +159,10 @@ replays the database in a fresh temporary directory, strips dependency output
 flags, and passes the same IR to [kernel_extract.py](../../tools/kernel_extract.py)
 and [kernel_flow.py](../../tools/kernel_flow.py). Set `TMPDIR` to select scratch
 storage and `--jobs` to limit parallel emission (1–4). Temporary files are
-removed after the run.
+removed after the run. Both commands report `jobs` and wall time in
+`seconds.extract` (including LLVM emission) and `seconds.flow`. These
+times exclude Kconfig, kernel builds and boot. Keep the tool versions,
+job count and host load comparable when interpreting timings.
 
 The reference database has 818 entries. The extractor skips 45 assembly files
 and parses 773 C translation units with 16,979 functions. Missing units,

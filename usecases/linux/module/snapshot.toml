@@ -1,0 +1,147 @@
+# Single-instance resources. A zero integer or a non-null pointer indicates
+# success. Dereferenced globals are represented by * and their storage names.
+[init_exit_pair]
+init = "init_module"
+exit = "cleanup_module"
+
+[acquire.kstrdup]
+kind = "label"
+success = "nonnull"
+store = "@label"
+args = ["@.str", "3264"]
+
+[acquire.alloc_chrdev_region]
+kind = "dev"
+success = "zero"
+args = ["@number", "0", "1", "@.str"]
+
+[acquire.mod_timer]
+kind = "timer"
+success = "always"
+requires = "timer_init_key"
+args = ["@reset_timer", "%add"]
+
+[acquire.register_reboot_notifier]
+kind = "hook"
+success = "zero"
+args = ["@reboot_hook"]
+
+[acquire.proc_create]
+kind = "proc"
+success = "nonnull"
+store = "@entry"
+args = ["@.str", "292", "null", "@snapshot_ops"]
+
+[release]
+proc_remove = {kind = "proc", args = ["*@entry"]}
+unregister_reboot_notifier = {kind = "hook", args = ["@reboot_hook"]}
+timer_shutdown_sync = {kind = "timer", args = ["@reset_timer"]}
+unregister_chrdev_region = {kind = "dev", args = ["*@number", "1"]}
+kfree = {kind = "label", args = ["*@label"]}
+
+[setup]
+timer_init_key = ["@reset_timer", "@reset_count", "0", "null", "null"]
+
+[handlers]
+timer = "reset_count"
+hook = "on_reboot"
+ioctl = "snapshot_ioctl"
+
+[calls]
+_raw_spin_lock_irqsave = ["acq:irq", "acq:spinlock"]
+_raw_spin_unlock_irqrestore = ["rel:spinlock", "rel:irq"]
+msleep = ["sleep"]
+"llvm.assume" = []
+"llvm.read_register.i64" = []
+"llvm.write_register.i64" = []
+
+[asm]
+"incq %gs:$0" = ["acq:rcu"]
+"decq %gs:$0" = ["rel:rcu"]
+"call preempt_schedule_thunk" = ["sleep"]
+"" = []
+
+[dispatch]
+# Each region is the permanent test, initial read, cmpxchg, retry,
+# successful join and failure exit, in that order.
+pin_regions = [[1, 2, 3, 4, 5, 28], [18, 19, 20, 21, 22, 26]]
+entry_ptr = "%1"
+flags_offset = 154
+permanent_mask = 1
+[dispatch.calls]
+pde_unpin = "rel:pin"
+indirect = "invoke"
+_copy_from_user = "copyIn"
+_copy_to_user = "copyOut"
+
+# Review anchors for the procfs buffer dataflow, pin branches, removal and
+# timeout summaries. Hashes exclude debug records and attribute group numbers.
+[kernel."fs/proc/inode.c"]
+pde_unpin = "cc5803bf42baeaa17cb147c54c26e2d266a542cef8077cf2044755a6468a1c17"
+proc_entry_rundown = "14f8e8c7445fb098a4783b223eab6110e3a46bc41771e749a42c45ae63cb64f5"
+proc_reg_unlocked_ioctl = "afce64c5b746eadf636a9864d25be1f38c5d19b2290df199d39eb9324fb03263"
+[kernel."fs/proc/generic.c"]
+proc_create = "a227fcd348921a383831564c9c8e994bd62a6f84e757076a84eb1b853b3569b1"
+proc_create_data = "176d0a029f6c68e77ec0b4f904a98bbd8f5d605bbb70a54c6c9fb031c46d0567"
+proc_create_reg = "63295dc02ea7638023a290fc17a58015eb46b97e2cab99a61234ad8fff721f9b"
+__proc_create = "9ff4397096c41cf97fc704613286e8cc58baa311028b2795255bf6ade8c502e2"
+proc_register = "d8117a61d89058f299cb805b6bb07c80ce70540c449d19843e059946b14bdecc"
+proc_remove = "013c8114794bd235745065938af8edbb49cf98ce0f7bec44acdbb65cf2f40979"
+__remove_proc_subtree = "fb609c4bd237d0aa8a36d8958c4194ed0254e9cbfe92329b6bfaeb6eb834d75c"
+[kernel."kernel/time/sleep_timeout.c"]
+msleep = "602a1e86ab87d830da1799b71d48984a0e5d6eef42694ae1167af497cb464d49"
+
+[kernel_calls]
+msleep = "schedule_timeout"
+
+[exports]
+"arch/x86/entry/thunk.S" = ["preempt_schedule_thunk"]
+"arch/x86/kernel/cpu/common.c" = ["__preempt_count"]
+"fs/char_dev.c" = ["alloc_chrdev_region", "unregister_chrdev_region"]
+"fs/proc/generic.c" = ["proc_create", "proc_remove"]
+"fs/read_write.c" = ["noop_llseek"]
+"kernel/locking/spinlock.c" = ["_raw_spin_lock_irqsave", "_raw_spin_unlock_irqrestore"]
+"kernel/reboot.c" = ["register_reboot_notifier", "unregister_reboot_notifier"]
+"kernel/time/jiffies.c" = ["jiffies"]
+"kernel/time/sleep_timeout.c" = ["msleep"]
+"kernel/time/timer.c" = ["timer_init_key", "mod_timer", "timer_shutdown_sync"]
+"mm/slub.c" = ["kfree"]
+"mm/util.c" = ["kstrdup"]
+
+# Byte offsets in proc_dir_entry, proc_ops and proc_ioctl_arg on x86-64.
+[buffer]
+ops = 16
+method = 112
+table = 120
+count = 128
+input = 4
+output = 8
+allocator = "__kvmalloc_node_noprof"
+args = ["1", "3520", "-1"]
+release = "kvfree"
+
+# Regular procfs leaf, x86-64 proc_dir_entry and proc_ops layout.
+[entry]
+ino = 76
+parent = 104
+subdir = 112
+node = 120
+mode = 152
+lock = "@proc_subdir_lock"
+slots = ["i32 0", "ptr null", "ptr @noop_llseek", "ptr null", "ptr null", "ptr null",
+         "ptr null", "ptr null", "ptr null", "i32 0", "ptr null", "i32 0", "ptr null",
+         "i32 0", "ptr @snapshot_ioctl", "ptr @commands", "i32 1"]
+members = ["proc_flags", "proc_open", "proc_lseek", "proc_release", "proc_poll",
+           "proc_mmap", "proc_get_unmapped_area", "proc_seq_ops", "proc_show",
+           "proc_state_size", "proc_write_buf", "proc_write_size", "proc_read_buf",
+           "proc_read_size", "proc_ioctl_buf", "proc_ioctl_args", "proc_nr_ioctl_args"]
+
+[entry.events]
+_raw_write_lock = "lock"
+_raw_write_unlock = "unlock"
+rb_insert_color = "insert"
+ida_free = "freeInum"
+pde_free = "free"
+rb_erase = "erase"
+proc_entry_rundown = "rundown"
+pde_put = "put"

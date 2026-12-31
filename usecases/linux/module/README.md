@@ -1,0 +1,162 @@
+# Proof-carrying procfs module
+
+`snapshot.c` is an external Linux module with a procfs ioctl, a reserved
+character device number, a one-shot timer and a reboot notifier. The same
+C source goes through Kbuild for code and LLVM IR. The proofs and artifact
+digest stay outside the object. No runtime checks or loader changes are
+required.
+
+## Replay
+
+Run from the repository root with Lean 4.35, Python 3.11 or newer, GNU Make
+and the LLVM installation used for the kernel on `PATH`. Set `BUILD` to the
+existing x86-64 Kbuild output directory with its `source` link, compilation
+database and `System.map`. The module IR needs debug types for the procfs
+layout check (`CONFIG_DEBUG_INFO=y` here). Use a fresh output directory.
+Run the Python command directly so Lake's bundled Clang does not override
+the kernel compiler.
+
+```sh
+lake build
+out="$(mktemp -d)/snapshot"
+python3 usecases/linux/module/replay.py "$BUILD" "$out"
+(cd "$out" && sha256sum -c verified.sha256)
+```
+
+To check the standalone statements without a kernel tree, compile
+`Snapshot` and `Rundown` for the imports in `Buffer` and `Entry`.
+These files are outside the default Lake library targets.
+
+```sh
+out="$(mktemp -d)"
+export LEAN_PATH="$out:$(lake env printenv LEAN_PATH)"
+cd usecases/linux/module
+lean -o "$out/Snapshot.olean" Snapshot.lean
+lean Buffer.lean
+lean -o "$out/Rundown.olean" Rundown.lean
+lean Entry.lean
+```
+
+The tested kernel was Linux 7.4.0+ at
+`f69035c81d74357401522b7e4275fa6d7f482a85` with Clang 19.1.7.
+**This build has CONFIG_MODULES disabled.** Kbuild produced a real
+`-DMODULE` object with `init_module` and `cleanup_module`. The replay checked
+all 18 undefined symbols against export declarations and `System.map`.
+The empty export table cannot establish loadability. No link, insertion or
+removal was tested on this build.
+
+For a compatible build with `CONFIG_MODULES=y` and `CONFIG_MODULE_UNLOAD=y`,
+the script also requires the imports in the vmlinux rows of `Module.symvers`,
+runs Kbuild's `modules` target and records the digest of `snapshot.ko`.
+This branch remains untested. Changes in configuration or compiler may
+require reviewing the IR and updating the contracts in `snapshot.toml`.
+
+## What the certificate checks
+
+- **Ownership.** Replay follows both polarities of each acquisition test
+  and resolves the return phis. Four init failures and the success path
+  followed by unload must balance. Releases match the acquired storage
+  and unwind in reverse order. At each `kfree`, only the allocation can
+  still be live. The timer and notifier are registered before procfs.
+- **Atomic context.** Both ioctl paths, the timer and the notifier are
+  checked with `Klean.Flow`. Replay matches the saved IRQ flags, the lock
+  operand and the x86 preemption count operations for this RCU read
+  section. It expands `settle` at its call site and checks the edge from
+  exported `msleep` to `schedule_timeout` in the kernel. The optional
+  preemption thunk after RCU unlock also counts as a potential sleep.
+- **User copy.** Linux delegates the copy to `proc_reg_unlocked_ioctl`
+  in `fs/proc/inode.c`. For command `0x80087301` the table specifies no
+  input and eight output bytes. Replay traces the two i32 writes back
+  to the initialized label and counter. Lean checks the encoded direction
+  and size, every write against the allocation and every output byte
+  against the writes. A separate 29-block, 51-edge Flow certificate proves
+  pin balance on all finite exit walks and absence of a pin on every walk
+  reaching either user copy, including retries.
+- **Buffer lifetime and return value.** Replay checks the module's
+  `proc_ops` and `proc_ioctl_arg` offsets against its LLVM debug types.
+  In the dispatcher it follows the descriptor loads through the size
+  phis, unsigned maximum and zero extension to the allocator. It checks
+  the buffer phi, indirect call target, argument selection, signed guards,
+  user pointer, copy length, cleanup pointer and both return phis.
+  `Buffer.lean` uses the ten extracted branch polarities and the singleton
+  table to rule out a second descriptor and an inbound copy. The command's
+  14-bit size fits the signed guard. Every outbound copy follows a command
+  match, successful allocation and nonnegative callback result. Every
+  returning path frees a successful allocation exactly once, including
+  failure of the second pin. A nonzero copy residue returns `-EFAULT`.
+  Concrete walks cover both copy outcomes and show how reversing the
+  residue test would hide a short copy.
+- **Procfs registration.** Replay follows `proc_create` through the
+  regular-file check, allocation, initialization of the empty child tree
+  and store of `snapshot_ops`. It checks all 17 operation slots, the flag
+  phis on the selected path, and the node and link operands of insertion.
+  `Entry.lean` checks the 60-block `proc_register` graph for both values
+  of the inherited force-lookup bit. The tree search can take arbitrarily
+  many steps. Failure to allocate an inode number frees the entry.
+  A duplicate unlocks, releases the number and frees the entry. Only
+  insertion followed by unlock returns the entry. Its flags enable the
+  dispatcher and leave the permanent bit clear.
+- **Leaf teardown.** Replay follows the saved pointer into `proc_remove`,
+  the write lock and the 19-block `__remove_proc_subtree` graph. It checks
+  the empty-node test, parent tree, first loop phi and child test. For a
+  still-linked leaf, every returning walk erases the node, drops the lock,
+  calls `proc_entry_rundown` on that very entry and then calls `pde_put`.
+  The combined theorem applies the counter result only when the trace
+  actually calls rundown. Swapping the empty-node successors allows a
+  return with just an unlock and one outstanding pin.
+- **Procfs removal.** For a removable entry, replay follows both inlined
+  pin loops, including each failed compare-exchange's old value, through
+  the signed retry guard. It checks the matching `pde_unpin` decrement
+  and wake condition. In `proc_entry_rundown` it extracts the 13 blocks,
+  21 edges, bias addition and three wait tests. The equality edges are
+  recorded separately because sorting the graph loses branch polarity.
+  Lean proves that once removal adds the bias, even a caller that read
+  the old count earlier cannot acquire a new pin. Only the last unpin
+  during removal selects the wake path. Every return has zero outstanding
+  pins. A concrete proof follows a contended wait to completion. Reversing
+  just the first wait test gives a return with one outstanding pin.
+  Each update uses 32-bit addition. The invariant proves that the signed
+  result stays in range. In the inspected x86-64 `vmlinux`, the three
+  wait branches use `jo` or `jno` after comparing zero against the loaded
+  word. Lean proves that signed overflow in this subtraction is equivalent
+  to a drained counter. The instruction mapping was checked manually.
+- **Negative builds.** `TEST_LEAK` skips the final free. `TEST_SLEEP` moves
+  the helper under the IRQ-saving spinlock inside RCU. Lean proves each
+  compiled projection matches its intended fault and fails acceptance.
+  Both builds are overwritten by the good case. A compilation or extraction
+  failure fails the run.
+
+## Trust boundary
+
+`Replay.lean` records the projected evidence and names each module build
+theorem with the SHA-256 of its artifact. AxiomGate checks 45 standalone
+statements and 15 fresh projection theorems. Only after replay and a final
+digest comparison does the script write `verified.sha256`. Keep the digest
+with a trusted build record. The digest identifies the checked bytes. It
+does not authenticate their origin.
+
+The proofs concern this fixture's extracted traces and the procfs graph.
+Kbuild, the compiler, the extractor, the projection and the link between IR
+and machine code remain trusted. The script compares the two compilation
+commands and checks reviewed kernel function bodies for drift. The dispatcher
+proof assumes the same registered operations and descriptor for the two
+successful pins, with stable contents during each pin. A successful
+allocation supplies a valid, non-error pointer
+to the requested extent until freed. The copy primitive respects the
+supplied length and reports uncopied bytes. A short copy may already have
+transferred a prefix. The proof covers the entire requested range.
+
+The counter proof covers finite interleavings on one initially unused,
+nonpermanent entry with one removal, fewer than 2³¹ simultaneous pins and
+one release per held pin. It assumes linearizable x86 atomic operations
+and coherent counter loads. The ghost count represents outstanding pins,
+including other users of the same protocol. The proof does not establish
+eventual progress or the scheduler's wakeup behavior.
+
+The entry proof assumes zeroed fresh storage, valid inode allocation,
+the kernel tree and locking contracts, and stable mode, flags and operations
+after publication. No other caller removes the leaf or inserts children.
+The proof tracks the entry passed between calls. It does not verify tree
+balancing, name ordering, file-to-inode lookup or the internals of
+`pde_put`. Notifier and timer draining remain contracts. Arbitrary indirect
+calls, user address validity and the full kernel are outside this proof.

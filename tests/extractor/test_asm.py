@@ -53,19 +53,40 @@ class AsmTest(unittest.TestCase):
                 self.assertEqual(kind(template), "unknown")
 
     def test_preempt_uses_the_referenced_memory_operand(self):
+        def classify(line, symbol="depth", target=X86):
+            rules = K.asm_global_rules({symbol: "preempt"})
+            ir = f'target triple = "{target}"\ndefine void @f() {{\n  {line}\n  ret void\n}}\n'
+            fn, = K.iter_functions(ir, asm_rules=rules)
+            site, = K.asm_sites(fn)
+            return site["kind"]
+
         for mnemonic, expected in [("incq", "preemptInc"), ("decl", "preemptDec"),
                                    ("addl $1,", "preemptAdd"), ("subq $1,", "preemptSub")]:
             line = (f'call void asm "{mnemonic} %gs:$0", "=*m,*m"'
-                    '(ptr elementtype(i64) @__preempt_count, ptr elementtype(i64) @__preempt_count)')
-            self.assertEqual(K.parse_one_insn(line, X86)["site"]["kind"], expected)
-            unrelated = line.replace("@__preempt_count", "@other_count", 1)
-            self.assertEqual(K.parse_one_insn(unrelated, X86)["site"]["kind"], "unknown")
+                    '(ptr elementtype(i64) @depth, ptr elementtype(i64) @depth)')
+            self.assertEqual(classify(line), expected)
+            unrelated = line.replace("@depth", "@other_count", 1)
+            self.assertEqual(classify(unrelated), "unknown")
         for op in ("xadd", "cmpxchg", "and", "or"):
             line = (f'%v = call i64 asm "{op}q $2, %gs:$1", "=r,=*m,r,*m"'
-                    '(ptr @__preempt_count, i64 1, ptr @__preempt_count)')
-            self.assertEqual(K.parse_one_insn(line, X86)["site"]["kind"], "preempt" + op.capitalize())
-        read = '%r = call i64 asm "movq %gs:$1, $0", "=r,*m"(ptr @__preempt_count)'
-        self.assertEqual(K.parse_one_insn(read, X86)["site"]["kind"], "preemptRead")
+                    '(ptr @depth, i64 1, ptr @depth)')
+            self.assertEqual(classify(line), "preempt" + op.capitalize())
+        read = '%r = call i64 asm "movq %gs:$1, $0", "=r,*m"(ptr @depth)'
+        self.assertEqual(classify(read), "preemptRead")
+
+        self.assertEqual(K.parse_one_insn(read, X86)["site"]["kind"], "unknown")
+        self.assertEqual(classify(read, target=ARM), "unknown")
+        self.assertEqual(classify(read.replace("asm ", "asm inteldialect ")), "unknown")
+        self.assertEqual(classify(read.replace("@depth", "%depth")), "unknown")
+        self.assertEqual(classify(read.replace("@depth", "@depth2")), "unknown")
+        self.assertEqual(classify(read.replace("@depth", '@"a,b"'), '"a,b"'), "preemptRead")
+        self.assertEqual(classify(read.replace("*m", "r")), "unknown")
+        self.assertEqual(classify(read.replace("$1", "$0")), "unknown")
+
+    def test_invalid_bindings(self):
+        for table in (None, {}, [], {"@n": "preempt"}, {"n": "x86Cli"}, {"n": ["preempt"]}):
+            with self.subTest(table=table), self.assertRaises(ValueError):
+                K.asm_global_rules(table)
 
     def test_quoted_metadata_and_nested_operands(self):
         text = r'callbr \22 #42, !dbg !7\22'
@@ -119,6 +140,7 @@ extra:
             Path(K.ll_path(work, entry)).write_text(ir)
             report, sites, lean = work / "report.json", work / "sites.jsonl", work / "Sample.lean"
             subprocess.run([sys.executable, K.__file__, "--ir-only", "--build-dir", work, "--work-dir", work,
+                            "--pack", Path(__file__).with_name("preempt.toml"),
                             "--json", report, "--asm-jsonl", sites, "--emit-lean", lean], check=True)
             data = json.loads(report.read_text())
             self.assertEqual(data["inline_asm_calls"], 3)

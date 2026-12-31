@@ -1,6 +1,6 @@
 # Technical Design (`DESIGN.md`)
 
-**Status:** Frozen v1.0 (2026-12-31)
+**Status:** Frozen v1.1 (2026-12-31)
 **Supersedes:** Legacy `docs/architecture.md`, `docs/m1.md`, `docs/roadmap.md`
 **Companion Documents:** [STORY.md](STORY.md) · [DECISIONS.md](DECISIONS.md) · [TRUSTBASE.md](TRUSTBASE.md)
 
@@ -82,7 +82,7 @@ compcertlean / compcertlean-verifier / bpflean / x86lean / lnsym
 - `klean-solve conformance [out.json]`
   Emits verified conformance vectors cross-checked against compiled C binaries.
 - *(Frozen v1.1 planned subcommands in `solver/Solver/CLI.lean`)*:
-  - `klean-solve abstract --work-dir <ir> [--json <out>]` — generic LLVM abstract interpreter (`Interval` + `KnownBits` + pointer bounds/init).
+  - `klean-solve abstract --work-dir <ir> [--json <out>]` — generic LLVM abstract interpreter (`Interval` + `KnownBits` + pointer bounds/init) and loop-bound / termination rank checker.
   - `klean-solve equiv <old.ll> <new.ll> [--fn <name>] [--pack <pack.toml>]` — generic relational refinement & UB non-regression checker.
   - `klean-solve protocol <protocol.toml>` — generic parameterized arbitrary-N protocol invariant checker.
 
@@ -148,13 +148,14 @@ exit = ["<r1>"]                        # resources expected held on normal retur
   2. **Branch-guarded edge transitions**: Lift `icmp`/`br` polarity on `cond_acquire` calls (`trylock`, `IS_ERR`, `!= NULL`) onto typed CFG edge actions so success/failure branches carry distinct incoming states inside the same kernel-checked `checkInv` proof.
   3. **Bottom-up interprocedural summary inference**: Compute callee `(pre_held, post_delta, may_sleep, cond_effects)` in reverse topological SCC order from extracted IR and discharge each function compositionally against callee summaries (no manual helper tables).
 
-### Engine 2: Kernel-Sound LLVM Abstract Interpreter (`solver/Solver/Llvm/`)
+### Engine 2: Kernel-Sound LLVM Abstract Interpreter & Bounded Termination (`solver/Solver/Llvm/`)
 - **Current verified core**: Total structurally recursive `layout`/`fieldOffset` (`Memory.lean`, byte-level initialization tracking), total fuel-indexed UB-trapping `runFn`/`evalBinop` (`Semantics.lean`), ranked call-graph constant summaries (`Summary.lean`), and native-Clang differential test harness (`tests/llvm/`).
-- **Frozen upgrade path (`solver/Solver/Llvm/Abstract.lean`)**:
+- **Frozen upgrade path (`solver/Solver/Llvm/Abstract.lean` & `Termination.lean`)**:
   1. Define a reusable lattice `AbsVal = Interval (lo hi : Int) × KnownBits (mask val : Nat) × PtrBounds` and `AbsMem` (per-block allocation size + initialized byte range).
   2. Implement a total abstract evaluator `absEvalFn` with widening on loop headers.
   3. Prove **once** in Lean: `theorem abstract_interp_sound : absSafe fn = true → ∀ args rt fuel, noArithmeticOrMemUB fn args rt fuel`.
-  4. Expose via `klean-solve abstract` so arbitrary C/LLVM functions (ringbuf/dynptr arithmetic, bounds checks, parsers) are certified UB-free with zero per-function hand proofs.
+  4. **Bounded Termination / Loop-Rank Checker (`Termination.lean`)**: Verify that loops on `.ko` callback/IRQ paths (and bounded C helpers) carry a strictly decreasing non-negative induction rank / explicit upper bound, proving guaranteed termination (`∃ fuel, terminates fn args fuel`) without hanging a CPU—matching eBPF's termination guarantee for unmodified C.
+  5. Expose via `klean-solve abstract` so arbitrary C/LLVM functions (`.ko` callbacks, ringbuf/dynptr arithmetic, bounds checks, parsers) are certified UB-free and bounded with zero per-function hand proofs.
 
 ### Engine 3: Relational Patch Equivalence, Hardware ISA Discharge & Automated WP (`solver/Solver/Llvm/Equiv.lean`, `solver/Solver/Isa/`, `solver/Solver/Tactics/`)
 - **Relational Equivalence (`Equiv.lean`)**:
@@ -196,6 +197,6 @@ Every push and pull request is gated by `.github/workflows/ci.yml`:
 | --- | --- | --- |
 | **M-Base (Done)** | Architecture & CI-first foundation | `extractor/` (`klean-extract`) & `solver/` (`klean-solve`) split; `STORY.md`/`DESIGN.md`/`DECISIONS.md` frozen; `check_generic_only.py` in CI; Linux 7.4 `818` TUs / `16,979` fns extracted `100.0%` (`0` unknown ops); `92/92` extractor/solver tests green. |
 | **M-Flow** | Multi-resource + path-sensitive + interprocedural `Solver.Flow` | Native multi-resource state + `cond_acquire` (`trylock`/`IS_ERR`/`!= NULL`) + bottom-up callee summaries in `solver/`; Linux 6-subsystem zero-handwriting coverage increases from **198 / 301 (65.8%) -> ≥ 270 / 301 (≥ 90%)**; whole-kernel `kfunc` (`BTF_ID_FLAGS`) verified purely via `.toml` packs; `PREEMPT_RT` cross-`.config` checks pass purely declaratively. |
-| **M-Abstract** | Generic LLVM UB Abstract Interpreter | `solver/Solver/Llvm/Abstract.lean` (`Interval + KnownBits + PtrBounds/Init`) with single kernel-checked `abstract_interp_sound`; `klean-solve abstract` automatically discharges real C/kernel arithmetic & bounds functions differentially validated against Clang. |
+| **M-Abstract** | Generic LLVM UB Abstract Interpreter & Bounded Termination | `solver/Solver/Llvm/Abstract.lean` (`Interval + KnownBits + PtrBounds/Init`) + `Termination.lean` (loop-rank bound checker) with single kernel-checked soundness theorems; `klean-solve abstract` automatically discharges real `.ko` / C arithmetic, bounds, stack-init, and callback termination differentially validated against Clang. |
 | **M-Equiv-ISA-WP** | Relational Livepatch + ISA + Automated WP | `klean-solve equiv old.ll new.ll` proves positive & rejects buggy livepatch/C-refactor pairs; reusable `grind`/`omega` WP tactic in `solver/Solver/Tactics/` collapses per-function C WP proofs (validated downstream on `iovisor/ubpf` Draft PR `#855`); `x86lean`/`LNSym` discharge covers non-privileged Linux & JIT asm sites. |
 | **M-Protocol** | Parameterized Lifecycle Protocol Solver | Declarative `ProtocolSpec` + kernel-checked `checkProtocol_sound` in `solver/Solver/Lifecycle/` discharging `.ko` teardown, Livepatch `KLP_TRANSITION`, BPF RCU/wq, and a non-kernel POSIX queue purely from `.toml` specs. |

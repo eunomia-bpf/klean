@@ -64,11 +64,10 @@ def Safe (g : Cfg) (entry : List String) : Prop :=
     (∃ h, foldEffects g bs entry = some h) ∧ foldExcludes g bs entry = true ∧
     (isExit g bs.getLast! = true → foldEffects g bs entry = some entry)
 
-theorem sound (s : Shape) (rt outer : Bool) (inv : Inv)
-    (h : checkInvH (lower rt outer (graph s)) inv (initial outer) = true) :
-    Safe (lower rt outer (graph s)) (initial outer) := by
+theorem sound (g : Cfg) (entry : List String) (inv : Inv)
+    (bound : g.entry < g.n) (h : checkInvH g inv entry = true) :
+    Safe g entry := by
   intro bs walk
-  have bound : (graph s).entry < (graph s).n := by cases s <;> decide
   obtain ⟨ok, excl, exit⟩ :=
     checkInvH_sound _ _ _ h _ bs _ walk bound (checkInvH_entry _ _ _ h)
   refine ⟨ok, excl, fun hx => ?_⟩
@@ -76,7 +75,7 @@ theorem sound (s : Shape) (rt outer : Bool) (inv : Inv)
   exact hf
 
 theorem safe (s : Shape) (rt : Bool) : Safe (lower rt false (graph s)) [] := by
-  apply sound s rt false (invariant rt false s)
+  apply sound _ _ (invariant rt false s) (by cases s <;> cases rt <;> decide)
   cases s <;> cases rt <;> decide
 
 /- The early return in free_id bypasses the lock even on RT. The other
@@ -102,7 +101,7 @@ def AtomicResult (g : Cfg) (conflict : Option (List Nat)) : Prop :=
 theorem atomicResult (s : Shape) (rt : Bool) :
     AtomicResult (lower rt true (graph s)) (if rt then some (lockPath s) else none) := by
   cases rt
-  · apply sound s false true (invariant false true s)
+  · apply sound _ _ (invariant false true s) (by cases s <;> decide)
     cases s <;> decide
   · let g := lower true true (graph s)
     have walk : WalkFrom g g.entry (lockPath s) := by
@@ -114,12 +113,67 @@ theorem atomicResult (s : Shape) (rt : Bool) :
       cases s <;> decide
     refine ⟨walk, bad, ?_⟩
     rintro ⟨inv, h⟩
-    exact Bool.false_ne_true (bad.symm.trans (sound s true true inv h _ walk).2.1)
+    exact Bool.false_ne_true (bad.symm.trans (sound g _ inv (by cases s <;> decide) h _ walk).2.1)
+
+/- bpf_map_get_fd_by_id splits the unlock across two blocks on non-RT
+and joins before a single unlock on RT. Keep the actual branches. -/
+def mapFdGraph (rt : Bool) : Cfg :=
+  ⟨10, 0, [(0, 1), (0, 9), (1, 2), (1, 9), (2, 3), (2, 9), (3, 4), (3, 5),
+           (4, if rt then 5 else 6), (5, 6), (5, 7), (6, 9), (7, 8), (7, 9), (8, 9)],
+   [(3, "lock"), (3, "access")] ++
+   (if rt then [(4, "inc")] else [(4, "unlock"), (5, "inc")]) ++
+   [(5, "unlock"), (7, "fd"), (8, "put"), (9, "ret")]⟩
+
+/- For an empty entry, give the ID lock the exclusion token on both
+profiles to require fd and put outside the critical section. For an atomic
+caller the exclusion token belongs to the caller throughout. -/
+def fdEffects (rt outer : Bool) (event : String) : List String :=
+  match event with
+  | "lock" => (if rt then ["sleep"] else []) ++ effects false outer "lock"
+  | "inc" => effects false outer "access"
+  | "fd" | "put" => ["sleep"]
+  | _ => effects false outer event
+
+theorem fdGuards (rt : Bool) :
+    let held := ["spinlock"]
+    balanceListK [] (fdEffects rt false "inc") = none ∧
+    balanceListK held (fdEffects rt false "inc") = some held ∧
+    excludesList held (fdEffects rt false "fd") = false ∧
+    excludesList held (fdEffects rt false "put") = false := by
+  cases rt <;> decide
+
+def lowerFd (rt outer : Bool) (g : Cfg) : Cfg :=
+  { g with actions := g.actions.flatMap fun (b, a) =>
+      (fdEffects rt outer a).map fun e => (b, e) }
+
+def fdPrefix (rt : Bool) : List Nat :=
+  if rt then [0, 1, 2] else [0, 1, 2, 3, 5]
+
+def FdResult (rt : Bool) (g : Cfg) : Prop :=
+  Safe (lowerFd rt false g) [] ∧
+  foldExcludes (lowerFd rt true g) (fdPrefix rt) (initial true) = true ∧
+  AtomicResult (lowerFd rt true g) (some (fdPrefix rt ++ [if rt then 3 else 7]))
+
+theorem mapFd (rt : Bool) : FdResult rt (mapFdGraph rt) := by
+  constructor
+  · let inv : Inv := Array.ofFn fun i : Fin 10 =>
+      some (if i.val == 4 || i.val == 5 then ["spinlock"] else [])
+    apply sound _ _ inv (by cases rt <;> decide)
+    cases rt <;> decide
+  · let g := lowerFd rt true (mapFdGraph rt)
+    let path := fdPrefix rt ++ [if rt then 3 else 7]
+    have walk : WalkFrom g g.entry path := by
+      cases rt <;> repeat' first | exact .here _ | refine .step (by decide) ?_
+    have bad : foldExcludes g path (initial true) = false := by cases rt <;> decide
+    refine ⟨by cases rt <;> decide, walk, bad, ?_⟩
+    rintro ⟨inv, h⟩
+    exact Bool.false_ne_true (bad.symm.trans (sound g _ inv (by cases rt <;> decide) h _ walk).2.1)
 
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  for c in [``access_requires_lock, ``sound, ``safe, ``bypass, ``atomicResult] do
+  for c in [``access_requires_lock, ``sound, ``safe, ``bypass, ``atomicResult,
+            ``fdGuards, ``mapFd] do
     unless Klean.constantOk env c do throwError "AxiomGate failed on {c}"
 
 end LinuxIdr

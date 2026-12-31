@@ -91,9 +91,71 @@ def check_profiles(directory, lean):
         verify.check_config(directory, None)
 
 
+def check_map_fd(rt):
+    # Same block order as the pinned IR. Only RT merges the unlock sites.
+    take = "call void @_raw_spin_lock_bh(ptr @map_idr_lock)"
+    release = "call void @_raw_spin_unlock_bh(ptr @map_idr_lock)"
+    inc = "%ref = call ptr @__bpf_map_inc_not_zero(ptr %map, i1 true)"
+    if rt:
+        take = """call void @__local_bh_disable_ip(i64 1, i32 512)
+  call void @rt_spin_lock(ptr @map_idr_lock)"""
+        release = """call void @rt_spin_unlock(ptr @map_idr_lock)
+  call void @__local_bh_enable_ip(i64 1, i32 512)"""
+    ir = f"""define void @bpf_map_get_fd_by_id(i1 %cond) {{
+entry:
+  call ptr @memchr_inv(ptr null, i32 0, i64 172)
+  br i1 %cond, label %perm, label %exit
+perm:
+  br i1 %cond, label %flags, label %exit
+flags:
+  br i1 %cond, label %lookup, label %exit
+lookup:
+  {take}
+  %map = call ptr @idr_find(ptr @map_idr, i64 1)
+  br i1 %cond, label %first, label %second
+first:
+  {inc if rt else release}
+  br label %{"second" if rt else "error"}
+second:
+  {"%arg = phi ptr [ %ref, %first ], [ null, %lookup ]" if rt else inc}
+  {release}
+  br i1 %cond, label %error, label %create
+error:
+  br label %exit
+create:
+  call i32 @anon_inode_getfd(ptr null, ptr @bpf_map_fops, ptr {"%arg" if rt else "%ref"}, i32 0)
+  br i1 %cond, label %cleanup, label %exit
+cleanup:
+  call void @bpf_map_put_with_uref(ptr {"%arg" if rt else "%ref"})
+  br label %exit
+exit:
+  ret void
+}}
+"""
+
+    def project(text):
+        fn, = kernel_extract.iter_functions(text)
+        return idr.project_map_fd(fn, rt)
+
+    cfg = project(ir)
+    assert [b for b, a in cfg["actions"] if a == "unlock"] == ([5] if rt else [4, 5])
+    assert (4, 5 if rt else 6) in cfg["edges"]
+    for old, new, error in [
+        (release, "", "call count"),
+        (release, release.replace("@map_idr_lock", "@link_idr_lock"), "lock release"),
+        (inc, inc.replace("%map", "null"), "lookup result"),
+        (inc, inc.replace("%ref", "%other"), "reference result"),
+        ("@bpf_map_fops", "@other", "FD creation"),
+        ("@bpf_map_put_with_uref(ptr %", "@bpf_map_put_with_uref(ptr %bad", "cleanup"),
+    ]:
+        with unittest.TestCase().assertRaisesRegex(ValueError, error):
+            project(ir.replace(old, new, 1))
+    return cfg
+
+
 def check_idr(directory, lean):
     checks = unittest.TestCase()
-    assert idr.extract(directory, {}, {}) == {}
+    assert idr.extract(directory, {}, {}) == ({}, None)
     with checks.assertRaisesRegex(ValueError, "source selection"):
         idr.extract(directory, {}, {"CONFIG_BPF_SYSCALL": "y"})
 
@@ -127,7 +189,7 @@ exit:
         graphs = {"bpf_map_free_id": cfg}
         conflicts = idr.atomic_conflicts(rt, graphs)
         assert conflicts == ({"bpf_map_free_id": [0, 1]} if rt else {})
-        reports.append((rt, graphs, conflicts))
+        reports.append((rt, graphs, conflicts, check_map_fd(rt)))
         for before, after, error in [
             (take, take.replace("@map_idr_lock", "@prog_idr_lock"), "acquisition"),
             ("@map_idr,", "@link_idr,", "ID access"),
@@ -153,9 +215,11 @@ exit:
                 project(link.replace("enable_ip(i64 1", "enable_ip(i64 2"))
     assert reports[0][1] == reports[1][1]
     with checks.assertRaisesRegex(ValueError, "both RT and non-RT"):
-        idr.prove([reports[0], (True, {}, {})])
+        idr.prove([reports[0], (True, {}, {}, None)])
     with checks.assertRaisesRegex(ValueError, "without an ID graph"):
-        idr.prove([*reports, (True, {}, {"missing": [0]})])
+        idr.prove([*reports, (True, {}, {"missing": [0]}, None)])
+    with checks.assertRaisesRegex(ValueError, "map FD coverage"):
+        idr.prove([*reports, (False, graphs, {}, None)])
     if lean:
         idr.prove(reports)
 

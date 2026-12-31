@@ -21,7 +21,7 @@ C inputs include both passing and deliberately broken cases.
 | Module | ELF init and exit sections, registration and cleanup of the same device |
 | Livepatch | Matching LLVM signatures and canonical bodies, then a changed constant |
 | BPF kfunc | The release call receives the SSA result of the acquire call |
-| Cross-configuration | Lock traces and BPF ID removal, including mismatched RT headers and saved IRQ flags |
+| Cross-configuration | Lock traces, BPF ID removal and map FD lookup, including mismatched RT headers, IRQ flags and map operands |
 
 The module fixture is an unlinked relocatable object. These tests exercise
 extraction without loading a module, applying a patch or running a BPF program.
@@ -221,6 +221,38 @@ legality of bottom-half operations in each interrupt context. ID allocation,
 object lifetime, atomic instruction semantics and termination are also
 outside its scope. A compiler change that reorganizes blocks may require
 a new graph proof.
+
+### Map lookup with different unlock sites
+
+The same sample checks `bpf_map_get_fd_by_id` separately. Its
+`map_fd_graph` has 10 blocks and 15 edges in each of the six enabled
+profiles. The field is `null` with BPF syscalls disabled. The two compiled
+layouts have different control flow.
+
+| Site | Non-RT blocks | RT blocks |
+| --- | --- | --- |
+| Lock and look up the map | 3 | 3 |
+| Attempt to take a reference | 5 | 4 |
+| Release the lock | 4 on a miss, 5 on a hit | 5 after the branches join |
+| Create the descriptor, then clean up on error | 7, 8 | 7, 8 |
+
+The extractor matches the map registry and lock, checks that the reference
+attempt uses the lookup result and follows its result to the descriptor
+call. On RT it checks the incoming value from the hit branch of the LLVM
+`phi`. Cleanup must use the same map operand as descriptor creation.
+
+With `--lean`, each graph must match its own layout. Starting empty,
+Flow checks the same contract on every finite walk through either graph.
+Lookup and the reference attempt require the ID lock. The contract uses
+sleep events for descriptor creation and cleanup to require both outside
+the critical section, including on RT. Every return leaves the lock free.
+
+For an atomic caller, Lean checks a conflict on each layout. On non-RT,
+`[0, 1, 2, 3, 5]` passes sleep exclusion until block 7 creates the
+descriptor. On RT, `[0, 1, 2]` passes until the lock acquisition in
+block 3. These are paths in the projected graph. The proof does not
+establish branch feasibility, successful reference acquisition, or
+descriptor ownership.
 
 ### Build and boot each profile
 

@@ -29,3 +29,13 @@ bpf_link_free_id = ["link", "bh", "idr_remove", "removeId"]
 bpf_map_get_curr_or_next = ["map", "bh", "idr_get_next", "iterate"]
 bpf_prog_get_curr_or_next = ["prog", "bh", "idr_get_next", "iterate"]
 bpf_link_get_curr_or_next = ["link", "bh", "idr_get_next", "iterateLink"]
+
+[map_fd]
+function = "bpf_map_get_fd_by_id"
+object = "map"
+check_attr = "memchr_inv"
+lookup = "idr_find"
+inc = "__bpf_map_inc_not_zero"
+fd = "anon_inode_getfd"
+fops = "@bpf_map_fops"
+put = "bpf_map_put_with_uref"

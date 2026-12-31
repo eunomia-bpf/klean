@@ -136,9 +136,9 @@ def main():
             result = verify.analyze(src, build, work, args.jobs,
                                     entries=entries, hashes=hashes)
             commands = json.loads((work / verify.CONFIG["compile_commands"]).read_text())
-            graphs = idr.extract(work, dict(zip(sources, commands, strict=True)), options)
+            graphs, fd = idr.extract(work, dict(zip(sources, commands, strict=True)), options)
             conflicts = idr.atomic_conflicts(locks["preempt_rt"], graphs)
-            idr_reports.append((locks["preempt_rt"], graphs, conflicts))
+            idr_reports.append((locks["preempt_rt"], graphs, conflicts, fd))
             if profile == "minimal-boot":
                 base_graphs = graphs
                 base_options, base_hashes = options, hashes
@@ -146,7 +146,7 @@ def main():
                 raise ValueError(f"{profile}: ID control flow differs from minimal")
             print(json.dumps({
                 "scope": "fixed-sample", "locks": locks, "sources": sources,
-                "idr_graphs": graphs, "idr_atomic_conflicts": conflicts,
+                "map_fd_graph": fd, "idr_graphs": graphs, "idr_atomic_conflicts": conflicts,
                 "commit": verify.PIN["commit"],
                 "build_config_sha256": baseline["config_sha256"], "clang": clang, **config,
                 "options_vs_minimal": delta(base_options, options),

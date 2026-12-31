@@ -197,3 +197,72 @@ void spin_try_guard(spinlock_t *plain)
         spin_unlock_irqrestore(plain, flags);
     }
 }
+
+#ifdef __KERNEL__
+DECLARE_PER_CPU(unsigned long, probe_slot);
+#else
+extern unsigned long probe_slot;
+#ifdef CONFIG_SMP
+extern unsigned long this_cpu_off;
+static inline unsigned long *slot_ptr(unsigned long *base)
+{
+    unsigned long offset;
+
+    __asm__("movq %%gs:%1, %0" : "=r" (offset) : "m" (this_cpu_off));
+    return (unsigned long *)((unsigned long)base + offset);
+}
+#define this_cpu_ptr(ptr) slot_ptr(ptr)
+#else
+#define this_cpu_ptr(ptr) (ptr)
+#endif
+#endif
+
+/* The argument must still name the current CPU's slot. */
+extern void use_cpu_slot(unsigned long *slot);
+
+void raw_cpu_slot(raw_spinlock_t *raw)
+{
+    raw_spin_lock(raw);
+    use_cpu_slot(this_cpu_ptr(&probe_slot));
+    raw_spin_unlock(raw);
+}
+
+void spin_cpu_slot(spinlock_t *plain)
+{
+    spin_lock(plain);
+    use_cpu_slot(this_cpu_ptr(&probe_slot));
+    spin_unlock(plain);
+}
+
+void nested_cpu_slot(raw_spinlock_t *raw, spinlock_t *plain)
+{
+    unsigned long *slot;
+
+    spin_lock(plain);
+    raw_spin_lock(raw);
+    slot = this_cpu_ptr(&probe_slot);
+    raw_spin_unlock(raw);
+    use_cpu_slot(slot);
+    spin_unlock(plain);
+}
+
+void relock_cpu_slot(spinlock_t *plain)
+{
+    unsigned long *slot;
+
+    spin_lock(plain);
+    slot = this_cpu_ptr(&probe_slot);
+    spin_unlock(plain);
+    spin_lock(plain);
+    use_cpu_slot(slot);
+    spin_unlock(plain);
+}
+
+void refresh_cpu_slot(spinlock_t *plain)
+{
+    spin_lock(plain);
+    spin_unlock(plain);
+    spin_lock(plain);
+    use_cpu_slot(this_cpu_ptr(&probe_slot));
+    spin_unlock(plain);
+}

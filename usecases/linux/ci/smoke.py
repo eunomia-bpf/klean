@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "scripts"))
 import compare
 import verify
-from cross_config import idr, replay, trylock
+from cross_config import idr, percpu, replay, trylock
 import kernel_extract
 
 
@@ -70,7 +70,10 @@ def check_profiles(directory, lean):
         command = ["clang", "-O2", "-include", str(header), "-c", "-o", "locks.o",
                    str(replay.HERE / "locks.c")]
         report = replay.extract(directory, options, command)
-        check_trylock(directory, report)
+        functions = {fn["name"]: fn for fn in
+                     kernel_extract.iter_functions((directory / "locks.ll").read_text())}
+        check_trylock(functions, report)
+        check_percpu(functions, report, profile != "up")
         reports.append(report)
         expected = {"raw_sleep": ["raw"]}
         missing = {}
@@ -107,11 +110,52 @@ def check_profiles(directory, lean):
         verify.check_config(directory, None)
 
 
-def check_trylock(directory, report):
+def check_percpu(functions, report, smp):
+    slots = report["percpu"]
+    assert report["smp"] == smp
+    assert slots.keys() == {"raw_cpu_slot", "spin_cpu_slot", "nested_cpu_slot",
+                            "relock_cpu_slot", "refresh_cpu_slot"}
+    for name, row in slots.items():
+        assert row["pin_lost"] == (smp and name == "relock_cpu_slot")
+        assert row["trace"].count("capture") == int(smp)
+    assert (slots["relock_cpu_slot"] == slots["refresh_cpu_slot"]) == (not smp)
+    spec = replay.PACK["percpu"]
+    overlay = replay.PACK["preempt_rt"] if report["preempt_rt"] else {}
+    resources = replay.PACK["resources"] | overlay.get("resources", {})
+    fn = functions["nested_cpu_slot"]
+    raw, plain = fn["pnames"]
+    changes = [
+        (1, {"args": [plain]}, "pinning lock"),
+        (-4, {"args": [plain]}, "pinning lock"),
+        (-3, {"args": [raw]}, "slot operand"),
+    ]
+    if smp:
+        read = fn["blocks"][0][1][2]
+        changes.extend([
+            (2, {"args": ["@other"]}, "CPU offset"),
+            (2, {"site": dict(read["site"], text="movq $1, $0")}, "CPU offset"),
+            (3, {"lhs": "0"}, "slot address"),
+            (3, {"rhs": "ptrtoint (ptr @other to i64"}, "slot address"),
+            (4, {"v": read["result"]}, "slot address"),
+            (-3, {"args": [spec["slot"]]}, "slot operand"),
+        ])
+    for index, replacement, error in changes:
+        changed = deepcopy(fn)
+        changed["blocks"][0][1][index].update(replacement)
+        with unittest.TestCase().assertRaisesRegex(ValueError, error):
+            percpu.extract(changed, spec, resources, smp)
+    with unittest.TestCase().assertRaises(ValueError):
+        percpu.extract(fn, spec, resources, not smp)
+    if smp:
+        # The same lock is held at use. Only the lookup site differs.
+        changed = dict(functions["relock_cpu_slot"], name="refresh_cpu_slot")
+        with unittest.TestCase().assertRaisesRegex(ValueError, "expected call"):
+            percpu.extract(changed, spec, resources, smp)
+
+
+def check_trylock(functions, report):
     rt = report["preempt_rt"]
     assert report["trylock"].keys() == {"raw_try_guard", "spin_try_guard"}
-    functions = {fn["name"]: fn for fn in
-                 kernel_extract.iter_functions((directory / "locks.ll").read_text())}
     for name, rows in report["trylock"].items():
         plain_rt = rt and name == "spin_try_guard"
         assert [(r["masked"], r["success"]) for r in rows] == [

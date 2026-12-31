@@ -108,3 +108,31 @@ save_flags = '# __raw_save_flags\0A\09pushf ; pop $0'
 interrupt_flag = 512
 acquire = "_raw_spin_trylock"
 acquire_rt_plain = "rt_spin_trylock"
+
+[percpu]
+slot = "@probe_slot"
+offset = "@this_cpu_off"
+read_offset = 'movq %gs:$1, $0'
+use = "use_cpu_slot"
+pins = ["raw", "plain"]
+
+# UP uses the slot directly and omits the capture.
+[percpu.probes.raw_cpu_slot]
+params = ["raw"]
+trace = ["acq:raw", "capture", "use", "rel:raw"]
+
+[percpu.probes.spin_cpu_slot]
+params = ["plain"]
+trace = ["acq:plain", "capture", "use", "rel:plain"]
+
+[percpu.probes.nested_cpu_slot]
+params = ["raw", "plain"]
+trace = ["acq:plain", "acq:raw", "capture", "rel:raw", "use", "rel:plain"]
+
+[percpu.probes.relock_cpu_slot]
+params = ["plain"]
+trace = ["acq:plain", "capture", "rel:plain", "acq:plain", "use", "rel:plain"]
+
+[percpu.probes.refresh_cpu_slot]
+params = ["plain"]
+trace = ["acq:plain", "rel:plain", "acq:plain", "capture", "use", "rel:plain"]

@@ -259,6 +259,65 @@ def tryFindings (rt : Bool) :
       (name, masked, success, tryPath (!(rt && plain)) masked success, t,
        tryExit t masked == some ["spinlock"], if ok then [] else ["irq"])
 
+/- Both lock kinds pin the task to its CPU, including ordinary RT locks
+after acquisition. Only the outermost lock supplies a pin. On SMP, a
+pointer capture borrows that pin until use. Dropping the last lock during
+the borrow attempts to release a token no longer available. On UP the
+consumer receives the global directly. -/
+inductive SlotProbe where
+  | rawLock | ordinary | nested | relock | refresh
+  deriving DecidableEq
+
+def slotTrace (rt smp : Bool) (p : SlotProbe) : Trace :=
+  let capture := if smp then ["capture"] else []
+  match p with
+  | .rawLock => raw (capture ++ ["use"])
+  | .ordinary => spin rt (capture ++ ["use"])
+  | .nested => spin rt (raw capture ++ ["use"])
+  | .relock => spin rt capture ++ spin rt ["use"]
+  | .refresh => spin rt [] ++ spin rt (capture ++ ["use"])
+
+def slotActions (smp : Bool) (depth : Nat) : Trace → Trace
+  | [] => []
+  | a :: rest =>
+    if a == "acq:raw" || a == "acq:plain" then
+      [a] ++ (if depth == 0 then ["acq:pin"] else []) ++ slotActions smp (depth + 1) rest
+    else if a == "rel:raw" || a == "rel:plain" then
+      (if depth == 1 then ["rel:pin"] else []) ++ [a] ++ slotActions smp (depth - 1) rest
+    else if a == "capture" then
+      ["rel:pin", "acq:slot"] ++ slotActions smp depth rest
+    else if a == "use" && smp then
+      ["rel:slot", "acq:pin"] ++ slotActions smp depth rest
+    else a :: slotActions smp depth rest
+
+def slotEffects (rt smp : Bool) (p : SlotProbe) : Trace :=
+  slotActions smp 0 (slotTrace rt smp p)
+
+theorem relock_loses_pin (rt : Bool) :
+    ¬ Certified rt (slotEffects rt true .relock) := by
+  intro h
+  have hk : "raw" ∈ atomicKinds rt := by cases rt <;> decide
+  have bad : foldEffects (project "raw" (slotEffects rt true .relock)) [0] [] = none := by
+    cases rt <;> decide
+  cases bad.symm.trans (sound h "raw" hk).2
+
+theorem slot_certified (rt smp : Bool) (p : SlotProbe) :
+    Certified rt (slotEffects rt smp p) ↔ smp = false ∨ p ≠ .relock := by
+  constructor
+  · intro h
+    cases smp
+    · exact .inl rfl
+    · exact .inr fun he => relock_loses_pin rt (he ▸ h)
+  · intro h
+    apply certify
+    cases rt <;> cases smp <;> cases p <;> first | decide | simp at h
+
+def slotFindings (rt smp : Bool) : List (String × Trace × Bool) :=
+  let probes : List (String × SlotProbe) :=
+    [("raw_cpu_slot", .rawLock), ("spin_cpu_slot", .ordinary), ("nested_cpu_slot", .nested),
+     ("relock_cpu_slot", .relock), ("refresh_cpu_slot", .refresh)]
+  probes.map fun (name, p) => (name, slotTrace rt smp p, !passes rt (slotEffects rt smp p))
+
 def probes (rt : Bool) : List (String × Trace) :=
   [("spin_then_raw", spin rt (raw [])), ("raw_then_spin", raw (spin rt [])),
    ("irq_then_spin", irq (spin rt [])), ("raw_sleep", raw ["sleep"]),
@@ -289,7 +348,8 @@ open Lean in
             ``spin_irqsave_guard, ``spin_then_raw_irqsave, ``raw_irqsave_then_spin,
             ``rejectGuard, ``inner_guard, ``spin_irqsave_then_raw_irqsave,
             ``irq_then_raw_irqsave, ``spin_after_raw_irqrestore, ``raw_irq_guard, ``spin_irq_guard,
-            ``masked_effects, ``masked_preservation, ``try_restores, ``try_guard] do
+            ``masked_effects, ``masked_preservation, ``try_restores, ``try_guard,
+            ``relock_loses_pin, ``slot_certified] do
     unless Klean.constantOk env c do throwError "AxiomGate failed on {c}"
 
 end LinuxLocks

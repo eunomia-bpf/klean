@@ -21,7 +21,7 @@ C inputs include both passing and deliberately broken cases.
 | Module | ELF init and exit sections, registration and cleanup of the same device |
 | Livepatch | Matching LLVM signatures and canonical bodies, then a changed constant |
 | BPF kfunc | The release call receives the SSA result of the acquire call |
-| Cross-configuration | Lock traces, BPF ID removal and map FD lookup, including mismatched RT headers, IRQ flags, map operands and reversed branches |
+| Cross-configuration | Lock traces, per-CPU pointer use, BPF ID removal and map FD lookup, including mismatched RT headers, IRQ flags, map operands and reversed branches |
 
 The module fixture is an unlinked relocatable object. These tests exercise
 extraction without loading a module, applying a patch or running a BPF program.
@@ -247,6 +247,35 @@ These results assume nonblocking try operations, the unlock contracts and
 the extracted x86 paths. They do not establish whether a caller may use an
 RT lock in a given interrupt context. The check covers the pinned Clang
 layouts and rejects other instruction or branch shapes.
+
+### Per-CPU pointers across lock boundaries
+
+Five probes pass a pointer from `this_cpu_ptr(&probe_slot)` to a nonblocking
+call that expects the current CPU's slot. On SMP, the
+[extractor](cross_config/percpu.py) follows the x86 `%gs` read of
+`this_cpu_off`, the addition of the slot base and the pointer cast through
+to the call operand. On UP, the call receives `@probe_slot` directly.
+
+| Lookup and use | SMP, including RT | UP |
+| --- | --- | --- |
+| Both under one raw or ordinary lock | Pass | Pass |
+| Look up under nested locks, release the inner raw lock, use under the outer ordinary lock | Pass | Pass |
+| Release and reacquire the ordinary lock between lookup and use | Pin lost | Pass |
+| Look up after reacquiring the ordinary lock | Pass | Pass |
+
+`locks.smp` records the resolved mode. Each of the 35 `locks.percpu` rows
+across the seven profiles includes a trace and a `pin_lost` finding. Both
+lock kinds prevent migration while held, even though an ordinary RT lock
+allows preemption and can block on acquisition. Lean gives the outermost
+lock one pin token. On SMP, lookup exchanges that token for a live pointer
+obligation and use returns the token. Releasing the last lock requires the
+pin back. Reacquiring it later cannot repair the gap.
+
+Under these lock contracts, Lean proves that a Flow certificate exists
+for exactly the passing cases above. The proof assumes the LLVM projection
+and checks continuity of CPU identity. A lost pin means migration became
+possible. It does not show that migration occurred or check concurrent
+access to the slot contents.
 
 ### BPF ID operations across profiles
 

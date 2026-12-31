@@ -8,7 +8,7 @@ import subprocess
 import sys
 import tomllib
 
-from . import trylock
+from . import percpu, trylock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -120,8 +120,13 @@ def extract(work, options, command):
         raise ValueError(error)
     traces, violations, missing = {}, {}, {}
     attempts = {}
+    smp = options.get("CONFIG_SMP") == "y"
+    slots = {}
     for fn in kernel_extract.iter_functions(ir.read_text()):
         name = fn["name"]
+        if name in PACK["percpu"]["probes"] and name not in slots:
+            slots[name] = percpu.extract(fn, PACK["percpu"], resources, smp)
+            continue
         if name in PACK["trylock"]["probes"] and name not in attempts:
             rows = []
             for masked, success, blocks, trace in trylock.paths(fn, PACK, rt):
@@ -152,13 +157,15 @@ def extract(work, options, command):
         traces[name] = trace
     if traces.keys() != PACK["probes"].keys() or attempts.keys() != PACK["trylock"]["probes"].keys():
         raise ValueError("missing lock probe")
+    if slots.keys() != PACK["percpu"]["probes"].keys():
+        raise ValueError("missing per-CPU probe")
     masked_entry = {}
     for name in PACK["masked_entry"]:
         conflicts, guards, exit_mask = evaluate(name, traces[name], atomic, masked=True)
         if guards:
             raise ValueError(f"{name}: missing guard with IRQs masked at entry")
         masked_entry[name] = dict(exit_masked=exit_mask, sleep_in_atomic=conflicts)
-    return dict(preempt_rt=rt, forbid_while=atomic, traces=traces, trylock=attempts,
+    return dict(preempt_rt=rt, smp=smp, percpu=slots, forbid_while=atomic, traces=traces, trylock=attempts,
                 sleep_in_atomic=violations, missing_required=missing, masked_entry=masked_entry)
 
 
@@ -166,6 +173,8 @@ def prove(reports):
     # Keep names attached to the traces and independently replay both findings.
     if {r["preempt_rt"] for r in reports} != {False, True}:
         raise ValueError("both RT and non-RT traces are required")
+    if {r["smp"] for r in reports} != {False, True}:
+        raise ValueError("both SMP and UP traces are required")
     source = (HERE / "Invariance.lean").read_text() + "\nopen LinuxLocks\n"
     names = PACK["probes"].keys()
     for i, report in enumerate(reports):
@@ -174,6 +183,9 @@ def prove(reports):
         missing = report["missing_required"]
         masked = report["masked_entry"]
         attempts = report["trylock"]
+        slots = report["percpu"]
+        if slots.keys() != PACK["percpu"]["probes"].keys():
+            raise ValueError("inconsistent per-CPU coverage")
         if attempts.keys() != PACK["trylock"]["probes"].keys():
             raise ValueError("inconsistent trylock coverage")
         if masked.keys() != set(PACK["masked_entry"]):
@@ -187,6 +199,9 @@ def prove(reports):
         callers = ", ".join(
             f"({json.dumps(n)}, {json.dumps(t[n])}, {json.dumps(masked[n]['exit_masked'])}, "
             f"{json.dumps(masked[n]['sleep_in_atomic'])})" for n in PACK["masked_entry"])
+        slot_rows = ", ".join(
+            f"({json.dumps(n)}, {json.dumps(slots[n]['trace'])}, {json.dumps(slots[n]['pin_lost'])})"
+            for n in PACK["percpu"]["probes"])
         paths = ", ".join(
             "(" + ", ".join(map(json.dumps, [name, row["masked"], row["success"], row["blocks"],
                                              row["trace"], row["exit_masked"],
@@ -196,8 +211,9 @@ def prove(reports):
 theorem extracted_{i} : atomicKinds {rt} = {json.dumps(report['forbid_while'])} ∧
     probes {rt} = [{observed}] ∧ findings {rt} = [{findings}] ∧
     maskedFindings {rt} = [{callers}] ∧
-    tryFindings {rt} = [{paths}] := by
-  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
+    tryFindings {rt} = [{paths}] ∧
+    slotFindings {rt} {json.dumps(report['smp'])} = [{slot_rows}] := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 open Lean in
 #eval show CoreM Unit from do
   unless Klean.constantOk (← getEnv) ``extracted_{i} do throwError "AxiomGate failed"

@@ -1,31 +1,75 @@
 name: 'klean verify (CI-first)'
-description: 'Extract target C sources fresh, verify proofs, and write a Job Summary'
+description: 'Verify fresh extractions against the checked-in proofs and write a job summary'
 inputs:
   config:
-    description: 'Path to .klean.toml'
+    description: 'Config path relative to the project directory'
     required: false
     default: '.klean.toml'
+  working-directory:
+    description: 'Project directory relative to the workspace'
+    required: false
+    default: '.'
   platform:
-    description: 'Run in the prebuilt Docker image (docker|host)'
+    description: 'Use the host toolchain or a prebuilt Docker image (host|docker)'
     required: false
     default: 'host'
+  image:
+    description: 'Image reference for the Docker platform'
+    required: false
+    default: 'klean-verify:latest'
 outputs:
   summary:
-    description: 'Path of the generated summary markdown'
-    value: 'klean-summary.md'
+    description: 'Path of the generated Markdown summary relative to the workspace'
+    value: ${{ steps.verify.outputs.summary }}
 runs:
   using: 'composite'
   steps:
     - name: klean verify
+      id: verify
       shell: bash
+      env:
+        PLATFORM: ${{ inputs.platform }}
+        IMAGE: ${{ inputs.image }}
+        PROJECT: ${{ inputs.working-directory }}
+        CONFIG: ${{ inputs.config }}
       run: |
         set -euo pipefail
-        if [ "${{ inputs.platform }}" = "docker" ]; then
-          docker run --rm -v "$GITHUB_WORKSPACE:/work" -w /work \
-            -e KLEAN_ROOT=/opt/klean \
-            klean-verify:latest verify --config "${{ inputs.config }}"
+        cd "$GITHUB_WORKSPACE"
+        project=$(realpath -e -- "$PROJECT")
+        relative=$(realpath --relative-to=. -- "$project")
+        case "$relative" in
+          ..|../*|*$'\n'*) echo 'Invalid project directory' >&2; exit 2 ;;
+        esac
+
+        case "$PLATFORM" in
+          host)
+            if [[ -z ${KLEAN_ROOT:-} ]]; then
+              KLEAN_ROOT=$GITHUB_ACTION_PATH
+              if [[ -x .lake/build/bin/klean ]]; then KLEAN_ROOT=$GITHUB_WORKSPACE; fi
+            fi
+            KLEAN_ROOT=$(realpath -e -- "$KLEAN_ROOT")
+            ELAN_TOOLCHAIN=$(<"$KLEAN_ROOT/lean-toolchain")
+            export KLEAN_ROOT ELAN_TOOLCHAIN
+            cli="$KLEAN_ROOT/.lake/build/bin/klean"
+            if [[ ! -x "$cli" ]]; then
+              lake --dir="$KLEAN_ROOT" build Klean EnvSpec klean CompCert.Driver.Load
+            fi
+            command=(lake --dir="$KLEAN_ROOT" env "$cli")
+            ;;
+          docker)
+            command=(docker run --rm --network=none -v "$GITHUB_WORKSPACE:/work"
+                     -w "/work/$relative" "$IMAGE")
+            ;;
+          *) echo 'Expected platform host or docker' >&2; exit 2 ;;
+        esac
+
+        cd "$project"
+        if "${command[@]}" verify --config "$CONFIG"; then
+          test -s klean-summary.md
+          cat klean-summary.md >> "$GITHUB_STEP_SUMMARY"
+          printf 'summary=%s\n' "$(realpath --relative-to="$GITHUB_WORKSPACE" klean-summary.md)" >> "$GITHUB_OUTPUT"
         else
-          KLEAN_ROOT="${KLEAN_ROOT:-$GITHUB_WORKSPACE}" \
-            "$GITHUB_WORKSPACE/.lake/build/bin/klean" verify --config "${{ inputs.config }}"
+          status=$?
+          printf 'klean verify failed (exit %s). See the step log.\n' "$status" >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
         fi
-        cat klean-summary.md >> "$GITHUB_STEP_SUMMARY"

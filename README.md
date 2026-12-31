@@ -26,8 +26,8 @@ to Lean 4).
 Requires Lean 4 (`leanprover/lean4:v4.35.0`) and Rust (for `csyntax2sexp-rs`).
 
 ```sh
-lake update --keep-toolchain
-(cd .lake/packages/compcertlean-verifier/compcert-port/tools/csyntax2sexp-rs && cargo build --release)
+lake build CompCert.Driver.Load
+(cd .lake/packages/compcertlean-verifier/compcert-port/tools/csyntax2sexp-rs && cargo build --release --locked --offline)
 lake build
 lake build klean
 .lake/build/bin/klean check
@@ -37,13 +37,53 @@ Re-extracting C programs needs the proofcert exporter built as above plus
 `gcc`/`g++` and `python3`; generated `Klean/Testing/*{Src,Prog,Names}.lean`
 modules are committed.
 
+## Run the GitHub Action
+
+After checking out the C project, use the composite action on a Linux runner
+with Elan on `PATH`, Cargo, GCC and Python 3. For example, a project in
+`lib/codec` can run this step.
+
+```yaml
+- uses: eunomia-bpf/klean@main
+  id: proofs
+  with:
+    working-directory: lib/codec
+    config: .klean.toml
+```
+
+The defaults verify `.klean.toml` at the workspace root. Config paths are
+relative to the project directory. The host step uses an explicit
+`KLEAN_ROOT`, a prebuilt CLI in the workspace, or the action checkout,
+in that order. It builds a missing CLI and uses the selected checkout's
+Lean toolchain and packages. A successful run appends the report to the job
+summary and sets `steps.proofs.outputs.summary` to the workspace-relative
+path. A failed check returns the verifier's exit status.
+
+### Prebuilt Docker image
+
+Build from the Klean repository with BuildKit. The build runs the ring proof
+offline and discards its generated modules. To repeat it on the host checkout,
+mount the project at `/work`.
+
+```sh
+docker build -t klean-verify:latest .
+docker run --rm --network=none -v "$PWD/examples/ring:/work" klean-verify:latest
+```
+
+For the Action, set `platform: docker` under `with` and supply the same
+image on the runner, or set `image` to a registry reference. The container
+runs without network access and writes the report and temporary files in
+the mounted project. Run the composite step tests with Python 3.9+ and PyYAML
+using `python3 examples/ci/test.py` or
+`python3 examples/ci/test.py --image klean-verify:latest`.
+
 ## Verify C directly in CI
 
 After the build, run the ring-buffer example from the repository root.
 
 ```sh
 export KLEAN_ROOT="$PWD"
-(cd examples/ring && "$KLEAN_ROOT/.lake/build/bin/klean" verify --config .klean.toml)
+(cd examples/ring && lake --dir="$KLEAN_ROOT" env "$KLEAN_ROOT/.lake/build/bin/klean" verify --config .klean.toml)
 ```
 
 The [ring example](examples/ring) proves the return value and absence of

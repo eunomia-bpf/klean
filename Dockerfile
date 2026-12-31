@@ -1,27 +1,39 @@
-# Prebuilt image for CI-first `klean verify`
-# Lean 4.35.0 + precompiled manylibs (proofcert, bpflean, LNSym, x86lean)
-# + compiled `csyntax2sexp` (via proofcert verifier) and the `klean` binary.
-FROM ubuntu:24.04
+# syntax=docker/dockerfile:1
+FROM debian:trixie-slim
 
-ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-      ca-certificates curl git build-essential clang llvm lld python3 \
+      ca-certificates curl git build-essential rustc cargo clang llvm lld python3 zstd \
     && rm -rf /var/lib/apt/lists/*
 
-ENV ELAN_HOME=/opt/elan
-RUN curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf \
-    | sh -s -- -y --default-toolchain none
-ENV PATH=/opt/elan/bin:$PATH
-
+ENV ELAN_HOME=/opt/elan KLEAN_ROOT=/opt/klean LAKE_JOBS=2
 WORKDIR /opt/klean
-COPY lean-toolchain lakefile.toml lake-manifest.json ./
-RUN lean --version | head -1 && lake exe cache get 2>/dev/null || true
-COPY . .
+COPY lean-toolchain ./
+RUN curl -fsSL https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -o /tmp/elan-init.sh \
+    && sh /tmp/elan-init.sh -y --no-modify-path --default-toolchain none \
+    && /opt/elan/bin/elan toolchain install "$(cat lean-toolchain)" \
+    && ln -s "$(/opt/elan/bin/lean --print-prefix)/bin" /opt/lean-bin
+# Select the packaged toolchain even in a project with its own lean-toolchain.
+ENV PATH=/opt/lean-bin:$PATH
+
+# Resolve the pinned packages and build the exporter before copying local sources.
+COPY lakefile.toml lake-manifest.json ./
+RUN lake build CompCert.Driver.Load \
+    && cd .lake/packages/compcertlean-verifier/compcert-port/tools/csyntax2sexp-rs \
+    && cargo build --release --locked --offline \
+    && test -x target/release/csyntax2sexp-rs
+
+COPY Klean.lean EnvSpec.lean LICENSE NOTICE THIRD_PARTY_NOTICES.md ./
+COPY Klean/ Klean/
+COPY EnvSpec/ EnvSpec/
+COPY tools/*.py tools/
 RUN lake build && lake build klean
 
-# `csyntax2sexp` build lives inside the proofcert verifier package.
-RUN bash .lake/packages/compcertlean-verifier/verifier/tools/csem-extract.sh --help >/dev/null 2>&1 || true
+# Exercise extraction, proof compilation and the audit without network access.
+# The writable mount discards generated files when this step finishes.
+RUN --network=none --mount=type=bind,source=examples/ring,target=/work,rw \
+    cd /work && lake --dir=/opt/klean env /opt/klean/.lake/build/bin/klean verify --config .klean.toml \
+    && test -s klean-summary.md
 
-ENV KLEAN_ROOT=/opt/klean
-ENTRYPOINT ["/opt/klean/.lake/build/bin/klean"]
+WORKDIR /work
+ENTRYPOINT ["lake", "--dir=/opt/klean", "env", "/opt/klean/.lake/build/bin/klean"]
 CMD ["verify", "--config", ".klean.toml"]

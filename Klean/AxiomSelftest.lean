@@ -1,4 +1,5 @@
 import Klean.AxiomGate
+import Klean.Isa.AsmContract
 /-!
 Negative selftest for `AxiomGate`: violating theorems must be rejected.
 -/
@@ -56,3 +57,21 @@ open Lean in
     IO.println "FAIL opaque scan false pos"; ok := false
   if !ok then panic! "AxiomSelftest failed"
   IO.println "AxiomSelftest passed"
+
+open Lean Klean.Isa.IsaDischarge in
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let statements := [
+    ``x86_one, ``x86_append, ``emptyMemoryClobber, ``arm64_step,
+    ``x86LockRmw, ``x86LockXadd, ``x86LockCmpxchg, ``illegalLockBt,
+    ``gsRmw, ``preemptInc, ``preemptDec, ``preemptAdd, ``preemptSub,
+    ``gsAddImm, ``gsSubImm, ``preemptRead,
+    ``bswap, ``bitTest, ``bsf, ``bsr, ``scanResult,
+    ``armNop, ``armAdd, ``armEor, ``armRev, ``armLdr, ``armStr, ``armYieldUnsupported,
+    ``EnvSpec.AsmEnv.exact_binding, ``EnvSpec.AsmEnv.binding_of_discharge,
+    ``EnvSpec.AsmEnv.compiler_barrier, ``EnvSpec.AsmEnv.trusted_not_discharged,
+    ``EnvSpec.AsmEnv.tso, ``EnvSpec.AsmEnv.mem_obligations]
+  for n in statements do
+    let (ok, _, bad) := Klean.checkConstant env n
+    unless ok do throwError m!"ISA audit failed for {n} with {bad}"
+  IO.println s!"AxiomGate ok ({statements.length} ISA statements)"

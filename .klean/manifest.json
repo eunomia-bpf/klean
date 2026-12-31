@@ -429,6 +429,22 @@
     {
       "path": "Klean/BpfLean.lean",
       "hash": "13006553172330551852"
+    },
+    {
+      "path": "Klean/Tactics/BitArith.lean",
+      "hash": "15146656156091417997"
+    },
+    {
+      "path": "Klean/Tactics/StructField.lean",
+      "hash": "15829316685783865552"
+    },
+    {
+      "path": "Klean/Tactics/Steps.lean",
+      "hash": "8630389987200524605"
+    },
+    {
+      "path": "Klean/Proofs/RingbufUniversal.lean",
+      "hash": "9809602948979576886"
     }
   ],
   "checks": [

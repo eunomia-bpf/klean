@@ -1,5 +1,5 @@
 import sys
-"""Per-function summaries for kernel_cache.py over Clang's textual LLVM IR.
+"""Per-function summaries for the certificate cache over Clang's textual LLVM IR.
 
 A candidate describes a local Klean.Flow obligation. Its entry and exit are
 local interfaces, never evidence that a callee satisfies its interface.
@@ -15,6 +15,7 @@ _ROOT = _P(__file__).resolve().parents[2]
 if str(_ROOT / "extractor" / "llvm") not in sys.path: sys.path.insert(0, str(_ROOT / "extractor" / "llvm"))
 if str(_ROOT / "solver" / "flow") not in sys.path: sys.path.insert(0, str(_ROOT / "solver" / "flow"))
 import extract
+from pack import read_pack
 import solve as flow
 
 
@@ -97,8 +98,6 @@ def digest(value):
 
 def load_pack(path):
     """Compile a TOML pack to ordered actions and explicit local contracts."""
-    import tomllib
-
     def kinds(values):
         if not isinstance(values, list) or any(
                 not isinstance(k, str) or not k or not k.isascii() or not k.isprintable()
@@ -107,8 +106,8 @@ def load_pack(path):
         return values
 
     rules = {}
-    with path.open("rb") as src:
-        data = tomllib.load(src)
+    data = read_pack(path)
+    target = data.pop("target", None)
     bindings = extract.asm_global_rules(data.pop("asm_globals")) if "asm_globals" in data else {}
     for section, table in data.items():
         if section not in ("calls", "asm", "functions") or not isinstance(table, dict):
@@ -132,8 +131,10 @@ def load_pack(path):
             if not actions:
                 raise ValueError(f"empty action for {section}.{name}")
             rules[section, name] = actions
-    if not rules:
+    if not rules and target is None:
         raise ValueError("empty Flow pack")
+    if target is not None:
+        rules["target", "conventions"] = target
     return {**rules, **bindings}
 
 
@@ -193,8 +194,6 @@ def invariant(cfg, contract=None):
                 return "missing-required", None
             elif action.startswith("ban:") and action[4:] in held:
                 return "forbidden-held", None
-            elif action == "sleep" and ("spinlock" in held or "rcu" in held):
-                return "sleep-in-atomic", None
             elif action == "ret":
                 if contract is None and any(k in released and k not in entry for k in held):
                     return "leak", None
@@ -246,6 +245,7 @@ def summarize(text, rules=None, selectors=None):
     """Keep only direct call counts and small Flow inputs after each function."""
     if selectors is None:
         selectors = set()
+    conventions = rules.get(("target", "conventions"), {}) if rules else {}
     target = re.findall(r'^target (?:triple|datalayout) = .+$', text, re.M)
     records = dict(re.findall(r'^(?:attributes )?([!#]\d+) = (.+)$', text, re.M))
     records.update(TYPE_DEF.findall(text))
@@ -263,14 +263,13 @@ def summarize(text, rules=None, selectors=None):
 
         # Hash the original instructions even when the SSA lowering omits operands.
         definition, used = local_ir("\n".join([fn["header"], *fn["body"]]), records)
-        ir_hash = digest([target, definition, used])
-        projection = project(fn, rules, selectors) if rules is not None else None
+        ir_hash = digest([target, definition, used, conventions])
+        projection = project(fn, rules or {}, selectors)
         status, proof = obligation(fn, projection)
         interface = proof[2:] if proof else None
         row = dict(name=name, local=local, ir_hash=ir_hash, calls=list(calls.items()),
-                   status=status, spec_hash=digest([status, interface]), proof=proof)
-        if projection is not None:
-            row["flow_actions"] = [(b, a) for b, a in projection[0] if a != "ret"]
+                   target=conventions, status=status, spec_hash=digest([status, interface]), proof=proof)
+        row["flow_actions"] = [(b, a) for b, a in projection[0] if a != "ret"]
         yield row
 
 
@@ -302,7 +301,7 @@ def render_scan(index, proof):
     if len(inv) != cfg["n"]:
         raise ValueError("expected one invariant state per block")
     # Leave unrecognized extensions to the general renderer.
-    if any(a not in ("ret", "sleep") and not a.startswith(("acq:", "rel:", "req:", "ban:"))
+    if any(a != "ret" and not a.startswith(("acq:", "rel:", "req:", "ban:"))
            for _, a in cfg["actions"]):
         return render(index, proof)
     if has_guards(cfg):

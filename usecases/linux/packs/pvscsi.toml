@@ -26,7 +26,7 @@ restore = "x86Sti"
 pvscsi_queue = ["write", "publish", "ring"]
 pvscsi_isr = ["pvscsi_process_completion_ring"]
 pvscsi_remove = ["stop", "__pvscsi_shutdown", "pvscsi_release_resources"]
-__pvscsi_shutdown = ["drainIrq", "pvscsi_process_completion_ring"]
+__pvscsi_shutdown = ["mute", "drainIrq", "notify", "pvscsi_process_completion_ring"]
 pvscsi_release_resources = ["reclaim"]
 pvscsi_process_completion_ring = ["read"]
 
@@ -44,6 +44,22 @@ source = "pvscsi_process_request_ring(adapter);"
 function = "pvscsi_queue"
 ir = 'asm sideeffect "movl $0,$1"'
 offset = 0x3014
+width = 4
+value = 0
+[effects.mute]
+source = "pvscsi_mask_intr(adapter);"
+function = "__pvscsi_shutdown"
+ir = 'asm sideeffect "movl $0,$1"'
+offset = 0x2010
+width = 4
+value = 0
+[effects.notify]
+source = "pvscsi_process_request_ring(adapter);"
+function = "__pvscsi_shutdown"
+ir = 'asm sideeffect "movl $0,$1"'
+offset = 0x3014
+width = 4
+value = 0
 [effects.read]
 source = "while (s->cmpConsIdx != s->cmpProdIdx)"
 ir = "load i32,"
@@ -55,6 +71,8 @@ ir = "@free_irq("
 source = "ll_adapter_reset(adapter);"
 function = "__pvscsi_shutdown"
 ir = 'asm sideeffect "movl $0,$1"'
+offset = 0
+width = 4
 value = 1
 [effects.reclaim]
 source = "dma_free_coherent(&adapter->dev->dev, PAGE_SIZE,"

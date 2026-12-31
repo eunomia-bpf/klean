@@ -26,9 +26,8 @@ to Lean 4).
 Requires Lean 4 (`leanprover/lean4:v4.35.0`) and Rust (for `csyntax2sexp-rs`).
 
 ```sh
-git submodule update --init --recursive
-(cd third_party/proofcert/verifier && LEAN_NUM_THREADS=4 lake build)
-(cd third_party/proofcert/compcert-port/tools/csyntax2sexp-rs && cargo build --release)
+lake update --keep-toolchain
+(cd .lake/packages/compcertlean-verifier/compcert-port/tools/csyntax2sexp-rs && cargo build --release)
 lake build
 lake build klean
 .lake/build/bin/klean check

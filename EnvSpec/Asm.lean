@@ -9,6 +9,40 @@ namespace EnvSpec
 
 open CompCert
 
+namespace Asm
+
+/-- Syntactic classes of LLVM inline assembly. Classification alone does
+not discharge an ISA contract. -/
+inductive Kind where
+  | unknown
+  | x86LockXadd | x86LockCmpxchg | x86LockRmw
+  | x86Cli | x86Sti | x86Mfence
+  | preemptInc | preemptDec | preemptAdd | preemptSub | preemptRead
+  | armLse | armDmb | armDsb | armIsb | armIrqMask | armIrqUnmask
+  deriving Repr, BEq
+
+/-- An extracted contract obligation, located by block and zero-based instruction
+index within a function. Keep LLVM spellings, including escapes in the text key,
+the full constraint string and typed operands even for unrecognized templates. -/
+structure Site where
+  block : String
+  index : Nat
+  result : Option String
+  callbr : Bool
+  /-- Fallthrough followed by every indirect destination of a callbr. -/
+  successors : List String
+  triple : String
+  kind : Kind
+  text : String
+  flags : List String
+  constraints : String
+  clobbers : List String
+  signature : String
+  operands : List String
+  deriving Repr, BEq
+
+end Asm
+
 /-- A minimal ISA state for asm contracts: a register file of 64-bit words and a
 word-addressed memory. -/
 structure IsaState where

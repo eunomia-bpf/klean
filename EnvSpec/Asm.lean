@@ -1,13 +1,16 @@
 import CompCert.Cfrontend.Csyntax
 
-/-!
-`EF_inline_asm` discharge vocabulary: a contract ties the inline-asm text and
-signature to a small ISA model over byte arrays, so C inline-asm sites can be
-discharged by an ISA proof (ARM64/x86-64/RISC-V) instead of being assumed.
--/
+/-! Inline assembly obligations and trust boundaries. Import Klean.Isa for
+proof-bearing contracts. Extraction needs only the site representation. -/
 namespace EnvSpec
 
-open CompCert
+/-- Assumptions that require a separate audit. An unresolved entry is an
+open obligation, never evidence of an instruction effect. -/
+inductive PrivAsm where
+  | cli | sti | mfence | rdmsr | wrmsr | x86TSO
+  | dmb | dsb | isb | irqMask | irqUnmask | armLse
+  | controlTransfer | unsupportedTarget | unresolved
+  deriving Repr, BEq, DecidableEq
 
 namespace Asm
 
@@ -20,7 +23,7 @@ inductive Kind where
   | preemptInc | preemptDec | preemptAdd | preemptSub | preemptRead
   | preemptXadd | preemptCmpxchg | preemptAnd | preemptOr
   | armLse | armDmb | armDsb | armIsb | armIrqMask | armIrqUnmask
-  deriving Repr, BEq
+  deriving Repr, BEq, DecidableEq
 
 /-- An extracted contract obligation, located by block and zero-based instruction
 index within a function. Keep LLVM spellings, including escapes in the text key,
@@ -40,43 +43,60 @@ structure Site where
   clobbers : List String
   signature : String
   operands : List String
-  deriving Repr, BEq
+  deriving Repr, BEq, DecidableEq
+
+/-- Two translation units can contain identical block labels and templates. -/
+structure Key where
+  source : String
+  function : String
+  site : Site
+  deriving Repr, BEq, DecidableEq
+
+/-- An empty side-effecting LLVM statement without any input or result.
+Only clobber constraints are permitted. This asserts no hardware fence. -/
+def Site.isBarrier (s : Site) : Bool :=
+  s.kind == .emptyMemoryClobber && s.text.trimAscii.isEmpty &&
+  !s.callbr && s.successors.isEmpty && s.operands.isEmpty &&
+  s.result.isNone && s.signature == "void" && s.flags.contains "sideeffect" &&
+  s.clobbers.contains "memory" &&
+  s.constraints == String.intercalate "," (s.clobbers.map fun c => "~{" ++ c ++ "}")
+
+inductive Boundary where
+  | barrier | x86 | arm64 | trusted (reason : PrivAsm)
+  deriving Repr, BEq, DecidableEq
+
+/-- Route an extracted site before consulting the reviewed instruction
+bindings. A recognized template by itself never provides an ISA proof. -/
+def Site.boundary (s : Site) : Boundary :=
+  if s.callbr || !s.successors.isEmpty then .trusted .controlTransfer
+  else if s.isBarrier then .barrier
+  else if s.text.trimAscii.isEmpty then .trusted .unresolved
+  else
+    match s.kind with
+    | .x86Cli => .trusted .cli
+    | .x86Sti => .trusted .sti
+    | .x86Mfence => .trusted .mfence
+    | .armDmb => .trusted .dmb
+    | .armDsb => .trusted .dsb
+    | .armIsb => .trusted .isb
+    | .armIrqMask => .trusted .irqMask
+    | .armIrqUnmask => .trusted .irqUnmask
+    | .armLse => .trusted .armLse
+    | .emptyMemoryClobber => .trusted .unresolved
+    | _ =>
+      match (s.triple.splitOn "-").head? with
+      | some "x86_64" =>
+        match s.text.trimAscii.toString.toLower with
+        | "rdmsr" => .trusted .rdmsr
+        | "wrmsr" => .trusted .wrmsr
+        | "cli" => .trusted .cli
+        | "sti" => .trusted .sti
+        | "mfence" => .trusted .mfence
+        | _ => .x86
+      | some "aarch64" => if s.kind == .unknown then .arm64 else .trusted .unresolved
+      | _ => .trusted .unsupportedTarget
 
 end Asm
-
-/-- A minimal ISA state for asm contracts: a register file of 64-bit words and a
-word-addressed memory. -/
-structure IsaState where
-  regs : Nat → BitVec 64
-  mem : Nat → BitVec 8
-
-/-- An ISA contract for `EF_inline_asm text sg clobbers`: the asm text
-denotes a function from input register values to output register values and
-memory effects. -/
-structure AsmContract where
-  /-- asm text (stable key) -/
-  text : String
-  /-- formal model of the asm instruction sequence -/
-  model : IsaState → IsaState → Prop
-  /-- which argument registers the asm reads -/
-  reads : List Nat
-  /-- which result registers the asm writes -/
-  writes : List Nat
-
-/-- A set of inline-asm contracts, looked up by text. -/
-structure AsmEnv where
-  contracts : List AsmContract
-
-def AsmEnv.find? (E : AsmEnv) (text : String) : Option AsmContract :=
-  E.contracts.find? (fun c => c.text == text)
-
-/-- A C `EF_inline_asm` is discharged when its text has a contract and the
-contract's memory footprint matches the declared clobbers. -/
-def AsmEnv.discharges (E : AsmEnv) (text : String) (clobbers : List String) : Prop :=
-  ∃ c, E.find? text = some c
-
-theorem discharges_of_find {E : AsmEnv} {text : String} {c : AsmContract}
-    (h : E.find? text = some c) : E.discharges text [] := ⟨c, h⟩
 
 /-- Byte view of a CompCert machine word: 64-bit word to 8 little-endian bytes. -/
 def wordBytes (w : BitVec 64) : List (BitVec 8) :=

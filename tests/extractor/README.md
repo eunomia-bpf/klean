@@ -168,6 +168,21 @@ absent from the current pack. Adding, changing or deleting a rule refreshes
 only matching modules. Within them, the exact CFG, invariant, interface,
 definition, direct callee contracts and checker identity determine reuse.
 
+### Changes to LLVM struct layouts
+
+In the graph, `ir_hash` includes the identified types referenced by each
+function and their nested definitions. For example, widening an array
+inside a struct can move a later field while leaving the text of its
+`getelementptr` unchanged. The reader then needs a fresh check. Reordering
+type definitions or editing an unrelated type leaves the reader's hash
+unchanged.
+
+This follows Clang's one-line LLVM type definitions and preserves type
+names. An SSA value or block reference with the same spelling as a type
+can cause an extra recheck. The hash skips debug annotations and does
+not follow global variable initializers. A certificate still checks only
+the projected Flow obligation.
+
 ### Binding assembly operands to globals
 
 Pass the same TOML file to both tools with `--pack`. The extractor reads

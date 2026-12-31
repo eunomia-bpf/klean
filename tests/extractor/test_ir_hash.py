@@ -94,6 +94,67 @@ class FunctionHash(unittest.TestCase):
         ir = IR.replace("!range !5", "!custom !20") + chain
         self.assertNotEqual(fingerprint(ir), fingerprint(ir + '!2020 = !{i32 0}\n'))
 
+    def test_type_closure(self):
+        ir = '''%outer = type <{ [3 x %"part; %other"], i32 }>
+%"part; %other" = type { %0, %0 } ; %other
+%0 = type { i16 }
+%other = type { i8 }
+define ptr @lookup(ptr %p) {
+  %addr = getelementptr %outer, ptr %p, i64 0, i32 1
+  ret ptr %addr
+}
+'''
+        before = fingerprint(ir)
+        for old, new in (("i16", "i32"), ("3 x", "2 x"), ("%0, %0", "%0")):
+            self.assertNotEqual(before, fingerprint(ir.replace(old, new)))
+        self.assertEqual(before, fingerprint(ir.replace("i8", "i64")))
+        self.assertEqual(before, fingerprint(ir.replace(" ; %other", "")))
+        types, fn = ir.split("define")
+        self.assertEqual(before, fingerprint("\n".join(reversed(types.splitlines())) + "\ndefine" + fn))
+
+    def test_type_reference_context(self):
+        types = "%item = type { i16 }\n"
+        for use in ("define void @f(ptr byval(%item) %p) {\n  ret void\n}\n",
+                    "define void @f() {\n  ret void, !tag !1\n}\n!1 = !{%item zeroinitializer}\n"):
+            self.assertNotEqual(fingerprint(types + use), fingerprint(types.replace("i16", "i8") + use))
+        quoted = '''define void @"%item"(ptr %item.ptr) {
+    #dbg_value(%item zeroinitializer, !3, !DIExpression(), !4)
+  call void asm sideeffect "nop; %item", ""()
+  ret void ; %item
+}
+'''
+        self.assertEqual(fingerprint(types + quoted), fingerprint(quoted))
+
+    def test_deep_type_graph(self):
+        ir = "define void @f() {\n  %p = alloca %t0\n  ret void\n}\n"
+        ir += "".join(f"%t{i} = type {{ %t{i+1} }}\n" for i in range(2000))
+        self.assertNotEqual(fingerprint(ir + "%t2000 = type { i8 }\n"),
+                            fingerprint(ir + "%t2000 = type { i32 }\n"))
+
+    @unittest.skipUnless(shutil.which("clang"), "requires clang")
+    def test_clang_nested_layout_reuse(self):
+        source = """
+        struct inner { int words[COUNT]; };
+        struct outer { struct inner data; int x; };
+        int read_x(struct outer *p) { return p->x; }
+        int unrelated(int x) { return x; }
+        """
+        names = ["read_x", "unrelated"]
+        rules = {("functions", name): [[], []] for name in names}
+        for target in ("x86_64-linux-gnu", "aarch64-linux-gnu"):
+            with (self.subTest(target=target), tempfile.TemporaryDirectory() as tmp,
+                  closing(sqlite3.connect(":memory:")) as db):
+                path = Path(tmp) / "layout.ll"
+                for count, expected in ((1, names), (2, ["read_x"]), (1, [])):
+                    subprocess.run(["clang", "--target=" + target, "-O0", "-S", "-emit-llvm",
+                                    f"-DCOUNT={count}", "-x", "c", "-", "-o", path],
+                                   input=source, text=True, check=True)
+                    stats = Counter()
+                    units, public = cache.index(db, [("layout.c", path)], stats, rules)
+                    todo = list(cache.misses(db, units, public, {}, "test", None, stats))
+                    self.assertCountEqual([item[2] for item in todo], expected)
+                    db.executemany("INSERT INTO checked VALUES (?)", [(item[0],) for item in todo])
+
     @unittest.skipUnless(shutil.which("clang"), "requires clang")
     def test_clang_incremental(self):
         source = """

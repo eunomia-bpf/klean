@@ -59,11 +59,21 @@ Lean toolchain and packages. A successful run appends the report to the job
 summary and sets `steps.proofs.outputs.summary` to the workspace-relative
 path. A failed check returns the verifier's exit status.
 
+For LLVM targets the host also needs Python 3.10+ and Clang, or LLVM
+`opt` for explicit IR files. A completed LLVM check sets two additional
+workspace-relative outputs, `steps.proofs.outputs.flow` for the function
+verdicts and `steps.proofs.outputs.asm` for assembly sites. Either file
+can be empty. A check with findings publishes all three paths and still
+fails the step. A later step can use
+`if: ${{ always() && steps.proofs.outputs.flow != '' }}`
+to collect the files. Configuration, extraction and replay errors leave
+the outputs unset.
+
 ### Prebuilt Docker image
 
-Build from the Klean repository with BuildKit. The build runs the ring proof
-offline and discards its generated modules. To repeat it on the host checkout,
-mount the project at `/work`.
+Build from the Klean repository with BuildKit. The build verifies the ring proofs
+and LLVM example offline and discards the generated files. To repeat the
+ring check on the host checkout, mount the project at `/work`.
 
 ```sh
 docker build -t klean-verify:latest .
@@ -73,7 +83,7 @@ docker run --rm --network=none -v "$PWD/examples/ring:/work" klean-verify:latest
 For the Action, set `platform: docker` under `with` and supply the same
 image on the runner, or set `image` to a registry reference. The container
 runs without network access and writes the report and temporary files in
-the mounted project. Run the composite step tests with Python 3.9+ and PyYAML
+the mounted project. Run the composite step tests with Python 3.10+ and PyYAML
 using `python3 examples/ci/test.py` or
 `python3 examples/ci/test.py --image klean-verify:latest`.
 
@@ -168,6 +178,13 @@ does not cover C functional correctness, lock identity or assembly semantics.
 See `.klean/work/verify/flow.jsonl` for function verdicts and
 `.klean/work/verify/asm.jsonl` for `EnvSpec.Asm.Site` obligations, including
 unknown templates. Generated Lean shards live only for the run.
+
+Each `verify` run clears the previous summary and JSONL reports before
+reading the configuration, including when switching backends. Save reports
+you want to keep before rerunning. LLVM publishes the JSONL files only
+after all generated proofs pass replay and AxiomGate. If no graph can be
+certified, the completed report shows why the check failed and both modes
+return a nonzero exit status.
 
 ## License
 

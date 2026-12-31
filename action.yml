@@ -21,6 +21,12 @@ outputs:
   summary:
     description: 'Path of the generated Markdown summary relative to the workspace'
     value: ${{ steps.verify.outputs.summary }}
+  flow:
+    description: 'Workspace-relative path to completed LLVM function verdicts (JSONL)'
+    value: ${{ steps.verify.outputs.flow }}
+  asm:
+    description: 'Workspace-relative path to completed LLVM assembly obligations (JSONL)'
+    value: ${{ steps.verify.outputs.asm }}
 runs:
   using: 'composite'
   steps:
@@ -64,12 +70,21 @@ runs:
         esac
 
         cd "$project"
-        if "${command[@]}" verify --config "$CONFIG"; then
-          test -s klean-summary.md
-          cat klean-summary.md >> "$GITHUB_STEP_SUMMARY"
-          printf 'summary=%s\n' "$(realpath --relative-to="$GITHUB_WORKSPACE" klean-summary.md)" >> "$GITHUB_OUTPUT"
-        else
-          status=$?
+        # A launcher failure can happen before verify invalidates prior reports.
+        rm -f -- klean-summary.md
+        status=0
+        "${command[@]}" verify --config "$CONFIG" || status=$?
+        reports=.klean/work/verify
+        if [[ -s klean-summary.md && -f $reports/flow.jsonl && -f $reports/asm.jsonl ]]; then
+          for kind in flow asm; do
+            printf '%s=%s\n' "$kind" "$(realpath --relative-to="$GITHUB_WORKSPACE" "$reports/$kind.jsonl")" >> "$GITHUB_OUTPUT"
+          done
+        elif (( status != 0 )); then
           printf 'klean verify failed (exit %s). See the step log.\n' "$status" >> "$GITHUB_STEP_SUMMARY"
           exit "$status"
+        else
+          test -s klean-summary.md
         fi
+        cat klean-summary.md >> "$GITHUB_STEP_SUMMARY"
+        printf 'summary=%s\n' "$(realpath --relative-to="$GITHUB_WORKSPACE" klean-summary.md)" >> "$GITHUB_OUTPUT"
+        exit "$status"

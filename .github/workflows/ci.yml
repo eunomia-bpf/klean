@@ -44,6 +44,10 @@ jobs:
           test -f KleanBundle/Hex/HexProg.lean
           grep -q 'add_u32' .klean/Specs.lean
           python3 -c 'import json; m=json.load(open(".klean/manifest.json")); assert any(d["path"]=="fn:add_u32" for d in m["deps"]); assert "add_one" in m["assumed"]'
+      - name: LLVM SSA backend (extract + differential)
+        run: |
+          python3 tools/kernel_extract.py --help >/dev/null
+          python3 tests/llvm/diff_check.py /tmp/klean-llvm-diff
       - name: Compile and attack C examples
         run: |
           bash c/falsify.sh c/bounds.c c/harness_bounds.c /tmp/klean-bounds

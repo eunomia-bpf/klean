@@ -77,12 +77,11 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks both
 the general effect theorem and a concrete execution. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `ea4f404`.
-That revision checks 22 additional RIP-relative addresses beyond the
-original 6,277-site residual. Its 6,255 unsupported sites fall to 1,829.
-The 124 distinct certificates cover canonical operations, including faults
-and register identities. Local coverage is 20,240 sites (91.71%). There is
-no linked-binary or whole-machine certification of these sites.
+The aggregate compares the same ordered 22,069 sites with `622b513`.
+The 126 distinct certificates cover 20,520 local sites (92.98%).
+The remaining 1,549 sites include control-flow, ISA, privilege,
+interrupt and device gaps. All 22,069 sites still lack binary binding.
+The two machine verification tiers remain at zero for this artifact.
 
 Use `--previous-mapping old.jsonl` to compare two runs. Python checks the
 ordered site digests and preserves existing categories. Each bit of a
@@ -106,16 +105,26 @@ from an existing proof requires separate evidence.
   and platform. Each instruction is checked separately. No proof of the
   patched layout or path composition is implied. Relative transfers use
   `llvm-mc` and `llvm-objcopy` for a resolved sample displacement.
-- `x86System` counts 1,192 local interface checks separately from x86lean.
+- `x86System` counts 1,472 local interface checks separately from x86lean.
   The IF/shadow projection has a conditional `Solver.Core` proof. The
   machine-specific frame premise remains open for this artifact. CR and
   MSR operations expose typed requests, successful register effects and
   refusal. Platform access, exception handling, address translation and
   concurrency remain external. Locked CMPXCHG16B checks the aligned
   sequential outcomes with explicit support and memory access conditions.
+- The 274 flags saves use PUSHFQ followed by register POP. The proof
+  preserves the stack write and restores RSP assuming a successful stack
+  access with no intervening write. The six INVLPG sites invalidate
+  translations with the same platform page key on the issuing CPU.
+  Remote TLBs remain unchanged. Bind page keys, CR invalidation policy,
+  register indices and virtual memory to the actual platform separately.
+- The mapping records `compiler_barrier` and `binary_binding` per site.
+  A memory clobber emits a compiler marker even for an empty template.
+  A hardware event may precede this marker. The marker alone does not
+  retire an instruction, consume an interrupt shadow or order hardware.
 - `ud2` checks the intentional stop. It gives no evidence of a normal
-  return. The disjoint residual categories classify the first unsupported
-  operation. Missing binary binding applies independently to all sites.
+  return. The disjoint residual categories identify a primary local
+  blocker per template. Missing binary binding applies independently to all sites.
 
 The scoreboard at `50d2d11` joined the continuation of a multiline
 `callbr` with the rest of the function. The ordered subsequence ending at

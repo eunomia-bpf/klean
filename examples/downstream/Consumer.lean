@@ -47,11 +47,26 @@ theorem frameRequired {P : Solver.Core.Platform} (M : Solver.Core.MachineSemanti
 open Solver.EndToEnd in
 theorem rejectNewSlot : checkMonotonic [(3, 1), (0, 2)] = false := by decide +kernel
 
+open Solver.Core Solver.Isa Solver.Machine.Arch.X86 in
+theorem maskSafe {p : Platform} (cfg : Config) (i : CpuId) (init : MachineState (platform p))
+    (start : (!(irqProjection i init).2 || (irqProjection i init).1) = true) :
+    ∀ s, Reachable (CpuRule.machine (maskRule cfg)) init s →
+      (irqProjection i s).2 = true → (irqProjection i s).1 = true :=
+  Klean.Isa.System.shadow_reachable (irqProjection i) start ⟨mask_frame cfg i, trivial⟩
+
+open Solver.Core Solver.Isa in
+theorem armNopTrace (p : Platform) (site : EnvSpec.Asm.Site)
+    {s t : MachineState (Solver.Machine.Arch.Arm.platform p)} {tr : Trace}
+    (h : Steps (CpuRule.machine (armRule site 0xd503201f stepi)) s tr t) :
+    Steps (CpuRule.machine (armRule site 0xd503201f (fun a => write_pc (read_pc a + 4) a))) s tr t :=
+  CpuRule.refine_steps (fun i c l d step =>
+    (arm_effect site Klean.Isa.IsaDischarge.armNop i c l d step).1) h
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult,
-      ``frameRequired, ``rejectNewSlot] do
+      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

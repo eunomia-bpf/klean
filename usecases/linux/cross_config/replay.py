@@ -1,6 +1,7 @@
 """Match the lock probes by LLVM call, parameter identity and x86 IRQ site."""
 
 from collections import Counter
+from itertools import product
 import json
 from pathlib import Path
 import shlex
@@ -121,6 +122,7 @@ def extract(work, options, command):
     traces, violations, missing = {}, {}, {}
     attempts = {}
     smp = options.get("CONFIG_SMP") == "y"
+    bpf = options.get("CONFIG_BPF_SYSCALL") == "y"
     slots = {}
     for fn in kernel_extract.iter_functions(ir.read_text()):
         name = fn["name"]
@@ -169,16 +171,26 @@ def extract(work, options, command):
         if guards:
             raise ValueError(f"{name}: missing guard with IRQs masked at entry")
         masked_entry[name] = dict(exit_masked=exit_mask, sleep_in_atomic=conflicts)
-    return dict(preempt_rt=rt, smp=smp, percpu=slots, forbid_while=atomic, traces=traces, trylock=attempts,
+    return dict(preempt_rt=rt, smp=smp, bpf_syscall=bpf, percpu=slots, forbid_while=atomic,
+                traces=traces, trylock=attempts,
                 sleep_in_atomic=violations, missing_required=missing, masked_entry=masked_entry)
 
 
+def check_matrix(reports):
+    """Compare all lock observations at fixed RT and SMP settings."""
+    missing = set(product((False, True), repeat=3))
+    evidence = {}
+    for report in reports:
+        row = report.copy()
+        rt, smp, bpf = (row.pop(k) for k in ("preempt_rt", "smp", "bpf_syscall"))
+        missing.discard((rt, smp, bpf))
+        if evidence.setdefault((rt, smp), row) != row:
+            raise ValueError(f"lock evidence differs for RT={rt}, SMP={smp}")
+    if missing:
+        raise ValueError(f"missing (RT, SMP, BPF syscall) combinations: {sorted(missing)}")
+
+
 def prove(reports):
-    # Keep names attached to the traces and independently replay both findings.
-    if {r["preempt_rt"] for r in reports} != {False, True}:
-        raise ValueError("both RT and non-RT traces are required")
-    if {r["smp"] for r in reports} != {False, True}:
-        raise ValueError("both SMP and UP traces are required")
     source = (HERE / "Invariance.lean").read_text() + "\nopen LinuxLocks\n"
     names = PACK["probes"].keys()
     for i, report in enumerate(reports):
@@ -197,6 +209,8 @@ def prove(reports):
         if t.keys() != names or (conflicts.keys() | missing.keys()) - names:
             raise ValueError("inconsistent lock probe coverage")
         rt = json.dumps(report["preempt_rt"])
+        smp = json.dumps(report["smp"])
+        bpf = json.dumps(report["bpf_syscall"])
         observed = ", ".join(f"({json.dumps(n)}, {json.dumps(t[n])})" for n in names)
         findings = ", ".join(f"({json.dumps(n)}, {json.dumps(conflicts.get(n, []))}, "
                              f"{json.dumps(missing.get(n, []))})" for n in names)
@@ -213,15 +227,28 @@ def prove(reports):
                                              row["missing_required"]])) + ")"
             for name in PACK["trylock"]["probes"] for row in attempts[name])
         source += f"""
-theorem extracted_{i} : atomicKinds {rt} = {json.dumps(report['forbid_while'])} ∧
-    probes {rt} = [{observed}] ∧ findings {rt} = [{findings}] ∧
-    maskedFindings {rt} = [{callers}] ∧
-    tryFindings {rt} = [{paths}] ∧
-    slotFindings {rt} {json.dumps(report['smp'])} = [{slot_rows}] := by
-  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+def row_{i} : Sample :=
+  ({rt}, {smp}, {bpf}, ⟨{json.dumps(report["forbid_while"])}, [{observed}], [{findings}],
+    [{callers}], [{paths}], [{slot_rows}]⟩)
+
+theorem extracted_{i} : row_{i} = ({rt}, {smp}, {bpf}, expected {rt} {smp}) := by rfl
+"""
+    rows = ", ".join(f"row_{i}" for i in range(len(reports)))
+    equalities = ", ".join(f"extracted_{i}" for i in range(len(reports)))
+    source += f"""
+theorem extracted_matrix : Matrix [{rows}] := by
+  intro rt smp bpf e
+  simp only [{equalities}]
+  cases rt <;> cases smp <;> cases bpf <;> simp
+
+theorem extracted_bpf (rt smp : Bool) :
+    ∃ e, (rt, smp, true, e) ∈ [{rows}] ∧ (rt, smp, false, e) ∈ [{rows}] :=
+  bpf_invariant extracted_matrix rt smp
+
 open Lean in
 #eval show CoreM Unit from do
-  unless Klean.constantOk (← getEnv) ``extracted_{i} do throwError "AxiomGate failed"
+  for c in [``extracted_matrix, ``extracted_bpf] do
+    unless Klean.constantOk (← getEnv) c do throwError "AxiomGate failed on {{c}}"
 """
     subprocess.run(["lake", "env", "lean", "--stdin"], input=source, text=True,
                    stdout=sys.stderr, cwd=ROOT, check=True)

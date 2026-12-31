@@ -97,8 +97,8 @@ same verification. Reuse these paths with `--linux-src` and `--build-dir`.
 ## Compare configurations
 
 All profiles start with `make ARCH=x86 LLVM=1 tinyconfig`. The script merges
-the original [boot fragment](configs/minimal-boot.fragment), then an optional
-overlay, and runs `olddefconfig` before building `bzImage`.
+the original [boot fragment](configs/minimal-boot.fragment), then the selected
+overlays, and runs `olddefconfig` before building `bzImage`.
 
 | Profile | Requested features |
 | --- | --- |
@@ -109,6 +109,17 @@ overlay, and runs `olddefconfig` before building `bzImage`.
 | `up` | SMP disabled, debug spinlocks to preserve out-of-line lock calls |
 | `preempt-rt` | Expert options and real-time preemption |
 | `no-bpf` | BPF syscall and BPF disabled |
+| `up-preempt-rt` | UP with debug spinlocks and real-time preemption |
+| `up-no-bpf` | UP without BPF |
+| `preempt-rt-no-bpf` | SMP with real-time preemption and no BPF |
+| `up-preempt-rt-no-bpf` | UP with real-time preemption and no BPF |
+
+The last four profiles combine existing fragments in the order listed in
+[linux-pin.json](linux-pin.json). Together with `minimal-boot`, `up`,
+`preempt-rt` and `no-bpf`, they cover all eight combinations of
+`CONFIG_PREEMPT_RT`, `CONFIG_SMP` and `CONFIG_BPF_SYSCALL`. The network,
+filesystem and eight-CPU profiles provide three more samples of the
+non-RT SMP case with BPF syscalls enabled.
 
 ### Compare the shared files without rebuilding
 
@@ -127,8 +138,8 @@ layout can change. The scratch include directory takes precedence for
 `autoconf.h` and `bounds.h`. Other generated headers and compiler flags
 stay fixed. The comparison covers six shared files in seccomp, process
 creation, filesystems and memory management. It also includes BPF core and
-syscall code when enabled. The `no-bpf` delta counts functions in the two
-omitted files as removed. Newly selected files are outside the sample.
+syscall code when enabled. With BPF disabled the delta counts functions
+in the two omitted files as removed. Newly selected files are outside the sample.
 The replay builds no kernel images.
 
 Each `fixed-sample` JSON line lists the sources, Clang version, original
@@ -138,6 +149,22 @@ profile. The former compares assigned Kconfig values. The latter matches
 functions by file and name and counts additions, removals and changes to
 the extractor's canonical IR hashes. A changed hash alone says nothing
 about behavioral equivalence.
+
+### Matrix coverage and BPF invariance
+
+The comparison reads `locks.preempt_rt`, `locks.smp` and
+`locks.bpf_syscall` from resolved settings. After processing all profiles,
+it rejects missing combinations and differences in lock traces or findings
+at fixed RT and SMP settings. Repeating a profile cannot fill a missing
+combination. Check the exit status even if every JSON line is present.
+
+With `--lean`, `extracted_matrix` proves that a row occurs in the extracted
+list exactly when its evidence equals the expected Flow results for its RT
+and SMP settings. This checks every row, including repeated settings.
+`bpf_invariant` then gives a common set of lock observations with BPF
+syscalls enabled and disabled for each RT and SMP pair. The claim covers
+the projected probes in this sample. Other options can change alongside
+these switches, and the proof assumes the configuration and LLVM extraction.
 
 ### Lock invariance across profiles
 
@@ -187,10 +214,10 @@ even though the raw lock has been released.
 Each report includes `bounds` and `locks`. Under `locks`, `missing_required`
 records the unsatisfied IRQ guard separately from `sleep_in_atomic`.
 On RT, `raw_irqsave_then_spin` reports both `raw` and `irq` at the potentially
-blocking acquisition. With `--lean`, the script checks all 91 named traces,
+blocking acquisition. With `--lean`, the script checks all 143 named traces,
 atomic kinds and findings against [the proofs](cross_config/Invariance.lean)
 after writing the JSON lines. Check the command's exit status. Without
-`--lean`, the reports contain extraction results only.
+`--lean`, the comparison checks the extracted rows without proof replay.
 
 The proofs check each atomic kind separately using `Klean.Flow`. For enabled
 entry, certificates imply exclusion safety and empty exit state. For a forbidden
@@ -217,7 +244,7 @@ separately. All four guarded calls find IRQs masked in this replay.
 For a raw `_irq` pair, `mask:irq` sets the mask even when already set and
 `enable:irq` clears it unconditionally. The ordinary pair does the same on
 non-RT. On RT both ordinary pairs leave the mask untouched, so the caller's
-mask excludes their potentially blocking acquisition. Lean checks the 28
+mask excludes their potentially blocking acquisition. Lean checks the 44
 additional entry cases and proves exactly when a `checkInvH` certificate
 can preserve that token without a sleep conflict. This requires a raw
 `irqsave` pair on RT. Either `irqsave` pair works on non-RT.
@@ -238,7 +265,7 @@ unlock. For the five-block x86 layout it also checks the flags read before
 
 `locks.trylock` reports four rows per probe covering both entry masks and
 both outcomes. Each row includes the basic block indices, projected trace,
-return mask and any missing IRQ guard. Lean checks all 56 rows across seven
+return mask and any missing IRQ guard. Lean checks all 88 rows across eleven
 profiles. It proves that the lock and mask effects alone preserve the entry
 state on every path. With the guard included, only a successful ordinary RT
 attempt with IRQs enabled on entry lacks a preserving Flow certificate.
@@ -256,20 +283,20 @@ call that expects the current CPU's slot. On SMP, the
 `this_cpu_off`, the addition of the slot base and the pointer cast through
 to the call operand. On UP, the call receives `@probe_slot` directly.
 
-| Lookup and use | SMP, non-RT | SMP, RT | UP, non-RT |
-| --- | --- | --- | --- |
-| Both under one raw or ordinary lock | Pass | Pass | Pass |
-| Look up under nested locks, release the inner raw lock, use under the outer ordinary lock | Pass | Pass | Pass |
-| Release and reacquire the ordinary lock between lookup and use | Pin lost | Pin lost | Pass |
-| Change locks in either direction with an unpinned gap | Pin lost | Pin lost | Pass |
-| Disable migration across raw unlock and ordinary lock | Pass | Pass | Pass |
-| Disable migration after raw unlock or enable it before ordinary lock | Pin lost | Pin lost | Pass |
-| Take the raw lock before releasing the ordinary lock | Pass | Pass | Pass |
-| Take the ordinary lock before releasing the raw lock, with or without migration disabled | Pass | May sleep under raw lock | Pass |
-| Look up after releasing either lock and acquiring the ordinary lock | Pass | Pass | Pass |
+| Lookup and use | SMP, non-RT | SMP, RT | UP, non-RT | UP, RT |
+| --- | --- | --- | --- | --- |
+| Both under one raw or ordinary lock | Pass | Pass | Pass | Pass |
+| Look up under nested locks, release the inner raw lock, use under the outer ordinary lock | Pass | Pass | Pass | Pass |
+| Release and reacquire the ordinary lock between lookup and use | Pin lost | Pin lost | Pass | Pass |
+| Change locks in either direction with an unpinned gap | Pin lost | Pin lost | Pass | Pass |
+| Disable migration across raw unlock and ordinary lock | Pass | Pass | Pass | Pass |
+| Disable migration after raw unlock or enable it before ordinary lock | Pin lost | Pin lost | Pass | Pass |
+| Take the raw lock before releasing the ordinary lock | Pass | Pass | Pass | Pass |
+| Take the ordinary lock before releasing the raw lock, with or without migration disabled | Pass | May sleep under raw lock | Pass | May sleep under raw lock |
+| Look up after releasing either lock and acquiring the ordinary lock | Pass | Pass | Pass | Pass |
 
-`locks.smp` records the resolved mode. Each of the 98 `locks.percpu` rows
-across the seven profiles reports `pin_lost` and `sleep_in_atomic`
+`locks.smp` records the resolved mode. Each of the 154 `locks.percpu` rows
+across the eleven profiles reports `pin_lost` and `sleep_in_atomic`
 separately. Both lock kinds prevent migration while held. An ordinary RT
 lock allows preemption and can block on acquisition. Lean tracks one pin
 shared by locks and explicit migration control. On SMP, lookup exchanges
@@ -320,8 +347,8 @@ lock pairs.
 
 Each `idr_graphs` entry records the control-flow edges and ordered lock,
 access, unlock and return sites. The comparison requires these projections
-to match the minimal profile wherever BPF syscalls are enabled. The
-`no-bpf` profile omits the file and reports an empty object.
+to match the minimal profile wherever BPF syscalls are enabled. All four
+profiles without BPF omit the file and report an empty object.
 
 With `--lean`, each extracted graph must equal one of the three
 [checked graphs](cross_config/Idr.lean). Each `idr_remove` and
@@ -330,7 +357,7 @@ precondition check. Only an actual RT acquisition introduces a potential
 sleep. Starting with no locks held, Flow proves that every finite walk
 from entry satisfies these checks and every return leaves the lock
 released. This covers any number of iterator retries. On the pinned
-sample, six enabled profiles give 36 graphs with 47 edges per profile.
+sample, seven enabled profiles give 42 graphs with 47 edges per profile.
 
 The same graphs are also checked with a raw lock held or IRQs masked
 throughout the call. Both contexts forbid sleep. A separate token tracks
@@ -361,7 +388,7 @@ a new graph proof.
 ### Map lookup with different unlock sites
 
 The same sample checks `bpf_map_get_fd_by_id` separately. Its
-`map_fd_graph` has 10 blocks and 15 edges in each of the six enabled
+`map_fd_graph` has 10 blocks and 15 edges in each of the seven enabled
 profiles. The field is `null` with BPF syscalls disabled. The two compiled
 layouts have different control flow.
 
@@ -427,7 +454,8 @@ flock "${BUILD_LOCK:-$HOME/build.lock}" usecases/linux/scripts/fetch-and-verify.
   --fetch "$HOME/linux-check" --initrd "$INITRD" \
   --profile minimal-boot --profile smp --profile up --profile preempt-rt \
   --profile bpf-seccomp-net --profile fs-mm-debug --profile no-bpf \
-  > /tmp/linux-profiles.jsonl
+  --profile up-preempt-rt --profile up-no-bpf --profile preempt-rt-no-bpf \
+  --profile up-preempt-rt-no-bpf > /tmp/linux-profiles.jsonl
 ```
 
 Each successful verification writes one JSON line before the next build.

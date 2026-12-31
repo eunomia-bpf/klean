@@ -431,6 +431,28 @@ def findings (rt : Bool) : List (String × List String × List String) :=
     let conflicts := (atomicKinds rt).filter fun k => !foldExcludes (project k t) [0] []
     (name, conflicts, if missingGuard t then ["irq"] else [])
 
+structure LockEvidence where
+  atomic : List String
+  traces : List (String × Trace)
+  violations : List (String × List String × List String)
+  masked : List (String × Trace × Bool × List String)
+  attempts : List (String × Bool × Bool × List Nat × Trace × Bool × List String)
+  slots : List (String × Trace × Bool × List String)
+
+def expected (rt smp : Bool) : LockEvidence :=
+  ⟨atomicKinds rt, probes rt, findings rt, maskedFindings rt, tryFindings rt, slotFindings rt smp⟩
+
+abbrev Sample := Bool × Bool × Bool × LockEvidence
+
+/-- Both directions matter. Every mode occurs, and every observation for
+that mode agrees with the Flow results, including duplicate modes. -/
+def Matrix (rows : List Sample) : Prop :=
+  ∀ rt smp bpf e, (rt, smp, bpf, e) ∈ rows ↔ e = expected rt smp
+
+theorem bpf_invariant {rows : List Sample} (h : Matrix rows) (rt smp : Bool) :
+    ∃ e, (rt, smp, true, e) ∈ rows ∧ (rt, smp, false, e) ∈ rows :=
+  ⟨expected rt smp, (h ..).mpr rfl, (h ..).mpr rfl⟩
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
@@ -441,7 +463,7 @@ open Lean in
             ``irq_then_raw_irqsave, ``spin_after_raw_irqrestore, ``raw_irq_guard, ``spin_irq_guard,
             ``masked_effects, ``masked_preservation, ``try_restores, ``try_guard,
             ``relock_loses_pin, ``slot_certified, ``handoff_effects, ``handoff_certified,
-            ``raw_to_spin_rt, ``raw_to_spin_portable] do
+            ``raw_to_spin_rt, ``raw_to_spin_portable, ``bpf_invariant] do
     unless Klean.constantOk env c do throwError "AxiomGate failed on {c}"
 
 end LinuxLocks

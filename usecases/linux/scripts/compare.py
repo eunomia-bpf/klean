@@ -118,7 +118,7 @@ def main():
     clang = subprocess.check_output(["clang", "--version"], text=True).splitlines()[0]
     reports = []
     idr_reports = []
-    profiles = list(verify.PIN["fragments"])
+    profiles = list(verify.PROFILES)
     profiles.remove("minimal-boot")
     for profile in ["minimal-boot", *profiles]:
         with tempfile.TemporaryDirectory(prefix="klean-sample-") as temp:
@@ -154,6 +154,7 @@ def main():
                 "options_vs_minimal": delta(base_options, options),
                 "functions_vs_minimal": delta(base_hashes, hashes), **result,
             }), flush=True)
+    replay.check_matrix(reports)
     if args.lean:
         replay.prove(reports)
         idr.prove(idr_reports)

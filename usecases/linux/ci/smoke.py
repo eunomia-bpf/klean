@@ -23,7 +23,7 @@ import kernel_extract
 def check_sequence(directory):
     # Dry-run the build commands without a kernel checkout or network access.
     root = directory / "fresh"
-    profiles = list(verify.PIN["fragments"])
+    profiles = verify.PROFILES
     with patch.object(verify, "run") as run, patch.object(verify, "check_source"):
         builds = verify.build_profiles(root, profiles, 2)
         for index, (name, build) in enumerate(zip(profiles, builds, strict=True)):
@@ -53,7 +53,7 @@ def check_profiles(directory, lean):
     header.parent.mkdir(parents=True)
     config = directory / ".config"
     checks = unittest.TestCase()
-    for profile in verify.PIN["fragments"]:
+    for profile in verify.PROFILES:
         options = {}
         for path in verify.profile_fragments(profile):
             options.update(verify.settings(path))
@@ -73,11 +73,13 @@ def check_profiles(directory, lean):
         functions = {fn["name"]: fn for fn in
                      kernel_extract.iter_functions((directory / "locks.ll").read_text())}
         check_trylock(functions, report)
-        check_percpu(functions, report, profile != "up")
+        overlays = verify.PIN["combinations"].get(profile, [profile])
+        check_percpu(functions, report, "up" not in overlays)
+        assert report["bpf_syscall"] == ("no-bpf" not in overlays)
         reports.append(report)
         expected = {"raw_sleep": ["raw"]}
         missing = {}
-        rt = profile == "preempt-rt"
+        rt = "preempt-rt" in overlays
         if rt:
             expected.update(raw_then_spin=["raw"], irq_then_spin=["irq"],
                             raw_irqsave_then_spin=["raw", "irq"],
@@ -102,6 +104,18 @@ def check_profiles(directory, lean):
                 verify.check_config(directory, "no-bpf")
             with checks.assertRaisesRegex(ValueError, "CONFIG_NET"):
                 verify.check_config(directory, "bpf-seccomp-net")
+    replay.check_matrix(reports)
+    # A duplicate can preserve the report count and both values of every
+    # flag while omitting an entire combination.
+    for i, profile in enumerate(verify.PROFILES):
+        if profile in verify.PIN["combinations"]:
+            with checks.assertRaisesRegex(ValueError, "missing .* combinations"):
+                replay.check_matrix(reports[:i] + reports[i + 1:] + [reports[0]])
+    changed = deepcopy(reports)
+    up_rt = changed[verify.PROFILES.index("up-preempt-rt-no-bpf")]
+    up_rt["percpu"]["raw_to_spin_overlap"]["sleep_in_atomic"] = []
+    with checks.assertRaisesRegex(ValueError, "lock evidence differs"):
+        replay.check_matrix(changed)
     if lean:
         replay.prove(reports)
     assert verify.check_config(directory, None)["profile"] is None

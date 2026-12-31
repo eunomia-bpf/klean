@@ -60,6 +60,19 @@ ACQ = {
     "rcu_read_lock": "rcu", "rcu_read_lock_bh": "rcu",
     "down_read": "rwsem", "down_write": "rwsem",
 }
+REFINC = {"refcount_inc", "refcount_inc_not_zero", "kref_get"}
+REFDEC = {"refcount_dec_and_test", "refcount_dec", "kref_put"}
+SLEEP = {
+    "schedule", "__schedule", "schedule_timeout", "schedule_timeout_uninterruptible",
+    "schedule_timeout_interruptible", "schedule_timeout_killable", "schedule_hrtimeout",
+    "schedule_hrtimeout_range", "schedule_hrtimeout_range_clock",
+    "msleep", "msleep_interruptible", "usleep_range", "usleep_range_state",
+    "might_sleep", "__might_sleep", "__might_resched", "cond_resched",
+    "cond_resched_lock", "cond_resched_rwlock_read", "cond_resched_rwlock_write",
+    "_copy_from_user", "_copy_to_user", "copy_from_user_nofault", "copy_to_user_nofault",
+    "do_nanosleep", "io_schedule", "io_schedule_timeout", "schedule_preempt_disabled",
+}
+
 REL = {
     "_raw_spin_unlock": "spinlock", "_raw_spin_unlock_irq": "spinlock",
     "_raw_spin_unlock_irqrestore": "spinlock", "_raw_spin_unlock_bh": "spinlock",
@@ -88,6 +101,12 @@ def cfg_of_fn(fn):
                     actions.append((bi_n, "acq:" + ACQ[c]))
                 elif c in REL:
                     actions.append((bi_n, "rel:" + REL[c]))
+                elif c in SLEEP:
+                    actions.append((bi_n, "sleep"))
+                elif c in REFINC:
+                    actions.append((bi_n, "acq:refcount"))
+                elif c in REFDEC:
+                    actions.append((bi_n, "rel:refcount"))
             if op in ("br", "cbr", "switch", "callbr", "ret", "unreachable"):
                 if op == "br":
                     t = ins["target"].lstrip("%")
@@ -186,6 +205,9 @@ def main():
                     if k not in h:
                         return None, ret
                     h = [x for x in h if x != k]
+                elif a == "sleep":
+                    if "spinlock" in h or "rcu" in h:
+                        return None, ret
             return tuple(h), ret
 
         # kinds acquired but never released in this function are "held on return"
@@ -202,7 +224,20 @@ def main():
             for h in list(inv[b]):
                 h1, ret = step_block(b, h)
                 if h1 is None:
-                    bad = ("release-unheld", b)
+                    # distinguish sleep-in-atomic from release-unheld
+                    hh = list(h); kind = "release-unheld"
+                    for a in acts[b]:
+                        if a.startswith("acq:"):
+                            hh = [a[4:]] + hh
+                        elif a.startswith("rel:"):
+                            k = a[4:]
+                            if k not in hh:
+                                kind = "release-unheld"; break
+                            hh = [x for x in hh if x != k]
+                        elif a == "sleep":
+                            if "spinlock" in hh or "rcu" in hh:
+                                kind = "sleep-in-atomic"; break
+                    bad = (kind, b)
                     break
                 if ret:
                     leaked = [k for k in h1 if k not in h0 and k not in hold_on_return]
@@ -270,11 +305,12 @@ def main():
     certs = []
     for f in files:
         txt = open(f, errors="replace").read()
-        if "lock" not in txt and "rcu_read" not in txt:
+        if not any(w in txt for w in ("lock", "rcu_read", "_copy_from_user", "_copy_to_user", "schedule", "might_sleep", "kmalloc")):
             continue
         for fn in K.parse_ll(txt):
             cfg = cfg_of_fn(fn)
-            if not any(a.startswith("acq:") or a.startswith("rel:") for _, a in cfg["actions"]):
+            if not any(a.startswith("acq:") or a.startswith("rel:") or a == "sleep"
+                       for _, a in cfg["actions"]):
                 continue
             eh = entry_held(cfg)
             v, cert = py_balance_leak(cfg)

@@ -51,6 +51,36 @@ def constantOk (env : Environment) (c : Name) : Bool :=
 def badAxiomsOf (env : Environment) (cs : List Name) : Array Name :=
   cs.foldl (fun acc c => acc ++ (checkConstant env c).2.2) #[]
 
+/-! ## Forbidden proof constructs
+
+`native_decide`/`bv_decide` are checked textually on module source as well: they
+can produce proofs whose axioms are standard, so the axiom set alone does not
+distinguish them.  `sorry`/`admit` are rejected both textually and via
+`sorryAx`; `axiom`/`opaque` are rejected via `collectAxiomsOf`. -/
+
+/-- Strip `--` line comments from a piece of Lean source (approximate, adequate
+for the tactic tokens we forbid). -/
+def stripComments (s : String) : String :=
+  String.intercalate "\n" (s.splitOn "\n" |>.map fun line =>
+    match line.splitOn "--" with
+    | x :: _ => x
+    | [] => "")
+
+/-- Tokens forbidden in proof modules (outside `AxiomSelftest.lean`). -/
+def forbiddenTokens : List String :=
+  ["sorry", "admit", "native_decide", "bv_decide"]
+
+/-- `opaque` declarations in project sources (standard library uses opaque). -/
+def scanOpaque (s : String) : Bool :=
+  let code := stripComments s
+  (code.splitOn "opaque ").length > 1
+
+/-- Find forbidden tokens in a proof module's source, one entry per hit. -/
+def scanForbidden (s : String) : List String :=
+  let code := stripComments s
+  (forbiddenTokens.filter (fun tok => (code.splitOn tok).length > 1))
+    |>.map (fun tok => tok)
+
 /-! ## Vacuity checks -/
 
 /-- Strip leading lambdas from a predicate expression. -/

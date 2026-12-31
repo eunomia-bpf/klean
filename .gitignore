@@ -12,3 +12,6 @@ __pycache__/
 *.pyc
 .klean/work/
 .klean/bundle/
+examples/multi/.klean/work/
+proofs/ast-hashes.json
+klean-summary.md

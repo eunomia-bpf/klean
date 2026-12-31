@@ -72,16 +72,24 @@ def check_profiles(directory, lean):
         reports.append(report)
         expected = {"raw_sleep": ["raw"]}
         missing = {}
-        if profile == "preempt-rt":
+        rt = profile == "preempt-rt"
+        if rt:
             expected.update(raw_then_spin=["raw"], irq_then_spin=["irq"],
                             raw_irqsave_then_spin=["raw", "irq"],
                             spin_after_raw_irqrestore=["irq"])
             missing["spin_irqsave_guard"] = ["irq"]
+            missing["spin_irq_guard"] = ["irq"]
             missing["spin_irqsave_then_raw_irqsave"] = ["irq"]
             with checks.assertRaisesRegex(ValueError, "unexpected plain operation"):
                 replay.extract(directory, {}, command)
         assert report["sleep_in_atomic"] == expected
         assert report["missing_required"] == missing
+        assert report["masked_entry"] == {
+            "raw_irqsave_guard": dict(exit_masked=True, sleep_in_atomic=[]),
+            "spin_irqsave_guard": dict(exit_masked=True, sleep_in_atomic=["irq"] if rt else []),
+            "raw_irq_guard": dict(exit_masked=False, sleep_in_atomic=[]),
+            "spin_irq_guard": dict(exit_masked=rt, sleep_in_atomic=["irq"] if rt else []),
+        }
         if profile == "minimal-boot":
             with checks.assertRaisesRegex(ValueError, "CONFIG_SMP"):
                 verify.check_config(directory, "up")
@@ -121,6 +129,23 @@ entry:
             project(ir.replace(restore, replacement))
     with unittest.TestCase().assertRaisesRegex(ValueError, "missing IRQ restore"):
         project(ir.replace(restore, ""))
+
+
+def check_irq_pair(directory):
+    # The wrong pair has the same guard and exit mask for an enabled caller.
+    # Reject the substitution before replaying it for a masked caller.
+    ir = """define void @raw_irq_guard(ptr %raw) {
+entry:
+  %flags = call i64 @_raw_spin_lock_irqsave(ptr %raw)
+  call void @requires_irqs_disabled()
+  call void @_raw_spin_unlock_irqrestore(ptr %raw, i64 %flags)
+  ret void
+}
+"""
+    (directory / "locks.ll").write_text(ir)
+    with patch.object(kernel_extract, "emit_ll", return_value=(0, "")):
+        with unittest.TestCase().assertRaisesRegex(ValueError, "unexpected trace for raw_irq_guard"):
+            replay.extract(directory, {}, [])
 
 
 def check_nested_irqsave():
@@ -421,6 +446,7 @@ if __name__ == "__main__":
         check_sequence(Path(temp))
         check_profiles(Path(temp), args.lean)
         check_irqsave()
+        check_irq_pair(Path(temp))
         check_nested_irqsave()
         check_pillars(Path(temp))
         check_idr(Path(temp), args.lean)

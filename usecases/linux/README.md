@@ -163,8 +163,10 @@ fail the replay.
 | Nest raw `irqsave` inside ordinary `irqsave` and check IRQs before and after the inner restore | Pass | Reject after restore |
 | Disable IRQs, take and restore a raw lock, check IRQs, then enable IRQs before sleeping | Pass | Pass |
 | Disable IRQs, take and restore a raw lock, then acquire an ordinary lock before enabling IRQs | Pass | Reject |
+| Require masked IRQs under `raw_spin_lock_irq` | Pass | Pass |
+| Require masked IRQs under `spin_lock_irq` | Pass | Reject |
 
-The probes enter with hard IRQs enabled. On non-RT, both `irqsave` forms
+The table assumes hard IRQs enabled at entry. On non-RT, both `irqsave` forms
 mask them. On RT, only the raw form does. The ordinary form lowers to
 `rt_spin_lock` and `rt_spin_unlock`. The pair alone passes, but it cannot
 establish the precondition of `requires_irqs_disabled()`, a nonblocking
@@ -185,19 +187,40 @@ even though the raw lock has been released.
 Each report includes `bounds` and `locks`. Under `locks`, `missing_required`
 records the unsatisfied IRQ guard separately from `sleep_in_atomic`.
 On RT, `raw_irqsave_then_spin` reports both `raw` and `irq` at the potentially
-blocking acquisition. With `--lean`, the script checks all 77 named traces,
-atomic kinds and both findings against [the proofs](cross_config/Invariance.lean)
+blocking acquisition. With `--lean`, the script checks all 91 named traces,
+atomic kinds and findings against [the proofs](cross_config/Invariance.lean)
 after writing the JSON lines. Check the command's exit status. Without
 `--lean`, the reports contain extraction results only.
 
-The proofs check each atomic kind separately using `Klean.Flow`. Successful
-certificates imply exclusion safety and empty exit state. For a forbidden
+The proofs check each atomic kind separately using `Klean.Flow`. For enabled
+entry, certificates imply exclusion safety and empty exit state. For a forbidden
 order, a failing replay rules out **every** certificate. The scope is the
-eleven straight-line probes with one lock per kind and up to two nested
+thirteen straight-line probes with one lock per kind and up to two nested
 IRQ intervals. The C compiler, IR extraction and mapping from calls to actions
 are trusted. The separate `flow` counts for
 the sampled kernel files use the general scanner, which does not recognize
 `rt_spin_lock`. A lower RT count can reflect that difference in coverage.
+
+### Callers that already masked hard IRQs
+
+The script replays four of the same traces with the caller's IRQ token held.
+Each `locks.masked_entry` record reports `exit_masked` and `sleep_in_atomic`
+separately. All four guarded calls find IRQs masked in this replay.
+
+| Lock pair around the guard | Non-RT | RT |
+| --- | --- | --- |
+| Raw `irqsave` and `irqrestore` | Preserves mask | Preserves mask |
+| Ordinary `irqsave` and `irqrestore` | Preserves mask | Preserves mask, may block |
+| Raw `_irq` | Enables IRQs on return | Enables IRQs on return |
+| Ordinary `_irq` | Enables IRQs on return | Preserves mask, may block |
+
+For a raw `_irq` pair, `mask:irq` sets the mask even when already set and
+`enable:irq` clears it unconditionally. The ordinary pair does the same on
+non-RT. On RT both ordinary pairs leave the mask untouched, so the caller's
+mask excludes their potentially blocking acquisition. Lean checks the 28
+additional entry cases and proves exactly when a `checkInvH` certificate
+can preserve that token without a sleep conflict. This requires a raw
+`irqsave` pair on RT. Either `irqsave` pair works on non-RT.
 
 ### BPF ID operations across profiles
 

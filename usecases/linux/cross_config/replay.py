@@ -50,6 +50,14 @@ def events(fn, spec, resources):
             if len(args) != 1 or args[0] not in params:
                 raise ValueError(f"unexpected arguments to {symbol}")
             kind = params[args[0]]
+            if symbol == PACK["irq"]["acquire"]:
+                yield "mask:irq"
+                yield "acq:" + kind
+                continue
+            if symbol == PACK["irq"]["release"]:
+                yield "rel:" + kind
+                yield "enable:irq"
+                continue
             if symbol == irqsave["acquire"]:
                 if not ins["result"]:
                     raise ValueError(f"{fn['name']}: missing IRQ flags")
@@ -68,6 +76,35 @@ def events(fn, spec, resources):
             raise ValueError(f"unexpected {kind} operation in {fn['name']}: {symbol}")
     if saved:
         raise ValueError(f"{fn['name']}: missing IRQ restore")
+
+
+def evaluate(name, trace, atomic, *, masked=False):
+    held = Counter(irq=int(masked))
+    conflicts, missing = set(), set()
+    for action in trace:
+        if action == "sleep":
+            conflicts.update(k for k in atomic if held[k])
+        elif action == "mask:irq":
+            # Unlike irqsave, the _irq pair never remembers the old mask.
+            held["irq"] = 1
+        elif action == "enable:irq":
+            held["irq"] = 0
+        elif action.startswith("acq:"):
+            held[action[4:]] += 1
+        elif action.startswith("rel:"):
+            if not held[action[4:]]:
+                raise ValueError(f"unmatched release in {name}: {action}")
+            held[action[4:]] -= 1
+        elif action.startswith("requires:"):
+            required = action.removeprefix("requires:")
+            if not held[required]:
+                missing.add(required)
+        else:
+            raise ValueError(f"unexpected action in {name}: {action}")
+    exit_mask = held.pop("irq")
+    if any(held.values()) or exit_mask > int(masked):
+        raise ValueError(f"unbalanced probe {name}")
+    return [k for k in atomic if k in conflicts], sorted(missing), bool(exit_mask)
 
 
 def extract(work, options, command):
@@ -89,32 +126,27 @@ def extract(work, options, command):
         expected = spec.get("trace_rt", spec["trace"]) if rt else spec["trace"]
         if observed != expected:
             raise ValueError(f"unexpected trace for {name}: {observed}")
-        trace, held = [], Counter()
+        trace = []
         for action in observed:
-            if action == "sleep" or (action.startswith("acq:") and
-                                     resources[action[4:]].get("may_sleep")):
+            if action.startswith("acq:") and resources[action[4:]].get("may_sleep"):
                 trace.append("sleep")
-                if conflict := [kind for kind in atomic if held[kind]]:
-                    violations[name] = conflict
-            if action.startswith("acq:"):
-                held[action[4:]] += 1
-            elif action.startswith("rel:"):
-                if not held[action[4:]]:
-                    raise ValueError(f"unmatched release in {name}: {action}")
-                held[action[4:]] -= 1
-            elif action.startswith("requires:"):
-                required = action.removeprefix("requires:")
-                if not held[required]:
-                    missing[name] = [required]
-            if action != "sleep":
-                trace.append(action)
-        if any(held.values()):
-            raise ValueError(f"unbalanced probe {name}")
+            trace.append(action)
+        conflicts, guards, _ = evaluate(name, trace, atomic)
+        if conflicts:
+            violations[name] = conflicts
+        if guards:
+            missing[name] = guards
         traces[name] = trace
     if traces.keys() != PACK["probes"].keys():
         raise ValueError("missing lock probe")
+    masked_entry = {}
+    for name in PACK["masked_entry"]:
+        conflicts, guards, exit_mask = evaluate(name, traces[name], atomic, masked=True)
+        if guards:
+            raise ValueError(f"{name}: missing guard with IRQs masked at entry")
+        masked_entry[name] = dict(exit_masked=exit_mask, sleep_in_atomic=conflicts)
     return dict(preempt_rt=rt, forbid_while=atomic, traces=traces,
-                sleep_in_atomic=violations, missing_required=missing)
+                sleep_in_atomic=violations, missing_required=missing, masked_entry=masked_entry)
 
 
 def prove(reports):
@@ -127,15 +159,22 @@ def prove(reports):
         t = report["traces"]
         conflicts = report["sleep_in_atomic"]
         missing = report["missing_required"]
+        masked = report["masked_entry"]
+        if masked.keys() != set(PACK["masked_entry"]):
+            raise ValueError("inconsistent masked entry coverage")
         if t.keys() != names or (conflicts.keys() | missing.keys()) - names:
             raise ValueError("inconsistent lock probe coverage")
         rt = json.dumps(report["preempt_rt"])
         observed = ", ".join(f"({json.dumps(n)}, {json.dumps(t[n])})" for n in names)
         findings = ", ".join(f"({json.dumps(n)}, {json.dumps(conflicts.get(n, []))}, "
                              f"{json.dumps(missing.get(n, []))})" for n in names)
+        callers = ", ".join(
+            f"({json.dumps(n)}, {json.dumps(t[n])}, {json.dumps(masked[n]['exit_masked'])}, "
+            f"{json.dumps(masked[n]['sleep_in_atomic'])})" for n in PACK["masked_entry"])
         source += f"""
 theorem extracted_{i} : atomicKinds {rt} = {json.dumps(report['forbid_while'])} ∧
-    probes {rt} = [{observed}] ∧ findings {rt} = [{findings}] := by decide
+    probes {rt} = [{observed}] ∧ findings {rt} = [{findings}] ∧
+    maskedFindings {rt} = [{callers}] := by decide
 open Lean in
 #eval show CoreM Unit from do
   unless Klean.constantOk (← getEnv) ``extracted_{i} do throwError "AxiomGate failed"

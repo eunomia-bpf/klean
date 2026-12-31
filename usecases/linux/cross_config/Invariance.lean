@@ -14,19 +14,23 @@ mask. Keep unmatched releases visible so the balance check rejects them. -/
 def irqTransitions (depth : Nat) : Trace → Trace
   | [] => []
   | a :: rest =>
-    if a == "acq:irq" then
+    if a == "mask:irq" then
+      (if depth == 0 then ["acq:irq"] else []) ++ irqTransitions 1 rest
+    else if a == "enable:irq" then
+      (if depth == 0 then [] else ["rel:irq"]) ++ irqTransitions 0 rest
+    else if a == "acq:irq" then
       (if depth == 0 then [a] else []) ++ irqTransitions (depth + 1) rest
     else if a == "rel:irq" then
       (if depth ≤ 1 then [a] else []) ++ irqTransitions (depth - 1) rest
     else a :: irqTransitions depth rest
 
-def project (kind : String) (trace : Trace) : Cfg :=
+def project (kind : String) (trace : Trace) (masked : Bool := false) : Cfg :=
   let rename := fun (a : String) =>
     if a == "acq:" ++ kind then "acq:spinlock"
     else if a == "rel:" ++ kind then "rel:spinlock"
     else a
   -- A guard borrows the IRQ token without changing the interrupt state.
-  let acts := (irqTransitions 0 trace).flatMap fun a =>
+  let acts := (irqTransitions (if masked then 1 else 0) trace).flatMap fun a =>
     if a == "requires:irq" then ["rel:irq", "acq:irq"] else [a]
   ⟨1, 0, [], (acts.map fun a => (0, rename a)) ++ [(0, "ret")]⟩
 
@@ -145,6 +149,62 @@ theorem spin_after_raw_irqrestore (rt : Bool) :
   · exact iff_of_true (certify (by decide)) rfl
   · exact iff_of_false (reject "irq" (by decide) (by decide)) (by decide)
 
+def irqGuard (rt plain save : Bool) : Trace :=
+  let guard := ["requires:irq"]
+  if save then
+    if plain then spinIrqsave rt guard else rawIrqsave guard
+  else if plain && rt then spin rt guard
+  else ["mask:irq"] ++ (if plain then spin rt guard else raw guard) ++ ["enable:irq"]
+
+theorem raw_irq_guard (rt : Bool) : Certified rt (irqGuard rt false false) := by
+  apply certify
+  cases rt <;> decide
+
+theorem spin_irq_guard (rt : Bool) : Certified rt (irqGuard rt true false) ↔ rt = false := by
+  cases rt
+  · exact iff_of_true (certify (by decide)) rfl
+  · exact iff_of_false (rejectGuard (by decide)) (by decide)
+
+/- Replay the same four guarded calls with IRQs masked by the caller.
+The IRQ projection uses Flow's exclusion token for that incoming mask.
+An unconditional enable loses it. An RT ordinary lock preserves it but
+can block before the guard. Neither case admits a preserving certificate. -/
+def maskedCfg (rt plain save : Bool) := project "irq" (irqGuard rt plain save) true
+
+theorem masked_effects (rt plain save : Bool) :
+    let g := maskedCfg rt plain save
+    foldEffects g [0] ["spinlock"] = some (if save || (rt && plain) then ["spinlock"] else []) ∧
+    foldExcludes g [0] ["spinlock"] = !(rt && plain) := by
+  cases rt <;> cases plain <;> cases save <;> decide
+
+theorem masked_preservation (rt plain save : Bool) :
+    (∃ inv, checkInvH (maskedCfg rt plain save) inv ["spinlock"] = true) ↔
+    save = true ∧ (rt && plain) = false := by
+  constructor
+  · rintro ⟨inv, h⟩
+    have hs := checkInvH_sound _ inv _ h 0 [0] _ (.here 0) Nat.zero_lt_one
+      (checkInvH_entry _ _ _ h)
+    have exit : isExit (maskedCfg rt plain save) 0 = true := by
+      simp [isExit, actionsAt, maskedCfg, project]
+    obtain ⟨_, hf, rfl⟩ := hs.2.2 exit
+    obtain ⟨effect, excl⟩ := masked_effects rt plain save
+    have safe : (rt && plain) = false := by
+      cases flag : rt && plain
+      · rfl
+      · rw [flag, hs.2.1] at excl
+        contradiction
+    exact ⟨by simpa [hf, safe] using effect, safe⟩
+  · rintro ⟨rfl, safe⟩
+    refine ⟨#[some ["spinlock"]], ?_⟩
+    cases rt <;> cases plain <;> first | decide | contradiction
+
+def maskedFindings (rt : Bool) : List (String × Trace × Bool × List String) :=
+  [("raw_irqsave_guard", false, true), ("spin_irqsave_guard", true, true),
+   ("raw_irq_guard", false, false), ("spin_irq_guard", true, false)].map fun (name, plain, save) =>
+    let g := maskedCfg rt plain save
+    (name, irqGuard rt plain save, foldEffects g [0] ["spinlock"] == some ["spinlock"],
+     if foldExcludes g [0] ["spinlock"] then [] else ["irq"])
+
 def probes (rt : Bool) : List (String × Trace) :=
   [("spin_then_raw", spin rt (raw [])), ("raw_then_spin", raw (spin rt [])),
    ("irq_then_spin", irq (spin rt [])), ("raw_sleep", raw ["sleep"]),
@@ -154,7 +214,8 @@ def probes (rt : Bool) : List (String × Trace) :=
    ("raw_irqsave_then_spin", rawIrqsave (spin rt [])),
    ("spin_irqsave_then_raw_irqsave", nestedGuards rt),
    ("irq_then_raw_irqsave", restoreThenEnable),
-   ("spin_after_raw_irqrestore", irq (rawIrqsave [] ++ spin rt []))]
+   ("spin_after_raw_irqrestore", irq (rawIrqsave [] ++ spin rt [])),
+   ("raw_irq_guard", irqGuard rt false false), ("spin_irq_guard", irqGuard rt true false)]
 
 def missingGuard (t : Trace) : Bool :=
   t.zipIdx.any fun (a, i) =>
@@ -173,7 +234,8 @@ open Lean in
             ``irq_then_spin, ``raw_sleep, ``raw_irqsave_guard, ``spin_irqsave_balanced,
             ``spin_irqsave_guard, ``spin_then_raw_irqsave, ``raw_irqsave_then_spin,
             ``rejectGuard, ``inner_guard, ``spin_irqsave_then_raw_irqsave,
-            ``irq_then_raw_irqsave, ``spin_after_raw_irqrestore] do
+            ``irq_then_raw_irqsave, ``spin_after_raw_irqrestore, ``raw_irq_guard, ``spin_irq_guard,
+            ``masked_effects, ``masked_preservation] do
     unless Klean.constantOk env c do throwError "AxiomGate failed on {c}"
 
 end LinuxLocks

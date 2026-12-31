@@ -1,6 +1,7 @@
 # Non-RT uses the same callee for both lock types. Resolve by argument.
 sleep = ["schedule"]
 forbid_while = ["raw", "irq", "plain"]
+masked_entry = ["raw_irqsave_guard", "spin_irqsave_guard", "raw_irq_guard", "spin_irq_guard"]
 
 [requires]
 requires_irqs_disabled = "irq"
@@ -9,6 +10,10 @@ requires_irqs_disabled = "irq"
 acquire = "_raw_spin_lock_irqsave"
 release = "_raw_spin_unlock_irqrestore"
 save_flags = true
+
+[irq]
+acquire = "_raw_spin_lock_irq"
+release = "_raw_spin_unlock_irq"
 
 [resources.raw]
 acquire = "_raw_spin_lock"
@@ -87,3 +92,12 @@ trace = [
     "acq:irq", "acq:irq", "acq:raw", "rel:raw", "rel:irq",
     "acq:plain", "rel:plain", "rel:irq",
 ]
+
+[probes.raw_irq_guard]
+params = ["raw"]
+trace = ["mask:irq", "acq:raw", "requires:irq", "rel:raw", "enable:irq"]
+
+[probes.spin_irq_guard]
+params = ["plain"]
+trace = ["mask:irq", "acq:plain", "requires:irq", "rel:plain", "enable:irq"]
+trace_rt = ["acq:plain", "requires:irq", "rel:plain"]

@@ -3,6 +3,8 @@ import Solver.Isa.AsmContract
 import Solver.Isa.JitRefinement
 import Solver.Isa.X86
 import Solver.Isa.Arm
+import Solver.Isa.Transfer
+import Solver.Isa.System
 
 /-!
 ISA bridge for `klean`: byte views (`Bytes`), `EF_inline_asm` contract

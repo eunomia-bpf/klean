@@ -62,7 +62,7 @@ original site kinds. The input digest includes absolute source paths.
 
 ```sh
 python3 extractor/llvm/extract.py --build-dir "$BUILD" --work-dir "$WORK/ir" \
-  --jobs 4 --pack tests/extractor/preempt.toml --asm-jsonl "$WORK/sites.jsonl" &&
+  --jobs 1 --pack tests/extractor/preempt.toml --asm-jsonl "$WORK/sites.jsonl" &&
 python3 solver/isa/discharge.py "$WORK/sites.jsonl" --json "$WORK/report.json" \
   --mapping "$WORK/index.jsonl" --lean-dir "$WORK/proofs"
 ```
@@ -77,6 +77,46 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks both
 the general effect theorem and a concrete execution. Omit `--lean-dir`
 to discard the shards.
 
+The aggregate compares the same ordered 22,069 sites with `ea4f404`.
+That revision checks 22 additional RIP-relative addresses beyond the
+original 6,277-site residual. Its 6,255 unsupported sites fall to 1,829.
+The 124 distinct certificates cover canonical operations, including faults
+and register identities. Local coverage is 20,240 sites (91.71%). There is
+no linked-binary or whole-machine certification of these sites.
+
+Use `--previous-mapping old.jsonl` to compare two runs. Python checks the
+ordered site digests and preserves existing categories. Each bit of a
+64-site word marks an unsupported site. Lean checks inclusion of the new
+masks in the old ones in `Residual.lean` and proves that every remaining
+slot has the same proposition for any fixed assignment of assumptions.
+This comparison covers local ISA gaps only. Dropping a machine assumption
+from an existing proof requires separate evidence.
+
+### Control transfers and platform interfaces
+
+- A mapping entry's `cfg` lists paths with instruction IDs. A direct call
+  carries its case-sensitive callee and continuation index in the same
+  block. The CALL theorem checks the push and transfer, including rejection
+  of a noncanonical target. Link resolution, callee behavior and return
+  remain obligations. The aggregate counts call edges and distinct targets.
+- `llvm_successors` preserves the declared fallthrough and label order.
+  Branch destinations are LLVM labels or a zero-based `local_target` path
+  index. Executable replacement sections must all translate. NOP padding,
+  integer metadata, relocation and patch selection rely on the assembler
+  and platform. Each instruction is checked separately. No proof of the
+  patched layout or path composition is implied. Relative transfers use
+  `llvm-mc` and `llvm-objcopy` for a resolved sample displacement.
+- `x86System` counts 1,192 local interface checks separately from x86lean.
+  The IF/shadow projection has a conditional `Solver.Core` proof. The
+  machine-specific frame premise remains open for this artifact. CR and
+  MSR operations expose typed requests, successful register effects and
+  refusal. Platform access, exception handling, address translation and
+  concurrency remain external. Locked CMPXCHG16B checks the aligned
+  sequential outcomes with explicit support and memory access conditions.
+- `ud2` checks the intentional stop. It gives no evidence of a normal
+  return. The disjoint residual categories classify the first unsupported
+  operation. Missing binary binding applies independently to all sites.
+
 The scoreboard at `50d2d11` joined the continuation of a multiline
 `callbr` with the rest of the function. The ordered subsequence ending at
 the first `callbr` per function (`through_first_callbr`) matches all 20,436
@@ -87,8 +127,9 @@ no LLVM functions. ARM64 tests are separate from the kernel totals.
 ## What is checked
 
 - An empty side-effecting memory clobber with only clobber constraints
-  emits zero instructions. The 32 empty statements with input dependencies
-  remain in the trusted category.
+  emits zero instructions. The separate `emptyRegister` proof preserves a
+  bound register value for one input or a tied output of the same type.
+  The two memory ties remain open.
 - On x86-64, LLVM assembles and disassembles a canonical AT&T instance.
   The translation to `X86.Instr` and LLVM's byte decoding are trusted.
   For arbitrary running states, Lean checks the general registers,

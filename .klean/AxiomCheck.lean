@@ -1,5 +1,6 @@
 import Solver.AxiomGate
 import Solver.Core
+import Solver.EndToEnd
 import Solver.Flow
 import Solver.FlowCheck
 import Solver.Machine.DMA
@@ -19,6 +20,8 @@ import Solver.Isa.AsmContract
 import Solver.Isa.JitRefinement
 import Solver.Isa.X86
 import Solver.Isa.Arm
+import Solver.Isa.Transfer
+import Solver.Isa.System
 import Solver.Tactics.BitArith
 import EnvSpec.Asm
 import EnvSpec.Flow
@@ -57,6 +60,9 @@ open Lean
     ``Solver.Machine.DMA.teardown_reaches_free,
     ``Solver.Machine.DMA.reclamation_invariant,
     ``Klean.Llvm.Equiv.concrete,
+    ``Solver.EndToEnd.checkMonotonic_sound,
+    ``Solver.EndToEnd.lookup_holds,
+    ``Solver.EndToEnd.checkClosure_sound,
     ``Klean.Llvm.equiv_of_eq,
     ``Klean.Flow.checkInv_sound,
     ``Klean.Flow.checkInv_step,
@@ -107,6 +113,16 @@ open Lean
     ``Klean.Isa.env_discharges_of_find,
     ``Klean.Isa.runProg_mono,
     ``Klean.Isa.stepProg_mono,
+    ``Klean.Isa.Transfer.directCall,
+    ``Klean.Isa.Transfer.jump,
+    ``Klean.Isa.Transfer.conditional,
+    ``Klean.Isa.Transfer.trap,
+    ``Klean.Isa.Transfer.emptyRegister,
+    ``Klean.Isa.System.decoded,
+    ``Klean.Isa.System.frame,
+    ``Klean.Isa.System.shadow_retire,
+    ``Klean.Isa.System.shadow_reachable,
+    ``Klean.Isa.System.compareExchange_sound,
     ``Klean.Isa.X86.nop_step,
     ``Klean.Isa.X86.run_nil,
     ``Klean.Isa.X86.run_append,

@@ -12,4 +12,5 @@ The root manifest pins the transitive dependencies to Git revisions.
 
 `Consumer.lean` uses ProofCert's program type, the generic JIT bounds,
 x86lean, LNSym and bpflean in one module. It also calls the helper theorem
-by named arguments. The build runs AxiomGate on all six results.
+by named arguments. The interrupt certificate rejects a missing frame premise, and the ledger
+check rejects a new assumption in a second word. AxiomGate audits all eight results.

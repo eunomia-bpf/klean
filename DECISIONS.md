@@ -2,6 +2,8 @@
 
 This document defines hard architectural boundaries for `klean`. All contributions and CI checks enforce these rules.
 
+See [docs/REQUIREMENTS_ALLOWLIST.md](docs/REQUIREMENTS_ALLOWLIST.md) for the explicit allowlist and verbatim record of project requirements.
+
 ## ADR-001: Generic Modeling and Automatic Solvers Only (Prohibition on Hand-Written Per-Target Models and Proofs)
 
 **Status:** Mandatory (enforced by CI via `scripts/check_generic_only.py`)

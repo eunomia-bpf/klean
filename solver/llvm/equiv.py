@@ -5,10 +5,11 @@ Equality of the extracted typed functions proves Equiv for all arguments,
 initial runtimes and fuel bounds. This is deliberately incomplete: changed SSA
 names or algebraically different bodies may remain unproved. It proves return
 observations, including equal traps, under the existing call-return oracle; it
-does not prove absolute UB freedom, memory effects or callback interleavings.
+leaves UB freedom and the concrete implementation of effects open.
 Only scalar integer instructions, direct calls and ordinary control flow are
 supported. Each pair also needs a Flow certificate under its external pack.
-The context selects the active version per CPU at each call boundary. Neutral
+A second certificate permits version changes at every instruction under a
+shared scheduler and effect handler, including suspended invocations. Neutral
 resource contracts also support repeated callback handoffs across versions.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
 """
@@ -53,7 +54,7 @@ def definition(fn, name):
     return out.getvalue().partition("\ndef asmSites_")[0] + "\n"
 
 
-def certificate(pairs, functions, rules):
+def certificate(pairs, functions, rules, contracts=None):
     pieces = ["import Solver.Llvm.Equiv\n", cache.SCAN_HEADER,
               "open Klean.Llvm\n"]
     verdicts = []
@@ -72,6 +73,10 @@ def certificate(pairs, functions, rules):
         for side, fn in enumerate((a, b), 1):
             selectors = set()
             projection = summary.project(fn, rules, selectors)
+            if contracts and fn["name"] in contracts["callbacks"]:
+                for key in sorted(selectors):
+                    if summary.lookup(key, rules) != summary.lookup(key, contracts["rules"]):
+                        raise ValueError(f"{fn['name']}: inconsistent Flow contract for {key[1]}")
             assumptions.update(name for kind, name in selectors if kind == "calls")
             # Explicit empty boundaries prevent inferred entry/exit assumptions
             # when the pair has no named function contract.
@@ -103,6 +108,8 @@ def certificate(pairs, functions, rules):
     chain = "".join(f"matched_cons cert_{4*i} <| " for i in range(len(pairs)))
     pieces.append(f"theorem cert_{4*len(pairs)} : ContextualRefinement [{', '.join(bodies)}] :=\n"
                   f"  contextual_refinement <| {chain}matched_nil\n")
+    pieces.append(f"theorem cert_{4*len(pairs)+1} : InterleavedRefinement [{', '.join(bodies)}] :=\n"
+                  "  interleaved_refinement (by rfl)\n")
     return "".join(pieces), verdicts
 
 
@@ -137,8 +144,8 @@ def main(argv=None):
             names, contracts = protocol.load(args.pack.parent / config["protocol_pack"])
         before = protocol.select(args.old, names | {p[0] for p in pairs})
         after = protocol.select(args.new, names | {p[1] for p in pairs})
-        code, verdicts = certificate(pairs, [(before[a], after[b]) for a, b in pairs], rules)
-        count = 4 * len(verdicts) + 1
+        code, verdicts = certificate(pairs, [(before[a], after[b]) for a, b in pairs], rules, contracts)
+        count = 4 * len(verdicts) + 2
         worlds = {}
         if contracts:
             code = "import Solver.Lifecycle.Machine\n" + protocol.IMPORTS + code
@@ -164,9 +171,10 @@ def main(argv=None):
     report = dict(status="proved", method="structural", pairs=verdicts,
                   flow_certificates=2 * len(verdicts), flow_relation="equal-entry-exit",
                   observation="return-or-trap", transition="mixed-version-call-boundary",
+                  interleaving="per-instruction-shared-context",
                   coverage=dict(Extracted=len(verdicts), LocallyCertified=len(verdicts),
                                 ConditionallyMachineVerified=0, ClosedForProperty=0),
-                  obligations=["external contracts", "within-call effects and interference",
+                  obligations=["external contracts", "scheduler and instruction effect binding",
                                "dispatch and binary binding"])
     if worlds:
         report["protocol"] = worlds

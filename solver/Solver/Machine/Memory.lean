@@ -1,4 +1,5 @@
 import Solver.Core
+import Solver.Machine.Interrupt
 
 /-! Byte-access ordering fragment. Instruction issue order comes from the
 frontend. Translation, wider accesses, cache attributes, device register
@@ -201,5 +202,114 @@ theorem dma_publication (s : State P .device) (c : CpuId) (a : PhysAddr) (b : UI
   refine ⟨t, ?_, by simp [dmaView, t, u, put, issue, commit]⟩
   exact Steps.step (Step.store (c := c) (dom := .normal) (o := .none) s trivial trivial a b (by simp))
     (Steps.step (Step.publish u rfl hd) (Steps.single (Step.fence t trivial ready)))
+
+/-- Both queues matter at retirement, even when the next label is silent.
+The byte can have different last CPU and device observations. -/
+def DrainedAt (q : Queues) (a : PhysAddr) : Prop :=
+  ∀ c, (∀ b, (a,b) ∉ q.stores c) ∧ a ∉ q.dirty c
+
+def Stable (s : State P m) (a : PhysAddr) (ram dma : UInt8) : Prop :=
+  DrainedAt s.memorySys a ∧ s.memory a = ram ∧ dmaView s a = dma
+
+def WritesByte (a : PhysAddr) : Label → Prop
+  | .vis (.memWrite _ _ x 1 _ _) | .vis (.atomicRMW _ x 1 _ _ _) => x = a
+  | _ => False
+
+variable {s t : State P m} {a : PhysAddr} {ram dma : UInt8}
+
+private theorem commit_other (h : Stable s a ram dma) {x : PhysAddr} (hne : x ≠ a)
+    (c : CpuId) (b : UInt8) : Stable (commit s c x b) a ram dma := by
+  obtain ⟨hd, hr, hv⟩ := h
+  by_cases dev : m = .device
+  · subst m
+    refine ⟨?_, by simp [commit, put, Ne.symm hne, hr], hv⟩
+    intro j
+    by_cases hj : j = c <;> simpa [commit, put, hj, Ne.symm hne] using hd j
+  · simp [Stable, commit, dev, put, Ne.symm hne, hd, hr, dmaView] at hv ⊢
+    exact hv
+
+/-- Once both queues exclude the byte, even silent store propagation
+and out-of-order DMA publication preserve its two observations. -/
+theorem stable_step {l : Label} (hs : Step P m s l t)
+    (h : Stable s a ram dma) (other : ¬ WritesByte a l) : Stable t a ram dma := by
+  cases hs with
+  | load | fence | mmioRead => exact h
+  | @store c _ _ _ _ _ x b _ =>
+    change x ≠ a at other
+    split
+    · exact commit_other h other _ _
+    unfold issue
+    split
+    · refine ⟨?_, h.2.1, h.2.2⟩
+      intro j
+      by_cases hj : j = c <;> simpa [put, hj, Ne.symm other] using h.1 j
+    · exact commit_other h other _ _
+  | rmw => exact commit_other h other _ _
+  | @propagate c x b tail _ tso fifo =>
+    have hd := h.1 c
+    rw [fifo] at hd
+    have ne : a ≠ x := by
+      intro eq
+      exact hd.1 b (by simp [eq])
+    refine ⟨?_, by simp [put, ne, h.2.1], ?_⟩
+    · intro j
+      by_cases hj : j = c
+      · subst j
+        simp only [put]
+        exact ⟨fun y hy => hd.1 y (List.mem_cons_of_mem _ hy), hd.2⟩
+      · simpa [put, hj] using h.1 j
+    · simpa [dmaView, tso, put, ne] using h.2.2
+  | @publish c pre x post _ dev dirty =>
+    have hd := h.1 c
+    rw [dirty] at hd
+    have ne : a ≠ x := by
+      intro eq
+      exact hd.2 (by simp [eq])
+    refine ⟨?_, h.2.1, ?_⟩
+    · intro j
+      by_cases hj : j = c
+      · subst j
+        simp only [put]
+        simp only [List.mem_append, List.mem_cons, not_or] at hd
+        exact ⟨hd.1, fun hy => (List.mem_append.mp hy).elim hd.2.1 hd.2.2.2⟩
+      · simpa [put, hj] using h.1 j
+    · simpa [dmaView, dev, put, ne] using h.2.2
+  | postWrite | complete => exact ⟨h.1, h.2.1, h.2.2⟩
+
+/-- An empty visible suffix alone cannot certify reclamation. -/
+theorem late_store (s : State P .x86Tso) (c : CpuId) (a : PhysAddr) (b : UInt8)
+    (clean : s.memorySys.stores c = []) (different : s.memory a ≠ b) :
+    ∃ t, Step P .x86Tso (issue s c a b) .tau t ∧ t.memory a ≠ (issue s c a b).memory a := by
+  have fifo : (issue s c a b).memorySys.stores c = (a,b) :: [] := by
+    simp [issue, put, clean]
+  exact ⟨_, Step.propagate _ rfl fifo, by simp [issue, put, Ne.symm different]⟩
+
+/-- Delivery can split a normal store from propagation, including on UP.
+The handler forwards from the interrupted CPU's FIFO. An independent
+CPU with an empty FIFO can still observe the pre-interrupt RAM byte. -/
+theorem tso_handler_forward (ports : Interrupt.Ports (platform P .x86Tso))
+    (s : State (Interrupt.platform P) .x86Tso) (c d v : Nat) (x : PhysAddr) (b : UInt8)
+    (normal : s.irq.inService c = []) (ready : Interrupt.Deliverable ports s c d v) :
+    ∃ t : State (Interrupt.platform P) .x86Tso,
+      Interrupt.Step ports (issue s c x b) (.vis (.irqDeliver c v)) t ∧
+      t.irq.inService c = [v] ∧
+      Step _ .x86Tso t (.vis (.memRead c .normal x 1 b.toUInt64 .none)) t ∧
+      ∀ j, j < ports.cpuCount → j ≠ c → s.memorySys.stores j = [] →
+        Step _ .x86Tso t (.vis (.memRead j .normal x 1 (s.memory x).toUInt64 .none)) t := by
+  let u := issue s c x b
+  have enabled : Interrupt.Deliverable ports u c d v := ready
+  let t : State (Interrupt.platform P) .x86Tso := Interrupt.deliver ports u c d v
+  refine ⟨t, Interrupt.Step.deliverIRQ enabled, ?_, ?_, ?_⟩
+  · simp [t, Interrupt.deliver, Interrupt.switch, u, issue, normal]
+  · have localRead : read t c x = b := (tso_forward s c x b).1
+    rw [← localRead]
+    exact Step.load (dom := .normal) (o := .none) t trivial trivial x
+  · intro j _ other emptyFIFO
+    have remote : read t j x = s.memory x := by
+      change read u j x = _
+      rw [tso_other s c j x b other]
+      simp [read, emptyFIFO]
+    rw [← remote]
+    exact Step.load (dom := .normal) (o := .none) t trivial trivial x
 
 end Solver.Machine.Memory

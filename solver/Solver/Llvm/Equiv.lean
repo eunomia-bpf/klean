@@ -1,5 +1,6 @@
 import Solver.Llvm.Semantics
 import Solver.Core
+import Solver.Lifecycle.Machine
 import Solver.Flow
 
 /-!
@@ -409,6 +410,76 @@ theorem mixed_contract (ctx : CallContext P) {pairs : List (Fn × Fn)}
   | step head tail =>
     cases tail
     exact sat.stepGuar s l t (reach s hr) head
+
+/-- A suspended invocation resumes at a block and instruction index.
+An instruction exposes its operands as well as its evaluator result. A
+handler can therefore distinguish calls with different external effects
+even when their return values agree. Terminators remain visible too. -/
+inductive Observation where
+  | instruction (stmt : Stmt) (result : Option Rt)
+  | terminator (term : Term)
+
+def observe (f : Fn) (label : String) (pc : Nat) (r : Rt) : Option Observation := do
+  let block ← f.blocks.find? (fun b => b.label == label)
+  match block.body[pc]? with
+  | some stmt => return .instruction stmt (applyInstr r stmt.result stmt.body)
+  | none => if pc = block.body.length then return .terminator block.term else none
+
+/-- The context supplies the scheduler, saved continuations, external
+effects and terminator semantics. It can take environment steps between
+any two instructions. Version selection can change even on resumption. -/
+structure InstructionContext (P : Platform) where
+  background : MachineSemantics P
+  patched : MachineState P → CpuId → Bool
+  current : MachineState P → CpuId → Fn × Fn → String → Nat → Rt → Prop
+  commit : MachineState P → CpuId → Fn × Fn → Rt → Option Observation →
+    Label → MachineState P → Prop
+
+def interleave (ctx : InstructionContext P) (pairs : List (Fn × Fn)) (mixed : Bool) :
+    MachineSemantics P where
+  step s l t := ctx.background.step s l t ∨
+    ∃ c pair block pc r, pair ∈ pairs ∧ ctx.current s c pair block pc r ∧
+      ctx.commit s c pair r (observe (if mixed && ctx.patched s c then pair.2 else pair.1)
+        block pc r) l t
+
+/-- Unlike return equality, this certificate preserves each step of
+every shared instruction context, including the exact intermediate state. -/
+def InterleavedRefinement (pairs : List (Fn × Fn)) : Prop :=
+  ∀ {Q : Platform} (ctx : InstructionContext Q) {s l t},
+    (interleave ctx pairs true).step s l t → (interleave ctx pairs false).step s l t
+
+theorem interleaved_refinement {pairs : List (Fn × Fn)}
+    (equal : pairs.map Prod.fst = pairs.map Prod.snd) : InterleavedRefinement pairs := by
+  have same : ∀ p ∈ pairs, p.1 = p.2 := by
+    induction pairs with
+    | nil => simp
+    | cons p ps ih =>
+      simp only [List.map_cons, List.cons.injEq] at equal
+      intro q hq
+      rcases List.mem_cons.mp hq with rfl | ht
+      · exact equal.1
+      · exact ih equal.2 q ht
+  intro Q ctx s l t step
+  rcases step with bg | ⟨c, pair, block, pc, r, hp, active, effect⟩
+  · exact Or.inl bg
+  exact Or.inr ⟨c, pair, block, pc, r, hp, active, by simpa [same pair hp] using effect⟩
+
+theorem interleaved_trace {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs)
+    (ctx : InstructionContext P) {s t tr} (hs : Steps (interleave ctx pairs true) s tr t) :
+    Steps (interleave ctx pairs false) s tr t := by
+  induction hs with
+  | refl => exact .refl _
+  | step head _ ih => exact .step (h ctx head) ih
+
+/-- Transfer both the lifecycle projection and access coverage. The old
+implementation proof must account for background IRQ and DMA actions. -/
+theorem interleaved_link {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs)
+    (ctx : InstructionContext P) {N : Nat} (a : Lifecycle.Accounting P N)
+    (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (old : AllAssumptionsHold residual → Lifecycle.Link (interleave ctx pairs false) a) :
+    Lifecycle.Link (interleave ctx pairs true) a where
+  frame s l t hs := (old holds).frame s l t (h ctx hs)
+  covered s l t hs := (old holds).covered s l t (h ctx hs)
 
 open Klean.Flow
 

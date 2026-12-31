@@ -62,7 +62,7 @@ original site kinds. The input digest includes absolute source paths.
 
 ```sh
 python3 extractor/llvm/extract.py --build-dir "$BUILD" --work-dir "$WORK/ir" \
-  --jobs 4 --pack tests/extractor/preempt.toml --asm-jsonl "$WORK/sites.jsonl" &&
+  --jobs 1 --pack tests/extractor/preempt.toml --asm-jsonl "$WORK/sites.jsonl" &&
 python3 solver/isa/discharge.py "$WORK/sites.jsonl" --json "$WORK/report.json" \
   --mapping "$WORK/index.jsonl" --lean-dir "$WORK/proofs"
 ```
@@ -77,6 +77,55 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks both
 the general effect theorem and a concrete execution. Omit `--lean-dir`
 to discard the shards.
 
+The aggregate compares the same ordered 22,069 sites with `622b513`.
+The 126 distinct certificates cover 20,520 local sites (92.98%).
+The remaining 1,549 sites include control-flow, ISA, privilege,
+interrupt and device gaps. All 22,069 sites still lack binary binding.
+The two machine verification tiers remain at zero for this artifact.
+
+Use `--previous-mapping old.jsonl` to compare two runs. Python checks the
+ordered site digests and preserves existing categories. Each bit of a
+64-site word marks an unsupported site. Lean checks inclusion of the new
+masks in the old ones in `Residual.lean` and proves that every remaining
+slot has the same proposition for any fixed assignment of assumptions.
+This comparison covers local ISA gaps only. Dropping a machine assumption
+from an existing proof requires separate evidence.
+
+### Control transfers and platform interfaces
+
+- A mapping entry's `cfg` lists paths with instruction IDs. A direct call
+  carries its case-sensitive callee and continuation index in the same
+  block. The CALL theorem checks the push and transfer, including rejection
+  of a noncanonical target. Link resolution, callee behavior and return
+  remain obligations. The aggregate counts call edges and distinct targets.
+- `llvm_successors` preserves the declared fallthrough and label order.
+  Branch destinations are LLVM labels or a zero-based `local_target` path
+  index. Executable replacement sections must all translate. NOP padding,
+  integer metadata, relocation and patch selection rely on the assembler
+  and platform. Each instruction is checked separately. No proof of the
+  patched layout or path composition is implied. Relative transfers use
+  `llvm-mc` and `llvm-objcopy` for a resolved sample displacement.
+- `x86System` counts 1,472 local interface checks separately from x86lean.
+  The IF/shadow projection has a conditional `Solver.Core` proof. The
+  machine-specific frame premise remains open for this artifact. CR and
+  MSR operations expose typed requests, successful register effects and
+  refusal. Platform access, exception handling, address translation and
+  concurrency remain external. Locked CMPXCHG16B checks the aligned
+  sequential outcomes with explicit support and memory access conditions.
+- The 274 flags saves use PUSHFQ followed by register POP. The proof
+  preserves the stack write and restores RSP assuming a successful stack
+  access with no intervening write. The six INVLPG sites invalidate
+  translations with the same platform page key on the issuing CPU.
+  Remote TLBs remain unchanged. Bind page keys, CR invalidation policy,
+  register indices and virtual memory to the actual platform separately.
+- The mapping records `compiler_barrier` and `binary_binding` per site.
+  A memory clobber emits a compiler marker even for an empty template.
+  A hardware event may precede this marker. The marker alone does not
+  retire an instruction, consume an interrupt shadow or order hardware.
+- `ud2` checks the intentional stop. It gives no evidence of a normal
+  return. The disjoint residual categories identify a primary local
+  blocker per template. Missing binary binding applies independently to all sites.
+
 The scoreboard at `50d2d11` joined the continuation of a multiline
 `callbr` with the rest of the function. The ordered subsequence ending at
 the first `callbr` per function (`through_first_callbr`) matches all 20,436
@@ -87,8 +136,9 @@ no LLVM functions. ARM64 tests are separate from the kernel totals.
 ## What is checked
 
 - An empty side-effecting memory clobber with only clobber constraints
-  emits zero instructions. The 32 empty statements with input dependencies
-  remain in the trusted category.
+  emits zero instructions. The separate `emptyRegister` proof preserves a
+  bound register value for one input or a tied output of the same type.
+  The two memory ties remain open.
 - On x86-64, LLVM assembles and disassembles a canonical AT&T instance.
   The translation to `X86.Instr` and LLVM's byte decoding are trusted.
   For arbitrary running states, Lean checks the general registers,
@@ -245,9 +295,9 @@ Omitted settings remain unspecified: there are no platform defaults.
 Extraction reports and graph rows preserve the effective target conventions.
 Every convention participates in function fingerprints and cache selection;
 changing one rechecks all active local obligations. Unrelated resource rules
-still preserve receipts. These settings are carried for downstream consumers;
-a Flow certificate establishes only resource and guard safety, not pointer,
-address-space or stack safety.
+still preserve receipts. Conditional acquisitions can use the error range.
+Flow certificates cover resource and guard safety on the projected CFG.
+Address-space and stack conventions remain inputs for downstream checks.
 
 Neither `solver/flow/solve.py` nor `solver/flow/cache.py` infers resource effects
 from symbol names. Without `--pack`, graph export remains available and Flow
@@ -257,6 +307,40 @@ contracts to analyze them. For example, a blocking operation can declare
 Flow exclusion primitive checks explicit `ban:<resource>` actions. The former
 implicit `sleep` classification has no special meaning. Both commands use the
 same projection, invariant inference and guarded certificate renderer.
+
+### Conditional acquisition
+
+A direct call can acquire a resource on one outcome.
+
+```toml
+[calls.pthread_mutex_trylock]
+cond_acquire = { on = "zero", resource = "owned" }
+[calls.pthread_mutex_unlock]
+release = "owned"
+```
+
+Use `zero` or `nonzero` for a direct Boolean branch or equality test
+against integer zero, and `nonnull` for a pointer test against null.
+`not_is_err` requires `target.err_ptr_range` and a pointer comparison
+whose true or false set exactly matches those inclusive bounds. The
+integer literal in the pointer conversion must match the integral
+pointer width from the module's data layout.
+
+Flow follows the SSA result to the conditional branch in the same block.
+A comparison may put the constant on either side. An intervening call,
+an unmatched predicate or identical branch targets leave the obligation
+at `unsupported-condition`. The verification bridge rejects such a projection.
+The successful edge passes through a fresh acquisition block so unrelated
+predecessors of a shared destination retain their original state.
+Both paths enter the same existing Lean invariant check. LLVM lowering
+and the declared callee effect remain trusted inputs.
+
+Graph rows report `conditional_edges` with the original block, symbol, rule
+and successful arm (`t`, `f`, or null when unresolved). For a candidate,
+`flow_actions` includes the new block's action. Function-level Clang
+`btf_decl_tag` strings appear in `btf_decl_tags` on tagged graph rows and
+in the extraction report keyed like `function_hashes`. They retain LLVM
+string escapes and supply no implicit effects.
 
 ### Streaming LLVM and DWARF layouts
 
@@ -271,9 +355,17 @@ Use that pair for identity, including duplicate names and anonymous types.
 A structure's `complete` flag requires a size and a fully decoded member list;
 forward declarations and unsupported lists remain incomplete. Bit-field flags
 remain explicit. Missing sizes or alignments remain absent, rather than being
-inferred from a target convention. LLVM bodies without debug metadata have no
-reported physical offsets. These descriptions and the existing GEP annotations
-do not establish pointer provenance or change the executable Lean semantics.
+inferred from a target convention.
+
+With an explicit LLVM data layout, fixed-size records also include
+`size_bits`, `align_bits`, `packed` and ordered `members` with LLVM
+`type_ref`, `offset_bits` and allocation `size_bits`. These slots can
+include explicit padding. The calculation handles nested records, arrays,
+integer and floating scalars, and address-space-specific pointers.
+Missing layouts, undefined types and unsupported elements such as scalable
+vectors leave the LLVM body without computed offsets. When available,
+physical slots must agree with DWARF sizes and offsets before a typed GEP
+uses member ordinals. Neither description establishes pointer provenance.
 
 The target tests compile POSIX resource calls and ordinary C structures on
 x86-64, AArch64 and i386, compare DWARF layouts with Clang `sizeof` and

@@ -120,7 +120,7 @@ def load_pack(path):
                     raise ValueError(f"invalid contract for {name}")
                 rules[section, name] = [kinds(rule.get(k, [])) for k in ("entry", "exit")]
                 continue
-            if rule.keys() - {"requires", "forbid_while", "acquire", "release"}:
+            if rule.keys() - {"requires", "forbid_while", "acquire", "release", "cond_acquire"}:
                 raise ValueError(f"invalid action for {section}.{name}")
             actions = []
             for key, prefix in (("requires", "req:"), ("forbid_while", "ban:"),
@@ -128,6 +128,16 @@ def load_pack(path):
                 if key in rule:
                     values = rule[key] if key in ("requires", "forbid_while") else [rule[key]]
                     actions.extend(prefix + k for k in kinds(values))
+            if "cond_acquire" in rule:
+                cond = rule["cond_acquire"]
+                if (section != "calls" or "acquire" in rule or not isinstance(cond, dict)
+                        or cond.keys() != {"on", "resource"}
+                        or cond["on"] not in ("zero", "nonzero", "nonnull", "not_is_err")):
+                    raise ValueError(f"invalid cond_acquire for {section}.{name}")
+                if cond["on"] == "not_is_err" and "err_ptr_range" not in (target or {}):
+                    raise ValueError("not_is_err requires target.err_ptr_range")
+                kinds([cond["resource"]])
+                actions.append(cond)
             if not actions:
                 raise ValueError(f"empty action for {section}.{name}")
             rules[section, name] = actions
@@ -145,11 +155,75 @@ def lookup(selector, rules):
     return rules.get(selector)
 
 
+def success_arm(block, index, on, target, widths):
+    """Follow a direct SSA test without moving its effect across another call."""
+    result, branch = block[index]["result"], block[-1]
+    if not result or branch["op"] != "cbr" or branch["t"] == branch["f"]:
+        return None
+    cmp = None
+    for pos in range(index + 1, len(block) - 1):
+        ins = block[pos]
+        if ins["op"] in ("call", "invoke", "callbr", "call_asm", "extram"):
+            return None
+        if ins["op"] == "icmp" and ins["result"] == branch["cond"]:
+            cmp = ins
+    if branch["cond"] == result and on in ("zero", "nonzero"):
+        return "t" if on == "nonzero" else "f"
+    if cmp is None:
+        return None
+    pred, ty = cmp["pred"], cmp["ty"]
+    if cmp["lhs"] == result:
+        constant = cmp["rhs"]
+    elif cmp["rhs"] == result:
+        constant = cmp["lhs"]
+        pred = {"ult": "ugt", "ule": "uge", "ugt": "ult", "uge": "ule"}.get(pred, pred)
+    else:
+        return None
+    if on in ("zero", "nonzero"):
+        if not re.fullmatch(r"i[1-9]\d*", ty) or pred not in ("eq", "ne"):
+            return None
+        if constant != "0" and not (ty == "i1" and constant == "false"):
+            return None
+        return "t" if (on == "zero") == (pred == "eq") else "f"
+    ptr = re.fullmatch(r"ptr(?: addrspace\((\d+)\))?", ty)
+    if not ptr:
+        return None
+    if on == "nonnull" and constant == "null" and pred in ("eq", "ne"):
+        return "t" if pred == "ne" else "f"
+    if on != "not_is_err":
+        return None
+
+    # Compare the entire unsigned interval, including endpoints. A different
+    # threshold or integer width cannot justify the declared success edge.
+    space = int(ptr[1] or 0)
+    width = widths.get(space, widths.get(0))
+    if not width:
+        return None
+    literal = re.fullmatch(rf"inttoptr \(i{width} (-?\d+) to {re.escape(ty)}\)", constant)
+    if not literal:
+        return None
+    modulus = 1 << width
+    lo, hi = target["err_ptr_range"]
+    if not -(modulus // 2) <= lo <= hi < modulus or lo < 0 <= hi:
+        return None
+    lo, hi = lo % modulus, hi % modulus
+    n = int(literal[1]) % modulus
+    intervals = {"ult": (0, n - 1), "ule": (0, n), "ugt": (n + 1, modulus - 1),
+                 "uge": (n, modulus - 1), "eq": (n, n)}
+    inverse = {"ult": "uge", "ule": "ugt", "ugt": "ule", "uge": "ult", "ne": "eq"}
+    if intervals.get(pred) == (lo, hi):
+        return "f"
+    if intervals.get(inverse.get(pred)) == (lo, hi):
+        return "t"
+    return None
+
+
 def project(fn, rules, selectors):
-    """Record misses too, so adding a previously absent rule invalidates its users."""
+    """Include selectors for misses, even after an unresolved conditional call."""
     actions = []
+    target = rules.get(("target", "conventions"), {})
     for b, (_, block) in enumerate(fn["blocks"]):
-        for ins in block:
+        for i, ins in enumerate(block):
             if "site" in ins:
                 key = extract.asm_selector(ins["site"])
             elif ins["op"] in ("call", "callbr", "invoke") and not ins["indirect"]:
@@ -159,7 +233,12 @@ def project(fn, rules, selectors):
                     actions.append((b, "ret"))
                 continue
             selectors.add(key)
-            actions.extend((b, a) for a in lookup(key, rules) or ())
+            for effect in lookup(key, rules) or ():
+                if isinstance(effect, str):
+                    actions.append((b, effect))
+                    continue
+                arm = success_arm(block, i, effect["on"], target, fn.get("pointer_widths", {}))
+                actions.append((b, dict(arm=arm, callee=ins["callee"], **effect)))
     key = ("functions", fn["name"])
     selectors.add(key)
     return actions, rules.get(key)
@@ -210,12 +289,37 @@ def invariant(cfg, contract=None):
     return "candidate", [inv, entry, post or []]
 
 
+def lower_actions(fn, cfg, actions):
+    """Split only the successful edge. Other predecessors retain their state."""
+    cfg["actions"] = []
+    edge_actions = []
+    indices = None
+    for src, action in actions:
+        if isinstance(action, str):
+            cfg["actions"].append((src, action))
+            continue
+        if action["arm"] is None:
+            return False
+        if indices is None:
+            indices = {label: i for i, (label, _) in enumerate(fn["blocks"])}
+            edges = set(cfg["edges"])
+        dst = indices[fn["blocks"][src][1][-1][action["arm"]][1:]]
+        mid = cfg["n"]
+        cfg["n"] += 1
+        edges.remove((src, dst))
+        edges.update(((src, mid), (mid, dst)))
+        edge_actions.append((mid, "acq:" + action["resource"]))
+    if indices is not None:
+        cfg["edges"] = sorted(edges)
+        # FlowScan consumes actions in ascending source order.
+        cfg["actions"].extend(edge_actions)
+    return True
+
+
 def obligation(fn, projection=None):
     cfg = flow.cfg_of_fn(fn)
-    contract = None
-    if projection is not None:
-        cfg["actions"], contract = projection
-    if contract is None and not any(action != "ret" for _, action in cfg["actions"]):
+    actions, contract = projection if projection is not None else (cfg["actions"], None)
+    if contract is None and not any(action != "ret" for _, action in actions):
         return "inactive", None
     # The existing lowering omits unsupported transfers and missing labels.
     # Refuse a certificate if this would drop any part of the control flow.
@@ -236,6 +340,8 @@ def obligation(fn, projection=None):
         targets.extend(dst for _, dst in term.get("cases", []))
         if any(t.lstrip("%") not in labels for t in targets):
             return "unsupported", None
+    if not lower_actions(fn, cfg, actions):
+        return "unsupported-condition", None
     if projection is not None and contract is None:
         contract = [[], []]
     status, solution = invariant(cfg, contract)
@@ -270,7 +376,13 @@ def summarize(text, rules=None, selectors=None):
         interface = proof[2:] if proof else None
         row = dict(name=name, local=local, ir_hash=ir_hash, calls=list(calls.items()),
                    target=conventions, status=status, spec_hash=digest([status, interface]), proof=proof)
-        row["flow_actions"] = [(b, a) for b, a in projection[0] if a != "ret"]
+        projected = proof[0]["actions"] if proof else projection[0]
+        row["flow_actions"] = [(b, a) for b, a in projected if isinstance(a, str) and a != "ret"]
+        if fn["btf_decl_tags"]:
+            row["btf_decl_tags"] = fn["btf_decl_tags"]
+        conditional = [dict(block=b, **action) for b, action in projection[0] if isinstance(action, dict)]
+        if conditional:
+            row["conditional_edges"] = conditional
         yield row
 
 

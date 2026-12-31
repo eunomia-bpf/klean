@@ -1,0 +1,96 @@
+# One successful non-read/write submission and removal of its ring state.
+source = "drivers/scsi/vmw_pvscsi.c"
+flags_from = "drivers/base/core.c"
+extra_flags = ["-DCONFIG_PCI=1", "-femit-all-decls", "-g"]
+foreground = ["pvscsi_queue", "pvscsi_remove"]
+handler = "pvscsi_isr"
+expand = ["__pvscsi_shutdown", "pvscsi_release_resources", "pvscsi_process_completion_ring"]
+
+[device]
+release_orders = true
+reset_drains = true
+
+[locking]
+source = "kernel/locking/spinlock.c"
+acquire = "_raw_spin_lock_irqsave"
+release = "_raw_spin_unlock_irqrestore"
+save = "pushf"
+mask = "x86Cli"
+lock = "x86LockCmpxchg"
+unlock = "store volatile i8 0"
+restore = "x86Sti"
+
+# Select paths through actual LLVM successors. The optional effects under
+# test deliberately do not participate in path selection.
+[through]
+pvscsi_queue = ["write", "publish", "ring"]
+pvscsi_isr = ["pvscsi_process_completion_ring"]
+pvscsi_remove = ["stop", "__pvscsi_shutdown", "pvscsi_release_resources"]
+__pvscsi_shutdown = ["mute", "drainIrq", "notify", "pvscsi_process_completion_ring"]
+pvscsi_release_resources = ["reclaim"]
+pvscsi_process_completion_ring = ["read"]
+
+[effects.write]
+source = "e->context = pvscsi_map_context"
+ir = "store i64 "
+[effects.release]
+source = "dma_wmb();"
+ir = 'asm sideeffect "", "~{memory}'
+[effects.publish]
+source = "s->reqProdIdx++;"
+ir = "store i32 "
+[effects.ring]
+source = "pvscsi_process_request_ring(adapter);"
+function = "pvscsi_queue"
+ir = 'asm sideeffect "movl $0,$1"'
+offset = 0x3014
+width = 4
+value = 0
+[effects.mute]
+source = "pvscsi_mask_intr(adapter);"
+function = "__pvscsi_shutdown"
+ir = 'asm sideeffect "movl $0,$1"'
+offset = 0x2010
+width = 4
+value = 0
+[effects.notify]
+source = "pvscsi_process_request_ring(adapter);"
+function = "__pvscsi_shutdown"
+ir = 'asm sideeffect "movl $0,$1"'
+offset = 0x3014
+width = 4
+value = 0
+[effects.read]
+source = "while (s->cmpConsIdx != s->cmpProdIdx)"
+ir = "load i32,"
+[effects.stop]
+ir = "@scsi_remove_host("
+[effects.drainIrq]
+ir = "@free_irq("
+[effects.reset]
+source = "ll_adapter_reset(adapter);"
+function = "__pvscsi_shutdown"
+ir = 'asm sideeffect "movl $0,$1"'
+offset = 0
+width = 4
+value = 1
+[effects.reclaim]
+source = "dma_free_coherent(&adapter->dev->dev, PAGE_SIZE,"
+function = "pvscsi_release_resources"
+ir = "@dma_free_attrs("
+
+[mutations]
+release = "dma_wmb();"
+reset = "pvscsi_process_completion_ring(adapter);\n\tll_adapter_reset(adapter);"
+
+[irq_through]
+pvscsi_process_completion_ring = ["pvscsi_unmap_buffers", "success", "scsi_done", "consume"]
+
+[effects.consume]
+source = "pvscsi_increment_cons_idx(&s->cmpConsIdx);"
+ir = "store volatile i32 "
+
+[effects.success]
+source = "cmd->result = (DID_OK << 16);"
+ir = "store i32 0,"
+anchor_only = true

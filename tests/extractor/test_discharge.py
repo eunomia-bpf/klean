@@ -66,14 +66,22 @@ class DischargeTest(unittest.TestCase):
                             "--mapping", index, "--lean-dir", work], check=True)
             data = json.loads(report.read_text())
             self.assertEqual(data["counts"], {"sites": 19, "emptyMemoryClobber": 1,
-                                              "x86lean": 9, "LNSym": 4, "PrivAsmTCB": 5})
+                                              "x86lean": 11, "LNSym": 4, "PrivAsmTCB": 2,
+                                              "emptyRegister": 0, "x86System": 1})
             self.assertEqual(data["through_first_callbr"]["sites"], 17)
-            self.assertEqual(data["certificates"], 12)
+            self.assertEqual(data["certificates"], 15)
             mapped = [json.loads(line) for line in index.read_text().splitlines()]
             self.assertEqual(len(mapped), len(rows))
+            self.assertEqual(data["functions"], {"with_sites": 2, "with_residual": 1,
+                                                 "all_sites_discharged": 1})
             self.assertEqual(mapped[2]["instruction"], mapped[3]["instruction"])
             self.assertNotEqual(mapped[2]["site_sha256"], mapped[3]["site_sha256"])
-            self.assertEqual(mapped[9]["reason"], "callbr")
+            self.assertEqual(mapped[9]["cfg"][0]["successors"], ["%exit"])
+            self.assertEqual(mapped[9]["llvm_successors"], ["%fall", "%exit"])
+            self.assertEqual(mapped[10]["category"], "x86System")
+            self.assertEqual(data["platform_obligations"], {"cli": 1})
+            self.assertEqual(data["coverage"]["ClosedForProperty"], 0)
+            self.assertEqual(sum(data["residual_debt"].values()), 2)
             evidence = data["instructions"]
             gs, xadd, arm = [evidence[mapped[i]["instruction"]] for i in (1, 2, 12)]
             self.assertIn("seg := some .gs", gs["instr"])
@@ -87,6 +95,28 @@ class DischargeTest(unittest.TestCase):
 
             self.assertEqual(evidence[mapped[17]["instruction"]]["bytes"], "480fc8")
             self.assertEqual(evidence[mapped[18]["instruction"]]["word"], "0xdac00c20")
+
+    def test_privilege_paths(self):
+        save, invalidate = extract(r"""%f = call i64 asm sideeffect "# flags\0Apushf ; pop $0", "=r,~{memory}"()
+  call void asm sideeffect "invlpg ($0)", "r,~{memory}"(ptr %p)""")
+        for site, expected in ((save, "9c59"), (invalidate, "0f013e")):
+            (ops, edge), = D.project(site, D.lower(site))
+            self.assertTrue(edge["compiler_barrier"])
+            self.assertEqual(D.encode(ops[0], "llvm-mc").hex(), expected)
+            with self.assertRaises(ValueError):
+                D.certificate(ops[0], b"\x90", "bad")
+            for change in (dict(clobbers=[]), dict(flags=[]), dict(signature="i32"),
+                           dict(constraints="r"), dict(operands=["i32 %v"])):
+                with self.assertRaises(ValueError):
+                    D.project(dict(site, **change), "unsupported")
+            for text in (site["text"] + "; nop", "cli; " + site["text"], "pushfw ; pop $0",
+                         "invlpg ($1)", "pushfq ; popq %rsp"):
+                self.assertFalse(D.project(dict(site, text=text), "unsupported"))
+        with tempfile.TemporaryDirectory() as work:
+            report = D.discharge(map(json.dumps, [save, invalidate]), Path(work), "llvm-mc")
+            self.assertEqual(report["coverage"]["LocallyCertified"], 2)
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            self.assertEqual(report["MissingBinaryBinding"], 2)
 
     def test_barrier_requires_clobbers_only(self):
         barrier, = extract('call void asm sideeffect "", "~{memory},~{flags}"()')
@@ -112,6 +142,86 @@ class DischargeTest(unittest.TestCase):
         row, = extract('call void asm inteldialect "nop", ""()')
         self.assertEqual(D.lower(row), "dialect")
         self.assertEqual(D.lower(dict(row, flags=[], triple="riscv64")), "target")
+
+    def test_rip_relative_lea(self):
+        site, = extract('%a = call i64 asm "lea 0(%rip), $0", "=r,~{flags}"()')
+        cases = [D.lower(dict(site, text=text)) for text in
+                 ("lea 0(%rip), $0", "leaq -8(%rip), $0", "lea 24(%rip), ${0:q}")]
+        self.assertEqual(cases[0], D.lower(dict(site, text="leaq (%rip), $0")))
+        self.assertEqual(D.encode(cases[0], "llvm-mc").hex(), "488d0d00000000")
+        entries = [(f"lea{i}", case, D.encode(case, "llvm-mc")) for i, case in enumerate(cases)]
+        with tempfile.TemporaryDirectory() as tmp:
+            D.check_shard(entries, Path(tmp) / "Lea.lean")
+        for text in ("lea 2147483648(%rip), $0", "lea -2147483649(%rip), $0",
+                     "lea 010(%rip), $0", "lea symbol(%rip), $0", "lea (%rip), $1",
+                     "lea (%rip), ${0:k}", "lock leaq (%rip), $0", "lea (%rip), $0; nop"):
+            with self.subTest(text=text):
+                self.assertIsInstance(D.lower(dict(site, text=text)), str)
+        for change in (dict(signature="i32"), dict(constraints="=m"), dict(operands=["i64 2"])):
+            self.assertEqual(D.lower(dict(site, **change)), "operands")
+
+    def test_site_monotonicity(self):
+        def row(key, category, number=None):
+            return json.dumps(dict(site_sha256=key, category=category, instruction=number))
+
+        prior = [row("a", D.TCB), row("b", "x86lean", "insn0"), row("c", D.TCB)]
+        current = [row("a", "x86lean", "insn0"), row("b", "x86lean", "insn1"), prior[2]]
+        self.assertEqual(D.compare_mapping(prior, current),
+                         {"previous": 2, "current": 1, "removed": 1})
+        # Equal residual counts can conceal a newly unsupported instruction.
+        with self.assertRaisesRegex(ValueError, "regression at row 2"):
+            D.compare_mapping(prior, [current[0], row("b", D.TCB), prior[2]])
+        for changed in (current[1:], current[:-1], current + current, current[::-1],
+                        [row("a", "unknown"), *current[1:]]):
+            with self.assertRaises(ValueError):
+                D.compare_mapping(prior, changed)
+
+    def test_control_and_platform_boundaries(self):
+        row, = extract('call void asm sideeffect "call Entry_${0:c}", "i"(i32 8)')
+        paths = D.project(row, "call")
+        self.assertEqual(paths[0][1]["callee"], "Entry_8")
+        self.assertEqual(paths[0][1]["continuation"], row["index"] + 1)
+        for text in ("call *%rax", "call Other; ret", "call Entry_${1:c}"):
+            with self.assertRaises((ValueError, IndexError)):
+                D.project(dict(row, text=text), "call")
+        jump = extract(X86)[9]
+        for text in ("jmp ${1:l}", "jmp 9f", "jmp ${0:l}; ud2",
+                     'jmp ${0:l}; .pushsection .variant,"ax"; .byte 0; .popsection'):
+            with self.assertRaises(ValueError):
+                D.project(dict(jump, text=text), "callbr")
+        with self.assertRaises(ValueError):
+            D.project(dict(jump, successors=["%only"]), "callbr")
+        for text in ("sti; hlt", "cli; nop", "rdmsr", "mov %cr3, $0"):
+            with self.assertRaises(ValueError):
+                D.project(dict(extract(X86)[10], text=text), "cli")
+
+    def test_all_paths_and_ledger(self):
+        row, = extract('call void asm sideeffect "call Label", ""()')
+        text = 'call Label; .pushsection .variant,"ax"; lfence; .popsection'
+        call = dict(row, text=text)
+        with self.assertRaises(ValueError):
+            D.project(dict(row, text=text.replace("lfence", "unknown")), "alternatives")
+        tied, = extract('%r = call i32 asm "", "=r,0"(i32 %v)')
+        raw, = extract('call void asm sideeffect "wrmsr", "{cx},{ax},{dx}"(i32 1,i32 2,i32 3)')
+        rows = [call, tied, raw, dict(row, text="ud2")]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source = [json.dumps(r) + "\n" for r in rows]
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(source, work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["counts"][D.TCB], 0)
+            self.assertEqual(report["callee_obligations"], {"Label": 1})
+            self.assertEqual(len(index[0]["cfg"]), 2)
+            self.assertTrue(index[1]["cfg"][0]["tied_output"])
+            self.assertEqual(index[2]["cfg"][0]["exception_delivery"], "external")
+            self.assertEqual(index[3]["cfg"][0]["trap"], "UD")
+            prior = [json.dumps(dict(r, category=D.TCB)) for r in index] * 17
+            words = []
+            D.compare_mapping(prior, list(map(json.dumps, index)) * 17, words)
+            self.assertEqual(words, [[2**64 - 1, 0], [15, 0]])
+            D.check_masks(words, work)
 
     def test_reject_incomplete_or_mismatched_encoding(self):
         case = D.Case("x86_64", "nop", ".nop none")

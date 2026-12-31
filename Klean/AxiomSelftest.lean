@@ -81,7 +81,7 @@ open Lean Klean.Isa.IsaDischarge in
     ``x86LockRmw, ``x86LockXadd, ``x86LockCmpxchg, ``illegalLockBt,
     ``gsRmw, ``preemptInc, ``preemptDec, ``preemptAdd, ``preemptSub,
     ``gsAddImm, ``gsSubImm, ``preemptRead,
-    ``bswap, ``bitTest, ``bsf, ``bsr, ``scanResult,
+    ``ripLea, ``bswap, ``bitTest, ``bsf, ``bsr, ``scanResult,
     ``armNop, ``armAdd, ``armEor, ``armRev, ``armLdr, ``armStr, ``armYieldUnsupported,
     ``EnvSpec.AsmEnv.exact_binding, ``EnvSpec.AsmEnv.binding_of_discharge,
     ``EnvSpec.AsmEnv.compiler_barrier, ``EnvSpec.AsmEnv.trusted_not_discharged,

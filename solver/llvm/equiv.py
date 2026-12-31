@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Replay structural LLVM equivalence and both worlds' declared Flow contracts.
+"""Replay mixed-version call refinement and both versions' Flow contracts.
 
 Equality of the extracted typed functions proves Equiv for all arguments,
 initial runtimes and fuel bounds. This is deliberately incomplete: changed SSA
 names or algebraically different bodies may remain unproved. It proves return
 observations, including equal traps, under the existing call-return oracle; it
-does not prove absolute UB freedom, memory effects or callback interleavings.
+leaves UB freedom and the concrete implementation of effects open.
 Only scalar integer instructions, direct calls and ordinary control flow are
 supported. Each pair also needs a Flow certificate under its external pack.
+A second certificate permits version changes at every instruction under a
+shared scheduler and effect handler, including suspended invocations. Neutral
+resource contracts also support repeated callback handoffs across versions.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
 """
 
@@ -26,6 +29,7 @@ sys.path.insert(0, str(ROOT / "solver/flow"))
 import extract
 import summary
 import cache
+import protocol
 
 OPS = frozenset(("add sub mul and or xor shl lshr ashr udiv sdiv urem srem "
                  "icmp select zext sext trunc phi call br cbr switch ret unreachable").split())
@@ -33,19 +37,6 @@ OPS = frozenset(("add sub mul and or xor shl lshr ashr udiv sdiv urem srem "
 
 def scalar(ty):
     return isinstance(ty, str) and re.fullmatch(r"i[1-9][0-9]*", ty) is not None
-
-
-def select(path, names):
-    found = {}
-    for fn in extract.iter_functions(path.read_text()):
-        if fn["name"] in names:
-            if fn["name"] in found:
-                raise ValueError(f"duplicate function {fn['name']}")
-            found[fn["name"]] = fn
-    missing = names - found.keys()
-    if missing:
-        raise ValueError(f"missing functions: {sorted(missing)}")
-    return found
 
 
 def definition(fn, name):
@@ -63,10 +54,11 @@ def definition(fn, name):
     return out.getvalue().partition("\ndef asmSites_")[0] + "\n"
 
 
-def certificate(pairs, functions, rules):
+def certificate(pairs, functions, rules, contracts=None):
     pieces = ["import Solver.Llvm.Equiv\n", cache.SCAN_HEADER,
               "open Klean.Llvm\n"]
     verdicts = []
+    bodies = []
     for i, ((old_name, new_name), (a, b)) in enumerate(zip(pairs, functions, strict=True)):
         # Keep both independent extracted definitions; only their display names
         # are changed. Register names, flags, operands and block labels survive.
@@ -74,9 +66,18 @@ def certificate(pairs, functions, rules):
                        f"namespace After{i}\n", definition(b, "body"), "end After" + str(i) + "\n"])
         pieces.append(f"theorem cert_{4*i} : Equiv Before{i}.fn_body After{i}.fn_body :=\n"
                       f"  equiv_of_eq (by rfl)\n")
+        bodies.append(f"(Before{i}.fn_body, After{i}.fn_body)")
         boundaries = []
+        checks = []
+        assumptions = set()
         for side, fn in enumerate((a, b), 1):
-            projection = summary.project(fn, rules, set())
+            selectors = set()
+            projection = summary.project(fn, rules, selectors)
+            if contracts and fn["name"] in contracts["callbacks"]:
+                for key in sorted(selectors):
+                    if summary.lookup(key, rules) != summary.lookup(key, contracts["rules"]):
+                        raise ValueError(f"{fn['name']}: inconsistent Flow contract for {key[1]}")
+            assumptions.update(name for kind, name in selectors if kind == "calls")
             # Explicit empty boundaries prevent inferred entry/exit assumptions
             # when the pair has no named function contract.
             if projection[1] is None:
@@ -85,13 +86,30 @@ def certificate(pairs, functions, rules):
             if status != "candidate":
                 raise ValueError(f"{fn['name']}: Flow {status}")
             boundaries.append(proof[2:])
-            pieces.append(summary.render_scan(4*i + side, proof))
+            index = 4*i + side
+            pieces.append(summary.render_scan(index, proof))
+            checks.append(f"(EnvSpec.Flow.check_sound cert_{index}).1"
+                          if summary.has_guards(proof[0]) else f"cert_{index}")
         if boundaries[0] != boundaries[1]:
             raise ValueError("Flow boundary mismatch between paired functions")
         left, right = (json.dumps(boundary) for boundary in boundaries)
-        pieces.append(f"theorem cert_{4*i+3} :\n"
-                      f"    ({left} : List (List String)) = {right} := by rfl\n")
-        verdicts.append(dict(old=old_name, new=new_name))
+        repeatable = boundaries[0][0] == boundaries[0][1]
+        if repeatable:
+            held = json.dumps(boundaries[0][0])
+            pieces.append(f"theorem cert_{4*i+3} : Repeatable cfg_f{4*i+1} cfg_f{4*i+2} {held} :=\n"
+                          f"  mixed_returns {checks[0]} {checks[1]}\n")
+        else:
+            pieces.append(f"theorem cert_{4*i+3} :\n"
+                          f"    ({left} : List (List String)) = {right} := by rfl\n")
+        verdicts.append(dict(old=old_name, new=new_name, repeatable=repeatable,
+                             external_calls=sorted(assumptions),
+                             unprojected_calls=sorted(n for n in assumptions if ("calls", n) not in rules)))
+    # One simulation covers arbitrary dispatch across the entire pack.
+    chain = "".join(f"matched_cons cert_{4*i} <| " for i in range(len(pairs)))
+    pieces.append(f"theorem cert_{4*len(pairs)} : ContextualRefinement [{', '.join(bodies)}] :=\n"
+                  f"  contextual_refinement <| {chain}matched_nil\n")
+    pieces.append(f"theorem cert_{4*len(pairs)+1} : InterleavedRefinement [{', '.join(bodies)}] :=\n"
+                  "  interleaved_refinement (by rfl)\n")
     return "".join(pieces), verdicts
 
 
@@ -108,7 +126,7 @@ def main(argv=None):
         spec = tomllib.loads(args.pack.read_text())
         config = spec.get("equiv")
         if (set(spec) != {"equiv"} or not isinstance(config, dict) or
-                set(config) - {"pairs", "flow_pack"} or
+                set(config) - {"pairs", "flow_pack", "protocol_pack"} or
                 not isinstance(config.get("flow_pack"), str) or not config["flow_pack"]):
             raise ValueError("expected [equiv] with pairs and a flow_pack path")
         pairs = [[args.fn, args.fn]] if args.fn else config.get("pairs")
@@ -119,18 +137,49 @@ def main(argv=None):
         if len({tuple(p) for p in pairs}) != len(pairs):
             raise ValueError("duplicate relational pair")
         rules = summary.load_pack(args.pack.parent / config["flow_pack"])
-        before = select(args.old, {p[0] for p in pairs})
-        after = select(args.new, {p[1] for p in pairs})
-        code, verdicts = certificate(pairs, [(before[a], after[b]) for a, b in pairs], rules)
-        cache.run_lean(code, 4 * len(verdicts), cache.MEMORY_MIB)
-    except (OSError, ValueError, KeyError, subprocess.CalledProcessError) as err:
+        names, contracts = set(), None
+        if "protocol_pack" in config:
+            if not isinstance(config["protocol_pack"], str):
+                raise ValueError("expected a protocol pack path")
+            names, contracts = protocol.load(args.pack.parent / config["protocol_pack"])
+        before = protocol.select(args.old, names | {p[0] for p in pairs})
+        after = protocol.select(args.new, names | {p[1] for p in pairs})
+        code, verdicts = certificate(pairs, [(before[a], after[b]) for a, b in pairs], rules, contracts)
+        count = 4 * len(verdicts) + 2
+        worlds = {}
+        if contracts:
+            code = "import Solver.Lifecycle.Machine\n" + protocol.IMPORTS + code
+            drains = {}
+            for side, functions in (("old", before), ("new", after)):
+                extra, worlds[side] = protocol.obligations(functions, contracts, count)
+                # protocol.obligations emits the per-source drain proofs first.
+                drains[side] = {source: (index, "[" + ", ".join("." + e for e in trace) + "]")
+                                for index, (source, trace) in enumerate(worlds[side]["readers"].items(), count)}
+                count += worlds[side]["certificates"]
+                code += extra
+            for source, (i, left) in drains["old"].items():
+                j, right = drains["new"][source]
+                code += (f"theorem cert_{count} : Klean.Lifecycle.Drain.MixedSafe {left} {right} :=\n"
+                         f"  Klean.Lifecycle.Drain.mixed_safe cert_{i} cert_{j}\n")
+                count += 1
+        cache.run_lean(code, count, cache.MEMORY_MIB)
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as err:
         print(f"equivalence unproved: {err}", file=sys.stderr)
         if args.json:
             args.json.write_text(json.dumps(dict(status="unproved", method="structural")) + "\n")
         return 1
     report = dict(status="proved", method="structural", pairs=verdicts,
                   flow_certificates=2 * len(verdicts), flow_relation="equal-entry-exit",
-                  observation="return-or-trap")
+                  observation="return-or-trap", transition="mixed-version-call-boundary",
+                  interleaving="per-instruction-shared-context",
+                  coverage=dict(Extracted=len(verdicts), LocallyCertified=len(verdicts),
+                                ConditionallyMachineVerified=0, ClosedForProperty=0),
+                  obligations=["external contracts", "scheduler and instruction effect binding",
+                               "dispatch and binary binding"])
+    if worlds:
+        report["protocol"] = worlds
+        report["mixed_reader_sources"] = sorted(drains["old"])
+        report["obligations"].append("shared registration and synchronous drain")
     if args.json:
         args.json.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, sort_keys=True))

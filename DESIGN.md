@@ -1,47 +1,55 @@
 # Technical Design (`DESIGN.md`)
 
-**Status:** Frozen v1.3 (2026-12-31)
-**Supersedes:** Legacy `docs/architecture.md`, `docs/m1.md`, `docs/roadmap.md`
+**Status:** Frozen v2.0 (2026-12-31)
+**Supersedes:** `DESIGN.md` v1.3 (five-engine batch architecture)
 **Companion Documents:** [STORY.md](STORY.md) · [DECISIONS.md](DECISIONS.md) · [TRUSTBASE.md](TRUSTBASE.md)
 
 ---
 
-## 1. Frozen System Architecture
+## 1. Frozen v2.0 System Architecture: One Authoritative Machine Semantics, Multiple Sound Views
 
-`klean` is strictly partitioned into **two top-level directories**, **two standalone commands**, a declarative environment layer (`EnvSpec/`), and a thin compatibility umbrella (`Klean/`):
+`klean` preserves strict **two-directory / two-command separation** (`extractor/` + `solver/`), **zero `.lean` under `usecases/` or `patches/`**, and **zero target-specific struct/symbol hardcoding**—while replacing fragmented per-engine islands with **one unified kernel-hardware execution semantics (`solver/Solver/Core/`)**:
 
 ```text
-Unmodified C / compile_commands.json / Kbuild (LLVM=1)
-                     │
-                     ▼
-┌──────────────────────────────────────────────────────────┐
-│  extractor/   (command: `klean-extract` / `klean extract`)│
-│  • extractor/Extractor/  (ProofCert Csyntax + CC DB)     │
-│  • extractor/llvm/       (Clang LLVM IR SSA/CFG/DWARF)   │
-│  Zero proofs, zero target models, streaming per-TU.      │
-└────────────────────┬─────────────────────────────────────┘
-                     │  Frozen Data Boundary:
-                     │   - typed LLVM IR (.ll) & `functions.jsonl`
-                     │   - `asm-sites.jsonl` (canonical inline asm)
-                     │   - ephemeral ProofCert `Csyntax` + AST hashes
-                     │   - declarative `pack.toml` / `.klean.toml`
-                     ▼
-┌──────────────────────────────────────────────────────────┐
-│  solver/      (command: `klean-solve` / `klean solve`)   │
-│  1. Flow Solver      (Solver.Flow + EnvSpec.FlowScan     │
-│                       + solver/flow/{solve,cache,summary})│
-│  2. LLVM Data-Plane  (Solver.Llvm.{Memory,Semantics,     │
-│                       Summary,Abstract,Equiv})           │
-│  3. Hardware ISA     (Solver.Isa.{X86,Arm,AsmDischarge}  │
-│                       + solver/isa/discharge.py)         │
-│  4. Protocol & WP    (Solver.Lifecycle.Protocol          │
-│                       + Solver.Tactics + grind/omega)    │
-│  5. Zero-Trust Gate  (Solver.AxiomGate + AxiomSelftest)  │
-└────────────────────┬─────────────────────────────────────┘
-                     │
-                     ▼
-   Lean 4.35.0 Kernel Check (`{propext, Classical.choice, Quot.sound}`)
-   + CI Summary (`klean-summary.md`, `flow.jsonl`, `asm.jsonl`)
+Unmodified C / compile_commands.json / Kbuild (LLVM=1) / ELF
+                         │
+                         ▼
+┌────────────────────────────────────────────────────────────┐
+│  extractor/   (`klean-extract` / `klean extract`)          │
+│  • extractor/Extractor/  (ProofCert Csyntax + CC DB)       │
+│  • extractor/llvm/       (LLVM IR, DWARF layouts, ASM,     │
+│                           build manifest & artifact hashes)│
+│  Zero proof search, zero target hardcoding, streaming.     │
+└────────────────────────┬───────────────────────────────────┘
+                         │  Frozen Artifact & Pack Boundary
+                         ▼
+┌────────────────────────────────────────────────────────────┐
+│  solver/      (`klean-solve` / `klean solve`)              │
+│                                                            │
+│  [1] Solver/Core/  — ONE Authoritative LTS Semantics       │
+│      Platform · State (MachineState + erasable GhostState) │
+│      Event · Effect · Step · Trace · Refinement · View ·   │
+│      Contract (pre/post/rely/guarantee/effects/assumptions)│
+│                                                            │
+│  [2] Solver/Lang/ + Solver/Machine/                        │
+│      • Lang: LLVM (poison/freeze), ProofCert C, CoreIR     │
+│      • Machine: Arch/{X86,Arm}, Interrupt, Device, Bus,    │
+│                 DMA, IOMMU, MMU/TLB, MemoryModel           │
+│                                                            │
+│  [3] Solver/Analysis/  — Sound Views over Core.Step        │
+│      Flow View · Value/Memory View · Protocol/Ownership    │
+│      View · Progress View · Relational/Livepatch View      │
+│      (lifted via one-time View.frame_lift localization)    │
+│                                                            │
+│  [4] Solver/Certificate/ + AxiomGate                       │
+│      External native search -> compact certificates ->     │
+│      Lean reflective check + semantic composition          │
+│      + explicit residual assumption premises               │
+└────────────────────────┬───────────────────────────────────┘
+                         │
+                         ▼
+  Lean 4.35.0 Kernel Check (`{propext, Classical.choice, Quot.sound}`)
+  + Machine-Level Theorem + 4-Tier Property-Relative Coverage Report
 ```
 
 ### Package Dependency DAG (Acyclic, Zero Mathlib, Zero Path Deps)
@@ -51,182 +59,122 @@ compcertlean / compcertlean-verifier / bpflean / x86lean / lnsym
                              │
                              ▼
                      Solver (`solver/`)          exe: `klean-solve`
+                       ├── Solver.Core           (unified LTS, View, Frame, Contract)
+                       ├── Solver.{Lang,Machine} (LLVM/C + Arch/IRQ/Device/DMA/MMU/Mem)
+                       ├── Solver.{Flow,Llvm,Isa,Lifecycle,EndToEnd,Tactics}
+                       └── Solver.AxiomGate
                              │
                              ▼
-                     EnvSpec (`EnvSpec/`)
+                     EnvSpec (`EnvSpec/`)        (typed contracts, hardware & pack schemas)
                              │
                              ▼
                    Extractor (`extractor/`)      exe: `klean-extract`
                              │
                              ▼
-                     Klean (`Klean/`)            exe: `klean` (umbrella + shims)
+                     Klean (`Klean/`)            exe: `klean` (umbrella + compatibility shims)
 ```
 
 ---
 
-## 2. Frozen CLI Contract
+## 2. Core Mathematical Center (`solver/Solver/Core/`)
 
-### 2.1 `klean-extract` (and `klean extract`)
+Every proof module and specialized solver connects to one shared execution model:
+
+1. **`Platform` & `MachineState` (`Platform.lean`, `State.lean`)**:
+   - `MachineState Σ` unifies per-CPU state (`arch`, `control`, `tlb`, `pending`), `PhysicalMemory`, parameterized `MemoryState` (`Sequential`, `SC`, `x86-TSO`, `Arch`, `Device`), autonomous `devices`, separate `InterruptController`, `IommuState` (`VA -> PA <- IOVA`), and in-flight `BusState`.
+   - Proof-level `GhostState` (`ownership`, `resources`, `protocols`, `history`) stays strictly separate from physical CPU state and requires a `GhostErasure` proof showing ghost tracking never blocks real machine behaviors.
+2. **`Event` & `Effect` (`Event.lean`, `Effect.lean`)**:
+   - Typed `Event` alphabet covers normal/atomic/fence memory ops, privileged system registers, page walks/TLB invalidation, MMIO/PIO, DMA reads/writes/completions/IOTLB invalidation, separated `irqRaise` vs `irqDeliver`/`irqReturn`, syscalls/exceptions, external calls, and faults.
+   - Language frontends (`ProofCert C`, `LLVM` with `poison`/`freeze`, `x86lean`, `LNSym`) preserve language-specific local semantics while emitting typed `Effect` requests handled by the unified `Step` relation.
+3. **`Step`, `Trace` & `Refinement` (`Step.lean`, `Refinement.lean`)**:
+   - Authoritative small-step transition `MachineSemantics Σ` (`step : MachineState Σ → Label → MachineState Σ → Prop`) covering CPU instructions, memory propagation, autonomous device transitions, DMA transactions, interrupt delivery, exceptions, translations, bus completion, and environment steps.
+   - `Steps` (finite traces), `Reachable`, `Reachable.invariant_induction`, `ForwardSim`, `ForwardSim.sound_steps`, `ForwardSim.sound_safety`, and `ForwardSim.comp`.
+4. **`View` & `frame_lift` (`View.lean`)**:
+   - Any analysis engine defines a `View M` (`AbsState`, `represents`, `transfer`, `sim`) and inherits `View.sound_reachable` and `View.sound_certificate` for O(N) reflective checking.
+   - **`View.frame_lift`** proves once that a local analysis observing only `proj : MachineState Σ → LocalState` lifts directly to full `MachineState Σ` safety whenever unrelated machine steps preserve `proj`—allowing 16,979+ pure/local functions to check rapidly without unfolding APIC/MMU/DMA.
+   - **`View.product`** composes multiple sound views over the *same* `M : MachineSemantics Σ` into one semantic safety theorem on `Reachable M init s`.
+5. **`Contract` & Semantic Composition (`Contract.lean`)**:
+   - Concurrent `Contract Σ` carries `(pre, post, rely, guarantee, traceSafe)`.
+   - Per **ADR-008**, an assumption in `List Assumption` (`softwareContract | deviceSpec | archPrivilege | memoryModel | binaryBinding | compilerFlag`) is eliminated **only** when backed by a concrete `ContractSatisfied M c` proof (`dischargeAssumption`), never because a callee passed unrelated local checks.
+   - Per **ADR-009**, `semantic_certificate_compose` derives machine safety under explicit `AllAssumptionsHold residual`.
+
+### Top-Level Target Theorem Shape
+```lean
+theorem verified_machine_safety
+    (M : MachineSemantics Σ) (init : MachineState Σ)
+    (V : View M) (cert : Cert) (residual : List Assumption)
+    (hcheck : checkSystem cert = true)
+    (hassum : AllAssumptionsHold residual)
+    (hinit  : V.represents a₀ init) :
+    ∀ s, Reachable M init s → Safe s
+```
+Lifting LLVM-layer safety to linked machine binaries additionally requires a translation-validation or binary-binding refinement `ForwardSim MachineExec LlvmExec` (otherwise reports explicitly stop at the LLVM layer).
+
+---
+
+## 3. First-Class Hardware Interaction Modeling (`solver/Solver/Machine/`)
+
+Hardware interaction is a core, zero-kernel-coupling subsystem parameterized by declarative hardware/device packs:
+
+1. **CPU Architectural & Privileged Layer (`Machine/Arch/{X86,Arm}`)**:
+   - Models `CR0/CR2/CR3/CR4/EFER`, MSRs, `GS_BASE`/`KERNEL_GS_BASE` (`swapgs`), `RFLAGS.IF` + x86 `sti` 1-instruction interrupt shadow, `pushfq`/`popfq`, `invlpg`, `syscall`/`sysret`, `iretq`, and page-fault delivery.
+   - Distinguishes hardware `IF = 0` from software `preempt_count` via refinement rather than equating them.
+   - Splits `PrivAsmTCB` into explicit actionable categories: `ControlFlowLiftingDebt` (`call`/`callbr`/`alternatives`), `IsaContractDebt` (sequential/atomic `x86lean`/`LNSym` + explicit barrier preservation), `MissingPrivilegeSemantics`, `MissingInterruptSemantics`, `MissingDeviceSemantics`, and `MissingBinaryBinding`.
+2. **Interrupt Controller & Reentrancy (`Machine/Interrupt/`)**:
+   - Separates interrupt controller state (`pending`, `inService`, `masks`, `routing`, `priority`) from CPU state; keeps `irqRaise` distinct from `irqDeliver` so even single-core UP paths model normal-vs-IRQ reentrancy accurately.
+3. **Generic Device / MMIO / PIO & Bus (`Machine/Device/`, `Machine/Bus/`)**:
+   - Generic `DeviceSpec` (`State`, `init`, `addressMap`, autonomous `transition`, `invariant`) driven by declarative `.toml` device specs (register widths, R2C/W1C, posted writes, nondeterministic reads, autonomous device transitions, DMA ranges, completion-to-IRQ ordering, reset/cancel).
+   - Zero driver/vendor names hardcoded in `solver/`; device specs enter the theorem as explicit `AssumptionKind.deviceSpec` assumptions unless refined against a hardware model.
+4. **DMA, IOMMU & MMU/TLB (`Machine/DMA/`, `Machine/IOMMU/`, `Machine/MMU/`)**:
+   - Strictly distinguishes `CPU VA —(MMU/TLB)→ PA ←(IOMMU/IOTLB)— Device IOVA`.
+   - Models TLB caching, `invlpg`, and cross-CPU shootdown so stale-translation bugs remain detectable.
+   - Unifies reclamation safety across CPU, IRQ, and DMA:
+     `Free(region) ⇒ NoLiveCPU ∧ NoDeviceRights ∧ NoOutstandingDMA ∧ NoStaleTranslations`.
+5. **Parameterized Memory Model (`Machine/Memory/`)**:
+   - Instantiates `Sequential`, `SC`, `x86-TSO`, `Arch` (ARM/RISC-V), and `Device` ordering profiles without conflating compiler barriers, LLVM atomic orderings, `smp_mb`, `mfence`, `LOCK`, `dma_wmb`, and MMIO readbacks.
+
+---
+
+## 4. Frozen CLI & Data Contracts
+
+### 4.1 `klean-extract` / `klean extract`
 - `klean-extract csyntax <file.c> <Mod> [--ns NS] [--out-dir DIR] [--cflag FLAG]...`
-  Extracts unmodified C into ephemeral ProofCert `Csyntax` Lean AST via `csyntax2sexp-rs` + `CompCert.Driver.Load`.
-- `klean-extract llvm --build-dir <dir> --work-dir <ir> [--json <out>] [--asm-jsonl <sites>] [--pack <pack.toml>] [--ccache-dir <dir>]`
-  Replays Clang compilation commands from `compile_commands.json` one TU at a time (bounded RAM), parses canonical LLVM IR SSA/CFG/DWARF GEP paths, and emits typed function & inline-assembly site records.
+- `klean-extract llvm --build-dir <dir> --work-dir <ir> [--json <out>] [--asm-jsonl <sites>] [--layout-jsonl <layouts>] [--pack <pack.toml>] [--ccache-dir <dir>]`
 
-### 2.2 `klean-solve` (and `klean solve`)
-- `klean-solve flow --work-dir <ir> [--emit-lean <dir>] [--shard-size N] [--json <out>]`
-  Computes CFG fixed-point invariants and emits kernel-checkable `Solver.Flow` / `EnvSpec.FlowScan` Lean certificate shards.
-- `klean-solve cache --work-dir <ir> --cache <sqlite> [--pack <pack.toml>] [--graph-jsonl <graph>] [--specs <json>] [--jobs 1|2]`
-  Content-addressed incremental Flow replay (`ir_hash` covers target, function IR, referenced type layouts, local metadata & attribute groups; ignores debug locs) with isolated failed-shard retry and `AxiomGate` audit.
-- `klean-solve asm <sites.jsonl> --json <report.json> [--mapping <jsonl>] [--llvm-mc <bin>]`
-  Assembles canonical inline-assembly sites via `llvm-mc` and discharges sequential hardware state effects in Lean against `x86lean` (x86-64) and `LNSym` (AArch64), keeping unsupported privileged instructions explicitly in `PrivAsmTCB`.
-- `klean-solve conformance [out.json]`
-  Emits verified conformance vectors cross-checked against compiled C binaries.
-- *(Frozen v1.1 planned subcommands in `solver/Solver/CLI.lean`)*:
-  - `klean-solve abstract --work-dir <ir> [--json <out>]` — generic LLVM abstract interpreter (`Interval` + `KnownBits` + pointer bounds/init) and loop-bound / termination rank checker.
-  - `klean-solve equiv <old.ll> <new.ll> [--fn <name>] [--pack <pack.toml>]` — generic relational refinement & UB non-regression checker.
-  - `klean-solve protocol <protocol.toml>` — generic parameterized arbitrary-N protocol invariant checker.
-  - `klean-solve end2end --work-dir <ir> --cache <sqlite> [--pack <pack.toml>] [--asm-report <json>]` — whole-kernel bottom-up compositional closure + monotonic TCB ledger.
+### 4.2 `klean-solve` / `klean solve`
+- `klean-solve flow` / `klean-solve cache` / `klean-solve asm` / `klean-solve equiv` / `klean-solve conformance`
+- Planned v2.0 subcommands over `Solver.Core`: `klean-solve abstract`, `klean-solve protocol`, `klean-solve end2end` (semantic composition + 4-tier coverage + residual assumption ledger).
 
-### 2.3 `klean verify` (Umbrella Pipeline)
-- `klean verify [--config .klean.toml] [--update-store | --flow-report]`
-  Strictly orchestrates `extractor/` -> `solver/` -> `AxiomGate` with ephemeral ASTs (zero generated Lean committed to the target repo) and emits `klean-summary.md`, `flow.jsonl`, and `asm.jsonl`.
+### 4.3 Declarative Packs (`pack.toml` & Device Specs)
+Packs strictly distinguish three typed sections (validated with zero silent platform defaults):
+1. **`[target]` conventions**: `err_ptr_range`, `untrusted_addrspaces`, `stack_limit_bytes`, memory-model/arch profile.
+2. **Checked contracts vs external assumptions**: `[calls.*]`, `[functions.*]`, `[asm.*]`, `[asm_globals.*]`, `[kfunc.*]` explicitly mark whether each contract is `assumed` (enters `residual` premise) or `proved` (backed by a concrete `ContractSatisfied` certificate).
+3. **Device specs (`[device]`, `[registers.*]`, `[protocol.*]`)**: declarative MMIO/PIO/DMA/IRQ contracts consumed by `Solver.Machine.Device`.
 
 ---
 
-## 3. Frozen Data Boundary Contracts
+## 5. Scaling to 16,979+ Functions Without Losing End-to-End Soundness
 
-### 3.1 Declarative Project Configuration (`.klean.toml`)
-```toml
-backend = "llvm"                       # "llvm" or "csyntax" (default: "csyntax")
-compile_commands = "compile_commands.json"
-targets = ["src/a.c", "src/b.c"]       # empty => all C units in compile_commands.json
-flow_pack = "packs/rules.toml"         # optional declarative resource pack (llvm backend)
-env_packs = ["posix"]                  # optional EnvSpec contract packs (csyntax backend)
-proofs = "proofs"                      # Csyntax proof modules directory
-proof_store = "proofs"                 # content-addressed AST hash store
-```
-
-### 3.2 Declarative Resource Pack (`pack.toml`)
-Resource semantics are **never hardcoded** in `solver/`. Packs declare effects, guards, assembly bindings, and function boundary contracts:
-```toml
-[calls.<symbol>]
-acquire = "<resource>"                 # pushes <resource> onto held state
-release = "<resource>"                 # pops <resource>; fails if unheld
-forbid_while = ["<r1>", "<r2>"]        # rejects call if any listed resource is held
-requires = ["<r1>"]                    # requires listed resources to be held before call
-
-[asm.<EnvSpec.Asm.Kind>]
-requires = ["<r1>"]
-forbid_while = ["<r1>"]
-
-[asm_globals.<symbol_pattern>]
-kind = "<resource>"                    # binds %gs:/per-CPU asm sites to resource actions
-
-[functions.<symbol>]
-entry = ["<r1>"]                       # resources expected held on function entry
-exit = ["<r1>"]                        # resources expected held on normal return
-
-# Target-agnostic pointer, taint, and resource parameters (zero kernel hardcoding in solver/)
-[target]
-err_ptr_range = [-4095, -1]            # configurable sentinel error-pointer range (e.g. Linux ERR_PTR)
-untrusted_addrspaces = [1]             # configurable untrusted pointer address spaces (e.g. __user)
-stack_limit_bytes = 8192               # configurable call-graph stack upper bound
-```
-*(Frozen v1.1 pack extensions)*:
-- `[calls.<symbol>].cond_acquire = { on = "nonzero" | "zero" | "nonnull" | "not_is_err", resource = "<r>" }` for path-sensitive `trylock` / allocation / `IS_ERR` branches;
-- `[calls.<symbol>].may_sleep = true` and automatic bottom-up interprocedural summary propagation across call graphs;
-- `[kfunc.<symbol>]` / `BTF_ID_FLAGS` rule mapping (`KF_SLEEPABLE`, `KF_ACQUIRE`, `KF_RELEASE`, `KF_RCU`).
-
-### 3.3 Extractor -> Solver Stream Records
-- **`functions.jsonl`** (one JSON object per defined function):
-  `{ "source": str, "function": str, "cfg": { "n": int, "entry": int, "edges": [[u,v], ...], "actions": [[b, act], ...] } | null, "entry": [str], "post": [str], "sites": [EnvSpec.Asm.Site] }`
-- **`asm-sites.jsonl`** (one JSON object per inline-assembly site):
-  `{ "source": str, "function": str, "site": { "arch": str, "template": str, "constraints": str, "kind": EnvSpec.Asm.Kind, ... } }`
-- **Cache Key (`ir_hash`)**: SHA-256 over canonical target triple, normalized function IR text, transitively referenced LLVM type layouts, local-order numbered metadata & attribute groups (debug locations stripped), plus checker binary/olean digest and callee contract revisions.
+1. **One-Time Frame Localization (`Solver.Core.View.frame_lift`)**: Local arithmetic/bounds/resource proofs never unfold unrelated hardware subsystems; frame theorems lift them to full `MachineState` safety in O(1) proof overhead.
+2. **Sparse On-Demand View Composition**: Functions activate only the views matching their observed effects (bitvector/value -> bounds/init -> resource flow -> lock/ownership -> IRQ -> device/DMA -> MMU) rather than forming a global Cartesian product.
+3. **External Native Search -> Compact Certificates -> Lean Reflective Replay**: Loop invariants, call-graph SCC summaries, alias sets, and protocol invariants are discovered externally; Lean checks local edge preservation and composes certificates via `Solver.Core.Contract` and `Solver.EndToEnd` (`16,979`-node scan already replayed in `5.35s`).
+4. **Content-Addressed Incremental Cache**: Keyed on semantic IR hash + layout hash + target/ABI + memory model + device specs + callee contract digests + checker version.
 
 ---
 
-## 4. Frozen Design of the Four Generic Solver Engines
+## 6. Verified Bug-Fix Patches (`patches/`) & CI Enforcement
 
-### Engine 1: Multi-Resource, Path-Sensitive, Interprocedural Flow Solver (`solver/Solver/Flow.lean`, `EnvSpec/Flow*.lean`, `solver/flow/`)
-- **Current verified core**: Total (zero `partial def`) `checkInv`, `checkInvH`, `checkInvE`, `EnvSpec.Flow.check`, and sequential `EnvSpec.FlowScan.check` with inductive all-finite-walk soundness theorems (`checkInvE_sound`, `EnvSpec.Flow.check_sound`).
-- **Frozen upgrade path (to close open Linux 7.4 gaps without hand-written Lean)**:
-  1. **Multi-resource state vectors**: Track arbitrary named resources (e.g. `raw_spinlock`, `spinlock`, `irq_depth`, `rcu_depth`, `refcount:<T>`, POSIX `fd`/`mutex`) simultaneously with explicit nest-depth and ordering rules declared in `pack.toml`.
-  2. **Branch-guarded edge transitions**: Lift `icmp`/`br` polarity on `cond_acquire` calls (`trylock`, `IS_ERR`, `!= NULL`) onto typed CFG edge actions so success/failure branches carry distinct incoming states inside the same kernel-checked `checkInv` proof.
-  3. **Bottom-up interprocedural summary inference**: Compute callee `(pre_held, post_delta, may_sleep, cond_effects)` in reverse topological SCC order from extracted IR and discharge each function compositionally against callee summaries (no manual helper tables).
-  4. **Whole-graph extensions over the same Flow IR**: Static lock-order DAG acyclicity (AB-BA deadlock freedom), CFG dominance of capability/security checks (`capable`/`security_*`), and worst-case static call-graph stack-frame upper bounds (`alloca` sum <= stack limit).
-
-### Engine 2: Kernel-Sound LLVM Abstract Interpreter & Bounded Termination (`solver/Solver/Llvm/`)
-- **Current verified core**: Total structurally recursive `layout`/`fieldOffset` (`Memory.lean`, byte-level initialization tracking), total fuel-indexed UB-trapping `runFn`/`evalBinop` (`Semantics.lean`), ranked call-graph constant summaries (`Summary.lean`), and native-Clang differential test harness (`tests/llvm/`).
-- **Frozen upgrade path (`solver/Solver/Llvm/Abstract.lean` & `Termination.lean`)**:
-  1. Define a reusable lattice `AbsVal = Interval (lo hi : Int) × KnownBits (mask val : Nat) × PtrState (Null | ErrPtr | ValidPtr bounds) × Taint (Kernel | UserSpace)` and `AbsMem` (per-block allocation size + initialized byte range, catching uninitialized stack reads, `copy_to_user` infoleaks, missing `IS_ERR` checks, and direct `__user` dereferences).
-  2. Implement a total abstract evaluator `absEvalFn` with widening on loop headers.
-  3. Prove **once** in Lean: `theorem abstract_interp_sound : absSafe fn = true → ∀ args rt fuel, noArithmeticOrMemUB fn args rt fuel`.
-  4. **Bounded Termination / Loop-Rank Checker (`Termination.lean`)**: Verify that loops on `.ko` callback/IRQ paths (and bounded C helpers) carry a strictly decreasing non-negative induction rank / explicit upper bound, proving guaranteed termination (`∃ fuel, terminates fn args fuel`) without hanging a CPU—matching eBPF's termination guarantee for unmodified C.
-  5. Expose via `klean-solve abstract` so arbitrary C/LLVM functions (`.ko` callbacks, ringbuf/dynptr arithmetic, bounds checks, parsers) are certified UB-free and bounded with zero per-function hand proofs.
-
-### Engine 3: Relational Patch Equivalence, Hardware ISA Discharge & Automated WP (`solver/Solver/Llvm/Equiv.lean`, `solver/Solver/Isa/`, `solver/Solver/Tactics/`)
-- **Relational Equivalence (`Equiv.lean`)**:
-  - Current core: `ObsEq`, `Refines`, `Equiv`, `UBImpl`, `runFn_mono`, `evalBinop_weaken`, `checkVectors_sound`, `agreesOnGrid_sound`.
-  - Upgrade: Symbolic / abstract relational simulation (structural SSA block/register matching + abstract domain equality + call-site congruence) wired to `klean-solve equiv old.ll new.ll` for Livepatch and C refactor non-regression.
-- **Hardware ISA Discharge (`Solver/Isa/*`, `solver/isa/discharge.py`)**:
-  - Real `jyh/x86lean` (`X86.step` with `%gs:` segment and `LOCK` semantics) and `leanprover/LNSym` (`Arm.Decode`/`Arm.Exec`), replayed from `llvm-mc` encodings with explicit `PrivAsmTCB` accounting for Ring-0 privileged instructions.
-- **Automated CsemDirect / LLVM WP Tactics (`Solver/Tactics/`)**:
-  - Replace 150–200 line manual per-function WP unfolding with a reusable structural stepping + symbolic VC simplification tactic backed by Lean `v4.35.0` built-in **`grind`** and **`omega`** (both verified to depend strictly on `{propext, Classical.choice, Quot.sound}`).
-
-### Engine 4: Parameterized Concurrency & Lifecycle Protocol Solver (`solver/Solver/Lifecycle/`)
-- **Current verified core**: Arbitrary-N interleaving safety (`no_uaf`, `no_dangling_ref`, `detached_not_freeable`, reader/advance/release commutation) in `Lifecycle.lean` and `Protocol.lean`.
-- **Frozen upgrade path**:
-  - Factor transition systems into a declarative data representation (`ProtocolSpec`: slots, actor roles, guards, atomic transitions, safety predicates) plus a single kernel-checked `checkProtocol_sound` theorem over arbitrary-N thread interleavings—reusable across `.ko` teardown, Livepatch `KLP_TRANSITION`, BPF RCU/wq reclamation, and user-space concurrent queues with **zero hand-written `.lean` files under `usecases/`**.
+- Confirmed upstream bugs stay outside read-only upstream checkouts as unified diffs in `patches/<target>/<NNN>-<slug>.patch` (indexed in `patches/README.md`, zero `.lean` files under `patches/`).
+- `.github/workflows/ci.yml` enforces `scripts/check_generic_only.py`, full `lake build`, `AxiomGate`, `AxiomSelftest`, extractor/LLVM/Flow/EndToEnd tests, and declarative Linux smoke.
 
 ---
 
-### Engine 5: Fast Reflective Whole-Kernel End-to-End Closure & Monotonic TCB Ledger (`solver/Solver/EndToEnd.lean`)
-- **Design Principle — Big Scope + Fast Replay (Zero Proof Search in Lean)**:
-  - Rather than constructing millions of lines of bespoke per-function proof scripts, **all heavy solving runs outside Lean** in streaming, parallel, content-addressed native code (computing CFG fixpoints, abstract-domain witnesses, loop ranks, lock-order DAGs, stack bounds, canonical asm dedup, and bottom-up call-graph closure across all 16,979+ Linux functions in seconds to minutes).
-  - Lean 4 executes **only O(N) total reflective checkers** (`FlowScan`, `AbstractCheck`, `TerminationCheck`, `EndToEnd.checkClosure`) whose soundness is proved **once**, backed by SQLite incremental caching keyed on `(ir_hash, callee_hashes)` for sub-2-second incremental re-verification.
-- **Compositional End-to-End Definition**:
-  - A function `f` is **end-to-end closed** iff (a) `f` passes all active local reflective checkers (`Flow` / `Abstract` / `Termination` / `Stack`), (b) every inline-assembly site in `f` is discharged by `x86lean` / `LNSym` (or Ring-0 Sail-derived semantics), and (c) every transitive callee of `f` is end-to-end closed or explicitly enumerated in the residual TCB leaf ledger.
-- **Four-Level Monotonic TCB Compression Ladder**:
-  1. **Bottom-up callee closure**: automatically discharge transitive callees in reverse topological SCC order instead of leaving them as black-box assumptions.
-  2. **Self-discharging `EnvSpec` packs**: whenever a kernel primitive declared in `pack.toml` (e.g. `_raw_spin_lock`, `kref_put`) has its own C+asm body verified in the whole-kernel build, automatically promote it from `assumed` -> `verified` in the TCB ledger.
-  3. **Systematic `PrivAsmTCB` reduction** (baseline on Linux 7.4 `build-minimal`: `15,792 / 22,069 = 71.6%` discharged, `6,277` residual):
-     - First eliminate non-privileged categories via extractor/CFG lifting: inline-asm `call` (`1,469`), `callbr` / `asm goto` (`672`), `alternatives` (`534`), and `implicit-width`/fences (`317`);
-     - Then discharge Ring-0 `cli`/`sti` (`674`), `rdmsr`/`wrmsr` (`531`), and `control-register` (`52`) using MIT `shina-lab/sail-x86` Ring-0 instruction semantics (re-targeted cleanly to Lean `v4.35.0`, zero Mathlib), driving whole-kernel inline-asm discharge past **90%+** with canonical template deduplication (checking tens of thousands of sites via ~100 unique certificates in seconds).
-  4. **Optional binary translation validation & zero-Mathlib `iris-lean`**: for critical slices, support IR-to-`.o` machine-code equivalence checks against `x86lean`/`LNSym` and evaluate zero-Mathlib `leanprover-community/iris-lean` (`subDir = "Iris"`) as the generic multi-core ownership framing layer.
+## 7. Frozen v2.0 Milestones & Vertical Architecture Benchmark
 
-## 5. Verified Bug-Fix Patches (`patches/`)
-
-Confirmed real bugs found in unmodified upstream codebases are never hacked into the read-only source checkout. Instead, each confirmed fix is tracked as a standard unified diff under `patches/<target>/<NNN>-<slug>.patch` (indexed in `patches/README.md`) with:
-1. Pinned upstream SHA and exact `klean-extract` + `klean-solve` reproducer command showing the pre-patch finding;
-2. Ephemeral `/tmp` patch-apply verification confirming the failing property now passes and `old.ll` vs `new.ll` introduces no regression;
-3. Zero `.lean` files committed under `patches/` (enforced by `scripts/check_generic_only.py`).
-
-## 6. Trust Base, Guardrails, and CI Enforcement
-
-Every push and pull request is gated by `.github/workflows/ci.yml`:
-
-1. **`scripts/check_generic_only.py`** (enforces [DECISIONS.md](DECISIONS.md)):
-   - Requires `STORY.md`, `DESIGN.md`, `DECISIONS.md`, `extractor/Extractor/CLI.lean`, `extractor/llvm/extract.py`, `solver/Solver/CLI.lean`, `solver/flow/solve.py`, `solver/isa/discharge.py`;
-   - Rejects legacy `tools/`, rejects **any `.lean` file under `usecases/`**, rejects checked-in generated `*Src.lean`/`*Prog.lean`/`*Names.lean` ASTs, rejects `.gitmodules`, rejects `"type": "path"` in `lake-manifest.json`;
-   - Rejects `sorry`, `admit`, `native_decide`, `bv_decide`, `partial def`, `opaque`, and custom `axiom` across `extractor/`, `solver/`, `EnvSpec/`, and `Klean/` (outside `AxiomSelftest.lean`).
-2. **Lean Kernel + `AxiomGate` + Negative `AxiomSelftest`**:
-   - Builds `Solver`, `EnvSpec`, `Extractor`, `Klean`, `klean-extract`, `klean-solve`, `klean`, and `Klean.AxiomSelftest`;
-   - Runs `.klean/AxiomCheck.lean` verifying all audited solver theorems depend strictly on `{propext, Classical.choice, Quot.sound}`.
-3. **End-to-End Functional & Differential Suites**:
-   - `tests/extractor/` (92 unit tests covering LLVM extraction, DWARF GEP, inline-asm discharge, caching, sharding, FlowScan);
-   - `tests/llvm/{diff_check,ub_check,equiv_check}.py` (differential against native Clang);
-   - `tests/flow/check.lean`, conformance (`34` vectors), `usecases/linux/ci/smoke.py`, and CI-first `examples/{multi,flow,asm}`.
-
----
-
-## 7. Frozen Milestones & Quantified Acceptance Criteria
-
-| Milestone | Scope | Frozen Acceptance Criteria (Zero Hand-Written Usecase Lean) |
+| Milestone | Scope | Acceptance Criteria (Zero Hand-Written Usecase Lean) |
 | --- | --- | --- |
-| **M-Base (Done)** | Architecture & CI-first foundation | `extractor/` (`klean-extract`) & `solver/` (`klean-solve`) split; `STORY.md`/`DESIGN.md`/`DECISIONS.md` frozen; `check_generic_only.py` in CI; Linux 7.4 `818` TUs / `16,979` fns extracted `100.0%` (`0` unknown ops); `92/92` extractor/solver tests green. |
-| **M-Flow** | Multi-resource + path-sensitive + interprocedural `Solver.Flow` | Native multi-resource state + `cond_acquire` (`trylock`/`IS_ERR`/`!= NULL`) + bottom-up callee summaries in `solver/`; Linux 6-subsystem zero-handwriting coverage increases from **198 / 301 (65.8%) -> ≥ 270 / 301 (≥ 90%)**; whole-kernel `kfunc` (`BTF_ID_FLAGS`) verified purely via `.toml` packs; `PREEMPT_RT` cross-`.config` checks pass purely declaratively. |
-| **M-Abstract** | Generic LLVM UB Abstract Interpreter & Bounded Termination | `solver/Solver/Llvm/Abstract.lean` (`Interval + KnownBits + PtrBounds/Init`) + `Termination.lean` (loop-rank bound checker) with single kernel-checked soundness theorems; `klean-solve abstract` automatically discharges real `.ko` / C arithmetic, bounds, stack-init, and callback termination differentially validated against Clang. |
-| **M-Equiv-ISA-WP** | Relational Livepatch + ISA + Automated WP | `klean-solve equiv old.ll new.ll` proves positive & rejects buggy livepatch/C-refactor pairs; reusable `grind`/`omega` WP tactic in `solver/Solver/Tactics/` collapses per-function C WP proofs (validated downstream on `iovisor/ubpf` Draft PR `#855`); `x86lean`/`LNSym` discharge covers non-privileged Linux & JIT asm sites. |
-| **M-Protocol** | Parameterized Lifecycle Protocol Solver | Declarative `ProtocolSpec` + kernel-checked `checkProtocol_sound` in `solver/Solver/Lifecycle/` discharging `.ko` teardown, Livepatch `KLP_TRANSITION`, BPF RCU/wq, and a non-kernel POSIX queue purely from `.toml` specs. |
-| **M-End2End** | Whole-Kernel Fast Reflective Closure & TCB Minimization | `solver/Solver/EndToEnd.lean` + `klean-solve end2end` running over all 16,979 Linux 7.4 functions in minutes (cold) / <5s (incremental); inline-asm discharge rises from **71.6% -> >=90%** (lifting `call`/`callbr`/`alternatives` + Ring-0 system instructions); `usecases/linux/SCOREBOARD.md` reports exact whole-kernel E2E closure %, shrinking TCB ledger, and cold/incremental timings. |
+| **M-Core (v2.0 Base)** | `Solver.Core` unified semantics & ADRs | `Solver/Core/{Platform,Event,State,Effect,Step,Refinement,View,Contract}.lean` compiled, zero `sorry`/`partial def`, audited in `AxiomCheck`; `DESIGN.md` v2.0 & `DECISIONS.md` ADR-006..010 frozen. |
+| **M-Lang-Machine** | Effectful LLVM (`poison`/`freeze`) + Hardware Interaction | LLVM `poison`/`freeze` semantics connected to `Solver.Core`; `Solver/Machine/{Arch,Interrupt,Device,DMA,IOMMU,MMU,Memory}` modeling `sti` shadow, `irqRaise`/`irqDeliver`, `DeviceSpec`, `VA/PA/IOVA`, TLB invalidation, and parameterized `x86-TSO`/device barriers; split `PrivAsmTCB` ledger. |
+| **M-Views** | Sound Projections & Implementation Refinement | `Flow`, `Abstract`, `Lifecycle`, `Progress`, and `Equiv` connected to `Solver.Core.Step` via checked `View` / `ForwardSim` / `ContractSatisfied` theorems; object-aware resources and `spin_lock_irqsave` flag tracking; zero unverified assumption promotion. |
+| **M-Vertical-Slice** | End-to-End Driver Hardware-Software Benchmark | One real Linux driver path (`C/LLVM -> inline asm/IRQ masking -> lock -> descriptor publish -> barrier -> MMIO doorbell -> autonomous Device DMA -> completion IRQ -> teardown -> reclaim`) verified for `driver_no_access_after_free`, with negative mutation checks proving deletion of barrier or device quiesce fails verification. |
+| **M-Whole-Kernel** | Scaled 4-Tier Whole-Linux Closure | Reproducible 4-tier coverage (`Extracted` / `LocallyCertified` / `ConditionallyMachineVerified` / `ClosedForProperty`) across Linux 7.4+ concrete `.config` builds (`minimal-boot`, `UP`, `SMP`, `PREEMPT_RT`, `BPF`), `.ko` modules, livepatches, and `ubpf`. |

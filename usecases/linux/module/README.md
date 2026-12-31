@@ -12,8 +12,70 @@ are assumptions. These are resource-kind checks, not pointer-identity checks
 or an arbitrary-concurrency proof of teardown UAF freedom. They do not yet
 certify the complete `snapshot.c` module.
 
-`livepatch.toml` selects the locked old/replacement functions in that fixture.
+`livepatch.toml` selects the locked functions and the configuration selector
+in that fixture.
 `klean-solve equiv old.ll new.ll --pack usecases/linux/module/livepatch.toml`
 replays structural return-or-trap equivalence and both Flow boundary contracts.
 An arithmetic-result mutation and a lost unlock must fail. Identical traps
 satisfy this relational property; it does not claim absolute UB freedom.
+
+## Resolved configuration replay
+
+After building the executables, run from the package root with an existing
+pinned Linux tree and its minimal build.
+
+```sh
+python3 usecases/linux/scripts/module.py --linux-src "$LINUX_SRC" --build-dir "$BUILD_DIR"
+```
+
+The script resolves eight combinations from `../cross_config/snapshot.toml`
+using the existing Kconfig executable. It regenerates the configuration and
+bounds headers in scratch, retains the other generated headers and compiler
+flags, and compiles the unchanged source with `-DMODULE`. Each row reports the
+resolved selectors, configuration digest and replay results. The input is
+module IR. No kernel image or loadable binary is built or loaded.
+
+`drain.toml` and `callbacks.toml` cover all six definitions. On the pinned
+headers each profile yields 21 audited certificates. Initialization transfers
+five resources on one success path and unwinds on four failure paths. The
+timer, notifier and proc callbacks must drain before the label is freed.
+The buffer check assumes a live eight-byte ioctl output and at least one
+initialized label byte. It checks both output stores and the counter accesses.
+The lock checks assume the declared effects of external primitives and the
+blocking helper. They track resource kinds, without proving lock identity,
+interrupt flag restoration or the implementations of the removal primitives.
+
+| Resolved profile | Read-side projection | Maximum ioctl blocks |
+| --- | --- | ---: |
+| SMP without RT | GS-relative counter | 3 |
+| UP without RT | Local counter | 3 |
+| RT with SMP or UP | RCU calls | 1 |
+
+The script compares the complete reported projections with BPF on and off.
+This establishes invariance for this module sample only. The block bounds
+assume completion of called primitives. The integer checks cover the extracted
+binary operations, with no claim about cast flags or arbitrary pointer aliases.
+
+The optional `transition.toml` in the livepatch manifest also checks the
+unlinked fixture's two reader sources, callback bounds and resource effects
+in both inputs. The two packs must agree on the Flow rules used by a shared
+callback. For neutral Flow contracts,
+any sequence of completed old and replacement callback walks restores the
+entry resources. Either teardown must close the shared registration and
+drain readers from both versions before reclamation.
+
+The first relational certificate compares call results. The second allows
+a CPU to resume at any instruction after a version change. It exposes the
+extracted statement and evaluator result or the block terminator to the same
+effect handler in both executions. Background steps can run between instructions.
+Structural equality of the paired bodies gives an old-only execution with the
+same labels and states. A lifecycle projection proved for the old execution
+then transfers to mixed execution, including its access coverage obligations.
+
+The fixture reports two extracted and locally certified pairs. Both higher
+tiers remain at zero. The real scheduler, saved continuations, effect handler,
+shared registration, synchronous drain and binary binding need separate
+proofs. Reclamation also requires draining outstanding stores and pending
+DMA publication for the retired bytes. Extended smoke changes a lock operand
+without disturbing resource counts and changes the configuration selector
+while leaving the locked functions alone. Each change must fail replay.

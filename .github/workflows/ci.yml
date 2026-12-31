@@ -67,6 +67,7 @@ jobs:
           python3 tests/llvm/diff_check.py /tmp/klean-llvm-diff
           python3 tests/llvm/ub_check.py /tmp/klean-llvm-ub
           python3 tests/llvm/equiv_check.py /tmp/klean-llvm-equiv
+          python3 tests/llvm/protocol_check.py
       - name: Flow CFG checks
         run: lake env lean tests/flow/check.lean
       - name: Compile and attack C examples

@@ -14,6 +14,7 @@ for req in [
     "DECISIONS.md",
     "extractor/Extractor/CLI.lean",
     "extractor/llvm/extract.py",
+    "solver/Solver/Core.lean",
     "solver/Solver/CLI.lean",
     "solver/flow/solve.py",
     "solver/isa/discharge.py",

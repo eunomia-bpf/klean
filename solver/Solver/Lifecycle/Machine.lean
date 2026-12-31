@@ -1,0 +1,200 @@
+import Solver.Core
+import Solver.Machine.Interrupt
+import Solver.Machine.Memory
+import Solver.Lifecycle.Drain
+import Solver.Lifecycle
+
+/-! Each slot names one allocation generation. A concrete implementation
+must account for all outstanding users, including suspended continuations. -/
+namespace Klean.Lifecycle
+open Solver.Core
+
+variable {P : Platform} {N : Nat} {M : MachineSemantics P}
+
+structure Accounting (P : Platform) (N : Nat) where
+  slot : MachineState P → Fin N → Slot
+  cpu : MachineState P → Fin N → Nat
+  irq : MachineState P → Fin N → Nat
+  dma : MachineState P → Fin N → Nat
+  overlaps : Fin N → PhysAddr → Nat → Prop
+
+def Accounting.project (a : Accounting P N) (s : MachineState P) : State N :=
+  ⟨a.slot s, fun i => a.cpu s i + a.irq s i + a.dma s i⟩
+
+/-- Check actual access labels too. A transient access cannot hide behind
+a stuttering reader count. CPU and handler accesses use the same RAM bus. -/
+def Accounting.access (a : Accounting P N) (i : Fin N) : Label → Prop
+  | .vis (.memRead _ _ pa w _ _) | .vis (.memWrite _ _ pa w _ _)
+  | .vis (.atomicRMW _ pa w _ _ _) | .vis (.dmaRead _ _ pa w)
+  | .vis (.dmaWrite _ _ pa w) => a.overlaps i pa w
+  | _ => False
+
+/-- The implementation supplies per-step correspondence, including interference
+and autonomous bus steps. Rights transfer between users may preserve the sum. -/
+structure Link (M : MachineSemantics P) (a : Accounting P N) : Prop where
+  frame : ∀ s l t, M.step s l t → a.project t = a.project s ∨
+    ∃ op, Step (a.project s) op (a.project t)
+  covered : ∀ s l t, M.step s l t → ∀ i, a.access i l → (a.project s).readers i > 0
+
+def implementation_refines_protocol (a : Accounting P N) (h : Link M a) : View M :=
+  View.frameLift M a.project (fun x _ y => ∃ op, Step x op y) h.frame
+
+theorem protocol_reachable (a : Accounting P N) (h : Link M a)
+    {start : MachineState P} (initial : a.project start = init N) :
+    ∀ s, Reachable M start s → Reach (a.project s) := by
+  let V := implementation_refines_protocol a h
+  refine V.sound_reachable (a₀ := init N) (Inv := Reach) initial Reach.init ?_ ?_
+  · intro x l y hx ht
+    rcases ht with rfl | ⟨op, hs⟩
+    · exact hx
+    · exact Reach.step hx hs
+  · intro x s hx hr
+    change a.project s = x at hr
+    exact hr.symm ▸ hx
+
+/-- Applies at every finite trace prefix and to every enabled next step.
+The concrete projection and coverage proofs remain obligations of the caller. -/
+theorem driver_no_access_after_free (a : Accounting P N) (residual : List Assumption)
+    (link : AllAssumptionsHold residual → Link M a)
+    (holds : AllAssumptionsHold residual)
+    {start s : MachineState P} (initial : a.project start = init N)
+    (hr : Reachable M start s) (i : Fin N) (dead : a.slot s i = .freed) :
+    a.cpu s i = 0 ∧ a.irq s i = 0 ∧ a.dma s i = 0 ∧
+      ∀ l t, M.step s l t → ¬ a.access i l := by
+  have h := link holds
+  have reach := protocol_reachable a h initial s hr
+  have hz := freed_readers_zero reach (i := i) dead
+  change a.cpu s i + a.irq s i + a.dma s i = 0 at hz
+  refine ⟨by omega, by omega, by omega, ?_⟩
+  intro l t hs ha
+  exact no_uaf reach (h.covered s l t hs i ha) dead
+
+/-- A freed generation stays retired across any later interleaving. -/
+theorem retired_suffix (a : Accounting P N) (h : Link M a)
+    {s t : MachineState P} {tr : Trace} (steps : Steps M s tr t)
+    (i : Fin N) (dead : a.slot s i = .freed) : a.slot t i = .freed := by
+  refine Steps.invariant_induction (Inv := fun x => (a.project x).slot i = .freed)
+    ?_ steps dead
+  intro x l y hx hs
+  rcases h.frame x l y hs with he | ⟨_, op⟩
+  · rw [he]
+    exact hx
+  · exact freed_stays_freed op hx
+
+open Solver.Machine
+
+/-- Memory and controller rules share the same physical state. Other
+transitions, including DMA, must justify a local frame for bytes outside
+their access footprint. This obligation includes silent device effects. -/
+def HardwareFrame {m : Memory.MemoryModel}
+    (ports : Interrupt.Ports (Memory.platform P m))
+    (machine : MachineSemantics (Memory.platform (Interrupt.platform P) m))
+    (a : Accounting (Memory.platform (Interrupt.platform P) m) N) : Prop :=
+  ∀ s l t, machine.step s l t →
+    Memory.Step (Interrupt.platform P) m s l t ∨ Interrupt.Step ports s l t ∨
+      ∀ i x ram dma, a.overlaps i x 1 → ¬ a.access i l →
+        Memory.Stable s x ram dma → Memory.Stable t x ram dma
+
+/-- A retired generation excludes every overlapping event in the suffix.
+If the byte has drained on *all* CPUs at retirement, silent propagation
+cannot modify either its RAM value or its device observation afterwards.
+The footprint must still denote this generation throughout the suffix. -/
+theorem retired_trace {m : Memory.MemoryModel}
+    (ports : Interrupt.Ports (Memory.platform P m))
+    {machine : MachineSemantics (Memory.platform (Interrupt.platform P) m)}
+    (a : Accounting (Memory.platform (Interrupt.platform P) m) N)
+    (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (implementation : AllAssumptionsHold residual → Link machine a ∧ HardwareFrame ports machine a)
+    {start s t} {tr : Trace} (initial : a.project start = init N)
+    (hr : Reachable machine start s) (steps : Steps machine s tr t)
+    (i : Fin N) (dead : a.slot s i = .freed)
+    (x : PhysAddr) (inside : a.overlaps i x 1)
+    (drained : Memory.DrainedAt s.memorySys x) :
+    (∀ l ∈ tr, ¬ a.access i l) ∧ Memory.Stable t x (s.memory x) (Memory.dmaView s x) := by
+  obtain ⟨link, frame⟩ := implementation holds
+  induction steps with
+  | refl => exact ⟨by simp, drained, rfl, rfl⟩
+  | @step s u t l tr first _ ih =>
+    have clean := (driver_no_access_after_free a residual (fun _ => link) holds
+      initial hr i dead).2.2.2 l u first
+    have stable : Memory.Stable u x (s.memory x) (Memory.dmaView s x) := by
+      have before : Memory.Stable s x (s.memory x) (Memory.dmaView s x) := ⟨drained, rfl, rfl⟩
+      rcases frame s l u first with mem | irq | other
+      · apply Memory.stable_step mem before
+        intro write
+        apply clean
+        cases mem <;> simp [Memory.WritesByte] at write
+        all_goals simp [Accounting.access, write, inside]
+      · obtain ⟨ram, q⟩ := Interrupt.memory_frame irq
+        simp only [Memory.Stable, Memory.dmaView, q, ram, drained, and_self]
+      · exact other i x _ _ inside clean before
+    have nextDead := retired_suffix a link (Steps.single first) i dead
+    obtain ⟨noAccess, last⟩ := ih (hr.step first) nextDead stable.1
+    refine ⟨?_, ?_⟩
+    · intro label hmem
+      rcases List.mem_cons.mp hmem with rfl | h
+      · exact clean
+      · exact noAccess _ h
+    · rwa [stable.2.1, stable.2.2] at last
+
+end Klean.Lifecycle
+
+namespace Klean.Lifecycle.Drain
+open Solver.Core
+
+/-- A single registration shared by two versions. Closing it cuts off both
+entry paths. Returns can occur in either order, including during shutdown. -/
+structure Mixed where
+  remaining : List Event
+  accepting : Bool
+  previous : Nat
+  replacement : Nat
+  freed : Bool
+
+inductive MixedStep : Mixed → Mixed → Prop where
+  | enterOld : MixedStep ⟨xs,true,i,j,f⟩ ⟨xs,true,i+1,j,f⟩
+  | enterNew : MixedStep ⟨xs,true,i,j,f⟩ ⟨xs,true,i,j+1,f⟩
+  | leaveOld : MixedStep ⟨xs,a,i+1,j,f⟩ ⟨xs,a,i,j,f⟩
+  | leaveNew : MixedStep ⟨xs,a,i,j+1,f⟩ ⟨xs,a,i,j,f⟩
+  | close : MixedStep ⟨.close :: xs,a,i,j,f⟩ ⟨xs,false,i,j,f⟩
+  | drain : MixedStep ⟨.drain :: xs,a,0,0,f⟩ ⟨xs,a,0,0,f⟩
+  | free : MixedStep ⟨.free :: xs,a,i,j,f⟩ ⟨xs,a,i,j,true⟩
+
+def Tracks (script : List Event) (s : Mixed) : Prop :=
+  Reach script s.remaining s.accepting (s.previous + s.replacement) s.freed
+
+theorem tracks_step {script : List Event} {s t : Mixed}
+    (r : Tracks script s) (h : MixedStep s t) : Tracks script t := by
+  cases h <;> simp only [Tracks, Nat.succ_add, Nat.add_succ] at r ⊢
+  · exact .enter r
+  · exact .enter r
+  · exact .leave r
+  · exact .leave r
+  · exact .close r
+  · exact .drain r
+  · exact .free r
+
+/-- Either teardown can run in the presence of readers from both versions.
+The machine must implement the shared gate and synchronous wait. -/
+def MixedSafe (old new : List Event) : Prop :=
+  ∀ {P : Platform} (M : MachineSemantics P) (proj : MachineState P → Mixed)
+    (residual : List Assumption), AllAssumptionsHold residual →
+    (AllAssumptionsHold residual → ∀ s l t, M.step s l t →
+      proj t = proj s ∨ MixedStep (proj s) (proj t)) →
+    ∀ (patched : Bool) (i j : Nat) (start : MachineState P),
+      proj start = ⟨if patched then new else old, true, i, j, false⟩ →
+      ∀ s, Reachable M start s → (proj s).freed = true →
+        (proj s).accepting = false ∧ (proj s).previous = 0 ∧ (proj s).replacement = 0
+
+theorem mixed_safe {old new : List Event} (ho : check old = true) (hn : check new = true) :
+    MixedSafe old new := by
+  intro P M proj residual holds frame patched i j start initial s hr dead
+  let script := if patched then new else old
+  have ok : check script = true := by cases patched <;> assumption
+  have hi : Tracks script (proj start) := by rw [initial]; exact .start (i+j)
+  have r := View.frameLift_sound (M := M) proj (fun x _ y => MixedStep x y)
+    (frame holds) hi (fun _ _ _ => tracks_step) s hr
+  obtain ⟨closed, zero⟩ := check_sound ok r dead
+  exact ⟨closed, by omega, by omega⟩
+
+end Klean.Lifecycle.Drain

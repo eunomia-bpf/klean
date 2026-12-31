@@ -229,7 +229,7 @@ def read_ty(s, i):
                     return s[i:j + 1].strip(), j + 1
             j += 1
         return s[i:], n
-    m = re.match(r"%[A-Za-z_][A-Za-z0-9_.$-]*", s[i:])
+    m = re.match(rf"%{SYMBOL}|ptr addrspace\(\d+\)", s[i:])
     if m:
         return m.group(0), i + m.end()
     m = re.match(r"[A-Za-z0-9_]+", s[i:])
@@ -299,7 +299,7 @@ def read_val(s, i):
                     i += alignment.end()
                 continue
             break
-    m = re.match(r"%[A-Za-z0-9_.$-]+", s[i:])
+    m = re.match(rf"%{SYMBOL}", s[i:])
     if m:
         return ("%" + m.group(0)[1:], "reg"), i + m.end()
     m = re.match(r"@[A-Za-z0-9_.$-]+", s[i:])
@@ -555,12 +555,12 @@ def parse_one_insn(text, triple=""):
         s = s[len(kw):].strip()
         kw = "call"
     if kw == "br":
-        m = re.match(r"^br i1 (.+?), label (%[^\s,]+), label (%[^\s,]+)$", s)
+        m = re.fullmatch(rf"br i1 (.+?), label (%{SYMBOL}), label (%{SYMBOL})", s)
         # icmp-inline conditions: rare; handle `br i1 <val>, ...`
         if m:
             return {"result": result, "op": "cbr", "cond": m.group(1).strip(),
                     "t": m.group(2), "f": m.group(3)}
-        m = re.match(r"^br label (%[^\s,]+)$", s)
+        m = re.fullmatch(rf"br label (%{SYMBOL})", s)
         if m:
             return {"result": result, "op": "br", "target": m.group(1)}
         return {"result": result, "op": "extram", "raw": s}
@@ -575,15 +575,20 @@ def parse_one_insn(text, triple=""):
     if kw == "switch":
         return parse_switch(s) or {"result": result, "op": "extram", "raw": s}
     if kw == "callbr":
-        mi = s.rfind(" to label ")
-        if mi < 0:
+        # Quoted operands and labels can contain the delimiter itself.
+        transfer = next((m for m in re.finditer(rf'{QUOTED}|( to label )', s) if m[1]), None)
+        if transfer is None:
             return {"result": result, "op": "extram", "raw": s[:200]}
-        head, tail = s[:mi], s[mi + len(" to label "):]
-        mm = re.match(r"^(%[A-Za-z0-9_.$-]+)\s*\[(.*?)\]", tail, re.S)
+        head, tail = s[:transfer.start()], s[transfer.end():]
+        mm = re.fullmatch(rf"(%{SYMBOL})\s*\[(.*)\]", tail)
         if not mm:
             return {"result": result, "op": "extram", "raw": s[:200]}
-        t = mm.group(1)
-        other = re.findall(r"label (%[A-Za-z0-9_.$-]+)", mm.group(2))
+        t, other = mm[1], []
+        for item in split_top(mm[2]):
+            match = re.fullmatch(rf"label\s+(%{SYMBOL})", item.strip())
+            if not match:
+                return {"result": result, "op": "extram", "raw": s[:200]}
+            other.append(match[1])
         asm = parse_inline_asm(head[len("callbr"):].strip(), result, triple, callbr=True)
         if asm:
             return {**asm, "t": t, "other": other}
@@ -665,10 +670,11 @@ def parse_one_insn(text, triple=""):
             return {"result": result, "op": "extram", "raw": s[:200]}
         ty, i = read_ty(m.group(2), 0)
         parts = split_top(m.group(2)[i:])
-        l, _ = read_val(parts[0], 0)
-        r, _ = read_val(parts[1], 0) if len(parts) > 1 else (None, 0)
-        return {"result": result, "op": "icmp", "pred": m.group(1), "ty": ty, "lhs": l[0],
-                "rhs": r[0] if r else None}
+        if len(parts) != 2 or not all(p.strip() for p in parts):
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        # Operands are untyped here. Preserve complete constant expressions.
+        return {"result": result, "op": "icmp", "pred": m[1], "ty": ty,
+                "lhs": parts[0].strip(), "rhs": parts[1].strip()}
     if kw == "select":
         rest = s[len("select"):].strip()
         m = re.match(r"^(i1|<[0-9]+ x i1>)\s+(.*)$", rest)
@@ -678,7 +684,8 @@ def parse_one_insn(text, triple=""):
         c, _ = read_val(parts[0], 0)
         t, _ = read_val(parts[1], 0)
         f, _ = read_val(parts[2], 0)
-        return {"result": result, "op": "select", "cond": c[0], "t": t[0], "f": f[0]}
+        return {"result": result, "op": "select", "ty": read_ty(parts[1].strip(), 0)[0],
+                "cond": c[0], "t": t[0], "f": f[0]}
     if kw == "phi":
         rest = s[len("phi"):].strip()
         ty, i = read_ty(rest, 0)
@@ -691,7 +698,7 @@ def parse_one_insn(text, triple=""):
     if kw == "freeze":
         rest = s[len("freeze"):].strip()
         v, _ = read_val(rest, 0)
-        return {"result": result, "op": "freeze", "v": v[0]}
+        return {"result": result, "op": "freeze", "ty": read_ty(rest, 0)[0], "v": v[0]}
     if kw in ("extractvalue", "insertvalue"):
         rest = s[len(kw):].strip()
         m = re.match(r"^(.*?),\s*([^.]+)\.\.\.|^(.*)$", rest)
@@ -729,7 +736,7 @@ def balanced(s):
     return not d and not inq
 
 
-LABEL_RE = re.compile(r"^(%?[A-Za-z0-9_.$-]+):(\s|$)")
+LABEL_RE = re.compile(rf"^(%?{SYMBOL}):(\s|$)")
 
 
 def callee_sets(text):
@@ -800,7 +807,7 @@ def parse_fn_body(lines, triple="", callees=None):
 DEF_RE = re.compile(rf'^define\s+(.*?)@({SYMBOL})\((.*)\)\s*([^{{]*)\{{\s*$')
 
 
-TYPE_RE = re.compile(r"^%([A-Za-z0-9_.$]+)\s*=\s*type\s+(.*)$")
+TYPE_RE = re.compile(rf"^%({SYMBOL})\s*=\s*type\s+(.*)$")
 
 
 # Clang emits both structured GEPs and byte offsets on pointers whose type
@@ -859,8 +866,10 @@ class DebugFields:
         self.context = {}
         # LLVM's default pointer size is 64 bits unless overridden for AS0.
         self.pointer_bits = "64"
+        layout = ""
         for line in lines:
             if line.startswith("target datalayout"):
+                layout = line
                 if match := re.search(r'["-]p0?:(\d+):', line):
                     self.pointer_bits = match[1]
             elif line.startswith("%"):
@@ -882,6 +891,8 @@ class DebugFields:
                 elif " = !{" in line and line.endswith("}"):
                     key, _, elements = line.partition(" = !{")
                     self.elements[key] = elements[:-1]
+
+        self.abi = DataLayout(layout, self.types)
 
     def node(self, ref):
         # Decode only the small subset reachable from GEP bases.
@@ -1117,6 +1128,11 @@ class DebugFields:
             fields = self.members(refs[0])
             if len(slots) != len(fields) or index >= len(fields):
                 return None
+            physical = self.abi.layout(ty)
+            if physical and (self.node(refs[0]).get("size") != str(physical["size_bits"])
+                             or [(m["offset_bits"], m["size_bits"]) for m in physical["members"]]
+                             != [(o, n) for o, n, _ in fields]):
+                return None
             end = 0
             for slot, (offset, size, field) in zip(slots, fields):
                 if not size or offset < end or "DIFlagBitField" in field.get("flags", ""):
@@ -1180,15 +1196,87 @@ def parse_types(text):
     return out
 
 
-def iter_layouts(text):
-    """Export source-local type descriptions without guessing missing offsets.
+class DataLayout:
+    """Fixed-size LLVM allocation layouts, in bits, scoped to one module."""
 
-    LLVM bodies are preserved verbatim. Sizes and member offsets, when present,
-    come exclusively from DWARF metadata and are measured in bits. References
-    are module-local and must be qualified by the compilation database source.
-    """
-    for name, body in parse_types(text):
-        yield dict(format="llvm", ref="%" + name, body=body)
+    def __init__(self, text, types):
+        self.types = types
+        self.cache = {}
+        # LLVM DataLayout defaults, before the module's ABI overrides.
+        self.integers = {1: 8, 8: 8, 16: 16, 32: 32, 64: 32}
+        self.floats = {16: 16, 32: 32, 64: 64, 128: 128}
+        self.pointers = {0: (64, 64)}
+        self.non_integral = set()
+        self.aggregate = 8
+        line = re.search(r'^target datalayout\s*=\s*"([^"]+)"', text, re.M)
+        self.available = bool(line)
+        for part in line[1].split("-") if line else ():
+            if m := re.fullmatch(r"p(\d*):(\d+):(\d+)(?::\d+){0,2}", part):
+                self.pointers[int(m[1] or 0)] = int(m[2]), int(m[3])
+            elif m := re.fullmatch(r"([if])(\d+):(\d+)(?::\d+)?", part):
+                table = self.integers if m[1] == "i" else self.floats
+                table[int(m[2])] = int(m[3])
+            elif m := re.fullmatch(r"a:(\d+)(?::\d+)?", part):
+                self.aggregate = max(8, int(m[1]))
+            elif part.startswith("ni:"):
+                self.non_integral.update(int(n) for n in part.split(":")[1:])
+            elif part.startswith(("p", "i", "f", "a")):
+                self.available = False
+
+    def layout(self, ty):
+        if not self.available:
+            return None
+        if ty not in self.cache:
+            self.cache[ty] = None  # Unresolved or recursively embedded by value.
+            self.cache[ty] = self.compute(self.types.get(ty, ty))
+        return self.cache[ty]
+
+    def compute(self, ty):
+        def aligned(n, align):
+            return (n + align - 1) // align * align
+
+        if m := re.fullmatch(r"\[(\d+) x (.+)\]", ty):
+            elem = self.layout(m[2])
+            if elem:
+                return dict(size_bits=int(m[1]) * elem["size_bits"], align_bits=elem["align_bits"])
+            return None
+        packed = ty.startswith("<{") and ty.endswith("}>")
+        if packed or (ty.startswith("{") and ty.endswith("}")):
+            body = (ty[2:-2] if packed else ty[1:-1]).strip()
+            fields = []
+            end, align = 0, 8 if packed else self.aggregate
+            for item in split_top(body) if body else ():
+                slot = item.strip()
+                child = self.layout(slot)
+                if not child:
+                    return None
+                if not packed:
+                    align = max(align, child["align_bits"])
+                    end = aligned(end, child["align_bits"])
+                fields.append(dict(type_ref=slot, offset_bits=end, size_bits=child["size_bits"]))
+                end += child["size_bits"]
+            return dict(size_bits=aligned(end, align), align_bits=align, members=fields, packed=packed)
+        if m := re.fullmatch(r"i([1-9]\d*)", ty):
+            size = int(m[1])
+            width = min((k for k in self.integers if k >= size), default=max(self.integers))
+            align = self.integers[width]
+        elif m := re.fullmatch(r"ptr(?: addrspace\((\d+)\))?", ty):
+            size, align = self.pointers.get(int(m[1] or 0), self.pointers[0])
+        else:
+            size = {"half": 16, "bfloat": 16, "float": 32, "double": 64,
+                    "x86_fp80": 80, "fp128": 128, "ppc_fp128": 128}.get(ty)
+            align = self.floats.get(size)
+        if not size or not align or align < 8 or align & (align - 1):
+            return None
+        return dict(size_bits=aligned(size, align), align_bits=align)
+
+
+def iter_layouts(text):
+    """Keep LLVM allocation slots distinct from source-level DWARF members."""
+    types = {"%" + name: body for name, body in parse_types(text)}
+    abi = DataLayout(text, types)
+    for ref, body in types.items():
+        yield dict(format="llvm", ref=ref, body=body, **(abi.layout(ref) or {}))
     if "!DI" not in text:
         return
     lines = text.splitlines()
@@ -1232,6 +1320,24 @@ def parse_ll(text, *, asm_rules=None):
     return list(iter_functions(text, asm_rules=asm_rules))
 
 
+def declaration_tags(text):
+    """Associate Clang BTF declaration annotations with DISubprogram IDs only."""
+    if '!"btf_decl_tag"' not in text:
+        return {}
+    tags = dict(re.findall(rf'^(!\d+) = !\{{!"btf_decl_tag", !({QUOTED})\}}$', text, re.M))
+    groups = {}
+    for ref, items in re.findall(r'^(!\d+) = !\{(!\d+(?:, !\d+)*)\}$', text, re.M):
+        values = [tags[item][1:-1] for item in items.split(", ") if item in tags]
+        if values:
+            groups[ref] = values
+    result = {}
+    for ref, body in re.findall(r'^(!\d+) = (?:distinct )?!DISubprogram\((.*)\)$', text, re.M):
+        annotation = re.search(r'\bannotations: (!\d+)\b', re.sub(QUOTED, "", body))
+        if annotation and annotation[1] in groups:
+            result[ref] = groups[annotation[1]]
+    return result
+
+
 def iter_functions(text, *, asm_rules=None):
     """Yield one function at a time for streaming exports."""
     target = TRIPLE.search(text)
@@ -1241,6 +1347,10 @@ def iter_functions(text, *, asm_rules=None):
     n = len(lines)
     debug = DebugFields(lines) if "!DICompositeType(" in text else None
     callees = callee_sets(text)
+    tags = declaration_tags(text)
+    abi = DataLayout(text, {})
+    widths = {space: size for space, (size, _) in abi.pointers.items()} if abi.available else {}
+    widths.update(dict.fromkeys(abi.non_integral))
     while i < n:
         line = lines[i]
         if line.startswith("define "):
@@ -1303,7 +1413,9 @@ def iter_functions(text, *, asm_rules=None):
             pre = strip_attrs(pre)
             rt, _ = read_ty(pre, 0)
             ret_ty = str(rt) if rt else "void"
+            debug_id = re.search(r"!dbg (!\d+)\b", re.sub(QUOTED, "", line)) if tags else None
             yield {"name": name, "header": line, "body": body, "blocks": blocks,
+                   "pointer_widths": widths, "btf_decl_tags": tags.get(debug_id[1], []) if debug_id else [],
                    "ptypes": ptypes, "pnames": pnames, "ret": ret_ty, "entry_slot": entry_slot}
             i = j + 1
             continue
@@ -1360,7 +1472,7 @@ def canon_insn(ins, norm):
     if op == "icmp":
         return f"{ins['result']} = icmp {ins['pred']} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
     if op == "select":
-        return f"{ins['result']} = select {norm(ins['cond'])} {norm(ins['t'])} {norm(ins['f'])}"
+        return f"{ins['result']} = select {ins.get('ty')} {norm(ins['cond'])} {norm(ins['t'])} {norm(ins['f'])}"
     if op == "gep":
         st = ",".join(f"{ty}:{norm(v)}" for ty, v in ins.get('steps', []))
         return f"{ins['result']} = gep {ins.get('elem')} {norm(ins['base'])} {st}"
@@ -1374,7 +1486,7 @@ def canon_insn(ins, norm):
     if op in ("zext", "sext", "trunc", "bitcast", "inttoptr", "ptrtoint", "addrspacecast"):
         return f"{ins['result']} = {op} {ins.get('from')}->{ins.get('to')} {norm(ins.get('v'))}"
     if op == "freeze":
-        return f"{ins['result']} = freeze {norm(ins.get('v'))}"
+        return f"{ins['result']} = freeze {ins['ty']} {norm(ins.get('v'))}"
     if op == "alloca":
         return f"{ins['result']} = alloca {ins.get('raw')}"
     if op in ("load", "store"):
@@ -1540,7 +1652,7 @@ def emit_insn(ins, entry_slot=None):
             for v, lbl in ins.get("incoming", []))
         body = f"Instr.phi {lean_ty(ins.get('ty'))} [{incs}]"
     elif op == "freeze":
-        body = f"Instr.freeze {lean_val(ins.get('v'))}"
+        body = f"Instr.freeze {lean_ty(ins['ty'])} {lean_val(ins.get('v'), iw(ins['ty']))}"
     elif op == "call":
         body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":
@@ -1729,6 +1841,7 @@ def summarize(cc, work, emit_time, report_path, sites, lean, asm_rules=None, tar
     t1 = time.time()
     total_fns = 0
     gep_fields = []
+    decl_tags = {}
     parsed_fns = 0
     ops = Counter()
     all_calls = []
@@ -1757,6 +1870,8 @@ def summarize(cc, work, emit_time, report_path, sites, lean, asm_rules=None, tar
             key = quote(fn["name"], safe="$") + "@" + source
             if key in hashes:
                 raise ValueError(f"duplicate function {fn['name']} in {source}")
+            if fn["btf_decl_tags"]:
+                decl_tags[key] = fn["btf_decl_tags"]
             hashes[key] = hashlib.sha1(canon_fn(fn).encode()).hexdigest()[:16]
             total_fns += 1
             if lean:
@@ -1811,6 +1926,7 @@ def summarize(cc, work, emit_time, report_path, sites, lean, asm_rules=None, tar
         "emit_seconds": round(emit_time, 1),
         "parse_seconds": round(parse_time, 1),
         "function_hashes": hashes,
+        "btf_decl_tags": decl_tags,
         "calls": all_calls,
     }
     print(

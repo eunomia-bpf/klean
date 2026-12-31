@@ -1,130 +1,165 @@
-# Whole-kernel extraction and local verification scoreboard
+# Whole-kernel scoreboard
 
-Measured 2026-12-31 with the public `klean-extract` and `klean-solve` commands.
-All compiled C units are included; no call allowlist or handwritten target
-proof is used. Local resource certificates and sequential ISA certificates
-are separate obligations, not a compositional whole-kernel safety theorem.
+## Property-relative coverage
 
-## Inputs and extraction
+Measured 2026-12-31 with Clang 19.1.7 and Lean 4.35.0. Each column counts
+evidence for the property and unit in that row. Zero means no proof at
+that tier was produced. Function, instruction site and transaction counts
+have different units and must be read separately.
+
+| Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Minimal build, [preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 645 | 0 | 0 |
+| Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 16,093 | 0 | 0 |
+| [PVSCSI](../usecases/linux/packs/pvscsi.toml), one projected transaction, no access after free | 1 | 1 | 1 | 0 |
+
+- **Extracted** counts parsed LLVM functions for the compilation database,
+  or the separately compiled slice with selected CFG walks.
+- **LocallyCertified** requires successful reflective replay and axiom audit.
+  The sweep checks a binary discipline for preemption increments and
+  decrements. Of 860 active functions, 645 passed, 102 released an unheld
+  resource, 40 had conflicting states, 33 had conflicting exits and 40
+  hit a forbidden held state in this projection. The other 16,119 functions
+  are inactive. Neither participation nor a resolved call edge counts as a proof.
+- **ConditionallyMachineVerified** requires a theorem on reachable states
+  of one machine, with residual assumptions in its premises.
+- **ClosedForProperty** requires transitive implementation, hardware and
+  artifact obligations to be settled for the named property.
+
+## Minimal build and assembly accounting
 
 | Input | Value |
 | --- | --- |
-| Linux revision | `f69035c81d74357401522b7e4275fa6d7f482a85` (`7.4.0+`) |
-| Configuration | Existing `build-minimal`, unchanged |
+| Linux | 7.4.0+ at `f69035c81d74357401522b7e4275fa6d7f482a85` |
+| Build | x86-64 `build-minimal`, LLVM=1, SMP, BPF JIT |
 | Config SHA-256 | `55270e65c591b8f013435708716d5629223a4e97619eab11c448e72c4df92edc` |
 | Compilation database SHA-256 | `09c08aad8a502ce306bf7229c331150f0e24714f6a566b4a3b84145a7683ae3d` |
-| Compiler / proof checker | Clang 19.1.7 / Lean 4.35.0 |
-| Resource rules | [resources.toml](../usecases/linux/packs/resources.toml) |
-| Resource rules SHA-256 | `918bcd5ea755763ed6215b1717bffd919014d5c4a2301f77160d5fe2ef39314c` |
+| Records | 818 total, 773 C units and 45 standalone assembly inputs |
+| LLVM | 826,857 operations, zero unknown operations |
+| Ordered site SHA-256 | `1002fef04e1e2e36631e78f454aee0a9d973198ab475baa0a3d1109d9278c00e` |
 
-| Population | Count |
-| --- | ---: |
-| Compilation database records | 818 |
-| C translation units parsed | 773 |
-| Standalone assembly inputs, outside LLVM extraction | 45 |
-| Functions extracted | 16979 / 16979 |
-| IR operations | 826857 |
-| Unknown operations | 0 |
-| Inline assembly sites | 22069 |
-| LLVM atomic operations | 0 |
+**22,069 inline assembly sites** is the denominator throughout. Counting
+only through each function's first multiline `callbr` reproduces the older
+20,436. The other 1,633 sites occur later in those same functions.
+Standalone assembly files are outside this count.
 
-The older 20,436-site count ended at the first multiline `callbr` in each
-function. The current parser retains the remaining 1,633 sites. The 818
-compilation records comprise 773 C inputs and 45 standalone assembly inputs;
-they are not 818 LLVM translation units.
+**Atomic ops = 0** counts the LLVM opcodes `atomicrmw`, `cmpxchg` and `fence`.
+The metric excludes atomic loads and stores and inline instructions.
+Of 3,455 locked x86 templates, 3,453 have sequential instruction
+proofs and two `cmpxchg16b` sites use the system interface. Concurrent
+atomicity and ordering remain open.
 
-## Local resource obligations
-
-Both columns use identical IR, rules, empty default boundaries and function
-population. The initial semantics removed every occurrence of a released kind;
-the corrected semantics removes exactly one occurrence.
-
-| Status | Initial | One-occurrence release |
+| Assembly result | Through first `callbr` | Full stream |
 | --- | ---: | ---: |
-| candidate | 1769 | 1860 |
-| inactive | 14528 | 14528 |
-| release-unheld | 487 | 429 |
-| state-conflict | 133 | 98 |
-| exit-conflict | 62 | 64 |
-| forbidden-held | 0 | 0 |
-| unsupported | 0 | 0 |
+| Empty memory clobber | 4,194 | 4,427 |
+| Empty register constraint | 70 | 75 |
+| Sequential x86lean | 13,618 | 14,546 |
+| System interface | 1,323 | 1,472 |
+| LNSym | 0 | 0 |
+| PrivAsmTCB | 1,231 | 1,549 |
+| Total | 20,436 | 22,069 |
 
-The corrected checker accepts 92 previously inconclusive functions and
-withdraws one previous candidate (`wb_writeback`), a net increase of 91.
-All 773 emitted LLVM modules are byte-identical between the two runs.
+The assembly command counts 20,520 sites outside `PrivAsmTCB`. Its
+coverage field includes 4,427 empty memory clobbers recognized by syntax.
+For the stricter **LocallyCertified** column, the sweep requires each
+site's canonical instruction references to resolve to audited theorems.
+That leaves 16,093 sites backed by 126 distinct certificates. A compiler
+clobber alone gives no DMA ordering proof. Of 5,457 functions with sites,
+4,882 have no residual site in the assembly command's classification.
 
-All **1860 candidates** passed Lean replay and AxiomGate, with
-**0 failed shards**. The warm pass reused
-**1860 checked receipts** and all **773** unit records.
-The active resource projection covers 2451 functions; 1860/2451
-(75.89%) pass. Functions marked inactive have no projected
-resource obligation and do not count as certified. See the
-[subsystem report](../usecases/linux/SUBSYSTEM_REPORT.md) for scope totals.
+The sweep reads the solver's debt assignment for each residual site.
+The first five rows partition all 1,549 residuals. The last row overlaps
+every category because canonical replay leaves final binary binding open.
 
-The call graph retains 52039 resolved direct calls,
-27284 external calls, 1902 ambiguous calls
-and 2835 indirect calls. Resolution alone does not
-prove any callee's effect. Unlisted calls, conditional acquisitions, inline
-lock implementations, object identity and callback pairing remain outside
-this local projection. No end-to-end closure percentage is claimed.
+| Debt | Sites | Next obligation |
+| --- | ---: | --- |
+| ControlFlowLiftingDebt | 415 | Branching assembly and alternatives |
+| IsaContractDebt | 627 | Operand constraints, decoding and remaining instruction effects |
+| MissingInterruptSemantics | 16 | Interrupt acceptance and restore |
+| MissingPrivilegeSemantics | 142 | Privileged register effects |
+| MissingDeviceSemantics | 349 | Port I/O transitions |
+| MissingBinaryBinding | 22,069 | Link final instruction bytes, operands and relocations |
 
-## Monotonic assembly trust ledger
+## P5 transaction and trust boundary
 
-`PrivAsmTCB` includes all unsupported cases, including unprivileged ones.
-The classification and canonical input digest match the existing
-[assembly baseline](../tests/extractor/linux-7.4-asm.json).
+PCI is disabled in the minimal build. This extra translation unit uses
+the existing generated headers and flags from `drivers/base/core.c` with
+`-DCONFIG_PCI=1`, debug information and declaration emission. The driver
+is outside the linked kernel. Its unmodified source has SHA-256
+`5a9133fcebfadedcc61679532d9956c685d226ef1a342d24cbd45c6f68c5f722`.
 
-| Measurement | Sites | Empty memory clobbers | x86lean | LNSym | PrivAsmTCB | Residual delta |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Existing baseline | 22069 | 4427 | 11365 | 0 | 6277 | - |
-| Initial sweep | 22069 | 4427 | 11365 | 0 | 6277 | 0 |
-| One-occurrence release sweep | 22069 | 4427 | 11365 | 0 | 6277 | 0 |
+The replay follows a successful non-read/write submission through the
+queue, a handler unmapping the buffers, recording success, calling
+`scsi_done` and advancing the consumer index, and removal
+through shutdown and coherent ring-state reclamation. It follows LLVM
+successors, resolves each inlined location against its own debug file,
+and checks lock pointer and saved flag pairing. Returning paths through
+the compiled helpers supply flag save, CLI, locked compare-exchange,
+unlock and conditional STI evidence. The replay treats nested masks
+independently of software preemption. It checks the width, offset and
+value of both doorbells, interrupt masking and the reset command.
 
-There are 87 canonical certificates and
-15792 / 22069 discharged sites
-(71.56%).
-Canonical assembly input SHA-256:
-`1002fef04e1e2e36631e78f454aee0a9d973198ab475baa0a3d1109d9278c00e`.
-No ISA coverage improvement is attributed to the resource change. Sequential
-canonical-operand checks do not establish actual compiler-constraint,
-relocation or concurrent-execution correspondence.
+The [transaction execution](../solver/Solver/Certificate/Execution.lean)
+emits Core labels for CPU and handler memory effects, release, posted
+MMIO, autonomous descriptor fetch and completion write, IRQ raise,
+delivery and reset acknowledgement. A second notification of the same
+producer index adds no request. A mask write may leave an interrupt pending.
+Detachment prevents later delivery. Device progress can occur between CPU
+steps, even during a masked interval. The search fails on exhaustion.
 
-## Wall time and reproduction
+Lean checks three executions from the same pack and separate LLVM modules.
 
-Times include process startup and any shared-lock wait; they are measurements,
-not performance guarantees. The full extractor runs Clang one TU at a time.
+| Source | Machine result |
+| --- | --- |
+| Unmodified | All reachable fetches observe publication. A trace completes the handler and reclaims the region. No CPU, handler or DMA access overlaps the freed region. |
+| Delete `dma_wmb()` | Replay fails. A reachable DMA read can fetch the descriptor before visibility. This violates publication ordering. |
+| Delete the shutdown reset | Replay fails. A reachable DMA write overlaps the reclaimed region, directly refuting `noAccessAfterFree`. |
 
-| Phase | Initial seconds | One-occurrence release seconds |
-| --- | ---: | ---: |
-| extract | 219.1 | 208.16 |
-| flow_cold | 99.142 | 96.355 |
-| flow_warm | 11.049 | 2.866 |
-| asm | 17.588 | 7.912 |
+The two mutations are scratch copies. Neither is an upstream finding.
 
-The warm local Flow pass measured 2.866 seconds. The design's incremental
-end-to-end target is not assessed: `klean-solve end2end` is not implemented
-at this revision. Extraction, local Flow and assembly are replayed separately.
+### Scope of the proof
 
-From the repository root, build under the shared lock and select an empty
-external output directory:
+For the projected instruction stream, `implementation` proves the precise
+`ContractSatisfied` obligation and `device_spec` checks the response relation.
+`possible_reachable` lifts successful witness searches to Core traces.
+`delivery_eligible` checks the single routed vector against interrupt
+eligibility and CPU masking. `descriptor_byte` realizes visible and pending
+bytes in the device memory semantics under clean initial queues. This
+existence theorem leaves the full multi-byte memory refinement open.
+
+For a concrete driver machine, `driver_no_access_after_free` composes CPU
+and DMA invariants over the same reachable states. Its residual list
+requires software refinement and a separate `deviceSpec`. The indexed
+closure theorem `checkClosure_discharge` removes one software slot only
+with a proof for the exact machine, initial state and contract. Every
+other active premise remains, even when names coincide.
+
+The slice tracks one coherent region, one request, one foreground CPU
+and a non-nesting handler. Physical addresses and IOVAs are symbolic.
+The program projection, path feasibility, access completeness, allocation
+and translation binding, interrupt routing and flag restoration, device
+ordering, reset drain and correspondence to linked bytes remain external.
+The theorem does not establish closure for the Linux binary.
+
+## Reproduce
+
+Set SOURCE and BUILD to the existing Linux source and build directories.
+Use an external scratch directory and a shared build lock.
 
 ```sh
 export LAKE_JOBS=2
-LOCK=/path/to/shared/build.lock
-flock "$LOCK" lake build Solver EnvSpec Extractor Klean klean-extract klean-solve klean
-flock "$LOCK" lake env lean .klean/AxiomCheck.lean
-python3 usecases/linux/scripts/sweep.py \
-  --source-dir /path/to/linux \
-  --build-dir /path/to/build-minimal \
-  --work-dir /tmp/klean-linux-sweep --lock "$LOCK"
+WORK=$(mktemp -d)
+flock "$LOCK" lake build Solver EnvSpec Extractor Klean klean-extract klean-solve
+lake env lean .klean/AxiomCheck.lean
+python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUILD" \
+  --work-dir "$WORK/sweep" --lock "$LOCK"
+python3 usecases/linux/scripts/driver.py --source-dir "$SOURCE" --build-dir "$BUILD" \
+  --work-dir "$WORK/driver"
 ```
 
-The runner invokes `klean-extract llvm --jobs 1 --pack resources.toml`,
-`klean-solve cache --pack resources.toml --jobs 2` twice, then `klean-solve asm`.
-It records exact arguments through its source and separate logs, compares the
-input digests before/after, checks extraction/Flow population agreement, and
-requires all candidate receipts. Reports are `extract.json`, `graph.jsonl`,
-`flow-cold.log`, `flow-warm.log`, `asm.json`, `asm-index.jsonl`, and
-`summary.json`. IR, caches and generated proofs remain external. The
-[pack instructions](../usecases/linux/packs/README.md) include the focused
-callback-interface replay.
+The sweep checks function identities, cold and warm graph hashes, proof
+counts, ordered site hashes and per-instruction receipts before writing
+`summary.json`. Read `tiers` for functions and `assembly.tiers` for sites.
+The transaction writes `paths.json` only after the Lean audit succeeds.
+It records its own tiers, helper and driver CFG walks and digests for
+inputs, generated LLVM modules and the temporary proof.

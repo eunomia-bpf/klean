@@ -8,7 +8,7 @@ arithmetic with width masking, `icmp`, `select`, integer conversions,
 `getelementptr` with composite layout, `load`/`store`, `alloca`, `call`
 (resolved through a caller-supplied oracle), `br`/`cbr`/`switch`/`ret`.
 
-A value is either a natural number masked to its declared width or a pointer
+A non-poison scalar is either a natural number masked to its declared width or a pointer
 (`block`, `offset`) packed into one `Nat` (`ptrOf` / `blockOf` / `ofsOf`).
 -/
 namespace Klean.Llvm
@@ -37,10 +37,31 @@ def Ty.bits : Ty → Nat
   | .void => 0
   | _ => 64
 
+/-- Poison is a deferred error. Failure of the enclosing Option is immediate. -/
+inductive Scalar where
+  | word (v : Word)
+  | poison
+  deriving Repr, BEq, DecidableEq, Inhabited
+
+def Scalar.concrete : Scalar → Option Word
+  | .word x => some x
+  | .poison => none
+
+def Scalar.map (f : Word → Word) : Scalar → Scalar
+  | .word x => .word (f x)
+  | .poison => .poison
+
+def Scalar.freeze (bits choice : Nat) : Scalar → Scalar
+  | .word x => .word x
+  | .poison => .word (maskU bits choice)
+
+theorem freeze_defined (w k : Nat) (x : Scalar) :
+    ((x.freeze w k).concrete).isSome := by cases x <;> rfl
+
 /-- Runtime state. -/
 structure Rt where
   mem : Mem
-  regs : List (String × Word) := []
+  regs : List (String × Scalar) := []
   args : List Word := []
   /-- external/call oracle: (callee name, argument words) -> result word -/
   callRet : String → List Word → Option Word := fun _ _ => none
@@ -48,30 +69,39 @@ structure Rt where
   asmRet : String → List Word → Option Word := fun _ _ => none
   /-- label of the block we arrived from (for `phi`) -/
   pred : String := ""
+  /-- A replay supplies one arbitrary choice per dynamic freeze. -/
+  choices : Nat → Word := fun _ => 0
+  cursor : Nat := 0
 
-def Rt.get (r : Rt) (name : String) : Option Word :=
+def Rt.get (r : Rt) (name : String) : Option Scalar :=
   (r.regs.find? (fun x => x.1 == name)).map Prod.snd
 
-def Rt.set (r : Rt) (name : String) (v : Word) : Rt :=
+def Rt.set (r : Rt) (name : String) (v : Scalar) : Rt :=
   { r with regs := (name, v) :: r.regs.filter (fun x => x.1 != name) }
 
-/-- Evaluate an operand at width `bits`. -/
-def evalVal (r : Rt) (bits : Nat) : Val → Option Word
+def Rt.bindResult (r : Rt) (name : Option String) (v : Scalar) : Rt :=
+  match name with
+  | some n => r.set n v
+  | none => r
+
+/-- Outside freeze the compact replay takes zero as one witness for undef. -/
+def evalScalar (r : Rt) (bits : Nat) : Val → Option Scalar
   | .reg n => r.get n
-  | .arg i => r.args[i]?
-  | .glob _ => some (ptrOf 0 0)
-  | .int _ v => some (mask bits v)
-  | .null => some 0
-  | .undef => some 0
-  | .poison => some 0
-  | .unit => some 0
+  | .arg i => r.args[i]?.map Scalar.word
+  | .int _ v => some (.word (mask bits v))
+  | .poison => some .poison
+  | .glob _ | .null | .undef | .unit => some (.word 0)
+
+/-- Only for uses that require a concrete word, including control and addresses. -/
+def evalVal (r : Rt) (bits : Nat) (v : Val) : Option Word :=
+  (evalScalar r bits v).bind Scalar.concrete
 
 /-- Resolve an integer index value: a constant keeps its signed value; a
 register is read from the state at the index type's width. -/
 def idxVal (r : Rt) (s : GepStep) : Option Int :=
   match s.value with
   | .int _ k => some k
-  | .reg n => match r.get n with
+  | .reg n => match evalVal r s.ty.bits (.reg n) with
       | some v => some (signedOf s.ty.bits v)
       | none => none
   | .null => some 0
@@ -135,10 +165,8 @@ def intrinsic (name : String) (args : List Word) : Option Word :=
   | "llvm.ctpop.i32", [a] => some (maskU 32 (a % 2 + (a / 2) % 2 + (a / 4) % 2 + (a / 8) % 2))
   | _, _ => none
 
-/-- Evaluate a width-`m` binary operation with full UB semantics:
-`nsw`/`nuw` signed/unsigned overflow, shift amount `≥ m`, `exact`
-non-exact shifts, division/remainder by zero and `INT_MIN / -1` all
-yield `none` (UB). -/
+/-- Concrete projection for arithmetic certificates. Both poison and immediate
+failure lack a word. Execution distinguishes them in evalBinary. -/
 def evalBinop (op : BinOp) (fl : Flags) (m : Nat) (x y : Word) : Option Word :=
   let x := maskU m x
   let y := maskU m y
@@ -164,7 +192,8 @@ def evalBinop (op : BinOp) (fl : Flags) (m : Nat) (x y : Word) : Option Word :=
   | .xor => some (x ^^^ y)
   | .shl =>
       if y ≥ m then none
-      else if fl.exact && ¬(x % 2 ^ (m - y) = 0) then none
+      else if fl.nuw && x * 2 ^ y ≥ 2 ^ m then none
+      else if fl.nsw && ¬(smin ≤ sx * 2 ^ y ∧ sx * 2 ^ y ≤ smax) then none
       else some (maskU m (x * 2 ^ y))
   | .lshr =>
       if y ≥ m then none
@@ -175,39 +204,58 @@ def evalBinop (op : BinOp) (fl : Flags) (m : Nat) (x y : Word) : Option Word :=
       else if fl.exact && ¬(x % 2 ^ y = 0) then none
       else some (mask m (Int.fdiv sx (2 ^ y : Int)))
   | .udiv =>
-      if y == 0 then none else some (x / y)
+      if y == 0 || (fl.exact && x % y != 0) then none else some (x / y)
   | .urem =>
       if y == 0 then none else some (x % y)
   | .sdiv =>
       if sy = 0 then none
       else if sx = smin ∧ sy = -1 then none
+      else if fl.exact && sx.tmod sy != 0 then none
       else some (mask m (Int.tdiv sx sy))
   | .srem =>
       if sy = 0 then none
       else if sx = smin ∧ sy = -1 then none
       else some (mask m (sx - Int.tdiv sx sy * sy))
 
+/-- A poisoned divisor is immediate UB. An inexact division with a valid
+divisor produces poison, as do invalid shifts and wrap flag violations. -/
+def evalBinary (op : BinOp) (fl : Flags) (m : Nat) (a b : Scalar) : Option Scalar :=
+  match a, b with
+  | .word x, .word y =>
+    match evalBinop op fl m x y with
+    | some v => some (.word v)
+    | none =>
+      match op with
+      | .udiv | .sdiv | .urem | .srem =>
+        if (evalBinop op {} m x y).isSome then some .poison else none
+      | _ => some .poison
+  | _, _ =>
+    match op with
+    | .udiv | .sdiv | .urem | .srem =>
+      if (b.concrete.map (maskU m)).getD 0 == 0 then none else some .poison
+    | _ => some .poison
+
+theorem overflow_is_poison (op : BinOp) (fl : Flags) (w x y : Nat)
+    (arith : op = .add ∨ op = .sub ∨ op = .mul ∨ op = .shl)
+    (h : evalBinop op fl w x y = none) :
+    evalBinary op fl w (.word x) (.word y) = some .poison := by
+  simp only [evalBinary, h]
+  rcases arith with rfl | rfl | rfl | rfl <;> rfl
+
 /-- Apply one non-terminator instruction, binding its result register. -/
-def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt :=
-  let bind (v : Word) : Option Rt := match name with
-    | some n => some (r.set n v)
-    | none => some r
+def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
+  let bind := r.bindResult name
   match i with
   | .binop op fl w a b =>
       let m := if w == 0 then 32 else w
-      match evalVal r m a, evalVal r m b with
-      | some x, some y =>
-          match evalBinop op fl m x y with
-          | some out => bind out
-          | none => none
-      | _, _ => none
+      return bind (← evalBinary op fl m (← evalScalar r m a) (← evalScalar r m b))
   | .icmp pred w a b =>
       let m := if w == 0 then 32 else w
-      match evalVal r m a, evalVal r m b with
-      | some x, some y =>
+      match ← evalScalar r m a, ← evalScalar r m b with
+      | .word x, .word y =>
         let x := maskU m x
         let y := maskU m y
-        let b : Bool := match pred with
+        let test : Bool := match pred with
           | .eq => x == y
           | .ne => x != y
           | .ult => x < y
@@ -218,94 +266,65 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt :=
           | .sle => signedOf m x ≤ signedOf m y
           | .sgt => signedOf m x > signedOf m y
           | .sge => signedOf m x ≥ signedOf m y
-        bind (if b then 1 else 0)
-      | _, _ => none
-  | .select c _ t f =>
-      match evalVal r 64 c with
-      | some cv =>
-          match evalVal r 64 (if cv != 0 then t else f) with
-          | some v => bind (maskU 64 v)
-          | none => none
-      | none => none
-  | .zext fw tw v =>
-      match evalVal r (if fw == 0 then 64 else fw) v with
-      | some x => bind (maskU tw x)
-      | none => none
-  | .sext fw tw v =>
-      match evalVal r (if fw == 0 then 64 else fw) v with
-      | some x => bind (mask tw (signedOf fw x))
-      | none => none
-  | .trunc _ to v =>
-      match evalVal r 64 v with
-      | some x => bind (maskU to x)
-      | none => none
+        return bind (.word (if test then 1 else 0))
+      | _, _ => return bind .poison
+  | .select c ty t f =>
+      match ← evalScalar r 1 c with
+      | .poison => return bind .poison
+      | .word cv => return bind (← evalScalar r ty.bits (if cv != 0 then t else f))
+  | .zext fw tw v => return bind ((← evalScalar r fw v).map (maskU tw ∘ maskU fw))
+  | .sext fw tw v => return bind ((← evalScalar r fw v).map (mask tw ∘ signedOf fw))
+  | .trunc fw tw v => return bind ((← evalScalar r fw v).map (maskU tw))
   | .gep elem base steps =>
-      match evalVal r 64 base with
-      | some b =>
-          match gepOf r.mem elem b r steps with
-          | some off => bind off
-          | none => none
-      | none => none
+      let b ← evalScalar r 64 base
+      let indices ← steps.mapM fun s => evalScalar r s.ty.bits s.value
+      if b == .poison || indices.contains .poison then return bind .poison
+      return bind (.word (← gepOf r.mem elem (← b.concrete) r steps))
   | .load elem ptr _ =>
-      match evalVal r 64 ptr with
-      | some p =>
-          let w := typeSize elem
-          match r.mem.loadLE (blockOf p) (ofsOf p) w with
-          | some v => bind (maskU 64 v)
-          | none => none
-      | none => none
-  | .store elem ptr value _ =>
+      let p ← evalVal r 64 ptr
       let w := typeSize elem
-      match evalVal r 64 ptr, evalVal r 64 value with
-      | some p, some v =>
-          match r.mem.storeLE (blockOf p) (ofsOf p) w v with
-          | some mem => some { r with mem := mem }
-          | none => none
-      | _, _ => none
+      let v ← r.mem.loadLE (blockOf p) (ofsOf p) w
+      return bind (if r.mem.hasPoison (blockOf p) (ofsOf p) w then .poison
+        else .word (maskU elem.bits v))
+  | .store elem ptr value _ =>
+      let p ← evalVal r 64 ptr
+      let v ← evalScalar r elem.bits value
+      let mem ← r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem)
+        (v.concrete.getD 0) (v == .poison)
+      return { r with mem }
   | .alloca elem count =>
-      let es := typeSize elem
-      let n : Nat := match count with
-        | some c => es * (evalVal r 64 c).getD 0
-        | none => es
-      let n' := if n == 0 then 8 else n
-      let (mem, b) := r.mem.alloc n'
-      match name with
-      | some nm => some { r with mem := mem, regs := (nm, ptrOf b 0) :: r.regs }
-      | none => some { r with mem := mem }
+      let n ← match count with
+        | some c => evalVal r 64 c
+        | none => some 1
+      let (mem, b) := r.mem.alloc (typeSize elem * n)
+      return { bind (.word (ptrOf b 0)) with mem }
   | .call c =>
-      let argWs := c.args.map (fun a => (evalVal r 64 a).getD 0)
-      let out := match c.callee with
-        | .fn n => match intrinsic n argWs with
-            | some v => some v
-            | none => r.callRet n argWs
-        | .asm t _ => r.asmRet t argWs
+      let args ← c.args.mapM (evalScalar r 64)
+      if args.contains .poison then
+        match c.callee with
+        | .fn n => if n.startsWith "llvm." then return bind .poison
+        | _ => pure ()
+        failure
+      -- The local return oracle supplies words only. Void calls leave
+      -- registers unchanged. External side effects require Effect.next.
+      if c.ret.isNone then return r
+      let ws ← args.mapM Scalar.concrete
+      let out ← match c.callee with
+        | .fn n => intrinsic n ws <|> r.callRet n ws
+        | .asm t _ => r.asmRet t ws
         | .indirect _ => none
-      match out, c.ret with
-      | some v, some _ => match name with | some n => some (r.set n v) | none => some r
-      | some _, none => some r
-      | none, none => some r
-      | none, some _ => match name with | some n => some (r.set n 0) | none => some r
-  | .freeze v =>
-      match evalVal r 64 v with
-      | some x => bind x
-      | none => none
-  | .phi _ inc =>
-      let v := match inc.find? (fun x => x.2 == r.pred) with
-        | some x => (evalVal r 64 x.1).getD 0
-        | none => (inc.head?.map (fun x => (evalVal r 64 x.1).getD 0)).getD 0
-      bind v
-  | .extractvalue v _ =>
-      match evalVal r 64 v with
-      | some x => bind x
-      | none => none
-  | .insertvalue v _ _ => 
-      match evalVal r 64 v with
-      | some x => bind x
-      | none => none
-  | .extram _ _ a _ =>
-      match evalVal r 64 a with
-      | some x => bind x
-      | none => none
+      return bind (.word out)
+  | .freeze ty v =>
+      let x ← if v == .undef then some Scalar.poison else evalScalar r ty.bits v
+      return { bind (x.freeze ty.bits (r.choices r.cursor)) with cursor := r.cursor + 1 }
+  | .phi ty inc =>
+      let (v, _) ← inc.find? (fun x => x.2 == r.pred)
+      return bind (← evalScalar r ty.bits v)
+  | .extractvalue v _ => return bind (← evalScalar r 64 v)
+  | .insertvalue v x _ | .extram _ _ v x =>
+      let a ← evalScalar r 64 v
+      let b ← evalScalar r 64 x
+      return bind (if b == .poison then .poison else a)
 
 /-- Execute one basic block (its instructions then its terminator). -/
 def runBlock (r : Rt) (blk : Block) : Option (Rt × Term) :=
@@ -320,41 +339,42 @@ def runBlock (r : Rt) (blk : Block) : Option (Rt × Term) :=
 /-- Hook fired on a `call` instruction: returns an outcome or `none`. -/
 abbrev CallHook := String → List Word → Option (Option Word × Bool)
 
-/-- Step one per basic block; `br` follows to the declared target. -/
-def runFn (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") :
-    Option Word :=
+inductive Exit where
+  | done (result : Scalar)
+  | jump (target : String)
+
+/-- Shared terminator logic. Poison in a selected branch condition is immediate UB. -/
+def finish (r : Rt) (ret : Ty) (term : Term) : Option Exit := do
+  match term with
+  | .ret (some v) => return .done (← evalScalar r ret.bits v)
+  | .ret none => return .done (.word 0)
+  | .br t | .callbr _ t _ => return .jump t
+  | .cbr c t e => return .jump (if (← evalVal r 1 c) != 0 then t else e)
+  | .switch v d cases =>
+      let w ← evalVal r 64 v
+      return .jump (((cases.find? fun c => mask 64 c.value == w).map Case.target).getD d)
+  | .unreachable => failure
+
+def runFn (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") : Option Scalar :=
   match fuel with
   | 0 => none
-  | fuel' + 1 =>
-      match f.blocks.find? (fun b => b.label == label) with
-      | none => none
-      | some blk =>
-          match runBlock r blk with
-          | none => none
-          | some (r', term) =>
-              match term with
-              | .ret v => v.map (fun x => (evalVal r' 64 x).getD 0)
-              | .br t => runFn f fuel' { r' with pred := blk.label } t
-              | .cbr c t e =>
-                  let cv := (evalVal r' 64 c).getD 0
-                  runFn f fuel' { r' with pred := blk.label } (if cv != 0 then t else e)
-              | .switch v default cases =>
-                  let vv := (evalVal r' 64 v).getD 0
-                  let tgt := match cases.find? (fun c => maskU 64 c.value.toNat == vv) with
-                    | some c => c.target
-                    | none => default
-                  runFn f fuel' { r' with pred := blk.label } tgt
-              | .unreachable => none
-              | .callbr _ t _ =>
-                  -- primary return path of a kernel altinstr callbr is the
-                  -- fall-through label; the exceptional path is alternate
-                  runFn f fuel' { r' with pred := blk.label } t
+  | fuel' + 1 => do
+      let blk ← f.blocks.find? (fun b => b.label == label)
+      let (st, term) ← runBlock r blk
+      match ← finish st f.ret term with
+      | .done v => return v
+      | .jump t => runFn f fuel' { st with pred := blk.label } t
 
-/-- Evaluate a function from its entry with argument words bound to the
-declared parameter registers, and a fresh memory. -/
+def entryState (f : Fn) (args : List Word) (r : Rt) : Rt :=
+  { r with args, regs := (f.params.zip args).map (fun ((n, _), v) => (n, .word v)) }
+
+def runEntryValue (f : Fn) (fuel : Nat) (args : List Word) (r : Rt := { mem := Mem.empty }) :
+    Option Scalar :=
+  runFn f fuel (entryState f args r) "entry"
+
+/-- Compatibility projection for concrete differential tests. -/
 def runEntry (f : Fn) (fuel : Nat) (args : List Word) (r : Rt := { mem := Mem.empty }) :
     Option Word :=
-  let r0 := { r with regs := (f.params.zip args).map (fun ((n, _), v) => (n, v)) }
-  runFn f fuel r0 "entry"
+  (runEntryValue f fuel args r).bind Scalar.concrete
 
 end Klean.Llvm

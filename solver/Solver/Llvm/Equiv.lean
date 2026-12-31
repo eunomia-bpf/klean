@@ -1,16 +1,19 @@
 import Solver.Llvm.Semantics
+import Solver.Core
+import Solver.Lifecycle.Machine
+import Solver.Flow
 
 /-!
 # Relational semantics for LLVM SSA functions (old vs new)
 
-Domain-agnostic relational layer over `Klean.Llvm.runEntry`, usable for
+Domain-agnostic relational layer over `Klean.Llvm.runEntryValue`, usable for
 livepatch verification and for C bugfix / refactor equivalence checks:
 
 * `ObsEq` / `obsEqB` compare two evaluations observationally: either both
-  trap (`none`) or both return the same word.
+  fail (`none`) or both return the same scalar.
 * `Refines old new` says every defined result of `old` is produced by `new`
   on the same input, fuel and initial state; `new` may be defined where
-  `old` traps (e.g. dropping `nsw` flags widens definedness).
+  `old` fails. Returned poison is distinct from failure.
 * `Equiv old new` is observational equivalence on all inputs.
 * `checkVectors` evaluates both functions on a finite list of input vectors;
   every vector it accepts is proved observationally equal.
@@ -20,72 +23,43 @@ livepatch verification and for C bugfix / refactor equivalence checks:
 namespace Klean.Llvm
 
 /-- Observational equality of two evaluator results. -/
-def ObsEq : Option Word → Option Word → Prop
+def ObsEq : Option Scalar → Option Scalar → Prop
   | none, none => True
   | some a, some b => a = b
   | _, _ => False
 
 /-- Boolean observational equality. -/
-def obsEqB (o1 o2 : Option Word) : Bool :=
+def obsEqB (o1 o2 : Option Scalar) : Bool :=
   match o1, o2 with
   | none, none => true
-  | some a, some b => a == b
+  | some a, some b => decide (a = b)
   | _, _ => false
 
-theorem obsEqB_iff (o1 o2 : Option Word) : obsEqB o1 o2 = true ↔ ObsEq o1 o2 := by
+theorem obsEqB_iff (o1 o2 : Option Scalar) : obsEqB o1 o2 = true ↔ ObsEq o1 o2 := by
   cases o1 with
   | none => cases o2 <;> simp [obsEqB, ObsEq]
-  | some a => cases o2 <;> simp [obsEqB, ObsEq, beq_iff_eq]
+  | some a => cases o2 <;> simp [obsEqB, ObsEq]
 
 /-- More fuel never changes an already-successful result. -/
-theorem runFn_mono (f : Fn) : ∀ (k k' : Nat) (r : Rt) (l : String) (v : Word),
+theorem runFn_mono (f : Fn) : ∀ (k k' : Nat) (r : Rt) (l : String) (v : Scalar),
     k ≤ k' → runFn f k r l = some v → runFn f k' r l = some v := by
   intro k
   induction k with
-  | zero =>
-      intro k' r l v _ h
-      rw [runFn.eq_1] at h; simp at h
+  | zero => simp [runFn]
   | succ k ih =>
-      intro k' r l v hle h
-      match k' with
-      | 0 => omega
-      | k2 + 1 =>
-          have hle' : k ≤ k2 := by omega
-          rw [runFn.eq_2] at h
-          rw [runFn.eq_2]
-          cases hfind : f.blocks.find? (fun b => b.label == l) with
-          | none =>
-              simp only [hfind] at h ⊢
-              exact h
-          | some blk =>
-              simp only [hfind] at h ⊢
-              cases hblk : runBlock r blk with
-              | none =>
-                  simp only [hblk] at h ⊢
-                  exact h
-              | some p =>
-                  obtain ⟨r', term⟩ := p
-                  simp only [hblk] at h ⊢
-                  cases term with
-                  | ret v' =>
-                      simp only [Option.map] at h ⊢
-                      exact h
-                  | br t =>
-                      simp only at h ⊢
-                      exact ih k2 _ _ v hle' h
-                  | cbr c t e =>
-                      simp only at h ⊢
-                      exact ih k2 _ _ v hle' h
-                  | switch v' d cs =>
-                      simp only at h ⊢
-                      exact ih k2 _ _ v hle' h
-                  | unreachable => simp at h
-                  | callbr c t e =>
-                      simp only at h ⊢
-                      exact ih k2 _ _ v hle' h
+    intro k' r l v hle h
+    cases k' with
+    | zero => omega
+    | succ k' =>
+      simp only [runFn, Option.bind_eq_bind, Option.bind] at h ⊢
+      split at h <;> simp_all only
+      split at h <;> simp_all only
+      split at h <;> simp_all only
+      split at h <;> try assumption
+      exact ih k' _ _ v (by omega) h
 
-theorem runEntry_mono (f : Fn) (k k' : Nat) (args : List Word) (r : Rt) (v : Word)
-    (hle : k ≤ k') (h : runEntry f k args r = some v) : runEntry f k' args r = some v :=
+theorem runEntry_mono (f : Fn) (k k' : Nat) (args : List Word) (r : Rt) (v : Scalar)
+    (hle : k ≤ k') (h : runEntryValue f k args r = some v) : runEntryValue f k' args r = some v :=
   runFn_mono f k k' _ "entry" v hle h
 
 /-- Flag implication: every flag set in `b` is also set in `a`.  Weakening
@@ -136,27 +110,20 @@ def memFn : Fn :=
     ] }
 
 /-- Non-vacuity: a plain constant add evaluates to the wrapped sum. -/
-theorem runEntry_add_const : runEntry (addFn noFlags) 2 [] = some 16 := by
-  simp [addFn, runEntry, runFn, runBlock, applyInstr, evalVal, evalBinop, Rt.set, Rt.get,
-    maskU, mask]
+theorem runEntry_add_const : runEntryValue (addFn noFlags) 2 [] = some (.word 16) := rfl
 
-/-- Non-vacuity: a trapping udiv by zero returns `none` through `runEntry`. -/
-theorem runEntry_udiv_zero : runEntry udivFn 2 [] = none := by
-  simp [udivFn, runEntry, runFn, runBlock, applyInstr, evalVal, evalBinop, maskU, mask]
+/-- Non-vacuity: a trapping udiv by zero returns `none` through `runEntryValue`. -/
+theorem runEntry_udiv_zero : runEntryValue udivFn 2 [] = none := rfl
 
 /-- Non-vacuity: an alloca followed by a store and a load of the same type
 returns the stored word (initialised memory). -/
-theorem runEntry_alloca_store_load : runEntry memFn 4 [] = some 42 := by
-  simp [memFn, runEntry, runFn, runBlock, applyInstr, evalVal, evalBinop, Rt.set, Rt.get,
-    maskU, mask, Mem.loadLE, Mem.storeLE, Mem.alloc, typeSize, layout, layoutAux, tyDepth,
-    alignTo]
-  decide
+theorem runEntry_alloca_store_load : runEntryValue memFn 4 [] = some (.word 42) := rfl
 
 /-- Pointwise refinement: every defined result of `old` is produced by `new`
 on the same input, fuel and initial runtime state. -/
 def Refines (old new : Fn) : Prop :=
-  ∀ (fuel : Nat) (args : List Word) (r : Rt) (v : Word),
-    runEntry old fuel args r = some v → runEntry new fuel args r = some v
+  ∀ (fuel : Nat) (args : List Word) (r : Rt) (v : Scalar),
+    runEntryValue old fuel args r = some v → runEntryValue new fuel args r = some v
 
 theorem refines_refl (f : Fn) : Refines f f :=
   fun _ _ _ _ h => h
@@ -170,11 +137,21 @@ theorem refines_of_eq {a b : Fn} (h : a = b) : Refines a b :=
 /-- Observational equivalence on all inputs. -/
 def Equiv (a b : Fn) : Prop :=
   ∀ (fuel : Nat) (args : List Word) (r : Rt),
-    ObsEq (runEntry a fuel args r) (runEntry b fuel args r)
+    ObsEq (runEntryValue a fuel args r) (runEntryValue b fuel args r)
+
+/-- Scalar equivalence also suffices for clients observing concrete words. -/
+theorem Equiv.concrete {a b : Fn} (h : Equiv a b) (fuel : Nat) (args : List Word) (r : Rt) :
+    runEntry a fuel args r = runEntry b fuel args r := by
+  have same := h fuel args r
+  have eq : runEntryValue a fuel args r = runEntryValue b fuel args r := by
+    cases ha : runEntryValue a fuel args r <;> cases hb : runEntryValue b fuel args r <;>
+      simp [ObsEq, ha, hb] at same ⊢
+    exact same
+  simp [runEntry, eq]
 
 theorem equiv_refl (f : Fn) : Equiv f f := by
   intro fuel args r
-  cases runEntry f fuel args r <;> simp [ObsEq]
+  cases runEntryValue f fuel args r <;> simp [ObsEq]
 
 /-- Structural equality supplies equivalence for every input, runtime and fuel. -/
 theorem equiv_of_eq {a b : Fn} (h : a = b) : Equiv a b :=
@@ -183,7 +160,7 @@ theorem equiv_of_eq {a b : Fn} (h : a = b) : Equiv a b :=
 theorem equiv_symm {a b : Fn} (h : Equiv a b) : Equiv b a := by
   intro fuel args r
   have h' := h fuel args r
-  cases ha : runEntry a fuel args r <;> cases hb : runEntry b fuel args r <;>
+  cases ha : runEntryValue a fuel args r <;> cases hb : runEntryValue b fuel args r <;>
     simp [ObsEq, ha, hb] at h' ⊢
   exact h'.symm
 
@@ -191,8 +168,8 @@ theorem equiv_trans {a b c : Fn} (hab : Equiv a b) (hbc : Equiv b c) : Equiv a c
   intro fuel args r
   have h1 := hab fuel args r
   have h2 := hbc fuel args r
-  cases ha : runEntry a fuel args r <;> cases hb : runEntry b fuel args r <;>
-    cases hc : runEntry c fuel args r <;> simp [ObsEq, ha, hb, hc] at h1 h2 ⊢
+  cases ha : runEntryValue a fuel args r <;> cases hb : runEntryValue b fuel args r <;>
+    cases hc : runEntryValue c fuel args r <;> simp [ObsEq, ha, hb, hc] at h1 h2 ⊢
   exact h1.trans h2
 
 /-- A concrete differential input vector: arguments, fuel bound and initial state. -/
@@ -205,11 +182,11 @@ structure TestVec where
 /-- Evaluate both functions on a list of vectors; `true` when every vector
 agrees observationally. -/
 def checkVectors (a b : Fn) (vs : List TestVec) : Bool :=
-  vs.all (fun t => obsEqB (runEntry a t.fuel t.args t.rt) (runEntry b t.fuel t.args t.rt))
+  vs.all (fun t => obsEqB (runEntryValue a t.fuel t.args t.rt) (runEntryValue b t.fuel t.args t.rt))
 
 theorem checkVectors_sound (a b : Fn) (vs : List TestVec)
     (h : checkVectors a b vs = true) :
-    ∀ t ∈ vs, ObsEq (runEntry a t.fuel t.args t.rt) (runEntry b t.fuel t.args t.rt) := by
+    ∀ t ∈ vs, ObsEq (runEntryValue a t.fuel t.args t.rt) (runEntryValue b t.fuel t.args t.rt) := by
   intro t ht
   exact (obsEqB_iff _ _).1 (List.all_eq_true.mp h t ht)
 
@@ -222,50 +199,40 @@ theorem evalBinop_add_7_9 (fl : Flags) : evalBinop .add fl 32 7 9 = some 16 := b
 
 /-- Dropping `nsw` from an add of 7 and 9 refines it: every defined result
 of the stricter function is still produced by the weaker one. -/
-theorem runEntry_addFn_nsw : runEntry (addFn { nsw := true }) 2 [] = some 16 := by
-  simp [addFn, runEntry, runFn, runBlock, applyInstr, evalVal, evalBinop,
-    Rt.set, Rt.get, maskU, mask]
-  decide
+theorem runEntry_addFn_nsw : runEntryValue (addFn { nsw := true }) 2 [] = some (.word 16) := rfl
 
-theorem runEntry_addFn_nsw1 : runEntry (addFn { nsw := true }) 1 [] = some 16 := by
-  simp [addFn, runEntry, runFn, runBlock, applyInstr, evalVal, evalBinop,
-    Rt.set, Rt.get, maskU, mask]
-  decide
+theorem runEntry_addFn_nsw1 : runEntryValue (addFn { nsw := true }) 1 [] = some (.word 16) := rfl
 
-theorem runEntry_addFn_noFlags1 : runEntry (addFn noFlags) 1 [] = some 16 := by
-  simp [addFn, runEntry, runFn, runBlock, applyInstr, evalVal, evalBinop,
-    Rt.set, Rt.get, maskU, mask]
+theorem runEntry_addFn_noFlags1 : runEntryValue (addFn noFlags) 1 [] = some (.word 16) := rfl
 
 /-- Dropping `nsw` from an add of 7 and 9 refines it: every defined result
 of the stricter function is still produced by the weaker one. -/
 theorem refines_addFn_drop_nsw : Refines (addFn { nsw := true }) (addFn noFlags) := by
   intro fuel args r v h
   match fuel with
-  | 0 => rw [runEntry, runFn.eq_1] at h; simp at h
+  | 0 => rw [runEntryValue, runFn.eq_1] at h; simp at h
   | f + 1 =>
-      have h2 := runEntry_mono (addFn { nsw := true }) 1 (f + 1) args r 16 (Nat.succ_le_succ (Nat.zero_le f)) runEntry_addFn_nsw1
+      have h2 := runEntry_mono (addFn { nsw := true }) 1 (f + 1) args r (.word 16) (Nat.succ_le_succ (Nat.zero_le f)) runEntry_addFn_nsw1
       rw [h2] at h
-      exact Option.some.inj h ▸ runEntry_mono (addFn noFlags) 1 (f + 1) args r 16 (Nat.succ_le_succ (Nat.zero_le f)) runEntry_addFn_noFlags1
+      exact Option.some.inj h ▸ runEntry_mono (addFn noFlags) 1 (f + 1) args r (.word 16) (Nat.succ_le_succ (Nat.zero_le f)) runEntry_addFn_noFlags1
 
 theorem checkVectors_self_add :
-    checkVectors (addFn noFlags) (addFn noFlags) [{ args := [], fuel := 2 }] = true := by
-  simp [checkVectors, obsEqB, addFn, runEntry, runFn, runBlock, applyInstr, evalVal,
-    evalBinop, Rt.set, Rt.get, maskU, mask]
+    checkVectors (addFn noFlags) (addFn noFlags) [{ args := [], fuel := 2 }] = true := rfl
 
 /-- `checkVectors` on a single vector implies the two results are equal or
 both trap. -/
 theorem checkVectors_agree (a b : Fn) (v : TestVec)
     (h : checkVectors a b [v] = true) :
-    (∃ w, runEntry a v.fuel v.args v.rt = some w ∧ runEntry b v.fuel v.args v.rt = some w) ∨
-      (runEntry a v.fuel v.args v.rt = none ∧ runEntry b v.fuel v.args v.rt = none) := by
+    (∃ w, runEntryValue a v.fuel v.args v.rt = some w ∧ runEntryValue b v.fuel v.args v.rt = some w) ∨
+      (runEntryValue a v.fuel v.args v.rt = none ∧ runEntryValue b v.fuel v.args v.rt = none) := by
   have hobs := checkVectors_sound a b [v] h v (List.mem_singleton_self v)
-  cases ha : runEntry a v.fuel v.args v.rt with
+  cases ha : runEntryValue a v.fuel v.args v.rt with
   | none =>
-      cases hb : runEntry b v.fuel v.args v.rt with
+      cases hb : runEntryValue b v.fuel v.args v.rt with
       | none => exact Or.inr ⟨rfl, rfl⟩
       | some w => simp [ObsEq, ha, hb] at hobs
   | some w =>
-      cases hb : runEntry b v.fuel v.args v.rt with
+      cases hb : runEntryValue b v.fuel v.args v.rt with
       | none => simp [ObsEq, ha, hb] at hobs
       | some w' =>
           rw [ha, hb] at hobs
@@ -275,11 +242,11 @@ theorem checkVectors_agree (a b : Fn) (v : TestVec)
 /-- A finite input box: every listed argument vector is checked at one fuel
 and one initial state. -/
 def agreesOnBox (a b : Fn) (fuel : Nat) (rt : Rt) (inputs : List (List Word)) : Bool :=
-  inputs.all (fun args => obsEqB (runEntry a fuel args rt) (runEntry b fuel args rt))
+  inputs.all (fun args => obsEqB (runEntryValue a fuel args rt) (runEntryValue b fuel args rt))
 
 theorem agreesOnBox_sound (a b : Fn) (fuel : Nat) (rt : Rt)
     (inputs : List (List Word)) (h : agreesOnBox a b fuel rt inputs = true) :
-    ∀ args ∈ inputs, ObsEq (runEntry a fuel args rt) (runEntry b fuel args rt) := by
+    ∀ args ∈ inputs, ObsEq (runEntryValue a fuel args rt) (runEntryValue b fuel args rt) := by
   intro args hmem
   exact (obsEqB_iff _ _).1 (List.all_eq_true.mp h args hmem)
 
@@ -290,7 +257,7 @@ def agreesOnGrid (a b : Fn) (cases : List (Nat × Rt × List (List Word))) : Boo
 theorem agreesOnGrid_sound (a b : Fn) (cases : List (Nat × Rt × List (List Word)))
     (h : agreesOnGrid a b cases = true) :
     ∀ fuel rt inputs, (fuel, rt, inputs) ∈ cases →
-      ∀ args ∈ inputs, ObsEq (runEntry a fuel args rt) (runEntry b fuel args rt) := by
+      ∀ args ∈ inputs, ObsEq (runEntryValue a fuel args rt) (runEntryValue b fuel args rt) := by
   intro fuel rt inputs hmem args ha
   have hc := List.all_eq_true.mp h (fuel, rt, inputs) hmem
   exact agreesOnBox_sound a b fuel rt inputs hc args ha
@@ -298,7 +265,7 @@ theorem agreesOnGrid_sound (a b : Fn) (cases : List (Nat × Rt × List (List Wor
 /-- `old` traps wherever `new` traps: non-regression for UB cases. -/
 def UBImpl (old new : Fn) : Prop :=
   ∀ (fuel : Nat) (args : List Word) (r : Rt),
-    runEntry old fuel args r = none → runEntry new fuel args r = none
+    runEntryValue old fuel args r = none → runEntryValue new fuel args r = none
 
 theorem ubImpl_refl (f : Fn) : UBImpl f f := fun _ _ _ h => h
 
@@ -310,11 +277,208 @@ observational equivalence. -/
 theorem equiv_of_refines_ubImpl {a b : Fn} (h1 : Refines a b) (h2 : UBImpl a b) :
     Equiv a b := by
   intro fuel args r
-  cases ha : runEntry a fuel args r with
+  cases ha : runEntryValue a fuel args r with
   | some v =>
       have hb := h1 fuel args r v ha
       rw [hb]; simp [ObsEq]
   | none =>
       rw [h2 fuel args r ha]; simp [ObsEq]
+
+open Solver.Core
+
+/-- A context owns dispatch, version selection, and interleaved environment
+steps. The version may differ across CPUs and change on any transition.
+The call boundary exposes the evaluator result, including failure or fuel
+exhaustion. Internal side effects and interleavings require a separate link. -/
+structure CallContext (P : Platform) where
+  background : MachineSemantics P
+  patched : MachineState P → CpuId → Bool
+  invoke : MachineState P → CpuId → Fn × Fn → TestVec → Prop
+  resume : MachineState P → CpuId → Fn × Fn → Option Word → Label → MachineState P → Prop
+
+variable {P : Platform}
+
+def dispatch (ctx : CallContext P) (pairs : List (Fn × Fn)) (mixed : Bool) :
+    MachineSemantics P where
+  step s l t := ctx.background.step s l t ∨
+    ∃ c pair v, pair ∈ pairs ∧ ctx.invoke s c pair v ∧
+      ctx.resume s c pair (runEntry (if mixed && ctx.patched s c then pair.2 else pair.1)
+        v.fuel v.args v.rt) l t
+
+def Matched (pairs : List (Fn × Fn)) : Prop :=
+  ∀ p ∈ pairs, Equiv p.1 p.2
+
+theorem matched_cons {a b : Fn} {tail : List (Fn × Fn)}
+    (h : Equiv a b) (rest : Matched tail) : Matched ((a,b) :: tail) := by
+  intro p hp
+  rcases List.mem_cons.mp hp with rfl | ht
+  · exact h
+  · exact rest p ht
+
+theorem matched_nil : Matched [] := by simp [Matched]
+
+/-- Identity simulation preserves every label, including faults, IRQ and DMA. -/
+def mixedSimulation (ctx : CallContext P) {pairs : List (Fn × Fn)} (h : Matched pairs) :
+    ForwardSim (dispatch ctx pairs true) (dispatch ctx pairs false) some where
+  rel := Eq
+  sim s l t u he hs := by
+    subst u
+    refine ⟨t, Steps.single ?_, rfl⟩
+    rcases hs with hb | ⟨c, pair, v, hp, hi, hr⟩
+    · exact Or.inl hb
+    refine Or.inr ⟨c, pair, v, hp, hi, ?_⟩
+    have eq := h pair hp v.fuel v.args v.rt
+    have sameVal :
+        runEntryValue pair.1 v.fuel v.args v.rt = runEntryValue pair.2 v.fuel v.args v.rt := by
+      cases ha : runEntryValue pair.1 v.fuel v.args v.rt <;>
+        cases hb : runEntryValue pair.2 v.fuel v.args v.rt <;>
+        simp [ObsEq, ha, hb] at eq ⊢
+      exact eq
+    have same : runEntry pair.1 v.fuel v.args v.rt = runEntry pair.2 v.fuel v.args v.rt := by
+      simp [runEntry, sameVal]
+    cases hv : ctx.patched s c <;> simpa [hv, same] using hr
+
+/-- Every finite mixed-version trace has an old-only execution with the
+same final state. The context may schedule different pairs on each call. -/
+def ContextualRefinement (pairs : List (Fn × Fn)) : Prop :=
+  ∀ {Q : Platform} (ctx : CallContext Q) {s t tr},
+    Steps (dispatch ctx pairs true) s tr t → Steps (dispatch ctx pairs false) s tr t
+
+theorem contextual_refinement {pairs : List (Fn × Fn)} (h : Matched pairs) :
+    ContextualRefinement pairs := by
+  intro Q ctx s t tr hs
+  obtain ⟨u, hu, eq⟩ := (mixedSimulation ctx h).sound_steps hs (s₂ := s) rfl
+  change t = u at eq
+  subst u
+  have ident : mapTrace some tr = tr := by
+    clear hs hu
+    induction tr with
+    | nil => rfl
+    | cons _ _ ih => simp [mapTrace, ih]
+  rwa [ident] at hu
+
+/-- A safety pack still needs an implementation proof for the old context.
+Flow checks alone cannot supply that premise. -/
+theorem mixed_contract (ctx : CallContext P) {pairs : List (Fn × Fn)}
+    (refines : ContextualRefinement pairs) (start : MachineState P) (spec : Contract P)
+    (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (old : AllAssumptionsHold residual → ContractSatisfied (dispatch ctx pairs false) start spec) :
+    ContractSatisfied (dispatch ctx pairs true) start spec := by
+  have sat := old holds
+  have reach : ∀ s, Reachable (dispatch ctx pairs true) start s →
+      Reachable (dispatch ctx pairs false) start s := by
+    rintro s ⟨tr, ht⟩
+    exact ⟨tr, refines ctx ht⟩
+  refine ⟨sat.initPre, ?_, fun s h => sat.reachPost s (reach s h),
+    fun tr s ht => sat.traceOk tr s (refines ctx ht)⟩
+  intro s l t hr hs
+  have one := refines ctx (Steps.single hs)
+  cases one with
+  | step head tail =>
+    cases tail
+    exact sat.stepGuar s l t (reach s hr) head
+
+/-- A suspended invocation resumes at a block and instruction index.
+An instruction exposes its operands as well as its evaluator result. A
+handler can therefore distinguish calls with different external effects
+even when their return values agree. Terminators remain visible too. -/
+inductive Observation where
+  | instruction (stmt : Stmt) (result : Option Rt)
+  | terminator (term : Term)
+
+def observe (f : Fn) (label : String) (pc : Nat) (r : Rt) : Option Observation := do
+  let block ← f.blocks.find? (fun b => b.label == label)
+  match block.body[pc]? with
+  | some stmt => return .instruction stmt (applyInstr r stmt.result stmt.body)
+  | none => if pc = block.body.length then return .terminator block.term else none
+
+/-- The context supplies the scheduler, saved continuations, external
+effects and terminator semantics. It can take environment steps between
+any two instructions. Version selection can change even on resumption. -/
+structure InstructionContext (P : Platform) where
+  background : MachineSemantics P
+  patched : MachineState P → CpuId → Bool
+  current : MachineState P → CpuId → Fn × Fn → String → Nat → Rt → Prop
+  commit : MachineState P → CpuId → Fn × Fn → Rt → Option Observation →
+    Label → MachineState P → Prop
+
+def interleave (ctx : InstructionContext P) (pairs : List (Fn × Fn)) (mixed : Bool) :
+    MachineSemantics P where
+  step s l t := ctx.background.step s l t ∨
+    ∃ c pair block pc r, pair ∈ pairs ∧ ctx.current s c pair block pc r ∧
+      ctx.commit s c pair r (observe (if mixed && ctx.patched s c then pair.2 else pair.1)
+        block pc r) l t
+
+/-- Unlike return equality, this certificate preserves each step of
+every shared instruction context, including the exact intermediate state. -/
+def InterleavedRefinement (pairs : List (Fn × Fn)) : Prop :=
+  ∀ {Q : Platform} (ctx : InstructionContext Q) {s l t},
+    (interleave ctx pairs true).step s l t → (interleave ctx pairs false).step s l t
+
+theorem interleaved_refinement {pairs : List (Fn × Fn)}
+    (equal : pairs.map Prod.fst = pairs.map Prod.snd) : InterleavedRefinement pairs := by
+  have same : ∀ p ∈ pairs, p.1 = p.2 := by
+    induction pairs with
+    | nil => simp
+    | cons p ps ih =>
+      simp only [List.map_cons, List.cons.injEq] at equal
+      intro q hq
+      rcases List.mem_cons.mp hq with rfl | ht
+      · exact equal.1
+      · exact ih equal.2 q ht
+  intro Q ctx s l t step
+  rcases step with bg | ⟨c, pair, block, pc, r, hp, active, effect⟩
+  · exact Or.inl bg
+  exact Or.inr ⟨c, pair, block, pc, r, hp, active, by simpa [same pair hp] using effect⟩
+
+theorem interleaved_trace {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs)
+    (ctx : InstructionContext P) {s t tr} (hs : Steps (interleave ctx pairs true) s tr t) :
+    Steps (interleave ctx pairs false) s tr t := by
+  induction hs with
+  | refl => exact .refl _
+  | step head _ ih => exact .step (h ctx head) ih
+
+/-- Transfer both the lifecycle projection and access coverage. The old
+implementation proof must account for background IRQ and DMA actions. -/
+theorem interleaved_link {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs)
+    (ctx : InstructionContext P) {N : Nat} (a : Lifecycle.Accounting P N)
+    (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (old : AllAssumptionsHold residual → Lifecycle.Link (interleave ctx pairs false) a) :
+    Lifecycle.Link (interleave ctx pairs true) a where
+  frame s l t hs := (old holds).frame s l t (h ctx hs)
+  covered s l t hs := (old holds).covered s l t (h ctx hs)
+
+open Klean.Flow
+
+/-- Resource handoff at callback boundaries. Each completed walk can use
+either version. This is local to the projected CFGs, with no assumption
+that the binary satisfies the projection or the external contracts. -/
+def Repeatable (old new : Cfg) (held : List String) : Prop :=
+  ∀ calls : List (Bool × List Nat),
+    (∀ call ∈ calls, let cfg := if call.1 then new else old
+      cfg.entry < cfg.n ∧ WalkFrom cfg cfg.entry call.2 ∧ isExit cfg call.2.getLast! = true) →
+    calls.foldlM (fun h call => foldEffects (if call.1 then new else old) call.2 h) held =
+      some held
+
+theorem mixed_returns {old new : Cfg} {left right : Inv} {held : List String}
+    (ho : checkInvE old left held held = true)
+    (hn : checkInvE new right held held = true) : Repeatable old new held := by
+  have returns (cfg : Cfg) (inv : Inv) (ok : checkInvE cfg inv held held = true)
+      (bs : List Nat) (h : cfg.entry < cfg.n ∧ WalkFrom cfg cfg.entry bs ∧
+        isExit cfg bs.getLast! = true) : foldEffects cfg bs held = some held := by
+    obtain ⟨_, eq, rfl⟩ := (checkInvE_sound cfg inv held held ok _ _ _ h.2.1 h.1
+      (checkInvE_entry _ _ _ _ ok)).2.2 h.2.2
+    exact eq
+  intro calls
+  induction calls with
+  | nil => intros; rfl
+  | cons call calls ih =>
+    intro hall
+    have first := hall call (List.mem_cons_self ..)
+    have rest := ih (fun x hx => hall x (List.mem_cons_of_mem _ hx))
+    obtain ⟨version, bs⟩ := call
+    cases version
+    · simpa [List.foldlM_cons, returns old left ho bs first] using rest
+    · simpa [List.foldlM_cons, returns new right hn bs first] using rest
 
 end Klean.Llvm

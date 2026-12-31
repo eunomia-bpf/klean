@@ -152,17 +152,52 @@ def check_safety(directory, extensive):
             cfg = dict(proofs[name][0], actions=actions)
             replay([[cfg, *proofs[name][1:]]], expected=False)
 
-    command = [str(ROOT / ".lake/build/bin/klean-solve"), "equiv", str(path), str(path),
+    # Replay independently extracted worlds, including their teardown protocols.
+    new, _ = compile_fixture(directory / "replacement", HERE / spec["source"], ["-fno-ident"])
+    command = [str(ROOT / ".lake/build/bin/klean-solve"), "equiv", str(path), str(new),
                "--pack", str(HERE / spec["relational_pack"])]
     result = subprocess.run(command, check=True, text=True, capture_output=True)
     report = json.loads(result.stdout)
-    assert report["status"] == "proved" and report["flow_certificates"] == 2
-    for mutation in ("BROKEN_RESULT", "BROKEN_PATCH_LEAK"):
-        changed, _ = compile_fixture(directory / mutation, HERE / spec["source"],
-                                     ["-D" + mutation])
+    assert report["status"] == "proved" and report["flow_certificates"] == 4
+    assert report["transition"] == "mixed-version-call-boundary"
+    assert report["mixed_reader_sources"] == ["proc", "timer"]
+    assert report["interleaving"] == "per-instruction-shared-context"
+    pair, selector = report["pairs"]
+    assert selector["old"] == selector["new"] == "configuration"
+    assert pair["repeatable"] and not pair["unprojected_calls"]
+    assert report["coverage"] == dict(Extracted=2, LocallyCertified=2,
+                                      ConditionallyMachineVerified=0, ClosedForProperty=0)
+    for world in ("old", "new"):
+        result = report["protocol"][world]
+        assert set(result["readers"]) == {"proc", "timer"}
+        assert result["binary_operations"]["replacement_locked"] == 1
+        assert result["block_bounds"]["callback"] == 1
+    changes = ["BROKEN_RESULT", "BROKEN_PATCH_LEAK", "BROKEN_DRAIN"]
+    if extensive:
+        changes.extend(["BROKEN_PATCH_OBJECT", "CONFIG_SMP"])
+    for mutation in changes:
+        changed, mutated = compile_fixture(directory / mutation, HERE / spec["source"],
+                                           ["-D" + mutation])
+        if mutation == "BROKEN_PATCH_OBJECT":
+            # Resource kinds still balance. The paired call operands must differ.
+            assert flow_obligation(mutated[pair["new"]], rules)[0] == "candidate"
         failed = subprocess.run([*command[:3], str(changed), *command[4:]],
                                 text=True, capture_output=True)
         assert failed.returncode != 0, mutation
+        if mutation == "BROKEN_DRAIN":
+            assert "is false" in failed.stderr, failed.stderr
+
+    # The two packs must agree on effects of a shared callback, even if
+    # both independently balance the same acquisition and release.
+    alternate = directory / "alternate.toml"
+    alternate.write_text((HERE / spec["flow_pack"]).read_text().replace('"raw"', '"other"'))
+    manifest = directory / "conflict.toml"
+    relational = (HERE / spec["relational_pack"]).resolve()
+    transition = relational.parent / tomllib.loads(relational.read_text())["equiv"]["protocol_pack"]
+    manifest.write_text('[equiv]\npairs = [["previous_locked", "replacement_locked"]]\n'
+                        f'flow_pack = "alternate.toml"\nprotocol_pack = "{transition}"\n')
+    conflict = subprocess.run([*command[:-1], str(manifest)], text=True, capture_output=True)
+    assert conflict.returncode != 0 and "inconsistent Flow contract" in conflict.stderr
 
     # Independently valid resource interfaces must agree across the transition.
     flow = directory / "different-flow.toml"

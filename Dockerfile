@@ -33,6 +33,9 @@ RUN lake build && lake build klean
 RUN --network=none --mount=type=bind,source=examples/ring,target=/work,rw \
     cd /work && lake --dir=/opt/klean env /opt/klean/.lake/build/bin/klean verify --config .klean.toml \
     && test -s klean-summary.md
+RUN --network=none --mount=type=bind,source=examples/flow,target=/work,rw \
+    cd /work && lake --dir=/opt/klean env /opt/klean/.lake/build/bin/klean verify --config .klean.toml \
+    && test -s .klean/work/verify/flow.jsonl && test -s .klean/work/verify/asm.jsonl
 
 WORKDIR /work
 ENTRYPOINT ["lake", "--dir=/opt/klean", "env", "/opt/klean/.lake/build/bin/klean"]

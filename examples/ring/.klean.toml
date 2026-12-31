@@ -1,0 +1,3 @@
+targets = ["ring.c"]
+proofs = "proofs"
+proof_store = "proofs"

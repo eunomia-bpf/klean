@@ -119,7 +119,7 @@ def modName (p : String) : String :=
   let clean := stem.toList.map (fun c => if c.isAlphanum then c else '_')
   match clean with
   | [] => "M"
-  | c :: rest => String.mk (c.toUpper :: rest)
+  | c :: rest => String.ofList (c.toUpper :: rest)
 
 /-- FNV-1a 64-bit of a file, as a decimal string (same scheme as `klean`). -/
 def fnv (path : System.FilePath) : IO String := do
@@ -131,29 +131,27 @@ def fnv (path : System.FilePath) : IO String := do
     h := (h ^^^ (UInt64.ofNat b.toNat)) * 0x100000001b3
   return toString h
 
-/-- A small JSON object of string fields. -/
-def jsonObject (fields : List (String × String)) : Json :=
-  Json.mkObj (fields.map (fun (k, v) => (k, Json.str v)))
+/-- File-local C names may occur in several translation units. -/
+structure FunctionHash where
+  target : String
+  name : String
+  hash : String
+  deriving FromJson, ToJson
 
-def readHashes (p : System.FilePath) : IO (Array (String × String)) := do
+def readHashes (p : System.FilePath) : IO (Array FunctionHash) := do
   if !(← p.pathExists) then return #[]
   let j ← IO.ofExcept (Json.parse (← IO.FS.readFile p))
-  let mut out : Array (String × String) := #[]
-  if let .ok (.arr a) := j.getObjVal? "functions" then
-    for x in a do
-      match x.getObjValAs? String "name", x.getObjValAs? String "hash" with
-      | .ok n, .ok h => out := out.push (n, h)
-      | _, _ => pure ()
-  return out
+  IO.ofExcept (j.getObjValAs? (Array FunctionHash) "functions")
 
-def writeHashes (p : System.FilePath) (hs : Array (String × String)) : IO Unit := do
-  let arr := hs.map fun (n, h) => jsonObject [("name", n), ("hash", h)]
-  IO.FS.writeFile p ((Json.mkObj [("functions", Json.arr arr)]).pretty ++ "\n")
+def writeHashes (p : System.FilePath) (hs : Array FunctionHash) : IO Unit := do
+  let tmp := p.addExtension "tmp"
+  IO.FS.writeFile tmp ((Json.mkObj [("functions", toJson hs)]).pretty ++ "\n")
+  IO.FS.rename tmp p
 
 /-- Run a shell command, returning `(exitCode, stdout ++ stderr)`. -/
 def sh (root : System.FilePath) (cmd : String) : IO (UInt32 × String) := do
   let out ← IO.Process.output
-    { cmd := "bash", args := #["-c", s!"cd '{root}' && {cmd}"] }
+    { cmd := "bash", args := #["-c", cmd], cwd := some root }
   return (out.exitCode, out.stdout ++ out.stderr)
 
 /-- Quote for shell. -/
@@ -172,12 +170,13 @@ def modOfTarget (t : String) : String :=
   let clean := stem.toList.map (fun c => if c.isAlphanum then c else '_')
   match clean with
   | [] => "M"
-  | c :: rest => String.mk (c.toUpper :: rest)
+  | c :: rest => String.ofList (c.toUpper :: rest)
 
 
 /-- Verify config at `root / cfgPath`: extract targets fresh, build the bundle
 against the fresh ASTs, run the meta-audit, and fail hard on any mismatch. -/
 def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : IO UInt32 := do
+  let root ← IO.FS.realPath root
   let cfg ← readConfig root cfgPath
   if !cfg.errors.isEmpty then
     IO.println s!"config errors: {cfg.errors}"
@@ -213,7 +212,7 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
   if ← lakeDir.pathExists then IO.FS.removeDirAll lakeDir
   IO.FS.createDirAll astDir
   IO.FS.createDirAll lakeDir
-  let kroot ← kleanRoot root
+  let kroot ← IO.FS.realPath (← kleanRoot root)
   let pc ← match (← Klean.Frontend.proofcertDir kroot) with
     | some d => pure d
     | none => match (← Klean.Frontend.proofcertDir root) with
@@ -221,11 +220,14 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
       | none => throw (IO.userError "proofcert checkout not found")
   -- 3. extract each target with its compile_commands flags (absolute -I)
   let mut mods : List String := []
-  let mut fnHashes : Array (String × String) := #[]
+  let mut fnHashes : Array FunctionHash := #[]
   let mut externals : Array String := #[]
   let mut failed := false
   for t in targets do
     let m := modName t
+    if mods.contains m then
+      IO.println s!"verify: duplicate target module VerifyBundle.{m} for {t}"
+      return 1
     let ns := s!"VerifyBundle.{m}"
     let flags0 ← flagsFor root cfg.compileCommands t
     let abs := flags0.map fun fl =>
@@ -259,8 +261,12 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
       let stemm := nm.dropEnd 5 |>.toString
       imports := imports ++ [s!"import {stemm}"]
       proofFiles := proofFiles.push (f.path, stemm)
+  -- Reuse the pinned dependency checkouts when running from a built package.
+  let packages := kroot / ".lake" / "packages"
+  let packagesDir := if ← packages.pathExists then s!"packagesDir = {repr (toString packages)}\n" else ""
   let lf := s!"name = \"klean-verify\"\nversion = \"0.1.0\"\n\n" ++
-    s!"[[require]]\nname = \"klean\"\npath = \"{kroot}\"\n\n" ++
+    packagesDir ++
+    s!"[[require]]\nname = \"klean\"\npath = {repr (toString kroot)}\n\n" ++
     "[[lean_lib]]\nname = \"VerifyBundle\"\nglobs = [\"VerifyBundle\", \"VerifyBundle.+\"]\n\n" ++
     (if proofFiles.isEmpty then "" else
       "[[lean_lib]]\nname = \"VerifyProofs\"\nglobs = [" ++
@@ -284,9 +290,11 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
   let mut ilst : List String := ["import Klean.Frontend.Inspect"]
   for m in mods do
     ilst := ilst ++ [s!"import VerifyBundle.{m}.{m}Src", s!"import VerifyBundle.{m}.{m}Prog"]
-  ilst := ilst ++ ["open Klean.Frontend", "#eval show IO Unit from do"]
-  for m in mods do
-    ilst := ilst ++ [s!"  IO.println (((programJson VerifyBundle.{m}.{m}.p VerifyBundle.{m}.{m}Src.names)).compress)"]
+  let reports := mods.map fun m =>
+    s!"programJson VerifyBundle.{m}.{m}.p VerifyBundle.{m}.{m}Src.names"
+  ilst := ilst ++ ["open Klean.Frontend",
+    "#eval IO.FS.writeFile \"report.json\" (Lean.Json.arr #[" ++
+      String.intercalate ", " reports ++ "]).compress"]
   IO.FS.writeFile (lakeDir / "Inspect.lean") (String.intercalate "\n" ilst ++ "\n")
   -- 6. lake update + build fresh AST
   let (uc, uo) ← sh lakeDir "lake update --keep-toolchain"
@@ -299,43 +307,48 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
   if bc != 0 then
     IO.println s!"build of fresh AST failed:\n{bo}"
     return 1
-  -- 7. AST hashes: run the inspect program via lean --run
+  -- Read exactly one inspection report per fresh translation unit.
   let (ic, io) ← sh lakeDir "lake env lean Inspect.lean"
   if ic != 0 then
     IO.println s!"AST inspect failed:\n{io}"
     return 1
-  for line in io.splitOn "\n" do
-    if line.startsWith "{" then
-      match Json.parse line with
-      | .ok j =>
-          if let .ok (.arr a) := j.getObjVal? "functions" then
-            for fn in a do
-              match fn.getObjValAs? String "name", fn.getObjValAs? String "hash" with
-              | .ok n, .ok h => fnHashes := fnHashes.push (n, h)
-              | _, _ => pure ()
-          if let .ok (.arr a) := j.getObjVal? "externals" then
-            for e in a do
-              if let .ok n := e.getObjValAs? String "name" then
-                if !externals.contains n then externals := externals.push n
-      | _ => pure ()
-  -- 8. proof-store hash comparison (hard failure on any mismatch)
+  let report ← IO.ofExcept (Json.parse (← IO.FS.readFile (lakeDir / "report.json")))
+  let units ← IO.ofExcept report.getArr?
+  if units.size != targets.length then
+    IO.println "verify: incomplete AST report"
+    return 1
+  for target in targets, unit in units do
+    for fn in (← IO.ofExcept (unit.getObjValAs? (Array Json) "functions")) do
+      let name ← IO.ofExcept (fn.getObjValAs? String "name")
+      let hash ← IO.ofExcept (fn.getObjValAs? String "hash")
+      fnHashes := fnHashes.push { target, name, hash }
+    for ext in (← IO.ofExcept (unit.getObjValAs? (Array Json) "externals")) do
+      let name ← IO.ofExcept (ext.getObjValAs? String "name")
+      if !externals.contains name then externals := externals.push name
+  if fnHashes.isEmpty then
+    IO.println "verify: no defined functions"
+    return 1
   let storeDir := if cfg.proofStore.startsWith "/" then (cfg.proofStore : System.FilePath)
                   else root / cfg.proofStore
-  let stored ← readHashes (storeDir / "ast-hashes.json")
-  if writeStore then
-    writeHashes (storeDir / "ast-hashes.json") fnHashes
-    IO.println s!"wrote proof-store hashes for {fnHashes.size} functions"
-  else
-    for (n, h) in fnHashes do
-      match stored.find? (fun x => x.1 == n) with
-      | some (_, sh) =>
-          if sh != h then
-            IO.println s!"FAIL: stale/mismatched AST for {n}: proof-store {sh} != fresh {h}"
+  let store := storeDir / "ast-hashes.json"
+  if !writeStore then
+    let stored ← readHashes store
+    for f in fnHashes do
+      match stored.find? (fun x => x.target == f.target && x.name == f.name) with
+      | some old =>
+          if old.hash != f.hash then
+            IO.println s!"FAIL: stale/mismatched AST for {f.name} in {f.target}: proof-store {old.hash} != fresh {f.hash}"
             return 1
       | none =>
-          IO.println s!"FAIL: function {n} has no proof-store hash (run klean verify --update-store after proof)"
+          IO.println s!"FAIL: function {f.name} in {f.target} has no proof-store hash"
           return 1
-  -- 10. build proofs + meta-audit (AxiomGate + coverage + forbid list)
+    if stored.size != fnHashes.size then
+      IO.println "FAIL: extra or duplicate proof-store entries"
+      return 1
+  let fnNames := fnHashes.toList.map fun f =>
+    let m := modName f.target
+    s!"``VerifyBundle.{m}.{m}Src.fn_{f.name}"
+  -- Build proofs + meta-audit (AxiomGate + coverage + forbid list)
   let mut ax : List String := ["import Lean", "import Klean.AxiomGate", "import EnvSpec.LinuxKernel", "import EnvSpec.Posix"]
   ax := ax ++ imports
   ax := ax ++ [
@@ -360,30 +373,22 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
     "        if !(v.name == ``propext || v.name == ``Classical.choice || v.name == ``Quot.sound) then",
     "          bad := s!\"axiom {s}\" :: bad",
     "    | .opaqueInfo _ => bad := s!\"opaque {s}\" :: bad",
-    "    | .thmInfo v =>",
+    "    | .thmInfo _ =>",
     "        let axs := Klean.collectAxiomsOf env n",
     "        for a in axs do",
     "          if !Klean.allowedAxioms.contains a then bad := s!\"axiom-dep {a} in {s}\" :: bad",
     "    | _ => pure ()",
     "  -- 100% coverage: every extracted function must be referenced by the type",
     "  -- of at least one theorem in a proof module (constant `...fn_<name>`).",
-    "  let fnNames : List String := [" ++ String.intercalate ", " (fnHashes.toList.map (fun (n, _) => s!"\"{n}\"")) ++ "]",
-    "  let proofTheorems : List Name := env.constants.toList.filterMap fun (n, ci) =>",
-    "    if inProof n then (match ci with | .thmInfo _ => some n | _ => none) else none",
-    "  let usedOf (n : Name) : List Name :=",
-    "    match env.find? n with",
-    "    | some (.thmInfo v) => v.type.getUsedConstants.toList ++ v.value.getUsedConstants.toList",
-    "    | _ => []",
-    "  let used := proofTheorems.flatMap usedOf",
-    "  let mut uncovered : List String := []",
-    "  for f in fnNames do",
-    "    let suff := \".fn_\" ++ f",
-    "    let hit := used.any (fun c => c.toString.endsWith suff)",
-    "    if !hit then uncovered := uncovered ++ [f]",
+    "  let fnNames : List Name := [" ++ String.intercalate ", " fnNames ++ "]",
+    "  let proofTheorems := env.constants.toList.filterMap fun (n, ci) =>",
+    "    if inProof n then (match ci with | .thmInfo v => some v | _ => none) else none",
+    "  let used := proofTheorems.flatMap fun v => v.type.getUsedConstants.toList",
+    "  let uncovered := fnNames.filter fun f => !used.contains f",
     "  if !bad.isEmpty then",
-    "    IO.println (\"META-AUDIT FAIL: \" ++ toString (bad.take 20))",
+    "    throwError (\"META-AUDIT FAIL: \" ++ toString (bad.take 20))",
     "  else if !uncovered.isEmpty then",
-    "    IO.println (\"COVERAGE FAIL (not referenced in any theorem type): \" ++ toString uncovered)",
+    "    throwError (\"COVERAGE FAIL (not referenced in any theorem type): \" ++ toString uncovered)",
     "  else",
     "    -- match unresolved externals against built-in EnvSpec packs",
     "    let packs : List (String × EnvSpec.Library) := [",
@@ -416,17 +421,24 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
   if pbc != 0 then
     IO.println s!"proof build failed:\n{pbo}"
     return 1
-  let (pc, po) ← sh lakeDir "lake env lean MetaAudit.lean"
+  -- A dependency can also supply a top-level Specs module. Audit the local build.
+  let (pc, po) ← sh lakeDir
+    "lake env bash -c 'LEAN_PATH=\"$PWD/.lake/build/lib/lean:$LEAN_PATH\" lean MetaAudit.lean'"
   for ln in po.splitOn "\n" do
     if ln.startsWith "envspec:" then IO.println ln
-  if pc != 0 || po.contains "FAIL" then
+  if pc != 0 || !po.contains "meta-audit ok" then
     IO.println s!"proof build/meta-audit failed:\n{po}"
     return 1
+  if writeStore then
+    IO.FS.createDirAll storeDir
+    writeHashes store fnHashes
+    IO.println s!"wrote proof-store hashes for {fnHashes.size} functions"
   IO.println s!"verify ok: {mods.length} targets, {fnHashes.size} functions, 100% covered"
   -- concise summary
   let mut summary := "# klean verify summary\n\n| Target | Module | Fresh AST | Functions | Uncovered | Axioms |\n|---|---|---|---|---|---|\n"
-  for m in mods do
-    summary := summary ++ s!"| {m} | VerifyBundle.{m} | fresh | {fnHashes.size} | 0 | propext, Classical.choice, Quot.sound |\n"
+  for target in targets, m in mods do
+    let count := (fnHashes.filter fun f => f.target == target).size
+    summary := summary ++ s!"| {target} | VerifyBundle.{m} | fresh | {count} | 0 | propext, Classical.choice, Quot.sound |\n"
   IO.FS.writeFile (root / "klean-summary.md") summary
   return 0
 

@@ -1,6 +1,8 @@
 """Stream fresh Clang IR through the LLVM extractor and Flow lowering."""
 import json
+import os
 from pathlib import Path
+import re
 import shlex
 import subprocess
 import sys
@@ -8,6 +10,27 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 import kernel_extract as llvm
 import kernel_flow as flow
+
+
+def source_path(path):
+    # Clang searches for quoted includes next to the named input. Two symlink
+    # names for the same file can therefore compile different programs.
+    return path.parent.resolve() / path.name
+
+
+def primary_input(ir, directory):
+    # Clang prints the input in the module header as an LLVM byte string.
+    # Decode escaped bytes together so non-ASCII filenames survive the check.
+    header = re.match(r'(?:; ModuleID = [^\n]*\n)?source_filename = "([^"\n]+)"\n', ir)
+    if not header:
+        raise ValueError("missing Clang IR source_filename")
+
+    def unescape(match):
+        token = match[1]
+        return b"\\" if token == b"\\" else bytes([int(token, 16)])
+
+    name = re.sub(rb"\\(\\|[0-9A-Fa-f]{2})", unescape, header[1].encode())
+    return source_path(directory / os.fsdecode(name))
 
 
 def compile_ir(entry, directory, source):
@@ -29,10 +52,16 @@ def compile_ir(entry, directory, source):
             raise ValueError(f"unsupported build option {arg}")
         else:
             flags.append(arg)
-    if not any((directory / arg).resolve() == source for arg in flags if arg.endswith(".c")):
+    if not any(source_path(directory / arg) == source for arg in flags if arg.endswith(".c")):
         raise ValueError(f"compile command does not name {source}")
     cmd = [args[0], *flags, "-S", "-emit-llvm", "-o", "-"]
-    return subprocess.check_output(cmd, cwd=directory, text=True)
+    ir = subprocess.check_output(cmd, cwd=directory, text=True)
+    # A filename in the argument list can also be an option operand, e.g.
+    # a forced include. Check the translation unit that actually produced IR.
+    actual = primary_input(ir, directory)
+    if actual != source:
+        raise ValueError(f"expected primary input {source}, Clang emitted IR for {actual}")
+    return ir
 
 
 def lower(fn):
@@ -66,6 +95,40 @@ def lower(fn):
     return cfg if any(a != "ret" for _, a in cfg["actions"]) else None
 
 
+def select_commands(database, targets):
+    entries = []
+    paths = set()
+    spellings = {}
+    for entry in json.loads(database.read_text()):
+        if not entry["file"].endswith(".c"):
+            continue
+        directory = (database.parent / entry["directory"]).resolve()
+        source = source_path(directory / entry["file"])
+        entries.append((entry, directory, source))
+        paths.add(source)
+        spellings.setdefault(entry["file"], set()).add(source)
+    if not targets:
+        return entries
+
+    selected = set()
+    missing = []
+    for target in targets:
+        path = source_path(Path(target))
+        if path in paths:
+            selected.add(path)
+        elif path.exists() or target not in spellings:
+            missing.append(target)
+        else:
+            matches = spellings[target]
+            if len(matches) > 1:
+                raise ValueError(f"ambiguous compile commands for {target}: {sorted(map(str, matches))}")
+            selected.update(matches)
+    if missing:
+        raise ValueError(f"missing compile commands for {sorted(missing)}")
+    # Keep database order and every build configuration of a selected file.
+    return [item for item in entries if item[2] in selected]
+
+
 def units(database, targets):
     if targets and all(t.endswith(".ll") for t in targets):
         for target in targets:
@@ -75,22 +138,7 @@ def units(database, targets):
             yield target, subprocess.check_output(cmd, text=True)
         return
 
-    entries = json.loads(database.read_text())
-    selected = []
-    found = set()
-    for entry in entries:
-        if not entry["file"].endswith(".c"):
-            continue
-        directory = (database.parent / entry["directory"]).resolve()
-        source = (directory / entry["file"]).resolve()
-        matches = [t for t in targets if t == entry["file"] or Path(t).resolve() == source]
-        if targets and not matches:
-            continue
-        found.update(matches)
-        selected.append((entry, directory, source))
-    if missing := set(targets) - found:
-        raise ValueError(f"missing compile commands for {sorted(missing)}")
-    for entry, directory, source in selected:
+    for entry, directory, source in select_commands(database, targets):
         yield str(source), compile_ir(entry, directory, source)
 
 
@@ -117,4 +165,7 @@ def main(database, targets, output):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3])
+    try:
+        main(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3])
+    except (ValueError, OSError, subprocess.CalledProcessError) as exc:
+        sys.exit(str(exc))

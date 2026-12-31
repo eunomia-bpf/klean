@@ -364,6 +364,8 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
     "    | some idx => proofMods.contains (env.header.moduleNames[idx.toNat]!)",
     "    | none => false",
     "  let mut bad : List String := []",
+    "  let mut used : NameSet := {}",
+    "  let mut theoremCount := 0",
     "  for (n, ci) in env.constants.toList do",
     "    if !inProof n then continue",
     "    let s := n.toString",
@@ -373,17 +375,19 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
     "        if !(v.name == ``propext || v.name == ``Classical.choice || v.name == ``Quot.sound) then",
     "          bad := s!\"axiom {s}\" :: bad",
     "    | .opaqueInfo _ => bad := s!\"opaque {s}\" :: bad",
-    "    | .thmInfo _ =>",
+    "    | .thmInfo v =>",
     "        let axs := Klean.collectAxiomsOf env n",
     "        for a in axs do",
     "          if !Klean.allowedAxioms.contains a then bad := s!\"axiom-dep {a} in {s}\" :: bad",
+    -- Unfolding the program can generate defs.eq_1 in the proof module.
+    -- It mentions every function, but has no theorem declaration in the source.
+    "        if (← findDeclarationRanges? n).isSome then",
+    "          theoremCount := theoremCount + 1",
+    "          for c in v.type.getUsedConstants do used := used.insert c",
     "    | _ => pure ()",
     "  -- 100% coverage: every extracted function must be referenced by the type",
     "  -- of at least one theorem in a proof module (constant `...fn_<name>`).",
     "  let fnNames : List Name := [" ++ String.intercalate ", " fnNames ++ "]",
-    "  let proofTheorems := env.constants.toList.filterMap fun (n, ci) =>",
-    "    if inProof n then (match ci with | .thmInfo v => some v | _ => none) else none",
-    "  let used := proofTheorems.flatMap fun v => v.type.getUsedConstants.toList",
     "  let uncovered := fnNames.filter fun f => !used.contains f",
     "  if !bad.isEmpty then",
     "    throwError (\"META-AUDIT FAIL: \" ++ toString (bad.take 20))",
@@ -403,7 +407,7 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
     "      let hit := packs.any (fun (_, L) => (L.find? e).isSome)",
     "      if hit then matched := matched ++ [e] else assumed := assumed ++ [e]",
     "    IO.println s!\"envspec: {matched.length} matched, {assumed.length} assumed [{String.intercalate \", \" assumed}]\"",
-    "    IO.println s!\"meta-audit ok ({env.constants.toList.length} constants, {proofTheorems.length} theorems)\""]
+    "    IO.println s!\"meta-audit ok ({theoremCount} declared theorems)\""]
   -- forbidden proof constructs (textual, comments stripped)
   let mut badText : List String := []
   for (src, st) in proofFiles do

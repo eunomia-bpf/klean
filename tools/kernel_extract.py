@@ -6,7 +6,10 @@ hardcoded path or `CONFIG_*` lists), re-emits each translation unit as textual
 LLVM IR (`-S -emit-llvm`) into an ephemeral work directory, parses all defined
 functions into a structured SSA form matching `Klean/Llvm/Syntax.lean`, and
 reports whole-kernel extraction coverage, per-function AST hashes, call graph,
-inline-asm and atomic counts. The JSON `gep_fields` list records resolved
+inline-asm and atomic counts. The JSON `calls` list identifies each non-assembly
+call by source, caller, block and instruction index. An indirect call has a
+null callee, its LLVM operand and an optional list of !callees symbols.
+The JSON `gep_fields` list records resolved
 struct member paths with bit offsets relative to the struct. Byte offsets
 through anonymous structures use the promoted C member name. Constant array
 subscripts stay on the member, e.g. ["table[1][2]", "value"]. These are
@@ -159,7 +162,6 @@ def split_top(s, sep=","):
 
 QUOTED = r'"(?:[^"\\]|\\.)*"'
 SYMBOL = rf'(?:{QUOTED}|[A-Za-z0-9_.$-]+)'
-DIRECT_CALL = re.compile(rf'@({SYMBOL})\s*\(')
 META = re.compile(rf'({QUOTED})|,\s*![A-Za-z0-9_.]+ ![0-9]+|\s#[0-9]+\b')
 
 
@@ -366,6 +368,19 @@ def asm_kind(site):
     return "unknown"
 
 
+def closing_paren(body, start):
+    """Index of the matching ')' given the position just after '('."""
+    depth = 1
+    for token in re.finditer(rf'{QUOTED}|[()]', body[start:]):
+        if token[0] == "(":
+            depth += 1
+        elif token[0] == ")":
+            depth -= 1
+            if not depth:
+                return start + token.start()
+    return None
+
+
 def parse_inline_asm(body, result, triple, callbr=False):
     """Read both quoted fields and the balanced argument list before attributes."""
     if "asm" not in body:
@@ -373,18 +388,10 @@ def parse_inline_asm(body, result, triple, callbr=False):
     match = INLINE_ASM.search(body)
     if not match:
         return None
-    depth = 1
-    start = match.end()
-    for token in re.finditer(rf'{QUOTED}|[()]', body[start:]):
-        if token[0] == "(":
-            depth += 1
-        elif token[0] == ")":
-            depth -= 1
-            if not depth:
-                break
-    if depth:
+    end = closing_paren(body, match.end())
+    if end is None:
         return {"result": result, "op": "extram", "raw": body}
-    operands = [a.strip() for a in split_top(body[start:start + token.start()]) if a.strip()]
+    operands = [a.strip() for a in split_top(body[match.end():end]) if a.strip()]
     flags = match[1].split()
     text, constraints = match[2][1:-1], match[3][1:-1]
     site = {
@@ -396,6 +403,42 @@ def parse_inline_asm(body, result, triple, callbr=False):
     return {"result": result, "op": "callbr" if callbr else "call_asm",
             "asm" if callbr else "text": text, "sideeffect": "sideeffect" in flags,
             "args": [read_val(a, 0)[0][0] for a in operands], "site": site}
+
+
+# Skip quoted attributes. A call's first parenthesis may belong to a
+# return attribute, explicit function type or constant pointer expression.
+CALL_TARGET = re.compile(
+    rf'{QUOTED}|(?<!\S)([@%]{SYMBOL}|null|undef|poison|inttoptr|bitcast|addrspacecast|'
+    r'getelementptr(?: inbounds)?)\s*\(')
+
+
+def parse_call(body, result, op):
+    """Keep direct symbols distinct from SSA and constant pointer operands."""
+    for match in CALL_TARGET.finditer(body):
+        operand = match[1]
+        if operand is None:
+            continue
+        start = match.end()
+        end = closing_paren(body, start)
+        if end is None:
+            break
+        if operand.startswith("%") and re.match(r"\s*[@%]", body[end + 1:]):
+            # Named aggregate return type followed by a function type.
+            continue
+        if operand[0] not in "@%" and operand not in ("null", "undef", "poison"):
+            operand = body[match.start():end + 1]
+            args = re.match(r"\s*\(", body[end + 1:])
+            if not args:
+                break
+            start = end + 1 + args.end()
+            end = closing_paren(body, start)
+            if end is None:
+                break
+        direct = operand.startswith("@")
+        args = [read_val(a.strip(), 0)[0][0] for a in split_top(body[start:end]) if a.strip()]
+        return dict(result=result, op=op, callee=operand[1:] if direct else None,
+                    indirect=not direct, operand=operand, args=args)
+    return {"result": result, "op": "extram", "raw": body}
 
 
 SWITCH_HEAD = re.compile(
@@ -450,7 +493,7 @@ def parse_one_insn(text, triple=""):
     s = " ".join(x.strip() for x in text.split("\n"))
     s = strip_meta(s)
     result = None
-    m = re.match(r"^(%[A-Za-z0-9_.$-]+)\s*=\s*(.*)$", s)
+    m = re.match(rf"^(%{SYMBOL})\s*=\s*(.*)$", s)
     if m:
         result = m.group(1)
         s = m.group(2)
@@ -494,49 +537,12 @@ def parse_one_insn(text, triple=""):
         asm = parse_inline_asm(head[len("callbr"):].strip(), result, triple, callbr=True)
         if asm:
             return {**asm, "t": t, "other": other}
-        cm = DIRECT_CALL.search(head)
-        return {"result": result, "op": "callbr", "callee": cm[1] if cm else "indirect",
-                "indirect": cm is None, "t": t, "other": other}
+        return {**parse_call(head[len("callbr"):].strip(), result, kw), "t": t, "other": other}
     if kw == "invoke":
-        cm = DIRECT_CALL.search(s)
-        return {"result": result, "op": kw, "raw": s, "callee": cm[1] if cm else "indirect",
-                "indirect": cm is None}
-    if kw in ("call",):
-        m = re.match(r"^call\s+(.*)$", s)
-        body = m.group(1)
-        asm = parse_inline_asm(body, result, triple)
-        if asm:
-            return asm
-        # named callee
-        mc = DIRECT_CALL.search(body)
-        if mc:
-            callee = mc.group(1)
-        else:
-            callee = "indirect"
-        # args: first '(' after callee name
-        args_start = body.find("(", mc.end() - 1 if mc else 0)
-        args = []
-        if args_start >= 0:
-            d = 0
-            j = args_start
-            while j < len(body):
-                if body[j] == "(":
-                    d += 1
-                elif body[j] == ")":
-                    d -= 1
-                    if d == 0:
-                        break
-                j += 1
-            argtext = body[args_start + 1:j]
-            for a in split_top(argtext):
-                a = a.strip()
-                if not a:
-                    continue
-                val, _ = read_val(a, 0)
-                args.append(val[0])
-        # inline constant-expression args (e.g. inttoptr) kept as raw tokens
-        return {"result": result, "op": "call", "callee": callee, "args": args,
-                "indirect": mc is None}
+        return {**parse_call(s[len(kw):].strip(), result, kw), "raw": s}
+    if kw == "call":
+        body = s[len(kw):].strip()
+        return parse_inline_asm(body, result, triple) or parse_call(body, result, kw)
     if kw in ("load", "store"):
         return {"result": result, "op": kw, "raw": s}
     if kw == "alloca":
@@ -676,7 +682,30 @@ def balanced(s):
 LABEL_RE = re.compile(r"^(%?[A-Za-z0-9_.$-]+):(\s|$)")
 
 
-def parse_fn_body(lines, triple=""):
+def callee_sets(text):
+    """Resolve Clang !callees lists within this module, preserving null slots."""
+    if "!callees " not in text:
+        return {}
+    refs = set(re.findall(r",\s*!callees (!\d+)", text))
+    sets = {}
+    for node, body in re.findall(r"^(!\d+) = (?:distinct )?!\{(.*)\}$", text, re.M):
+        if node not in refs:
+            continue
+        names = []
+        for operand in split_top(body) if body.strip() else []:
+            if operand.strip() == "null":
+                names.append(None)
+                continue
+            symbol = re.fullmatch(rf"ptr(?: addrspace\(\d+\))? @({SYMBOL})", operand.strip())
+            if not symbol:
+                break
+            names.append(symbol[1])
+        else:
+            sets[node] = tuple(names)
+    return sets
+
+
+def parse_fn_body(lines, triple="", callees=None):
     """Split function body lines into labelled blocks of parsed instructions."""
     blocks = []
     buf = None
@@ -685,6 +714,10 @@ def parse_fn_body(lines, triple=""):
         ins = parse_one_insn(t, triple)
         if ins is None:
             return
+        if ins.get("indirect") and callees and "!callees" in t:
+            refs = re.findall(r",\s*!callees (!\d+)", re.sub(QUOTED, "", t))
+            if len(refs) == 1 and refs[0] in callees:
+                ins["callees"] = callees[refs[0]]
         if not blocks:
             blocks.append(("entry", []))
         blocks[-1][1].append(ins)
@@ -702,8 +735,9 @@ def parse_fn_body(lines, triple=""):
                 blocks.append((lbl, []))
                 continue
         buf = st if buf is None else buf + "\n" + st
-        if "callbr" in buf and re.match(r"^(?:%[\w.$-]+\s*=\s*)?callbr\s", buf) and not re.search(
-                r"\bto label ", re.sub(QUOTED, "", buf)):
+        if (("callbr" in buf or "invoke" in buf)
+                and re.match(rf"^(?:%{SYMBOL}\s*=\s*)?(?:callbr|invoke)\s", buf)
+                and not re.search(r"\bto label ", re.sub(QUOTED, "", buf))):
             continue
         if balanced(buf):
             push_insn(buf)
@@ -976,6 +1010,7 @@ def iter_functions(text):
     i = 0
     n = len(lines)
     debug = DebugFields(lines) if "!DICompositeType(" in text else None
+    callees = callee_sets(text)
     while i < n:
         line = lines[i]
         if line.startswith("define "):
@@ -995,7 +1030,7 @@ def iter_functions(text):
                 j += 1
             if j == n:
                 raise ValueError(f"unterminated LLVM function: {name}")
-            blocks = parse_fn_body(body, triple)
+            blocks = parse_fn_body(body, triple, callees)
             # parameters: name list and types
             ptypes = []
             pnames = []
@@ -1005,7 +1040,7 @@ def iter_functions(text):
                     piece = strip_attrs(piece)
                     ty, k = read_ty(piece, 0)
                     vp = strip_attrs(piece[k:].strip())
-                    vm = re.match(r"^(%[A-Za-z0-9_.$-]+|@[A-Za-z0-9_.$-]+)", vp)
+                    vm = re.match(rf"^([%@]{SYMBOL})", vp)
                     ptypes.append(str(ty))
                     pnames.append(vm.group(1) if vm else "")
                     if (vm and vm[1][1:].isdigit()) or (not vp and piece != "..."):
@@ -1063,7 +1098,7 @@ def canon_fn(fn):
 
 def canon_insn(ins, norm):
     op = ins.get("op")
-    if "site" in ins:
+    if "site" in ins or ins.get("indirect"):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)
@@ -1148,7 +1183,7 @@ def lean_val(x, bits=64):
     if isinstance(x, tuple):
         x = x[0]
     x = str(x).strip()
-    if mreg := re.match(r"^%([A-Za-z0-9_.$-]+)", x):
+    if mreg := re.match(rf"^%({SYMBOL})", x):
         return f"(Val.reg {json.dumps(mreg.group(1))})"
     if x.startswith("@"):
         return f"Val.glob {json.dumps(x[1:])}"
@@ -1173,13 +1208,18 @@ def iw(ty, default=64):
     return str(default)
 
 
-def asm_sites(fn):
+def instructions(fn):
     for block, insns in fn["blocks"]:
         for index, ins in enumerate(insns):
-            if "site" in ins:
-                successors = [ins["t"], *ins["other"]] if ins["op"] == "callbr" else []
-                yield {"block": block, "index": index, "result": ins["result"],
-                       "successors": successors, **ins["site"]}
+            yield block, index, ins
+
+
+def asm_sites(fn):
+    for block, index, ins in instructions(fn):
+        if "site" in ins:
+            successors = [ins["t"], *ins["other"]] if ins["op"] == "callbr" else []
+            yield {"block": block, "index": index, "result": ins["result"],
+                   "successors": successors, **ins["site"]}
 
 
 def lean_site(site):
@@ -1201,6 +1241,16 @@ def lean_asm_call(ins):
         ret = "none" if ty == "void" else "some " + lean_ty(ty)
     return (f"{{ callee := Callee.asm {json.dumps(site['text'])} "
             f"{str(ins['sideeffect']).lower()}, args := {lean_list(args)}, ret := {ret} }}")
+
+
+def lean_call(ins):
+    if ins["indirect"]:
+        callee = f"Callee.indirect {lean_val(ins['operand'])}"
+    else:
+        callee = f"Callee.fn {json.dumps(ins['callee'])}"
+    args = lean_list(lean_val(a) for a in ins["args"])
+    ret = "none" if ins["op"] == "callbr" else "some (Ty.i 64)"
+    return f"{{ callee := {callee}, args := {args}, ret := {ret} }}"
 
 
 def emit_insn(ins, entry_slot=None):
@@ -1256,9 +1306,7 @@ def emit_insn(ins, entry_slot=None):
     elif op == "freeze":
         body = f"Instr.freeze {lean_val(ins.get('v'))}"
     elif op == "call":
-        args = ", ".join(lean_val(a) for a in ins.get("args", []))
-        body = (f"Instr.call {{ callee := Callee.fn {json.dumps(ins.get('callee') or 'indirect')}, "
-                f"args := [{args}], ret := some (Ty.i 64) }}")
+        body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":
         body = "Instr.call " + lean_asm_call(ins)
     else:
@@ -1307,8 +1355,7 @@ def emit_block(blk, fn):
             elif op == "callbr":
                 t = ins["t"].lstrip("%")
                 other = (ins.get("other") or [t])[0].lstrip("%")
-                call = (lean_asm_call(ins) if "site" in ins else
-                        f"{{ callee := Callee.fn {json.dumps(ins['callee'])}, args := [], ret := none }}")
+                call = lean_asm_call(ins) if "site" in ins else lean_call(ins)
                 term = f"Term.callbr {call} {json.dumps(t)} {json.dumps(other)}"
             else:
                 term = "Term.unreachable"
@@ -1450,12 +1497,11 @@ def summarize(cc, work, emit_time, report_path, sites, lean):
                 if sites:
                     record = {"source": e["file"], "function": fn["name"], **site}
                     print(json.dumps(record), file=sites)
-            insns = [x for _, b in fn["blocks"] for x in b]
             if not fn["blocks"]:
                 ops["unparsed"] += 1
                 continue
             bad = False
-            for ins in insns:
+            for block, index, ins in instructions(fn):
                 op = ins.get("op", "?")
                 ops[op] += 1
                 if report_path and "field" in ins:
@@ -1463,9 +1509,11 @@ def summarize(cc, work, emit_time, report_path, sites, lean):
                                        "result": ins["result"], "base": ins["base"], **ins["field"]})
                 if op == "extram":
                     bad = True
-                if op == "call" and report_path:
-                    all_calls.append({"caller": fn["name"], "callee": ins.get("callee"),
-                                      "argc": len(ins.get("args", []))})
+                if report_path and op in ("call", "invoke", "callbr") and "site" not in ins:
+                    all_calls.append(dict(source=e["file"], caller=fn["name"], block=block,
+                                          index=index, op=op, callee=ins["callee"],
+                                          operand=ins["operand"], argc=len(ins["args"]),
+                                          callees=ins.get("callees")))
                 if op in ("atomicrmw", "cmpxchg", "fence"):
                     atomic_count += 1
             if not bad:

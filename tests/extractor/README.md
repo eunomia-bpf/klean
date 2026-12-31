@@ -9,6 +9,33 @@ lake build
 python3 -m unittest discover -s tests/extractor
 ```
 
+## Indirect call sites
+
+Use the same compilation database and scratch directory for both reports.
+
+```sh
+python3 tools/kernel_extract.py --build-dir "$BUILD" --work-dir "$WORK/ir" \
+  --jobs 4 --json "$WORK/sites.json" &&
+python3 tools/kernel_cache.py --build-dir "$BUILD" --work-dir "$WORK/ir" \
+  --cache "$WORK/flow.sqlite" --graph-only --graph-jsonl "$WORK/graph.jsonl"
+```
+
+In `sites.json`, each non-assembly call has a source, caller, block and
+zero-based instruction index. The operand keeps its LLVM spelling. A call
+through `%cb` has a null `callee`. A call to `@indirect` has the string
+`"indirect"`. For indirect calls, `callees` lists names from the module's
+`!callees` attachment. A null field means no usable list. An empty list and
+null slots within a list are preserved separately.
+
+The graph groups indirect calls with the same operand and list in each
+function. Each named entry in `candidates` records symbol resolution and
+a contract hash. A change to a listed contract invalidates the caller's
+cache entry. Alternatives do not increase the call count or turn a pointer
+call into a direct Flow action. Neither the metadata nor the local proof
+establishes which target runs. Lean retains register callees as
+`Callee.indirect`. The evaluator has no pointer dispatch and the compact
+syntax still uses a placeholder for unsupported constant expressions.
+
 ## Linux 7.4.0+ inline assembly hardware specification report
 
 [Aggregate counts](linux-7.4-asm.json) use the same compile database as

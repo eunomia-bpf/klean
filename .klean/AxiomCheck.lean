@@ -1,5 +1,8 @@
 import Solver.AxiomGate
 import Solver.Core
+import Solver.Machine.Interrupt
+import Solver.Machine.Memory
+import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.Flow
 import Solver.FlowCheck
@@ -45,6 +48,30 @@ open Lean
     ``Solver.Core.dischargeAssumption,
     ``Solver.Core.contract_discharge_sound,
     ``Solver.Core.semantic_certificate_compose,
+    ``Solver.Machine.Interrupt.raise_pending,
+    ``Solver.Machine.Interrupt.delivery_requires,
+    ``Solver.Machine.Interrupt.blocked_raise,
+    ``Solver.Machine.Interrupt.up_reentrant,
+    ``Solver.Machine.Interrupt.delivery_frames_other,
+    ``Solver.Machine.Interrupt.return_restores_stack,
+    ``Solver.Machine.Memory.tso_forward,
+    ``Solver.Machine.Memory.sc_visible,
+    ``Solver.Machine.Memory.tso_other,
+    ``Solver.Machine.Memory.dma_pending,
+    ``Solver.Machine.Memory.dma_publication,
+    ``Solver.Machine.Memory.readback_drained,
+    ``Solver.Machine.Memory.readback_without_publication,
+    ``Solver.Machine.Memory.tso_buffered_trace,
+    ``Klean.Lifecycle.implementation_refines_protocol,
+    ``Klean.Lifecycle.protocol_reachable,
+    ``Klean.Lifecycle.driver_no_access_after_free,
+    ``Klean.Lifecycle.Drain.tracks_step,
+    ``Klean.Lifecycle.Drain.mixed_safe,
+    ``Klean.Lifecycle.retired_suffix,
+    ``Klean.Llvm.mixedSimulation,
+    ``Klean.Llvm.contextual_refinement,
+    ``Klean.Llvm.mixed_contract,
+    ``Klean.Llvm.mixed_returns,
     ``Solver.EndToEnd.checkMonotonic_sound,
     ``Solver.EndToEnd.lookup_holds,
     ``Solver.EndToEnd.checkClosure_sound,

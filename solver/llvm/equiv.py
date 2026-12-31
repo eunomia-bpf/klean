@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay structural LLVM equivalence and both worlds' declared Flow contracts.
+"""Replay mixed-version call refinement and both versions' Flow contracts.
 
 Equality of the extracted typed functions proves Equiv for all arguments,
 initial runtimes and fuel bounds. This is deliberately incomplete: changed SSA
@@ -8,6 +8,8 @@ observations, including equal traps, under the existing call-return oracle; it
 does not prove absolute UB freedom, memory effects or callback interleavings.
 Only scalar integer instructions, direct calls and ordinary control flow are
 supported. Each pair also needs a Flow certificate under its external pack.
+The context selects the active version per CPU at each call boundary. Neutral
+resource contracts also support repeated callback handoffs across versions.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
 """
 
@@ -55,6 +57,7 @@ def certificate(pairs, functions, rules):
     pieces = ["import Solver.Llvm.Equiv\n", cache.SCAN_HEADER,
               "open Klean.Llvm\n"]
     verdicts = []
+    bodies = []
     for i, ((old_name, new_name), (a, b)) in enumerate(zip(pairs, functions, strict=True)):
         # Keep both independent extracted definitions; only their display names
         # are changed. Register names, flags, operands and block labels survive.
@@ -62,9 +65,14 @@ def certificate(pairs, functions, rules):
                        f"namespace After{i}\n", definition(b, "body"), "end After" + str(i) + "\n"])
         pieces.append(f"theorem cert_{4*i} : Equiv Before{i}.fn_body After{i}.fn_body :=\n"
                       f"  equiv_of_eq (by rfl)\n")
+        bodies.append(f"(Before{i}.fn_body, After{i}.fn_body)")
         boundaries = []
+        checks = []
+        assumptions = set()
         for side, fn in enumerate((a, b), 1):
-            projection = summary.project(fn, rules, set())
+            selectors = set()
+            projection = summary.project(fn, rules, selectors)
+            assumptions.update(name for kind, name in selectors if kind == "calls")
             # Explicit empty boundaries prevent inferred entry/exit assumptions
             # when the pair has no named function contract.
             if projection[1] is None:
@@ -73,13 +81,28 @@ def certificate(pairs, functions, rules):
             if status != "candidate":
                 raise ValueError(f"{fn['name']}: Flow {status}")
             boundaries.append(proof[2:])
-            pieces.append(summary.render_scan(4*i + side, proof))
+            index = 4*i + side
+            pieces.append(summary.render_scan(index, proof))
+            checks.append(f"(EnvSpec.Flow.check_sound cert_{index}).1"
+                          if summary.has_guards(proof[0]) else f"cert_{index}")
         if boundaries[0] != boundaries[1]:
             raise ValueError("Flow boundary mismatch between paired functions")
         left, right = (json.dumps(boundary) for boundary in boundaries)
-        pieces.append(f"theorem cert_{4*i+3} :\n"
-                      f"    ({left} : List (List String)) = {right} := by rfl\n")
-        verdicts.append(dict(old=old_name, new=new_name))
+        repeatable = boundaries[0][0] == boundaries[0][1]
+        if repeatable:
+            held = json.dumps(boundaries[0][0])
+            pieces.append(f"theorem cert_{4*i+3} : Repeatable cfg_f{4*i+1} cfg_f{4*i+2} {held} :=\n"
+                          f"  mixed_returns {checks[0]} {checks[1]}\n")
+        else:
+            pieces.append(f"theorem cert_{4*i+3} :\n"
+                          f"    ({left} : List (List String)) = {right} := by rfl\n")
+        verdicts.append(dict(old=old_name, new=new_name, repeatable=repeatable,
+                             external_calls=sorted(assumptions),
+                             unprojected_calls=sorted(n for n in assumptions if ("calls", n) not in rules)))
+    # One simulation covers arbitrary dispatch across the entire pack.
+    chain = "".join(f"matched_cons cert_{4*i} <| " for i in range(len(pairs)))
+    pieces.append(f"theorem cert_{4*len(pairs)} : ContextualRefinement [{', '.join(bodies)}] :=\n"
+                  f"  contextual_refinement <| {chain}matched_nil\n")
     return "".join(pieces), verdicts
 
 
@@ -115,14 +138,23 @@ def main(argv=None):
         before = protocol.select(args.old, names | {p[0] for p in pairs})
         after = protocol.select(args.new, names | {p[1] for p in pairs})
         code, verdicts = certificate(pairs, [(before[a], after[b]) for a, b in pairs], rules)
-        count = 4 * len(verdicts)
+        count = 4 * len(verdicts) + 1
         worlds = {}
         if contracts:
-            code = protocol.IMPORTS + code
+            code = "import Solver.Lifecycle.Machine\n" + protocol.IMPORTS + code
+            drains = {}
             for side, functions in (("old", before), ("new", after)):
                 extra, worlds[side] = protocol.obligations(functions, contracts, count)
+                # protocol.obligations emits the per-source drain proofs first.
+                drains[side] = {source: (index, "[" + ", ".join("." + e for e in trace) + "]")
+                                for index, (source, trace) in enumerate(worlds[side]["readers"].items(), count)}
                 count += worlds[side]["certificates"]
                 code += extra
+            for source, (i, left) in drains["old"].items():
+                j, right = drains["new"][source]
+                code += (f"theorem cert_{count} : Klean.Lifecycle.Drain.MixedSafe {left} {right} :=\n"
+                         f"  Klean.Lifecycle.Drain.mixed_safe cert_{i} cert_{j}\n")
+                count += 1
         cache.run_lean(code, count, cache.MEMORY_MIB)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as err:
         print(f"equivalence unproved: {err}", file=sys.stderr)
@@ -131,9 +163,15 @@ def main(argv=None):
         return 1
     report = dict(status="proved", method="structural", pairs=verdicts,
                   flow_certificates=2 * len(verdicts), flow_relation="equal-entry-exit",
-                  observation="return-or-trap")
+                  observation="return-or-trap", transition="mixed-version-call-boundary",
+                  coverage=dict(Extracted=len(verdicts), LocallyCertified=len(verdicts),
+                                ConditionallyMachineVerified=0, ClosedForProperty=0),
+                  obligations=["external contracts", "within-call effects and interference",
+                               "dispatch and binary binding"])
     if worlds:
         report["protocol"] = worlds
+        report["mixed_reader_sources"] = sorted(drains["old"])
+        report["obligations"].append("shared registration and synchronous drain")
     if args.json:
         args.json.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, sort_keys=True))

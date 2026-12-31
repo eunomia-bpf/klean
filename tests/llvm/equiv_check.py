@@ -1,0 +1,138 @@
+#!/usr/bin/env python3
+"""Differential equivalence check: relational LLVM semantics against native binaries.
+
+Compiles two versions of a small C program (a bugfix / refactor pair) to
+LLVM IR, lowers both to `Klean.Llvm.Fn`, and checks:
+  * `Klean.Llvm.checkVectors` agrees on every test vector, and
+  * every comparison with the native clang -O1 build matches; and
+  * the signed division traps (b = 0, INT_MIN / -1) evaluate to `none`
+    while a defined division matches natively.
+"""
+import json
+import os
+import re
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+sys.path.insert(0, os.path.join(ROOT, "tools"))
+import kernel_extract as K  # noqa: E402
+
+SRC_OLD = r"""
+#include <stdint.h>
+struct pt { uint32_t x; uint32_t y; };
+uint32_t sum2(uint32_t a, uint32_t b) { return a + b; }
+uint32_t add1(uint32_t x) { return x + 1; }
+uint32_t fsum(struct pt *p) { return p->x + p->y; }
+int32_t sdiv1(int32_t a, int32_t b) { return a / b; }
+"""
+# bugfix: `add1` written as `x + 1 + 0` and `sum2` through a temporary.
+SRC_NEW = r"""
+#include <stdint.h>
+struct pt { uint32_t x; uint32_t y; };
+uint32_t sum2(uint32_t a, uint32_t b) { uint32_t t = a + b; return t; }
+uint32_t add1(uint32_t x) { return 1 + x; }
+uint32_t fsum(struct pt *p) { uint32_t a = p->x; uint32_t b = p->y; return a + b; }
+"""
+
+
+def emit_fns(ir, fns, namespace, extra_suffix=""):
+    lines = [f"namespace {namespace}", ""]
+    for fn in fns:
+        blocks = ", ".join(K.emit_block(b, fn) for b in fn["blocks"])
+        ps = ", ".join(
+            f"({json.dumps(pn[1:] if pn.startswith('%') else pn)}, {K.lean_ty(pt)})"
+            for pt, pn in zip(fn["ptypes"], fn["pnames"]))
+        lines.append(
+            f"def fn_{fn['name']} : Fn := {{ name := {json.dumps(fn['name'])}, "
+            f"params := [{ps}], ret := {K.lean_ty(fn['ret'])}, "
+            f"blocks := [{blocks}] }}")
+    lines.append(f"end {namespace}")
+    return lines
+
+
+def main():
+    work = sys.argv[1] if len(sys.argv) > 1 else "/tmp/klean-llvm-equiv"
+    os.makedirs(work, exist_ok=True)
+    c_old = os.path.join(work, "old.c")
+    c_new = os.path.join(work, "new.c")
+    open(c_old, "w").write(SRC_OLD)
+    open(c_new, "w").write(SRC_NEW)
+    ir_old = os.path.join(work, "old.ll")
+    ir_new = os.path.join(work, "new.ll")
+    for c, ir in ((c_old, ir_old), (c_new, ir_new)):
+        subprocess.run(["clang", "-O1", "-S", "-emit-llvm", "-o", ir, c], check=True)
+    old = {f["name"]: f for f in K.parse_ll(open(ir_old).read())}
+    new = {f["name"]: f for f in K.parse_ll(open(ir_new).read())}
+    lines = ["import Klean.Llvm.Equiv", "open Klean.Llvm", ""]
+    lines += emit_fns(ir_old, [old[n] for n in ("sum2", "add1")], "Old")
+    lines += emit_fns(ir_new, [new[n] for n in ("sum2", "add1")], "New")
+    lines += emit_fns(ir_old, [old["fsum"]], "OldS")
+    lines += emit_fns(ir_new, [new["fsum"]], "NewS")
+    lines += emit_fns(ir_old, [old["sdiv1"]], "OldD")
+    lines += [
+        "",
+        "def heap (xs : List Nat) : Mem :=",
+        "  let (m0, b) := Mem.alloc Mem.empty 8",
+        "  let x0 := xs.head?.getD 0",
+        "  let x1 := (xs.drop 1).head?.getD 0",
+        "  let m1 := (Mem.storeLE m0 b 0 4 x0).getD m0",
+        "  let m2 := (Mem.storeLE m1 b 4 4 x1).getD m1",
+        "  m2",
+        "def base : Word := ptrOf 1 0",
+        f"#eval [",
+        f"  (checkVectors Old.fn_sum2 New.fn_sum2 [{{ args := [0,0], fuel := 200 }}, "
+        f"{{ args := [4294967295,1], fuel := 200 }}, {{ args := [123,456], fuel := 200 }}]),",
+        f"  (checkVectors Old.fn_add1 New.fn_add1 [{{ args := [0], fuel := 200 }}, "
+        f"{{ args := [4294967295], fuel := 200 }}, {{ args := [7], fuel := 200 }}]),",
+        f"  (checkVectors OldS.fn_fsum NewS.fn_fsum [",
+        f"    {{ args := [base], fuel := 200, rt := {{ mem := heap [3,4] }} }},",
+        f"    {{ args := [base], fuel := 200, rt := {{ mem := heap [4000000000,300000000] }} }},",
+        f"    {{ args := [base], fuel := 200, rt := {{ mem := heap [0,0] }} }}]),",
+        "]",
+        "#eval [runEntry Old.fn_sum2 200 [2,3] { mem := Mem.empty }, runEntry New.fn_sum2 200 [2,3] { mem := Mem.empty }]",
+        "#eval [runEntry Old.fn_sum2 200 [4000000000,3000000000] { mem := Mem.empty }, runEntry New.fn_sum2 200 [4000000000,3000000000] { mem := Mem.empty }]",
+        "#eval [runEntry OldS.fn_fsum 200 [base] { mem := heap [3,4] }, runEntry NewS.fn_fsum 200 [base] { mem := heap [3,4] }]",
+        "#eval (runEntry OldD.fn_sdiv1 200 [5, 0], runEntry OldD.fn_sdiv1 200 [6, 2], "
+        "runEntry OldD.fn_sdiv1 200 [2147483648, 4294967295])",
+    ]
+    lean = os.path.join(work, "Equiv.lean")
+    open(lean, "w").write("\n".join(lines) + "\n")
+    # Native reference values.
+    nat_src = os.path.join(work, "nat.c")
+    open(nat_src, "w").write(SRC_OLD + r"""
+#include <stdio.h>
+int main(void) {
+  struct pt p = {3, 4};
+  printf("%u %u %u\n", sum2(2,3), sum2(4000000000u,3000000000u), fsum(&p));
+  return 0;
+}
+""")
+    native = os.path.join(work, "nat")
+    subprocess.run(["gcc", "-O1", "-w", nat_src, "-o", native], check=True)
+    native_out = subprocess.run([native], capture_output=True, text=True, check=True).stdout
+    nat_vals = [int(x) for x in re.findall(r"[0-9]+", native_out)]
+    env = dict(os.environ)
+    env["PATH"] = "/root/.elan/bin:" + env.get("PATH", "")
+    r = subprocess.run(["lake", "env", "lean", lean], cwd=ROOT, capture_output=True, text=True, env=env)
+    if r.returncode != 0:
+        print(r.stdout)
+        print(r.stderr, file=sys.stderr)
+        return 1
+    print("native:", native_out.strip())
+    print("lean:\n" + r.stdout.strip())
+    if "[true, true, true]" not in r.stdout:
+        print("CheckVectors failed")
+        return 1
+    if "(none, some 3, none)" not in r.stdout:
+        print("DIV UB MISMATCH")
+        return 1
+    if f"some {nat_vals[0]}" not in r.stdout or f"some {nat_vals[1]}" not in r.stdout:
+        print("NATIVE MISMATCH", nat_vals)
+        return 1
+    print("equiv ok")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

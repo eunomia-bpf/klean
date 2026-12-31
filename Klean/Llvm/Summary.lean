@@ -133,6 +133,93 @@ def fnSafe (f : Fn) : Bool :=
   let e := fnConstEnv f
   (f.blocks.flatMap (fun b => b.body)).all (fun s => instrSafe e s.body)
 
+/-- A runtime state agrees with a constant environment at width `m` when
+every register listed in the environment holds the masked constant. -/
+def AgreeAt (e : CEnv) (r : Rt) (m : Nat) : Prop :=
+  ∀ n w, e.lookup n = some w → r.get n = some (maskU m w)
+
+/-- Under agreement, a constant-propagated operand evaluates to its
+propagated constant. -/
+theorem evalVal_of_cval (e : CEnv) (r : Rt) (m : Nat) (h : AgreeAt e r m) :
+    ∀ (v : Val) (c : Word), cval e m v = some c → evalVal r m v = some c := by
+  intro v c hc
+  cases v with
+  | reg n =>
+      have hmap : (e.lookup n).map (maskU m) = some c := hc
+      cases hl : e.lookup n with
+      | none => rw [hl] at hmap; simp at hmap
+      | some w =>
+          rw [hl] at hmap
+          simp only [Option.map_some, Option.some.injEq] at hmap
+          rw [← hmap]
+          exact h n w hl
+  | arg _ => simp [cval] at hc
+  | glob _ => simp [cval] at hc
+  | int _ _ => simp [cval, evalVal] at hc ⊢; exact hc
+  | null => simp [cval, evalVal] at hc ⊢; exact hc
+  | undef => simp [cval, evalVal] at hc ⊢; exact hc
+  | poison => simp [cval, evalVal] at hc ⊢; exact hc
+  | unit => simp [cval, evalVal] at hc ⊢; exact hc
+
+/-- A binop accepted by `instrSafe` never traps on operands that evaluate
+to words, provided the runtime state agrees with the propagated constants. -/
+theorem evalBinop_of_instrSafe (e : CEnv) (r : Rt) (op : BinOp) (fl : Flags) (w : Nat)
+    (a b : Val) (x y : Word)
+    (hsafe : instrSafe e (.binop op fl w a b) = true)
+    (hagree : AgreeAt e r (if w == 0 then 32 else w))
+    (hx : evalVal r (if w == 0 then 32 else w) a = some x)
+    (hy : evalVal r (if w == 0 then 32 else w) b = some y) :
+    evalBinop op fl (if w == 0 then 32 else w) x y ≠ none := by
+  simp only [instrSafe, binopSafe] at hsafe
+  cases hca : cval e (if w == 0 then 32 else w) a with
+  | none =>
+      cases hcb : cval e (if w == 0 then 32 else w) b with
+      | none =>
+          have h := hsafe
+          simp only [hca, hcb] at h
+          exact evalBinop_ne_none_of_opSafeWide op fl _ x y h
+      | some cb =>
+          have h := hsafe
+          simp only [hca, hcb] at h
+          exact evalBinop_ne_none_of_opSafeWide op fl _ x y h
+  | some ca =>
+      have hxa : x = ca := by
+        have h := evalVal_of_cval e r _ hagree a ca hca
+        rw [hx] at h; exact Option.some.inj h
+      cases hcb : cval e (if w == 0 then 32 else w) b with
+      | none =>
+          have h := hsafe
+          simp only [hca, hcb] at h
+          exact evalBinop_ne_none_of_opSafeWide op fl _ x y h
+      | some cb =>
+          have hyb : y = cb := by
+            have h := evalVal_of_cval e r _ hagree b cb hcb
+            rw [hy] at h; exact Option.some.inj h
+          rw [hxa, hyb]
+          have h := hsafe
+          simp only [hca, hcb] at h
+          cases hb : evalBinop op fl (if w == 0 then 32 else w) ca cb with
+          | none => rw [hb] at h; simp at h
+          | some v => simp
+
+/-- A safe binop instruction applied to a state that agrees with the
+propagated constants and binds both operands yields a state. -/
+theorem applyInstr_binop_safe (e : CEnv) (r : Rt) (name : Option String)
+    (op : BinOp) (fl : Flags) (w : Nat) (a b : Val)
+    (hsafe : instrSafe e (.binop op fl w a b) = true)
+    (hagree : AgreeAt e r (if w == 0 then 32 else w))
+    (hx : (evalVal r (if w == 0 then 32 else w) a).isSome)
+    (hy : (evalVal r (if w == 0 then 32 else w) b).isSome) :
+    (applyInstr r name (.binop op fl w a b)).isSome := by
+  obtain ⟨x, hx⟩ := Option.isSome_iff_exists.mp hx
+  obtain ⟨y, hy⟩ := Option.isSome_iff_exists.mp hy
+  have hne := evalBinop_of_instrSafe e r op fl w a b x y hsafe hagree hx hy
+  cases hv : evalBinop op fl (if w == 0 then 32 else w) x y with
+  | none => exact absurd hv hne
+  | some v =>
+      simp only [applyInstr, hx, hy, hv]
+      cases name <;> simp
+
 /-- Call targets of a function, in program order. -/
 def calleeNames (f : Fn) : List String :=
   (f.blocks.flatMap (fun b => b.body)).flatMap (fun s =>

@@ -1,5 +1,6 @@
 import Klean.AxiomGate
 import Klean.Llvm.Summary
+import Klean.Llvm.Equiv
 import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
@@ -258,6 +259,9 @@ open Lean
     ``Klean.NonVacuity.rdonly_pre_reached,
     ``Klean.NonVacuity.size_pre_reached,
     ``Klean.Llvm.summarize_ranked,
+    ``Klean.Llvm.evalVal_of_cval,
+    ``Klean.Llvm.evalBinop_of_instrSafe,
+    ``Klean.Llvm.applyInstr_binop_safe,
     ``Klean.Llvm.evalBinop_ne_none_of_opSafeWide,
     ``Klean.Llvm.evalBinop_ne_none_of_binopSafe,
     ``Klean.Llvm.trap_sdiv_intmin,
@@ -267,7 +271,19 @@ open Lean
     ``Klean.Llvm.store_then_load,
     ``Klean.Llvm.load_oob_none,
     ``Klean.Llvm.layout_pair,
-    ``Klean.Llvm.fieldOffset_pair]
+    ``Klean.Llvm.fieldOffset_pair,
+    ``Klean.Llvm.runFn_mono,
+    ``Klean.Llvm.runEntry_mono,
+    ``Klean.Llvm.evalBinop_weaken,
+    ``Klean.Llvm.refines_trans,
+    ``Klean.Llvm.equiv_trans,
+    ``Klean.Llvm.equiv_of_refines_ubImpl,
+    ``Klean.Llvm.checkVectors_sound,
+    ``Klean.Llvm.agreesOnGrid_sound,
+    ``Klean.Llvm.runEntry_add_const,
+    ``Klean.Llvm.runEntry_udiv_zero,
+    ``Klean.Llvm.runEntry_alloca_store_load,
+    ``Klean.Llvm.refines_addFn_drop_nsw]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} statements)"

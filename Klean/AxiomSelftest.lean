@@ -70,7 +70,7 @@ open Lean Klean.Isa.IsaDischarge in
     ``armNop, ``armAdd, ``armEor, ``armRev, ``armLdr, ``armStr, ``armYieldUnsupported,
     ``EnvSpec.AsmEnv.exact_binding, ``EnvSpec.AsmEnv.binding_of_discharge,
     ``EnvSpec.AsmEnv.compiler_barrier, ``EnvSpec.AsmEnv.trusted_not_discharged,
-    ``EnvSpec.AsmEnv.tso]
+    ``EnvSpec.AsmEnv.tso, ``EnvSpec.AsmEnv.mem_obligations]
   for n in statements do
     let (ok, _, bad) := Klean.checkConstant env n
     unless ok do throwError m!"ISA audit failed for {n} with {bad}"

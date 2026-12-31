@@ -55,7 +55,7 @@ structure Key where
 /-- An empty side-effecting LLVM statement without any input or result.
 Only clobber constraints are permitted. This asserts no hardware fence. -/
 def Site.isBarrier (s : Site) : Bool :=
-  s.kind == .emptyMemoryClobber && s.text.trimAscii.isEmpty &&
+  s.kind == .emptyMemoryClobber && s.text.toList.all Char.isWhitespace &&
   !s.callbr && s.successors.isEmpty && s.operands.isEmpty &&
   s.result.isNone && s.signature == "void" && s.flags.contains "sideeffect" &&
   s.clobbers.contains "memory" &&
@@ -65,12 +65,17 @@ inductive Boundary where
   | barrier | x86 | arm64 | trusted (reason : PrivAsm)
   deriving Repr, BEq, DecidableEq
 
+-- Character-list operations also reduce when proving a concrete lookup in Lean.
+private def mnemonic (text : String) : String :=
+  let cs := text.toList.dropWhile Char.isWhitespace
+  String.ofList ((cs.takeWhile fun c => !c.isWhitespace && c != ';').map Char.toLower)
+
 /-- Route an extracted site before consulting the reviewed instruction
 bindings. A recognized template by itself never provides an ISA proof. -/
 def Site.boundary (s : Site) : Boundary :=
   if s.callbr || !s.successors.isEmpty then .trusted .controlTransfer
   else if s.isBarrier then .barrier
-  else if s.text.trimAscii.isEmpty then .trusted .unresolved
+  else if s.text.toList.all Char.isWhitespace then .trusted .unresolved
   else
     match s.kind with
     | .x86Cli => .trusted .cli
@@ -84,16 +89,21 @@ def Site.boundary (s : Site) : Boundary :=
     | .armLse => .trusted .armLse
     | .emptyMemoryClobber => .trusted .unresolved
     | _ =>
-      match (s.triple.splitOn "-").head? with
-      | some "x86_64" =>
-        match s.text.trimAscii.toString.toLower with
+      match String.ofList (s.triple.toList.takeWhile (· != '-')) with
+      | "x86_64" =>
+        match mnemonic s.text with
         | "rdmsr" => .trusted .rdmsr
         | "wrmsr" => .trusted .wrmsr
         | "cli" => .trusted .cli
         | "sti" => .trusted .sti
         | "mfence" => .trusted .mfence
         | _ => .x86
-      | some "aarch64" => if s.kind == .unknown then .arm64 else .trusted .unresolved
+      | "aarch64" =>
+        match mnemonic s.text with
+        | "dmb" => .trusted .dmb
+        | "dsb" => .trusted .dsb
+        | "isb" => .trusted .isb
+        | _ => if s.kind == .unknown then .arm64 else .trusted .unresolved
       | _ => .trusted .unsupportedTarget
 
 end Asm

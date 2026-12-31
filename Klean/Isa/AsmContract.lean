@@ -54,6 +54,28 @@ def AsmEnv.classify (E : AsmEnv) (key : Asm.Key) (scope : Asm.Scope) :
       | some c => .IsaDischarged c
       | none => .PrivAsmTCB .unresolved
 
+/-- Preserve the complete key and reason for each open or trusted site,
+including repeated occurrences, in extraction order. -/
+def AsmEnv.obligations (E : AsmEnv) (keys : List Asm.Key) (scope : Asm.Scope) :
+    List (Asm.Key × PrivAsm) :=
+  keys.filterMap fun key =>
+    match E.classify key scope with
+    | .PrivAsmTCB why => some (key, why)
+    | _ => none
+
+theorem AsmEnv.mem_obligations {E : AsmEnv} {keys : List Asm.Key} {scope : Asm.Scope}
+    {key : Asm.Key} {why : PrivAsm} :
+    (key, why) ∈ E.obligations keys scope ↔
+      key ∈ keys ∧ E.classify key scope = .PrivAsmTCB why := by
+  rw [obligations, List.mem_filterMap]
+  constructor
+  · rintro ⟨k, hk, eq⟩
+    cases h : E.classify k scope <;> simp [h] at eq
+    obtain ⟨rfl, rfl⟩ := eq
+    exact ⟨hk, h⟩
+  · rintro ⟨hk, h⟩
+    exact ⟨key, hk, by rw [h]⟩
+
 def AsmEnv.discharges (E : AsmEnv) (key : Asm.Key) (c : AsmContract) : Prop :=
   E.classify key .sequential = .IsaDischarged c
 

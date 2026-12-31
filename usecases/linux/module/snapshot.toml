@@ -208,3 +208,20 @@ _raw_spin_unlock_irqrestore = "74167abf4dd39fb2e1de0057f1057430b16af7a2dfd4753b4
 counter = "@__preempt_count"
 slow = "queued_spin_lock_slowpath"
 save = '# __raw_save_flags\0A\09pushf ; pop $0'
+
+[notifier]
+chain = "@reboot_notifier_list"
+head = 32
+next = 8
+
+[kernel."kernel/reboot.c"]
+kernel_restart_prepare = "5334d23ef8ad5ed625421e41573673f84bb5e5caadcbed41041fcca34af7922e"
+kernel_shutdown_prepare = "2f556ed62e6bb6ef055dae21beded6f2948254101105dcd154e384080bf7e3dd"
+register_reboot_notifier = "2da0236776ee15e5d67633f50151fd3052d07c06e197e526e6da2e5ad79a4a6b"
+unregister_reboot_notifier = "a47ac2a8e03a2ebae97c0c36a6729b2a12cf1cd2edb509d87193a388da6434d2"
+
+[kernel."kernel/notifier.c"]
+blocking_notifier_chain_register = "132d02f1df29dacb6ba7e95b7f97a9885f33e38209780d7d887a11d45e208857"
+__blocking_notifier_chain_register = "cdea2fd74ce247726a6a879c97bc0f17f21fb20a49c1c8ca32766acd6c2db7cd"
+blocking_notifier_chain_unregister = "029438410fc3018da5249354bbea66262bd380b05b57e635971a4e74a169023e"
+blocking_notifier_call_chain = "6a61533cc68f0fde5f2b08ce9a52d79f7463f13454b00606d3e0275cc702bb88"

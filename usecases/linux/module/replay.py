@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT / "tools"))
 import kernel_extract as llvm
 import kernel_flow as flow
 import inode
+import notifier
 import procfs
 import spin
 import timer as timer_ir
@@ -166,6 +167,7 @@ def module_layout(text):
     spec = SPEC["buffer"]
     debug = llvm.DebugFields(text.splitlines())
     timer_ir.fields(debug, SPEC["timer"], kernel=False)
+    notifier.fields(debug, SPEC["notifier"], kernel=False)
     ops = re.search(r"^@snapshot_ops = internal constant %struct.proc_ops [{] (.*) }", text, re.M)
     require(ops, "missing proc_ops")
     slots = [s.strip() for s in llvm.split_top(ops[1])]
@@ -190,7 +192,7 @@ def module(text):
     require("@reads = internal unnamed_addr global i32 0," in text and
             r'@.str = private unnamed_addr constant [9 x i8] c"snapshot\00"' in text,
             "initial values")
-    require("@reboot_hook = internal global %struct.notifier_block { ptr @on_reboot," in text
+    require("@reboot_hook = internal global %struct.notifier_block { ptr @on_reboot, ptr null, i32 0 }," in text
             and functions[callbacks["ioctl"]]["pnames"][-1] == "%buf", "callback tables")
     module_layout(text)
     require("%struct.proc_ioctl_arg = type { i32, i32, i32 }" in text and
@@ -427,7 +429,8 @@ def kernel(build, out):
     database = json.loads((build / "compile_commands.json").read_text())
     functions = {}
     for source, expected in SPEC["kernel"].items():
-        [entry] = [e for e in database if e["file"].endswith("/" + source)]
+        target = (build / "source" / source).resolve()
+        [entry] = [e for e in database if Path(e["file"]) == target]
         args = [t for t in shlex.split(entry["command"]) if not t.startswith("-Wp,-MMD")]
         path = out / (Path(source).stem + ".ll")
         rc, err = llvm.emit_ll(shlex.join(args + ["-fno-discard-value-names"]), build, path)
@@ -438,6 +441,8 @@ def kernel(build, out):
             inode.tables(text)
         elif source == "kernel/time/timer.c":
             timer_ir.fields(llvm.DebugFields(text.splitlines()), SPEC["timer"], kernel=True)
+        elif source in ("kernel/notifier.c", "kernel/reboot.c"):
+            notifier.fields(llvm.DebugFields(text.splitlines()), SPEC["notifier"], kernel=True)
         elif source == "kernel/locking/spinlock.c":
             [rsp] = re.findall(r'^(![0-9]+) = !\{!"rsp"\}$', text, re.M)
         for fn in llvm.iter_functions(text):
@@ -451,7 +456,7 @@ def kernel(build, out):
             require(hashlib.sha256(body.encode()).hexdigest() == expected[name],
                     f"review {source}:{name} before reusing its contract")
             if source in ("fs/proc/generic.c", "kernel/time/timer.c",
-                          "kernel/locking/spinlock.c") or name in (
+                          "kernel/locking/spinlock.c", "kernel/reboot.c", "kernel/notifier.c") or name in (
                     "proc_alloc_inode", "proc_get_inode", "proc_free_inode"):
                 functions[name] = fn
             elif name == "proc_reg_unlocked_ioctl":
@@ -489,6 +494,7 @@ def kernel(build, out):
                       procfs.project(functions, SPEC, dispatch),
                       inode.project(functions, SPEC),
                       timer_ir.project(functions, SPEC["timer"]),
+                      notifier.project(functions, SPEC["notifier"]),
                       spin.project(functions, SPEC["irqsave"], "metadata " + rsp),
                       f"def routing : Buffer.Routing := ⟨cfg_proc, {tests}⟩",
                       f"def extracted : Rundown.Protocol := ⟨cfg_removal, {values}⟩"])
@@ -541,8 +547,9 @@ def compile_case(build, out, case, linked, symbols):
 
 
 def certificate(graph, cases):
-    lines = ["import Buffer", "import Inode", "import Timer", "import Spin",
+    lines = ["import Buffer", "import Inode", "import Timer", "import Spin", "import Hook",
              "open Snapshot Klean.Flow", graph,
+             "theorem hooks_match : hooks = Hook.reviewed := by decide",
              "theorem irq_match : irq = Spin.reviewed := by decide",
              "theorem timer_match : timers = Timer.reviewed := by decide",
              "theorem register_match : registration = Entry.register := by decide",
@@ -688,7 +695,32 @@ theorem {name} :
 """)
     names.extend(["buffer_result", "buffer_copy", "no_copy_in",
                   "timer_match", "timer_locks", "timer_shutdown", "irq_match", "nested_lock"])
-    lines.append("""/-- The timer runs in softirq context. The ioctl has already entered
+    names.extend(["hooks_match", "hook_locked", "hook_shutdown"])
+    lines.append("""theorem hook_locked {bs} (walk : WalkFrom hooks.read.graph 0 bs)
+    (callback : bs.getLast! = 3) :
+    foldEffects hooks.read.graph bs.dropLast [] = some ["read"] := by
+  rw [hooks_match] at walk ⊢
+  exact Hook.during_call walk callback
+
+/-- Both procfs failure and normal unload release the hook before
+    synchronous timer shutdown. The write lock excludes readers. -/
+theorem hook_shutdown {t ds u n active} (ahead : Nat)
+    (path : t ∈ goodData.errors ++ [goodData.success ++ goodData.exitTrace])
+    (armed : "acq:hook" ∈ t)
+    (init : Entry.run hooks.add Hook.fresh 0 [] ds = some (10,u))
+    (finish : "rel:hook" ∈ t → Hook.Reach hooks false n active) :
+    u = Hook.published ∧ Hook.search hooks ahead = some (14,Hook.removed) ∧
+    t.count "rel:hook" = 1 ∧ t.drop (t.length - 4) =
+      ["rel:hook","rel:timer","rel:dev","rel:label"] ∧ active = 0 := by
+  have paths : ∀ a ∈ goodData.errors ++ [goodData.success ++ goodData.exitTrace],
+      "acq:hook" ∈ a → "rel:hook" ∈ a ∧ a.count "rel:hook" = 1 ∧
+      a.drop (a.length - 4) = ["rel:hook","rel:timer","rel:dev","rel:label"] := by decide
+  obtain ⟨released, once, order⟩ := paths t path armed
+  rw [hooks_match] at init finish ⊢
+  exact ⟨Hook.registered init, Hook.unlinked ahead, once, order,
+    Hook.drained (finish released) rfl⟩
+
+/-- The timer runs in softirq context. The ioctl has already entered
     its RCU section. Each supplies a nonzero outer preemption depth. -/
 theorem nested_lock {won ds t us u d} (before after : Bool) (flags : BitVec 64)
     (live : 0 < d) (room : d + 1 < 2^63)
@@ -792,11 +824,11 @@ theorem no_copy_in (q s) : ¬Buffer.Reach routing goodData q 17 s := by
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  let audit ← Klean.auditProofModules [`Snapshot, `Rundown, `Buffer, `Entry, `Reclaim, `Inode, `Timer, `Spin]
+  let audit ← Klean.auditProofModules [`Snapshot, `Rundown, `Buffer, `Entry, `Reclaim, `Inode, `Timer, `Spin, `Hook]
   IO.println audit.summary
   for n in [%s] do
     unless Klean.constantOk env n do throwError "AxiomGate failed for {n}"
-  IO.println "AxiomGate ok (procfs, timer, IRQ and three compiled projections)"
+  IO.println "AxiomGate ok (procfs, timer, IRQ, notifier and three compiled projections)"
 """ % ", ".join("``" + n for n in names))
     return "\n".join(lines)
 
@@ -821,7 +853,7 @@ def main():
     lean_path = subprocess.check_output(["lake", "env", "printenv", "LEAN_PATH"],
                                         cwd=ROOT, text=True).strip()
     env = dict(os.environ, LEAN_PATH=str(out) + os.pathsep + lean_path)
-    for name in ("Snapshot", "Rundown", "Buffer", "Entry", "Reclaim", "Inode", "Timer", "Spin"):
+    for name in ("Snapshot", "Rundown", "Buffer", "Entry", "Reclaim", "Inode", "Timer", "Spin", "Hook"):
         subprocess.run(["lean", "-o", out / f"{name}.olean", f"{name}.lean"],
                        cwd=HERE, env=env, check=True)
     subprocess.run(["lean", proof], cwd=ROOT, env=env, check=True)

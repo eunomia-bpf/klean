@@ -24,7 +24,7 @@ python3 usecases/linux/module/replay.py "$BUILD" "$out"
 ```
 
 To check the standalone statements without a kernel tree, compile
-the imports in dependency order. `Inode`, `Timer` and `Spin` use `Entry`.
+the imports in dependency order. `Inode`, `Timer`, `Spin` and `Hook` use `Entry`.
 These files are outside the default Lake library targets.
 
 ```sh
@@ -39,6 +39,7 @@ lean -o "$out/Reclaim.olean" Reclaim.lean
 lean Inode.lean
 lean Timer.lean
 lean Spin.lean
+lean Hook.lean
 ```
 
 The tested kernel was Linux 7.4.0+ at
@@ -95,6 +96,20 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
   unqueued, with no running callback and a null function. Witnesses cover
   cancellation and two busy retries. Reversing only the second sign test
   permits a return during the callback.
+- **Reboot notification.** Replay checks that the registration, restart,
+  shutdown and removal calls use the same blocking notifier chain. For
+  a fresh hook after boot, registration saves the successor before publishing
+  the node under the write semaphore. `Hook.lean` follows the unregistration
+  loop for any number of preceding nodes, including a head match. It
+  checks the splice before the write unlock. Both procfs creation failure
+  and normal unload unregister the hook exactly once before timer shutdown.
+- **Callbacks racing removal.** A notifier may observe a nonempty chain
+  before taking the read semaphore. The traversal starts from a second
+  load under the lock. Flow checks the read hold at every indirect call,
+  including loop iterations. A writer excludes all readers. Once the
+  unique hook is unlinked, no call to it remains active, even if a
+  delayed reader enters later. Removing the locked reload from the
+  protocol permits a stale call after removal.
 - **User copy.** Linux delegates the copy to `proc_reg_unlocked_ioctl`
   in `fs/proc/inode.c`. For command `0x80087301` the table specifies no
   input and eight output bytes. Replay traces the two i32 writes back
@@ -199,9 +214,9 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
 ## Trust boundary
 
 `Replay.lean` records the projected evidence and names each module build
-theorem with the SHA-256 of its artifact. AxiomGate checks 76 standalone
-statements and 31 fresh projection theorems. Replay also audits every
-declaration in the eight imported proof files. Only after replay and a final
+theorem with the SHA-256 of its artifact. AxiomGate checks 84 standalone
+statements and 34 fresh projection theorems. Replay also audits every
+declaration in the nine imported proof files. Only after replay and a final
 digest comparison does the script write `verified.sha256`. Keep the digest
 with a trusted build record. The digest identifies the checked bytes. It
 does not authenticate their origin.
@@ -247,6 +262,13 @@ The proof does not establish eventual return. The IRQ proof assumes the
 x86 instruction effects, a nonblocking queued lock slow path, and a stable
 outer preemption count with room for the increment below 2⁶³. A nonzero
 outer count applies in timer softirq context and inside the ioctl's RCU
-section. It is not required of the reboot notifier. Notifier drainage,
-arbitrary indirect calls, user address validity and the full kernel remain
-outside this proof.
+section. It is not required of the reboot notifier.
+
+The notifier proof assumes execution after `SYSTEM_BOOTING`, when both
+writers use the semaphore. It assumes a fresh unique hook, a well-formed
+chain, a stable callback and no independent removal or re-registration.
+Other hooks may change the position of this hook. The proof relies on
+read/write exclusion, synchronous calls and coherent list traversal from
+the locked reload. It does not cover the lockless boot path. Arbitrary
+indirect calls, user address validity and the full kernel remain outside
+this proof.

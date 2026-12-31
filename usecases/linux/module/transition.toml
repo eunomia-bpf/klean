@@ -1,0 +1,14 @@
+flow_pack = "safety.toml"
+
+[teardown]
+function = "teardown"
+free = ["kfree", "*@label"]
+
+[readers]
+proc = { sync = ["proc_remove", "*@entry"] }
+timer = { sync = ["timer_shutdown_sync", "*@timer"] }
+
+[callbacks]
+callback = ["acq:raw", "acq:rcu_read", "acq:reference"]
+previous_locked = ["acq:raw"]
+replacement_locked = ["acq:raw"]

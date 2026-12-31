@@ -7,9 +7,11 @@ import Solver.Llvm.Syntax
 import Solver.Llvm.Memory
 import Solver.Llvm.Semantics
 import Solver.Llvm.Summary
+import Solver.Llvm.Buffer
 import Solver.Llvm.Equiv
 import Solver.Lifecycle
 import Solver.Lifecycle.Protocol
+import Solver.Lifecycle.Drain
 import Solver.Isa
 import Solver.Tactics.BitArith
 import Solver.Tactics.NonVacuity

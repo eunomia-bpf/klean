@@ -1,0 +1,46 @@
+flow_pack = "callbacks.toml"
+
+[teardown]
+function = "cleanup_module"
+free = ["kfree", "*@label"]
+
+[readers]
+proc = { sync = ["proc_remove", "*@entry"] }
+notifier = { sync = ["unregister_reboot_notifier", "@reboot_hook"] }
+timer = { sync = ["timer_shutdown_sync", "@reset_timer"] }
+
+# Match both the output and the input operand of the read-modify-write.
+[templates]
+perCpuEnter = ["incq %gs:$0", "@__preempt_count", "@__preempt_count"]
+perCpuLeave = ["decq %gs:$0", "@__preempt_count", "@__preempt_count"]
+localEnter = ["incq $0", "@__preempt_count", "@__preempt_count"]
+localLeave = ["decq $0", "@__preempt_count", "@__preempt_count"]
+
+[callbacks]
+cleanup_module = ["rel:device", "rel:label"]
+reset_count = ["acq:lock", "rel:lock"]
+on_reboot = ["acq:lock", "rel:lock"]
+snapshot_ioctl = ["acq:lock", "rel:lock", "ban:lock"]
+settle = ["ban:lock"]
+
+# Byte counts are [available, initialized on entry, required on return].
+# The caller supplies live storage and the initialized string pointer.
+[buffers.snapshot_ioctl]
+"arg:2" = [8, 0, 8]
+"*@label" = [1, 1, 0]
+"@reads" = [4, 4, 0]
+
+[buffers.on_reboot]
+"@reads" = [4, 4, 0]
+
+[buffers.reset_count]
+"@reads" = [4, 4, 0]
+
+[setup]
+function = "init_module"
+
+[setup.acquire]
+kstrdup = { on = "nonnull", resource = "label" }
+alloc_chrdev_region = { on = "zero", resource = "device" }
+register_reboot_notifier = { on = "zero", resource = "notifier" }
+proc_create = { on = "nonnull", resource = "proc" }

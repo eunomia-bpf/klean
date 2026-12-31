@@ -1,0 +1,20 @@
+profiles = ["minimal-boot", "no-bpf", "up", "up-no-bpf", "preempt-rt",
+            "preempt-rt-no-bpf", "up-preempt-rt", "up-preempt-rt-no-bpf"]
+protocol = "../module/drain.toml"
+callback = "snapshot_ioctl"
+paths = { success = 1, failure = 4 }
+
+[[mode]]
+when = { CONFIG_PREEMPT_RT = true }
+resource = "rcu"
+blocks = 1
+
+[[mode]]
+when = { CONFIG_PREEMPT_RT = false, CONFIG_SMP = true }
+resource = "percpu"
+blocks = 3
+
+[[mode]]
+when = { CONFIG_PREEMPT_RT = false, CONFIG_SMP = false }
+resource = "local"
+blocks = 3

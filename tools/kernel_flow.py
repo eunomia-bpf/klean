@@ -155,7 +155,11 @@ def main():
         return sorted(rel - acq)
 
     def dataflow(cfg, h0):
-        """Per-block invariant states via a worklist (O(|V|+|E|) states)."""
+        """Per-block sets of held states via a worklist.
+
+        Blocks may be reached with several entry states (early returns before a
+        lock, asm-wrapped unlock paths); states are merged per block.  States
+        that exceed a small bound are reported as `state-conflict`."""
         n = cfg["n"]
         succ = [[] for _ in range(n)]
         for a, b in cfg["edges"]:
@@ -165,6 +169,7 @@ def main():
         for b, a in cfg["actions"]:
             if 0 <= b < n:
                 acts[b].append(a)
+
         def step_block(b, h):
             h = list(h)
             ret = False
@@ -179,29 +184,34 @@ def main():
                         return None, ret
                     h = [x for x in h if x != k]
             return tuple(sorted(h)), ret
-        inv = {}
+
+        inv = {cfg["entry"]: {tuple(sorted(h0))}}
+        wl = [cfg["entry"]]
         bad = None
-        def visit(b, h):
-            nonlocal bad
-            if b in inv:
-                if inv[b] != h and bad is None:
-                    bad = ("state-conflict", b)
-                return
-            if bad is not None:
-                return
-            inv[b] = h
-            h1, ret = step_block(b, h)
-            if h1 is None:
-                bad = ("release-unheld", b)
-                return
-            if ret:
-                leaked = [k for k in h1 if k not in h0]
-                if leaked:
-                    bad = ("leak:" + ",".join(leaked), b)
-                return
-            for s in succ[b]:
-                visit(s, h1)
-        visit(cfg["entry"], tuple(sorted(h0)))
+        while wl and bad is None:
+            b = wl.pop()
+            for h in list(inv[b]):
+                h1, ret = step_block(b, h)
+                if h1 is None:
+                    bad = ("release-unheld", b)
+                    break
+                if ret:
+                    leaked = [k for k in h1 if k not in h0]
+                    if leaked:
+                        bad = ("leak:" + ",".join(leaked), b)
+                        break
+                    continue
+                for s in succ[b]:
+                    cur = inv.get(s)
+                    if cur is None:
+                        inv[s] = {h1}
+                        wl.append(s)
+                    elif h1 not in cur:
+                        if len(cur) >= 64:
+                            bad = ("state-conflict", s)
+                            break
+                        cur.add(h1)
+                        wl.append(s)
         return inv, bad
 
     def py_balance_leak(cfg):

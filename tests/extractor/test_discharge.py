@@ -66,16 +66,22 @@ class DischargeTest(unittest.TestCase):
                             "--mapping", index, "--lean-dir", work], check=True)
             data = json.loads(report.read_text())
             self.assertEqual(data["counts"], {"sites": 19, "emptyMemoryClobber": 1,
-                                              "x86lean": 9, "LNSym": 4, "PrivAsmTCB": 5})
+                                              "x86lean": 11, "LNSym": 4, "PrivAsmTCB": 2,
+                                              "emptyRegister": 0, "x86System": 1})
             self.assertEqual(data["through_first_callbr"]["sites"], 17)
-            self.assertEqual(data["certificates"], 12)
+            self.assertEqual(data["certificates"], 15)
             mapped = [json.loads(line) for line in index.read_text().splitlines()]
             self.assertEqual(len(mapped), len(rows))
-            self.assertEqual(data["functions"], {"with_sites": 2, "with_residual": 2,
-                                                 "all_sites_discharged": 0})
+            self.assertEqual(data["functions"], {"with_sites": 2, "with_residual": 1,
+                                                 "all_sites_discharged": 1})
             self.assertEqual(mapped[2]["instruction"], mapped[3]["instruction"])
             self.assertNotEqual(mapped[2]["site_sha256"], mapped[3]["site_sha256"])
-            self.assertEqual(mapped[9]["reason"], "callbr")
+            self.assertEqual(mapped[9]["cfg"][0]["successors"], ["%exit"])
+            self.assertEqual(mapped[9]["llvm_successors"], ["%fall", "%exit"])
+            self.assertEqual(mapped[10]["category"], "x86System")
+            self.assertEqual(data["platform_obligations"], {"cli": 1})
+            self.assertEqual(data["coverage"]["ClosedForProperty"], 0)
+            self.assertEqual(sum(data["residual_debt"].values()), 2)
             evidence = data["instructions"]
             gs, xadd, arm = [evidence[mapped[i]["instruction"]] for i in (1, 2, 12)]
             self.assertIn("seg := some .gs", gs["instr"])
@@ -147,6 +153,53 @@ class DischargeTest(unittest.TestCase):
                         [row("a", "unknown"), *current[1:]]):
             with self.assertRaises(ValueError):
                 D.compare_mapping(prior, changed)
+
+    def test_control_and_platform_boundaries(self):
+        row, = extract('call void asm sideeffect "call Entry_${0:c}", "i"(i32 8)')
+        paths = D.project(row, "call")
+        self.assertEqual(paths[0][1]["callee"], "Entry_8")
+        self.assertEqual(paths[0][1]["continuation"], row["index"] + 1)
+        for text in ("call *%rax", "call Other; ret", "call Entry_${1:c}"):
+            with self.assertRaises((ValueError, IndexError)):
+                D.project(dict(row, text=text), "call")
+        jump = extract(X86)[9]
+        for text in ("jmp ${1:l}", "jmp 9f", "jmp ${0:l}; ud2",
+                     'jmp ${0:l}; .pushsection .variant,"ax"; .byte 0; .popsection'):
+            with self.assertRaises(ValueError):
+                D.project(dict(jump, text=text), "callbr")
+        with self.assertRaises(ValueError):
+            D.project(dict(jump, successors=["%only"]), "callbr")
+        for text in ("sti; hlt", "cli; nop", "rdmsr", "mov %cr3, $0"):
+            with self.assertRaises(ValueError):
+                D.project(dict(extract(X86)[10], text=text), "cli")
+
+    def test_all_paths_and_ledger(self):
+        row, = extract('call void asm sideeffect "call Label", ""()')
+        text = 'call Label; .pushsection .variant,"ax"; lfence; .popsection'
+        call = dict(row, text=text)
+        with self.assertRaises(ValueError):
+            D.project(dict(row, text=text.replace("lfence", "unknown")), "alternatives")
+        tied, = extract('%r = call i32 asm "", "=r,0"(i32 %v)')
+        raw, = extract('call void asm sideeffect "wrmsr", "{cx},{ax},{dx}"(i32 1,i32 2,i32 3)')
+        rows = [call, tied, raw, dict(row, text="ud2")]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            source = [json.dumps(r) + "\n" for r in rows]
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(source, work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["counts"][D.TCB], 0)
+            self.assertEqual(report["callee_obligations"], {"Label": 1})
+            self.assertEqual(len(index[0]["cfg"]), 2)
+            self.assertTrue(index[1]["cfg"][0]["tied_output"])
+            self.assertEqual(index[2]["cfg"][0]["exception_delivery"], "external")
+            self.assertEqual(index[3]["cfg"][0]["trap"], "UD")
+            prior = [json.dumps(dict(r, category=D.TCB)) for r in index] * 17
+            words = []
+            D.compare_mapping(prior, list(map(json.dumps, index)) * 17, words)
+            self.assertEqual(words, [[2**64 - 1, 0], [15, 0]])
+            D.check_masks(words, work)
 
     def test_reject_incomplete_or_mismatched_encoding(self):
         case = D.Case("x86_64", "nop", ".nop none")

@@ -15,6 +15,7 @@ import tomllib
 PACKAGE = Path(__file__).resolve().parents[1]
 ROOT = PACKAGE.parents[1]
 PIN = json.loads((PACKAGE / "linux-pin.json").read_text())
+PROFILES = [*PIN["fragments"], *PIN["combinations"]]
 CONFIG = tomllib.loads((PACKAGE / "klean.toml").read_text())
 
 
@@ -36,7 +37,7 @@ def profile_fragments(profile):
     paths = fragments()
     selected = [paths["minimal-boot"]]
     if profile != "minimal-boot":
-        selected.append(paths[profile])
+        selected.extend(paths[name] for name in PIN["combinations"].get(profile, [profile]))
     return selected
 
 
@@ -224,7 +225,7 @@ def main():
     source.add_argument("--linux-src", type=Path, help="existing clean Linux checkout")
     source.add_argument("--fetch", type=Path, help="new external directory for source and build")
     parser.add_argument("--build-dir", type=Path, help="existing LLVM build (read only)")
-    parser.add_argument("--profile", choices=PIN["fragments"], action="append",
+    parser.add_argument("--profile", choices=PROFILES, action="append",
                         help="check a profile, repeat with --fetch to rebuild in sequence")
     parser.add_argument("--initrd", type=Path, help="static BusyBox initramfs")
     parser.add_argument("--jobs", type=int, choices=range(1, 5), default=2)

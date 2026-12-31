@@ -12,5 +12,11 @@
     "up": "934cf57c2bb32d7bc83c5ad07c3bee9c616f4489baa68d59452b959cfd0ecdf7",
     "preempt-rt": "c83e3d1cb4cd7e41ffec18539c097ebee1273fab6a84642ea2d21b875a85093a",
     "no-bpf": "32e9effebaa36f053ef1362d88da448c376c64c691133e268a403d23ec2fa820"
+  },
+  "combinations": {
+    "up-preempt-rt": ["up", "preempt-rt"],
+    "up-no-bpf": ["up", "no-bpf"],
+    "preempt-rt-no-bpf": ["preempt-rt", "no-bpf"],
+    "up-preempt-rt-no-bpf": ["up", "preempt-rt", "no-bpf"]
   }
 }

@@ -1,6 +1,6 @@
 # Technical Design (`DESIGN.md`)
 
-**Status:** Frozen v1.1 (2026-12-31)
+**Status:** Frozen v1.2 (2026-12-31)
 **Supersedes:** Legacy `docs/architecture.md`, `docs/m1.md`, `docs/roadmap.md`
 **Companion Documents:** [STORY.md](STORY.md) · [DECISIONS.md](DECISIONS.md) · [TRUSTBASE.md](TRUSTBASE.md)
 
@@ -147,11 +147,12 @@ exit = ["<r1>"]                        # resources expected held on normal retur
   1. **Multi-resource state vectors**: Track arbitrary named resources (e.g. `raw_spinlock`, `spinlock`, `irq_depth`, `rcu_depth`, `refcount:<T>`, POSIX `fd`/`mutex`) simultaneously with explicit nest-depth and ordering rules declared in `pack.toml`.
   2. **Branch-guarded edge transitions**: Lift `icmp`/`br` polarity on `cond_acquire` calls (`trylock`, `IS_ERR`, `!= NULL`) onto typed CFG edge actions so success/failure branches carry distinct incoming states inside the same kernel-checked `checkInv` proof.
   3. **Bottom-up interprocedural summary inference**: Compute callee `(pre_held, post_delta, may_sleep, cond_effects)` in reverse topological SCC order from extracted IR and discharge each function compositionally against callee summaries (no manual helper tables).
+  4. **Whole-graph extensions over the same Flow IR**: Static lock-order DAG acyclicity (AB-BA deadlock freedom), CFG dominance of capability/security checks (`capable`/`security_*`), and worst-case static call-graph stack-frame upper bounds (`alloca` sum <= stack limit).
 
 ### Engine 2: Kernel-Sound LLVM Abstract Interpreter & Bounded Termination (`solver/Solver/Llvm/`)
 - **Current verified core**: Total structurally recursive `layout`/`fieldOffset` (`Memory.lean`, byte-level initialization tracking), total fuel-indexed UB-trapping `runFn`/`evalBinop` (`Semantics.lean`), ranked call-graph constant summaries (`Summary.lean`), and native-Clang differential test harness (`tests/llvm/`).
 - **Frozen upgrade path (`solver/Solver/Llvm/Abstract.lean` & `Termination.lean`)**:
-  1. Define a reusable lattice `AbsVal = Interval (lo hi : Int) × KnownBits (mask val : Nat) × PtrBounds` and `AbsMem` (per-block allocation size + initialized byte range).
+  1. Define a reusable lattice `AbsVal = Interval (lo hi : Int) × KnownBits (mask val : Nat) × PtrState (Null | ErrPtr | ValidPtr bounds) × Taint (Kernel | UserSpace)` and `AbsMem` (per-block allocation size + initialized byte range, catching uninitialized stack reads, `copy_to_user` infoleaks, missing `IS_ERR` checks, and direct `__user` dereferences).
   2. Implement a total abstract evaluator `absEvalFn` with widening on loop headers.
   3. Prove **once** in Lean: `theorem abstract_interp_sound : absSafe fn = true → ∀ args rt fuel, noArithmeticOrMemUB fn args rt fuel`.
   4. **Bounded Termination / Loop-Rank Checker (`Termination.lean`)**: Verify that loops on `.ko` callback/IRQ paths (and bounded C helpers) carry a strictly decreasing non-negative induction rank / explicit upper bound, proving guaranteed termination (`∃ fuel, terminates fn args fuel`) without hanging a CPU—matching eBPF's termination guarantee for unmodified C.
@@ -173,7 +174,14 @@ exit = ["<r1>"]                        # resources expected held on normal retur
 
 ---
 
-## 5. Trust Base, Guardrails, and CI Enforcement
+## 5. Verified Bug-Fix Patches (`patches/`)
+
+Confirmed real bugs found in unmodified upstream codebases are never hacked into the read-only source checkout. Instead, each confirmed fix is tracked as a standard unified diff under `patches/<target>/<NNN>-<slug>.patch` (indexed in `patches/README.md`) with:
+1. Pinned upstream SHA and exact `klean-extract` + `klean-solve` reproducer command showing the pre-patch finding;
+2. Ephemeral `/tmp` patch-apply verification confirming the failing property now passes and `old.ll` vs `new.ll` introduces no regression;
+3. Zero `.lean` files committed under `patches/` (enforced by `scripts/check_generic_only.py`).
+
+## 6. Trust Base, Guardrails, and CI Enforcement
 
 Every push and pull request is gated by `.github/workflows/ci.yml`:
 
@@ -191,7 +199,7 @@ Every push and pull request is gated by `.github/workflows/ci.yml`:
 
 ---
 
-## 6. Frozen Milestones & Quantified Acceptance Criteria
+## 7. Frozen Milestones & Quantified Acceptance Criteria
 
 | Milestone | Scope | Frozen Acceptance Criteria (Zero Hand-Written Usecase Lean) |
 | --- | --- | --- |

@@ -138,9 +138,17 @@ targets = ["critical.c"]
 Run from the project root. Use a trusted compilation database with Clang
 `command` or `arguments` entries. The verifier replays each selected C command
 in its recorded directory, sends IR to stdout and strips Kbuild dependency
-outputs. Set `targets = []` for every C entry. Explicit C targets match the
-database file spelling or a path from the project root. An all-`.ll` list
-instead reads those files directly through LLVM `opt` without a database.
+outputs. It checks that Clang's IR `source_filename` matches the selected
+input. A file passed only through `-include` cannot supply that match.
+An all-`.ll` list reads those files directly through LLVM `opt` without a
+database.
+
+Set `targets = []` to check every C entry. Explicit C targets resolve from
+the project root. If the file does not exist there, the exact `file` spelling
+in the database can select a single source path. For example, if two build
+directories each record `unit.c`, use `left/unit.c` or `right/unit.c` to
+disambiguate. The verifier keeps the source symlink name for relative
+includes and checks every recorded build configuration of a selected path.
 
 For a Linux build, point `KLEAN_LLVM_BUILD_DIR` at the directory containing
 `compile_commands.json`. This also selects LLVM for a discovery config with

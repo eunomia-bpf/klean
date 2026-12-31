@@ -124,7 +124,10 @@ exit:
 
         cfg = project(ir)
         assert cfg["edges"] == [(0, 1), (0, 2), (1, 2)]
-        reports.append((rt, {"bpf_map_free_id": cfg}))
+        graphs = {"bpf_map_free_id": cfg}
+        conflicts = idr.atomic_conflicts(rt, graphs)
+        assert conflicts == ({"bpf_map_free_id": [0, 1]} if rt else {})
+        reports.append((rt, graphs, conflicts))
         for before, after, error in [
             (take, take.replace("@map_idr_lock", "@prog_idr_lock"), "acquisition"),
             ("@map_idr,", "@link_idr,", "ID access"),
@@ -138,6 +141,9 @@ exit:
             with checks.assertRaisesRegex(ValueError, "IRQ flags"):
                 project(ir.replace("i64 %flags", "i64 0"))
         else:
+            skipped = dict(cfg, edges=[(0, 2), (1, 2)])
+            with checks.assertRaisesRegex(ValueError, "direct path"):
+                idr.atomic_conflicts(rt, {"bpf_map_free_id": skipped})
             disable = "call void @__local_bh_disable_ip(i64 1, i32 512)"
             enable = "call void @__local_bh_enable_ip(i64 1, i32 512)"
             link = ir.replace(take, disable + "\n  " + take).replace(drop, drop + "\n  " + enable)
@@ -147,7 +153,9 @@ exit:
                 project(link.replace("enable_ip(i64 1", "enable_ip(i64 2"))
     assert reports[0][1] == reports[1][1]
     with checks.assertRaisesRegex(ValueError, "both RT and non-RT"):
-        idr.prove([reports[0], (True, {})])
+        idr.prove([reports[0], (True, {}, {})])
+    with checks.assertRaisesRegex(ValueError, "without an ID graph"):
+        idr.prove([*reports, (True, {}, {"missing": [0]})])
     if lean:
         idr.prove(reports)
 

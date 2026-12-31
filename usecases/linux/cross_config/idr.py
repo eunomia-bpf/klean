@@ -92,21 +92,45 @@ def extract(work, commands, options):
     return graphs
 
 
+def atomic_conflicts(rt, graphs):
+    """Find entry walks to blocking acquisitions with a raw lock held or IRQs masked."""
+    rules = replay.PACK["preempt_rt"] if rt else replay.PACK
+    if not rules["resources"]["plain"].get("may_sleep"):
+        return {}
+    paths = {}
+    for name, cfg in graphs.items():
+        # The pinned helpers take the lock on entry or one branch away.
+        entry = cfg["entry"]
+        lock, = (b for b, action in cfg["actions"] if action == "lock")
+        if entry == lock:
+            paths[name] = [entry]
+        elif (entry, lock) in cfg["edges"]:
+            paths[name] = [entry, lock]
+        else:
+            raise ValueError(f"{name}: expected a direct path to the ID lock")
+    return paths
+
+
 def prove(reports):
-    if {rt for rt, graphs in reports if graphs} != {False, True}:
+    if {rt for rt, graphs, _ in reports if graphs} != {False, True}:
         raise ValueError("both RT and non-RT ID graphs are required")
     source = [(replay.HERE / "Idr.lean").read_text(), "open Klean.Flow LinuxIdr"]
-    for i, (rt, graphs) in enumerate(reports):
+    for i, (rt, graphs, conflicts) in enumerate(reports):
+        if conflicts.keys() - graphs.keys():
+            raise ValueError("atomic conflict without an ID graph")
         for name, cfg in graphs.items():
             key = f"{i}_{name}"
             shape = SPEC["functions"][name][3]
             mode = str(rt).lower()
+            path = f"(some {conflicts[name]})" if name in conflicts else "none"
             source.append(kernel_flow.lean_cfg(key, cfg))
             source.append(f"""
-theorem replay_{key} : Safe (lower {mode} cfg_{key}) := by
+theorem replay_{key} :
+    Safe (lower {mode} false cfg_{key}) [] ∧
+    AtomicResult (lower {mode} true cfg_{key}) {path} := by
   have matchGraph : cfg_{key} = graph .{shape} := by rfl
   rw [matchGraph]
-  exact safe .{shape} {mode}
+  exact ⟨safe .{shape} {mode}, atomicResult .{shape} {mode}⟩
 
 open Lean in
 #eval show CoreM Unit from do

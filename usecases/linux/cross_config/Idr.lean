@@ -24,58 +24,102 @@ def graph : Shape → Cfg
             (3, 5), (4, 3), (4, 6), (5, 6), (5, 7), (6, 1), (6, 7)],
      [(0, "lock"), (0, "access"), (6, "access"), (7, "unlock"), (7, "ret")]⟩
 
-def token (rt : Bool) := if rt then "plain" else "spinlock"
+/- A raw lock or masked IRQs at entry exclude sleep for the entire call.
+In that case reserve Flow's spinlock token for the caller and use a
+distinct ID lock token, even on non-RT. Releasing the ID lock must never
+discharge the caller's obligation or use it to justify an ID access. -/
+def initial (outer : Bool) : List String := if outer then ["spinlock"] else []
+
+def token (rt outer : Bool) := if rt || outer then "plain" else "spinlock"
 
 /- A guarded access consumes and immediately restores the one lock token.
 This is a precondition check, with no physical unlock or new sleep site. -/
-def effects (rt : Bool) (event : String) : List String :=
-  let take := "acq:" ++ token rt
-  let drop := "rel:" ++ token rt
+def effects (rt outer : Bool) (event : String) : List String :=
+  let take := "acq:" ++ token rt outer
+  let drop := "rel:" ++ token rt outer
   match event with
   | "lock" => (if rt then ["sleep"] else []) ++ [take]
   | "access" => [drop, take]
   | "unlock" => [drop]
   | _ => [event]
 
-theorem access_requires_lock (rt : Bool) :
-    balanceListK [] (effects rt "access") = none ∧
-    balanceListK [token rt] (effects rt "access") = some [token rt] := by
-  cases rt <;> decide
+theorem access_requires_lock (rt outer : Bool) :
+    let held := token rt outer :: initial outer
+    balanceListK (initial outer) (effects rt outer "access") = none ∧
+    balanceListK held (effects rt outer "access") = some held := by
+  cases rt <;> cases outer <;> decide
 
-def lower (rt : Bool) (g : Cfg) : Cfg :=
+def lower (rt outer : Bool) (g : Cfg) : Cfg :=
   { g with actions := g.actions.flatMap fun (b, a) =>
-      (effects rt a).map fun e => (b, e) }
+      (effects rt outer a).map fun e => (b, e) }
 
-def invariant (rt : Bool) (s : Shape) : Inv :=
+def invariant (rt outer : Bool) (s : Shape) : Inv :=
   Array.ofFn fun i : Fin (graph s).n =>
     some (match s with
-      | .removeId => []
-      | _ => if i.val == 0 then [] else [token rt])
+      | .removeId => initial outer
+      | _ => if i.val == 0 then initial outer else token rt outer :: initial outer)
 
-theorem checked (s : Shape) (rt : Bool) :
-    checkInv (lower rt (graph s)) (invariant rt s) = true := by
-  cases s <;> cases rt <;> decide
-
-def Safe (g : Cfg) : Prop :=
+def Safe (g : Cfg) (entry : List String) : Prop :=
   ∀ bs, WalkFrom g g.entry bs →
-    (∃ h, foldEffects g bs [] = some h) ∧ foldExcludes g bs [] = true ∧
-    (isExit g bs.getLast! = true → foldEffects g bs [] = some [])
+    (∃ h, foldEffects g bs entry = some h) ∧ foldExcludes g bs entry = true ∧
+    (isExit g bs.getLast! = true → foldEffects g bs entry = some entry)
 
-theorem safe (s : Shape) (rt : Bool) : Safe (lower rt (graph s)) := by
+theorem sound (s : Shape) (rt outer : Bool) (inv : Inv)
+    (h : checkInvH (lower rt outer (graph s)) inv (initial outer) = true) :
+    Safe (lower rt outer (graph s)) (initial outer) := by
   intro bs walk
-  have h := checked s rt
-  have bound : (lower rt (graph s)).entry < (lower rt (graph s)).n := by
-    change (graph s).entry < (graph s).n
-    cases s <;> decide
-  obtain ⟨ok, excl, exit⟩ := checkInv_sound _ _ h _ bs [] walk bound (checkInv_entry _ _ h)
+  have bound : (graph s).entry < (graph s).n := by cases s <;> decide
+  obtain ⟨ok, excl, exit⟩ :=
+    checkInvH_sound _ _ _ h _ bs _ walk bound (checkInvH_entry _ _ _ h)
   refine ⟨ok, excl, fun hx => ?_⟩
   obtain ⟨_, hf, rfl⟩ := exit hx
   exact hf
 
+theorem safe (s : Shape) (rt : Bool) : Safe (lower rt false (graph s)) [] := by
+  apply sound s rt false (invariant rt false s)
+  cases s <;> cases rt <;> decide
+
+/- The early return in free_id bypasses the lock even on RT. The other
+branch suffices to refute a universal guarantee for an atomic caller. -/
+theorem bypass :
+    let g := lower true true (graph .removeId)
+    WalkFrom g g.entry [0, 2] ∧ isExit g 2 = true ∧
+    foldExcludes g [0, 2] (initial true) = true ∧
+    foldEffects g [0, 2] (initial true) = some (initial true) := by
+  exact ⟨.step (by decide) (.here 2), by decide⟩
+
+def lockPath : Shape → List Nat
+  | .removeId => [0, 1]
+  | .iterate | .iterateLink => [0]
+
+def AtomicResult (g : Cfg) (conflict : Option (List Nat)) : Prop :=
+  match conflict with
+  | none => Safe g (initial true)
+  | some bs =>
+    WalkFrom g g.entry bs ∧ foldExcludes g bs (initial true) = false ∧
+    ¬ ∃ inv, checkInvH g inv (initial true) = true
+
+theorem atomicResult (s : Shape) (rt : Bool) :
+    AtomicResult (lower rt true (graph s)) (if rt then some (lockPath s) else none) := by
+  cases rt
+  · apply sound s false true (invariant false true s)
+    cases s <;> decide
+  · let g := lower true true (graph s)
+    have walk : WalkFrom g g.entry (lockPath s) := by
+      cases s
+      · exact .step (by decide) (.here 1)
+      · exact .here 0
+      · exact .here 0
+    have bad : foldExcludes g (lockPath s) (initial true) = false := by
+      cases s <;> decide
+    refine ⟨walk, bad, ?_⟩
+    rintro ⟨inv, h⟩
+    exact Bool.false_ne_true (bad.symm.trans (sound s true true inv h _ walk).2.1)
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  for c in [``access_requires_lock, ``checked, ``safe] do
+  for c in [``access_requires_lock, ``sound, ``safe, ``bypass, ``atomicResult] do
     unless Klean.constantOk env c do throwError "AxiomGate failed on {c}"
 
 end LinuxIdr

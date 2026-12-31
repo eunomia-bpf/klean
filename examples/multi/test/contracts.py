@@ -43,6 +43,7 @@ theorem caller_arity : VerifyBundle.Entry.EntrySrc.fn_caller.fnParams.length = 3
         assert "__builtin" not in summary and "__compcert_va" not in summary, summary
         totals = next(line for line in summary.splitlines() if line.startswith("Verified contracts:"))
         assert f"envspec: {totals}" in result.stdout
+        assert "__compcert_project: no selected contract" in result.stdout
         return summary
 
     posix = verify('env_packs = ["posix"]', "--update-store")

@@ -473,10 +473,14 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
     IO.println s!"wrote proof-store hashes for {fnHashes.size} functions"
   let entries := Frontend.Contracts.inventory packs externals
   IO.println s!"envspec: {Frontend.Contracts.totals entries}"
+  for e in entries do
+    if let .assumed reason := e.provenance then
+      IO.println s!"  {e.symbol}: {reason}"
   IO.println s!"verify ok: {mods.length} targets, {fnHashes.size} functions, 100% covered"
   -- concise summary
   let audit ← IO.FS.readFile auditPath
   let mut summary := "# klean verify summary\n\n" ++ audit ++
+    Frontend.Contracts.markdown packs entries ++ "\n## Target coverage\n" ++
     "\n| Target | Module | Fresh AST | Functions | Uncovered |\n|---|---|---|---|---|\n"
   for target in targets, m in mods do
     let count := (fnHashes.filter fun f => f.target == target).size

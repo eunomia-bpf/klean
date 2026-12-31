@@ -133,7 +133,16 @@ and `proofs/ast-hashes.json` in version control. Generated modules stay under
 of declared theorems and the axioms used across the proof bundle. AxiomGate
 checks every declaration in the proof modules, including unused helpers.
 Only references in source theorem statements count toward function coverage.
-The [multi-file example](examples/multi) demonstrates interface checks.
+
+The `proofs` directory is a Lean source root. In the
+[multi-file example](examples/multi/proofs), `Specs.lean` imports
+`Contracts.Add.Specs` and `Contracts.Hex.Specs` from separate subdirectories.
+Each directory and file stem forms one Lean identifier. You can omit the
+top-level module. Verification builds and audits every `.lean` file in the
+tree, even if no other proof imports it. Keep drafts outside this directory.
+Discovery skips `.git`, `.lake` and the generated verification workspace.
+It rejects repeated directories, including symlink cycles. The verifier
+reserves `VerifyBundle` for extracted modules and `MetaAudit` for the audit.
 
 For Csyntax, `verify` and `onboard` read both `arguments` arrays and quoted
 `command` strings in [compile_commands.json](examples/multi/compile_commands.json).

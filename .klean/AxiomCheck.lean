@@ -4,6 +4,8 @@ import Klean.Proofs.Posix
 import Klean.Lifecycle
 import Klean.Lifecycle.Protocol
 import Klean.Conformance
+import Klean.Flow
+import Klean.FlowCheck
 import Klean.Multi.Proofs
 import Klean.BpfLeanReal
 import EnvSpec.Asm
@@ -56,6 +58,16 @@ open Lean
     ``Klean.Lifecycle.full_lifecycle,
     ``Klean.Conformance.vectors_check,
     ``Klean.Conformance.vector_agrees,
+    ``Klean.Flow.checkInv_sound,
+    ``Klean.Flow.checkInv_step,
+    ``Klean.Flow.checkInv_exit,
+    ``Klean.FlowCheck.ok_balanced,
+    ``Klean.FlowCheck.leak_rejected,
+    ``Klean.FlowCheck.double_release_rejected,
+    ``Klean.FlowCheck.kCfg_leak_rejected,
+    ``Klean.FlowCheck.loop_balanced,
+    ``Klean.FlowCheck.grow_rejected,
+    ``Klean.FlowCheck.sleep_atomic_rejected,
     ``Klean.Lifecycle.readerStep_other,
     ``Klean.Lifecycle.releaseStep_other,
     ``Klean.Lifecycle.advanceStep_other,

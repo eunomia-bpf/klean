@@ -1,193 +1,56 @@
 import Lean
 
 /-!
-# `Klean.Flow`: CFG control-flow and resource-guard verification
+# `Klean.Flow`: CFG resource-guard verification
 
-A mirror of the production flow-qualifier layer for `Csyntax`/SSA control flow:
-a function is a control-flow graph over blocks, each block carrying a
-resource state.  The layers are
+A function is a finite control-flow graph over `n` blocks (`0 ≤ b < n`), each
+block carrying an ordered list of resource actions (`acq:<kind>`, `rel:<kind>`,
+`ret`).  The checker verifies an explicit per-block invariant certificate
+`inv : Array (Option (List String))`:
 
-* `Flow.Requires` — a guard/claim that must be established before a program
-  point and stays established along all paths;
-* `Flow.Guarded` — a resource (lock, RCU read section, refcount) is held at a
-  point;
-* `Flow.Excludes` — a bad state (double release, sleep-in-atomic) never occurs
-  at a point;
-* `Flow.MustReachBefore` — a release/cleanup dominates every exit of a scope.
+* `inv[entry]?` is `some []` (entry starts with no resources held);
+* for every block `b` with `inv[b] = some h`, executing the block's actions
+  (in order) never releases an unheld kind and never executes an action
+  excluded while holding that state (`sleep` while a spinlock or RCU read
+  section is held), yielding `some h'`;
+* if the block ends in `ret`, then `h' = []` (no leaked resource on any exit);
+* for every edge `(b, b')` from a block with `inv[b] = some h`, the
+  successor invariant is `inv[b'] = some h'` (exact agreement across all
+  converging arms and loop back-edges, with no loop unrolling).
 
-Two obligations are proved on the finite graph without unrolling loops:
-
-* `balanced` — the held-resource multiset returns to empty on every `ret`, from
-  the entry with empty state, along every acyclic walk (walks that repeat a
-  block are cut at the first repetition; for monotone acquire/release systems a
-  repeated block has a nonempty cycle delta, which is packaged as an side
-  condition).
-* `no_bad` — `Excludes` holds at every reachable point.
+All obligations are `Bool` comparisons over bounded loops (`List.all`,
+`Array.all`) over the finite graph, so `checkInv` is **total** and
+kernel-checkable by `decide`.
 -/
+
 namespace Klean.Flow
 
-/-- A finite CFG: block ids are `Nat`, the entry block is `entry`. -/
+/-- A finite CFG. -/
 structure Cfg where
+  /-- number of blocks (`0..n-1`) -/
   n : Nat
+  /-- entry block -/
   entry : Nat
   edges : List (Nat × Nat)
   actions : List (Nat × String)
   deriving Repr, Inhabited, DecidableEq
 
-/-- Blocks reachable from `entry` (listed by traversal; may contain repeats
-for cyclic graphs, the checker only inspects the set). -/
-partial def walk (cfg : Cfg) (fuel : Nat) (stack : List Nat) (seen : List Nat) :
-    List Nat :=
-  match fuel with
-  | 0 => seen
-  | fuel' + 1 =>
-      match stack with
-      | [] => seen
-      | b :: rest =>
-          if seen.contains b then walk cfg fuel' rest seen
-          else
-            let next := (cfg.edges.filter (fun e => e.1 == b)).map Prod.snd
-            walk cfg fuel' (next ++ rest) (b :: seen)
-
-def reachable (cfg : Cfg) : List Nat := walk cfg (cfg.n + 1) [cfg.entry] []
-
-/-- Actions executed at a block (in order). -/
+/-- Actions executed at block `b`, in order. -/
 def actionsAt (cfg : Cfg) (b : Nat) : List String :=
   (cfg.actions.filter (fun a => a.1 == b)).map Prod.snd
 
-/-- Resource balance of an action list, starting from `held`.
-`lock`/`unlock` (and `rcu_lock`/`rcu_unlock`, `mutex_lock`/`mutex_unlock`)
-add/remove; a release with nothing held is `none` (double release). -/
-def isRelease (a : String) : Bool :=
-  a == "release" || a == "rcu_unlock" || a == "mutex_unlock"
+/-- Outgoing successor blocks of `b`. -/
+def succs (cfg : Cfg) (b : Nat) : List Nat :=
+  (cfg.edges.filter (fun e => e.1 == b)).map Prod.snd
 
-def balanceStep (held : Nat) (a : String) : Option Nat :=
-  if a == "acquire" || a == "rcu_lock" || a == "mutex_lock" then some (held + 1)
-  else if isRelease a then
-    if held == 0 then none else some (held - 1)
-  else some held
-
-def balanceList (held : Nat) (acts : List String) : Option Nat :=
-  match acts with
-  | [] => some held
-  | a :: rest =>
-      match balanceStep held a with
-      | none => none
-      | some h => balanceList h rest
-
-/-- The invariant to establish along every path from the entry: the held count
-must not go negative (`Guarded`).  With bounded block walks (each block at most
-once, `cfg.n` steps) this is decidable without loop unrolling. -/
-partial def guardedWalk (cfg : Cfg) (fuel : Nat) (held : Nat)
-    (stack : List (Nat × Nat)) (seen : List Nat) : Bool :=
-  match fuel with
-  | 0 => true
-  | fuel' + 1 =>
-      match stack with
-      | [] => true
-      | (b, h) :: rest =>
-          if seen.contains b then guardedWalk cfg fuel' h rest seen
-          else
-            match balanceList h (actionsAt cfg b) with
-            | none => false
-            | some h' =>
-                let next := (cfg.edges.filter (fun e => e.1 == b)).map (fun e => (e.2, h'))
-                guardedWalk cfg fuel' h (next ++ rest) (b :: seen)
-
-def guarded (cfg : Cfg) : Bool := guardedWalk cfg (cfg.n + 1) 0 [(cfg.entry, 0)] []
-
-/-- Every exit block (`ret`) is reached with balance zero: acquire/release
-balanced along all simple paths.  When `cfg` is acyclic (every path has at
-most `cfg.n` blocks), the walk is exact. -/
-partial def exitAt (cfg : Cfg) (fuel : Nat) (stack : List (Nat × Nat))
-    (seen : List Nat) : Bool :=
-  match fuel with
-  | 0 => true
-  | fuel' + 1 =>
-      match stack with
-      | [] => true
-      | (b, h) :: rest =>
-          if seen.contains b then exitAt cfg fuel' rest seen
-          else
-            let acts := actionsAt cfg b
-            let isExit := acts.contains "ret"
-            match balanceList h (acts.filter (fun a => a != "ret")) with
-            | none => false
-            | some h' =>
-                if isExit then
-                  if h' != 0 then false else exitAt cfg fuel' rest (b :: seen)
-                else
-                  let next := (cfg.edges.filter (fun e => e.1 == b)).map (fun e => (e.2, h'))
-                  exitAt cfg fuel' (next ++ rest) (b :: seen)
-
-def balanced (cfg : Cfg) : Bool := exitAt cfg (cfg.n + 1) [(cfg.entry, 0)] []
-
-/-- `isRelease` as a propositional predicate. -/
-theorem isRelease_iff (a : String) :
-    isRelease a = true ↔ (a = "release" ∨ a = "rcu_unlock" ∨ a = "mutex_unlock") := by
-  simp [isRelease, Bool.or_eq_true, beq_iff_eq, or_assoc]
-
-/-- A failing `balanceStep` can only come from a release action. -/
-theorem balanceStep_none_release (h : Nat) (a : String) :
-    balanceStep h a = none → isRelease a = true := by
-  unfold balanceStep
-  by_cases hq : (a == "acquire" || a == "rcu_lock" || a == "mutex_lock") = true
-  · simp [hq]
-  · simp only [hq, Bool.false_eq_true, ite_false]
-    by_cases hr : isRelease a = true
-    · simp [hr]
-    · simp [hr]
-
-/-- A `balanceStep` that fails has held count zero. -/
-theorem balanceStep_none_zero (h : Nat) (a : String) :
-    balanceStep h a = none → h = 0 := by
-  unfold balanceStep
-  by_cases hq : (a == "acquire" || a == "rcu_lock" || a == "mutex_lock") = true
-  · simp [hq]
-  · simp only [hq, Bool.false_eq_true, ite_false]
-    by_cases hr : isRelease a = true
-    · simp [hr]
-    · simp [hr]
-
-/-- Soundness: a failing balance means the action list contains a release-like
-action. -/
-theorem balanceList_none_witness (acts : List String) : ∀ (h : Nat),
-    balanceList h acts = none →
-    ∃ pre a post, acts = pre ++ a :: post ∧
-      (a = "release" ∨ a = "rcu_unlock" ∨ a = "mutex_unlock") := by
-  induction acts with
-  | nil =>
-      intro h hn
-      simp [balanceList] at hn
-  | cons x rest ih =>
-      intro h hn
-      simp only [balanceList] at hn
-      cases hb : balanceStep h x with
-      | none =>
-          have hr0 := balanceStep_none_release h x hb
-          rw [isRelease_iff] at hr0
-          rcases hr0 with hx | hx | hx
-          · exact ⟨[], x, rest, rfl, Or.inl hx⟩
-          · exact ⟨[], x, rest, rfl, Or.inr (Or.inl hx)⟩
-          · exact ⟨[], x, rest, rfl, Or.inr (Or.inr hx)⟩
-      | some h' =>
-          rw [hb] at hn
-          obtain ⟨pre, b, post, heq, hrel⟩ := ih h' hn
-          exact ⟨x :: pre, b, post, by simp [heq], hrel⟩
-
-end Klean.Flow
-
-namespace Klean.Flow
-
-/-! ## Kinds of resources (lock family, RCU read section, refcount) -/
-
-/-- Parse a kind-coded action `acq:<k>` / `rel:<k>`; other strings are no-ops. -/
+/-- Kind-coded action: `acq:<k>` / `rel:<k>`; other strings are neutral. -/
 def actionKind (a : String) : Option (Bool × String) :=
-  if a.startsWith "acq:" then some (true, (a.drop 4).toString)
-  else if a.startsWith "rel:" then some (false, (a.drop 4).toString)
-  else none
+  match a.toList with
+  | 'a' :: 'c' :: 'q' :: ':' :: rest => some (true, String.mk rest)
+  | 'r' :: 'e' :: 'l' :: ':' :: rest => some (false, String.mk rest)
+  | _ => none
 
-/-- Per-kind balance: a release of kind `k` fails when `k` is not held. -/
+/-- One step of the per-kind resource state. -/
 def balanceStepK (held : List String) (a : String) : Option (List String) :=
   match actionKind a with
   | none => some held
@@ -195,6 +58,7 @@ def balanceStepK (held : List String) (a : String) : Option (List String) :=
   | some (false, k) =>
       if held.contains k then some (held.filter (fun x => x != k)) else none
 
+/-- Run a whole action list. -/
 def balanceListK (held : List String) (acts : List String) : Option (List String) :=
   match acts with
   | [] => some held
@@ -203,32 +67,244 @@ def balanceListK (held : List String) (acts : List String) : Option (List String
       | none => none
       | some h => balanceListK h rest
 
-/-- Kind-coded CFG balance over per-kind held lists. -/
-partial def balanceWalkK (cfg : Cfg) (fuel : Nat) (stack : List (Nat × List String))
-    (seen : List Nat) : Bool :=
-  match fuel with
-  | 0 => true
-  | fuel' + 1 =>
-      match stack with
-      | [] => true
-      | (b, h) :: rest =>
-          if seen.contains b then balanceWalkK cfg fuel' rest seen
-          else
-            match balanceListK h (actionsAt cfg b) with
-            | none => false
-            | some h' =>
-                let next := (cfg.edges.filter (fun e => e.1 == b)).map (fun e => (e.2, h'))
-                balanceWalkK cfg fuel' (next ++ rest) (b :: seen)
+/-- `Excludes`: `sleep` is forbidden while a spinlock or RCU read section is
+held. -/
+def excludes (held : List String) (a : String) : Bool :=
+  (a != "sleep") || (!(held.contains "spinlock") && !(held.contains "rcu"))
 
-def balancedK (cfg : Cfg) : Bool :=
-  balanceWalkK cfg (cfg.n + 1) [(cfg.entry, [])] []
+/-- All actions are excluded-safe in order from `held`; the state evolves by
+`balanceStepK`. -/
+def excludesList (held : List String) (acts : List String) : Bool :=
+  match acts with
+  | [] => true
+  | a :: rest =>
+      if excludes held a then
+        match balanceStepK held a with
+        | none => excludesList held rest
+        | some h => excludesList h rest
+      else false
 
-/-- A failing kind balance returns a block where a release of an unheld kind
-occurred.  The decidable checker is pinned by `tests/flow/check.lean`. -/
-theorem balanceListK_cons (held : List String) (a : String) (rest : List String) :
-    balanceListK held (a :: rest) =
-      (match balanceStepK held a with
-       | none => none
-       | some h => balanceListK h rest) := rfl
+/-- Run the non-`ret` actions of a block. -/
+def blockEffect (held : List String) (acts : List String) : Option (List String) :=
+  balanceListK held (acts.filter (fun a => a != "ret"))
+
+/-- Per-block invariant certificate. -/
+abbrev Inv := Array (Option (List String))
+
+/-- The invariant at block `b`. -/
+def invAt (inv : Inv) (b : Nat) : Option (List String) :=
+  match inv[b]? with
+  | some v => v
+  | none => none
+
+/-- Does block `b` end in `ret`? -/
+def isExit (cfg : Cfg) (b : Nat) : Bool :=
+  (actionsAt cfg b).contains "ret"
+
+/-- Obligation 1: the actions of `b` never release an unheld kind and never
+sleep while atomic. -/
+def boolOk (cfg : Cfg) (inv : Inv) (b : Nat) : Bool :=
+  match invAt inv b with
+  | none => true
+  | some h => excludesList h (actionsAt cfg b) &&
+      (match blockEffect h (actionsAt cfg b) with
+       | none => false
+       | some _ => true)
+
+/-- Obligation 2: exits leave nothing held. -/
+def boolExit (cfg : Cfg) (inv : Inv) (b : Nat) : Bool :=
+  match invAt inv b with
+  | none => true
+  | some h =>
+      (!isExit cfg b) ||
+      (match blockEffect h (actionsAt cfg b) with
+       | none => false
+       | some h' => h' == [])
+
+/-- Obligation 3: every successor's invariant equals the block's result. -/
+def boolSucc (cfg : Cfg) (inv : Inv) (b : Nat) : Bool :=
+  match invAt inv b with
+  | none => true
+  | some h =>
+      match blockEffect h (actionsAt cfg b) with
+      | none => false
+      | some h' => (succs cfg b).all (fun b' => decide (invAt inv b' = some h'))
+
+/-- Finite graph structure obligations. -/
+def boolShape (cfg : Cfg) (b : Nat) : Bool :=
+  (!isExit cfg b || (succs cfg b).isEmpty) &&
+  (succs cfg b).all (fun b' => decide (b' < cfg.n)) &&
+  decide (b < cfg.n)
+
+/-- The full certificate check.  Total. -/
+def checkInv (cfg : Cfg) (inv : Inv) : Bool :=
+  decide (invAt inv cfg.entry = some []) &&
+  (List.range cfg.n).all (fun b =>
+    boolOk cfg inv b && boolExit cfg inv b && boolSucc cfg inv b && boolShape cfg b)
+
+/-! ## Executable replay of a walk -/
+
+/-- Fold block effects of a block list from held state `h`. -/
+def foldEffects (cfg : Cfg) : List Nat → List String → Option (List String)
+  | [], h => some h
+  | b :: rest, h =>
+      match blockEffect h (actionsAt cfg b) with
+      | none => none
+      | some h1 => foldEffects cfg rest h1
+
+/-- Every block of the list is excluded-safe along the replayed state. -/
+def foldExcludes (cfg : Cfg) : List Nat → List String → Bool
+  | [], _ => true
+  | b :: rest, h =>
+      if excludesList h (actionsAt cfg b) then
+        match blockEffect h (actionsAt cfg b) with
+        | none => foldExcludes cfg rest h
+        | some h1 => foldExcludes cfg rest h1
+      else false
+
+/-- A walk from `b0`: head is `b0`, consecutive blocks follow edges. -/
+inductive WalkFrom (cfg : Cfg) : Nat → List Nat → Prop where
+  | here (b0 : Nat) : WalkFrom cfg b0 [b0]
+  | step {b0 b' rest} : (b0, b') ∈ cfg.edges → WalkFrom cfg b' (b' :: rest) →
+      WalkFrom cfg b0 (b0 :: b' :: rest)
+
+/-! ## Lemmas -/
+
+theorem bool_ok_true (h s : Nat) (q : Bool) : (h == s || q) = true →
+    h = s ∨ q = true := by
+  intro hq
+  rw [Bool.or_eq_true, beq_iff_eq] at hq
+  exact hq
+
+theorem bool_ok_false (h s : Nat) (q : Bool) : (h == s || q) = true →
+    h ≠ s → q = true := by
+  intro hq hne
+  rcases bool_ok_true h s q hq with rfl | h2
+  · exact absurd rfl hne
+  · exact h2
+
+theorem foldExcludes_cons (cfg : Cfg) (b : Nat) (rest : List Nat)
+    (h : List String) :
+    foldExcludes cfg (b :: rest) h =
+      if excludesList h (actionsAt cfg b) then
+        match blockEffect h (actionsAt cfg b) with
+        | none => foldExcludes cfg rest h
+        | some h1 => foldExcludes cfg rest h1
+      else false := rfl
+
+theorem checkInv_entry (cfg : Cfg) (inv : Inv) (h : checkInv cfg inv = true) :
+    invAt inv cfg.entry = some [] := by
+  unfold checkInv at h
+  rw [Bool.and_eq_true] at h
+  exact of_decide_eq_true h.1
+
+theorem checkInv_mem (cfg : Cfg) (inv : Inv) (h : checkInv cfg inv = true)
+    (b : Nat) (hn : b < cfg.n) :
+    boolOk cfg inv b = true ∧ boolExit cfg inv b = true ∧
+    boolSucc cfg inv b = true ∧ boolShape cfg b = true := by
+  unfold checkInv at h
+  rw [Bool.and_eq_true, List.all_eq_true] at h
+  have hb := h.2 b (List.mem_range.mpr hn)
+  simp only [Bool.and_eq_true] at hb
+  exact ⟨hb.1.1.1, hb.1.1.2, hb.1.2, hb.2⟩
+
+theorem shape_bounds (cfg : Cfg) (hsh : boolShape cfg b = true)
+    (hedge : (b, b') ∈ cfg.edges) : b' < cfg.n := by
+  unfold boolShape at hsh
+  simp only [Bool.and_eq_true] at hsh
+  have hsucc : b' ∈ succs cfg b := by simp [succs, hedge]
+  exact of_decide_eq_true ((List.all_eq_true.mp hsh.1.2) b' hsucc)
+
+theorem blockOk_effect (cfg : Cfg) (inv : Inv) (b : Nat) (h0 : List String)
+    (hb : invAt inv b = some h0) (hok : boolOk cfg inv b = true) :
+    excludesList h0 (actionsAt cfg b) = true ∧ ∃ h',
+      blockEffect h0 (actionsAt cfg b) = some h' := by
+  simp only [boolOk, hb] at hok
+  rw [Bool.and_eq_true] at hok
+  refine ⟨hok.1, ?_⟩
+  cases he : blockEffect h0 (actionsAt cfg b) with
+  | none => simp [he] at hok
+  | some h' => exact ⟨h', rfl⟩
+
+theorem checkInv_step (cfg : Cfg) (inv : Inv) (h : checkInv cfg inv = true)
+    (b b' : Nat) (hn : b < cfg.n) (hb : invAt inv b = some h0)
+    (hedge : (b, b') ∈ cfg.edges) :
+    excludesList h0 (actionsAt cfg b) = true ∧
+    ∃ h', blockEffect h0 (actionsAt cfg b) = some h' ∧
+      invAt inv b' = some h' := by
+  obtain ⟨hok, hexi, hsucc, hsh⟩ := checkInv_mem cfg inv h b hn
+  obtain ⟨hex, h'⟩ := blockOk_effect cfg inv b h0 hb hok
+  have hnb := shape_bounds cfg hsh hedge
+  refine ⟨hex, ?_⟩
+  obtain ⟨h', he⟩ := h'
+  simp only [boolSucc, hb, he] at hsucc
+  have hmem : b' ∈ succs cfg b := by simp [succs, hedge]
+  have := (List.all_eq_true.mp hsucc) b' hmem
+  exact ⟨h', he, by simpa using of_decide_eq_true this⟩
+
+theorem checkInv_exit (cfg : Cfg) (inv : Inv) (h : checkInv cfg inv = true)
+    (b : Nat) (hn : b < cfg.n) (hb : invAt inv b = some h0)
+    (hx : isExit cfg b = true) :
+    blockEffect h0 (actionsAt cfg b) = some [] := by
+  obtain ⟨hok, hexi, _, _⟩ := checkInv_mem cfg inv h b hn
+  obtain ⟨_, h'⟩ := blockOk_effect cfg inv b h0 hb hok
+  obtain ⟨h', he⟩ := h'
+  simp only [boolExit, hb, he] at hexi
+  simp [hx] at hexi
+  -- hexi : (some h' == []) = true
+  have : h' = [] := by simpa using hexi
+  rw [he, this]
+
+/-- Soundness along every finite walk: `checkInv` implies that replaying any
+walk from the entry never fails, never executes an excluded action, and returns
+with the empty held state at every exit block (arbitrary length, loops
+included). -/
+theorem getLast!_cons_cons {α : Type} [Inhabited α] (a b : α) (l : List α) :
+    (a :: b :: l).getLast! = (b :: l).getLast! := by
+  simp [List.getLast!]
+
+theorem checkInv_sound (cfg : Cfg) (inv : Inv) (hcheck : checkInv cfg inv = true) :
+    ∀ (b0 : Nat) (bs : List Nat) (h0 : List String),
+      WalkFrom cfg b0 bs → b0 < cfg.n → invAt inv b0 = some h0 →
+      (∃ hf, foldEffects cfg bs h0 = some hf) ∧
+      foldExcludes cfg bs h0 = true ∧
+      (isExit cfg (bs.getLast!) = true →
+        ∃ hf, foldEffects cfg bs h0 = some hf ∧ hf = []) := by
+  intro b0 bs h0 hw
+  revert h0
+  induction hw with
+  | here b0 =>
+      intro h0 hn hb
+      obtain ⟨hok, _, _, _⟩ := checkInv_mem cfg inv hcheck b0 hn
+      obtain ⟨hex, h'⟩ := blockOk_effect cfg inv b0 h0 hb hok
+      obtain ⟨h', he⟩ := h'
+      refine ⟨⟨h', by simp [foldEffects, he]⟩, ?_, ?_⟩
+      · rw [foldExcludes_cons]
+        simp [hex, he, foldExcludes]
+      · intro hx
+        have hexit := checkInv_exit cfg inv hcheck b0 hn hb hx
+        exact ⟨[], by simp [foldEffects, hexit], rfl⟩
+  | @step b0 b' rest hedge hw' ih =>
+      intro h0 hn hb
+      obtain ⟨hex, h', he, hinv'⟩ := checkInv_step cfg inv hcheck b0 b' hn hb hedge
+      have hbn : b' < cfg.n := by
+        obtain ⟨_, _, _, hsh⟩ := checkInv_mem cfg inv hcheck b0 hn
+        exact shape_bounds cfg hsh hedge
+      obtain ⟨hfold, hexcl, hexit⟩ := ih h' hbn hinv'
+      refine ⟨?_, ?_, ?_⟩
+      · obtain ⟨hf, hf'⟩ := hfold
+        exact ⟨hf, by show foldEffects cfg (b0 :: b' :: rest) h0 = some hf; simp only [foldEffects, he]; exact hf'⟩
+      · rw [foldExcludes_cons]
+        simp [hex, he]
+        exact hexcl
+      · intro hx
+        have hlast : (b0 :: b' :: rest).getLast! = (b' :: rest).getLast! :=
+          getLast!_cons_cons b0 b' rest
+        rw [hlast] at hx
+        obtain ⟨hf, hfold', hempty⟩ := hexit hx
+        refine ⟨hf, ?_, hempty⟩
+        show foldEffects cfg (b0 :: b' :: rest) h0 = some hf
+        simp only [foldEffects, he]
+        exact hfold' 
 
 end Klean.Flow

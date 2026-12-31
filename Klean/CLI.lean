@@ -24,6 +24,7 @@ open Lean
 /-- FNV-1a 64-bit hash of a file, as a hex string. -/
 def fnv (path : System.FilePath) : IO (Option String) := do
   if !(← path.pathExists) then return none
+  if ← path.isDir then return none
   let bytes ← IO.FS.readBinFile path
   let mut h : UInt64 := 0xcbf29ce484222325
   for b in bytes.toList do
@@ -376,7 +377,7 @@ def onboard (root dir : System.FilePath) (modules : Array String) : IO Unit := d
 /-- Run a shell command in `root`, return (code, combined output). -/
 def runCmd (root : System.FilePath) (cmd : String) : IO (UInt32 × String) := do
   let out ← IO.Process.output
-    { cmd := "bash", args := #["-lc", s!"cd {root} && {cmd}"] }
+    { cmd := "bash", args := #["-c", s!"cd {root} && {cmd}"] }
   return (out.exitCode, out.stdout ++ out.stderr)
 
 /-- Verify `Specs.lean` is unchanged since `lock-specs`, and that `origin/main`
@@ -426,7 +427,11 @@ def checkDeps (root : System.FilePath) (b : Bundle) : IO Bool := do
   let mut ok := true
   for (p, h) in b.deps do
     let fp := root / p
-    let cur := (← fnv fp).getD ""
+    let cur : String ←
+      if h == "" then pure ""
+      else do
+        let o ← fnv fp
+        pure (o.getD "")
     if cur != h then
       IO.println s!"FAIL: dependency changed: {p} ({cur} != {h})"
       ok := false

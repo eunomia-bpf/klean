@@ -5,10 +5,11 @@ namespace Solver.CLI
 
 def usage : String :=
   String.intercalate "\n" [
-    "usage: klean-solve <flow|cache|asm|conformance> [ARGS...]",
+    "usage: klean-solve <flow|cache|asm|equiv|conformance> [ARGS...]",
     "  flow [args...]         Run the generic Flow invariant solver (solver/flow/solve.py)",
     "  cache [args...]        Run incremental cached Flow replay (solver/flow/cache.py)",
     "  asm [args...]          Discharge inline-assembly sites via x86lean/LNSym (solver/isa/discharge.py)",
+    "  equiv [args...]        Replay structural relational and Flow certificates (solver/llvm/equiv.py)",
     "  conformance [out.json] Emit verified conformance test vectors"
   ]
 
@@ -41,6 +42,8 @@ def run (cwd : System.FilePath) (args : List String) : IO UInt32 := do
       runPython root ("solver" / "flow" / "cache.py") rest
   | "asm" :: rest =>
       runPython root ("solver" / "isa" / "discharge.py") rest
+  | "equiv" :: rest =>
+      runPython root ("solver" / "llvm" / "equiv.py") rest
   | "conformance" :: rest =>
       let json := Klean.Conformance.vectorsJsonText
       match rest with

@@ -176,6 +176,10 @@ theorem equiv_refl (f : Fn) : Equiv f f := by
   intro fuel args r
   cases runEntry f fuel args r <;> simp [ObsEq]
 
+/-- Structural equality supplies equivalence for every input, runtime and fuel. -/
+theorem equiv_of_eq {a b : Fn} (h : a = b) : Equiv a b :=
+  by cases h; exact equiv_refl a
+
 theorem equiv_symm {a b : Fn} (h : Equiv a b) : Equiv b a := by
   intro fuel args r
   have h' := h fuel args r

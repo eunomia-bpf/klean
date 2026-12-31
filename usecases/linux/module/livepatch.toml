@@ -1,0 +1,3 @@
+[equiv]
+pairs = [["previous_locked", "replacement_locked"]]
+flow_pack = "safety.toml"

@@ -10,3 +10,18 @@ pair = ["previous", "replacement"]
 caller = "use_task"
 acquire = "bpf_task_acquire"
 release = "bpf_task_release"
+
+[safety]
+source = "safety.c"
+flow_pack = "../module/safety.toml"
+relational_pack = "../module/livepatch.toml"
+functions = ["callback", "teardown", "previous_locked", "replacement_locked"]
+mutations = { BROKEN_SLEEP = "callback", BROKEN_REF = "callback", BROKEN_LEAK = "callback", BROKEN_DRAIN = "teardown", BROKEN_PATCH_LEAK = "replacement_locked" }
+
+[cross_config]
+source = "safety.c"
+flow_pack = "../cross_config/flow.toml"
+selectors = ["CONFIG_PREEMPT_RT", "CONFIG_SMP", "CONFIG_BPF"]
+function = "spin_sleep"
+safe_when = "CONFIG_PREEMPT_RT"
+observation = "configuration"

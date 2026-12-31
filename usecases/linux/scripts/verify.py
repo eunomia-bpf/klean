@@ -182,12 +182,14 @@ def analyze(src, build, work, jobs, shards=None, *, entries=None, hashes=None):
     if not commands:
         raise ValueError("no C translation units")
     (work / db).write_text(json.dumps(commands))
+    pack = PACKAGE / CONFIG["flow_pack"]
+    pack_digest = digest(pack)
     ir = work / "ir"
     extract = work / "extract.json"
     flow = work / "flow.json"
     start = monotonic()
     run(sys.executable, ROOT / "extractor/llvm/extract.py", "--build-dir", work,
-        "--jobs", str(jobs), "--work-dir", ir, "--json", extract)
+        "--jobs", str(jobs), "--work-dir", ir, "--json", extract, "--pack", pack)
     extracted = monotonic()
     report = json.loads(extract.read_text())
     if report["tus_parsed"] != len(commands) or not report["functions_extracted"]:
@@ -202,7 +204,7 @@ def analyze(src, build, work, jobs, shards=None, *, entries=None, hashes=None):
     extra = ["--emit-lean", shards] if shards else []
     flow_start = monotonic()
     run(sys.executable, ROOT / "solver/flow/solve.py", "--work-dir", ir,
-        "--json", flow, *extra)
+        "--json", flow, "--pack", pack, *extra)
     finished = monotonic()
     result = json.loads(flow.read_text())
     return {
@@ -212,7 +214,7 @@ def analyze(src, build, work, jobs, shards=None, *, entries=None, hashes=None):
         "database_entries": len(entries),
         "non_c_skipped": len(entries) - len(commands),
         "extraction": summary,
-        "flow": {"total": result["total"], "ok": result["ok"],
+        "flow": {"pack_sha256": pack_digest, "total": result["total"], "ok": result["ok"],
                  "suspects": len(result["suspects"]),
                  "suspects_by_verdict": Counter(s["verdict"] for s in result["suspects"]),
                  "certificate_candidates": result["certified"]},

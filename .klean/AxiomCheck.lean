@@ -27,6 +27,7 @@ open Lean
     ``Klean.FlowCheck.nested_release_preserves_outer,
     ``Klean.FlowCheck.nested_release_balanced,
     ``Klean.FlowCheck.nested_overrelease_rejected,
+    ``Klean.Llvm.equiv_of_eq,
     ``Klean.Flow.checkInv_sound,
     ``Klean.Flow.checkInv_step,
     ``Klean.Flow.checkInv_exit,

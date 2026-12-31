@@ -1,3 +1,4 @@
 # Discover C targets from the selected LLVM build.
 compile_commands = "compile_commands.json"
 targets = []
+flow_pack = "flow.toml"

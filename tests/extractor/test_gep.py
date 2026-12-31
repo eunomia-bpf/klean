@@ -113,7 +113,7 @@ class GepFields(unittest.TestCase):
             (root / "compile_commands.json").write_text(json.dumps(db))
             for entry in db:
                 Path(K.ll_path(tmp, entry)).write_text(module())
-            subprocess.run([sys.executable, K.__file__, "--build-dir", tmp, "--work-dir", tmp,
+            subprocess.run([sys.executable, K.__file__, "--ir-only", "--build-dir", tmp, "--work-dir", tmp,
                             "--jobs", "1", "--json", str(root / "report")],
                            check=True, capture_output=True)
             report = json.loads((root / "report").read_text())

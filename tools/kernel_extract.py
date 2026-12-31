@@ -18,6 +18,18 @@ Usage:
 The same sites accompany each function in --emit-lean output. Kinds describe
 instruction syntax only. Unknown templates still require explicit contracts.
 
+Commands in the compilation database are trusted. By default each invocation
+refreshes the selected IR, including when the work directory already exists.
+Use --ccache-dir DIR for optional local preprocessor-mode reuse with Clang,
+--emit-only to feed downstream checks without parsing twice, or --ir-only
+to explicitly trust a previously emitted snapshot without running a compiler.
+Use a dedicated work directory. Only use a snapshot after a successful run.
+Select downstream inputs from the same database, since files outside the
+selection (including after --limit) are left alone. Expand compiler response
+files before replay. Omit --ccache-dir when exact debug data depends on
+inputs invisible to the preprocessor, such as comments in checksummed files.
+Standalone assembly sources (.S and .s) do not produce LLVM modules.
+
 Nothing here is specific to a kernel version or configuration.
 """
 import argparse
@@ -30,34 +42,83 @@ import re
 import shlex
 import subprocess
 import sys
+import tempfile
 import time
 from collections import Counter
 
 # ---------------------------------------------------------------- re-emission
 
 
-def emit_ll(cmd_str, build_dir, out_ll):
-    toks = shlex.split(cmd_str)
+def ir_command(cmd_str, out_ll):
+    toks = shlex.split(cmd_str) if isinstance(cmd_str, str) else cmd_str
+    if not toks:
+        raise ValueError("missing compile command")
+    for t in toks:
+        if t.startswith(("-Wp,-MD,", "-Wp,-MMD,")) and t.count(",") != 2:
+            raise ValueError("separate dependency output from other -Wp options")
     out = []
     i = 0
-    has_emit = False
     while i < len(toks):
         t = toks[i]
-        if t == "-c":
-            out += ["-S", "-emit-llvm"]
-            has_emit = True
+        # Compilation databases often direct dependency files back into the
+        # original build. IR replay needs only the requested textual output.
+        if t in ("-MD", "-MMD", "-MP", "-MG") or t.startswith(("-Wp,-MD,", "-Wp,-MMD,")):
             i += 1
             continue
-        if t == "-o":
-            out += ["-o", out_ll]
+        if t in ("-MF", "-MT", "-MQ", "-MJ"):
+            i += 2
+            continue
+        if t.startswith(("-MF", "-MT", "-MQ", "-MJ")):
+            i += 1
+            continue
+        if t == "-c":
+            i += 1
+            continue
+        if t == "--":
+            break
+        if t.startswith("@"):
+            raise ValueError("expand response files before replay")
+        if t in ("-S", "-emit-llvm", "-save-temps") or t.startswith("-save-temps="):
+            i += 1
+            continue
+        if t in ("-o", "--output", "-serialize-diagnostics", "--serialize-diagnostics"):
             i += 2
             continue
         out.append(t)
         i += 1
-    if not has_emit:
-        out += ["-S", "-emit-llvm", "-o", out_ll]
-    r = subprocess.run(out, cwd=build_dir, capture_output=True, text=True)
-    return r.returncode, (r.stderr[:400] if r.returncode else "")
+    # Clang uses the last output option, including for joined -oFILE.
+    return out + ["-S", "-emit-llvm", "-o", out_ll] + toks[i:]
+
+
+def emit_ll(cmd_str, build_dir, out_ll, ccache_dir=None):
+    """Publish a single complete Clang module, never a partial compiler output."""
+    out_ll = os.path.abspath(out_ll)
+    try:
+        with tempfile.TemporaryDirectory(dir=os.path.dirname(out_ll)) as stage:
+            tmp = os.path.join(stage, "unit.ll")
+            cmd = ir_command(cmd_str, tmp)
+            env = None
+            if ccache_dir:
+                # Re-run preprocessing even on hits, including include search
+                # and __has_include. Do not inherit remote stores or sloppiness.
+                env = {k: v for k, v in os.environ.items() if not k.startswith("CCACHE_")}
+                env.update(CCACHE_DIR=os.path.abspath(ccache_dir), CCACHE_CONFIGPATH=os.devnull,
+                           CCACHE_NODIRECT="1", CCACHE_COMPILERCHECK="content")
+                if os.path.basename(cmd[0]) != "ccache":
+                    cmd.insert(0, "ccache")
+            r = subprocess.run(cmd, cwd=build_dir, env=env, capture_output=True,
+                               text=True, errors="replace")
+            if r.returncode:
+                return r.returncode, r.stderr[:400]
+            if not os.path.isfile(tmp) or not os.path.getsize(tmp):
+                return 1, "no LLVM IR produced"
+            with open(tmp, "rb") as module:
+                if not module.read(32).startswith((b"; ModuleID =", b"source_filename =")):
+                    return 1, "expected Clang textual LLVM IR"
+            os.replace(tmp, out_ll)
+    except (OSError, ValueError) as exc:
+        return 1, str(exc)
+    return 0, ""
 
 
 def ll_path(work, e):
@@ -1143,6 +1204,10 @@ def main():
     ap.add_argument("--build-dir", required=True)
     ap.add_argument("--work-dir", default=None)
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 4))
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--ir-only", action="store_true", help="trust existing IR without recompiling")
+    mode.add_argument("--emit-only", action="store_true", help="refresh IR and skip parsing")
+    ap.add_argument("--ccache-dir", help="use a trusted local ccache directory for Clang replay")
     ap.add_argument("--json", default=None)
     ap.add_argument("--asm-jsonl", help="stream all inline assembly sites, including unknowns")
     ap.add_argument("--emit-lean", default=None)
@@ -1150,35 +1215,63 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args()
 
-    report_path = args.json
+    if args.emit_only and (args.json or args.asm_jsonl or args.emit_lean):
+        ap.error("--emit-only cannot produce parsed outputs")
+    if args.ir_only and args.ccache_dir:
+        ap.error("--ir-only does not invoke the compiler")
+    if args.jobs < 1:
+        ap.error("--jobs must be positive")
     build_dir = os.path.abspath(args.build_dir)
     cc_path = os.path.join(build_dir, "compile_commands.json")
     with open(cc_path) as db:
         cc = json.load(db)
     if args.limit:
         cc = cc[: args.limit]
-    work = args.work_dir or os.path.join(build_dir, ".klean_ll")
+    work = os.path.abspath(args.work_dir or os.path.join(build_dir, ".klean_ll"))
     os.makedirs(work, exist_ok=True)
 
     t0 = time.time()
-    # 1. re-emit LLVM IR
-    jobs = []
+    units = {}
     for e in cc:
+        if e["file"].endswith((".s", ".S")):
+            continue
+        if not args.ir_only and not e.get("arguments", e.get("command")):
+            ap.error(f"missing compile command for {e['file']} (use --ir-only for snapshots)")
         out = ll_path(work, e)
-        if not (os.path.exists(out) and os.path.getsize(out) > 0):
-            jobs.append((e, out))
-    with concurrent.futures.ThreadPoolExecutor(args.jobs) as ex:
-        futs = {ex.submit(emit_ll, e["command"], build_dir, out): e for e, out in jobs}
-        emit_fail = []
-        for f in concurrent.futures.as_completed(futs):
-            rc, err = f.result()
-            if rc != 0:
-                emit_fail.append((futs[f]["file"], err))
+        if out in units:
+            ap.error(f"nonunique IR path for {units[out]['file']} and {e['file']}")
+        units[out] = e
+
+    emit_fail = []
+    if args.ir_only:
+        for path, e in units.items():
+            if not os.path.isfile(path) or not os.path.getsize(path):
+                emit_fail.append((e["file"], f"missing or empty IR: {path}"))
+    else:
+        with concurrent.futures.ThreadPoolExecutor(args.jobs) as ex:
+            futs = {}
+            for out, e in units.items():
+                directory = os.path.join(build_dir, e.get("directory", ""))
+                command = e.get("arguments", e.get("command"))
+                futs[ex.submit(emit_ll, command, directory, out, args.ccache_dir)] = out
+            for f in concurrent.futures.as_completed(futs):
+                rc, err = f.result()
+                if rc != 0:
+                    out = futs[f]
+                    # A failed refresh must not leave an older cache entry
+                    # available to consumers of this compilation database.
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(out)
+                    emit_fail.append((units[out]["file"], err))
     emit_time = time.time() - t0
     if emit_fail:
         print(f"emit failures: {len(emit_fail)}", file=sys.stderr)
         for f, err in emit_fail[:5]:
             print(" ", f, err, file=sys.stderr)
+        return 1
+    if args.emit_only:
+        print(f"TUs={len(units)} emit={emit_time:.1f}s")
+        return 0
 
     with contextlib.ExitStack() as outputs:
         sites = outputs.enter_context(open(args.asm_jsonl, "w")) if args.asm_jsonl else None
@@ -1206,7 +1299,7 @@ def summarize(cc, work, emit_time, report_path, sites, lean):
     tus_parsed = 0
     for e in cc:
         p = ll_path(work, e)
-        if not os.path.exists(p):
+        if e["file"].endswith((".s", ".S")):
             continue
         tus_parsed += 1
         with open(p, errors="replace") as ir:

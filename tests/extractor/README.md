@@ -66,3 +66,62 @@ no LLVM functions. ARM64 tests are separate from the kernel totals.
 Canonical operands stand for one register allocation and addressing form.
 These proofs leave the correspondence to actual relocation values,
 compiler constraints, clobbers and enclosing C contracts open.
+
+## Cached Flow checks with resource rules
+
+After `lake build`, use Python 3.11 or later and a current directory of
+Clang LLVM modules. The [example pack](irq.toml) gives interrupt masking
+the same resource name on x86-64 and AArch64.
+
+```sh
+python3 tools/kernel_cache.py --work-dir "$WORK/ir" --cache "$WORK/flow.db" \
+  --pack tests/extractor/irq.toml --graph-jsonl "$WORK/graph.jsonl"
+```
+
+Add `--build-dir "$BUILD"` to restrict the snapshot to the C files in a
+compilation database. The pack replaces the default action mapping.
+A library can supply its own rules, for example
+
+```toml
+[calls.borrow]
+forbid_while = ["buffer"]
+acquire = "buffer"
+
+[calls.write]
+requires = ["buffer"]
+
+[calls.give_back]
+release = "buffer"
+
+[functions.write_header]
+entry = ["buffer"]
+exit = ["buffer"]
+```
+
+- `calls` matches a direct LLVM callee by its exact printed name without
+  the leading `@`. `asm` matches an extracted `EnvSpec.Asm.Kind`, including
+  sites on `callbr`. Rules apply across translation units. Unmatched sites
+  and calls through pointers have no projected effects.
+- Each site checks all `requires` and `forbid_while` guards before any
+  `release`, then performs any `acquire`. Resource names are nonempty
+  printable ASCII strings. Flow prepends acquired kinds and removes every
+  occurrence of a released kind. Use a guard to exclude repeated acquisition.
+- `functions` sets the ordered entry and return states for a definition.
+  Each defaults to `[]`. An explicit contract also activates a definition
+  without matched actions. Contracts do not insert effects at call sites.
+- Graph rows include the ordered `flow_actions` as pairs of zero-based
+  block number and action. A guard failure reports `missing-required` or
+  `forbidden-held`. Inspect statuses as well as the exit code. Only candidates
+  go to Lean, and graph export alone checks no certificates.
+
+The local cache records the rule names each module can match, even those
+absent from the current pack. Adding, changing or deleting a rule refreshes
+only matching modules. Within them, the exact CFG, invariant, interface,
+definition, direct callee contracts and checker identity determine reuse.
+
+`EnvSpec.Flow.check_sound` proves that the guards hold on every finite
+walk from a certified block state. The theorem is about the projected CFG.
+The mapping from IR to actions is trusted. For example, the sample pack
+does not account for saved interrupt flags, conditional restoration or
+the initial hardware state. An inconclusive projection alone establishes
+no source defect.

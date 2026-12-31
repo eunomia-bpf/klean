@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -207,6 +208,148 @@ define void @missing() {
             self.assertEqual(verify.call_args.args[0][0][2], "retry")
             self.assertEqual(verify.call_args.args[1], 6656)
             self.assertEqual(stats["hits"], 1)
+
+    def test_pack_contracts_and_order(self):
+        pack = self.work / "rules.toml"
+        pack.write_text("""
+[calls.borrow]
+forbid_while = ["buffer"]
+acquire = "buffer"
+[calls.write]
+requires = ["buffer"]
+[calls.flush]
+forbid_while = ["buffer"]
+[calls.give_back]
+requires = ["buffer"]
+release = "buffer"
+[functions.start]
+exit = ["buffer"]
+[functions.stop]
+entry = ["buffer"]
+""")
+        self.a.write_text(
+            function("ok", "borrow", "write", "give_back", "flush")
+            + function("early", "write", "borrow", "give_back")
+            + function("overlap", "borrow", "flush", "give_back")
+            + function("twice", "borrow", "borrow", "give_back")
+            + function("start", "borrow") + function("stop", "give_back")
+            + function("missing", "give_back") + function("leak", "borrow")
+            + function("untouched", "schedule"))
+        stats = self.run_cache("--pack", pack)
+        self.assertEqual(stats["checked"], 3)
+        self.assertEqual(stats["missing-required"], 2)
+        self.assertEqual(stats["forbidden-held"], 2)
+        self.assertEqual(stats["exit-conflict"], 1)
+        self.assertEqual(self.rows["a.ll", "start"]["contract"]["exit"], ["buffer"])
+        self.assertEqual(self.rows["a.ll", "stop"]["contract"]["entry"], ["buffer"])
+        self.assertEqual(self.rows["a.ll", "untouched"]["status"], "inactive")
+        self.assertEqual(self.run_cache("--pack", pack)["hits"], 3)
+
+    def test_pack_assembly_and_callbr(self):
+        pack = self.work / "rules.toml"
+        pack.write_text("""
+[asm.x86Cli]
+acquire = "masked"
+[asm.armIrqMask]
+acquire = "masked"
+[asm.x86Sti]
+release = "masked"
+[asm.armIrqUnmask]
+release = "masked"
+[calls.inspect]
+requires = ["masked"]
+[calls.indirect]
+forbid_while = ["masked"]
+""")
+        for path, arch, mask, unmask in (
+                (self.a, "x86_64", "cli", "sti"),
+                (self.b, "aarch64", "msr daifset, #2", "msr daifclr, #2")):
+            path.write_text(f'''target triple = "{arch}-linux-gnu"
+define void @f(ptr %cb) {{
+  call void asm sideeffect "{mask}", ""()
+  call void %cb()
+  callbr void asm sideeffect "", "!i"() to label %fall [label %skip]
+fall:
+  call void @inspect()
+  br label %join
+skip:
+  call void @inspect()
+  br label %join
+join:
+  call void asm sideeffect "{unmask}", ""()
+  ret void
+}}
+''')
+        stats = self.run_cache("--pack", pack)
+        self.assertEqual((stats["checked"], stats["indirect_calls"]), (2, 2))
+        for unit in ("a.ll", "b.ll"):
+            self.assertEqual(self.rows[unit, "f"]["flow_actions"],
+                             [[0, "acq:masked"], [1, "req:masked"],
+                              [2, "req:masked"], [3, "rel:masked"]])
+        self.a.write_text(self.a.read_text().replace("x86_64", "aarch64"))
+        stats = self.run_cache("--pack", pack)
+        self.assertEqual((stats["hits"], stats["missing-required"]), (1, 1))
+        self.b.write_text(self.b.read_text().replace("%cb()", "@indirect()"))
+        self.assertEqual(self.run_cache("--pack", pack)["forbidden-held"], 1)
+
+    def test_pack_cache_selection(self):
+        self.a.write_text(function("a", "read", "b") + function("other", "read"))
+        self.b.write_text(function("b", "read", "extra"))
+        pack = self.work / "rules.toml"
+        base = '[calls.read]\nforbid_while = ["busy"]\n'
+
+        def run(extra, units, hits, checked):
+            pack.write_text(base + extra)
+            stats = self.run_cache("--pack", pack)
+            self.assertEqual((stats["unit_hits"], stats["hits"], stats["checked"]),
+                             (units, hits, checked))
+
+        with patch.object(cache, "verify"), patch.object(cache, "checker_id", return_value="v"):
+            self.assertEqual(self.run_cache()["inactive"], 3)
+            run("", 0, 0, 3)
+            run('[calls.unused]\nacquire = "extra"', 2, 3, 0)
+            # A new guard affects the local proof but leaves the interface intact.
+            run('[calls.extra]\nforbid_while = ["busy"]', 1, 2, 1)
+            # An interface change affects the direct caller in another unit.
+            run('[calls.extra]\nacquire = "item"\n[functions.b]\nexit = ["item"]', 1, 1, 2)
+            run("", 2, 3, 0)
+            self.assertEqual(self.run_cache()["inactive"], 3)
+
+    def test_invalid_pack(self):
+        pack = self.work / "rules.toml"
+        for text in ("", "[unknown]", "[calls.foo]", "[calls.foo]\nrequire = ['x']",
+                     "[functions.f]\nentry = 'lock'", "[calls.foo]\nrequires = [1]",
+                     "[asm.x86Cli]\nacquire = ''", "[calls.f]\nrelease = ['x']"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                pack.write_text(text)
+                summary.load_pack(pack)
+
+    def test_lean_rejects_bad_guards(self):
+        # Both CFGs are balanced. Only the guard at the given position fails.
+        for actions in (["req:item", "acq:item", "rel:item", "ret"],
+                        ["acq:item", "ban:item", "rel:item", "ret"]):
+            cfg = dict(n=1, entry=0, edges=[], actions=[(0, a) for a in actions])
+            proof = [cfg, [[]], [], []]
+            code = cache.HEADER + summary.render(0, proof)
+            result = subprocess.run(["lean", "-j1", "--stdin"], input=code, text=True,
+                                    cwd=ROOT, env=dict(os.environ, LEAN_PATH=str(cache.LIB)),
+                                    capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("false", result.stdout)
+
+    def test_guard_soundness(self):
+        cfg = dict(n=2, entry=0, edges=[(0, 1), (1, 1)],
+                   actions=[(0, "ban:item"), (0, "acq:item"), (1, "req:item")])
+        proof = [cfg, [[], ["item"]], [], []]
+        code = "import Klean.AxiomGate\n" + cache.HEADER + summary.render(0, proof) + """
+open Lean
+#eval show CoreM Unit from do
+  let env ← getEnv
+  for decl in [``EnvSpec.Flow.check_sound, ``cert_0] do
+    unless Klean.constantOk env decl do throwError "unexpected dependencies in {decl}"
+"""
+        subprocess.run(["lean", "-j1", "--stdin"], input=code, text=True, check=True,
+                       cwd=ROOT, env=dict(os.environ, LEAN_PATH=str(cache.LIB)))
 
     def test_lean_replay(self):
         self.a.write_text(function("take", "mutex_lock") + function("drop", "mutex_unlock"))

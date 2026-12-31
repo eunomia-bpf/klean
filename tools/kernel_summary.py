@@ -1,7 +1,7 @@
 """Per-function summaries for kernel_cache.py over Clang's textual LLVM IR.
 
 A candidate describes a local Klean.Flow obligation. Its entry and exit are
-inferred interfaces, never evidence that a callee satisfies its interface.
+local interfaces, never evidence that a callee satisfies its interface.
 Calls through pointers and assembly remain outside the direct call graph.
 """
 from collections import Counter
@@ -18,11 +18,72 @@ def digest(value):
     return hashlib.sha256(data).hexdigest()
 
 
-def invariant(cfg):
+def load_pack(path):
+    """Compile a TOML pack to ordered actions and explicit local contracts."""
+    import tomllib
+
+    def kinds(values):
+        if not isinstance(values, list) or any(
+                not isinstance(k, str) or not k or not k.isascii() or not k.isprintable()
+                for k in values):
+            raise ValueError("expected an array of nonempty printable ASCII resource names")
+        return values
+
+    rules = {}
+    with path.open("rb") as src:
+        data = tomllib.load(src)
+    for section, table in data.items():
+        if section not in ("calls", "asm", "functions") or not isinstance(table, dict):
+            raise ValueError(f"invalid Flow section: {section}")
+        for name, rule in table.items():
+            if not name or not isinstance(rule, dict) or not rule:
+                raise ValueError(f"expected a nonempty rule for {section}.{name}")
+            if section == "functions":
+                if rule.keys() - {"entry", "exit"}:
+                    raise ValueError(f"invalid contract for {name}")
+                rules[section, name] = [kinds(rule.get(k, [])) for k in ("entry", "exit")]
+                continue
+            if rule.keys() - {"requires", "forbid_while", "acquire", "release"}:
+                raise ValueError(f"invalid action for {section}.{name}")
+            actions = []
+            for key, prefix in (("requires", "req:"), ("forbid_while", "ban:"),
+                                ("release", "rel:"), ("acquire", "acq:")):
+                if key in rule:
+                    values = rule[key] if key in ("requires", "forbid_while") else [rule[key]]
+                    actions.extend(prefix + k for k in kinds(values))
+            if not actions:
+                raise ValueError(f"empty action for {section}.{name}")
+            rules[section, name] = actions
+    if not rules:
+        raise ValueError("empty Flow pack")
+    return rules
+
+
+def project(fn, rules, selectors):
+    """Record misses too, so adding a previously absent rule invalidates its users."""
+    actions = []
+    for b, (_, block) in enumerate(fn["blocks"]):
+        for ins in block:
+            if "site" in ins:
+                key = ("asm", ins["site"]["kind"])
+            elif ins["op"] in ("call", "callbr", "invoke") and not ins["indirect"]:
+                key = ("calls", ins["callee"])
+            else:
+                if ins["op"] == "ret":
+                    actions.append((b, "ret"))
+                continue
+            selectors.add(key)
+            actions.extend((b, a) for a in rules.get(key, ()))
+    key = ("functions", fn["name"])
+    selectors.add(key)
+    return actions, rules.get(key)
+
+
+def invariant(cfg, contract=None):
     """Solve checkInvE's equality constraints once per reachable block."""
     acquired = {a[4:] for _, a in cfg["actions"] if a.startswith("acq:")}
     released = {a[4:] for _, a in cfg["actions"] if a.startswith("rel:")}
-    entry = sorted(released - acquired)
+    entry = sorted(released - acquired) if contract is None else contract[0]
     successors = [[] for _ in range(cfg["n"])]
     actions = [[] for _ in successors]
     for src, dst in cfg["edges"]:
@@ -32,7 +93,7 @@ def invariant(cfg):
     inv = [None] * cfg["n"]
     pending = [cfg["entry"]]
     inv[cfg["entry"]] = entry
-    post = None
+    post = None if contract is None else contract[1]
     while pending:
         block = pending.pop()
         held = inv[block]
@@ -43,10 +104,14 @@ def invariant(cfg):
                 if action[4:] not in held:
                     return "release-unheld", None
                 held = [k for k in held if k != action[4:]]
+            elif action.startswith("req:") and action[4:] not in held:
+                return "missing-required", None
+            elif action.startswith("ban:") and action[4:] in held:
+                return "forbidden-held", None
             elif action == "sleep" and ("spinlock" in held or "rcu" in held):
                 return "sleep-in-atomic", None
             elif action == "ret":
-                if any(k in released and k not in entry for k in held):
+                if contract is None and any(k in released and k not in entry for k in held):
                     return "leak", None
                 if post is not None and post != held:
                     return "exit-conflict", None
@@ -60,14 +125,17 @@ def invariant(cfg):
     return "candidate", [inv, entry, post or []]
 
 
-def obligation(fn):
+def obligation(fn, projection=None):
     cfg = flow.cfg_of_fn(fn)
-    if not any(action != "ret" for _, action in cfg["actions"]):
+    contract = None
+    if projection is not None:
+        cfg["actions"], contract = projection
+    if contract is None and not any(action != "ret" for _, action in cfg["actions"]):
         return "inactive", None
     # The existing lowering omits unsupported transfers and missing labels.
     # Refuse a certificate if this would drop any part of the control flow.
     labels = {label for label, _ in fn["blocks"]}
-    if len(labels) != cfg["n"]:
+    if not labels or len(labels) != cfg["n"]:
         return "unsupported", None
     for _, block in fn["blocks"]:
         if not block or any(i["op"] in ("extram", "invoke") for i in block):
@@ -83,12 +151,16 @@ def obligation(fn):
         targets.extend(dst for _, dst in term.get("cases", []))
         if any(t.lstrip("%") not in labels for t in targets):
             return "unsupported", None
-    status, solution = invariant(cfg)
+    if projection is not None and contract is None:
+        contract = [[], []]
+    status, solution = invariant(cfg, contract)
     return status, [cfg, *solution] if solution else None
 
 
-def summarize(text):
+def summarize(text, rules=None, selectors=None):
     """Keep only direct call counts and small Flow inputs after each function."""
+    if selectors is None:
+        selectors = set()
     target = re.findall(r'^target (?:triple|datalayout) = .+$', text, re.M)
     attrs = dict(re.findall(r'^attributes #(\d+) = (.+)$', text, re.M))
     for fn in extract.iter_functions(text):
@@ -107,17 +179,23 @@ def summarize(text):
         definition = "\n".join([fn["header"], *fn["body"]])
         used = {k: attrs.get(k) for k in re.findall(r"#(\d+)", definition)}
         ir_hash = digest([target, definition, used])
-        status, proof = obligation(fn)
+        projection = project(fn, rules, selectors) if rules is not None else None
+        status, proof = obligation(fn, projection)
         interface = proof[2:] if proof else None
-        yield dict(name=name, local=local, ir_hash=ir_hash, calls=list(calls.items()),
+        row = dict(name=name, local=local, ir_hash=ir_hash, calls=list(calls.items()),
                    status=status, spec_hash=digest([status, interface]), proof=proof)
+        if projection is not None:
+            row["flow_actions"] = [(b, a) for b, a in projection[0] if a != "ret"]
+        yield row
 
 
 def render(index, proof):
     """Only the compact CFG and held states enter the generated Lean source."""
     cfg, inv, entry, post = proof
+    guarded = any(a.startswith(("req:", "ban:")) for _, a in cfg["actions"])
+    check = "EnvSpec.Flow.check" if guarded else "checkInvE"
     states = ", ".join("none" if h is None else "some " + json.dumps(h) for h in inv)
     return (flow.lean_cfg(f"f{index}", cfg) + "\n"
             f"def inv_{index} : Inv := #[{states}]\n"
-            f"theorem cert_{index} : checkInvE cfg_f{index} inv_{index} "
+            f"theorem cert_{index} : {check} cfg_f{index} inv_{index} "
             f"{json.dumps(entry)} {json.dumps(post)} = true := by decide +kernel\n")

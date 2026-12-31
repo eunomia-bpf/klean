@@ -14,6 +14,9 @@ by source path. Regenerate stale IR before running either mode.
 even for leaves. Calls list candidate definitions and counts. Unresolved calls
 (including aliases), indirect calls and ambiguous symbols remain explicit.
 --specs accepts a JSON object mapping external symbols to contract revisions.
+--pack selects TOML resource rules for direct calls and EnvSpec.Asm kinds
+instead of kernel_flow's defaults. See tests/extractor/README.md. Pack
+contracts default to empty entry and exit states.
 Lean processes share a 6656 MiB allocation budget. Use --jobs 1 to give a
 large obligation the whole budget on retry.
 
@@ -63,11 +66,16 @@ def inputs(work, build):
         yield source, path
 
 
-def index(db, inputs, stats):
+def packed_key(key, selectors, rules):
+    return digest([key, [(s, rules.get(tuple(s))) for s in selectors]])
+
+
+def index(db, inputs, stats, rules=None):
     """Cache compact records per TU. Rebuild visibility from live units only."""
     db.executescript("""
         CREATE TABLE IF NOT EXISTS units (id TEXT PRIMARY KEY, records TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS checked (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS selectors (id TEXT PRIMARY KEY, names TEXT NOT NULL);
     """)
     version = fingerprint([summary.__file__, summary.extract.__file__, summary.flow.__file__])
     units = {}
@@ -76,16 +84,27 @@ def index(db, inputs, stats):
         data = path.read_bytes()
         if not data:
             raise ValueError(f"empty unit: {unit}")
-        key = digest([version, hashlib.sha256(data).hexdigest()])
+        ir = digest([version, hashlib.sha256(data).hexdigest()])
+        key = ir
+        if rules is not None:
+            # Selectors depend only on the IR and parser, including sites
+            # that have no rule in the current pack.
+            names = db.execute("SELECT names FROM selectors WHERE id=?", (ir,)).fetchone()
+            key = packed_key(ir, json.loads(names[0]), rules) if names else None
         hit = db.execute("SELECT records FROM units WHERE id=?", (key,)).fetchone()
         if hit:
             records = json.loads(hit[0])
             stats["unit_hits"] += 1
         else:
-            records = list(summary.summarize(data.decode()))
+            selectors = set()
+            records = list(summary.summarize(data.decode(), rules, selectors))
             if len({r["name"] for r in records}) != len(records):
                 raise ValueError(f"duplicate function in {unit}")
             with db:
+                if rules is not None:
+                    names = sorted(selectors)
+                    key = packed_key(ir, names, rules)
+                    db.execute("INSERT OR IGNORE INTO selectors VALUES (?,?)", (ir, json.dumps(names)))
                 db.execute("INSERT OR IGNORE INTO units VALUES (?,?)", (key, json.dumps(records)))
         units[unit] = key
         stats["units"] += 1
@@ -152,12 +171,13 @@ def shards(items, size):
 
 
 LIB = ROOT / ".lake/build/lib/lean"
-HEADER = "import Klean.Flow\nopen Klean.Flow\nset_option maxRecDepth 100000\n"
+HEADER = "import EnvSpec.Flow\nopen Klean.Flow\nset_option maxRecDepth 100000\n"
 
 
 def checker_id():
     version = subprocess.check_output(["lean", "--version"], cwd=ROOT, text=True)
-    checker = fingerprint([summary.__file__, ROOT / "Klean/Flow.lean", LIB / "Klean/Flow.olean"])
+    checker = fingerprint([summary.__file__, ROOT / "Klean/Flow.lean", LIB / "Klean/Flow.olean",
+                           ROOT / "EnvSpec/Flow.lean", LIB / "EnvSpec/Flow.olean"])
     return digest([version, HEADER, checker])
 
 
@@ -205,6 +225,7 @@ def main(argv=None):
     ap.add_argument("--graph-jsonl", type=Path)
     ap.add_argument("--graph-only", action="store_true")
     ap.add_argument("--specs", type=Path)
+    ap.add_argument("--pack", type=Path)
     ap.add_argument("--jobs", type=int, choices=(1, 2), default=2)
     ap.add_argument("--shard-size", type=int, default=64)
     args = ap.parse_args(argv)
@@ -215,11 +236,15 @@ def main(argv=None):
     specs = json.loads(args.specs.read_text()) if args.specs else {}
     if not isinstance(specs, dict):
         ap.error("--specs expects an object")
+    try:
+        rules = summary.load_pack(args.pack) if args.pack else None
+    except (OSError, ValueError) as err:
+        ap.error(f"--pack: {err}")
     stats = Counter(units=0, unit_hits=0, functions=0, candidate=0, checked=0,
                     hits=0, shards=0, failed_shards=0)
     checker = None if args.graph_only else checker_id()
     with closing(sqlite3.connect(args.cache)) as db:
-        units, public = index(db, inputs(args.work_dir, args.build_dir), stats)
+        units, public = index(db, inputs(args.work_dir, args.build_dir), stats, rules)
         with args.graph_jsonl.open("w") if args.graph_jsonl else nullcontext() as graph:
             items = misses(db, units, public, specs, checker, graph, stats)
             check_shards(db, shards(items, args.shard_size), args.jobs, stats)

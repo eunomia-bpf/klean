@@ -104,3 +104,15 @@ __remove_proc_subtree = "proc_entry_rundown"
 "kernel/time/timer.c" = ["timer_init_key", "mod_timer", "timer_shutdown_sync"]
 "mm/slub.c" = ["kfree"]
 "mm/util.c" = ["kstrdup"]
+
+# Byte offsets in proc_dir_entry, proc_ops and proc_ioctl_arg on x86-64.
+[buffer]
+ops = 16
+method = 112
+table = 120
+count = 128
+input = 4
+output = 8
+allocator = "__kvmalloc_node_noprof"
+args = ["1", "3520", "-1"]
+release = "kvfree"

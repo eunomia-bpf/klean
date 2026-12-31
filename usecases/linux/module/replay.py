@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build the snapshot fixtures, project their IR and replay Snapshot.lean."""
+"""Build the snapshot fixtures and replay their certificates against kernel IR."""
 import argparse
 import hashlib
 import json
@@ -172,7 +172,10 @@ def module(text):
             and re.search(r"^@snapshot_ops = internal constant %struct.proc_ops [{] i32 0, .*"
                           r"ptr @snapshot_ioctl, ptr @commands, i32 1 }", text, re.M)
             and functions[callbacks["ioctl"]]["pnames"][-1] == "%buf", "callback tables")
-    cmd = re.search(r"^@commands = .*?\[1 x %struct.proc_ioctl_arg\] "
+    require("%struct.proc_ioctl_arg = type { i32, i32, i32 }" in text and
+            functions[callbacks["ioctl"]]["ptypes"] == ["ptr", "i32", "ptr"] and
+            functions[callbacks["ioctl"]]["ret"] == "i64", "ioctl ABI")
+    cmd = re.search(r"^@commands = internal constant \[1 x %struct.proc_ioctl_arg\] "
                     r"\[%struct.proc_ioctl_arg \{ i32 (-?\d+), i32 (\d+), i32 (\d+) \}\]", text, re.M)
     require(cmd, "missing ioctl descriptor")
     command, size_in, size_out = map(int, cmd.groups())
@@ -303,6 +306,130 @@ def rundown(fn):
     return flow.lean_cfg("removal", graph), (bias, old, drained, equal)
 
 
+def buffer_flow(fn, ptr):
+    """Follow the singleton descriptor, allocation, callback, copy and cleanup phis."""
+    spec = SPEC["buffer"]
+    blocks = [b for _, b in fn["blocks"]]
+    raw = {line.split(" = ", 1)[0].strip(): llvm.strip_meta(line.split(" = ", 1)[1])
+           for line in fn["body"] if line.lstrip().startswith("%") and " = " in line}
+    true_edges = []
+
+    def val(ins):
+        return ins["result"]
+
+    def load(ins, base, ty="ptr", align=8):
+        require(ins["op"] == "load" and
+                ins["raw"] == f"load {ty}, ptr {base}, align {align}", ins)
+
+    def field(addr, ins, base, name, ty="ptr", align=8):
+        require(addr["op"] == "gep" and addr["elem"] == "i8" and addr["base"] == base
+                and addr["steps"] == [("i64", str(spec[name]))], addr)
+        load(ins, val(addr), ty, align)
+
+    def test(ins, pred, ty, lhs, rhs):
+        require(ins["op"] == "icmp" and ins["pred"] == pred and ins["ty"] == ty and
+                ins["lhs"] == lhs and ins["rhs"] == rhs, ins)
+
+    def guard(index, cond):
+        true_edges.append((index, branch(fn, index, cond)[0]))
+
+    def phi(ins, ty, incoming):
+        want = [(v, "%" + fn["blocks"][b][0]) for b, v in incoming.items()]
+        require(ins["op"] == "phi" and ins["ty"] == ty and
+                sorted(ins["incoming"]) == sorted(want), ins)
+
+    def call(ins, name, args):
+        require(ins["op"] == "call" and ins["callee"] == name and ins["args"] == args, ins)
+
+    require(fn["ptypes"] == ["ptr", "i32", "i64"] and fn["ret"] == "i64", fn["header"])
+    file, cmd, arg = fn["pnames"]
+    user, slot, ops = blocks[1][:3]
+    require(raw[val(user)] == f"inttoptr i64 {arg} to ptr", user)
+    field(slot, ops, ptr, "ops")
+    nr_addr, nr, empty, _ = blocks[5]
+    field(nr_addr, nr, val(ops), "count", "i32")
+    test(empty, "eq", "i32", val(nr), "0")
+    guard(5, empty)
+    table_addr, table, count, first, found, _ = blocks[7]
+    field(table_addr, table, val(ops), "table")
+    require(raw[val(count)] == f"zext i32 {val(nr)} to i64", count)
+    load(first, val(table), "i32", 4)
+    test(found, "eq", "i32", val(first), cmd)
+    guard(7, found)
+    index, inc, end, _ = blocks[9]
+    phi(index, "i64", {7: "0", 10: val(inc)})
+    require(inc["op"] == "add" and inc["ty"] == "i64" and inc["lhs"] == val(index)
+            and inc["rhs"] == "1", inc)
+    test(end, "eq", "i64", val(inc), val(count))
+    guard(9, end)
+
+    # Check both predecessors of the size phis. Only the first is reachable
+    # with one command, even if the caller passes an unknown command.
+    later = blocks[10][0]
+    require(later["op"] == "gep" and later["elem"] == "%struct.proc_ioctl_arg"
+            and later["base"] == val(table) and later["steps"] == [("i64", val(inc))], later)
+    out_size, in_size, size, zero, _ = blocks[13]
+    for name, merged, offset in (("input", in_size, 0), ("output", out_size, 2)):
+        incoming = {}
+        for b, base, start in ((8, table, 0), (11, later, 1)):
+            addr, value = blocks[b][start + offset:start + offset + 2]
+            field(addr, value, val(base), name, "i32", 4)
+            incoming[b] = val(value)
+        phi(merged, "i32", incoming)
+    call(size, "llvm.umax.i32", [val(in_size), val(out_size)])
+    test(zero, "eq", "i32", val(size), "0")
+    guard(13, zero)
+    wide, alloc, failed, _ = blocks[14]
+    require(raw[val(wide)] == f"zext i32 {val(size)} to i64", wide)
+    call(alloc, spec["allocator"], [val(wide), *spec["args"]])
+    test(failed, "eq", "ptr", val(alloc), "null")
+    guard(14, failed)
+    skip, _ = blocks[15]
+    test(skip, "eq", "i32", val(in_size), "0")
+    guard(15, skip)
+    buf = blocks[18][0]
+    phi(buf, "ptr", {13: "null", 15: val(alloc), 17: val(alloc)})
+
+    reload, method, target, null, select, invoke, drop, ok, nonzero, both, _ = blocks[22]
+    load(reload, val(slot))
+    field(method, target, val(reload), "method")
+    test(null, "eq", "ptr", val(buf), "null")
+    require(raw[val(select)] == f"select i1 {val(null)}, ptr {val(user)}, ptr {val(buf)}", select)
+    # The extractor represents every indirect callee with the same tag.
+    require(raw[val(invoke)].startswith(f"tail call i64 {val(target)}("), invoke)
+    call(invoke, "indirect", [file, cmd, val(select)])
+    call(drop, "pde_unpin", [ptr])
+    test(ok, "sgt", "i64", val(invoke), "-1")
+    test(nonzero, "ne", "i32", val(out_size), "0")
+    require(raw[val(both)] == f"and i1 {val(nonzero)}, {val(ok)}", both)
+    guard(22, both)
+    negative, _ = blocks[23]
+    test(negative, "slt", "i32", val(out_size), "0")
+    guard(23, negative)
+    length, copy, complete, _ = blocks[24]
+    require(raw[val(length)] == f"zext nneg i32 {val(out_size)} to i64", length)
+    call(copy, "_copy_to_user", [val(user), val(buf), val(length)])
+    test(complete, "eq", "i64", val(copy), "0")
+    guard(24, complete)
+
+    release, status, null, error, bypass, _ = blocks[26]
+    phi(release, "ptr", {b: val(alloc if b in (16, 17) else buf)
+                         for b in (16, 17, 19, 21, 23, 24, 25)})
+    phi(status, "i64", {16: "-14", 17: "-14", 19: "-25", 21: "-25",
+                        23: "-14", 24: "-14", 25: val(invoke)})
+    test(null, "eq", "ptr", val(release), "null")
+    require(raw[val(error)] == f"icmp ugt ptr {val(release)}, inttoptr (i64 -4096 to ptr)", error)
+    require(raw[val(bypass)] == f"or i1 {val(null)}, {val(error)}", bypass)
+    guard(26, bypass)
+    free, _ = blocks[27]
+    call(free, spec["release"], [val(release)])
+    result, ret = blocks[28]
+    phi(result, "i64", {0: "-25", 2: "-25", 4: "-25", 6: "-25", 11: "-25", 12: "-25",
+                        14: "-12", 26: val(status), 27: val(status)})
+    require(ret["op"] == "ret" and ret["v"] == val(result), ret)
+    return true_edges
+
+
 def kernel(build, out):
     """Re-emit only the three reviewed translation units, without in-tree deps."""
     database = json.loads((build / "compile_commands.json").read_text())
@@ -326,6 +453,7 @@ def kernel(build, out):
                 regions = SPEC["dispatch"]["pin_regions"]
                 ptr = SPEC["dispatch"]["entry_ptr"]
                 [pin] = {pin_loop(fn, r, ptr) for r in regions}
+                tests = buffer_flow(fn, ptr)
                 joins = {r[4] for r in regions}
                 graph = flow.cfg_of_fn(fn)
                 actions = []
@@ -351,6 +479,7 @@ def kernel(build, out):
         require(found == expected.keys(), source)
     values = ", ".join(map(str, (*pin, *drop, *wait)))
     return "\n".join([flow.lean_cfg("proc", graph), removal,
+                      f"def routing : Buffer.Routing := ⟨cfg_proc, {tests}⟩",
                       f"def extracted : Rundown.Protocol := ⟨cfg_removal, {values}⟩"])
 
 
@@ -401,14 +530,15 @@ def compile_case(build, out, case, linked, symbols):
 
 
 def certificate(graph, cases):
-    lines = ["import Snapshot", "import Rundown", "open Snapshot Klean.Flow", graph,
+    lines = ["import Buffer", "import Rundown", "open Snapshot Klean.Flow", graph,
              "theorem proc_match : cfg_proc = dispatch := by decide",
+             "theorem routing_match : routing = Buffer.reviewed := by decide",
              "theorem protocol_match : extracted = Rundown.reviewed := by decide",
              """theorem removal_safe {b w n} (r : Rundown.Reach extracted b w n)
     (exit : isExit extracted.graph b = true) : n = 0 ∧ w = extracted.bias := by
   rw [protocol_match] at r exit ⊢
   exact Rundown.returned r exit"""]
-    names = ["proc_match", "protocol_match", "removal_safe"]
+    names = ["proc_match", "routing_match", "protocol_match", "removal_safe"]
     for case, (digest, data) in cases.items():
         errors, success, exit_trace, timer, hook, reads, cmd, size_in, size_out, writes = data
         exit_ref = "leak" if case == "leak" else "unload"
@@ -426,7 +556,27 @@ theorem {name} :
       0x80087301, 0, 8, fields⟩ : Evidence) ∧
     accept {case}Data = {expected} := by decide
 """)
-    lines.append("""open Lean in
+    names.extend(["buffer_result", "buffer_copy", "no_copy_in"])
+    lines.append("""theorem buffer_result {q s} (path : Buffer.Reach routing goodData q 28 s) :
+    s ∈ Buffer.returns q := by
+  rw [routing_match] at path
+  exact Buffer.returned (by decide) path
+
+theorem buffer_copy {cmd allocated rv left s}
+    (path : Buffer.Reach routing goodData (Buffer.observe goodData cmd allocated rv left) 24 s) :
+    cmd.toNat = goodData.cmd ∧ allocated = true ∧ 0 ≤ rv.toInt ∧
+    s = ([15,22], .pending) ∧ goodData.output < 2^31 ∧
+    (∀ w ∈ goodData.writes, w.1 + w.2 ≤ max goodData.input goodData.output) ∧
+    ∀ i < goodData.output, ∃ w ∈ goodData.writes, w.1 ≤ i ∧ i < w.1 + w.2 := by
+  rw [routing_match] at path
+  simpa only [Buffer.observe, beq_iff_eq, decide_eq_true_eq] using
+    Buffer.copy_safe (by decide) path
+
+theorem no_copy_in (q s) : ¬Buffer.Reach routing goodData q 17 s := by
+  rw [routing_match]
+  exact Buffer.no_input (by decide) q s
+
+open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for n in [%s] do
@@ -456,7 +606,7 @@ def main():
     lean_path = subprocess.check_output(["lake", "env", "printenv", "LEAN_PATH"],
                                         cwd=ROOT, text=True).strip()
     env = dict(os.environ, LEAN_PATH=str(out) + os.pathsep + lean_path)
-    for name in ("Snapshot", "Rundown"):
+    for name in ("Snapshot", "Rundown", "Buffer"):
         subprocess.run(["lean", "-o", out / f"{name}.olean", f"{name}.lean"],
                        cwd=HERE, env=env, check=True)
     subprocess.run(["lean", proof], cwd=ROOT, env=env, check=True)

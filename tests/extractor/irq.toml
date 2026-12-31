@@ -1,0 +1,15 @@
+# Example projection. Assume an unmasked entry and require an unmasked exit.
+[asm.x86Cli]
+acquire = "masked"
+
+[asm.x86Sti]
+release = "masked"
+
+[asm.armIrqMask]
+acquire = "masked"
+
+[asm.armIrqUnmask]
+release = "masked"
+
+[calls.schedule]
+forbid_while = ["masked"]

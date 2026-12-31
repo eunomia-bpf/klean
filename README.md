@@ -60,7 +60,8 @@ summary and sets `steps.proofs.outputs.summary` to the workspace-relative
 path. A failed check returns the verifier's exit status.
 
 For LLVM targets the host also needs Python 3.10+ and Clang, or LLVM
-`opt` for explicit IR files. A completed LLVM check sets two additional
+`opt` for explicit IR files. Use Python 3.11+ for TOML resource packs.
+A completed LLVM check sets two additional
 workspace-relative outputs, `steps.proofs.outputs.flow` for the function
 verdicts and `steps.proofs.outputs.asm` for assembly sites. Either file
 can be empty. A check with findings publishes all three paths and still
@@ -83,7 +84,7 @@ docker run --rm --network=none -v "$PWD/examples/ring:/work" klean-verify:latest
 For the Action, set `platform: docker` under `with` and supply the same
 image on the runner, or set `image` to a registry reference. The container
 runs without network access and writes the report and temporary files in
-the mounted project. Run the composite step tests with Python 3.10+ and PyYAML
+the mounted project. Run the composite step tests with Python 3.11+ and PyYAML
 using `python3 examples/ci/test.py` or
 `python3 examples/ci/test.py --image klean-verify:latest`.
 
@@ -206,8 +207,9 @@ exercise the initializer and layout checks.
 ## Verify LLVM resource use
 
 Build the CLI as above. The LLVM backend needs Python 3.10+ and Clang.
-Run `bash examples/flow/test.sh` for a spinlock branch, an RCU section,
-inline assembly and failure cases. The example uses this configuration.
+Run `bash examples/flow/test.sh` with Python 3.11+ and LLVM `opt` for a
+spinlock branch, an RCU section, inline assembly, a queue and failure cases.
+The default example uses this configuration.
 
 ```toml
 backend = "llvm"
@@ -247,12 +249,13 @@ Existing ProofCert configs keep the Csyntax backend. Set `backend = "csyntax"`
 explicitly to pin it even for a discovery config.
 
 The summary counts all functions and separately counts checked graphs and
-findings. The checker covers the direct resource and sleep calls recognized
-by `tools/kernel_flow.py`. It assumes an empty entry state and requires an
-empty state on return. Intentional handoffs and joins with multiple states
-can therefore produce findings. Each certificate proves `Klean.Flow.checkInv`
-on the extracted graph. The compiler and lowering remain trusted. The proof
-does not cover C functional correctness, lock identity or assembly semantics.
+findings. By default the checker covers direct resource and sleep calls
+recognized by `tools/kernel_flow.py`. It assumes an empty entry state and
+requires an empty state on return. Intentional handoffs and joins with multiple states
+can therefore produce findings. Each certificate proves `EnvSpec.Flow.check`
+on the extracted graph, including resource balance and guards. The compiler
+and lowering remain trusted. The proof does not cover C functional
+correctness, lock identity or assembly semantics.
 See `.klean/work/verify/flow.jsonl` for function verdicts and
 `.klean/work/verify/asm.jsonl` for `EnvSpec.Asm.Site` obligations, including
 unknown templates. Generated Lean shards live only for the run.
@@ -263,6 +266,44 @@ you want to keep before rerunning. LLVM publishes the JSONL files only
 after all generated proofs pass replay and AxiomGate. If no graph can be
 certified, the completed report shows why the check failed and both modes
 return a nonzero exit status.
+
+### Define a project's resource rules
+
+Set `flow_pack` to a TOML path relative to the project root. This selects
+the same rules as cached Flow replay and replaces the default call mapping.
+The [queue example](examples/flow/queue) uses the following `.klean.toml`.
+
+```toml
+backend = "llvm"
+targets = ["queue.c"]
+flow_pack = "slots.toml"
+```
+
+Run it from the repository root with the built CLI.
+
+```sh
+export KLEAN_ROOT="$PWD"
+(cd examples/flow/queue && "$KLEAN_ROOT/.lake/build/bin/klean" verify --config .klean.toml)
+```
+
+In [slots.toml](examples/flow/queue/slots.toml), `[calls.NAME]` selects a
+direct call and `[asm.KIND]` selects a classified assembly site. Each rule
+checks `requires` and `forbid_while` against the current state before applying
+`release` and then `acquire`. The assembly report uses the same
+[`asm_globals` bindings](tests/extractor/preempt.toml) as the guard check.
+Unmatched sites have no resource effect.
+For example, notifying a reader before publication fails even if the slot
+is released later. Use distinct resource kinds for distinct obligations.
+A release clears every occurrence of its kind.
+
+`[functions.NAME]` sets the ordered `entry` and `exit` lists for each matching
+definition. Omitted lists are empty. The queue's `begin_write` must return
+with a slot held. The separate proof of `finish_write` assumes a slot on entry.
+Callers remain responsible for satisfying that assumption. A graph is checked
+when it has a matching action or a function contract. Review `flow.jsonl`
+for the selected pack, ordered actions, entry and exit. Successful checks with
+a nonempty interface report `contract-satisfied` and empty interfaces report
+`balanced`.
 
 ## License
 

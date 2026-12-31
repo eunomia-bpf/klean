@@ -1,0 +1,21 @@
+[calls.reserve_slot]
+forbid_while = ["slot"]
+acquire = "slot"
+
+[calls.write_slot]
+requires = ["slot"]
+
+[asm.emptyMemoryClobber]
+requires = ["slot"]
+
+[calls.publish_slot]
+release = "slot"
+
+[calls.notify_reader]
+forbid_while = ["slot"]
+
+[functions.begin_write]
+exit = ["slot"]
+
+[functions.finish_write]
+entry = ["slot"]

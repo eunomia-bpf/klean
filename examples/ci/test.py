@@ -46,6 +46,17 @@ def check_ring(inputs):
         assert "VerifyBundle.Ring" not in summary and not output
 
 
+def check_pack(tmp, inputs):
+    inputs = inputs | {"working-directory": "flow/queue"}
+    code, summary, output = run(tmp, **inputs)
+    assert code == 0 and 'Flow pack: "slots.toml"' in summary
+    paths = dict(line.split("=", 1) for line in output.splitlines())
+    report = root / "examples" / paths["flow"]
+    rows = [json.loads(line) for line in report.read_text().splitlines()]
+    assert {r["function"] for r in rows if r["verdict"] == "contract-satisfied"} == {
+        "begin_write", "finish_write"}
+
+
 def check_flow(tmp, inputs):
     project = tmp / "project with spaces"
     reports = project / ".klean/work/verify"
@@ -94,6 +105,8 @@ if __name__ == "__main__":
     if args.image:
         inputs.update(platform="docker", image=args.image)
     check_ring(inputs)
+    with tempfile.TemporaryDirectory() as tmp:
+        check_pack(Path(tmp), inputs)
     with tempfile.TemporaryDirectory() as tmp:
         check_flow(Path(tmp), inputs)
     with tempfile.TemporaryDirectory() as tmp:

@@ -1,4 +1,5 @@
 import Klean.AxiomGate
+import Klean.Frontend.Flow
 import Klean.Isa.AsmContract
 /-!
 Negative selftest for `AxiomGate`: violating theorems must be rejected.
@@ -89,3 +90,20 @@ open Lean Klean.Isa.IsaDischarge in
     let (ok, _, bad) := Klean.checkConstant env n
     unless ok do throwError m!"ISA audit failed for {n} with {bad}"
   IO.println s!"AxiomGate ok ({statements.length} ISA statements)"
+
+open Lean Klean.Flow Klean.Frontend.Flow in
+#eval show CoreM Unit from do
+  let env ← getEnv
+  unless Klean.constantOk env ``EnvSpec.Flow.check_sound do
+    throwError "Flow guard soundness audit failed"
+  -- The base CFG stays balanced when the guard moves after the release.
+  -- Both inference and certificate replay must reject that ordering.
+  let graph : Cfg := ⟨2, 0, [(0, 1)], [(0, "req:item"), (0, "rel:item"), (1, "ret")]⟩
+  let entry := ["item"]
+  let .ok inv := inferInv graph entry [] | throwError "Expected a valid handoff"
+  unless EnvSpec.Flow.check graph inv entry [] do throwError "Handoff replay failed"
+  let late := { graph with actions := [(0, "rel:item"), (1, "req:item"), (1, "ret")] }
+  unless checkInvE late inv entry [] do throwError "Expected the same balance"
+  if EnvSpec.Flow.check late inv entry [] || (inferInv late entry []).isOk then
+    throwError "Accepted a guard after release"
+  IO.println "Flow guard checks passed"

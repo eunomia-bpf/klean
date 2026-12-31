@@ -5,6 +5,7 @@ export KLEAN_ROOT=${KLEAN_ROOT:-$(cd "$here/../.." && pwd)}
 unset KLEAN_LLVM_BUILD_DIR
 cli="$KLEAN_ROOT/.lake/build/bin/klean"
 python3 "$here/targets.py"
+python3 "$here/packs.py"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cd "$work"

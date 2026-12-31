@@ -46,6 +46,16 @@ theorem arm64_step {word : BitVec 32} {effect : ArmState → ArmState}
     rw [Arm.stepi_decode live fetch hd]
     exact proof s live
 
+/-- RIP-relative LEA adds the signed displacement to the following PC.
+The decoded displacement is already sign-extended to register width. -/
+theorem ripLea (dst : GPR) (disp : Val) (len : Nat) :
+    x86 [⟨.lea .q dst { ripRel := true, disp := disp }, len⟩] fun s =>
+      let next := s.rip + BitVec.ofNat 64 len
+      (s.setReg .q dst (next + disp)).setRip next := by
+  apply x86_one
+  intro s h
+  exact ⟨by simp [step, h, Ea.offset], h⟩
+
 /-- Displacement-only GS references, with the decoder's extended displacement. -/
 def gs (d : Val) : Operand := .mem { seg := some .gs, disp := d }
 

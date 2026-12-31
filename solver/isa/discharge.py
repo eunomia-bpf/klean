@@ -17,6 +17,7 @@ import argparse
 from collections import Counter
 from dataclasses import dataclass
 import hashlib
+from itertools import zip_longest
 import json
 from pathlib import Path
 import re
@@ -159,6 +160,24 @@ def x86_operand(token, site, suffix, lock):
     return Operand(f"${v}", f"(.imm {v})", v)
 
 
+def rip_lea(site, args):
+    """One 64-bit register result, no relocations or address inputs."""
+    match = re.fullmatch(r"(-?(?:0|[1-9][0-9]{0,9}))?\(%rip\)\s*,\s*\$(?:0|\{0:q\})", args)
+    require(match and site["signature"] == "i64" and not site["operands"])
+    require(re.fullmatch(r"=&?r(?:,~\{[^,{}]+\})*", site["constraints"]))
+    disp = int(match[1] or 0)
+    require(-(1 << 31) <= disp < (1 << 31))
+    value = disp % (1 << 64)
+    dst = register(REGS[0], "q", 0)
+    asm = f"leaq {disp or ''}(%rip), {dst.text}"
+    op = f".lea .q .{dst.reg} {{ ripRel := true, disp := {value} }}"
+    law = (f"dataOf (X86.step INSTR u) = dataOf ((u.setReg .q .{dst.reg} "
+           f"(nr + {value})).setRip nr) := by\n"
+           f"    intro u nr\n    exact congrArg dataOf (Klean.Isa.IsaDischarge.ripLea .{dst.reg} "
+           f"{value} INSTR.len u rfl).1")
+    return Case("x86_64", asm, op, f"t.getReg .q .{dst.reg} = t.rip + {value}", law=law)
+
+
 def effect(op, size, dst, src):
     """Equation on all running CPUs, including both data-dependent outcomes."""
     indexed_bit = op in BIT and dst.address is not None and bool(src.reg)
@@ -225,6 +244,8 @@ def x86(site, text):
     parts = text.split(None, 1)
     require(len(parts) == 2, "unsupported")
     mnemonic, args = parts
+    if not lock and mnemonic in ("lea", "leaq"):
+        return rip_lea(site, args)
     if mnemonic in X86_OPS:
         width = {"i8": "b", "i16": "w", "i32": "l", "i64": "q", "ptr": "q"}
         suffix = width.get(site["signature"])
@@ -409,7 +430,8 @@ def encode(case, mc):
     return data
 
 
-PRELUDE = """import Klean.Isa.X86
+PRELUDE = """import Solver.Isa.AsmDischarge
+import Klean.Isa.X86
 import Klean.Isa.Arm
 import Klean.AxiomGate
 
@@ -481,6 +503,7 @@ def discharge(sites, work, mc, mapping=None):
     counts, prefix = Counter(), Counter()
     reasons, cases, uses = Counter(), {}, Counter()
     targets, x86_groups = Counter(), Counter()
+    functions, residual = set(), set()
     digest = hashlib.sha256()
     last = None
     for line in sites:
@@ -488,6 +511,7 @@ def discharge(sites, work, mc, mapping=None):
         row = json.loads(line)
         # Accept both the flat extractor stream and the nested Asm.Key layout.
         fn = row["source"], row["function"]
+        functions.add(fn)
         site = row.get("site", row)
         if fn != last:
             after_branch = False
@@ -511,6 +535,7 @@ def discharge(sites, work, mc, mapping=None):
             category = BARRIER if case == BARRIER else TCB
             reason = case
         if category == TCB:
+            residual.add(fn)
             reasons[reason] += 1
         counts[category] += 1
         # Older extractors swallowed the rest of a function at a multiline
@@ -551,8 +576,33 @@ def discharge(sites, work, mc, mapping=None):
     return {"scope": "canonical operands, sequential ISA effects and concrete execution",
             "input_sha256": digest.hexdigest(),
             "counts": totals(counts), "through_first_callbr": totals(prefix),
+            "functions": {"with_sites": len(functions), "with_residual": len(residual),
+                          "all_sites_discharged": len(functions) - len(residual)},
             "targets": dict(targets), "x86_groups": dict(x86_groups),
             "tcb_reasons": dict(reasons), "certificates": len(checks), "instructions": evidence}
+
+
+def compare_mapping(previous, current):
+    """Check residual inclusion on identical ordered extractor sites.
+
+    Certificate numbers depend on encounter order and may change. Compare the
+    complete site digest instead, including operands, constraints and location.
+    """
+    retained = removed = 0
+    for n, (old, new) in enumerate(zip_longest(previous, current), 1):
+        if old is None or new is None:
+            raise ValueError(f"assembly mapping length changed at row {n}")
+        before, after = json.loads(old), json.loads(new)
+        if before["site_sha256"] != after["site_sha256"]:
+            raise ValueError(f"assembly site changed at row {n}")
+        a, b = before["category"], after["category"]
+        if a not in COUNTS or b not in COUNTS:
+            raise ValueError(f"unknown assembly category at row {n}")
+        if a != TCB and a != b:
+            raise ValueError(f"assembly regression at row {n}: {a} -> {b}")
+        retained += b == TCB
+        removed += a == TCB and b != TCB
+    return {"previous": retained + removed, "current": retained, "removed": removed}
 
 
 def main():
@@ -560,6 +610,8 @@ def main():
     ap.add_argument("sites", type=Path)
     ap.add_argument("--json", type=Path, required=True)
     ap.add_argument("--mapping", type=Path, help="optional JSONL index by site")
+    ap.add_argument("--previous-mapping", type=Path,
+                    help="require the same ordered sites and preserve every prior discharge")
     ap.add_argument("--llvm-mc", default="llvm-mc")
     ap.add_argument("--lean-dir", type=Path, help="retain the generated certificate shards")
     args = ap.parse_args()
@@ -567,7 +619,12 @@ def main():
         work = args.lean_dir or Path(tmp)
         work.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryFile(mode="w+") as mapping:
-            report = discharge(sites, work, args.llvm_mc, mapping if args.mapping else None)
+            need_index = args.mapping or args.previous_mapping
+            report = discharge(sites, work, args.llvm_mc, mapping if need_index else None)
+            if args.previous_mapping:
+                mapping.seek(0)
+                with args.previous_mapping.open() as previous:
+                    report["residual_comparison"] = compare_mapping(previous, mapping)
             if args.mapping:
                 mapping.seek(0)
                 with args.mapping.open("w") as out:

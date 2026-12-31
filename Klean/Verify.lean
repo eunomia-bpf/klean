@@ -222,6 +222,7 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
   -- 3. extract each target with its compile_commands flags (absolute -I)
   let mut mods : List String := []
   let mut fnHashes : Array (String × String) := #[]
+  let mut externals : Array String := #[]
   let mut failed := false
   for t in targets do
     let m := modName t
@@ -312,6 +313,10 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
               match fn.getObjValAs? String "name", fn.getObjValAs? String "hash" with
               | .ok n, .ok h => fnHashes := fnHashes.push (n, h)
               | _, _ => pure ()
+          if let .ok (.arr a) := j.getObjVal? "externals" then
+            for e in a do
+              if let .ok n := e.getObjValAs? String "name" then
+                if !externals.contains n then externals := externals.push n
       | _ => pure ()
   -- 8. proof-store hash comparison (hard failure on any mismatch)
   let storeDir := if cfg.proofStore.startsWith "/" then (cfg.proofStore : System.FilePath)
@@ -331,7 +336,7 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
           IO.println s!"FAIL: function {n} has no proof-store hash (run klean verify --update-store after proof)"
           return 1
   -- 10. build proofs + meta-audit (AxiomGate + coverage + forbid list)
-  let mut ax : List String := ["import Lean", "import Klean.AxiomGate"]
+  let mut ax : List String := ["import Lean", "import Klean.AxiomGate", "import EnvSpec.LinuxKernel", "import EnvSpec.Posix"]
   ax := ax ++ imports
   ax := ax ++ [
     "open Lean",
@@ -380,6 +385,19 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
     "  else if !uncovered.isEmpty then",
     "    IO.println (\"COVERAGE FAIL (not referenced in any theorem type): \" ++ toString uncovered)",
     "  else",
+    "    -- match unresolved externals against built-in EnvSpec packs",
+    "    let packs : List (String × EnvSpec.Library) := [",
+    "      (\"posix\", EnvSpec.Posix.lib), (\"linux-kernel\", EnvSpec.LinuxKernel.lib)]",
+    "    let extNames : List String := [" ++ String.intercalate ", " (externals.toList.map (fun n => s!"\"{n}\"")) ++ "]",
+    "    let ignore (n : String) : Bool :=",
+    "      n.startsWith \"__compcert\" || n.startsWith \"__builtin\" || n == \"main\"",
+    "    let mut matched : List String := []",
+    "    let mut assumed : List String := []",
+    "    for e in extNames do",
+    "      if ignore e then continue",
+    "      let hit := packs.any (fun (_, L) => (L.find? e).isSome)",
+    "      if hit then matched := matched ++ [e] else assumed := assumed ++ [e]",
+    "    IO.println s!\"envspec: {matched.length} matched, {assumed.length} assumed [{String.intercalate \", \" assumed}]\"",
     "    IO.println s!\"meta-audit ok ({env.constants.toList.length} constants, {proofTheorems.length} theorems)\""]
   -- forbidden proof constructs (textual, comments stripped)
   let mut badText : List String := []
@@ -399,6 +417,8 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
     IO.println s!"proof build failed:\n{pbo}"
     return 1
   let (pc, po) ← sh lakeDir "lake env lean MetaAudit.lean"
+  for ln in po.splitOn "\n" do
+    if ln.startsWith "envspec:" then IO.println ln
   if pc != 0 || po.contains "FAIL" then
     IO.println s!"proof build/meta-audit failed:\n{po}"
     return 1

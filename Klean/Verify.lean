@@ -1,6 +1,7 @@
 import Lean
 import Lean.Data.Json
 import Klean.Frontend.Extract
+import Klean.Frontend.Context
 import Klean.Frontend.Inspect
 
 /-!
@@ -15,7 +16,7 @@ current commit on every run into an ephemeral, gitignored work directory
   proof bundle; only the standard axioms are allowed;
 * every extracted target function is referenced by a standalone verified theorem
   statement (no dead or shadow-only extractions);
-* function-level AST hashes are compared with the recorded proof-store hashes;
+* function ASTs and shared declarations are compared with the proof-store hashes;
   any mismatch is a hard failure (never a stale proof accepted).
 -/
 namespace Klean.Verify
@@ -138,14 +139,27 @@ structure FunctionHash where
   hash : String
   deriving FromJson, ToJson
 
-def readHashes (p : System.FilePath) : IO (Array FunctionHash) := do
-  if !(← p.pathExists) then return #[]
-  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile p))
-  IO.ofExcept (j.getObjValAs? (Array FunctionHash) "functions")
+/-- One entry per translation unit, including those with no functions. -/
+structure ContextHash where
+  target : String
+  hash : String
+  deriving FromJson, ToJson
 
-def writeHashes (p : System.FilePath) (hs : Array FunctionHash) : IO Unit := do
+structure ProofStore where
+  functions : Array FunctionHash
+  contexts : Array ContextHash
+  deriving FromJson, ToJson
+
+def readHashes (p : System.FilePath) : IO ProofStore := do
+  if !(← p.pathExists) then return ⟨#[], #[]⟩
+  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile p))
+  if let .error _ := j.getObjVal? "contexts" then
+    throw (IO.userError s!"{p} lacks translation unit hashes. Run verify --update-store and review the changes.")
+  IO.ofExcept (fromJson? j)
+
+def writeHashes (p : System.FilePath) (hs : ProofStore) : IO Unit := do
   let tmp := p.addExtension "tmp"
-  IO.FS.writeFile tmp ((Json.mkObj [("functions", toJson hs)]).pretty ++ "\n")
+  IO.FS.writeFile tmp ((toJson hs).pretty ++ "\n")
   IO.FS.rename tmp p
 
 /-- Run a shell command, returning `(exitCode, stdout ++ stderr)`. -/
@@ -286,12 +300,12 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
   -- proofs into the ephemeral workspace
   for (src, st) in proofFiles do
     copyFile src (lakeDir / s!"{st}.lean")
-  -- 5. AST inspect program for per-function normalized hashes
-  let mut ilst : List String := ["import Klean.Frontend.Inspect"]
+  -- 5. Inspect typed functions and their translation unit contexts
+  let mut ilst : List String := ["import Klean.Frontend.Context"]
   for m in mods do
     ilst := ilst ++ [s!"import VerifyBundle.{m}.{m}Src", s!"import VerifyBundle.{m}.{m}Prog"]
   let reports := mods.map fun m =>
-    s!"programJson VerifyBundle.{m}.{m}.p VerifyBundle.{m}.{m}Src.names"
+    s!"verifyProgramJson VerifyBundle.{m}.{m}.p VerifyBundle.{m}.{m}Src.names"
   ilst := ilst ++ ["open Klean.Frontend",
     "#eval IO.FS.writeFile \"report.json\" (Lean.Json.arr #[" ++
       String.intercalate ", " reports ++ "]).compress"]
@@ -317,7 +331,10 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
   if units.size != targets.length then
     IO.println "verify: incomplete AST report"
     return 1
+  let mut contexts : Array ContextHash := #[]
   for target in targets, unit in units do
+    let hash ← IO.ofExcept (unit.getObjValAs? String "context")
+    contexts := contexts.push { target, hash }
     for fn in (← IO.ofExcept (unit.getObjValAs? (Array Json) "functions")) do
       let name ← IO.ofExcept (fn.getObjValAs? String "name")
       let hash ← IO.ofExcept (fn.getObjValAs? String "hash")
@@ -332,9 +349,13 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
                   else root / cfg.proofStore
   let store := storeDir / "ast-hashes.json"
   if !writeStore then
-    let stored ← readHashes store
+    let stored ← try
+        readHashes store
+      catch e =>
+        IO.eprintln s!"verify: cannot read proof store: {e}"
+        return 1
     for f in fnHashes do
-      match stored.find? (fun x => x.target == f.target && x.name == f.name) with
+      match stored.functions.find? (fun x => x.target == f.target && x.name == f.name) with
       | some old =>
           if old.hash != f.hash then
             IO.println s!"FAIL: stale/mismatched AST for {f.name} in {f.target}: proof-store {old.hash} != fresh {f.hash}"
@@ -342,8 +363,18 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
       | none =>
           IO.println s!"FAIL: function {f.name} in {f.target} has no proof-store hash"
           return 1
-    if stored.size != fnHashes.size then
+    if stored.functions.size != fnHashes.size then
       IO.println "FAIL: extra or duplicate proof-store entries"
+      return 1
+    for ctx in contexts do
+      let some old := stored.contexts.find? (·.target == ctx.target)
+        | IO.println s!"FAIL: missing translation unit hash for {ctx.target}"
+          return 1
+      if old.hash != ctx.hash then
+        IO.println s!"FAIL: stale translation unit context for {ctx.target}: proof-store {old.hash} != fresh {ctx.hash}"
+        return 1
+    if stored.contexts.size != contexts.size then
+      IO.println "FAIL: extra or duplicate translation unit hashes"
       return 1
   let fnNames := fnHashes.toList.map fun f =>
     let m := modName f.target
@@ -435,7 +466,7 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
     return 1
   if writeStore then
     IO.FS.createDirAll storeDir
-    writeHashes store fnHashes
+    writeHashes store ⟨fnHashes, contexts⟩
     IO.println s!"wrote proof-store hashes for {fnHashes.size} functions"
   IO.println s!"verify ok: {mods.length} targets, {fnHashes.size} functions, 100% covered"
   -- concise summary

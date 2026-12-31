@@ -62,10 +62,16 @@ referenced by theorem statements in each target. The
 
 For an intentional C change or migration from the old arity-only hashes,
 run `klean verify --config .klean.toml --update-store` locally and review the
-hash changes. Each entry now includes the target path and a fingerprint of
-the typed function body and declarations. The store is replaced only after
-the proofs and audit pass. In CI, omit `--update-store` to check the recorded
-hashes.
+diff. Also run this once for a store without `contexts`. The store is replaced
+only after the proofs and audit pass. In CI, omit `--update-store` to check
+the recorded hashes.
+
+The store records a hash of each typed function and a separate `contexts`
+entry for each translation unit, including files that define only data.
+This catches changes to global initializers, struct and union layouts,
+external declarations and symbol visibility even when function bodies
+stay the same. Run `lake env python3 examples/multi/test/context.py` to
+exercise the initializer and layout checks.
 
 ## License
 

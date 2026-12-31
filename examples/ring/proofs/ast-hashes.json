@@ -1,3 +1,4 @@
 {"functions":
  [{"target": "ring.c", "name": "ring_count", "hash": "2028483141948404278"},
-  {"target": "ring.c", "name": "main", "hash": "9695262166780201863"}]}
+  {"target": "ring.c", "name": "main", "hash": "9695262166780201863"}],
+ "contexts": [{"target": "ring.c", "hash": "7187413079240032653"}]}

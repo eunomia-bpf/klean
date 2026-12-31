@@ -351,4 +351,125 @@ theorem reclamation_invariant (M : MachineSemantics (platform base d))
   exact reclamation_of_preservation M init r allocated
     (fun s l t safe hs => isolated_step safe (hardware s l t hs)) order
 
+/-- Account separately for each device, even when transaction identifiers
+or interrupt vectors coincide. -/
+def submitted (dev : DeviceId) : Label → Bool
+  | .vis (.dmaRead k ..) | .vis (.dmaWrite k ..) => k == dev
+  | _ => false
+
+def completed (dev : DeviceId) : Label → Bool
+  | .vis (.dmaCompletion k _) => k == dev
+  | _ => false
+
+def raised (dev : DeviceId) : Label → Bool
+  | .vis (.irqRaise k _) => k == dev
+  | _ => false
+
+variable {cfg : DeviceConfig}
+
+/-- Outstanding transfers balance exactly. An autonomous reset can discard
+unused completions, so the second balance is an inequality. -/
+def Balance (dev : DeviceId) (s : State base cfg.spec) (l : Label)
+    (t : State base cfg.spec) : Prop :=
+  t.iommu.outstanding.countP (fun x => x.dev == dev) + (completed dev l).toNat =
+    s.iommu.outstanding.countP (fun x => x.dev == dev) + (submitted dev l).toNat ∧
+  (t.devices dev : Bank).completions + (raised dev l).toNat ≤
+    (s.devices dev : Bank).completions + (completed dev l).toNat
+
+theorem step_balance (dev : DeviceId) (ordered : cfg.completionBeforeIrq = true)
+    {s t : State base cfg.spec} {l}
+    (h : Step base cfg.spec s l t) : Balance (base := base) (cfg := cfg) dev s l t := by
+  cases h with
+  | io c k a x q h =>
+    have same := Bus.issue_credit (cfg := cfg) h
+    have eq : ((update s.devices k x dev) : Bank).completions =
+        (s.devices dev : Bank).completions := by
+      by_cases e : dev = k <;> simp [update, e, same]
+    cases a with
+    | mk space _ _ _ write =>
+      cases space <;> cases write <;>
+        exact ⟨rfl, Nat.le_of_eq (congrArg (· + 0) eq)⟩
+  | flush k x q h =>
+    have same := Bus.flush_credit (cfg := cfg) h
+    by_cases e : dev = k <;> simp [Balance, update, submitted, completed, raised, e, same]
+  | autonomous k a x kind h =>
+    by_cases e : dev = k
+    · subst dev
+      change cfg.advance _ a x at h
+      rcases kind with rfl | rfl | rfl <;>
+        simp [DeviceConfig.advance] at h <;>
+        simp [Balance, update, submitted, completed, raised, h, DeviceConfig.initial]
+    · simp [Balance, submitted, completed, raised, update, e]
+  | raise k v x h =>
+    have credit := (cfg.irq_requires_completion _ _ _ ordered h).2
+    by_cases e : dev = k
+    · subst dev
+      simp [Balance, submitted, completed, raised, update, credit]
+    · simp [Balance, submitted, completed, raised, update, e, Bool.toNat, Ne.symm e]
+  | issue k id v data tx next _ h =>
+    obtain ⟨_, _, _, queued, _⟩ := IommuState.submit_spec h
+    unfold transferEvent
+    split <;> simp [Balance, submitted, completed, raised, queued, List.countP_cons,
+      Bool.toNat]
+  | complete tx x pending h =>
+    have count := (List.perm_cons_erase pending).countP_eq (fun t => t.dev == dev)
+    rw [List.countP_cons] at count
+    change x = { (s.devices tx.dev : Bank) with
+      completions := (s.devices tx.dev : Bank).completions + 1, lastData := s.memory tx.pa } at h
+    refine ⟨by simpa [completed, submitted, Bool.toNat] using count.symm, ?_⟩
+    by_cases e : dev = tx.dev <;> simp [raised, completed, update, h, e]
+  | _ => exact ⟨rfl, Nat.le_refl _⟩
+
+/-- Every finite prefix has enough submissions and completions, including
+operations carried in from before the trace. Counts use the same device. -/
+def Ordered (dev : DeviceId) (pending credit : Nat) (tr : Trace) : Prop :=
+  ∀ pre : Trace, pre <+: tr →
+    pre.countP (raised dev) ≤ credit + pre.countP (completed dev) ∧
+    pre.countP (completed dev) ≤ pending + pre.countP (submitted dev)
+
+theorem ordered_of_balance {M : MachineSemantics (platform base cfg.spec)}
+    (dev : DeviceId)
+    (balance : ∀ s l t, M.step s l t → Balance (base := base) (cfg := cfg) dev s l t)
+    {s t tr} (run : Steps M s tr t) :
+    Ordered dev (s.iommu.outstanding.countP (fun x => x.dev == dev))
+      (s.devices dev : Bank).completions tr := by
+  intro pre hp
+  induction run generalizing pre with
+  | refl => simp at hp; simp [hp]
+  | @step a b c l tr h _ ih =>
+    cases pre with
+    | nil => simp
+    | cons x xs =>
+      obtain ⟨rfl, rest⟩ := List.cons_prefix_cons.mp hp
+      obtain ⟨pending, credit⟩ := balance a _ b h
+      obtain ⟨irqs, tx⟩ := ih xs rest
+      simp [List.countP_cons, Bool.toNat] at pending credit ⊢
+      constructor <;> omega
+
+/-- A concrete device and bus must refine the configured hardware from
+the stated initial pair. The identity label map forbids hiding an early
+IRQ or inserting an unobserved completion. -/
+def deviceBinding {P : Platform} (actual : MachineSemantics P) (init : MachineState P)
+    (base : Platform) (cfg : DeviceConfig) (start : State base cfg.spec) : Assumption :=
+  ⟨cfg.name, .deviceSpec,
+    ∃ sim : ForwardSim actual (machine base cfg.spec) some, sim.rel init start⟩
+
+theorem external_irq_order {P : Platform} {actual : MachineSemantics P}
+    {init : MachineState P} {start : State base cfg.spec}
+    (holds : AllAssumptionsHold [deviceBinding actual init base cfg start])
+    (dev : DeviceId) (ordered : cfg.completionBeforeIrq = true)
+    {tr t} (run : Steps actual init tr t) :
+    Ordered dev (start.iommu.outstanding.countP (fun x => x.dev == dev))
+      (start.devices dev : Bank).completions tr := by
+  obtain ⟨sim, related⟩ := holds.1
+  obtain ⟨_, path, _⟩ := sim.sound_steps run related
+  have identity : ∀ xs : Trace, mapTrace some xs = xs := by
+    intro xs
+    induction xs with
+    | nil => rfl
+    | cons _ _ ih => simp [mapTrace, ih]
+  rw [identity] at path
+  exact ordered_of_balance (base := base) (cfg := cfg) dev
+    (fun _ _ _ h => step_balance dev ordered h) path
+
 end Solver.Machine.DMA

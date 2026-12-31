@@ -191,16 +191,36 @@ With `--lean`, each extracted graph must equal one of the three
 [checked graphs](cross_config/Idr.lean). Each `idr_remove` and
 `idr_get_next` consumes and immediately restores the lock token as a
 precondition check. Only an actual RT acquisition introduces a potential
-sleep. Flow proves that every finite walk from entry satisfies these
-checks and every return leaves the lock released. This covers any number
-of iterator retries. On the pinned sample, six enabled profiles give 36
-graphs with 47 edges per profile.
+sleep. Starting with no locks held, Flow proves that every finite walk
+from entry satisfies these checks and every return leaves the lock
+released. This covers any number of iterator retries. On the pinned
+sample, six enabled profiles give 36 graphs with 47 edges per profile.
+
+The same graphs are also checked with a raw lock held or IRQs masked
+throughout the call. Both contexts forbid sleep. A separate token tracks
+the ID lock so the caller's token cannot authorize an ID access.
+
+| Caller context | Non-RT | RT |
+| --- | --- | --- |
+| No locks held, IRQs enabled | All six preserve the entry state | All six preserve the entry state |
+| Raw lock held or IRQs masked | All six preserve the entry state | All six have a path to a potentially blocking acquisition |
+
+`idr_atomic_conflicts` maps each affected helper to a sequence of block
+indices starting at entry. With `--lean`, each reported path must violate
+sleep exclusion and rule out every Flow certificate preserving the
+caller's state. The RT iterators acquire the lock in block `[0]`.
+Removal reaches it via `[0, 1]`, while the early return via `[0, 2]`
+preserves the caller's state even on RT. An empty object means no
+conflicts among the extracted helpers. Check `idr_graphs` for coverage.
 
 The proof assumes the translation from LLVM to these events, including
 the effects of the listed calls and inline assembly on the lock. It
-covers lock use only. It leaves ID allocation, object lifetime, atomic
-instruction semantics and termination outside its scope. A compiler
-change that reorganizes blocks may require a new graph proof.
+covers lock use and sleep exclusion for the specified entry states.
+It does not determine which callers use these states or check the
+legality of bottom-half operations in each interrupt context. ID allocation,
+object lifetime, atomic instruction semantics and termination are also
+outside its scope. A compiler change that reorganizes blocks may require
+a new graph proof.
 
 ### Build and boot each profile
 

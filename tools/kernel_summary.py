@@ -18,6 +18,67 @@ def digest(value):
     return hashlib.sha256(data).hexdigest()
 
 
+# Clang prints one record per line. Keep quoted operands (including assembly
+# and metadata strings) intact even when their contents look like references.
+IR_TOKEN = re.compile(
+    rf'(?P<quoted>{extract.QUOTED})|(?P<loop>, !llvm\.loop )?(?P<ref>[!#]\d+\b)'
+    r'|;.*|,? !(?:dbg|DIAssignID|srcloc) !\d+\b'
+    r'|^[ \t]*(?:#dbg_\w+|(?:tail )?call void @llvm\.dbg\.\w+)\(.*\n', re.M)
+
+
+def loop_record(ref, records):
+    """Match LLVM debug stripping for a self-referential loop tuple."""
+    value = records.get(ref, "")
+    if not value.startswith("distinct !{" + ref + ", ") or not value.endswith("}"):
+        return value
+    operands = extract.split_top(value[len("distinct !{"):-1])
+    kept = [op for op in operands[1:] if not records.get(op.strip(), "").startswith(
+        ("!DILocation(", "distinct !DILocation("))]
+    # LLVM drops the attachment entirely when it contains only locations.
+    return "distinct !{" + ",".join([ref, *kept]) + "}" if kept else None
+
+
+def local_ir(definition, records):
+    """Number reachable metadata and attribute groups in first-use order.
+
+    The local table retains sharing and back edges (e.g. loop identities).
+    Skip source locations in loop tuples without following their scopes
+    into the rest of the compilation unit.
+    """
+    slots = {}
+    pending = []
+    loops = {}
+
+    def rewrite(match):
+        if match["quoted"]:
+            return match[0]
+        ref = match["ref"]
+        if not ref:
+            return ""
+        if match["loop"]:
+            value = loop_record(ref, records)
+            if value is None:
+                return ""
+            if value:
+                loops[ref] = value
+        if ref not in slots:
+            slots[ref] = ref[0] + str(len(slots))
+            pending.append(ref)
+        return (match["loop"] or "") + slots[ref]
+
+    lines = IR_TOKEN.sub(rewrite, definition).splitlines()
+    body = "\n".join(line.rstrip() for line in lines if line.strip())
+    table = []
+    # Each substitution can enqueue more records, including forward references.
+    for ref in pending:
+        value = loops.get(ref, records.get(ref))
+        if value is None:
+            table.append([ref])  # Keep unresolved IDs distinct.
+        else:
+            table.append(IR_TOKEN.sub(rewrite, value))
+    return body, table
+
+
 def invariant(cfg):
     """Solve checkInvE's equality constraints once per reachable block."""
     acquired = {a[4:] for _, a in cfg["actions"] if a.startswith("acq:")}
@@ -90,7 +151,7 @@ def obligation(fn):
 def summarize(text):
     """Keep only direct call counts and small Flow inputs after each function."""
     target = re.findall(r'^target (?:triple|datalayout) = .+$', text, re.M)
-    attrs = dict(re.findall(r'^attributes #(\d+) = (.+)$', text, re.M))
+    records = dict(re.findall(r'^(?:attributes )?([!#]\d+) = (.+)$', text, re.M))
     for fn in extract.iter_functions(text):
         name = fn["name"]
         if not name:
@@ -102,10 +163,8 @@ def summarize(text):
                 if ins["op"] in ("call", "callbr", "invoke") and "site" not in ins:
                     calls[None if ins["indirect"] else ins["callee"]] += 1
 
-        # canon_fn is a coverage fingerprint and loses some operands. Include
-        # the full definition, even when the SSA lowering ignores an operation.
-        definition = "\n".join([fn["header"], *fn["body"]])
-        used = {k: attrs.get(k) for k in re.findall(r"#(\d+)", definition)}
+        # Hash the original instructions even when the SSA lowering omits operands.
+        definition, used = local_ir("\n".join([fn["header"], *fn["body"]]), records)
         ir_hash = digest([target, definition, used])
         status, proof = obligation(fn)
         interface = proof[2:] if proof else None

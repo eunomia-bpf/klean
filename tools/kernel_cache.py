@@ -6,6 +6,13 @@ After lake build, supply a current snapshot of Clang .ll files, for example:
   python3 tools/kernel_cache.py --work-dir /tmp/ir --cache /tmp/flow.sqlite \
       --graph-jsonl /tmp/graph.jsonl --jobs 2
 
+Unit reuse requires identical input bytes. For changed units, each ir_hash
+covers the target, function text and reachable numbered metadata and
+attribute groups in local order. It ignores comments, debug records and
+source locations. It does not cover module-wide type and global definitions.
+Proof reuse also requires matching checker, source, callee contracts and
+exact Flow inputs.
+
 The snapshot is authoritative. Use a dedicated directory containing only
 current units. Paths relative to it distinguish duplicate source basenames.
 With --build-dir use only the C units from compile_commands.json, identified

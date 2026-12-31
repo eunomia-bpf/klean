@@ -40,6 +40,11 @@ def call(ins, name, args):
     require(ins["op"] == "call" and ins["callee"] == name and ins["args"] == args, ins)
 
 
+def indirect_call(ins, target, args):
+    require(ins["op"] == "call" and ins["indirect"] and ins["callee"] is None and
+            ins["operand"] == target and ins["args"] == args, ins)
+
+
 def blocks(fn):
     return [b for _, b in fn["blocks"]]
 
@@ -120,6 +125,12 @@ def initialize(fn, alloc, layout):
     require(wide["op"] == "zext" and wide["v"] == val(count) and
             wide["from"] == "i32" and wide["to"] == "i64", wide)
     call(copy, "llvm.memcpy.p0.p0.i64", [val(dest), val(name), val(wide), "false"])
+    read, byte, dest, write = b[17][4:8]
+    load(read, val(addr), "i32", 4)
+    require(byte["op"] == "trunc" and byte["v"] == val(read) and
+            byte["from"] == "i32" and byte["to"] == "i8", byte)
+    gep(dest, val(alloc), layout["namelen"])
+    store(write, val(byte), dest, "i8", 4)
     ref, init = b[17][14:16]
     gep(ref, val(alloc), layout["refcnt"])
     require(init["op"] == "store" and
@@ -223,6 +234,36 @@ def free_number(seq, ino):
     return int(original["rhs"])
 
 
+def node_key(layout, cursor, size, length, addr, name, cmp, query, count):
+    """The node is embedded at a positive byte offset in its entry."""
+    gep(size, val(cursor), layout["namelen"] - layout["node"])
+    load(length, val(size), "i8", 4)
+    gep(addr, val(cursor), layout["name"] - layout["node"])
+    load(name, val(addr))
+    call(cmp, "memcmp", [query, val(name), val(count)])
+
+
+def insertion_tests(b, entry, layout):
+    addr, name, size, length, wide, _ = b[45]
+    gep(addr, entry, layout["name"])
+    load(name, val(addr))
+    gep(size, entry, layout["namelen"])
+    load(length, val(size), "i8", 4)
+    require(wide["op"] == "zext" and wide["v"] == val(length) and
+            wide["from"] == "i8" and wide["to"] == "i64", wide)
+    cur, slot, byte, longer, _ = b[49]
+    shorter, _ = b[50]
+    addr, other, cmp, frozen, same, _ = b[51]
+    node_key(layout, cur, slot, byte, addr, other, cmp, val(name), wide)
+    test(longer, "ugt", "i8", val(byte), val(length))
+    test(shorter, "ult", "i8", val(byte), val(length))
+    require(frozen["op"] == "freeze" and frozen["v"] == val(cmp), frozen)
+    test(same, "eq", "i32", val(frozen), "0")
+    negative, _ = b[46]
+    test(negative, "slt", "i32", val(frozen), "0")
+    return {46: negative, 49: longer, 50: shorter, 51: same}
+
+
 def registration(fn, spec):
     layout = spec["entry"]
     parent, entry, _ = fn["pnames"]
@@ -322,7 +363,8 @@ def registration(fn, spec):
     first, vacant, _ = b[44][4:]
     load(first, val(tree))
     test(vacant, "eq", "ptr", val(first), "null")
-    require(branch(fn, 44, vacant) == (53, 45), vacant)
+    guards.update(insertion_tests(b, entry, layout))
+    guards[44] = vacant
     offset, child, next_node, vacant, _ = b[48]
     cursor = b[49][0]
     phi(fn, offset, "i64", {46: "8", 47: "16", 50: "8"})
@@ -330,7 +372,7 @@ def registration(fn, spec):
     gep(child, val(cursor), val(offset))
     load(next_node, val(child))
     test(vacant, "eq", "ptr", val(next_node), "null")
-    require(branch(fn, 48, vacant) == (52, 49), vacant)
+    guards[48] = vacant
     address, cast, _ = b[52]
     gep(address, val(cursor), val(offset))
     require(cast["op"] == "ptrtoint" and cast["v"] == val(cursor) and cast["to"] == "i64", cast)

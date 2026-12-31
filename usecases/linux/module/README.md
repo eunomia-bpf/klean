@@ -177,6 +177,23 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
   A duplicate unlocks, releases the number and frees the entry. Only
   insertion followed by unlock returns the entry. Its flags enable the
   dispatcher and leave the permanent bit clear.
+- **Directory search.** Replay follows the eight-byte name through the
+  length store in `__proc_create`, the inlined insertion loop in
+  `proc_register` and the nine blocks of `pde_subdir_find`. It checks
+  the embedded node, name and length offsets against debug fields. Both
+  loops compare unsigned lengths first. Only equal lengths reach
+  `memcmp`. Insertion tests zero before the sign, while lookup tests the
+  sign first. The child phis select offset 16 for left and 8 for right.
+  On a hit the reader subtracts 120 from the node to recover the entry.
+- **Name and entry identity.** `ProcTree` in `Inode.lean` checks both
+  branch orders and proves lookup returns a pointer exactly when the
+  ordered tree contains that name and pointer. Registration rejects a
+  duplicate. Before rebalancing, a successful link preserves the order
+  and all existing bindings and adds exactly the new one. After
+  rebalancing, the same entry is found wherever it moved, provided the
+  tree remains ordered and retains the binding. `held_over_unload` uses
+  this lookup result for the reference increment. Reversing the equality
+  test can return a different eight-byte name.
 - **Lookup and inode ownership.** In the 12-block `proc_lookup_de` graph,
   a miss unlocks with no reference change. A hit increments the entry's
   reference count under the read lock and unlocks before calling
@@ -249,8 +266,8 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
 ## Trust boundary
 
 `Replay.lean` records the projected evidence and names each module build
-theorem with the SHA-256 of its artifact. AxiomGate checks 119 standalone
-statements and 40 fresh projection theorems. Replay also audits every
+theorem with the SHA-256 of its artifact. AxiomGate checks 131 standalone
+statements and 44 fresh projection theorems. Replay also audits every
 declaration in the eleven imported proof files. Only after replay and a final
 digest comparison does the script write `verified.sha256`. Keep the digest
 with a trusted build record. The digest identifies the checked bytes. It
@@ -277,10 +294,13 @@ eventual progress or the scheduler's wakeup behavior.
 The entry proof assumes zeroed fresh storage, valid inode allocation,
 the kernel tree and locking contracts, and stable mode, flags and operations
 after publication. No other caller removes the leaf or inserts children.
-The proof tracks the entry passed between calls. It does not verify tree
-balancing or name ordering. A hit assumes `pde_subdir_find` returns the
-registered entry under the lock. The VFS supplies a fresh inode on successful
-allocation, preserves its saved pointer, associates the file with that inode
+The directory proof assumes a lookup of the same eight bytes in the same
+parent, valid byte lengths and the standard unsigned byte comparison
+contract for `memcmp`. It assumes the tree under the read lock is ordered
+and that rebalancing and intervening updates preserve the new binding.
+It does not verify the rotations or the lock implementation.
+The VFS supplies a fresh inode on successful allocation, preserves its
+saved pointer, associates the file with that inode
 and calls the destructor once at the end of its lifetime. The proof covers
 all three splice branches without relying on a particular splice result.
 It does not establish eventual destruction. The reference history assumes

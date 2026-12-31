@@ -395,9 +395,8 @@ def buffer_flow(fn, ptr):
     field(method, target, val(reload), "method")
     test(null, "eq", "ptr", val(buf), "null")
     require(raw[val(select)] == f"select i1 {val(null)}, ptr {val(user)}, ptr {val(buf)}", select)
-    # The extractor represents every indirect callee with the same tag.
     require(raw[val(invoke)].startswith(f"tail call i64 {val(target)}("), invoke)
-    call(invoke, "indirect", [file, cmd, val(select)])
+    procfs.indirect_call(invoke, val(target), [file, cmd, val(select)])
     call(drop, "pde_unpin", [ptr])
     test(ok, "sgt", "i64", val(invoke), "-1")
     test(nonzero, "ne", "i32", val(out_size), "0")
@@ -445,6 +444,8 @@ def kernel(build, out):
         text = path.read_text()
         if source == "fs/proc/inode.c":
             inode.tables(text)
+        elif source == "fs/proc/generic.c":
+            inode.tree_fields(llvm.DebugFields(text.splitlines()), SPEC["entry"])
         elif source == "fs/char_dev.c":
             device.fields(llvm.DebugFields(text.splitlines()), SPEC["device"])
         elif source == "kernel/time/timer.c":
@@ -481,7 +482,8 @@ def kernel(build, out):
                     if i in joins:
                         actions.append((i, "acq:pin"))
                     for ins in block:
-                        action = SPEC["dispatch"]["calls"].get(ins.get("callee"))
+                        action = (SPEC["dispatch"]["indirect"] if ins.get("indirect") else
+                                  SPEC["dispatch"]["calls"].get(ins.get("callee")))
                         if action == "rel:pin":
                             require(ins["args"] == [ptr], ins)
                         if action:
@@ -565,6 +567,7 @@ def certificate(graph, cases):
              "theorem register_match : registration = Entry.register := by decide",
              "theorem subtree_match : subtree = Entry.remove := by decide",
              "theorem masks_match : masks = Entry.bits := by decide",
+             "theorem subdir_match : subdir = ProcTree.search := by decide",
              "theorem vfs_match : vfs = Inode.reviewed := by decide",
              "theorem refs_match : refs = Reclaim.reviewed := by decide",
              "theorem proc_match : cfg_proc = dispatch := by decide",
@@ -579,7 +582,31 @@ def certificate(graph, cases):
                   "unload_result", "refs_match", "inode_result", "failure_cleanup",
                   "ref_lifetime", "unload_reclaim", "vfs_match", "lookup_miss",
                   "lookup_hit", "inode_put", "lookup_balance", "held_over_unload"])
-    lines.append("""theorem register_result {force ds t}
+    names.extend(["subdir_match", "name_collision", "linked_directory", "named_lookup"])
+    lines.append("""theorem name_collision {t : ProcTree.Tree} (ok : ProcTree.Ordered t) (p : Nat) :
+    ProcTree.link registration p t = none ↔ ∃ a, ProcTree.Has ProcTree.target a t := by
+  rw [register_match, ProcTree.duplicate, Option.isSome_iff_exists]
+  exact exists_congr fun a => ProcTree.exact_lookup ok a
+
+theorem linked_directory {old linked p} (ok : ProcTree.Ordered old)
+    (insert : ProcTree.link registration p old = some linked) :
+    ProcTree.Ordered linked ∧ ProcTree.find subdir linked = some p ∧
+    ∀ q a, ProcTree.Has q a linked ↔ (q = ProcTree.target ∧ a = p) ∨ ProcTree.Has q a old := by
+  rw [register_match] at insert
+  rw [subdir_match]
+  have ordered := ProcTree.ordered_link ok insert
+  exact ⟨ordered, (ProcTree.published insert id ordered).2, ProcTree.contents insert⟩
+
+theorem named_lookup {old linked locked p}
+    (insert : ProcTree.link registration p old = some linked)
+    (kept : ProcTree.Has ProcTree.target p linked → ProcTree.Has ProcTree.target p locked)
+    (ok : ProcTree.Ordered locked) :
+    ProcTree.find subdir old = none ∧ ProcTree.find subdir locked = some p := by
+  rw [register_match] at insert
+  rw [subdir_match]
+  exact ProcTree.published insert kept ok
+
+theorem register_result {force ds t}
     (path : Entry.run registration (Entry.setup masks force) 0 [] ds = some (59,t)) :
     t = Entry.published ∨ t = Entry.duplicate ∨ t = Entry.failed := by
   rw [register_match, masks_match] at path
@@ -856,10 +883,15 @@ theorem unload_reclaim {force init exit t u pins w other prior events}
 /-- Trace one lookup from publication with the initial tree reference,
     then removal and inode destruction, without intervening refcount updates. -/
 theorem held_over_unload {force init exit t u pins ds a setup b free c events last}
+    {old linked locked p}
     (success : "acq:proc" ∈ goodData.success →
       Entry.run registration (Entry.setup masks force) 0 [] init = some (59,t))
     (nonnull : t.getLast? = some "entry")
-    (hit : Entry.run vfs.find (Inode.lookup true false (Inode.signOK vfs 1) true)
+    (insert : "insert" ∈ t → ProcTree.link registration p old = some linked)
+    (kept : ProcTree.Has ProcTree.target p linked → ProcTree.Has ProcTree.target p locked)
+    (ok : ProcTree.Ordered locked)
+    (hit : Entry.run vfs.find (Inode.lookup (ProcTree.find subdir locked).isSome false
+      (Inode.signOK vfs 1) true)
       0 [] ds = some (11,a))
     (called : "getInode" ∈ a → Entry.run (Inode.regularFile vfs)
       (Inode.building masks force true) 0 [] setup = some (18,b))
@@ -869,7 +901,15 @@ theorem held_over_unload {force init exit t u pins ds a setup b free c events la
     (tree : "put" ∈ u → Reclaim.Release refs (Rundown.add32 1 vfs.delta) events)
     (finish : "save" ∈ b → Entry.run vfs.destroy (Inode.destroying true) 0 [] free = some (4,c))
     (drop : "put" ∈ c → Reclaim.Release refs 1 last) :
-    b = Inode.bound ∧ pins = 0 ∧ events = [] ∧ last = Reclaim.reclaimed := by
+    ProcTree.find subdir locked = some p ∧ b = Inode.bound ∧ pins = 0 ∧
+    events = [] ∧ last = Reclaim.reclaimed := by
+  have published : t = Entry.published := by
+    rcases register_result (success (by decide)) with eq | rfl | rfl
+    · exact eq
+    · contradiction
+    · contradiction
+  have found := (named_lookup (insert (by rw [published]; decide)) kept ok).2
+  rw [found] at hit
   have initialRef : Reclaim.History refs 1 (0+1) [] := .start
   obtain ⟨_, got, rfl⟩ := lookup_hit initialRef (by decide) (allocated := true) hit called
   obtain ⟨zero, _, one, keep⟩ := unload_reclaim success nonnull path done got tree
@@ -879,7 +919,7 @@ theorem held_over_unload {force init exit t u pins ds a setup b free c events la
     decide))
   rw [one] at after
   have final := inode_put (other := 0) (finish (by decide)) after drop
-  exact ⟨rfl, zero, keep, final.2.2⟩
+  exact ⟨found, rfl, zero, keep, final.2.2⟩
 
 theorem buffer_result {q s} (path : Buffer.Reach routing goodData q 28 s) :
     s ∈ Buffer.returns q ∧ s.1.count 15 = s.1.count 27 ∧ s.1.count 27 ≤ 1 ∧

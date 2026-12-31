@@ -1,7 +1,7 @@
 """Project the timer base handoff, callback interval and synchronous shutdown."""
 import kernel_extract as llvm
 import kernel_flow as flow
-from procfs import (binary, blocks, branch, call, gep, load, phi, require, returns,
+from procfs import (binary, blocks, branch, call, gep, indirect_call, load, phi, require, returns,
                     store, test, trace_route, val)
 
 
@@ -176,7 +176,7 @@ def expiry(fn, invoke, layout):
         call(callback, invoke["name"], [val(timer), val(func)])
         call(lock, "_raw_spin_lock" + suffix, [val(base)])
     timer_arg, target = invoke["pnames"]
-    call(blocks(invoke)[0][2], "indirect", [timer_arg])
+    indirect_call(blocks(invoke)[0][2], target, [timer_arg])
     require(any(llvm.strip_meta(line) == f"tail call void {target}(ptr noundef {timer_arg})"
                 for line in invoke["body"]), target)
     store(forget, "null", running)

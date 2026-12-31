@@ -312,7 +312,7 @@ def compare(fn, calls, out):
         "_raw_spin_lock_irqsave": ["acq:saved", "acq:spinlock"],
         "_raw_spin_unlock_irqrestore": ["rel:spinlock", "rel:saved"],
         **{symbol: ["sleep"] for symbol in BLOCKING},
-        "close_pdeo": ["rel:spinlock", "sleep"], "indirect": ["sleep"],
+        "close_pdeo": ["rel:spinlock", "sleep"],
         "mmput": ["sleep", "rel:mm"],
         "up_read": ["rel:rwsem"], "proc_exec_id_unlock": ["rel:exec"],
         "put_task_struct": ["rel:task"],
@@ -332,6 +332,9 @@ def compare(fn, calls, out):
     if name == "proc_exec_id_unlock":
         check_exec_lock(fn, calls)
     for b, call in calls:
+        if call.get("indirect"):
+            actions.append((b, "sleep"))
+            continue
         symbol = call["callee"]
         actions.extend((b, a) for a in effects.get(symbol, []))
         test = b

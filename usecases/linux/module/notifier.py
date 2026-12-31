@@ -1,6 +1,6 @@
 """Project publication, traversal and unregistration on the reboot chain."""
 import kernel_extract as llvm
-from procfs import (binary, blocks, call, gep, load, phi, require, returns, store,
+from procfs import (binary, blocks, call, gep, indirect_call, load, phi, require, returns, store,
                     test, trace_route, val)
 from timer import link, volatile_read
 
@@ -114,7 +114,7 @@ def dispatch(fn, spec):
     gep(addr, val(node), spec["next"])
     volatile_read(nxt, addr)
     load(target, val(node))
-    call(invoke, "indirect", [val(node), event, data])
+    indirect_call(invoke, val(target), [val(node), event, data])
     require(any(f"call i32 {val(target)}(" in llvm.strip_meta(line) for line in fn["body"]), target)
     call(b[4][1], "up_read", [chain])
     actions = [(0, "peek"), (1, "acq:read"), (1, "reload"), (3, "invoke"),

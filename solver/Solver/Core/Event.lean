@@ -26,6 +26,9 @@ inductive MemOrder where
   | acqRel
   | seqCst
   | hwFence
+  | smpMb
+  | mfence
+  | locked
   | dmaWmb
   | dmaRmb
   | dmaMb

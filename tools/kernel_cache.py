@@ -6,13 +6,22 @@ After lake build, supply a current snapshot of Clang .ll files, for example:
   python3 tools/kernel_cache.py --work-dir /tmp/ir --cache /tmp/flow.sqlite \
       --graph-jsonl /tmp/graph.jsonl --jobs 2
 
+Unit reuse requires identical input bytes. For changed units, each ir_hash
+covers the target, function text and reachable numbered metadata and
+attribute groups in local order. It ignores comments, debug records and
+source locations. It does not cover module-wide type and global definitions.
+Proof reuse also requires matching checker, source, callee contracts and
+exact Flow inputs.
+
 The snapshot is authoritative. Use a dedicated directory containing only
 current units. Paths relative to it distinguish duplicate source basenames.
 With --build-dir use only the C units from compile_commands.json, identified
 by source path. Regenerate stale IR before running either mode.
 --graph-only needs no Lean installation. Each JSON line includes one function,
-even for leaves. Calls list candidate definitions and counts. Unresolved calls
-(including aliases), indirect calls and ambiguous symbols remain explicit.
+even for leaves. Indirect calls are grouped by operand and optional !callees
+list. Candidate symbols use the same visibility and invalidation rules as
+direct calls. Their contracts do not supply Flow actions at indirect sites.
+Unresolved calls (including aliases) and ambiguous symbols remain explicit.
 --specs accepts a JSON object mapping external symbols to contract revisions.
 --pack selects TOML resource rules for direct calls and EnvSpec.Asm kinds
 instead of kernel_flow's defaults. See tests/extractor/README.md. Pack
@@ -21,10 +30,12 @@ Lean processes share a 6656 MiB allocation budget. Use --jobs 1 to give a
 large obligation the whole budget on retry.
 
 The database is a trusted local build cache. A hit reports a previous Lean
-check of the same local CFG obligation. It is not proof of link resolution,
-callee correctness or interprocedural safety. Candidate interfaces only drive
-invalidation. A successful exit means that all submitted shards passed. Inspect
-status counts for unsupported functions and inconclusive invariants.
+check and AxiomGate audit of the same local CFG obligation. It is not proof
+of link resolution, callee correctness or interprocedural safety. Candidate
+interfaces drive invalidation. Failed batches are rechecked per function,
+with one exclusive retry for a singleton that failed under a shared budget.
+A successful replay means all candidates passed. Inspect status counts for
+unsupported functions and inconclusive invariants.
 """
 import argparse
 from collections import Counter, defaultdict
@@ -118,19 +129,27 @@ def index(db, inputs, stats, rules=None):
 
 
 def dependencies(calls, local, public, specs):
-    for name, count in calls:
+    def resolve(name):
         targets = local.get(name) or public.get(name, [])
-        if name is None:
-            kind = "indirect"
-        elif not targets:
+        if not targets:
             kind = "external"
         elif len(targets) > 1:
             kind = "ambiguous"
         else:
             kind = "direct"
-        yield dict(callee=name, count=count, kind=kind,
-                   targets=[unit for unit, _ in targets],
-                   spec_hash=digest([kind, targets, specs.get(name) if not targets else None]))
+        return dict(callee=name, kind=kind, targets=[unit for unit, _ in targets],
+                    spec_hash=digest([kind, targets, specs.get(name) if not targets else None]))
+
+    for (name, operand, names), count in calls:
+        if name is not None:
+            yield dict(count=count, **resolve(name))
+            continue
+        # Metadata describes alternatives, not additional call instructions.
+        # Preserve the distinction between no known set and an empty set.
+        candidates = None if names is None else [
+            resolve(n) if n is not None else None for n in names]
+        yield dict(callee=None, count=count, kind="indirect", targets=[], operand=operand,
+                   candidates=candidates, spec_hash=digest(["indirect", operand, candidates]))
 
 
 def misses(db, units, public, specs, checker, graph, stats):
@@ -174,47 +193,105 @@ LIB = ROOT / ".lake/build/lib/lean"
 HEADER = "import EnvSpec.Flow\nopen Klean.Flow\nset_option maxRecDepth 100000\n"
 
 
-def checker_id():
+def flow_id():
     version = subprocess.check_output(["lean", "--version"], cwd=ROOT, text=True)
     checker = fingerprint([summary.__file__, ROOT / "Klean/Flow.lean", LIB / "Klean/Flow.olean",
                            ROOT / "EnvSpec/Flow.lean", LIB / "EnvSpec/Flow.olean"])
     return digest([version, HEADER, checker])
 
 
+SCAN_HEADER = "import EnvSpec.FlowScan\n" + HEADER
+
+
+def checker_id():
+    scan = fingerprint([ROOT / "EnvSpec/FlowScan.lean", LIB / "EnvSpec/FlowScan.olean"])
+    return digest([flow_id(), SCAN_HEADER, scan])
+
+
 def verify(chunk, memory):
-    code = HEADER + "".join(summary.render(i, item[3]) for i, item in enumerate(chunk))
+    code = SCAN_HEADER + "".join(summary.render_scan(i, item[3]) for i, item in enumerate(chunk))
     # Each subprocess loads the Lean environment. Bound both its heap and
     # concurrency, feed stdin directly and leave no generated modules behind.
-    subprocess.run(["lean", "-j1", f"-M{memory}", "--stdin"], input=code, text=True,
+    run_lean(code, len(chunk), memory)
+
+
+def run_lean(code, count, memory):
+    audited = AUDIT_IMPORT + code + AUDIT.format(count)
+    subprocess.run(["lean", "-j1", f"-M{memory}", "--stdin"], input=audited, text=True,
                    stdout=sys.stderr, env=dict(os.environ, LEAN_PATH=str(LIB)), cwd=ROOT, check=True)
 
 
-def check_shards(db, chunks, jobs, stats):
-    def collect(pending):
-        done, _ = wait(pending, return_when=FIRST_COMPLETED)
-        for task in done:
-            chunk = pending.pop(task)
-            try:
-                task.result()
-            except subprocess.CalledProcessError:
-                stats["failed_shards"] += 1
-                for i, (_, unit, name, _) in enumerate(chunk):
-                    print(f"unchecked cert_{i}: {unit} {name}", file=sys.stderr)
-                continue
-            with db:
-                db.executemany("INSERT OR IGNORE INTO checked VALUES (?)",
-                               ((item[0],) for item in chunk))
-            stats["checked"] += len(chunk)
+AUDIT_IMPORT = "import Klean.AxiomGate\n"
+AUDIT = """
+run_cmd do
+  let env ← Lean.getEnv
+  for i in [:{}] do
+    let name := Lean.Name.mkSimple s!"cert_{{i}}"
+    let some (.thmInfo _) := env.find? name
+      | throwError "missing certificate {{name}}"
+    unless Klean.constantOk env name do
+      throwError "AxiomGate rejected {{name}}"
+"""
 
-    pending = {}
-    with ThreadPoolExecutor(jobs) as pool:
-        for chunk in chunks:
-            pending[pool.submit(verify, chunk, 6656 // jobs)] = chunk
-            stats["shards"] += 1
-            if len(pending) == jobs:
-                collect(pending)
+
+def audited_checker_id():
+    gate = fingerprint([ROOT / "Klean/AxiomGate.lean", LIB / "Klean/AxiomGate.olean",
+                        summary.flow.__file__])
+    return digest([checker_id(), AUDIT_IMPORT, AUDIT, gate])
+
+
+MEMORY_MIB = 6656
+
+
+def check_shards(db, chunks, jobs, stats):
+    """Drain on failure so exclusive retries never overlap another Lean run."""
+    def collect(pending, drain=False):
+        failed = []
         while pending:
-            collect(pending)
+            done, _ = wait(pending, return_when=FIRST_COMPLETED)
+            for task in done:
+                chunk = pending.pop(task)
+                try:
+                    task.result()
+                except subprocess.CalledProcessError:
+                    failed.append(chunk)
+                    continue
+                with db:
+                    db.executemany("INSERT OR IGNORE INTO checked VALUES (?)",
+                                   ((item[0],) for item in chunk))
+                stats["checked"] += len(chunk)
+            if not drain and not failed:
+                break
+        return failed
+
+    def run(chunks, slots, retry=False):
+        pending = {}
+        for chunk in chunks:
+            pending[pool.submit(verify, chunk, MEMORY_MIB // slots)] = chunk
+            stats["shards"] += 1
+            if retry:
+                stats["retry_shards"] += 1
+            if len(pending) == slots:
+                yield from collect(pending)
+        yield from collect(pending, drain=True)
+
+    def isolate():
+        for chunk in run(chunks, jobs):
+            # No receipts from a failed batch, even for declarations before
+            # the error. Each retry must independently pass the entire audit.
+            if len(chunk) == 1:
+                yield chunk
+            else:
+                yield from run(([item] for item in chunk), jobs, retry=True)
+
+    with ThreadPoolExecutor(jobs) as pool:
+        failed = isolate()
+        if jobs > 1:
+            failed = run(failed, 1, retry=True)
+        for single in failed:
+            _, unit, name, _ = single[0]
+            stats["failed_shards"] += 1
+            print(f"unchecked cert_0: {unit} {name}", file=sys.stderr)
 
 
 def main(argv=None):
@@ -241,8 +318,8 @@ def main(argv=None):
     except (OSError, ValueError) as err:
         ap.error(f"--pack: {err}")
     stats = Counter(units=0, unit_hits=0, functions=0, candidate=0, checked=0,
-                    hits=0, shards=0, failed_shards=0)
-    checker = None if args.graph_only else checker_id()
+                    hits=0, shards=0, retry_shards=0, failed_shards=0)
+    checker = None if args.graph_only else audited_checker_id()
     with closing(sqlite3.connect(args.cache)) as db:
         units, public = index(db, inputs(args.work_dir, args.build_dir), stats, rules)
         with args.graph_jsonl.open("w") if args.graph_jsonl else nullcontext() as graph:

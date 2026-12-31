@@ -200,6 +200,9 @@ against the fresh ASTs, run the meta-audit, and fail hard on any mismatch. -/
 def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
     (flowReport := false) : IO UInt32 := do
   let root ← IO.FS.realPath root
+  let summaryPath := root / "klean-summary.md"
+  if ← summaryPath.pathExists then IO.FS.removeFile summaryPath
+  Klean.Frontend.Flow.clearReports (root / verifyWork)
   let cfg ← readConfig root cfgPath
   if !cfg.errors.isEmpty then
     for msg in cfg.errors do IO.eprintln s!"verify: {msg.trimAscii}"
@@ -452,7 +455,7 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
   for target in targets, m in mods do
     let count := (fnHashes.filter fun f => f.target == target).size
     summary := summary ++ s!"| {target} | VerifyBundle.{m} | fresh | {count} | 0 |\n"
-  IO.FS.writeFile (root / "klean-summary.md") summary
+  IO.FS.writeFile summaryPath summary
   return 0
 
 end Klean.Verify

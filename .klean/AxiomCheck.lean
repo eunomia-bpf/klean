@@ -1,5 +1,6 @@
 import Solver.AxiomGate
 import Solver.Core
+import Solver.Certificate.Transaction
 import Solver.Flow
 import Solver.FlowCheck
 import Solver.Llvm.Summary
@@ -42,6 +43,12 @@ open Lean
     ``Solver.Core.dischargeAssumption,
     ``Solver.Core.contract_discharge_sound,
     ``Solver.Core.semantic_certificate_compose,
+    ``Solver.EndToEnd.discharge,
+    ``Solver.EndToEnd.Projection.sound,
+    ``Solver.EndToEnd.Projection.compose,
+    ``Solver.Machine.Transaction.reachable_safe,
+    ``Solver.Machine.Transaction.driver_no_access_after_free,
+    ``Solver.Machine.Transaction.verified_implementation,
     ``Klean.Llvm.equiv_of_eq,
     ``Klean.Flow.checkInv_sound,
     ``Klean.Flow.checkInv_step,

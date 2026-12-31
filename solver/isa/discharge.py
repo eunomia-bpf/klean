@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Replay inline-assembly instances from kernel_extract.py --asm-jsonl.
+"""Replay inline-assembly instances from klean-extract llvm --asm-jsonl.
 
 Each distinct canonical instruction is assembled once. On x86 we check the
 disassembly round trip and give Lean a post-decode Instr, trusting LLVM and
-the operand translation. On AArch64 Lean decodes the actual little-endian
+the operand translation. System transfers use a separate ring-zero interface
+with explicit platform obligations. On AArch64 Lean decodes the little-endian
 word. Each certificate checks a concrete execution plus an equation on all
 running x86 states (GPRs, memory, RIP and stop status) or ARM progress
 for any error-free state fetching that word.
@@ -29,12 +30,13 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT / "extractor" / "llvm") not in sys.path:
     sys.path.insert(0, str(ROOT / "extractor" / "llvm"))
 from extract import asm_text, asm_kind
+import templates
 
 # ROOT set above
 BARRIER = "emptyMemoryClobber"
 TCB = "PrivAsmTCB"
 BACKEND = {"x86_64": "x86lean", "aarch64": "LNSym"}
-COUNTS = (BARRIER, *BACKEND.values(), TCB)
+COUNTS = (BARRIER, "emptyRegister", *BACKEND.values(), "x86System", TCB)
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,7 @@ class Case:
     address: int | None = None
     law: str = ""
     reason: str = ""     # encoded but outside the ISA semantics
+    kind: str = ""
 
 
 class Unsupported(ValueError):
@@ -387,7 +390,7 @@ def lower(site):
     text = text.lower()
     if not text:
         return "empty-other"
-    if ".altinstructions" in text:
+    if re.search(r'\.pushsection\s+[\w.]+,\s*"ax"', text):
         return "alternatives"
     try:
         if arch == "aarch64":
@@ -407,14 +410,159 @@ def lower(site):
         return str(exc)
 
 
+def transfer(op):
+    # Resolve a forward local label in a real object. The checked transition
+    # is parametric in the linked displacement as well as the concrete sample.
+    if op == "callq":
+        return Case("x86_64", "callq 16", ".call (.rel 16)", "t.getReg .q .rsp = 504 ∧ t.readMem .q 504 = 5",
+                    kind="directCall")
+    if op == "jmp":
+        return Case("x86_64", "jmp 16", ".jmp (.rel 16)", kind="jump")
+    if op in ("jne", "je"):
+        return Case("x86_64", op + " 16", f".jcc .{op[1:]} 16", kind="conditional")
+    if op.startswith("testb "):
+        value = int(op.split("$")[1].split(",")[0])
+        printed = value if value < 128 else value - 256
+        return Case("x86_64", f"testb ${printed}, 256", f".bin .test .b (.mem {{disp := 256}}) (.imm {value})",
+                    "t.flags.zf = " + str((value & MEM_VALUE) == 0).lower(), 256,
+                    f"""let z := Value.trunc .b (u.readOperand .b nr (.mem {{disp := 256}}) &&& u.readOperand .b nr (.imm {value}))
+    let (af, v) := u.undefBit
+    X86.step INSTR u = (v.setFlags (Flags.logic .b z af u.flags)).setRip nr := rfl""")
+    raise Unsupported("branch")
+
+
+def system_case(site, text):
+    cs = [c for c in site["constraints"].split(",") if c and not c.startswith("~")]
+    args = list(templates.inputs(site).values())
+    sig = site["signature"]
+    if text in ("cli", "sti"):
+        require(not cs and sig == "void" and site["result"] is None)
+        return Case("x86_64", text, "." + text, kind="system")
+    if text in ("rdmsr", "wrmsr"):
+        if text == "rdmsr":
+            require(cs == ["={ax}", "={dx}", "{cx}"] and sig in ("{ i32, i32 }", "{ i64, i64 }"))
+        else:
+            require(cs == ["{cx}", "{ax}", "{dx}"] and sig == "void")
+        require(all(re.match(r"i(?:32|64) ", a) for a in args))
+        return Case("x86_64", text, "." + text, kind="system")
+    if m := re.fullmatch(r"movq?\s+%cr([02348]),\s*\$0", text):
+        require(cs == ["=r"] and sig == "i64")
+        return Case("x86_64", f"movq %cr{m[1]}, %rcx", f".readCR .cr{m[1]}", kind="system")
+    if m := re.fullmatch(r"movq?\s+\$0,\s*%cr([02348])", text):
+        require((cs == ["r"] and sig == "void") or (cs == ["=r", "0"] and sig == "i64"))
+        require(args[0].startswith("i64 "))
+        return Case("x86_64", f"movq %rcx, %cr{m[1]}", f".writeCR .cr{m[1]}", kind="system")
+    raise Unsupported("system")
+
+
+def alternative(site, text):
+    if text == "lfence":
+        return Case("x86_64", text, ".hintop .lfence")
+    if m := re.fullmatch(r"popcnt([lq])\s+\$2,\s*\$0", text):
+        require(site["constraints"].split(",")[:3] == ["={ax}", "={rsp}", "{di}"])
+        return x86(site, "popcntq %rdi, %rax" if m[1] == "q" else "popcntl %edi, %eax")
+    if m := re.fullmatch(r"movq\s+\$(\d+),\s*\$0", text):
+        require(site["constraints"].startswith("=r,") and site["signature"] in ("i64", "ptr"))
+        v = templates.immediate(site, int(m[1]))
+        require(2**31 <= v < 2**63)
+        dst, src = register("cx", "q", 3), Operand(f"${v}", f"(.imm {v})", v)
+        return Case("x86_64", f"movabsq ${v}, %rcx", f".mov .q {dst.term} {src.term}",
+                    f"t.getReg .q .rcx = {v}", law=effect("mov", ".q", dst, src))
+    raise Unsupported("alternative")
+
+
+def project(site, reason):
+    """Return complete instruction paths and outstanding control obligations."""
+    if (site["triple"].partition("-")[0] != "x86_64"
+            or set(site["flags"]) - {"sideeffect", "alignstack"}):
+        return None
+    text = asm_text(site).strip()
+    if site["callbr"] or site.get("successors"):
+        paths = templates.branch_paths(site, text)
+        return [([transfer(op) for op in ops], dict(local_target=targets[0])
+                 if isinstance(targets[0], int) else dict(successors=targets))
+                for ops, targets in paths]
+    if text in ("mfence", "sfence", "lfence", "pause"):
+        return [([Case("x86_64", text, f".hintop .{text}", kind="hint")], dict(fallthrough=True))]
+    if reason == "implicit-width" and (m := re.fullmatch(r"([a-z]+)\s+(.+)", text)):
+        tokens = [SLOT.fullmatch(t.strip()) for t in m[2].split(",")]
+        if all(t and t[2] in ("b", "w", "k", "q") for t in tokens):
+            view, = {t[2] for t in tokens}
+            op = m[1] + ("l" if view == "k" else view)
+            return [([x86(site, op + " " + m[2])], dict(fallthrough=True))]
+    if text == "ud2":
+        return [([Case("x86_64", text, ".ud2", kind="trap")], dict(trap="UD"))]
+    if not text:
+        cs = [c for c in site["constraints"].split(",") if c and not c.startswith("~")]
+        ty = templates.inputs(site)[len(cs) - 1].split()[0]
+        require(ty in ("i8", "i16", "i32", "i64", "ptr"))
+        tied = cs == ["=r", "0"] and site["signature"] == ty and site["result"] is not None
+        require(tied or (cs == ["r"] and site["signature"] == "void" and site["result"] is None))
+        case = Case("x86_64", "", kind="emptyRegister")
+        return [([case], dict(input=0, tied_output=tied, type=ty))]
+    if reason in ("rdmsr", "wrmsr", "control-register", "cli", "sti"):
+        section, = templates.split_sections(text)
+        op, = templates.operations(section)
+        case = system_case(site, op)
+        return [([case], dict(platform=op, exception_delivery="external"))]
+    if reason == "cmpxchg16b" and re.fullmatch(r"lock\s+cmpxchg16b\s+\$1", text):
+        cs = [c for c in site["constraints"].split(",") if not c.startswith("~")]
+        require(cs == ["={@ccz}", "=*m", "={ax}", "={dx}", "{bx}", "{cx}", "*m", "2", "3"])
+        args = templates.inputs(site)
+        require(args[1] == args[6] and args[1].startswith("ptr elementtype(i128) "))
+        require(all(args[i].startswith("i64 ") for i in (4, 5, 7, 8)))
+        case = Case("x86_64", "lock cmpxchg16b (%rsi)", "compareExchange", kind="compareExchange")
+        return [([case], dict(platform="CX16", exception_delivery="external"))]
+    if reason == "implicit-width" and ".pushsection" in text:
+        section, = templates.split_sections(text)
+        op, = templates.operations(section)
+        if re.fullmatch(r"mov\s+\$1,\s*\$0", op):
+            require(site["signature"] in ("i64", "ptr"))
+            return [([alternative(site, "movq $1,$0")], dict(fallthrough=True))]
+    if reason == "call":
+        target = templates.direct_call(site, text)
+        require(target)
+        return [([transfer("callq")], dict(callee=target, continuation=site["index"] + 1))]
+    if reason == "alternatives":
+        paths = []
+        for section in templates.split_sections(text):
+            ops = templates.operations(section)
+            if not ops:
+                paths.append(([], dict(fallthrough=True)))
+                continue
+            op, = ops
+            if target := templates.direct_call(site, op):
+                paths.append(([transfer("callq")], dict(callee=target, continuation=site["index"] + 1)))
+            else:
+                paths.append(([alternative(site, op)], dict(fallthrough=True)))
+        require(any(ops for ops, _ in paths))
+        return paths
+
+
 def encode(case, mc):
     """Require a single concrete instruction. No symbolic fixups or extra rows."""
     cmd = [mc, "-triple=" + case.arch]
     if case.reason == "lse":
         cmd.append("-mattr=+lse")
-    out = subprocess.run([*cmd, "--show-encoding"], text=True, input=case.asm + "\n",
-                         check=True, capture_output=True).stdout
-    encodings = re.findall(r"encoding:\s*\[([^\]]*)\]", out)
+    if case.kind == "emptyRegister":
+        return b""
+    if case.kind in ("directCall", "jump", "conditional"):
+        # llvm-mc --show-encoding leaves symbolic fixups. Have its object
+        # writer resolve the forward label, then check both bytes and text.
+        op = case.asm.split()[0]
+        source = f"{op} 1f\n.fill 16,1,144\n1:\n"
+        obj = subprocess.run([*cmd, "-filetype=obj", "-o", "-"], input=source.encode(),
+                             check=True, capture_output=True).stdout
+        blob = subprocess.run(["llvm-objcopy", "-O", "binary", "--only-section=.text", "-", "-"],
+                              input=obj, check=True, capture_output=True).stdout
+        expected = {"callq": "e810000000", "jmp": "eb10", "jne": "7510", "je": "7410"}[op]
+        if blob != bytes.fromhex(expected) + b"\x90" * 16:
+            raise ValueError(f"bad relative encoding for {case.asm}")
+        encodings = [",".join(f"0x{b:02x}" for b in blob[:-16])]
+    else:
+        out = subprocess.run([*cmd, "--show-encoding"], text=True, input=case.asm + "\n",
+                             check=True, capture_output=True).stdout
+        encodings = re.findall(r"encoding:\s*\[([^\]]*)\]", out)
     if len(encodings) != 1 or not re.fullmatch(r"0x[0-9a-fA-F]{2}(?:,\s*0x[0-9a-fA-F]{2})*", encodings[0]):
         raise ValueError(f"incomplete encoding for {case.asm}: {out}")
     data = bytes(int(b, 16) for b in encodings[0].split(","))
@@ -424,7 +572,7 @@ def encode(case, mc):
     else:
         dis = subprocess.run([*cmd, "--disassemble"], input=encodings[0].replace(",", " ") + "\n",
                              text=True, capture_output=True, check=True)
-        decoded = " ".join(dis.stdout.replace(".text", "").split())
+        decoded = " ".join(re.sub(r"# imm = 0x[0-9A-Fa-f]+", "", dis.stdout).replace(".text", "").split())
         if dis.stderr or decoded != case.asm or not 1 <= len(data) <= 15:
             raise ValueError(f"round trip failed for {case.asm}: {decoded}")
     return data
@@ -433,6 +581,8 @@ def encode(case, mc):
 PRELUDE = """import Solver.Isa.AsmDischarge
 import Klean.Isa.X86
 import Klean.Isa.Arm
+import Solver.Isa.Transfer
+import Solver.Isa.System
 import Klean.AxiomGate
 
 open X86
@@ -449,9 +599,84 @@ def initial (address : BitVec 64) : Cpu :=
 """
 
 
+def transfer_certificate(case, data, name, encoded):
+    if case.kind == "emptyRegister":
+        return f"""
+theorem {name}Effect (s : Cpu) (r : GPR) (width : Size) (v : Val) (h : s.getReg width r = v) :
+    X86.run [] s = s ∧ (X86.run [] s).getReg width r = v :=
+  Klean.Isa.Transfer.emptyRegister s r width v h
+theorem {name} : (X86.run [] (initial 0)).getReg .q .rcx = 3 := by decide +kernel
+"""
+    if case.kind == "compareExchange":
+        require(data == bytes.fromhex("f0480fc70e"), "unexpected CX16 encoding")
+        return f"""
+open Klean.Isa.System in
+theorem {name}Effect (s : Cpu) (access : Bool) :
+    (compareExchange s access).isSome = (access && aligned16 (s.getReg .q .rsi)) := by
+  have h := compareExchange_sound s access
+  cases e : compareExchange s access <;> simp only [e] at h
+  · exact h.symm
+  · exact h.1.symm
+open Klean.Isa.System in
+theorem {name} : (match compareExchange ((initial 0).setReg .q .rdx 0) true,
+      compareExchange (initial 0) true with
+    | some t, some u => t.flags.zf && !u.flags.zf && t.rip == 5 &&
+        t.readMem .q 0 == 5 && t.readMem .q 8 == 3 && u.getReg .q .rdx == 0
+    | _, _ => false) = true := by decide +kernel
+"""
+    if case.kind == "system":
+        test = {".cli": "!t.enabled && !t.shadow", ".sti": "t.enabled && t.shadow",
+                ".rdmsr": "t.cpu.getReg .q .rax == 7 && t.cpu.getReg .q .rdx == 1",
+                ".wrmsr": "_req == some (.write (.msr 3) 17179869270)"}.get(case.op)
+        if test is None:
+            cr = case.op.split()[1]
+            test = ("t.cpu.getReg .q .rcx == 4294967303" if case.op.startswith(".read")
+                    else f"_req == some (.write (.control {cr}) 3)")
+        return f"""
+open Klean.Isa.System in
+theorem {name}Effect (p : Platform) (s : State) :
+    execute p s [{encoded}] = some (request s ({case.op}), retire p s ({case.op}) {len(data)}) :=
+  decoded p s (by decide +kernel)
+open Klean.Isa.System in
+theorem {name} : (match execute ⟨fun _ => some 4294967303, fun _ _ => true⟩
+      ⟨initial 0, {str(case.op == ".cli").lower()}, false⟩ [{encoded}] with
+    | some (_req, some t) => t.cpu.rip == {len(data)} && ({test})
+    | _ => false) = true := by decide +kernel
+"""
+    target = len(data) + (0 if case.asm.startswith("je ") else 16)
+    post = f"t.stopped = false ∧ t.rip = {target}"
+    if case.kind == "trap":
+        post = "t.stopped = true ∧ t.rip = 0"
+    if case.post:
+        post += " ∧ " + case.post
+    law = {
+        "trap": 's.halt (.byDesign "ud2: #UD is the instruction\'s meaning")',
+        "jump": f"s.setRipChecked (s.rip + {len(data)} + 16)",
+        "conditional": f"if Cc.eval .{case.asm[1:3].strip()} s.flags then s.setRipChecked (s.rip + {len(data)} + 16) else s.setRip (s.rip + {len(data)})",
+        "directCall": """if canonical (s.rip + 5 + 16) then
+      { s with
+        rip := s.rip + 5 + 16
+        regs := s.regs.set .rsp (s.regs.get .rsp - 8)
+        mem := s.mem.writeSize .q (s.regs.get .rsp - 8) (s.rip + 5) }
+    else s.halt (.unimplemented "non-canonical branch target (#GP(0) in hardware)")""",
+    }[case.kind]
+    args = {"jump": "16 2", "conditional": f".{case.asm[1:3].strip()} 16 2",
+            "directCall": "16", "trap": ""}[case.kind]
+    return f"""
+def {name}Instr : Instr := ⟨{case.op}, {len(data)}⟩
+theorem {name}Effect (s : Cpu) (live : s.ms = none) :
+    X86.step {name}Instr s = {law} :=
+  Klean.Isa.Transfer.{case.kind} s {args} live
+theorem {name} : let t := X86.step {name}Instr (initial 0)
+    {post} := by decide +kernel
+"""
+
+
 def certificate(case, data, name):
     if case.arch == "x86_64":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
+        if case.kind and case.kind != "hint":
+            return transfer_certificate(case, data, name, encoded)
         length = f"({name}Bytes.length)"
         law = case.law or "dataOf (X86.step INSTR u) = dataOf (u.setRip nr) := rfl"
         return f"""
@@ -504,6 +729,7 @@ def discharge(sites, work, mc, mapping=None):
     reasons, cases, uses = Counter(), {}, Counter()
     targets, x86_groups = Counter(), Counter()
     functions, residual = set(), set()
+    callees, hardware, debt = Counter(), Counter(), Counter()
     digest = hashlib.sha256()
     last = None
     for line in sites:
@@ -518,8 +744,38 @@ def discharge(sites, work, mc, mapping=None):
             last = fn
         targets[site["triple"]] += 1
         case = lower(site)
+        paths = None
+        if isinstance(case, str) and case != BARRIER:
+            try:
+                paths = project(site, case)
+            except (ValueError, IndexError, KeyError):
+                # Missing constants, unsupported directives and partial
+                # translations must retain the original residual reason.
+                paths = None
+        cfg = []
         name = None
-        if isinstance(case, Case):
+        if paths:
+            names = set()
+            for ops, edge in paths:
+                ids = [cases.setdefault(op, f"insn{len(cases)}") for op in ops]
+                names.update(ids)
+                cfg.append(dict(edge, instructions=ids))
+                if "callee" in edge:
+                    callees[edge["callee"]] += 1
+            uses.update(names)
+            if len(names) == 1:
+                name, = names
+            kinds = {op.kind for ops, _ in paths for op in ops}
+            if kinds & {"system", "compareExchange"}:
+                category = "x86System"
+                hardware[case] += 1
+            elif "emptyRegister" in kinds:
+                category = "emptyRegister"
+            else:
+                category = "x86lean"
+                group = "trap" if "trap" in kinds else case
+                x86_groups["hint" if "hint" in kinds else group] += 1
+        elif isinstance(case, Case):
             name = cases.setdefault(case, f"insn{len(cases)}")
             uses[name] += 1
             if case.arch == "x86_64":
@@ -536,6 +792,7 @@ def discharge(sites, work, mc, mapping=None):
             reason = case
         if category == TCB:
             residual.add(fn)
+            debt[debt_kind(site, reason)] += 1
             reasons[reason] += 1
         counts[category] += 1
         # Older extractors swallowed the rest of a function at a multiline
@@ -549,8 +806,13 @@ def discharge(sites, work, mc, mapping=None):
             fields = dict(site, source=fn[0], function=fn[1])
             key = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
             row.update(site_sha256=hashlib.sha256(key).hexdigest(), category=category, instruction=name)
+            if cfg:
+                row["cfg"] = cfg
+                if site["callbr"]:
+                    row["llvm_successors"] = site["successors"]
             if category == TCB:
                 row["reason"] = reason
+                row["debt"] = debt_kind(site, reason)
             print(json.dumps(row), file=mapping)
     evidence, checks = {}, []
     for case, name in cases.items():
@@ -558,6 +820,8 @@ def discharge(sites, work, mc, mapping=None):
         record = {"sites": uses[name], "asm": case.asm, "arch": case.arch, "bytes": data.hex()}
         if case.arch == "aarch64":
             record["word"] = f"0x{int.from_bytes(data, 'little'):08x}"
+        elif case.kind in ("system", "compareExchange", "emptyRegister"):
+            record["interface"] = case.op or case.kind
         else:
             record["instr"] = f"X86.Instr.mk ({case.op}) {len(data)}"
         if case.reason:
@@ -573,16 +837,58 @@ def discharge(sites, work, mc, mapping=None):
     def totals(c):
         return {"sites": sum(c.values()), **{k: c[k] for k in COUNTS}}
 
-    return {"scope": "canonical operands, sequential ISA effects and concrete execution",
+    return {"scope": "canonical sequential effects with external callee and platform obligations",
             "input_sha256": digest.hexdigest(),
             "counts": totals(counts), "through_first_callbr": totals(prefix),
             "functions": {"with_sites": len(functions), "with_residual": len(residual),
                           "all_sites_discharged": len(functions) - len(residual)},
             "targets": dict(targets), "x86_groups": dict(x86_groups),
+            "coverage": {"property": "canonical sequential instruction effect",
+                         "Extracted": sum(counts.values()),
+                         "LocallyCertified": sum(counts.values()) - counts[TCB],
+                         "ConditionallyMachineVerified": 0, "ClosedForProperty": 0},
+            "residual_debt": dict(debt),
+            "MissingBinaryBinding": sum(counts.values()),
+            "callee_obligations": dict(callees), "platform_obligations": dict(hardware),
             "tcb_reasons": dict(reasons), "certificates": len(checks), "instructions": evidence}
 
 
-def compare_mapping(previous, current):
+def check_masks(words, work):
+    """Prove residual inclusion for any fixed assignment of typed site slots."""
+    values = ",\n  ".join(f"({a}, {b})" for a, b in words)
+    source = f"""import Solver.EndToEnd.Semantic
+import Solver.AxiomGate
+open Solver.Core Solver.EndToEnd
+set_option maxRecDepth 8192
+def masks : List (Nat × Nat) := [
+  {values}]
+theorem residualSubset (slots : Array Assumption) {{i : Nat}} {{a : Assumption}}
+    (h : (TcbLedger.mk slots (masks.map Prod.snd).toArray).lookup i = some a) :
+    (TcbLedger.mk slots (masks.map Prod.fst).toArray).lookup i = some a :=
+  checkMonotonic_sound (words := masks) (by decide +kernel) slots h
+open Lean in
+run_cmd do
+  unless Klean.constantOk (← getEnv) ``residualSubset do
+    throwError "AxiomGate rejected residualSubset"
+"""
+    path = work / "Residual.lean"
+    path.write_text(source)
+    subprocess.run(["lake", "env", "lean", "-j2", str(path.resolve())], cwd=ROOT, check=True)
+
+
+def debt_kind(site, reason):
+    if reason in ("call", "callbr", "alternatives"):
+        return "ControlFlowLiftingDebt"
+    if reason in ("sti", "cli"):
+        return "MissingInterruptSemantics"
+    if reason in ("rdmsr", "wrmsr", "control-register"):
+        return "MissingPrivilegeSemantics"
+    if re.match(r"(?:in|out)[bwl]\s", asm_text(site).strip().lower()):
+        return "MissingDeviceSemantics"
+    return "IsaContractDebt"
+
+
+def compare_mapping(previous, current, words=None):
     """Check residual inclusion on identical ordered extractor sites.
 
     Certificate numbers depend on encounter order and may change. Compare the
@@ -600,6 +906,12 @@ def compare_mapping(previous, current):
             raise ValueError(f"unknown assembly category at row {n}")
         if a != TCB and a != b:
             raise ValueError(f"assembly regression at row {n}: {a} -> {b}")
+        if words is not None:
+            bit = (n - 1) % 64
+            if bit == 0:
+                words.append([0, 0])
+            words[-1][0] |= (a == TCB) << bit
+            words[-1][1] |= (b == TCB) << bit
         retained += b == TCB
         removed += a == TCB and b != TCB
     return {"previous": retained + removed, "current": retained, "removed": removed}
@@ -624,7 +936,9 @@ def main():
             if args.previous_mapping:
                 mapping.seek(0)
                 with args.previous_mapping.open() as previous:
-                    report["residual_comparison"] = compare_mapping(previous, mapping)
+                    words = []
+                    report["residual_comparison"] = compare_mapping(previous, mapping, words)
+                check_masks(words, work)
             if args.mapping:
                 mapping.seek(0)
                 with args.mapping.open("w") as out:

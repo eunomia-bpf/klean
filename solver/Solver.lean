@@ -1,4 +1,5 @@
 import Solver.Core
+import Solver.EndToEnd
 import Solver.AxiomGate
 import Solver.Flow
 import Solver.FlowCheck

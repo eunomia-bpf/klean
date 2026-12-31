@@ -73,6 +73,8 @@ theorem entry : VerifyBundle.Entry.EntrySrc.fn_main.fnParams.length = 0 := rfl
     verify("--update-store", failure="missing argument for -D")
     db.unlink()
     verify("--update-store", failure="missing compilation database")
+    (project / ".klean.toml").write_text(config + 'compile_commands = "other.json"\n')
+    verify("--update-store", failure="duplicate key compile_commands")
     assert saved == store.read_bytes()
 
 

@@ -54,6 +54,7 @@ def splitList (s : String) : List String :=
 `key = ["str", ...]`, with comments. -/
 def parseConfig (txt : String) : Config := Id.run do
   let mut c : Config := {}
+  let mut keys : List String := []
   for rawLine in txt.splitOn "\n" do
     let line0 := match rawLine.splitOn "#" with
       | x :: _ => x
@@ -63,9 +64,13 @@ def parseConfig (txt : String) : Config := Id.run do
     match line.splitOn "=" with
     | [k, v] =>
         let key := stripSpace k
+        if keys.contains key then
+          c := { c with errors := c.errors ++ [s!"duplicate key {key}"] }
+          continue
+        keys := key :: keys
         let val := stripSpace v
         match key with
-        | "compile_commands" => c := { c with compileCommands := unquote val, requireCommands := true }
+        | "compile_commands" => c := { c with compileCommands := unquote val }
         | "targets" => c := { c with targets := splitList val }
         | "env_packs" => c := { c with envPacks := splitList val }
         | "specs" => c := { c with specs := unquote val }
@@ -73,7 +78,7 @@ def parseConfig (txt : String) : Config := Id.run do
         | "proof_store" => c := { c with proofStore := unquote val }
         | _ => c := { c with errors := c.errors ++ [s!"unknown key {key}"] }
     | _ => c := { c with errors := c.errors ++ [s!"bad line: {line}"] }
-  return c
+  return { c with requireCommands := keys.contains "compile_commands" }
 
 def readConfig (root : System.FilePath) (path : String) : IO Config := do
   let p := if path.startsWith "/" then (path : System.FilePath) else root / path

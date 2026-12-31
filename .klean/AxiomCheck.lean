@@ -2,6 +2,8 @@ import Klean.AxiomGate
 import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
+import Klean.Tactics.BitArith
+import Klean.Proofs.RingbufUniversal
 import Klean.BpfLean
 import Klean.BPF
 import Klean.Proofs.Showcase
@@ -42,6 +44,16 @@ open Lean
     ``Klean.Showcase.trUnlink_inv,
     ``Klean.Showcase.tramp_no_classB,
     ``Klean.Lifecycle.full_lifecycle,
+    ``Klean.Tactics.add_u32,
+    ``Klean.Tactics.or_u32,
+    ``Klean.Tactics.cmp_eq_u32,
+    ``Klean.Tactics.cast_u32_id,
+    ``Klean.Universal.SetSize.setSizeU_spec,
+    ``Klean.Universal.SetSize.setSizeU_safe,
+    ``Klean.Universal.Total.totalU_spec,
+    ``Klean.Universal.Total.totalU_safe,
+    ``Klean.Universal.HdrWrite.hdr_spec,
+    ``Klean.Universal.HdrWrite.hdr_safe,
     ``Klean.Lifecycle.step_other,
     ``Klean.Lifecycle.detached_not_freeable,
     ``Klean.BPF.work_not_freed,

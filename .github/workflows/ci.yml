@@ -48,6 +48,8 @@ jobs:
         run: |
           python3 tools/kernel_extract.py --help >/dev/null
           python3 tests/llvm/diff_check.py /tmp/klean-llvm-diff
+      - name: Flow CFG checks
+        run: lake env lean tests/flow/check.lean
       - name: Compile and attack C examples
         run: |
           bash c/falsify.sh c/bounds.c c/harness_bounds.c /tmp/klean-bounds

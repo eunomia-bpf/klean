@@ -20,6 +20,7 @@ import Solver.Isa.X86
 import Solver.Isa.Arm
 import Solver.Isa.Transfer
 import Solver.Isa.System
+import Solver.Isa.Refinement
 import Solver.Tactics.BitArith
 import EnvSpec.Asm
 import EnvSpec.Flow
@@ -29,6 +30,32 @@ open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
+    ``Solver.Core.CpuRule.view,
+    ``Solver.Core.CpuRule.refine,
+    ``Solver.Core.CpuRule.refine_steps,
+    ``Solver.Machine.Arch.X86.swapgs_bases,
+    ``Solver.Machine.Arch.X86.sti_shadow,
+    ``Solver.Machine.Arch.X86.readBack,
+    ``Solver.Machine.Arch.X86.pushfq_popfq_if,
+    ``Solver.Machine.Arch.X86.saveFlags,
+    ``Solver.Machine.Arch.X86.fault_frame,
+    ``Solver.Machine.Arch.X86.syscall_return,
+    ``Solver.Machine.Arch.X86.invlpg_page,
+    ``Solver.Machine.Arch.X86.delivery_requires_if,
+    ``Solver.Machine.Arch.X86.control_preserved,
+    ``Solver.Machine.Arch.Arm.enter_return,
+    ``Solver.Machine.Arch.Arm.delivery_unmasked,
+    ``Solver.Isa.memory_visible,
+    ``Solver.Isa.barrier_step,
+    ``Solver.Isa.clobber_steps,
+    ``Solver.Isa.x86_effect,
+    ``Solver.Isa.x86Sim,
+    ``Solver.Isa.arm_effect,
+    ``Solver.Isa.armSim,
+    ``Solver.Isa.instruction_safety,
+    ``Solver.Isa.mask_frame,
+    ``Solver.Isa.saveFlags_steps,
+    ``Solver.Isa.invalidate_step,
     ``Solver.Core.Steps.single,
     ``Solver.Core.Steps.trans,
     ``Solver.Core.Reachable.step,

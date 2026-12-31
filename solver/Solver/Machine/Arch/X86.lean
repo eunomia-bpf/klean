@@ -1,0 +1,276 @@
+import Solver.Core.Cpu
+import Solver.Isa.X86
+
+/-! Successful long-mode transitions. The ISA byte store is a local virtual
+memory view. Linking it to physical memory, validating descriptors, access
+rights, stack faults, MSR availability and translating instruction bytes are
+separate obligations. Trap frames abstract the descriptor and stack layout. -/
+namespace Solver.Machine.Arch.X86
+open Solver.Core _root_.X86
+
+inductive Mode where
+  | kernel | user
+  deriving DecidableEq
+
+inductive CR where
+  | cr0 | cr2 | cr3 | cr4
+  deriving DecidableEq
+
+/-- Named registers have one storage location, including the ISA segment bases.
+The platform decodes numeric indices before invoking these rules. -/
+inductive MSR where
+  | efer | gsBase | kernelGsBase | fsBase | lstar | fmask | other (index : UInt32)
+  deriving DecidableEq
+
+structure Frame where
+  mode : Mode
+  rip : Val
+  rsp : Val
+  flags : Val
+  vector : Nat
+  error : Option Val
+
+structure State where
+  isa : Cpu
+  mode : Mode
+  cr : CR → Val
+  msrFile : MSR → Val
+  systemFlags : Val
+  shadow : Bool
+  frames : List Frame
+
+def State.read (a : State) : MSR → Val
+  | .gsBase => a.isa.gsBase
+  | .fsBase => a.isa.fsBase
+  | r => a.msrFile r
+
+def State.write (a : State) (r : MSR) (v : Val) : State :=
+  match r with
+  | .gsBase => { a with isa := { a.isa with gsBase := v } }
+  | .fsBase => { a with isa := { a.isa with fsBase := v } }
+  | _ => { a with msrFile := fun k => if k = r then v else a.msrFile k }
+
+def swapgs (a : State) : State :=
+  (a.write .gsBase (a.read .kernelGsBase)).write .kernelGsBase (a.read .gsBase)
+
+theorem swapgs_bases (a : State) :
+    (swapgs a).read .gsBase = a.read .kernelGsBase ∧
+    (swapgs a).read .kernelGsBase = a.read .gsBase := ⟨rfl, rfl⟩
+
+private def bit (b : Bool) (n : Nat) : Val := if b then 1 <<< n else 0
+
+/-- The arithmetic flags and DF always come from the last ISA step. -/
+def flags (a : State) : Val :=
+  let f := a.isa.flags
+  (a.systemFlags &&& 0x3F7300) ||| 2 ||| bit f.cf 0 ||| bit f.pf 2 |||
+    bit f.af 4 ||| bit f.zf 6 ||| bit f.sf 7 ||| bit f.df 10 ||| bit f.of 11
+
+def restore (a : State) (v : Val) : State :=
+  let f : Flags := ⟨v[0], v[2], v[4], v[6], v[7], v[11], v[10]⟩
+  { a with systemFlags := v, isa := a.isa.setFlags f, shadow := false }
+
+def irqEnabled (a : State) : Bool := a.systemFlags[9]
+
+def deliverable (a : State) : Bool := irqEnabled a && !a.shadow
+
+def cli (a : State) : State :=
+  { a with systemFlags := a.systemFlags &&& ~~~(512 : Val), shadow := false }
+
+def sti (a : State) : State :=
+  { a with systemFlags := a.systemFlags ||| 512, shadow := !irqEnabled a }
+
+/-- Only retirement consumes the shadow. A compiler fence or an interrupt
+request does not retire an instruction. -/
+def retire (a : State) (cpu : Cpu) : State := { a with isa := cpu, shadow := false }
+
+theorem sti_shadow (a : State) (h : irqEnabled a = false) (cpu : Cpu) :
+    irqEnabled (sti a) = true ∧ deliverable (sti a) = false ∧
+    deliverable (retire (sti a) cpu) = true ∧ deliverable (sti (sti a)) = true := by
+  simp [deliverable, retire, sti, irqEnabled] at h ⊢
+  exact h
+
+def savedFlags (a : State) : Val := flags a &&& ~~~(0x30000 : Val)
+
+def pushfq (a : State) : State :=
+  retire a ((a.isa.push .q (savedFlags a)).advance 1)
+
+def popfq (a : State) : State :=
+  let (v, cpu) := a.isa.popValue .q
+  restore (retire a (cpu.advance 1)) ((v &&& 0x247FD5) ||| (a.systemFlags &&& 0x180000))
+
+theorem readBack (m : Mem) (a v : Val) :
+    (m.writeSize .q a v).readSize .q a = v := by
+  simp [Mem.writeSize, Mem.readSize, Size.bytes, Mem.writeN, Mem.readN, BitVec.add_assoc,
+    Mem.read_write_ne]
+  ext i hi
+  simp [BitVec.getElem_or, BitVec.getElem_shiftLeft, BitVec.getElem_setWidth]
+  rw [← BitVec.getLsbD_eq_getElem]
+  grind
+
+theorem pushfq_popfq_if (a : State) : irqEnabled (popfq (pushfq a)) = irqEnabled a := by
+  simp [popfq, pushfq, Cpu.popValue, Cpu.push, Cpu.advance, Cpu.setReg,
+    Cpu.writeMem, Cpu.readMem, Value.writeView, retire, restore, irqEnabled, readBack,
+    savedFlags, flags, bit]
+  simp [apply_ite (fun x : Val => x[9])]
+
+/-- PUSHFQ followed by the upstream register POP. The stack write persists. -/
+theorem saveFlags (a : State) (dst : GPR) (len : Nat)
+    (live : a.isa.stopped = false) (ne : dst ≠ .rsp) :
+    let t := _root_.X86.step ⟨.pop .q (.reg dst), len⟩ (pushfq a).isa
+    t.regs.get dst = savedFlags a ∧ t.regs.get .rsp = a.isa.regs.get .rsp ∧
+    t.mem = (pushfq a).isa.mem ∧ t.stopped = false := by
+  have hp : (pushfq a).isa.stopped = false := live
+  simp [step, hp, Cpu.popValue, Cpu.writeOperand, Cpu.setRip, Cpu.setReg,
+    Value.writeView, Regs.get_set_ne _ _ _ _ ne]
+  simp [pushfq, retire, Cpu.advance, Cpu.push, Cpu.setReg, Cpu.readMem, Cpu.writeMem,
+    Value.writeView, readBack, Size.bytes, Cpu.stopped] at live ⊢
+  exact ⟨by grind, live⟩
+
+/-- A fault or interrupt gate saves the interrupted context. The supplied
+entry stack is the post-frame stack pointer, with an error word for #PF. -/
+structure Gate where
+  target : Val
+  stack : Val
+  mask : Bool
+
+def enter (a : State) (g : Gate) (vector : Nat) (error : Option Val) : State :=
+  let frame := Frame.mk a.mode a.isa.rip (a.isa.regs.get .rsp) (flags a) vector error
+  let cpu := (a.isa.setReg .q .rsp g.stack).setRip g.target
+  let b := { a with isa := cpu, mode := .kernel, shadow := false, frames := frame :: a.frames,
+                    systemFlags := a.systemFlags &&& ~~~(0x14100 : Val) }
+  if g.mask then cli b else b
+
+def pageFault (a : State) (g : Gate) (va : VirtAddr) (code : Val) : State :=
+  enter { a with cr := fun r => if r = .cr2 then va.toBitVec else a.cr r } g 14 (some code)
+
+/-- The handler has removed any error word and validated the return frame. -/
+def iretq (a : State) (f : Frame) (rest : List Frame) : State :=
+  restore { a with mode := f.mode, frames := rest, isa := (a.isa.setReg .q .rsp f.rsp).setRip f.rip } f.flags
+
+theorem fault_frame (a : State) (g : Gate) (va : VirtAddr) (code : Val) :
+    let b := pageFault a g va code
+    b.cr .cr2 = va.toBitVec ∧ b.mode = .kernel ∧ b.isa.rip = g.target ∧
+    b.frames.head? = some ⟨a.mode, a.isa.rip, a.isa.regs.get .rsp, flags a, 14, some code⟩ := by
+  unfold pageFault enter
+  cases g.mask <;> exact ⟨rfl, rfl, rfl, rfl⟩
+
+def syscall (a : State) : State :=
+  let saved := flags a &&& ~~~(0x10000 : Val)
+  let cpu := ((a.isa.setReg .q .rcx (a.isa.rip + 2)).setReg .q .r11 saved).setRip (a.read .lstar)
+  restore { a with isa := cpu, mode := .kernel } (saved &&& ~~~(a.read .fmask))
+
+def sysret (a : State) : State :=
+  restore { a with isa := a.isa.setRip (a.isa.regs.get .rcx), mode := .user }
+    (a.isa.regs.get .r11 &&& 0x3C7FD7)
+
+theorem syscall_return (a : State) :
+    (syscall a).isa.rip = a.read .lstar ∧ (syscall a).mode = .kernel ∧
+    (sysret (syscall a)).isa.rip = a.isa.rip + 2 ∧ (sysret (syscall a)).mode = .user ∧
+    irqEnabled (sysret (syscall a)) = irqEnabled a := by
+  simp [syscall, sysret, restore, Cpu.setFlags, Cpu.setRip, Cpu.setReg,
+    Value.writeView, irqEnabled, flags, bit, apply_ite (fun x : Val => x[9])]
+
+abbrev Tlb := VirtAddr → Option PhysAddr
+
+def platform (p : Platform) : Platform :=
+  { p with archId := .x86_64, ArchState := State, TlbState := Tlb }
+
+structure Config where
+  pageKey : VirtAddr → VirtAddr
+  crTag : CR → Nat
+  msrTag : MSR → Nat
+  afterCR : CR → Val → Tlb → Tlb
+
+def invlpg (cfg : Config) (va : VirtAddr) (cache : Tlb) : Tlb :=
+  fun x => if cfg.pageKey va = cfg.pageKey x then none else cache x
+
+theorem invlpg_page (cfg : Config) (va x : VirtAddr) (cache : Tlb)
+    (h : cfg.pageKey va = cfg.pageKey x) : invlpg cfg va cache x = none := by
+  simp [invlpg, h]
+
+/-- A decoded operation. Lengths and resolved operands are supplied by the
+decoder. CR and MSR moves have explicit destinations or sources. -/
+inductive Op where
+  | cli | sti | swapgs | pushfq | popfq | syscall | sysret | iretq
+  | readCR (r : CR) (dst : GPR) (len : Nat)
+  | writeCR (r : CR) (src : GPR) (len : Nat)
+  | rdmsr (r : MSR)
+  | wrmsr (r : MSR)
+  | invlpg (va : VirtAddr) (len : Nat)
+  | fault (g : Gate) (va : VirtAddr) (code : Val)
+  | irq (g : Gate) (vector : Nat)
+
+def enabled (cfg : Config) (a : State) : Op → Prop
+  | .irq .. => deliverable a = true
+  | .fault .. | .pushfq => True
+  | .rdmsr r | .wrmsr r => a.mode = .kernel ∧ (a.isa.getReg .d .rcx).toNat = cfg.msrTag r
+  | .syscall => (a.read .efer)[0] = true
+  | .sysret => a.mode = .kernel ∧ (a.read .efer)[0] = true ∧ canonical (a.isa.regs.get .rcx) = true
+  | .iretq => a.mode = .kernel ∧ a.frames ≠ []
+  | _ => a.mode = .kernel
+
+variable {p : Platform}
+
+def execute (cfg : Config) (i : CpuId) (c : CpuState (platform p)) (op : Op) :
+    Label × CpuState (platform p) :=
+  let a : State := c.arch
+  let cpu := a.isa
+  let done := fun (b : State) (l : Label) => (l, { c with arch := b })
+  let advance := fun (b : State) (n : Nat) => { b with isa := b.isa.advance n }
+  match op with
+  | .cli => done (advance (cli a) 1) .tau
+  | .sti => done (advance (sti a) 1) .tau
+  | .swapgs => done (retire (swapgs a) ((swapgs a).isa.advance 3)) .tau
+  | .pushfq => done (pushfq a) .tau
+  | .popfq => done (popfq a) .tau
+  | .syscall => done (syscall a) (.vis (.syscallEnter i (cpu.regs.get .rax).toNat))
+  | .sysret => done (sysret a) (.vis (.syscallReturn i))
+  | .iretq =>
+    match a.frames with
+    | [] => (.vis (.fault i "empty frame"), c)
+    | f :: rest => done (iretq a f rest) (.vis (if f.error.isSome then .exceptionReturn i
+                                                else .irqReturn i f.vector))
+  | .readCR r dst n =>
+    done (retire a ((cpu.setReg .q dst (a.cr r)).advance n))
+      (.vis (.readSysReg i (cfg.crTag r) (a.cr r).toNat.toUInt64))
+  | .writeCR r src n =>
+    let v := cpu.regs.get src
+    let b := { retire a (cpu.advance n) with cr := fun k => if k = r then v else a.cr k }
+    (.vis (.writeSysReg i (cfg.crTag r) v.toNat.toUInt64),
+      { c with arch := b, tlb := cfg.afterCR r v c.tlb })
+  | .rdmsr r =>
+    let v := a.read r
+    let t := (cpu.setReg .d .rax v).setReg .d .rdx (v >>> 32)
+    done (retire a (t.advance 2)) (.vis (.readSysReg i (cfg.msrTag r) v.toNat.toUInt64))
+  | .wrmsr r =>
+    let v := (cpu.getReg .d .rdx <<< 32) ||| cpu.getReg .d .rax
+    done ((retire a (cpu.advance 2)).write r v) (.vis (.writeSysReg i (cfg.msrTag r) v.toNat.toUInt64))
+  | .invlpg va n =>
+    (.vis (.tlbInvalidate i (some va)),
+      { c with arch := retire a (cpu.advance n), tlb := invlpg cfg va c.tlb })
+  | .fault g va code => done (pageFault a g va code) (.vis (.exceptionEnter i 14 code.toNat.toUInt64))
+  | .irq g v => done (enter a g v none) (.vis (.irqDeliver i v))
+
+/-- The enclosing controller must authorize delivery. The decoder and
+platform supply the set of valid successful operations at each CPU. -/
+def rule (cfg : Config) (valid : CpuId → CpuState (platform p) → Op → Prop) :
+    CpuRule (platform p) :=
+  fun i c l d => ∃ op, valid i c op ∧ enabled cfg c.arch op ∧ execute cfg i c op = (l, d)
+
+theorem delivery_requires_if (cfg : Config)
+    (valid : CpuId → CpuState (platform p) → Op → Prop)
+    (i : CpuId) (c d : CpuState (platform p)) (v : Nat)
+    (step : rule cfg valid i c (.vis (.irqDeliver i v)) d) :
+    irqEnabled c.arch = true ∧ (c.arch : State).shadow = false := by
+  obtain ⟨op, _, h, he⟩ := step
+  cases op <;> simp [execute] at he
+  · split at he <;> simp_all <;> split at he <;> simp_all
+  · simpa [enabled, deliverable] using h
+
+theorem control_preserved (cfg : Config) (i : CpuId) (c : CpuState (platform p)) (op : Op) :
+    (execute cfg i c op).2.control = c.control := by
+  cases op <;> try rfl
+  simp only [execute]
+  split <;> rfl
+
+end Solver.Machine.Arch.X86

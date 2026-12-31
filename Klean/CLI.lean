@@ -147,6 +147,60 @@ def readCompileCommands (root : System.FilePath) : IO (Array String) := do
     | _, _ => pure ()
   return out
 
+
+/-- Parse compiler flags from a `compile_commands.json` entry: keeps include
+(`-I`, `-isystem`), define (`-D`), `-include` flags; drops `-c`, `-o out`,
+dependency flags and input/output files. -/
+def flagsOfCommand (cmd : String) : Array String :=
+  let toks := (cmd.splitOn " ").map (fun t => t)
+  let rec go (ts : List String) (skipNext : Bool) (acc : Array String) : Array String :=
+    match ts with
+    | [] => acc
+    | t :: rest =>
+        if skipNext then go rest false acc
+        else if t == "-c" || t == "-MD" || t == "-MMD" then go rest false acc
+        else if t == "-o" || t == "-MF" || t == "-MT" then go rest true acc
+        else if t.startsWith "-I" || t.startsWith "-D" || t.startsWith "-isystem" ||
+          t.startsWith "-include" || t.startsWith "-std=" then
+          if (t == "-I" || t == "-D" || t == "-isystem" || t == "-include") then
+            match rest with
+            | v :: r => go r false (acc.push (t ++ v))
+            | [] => go [] false acc
+          else go rest false (acc.push t)
+        else if t.startsWith "-" then go rest false acc
+        else go rest false acc
+  go toks false #[]
+
+/-- Read `(file, flags)` for every source in `compile_commands.json`. -/
+def readCompileCommandsFlags (root : System.FilePath) : IO (Array (String × Array String)) := do
+  let p := root / "compile_commands.json"
+  if !(← p.pathExists) then return #[]
+  let txt ← IO.FS.readFile p
+  let j ← IO.ofExcept (Json.parse txt)
+  let arr := match j with
+    | .arr a => a
+    | _ => #[]
+  let rootStr := toString root
+  let cwd ← IO.currentDir
+  let rootAbs := if rootStr == "." || rootStr == "./" then toString cwd else rootStr
+  let mut out : Array (String × Array String) := #[]
+  for e in arr do
+    let file? := e.getObjValAs? String "file"
+    let dir? := e.getObjValAs? String "directory"
+    let cmd? := e.getObjValAs? String "command"
+    match file?, dir? with
+    | .ok f, .ok d =>
+        let joined := if f.startsWith "/" then f else s!"{d}/{f}"
+        let rel := relPath rootAbs joined
+        let fl := match cmd? with
+          | .ok c => flagsOfCommand c
+          | .error _ => #[]
+        match out.find? (fun x => x.1 == rel) with
+        | some _ => pure ()
+        | none => out := out.push (rel, fl)
+    | _, _ => pure ()
+  return out
+
 /-- Default bundle content for a fresh project. -/
 def scaffoldSpecs : String :=
   "/-! klean specifications. Edit by hand; `klean lock-specs` records the hash. -/\n" ++
@@ -179,6 +233,16 @@ def modNameOf (p : String) : String :=
 the exported programs: returns (modules, function deps, external names). -/
 def extractAndInspect (root dir : System.FilePath) (ccFiles : Array String) :
     IO (Array String × Array (String × String) × Array String) := do
+  let flagEntries ← readCompileCommandsFlags root
+  let flagsFor (f : String) : Array String :=
+    ((flagEntries.find? (fun x => x.1 == f)).map (fun x => x.2)).getD #[]
+  -- include paths are relative to the compile directory; make them absolute
+  let absFlag (root : System.FilePath) (fl : Array String) : Array String :=
+    let rootStr := toString root
+    fl.map fun t =>
+      if t.startsWith "-I" && t.length > 2 && !(t.drop 2 |>.toString |>.startsWith "/") then
+        s!"-I{rootStr}/{t.drop 2}"
+      else t
   let mut mods : Array String := #[]
   let mut lines : Array String := #["import Klean.Frontend.Inspect"]
   for f in ccFiles do
@@ -187,7 +251,7 @@ def extractAndInspect (root dir : System.FilePath) (ccFiles : Array String) :
     if mods.contains m then continue
     let ast := root / "KleanBundle" / m
     IO.FS.createDirAll ast
-    let (ok, msg) ← Klean.Frontend.extract root f ns m #[] ast
+    let (ok, msg) ← Klean.Frontend.extract root f ns m (absFlag root (flagsFor f)) ast
     if !ok then
       IO.println s!"extract failed for {f}: {msg}"
       continue

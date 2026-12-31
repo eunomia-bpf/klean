@@ -1,0 +1,979 @@
+#!/usr/bin/env python3
+"""Config-agnostic Linux kernel -> LLVM IR SSA extractor for klean.
+
+Reads any `LLVM=1` kernel build directory's `compile_commands.json` (no
+hardcoded path or `CONFIG_*` lists), re-emits each translation unit as textual
+LLVM IR (`-S -emit-llvm`) into an ephemeral work directory, parses all defined
+functions into a structured SSA form matching `Klean/Llvm/Syntax.lean`, and
+reports whole-kernel extraction coverage, per-function AST hashes, call graph,
+inline-asm and atomic counts.
+
+Usage:
+  python3 tools/kernel_extract.py --build-dir /path/to/build \
+      [--work-dir DIR] [--jobs N] [--emit-lean OUT.lean] [--json OUT.json]
+
+Nothing here is specific to a kernel version or configuration.
+"""
+import argparse
+import concurrent.futures
+import glob
+import hashlib
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+from collections import Counter, defaultdict
+
+# ---------------------------------------------------------------- re-emission
+
+
+def emit_ll(cmd_str, build_dir, out_ll):
+    toks = shlex.split(cmd_str)
+    out = []
+    i = 0
+    has_emit = False
+    while i < len(toks):
+        t = toks[i]
+        if t == "-c":
+            out += ["-S", "-emit-llvm"]
+            has_emit = True
+            i += 1
+            continue
+        if t == "-o":
+            out += ["-o", out_ll]
+            i += 2
+            continue
+        out.append(t)
+        i += 1
+    if not has_emit:
+        out += ["-S", "-emit-llvm", "-o", out_ll]
+    r = subprocess.run(out, cwd=build_dir, capture_output=True, text=True)
+    return r.returncode, (r.stderr[:400] if r.returncode else "")
+
+
+def ll_path(work, e):
+    f = e["file"]
+    rel = f.lstrip("/").replace("/", "_")
+    return os.path.join(work, rel + ".ll")
+
+
+# ---------------------------------------------------------------- IR parsing
+
+TYPES_TAG = re.compile(r"^(i[0-9]+|ptr|void|float|double|half|x86_fp80|fp128|label)$")
+
+
+def split_top(s, sep=","):
+    """Split on `sep` at nesting depth 0 of (), [], {}, <>."""
+    parts, cur = [], []
+    d = 0
+    for c in s:
+        if c in "([{<":
+            d += 1
+        elif c in ")]}>":
+            d -= 1
+        if c == sep and d == 0:
+            parts.append("".join(cur))
+            cur = []
+        else:
+            cur.append(c)
+    parts.append("".join(cur))
+    return parts
+
+
+def strip_meta(s):
+    """Remove trailing `, !dbg !N, ...` metadata and attribute groups."""
+    # split off quoted strings so asm text is untouched
+    out = []
+    i = 0
+    n = len(s)
+    while i < n:
+        c = s[i]
+        if c == '"':
+            j = i + 1
+            while j < n:
+                if s[j] == "\\":
+                    j += 2
+                    continue
+                if s[j] == '"':
+                    j += 1
+                    break
+                j += 1
+            out.append(s[i:j])
+            i = j
+            continue
+        out.append(c)
+        i += 1
+    t = "".join(out)
+    t = re.sub(r",\s*![A-Za-z0-9_.]+ ![0-9]+", "", t)
+    t = re.sub(r"\s#([0-9]+)\b", "", t)
+    return t.strip()
+
+
+def read_ty(s, i):
+    """Read a type at position i; returns (ty string, new i)."""
+    n = len(s)
+    while i < n and s[i] == " ":
+        i += 1
+    if i >= n:
+        return "", i
+    if s[i] == "{":
+        d = 0
+        j = i
+        while j < n:
+            if s[j] == "{":
+                d += 1
+            elif s[j] == "}":
+                d -= 1
+                if d == 0:
+                    return s[i:j + 1].strip(), j + 1
+            j += 1
+        return s[i:], n
+    if s[i] == "[":
+        d = 0
+        j = i
+        while j < n:
+            if s[j] == "[":
+                d += 1
+            elif s[j] == "]":
+                d -= 1
+                if d == 0:
+                    return s[i:j + 1].strip(), j + 1
+            j += 1
+        return s[i:], n
+    if s[i] == "<":
+        d = 0
+        j = i
+        while j < n:
+            if s[j] == "<":
+                d += 1
+            elif s[j] == ">":
+                d -= 1
+                if d == 0:
+                    return s[i:j + 1].strip(), j + 1
+            j += 1
+        return s[i:], n
+    m = re.match(r"%[A-Za-z_][A-Za-z0-9_.$-]*", s[i:])
+    if m:
+        return m.group(0), i + m.end()
+    m = re.match(r"[A-Za-z0-9_]+", s[i:])
+    if m:
+        return m.group(0), i + m.end()
+    return s[i], i + 1
+
+
+SKIP_PARAM_ATTRS = {
+    "noundef", "nonnull", "nofree", "nosync", "nomerge", "signext", "zeroext",
+    "inreg", "byval", "byref", "sret", "align", "dereferenceable", "range",
+    "captures", "nocapture", "readonly", "readnone", "writeonly", "returned",
+    "immarg", "swiftself", "swifterror", "nest", "elementtype", "noalias",
+    "inalloca", "preallocated", "alignstack", "allocalign", "allocptr",
+    "noundef", "dead_on_unwind", "writable", "nofpclass", "initializes",
+}
+
+
+def strip_attrs(p):
+    """Drop leading parameter attributes from an operand piece."""
+    out = p.strip()
+    while True:
+        m = re.match(r"^([a-z_]+)\b\s*(\([^)]*\)|[0-9]+)?\s*", out)
+        if m and (m.group(1) in SKIP_PARAM_ATTRS or m.group(1).startswith("range")):
+            out = out[m.end():]
+            continue
+        break
+    return out
+
+
+def read_val(s, i):
+    """Read a (possibly typed) operand starting at i. Returns (val, i)."""
+    n = len(s)
+    while i < n and s[i] == " ":
+        i += 1
+    # skip parameter attributes and type
+    while i < n:
+        m = re.match(r"([a-z_]+)\b", s[i:])
+        if m and m.group(1) in SKIP_PARAM_ATTRS:
+            i += m.end()
+            # align 8 / dereferenceable(8) / range(...) may take args
+            m2 = re.match(r"\s*(\([^)]*\)|[0-9]+)", s[i:])
+            if m2 and m.group(1) in ("align", "dereferenceable", "range", "allocptr", "nofpclass"):
+                i += m2.end()
+            while i < n and s[i] == " ":
+                i += 1
+            continue
+        break
+    # type (optional: a bare operand %x, @g or constant has none)
+    while i < n and s[i] == " ":
+        i += 1
+    rest = s[i:]
+    looks_type = (
+        rest[:1] in ("{", "[", "<")
+        or re.match(r"^(i[0-9]+|ptr|void|float|double|half|x86_fp80|fp128|label)\b", rest) is not None
+        or (re.match(r"^(%struct\.|%union\.|%class\.|%anon|%\d+)\s+\S", rest) is not None)
+    )
+    if looks_type:
+        ty, i = read_ty(s, i)
+        while i < n and s[i] == " ":
+            i += 1
+        while True:
+            m = re.match(r"^([a-z_]+)\b\s*(\([^)]*\)|[0-9]+)?\s*", s[i:])
+            if m and (m.group(1) in SKIP_PARAM_ATTRS or m.group(1).startswith("range")):
+                i += m.end()
+                continue
+            break
+    m = re.match(r"%[A-Za-z0-9_.$-]+", s[i:])
+    if m:
+        return ("%" + m.group(0)[1:], "reg"), i + m.end()
+    m = re.match(r"@[A-Za-z0-9_.$-]+", s[i:])
+    if m:
+        return (m.group(0), "glob"), i + m.end()
+    m = re.match(r"-?[0-9]+", s[i:])
+    if m:
+        return (m.group(0), "int"), i + m.end()
+    m = re.match(r"0x[0-9a-fA-F]+", s[i:])
+    if m:
+        return (m.group(0), "int"), i + m.end()
+    for kw in ("null", "undef", "poison", "true", "false", "zeroinitializer"):
+        if s.startswith(kw, i):
+            return (kw, kw), i + len(kw)
+    m = re.match(r"<\{[^}]*\}>", s[i:])
+    if m:
+        return (m.group(0), "agg"), i + m.end()
+    return (s[i:].split(",")[0].split(")")[0].strip(), "raw"), i
+
+
+def parse_gep_extra(s, i):
+    """Parse an inline constant expression for a GEP index, e.g. `inttoptr (i8 0 to ptr)`."""
+    return read_val(s, i)
+
+
+def parse_one_insn(text):
+    """Parse one instruction (all continuation lines joined). Returns dict or None."""
+    s = " ".join(x.strip() for x in text.split("\n"))
+    s = strip_meta(s)
+    result = None
+    m = re.match(r"^(%[A-Za-z0-9_.$-]+)\s*=\s*(.*)$", s)
+    if m:
+        result = m.group(1)
+        s = m.group(2)
+    if s.startswith("#dbg") or s.startswith(";") or not s:
+        return None
+    flags = s.split()
+    kw = flags[0]
+    if kw in ("tail", "musttail", "notail"):
+        s = s[len(kw):].strip()
+        kw = "call"
+    if kw == "br":
+        m = re.match(r"^br i1 (.+?), label (%[^\s,]+), label (%[^\s,]+)$", s)
+        # icmp-inline conditions: rare; handle `br i1 <val>, ...`
+        if m:
+            return {"result": result, "op": "cbr", "cond": m.group(1).strip(),
+                    "t": m.group(2), "f": m.group(3)}
+        m = re.match(r"^br label (%[^\s,]+)$", s)
+        if m:
+            return {"result": result, "op": "br", "target": m.group(1)}
+        return {"result": result, "op": "extram", "raw": s}
+    if kw == "ret":
+        rest = s[len("ret"):].strip()
+        if rest == "void":
+            return {"result": result, "op": "ret", "v": None}
+        v, _ = read_val(rest, 0)
+        return {"result": result, "op": "ret", "v": v[0]}
+    if kw == "unreachable":
+        return {"result": result, "op": "unreachable"}
+    if kw in ("switch",):
+        m = re.match(r"^switch .*?, label (%[^\s\[]+)\s*\[(.*)\]\s*$", s, re.S)
+        if not m:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        default, body = m.group(1), m.group(2)
+        cases = []
+        for line in re.findall(r"([^,]+),\s*label\s+(%[A-Za-z0-9_.$-]+)", body):
+            cases.append((line[0].strip(), line[1]))
+        return {"result": result, "op": "switch", "default": default, "cases": cases}
+    if kw == "callbr":
+        mi = s.find(" to label ")
+        if mi < 0:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        head, tail = s[:mi], s[mi + len(" to label "):]
+        mm = re.match(r"^(%[A-Za-z0-9_.$-]+)\s*\[(.*?)\]", tail, re.S)
+        if not mm:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        t = mm.group(1)
+        other = re.findall(r"label (%[A-Za-z0-9_.$-]+)", mm.group(2))
+        am = re.search(r"\basm\s+(sideeffect\s+)?\"((?:[^\"\\]|\\.)*)\"", head, re.S)
+        if am:
+            return {"result": result, "op": "callbr", "asm": am.group(2),
+                    "sideeffect": bool(am.group(1)), "t": t, "other": other}
+        cm = re.search(r"@([A-Za-z0-9_.$-]+)\s*\(", head)
+        if cm:
+            return {"result": result, "op": "callbr", "callee": cm.group(1), "t": t, "other": other}
+        return {"result": result, "op": "extram", "raw": s[:200]}
+    if kw in ("call",):
+        m = re.match(r"^call\s+(.*)$", s)
+        body = m.group(1)
+        asm = re.search(r"\basm\s+(sideeffect\s+)?\"((?:[^\"\\]|\\.)*)\"", body)
+        if asm:
+            # trivially parse the callee text and argument list
+            return {"result": result, "op": "call_asm", "text": asm.group(2),
+                    "sideeffect": bool(asm.group(1)), "raw": body[:200]}
+        # named callee
+        mc = re.search(r"@([A-Za-z0-9_.$-]+)\s*\(", body)
+        if mc:
+            callee = mc.group(1)
+        else:
+            callee = "indirect"
+        # args: first '(' after callee name
+        args_start = body.find("(", mc.end() - 1 if mc else 0)
+        args = []
+        if args_start >= 0:
+            d = 0
+            j = args_start
+            while j < len(body):
+                if body[j] == "(":
+                    d += 1
+                elif body[j] == ")":
+                    d -= 1
+                    if d == 0:
+                        break
+                j += 1
+            argtext = body[args_start + 1:j]
+            for a in split_top(argtext):
+                a = a.strip()
+                if not a:
+                    continue
+                val, _ = read_val(a, 0)
+                args.append(val[0])
+        # inline constant-expression args (e.g. inttoptr) kept as raw tokens
+        return {"result": result, "op": "call", "callee": callee, "args": args}
+    if kw in ("load", "store"):
+        return {"result": result, "op": kw, "raw": s}
+    if kw == "alloca":
+        return {"result": result, "op": "alloca", "raw": s}
+    if kw == "getelementptr":
+        # getelementptr [inbounds] [nuw] [nusw] elemty, base, idx...
+        body = s[len("getelementptr"):].strip()
+        for f in ("inbounds", "nuw", "nusw", "inrange"):
+            if body.startswith(f + " "):
+                body = body[len(f) + 1:].strip()
+        parts = split_top(body)
+        base = parts[1] if len(parts) > 1 else ""
+        base_val, _ = read_val(base, 0)
+        steps = []
+        for p in parts[2:]:
+            v, _ = read_val(p, 0)
+            ty, _ = read_ty(strip_attrs(p.strip()), 0)
+            steps.append((ty, v[0]))
+        return {"result": result, "op": "gep", "elem": parts[0].strip(),
+                "base": base_val[0], "steps": steps}
+    if kw in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
+        rest = s[len(kw):].strip()
+        fl = {"nsw": False, "nuw": False, "exact": False}
+        while True:
+            m = re.match(r"^(nsw|nuw|exact|disjoint)\s+", rest)
+            if m:
+                if m.group(1) != "disjoint":
+                    fl[m.group(1)] = True
+                rest = rest[m.end():]
+            else:
+                break
+        # type then lhs, rhs
+        ty, i = read_ty(rest, 0)
+        rest2 = rest[i:].strip()
+        parts = split_top(rest2)
+        if len(parts) < 2:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        l, _ = read_val(parts[0], 0)
+        r, _ = read_val(parts[1], 0)
+        return {"result": result, "op": kw, "flags": fl, "ty": ty, "lhs": l[0], "rhs": r[0]}
+    if kw in ("zext", "sext", "trunc", "bitcast", "inttoptr", "ptrtoint", "addrspacecast", "sitofp", "uitofp", "fptosi", "fptoui"):
+        rest = s[len(kw):].strip()
+        if kw == "trunc":
+            while True:
+                mf = re.match(r"^(nsw|nuw|exact)\s+", rest)
+                if mf:
+                    rest = rest[mf.end():]
+                else:
+                    break
+        ty1, i = read_ty(rest, 0)
+        after = rest[i:].strip()
+        if kw == "trunc":
+            while True:
+                mf = re.match(r"^(nsw|nuw|exact)\s+", after)
+                if mf:
+                    after = after[mf.end():]
+                else:
+                    break
+        mto = re.match(r"^(.*?)\s+to\s+(.*)$", after)
+        if not mto:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        v, _ = read_val(mto.group(1), 0)
+        ty2, k = read_ty(mto.group(2), 0)
+        return {"result": result, "op": kw, "from": ty1, "to": ty2, "v": v[0]}
+
+    if kw == "icmp":
+        rest = s[len("icmp"):].strip()
+        m = re.match(r"^(eq|ne|ult|ule|ugt|uge|slt|sle|sgt|sge)\s+(.*)$", rest)
+        if not m:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        ty, i = read_ty(m.group(2), 0)
+        parts = split_top(m.group(2)[i:])
+        l, _ = read_val(parts[0], 0)
+        r, _ = read_val(parts[1], 0) if len(parts) > 1 else (None, 0)
+        return {"result": result, "op": "icmp", "pred": m.group(1), "ty": ty, "lhs": l[0],
+                "rhs": r[0] if r else None}
+    if kw == "select":
+        rest = s[len("select"):].strip()
+        m = re.match(r"^(i1|<[0-9]+ x i1>)\s+(.*)$", rest)
+        if not m:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        parts = split_top(m.group(2))
+        c, _ = read_val(parts[0], 0)
+        t, _ = read_val(parts[1], 0)
+        f, _ = read_val(parts[2], 0)
+        return {"result": result, "op": "select", "cond": c[0], "t": t[0], "f": f[0]}
+    if kw == "phi":
+        rest = s[len("phi"):].strip()
+        ty, i = read_ty(rest, 0)
+        inc = re.findall(r"\[([^\]]*),\s*(%[A-Za-z0-9_.$-]+)\s*\]", rest[i:])
+        vals = []
+        for v, lbl in inc:
+            vv, _ = read_val(v.strip(), 0)
+            vals.append((vv[0], lbl))
+        return {"result": result, "op": "phi", "ty": ty, "incoming": vals}
+    if kw == "freeze":
+        rest = s[len("freeze"):].strip()
+        v, _ = read_val(rest, 0)
+        return {"result": result, "op": "freeze", "v": v[0]}
+    if kw in ("extractvalue", "insertvalue"):
+        rest = s[len(kw):].strip()
+        m = re.match(r"^(.*?),\s*([^.]+)\.\.\.|^(.*)$", rest)
+        return {"result": result, "op": kw, "raw": s}
+    if kw in ("atomicrmw", "cmpxchg", "fence", "extractelement", "insertelement", "shufflevector",
+              "va_arg", "fadd", "fsub", "fmul", "fdiv", "frem", "fneg", "fcmp", "fptrunc", "fpext"):
+        return {"result": result, "op": kw, "raw": s}
+    if kw in ("landingpad", "invoke", "resume", "catchswitch"):
+        return {"result": result, "op": kw, "raw": s}
+    return {"result": result, "op": "extram", "raw": s[:200]}
+
+
+def balanced(s):
+    """True when brackets are balanced outside double-quoted strings."""
+    d = []
+    inq = False
+    esc = False
+    for c in s:
+        if inq:
+            if esc:
+                esc = False
+            elif c == "\\":
+                esc = True
+            elif c == '"':
+                inq = False
+            continue
+        if c == '"':
+            inq = True
+        elif c in "([{<":
+            d.append(c)
+        elif c in ")]}>":
+            if not d:
+                return False
+            d.pop()
+    return not d and not inq
+
+
+LABEL_RE = re.compile(r"^(%?[A-Za-z0-9_.$-]+):(\s|$)")
+
+
+def parse_fn_body(lines):
+    """Split function body lines into labelled blocks of parsed instructions."""
+    blocks = []
+    buf = None
+
+    def push_insn(t):
+        ins = parse_one_insn(t)
+        if ins is None:
+            return
+        if not blocks:
+            blocks.append(("entry", []))
+        blocks[-1][1].append(ins)
+
+    for raw in lines:
+        st = raw.strip()
+        if not st or st.startswith(";") or st.startswith("#"):
+            continue
+        if buf is None:
+            m = LABEL_RE.match(st)
+            if m and (m.group(1).startswith("%") or st.startswith(m.group(1) + ":")):
+                lbl = m.group(1)
+                if lbl.startswith("%"):
+                    lbl = lbl[1:]
+                blocks.append((lbl, []))
+                continue
+        buf = st if buf is None else buf + "\n" + st
+        if "callbr" in buf and " to label " not in buf:
+            continue
+        if balanced(buf):
+            push_insn(buf)
+            buf = None
+    if buf is not None:
+        push_insn(buf)
+    return [(l, ins) for l, ins in blocks]
+
+
+DEF_RE = re.compile(r'^define\s+(.*?)@([A-Za-z0-9_.$]+)\((.*)\)\s*([^{]*)\{\s*$')
+
+
+TYPE_RE = re.compile(r"^%([A-Za-z0-9_.$]+)\s*=\s*type\s+(.*)$")
+
+
+def parse_types(text):
+    """Parse named composite type definitions (`%struct.foo = type { i32, ptr }`)."""
+    out = []
+    for line in text.split("\n"):
+        m = TYPE_RE.match(line.strip())
+        if m:
+            out.append((m.group(1), m.group(2).strip()))
+    return out
+
+
+def parse_ll(text):
+    """Parse all defined functions of a textual LLVM IR module."""
+    fns = []
+    lines = text.split("\n")
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        if line.startswith("define "):
+            m = DEF_RE.match(line)
+            if not m:
+                # longer header with attrs after {, or params span
+                m2 = re.search(r'@([A-Za-z0-9_.$]+)\((.*)\)', line)
+                name = m2.group(1) if m2 else None
+                params = m2.group(2) if m2 else ""
+                ret = line
+            else:
+                ret, name, params = line, m.group(2), m.group(3)
+            j = i + 1
+            body = []
+            while j < n and not lines[j].startswith("}"):
+                body.append(lines[j])
+                j += 1
+            blocks = parse_fn_body(body)
+            # parameters: name list and types
+            ptypes = []
+            pnames = []
+            if params.strip():
+                for pi, piece in enumerate(split_top(params)):
+                    piece = strip_attrs(piece)
+                    ty, k = read_ty(piece, 0)
+                    vp = strip_attrs(piece[k:].strip())
+                    vm = re.match(r"^(%[A-Za-z0-9_.$-]+|@[A-Za-z0-9_.$-]+)", vp)
+                    ptypes.append(str(ty))
+                    pnames.append(vm.group(1) if vm else "")
+            # return type: first type token after linkage/calling-convention keywords
+            ret_ty = "void"
+            pre = line[:line.find("@" + (name or ""))]
+            pre = re.sub(r"^define\s+", "", pre)
+            for _ in range(8):
+                pre2 = re.sub(r"^(dso_local|local_unnamed_addr|internal|private|global|weak|"
+                              r"linkonce_odr|hidden|protected|available_externally|fastcc|ccc|"
+                              r"coldcc|fastcallcc|cc[0-9]+|dllimport|dllexport)\s+", "", pre)
+                if pre2 == pre:
+                    break
+                pre = pre2
+            pre = strip_attrs(pre)
+            rt, _ = read_ty(pre, 0)
+            ret_ty = str(rt) if rt else "void"
+            fns.append({"name": name, "header": line, "body": body, "blocks": blocks,
+                        "ptypes": ptypes, "pnames": pnames, "ret": ret_ty})
+            i = j + 1
+            continue
+        i += 1
+    return fns
+
+
+def canon_fn(fn):
+    """Stable canonical text of a function's SSA body for hashing."""
+    out = []
+    regs = {}
+    cnt = 0
+    def norm_reg(v):
+        nonlocal cnt
+        if v is None or not v.startswith("%"):
+            return v
+        if v not in regs:
+            regs[v] = f"%r{cnt}"
+            cnt += 1
+        return regs[v]
+    for lbl, insns in fn["blocks"]:
+        out.append(f"{lbl}:")
+        for ins in insns:
+            if ins is None:
+                continue
+            out.append(canon_insn(ins, norm_reg))
+    return "\n".join(out)
+
+
+def canon_insn(ins, norm):
+    op = ins.get("op")
+    if op == "extram" or "raw" in ins:
+        d = dict(ins)
+        d.pop("raw", None)
+        if op in ("load", "store"):
+            pass
+        else:
+            return f"{ins.get('result')} = ?:{op}"
+    if op in ("br",):
+        return f"{ins['result']} = br {ins['target']}"
+    if op == "cbr":
+        return f"{ins['result']} = cbr {norm(ins['cond'])} {ins['t']} {ins['f']}"
+    if op in ("ret", "unreachable"):
+        v = ins.get("v")
+        return f"{ins['result']} = {op} {norm(v)}" if op == "ret" else "unreachable"
+    if op == "switch":
+        cs = ",".join(f"{c}->{t}" for c, t in ins["cases"])
+        return f"{ins['result']} = switch {ins['default']} [{cs}]"
+    if op in ("binop", "add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
+        fl = ins.get("flags", {})
+        fs = "".join(k for k in ("nsw", "nuw", "exact") if fl.get(k))
+        return f"{ins['result']} = {op} {fs} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
+    if op == "icmp":
+        return f"{ins['result']} = icmp {ins['pred']} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
+    if op == "select":
+        return f"{ins['result']} = select {norm(ins['cond'])} {norm(ins['t'])} {norm(ins['f'])}"
+    if op == "gep":
+        st = ",".join(f"{ty}:{norm(v)}" for ty, v in ins.get('steps', []))
+        return f"{ins['result']} = gep {ins.get('elem')} {norm(ins['base'])} {st}"
+    if op == "phi":
+        inc = ",".join(f"{norm(v)}:{l}" for v, l in ins.get("incoming", []))
+        return f"{ins['result']} = phi {ins.get('ty')} [{inc}]"
+    if op in ("call",):
+        return f"{ins['result']} = call {ins.get('callee')}({','.join(norm(a) for a in ins.get('args', []))})"
+    if op in ("call_asm",):
+        return f"{ins['result']} = asm {ins.get('text')} se={ins.get('sideeffect')}"
+    if op == "callbr":
+        return f"{ins['result']} = callbr {ins.get('asm') or ins.get('callee')} -> {ins['t']} {ins.get('other')}"
+    if op in ("zext", "sext", "trunc", "bitcast", "inttoptr", "ptrtoint", "addrspacecast"):
+        return f"{ins['result']} = {op} {ins.get('from')}->{ins.get('to')} {norm(ins.get('v'))}"
+    if op == "freeze":
+        return f"{ins['result']} = freeze {norm(ins.get('v'))}"
+    if op == "alloca":
+        return f"{ins['result']} = alloca {ins.get('raw')}"
+    if op in ("load", "store"):
+        return f"{ins['result']} = {op} {ins.get('raw')}"
+    if op in ("extractvalue", "insertvalue"):
+        return f"{ins['result']} = {op} {ins.get('raw')}"
+    return f"{ins.get('result')} = {op}"
+
+
+def lean_str(x):
+    if x is None:
+        return "none"
+    return "some " + json.dumps(str(x))
+
+
+def lean_list(xs):
+    return "[" + ", ".join(xs) + "]"
+
+
+def lean_ty(x):
+    if x is None:
+        return "Ty.void"
+    x = str(x).strip()
+    if x == "ptr":
+        return "Ty.ptr"
+    if x == "void":
+        return "Ty.void"
+    if x.startswith("i") and x[1:].isdigit():
+        return f"(Ty.i {x[1:]})"
+    if x.startswith("{"):
+        return "Ty.ptr"
+    if x.startswith("["):
+        return "Ty.ptr"
+    if x.startswith("<"):
+        return "Ty.ptr"
+    return "Ty.ptr"
+
+
+def lean_val(x, bits=64):
+    if x is None:
+        return "Val.undef"
+    if isinstance(x, tuple):
+        x = x[0]
+    x = str(x).strip()
+    if x.startswith("%"):
+        mreg = re.match(r"^%([A-Za-z0-9_.$-]+)", x)
+        return f"(Val.reg {json.dumps(mreg.group(1))})"
+    if x.startswith("@"):
+        return f"Val.glob {json.dumps(x[1:])}"
+    if x in ("null", "zeroinitializer"):
+        return "Val.null"
+    if x == "undef":
+        return "Val.undef"
+    if x == "poison":
+        return "Val.poison"
+    if x in ("true", "false"):
+        return f"Val.int {bits} {1 if x == 'true' else 0}"
+    mnum = re.match(r"^(-?[0-9]+)\b", x)
+    if mnum:
+        return f"(Val.int {bits} ({int(mnum.group(1), 0)}))"
+    return "Val.undef"
+
+
+def iw(ty, default=64):
+    ty = str(ty or "").strip()
+    if ty.startswith("i") and ty[1:].isdigit():
+        return ty[1:]
+    return str(default)
+
+
+def emit_insn(ins):
+    r = ins.get("result")
+    res = "some " + json.dumps(r[1:]) if r and r.startswith("%") else "none"
+    op = ins.get("op")
+    if op in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
+        fl = ins.get("flags", {})
+        w = iw(ins.get("ty"), 32)
+        f = (f"{{ nsw := {str(fl.get('nsw', False)).lower()}, "
+             f"nuw := {str(fl.get('nuw', False)).lower()}, "
+             f"exact := {str(fl.get('exact', False)).lower()} }}")
+        body = f"Instr.binop (BinOp.{op}) {f} {w} {lean_val(ins.get('lhs'), w)} {lean_val(ins.get('rhs'), w)}"
+    elif op == "icmp":
+        w = iw(ins.get("ty"), 32)
+        body = f"Instr.icmp (IcmpPred.{ins['pred']}) {w} {lean_val(ins.get('lhs'), w)} {lean_val(ins.get('rhs'), w)}"
+    elif op == "select":
+        body = (f"Instr.select {lean_val(ins.get('cond'), 1)} "
+                f"{lean_ty(ins.get('ty'))} {lean_val(ins.get('t'))} {lean_val(ins.get('f'))}")
+    elif op in ("zext", "sext", "trunc"):
+        body = (f"Instr.{op} {iw(ins.get('from'), 32)} {iw(ins.get('to'), 32)} "
+                f"{lean_val(ins.get('v'))}")
+    elif op == "gep":
+        steps = []
+        for ty, v in ins.get("steps", []):
+            steps.append(f"{{ ty := {lean_ty(ty)}, value := {lean_val(v, iw(ty, 64))} }}")
+        body = (f"Instr.gep {lean_ty(ins.get('elem'))} {lean_val(ins.get('base'))} "
+                f"[{', '.join(steps)}]")
+    elif op == "load":
+        raw = ins.get("raw", "")
+        m = re.match(r"^load(?:\s+(?:volatile|atomic))?\s+(.*?),\s*ptr\s+(.*?)(?:,\s*align.*|,\s*!.*)?$", raw)
+        ty = m.group(1).strip() if m else "i64"
+        ptr = m.group(2).strip() if m else "undef"
+        body = f"Instr.load {lean_ty(ty)} {lean_val(ptr)} 0"
+    elif op == "store":
+        raw = ins.get("raw", "")
+        m = re.match(r"^store(?:\s+(?:volatile|atomic))?\s+(.*?)\s+([~%A-Za-z0-9_.$-]+(?:\([^)]*\))?),\s*ptr\s+([~%A-Za-z0-9_.$-]+)(?:,\s*align.*|,.*)?$", raw)
+        if m:
+            ty, value, ptr = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
+        else:
+            ty, value, ptr = "i64", "undef", "undef"
+        body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
+    elif op == "alloca":
+        raw = ins.get("raw", "")
+        m = re.match(r"^alloca(?:\s+inalloca)?\s+(i[0-9]+|ptr|\{[^}]*\}|\[[^\]]*\])", raw)
+        ty = m.group(1) if m else "i8"
+        body = f"Instr.alloca {lean_ty(ty)} none"
+    elif op == "phi":
+        incs = ", ".join(
+            f"({lean_val(v)}, {json.dumps(lbl.lstrip('%'))})"
+            for v, lbl in ins.get("incoming", []))
+        body = f"Instr.phi {lean_ty(ins.get('ty'))} [{incs}]"
+    elif op == "freeze":
+        body = f"Instr.freeze {lean_val(ins.get('v'))}"
+    elif op == "call":
+        args = ", ".join(lean_val(a) for a in ins.get("args", []))
+        body = (f"Instr.call {{ callee := Callee.fn {json.dumps(ins.get('callee') or 'indirect')}, "
+                f"args := [{args}], ret := some (Ty.i 64) }}")
+    elif op == "call_asm":
+        body = (f"Instr.call {{ callee := Callee.asm {json.dumps(ins.get('text', ''))} "
+                f"{str(bool(ins.get('sideeffect'))).lower()}, args := [], ret := none }}")
+    else:
+        body = "Instr.extram \"other\" 0 Val.undef Val.undef"
+    return f"{{ result := {res}, body := {body} }}"
+
+
+tables = []
+phi_marker = None
+
+
+def emit_block(blk, fn):
+    lbl, insns = blk
+    terms = {"br", "cbr", "ret", "switch", "callbr", "unreachable"}
+    stmts = []
+    term = "Term.unreachable"
+    for ins in insns:
+        op = ins.get("op")
+        if op in terms and ins.get("result") is None:
+            if op == "br":
+                term = f"Term.br {json.dumps(ins['target'].lstrip('%'))}"
+            elif op == "cbr":
+                term = (f"Term.cbr {lean_val(ins.get('cond'), 1)} "
+                        f"{json.dumps(ins['t'].lstrip('%'))} {json.dumps(ins['f'].lstrip('%'))}")
+            elif op == "ret":
+                if ins.get("v"):
+                    term = f"Term.ret (some ({lean_val(ins['v'])}))"
+                else:
+                    term = "Term.ret none"
+            elif op == "switch":
+                cs = ", ".join(
+                    f"{{ value := {int(c.strip(), 0)}, target := {json.dumps(t.lstrip('%'))} }}"
+                    for c, t in ins.get("cases", []))
+                term = (f"Term.switch {lean_val(ins.get('v'))} "
+                        f"{json.dumps(ins.get('default', 'entry').lstrip('%'))} [{cs}]")
+            elif op == "callbr":
+                t = ins["t"].lstrip("%")
+                other = (ins.get("other") or [t])[0].lstrip("%")
+                text = ins.get("asm", "")
+                term = (f"Term.callbr {{ callee := Callee.asm {json.dumps(text)} true, "
+                        f"args := [], ret := none }} {json.dumps(t)} {json.dumps(other)}")
+            else:
+                term = "Term.unreachable"
+            continue
+        stmts.append(emit_insn(ins))
+    return (f"{{ label := {json.dumps(lbl)}, body := {lean_list(stmts)}, "
+            f"term := {term} }}")
+
+
+def emit_lean(out_path, mod, cc, work, hashes):
+    """Write a small Lean module with the extracted functions for `--limit` runs."""
+    lines = ["import Klean.Llvm.Semantics", "open Klean.Llvm", "", f"namespace {mod}", ""]
+    for e in cc:
+        p = ll_path(work, e)
+        if not os.path.exists(p):
+            continue
+        for fn in parse_ll(open(p, errors="replace").read()):
+            blocks = ", ".join(emit_block(b, fn) for b in fn["blocks"])
+            name = fn["name"].replace("-", "_")
+            ps = ", ".join(f"({json.dumps(pn[1:] if pn.startswith('%') else pn)}, {lean_ty(pt)})"
+                            for pt, pn in zip(fn["ptypes"], fn["pnames"]))
+            lines.append(f"def fn_{name} : Fn := {{ name := {json.dumps(fn['name'])}, "
+                         f"params := [{ps}], ret := {lean_ty(fn.get('ret'))}, "
+                         f"blocks := [{blocks}] }}")
+    lines.append("")
+    lines.append(f"end {mod}")
+    open(out_path, "w").write("\n".join(lines) + "\n")
+
+
+# ---------------------------------------------------------------- driver
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--build-dir", required=True)
+    ap.add_argument("--work-dir", default=None)
+    ap.add_argument("--jobs", type=int, default=min(24, os.cpu_count() or 4))
+    ap.add_argument("--json", default=None)
+    ap.add_argument("--emit-lean", default=None)
+    ap.add_argument("--module-name", default="Extracted")
+    ap.add_argument("--limit", type=int, default=0)
+    args = ap.parse_args()
+
+    build_dir = os.path.abspath(args.build_dir)
+    cc_path = os.path.join(build_dir, "compile_commands.json")
+    cc = json.load(open(cc_path))
+    if args.limit:
+        cc = cc[: args.limit]
+    work = args.work_dir or os.path.join(build_dir, ".klean_ll")
+    os.makedirs(work, exist_ok=True)
+
+    t0 = time.time()
+    # 1. re-emit LLVM IR
+    jobs = []
+    for e in cc:
+        out = ll_path(work, e)
+        if not (os.path.exists(out) and os.path.getsize(out) > 0):
+            jobs.append((e, out))
+    with concurrent.futures.ThreadPoolExecutor(args.jobs) as ex:
+        futs = {ex.submit(emit_ll, e["command"], build_dir, out): e for e, out in jobs}
+        emit_fail = []
+        for f in concurrent.futures.as_completed(futs):
+            rc, err = f.result()
+            if rc != 0:
+                emit_fail.append((futs[f]["file"], err))
+    emit_time = time.time() - t0
+    if emit_fail:
+        print(f"emit failures: {len(emit_fail)}", file=sys.stderr)
+        for f, err in emit_fail[:5]:
+            print(" ", f, err, file=sys.stderr)
+
+    # 2. parse all .ll
+    t1 = time.time()
+    total_fns = 0
+    parsed_fns = 0
+    ops = Counter()
+    calls = defaultdict(set)
+    all_calls = []
+    hashes = {}
+    asm_count = 0
+    atomic_count = 0
+    tus_parsed = 0
+    for e in cc:
+        p = ll_path(work, e)
+        if not os.path.exists(p):
+            continue
+        tus_parsed += 1
+        txt = open(p, errors="replace").read()
+        fns = parse_ll(txt)
+        sn = hashes
+        for fn in fns:
+            total_fns += 1
+            insns = [x for _, b in fn["blocks"] for x in b]
+            if not fn["blocks"]:
+                ops["unparsed"] += 1
+                continue
+            bad = False
+            for ins in insns:
+                op = ins.get("op", "?")
+                ops[op] += 1
+                if op == "extram":
+                    bad = True
+                if op == "call":
+                    all_calls.append((fn["name"], ins.get("callee"), ins.get("args", [])))
+                if op in ("call_asm", "callbr"):
+                    asm_count += 1
+                if op in ("callbr",):
+                    pass
+                if op in ("atomicrmw", "cmpxchg", "fence"):
+                    atomic_count += 1
+            if not bad:
+                parsed_fns += 1
+            key = canon_fn(fn)
+            h = hashlib.sha1(key.encode()).hexdigest()[:16]
+            hashes[f"{fn['name']}@{os.path.basename(e['file'])}"] = h
+    parse_time = time.time() - t1
+
+    total_ops = sum(ops.values())
+    unknown = ops.get("extram", 0)
+    report = {
+        "config_sources": len(cc),
+        "tus_parsed": tus_parsed,
+        "functions_total": total_fns,
+        "functions_extracted": parsed_fns,
+        "coverage_pct": round(100.0 * parsed_fns / total_fns, 3) if total_fns else 0.0,
+        "ops_total": total_ops,
+        "ops_unknown": unknown,
+        "inline_asm_calls": asm_count,
+        "atomic_ops": atomic_count,
+        "op_counts": dict(ops.most_common()),
+        "emit_seconds": round(emit_time, 1),
+        "parse_seconds": round(parse_time, 1),
+        "function_hashes": hashes,
+        "calls": [{"caller": f, "callee": c, "argc": len(a)} for f, c, a in all_calls],
+    }
+    print(
+        f"TUs={tus_parsed} funcs={total_fns} extracted={parsed_fns} "
+        f"({report['coverage_pct']}%) ops={total_ops} unknown_ops={unknown} "
+        f"asm={asm_count} atomics={atomic_count} "
+        f"emit={emit_time:.1f}s parse={parse_time:.1f}s"
+    )
+    if args.json:
+        json.dump(report, open(args.json, "w"), indent=1)
+    if args.emit_lean:
+        emit_lean(args.emit_lean, args.module_name, cc, work, hashes)
+    return 0 if unknown == 0 and parsed_fns == total_fns else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

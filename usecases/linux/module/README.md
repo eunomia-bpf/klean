@@ -57,6 +57,15 @@ binary operations, with no claim about cast flags or arbitrary pointer aliases.
 
 The optional `transition.toml` in the livepatch manifest also checks the
 unlinked fixture's two reader sources, callback bounds and resource effects
-independently in both inputs. Removing a drain must fail even if the paired
-functions are identical. This leaves mixed-version dispatch and scheduler
-progress outside the proof.
+in both inputs. The mixed-version certificate lets each CPU select a version
+at each call boundary. Every finite trace in that context has an old-only
+execution with identical labels and final state. For neutral Flow contracts,
+any sequence of completed old and replacement callback walks restores the
+entry resources. Either teardown must close the shared registration and
+drain readers from both versions before reclamation.
+
+The report counts function pairs. These certificates remain local until a
+concrete implementation justifies the call boundary, shared registration,
+synchronous drain, external effects and binary binding. The check does not
+establish within-call interference safety or scheduler progress. Extended
+smoke also changes one lock operand while preserving resource counts.

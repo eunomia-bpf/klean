@@ -1,4 +1,6 @@
 import Solver.Llvm.Semantics
+import Solver.Core
+import Solver.Flow
 
 /-!
 # Relational semantics for LLVM SSA functions (old vs new)
@@ -280,5 +282,129 @@ theorem equiv_of_refines_ubImpl {a b : Fn} (h1 : Refines a b) (h2 : UBImpl a b) 
       rw [hb]; simp [ObsEq]
   | none =>
       rw [h2 fuel args r ha]; simp [ObsEq]
+
+open Solver.Core
+
+/-- A context owns dispatch, version selection, and interleaved environment
+steps. The version may differ across CPUs and change on any transition.
+The call boundary exposes the evaluator result, including failure or fuel
+exhaustion. Internal side effects and interleavings require a separate link. -/
+structure CallContext (P : Platform) where
+  background : MachineSemantics P
+  patched : MachineState P → CpuId → Bool
+  invoke : MachineState P → CpuId → Fn × Fn → TestVec → Prop
+  resume : MachineState P → CpuId → Fn × Fn → Option Word → Label → MachineState P → Prop
+
+variable {P : Platform}
+
+def dispatch (ctx : CallContext P) (pairs : List (Fn × Fn)) (mixed : Bool) :
+    MachineSemantics P where
+  step s l t := ctx.background.step s l t ∨
+    ∃ c pair v, pair ∈ pairs ∧ ctx.invoke s c pair v ∧
+      ctx.resume s c pair (runEntry (if mixed && ctx.patched s c then pair.2 else pair.1)
+        v.fuel v.args v.rt) l t
+
+def Matched (pairs : List (Fn × Fn)) : Prop :=
+  ∀ p ∈ pairs, Equiv p.1 p.2
+
+theorem matched_cons {a b : Fn} {tail : List (Fn × Fn)}
+    (h : Equiv a b) (rest : Matched tail) : Matched ((a,b) :: tail) := by
+  intro p hp
+  rcases List.mem_cons.mp hp with rfl | ht
+  · exact h
+  · exact rest p ht
+
+theorem matched_nil : Matched [] := by simp [Matched]
+
+/-- Identity simulation preserves every label, including faults, IRQ and DMA. -/
+def mixedSimulation (ctx : CallContext P) {pairs : List (Fn × Fn)} (h : Matched pairs) :
+    ForwardSim (dispatch ctx pairs true) (dispatch ctx pairs false) some where
+  rel := Eq
+  sim s l t u he hs := by
+    subst u
+    refine ⟨t, Steps.single ?_, rfl⟩
+    rcases hs with hb | ⟨c, pair, v, hp, hi, hr⟩
+    · exact Or.inl hb
+    refine Or.inr ⟨c, pair, v, hp, hi, ?_⟩
+    have eq := h pair hp v.fuel v.args v.rt
+    have same : runEntry pair.1 v.fuel v.args v.rt = runEntry pair.2 v.fuel v.args v.rt := by
+      cases ha : runEntry pair.1 v.fuel v.args v.rt <;>
+        cases hb : runEntry pair.2 v.fuel v.args v.rt <;>
+        simp [ObsEq, ha, hb] at eq ⊢
+      exact eq
+    cases hv : ctx.patched s c <;> simpa [hv, same] using hr
+
+/-- Every finite mixed-version trace has an old-only execution with the
+same final state. The context may schedule different pairs on each call. -/
+def ContextualRefinement (pairs : List (Fn × Fn)) : Prop :=
+  ∀ {Q : Platform} (ctx : CallContext Q) {s t tr},
+    Steps (dispatch ctx pairs true) s tr t → Steps (dispatch ctx pairs false) s tr t
+
+theorem contextual_refinement {pairs : List (Fn × Fn)} (h : Matched pairs) :
+    ContextualRefinement pairs := by
+  intro Q ctx s t tr hs
+  obtain ⟨u, hu, eq⟩ := (mixedSimulation ctx h).sound_steps hs (s₂ := s) rfl
+  change t = u at eq
+  subst u
+  have ident : mapTrace some tr = tr := by
+    clear hs hu
+    induction tr with
+    | nil => rfl
+    | cons _ _ ih => simp [mapTrace, ih]
+  rwa [ident] at hu
+
+/-- A safety pack still needs an implementation proof for the old context.
+Flow checks alone cannot supply that premise. -/
+theorem mixed_contract (ctx : CallContext P) {pairs : List (Fn × Fn)}
+    (refines : ContextualRefinement pairs) (start : MachineState P) (spec : Contract P)
+    (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (old : AllAssumptionsHold residual → ContractSatisfied (dispatch ctx pairs false) start spec) :
+    ContractSatisfied (dispatch ctx pairs true) start spec := by
+  have sat := old holds
+  have reach : ∀ s, Reachable (dispatch ctx pairs true) start s →
+      Reachable (dispatch ctx pairs false) start s := by
+    rintro s ⟨tr, ht⟩
+    exact ⟨tr, refines ctx ht⟩
+  refine ⟨sat.initPre, ?_, fun s h => sat.reachPost s (reach s h),
+    fun tr s ht => sat.traceOk tr s (refines ctx ht)⟩
+  intro s l t hr hs
+  have one := refines ctx (Steps.single hs)
+  cases one with
+  | step head tail =>
+    cases tail
+    exact sat.stepGuar s l t (reach s hr) head
+
+open Klean.Flow
+
+/-- Resource handoff at callback boundaries. Each completed walk can use
+either version. This is local to the projected CFGs, with no assumption
+that the binary satisfies the projection or the external contracts. -/
+def Repeatable (old new : Cfg) (held : List String) : Prop :=
+  ∀ calls : List (Bool × List Nat),
+    (∀ call ∈ calls, let cfg := if call.1 then new else old
+      cfg.entry < cfg.n ∧ WalkFrom cfg cfg.entry call.2 ∧ isExit cfg call.2.getLast! = true) →
+    calls.foldlM (fun h call => foldEffects (if call.1 then new else old) call.2 h) held =
+      some held
+
+theorem mixed_returns {old new : Cfg} {left right : Inv} {held : List String}
+    (ho : checkInvE old left held held = true)
+    (hn : checkInvE new right held held = true) : Repeatable old new held := by
+  have returns (cfg : Cfg) (inv : Inv) (ok : checkInvE cfg inv held held = true)
+      (bs : List Nat) (h : cfg.entry < cfg.n ∧ WalkFrom cfg cfg.entry bs ∧
+        isExit cfg bs.getLast! = true) : foldEffects cfg bs held = some held := by
+    obtain ⟨_, eq, rfl⟩ := (checkInvE_sound cfg inv held held ok _ _ _ h.2.1 h.1
+      (checkInvE_entry _ _ _ _ ok)).2.2 h.2.2
+    exact eq
+  intro calls
+  induction calls with
+  | nil => intros; rfl
+  | cons call calls ih =>
+    intro hall
+    have first := hall call (List.mem_cons_self ..)
+    have rest := ih (fun x hx => hall x (List.mem_cons_of_mem _ hx))
+    obtain ⟨version, bs⟩ := call
+    cases version
+    · simpa [List.foldlM_cons, returns old left ho bs first] using rest
+    · simpa [List.foldlM_cons, returns new right hn bs first] using rest
 
 end Klean.Llvm

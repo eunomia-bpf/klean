@@ -1,7 +1,16 @@
-name: Linux extraction smoke
-description: Exercise LLVM extraction and Flow on two small C configurations
+name: Linux verification smoke
+description: Check module, livepatch, kfunc and cross-configuration fixtures
+inputs:
+  lean:
+    description: Replay Flow proofs after lake build
+    default: "false"
 runs:
   using: composite
   steps:
     - shell: bash
-      run: python3 -B "$GITHUB_ACTION_PATH/smoke.py"
+      env:
+        CHECK_LEAN: ${{ inputs.lean }}
+      run: |
+        args=()
+        if [[ "$CHECK_LEAN" == true ]]; then args+=(--lean); fi
+        python3 -B "$GITHUB_ACTION_PATH/smoke.py" "${args[@]}"

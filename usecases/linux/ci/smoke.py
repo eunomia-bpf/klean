@@ -1,4 +1,4 @@
-"""Exercise two configurations using just Clang, Python and optionally Lean."""
+"""Exercise the Linux fixtures using Clang, Python and optionally Lean."""
 
 import argparse
 import json
@@ -7,6 +7,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from unittest.mock import patch
 
@@ -14,6 +15,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "scripts"))
 import compare
 import verify
+from cross_config import replay
+import kernel_extract
 
 
 def check_sequence(directory):
@@ -43,7 +46,8 @@ def check_sequence(directory):
         run.assert_not_called()
 
 
-def check_profiles(directory):
+def check_profiles(directory, lean):
+    reports = []
     header = directory / "include/generated/autoconf.h"
     header.parent.mkdir(parents=True)
     config = directory / ".config"
@@ -62,13 +66,75 @@ def check_profiles(directory):
                           + '#define CONFIG_TEST_MODULE 1\n#define CONFIG_LABEL "test build"\n'
                           + '#define CONFIG_SIZE 10\n')
         assert verify.check_config(directory, profile)["profile"] == profile
+        command = ["clang", "-O1", "-include", str(header), "-c", "-o", "locks.o",
+                   str(replay.HERE / "locks.c")]
+        report = replay.extract(directory, options, command)
+        reports.append(report)
+        expected = {"raw_sleep": ["raw"]}
+        if profile == "preempt-rt":
+            expected.update(raw_then_spin=["raw"], irq_then_spin=["irq"])
+            with checks.assertRaisesRegex(ValueError, "unexpected plain operation"):
+                replay.extract(directory, {}, command)
+        assert report["sleep_in_atomic"] == expected
         if profile == "minimal-boot":
+            with checks.assertRaisesRegex(ValueError, "CONFIG_SMP"):
+                verify.check_config(directory, "up")
+            with checks.assertRaisesRegex(ValueError, "CONFIG_BPF_SYSCALL"):
+                verify.check_config(directory, "no-bpf")
             with checks.assertRaisesRegex(ValueError, "CONFIG_NET"):
                 verify.check_config(directory, "bpf-seccomp-net")
+    if lean:
+        replay.prove(reports)
     assert verify.check_config(directory, None)["profile"] is None
     config.write_text(config.read_text().replace("CONFIG_TEST=m", "CONFIG_TEST=y"))
     with checks.assertRaisesRegex(ValueError, "CONFIG_TEST"):
         verify.check_config(directory, None)
+
+
+def check_pillars(directory):
+    spec = tomllib.loads((HERE / "pillars.toml").read_text())
+
+    def calls(fn):
+        return [i for _, block in fn["blocks"] for i in block if i["op"] == "call"]
+
+    for broken in (False, True):
+        flags = ["-DBROKEN"] if broken else []
+        cmd = ["clang", "-O1", *flags, "-c", str(HERE / "pillars.c")]
+        obj = directory / "fixture.ko"
+        subprocess.run([*cmd, "-o", obj], check=True)
+        sections = subprocess.check_output(["readelf", "-SW", obj], text=True)
+        assert ".init.text" in sections and ".exit.text" in sections
+        text = subprocess.check_output([*cmd, "-S", "-emit-llvm", "-o", "-"], text=True)
+        fns = {fn["name"]: fn for fn in kernel_extract.iter_functions(text)}
+        module = spec["module"]
+        init, exit_fn = (fns[n] for n in module["init_exit_pair"])
+        register, = calls(init)
+        assert register["callee"] == module["acquire"] and register["args"] == ["@device"]
+        paired = [(c["callee"], c["args"]) for c in calls(exit_fn)] == [
+            (module["release"], register["args"])]
+        assert paired == (not broken)
+
+        old, new = (fns[n] for n in spec["livepatch"]["pair"])
+        assert (old["ptypes"], old["ret"]) == (new["ptypes"], new["ret"])
+        same = kernel_extract.canon_fn(old) == kernel_extract.canon_fn(new)
+        assert same == (not broken)
+
+        kfunc = spec["kfunc"]
+        take, drop = calls(fns[kfunc["caller"]])
+        assert (take["callee"], drop["callee"]) == (kfunc["acquire"], kfunc["release"])
+        assert (drop["args"] == [take["result"]]) == (not broken)
+
+
+def check_bounds(directory):
+    asm = '.ascii "->SPINLOCK_SIZE $24 sizeof(spinlock_t)"\n.ascii "->NR_CPUS_BITS $3 bits"'
+    with patch.object(subprocess, "check_output", return_value=asm):
+        result = compare.bounds(HERE, directory, ["clang"])
+        assert result == {"SPINLOCK_SIZE": 24, "NR_CPUS_BITS": 3}
+        header = (directory / "include/generated/bounds.h").read_text()
+        assert "#define SPINLOCK_SIZE 24" in header
+    with patch.object(subprocess, "check_output", return_value=""):
+        with unittest.TestCase().assertRaisesRegex(ValueError, "missing spinlock size"):
+            compare.bounds(HERE, directory, ["clang"])
 
 
 def check_sample(directory):
@@ -139,7 +205,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="linux smoke ") as temp:
         check_sequence(Path(temp))
-        check_profiles(Path(temp))
+        check_profiles(Path(temp), args.lean)
+        check_pillars(Path(temp))
+        check_bounds(Path(temp))
         check_sample(Path(temp))
         check(Path(temp), args.lean)
     print("Linux smoke passed")

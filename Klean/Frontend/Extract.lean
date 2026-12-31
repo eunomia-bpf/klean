@@ -20,6 +20,7 @@ def proofcertDir (root : System.FilePath) : IO (Option System.FilePath) := do
   | none =>
       let cands := [
         root / ".lake" / "packages" / "compcertlean-verifier",
+        root / ".lake" / "packages" / "klean" / ".lake" / "packages" / "compcertlean-verifier",
         root / "third_party" / "proofcert"
       ]
       for c in cands do

@@ -16,9 +16,11 @@ import kernel_flow as flow
 # Clang prints one record per line. Keep quoted operands (including assembly
 # and metadata strings) intact even when their contents look like references.
 IR_TOKEN = re.compile(
-    rf'(?P<quoted>{extract.QUOTED})|(?P<loop>, !llvm\.loop )?(?P<ref>[!#]\d+\b)'
+    rf'(?P<quoted>{extract.QUOTED})|(?P<local>%{extract.SYMBOL})'
+    r'|(?P<loop>, !llvm\.loop )?(?P<ref>[!#]\d+\b)'
     r'|;.*|,? !(?:dbg|DIAssignID|srcloc) !\d+\b'
     r'|^[ \t]*(?:#dbg_\w+|(?:tail )?call void @llvm\.dbg\.\w+)\(.*\n', re.M)
+TYPE_DEF = re.compile(rf'^(%{extract.SYMBOL})[ \t]*=[ \t]*type[ \t]+(.+)$', re.M)
 
 
 def loop_record(ref, records):
@@ -34,9 +36,11 @@ def loop_record(ref, records):
 
 
 def local_ir(definition, records):
-    """Number reachable metadata and attribute groups in first-use order.
+    """Collect reachable types, metadata and attribute groups in first-use order.
 
     The local table retains sharing and back edges (e.g. loop identities).
+    Preserve type names, since LLVM uses the same spelling for SSA values.
+    A value matching a type conservatively adds a dependency on its layout.
     Skip source locations in loop tuples without following their scopes
     into the rest of the compilation unit.
     """
@@ -47,6 +51,11 @@ def local_ir(definition, records):
     def rewrite(match):
         if match["quoted"]:
             return match[0]
+        if name := match["local"]:
+            if name in records and name not in slots:
+                slots[name] = name
+                pending.append(name)
+            return name
         ref = match["ref"]
         if not ref:
             return ""
@@ -69,6 +78,8 @@ def local_ir(definition, records):
         value = loops.get(ref, records.get(ref))
         if value is None:
             table.append([ref])  # Keep unresolved IDs distinct.
+        elif ref.startswith("%"):
+            table.append([ref, IR_TOKEN.sub(rewrite, value).rstrip()])
         else:
             table.append(IR_TOKEN.sub(rewrite, value))
     return body, table
@@ -232,6 +243,7 @@ def summarize(text, rules=None, selectors=None):
         selectors = set()
     target = re.findall(r'^target (?:triple|datalayout) = .+$', text, re.M)
     records = dict(re.findall(r'^(?:attributes )?([!#]\d+) = (.+)$', text, re.M))
+    records.update(TYPE_DEF.findall(text))
     for fn in extract.iter_functions(text):
         name = fn["name"]
         if not name:

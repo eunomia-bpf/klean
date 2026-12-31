@@ -7,9 +7,9 @@ After lake build, supply a current snapshot of Clang .ll files, for example:
       --graph-jsonl /tmp/graph.jsonl --jobs 2
 
 Unit reuse requires identical input bytes. For changed units, each ir_hash
-covers the target, function text and reachable numbered metadata and
-attribute groups in local order. It ignores comments, debug records and
-source locations. It does not cover module-wide type and global definitions.
+covers the target, function text, referenced type layouts, numbered metadata
+and attribute groups in local order. It ignores comments, debug records and
+source locations. It does not cover global variable definitions.
 Proof reuse also requires matching checker, source, callee contracts and
 exact Flow inputs.
 

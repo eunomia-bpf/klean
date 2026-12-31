@@ -24,7 +24,8 @@ python3 usecases/linux/module/replay.py "$BUILD" "$out"
 ```
 
 To check the standalone statements without a kernel tree, compile
-the imports in dependency order. `Inode`, `Timer`, `Spin` and `Hook` use `Entry`.
+the imports in dependency order. `Inode`, `Timer`, `Spin`, `Hook` and `Device` use
+`Entry`.
 These files are outside the default Lake library targets.
 
 ```sh
@@ -40,6 +41,7 @@ lean Inode.lean
 lean Timer.lean
 lean Spin.lean
 lean Hook.lean
+lean Device.lean
 ```
 
 The tested kernel was Linux 7.4.0+ at
@@ -63,6 +65,15 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
   followed by unload must balance. Releases match the acquired storage
   and unwind in reverse order. At each `kfree`, only the allocation can
   still be live. The timer and notifier are registered before procfs.
+- **Character device release.** Replay follows the saved device number
+  from `alloc_chrdev_region` to both calls of `unregister_chrdev_region`.
+  For a major at most 511 and a single minor starting at zero, `Device.lean`
+  proves the unsigned range loop runs once and recovers all three fields.
+  It checks the bucket search for any number of preceding entries with
+  different keys. The matching node is spliced under the mutex and passed
+  to `kfree` after unlock. The other entries retain their order. Each path
+  that acquired the number releases it once between timer shutdown and
+  label release.
 - **Atomic context.** Both ioctl paths, the timer and the notifier are
   checked with `Klean.Flow`. Replay matches the saved IRQ flags, the lock
   operand and the x86 preemption count operations for this RCU read
@@ -214,9 +225,9 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
 ## Trust boundary
 
 `Replay.lean` records the projected evidence and names each module build
-theorem with the SHA-256 of its artifact. AxiomGate checks 84 standalone
-statements and 34 fresh projection theorems. Replay also audits every
-declaration in the nine imported proof files. Only after replay and a final
+theorem with the SHA-256 of its artifact. AxiomGate checks 93 standalone
+statements and 36 fresh projection theorems. Replay also audits every
+declaration in the ten imported proof files. Only after replay and a final
 digest comparison does the script write `verified.sha256`. Keep the digest
 with a trusted build record. The digest identifies the checked bytes. It
 does not authenticate their origin.
@@ -253,6 +264,11 @@ linearizable updates, a live reference for each get, one put per
 owned reference and fewer than 2³¹ references. String operations, allocator
 semantics and the behavior of other reference holders remain contracts.
 The result does not require all inode references to disappear at unload.
+
+The device proof assumes the major bound and a well-formed, mutex-protected
+bucket containing the unique reservation at removal. Its links and the
+saved device number must remain valid. The module reserves a number only.
+It does not install file operations on a character device.
 
 The timer proof covers finite interleavings for one initialized timer with
 no rearming or replacement of the function. Timer wheel selection, correct

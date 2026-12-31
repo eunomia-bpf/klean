@@ -16,6 +16,7 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import kernel_extract as llvm
 import kernel_flow as flow
+import device
 import inode
 import notifier
 import procfs
@@ -439,6 +440,8 @@ def kernel(build, out):
         text = path.read_text()
         if source == "fs/proc/inode.c":
             inode.tables(text)
+        elif source == "fs/char_dev.c":
+            device.fields(llvm.DebugFields(text.splitlines()), SPEC["device"])
         elif source == "kernel/time/timer.c":
             timer_ir.fields(llvm.DebugFields(text.splitlines()), SPEC["timer"], kernel=True)
         elif source in ("kernel/notifier.c", "kernel/reboot.c"):
@@ -455,7 +458,7 @@ def kernel(build, out):
                              for t in fn["body"] + ["}"] if t.strip() and not t.strip().startswith("#"))
             require(hashlib.sha256(body.encode()).hexdigest() == expected[name],
                     f"review {source}:{name} before reusing its contract")
-            if source in ("fs/proc/generic.c", "kernel/time/timer.c",
+            if source in ("fs/char_dev.c", "fs/proc/generic.c", "kernel/time/timer.c",
                           "kernel/locking/spinlock.c", "kernel/reboot.c", "kernel/notifier.c") or name in (
                     "proc_alloc_inode", "proc_get_inode", "proc_free_inode"):
                 functions[name] = fn
@@ -493,6 +496,7 @@ def kernel(build, out):
     return "\n".join([flow.lean_cfg("proc", graph), removal,
                       procfs.project(functions, SPEC, dispatch),
                       inode.project(functions, SPEC),
+                      device.project(functions, SPEC),
                       timer_ir.project(functions, SPEC["timer"]),
                       notifier.project(functions, SPEC["notifier"]),
                       spin.project(functions, SPEC["irqsave"], "metadata " + rsp),
@@ -547,8 +551,9 @@ def compile_case(build, out, case, linked, symbols):
 
 
 def certificate(graph, cases):
-    lines = ["import Buffer", "import Inode", "import Timer", "import Spin", "import Hook",
+    lines = ["import Buffer", "import Inode", "import Timer", "import Spin", "import Hook", "import Device",
              "open Snapshot Klean.Flow", graph,
+             "theorem devices_match : devices = Device.reviewed := by decide",
              "theorem hooks_match : hooks = Hook.reviewed := by decide",
              "theorem irq_match : irq = Spin.reviewed := by decide",
              "theorem timer_match : timers = Timer.reviewed := by decide",
@@ -696,7 +701,27 @@ theorem {name} :
     names.extend(["buffer_result", "buffer_copy", "no_copy_in",
                   "timer_match", "timer_locks", "timer_shutdown", "irq_match", "nested_lock"])
     names.extend(["hooks_match", "hook_locked", "hook_shutdown"])
-    lines.append("""theorem hook_locked {bs} (walk : WalkFrom hooks.read.graph 0 bs)
+    names.extend(["devices_match", "device_release"])
+    lines.append("""theorem device_release {t ds u} {m : Device.Word} (addr : Nat)
+    (before after : List Device.Node) (buckets : Nat → List Device.Node)
+    (path : t ∈ goodData.errors ++ [goodData.success ++ goodData.exitTrace])
+    (reserved : "acq:dev" ∈ t)
+    (saved : Entry.run devices.alloc (fun _ => some false) 0 [] ds = some (3,u))
+    (limit : m.toNat ≤ 511)
+    (linked : buckets (m.toNat %% 255) = before ++ ⟨addr,⟨m,0,1⟩⟩ :: after)
+    (unique : ∀ a ∈ before, a.key ≠ ⟨m,0,1⟩) :
+    u = ["register","save"] ∧ t.count "rel:dev" = 1 ∧
+    t.drop (t.length - 3) = ["rel:timer","rel:dev","rel:label"] ∧
+    Device.release devices (Device.number m) buckets =
+      some (⟨addr,⟨m,0,1⟩⟩,before ++ after) := by
+  have paths : ∀ a ∈ goodData.errors ++ [goodData.success ++ goodData.exitTrace],
+      "acq:dev" ∈ a → a.count "rel:dev" = 1 ∧
+      a.drop (a.length - 3) = ["rel:timer","rel:dev","rel:label"] := by decide
+  rw [devices_match] at saved ⊢
+  obtain ⟨once, order⟩ := paths t path reserved
+  exact ⟨Device.allocated saved, once, order, Device.released limit addr before after buckets linked unique⟩
+
+theorem hook_locked {bs} (walk : WalkFrom hooks.read.graph 0 bs)
     (callback : bs.getLast! = 3) :
     foldEffects hooks.read.graph bs.dropLast [] = some ["read"] := by
   rw [hooks_match] at walk ⊢
@@ -824,11 +849,11 @@ theorem no_copy_in (q s) : ¬Buffer.Reach routing goodData q 17 s := by
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  let audit ← Klean.auditProofModules [`Snapshot, `Rundown, `Buffer, `Entry, `Reclaim, `Inode, `Timer, `Spin, `Hook]
+  let audit ← Klean.auditProofModules [`Snapshot, `Rundown, `Buffer, `Entry, `Reclaim, `Inode, `Timer, `Spin, `Hook, `Device]
   IO.println audit.summary
   for n in [%s] do
     unless Klean.constantOk env n do throwError "AxiomGate failed for {n}"
-  IO.println "AxiomGate ok (procfs, timer, IRQ, notifier and three compiled projections)"
+  IO.println "AxiomGate ok (procfs, timer, IRQ, notifier, device and three compiled projections)"
 """ % ", ".join("``" + n for n in names))
     return "\n".join(lines)
 
@@ -853,7 +878,7 @@ def main():
     lean_path = subprocess.check_output(["lake", "env", "printenv", "LEAN_PATH"],
                                         cwd=ROOT, text=True).strip()
     env = dict(os.environ, LEAN_PATH=str(out) + os.pathsep + lean_path)
-    for name in ("Snapshot", "Rundown", "Buffer", "Entry", "Reclaim", "Inode", "Timer", "Spin", "Hook"):
+    for name in ("Snapshot", "Rundown", "Buffer", "Entry", "Reclaim", "Inode", "Timer", "Spin", "Hook", "Device"):
         subprocess.run(["lean", "-o", out / f"{name}.olean", f"{name}.lean"],
                        cwd=HERE, env=env, check=True)
     subprocess.run(["lean", proof], cwd=ROOT, env=env, check=True)

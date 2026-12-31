@@ -225,3 +225,15 @@ blocking_notifier_chain_register = "132d02f1df29dacb6ba7e95b7f97a9885f33e3820978
 __blocking_notifier_chain_register = "cdea2fd74ce247726a6a879c97bc0f17f21fb20a49c1c8ca32766acd6c2db7cd"
 blocking_notifier_chain_unregister = "029438410fc3018da5249354bbea66262bd380b05b57e635971a4e74a169023e"
 blocking_notifier_call_chain = "6a61533cc68f0fde5f2b08ce9a52d79f7463f13454b00606d3e0275cc702bb88"
+
+[device]
+lock = "@chrdevs_lock"
+table = "@chrdevs"
+major = 8
+baseminor = 12
+minorct = 16
+
+[kernel."fs/char_dev.c"]
+__unregister_chrdev_region = "b666dbe18235ce2e27833e08b07c7b6d84dd82b919a29998b975e3e1b79663a8"
+alloc_chrdev_region = "a599b47a073da726b0db499df16022b7ae26459403f0b45946d2c2a1dbdbdaf4"
+unregister_chrdev_region = "7607f553acf0759fb68d1876f4ad48427ba2ab1eca17e324fdbd726818168b22"

@@ -157,13 +157,36 @@ With a database, each configured target must match an unambiguous entry.
 Use a direct compiler invocation with one source operand per entry. Both
 `verify` and `onboard` check that operand against `file` before extraction.
 For example, `cc -include config.c -c main.c` can describe `main.c` only.
-Absolute and relative paths can agree, but a source symlink keeps its own
-name and directory because they can affect quoted includes.
+The `file` field can use an absolute path even when the command uses a
+relative one. A source symlink keeps its own name and directory because
+they can affect quoted includes.
 
-Omit `targets` to discover all C files. For standalone C files, list the targets
-and omit `compile_commands` when no default database exists. Run
-`lake env python3 examples/multi/test/commands.py` to exercise quoted paths,
-macro-only changes and invalid database entries.
+Omit `targets` to discover all C files. For standalone C files, list the
+targets and omit `compile_commands` when no default database exists.
+
+### Reproducible file macros
+
+Csyntax passes the exact source operand to the preprocessor. With a command
+like `gcc -c ../src/entry.c` in `build/`, `__FILE__` in the source expands to
+`"../src/entry.c"` even after the checkout moves. Standalone verification
+uses the configured target. Two commands for the same target with different
+input spellings are ambiguous because they can produce different strings.
+
+For absolute inputs, use the build's `-fmacro-prefix-map=OLD=NEW` or
+`-ffile-prefix-map=OLD=NEW` to remap the checkout prefix. Without a map,
+absolute paths remain part of the program when it uses file macros. If an
+old proof store captured the exporter's absolute path, review the changed
+expansions before updating the store.
+
+The Rust exporter calls a temporary Bash script to pass the original input
+and ordered flags to GCC or `CSYNTAX2SEXP_CPP`. Use Bash 4.4 or later, an
+executable temporary directory (`TMPDIR`) and leave `CSYNTAX2SEXP_LGPL` unset.
+To check compilation commands and compare file macros against GCC, run
+
+```sh
+lake env python3 examples/multi/test/commands.py
+lake env python3 examples/multi/test/file_macros.py
+```
 
 ### C files with the same name
 

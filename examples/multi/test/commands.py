@@ -75,10 +75,16 @@ proof_store = "store #1,rev=2"
     other = {"directory": str(build), "file": "entry.c", "command": "cc -c entry.c"}
     quoted = {"directory": str(build), "file": str(project / "entry.c"),
               "command": shlex.join(argv)}
-    # Equivalent spellings and an explicit C language still describe one unit.
-    absolute = ["clang", *argv[1:argv.index("../entry.c")], "-x", "c", "--", str(project / "entry.c")]
-    db.write_text(json.dumps([other, quoted, dict(entry, arguments=absolute)]))
+    # Metadata may be absolute even when the actual compiler input is relative.
+    explicit = ["clang", *argv[1:argv.index("../entry.c")], "-x", "c", "--", "../entry.c"]
+    db.write_text(json.dumps([other, quoted, dict(entry, arguments=explicit)]))
     verify()
+
+    # Distinct source operands can expand file macros differently.
+    absolute = [*explicit[:-1], str(project / "entry.c")]
+    db.write_text(json.dumps([quoted, dict(entry, arguments=absolute)]))
+    verify("--update-store", failure="input spellings")
+    assert saved == store.read_bytes()
 
     # The same basename in the compilation directory is a different source.
     wrong = ["entry.c" if arg == "../entry.c" else arg for arg in argv]
@@ -92,6 +98,7 @@ proof_store = "store #1,rev=2"
 
     # A file named only as an option operand cannot supply the primary input.
     for args, message in [
+        (["cc", "-DVALUE=1\x00junk", "../entry.c"], "unexpected NUL"),
         (["cc", "-include", "../entry.c", "-c", "entry.c"], "does not match file"),
         (["cc", "-c", "entry.c", "-o", "../entry.c"], "does not match file"),
         (["cc", "-c", "../source.c"], "does not match file"),

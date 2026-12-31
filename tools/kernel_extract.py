@@ -256,7 +256,8 @@ TRIPLE = re.compile(r'^target triple\s*=\s*"([^"]+)"', re.M)
 
 def asm_text(site):
     """Decode LLVM byte escapes without changing the original contract key."""
-    return re.sub(r'\\([0-9a-fA-F]{2})', lambda m: chr(int(m[1], 16)), site["text"])
+    return re.sub(r'\\(\\|[0-9a-fA-F]{2})',
+                  lambda m: "\\" if m[1] == "\\" else chr(int(m[1], 16)), site["text"])
 
 
 def asm_kind(site):

@@ -79,6 +79,11 @@ class DischargeTest(unittest.TestCase):
             self.assertEqual(evidence[mapped[-1]["instruction"]]["reason"], "lse")
             self.assertNotIn("theorem", evidence[mapped[-1]["instruction"]])
 
+    def test_literal_backslash_precedes_hex_escape(self):
+        row, = extract(r'call void asm "a\\0Ab\0A\09\\reg", ""()')
+        self.assertEqual(K.asm_text(row), "a\\0Ab\n\t\\reg")
+        self.assertEqual(row["text"], r"a\\0Ab\0A\09\\reg")
+
     def test_unhandled_templates(self):
         for text in ("lock btl $1,$0", "lock addl $0,$1", "movl $1,$0; cli",
                      "movl $1,$0; nop", "movl $9,$0", "lock cmpxchg16b $0",

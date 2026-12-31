@@ -327,11 +327,14 @@ def mixedSimulation (ctx : CallContext P) {pairs : List (Fn × Fn)} (h : Matched
     · exact Or.inl hb
     refine Or.inr ⟨c, pair, v, hp, hi, ?_⟩
     have eq := h pair hp v.fuel v.args v.rt
-    have same : runEntry pair.1 v.fuel v.args v.rt = runEntry pair.2 v.fuel v.args v.rt := by
-      cases ha : runEntry pair.1 v.fuel v.args v.rt <;>
-        cases hb : runEntry pair.2 v.fuel v.args v.rt <;>
+    have sameVal :
+        runEntryValue pair.1 v.fuel v.args v.rt = runEntryValue pair.2 v.fuel v.args v.rt := by
+      cases ha : runEntryValue pair.1 v.fuel v.args v.rt <;>
+        cases hb : runEntryValue pair.2 v.fuel v.args v.rt <;>
         simp [ObsEq, ha, hb] at eq ⊢
       exact eq
+    have same : runEntry pair.1 v.fuel v.args v.rt = runEntry pair.2 v.fuel v.args v.rt := by
+      simp [runEntry, sameVal]
     cases hv : ctx.patched s c <;> simpa [hv, same] using hr
 
 /-- Every finite mixed-version trace has an old-only execution with the

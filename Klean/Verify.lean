@@ -164,6 +164,22 @@ def modOfTarget (t : String) : String :=
   | [] => "M"
   | c :: rest => String.ofList (c.toUpper :: rest)
 
+/-- Bind only the proof modules to their local builds. Putting the entire
+directory first on LEAN_PATH also shadows dependency submodules sharing a
+root name, such as a local Specs.lean and an imported Specs.* library. -/
+private def auditSetup (lakeDir : System.FilePath) (proofMods : List String) : IO Unit := do
+  let build := lakeDir / ".lake" / "build"
+  let mut setup : ModuleSetup := { name := `MetaAudit }
+  for st in proofMods do
+    let mod ← ModuleSetup.load (build / "ir" / s!"{st}.setup.json")
+    let file := build / "lib" / "lean" / s!"{st}.olean"
+    -- A non-modular audit needs the private declarations as well.
+    let arts : ImportArtifacts := if mod.isModule then
+        .ofArrays #[#[file, file.addExtension "server", file.addExtension "private"],
+                    #[file.withExtension "ir.sig", file.withExtension "ir"]]
+      else .ofArrays #[#[file]]
+    setup := { setup with importArts := setup.importArts.insert mod.name arts }
+  IO.FS.writeFile (lakeDir / "MetaAudit.setup.json") (toJson setup).compress
 
 /-- Verify config at `root / cfgPath`: extract targets fresh, build the bundle
 against the fresh ASTs, run the meta-audit, and fail hard on any mismatch. -/
@@ -385,9 +401,8 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
   if pbc != 0 then
     IO.println s!"proof build failed:\n{pbo}"
     return 1
-  -- A dependency can also supply a top-level Specs module. Audit the local build.
-  let (pc, po) ← sh lakeDir
-    "lake env bash -c 'LEAN_PATH=\"$PWD/.lake/build/lib/lean:$LEAN_PATH\" lean MetaAudit.lean'"
+  auditSetup lakeDir proofMods
+  let (pc, po) ← sh lakeDir "lake env lean --setup=MetaAudit.setup.json MetaAudit.lean"
   for ln in po.splitOn "\n" do
     if ln.startsWith "envspec:" then IO.println ln
   let auditPath := lakeDir / "audit.md"

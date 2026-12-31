@@ -131,8 +131,11 @@ def main():
     ap.add_argument("--build-dir", default=None,
                     help="Linux build dir with compile_commands.json")
     ap.add_argument("--work-dir", default="/tmp/klean_ll")
-    ap.add_argument("--emit-lean", "--out-lean", dest="out_lean", default=None)
+    ap.add_argument("--out-lean", default=None)
     ap.add_argument("--json", default=None)
+    ap.add_argument("--emit-lean", dest="emit_lean", default=None,
+                    help="directory for kernel-checked `Klean.Flow` certificate shards")
+    ap.add_argument("--shard-size", type=int, default=100)
     ap.add_argument("--only", default=None, help="substring filter on .ll path")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args()
@@ -183,7 +186,7 @@ def main():
                     if k not in h:
                         return None, ret
                     h = [x for x in h if x != k]
-            return tuple(sorted(h)), ret
+            return tuple(h), ret
 
         # kinds acquired but never released in this function are "held on return"
         # by design (lock helpers such as `lock_vector_lock`).
@@ -191,7 +194,7 @@ def main():
         released = {a[4:] for b2 in range(n) for a in acts[b2] if a.startswith("rel:")}
         hold_on_return = acquired - released
 
-        inv = {cfg["entry"]: {tuple(sorted(h0))}}
+        inv = {cfg["entry"]: {tuple(h0)}}
         wl = [cfg["entry"]]
         bad = None
         while wl and bad is None:
@@ -222,12 +225,30 @@ def main():
 
     def py_balance_leak(cfg):
         h0 = entry_held(cfg)
+        acq = {a[4:] for _, a in cfg["actions"] if a.startswith("acq:")}
+        rel = {a[4:] for _, a in cfg["actions"] if a.startswith("rel:")}
+        hold_on_return = acq - rel
         inv, bad = dataflow(cfg, h0)
         if bad:
-            return bad[0]
-        return "ok"
+            return bad[0], None
+        cert = []
+        if not h0 and not hold_on_return:
+            okc = True
+            for b in range(cfg["n"]):
+                st = inv.get(b)
+                if st is None:
+                    cert.append(None)
+                elif len(st) == 1:
+                    cert.append(list(next(iter(st))))
+                else:
+                    okc = False
+                    break
+            if okc:
+                return "ok", cert
+        return "ok", None
 
     verdicts = []
+    certs = []
     for f in files:
         txt = open(f, errors="replace").read()
         if "lock" not in txt and "rcu_read" not in txt:
@@ -237,23 +258,45 @@ def main():
             if not any(a.startswith("acq:") or a.startswith("rel:") for _, a in cfg["actions"]):
                 continue
             eh = entry_held(cfg)
-            v = py_balance_leak(cfg)
+            v, cert = py_balance_leak(cfg)
             verdicts.append({"file": os.path.basename(f), "fn": fn["name"],
                              "blocks": cfg["n"], "verdict": v,
-                             "entry_held": eh,
-                             "_cfg": cfg})
+                             "entry_held": eh, "certified": cert is not None})
+            if cert is not None:
+                certs.append((fn["name"], cfg, cert))
+    if args.emit_lean:
+        os.makedirs(args.emit_lean, exist_ok=True)
+        shard = args.shard_size
+        nsh = (len(certs) + shard - 1) // shard
+        for si in range(nsh):
+            chunk = certs[si * shard:(si + 1) * shard]
+            lines = ["import Klean.Flow", "open Klean.Flow", "",
+                     "set_option maxRecDepth 100000", "", f"namespace FlowShard{si}", ""]
+            for j, (nm, cfg, cert) in enumerate(chunk):
+                lines.append(lean_cfg(f"f{j}", cfg))
+                inv_items = []
+                for k in range(cfg["n"]):
+                    c = cert[k] if k < len(cert) else None
+                    if c is None:
+                        inv_items.append("none")
+                    else:
+                        inv_items.append("some [" + ", ".join(json.dumps(x) for x in c) + "]")
+                lines.append(f"def inv_f{j} : Inv := #[{', '.join(inv_items)}]")
+                lines.append(f"theorem cert_{j} : checkInv cfg_f{j} inv_f{j} = true := by decide")
+            lines.append("")
+            lines.append(f"end FlowShard{si}")
+            open(os.path.join(args.emit_lean, f"Shard{si}.lean"), "w").write("\n".join(lines) + "\n")
+        print(f"emitted {nsh} certificate shards ({len(certs)} kernel-checkable CFGs)")
     bad = [v for v in verdicts if v["verdict"] != "ok"]
     print(f"{len(verdicts)} lock/rcu CFGs from {len(files)} files, "
-          f"ok={len(verdicts)-len(bad)} suspects={len(bad)}")
+          f"ok={len(verdicts)-len(bad)} certified={len(certs)} suspects={len(bad)}")
     for v in bad[:15]:
         print(f"  {v['file']} {v['fn']} -> {v['verdict']}")
-    for v in verdicts:
-        v.pop("_cfg", None)
     if args.json:
         json.dump({"total": len(verdicts), "ok": len(verdicts) - len(bad),
+                   "certified": len(certs),
                    "suspects": bad, "verdicts": verdicts},
                   open(args.json, "w"), indent=1)
-    del verdicts
     return 0
 
 

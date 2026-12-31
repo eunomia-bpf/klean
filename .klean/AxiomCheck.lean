@@ -5,6 +5,13 @@ import Klean.Lifecycle
 import Klean.Lifecycle.Protocol
 import Klean.Conformance
 import Klean.Multi.Proofs
+import Klean.BpfLeanReal
+import EnvSpec.Asm
+import Klean.Isa.Bytes
+import Klean.Isa.AsmContract
+import Klean.Isa.JitRefinement
+import Klean.Isa.X86
+import Klean.Isa.Arm
 import Klean.Tactics.BitArith
 import Klean.Proofs.RingbufUniversal
 import Klean.BpfLean
@@ -59,6 +66,31 @@ open Lean
     ``Klean.Multi.Add.add_specOK,
     ``Klean.Multi.Add.add_spec,
     ``Klean.Multi.Hex.add_one_external,
+    ``Klean.BpfLeanReal.step_callHelper_ok,
+    ``Klean.BpfLeanReal.run_add,
+    ``Klean.BpfLeanReal.run_stopped,
+    ``Klean.BpfLeanReal.ja_branch,
+    ``EnvSpec.wordBytes_length,
+    ``EnvSpec.discharges_of_find,
+    ``Klean.Isa.bytesOf_length,
+    ``Klean.Isa.bytesOfWith_succ,
+    ``Klean.Isa.bytesOf_head,
+    ``Klean.Isa.asmDischarges_of_find,
+    ``Klean.Isa.env_discharges_of_find,
+    ``Klean.Isa.runProg_mono,
+    ``Klean.Isa.stepProg_mono,
+    ``Klean.Isa.X86.nop_step,
+    ``Klean.Isa.X86.run_nil,
+    ``Klean.Isa.X86.run_append,
+    ``Klean.Isa.X86.run_invariant,
+    ``Klean.Isa.X86.run_stopped,
+    ``Klean.Isa.Arm.run_zero,
+    ``Klean.Isa.Arm.pc_default,
+    ``Klean.Isa.Arm.stepi_decode,
+    ``Klean.Isa.Arm.run_stepi_comm,
+    ``Klean.Isa.Arm.run_add,
+    ``Klean.Isa.Arm.run_invariant,
+    ``Klean.Isa.Arm.run_error_stuck,
     ``Klean.Lifecycle.lookup_commute,
     ``Klean.Lifecycle.attach_lookup_commute,
     ``Klean.Tactics.add_u32,

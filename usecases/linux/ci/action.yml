@@ -1,0 +1,7 @@
+name: Linux extraction smoke
+description: Exercise LLVM extraction and Flow on two small C configurations
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: python3 -B "$GITHUB_ACTION_PATH/smoke.py"

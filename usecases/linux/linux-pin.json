@@ -1,0 +1,12 @@
+{
+  "upstream": "https://github.com/torvalds/linux.git",
+  "commit": "f69035c81d74357401522b7e4275fa6d7f482a85",
+  "version": "7.4.0+",
+  "arch": "x86_64",
+  "reference_config_sha256": "55270e65c591b8f013435708716d5629223a4e97619eab11c448e72c4df92edc",
+  "fragments": {
+    "minimal-boot": "f21e50b1a9613052371734877c0348f7dfb395b3f6f5cd7547994f6be03141d6",
+    "bpf-seccomp-net": "c552af06d9ae08769fa415dce17354c7313dc0a47d6ab675863c2c1b05534bc1",
+    "fs-mm-debug": "52661952df2a49134ed8e858f73381ffb33f75d9b7a7b6738bcebc7dba367329"
+  }
+}

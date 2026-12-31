@@ -1,0 +1,104 @@
+# Linux 7.4+ verification
+
+Boot the pinned x86-64 kernel in QEMU, extract LLVM SSA from the C files in
+its compilation database, and check lock and RCU control flow. The Linux
+source, build, initramfs and generated IR stay outside this repository.
+
+## Quick regression test
+
+From the repository root, with Python 3.11+, GNU coreutils and Clang, run
+
+```sh
+python3 -B usecases/linux/ci/smoke.py
+```
+
+This compiles a small atomic increment twice with different preprocessor
+flags. Flow must accept the balanced paths and flag the extra unlock.
+After `lake build`, add `--lean` to check the two generated certificates.
+Neither test needs Linux or QEMU. A GitHub Actions job can run the fast test
+after checkout with `- uses: ./usecases/linux/ci`.
+
+## Verify an existing build
+
+Use a clean checkout of [the pinned revision](linux-pin.json), an out-of-tree
+`LLVM=1` build and a static x86-64 BusyBox initramfs. Install Git and
+`qemu-system-x86_64` and put the build's Clang on `PATH`. Only use a trusted
+build directory because the extractor executes its compilation commands.
+
+```sh
+usecases/linux/scripts/fetch-and-verify.sh \
+  --linux-src "$LINUX" --build-dir "$BUILD" --initrd "$INITRD" \
+  --jobs 2 > /tmp/linux-summary.json
+```
+
+The script checks the Git revision, the build's `source` link and kernel
+release. It boots `arch/x86/boot/bzImage` with TCG and runs BusyBox `uname -rm`
+through `rdinit=/bin/sh`. The serial console must report
+`KLEAN_LINUX_BOOT_OK 7.4.0+ x86_64` and the guest must exit without a panic
+within 60 seconds. The default initramfs is `$BUILD/../initramfs.cpio.gz`.
+
+The build must contain `.config` and the `compile_commands.json` named in
+[klean.toml](klean.toml). To generate the database in a writable build, run
+
+```sh
+python3 "$LINUX/scripts/clang-tools/gen_compile_commands.py" \
+  -d "$BUILD" -o "$BUILD/compile_commands.json"
+```
+
+## Start from scratch
+
+On a machine without a Linux checkout, install the kernel build dependencies
+(including Make, Clang/LLVM, LLD, bc, flex, bison, libelf and OpenSSL headers).
+To create a new initramfs with `busybox-static`, GNU cpio and gzip, run
+
+```sh
+export INITRD="$HOME/initramfs.cpio.gz"
+root=$(mktemp -d)
+mkdir "$root/bin"
+cp "$(command -v busybox)" "$root/bin/busybox"
+ln -s busybox "$root/bin/sh"
+(cd "$root" && find . -print0 | cpio --null -o -H newc) | gzip > "$INITRD"
+rm -r "$root"
+
+usecases/linux/scripts/fetch-and-verify.sh \
+  --fetch "$HOME/linux-check" --profile minimal-boot --initrd "$INITRD"
+```
+
+`--fetch` requires a new directory outside Klean. It shallow-fetches the full
+commit into `linux/`, builds in `build/`, generates the database and runs the
+same verification. Reuse these paths with `--linux-src` and `--build-dir`.
+
+## Compare configurations
+
+All profiles start with `make ARCH=x86 LLVM=1 tinyconfig`. The script merges
+the original [boot fragment](configs/minimal-boot.fragment), then an optional
+overlay, and runs `olddefconfig` before building `bzImage`.
+
+| Profile | Requested features |
+| --- | --- |
+| `minimal-boot` (default) | SMP, serial console, gzip initramfs, BPF syscall and seccomp |
+| `bpf-seccomp-net` | Networking, TCP/IP, packet sockets, netfilter and seccomp filters |
+| `fs-mm-debug` | Block devices, ext4, debugfs, VM and list checks |
+
+Kconfig resolves dependencies. In particular, the original fragment requests
+`SECCOMP_FILTER` but only the network profile enables its `NET` prerequisite.
+The reference build used Clang/LLD 19.1.7. Compiler probes can change the
+resolved configuration. Compare `config_sha256` across summaries.
+`reference_config` records an exact match to the pinned minimal configuration.
+Other configurations at the pinned release are accepted.
+
+## Interpret the summary
+
+Diagnostics go to stderr and the JSON summary goes to stdout. The harness
+replays the database in a fresh temporary directory, strips dependency output
+flags, and passes the same IR to [kernel_extract.py](../../tools/kernel_extract.py)
+and [kernel_flow.py](../../tools/kernel_flow.py). Set `TMPDIR` to select scratch
+storage and `--jobs` to limit parallel emission (1–4). Temporary files are
+removed after the run.
+
+The reference database has 818 entries. The extractor skips 45 assembly files
+and parses 773 C translation units with 16,979 functions. Missing units,
+empty extraction and unsupported operations fail the run. Extraction coverage
+measures parser support. Flow suspects need review and do not fail the run.
+`certificate_candidates` counts proposed invariants. The full run does not
+check them in Lean or establish kernel correctness.

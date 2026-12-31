@@ -88,6 +88,8 @@ def split_top(s, sep=","):
 
 
 QUOTED = r'"(?:[^"\\]|\\.)*"'
+SYMBOL = rf'(?:{QUOTED}|[A-Za-z0-9_.$-]+)'
+DIRECT_CALL = re.compile(rf'@({SYMBOL})\s*\(')
 META = re.compile(rf'({QUOTED})|,\s*![A-Za-z0-9_.]+ ![0-9]+|\s#[0-9]+\b')
 
 
@@ -378,10 +380,13 @@ def parse_one_insn(text, triple=""):
         asm = parse_inline_asm(head[len("callbr"):].strip(), result, triple, callbr=True)
         if asm:
             return {**asm, "t": t, "other": other}
-        cm = re.search(r"@([A-Za-z0-9_.$-]+)\s*\(", head)
-        if cm:
-            return {"result": result, "op": "callbr", "callee": cm.group(1), "t": t, "other": other}
-        return {"result": result, "op": "extram", "raw": s[:200]}
+        cm = DIRECT_CALL.search(head)
+        return {"result": result, "op": "callbr", "callee": cm[1] if cm else "indirect",
+                "indirect": cm is None, "t": t, "other": other}
+    if kw == "invoke":
+        cm = DIRECT_CALL.search(s)
+        return {"result": result, "op": kw, "raw": s, "callee": cm[1] if cm else "indirect",
+                "indirect": cm is None}
     if kw in ("call",):
         m = re.match(r"^call\s+(.*)$", s)
         body = m.group(1)
@@ -389,7 +394,7 @@ def parse_one_insn(text, triple=""):
         if asm:
             return asm
         # named callee
-        mc = re.search(r"@([A-Za-z0-9_.$-]+)\s*\(", body)
+        mc = DIRECT_CALL.search(body)
         if mc:
             callee = mc.group(1)
         else:
@@ -416,7 +421,8 @@ def parse_one_insn(text, triple=""):
                 val, _ = read_val(a, 0)
                 args.append(val[0])
         # inline constant-expression args (e.g. inttoptr) kept as raw tokens
-        return {"result": result, "op": "call", "callee": callee, "args": args}
+        return {"result": result, "op": "call", "callee": callee, "args": args,
+                "indirect": mc is None}
     if kw in ("load", "store"):
         return {"result": result, "op": kw, "raw": s}
     if kw == "alloca":
@@ -523,7 +529,7 @@ def parse_one_insn(text, triple=""):
     if kw in ("atomicrmw", "cmpxchg", "fence", "extractelement", "insertelement", "shufflevector",
               "va_arg", "fadd", "fsub", "fmul", "fdiv", "frem", "fneg", "fcmp", "fptrunc", "fpext"):
         return {"result": result, "op": kw, "raw": s}
-    if kw in ("landingpad", "invoke", "resume", "catchswitch"):
+    if kw in ("landingpad", "resume", "catchswitch"):
         return {"result": result, "op": kw, "raw": s}
     return {"result": result, "op": "extram", "raw": s[:200]}
 
@@ -593,7 +599,7 @@ def parse_fn_body(lines, triple=""):
     return [(l, ins) for l, ins in blocks]
 
 
-DEF_RE = re.compile(r'^define\s+(.*?)@([A-Za-z0-9_.$]+)\((.*)\)\s*([^{]*)\{\s*$')
+DEF_RE = re.compile(rf'^define\s+(.*?)@({SYMBOL})\((.*)\)\s*([^{{]*)\{{\s*$')
 
 
 TYPE_RE = re.compile(r"^%([A-Za-z0-9_.$]+)\s*=\s*type\s+(.*)$")
@@ -638,6 +644,8 @@ def iter_functions(text):
             while j < n and not lines[j].startswith("}"):
                 body.append(lines[j])
                 j += 1
+            if j == n:
+                raise ValueError(f"unterminated LLVM function: {name}")
             blocks = parse_fn_body(body, triple)
             # parameters: name list and types
             ptypes = []

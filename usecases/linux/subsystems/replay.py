@@ -22,8 +22,10 @@ IRQ = {"_raw_spin_lock_irq", "_raw_spin_unlock_irq", "_raw_spin_lock_irqsave",
        "_raw_spin_unlock_irqrestore"}
 BLOCKING = {"schedule", "schedule_timeout", "wait_for_completion", "unmap_mapping_range",
             "_copy_to_user", "_copy_from_user", "pde_seq_release", "close_pdeo", "mmput",
-            "down_read_killable", "readlink_copy"}
+            "down_read_killable", "readlink_copy", "proc_exec_id_permission",
+            "proc_exec_id_lock", "proc_fill_cache"}
 MM = {"get_task_mm", "mmput"}
+FD_CALLERS = {"seq_show", "proc_readfd_common"}
 
 # Function names in this build, paired with the corresponding Lean graphs.
 GRAPHS = {
@@ -33,7 +35,8 @@ GRAPHS = {
     "proc_pid_status": "status", "proc_entry_rundown": "rundown",
     "proc_exec_id_open": "execOpen", "do_task_stat": "taskStatBase",
     "proc_ns_get_link": "nsGet", "proc_ns_readlink": "nsRead",
-    "proc_reg_release": "regRelease",
+    "proc_exec_id_lock": "execLockBase", "proc_exec_id_unlock": "execUnlockBase",
+    "seq_show": "fdInfo", "proc_readfd_common": "readFd", "proc_reg_release": "regRelease",
     "close_pdeo": "closePdeo", "do_wait_intr": "waitIntr false",
     "do_wait_intr_irq": "waitIntr true", "__down": "down",
     "__down_timeout": "down", "__down_common": "downCommon",
@@ -80,24 +83,91 @@ def success_edge(fn, block, call, zero, *, equal=False):
     return [label for label, _ in blocks].index(target.lstrip("%"))
 
 
+def field_at(insn, base, offset):
+    return (insn["op"] == "gep" and insn["elem"] == "i8" and insn["base"] == base
+            and insn["steps"] == [("i64", str(offset))])
+
+
+def loads_ptr(insn, slot):
+    return insn["op"] == "load" and insn["raw"].split(", align")[0] == f"load ptr, ptr {slot}"
+
+
 def check_exec_lock(fn, calls):
     """Check all exec_update_lock operands against the same task->signal slot."""
     defs = {i["result"]: i for _, block in fn["blocks"] for i in block if i["result"]}
-    if fn["name"] == "do_task_stat":
-        task = fn["pnames"][3]
+    arg = {"do_task_stat": 3, "proc_exec_id_lock": 1, "proc_exec_id_unlock": 0}.get(fn["name"])
+    if arg is not None:
+        task = fn["pnames"][arg]
     else:
         task, = [c["result"] for _, c in calls if c["callee"] == "get_pid_task"]
-    slot, = [i for i in defs.values() if i["op"] == "gep" and i["elem"] == "i8"
-             and i["steps"] == [("i64", "1504")] and i["base"] == task]
+    slot, = [i["result"] for i in defs.values() if field_at(i, task, 1504)]
     for _, c in calls:
         if c["callee"] not in {"down_read_killable", "up_read"}:
             continue
         field = defs[c["args"][0]]
-        if not (field["op"] == "gep" and field["elem"] == "i8"
-                and field["steps"] == [("i64", "688")]
-                and defs[field["base"]]["raw"].split(", align")[0] ==
-                f"load ptr, ptr {slot['result']}"):
+        if not (field_at(field, field["base"], 688) and loads_ptr(defs[field["base"]], slot)):
             raise ValueError(f"Unexpected exec_update_lock operand in {fn['name']}")
+    if fn["name"] in {"proc_exec_id_lock", "proc_exec_id_unlock"}:
+        check_exec_group(fn, slot)
+
+
+def check_exec_group(fn, slot):
+    """Check same_thread_group at entry and cleanup, and classify every return phi input."""
+    blocks = fn["blocks"]
+    current, cast, _, _, other = blocks[0][1][:5]
+    if not (current["op"] == "call_asm" and current["args"] == ["@current_task"]
+            and current["text"] == "movq %gs:${1:a}, $0"
+            and cast["op"] == "inttoptr" and cast["v"] == current["result"]
+            and field_at(other, cast["result"], 1504)):
+        raise ValueError("Unexpected current->signal address")
+    locking = fn["name"] == "proc_exec_id_lock"
+    for b, target in ([(0, 2), (4, 7)] if locking else [(0, 2)]):
+        left, right = [i for i in blocks[b][1] if i["op"] == "load"]
+        if not (loads_ptr(left, slot) and loads_ptr(right, other["result"])
+                and success_edge(fn, b, left, right["result"], equal=True) == target):
+            raise ValueError("Unexpected same_thread_group test")
+    if locking:
+        down = blocks[1][1][1]
+        perm = blocks[3][1][0]
+        phi, ret = blocks[7][1]
+        inputs = [("0", 6), (down["result"], 1), ("0", 2),
+                  (perm["result"], 4), (perm["result"], 5)]
+        if not (down["callee"] == "down_read_killable" and perm["callee"] == "proc_exec_id_permission"
+                and success_edge(fn, 3, perm, "0", equal=True) == 6
+                and phi["op"] == "phi" and phi["ty"] == "i32"
+                and phi["incoming"] == [(v, "%" + blocks[b][0]) for v, b in inputs]
+                and ret["op"] == "ret" and ret["v"] == phi["result"]):
+            raise ValueError("Unexpected exec lock return value")
+
+
+def fd_calls(fn, calls):
+    """Preserve instruction order while distinguishing nested locks and inlined task puts."""
+    task, = [c["result"] for _, c in calls if c["callee"] == "get_pid_task"]
+    enter, = [c for _, c in calls if c["callee"] == "proc_exec_id_lock"]
+    leave, = [c for _, c in calls if c["callee"] == "proc_exec_id_unlock"]
+    if enter["args"][1] != task or leave["args"] != [task]:
+        raise ValueError("Exec calls disagree on task")
+    defs = {i["result"]: i for _, block in fn["blocks"] for i in block if i["result"]}
+    inner = None
+    if fn["name"] == "seq_show":
+        outer, inner = [c["args"][0] for _, c in calls if c["callee"] == "_raw_spin_lock"]
+        releases = [c["args"] for _, c in calls if c["callee"] == "_raw_spin_unlock"]
+        files, = [i["result"] for i in defs.values() if field_at(i, task, 1488)]
+        base = defs[inner]["base"]
+        if not (field_at(defs[outer], task, 1632) and loads_ptr(defs[base], files)
+                and field_at(defs[inner], base, 128) and releases == [[inner], [outer]]):
+            raise ValueError("Unexpected task or files lock operands")
+    for b, (_, block) in enumerate(fn["blocks"]):
+        for i in block:
+            if i["op"] == "call":
+                if i["callee"] in {"_raw_spin_lock", "_raw_spin_unlock"} and i["args"] == [inner]:
+                    i = dict(i, callee=i["callee"] + "_files")
+                yield b, i
+            elif i["op"] == "call_asm" and i["text"] == "lock xaddl $0, $1":
+                ptr, delta, src = i["args"]
+                if not (ptr == src and delta == "-1" and field_at(defs[ptr], task, 40)):
+                    raise ValueError("Unexpected task usage decrement")
+                yield b, dict(i, callee="put_task_struct")
 
 
 def check_stats(fn):
@@ -221,7 +291,9 @@ def compare(fn, calls, out):
         **{symbol: ["sleep"] for symbol in BLOCKING},
         "close_pdeo": ["rel:spinlock", "sleep"], "indirect": ["sleep"],
         "mmput": ["sleep", "rel:mm"],
-        "up_read": ["rel:rwsem"],
+        "up_read": ["rel:rwsem"], "proc_exec_id_unlock": ["rel:exec"],
+        "put_task_struct": ["rel:task"],
+        "_raw_spin_lock_files": ["acq:files"], "_raw_spin_unlock_files": ["rel:files"],
     }
     if name == "futex_q_lockptr_lock":
         # The source RCU guard is inlined in this build.
@@ -229,6 +301,10 @@ def compare(fn, calls, out):
     if name == "do_task_stat":
         check_stats(fn)
         actions.extend([(34, "acq:rcu"), (39, "rel:rcu")])
+    if name in FD_CALLERS:
+        calls = list(fd_calls(fn, calls))
+    if name == "proc_exec_id_unlock":
+        check_exec_lock(fn, calls)
     for b, call in calls:
         symbol = call["callee"]
         actions.extend((b, a) for a in effects.get(symbol, []))
@@ -238,6 +314,12 @@ def compare(fn, calls, out):
             check_exec_lock(fn, calls)
             success = success_edge(fn, b, call, "0", equal=True)
             actions.append((new, "acq:rwsem"))
+        elif symbol == "get_pid_task" and name in FD_CALLERS:
+            success = success_edge(fn, b, call, "null")
+            actions.append((new, "acq:task"))
+        elif symbol == "proc_exec_id_lock":
+            success = success_edge(fn, b, call, "0", equal=True)
+            actions.append((new, "acq:exec"))
         elif symbol == "_raw_spin_trylock":
             success = success_edge(fn, b, call, "0")
             failure = check_barn_flags(fn, b, success)
@@ -304,6 +386,7 @@ def measure(work, out):
                     "irq": bool(symbols & IRQ),
                     "blocking": bool(symbols & BLOCKING),
                     "mm": bool(symbols & MM),
+                    "task": "get_pid_task" in symbols,
                     "i32_dec": any(i["op"] == "add" and i["ty"] == "i32" and i["rhs"] == "-1"
                                    for _, i in insns),
                 }
@@ -312,6 +395,8 @@ def measure(work, out):
                     if (path.name, fn["name"]) in pending:
                         projected["additional"] += 1
                     projected.update(k for k in ("irq", "blocking", "mm") if sites[k])
+                    if fn["name"] in FD_CALLERS:
+                        projected["task"] += sites["task"]
                     if fn["name"] in {"barn_get_empty_sheaf", "barn_replace_empty_sheaf",
                                      "barn_replace_full_sheaf"}:
                         projected["i32_dec"] += sites["i32_dec"]

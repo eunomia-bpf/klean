@@ -2,7 +2,7 @@
 
 Lean checked **198 of 301** function graphs emitted by the
 baseline analysis. Source review supplied the missing entry, exit or helper
-effects for **17 more** of those functions. The two sets cover **215 of 301**
+effects for **20 more** of those functions. The two sets cover **218 of 301**
 functions under their respective assumptions. The baseline tool is unchanged.
 
 ## Measurement
@@ -23,18 +23,18 @@ This measures parser coverage only. The scheduler includes code compiled via
 | kernel/seccomp.c | 1 | 8 | 1 | 1 | 1 | 0 | 0 |
 | kernel/futex/core.c | 1 | 34 | 13 | 10 | 9 | 1 | 3 |
 | mm/slub.c | 1 | 163 | 26 | 19 | 19 | 3 | 4 |
-| fs/proc | 25 | 342 | 71 | 57 | 36 | 8 | 27 |
+| fs/proc | 25 | 342 | 71 | 57 | 36 | 11 | 24 |
 | kernel/sched | 4 | 672 | 150 | 110 | 104 | 2 | 44 |
 | kernel/locking | 9 | 138 | 40 | 30 | 29 | 3 | 8 |
-| **Total** | **41** | **1,357** | **301** | **227** | **198** | **17** | **86** |
+| **Total** | **41** | **1,357** | **301** | **227** | **198** | **20** | **83** |
 
 The baseline selects direct calls for locks, RCU, reference counts and sleep.
 It infers entry and exit obligations by kind. Of 227 Python successes,
 29 lacked a single invariant per block. Lean replayed all 198 emitted
 certificates. The other 74 graphs had 64 unheld releases, five apparent leaks
 and five state conflicts. These are analysis diagnostics. The additional
-proofs address ten unheld releases, two apparent leaks, two state conflicts
-and three Python successes without certificates.
+proofs address eleven unheld releases, two apparent leaks, two state conflicts
+and five Python successes without certificates.
 
 The earlier tools at `50d2d11` selected 298 graphs from the same IR.
 The updated extractor also exposes actions in `smaps_pte_range`,
@@ -47,39 +47,43 @@ Each cell counts functions with a checked instance over functions containing
 a matching operation. A dash means no matching operation. Columns overlap.
 The [replay script](subsystems/replay.py) defines the exact sets.
 
-| Scope | IRQ pairing | Blocking sites | mm references | i32 decrement |
-| --- | ---: | ---: | ---: | ---: |
-| seccomp | 1/1 | 1/1 | — | — |
-| futex core | 0/3 | — | — | 0/4 |
-| SLUB | 3/19 | — | — | 3/23 |
-| procfs | 2/3 | 9/33 | 3/17 | 0/12 |
-| scheduler | 1/64 | 2/19 | — | 0/21 |
-| locking | 3/35 | 3/5 | — | 0/10 |
-| **Total** | **10/125** | **15/58** | **3/17** | **3/70** |
+| Scope | IRQ pairing | Blocking sites | mm references | Task references | i32 decrement |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| seccomp | 1/1 | 1/1 | — | — | — |
+| futex core | 0/3 | — | — | — | 0/4 |
+| SLUB | 3/19 | — | — | — | 3/23 |
+| procfs | 2/3 | 12/39 | 3/17 | 2/38 | 0/12 |
+| scheduler | 1/64 | 2/19 | — | — | 0/21 |
+| locking | 3/35 | 3/5 | — | — | 0/10 |
+| **Total** | **10/125** | **18/64** | **3/17** | **2/38** | **3/70** |
 
 * IRQ pairing covers direct raw spinlock IRQ and save/restore variants.
   The graph tracks a disable or saved-flags obligation separately from the lock.
 * Blocking covers direct calls in `BLOCKING`, including user copies and waits.
-  The set includes `down_read_killable`, `readlink_copy` and `mmput`.
-  In `kernel/fork.c`, `mmput` calls `might_sleep` before decrementing `mm_users`.
-  Selected indirect procfs release callbacks also carry a sleep effect.
-  `strictBlock` allows only an mm reference across a sleep and rejects
-  repeated acquisition of a kind. Flow checks spinlock and RCU exclusion.
-* Reference coverage tracks ownership transferred by `get_task_mm` and
-  consumed by `mmput`. The denominator includes either call. Inline atomic
-  operations and other reference families are outside this count.
+  Adding `proc_exec_id_permission`, `proc_exec_id_lock` and `proc_fill_cache`
+  expanded the denominator from 58 to 64 functions. In `kernel/fork.c`,
+  `mmput` calls `might_sleep` before decrementing `mm_users`.
+  Selected indirect callbacks also carry a sleep effect. Flow checks spinlock
+  and RCU exclusion. For graphs using `checked`, `strictBlock` also rejects
+  repeated acquisition of a kind and permits sleep only with mm or task
+  references, no resources, or a read semaphore alone.
+* The mm count tracks ownership transferred by `get_task_mm` and consumed
+  by `mmput`. The denominator includes either call. The task count covers
+  functions calling `get_pid_task`, with release by inlined `put_task_struct`.
+  Neither count measures the numeric refcount or the file reference lifetime.
 * Arithmetic counts functions containing `add i32 x, -1`. Each checked
   decrement assumes a positive input below 2^32. Both replacement helpers
   also have a checked increment.
 
 ## Source review and proof boundaries
 
-[Core.lean](subsystems/Core.lean) contains seventeen graph certificates for
-nineteen functions. Two semaphore helpers share one projection, as do
+[Core.lean](subsystems/Core.lean) covers 23 functions using 21 distinct projections.
+Two semaphore helpers share one projection, as do
 `barn_get_empty_sheaf` and `barn_replace_empty_sheaf`.
-`checked_walk` applies Flow soundness to any finite walk starting at entry,
-including retries. `strict_walk` proves the stronger sleep and acquisition
-checks along each such walk using the state produced by the preceding blocks.
+For graphs using `checked`, `checked_walk` applies Flow soundness to any
+finite walk starting at entry, including retries. `strict_walk` proves the
+stronger sleep and acquisition checks along each such walk using the state
+produced by the preceding blocks.
 Exit claims apply only to normal returns.
 
 | Source | Diagnosis and checked effect |
@@ -92,6 +96,9 @@ Exit claims apply only to normal returns.
 | fs/proc/array.c, `proc_pid_statm` | The non-null edge alone receives a reference. Replay checks that the same SSA value reaches `mmput`. The null path owns nothing. This function has no baseline Flow graph. |
 | fs/proc/array.c, `proc_pid_status` | The optional mm result survives the task lock section until the null test in block 23. Only the non-null path calls `mmput`, with the original SSA value. In `task_sig`, `lock_task_sighand` transfers the lock and saved flags only on success. The signal loop preserves both until the restore in block 35. |
 | fs/proc/base.c, `proc_exec_id_open` | The allocation failure, absent task and same-thread-group paths bypass the read lock. Only a successful acquisition leads to the permission check and release. |
+| fs/proc/base.c, `proc_exec_id_lock` and `proc_exec_id_unlock` | Same-group calls bypass the read lock. Other callers receive it only on success. Permission denial drops it, and interruption acquires nothing. |
+| fs/proc/fd.c, `seq_show` | Separate the task and files spinlocks. The files lock is released first. Both are gone before the matching exec unlock, task put and optional output callback. Failure to enter also drops the task reference. |
+| fs/proc/fd.c, `proc_readfd_common` | The inlined `proc_fd_next` drops the exec lock before `proc_fill_cache` or the next iteration. A single task reference spans the loop and is consumed on all post-lookup exits. This function has no baseline Flow graph. |
 | fs/proc/namespaces.c, `proc_ns_get_link` and `proc_ns_readlink` | Both release the read lock on access denial and after namespace lookup. The compiled readlink function has two release sites. Only the lookup path can reach `readlink_copy`, after release. |
 | fs/proc/array.c, `do_task_stat` | Interrupting the read lock returns without taking it. The successful path carries an optional mm reference across siglock and the RCU-protected statistics read. After `up_read`, the same SSA null test selects `mmput` on the original pointer. |
 | kernel/sched/wait.c, `do_wait_intr` and `do_wait_intr_irq` | The caller supplies the waitqueue lock. Both helpers drop it around `schedule` and return it held, including interrupted paths. The IRQ variant also enables IRQs while scheduling. |
@@ -107,6 +114,25 @@ In `kernel/locking/rwsem.c`, `down_read_killable` may sleep and returns zero
 only after acquiring the read lock. Replay checks the zero branch and traces
 the lock operands through the same task signal slot at offsets 1504 and 688
 in this build. Stability of the signal pointer between loads is assumed.
+
+For the exec helper pair, `same_thread_group` in `include/linux/sched/signal.h`
+compares the task and current signal pointers. Replay checks both load
+addresses, the equality branches, the permission test and all five incoming
+values of the return phi. With stable group membership, `checkInvE` checks
+each combination of group and outcome. `exec_projection` checks edge coverage.
+`exec_handoff` uses Flow soundness on arbitrary successful and matching unlock
+walks and evaluates their effects on the original actions. These results
+assume the reviewed group and return conditions.
+
+The fd callers track one matching unlock obligation on a zero result,
+including same-group calls. Replay checks both calls use the task returned
+by `get_pid_task`. It distinguishes `task->alloc_lock` from
+`task->files->file_lock` by the field addresses and checks the matching
+unlock operands in reverse order. The non-null transfer follows
+`kernel/pid.c`. Each inlined put uses a locked 32-bit add of −1 at offset 40
+of that task, as compiled from `include/linux/sched/task.h`. The projection
+assumes this consumes one reference. It does not verify the assembly or
+the deferred free.
 
 In `do_task_stat`, `scoped_seqlock_read` starts with an optimistic read.
 On a sequence mismatch, `__scoped_seqlock_next` in `include/linux/seqlock.h`
@@ -125,8 +151,8 @@ extracted IR. The futex RCU guard and saved-flags effects use source-reviewed
 annotations. The proofs do not establish pointer identity for locks, actual
 flag values, memory updates, scheduling progress, helper implementations or
 the absence of unrecognized blocking calls. Outstanding cases include nested
-bucket locks in `__futex_pivot_hash`, conditional lock handoff in
-`proc_exec_id_lock` and runqueue transfers in `__schedule`.
+bucket locks in `__futex_pivot_hash`, conditional page table locks in
+`smaps_pte_range` and runqueue transfers in `__schedule`.
 
 ## Reproduction
 
@@ -154,4 +180,5 @@ Omit `--extract` and its arguments to reuse existing scratch IR and reports.
 The standalone Core invocation includes AxiomGate for the subsystem theorems
 and rejection tests for a wrong futex postcondition, sleeping with IRQs off,
 a missing reference release, a locked `mmput`, a missing flags restore,
-a read lock on interruption, an optimistic restore and a second locked retry.
+a read lock on interruption, an optimistic restore, a second locked retry,
+a read lock on denial, a missing task put and a copy before exec unlock.

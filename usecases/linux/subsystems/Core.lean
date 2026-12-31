@@ -60,15 +60,15 @@ def states (n : Nat) (held : List Nat) (resources : List String) : Inv :=
   ((List.range n).map fun b => some (if held.contains b then resources else [])).toArray
 
 /-- Strengthen Flow's per-kind check for these single-owner examples.
-No repeated acquisition of the same kind. Only a live mm reference
-may span a blocking operation, including the might_sleep in mmput. -/
+No repeated acquisition of the same kind. References may span a sleep.
+The permission check may also block while holding just the read semaphore. -/
 def strictBlock (held : List String) : List String → Bool
   | [] => true
   | a :: rest =>
     let fresh := match actionKind a with
       | some (true, k) => !held.contains k
       | _ => true
-    fresh && (a != "sleep" || held.all (· == "mm")) &&
+    fresh && (a != "sleep" || held == ["rwsem"] || held.all (fun k => k == "mm" || k == "task")) &&
       match balanceStepK held a with
       | none => false
       | some next => strictBlock next rest
@@ -256,9 +256,147 @@ sleep before either outcome. Only the zero edge carries a read lock. -/
 def execOpen := graph 13
   [(0,1),(0,12),(1,2),(1,12),(2,3),(2,4),(3,8),(4,6),(4,13),(5,6),
    (5,8),(6,7),(6,8),(7,8),(8,9),(8,11),(9,10),(9,12),(10,12),(11,12),(13,5)]
-  [atBlock 4 (maySleep "down_read_killable"), atBlock 5 readUnlock, atBlock 13 readSuccess] 1
+  [atBlock 4 (maySleep "down_read_killable"), atBlock 5 (maySleep "proc_exec_id_permission"),
+   atBlock 5 readUnlock, atBlock 13 readSuccess] 1
 
 theorem exec_open_checked : checked execOpen (states 14 [5] ["rwsem"]) [] [] = true := by decide
+
+/- fs/proc/base.c. The inlined unlock on permission failure tests
+the same two signal slots as the entry test. Assume their values stay
+stable. The return phi selects zero from 2 and 6, the interrupted
+down_read result from 1 and the denied permission result from 4 and 5. -/
+def execLockBase := graph 8
+  [(0,1),(0,2),(1,7),(1,8),(2,3),(2,7),(3,4),(3,6),(4,5),(4,7),
+   (5,7),(6,7),(8,2)]
+  [atBlock 1 (maySleep "down_read_killable"), atBlock 3 (maySleep "proc_exec_id_permission"),
+   atBlock 5 readUnlock, atBlock 8 readSuccess] 1
+
+def execUnlockBase := graph 3 [(0,1),(0,2),(1,2)] [atBlock 1 readUnlock]
+
+def execHeld (same : Bool) : List String := if same then [] else ["rwsem"]
+
+/-- Specialize only the group tests and the incoming edges of the return phi. -/
+def execLock (same ok : Bool) : Cfg :=
+  { execLockBase with edges := execLockBase.edges.filter fun (a,b) =>
+      (a != 0 || (b == 2) == same) &&
+      (a != 4 || (b == 7) == same) &&
+      (b != 7 || (a == 2 || a == 6) == ok) }
+
+def execUnlock (same : Bool) : Cfg :=
+  { execUnlockBase with edges := execUnlockBase.edges.filter fun (a,b) =>
+      a != 0 || (b == 2) == same }
+
+def execLockInv (same ok : Bool) : Inv :=
+  let other := if same then none else some []
+  let held := some (execHeld same)
+  #[some [], other, held, held, held, (if same then none else held), held,
+    (if ok then held else some []), other]
+
+def execUnlockInv (same : Bool) : Inv :=
+  #[some (execHeld same), (if same then none else some ["rwsem"]), some []]
+
+theorem exec_lock_checked (same ok : Bool) :
+    checkInvE (execLock same ok) (execLockInv same ok) [] (if ok then execHeld same else []) =
+      true := by cases same <;> cases ok <;> decide
+
+theorem exec_unlock_checked (same : Bool) :
+    checkInvE (execUnlock same) (execUnlockInv same) (execHeld same) [] = true := by
+  cases same <;> decide
+
+/-- Each projected edge occurs in at least one specialization. -/
+theorem exec_projection :
+    execLockBase.edges.all (fun e => [false,true].any fun same =>
+      [false,true].any fun ok => (execLock same ok).edges.contains e) = true ∧
+    execUnlockBase.edges.all (fun e => [false,true].any fun same =>
+      (execUnlock same).edges.contains e) = true := by decide
+
+theorem fold_same_actions (a b : Cfg) (h : a.actions = b.actions)
+    (path : List Nat) (held : List String) : foldEffects a path held = foldEffects b path held := by
+  induction path generalizing held with
+  | nil => rfl
+  | cons i rest ih =>
+    rw [foldEffects, foldEffects, show actionsAt a i = actionsAt b i by simp [actionsAt, h]]
+    cases blockEffect held (actionsAt b i) with
+    | none => rfl
+    | some next => exact ih next
+
+/-- A successful walk hands precisely the required resources to the matching
+unlock. Both functions use their original actions in every specialization. -/
+theorem exec_handoff (same : Bool) (xs ys : List Nat)
+    (acquire : WalkFrom (execLock same true) 0 xs) (release : WalkFrom (execUnlock same) 0 ys)
+    (hx : xs.getLast! = 7) (hy : ys.getLast! = 2) :
+    foldEffects execLockBase xs [] = some (execHeld same) ∧
+    foldEffects execUnlockBase ys (execHeld same) = some [] := by
+  have take := exec_lock_checked same true
+  have drop := exec_unlock_checked same
+  obtain ⟨_, _, exitA⟩ := checkInvE_sound _ _ _ _ take 0 xs [] acquire
+    (Nat.zero_lt_succ _) (checkInvE_entry _ _ _ _ take)
+  obtain ⟨_, _, exitB⟩ := checkInvE_sound _ _ _ _ drop 0 ys (execHeld same) release
+    (Nat.zero_lt_succ _) (checkInvE_entry _ _ _ _ drop)
+  obtain ⟨_, ha, rfl⟩ := exitA (by rw [hx]; rfl)
+  obtain ⟨_, hb, rfl⟩ := exitB (by rw [hy]; rfl)
+  rw [fold_same_actions execLockBase (execLock same true) rfl,
+      fold_same_actions execUnlockBase (execUnlock same) rfl]
+  exact ⟨ha, hb⟩
+
+/- fs/proc/fd.c. The caller owes one matching unlock even when the
+same-group implementation has no physical lock. Track this obligation
+separately from task->alloc_lock and files->file_lock. -/
+def execEnter := helper "proc_exec_id_lock" "zero returns require one matching unlock" ["acq:exec"]
+def execLeave := helper "proc_exec_id_unlock" "discharge the successful call" ["rel:exec"]
+def getTask := helper "get_pid_task" "non-null returns transfer a task reference" ["acq:task"]
+def putTask := helper "put_task_struct" "consume the caller's task reference" ["rel:task"]
+def filesLock := helper "_raw_spin_lock" "take files->file_lock" ["acq:files"]
+def filesUnlock := helper "_raw_spin_unlock" "release files->file_lock" ["rel:files"]
+
+def fdInfo := graph 20
+  [(0,19),(0,20),(1,2),(1,21),(2,3),(2,5),(3,4),(3,19),(4,19),(5,19),(6,7),
+   (6,10),(7,8),(7,9),(8,9),(9,10),(10,11),(10,13),(11,12),(11,14),(12,14),
+   (13,14),(14,15),(14,19),(15,16),(15,18),(16,17),(16,18),(17,18),(18,19),
+   (20,1),(21,6)]
+  [atBlock 1 (maySleep "proc_exec_id_lock"), atBlock 2 putTask, atBlock 6 lock,
+   atBlock 7 filesLock, atBlock 9 filesUnlock, atBlock 10 unlock, atBlock 10 execLeave,
+   atBlock 10 putTask, atBlock 17 (maySleep "show_fdinfo"), atBlock 20 getTask,
+   atBlock 21 execEnter] 2
+
+def fdInfoInv : Inv :=
+  let protectedTask := ["exec","task"]
+  ((List.range 22).map fun b => some (
+    if [1,2,21].contains b then ["task"]
+    else if b = 6 then protectedTask
+    else if b = 7 ∨ b = 10 then "spinlock" :: protectedTask
+    else if b = 8 ∨ b = 9 then ["files","spinlock"] ++ protectedTask
+    else [])).toArray
+
+theorem fd_info_checked : checked fdInfo fdInfoInv [] [] = true := by decide
+
+def readFd := graph 23
+  [(0,1),(0,23),(1,22),(2,3),(2,5),(2,7),(3,4),(3,16),(4,5),(5,6),(5,16),
+   (6,7),(7,8),(8,9),(8,24),(9,11),(10,11),(11,12),(11,13),(12,17),(13,14),
+   (13,17),(14,15),(14,17),(15,8),(16,18),(17,18),(18,19),(18,21),(19,20),
+   (19,22),(20,22),(21,22),(23,2),(24,10)]
+  [atBlock 3 (maySleep "dir_emit"), atBlock 5 (maySleep "dir_emit"),
+   atBlock 8 (maySleep "proc_exec_id_lock"), atBlock 10 execLeave,
+   atBlock 14 (maySleep "proc_fill_cache"), atBlock 18 putTask, atBlock 23 getTask,
+   atBlock 24 execEnter] 2
+
+def readFdInv : Inv :=
+  ((List.range 25).map fun b => some (
+    if b = 10 then ["exec","task"]
+    else if (2 ≤ b ∧ b ≤ 18) ∨ b = 24 then ["task"]
+    else [])).toArray
+
+theorem read_fd_checked : checked readFd readFdInv [] [] = true := by decide
+
+theorem denied_handoff_rejected :
+    checkInvE (execLock false false) (execLockInv false false) [] ["rwsem"] = false := by decide
+
+theorem missing_task_put_rejected :
+    checked { fdInfo with actions := fdInfo.actions.filter (fun a => a.1 != 2) }
+      fdInfoInv [] [] = false := by decide
+
+theorem copy_before_exec_unlock_rejected :
+    strictBlock ["exec","task"] (maySleep "proc_fill_cache").effects = false := by decide
 
 def nsGet := graph 13
   [(0,1),(0,12),(1,2),(1,12),(2,7),(2,13),(3,4),(3,6),(4,5),(4,6),
@@ -440,6 +578,9 @@ open Lean in
     ``wait_checked, ``wait_irq_checked, ``down_checked, ``common_checked,
     ``futex_empty_rejected, ``sleeping_with_irqs_off_rejected, ``missing_put_rejected,
     ``replace_full_checked, ``status_checked, ``locked_put_rejected,
+    ``exec_lock_checked, ``exec_unlock_checked, ``exec_projection, ``fold_same_actions, ``exec_handoff,
+    ``fd_info_checked, ``read_fd_checked, ``denied_handoff_rejected,
+    ``missing_task_put_rejected, ``copy_before_exec_unlock_rejected,
     ``exec_open_checked, ``ns_get_checked, ``ns_read_checked, ``stats_projection,
     ``task_stat_checked, ``interrupted_read_rejected, ``optimistic_restore_rejected, ``locked_retry_rejected,
     ``failed_trylock_without_restore_rejected, ``barn_decrement, ``barn_exchange]

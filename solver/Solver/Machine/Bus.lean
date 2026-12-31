@@ -43,4 +43,29 @@ theorem posted_invisible (d : DeviceSpec) (s : d.State) (q : Queue) (a : Access)
     issue d s q a = some (s, q ++ [(r, a.value)]) := by
   simp [issue, h, fit, w, p, guard]
 
+/-- Neither a sampled read nor a synchronous or posted write can create
+completion credit. This includes read-to-clear and write-one-to-clear. -/
+theorem issue_credit {cfg : DeviceConfig} {s t : Bank} {q q' : Queue} {a : Access}
+    (h : issue cfg.spec s q a = some (t, q')) :
+    t.completions = s.completions := by
+  unfold issue at h
+  cases he : cfg.spec.addressMap.find? (fun r =>
+      r.address == a.addr && r.space == a.space && r.width == a.width) with
+  | none => simp [he] at h
+  | some r =>
+    simp only [he, Option.bind_eq_bind, Option.bind_some, guard, failure] at h
+    simp only [DeviceConfig.spec, DeviceConfig.read, guard, failure] at h
+    repeat' first | simp at h | split at h
+    all_goals obtain ⟨rfl, rfl⟩ := h; rfl
+
+theorem flush_credit {cfg : DeviceConfig} {s t : Bank} {q q' : Queue}
+    (h : flush cfg.spec s q = some (t, q')) :
+    t.completions = s.completions := by
+  cases q with
+  | nil => contradiction
+  | cons x _ =>
+    obtain ⟨r, v⟩ := x
+    obtain ⟨rfl, _⟩ := Prod.mk.inj (Option.some.inj h)
+    rfl
+
 end Solver.Machine.Bus

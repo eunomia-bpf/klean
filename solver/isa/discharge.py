@@ -367,17 +367,57 @@ def arm(site, text):
     return Case("aarch64", asm, post=f"read_gpr 64 {dst} t = {result % (1 << bits)}")
 
 
+def port_case(site, body):
+    """Canonical scalar AT&T forms with an accumulator and an N/DX port."""
+    m = re.fullmatch(r"(in|out)([bwl])\s+([^,\s]+),\s*([^,\s]+)", body)
+    if not m:
+        return None
+    direction, suffix, left, right = m.groups()
+    reading = direction == "in"
+    width, reg, slot = {"b": ("byte", "%al", "${0:b}"),
+                        "w": ("word", "%ax", "${0:w}"),
+                        "l": ("dword", "%eax", "$0")}[suffix]
+    require((left, right) == (("${1:w}", slot) if reading else (slot, "${1:w}")))
+    ty = f"i{SIZES[suffix]}"
+    require(site["signature"] == (ty if reading else "void"))
+    require(bool(site["result"]) if reading else site["result"] is None)
+    expected = ["i16"] if reading else [ty, "i16"]
+    for arg, kind in zip(site["operands"], expected, strict=True):
+        require(re.fullmatch(kind + r" (?:%[-\w.$]+|-?\d+)", arg))
+    cs = site["constraints"].split(",")
+    require(cs[0] == ("={ax}" if reading else "{ax}") and cs[1] in ("N{dx}", "{dx}"))
+    require(cs[2:] == ["~{" + c + "}" for c in site["clobbers"]])
+    # The N alternative permits an immediate byte. Linked bytes and the
+    # actual DX/accumulator allocation still need a binding.
+    value = site["operands"][-1].split()[1]
+    port, immediate = "%dx", "none"
+    if cs[1] == "N{dx}" and value.isdecimal() and int(value) < 256:
+        port, immediate = f"${int(value)}", f"some {int(value)}"
+    operands = f"{port}, {reg}" if reading else f"{reg}, {port}"
+    action = "input" if reading else "output"
+    op = f"⟨.{action}, .{width}, {immediate}⟩"
+    return Case("x86_64", f"{direction}{suffix} {operands}", op, kind="portIO")
+
+
 def privilege_case(site, text):
-    """Two successful long-mode paths, with explicit register and clobber checks."""
+    """Successful long-mode paths, with explicit register and clobber checks."""
     # An AT&T comment consumes the rest of its line. Never discard directives.
     body = re.sub(r"#[^\n]*", "", text).strip()
     save = re.fullmatch(r"pushfq?(?:\s*;\s*|\s*\n\s*)popq?\s+\$0", body)
     invalidate = re.fullmatch(r"invlpg\s+\(\$0\)", body)
-    if not (save or invalidate):
+    port = port_case(site, body)
+    if not (save or invalidate or port or body == "swapgs"):
         return None
     clobbers = site["clobbers"]
-    require(site["flags"] == ["sideeffect"] and "memory" in clobbers)
+    require(site["flags"] == ["sideeffect"])
     require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
+    if port:
+        return port
+    require("memory" in clobbers)
+    if body == "swapgs":
+        require(site["signature"] == "void" and site["result"] is None and not site["operands"])
+        require(site["constraints"] == ",".join("~{" + c + "}" for c in clobbers))
+        return Case("x86_64", body, kind="swapgs")
     require(site["constraints"] == ("=r" if save else "r") +
             "".join(",~{" + c + "}" for c in clobbers))
     if save:
@@ -499,8 +539,11 @@ def project(site, reason):
         return None
     text = asm_text(site).strip()
     if not (site["callbr"] or site.get("successors")) and (special := privilege_case(site, text)):
-        return [([special], dict(platform=special.kind, exception_delivery="external",
-                                compiler_barrier=True))]
+        edge = dict(platform=special.kind, exception_delivery="external",
+                    compiler_barrier="memory" in site["clobbers"])
+        if special.kind == "portIO":
+            edge["device_spec"] = "external"
+        return [([special], edge)]
     if site["callbr"] or site.get("successors"):
         paths = templates.branch_paths(site, text)
         return [([transfer(op) for op in ops], dict(local_target=targets[0])
@@ -700,6 +743,44 @@ theorem {name} : let t := X86.step {name}Instr (initial 0)
 
 
 def privilege_certificate(case, data, name):
+    if case.kind == "portIO":
+        encoded = ", ".join(f"0x{b:02x}" for b in data)
+        mnemonic, operands = case.asm.split(" ", 1)
+        width = SIZES[mnemonic[-1]] // 8
+        port = 4 if "%dx" in operands else int(re.search(r"\$(\d+)", operands)[1])
+        event, value = ("portIn", 42) if mnemonic.startswith("in") else ("portOut", 86)
+        return f"""
+open Solver.Isa in
+theorem {name}Effect : PortEffect {case.op} [{encoded}] :=
+  port_effect _ (by decide +kernel)
+open Solver.Machine.Arch.X86 in
+theorem {name} :
+    let op : PortIO.Instruction := {case.op}
+    let a : State := ⟨initial 0, .kernel, fun _ => 0, fun _ => 0, 512, true, []⟩
+    let b := op.finish a 42
+    op.event 0 a 42 = .{event} 0 {port} {width} {value} ∧
+    b.isa.rip = {len(data)} ∧ b.isa.regs.get .rax = {value} ∧
+    b.shadow = false ∧ irqEnabled b = true := by decide +kernel
+"""
+    if case.kind == "swapgs":
+        require(data == bytes.fromhex("0f01f8"), "unexpected SWAPGS encoding")
+        return f"""
+open Solver.Core Solver.Machine.Arch.X86 Solver.Isa in
+theorem {name}Effect {{p : Platform}} (cfg : Config) (site : EnvSpec.Asm.Site) (i : CpuId)
+    (s : MachineState (platform p)) (k : ((s.cpus i).arch : State).mode = .kernel)
+    (live : ((s.cpus i).arch : State).isa.stopped = false) :
+    let R : CpuRule (platform p) := rule cfg (fun j c o =>
+      j = i ∧ (c.arch : State).isa.stopped = false ∧ o = .swapgs)
+    ∃ t, Steps (marked (CpuRule.machine R) site i) s (siteTrace site i .tau) t ∧
+      ((t.cpus i).arch : State).read .gsBase = ((s.cpus i).arch : State).read .kernelGsBase ∧
+      ((t.cpus i).arch : State).read .kernelGsBase = ((s.cpus i).arch : State).read .gsBase := by
+  obtain ⟨t, path, gs, kernel, _⟩ := swapgs_steps cfg site i s k live
+  exact ⟨t, path, gs, kernel⟩
+open Solver.Machine.Arch.X86 in
+theorem {name} :
+    let a : State := ⟨initial 0, .kernel, fun _ => 0, fun _ => 7, 512, false, []⟩
+    (swapgs a).isa.gsBase = 7 ∧ (swapgs a).read .kernelGsBase = 4096 := by decide +kernel
+"""
     if case.kind == "saveFlags":
         require(data == bytes.fromhex("9c59"), "unexpected flags encoding")
         return f"""
@@ -739,8 +820,12 @@ theorem {name} :
 """
 
 
+MACHINE_LEMMAS = {"saveFlags": "Solver.Isa.saveFlags_steps", "invlpg": "Solver.Isa.invalidate_step",
+                  "swapgs": "Solver.Isa.swapgs_steps", "portIO": "Solver.Isa.port_effect"}
+
+
 def certificate(case, data, name):
-    if case.kind in ("saveFlags", "invlpg"):
+    if case.kind in MACHINE_LEMMAS:
         return privilege_certificate(case, data, name)
     if case.arch == "x86_64":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
@@ -835,7 +920,7 @@ def discharge(sites, work, mc, mapping=None):
             if len(names) == 1:
                 name, = names
             kinds = {op.kind for ops, _ in paths for op in ops}
-            if kinds & {"saveFlags", "invlpg"}:
+            if kinds & MACHINE_LEMMAS.keys():
                 category = "x86System"
                 hardware[cfg[0]["platform"]] += 1
             elif kinds & {"system", "compareExchange"}:
@@ -894,10 +979,9 @@ def discharge(sites, work, mc, mapping=None):
         record = {"sites": uses[name], "asm": case.asm, "arch": case.arch, "bytes": data.hex()}
         if case.arch == "aarch64":
             record["word"] = f"0x{int.from_bytes(data, 'little'):08x}"
-        elif case.kind in ("saveFlags", "invlpg"):
+        elif case.kind in MACHINE_LEMMAS:
             record["interface"] = case.kind
-            record["machine_lemma"] = ("Solver.Isa.saveFlags_steps" if case.kind == "saveFlags"
-                                       else "Solver.Isa.invalidate_step")
+            record["machine_lemma"] = MACHINE_LEMMAS[case.kind]
         elif case.kind in ("system", "compareExchange", "emptyRegister"):
             record["interface"] = case.op or case.kind
         else:

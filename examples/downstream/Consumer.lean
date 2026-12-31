@@ -62,11 +62,25 @@ theorem armNopTrace (p : Platform) (site : EnvSpec.Asm.Site)
   CpuRule.refine_steps (fun i c l d step =>
     (arm_effect site Klean.Isa.IsaDischarge.armNop i c l d step).1) h
 
+open Solver.Core Solver.Isa Solver.Machine.Arch.X86 in
+theorem portTrace {p : Platform} (actual spec : MachineSemantics (platform p))
+    (op : PortIO.Instruction) (site : EnvSpec.Asm.Site) (i : CpuId)
+    (responses : AllAssumptionsHold [PortIO.deviceSpec actual spec])
+    {s t : MachineState (platform p)} {tr : Trace}
+    (h : Steps (marked (PortIO.machine actual op) site i) s tr t) :
+    Steps (marked (PortIO.machine spec op) site i) s tr t := by
+  obtain ⟨_, path, rfl⟩ :=
+    (markedSim (PortIO.refine actual spec op responses) site i).sound_steps h (s₂ := s) rfl
+  have keep : mapTrace some tr = tr := by
+    clear h path
+    induction tr <;> simp_all [mapTrace]
+  rwa [keep] at path
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult,
-      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace] do
+      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

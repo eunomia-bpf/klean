@@ -1,4 +1,5 @@
 import Solver.Machine.Arch.X86
+import Solver.Machine.Arch.PortIO
 import Solver.Machine.Arch.Arm
 import Solver.Isa.AsmContract
 import Solver.Isa.System
@@ -191,6 +192,85 @@ theorem invalidate_step (cfg : Config) (i : CpuId) (s : MachineState (platform p
   · simp [replaceCpu, c, execute, invlpg]
   · intro j hj
     simp [replaceCpu, hj]
+
+end
+
+/-- Extend an eventful machine with the compiler-only step. A completed
+site includes exactly the marker requested by its clobbers. -/
+def marked (M : MachineSemantics p) (site : Asm.Site) (i : CpuId) : MachineSemantics p where
+  step s l t := M.step s l t ∨
+    ("memory" ∈ site.clobbers ∧ l = .vis (.fence i .compilerBarrier) ∧ t = s)
+
+def siteTrace (site : Asm.Site) (i : CpuId) (l : Label) : Trace :=
+  if site.clobbers.contains "memory" then [l, marker site i] else [l]
+
+theorem marked_steps {M : MachineSemantics p} {s t : MachineState p} {l : Label}
+    (site : Asm.Site) (i : CpuId) (step : M.step s l t) :
+    Steps (marked M site i) s (siteTrace site i l) t := by
+  unfold siteTrace
+  split
+  · next h =>
+      exact Steps.step (Or.inl step) (Steps.single (Or.inr
+        ⟨by simpa using h, by simp only [marker, h, ite_true], rfl⟩))
+  · exact Steps.single (Or.inl step)
+
+/-- Shared compiler markers survive simulation without hiding hardware events. -/
+def markedSim {M N : MachineSemantics p} (S : ForwardSim M N some)
+    (site : Asm.Site) (i : CpuId) : ForwardSim (marked M site i) (marked N site i) some where
+  rel := S.rel
+  sim := by
+    rintro s l t u related (step | ⟨mem, rfl, rfl⟩)
+    · obtain ⟨v, path, hv⟩ := S.sim s l t u related step
+      cases path with
+      | step edge tail =>
+        cases tail
+        exact ⟨_, Steps.single (M := marked N site i) (Or.inl edge), hv⟩
+    · exact ⟨u, Steps.single (M := marked N site i) (Or.inr ⟨mem, rfl, rfl⟩), related⟩
+
+section
+open Machine.Arch.X86
+
+/-- Bind an exact canonical encoding to a successful device exchange and
+the complete register effect. The caller must supply a matching bus step. -/
+def PortEffect (op : PortIO.Instruction) (bytes : List (BitVec 8)) : Prop :=
+  op.bytes = bytes ∧ ∀ {base : Platform} (bus : MachineSemantics (platform base))
+    (site : Asm.Site) (i : CpuId) (s u : MachineState (platform base)) (reply : X86.Val),
+    let a : State := (s.cpus i).arch
+    let l := Label.vis (op.event i a reply)
+    a.mode = .kernel → a.isa.stopped = false → bus.step s l u → u.cpus = s.cpus →
+    ∃ t, Steps (marked (PortIO.machine bus op) site i) s (siteTrace site i l) t ∧
+      t.devices = u.devices ∧ t.bus = u.bus ∧
+      (t.cpus i).control = (s.cpus i).control ∧
+      PortIO.Result op a (t.cpus i).arch reply
+
+theorem port_effect (op : PortIO.Instruction) {bytes : List (BitVec 8)}
+    (enc : op.bytes = bytes) : PortEffect op bytes := by
+  subst bytes
+  refine ⟨rfl, ?_⟩
+  intro base bus site i s u v a l k live response frame
+  let c : CpuState (platform base) := { s.cpus i with arch := op.finish a v }
+  refine ⟨replaceCpu u i c, marked_steps site i ?_, rfl, rfl, ?_⟩
+  · exact ⟨i, v, u, k, live, rfl, response, frame, rfl⟩
+  · simp only [replaceCpu, ite_true]
+    exact ⟨rfl, PortIO.finish_effect op a v⟩
+
+theorem swapgs_steps (cfg : Config) (site : Asm.Site) (i : CpuId) (s : MachineState (platform p))
+    (kernel : ((s.cpus i).arch : State).mode = .kernel)
+    (live : ((s.cpus i).arch : State).isa.stopped = false) :
+    let R : CpuRule (platform p) := rule cfg (fun j c o =>
+      j = i ∧ (c.arch : State).isa.stopped = false ∧ o = .swapgs)
+    ∃ t, Steps (marked (CpuRule.machine R) site i) s (siteTrace site i .tau) t ∧
+      let a : State := (s.cpus i).arch
+      let b : State := (t.cpus i).arch
+      b.read .gsBase = a.read .kernelGsBase ∧ b.read .kernelGsBase = a.read .gsBase ∧
+      b.isa.rip = a.isa.rip + 3 ∧ b.shadow = false ∧ flags b = flags a ∧
+      (t.cpus i).control = (s.cpus i).control := by
+  intro R
+  let c := (execute cfg i (s.cpus i) .swapgs).2
+  refine ⟨replaceCpu s i c, marked_steps site i ?_, ?_⟩
+  · exact ⟨i, c, ⟨.swapgs, ⟨rfl, live, rfl⟩, kernel, rfl⟩, rfl⟩
+  · simp only [replaceCpu, ite_true]
+    exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 end
 end Solver.Isa

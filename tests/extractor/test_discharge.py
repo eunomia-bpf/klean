@@ -118,6 +118,45 @@ class DischargeTest(unittest.TestCase):
             self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
             self.assertEqual(report["MissingBinaryBinding"], 2)
 
+    def test_scalar_ports_and_swapgs(self):
+        rows = extract(r"""%a = call i8 asm sideeffect "inb ${1:w}, ${0:b}", "={ax},N{dx}"(i16 255)
+  %b = call i16 asm sideeffect "inw ${1:w}, ${0:w}", "={ax},N{dx}"(i16 256)
+  %c = call i32 asm sideeffect "inl ${1:w}, $0", "={ax},{dx}"(i16 1)
+  call void asm sideeffect "outb ${0:b}, ${1:w}", "{ax},N{dx}"(i8 %a, i16 0)
+  call void asm sideeffect "outw ${0:w}, ${1:w}", "{ax},N{dx}"(i16 %b, i16 64)
+  call void asm sideeffect "outl $0, ${1:w}", "{ax},N{dx},~{memory}"(i32 %v, i16 %b)
+  call void asm sideeffect "swapgs", "~{memory}"()""")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["platform_obligations"], {"portIO": 6, "swapgs": 1})
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            self.assertEqual(report["MissingBinaryBinding"], 7)
+            self.assertEqual([report["instructions"][r["instruction"]]["bytes"] for r in index],
+                             ["e4ff", "66ed", "ed", "e600", "66e740", "ef", "0f01f8"])
+            for i, r in enumerate(index[:-1]):
+                self.assertEqual(r["cfg"][0]["device_spec"], "external")
+                self.assertEqual(r["cfg"][0]["compiler_barrier"], i == 5)
+            (ops, _), = D.project(rows[0], "unsupported")
+            bad = work / "WrongDirection.lean"
+            bad.write_text(D.PRELUDE + D.certificate(ops[0], bytes.fromhex("e6ff"), "wrongDirection"))
+            result = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("decide", result.stdout)
+
+        for change in (dict(flags=[]), dict(result=None), dict(operands=["i32 %v"]),
+                       dict(signature="i16"), dict(constraints="={ax},r"),
+                       dict(text="inb ${1:w}, ${0:w}"), dict(text="inb ${0:b}, ${1:w}")):
+            with self.assertRaises(ValueError):
+                D.project(dict(rows[0], **change), "unsupported")
+        for text in ("rep insb", "swapgs; cli", rows[0]["text"] + "; nop"):
+            self.assertFalse(D.project(dict(rows[0], text=text), "unsupported"))
+        with self.assertRaises(ValueError):
+            D.project(dict(rows[-1], operands=["i32 %v"]), "unsupported")
+
     def test_barrier_requires_clobbers_only(self):
         barrier, = extract('call void asm sideeffect "", "~{memory},~{flags}"()')
         dependent, = extract('call void asm sideeffect "", "r,~{memory}"(i32 %v)')

@@ -1,5 +1,6 @@
 import Lean
 import Lean.Data.Json
+import Klean.AxiomGate
 import Klean.Frontend.Extract
 import Klean.Frontend.Inspect
 
@@ -253,14 +254,16 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
   if !(← proot.pathExists) then
     IO.println s!"verify: missing proofs dir {proot}"
     return 1
-  let mut imports : List String := []
   let mut proofFiles : Array (System.FilePath × String) := #[]
   for f in (← proot.readDir) do
     let nm := (f.fileName : String)
     if nm.endsWith ".lean" then
       let stemm := nm.dropEnd 5 |>.toString
-      imports := imports ++ [s!"import {stemm}"]
       proofFiles := proofFiles.push (f.path, stemm)
+  if proofFiles.isEmpty then
+    IO.println s!"verify: no proof modules in {proot}"
+    return 1
+  let proofMods := proofFiles.toList.map Prod.snd
   -- Reuse the pinned dependency checkouts when running from a built package.
   let packages := kroot / ".lake" / "packages"
   let packagesDir := if ← packages.pathExists then s!"packagesDir = {repr (toString packages)}\n" else ""
@@ -268,9 +271,8 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
     packagesDir ++
     s!"[[require]]\nname = \"klean\"\npath = {repr (toString kroot)}\n\n" ++
     "[[lean_lib]]\nname = \"VerifyBundle\"\nglobs = [\"VerifyBundle\", \"VerifyBundle.+\"]\n\n" ++
-    (if proofFiles.isEmpty then "" else
-      "[[lean_lib]]\nname = \"VerifyProofs\"\nglobs = [" ++
-        String.intercalate ", " (proofFiles.toList.map (fun (_, st) => s!"\"{st}\"")) ++ "]\n")
+    "[[lean_lib]]\nname = \"VerifyProofs\"\nglobs = [" ++
+    String.intercalate ", " (proofMods.map (fun st => s!"\"{st}\"")) ++ "]\n"
   IO.FS.writeFile (lakeDir / "lakefile.toml") lf
   if ← (kroot / "lean-toolchain").pathExists then
     copyFile (kroot / "lean-toolchain") (lakeDir / "lean-toolchain")
@@ -350,48 +352,15 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
     s!"``VerifyBundle.{m}.{m}Src.fn_{f.name}"
   -- Build proofs + meta-audit (AxiomGate + coverage + forbid list)
   let mut ax : List String := ["import Lean", "import Klean.AxiomGate", "import EnvSpec.LinuxKernel", "import EnvSpec.Posix"]
-  ax := ax ++ imports
+  ax := ax ++ proofMods.map (fun st => s!"import {st}")
   ax := ax ++ [
     "open Lean",
     "#eval show CoreM Unit from do",
-    "  let env ← getEnv",
-    "  -- only audit the proof modules (never whole dependency tree)",
-    "  let mods : List Name := [" ++
-      String.intercalate ", " (imports.map (fun il => "`" ++ (il.drop 7 |>.toString))) ++ "]",
-    "  let proofMods : List Name := mods",
-    "  let inProof (n : Name) : Bool :=",
-    "    match env.getModuleIdxFor? n with",
-    "    | some idx => proofMods.contains (env.header.moduleNames[idx.toNat]!)",
-    "    | none => false",
-    "  let mut bad : List String := []",
-    "  let mut used : NameSet := {}",
-    "  let mut theoremCount := 0",
-    "  for (n, ci) in env.constants.toList do",
-    "    if !inProof n then continue",
-    "    let s := n.toString",
-    "    if (s.splitOn \"_verify_bad\").length > 1 then bad := s :: bad",
-    "    match ci with",
-    "    | .axiomInfo v =>",
-    "        if !(v.name == ``propext || v.name == ``Classical.choice || v.name == ``Quot.sound) then",
-    "          bad := s!\"axiom {s}\" :: bad",
-    "    | .opaqueInfo _ => bad := s!\"opaque {s}\" :: bad",
-    "    | .thmInfo v =>",
-    "        let axs := Klean.collectAxiomsOf env n",
-    "        for a in axs do",
-    "          if !Klean.allowedAxioms.contains a then bad := s!\"axiom-dep {a} in {s}\" :: bad",
-    -- Unfolding the program can generate defs.eq_1 in the proof module.
-    -- It mentions every function, but has no theorem declaration in the source.
-    "        if (← findDeclarationRanges? n).isSome then",
-    "          theoremCount := theoremCount + 1",
-    "          for c in v.type.getUsedConstants do used := used.insert c",
-    "    | _ => pure ()",
-    "  -- 100% coverage: every extracted function must be referenced by the type",
-    "  -- of at least one theorem in a proof module (constant `...fn_<name>`).",
+    "  let audit ← Klean.auditProofModules [" ++
+      String.intercalate ", " (proofMods.map (fun st => "`" ++ st)) ++ "]",
     "  let fnNames : List Name := [" ++ String.intercalate ", " fnNames ++ "]",
-    "  let uncovered := fnNames.filter fun f => !used.contains f",
-    "  if !bad.isEmpty then",
-    "    throwError (\"META-AUDIT FAIL: \" ++ toString (bad.take 20))",
-    "  else if !uncovered.isEmpty then",
+    "  let uncovered := fnNames.filter fun f => !audit.used.contains f",
+    "  if !uncovered.isEmpty then",
     "    throwError (\"COVERAGE FAIL (not referenced in any theorem type): \" ++ toString uncovered)",
     "  else",
     "    -- match unresolved externals against built-in EnvSpec packs",
@@ -407,16 +376,13 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
     "      let hit := packs.any (fun (_, L) => (L.find? e).isSome)",
     "      if hit then matched := matched ++ [e] else assumed := assumed ++ [e]",
     "    IO.println s!\"envspec: {matched.length} matched, {assumed.length} assumed [{String.intercalate \", \" assumed}]\"",
-    "    IO.println s!\"meta-audit ok ({theoremCount} declared theorems)\""]
-  -- forbidden proof constructs (textual, comments stripped)
+    "    IO.FS.writeFile \"audit.md\" audit.summary"]
+  -- Scan the same source files that Lake builds.
   let mut badText : List String := []
-  for (src, st) in proofFiles do
-    let txt := ← IO.FS.readFile src
-    for ln in txt.splitOn "\n" do
-      let code := match ln.splitOn "--" with | x :: _ => x | [] => ""
-      for tok in ["sorry", "admit", "bv_decide", "native_decide"] do
-        if (code.splitOn tok).length > 1 then
-          badText := badText ++ [s!"{st}: {tok}"]
+  for st in proofMods do
+    let txt ← IO.FS.readFile (lakeDir / s!"{st}.lean")
+    for tok in Klean.scanForbidden txt do
+      badText := s!"{st}: {tok}" :: badText
   if !badText.isEmpty then
     IO.println s!"META-AUDIT FAIL (forbidden constructs): {badText}"
     return 1
@@ -430,7 +396,8 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
     "lake env bash -c 'LEAN_PATH=\"$PWD/.lake/build/lib/lean:$LEAN_PATH\" lean MetaAudit.lean'"
   for ln in po.splitOn "\n" do
     if ln.startsWith "envspec:" then IO.println ln
-  if pc != 0 || !po.contains "meta-audit ok" then
+  let auditPath := lakeDir / "audit.md"
+  if pc != 0 || !(← auditPath.pathExists) then
     IO.println s!"proof build/meta-audit failed:\n{po}"
     return 1
   if writeStore then
@@ -439,10 +406,12 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
     IO.println s!"wrote proof-store hashes for {fnHashes.size} functions"
   IO.println s!"verify ok: {mods.length} targets, {fnHashes.size} functions, 100% covered"
   -- concise summary
-  let mut summary := "# klean verify summary\n\n| Target | Module | Fresh AST | Functions | Uncovered | Axioms |\n|---|---|---|---|---|---|\n"
+  let audit ← IO.FS.readFile auditPath
+  let mut summary := "# klean verify summary\n\n" ++ audit ++
+    "\n| Target | Module | Fresh AST | Functions | Uncovered |\n|---|---|---|---|---|\n"
   for target in targets, m in mods do
     let count := (fnHashes.filter fun f => f.target == target).size
-    summary := summary ++ s!"| {target} | VerifyBundle.{m} | fresh | {count} | 0 | propext, Classical.choice, Quot.sound |\n"
+    summary := summary ++ s!"| {target} | VerifyBundle.{m} | fresh | {count} | 0 |\n"
   IO.FS.writeFile (root / "klean-summary.md") summary
   return 0
 

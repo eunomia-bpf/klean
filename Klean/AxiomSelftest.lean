@@ -13,6 +13,7 @@ theorem bad_native : 1 + 1 = 2 := by native_decide
 
 axiom badAx : 2 = 2
 theorem bad_custom : 2 = 2 := badAx
+def indirect : { n : Nat // n = 2 } := ⟨2, bad_custom⟩
 
 opaque bad_opaque : Nat := 3
 
@@ -25,8 +26,9 @@ open Lean in
   let cs := [
     (``Klean.AxiomSelftest.ok_standard, true, "standard theorem"),
     (``Klean.AxiomSelftest.bad_sorry, false, "sorryAx"),
-    (``Klean.AxiomSelftest.bad_native, false, "Lean.ofReduceBool"),
-    (``Klean.AxiomSelftest.bad_custom, false, "custom axiom")]
+    (``Klean.AxiomSelftest.bad_native, false, "native evaluation"),
+    (``Klean.AxiomSelftest.bad_custom, false, "custom axiom"),
+    (``Klean.AxiomSelftest.indirect, false, "helper definition")]
   let mut ok := true
   for (c, expectedPass, why) in cs do
     let (pass, axs, bad) := Klean.checkConstant env c
@@ -34,6 +36,18 @@ open Lean in
     if pass != expectedPass then
       IO.println s!"FAIL {c}: expected pass={expectedPass} ({why})"
       ok := false
+  let missing := `Klean.AxiomSelftest.absent
+  let batch := [``Klean.AxiomSelftest.ok_standard, missing, ``Klean.AxiomSelftest.indirect]
+  unless Klean.badAxiomsOf env batch == #[missing, ``Klean.AxiomSelftest.badAx] do
+    throwError "Batch audit lost a missing name or a transitive dependency"
+  for n in Klean.allowedAxioms do
+    unless Klean.checkConstant env n == (true, #[n], #[]) do
+      throwError "Expected to accept and report {n}"
+  let missingRejected ← try
+    discard <| Klean.auditProofModules [missing]
+    pure false
+  catch _ => pure true
+  unless missingRejected do throwError "Accepted a missing proof module"
   -- vacuity selftest
   let triv : Expr := mkConst ``True
   let fals : Expr := mkConst ``False
@@ -54,5 +68,5 @@ open Lean in
     IO.println "FAIL opaque scan"; ok := false
   if Klean.scanOpaque "def foo : Nat := 1" then
     IO.println "FAIL opaque scan false pos"; ok := false
-  if !ok then panic! "AxiomSelftest failed"
+  if !ok then throwError "AxiomSelftest failed"
   IO.println "AxiomSelftest passed"

@@ -2,6 +2,7 @@ import Lean.Data.Json
 import Lean.Data.Json.Parser
 import Klean.Frontend.Extract
 import Klean.Frontend.Inspect
+import Klean.Conformance
 
 /-!
 `klean` CLI managing in-repo `.klean/` proof bundles.
@@ -506,6 +507,17 @@ def cmdAttack (root : System.FilePath) (args : List String) : IO (Bool × String
         return (false, s!"attack FAILED (exit {code}): {impl}\n--- sanitizer output ---\n{out}\n--- harness ---\n{hs}")
   | _ => return (false, "usage: klean attack <impl.c> <harness.c> <workdir> [--cflag FLAG]...")
 
+/-- `klean conformance [OUT.json]`: write the deterministic conformance vectors
+derived from the verified `Klean.BPF` models. -/
+def cmdConformance (args : List String) : IO UInt32 := do
+  let json := Klean.Conformance.vectorsJsonText
+  match args with
+  | out :: _ =>
+      IO.FS.writeFile out json
+      IO.println s!"wrote {out}"
+  | [] => IO.println json
+  return 0
+
 def usage : String :=
   "usage: klean <onboard|extract|lock-specs|check|evolve|repair> [--bundle DIR] [--module MOD ...]"
 
@@ -535,6 +547,7 @@ def main (args : List String) : IO UInt32 := do
   | "lock-specs" => lockSpecs root dir; return 0
   | "check" => checkAll root dir
   | "evolve" => evolve root dir; return 0
+  | "conformance" => cmdConformance (args.tail)
   | "repair" => repair root dir
   | _ => IO.println usage; return 2
 

@@ -1,5 +1,6 @@
 """Match the lock probes by LLVM call, parameter identity and x86 IRQ site."""
 
+from collections import Counter
 import json
 from pathlib import Path
 import shlex
@@ -20,10 +21,16 @@ def events(fn, spec, resources):
         raise ValueError(f"expected a single returning block in {fn['name']}")
     params = dict(zip(fn["pnames"], spec["params"], strict=True))
     irqsave = PACK["irqsave"]
-    saved = None
+    saved = []
+    explicit_mask = False
     for ins in fn["blocks"][0][1][:-1]:
         if ins["op"] == "call_asm":
             kind, symbol = "irq", ins["site"]["kind"]
+            # Explicit cli/sti cannot save or restore a surrounding mask.
+            expected = resources[kind]["release" if explicit_mask else "acquire"]
+            if saved or symbol != expected:
+                raise ValueError(f"{fn['name']}: unexpected IRQ transition")
+            explicit_mask = not explicit_mask
         elif ins["op"] == "call":
             symbol = ins["callee"]
             if symbol in PACK["sleep"] and not ins["args"]:
@@ -34,19 +41,19 @@ def events(fn, spec, resources):
                 yield "requires:" + PACK["requires"][symbol]
                 continue
             if symbol == irqsave["release"]:
-                if saved is None or args != saved:
+                if not saved or args != saved[-1]:
                     raise ValueError(f"{fn['name']}: wrong IRQ restore lock or flags")
+                saved.pop()
                 yield "rel:" + params[args[0]]
                 yield "rel:irq"
-                saved = None
                 continue
             if len(args) != 1 or args[0] not in params:
                 raise ValueError(f"unexpected arguments to {symbol}")
             kind = params[args[0]]
             if symbol == irqsave["acquire"]:
-                if saved is not None or not ins["result"]:
-                    raise ValueError(f"{fn['name']}: expected a single saved IRQ state")
-                saved = [args[0], ins["result"]]
+                if not ins["result"]:
+                    raise ValueError(f"{fn['name']}: missing IRQ flags")
+                saved.append([args[0], ins["result"]])
                 yield "acq:irq"
                 yield "acq:" + kind
                 continue
@@ -59,7 +66,7 @@ def events(fn, spec, resources):
             yield "rel:" + kind
         else:
             raise ValueError(f"unexpected {kind} operation in {fn['name']}: {symbol}")
-    if saved is not None:
+    if saved:
         raise ValueError(f"{fn['name']}: missing IRQ restore")
 
 
@@ -82,24 +89,26 @@ def extract(work, options, command):
         expected = spec.get("trace_rt", spec["trace"]) if rt else spec["trace"]
         if observed != expected:
             raise ValueError(f"unexpected trace for {name}: {observed}")
-        trace, held = [], set()
+        trace, held = [], Counter()
         for action in observed:
             if action == "sleep" or (action.startswith("acq:") and
                                      resources[action[4:]].get("may_sleep")):
                 trace.append("sleep")
-                if conflict := [kind for kind in atomic if kind in held]:
+                if conflict := [kind for kind in atomic if held[kind]]:
                     violations[name] = conflict
             if action.startswith("acq:"):
-                held.add(action[4:])
+                held[action[4:]] += 1
             elif action.startswith("rel:"):
-                held.remove(action[4:])
+                if not held[action[4:]]:
+                    raise ValueError(f"unmatched release in {name}: {action}")
+                held[action[4:]] -= 1
             elif action.startswith("requires:"):
                 required = action.removeprefix("requires:")
-                if required not in held:
+                if not held[required]:
                     missing[name] = [required]
             if action != "sleep":
                 trace.append(action)
-        if held:
+        if any(held.values()):
             raise ValueError(f"unbalanced probe {name}")
         traces[name] = trace
     if traces.keys() != PACK["probes"].keys():

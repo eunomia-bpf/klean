@@ -160,6 +160,9 @@ fail the replay.
 | Require masked IRQs under `spin_lock_irqsave` | Pass | Reject |
 | Acquire an ordinary lock, then use `raw_spin_lock_irqsave` for the guarded call | Pass | Pass |
 | Acquire an ordinary lock inside `raw_spin_lock_irqsave` | Pass | Reject |
+| Nest raw `irqsave` inside ordinary `irqsave` and check IRQs before and after the inner restore | Pass | Reject after restore |
+| Disable IRQs, take and restore a raw lock, check IRQs, then enable IRQs before sleeping | Pass | Pass |
+| Disable IRQs, take and restore a raw lock, then acquire an ordinary lock before enabling IRQs | Pass | Reject |
 
 The probes enter with hard IRQs enabled. On non-RT, both `irqsave` forms
 mask them. On RT, only the raw form does. The ordinary form lowers to
@@ -167,12 +170,22 @@ mask them. On RT, only the raw form does. The ordinary form lowers to
 establish the precondition of `requires_irqs_disabled()`, a nonblocking
 test call. Flow checks that precondition by consuming and immediately
 returning the IRQ token. Where the compiler emits a save and restore,
-the extractor checks that the restore uses the same lock and saved SSA value.
+the extractor pairs each restore with the most recent outstanding save,
+checking both the lock and the saved SSA value.
+
+Each `acq:irq` in the trace opens a masked interval. Nested saves preserve
+the mask. Lean projects only the outermost interval onto Flow's IRQ token
+and checks the guard at each call site. In `spin_irqsave_then_raw_irqsave`,
+the first guard passes in both layouts. After the raw restore, the ordinary
+lock still masks IRQs only on non-RT. With an explicit `local_irq_disable()`
+instead, the raw restore leaves IRQs masked in both layouts. On RT,
+`spin_after_raw_irqrestore` therefore reports a sleep conflict with `irq`
+even though the raw lock has been released.
 
 Each report includes `bounds` and `locks`. Under `locks`, `missing_required`
 records the unsatisfied IRQ guard separately from `sleep_in_atomic`.
 On RT, `raw_irqsave_then_spin` reports both `raw` and `irq` at the potentially
-blocking acquisition. With `--lean`, the script checks all 56 named traces,
+blocking acquisition. With `--lean`, the script checks all 77 named traces,
 atomic kinds and both findings against [the proofs](cross_config/Invariance.lean)
 after writing the JSON lines. Check the command's exit status. Without
 `--lean`, the reports contain extraction results only.
@@ -180,8 +193,8 @@ after writing the JSON lines. Check the command's exit status. Without
 The proofs check each atomic kind separately using `Klean.Flow`. Successful
 certificates imply exclusion safety and empty exit state. For a forbidden
 order, a failing replay rules out **every** certificate. The scope is the
-eight straight-line probes, one resource per kind and at most one IRQ guard
-per probe. The C compiler, IR extraction and mapping from calls to actions
+eleven straight-line probes with one lock per kind and up to two nested
+IRQ intervals. The C compiler, IR extraction and mapping from calls to actions
 are trusted. The separate `flow` counts for
 the sampled kernel files use the general scanner, which does not recognize
 `rt_spin_lock`. A lower RT count can reflect that difference in coverage.

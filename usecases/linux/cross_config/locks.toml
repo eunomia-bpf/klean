@@ -62,3 +62,28 @@ trace = ["acq:plain", "acq:irq", "acq:raw", "requires:irq", "rel:raw", "rel:irq"
 [probes.raw_irqsave_then_spin]
 params = ["raw", "plain"]
 trace = ["acq:irq", "acq:raw", "acq:plain", "rel:plain", "rel:raw", "rel:irq"]
+
+[probes.spin_irqsave_then_raw_irqsave]
+params = ["raw", "plain"]
+trace = [
+    "acq:irq", "acq:plain", "acq:irq", "acq:raw", "requires:irq",
+    "rel:raw", "rel:irq", "requires:irq", "rel:plain", "rel:irq",
+]
+trace_rt = [
+    "acq:plain", "acq:irq", "acq:raw", "requires:irq",
+    "rel:raw", "rel:irq", "requires:irq", "rel:plain",
+]
+
+[probes.irq_then_raw_irqsave]
+params = ["raw"]
+trace = [
+    "acq:irq", "acq:irq", "acq:raw", "rel:raw", "rel:irq",
+    "requires:irq", "rel:irq", "sleep",
+]
+
+[probes.spin_after_raw_irqrestore]
+params = ["raw", "plain"]
+trace = [
+    "acq:irq", "acq:irq", "acq:raw", "rel:raw", "rel:irq",
+    "acq:plain", "rel:plain", "rel:irq",
+]

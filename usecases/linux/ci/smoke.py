@@ -74,8 +74,10 @@ def check_profiles(directory, lean):
         missing = {}
         if profile == "preempt-rt":
             expected.update(raw_then_spin=["raw"], irq_then_spin=["irq"],
-                            raw_irqsave_then_spin=["raw", "irq"])
+                            raw_irqsave_then_spin=["raw", "irq"],
+                            spin_after_raw_irqrestore=["irq"])
             missing["spin_irqsave_guard"] = ["irq"]
+            missing["spin_irqsave_then_raw_irqsave"] = ["irq"]
             with checks.assertRaisesRegex(ValueError, "unexpected plain operation"):
                 replay.extract(directory, {}, command)
         assert report["sleep_in_atomic"] == expected
@@ -119,6 +121,38 @@ entry:
             project(ir.replace(restore, replacement))
     with unittest.TestCase().assertRaisesRegex(ValueError, "missing IRQ restore"):
         project(ir.replace(restore, ""))
+
+
+def check_nested_irqsave():
+    ir = """define void @spin_irqsave_then_raw_irqsave(ptr %raw, ptr %plain) {
+entry:
+  %outer = call i64 @_raw_spin_lock_irqsave(ptr %plain)
+  %inner = call i64 @_raw_spin_lock_irqsave(ptr %raw)
+  call void @requires_irqs_disabled()
+  call void @_raw_spin_unlock_irqrestore(ptr %raw, i64 %inner)
+  call void @requires_irqs_disabled()
+  call void @_raw_spin_unlock_irqrestore(ptr %plain, i64 %outer)
+  ret void
+}
+"""
+    spec = replay.PACK["probes"]["spin_irqsave_then_raw_irqsave"]
+
+    def project(text):
+        fn, = kernel_extract.iter_functions(text)
+        return list(replay.events(fn, spec, replay.PACK["resources"]))
+
+    assert project(ir) == spec["trace"]
+    inner = "call void @_raw_spin_unlock_irqrestore(ptr %raw, i64 %inner)"
+    outer = "call void @_raw_spin_unlock_irqrestore(ptr %plain, i64 %outer)"
+    for old, new, error in [
+        ("i64 %inner", "i64 %outer", "wrong IRQ restore"),
+        ("i64 %outer", "i64 %inner", "wrong IRQ restore"),
+        (inner, outer, "wrong IRQ restore"),
+        (outer, "", "missing IRQ restore"),
+        (inner, 'call void asm sideeffect "sti", "~{memory}"()', "unexpected IRQ transition"),
+    ]:
+        with unittest.TestCase().assertRaisesRegex(ValueError, error):
+            project(ir.replace(old, new))
 
 
 def check_map_fd(rt):
@@ -387,6 +421,7 @@ if __name__ == "__main__":
         check_sequence(Path(temp))
         check_profiles(Path(temp), args.lean)
         check_irqsave()
+        check_nested_irqsave()
         check_pillars(Path(temp))
         check_idr(Path(temp), args.lean)
         check_bounds(Path(temp))

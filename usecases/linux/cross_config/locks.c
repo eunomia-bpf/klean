@@ -102,3 +102,39 @@ void raw_irqsave_then_spin(raw_spinlock_t *raw, spinlock_t *plain)
     spin_unlock(plain);
     raw_spin_unlock_irqrestore(raw, flags);
 }
+
+void spin_irqsave_then_raw_irqsave(raw_spinlock_t *raw, spinlock_t *plain)
+{
+    unsigned long outer, inner;
+
+    spin_lock_irqsave(plain, outer);
+    raw_spin_lock_irqsave(raw, inner);
+    requires_irqs_disabled();
+    raw_spin_unlock_irqrestore(raw, inner);
+    requires_irqs_disabled();
+    spin_unlock_irqrestore(plain, outer);
+}
+
+void irq_then_raw_irqsave(raw_spinlock_t *raw)
+{
+    unsigned long flags;
+
+    local_irq_disable();
+    raw_spin_lock_irqsave(raw, flags);
+    raw_spin_unlock_irqrestore(raw, flags);
+    requires_irqs_disabled();
+    local_irq_enable();
+    schedule();
+}
+
+void spin_after_raw_irqrestore(raw_spinlock_t *raw, spinlock_t *plain)
+{
+    unsigned long flags;
+
+    local_irq_disable();
+    raw_spin_lock_irqsave(raw, flags);
+    raw_spin_unlock_irqrestore(raw, flags);
+    spin_lock(plain);
+    spin_unlock(plain);
+    local_irq_enable();
+}

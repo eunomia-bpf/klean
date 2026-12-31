@@ -44,6 +44,11 @@ ARRAY = DEBUG.replace("size: 128", "size: 448").replace(
 !16 = !DISubrange(count: 2)
 !17 = !DISubrange(count: 3, lowerBound: 0)
 """
+LINK = DEBUG.replace('name: "pair", scope: !5, baseType: !9',
+                     'name: "next", scope: !5, baseType: !2')
+FOLLOW = """%addr = getelementptr inbounds i8, ptr %p, i64 8
+  %next = load ptr, ptr %addr, align 8
+  %v = getelementptr inbounds i8, ptr %next, i64 8"""
 
 
 def module(gep=BYTE, binding=BIND, debug=DEBUG, types=TYPES):
@@ -62,6 +67,85 @@ def geps(ir):
 
 
 class GepFields(unittest.TestCase):
+    def test_pointer_loads(self):
+        for load in ("load", "load volatile", "load atomic volatile"):
+            code = FOLLOW.replace("load", load)
+            if "atomic" in load:
+                code = code.replace("%addr, align", "%addr acquire, align")
+            src, dst = geps(module(code, debug=LINK))
+            self.assertEqual(src["field"]["via"], "dbg")
+            self.assertEqual(dst["field"], dict(struct="record", path=["next"],
+                                                offset_bits=64, via="dbg_load"))
+
+        # The block that defines %addr dominates the load but prints later.
+        code = """br label %origin
+read:
+  %next = load ptr, ptr %addr
+  %v = getelementptr i8, ptr %next, i64 8
+  ret ptr %v
+origin:
+  %addr = getelementptr i8, ptr %p, i64 8
+  br label %read"""
+        ir = module(code, debug=LINK).replace("br label %read\n  ret ptr %v", "br label %read")
+        dst, _ = geps(ir)
+        self.assertEqual(dst["field"]["via"], "dbg_load")
+
+    def test_pointer_storage_and_target_width(self):
+        code = "%next = load ptr, ptr %p\n  " + BYTE.replace("%p", "%next")
+        ir = module(code, "#dbg_declare(ptr %p, !1, !DIExpression(), !20)")
+        ins, = geps(ir)
+        self.assertEqual(ins["field"]["path"], ["pair", "value"])
+        for layout in ("p:32:32", "e-p0:32:32-p1:64:64"):
+            narrow = f'target datalayout = "{layout}"\n' + ir
+            self.assertNotIn("field", geps(narrow)[0])
+            narrow = narrow.replace("baseType: !3, size: 64", "baseType: !3, size: 32")
+            self.assertEqual(geps(narrow)[0]["field"], ins["field"])
+
+    def test_no_guess_for_loaded_pointer(self):
+        for code in (
+                FOLLOW.replace("i64 8", "i64 9", 1),
+                FOLLOW.replace("i64 8", "i64 %idx", 1),
+                FOLLOW.replace("load ptr", "load i64"),
+                FOLLOW.replace("load ptr", "load ptr addrspace(1)"),
+                FOLLOW.replace("ptr %addr", "ptr addrspace(1) %addr"),
+                FOLLOW.replace("%next = load ptr, ptr %addr, align 8", "%next = freeze ptr %addr")):
+            with self.subTest(code=code):
+                self.assertNotIn("field", geps(module(code, debug=LINK))[-1])
+        for debug in (
+                DEBUG, LINK.replace("DW_TAG_structure_type", "DW_TAG_union_type"),
+                LINK.replace("!7, !8", "!7, !8, !8"),
+                LINK.replace("offset: 64", "offset: 64, flags: DIFlagBitField"),
+                LINK.replace("size: 64, offset: 64", "size: 32, offset: 64"),
+                LINK.replace("baseType: !3, size: 64", "baseType: !3, size: 64, dwarfAddressSpace: 1")):
+            with self.subTest(debug=debug):
+                self.assertNotIn("field", geps(module(FOLLOW, debug=debug))[-1])
+
+    def test_explicit_bindings_take_priority(self):
+        for reg in ("%next", "%p", "%addr"):
+            conflict = BIND + "\n  " + BIND.replace("%p", reg) + "\n  " + (
+                BIND.replace("%p", reg).replace("!1,", "!13,"))
+            self.assertNotIn("field", geps(module(FOLLOW, conflict, LINK))[-1])
+        direct = BIND + "\n  " + BIND.replace("%p", "%next")
+        self.assertEqual(geps(module(FOLLOW, direct, LINK))[-1]["field"]["via"], "dbg")
+
+    @unittest.skipUnless(shutil.which("clang"), "requires clang")
+    def test_clang_pointer_chains(self):
+        c = """
+        struct cell { unsigned char prefix; int n; };
+        struct node { const struct node *next; struct { const struct cell *slot[3]; }; };
+        int read_slot(const struct node *p) { return p->next->next->slot[2]->n; }
+        _Static_assert(__builtin_offsetof(struct node, slot[2]) == 24, "slot");
+        _Static_assert(__builtin_offsetof(struct cell, n) == 4, "value");
+        """
+        for target in ("x86_64-linux-gnu", "aarch64-linux-gnu"):
+            with self.subTest(target=target):
+                ir = subprocess.check_output(
+                    ["clang", "--target=" + target, "-g", "-O2", "-S", "-emit-llvm",
+                     "-x", "c", "-", "-o", "-"], text=True, input=c)
+                self.assertEqual([i["field"] for i in geps(ir)], [
+                    dict(struct="node", path=["slot[2]"], offset_bits=192, via="dbg_load"),
+                    dict(struct="cell", path=["n"], offset_bits=32, via="dbg_load")])
+
     def test_assignment_storage(self):
         legacy = ("call void @llvm.dbg.assign(metadata i1 undef, metadata !13, "
                   "metadata !DIExpression(), metadata !25, metadata ptr %p, "

@@ -68,11 +68,11 @@ private def replay (root tmp : System.FilePath) (proofs : Array String) : IO Uni
   if result.exitCode != 0 || !result.stdout.contains "Flow audit passed" then
     throw (IO.userError s!"Flow certificate replay failed:\n{result.stdout}\n{result.stderr}")
 
-private def check (root tmp work summaryPath : System.FilePath) (units : Nat)
-    (report : Bool) : IO UInt32 := do
+private def check (root tmp asmPath flowPath : System.FilePath) (units : Nat)
+    (report : Bool) : IO (UInt32 × String) := do
   let input ← IO.FS.Handle.mk (tmp / "functions.jsonl") .read
-  let sites ← IO.FS.Handle.mk (work / "asm.jsonl") .write
-  let results ← IO.FS.Handle.mk (work / "flow.jsonl") .write
+  let sites ← IO.FS.Handle.mk asmPath .write
+  let results ← IO.FS.Handle.mk flowPath .write
   let mut functions := 0
   let mut assembly := 0
   let mut unknown := 0
@@ -106,15 +106,30 @@ private def check (root tmp work summaryPath : System.FilePath) (units : Nat)
         pure "balanced"
     results.putStrLn (Json.mkObj (("verdict", toJson verdict) :: key)).compress
   replay root tmp proofs
-  if checked == 0 then throw (IO.userError "no verified Flow certificates")
-  let ok := findings == 0
-  let label := if report then "Flow report" else if ok then "verify ok" else "verify failed"
+  sites.flush
+  results.flush
+  let ok := checked > 0 && (report || findings == 0)
+  let label := if !ok then "verify failed" else if report then "Flow report" else "verify ok"
   let summary := s!"{label}: {units} targets, {functions} functions, {checked} kernel-checked Flow certificates, {findings} findings"
   let asmInfo := s!"{assembly} inline assembly sites ({unknown} unknown), no ISA contracts discharged"
   IO.println summary
   IO.println asmInfo
-  IO.FS.writeFile summaryPath s!"# klean LLVM\n\n{summary}\n\n{asmInfo}\n"
-  return if report || ok then 0 else 1
+  let mut md := s!"# klean LLVM\n\n{summary}\n\n{asmInfo}\n"
+  if checked == 0 then
+    IO.eprintln "no verified Flow certificates"
+    md := md ++ "\nNo verified Flow certificates. Both modes require at least one.\n"
+  return (if ok then 0 else 1, md)
+
+private def removeReport (path : System.FilePath) : IO Unit := do
+  try IO.FS.removeFile path
+  catch
+    | .noFileOrDirectory .. => pure ()
+    | e => throw e
+
+/-- Invalidate the previous run before config parsing, even on a backend change. -/
+def clearReports (work : System.FilePath) : IO Unit := do
+  removeReport (work / "asm.jsonl")
+  removeReport (work / "flow.jsonl")
 
 def verify (root project work db : System.FilePath) (targets : List String) (report : Bool) : IO UInt32 := do
   IO.FS.createDirAll work
@@ -131,6 +146,25 @@ def verify (root project work db : System.FilePath) (targets : List String) (rep
     let some units := result.stdout.trimAscii.toString.toNat?
       | throw (IO.userError "missing LLVM extraction count")
     if units == 0 then throw (IO.userError "no LLVM targets")
-    check root tmp work summary units report
+    -- Keep provisional verdicts private until the last shard passes replay.
+    -- Stage beside the outputs since the system temp directory can be on
+    -- another filesystem. Publish the summary last.
+    let suffix := s!"{← IO.Process.getPID}.tmp"
+    let asmPath := work / "asm.jsonl"
+    let flowPath := work / "flow.jsonl"
+    let asmTmp := asmPath.addExtension suffix
+    let flowTmp := flowPath.addExtension suffix
+    try
+      let (status, md) ← check root tmp asmTmp flowTmp units report
+      IO.FS.rename asmTmp asmPath
+      IO.FS.rename flowTmp flowPath
+      IO.FS.writeFile summary md
+      return status
+    catch e =>
+      clearReports work
+      throw e
+    finally
+      removeReport asmTmp
+      removeReport flowTmp
 
 end Klean.Frontend.Flow

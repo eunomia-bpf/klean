@@ -59,11 +59,21 @@ Lean toolchain and packages. A successful run appends the report to the job
 summary and sets `steps.proofs.outputs.summary` to the workspace-relative
 path. A failed check returns the verifier's exit status.
 
+For LLVM targets the host also needs Python 3.10+ and Clang, or LLVM
+`opt` for explicit IR files. A completed LLVM check sets two additional
+workspace-relative outputs, `steps.proofs.outputs.flow` for the function
+verdicts and `steps.proofs.outputs.asm` for assembly sites. Either file
+can be empty. A check with findings publishes all three paths and still
+fails the step. A later step can use
+`if: ${{ always() && steps.proofs.outputs.flow != '' }}`
+to collect the files. Configuration, extraction and replay errors leave
+the outputs unset.
+
 ### Prebuilt Docker image
 
-Build from the Klean repository with BuildKit. The build runs the ring proof
-offline and discards its generated modules. To repeat it on the host checkout,
-mount the project at `/work`.
+Build from the Klean repository with BuildKit. The build verifies the ring proofs
+and LLVM example offline and discards the generated files. To repeat the
+ring check on the host checkout, mount the project at `/work`.
 
 ```sh
 docker build -t klean-verify:latest .
@@ -73,7 +83,7 @@ docker run --rm --network=none -v "$PWD/examples/ring:/work" klean-verify:latest
 For the Action, set `platform: docker` under `with` and supply the same
 image on the runner, or set `image` to a registry reference. The container
 runs without network access and writes the report and temporary files in
-the mounted project. Run the composite step tests with Python 3.9+ and PyYAML
+the mounted project. Run the composite step tests with Python 3.10+ and PyYAML
 using `python3 examples/ci/test.py` or
 `python3 examples/ci/test.py --image klean-verify:latest`.
 
@@ -167,9 +177,17 @@ targets = ["critical.c"]
 Run from the project root. Use a trusted compilation database with Clang
 `command` or `arguments` entries. The verifier replays each selected C command
 in its recorded directory, sends IR to stdout and strips Kbuild dependency
-outputs. Set `targets = []` for every C entry. Explicit C targets match the
-database file spelling or a path from the project root. An all-`.ll` list
-instead reads those files directly through LLVM `opt` without a database.
+outputs. It checks that Clang's IR `source_filename` matches the selected
+input. A file passed only through `-include` cannot supply that match.
+An all-`.ll` list reads those files directly through LLVM `opt` without a
+database.
+
+Set `targets = []` to check every C entry. Explicit C targets resolve from
+the project root. If the file does not exist there, the exact `file` spelling
+in the database can select a single source path. For example, if two build
+directories each record `unit.c`, use `left/unit.c` or `right/unit.c` to
+disambiguate. The verifier keeps the source symlink name for relative
+includes and checks every recorded build configuration of a selected path.
 
 For a Linux build, point `KLEAN_LLVM_BUILD_DIR` at the directory containing
 `compile_commands.json`. This also selects LLVM for a discovery config with
@@ -197,6 +215,13 @@ does not cover C functional correctness, lock identity or assembly semantics.
 See `.klean/work/verify/flow.jsonl` for function verdicts and
 `.klean/work/verify/asm.jsonl` for `EnvSpec.Asm.Site` obligations, including
 unknown templates. Generated Lean shards live only for the run.
+
+Each `verify` run clears the previous summary and JSONL reports before
+reading the configuration, including when switching backends. Save reports
+you want to keep before rerunning. LLVM publishes the JSONL files only
+after all generated proofs pass replay and AxiomGate. If no graph can be
+certified, the completed report shows why the check failed and both modes
+return a nonzero exit status.
 
 ## License
 

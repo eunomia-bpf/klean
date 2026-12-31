@@ -16,13 +16,10 @@ ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
 import kernel_extract as llvm
 import kernel_flow as flow
+import procfs
+from procfs import branch, call, load, phi, require, test, val
 
 SPEC = tomllib.loads((HERE / "snapshot.toml").read_text())
-
-
-def require(condition, reason):
-    if not condition:
-        raise ValueError(reason)
 
 
 def paths(fn):
@@ -168,8 +165,10 @@ def ioctl_layout(text):
     ops = re.search(r"^@snapshot_ops = internal constant %struct.proc_ops [{] (.*) }", text, re.M)
     require(ops, "missing proc_ops")
     slots = [s.strip() for s in llvm.split_top(ops[1])]
-    require(slots[0] == "i32 0" and slots[-3:] ==
-            ["ptr @snapshot_ioctl", "ptr @commands", "i32 1"], "ioctl bindings")
+    require(slots == SPEC["entry"]["slots"] and slots[0] == "i32 0" and slots[-3:] ==
+            ["ptr @snapshot_ioctl", "ptr @commands", "i32 1"], "proc_ops initializer")
+    for index, name in enumerate(SPEC["entry"]["members"]):
+        require(debug.typed_path("%struct.proc_ops", [index]) == ([name], 64 * index), name)
     for index, name, offset in ((-3, "proc_ioctl_buf", "method"), (-2, "proc_ioctl_args", "table"),
                                 (-1, "proc_nr_ioctl_args", "count")):
         path = debug.typed_path("%struct.proc_ops", [len(slots) + index])
@@ -216,15 +215,6 @@ def module(text):
     [writes] = {tuple(w) for _, w in ioctl}
     return (errors, success, exit_trace, timer, hook, [t for t, _ in ioctl],
             command % 2**32, size_in, size_out, list(writes))
-
-
-def branch(fn, index, value):
-    """Keep true and false successors distinct even when Flow sorts edges."""
-    blocks = fn["blocks"]
-    labels = ["%" + label for label, _ in blocks]
-    term = blocks[index][1][-1]
-    require(term["op"] == "cbr" and term["cond"] == value["result"], term)
-    return labels.index(term["t"]), labels.index(term["f"])
 
 
 def comparison(fn, index, value, pred, ty="i32"):
@@ -332,32 +322,12 @@ def buffer_flow(fn, ptr):
            for line in fn["body"] if line.lstrip().startswith("%") and " = " in line}
     true_edges = []
 
-    def val(ins):
-        return ins["result"]
-
-    def load(ins, base, ty="ptr", align=8):
-        require(ins["op"] == "load" and
-                ins["raw"] == f"load {ty}, ptr {base}, align {align}", ins)
-
     def field(addr, ins, base, name, ty="ptr", align=8):
-        require(addr["op"] == "gep" and addr["elem"] == "i8" and addr["base"] == base
-                and addr["steps"] == [("i64", str(spec[name]))], addr)
+        procfs.gep(addr, base, spec[name])
         load(ins, val(addr), ty, align)
-
-    def test(ins, pred, ty, lhs, rhs):
-        require(ins["op"] == "icmp" and ins["pred"] == pred and ins["ty"] == ty and
-                ins["lhs"] == lhs and ins["rhs"] == rhs, ins)
 
     def guard(index, cond):
         true_edges.append((index, branch(fn, index, cond)[0]))
-
-    def phi(ins, ty, incoming):
-        want = [(v, "%" + fn["blocks"][b][0]) for b, v in incoming.items()]
-        require(ins["op"] == "phi" and ins["ty"] == ty and
-                sorted(ins["incoming"]) == sorted(want), ins)
-
-    def call(ins, name, args):
-        require(ins["op"] == "call" and ins["callee"] == name and ins["args"] == args, ins)
 
     require(fn["ptypes"] == ["ptr", "i32", "i64"] and fn["ret"] == "i64", fn["header"])
     file, cmd, arg = fn["pnames"]
@@ -375,7 +345,7 @@ def buffer_flow(fn, ptr):
     test(found, "eq", "i32", val(first), cmd)
     guard(7, found)
     index, inc, end, _ = blocks[9]
-    phi(index, "i64", {7: "0", 10: val(inc)})
+    phi(fn, index, "i64", {7: "0", 10: val(inc)})
     require(inc["op"] == "add" and inc["ty"] == "i64" and inc["lhs"] == val(index)
             and inc["rhs"] == "1", inc)
     test(end, "eq", "i64", val(inc), val(count))
@@ -393,7 +363,7 @@ def buffer_flow(fn, ptr):
             addr, value = blocks[b][start + offset:start + offset + 2]
             field(addr, value, val(base), name, "i32", 4)
             incoming[b] = val(value)
-        phi(merged, "i32", incoming)
+        phi(fn, merged, "i32", incoming)
     call(size, "llvm.umax.i32", [val(in_size), val(out_size)])
     test(zero, "eq", "i32", val(size), "0")
     guard(13, zero)
@@ -406,7 +376,7 @@ def buffer_flow(fn, ptr):
     test(skip, "eq", "i32", val(in_size), "0")
     guard(15, skip)
     buf = blocks[18][0]
-    phi(buf, "ptr", {13: "null", 15: val(alloc), 17: val(alloc)})
+    phi(fn, buf, "ptr", {13: "null", 15: val(alloc), 17: val(alloc)})
 
     reload, method, target, null, select, invoke, drop, ok, nonzero, both, _ = blocks[22]
     load(reload, val(slot))
@@ -431,10 +401,10 @@ def buffer_flow(fn, ptr):
     guard(24, complete)
 
     release, status, null, error, bypass, _ = blocks[26]
-    phi(release, "ptr", {b: val(alloc if b in (16, 17) else buf)
-                         for b in (16, 17, 19, 21, 23, 24, 25)})
-    phi(status, "i64", {16: "-14", 17: "-14", 19: "-25", 21: "-25",
-                        23: "-14", 24: "-14", 25: val(invoke)})
+    phi(fn, release, "ptr", {b: val(alloc if b in (16, 17) else buf)
+                             for b in (16, 17, 19, 21, 23, 24, 25)})
+    phi(fn, status, "i64", {16: "-14", 17: "-14", 19: "-25", 21: "-25",
+                            23: "-14", 24: "-14", 25: val(invoke)})
     test(null, "eq", "ptr", val(release), "null")
     require(raw[val(error)] == f"icmp ugt ptr {val(release)}, inttoptr (i64 -4096 to ptr)", error)
     require(raw[val(bypass)] == f"or i1 {val(null)}, {val(error)}", bypass)
@@ -442,8 +412,8 @@ def buffer_flow(fn, ptr):
     free, _ = blocks[27]
     call(free, spec["release"], [val(release)])
     result, ret = blocks[28]
-    phi(result, "i64", {0: "-25", 2: "-25", 4: "-25", 6: "-25", 11: "-25", 12: "-25",
-                        14: "-12", 26: val(status), 27: val(status)})
+    phi(fn, result, "i64", {0: "-25", 2: "-25", 4: "-25", 6: "-25", 11: "-25", 12: "-25",
+                            14: "-12", 26: val(status), 27: val(status)})
     require(ret["op"] == "ret" and ret["v"] == val(result), ret)
     return true_edges
 
@@ -451,6 +421,7 @@ def buffer_flow(fn, ptr):
 def kernel(build, out):
     """Re-emit only the three reviewed translation units, without in-tree deps."""
     database = json.loads((build / "compile_commands.json").read_text())
+    generic = {}
     for source, expected in SPEC["kernel"].items():
         [entry] = [e for e in database if e["file"].endswith("/" + source)]
         args = [t for t in shlex.split(entry["command"]) if not t.startswith("-Wp,-MMD")]
@@ -467,7 +438,10 @@ def kernel(build, out):
                              if t.strip() and not t.strip().startswith("#"))
             require(hashlib.sha256(body.encode()).hexdigest() == expected[name],
                     f"review {source}:{name} before reusing its contract")
-            if name == "proc_reg_unlocked_ioctl":
+            if source == "fs/proc/generic.c":
+                generic[name] = fn
+            elif name == "proc_reg_unlocked_ioctl":
+                dispatch = procfs.dispatch_mask(fn, SPEC["dispatch"])
                 regions = SPEC["dispatch"]["pin_regions"]
                 ptr = SPEC["dispatch"]["entry_ptr"]
                 [pin] = {pin_loop(fn, r, ptr) for r in regions}
@@ -497,6 +471,7 @@ def kernel(build, out):
         require(found == expected.keys(), source)
     values = ", ".join(map(str, (*pin, *drop, *wait)))
     return "\n".join([flow.lean_cfg("proc", graph), removal,
+                      procfs.project(generic, SPEC, dispatch),
                       f"def routing : Buffer.Routing := ⟨cfg_proc, {tests}⟩",
                       f"def extracted : Rundown.Protocol := ⟨cfg_removal, {values}⟩"])
 
@@ -548,7 +523,10 @@ def compile_case(build, out, case, linked, symbols):
 
 
 def certificate(graph, cases):
-    lines = ["import Buffer", "import Rundown", "open Snapshot Klean.Flow", graph,
+    lines = ["import Buffer", "import Entry", "open Snapshot Klean.Flow", graph,
+             "theorem register_match : registration = Entry.register := by decide",
+             "theorem subtree_match : subtree = Entry.remove := by decide",
+             "theorem masks_match : masks = Entry.bits := by decide",
              "theorem proc_match : cfg_proc = dispatch := by decide",
              "theorem routing_match : routing = Buffer.reviewed := by decide",
              "theorem protocol_match : extracted = Rundown.reviewed := by decide",
@@ -557,6 +535,30 @@ def certificate(graph, cases):
   rw [protocol_match] at r exit ⊢
   exact Rundown.returned r exit"""]
     names = ["proc_match", "routing_match", "protocol_match", "removal_safe"]
+    names.extend(["register_match", "subtree_match", "masks_match", "register_result",
+                  "unload_result"])
+    lines.append("""theorem register_result {force ds t}
+    (path : Entry.run registration (Entry.setup masks force) 0 [] ds = some (59,t)) :
+    t = Entry.published ∨ t = Entry.duplicate ∨ t = Entry.failed := by
+  rw [register_match, masks_match] at path
+  exact Entry.registered path
+
+theorem unload_result {force init exit t n}
+    (success : Entry.run registration (Entry.setup masks force) 0 [] init = some (59,t))
+    (nonnull : t.getLast? = some "entry")
+    {u} (path : Entry.run subtree (Entry.leaf masks force) 0 [] exit = some (18,u))
+    (done : Entry.Returned extracted u n) :
+    t = Entry.published ∧ Entry.flags masks force &&& masks.dispatch ≠ 0 ∧
+    Entry.flags masks force &&& masks.permanent = 0 ∧ u = Entry.removed ∧ n = 0 := by
+  rw [subtree_match, masks_match] at path
+  rw [protocol_match] at done
+  rw [masks_match]
+  have h := Entry.dispatch_enabled force
+  refine ⟨?_, h.1, h.2, Entry.drained path done⟩
+  rcases register_result success with ok | rfl | rfl
+  · exact ok
+  · contradiction
+  · contradiction""")
     for case, (digest, data) in cases.items():
         errors, success, exit_trace, timer, hook, reads, cmd, size_in, size_out, writes = data
         exit_ref = "leak" if case == "leak" else "unload"
@@ -626,7 +628,7 @@ def main():
     lean_path = subprocess.check_output(["lake", "env", "printenv", "LEAN_PATH"],
                                         cwd=ROOT, text=True).strip()
     env = dict(os.environ, LEAN_PATH=str(out) + os.pathsep + lean_path)
-    for name in ("Snapshot", "Rundown", "Buffer"):
+    for name in ("Snapshot", "Rundown", "Buffer", "Entry"):
         subprocess.run(["lean", "-o", out / f"{name}.olean", f"{name}.lean"],
                        cwd=HERE, env=env, check=True)
     subprocess.run(["lean", proof], cwd=ROOT, env=env, check=True)

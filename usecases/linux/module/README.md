@@ -24,8 +24,8 @@ python3 usecases/linux/module/replay.py "$BUILD" "$out"
 ```
 
 To check the standalone statements without a kernel tree, compile
-`Snapshot` for the import in `Buffer`. These files are outside the default
-Lake library targets.
+`Snapshot` and `Rundown` for the imports in `Buffer` and `Entry`.
+These files are outside the default Lake library targets.
 
 ```sh
 out="$(mktemp -d)"
@@ -33,7 +33,8 @@ export LEAN_PATH="$out:$(lake env printenv LEAN_PATH)"
 cd usecases/linux/module
 lean -o "$out/Snapshot.olean" Snapshot.lean
 lean Buffer.lean
-lean Rundown.lean
+lean -o "$out/Rundown.olean" Rundown.lean
+lean Entry.lean
 ```
 
 The tested kernel was Linux 7.4.0+ at
@@ -85,6 +86,24 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
   failure of the second pin. A nonzero copy residue returns `-EFAULT`.
   Concrete walks cover both copy outcomes and show how reversing the
   residue test would hide a short copy.
+- **Procfs registration.** Replay follows `proc_create` through the
+  regular-file check, allocation, initialization of the empty child tree
+  and store of `snapshot_ops`. It checks all 17 operation slots, the flag
+  phis on the selected path, and the node and link operands of insertion.
+  `Entry.lean` checks the 60-block `proc_register` graph for both values
+  of the inherited force-lookup bit. The tree search can take arbitrarily
+  many steps. Failure to allocate an inode number frees the entry.
+  A duplicate unlocks, releases the number and frees the entry. Only
+  insertion followed by unlock returns the entry. Its flags enable the
+  dispatcher and leave the permanent bit clear.
+- **Leaf teardown.** Replay follows the saved pointer into `proc_remove`,
+  the write lock and the 19-block `__remove_proc_subtree` graph. It checks
+  the empty-node test, parent tree, first loop phi and child test. For a
+  still-linked leaf, every returning walk erases the node, drops the lock,
+  calls `proc_entry_rundown` on that very entry and then calls `pde_put`.
+  The combined theorem applies the counter result only when the trace
+  actually calls rundown. Swapping the empty-node successors allows a
+  return with just an unlock and one outstanding pin.
 - **Procfs removal.** For a removable entry, replay follows both inlined
   pin loops, including each failed compare-exchange's old value, through
   the signed retry guard. It checks the matching `pde_unpin` decrement
@@ -110,8 +129,8 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
 ## Trust boundary
 
 `Replay.lean` records the projected evidence and names each module build
-theorem with the SHA-256 of its artifact. AxiomGate checks 37 standalone
-statements and ten fresh projection theorems. Only after replay and a final
+theorem with the SHA-256 of its artifact. AxiomGate checks 45 standalone
+statements and 15 fresh projection theorems. Only after replay and a final
 digest comparison does the script write `verified.sha256`. Keep the digest
 with a trusted build record. The digest identifies the checked bytes. It
 does not authenticate their origin.
@@ -121,7 +140,8 @@ Kbuild, the compiler, the extractor, the projection and the link between IR
 and machine code remain trusted. The script compares the two compilation
 commands and checks reviewed kernel function bodies for drift. The dispatcher
 proof assumes the same registered operations and descriptor for the two
-successful pins, with stable contents during each pin. A successful allocation supplies a valid, non-error pointer
+successful pins, with stable contents during each pin. A successful
+allocation supplies a valid, non-error pointer
 to the requested extent until freed. The copy primitive respects the
 supplied length and reports uncopied bytes. A short copy may already have
 transferred a prefix. The proof covers the entire requested range.
@@ -131,9 +151,12 @@ nonpermanent entry with one removal, fewer than 2³¹ simultaneous pins and
 one release per held pin. It assumes linearizable x86 atomic operations
 and coherent counter loads. The ghost count represents outstanding pins,
 including other users of the same protocol. The proof does not establish
-eventual progress or the scheduler's wakeup behavior. Replay checks the
-call edges from `proc_remove` through `__remove_proc_subtree` to
-`proc_entry_rundown`. Applying the result to this module assumes removal
-reaches rundown for the registered entry and that its flags stay stable.
-Notifier and timer draining remain contracts. Arbitrary indirect calls,
-user address validity and the full kernel are outside this proof.
+eventual progress or the scheduler's wakeup behavior.
+
+The entry proof assumes zeroed fresh storage, valid inode allocation,
+the kernel tree and locking contracts, and stable mode, flags and operations
+after publication. No other caller removes the leaf or inserts children.
+The proof tracks the entry passed between calls. It does not verify tree
+balancing, name ordering, file-to-inode lookup or the internals of
+`pde_put`. Notifier and timer draining remain contracts. Arbitrary indirect
+calls, user address validity and the full kernel are outside this proof.

@@ -1,4 +1,5 @@
 import Klean.Isa
+import Solver.EndToEnd
 import Klean.BpfLean
 import Klean.BpfLeanReal
 import SafeCompCert.Testing.ResOK
@@ -37,10 +38,22 @@ theorem reserveResult (cons prod : Nat) (h : cons ≤ prod) (s : State) :
   (callHelper_reg0 (o := availOracle cons prod) (s := s) (k := .ringbufReserve)
     (id := 0) (v := ringHelperAvail cons prod) (t := s)).trans (ringHelperAvail_le h)
 
+open Solver.EndToEnd in
+theorem closureCertificate :
+    checkClosure [Node.mk true #[.function 0]].toArray ⟨Array.replicate 1 true, #[]⟩ = true := by
+  apply checkFullClosure_sound
+  decide +kernel
+
+open Solver.EndToEnd in
+theorem shrinkLedger (before after : TcbLedger) (h : checkMonotonic before after = true)
+    (i : Nat) (leaf : Leaf) (present : after.lookup i = some leaf) :
+    before.lookup i = some leaf := checkMonotonic_sound h present
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult] do
+  for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult,
+      ``closureCertificate, ``shrinkLedger] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

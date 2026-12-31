@@ -14,44 +14,56 @@
   "counts": {
     "sites": 22069,
     "emptyMemoryClobber": 4427,
-    "x86lean": 11365,
+    "x86lean": 11641,
     "LNSym": 0,
-    "PrivAsmTCB": 6277
+    "PrivAsmTCB": 6001
   },
   "through_first_callbr": {
     "sites": 20436,
     "emptyMemoryClobber": 4194,
-    "x86lean": 10902,
+    "x86lean": 11172,
     "LNSym": 0,
-    "PrivAsmTCB": 5340
+    "PrivAsmTCB": 5070
   },
   "targets": {
     "i386-unknown-linux-code16": 66,
     "x86_64-unknown-linux-gnu": 22003
   },
   "x86_groups": {
-    "other": 2146,
+    "other": 2422,
     "gs": 5766,
     "lock": 3453
   },
   "tcb_reasons": {
     "target": 66,
-    "unsupported": 1962,
+    "unsupported": 1715,
     "control-register": 52,
-    "implicit-width": 167,
-    "operands": 54,
+    "operands": 98,
     "callbr": 672,
     "sti": 375,
     "cli": 299,
     "alternatives": 534,
     "empty-other": 45,
     "call": 1469,
+    "implicit-width": 111,
     "rdmsr": 229,
     "wrmsr": 302,
-    "sfence": 4,
-    "mfence": 13,
     "empty-with-operands": 32,
     "cmpxchg16b": 2
   },
-  "certificates": 87
+  "certificates": 91,
+  "previous_counts": {
+    "sites": 22069,
+    "emptyMemoryClobber": 4427,
+    "x86lean": 11365,
+    "LNSym": 0,
+    "PrivAsmTCB": 6277
+  },
+  "reduction": {
+    "sites": 276,
+    "pause": 247,
+    "fences": 17,
+    "typed_implicit_width": 12,
+    "previous_supported_regressions": 0
+  }
 }

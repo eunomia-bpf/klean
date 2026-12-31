@@ -66,9 +66,9 @@ class DischargeTest(unittest.TestCase):
                             "--mapping", index, "--lean-dir", work], check=True)
             data = json.loads(report.read_text())
             self.assertEqual(data["counts"], {"sites": 19, "emptyMemoryClobber": 1,
-                                              "x86lean": 9, "LNSym": 4, "PrivAsmTCB": 5})
+                                              "x86lean": 10, "LNSym": 4, "PrivAsmTCB": 4})
             self.assertEqual(data["through_first_callbr"]["sites"], 17)
-            self.assertEqual(data["certificates"], 12)
+            self.assertEqual(data["certificates"], 13)
             mapped = [json.loads(line) for line in index.read_text().splitlines()]
             self.assertEqual(len(mapped), len(rows))
             self.assertEqual(mapped[2]["instruction"], mapped[3]["instruction"])
@@ -95,6 +95,40 @@ class DischargeTest(unittest.TestCase):
         self.assertEqual(D.lower(dependent), "empty-with-operands")
         self.assertEqual(D.lower(dict(barrier, successors=["%jump"])), "callbr")
         self.assertNotEqual(D.lower(dict(barrier, result="%v")), D.BARRIER)
+
+    def test_typed_implicit_width_and_hints(self):
+        snippets = [
+            ('%a = call i32 asm "add $1,$0", "=r,r,0"(i32 %v, i32 0)', "addl %edx, %ecx"),
+            ('call void asm "inc $0", "=*m,*m"(ptr elementtype(i16) %p, ptr elementtype(i16) %p)', "incw (%rsi)"),
+            ('call void asm "add ${1:k},$0", "=*m,r,*m"(ptr elementtype(i32) %p, i32 %v, ptr elementtype(i32) %p)', "addl %edx, (%rsi)"),
+            ('%a = call i64 asm "mov $1,$0", "=r,r"(i64 3)', "movq %rdx, %rcx"),
+        ]
+        cases = []
+        for snippet, expected in snippets:
+            row, = extract(snippet)
+            case = D.lower(row)
+            self.assertIsInstance(case, D.Case)
+            self.assertEqual(case.asm, expected)
+            cases.append(case)
+        for hint in ("mfence", "sfence", "lfence", "pause"):
+            row, = extract(f'call void asm sideeffect "{hint}", "~{{memory}}"()')
+            case = D.lower(row)
+            self.assertEqual(case.op, f".hintop .{hint}")
+            cases.append(case)
+        with tempfile.TemporaryDirectory() as tmp:
+            entries = [(f"typed{i}", case, D.encode(case, "llvm-mc")) for i, case in enumerate(cases)]
+            D.check_shard(entries, Path(tmp) / "Typed.lean")
+
+    def test_implicit_width_rejects_ambiguity(self):
+        for snippet in (
+            'call void asm "inc $0", "=*m"(ptr %p)',
+            'call void asm "add $1,$0", "=*m,i"(ptr %p, i32 1)',
+            '%a = call i64 asm "add $1,$0", "=r,r"(i32 %v)',
+            '%a = call i64 asm "mov $1,$0; nop", "=r,r"(i64 3)',
+            'call void asm "mfence; nop", ""()',
+        ):
+            row, = extract(snippet)
+            self.assertIsInstance(D.lower(row), str)
 
     def test_literal_backslash_precedes_hex_escape(self):
         row, = extract(r'call void asm "a\\0Ab\0A\09\\reg", ""()')

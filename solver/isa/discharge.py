@@ -218,6 +218,43 @@ def effect(op, size, dst, src):
     return "\n    ".join(bindings + [f"dataOf (X86.step INSTR u) = {rhs} := {proof}"])
 
 
+def implicit_width(tokens, site):
+    """Infer one data width from typed LLVM operands and register views.
+
+    Address-register widths and immediate integer widths do not determine the
+    memory access width. Ambiguous or conflicting data widths remain open.
+    """
+    widths = set()
+    constraints = site["constraints"].split(",")
+    arguments = {}
+    args = iter(site["operands"])
+    for i, constraint in enumerate(constraints):
+        if constraint.startswith(("!", "~")) or (constraint.startswith("=") and "*" not in constraint):
+            continue
+        arguments[i] = next(args, "")
+    for token in tokens:
+        token = re.sub(r"^%(?:gs|fs):", "", token)
+        if not SLOT.fullmatch(token):
+            for suffix in SIZES:
+                if any(token == register(name, suffix, 0).text for name in ("ax", *REGS)):
+                    widths.add(suffix)
+            continue
+        i, view, constraint = slot(token, site)
+        if view in ("b", "w", "k", "q"):
+            widths.add({"k": "l"}.get(view, view))
+        elif view is not None:
+            continue
+        elif constraint == "*m":
+            if m := re.match(r"ptr elementtype\(i(8|16|32|64)\)", arguments.get(i, "")):
+                widths.add({8: "b", 16: "w", 32: "l", 64: "q"}[int(m[1])])
+        elif "r" in constraint or "q" in constraint:
+            ty = site["signature"] if constraints[i].startswith("=") else arguments.get(i, "").split(" ")[0]
+            if ty in ("i8", "i16", "i32", "i64", "ptr"):
+                widths.add({"i8": "b", "i16": "w", "i32": "l", "i64": "q", "ptr": "q"}[ty])
+    require(len(widths) == 1, "implicit-width")
+    return widths.pop()
+
+
 def x86(site, text):
     lock = re.match(r"lock(?:\s*;\s*|\s+)", text)
     if lock:
@@ -226,9 +263,7 @@ def x86(site, text):
     require(len(parts) == 2, "unsupported")
     mnemonic, args = parts
     if mnemonic in X86_OPS:
-        width = {"i8": "b", "i16": "w", "i32": "l", "i64": "q", "ptr": "q"}
-        suffix = width.get(site["signature"])
-        require(suffix and mnemonic in (*SCAN, "bswap"), "implicit-width")
+        suffix = implicit_width([arg.strip() for arg in args.split(",")], site)
     else:
         mnemonic, suffix = mnemonic[:-1], mnemonic[-1]
         require(mnemonic in X86_OPS and suffix in SIZES, "unsupported")
@@ -373,6 +408,8 @@ def lower(site):
             return arm(site, text)
         if arch != "x86_64":
             return "target"
+        if text in ("mfence", "sfence", "lfence", "pause"):
+            return Case(arch, text, f".hintop .{text}")
         if system := re.search(r"\b(?:rdmsr|wrmsr|cli|sti|[msl]fence)\b|%cr\d+", text):
             return "control-register" if system[0].startswith("%cr") else system[0]
         if re.match(r"callq?\s", text):

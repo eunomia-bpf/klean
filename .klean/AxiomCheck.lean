@@ -1,5 +1,7 @@
 import Solver.AxiomGate
 import Solver.Flow
+import Solver.EndToEnd
+import Solver.Isa.AsmDischarge
 import Solver.FlowCheck
 import Solver.Llvm.Summary
 import Solver.Llvm.Equiv
@@ -23,6 +25,15 @@ open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
+    ``Solver.EndToEnd.checkFullClosure_sound,
+    ``Solver.EndToEnd.checkLedgerScan_sound,
+    ``Solver.EndToEnd.checkClosure_sound,
+    ``Solver.EndToEnd.reachable_selected,
+    ``Solver.EndToEnd.reachable_safe,
+    ``Solver.EndToEnd.reachable_assumption,
+    ``Solver.EndToEnd.checkMonotonic_sound,
+    ``Solver.EndToEnd.monotonic_trans,
+    ``Klean.Isa.IsaDischarge.x86Hint,
     ``Klean.Flow.checkInv_sound,
     ``Klean.Flow.checkInv_step,
     ``Klean.Flow.checkInv_exit,

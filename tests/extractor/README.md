@@ -224,3 +224,23 @@ The mapping from IR to actions is trusted. For example, the sample pack
 does not account for saved interrupt flags, conditional restoration or
 the initial hardware state. An inconclusive projection alone establishes
 no source defect.
+
+## Sequential hints and typed implicit widths
+
+The replay also handles x86-64 `pause`, `mfence`, `sfence` and `lfence` using
+`X86.Op.hintop`. `Solver.Isa.AsmDischarge.x86Hint` states the arbitrary live-state
+contract: only RIP advances. This is a single-core architectural-state statement;
+inter-core fence ordering remains outside its scope.
+
+Suffixless supported arithmetic, moves and bit operations infer a unique width
+from LLVM scalar result/input types, memory `elementtype` annotations or explicit
+register views. Address widths and immediate types alone cannot supply a memory
+access width. Ambiguous, conflicting and compound templates stay unsupported.
+Canonical allocation, relocations and enclosing C contracts retain the trust
+boundary described above.
+
+The current Linux snapshot has the same input digest and 22,069 sites as the
+previous report. Replay reduces `PrivAsmTCB` from 6,277 to 6,001: 247 `pause`,
+17 fences and 12 typed implicit-width sites. No previously supported site regresses.
+`previous_counts` retains the original totals. These figures count sequential
+ISA coverage, not complete function verification.

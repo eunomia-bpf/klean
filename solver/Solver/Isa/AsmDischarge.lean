@@ -24,6 +24,14 @@ theorem x86_append {p q : List Instr} {f g : Cpu → Cpu}
   rw [X86.run_append, ep]
   exact hq _ hf
 
+/-- Fences preserve single-core architectural data and advance RIP. This
+contract makes no claim about inter-core visibility or weak-memory ordering. -/
+theorem x86Hint (kind : HintKind) (len : Nat) :
+    x86 [⟨.hintop kind, len⟩] fun s => s.advance len := by
+  apply x86_one
+  intro s h
+  exact ⟨by simp [step, h, Cpu.advance, Cpu.setRip], h⟩
+
 theorem emptyMemoryClobber : x86 [] id := fun _ h => ⟨rfl, h⟩
 
 /-- Decode the exact word. A successful decode alone does not exclude an

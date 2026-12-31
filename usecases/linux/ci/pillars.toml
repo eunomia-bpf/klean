@@ -1,0 +1,12 @@
+[module]
+init_exit_pair = ["init_module", "cleanup_module"]
+acquire = "misc_register"
+release = "misc_deregister"
+
+[livepatch]
+pair = ["previous", "replacement"]
+
+[kfunc]
+caller = "use_task"
+acquire = "bpf_task_acquire"
+release = "bpf_task_release"

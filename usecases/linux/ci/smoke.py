@@ -1,0 +1,364 @@
+"""Exercise the Linux fixtures using Clang, Python and optionally Lean."""
+
+import argparse
+import json
+from pathlib import Path
+import shlex
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from unittest.mock import patch
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "scripts"))
+import compare
+import verify
+from cross_config import idr, replay
+import kernel_extract
+
+
+def check_sequence(directory):
+    # Dry-run the build commands without a kernel checkout or network access.
+    root = directory / "fresh"
+    profiles = list(verify.PIN["fragments"])
+    with patch.object(verify, "run") as run, patch.object(verify, "check_source"):
+        builds = verify.build_profiles(root, profiles, 2)
+        for index, (name, build) in enumerate(zip(profiles, builds, strict=True)):
+            assert build == (root / "linux", root / "build", name)
+            commands = [call.args for call in run.call_args_list]
+            fetches = [cmd for cmd in commands if "fetch" in cmd]
+            if index == 0:
+                assert len(fetches) == 1 and fetches[0][-1] == verify.PIN["commit"]
+            else:
+                assert not fetches
+            targets = [cmd[-1] for cmd in commands if cmd[0] == "make"]
+            assert targets == (["mrproper"] if index else []) + [
+                "tinyconfig", "olddefconfig", "bzImage"
+            ]
+            merge = root / "linux/scripts/kconfig/merge_config.sh"
+            assert (merge, "-m", ".config", *verify.profile_fragments(name)) in commands
+            assert commands[-1][-2:] == ("-d", root / "build")
+            run.reset_mock()
+        with unittest.TestCase().assertRaisesRegex(ValueError, "new directory"):
+            next(verify.build_profiles(root, profiles, 2))
+        run.assert_not_called()
+
+
+def check_profiles(directory, lean):
+    reports = []
+    header = directory / "include/generated/autoconf.h"
+    header.parent.mkdir(parents=True)
+    config = directory / ".config"
+    checks = unittest.TestCase()
+    for profile in verify.PIN["fragments"]:
+        options = {}
+        for path in verify.profile_fragments(profile):
+            options.update(verify.settings(path))
+        if profile != "bpf-seccomp-net":
+            del options["CONFIG_SECCOMP_FILTER"]
+        options = {k: v for k, v in options.items() if v != "n"}
+        config.write_text("".join(f"{k}={v}\n" for k, v in options.items())
+                          + 'CONFIG_TEST=m\nCONFIG_LABEL="test build"\nCONFIG_SIZE=10\n')
+        header.write_text("".join(f"#define {k} {1 if v == 'y' else v}\n"
+                                  for k, v in options.items())
+                          + '#define CONFIG_TEST_MODULE 1\n#define CONFIG_LABEL "test build"\n'
+                          + '#define CONFIG_SIZE 10\n')
+        assert verify.check_config(directory, profile)["profile"] == profile
+        command = ["clang", "-O1", "-include", str(header), "-c", "-o", "locks.o",
+                   str(replay.HERE / "locks.c")]
+        report = replay.extract(directory, options, command)
+        reports.append(report)
+        expected = {"raw_sleep": ["raw"]}
+        if profile == "preempt-rt":
+            expected.update(raw_then_spin=["raw"], irq_then_spin=["irq"])
+            with checks.assertRaisesRegex(ValueError, "unexpected plain operation"):
+                replay.extract(directory, {}, command)
+        assert report["sleep_in_atomic"] == expected
+        if profile == "minimal-boot":
+            with checks.assertRaisesRegex(ValueError, "CONFIG_SMP"):
+                verify.check_config(directory, "up")
+            with checks.assertRaisesRegex(ValueError, "CONFIG_BPF_SYSCALL"):
+                verify.check_config(directory, "no-bpf")
+            with checks.assertRaisesRegex(ValueError, "CONFIG_NET"):
+                verify.check_config(directory, "bpf-seccomp-net")
+    if lean:
+        replay.prove(reports)
+    assert verify.check_config(directory, None)["profile"] is None
+    config.write_text(config.read_text().replace("CONFIG_TEST=m", "CONFIG_TEST=y"))
+    with checks.assertRaisesRegex(ValueError, "CONFIG_TEST"):
+        verify.check_config(directory, None)
+
+
+def check_map_fd(rt):
+    # Same block order as the pinned IR. Only RT merges the unlock sites.
+    take = "call void @_raw_spin_lock_bh(ptr @map_idr_lock)"
+    release = "call void @_raw_spin_unlock_bh(ptr @map_idr_lock)"
+    inc = "%ref = call ptr @__bpf_map_inc_not_zero(ptr %map, i1 true)"
+    if rt:
+        take = """call void @__local_bh_disable_ip(i64 1, i32 512)
+  call void @rt_spin_lock(ptr @map_idr_lock)"""
+        release = """call void @rt_spin_unlock(ptr @map_idr_lock)
+  call void @__local_bh_enable_ip(i64 1, i32 512)"""
+    ir = f"""define void @bpf_map_get_fd_by_id(i1 %cond) {{
+entry:
+  call ptr @memchr_inv(ptr null, i32 0, i64 172)
+  br i1 %cond, label %perm, label %exit
+perm:
+  br i1 %cond, label %flags, label %exit
+flags:
+  br i1 %cond, label %lookup, label %exit
+lookup:
+  {take}
+  %map = call ptr @idr_find(ptr @map_idr, i64 1)
+  %missing = icmp eq ptr %map, null
+  br i1 %missing, label %{"second" if rt else "first"}, label %{"first" if rt else "second"}
+first:
+  {inc if rt else release}
+  br label %{"second" if rt else "error"}
+second:
+  {"%arg = phi ptr [ %ref, %first ], [ inttoptr (i64 -2 to ptr), %lookup ]" if rt else inc}
+  {release}
+  %bad = icmp ugt ptr {"%arg" if rt else "%ref"}, inttoptr (i64 -4096 to ptr)
+  br i1 %bad, label %error, label %create
+error:
+  br label %exit
+create:
+  %fd = call i32 @anon_inode_getfd(ptr null, ptr @bpf_map_fops, ptr {"%arg" if rt else "%ref"}, i32 0)
+  %failed = icmp slt i32 %fd, 0
+  br i1 %failed, label %cleanup, label %exit
+cleanup:
+  call void @bpf_map_put_with_uref(ptr {"%arg" if rt else "%ref"})
+  br label %exit
+exit:
+  ret void
+}}
+"""
+
+    def project(text):
+        fn, = kernel_extract.iter_functions(text)
+        return idr.project_map_fd(fn, rt)
+
+    cfg = project(ir)
+    assert [b for b, a in cfg["actions"] if a == "unlock"] == ([5] if rt else [4, 5])
+    assert (4, 5 if rt else 6) in cfg["edges"]
+    assert cfg["branches"] == [(3, 5, 4) if rt else (3, 4, 5), (5, 6, 7), (7, 8, 9)]
+    for branch in ("%missing", "%bad", "%failed"):
+        line = next(line for line in ir.splitlines() if f"br i1 {branch}," in line)
+        test, yes, no = line.split(", ")
+        with unittest.TestCase().assertRaisesRegex(ValueError, "branch direction"):
+            project(ir.replace(line, f"{test}, {no}, {yes}"))
+    if rt:
+        with unittest.TestCase().assertRaisesRegex(ValueError, "reference result"):
+            project(ir.replace("inttoptr (i64 -2 to ptr)", "null"))
+    for old, new, error in [
+        ("eq ptr %map", "ne ptr %map", "eq guard"),
+        ("i64 -4096", "i64 -4095", "ugt guard"),
+        ("br i1 %bad", "br i1 %cond", "ugt guard"),
+        ("slt i32 %fd", "slt i32 1", "slt guard"),
+        ("slt i32", "ult i32", "slt guard"),
+        (release, "", "call count"),
+        (release, release.replace("@map_idr_lock", "@link_idr_lock"), "lock release"),
+        (inc, inc.replace("%map", "null"), "lookup result"),
+        (inc, inc.replace("%ref", "%other"), "reference result"),
+        ("@bpf_map_fops", "@other", "FD creation"),
+        ("@bpf_map_put_with_uref(ptr %", "@bpf_map_put_with_uref(ptr %bad", "cleanup"),
+    ]:
+        with unittest.TestCase().assertRaisesRegex(ValueError, error):
+            project(ir.replace(old, new, 1))
+    return cfg
+
+
+def check_idr(directory, lean):
+    checks = unittest.TestCase()
+    assert idr.extract(directory, {}, {}) == ({}, None)
+    with checks.assertRaisesRegex(ValueError, "source selection"):
+        idr.extract(directory, {}, {"CONFIG_BPF_SYSCALL": "y"})
+
+    reports = []
+    for rt in (False, True):
+        if rt:
+            take = "call void @rt_spin_lock(ptr @map_idr_lock)"
+            drop = "call void @rt_spin_unlock(ptr @map_idr_lock)"
+        else:
+            take = "%flags = call i64 @_raw_spin_lock_irqsave(ptr @map_idr_lock)"
+            drop = "call void @_raw_spin_unlock_irqrestore(ptr @map_idr_lock, i64 %flags)"
+        ir = f"""define void @bpf_map_free_id(i1 %empty) {{
+entry:
+  br i1 %empty, label %exit, label %remove
+remove:
+  {take}
+  call ptr @idr_remove(ptr @map_idr, i64 1)
+  {drop}
+  br label %exit
+exit:
+  ret void
+}}
+"""
+
+        def project(text):
+            fn, = kernel_extract.iter_functions(text)
+            return idr.project(fn, rt)
+
+        cfg = project(ir)
+        assert cfg["edges"] == [(0, 1), (0, 2), (1, 2)]
+        graphs = {"bpf_map_free_id": cfg}
+        conflicts = idr.atomic_conflicts(rt, graphs)
+        assert conflicts == ({"bpf_map_free_id": [0, 1]} if rt else {})
+        reports.append((rt, graphs, conflicts, check_map_fd(rt)))
+        for before, after, error in [
+            (take, take.replace("@map_idr_lock", "@prog_idr_lock"), "acquisition"),
+            ("@map_idr,", "@link_idr,", "ID access"),
+            (drop, "", "call count"),
+            ("br label %exit", "br label %lost", "successor"),
+            (drop, "call void @schedule()\n  " + drop, "call count"),
+        ]:
+            with checks.assertRaisesRegex(ValueError, error):
+                project(ir.replace(before, after))
+        if not rt:
+            with checks.assertRaisesRegex(ValueError, "IRQ flags"):
+                project(ir.replace("i64 %flags", "i64 0"))
+        else:
+            skipped = dict(cfg, edges=[(0, 2), (1, 2)])
+            with checks.assertRaisesRegex(ValueError, "direct path"):
+                idr.atomic_conflicts(rt, {"bpf_map_free_id": skipped})
+            disable = "call void @__local_bh_disable_ip(i64 1, i32 512)"
+            enable = "call void @__local_bh_enable_ip(i64 1, i32 512)"
+            link = ir.replace(take, disable + "\n  " + take).replace(drop, drop + "\n  " + enable)
+            link = link.replace("map", "link")
+            assert project(link) == cfg
+            with checks.assertRaisesRegex(ValueError, "BH pair"):
+                project(link.replace("enable_ip(i64 1", "enable_ip(i64 2"))
+    assert reports[0][1] == reports[1][1]
+    with checks.assertRaisesRegex(ValueError, "both RT and non-RT"):
+        idr.prove([reports[0], (True, {}, {}, None)])
+    with checks.assertRaisesRegex(ValueError, "without an ID graph"):
+        idr.prove([*reports, (True, {}, {"missing": [0]}, None)])
+    with checks.assertRaisesRegex(ValueError, "map FD coverage"):
+        idr.prove([*reports, (False, graphs, {}, None)])
+    if lean:
+        idr.prove(reports)
+
+
+def check_pillars(directory):
+    spec = tomllib.loads((HERE / "pillars.toml").read_text())
+
+    def calls(fn):
+        return [i for _, block in fn["blocks"] for i in block if i["op"] == "call"]
+
+    for broken in (False, True):
+        flags = ["-DBROKEN"] if broken else []
+        cmd = ["clang", "-O1", *flags, "-c", str(HERE / "pillars.c")]
+        obj = directory / "fixture.ko"
+        subprocess.run([*cmd, "-o", obj], check=True)
+        sections = subprocess.check_output(["readelf", "-SW", obj], text=True)
+        assert ".init.text" in sections and ".exit.text" in sections
+        text = subprocess.check_output([*cmd, "-S", "-emit-llvm", "-o", "-"], text=True)
+        fns = {fn["name"]: fn for fn in kernel_extract.iter_functions(text)}
+        module = spec["module"]
+        init, exit_fn = (fns[n] for n in module["init_exit_pair"])
+        register, = calls(init)
+        assert register["callee"] == module["acquire"] and register["args"] == ["@device"]
+        paired = [(c["callee"], c["args"]) for c in calls(exit_fn)] == [
+            (module["release"], register["args"])]
+        assert paired == (not broken)
+
+        old, new = (fns[n] for n in spec["livepatch"]["pair"])
+        assert (old["ptypes"], old["ret"]) == (new["ptypes"], new["ret"])
+        same = kernel_extract.canon_fn(old) == kernel_extract.canon_fn(new)
+        assert same == (not broken)
+
+        kfunc = spec["kfunc"]
+        take, drop = calls(fns[kfunc["caller"]])
+        assert (take["callee"], drop["callee"]) == (kfunc["acquire"], kfunc["release"])
+        assert (drop["args"] == [take["result"]]) == (not broken)
+
+
+def check_bounds(directory):
+    asm = '.ascii "->SPINLOCK_SIZE $24 sizeof(spinlock_t)"\n.ascii "->NR_CPUS_BITS $3 bits"'
+    with patch.object(subprocess, "check_output", return_value=asm):
+        result = compare.bounds(HERE, directory, ["clang"])
+        assert result == {"SPINLOCK_SIZE": 24, "NR_CPUS_BITS": 3}
+        header = (directory / "include/generated/bounds.h").read_text()
+        assert "#define SPINLOCK_SIZE 24" in header
+    with patch.object(subprocess, "check_output", return_value=""):
+        with unittest.TestCase().assertRaisesRegex(ValueError, "missing spinlock size"):
+            compare.bounds(HERE, directory, ["clang"])
+
+
+def check_sample(directory):
+    # Both runs use the same input and command, changing only the generated header.
+    fixture = HERE / "locking.c"
+    cmd = ["clang", "-O1", "-Iinclude", "-include", "generated/autoconf.h",
+           "-c", "-o", "fixture.o", str(fixture)]
+    entry = dict(directory=str(directory), file=str(fixture), command=shlex.join(cmd))
+    checks = unittest.TestCase()
+    with patch.object(compare, "SOURCES", (fixture.name,)):
+        with checks.assertRaisesRegex(ValueError, "missing compilation"):
+            compare.sample([], HERE, directory, directory)
+        with checks.assertRaisesRegex(ValueError, "expected one"):
+            compare.sample([entry, entry], HERE, directory, directory)
+        versions = []
+        for index, header in enumerate(("", "#define CONFIG_LOCK_TESTS 1\n")):
+            work = directory / f"sample-{index}"
+            generated = work / "include/generated"
+            generated.mkdir(parents=True)
+            (generated / "autoconf.h").write_text(header)
+            entries = compare.sample([entry], HERE, directory, work)
+            hashes = {}
+            result = verify.analyze(HERE, directory, work, 1, entries=entries, hashes=hashes)
+            assert result["flow"]["suspects"] == 2 * index
+            assert result["jobs"] == 1 and set(result["seconds"]) == {"extract", "flow"}
+            versions.append(hashes)
+        assert compare.delta(*versions) == dict(added=2, removed=0, changed=0)
+        assert compare.delta({"x": 0, "y": 1}, {"x": 2}) == dict(added=0, removed=1, changed=1)
+
+
+def check(directory, lean):
+    fixture = HERE / "locking.c"
+    db = []
+    for name, flags in (
+        ("normal", ["-Wp,-MMD,fixture.d", "-UCONFIG_LOCK_TESTS"]),
+        ("extra", ["-MMD", "-MF", "fixture.d", "-DCONFIG_LOCK_TESTS"]),
+    ):
+        cmd = ["clang", "-O1", *flags,
+               "-c", "-o", name + ".o", str(fixture)]
+        db.append(dict(directory=str(directory), file=str(fixture), command=shlex.join(cmd)))
+    db.append(dict(file="entry.S"))
+    (directory / "compile_commands.json").write_text(json.dumps(db))
+    work = directory / "work"
+    work.mkdir()
+    shards = work / "shards"
+    result = verify.analyze(HERE, directory, work, 2, shards)
+    assert result["non_c_skipped"] == 1
+    assert result["extraction"]["functions_extracted"] == 4
+    assert result["extraction"]["ops_total"] > 0
+    assert result["extraction"]["atomic_ops"] == 2
+    assert result["flow"] == dict(total=4, ok=2, suspects=2, certificate_candidates=2,
+                                  suspects_by_verdict={"release-unheld": 1, "sleep-in-atomic": 1})
+    flow = json.loads((work / "flow.json").read_text())
+    assert {(s["fn"], s["verdict"]) for s in flow["suspects"]} == {
+        ("double_release", "release-unheld"), ("sleep_in_rcu", "sleep-in-atomic")
+    }
+    assert not (directory / "fixture.d").exists()
+    assert not list(directory.glob("*.o"))
+    shard = shards / "Shard0.lean"
+    assert shard.read_text().count("theorem cert_") == 2
+    if lean:
+        subprocess.run(["lake", "env", "lean", shard], cwd=verify.ROOT, check=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--lean", action="store_true", help="check the generated certificates")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="linux smoke ") as temp:
+        check_sequence(Path(temp))
+        check_profiles(Path(temp), args.lean)
+        check_pillars(Path(temp))
+        check_idr(Path(temp), args.lean)
+        check_bounds(Path(temp))
+        check_sample(Path(temp))
+        check(Path(temp), args.lean)
+    print("Linux smoke passed")

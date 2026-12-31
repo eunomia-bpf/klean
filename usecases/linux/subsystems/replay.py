@@ -21,14 +21,16 @@ GROUPS = [*FILES.values(), *DIRS.values()]
 IRQ = {"_raw_spin_lock_irq", "_raw_spin_unlock_irq", "_raw_spin_lock_irqsave",
        "_raw_spin_unlock_irqrestore"}
 BLOCKING = {"schedule", "schedule_timeout", "wait_for_completion", "unmap_mapping_range",
-            "_copy_to_user", "_copy_from_user", "pde_seq_release", "close_pdeo"}
+            "_copy_to_user", "_copy_from_user", "pde_seq_release", "close_pdeo", "mmput"}
 MM = {"get_task_mm", "mmput"}
 
 # Function names in this build, paired with the corresponding Lean graphs.
 GRAPHS = {
     "do_seccomp": "seccomp", "futex_q_lockptr_lock": "futex",
     "barn_get_empty_sheaf": "barn", "proc_pid_statm": "statm",
-    "proc_entry_rundown": "rundown", "proc_reg_release": "regRelease",
+    "barn_replace_empty_sheaf": "barn", "barn_replace_full_sheaf": "replaceFull",
+    "proc_pid_status": "status", "proc_entry_rundown": "rundown",
+    "proc_reg_release": "regRelease",
     "close_pdeo": "closePdeo", "do_wait_intr": "waitIntr false",
     "do_wait_intr_irq": "waitIntr true", "__down": "down",
     "__down_timeout": "down", "__down_common": "downCommon",
@@ -74,6 +76,67 @@ def success_edge(fn, block, call, zero):
     return [label for label, _ in blocks].index(branch["f"].lstrip("%"))
 
 
+def check_barn_flags(fn, b, success):
+    """Trace the saved IF bit on failure and both inputs of the restore phi on success."""
+    blocks = fn["blocks"]
+    labels = ["%" + label for label, _ in blocks]
+    save, disable, attempt, _, branch = blocks[b][1]
+    failure = labels.index(branch["t"])
+    mask, _, _ = blocks[failure][1]
+    enable = success_edge(fn, failure, mask, "0")
+    sti, _ = blocks[enable][1]
+    spin, _ = blocks[b - 1][1]
+    phi = blocks[success][1][0]
+    restore, = [i for _, insns in blocks for i in insns
+                if i.get("callee") == "_raw_spin_unlock_irqrestore"]
+    if not (save["op"] == "call_asm" and "__raw_save_flags" in save["text"]
+            and disable["text"] == "cli" and sti["text"] == "sti"
+            and mask["op"] == "and" and mask["lhs"] == save["result"] and mask["rhs"] == "512"
+            and spin["callee"] == "_raw_spin_lock_irqsave" and spin["args"] == attempt["args"]
+            and phi["op"] == "phi" and phi["incoming"] == [
+                (spin["result"], labels[b - 1]), (save["result"], labels[b])]
+            and restore["args"] == spin["args"] + [phi["result"]]):
+        raise ValueError(f"Unexpected IRQ save or restore in {fn['name']}")
+    return failure
+
+
+def compare_exchange(fn, out):
+    """Check the locked test and the two field updates before emitting the LLVM instance."""
+    blocks = fn["blocks"]
+    name = fn["name"]
+    # node_barn offsets for nr_full and nr_empty in this build.
+    offsets = (48, 52) if name == "barn_replace_empty_sheaf" else (52, 48)
+    fields = {int(i["steps"][0][1]): i["result"] for _, block in blocks for i in block
+              if i["op"] == "gep" and i["base"] == "%0" and i["elem"] == "i8"}
+    locked = len(blocks) - 4
+    test = blocks[locked][1][-3]
+    if (test["raw"].split(", align")[0] != f"load i32, ptr {fields[offsets[0]]}"
+            or success_edge(fn, locked, test, "0") != locked + 1):
+        raise ValueError(f"Unexpected locked counter test in {name}")
+    body = blocks[locked + 1][1]
+    dec, inc = [j for j, i in enumerate(body) if i["op"] == "add"]
+    for j, offset in zip((dec, inc), offsets):
+        load, add, store = body[j - 1:j + 2]
+        ptr = fields[offset]
+        if not (load["raw"].split(", align")[0] == f"load i32, ptr {ptr}"
+                and load["result"] == add["lhs"]
+                and store["raw"].split(", align")[0] == f"store i32 {add['result']}, ptr {ptr}"):
+            raise ValueError(f"Unexpected counter update in {name}")
+    a, b = body[dec], body[inc]
+    src, dst, other, result = [v.removeprefix("%") for v in
+                               (a["lhs"], a["result"], b["lhs"], b["result"])]
+    print(f"""namespace {name}
+def dec : Stmt := {extract.emit_insn(a)}
+def inc : Stmt := {extract.emit_insn(b)}
+example (r s : Rt) (n m : Nat) (take : r.get "{src}" = some n)
+    (give : s.get "{other}" = some m) (lo : 0 < n) (hi : n + m < 2^32) :
+    applyInstr r dec.result dec.body = some (r.set "{dst}" (n - 1)) ∧
+    applyInstr s inc.result inc.body = some (s.set "{result}" (m + 1)) ∧
+    n - 1 < 2^32 ∧ m + 1 < 2^32 ∧ n - 1 + (m + 1) = n + m :=
+  barn_exchange "{src}" "{dst}" "{other}" "{result}" r s n m take give lo hi
+end {name}""", file=out)
+
+
 def compare(fn, calls, out):
     """Reconstruct the projected effects independently of the written certificates."""
     name = fn["name"]
@@ -88,30 +151,42 @@ def compare(fn, calls, out):
         "_raw_spin_unlock_irqrestore": ["rel:spinlock", "rel:saved"],
         **{symbol: ["sleep"] for symbol in BLOCKING},
         "close_pdeo": ["rel:spinlock", "sleep"], "indirect": ["sleep"],
-        "mmput": ["rel:mm"],
+        "mmput": ["sleep", "rel:mm"],
     }
     if name == "futex_q_lockptr_lock":
         # The source RCU guard is inlined in this build.
         actions.extend([(0, "acq:rcu"), (2, "rel:rcu")])
     for b, call in calls:
         symbol = call["callee"]
-        if symbol in {"_raw_spin_trylock", "get_task_mm"}:
-            is_try = symbol == "_raw_spin_trylock"
-            success = success_edge(fn, b, call, "0" if is_try else "null")
-            new = cfg["n"]
-            cfg["n"] += 1
-            cfg["edges"].remove((b, success))
-            cfg["edges"].extend([(b, new), (new, success)])
-            if is_try:
-                # Inlined save/restore surrounding the raw trylock.
-                actions.extend([(b, "acq:saved"), (4, "rel:saved"), (new, "acq:spinlock")])
-            else:
-                puts = [c["args"] for _, c in calls if c["callee"] == "mmput"]
-                if puts != [[call["result"]]]:
-                    raise ValueError("mmput argument differs from get_task_mm result")
-                actions.append((new, "acq:mm"))
-        else:
+        if symbol not in {"_raw_spin_trylock", "get_task_mm", "lock_task_sighand"}:
             actions.extend((b, a) for a in effects.get(symbol, []))
+            continue
+
+        test = b
+        if symbol == "get_task_mm":
+            puts = [c["args"] for _, c in calls if c["callee"] == "mmput"]
+            if puts != [[call["result"]]]:
+                raise ValueError("mmput argument differs from get_task_mm result")
+            if name == "proc_pid_status":
+                test = 23
+                actions.extend([(b, "acq:optional_mm"), (test, "rel:optional_mm")])
+        success = success_edge(fn, test, call, "0" if symbol == "_raw_spin_trylock" else "null")
+        new = cfg["n"]
+        cfg["n"] += 1
+        cfg["edges"].remove((test, success))
+        cfg["edges"].extend([(test, new), (new, success)])
+        if symbol == "_raw_spin_trylock":
+            failure = check_barn_flags(fn, b, success)
+            actions.extend([(b, "acq:saved"), (failure, "rel:saved"), (new, "acq:spinlock")])
+        elif symbol == "lock_task_sighand":
+            restore, = [c for _, c in calls if c["callee"] == "_raw_spin_unlock_irqrestore"]
+            flags, = [i for _, block in fn["blocks"] for i in block
+                      if i["result"] == restore["args"][1]]
+            if flags["raw"].split(", align")[0] != f"load i64, ptr {call['args'][1]}":
+                raise ValueError("Sighand restore uses a different flags slot")
+            actions.extend([(new, "acq:saved"), (new, "acq:spinlock")])
+        else:
+            actions.append((new, "acq:mm"))
 
     cfg["edges"].sort()
     cfg["actions"] = sorted(actions, key=lambda pair: pair[0]) + returns
@@ -123,7 +198,9 @@ def compare(fn, calls, out):
         print("""example (r : Rt) (n : Nat) (h : r.get "28" = some n)
     (lo : 0 < n) (hi : n < 2^32) :
     applyInstr r decrement.result decrement.body = some (r.set "29" (n - 1)) ∧
-    n - 1 < 2^32 := barn_decrement r n h lo hi""", file=out)
+    n - 1 < 2^32 := barn_decrement "28" "29" r n h lo hi""", file=out)
+    elif name in {"barn_replace_empty_sheaf", "barn_replace_full_sheaf"}:
+        compare_exchange(fn, out)
 
 
 def measure(work, out):

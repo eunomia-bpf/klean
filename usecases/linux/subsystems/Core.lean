@@ -32,11 +32,14 @@ def unlockRestore := helper "_raw_spin_unlock_irqrestore" "drop the lock and res
 def maySleep (name : String) := helper name "may block at this site" ["sleep"]
 def closeOpener := helper "close_pdeo" "consume the caller's unload lock before any wait"
   ["rel:spinlock", "sleep"]
-def putMM := helper "mmput" "consume one mm_users reference" ["rel:mm"]
+def putMM := helper "mmput" "may sleep before consuming one mm_users reference"
+  ["sleep", "rel:mm"]
 
 /-- The successful return of each conditional helper has its own effect. -/
 def tryLock := helper "_raw_spin_trylock" "take the lock only on nonzero return" ["acq:spinlock"]
 def getMM := helper "get_task_mm" "transfer one mm_users reference on non-null return" ["acq:mm"]
+def lockSighand := helper "lock_task_sighand" "save flags and hold siglock on non-null return"
+  ["acq:saved", "acq:spinlock"]
 
 abbrev Sites := List (Nat × List String)
 
@@ -54,15 +57,15 @@ def states (n : Nat) (held : List Nat) (resources : List String) : Inv :=
   ((List.range n).map fun b => some (if held.contains b then resources else [])).toArray
 
 /-- Strengthen Flow's per-kind check for these single-owner examples.
-No repeated acquisition of the same kind, and every annotated blocking
-operation requires an empty state, including IRQ obligations. -/
+No repeated acquisition of the same kind. Only a live mm reference
+may span a blocking operation, including the might_sleep in mmput. -/
 def strictBlock (held : List String) : List String → Bool
   | [] => true
   | a :: rest =>
     let fresh := match actionKind a with
       | some (true, k) => !held.contains k
       | _ => true
-    fresh && (a != "sleep" || held.isEmpty) &&
+    fresh && (a != "sleep" || held.all (· == "mm")) &&
       match balanceStepK held a with
       | none => false
       | some next => strictBlock next rest
@@ -114,7 +117,8 @@ def futexInv : Inv :=
 
 theorem futex_checked : checked futex futexInv [] spin = true := by decide
 
-/- mm/slub.c, barn_get_empty_sheaf. Split edge 3 → 6 with block 10.
+/- mm/slub.c, barn_get_empty_sheaf and barn_replace_empty_sheaf.
+Split edge 3 → 6 with block 10.
 The failure path consumes the saved flags obligation at the restore
 decision in block 4, including the case where IRQs were already off. -/
 def barn := graph 10
@@ -129,6 +133,17 @@ def barnInv : Inv :=
     some [], some ["saved"]]
 
 theorem barn_checked : checked barn barnInv [] [] = true := by decide
+
+/- barn_replace_full_sheaf also has an early capacity rejection.
+The successful trylock edge now goes through block 11. -/
+def replaceFull := graph 11
+  [(0,1),(0,10),(1,2),(1,10),(2,3),(2,4),(3,7),(4,5),(4,11),
+   (5,6),(5,10),(6,10),(7,8),(7,9),(8,9),(9,10),(11,7)]
+  [atBlock 3 lockSave, (4, ["acq:saved"]), (5, ["rel:saved"]),
+   atBlock 9 unlockRestore, atBlock 11 tryLock] 1
+
+theorem replace_full_checked :
+    checked replaceFull (#[some []] ++ barnInv) [] [] = true := by decide
 
 /- fs/proc/inode.c. Treat the indirect release callback as potentially
 blocking. The completion wait and the callback both follow an unlock. -/
@@ -164,6 +179,37 @@ def statm := graph 4 [(0,2),(0,4),(1,3),(2,3),(4,1)]
   [atBlock 1 putMM, atBlock 4 getMM] 1
 
 theorem statm_checked : checked statm (states 5 [1] ["mm"]) [] [] = true := by decide
+
+/- proc_pid_status delays the null test of get_task_mm until block 23.
+Track its optional result through task_state, then refine it on the
+non-null edge via 56. The independent siglock success edge goes via 57.
+The loop over signal handlers runs entirely inside that critical section. -/
+def status := graph 56
+  [(0,1),(0,3),(1,2),(1,3),(2,3),(3,4),(3,5),(4,5),(5,6),(5,7),(6,7),
+   (7,8),(7,9),(8,9),(9,10),(9,11),(10,11),(11,12),(11,13),(12,13),
+   (13,14),(13,15),(14,15),(15,16),(15,17),(16,17),(16,18),(17,18),
+   (18,19),(18,20),(19,19),(19,20),(20,21),(20,23),(21,22),(21,23),
+   (22,23),(23,25),(23,56),(24,25),(25,36),(25,57),(26,27),(27,28),
+   (27,29),(27,30),(28,29),(29,30),(30,27),(30,31),(31,32),(31,33),
+   (32,33),(33,34),(33,35),(34,35),(35,36),(36,37),(36,38),(37,38),
+   (38,39),(38,40),(38,41),(38,42),(38,43),(38,44),(38,45),(39,46),
+   (40,46),(41,46),(42,46),(43,46),(44,46),(45,46),(46,47),(46,48),
+   (46,49),(46,50),(46,51),(46,52),(46,53),(46,54),(47,55),(48,55),
+   (49,55),(50,55),(51,55),(52,55),(53,55),(54,55),(56,24),(57,26)]
+  [(0, ["acq:optional_mm"]), atBlock 7 lock, atBlock 11 unlock,
+   (23, ["rel:optional_mm"]), atBlock 24 putMM, atBlock 35 unlockRestore,
+   atBlock 56 getMM, atBlock 57 lockSighand] 2
+
+def statusInv : Inv :=
+  ((List.range 58).map fun b => some (
+    if 8 ≤ b ∧ b ≤ 11 then ["spinlock", "optional_mm"]
+    else if 1 ≤ b ∧ b ≤ 23 then ["optional_mm"]
+    else if b = 24 then ["mm"]
+    else if 26 ≤ b ∧ b ≤ 35 then ["spinlock", "saved"]
+    else [])).toArray
+
+set_option maxHeartbeats 3000000 in
+theorem status_checked : checked status statusInv [] [] = true := by decide
 
 /- kernel/sched/wait.c and kernel/locking/semaphore.c. The caller
 owns the lock on both entry and return, including interrupted waits. -/
@@ -208,6 +254,12 @@ theorem futex_empty_rejected : checked futex futexInv [] [] = false := by decide
 theorem sleeping_with_irqs_off_rejected :
     strictBlock irqHeld ["rel:spinlock", "sleep", "rel:irq"] = false := by decide
 
+theorem locked_put_rejected : strictBlock ["mm", "spinlock"] putMM.effects = false := by decide
+
+theorem failed_trylock_without_restore_rejected :
+    checked { barn with actions := barn.actions.filter (fun a => a.1 != 4) }
+      barnInv [] [] = false := by decide
+
 theorem missing_put_rejected :
     checked { statm with actions := [(4,"acq:mm"), (3,"ret")] }
       (states 5 [1] ["mm"]) [] [] = false := by decide
@@ -216,10 +268,10 @@ open Klean.Llvm
 
 /-- barn_get_empty_sheaf, block 7. Assuming the locked recheck remains
 valid across list removal, the i32 decrement has no unsigned underflow. -/
-theorem barn_decrement (r : Rt) (n : Nat) (load : r.get "28" = some n)
+theorem barn_decrement (src dst : String) (r : Rt) (n : Nat) (load : r.get src = some n)
     (positive : 0 < n) (bounded : n < 2^32) :
-    applyInstr r (some "29") (.binop .add {} 32 (.reg "28") (.int 32 (-1))) =
-      some (r.set "29" (n - 1)) ∧ n - 1 < 2^32 := by
+    applyInstr r (some dst) (.binop .add {} 32 (.reg src) (.int 32 (-1))) =
+      some (r.set dst (n - 1)) ∧ n - 1 < 2^32 := by
   have h : maskU 32 (n + mask 32 (-1)) = n - 1 := by
     change (n + 4294967295) % 4294967296 = n - 1
     rw [show n + 4294967295 = n - 1 + 4294967296 by omega, Nat.add_mod_right]
@@ -228,6 +280,25 @@ theorem barn_decrement (r : Rt) (n : Nat) (load : r.get "28" = some n)
   · simp [applyInstr, evalVal, load, h]
   · omega
 
+/-- Both replacement helpers exchange one sheaf. The two snapshots
+are taken at their respective adds, after the corresponding loads.
+The combined bound is a premise about the locked barn. The earlier
+unlocked capacity test alone cannot supply it. -/
+theorem barn_exchange (src dec other inc : String) (r s : Rt) (n m : Nat)
+    (take : r.get src = some n) (give : s.get other = some m)
+    (positive : 0 < n) (total : n + m < 2^32) :
+    applyInstr r (some dec) (.binop .add {} 32 (.reg src) (.int 32 (-1))) =
+      some (r.set dec (n - 1)) ∧
+    applyInstr s (some inc) (.binop .add {} 32 (.reg other) (.int 32 1)) =
+      some (s.set inc (m + 1)) ∧
+    n - 1 < 2^32 ∧ m + 1 < 2^32 ∧ n - 1 + (m + 1) = n + m := by
+  obtain ⟨decEq, bound⟩ := barn_decrement src dec r n take positive (by omega)
+  refine ⟨decEq, ?_, bound, by omega, by omega⟩
+  have h : maskU 32 (m + mask 32 1) = m + 1 := by
+    change (m + 1) % 4294967296 = m + 1
+    exact Nat.mod_eq_of_lt (by omega)
+  simp [applyInstr, evalVal, give, h]
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
@@ -235,7 +306,8 @@ open Lean in
     ``close_checked, ``rundown_checked, ``release_checked, ``statm_checked,
     ``wait_checked, ``wait_irq_checked, ``down_checked, ``common_checked,
     ``futex_empty_rejected, ``sleeping_with_irqs_off_rejected, ``missing_put_rejected,
-    ``barn_decrement]
+    ``replace_full_checked, ``status_checked, ``locked_put_rejected,
+    ``failed_trylock_without_restore_rejected, ``barn_decrement, ``barn_exchange]
   for p in proofs do
     unless Klean.constantOk env p do throwError "AxiomGate failed for {p}"
   IO.println s!"AxiomGate ok ({proofs.length} subsystem statements)"

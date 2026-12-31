@@ -1,0 +1,27 @@
+[functions.cleanup_module]
+entry = ["proc", "notifier", "timer", "device", "label"]
+exit = []
+
+[calls]
+mod_timer = { acquire = "timer", requires = ["device", "label"] }
+proc_remove = { release = "proc" }
+unregister_reboot_notifier = { release = "notifier" }
+timer_shutdown_sync = { release = "timer" }
+unregister_chrdev_region = { release = "device" }
+kfree = { release = "label", forbid_while = ["proc", "notifier", "timer", "device"] }
+
+_raw_spin_lock_irqsave = { acquire = "lock", forbid_while = ["lock"] }
+_raw_spin_unlock_irqrestore = { release = "lock" }
+rt_spin_lock = { acquire = "lock", forbid_while = ["lock"] }
+rt_spin_unlock = { release = "lock" }
+
+__rcu_read_lock = { acquire = "rcu" }
+__rcu_read_unlock = { release = "rcu" }
+settle = { forbid_while = ["lock", "rcu", "percpu", "local"] }
+msleep = { forbid_while = ["lock", "rcu", "percpu", "local"] }
+
+[asm]
+perCpuEnter = { acquire = "percpu" }
+perCpuLeave = { release = "percpu" }
+localEnter = { acquire = "local" }
+localLeave = { release = "local" }

@@ -152,17 +152,26 @@ def check_safety(directory, extensive):
             cfg = dict(proofs[name][0], actions=actions)
             replay([[cfg, *proofs[name][1:]]], expected=False)
 
-    command = [str(ROOT / ".lake/build/bin/klean-solve"), "equiv", str(path), str(path),
+    # Replay independently extracted worlds, including their teardown protocols.
+    new, _ = compile_fixture(directory / "replacement", HERE / spec["source"], ["-fno-ident"])
+    command = [str(ROOT / ".lake/build/bin/klean-solve"), "equiv", str(path), str(new),
                "--pack", str(HERE / spec["relational_pack"])]
     result = subprocess.run(command, check=True, text=True, capture_output=True)
     report = json.loads(result.stdout)
     assert report["status"] == "proved" and report["flow_certificates"] == 2
-    for mutation in ("BROKEN_RESULT", "BROKEN_PATCH_LEAK"):
+    for world in ("old", "new"):
+        result = report["protocol"][world]
+        assert set(result["readers"]) == {"proc", "timer"}
+        assert result["binary_operations"]["replacement_locked"] == 1
+        assert result["block_bounds"]["callback"] == 1
+    for mutation in ("BROKEN_RESULT", "BROKEN_PATCH_LEAK", "BROKEN_DRAIN"):
         changed, _ = compile_fixture(directory / mutation, HERE / spec["source"],
                                      ["-D" + mutation])
         failed = subprocess.run([*command[:3], str(changed), *command[4:]],
                                 text=True, capture_output=True)
         assert failed.returncode != 0, mutation
+        if mutation == "BROKEN_DRAIN":
+            assert "is false" in failed.stderr, failed.stderr
 
     # Independently valid resource interfaces must agree across the transition.
     flow = directory / "different-flow.toml"

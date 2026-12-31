@@ -41,7 +41,7 @@ theorem ja_branch (s : State) (off : Int16)
     (branch s off.toInt).pc = (((s.pc : Int) + 1 + off.toInt).toNat) ∧
       (branch s off.toInt).fault = s.fault := by
   unfold branch
-  rw [if_neg (by omega)]
+  rw [ite_eq_right (by omega)]
   exact ⟨rfl, rfl⟩
 
 /-- `exit` halts a program with an empty call frame stack. -/
@@ -75,8 +75,9 @@ theorem run_stopped (o : Oracle) (bytes : ByteArray) (n : Nat) (s : State)
   cases n with
   | zero => rfl
   | succ n =>
-      rw [run_succ, if_pos h]
-/-- `stepProgram` preserves the stopped flag. -/
+      rw [run_succ, ite_eq_left h]
+
+/-- A run from a stopped state stays stopped. -/
 theorem run_stopped_preserves (o : Oracle) (bytes : ByteArray) (n : Nat) (s : State)
     (h : stopped s = true) : stopped (run o bytes n s) = true := by
   rw [run_stopped o bytes n s h]; exact h
@@ -84,21 +85,15 @@ theorem run_stopped_preserves (o : Oracle) (bytes : ByteArray) (n : Nat) (s : St
 /-- One `run` step is `stepProgram` when not stopped, and leaves a stopped
 state alone. -/
 theorem run_one (o : Oracle) (bytes : ByteArray) (s : State) :
-    run o bytes 1 s = if stopped s then s else stepProgram o bytes s := by
-  by_cases hs : stopped s = true
-  · rw [if_pos hs]
-    exact run_stopped o bytes 1 s hs
-  · rw [if_neg (show ¬ stopped s = true from hs), run_succ, if_neg (show ¬ stopped s = true from hs)]
-    rfl
+    run o bytes 1 s = if stopped s then s else stepProgram o bytes s := rfl
 
 /-- Shifting one step: `n + 1` steps equal one step, then `n` steps. -/
 theorem run_shift (o : Oracle) (bytes : ByteArray) (n : Nat) (s : State) :
     run o bytes (n + 1) s = run o bytes n (run o bytes 1 s) := by
-  by_cases hs : stopped s = true
-  · rw [run_stopped o bytes (n + 1) s hs, run_stopped o bytes 1 s hs,
-      run_stopped o bytes n s hs]
-  · rw [run_succ, if_neg (show ¬ stopped s = true from hs)]
-    rw [run_one, if_neg (show ¬ stopped s = true from hs)]
+  rw [run_succ, run_one]
+  split
+  next hs => exact (run_stopped o bytes n s hs).symm
+  next => rfl
 
 /-- A stopped state is fixed by `run` from any start. -/
 theorem run_stopped_of (o : Oracle) (bytes : ByteArray) (n : Nat) (s : State)

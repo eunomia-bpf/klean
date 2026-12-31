@@ -78,9 +78,10 @@ def TotalHelper (o : Oracle) (k : HelperKind) : Prop :=
   ∀ (id : Nat) (s : State), (o.helper k id s).isSome
 
 /-- The `callHelper` transition result's register 0 holds the helper value. -/
-theorem callHelper_reg0 (o : Oracle) (s : State) (k : HelperKind) (id : Nat) (v : Nat) (t : State) :
-    ({ t with regs := fun i => if i = 0 then v else t.regs i } : State).regs 0 = v := by
-  simp
+theorem callHelper_reg0 :
+    (o : Oracle) → (s : State) → (k : HelperKind) → (id : Nat) → (v : Nat) → (t : State) →
+    ({ t with regs := fun i => if i = 0 then v else t.regs i } : State).regs 0 = v :=
+  fun _ _ _ _ _ _ => rfl
 
 /-- The helper service is a function, so a helper call has a unique result. -/
 theorem helper_det {o : Oracle} {s : State} {k : HelperKind} {id : Nat} {r₁ r₂ : Nat × State}
@@ -122,7 +123,7 @@ ahead of the consumer (the `ringbuf_avail_data_sz` contract). -/
 theorem ringHelperAvail_le {cons prod : Nat} (h : cons ≤ prod) :
     ringHelperAvail cons prod = prod - cons := by
   unfold ringHelperAvail
-  rw [if_pos h]
+  rw [ite_eq_left h]
 
 /-- A `bpflean` oracle whose helper serves the ringbuf availability helper with
 the verified value. -/
@@ -135,7 +136,7 @@ def availOracle (cons prod : Nat) : Oracle where
 /-- The availability oracle is total for the reserve helper. -/
 theorem availOracle_total (cons prod : Nat) : TotalHelper (availOracle cons prod) .ringbufReserve := by
   intro id s
-  simp [TotalHelper, Option.isSome_iff_exists, availOracle]
+  simp [availOracle]
 
 /-- Executing the ringbuf reserve helper through the oracle preserves the fault
 flag and returns the verified availability. -/

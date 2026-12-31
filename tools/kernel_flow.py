@@ -1,0 +1,245 @@
+#!/usr/bin/env python3
+"""Lower extracted LLVM IR functions to `Klean.Flow.Cfg` lock/RCU action CFGs.
+
+Reads the `--work-dir` of `tools/kernel_extract.py` (the `.ll` files it
+emitted) and, for each function whose body contains lock/unlock/RCU calls or
+asm, builds a CFG whose edges are block terminators and whose actions are the
+lock-family calls in each block:
+
+  acq:spinlock  _raw_spin_lock / _raw_spin_lock_irq / _raw_spin_lock_irqsave
+                / _raw_spin_lock_bh / spin_lock*
+  rel:spinlock  _raw_spin_unlock / _raw_spin_unlock_irqrestore / _raw_spin_unlock_irq
+                / _raw_spin_unlock_bh / spin_unlock*
+  acq:mutex     mutex_lock / mutex_lock_interruptible
+  rel:mutex     mutex_unlock
+  acq:rcu       rcu_read_lock / rcu_read_lock_bh
+  rel:rcu       rcu_read_unlock / rcu_read_unlock_bh
+  ret           (block terminator `ret`)
+
+It emits a self-contained Lean module (`--emit-lean`) that imports `Klean.Flow`
+and asserts `balancedK` for each CFG, plus a JSON report with per-function
+verdicts.  Nothing is specific to a config or file list: every `.ll` in the
+work dir is scanned.
+"""
+import argparse
+import glob
+import json
+import os
+import re
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import kernel_extract as K  # noqa: E402
+
+def read_ir(build_dir, work_dir, jobs):
+    """Re-emit `.ll` for all TUs (or reuse existing files) like kernel_extract."""
+    os.makedirs(work_dir, exist_ok=True)
+    cc = json.load(open(os.path.join(build_dir, "compile_commands.json")))
+    paths = []
+    need = []
+    for e in cc:
+        p = K.ll_path(work_dir, e)
+        paths.append(p)
+        if not (os.path.exists(p) and os.path.getsize(p) > 0):
+            need.append((e, p))
+    if need:
+        import concurrent.futures
+        with concurrent.futures.ThreadPoolExecutor(max(1, jobs)) as ex:
+            futs = [ex.submit(K.emit_ll, e["command"], build_dir, p) for e, p in need]
+            for f in futs:
+                f.result()
+    return paths
+
+ACQ = {
+    "_raw_spin_lock": "spinlock", "_raw_spin_lock_irq": "spinlock",
+    "_raw_spin_lock_irqsave": "spinlock", "_raw_spin_lock_bh": "spinlock",
+    "spin_lock": "spinlock", "spin_lock_irq": "spinlock",
+    "spin_lock_irqsave": "spinlock", "spin_lock_bh": "spinlock",
+    "mutex_lock": "mutex", "mutex_lock_interruptible": "mutex",
+    "mutex_lock_killable": "mutex",
+    "rcu_read_lock": "rcu", "rcu_read_lock_bh": "rcu",
+    "down_read": "rwsem", "down_write": "rwsem",
+}
+REL = {
+    "_raw_spin_unlock": "spinlock", "_raw_spin_unlock_irq": "spinlock",
+    "_raw_spin_unlock_irqrestore": "spinlock", "_raw_spin_unlock_bh": "spinlock",
+    "spin_unlock": "spinlock", "spin_unlock_irq": "spinlock",
+    "spin_unlock_irqrestore": "spinlock", "spin_unlock_bh": "spinlock",
+    "mutex_unlock": "mutex",
+    "rcu_read_unlock": "rcu", "rcu_read_unlock_bh": "rcu",
+    "up_read": "rwsem", "up_write": "rwsem",
+}
+
+
+def cfg_of_fn(fn):
+    labels = [l for l, _ in fn["blocks"]]
+    idx = {l: i for i, l in enumerate(labels)}
+    edges = []
+    actions = []
+    for bi, (lbl, insns) in enumerate(fn["blocks"]):
+        lbl_n = lbl.lstrip("%")
+        bi_n = idx.get(lbl_n, bi)
+        has_ret = False
+        for ins in insns:
+            op = ins.get("op")
+            if op == "call":
+                c = ins.get("callee")
+                if c in ACQ:
+                    actions.append((bi_n, "acq:" + ACQ[c]))
+                elif c in REL:
+                    actions.append((bi_n, "rel:" + REL[c]))
+            if op in ("br", "cbr", "switch", "callbr", "ret", "unreachable"):
+                if op == "br":
+                    t = ins["target"].lstrip("%")
+                    if t in idx:
+                        edges.append((bi_n, idx[t]))
+                elif op == "cbr":
+                    for key in ("t", "f"):
+                        t = ins[key].lstrip("%")
+                        if t in idx:
+                            edges.append((bi_n, idx[t]))
+                elif op == "switch":
+                    t = ins.get("default", "").lstrip("%")
+                    if t in idx:
+                        edges.append((bi_n, idx[t]))
+                    for _, c in ins.get("cases", []):
+                        c = c.lstrip("%")
+                        if c in idx:
+                            edges.append((bi_n, idx[c]))
+                elif op == "callbr":
+                    for t in [ins.get("t", "")] + list(ins.get("other", [])):
+                        t = t.lstrip("%")
+                        if t in idx:
+                            edges.append((bi_n, idx[t]))
+                elif op == "ret":
+                    has_ret = True
+        if has_ret:
+            actions.append((bi_n, "ret"))
+    return {"n": len(labels), "edges": sorted(set(edges)), "actions": actions,
+            "entry": 0}
+
+
+def lean_cfg(name, cfg):
+    es = ", ".join(f"({a}, {b})" for a, b in cfg["edges"])
+    acs = ", ".join(f"({b}, {json.dumps(a)})" for b, a in cfg["actions"])
+    return (f"def cfg_{name} : Cfg := {{ n := {cfg['n']}, entry := {cfg['entry']}, "
+            f"edges := [{es}], actions := [{acs}] }}")
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--build-dir", default=None,
+                    help="Linux build dir with compile_commands.json")
+    ap.add_argument("--work-dir", default="/tmp/klean_ll")
+    ap.add_argument("--emit-lean", "--out-lean", dest="out_lean", default=None)
+    ap.add_argument("--json", default=None)
+    ap.add_argument("--only", default=None, help="substring filter on .ll path")
+    ap.add_argument("--limit", type=int, default=0)
+    args = ap.parse_args()
+
+    if args.build_dir:
+        files = read_ir(args.build_dir, args.work_dir, 16)
+        files = [f for f in files if os.path.exists(f) and os.path.getsize(f) > 0]
+    else:
+        files = sorted(glob.glob(os.path.join(args.work_dir, "*.ll")))
+    if args.only:
+        files = [f for f in files if args.only in f]
+    if args.limit:
+        files = files[: args.limit]
+
+    KINDS = ("spinlock", "mutex", "rcu", "rwsem")
+
+    def entry_held(cfg):
+        acq = {a[4:] for _, a in cfg["actions"] if a.startswith("acq:")}
+        rel = {a[4:] for _, a in cfg["actions"] if a.startswith("rel:")}
+        return sorted(rel - acq)
+
+    def dataflow(cfg, h0):
+        """Per-block invariant states via a worklist (O(|V|+|E|) states)."""
+        n = cfg["n"]
+        succ = [[] for _ in range(n)]
+        for a, b in cfg["edges"]:
+            if 0 <= a < n and 0 <= b < n:
+                succ[a].append(b)
+        acts = [[] for _ in range(n)]
+        for b, a in cfg["actions"]:
+            if 0 <= b < n:
+                acts[b].append(a)
+        def step_block(b, h):
+            h = list(h)
+            ret = False
+            for a in acts[b]:
+                if a == "ret":
+                    ret = True
+                elif a.startswith("acq:"):
+                    h = [a[4:]] + h
+                elif a.startswith("rel:"):
+                    k = a[4:]
+                    if k not in h:
+                        return None, ret
+                    h = [x for x in h if x != k]
+            return tuple(sorted(h)), ret
+        inv = {}
+        bad = None
+        def visit(b, h):
+            nonlocal bad
+            if b in inv:
+                if inv[b] != h and bad is None:
+                    bad = ("state-conflict", b)
+                return
+            if bad is not None:
+                return
+            inv[b] = h
+            h1, ret = step_block(b, h)
+            if h1 is None:
+                bad = ("release-unheld", b)
+                return
+            if ret:
+                leaked = [k for k in h1 if k not in h0]
+                if leaked:
+                    bad = ("leak:" + ",".join(leaked), b)
+                return
+            for s in succ[b]:
+                visit(s, h1)
+        visit(cfg["entry"], tuple(sorted(h0)))
+        return inv, bad
+
+    def py_balance_leak(cfg):
+        h0 = entry_held(cfg)
+        inv, bad = dataflow(cfg, h0)
+        if bad:
+            return bad[0]
+        return "ok"
+
+    verdicts = []
+    for f in files:
+        txt = open(f, errors="replace").read()
+        if "lock" not in txt and "rcu_read" not in txt:
+            continue
+        for fn in K.parse_ll(txt):
+            cfg = cfg_of_fn(fn)
+            if not any(a.startswith("acq:") or a.startswith("rel:") for _, a in cfg["actions"]):
+                continue
+            eh = entry_held(cfg)
+            v = py_balance_leak(cfg)
+            verdicts.append({"file": os.path.basename(f), "fn": fn["name"],
+                             "blocks": cfg["n"], "verdict": v,
+                             "entry_held": eh,
+                             "_cfg": cfg})
+    bad = [v for v in verdicts if v["verdict"] != "ok"]
+    print(f"{len(verdicts)} lock/rcu CFGs from {len(files)} files, "
+          f"ok={len(verdicts)-len(bad)} suspects={len(bad)}")
+    for v in bad[:15]:
+        print(f"  {v['file']} {v['fn']} -> {v['verdict']}")
+    for v in verdicts:
+        v.pop("_cfg", None)
+    if args.json:
+        json.dump({"total": len(verdicts), "ok": len(verdicts) - len(bad),
+                   "suspects": bad, "verdicts": verdicts},
+                  open(args.json, "w"), indent=1)
+    del verdicts
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

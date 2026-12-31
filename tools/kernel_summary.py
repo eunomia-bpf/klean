@@ -172,7 +172,8 @@ def summarize(text, rules=None, selectors=None):
         for _, block in fn["blocks"]:
             for ins in block:
                 if ins["op"] in ("call", "callbr", "invoke") and "site" not in ins:
-                    calls[None if ins["indirect"] else ins["callee"]] += 1
+                    operand = ins["operand"] if ins["indirect"] else None
+                    calls[ins["callee"], operand, ins.get("callees")] += 1
 
         # canon_fn is a coverage fingerprint and loses some operands. Include
         # the full definition, even when the SSA lowering ignores an operation.

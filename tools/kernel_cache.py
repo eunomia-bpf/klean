@@ -11,8 +11,10 @@ current units. Paths relative to it distinguish duplicate source basenames.
 With --build-dir use only the C units from compile_commands.json, identified
 by source path. Regenerate stale IR before running either mode.
 --graph-only needs no Lean installation. Each JSON line includes one function,
-even for leaves. Calls list candidate definitions and counts. Unresolved calls
-(including aliases), indirect calls and ambiguous symbols remain explicit.
+even for leaves. Indirect calls are grouped by operand and optional !callees
+list. Candidate symbols use the same visibility and invalidation rules as
+direct calls. Their contracts do not supply Flow actions at indirect sites.
+Unresolved calls (including aliases) and ambiguous symbols remain explicit.
 --specs accepts a JSON object mapping external symbols to contract revisions.
 --pack selects TOML resource rules for direct calls and EnvSpec.Asm kinds
 instead of kernel_flow's defaults. See tests/extractor/README.md. Pack
@@ -118,19 +120,27 @@ def index(db, inputs, stats, rules=None):
 
 
 def dependencies(calls, local, public, specs):
-    for name, count in calls:
+    def resolve(name):
         targets = local.get(name) or public.get(name, [])
-        if name is None:
-            kind = "indirect"
-        elif not targets:
+        if not targets:
             kind = "external"
         elif len(targets) > 1:
             kind = "ambiguous"
         else:
             kind = "direct"
-        yield dict(callee=name, count=count, kind=kind,
-                   targets=[unit for unit, _ in targets],
-                   spec_hash=digest([kind, targets, specs.get(name) if not targets else None]))
+        return dict(callee=name, kind=kind, targets=[unit for unit, _ in targets],
+                    spec_hash=digest([kind, targets, specs.get(name) if not targets else None]))
+
+    for (name, operand, names), count in calls:
+        if name is not None:
+            yield dict(count=count, **resolve(name))
+            continue
+        # Metadata describes alternatives, not additional call instructions.
+        # Preserve the distinction between no known set and an empty set.
+        candidates = None if names is None else [
+            resolve(n) if n is not None else None for n in names]
+        yield dict(callee=None, count=count, kind="indirect", targets=[], operand=operand,
+                   candidates=candidates, spec_hash=digest(["indirect", operand, candidates]))
 
 
 def misses(db, units, public, specs, checker, graph, stats):

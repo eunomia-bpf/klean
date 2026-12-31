@@ -40,6 +40,9 @@ def tryLock := helper "_raw_spin_trylock" "take the lock only on nonzero return"
 def getMM := helper "get_task_mm" "transfer one mm_users reference on non-null return" ["acq:mm"]
 def lockSighand := helper "lock_task_sighand" "save flags and hold siglock on non-null return"
   ["acq:saved", "acq:spinlock"]
+def readSuccess := helper "down_read_killable" "take exec_update_lock only on zero return"
+  ["acq:rwsem"]
+def readUnlock := helper "up_read" "release the read side of exec_update_lock" ["rel:rwsem"]
 
 abbrev Sites := List (Nat × List String)
 
@@ -76,6 +79,43 @@ def checked (cfg : Cfg) (inv : Inv) (start finish : List String) : Bool :=
       match invAt inv b with
       | none => false
       | some held => strictBlock held (actionsAt cfg b)
+
+/-- Check the stronger sleep and acquisition rules along a walk using
+the actual state from each preceding block, without consulting the invariant. -/
+def strictAlong (cfg : Cfg) : List Nat → List String → Bool
+  | [], _ => true
+  | b :: rest, held =>
+    let acts := actionsAt cfg b
+    strictBlock held acts &&
+      match blockEffect held acts with
+      | none => false
+      | some next => strictAlong cfg rest next
+
+theorem strict_walk {cfg : Cfg} {inv : Inv} {start finish : List String}
+    (h : checked cfg inv start finish = true) {bs : List Nat}
+    (hw : WalkFrom cfg cfg.entry bs) : strictAlong cfg bs start = true := by
+  simp only [checked, Bool.and_eq_true, decide_eq_true_eq] at h
+  obtain ⟨⟨entry, valid⟩, blocks⟩ := h
+  have localRule (b : Nat) (held : List String) (hn : b < cfg.n) (hb : invAt inv b = some held) :
+      strictBlock held (actionsAt cfg b) = true := by
+    simpa only [hb] using (List.all_eq_true.mp blocks b (List.mem_range.mpr hn))
+  suffices ∀ b path held, WalkFrom cfg b path → b < cfg.n → invAt inv b = some held →
+      strictAlong cfg path held = true from
+    this _ _ _ hw entry (checkInvE_entry _ _ _ _ valid)
+  intro b path held walk
+  induction walk generalizing held with
+  | here b =>
+    intro hn hb
+    obtain ⟨_, _, he⟩ := blockOk_effect cfg inv b held hb
+      (checkInvE_mem _ _ _ _ valid b hn).1
+    simp [strictAlong, localRule b held hn hb, he]
+  | @step b b' rest edge _ ih =>
+    intro hn hb
+    obtain ⟨_, next, he, hb'⟩ := checkInvE_step _ _ _ _ valid b b' hn hb edge
+    have hn' := shape_bounds cfg (checkInvE_mem _ _ _ _ valid b hn).2.2.2 edge
+    rw [strictAlong]
+    simp only [localRule b held hn hb, he, Bool.true_and]
+    exact ih next hn' hb'
 
 /-- For every finite walk from entry, Flow excludes sleeping under spinlock
 or RCU, and every normal return establishes the prescribed resource state. -/
@@ -211,6 +251,90 @@ def statusInv : Inv :=
 set_option maxHeartbeats 3000000 in
 theorem status_checked : checked status statusInv [] [] = true := by decide
 
+/- fs/proc/base.c and fs/proc/namespaces.c. down_read_killable can
+sleep before either outcome. Only the zero edge carries a read lock. -/
+def execOpen := graph 13
+  [(0,1),(0,12),(1,2),(1,12),(2,3),(2,4),(3,8),(4,6),(4,13),(5,6),
+   (5,8),(6,7),(6,8),(7,8),(8,9),(8,11),(9,10),(9,12),(10,12),(11,12),(13,5)]
+  [atBlock 4 (maySleep "down_read_killable"), atBlock 5 readUnlock, atBlock 13 readSuccess] 1
+
+theorem exec_open_checked : checked execOpen (states 14 [5] ["rwsem"]) [] [] = true := by decide
+
+def nsGet := graph 13
+  [(0,1),(0,12),(1,2),(1,12),(2,7),(2,13),(3,4),(3,6),(4,5),(4,6),
+   (5,6),(6,7),(7,8),(7,10),(8,9),(8,11),(9,11),(10,11),(11,12),(13,3)]
+  [atBlock 2 (maySleep "down_read_killable"), atBlock 6 readUnlock, atBlock 13 readSuccess] 1
+
+theorem ns_get_checked :
+    checked nsGet (states 14 [3,4,5,6] ["rwsem"]) [] [] = true := by decide
+
+def nsRead := graph 11
+  [(0,1),(0,10),(1,6),(1,11),(2,3),(2,4),(3,6),(4,5),(4,6),(5,6),
+   (6,7),(6,9),(7,8),(7,10),(8,10),(9,10),(11,2)]
+  [atBlock 1 (maySleep "down_read_killable"), atBlock 3 readUnlock, atBlock 4 readUnlock,
+   atBlock 5 (maySleep "readlink_copy"), atBlock 11 readSuccess] 1
+
+theorem ns_read_checked :
+    checked nsRead (states 12 [2,3,4] ["rwsem"]) [] [] = true := by decide
+
+/- fs/proc/array.c, do_task_stat. Replay compares the unspecialized
+graph, with edge effects for the read lock (66), non-null mm (67)
+and siglock (68). Block 63 reuses the null test from block 4. -/
+def taskStatBase := graph 66
+  [(0,65),(0,66),(1,2),(1,3),(2,3),(2,4),(3,4),(4,5),(4,15),(5,6),
+   (5,15),(6,7),(6,15),(7,8),(7,10),(8,9),(8,10),(9,8),(9,10),(10,11),
+   (10,12),(11,12),(12,13),(12,15),(13,14),(13,15),(14,15),(15,31),(15,68),
+   (16,17),(16,18),(17,18),(18,19),(19,20),(19,21),(19,22),(20,21),(21,22),
+   (22,19),(22,23),(23,24),(23,26),(24,25),(24,26),(25,26),(26,27),(26,28),
+   (27,28),(28,29),(28,30),(29,30),(30,31),(31,32),(31,34),(32,33),(32,34),
+   (33,34),(34,35),(34,36),(35,35),(35,36),(36,42),(37,38),(37,39),(38,39),
+   (39,40),(39,41),(40,41),(41,48),(41,49),(42,43),(42,45),(43,44),(43,45),
+   (44,44),(44,45),(45,37),(45,46),(46,37),(46,47),(47,42),(48,50),(49,50),
+   (50,51),(50,52),(51,53),(51,54),(52,53),(53,55),(54,55),(55,56),(55,57),
+   (56,57),(57,58),(57,59),(58,60),(59,60),(60,61),(60,62),(61,63),(62,63),
+   (63,65),(63,67),(64,65),(66,1),(67,64),(68,16)]
+  [atBlock 0 (maySleep "down_read_killable"), (4, ["acq:optional_mm"]),
+   atBlock 30 unlockRestore, (34, ["acq:rcu"]), atBlock 38 unlockRestore,
+   (39, ["rel:rcu"]), atBlock 47 lockSave, atBlock 63 readUnlock,
+   (63, ["rel:optional_mm"]), atBlock 64 putMM, atBlock 66 readSuccess,
+   atBlock 67 getMM, atBlock 68 lockSighand] 3
+
+/-- The mode phi at 42 selects sequence validation (45 → 46) on
+the first pass. After 47, the locked copies of 42–45 and 37 are
+69–72 and 73. Their mode bypasses validation and their non-null
+lock pointer selects cleanup. Both passes keep the thread loop. -/
+def statsEdges : Nat × Nat → List (Nat × Nat)
+  | (47,42) => [(47,69)]
+  | (45,37) => [(72,73)]
+  | (37,38) => [(73,38)]
+  | (a,b) => if 42 ≤ a ∧ a ≤ 44 then [(a,b),(a+27,b+27)] else [(a,b)]
+
+def taskStat : Cfg :=
+  { taskStatBase with n := 74, edges := taskStatBase.edges.flatMap statsEdges }
+
+def originalBlock (b : Nat) := if b = 73 then 37 else if 69 ≤ b then b - 27 else b
+
+theorem stats_projection :
+    (taskStat.edges.map fun (a,b) => (originalBlock a, originalBlock b)).eraseDups =
+      taskStatBase.edges ∧
+    (List.range 74).all (fun b =>
+      actionsAt taskStat b == actionsAt taskStatBase (originalBlock b)) = true := by decide
+
+def taskStatInv : Inv :=
+  let pending := ["optional_mm", "rwsem"]
+  let reading := "rcu" :: pending
+  ((List.range 74).map fun b => some (
+    if 1 ≤ b ∧ b ≤ 4 then ["rwsem"]
+    else if 16 ≤ b ∧ b ≤ 30 then ["spinlock", "saved"] ++ pending
+    else if b = 38 ∨ 69 ≤ b then ["spinlock", "saved"] ++ reading
+    else if (35 ≤ b ∧ b ≤ 39) ∨ (42 ≤ b ∧ b ≤ 47) then reading
+    else if (5 ≤ b ∧ b ≤ 63) ∨ b = 68 then pending
+    else if b = 64 then ["mm"]
+    else [])).toArray
+
+set_option maxHeartbeats 3000000 in
+theorem task_stat_checked : checked taskStat taskStatInv [] [] = true := by decide
+
 /- kernel/sched/wait.c and kernel/locking/semaphore.c. The caller
 owns the lock on both entry and return, including interrupted waits. -/
 def waitSites (b : Nat) (sleepName : String) (irq : Bool) : Sites :=
@@ -255,6 +379,15 @@ theorem sleeping_with_irqs_off_rejected :
     strictBlock irqHeld ["rel:spinlock", "sleep", "rel:irq"] = false := by decide
 
 theorem locked_put_rejected : strictBlock ["mm", "spinlock"] putMM.effects = false := by decide
+
+theorem interrupted_read_rejected :
+    checked { nsRead with edges := (11,6) :: nsRead.edges }
+      (states 12 [2,3,4] ["rwsem"]) [] [] = false := by decide
+
+theorem optimistic_restore_rejected : boolSucc taskStatBase taskStatInv 37 = false := by decide
+
+theorem locked_retry_rejected :
+    boolSucc { taskStat with edges := (72,46) :: taskStat.edges } taskStatInv 72 = false := by decide
 
 theorem failed_trylock_without_restore_rejected :
     checked { barn with actions := barn.actions.filter (fun a => a.1 != 4) }
@@ -302,11 +435,13 @@ theorem barn_exchange (src dec other inc : String) (r s : Rt) (n m : Nat)
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  let proofs := [``checked_walk, ``seccomp_checked, ``futex_checked, ``barn_checked,
+  let proofs := [``checked_walk, ``strict_walk, ``seccomp_checked, ``futex_checked, ``barn_checked,
     ``close_checked, ``rundown_checked, ``release_checked, ``statm_checked,
     ``wait_checked, ``wait_irq_checked, ``down_checked, ``common_checked,
     ``futex_empty_rejected, ``sleeping_with_irqs_off_rejected, ``missing_put_rejected,
     ``replace_full_checked, ``status_checked, ``locked_put_rejected,
+    ``exec_open_checked, ``ns_get_checked, ``ns_read_checked, ``stats_projection,
+    ``task_stat_checked, ``interrupted_read_rejected, ``optimistic_restore_rejected, ``locked_retry_rejected,
     ``failed_trylock_without_restore_rejected, ``barn_decrement, ``barn_exchange]
   for p in proofs do
     unless Klean.constantOk env p do throwError "AxiomGate failed for {p}"

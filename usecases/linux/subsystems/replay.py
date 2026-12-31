@@ -21,7 +21,8 @@ GROUPS = [*FILES.values(), *DIRS.values()]
 IRQ = {"_raw_spin_lock_irq", "_raw_spin_unlock_irq", "_raw_spin_lock_irqsave",
        "_raw_spin_unlock_irqrestore"}
 BLOCKING = {"schedule", "schedule_timeout", "wait_for_completion", "unmap_mapping_range",
-            "_copy_to_user", "_copy_from_user", "pde_seq_release", "close_pdeo", "mmput"}
+            "_copy_to_user", "_copy_from_user", "pde_seq_release", "close_pdeo", "mmput",
+            "down_read_killable", "readlink_copy"}
 MM = {"get_task_mm", "mmput"}
 
 # Function names in this build, paired with the corresponding Lean graphs.
@@ -30,6 +31,8 @@ GRAPHS = {
     "barn_get_empty_sheaf": "barn", "proc_pid_statm": "statm",
     "barn_replace_empty_sheaf": "barn", "barn_replace_full_sheaf": "replaceFull",
     "proc_pid_status": "status", "proc_entry_rundown": "rundown",
+    "proc_exec_id_open": "execOpen", "do_task_stat": "taskStatBase",
+    "proc_ns_get_link": "nsGet", "proc_ns_readlink": "nsRead",
     "proc_reg_release": "regRelease",
     "close_pdeo": "closePdeo", "do_wait_intr": "waitIntr false",
     "do_wait_intr_irq": "waitIntr true", "__down": "down",
@@ -66,14 +69,79 @@ def prepare(build, source, work):
                         "--json", dest / "flow.json"], check=True)
 
 
-def success_edge(fn, block, call, zero):
-    """LLVM branches to the false successor on a nonzero or non-null result."""
+def success_edge(fn, block, call, zero, *, equal=False):
+    """Return the successor selected by a successful result comparison."""
     blocks = fn["blocks"]
     cmp, branch = blocks[block][1][-2:]
     if not (cmp["op"] == "icmp" and cmp["pred"] == "eq" and cmp["lhs"] == call["result"]
             and cmp["rhs"] == zero and branch["op"] == "cbr" and branch["cond"] == cmp["result"]):
         raise ValueError(f"Unexpected result test in {fn['name']}")
-    return [label for label, _ in blocks].index(branch["f"].lstrip("%"))
+    target = branch["t" if equal else "f"]
+    return [label for label, _ in blocks].index(target.lstrip("%"))
+
+
+def check_exec_lock(fn, calls):
+    """Check all exec_update_lock operands against the same task->signal slot."""
+    defs = {i["result"]: i for _, block in fn["blocks"] for i in block if i["result"]}
+    if fn["name"] == "do_task_stat":
+        task = fn["pnames"][3]
+    else:
+        task, = [c["result"] for _, c in calls if c["callee"] == "get_pid_task"]
+    slot, = [i for i in defs.values() if i["op"] == "gep" and i["elem"] == "i8"
+             and i["steps"] == [("i64", "1504")] and i["base"] == task]
+    for _, c in calls:
+        if c["callee"] not in {"down_read_killable", "up_read"}:
+            continue
+        field = defs[c["args"][0]]
+        if not (field["op"] == "gep" and field["elem"] == "i8"
+                and field["steps"] == [("i64", "688")]
+                and defs[field["base"]]["raw"].split(", align")[0] ==
+                f"load ptr, ptr {slot['result']}"):
+            raise ValueError(f"Unexpected exec_update_lock operand in {fn['name']}")
+
+
+def check_stats(fn):
+    """Justify statsEdges using the mode, cleanup pointer and saved flags phis."""
+    blocks = fn["blocks"]
+    labels = ["%" + label for label, _ in blocks]
+    first, retry = labels[36], labels[47]
+    lock, _ = blocks[47][1]
+    restore, _ = blocks[38][1]
+    mode, ptr, flags = blocks[42][1][3:6]
+    branch = blocks[45][1][-1]
+    field = blocks[36][1][-2]
+    exec_field = blocks[0][1][-4]
+    seq = blocks[36][1][1]
+    if not (lock["callee"] == "_raw_spin_lock_irqsave" and lock["args"] == [field["result"]]
+            and field["op"] == "gep" and field["elem"] == "i8" and field["steps"] == [("i64", "196")]
+            and field["base"] == exec_field["base"]
+            and all(i["op"] == "phi" for i in (mode, ptr, flags))
+            and mode["incoming"] == [("true", first), ("false", retry)]
+            and branch["op"] == "cbr" and branch["cond"] == mode["result"]
+            and (branch["t"], branch["f"]) == (labels[46], labels[37])
+            and ptr["incoming"] == [("null", first), (field["result"], retry)]
+            and success_edge(fn, 37, ptr, "null") == 38
+            and flags["incoming"] == [(seq["result"], first), (lock["result"], retry)]
+            and restore["callee"] == "_raw_spin_unlock_irqrestore"
+            and restore["args"] == [ptr["result"], flags["result"]]):
+        raise ValueError("Unexpected stats_lock retry or cleanup")
+    for b, op in [(34, "incq"), (39, "decq")]:
+        if not any(i["op"] == "call_asm" and i["text"] == f"{op} %gs:$0"
+                   and i["args"] == ["@__preempt_count"] * 2 for i in blocks[b][1]):
+            raise ValueError("Missing preemption boundary around stats_lock")
+
+
+def task_mm_edge(fn, call):
+    """Both the early test and the final mmput decision branch on the same i1."""
+    blocks = fn["blocks"]
+    cmp, early = blocks[4][1][-2:]
+    late = blocks[63][1][-1]
+    if not (cmp["op"] == "icmp" and cmp["pred"] == "ne" and cmp["lhs"] == call["result"]
+            and cmp["rhs"] == "null" and early["op"] == late["op"] == "cbr"
+            and early["cond"] == late["cond"] == cmp["result"]
+            and early["t"] == "%" + blocks[5][0] and late["t"] == "%" + blocks[64][0]):
+        raise ValueError("Unexpected do_task_stat mm null test")
+    return 64
 
 
 def check_barn_flags(fn, b, success):
@@ -143,6 +211,7 @@ def compare(fn, calls, out):
     cfg = flow.cfg_of_fn(fn)
     returns = [(b, a) for b, a in cfg["actions"] if a == "ret"]
     actions = []
+    branch_actions = []
     effects = {
         "_raw_spin_lock": ["acq:spinlock"], "_raw_spin_unlock": ["rel:spinlock"],
         "_raw_spin_lock_irq": ["acq:irq", "acq:spinlock"],
@@ -152,44 +221,56 @@ def compare(fn, calls, out):
         **{symbol: ["sleep"] for symbol in BLOCKING},
         "close_pdeo": ["rel:spinlock", "sleep"], "indirect": ["sleep"],
         "mmput": ["sleep", "rel:mm"],
+        "up_read": ["rel:rwsem"],
     }
     if name == "futex_q_lockptr_lock":
         # The source RCU guard is inlined in this build.
         actions.extend([(0, "acq:rcu"), (2, "rel:rcu")])
+    if name == "do_task_stat":
+        check_stats(fn)
+        actions.extend([(34, "acq:rcu"), (39, "rel:rcu")])
     for b, call in calls:
         symbol = call["callee"]
-        if symbol not in {"_raw_spin_trylock", "get_task_mm", "lock_task_sighand"}:
-            actions.extend((b, a) for a in effects.get(symbol, []))
-            continue
-
+        actions.extend((b, a) for a in effects.get(symbol, []))
         test = b
-        if symbol == "get_task_mm":
-            puts = [c["args"] for _, c in calls if c["callee"] == "mmput"]
-            if puts != [[call["result"]]]:
-                raise ValueError("mmput argument differs from get_task_mm result")
-            if name == "proc_pid_status":
-                test = 23
-                actions.extend([(b, "acq:optional_mm"), (test, "rel:optional_mm")])
-        success = success_edge(fn, test, call, "0" if symbol == "_raw_spin_trylock" else "null")
         new = cfg["n"]
-        cfg["n"] += 1
-        cfg["edges"].remove((test, success))
-        cfg["edges"].extend([(test, new), (new, success)])
-        if symbol == "_raw_spin_trylock":
+        if symbol == "down_read_killable":
+            check_exec_lock(fn, calls)
+            success = success_edge(fn, b, call, "0", equal=True)
+            actions.append((new, "acq:rwsem"))
+        elif symbol == "_raw_spin_trylock":
+            success = success_edge(fn, b, call, "0")
             failure = check_barn_flags(fn, b, success)
             actions.extend([(b, "acq:saved"), (failure, "rel:saved"), (new, "acq:spinlock")])
         elif symbol == "lock_task_sighand":
-            restore, = [c for _, c in calls if c["callee"] == "_raw_spin_unlock_irqrestore"]
+            success = success_edge(fn, b, call, "null")
+            restore, = [c for block, c in calls if c["callee"] == "_raw_spin_unlock_irqrestore"
+                        and (name != "do_task_stat" or block == 30)]
             flags, = [i for _, block in fn["blocks"] for i in block
                       if i["result"] == restore["args"][1]]
             if flags["raw"].split(", align")[0] != f"load i64, ptr {call['args'][1]}":
                 raise ValueError("Sighand restore uses a different flags slot")
             actions.extend([(new, "acq:saved"), (new, "acq:spinlock")])
-        else:
+        elif symbol == "get_task_mm":
+            puts = [c["args"] for _, c in calls if c["callee"] == "mmput"]
+            if puts != [[call["result"]]]:
+                raise ValueError("mmput argument differs from get_task_mm result")
+            test = {"proc_pid_status": 23, "do_task_stat": 63}.get(name, b)
+            if test != b:
+                actions.append((b, "acq:optional_mm"))
+                # Discharge at the branch, after any calls in the test block.
+                branch_actions.append((test, "rel:optional_mm"))
+            success = (task_mm_edge(fn, call) if name == "do_task_stat"
+                       else success_edge(fn, test, call, "null"))
             actions.append((new, "acq:mm"))
+        else:
+            continue
+        cfg["n"] += 1
+        cfg["edges"].remove((test, success))
+        cfg["edges"].extend([(test, new), (new, success)])
 
     cfg["edges"].sort()
-    cfg["actions"] = sorted(actions, key=lambda pair: pair[0]) + returns
+    cfg["actions"] = sorted(actions + branch_actions, key=lambda pair: pair[0]) + returns
     print(flow.lean_cfg(name, cfg), file=out)
     print(f"example : cfg_{name} = {GRAPHS[name]} := by decide", file=out)
     if name == "barn_get_empty_sheaf":
@@ -210,26 +291,37 @@ def measure(work, out):
         directory = work / group
         report = json.loads((directory / "extract.json").read_text())
         verdicts = json.loads((directory / "flow.json").read_text())
+        pending = {(v["file"], v["fn"]) for v in verdicts["verdicts"] if not v["certified"]}
         counts = Counter()
+        projected = Counter()
         for path in sorted(directory.glob("*.ll")):
             for fn in extract.parse_ll(path.read_text()):
                 insns = [(b, i) for b, (_, block) in enumerate(fn["blocks"]) for i in block]
                 calls = [(b, i) for b, i in insns if i["op"] == "call"]
                 symbols = {i["callee"] for _, i in calls}
                 counts["functions"] += 1
-                counts["irq"] += bool(symbols & IRQ)
-                counts["blocking"] += bool(symbols & BLOCKING)
-                counts["mm"] += bool(symbols & MM)
-                counts["i32_dec"] += any(i["op"] == "add" and i["ty"] == "i32"
-                                         and i["rhs"] == "-1" for _, i in insns)
+                sites = {
+                    "irq": bool(symbols & IRQ),
+                    "blocking": bool(symbols & BLOCKING),
+                    "mm": bool(symbols & MM),
+                    "i32_dec": any(i["op"] == "add" and i["ty"] == "i32" and i["rhs"] == "-1"
+                                   for _, i in insns),
+                }
+                counts.update(sites)
                 if fn["name"] in GRAPHS:
+                    if (path.name, fn["name"]) in pending:
+                        projected["additional"] += 1
+                    projected.update(k for k in ("irq", "blocking", "mm") if sites[k])
+                    if fn["name"] in {"barn_get_empty_sheaf", "barn_replace_empty_sheaf",
+                                     "barn_replace_full_sheaf"}:
+                        projected["i32_dec"] += sites["i32_dec"]
                     found[fn["name"]] += 1
                     compare(fn, calls, out)
         if not (report["config_sources"] == report["tus_parsed"] and
                 counts["functions"] == report["functions_extracted"]):
             raise ValueError(f"Incomplete extraction for {group}")
         print(group, report["tus_parsed"], dict(counts),
-              {k: verdicts[k] for k in ("total", "ok", "certified")})
+              {k: verdicts[k] for k in ("total", "ok", "certified")}, "projected", dict(projected))
     if found != Counter(GRAPHS.keys()):
         raise ValueError(f"Expected one definition per graph, found {found}")
 

@@ -13,6 +13,8 @@ extern void _raw_spin_unlock_irqrestore(void *, unsigned long);
 extern void rt_spin_lock(void *);
 extern void rt_spin_unlock(void *);
 extern void schedule(void);
+extern void migrate_disable(void);
+extern void migrate_enable(void);
 extern int _raw_spin_trylock(void *);
 extern int rt_spin_trylock(void *);
 #define raw_spin_lock _raw_spin_lock
@@ -322,5 +324,62 @@ void raw_to_spin_refresh(raw_spinlock_t *raw, spinlock_t *plain)
     raw_spin_unlock(raw);
     spin_lock(plain);
     use_cpu_slot(this_cpu_ptr(&probe_slot));
+    spin_unlock(plain);
+}
+
+/* Keep the original slot while switching locks without holding both. */
+void raw_to_spin_pinned(raw_spinlock_t *raw, spinlock_t *plain)
+{
+    unsigned long *slot;
+
+    raw_spin_lock(raw);
+    slot = this_cpu_ptr(&probe_slot);
+    migrate_disable();
+    raw_spin_unlock(raw);
+    spin_lock(plain);
+    migrate_enable();
+    use_cpu_slot(slot);
+    spin_unlock(plain);
+}
+
+void raw_to_spin_late_disable(raw_spinlock_t *raw, spinlock_t *plain)
+{
+    unsigned long *slot;
+
+    raw_spin_lock(raw);
+    slot = this_cpu_ptr(&probe_slot);
+    raw_spin_unlock(raw);
+    migrate_disable();
+    spin_lock(plain);
+    migrate_enable();
+    use_cpu_slot(slot);
+    spin_unlock(plain);
+}
+
+void raw_to_spin_early_enable(raw_spinlock_t *raw, spinlock_t *plain)
+{
+    unsigned long *slot;
+
+    raw_spin_lock(raw);
+    slot = this_cpu_ptr(&probe_slot);
+    migrate_disable();
+    raw_spin_unlock(raw);
+    migrate_enable();
+    spin_lock(plain);
+    use_cpu_slot(slot);
+    spin_unlock(plain);
+}
+
+void raw_to_spin_pinned_overlap(raw_spinlock_t *raw, spinlock_t *plain)
+{
+    unsigned long *slot;
+
+    raw_spin_lock(raw);
+    slot = this_cpu_ptr(&probe_slot);
+    migrate_disable();
+    spin_lock(plain);
+    raw_spin_unlock(raw);
+    migrate_enable();
+    use_cpu_slot(slot);
     spin_unlock(plain);
 }

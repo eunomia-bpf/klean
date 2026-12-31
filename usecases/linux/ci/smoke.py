@@ -116,11 +116,15 @@ def check_percpu(functions, report, smp):
     assert slots.keys() == {"raw_cpu_slot", "spin_cpu_slot", "nested_cpu_slot",
                             "relock_cpu_slot", "refresh_cpu_slot", "raw_to_spin_refresh",
                             "raw_to_spin_overlap", "raw_to_spin_gap",
-                            "spin_to_raw_overlap", "spin_to_raw_gap"}
-    gaps = {"relock_cpu_slot", "raw_to_spin_gap", "spin_to_raw_gap"}
+                            "spin_to_raw_overlap", "spin_to_raw_gap", "raw_to_spin_pinned",
+                            "raw_to_spin_late_disable", "raw_to_spin_early_enable",
+                            "raw_to_spin_pinned_overlap"}
+    gaps = {"relock_cpu_slot", "raw_to_spin_gap", "spin_to_raw_gap",
+            "raw_to_spin_late_disable", "raw_to_spin_early_enable"}
+    overlaps = {"raw_to_spin_overlap", "raw_to_spin_pinned_overlap"}
     for name, row in slots.items():
         assert row["pin_lost"] == (smp and name in gaps)
-        blocks = report["preempt_rt"] and name == "raw_to_spin_overlap"
+        blocks = report["preempt_rt"] and name in overlaps
         assert row["sleep_in_atomic"] == (["raw"] if blocks else [])
         assert row["trace"].count("capture") == int(smp)
     assert (slots["relock_cpu_slot"] == slots["refresh_cpu_slot"]) == (not smp)
@@ -157,6 +161,21 @@ def check_percpu(functions, report, smp):
     for other in ("raw_to_spin_gap", "spin_to_raw_overlap", "nested_cpu_slot"):
         changed = dict(functions[other], name="raw_to_spin_overlap")
         with unittest.TestCase().assertRaises(ValueError):
+            percpu.extract(changed, spec, resources, smp)
+    # All variants balance both locks and the migration calls. Moving
+    # either boundary or overlapping the locks changes the guarantee.
+    pinned = functions["raw_to_spin_pinned"]
+    for other in ("raw_to_spin_late_disable", "raw_to_spin_early_enable",
+                  "raw_to_spin_pinned_overlap", "raw_to_spin_gap"):
+        changed = dict(functions[other], name=pinned["name"])
+        with unittest.TestCase().assertRaises(ValueError):
+            percpu.extract(changed, spec, resources, smp)
+    for symbol, replacement in (("migrate_disable", {"args": [pinned["pnames"][0]]}),
+                                ("migrate_enable", {"callee": "migrate_disable"})):
+        changed = deepcopy(pinned)
+        call = next(i for i in changed["blocks"][0][1] if i.get("callee") == symbol)
+        call.update(replacement)
+        with unittest.TestCase().assertRaisesRegex(ValueError, "pinning lock"):
             percpu.extract(changed, spec, resources, smp)
     if smp:
         # The same lock is held at use. Only the lookup site differs.

@@ -23,6 +23,11 @@ release = "_raw_spin_unlock"
 acquire = "_raw_spin_lock"
 release = "_raw_spin_unlock"
 
+[resources.migration]
+acquire = "migrate_disable"
+release = "migrate_enable"
+no_args = true
+
 [resources.irq]
 acquire = "x86Cli"
 release = "x86Sti"
@@ -114,7 +119,7 @@ slot = "@probe_slot"
 offset = "@this_cpu_off"
 read_offset = 'movq %gs:$1, $0'
 use = "use_cpu_slot"
-pins = ["raw", "plain"]
+pins = ["raw", "plain", "migration"]
 
 # UP uses the slot directly and omits the capture.
 [percpu.probes.raw_cpu_slot]
@@ -156,3 +161,31 @@ trace = ["acq:plain", "capture", "rel:plain", "acq:raw", "use", "rel:raw"]
 [percpu.probes.raw_to_spin_refresh]
 params = ["raw", "plain"]
 trace = ["acq:raw", "rel:raw", "acq:plain", "capture", "use", "rel:plain"]
+
+[percpu.probes.raw_to_spin_pinned]
+params = ["raw", "plain"]
+trace = [
+    "acq:raw", "capture", "acq:migration", "rel:raw",
+    "acq:plain", "rel:migration", "use", "rel:plain",
+]
+
+[percpu.probes.raw_to_spin_late_disable]
+params = ["raw", "plain"]
+trace = [
+    "acq:raw", "capture", "rel:raw", "acq:migration",
+    "acq:plain", "rel:migration", "use", "rel:plain",
+]
+
+[percpu.probes.raw_to_spin_early_enable]
+params = ["raw", "plain"]
+trace = [
+    "acq:raw", "capture", "acq:migration", "rel:raw",
+    "rel:migration", "acq:plain", "use", "rel:plain",
+]
+
+[percpu.probes.raw_to_spin_pinned_overlap]
+params = ["raw", "plain"]
+trace = [
+    "acq:raw", "capture", "acq:migration", "acq:plain",
+    "rel:raw", "rel:migration", "use", "rel:plain",
+]

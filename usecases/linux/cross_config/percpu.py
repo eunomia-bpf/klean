@@ -50,8 +50,12 @@ def extract(fn, spec, resources, smp):
             action, kind = event.split(":")
             rule = resources[kind]
             acquire = action == "acq"
-            if (kind not in spec["pins"] or len(call["args"]) != 1 or
-                    params.get(call["args"][0]) != kind or
+            args = call["args"]
+            # Task-local migration control has no lock operand.
+            matches = not args if rule.get("no_args") else (
+                len(args) == 1 and params.get(args[0]) == kind)
+            if (action not in ("acq", "rel") or acquire == (kind in pins) or
+                    kind not in spec["pins"] or not matches or
                     call["callee"] != rule["acquire" if acquire else "release"]):
                 raise ValueError(f"{name}: wrong pinning lock for {event}")
             if acquire:

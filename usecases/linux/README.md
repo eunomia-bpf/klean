@@ -250,7 +250,7 @@ layouts and rejects other instruction or branch shapes.
 
 ### Per-CPU pointers across lock boundaries
 
-Ten probes pass a pointer from `this_cpu_ptr(&probe_slot)` to a nonblocking
+Fourteen probes pass a pointer from `this_cpu_ptr(&probe_slot)` to a nonblocking
 call that expects the current CPU's slot. On SMP, the
 [extractor](cross_config/percpu.py) follows the x86 `%gs` read of
 `this_cpu_off`, the addition of the slot base and the pointer cast through
@@ -261,31 +261,51 @@ to the call operand. On UP, the call receives `@probe_slot` directly.
 | Both under one raw or ordinary lock | Pass | Pass | Pass |
 | Look up under nested locks, release the inner raw lock, use under the outer ordinary lock | Pass | Pass | Pass |
 | Release and reacquire the ordinary lock between lookup and use | Pin lost | Pin lost | Pass |
-| Change locks in either direction with a gap between them | Pin lost | Pin lost | Pass |
+| Change locks in either direction with an unpinned gap | Pin lost | Pin lost | Pass |
+| Disable migration across raw unlock and ordinary lock | Pass | Pass | Pass |
+| Disable migration after raw unlock or enable it before ordinary lock | Pin lost | Pin lost | Pass |
 | Take the raw lock before releasing the ordinary lock | Pass | Pass | Pass |
-| Take the ordinary lock before releasing the raw lock | Pass | May sleep under raw lock | Pass |
+| Take the ordinary lock before releasing the raw lock, with or without migration disabled | Pass | May sleep under raw lock | Pass |
 | Look up after releasing either lock and acquiring the ordinary lock | Pass | Pass | Pass |
 
-`locks.smp` records the resolved mode. Each of the 70 `locks.percpu` rows
+`locks.smp` records the resolved mode. Each of the 98 `locks.percpu` rows
 across the seven profiles reports `pin_lost` and `sleep_in_atomic`
 separately. Both lock kinds prevent migration while held. An ordinary RT
-lock allows preemption and can block on acquisition. Lean gives all held
-locks a shared pin token. On SMP, lookup exchanges that token for a live
-pointer obligation and use returns the token. Releasing the last lock
-requires the pin back. Reacquiring it later cannot repair the gap.
+lock allows preemption and can block on acquisition. Lean tracks one pin
+shared by locks and explicit migration control. On SMP, lookup exchanges
+that token for a live pointer obligation and use returns the token.
+Releasing the last source of pinning requires the token back. Reacquiring
+it later cannot repair the gap.
 
-For a pointer captured under a raw lock and used under an ordinary lock,
-Lean rules out both orderings of the two middle calls on SMP with RT.
-Overlapping the locks preserves the pin but can block under the raw lock.
-Releasing the raw lock first avoids that conflict but loses the pin.
-`raw_to_spin_refresh` releases the raw lock, acquires the ordinary lock
-and only then looks up the slot. It passes in every profile.
+Consider a pointer captured under a raw lock and used under an ordinary
+lock. On SMP with RT, overlapping the locks preserves the pin but may
+block under the raw lock. Simply dropping the raw lock first loses the
+pin. `raw_to_spin_refresh` avoids both problems by looking up the slot
+after acquiring the ordinary lock.
 
-Under these lock contracts, Lean proves that a Flow certificate exists
-for exactly the passing cases above. The proof assumes the LLVM projection
-and checks continuity of CPU identity. A lost pin means migration became
-possible. It does not show that migration occurred or check concurrent
-access to the slot contents, deadlocks or the implementation of unlock.
+To keep the **original** pointer, `raw_to_spin_pinned` executes these
+four calls between lookup and use.
+
+```c
+migrate_disable();
+raw_spin_unlock(raw);
+spin_lock(plain);
+migrate_enable();
+```
+
+`raw_to_spin_portable` checks both lock orders and all six placements
+of one matched migration pair between lookup and use, plus the case
+without a pair. Only the order above admits a Flow certificate across
+all SMP and RT settings. The C probes cover that order, a late disable,
+an early enable and overlapping locks with migration disabled.
+
+Only the probes compile with `-DMODULE` so that `linux/sched.h` exposes
+the two migration calls instead of inlining scheduler code. The proof
+assumes the LLVM projection and call contracts. Disabling migration
+pins the task without disabling preemption or preventing reentrancy.
+A lost pin means the pointer may cease to name the current CPU's slot.
+The proof does not establish actual migration, protection of slot
+contents, deadlock freedom or scheduler and unlock implementations.
 
 ### BPF ID operations across profiles
 

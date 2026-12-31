@@ -129,8 +129,10 @@ def main():
             entries = sample(db, src, build, work, sources)
             flags = probe_flags(entries[0], build)
             config["bounds"] = bounds(src, work, flags)
-            locks = replay.extract(work, options, [*flags, "-c", "-o", "locks.o",
-                                                   str(replay.HERE / "locks.c")])
+            # Use the exported migration calls for the probes. Built-in code
+            # inlines scheduler internals from linux/sched.h instead.
+            command = [*flags, "-DMODULE", "-c", "-o", "locks.o", str(replay.HERE / "locks.c")]
+            locks = replay.extract(work, options, command)
             reports.append(locks)
             hashes = {}
             result = verify.analyze(src, build, work, args.jobs,

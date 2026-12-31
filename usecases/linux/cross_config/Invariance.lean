@@ -260,8 +260,8 @@ def tryFindings (rt : Bool) :
        tryExit t masked == some ["spinlock"], if ok then [] else ["irq"])
 
 /- Both lock kinds pin the task to its CPU, including ordinary RT locks
-after acquisition. All held locks share one pin. On SMP, a pointer
-capture borrows that pin until use. Dropping the last lock during
+after acquisition. Locks and explicit migration control share one pin.
+On SMP, a pointer capture borrows that pin until use. Dropping the last pin during
 the borrow attempts to release a token no longer available. On UP the
 consumer receives the global directly. -/
 inductive SlotProbe where
@@ -281,9 +281,9 @@ def slotTrace (rt smp : Bool) (p : SlotProbe) : Trace :=
 def slotActions (smp : Bool) (depth : Nat) : Trace → Trace
   | [] => []
   | a :: rest =>
-    if a == "acq:raw" || a == "acq:plain" then
+    if a == "acq:raw" || a == "acq:plain" || a == "acq:migration" then
       [a] ++ (if depth == 0 then ["acq:pin"] else []) ++ slotActions smp (depth + 1) rest
-    else if a == "rel:raw" || a == "rel:plain" then
+    else if a == "rel:raw" || a == "rel:plain" || a == "rel:migration" then
       (if depth == 1 then ["rel:pin"] else []) ++ [a] ++ slotActions smp (depth - 1) rest
     else if a == "capture" then
       ["rel:pin", "acq:slot"] ++ slotActions smp depth rest
@@ -313,35 +313,55 @@ theorem slot_certified (rt smp : Bool) (p : SlotProbe) :
     apply certify
     cases rt <;> cases smp <;> cases p <;> first | decide | simp at h
 
-/- The first lock protects lookup and the second protects use. With
-overlap, the second acquisition precedes the first release. The pin
-survives, but the acquisition itself may be forbidden. -/
-def handoff (rt smp rawFirst overlap : Bool) : Trace :=
+/- Between lookup and use the task drops one lock and takes another.
+One matched migrate_disable/enable pair can surround either call, both
+calls or neither. The pair pins the task without excluding sleep. -/
+inductive MigrationWindow where
+  | absent | beforeBoth | firstOnly | both | between | secondOnly | afterBoth
+  deriving DecidableEq, BEq
+
+def pinned (t : Trace) := ["acq:migration"] ++ t ++ ["rel:migration"]
+
+def MigrationWindow.place (window : MigrationWindow) (a b : Trace) : Trace :=
+  match window with
+  | .absent => a ++ b
+  | .beforeBoth => pinned [] ++ a ++ b
+  | .firstOnly => pinned a ++ b
+  | .both => pinned (a ++ b)
+  | .between => a ++ pinned [] ++ b
+  | .secondOnly => a ++ pinned b
+  | .afterBoth => a ++ b ++ pinned []
+
+def handoff (rt smp rawFirst overlap : Bool) (window : MigrationWindow) : Trace :=
   let takeSpin := (if rt then ["sleep"] else []) ++ ["acq:plain"]
   let first := if rawFirst then ["acq:raw"] else takeSpin
   let second := if rawFirst then takeSpin else ["acq:raw"]
   let dropFirst := if rawFirst then ["rel:raw"] else ["rel:plain"]
   let dropSecond := if rawFirst then ["rel:plain"] else ["rel:raw"]
   first ++ (if smp then ["capture"] else []) ++
-    (if overlap then second ++ dropFirst else dropFirst ++ second) ++ ["use"] ++ dropSecond
+    (if overlap then window.place second dropFirst else window.place dropFirst second) ++
+    ["use"] ++ dropSecond
 
-theorem handoff_effects (rt smp rawFirst overlap : Bool) :
-    let g := project "raw" (slotActions smp 0 (handoff rt smp rawFirst overlap))
-    foldEffects g [0] [] = (if smp && !overlap then none else some []) ∧
+def losesPin (smp overlap : Bool) (window : MigrationWindow) : Bool :=
+  smp && !overlap && window != .both
+
+theorem handoff_effects (rt smp rawFirst overlap : Bool) (window : MigrationWindow) :
+    let g := project "raw" (slotActions smp 0 (handoff rt smp rawFirst overlap window))
+    foldEffects g [0] [] = (if losesPin smp overlap window then none else some []) ∧
     foldExcludes g [0] [] = !(rt && rawFirst && overlap) := by
-  cases rt <;> cases smp <;> cases rawFirst <;> cases overlap <;> decide
+  cases rt <;> cases smp <;> cases rawFirst <;> cases overlap <;> cases window <;> decide
 
-theorem handoff_certified (rt smp rawFirst overlap : Bool) :
-    Certified rt (slotActions smp 0 (handoff rt smp rawFirst overlap)) ↔
-      (smp && !overlap) = false ∧ (rt && rawFirst && overlap) = false := by
+theorem handoff_certified (rt smp rawFirst overlap : Bool) (window : MigrationWindow) :
+    Certified rt (slotActions smp 0 (handoff rt smp rawFirst overlap window)) ↔
+      losesPin smp overlap window = false ∧ (rt && rawFirst && overlap) = false := by
   constructor
   · intro h
     obtain ⟨safe, balanced⟩ := sound h "raw" (by cases rt <;> decide)
-    obtain ⟨effect, excl⟩ := handoff_effects rt smp rawFirst overlap
+    obtain ⟨effect, excl⟩ := handoff_effects rt smp rawFirst overlap window
     rw [balanced] at effect
     rw [safe] at excl
     constructor
-    · cases mask : smp && !overlap
+    · cases mask : losesPin smp overlap window
       · rfl
       · rw [mask] at effect
         contradiction
@@ -351,22 +371,38 @@ theorem handoff_certified (rt smp rawFirst overlap : Bool) :
         contradiction
   · rintro ⟨pin, sleep⟩
     apply certify
-    cases rt <;> cases smp <;> cases rawFirst <;> cases overlap <;>
+    cases rt <;> cases smp <;> cases rawFirst <;> cases overlap <;> cases window <;>
       first | decide | contradiction
 
 theorem raw_to_spin_rt (overlap : Bool) :
-    ¬ Certified true (slotActions true 0 (handoff true true true overlap)) := by
+    ¬ Certified true (slotActions true 0 (handoff true true true overlap .absent)) := by
   rw [handoff_certified]
   cases overlap <;> decide
 
+theorem raw_to_spin_portable (overlap : Bool) (window : MigrationWindow) :
+    (∀ rt smp, Certified rt (slotActions smp 0 (handoff rt smp true overlap window))) ↔
+      overlap = false ∧ window = .both := by
+  constructor
+  · intro h
+    have necessary := (handoff_certified _ _ _ _ _).mp (h true true)
+    cases overlap <;> cases window <;> first | decide | contradiction
+  · rintro ⟨rfl, rfl⟩ rt smp
+    rw [handoff_certified]
+    cases rt <;> cases smp <;> decide
+
 def slotFindings (rt smp : Bool) : List (String × Trace × Bool × List String) :=
   let slot := slotTrace rt smp
-  let change := handoff rt smp
+  let change := fun first overlap => handoff rt smp first overlap .absent
+  let forward := handoff rt smp true
   let probes := [("raw_cpu_slot", slot .rawLock), ("spin_cpu_slot", slot .ordinary),
     ("nested_cpu_slot", slot .nested), ("relock_cpu_slot", slot .relock),
     ("refresh_cpu_slot", slot .refresh), ("raw_to_spin_overlap", change true true),
     ("raw_to_spin_gap", change true false), ("spin_to_raw_overlap", change false true),
-    ("spin_to_raw_gap", change false false), ("raw_to_spin_refresh", slot .rawRefresh)]
+    ("spin_to_raw_gap", change false false), ("raw_to_spin_refresh", slot .rawRefresh),
+    ("raw_to_spin_pinned", forward false .both),
+    ("raw_to_spin_late_disable", forward false .secondOnly),
+    ("raw_to_spin_early_enable", forward false .firstOnly),
+    ("raw_to_spin_pinned_overlap", forward true .both)]
   probes.map fun (name, t) =>
     let acts := slotActions smp 0 t
     let lost := (foldEffects (project "raw" acts) [0] []).isNone
@@ -405,7 +441,7 @@ open Lean in
             ``irq_then_raw_irqsave, ``spin_after_raw_irqrestore, ``raw_irq_guard, ``spin_irq_guard,
             ``masked_effects, ``masked_preservation, ``try_restores, ``try_guard,
             ``relock_loses_pin, ``slot_certified, ``handoff_effects, ``handoff_certified,
-            ``raw_to_spin_rt] do
+            ``raw_to_spin_rt, ``raw_to_spin_portable] do
     unless Klean.constantOk env c do throwError "AxiomGate failed on {c}"
 
 end LinuxLocks

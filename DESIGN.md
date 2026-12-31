@@ -1,6 +1,6 @@
 # Technical Design (`DESIGN.md`)
 
-**Status:** Frozen v1.2 (2026-12-31)
+**Status:** Frozen v1.3 (2026-12-31)
 **Supersedes:** Legacy `docs/architecture.md`, `docs/m1.md`, `docs/roadmap.md`
 **Companion Documents:** [STORY.md](STORY.md) · [DECISIONS.md](DECISIONS.md) · [TRUSTBASE.md](TRUSTBASE.md)
 
@@ -85,6 +85,7 @@ compcertlean / compcertlean-verifier / bpflean / x86lean / lnsym
   - `klean-solve abstract --work-dir <ir> [--json <out>]` — generic LLVM abstract interpreter (`Interval` + `KnownBits` + pointer bounds/init) and loop-bound / termination rank checker.
   - `klean-solve equiv <old.ll> <new.ll> [--fn <name>] [--pack <pack.toml>]` — generic relational refinement & UB non-regression checker.
   - `klean-solve protocol <protocol.toml>` — generic parameterized arbitrary-N protocol invariant checker.
+  - `klean-solve end2end --work-dir <ir> --cache <sqlite> [--pack <pack.toml>] [--asm-report <json>]` — whole-kernel bottom-up compositional closure + monotonic TCB ledger.
 
 ### 2.3 `klean verify` (Umbrella Pipeline)
 - `klean verify [--config .klean.toml] [--update-store | --flow-report]`
@@ -174,6 +175,20 @@ exit = ["<r1>"]                        # resources expected held on normal retur
 
 ---
 
+### Engine 5: Fast Reflective Whole-Kernel End-to-End Closure & Monotonic TCB Ledger (`solver/Solver/EndToEnd.lean`)
+- **Design Principle — Big Scope + Fast Replay (Zero Proof Search in Lean)**:
+  - Rather than constructing millions of lines of bespoke per-function proof scripts, **all heavy solving runs outside Lean** in streaming, parallel, content-addressed native code (computing CFG fixpoints, abstract-domain witnesses, loop ranks, lock-order DAGs, stack bounds, canonical asm dedup, and bottom-up call-graph closure across all 16,979+ Linux functions in seconds to minutes).
+  - Lean 4 executes **only O(N) total reflective checkers** (`FlowScan`, `AbstractCheck`, `TerminationCheck`, `EndToEnd.checkClosure`) whose soundness is proved **once**, backed by SQLite incremental caching keyed on `(ir_hash, callee_hashes)` for sub-2-second incremental re-verification.
+- **Compositional End-to-End Definition**:
+  - A function `f` is **end-to-end closed** iff (a) `f` passes all active local reflective checkers (`Flow` / `Abstract` / `Termination` / `Stack`), (b) every inline-assembly site in `f` is discharged by `x86lean` / `LNSym` (or Ring-0 Sail-derived semantics), and (c) every transitive callee of `f` is end-to-end closed or explicitly enumerated in the residual TCB leaf ledger.
+- **Four-Level Monotonic TCB Compression Ladder**:
+  1. **Bottom-up callee closure**: automatically discharge transitive callees in reverse topological SCC order instead of leaving them as black-box assumptions.
+  2. **Self-discharging `EnvSpec` packs**: whenever a kernel primitive declared in `pack.toml` (e.g. `_raw_spin_lock`, `kref_put`) has its own C+asm body verified in the whole-kernel build, automatically promote it from `assumed` -> `verified` in the TCB ledger.
+  3. **Systematic `PrivAsmTCB` reduction** (baseline on Linux 7.4 `build-minimal`: `15,792 / 22,069 = 71.6%` discharged, `6,277` residual):
+     - First eliminate non-privileged categories via extractor/CFG lifting: inline-asm `call` (`1,469`), `callbr` / `asm goto` (`672`), `alternatives` (`534`), and `implicit-width`/fences (`317`);
+     - Then discharge Ring-0 `cli`/`sti` (`674`), `rdmsr`/`wrmsr` (`531`), and `control-register` (`52`) using MIT `shina-lab/sail-x86` Ring-0 instruction semantics (re-targeted cleanly to Lean `v4.35.0`, zero Mathlib), driving whole-kernel inline-asm discharge past **90%+** with canonical template deduplication (checking tens of thousands of sites via ~100 unique certificates in seconds).
+  4. **Optional binary translation validation & zero-Mathlib `iris-lean`**: for critical slices, support IR-to-`.o` machine-code equivalence checks against `x86lean`/`LNSym` and evaluate zero-Mathlib `leanprover-community/iris-lean` (`subDir = "Iris"`) as the generic multi-core ownership framing layer.
+
 ## 5. Verified Bug-Fix Patches (`patches/`)
 
 Confirmed real bugs found in unmodified upstream codebases are never hacked into the read-only source checkout. Instead, each confirmed fix is tracked as a standard unified diff under `patches/<target>/<NNN>-<slug>.patch` (indexed in `patches/README.md`) with:
@@ -208,3 +223,4 @@ Every push and pull request is gated by `.github/workflows/ci.yml`:
 | **M-Abstract** | Generic LLVM UB Abstract Interpreter & Bounded Termination | `solver/Solver/Llvm/Abstract.lean` (`Interval + KnownBits + PtrBounds/Init`) + `Termination.lean` (loop-rank bound checker) with single kernel-checked soundness theorems; `klean-solve abstract` automatically discharges real `.ko` / C arithmetic, bounds, stack-init, and callback termination differentially validated against Clang. |
 | **M-Equiv-ISA-WP** | Relational Livepatch + ISA + Automated WP | `klean-solve equiv old.ll new.ll` proves positive & rejects buggy livepatch/C-refactor pairs; reusable `grind`/`omega` WP tactic in `solver/Solver/Tactics/` collapses per-function C WP proofs (validated downstream on `iovisor/ubpf` Draft PR `#855`); `x86lean`/`LNSym` discharge covers non-privileged Linux & JIT asm sites. |
 | **M-Protocol** | Parameterized Lifecycle Protocol Solver | Declarative `ProtocolSpec` + kernel-checked `checkProtocol_sound` in `solver/Solver/Lifecycle/` discharging `.ko` teardown, Livepatch `KLP_TRANSITION`, BPF RCU/wq, and a non-kernel POSIX queue purely from `.toml` specs. |
+| **M-End2End** | Whole-Kernel Fast Reflective Closure & TCB Minimization | `solver/Solver/EndToEnd.lean` + `klean-solve end2end` running over all 16,979 Linux 7.4 functions in minutes (cold) / <5s (incremental); inline-asm discharge rises from **71.6% -> >=90%** (lifting `call`/`callbr`/`alternatives` + Ring-0 system instructions); `usecases/linux/SCOREBOARD.md` reports exact whole-kernel E2E closure %, shrinking TCB ledger, and cold/incremental timings. |

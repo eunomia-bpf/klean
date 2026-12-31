@@ -260,12 +260,12 @@ def tryFindings (rt : Bool) :
        tryExit t masked == some ["spinlock"], if ok then [] else ["irq"])
 
 /- Both lock kinds pin the task to its CPU, including ordinary RT locks
-after acquisition. Only the outermost lock supplies a pin. On SMP, a
-pointer capture borrows that pin until use. Dropping the last lock during
+after acquisition. All held locks share one pin. On SMP, a pointer
+capture borrows that pin until use. Dropping the last lock during
 the borrow attempts to release a token no longer available. On UP the
 consumer receives the global directly. -/
 inductive SlotProbe where
-  | rawLock | ordinary | nested | relock | refresh
+  | rawLock | ordinary | nested | relock | refresh | rawRefresh
   deriving DecidableEq
 
 def slotTrace (rt smp : Bool) (p : SlotProbe) : Trace :=
@@ -276,6 +276,7 @@ def slotTrace (rt smp : Bool) (p : SlotProbe) : Trace :=
   | .nested => spin rt (raw capture ++ ["use"])
   | .relock => spin rt capture ++ spin rt ["use"]
   | .refresh => spin rt [] ++ spin rt (capture ++ ["use"])
+  | .rawRefresh => raw [] ++ spin rt (capture ++ ["use"])
 
 def slotActions (smp : Bool) (depth : Nat) : Trace → Trace
   | [] => []
@@ -312,11 +313,65 @@ theorem slot_certified (rt smp : Bool) (p : SlotProbe) :
     apply certify
     cases rt <;> cases smp <;> cases p <;> first | decide | simp at h
 
-def slotFindings (rt smp : Bool) : List (String × Trace × Bool) :=
-  let probes : List (String × SlotProbe) :=
-    [("raw_cpu_slot", .rawLock), ("spin_cpu_slot", .ordinary), ("nested_cpu_slot", .nested),
-     ("relock_cpu_slot", .relock), ("refresh_cpu_slot", .refresh)]
-  probes.map fun (name, p) => (name, slotTrace rt smp p, !passes rt (slotEffects rt smp p))
+/- The first lock protects lookup and the second protects use. With
+overlap, the second acquisition precedes the first release. The pin
+survives, but the acquisition itself may be forbidden. -/
+def handoff (rt smp rawFirst overlap : Bool) : Trace :=
+  let takeSpin := (if rt then ["sleep"] else []) ++ ["acq:plain"]
+  let first := if rawFirst then ["acq:raw"] else takeSpin
+  let second := if rawFirst then takeSpin else ["acq:raw"]
+  let dropFirst := if rawFirst then ["rel:raw"] else ["rel:plain"]
+  let dropSecond := if rawFirst then ["rel:plain"] else ["rel:raw"]
+  first ++ (if smp then ["capture"] else []) ++
+    (if overlap then second ++ dropFirst else dropFirst ++ second) ++ ["use"] ++ dropSecond
+
+theorem handoff_effects (rt smp rawFirst overlap : Bool) :
+    let g := project "raw" (slotActions smp 0 (handoff rt smp rawFirst overlap))
+    foldEffects g [0] [] = (if smp && !overlap then none else some []) ∧
+    foldExcludes g [0] [] = !(rt && rawFirst && overlap) := by
+  cases rt <;> cases smp <;> cases rawFirst <;> cases overlap <;> decide
+
+theorem handoff_certified (rt smp rawFirst overlap : Bool) :
+    Certified rt (slotActions smp 0 (handoff rt smp rawFirst overlap)) ↔
+      (smp && !overlap) = false ∧ (rt && rawFirst && overlap) = false := by
+  constructor
+  · intro h
+    obtain ⟨safe, balanced⟩ := sound h "raw" (by cases rt <;> decide)
+    obtain ⟨effect, excl⟩ := handoff_effects rt smp rawFirst overlap
+    rw [balanced] at effect
+    rw [safe] at excl
+    constructor
+    · cases mask : smp && !overlap
+      · rfl
+      · rw [mask] at effect
+        contradiction
+    · cases conflict : rt && rawFirst && overlap
+      · rfl
+      · rw [conflict] at excl
+        contradiction
+  · rintro ⟨pin, sleep⟩
+    apply certify
+    cases rt <;> cases smp <;> cases rawFirst <;> cases overlap <;>
+      first | decide | contradiction
+
+theorem raw_to_spin_rt (overlap : Bool) :
+    ¬ Certified true (slotActions true 0 (handoff true true true overlap)) := by
+  rw [handoff_certified]
+  cases overlap <;> decide
+
+def slotFindings (rt smp : Bool) : List (String × Trace × Bool × List String) :=
+  let slot := slotTrace rt smp
+  let change := handoff rt smp
+  let probes := [("raw_cpu_slot", slot .rawLock), ("spin_cpu_slot", slot .ordinary),
+    ("nested_cpu_slot", slot .nested), ("relock_cpu_slot", slot .relock),
+    ("refresh_cpu_slot", slot .refresh), ("raw_to_spin_overlap", change true true),
+    ("raw_to_spin_gap", change true false), ("spin_to_raw_overlap", change false true),
+    ("spin_to_raw_gap", change false false), ("raw_to_spin_refresh", slot .rawRefresh)]
+  probes.map fun (name, t) =>
+    let acts := slotActions smp 0 t
+    let lost := (foldEffects (project "raw" acts) [0] []).isNone
+    let conflicts := (atomicKinds rt).filter fun k => !foldExcludes (project k acts) [0] []
+    (name, t, lost, conflicts)
 
 def probes (rt : Bool) : List (String × Trace) :=
   [("spin_then_raw", spin rt (raw [])), ("raw_then_spin", raw (spin rt [])),
@@ -349,7 +404,8 @@ open Lean in
             ``rejectGuard, ``inner_guard, ``spin_irqsave_then_raw_irqsave,
             ``irq_then_raw_irqsave, ``spin_after_raw_irqrestore, ``raw_irq_guard, ``spin_irq_guard,
             ``masked_effects, ``masked_preservation, ``try_restores, ``try_guard,
-            ``relock_loses_pin, ``slot_certified] do
+            ``relock_loses_pin, ``slot_certified, ``handoff_effects, ``handoff_certified,
+            ``raw_to_spin_rt] do
     unless Klean.constantOk env c do throwError "AxiomGate failed on {c}"
 
 end LinuxLocks

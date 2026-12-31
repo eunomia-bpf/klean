@@ -136,3 +136,23 @@ trace = ["acq:plain", "capture", "rel:plain", "acq:plain", "use", "rel:plain"]
 [percpu.probes.refresh_cpu_slot]
 params = ["plain"]
 trace = ["acq:plain", "rel:plain", "acq:plain", "capture", "use", "rel:plain"]
+
+[percpu.probes.raw_to_spin_overlap]
+params = ["raw", "plain"]
+trace = ["acq:raw", "capture", "acq:plain", "rel:raw", "use", "rel:plain"]
+
+[percpu.probes.raw_to_spin_gap]
+params = ["raw", "plain"]
+trace = ["acq:raw", "capture", "rel:raw", "acq:plain", "use", "rel:plain"]
+
+[percpu.probes.spin_to_raw_overlap]
+params = ["raw", "plain"]
+trace = ["acq:plain", "capture", "acq:raw", "rel:plain", "use", "rel:raw"]
+
+[percpu.probes.spin_to_raw_gap]
+params = ["raw", "plain"]
+trace = ["acq:plain", "capture", "rel:plain", "acq:raw", "use", "rel:raw"]
+
+[percpu.probes.raw_to_spin_refresh]
+params = ["raw", "plain"]
+trace = ["acq:raw", "rel:raw", "acq:plain", "capture", "use", "rel:plain"]

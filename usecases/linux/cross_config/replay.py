@@ -125,7 +125,11 @@ def extract(work, options, command):
     for fn in kernel_extract.iter_functions(ir.read_text()):
         name = fn["name"]
         if name in PACK["percpu"]["probes"] and name not in slots:
-            slots[name] = percpu.extract(fn, PACK["percpu"], resources, smp)
+            slot = percpu.extract(fn, PACK["percpu"], resources, smp)
+            # A continuous CPU pin does not make a blocking acquisition safe.
+            locks = [a for a in slot["trace"] if a not in ("capture", "use")]
+            conflicts, _, _ = evaluate(name, locks, atomic)
+            slots[name] = dict(slot, sleep_in_atomic=conflicts)
             continue
         if name in PACK["trylock"]["probes"] and name not in attempts:
             rows = []
@@ -200,7 +204,8 @@ def prove(reports):
             f"({json.dumps(n)}, {json.dumps(t[n])}, {json.dumps(masked[n]['exit_masked'])}, "
             f"{json.dumps(masked[n]['sleep_in_atomic'])})" for n in PACK["masked_entry"])
         slot_rows = ", ".join(
-            f"({json.dumps(n)}, {json.dumps(slots[n]['trace'])}, {json.dumps(slots[n]['pin_lost'])})"
+            f"({json.dumps(n)}, {json.dumps(slots[n]['trace'])}, "
+            f"{json.dumps(slots[n]['pin_lost'])}, {json.dumps(slots[n]['sleep_in_atomic'])})"
             for n in PACK["percpu"]["probes"])
         paths = ", ".join(
             "(" + ", ".join(map(json.dumps, [name, row["masked"], row["success"], row["blocks"],

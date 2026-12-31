@@ -114,11 +114,17 @@ def check_percpu(functions, report, smp):
     slots = report["percpu"]
     assert report["smp"] == smp
     assert slots.keys() == {"raw_cpu_slot", "spin_cpu_slot", "nested_cpu_slot",
-                            "relock_cpu_slot", "refresh_cpu_slot"}
+                            "relock_cpu_slot", "refresh_cpu_slot", "raw_to_spin_refresh",
+                            "raw_to_spin_overlap", "raw_to_spin_gap",
+                            "spin_to_raw_overlap", "spin_to_raw_gap"}
+    gaps = {"relock_cpu_slot", "raw_to_spin_gap", "spin_to_raw_gap"}
     for name, row in slots.items():
-        assert row["pin_lost"] == (smp and name == "relock_cpu_slot")
+        assert row["pin_lost"] == (smp and name in gaps)
+        blocks = report["preempt_rt"] and name == "raw_to_spin_overlap"
+        assert row["sleep_in_atomic"] == (["raw"] if blocks else [])
         assert row["trace"].count("capture") == int(smp)
     assert (slots["relock_cpu_slot"] == slots["refresh_cpu_slot"]) == (not smp)
+    assert (slots["raw_to_spin_gap"] == slots["raw_to_spin_refresh"]) == (not smp)
     spec = replay.PACK["percpu"]
     overlay = replay.PACK["preempt_rt"] if report["preempt_rt"] else {}
     resources = replay.PACK["resources"] | overlay.get("resources", {})
@@ -146,6 +152,12 @@ def check_percpu(functions, report, smp):
             percpu.extract(changed, spec, resources, smp)
     with unittest.TestCase().assertRaises(ValueError):
         percpu.extract(fn, spec, resources, not smp)
+    # Reordering the middle calls changes continuity even though both
+    # locks still balance. The two directions use the same non-RT symbols.
+    for other in ("raw_to_spin_gap", "spin_to_raw_overlap", "nested_cpu_slot"):
+        changed = dict(functions[other], name="raw_to_spin_overlap")
+        with unittest.TestCase().assertRaises(ValueError):
+            percpu.extract(changed, spec, resources, smp)
     if smp:
         # The same lock is held at use. Only the lookup site differs.
         changed = dict(functions["relock_cpu_slot"], name="refresh_cpu_slot")

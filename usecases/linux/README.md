@@ -250,32 +250,42 @@ layouts and rejects other instruction or branch shapes.
 
 ### Per-CPU pointers across lock boundaries
 
-Five probes pass a pointer from `this_cpu_ptr(&probe_slot)` to a nonblocking
+Ten probes pass a pointer from `this_cpu_ptr(&probe_slot)` to a nonblocking
 call that expects the current CPU's slot. On SMP, the
 [extractor](cross_config/percpu.py) follows the x86 `%gs` read of
 `this_cpu_off`, the addition of the slot base and the pointer cast through
 to the call operand. On UP, the call receives `@probe_slot` directly.
 
-| Lookup and use | SMP, including RT | UP |
-| --- | --- | --- |
-| Both under one raw or ordinary lock | Pass | Pass |
-| Look up under nested locks, release the inner raw lock, use under the outer ordinary lock | Pass | Pass |
-| Release and reacquire the ordinary lock between lookup and use | Pin lost | Pass |
-| Look up after reacquiring the ordinary lock | Pass | Pass |
+| Lookup and use | SMP, non-RT | SMP, RT | UP, non-RT |
+| --- | --- | --- | --- |
+| Both under one raw or ordinary lock | Pass | Pass | Pass |
+| Look up under nested locks, release the inner raw lock, use under the outer ordinary lock | Pass | Pass | Pass |
+| Release and reacquire the ordinary lock between lookup and use | Pin lost | Pin lost | Pass |
+| Change locks in either direction with a gap between them | Pin lost | Pin lost | Pass |
+| Take the raw lock before releasing the ordinary lock | Pass | Pass | Pass |
+| Take the ordinary lock before releasing the raw lock | Pass | May sleep under raw lock | Pass |
+| Look up after releasing either lock and acquiring the ordinary lock | Pass | Pass | Pass |
 
-`locks.smp` records the resolved mode. Each of the 35 `locks.percpu` rows
-across the seven profiles includes a trace and a `pin_lost` finding. Both
-lock kinds prevent migration while held, even though an ordinary RT lock
-allows preemption and can block on acquisition. Lean gives the outermost
-lock one pin token. On SMP, lookup exchanges that token for a live pointer
-obligation and use returns the token. Releasing the last lock requires the
-pin back. Reacquiring it later cannot repair the gap.
+`locks.smp` records the resolved mode. Each of the 70 `locks.percpu` rows
+across the seven profiles reports `pin_lost` and `sleep_in_atomic`
+separately. Both lock kinds prevent migration while held. An ordinary RT
+lock allows preemption and can block on acquisition. Lean gives all held
+locks a shared pin token. On SMP, lookup exchanges that token for a live
+pointer obligation and use returns the token. Releasing the last lock
+requires the pin back. Reacquiring it later cannot repair the gap.
+
+For a pointer captured under a raw lock and used under an ordinary lock,
+Lean rules out both orderings of the two middle calls on SMP with RT.
+Overlapping the locks preserves the pin but can block under the raw lock.
+Releasing the raw lock first avoids that conflict but loses the pin.
+`raw_to_spin_refresh` releases the raw lock, acquires the ordinary lock
+and only then looks up the slot. It passes in every profile.
 
 Under these lock contracts, Lean proves that a Flow certificate exists
 for exactly the passing cases above. The proof assumes the LLVM projection
 and checks continuity of CPU identity. A lost pin means migration became
 possible. It does not show that migration occurred or check concurrent
-access to the slot contents.
+access to the slot contents, deadlocks or the implementation of unlock.
 
 ### BPF ID operations across profiles
 

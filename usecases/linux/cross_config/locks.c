@@ -266,3 +266,61 @@ void refresh_cpu_slot(spinlock_t *plain)
     use_cpu_slot(this_cpu_ptr(&probe_slot));
     spin_unlock(plain);
 }
+
+/* Keep the pointer across a change of lock, with or without overlap. */
+void raw_to_spin_overlap(raw_spinlock_t *raw, spinlock_t *plain)
+{
+    unsigned long *slot;
+
+    raw_spin_lock(raw);
+    slot = this_cpu_ptr(&probe_slot);
+    spin_lock(plain);
+    raw_spin_unlock(raw);
+    use_cpu_slot(slot);
+    spin_unlock(plain);
+}
+
+void raw_to_spin_gap(raw_spinlock_t *raw, spinlock_t *plain)
+{
+    unsigned long *slot;
+
+    raw_spin_lock(raw);
+    slot = this_cpu_ptr(&probe_slot);
+    raw_spin_unlock(raw);
+    spin_lock(plain);
+    use_cpu_slot(slot);
+    spin_unlock(plain);
+}
+
+void spin_to_raw_overlap(raw_spinlock_t *raw, spinlock_t *plain)
+{
+    unsigned long *slot;
+
+    spin_lock(plain);
+    slot = this_cpu_ptr(&probe_slot);
+    raw_spin_lock(raw);
+    spin_unlock(plain);
+    use_cpu_slot(slot);
+    raw_spin_unlock(raw);
+}
+
+void spin_to_raw_gap(raw_spinlock_t *raw, spinlock_t *plain)
+{
+    unsigned long *slot;
+
+    spin_lock(plain);
+    slot = this_cpu_ptr(&probe_slot);
+    spin_unlock(plain);
+    raw_spin_lock(raw);
+    use_cpu_slot(slot);
+    raw_spin_unlock(raw);
+}
+
+void raw_to_spin_refresh(raw_spinlock_t *raw, spinlock_t *plain)
+{
+    raw_spin_lock(raw);
+    raw_spin_unlock(raw);
+    spin_lock(plain);
+    use_cpu_slot(this_cpu_ptr(&probe_slot));
+    spin_unlock(plain);
+}

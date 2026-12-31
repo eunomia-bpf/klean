@@ -18,6 +18,7 @@ import kernel_extract as llvm
 import kernel_flow as flow
 import inode
 import procfs
+import timer as timer_ir
 from procfs import branch, call, load, phi, require, test, val
 
 SPEC = tomllib.loads((HERE / "snapshot.toml").read_text())
@@ -159,10 +160,11 @@ def handler(path, functions):
     return actions, writes
 
 
-def ioctl_layout(text):
+def module_layout(text):
     """Relate the module's initializer slots to the kernel's byte offsets."""
     spec = SPEC["buffer"]
     debug = llvm.DebugFields(text.splitlines())
+    timer_ir.fields(debug, SPEC["timer"], kernel=False)
     ops = re.search(r"^@snapshot_ops = internal constant %struct.proc_ops [{] (.*) }", text, re.M)
     require(ops, "missing proc_ops")
     slots = [s.strip() for s in llvm.split_top(ops[1])]
@@ -189,7 +191,7 @@ def module(text):
             "initial values")
     require("@reboot_hook = internal global %struct.notifier_block { ptr @on_reboot," in text
             and functions[callbacks["ioctl"]]["pnames"][-1] == "%buf", "callback tables")
-    ioctl_layout(text)
+    module_layout(text)
     require("%struct.proc_ioctl_arg = type { i32, i32, i32 }" in text and
             functions[callbacks["ioctl"]]["ptypes"] == ["ptr", "i32", "ptr"] and
             functions[callbacks["ioctl"]]["ret"] == "i64", "ioctl ABI")
@@ -420,7 +422,7 @@ def buffer_flow(fn, ptr):
 
 
 def kernel(build, out):
-    """Re-emit only the three reviewed translation units, without in-tree deps."""
+    """Re-emit only the reviewed translation units, without in-tree deps."""
     database = json.loads((build / "compile_commands.json").read_text())
     functions = {}
     for source, expected in SPEC["kernel"].items():
@@ -433,6 +435,8 @@ def kernel(build, out):
         text = path.read_text()
         if source == "fs/proc/inode.c":
             inode.tables(text)
+        elif source == "kernel/time/timer.c":
+            timer_ir.fields(llvm.DebugFields(text.splitlines()), SPEC["timer"], kernel=True)
         for fn in llvm.iter_functions(text):
             name = fn["name"]
             if name not in expected:
@@ -442,7 +446,7 @@ def kernel(build, out):
                              if t.strip() and not t.strip().startswith("#"))
             require(hashlib.sha256(body.encode()).hexdigest() == expected[name],
                     f"review {source}:{name} before reusing its contract")
-            if source == "fs/proc/generic.c" or name in (
+            if source in ("fs/proc/generic.c", "kernel/time/timer.c") or name in (
                     "proc_alloc_inode", "proc_get_inode", "proc_free_inode"):
                 functions[name] = fn
             elif name == "proc_reg_unlocked_ioctl":
@@ -479,6 +483,7 @@ def kernel(build, out):
     return "\n".join([flow.lean_cfg("proc", graph), removal,
                       procfs.project(functions, SPEC, dispatch),
                       inode.project(functions, SPEC),
+                      timer_ir.project(functions, SPEC["timer"]),
                       f"def routing : Buffer.Routing := ⟨cfg_proc, {tests}⟩",
                       f"def extracted : Rundown.Protocol := ⟨cfg_removal, {values}⟩"])
 
@@ -530,7 +535,8 @@ def compile_case(build, out, case, linked, symbols):
 
 
 def certificate(graph, cases):
-    lines = ["import Buffer", "import Inode", "open Snapshot Klean.Flow", graph,
+    lines = ["import Buffer", "import Inode", "import Timer", "open Snapshot Klean.Flow", graph,
+             "theorem timer_match : timers = Timer.reviewed := by decide",
              "theorem register_match : registration = Entry.register := by decide",
              "theorem subtree_match : subtree = Entry.remove := by decide",
              "theorem masks_match : masks = Entry.bits := by decide",
@@ -672,8 +678,30 @@ theorem {name} :
       0x80087301, 0, 8, fields⟩ : Evidence) ∧
     accept {case}Data = {expected} := by decide
 """)
-    names.extend(["buffer_result", "buffer_copy", "no_copy_in"])
-    lines.append("""theorem unload_reclaim {force init exit t u pins w other prior events}
+    names.extend(["buffer_result", "buffer_copy", "no_copy_in",
+                  "timer_match", "timer_locks", "timer_shutdown"])
+    lines.append("""theorem timer_locks :
+    checkInvE timers.base Timer.baseInv [] Timer.held = true ∧
+    checkInv timers.expiry.graph Timer.expiryInv = true := by
+  rw [timer_match]
+  exact Timer.locks
+
+/-- Every compiled path that arms the one-shot timer has a single
+    synchronous shutdown before device and label release. -/
+theorem timer_shutdown {t s}
+    (path : t ∈ goodData.errors ++ [goodData.success ++ goodData.exitTrace])
+    (armed : "acq:timer" ∈ t)
+    (shutdown : "rel:timer" ∈ t → Timer.Reach timers 2 s) :
+    t.count "rel:timer" = 1 ∧ t.drop (t.length - 3) = ["rel:timer","rel:dev","rel:label"] ∧
+    s = Timer.drained := by
+  have paths : ∀ a ∈ goodData.errors ++ [goodData.success ++ goodData.exitTrace],
+      "acq:timer" ∈ a → "rel:timer" ∈ a ∧ a.count "rel:timer" = 1 ∧
+      a.drop (a.length - 3) = ["rel:timer","rel:dev","rel:label"] := by decide
+  obtain ⟨released, once, order⟩ := paths t path armed
+  rw [timer_match] at shutdown
+  exact ⟨once, order, Timer.returned (shutdown released) rfl⟩
+
+theorem unload_reclaim {force init exit t u pins w other prior events}
     (success : "acq:proc" ∈ goodData.success →
       Entry.run registration (Entry.setup masks force) 0 [] init = some (59,t))
     (nonnull : t.getLast? = some "entry")
@@ -742,11 +770,11 @@ theorem no_copy_in (q s) : ¬Buffer.Reach routing goodData q 17 s := by
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  let audit ← Klean.auditProofModules [`Snapshot, `Rundown, `Buffer, `Entry, `Reclaim, `Inode]
+  let audit ← Klean.auditProofModules [`Snapshot, `Rundown, `Buffer, `Entry, `Reclaim, `Inode, `Timer]
   IO.println audit.summary
   for n in [%s] do
     unless Klean.constantOk env n do throwError "AxiomGate failed for {n}"
-  IO.println "AxiomGate ok (procfs and three compiled projections)"
+  IO.println "AxiomGate ok (procfs, timer and three compiled projections)"
 """ % ", ".join("``" + n for n in names))
     return "\n".join(lines)
 
@@ -771,7 +799,7 @@ def main():
     lean_path = subprocess.check_output(["lake", "env", "printenv", "LEAN_PATH"],
                                         cwd=ROOT, text=True).strip()
     env = dict(os.environ, LEAN_PATH=str(out) + os.pathsep + lean_path)
-    for name in ("Snapshot", "Rundown", "Buffer", "Entry", "Reclaim", "Inode"):
+    for name in ("Snapshot", "Rundown", "Buffer", "Entry", "Reclaim", "Inode", "Timer"):
         subprocess.run(["lean", "-o", out / f"{name}.olean", f"{name}.lean"],
                        cwd=HERE, env=env, check=True)
     subprocess.run(["lean", proof], cwd=ROOT, env=env, check=True)

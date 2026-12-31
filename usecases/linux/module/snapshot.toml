@@ -180,3 +180,22 @@ file_inode = 32
 dentry_name = 40
 dentry_len = 36
 dentry_lock = 144
+
+# x86-64 timer_list, timer_base and the synchronous shutdown protocol.
+[timer]
+pprev = 8
+function = 24
+flags = 32
+running = 8
+migration_mask = 262144
+irqsafe_mask = 2097152
+
+[kernel."kernel/time/timer.c"]
+timer_init_key = "a1ca39f742b1a58922ce82e1b8a16e48a5f5720e8452d33de5f2468535834413"
+lock_timer_base = "23a95cdf58a5fbeeb09de0550e880c41a80690909311856df7f86e0331956195"
+timer_shutdown_sync = "32d6afd5b4d5125451a8132fcec09d7f21daf8a8ee142a2195c756240ef89a56"
+__timer_delete_sync = "3675ef71c5e7e6c1cc380396a8e9906ad7618245589928af8b10133f58f67005"
+__try_to_del_timer_sync = "49807c574cfec506504126ec9940837dd4c268bbf3a151eb7060e7fb9ae4ac48"
+detach_if_pending = "3ff2239c963281568b429ccf8da24c82772515cf4dc6bcbbc17d39405bb73b30"
+run_timer_softirq = "6c83ab73c714309202d7e90fb7b2bb137d60b52942241ab35b955bd448ffc274"
+call_timer_fn = "741a740a6e0959172cdbd2dd29bb49dd956293d939118f7c1ee10135defd3293"

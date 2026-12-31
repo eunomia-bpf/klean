@@ -24,7 +24,8 @@ direct calls. Their contracts do not supply Flow actions at indirect sites.
 Unresolved calls (including aliases) and ambiguous symbols remain explicit.
 --specs accepts a JSON object mapping external symbols to contract revisions.
 --pack selects TOML rules for direct calls, assembly globals and EnvSpec.Asm kinds
-instead of kernel_flow's defaults. See tests/extractor/README.md. Pack
+to assign resource effects. Without a pack no call effects are inferred.
+See tests/extractor/README.md. Pack
 contracts default to empty entry and exit states.
 Lean processes share a 6656 MiB allocation budget. Use --jobs 1 to give a
 large obligation the whole budget on retry.
@@ -50,6 +51,7 @@ import subprocess
 import sys
 
 import summary
+import pack
 from summary import digest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -78,17 +80,20 @@ def inputs(work, build):
 
 
 def packed_key(key, selectors, rules):
-    return digest([key, [(s, summary.lookup(tuple(s), rules)) for s in selectors]])
+    return digest([key, rules.get(("target", "conventions"), {}),
+                   [(s, summary.lookup(tuple(s), rules)) for s in selectors]])
 
 
 def index(db, inputs, stats, rules=None):
     """Cache compact records per TU. Rebuild visibility from live units only."""
+    rules = rules or {}
     db.executescript("""
         CREATE TABLE IF NOT EXISTS units (id TEXT PRIMARY KEY, records TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS checked (id TEXT PRIMARY KEY);
         CREATE TABLE IF NOT EXISTS selectors (id TEXT PRIMARY KEY, names TEXT NOT NULL);
     """)
-    version = fingerprint([summary.__file__, summary.extract.__file__, summary.flow.__file__])
+    version = fingerprint([summary.__file__, summary.extract.__file__,
+                           summary.flow.__file__, pack.__file__])
     units = {}
     public = defaultdict(list)
     for unit, path in inputs:
@@ -96,12 +101,10 @@ def index(db, inputs, stats, rules=None):
         if not data:
             raise ValueError(f"empty unit: {unit}")
         ir = digest([version, hashlib.sha256(data).hexdigest()])
-        key = ir
-        if rules is not None:
-            # Selectors depend only on the IR and parser, including sites
-            # that have no rule in the current pack.
-            names = db.execute("SELECT names FROM selectors WHERE id=?", (ir,)).fetchone()
-            key = packed_key(ir, json.loads(names[0]), rules) if names else None
+        # Selectors depend only on the IR and parser, including sites
+        # that have no rule in the current pack.
+        names = db.execute("SELECT names FROM selectors WHERE id=?", (ir,)).fetchone()
+        key = packed_key(ir, json.loads(names[0]), rules) if names else None
         hit = db.execute("SELECT records FROM units WHERE id=?", (key,)).fetchone()
         if hit:
             records = json.loads(hit[0])
@@ -112,10 +115,9 @@ def index(db, inputs, stats, rules=None):
             if len({r["name"] for r in records}) != len(records):
                 raise ValueError(f"duplicate function in {unit}")
             with db:
-                if rules is not None:
-                    names = sorted(selectors)
-                    key = packed_key(ir, names, rules)
-                    db.execute("INSERT OR IGNORE INTO selectors VALUES (?,?)", (ir, json.dumps(names)))
+                names = sorted(selectors)
+                key = packed_key(ir, names, rules)
+                db.execute("INSERT OR IGNORE INTO selectors VALUES (?,?)", (ir, json.dumps(names)))
                 db.execute("INSERT OR IGNORE INTO units VALUES (?,?)", (key, json.dumps(records)))
         units[unit] = key
         stats["units"] += 1
@@ -195,7 +197,8 @@ HEADER = "import EnvSpec.Flow\nopen Klean.Flow\nset_option maxRecDepth 100000\n"
 
 def flow_id():
     version = subprocess.check_output(["lean", "--version"], cwd=ROOT, text=True)
-    checker = fingerprint([summary.__file__, ROOT / "Klean/Flow.lean", LIB / "Klean/Flow.olean",
+    checker = fingerprint([summary.__file__, ROOT / "solver/Solver/Flow.lean", LIB / "Solver/Flow.olean",
+                           ROOT / "Klean/Flow.lean", LIB / "Klean/Flow.olean",
                            ROOT / "EnvSpec/Flow.lean", LIB / "EnvSpec/Flow.olean"])
     return digest([version, HEADER, checker])
 
@@ -314,7 +317,7 @@ def main(argv=None):
     if not isinstance(specs, dict):
         ap.error("--specs expects an object")
     try:
-        rules = summary.load_pack(args.pack) if args.pack else None
+        rules = summary.load_pack(args.pack) if args.pack else {}
     except (OSError, ValueError) as err:
         ap.error(f"--pack: {err}")
     stats = Counter(units=0, unit_hits=0, functions=0, candidate=0, checked=0,

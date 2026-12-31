@@ -160,18 +160,18 @@ define ptr @lookup(ptr %p) {
     @unittest.skipUnless(shutil.which("clang"), "requires clang")
     def test_clang_incremental(self):
         source = """
-        extern void schedule(void);
-        int first(int i) { schedule(); return i + 1; }
+        extern void checkpoint(void);
+        int first(int i) { checkpoint(); return i + 1; }
         int second(int count, int *p) {
             for (int i = 0; i < count; i++) {
                 asm volatile ("" ::: "memory");
-                schedule();
+                checkpoint();
                 p[i]++;
             }
             return count;
         }
         """
-        edited = source.replace("return i + 1;", "schedule();\nreturn i + 2;")
+        edited = source.replace("return i + 1;", "checkpoint();\nreturn i + 2;")
         for target in ("x86_64-linux-gnu", "aarch64-linux-gnu"):
             for opt in ("-O0", "-O2"):
                 with (self.subTest(target=target, opt=opt), tempfile.TemporaryDirectory() as tmp,
@@ -182,7 +182,8 @@ define ptr @lookup(ptr %p) {
                         subprocess.run(["clang", "--target=" + target, opt, "-g", "-S", "-emit-llvm",
                                         "-x", "c", "-", "-o", path], input=text, text=True, check=True)
                         stats = Counter()
-                        units, public = cache.index(db, [("example.c", path)], stats)
+                        units, public = cache.index(db, [("example.c", path)], stats,
+                                                    {("calls", "checkpoint"): ["ban:busy"]})
                         todo = list(cache.misses(db, units, public, {}, "test", None, stats))
                         self.assertEqual(stats["unit_hits"], 0)
                         revisions.append({item[2]: item[0] for item in todo})

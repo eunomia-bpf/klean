@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
-"""Config-agnostic Linux kernel -> LLVM IR SSA extractor for klean.
+"""Generic compilation-database to LLVM IR SSA extractor for klean.
 
-Reads any `LLVM=1` kernel build directory's `compile_commands.json` (no
-hardcoded path or `CONFIG_*` lists), re-emits each translation unit as textual
+Reads a build directory's `compile_commands.json` (no
+hardcoded target paths or configuration lists), re-emits each translation unit as textual
 LLVM IR (`-S -emit-llvm`) into an ephemeral work directory, parses all defined
 functions into a structured SSA form matching `Klean/Llvm/Syntax.lean`, and
-reports whole-kernel extraction coverage, per-function AST hashes, call graph,
+reports extraction coverage, per-function AST hashes, call graph,
 inline-asm and atomic counts. The JSON `calls` list identifies each non-assembly
 call by source, caller, block and instruction index. An indirect call has a
 null callee, its LLVM operand and an optional list of !callees symbols.
@@ -19,9 +19,11 @@ types by the GEP's inline instance. These are debug annotations only and do not
 affect execution or function hashes.
 
 Usage:
-  python3 tools/kernel_extract.py --build-dir /path/to/build \
+  python3 extractor/llvm/extract.py --build-dir /path/to/build \
       [--work-dir DIR] [--jobs N] [--emit-lean OUT.lean] [--json OUT.json] [--asm-jsonl SITES.jsonl]
 
+--layout-jsonl streams module-local LLVM type bodies and DWARF types, member
+offsets and storage sizes in bits. Missing debug sizes remain unspecified.
 --asm-jsonl streams one EnvSpec.Asm.Site per line with source and function.
 The same sites accompany each function in --emit-lean output. Kinds describe
 instruction syntax only. Unknown templates still require explicit contracts.
@@ -46,7 +48,7 @@ files before replay. Omit --ccache-dir when exact debug data depends on
 inputs invisible to the preprocessor, such as comments in checksummed files.
 Standalone assembly sources (.S and .s) do not produce LLVM modules.
 
-Nothing here is specific to a kernel version or configuration.
+Target conventions are supplied exclusively by declarative packs.
 """
 import argparse
 import concurrent.futures
@@ -62,6 +64,8 @@ import tempfile
 import time
 from collections import Counter
 from urllib.parse import quote
+
+from pack import read_pack
 
 # ---------------------------------------------------------------- re-emission
 
@@ -875,7 +879,7 @@ class DebugFields:
                     self.counts[match[1]] = int(match[2])
                 elif match := DEBUG_CONTEXT.match(line):
                     self.context[match[1]] = match[2], match[3]
-                elif " = !{!" in line and line.endswith("}"):
+                elif " = !{" in line and line.endswith("}"):
                     key, _, elements = line.partition(" = !{")
                     self.elements[key] = elements[:-1]
 
@@ -1174,6 +1178,53 @@ def parse_types(text):
         if m:
             out.append((m.group(1), m.group(2).strip()))
     return out
+
+
+def iter_layouts(text):
+    """Export source-local type descriptions without guessing missing offsets.
+
+    LLVM bodies are preserved verbatim. Sizes and member offsets, when present,
+    come exclusively from DWARF metadata and are measured in bits. References
+    are module-local and must be qualified by the compilation database source.
+    """
+    for name, body in parse_types(text):
+        yield dict(format="llvm", ref="%" + name, body=body)
+    if "!DI" not in text:
+        return
+    lines = text.splitlines()
+    debug = DebugFields(lines)
+    for line in lines:
+        match = DEBUG_NODE.match(line)
+        if not match or match[2] == "DILocalVariable":
+            continue
+        ref = match[1]
+        node = debug.node(ref)
+        record = dict(format="dwarf", ref=ref, kind=match[2])
+        for key in ("name", "tag", "baseType", "encoding", "flags", "dwarfAddressSpace"):
+            if key in node:
+                record[key] = node[key]
+        for key, out in (("size", "size_bits"), ("align", "align_bits")):
+            if node.get(key, "").isdigit():
+                record[out] = int(node[key])
+        if node.get("tag") == "DW_TAG_structure_type":
+            # Preserve each member's type reference, including qualified,
+            # pointer and array types. Bit fields retain their metadata flags.
+            record["members"] = [
+                dict(name=field.get("name"), offset_bits=offset,
+                     type_ref=field.get("baseType"), flags=field.get("flags"),
+                     **({"size_bits": size} if "size" in field else {}))
+                for offset, size, field in debug.members(ref)]
+            elements = debug.elements.get(node.get("elements"))
+            record["complete"] = (
+                elements is not None and "size_bits" in record
+                and len(record["members"]) == len([r for r in elements.split(",") if r.strip()])
+                and all("size_bits" in field for field in record["members"])
+                and "DIFlagFwdDecl" not in node.get("flags", ""))
+        if node.get("tag") == "DW_TAG_array_type":
+            ranges = debug.elements.get(node.get("elements"))
+            record["counts"] = (None if ranges is None else
+                                [debug.counts.get(ref.strip()) for ref in ranges.split(",")])
+        yield record
 
 
 def parse_ll(text, *, asm_rules=None):
@@ -1583,21 +1634,23 @@ def main():
     mode.add_argument("--emit-only", action="store_true", help="refresh IR and skip parsing")
     ap.add_argument("--ccache-dir", help="use a trusted local ccache directory for Clang replay")
     ap.add_argument("--json", default=None)
+    ap.add_argument("--layout-jsonl", help="stream module-local LLVM and DWARF type layouts")
     ap.add_argument("--asm-jsonl", help="stream all inline assembly sites, including unknowns")
-    ap.add_argument("--pack", help="read [asm_globals] from a TOML resource pack")
+    ap.add_argument("--pack", help="read target conventions and assembly bindings from a TOML pack")
     ap.add_argument("--emit-lean", default=None)
     ap.add_argument("--module-name", default="Extracted")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args()
 
-    if args.emit_only and (args.json or args.asm_jsonl or args.emit_lean or args.pack):
+    if args.emit_only and (args.json or args.asm_jsonl or args.layout_jsonl or args.emit_lean or args.pack):
         ap.error("--emit-only cannot produce parsed outputs or apply a pack")
     asm_rules = None
+    target = {}
     if args.pack:
-        import tomllib
         try:
-            with open(args.pack, "rb") as src:
-                asm_rules = asm_global_rules(tomllib.load(src).get("asm_globals"))
+            data = read_pack(args.pack)
+            target = data.get("target", {})
+            asm_rules = asm_global_rules(data["asm_globals"]) if "asm_globals" in data else {}
         except (OSError, ValueError) as err:
             ap.error(f"--pack: {err}")
     if args.ir_only and args.ccache_dir:
@@ -1657,12 +1710,13 @@ def main():
         return 0
 
     with contextlib.ExitStack() as outputs:
+        layouts = outputs.enter_context(open(args.layout_jsonl, "w")) if args.layout_jsonl else None
         sites = outputs.enter_context(open(args.asm_jsonl, "w")) if args.asm_jsonl else None
         lean = outputs.enter_context(open(args.emit_lean, "w")) if args.emit_lean else None
         if lean:
             lean.write("import Klean.Llvm.Semantics\nimport EnvSpec.Asm\nopen Klean.Llvm\n\n"
                        f"namespace {args.module_name}\n\n")
-        status = summarize(cc, work, emit_time, args.json, sites, lean, asm_rules)
+        status = summarize(cc, work, emit_time, args.json, sites, lean, asm_rules, target, layouts)
         if emit_fail:
             status = 1
         if lean:
@@ -1670,7 +1724,7 @@ def main():
         return status
 
 
-def summarize(cc, work, emit_time, report_path, sites, lean, asm_rules=None):
+def summarize(cc, work, emit_time, report_path, sites, lean, asm_rules=None, target=None, layouts=None):
     """Stream site records and Lean definitions as each unit is parsed."""
     t1 = time.time()
     total_fns = 0
@@ -1691,7 +1745,12 @@ def summarize(cc, work, emit_time, report_path, sites, lean, asm_rules=None):
             lean.write(f"namespace {namespace}\n")
         tus_parsed += 1
         with open(p, errors="replace") as ir:
-            functions = iter_functions(ir.read(), asm_rules=asm_rules)
+            text = ir.read()
+        if layouts:
+            for record in iter_layouts(text):
+                print(json.dumps(dict(source=source, **record)), file=layouts)
+        functions = iter_functions(text, asm_rules=asm_rules)
+        del text
         for fn in functions:
             if not fn["name"]:
                 raise ValueError(f"unrecognized definition in {source}: {fn['header']}")
@@ -1736,6 +1795,7 @@ def summarize(cc, work, emit_time, report_path, sites, lean, asm_rules=None):
     total_ops = sum(ops.values())
     unknown = ops.get("extram", 0)
     report = {
+        "target": target or {},
         "config_sources": len(cc),
         "tus_parsed": tus_parsed,
         "gep_fields": gep_fields,

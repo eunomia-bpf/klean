@@ -26,9 +26,12 @@ BLOCKING = {"schedule", "schedule_timeout", "wait_for_completion", "unmap_mappin
             "proc_exec_id_lock", "proc_fill_cache"}
 MM = {"get_task_mm", "mmput"}
 FD_CALLERS = {"seq_show", "proc_readfd_common"}
+PTE_WALKS = {"smaps_pte_range": "smaps", "clear_refs_pte_range": "clearRefs",
+             "pagemap_pmd_range": "pagemap", "pagemap_scan_pmd_entry": "pagemapScan"}
 
 # Function names in this build, paired with the corresponding Lean graphs.
 GRAPHS = {
+    **PTE_WALKS,
     "do_seccomp": "seccomp", "futex_q_lockptr_lock": "futex",
     "barn_get_empty_sheaf": "barn", "proc_pid_statm": "statm",
     "barn_replace_empty_sheaf": "barn", "barn_replace_full_sheaf": "replaceFull",
@@ -165,9 +168,29 @@ def fd_calls(fn, calls):
                 yield b, i
             elif i["op"] == "call_asm" and i["text"] == "lock xaddl $0, $1":
                 ptr, delta, src = i["args"]
-                if not (ptr == src and delta == "-1" and field_at(defs[ptr], task, 40)):
+                if not (i["sideeffect"] and ptr == src and delta == "-1" and field_at(defs[ptr], task, 40)):
                     raise ValueError("Unexpected task usage decrement")
                 yield b, dict(i, callee="put_task_struct")
+
+
+def pte_calls(fn, calls):
+    """Trace the output lock slot and the two inline preemption operations."""
+    mapping, = [c for _, c in calls if c["callee"] == "pte_offset_map_lock"]
+    unlock, = [c for _, c in calls if c["callee"] == "_raw_spin_unlock"]
+    slot = mapping["args"][3]
+    defs = {i["result"]: i for _, block in fn["blocks"] for i in block if i["result"]}
+    if not (defs[slot]["op"] == "alloca" and loads_ptr(defs[unlock["args"][0]], slot)):
+        raise ValueError("Page table unlock uses a different output slot")
+    for b, (_, block) in enumerate(fn["blocks"]):
+        for i in block:
+            if i["op"] == "call":
+                yield b, i
+            elif i["op"] == "call_asm" and i["text"] == "decq %gs:$0":
+                if not i["sideeffect"] or i["args"] != ["@__preempt_count"] * 2:
+                    raise ValueError("Unexpected preemption counter in pte_unmap")
+                yield b, dict(i, callee="pte_unmap")
+            elif i["op"] == "call_asm" and i["text"] == "call preempt_schedule_thunk":
+                yield b, dict(i, callee="preempt_schedule_thunk")
 
 
 def check_stats(fn):
@@ -293,6 +316,7 @@ def compare(fn, calls, out):
         "mmput": ["sleep", "rel:mm"],
         "up_read": ["rel:rwsem"], "proc_exec_id_unlock": ["rel:exec"],
         "put_task_struct": ["rel:task"],
+        "pte_unmap": ["rel:rcu"], "preempt_schedule_thunk": ["sleep"],
         "_raw_spin_lock_files": ["acq:files"], "_raw_spin_unlock_files": ["rel:files"],
     }
     if name == "futex_q_lockptr_lock":
@@ -303,6 +327,8 @@ def compare(fn, calls, out):
         actions.extend([(34, "acq:rcu"), (39, "rel:rcu")])
     if name in FD_CALLERS:
         calls = list(fd_calls(fn, calls))
+    if name in PTE_WALKS:
+        calls = list(pte_calls(fn, calls))
     if name == "proc_exec_id_unlock":
         check_exec_lock(fn, calls)
     for b, call in calls:
@@ -314,6 +340,9 @@ def compare(fn, calls, out):
             check_exec_lock(fn, calls)
             success = success_edge(fn, b, call, "0", equal=True)
             actions.append((new, "acq:rwsem"))
+        elif symbol == "pte_offset_map_lock":
+            success = success_edge(fn, b, call, "null")
+            actions.extend([(new, "acq:rcu"), (new, "acq:spinlock")])
         elif symbol == "get_pid_task" and name in FD_CALLERS:
             success = success_edge(fn, b, call, "null")
             actions.append((new, "acq:task"))
@@ -387,6 +416,7 @@ def measure(work, out):
                     "blocking": bool(symbols & BLOCKING),
                     "mm": bool(symbols & MM),
                     "task": "get_pid_task" in symbols,
+                    "pte": "pte_offset_map_lock" in symbols,
                     "i32_dec": any(i["op"] == "add" and i["ty"] == "i32" and i["rhs"] == "-1"
                                    for _, i in insns),
                 }
@@ -395,6 +425,8 @@ def measure(work, out):
                     if (path.name, fn["name"]) in pending:
                         projected["additional"] += 1
                     projected.update(k for k in ("irq", "blocking", "mm") if sites[k])
+                    if fn["name"] in PTE_WALKS:
+                        projected["pte"] += sites["pte"]
                     if fn["name"] in FD_CALLERS:
                         projected["task"] += sites["task"]
                     if fn["name"] in {"barn_get_empty_sheaf", "barn_replace_empty_sheaf",

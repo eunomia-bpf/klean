@@ -473,6 +473,53 @@ def taskStatInv : Inv :=
 set_option maxHeartbeats 3000000 in
 theorem task_stat_checked : checked taskStat taskStatInv [] [] = true := by decide
 
+/- fs/proc/task_mmu.c. The successful map edge goes through block n.
+The last three original blocks perform cleanup, optionally preempt,
+and return. The null edge bypasses the map and cleanup entirely. -/
+def pteMap := helper "pte_offset_map_lock" "non-null transfers RCU and the page table lock"
+  ["acq:rcu", "acq:spinlock"]
+def pteUnmap := helper "pte_unmap" "end the mapping's RCU read section" ["rel:rcu"]
+
+def pteGraph (n : Nat) (edges : List (Nat × Nat)) := graph n edges
+  [atBlock (n-3) unlock, atBlock (n-3) pteUnmap,
+   atBlock (n-2) (maySleep "preempt_schedule_thunk"), atBlock n pteMap] 1
+
+def pteInv (n failure : Nat) :=
+  states (n+1) ((List.range (n-2)).filter fun i => i != 0 && i != failure) ["spinlock","rcu"]
+
+def clearRefs := pteGraph 11
+  [(0,2),(0,11),(1,3),(1,8),(2,10),(3,4),(3,7),(4,5),(4,7),(5,6),(5,7),(6,7),
+   (7,3),(7,8),(8,9),(8,10),(9,10),(11,1)]
+
+def smaps := pteGraph 31
+  [(0,3),(0,31),(1,2),(1,28),(2,4),(3,30),(4,5),(4,12),(5,6),(5,8),(6,7),
+   (6,27),(7,27),(8,9),(8,11),(9,10),(9,11),(10,27),(11,27),(12,13),(12,27),
+   (13,14),(13,17),(14,15),(14,17),(15,16),(15,17),(16,17),(17,18),(17,19),
+   (18,19),(18,20),(19,20),(20,21),(20,22),(21,23),(21,24),(22,27),(23,24),
+   (24,25),(24,26),(25,26),(26,27),(27,4),(27,28),(28,29),(28,30),(29,30),(31,1)]
+
+def pagemap := pteGraph 24
+  [(0,3),(0,24),(1,2),(1,21),(2,4),(3,23),(4,5),(4,19),(5,6),(5,8),(6,7),
+   (6,15),(7,15),(8,9),(8,10),(9,10),(10,11),(10,13),(11,12),(12,13),(13,14),
+   (14,19),(15,16),(15,19),(16,17),(16,18),(17,18),(18,19),(19,20),(19,21),
+   (20,4),(20,21),(21,22),(21,23),(22,23),(24,1)]
+
+def pagemapScan := pteGraph 30
+  [(0,1),(0,30),(1,29),(2,3),(2,6),(3,4),(3,6),(4,5),(4,27),(5,5),(5,25),(6,7),
+   (6,27),(7,8),(8,9),(8,18),(9,10),(9,14),(10,11),(10,13),(11,12),(11,13),
+   (12,13),(13,18),(14,15),(14,16),(15,16),(15,18),(16,17),(16,18),(17,18),
+   (18,19),(18,24),(19,20),(19,24),(20,21),(20,23),(21,22),(21,24),(22,24),
+   (23,25),(24,8),(24,25),(25,26),(25,27),(26,27),(27,28),(27,29),(28,29),(30,2)]
+
+theorem clear_refs_checked : checked clearRefs (pteInv 11 2) [] [] = true := by decide
+theorem smaps_checked : checked smaps (pteInv 31 3) [] [] = true := by decide
+theorem pagemap_checked : checked pagemap (pteInv 24 3) [] [] = true := by decide
+theorem pagemap_scan_checked : checked pagemapScan (pteInv 30 1) [] [] = true := by decide
+
+theorem missing_unmap_rejected :
+    checked { pagemap with actions := pagemap.actions.filter (fun a => a.2 != "rel:rcu") }
+      (pteInv 24 3) [] [] = false := by decide
+
 /- kernel/sched/wait.c and kernel/locking/semaphore.c. The caller
 owns the lock on both entry and return, including interrupted waits. -/
 def waitSites (b : Nat) (sleepName : String) (irq : Bool) : Sites :=
@@ -575,6 +622,7 @@ open Lean in
   let env ← getEnv
   let proofs := [``checked_walk, ``strict_walk, ``seccomp_checked, ``futex_checked, ``barn_checked,
     ``close_checked, ``rundown_checked, ``release_checked, ``statm_checked,
+    ``clear_refs_checked, ``smaps_checked, ``pagemap_checked, ``pagemap_scan_checked, ``missing_unmap_rejected,
     ``wait_checked, ``wait_irq_checked, ``down_checked, ``common_checked,
     ``futex_empty_rejected, ``sleeping_with_irqs_off_rejected, ``missing_put_rejected,
     ``replace_full_checked, ``status_checked, ``locked_put_rejected,

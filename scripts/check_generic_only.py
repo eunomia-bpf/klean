@@ -9,6 +9,8 @@ ROOT = Path(__file__).resolve().parents[1]
 ERRORS = []
 
 for req in [
+    "STORY.md",
+    "DESIGN.md",
     "DECISIONS.md",
     "extractor/Extractor/CLI.lean",
     "extractor/llvm/extract.py",

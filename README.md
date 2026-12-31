@@ -5,7 +5,7 @@ A generic, zero-intrusion **C / LLVM IR / Assembly -> Lean 4** formal verificati
 - **`extractor/` (`klean-extract` / `klean extract`)**: extracts unmodified C (`compile_commands.json` -> ProofCert `Csyntax`), Clang LLVM IR SSA/CFG/DWARF, and inline-assembly sites with content-addressed fingerprints.
 - **`solver/` (`klean-solve` / `klean solve`)**: houses generic formal semantics, Flow invariant solvers & total Lean kernel verifiers, LLVM UB summaries & relational equivalence, hardware ISA discharge (`x86lean` / `LNSym`), parameterized concurrency/lifecycle checking, reusable WP tactics, and `AxiomGate`.
 
-> **Architectural Policy**: Read [**DECISIONS.md**](DECISIONS.md). `klean` strictly enforces **generic modeling and automatic solvers only** — hand-written per-target Lean models under `usecases/`, hand-copied CFG graphs, checked-in generated AST dumps, and manual per-function WP proof walls are prohibited and rejected by CI (`scripts/check_generic_only.py`).
+> **Frozen Project Docs**: Read [**STORY.md**](STORY.md) (vision & positioning), [**DESIGN.md**](DESIGN.md) (frozen architecture & schemas), and [**DECISIONS.md**](DECISIONS.md) (mandatory rules). `klean` strictly enforces **generic modeling and automatic solvers only** — hand-written per-target Lean models under `usecases/`, hand-copied CFG graphs, checked-in generated AST dumps, and manual per-function WP proof walls are prohibited and rejected by CI (`scripts/check_generic_only.py`).
 
 ## M1 components
 

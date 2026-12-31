@@ -16,16 +16,26 @@ fns = {f["name"]: f for f in K.parse_ll(open(ir).read())}
 lines = ["""import Solver.Llvm.Effect
 open Klean.Llvm
 
-def pureSteps : Nat → Effect.Control → Option Scalar
+-- One allocated word, with a store followed by a load at the same address.
+def resolve : Effect.Resolve := fun _ p w =>
+  if p == ptrOf 1 0 && w == 4 then some 64 else none
+
+def effectSteps (expectAccess : Bool) (stored : Option UInt64) :
+    Nat → Effect.Control → Option Scalar
   | fuel + 1, .running frame =>
-    match Effect.next (fun _ _ _ => none) frame with
-    | .tau t => pureSteps fuel t
-    | .ret x => some x
+    match Effect.next resolve frame with
+    | .tau t => effectSteps expectAccess stored fuel t
+    | .vis (.store .normal 64 4 v .none) k =>
+      if expectAccess && stored.isNone then effectSteps true (some v) fuel (k .unit) else none
+    | .vis (.load .normal 64 4 .none) k => do
+      effectSteps false none fuel (k (.word (← stored)))
+    | .ret x => if expectAccess then none else some x
     | .vis .. => none
   | _, _ => none
 
 def observed (f : Fn) (x : Word) : Option Scalar := do
-  pureSteps 10 (← Effect.enter f [x] { mem := Mem.empty })
+  let r : Rt := { mem := Mem.empty, choices := fun _ => 123 }
+  effectSteps (f.name == "roundtrip") none 16 (← Effect.enter f [x] r)
 """]
 for name in ("ov", "nv"):
     fn = fns[name]
@@ -54,6 +64,18 @@ entry:
   %c = select i1 %b, i32 17, i32 %a
   ret i32 %c
 }
+define i32 @roundtrip(i32 %x) {
+entry:
+  %p = alloca i32, align 4
+  %a = add nsw i32 %x, 1
+  %b = freeze i32 %a
+  store i32 %b, ptr %p, align 4
+  %r = load i32, ptr %p, align 4
+  %diff = xor i32 %b, %r
+  %overflow = icmp eq i32 %x, 2147483647
+  %result = select i1 %overflow, i32 %diff, i32 %r
+  ret i32 %result
+}
 define i32 @unchanged(i32 %x) {
 entry:
   %a = freeze i32 %x
@@ -63,7 +85,7 @@ entry:
 fixture_path = os.path.join(work, "defined.ll")
 open(fixture_path, "w").write(fixture)
 functions = K.parse_ll(fixture)
-assert {f["name"] for f in functions} == {"stable", "masked", "unchanged"}
+assert {f["name"] for f in functions} == {"stable", "masked", "roundtrip", "unchanged"}
 for fn in functions:
     blocks = ", ".join(K.emit_block(b, fn) for b in fn["blocks"])
     lines.append(f'def fn_{fn["name"]} : Fn := {{ name := "{fn["name"]}", '
@@ -138,7 +160,7 @@ if r2.returncode != 0 or "(none, none, none, none, some 2147483648, some 4294967
 if "(none, none, none, some 42, none, some 42)" not in out2:
     print("memory UB mismatch")
     sys.exit(1)
-print("poison, immediate faults and 24 Clang observations agree")
+print("poison, immediate faults and 32 Clang observations agree")
 subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", "--run",
                 "tests/llvm/Hardware.lean"], cwd=ROOT, check=True)
 

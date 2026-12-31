@@ -71,6 +71,8 @@ class DischargeTest(unittest.TestCase):
             self.assertEqual(data["certificates"], 12)
             mapped = [json.loads(line) for line in index.read_text().splitlines()]
             self.assertEqual(len(mapped), len(rows))
+            self.assertEqual(data["functions"], {"with_sites": 2, "with_residual": 2,
+                                                 "all_sites_discharged": 0})
             self.assertEqual(mapped[2]["instruction"], mapped[3]["instruction"])
             self.assertNotEqual(mapped[2]["site_sha256"], mapped[3]["site_sha256"])
             self.assertEqual(mapped[9]["reason"], "callbr")
@@ -112,6 +114,39 @@ class DischargeTest(unittest.TestCase):
         row, = extract('call void asm inteldialect "nop", ""()')
         self.assertEqual(D.lower(row), "dialect")
         self.assertEqual(D.lower(dict(row, flags=[], triple="riscv64")), "target")
+
+    def test_rip_relative_lea(self):
+        site, = extract('%a = call i64 asm "lea 0(%rip), $0", "=r,~{flags}"()')
+        cases = [D.lower(dict(site, text=text)) for text in
+                 ("lea 0(%rip), $0", "leaq -8(%rip), $0", "lea 24(%rip), ${0:q}")]
+        self.assertEqual(cases[0], D.lower(dict(site, text="leaq (%rip), $0")))
+        self.assertEqual(D.encode(cases[0], "llvm-mc").hex(), "488d0d00000000")
+        entries = [(f"lea{i}", case, D.encode(case, "llvm-mc")) for i, case in enumerate(cases)]
+        with tempfile.TemporaryDirectory() as tmp:
+            D.check_shard(entries, Path(tmp) / "Lea.lean")
+        for text in ("lea 2147483648(%rip), $0", "lea -2147483649(%rip), $0",
+                     "lea 010(%rip), $0", "lea symbol(%rip), $0", "lea (%rip), $1",
+                     "lea (%rip), ${0:k}", "lock leaq (%rip), $0", "lea (%rip), $0; nop"):
+            with self.subTest(text=text):
+                self.assertIsInstance(D.lower(dict(site, text=text)), str)
+        for change in (dict(signature="i32"), dict(constraints="=m"), dict(operands=["i64 2"])):
+            self.assertEqual(D.lower(dict(site, **change)), "operands")
+
+    def test_site_monotonicity(self):
+        def row(key, category, number=None):
+            return json.dumps(dict(site_sha256=key, category=category, instruction=number))
+
+        prior = [row("a", D.TCB), row("b", "x86lean", "insn0"), row("c", D.TCB)]
+        current = [row("a", "x86lean", "insn0"), row("b", "x86lean", "insn1"), prior[2]]
+        self.assertEqual(D.compare_mapping(prior, current),
+                         {"previous": 2, "current": 1, "removed": 1})
+        # Equal residual counts can conceal a newly unsupported instruction.
+        with self.assertRaisesRegex(ValueError, "regression at row 2"):
+            D.compare_mapping(prior, [current[0], row("b", D.TCB), prior[2]])
+        for changed in (current[1:], current[:-1], current + current, current[::-1],
+                        [row("a", "unknown"), *current[1:]]):
+            with self.assertRaises(ValueError):
+                D.compare_mapping(prior, changed)
 
     def test_reject_incomplete_or_mismatched_encoding(self):
         case = D.Case("x86_64", "nop", ".nop none")

@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -128,6 +129,65 @@ class Replay(unittest.TestCase):
         entries = [dict(self.entry, file=f) for f in ("a/b.c", "a_b.c")]
         self.assertIn("nonunique IR", self.extract(entries=entries, ok=False))
         self.assertEqual(list(self.work.iterdir()), [])
+
+    def test_repeated_helpers(self):
+        self.work.mkdir()
+        sources = ["a@b/common.c", "a%b/common.c"]
+        entries = [{"file": s} for s in sources]
+        for i, entry in enumerate(entries):
+            Path(K.ll_path(self.work, entry)).write_text(f'''target triple = "x86_64-linux-gnu"
+@counter = internal global i32 0
+define internal i32 @helper() {{
+  call void asm sideeffect "{("cli", "sti")[i]}", "~{{memory}}"()
+  ret i32 {i}
+}}
+define internal i32 @read.counter() {{
+  %v = load i32, ptr @counter
+  ret i32 %v
+}}
+''')
+        lean = self.root / "Helpers.lean"
+        opts = ("--ir-only", "--json", self.report, "--emit-lean", lean)
+        self.extract(*opts, entries=entries)
+        hashes = json.loads(self.report.read_text())["function_hashes"]
+        self.assertEqual(set(hashes), {f"{n}@{s}" for s in sources for n in ("helper", "read.counter")})
+        self.assertNotEqual(*(hashes["helper@" + s] for s in sources))
+        self.assertEqual(*(hashes["read.counter@" + s] for s in sources))
+        self.extract(*opts, entries=entries[::-1])
+        self.assertEqual(json.loads(self.report.read_text())["function_hashes"], hashes)
+        with lean.open("a") as out:
+            for i, src in enumerate(sources):
+                unit = "Extracted.Unit_" + src.encode().hex()
+                kind = ("x86Cli", "x86Sti")[i]
+                out.write(f"""
+#guard {unit}.fn_helper.name == "helper"
+#guard Klean.Llvm.runEntry {unit}.fn_helper 4 [] == some {i}
+#guard {unit}.asmSites_helper.map (·.kind) == [.{kind}]
+""")
+        subprocess.run(["lake", "env", "lean", lean], cwd=ROOT, check=True)
+
+    def test_symbol_escaping(self):
+        self.work.mkdir()
+        names = ["a-b", "a_b", "encoded_612d62", "a.b", "$name", '"a@b"', '"a%40b"']
+        self.ll.write_text("".join(f"define i1 @{n}() {{\n  %v = xor i1 true, false\n"
+                                   "  ret i1 %v\n}\n" for n in names))
+        lean = self.root / "Symbols.lean"
+        self.extract("--ir-only", "--json", self.report, "--emit-lean", lean,
+                     entries=[self.entry, {"file": "skip.S"}])
+        hashes = json.loads(self.report.read_text())["function_hashes"]
+        self.assertEqual([(unquote(n), s) for n, s in (k.split("@", 1) for k in hashes)],
+                         [(n, self.entry["file"]) for n in names])
+        self.assertEqual(K.lean_symbol("a_b"), "a_b")
+        with lean.open("a") as out:
+            for name in names:
+                out.write(f"#guard Extracted.fn_{K.lean_symbol(name)}.name == {json.dumps(name)}\n")
+        subprocess.run(["lake", "env", "lean", lean], cwd=ROOT, check=True)
+
+    def test_duplicate_definition(self):
+        self.work.mkdir()
+        self.ll.write_text("define void @f() {\n  ret void\n}\n" * 2)
+        self.assertIn("duplicate function f", self.extract("--ir-only", "--json", self.report, ok=False))
+        self.assertFalse(self.report.exists())
 
     def test_unexpanded_options(self):
         for arg in ("@compile.rsp", "-Wp,-MMD,file.d,-DVALUE=1"):

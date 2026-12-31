@@ -2,7 +2,9 @@ import Klean.AxiomGate
 import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
+import Klean.Lifecycle.Protocol
 import Klean.Conformance
+import Klean.Lifecycle.Protocol
 import Klean.Tactics.BitArith
 import Klean.Proofs.RingbufUniversal
 import Klean.BpfLean
@@ -47,6 +49,20 @@ open Lean
     ``Klean.Lifecycle.full_lifecycle,
     ``Klean.Conformance.vectors_check,
     ``Klean.Conformance.vector_agrees,
+    ``Klean.Lifecycle.readerStep_other,
+    ``Klean.Lifecycle.releaseStep_other,
+    ``Klean.Lifecycle.advanceStep_other,
+    ``Klean.Lifecycle.release_only_positive,
+    ``Klean.Lifecycle.reader_commute,
+    ``Klean.Lifecycle.readerStep_preserves,
+    ``Klean.Lifecycle.advanceStep_preserves,
+    ``Klean.Lifecycle.readerStep_other,
+    ``Klean.Lifecycle.releaseStep_other,
+    ``Klean.Lifecycle.advanceStep_other,
+    ``Klean.Lifecycle.release_only_positive,
+    ``Klean.Lifecycle.reader_commute,
+    ``Klean.Lifecycle.readerStep_preserves,
+    ``Klean.Lifecycle.advanceStep_preserves,
     ``Klean.Lifecycle.lookup_commute,
     ``Klean.Lifecycle.attach_lookup_commute,
     ``Klean.Tactics.add_u32,

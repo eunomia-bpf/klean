@@ -1,3 +1,4 @@
+import Klean.BPF
 /-!
 M2 runtime showcase models and 2026 UAF CVE-class invariants.
 
@@ -12,6 +13,8 @@ M2 runtime showcase models and 2026 UAF CVE-class invariants.
   variants exhibit the class violating them.
 -/
 namespace Klean.Showcase
+
+open Klean.BPF
 
 /-! ## `bpf_wq` async callback reference counting -/
 
@@ -203,13 +206,12 @@ def cveClassAsyncRefcount : Prop := WqBug
 def cveClassTrampDetach : Prop := ∃ t : Tramp, t.progs > 0 ∧ t.refs = 0
 
 /-- Class C (ringbuf record publication): a record both busy and committed. -/
-def cveClassRingbufBusy : Prop :=
-  ∃ (busy committed : Bool), busy = true ∧ committed = true ∧ busy = false
+def cveClassRingbufBusy : Prop := ∃ h : RecHdr, h.busy = true ∧ (commitHdr h false).busy = true
 
+/-- Committing clears the busy bit, so a committed record is never still busy. -/
 theorem cveClassRingbufBusy_false : ¬ cveClassRingbufBusy := by
-  rintro ⟨b, c, hb, _, hf⟩
-  rw [hb] at hf
-  simp at hf
+  rintro ⟨h, _, hc⟩
+  simpa [commitHdr] using hc
 
 theorem tramp_no_classB {t : Tramp} (h : TrampInv t) (hp : 0 < t.progs) : ¬ (t.refs = 0) := by
   intro hr

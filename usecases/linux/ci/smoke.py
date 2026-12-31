@@ -159,14 +159,26 @@ def check_safety(directory, extensive):
     result = subprocess.run(command, check=True, text=True, capture_output=True)
     report = json.loads(result.stdout)
     assert report["status"] == "proved" and report["flow_certificates"] == 2
+    assert report["transition"] == "mixed-version-call-boundary"
+    assert report["mixed_reader_sources"] == ["proc", "timer"]
+    pair, = report["pairs"]
+    assert pair["repeatable"] and not pair["unprojected_calls"]
+    assert report["coverage"] == dict(Extracted=1, LocallyCertified=1,
+                                      ConditionallyMachineVerified=0, ClosedForProperty=0)
     for world in ("old", "new"):
         result = report["protocol"][world]
         assert set(result["readers"]) == {"proc", "timer"}
         assert result["binary_operations"]["replacement_locked"] == 1
         assert result["block_bounds"]["callback"] == 1
-    for mutation in ("BROKEN_RESULT", "BROKEN_PATCH_LEAK", "BROKEN_DRAIN"):
-        changed, _ = compile_fixture(directory / mutation, HERE / spec["source"],
-                                     ["-D" + mutation])
+    changes = ["BROKEN_RESULT", "BROKEN_PATCH_LEAK", "BROKEN_DRAIN"]
+    if extensive:
+        changes.append("BROKEN_PATCH_OBJECT")
+    for mutation in changes:
+        changed, mutated = compile_fixture(directory / mutation, HERE / spec["source"],
+                                           ["-D" + mutation])
+        if mutation == "BROKEN_PATCH_OBJECT":
+            # Resource kinds still balance. The paired call operands must differ.
+            assert flow_obligation(mutated[pair["new"]], rules)[0] == "candidate"
         failed = subprocess.run([*command[:3], str(changed), *command[4:]],
                                 text=True, capture_output=True)
         assert failed.returncode != 0, mutation

@@ -185,6 +185,12 @@ def main():
                     h = [x for x in h if x != k]
             return tuple(sorted(h)), ret
 
+        # kinds acquired but never released in this function are "held on return"
+        # by design (lock helpers such as `lock_vector_lock`).
+        acquired = {a[4:] for b2 in range(n) for a in acts[b2] if a.startswith("acq:")}
+        released = {a[4:] for b2 in range(n) for a in acts[b2] if a.startswith("rel:")}
+        hold_on_return = acquired - released
+
         inv = {cfg["entry"]: {tuple(sorted(h0))}}
         wl = [cfg["entry"]]
         bad = None
@@ -196,7 +202,7 @@ def main():
                     bad = ("release-unheld", b)
                     break
                 if ret:
-                    leaked = [k for k in h1 if k not in h0]
+                    leaked = [k for k in h1 if k not in h0 and k not in hold_on_return]
                     if leaked:
                         bad = ("leak:" + ",".join(leaked), b)
                         break

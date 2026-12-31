@@ -37,6 +37,17 @@ test ! -e KleanBundle
 grep -Fxq 'Declared theorems: 9' klean-summary.md
 grep -Fxq 'Axioms used by the proof bundle: propext, Classical.choice, Quot.sound' klean-summary.md
 
+# The local Specs module and the ISA library's Specs.* imports must coexist.
+# The audit must also see private declarations in a Lean module.
+printf 'import Klean.Isa\n' > proofs/Helper.lean
+cat > proofs/Local.lean <<'EOF'
+module
+private theorem zeroCount (n : Nat) : n - n = 0 := Nat.sub_self n
+EOF
+verify
+grep -Fxq 'Declared theorems: 10' klean-summary.md
+rm proofs/Helper.lean proofs/Local.lean
+
 # Changing only the operator must invalidate the stored AST before proof checking.
 unlink ring.h
 sed 's/head - tail/head + tail/' "$here/ring.h" > ring.h

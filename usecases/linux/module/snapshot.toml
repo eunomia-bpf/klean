@@ -84,6 +84,7 @@ pde_unpin = "cc5803bf42baeaa17cb147c54c26e2d266a542cef8077cf2044755a6468a1c17"
 proc_entry_rundown = "14f8e8c7445fb098a4783b223eab6110e3a46bc41771e749a42c45ae63cb64f5"
 proc_reg_unlocked_ioctl = "afce64c5b746eadf636a9864d25be1f38c5d19b2290df199d39eb9324fb03263"
 [kernel."fs/proc/generic.c"]
+pde_subdir_find = "951ab35ae5052e611fae37489cb1f2fdf851916a9c41fb2e71244b7d60adc2b4"
 proc_lookup_de = "e5ace536bf4c346cd3bf200b0e749c3cf32989aab83a830c9d1900317a2bca94"
 __xlate_proc_name = "68d9374a7668cf288600f6f3c4a528819512944420752e38ab43a57b21d91195"
 pde_put = "2f0693ee1f8efe06e398cb17b1c86b665e3fe0506021dc4b1df904bcbf94114b"
@@ -138,6 +139,7 @@ parent = 104
 subdir = 112
 node = 120
 name = 144
+namelen = 156
 mode = 152
 inline_name = 157
 lock = "@proc_subdir_lock"

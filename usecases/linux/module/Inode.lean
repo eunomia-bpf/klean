@@ -180,3 +180,209 @@ open Lean in
   IO.println s!"AxiomGate ok ({names.length} inode statements)"
 
 end Inode
+
+/-! The name lookup preceding the reference increment. The two loops use
+    different integer widths and test the memcmp result in different orders.
+    Child offsets and the return phi are checked against the IR by replay. -/
+namespace ProcTree
+open Entry
+
+def search : Route := {
+  graph := {
+    n := 9, entry := 0
+    edges := [(0,1),(0,8),(1,2),(2,3),(2,6),(3,4),(3,6),(4,5),(4,6),(5,6),
+              (5,7),(6,2),(6,8),(7,8)]
+    actions := [(4,"compare"),(6,"child"),(7,"entry"),(8,"ret")] }
+  yes := [(0,8),(2,6),(3,6),(4,6),(5,7),(6,8)] }
+
+structure Key where
+  bytes : List UInt8
+  fits : bytes.length < 256
+  deriving DecidableEq
+
+def target : Key := ⟨"snapshot".toUTF8.data.toList, by decide⟩
+def size (k : Key) := BitVec.ofNat 8 k.bytes.length
+
+theorem lengths (k : Key) :
+    (size k).toNat = k.bytes.length ∧ ((size k).setWidth 32).toNat = k.bytes.length ∧
+    (size target).toNat = 8 ∧ ((size target).setWidth 64).toNat = 8 := by
+  have h := k.fits
+  simp only [size, BitVec.toNat_setWidth, BitVec.toNat_ofNat]
+  exact ⟨by omega, by omega, by decide, by decide⟩
+
+/-- Unsigned length first, then unsigned bytes in address order. -/
+def order (a b : Key) : Ordering :=
+  if a.bytes.length < b.bytes.length then .lt
+  else if b.bytes.length < a.bytes.length then .gt
+  else compare a.bytes b.bytes
+
+theorem same (a b : Key) : order a b = .eq ↔ a = b := by
+  constructor
+  · unfold order
+    split
+    · intro h; contradiction
+    split
+    · intro h; contradiction
+    intro h
+    have eq := Std.compare_eq_iff_eq.mp h
+    cases a; cases b
+    simp_all
+  · rintro rfl
+    simp [order, Std.compare_self]
+
+/-- Edges to the left child (offset 16), right child (offset 8) and
+    duplicate or hit. The signs of defined memcmp results suffice. -/
+def branch (r : Route) (b d : Nat) (test : Bool) := r.yes.contains (b,d) == test
+
+def writer (r : Route) (longer shorter : Bool) (sign : Ordering) : Ordering :=
+  if branch r 49 47 longer then .lt
+  else if branch r 50 48 shorter then .gt
+  else if branch r 51 55 (sign == .eq) then .eq
+  else if branch r 46 47 (sign == .lt) then .lt else .gt
+
+def reader (r : Route) (longer shorter : Bool) (sign : Ordering) : Ordering :=
+  if branch r 2 6 longer then .lt
+  else if branch r 3 6 shorter then .gt
+  else if branch r 4 6 (sign == .lt) then .lt
+  else if branch r 5 7 (sign == .eq) then .eq else .gt
+
+def insertDir (r : Route) (k : Key) :=
+  writer r (decide ((size target).toNat < (size k).toNat))
+    (decide ((size k).toNat < (size target).toNat)) (compare target.bytes k.bytes)
+
+def lookupDir (r : Route) (k : Key) :=
+  reader r (decide (8 < ((size k).setWidth 32).toNat))
+    (decide (((size k).setWidth 32).toNat < 8)) (compare target.bytes k.bytes)
+
+theorem directions (k : Key) :
+    insertDir register k = order target k ∧ lookupDir search k = order target k := by
+  have steps (a b : Bool) (s : Ordering) :
+      writer register a b s = (if a then .lt else if b then .gt else s) ∧
+      reader search a b s = (if a then .lt else if b then .gt else s) := by
+    cases a <;> cases b <;> cases s <;> decide
+  obtain ⟨byte, wide, eight, _⟩ := lengths k
+  unfold insertDir lookupDir order
+  rw [byte, wide, eight, show target.bytes.length = 8 by decide]
+  simpa only [decide_eq_true_eq] using steps (decide (8 < k.bytes.length))
+    (decide (k.bytes.length < 8)) (compare target.bytes k.bytes)
+
+/-- Both empty tests distinguish the root from the loop back edge.
+    At a null slot the writer links the new node and the reader returns null. -/
+theorem slots :
+    run register (fun _ => some true) 44 ready [53] = some (53,ready ++ ["lock"]) ∧
+    run register (fun b => if b == 44 then some false else none) 44 ready [45,49] =
+      some (49,ready ++ ["lock"]) ∧
+    run register (fun b => if b == 48 then some true else none) 48 [] [52,53] =
+      some (53,[]) ∧
+    run register (fun _ => some false) 48 [] [49] = some (49,[]) ∧
+    run search (fun _ => some true) 0 [] [8] = some (8,[]) ∧
+    run search (fun b => if b == 0 then some false else none) 0 [] [1,2] = some (2,[]) ∧
+    run search (fun _ => some true) 6 [] [8] = some (8,["child"]) ∧
+    run search (fun _ => some false) 6 [] [2] = some (2,["child"]) ∧
+    run search (fun _ => none) 7 [] [8] = some (8,["entry"]) := by decide
+
+inductive Tree where
+  | empty
+  | node (left : Tree) (key : Key) (ptr : Nat) (right : Tree)
+  deriving DecidableEq
+
+/-- Structural membership, independent of either traversal. -/
+def Has (q : Key) (p : Nat) : Tree → Prop
+  | .empty => False
+  | .node l k a r => (q = k ∧ p = a) ∨ Has q p l ∨ Has q p r
+
+def Ordered : Tree → Prop
+  | .empty => True
+  | .node l k _ r => Ordered l ∧ Ordered r ∧
+      (∀ q p, Has q p l → order q k = .lt) ∧ (∀ q p, Has q p r → order q k = .gt)
+
+def find (s : Route) : Tree → Option Nat
+  | .empty => none
+  | .node l k p r =>
+    match lookupDir s k with
+    | .lt => find s l
+    | .gt => find s r
+    | .eq => some p
+
+/-- Before rb_insert_color. A duplicate leaves no new tree. -/
+def link (s : Route) (p : Nat) : Tree → Option Tree
+  | .empty => some (.node .empty target p .empty)
+  | .node l k a r =>
+    match insertDir s k with
+    | .lt => (link s p l).map fun l' => .node l' k a r
+    | .gt => (link s p r).map fun r' => .node l k a r'
+    | .eq => none
+
+theorem exact_lookup {t : Tree} (ok : Ordered t) (p : Nat) :
+    find search t = some p ↔ Has target p t := by
+  induction t with
+  | empty => simp [find, Has]
+  | node l k a r ihl ihr =>
+    obtain ⟨ol, orr, left, right⟩ := ok
+    rw [find, (directions k).2, Has, ← same]
+    have hl := left target p
+    have hr := right target p
+    cases h : order target k <;> simp only [ihl ol, ihr orr, Option.some.injEq] <;> grind
+
+theorem linked {t u : Tree} {p} (success : link register p t = some u) :
+    Has target p u := by
+  induction t generalizing u with
+  | empty =>
+    simp only [link, Option.some.injEq] at success
+    subst u
+    exact Or.inl ⟨rfl,rfl⟩
+  | node l k a r ihl ihr =>
+    rw [link] at success
+    split at success
+    · obtain ⟨_, h, rfl⟩ := Option.map_eq_some_iff.mp success
+      exact Or.inr (Or.inl (ihl h))
+    · obtain ⟨_, h, rfl⟩ := Option.map_eq_some_iff.mp success
+      exact Or.inr (Or.inr (ihr h))
+    · contradiction
+
+theorem duplicate (t : Tree) (p : Nat) :
+    link register p t = none ↔ (find search t).isSome := by
+  induction t with
+  | empty => simp [link, find]
+  | node l k a r ihl ihr =>
+    rw [link, find, (directions k).1, (directions k).2]
+    cases order target k <;> simp [ihl, ihr]
+
+/-- Rebalancing and intervening updates may change every ancestor. -/
+theorem published {t u v : Tree} {p}
+    (success : link register p t = some u)
+    (kept : Has target p u → Has target p v) (ok : Ordered v) :
+    find search t = none ∧ find search v = some p := by
+  refine ⟨?_, (exact_lookup ok p).mpr (kept (linked success))⟩
+  have h := duplicate t p
+  rw [success] at h
+  cases e : find search t <;> simp_all
+
+def peer : Key := ⟨"snapshou".toUTF8.data.toList, by decide⟩
+def short : Key := ⟨"z".toUTF8.data.toList, by decide⟩
+def original := Tree.node .empty short 10 (.node .empty peer 20 .empty)
+def inserted := Tree.node .empty short 10
+  (.node (.node .empty target 30 .empty) peer 20 .empty)
+
+/-- Length takes precedence over byte order. The second step compares
+    equal-length strings that differ only in the last byte. -/
+theorem examples :
+    find search original = none ∧ link register 30 original = some inserted ∧
+    find search inserted = some 30 ∧ link register 40 inserted = none := by decide
+
+theorem reversed_sign :
+    find {search with yes := search.yes.set 3 (4,5)} inserted = none ∧
+    find {search with yes := search.yes.set 4 (5,6)} (.node .empty peer 20 .empty) = none ∧
+    find {search with yes := search.yes.set 4 (5,6)} (.node .empty target 30 .empty) = none := by
+  decide
+
+open Lean in
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let names := [``lengths, ``same, ``directions, ``slots, ``exact_lookup, ``linked,
+    ``duplicate, ``published, ``examples, ``reversed_sign]
+  for n in names do
+    unless Klean.constantOk env n do throwError "AxiomGate failed for {n}"
+  IO.println s!"AxiomGate ok ({names.length} directory statements)"
+
+end ProcTree

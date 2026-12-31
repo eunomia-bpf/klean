@@ -2,7 +2,7 @@
 import re
 
 import kernel_extract as llvm
-from procfs import (binary, blocks, branch, call, directory, gep, load, phi,
+from procfs import (binary, blocks, branch, call, directory, gep, load, node_key, phi,
                     ref_update, require, returned, route, store, test, val)
 
 
@@ -48,6 +48,56 @@ def dispatch(fn, spec):
     gep(slot, val(inode), layout["pde"])
     load(entry, val(slot))
     require(val(entry) == spec["dispatch"]["entry_ptr"], entry)
+
+
+def tree_fields(debug, layout):
+    for ty, expected in (
+        ("proc_dir_entry", {"subdir": (layout["subdir"], 8), "subdir_node": (layout["node"], 24),
+                            "name": (layout["name"], 8), "namelen": (layout["namelen"], 1)}),
+        ("rb_root", {"rb_node": (0, 8)}),
+        ("rb_node", {"rb_right": (8, 8), "rb_left": (16, 8)}),
+    ):
+        [ref] = debug.named["%struct." + ty]
+        fields = {m.get("name"): (pos, size) for pos, size, m in debug.members(ref)}
+        for member, (pos, size) in expected.items():
+            require(fields[member] == (8 * pos, 8 * size), member)
+
+
+def search(fn, spec):
+    layout = spec["entry"]
+    parent, query, length = fn["pnames"]
+    start, prepare, loop, second, compare, equal, step, hit, _ = blocks(fn)
+    root, first, empty, _ = start
+    gep(root, parent, layout["subdir"])
+    load(first, val(root))
+    test(empty, "eq", "ptr", val(first), "null")
+    count, _ = prepare
+    # The extractor records nneg as the source token. Check the i32 as well.
+    require(count["op"] == "zext" and count["v"] == length and count["to"] == "i64" and
+            any(llvm.strip_meta(line) == f"{val(count)} = zext nneg i32 {length} to i64"
+                for line in fn["body"]), count)
+    cur, slot, byte, wide, longer, _ = loop
+    shorter, _ = second
+    addr, name, cmp, negative, _ = compare
+    same, _ = equal
+    offset, child, nxt, vacant, _ = step
+    phi(fn, cur, "ptr", {1: val(first), 6: val(nxt)})
+    node_key(layout, cur, slot, byte, addr, name, cmp, query, count)
+    require(wide["op"] == "zext" and wide["v"] == val(byte) and
+            wide["from"] == "i8" and wide["to"] == "i32", wide)
+    test(longer, "ugt", "i32", val(wide), length)
+    test(shorter, "ult", "i32", val(wide), length)
+    test(negative, "slt", "i32", val(cmp), "0")
+    test(same, "eq", "i32", val(cmp), "0")
+    phi(fn, offset, "i64", {2: "16", 3: "8", 4: "16", 5: "8"})
+    gep(child, val(cur), val(offset))
+    load(nxt, val(child))
+    test(vacant, "eq", "ptr", val(nxt), "null")
+    entry, _ = hit
+    gep(entry, val(cur), -layout["node"])
+    returned(fn, {0: "null", 6: "null", 7: val(entry)})
+    guards = {0: empty, 2: longer, 3: shorter, 4: negative, 5: same, 6: vacant}
+    return route(fn, "subdir", spec, guards, {4: "compare", 6: "child", 7: "entry"})
 
 
 def lookup(fn, spec):
@@ -162,5 +212,5 @@ def project(functions, spec):
     find, delta = lookup(functions["proc_lookup_de"], spec)
     bind, regular = install(functions["proc_get_inode"], spec)
     free = destroy(functions["proc_free_inode"], spec)
-    return "\n".join([find, bind, free, "def vfs : Inode.Protocol := "
+    return "\n".join([search(functions["pde_subdir_find"], spec), find, bind, free, "def vfs : Inode.Protocol := "
                       f"⟨lookupEntry, installInode, destroyInode, {delta}, {regular}⟩"])

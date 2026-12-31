@@ -23,3 +23,13 @@ Every patch added under `patches/` MUST include in its patch header / index entr
 | ID | Target | Pinned Commit | Property Class | Summary | Upstream Status |
 | --- | --- | --- | --- | --- | --- |
 | *(none yet)* | — | — | — | Confirmed whole-kernel and C findings will be recorded here as `solver/` closes open gaps | — |
+
+## Linux sweep status
+
+The declarative [whole-build sweep](../usecases/linux/packs/README.md) records
+local solver diagnostics separately from confirmed source defects. The paired
+`misc_seq_start` / `misc_seq_stop` mutex transfer is an explicit callback
+interface, replayed with boundary contracts; its empty-boundary diagnostics
+do not justify a Linux patch. See the [subsystem report](../usecases/linux/SUBSYSTEM_REPORT.md)
+for measured coverage and remaining precision gaps. No patch is added for an
+unconfirmed finding.

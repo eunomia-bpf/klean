@@ -1,0 +1,15 @@
+# Local interfaces of the seq_operations callbacks in drivers/char/misc.c.
+# The caller must pair start with stop, including start returning NULL.
+[calls.mutex_lock]
+acquire = "mutex"
+
+[calls.mutex_unlock]
+release = "mutex"
+
+[functions.misc_seq_start]
+entry = []
+exit = ["mutex"]
+
+[functions.misc_seq_stop]
+entry = ["mutex"]
+exit = []

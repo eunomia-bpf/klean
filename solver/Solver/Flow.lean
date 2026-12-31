@@ -56,7 +56,19 @@ def balanceStepK (held : List String) (a : String) : Option (List String) :=
   | none => some held
   | some (true, k) => some (k :: held)
   | some (false, k) =>
-      if held.contains k then some (held.filter (fun x => x != k)) else none
+      if held.contains k then some (held.erase k) else none
+
+/-- Releasing a held resource consumes exactly one occurrence, including
+when several resources have the same kind. -/
+theorem balanceStepK_release_sound {held : List String} {action kind : String}
+    (hkind : actionKind action = some (false, kind)) (present : kind ∈ held) :
+    balanceStepK held action = some (held.erase kind) ∧
+      (held.erase kind).length + 1 = held.length := by
+  constructor
+  · simp [balanceStepK, hkind, present]
+  · rw [List.length_erase_of_mem present]
+    have positive : 0 < held.length := List.length_pos_of_mem present
+    omega
 
 /-- Run a whole action list. -/
 def balanceListK (held : List String) (acts : List String) : Option (List String) :=

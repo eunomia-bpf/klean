@@ -268,7 +268,8 @@ def invariant(cfg, contract=None):
             elif action.startswith("rel:"):
                 if action[4:] not in held:
                     return "release-unheld", None
-                held = [k for k in held if k != action[4:]]
+                held = held.copy()
+                held.remove(action[4:])
             elif action.startswith("req:") and action[4:] not in held:
                 return "missing-required", None
             elif action.startswith("ban:") and action[4:] in held:

@@ -36,6 +36,10 @@ open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
+    ``Klean.Flow.balanceStepK_release_sound,
+    ``Klean.FlowCheck.nested_release_preserves_outer,
+    ``Klean.FlowCheck.nested_release_balanced,
+    ``Klean.FlowCheck.nested_overrelease_rejected,
     ``Solver.Core.CpuRule.view,
     ``Solver.Core.CpuRule.refine,
     ``Solver.Core.CpuRule.refine_steps,

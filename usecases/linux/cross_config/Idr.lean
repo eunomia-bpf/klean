@@ -229,11 +229,173 @@ theorem missingRelease (rt success : Bool) :
   · cases rt <;> cases success <;> repeat' first | exact .here _ | refine .step (by decide) ?_
   · cases rt <;> cases success <;> decide
 
+/- Separate the two interrupt contracts from lock ownership. In particular
+the RT irqsave expansion has no hard IRQ transitions. A BH pair has its
+own token, even when it surrounds a potentially blocking RT acquisition. -/
+inductive Guard where
+  | irq | bh
+  deriving DecidableEq
+
+def Guard.token : Guard → String
+  | .irq => "irq"
+  | .bh => "bh"
+
+inductive Variant where
+  | irqsave | bh
+
+def provided (rt : Bool) : Variant → Option Guard
+  | .irqsave => if rt then none else some .irq
+  | .bh => some .bh
+
+abbrev Sites := List (Nat × String)
+
+def intervals (g : Cfg) (held : Option Guard) : Sites :=
+  g.actions.flatMap fun (b, a) =>
+    match a with
+    | "lock" => held.toList.map fun k => (b, "acq:" ++ k.token)
+    | "unlock" => held.toList.map fun k => (b, "rel:" ++ k.token)
+    | _ => [(b, a)]
+
+/- Borrow the requested token at each registry operation and reference
+attempt. With no request, only balance and restoration are checked. -/
+def requireAtAccess (g : Cfg) (sites : Sites) (request : Option Guard) : Cfg :=
+  { g with actions := sites.flatMap fun (b, a) =>
+      match a, request with
+      | "access", some k | "inc", some k =>
+        [(b, "rel:" ++ k.token), (b, "acq:" ++ k.token)]
+      | _, _ => [(b, a)] }
+
+def GuardResult (g : Cfg) (sites : Sites) (held : Option Guard) : Prop :=
+  sites = intervals g held ∧
+    ∀ request, Safe (requireAtAccess g sites request) [] ↔ request = none ∨ request = held
+
+theorem interrupts (s : Shape) (held : Option Guard) :
+    GuardResult (graph s) (intervals (graph s) held) held := by
+  refine ⟨rfl, fun request => ?_⟩
+  let g := requireAtAccess (graph s) (intervals (graph s) held) request
+  constructor
+  · intro safe
+    have walk : WalkFrom g g.entry (lockPath s) := by
+      cases s
+      · exact .step (by change (0, 1) ∈ (graph .removeId).edges; decide) (.here 1)
+      · exact .here 0
+      · exact .here 0
+    obtain ⟨_, ok⟩ := (safe _ walk).1
+    have necessary : (foldEffects g (lockPath s) []).isSome = true →
+        request = none ∨ request = held := by
+      rcases held with _ | (_ | _) <;> rcases request with _ | (_ | _) <;> cases s <;> decide
+    exact necessary (congrArg Option.isSome ok)
+  · intro valid
+    let inv : Inv := Array.ofFn fun i : Fin (graph s).n =>
+      some (match s with
+        | .removeId => []
+        | _ => if i.val == 0 then [] else held.toList.map Guard.token)
+    apply sound _ _ inv (by change (graph s).entry < (graph s).n; cases s <;> decide)
+    rcases valid with h | h <;> rw [h] <;> rcases held with _ | (_ | _) <;> cases s <;> decide
+
+theorem fdInterrupts (rt : Bool) :
+    GuardResult (mapFdGraph rt) (intervals (mapFdGraph rt) (some .bh)) (some .bh) := by
+  refine ⟨rfl, fun request => ?_⟩
+  let g := requireAtAccess (mapFdGraph rt) (intervals (mapFdGraph rt) (some .bh)) request
+  constructor
+  · intro safe
+    have walk : WalkFrom g g.entry [0, 1, 2, 3] := by
+      repeat' first | exact .here _ | refine .step (by simp [g, requireAtAccess, mapFdGraph]) ?_
+    obtain ⟨_, ok⟩ := (safe _ walk).1
+    have necessary : (foldEffects g [0, 1, 2, 3] []).isSome = true →
+        request = none ∨ request = some .bh := by
+      rcases request with _ | (_ | _) <;> cases rt <;> decide
+    exact necessary (congrArg Option.isSome ok)
+  · intro valid
+    let inv : Inv := Array.ofFn fun i : Fin 10 =>
+      some (if i.val == 4 || i.val == 5 then ["bh"] else [])
+    apply sound _ _ inv (by change 0 < 10; decide)
+    rcases valid with rfl | rfl <;> cases rt <;> decide
+
+/- Keep the helper identity and contract alongside its observations. Several
+helpers have equal graphs, so counting graphs cannot establish coverage. -/
+structure Contract where
+  name : String
+  shape : Shape
+  variant : Variant
+
+def registry : List Contract :=
+  [⟨"bpf_map_free_id", .removeId, .irqsave⟩,
+   ⟨"bpf_prog_free_id", .removeId, .irqsave⟩,
+   ⟨"bpf_link_free_id", .removeId, .bh⟩,
+   ⟨"bpf_map_get_curr_or_next", .iterate, .bh⟩,
+   ⟨"bpf_prog_get_curr_or_next", .iterate, .bh⟩,
+   ⟨"bpf_link_get_curr_or_next", .iterateLink, .bh⟩]
+
+structure Helper where
+  spec : Contract
+  cfg : Cfg
+  conflict : Option (List Nat)
+  guards : Sites
+
+structure Descriptor where
+  name : String
+  cfg : Cfg
+  branches : List (Nat × Nat × Nat)
+  miss : Nat
+  threshold : Nat
+  guards : Sites
+
+structure Evidence where
+  helpers : List Helper
+  fd : Option Descriptor
+
+def expectedHelper (rt : Bool) (spec : Contract) : Helper :=
+  let g := graph spec.shape
+  ⟨spec, g, if rt then some (lockPath spec.shape) else none,
+   intervals g (provided rt spec.variant)⟩
+
+def expected (rt bpf : Bool) : Evidence :=
+  if bpf then
+    ⟨registry.map (expectedHelper rt),
+     some ⟨"bpf_map_get_fd_by_id", mapFdGraph rt, fdBranches rt, 2, 4096,
+           intervals (mapFdGraph rt) (some .bh)⟩⟩
+  else ⟨[], none⟩
+
+def Checked (rt : Bool) (e : Evidence) : Prop :=
+  (∀ h ∈ e.helpers, Safe (lower rt false h.cfg) [] ∧
+    AtomicResult (lower rt true h.cfg) h.conflict ∧
+    GuardResult h.cfg h.guards (provided rt h.spec.variant)) ∧
+  (∀ d, e.fd = some d → FdResult rt d.cfg ∧
+    ReferenceResult rt d.cfg d.branches d.miss d.threshold ∧
+    GuardResult d.cfg d.guards (some .bh))
+
+abbrev Sample := Bool × Bool × Bool × Evidence
+
+/-- Every mode occurs and every sample for that mode has exactly its
+expected evidence, including the empty observations with BPF disabled. -/
+def Matrix (rows : List Sample) : Prop :=
+  ∀ rt smp bpf e, (rt, smp, bpf, e) ∈ rows ↔ e = expected rt bpf
+
+theorem checked {rows : List Sample} (matrix : Matrix rows) {rt smp bpf e}
+    (row : (rt, smp, bpf, e) ∈ rows) : Checked rt e := by
+  rw [(matrix ..).mp row]
+  cases bpf
+  · simp [Checked, expected]
+  constructor
+  · intro h member
+    obtain ⟨⟨_, shape, variant⟩, _, rfl⟩ := List.mem_map.mp member
+    exact ⟨safe shape rt, atomicResult shape rt, interrupts shape (provided rt variant)⟩
+  · intro d hd
+    cases Option.some.inj hd
+    exact ⟨mapFd rt, references rt, fdInterrupts rt⟩
+
+theorem smp_invariant {rows : List Sample} (matrix : Matrix rows) (rt bpf : Bool) :
+    ∃ e, (rt, true, bpf, e) ∈ rows ∧ (rt, false, bpf, e) ∈ rows ∧ Checked rt e := by
+  have up := (matrix rt false bpf _).mpr rfl
+  exact ⟨expected rt bpf, (matrix ..).mpr rfl, up, checked matrix up⟩
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for c in [``access_requires_lock, ``sound, ``safe, ``bypass, ``atomicResult,
-            ``fdGuards, ``mapFd, ``references, ``missingRelease] do
+            ``fdGuards, ``mapFd, ``references, ``missingRelease, ``interrupts, ``fdInterrupts,
+            ``checked, ``smp_invariant] do
     unless Klean.constantOk env c do throwError "AxiomGate failed on {c}"
 
 end LinuxIdr

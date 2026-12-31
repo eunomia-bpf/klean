@@ -12,12 +12,13 @@ import tempfile
 import verify
 
 sys.path.insert(0, str(verify.PACKAGE))
-from cross_config import idr, replay
+from cross_config import idr, profiles, replay
 
 # Keep the optional files last so the common hashes retain their database indices.
 SOURCES = ("kernel/seccomp.c", "kernel/fork.c", "fs/open.c", "fs/read_write.c",
            "mm/memory.c", "mm/page_alloc.c")
 BPF_SOURCES = ("kernel/bpf/core.c", "kernel/bpf/syscall.c")
+ORDER = ["minimal-boot", *(p for p in verify.PROFILES if p != "minimal-boot")]
 
 
 def configure(src, build, work, profile, clang):
@@ -49,9 +50,10 @@ def configure(src, build, work, profile, clang):
     return verify.check_config(work, profile)
 
 
-def sample(entries, src, build, work, sources=None):
+def sample(entries, src, build, work, selectors, sources=None):
     # Keep the same indices in each run. The extractor keys hashes by name and file.
     wanted = [src / name for name in (sources or SOURCES)]
+    check = profiles.header(work, selectors)
     selected = {}
     for entry in entries:
         path = (build / entry["file"]).resolve()
@@ -62,6 +64,8 @@ def sample(entries, src, build, work, sources=None):
             raise ValueError(f"expected one clang command for {path}")
         # linux/kconfig.h includes <generated/autoconf.h> through the include path.
         args[1:1] = ["-I", str(work / "include")]
+        compile_at = args.index("-c")
+        args[compile_at:compile_at] = ["-include", str(check)]
         selected[path] = dict(entry, command=shlex.join(args))
     missing = [str(path.relative_to(src)) for path in wanted if path not in selected]
     if missing:
@@ -103,6 +107,33 @@ def delta(base, current):
             "changed": sum(base[key] != current[key] for key in common)}
 
 
+def expected_selectors(profile):
+    # Effective defaults for the pinned tinyconfig. The boot fragment requests
+    # seccomp filters, but Kconfig only enables them with networking here.
+    options = {}
+    for path in verify.profile_fragments(profile):
+        options.update(verify.settings(path))
+    if options.get("CONFIG_NET") != "y":
+        options.pop("CONFIG_SECCOMP_FILTER", None)
+    options.setdefault("CONFIG_BPF", options["CONFIG_BPF_SYSCALL"])
+    options.setdefault("CONFIG_NR_CPUS", "2" if options["CONFIG_SMP"] == "y" else "1")
+    return profiles.selectors(options)
+
+
+def check_profiles(reports):
+    if [r["profile"] for r in reports] != ORDER:
+        raise ValueError("expected each pinned profile once in baseline order")
+    for report in reports:
+        name = report["profile"]
+        selected = report["selectors"]
+        if selected != expected_selectors(name):
+            raise ValueError(f"{name}: unexpected resolved selectors")
+        for key in ("preempt_rt", "smp", "bpf_syscall"):
+            if report["locks"][key] != selected["CONFIG_" + key.upper()]:
+                raise ValueError(f"{name}: inconsistent lock mode for {key}")
+    replay.check_matrix([r["locks"] for r in reports])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--linux-src", type=Path, required=True)
@@ -117,44 +148,48 @@ def main():
     db = json.loads((build / verify.CONFIG["compile_commands"]).read_text())
     clang = subprocess.check_output(["clang", "--version"], text=True).splitlines()[0]
     reports = []
-    idr_reports = []
-    profiles = list(verify.PIN["fragments"])
-    profiles.remove("minimal-boot")
-    for profile in ["minimal-boot", *profiles]:
+    for profile in ORDER:
         with tempfile.TemporaryDirectory(prefix="klean-sample-") as temp:
             work = Path(temp)
             config = configure(src, build, work, profile, clang)
             options = verify.settings(work / ".config")
             sources = SOURCES + (BPF_SOURCES if options.get("CONFIG_BPF_SYSCALL") == "y" else ())
-            entries = sample(db, src, build, work, sources)
+            config["selectors"] = profiles.selectors(options)
+            entries = sample(db, src, build, work, config["selectors"], sources)
             flags = probe_flags(entries[0], build)
             config["bounds"] = bounds(src, work, flags)
-            locks = replay.extract(work, options, [*flags, "-c", "-o", "locks.o",
-                                                   str(replay.HERE / "locks.c")])
-            reports.append(locks)
+            # Use the exported migration calls for the probes. Built-in code
+            # inlines scheduler internals from linux/sched.h instead.
+            command = [*flags, "-DMODULE", "-c", "-o", "locks.o", str(replay.HERE / "locks.c")]
+            locks = replay.extract(work, options, command)
             hashes = {}
             result = verify.analyze(src, build, work, args.jobs,
                                     entries=entries, hashes=hashes)
             commands = json.loads((work / verify.CONFIG["compile_commands"]).read_text())
-            graphs, fd = idr.extract(work, dict(zip(sources, commands, strict=True)), options)
+            graphs, fd, guards = idr.extract(work, dict(zip(sources, commands, strict=True)), options)
             conflicts = idr.atomic_conflicts(locks["preempt_rt"], graphs)
-            idr_reports.append((locks["preempt_rt"], graphs, conflicts, fd))
             if profile == "minimal-boot":
                 base_graphs = graphs
                 base_options, base_hashes = options, hashes
             elif graphs and graphs != base_graphs:
                 raise ValueError(f"{profile}: ID control flow differs from minimal")
-            print(json.dumps({
+            report = {
                 "scope": "fixed-sample", "locks": locks, "sources": sources,
-                "map_fd_graph": fd, "idr_graphs": graphs, "idr_atomic_conflicts": conflicts,
+                "map_fd_graph": fd, "idr_graphs": graphs,
+                "idr_guards": guards, "idr_atomic_conflicts": conflicts,
                 "commit": verify.PIN["commit"],
                 "build_config_sha256": baseline["config_sha256"], "clang": clang, **config,
                 "options_vs_minimal": delta(base_options, options),
                 "functions_vs_minimal": delta(base_hashes, hashes), **result,
-            }), flush=True)
+            }
+            reports.append(report)
+            print(json.dumps(report), flush=True)
+    check_profiles(reports)
     if args.lean:
         replay.prove(reports)
-        idr.prove(idr_reports)
+        idr.prove(reports)
+    else:
+        idr.check_matrix(reports)
 
 
 if __name__ == "__main__":

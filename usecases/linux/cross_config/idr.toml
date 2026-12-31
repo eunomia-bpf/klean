@@ -3,18 +3,20 @@ requires = "CONFIG_BPF_SYSCALL"
 neutral_calls = ["llvm.assume"]
 neutral_asm = ["lea 0(%rip), $0", "lock cmpxchgq $3, $1", "cmpxchgq $3, $1"]
 
-[irqsave]
-acquire = "_raw_spin_lock_irqsave"
-release = "_raw_spin_unlock_irqrestore"
-save_flags = true
+[guards]
+irqsave = "irq"
+bh = "bh"
+rt_bh = "bh"
 
 [bh]
 acquire = "_raw_spin_lock_bh"
 release = "_raw_spin_unlock_bh"
 
 [rt_bh]
-disable = "__local_bh_disable_ip"
-enable = "__local_bh_enable_ip"
+acquire = "__local_bh_disable_ip"
+release = "__local_bh_enable_ip"
+# SOFTIRQ_DISABLE_OFFSET on the pinned x86 build.
+count = 512
 
 [objects]
 map = ["@map_idr", "@map_idr_lock"]

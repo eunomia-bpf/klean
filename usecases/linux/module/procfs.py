@@ -72,6 +72,61 @@ def returned(fn, incoming):
     require(body[-1]["op"] == "ret" and body[-1]["v"] == val(body[0]), body)
 
 
+def basename(fn):
+    """The checked literal 'snapshot' contains no slash. Take the first exit."""
+    name, parent, residual = fn["pnames"]
+    first, loop, body, _, end, (status, ret) = blocks(fn)
+    search, absent, _ = first[-3:]
+    call(search, "strchr", [name, "47"])
+    test(absent, "eq", "ptr", val(search), "null")
+    require(branch(fn, 0, absent) == (4, 2), absent)
+    directory, component, write, save, jump = end
+    phi(fn, component, "ptr", {0: name, 1: val(loop[0])})
+    phi(fn, directory, "ptr", {0: val(first[2]), 1: val(body[-3])})
+    require(write["raw"] == f"store ptr {val(component)}, ptr {residual}, align 8" and
+            save["raw"] == f"store ptr {val(directory)}, ptr {parent}, align 8" and
+            jump["target"] == "%" + fn["blocks"][5][0], end)
+    phi(fn, status, "i32", {2: "-2", 3: "-2", 4: "0"})
+    require(ret["op"] == "ret" and ret["v"] == val(status), ret)
+
+
+def initialize(fn, alloc, layout):
+    """Follow the translated basename and its NUL through the inline copy."""
+    b = blocks(fn)
+    name, _, _, length, short, addr, write = b[1][:7]
+    call(b[0][7], "__xlate_proc_name", [fn["pnames"][1], fn["pnames"][0], val(b[0][0])])
+    test(b[0][-2], "eq", "i32", val(b[0][7]), "0")
+    require(branch(fn, 0, b[0][-2]) == (1, 19), fn["name"])
+    load(name, val(b[0][0]))
+    call(length, "strnlen", [val(name), "256"])
+    require(short["op"] == "trunc" and short["v"] == val(length) and
+            short["from"] == "i64" and short["to"] == "i32", short)
+    gep(addr, val(b[0][1]), 4)
+    store(write, val(short), addr, "i32", 4)
+    read, size, fits, _ = b[12]
+    load(read, val(addr), "i32", 4)
+    binary(size, "add", read, 1, "i32")
+    test(fits, "ult", "i32", val(size), fits["rhs"])
+    targets = branch(fn, 12, fits)
+    require(sorted(targets) == [13, 14], targets)
+    inline, slot, write, jump = b[13]
+    gep(inline, val(alloc), layout["inline_name"])
+    gep(slot, val(alloc), layout["name"])
+    store(write, val(inline), slot)
+    require(jump["target"] == "%" + fn["blocks"][17][0], jump)
+    count, dest, wide, copy = b[17][:4]
+    phi(fn, count, "i32", {13: val(size), 15: val(b[15][1])})
+    phi(fn, dest, "ptr", {13: val(inline), 15: val(b[14][1])})
+    require(wide["op"] == "zext" and wide["v"] == val(count) and
+            wide["from"] == "i32" and wide["to"] == "i64", wide)
+    call(copy, "llvm.memcpy.p0.p0.i64", [val(dest), val(name), val(wide), "false"])
+    ref, init = b[17][14:16]
+    gep(ref, val(alloc), layout["refcnt"])
+    require(init["op"] == "store" and
+            init["raw"] == f"store volatile i32 1, ptr {val(ref)}, align 4", init)
+    return int(fits["rhs"]), targets[0] == 13
+
+
 def create(functions, spec):
     """Follow the non-null return through all four wrappers and the ops store."""
     f = functions["proc_create"]
@@ -120,7 +175,7 @@ def create(functions, spec):
     load(old, val(addr), "i16", 2)
     returned(f, {i: val(alloc) if i in (17, 18) else "null"
                  for i in (0, 1, 3, 5, 7, 10, 11, 16, 17, 18)})
-    return set_flag(b[18][2:], old, addr)
+    return set_flag(b[18][2:], old, addr), initialize(f, alloc, spec["entry"])
 
 
 def route(fn, name, spec, guards, extra):
@@ -151,6 +206,15 @@ def directory(body, mode):
     return cond
 
 
+def free_number(seq, ino):
+    read, original, release = seq
+    load(read, val(ino), "i32", 4)
+    binary(original, "add", read, original["rhs"], "i32")
+    require(not original["flags"]["nsw"] and not original["flags"]["nuw"], original)
+    call(release, "ida_free", ["@proc_inum_ida", val(original)])
+    return int(original["rhs"])
+
+
 def registration(fn, spec):
     layout = spec["entry"]
     parent, entry, _ = fn["pnames"]
@@ -161,7 +225,8 @@ def registration(fn, spec):
     test(failed, "slt", "i32", val(alloc), "0")
     require(branch(fn, 0, failed) == (58, 1), failed)
     number, write, mode = b[1][:3]
-    binary(number, "add", alloc, -268435456, "i32")
+    binary(number, "add", alloc, number["rhs"], "i32")
+    require(number["flags"]["nsw"] and not number["flags"]["nuw"], number)
     store(write, val(number), ino, "i32", 4)
     gep(mode, entry, layout["mode"])
     guards = {1: directory(b[1], mode), 53: directory(b[53], mode)}
@@ -233,6 +298,14 @@ def registration(fn, spec):
     gep(b[39][0], entry, spec["dispatch"]["flags_offset"])
     load(b[39][1], val(b[39][0]), "i16", 2)
 
+    # Neither auxiliary allocation is reachable with the selected operations.
+    for idx, dest, field in ((37, 38, "open"), (40, 43, "seq_direct")):
+        allocation = b[idx][1]
+        require(allocation["callee"] == "__kmalloc_cache_noprof", allocation)
+        slot, write, _ = b[dest][-3:]
+        gep(slot, entry, layout[field])
+        store(write, val(allocation), slot)
+
     _, addr, write, tree = b[44][:4]
     gep(addr, entry, layout["parent"])
     store(write, parent, addr)
@@ -262,14 +335,62 @@ def registration(fn, spec):
     call(clear, "llvm.memset.p0.i64", [val(right), "0", "16", "false"])
     store(write, val(node), link)
     call(insert, "rb_insert_color", [val(node), val(tree)])
-    read, original, release, _ = b[57]
-    load(read, val(ino), "i32", 4)
-    binary(original, "add", read, 268435456, "i32")
-    call(release, "ida_free", ["@proc_inum_ida", val(original)])
+    decode = free_number(b[57][:-1], ino)
     call(b[58][0], "pde_free", [entry])
     returned(fn, {56: entry, 58: "null"})
     extra = {1: "inum", 14: "seek", 31: "ioctl", 56: "entry", 58: "null"}
-    return route(fn, "registration", spec, guards, extra), seek, ioctl, empty_tests
+    return (route(fn, "registration", spec, guards, extra), seek, ioctl, empty_tests,
+            int(number["rhs"]), decode)
+
+
+def put_entry(fn, spec, decode):
+    """xadd returns the old refcnt, distinct from the in_use pin word."""
+    [entry] = fn["pnames"]
+    layout = spec["entry"]
+    (ref, old, last, _), (bad, _), (warn, _), final, (ret,) = blocks(fn)
+    gep(ref, entry, layout["refcnt"])
+    require(ref["field"]["path"] == ["refcnt"] and old["op"] == "call_asm" and
+            old["sideeffect"] and old["site"]["kind"] == "x86LockXadd" and
+            old["site"]["signature"] == "i32" and old["text"] == "lock xaddl $0, $1" and
+            len(old["args"]) == 3 and old["args"][::2] == [val(ref), val(ref)], old)
+    test(last, "eq", "i32", val(old), "1")
+    test(bad, "slt", "i32", val(old), "1")
+    call(warn, "refcount_warn_saturate", [val(ref), "3"])
+    fence, ino, read, add, release, free, _ = final
+    require(fence["op"] == "call_asm" and fence["sideeffect"] and
+            fence["site"]["kind"] == "emptyMemoryClobber", fence)
+    gep(ino, entry, layout["ino"])
+    require(free_number((read, add, release), ino) == decode, add)
+    call(free, "pde_free", [entry])
+    require(ret["op"] == "ret", ret)
+    return route(fn, "putEntry", spec, {0: last, 1: bad}, {}), int(old["args"][1])
+
+
+def free_entry(fn, spec):
+    [entry] = fn["pnames"]
+    layout = spec["entry"]
+    first, link, names, (free_name, _), final = blocks(fn)
+    mode, word, mask, symlink, _ = first
+    gep(mode, entry, layout["mode"])
+    load(word, val(mode), "i16")
+    binary(mask, "and", word, -4096)
+    test(symlink, "eq", "i16", val(mask), "-24576")
+    slot, name, inline, same, _ = names
+    gep(slot, entry, layout["name"])
+    load(name, val(slot))
+    gep(inline, entry, layout["inline_name"])
+    test(same, "eq", "ptr", val(name), val(inline))
+    call(free_name, "kfree", [val(name)])
+    for member, seq in (("data", link[:-1]), ("open", final[:3]), ("seq_direct", final[3:6])):
+        addr, value, release = seq
+        gep(addr, entry, layout[member])
+        load(value, val(addr))
+        call(release, "kfree", [val(value)])
+    cache, release, ret = final[6:]
+    load(cache, "@proc_dir_entry_cache")
+    call(release, "kmem_cache_free", [val(cache), entry])
+    require(ret["op"] == "ret", ret)
+    return route(fn, "freeEntry", spec, {0: symlink, 2: same}, {})
 
 
 def removal(functions, spec):
@@ -333,8 +454,15 @@ def dispatch_mask(fn, spec):
 
 
 def project(functions, spec, dispatch):
-    inherited = create(functions, spec)
-    registration_graph, seek, ioctl, empty = registration(functions["proc_register"], spec)
+    basename(functions["__xlate_proc_name"])
+    inherited, (limit, on_true) = create(functions, spec)
+    registration_graph, seek, ioctl, empty, encode, decode = registration(
+        functions["proc_register"], spec)
+    put_graph, delta = put_entry(functions["pde_put"], spec, decode)
+    free_graph = free_entry(functions["pde_free"], spec)
     removal_graph, permanent = removal(functions, spec)
     bits = ", ".join(map(str, (inherited, seek, ioctl, dispatch, permanent, empty)))
-    return "\n".join([registration_graph, removal_graph, f"def masks : Entry.Layout := ⟨{bits}⟩"])
+    values = f"1, {delta}, {encode}, {decode}, {limit}, {str(on_true).lower()}"
+    return "\n".join([registration_graph, removal_graph, f"def masks : Entry.Layout := ⟨{bits}⟩",
+                      put_graph, free_graph,
+                      f"def refs : Reclaim.Protocol := ⟨putEntry, freeEntry, {values}⟩"])

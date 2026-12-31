@@ -523,10 +523,11 @@ def compile_case(build, out, case, linked, symbols):
 
 
 def certificate(graph, cases):
-    lines = ["import Buffer", "import Entry", "open Snapshot Klean.Flow", graph,
+    lines = ["import Buffer", "import Reclaim", "open Snapshot Klean.Flow", graph,
              "theorem register_match : registration = Entry.register := by decide",
              "theorem subtree_match : subtree = Entry.remove := by decide",
              "theorem masks_match : masks = Entry.bits := by decide",
+             "theorem refs_match : refs = Reclaim.reviewed := by decide",
              "theorem proc_match : cfg_proc = dispatch := by decide",
              "theorem routing_match : routing = Buffer.reviewed := by decide",
              "theorem protocol_match : extracted = Rundown.reviewed := by decide",
@@ -536,7 +537,8 @@ def certificate(graph, cases):
   exact Rundown.returned r exit"""]
     names = ["proc_match", "routing_match", "protocol_match", "removal_safe"]
     names.extend(["register_match", "subtree_match", "masks_match", "register_result",
-                  "unload_result"])
+                  "unload_result", "refs_match", "inode_result", "failure_cleanup",
+                  "ref_lifetime", "unload_reclaim"])
     lines.append("""theorem register_result {force ds t}
     (path : Entry.run registration (Entry.setup masks force) 0 [] ds = some (59,t)) :
     t = Entry.published ∨ t = Entry.duplicate ∨ t = Entry.failed := by
@@ -558,7 +560,35 @@ theorem unload_result {force init exit t n}
   rcases register_result success with ok | rfl | rfl
   · exact ok
   · contradiction
-  · contradiction""")
+  · contradiction
+
+theorem inode_result {id : Int} (lo : 0 ≤ id) (hi : id ≤ 268435455) :
+    let stored := Rundown.add32 id refs.encode
+    stored = id - 268435456 ∧
+    (BitVec.ofInt 32 stored).toNat = (id + 4026531840).toNat ∧
+    Rundown.add32 stored refs.decode = id := by
+  rw [refs_match]
+  exact Reclaim.inode lo hi
+
+theorem failure_cleanup {force ds t events}
+    (path : Entry.run registration (Entry.setup masks force) 0 [] ds = some (59,t))
+    (null : t.getLast? = some "null")
+    (done : "free" ∈ t → ∃ fs u,
+      Entry.run refs.free (Reclaim.freeing refs) 0 [] fs = some (4,u) ∧
+      events = u ++ actionsAt refs.free.graph 4) :
+    (t = Entry.duplicate ∨ t = Entry.failed) ∧ events = Reclaim.cacheRelease := by
+  have err : t = Entry.duplicate ∨ t = Entry.failed := by
+    rcases register_result path with rfl | rest
+    · contradiction
+    · exact rest
+  obtain ⟨fs,u,walk,rfl⟩ := done (by rcases err with rfl | rfl <;> decide)
+  rw [refs_match] at walk ⊢
+  exact ⟨err, Reclaim.freed walk⟩
+
+theorem ref_lifetime {w n t} (h : Reclaim.History refs w n t) :
+    n < 2147483648 ∧ w = n ∧ t = if n = 0 then Reclaim.reclaimed else [] := by
+  rw [refs_match] at h
+  exact Reclaim.lifetime h""")
     for case, (digest, data) in cases.items():
         errors, success, exit_trace, timer, hook, reads, cmd, size_in, size_out, writes = data
         exit_ref = "leak" if case == "leak" else "unload"
@@ -577,7 +607,24 @@ theorem {name} :
     accept {case}Data = {expected} := by decide
 """)
     names.extend(["buffer_result", "buffer_copy", "no_copy_in"])
-    lines.append("""theorem buffer_result {q s} (path : Buffer.Reach routing goodData q 28 s) :
+    lines.append("""theorem unload_reclaim {force init exit t u pins w other prior events}
+    (success : "acq:proc" ∈ goodData.success →
+      Entry.run registration (Entry.setup masks force) 0 [] init = some (59,t))
+    (nonnull : t.getLast? = some "entry")
+    (path : "rel:proc" ∈ goodData.exitTrace →
+      Entry.run subtree (Entry.leaf masks force) 0 [] exit = some (18,u))
+    (done : Entry.Returned extracted u pins)
+    (before : Reclaim.History refs w (other + 1) prior)
+    (drop : "put" ∈ u → Reclaim.Release refs w events) :
+    pins = 0 ∧ prior = [] ∧ Rundown.add32 w refs.delta = other ∧
+    events = if other = 0 then Reclaim.reclaimed else [] := by
+  obtain ⟨_, _, _, rfl, zero⟩ := unload_result (success (by decide)) nonnull
+    (path (by decide)) done
+  have empty : prior = [] := by simpa using (ref_lifetime before).2.2
+  have after := ref_lifetime (Reclaim.History.put before (drop (by decide)))
+  exact ⟨zero, empty, after.2.1, by simpa [empty] using after.2.2⟩
+
+theorem buffer_result {q s} (path : Buffer.Reach routing goodData q 28 s) :
     s ∈ Buffer.returns q ∧ s.1.count 15 = s.1.count 27 ∧ s.1.count 27 ≤ 1 ∧
     (15 ∈ s.1 → s.1.getLast? = some 27) ∧
     (24 ∈ s.1 → s.2 = if q.complete then .callback else .efault) := by
@@ -601,6 +648,8 @@ theorem no_copy_in (q s) : ¬Buffer.Reach routing goodData q 17 s := by
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
+  let audit ← Klean.auditProofModules [`Snapshot, `Rundown, `Buffer, `Entry, `Reclaim]
+  IO.println audit.summary
   for n in [%s] do
     unless Klean.constantOk env n do throwError "AxiomGate failed for {n}"
   IO.println "AxiomGate ok (procfs and three compiled projections)"
@@ -628,7 +677,7 @@ def main():
     lean_path = subprocess.check_output(["lake", "env", "printenv", "LEAN_PATH"],
                                         cwd=ROOT, text=True).strip()
     env = dict(os.environ, LEAN_PATH=str(out) + os.pathsep + lean_path)
-    for name in ("Snapshot", "Rundown", "Buffer", "Entry"):
+    for name in ("Snapshot", "Rundown", "Buffer", "Entry", "Reclaim"):
         subprocess.run(["lean", "-o", out / f"{name}.olean", f"{name}.lean"],
                        cwd=HERE, env=env, check=True)
     subprocess.run(["lean", proof], cwd=ROOT, env=env, check=True)

@@ -24,7 +24,7 @@ python3 usecases/linux/module/replay.py "$BUILD" "$out"
 ```
 
 To check the standalone statements without a kernel tree, compile
-`Snapshot` and `Rundown` for the imports in `Buffer` and `Entry`.
+the imports for `Buffer`, `Entry` and `Reclaim` in dependency order.
 These files are outside the default Lake library targets.
 
 ```sh
@@ -34,7 +34,8 @@ cd usecases/linux/module
 lean -o "$out/Snapshot.olean" Snapshot.lean
 lean Buffer.lean
 lean -o "$out/Rundown.olean" Rundown.lean
-lean Entry.lean
+lean -o "$out/Entry.olean" Entry.lean
+lean Reclaim.lean
 ```
 
 The tested kernel was Linux 7.4.0+ at
@@ -120,6 +121,23 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
   wait branches use `jo` or `jno` after comparing zero against the loaded
   word. Lean proves that signed overflow in this subtraction is equivalent
   to a drained counter. The instruction mapping was checked manually.
+- **Entry reclamation.** Zero callback pins can coexist with live inode
+  references. Replay checks the separate reference count at offset 4,
+  initialized to one, and both five-block graphs in `pde_put` and `pde_free`.
+  `Reclaim.lean` proves that the locked decrement frees the inode number
+  and entry exactly once when the old count is one. With more references,
+  it frees neither. A nonpositive old count selects the warning path.
+  A checked example keeps a second reference across removal and drops it
+  later. Reversing the last-reference test frees the entry at count two.
+- **Storage and inode number.** Replay follows the slash-free name through
+  `__xlate_proc_name` and the nine-byte copy into the entry. The regular
+  file skips both the symlink-data free and the separate name free.
+  Registration skips the auxiliary allocations for `open` and `seq_direct`.
+  On registration failure or final release, `pde_free` passes those fields
+  to `kfree` and returns the entry to its original cache. For every ID from
+  0 through 0x0fffffff, Lean proves the signed addition stays in range,
+  the unsigned inode number is 0xf0000000 plus the ID, and both duplicate
+  cleanup and final release recover that ID with 32-bit addition.
 - **Negative builds.** `TEST_LEAK` skips the final free. `TEST_SLEEP` moves
   the helper under the IRQ-saving spinlock inside RCU. Lean proves each
   compiled projection matches its intended fault and fails acceptance.
@@ -129,8 +147,9 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
 ## Trust boundary
 
 `Replay.lean` records the projected evidence and names each module build
-theorem with the SHA-256 of its artifact. AxiomGate checks 45 standalone
-statements and 15 fresh projection theorems. Only after replay and a final
+theorem with the SHA-256 of its artifact. AxiomGate checks 52 standalone
+statements and 20 fresh projection theorems. Replay also audits every
+declaration in the five imported proof files. Only after replay and a final
 digest comparison does the script write `verified.sha256`. Keep the digest
 with a trusted build record. The digest identifies the checked bytes. It
 does not authenticate their origin.
@@ -157,6 +176,10 @@ The entry proof assumes zeroed fresh storage, valid inode allocation,
 the kernel tree and locking contracts, and stable mode, flags and operations
 after publication. No other caller removes the leaf or inserts children.
 The proof tracks the entry passed between calls. It does not verify tree
-balancing, name ordering, file-to-inode lookup or the internals of
-`pde_put`. Notifier and timer draining remain contracts. Arbitrary indirect
+balancing, name ordering or file-to-inode lookup. The reference history
+assumes linearizable updates, a live reference for each get, one put per
+owned reference and fewer than 2³¹ references. String operations, allocator
+semantics and the behavior of other reference holders remain contracts.
+The result does not require all inode references to disappear at unload.
+Notifier and timer draining remain contracts. Arbitrary indirect
 calls, user address validity and the full kernel are outside this proof.

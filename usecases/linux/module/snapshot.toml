@@ -81,6 +81,9 @@ pde_unpin = "cc5803bf42baeaa17cb147c54c26e2d266a542cef8077cf2044755a6468a1c17"
 proc_entry_rundown = "14f8e8c7445fb098a4783b223eab6110e3a46bc41771e749a42c45ae63cb64f5"
 proc_reg_unlocked_ioctl = "afce64c5b746eadf636a9864d25be1f38c5d19b2290df199d39eb9324fb03263"
 [kernel."fs/proc/generic.c"]
+__xlate_proc_name = "68d9374a7668cf288600f6f3c4a528819512944420752e38ab43a57b21d91195"
+pde_put = "2f0693ee1f8efe06e398cb17b1c86b665e3fe0506021dc4b1df904bcbf94114b"
+pde_free = "8a418a1eee56abdc86bc4c8dc5e0c52dc30e134e03c7768cd2deeaa17ae23093"
 proc_create = "a227fcd348921a383831564c9c8e994bd62a6f84e757076a84eb1b853b3569b1"
 proc_create_data = "176d0a029f6c68e77ec0b4f904a98bbd8f5d605bbb70a54c6c9fb031c46d0567"
 proc_create_reg = "63295dc02ea7638023a290fc17a58015eb46b97e2cab99a61234ad8fff721f9b"
@@ -122,11 +125,17 @@ release = "kvfree"
 
 # Regular procfs leaf, x86-64 proc_dir_entry and proc_ops layout.
 [entry]
+refcnt = 4
+open = 32
+seq_direct = 40
+data = 56
 ino = 76
 parent = 104
 subdir = 112
 node = 120
+name = 144
 mode = 152
+inline_name = 157
 lock = "@proc_subdir_lock"
 slots = ["i32 0", "ptr null", "ptr @noop_llseek", "ptr null", "ptr null", "ptr null",
          "ptr null", "ptr null", "ptr null", "i32 0", "ptr null", "i32 0", "ptr null",
@@ -137,6 +146,7 @@ members = ["proc_flags", "proc_open", "proc_lseek", "proc_release", "proc_poll",
            "proc_read_size", "proc_ioctl_buf", "proc_ioctl_args", "proc_nr_ioctl_args"]
 
 [entry.events]
+__kmalloc_cache_noprof = "auxAlloc"
 _raw_write_lock = "lock"
 _raw_write_unlock = "unlock"
 rb_insert_color = "insert"
@@ -145,3 +155,6 @@ pde_free = "free"
 rb_erase = "erase"
 proc_entry_rundown = "rundown"
 pde_put = "put"
+refcount_warn_saturate = "warn"
+kfree = "kfree"
+kmem_cache_free = "cache"

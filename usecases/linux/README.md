@@ -21,15 +21,15 @@ C inputs include both passing and deliberately broken cases.
 | Module | ELF init and exit sections, registration and cleanup of the same device |
 | Livepatch | Matching LLVM signatures and canonical bodies, then a changed constant |
 | BPF kfunc | The release call receives the SSA result of the acquire call |
-| Cross-configuration | The lock traces below, including rejection of a mismatched RT header |
+| Cross-configuration | Lock traces and BPF ID removal, including mismatched RT headers and saved IRQ flags |
 
 The module fixture is an unlinked relocatable object. These tests exercise
 extraction without loading a module, applying a patch or running a BPF program.
 They also dry-run the sequential build recipe, reject stale configuration
 headers, and test double release and sleep inside an RCU read section.
 
-After `lake build`, add `--lean` for the lock proofs and two generated Flow
-certificates. To use the composite action in a GitHub Actions job after
+After `lake build`, add `--lean` for the lock proofs, BPF ID graphs and two
+generated Flow certificates. To use the composite action in a GitHub Actions job after
 checkout and build, add the following step. Omit `with` for the fast test
 without Lean. Neither mode fetches Linux or needs QEMU.
 
@@ -170,6 +170,37 @@ four straight-line traces, one resource per kind. The C compiler, IR extraction
 and mapping from calls to actions are trusted. The separate `flow` counts for
 the sampled kernel files use the general scanner, which does not recognize
 `rt_spin_lock`. A lower RT count can reflect that difference in coverage.
+
+### BPF ID operations across profiles
+
+The same comparison reads the LLVM output for `kernel/bpf/syscall.c`. It
+checks the map, program and link variants of `bpf_*_free_id` and
+`bpf_*_get_curr_or_next`. The [rules](cross_config/idr.toml) pair each
+ID registry with its lock. The [replay](cross_config/idr.py) checks the
+global operands of the lock and registry calls. On non-RT it also checks
+that each IRQ restore uses the saved SSA value. On RT it checks the
+explicit bottom-half disable and enable calls around the corresponding
+lock pairs.
+
+Each `idr_graphs` entry records the control-flow edges and ordered lock,
+access, unlock and return sites. The comparison requires these projections
+to match the minimal profile wherever BPF syscalls are enabled. The
+`no-bpf` profile omits the file and reports an empty object.
+
+With `--lean`, each extracted graph must equal one of the three
+[checked graphs](cross_config/Idr.lean). Each `idr_remove` and
+`idr_get_next` consumes and immediately restores the lock token as a
+precondition check. Only an actual RT acquisition introduces a potential
+sleep. Flow proves that every finite walk from entry satisfies these
+checks and every return leaves the lock released. This covers any number
+of iterator retries. On the pinned sample, six enabled profiles give 36
+graphs with 47 edges per profile.
+
+The proof assumes the translation from LLVM to these events, including
+the effects of the listed calls and inline assembly on the lock. It
+covers lock use only. It leaves ID allocation, object lifetime, atomic
+instruction semantics and termination outside its scope. A compiler
+change that reorganizes blocks may require a new graph proof.
 
 ### Build and boot each profile
 

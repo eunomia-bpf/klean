@@ -23,6 +23,7 @@ open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
+    ``Klean.Llvm.equiv_of_eq,
     ``Klean.Flow.checkInv_sound,
     ``Klean.Flow.checkInv_step,
     ``Klean.Flow.checkInv_exit,

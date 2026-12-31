@@ -2,7 +2,7 @@ name: Linux verification smoke
 description: Check module, livepatch, kfunc and cross-configuration fixtures
 inputs:
   lean:
-    description: Replay Flow proofs after lake build
+    description: Also require rejection of altered Flow certificates after lake build
     default: "false"
 runs:
   using: composite

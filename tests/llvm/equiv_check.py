@@ -53,6 +53,34 @@ def emit_fns(ir, fns, namespace, extra_suffix=""):
     return lines
 
 
+def check_structural_cli(work, old, new):
+    pack = os.path.join(work, "pairs.toml")
+    flow = os.path.join(work, "flow.toml")
+    report = os.path.join(work, "structural.json")
+    open(flow, "w").write('[functions.sum2]\nentry = []\nexit = []\n')
+    open(pack, "w").write('[equiv]\npairs = [["sum2", "sum2"], ["add1", "add1"]]\n'
+                          'flow_pack = "flow.toml"\n')
+    command = [os.path.join(ROOT, ".lake/build/bin/klean-solve"), "equiv", old, new,
+               "--pack", pack, "--json", report]
+    result = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+    if result.returncode:
+        raise RuntimeError(result.stdout + result.stderr)
+    data = json.load(open(report))
+    assert data["status"] == "proved" and data["flow_certificates"] == 4
+    # The same manifest also supports explicit single-symbol selection.
+    subprocess.run([*command, "--fn", "add1"], cwd=ROOT, check=True, capture_output=True)
+    assert json.load(open(report))["flow_certificates"] == 2
+    for symbol in ("fsum", "missing"):
+        failed = subprocess.run([*command, "--fn", symbol], cwd=ROOT, capture_output=True)
+        assert failed.returncode != 0
+        assert json.load(open(report))["status"] == "unproved"
+    changed = os.path.join(work, "changed.ll")
+    open(changed, "w").write(open(new).read().replace("add i32", "add nsw i32"))
+    failed = subprocess.run([*command[:3], changed, *command[4:]], cwd=ROOT, capture_output=True)
+    assert failed.returncode != 0, "changed arithmetic definedness was accepted"
+    assert json.load(open(report))["status"] == "unproved"
+
+
 def main():
     work = sys.argv[1] if len(sys.argv) > 1 else "/tmp/klean-llvm-equiv"
     os.makedirs(work, exist_ok=True)
@@ -132,6 +160,7 @@ int main(void) {
     if f"some {nat_vals[0]}" not in r.stdout or f"some {nat_vals[1]}" not in r.stdout:
         print("NATIVE MISMATCH", nat_vals)
         return 1
+    check_structural_cli(work, ir_old, ir_new)
     print("equiv ok")
     return 0
 

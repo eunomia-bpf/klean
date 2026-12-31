@@ -1,5 +1,7 @@
 import Lean.Data.Json
 import Lean.Data.Json.Parser
+import Klean.Frontend.Extract
+import Klean.Frontend.Inspect
 
 /-!
 `klean` CLI managing in-repo `.klean/` proof bundles.
@@ -302,8 +304,60 @@ def repair (root dir : System.FilePath) : IO UInt32 := do
   let hOk ← runList root b.harnesses
   return (if hOk then 0 else 1)
 
+/-- `klean extract <C> <Mod> [--ns NS] [--out-dir DIR] [--cflag FLAG]...`:
+extract an unmodified C file to CompCert `Csyntax` Lean modules. -/
+def cmdExtract (root : System.FilePath) (args : List String) :
+    IO (Bool × String) := do
+  let rec loop (as : List String) (file? mod? : Option String)
+      (ns : String) (out : String) (flags : Array String) :
+      (Option String) × (Option String) × String × String × Array String :=
+    match as with
+    | [] => (file?, mod?, ns, out, flags)
+    | "--ns" :: v :: rest => loop rest file? mod? v out flags
+    | "--out-dir" :: v :: rest => loop rest file? mod? ns v flags
+    | "--cflag" :: v :: rest => loop rest file? mod? ns out (flags.push v)
+    | v :: rest =>
+        if file?.isNone then loop rest (some v) mod? ns out flags
+        else if mod?.isNone then loop rest file? (some v) ns out flags
+        else loop rest file? mod? ns out flags
+  let (file?, mod?, ns, out, flags) := loop args none none "KleanBundle.Exported" ".klean/ast" #[]
+  match file?, mod? with
+  | some f, some m =>
+      let res ← Klean.Frontend.extract root f ns m flags out
+      if res.1 then
+        return (true, s!"extracted {f} -> {out}/{m}Src.lean ({ns}.{m})")
+      else
+        return (false, res.2)
+  | _, _ => return (false, "usage: klean extract <file.c> <Mod> [--ns NS] [--out-dir DIR] [--cflag FLAG]...")
+
+/-- `klean attack <impl.c> <harness.c> <workdir> [--cflag FLAG]...`: compile the
+implementation and harness with `-fsanitize=address,undefined` and run it; a
+failing run prints the harness source as the counterexample reproducer. -/
+def cmdAttack (root : System.FilePath) (args : List String) : IO (Bool × String) := do
+  let rec loop (as : List String) (pos : List String) (flags : Array String) :
+      List String × Array String :=
+    match as with
+    | [] => (pos, flags)
+    | "--cflag" :: v :: rest => loop rest pos (flags.push v)
+    | v :: rest => loop rest (pos ++ [v]) flags
+  let (pos, flags) := loop args [] #[]
+  match pos with
+  | impl :: harness :: work :: _ =>
+      let san := "-fsanitize=address,undefined -fno-omit-frame-pointer -g -O1"
+      let cf := String.intercalate " " (flags.toList.map (fun f => "'" ++ f.replace "'" "'\\''" ++ "'"))
+      let cmd := s!"mkdir -p '{work}' && gcc {san} {cf} -Dmain=klean_impl_main -c '{impl}' -o '{work}/impl.o' && " ++
+        s!"gcc {san} {cf} '{harness}' '{work}/impl.o' -o '{work}/harness' && " ++
+        s!"'{work}/harness'"
+      let (code, out) ← runCmd root cmd
+      if code == 0 then
+        return (true, s!"attack ok: {impl}")
+      else
+        let hs ← IO.FS.readFile (root / harness)
+        return (false, s!"attack FAILED (exit {code}): {impl}\n--- sanitizer output ---\n{out}\n--- harness ---\n{hs}")
+  | _ => return (false, "usage: klean attack <impl.c> <harness.c> <workdir> [--cflag FLAG]...")
+
 def usage : String :=
-  "usage: klean <onboard|lock-specs|check|evolve|repair> [--bundle DIR] [--module MOD ...]"
+  "usage: klean <onboard|extract|lock-specs|check|evolve|repair> [--bundle DIR] [--module MOD ...]"
 
 def parseArgs (args : List String) : String × Array String :=
   let rec go (as : List String) (ms : Array String) : Array String :=
@@ -320,6 +374,14 @@ def main (args : List String) : IO UInt32 := do
   let dir := bundleDir root ""
   match cmd with
   | "onboard" => onboard root dir mods; return 0
+  | "extract" =>
+      let (ok, msg) ← cmdExtract root (args.tail)
+      IO.println msg
+      return (if ok then 0 else 1)
+  | "attack" =>
+      let (ok, msg) ← cmdAttack root (args.tail)
+      IO.println msg
+      return (if ok then 0 else 1)
   | "lock-specs" => lockSpecs root dir; return 0
   | "check" => checkAll root dir
   | "evolve" => evolve root dir; return 0

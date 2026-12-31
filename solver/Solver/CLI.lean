@@ -8,7 +8,7 @@ def usage : String :=
     "usage: klean-solve <flow|cache|asm|equiv|conformance> [ARGS...]",
     "  flow [args...]         Run the generic Flow invariant solver (solver/flow/solve.py)",
     "  cache [args...]        Run incremental cached Flow replay (solver/flow/cache.py)",
-    "  asm [args...]          Discharge inline-assembly sites via x86lean/LNSym (solver/isa/discharge.py)",
+    "  asm [args...]          Replay inline assembly and report remaining obligations (solver/isa/discharge.py)",
     "  equiv [args...]        Replay structural relational and Flow certificates (solver/llvm/equiv.py)",
     "  conformance [out.json] Emit verified conformance test vectors"
   ]

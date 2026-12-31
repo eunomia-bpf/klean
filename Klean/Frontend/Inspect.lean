@@ -1,6 +1,5 @@
 import CompCert.Cfrontend.Csyntax
 import CompCert.Cfrontend.Ctypes
-import CompCert.Driver.Load
 import Lean.Data.Json
 import Lean.Data.Json.Parser
 

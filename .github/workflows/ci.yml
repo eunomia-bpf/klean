@@ -23,6 +23,27 @@ jobs:
           lake build klean
           .lake/build/bin/klean conformance /tmp/klean-conformance.json
           python3 scripts/check_conformance.py /tmp/klean-conformance.json
+      - name: Multi-file C frontend pipeline
+        run: |
+          cp -r examples/multi /tmp/klean-multi-ci
+          cd /tmp/klean-multi-ci
+          cp $GITHUB_WORKSPACE/lean-toolchain .
+          cat > lakefile.toml <<'EOF'
+          name = "klean-multi-ci"
+          version = "0.1.0"
+          [[require]]
+          name = "klean"
+          path = "${{ github.workspace }}"
+          [[lean_lib]]
+          name = "KleanBundle"
+          globs = ["KleanBundle", "KleanBundle.+"]
+          EOF
+          lake update --keep-toolchain
+          "$GITHUB_WORKSPACE/.lake/build/bin/klean" onboard
+          test -f KleanBundle/Add/AddProg.lean
+          test -f KleanBundle/Hex/HexProg.lean
+          grep -q 'add_u32' .klean/Specs.lean
+          python3 -c 'import json; m=json.load(open(".klean/manifest.json")); assert any(d["path"]=="fn:add_u32" for d in m["deps"]); assert "add_one" in m["assumed"]'
       - name: Compile and attack C examples
         run: |
           bash c/falsify.sh c/bounds.c c/harness_bounds.c /tmp/klean-bounds

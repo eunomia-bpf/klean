@@ -5,6 +5,7 @@ import Klean.Proofs.BoundsStatements
 import Klean.Proofs.Posix
 import Klean.Lifecycle
 import Klean.Lifecycle.Protocol
+import Klean.Multi.Proofs
 import Klean.BpfLean
 import Klean.Proofs.Showcase
 import Klean.Proofs.RingbufSpaceStatements

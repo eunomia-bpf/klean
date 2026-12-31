@@ -4,6 +4,7 @@ import Klean.Proofs.Posix
 import Klean.Lifecycle
 import Klean.Lifecycle.Protocol
 import Klean.Conformance
+import Klean.Multi.Proofs
 import Klean.Tactics.BitArith
 import Klean.Proofs.RingbufUniversal
 import Klean.BpfLean
@@ -55,6 +56,9 @@ open Lean
     ``Klean.Lifecycle.reader_commute,
     ``Klean.Lifecycle.readerStep_preserves,
     ``Klean.Lifecycle.advanceStep_preserves,
+    ``Klean.Multi.Add.add_specOK,
+    ``Klean.Multi.Add.add_spec,
+    ``Klean.Multi.Hex.add_one_external,
     ``Klean.Lifecycle.lookup_commute,
     ``Klean.Lifecycle.attach_lookup_commute,
     ``Klean.Tactics.add_u32,

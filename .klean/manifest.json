@@ -1,6 +1,6 @@
 {
   "specsHash": "1663965816278611557",
-  "proofHash": "4927258290999201138",
+  "proofHash": "2966149216049176616",
   "modules": [
     "Klean.Proofs.BoundsStatements",
     "Klean.Proofs.Posix",
@@ -40,7 +40,7 @@
     },
     {
       "path": ".klean/Proofs.lean",
-      "hash": "4927258290999201138"
+      "hash": "2966149216049176616"
     },
     {
       "path": "Klean/Proofs/Bounds.lean",
@@ -452,7 +452,7 @@
     },
     {
       "path": "Klean/Frontend/Inspect.lean",
-      "hash": "10012285118515176459"
+      "hash": "11850744712581193269"
     },
     {
       "path": "examples/multi/src/add.c",
@@ -484,7 +484,35 @@
     },
     {
       "path": "Klean/CLI.lean",
-      "hash": "3671907161998060815"
+      "hash": "3265481653038448388"
+    },
+    {
+      "path": "Klean/Multi/Proofs.lean",
+      "hash": "10049897745945607050"
+    },
+    {
+      "path": "Klean/Multi/AddSrc.lean",
+      "hash": "11945965605934146766"
+    },
+    {
+      "path": "Klean/Multi/AddProg.lean",
+      "hash": "17042470170113978355"
+    },
+    {
+      "path": "Klean/Multi/AddNames.lean",
+      "hash": "9478057474841000482"
+    },
+    {
+      "path": "Klean/Multi/HexSrc.lean",
+      "hash": "7203244977517150697"
+    },
+    {
+      "path": "Klean/Multi/HexProg.lean",
+      "hash": "5688260050919339667"
+    },
+    {
+      "path": "Klean/Multi/HexNames.lean",
+      "hash": "13438864389629836802"
     }
   ],
   "checks": [

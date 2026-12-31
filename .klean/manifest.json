@@ -60,7 +60,7 @@
     },
     {
       "path": "Klean/AxiomGate.lean",
-      "hash": "5467974157673119652"
+      "hash": "4914643724693399169"
     },
     {
       "path": "EnvSpec/Provenance.lean",
@@ -484,7 +484,7 @@
     },
     {
       "path": "Klean/CLI.lean",
-      "hash": "3265481653038448388"
+      "hash": 16041785263033468593
     },
     {
       "path": "Klean/Multi/Proofs.lean",
@@ -545,6 +545,16 @@
     {
       "path": "EnvSpec/Asm.lean",
       "hash": "3183348406808986955"
+    },
+    {
+      "path": "Klean/Flow.lean",
+      "kind": "module",
+      "hash": 14494187239741904354
+    },
+    {
+      "path": "Klean/FlowCheck.lean",
+      "kind": "module",
+      "hash": 8780027382073938630
     }
   ],
   "checks": [
@@ -575,6 +585,8 @@
     "lake build Klean.Proofs.RingbufCommit",
     "lake build Klean.Proofs.RingbufWakeup",
     "lake build Klean.Proofs.RingbufHdrWrite",
-    "lake build Klean.Proofs.HexDigit"
+    "lake build Klean.Proofs.HexDigit",
+    "lake build Klean.Flow",
+    "lake build Klean.FlowCheck"
   ]
 }

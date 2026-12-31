@@ -1,7 +1,7 @@
 # Linux 7.4+ verification
 
 Boot the pinned x86-64 kernel in QEMU, extract LLVM SSA from the C files in
-its compilation database, and check lock and RCU control flow. The Linux
+its compilation database, and check resource balance and sleep ordering. The Linux
 source, build, initramfs and generated IR stay outside this repository.
 
 ## Quick regression test
@@ -13,9 +13,10 @@ python3 -B usecases/linux/ci/smoke.py
 ```
 
 This compiles a small atomic increment twice with different preprocessor
-flags. Flow must accept the balanced paths and flag the extra unlock.
-Small configuration fixtures also exercise all three profiles, a mismatched
-profile and a stale C header.
+flags. Flow must accept the balanced paths and flag both an extra unlock
+and a call to `schedule()` inside an RCU read section. The test also dry-runs
+the three-profile build sequence and checks configuration fixtures for a
+mismatched profile and a stale C header.
 After `lake build`, add `--lean` to check the two generated certificates.
 Neither test needs Linux or QEMU. A GitHub Actions job can run the fast test
 after checkout with `- uses: ./usecases/linux/ci`.
@@ -87,6 +88,24 @@ overlay, and runs `olddefconfig` before building `bzImage`.
 | `bpf-seccomp-net` | Networking, TCP/IP, packet sockets, netfilter and seccomp filters |
 | `fs-mm-debug` | Block devices, ext4, debugfs, VM and list checks |
 
+For a fresh checkout, repeat `--profile` in a single `--fetch` invocation
+to compare profiles in order. Use this in place of the single-profile
+command above.
+
+```sh
+usecases/linux/scripts/fetch-and-verify.sh \
+  --fetch "$HOME/linux-check" --initrd "$INITRD" \
+  --profile minimal-boot --profile bpf-seccomp-net --profile fs-mm-debug \
+  > /tmp/linux-profiles.jsonl
+```
+
+Each successful verification writes one JSON line before the next build.
+Between profiles, the script runs `make mrproper` in the same new output
+directory to clear the old configuration, image and compilation records.
+Only the last build remains. A failure stops the sequence and preserves
+the summaries already written. Existing builds are read-only and accept
+at most one profile.
+
 Kconfig resolves dependencies. In particular, the original fragment requests
 `SECCOMP_FILTER` but only the network profile enables its `NET` prerequisite.
 With an existing build, use `--profile` to check the requested settings
@@ -118,5 +137,7 @@ The reference database has 818 entries. The extractor skips 45 assembly files
 and parses 773 C translation units with 16,979 functions. Missing units,
 empty extraction and unsupported operations fail the run. Extraction coverage
 measures parser support. Flow suspects need review and do not fail the run.
+Compare `flow.suspects_by_verdict` to see how many findings of each kind
+occurred in each configuration.
 `certificate_candidates` counts proposed invariants. The full run does not
 check them in Lean or establish kernel correctness.

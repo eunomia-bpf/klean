@@ -9,7 +9,18 @@ unsigned bump(void *lock, unsigned *counter)
     return old;
 }
 
-#ifdef CONFIG_EXTRA_UNLOCK
+#ifdef CONFIG_LOCK_TESTS
+extern void rcu_read_lock(void);
+extern void rcu_read_unlock(void);
+extern void schedule(void);
+
+void sleep_in_rcu(void)
+{
+    rcu_read_lock();
+    schedule();
+    rcu_read_unlock();
+}
+
 void double_release(void *lock)
 {
     spin_lock(lock);

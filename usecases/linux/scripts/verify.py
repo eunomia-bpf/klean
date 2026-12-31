@@ -1,6 +1,7 @@
 """Boot a pinned Linux build and analyze its C translation units."""
 
 import argparse
+from collections import Counter
 import hashlib
 import json
 from pathlib import Path
@@ -91,10 +92,11 @@ def check_source(src):
         raise ValueError(f"expected a clean Linux checkout at {PIN['commit']}")
 
 
-def prepare(directory, profile, jobs):
+def build_profiles(directory, profiles, jobs):
+    """Yield each fresh build for verification before replacing it in place."""
     if directory.is_relative_to(ROOT) or directory.exists():
         raise ValueError("--fetch needs a new directory outside the repository")
-    selected = profile_fragments(profile)
+    selected = [(name, profile_fragments(name)) for name in profiles]
     src, build = directory / "linux", directory / "build"
     src.mkdir(parents=True)
     run("git", "init", "-q", src)
@@ -103,13 +105,18 @@ def prepare(directory, profile, jobs):
     check_source(src)
     build.mkdir()
     make = ["make", "-C", src, f"O={build}", "ARCH=x86", "LLVM=1", f"-j{jobs}"]
-    run(*make, "tinyconfig")
-    run(src / "scripts/kconfig/merge_config.sh", "-m", ".config", *selected, cwd=build)
-    run(*make, "olddefconfig")
-    run(*make, "bzImage")
-    run(sys.executable, src / "scripts/clang-tools/gen_compile_commands.py",
-        "-d", build, cwd=build)
-    return src, build
+    for index, (profile, paths) in enumerate(selected):
+        print(f"Building {profile}", file=sys.stderr)
+        if index:
+            # The database generator scans all .cmd files, even for disabled objects.
+            run(*make, "mrproper")
+        run(*make, "tinyconfig")
+        run(src / "scripts/kconfig/merge_config.sh", "-m", ".config", *paths, cwd=build)
+        run(*make, "olddefconfig")
+        run(*make, "bzImage")
+        run(sys.executable, src / "scripts/clang-tools/gen_compile_commands.py",
+            "-d", build, cwd=build)
+        yield src, build, profile
 
 
 def boot(build, initrd):
@@ -188,6 +195,7 @@ def analyze(src, build, work, jobs, shards=None):
         "extraction": summary,
         "flow": {"total": result["total"], "ok": result["ok"],
                  "suspects": len(result["suspects"]),
+                 "suspects_by_verdict": Counter(s["verdict"] for s in result["suspects"]),
                  "certificate_candidates": result["certified"]},
     }
 
@@ -198,8 +206,8 @@ def main():
     source.add_argument("--linux-src", type=Path, help="existing clean Linux checkout")
     source.add_argument("--fetch", type=Path, help="new external directory for source and build")
     parser.add_argument("--build-dir", type=Path, help="existing LLVM build (read only)")
-    parser.add_argument("--profile", choices=PIN["fragments"],
-                        help="build this profile or check it against an existing build")
+    parser.add_argument("--profile", choices=PIN["fragments"], action="append",
+                        help="check a profile, repeat with --fetch to rebuild in sequence")
     parser.add_argument("--initrd", type=Path, help="static BusyBox initramfs")
     parser.add_argument("--jobs", type=int, choices=range(1, 5), default=2)
     args = parser.parse_args()
@@ -210,23 +218,27 @@ def main():
     if args.fetch:
         if args.build_dir:
             parser.error("--fetch creates its own build directory")
-        args.profile = args.profile or "minimal-boot"
-        src, build = prepare(args.fetch.resolve(), args.profile, args.jobs)
+        builds = build_profiles(args.fetch.resolve(), args.profile or ["minimal-boot"], args.jobs)
     else:
         if not args.build_dir:
             parser.error("use --linux-src with --build-dir")
+        if args.profile and len(args.profile) > 1:
+            parser.error("multiple profiles require --fetch")
         src, build = args.linux_src.resolve(), args.build_dir.resolve()
         check_source(src)
-    if (build / "source").resolve() != src:
-        parser.error("expected an out-of-tree build of the selected source")
-    if (build / "include/config/kernel.release").read_text().strip() != PIN["version"]:
-        parser.error(f"expected kernel release {PIN['version']}")
-    config = check_config(build, args.profile)
-    marker = boot(build, args.initrd)
-    with tempfile.TemporaryDirectory(prefix="klean-linux-") as temp:
-        results = analyze(src, build, Path(temp), args.jobs)
-    print(json.dumps({"commit": PIN["commit"], **config,
-                      "boot": marker, **results}, indent=2))
+        builds = [(src, build, args.profile[0] if args.profile else None)]
+
+    for src, build, profile in builds:
+        if (build / "source").resolve() != src:
+            parser.error("expected an out-of-tree build of the selected source")
+        if (build / "include/config/kernel.release").read_text().strip() != PIN["version"]:
+            parser.error(f"expected kernel release {PIN['version']}")
+        config = check_config(build, profile)
+        marker = boot(build, args.initrd)
+        with tempfile.TemporaryDirectory(prefix="klean-linux-") as temp:
+            results = analyze(src, build, Path(temp), args.jobs)
+        print(json.dumps({"commit": PIN["commit"], **config,
+                          "boot": marker, **results}), flush=True)
 
 
 if __name__ == "__main__":

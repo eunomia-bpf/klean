@@ -8,10 +8,38 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "scripts"))
 import verify
+
+
+def check_sequence(directory):
+    # Dry-run the build commands without a kernel checkout or network access.
+    root = directory / "fresh"
+    profiles = list(verify.PIN["fragments"])
+    with patch.object(verify, "run") as run, patch.object(verify, "check_source"):
+        builds = verify.build_profiles(root, profiles, 2)
+        for index, (name, build) in enumerate(zip(profiles, builds, strict=True)):
+            assert build == (root / "linux", root / "build", name)
+            commands = [call.args for call in run.call_args_list]
+            fetches = [cmd for cmd in commands if "fetch" in cmd]
+            if index == 0:
+                assert len(fetches) == 1 and fetches[0][-1] == verify.PIN["commit"]
+            else:
+                assert not fetches
+            targets = [cmd[-1] for cmd in commands if cmd[0] == "make"]
+            assert targets == (["mrproper"] if index else []) + [
+                "tinyconfig", "olddefconfig", "bzImage"
+            ]
+            merge = root / "linux/scripts/kconfig/merge_config.sh"
+            assert (merge, "-m", ".config", *verify.profile_fragments(name)) in commands
+            assert commands[-1][-2:] == ("-d", root / "build")
+            run.reset_mock()
+        with unittest.TestCase().assertRaisesRegex(ValueError, "new directory"):
+            next(verify.build_profiles(root, profiles, 2))
+        run.assert_not_called()
 
 
 def check_profiles(directory):
@@ -44,8 +72,8 @@ def check(directory, lean):
     fixture = HERE / "locking.c"
     db = []
     for name, flags in (
-        ("normal", ["-Wp,-MMD,fixture.d", "-UCONFIG_EXTRA_UNLOCK"]),
-        ("extra", ["-MMD", "-MF", "fixture.d", "-DCONFIG_EXTRA_UNLOCK"]),
+        ("normal", ["-Wp,-MMD,fixture.d", "-UCONFIG_LOCK_TESTS"]),
+        ("extra", ["-MMD", "-MF", "fixture.d", "-DCONFIG_LOCK_TESTS"]),
     ):
         cmd = ["clang", "-O1", *flags,
                "-c", "-o", name + ".o", str(fixture)]
@@ -57,14 +85,15 @@ def check(directory, lean):
     shards = work / "shards"
     result = verify.analyze(HERE, directory, work, 2, shards)
     assert result["non_c_skipped"] == 1
-    assert result["extraction"]["functions_extracted"] == 3
+    assert result["extraction"]["functions_extracted"] == 4
     assert result["extraction"]["ops_total"] > 0
     assert result["extraction"]["atomic_ops"] == 2
-    assert result["flow"] == dict(total=3, ok=2, suspects=1, certificate_candidates=2)
+    assert result["flow"] == dict(total=4, ok=2, suspects=2, certificate_candidates=2,
+                                  suspects_by_verdict={"release-unheld": 1, "sleep-in-atomic": 1})
     flow = json.loads((work / "flow.json").read_text())
-    assert [(s["fn"], s["verdict"]) for s in flow["suspects"]] == [
-        ("double_release", "release-unheld")
-    ]
+    assert {(s["fn"], s["verdict"]) for s in flow["suspects"]} == {
+        ("double_release", "release-unheld"), ("sleep_in_rcu", "sleep-in-atomic")
+    }
     assert not (directory / "fixture.d").exists()
     assert not list(directory.glob("*.o"))
     shard = shards / "Shard0.lean"
@@ -78,6 +107,7 @@ if __name__ == "__main__":
     parser.add_argument("--lean", action="store_true", help="check the generated certificates")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="linux smoke ") as temp:
+        check_sequence(Path(temp))
         check_profiles(Path(temp))
         check(Path(temp), args.lean)
     print("Linux smoke passed")

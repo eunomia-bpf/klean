@@ -99,7 +99,9 @@ def lower(fn, rules):
     if rules is not None:
         # Use the same ordered projection as cached replay, replacing all
         # default actions. A contract alone also creates an obligation.
-        cfg["actions"], contract = summary.project(fn, rules, set())
+        actions, contract = summary.project(fn, rules, set())
+        if not summary.lower_actions(fn, cfg, actions):
+            raise ValueError("unsupported conditional acquisition")
     if contract is None and all(a == "ret" for _, a in cfg["actions"]):
         return None, [], []
     entry, post = contract or ([], [])

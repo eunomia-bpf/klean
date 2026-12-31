@@ -141,6 +141,12 @@ exit = ["buffer"]
   `forbidden-held`. Inspect statuses as well as the exit code. Only candidates
   go to Lean, and graph export alone checks no certificates.
 
+For `requires` and `forbid_while`, the verifier scans edges and actions
+grouped by source block. It checks guards in their original order against
+the state at each action. `EnvSpec.FlowScan.guarded_sound` proves the same
+`EnvSpec.Flow.check` statement used by the flat verifier. The scan rejects
+out-of-order or out-of-range source blocks, even for an unreachable guard.
+
 The local cache records the rule names each module can match, even those
 absent from the current pack. Adding, changing or deleting a rule refreshes
 only matching modules. Within them, the exact CFG, invariant, interface,

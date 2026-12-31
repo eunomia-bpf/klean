@@ -40,10 +40,46 @@ example : checkInvE cfg_f0 inv_0 [] [] = true := cert_0
         with self.assertRaisesRegex(ValueError, "one invariant state"):
             summary.render_scan(1, [cfg, states[:-1], [], []])
 
+    def test_guarded_certificate(self):
+        # The unreachable requirement is skipped. The loop holds both resources.
+        cfg = dict(n=5, entry=1, edges=[(1, 2), (2, 2), (2, 3), (3, 4)],
+                   actions=[(0, "req:x"), (1, "ban:x"), (1, "acq:x"), (1, "req:x"),
+                            (2, "req:y"), (3, "req:x"), (3, "rel:x"), (3, "ban:x"),
+                            (4, "req:y"), (4, "ret")])
+        states = [None, ["y"], ["x", "y"], ["x", "y"], ["y"]]
+        proof = [cfg, states, ["y"], ["y"]]
+        code = summary.render_scan(0, proof)
+        self.assertIn("apply EnvSpec.FlowScan.guarded_sound", code)
+        result = replay(code + summary.render(1, proof) + """
+example : inv_0 = inv_1 := by decide +kernel
+example : EnvSpec.Flow.check cfg_f0 inv_0 ["y"] ["y"] = true := cert_0
+example : checkInvE cfg_f0 inv_0 ["y"] ["y"] = true :=
+  (EnvSpec.Flow.check_sound cert_0).1
+
+#eval show Lean.CoreM Unit from do
+  let bad := Klean.badAxiomsOf (← Lean.getEnv)
+    [``EnvSpec.FlowScan.guarded_sound, ``EnvSpec.Flow.check_sound, ``cert_0, ``cert_1]
+  unless bad.isEmpty do throwError "unexpected dependencies {bad}"
+""")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_guard_order_in_kernel(self):
+        # Each example satisfies the base check. Only the guard position is wrong.
+        for actions in (["req:x", "acq:x", "rel:x"], ["acq:x", "ban:x", "rel:x"]):
+            with self.subTest(actions=actions):
+                cfg = dict(n=1, entry=0, edges=[], actions=[(0, a) for a in actions + ["ret"]])
+                code = summary.render_scan(0, [cfg, [[]], [], []])
+                result = replay(code)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("false", result.stdout)
+
     def test_extended_actions_keep_their_renderer(self):
         cfg = dict(n=1, entry=0, edges=[], actions=[(0, "extension:x"), (0, "ret")])
         proof = [cfg, [[]], [], []]
         self.assertEqual(summary.render_scan(0, proof), summary.render(0, proof))
+        cfg["actions"].insert(0, (0, "ban:x"))
+        self.assertEqual(summary.render_scan(0, proof), summary.render(0, proof))
+        self.assertIn("EnvSpec.Flow.check", summary.render_scan(0, proof))
 
     def test_invalid_certificates(self):
         result = replay("""
@@ -53,6 +89,9 @@ def graph : Cfg := ⟨2, 0, [(0, 1)], [(1, "ret")]⟩
 #guard check graph emptyState [] []
 #guard !check graph emptyState ["x"] []
 #guard !check graph emptyState [] ["x"]
+#guard !checkGuarded graph emptyState [] ["x"]
+#guard !checkGuarded { graph with actions := [(1, "ret"), (0, "ban:x")] } emptyState [] []
+#guard !checkGuarded { graph with actions := [(2, "ban:x")] } emptyState [] []
 #guard !check { graph with entry := 2 } emptyState [] []
 #guard !check graph (fun b => if b == 0 then some [] else none) [] []
 #guard !check { graph with actions := [(0, "acq:x")] } emptyState [] []

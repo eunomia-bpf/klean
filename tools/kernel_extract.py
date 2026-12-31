@@ -20,6 +20,12 @@ Usage:
 The same sites accompany each function in --emit-lean output. Kinds describe
 instruction syntax only. Unknown templates still require explicit contracts.
 
+JSON function_hashes keys use percent-encoded LLVM symbol spelling, an @,
+then the exact compilation database file (split at the first @). These are
+coverage fingerprints only. With multiple IR inputs, --emit-lean groups
+fn_ and asmSites_ declarations by source under Unit_<UTF-8 hex of file>.
+Single inputs keep the flat namespace. See lean_symbol for escaped suffixes.
+
 Commands in the compilation database are trusted. By default each invocation
 refreshes the selected IR, including when the work directory already exists.
 Use --ccache-dir DIR for optional local preprocessor-mode reuse with Clang,
@@ -47,6 +53,7 @@ import sys
 import tempfile
 import time
 from collections import Counter
+from urllib.parse import quote
 
 # ---------------------------------------------------------------- re-emission
 
@@ -1151,7 +1158,7 @@ def lean_val(x, bits=64):
     if mreg := re.match(r"^%([A-Za-z0-9_.$-]+)", x):
         return f"(Val.reg {json.dumps(mreg.group(1))})"
     if x.startswith("@"):
-        return f"Val.glob {json.dumps(x[1:])}"
+        return f"(Val.glob {json.dumps(x[1:])})"
     if x in ("null", "zeroinitializer"):
         return "Val.null"
     if x == "undef":
@@ -1159,7 +1166,7 @@ def lean_val(x, bits=64):
     if x == "poison":
         return "Val.poison"
     if x in ("true", "false"):
-        return f"Val.int {bits} {1 if x == 'true' else 0}"
+        return f"(Val.int {bits} {1 if x == 'true' else 0})"
     mnum = re.match(r"^(-?[0-9]+)\b", x)
     if mnum:
         return f"(Val.int {bits} ({int(mnum.group(1), 0)}))"
@@ -1318,10 +1325,17 @@ def emit_block(blk, fn):
             f"term := {term} }}")
 
 
+def lean_symbol(name):
+    """Keep simple suffixes readable and reserve the escape prefix itself."""
+    if re.fullmatch(r"[A-Za-z0-9_]+", name) and not name.startswith("encoded_"):
+        return name
+    return "encoded_" + name.encode().hex()
+
+
 def emit_lean_fn(out, fn):
     """Emit the SSA function and its separately inspectable asm obligations."""
     blocks = ", ".join(emit_block(b, fn) for b in fn["blocks"])
-    name = fn["name"].replace("-", "_")
+    name = lean_symbol(fn["name"])
     ps = ", ".join(f"({json.dumps(pn[1:] if pn.startswith('%') else pn)}, {lean_ty(pt)})"
                    for pt, pn in zip(fn["ptypes"], fn["pnames"]))
     out.write(f"def fn_{name} : Fn := {{ name := {json.dumps(fn['name'])}, "
@@ -1434,14 +1448,23 @@ def summarize(cc, work, emit_time, report_path, sites, lean):
     asm_kinds = Counter()
     atomic_count = 0
     tus_parsed = 0
-    for e in cc:
+    units = [e for e in cc if not e["file"].endswith((".s", ".S"))]
+    for e in units:
         p = ll_path(work, e)
-        if e["file"].endswith((".s", ".S")):
-            continue
+        source = e["file"]
+        if lean and len(units) > 1:
+            namespace = "Unit_" + source.encode().hex()
+            lean.write(f"namespace {namespace}\n")
         tus_parsed += 1
         with open(p, errors="replace") as ir:
             functions = iter_functions(ir.read())
         for fn in functions:
+            if not fn["name"]:
+                raise ValueError(f"unrecognized definition in {source}: {fn['header']}")
+            key = quote(fn["name"], safe="$") + "@" + source
+            if key in hashes:
+                raise ValueError(f"duplicate function {fn['name']} in {source}")
+            hashes[key] = hashlib.sha1(canon_fn(fn).encode()).hexdigest()[:16]
             total_fns += 1
             if lean:
                 emit_lean_fn(lean, fn)
@@ -1470,9 +1493,8 @@ def summarize(cc, work, emit_time, report_path, sites, lean):
                     atomic_count += 1
             if not bad:
                 parsed_fns += 1
-            key = canon_fn(fn)
-            h = hashlib.sha1(key.encode()).hexdigest()[:16]
-            hashes[f"{fn['name']}@{os.path.basename(e['file'])}"] = h
+        if lean and len(units) > 1:
+            lean.write(f"end {namespace}\n\n")
     parse_time = time.time() - t1
 
     asm_count = sum(asm_kinds.values())

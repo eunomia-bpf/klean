@@ -68,6 +68,95 @@ private def loadResponse : Bool := Id.run do
 
 #guard loadResponse
 
+namespace Linked
+open Klean.Llvm.Effect.Hardware
+
+private def base : Platform where
+  archId := .custom "test"
+  memoryModel := .sequential
+  ArchState := Unit
+  ControlState := Unit
+  TlbState := Unit
+  PendingState := Unit
+  MemoryState := Unit
+  DeviceState := Unit
+  IrqState := Unit
+  IommuState := Unit
+  BusState := Unit
+
+private def binding : Binding where
+  locate _ ptr _ := if ptr == ptrOf 2 0 then some ⟨7⟩ else none
+  decode pa := if pa == 64 then some 3 else none
+
+private def start (body : List Stmt) : Effect.Frame :=
+  let block : Block := ⟨"entry", body, .ret none⟩
+  ⟨{ name := "access", params := [("p", .ptr)], ret := .void, blocks := [block] },
+    block, { mem := Mem.empty, args := [ptrOf 2 0], choices := fun _ => 15 }⟩
+
+private def initial (d : DeviceSpec) (pa : PhysAddr) (f : Effect.Frame) : System base d where
+  cpus := fun _ => ⟨(), .running f, fun _ => some pa, ()⟩
+  memory := fun _ => 42
+  memorySys := ⟨fun _ _ => none, fun _ => [], fun _ => false⟩
+  devices := fun _ => d.init
+  irq := []
+  iommu := ⟨fun _ => none, fun _ _ => none, fun _ _ => none, []⟩
+  bus := fun _ => []
+
+private def reading := start [⟨some "x", .load (.i 8) (.arg 0) 1⟩]
+
+-- Releasing without invalidating admits a real LLVM read via the stale hit.
+example (d : DeviceSpec) :
+    ∃ u t, Steps (machine base d binding) (initial d 91 reading) [.tau] u ∧
+      DMA.Free (base := Effect.platform base) (d := d) u (fun p => p == 91) ∧
+      Interleave base d binding u (.vis (.memRead 0 .normal 91 1 42 .none)) t ∧
+      (t.cpus 0).control = .running { reading with
+        block := { reading.block with body := [] }, rt := reading.rt.set "x" (.word 42) } := by
+  refine ⟨_, _, .single (.hardware (.free (base := Effect.platform base) (d := d)
+    (initial d 91 reading) (fun p => p == 91))), ?_, .cpu 0 ?_
+    (.vis _ _ reading _ _ _ _ rfl rfl (.read _ 0 ⟨7⟩ 91 rfl rfl)), ?_⟩
+  · intro p hp
+    simp [hp]
+  · intro v _ _
+    rfl
+  · rfl
+
+private def pending (cfg : DeviceConfig) : System base cfg.spec :=
+  let s := initial cfg.spec 91 reading
+  { s with iommu := { (s.iommu : IommuState) with
+      outstanding := [⟨3, 1, ⟨17⟩, 91, some 99⟩] } }
+
+-- Even a full shootdown cannot substitute for draining a pending write.
+example (cfg : DeviceConfig) :
+    ∃ u t, Steps (machine base cfg.spec binding) (pending cfg) [.tau, .tau] u ∧
+      DMA.Free (base := Effect.platform base) (d := cfg.spec) u (fun p => p == 91) ∧
+      Interleave base cfg.spec binding u (.vis (.dmaCompletion 3 1)) t ∧
+      u.memory 91 = 42 ∧ t.memory 91 = 99 := by
+  refine ⟨_, _, .step (.hardware (.flushCaches (base := Effect.platform base) (d := cfg.spec)
+    (pending cfg))) (.single (.hardware (.free _ (fun p => p == 91)))), ?_,
+    .hardware (.complete _ ⟨3, 1, ⟨17⟩, 91, some 99⟩
+      { cfg.initial with completions := 1, lastData := 42 } List.mem_cons_self (by rfl)), rfl, rfl⟩
+  intro p hp
+  simp [hp]
+
+private def writing := start [
+  ⟨some "x", .binop .add { nuw := true } 16 (.int 16 65535) (.int 16 1)⟩,
+  ⟨some "y", .freeze (.i 16) (.reg "x")⟩,
+  ⟨none, .store (.i 16) (.arg 0) (.reg "y") 2⟩]
+
+-- The frozen value reaches the bus, with its exact width and device ID.
+example (d : DeviceSpec) (bank : d.State) (q : Bus.Queue)
+    (issued : Bus.issue d d.init [] ⟨.mmio, 64, 2, 15, true⟩ = some (bank, q)) :
+    ∃ t, Steps (machine base d binding) (initial d 64 writing)
+      [.tau, .tau, .vis (.mmioWrite 0 3 64 2 15)] t ∧ t.devices 3 = bank ∧ t.bus 3 = q := by
+  refine ⟨_, .step (.cpu 0 ?_ (.tau _ writing _ rfl rfl))
+    (.step (.cpu 0 ?_ (.tau _ _ _ rfl rfl)) (.single (.cpu 0 ?_
+      (.vis _ _ _ _ _ _ _ rfl rfl
+        (.io _ 0 3 ⟨.mmio, 64, 2, 15, true⟩ bank q rfl rfl issued))))), ?_⟩
+  all_goals try exact fun _ _ _ => rfl
+  · exact ⟨rfl, rfl⟩
+
+end Linked
+
 def main : IO Unit := do
   let cfg ← EnvSpec.Hardware.load "tests/llvm/device.toml"
   unless exercise cfg == some true do throw (IO.userError "hardware replay failed")

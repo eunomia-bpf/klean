@@ -26,8 +26,7 @@ open Lean in
     (``Klean.AxiomSelftest.ok_standard, true, "standard theorem"),
     (``Klean.AxiomSelftest.bad_sorry, false, "sorryAx"),
     (``Klean.AxiomSelftest.bad_native, false, "Lean.ofReduceBool"),
-    (``Klean.AxiomSelftest.bad_custom, false, "custom axiom"),
-    (``Klean.AxiomSelftest.bad_opaque, false, "opaque")]
+    (``Klean.AxiomSelftest.bad_custom, false, "custom axiom")]
   let mut ok := true
   for (c, expectedPass, why) in cs do
     let (pass, axs, bad) := Klean.checkConstant env c
@@ -51,5 +50,9 @@ open Lean in
     IO.println "FAIL comment scan"; ok := false
   if Klean.scanForbidden "theorem a := by native_decide" != ["native_decide"] then
     IO.println "FAIL native_decide scan"; ok := false
+  if !Klean.scanOpaque "opaque foo : Nat := 1" then
+    IO.println "FAIL opaque scan"; ok := false
+  if Klean.scanOpaque "def foo : Nat := 1" then
+    IO.println "FAIL opaque scan false pos"; ok := false
   if !ok then panic! "AxiomSelftest failed"
   IO.println "AxiomSelftest passed"

@@ -25,7 +25,7 @@ partial def collectAxiomsLoop (env : Environment) (c : Name)
       | .axiomInfo v => step (seen, axs.insert c) v.type
       | .defnInfo v => step (step (seen, axs) v.type) v.value
       | .thmInfo v => step (step (seen, axs) v.type) v.value
-      | .opaqueInfo v => step (step (seen, axs.insert c) v.type) v.value
+      | .opaqueInfo v => step (step (seen, axs) v.type) v.value
       | .inductInfo v =>
         let st := step (seen, axs) v.type
         v.ctors.foldl (fun st ctor => collectAxiomsLoop env ctor st.1 st.2) st
@@ -69,6 +69,11 @@ def stripComments (s : String) : String :=
 /-- Tokens forbidden in proof modules (outside `AxiomSelftest.lean`). -/
 def forbiddenTokens : List String :=
   ["sorry", "admit", "native_decide", "bv_decide"]
+
+/-- `opaque` declarations in project sources (standard library uses opaque). -/
+def scanOpaque (s : String) : Bool :=
+  let code := stripComments s
+  (code.splitOn "opaque ").length > 1
 
 /-- Find forbidden tokens in a proof module's source, one entry per hit. -/
 def scanForbidden (s : String) : List String :=

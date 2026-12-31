@@ -220,55 +220,80 @@ def lean_guards(actions):
     return "[" + ", ".join(f"({b}, {json.dumps(a)})" for b, a in actions) + "]"
 
 
-def prove(reports):
-    if {rt for rt, graphs, _, _, _ in reports if graphs} != {False, True}:
-        raise ValueError("both RT and non-RT ID graphs are required")
-    source = [(replay.HERE / "Idr.lean").read_text(), "open Klean.Flow LinuxIdr"]
-    for i, (rt, graphs, conflicts, fd, guards) in enumerate(reports):
+def check_matrix(reports):
+    """Compare the full projection across SMP settings and repeated profiles."""
+    evidence = {}
+    for report in reports:
+        mode = report["locks"]
+        key = mode["preempt_rt"], mode["bpf_syscall"]
+        graphs, fd = report["idr_graphs"], report["map_fd_graph"]
+        guards, conflicts = report["idr_guards"], report["idr_atomic_conflicts"]
+        enabled = mode["bpf_syscall"]
+        if graphs.keys() != (SPEC["functions"].keys() if enabled else set()):
+            raise ValueError("inconsistent ID helper coverage")
+        if enabled != (fd is not None):
+            raise ValueError("inconsistent map FD coverage")
         if conflicts.keys() - graphs.keys():
             raise ValueError("atomic conflict without an ID graph")
-        if bool(graphs) != (fd is not None):
-            raise ValueError("inconsistent map FD coverage")
-        required = set(graphs) | ({SPEC["map_fd"]["function"]} if fd is not None else set())
+        required = set(graphs) | ({SPEC["map_fd"]["function"]} if enabled else set())
         if guards.keys() != required:
             raise ValueError("inconsistent interrupt guard coverage")
-        mode = str(rt).lower()
+        row = graphs, fd, guards, conflicts
+        if evidence.setdefault(key, row) != row:
+            raise ValueError(f"ID evidence differs for RT={key[0]}, BPF syscall={key[1]}")
+
+
+def prove(reports):
+    check_matrix(reports)
+    source = [(replay.HERE / "Idr.lean").read_text(), "open Klean.Flow LinuxIdr"]
+    for i, report in enumerate(reports):
+        mode = report["locks"]
+        rt, smp, bpf = (json.dumps(mode[k]) for k in ("preempt_rt", "smp", "bpf_syscall"))
+        graphs, fd = report["idr_graphs"], report["map_fd_graph"]
+        guards, conflicts = report["idr_guards"], report["idr_atomic_conflicts"]
+        # Use declaration order, independent of LLVM traversal and JSON key order.
+        helpers = []
+        for name in (SPEC["functions"] if graphs else ()):
+            key = f"{i}_{name}"
+            _, variant, _, shape = SPEC["functions"][name]
+            path = f"(some {conflicts[name]})" if name in conflicts else "none"
+            source.append(kernel_flow.lean_cfg(key, graphs[name]))
+            helpers.append(f"⟨⟨{json.dumps(name)}, .{shape}, .{variant}⟩, cfg_{key}, "
+                           f"{path}, {lean_guards(guards[name])}⟩")
+        descriptor = "none"
         if fd is not None:
             source.append(kernel_flow.lean_cfg(f"{i}_map_fd", fd))
             branches = ", ".join(f"({b}, {t}, {f})" for b, t, f in fd["branches"])
             spec = SPEC["map_fd"]
-            source.append(f"""
-theorem replay_{i}_map_fd :
-    FdResult {mode} cfg_{i}_map_fd ∧
-    ReferenceResult {mode} cfg_{i}_map_fd [{branches}]
-      {spec['miss_errno']} {spec['error_threshold']} ∧
-    GuardResult cfg_{i}_map_fd {lean_guards(guards[spec["function"]])} (some .bh) := by
-  have matchGraph : cfg_{i}_map_fd = mapFdGraph {mode} := by rfl
-  rw [matchGraph]
-  exact ⟨mapFd {mode}, references {mode}, fdInterrupts {mode}⟩
+            name = spec["function"]
+            descriptor = (f"some ⟨{json.dumps(name)}, cfg_{i}_map_fd, [{branches}], "
+                          f"{spec['miss_errno']}, {spec['error_threshold']}, "
+                          f"{lean_guards(guards[name])}⟩")
+        source.append(f"""
+def row_{i} : Sample := ({rt}, {smp}, {bpf}, ⟨[{", ".join(helpers)}], {descriptor}⟩)
 
-open Lean in
-#eval show CoreM Unit from do
-  unless Klean.constantOk (← getEnv) ``replay_{i}_map_fd do throwError "AxiomGate failed"
+theorem extracted_{i} :
+    row_{i} = ({rt}, {smp}, {bpf}, expected {rt} {bpf}) := rfl
 """)
-        for name, cfg in graphs.items():
-            key = f"{i}_{name}"
-            _, variant, _, shape = SPEC["functions"][name]
-            path = f"(some {conflicts[name]})" if name in conflicts else "none"
-            source.append(kernel_flow.lean_cfg(key, cfg))
-            source.append(f"""
-theorem replay_{key} :
-    Safe (lower {mode} false cfg_{key}) [] ∧
-    AtomicResult (lower {mode} true cfg_{key}) {path} ∧
-    GuardResult cfg_{key} {lean_guards(guards[name])} (provided {mode} .{variant}) := by
-  have matchGraph : cfg_{key} = graph .{shape} := by rfl
-  rw [matchGraph]
-  exact ⟨safe .{shape} {mode}, atomicResult .{shape} {mode},
-         interrupts .{shape} (provided {mode} .{variant})⟩
+    rows = ", ".join(f"row_{i}" for i in range(len(reports)))
+    equalities = ", ".join(f"extracted_{i}" for i in range(len(reports)))
+    source.append(f"""
+theorem extracted_matrix : Matrix [{rows}] := by
+  intro rt smp bpf e
+  simp only [{equalities}]
+  cases rt <;> cases smp <;> cases bpf <;> simp
+
+theorem extracted_checked {{rt smp bpf e}} (row : (rt, smp, bpf, e) ∈ [{rows}]) :
+    Checked rt e := checked extracted_matrix row
+
+theorem extracted_smp (rt bpf : Bool) :
+    ∃ e, (rt, true, bpf, e) ∈ [{rows}] ∧ (rt, false, bpf, e) ∈ [{rows}] ∧ Checked rt e :=
+  smp_invariant extracted_matrix rt bpf
 
 open Lean in
 #eval show CoreM Unit from do
-  unless Klean.constantOk (← getEnv) ``replay_{key} do throwError "AxiomGate failed"
+  for c in [``extracted_matrix, ``extracted_checked, ``extracted_smp] do
+    unless Klean.constantOk (← getEnv) c do throwError "AxiomGate failed on {{c}}"
 """)
     subprocess.run(["lake", "env", "lean", "--stdin"], input="\n".join(source),
                    text=True, stdout=sys.stderr, cwd=replay.ROOT, check=True)

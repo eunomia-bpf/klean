@@ -122,6 +122,7 @@ def check_profiles(directory, lean):
     config.write_text(config.read_text().replace("CONFIG_TEST=m", "CONFIG_TEST=y"))
     with checks.assertRaisesRegex(ValueError, "CONFIG_TEST"):
         verify.check_config(directory, None)
+    return reports
 
 
 def check_percpu(functions, report, smp):
@@ -395,16 +396,47 @@ exit:
     ]:
         with unittest.TestCase().assertRaisesRegex(ValueError, error):
             project(ir.replace(old, new, 1))
-    return cfg, guards
+    return ir
 
 
-def check_idr(directory, lean):
+def iterator_ir(obj, take, drop):
+    # Only links test whether the object has settled before attempting a reference.
+    settled = """settled:
+  br i1 %cond, label %attempt, label %retry
+""" if obj == "link" else ""
+    return f"""define void @bpf_{obj}_get_curr_or_next(i1 %cond) {{
+entry:
+  {take.replace("map", obj)}
+  call ptr @idr_get_next(ptr @{obj}_idr, ptr null)
+  br i1 %cond, label %found, label %exit
+found:
+  br i1 %cond, label %{"settled" if settled else "attempt"}, label %retry
+{settled}attempt:
+  br i1 %cond, label %test, label %done
+test:
+  br i1 %cond, label %attempt, label %retry
+done:
+  br i1 %cond, label %retry, label %exit
+retry:
+  call ptr @idr_get_next(ptr @{obj}_idr, ptr null)
+  br i1 %cond, label %found, label %exit
+exit:
+  {drop.replace("map", obj)}
+  ret void
+}}
+"""
+
+
+def check_idr(directory, lock_reports, lean):
     checks = unittest.TestCase()
     assert idr.extract(directory, {}, {}) == ({}, None, {})
     with checks.assertRaisesRegex(ValueError, "source selection"):
         idr.extract(directory, {}, {"CONFIG_BPF_SYSCALL": "y"})
 
-    reports = []
+    projections = {}
+    commands = {idr.SPEC["source"]: {"file": "syscall.c"}}
+    (directory / "ir").mkdir()
+    path = Path(kernel_extract.ll_path(directory / "ir", commands[idr.SPEC["source"]]))
     for rt in (False, True):
         if rt:
             take = "call void @rt_spin_lock(ptr @map_idr_lock)"
@@ -446,15 +478,17 @@ exit:
         if not rt:
             with checks.assertRaisesRegex(ValueError, "IRQ flags"):
                 project(ir.replace("i64 %flags", "i64 0"))
-            link = ir.replace(take, "call void @_raw_spin_lock_bh(ptr @map_idr_lock)")
-            link = link.replace(drop, "call void @_raw_spin_unlock_bh(ptr @map_idr_lock)")
+            bh_take = "call void @_raw_spin_lock_bh(ptr @map_idr_lock)"
+            bh_drop = "call void @_raw_spin_unlock_bh(ptr @map_idr_lock)"
         else:
             skipped = dict(cfg, edges=[(0, 2), (1, 2)])
             with checks.assertRaisesRegex(ValueError, "direct path"):
                 idr.atomic_conflicts(rt, {"bpf_map_free_id": skipped})
             disable = "call void @__local_bh_disable_ip(i64 1, i32 512)"
             enable = "call void @__local_bh_enable_ip(i64 1, i32 512)"
-            link = ir.replace(take, disable + "\n  " + take).replace(drop, drop + "\n  " + enable)
+            bh_take, bh_drop = disable + "\n  " + take, drop + "\n  " + enable
+        link = ir.replace(take, bh_take).replace(drop, bh_drop)
+        if rt:
             for changed in (link.replace("enable_ip(i64 1", "enable_ip(i64 2"),
                             link.replace("i32 512", "i32 256"),
                             link.replace(", i32 512", "")):
@@ -466,19 +500,47 @@ exit:
         graphs = {"bpf_map_free_id": cfg, "bpf_link_free_id": link_cfg}
         conflicts = idr.atomic_conflicts(rt, graphs)
         assert conflicts == ({name: [0, 1] for name in graphs} if rt else {})
-        fd, fd_actions = check_map_fd(rt)
-        guards = {"bpf_map_free_id": actions, "bpf_link_free_id": bh,
-                  "bpf_map_get_fd_by_id": fd_actions}
-        reports.append((rt, graphs, conflicts, fd, guards))
-    assert reports[0][1] == reports[1][1]
-    with checks.assertRaisesRegex(ValueError, "both RT and non-RT"):
-        idr.prove([reports[0], (True, {}, {}, None, {})])
-    with checks.assertRaisesRegex(ValueError, "without an ID graph"):
-        idr.prove([*reports, (True, {}, {"missing": [0]}, None, {})])
-    with checks.assertRaisesRegex(ValueError, "map FD coverage"):
-        idr.prove([*reports, (False, graphs, {}, None, {})])
-    with checks.assertRaisesRegex(ValueError, "interrupt guard coverage"):
-        idr.prove([*reports, (rt, graphs, conflicts, fd, {})])
+        helpers = [ir, ir.replace("map", "prog"), link.replace("map", "link"),
+                   *(iterator_ir(obj, bh_take, bh_drop) for obj in ("map", "prog", "link")),
+                   check_map_fd(rt)]
+        options = {"CONFIG_BPF_SYSCALL": "y", "CONFIG_PREEMPT_RT": "y" if rt else "n"}
+        path.write_text("".join(helpers))
+        projections[rt] = idr.extract(directory, commands, options)
+        all_graphs, _, guards = projections[rt]
+        assert len(all_graphs) == 6 and len(guards) == 7
+        assert sum(len(g["edges"]) for g in all_graphs.values()) == 47
+        path.write_text("".join(helpers[1:]))
+        with checks.assertRaisesRegex(ValueError, "missing ID helpers"):
+            idr.extract(directory, commands, options)
+        path.write_text("".join(helpers + [ir]))
+        with checks.assertRaisesRegex(ValueError, "duplicate helper"):
+            idr.extract(directory, commands, options)
+    assert projections[False][0] == projections[True][0]
+    reports = []
+    for locks in lock_reports:
+        rt = locks["preempt_rt"]
+        graphs, fd, guards = projections[rt] if locks["bpf_syscall"] else ({}, None, {})
+        reports.append(dict(locks=locks, idr_graphs=graphs, map_fd_graph=fd, idr_guards=guards,
+                            idr_atomic_conflicts=idr.atomic_conflicts(rt, graphs)))
+    idr.check_matrix(reports)
+    enabled = next(r for r in reports if r["locks"]["bpf_syscall"])
+    disabled = next(r for r in reports if not r["locks"]["bpf_syscall"])
+    for changed, error in [
+        (dict(enabled, locks=disabled["locks"]), "ID helper coverage"),
+        (dict(disabled, locks=enabled["locks"]), "ID helper coverage"),
+        (dict(disabled, idr_atomic_conflicts={"missing": [0]}), "without an ID graph"),
+        (dict(enabled, map_fd_graph=None), "map FD coverage"),
+        (dict(enabled, idr_guards={}), "interrupt guard coverage"),
+    ]:
+        with checks.assertRaisesRegex(ValueError, error):
+            idr.check_matrix([*reports, changed])
+    # Keep the graph count and both locking modes, but change just one UP retry.
+    changed = list(reports)
+    index = verify.PROFILES.index("up")
+    up = changed[index] = deepcopy(reports[index])
+    up["idr_graphs"]["bpf_link_get_curr_or_next"]["edges"].remove((6, 1))
+    with checks.assertRaisesRegex(ValueError, "ID evidence differs"):
+        idr.check_matrix(changed)
     if lean:
         idr.prove(reports)
 
@@ -597,12 +659,12 @@ if __name__ == "__main__":
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="linux smoke ") as temp:
         check_sequence(Path(temp))
-        check_profiles(Path(temp), args.lean)
+        lock_reports = check_profiles(Path(temp), args.lean)
         check_irqsave()
         check_irq_pair(Path(temp))
         check_nested_irqsave()
         check_pillars(Path(temp))
-        check_idr(Path(temp), args.lean)
+        check_idr(Path(temp), lock_reports, args.lean)
         check_bounds(Path(temp))
         check_sample(Path(temp))
         check(Path(temp), args.lean)

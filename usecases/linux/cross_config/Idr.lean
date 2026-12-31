@@ -312,11 +312,90 @@ theorem fdInterrupts (rt : Bool) :
     apply sound _ _ inv (by change 0 < 10; decide)
     rcases valid with rfl | rfl <;> cases rt <;> decide
 
+/- Keep the helper identity and contract alongside its observations. Several
+helpers have equal graphs, so counting graphs cannot establish coverage. -/
+structure Contract where
+  name : String
+  shape : Shape
+  variant : Variant
+
+def registry : List Contract :=
+  [⟨"bpf_map_free_id", .removeId, .irqsave⟩,
+   ⟨"bpf_prog_free_id", .removeId, .irqsave⟩,
+   ⟨"bpf_link_free_id", .removeId, .bh⟩,
+   ⟨"bpf_map_get_curr_or_next", .iterate, .bh⟩,
+   ⟨"bpf_prog_get_curr_or_next", .iterate, .bh⟩,
+   ⟨"bpf_link_get_curr_or_next", .iterateLink, .bh⟩]
+
+structure Helper where
+  spec : Contract
+  cfg : Cfg
+  conflict : Option (List Nat)
+  guards : Sites
+
+structure Descriptor where
+  name : String
+  cfg : Cfg
+  branches : List (Nat × Nat × Nat)
+  miss : Nat
+  threshold : Nat
+  guards : Sites
+
+structure Evidence where
+  helpers : List Helper
+  fd : Option Descriptor
+
+def expectedHelper (rt : Bool) (spec : Contract) : Helper :=
+  let g := graph spec.shape
+  ⟨spec, g, if rt then some (lockPath spec.shape) else none,
+   intervals g (provided rt spec.variant)⟩
+
+def expected (rt bpf : Bool) : Evidence :=
+  if bpf then
+    ⟨registry.map (expectedHelper rt),
+     some ⟨"bpf_map_get_fd_by_id", mapFdGraph rt, fdBranches rt, 2, 4096,
+           intervals (mapFdGraph rt) (some .bh)⟩⟩
+  else ⟨[], none⟩
+
+def Checked (rt : Bool) (e : Evidence) : Prop :=
+  (∀ h ∈ e.helpers, Safe (lower rt false h.cfg) [] ∧
+    AtomicResult (lower rt true h.cfg) h.conflict ∧
+    GuardResult h.cfg h.guards (provided rt h.spec.variant)) ∧
+  (∀ d, e.fd = some d → FdResult rt d.cfg ∧
+    ReferenceResult rt d.cfg d.branches d.miss d.threshold ∧
+    GuardResult d.cfg d.guards (some .bh))
+
+abbrev Sample := Bool × Bool × Bool × Evidence
+
+/-- Every mode occurs and every sample for that mode has exactly its
+expected evidence, including the empty observations with BPF disabled. -/
+def Matrix (rows : List Sample) : Prop :=
+  ∀ rt smp bpf e, (rt, smp, bpf, e) ∈ rows ↔ e = expected rt bpf
+
+theorem checked {rows : List Sample} (matrix : Matrix rows) {rt smp bpf e}
+    (row : (rt, smp, bpf, e) ∈ rows) : Checked rt e := by
+  rw [(matrix ..).mp row]
+  cases bpf
+  · simp [Checked, expected]
+  constructor
+  · intro h member
+    obtain ⟨⟨_, shape, variant⟩, _, rfl⟩ := List.mem_map.mp member
+    exact ⟨safe shape rt, atomicResult shape rt, interrupts shape (provided rt variant)⟩
+  · intro d hd
+    cases Option.some.inj hd
+    exact ⟨mapFd rt, references rt, fdInterrupts rt⟩
+
+theorem smp_invariant {rows : List Sample} (matrix : Matrix rows) (rt bpf : Bool) :
+    ∃ e, (rt, true, bpf, e) ∈ rows ∧ (rt, false, bpf, e) ∈ rows ∧ Checked rt e := by
+  have up := (matrix rt false bpf _).mpr rfl
+  exact ⟨expected rt bpf, (matrix ..).mpr rfl, up, checked matrix up⟩
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for c in [``access_requires_lock, ``sound, ``safe, ``bypass, ``atomicResult,
-            ``fdGuards, ``mapFd, ``references, ``missingRelease, ``interrupts, ``fdInterrupts] do
+            ``fdGuards, ``mapFd, ``references, ``missingRelease, ``interrupts, ``fdInterrupts,
+            ``checked, ``smp_invariant] do
     unless Klean.constantOk env c do throwError "AxiomGate failed on {c}"
 
 end LinuxIdr

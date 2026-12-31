@@ -21,7 +21,7 @@ C inputs include both passing and deliberately broken cases.
 | Module | ELF init and exit sections, registration and cleanup of the same device |
 | Livepatch | Matching LLVM signatures and canonical bodies, then a changed constant |
 | BPF kfunc | The release call receives the SSA result of the acquire call |
-| Cross-configuration | Lock traces, per-CPU pointer use, BPF ID removal and map FD lookup, including mismatched RT headers, IRQ flags, map operands and reversed branches |
+| Cross-configuration | Lock traces, per-CPU pointer use, BPF ID removal, iteration and map FD lookup, including mismatched RT headers, IRQ flags, map operands and reversed branches |
 
 The module fixture is an unlinked relocatable object. These tests exercise
 extraction without loading a module, applying a patch or running a BPF program.
@@ -350,7 +350,22 @@ access, unlock and return sites. The comparison requires these projections
 to match the minimal profile wherever BPF syscalls are enabled. All four
 profiles without BPF omit the file and report an empty object.
 
-With `--lean`, each extracted graph must equal one of the three
+For a fixed RT and BPF syscall setting, the comparison also requires the
+same ID evidence on UP and SMP. This includes the interrupt guards,
+atomic conflict paths and map descriptor graph with its branch directions.
+The smoke test exercises all seven functions, including the retry edges
+in the three iterators.
+
+With `--lean`, `LinuxIdr.Matrix` checks all eight combinations of the
+three flags. Every enabled row must contain the six named helpers with
+their specified lock variants and the descriptor lookup. Every disabled
+row must have empty ID evidence. This distinguishes helpers even when
+their lock graphs coincide. The `smp_invariant` theorem gives the same
+checked evidence for UP and SMP at each RT and BPF setting. The result
+concerns the projected operations below. The machine instructions can
+differ between UP and SMP.
+
+Each extracted helper graph must equal one of the three
 [checked graphs](cross_config/Idr.lean). Each `idr_remove` and
 `idr_get_next` consumes and immediately restores the lock token as a
 precondition check. Only an actual RT acquisition introduces a potential

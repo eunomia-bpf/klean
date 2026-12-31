@@ -117,7 +117,6 @@ def main():
     db = json.loads((build / verify.CONFIG["compile_commands"]).read_text())
     clang = subprocess.check_output(["clang", "--version"], text=True).splitlines()[0]
     reports = []
-    idr_reports = []
     profiles = list(verify.PROFILES)
     profiles.remove("minimal-boot")
     for profile in ["minimal-boot", *profiles]:
@@ -133,20 +132,18 @@ def main():
             # inlines scheduler internals from linux/sched.h instead.
             command = [*flags, "-DMODULE", "-c", "-o", "locks.o", str(replay.HERE / "locks.c")]
             locks = replay.extract(work, options, command)
-            reports.append(locks)
             hashes = {}
             result = verify.analyze(src, build, work, args.jobs,
                                     entries=entries, hashes=hashes)
             commands = json.loads((work / verify.CONFIG["compile_commands"]).read_text())
             graphs, fd, guards = idr.extract(work, dict(zip(sources, commands, strict=True)), options)
             conflicts = idr.atomic_conflicts(locks["preempt_rt"], graphs)
-            idr_reports.append((locks["preempt_rt"], graphs, conflicts, fd, guards))
             if profile == "minimal-boot":
                 base_graphs = graphs
                 base_options, base_hashes = options, hashes
             elif graphs and graphs != base_graphs:
                 raise ValueError(f"{profile}: ID control flow differs from minimal")
-            print(json.dumps({
+            report = {
                 "scope": "fixed-sample", "locks": locks, "sources": sources,
                 "map_fd_graph": fd, "idr_graphs": graphs,
                 "idr_guards": guards, "idr_atomic_conflicts": conflicts,
@@ -154,11 +151,16 @@ def main():
                 "build_config_sha256": baseline["config_sha256"], "clang": clang, **config,
                 "options_vs_minimal": delta(base_options, options),
                 "functions_vs_minimal": delta(base_hashes, hashes), **result,
-            }), flush=True)
-    replay.check_matrix(reports)
+            }
+            reports.append(report)
+            print(json.dumps(report), flush=True)
+    lock_reports = [r["locks"] for r in reports]
+    replay.check_matrix(lock_reports)
     if args.lean:
-        replay.prove(reports)
-        idr.prove(idr_reports)
+        replay.prove(lock_reports)
+        idr.prove(reports)
+    else:
+        idr.check_matrix(reports)
 
 
 if __name__ == "__main__":

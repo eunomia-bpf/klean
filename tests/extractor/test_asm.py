@@ -7,8 +7,10 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools"))
-import kernel_extract as K
+sys.path.insert(0, str(ROOT / "extractor" / "llvm"))
+sys.path.insert(0, str(ROOT / "solver" / "flow"))
+sys.path.insert(0, str(ROOT / "solver" / "isa"))
+import extract as K
 
 X86 = "x86_64-linux-gnu"
 ARM = "aarch64-linux-gnu"

@@ -1,0 +1,55 @@
+import Solver.Conformance
+
+/-! Standalone generic solver command (`klean-solve` / `klean solve`). -/
+namespace Solver.CLI
+
+def usage : String :=
+  String.intercalate "\n" [
+    "usage: klean-solve <flow|cache|asm|conformance> [ARGS...]",
+    "  flow [args...]         Run the generic Flow invariant solver (solver/flow/solve.py)",
+    "  cache [args...]        Run incremental cached Flow replay (solver/flow/cache.py)",
+    "  asm [args...]          Discharge inline-assembly sites via x86lean/LNSym (solver/isa/discharge.py)",
+    "  conformance [out.json] Emit verified conformance test vectors"
+  ]
+
+private def resolveRoot (cwd : System.FilePath) : IO System.FilePath := do
+  match (← IO.getEnv "KLEAN_ROOT") with
+  | some p => if p.isEmpty then return cwd else return ⟨p⟩
+  | none => return cwd
+
+private def runPython (root : System.FilePath) (script : System.FilePath)
+    (args : List String) : IO UInt32 := do
+  let full := root / script
+  let child ← IO.Process.spawn {
+    cmd := "python3"
+    args := #[toString full] ++ args.toArray
+    stdin := .inherit
+    stdout := .inherit
+    stderr := .inherit
+  }
+  child.wait
+
+def run (cwd : System.FilePath) (args : List String) : IO UInt32 := do
+  let root ← resolveRoot cwd
+  match args with
+  | [] | ["-h"] | ["--help"] | ["help"] =>
+      IO.println usage
+      return 0
+  | "flow" :: rest =>
+      runPython root ("solver" / "flow" / "solve.py") rest
+  | "cache" :: rest =>
+      runPython root ("solver" / "flow" / "cache.py") rest
+  | "asm" :: rest =>
+      runPython root ("solver" / "isa" / "discharge.py") rest
+  | "conformance" :: rest =>
+      let json := Klean.Conformance.vectorsJsonText
+      match rest with
+      | [] => IO.println json; return 0
+      | outPath :: _ => IO.FS.writeFile outPath (json ++ "\n"); return 0
+  | cmd :: _ =>
+      IO.eprintln s!"klean-solve: unknown subcommand '{cmd}'"
+      IO.eprintln usage
+      return 2
+
+end Solver.CLI
+

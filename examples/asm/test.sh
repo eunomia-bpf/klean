@@ -7,7 +7,7 @@ python3 -B - <<'PY' | lake env lean --run examples/asm/Check.lean
 import json
 import subprocess
 
-from tools.kernel_extract import asm_sites, iter_functions
+import sys; sys.path.insert(0, "extractor/llvm"); from extract import asm_sites, iter_functions
 
 source = "examples/asm/ops.c"
 for arch in ("x86_64", "aarch64"):

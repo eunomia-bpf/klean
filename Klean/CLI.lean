@@ -4,6 +4,8 @@ import Klean.Frontend.Extract
 import Klean.Frontend.Inspect
 import Klean.Conformance
 import Klean.Verify
+import Extractor.CLI
+import Solver.CLI
 
 /-!
 `klean` CLI managing in-repo `.klean/` proof bundles.
@@ -438,7 +440,7 @@ def cmdConformance (args : List String) : IO UInt32 := do
   return 0
 
 def usage : String :=
-  "usage: klean <onboard|extract|verify|lock-specs|check|evolve|repair|conformance|attack> [--bundle DIR] [--module MOD ...]"
+  "usage: klean <extract|solve|verify|onboard|lock-specs|check|evolve|repair|conformance|attack> [--bundle DIR] [--module MOD ...]"
 
 def parseArgs (args : List String) : String × Array String :=
   let rec go (as : List String) (ms : Array String) : Array String :=
@@ -456,9 +458,9 @@ def main (args : List String) : IO UInt32 := do
   match cmd with
   | "onboard" => onboard root dir mods; return 0
   | "extract" =>
-      let (ok, msg) ← cmdExtract root (args.tail)
-      IO.println msg
-      return (if ok then 0 else 1)
+      Extractor.CLI.run root (args.tail)
+  | "solve" =>
+      Solver.CLI.run root (args.tail)
   | "attack" =>
       let (ok, msg) ← cmdAttack root (args.tail)
       IO.println msg

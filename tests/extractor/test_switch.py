@@ -6,9 +6,11 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools"))
-import kernel_extract as K
-import kernel_flow
+sys.path.insert(0, str(ROOT / "extractor" / "llvm"))
+sys.path.insert(0, str(ROOT / "solver" / "flow"))
+sys.path.insert(0, str(ROOT / "solver" / "isa"))
+import extract as K
+import solve
 
 
 DISPATCH = """define i32 @dispatch(i8 %key) {
@@ -39,7 +41,7 @@ class SwitchTest(unittest.TestCase):
                          ("i8", "%key", "%other"))
         self.assertEqual(switch["cases"], [(255, "%negative"), (128, "%negative"),
                                            (0, "%zero"), (27, "%positive")])
-        self.assertEqual(kernel_flow.cfg_of_fn(fn)["edges"], [(0, 1), (0, 2), (0, 3), (0, 4)])
+        self.assertEqual(solve.cfg_of_fn(fn)["edges"], [(0, 1), (0, 2), (0, 3), (0, 4)])
 
     def test_empty_and_boolean_tables(self):
         empty = K.parse_one_insn("switch i32 %0, label %3 [ ]")

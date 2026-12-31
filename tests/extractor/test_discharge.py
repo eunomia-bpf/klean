@@ -8,9 +8,11 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools"))
-import asm_discharge as D
-import kernel_extract as K
+sys.path.insert(0, str(ROOT / "extractor" / "llvm"))
+sys.path.insert(0, str(ROOT / "solver" / "flow"))
+sys.path.insert(0, str(ROOT / "solver" / "isa"))
+import discharge as D
+import extract as K
 
 
 def extract(body, target="x86_64"):

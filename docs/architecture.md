@@ -1,3 +1,5 @@
+> See [DECISIONS.md](../DECISIONS.md) for the hard separation between `extractor/` (`klean-extract`) and `solver/` (`klean-solve`) and the prohibition on hand-written per-target models.
+
 # Architecture
 
 ## Layers

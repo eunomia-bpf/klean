@@ -11,8 +11,15 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build klean
         run: lake build
-      - name: Build CLI
-        run: lake build klean
+      - name: Enforce generic-only architecture (DECISIONS.md)
+        run: python3 scripts/check_generic_only.py
+      - name: Build extractor, solver, and umbrella CLIs
+        run: |
+          lake build klean-extract klean-solve klean
+          .lake/build/bin/klean-extract --help
+          .lake/build/bin/klean-solve --help
+          .lake/build/bin/klean extract --help
+          .lake/build/bin/klean solve --help
       - name: Axiom selftest
         run: lake build Klean.AxiomSelftest
       - name: Bundle checks
@@ -54,7 +61,9 @@ jobs:
           python3 -c 'import json; m=json.load(open(".klean/manifest.json")); assert any(d["path"]=="fn:add_u32" for d in m["deps"]); assert "add_one" in m["assumed"]'
       - name: LLVM SSA backend (extract + differential)
         run: |
-          python3 tools/kernel_extract.py --help >/dev/null
+          python3 extractor/llvm/extract.py --help >/dev/null
+          python3 solver/flow/solve.py --help >/dev/null
+          python3 usecases/linux/ci/smoke.py
           python3 tests/llvm/diff_check.py /tmp/klean-llvm-diff
           python3 tests/llvm/ub_check.py /tmp/klean-llvm-ub
           python3 tests/llvm/equiv_check.py /tmp/klean-llvm-equiv

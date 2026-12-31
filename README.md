@@ -289,7 +289,9 @@ export KLEAN_ROOT="$PWD"
 In [slots.toml](examples/flow/queue/slots.toml), `[calls.NAME]` selects a
 direct call and `[asm.KIND]` selects a classified assembly site. Each rule
 checks `requires` and `forbid_while` against the current state before applying
-`release` and then `acquire`. Unmatched sites have no resource effect.
+`release` and then `acquire`. The assembly report uses the same
+[`asm_globals` bindings](tests/extractor/preempt.toml) as the guard check.
+Unmatched sites have no resource effect.
 For example, notifying a reader before publication fails even if the slot
 is released later. Use distinct resource kinds for distinct obligations.
 A release clears every occurrence of its kind.

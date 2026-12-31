@@ -82,6 +82,23 @@ void too_late(void) { reserve_slot(); publish_slot(); __asm__ volatile ("" ::: "
     pack.write_text('[calls.absent]\nacquire = "unused"\n')
     assert verify(project, 1, report=True) == {}
 
+    # The assembly inventory and projected guards must use the same binding.
+    (project / "queue.ll").write_text('''target triple = "x86_64-linux-gnu"
+@depth = external global i32
+define void @bump() {
+  call void asm sideeffect "incl %gs:$0", "=*m,*m"(ptr elementtype(i32) @depth, ptr elementtype(i32) @depth)
+  ret void
+}
+''')
+    guards = '[asm.preemptInc]\nforbid_while = ["busy"]\n[asm.unknown]\nrequires = ["other"]\n'
+    inventory = project / ".klean/work/verify/asm.jsonl"
+    pack.write_text('[asm_globals]\ndepth = "preempt"\n' + guards)
+    assert verify(project)["bump"]["actions"][0] == [0, "ban:busy"]
+    assert json.loads(inventory.read_text())["site"]["kind"] == "preemptInc"
+    pack.write_text(guards)
+    assert verify(project, 1)["bump"]["actions"][0] == [0, "req:other"]
+    assert json.loads(inventory.read_text())["site"]["kind"] == "unknown"
+
     pack.write_text('[calls.write_slot]\nrequire = ["slot"]\n')
     verify(project, 1, error="invalid action for calls.write_slot")
     pack.unlink()

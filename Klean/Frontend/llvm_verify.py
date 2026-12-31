@@ -167,7 +167,7 @@ def main(database, targets, output, pack=None):
             if not ir.strip():
                 raise ValueError(f"empty IR for {source}")
             functions = 0
-            for fn in llvm.iter_functions(ir):
+            for fn in llvm.iter_functions(ir, asm_rules=rules):
                 functions += 1
                 try:
                     cfg, entry, post = lower(fn, rules)

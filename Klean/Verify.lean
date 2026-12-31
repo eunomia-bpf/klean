@@ -1,6 +1,7 @@
 import Lean
 import Lake.Toml.Load
 import Lake.Toml.Decode
+import Lake.Util.FilePath
 import Lean.Data.Json
 import Klean.AxiomGate
 import Klean.Frontend.Extract
@@ -111,13 +112,7 @@ def kleanRoot (root : System.FilePath) : IO System.FilePath := do
       if ← (c2 / "lakefile.toml").pathExists then return c2
       return root
 
-def modName (p : String) : String :=
-  let base := (p.splitOn "/").getLastD p
-  let stem := (base.splitOn ".").getD 0 base
-  let clean := stem.toList.map (fun c => if c.isAlphanum then c else '_')
-  match clean with
-  | [] => "M"
-  | c :: rest => String.ofList (c.toUpper :: rest)
+def modName (p : String) : String := Klean.Frontend.targetModule p
 
 /-- FNV-1a 64-bit of a file, as a decimal string (same scheme as `klean`). -/
 def fnv (path : System.FilePath) : IO String := do
@@ -172,23 +167,51 @@ def copyFile (src dst : System.FilePath) : IO Unit := do
 /-- Where `verify` puts ephemeral Lean files. -/
 def verifyWork : System.FilePath := ".klean" / "work" / "verify"
 
-def modOfTarget (t : String) : String :=
-  let base := (t.splitOn "/").getLastD t
-  let stem := (base.splitOn ".").getD 0 base
-  let clean := stem.toList.map (fun c => if c.isAlphanum then c else '_')
-  match clean with
-  | [] => "M"
-  | c :: rest => String.ofList (c.toUpper :: rest)
+def modOfTarget (t : String) : String := Klean.Frontend.targetModule t
+
+/-- Discover proof modules by their paths under the configured source root.
+Keep symlinked files under their local names, and stop directory cycles. -/
+private def proofModules (root work : System.FilePath) : IO (List Name) := do
+  let root ← IO.FS.realPath root
+  let work ← IO.FS.realPath work
+  let seen ← IO.mkRef ({} : Std.HashSet System.FilePath)
+  let paths ← root.walkDir fun dir => do
+    let real ← IO.FS.realPath dir
+    if real == work || (dir != root && [some ".lake", some ".git"].contains dir.fileName) then
+      return false
+    if (← seen.get).contains real then
+      throw (IO.userError s!"repeated proof directory {dir} resolves to {real}")
+    seen.modify (·.insert real)
+    return true
+  let mut mods := #[]
+  for path in paths do
+    if path.extension != some "lean" || (← path.isDir) then continue
+    let rel := Lake.relPathFrom root path
+    let parts := (rel.withExtension "").components
+    -- Exact Lake globs use dot-separated identifiers without escapes.
+    unless parts.all (fun part => Name.escapePart part == some part) do
+      throw (IO.userError s!"expected Lean identifiers in proof module path {rel}")
+    let name := parts.foldl Name.str .anonymous
+    if name.getRoot == `VerifyBundle || name == `MetaAudit then
+      throw (IO.userError s!"proof module {name} conflicts with generated verification modules")
+    mods := mods.push name
+  return (mods.qsort Name.quickLt).toList
+
+/-- Quote Lean imports and name literals even when a component is a keyword. -/
+private def moduleId (n : Name) : String :=
+  n.toStringWithSep "." true (fun _ => true)
 
 /-- Bind only the proof modules to their local builds. Putting the entire
 directory first on LEAN_PATH also shadows dependency submodules sharing a
 root name, such as a local Specs.lean and an imported Specs.* library. -/
-private def auditSetup (lakeDir : System.FilePath) (proofMods : List String) : IO Unit := do
+private def auditSetup (lakeDir : System.FilePath) (proofMods : List Name) : IO Unit := do
   let build := lakeDir / ".lake" / "build"
   let mut setup : ModuleSetup := { name := `MetaAudit }
-  for st in proofMods do
-    let mod ← ModuleSetup.load (build / "ir" / s!"{st}.setup.json")
-    let file := build / "lib" / "lean" / s!"{st}.olean"
+  for name in proofMods do
+    let mod ← ModuleSetup.load (modToFilePath (build / "ir") name "setup.json")
+    unless mod.name == name do
+      throw (IO.userError s!"expected proof module {name}, found {mod.name}")
+    let file := modToFilePath (build / "lib" / "lean") name "olean"
     -- A non-modular audit needs the private declarations as well.
     let arts : ImportArtifacts := if mod.isModule then
         .ofArrays #[#[file, file.addExtension "server", file.addExtension "private"],
@@ -246,6 +269,11 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
   if targets.isEmpty then
     IO.println "verify: no targets"
     return 1
+  let moduleNames ← match Klean.Frontend.targetModules targets.toArray with
+    | .ok names => pure names
+    | .error msg =>
+      IO.eprintln s!"verify: {msg}"
+      return 1
   -- 2. ephemeral work dir (gitignored), fresh AST extraction on every run
   let work := root / verifyWork
   let astDir := work / "ast"
@@ -268,11 +296,9 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
   let mut failed := false
   for input in inputs do
     let t := input.target
-    let m := modName t
-    if mods.contains m then
-      IO.println s!"verify: duplicate target module VerifyBundle.{m} for {t}"
-      return 1
+    let m := moduleNames[t]!
     let ns := s!"VerifyBundle.{m}"
+    if m != modName t then IO.println s!"verify: {t} → import {ns}.{m}Prog"
     let (ok, out) ← Klean.Frontend.extractUnit pc root input ns m astDir
     if !ok then
       IO.println s!"extract failed for {t}: {out}"
@@ -286,16 +312,15 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
   if !(← proot.pathExists) then
     IO.println s!"verify: missing proofs dir {proot}"
     return 1
-  let mut proofFiles : Array (System.FilePath × String) := #[]
-  for f in (← proot.readDir) do
-    let nm := (f.fileName : String)
-    if nm.endsWith ".lean" then
-      let stemm := nm.dropEnd 5 |>.toString
-      proofFiles := proofFiles.push (f.path, stemm)
-  if proofFiles.isEmpty then
+  let proofNames ← try
+      proofModules proot work
+    catch e =>
+      IO.eprintln s!"verify: {e}"
+      return 1
+  if proofNames.isEmpty then
     IO.println s!"verify: no proof modules in {proot}"
     return 1
-  let proofMods := proofFiles.toList.map Prod.snd
+  let proofMods := proofNames.map moduleId
   -- Reuse the pinned dependency checkouts when running from a built package.
   let packages := kroot / ".lake" / "packages"
   let packagesDir := if ← packages.pathExists then s!"packagesDir = {repr (toString packages)}\n" else ""
@@ -303,8 +328,8 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
     packagesDir ++
     s!"[[require]]\nname = \"klean\"\npath = {repr (toString kroot)}\n\n" ++
     "[[lean_lib]]\nname = \"VerifyBundle\"\nglobs = [\"VerifyBundle\", \"VerifyBundle.+\"]\n\n" ++
-    "[[lean_lib]]\nname = \"VerifyProofs\"\nglobs = [" ++
-    String.intercalate ", " (proofMods.map (fun st => s!"\"{st}\"")) ++ "]\n"
+    "[[lean_lib]]\nname = \"VerifyProofs\"\nsrcDir = \"proofs\"\nglobs = [" ++
+    String.intercalate ", " (proofNames.map (fun n => s!"\"{n}\"")) ++ "]\n"
   IO.FS.writeFile (lakeDir / "lakefile.toml") lf
   if ← (kroot / "lean-toolchain").pathExists then
     copyFile (kroot / "lean-toolchain") (lakeDir / "lean-toolchain")
@@ -317,9 +342,12 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
     for suff in ["Src", "Prog", "Names"] do
       let src := astDir / s!"{m}{suff}.lean"
       if ← src.pathExists then copyFile src (sub / s!"{m}{suff}.lean")
-  -- proofs into the ephemeral workspace
-  for (src, st) in proofFiles do
-    copyFile src (lakeDir / s!"{st}.lean")
+  -- Keep proof sources separate from the generated inspection and audit files.
+  let proofDir := lakeDir / "proofs"
+  for name in proofNames do
+    let dst := modToFilePath proofDir name "lean"
+    if let some parent := dst.parent then IO.FS.createDirAll parent
+    copyFile (modToFilePath proot name "lean") dst
   -- 5. Inspect typed functions and their translation unit contexts
   let mut ilst : List String := ["import Klean.Frontend.Context"]
   for m in mods do
@@ -397,7 +425,7 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
       IO.println "FAIL: extra or duplicate translation unit hashes"
       return 1
   let fnNames := fnHashes.toList.map fun f =>
-    let m := modName f.target
+    let m := moduleNames[f.target]!
     s!"``VerifyBundle.{m}.{m}Src.fn_{f.name}"
   -- Build proofs + meta-audit (AxiomGate + coverage + forbid list)
   let mut ax : List String := ["import Lean", "import Klean.AxiomGate", "import EnvSpec.LinuxKernel", "import EnvSpec.Posix"]
@@ -428,8 +456,8 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
     "    IO.FS.writeFile \"audit.md\" audit.summary"]
   -- Scan the same source files that Lake builds.
   let mut badText : List String := []
-  for st in proofMods do
-    let txt ← IO.FS.readFile (lakeDir / s!"{st}.lean")
+  for st in proofNames do
+    let txt ← IO.FS.readFile (modToFilePath proofDir st "lean")
     for tok in Klean.scanForbidden txt do
       badText := s!"{st}: {tok}" :: badText
   if !badText.isEmpty then
@@ -440,7 +468,7 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
   if pbc != 0 then
     IO.println s!"proof build failed:\n{pbo}"
     return 1
-  auditSetup lakeDir proofMods
+  auditSetup lakeDir proofNames
   let (pc, po) ← sh lakeDir "lake env lean --setup=MetaAudit.setup.json MetaAudit.lean"
   for ln in po.splitOn "\n" do
     if ln.startsWith "envspec:" then IO.println ln

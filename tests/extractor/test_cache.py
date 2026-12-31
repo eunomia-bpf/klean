@@ -315,9 +315,43 @@ join:
             run("", 2, 3, 0)
             self.assertEqual(self.run_cache()["inactive"], 3)
 
+    def test_asm_global_bindings_and_effective_actions(self):
+        pack = self.work / "pack.toml"
+        for name in ("alpha", "beta"):
+            (self.work / f"{name}.ll").write_text(f'''target triple = "x86_64-linux-gnu"
+@{name} = external global i32
+define void @{name}_inc() {{
+  call void asm sideeffect "incl %gs:$0", "=*m,*m"(ptr elementtype(i32) @{name}, ptr elementtype(i32) @{name})
+  ret void
+}}
+''')
+
+        def replay(symbol, expected, resource="pinned"):
+            binding = f'[asm_globals]\n{symbol} = "preempt"\n' if symbol else ""
+            pack.write_text(binding + f'''[asm.preemptInc]
+forbid_while = ["{resource}"]
+[asm.unknown]
+forbid_while = ["other"]
+''')
+            stats = self.run_cache("--pack", pack)
+            self.assertEqual((stats["unit_hits"], stats["hits"], stats["checked"]), expected)
+            for name in ("alpha", "beta"):
+                row = self.rows[f"{name}.ll", f"{name}_inc"]
+                kind = resource if name == symbol else "other"
+                self.assertEqual(row["flow_actions"], [[0, "ban:" + kind]])
+
+        replay(None, (0, 0, 2))
+        replay("alpha", (1, 1, 1))
+        replay("alpha", (2, 2, 0))
+        replay("alpha", (1, 1, 1), "busy")
+        replay("beta", (1, 1, 1))
+        replay("unused", (2, 2, 0))
+        replay(None, (2, 2, 0))
+
     def test_invalid_pack(self):
         pack = self.work / "rules.toml"
-        for text in ("", "[unknown]", "[calls.foo]", "[calls.foo]\nrequire = ['x']",
+        for text in ("", '[asm_globals]\ndepth = "preempt"', "[unknown]",
+                     "[calls.foo]", "[calls.foo]\nrequire = ['x']",
                      "[functions.f]\nentry = 'lock'", "[calls.foo]\nrequires = [1]",
                      "[asm.x86Cli]\nacquire = ''", "[calls.f]\nrelease = ['x']"):
             with self.subTest(text=text), self.assertRaises(ValueError):

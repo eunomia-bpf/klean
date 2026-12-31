@@ -134,7 +134,16 @@ and `proofs/ast-hashes.json` in version control. Generated modules stay under
 of declared theorems and the axioms used across the proof bundle. AxiomGate
 checks every declaration in the proof modules, including unused helpers.
 Only references in source theorem statements count toward function coverage.
-The [multi-file example](examples/multi) demonstrates interface checks.
+
+The `proofs` directory is a Lean source root. In the
+[multi-file example](examples/multi/proofs), `Specs.lean` imports
+`Contracts.Add.Specs` and `Contracts.Hex.Specs` from separate subdirectories.
+Each directory and file stem forms one Lean identifier. You can omit the
+top-level module. Verification builds and audits every `.lean` file in the
+tree, even if no other proof imports it. Keep drafts outside this directory.
+Discovery skips `.git`, `.lake` and the generated verification workspace.
+It rejects repeated directories, including symlink cycles. The verifier
+reserves `VerifyBundle` for extracted modules and `MetaAudit` for the audit.
 
 For Csyntax, `verify` and `onboard` read both `arguments` arrays and quoted
 `command` strings in [compile_commands.json](examples/multi/compile_commands.json).
@@ -145,10 +154,42 @@ skips object and dependency outputs. It uses ProofCert's preprocessor.
 Use explicit flags instead of shell expansions, response files or `-Wp,`.
 
 With a database, each configured target must match an unambiguous entry.
+Use a direct compiler invocation with one source operand per entry. Both
+`verify` and `onboard` check that operand against `file` before extraction.
+For example, `cc -include config.c -c main.c` can describe `main.c` only.
+Absolute and relative paths can agree, but a source symlink keeps its own
+name and directory because they can affect quoted includes.
+
 Omit `targets` to discover all C files. For standalone C files, list the targets
 and omit `compile_commands` when no default database exists. Run
 `lake env python3 examples/multi/test/commands.py` to exercise quoted paths,
 macro-only changes and invalid database entries.
+
+### C files with the same name
+
+For a unique file like `src/add.c`, import `VerifyBundle.Add.AddProg` as
+before. When two targets would produce the same module, `verify` prints
+their imports before extraction. For example, `left/common.c` and
+`right/common.c` use these imports.
+
+```lean
+import VerifyBundle.Left_common.Left_commonProg
+import VerifyBundle.Right_common.Right_commonProg
+```
+
+A theorem mentioning only `Left_commonSrc.fn_scale` covers only the left
+file, even if both files define identical static helpers. The proof store
+keys each function by source path and C name. With the same set of paths,
+`onboard` uses the same module names under `KleanBundle` and qualifies
+repeated function names in its manifest.
+
+Unique short names take priority. If `left_common.c` is also present, it
+keeps `Left_common` and `left/common.c` gets `Left_common__2`. Ties are
+resolved in path order. Adding or removing a conflicting path can change
+proof imports. Reordering the compilation database leaves them unchanged.
+Run `lake env python3 examples/multi/test/modules.py` to exercise these cases.
+
+### Updating the proof store
 
 For an intentional C change or migration from the old arity-only hashes,
 run `klean verify --config .klean.toml --update-store` locally and review the

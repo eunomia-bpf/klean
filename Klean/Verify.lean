@@ -26,11 +26,11 @@ open Lean
 structure Config where
   compileCommands : String := "compile_commands.json"
   targets : List String := []
+  requireCommands : Bool := false
   envPacks : List String := []
   specs : String := ""
   proofs : String := ""
   proofStore : String := "proofs"
-  /-- `true` when and only when every key was understood. -/
   errors : List String := []
   deriving Repr
 
@@ -65,7 +65,7 @@ def parseConfig (txt : String) : Config := Id.run do
         let key := stripSpace k
         let val := stripSpace v
         match key with
-        | "compile_commands" => c := { c with compileCommands := unquote val }
+        | "compile_commands" => c := { c with compileCommands := unquote val, requireCommands := true }
         | "targets" => c := { c with targets := splitList val }
         | "env_packs" => c := { c with envPacks := splitList val }
         | "specs" => c := { c with specs := unquote val }
@@ -92,26 +92,6 @@ def kleanRoot (root : System.FilePath) : IO System.FilePath := do
       let c2 := root / ".lake" / "packages" / "klean" / ".lake" / "packages" / "klean"
       if ← (c2 / "lakefile.toml").pathExists then return c2
       return root
-
-/-- Flags for one target from `compile_commands.json` (relative to `root`). -/
-def flagsFor (root : System.FilePath) (ccRel rel : String) : IO (Array String) := do
-  let p := if ccRel.startsWith "/" then (ccRel : System.FilePath) else root / ccRel
-  if !(← p.pathExists) then return #[]
-  let j ← IO.ofExcept (Json.parse (← IO.FS.readFile p))
-  let arr := match j with | .arr a => a | _ => #[]
-  for e in arr do
-    let some f := (e.getObjValAs? String "file").toOption | continue
-    let some d := (e.getObjValAs? String "directory").toOption | continue
-    let joined := if f.startsWith "/" then f else s!"{d}/{f}"
-    let norm := (joined.splitOn (toString root ++ "/")).getLastD joined
-    let norm := if norm.startsWith "./" then (norm.drop 2).toString else norm
-    if norm == rel || f == rel || joined.endsWith ("/" ++ rel) then
-      match e.getObjValAs? String "command" with
-      | .ok cmd =>
-          let toks := (cmd.splitOn " ").filter (fun t => t.startsWith "-" && t.length > 2)
-          return toks.toArray
-      | _ => return #[]
-  return #[]
 
 def modName (p : String) : String :=
   let base := (p.splitOn "/").getLastD p
@@ -154,9 +134,6 @@ def sh (root : System.FilePath) (cmd : String) : IO (UInt32 × String) := do
     { cmd := "bash", args := #["-c", cmd], cwd := some root }
   return (out.exitCode, out.stdout ++ out.stderr)
 
-/-- Quote for shell. -/
-def shq (s : String) : String := "'" ++ s.replace "'" "'\\''" ++ "'"
-
 /-- Copy a file by reading its bytes (IO.FS has no copyFile in this core). -/
 def copyFile (src dst : System.FilePath) : IO Unit := do
   IO.FS.writeBinFile dst (← IO.FS.readBinFile src)
@@ -184,23 +161,12 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
   -- 1. compile_commands: targets list; if omitted, all translated C files
   let ccPath := if cfg.compileCommands.startsWith "/" then cfg.compileCommands
                 else toString (root / cfg.compileCommands)
-  let mut ccRecords : Array Json := #[]
-  if ← (ccPath : System.FilePath).pathExists then
-    match Json.parse (← IO.FS.readFile ccPath) with
-    | .ok (.arr a) => ccRecords := a
-    | _ => pure ()
-  let mut targets : List String := cfg.targets
-  if targets.isEmpty then
-    for e in ccRecords do
-      if let .ok f := e.getObjValAs? String "file" then
-        if f.endsWith ".c" then
-          let rel :=
-            match e.getObjValAs? String "directory" with
-            | .ok d =>
-                let j := if f.startsWith "/" then f else s!"{d}/{f}"
-                (j.splitOn (toString root ++ "/")).getLastD j
-            | _ => f
-          targets := targets ++ [rel]
+  let inputs ← try
+      Klean.Frontend.CompileUnit.read root ccPath cfg.targets cfg.requireCommands
+    catch e =>
+      IO.eprintln s!"verify: {e}"
+      return 1
+  let targets := inputs.toList.map (·.target)
   if targets.isEmpty then
     IO.println "verify: no targets"
     return 1
@@ -218,30 +184,21 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool) : 
     | none => match (← Klean.Frontend.proofcertDir root) with
       | some d => pure d
       | none => throw (IO.userError "proofcert checkout not found")
-  -- 3. extract each target with its compile_commands flags (absolute -I)
+  let pc ← IO.FS.realPath pc
+  -- 3. extract each target in its compilation directory
   let mut mods : List String := []
   let mut fnHashes : Array FunctionHash := #[]
   let mut externals : Array String := #[]
   let mut failed := false
-  for t in targets do
+  for input in inputs do
+    let t := input.target
     let m := modName t
     if mods.contains m then
       IO.println s!"verify: duplicate target module VerifyBundle.{m} for {t}"
       return 1
     let ns := s!"VerifyBundle.{m}"
-    let flags0 ← flagsFor root cfg.compileCommands t
-    let abs := flags0.map fun fl =>
-      if fl.startsWith "-I" && fl.length > 2 && !(fl.drop 2 |>.toString |>.startsWith "/") then
-        s!"-I{root}/{fl.drop 2}"
-      else fl
-    let script := pc / "verifier" / "tools" / "csem-extract.sh"
-    let mut aargs : List String := ["--ns", ns, "--name-ids", "--first-unused", "100000",
-      "--prog-module", "--out-dir", toString astDir]
-    for f in abs do
-      aargs := aargs ++ ["--cflags", f]
-    aargs := aargs ++ [toString (root / t), m]
-    let (code, out) ← sh root (shq (toString script) ++ " " ++ String.intercalate " " (aargs.map shq))
-    if code != 0 then
+    let (ok, out) ← Klean.Frontend.extractUnit pc root input ns m astDir
+    if !ok then
       IO.println s!"extract failed for {t}: {out}"
       failed := true
     else

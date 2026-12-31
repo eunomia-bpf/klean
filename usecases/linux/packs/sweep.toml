@@ -1,0 +1,21 @@
+# Scopes partition the compiled C units; absent scopes are reported as zero.
+rules = "resources.toml"
+
+[scopes.mm]
+prefix = "mm"
+[scopes.fs]
+prefix = "fs"
+[scopes.ipc]
+prefix = "ipc"
+[scopes.locking]
+prefix = "kernel/locking"
+[scopes.sched]
+prefix = "kernel/sched"
+[scopes.drivers]
+prefix = "drivers"
+[scopes.net]
+prefix = "net"
+[scopes.crypto]
+prefix = "crypto"
+[scopes.bpf]
+prefix = "kernel/bpf"

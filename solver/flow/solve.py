@@ -206,7 +206,7 @@ def main():
                     k = a[4:]
                     if k not in h:
                         return None, ret
-                    h = [x for x in h if x != k]
+                    h.remove(k)
                 elif a == "sleep":
                     if "spinlock" in h or "rcu" in h:
                         return None, ret
@@ -297,7 +297,7 @@ def main():
                         elif a.startswith("rel:"):
                             k = a[4:]
                             if k in h1:
-                                h1 = [x for x in h1 if x != k]
+                                h1.remove(k)
                     exits.add(tuple(h1))
             he = list(next(iter(exits))) if len(exits) == 1 else None
             return "ok", (cert, he)

@@ -95,3 +95,23 @@ theorem ok_sound :
     (WalkFrom.here 1)) (by decide) (by decide)).1
 
 end Klean.FlowCheck
+
+namespace Klean.FlowCheck
+open Klean.Flow
+
+/-- A balanced inner pair preserves the outer acquisition of the same kind. -/
+theorem nested_release_preserves_outer :
+    balanceListK [] ["acq:resource", "acq:resource", "rel:resource"] =
+      some ["resource"] := by decide
+
+/-- Two releases consume two acquisitions of the same kind. -/
+theorem nested_release_balanced :
+    balanceListK [] ["acq:resource", "acq:resource", "rel:resource", "rel:resource"] =
+      some [] := by decide
+
+/-- A third release remains invalid after the nested pair. -/
+theorem nested_overrelease_rejected :
+    balanceListK [] ["acq:resource", "acq:resource", "rel:resource", "rel:resource",
+      "rel:resource"] = none := by decide
+
+end Klean.FlowCheck

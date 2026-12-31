@@ -247,6 +247,28 @@ entry = ["buffer"]
         self.assertEqual(self.rows["a.ll", "untouched"]["status"], "inactive")
         self.assertEqual(self.run_cache("--pack", pack)["hits"], 3)
 
+    def test_nested_resources(self):
+        pack = self.work / "rules.toml"
+        pack.write_text("""[calls.take]
+acquire = "resource"
+[calls.drop]
+release = "resource"
+[calls.pause]
+forbid_while = ["resource"]
+""")
+        self.a.write_text(
+            function("balanced", "take", "take", "drop", "drop") +
+            function("outer_leak", "take", "take", "drop") +
+            function("outer_guard", "take", "take", "drop", "pause", "drop"))
+        stats = self.run_cache("--pack", pack)
+        self.assertEqual(stats["checked"], 1)
+        self.assertEqual(self.rows["a.ll", "balanced"]["status"], "candidate")
+        self.assertEqual(self.rows["a.ll", "outer_leak"]["status"], "exit-conflict")
+        self.assertEqual(self.rows["a.ll", "outer_guard"]["status"], "forbidden-held")
+        warm = self.run_cache("--pack", pack)
+        self.assertEqual(warm["hits"], 1)
+        self.assertEqual(warm["checked"], 0)
+
     def test_pack_assembly_and_callbr(self):
         pack = self.work / "rules.toml"
         pack.write_text("""

@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tomllib
 
-from . import percpu, trylock
+from . import percpu, profiles, trylock
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
@@ -193,7 +193,8 @@ def check_matrix(reports):
 def prove(reports):
     source = (HERE / "Invariance.lean").read_text() + "\nopen LinuxLocks\n"
     names = PACK["probes"].keys()
-    for i, report in enumerate(reports):
+    for i, sample in enumerate(reports):
+        report = sample["locks"]
         t = report["traces"]
         conflicts = report["sleep_in_atomic"]
         missing = report["missing_required"]
@@ -250,5 +251,6 @@ open Lean in
   for c in [``extracted_matrix, ``extracted_bpf] do
     unless Klean.constantOk (← getEnv) c do throwError "AxiomGate failed on {{c}}"
 """
+    source += profiles.theorem(reports, "fun rt smp _ => expected rt smp")
     subprocess.run(["lake", "env", "lean", "--stdin"], input=source, text=True,
                    stdout=sys.stderr, cwd=ROOT, check=True)

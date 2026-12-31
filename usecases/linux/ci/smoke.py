@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "scripts"))
 import compare
 import verify
-from cross_config import idr, percpu, replay, trylock
+from cross_config import idr, percpu, profiles, replay, trylock
 import kernel_extract
 
 
@@ -53,12 +53,14 @@ def check_profiles(directory, lean):
     header.parent.mkdir(parents=True)
     config = directory / ".config"
     checks = unittest.TestCase()
-    for profile in verify.PROFILES:
+    for profile in compare.ORDER:
         options = {}
         for path in verify.profile_fragments(profile):
             options.update(verify.settings(path))
         if profile != "bpf-seccomp-net":
             del options["CONFIG_SECCOMP_FILTER"]
+        options.setdefault("CONFIG_BPF", "y")
+        options.setdefault("CONFIG_NR_CPUS", "1" if options["CONFIG_SMP"] == "n" else "2")
         options = {k: v for k, v in options.items() if v != "n"}
         config.write_text("".join(f"{k}={v}\n" for k, v in options.items())
                           + 'CONFIG_TEST=m\nCONFIG_LABEL="test build"\nCONFIG_SIZE=10\n')
@@ -67,7 +69,9 @@ def check_profiles(directory, lean):
                           + '#define CONFIG_TEST_MODULE 1\n#define CONFIG_LABEL "test build"\n'
                           + '#define CONFIG_SIZE 10\n')
         assert verify.check_config(directory, profile)["profile"] == profile
-        command = ["clang", "-O2", "-include", str(header), "-c", "-o", "locks.o",
+        selected = profiles.selectors(options)
+        command = ["clang", "-O2", "-include", str(header),
+                   "-include", str(profiles.header(directory, selected)), "-c", "-o", "locks.o",
                    str(replay.HERE / "locks.c")]
         report = replay.extract(directory, options, command)
         functions = {fn["name"]: fn for fn in
@@ -76,7 +80,7 @@ def check_profiles(directory, lean):
         overlays = verify.PIN["combinations"].get(profile, [profile])
         check_percpu(functions, report, "up" not in overlays)
         assert report["bpf_syscall"] == ("no-bpf" not in overlays)
-        reports.append(report)
+        reports.append(dict(profile=profile, selectors=selected, locks=report))
         expected = {"raw_sleep": ["raw"]}
         missing = {}
         rt = "preempt-rt" in overlays
@@ -104,15 +108,30 @@ def check_profiles(directory, lean):
                 verify.check_config(directory, "no-bpf")
             with checks.assertRaisesRegex(ValueError, "CONFIG_NET"):
                 verify.check_config(directory, "bpf-seccomp-net")
-    replay.check_matrix(reports)
+    compare.check_profiles(reports)
+    locks = [r["locks"] for r in reports]
+    # The mode matrix alone accepts a repeated baseline in place of each
+    # of these distinct configurations, even if all findings match.
+    for name in ("bpf-seccomp-net", "fs-mm-debug", "smp"):
+        index = compare.ORDER.index(name)
+        changed = reports.copy()
+        changed[index] = reports[0]
+        replay.check_matrix([r["locks"] for r in changed])
+        with checks.assertRaisesRegex(ValueError, "each pinned profile"):
+            compare.check_profiles(changed)
+        changed[index] = dict(reports[0], profile=name)
+        with checks.assertRaisesRegex(ValueError, "resolved selectors"):
+            compare.check_profiles(changed)
+    with checks.assertRaisesRegex(ValueError, "lock mode"):
+        compare.check_profiles([dict(reports[0], locks=locks[-1]), *reports[1:]])
     # A duplicate can preserve the report count and both values of every
     # flag while omitting an entire combination.
-    for i, profile in enumerate(verify.PROFILES):
+    for i, profile in enumerate(compare.ORDER):
         if profile in verify.PIN["combinations"]:
             with checks.assertRaisesRegex(ValueError, "missing .* combinations"):
-                replay.check_matrix(reports[:i] + reports[i + 1:] + [reports[0]])
-    changed = deepcopy(reports)
-    up_rt = changed[verify.PROFILES.index("up-preempt-rt-no-bpf")]
+                replay.check_matrix(locks[:i] + locks[i + 1:] + [locks[0]])
+    changed = deepcopy(locks)
+    up_rt = changed[compare.ORDER.index("up-preempt-rt-no-bpf")]
     up_rt["percpu"]["raw_to_spin_overlap"]["sleep_in_atomic"] = []
     with checks.assertRaisesRegex(ValueError, "lock evidence differs"):
         replay.check_matrix(changed)
@@ -517,10 +536,11 @@ exit:
             idr.extract(directory, commands, options)
     assert projections[False][0] == projections[True][0]
     reports = []
-    for locks in lock_reports:
+    for sample in lock_reports:
+        locks = sample["locks"]
         rt = locks["preempt_rt"]
         graphs, fd, guards = projections[rt] if locks["bpf_syscall"] else ({}, None, {})
-        reports.append(dict(locks=locks, idr_graphs=graphs, map_fd_graph=fd, idr_guards=guards,
+        reports.append(dict(sample, idr_graphs=graphs, map_fd_graph=fd, idr_guards=guards,
                             idr_atomic_conflicts=idr.atomic_conflicts(rt, graphs)))
     idr.check_matrix(reports)
     enabled = next(r for r in reports if r["locks"]["bpf_syscall"])
@@ -536,7 +556,7 @@ exit:
             idr.check_matrix([*reports, changed])
     # Keep the graph count and both locking modes, but change just one UP retry.
     changed = list(reports)
-    index = verify.PROFILES.index("up")
+    index = compare.ORDER.index("up")
     up = changed[index] = deepcopy(reports[index])
     up["idr_graphs"]["bpf_link_get_curr_or_next"]["edges"].remove((6, 1))
     with checks.assertRaisesRegex(ValueError, "ID evidence differs"):
@@ -598,23 +618,36 @@ def check_sample(directory):
            "-c", "-o", "fixture.o", str(fixture)]
     entry = dict(directory=str(directory), file=str(fixture), command=shlex.join(cmd))
     checks = unittest.TestCase()
+    with checks.assertRaisesRegex(ValueError, "CONFIG_NR_CPUS"):
+        profiles.selectors({})
+    with checks.assertRaisesRegex(ValueError, "CONFIG_NET"):
+        profiles.selectors({"CONFIG_NET": "m", "CONFIG_NR_CPUS": "1"})
+    selectors = profiles.selectors({"CONFIG_NR_CPUS": "1"})
     with patch.object(compare, "SOURCES", (fixture.name,)):
         with checks.assertRaisesRegex(ValueError, "missing compilation"):
-            compare.sample([], HERE, directory, directory)
+            compare.sample([], HERE, directory, directory, selectors)
         with checks.assertRaisesRegex(ValueError, "expected one"):
-            compare.sample([entry, entry], HERE, directory, directory)
+            compare.sample([entry, entry], HERE, directory, directory, selectors)
         versions = []
         for index, header in enumerate(("", "#define CONFIG_LOCK_TESTS 1\n")):
             work = directory / f"sample-{index}"
             generated = work / "include/generated"
             generated.mkdir(parents=True)
-            (generated / "autoconf.h").write_text(header)
-            entries = compare.sample([entry], HERE, directory, work)
+            autoconf = generated / "autoconf.h"
+            autoconf.write_text("#define CONFIG_NR_CPUS 1\n" + header)
+            entries = compare.sample([entry], HERE, directory, work, selectors)
             hashes = {}
             result = verify.analyze(HERE, directory, work, 1, entries=entries, hashes=hashes)
             assert result["flow"]["suspects"] == 2 * index
             assert result["jobs"] == 1 and set(result["seconds"]) == {"extract", "flow"}
             versions.append(hashes)
+            # A stale forced include must fail even for an otherwise identical TU.
+            flags = compare.probe_flags(entries[0], directory)
+            for macro in ("CONFIG_NR_CPUS 8", "CONFIG_NET 1", "CONFIG_EXT4_FS_MODULE 1"):
+                autoconf.write_text(f"#define CONFIG_NR_CPUS 1\n#define {macro}\n")
+                result = subprocess.run([*flags, "-fsyntax-only", fixture],
+                                        capture_output=True, text=True)
+                assert result.returncode and "in sampled configuration" in result.stderr
         assert compare.delta(*versions) == dict(added=2, removed=0, changed=0)
         assert compare.delta({"x": 0, "y": 1}, {"x": 2}) == dict(added=0, removed=1, changed=1)
 

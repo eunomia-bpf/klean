@@ -5,7 +5,7 @@ import subprocess
 import sys
 import tomllib
 
-from . import replay
+from . import profiles, replay
 import kernel_extract
 import kernel_flow
 
@@ -295,5 +295,6 @@ open Lean in
   for c in [``extracted_matrix, ``extracted_checked, ``extracted_smp] do
     unless Klean.constantOk (← getEnv) c do throwError "AxiomGate failed on {{c}}"
 """)
+    source.append(profiles.theorem(reports, "fun rt _ bpf => expected rt bpf"))
     subprocess.run(["lake", "env", "lean", "--stdin"], input="\n".join(source),
                    text=True, stdout=sys.stderr, cwd=replay.ROOT, check=True)

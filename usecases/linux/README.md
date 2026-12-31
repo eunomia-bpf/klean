@@ -152,13 +152,32 @@ about behavioral equivalence.
 
 ### Matrix coverage and BPF invariance
 
+Each report records ten resolved Kconfig values in `selectors`. A temporary
+header checks those macros after Kbuild's forced includes for every sampled
+C file, the bounds calculation and the lock probes. This catches a stale
+include path even when two profiles produce identical lock traces.
+
+The [profile list](cross_config/Profiles.lean) distinguishes all eleven
+samples. In addition to the three mode flags, it checks BPF support,
+networking, seccomp filters, ext4, VM debugging, debug spinlocks and the CPU
+limit. In particular, the minimal profile has two CPUs and no seccomp
+filters. The network profile enables the filters, the filesystem profile
+enables ext4 and VM debugging, and the `smp` profile has eight CPUs.
+
 The comparison reads `locks.preempt_rt`, `locks.smp` and
 `locks.bpf_syscall` from resolved settings. After processing all profiles,
 it rejects missing combinations and differences in lock traces or findings
 at fixed RT and SMP settings. Repeating a profile cannot fill a missing
 combination. Check the exit status even if every JSON line is present.
 
-With `--lean`, `extracted_matrix` proves that a row occurs in the extracted
+With `--lean`, both the lock and BPF ID replays prove `extracted_profiles`.
+This equates the ordered list of names, selectors and observations to the
+expected list, including the baseline used for deltas. Replacing the network
+sample with a second minimal sample fails even if the name is changed.
+The proof covers the selected settings and assumes the Kconfig and LLVM
+extraction. It does not compare every macro or prove header provenance.
+
+For locks, `extracted_matrix` proves that a row occurs in the extracted
 list exactly when its evidence equals the expected Flow results for its RT
 and SMP settings. This checks every row, including repeated settings.
 `bpf_invariant` then gives a common set of lock observations with BPF

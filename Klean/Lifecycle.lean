@@ -51,6 +51,21 @@ def setSlot (s : State N) (i : Fin N) (v : Slot) : State N :=
 def setReaders (s : State N) (i : Fin N) (r : Nat) : State N :=
   ⟨s.slot, fun j => if j = i then r else s.readers j⟩
 
+theorem setReaders_commute {N : Nat} (s : State N) {i j : Fin N} (r₁ r₂ : Nat) (hij : i ≠ j) :
+    setReaders (setReaders s i r₁) j r₂ = setReaders (setReaders s j r₂) i r₁ := by
+  cases s with
+  | mk slot readers =>
+    simp only [setReaders]
+    congr 1
+    funext k
+    by_cases hki : k = i
+    · subst hki
+      rw [if_pos rfl, if_neg hij, if_pos rfl]
+    · by_cases hkj : k = j
+      · subst hkj
+        simp only [if_pos rfl, hki, if_false]
+      · rw [if_neg hkj, if_neg hki, if_neg hki, if_neg hkj]
+
 /-- A single transition on one entry. -/
 inductive Step {N : Nat} : State N → Op N → State N → Prop where
   | alloc (i : Fin N) (h : s.slot i = .unused) :
@@ -332,6 +347,63 @@ theorem full_lifecycle {N : Nat} {s0 : State N} {i : Fin N}
   · exact Step.release i (by rw [hs3r]; omega)
   · exact Step.detach i (by rw [hs4sl])
   · exact Step.rcuFree i (by rw [hs5]) hs5r
+
+/-- Two lookups on distinct attached entries commute: either order yields the
+same state, so the execution order of independent entries is immaterial. -/
+theorem lookup_commute {N : Nat} (s : State N) {i j : Fin N} (hij : i ≠ j)
+    (hi : s.slot i = .attached) (hj : s.slot j = .attached) :
+    ∃ t, Step s (.lookup i) (setReaders s i (s.readers i + 1)) ∧
+      Step (setReaders s i (s.readers i + 1)) (.lookup j) t ∧
+      Step s (.lookup j) (setReaders s j (s.readers j + 1)) ∧
+      Step (setReaders s j (s.readers j + 1)) (.lookup i) t ∧
+      t = setReaders (setReaders s i (s.readers i + 1)) j (s.readers j + 1) := by
+  have hji : j ≠ i := fun h => hij h.symm
+  let t := setReaders (setReaders s j (s.readers j + 1)) i (s.readers i + 1)
+  have ht : t = setReaders (setReaders s i (s.readers i + 1)) j (s.readers j + 1) :=
+    (setReaders_commute s (s.readers i + 1) (s.readers j + 1) hij).symm
+  have hstep_i : Step s (.lookup i) (setReaders s i (s.readers i + 1)) := Step.lookup i hi
+  have hstep_j0 : Step s (.lookup j) (setReaders s j (s.readers j + 1)) := Step.lookup j hj
+  have hri_j : (setReaders s i (s.readers i + 1)).readers j = s.readers j :=
+    readers_setReaders_ne s (i := i) (r := s.readers i + 1) hji
+  have hri_i : (setReaders s j (s.readers j + 1)).readers i = s.readers i :=
+    readers_setReaders_ne s (i := j) (r := s.readers j + 1) hij
+  have hstep_i2 : Step (setReaders s j (s.readers j + 1)) (.lookup i) t := by
+    have h := Step.lookup i (s := setReaders s j (s.readers j + 1))
+      (by rw [slot_setReaders]; exact hi)
+    rw [hri_i] at h
+    exact h
+  have hstep_j : Step (setReaders s i (s.readers i + 1)) (.lookup j) t := by
+    have h := Step.lookup j (s := setReaders s i (s.readers i + 1))
+      (by simp only [slot_setReaders, hj])
+    rw [hri_j] at h
+    rw [← ht] at h
+    exact h
+  exact ⟨t, hstep_i, hstep_j, hstep_j0, hstep_i2, ht⟩
+
+/-- An attach and a lookup on distinct entries commute. -/
+theorem attach_lookup_commute {N : Nat} (s : State N) {i j : Fin N} (hij : i ≠ j)
+    (hi : s.slot i = .allocated) (hj : s.slot j = .attached) :
+    ∃ t, Step s (.attach i) (setSlot s i .attached) ∧
+      Step (setSlot s i .attached) (.lookup j) t ∧
+      Step s (.lookup j) (setReaders s j (s.readers j + 1)) ∧
+      Step (setReaders s j (s.readers j + 1)) (.attach i) t := by
+  have hstep_att : Step s (.attach i) (setSlot s i .attached) := Step.attach i hi
+  have hstep_lk0 : Step s (.lookup j) (setReaders s j (s.readers j + 1)) := Step.lookup j hj
+  have hstep_lk : Step (setSlot s i .attached) (.lookup j)
+      (setReaders (setSlot s i .attached) j ((setSlot s i .attached).readers j + 1)) :=
+    Step.lookup j (by rw [slot_setSlot_ne s .attached (fun h => hij h.symm)]; exact hj)
+  have hstep_att2 : Step (setReaders s j (s.readers j + 1)) (.attach i)
+      (setSlot (setReaders s j (s.readers j + 1)) i .attached) :=
+    Step.attach i (by rw [slot_setReaders]; exact hi)
+  have heq : setReaders (setSlot s i .attached) j ((setSlot s i .attached).readers j + 1) =
+      setSlot (setReaders s j (s.readers j + 1)) i .attached := by
+    cases s with
+    | mk slot readers =>
+      simp [setSlot, setReaders]
+  refine ⟨setReaders (setSlot s i .attached) j ((setSlot s i .attached).readers j + 1),
+    hstep_att, hstep_lk, hstep_lk0, ?_⟩
+  rw [heq]
+  exact hstep_att2
 
 /-- The entry a transition acts on. -/
 def opEntry {N : Nat} : Op N → Fin N

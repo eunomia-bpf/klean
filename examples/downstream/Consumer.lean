@@ -1,3 +1,4 @@
+import Solver.EndToEnd
 import Klean.Isa
 import Klean.BpfLean
 import Klean.BpfLeanReal
@@ -37,10 +38,20 @@ theorem reserveResult (cons prod : Nat) (h : cons ≤ prod) (s : State) :
   (callHelper_reg0 (o := availOracle cons prod) (s := s) (k := .ringbufReserve)
     (id := 0) (v := ringHelperAvail cons prod) (t := s)).trans (ringHelperAvail_le h)
 
+open Solver.EndToEnd Klean.Isa.System in
+theorem frameRequired {P : Solver.Core.Platform} (M : Solver.Core.MachineSemantics P)
+    (project : Solver.Core.MachineState P → Bool × Bool) (init : Solver.Core.MachineState P) :
+    checkClosure ⟨#[interruptFrame M project], #[0]⟩ [shadowCertificate M project init] = false := by
+  simp [checkClosure, shadowCertificate, TcbLedger.lookup]
+
+open Solver.EndToEnd in
+theorem rejectNewSlot : checkMonotonic [(3, 1), (0, 2)] = false := by decide +kernel
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult] do
+  for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult,
+      ``frameRequired, ``rejectNewSlot] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

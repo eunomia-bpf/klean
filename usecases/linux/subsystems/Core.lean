@@ -130,7 +130,7 @@ def barnInv : Inv :=
 
 theorem barn_checked : checked barn barnInv [] [] = true := by decide
 
-/- fs/proc/inode.c. Model the indirect release callback as potentially
+/- fs/proc/inode.c. Treat the indirect release callback as potentially
 blocking. The completion wait and the callback both follow an unlock. -/
 def closePdeo := graph 11
   [(0,1),(0,2),(1,10),(2,3),(2,5),(3,4),(3,5),(4,5),(5,6),(5,7),
@@ -216,10 +216,10 @@ open Klean.Llvm
 
 /-- barn_get_empty_sheaf, block 7. Assuming the locked recheck remains
 valid across list removal, the i32 decrement has no unsigned underflow. -/
-theorem barn_decrement (r : Rt) (n : Nat) (load : r.get "%28" = some n)
+theorem barn_decrement (r : Rt) (n : Nat) (load : r.get "28" = some n)
     (positive : 0 < n) (bounded : n < 2^32) :
-    applyInstr r (some "%29") (.binop .add {} 32 (.reg "%28") (.int 32 (-1))) =
-      some (r.set "%29" (n - 1)) ∧ n - 1 < 2^32 := by
+    applyInstr r (some "29") (.binop .add {} 32 (.reg "28") (.int 32 (-1))) =
+      some (r.set "29" (n - 1)) ∧ n - 1 < 2^32 := by
   have h : maskU 32 (n + mask 32 (-1)) = n - 1 := by
     change (n + 4294967295) % 4294967296 = n - 1
     rw [show n + 4294967295 = n - 1 + 4294967296 by omega, Nat.add_mod_right]

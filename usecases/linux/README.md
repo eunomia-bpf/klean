@@ -21,7 +21,7 @@ C inputs include both passing and deliberately broken cases.
 | Module | ELF init and exit sections, registration and cleanup of the same device |
 | Livepatch | Matching LLVM signatures and canonical bodies, then a changed constant |
 | BPF kfunc | The release call receives the SSA result of the acquire call |
-| Cross-configuration | Lock traces, BPF ID removal and map FD lookup, including mismatched RT headers, IRQ flags, map operands and reversed branches |
+| Cross-configuration | Lock traces, per-CPU pointer use, BPF ID removal and map FD lookup, including mismatched RT headers, IRQ flags, map operands and reversed branches |
 
 The module fixture is an unlinked relocatable object. These tests exercise
 extraction without loading a module, applying a patch or running a BPF program.
@@ -142,7 +142,7 @@ about behavioral equivalence.
 ### Lock invariance across profiles
 
 [The probes](cross_config/locks.c) compile against the pinned kernel headers
-with each resolved configuration. The fast test substitutes external declarations.
+with each resolved configuration. The fast test substitutes declarations and a small x86 IRQ fixture.
 [The rules](cross_config/locks.toml) identify the raw and ordinary locks by
 parameter, even when both use `_raw_spin_lock`. On RT, acquiring the ordinary
 lock calls `rt_spin_lock` and may block. The extractor inserts a sleep event
@@ -156,20 +156,156 @@ fail the replay.
 | Acquire a raw lock, then an ordinary lock | Pass | Reject |
 | Disable IRQs, then acquire an ordinary lock | Pass | Reject |
 | Call `schedule()` under a raw lock | Reject | Reject |
+| Require masked IRQs under `raw_spin_lock_irqsave` | Pass | Pass |
+| Require masked IRQs under `spin_lock_irqsave` | Pass | Reject |
+| Acquire an ordinary lock, then use `raw_spin_lock_irqsave` for the guarded call | Pass | Pass |
+| Acquire an ordinary lock inside `raw_spin_lock_irqsave` | Pass | Reject |
+| Nest raw `irqsave` inside ordinary `irqsave` and check IRQs before and after the inner restore | Pass | Reject after restore |
+| Disable IRQs, take and restore a raw lock, check IRQs, then enable IRQs before sleeping | Pass | Pass |
+| Disable IRQs, take and restore a raw lock, then acquire an ordinary lock before enabling IRQs | Pass | Reject |
+| Require masked IRQs under `raw_spin_lock_irq` | Pass | Pass |
+| Require masked IRQs under `spin_lock_irq` | Pass | Reject |
 
-Each report includes `bounds` and `locks` with the observed traces and
-`sleep_in_atomic` findings. With `--lean`, the script checks the traces and
-atomic kinds from all profiles against [the proofs](cross_config/Invariance.lean)
+The table assumes hard IRQs enabled at entry. On non-RT, both `irqsave` forms
+mask them. On RT, only the raw form does. The ordinary form lowers to
+`rt_spin_lock` and `rt_spin_unlock`. The pair alone passes, but it cannot
+establish the precondition of `requires_irqs_disabled()`, a nonblocking
+test call. Flow checks that precondition by consuming and immediately
+returning the IRQ token. Where the compiler emits a save and restore,
+the extractor pairs each restore with the most recent outstanding save,
+checking both the lock and the saved SSA value.
+
+Each `acq:irq` in the trace opens a masked interval. Nested saves preserve
+the mask. Lean projects only the outermost interval onto Flow's IRQ token
+and checks the guard at each call site. In `spin_irqsave_then_raw_irqsave`,
+the first guard passes in both layouts. After the raw restore, the ordinary
+lock still masks IRQs only on non-RT. With an explicit `local_irq_disable()`
+instead, the raw restore leaves IRQs masked in both layouts. On RT,
+`spin_after_raw_irqrestore` therefore reports a sleep conflict with `irq`
+even though the raw lock has been released.
+
+Each report includes `bounds` and `locks`. Under `locks`, `missing_required`
+records the unsatisfied IRQ guard separately from `sleep_in_atomic`.
+On RT, `raw_irqsave_then_spin` reports both `raw` and `irq` at the potentially
+blocking acquisition. With `--lean`, the script checks all 91 named traces,
+atomic kinds and findings against [the proofs](cross_config/Invariance.lean)
 after writing the JSON lines. Check the command's exit status. Without
 `--lean`, the reports contain extraction results only.
 
-The proofs check each atomic kind separately using `Klean.Flow`. Successful
-certificates imply exclusion safety and empty exit state. For a forbidden
-order, a failing replay rules out **every** certificate. The scope is the
-four straight-line traces, one resource per kind. The C compiler, IR extraction
-and mapping from calls to actions are trusted. The separate `flow` counts for
+The proofs check each atomic kind separately using `Klean.Flow`. For enabled
+entry, certificates imply exclusion safety and empty exit state. For a forbidden
+order, a failing replay rules out **every** certificate. This table covers the
+thirteen straight-line probes with one lock per kind and up to two nested
+IRQ intervals. The C compiler, IR extraction and mapping from calls to actions
+are trusted. The separate `flow` counts for
 the sampled kernel files use the general scanner, which does not recognize
 `rt_spin_lock`. A lower RT count can reflect that difference in coverage.
+
+### Callers that already masked hard IRQs
+
+The script replays four of the same traces with the caller's IRQ token held.
+Each `locks.masked_entry` record reports `exit_masked` and `sleep_in_atomic`
+separately. All four guarded calls find IRQs masked in this replay.
+
+| Lock pair around the guard | Non-RT | RT |
+| --- | --- | --- |
+| Raw `irqsave` and `irqrestore` | Preserves mask | Preserves mask |
+| Ordinary `irqsave` and `irqrestore` | Preserves mask | Preserves mask, may block |
+| Raw `_irq` | Enables IRQs on return | Enables IRQs on return |
+| Ordinary `_irq` | Enables IRQs on return | Preserves mask, may block |
+
+For a raw `_irq` pair, `mask:irq` sets the mask even when already set and
+`enable:irq` clears it unconditionally. The ordinary pair does the same on
+non-RT. On RT both ordinary pairs leave the mask untouched, so the caller's
+mask excludes their potentially blocking acquisition. Lean checks the 28
+additional entry cases and proves exactly when a `checkInvH` certificate
+can preserve that token without a sleep conflict. This requires a raw
+`irqsave` pair on RT. Either `irqsave` pair works on non-RT.
+
+### Conditional acquisition and IRQ restoration
+
+Two more probes use `raw_spin_trylock_irqsave` and `spin_trylock_irqsave`.
+Each calls `requires_irqs_disabled()` and unlocks only on success.
+The [extractor](cross_config/trylock.py) checks the attempt's return value,
+the branch destinations, the lock operand and the flags passed to the
+unlock. For the five-block x86 layout it also checks the flags read before
+`cli`, the test of bit 9 (IF) on failure and the branch to `sti`.
+
+| Attempt | Success | Failure |
+| --- | --- | --- |
+| Raw on either configuration, ordinary on non-RT | Guard passes, unlock restores the saved mask | Execute `sti` only if the caller had IRQs enabled |
+| Ordinary on RT | Guard passes only if the caller already masked IRQs | Return directly without touching IRQs |
+
+`locks.trylock` reports four rows per probe covering both entry masks and
+both outcomes. Each row includes the basic block indices, projected trace,
+return mask and any missing IRQ guard. Lean checks all 56 rows across seven
+profiles. It proves that the lock and mask effects alone preserve the entry
+state on every path. With the guard included, only a successful ordinary RT
+attempt with IRQs enabled on entry lacks a preserving Flow certificate.
+
+These results assume nonblocking try operations, the unlock contracts and
+the extracted x86 paths. They do not establish whether a caller may use an
+RT lock in a given interrupt context. The check covers the pinned Clang
+layouts and rejects other instruction or branch shapes.
+
+### Per-CPU pointers across lock boundaries
+
+Fourteen probes pass a pointer from `this_cpu_ptr(&probe_slot)` to a nonblocking
+call that expects the current CPU's slot. On SMP, the
+[extractor](cross_config/percpu.py) follows the x86 `%gs` read of
+`this_cpu_off`, the addition of the slot base and the pointer cast through
+to the call operand. On UP, the call receives `@probe_slot` directly.
+
+| Lookup and use | SMP, non-RT | SMP, RT | UP, non-RT |
+| --- | --- | --- | --- |
+| Both under one raw or ordinary lock | Pass | Pass | Pass |
+| Look up under nested locks, release the inner raw lock, use under the outer ordinary lock | Pass | Pass | Pass |
+| Release and reacquire the ordinary lock between lookup and use | Pin lost | Pin lost | Pass |
+| Change locks in either direction with an unpinned gap | Pin lost | Pin lost | Pass |
+| Disable migration across raw unlock and ordinary lock | Pass | Pass | Pass |
+| Disable migration after raw unlock or enable it before ordinary lock | Pin lost | Pin lost | Pass |
+| Take the raw lock before releasing the ordinary lock | Pass | Pass | Pass |
+| Take the ordinary lock before releasing the raw lock, with or without migration disabled | Pass | May sleep under raw lock | Pass |
+| Look up after releasing either lock and acquiring the ordinary lock | Pass | Pass | Pass |
+
+`locks.smp` records the resolved mode. Each of the 98 `locks.percpu` rows
+across the seven profiles reports `pin_lost` and `sleep_in_atomic`
+separately. Both lock kinds prevent migration while held. An ordinary RT
+lock allows preemption and can block on acquisition. Lean tracks one pin
+shared by locks and explicit migration control. On SMP, lookup exchanges
+that token for a live pointer obligation and use returns the token.
+Releasing the last source of pinning requires the token back. Reacquiring
+it later cannot repair the gap.
+
+Consider a pointer captured under a raw lock and used under an ordinary
+lock. On SMP with RT, overlapping the locks preserves the pin but may
+block under the raw lock. Simply dropping the raw lock first loses the
+pin. `raw_to_spin_refresh` avoids both problems by looking up the slot
+after acquiring the ordinary lock.
+
+To keep the **original** pointer, `raw_to_spin_pinned` executes these
+four calls between lookup and use.
+
+```c
+migrate_disable();
+raw_spin_unlock(raw);
+spin_lock(plain);
+migrate_enable();
+```
+
+`raw_to_spin_portable` checks both lock orders and all six placements
+of one matched migration pair between lookup and use, plus the case
+without a pair. Only the order above admits a Flow certificate across
+all SMP and RT settings. The C probes cover that order, a late disable,
+an early enable and overlapping locks with migration disabled.
+
+Only the probes compile with `-DMODULE` so that `linux/sched.h` exposes
+the two migration calls instead of inlining scheduler code. The proof
+assumes the LLVM projection and call contracts. Disabling migration
+pins the task without disabling preemption or preventing reentrancy.
+A lost pin means the pointer may cease to name the current CPU's slot.
+The proof does not establish actual migration, protection of slot
+contents, deadlock freedom or scheduler and unlock implementations.
 
 ### BPF ID operations across profiles
 

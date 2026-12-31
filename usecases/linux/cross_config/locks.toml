@@ -1,6 +1,19 @@
 # Non-RT uses the same callee for both lock types. Resolve by argument.
 sleep = ["schedule"]
 forbid_while = ["raw", "irq", "plain"]
+masked_entry = ["raw_irqsave_guard", "spin_irqsave_guard", "raw_irq_guard", "spin_irq_guard"]
+
+[requires]
+requires_irqs_disabled = "irq"
+
+[irqsave]
+acquire = "_raw_spin_lock_irqsave"
+release = "_raw_spin_unlock_irqrestore"
+save_flags = true
+
+[irq]
+acquire = "_raw_spin_lock_irq"
+release = "_raw_spin_unlock_irq"
 
 [resources.raw]
 acquire = "_raw_spin_lock"
@@ -9,6 +22,11 @@ release = "_raw_spin_unlock"
 [resources.plain]
 acquire = "_raw_spin_lock"
 release = "_raw_spin_unlock"
+
+[resources.migration]
+acquire = "migrate_disable"
+release = "migrate_enable"
+no_args = true
 
 [resources.irq]
 acquire = "x86Cli"
@@ -37,3 +55,137 @@ trace = ["acq:irq", "acq:plain", "rel:plain", "rel:irq"]
 [probes.raw_sleep]
 params = ["raw"]
 trace = ["acq:raw", "sleep", "rel:raw"]
+
+[probes.raw_irqsave_guard]
+params = ["raw"]
+trace = ["acq:irq", "acq:raw", "requires:irq", "rel:raw", "rel:irq"]
+
+[probes.spin_irqsave_guard]
+params = ["plain"]
+trace = ["acq:irq", "acq:plain", "requires:irq", "rel:plain", "rel:irq"]
+trace_rt = ["acq:plain", "requires:irq", "rel:plain"]
+
+[probes.spin_then_raw_irqsave]
+params = ["raw", "plain"]
+trace = ["acq:plain", "acq:irq", "acq:raw", "requires:irq", "rel:raw", "rel:irq", "rel:plain"]
+
+[probes.raw_irqsave_then_spin]
+params = ["raw", "plain"]
+trace = ["acq:irq", "acq:raw", "acq:plain", "rel:plain", "rel:raw", "rel:irq"]
+
+[probes.spin_irqsave_then_raw_irqsave]
+params = ["raw", "plain"]
+trace = [
+    "acq:irq", "acq:plain", "acq:irq", "acq:raw", "requires:irq",
+    "rel:raw", "rel:irq", "requires:irq", "rel:plain", "rel:irq",
+]
+trace_rt = [
+    "acq:plain", "acq:irq", "acq:raw", "requires:irq",
+    "rel:raw", "rel:irq", "requires:irq", "rel:plain",
+]
+
+[probes.irq_then_raw_irqsave]
+params = ["raw"]
+trace = [
+    "acq:irq", "acq:irq", "acq:raw", "rel:raw", "rel:irq",
+    "requires:irq", "rel:irq", "sleep",
+]
+
+[probes.spin_after_raw_irqrestore]
+params = ["raw", "plain"]
+trace = [
+    "acq:irq", "acq:irq", "acq:raw", "rel:raw", "rel:irq",
+    "acq:plain", "rel:plain", "rel:irq",
+]
+
+[probes.raw_irq_guard]
+params = ["raw"]
+trace = ["mask:irq", "acq:raw", "requires:irq", "rel:raw", "enable:irq"]
+
+[probes.spin_irq_guard]
+params = ["plain"]
+trace = ["mask:irq", "acq:plain", "requires:irq", "rel:plain", "enable:irq"]
+trace_rt = ["acq:plain", "requires:irq", "rel:plain"]
+
+[trylock]
+probes = { raw_try_guard = "raw", spin_try_guard = "plain" }
+save_flags = '# __raw_save_flags\0A\09pushf ; pop $0'
+interrupt_flag = 512
+acquire = "_raw_spin_trylock"
+acquire_rt_plain = "rt_spin_trylock"
+
+[percpu]
+slot = "@probe_slot"
+offset = "@this_cpu_off"
+read_offset = 'movq %gs:$1, $0'
+use = "use_cpu_slot"
+pins = ["raw", "plain", "migration"]
+
+# UP uses the slot directly and omits the capture.
+[percpu.probes.raw_cpu_slot]
+params = ["raw"]
+trace = ["acq:raw", "capture", "use", "rel:raw"]
+
+[percpu.probes.spin_cpu_slot]
+params = ["plain"]
+trace = ["acq:plain", "capture", "use", "rel:plain"]
+
+[percpu.probes.nested_cpu_slot]
+params = ["raw", "plain"]
+trace = ["acq:plain", "acq:raw", "capture", "rel:raw", "use", "rel:plain"]
+
+[percpu.probes.relock_cpu_slot]
+params = ["plain"]
+trace = ["acq:plain", "capture", "rel:plain", "acq:plain", "use", "rel:plain"]
+
+[percpu.probes.refresh_cpu_slot]
+params = ["plain"]
+trace = ["acq:plain", "rel:plain", "acq:plain", "capture", "use", "rel:plain"]
+
+[percpu.probes.raw_to_spin_overlap]
+params = ["raw", "plain"]
+trace = ["acq:raw", "capture", "acq:plain", "rel:raw", "use", "rel:plain"]
+
+[percpu.probes.raw_to_spin_gap]
+params = ["raw", "plain"]
+trace = ["acq:raw", "capture", "rel:raw", "acq:plain", "use", "rel:plain"]
+
+[percpu.probes.spin_to_raw_overlap]
+params = ["raw", "plain"]
+trace = ["acq:plain", "capture", "acq:raw", "rel:plain", "use", "rel:raw"]
+
+[percpu.probes.spin_to_raw_gap]
+params = ["raw", "plain"]
+trace = ["acq:plain", "capture", "rel:plain", "acq:raw", "use", "rel:raw"]
+
+[percpu.probes.raw_to_spin_refresh]
+params = ["raw", "plain"]
+trace = ["acq:raw", "rel:raw", "acq:plain", "capture", "use", "rel:plain"]
+
+[percpu.probes.raw_to_spin_pinned]
+params = ["raw", "plain"]
+trace = [
+    "acq:raw", "capture", "acq:migration", "rel:raw",
+    "acq:plain", "rel:migration", "use", "rel:plain",
+]
+
+[percpu.probes.raw_to_spin_late_disable]
+params = ["raw", "plain"]
+trace = [
+    "acq:raw", "capture", "rel:raw", "acq:migration",
+    "acq:plain", "rel:migration", "use", "rel:plain",
+]
+
+[percpu.probes.raw_to_spin_early_enable]
+params = ["raw", "plain"]
+trace = [
+    "acq:raw", "capture", "acq:migration", "rel:raw",
+    "rel:migration", "acq:plain", "use", "rel:plain",
+]
+
+[percpu.probes.raw_to_spin_pinned_overlap]
+params = ["raw", "plain"]
+trace = [
+    "acq:raw", "capture", "acq:migration", "acq:plain",
+    "rel:raw", "rel:migration", "use", "rel:plain",
+]

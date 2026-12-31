@@ -1,6 +1,7 @@
 """Exercise the Linux fixtures using Clang, Python and optionally Lean."""
 
 import argparse
+from copy import deepcopy
 import json
 from pathlib import Path
 import shlex
@@ -15,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "scripts"))
 import compare
 import verify
-from cross_config import idr, replay
+from cross_config import idr, percpu, replay, trylock
 import kernel_extract
 
 
@@ -66,16 +67,34 @@ def check_profiles(directory, lean):
                           + '#define CONFIG_TEST_MODULE 1\n#define CONFIG_LABEL "test build"\n'
                           + '#define CONFIG_SIZE 10\n')
         assert verify.check_config(directory, profile)["profile"] == profile
-        command = ["clang", "-O1", "-include", str(header), "-c", "-o", "locks.o",
+        command = ["clang", "-O2", "-include", str(header), "-c", "-o", "locks.o",
                    str(replay.HERE / "locks.c")]
         report = replay.extract(directory, options, command)
+        functions = {fn["name"]: fn for fn in
+                     kernel_extract.iter_functions((directory / "locks.ll").read_text())}
+        check_trylock(functions, report)
+        check_percpu(functions, report, profile != "up")
         reports.append(report)
         expected = {"raw_sleep": ["raw"]}
-        if profile == "preempt-rt":
-            expected.update(raw_then_spin=["raw"], irq_then_spin=["irq"])
+        missing = {}
+        rt = profile == "preempt-rt"
+        if rt:
+            expected.update(raw_then_spin=["raw"], irq_then_spin=["irq"],
+                            raw_irqsave_then_spin=["raw", "irq"],
+                            spin_after_raw_irqrestore=["irq"])
+            missing["spin_irqsave_guard"] = ["irq"]
+            missing["spin_irq_guard"] = ["irq"]
+            missing["spin_irqsave_then_raw_irqsave"] = ["irq"]
             with checks.assertRaisesRegex(ValueError, "unexpected plain operation"):
                 replay.extract(directory, {}, command)
         assert report["sleep_in_atomic"] == expected
+        assert report["missing_required"] == missing
+        assert report["masked_entry"] == {
+            "raw_irqsave_guard": dict(exit_masked=True, sleep_in_atomic=[]),
+            "spin_irqsave_guard": dict(exit_masked=True, sleep_in_atomic=["irq"] if rt else []),
+            "raw_irq_guard": dict(exit_masked=False, sleep_in_atomic=[]),
+            "spin_irq_guard": dict(exit_masked=rt, sleep_in_atomic=["irq"] if rt else []),
+        }
         if profile == "minimal-boot":
             with checks.assertRaisesRegex(ValueError, "CONFIG_SMP"):
                 verify.check_config(directory, "up")
@@ -89,6 +108,197 @@ def check_profiles(directory, lean):
     config.write_text(config.read_text().replace("CONFIG_TEST=m", "CONFIG_TEST=y"))
     with checks.assertRaisesRegex(ValueError, "CONFIG_TEST"):
         verify.check_config(directory, None)
+
+
+def check_percpu(functions, report, smp):
+    slots = report["percpu"]
+    assert report["smp"] == smp
+    assert slots.keys() == {"raw_cpu_slot", "spin_cpu_slot", "nested_cpu_slot",
+                            "relock_cpu_slot", "refresh_cpu_slot", "raw_to_spin_refresh",
+                            "raw_to_spin_overlap", "raw_to_spin_gap",
+                            "spin_to_raw_overlap", "spin_to_raw_gap", "raw_to_spin_pinned",
+                            "raw_to_spin_late_disable", "raw_to_spin_early_enable",
+                            "raw_to_spin_pinned_overlap"}
+    gaps = {"relock_cpu_slot", "raw_to_spin_gap", "spin_to_raw_gap",
+            "raw_to_spin_late_disable", "raw_to_spin_early_enable"}
+    overlaps = {"raw_to_spin_overlap", "raw_to_spin_pinned_overlap"}
+    for name, row in slots.items():
+        assert row["pin_lost"] == (smp and name in gaps)
+        blocks = report["preempt_rt"] and name in overlaps
+        assert row["sleep_in_atomic"] == (["raw"] if blocks else [])
+        assert row["trace"].count("capture") == int(smp)
+    assert (slots["relock_cpu_slot"] == slots["refresh_cpu_slot"]) == (not smp)
+    assert (slots["raw_to_spin_gap"] == slots["raw_to_spin_refresh"]) == (not smp)
+    spec = replay.PACK["percpu"]
+    overlay = replay.PACK["preempt_rt"] if report["preempt_rt"] else {}
+    resources = replay.PACK["resources"] | overlay.get("resources", {})
+    fn = functions["nested_cpu_slot"]
+    raw, plain = fn["pnames"]
+    changes = [
+        (1, {"args": [plain]}, "pinning lock"),
+        (-4, {"args": [plain]}, "pinning lock"),
+        (-3, {"args": [raw]}, "slot operand"),
+    ]
+    if smp:
+        read = fn["blocks"][0][1][2]
+        changes.extend([
+            (2, {"args": ["@other"]}, "CPU offset"),
+            (2, {"site": dict(read["site"], text="movq $1, $0")}, "CPU offset"),
+            (3, {"lhs": "0"}, "slot address"),
+            (3, {"rhs": "ptrtoint (ptr @other to i64"}, "slot address"),
+            (4, {"v": read["result"]}, "slot address"),
+            (-3, {"args": [spec["slot"]]}, "slot operand"),
+        ])
+    for index, replacement, error in changes:
+        changed = deepcopy(fn)
+        changed["blocks"][0][1][index].update(replacement)
+        with unittest.TestCase().assertRaisesRegex(ValueError, error):
+            percpu.extract(changed, spec, resources, smp)
+    with unittest.TestCase().assertRaises(ValueError):
+        percpu.extract(fn, spec, resources, not smp)
+    # Reordering the middle calls changes continuity even though both
+    # locks still balance. The two directions use the same non-RT symbols.
+    for other in ("raw_to_spin_gap", "spin_to_raw_overlap", "nested_cpu_slot"):
+        changed = dict(functions[other], name="raw_to_spin_overlap")
+        with unittest.TestCase().assertRaises(ValueError):
+            percpu.extract(changed, spec, resources, smp)
+    # All variants balance both locks and the migration calls. Moving
+    # either boundary or overlapping the locks changes the guarantee.
+    pinned = functions["raw_to_spin_pinned"]
+    for other in ("raw_to_spin_late_disable", "raw_to_spin_early_enable",
+                  "raw_to_spin_pinned_overlap", "raw_to_spin_gap"):
+        changed = dict(functions[other], name=pinned["name"])
+        with unittest.TestCase().assertRaises(ValueError):
+            percpu.extract(changed, spec, resources, smp)
+    for symbol, replacement in (("migrate_disable", {"args": [pinned["pnames"][0]]}),
+                                ("migrate_enable", {"callee": "migrate_disable"})):
+        changed = deepcopy(pinned)
+        call = next(i for i in changed["blocks"][0][1] if i.get("callee") == symbol)
+        call.update(replacement)
+        with unittest.TestCase().assertRaisesRegex(ValueError, "pinning lock"):
+            percpu.extract(changed, spec, resources, smp)
+    if smp:
+        # The same lock is held at use. Only the lookup site differs.
+        changed = dict(functions["relock_cpu_slot"], name="refresh_cpu_slot")
+        with unittest.TestCase().assertRaisesRegex(ValueError, "expected call"):
+            percpu.extract(changed, spec, resources, smp)
+
+
+def check_trylock(functions, report):
+    rt = report["preempt_rt"]
+    assert report["trylock"].keys() == {"raw_try_guard", "spin_try_guard"}
+    for name, rows in report["trylock"].items():
+        plain_rt = rt and name == "spin_try_guard"
+        assert [(r["masked"], r["success"]) for r in rows] == [
+            (False, True), (False, False), (True, True), (True, False)]
+        for row in rows:
+            assert row["exit_masked"] == row["masked"]
+            missing = plain_rt and row["success"] and not row["masked"]
+            assert row["missing_required"] == (["irq"] if missing else [])
+        assert rows[1]["trace"] == ([] if plain_rt else ["mask:irq", "enable:irq"])
+        assert rows[3]["trace"] == ([] if plain_rt else ["mask:irq"])
+
+        fn = functions[name]
+        hit = 1 if plain_rt else 3
+        changes = [
+            (0, -3, {"args": ["null"]}, "trylock"),
+            (0, -2, {"lhs": "0"}, "zero test"),
+            (0, -1, {"cond": "false"}, "zero test"),
+            (hit, 0, {"callee": "schedule"}, "IRQ guard"),
+            (hit, 1, {"args": ["null"]}, "success restore"),
+        ]
+        if not plain_rt:
+            changes.extend([
+                (0, 0, {"result": None}, "flags save"),
+                (1, 0, {"rhs": "256"}, "saved IF test"),
+                (1, 0, {"lhs": "0"}, "saved IF test"),
+                (1, 1, {"pred": "ne"}, "zero test"),
+                (2, 0, {"site": {"kind": "x86Cli"}}, "failure restore"),
+                (hit, 1, {"args": [fn["pnames"][0], "0"]}, "success restore"),
+            ])
+        for b in ([0] if plain_rt else [0, 1]):
+            term = fn["blocks"][b][1][-1]
+            changes.append((b, -1, {"t": term["f"], "f": term["t"]}, "branch direction"))
+        for b, index, replacement, message in changes:
+            changed = deepcopy(fn)
+            changed["blocks"][b][1][index].update(replacement)
+            with unittest.TestCase().assertRaisesRegex(ValueError, message):
+                list(trylock.paths(changed, replay.PACK, rt))
+
+
+def check_irqsave():
+    ir = """define void @spin_then_raw_irqsave(ptr %raw, ptr %plain) {
+entry:
+  call void @_raw_spin_lock(ptr %plain)
+  %flags = call i64 @_raw_spin_lock_irqsave(ptr %raw)
+  call void @requires_irqs_disabled()
+  call void @_raw_spin_unlock_irqrestore(ptr %raw, i64 %flags)
+  call void @_raw_spin_unlock(ptr %plain)
+  ret void
+}
+"""
+    spec = replay.PACK["probes"]["spin_then_raw_irqsave"]
+
+    def project(text):
+        fn, = kernel_extract.iter_functions(text)
+        return list(replay.events(fn, spec, replay.PACK["resources"]))
+
+    assert project(ir) == spec["trace"]
+    restore = "call void @_raw_spin_unlock_irqrestore(ptr %raw, i64 %flags)"
+    for replacement in (restore.replace("%flags", "0"), restore.replace("%raw", "%plain")):
+        with unittest.TestCase().assertRaisesRegex(ValueError, "wrong IRQ restore"):
+            project(ir.replace(restore, replacement))
+    with unittest.TestCase().assertRaisesRegex(ValueError, "missing IRQ restore"):
+        project(ir.replace(restore, ""))
+
+
+def check_irq_pair(directory):
+    # The wrong pair has the same guard and exit mask for an enabled caller.
+    # Reject the substitution before replaying it for a masked caller.
+    ir = """define void @raw_irq_guard(ptr %raw) {
+entry:
+  %flags = call i64 @_raw_spin_lock_irqsave(ptr %raw)
+  call void @requires_irqs_disabled()
+  call void @_raw_spin_unlock_irqrestore(ptr %raw, i64 %flags)
+  ret void
+}
+"""
+    (directory / "locks.ll").write_text(ir)
+    with patch.object(kernel_extract, "emit_ll", return_value=(0, "")):
+        with unittest.TestCase().assertRaisesRegex(ValueError, "unexpected trace for raw_irq_guard"):
+            replay.extract(directory, {}, [])
+
+
+def check_nested_irqsave():
+    ir = """define void @spin_irqsave_then_raw_irqsave(ptr %raw, ptr %plain) {
+entry:
+  %outer = call i64 @_raw_spin_lock_irqsave(ptr %plain)
+  %inner = call i64 @_raw_spin_lock_irqsave(ptr %raw)
+  call void @requires_irqs_disabled()
+  call void @_raw_spin_unlock_irqrestore(ptr %raw, i64 %inner)
+  call void @requires_irqs_disabled()
+  call void @_raw_spin_unlock_irqrestore(ptr %plain, i64 %outer)
+  ret void
+}
+"""
+    spec = replay.PACK["probes"]["spin_irqsave_then_raw_irqsave"]
+
+    def project(text):
+        fn, = kernel_extract.iter_functions(text)
+        return list(replay.events(fn, spec, replay.PACK["resources"]))
+
+    assert project(ir) == spec["trace"]
+    inner = "call void @_raw_spin_unlock_irqrestore(ptr %raw, i64 %inner)"
+    outer = "call void @_raw_spin_unlock_irqrestore(ptr %plain, i64 %outer)"
+    for old, new, error in [
+        ("i64 %inner", "i64 %outer", "wrong IRQ restore"),
+        ("i64 %outer", "i64 %inner", "wrong IRQ restore"),
+        (inner, outer, "wrong IRQ restore"),
+        (outer, "", "missing IRQ restore"),
+        (inner, 'call void asm sideeffect "sti", "~{memory}"()', "unexpected IRQ transition"),
+    ]:
+        with unittest.TestCase().assertRaisesRegex(ValueError, error):
+            project(ir.replace(old, new))
 
 
 def check_map_fd(rt):
@@ -356,6 +566,9 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="linux smoke ") as temp:
         check_sequence(Path(temp))
         check_profiles(Path(temp), args.lean)
+        check_irqsave()
+        check_irq_pair(Path(temp))
+        check_nested_irqsave()
         check_pillars(Path(temp))
         check_idr(Path(temp), args.lean)
         check_bounds(Path(temp))

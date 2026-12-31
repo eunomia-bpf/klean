@@ -432,7 +432,7 @@
     },
     {
       "path": "Klean/Tactics/BitArith.lean",
-      "hash": "11365898734054900838"
+      "hash": "15146656156091417997"
     },
     {
       "path": "Klean/Tactics/StructField.lean",
@@ -444,7 +444,7 @@
     },
     {
       "path": "Klean/Proofs/RingbufUniversal.lean",
-      "hash": "18423886356581620493"
+      "hash": "9809602948979576886"
     }
   ],
   "checks": [

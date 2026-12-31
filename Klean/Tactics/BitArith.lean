@@ -177,4 +177,22 @@ theorem notint_u32 (m : Mem) (a : Wrd 32) :
   have hc : classifyNotint u32 = NotintCase.i Signedness.Unsigned := rfl
   simp only [hc]
 
+
+/-- `a << s` for `u32` with a valid shift amount (`s < 32`). -/
+theorem shl_u32 (cenv : CompositeEnv) (m : Mem) (a s : Wrd 32) (hs : s.toNat < 32) :
+    semBinaryOperation cenv BinaryOperation.Oshl (Val.Vint a) u32 (Val.Vint s) s32 m =
+      some (Val.Vint (Wrd.shl a s)) := by
+  unfold semBinaryOperation semShl semShift
+  have hc : classifyShift u32 s32 = ShiftCase.ii Signedness.Unsigned := rfl
+  simp only [hc]
+  have h32 : Wrd.iwordsize 32 = Wrd.repr 32 32 := by decide
+  have hlt : Wrd.ltu s (Wrd.iwordsize 32) = true := by
+    rw [h32]
+    unfold Wrd.ltu Wrd.unsigned Wrd.repr
+    simp only [BitVec.toNat_ofInt]
+    show decide ((s.toNat : Int) < ((32 % (2^32 : Int)) |> Int.toNat)) = true
+    rw [show (32 : Int) % (2^32 : Int) = 32 from by decide]
+    exact decide_eq_true (by exact_mod_cast hs)
+  simp only [hlt, ite_true]
+
 end Klean.Tactics

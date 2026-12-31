@@ -75,7 +75,22 @@ then transfers to mixed execution, including its access coverage obligations.
 The fixture reports two extracted and locally certified pairs. Both higher
 tiers remain at zero. The real scheduler, saved continuations, effect handler,
 shared registration, synchronous drain and binary binding need separate
-proofs. Reclamation also requires draining outstanding stores and pending
-DMA publication for the retired bytes. Extended smoke changes a lock operand
-without disturbing resource counts and changes the configuration selector
-while leaving the locked functions alone. Each change must fail replay.
+proofs.
+
+The retirement certificate transfers a conditional theorem to the selected
+pairs. The old execution must implement the lifecycle protocol and account
+for access by normal code, handlers and devices. Given initially ordered
+handler stacks and empty queues for the byte, Lean checks a trace prefix
+through reclamation. A buffered store needs a later drain on its own CPU.
+A handler can write again after a fence. Device publication requires an
+outbound barrier even after a CPU fence or register readback. Silent drains
+may go unrecognized. For accepted prefixes the theorem preserves the RAM
+and DMA observations separately and excludes overlapping accesses throughout
+the suffix. The command supplies neither a concrete trace nor the proof of
+the old implementation.
+
+Both inputs also replay the teardown Flow contract. The fixture requires
+removal of the proc entry before timer shutdown. Swapping these calls still
+drains both sources before free but violates the resource dependency.
+Extended smoke rejects this swap, a changed lock operand that preserves
+resource counts, and a change confined to the configuration selector.

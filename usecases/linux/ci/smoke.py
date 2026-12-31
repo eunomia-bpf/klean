@@ -162,6 +162,8 @@ def check_safety(directory, extensive):
     assert report["transition"] == "mixed-version-call-boundary"
     assert report["mixed_reader_sources"] == ["proc", "timer"]
     assert report["interleaving"] == "per-instruction-shared-context"
+    assert report["retirement"] == "conditional-on-old-implementation-and-trace"
+    assert "initial queues and checked drain trace" in report["obligations"]
     pair, selector = report["pairs"]
     assert selector["old"] == selector["new"] == "configuration"
     assert pair["repeatable"] and not pair["unprojected_calls"]
@@ -172,9 +174,10 @@ def check_safety(directory, extensive):
         assert set(result["readers"]) == {"proc", "timer"}
         assert result["binary_operations"]["replacement_locked"] == 1
         assert result["block_bounds"]["callback"] == 1
+        assert result["effects"]["teardown"][-1] == "rel:allocation"
     changes = ["BROKEN_RESULT", "BROKEN_PATCH_LEAK", "BROKEN_DRAIN"]
     if extensive:
-        changes.extend(["BROKEN_PATCH_OBJECT", "CONFIG_SMP"])
+        changes.extend(["BROKEN_PATCH_OBJECT", "CONFIG_SMP", "BROKEN_ORDER"])
     for mutation in changes:
         changed, mutated = compile_fixture(directory / mutation, HERE / spec["source"],
                                            ["-D" + mutation])
@@ -184,8 +187,8 @@ def check_safety(directory, extensive):
         failed = subprocess.run([*command[:3], str(changed), *command[4:]],
                                 text=True, capture_output=True)
         assert failed.returncode != 0, mutation
-        if mutation == "BROKEN_DRAIN":
-            assert "is false" in failed.stderr, failed.stderr
+        if mutation in ("BROKEN_DRAIN", "BROKEN_ORDER"):
+            assert "teardown: Flow missing-required" in failed.stderr, failed.stderr
 
     # The two packs must agree on effects of a shared callback, even if
     # both independently balance the same acquisition and release.

@@ -137,6 +137,62 @@ theorem retired_trace {m : Memory.MemoryModel}
       · exact noAccess _ h
     · rwa [stable.2.1, stable.2.2] at last
 
+/-- Execution may also include device and language steps. They must leave
+the controller stacks, priority mapping and CPU queues alone, and cannot
+invent a CPU memory label. The footprint condition in HardwareFrame still
+applies to their own writes, including silent ones. -/
+def OrderFrame {m : Memory.MemoryModel}
+    (ports : Interrupt.Ports (Memory.platform P m))
+    (machine : MachineSemantics (Memory.platform (Interrupt.platform P) m)) : Prop :=
+  ∀ s l t, machine.step s l t →
+    Memory.Step (Interrupt.platform P) m s l t ∨ Interrupt.Step ports s l t ∨
+      (t.irq.inService = s.irq.inService ∧ t.irq.priority = s.irq.priority ∧
+       t.memorySys.stores = s.memorySys.stores ∧ t.memorySys.dirty = s.memorySys.dirty ∧
+       ∀ e, l = .vis e → e.category ≠ .cpuMem)
+
+/-- Compute the drain obligation from the prefix ending at reclamation.
+The suffix may contain arbitrary nested deliveries and autonomous DMA.
+The initial queues need only exclude the selected allocation byte. -/
+theorem checked_retirement {m : Memory.MemoryModel}
+    (ports : Interrupt.Ports (Memory.platform P m))
+    {machine : MachineSemantics (Memory.platform (Interrupt.platform P) m)}
+    (a : Accounting (Memory.platform (Interrupt.platform P) m) N)
+    (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (implementation : AllAssumptionsHold residual →
+      Link machine a ∧ HardwareFrame ports machine a ∧ OrderFrame ports machine)
+    {start s t} {before after : Trace} (initial : a.project start = init N)
+    (nested : Interrupt.Nested start.irq)
+    (prior : Steps machine start before s) (later : Steps machine s after t)
+    (i : Fin N) (dead : a.slot s i = .freed)
+    (x : PhysAddr) (inside : a.overlaps i x 1)
+    (clean : Memory.DrainedAt start.memorySys x)
+    (checked : Memory.checkDrained m x before = true) :
+    Interrupt.Nested t.irq ∧ (∀ l ∈ after, ¬ a.access i l) ∧
+      Memory.Stable t x (s.memory x) (Memory.dmaView s x) := by
+  obtain ⟨link, hw, order⟩ := implementation holds
+  have queues : Memory.QueueFrame (P := Interrupt.platform P) (m := m) machine := by
+    intro u l v h
+    rcases order u l v h with mem | irq | other
+    · exact .inl mem
+    · right
+      have eq := (Interrupt.memory_frame irq).2
+      refine ⟨by rw [eq], by rw [eq], ?_⟩
+      intro e he
+      subst l
+      exact Interrupt.non_memory irq
+    · exact .inr other.2.2
+  have drained := Memory.outstanding_sound queues prior clean checked
+  refine ⟨?_, retired_trace ports a residual holds (fun _ => ⟨link, hw⟩)
+    initial ⟨_, prior⟩ later i dead x inside drained⟩
+  refine Interrupt.nested_reachable (P := Memory.platform P m) ports (M := machine) ?_ nested ⟨_, prior.trans later⟩
+  intro u l v h
+  rcases order u l v h with mem | irq | other
+  · right
+    rw [Memory.irq_frame mem]
+    exact ⟨rfl, rfl⟩
+  · exact .inl irq
+  · exact .inr ⟨other.1, other.2.1⟩
+
 end Klean.Lifecycle
 
 namespace Klean.Lifecycle.Drain

@@ -11,6 +11,8 @@ supported. Each pair also needs a Flow certificate under its external pack.
 A second certificate permits version changes at every instruction under a
 shared scheduler and effect handler, including suspended invocations. Neutral
 resource contracts also support repeated callback handoffs across versions.
+The retirement certificate transfers a checked drain and an old implementation
+proof to mixed traces. It does not supply the implementation or trace.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
 """
 
@@ -110,6 +112,8 @@ def certificate(pairs, functions, rules, contracts=None):
                   f"  contextual_refinement <| {chain}matched_nil\n")
     pieces.append(f"theorem cert_{4*len(pairs)+1} : InterleavedRefinement [{', '.join(bodies)}] :=\n"
                   "  interleaved_refinement (by rfl)\n")
+    pieces.append(f"theorem cert_{4*len(pairs)+2} : RetirementRefinement [{', '.join(bodies)}] :=\n"
+                  f"  retirement_refinement cert_{4*len(pairs)+1}\n")
     return "".join(pieces), verdicts
 
 
@@ -145,7 +149,7 @@ def main(argv=None):
         before = protocol.select(args.old, names | {p[0] for p in pairs})
         after = protocol.select(args.new, names | {p[1] for p in pairs})
         code, verdicts = certificate(pairs, [(before[a], after[b]) for a, b in pairs], rules, contracts)
-        count = 4 * len(verdicts) + 2
+        count = 4 * len(verdicts) + 3
         worlds = {}
         if contracts:
             code = "import Solver.Lifecycle.Machine\n" + protocol.IMPORTS + code
@@ -172,10 +176,12 @@ def main(argv=None):
                   flow_certificates=2 * len(verdicts), flow_relation="equal-entry-exit",
                   observation="return-or-trap", transition="mixed-version-call-boundary",
                   interleaving="per-instruction-shared-context",
+                  retirement="conditional-on-old-implementation-and-trace",
                   coverage=dict(Extracted=len(verdicts), LocallyCertified=len(verdicts),
                                 ConditionallyMachineVerified=0, ClosedForProperty=0),
                   obligations=["external contracts", "scheduler and instruction effect binding",
-                               "dispatch and binary binding"])
+                               "dispatch and binary binding", "old lifecycle projection and access coverage",
+                               "interrupt and memory frames", "initial queues and checked drain trace"])
     if worlds:
         report["protocol"] = worlds
         report["mixed_reader_sources"] = sorted(drains["old"])

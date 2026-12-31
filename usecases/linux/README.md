@@ -385,6 +385,42 @@ object lifetime, atomic instruction semantics and termination are also
 outside its scope. A compiler change that reorganizes blocks may require
 a new graph proof.
 
+### Hard IRQ and bottom-half guards in the BPF helpers
+
+Lock ownership alone does not say which interrupt operations surround
+an ID access. The separate `idr_guards` field records ordered pairs of
+block index and event for each helper, including `bpf_map_get_fd_by_id`.
+The four profiles without BPF syscalls report an empty object.
+
+| Helper | Non-RT guard | RT guard |
+| --- | --- | --- |
+| Map and program ID removal | Hard IRQs masked | Neither |
+| Link ID removal | Bottom halves disabled | Bottom halves disabled |
+| All three ID iterators | Bottom halves disabled | Bottom halves disabled |
+| Map descriptor lookup and reference attempt | Bottom halves disabled | Bottom halves disabled |
+
+For example, both map and link removal use block 1 for the lock,
+access and unlock. The map's `spin_lock_irqsave` becomes an ordinary
+RT lock, so the RT interrupt projection contains only `access` in
+that block. Link removal retains `acq:bh`, `access`, `rel:bh`. The
+extractor checks the explicit RT pair's matching arguments, including
+the pinned `SOFTIRQ_DISABLE_OFFSET` of 512, and the placement of each
+call in the corresponding lock or unlock block.
+
+With `--lean`, `GuardResult` matches each event list against the
+lock graph and checks three contracts from an initially unguarded
+state. The first requires balanced transitions on every return.
+The other two additionally require the hard IRQ or bottom-half token
+at every registry operation and at the map reference attempt. Flow
+proves exactly which contracts hold over all finite entry walks,
+including retries and both descriptor unlock layouts. A walk to the
+first access rules out each unavailable guard.
+
+These are separate API guarantees. The check makes no inference about
+which interrupt handlers might actually run. A missing guard describes
+what the helper alone cannot supply. It does not imply that the kernel
+requires that guard at the site.
+
 ### Map lookup with different unlock sites
 
 The same sample checks `bpf_map_get_fd_by_id` separately. Its

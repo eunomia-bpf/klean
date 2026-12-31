@@ -362,9 +362,13 @@ exit:
 
     def project(text):
         fn, = kernel_extract.iter_functions(text)
-        return idr.project_map_fd(fn, rt)
+        cfg = idr.project_map_fd(fn, rt)
+        return cfg, idr.guard_actions(fn, cfg)
 
-    cfg = project(ir)
+    cfg, guards = project(ir)
+    middle = [(4, "inc")] if rt else [(4, "rel:bh"), (5, "inc")]
+    assert guards == [(3, "acq:bh"), (3, "access"), *middle, (5, "rel:bh"),
+                      (7, "fd"), (8, "put"), (9, "ret")]
     assert [b for b, a in cfg["actions"] if a == "unlock"] == ([5] if rt else [4, 5])
     assert (4, 5 if rt else 6) in cfg["edges"]
     assert cfg["branches"] == [(3, 5, 4) if rt else (3, 4, 5), (5, 6, 7), (7, 8, 9)]
@@ -391,12 +395,12 @@ exit:
     ]:
         with unittest.TestCase().assertRaisesRegex(ValueError, error):
             project(ir.replace(old, new, 1))
-    return cfg
+    return cfg, guards
 
 
 def check_idr(directory, lean):
     checks = unittest.TestCase()
-    assert idr.extract(directory, {}, {}) == ({}, None)
+    assert idr.extract(directory, {}, {}) == ({}, None, {})
     with checks.assertRaisesRegex(ValueError, "source selection"):
         idr.extract(directory, {}, {"CONFIG_BPF_SYSCALL": "y"})
 
@@ -423,14 +427,13 @@ exit:
 
         def project(text):
             fn, = kernel_extract.iter_functions(text)
-            return idr.project(fn, rt)
+            cfg = idr.project(fn, rt)
+            return cfg, idr.guard_actions(fn, cfg)
 
-        cfg = project(ir)
+        cfg, actions = project(ir)
+        assert actions == ([(1, "access")] if rt else [
+            (1, "acq:irq"), (1, "access"), (1, "rel:irq")]) + [(2, "ret")]
         assert cfg["edges"] == [(0, 1), (0, 2), (1, 2)]
-        graphs = {"bpf_map_free_id": cfg}
-        conflicts = idr.atomic_conflicts(rt, graphs)
-        assert conflicts == ({"bpf_map_free_id": [0, 1]} if rt else {})
-        reports.append((rt, graphs, conflicts, check_map_fd(rt)))
         for before, after, error in [
             (take, take.replace("@map_idr_lock", "@prog_idr_lock"), "acquisition"),
             ("@map_idr,", "@link_idr,", "ID access"),
@@ -443,6 +446,8 @@ exit:
         if not rt:
             with checks.assertRaisesRegex(ValueError, "IRQ flags"):
                 project(ir.replace("i64 %flags", "i64 0"))
+            link = ir.replace(take, "call void @_raw_spin_lock_bh(ptr @map_idr_lock)")
+            link = link.replace(drop, "call void @_raw_spin_unlock_bh(ptr @map_idr_lock)")
         else:
             skipped = dict(cfg, edges=[(0, 2), (1, 2)])
             with checks.assertRaisesRegex(ValueError, "direct path"):
@@ -450,17 +455,30 @@ exit:
             disable = "call void @__local_bh_disable_ip(i64 1, i32 512)"
             enable = "call void @__local_bh_enable_ip(i64 1, i32 512)"
             link = ir.replace(take, disable + "\n  " + take).replace(drop, drop + "\n  " + enable)
-            link = link.replace("map", "link")
-            assert project(link) == cfg
-            with checks.assertRaisesRegex(ValueError, "BH pair"):
-                project(link.replace("enable_ip(i64 1", "enable_ip(i64 2"))
+            for changed in (link.replace("enable_ip(i64 1", "enable_ip(i64 2"),
+                            link.replace("i32 512", "i32 256"),
+                            link.replace(", i32 512", "")):
+                with checks.assertRaisesRegex(ValueError, "BH pair"):
+                    project(changed.replace("map", "link"))
+        link_cfg, bh = project(link.replace("map", "link"))
+        assert link_cfg == cfg
+        assert bh == [(1, "acq:bh"), (1, "access"), (1, "rel:bh"), (2, "ret")]
+        graphs = {"bpf_map_free_id": cfg, "bpf_link_free_id": link_cfg}
+        conflicts = idr.atomic_conflicts(rt, graphs)
+        assert conflicts == ({name: [0, 1] for name in graphs} if rt else {})
+        fd, fd_actions = check_map_fd(rt)
+        guards = {"bpf_map_free_id": actions, "bpf_link_free_id": bh,
+                  "bpf_map_get_fd_by_id": fd_actions}
+        reports.append((rt, graphs, conflicts, fd, guards))
     assert reports[0][1] == reports[1][1]
     with checks.assertRaisesRegex(ValueError, "both RT and non-RT"):
-        idr.prove([reports[0], (True, {}, {}, None)])
+        idr.prove([reports[0], (True, {}, {}, None, {})])
     with checks.assertRaisesRegex(ValueError, "without an ID graph"):
-        idr.prove([*reports, (True, {}, {"missing": [0]}, None)])
+        idr.prove([*reports, (True, {}, {"missing": [0]}, None, {})])
     with checks.assertRaisesRegex(ValueError, "map FD coverage"):
-        idr.prove([*reports, (False, graphs, {}, None)])
+        idr.prove([*reports, (False, graphs, {}, None, {})])
+    with checks.assertRaisesRegex(ValueError, "interrupt guard coverage"):
+        idr.prove([*reports, (rt, graphs, conflicts, fd, {})])
     if lean:
         idr.prove(reports)
 

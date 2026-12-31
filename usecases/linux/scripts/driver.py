@@ -41,19 +41,27 @@ def body(ir, name):
 
 
 def check_lock(ir, rules):
-    def markers(name, raw):
-        for line in body(ir, name):
-            if raw in line:
-                yield raw
-            if " asm " in line:
-                ins = extract.parse_one_insn(line.strip(), extract.TRIPLE.search(ir)[1])
-                yield ins["site"]["kind"]
-
+    walks = {}
+    triple = extract.TRIPLE.search(ir)[1]
     for key, ops in (("acquire", ["save", "mask", "lock"]), ("release", ["unlock", "restore"])):
-        stream = markers(rules[key], rules[ops[0]])
-        for op in ops:
-            if rules[op] not in stream:
-                raise ValueError(f"missing {op} evidence in {rules[key]}")
+        name = rules[key]
+        raw = body(ir, name)
+        blocks = extract.parse_fn_body(raw, triple)
+        effects = {label: [] for label, _ in blocks}
+        label = "entry"
+        for line in raw:
+            if m := extract.LABEL_RE.match(line.strip()):
+                label = m[1]
+            if rules[ops[0]] in line:
+                effects[label].append((ops[0], line))
+            if " asm " in line:
+                kind = extract.parse_one_insn(line.strip(), triple)["site"]["kind"]
+                effects[label].extend((op, line) for op in ops[1:] if kind == rules[op])
+        walk = select(blocks, effects, ops)
+        if [op for label in walk for op, _ in effects[label]] != ops:
+            raise ValueError(f"unexpected lock sequence in {name}")
+        walks[name] = walk
+    return walks
 
 
 def successors(term):
@@ -90,12 +98,27 @@ def select(blocks, effects, required):
     raise ValueError(f"no returning path through {required}: {effects}")
 
 
-def project(ir, source, pack):
+def project(ir, source, unit, pack):
     lines = source.splitlines()
+    # Line numbers in inlined headers are relative to their own DIFile.
+    files = {ref for ref, name, directory in re.findall(
+        r'^!(\d+) = !DIFile\(filename: "([^"]+)", directory: "([^"]*)"', ir, re.M)
+        if Path(name).name == unit.name and (Path(directory) / name).resolve() == unit}
+    scopes = {m[1][1:]: m[3] for line in ir.splitlines()
+              if (m := extract.DEBUG_CONTEXT.match(line))}
+
+    def in_unit(fields):
+        while fields:
+            if f := re.search(r"\bfile: !(\d+)", fields):
+                return f[1] in files
+            scope = re.search(r"\bscope: !(\d+)", fields)
+            fields = scope and scopes.get(scope[1])
+        return False
+
     locations = {}
     for ref, number, rest in re.findall(r"^!(\d+) = .*?!DILocation\(line: (\d+)(.*)$", ir, re.M):
         parent = re.search(r"inlinedAt: !(\d+)", rest)
-        locations[ref] = (int(number), parent and parent[1])
+        locations[ref] = (int(number) if in_unit(rest) else 0, parent and parent[1])
 
     def origins(line):
         match = re.search(r"!dbg !(\d+)", line)
@@ -128,12 +151,16 @@ def project(ir, source, pack):
                 if "source" in rule and not any(rule["source"] in x for x in origins(line)):
                     continue
                 if "offset" in rule:
-                    ptr = re.search(r"elementtype\(i32\) (%\w+)", line)[1]
-                    if not any(f"{ptr} = getelementptr" in x and
-                               f"i64 {rule['offset']}," in x for x in raw):
-                        raise ValueError("doorbell register mismatch")
-                if "value" in rule and f"(i32 {rule['value']}," not in line:
-                    raise ValueError("command mismatch")
+                    bits = rule["width"] * 8
+                    ptr = re.search(rf"elementtype\(i{bits}\) (%\w+)", line)[1]
+                    definition, = (x.strip() for x in raw if x.strip().startswith(ptr + " = "))
+                    if rule["offset"]:
+                        valid = (" = getelementptr i8, ptr " in definition and
+                                 f"i64 {rule['offset']}," in definition)
+                    else:
+                        valid = " = load ptr, ptr " in definition
+                    if not valid or f"(i{bits} {rule['value']}," not in line:
+                        raise ValueError(f"register mismatch: {op}")
                 effects[label].append((op, None))
         walk = select(blocks, effects, required)
         walks[("irq." if irq else "") + name] = walk
@@ -159,13 +186,14 @@ def project(ir, source, pack):
     return dict(foreground=fg, handler=irq, walks=walks)
 
 
-def replay(out, runs, device):
+def replay(out, runs, pack):
+    device = pack["device"]
     def ops(xs):
         if not all(re.fullmatch("[a-zA-Z]+", x) for x in xs):
             raise ValueError("invalid operation")
         return "[" + ", ".join("." + x for x in xs) + "]"
 
-    source = """import Solver.Certificate.Transaction
+    source = """import Solver.Certificate.Execution
 import Solver.AxiomGate
 open Solver.Core Solver.Machine.Transaction
 set_option maxRecDepth 8192
@@ -175,14 +203,27 @@ set_option maxHeartbeats 4000000
         raise ValueError("device settings must be boolean")
     if set(runs) != {"base", "release", "reset"}:
         raise ValueError("both deletion checks are required")
+    def register(op):
+        rule = pack["effects"][op]
+        values = [rule[k] for k in ("offset", "width", "value")]
+        if not all(type(x) is int and 0 <= x < 2**64 for x in values) or not rule["width"]:
+            raise ValueError("invalid MMIO register")
+        return "⟨" + ", ".join(map(str, values)) + "⟩"
+
+    if register("notify") != register("ring"):
+        raise ValueError("shutdown must notify the same register")
+    source += f"""
+def registers : Registers :=
+  ⟨{register("ring")}, {register("mute")}, {register("reset")}⟩
+"""
     names = []
     for key, run in runs.items():
         fg, irq = run["foreground"], run["handler"]
         # Fetch, completion write, raise, delivery, reset acknowledgement and terminal state.
         depth = len(fg) + len(irq) + 6
         name = key + "Path"
-        goal = {"base": "s.served && s.freed", "release": "s.published && !s.visible",
-                "reset": "s.freed && s.dmaFault"}[key]
+        goal = {"base": "s.served && s.freed", "release": "s.published && !s.visible && s.bus == .posted",
+                "reset": "s.freed && s.bus == .outstanding"}[key]
         source += f"""
 def {name} : Program :=
   ⟨{ops(fg)}, {ops(irq)}, {json.dumps(device['release_orders'])}, {json.dumps(device['reset_drains'])}⟩
@@ -191,7 +232,36 @@ theorem {name}Witness :
     possible {name} (fun s => {goal}) {depth} (initial {name}) = true := by decide +kernel
 """
         names.extend([name + "Check", name + "Witness"])
+    names.extend(["projectedSafety", "orderedRead", "successfulCompletion",
+                  "staleRead", "lateWrite", "sliceSafety"])
     source += """
+theorem projectedSafety (b : Binding) :
+    noAccessAfterFree (execution b registers basePath) (encode (initial basePath)) (region b) :=
+  execution_safe b registers basePath basePathCheck
+
+theorem orderedRead (b : Binding) {s t : Snapshot}
+    (hr : Reachable (execution b registers basePath) (encode (initial basePath)) s)
+    (hs : (execution b registers basePath).step s
+      (.vis (.dmaRead b.dev b.descriptorIova b.descriptor b.descriptorWidth)) t) :
+    (decode b s).visible = true :=
+  fetch_visible b registers basePath basePathCheck hr hs
+
+theorem successfulCompletion (b : Binding) :
+    ∃ x, Reachable (execution b registers basePath) (encode (initial basePath)) (encode x) ∧
+      (x.served && x.freed) = true :=
+  possible_reachable b registers basePath basePathWitness
+
+theorem staleRead (b : Binding) :
+    ∃ x t, Reachable (execution b registers releasePath) (encode (initial releasePath)) (encode x) ∧
+      x.published = true ∧ x.visible = false ∧
+      (execution b registers releasePath).step (encode x)
+        (.vis (.dmaRead b.dev b.descriptorIova b.descriptor b.descriptorWidth)) t :=
+  stale_fetch b registers releasePath releasePathWitness
+
+theorem lateWrite (b : Binding) :
+    ¬ noAccessAfterFree (execution b registers resetPath) (encode (initial resetPath)) (region b) :=
+  late_write b registers resetPath resetPathWitness
+
 theorem sliceSafety {P : Platform} (M : MachineSemantics P) (init : MachineState P)
     (read : MachineState P → State) (a : Allocation P)
     (h : AllAssumptionsHold (residual M init read basePath a)) :
@@ -201,13 +271,12 @@ theorem sliceSafety {P : Platform} (M : MachineSemantics P) (init : MachineState
 open Lean in
 run_cmd do
   let env ← getEnv
-  for n in [""" + ", ".join("``" + n for n in [*names, "sliceSafety"]) + """] do
+  for n in [""" + ", ".join("``" + n for n in names) + """] do
     unless Klean.constantOk env n do throwError "unexpected axioms in {n}"
 """
     proof = out / "Replay.lean"
     proof.write_text(source)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
-    print("driver_no_access_after_free: ConditionallyMachineVerified; release and reset deletions rejected")
 
 
 def main():
@@ -222,6 +291,13 @@ def main():
         ap.error("use a new external scratch directory")
     out.mkdir(parents=True, exist_ok=False)
     pack = tomllib.loads(args.pack.read_text())
+    inputs = [args.pack, src / pack["source"], src / pack["locking"]["source"],
+              build / ".config", build / "compile_commands.json"]
+
+    def digests():
+        return {str(p): sha256(p.read_bytes()).hexdigest() for p in inputs}
+
+    before = digests()
     cc = json.loads((build / "compile_commands.json").read_text())
 
     def entry(path):
@@ -229,7 +305,7 @@ def main():
 
     lock = pack["locking"]
     path = Path(lock["source"])
-    check_lock(compile_ir(entry(path), src, path, [], out / "lock.ll"), lock)
+    helpers = check_lock(compile_ir(entry(path), src, path, [], out / "lock.ll"), lock)
     path = Path(pack["source"])
     original = (src / path).read_text()
     runs = {}
@@ -245,7 +321,7 @@ def main():
             unit.write_text(text)
             flags.extend(["-iquote", str((src / path).parent)])
         ir = compile_ir(entry(pack["flags_from"]), src, path, flags, out / f"{variant}.ll", unit)
-        run = project(ir, text, pack)
+        run = project(ir, text, unit or src / path, pack)
         if anchor:
             expected = runs["base"]["foreground"].copy()
             expected.remove(variant)
@@ -253,12 +329,18 @@ def main():
                 raise ValueError(f"unexpected projection change: {variant}")
         run["ir_sha256"] = sha256(ir.encode()).hexdigest()
         runs[variant] = run
-    inputs = [args.pack, src / path, src / lock["source"], build / ".config",
-              build / "compile_commands.json", out / "lock.ll"]
-    record = dict(inputs={str(p): sha256(p.read_bytes()).hexdigest() for p in inputs}, runs=runs)
+    replay(out, runs, pack)
+    if before != digests():
+        raise ValueError("source, build or pack changed during replay")
+    record = dict(property="driver_no_access_after_free", unit="projected transaction",
+                  tiers=dict(Extracted=1, LocallyCertified=1, ConditionallyMachineVerified=1,
+                             ClosedForProperty=0),
+                  helper_walks=helpers, inputs=before, runs=runs,
+                  lock_ir_sha256=sha256((out / "lock.ll").read_bytes()).hexdigest(),
+                  replay_sha256=sha256((out / "Replay.lean").read_bytes()).hexdigest())
     (out / "paths.json").write_text(json.dumps(record, indent=2) + "\n")
-    print(runs["base"])
-    replay(out, runs, pack["device"])
+    print(json.dumps(record["tiers"]))
+    print("driver_no_access_after_free passed. Release and reset deletions rejected.")
 
 
 if __name__ == "__main__":

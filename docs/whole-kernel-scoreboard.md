@@ -4,11 +4,13 @@
 
 Measured 2026-12-31 with Clang 19.1.7 and Lean 4.35.0. Each column counts
 evidence for the property and unit in that row. Zero means no proof at
-that tier was produced. The two populations are disjoint.
+that tier was produced. Function, instruction site and transaction counts
+have different units and must be read separately.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Minimal build, [preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 645 | 0 | 0 |
+| Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 15,813 | 0 | 0 |
 | [PVSCSI](../usecases/linux/packs/pvscsi.toml), one projected transaction, no access after free | 1 | 1 | 1 | 0 |
 
 - **Extracted** counts parsed LLVM functions for the compilation database,
@@ -43,34 +45,40 @@ Standalone assembly files are outside this count.
 
 **Atomic ops = 0** counts the LLVM opcodes `atomicrmw`, `cmpxchg` and `fence`.
 The metric excludes atomic loads and stores and inline instructions.
-The extractor recognized 3,455 locked x86 templates. Of these, 3,453
-have canonical sequential checks and two `cmpxchg16b` sites remain open.
-None of these counts establishes concurrent ordering.
+Of 3,455 locked x86 templates, 3,453 have sequential instruction
+proofs and two `cmpxchg16b` sites use the system interface. Concurrent
+atomicity and ordering remain open.
 
-| Assembly result | Sites |
-| --- | ---: |
-| Empty memory clobber | 4,427 |
-| Sequential x86lean | 11,387 |
-| LNSym | 0 |
-| PrivAsmTCB | 6,255 |
+| Assembly result | Through first `callbr` | Full stream |
+| --- | ---: | ---: |
+| Empty memory clobber | 4,194 | 4,427 |
+| Empty register constraint | 70 | 75 |
+| Sequential x86lean | 13,618 | 14,546 |
+| System interface | 1,061 | 1,192 |
+| LNSym | 0 | 0 |
+| PrivAsmTCB | 1,493 | 1,829 |
+| Total | 20,436 | 22,069 |
 
-The [site comparison](../usecases/linux/SUBSYSTEM_REPORT.md#inline-assembly-coverage)
-gained 22 RIP-relative LEA sites over the earlier 11,365 sequential x86
-checks. There are 88 canonical certificates and 2,976 of 5,457 functions
-with sites have no residual site. A clobber alone proves no DMA ordering.
+The assembly command counts 20,240 sites outside `PrivAsmTCB`. Its
+coverage field includes 4,427 empty memory clobbers recognized by syntax.
+For the stricter **LocallyCertified** column, the sweep requires each
+site's canonical instruction references to resolve to audited theorems.
+That leaves 15,813 sites backed by 124 distinct certificates. A compiler
+clobber alone gives no DMA ordering proof. Of 5,457 functions with sites,
+4,662 have no residual site in the assembly command's classification.
 
-The sweep assigns one primary category to each residual site using
-the lowering reason, then instruction text. Categories are disjoint for
-accounting. All 22,069 sites still require binding to the final binary.
+The sweep reads the solver's debt assignment for each residual site.
+The first five rows partition all 1,829 residuals. The last row overlaps
+every category because canonical replay leaves final binary binding open.
 
-| Primary debt | Sites | Next obligation |
+| Debt | Sites | Next obligation |
 | --- | ---: | --- |
-| ControlFlowLiftingDebt | 2,675 | Calls, branching assembly and alternatives |
-| IsaContractDebt | 1,498 | Operand constraints, fences and remaining instruction effects |
-| MissingInterruptSemantics | 953 | Interrupt flags, mask and restore |
-| MissingPrivilegeSemantics | 646 | Control registers, MSRs and privileged effects |
-| MissingDeviceSemantics | 340 | Port I/O transitions |
-| MissingBinaryBinding | 143 | Unsupported target or unresolved empty template |
+| ControlFlowLiftingDebt | 394 | Branching assembly and alternatives |
+| IsaContractDebt | 1,025 | Operand constraints, decoding and remaining instruction effects |
+| MissingInterruptSemantics | 2 | Interrupt acceptance and restore |
+| MissingPrivilegeSemantics | 65 | Privileged register effects |
+| MissingDeviceSemantics | 343 | Port I/O transitions |
+| MissingBinaryBinding | 22,069 | Link final instruction bytes, operands and relocations |
 
 ## P5 transaction and trust boundary
 
@@ -84,33 +92,54 @@ The replay follows a successful non-read/write submission through the
 queue, a handler unmapping the buffers, recording success, calling
 `scsi_done` and advancing the consumer index, and removal
 through shutdown and coherent ring-state reclamation. It follows LLVM
-successors, selects effects using inline debug locations and checks
-lock pointer and saved flag pairing. The compiled lock helpers supply
-evidence for flag save, CLI, locked compare-exchange, unlock and STI.
-Mask nesting is independent of software preemption.
+successors, resolves each inlined location against its own debug file,
+and checks lock pointer and saved flag pairing. Returning paths through
+the compiled helpers supply flag save, CLI, locked compare-exchange,
+unlock and conditional STI evidence. The replay treats nested masks
+independently of software preemption. It checks the width, offset and
+value of both doorbells, interrupt masking and the reset command.
 
-The projection explores foreground execution interleaved with a posted
-doorbell, autonomous DMA fetch and completion write, interrupt raise,
-delivery and a non-nesting handler. Removal detaches the handler and
-waits for reset acknowledgement. Exhausting the search budget fails
-verification. A separate witness reaches reclamation after consumption.
+The [transaction execution](../solver/Solver/Certificate/Execution.lean)
+emits Core labels for CPU and handler memory effects, release, posted
+MMIO, autonomous descriptor fetch and completion write, IRQ raise,
+delivery and reset acknowledgement. A second notification of the same
+producer index adds no request. A mask write may leave an interrupt pending.
+Detachment prevents later delivery. Device progress can occur between CPU
+steps, even during a masked interval. The search fails on exhaustion.
 
-`driver_no_access_after_free` excludes CPU, handler and DMA accesses
-overlapping the reclaimed physical region. It composes two invariants
-over the same `MachineSemantics`. The software contract binds the
-projection, aliasing, reclamation and visible accesses to the path.
-`verified_implementation` removes this premise only with an exact
-`ContractSatisfied` proof. Device behavior remains a `deviceSpec`
-premise. LLVM path feasibility and effect completeness, compiler and
-binary correspondence, flag restoration, release ordering, address
-translation, reset drain and interrupt routing remain refinement
-obligations. The replay covers one coherent allocation and one request.
+Lean checks three executions from the same pack and separate LLVM modules.
 
-The script recompiles two scratch copies. Deleting `dma_wmb()` permits
-publication before visibility in the projection. Deleting the shutdown
-reset permits a DMA access after reclamation. Lean requires both checker
-rejections and corresponding witnesses. These injected faults provide
-no evidence of an upstream defect.
+| Source | Machine result |
+| --- | --- |
+| Unmodified | All reachable fetches observe publication. A trace completes the handler and reclaims the region. No CPU, handler or DMA access overlaps the freed region. |
+| Delete `dma_wmb()` | Replay fails. A reachable DMA read can fetch the descriptor before visibility. This violates publication ordering. |
+| Delete the shutdown reset | Replay fails. A reachable DMA write overlaps the reclaimed region, directly refuting `noAccessAfterFree`. |
+
+The two mutations are scratch copies. Neither is an upstream finding.
+
+### Scope of the proof
+
+For the projected instruction stream, `implementation` proves the precise
+`ContractSatisfied` obligation and `device_spec` checks the response relation.
+`possible_reachable` lifts successful witness searches to Core traces.
+`delivery_eligible` checks the single routed vector against interrupt
+eligibility and CPU masking. `descriptor_byte` realizes visible and pending
+bytes in the device memory semantics under clean initial queues. This
+existence theorem leaves the full multi-byte memory refinement open.
+
+For a concrete driver machine, `driver_no_access_after_free` composes CPU
+and DMA invariants over the same reachable states. Its residual list
+requires software refinement and a separate `deviceSpec`. The indexed
+closure theorem `checkClosure_discharge` removes one software slot only
+with a proof for the exact machine, initial state and contract. Every
+other active premise remains, even when names coincide.
+
+The slice tracks one coherent region, one request, one foreground CPU
+and a non-nesting handler. Physical addresses and IOVAs are symbolic.
+The program projection, path feasibility, access completeness, allocation
+and translation binding, interrupt routing and flag restoration, device
+ordering, reset drain and correspondence to linked bytes remain external.
+The theorem does not establish closure for the Linux binary.
 
 ## Reproduce
 
@@ -128,7 +157,9 @@ python3 usecases/linux/scripts/driver.py --source-dir "$SOURCE" --build-dir "$BU
   --work-dir "$WORK/driver"
 ```
 
-The sweep checks function identities, cold and warm replay totals, ordered
-site hashes and debt reconciliation before writing `summary.json`.
-The transaction output includes `paths.json` with CFG walks and digests,
-the LLVM modules and the temporary Lean replay.
+The sweep checks function identities, cold and warm graph hashes, proof
+counts, ordered site hashes and per-instruction receipts before writing
+`summary.json`. Read `tiers` for functions and `assembly.tiers` for sites.
+The transaction writes `paths.json` only after the Lean audit succeeds.
+It records its own tiers, helper and driver CFG walks and digests for
+inputs, generated LLVM modules and the temporary proof.

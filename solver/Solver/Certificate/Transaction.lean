@@ -8,7 +8,7 @@ open Solver.Core Solver.EndToEnd
 
 inductive Op where
   | mask | lock | unlock | restore | write | release | publish | ring
-  | read | consume | stop | drainIrq | reset | reclaim
+  | read | consume | stop | mute | drainIrq | notify | reset | reclaim
   deriving DecidableEq, Repr
 
 structure Program where
@@ -65,6 +65,9 @@ private def execute (p : Program) (inIrq : Bool) (s : State) : Op → State
   | .consume => { s with served := s.served || inIrq
                          cpuFault := s.cpuFault || s.freed || (inIrq && s.locks == 0) }
   | .stop => { s with stopping := true }
+  -- A mask write need not cancel an already raised interrupt. A second
+  -- doorbell for the same producer index adds no new request.
+  | .mute | .notify => s
   | .drainIrq => { s with detached := true }
   | .reset => { s with resetting := true }
   | .reclaim => { s with freed := true, cpuFault := s.cpuFault || s.freed }
@@ -119,7 +122,7 @@ def touches {P : Platform} (a : Allocation P) : Label → Prop
 variable {P : Platform} (M : MachineSemantics P) (init : MachineState P)
   (read : MachineState P → State) (p : Program) (a : Allocation P)
 
-private def autonomous : Label → Bool
+def autonomous : Label → Bool
   | .vis (.dmaRead ..) | .vis (.dmaWrite ..) | .vis (.dmaCompletion ..)
   | .vis (.irqRaise ..) | .vis (.irqDeliver ..) | .vis (.iommuInvalidate ..) => true
   | _ => false

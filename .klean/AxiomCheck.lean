@@ -1,6 +1,6 @@
 import Solver.AxiomGate
 import Solver.Core
-import Solver.Certificate.Transaction
+import Solver.Certificate.Execution
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
 import Solver.Lifecycle.Machine
@@ -55,6 +55,17 @@ open Lean
     ``Solver.Machine.Transaction.reachable_safe,
     ``Solver.Machine.Transaction.driver_no_access_after_free,
     ``Solver.Machine.Transaction.verified_implementation,
+    ``Solver.EndToEnd.checkClosure_discharge,
+    ``Solver.Machine.Transaction.decode_encode,
+    ``Solver.Machine.Transaction.implementation,
+    ``Solver.Machine.Transaction.device_spec,
+    ``Solver.Machine.Transaction.execution_safe,
+    ``Solver.Machine.Transaction.possible_reachable,
+    ``Solver.Machine.Transaction.stale_fetch,
+    ``Solver.Machine.Transaction.late_write,
+    ``Solver.Machine.Transaction.delivery_eligible,
+    ``Solver.Machine.Transaction.fetch_visible,
+    ``Solver.Machine.Transaction.descriptor_byte,
     ``Solver.Machine.Interrupt.raise_pending,
     ``Solver.Machine.Interrupt.delivery_requires,
     ``Solver.Machine.Interrupt.blocked_raise,

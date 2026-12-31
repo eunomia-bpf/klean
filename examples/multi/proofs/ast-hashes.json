@@ -1,5 +1,7 @@
 {"functions":
- [{"name": "add_u32", "hash": "12249108316105591159"},
-  {"name": "add_one", "hash": "11865885492603875830"},
-  {"name": "hex_nibble", "hash": "3272573857017847230"},
-  {"name": "hex_plus_one", "hash": "12411699014960152295"}]}
+ [{"target": "src/add.c", "name": "add_u32", "hash": "7690343315321125364"},
+  {"target": "src/add.c", "name": "add_one", "hash": "12429083072625228724"},
+  {"target": "src/hex.c", "name": "hex_nibble", "hash": "4990283904596355553"},
+  {"target": "src/hex.c",
+   "name": "hex_plus_one",
+   "hash": "9139035449053280324"}]}

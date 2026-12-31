@@ -37,6 +37,36 @@ Re-extracting C programs needs the proofcert exporter built as above plus
 `gcc`/`g++` and `python3`; generated `Klean/Testing/*{Src,Prog,Names}.lean`
 modules are committed.
 
+## Verify C directly in CI
+
+After the build, run the ring-buffer example from the repository root.
+
+```sh
+export KLEAN_ROOT="$PWD"
+(cd examples/ring && "$KLEAN_ROOT/.lake/build/bin/klean" verify --config .klean.toml)
+```
+
+The [ring example](examples/ring) proves the return value and absence of
+undefined behavior for `ring_count` on all 32-bit inputs. For a power-of-two
+capacity and a mask of `capacity - 1`, the result is the wrapped distance
+modulo capacity. The C harness tests empty, full and wraparound cases.
+Its Lean contract checks the entry signature. Run
+`lake env bash examples/ring/test.sh` to compile the harness and exercise
+verification, stale hashes, failed updates and coverage checks.
+
+Run `verify` from the C project root. Keep the config, handwritten Lean proofs
+and `proofs/ast-hashes.json` in version control. Generated modules stay under
+`.klean/work/verify/`. The summary in `klean-summary.md` counts functions
+referenced by theorem statements in each target. The
+[multi-file example](examples/multi) demonstrates interface checks.
+
+For an intentional C change or migration from the old arity-only hashes,
+run `klean verify --config .klean.toml --update-store` locally and review the
+hash changes. Each entry now includes the target path and a fingerprint of
+the typed function body and declarations. The store is replaced only after
+the proofs and audit pass. In CI, omit `--update-store` to check the recorded
+hashes.
+
 ## License
 
 Apache-2.0. See `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`.

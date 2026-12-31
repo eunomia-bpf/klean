@@ -11,6 +11,9 @@ import tempfile
 
 import verify
 
+sys.path.insert(0, str(verify.PACKAGE))
+from cross_config import replay
+
 # Keep the optional files last so the common hashes retain their database indices.
 SOURCES = ("kernel/seccomp.c", "kernel/fork.c", "fs/open.c", "fs/read_write.c",
            "mm/memory.c", "mm/page_alloc.c")
@@ -66,6 +69,34 @@ def sample(entries, src, build, work, sources=None):
     return [selected[path] for path in wanted]
 
 
+def probe_flags(entry, build):
+    # Remove the original output and input before reusing the Kbuild options.
+    args = shlex.split(verify.replay_command(entry, build))
+    source = (build / entry["file"]).resolve()
+    if args[-4:-2] != ["-c", "-o"] or (build / args[-1]).resolve() != source:
+        raise ValueError("expected Kbuild suffix -c -o output input")
+    return args[:-4]
+
+
+def bounds(src, work, flags):
+    # Kbuild derives SPINLOCK_SIZE and NR_CPUS_BITS from kernel/bounds.c.
+    # A stale size can invalidate the page table descriptor layout.
+    asm = subprocess.check_output([*flags, "-S", "-o", "-", src / "kernel/bounds.c"],
+                                  text=True)
+    constants = {}
+    for line in asm.splitlines():
+        fields = line.split()
+        if len(fields) >= 3 and fields[0] == ".ascii" and fields[1].startswith('"->'):
+            constants[fields[1][3:]] = int(fields[2].lstrip("$"))
+    if "SPINLOCK_SIZE" not in constants:
+        raise ValueError("missing spinlock size in kernel bounds")
+    header = work / "include/generated/bounds.h"
+    header.write_text("#ifndef __LINUX_BOUNDS_H__\n#define __LINUX_BOUNDS_H__\n" +
+                      "".join(f"#define {k} {v}\n" for k, v in constants.items()) +
+                      "#endif\n")
+    return constants
+
+
 def delta(base, current):
     common = base.keys() & current.keys()
     return {"added": len(current.keys() - common), "removed": len(base.keys() - common),
@@ -77,6 +108,7 @@ def main():
     parser.add_argument("--linux-src", type=Path, required=True)
     parser.add_argument("--build-dir", type=Path, required=True)
     parser.add_argument("--jobs", type=int, choices=range(1, 5), default=2)
+    parser.add_argument("--lean", action="store_true", help="prove the extracted lock traces")
     args = parser.parse_args()
     src, build = args.linux_src.resolve(), args.build_dir.resolve()
     verify.check_source(src)
@@ -84,23 +116,35 @@ def main():
     baseline = verify.check_config(build, "minimal-boot")
     db = json.loads((build / verify.CONFIG["compile_commands"]).read_text())
     clang = subprocess.check_output(["clang", "--version"], text=True).splitlines()[0]
-    for profile in verify.PIN["fragments"]:
+    reports = []
+    profiles = list(verify.PIN["fragments"])
+    profiles.remove("minimal-boot")
+    for profile in ["minimal-boot", *profiles]:
         with tempfile.TemporaryDirectory(prefix="klean-sample-") as temp:
             work = Path(temp)
             config = configure(src, build, work, profile, clang)
             options = verify.settings(work / ".config")
             sources = SOURCES + (BPF_SOURCES if options.get("CONFIG_BPF_SYSCALL") == "y" else ())
+            entries = sample(db, src, build, work, sources)
+            flags = probe_flags(entries[0], build)
+            config["bounds"] = bounds(src, work, flags)
+            locks = replay.extract(work, options, [*flags, "-c", "-o", "locks.o",
+                                                   str(replay.HERE / "locks.c")])
+            reports.append(locks)
             hashes = {}
             result = verify.analyze(src, build, work, args.jobs,
-                                    entries=sample(db, src, build, work, sources), hashes=hashes)
+                                    entries=entries, hashes=hashes)
             if profile == "minimal-boot":
                 base_options, base_hashes = options, hashes
             print(json.dumps({
-                "scope": "fixed-sample", "sources": sources, "commit": verify.PIN["commit"],
+                "scope": "fixed-sample", "locks": locks, "sources": sources,
+                "commit": verify.PIN["commit"],
                 "build_config_sha256": baseline["config_sha256"], "clang": clang, **config,
                 "options_vs_minimal": delta(base_options, options),
                 "functions_vs_minimal": delta(base_hashes, hashes), **result,
             }), flush=True)
+    if args.lean:
+        replay.prove(reports)
 
 
 if __name__ == "__main__":

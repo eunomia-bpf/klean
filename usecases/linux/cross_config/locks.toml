@@ -1,0 +1,39 @@
+# Non-RT uses the same callee for both lock types. Resolve by argument.
+sleep = ["schedule"]
+forbid_while = ["raw", "irq", "plain"]
+
+[resources.raw]
+acquire = "_raw_spin_lock"
+release = "_raw_spin_unlock"
+
+[resources.plain]
+acquire = "_raw_spin_lock"
+release = "_raw_spin_unlock"
+
+[resources.irq]
+acquire = "x86Cli"
+release = "x86Sti"
+
+[preempt_rt]
+forbid_while = ["raw", "irq"]
+
+[preempt_rt.resources.plain]
+acquire = "rt_spin_lock"
+release = "rt_spin_unlock"
+may_sleep = true
+
+[probes.spin_then_raw]
+params = ["raw", "plain"]
+trace = ["acq:plain", "acq:raw", "rel:raw", "rel:plain"]
+
+[probes.raw_then_spin]
+params = ["raw", "plain"]
+trace = ["acq:raw", "acq:plain", "rel:plain", "rel:raw"]
+
+[probes.irq_then_spin]
+params = ["plain"]
+trace = ["acq:irq", "acq:plain", "rel:plain", "rel:irq"]
+
+[probes.raw_sleep]
+params = ["raw"]
+trace = ["acq:raw", "sleep", "rel:raw"]

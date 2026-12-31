@@ -4,4 +4,7 @@
   {"target": "src/hex.c", "name": "hex_nibble", "hash": "4990283904596355553"},
   {"target": "src/hex.c",
    "name": "hex_plus_one",
-   "hash": "9139035449053280324"}]}
+   "hash": "9139035449053280324"}],
+ "contexts":
+ [{"target": "src/add.c", "hash": "5924930277065851056"},
+  {"target": "src/hex.c", "hash": "3231621573626346509"}]}

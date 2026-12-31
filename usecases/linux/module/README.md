@@ -74,8 +74,13 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
   Lean proves that once removal adds the bias, even a caller that read
   the old count earlier cannot acquire a new pin. Only the last unpin
   during removal selects the wake path. Every return has zero outstanding
-  pins. A second proof follows a contended wait to completion. Reversing
+  pins. A concrete proof follows a contended wait to completion. Reversing
   just the first wait test gives a return with one outstanding pin.
+  Each update uses 32-bit addition. The invariant proves that the signed
+  result stays in range. In the inspected x86-64 `vmlinux`, the three
+  wait branches use `jo` or `jno` after comparing zero against the loaded
+  word. Lean proves that signed overflow in this subtraction is equivalent
+  to a drained counter. The instruction mapping was checked manually.
 - **Negative builds.** `TEST_LEAK` skips the final free. `TEST_SLEEP` moves
   the helper under the IRQ-saving spinlock inside RCU. Lean proves each
   compiled projection matches its intended fault and fails acceptance.
@@ -84,10 +89,10 @@ require reviewing the IR and updating the contracts in `snapshot.toml`.
 
 ## Trust boundary
 
-`Replay.lean` records the projected evidence and names each module build theorem with the
-SHA-256 of its artifact. AxiomGate checks 25 standalone statements and six
-fresh projection theorems. Only after replay and a final digest comparison
-does the script write `verified.sha256`. Keep the digest with a trusted
+`Replay.lean` records the projected evidence and names each module build
+theorem with the SHA-256 of its artifact. AxiomGate checks 27 standalone
+statements and six fresh projection theorems. Only after replay and a final
+digest comparison does the script write `verified.sha256`. Keep the digest with a trusted
 build record. It identifies the checked bytes and does not authenticate
 their origin.
 

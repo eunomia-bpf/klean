@@ -32,7 +32,8 @@ def check(project):
 #define RESULT (VALUE)
 """)
     (build / "forced header.h").write_text("#define READY 1\n")
-    (project / "entry.c").write_text("#include <value.h>\nint main(void) { return RESULT; }\n")
+    (project / "source.c").write_text("#include <value.h>\nint main(void) { return RESULT; }\n")
+    (project / "entry.c").symlink_to("source.c")
     (build / "entry.c").write_text("int main(void) { return 42; }\n")
     (project / "proofs").mkdir()
     (project / "proofs/Specs.lean").write_text("""
@@ -57,12 +58,12 @@ theorem entry : VerifyBundle.Entry.EntrySrc.fn_main.fnParams.length = 0 := rfl
     quoted = {"directory": str(build), "file": str(project / "entry.c"),
               "command": shlex.join(argv)}
     # Equivalent spellings and an explicit C language still describe one unit.
-    absolute = [*argv[:argv.index("../entry.c")], "-x", "c", "--", str(project / "entry.c")]
+    absolute = ["clang", *argv[1:argv.index("../entry.c")], "-x", "c", "--", str(project / "entry.c")]
     db.write_text(json.dumps([other, quoted, dict(entry, arguments=absolute)]))
     verify()
 
     # The same basename in the compilation directory is a different source.
-    wrong = [("entry.c" if arg == "../entry.c" else arg) for arg in argv]
+    wrong = ["entry.c" if arg == "../entry.c" else arg for arg in argv]
     db.write_text(json.dumps([dict(entry, arguments=wrong)]))
     verify(failure="compiler input entry.c does not match file ../entry.c")
     (project / "compile_commands.json").symlink_to(db)
@@ -72,11 +73,10 @@ theorem entry : VerifyBundle.Entry.EntrySrc.fn_main.fnParams.length = 0 := rfl
     (project / "compile_commands.json").unlink()
 
     # A file named only as an option operand cannot supply the primary input.
-    (build / "alias.c").symlink_to(project / "entry.c")
     for args, message in [
         (["cc", "-include", "../entry.c", "-c", "entry.c"], "does not match file"),
         (["cc", "-c", "entry.c", "-o", "../entry.c"], "does not match file"),
-        (["cc", "-c", "alias.c"], "does not match file"),
+        (["cc", "-c", "../source.c"], "does not match file"),
         (["cc", "-c", "../entry.c", "entry.c"], "multiple source inputs"),
         (["cc", "-c", "../entry.c", "../entry.c"], "multiple source inputs"),
         (["cc", "-MF", "../entry.c", "-c"], "missing source input"),

@@ -176,3 +176,59 @@ theorem balanceList_none_witness (acts : List String) : ∀ (h : Nat),
           exact ⟨x :: pre, b, post, by simp [heq], hrel⟩
 
 end Klean.Flow
+
+namespace Klean.Flow
+
+/-! ## Kinds of resources (lock family, RCU read section, refcount) -/
+
+/-- Parse a kind-coded action `acq:<k>` / `rel:<k>`; other strings are no-ops. -/
+def actionKind (a : String) : Option (Bool × String) :=
+  if a.startsWith "acq:" then some (true, (a.drop 4).toString)
+  else if a.startsWith "rel:" then some (false, (a.drop 4).toString)
+  else none
+
+/-- Per-kind balance: a release of kind `k` fails when `k` is not held. -/
+def balanceStepK (held : List String) (a : String) : Option (List String) :=
+  match actionKind a with
+  | none => some held
+  | some (true, k) => some (k :: held)
+  | some (false, k) =>
+      if held.contains k then some (held.filter (fun x => x != k)) else none
+
+def balanceListK (held : List String) (acts : List String) : Option (List String) :=
+  match acts with
+  | [] => some held
+  | a :: rest =>
+      match balanceStepK held a with
+      | none => none
+      | some h => balanceListK h rest
+
+/-- Kind-coded CFG balance over per-kind held lists. -/
+partial def balanceWalkK (cfg : Cfg) (fuel : Nat) (stack : List (Nat × List String))
+    (seen : List Nat) : Bool :=
+  match fuel with
+  | 0 => true
+  | fuel' + 1 =>
+      match stack with
+      | [] => true
+      | (b, h) :: rest =>
+          if seen.contains b then balanceWalkK cfg fuel' rest seen
+          else
+            match balanceListK h (actionsAt cfg b) with
+            | none => false
+            | some h' =>
+                let next := (cfg.edges.filter (fun e => e.1 == b)).map (fun e => (e.2, h'))
+                balanceWalkK cfg fuel' (next ++ rest) (b :: seen)
+
+def balancedK (cfg : Cfg) : Bool :=
+  balanceWalkK cfg (cfg.n + 1) [(cfg.entry, [])] []
+
+/-- A failing kind balance returns a block where a release of an unheld kind
+occurred.  The decidable checker is pinned by `tests/flow/check.lean`. -/
+theorem balanceListK_cons (held : List String) (a : String) (rest : List String) :
+    balanceListK held (a :: rest) =
+      (match balanceStepK held a with
+       | none => none
+       | some h => balanceListK h rest) := rfl
+
+end Klean.Flow

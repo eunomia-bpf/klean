@@ -312,4 +312,152 @@ theorem tso_handler_forward (ports : Interrupt.Ports (platform P .x86Tso))
     rw [← remote]
     exact Step.load (dom := .normal) (o := .none) t trivial trivial x
 
+/-- A conservative per-CPU trace check. A later write invalidates an
+earlier fence, even when the write came from an interrupt handler.
+CPU fences alone never establish outbound device visibility. -/
+def outstanding (m : MemoryModel) (x : PhysAddr) (pending : List CpuId) :
+    Label → List CpuId
+  | .vis (.memWrite c _ a 1 _ o) =>
+    if m = .x86Tso ∧ o = .seqCst then pending.filter (· != c)
+    else if x = a ∧ (m = .device ∨ m = .x86Tso) then pending.insert c else pending
+  | .vis (.atomicRMW c a 1 _ _ _) =>
+    if m = .x86Tso then pending.filter (· != c)
+    else if x = a ∧ m = .device then pending.insert c else pending
+  | .vis (.fence c o) =>
+    match o with
+    | .dmaWmb => pending.filter (· != c)
+    | .smpMb | .hwFence | .mfence | .seqCst =>
+      if m = .device then pending else pending.filter (· != c)
+    | _ => pending
+  | _ => pending
+
+/-- Only meaningful for a trace of the byte semantics. Silent propagation
+can empty a queue before the next fence, so failure is inconclusive. -/
+def checkDrained (m : MemoryModel) (x : PhysAddr) (tr : Trace) : Bool :=
+  (tr.foldl (outstanding m x) []).isEmpty
+
+/-- A handler can invalidate a preceding DMA barrier. A barrier on
+another CPU, a CPU fence or register readback cannot republish its store. -/
+theorem handler_publication (c j : CpuId) (d : DeviceId) (v : Nat)
+    (x reg : PhysAddr) (b r : UInt64) (other : j ≠ c) :
+    let tr : Trace := [.vis (.fence c .dmaWmb), .vis (.irqRaise d v),
+      .vis (.irqDeliver c v), .vis (.memWrite c .normal x 1 b .none), .vis (.irqReturn c v),
+      .vis (.fence j .dmaWmb), .vis (.fence c .mfence), .vis (.mmioRead c d reg 1 r)]
+    checkDrained .device x tr = false ∧
+      checkDrained .device x (tr ++ [.vis (.fence c .dmaWmb)]) = true := by
+  simp [checkDrained, outstanding, List.insert, Ne.symm other]
+
+/-- The device publication queue can only grow in the device profile. -/
+def QueueBound (m : MemoryModel) (q : Queues) (j : CpuId) (x : PhysAddr) (pending : List CpuId) :
+    Prop :=
+  (j ∉ pending → ∀ b, (x,b) ∉ q.stores j) ∧
+    (j ∉ pending ∨ m ≠ .device → x ∉ q.dirty j)
+
+private theorem bound_commit {j c : CpuId} {x y : PhysAddr} {b : UInt8} {p : List CpuId}
+    (h : QueueBound m s.memorySys j x p) :
+    QueueBound m (commit s c y b).memorySys j x (if x = y ∧ m = .device then p.insert c else p) := by
+  by_cases dev : m = .device
+  · subst m
+    by_cases hj : j = c <;> by_cases hx : x = y <;>
+      simp [QueueBound, commit, put, hj, hx] at h ⊢ <;> grind
+  · simpa [QueueBound, commit, dev] using h
+
+private theorem tso_commit {s : State P .x86Tso} {j c : CpuId} {x y : PhysAddr}
+    {b : UInt8} {p : List CpuId} (h : QueueBound .x86Tso s.memorySys j x p)
+    (drain : s.memorySys.stores c = []) :
+    QueueBound .x86Tso (commit s c y b).memorySys j x (p.filter (· != c)) := by
+  simp [QueueBound, commit] at h ⊢
+  grind
+
+theorem outstanding_step {l : Label} (hs : Step P m s l t)
+    {j : CpuId} {x : PhysAddr} {p : List CpuId} (h : QueueBound m s.memorySys j x p) :
+    QueueBound m t.memorySys j x (outstanding m x p l) := by
+  cases hs with
+  | load | mmioRead | postWrite | complete => exact h
+  | @rmw c _ _ _ _ y b drain =>
+    by_cases tso : m = .x86Tso
+    · subst m
+      simpa [outstanding] using tso_commit (y := y) (b := b) h drain
+    · simpa [outstanding, tso] using bound_commit (c := c) (y := y) (b := b) h
+  | @store c _ _ _ _ _ y b drain =>
+    split
+    · rename_i sc
+      by_cases tso : m = .x86Tso
+      · subst m
+        simpa [outstanding, sc] using tso_commit (y := y) (b := b) h (drain sc)
+      · simpa [outstanding, tso] using bound_commit (c := c) (y := y) (b := b) h
+    · rename_i weak
+      unfold issue
+      split
+      · rename_i tso
+        subst m
+        by_cases hj : j = c <;> by_cases hx : x = y <;>
+          simp [QueueBound, outstanding, weak, hx, put, hj] at h ⊢ <;> grind
+      · rename_i notTso
+        simpa [outstanding, notTso] using bound_commit (c := c) (y := y) (b := b) h
+  | @propagate c y b tail _ _ fifo =>
+    refine ⟨?_, h.2⟩
+    intro clear z hz
+    apply h.1 clear z
+    by_cases hj : j = c
+    · subst j
+      rw [fifo]
+      exact List.mem_cons_of_mem _ (by simpa [put] using hz)
+    · simpa [put, hj] using hz
+  | @publish c pre y post _ _ dirty =>
+    refine ⟨h.1, ?_⟩
+    intro clear hx
+    apply h.2 clear
+    by_cases hj : j = c
+    · subst j
+      rw [dirty]
+      simp [put] at hx ⊢
+      grind
+    · simpa [put, hj] using hx
+  | @fence c o _ _ ready =>
+    by_cases dev : m = .device <;> cases o <;>
+      simp [fenceReady, outstanding, QueueBound, dev] at ready h ⊢ <;> grind
+
+/-- Other subsystems may change RAM but cannot manufacture a successful
+CPU memory event or insert unlabelled stores into the two queues. -/
+def QueueFrame (M : MachineSemantics (platform P m)) : Prop :=
+  ∀ s l t, M.step s l t → Step P m s l t ∨
+    (t.memorySys.stores = s.memorySys.stores ∧ t.memorySys.dirty = s.memorySys.dirty ∧
+      ∀ e, l = .vis e → e.category ≠ .cpuMem)
+
+theorem outstanding_sound {M : MachineSemantics (platform P m)}
+    (frame : QueueFrame (P := P) (m := m) M) {tr : Trace} (steps : Steps M s tr t)
+    (clean : DrainedAt s.memorySys a)
+    (checked : checkDrained m a tr = true) :
+    DrainedAt t.memorySys a := by
+  intro j
+  have aux (p : List CpuId) (h : QueueBound m s.memorySys j a p) :
+      QueueBound m t.memorySys j a (tr.foldl (outstanding m a) p) := by
+    clear checked clean
+    induction steps generalizing p with
+    | refl => exact h
+    | @step u v _ l _ hs _ ih =>
+      apply ih
+      rcases frame u l v hs with mem | ⟨stores, dirty, other⟩
+      · exact outstanding_step mem h
+      have keep : j ∉ outstanding m a p l → j ∉ p := by
+        cases l with
+        | tau => exact id
+        | vis e =>
+          have ne := other e rfl
+          cases e <;> first | exact id | exact (ne rfl).elim
+      exact ⟨fun hp => stores.symm ▸ h.1 (keep hp),
+        fun hp => dirty.symm ▸ h.2 (hp.imp_left keep)⟩
+  have bound := aux [] ⟨fun _ => (clean j).1, fun _ => (clean j).2⟩
+  simp [checkDrained] at checked
+  rw [checked] at bound
+  exact ⟨bound.1 (by simp), bound.2 (.inl (by simp))⟩
+
+theorem irq_frame {l : Label} (hs : Step P m s l t) : t.irq = s.irq := by
+  cases hs <;> try rfl
+  split
+  · rfl
+  · unfold issue
+    split <;> rfl
+
 end Solver.Machine.Memory

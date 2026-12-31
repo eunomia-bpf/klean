@@ -125,4 +125,46 @@ theorem memory_frame {l : Label} (h : Step p s l t) :
     t.memory = s.memory ∧ t.memorySys = s.memorySys := by
   cases h <;> exact ⟨rfl, rfl⟩
 
+theorem non_memory {e : Event} (h : Step p s (.vis e) t) : e.category ≠ .cpuMem := by
+  cases h <;> exact fun h => nomatch h
+
+/-- Each CPU's active handlers are strictly ordered, innermost first.
+A pending bit is not a frame, including when a vector is raised again. -/
+def Nested (q : Controller) : Prop :=
+  ∀ c, (q.inService c).Pairwise (fun v w => q.priority w < q.priority v)
+
+theorem nested_step {l : Label} (h : Step p s l t) (ordered : Nested s.irq) :
+    Nested t.irq := by
+  intro j
+  cases h with
+  | raise => exact ordered j
+  | @deliverIRQ i _ _ hd =>
+    by_cases eq : j = i
+    · subst j
+      simp only [deliver, switch, ↓reduceIte, List.pairwise_cons]
+      obtain ⟨_, _, _, ⟨_, _, _, higher⟩, _⟩ := hd
+      exact ⟨higher, ordered i⟩
+    · simpa [deliver, switch, eq] using ordered j
+  | returnIRQ i _ _ _ top =>
+    by_cases eq : j = i
+    · subst j
+      have prev := ordered i
+      rw [top] at prev
+      simpa [switch] using (List.pairwise_cons.mp prev).2
+    · simpa [switch, eq] using ordered j
+
+/-- A shared machine may interleave unrelated execution on any CPU.
+Such steps must preserve the service stacks and priority mapping. -/
+theorem nested_reachable {M : MachineSemantics (platform P)} (p : Ports P)
+    (frame : ∀ s l t, M.step s l t → Step p s l t ∨
+      (t.irq.inService = s.irq.inService ∧ t.irq.priority = s.irq.priority))
+    (initial : Nested s.irq) (hr : Reachable M s t) : Nested t.irq := by
+  refine Reachable.invariant_induction (Inv := fun u => Nested u.irq) initial ?_ t hr
+  intro u l w hu hs
+  rcases frame u l w hs with irq | ⟨stacks, priority⟩
+  · exact nested_step irq hu
+  · unfold Nested
+    rw [stacks, priority]
+    exact hu
+
 end Solver.Machine.Interrupt

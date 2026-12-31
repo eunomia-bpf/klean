@@ -481,6 +481,36 @@ theorem interleaved_link {pairs : List (Fn × Fn)} (h : InterleavedRefinement pa
   frame s l t hs := (old holds).frame s l t (h ctx hs)
   covered s l t hs := (old holds).covered s l t (h ctx hs)
 
+open Solver.Machine in
+/-- The old implementation supplies the protocol and hardware proofs.
+A mixed prefix may change versions on any CPU. The suffix can include
+resumptions of earlier calls as well as independent device actions. -/
+def RetirementRefinement (pairs : List (Fn × Fn)) : Prop :=
+  ∀ {Q : Platform} {m : Memory.MemoryModel} {N : Nat}
+    (ctx : InstructionContext (Memory.platform (Interrupt.platform Q) m))
+    (ports : Interrupt.Ports (Memory.platform Q m))
+    (a : Lifecycle.Accounting (Memory.platform (Interrupt.platform Q) m) N)
+    (residual : List Assumption), AllAssumptionsHold residual →
+    (AllAssumptionsHold residual →
+      Lifecycle.Link (interleave ctx pairs false) a ∧
+      Lifecycle.HardwareFrame ports (interleave ctx pairs false) a ∧
+      Lifecycle.OrderFrame ports (interleave ctx pairs false)) →
+    ∀ {start s t before after}, a.project start = Lifecycle.init N →
+      Interrupt.Nested start.irq →
+      Steps (interleave ctx pairs true) start before s →
+      Steps (interleave ctx pairs true) s after t →
+      ∀ (i : Fin N), a.slot s i = .freed →
+      ∀ (x : PhysAddr), a.overlaps i x 1 → Memory.DrainedAt start.memorySys x →
+      Memory.checkDrained m x before = true →
+      Interrupt.Nested t.irq ∧ (∀ l ∈ after, ¬ a.access i l) ∧
+        Memory.Stable t x (s.memory x) (Memory.dmaView s x)
+
+theorem retirement_refinement {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs) :
+    RetirementRefinement pairs := by
+  intro Q m N ctx ports a residual holds old start s t before after initial nested prior later
+  exact Lifecycle.checked_retirement ports a residual holds old initial nested
+    (interleaved_trace h ctx prior) (interleaved_trace h ctx later)
+
 open Klean.Flow
 
 /-- Resource handoff at callback boundaries. Each completed walk can use

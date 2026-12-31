@@ -42,9 +42,14 @@ void callback(void)
 
 void teardown(void)
 {
+#ifdef BROKEN_ORDER
+    timer_shutdown_sync(timer);
+    proc_remove(entry);
+#else
     proc_remove(entry);
 #ifndef BROKEN_DRAIN
     timer_shutdown_sync(timer);
+#endif
 #endif
     kfree(label);
 }

@@ -111,6 +111,12 @@ skips object and dependency outputs. It uses ProofCert's preprocessor.
 Use explicit flags instead of shell expansions, response files or `-Wp,`.
 
 With a database, each configured target must match an unambiguous entry.
+Use a direct compiler invocation with one source operand per entry. Both
+`verify` and `onboard` check that operand against `file` before extraction.
+For example, `cc -include config.c -c main.c` can describe `main.c` only.
+Absolute and relative paths can agree, but a source symlink keeps its own
+name and directory because they can affect quoted includes.
+
 Omit `targets` to discover all C files. For standalone C files, list the targets
 and omit `compile_commands` when no default database exists. Run
 `lake env python3 examples/multi/test/commands.py` to exercise quoted paths,

@@ -118,7 +118,7 @@ extra:
             (work / "compile_commands.json").write_text(json.dumps([entry]))
             Path(K.ll_path(work, entry)).write_text(ir)
             report, sites, lean = work / "report.json", work / "sites.jsonl", work / "Sample.lean"
-            subprocess.run([sys.executable, K.__file__, "--build-dir", work, "--work-dir", work,
+            subprocess.run([sys.executable, K.__file__, "--ir-only", "--build-dir", work, "--work-dir", work,
                             "--json", report, "--asm-jsonl", sites, "--emit-lean", lean], check=True)
             data = json.loads(report.read_text())
             self.assertEqual(data["inline_asm_calls"], 3)

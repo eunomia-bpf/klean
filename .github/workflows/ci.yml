@@ -23,6 +23,14 @@ jobs:
           lake build klean
           .lake/build/bin/klean conformance /tmp/klean-conformance.json
           python3 scripts/check_conformance.py /tmp/klean-conformance.json
+      - name: CI-first verify (ephemeral fresh AST, zero generated Lean)
+        run: |
+          cp -r examples/multi /tmp/klean-verify-ci
+          cd /tmp/klean-verify-ci
+          KLEAN_ROOT=$GITHUB_WORKSPACE "$GITHUB_WORKSPACE/.lake/build/bin/klean" verify --update-store
+          KLEAN_ROOT=$GITHUB_WORKSPACE "$GITHUB_WORKSPACE/.lake/build/bin/klean" verify
+          test ! -f KleanBundle/Add/AddProg.lean
+          cat klean-summary.md >> "$GITHUB_STEP_SUMMARY"
       - name: Multi-file C frontend pipeline
         run: |
           cp -r examples/multi /tmp/klean-multi-ci

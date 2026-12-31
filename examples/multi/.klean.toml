@@ -1,0 +1,6 @@
+# klean verify configuration; the C sources are extracted fresh on every run.
+compile_commands = "compile_commands.json"
+targets = ["src/add.c", "src/hex.c"]
+env_packs = ["ringbuf", "dynptr"]
+proofs = "proofs"
+proof_store = "proofs"

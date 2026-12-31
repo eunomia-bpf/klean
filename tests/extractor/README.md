@@ -245,9 +245,9 @@ Omitted settings remain unspecified: there are no platform defaults.
 Extraction reports and graph rows preserve the effective target conventions.
 Every convention participates in function fingerprints and cache selection;
 changing one rechecks all active local obligations. Unrelated resource rules
-still preserve receipts. These settings are carried for downstream consumers;
-a Flow certificate establishes only resource and guard safety, not pointer,
-address-space or stack safety.
+still preserve receipts. Conditional acquisitions can use the error range.
+Flow certificates cover resource and guard safety on the projected CFG.
+Address-space and stack conventions remain inputs for downstream checks.
 
 Neither `solver/flow/solve.py` nor `solver/flow/cache.py` infers resource effects
 from symbol names. Without `--pack`, graph export remains available and Flow
@@ -257,6 +257,40 @@ contracts to analyze them. For example, a blocking operation can declare
 Flow exclusion primitive checks explicit `ban:<resource>` actions. The former
 implicit `sleep` classification has no special meaning. Both commands use the
 same projection, invariant inference and guarded certificate renderer.
+
+### Conditional acquisition
+
+A direct call can acquire a resource on one outcome.
+
+```toml
+[calls.pthread_mutex_trylock]
+cond_acquire = { on = "zero", resource = "owned" }
+[calls.pthread_mutex_unlock]
+release = "owned"
+```
+
+Use `zero` or `nonzero` for a direct Boolean branch or equality test
+against integer zero, and `nonnull` for a pointer test against null.
+`not_is_err` requires `target.err_ptr_range` and a pointer comparison
+whose true or false set exactly matches those inclusive bounds. The
+integer literal in the pointer conversion must match the integral
+pointer width from the module's data layout.
+
+Flow follows the SSA result to the conditional branch in the same block.
+A comparison may put the constant on either side. An intervening call,
+an unmatched predicate or identical branch targets leave the obligation
+at `unsupported-condition`. The verification bridge rejects such a projection.
+The successful edge passes through a fresh acquisition block so unrelated
+predecessors of a shared destination retain their original state.
+Both paths enter the same existing Lean invariant check. LLVM lowering
+and the declared callee effect remain trusted inputs.
+
+Graph rows report `conditional_edges` with the original block, symbol, rule
+and successful arm (`t`, `f`, or null when unresolved). For a candidate,
+`flow_actions` includes the new block's action. Function-level Clang
+`btf_decl_tag` strings appear in `btf_decl_tags` on tagged graph rows and
+in the extraction report keyed like `function_hashes`. They retain LLVM
+string escapes and supply no implicit effects.
 
 ### Streaming LLVM and DWARF layouts
 
@@ -271,9 +305,17 @@ Use that pair for identity, including duplicate names and anonymous types.
 A structure's `complete` flag requires a size and a fully decoded member list;
 forward declarations and unsupported lists remain incomplete. Bit-field flags
 remain explicit. Missing sizes or alignments remain absent, rather than being
-inferred from a target convention. LLVM bodies without debug metadata have no
-reported physical offsets. These descriptions and the existing GEP annotations
-do not establish pointer provenance or change the executable Lean semantics.
+inferred from a target convention.
+
+With an explicit LLVM data layout, fixed-size records also include
+`size_bits`, `align_bits`, `packed` and ordered `members` with LLVM
+`type_ref`, `offset_bits` and allocation `size_bits`. These slots can
+include explicit padding. The calculation handles nested records, arrays,
+integer and floating scalars, and address-space-specific pointers.
+Missing layouts, undefined types and unsupported elements such as scalable
+vectors leave the LLVM body without computed offsets. When available,
+physical slots must agree with DWARF sizes and offsets before a typed GEP
+uses member ordinals. Neither description establishes pointer provenance.
 
 The target tests compile POSIX resource calls and ordinary C structures on
 x86-64, AArch64 and i386, compare DWARF layouts with Clang `sizeof` and

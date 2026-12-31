@@ -150,6 +150,53 @@ class TargetTest(unittest.TestCase):
         self.assertFalse(records["unknown_size"]["complete"])
         self.assertNotIn("size_bits", records["unknown_size"]["members"][0])
 
+    @unittest.skipUnless(shutil.which("clang"), "requires clang")
+    def test_ir_only_allocation_slots(self):
+        source = '''
+        struct item { char key; void *p; long count; };
+        struct __attribute__((packed)) table { char tag; struct item entries[3]; short last; };
+        struct table storage;
+        const unsigned long bytes = sizeof(struct table);
+        const unsigned long tail = __builtin_offsetof(struct table, last);
+        const unsigned long count = __builtin_offsetof(struct table, entries[2].count);
+        const unsigned long alignment = _Alignof(struct item);
+        '''
+        import re
+        for target in ("x86_64-linux-gnu", "aarch64-linux-gnu", "i386-linux-gnu"):
+            with self.subTest(target=target):
+                ir = subprocess.check_output(
+                    ["clang", "--target=" + target, "-g0", "-S", "-emit-llvm",
+                     "-x", "c", "-", "-o", "-"], input=source, text=True)
+                constants = {k: int(n) * 8 for k, n in re.findall(
+                    r"@(bytes|tail|count|alignment) = .*constant i\d+ (\d+)", ir)}
+                records = {r["ref"]: r for r in extract.iter_layouts(ir)}
+                table, item = records["%struct.table"], records["%struct.item"]
+                self.assertTrue(table["packed"])
+                self.assertEqual(table["size_bits"], constants["bytes"])
+                self.assertEqual(table["members"][2]["offset_bits"], constants["tail"])
+                self.assertEqual(item["align_bits"], constants["alignment"])
+                entries = table["members"][1]
+                self.assertEqual(entries["size_bits"], 3 * item["size_bits"])
+                self.assertEqual(entries["offset_bits"] + 2 * item["size_bits"]
+                                 + item["members"][2]["offset_bits"], constants["count"])
+
+    def test_layout_scope_and_unknown_slots(self):
+        text = '''target datalayout = "e-p7:32:32-i64:64"
+%"record,one" = type { i8, ptr addrspace(7), i64 }
+%missing = type { %external }
+%cycle = type { %cycle }
+%variable = type { <vscale x 2 x i64> }
+'''
+        first, *unknown = extract.iter_layouts(text)
+        self.assertEqual(first["ref"], '%"record,one"')
+        self.assertEqual([m["offset_bits"] for m in first["members"]], [0, 32, 64])
+        self.assertEqual(first["size_bits"], 128)
+        for row in unknown:
+            self.assertNotIn("size_bits", row)
+            self.assertNotIn("members", row)
+        changed = next(extract.iter_layouts(text.replace("p7:32:32", "p7:64:64")))
+        self.assertEqual(changed["size_bits"], 192)
+
     def test_no_debug_layout_guessing(self):
         text = "%item = type { i8, ptr, i64 }\ndefine void @f() {\n  ret void\n}\n"
         self.assertEqual(list(extract.iter_layouts(text)), [

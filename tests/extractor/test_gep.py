@@ -309,6 +309,12 @@ origin:
         self.assertEqual(first["field"]["path"], ["tag"])
         self.assertEqual(first["field"]["offset_bits"], 0)
 
+    def test_dwarf_must_agree_with_ir_layout(self):
+        ir = 'target datalayout = "e-i64:64"\n' + module(TYPED, "")
+        self.assertEqual(geps(ir)[0]["field"]["offset_bits"], 96)
+        self.assertNotIn("field", geps(ir.replace("offset: 32", "offset: 16"))[0])
+        self.assertNotIn("field", geps(ir.replace("{ i8, i32 }", "<{ i8, i32 }>"))[0])
+
     def test_no_guess_for_offsets(self):
         for offset in ("-4", "0", "9", "13", "16", "%idx"):
             with self.subTest(offset=offset):

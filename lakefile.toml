@@ -4,7 +4,9 @@ defaultTargets = ["Klean", "EnvSpec"]
 
 [[require]]
 name = "compcertlean-verifier"
-path = "third_party/proofcert/verifier"
+git = "https://github.com/facebookresearch/proofcert.git"
+rev = "554a8664e47b9158d5d90c620e6452575683d1b0"
+subDir = "verifier"
 
 [[lean_lib]]
 name = "Klean"

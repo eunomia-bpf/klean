@@ -1,6 +1,6 @@
 # Third-Party Notices
 
-## third_party/proofcert
+## compcertlean-verifier (facebookresearch/proofcert)
 
 Repository: https://github.com/facebookresearch/proofcert
 License boundary (per upstream README / NOTICE):

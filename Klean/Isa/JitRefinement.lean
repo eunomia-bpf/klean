@@ -24,8 +24,8 @@ theorem runProg_mono (prog : List JitInstr) (n : Nat) : n ≤ runProg prog n := 
   | nil => exact Nat.le_refl n
   | cons i rest ih =>
       by_cases h : i.kind = 0
-      · simp only [runProg, if_pos h]; exact Nat.le_refl n
-      · simp only [runProg, if_neg h]
+      · simp only [runProg, ite_eq_left h]; exact Nat.le_refl n
+      · simp only [runProg, ite_eq_right h]
         exact Nat.le_trans (Nat.le_succ n) (ih (n + 1))
 
 /-- Bounded run of a decoded program. -/
@@ -48,8 +48,8 @@ theorem stepProg_mono : ∀ (k : Nat) (prog : List JitInstr) (n : Nat),
       | cons i rest =>
           simp only [stepProg]
           by_cases h : i.kind = 0
-          · simp only [if_pos h]; exact Nat.le_refl n
-          · simp only [if_neg h]
+          · simp only [ite_eq_left h]; exact Nat.le_refl n
+          · simp only [ite_eq_right h]
             exact Nat.le_trans (Nat.le_succ n) (ih rest (n + 1))
 
 end Klean.Isa

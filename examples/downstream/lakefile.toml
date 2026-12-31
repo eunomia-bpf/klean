@@ -1,0 +1,10 @@
+name = "klean-consumer"
+defaultTargets = ["Consumer"]
+packagesDir = "../../.lake/packages"
+
+[[require]]
+name = "klean"
+path = "../.."
+
+[[lean_lib]]
+name = "Consumer"

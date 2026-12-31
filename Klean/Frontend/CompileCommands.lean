@@ -7,6 +7,8 @@ open Lean System
 structure CompileUnit where
   target : String
   directory : FilePath
+  /-- Exact compiler operand. Standalone verification uses the configured target. -/
+  source : String := target
   cpp : Array String := #[]
   exporter : Array String := #[]
   deriving BEq, Repr
@@ -95,8 +97,9 @@ private def arguments (entry : Json) : Except String (Array String) := do
 
 /-- Collect the primary input in the same pass that consumes option values.
 An include, macro value or output can itself be the name of a C file. -/
-private def parseInvocation (target : String) (directory : FilePath) (args : Array String) :
-    Except String (CompileUnit × String) := do
+def ofArgs (target : String) (directory : FilePath) (args : Array String) :
+    Except String CompileUnit := do
+  if args.any (·.contains '\x00') then throw "unexpected NUL in compiler arguments"
   if (args[0]?.getD "").isEmpty then throw "empty compiler invocation"
   let mut unit : CompileUnit := { target, directory }
   let mut input : Option String := none
@@ -124,6 +127,7 @@ private def parseInvocation (target : String) (directory : FilePath) (args : Arr
         ["-c", "-xc", "-MD", "-MMD", "-MP", "-MG", "-M", "-MM"].contains arg then
       continue
     else if paired.any (arg.startsWith ·) || arg.startsWith "-O" ||
+        arg.startsWith "-fmacro-prefix-map=" || arg.startsWith "-ffile-prefix-map=" ||
         ["-pthread", "-nostdinc", "-undef"].contains arg then
       unit := { unit with cpp := unit.cpp.push arg }
       if paired.contains arg then pending := some arg
@@ -135,13 +139,7 @@ private def parseInvocation (target : String) (directory : FilePath) (args : Arr
       unit := { unit with exporter := unit.exporter.push arg }
   if let some opt := pending then throw s!"missing argument for {opt}"
   let some source := input | throw "missing source input"
-  return (unit, source)
-
-/-- Parse the flags of a single-input invocation. Database readers also check
-the input against the entry's file in its compilation directory. -/
-def ofArgs (target : String) (directory : FilePath) (args : Array String) :
-    Except String CompileUnit :=
-  (parseInvocation target directory args).map Prod.fst
+  return { unit with source }
 
 /-- Keep the source basename, even when the file is a symlink. The directory
 of the named file matters for relative includes. -/
@@ -177,11 +175,14 @@ def read (project db : FilePath) (targets : List String := []) (required := fals
     let some target := if targets.isEmpty then
         some (resolved.toString.dropPrefix (root.toString ++ "/")).toString
       else requested[resolved]? | continue
-    let (unit, input) ← IO.ofExcept ((arguments entry >>= parseInvocation target (← IO.FS.realPath directory)).mapError
+    let unit ← IO.ofExcept ((arguments entry >>= ofArgs target (← IO.FS.realPath directory)).mapError
       fun msg => s!"{path}: {target}: {msg}")
+    let input := unit.source
     if (← sourcePath (directory / input)) != resolved then
       throw (IO.userError s!"{path}: {target}: compiler input {input} does not match file {file} in {directory}")
     if let some old := units[target]? then
+      if old.source != input then
+        throw (IO.userError s!"ambiguous compile commands for {target}: input spellings {old.source} and {input}")
       if old != unit then throw (IO.userError s!"ambiguous compile commands for {target}")
     else
       units := units.insert target unit

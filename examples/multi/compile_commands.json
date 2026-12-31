@@ -1,6 +1,6 @@
 [
-  {"directory": ".", "file": "src/add.c",
-   "command": "gcc -c -Iinclude src/add.c -o add.o"},
-  {"directory": ".", "file": "src/hex.c",
-   "command": "gcc -c -Iinclude src/hex.c -o hex.o"}
+  {"directory": "src", "file": "add.c",
+   "arguments": ["gcc", "-c", "-I", "../include", "-MMD", "-MF", "add.d", "add.c", "-o", "add.o"]},
+  {"directory": "src", "file": "hex.c",
+   "command": "gcc -c -I '../include' hex.c -o hex.o"}
 ]

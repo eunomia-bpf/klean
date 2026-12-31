@@ -100,6 +100,20 @@ and `proofs/ast-hashes.json` in version control. Generated modules stay under
 referenced by theorem statements in each target. The
 [multi-file example](examples/multi) demonstrates interface checks.
 
+For Csyntax, `verify` and `onboard` read both `arguments` arrays and quoted
+`command` strings in [compile_commands.json](examples/multi/compile_commands.json).
+Relative compilation directories start at the project root. Each source,
+include directory and forced header is resolved from the compilation directory.
+The frontend preserves the order of `-I`, `-D`, `-U` and forced includes and
+skips object and dependency outputs. It uses ProofCert's preprocessor.
+Use explicit flags instead of shell expansions, response files or `-Wp,`.
+
+With a database, each configured target must match an unambiguous entry.
+Omit `targets` to discover all C files. For standalone C files, list the targets
+and omit `compile_commands` when no default database exists. Run
+`lake env python3 examples/multi/test/commands.py` to exercise quoted paths,
+macro-only changes and invalid database entries.
+
 For an intentional C change or migration from the old arity-only hashes,
 run `klean verify --config .klean.toml --update-store` locally and review the
 hash changes. Each entry now includes the target path and a fingerprint of

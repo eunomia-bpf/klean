@@ -367,6 +367,27 @@ def arm(site, text):
     return Case("aarch64", asm, post=f"read_gpr 64 {dst} t = {result % (1 << bits)}")
 
 
+def privilege_case(site, text):
+    """Two successful long-mode paths, with explicit register and clobber checks."""
+    # An AT&T comment consumes the rest of its line. Never discard directives.
+    body = re.sub(r"#[^\n]*", "", text).strip()
+    save = re.fullmatch(r"pushfq?(?:\s*;\s*|\s*\n\s*)popq?\s+\$0", body)
+    invalidate = re.fullmatch(r"invlpg\s+\(\$0\)", body)
+    if not (save or invalidate):
+        return None
+    clobbers = site["clobbers"]
+    require(site["flags"] == ["sideeffect"] and "memory" in clobbers)
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
+    require(site["constraints"] == ("=r" if save else "r") +
+            "".join(",~{" + c + "}" for c in clobbers))
+    if save:
+        require(site["signature"] == "i64" and site.get("result") and not site["operands"])
+        return Case("x86_64", "pushfq\npopq %rcx", kind="saveFlags")
+    require(site["signature"] == "void" and site.get("result") is None)
+    require(len(site["operands"]) == 1 and re.fullmatch(r"(?:i64|ptr) .+", site["operands"][0]))
+    return Case("x86_64", "invlpg (%rsi)", kind="invlpg")
+
+
 def lower(site):
     """Return a canonical instruction or a reason for leaving the site open."""
     if site["callbr"] or site.get("successors"):
@@ -477,6 +498,9 @@ def project(site, reason):
             or set(site["flags"]) - {"sideeffect", "alignstack"}):
         return None
     text = asm_text(site).strip()
+    if not (site["callbr"] or site.get("successors")) and (special := privilege_case(site, text)):
+        return [([special], dict(platform=special.kind, exception_delivery="external",
+                                compiler_barrier=True))]
     if site["callbr"] or site.get("successors"):
         paths = templates.branch_paths(site, text)
         return [([transfer(op) for op in ops], dict(local_target=targets[0])
@@ -540,7 +564,10 @@ def project(site, reason):
 
 
 def encode(case, mc):
-    """Require a single concrete instruction. No symbolic fixups or extra rows."""
+    """Round-trip each instruction separately. Reject fixups and extra rows."""
+    if case.kind == "saveFlags":
+        require(case.asm == "pushfq\npopq %rcx")
+        return b"".join(encode(Case(case.arch, op), mc) for op in case.asm.splitlines())
     cmd = [mc, "-triple=" + case.arch]
     if case.reason == "lse":
         cmd.append("-mattr=+lse")
@@ -578,7 +605,7 @@ def encode(case, mc):
     return data
 
 
-PRELUDE = """import Solver.Isa.AsmDischarge
+PRELUDE = """import Solver.Isa.Refinement
 import Klean.Isa.X86
 import Klean.Isa.Arm
 import Solver.Isa.Transfer
@@ -672,7 +699,49 @@ theorem {name} : let t := X86.step {name}Instr (initial 0)
 """
 
 
+def privilege_certificate(case, data, name):
+    if case.kind == "saveFlags":
+        require(data == bytes.fromhex("9c59"), "unexpected flags encoding")
+        return f"""
+open Solver.Machine.Arch.X86 in
+theorem {name}Effect (a : State) (h : a.isa.stopped = false) :
+    let t := X86.step ⟨.pop .q (.reg .rcx), 1⟩ (pushfq a).isa
+    t.regs.get .rcx = savedFlags a ∧ t.regs.get .rsp = a.isa.regs.get .rsp ∧
+    t.mem = (pushfq a).isa.mem ∧ t.stopped = false :=
+  saveFlags a .rcx 1 h (by decide)
+open Solver.Machine.Arch.X86 in
+theorem {name} :
+    let a : State := ⟨initial 0, .kernel, fun _ => 0, fun _ => 0, 512, false, []⟩
+    let t := X86.step ⟨.pop .q (.reg .rcx), 1⟩ (pushfq a).isa
+    t.rip = 2 ∧ t.regs.get .rcx = 514 ∧ t.regs.get .rsp = 512 := by decide +kernel
+"""
+    require(case.kind == "invlpg" and data == bytes.fromhex("0f013e"),
+            "unexpected invalidation encoding")
+    return f"""
+open Solver.Core Solver.Machine.Arch.X86 in
+theorem {name}Effect {{p : Platform}} (cfg : Config) (i : CpuId) (s : MachineState (platform p))
+    (h : ((s.cpus i).arch : State).mode = .kernel)
+    (site : EnvSpec.Asm.Site) (memory : "memory" ∈ site.clobbers) :
+    let va := ((s.cpus i).arch : State).isa.regs.get .rsi |>.toNat.toUInt64
+    let R : CpuRule (platform p) := rule cfg (fun j _ o => j = i ∧ o = .invlpg va 3)
+    ∃ t, Steps (CpuRule.machine (Solver.Isa.withClobber R site)) s
+      [.vis (.tlbInvalidate i (some va)), Solver.Isa.marker site i] t ∧
+      (t.cpus i).tlb va = none ∧ ∀ j, j ≠ i → (t.cpus j).tlb = (s.cpus j).tlb :=
+  by
+    intro va R
+    obtain ⟨t, ht, localFlush, other⟩ := Solver.Isa.invalidate_step cfg i s va 3 h
+    exact ⟨t, Solver.Isa.clobber_steps site i memory ht, localFlush, other⟩
+open Solver.Machine.Arch.X86 in
+theorem {name} :
+    let cfg : Config := ⟨id, fun _ => 0, fun _ => 0, fun _ _ t => t⟩
+    let cache := invlpg cfg 0 (fun _ => some 1)
+    cache 0 = none ∧ cache 1 = some 1 := by decide +kernel
+"""
+
+
 def certificate(case, data, name):
+    if case.kind in ("saveFlags", "invlpg"):
+        return privilege_certificate(case, data, name)
     if case.arch == "x86_64":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
         if case.kind and case.kind != "hint":
@@ -766,7 +835,10 @@ def discharge(sites, work, mc, mapping=None):
             if len(names) == 1:
                 name, = names
             kinds = {op.kind for ops, _ in paths for op in ops}
-            if kinds & {"system", "compareExchange"}:
+            if kinds & {"saveFlags", "invlpg"}:
+                category = "x86System"
+                hardware[cfg[0]["platform"]] += 1
+            elif kinds & {"system", "compareExchange"}:
                 category = "x86System"
                 hardware[case] += 1
             elif "emptyRegister" in kinds:
@@ -806,6 +878,8 @@ def discharge(sites, work, mc, mapping=None):
             fields = dict(site, source=fn[0], function=fn[1])
             key = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
             row.update(site_sha256=hashlib.sha256(key).hexdigest(), category=category, instruction=name)
+            row["binary_binding"] = "MissingBinaryBinding"
+            row["compiler_barrier"] = "memory" in site["clobbers"]
             if cfg:
                 row["cfg"] = cfg
                 if site["callbr"]:
@@ -820,6 +894,10 @@ def discharge(sites, work, mc, mapping=None):
         record = {"sites": uses[name], "asm": case.asm, "arch": case.arch, "bytes": data.hex()}
         if case.arch == "aarch64":
             record["word"] = f"0x{int.from_bytes(data, 'little'):08x}"
+        elif case.kind in ("saveFlags", "invlpg"):
+            record["interface"] = case.kind
+            record["machine_lemma"] = ("Solver.Isa.saveFlags_steps" if case.kind == "saveFlags"
+                                       else "Solver.Isa.invalidate_step")
         elif case.kind in ("system", "compareExchange", "emptyRegister"):
             record["interface"] = case.op or case.kind
         else:
@@ -877,14 +955,18 @@ run_cmd do
 
 
 def debt_kind(site, reason):
-    if reason in ("call", "callbr", "alternatives"):
+    """Primary local blocker. Binary correspondence is independent of local success."""
+    text = re.sub(r"#[^\n]*", "", asm_text(site).lower())
+    if reason in ("call", "callbr", "alternatives") or re.search(r"\b(callq?|jmpq?|retq?)\b", text):
         return "ControlFlowLiftingDebt"
-    if reason in ("sti", "cli"):
-        return "MissingInterruptSemantics"
-    if reason in ("rdmsr", "wrmsr", "control-register"):
-        return "MissingPrivilegeSemantics"
-    if re.match(r"(?:in|out)[bwl]\s", asm_text(site).strip().lower()):
+    if re.search(r"\b(?:in|out)s?[bwl]?\b", text):
         return "MissingDeviceSemantics"
+    if re.search(r"\b(?:cli|sti|iretq?|pushfq?|popfq?|hlt|int3?|daifset|daifclr)\b", text):
+        return "MissingInterruptSemantics"
+    if reason in ("rdmsr", "wrmsr", "control-register") or re.search(
+            r"\b(?:invlpg|invpcid|swapgs|syscall|sysretq?|lidt|lgdt|wbinvd|"
+            r"mrs|msr|eret)\b|%(?:cr|db|dr)\d+", text):
+        return "MissingPrivilegeSemantics"
     return "IsaContractDebt"
 
 

@@ -1,4 +1,4 @@
 [equiv]
-pairs = [["previous_locked", "replacement_locked"]]
+pairs = [["previous_locked", "replacement_locked"], ["configuration", "configuration"]]
 flow_pack = "safety.toml"
 protocol_pack = "transition.toml"

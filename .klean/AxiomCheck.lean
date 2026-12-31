@@ -1,5 +1,6 @@
 import Solver.AxiomGate
 import Solver.Core
+import Solver.Certificate.Transaction
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
 import Solver.Lifecycle.Machine
@@ -25,6 +26,7 @@ import Solver.Isa.X86
 import Solver.Isa.Arm
 import Solver.Isa.Transfer
 import Solver.Isa.System
+import Solver.Isa.Refinement
 import Solver.Tactics.BitArith
 import EnvSpec.Asm
 import EnvSpec.Flow
@@ -34,6 +36,34 @@ open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
+    ``Solver.Core.CpuRule.view,
+    ``Solver.Core.CpuRule.refine,
+    ``Solver.Core.CpuRule.refine_steps,
+    ``Solver.Machine.Arch.X86.swapgs_bases,
+    ``Solver.Machine.Arch.X86.sti_shadow,
+    ``Solver.Machine.Arch.X86.readBack,
+    ``Solver.Machine.Arch.X86.pushfq_popfq_if,
+    ``Solver.Machine.Arch.X86.saveFlags,
+    ``Solver.Machine.Arch.X86.fault_frame,
+    ``Solver.Machine.Arch.X86.syscall_return,
+    ``Solver.Machine.Arch.X86.invlpg_page,
+    ``Solver.Machine.Arch.X86.delivery_requires_if,
+    ``Solver.Machine.Arch.X86.control_preserved,
+    ``Solver.Machine.Arch.X86.sti_pending,
+    ``Solver.Machine.Arch.X86.irq_roundtrip,
+    ``Solver.Machine.Arch.Arm.enter_return,
+    ``Solver.Machine.Arch.Arm.delivery_unmasked,
+    ``Solver.Isa.memory_visible,
+    ``Solver.Isa.barrier_step,
+    ``Solver.Isa.clobber_steps,
+    ``Solver.Isa.x86_effect,
+    ``Solver.Isa.x86Sim,
+    ``Solver.Isa.arm_effect,
+    ``Solver.Isa.armSim,
+    ``Solver.Isa.instruction_safety,
+    ``Solver.Isa.mask_frame,
+    ``Solver.Isa.saveFlags_steps,
+    ``Solver.Isa.invalidate_step,
     ``Solver.Core.Steps.single,
     ``Solver.Core.Steps.trans,
     ``Solver.Core.Reachable.step,
@@ -71,12 +101,20 @@ open Lean
     ``Solver.Machine.DMA.teardown_reaches_free,
     ``Solver.Machine.DMA.reclamation_invariant,
     ``Klean.Llvm.Equiv.concrete,
+    ``Solver.EndToEnd.discharge,
+    ``Solver.EndToEnd.Projection.sound,
+    ``Solver.EndToEnd.Projection.compose,
+    ``Solver.Machine.Transaction.reachable_safe,
+    ``Solver.Machine.Transaction.driver_no_access_after_free,
+    ``Solver.Machine.Transaction.verified_implementation,
     ``Solver.Machine.Interrupt.raise_pending,
     ``Solver.Machine.Interrupt.delivery_requires,
     ``Solver.Machine.Interrupt.blocked_raise,
     ``Solver.Machine.Interrupt.up_reentrant,
     ``Solver.Machine.Interrupt.delivery_frames_other,
     ``Solver.Machine.Interrupt.return_restores_stack,
+    ``Solver.Machine.Interrupt.pending_during_service,
+    ``Solver.Machine.Interrupt.memory_frame,
     ``Solver.Machine.Memory.tso_forward,
     ``Solver.Machine.Memory.sc_visible,
     ``Solver.Machine.Memory.tso_other,
@@ -85,16 +123,23 @@ open Lean
     ``Solver.Machine.Memory.readback_drained,
     ``Solver.Machine.Memory.readback_without_publication,
     ``Solver.Machine.Memory.tso_buffered_trace,
+    ``Solver.Machine.Memory.stable_step,
+    ``Solver.Machine.Memory.late_store,
+    ``Solver.Machine.Memory.tso_handler_forward,
     ``Klean.Lifecycle.implementation_refines_protocol,
     ``Klean.Lifecycle.protocol_reachable,
     ``Klean.Lifecycle.driver_no_access_after_free,
     ``Klean.Lifecycle.Drain.tracks_step,
     ``Klean.Lifecycle.Drain.mixed_safe,
     ``Klean.Lifecycle.retired_suffix,
+    ``Klean.Lifecycle.retired_trace,
     ``Klean.Llvm.mixedSimulation,
     ``Klean.Llvm.contextual_refinement,
     ``Klean.Llvm.mixed_contract,
     ``Klean.Llvm.mixed_returns,
+    ``Klean.Llvm.interleaved_refinement,
+    ``Klean.Llvm.interleaved_trace,
+    ``Klean.Llvm.interleaved_link,
     ``Solver.EndToEnd.checkMonotonic_sound,
     ``Solver.EndToEnd.lookup_holds,
     ``Solver.EndToEnd.checkClosure_sound,

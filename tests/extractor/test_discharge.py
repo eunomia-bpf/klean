@@ -96,6 +96,28 @@ class DischargeTest(unittest.TestCase):
             self.assertEqual(evidence[mapped[17]["instruction"]]["bytes"], "480fc8")
             self.assertEqual(evidence[mapped[18]["instruction"]]["word"], "0xdac00c20")
 
+    def test_privilege_paths(self):
+        save, invalidate = extract(r"""%f = call i64 asm sideeffect "# flags\0Apushf ; pop $0", "=r,~{memory}"()
+  call void asm sideeffect "invlpg ($0)", "r,~{memory}"(ptr %p)""")
+        for site, expected in ((save, "9c59"), (invalidate, "0f013e")):
+            (ops, edge), = D.project(site, D.lower(site))
+            self.assertTrue(edge["compiler_barrier"])
+            self.assertEqual(D.encode(ops[0], "llvm-mc").hex(), expected)
+            with self.assertRaises(ValueError):
+                D.certificate(ops[0], b"\x90", "bad")
+            for change in (dict(clobbers=[]), dict(flags=[]), dict(signature="i32"),
+                           dict(constraints="r"), dict(operands=["i32 %v"])):
+                with self.assertRaises(ValueError):
+                    D.project(dict(site, **change), "unsupported")
+            for text in (site["text"] + "; nop", "cli; " + site["text"], "pushfw ; pop $0",
+                         "invlpg ($1)", "pushfq ; popq %rsp"):
+                self.assertFalse(D.project(dict(site, text=text), "unsupported"))
+        with tempfile.TemporaryDirectory() as work:
+            report = D.discharge(map(json.dumps, [save, invalidate]), Path(work), "llvm-mc")
+            self.assertEqual(report["coverage"]["LocallyCertified"], 2)
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            self.assertEqual(report["MissingBinaryBinding"], 2)
+
     def test_barrier_requires_clobbers_only(self):
         barrier, = extract('call void asm sideeffect "", "~{memory},~{flags}"()')
         dependent, = extract('call void asm sideeffect "", "r,~{memory}"(i32 %v)')

@@ -1,4 +1,6 @@
 import Solver.Core
+import Solver.Machine.Interrupt
+import Solver.Machine.Memory
 import Solver.Lifecycle.Drain
 import Solver.Lifecycle
 
@@ -78,6 +80,62 @@ theorem retired_suffix (a : Accounting P N) (h : Link M a)
   · rw [he]
     exact hx
   · exact freed_stays_freed op hx
+
+open Solver.Machine
+
+/-- Memory and controller rules share the same physical state. Other
+transitions, including DMA, must justify a local frame for bytes outside
+their access footprint. This obligation includes silent device effects. -/
+def HardwareFrame {m : Memory.MemoryModel}
+    (ports : Interrupt.Ports (Memory.platform P m))
+    (machine : MachineSemantics (Memory.platform (Interrupt.platform P) m))
+    (a : Accounting (Memory.platform (Interrupt.platform P) m) N) : Prop :=
+  ∀ s l t, machine.step s l t →
+    Memory.Step (Interrupt.platform P) m s l t ∨ Interrupt.Step ports s l t ∨
+      ∀ i x ram dma, a.overlaps i x 1 → ¬ a.access i l →
+        Memory.Stable s x ram dma → Memory.Stable t x ram dma
+
+/-- A retired generation excludes every overlapping event in the suffix.
+If the byte has drained on *all* CPUs at retirement, silent propagation
+cannot modify either its RAM value or its device observation afterwards.
+The footprint must still denote this generation throughout the suffix. -/
+theorem retired_trace {m : Memory.MemoryModel}
+    (ports : Interrupt.Ports (Memory.platform P m))
+    {machine : MachineSemantics (Memory.platform (Interrupt.platform P) m)}
+    (a : Accounting (Memory.platform (Interrupt.platform P) m) N)
+    (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (implementation : AllAssumptionsHold residual → Link machine a ∧ HardwareFrame ports machine a)
+    {start s t} {tr : Trace} (initial : a.project start = init N)
+    (hr : Reachable machine start s) (steps : Steps machine s tr t)
+    (i : Fin N) (dead : a.slot s i = .freed)
+    (x : PhysAddr) (inside : a.overlaps i x 1)
+    (drained : Memory.DrainedAt s.memorySys x) :
+    (∀ l ∈ tr, ¬ a.access i l) ∧ Memory.Stable t x (s.memory x) (Memory.dmaView s x) := by
+  obtain ⟨link, frame⟩ := implementation holds
+  induction steps with
+  | refl => exact ⟨by simp, drained, rfl, rfl⟩
+  | @step s u t l tr first _ ih =>
+    have clean := (driver_no_access_after_free a residual (fun _ => link) holds
+      initial hr i dead).2.2.2 l u first
+    have stable : Memory.Stable u x (s.memory x) (Memory.dmaView s x) := by
+      have before : Memory.Stable s x (s.memory x) (Memory.dmaView s x) := ⟨drained, rfl, rfl⟩
+      rcases frame s l u first with mem | irq | other
+      · apply Memory.stable_step mem before
+        intro write
+        apply clean
+        cases mem <;> simp [Memory.WritesByte] at write
+        all_goals simp [Accounting.access, write, inside]
+      · obtain ⟨ram, q⟩ := Interrupt.memory_frame irq
+        simp only [Memory.Stable, Memory.dmaView, q, ram, drained, and_self]
+      · exact other i x _ _ inside clean before
+    have nextDead := retired_suffix a link (Steps.single first) i dead
+    obtain ⟨noAccess, last⟩ := ih (hr.step first) nextDead stable.1
+    refine ⟨?_, ?_⟩
+    · intro label hmem
+      rcases List.mem_cons.mp hmem with rfl | h
+      · exact clean
+      · exact noAccess _ h
+    · rwa [stable.2.1, stable.2.2] at last
 
 end Klean.Lifecycle
 

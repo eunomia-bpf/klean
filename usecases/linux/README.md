@@ -142,7 +142,7 @@ about behavioral equivalence.
 ### Lock invariance across profiles
 
 [The probes](cross_config/locks.c) compile against the pinned kernel headers
-with each resolved configuration. The fast test substitutes external declarations.
+with each resolved configuration. The fast test substitutes declarations and a small x86 IRQ fixture.
 [The rules](cross_config/locks.toml) identify the raw and ordinary locks by
 parameter, even when both use `_raw_spin_lock`. On RT, acquiring the ordinary
 lock calls `rt_spin_lock` and may block. The extractor inserts a sleep event
@@ -194,7 +194,7 @@ after writing the JSON lines. Check the command's exit status. Without
 
 The proofs check each atomic kind separately using `Klean.Flow`. For enabled
 entry, certificates imply exclusion safety and empty exit state. For a forbidden
-order, a failing replay rules out **every** certificate. The scope is the
+order, a failing replay rules out **every** certificate. This table covers the
 thirteen straight-line probes with one lock per kind and up to two nested
 IRQ intervals. The C compiler, IR extraction and mapping from calls to actions
 are trusted. The separate `flow` counts for
@@ -221,6 +221,32 @@ mask excludes their potentially blocking acquisition. Lean checks the 28
 additional entry cases and proves exactly when a `checkInvH` certificate
 can preserve that token without a sleep conflict. This requires a raw
 `irqsave` pair on RT. Either `irqsave` pair works on non-RT.
+
+### Conditional acquisition and IRQ restoration
+
+Two more probes use `raw_spin_trylock_irqsave` and `spin_trylock_irqsave`.
+Each calls `requires_irqs_disabled()` and unlocks only on success.
+The [extractor](cross_config/trylock.py) checks the attempt's return value,
+the branch destinations, the lock operand and the flags passed to the
+unlock. For the five-block x86 layout it also checks the flags read before
+`cli`, the test of bit 9 (IF) on failure and the branch to `sti`.
+
+| Attempt | Success | Failure |
+| --- | --- | --- |
+| Raw on either configuration, ordinary on non-RT | Guard passes, unlock restores the saved mask | Execute `sti` only if the caller had IRQs enabled |
+| Ordinary on RT | Guard passes only if the caller already masked IRQs | Return directly without touching IRQs |
+
+`locks.trylock` reports four rows per probe covering both entry masks and
+both outcomes. Each row includes the basic block indices, projected trace,
+return mask and any missing IRQ guard. Lean checks all 56 rows across seven
+profiles. It proves that the lock and mask effects alone preserve the entry
+state on every path. With the guard included, only a successful ordinary RT
+attempt with IRQs enabled on entry lacks a preserving Flow certificate.
+
+These results assume nonblocking try operations, the unlock contracts and
+the extracted x86 paths. They do not establish whether a caller may use an
+RT lock in a given interrupt context. The check covers the pinned Clang
+layouts and rejects other instruction or branch shapes.
 
 ### BPF ID operations across profiles
 

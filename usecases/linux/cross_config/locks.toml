@@ -101,3 +101,10 @@ trace = ["mask:irq", "acq:raw", "requires:irq", "rel:raw", "enable:irq"]
 params = ["plain"]
 trace = ["mask:irq", "acq:plain", "requires:irq", "rel:plain", "enable:irq"]
 trace_rt = ["acq:plain", "requires:irq", "rel:plain"]
+
+[trylock]
+probes = { raw_try_guard = "raw", spin_try_guard = "plain" }
+save_flags = '# __raw_save_flags\0A\09pushf ; pop $0'
+interrupt_flag = 512
+acquire = "_raw_spin_trylock"
+acquire_rt_plain = "rt_spin_trylock"

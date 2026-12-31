@@ -205,6 +205,60 @@ def maskedFindings (rt : Bool) : List (String × Trace × Bool × List String) :
     (name, irqGuard rt plain save, foldEffects g [0] ["spinlock"] == some ["spinlock"],
      if foldExcludes g [0] ["spinlock"] then [] else ["irq"])
 
+/- The try operation itself is nonblocking. Only the success arm gains
+the lock token. On a failed raw attempt, the saved IF bit selects whether
+to enable interrupts again. A masked caller skips that instruction. -/
+def tryPath (save masked success : Bool) : List Nat :=
+  if save then
+    if success then [0, 3, 4] else if masked then [0, 1, 4] else [0, 1, 2, 4]
+  else if success then [0, 1, 2] else [0, 2]
+
+def tryTrace (rt plain masked success : Bool) : Trace :=
+  let save := !(rt && plain)
+  if success then
+    let kind := if plain then "plain" else "raw"
+    let held := ["acq:" ++ kind, "requires:irq", "rel:" ++ kind]
+    if save then irq held else held
+  else if save then ["mask:irq"] ++ (if masked then [] else ["enable:irq"])
+  else []
+
+def entryMask (masked : Bool) : List String := if masked then ["spinlock"] else []
+
+-- Ignore the test call's precondition to check the physical return mask
+-- even on the path where that precondition fails.
+def tryExit (t : Trace) (masked : Bool) : Option (List String) :=
+  foldEffects (project "irq" (t.filter (· != "requires:irq")) masked) [0] (entryMask masked)
+
+theorem try_restores (rt plain masked success : Bool) :
+    tryExit (tryTrace rt plain masked success) masked = some (entryMask masked) := by
+  cases rt <;> cases plain <;> cases masked <;> cases success <;> decide
+
+theorem try_guard (rt plain masked success : Bool) :
+    let g := project "irq" (tryTrace rt plain masked success) masked
+    (∃ inv, checkInvH g inv (entryMask masked) = true) ↔
+      (rt && plain && !masked && success) = false := by
+  intro g
+  constructor
+  · rintro ⟨inv, h⟩
+    obtain ⟨⟨_, hf⟩, _⟩ := checkInvH_sound _ inv _ h 0 [0] _ (.here 0) Nat.zero_lt_one
+      (checkInvH_entry _ _ _ h)
+    cases rt <;> cases plain <;> cases masked <;> cases success <;> try rfl
+    have bad : foldEffects g [0] (entryMask false) = none := by decide
+    cases bad.symm.trans hf
+  · intro h
+    refine ⟨#[some (entryMask masked)], ?_⟩
+    cases rt <;> cases plain <;> cases masked <;> cases success <;> first | decide | contradiction
+
+def tryFindings (rt : Bool) :
+    List (String × Bool × Bool × List Nat × Trace × Bool × List String) :=
+  [("raw_try_guard", false), ("spin_try_guard", true)].flatMap fun (name, plain) =>
+    [(false, true), (false, false), (true, true), (true, false)].map fun (masked, success) =>
+      let t := tryTrace rt plain masked success
+      let g := project "irq" t masked
+      let ok := checkInvH g #[some (entryMask masked)] (entryMask masked)
+      (name, masked, success, tryPath (!(rt && plain)) masked success, t,
+       tryExit t masked == some ["spinlock"], if ok then [] else ["irq"])
+
 def probes (rt : Bool) : List (String × Trace) :=
   [("spin_then_raw", spin rt (raw [])), ("raw_then_spin", raw (spin rt [])),
    ("irq_then_spin", irq (spin rt [])), ("raw_sleep", raw ["sleep"]),
@@ -235,7 +289,7 @@ open Lean in
             ``spin_irqsave_guard, ``spin_then_raw_irqsave, ``raw_irqsave_then_spin,
             ``rejectGuard, ``inner_guard, ``spin_irqsave_then_raw_irqsave,
             ``irq_then_raw_irqsave, ``spin_after_raw_irqrestore, ``raw_irq_guard, ``spin_irq_guard,
-            ``masked_effects, ``masked_preservation] do
+            ``masked_effects, ``masked_preservation, ``try_restores, ``try_guard] do
     unless Klean.constantOk env c do throwError "AxiomGate failed on {c}"
 
 end LinuxLocks

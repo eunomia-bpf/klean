@@ -13,13 +13,29 @@ extern void _raw_spin_unlock_irqrestore(void *, unsigned long);
 extern void rt_spin_lock(void *);
 extern void rt_spin_unlock(void *);
 extern void schedule(void);
+extern int _raw_spin_trylock(void *);
+extern int rt_spin_trylock(void *);
 #define raw_spin_lock _raw_spin_lock
 #define raw_spin_unlock _raw_spin_unlock
 #define raw_spin_lock_irq _raw_spin_lock_irq
 #define raw_spin_unlock_irq _raw_spin_unlock_irq
 #define raw_spin_lock_irqsave(lock, flags) ((flags) = _raw_spin_lock_irqsave(lock))
 #define raw_spin_unlock_irqrestore _raw_spin_unlock_irqrestore
+
+static inline int try_save(void *lock, unsigned long *flags)
+{
+    __asm__ volatile("# __raw_save_flags\n\tpushf ; pop %0" : "=r" (*flags) :: "memory");
+    __asm__ volatile("cli" ::: "memory");
+    if (_raw_spin_trylock(lock))
+        return 1;
+    if (*flags & 512)
+        __asm__ volatile("sti" ::: "memory");
+    return 0;
+}
+
+#define raw_spin_trylock_irqsave(lock, flags) try_save(lock, &(flags))
 #ifdef CONFIG_PREEMPT_RT
+#define spin_trylock_irqsave(lock, flags) ((flags) = 0, rt_spin_trylock(lock))
 #define spin_lock rt_spin_lock
 #define spin_unlock rt_spin_unlock
 #define spin_lock_irq rt_spin_lock
@@ -27,6 +43,7 @@ extern void schedule(void);
 #define spin_lock_irqsave(lock, flags) ((flags) = 0, rt_spin_lock(lock))
 #define spin_unlock_irqrestore(lock, flags) ((void)(flags), rt_spin_unlock(lock))
 #else
+#define spin_trylock_irqsave raw_spin_trylock_irqsave
 #define spin_lock raw_spin_lock
 #define spin_unlock raw_spin_unlock
 #define spin_lock_irq raw_spin_lock_irq
@@ -159,4 +176,24 @@ void spin_irq_guard(spinlock_t *plain)
     spin_lock_irq(plain);
     requires_irqs_disabled();
     spin_unlock_irq(plain);
+}
+
+void raw_try_guard(raw_spinlock_t *raw)
+{
+    unsigned long flags;
+
+    if (raw_spin_trylock_irqsave(raw, flags)) {
+        requires_irqs_disabled();
+        raw_spin_unlock_irqrestore(raw, flags);
+    }
+}
+
+void spin_try_guard(spinlock_t *plain)
+{
+    unsigned long flags;
+
+    if (spin_trylock_irqsave(plain, flags)) {
+        requires_irqs_disabled();
+        spin_unlock_irqrestore(plain, flags);
+    }
 }

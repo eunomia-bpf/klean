@@ -8,6 +8,8 @@ import subprocess
 import sys
 import tomllib
 
+from . import trylock
+
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[2]
 sys.path.insert(0, str(ROOT / "tools"))
@@ -117,8 +119,19 @@ def extract(work, options, command):
     if status:
         raise ValueError(error)
     traces, violations, missing = {}, {}, {}
+    attempts = {}
     for fn in kernel_extract.iter_functions(ir.read_text()):
         name = fn["name"]
+        if name in PACK["trylock"]["probes"] and name not in attempts:
+            rows = []
+            for masked, success, blocks, trace in trylock.paths(fn, PACK, rt):
+                conflicts, guards, exit_mask = evaluate(name, trace, atomic, masked=masked)
+                if conflicts or exit_mask != masked:
+                    raise ValueError(f"{name}: failed to preserve caller state")
+                rows.append(dict(masked=masked, success=success, blocks=blocks, trace=trace,
+                                 exit_masked=exit_mask, missing_required=guards))
+            attempts[name] = rows
+            continue
         if name not in PACK["probes"] or name in traces:
             raise ValueError(f"unexpected probe {name}")
         spec = PACK["probes"][name]
@@ -137,7 +150,7 @@ def extract(work, options, command):
         if guards:
             missing[name] = guards
         traces[name] = trace
-    if traces.keys() != PACK["probes"].keys():
+    if traces.keys() != PACK["probes"].keys() or attempts.keys() != PACK["trylock"]["probes"].keys():
         raise ValueError("missing lock probe")
     masked_entry = {}
     for name in PACK["masked_entry"]:
@@ -145,7 +158,7 @@ def extract(work, options, command):
         if guards:
             raise ValueError(f"{name}: missing guard with IRQs masked at entry")
         masked_entry[name] = dict(exit_masked=exit_mask, sleep_in_atomic=conflicts)
-    return dict(preempt_rt=rt, forbid_while=atomic, traces=traces,
+    return dict(preempt_rt=rt, forbid_while=atomic, traces=traces, trylock=attempts,
                 sleep_in_atomic=violations, missing_required=missing, masked_entry=masked_entry)
 
 
@@ -160,6 +173,9 @@ def prove(reports):
         conflicts = report["sleep_in_atomic"]
         missing = report["missing_required"]
         masked = report["masked_entry"]
+        attempts = report["trylock"]
+        if attempts.keys() != PACK["trylock"]["probes"].keys():
+            raise ValueError("inconsistent trylock coverage")
         if masked.keys() != set(PACK["masked_entry"]):
             raise ValueError("inconsistent masked entry coverage")
         if t.keys() != names or (conflicts.keys() | missing.keys()) - names:
@@ -171,10 +187,17 @@ def prove(reports):
         callers = ", ".join(
             f"({json.dumps(n)}, {json.dumps(t[n])}, {json.dumps(masked[n]['exit_masked'])}, "
             f"{json.dumps(masked[n]['sleep_in_atomic'])})" for n in PACK["masked_entry"])
+        paths = ", ".join(
+            "(" + ", ".join(map(json.dumps, [name, row["masked"], row["success"], row["blocks"],
+                                             row["trace"], row["exit_masked"],
+                                             row["missing_required"]])) + ")"
+            for name in PACK["trylock"]["probes"] for row in attempts[name])
         source += f"""
 theorem extracted_{i} : atomicKinds {rt} = {json.dumps(report['forbid_while'])} ∧
     probes {rt} = [{observed}] ∧ findings {rt} = [{findings}] ∧
-    maskedFindings {rt} = [{callers}] := by decide
+    maskedFindings {rt} = [{callers}] ∧
+    tryFindings {rt} = [{paths}] := by
+  exact ⟨rfl, rfl, rfl, rfl, rfl⟩
 open Lean in
 #eval show CoreM Unit from do
   unless Klean.constantOk (← getEnv) ``extracted_{i} do throwError "AxiomGate failed"

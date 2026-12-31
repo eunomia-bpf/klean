@@ -1,6 +1,7 @@
 """Exercise the Linux fixtures using Clang, Python and optionally Lean."""
 
 import argparse
+from copy import deepcopy
 import json
 from pathlib import Path
 import shlex
@@ -15,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "scripts"))
 import compare
 import verify
-from cross_config import idr, replay
+from cross_config import idr, replay, trylock
 import kernel_extract
 
 
@@ -66,9 +67,10 @@ def check_profiles(directory, lean):
                           + '#define CONFIG_TEST_MODULE 1\n#define CONFIG_LABEL "test build"\n'
                           + '#define CONFIG_SIZE 10\n')
         assert verify.check_config(directory, profile)["profile"] == profile
-        command = ["clang", "-O1", "-include", str(header), "-c", "-o", "locks.o",
+        command = ["clang", "-O2", "-include", str(header), "-c", "-o", "locks.o",
                    str(replay.HERE / "locks.c")]
         report = replay.extract(directory, options, command)
+        check_trylock(directory, report)
         reports.append(report)
         expected = {"raw_sleep": ["raw"]}
         missing = {}
@@ -103,6 +105,50 @@ def check_profiles(directory, lean):
     config.write_text(config.read_text().replace("CONFIG_TEST=m", "CONFIG_TEST=y"))
     with checks.assertRaisesRegex(ValueError, "CONFIG_TEST"):
         verify.check_config(directory, None)
+
+
+def check_trylock(directory, report):
+    rt = report["preempt_rt"]
+    assert report["trylock"].keys() == {"raw_try_guard", "spin_try_guard"}
+    functions = {fn["name"]: fn for fn in
+                 kernel_extract.iter_functions((directory / "locks.ll").read_text())}
+    for name, rows in report["trylock"].items():
+        plain_rt = rt and name == "spin_try_guard"
+        assert [(r["masked"], r["success"]) for r in rows] == [
+            (False, True), (False, False), (True, True), (True, False)]
+        for row in rows:
+            assert row["exit_masked"] == row["masked"]
+            missing = plain_rt and row["success"] and not row["masked"]
+            assert row["missing_required"] == (["irq"] if missing else [])
+        assert rows[1]["trace"] == ([] if plain_rt else ["mask:irq", "enable:irq"])
+        assert rows[3]["trace"] == ([] if plain_rt else ["mask:irq"])
+
+        fn = functions[name]
+        hit = 1 if plain_rt else 3
+        changes = [
+            (0, -3, {"args": ["null"]}, "trylock"),
+            (0, -2, {"lhs": "0"}, "zero test"),
+            (0, -1, {"cond": "false"}, "zero test"),
+            (hit, 0, {"callee": "schedule"}, "IRQ guard"),
+            (hit, 1, {"args": ["null"]}, "success restore"),
+        ]
+        if not plain_rt:
+            changes.extend([
+                (0, 0, {"result": None}, "flags save"),
+                (1, 0, {"rhs": "256"}, "saved IF test"),
+                (1, 0, {"lhs": "0"}, "saved IF test"),
+                (1, 1, {"pred": "ne"}, "zero test"),
+                (2, 0, {"site": {"kind": "x86Cli"}}, "failure restore"),
+                (hit, 1, {"args": [fn["pnames"][0], "0"]}, "success restore"),
+            ])
+        for b in ([0] if plain_rt else [0, 1]):
+            term = fn["blocks"][b][1][-1]
+            changes.append((b, -1, {"t": term["f"], "f": term["t"]}, "branch direction"))
+        for b, index, replacement, message in changes:
+            changed = deepcopy(fn)
+            changed["blocks"][b][1][index].update(replacement)
+            with unittest.TestCase().assertRaisesRegex(ValueError, message):
+                list(trylock.paths(changed, replay.PACK, rt))
 
 
 def check_irqsave():

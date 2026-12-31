@@ -109,13 +109,7 @@ def kleanRoot (root : System.FilePath) : IO System.FilePath := do
       if ← (c2 / "lakefile.toml").pathExists then return c2
       return root
 
-def modName (p : String) : String :=
-  let base := (p.splitOn "/").getLastD p
-  let stem := (base.splitOn ".").getD 0 base
-  let clean := stem.toList.map (fun c => if c.isAlphanum then c else '_')
-  match clean with
-  | [] => "M"
-  | c :: rest => String.ofList (c.toUpper :: rest)
+def modName (p : String) : String := Klean.Frontend.targetModule p
 
 /-- FNV-1a 64-bit of a file, as a decimal string (same scheme as `klean`). -/
 def fnv (path : System.FilePath) : IO String := do
@@ -170,13 +164,7 @@ def copyFile (src dst : System.FilePath) : IO Unit := do
 /-- Where `verify` puts ephemeral Lean files. -/
 def verifyWork : System.FilePath := ".klean" / "work" / "verify"
 
-def modOfTarget (t : String) : String :=
-  let base := (t.splitOn "/").getLastD t
-  let stem := (base.splitOn ".").getD 0 base
-  let clean := stem.toList.map (fun c => if c.isAlphanum then c else '_')
-  match clean with
-  | [] => "M"
-  | c :: rest => String.ofList (c.toUpper :: rest)
+def modOfTarget (t : String) : String := Klean.Frontend.targetModule t
 
 /-- Bind only the proof modules to their local builds. Putting the entire
 directory first on LEAN_PATH also shadows dependency submodules sharing a
@@ -241,6 +229,11 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
   if targets.isEmpty then
     IO.println "verify: no targets"
     return 1
+  let moduleNames ← match Klean.Frontend.targetModules targets.toArray with
+    | .ok names => pure names
+    | .error msg =>
+      IO.eprintln s!"verify: {msg}"
+      return 1
   -- 2. ephemeral work dir (gitignored), fresh AST extraction on every run
   let work := root / verifyWork
   let astDir := work / "ast"
@@ -263,11 +256,9 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
   let mut failed := false
   for input in inputs do
     let t := input.target
-    let m := modName t
-    if mods.contains m then
-      IO.println s!"verify: duplicate target module VerifyBundle.{m} for {t}"
-      return 1
+    let m := moduleNames[t]!
     let ns := s!"VerifyBundle.{m}"
+    if m != modName t then IO.println s!"verify: {t} → import {ns}.{m}Prog"
     let (ok, out) ← Klean.Frontend.extractUnit pc root input ns m astDir
     if !ok then
       IO.println s!"extract failed for {t}: {out}"
@@ -392,7 +383,7 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
       IO.println "FAIL: extra or duplicate translation unit hashes"
       return 1
   let fnNames := fnHashes.toList.map fun f =>
-    let m := modName f.target
+    let m := moduleNames[f.target]!
     s!"``VerifyBundle.{m}.{m}Src.fn_{f.name}"
   -- Build proofs + meta-audit (AxiomGate + coverage + forbid list)
   let mut ax : List String := ["import Lean", "import Klean.AxiomGate", "import EnvSpec.LinuxKernel", "import EnvSpec.Posix"]

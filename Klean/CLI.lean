@@ -132,11 +132,7 @@ def cap (s : String) : String :=
 
 /-- Module name for an extracted C file: basename without extension, sanitised
 (non-alphanumeric becomes `_`), capitalised. -/
-def modNameOf (p : String) : String :=
-  let base := (p.splitOn "/").getLastD p
-  let stem := (base.splitOn ".").getD 0 base
-  let clean := stem.toList.map (fun c => if c.isAlphanum then c else '_')
-  cap (String.ofList clean)
+def modNameOf (p : String) : String := Klean.Frontend.targetModule p
 
 /-- Extract every C source from `compile_commands.json` into `dir/ast` and inspect
 the exported programs: returns (modules, function deps, external names). -/
@@ -147,13 +143,13 @@ def extractAndInspect (root dir : System.FilePath) (inputs : Array Klean.Fronten
   let some pc ← Klean.Frontend.proofcertDir root
     | throw (IO.userError "proofcert checkout not found (set KLEAN_PROOFCERT)")
   let pc ← IO.FS.realPath pc
+  let moduleNames ← IO.ofExcept (Klean.Frontend.targetModules (inputs.map (·.target)))
   let mut mods : Array String := #[]
   let mut lines : Array String := #["import Klean.Frontend.Inspect"]
   for input in inputs do
     let f := input.target
-    let m := modNameOf f
+    let m := moduleNames[f]!
     let ns := s!"KleanBundle.{m}"
-    if mods.contains m then throw (IO.userError s!"duplicate target module KleanBundle.{m} for {f}")
     let ast := root / "KleanBundle" / m
     IO.FS.createDirAll ast
     let (ok, msg) ← Klean.Frontend.extractUnit pc root input ns m ast
@@ -175,28 +171,25 @@ def extractAndInspect (root dir : System.FilePath) (inputs : Array Klean.Fronten
   let out ← IO.Process.output
     { cmd := "lake", args := #["env", "lean", toString (dir / "AstReport.lean")], cwd := some root }
   if out.exitCode != 0 then throw (IO.userError (out.stdout ++ out.stderr))
-  let mut fns : Array (String × String) := #[]
+  let reports := (out.stdout.splitOn "\n").filter (·.startsWith "{")
+  if reports.length != mods.size then throw (IO.userError "incomplete AST report")
+  let mut fns : Array (String × String × String) := #[]
+  let mut counts : Std.HashMap String Nat := {}
   let mut exts : Array String := #[]
-  for line in out.stdout.splitOn "\n" do
-    if line.startsWith "{" then
-      match Json.parse line with
-      | .ok j =>
-          match j.getObjVal? "functions" with
-          | .ok (.arr a) =>
-              for fn in a do
-                match fn.getObjValAs? String "name", fn.getObjValAs? String "hash" with
-                | .ok n, .ok h => fns := fns.push (n, h)
-                | _, _ => pure ()
-          | _ => pure ()
-          match j.getObjVal? "externals" with
-          | .ok (.arr a) =>
-              for e in a do
-                match e.getObjValAs? String "name" with
-                | .ok n => if !exts.contains n then exts := exts.push n
-                | _ => pure ()
-          | _ => pure ()
-      | _ => pure ()
-  return (mods, fns, exts)
+  for m in mods, line in reports do
+    let j ← IO.ofExcept (Json.parse line)
+    for fn in (← IO.ofExcept (j.getObjValAs? (Array Json) "functions")) do
+      let n ← IO.ofExcept (fn.getObjValAs? String "name")
+      let h ← IO.ofExcept (fn.getObjValAs? String "hash")
+      counts := counts.insert n (counts.getD n 0 + 1)
+      fns := fns.push (m, n, h)
+    for e in (← IO.ofExcept (j.getObjValAs? (Array Json) "externals")) do
+      let n ← IO.ofExcept (e.getObjValAs? String "name")
+      if !exts.contains n then exts := exts.push n
+  -- File-local functions may have identical names in unrelated units.
+  let deps := fns.map fun (m, n, h) =>
+    (if counts[n]! > 1 then s!"{m}.{n}" else n, h)
+  return (mods, deps, exts)
 
 /-- Write a fresh `.klean/` bundle for the current repository. -/
 def onboard (root dir : System.FilePath) (modules : Array String) : IO Unit := do
@@ -263,7 +256,7 @@ def onboard (root dir : System.FilePath) (modules : Array String) : IO Unit := d
   let astFlat := astDeps.flatten
   let fnEntries := fnDeps.toList.map fun (n, h) => (s!"fn:{n}", h)
   let b : Bundle := ⟨specsHash, proofHash, deps.toArray ++ ccDeps.toArray ++ astFlat.toArray ++ fnEntries.toArray,
-    #["lake build Klean.AxiomGate"], #[], mods ++ extMods.map (fun m => s!"KleanBundle.{m}.Prog")⟩
+    #["lake build Klean.AxiomGate"], #[], mods ++ extMods.map (fun m => s!"KleanBundle.{m}.{m}Prog")⟩
   let mut assumed : Array String := #[]
   for e in exts do
     if !(e.startsWith "__compcert" || e.startsWith "__builtin" || e == "main") then assumed := assumed.push e

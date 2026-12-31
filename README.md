@@ -149,6 +149,32 @@ and omit `compile_commands` when no default database exists. Run
 `lake env python3 examples/multi/test/commands.py` to exercise quoted paths,
 macro-only changes and invalid database entries.
 
+### C files with the same name
+
+For a unique file like `src/add.c`, import `VerifyBundle.Add.AddProg` as
+before. When two targets would produce the same module, `verify` prints
+their imports before extraction. For example, `left/common.c` and
+`right/common.c` use these imports.
+
+```lean
+import VerifyBundle.Left_common.Left_commonProg
+import VerifyBundle.Right_common.Right_commonProg
+```
+
+A theorem mentioning only `Left_commonSrc.fn_scale` covers only the left
+file, even if both files define identical static helpers. The proof store
+keys each function by source path and C name. With the same set of paths,
+`onboard` uses the same module names under `KleanBundle` and qualifies
+repeated function names in its manifest.
+
+Unique short names take priority. If `left_common.c` is also present, it
+keeps `Left_common` and `left/common.c` gets `Left_common__2`. Ties are
+resolved in path order. Adding or removing a conflicting path can change
+proof imports. Reordering the compilation database leaves them unchanged.
+Run `lake env python3 examples/multi/test/modules.py` to exercise these cases.
+
+### Updating the proof store
+
 For an intentional C change or migration from the old arity-only hashes,
 run `klean verify --config .klean.toml --update-store` locally and review the
 diff. Also run this once for a store without `contexts`. The store is replaced

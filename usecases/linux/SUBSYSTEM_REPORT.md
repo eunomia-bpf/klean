@@ -2,12 +2,12 @@
 
 Lean checked **198 of 301** function graphs emitted by the
 baseline analysis. Source review supplied the missing entry, exit or helper
-effects for **24 more** of those functions. The two sets cover **222 of 301**
+effects for **26 more** of those functions. The two sets cover **224 of 301**
 functions under their respective assumptions. The baseline tool is unchanged.
 
 ## Measurement
 
-The run used Klean tools at `cce4b48`, Linux 7.4.0+ at
+The run used Klean tools at `82fe850`, Linux 7.4.0+ at
 `f69035c81d74357401522b7e4275fa6d7f482a85`, x86-64 Clang 19.1.7 and Lean
 4.35.0. The minimal build had SMP, lazy preemption, futex PI and strict
 seccomp enabled. Its `.config` SHA-256 was
@@ -23,23 +23,23 @@ This measures parser coverage only. The scheduler includes code compiled via
 | kernel/seccomp.c | 1 | 8 | 1 | 1 | 1 | 0 | 0 |
 | kernel/futex/core.c | 1 | 34 | 13 | 10 | 9 | 1 | 3 |
 | mm/slub.c | 1 | 163 | 26 | 19 | 19 | 3 | 4 |
-| fs/proc | 25 | 342 | 71 | 57 | 36 | 15 | 20 |
+| fs/proc | 25 | 342 | 71 | 57 | 36 | 17 | 18 |
 | kernel/sched | 4 | 672 | 150 | 110 | 104 | 2 | 44 |
 | kernel/locking | 9 | 138 | 40 | 30 | 29 | 3 | 8 |
-| **Total** | **41** | **1,357** | **301** | **227** | **198** | **24** | **79** |
+| **Total** | **41** | **1,357** | **301** | **227** | **198** | **26** | **77** |
 
 The baseline selects direct calls for locks, RCU, reference counts and sleep.
 It infers entry and exit obligations by kind. Of 227 Python successes,
 29 lacked a single invariant per block. Lean replayed all 198 emitted
 certificates. The other 74 graphs had 64 unheld releases, five apparent leaks
 and five state conflicts. These are analysis diagnostics. The additional
-proofs address eleven unheld releases, two apparent leaks, two state conflicts
-and nine Python successes without certificates.
+proofs address eleven unheld releases, two apparent leaks, three state conflicts
+and ten Python successes without certificates.
 
 The earlier tools at `50d2d11` selected 298 graphs from the same IR.
 The updated extractor also exposes actions in `smaps_pte_range`,
 `pagemap_pmd_range` and `pagemap_scan_pmd_entry`. All three now have separate certificates.
-All 22 baseline Lean shards were identical between the two runs.
+All 22 baseline Lean shards passed on the current run.
 
 ## Targeted properties
 
@@ -50,25 +50,28 @@ The [replay script](subsystems/replay.py) defines the exact sets.
 | Scope | IRQ pairing | Blocking sites | mm references | Task references | i32 decrement |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | seccomp | 1/1 | 1/1 | — | — | — |
-| futex core | 0/3 | — | — | — | 0/4 |
+| futex core | 0/3 | 0/1 | — | — | 0/4 |
 | SLUB | 3/19 | — | — | — | 3/23 |
-| procfs | 2/3 | 12/39 | 3/17 | 2/38 | 0/12 |
+| procfs | 2/3 | 14/41 | 4/17 | 3/38 | 0/12 |
 | scheduler | 1/64 | 2/19 | — | — | 0/21 |
 | locking | 3/35 | 3/5 | — | — | 0/10 |
-| **Total** | **10/125** | **18/64** | **3/17** | **2/38** | **3/70** |
+| **Total** | **10/125** | **20/67** | **4/17** | **3/38** | **3/70** |
 
 * IRQ pairing covers direct raw spinlock IRQ and save/restore variants.
   The graph tracks a disable or saved-flags obligation separately from the lock.
 * Blocking covers direct calls in `BLOCKING`, including user copies and waits.
   Adding `proc_exec_id_permission`, `proc_exec_id_lock` and `proc_fill_cache`
-  expanded the denominator from 58 to 64 functions. In `kernel/fork.c`,
+  expanded the denominator from 58 to 64 functions. Counting `down_read`
+  adds three more, including `proc_get_vma`. In `kernel/fork.c`,
   `mmput` calls `might_sleep` before decrementing `mm_users`.
   Selected indirect callbacks also carry a sleep effect. Flow checks spinlock
   and RCU exclusion. For graphs using `checked`, `strictBlock` also rejects
   repeated acquisition of a kind and permits sleep only with mm or task
   references, no resources, or a read semaphore alone.
-* The mm count tracks ownership transferred by `get_task_mm` and consumed
-  by `mmput`. The denominator includes either call. The task count covers
+* The mm count includes functions calling `get_task_mm` or `mmput`. In
+  the maps iterator, `m_stop` consumes the reference acquired by inlined
+  `mmget_not_zero`, so only the release contributes to this count.
+  The task count covers
   functions calling `get_pid_task`, with release by inlined `put_task_struct`.
   Neither count measures the numeric refcount or the file reference lifetime.
 * All four functions calling `pte_offset_map_lock` in this scope are in procfs.
@@ -88,6 +91,7 @@ For graphs using `checked`, `checked_walk` applies Flow soundness to any
 finite walk starting at entry, including retries. `strict_walk` proves the
 stronger sleep and acquisition checks along each such walk using the state
 produced by the preceding blocks.
+[Vma.lean](subsystems/Vma.lean) combines five more functions in one graph.
 Exit claims apply only to normal returns.
 
 | Source | Diagnosis and checked effect |
@@ -104,6 +108,7 @@ Exit claims apply only to normal returns.
 | fs/proc/fd.c, `seq_show` | Separate the task and files spinlocks. The files lock is released first. Both are gone before the matching exec unlock, task put and optional output callback. Failure to enter also drops the task reference. |
 | fs/proc/fd.c, `proc_readfd_common` | The inlined `proc_fd_next` drops the exec lock before `proc_fill_cache` or the next iteration. A single task reference spans the loop and is consumed on all post-lookup exits. This function has no baseline Flow graph. |
 | fs/proc/task_mmu.c, `smaps_pte_range`, `clear_refs_pte_range`, `pagemap_pmd_range` and `pagemap_scan_pmd_entry` | The baseline inferred a caller-held spinlock. Each function enters empty. A non-null mapping carries the lock and RCU guard across the loop, including early breaks. Null results skip cleanup. |
+| fs/proc/task_mmu.c, `m_start`, `m_next`, `proc_get_vma`, `unlock_ctx_vma` and `m_stop` | The lookup state conflict and conditional release at stop share one lock context. The other three functions have no baseline graph. The session proof carries task, mm, RCU, VMA and mmap read obligations through the callbacks. |
 | fs/proc/namespaces.c, `proc_ns_get_link` and `proc_ns_readlink` | Both release the read lock on access denial and after namespace lookup. The compiled readlink function has two release sites. Only the lookup path can reach `readlink_copy`, after release. |
 | fs/proc/array.c, `do_task_stat` | Interrupting the read lock returns without taking it. The successful path carries an optional mm reference across siglock and the RCU-protected statistics read. After `up_read`, the same SSA null test selects `mmput` on the original pointer. |
 | kernel/sched/wait.c, `do_wait_intr` and `do_wait_intr_irq` | The caller supplies the waitqueue lock. Both helpers drop it around `schedule` and return it held, including interrupted paths. The IRQ variant also enables IRQs while scheduling. |
@@ -160,14 +165,51 @@ checks that forgetting the mode recovers every edge and projected action.
 This checks graph correspondence under the reviewed branch conditions.
 It does not prove LLVM execution refines the split graph.
 
+### Maps iterator handoff
+
+[The projection](subsystems/vma.py) checks the maps and smaps operations
+tables and the ordered successors of 59 blocks, including both switch cases
+with the same target. It follows the task and lock context from the same
+`seq_file` private slot. The proof checks 108 block-entry states. Forgetting
+the lock modes and restoring the four call continuations recovers every
+local edge. A lookup can resume at either caller's continuation. This adds
+paths while keeping the cleanup state intact.
+
+* A missing task needs no put. A null mm or a zero `mm_users` observation
+  drops the task and clears its slot. On both the first load and the failed
+  compare-exchange path, reaching the increment requires a nonzero count.
+  Given room below 2³¹, Lean checks the extracted i32 addition. Only a
+  successful exchange enters RCU and resets both lock fields.
+* Before `lock_next_vma`, the old VMA reference is dropped if present.
+  Lean checks the null and unsigned error tests against the selected
+  edges for every 64-bit result. Only a valid pointer is saved.
+  On `-EAGAIN`, the fallback drops RCU before any scheduling thunk or
+  `down_read`, resets the iterator and retries under the mmap read lock.
+  A second fallback is excluded by the reloaded mode bit.
+* A live iterator may advance repeatedly or stop. Stop releases the mmap
+  read lock or drops the optional VMA reference and leaves RCU. Both
+  paths reach `mmput` and the task decrement without a lock. Every finite
+  session reaching the stop return ends empty, including early failures.
+
+These claims assume an initially empty task slot, serialized callbacks,
+stable private storage and mm pointer, live nonsaturating references,
+and the reviewed atomic, preemption and semaphore effects. In
+`mm/mmap_lock.c`, `lock_next_vma` restores RCU on its internal fallback
+and transfers a read reference only for a valid VMA. This is a helper
+contract. Show callbacks must preserve the context on return. The proof
+does not cover their internals, the choice of iterator positions, progress,
+or a refinement from LLVM execution to the graph.
+
+### Scope of the checks
+
 The helper contracts carry assumed provenance. Replay compares graph edges,
 ordered projected actions and the arithmetic instructions against freshly
 extracted IR. The futex RCU guard and saved-flags effects use source-reviewed
 annotations. The proofs do not establish pointer identity for locks, actual
 flag values, memory updates, scheduling progress, helper implementations or
 the absence of unrecognized blocking calls. Outstanding cases include nested
-bucket locks in `__futex_pivot_hash`, VMA lock transfers in
-`proc_get_vma` and runqueue transfers in `__schedule`.
+bucket locks in `__futex_pivot_hash`, VMA selection in
+`query_matching_vma` and runqueue transfers in `__schedule`.
 
 ## Reproduction
 
@@ -187,6 +229,8 @@ for shard in "$WORK"/*/certs/*.lean; do
 done
 flock "$LOCK" lake env lean -R usecases/linux/subsystems -o "$WORK/Core.olean" \
   usecases/linux/subsystems/Core.lean
+LEAN_PATH="$WORK" flock "$LOCK" lake env lean -R usecases/linux/subsystems -o "$WORK/Vma.olean" \
+  usecases/linux/subsystems/Vma.lean
 LEAN_PATH="$WORK" flock "$LOCK" lake env lean "$WORK/Replay.lean"
 flock "$LOCK" lake env lean .klean/AxiomCheck.lean
 ```
@@ -198,3 +242,6 @@ a missing reference release, a locked `mmput`, a missing flags restore,
 a read lock on interruption, an optimistic restore, a second locked retry,
 a read lock on denial, a missing task put, a copy before exec unlock
 and an omitted page table unmap.
+The VMA checks reject inverted stop and fallback branches, a missing VMA
+decrement and a blocking read acquisition inside RCU. Replay audits both
+imported proof files and checks the extracted routes and increment.

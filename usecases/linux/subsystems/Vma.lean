@@ -28,7 +28,7 @@ def reviewed : Routes where
 
 inductive Mode where
   | idle | task | refs | rcu | vma | mmap
-  deriving BEq, DecidableEq
+  deriving DecidableEq
 
 open Mode
 
@@ -44,7 +44,7 @@ def held : Mode → List String
 unlock, the rest of block 3 still has to leave the RCU section. -/
 inductive Site where
   | start | next | lookup | dropNext | dropStop | leave | stop
-  deriving BEq, DecidableEq
+  deriving DecidableEq
 
 open Site
 abbrev Node := Site × Nat × Mode
@@ -168,6 +168,41 @@ theorem session (bs : List Nat) (walk : WalkFrom (iterator reviewed) 0 bs) :
       foldEffects (iterator reviewed) bs [] = some []) :=
   ⟨strict_walk iterator_checked walk, checked_walk iterator_checked walk⟩
 
+/-- The same pointer reaches the error and null tests through the phi.
+For every possible 64-bit value, the filtered edges retain the branch
+selected by each test after lock_next_vma. -/
+theorem lookup_result (p : BitVec 64) :
+    let err := decide (2^64 - 4096 < p.toNat)
+    let null := p == 0
+    let m := if null || err then rcu else vma
+    (lookup, if null || err then 4 else 3, rcu) ∈ successors reviewed (dropNext,8,rcu) ∧
+    (lookup, if err then 5 else 11, m) ∈ successors reviewed (lookup,4,m) ∧
+    (err = false → (lookup, if null then 14 else 12, m) ∈ successors reviewed (lookup,11,m)) := by
+  generalize decide (2^64 - 4096 < p.toNat) = err
+  generalize (p == 0) = null
+  cases err <;> cases null <;> decide
+
+open Klean.Llvm
+
+/-- The phi in m_start block 4 takes the initial load from 3 or a failed
+compare-exchange result from 5. Both incoming edges require a nonzero
+observation. Assume the next count fits in a positive signed atomic_t. -/
+theorem mm_increment (src dst : String) (r : Rt) (n pred : Nat)
+    (load : r.get src = some n) (incoming : pred = 3 ∨ pred = 5)
+    (attempt : 4 ∈ selectEdge (n == 0) (reviewed.start[pred]?.getD []))
+    (room : n + 1 < 2^31) :
+    0 < n ∧ applyInstr r (some dst) (.binop .add {} 32 (.reg src) (.int 32 1)) =
+      some (r.set dst (n + 1)) := by
+  constructor
+  · by_cases hz : n = 0
+    · subst n
+      rcases incoming with rfl | rfl <;> revert attempt <;> decide
+    · omega
+  · have h : maskU 32 (n + mask 32 1) = n + 1 := by
+      change (n + 1) % 4294967296 = n + 1
+      exact Nat.mod_eq_of_lt (by omega)
+    simp [applyInstr, evalVal, load, h]
+
 /-- Restore caller-local edges at the four call sites from the continuation
 blocks that actually branch on return. Ignore interprocedural transfers. -/
 def localEdges (s : Site) (b : Nat) : List Nat :=
@@ -215,7 +250,7 @@ theorem locked_down_read_rejected :
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  let proofs := [``iterator_checked, ``session, ``projection, ``flipped_stop_rejected,
+  let proofs := [``iterator_checked, ``session, ``lookup_result, ``mm_increment, ``projection, ``flipped_stop_rejected,
                  ``flipped_retry_rejected, ``missing_vma_put_rejected, ``locked_down_read_rejected]
   for p in proofs do
     unless Klean.constantOk env p do throwError "AxiomGate failed for {p}"

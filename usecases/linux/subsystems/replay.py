@@ -1,4 +1,4 @@
-"""Measure the six Linux subsets and emit ephemeral Lean comparisons for Core.lean."""
+"""Measure the six Linux subsets and replay Core.lean and Vma.lean against IR."""
 import argparse
 import json
 from pathlib import Path
@@ -12,6 +12,9 @@ sys.path.insert(0, str(TOOLS))
 import kernel_extract as extract
 import kernel_flow as flow
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "module"))
+import vma
+
 
 FILES = {"kernel/seccomp.c": "seccomp", "kernel/futex/core.c": "futex", "mm/slub.c": "slub"}
 DIRS = {"fs/proc": "proc", "kernel/sched": "sched", "kernel/locking": "locking"}
@@ -22,7 +25,7 @@ IRQ = {"_raw_spin_lock_irq", "_raw_spin_unlock_irq", "_raw_spin_lock_irqsave",
        "_raw_spin_unlock_irqrestore"}
 BLOCKING = {"schedule", "schedule_timeout", "wait_for_completion", "unmap_mapping_range",
             "_copy_to_user", "_copy_from_user", "pde_seq_release", "close_pdeo", "mmput",
-            "down_read_killable", "readlink_copy", "proc_exec_id_permission",
+            "down_read", "down_read_killable", "readlink_copy", "proc_exec_id_permission",
             "proc_exec_id_lock", "proc_fill_cache"}
 MM = {"get_task_mm", "mmput"}
 FD_CALLERS = {"seq_show", "proc_readfd_common"}
@@ -399,7 +402,7 @@ def compare(fn, calls, out):
 
 
 def measure(work, out):
-    print("import Core\nopen Linux.Core Klean.Flow Klean.Llvm", file=out)
+    print("import Vma\nopen Linux.Core Klean.Flow Klean.Llvm", file=out)
     found = Counter()
     for group in GROUPS:
         directory = work / group
@@ -409,7 +412,9 @@ def measure(work, out):
         counts = Counter()
         projected = Counter()
         for path in sorted(directory.glob("*.ll")):
-            for fn in extract.parse_ll(path.read_text()):
+            ir = path.read_text()
+            iterator = {}
+            for fn in extract.parse_ll(ir):
                 insns = [(b, i) for b, (_, block) in enumerate(fn["blocks"]) for i in block]
                 calls = [(b, i) for b, i in insns if i["op"] == "call"]
                 symbols = {i["callee"] for _, i in calls}
@@ -424,25 +429,33 @@ def measure(work, out):
                                    for _, i in insns),
                 }
                 counts.update(sites)
-                if fn["name"] in GRAPHS:
-                    if (path.name, fn["name"]) in pending:
-                        projected["additional"] += 1
-                    projected.update(k for k in ("irq", "blocking", "mm") if sites[k])
-                    if fn["name"] in PTE_WALKS:
-                        projected["pte"] += sites["pte"]
-                    if fn["name"] in FD_CALLERS:
-                        projected["task"] += sites["task"]
-                    if fn["name"] in {"barn_get_empty_sheaf", "barn_replace_empty_sheaf",
-                                     "barn_replace_full_sheaf"}:
-                        projected["i32_dec"] += sites["i32_dec"]
-                    found[fn["name"]] += 1
+                name = fn["name"]
+                if name not in GRAPHS and name not in vma.FUNCTIONS:
+                    continue
+                if (path.name, name) in pending:
+                    projected["additional"] += 1
+                projected.update(k for k in ("irq", "blocking", "mm") if sites[k])
+                if name in PTE_WALKS:
+                    projected["pte"] += sites["pte"]
+                if name in FD_CALLERS or name == "m_start":
+                    projected["task"] += sites["task"]
+                if name in {"barn_get_empty_sheaf", "barn_replace_empty_sheaf",
+                            "barn_replace_full_sheaf"}:
+                    projected["i32_dec"] += sites["i32_dec"]
+                found[name] += 1
+                if name in vma.FUNCTIONS:
+                    iterator[name] = fn
+                else:
                     compare(fn, calls, out)
+            if iterator:
+                vma.callbacks(ir)
+                vma.project(iterator, out)
         if not (report["config_sources"] == report["tus_parsed"] and
                 counts["functions"] == report["functions_extracted"]):
             raise ValueError(f"Incomplete extraction for {group}")
         print(group, report["tus_parsed"], dict(counts),
               {k: verdicts[k] for k in ("total", "ok", "certified")}, "projected", dict(projected))
-    if found != Counter(GRAPHS.keys()):
+    if found != Counter([*GRAPHS, *vma.FUNCTIONS]):
         raise ValueError(f"Expected one definition per graph, found {found}")
 
 

@@ -1,0 +1,57 @@
+{
+  "build": {
+    "kernel": "7.4.0+",
+    "revision": "f69035c81",
+    "config_sha256": "55270e65c591b8f013435708716d5629223a4e97619eab11c448e72c4df92edc",
+    "llvm": "19.1.7",
+    "lean": "4.35.0",
+    "translation_units": 818,
+    "c_units": 773,
+    "functions": 16979
+  },
+  "scope": "canonical operands, sequential ISA effects and concrete execution",
+  "input_sha256": "1002fef04e1e2e36631e78f454aee0a9d973198ab475baa0a3d1109d9278c00e",
+  "counts": {
+    "sites": 22069,
+    "emptyMemoryClobber": 4427,
+    "x86lean": 11365,
+    "LNSym": 0,
+    "PrivAsmTCB": 6277
+  },
+  "through_first_callbr": {
+    "sites": 20436,
+    "emptyMemoryClobber": 4194,
+    "x86lean": 10902,
+    "LNSym": 0,
+    "PrivAsmTCB": 5340
+  },
+  "targets": {
+    "i386-unknown-linux-code16": 66,
+    "x86_64-unknown-linux-gnu": 22003
+  },
+  "x86_groups": {
+    "other": 2146,
+    "gs": 5766,
+    "lock": 3453
+  },
+  "tcb_reasons": {
+    "target": 66,
+    "unsupported": 1962,
+    "control-register": 52,
+    "implicit-width": 167,
+    "operands": 54,
+    "callbr": 672,
+    "sti": 375,
+    "cli": 299,
+    "alternatives": 534,
+    "empty-other": 45,
+    "call": 1469,
+    "rdmsr": 229,
+    "wrmsr": 302,
+    "sfence": 4,
+    "mfence": 13,
+    "empty-with-operands": 32,
+    "cmpxchg16b": 2
+  },
+  "certificates": 87
+}

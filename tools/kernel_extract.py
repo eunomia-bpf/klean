@@ -43,6 +43,17 @@ def emit_ll(cmd_str, build_dir, out_ll):
     has_emit = False
     while i < len(toks):
         t = toks[i]
+        # Compilation databases often direct dependency files back into the
+        # original build. IR replay needs only the requested textual output.
+        if t in ("-MD", "-MMD", "-MP", "-MG") or t.startswith(("-Wp,-MD,", "-Wp,-MMD,")):
+            i += 1
+            continue
+        if t in ("-MF", "-MT", "-MQ", "-MJ"):
+            i += 2
+            continue
+        if t.startswith(("-MF", "-MT", "-MQ", "-MJ")):
+            i += 1
+            continue
         if t == "-c":
             out += ["-S", "-emit-llvm"]
             has_emit = True
@@ -245,15 +256,19 @@ INLINE_ASM = re.compile(
 TRIPLE = re.compile(r'^target triple\s*=\s*"([^"]+)"', re.M)
 
 
+def asm_text(site):
+    """Decode LLVM byte escapes without changing the original contract key."""
+    return re.sub(r'\\(\\|[0-9a-fA-F]{2})',
+                  lambda m: "\\" if m[1] == "\\" else chr(int(m[1], 16)), site["text"])
+
+
 def asm_kind(site):
     """Decode single-instruction templates in the module's target dialect."""
     arch = site["triple"].partition("-")[0]
     if (not site["text"].strip() and "memory" in site["clobbers"]
             and "sideeffect" in site["flags"]):
         return "emptyMemoryClobber"
-    # Decode LLVM byte escapes for matching only. Keep the exact contract key.
-    text = re.sub(r'\\([0-9a-fA-F]{2})', lambda m: chr(int(m[1], 16)), site["text"])
-    text = text.strip().lower().rstrip(";").strip()
+    text = asm_text(site).strip().lower().rstrip(";").strip()
     if arch == "x86_64":
         simple = {"cli": "x86Cli", "sti": "x86Sti", "mfence": "x86Mfence"}
         if text in simple:
@@ -1195,6 +1210,8 @@ def main():
             lean.write("import Klean.Llvm.Semantics\nimport EnvSpec.Asm\nopen Klean.Llvm\n\n"
                        f"namespace {args.module_name}\n\n")
         status = summarize(cc, work, emit_time, args.json, sites, lean)
+        if emit_fail:
+            status = 1
         if lean:
             lean.write(f"\nend {args.module_name}\n")
         return status

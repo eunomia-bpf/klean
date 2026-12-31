@@ -291,5 +291,31 @@ theorem teardown_trace (b : Binding) (s : System p d) (r : Region)
     exact lift steps
   exact fun _ _ run => isolated_trace safe run
 
+private theorem irq_balance {cfg : DeviceConfig} {b : Binding}
+    (dev : DeviceId) (ordered : cfg.completionBeforeIrq = true)
+    {a z : System p cfg.spec} {l} (step : Interleave p cfg.spec b a l z) :
+    DMA.Balance (base := platform p) (cfg := cfg) dev a l z := by
+  cases step with
+  | hardware h => exact DMA.step_balance dev ordered h
+  | cpu c _ h =>
+    cases h with
+    | tau | ret => exact ⟨rfl, Nat.le_refl _⟩
+    | vis u f req k res l pc h handled =>
+      rcases handled.refines with hw | ⟨rfl, why, rfl⟩
+      · have balance := DMA.step_balance dev ordered hw
+        exact balance
+      · exact ⟨rfl, Nat.le_refl _⟩
+
+/-- Each prefix of an LLVM execution interleaved with autonomous hardware
+events accounts for IRQ raises using completions of the same device. An
+instruction fault, a posted write or a frozen value cannot grant credit. -/
+theorem irq_order {cfg : DeviceConfig} {b : Binding}
+    (dev : DeviceId) (ordered : cfg.completionBeforeIrq = true)
+    {s t tr} (run : Steps (machine p cfg.spec b) s tr t) :
+    DMA.Ordered dev (s.iommu.outstanding.countP (fun x => x.dev == dev))
+      (s.devices dev : Bank).completions tr := by
+  exact DMA.ordered_of_balance (base := platform p) (cfg := cfg) dev
+    (fun _ _ _ h => irq_balance (p := p) (b := b) dev ordered h) run
+
 end Hardware
 end Klean.Llvm.Effect

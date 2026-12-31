@@ -155,6 +155,53 @@ example (d : DeviceSpec) (bank : d.State) (q : Bus.Queue)
   all_goals try exact fun _ _ _ => rfl
   · exact ⟨rfl, rfl⟩
 
+private def done : Label := .vis (.dmaCompletion 3 1)
+private def irq (cfg : DeviceConfig) : Label := .vis (.irqRaise 3 cfg.vector)
+
+-- The same IRQ is reachable with one prior completion, without delivering it.
+example (cfg : DeviceConfig) :
+    ∃ t, Steps (machine base cfg.spec binding) (pending cfg) [done, irq cfg] t ∧
+      t.memory 91 = 99 ∧ t.irq = [(3, cfg.vector)] ∧ (t.devices 3 : Bank).completions = 0 := by
+  refine ⟨_, .step (.hardware (.complete (base := Effect.platform base) (d := cfg.spec)
+    (pending cfg) ⟨3, 1, ⟨17⟩, 91, some 99⟩ { cfg.initial with completions := 1, lastData := 42 }
+    List.mem_cons_self rfl)) (.single (.hardware (.raise _ 3 cfg.vector
+      { cfg.initial with lastData := 42 } ⟨rfl, fun _ => Nat.zero_lt_one, rfl⟩))), rfl, rfl, rfl⟩
+
+-- A posted MMIO write is not itself a DMA submission.
+example (cfg : DeviceConfig) (ordered : cfg.completionBeforeIrq = true) (t) :
+    ¬ Steps (machine base cfg.spec binding) (initial cfg.spec 64 writing)
+      [.tau, .tau, .vis (.mmioWrite 0 3 64 2 15), done] t := by
+  intro path
+  have h := (irq_order 3 ordered path _ (List.prefix_refl _)).2
+  exact Nat.not_succ_le_zero 0 h
+
+-- A later completion cannot justify the first prefix.
+example (cfg : DeviceConfig) (ordered : cfg.completionBeforeIrq = true) (t) :
+    ¬ Steps (machine base cfg.spec binding) (pending cfg) [irq cfg, done] t := by
+  intro path
+  have h := (irq_order 3 ordered path [irq cfg] ⟨[done], rfl⟩).1
+  exact Nat.not_succ_le_zero 0 h
+
+-- Reusing a completion, or borrowing one from a different device, fails.
+example (cfg : DeviceConfig) (ordered : cfg.completionBeforeIrq = true) (t) :
+    ¬ Steps (machine base cfg.spec binding) (pending cfg) [done, irq cfg, irq cfg] t := by
+  intro path
+  have h := (irq_order 3 ordered path _ (List.prefix_refl _)).1
+  exact Nat.not_succ_le_self 1 h
+
+example (cfg : DeviceConfig) (ordered : cfg.completionBeforeIrq = true) (t) :
+    ¬ Steps (machine base cfg.spec binding) (pending cfg)
+      [done, .vis (.irqRaise 4 cfg.vector)] t := by
+  intro path
+  have h := (irq_order 4 ordered path _ (List.prefix_refl _)).1
+  exact Nat.not_succ_le_zero 0 h
+
+-- Disabling the ordering field really does permit a premature raise.
+example (cfg : DeviceConfig) (off : cfg.completionBeforeIrq = false) :
+    ∃ t, Steps (machine base cfg.spec binding) (pending cfg) [irq cfg] t := by
+  exact ⟨_, .single (.hardware (.raise (base := Effect.platform base) (d := cfg.spec)
+    (pending cfg) 3 cfg.vector cfg.initial ⟨rfl, by simp [off], rfl⟩))⟩
+
 end Linked
 
 def main : IO Unit := do

@@ -39,3 +39,6 @@ inc = "__bpf_map_inc_not_zero"
 fd = "anon_inode_getfd"
 fops = "@bpf_map_fops"
 put = "bpf_map_put_with_uref"
+# ERR_PTR(-ENOENT) and the unsigned IS_ERR comparison on x86-64.
+miss_errno = 2
+error_threshold = 4096

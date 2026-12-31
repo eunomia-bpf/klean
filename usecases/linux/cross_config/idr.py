@@ -80,6 +80,24 @@ def project(fn, rt):
     return with_returns(fn, actions)
 
 
+def error_pointer(magnitude):
+    # read_val returns the raw constant expression up to the closing parenthesis.
+    return f"inttoptr (i64 -{magnitude} to ptr"
+
+
+def guard(fn, block, pred, ty, value, rhs):
+    # cfg_of_fn sorts edges, so also retain the true and false targets in order.
+    labels = {f"%{label}": i for i, (label, _) in enumerate(fn["blocks"])}
+    instructions = fn["blocks"][block][1]
+    term = instructions[-1]
+    if not value or term["op"] != "cbr" or not any(
+            ins["op"] == "icmp" and ins["result"] == term["cond"] and
+            (ins["pred"], ins["ty"], ins["lhs"], ins["rhs"]) == (pred, ty, value, rhs)
+            for ins in instructions):
+        raise ValueError(f"{fn['name']}: expected {pred} guard on {value} in block {block}")
+    return block, labels[term["t"]], labels[term["f"]]
+
+
 def project_map_fd(fn, rt):
     # Non-RT duplicates the unlock across the lookup branches. RT merges
     # the branches before unlocking and re-enabling bottom halves.
@@ -113,20 +131,28 @@ def project_map_fd(fn, rt):
             create["args"][1] != spec["fops"] or drop["callee"] != spec["put"] or
             drop["args"] != [create["args"][2]]):
         raise ValueError(f"{name}: mismatched FD creation and cleanup")
-    # The RT merge forwards the reference result through a phi. Check the
-    # incoming value on the hit edge without assuming branch feasibility.
+    # On RT the lookup miss reaches the shared unlock with ERR_PTR(-ENOENT).
     ref = inc["result"]
     arg = create["args"][2]
     if rt:
-        hit_label = "%" + fn["blocks"][hit][0]
-        forwarded = any(ins["op"] == "phi" and ins["result"] == arg and
-                        (ref, hit_label) in ins["incoming"] for ins in fn["blocks"][end][1])
+        incoming = {(ref, "%" + fn["blocks"][hit][0]),
+                    (error_pointer(spec["miss_errno"]), "%" + fn["blocks"][read][0])}
+        forwarded = any(ins["op"] == "phi" and ins["ty"] == "ptr" and ins["result"] == arg
+                        and len(ins["incoming"]) == 2 and set(ins["incoming"]) == incoming
+                        for ins in fn["blocks"][end][1])
     else:
         forwarded = ref == arg
     if not ref or not forwarded:
         raise ValueError(f"{name}: FD argument must forward the reference result")
     actions.extend([(fd, "fd"), (put, "put")])
-    return with_returns(fn, actions)
+    cfg = with_returns(fn, actions)
+    null = guard(fn, read, "eq", "ptr", lookup["result"], "null")
+    error = guard(fn, end, "ugt", "ptr", arg, error_pointer(spec["error_threshold"]))
+    negative = guard(fn, fd, "slt", "i32", create["result"], "0")
+    if (null[1:] != (end if rt else miss[0][0], hit) or error[2] != fd or
+            negative[1] != put or (negative[2], "ret") not in cfg["actions"]):
+        raise ValueError(f"{name}: wrong branch direction")
+    return dict(cfg, branches=[null, error, negative])
 
 
 def extract(work, commands, options):
@@ -185,11 +211,16 @@ def prove(reports):
         mode = str(rt).lower()
         if fd is not None:
             source.append(kernel_flow.lean_cfg(f"{i}_map_fd", fd))
+            branches = ", ".join(f"({b}, {t}, {f})" for b, t, f in fd["branches"])
+            spec = SPEC["map_fd"]
             source.append(f"""
-theorem replay_{i}_map_fd : FdResult {mode} cfg_{i}_map_fd := by
+theorem replay_{i}_map_fd :
+    FdResult {mode} cfg_{i}_map_fd ∧
+    ReferenceResult {mode} cfg_{i}_map_fd [{branches}]
+      {spec['miss_errno']} {spec['error_threshold']} := by
   have matchGraph : cfg_{i}_map_fd = mapFdGraph {mode} := by rfl
   rw [matchGraph]
-  exact mapFd {mode}
+  exact ⟨mapFd {mode}, references {mode}⟩
 
 open Lean in
 #eval show CoreM Unit from do

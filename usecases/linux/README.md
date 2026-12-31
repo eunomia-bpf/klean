@@ -21,7 +21,7 @@ C inputs include both passing and deliberately broken cases.
 | Module | ELF init and exit sections, registration and cleanup of the same device |
 | Livepatch | Matching LLVM signatures and canonical bodies, then a changed constant |
 | BPF kfunc | The release call receives the SSA result of the acquire call |
-| Cross-configuration | Lock traces, BPF ID removal and map FD lookup, including mismatched RT headers, IRQ flags and map operands |
+| Cross-configuration | Lock traces, BPF ID removal and map FD lookup, including mismatched RT headers, IRQ flags, map operands and reversed branches |
 
 The module fixture is an unlinked relocatable object. These tests exercise
 extraction without loading a module, applying a patch or running a BPF program.
@@ -238,8 +238,16 @@ layouts have different control flow.
 
 The extractor matches the map registry and lock, checks that the reference
 attempt uses the lookup result and follows its result to the descriptor
-call. On RT it checks the incoming value from the hit branch of the LLVM
-`phi`. Cleanup must use the same map operand as descriptor creation.
+call. Cleanup must use the same map operand as descriptor creation.
+The sorted graph edges alone cannot distinguish a branch from its reverse.
+The `branches` field preserves each test as `[block, true target, false target]`.
+The extractor checks the comparison and the SSA value it tests.
+
+| Test | Non-RT | RT |
+| --- | --- | --- |
+| Lookup returned null | `[3, 4, 5]` | `[3, 5, 4]` |
+| Reference result is an error pointer | `[5, 6, 7]` | `[5, 6, 7]` |
+| Descriptor is negative | `[7, 8, 9]` | `[7, 8, 9]` |
 
 With `--lean`, each graph must match its own layout. Starting empty,
 Flow checks the same contract on every finite walk through either graph.
@@ -250,9 +258,27 @@ the critical section, including on RT. Every return leaves the lock free.
 For an atomic caller, Lean checks a conflict on each layout. On non-RT,
 `[0, 1, 2, 3, 5]` passes sleep exclusion until block 7 creates the
 descriptor. On RT, `[0, 1, 2]` passes until the lock acquisition in
-block 3. These are paths in the projected graph. The proof does not
-establish branch feasibility, successful reference acquisition, or
-descriptor ownership.
+block 3. These are paths in the projected graph.
+
+### Map reference ownership
+
+Lean checks the three branch directions and tracks the pending reference
+attempt through the unlock. On RT the extractor checks both inputs to
+the shared `phi`. The hit forwards the attempt result. The miss supplies
+`ERR_PTR(-ENOENT)`. For this predecessor Lean uses the unsigned x86-64
+comparison `2^64 - 2 > 2^64 - 4096` to follow only the error edge after
+the unlock. The lock proof above still covers both outgoing edges.
+
+Under the call contracts, an error result ends the attempt without a
+reference. A non-error result gives the caller one map reference. A
+negative descriptor requires cleanup in block 8. Success transfers the
+reference to the descriptor. Flow checks that no attempt, lock or local
+reference remains at any return in either layout. Lean also exhibits a
+return with a live reference if either cleanup or transfer is omitted.
+
+This proof assumes the LLVM projection and the effects of the reference,
+descriptor and cleanup calls. It does not verify the callees, the concrete
+reference count, descriptor lifetime or general branch feasibility.
 
 ### Build and boot each profile
 

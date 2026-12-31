@@ -112,19 +112,22 @@ flags:
 lookup:
   {take}
   %map = call ptr @idr_find(ptr @map_idr, i64 1)
-  br i1 %cond, label %first, label %second
+  %missing = icmp eq ptr %map, null
+  br i1 %missing, label %{"second" if rt else "first"}, label %{"first" if rt else "second"}
 first:
   {inc if rt else release}
   br label %{"second" if rt else "error"}
 second:
-  {"%arg = phi ptr [ %ref, %first ], [ null, %lookup ]" if rt else inc}
+  {"%arg = phi ptr [ %ref, %first ], [ inttoptr (i64 -2 to ptr), %lookup ]" if rt else inc}
   {release}
-  br i1 %cond, label %error, label %create
+  %bad = icmp ugt ptr {"%arg" if rt else "%ref"}, inttoptr (i64 -4096 to ptr)
+  br i1 %bad, label %error, label %create
 error:
   br label %exit
 create:
-  call i32 @anon_inode_getfd(ptr null, ptr @bpf_map_fops, ptr {"%arg" if rt else "%ref"}, i32 0)
-  br i1 %cond, label %cleanup, label %exit
+  %fd = call i32 @anon_inode_getfd(ptr null, ptr @bpf_map_fops, ptr {"%arg" if rt else "%ref"}, i32 0)
+  %failed = icmp slt i32 %fd, 0
+  br i1 %failed, label %cleanup, label %exit
 cleanup:
   call void @bpf_map_put_with_uref(ptr {"%arg" if rt else "%ref"})
   br label %exit
@@ -140,7 +143,21 @@ exit:
     cfg = project(ir)
     assert [b for b, a in cfg["actions"] if a == "unlock"] == ([5] if rt else [4, 5])
     assert (4, 5 if rt else 6) in cfg["edges"]
+    assert cfg["branches"] == [(3, 5, 4) if rt else (3, 4, 5), (5, 6, 7), (7, 8, 9)]
+    for branch in ("%missing", "%bad", "%failed"):
+        line = next(line for line in ir.splitlines() if f"br i1 {branch}," in line)
+        test, yes, no = line.split(", ")
+        with unittest.TestCase().assertRaisesRegex(ValueError, "branch direction"):
+            project(ir.replace(line, f"{test}, {no}, {yes}"))
+    if rt:
+        with unittest.TestCase().assertRaisesRegex(ValueError, "reference result"):
+            project(ir.replace("inttoptr (i64 -2 to ptr)", "null"))
     for old, new, error in [
+        ("eq ptr %map", "ne ptr %map", "eq guard"),
+        ("i64 -4096", "i64 -4095", "ugt guard"),
+        ("br i1 %bad", "br i1 %cond", "ugt guard"),
+        ("slt i32 %fd", "slt i32 1", "slt guard"),
+        ("slt i32", "ult i32", "slt guard"),
         (release, "", "call count"),
         (release, release.replace("@map_idr_lock", "@link_idr_lock"), "lock release"),
         (inc, inc.replace("%map", "null"), "lookup result"),

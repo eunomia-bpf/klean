@@ -169,11 +169,71 @@ theorem mapFd (rt : Bool) : FdResult rt (mapFdGraph rt) := by
     rintro ⟨inv, h⟩
     exact Bool.false_ne_true (bad.symm.trans (sound g _ inv (by cases rt <;> decide) h _ walk).2.1)
 
+/- The sorted edge set loses branch polarity. Check the triples
+(source, true target, false target) for null, IS_ERR and fd < 0. -/
+def fdBranches (rt : Bool) : List (Nat × Nat × Nat) :=
+  [if rt then (3, 5, 4) else (3, 4, 5), (5, 6, 7), (7, 8, 9)]
+
+/- An attempt is unresolved until the error-pointer test. Only the
+non-error edge into descriptor creation confers a reference. -/
+def refEffects (rt : Bool) (event : String) : List String :=
+  match event with
+  | "inc" => fdEffects rt false "inc" ++ ["acq:attempt"]
+  | "fd" => ["rel:attempt", "acq:mapref", "sleep"]
+  | "put" => ["sleep", "rel:mapref"]
+  | _ => fdEffects rt false event
+
+/- Split two edges to discharge the attempt on error (10), or transfer
+the reference to the new descriptor on success (11). On RT specialize
+the shared unlock (5) for its miss predecessor (12). The checked phi
+forwards ERR_PTR(-ENOENT) there, so only the error successor is possible. -/
+def ownership (rt : Bool) (g : Cfg) (miss threshold : Nat) : Cfg :=
+  let missIsError := 2^64 - miss > 2^64 - threshold
+  let edges := g.edges.flatMap fun e =>
+    match e with
+    | (5, 6) => [(5, 10), (10, 6)]
+    | (7, 9) => [(7, 11), (11, 9)]
+    | (3, 5) => if rt ∧ missIsError then [(3, 12), (12, 6)] else [e]
+    | _ => [e]
+  let acts := g.actions.flatMap fun (b, a) =>
+    (refEffects rt a).map fun e => (b, e)
+  let onMiss := if rt then (actionsAt g 5).flatMap (refEffects rt) else []
+  ⟨13, g.entry, edges, acts ++ [(10, "rel:attempt"), (11, "rel:mapref")] ++
+    onMiss.map (fun e => (12, e))⟩
+
+def ReferenceResult (rt : Bool) (g : Cfg) (branches : List (Nat × Nat × Nat))
+    (miss threshold : Nat) : Prop :=
+  branches = fdBranches rt ∧ miss = 2 ∧ threshold = 4096 ∧
+  Safe (ownership rt g miss threshold) []
+
+theorem references (rt : Bool) :
+    ReferenceResult rt (mapFdGraph rt) (fdBranches rt) 2 4096 := by
+  refine ⟨rfl, rfl, rfl, ?_⟩
+  let inv : Inv := #[some [], some [], some [], some [], some ["spinlock"],
+    some (if rt then ["attempt", "spinlock"] else ["spinlock"]),
+    some [], some ["attempt"], some ["mapref"], some [], some ["attempt"],
+    some ["mapref"], some ["spinlock"]]
+  apply sound _ _ inv (by cases rt <;> decide)
+  cases rt <;> decide
+
+/- Both outcomes matter in each layout. Erasing just the failure cleanup
+or just the successful handoff leaves the reference live at return. -/
+theorem missingRelease (rt success : Bool) :
+    let g := ownership rt (mapFdGraph rt) 2 4096
+    let site := if success then 11 else 8
+    let broken := { g with actions := g.actions.erase (site, "rel:mapref") }
+    let path := [0, 1, 2, 3] ++ (if rt then [4] else []) ++ [5, 7, site, 9]
+    WalkFrom broken broken.entry path ∧ isExit broken 9 = true ∧
+      foldEffects broken path [] = some ["mapref"] := by
+  constructor
+  · cases rt <;> cases success <;> repeat' first | exact .here _ | refine .step (by decide) ?_
+  · cases rt <;> cases success <;> decide
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for c in [``access_requires_lock, ``sound, ``safe, ``bypass, ``atomicResult,
-            ``fdGuards, ``mapFd] do
+            ``fdGuards, ``mapFd, ``references, ``missingRelease] do
     unless Klean.constantOk env c do throwError "AxiomGate failed on {c}"
 
 end LinuxIdr

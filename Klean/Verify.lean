@@ -8,6 +8,7 @@ import Klean.Frontend.Extract
 import Klean.Frontend.Context
 import Klean.Frontend.Inspect
 import Klean.Frontend.Flow
+import Klean.Frontend.Contracts
 
 /-!
 # `Klean.Verify`: CI-first zero-generated-AST verification
@@ -257,6 +258,11 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
   | other =>
     IO.println s!"verify: unsupported backend {other}"
     return 1
+  let packs ← match Frontend.Contracts.select cfg.envPacks with
+    | .ok packs => pure packs
+    | .error msg =>
+      IO.eprintln s!"verify: {msg}"
+      return 1
   -- 1. compile_commands: targets list; if omitted, all translated C files
   let ccPath := if cfg.compileCommands.startsWith "/" then cfg.compileCommands
                 else toString (root / cfg.compileCommands)
@@ -388,6 +394,7 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
       let hash ← IO.ofExcept (fn.getObjValAs? String "hash")
       fnHashes := fnHashes.push { target, name, hash }
     for ext in (← IO.ofExcept (unit.getObjValAs? (Array Json) "externals")) do
+      if ← IO.ofExcept (ext.getObjValAs? Bool "compilerProvided") then continue
       let name ← IO.ofExcept (ext.getObjValAs? String "name")
       if !externals.contains name then externals := externals.push name
   if fnHashes.isEmpty then
@@ -428,7 +435,7 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
     let m := moduleNames[f.target]!
     s!"``VerifyBundle.{m}.{m}Src.fn_{f.name}"
   -- Build proofs + meta-audit (AxiomGate + coverage + forbid list)
-  let mut ax : List String := ["import Lean", "import Klean.AxiomGate", "import EnvSpec.LinuxKernel", "import EnvSpec.Posix"]
+  let mut ax : List String := ["import Lean", "import Klean.AxiomGate"]
   ax := ax ++ proofMods.map (fun st => s!"import {st}")
   ax := ax ++ [
     "open Lean",
@@ -439,21 +446,7 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
     "  let uncovered := fnNames.filter fun f => !audit.used.contains f",
     "  if !uncovered.isEmpty then",
     "    throwError (\"COVERAGE FAIL (not referenced in any theorem type): \" ++ toString uncovered)",
-    "  else",
-    "    -- match unresolved externals against built-in EnvSpec packs",
-    "    let packs : List (String × EnvSpec.Library) := [",
-    "      (\"posix\", EnvSpec.Posix.lib), (\"linux-kernel\", EnvSpec.LinuxKernel.lib)]",
-    "    let extNames : List String := [" ++ String.intercalate ", " (externals.toList.map (fun n => s!"\"{n}\"")) ++ "]",
-    "    let ignore (n : String) : Bool :=",
-    "      n.startsWith \"__compcert\" || n.startsWith \"__builtin\" || n == \"main\"",
-    "    let mut matched : List String := []",
-    "    let mut assumed : List String := []",
-    "    for e in extNames do",
-    "      if ignore e then continue",
-    "      let hit := packs.any (fun (_, L) => (L.find? e).isSome)",
-    "      if hit then matched := matched ++ [e] else assumed := assumed ++ [e]",
-    "    IO.println s!\"envspec: {matched.length} matched, {assumed.length} assumed [{String.intercalate \", \" assumed}]\"",
-    "    IO.FS.writeFile \"audit.md\" audit.summary"]
+    "  IO.FS.writeFile \"audit.md\" audit.summary"]
   -- Scan the same source files that Lake builds.
   let mut badText : List String := []
   for st in proofNames do
@@ -470,8 +463,6 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
     return 1
   auditSetup lakeDir proofNames
   let (pc, po) ← sh lakeDir "lake env lean --setup=MetaAudit.setup.json MetaAudit.lean"
-  for ln in po.splitOn "\n" do
-    if ln.startsWith "envspec:" then IO.println ln
   let auditPath := lakeDir / "audit.md"
   if pc != 0 || !(← auditPath.pathExists) then
     IO.println s!"proof build/meta-audit failed:\n{po}"
@@ -480,6 +471,8 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
     IO.FS.createDirAll storeDir
     writeHashes store ⟨fnHashes, contexts⟩
     IO.println s!"wrote proof-store hashes for {fnHashes.size} functions"
+  let entries := Frontend.Contracts.inventory packs externals
+  IO.println s!"envspec: {Frontend.Contracts.totals entries}"
   IO.println s!"verify ok: {mods.length} targets, {fnHashes.size} functions, 100% covered"
   -- concise summary
   let audit ← IO.FS.readFile auditPath

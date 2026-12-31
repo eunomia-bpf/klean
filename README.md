@@ -227,6 +227,30 @@ external declarations and symbol visibility even when function bodies
 stay the same. Run `lake env python3 examples/multi/test/context.py` to
 exercise the initializer and layout checks.
 
+### Review external contracts
+
+For Csyntax, select the libraries to search by name in `.klean.toml`.
+
+```toml
+env_packs = ["posix", "linux-kernel"]
+```
+
+These are the two bundled packs. Earlier versions always searched both.
+Omitting `env_packs` or setting it to `[]` now selects none. Unknown and
+duplicate names fail before extraction, including during `--update-store`.
+
+The summary lists each distinct external function declared across the
+translation units, excluding compiler builtins and runtime helpers.
+For example, selecting only `posix` reports `bounds_check` as verified,
+`free` as assumed with the library's reason, and `spin_lock` as assumed
+without a selected contract. This is a name lookup. It checks neither
+signatures nor linkage, so a declaration can appear even if another target
+defines the symbol. The labels describe the library contracts. They do
+not prove the linked C implementations or change proof coverage.
+
+Run `lake env python3 examples/multi/test/contracts.py` to check pack
+selection, assumption counts and failed updates against one proof store.
+
 ## Verify LLVM resource use
 
 Build the CLI as above. The LLVM backend needs Python 3.10+ and Clang.

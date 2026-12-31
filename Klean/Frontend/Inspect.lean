@@ -48,23 +48,33 @@ def definedFunctions (p : CsyntaxProgram) (names : List (CompCert.Ident × Strin
                key := key, hash := strHash (key ++ (keyOfName? names id).getD "") }
     | _ => none
 
-/-- All external functions referenced by `p`. -/
-def externals (p : CsyntaxProgram) : List (CompCert.Ident × CType) :=
+private def externalDecls (p : CsyntaxProgram) : List (CompCert.Ident × ExternalFunction × CType) :=
   p.progDefs.filterMap fun (id, d) =>
     match d with
-    | .Gfun (.External _ _ res _) => some (id, res)
+    | .Gfun (.External ef _ res _) => some (id, ef, res)
     | _ => none
+
+/-- All external functions referenced by `p`. -/
+def externals (p : CsyntaxProgram) : List (CompCert.Ident × CType) :=
+  (externalDecls p).map fun (id, _, res) => (id, res)
+
+/-- CompCert emits its debug builtin as an ordinary external. Keep allocation
+primitives and user declarations, even if they share a compiler prefix. -/
+private def compilerProvided : ExternalFunction → Bool
+  | .EF_builtin .. | .EF_runtime .. | .EF_external "__builtin_debug" _ => true
+  | _ => false
 
 /-- JSON report of functions and externals. -/
 def programJson (p : CsyntaxProgram) (names : List (CompCert.Ident × String)) : Lean.Json :=
   let fns := definedFunctions p names
-  let ext := externals p
+  let ext := externalDecls p
   Json.mkObj [
     ("functions", Json.arr (fns.toArray.map fun f => Json.mkObj [
       ("id", Json.num (Lean.JsonNumber.fromNat f.id)),
       ("name", Json.str f.name),
       ("hash", Json.str (toString f.hash))])),
-    ("externals", Json.arr (ext.toArray.map fun (id, _) => Json.mkObj [
+    ("externals", Json.arr (ext.toArray.map fun (id, ef, _) => Json.mkObj [
+      ("compilerProvided", Json.bool (compilerProvided ef)),
       ("id", Json.num (Lean.JsonNumber.fromNat id)),
       ("name", Json.str ((keyOfName? names id).getD (toString id)))]))]
 

@@ -4,6 +4,6 @@ targets = [
   "src/add.c",
   'src/hex.c',
 ]
-env_packs = ["ringbuf", "dynptr"]
+env_packs = ["posix"]
 proofs = "proofs"
 proof_store = "proofs"

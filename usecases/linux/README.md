@@ -14,6 +14,8 @@ python3 -B usecases/linux/ci/smoke.py
 
 This compiles a small atomic increment twice with different preprocessor
 flags. Flow must accept the balanced paths and flag the extra unlock.
+Small configuration fixtures also exercise all three profiles, a mismatched
+profile and a stale C header.
 After `lake build`, add `--lean` to check the two generated certificates.
 Neither test needs Linux or QEMU. A GitHub Actions job can run the fast test
 after checkout with `- uses: ./usecases/linux/ci`.
@@ -32,7 +34,12 @@ usecases/linux/scripts/fetch-and-verify.sh \
 ```
 
 The script checks the Git revision, the build's `source` link and kernel
-release. It boots `arch/x86/boot/bzImage` with TCG and runs BusyBox `uname -rm`
+release. Before boot it compares `.config` with the definitions in
+`include/generated/autoconf.h` that Clang sees. Rebuild and regenerate the
+database after changing configuration. The header check alone cannot
+establish which configuration produced an existing image.
+
+QEMU boots `arch/x86/boot/bzImage` with TCG and runs BusyBox `uname -rm`
 through `rdinit=/bin/sh`. The serial console must report
 `KLEAN_LINUX_BOOT_OK 7.4.0+ x86_64` and the guest must exit without a panic
 within 60 seconds. The default initramfs is `$BUILD/../initramfs.cpio.gz`.
@@ -82,10 +89,21 @@ overlay, and runs `olddefconfig` before building `bzImage`.
 
 Kconfig resolves dependencies. In particular, the original fragment requests
 `SECCOMP_FILTER` but only the network profile enables its `NET` prerequisite.
-The reference build used Clang/LLD 19.1.7. Compiler probes can change the
-resolved configuration. Compare `config_sha256` across summaries.
-`reference_config` records an exact match to the pinned minimal configuration.
-Other configurations at the pinned release are accepted.
+With an existing build, use `--profile` to check the requested settings
+without rebuilding. For example, to check the networking overlay, run
+
+```sh
+usecases/linux/scripts/fetch-and-verify.sh \
+  --linux-src "$LINUX" --build-dir "$BUILD" --initrd "$INITRD" \
+  --profile bpf-seccomp-net > /tmp/linux-net.json
+```
+
+The check permits additional options and accounts for the `NET` dependency.
+Omit `--profile` for custom builds. The summary then reports `profile: null`.
+Compare `config_sha256` across runs. Only `reference_config: true` indicates
+a byte-for-byte match with the pinned minimal configuration. Its compiler
+probes recorded Clang/LLD 19.1.7, rustc 1.101.0 with LLVM 23.1.8 and
+pahole 1.30. Different tool versions can change the digest.
 
 ## Interpret the summary
 

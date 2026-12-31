@@ -30,6 +30,53 @@ def fragments():
     return paths
 
 
+def profile_fragments(profile):
+    paths = fragments()
+    selected = [paths["minimal-boot"]]
+    if profile != "minimal-boot":
+        selected.append(paths[profile])
+    return selected
+
+
+def settings(path):
+    return dict(line.split("=", 1) for line in path.read_text().splitlines()
+                if line.startswith("CONFIG_"))
+
+
+def check_config(build, profile):
+    # Kconfig writes the C definitions used by the compiler separately from .config.
+    config = settings(build / ".config")
+    if not config:
+        raise ValueError("empty kernel configuration")
+    header = build / "include/generated/autoconf.h"
+    macros = dict(line.removeprefix("#define ").split(" ", 1)
+                  for line in header.read_text().splitlines()
+                  if line.startswith("#define CONFIG_"))
+    for key, value in config.items():
+        name = key + "_MODULE" if value == "m" else key
+        expected = "1" if value in ("y", "m") else value
+        actual = macros.pop(name, None)
+        # Kconfig adds a prefix to unprefixed hexadecimal values in C.
+        if actual != expected and actual != "0x" + value:
+            raise ValueError(f"{header} disagrees with .config for {key}")
+    if macros:
+        raise ValueError(f"{header} has unexpected definition {next(iter(macros))}")
+
+    if profile:
+        requested = {}
+        for path in profile_fragments(profile):
+            requested.update(settings(path))
+        # The pinned tiny configuration has no networking by default.
+        if requested.get("CONFIG_NET") != "y" and config.get("CONFIG_NET") != "y":
+            requested.pop("CONFIG_SECCOMP_FILTER", None)
+        missing = [k for k, v in requested.items() if config.get(k) != v]
+        if missing:
+            raise ValueError(f"{profile} settings not satisfied: {', '.join(missing)}")
+    sha = digest(build / ".config")
+    return {"profile": profile, "config_sha256": sha,
+            "reference_config": sha == PIN["reference_config_sha256"]}
+
+
 def run(*args, **kwargs):
     subprocess.run(args, check=True, stdout=sys.stderr, **kwargs)
 
@@ -47,7 +94,7 @@ def check_source(src):
 def prepare(directory, profile, jobs):
     if directory.is_relative_to(ROOT) or directory.exists():
         raise ValueError("--fetch needs a new directory outside the repository")
-    paths = fragments()
+    selected = profile_fragments(profile)
     src, build = directory / "linux", directory / "build"
     src.mkdir(parents=True)
     run("git", "init", "-q", src)
@@ -57,9 +104,6 @@ def prepare(directory, profile, jobs):
     build.mkdir()
     make = ["make", "-C", src, f"O={build}", "ARCH=x86", "LLVM=1", f"-j{jobs}"]
     run(*make, "tinyconfig")
-    selected = [paths["minimal-boot"]]
-    if profile != "minimal-boot":
-        selected.append(paths[profile])
     run(src / "scripts/kconfig/merge_config.sh", "-m", ".config", *selected, cwd=build)
     run(*make, "olddefconfig")
     run(*make, "bzImage")
@@ -130,7 +174,7 @@ def analyze(src, build, work, jobs, shards=None):
     if report["tus_parsed"] != len(commands) or not report["functions_extracted"]:
         raise ValueError("incomplete or empty IR extraction")
     summary = {k: report[k] for k in (
-        "tus_parsed", "functions_total", "functions_extracted", "ops_unknown",
+        "tus_parsed", "functions_total", "functions_extracted", "ops_total", "ops_unknown",
         "inline_asm_calls", "atomic_ops",
     )}
     del report
@@ -154,7 +198,8 @@ def main():
     source.add_argument("--linux-src", type=Path, help="existing clean Linux checkout")
     source.add_argument("--fetch", type=Path, help="new external directory for source and build")
     parser.add_argument("--build-dir", type=Path, help="existing LLVM build (read only)")
-    parser.add_argument("--profile", choices=PIN["fragments"], help="for --fetch only")
+    parser.add_argument("--profile", choices=PIN["fragments"],
+                        help="build this profile or check it against an existing build")
     parser.add_argument("--initrd", type=Path, help="static BusyBox initramfs")
     parser.add_argument("--jobs", type=int, choices=range(1, 5), default=2)
     args = parser.parse_args()
@@ -165,22 +210,22 @@ def main():
     if args.fetch:
         if args.build_dir:
             parser.error("--fetch creates its own build directory")
-        src, build = prepare(args.fetch.resolve(), args.profile or "minimal-boot", args.jobs)
+        args.profile = args.profile or "minimal-boot"
+        src, build = prepare(args.fetch.resolve(), args.profile, args.jobs)
     else:
-        if not args.build_dir or args.profile:
-            parser.error("use --linux-src with --build-dir and without --profile")
+        if not args.build_dir:
+            parser.error("use --linux-src with --build-dir")
         src, build = args.linux_src.resolve(), args.build_dir.resolve()
         check_source(src)
     if (build / "source").resolve() != src:
         parser.error("expected an out-of-tree build of the selected source")
     if (build / "include/config/kernel.release").read_text().strip() != PIN["version"]:
         parser.error(f"expected kernel release {PIN['version']}")
-    sha = digest(build / ".config")
+    config = check_config(build, args.profile)
     marker = boot(build, args.initrd)
     with tempfile.TemporaryDirectory(prefix="klean-linux-") as temp:
         results = analyze(src, build, Path(temp), args.jobs)
-    print(json.dumps({"commit": PIN["commit"], "config_sha256": sha,
-                      "reference_config": sha == PIN["reference_config_sha256"],
+    print(json.dumps({"commit": PIN["commit"], **config,
                       "boot": marker, **results}, indent=2))
 
 

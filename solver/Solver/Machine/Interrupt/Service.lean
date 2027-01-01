@@ -149,4 +149,39 @@ theorem quiet_vectors {M : MachineSemantics (platform P)} {tr : Trace}
     · rfl
   rwa [checkQuiet, eq] at checked
 
+/-- A local checkpoint need only retain this CPU's entries and returns.
+A pending source does not suspend a continuation. Other CPUs may still
+be inside handlers when this CPU reaches the checkpoint. -/
+theorem normal_of_filter {M : MachineSemantics (platform P)} {tr : Trace}
+    {c : CpuId} {keep : Label → Bool}
+    (frame : Frame ports M) (run : Steps M s tr t) (normal : s.irq.inService c = [])
+    (entries : ∀ v, keep (.vis (.irqDeliver c v)) = true)
+    (returns : ∀ v, keep (.vis (.irqReturn c v)) = true)
+    (ok : (tr.filter keep).foldlM (track c) [] = some []) :
+    t.irq.inService c = [] := by
+  have same (stack : List Nat) :
+      (tr.filter keep).foldlM (track c) stack = tr.foldlM (track c) stack := by
+    clear ok run
+    induction tr generalizing stack with
+    | nil => rfl
+    | cons l tr ih =>
+      by_cases h : keep l = true
+      · simp [h, List.foldlM_cons, ih]
+      have skip : track c stack l = some stack := by
+        cases l with
+        | tau => rfl
+        | vis e =>
+          cases e <;> try rfl
+          case irqDeliver j v =>
+            by_cases eq : j = c
+            · exact (h (eq.symm ▸ entries v)).elim
+            simp [track, eq]
+          case irqReturn j v =>
+            by_cases eq : j = c
+            · exact (h (eq.symm ▸ returns v)).elim
+            simp [track, eq]
+      simp [h, skip, List.foldlM_cons, ih]
+  rw [same] at ok
+  exact (frame.balanced run ok).trans normal
+
 end Solver.Machine.Interrupt.Service

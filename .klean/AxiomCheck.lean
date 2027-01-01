@@ -94,6 +94,7 @@ import Solver.Isa.Interruptible
 import Solver.Isa.Compare
 import Solver.Isa.Wide
 import Solver.Isa.ProtectionKey
+import Solver.Isa.PlatformRegister
 import Solver.Isa.Counter
 import Solver.Isa.MsrStatus
 import Solver.Isa.Debug
@@ -188,6 +189,12 @@ open Lean
     ``Solver.Machine.Arch.X86.ProtectionKey.write_then_fault,
     ``Solver.Isa.ProtectionKey.effect,
     ``Solver.Isa.ProtectionKey.mixedSim,
+    ``Solver.Machine.Arch.X86.PlatformRegister.finish_result,
+    ``Solver.Machine.Arch.X86.PlatformRegister.accepts_mono,
+    ``Solver.Isa.PlatformRegister.sim,
+    ``Solver.Isa.PlatformRegister.effect,
+    ``Solver.Isa.PlatformRegister.serialize_step,
+    ``Solver.Isa.PlatformRegister.faulting_blocks,
     ``Solver.Machine.Arch.X86.Counter.finish_result,
     ``Solver.Isa.Counter.lfence_checked,
     ``Solver.Isa.Counter.fence_shadow,

@@ -77,9 +77,9 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks the
 general effect theorem together with its encoding proof or concrete replay. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `b5a99eb`.
-The 218 distinct certificates cover 21,677 local sites (98.22%).
-Of the 392 remaining sites, 255 lack ISA contracts, 108 need control-flow
+The aggregate compares the same ordered 22,069 sites with `3211d94`.
+The 227 distinct certificates cover 21,697 local sites (98.31%).
+Of the 372 remaining sites, 235 lack ISA contracts, 108 need control-flow
 lifting, 10 need privilege semantics, eight need interrupt semantics and
 11 need device semantics. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.

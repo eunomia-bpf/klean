@@ -30,7 +30,7 @@ def check_transfer():
     # Small divisors make the remainder straddle zero.
     assert rp.binary("srem", {}, 16, DIVIDEND, rp.Span(1, 2)) == rp.WORD
     assert rp.binary("srem", {}, 16, DIVIDEND, rp.Span(65520, 65535)) == rp.WORD
-    # A zero divisor traps.
+    # Zero cannot establish a defined remainder.
     assert rp.binary("srem", {}, 16, DIVIDEND, rp.Span(0, 0)) is None
     # The positive mirror keeps the positive dividend below its divisor.
     assert rp.binary("srem", {}, 16, rp.Span(1, 8), rp.Span(9, 16)) == rp.Span(1, 8)
@@ -70,7 +70,7 @@ def main():
                       (NEGATIVE, "select i1 %k, i16 -8, i16 -9"),
                       (NEGATIVE, "select i1 %k, i16 -16, i16 -1"),
                       (NEGATIVE, "select i1 %k, i16 1, i16 8"),
-                      ("and i16 %x, 7", "and i16 %x, 15"),
+                      ("%low = and i16 %x, 7", "%low = and i16 %x, 15"),
                       ("srem i16 %num, %den", "srem i16 poison, %den"),
                       ("srem i16 %num, %den", "srem i16 %num, poison")):
         assert source.count(old) == 1, old
@@ -87,13 +87,12 @@ def main():
             assert plan and plan.post == rp.WORD, (new, plan and plan.post)
             assert rp.dispatch(root, changed, bindings,
                                *rp.analyze(changed, bindings, graph)[:2]) is None
-    # A zero-capable divisor is undefined: no summary at all, since the
-    # zero divisor appears in a selected arm.
+    # A selected zero divisor prevents a defined return bound.
     changed = list(rp.extract.iter_functions(source.replace(NEGATIVE, "select i1 %k, i16 0, i16 -9")))
     plan = rp.propose(changed[dep], {}, {})
     assert plan is not None and plan.post is None
     reject(changed, selected)
-    # A narrower divisor keeps the identity and the caller's divisor bound.
+    # Both signs preserve the identity when all magnitudes exceed eight.
     for new in ("select i1 %k, i16 -16, i16 -10", "select i1 %k, i16 9, i16 16"):
         changed = list(rp.extract.iter_functions(source.replace(NEGATIVE, new)))
         assert rp.declaration(changed[dep]) != rp.declaration(functions[dep])
@@ -102,8 +101,22 @@ def main():
         assert rp.dispatch(root, changed, bindings,
                            *rp.analyze(changed, bindings, graph)[:2]) is not None
 
+    # The masked divisor covers all eight values, including the interior
+    # of the interval between the selected endpoints.
+    dep, root = names["negative_identity"], names["divide_by_identity"]
+    assert posts[dep] == DIVIDEND
+    assert rp.infer(functions[root]) is None
+    selected = rp.dispatch(root, functions, bindings, posts, plans)
+    assert selected and selected[root].dependencies == (dep,)
+    chunks.append(rp.theorem(len(chunks) - 1, functions, selected, ranks))
+    reject(functions, {**selected, dep: replace(selected[dep], post=rp.Span(65529, 65535))})
+    changed = list(rp.extract.iter_functions(
+        source.replace("add i16 %ymask, -16", "add i16 %ymask, -8")))
+    assert rp.declaration(changed[dep]) != rp.declaration(functions[dep])
+    reject(changed, selected)
+
     rp.cache.run_lean("".join(chunks), len(chunks) - 1, rp.cache.MEMORY_MIB)
-    print(f"Checked an i16 remainder identity table and rejected {len(chunks) - 2} invalid tables")
+    print(f"Checked two i16 remainder identity tables and rejected {len(chunks) - 3} invalid tables")
 
 
 if __name__ == "__main__":

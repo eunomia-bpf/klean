@@ -65,7 +65,10 @@ Leading phi operands read one predecessor snapshot. Replay reduces masks,
 signed ranges and packed pointer displacements to unsigned bounds and can
 refine both edges of an unsigned comparison. Arithmetic checks include
 shift counts, wrap flags, nonzero divisors and signed division overflow.
-An exact division needs more than a nonzero divisor and stays unsupported.
+For `udiv exact` and `sdiv exact`, replay also proves zero remainder when
+the dividend is zero, the divisor is a unit (1 or signed −1), or both
+operands are constants and the divisor divides the dividend. Other cases
+remain inconclusive, even if both dividend endpoints are divisible.
 
 For unsigned division, replay divides the smallest dividend by the largest
 divisor for the lower bound and the largest dividend by the smallest divisor
@@ -229,3 +232,13 @@ Run `python3 tests/summary/extrema.py` to check both signed and unsigned
 clamps. The signed byte caller needs a lower bound of 1 for division and
 an upper bound of 7 for shifting. The negative clamp returns words in
 [240, 252], representing signed values from -16 through -4.
+
+Run `python3 tests/summary/negative_max.py` to check signed maximum on a
+wholly negative span. A masked offset becomes [-8, -1] and the signed
+floor minus four clamps it to [-4, -1], encoded as [252, 255], which is
+the exact unsigned interval the replay table promises. Subtracting 251 gives
+a shift count and divisor in [1, 4]. The script also checks all unsigned
+intervals and constants at widths two through five against signed maximum
+and checks the sign boundary at byte and word widths. For a full byte
+with a floor of four, signed maximum yields [4, 127]. Switching to
+unsigned maximum invalidates that table and yields [4, 255].

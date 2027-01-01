@@ -12,10 +12,7 @@ def retry (bs : List UInt8) (attempts : List (List Trace)) : Option (List UInt8)
   attempts.foldlM (PostedOutput.Stream.checkChunks c i d) bs
 
 /-- Read the completed copy once. Later attempts consume its unsent suffix. -/
-def check (sender : UserCopy.Window) (r : UserCopy.Result) (attempts : List (List Trace)) :
-    Option (List UInt8) := do
-  let bs ← TranslatedPort.buffer sender.table sender.permit r.ram sender.cache sender.base r.done
-  retry c i d bs attempts
+abbrev check := CopyOut.withPayload (retry c i d)
 
 open PostedOutput.Stream in
 private theorem joined {bs rest : List UInt8} {attempts : List (List Trace)}
@@ -40,8 +37,8 @@ fails if a ready poll or a posted request straddles a boundary. -/
 theorem flatten {sender : UserCopy.Window} {r : UserCopy.Result} {attempts : List (List Trace)}
     {rest : List UInt8} (accepted : check c i d sender r attempts = some rest) :
     PostedCopy.check c i d sender r attempts.flatten = some rest := by
-  unfold check at accepted
-  unfold PostedCopy.check
+  unfold check CopyOut.withPayload at accepted
+  unfold PostedCopy.check CopyOut.withPayload
   obtain ⟨bs, read, ran⟩ := Option.bind_eq_some_iff.mp accepted
   exact Option.bind_eq_some_iff.mpr ⟨bs, read, joined c i d ran⟩
 
@@ -108,11 +105,10 @@ theorem execute {p : Platform} (valid : c.valid = true) (s : Memory.State p .sc)
       t.bus d = [] ∧ t.memory = r.ram ∧
       t.devices d = seen.foldl (applyByte c) (z.devices d) := by
   have ok := UserCopy.exact_copy q s.memory n safe
-  obtain ⟨bs, src, len, _⟩ :=
-    (PostedCopy.check_iff c i d sender ok alias attempts.flatten rest).mp (flatten c i d accepted)
-  rw [check, CopyOut.buffered_prefix ok alias, src] at accepted
+  obtain ⟨bs, src, len, eq⟩ := CopyOut.payload sender (retry c i d) ok alias
+  rw [check, eq] at accepted
   obtain ⟨split, t, drained, path, clear, mem, bank⟩ :=
-    runs c i d valid (bs := bs) (attempts := attempts) (rest := rest) accepted z empty
+    runs c i d valid accepted z empty
   subst bs
   rw [List.length_append] at len
   exact ⟨ok, UserCopy.physical s i q n safe, src, len, t, drained, path, clear, mem.trans same, bank⟩

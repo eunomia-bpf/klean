@@ -1,9 +1,11 @@
-"""Replay write exclusion, store footprints and scalar port exchanges in linked ELF64 files."""
+"""Replay memory effects, stack returns and scalar port exchanges in linked ELF64 files."""
 import argparse
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import subprocess
 
 if __package__:
@@ -33,29 +35,33 @@ def inventory(elf):
     return ranges
 
 
+def disassembly(elf):
+    with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
+        for line in proc.stdout:
+            cols = line.split("\t")
+            if len(cols) >= 3 and cols[0].endswith(":"):
+                addr = int(cols[0][:-1], 16)
+                yield addr, bytes.fromhex(cols[1]), cols[2].split()
+        if proc.wait():
+            raise ValueError("disassembly failed")
+
+
 def propose(elf, ranges, path):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
     jumps = {}
     branches = {}
-    with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
-        for line in proc.stdout:
-            cols = line.split("\t")
-            if len(cols) >= 3 and cols[0].endswith(":"):
-                addr = int(cols[0][:-1], 16)
-                insns[addr] = bytes.fromhex(cols[1])
-                words = cols[2].split()
-                if len(words) > 1 and words[0].startswith("j"):
-                    targets = jumps if words[0] == "jmp" else branches
-                    try:
-                        targets[addr] = int(words[1], 16)
-                    except ValueError:
-                        pass  # Indirect operand.
-                if words and words[0] in ("in", "out", "inb", "inw", "inl", "outb", "outw", "outl"):
-                    ports[addr] = insns[addr]
-        if proc.wait():
-            raise ValueError("disassembly failed")
+    for addr, part, words in disassembly(elf):
+        insns[addr] = part
+        if len(words) > 1 and words[0].startswith("j"):
+            targets = jumps if words[0] == "jmp" else branches
+            try:
+                targets[addr] = int(words[1], 16)
+            except ValueError:
+                pass  # Indirect operand.
+        if words and words[0] in ("in", "out", "inb", "inw", "inl", "outb", "outw", "outl"):
+            ports[addr] = insns[addr]
     proposals = {}
     whole = {}
     edges = {}
@@ -210,11 +216,107 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay_epilogues(elf, work, ranges):
+    """Propose one contiguous register-pop sequence per near return address."""
+    raw = elf.read_bytes()
+    loads, header = pointers.load_map(raw, elf)
+    _, symbols = pointers.inventory(raw, {})
+    returns = {}
+    pops = []
+    end = None
+    for addr, part, words in disassembly(elf):
+        if addr != end:
+            pops = []
+        end = addr + len(part)
+        if (len(words) == 2 and words[0] in ("pop", "popq")
+                and re.fullmatch(r"%r(?:[abcd]x|[sb]p|[sd]i|[89]|1[0-5])", words[1])):
+            pops.append((addr, part, words[1][1:]))
+            continue
+        if part == b"\xc3":
+            returns[addr] = pops
+        pops = []
+
+    # Several symbols can cover one RET. Prefer the earliest containing
+    # start, retaining only instructions inside that symbol.
+    sites = {}
+    addresses = sorted(returns)
+    for key in sorted(ranges):
+        base, size = key
+        for j in range(bisect_left(addresses, base), bisect_left(addresses, base + size)):
+            sites.setdefault(addresses[j], key)
+
+    groups = defaultdict(list)
+    missed = Counter()
+    for addr, key in sorted(sites.items()):
+        seq = [x for x in returns[addr] if x[0] >= key[0]]
+        if not seq:
+            missed["no_register_pops"] += 1
+            continue
+        if any(reg == "rsp" for _, _, reg in seq):
+            missed["stack_pointer_destination"] += 1
+            continue
+        pc = seq[0][0]
+        size = addr + 1 - pc
+        text = pointers.locate(loads, pc, size)
+        if not text or not text[2] & 1 or key not in symbols:
+            missed["unbound"] += 1
+            continue
+        segment, off, _ = text
+        data = b"".join(part for _, part, _ in seq) + b"\xc3"
+        if data != raw[off:off+size]:
+            raise ValueError("epilogue disagrees with executable load bytes")
+        table, slot = symbols[key]
+        groups[segment].append(dict(pc=hex(pc), ret=hex(addr), offset=off, bytes=data.hex(),
+                                    widths=[len(part) for _, part, _ in seq] + [1],
+                                    registers=[reg for _, _, reg in seq], steps=len(seq) + 1,
+                                    base=hex(key[0]), extent=key[1], symbols=sorted(ranges[key]),
+                                    table=table, symbol=slot, residual=[]))
+
+    proof = work / "Epilogues.lean"
+    rows = []
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedEpilogue\nimport Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedEpilogue",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 8192", *header, sep="\n", file=out)
+        for segment, group in groups.items():
+            for start in range(0, len(group), 32):
+                name = f"exits{len(rows)}"
+                claims = []
+                for row in group[start:start+32]:
+                    regs = ", ".join(f"(.{d}, {n})" for d, n in
+                                     zip(row["registers"], row["widths"][:-1], strict=True))
+                    claims.append(f"⟨⟨{row['table']}, {row['symbol']}, {int(row['base'], 16)}, "
+                                  f"{row['extent']}⟩, {int(row['pc'], 16)}, {pointers.body(row)}, [{regs}]⟩")
+                    rows.append(dict(row, theorem=name))
+                print(f"def {name}Rows : List Row := [{', '.join(claims)}]", file=out)
+                print(f"theorem {name} : ∀ r ∈ {name}Rows, Receipt binary image r := "
+                      f"batch parsed ok{segment} mem{segment} (by decide +kernel)", file=out)
+                print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                      'throwError "epilogue audit failed"', file=out)
+    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    receipts = work / "epilogues.jsonl"
+    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    return dict(property="Register loads and return from a linked POP sequence",
+                unit="distinct near RET address in a sized function", missed=missed,
+                receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+                pops=sum(len(row["registers"]) for row in rows),
+                tiers=dict(Extracted=len(sites), LocallyCertified=len(rows),
+                           ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+
+
+def replay(elf, work, *, ports_only=False, epilogues=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
+    if epilogues:
+        report = dict(elf_sha256=original, epilogues=replay_epilogues(elf, work, ranges))
+        if digest(elf) != original:
+            raise ValueError("ELF changed during epilogue replay")
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     spans = work / "spans.txt"
     proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
     if ports_only:
@@ -488,6 +590,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--epilogues", action="store_true", help="check register pops through near return")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports, epilogues=args.epilogues)))

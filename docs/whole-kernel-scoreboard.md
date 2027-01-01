@@ -24,6 +24,7 @@ inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
+| [Register loads and near return](#linked-return-epilogues), linked x86-64 RET addresses | 15,507 | 7,764 | 7,764 | 7,764 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
@@ -162,6 +163,29 @@ executable load segment. Its bytes are fetched from the resulting state.
 The property stops before executing the destination. It gives no credit
 for source write exclusion, reachability of the branch, address translation
 or destination behavior.
+
+### Linked return epilogues
+
+The minimal image has 15,507 distinct one-byte near RET addresses in
+sized functions. [LinkedEpilogue](../solver/Solver/EndToEnd/LinkedEpilogue.lean)
+closed **7,764** of them across 7,763 distinct function ranges. The traces
+include 28,409 register pops. Another 7,198 addresses lacked a preceding
+run of 64-bit register pops within the symbol and 545 lacked an executable
+file binding. Aliases count once.
+
+Each trace starts with a live CPU at the first proposed POP. Lean checks
+the enclosing function symbol and re-decodes the executable bytes in the
+loaded image. With `n` pops, the CPU can take `n + 1` steps preserving
+memory. Each pop loads the next eight-byte stack word. Repeated destinations
+keep the last load. Untouched general registers retain their values.
+POP into RSP is excluded. RET reads the word at the initial RSP plus
+`8 * n`. A canonical target becomes RIP and advances RSP by another eight
+bytes. A noncanonical target stops execution before that final increment.
+
+Instruction fetch uses immutable text at link addresses and stack reads
+use the total virtual data store. These exit proofs leave entry reachability,
+the origin of saved words, address translation, interference and execution
+at the destination open. They add no whole-function or inline assembly credit.
 
 ### Linked scalar store footprints
 
@@ -795,9 +819,15 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --epilogues --work-dir "$WORK/epilogues"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
+
+The Linux sweep records exit results under `linked.epilogues`. The
+standalone command emits `Epilogues.lean` and `epilogues.jsonl`. The
+receipt SHA-256 is
+`d74340741e30b946065bacd221fede77cc76328cdc9f21d616ad9b8eea61fa03`.
 
 `shadow.jsonl` records each checked address, operation and byte sequence.
 Its SHA-256 is

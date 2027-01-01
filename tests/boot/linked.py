@@ -86,9 +86,60 @@ zero_fill: .zero 1
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
 
 
+def check_epilogues(work):
+    source, elf, out = work / "returns.S", work / "returns", work / "exits"
+    source.write_text("""
+.text
+.globl leave_frame
+.type leave_frame,@function
+leave_frame:
+    call plain
+    pop %rbx; pop %r12; pop %rbx; ret
+    pop %rbp; ret
+    pop %rsp; ret
+    pop %r8w; ret
+    pop %rax
+.size leave_frame,.-leave_frame
+.set same_frame,leave_frame
+.type plain,@function
+plain: ret
+.size plain,.-plain
+""")
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,leave_frame", source, "-o", elf],
+                   check=True)
+    result = subprocess.check_output([SOLVE, "linked", elf, "--epilogues", "--work-dir", out],
+                                     cwd=ROOT, text=True)
+    report = json.loads(result)["epilogues"]
+    assert report["tiers"] == dict(Extracted=5, LocallyCertified=2,
+                                   ConditionallyMachineVerified=2, ClosedForProperty=2)
+    assert report["missed"] == {"no_register_pops": 2, "stack_pointer_destination": 1}
+    first, second = map(json.loads, (out / "epilogues.jsonl").read_text().splitlines())
+    assert first["symbols"] == ["leave_frame", "same_frame"]
+    assert first["registers"] == ["rbx", "r12", "rbx"] and first["steps"] == 4
+    assert second["registers"] == ["rbp"] and second["steps"] == 2
+
+    proof = (out / "Epilogues.lean").read_text()
+    image = elf.read_bytes()
+    off = second["offset"]
+    assert image[off:off+2] == bytes.fromhex("5dc3")
+    # Change the register claim alone, then the image alone. Finally make
+    # both agree on POP RSP, which invalidates the linear stack cursor.
+    bad = work / "BadExit.lean"
+    for reg, opcode in (("rbx", 0x5d), ("rbp", 0x5b), ("rsp", 0x5c)):
+        elf.write_bytes(image[:off] + bytes([opcode]) + image[off+1:])
+        claim = proof.replace("(.rbp, 1)", f"(.{reg}, 1)")
+        if reg == "rsp":
+            claim = claim.replace("[[93], [195]]", "[[92], [195]]")
+        bad.write_text(claim)
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        check_epilogues(work)
         check_range_bounds(work)
         elf = work / "image"
         source = work / "ranges.S"

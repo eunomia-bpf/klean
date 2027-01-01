@@ -87,8 +87,12 @@ def binary(op, flags, width, left, right):
             return WORD
     if op == "add" and not flags.get("nuw") and -sign <= x.lo + y.lo and x.hi + y.hi < sign:
         return WORD
-    if op in ("udiv", "urem") and b.lo > 0 and (op == "urem" or not flags.get("exact")):
-        return WORD
+    if op in ("udiv", "urem") and 0 < b.lo <= b.hi:
+        if op == "udiv":
+            if flags.get("exact"):
+                return None
+            return Span(a.lo // b.hi, a.hi // b.lo)
+        return a if a.hi < b.lo else Span(0, min(a.hi, b.hi - 1))
     if op in ("sdiv", "srem") and (op == "srem" or not flags.get("exact")):
         if (y.lo > 0 or y.hi < 0) and (y.hi < -1 or y.lo > -1 or x.lo > -sign):
             return WORD

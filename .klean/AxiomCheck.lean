@@ -44,6 +44,7 @@ import Solver.EndToEnd.BootRelocation
 import Solver.EndToEnd.Deadlock
 import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
+import Solver.EndToEnd.LinkedPrefix
 import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
@@ -350,6 +351,10 @@ open Lean
     ``Solver.EndToEnd.LinkedGraph.Node.frame,
     ``Solver.EndToEnd.LinkedGraph.advance,
     ``Solver.EndToEnd.LinkedGraph.progressWith,
+    ``Solver.EndToEnd.LinkedPrefix.advance,
+    ``Solver.EndToEnd.LinkedPrefix.simulation,
+    ``Solver.EndToEnd.LinkedPrefix.verified,
+    ``Solver.EndToEnd.LinkedPrefix.replay,
     ``Solver.EndToEnd.LinkedRange.retire,
     ``Solver.EndToEnd.LinkedRange.advance,
     ``Solver.EndToEnd.LinkedRange.simulation,

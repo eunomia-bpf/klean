@@ -1,3 +1,4 @@
+import Solver.EndToEnd.LinkedPrefix
 import Solver.EndToEnd.LinkedWrites
 import Solver.EndToEnd.LinkedRange
 import Lean
@@ -50,6 +51,17 @@ def main (args : List String) : IO Unit := do
   let input ← IO.FS.lines spans
   for line in input do
     let fields := line.splitOn " "
+    if let "read" :: addr :: size :: spans := fields then
+      let some (pc :: extent :: widths) := (addr :: size :: spans).mapM String.toNat?
+        | throw (IO.userError "invalid entry spans")
+      let some xs := candidate img pc widths | continue
+      let body := xs.takeWhile Solver.EndToEnd.LinkedPrefix.linear
+      let some next := xs[body.length]? | continue
+      if body.any Solver.EndToEnd.LinkedPrefix.payload &&
+          (Solver.Binary.decode (next.map UInt8.ofBitVec)).isSome then
+        IO.println (Lean.toJson (pc, extent, next.map BitVec.toNat,
+          body.map (List.map BitVec.toNat))).compress
+      continue
     let source := fields.head? == some "source"
     let landing := fields.head? == some "landing"
     let whole := fields.head? == some "range"

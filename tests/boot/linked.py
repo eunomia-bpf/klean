@@ -86,6 +86,30 @@ zero_fill: .zero 1
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
 
 
+def check_read_prefixes(work, elf, count):
+    out = work / "read-prefixes"
+    report = json.loads(subprocess.check_output(
+        [SOLVE, "linked", elf, "--read-prefixes", "--work-dir", out], cwd=ROOT, text=True))
+    rows = [json.loads(line) for line in (out / "read-prefixes.jsonl").read_text().splitlines()]
+    assert report["tiers"] == dict(Extracted=count, LocallyCertified=len(rows),
+                                   ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows))
+    names = {name: r for r in rows for name in r["symbols"]}
+    assert names["read"] is names["alias_read"]
+    assert names["transfer"]["extent"] + 1 == names["long_transfer"]["extent"]
+    assert not names.keys() & {"padding_only", "unfinished", "write", "stack", "nested"}
+    assert names["branch_store"]["successor"].startswith("74")
+    row = names["arithmetic"]
+    assert row["widths"] == [3] and row["successor"] == "480107"
+    assert int(row["next_pc"], 16) == int(row["pc"], 16) + row["size"]
+    # Change ADD to SUB at the same length and address.
+    proof = (out / "ReadPrefixes.lean").read_text()
+    bad = work / "WrongSuccessor.lean"
+    bad.write_text(proof.replace("[72, 1, 7]⟩", "[72, 41, 7]⟩"))
+    rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
@@ -132,6 +156,7 @@ def main():
             "nested": "call read; ret",
             "flags": "cli; incq %gs:8(%rip); sti; popq %rax; sti; jmp read",
             "special": "cli; hlt; sti; rep movsb; cli; syscall",
+            "padding_only": "endbr64; nop; pushq %rax",
             "unfinished": "xorl %eax, %eax",
         }
         source.write_text(".text\n.globl read\n" + "".join(
@@ -154,6 +179,7 @@ def main():
         elf.write_bytes(image)
         # A larger extent at the same address must not reuse the shorter symbol's slot.
         range_count = len(cases) + 1
+        check_read_prefixes(work, elf, range_count)
         out = work / "result"
         result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                          cwd=ROOT, text=True)

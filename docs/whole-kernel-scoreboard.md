@@ -24,6 +24,7 @@ inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
+| [Live read-only entry and successor fetch](#live-entry-prefixes), linked x86-64 ranges | 16,435 | 5,455 | 5,455 | 5,455 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
@@ -134,6 +135,31 @@ traversal of LLVM disassembly found 125 internal jumps reachable from the
 entry across 77 ranges, including backward jumps in 22 ranges. The other
 three contain internal jumps only outside the entry path. This traversal
 counts graph paths without testing flag feasibility.
+
+### Live entry prefixes
+
+On the same minimal executable, the [entry replay](../solver/Solver/EndToEnd/LinkedPrefix.lean)
+closed **5,455** ranges for sequential memory preservation up to a live
+successor. Of these, **2,836** start at addresses absent from the 3,053
+first-transfer results above. The two counts overlap and measure different
+properties. Across the accepted ranges the processor retires 19,762
+instructions spanning 80,126 bytes. The longest prefix has 218 instructions.
+
+Lean checks the sized function and executable mapping in the ELF file.
+Each prefix includes a scalar instruction beyond ENDBR64 and padding.
+Starting at entry with the loaded store, every concrete step preserves
+memory. The concrete and lifted executions reach the same live state at
+the exact fall-through address. Lean checks the next instruction there
+against the bytes fetched from that store. The proof stops before executing
+it, so a following branch, store or call has no implied contract.
+The result excludes concurrent interference, address translation and
+boot reachability.
+
+The whole-build report records these tiers under `linked.read_prefixes`.
+The standalone command emits `ReadPrefixes.lean` and `read-prefixes.jsonl`.
+The latter lists the symbol extent, executed bytes and widths, successor
+address and bytes, and theorem name. Its SHA-256 is
+`a56ab93c5d5a142379796288a15286dc8a3cf58f69fff1af6e6063545cf76850`.
 
 ### External conditional destinations
 
@@ -795,6 +821,7 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --read-prefixes --work-dir "$WORK/read-prefixes"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```

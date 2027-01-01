@@ -33,9 +33,10 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, *, read_prefixes=False):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
+    stops = set()
     ports = {}
     jumps = {}
     branches = {}
@@ -46,6 +47,8 @@ def propose(elf, ranges, path):
                 addr = int(cols[0][:-1], 16)
                 insns[addr] = bytes.fromhex(cols[1])
                 words = cols[2].split()
+                if read_prefixes and words and words[0].startswith(("j", "call", "push", "ret")):
+                    stops.add(addr)
                 if len(words) > 1 and words[0].startswith("j"):
                     targets = jumps if words[0] == "jmp" else branches
                     try:
@@ -69,6 +72,14 @@ def propose(elf, ranges, path):
             internal = branched = external = False
             prefix = None
             while addr < end and (part := insns.get(addr)):
+                if read_prefixes:
+                    if addr + len(part) > end:
+                        break
+                    parts.append(part)
+                    if addr in stops:
+                        break
+                    addr += len(part)
+                    continue
                 internal |= addr in jumps and pc <= jumps[addr] < end
                 conditional = (0x70 <= part[0] <= 0x7f or
                                (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
@@ -83,6 +94,11 @@ def propose(elf, ranges, path):
                 if (prefix is None and part[0] in (0xc3, 0xe9, 0xeb)
                         and (addr == end or not branched and addr < end)):
                     prefix = len(parts)
+            if read_prefixes:
+                if len(parts) >= 2:
+                    print("read", pc, size, *map(len, parts), file=out)
+                    proposals[pc, size] = parts
+                continue
             # Preserve the first-transfer prefix for existing properties.
             # Range bounds always use the entire symbol.
             if external and addr == end:
@@ -210,13 +226,14 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay(elf, work, *, ports_only=False, read_prefixes=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings = propose(
+        elf, ranges, spans, read_prefixes=read_prefixes)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -230,6 +247,20 @@ def replay(elf, work, *, ports_only=False):
     pending = len(ranges) - len(proposals)
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
+    if read_prefixes:
+        candidates = {}
+        for line in result.splitlines():
+            pc, (extent, (successor, chunks)) = json.loads(line)
+            parts = list(map(bytes, [*chunks, successor]))
+            if proposals.pop((pc, extent))[:len(parts)] != parts:
+                raise ValueError("inconsistent entry prefix")
+            candidates[pc, extent] = successor, chunks
+        report = replay_symbols(elf, work, ranges, candidates, kind="read")
+        if digest(elf) != original:
+            raise ValueError("ELF changed during prefix replay")
+        report["elf_sha256"] = original
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     # Ranges sharing an address can share a checked prefix. Rows arrive in span order.
     checked = defaultdict(list)
     for (pc, size), parts in sorted(proposals.items()):
@@ -303,8 +334,8 @@ def replay(elf, work, *, ports_only=False):
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
     conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
-    write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
-    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
+    write_report = replay_symbols(elf, work, ranges, writes, kind="store")
+    range_report = replay_symbols(elf, work, ranges, ranked, kind="range")
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     port_report, exchanges = replay_ports(elf, work, ports, gates)
     instruction_fetch, port_report["translated"], interleaved = translated.replay(
@@ -424,9 +455,12 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
                            ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
-def replay_symbols(elf, work, ranges, candidates, *, bounds):
+def replay_symbols(elf, work, ranges, candidates, *, kind):
     """Bind symbol claims to their executable mapping and symbol-table entry."""
-    if bounds:
+    if kind == "read":
+        module, stem, label = "LinkedPrefix", "ReadPrefixes", "readPrefix"
+        prop = "Live sequential write exclusion and next instruction fetch at entry"
+    elif kind == "range":
         module, stem, label = "LinkedRange", "RangeBounds", "rangeBound"
         prop = "Sequential step bound through internal direct jumps to RET or external JMP"
     else:
@@ -435,7 +469,6 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
     _, symbols = pointers.inventory(raw, {})
-    audit = "range" if bounds else "store"
     proof = work / f"{stem}.lean"
     rows = []
     with proof.open("w") as out:
@@ -446,40 +479,44 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
         for key, (values, chunks) in candidates.items():
             pc, extent = key
             size = sum(map(len, chunks))
-            text = pointers.locate(loads, pc, size)
+            text = pointers.locate(loads, pc, extent if kind == "read" else size)
             if not text or not text[2] & 1 or key not in symbols:
                 continue
             segment, off, _ = text
             table, slot = symbols[key]
             name = f"{label}{len(rows)}"
-            if bounds:
-                claim = values[0]
-                details = dict(ranks=values, steps=claim)
+            if kind == "read":
+                fields = f"{extent}, {chunks}, {values}"
+                details = dict(extent=extent, next_pc=hex(pc + size), successor=bytes(values).hex())
+            elif kind == "range":
+                fields = f"{chunks}, {values}, {values[0]}"
+                details = dict(ranks=values, steps=values[0])
             else:
-                claim = extent
+                fields = f"{chunks}, {values}, {extent}"
                 details = dict(stores=values)
                 if size < extent:
                     details["extent"] = extent
             print(f"theorem {name} : Receipt binary image ⟨{table}, {slot}, {pc}, "
-                  f"{chunks}, {values}, {claim}⟩ := replay parsed ok{segment} mem{segment} "
+                  f"{fields}⟩ := replay parsed ok{segment} mem{segment} "
                   "(by decide +kernel)", file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
-                  f'throwError "{audit} audit failed"', file=out)
+                  f'throwError "{kind} audit failed"', file=out)
             rows.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]),
                              table=table, symbol=slot, offset=off, widths=list(map(len, chunks)),
                              bytes=raw[off:off+size].hex(), theorem=name, residual=[], **details))
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
-    receipts = work / ("range-bounds.jsonl" if bounds else "writes.jsonl")
+    receipts = work / {"range": "range-bounds.jsonl", "store": "writes.jsonl",
+                       "read": "read-prefixes.jsonl"}[kind]
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(property=prop, unit="distinct nonempty STT_FUNC range",
                   receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
                              ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
-    if bounds:
+    if kind == "range":
         report["unit"] += " containing an internal direct jump"
         report["largest"] = max((r["steps"] for r in rows), default=0)
-    else:
+    elif kind == "store":
         report["store_widths"] = Counter(w for r in rows for w in r["stores"])
     return report
 
@@ -488,6 +525,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--read-prefixes", action="store_true",
+                      help="check live read-only entry prefixes and successor fetches")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            read_prefixes=args.read_prefixes)))

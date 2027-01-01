@@ -412,7 +412,12 @@ def main():
         shadow = json.loads(subprocess.check_output(
             [*solve, "linked", "--shadow", binary, "--work-dir", work / "linked-shadow"],
             cwd=ROOT, text=True))
-        if not linked["elf_sha256"] == shadow["elf_sha256"] == before[str(binary)]:
+        prefixes = json.loads(subprocess.check_output(
+            [*solve, "linked", binary, "--read-prefixes", "--work-dir", work / "linked-prefixes"],
+            cwd=ROOT, text=True))
+        linked["read_prefixes"] = prefixes
+        if not (linked["elf_sha256"] == shadow["elf_sha256"] ==
+                prefixes["elf_sha256"] == before[str(binary)]):
             raise ValueError("linked image differs from the input inventory")
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")

@@ -28,6 +28,7 @@ import Solver.EndToEnd.BootPatch
 import Solver.EndToEnd.CallResource
 import Solver.EndToEnd.BootRelocation
 import Solver.EndToEnd.Deadlock
+import Solver.EndToEnd.LinkedTable
 import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
@@ -1186,7 +1187,10 @@ open Lean
     ``Solver.Machine.Memory.Lock.Inv.acquire_free,
     ``Solver.Machine.Memory.Lock.Inv.step,
     ``Solver.Machine.Memory.Lock.sound,
-    ``Solver.Machine.Memory.Lock.satisfied]
+    ``Solver.Machine.Memory.Lock.satisfied,
+    ``Solver.EndToEnd.LinkedTable.load_certified,
+    ``Solver.EndToEnd.LinkedTable.table_safety,
+    ``Solver.EndToEnd.LinkedTable.elf_table_safety]
   let bad := Klean.badAxiomsOf env cs
   let reduced := [
     ``Klean.Llvm.Reduced.reduce_exact,

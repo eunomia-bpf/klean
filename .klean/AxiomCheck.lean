@@ -22,6 +22,7 @@ import Solver.EndToEnd.Stages
 import Solver.EndToEnd.BootPatch
 import Solver.EndToEnd.CallResource
 import Solver.EndToEnd.BootRelocation
+import Solver.EndToEnd.LinkedText
 import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
@@ -269,6 +270,10 @@ open Lean
     ``Solver.EndToEnd.Boot.elf_relocated_safety,
     ``Solver.EndToEnd.Boot.check_relocated,
     ``Solver.EndToEnd.Boot.elf_position_independent_safety,
+    ``Solver.Machine.Arch.Decode.decode_append,
+    ``Solver.EndToEnd.LinkedText.quiet_step,
+    ``Solver.EndToEnd.LinkedText.satisfiable,
+    ``Solver.EndToEnd.LinkedText.sound,
     ``Solver.Core.CpuRule.view,
     ``Solver.Core.CpuRule.refine,
     ``Solver.Core.CpuRule.refine_steps,

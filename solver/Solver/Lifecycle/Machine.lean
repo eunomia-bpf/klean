@@ -207,6 +207,15 @@ theorem retired_trace {m : Memory.MemoryModel}
 
 open Memory.Publication
 
+def FetchSafe
+    (machine : MachineSemantics (Memory.platform (Interrupt.platform P) .device))
+    (a : Accounting (Memory.platform (Interrupt.platform P) .device) N)
+    (k : Target) (i : Fin N) (bell fetch done : Memory.State (Interrupt.platform P) .device) : Prop :=
+    Visible k fetch ∧ a.slot bell i ≠ .freed ∧ a.slot fetch i ≠ .freed ∧
+    ∀ stop, Reachable machine done stop → a.slot stop i = .freed →
+      a.cpu stop i = 0 ∧ a.irq stop i = 0 ∧ a.dma stop i = 0 ∧
+      ∀ l t, machine.step stop l t → ¬ a.access i l
+
 /-- Follow one descriptor from publication to a physical DMA read and
 through any later reclamation. The implementation binds the same allocation
 generation and supplies coverage for CPU, handler and autonomous accesses.
@@ -226,10 +235,7 @@ def PublishedRead
     ∀ i, a.overlaps i k.byte 1 →
     Visible k bell ∧ bell.irq.inService k.cpu = entry.irq.inService k.cpu ∧
     Interrupt.Suspensions (P := Memory.platform P .device) machine entry k.cpu before ∧
-    Visible k fetch ∧ a.slot bell i ≠ .freed ∧ a.slot fetch i ≠ .freed ∧
-    ∀ stop, Reachable machine done stop → a.slot stop i = .freed →
-      a.cpu stop i = 0 ∧ a.irq stop i = 0 ∧ a.dma stop i = 0 ∧
-      ∀ l t, machine.step stop l t → ¬ a.access i l
+    FetchSafe machine a k i bell fetch done
 
 theorem published_read
     (ports : Interrupt.Ports (Memory.platform P .device))
@@ -254,6 +260,53 @@ theorem published_read
   rintro stop ⟨_, rest⟩ dead
   exact driver_no_access_after_free a residual (fun _ => link) holds initial
     ⟨_, (reached.trans (Steps.single read)).trans rest⟩ i dead
+
+/-- All fields share an issuing CPU, device, doorbell and trace prefix.
+The assignment to physical bytes and the lowering of the calls must be
+justified by the implementation. A single field may be fetched later
+under the separate stability condition in PublishedRead. -/
+def DescriptorSafe {α : Type}
+    (machine : MachineSemantics (Memory.platform (Interrupt.platform P) .device))
+    (a : Accounting (Memory.platform (Interrupt.platform P) .device) N)
+    (fields : List α) (target : α → Target)
+    (script : α → List Memory.Publication.Action) : Prop :=
+  ∀ {entry bell posted before cpu dev reg value},
+    Steps machine entry before bell →
+    machine.step bell (.vis (.mmioWrite cpu dev reg 1 value)) posted →
+    (∀ x ∈ fields, (target x).cpu = cpu ∧ (target x).dev = dev ∧ (target x).reg = reg ∧
+      before.filterMap (project (target x)) ++ [.notify] = script x ∧
+      before.foldlM (Interrupt.atBase cpu (fun l => (project (target x) l).isSome)) [] = some []) →
+    ∀ x ∈ fields, Visible (target x) bell ∧ bell.irq.inService cpu = entry.irq.inService cpu ∧
+      Interrupt.Suspensions (P := Memory.platform P .device) machine entry cpu before ∧
+      (∀ pre l post mid, before = pre ++ l :: post → Steps machine entry pre mid →
+        (project (target x) l).isSome = true → mid.irq.inService cpu = entry.irq.inService cpu) ∧
+      ∀ {start fetch done delay va}, a.project start = init N → Reachable machine start entry →
+        Steps machine posted delay fetch → delay.filterMap (project (target x)) = [] →
+        machine.step fetch (.vis (.dmaRead dev va (target x).byte 1)) done →
+        ∀ i, a.overlaps i (target x).byte 1 → FetchSafe machine a (target x) i bell fetch done
+
+theorem descriptor_safe {α : Type}
+    (ports : Interrupt.Ports (Memory.platform P .device))
+    {machine : MachineSemantics (Memory.platform (Interrupt.platform P) .device)}
+    (a : Accounting (Memory.platform (Interrupt.platform P) .device) N)
+    {fields : List α} {target : α → Target} {script : α → List Memory.Publication.Action}
+    (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (implementation : AllAssumptionsHold residual → Link machine a ∧
+      ∀ x ∈ fields, Frame ports machine (target x))
+    (checked : ∀ x ∈ fields, check (script x) = true) :
+    DescriptorSafe machine a fields target script := by
+  intro entry bell posted before cpu dev reg value run ring bind x hx
+  obtain ⟨rfl, rfl, rfl, binding, scan⟩ := bind x hx
+  obtain ⟨balanced, localEffect⟩ := Interrupt.atBase_sound scan
+  have frame := (implementation holds).2 x hx
+  obtain ⟨visible, restored⟩ := check_sound frame run (checked x hx) binding balanced
+  refine ⟨visible, restored, Interrupt.balanced_prefix ports frame.stacks balanced, ?_, ?_⟩
+  · intro pre l post mid splitAt prefixRun hit
+    exact Interrupt.balanced_interval ports frame.stacks prefixRun _ (localEffect pre l post splitAt hit)
+  intro start fetch done delay va initial reach wait quiet read i inside
+  exact (published_read ports a (target x) residual holds
+    (fun h => ⟨(implementation h).1, (implementation h).2 x hx⟩) (checked x hx)
+    initial reach run binding balanced ring wait quiet read i inside).2.2.2
 
 /-- Execution may also include device and language steps. They must leave
 the controller stacks, priority mapping and CPU queues alone, and cannot

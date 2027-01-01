@@ -69,6 +69,8 @@ theorem freeze_defined (w k : Nat) (x : Scalar) :
 structure Rt where
   mem : Mem
   regs : List (String × Scalar) := []
+  /-- Direct SSA projections only. An aggregate cannot be consumed as a word. -/
+  pairs : List (String × Scalar × Scalar) := []
   args : List Word := []
   /-- external/call oracle: (callee name, argument words) -> result word -/
   callRet : String → List Word → Option Word := fun _ _ => none
@@ -98,6 +100,22 @@ def Rt.get (r : Rt) (name : String) : Option Scalar :=
 
 def Rt.set (r : Rt) (name : String) (v : Scalar) : Rt :=
   { r with regs := (name, v) :: r.regs.filter (fun x => x.1 != name) }
+
+def Rt.setPair (r : Rt) (name : String) (v : Scalar × Scalar) : Rt :=
+  { r with pairs := (name, v) :: r.pairs.filter (fun x => x.1 != name) }
+
+def Rt.project (r : Rt) (src : Val) (idx : Nat) : Option Scalar := do
+  let .reg name := src | failure
+  let (_, x, y) ← r.pairs.find? (fun e => e.1 == name)
+  match idx with
+  | 0 => return x
+  | 1 => return y
+  | _ => failure
+
+theorem Rt.project_setPair (r : Rt) (name : String) (v : Scalar × Scalar) :
+    (r.setPair name v).project (.reg name) 0 = some v.1 ∧
+    (r.setPair name v).project (.reg name) 1 = some v.2 := by
+  simp [setPair, project]
 
 def Rt.bindResult (r : Rt) (name : Option String) (v : Scalar) : Rt :=
   match name with
@@ -476,6 +494,78 @@ def evalBinary (op : BinOp) (fl : Flags) (m : Nat) (a b : Scalar) : Option Scala
     | _, _ => if (b.concrete.map (maskU m)).getD 0 == 0 then none else some .poison
   | _ => some (deferred op fl m a b)
 
+namespace OverflowOp
+
+def binary : OverflowOp → BinOp
+  | .add => .add
+  | .sub => .sub
+  | .mul => .mul
+
+def wrapped {w : Nat} (op : OverflowOp) (x y : BitVec w) : BitVec w :=
+  match op with
+  | .add => x + y
+  | .sub => x - y
+  | .mul => x * y
+
+def overflow {w : Nat} (op : OverflowOp) (signed : Bool) (x y : BitVec w) : Bool :=
+  match op, signed with
+  | .add, false => x.uaddOverflow y
+  | .add, true => x.saddOverflow y
+  | .sub, false => x.usubOverflow y
+  | .sub, true => x.ssubOverflow y
+  | .mul, false => x.umulOverflow y
+  | .mul, true => x.smulOverflow y
+
+/-- Both projections remain defined on overflow. Poison inputs affect both. -/
+def eval (op : OverflowOp) (signed : Bool) (w : Nat) : Scalar → Scalar → Scalar × Scalar
+  | .word a, .word b =>
+    let x := BitVec.ofNat w a
+    let y := BitVec.ofNat w b
+    (.word (op.wrapped x y).toNat, .word (op.overflow signed x y).toNat)
+  | _, _ => (.poison, .poison)
+
+theorem propagate (op : OverflowOp) (signed : Bool) (w : Nat) (v : Scalar) :
+    op.eval signed w .poison v = (.poison, .poison) ∧
+    op.eval signed w v .poison = (.poison, .poison) := by
+  cases v <;> exact ⟨rfl, rfl⟩
+
+/-- Replacing checked arithmetic by a no-wrap operation is valid on the
+success edge. On the other edge that operation would produce poison. -/
+theorem flagged {w : Nat} (op : OverflowOp) (signed : Bool) (x y : BitVec w) :
+    evalBinary op.binary {nsw := signed, nuw := !signed} w (.word x.toNat) (.word y.toNat) =
+      some (if op.overflow signed x y then .poison else .word (op.wrapped x y).toNat) := by
+  have cast (z : BitVec w) : signedOf w z.toNat = z.toInt := by
+    simp [signedOf, BitVec.toInt_eq_msb_cond, BitVec.msb_eq_decide, ← Nat.not_lt]
+  have sub : x.toNat + 2^w - y.toNat = 2^w - y.toNat + x.toNat := by
+    have := y.isLt
+    omega
+  cases op <;> cases signed <;>
+    simp [sub, binary, overflow, wrapped, evalBinary, deferred, evalBinop, cast, maskU,
+      BitVec.toNat_add, BitVec.toNat_sub, BitVec.toNat_mul,
+      BitVec.uaddOverflow, BitVec.usubOverflow, BitVec.umulOverflow,
+      BitVec.saddOverflow, BitVec.ssubOverflow, BitVec.smulOverflow] <;>
+    split <;> first | rfl | (split <;> first | rfl | omega)
+
+/-- Testing the actual result flag recovers the no-wrap value for all
+operands, including pre-existing poison and words wider than the operation. -/
+theorem recover (op : OverflowOp) (signed : Bool) (w : Nat) (a b : Scalar) :
+    let pair := op.eval signed w a b
+    evalBinary op.binary {nsw := signed, nuw := !signed} w a b =
+      some (if pair.2 = .word 0 then pair.1 else .poison) := by
+  cases a <;> cases b
+  case word.word x y =>
+    have h := flagged op signed (BitVec.ofNat w x) (BitVec.ofNat w y)
+    have narrow (z : Nat) : BitVec.ofNat w (BitVec.ofNat w z).toNat = BitVec.ofNat w z :=
+      by apply BitVec.eq_of_toNat_eq; simp
+    cases op <;> simp only [binary, evalBinary, deferred, evalBinop, narrow] at h ⊢
+    all_goals
+      rw [h]
+      simp [eval, Bool.toNat]
+      split <;> simp_all
+  all_goals cases op <;> rfl
+
+end OverflowOp
+
 theorem overflow_is_poison (op : BinOp) (fl : Flags) (w x y : Nat)
     (arith : op = .add ∨ op = .sub ∨ op = .mul ∨ op = .shl)
     (h : evalBinop op fl w x y = none) :
@@ -534,6 +624,10 @@ theorem trunc_defined_iff (fw tw : Bits) (fl : Flags) (v : Word) :
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name
   match i with
+  | .checked op signed w a b =>
+      guard (0 < w)
+      let pair := op.eval signed w (← evalScalar r w a) (← evalScalar r w b)
+      return r.setPair (← name) pair
   | .binop op fl w a b =>
       let m := if w == 0 then 32 else w
       return bind (← evalBinary op fl m (← evalScalar r m a) (← evalScalar r m b))
@@ -618,7 +712,7 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       let (v, _) ← inc.find? (fun x => x.2 == r.pred)
       let src := r.phiSource
       return { bind (← evalScalar src ty.bits v) with phiRegs := some src.regs }
-  | .extractvalue v _ => return bind (← evalScalar r 64 v)
+  | .extractvalue src idx => return bind (← r.project src idx)
   | .insertvalue v x _ | .extram _ _ v x =>
       let a ← evalScalar r 64 v
       let b ← evalScalar r 64 x
@@ -674,7 +768,7 @@ def runFn (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") : Option Sc
       | .jump t => runFn f fuel' (st.arrive blk.label) t
 
 def entryState (f : Fn) (args : List Word) (r : Rt) : Rt :=
-  { r.arrive "" with args, regs := (f.params.zip args).map (fun ((n, _), v) => (n, .word v)) }
+  { r.arrive "" with args, pairs := [], regs := (f.params.zip args).map (fun ((n, _), v) => (n, .word v)) }
 
 def runEntryValue (f : Fn) (fuel : Nat) (args : List Word) (r : Rt := { mem := Mem.empty }) :
     Option Scalar :=

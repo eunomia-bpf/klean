@@ -1,0 +1,49 @@
+name: Pick runner
+
+on:
+  workflow_call:
+    inputs:
+      hosted:
+        description: GitHub-hosted runner label used when GitHub is picked
+        type: string
+        default: ubuntu-latest
+      jobs:
+        description: Number of jobs this workflow sends to the picked runners
+        type: number
+        default: 1
+      local:
+        description: JSON list of organization VM runner labels
+        type: string
+        default: '["self-hosted","linux","x64","vm"]'
+    outputs:
+      runner:
+        description: JSON value for runs-on
+        value: ${{ jobs.pick.outputs.runner }}
+
+jobs:
+  pick:
+    runs-on: ${{ github.repository == 'eunomia-bpf/leancc' && fromJSON('["self-hosted","linux","x64","vm"]') || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    permissions:
+      actions: read
+    outputs:
+      runner: ${{ steps.pick.outputs.runner }}
+    steps:
+      - id: pick
+        env:
+          HOSTED: ${{ inputs.hosted }}
+          LOCAL: ${{ inputs.local }}
+          FORCED: ${{ vars.LEANCC_LINUX_RUNNER }}
+          SLOTS_URL: ${{ vars.LEANCC_ARC_SLOTS_URL }}
+        run: |
+          set -u
+          hosted=$(jq -cn --arg l "$HOSTED" '$l')
+          local_labels=$(jq -c . <<<"$LOCAL")
+          pick() { echo "runner=$1" >> "$GITHUB_OUTPUT"; echo "::notice title=Runner::$2"; exit 0; }
+          [ -n "$FORCED" ] && pick "$FORCED" "LEANCC_LINUX_RUNNER picks $FORCED"
+          [ "$GITHUB_REPOSITORY" = eunomia-bpf/leancc ] || pick "$hosted" "Fork/external repo uses GitHub-hosted runner"
+          if [ -n "$SLOTS_URL" ] && free=$(curl -fsS --max-time 5 "$SLOTS_URL" | jq -er .free); then
+            [ "$free" -gt 0 ] && pick "$local_labels" "Organization VM pool: $free free slots"
+            pick "$hosted" "Organization VM pool full ($free free); overflowing to GitHub-hosted runner"
+          fi
+          pick "$hosted" "Slot service unavailable; using GitHub-hosted runner"

@@ -85,3 +85,22 @@ Standalone replay assigns each global name a symbolic nonzero pointer.
 weak reference. The forward checker treats a global as an arbitrary
 defined word. Unsupported pointer expressions, non-integral address
 spaces and explicitly non-64-bit pointer layouts remain open.
+
+## Pointer values across SSA choices
+
+`choices.ll` exercises pointer literals in both branches of a selection,
+predecessor-specific phi inputs and a nested return summary. An integral
+64-bit pointer literal is first read at its source integer width, then
+zero-extended or truncated. The same conversion applies to comparisons,
+freezes, cast operands and GEP bases. An unsupported pointer expression
+in a value alternative yields poison in replay. This keeps an unknown
+address from silently taking the null path.
+
+A defined condition with a known truth value requires only the selected
+arm to be defined. Otherwise the checker requires both arms and joins
+their full word intervals. Freezing a defined word preserves its bounds.
+Freezing poison or undef provides a defined word with no bound. For
+example, the two possible results in `choose_address` give a caller
+the interval [3, 7] through a freeze and a call. The caller needs both
+endpoints to justify its shift and remainder. The tests replay the same
+certificates after changing either bound or introducing poison.

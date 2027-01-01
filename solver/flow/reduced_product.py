@@ -134,7 +134,9 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
         if a is None or b is None:
             return None
         return binary(op, flags, w, a, b)
-    if op in ("alloca", "freeze"):
+    if op == "freeze":
+        return read(env, ins["v"], int(extract.iw(ins["ty"]))) or WORD
+    if op == "alloca":
         return WORD
     if op == "gep" and (ins.get("byte_offset", 0) is not None or "stride_bytes" in ins):
         base = read(env, ins["base"], 64)
@@ -143,8 +145,17 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                 block = base.lo >> 64
                 return Span(block << 64, ((block + 1) << 64) - 1)
             return WORD
-    if op == "select" and all(read(env, ins[k], w) for k in ("cond", "t", "f")):
-        return WORD
+    if op == "select":
+        cond = read(env, ins["cond"], 1)
+        if cond is None:
+            return None
+        width = int(extract.iw(ins["ty"]))
+        if cond.hi == 0 or cond.lo > 0:
+            return read(env, ins["f" if cond.hi == 0 else "t"], width)
+        a, b = read(env, ins["t"], width), read(env, ins["f"], width)
+        if a is None or b is None:
+            return None
+        return hull(a, b)
     if op in ("zext", "sext", "trunc"):
         fw, tw = int(extract.iw(ins["from"], 32)), int(extract.iw(ins["to"], 32))
         a = read(env, ins["v"], fw)
@@ -229,17 +240,24 @@ def live_inputs(blocks):
     return live
 
 
+def hull(a, b):
+    if a.hi is None or b.hi is None:
+        return WORD
+    return Span(min(a.lo, b.lo), max(a.hi, b.hi))
+
+
 def join(a, b, thresholds=()):
     merged = {}
     for n in a.keys() & b.keys():
         s, t = a[n], b[n]
-        if s.hi is None or t.hi is None:
-            merged[n] = WORD
+        span = hull(s, t)
+        if span.hi is None or not thresholds:
+            merged[n] = span
             continue
-        lo, hi = min(s.lo, t.lo), max(s.hi, t.hi)
-        if thresholds and lo < s.lo:
+        lo, hi = span.lo, span.hi
+        if lo < s.lo:
             lo = max(k for k in thresholds if k <= lo)
-        if thresholds and hi > s.hi:
+        if hi > s.hi:
             hi = next((k for k in thresholds if k >= hi), None)
         merged[n] = WORD if hi is None else Span(lo, hi)
     return merged
@@ -424,8 +442,12 @@ def analyze(functions, bindings, graph):
                 if posts[i] is None:
                     continue
                 plan = local[i]
-                if plan and plan.post is None and graph[i]:
-                    plan = propose(functions[i], bindings[i], posts, selectors=False)
+                if plan and graph[i] and plan.post in (None, WORD):
+                    # A freeze can already return a defined word locally.
+                    # Retain call dependencies only if they improve that fact.
+                    refined = propose(functions[i], bindings[i], posts, selectors=False)
+                    if plan.post is None or (refined and refined.post not in (None, WORD)):
+                        plan = refined
                 if not plan or plan.post is None:
                     posts[i] = None
                     removed = True

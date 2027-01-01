@@ -561,7 +561,42 @@ def parse_switch(s):
             "default": default, "cases": cases}
 
 
-def parse_one_insn(text, triple=""):
+PTR_TYPE = re.compile(r"ptr(?: addrspace\((\d+)\))?")
+
+
+def integral_pointer(abi, space):
+    return abi is None or (space not in abi.non_integral and
+                           abi.pointers.get(space, abi.pointers[0])[0] == 64)
+
+
+def pointer_operand(ty, value):
+    """Interpret the source integer before extending or truncating to 64 bits."""
+    if re.fullmatch(rf"[%@]{SYMBOL}|null|zeroinitializer|undef|poison", value):
+        return value
+    m = re.fullmatch(rf"inttoptr \(i([1-9]\d*) (-?\d+) to {re.escape(ty)}\)", value)
+    if m:
+        return str(int(m[2]) % (1 << min(64, int(m[1]))))
+    return None
+
+
+def flow_operand(piece, abi, ty=None):
+    """Read a whole operand, including an untyped phi alternative."""
+    piece = piece.strip()
+    if ty is None:
+        ty, end = read_ty(piece, 0)
+    else:
+        end = 0
+    if ptr := PTR_TYPE.fullmatch(ty):
+        value = piece[end:].strip()
+        if value.startswith("inttoptr") and not integral_pointer(abi, int(ptr[1] or 0)):
+            return "poison"
+        # Never turn an unsupported address expression into the zero replay
+        # choice for undef. Poison stays local to the selected alternative.
+        return pointer_operand(ty, value) or "poison"
+    return read_val(piece, 0)[0][0]
+
+
+def parse_one_insn(text, triple="", *, abi=None):
     """Parse one instruction (all continuation lines joined). Returns dict or None."""
     s = " ".join(x.strip() for x in text.split("\n"))
     s = strip_meta(s)
@@ -591,8 +626,7 @@ def parse_one_insn(text, triple=""):
         rest = s[len("ret"):].strip()
         if rest == "void":
             return {"result": result, "op": "ret", "v": None}
-        v, _ = read_val(rest, 0)
-        return {"result": result, "op": "ret", "v": v[0]}
+        return {"result": result, "op": "ret", "v": flow_operand(rest, abi)}
     if kw == "unreachable":
         return {"result": result, "op": "unreachable"}
     if kw == "switch":
@@ -633,14 +667,14 @@ def parse_one_insn(text, triple=""):
                 body = body[len(f) + 1:].strip()
         parts = split_top(body)
         base = parts[1] if len(parts) > 1 else ""
-        base_val, _ = read_val(base, 0)
+        base_val = flow_operand(base, abi)
         steps = []
         for p in parts[2:]:
             v, _ = read_val(p, 0)
             ty, _ = read_ty(strip_attrs(p.strip()), 0)
             steps.append((ty, v[0]))
         ins = {"result": result, "op": "gep", "elem": parts[0].strip(),
-               "base": base_val[0], "steps": steps}
+               "base": base_val, "steps": steps}
         if match := re.match(r"ptr\s+addrspace\((\d+)\)", base.strip()):
             ins["addrspace"] = int(match[1])
         return ins
@@ -675,12 +709,12 @@ def parse_one_insn(text, triple=""):
                 rest = rest[mf.end():]
         ty1, i = read_ty(rest, 0)
         after = rest[i:].strip()
-        mto = re.match(r"^(.*?)\s+to\s+(.*)$", after)
+        mto = re.match(r"^(.*)\s+to\s+(.*)$", after)
         if not mto:
             return {"result": result, "op": "extram", "raw": s[:200]}
-        v, _ = read_val(mto.group(1), 0)
+        v = flow_operand(mto.group(1), abi, ty1)
         ty2, k = read_ty(mto.group(2), 0)
-        cast = {"result": result, "op": kw, "from": ty1, "to": ty2, "v": v[0]}
+        cast = {"result": result, "op": kw, "from": ty1, "to": ty2, "v": v}
         if flags:
             cast["flags"] = flags
         return cast
@@ -704,23 +738,25 @@ def parse_one_insn(text, triple=""):
             return {"result": result, "op": "extram", "raw": s[:200]}
         parts = split_top(m.group(2))
         c, _ = read_val(parts[0], 0)
-        t, _ = read_val(parts[1], 0)
-        f, _ = read_val(parts[2], 0)
         return {"result": result, "op": "select", "ty": read_ty(parts[1].strip(), 0)[0],
-                "cond": c[0], "t": t[0], "f": f[0]}
+                "cond": c[0], "t": flow_operand(parts[1], abi), "f": flow_operand(parts[2], abi)}
     if kw == "phi":
         rest = s[len("phi"):].strip()
         ty, i = read_ty(rest, 0)
-        inc = re.findall(r"\[([^\]]*),\s*(%[A-Za-z0-9_.$-]+)\s*\]", rest[i:])
         vals = []
-        for v, lbl in inc:
-            vv, _ = read_val(v.strip(), 0)
-            vals.append((vv[0], lbl))
+        for item in split_top(rest[i:]):
+            item = item.strip()
+            if not (item.startswith("[") and item.endswith("]")):
+                return {"result": result, "op": "extram", "raw": s[:200]}
+            pair = split_top(item[1:-1])
+            if len(pair) != 2 or not re.fullmatch(rf"%{SYMBOL}", pair[1].strip()):
+                return {"result": result, "op": "extram", "raw": s[:200]}
+            vals.append((flow_operand(pair[0], abi, ty), pair[1].strip()))
         return {"result": result, "op": "phi", "ty": ty, "incoming": vals}
     if kw == "freeze":
         rest = s[len("freeze"):].strip()
-        v, _ = read_val(rest, 0)
-        return {"result": result, "op": "freeze", "ty": read_ty(rest, 0)[0], "v": v[0]}
+        return {"result": result, "op": "freeze", "ty": read_ty(rest, 0)[0],
+                "v": flow_operand(rest, abi)}
     if kw in ("extractvalue", "insertvalue"):
         if kw == "extractvalue":
             ty, pos = read_ty(s, len(kw))
@@ -787,13 +823,13 @@ def callee_sets(text):
     return sets
 
 
-def parse_fn_body(lines, triple="", callees=None):
+def parse_fn_body(lines, triple="", callees=None, *, abi=None):
     """Split function body lines into labelled blocks of parsed instructions."""
     blocks = []
     buf = None
 
     def push_insn(t):
-        ins = parse_one_insn(t, triple)
+        ins = parse_one_insn(t, triple, abi=abi)
         if ins is None:
             return
         if ins.get("indirect") and callees and "!callees" in t:
@@ -1439,7 +1475,7 @@ def iter_functions(text, *, asm_rules=None):
                 j += 1
             if j == n:
                 raise ValueError(f"unterminated LLVM function: {name}")
-            blocks = parse_fn_body(body, triple, callees)
+            blocks = parse_fn_body(body, triple, callees, abi=abi)
             for _, block in blocks:
                 for ins in block:
                     if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
@@ -1456,7 +1492,7 @@ def iter_functions(text, *, asm_rules=None):
                             ins["stride_bytes"] = shape["size_bits"] // 8
                     if ins["op"] == "icmp" and (ptr := PTR_TYPE.fullmatch(ins["ty"])):
                         space = int(ptr[1] or 0)
-                        if space in abi.non_integral or abi.pointers.get(space, abi.pointers[0])[0] != 64:
+                        if not integral_pointer(abi, space):
                             ins["unsupported_ptr_layout"] = True
                     if ins["op"] in ("ptrtoint", "inttoptr") and abi.available:
                         ptr, integer = ((ins["from"], ins["to"]) if ins["op"] == "ptrtoint"
@@ -1653,9 +1689,6 @@ def iw(ty, default=64):
     return str(default)
 
 
-PTR_TYPE = re.compile(r"ptr(?: addrspace\((\d+)\))?")
-
-
 def icmp_operands(ins):
     """Return scalar operands as read by the evaluator, or reject the comparison."""
     ty = ins["ty"]
@@ -1663,17 +1696,8 @@ def icmp_operands(ins):
         return ins["lhs"], ins["rhs"]
     if not PTR_TYPE.fullmatch(ty) or ins.get("unsupported_ptr_layout"):
         return None
-    values = []
-    for value in (ins["lhs"], ins["rhs"]):
-        if re.fullmatch(rf"[%@]{SYMBOL}|null|zeroinitializer|undef|poison", value):
-            values.append(value)
-        elif m := re.fullmatch(rf"inttoptr \(i([1-9]\d*) (-?\d+) to {re.escape(ty)}\)", value):
-            # First interpret the source integer at its own width, then
-            # zero-extend or truncate to the packed pointer's offset.
-            values.append(str(int(m[2]) % (1 << min(64, int(m[1])))))
-        else:
-            return None
-    return tuple(values)
+    values = tuple(pointer_operand(ty, ins[key]) for key in ("lhs", "rhs"))
+    return None if None in values else values
 
 
 def instructions(fn):

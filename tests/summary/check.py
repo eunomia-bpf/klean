@@ -144,6 +144,82 @@ f:
     print(f"Checked {len(checks)} comparison regressions")
 
 
+def choices():
+    path = HERE / "choices.ll"
+    source = path.read_text()
+    _, functions, bindings, graph = rp.inventory([path])
+    posts, plans, ranks = rp.analyze(functions, bindings, graph)
+    names = {fn["name"]: i for i, fn in enumerate(functions)}
+    assert posts[names["fixed_address"]] == rp.Span(7, 7)
+    assert posts[names["choose_address"]] == rp.Span(3, 7)
+    cases = [rp.HEADER, *(rp.declaration(fn) for fn in functions)]
+    checks = [
+        "runEntry fn_select_address 4 [1] = some 0",
+        "runEntry fn_select_address 4 [0] = some 1",
+        "runEntry fn_phi_address 4 [1] = some 1",
+        "runEntry fn_phi_address 4 [0] = some 0",
+        "runEntry fn_fixed_address 4 [] = some 7",
+        "runEntry fn_known_arm 4 [32] = some 1",
+    ]
+    # Nested array types and quoted predecessor names must not swallow
+    # the other alternative. Unsupported addresses remain unproved.
+    phi = rp.extract.parse_one_insn(
+        '%v = phi ptr [ getelementptr ([4 x i8], ptr @g, i64 1), %a ], '
+        '[ inttoptr (i32 -1 to ptr), %"label,other" ]')
+    assert phi["incoming"] == [("poison", "%a"), ("4294967295", '%"label,other"')]
+    abi = rp.extract.DataLayout('target datalayout = "e-p:64:64-ni:3"', {})
+    bad = rp.extract.parse_one_insn(
+        "ret ptr addrspace(3) inttoptr (i64 9 to ptr addrspace(3))", abi=abi)
+    assert bad["v"] == "poison"
+
+    # These literals also cross typed uses outside comparisons.
+    for name, expr, expected in [
+        ("freeze_ptr", "freeze ptr inttoptr (i8 -1 to ptr)", "some 255"),
+        ("cast_ptr", "ptrtoint ptr inttoptr (i64 4294967296 to ptr) to i64", "some 4294967296"),
+        ("gep_ptr", "getelementptr i8, ptr inttoptr (i64 9 to ptr), i64 0", "some 9"),
+        ("true_arm", "select i1 true, ptr inttoptr (i8 7 to ptr), ptr poison", "some 7"),
+        ("unsupported", "select i1 true, ptr getelementptr ([4 x i8], ptr @g, i64 1), ptr null", "none"),
+    ]:
+        ty = "i64" if expr.startswith("ptrtoint") else "ptr"
+        fn, = rp.extract.iter_functions(f"""target datalayout = "e-p:64:64"
+@g = global [4 x i8] zeroinitializer
+define {ty} @{name}() {{
+entry:
+  %v = {expr}
+  ret {ty} %v
+}}
+""")
+        cases.append(rp.declaration(fn))
+        checks.append(f"runEntry fn_{name} 3 [] = {expected}")
+        if name == "true_arm":
+            assert rp.propose(fn, {}, {}).post == rp.Span(7, 7)
+    for i, prop in enumerate(checks):
+        cases.append(f"theorem cert_{i} : {prop} := by decide +kernel\n")
+    rp.cache.run_lean("".join(cases), len(checks), rp.cache.MEMORY_MIB)
+
+    chunks = [rp.HEADER]
+    for name, changes in [
+        ("select_address", [("e-p:64:64", "e-p:32:32"),
+                            ("i1 %pick, ptr inttoptr", "i1 poison, ptr inttoptr")]),
+        ("phi_address", [("inttoptr (i32 -1 to ptr)", "poison")]),
+        ("known_arm", [("and i1 false, false", "and i1 true, true")]),
+        ("choose_count_in_block", [("i64 63", "i64 64"), ("i64 63", "i64 poison")]),
+        ("use_choice", [("i8 3", "i8 0"), ("freeze ptr %p", "freeze ptr poison"),
+                        ("18446744073709551623", "18446744073709551680")]),
+    ]:
+        selected = rp.dispatch(names[name], functions, bindings, posts, plans)
+        assert selected
+        chunks.append(rp.theorem(len(chunks)-1, functions, selected, ranks))
+        for old, new in changes:
+            changed = list(rp.extract.iter_functions(source.replace(old, new)))
+            j = len(chunks)-1
+            defs, refs = rp.table(j, changed, selected, ranks)
+            chunks.append(defs + f"theorem cert_{j} : Reduced.checkTable [{', '.join(refs)}] "
+                          "= false := by decide +kernel\n")
+    rp.cache.run_lean("".join(chunks), len(chunks)-1, rp.cache.MEMORY_MIB)
+    print(f"Checked {len(checks)} concrete choices and {len(chunks)-1} certificate cases")
+
+
 def calls():
     path = HERE / "calls.ll"
     source = path.read_text()
@@ -196,4 +272,5 @@ def calls():
 if __name__ == "__main__":
     main()
     pointers()
+    choices()
     calls()

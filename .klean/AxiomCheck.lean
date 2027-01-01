@@ -451,6 +451,7 @@ open Lean
     ``Solver.Core.View.product_sound,
     ``Solver.Core.dischargeAssumption,
     ``Solver.Core.contract_discharge_sound,
+    ``Solver.Core.ContractSatisfied.weaken,
     ``Solver.Core.semantic_certificate_compose,
     ``Solver.Machine.DMA.control_frame,
     ``Klean.Llvm.Effect.runFn_of_frame,

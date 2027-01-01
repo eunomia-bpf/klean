@@ -113,4 +113,61 @@ theorem transfer {cfg : Cfg} {inv : Inv} {dst : Nat} {key : String} {i : Tid}
   · intro cell σ val
     simp [drop, val, down, up]
 
+/-- Contract silent SSA blocks on either side of the release branch. Keep
+the original walk and its invariant in addition to the two observed cuts. -/
+structure Route where
+  before : List Nat
+  after : List Nat
+
+def Route.blocks (r : Route) := r.before ++ r.after
+
+def Route.project (r : Route) (cfg : Cfg) : Cfg :=
+  ⟨2, 0, [(0, 1)], (r.before.flatMap (actionsAt cfg)).map (0, ·) ++
+    (r.after.flatMap (actionsAt cfg)).map (1, ·)⟩
+
+def connects (cfg : Cfg) : List Nat → Bool
+  | a :: b :: rest => decide ((a, b) ∈ cfg.edges) && connects cfg (b :: rest)
+  | _ => true
+
+theorem connects_walk {cfg : Cfg} {b : Nat} {bs : List Nat}
+    (ok : connects cfg (b :: bs) = true) : WalkFrom cfg b (b :: bs) := by
+  induction bs generalizing b with
+  | nil => exact .here _
+  | cons d rest ih =>
+    simp only [connects, Bool.and_eq_true, decide_eq_true_eq] at ok
+    exact .step ok.1 (ih ok.2)
+
+def Route.check (r : Route) (cfg : Cfg) (key : String) : Bool :=
+  cfg.entry < cfg.n && r.blocks.head? == some cfg.entry && connects cfg r.blocks &&
+  isExit cfg r.blocks.getLast! && accepts (r.project cfg) 1 key &&
+  checkInvE (r.project cfg) #[some [], some []] [] []
+
+structure Routed (r : Route) (cfg : Cfg) (key : String) (i : Tid)
+    (s h u v : MachineState P) (pc : MachineState P → Option Nat)
+    (count : MachineState P → Nat) : Prop where
+  walk : WalkFrom cfg cfg.entry r.blocks
+  safe : foldExcludes cfg r.blocks [] = true
+  exit : foldEffects cfg r.blocks [] = some []
+  concrete : Transfer (r.project cfg) key i s h u v pc count
+
+theorem routed {r : Route} {cfg : Cfg} {inv : Inv} {key : String} {i : Tid}
+    {s h u v : MachineState P} {pc : MachineState P → Option Nat} {count : MachineState P → Nat}
+    (checked : checkInvE cfg inv [] [] = true) (ok : r.check cfg key = true)
+    (entry : pc s = some 0) (branch : pc u = some 1) (ret : pc v = none)
+    (up : count h = count s + 1) (down : count u = count s) (kept : count v = count u) :
+    Routed r cfg key i s h u v pc count := by
+  simp only [Route.check, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at ok
+  obtain ⟨⟨⟨⟨⟨bound, start⟩, edges⟩, last⟩, acts⟩, cert⟩ := ok
+  have walk : WalkFrom cfg cfg.entry r.blocks := by
+    cases eq : r.blocks with
+    | nil => simp [eq] at start
+    | cons b bs =>
+      rw [eq] at start edges
+      cases Option.some.inj start
+      exact connects_walk edges
+  obtain ⟨_, safe, finish⟩ := checkInvE_sound cfg inv [] [] checked _ _ _ walk bound
+    (checkInvE_entry _ _ _ _ checked)
+  obtain ⟨_, done, rfl⟩ := finish last
+  exact ⟨walk, safe, done, transfer cert acts entry branch ret up down kept⟩
+
 end Solver.Certificate.CounterTransfer

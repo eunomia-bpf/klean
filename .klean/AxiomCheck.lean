@@ -1007,6 +1007,7 @@ open Lean
     ``Klean.Isa.bytesOfWith_succ,
     ``Klean.Isa.bytesOf_head,
     ``Klean.Isa.asmDischarges_of_find,
+    ``Klean.Isa.IsaDischarge.segmentRead,
     ``Klean.Isa.env_discharges_of_find,
     ``Solver.Isa.Jit.patch_frame,
     ``Solver.Isa.Jit.Delta.frame,

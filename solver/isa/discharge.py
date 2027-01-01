@@ -3,9 +3,10 @@
 
 Each distinct canonical instruction is assembled once. On x86 we check the
 disassembly round trip and give Lean a post-decode Instr, trusting LLVM and
-the operand translation. Register pair arithmetic also checks the complete
-encoding and proves both retirement and divide errors. System transfers use
-a separate ring-zero interface with explicit platform obligations. On
+the operand translation. Displacement-only segment loads and register pair
+arithmetic also check the complete encoding. The latter proves both
+retirement and divide errors. System transfers use a separate ring-zero
+interface with explicit platform obligations. On
 AArch64 Lean decodes the little-endian word. Certificates check effects on
 running x86 states or ARM progress for any error-free state fetching the
 word. Platform transfers can require
@@ -55,6 +56,7 @@ class Case:
     reason: str = ""     # encoded but outside the ISA semantics
     kind: str = ""
     lengths: tuple[int, ...] = ()
+    exact_decode: bool = False
 
 
 class Unsupported(ValueError):
@@ -169,6 +171,32 @@ def x86_operand(token, site, suffix, lock):
     return Operand(f"${v}", f"(.imm {v})", v)
 
 
+def segment_read(site, mnemonic, match):
+    """Infer a displacement-only MOV width from its sole register output."""
+    seg, literal, view = match.groups()
+    suffix = {"i8": "b", "i16": "w", "i32": "l", "i64": "q"}.get(site["signature"])
+    require(suffix and mnemonic in ("mov", "mov" + suffix))
+    require(view in (None, "k" if suffix == "l" else suffix))
+    require(site.get("result") and not site["operands"])
+    require(set(site["flags"]) <= {"sideeffect", "alignstack"})
+    require(set(site["clobbers"]) <= {"dirflag", "fpsr", "flags", "memory"})
+    output, *rest = site["constraints"].split(",")
+    require(output in ("=r", "=&r") and rest == ["~{" + c + "}" for c in site["clobbers"]])
+    disp = int(literal)
+    require(-(1 << 31) <= disp < (1 << 31))
+    src = memory("", disp, seg, False)
+    dst = register(REGS[0], suffix, 3)
+    size = "." + ("d" if suffix == "l" else suffix)
+    value = disp % (1 << 64)
+    law = (f"dataOf (X86.step INSTR u) = dataOf ((u.setReg {size} .{dst.reg} "
+           f"(u.readMem {size} (u.{seg}Base + {value}))).setRip nr) := by\n"
+           f"    intro u nr\n    exact congrArg dataOf (Klean.Isa.IsaDischarge.segmentRead "
+           f".{seg} {size} {value} .{dst.reg} INSTR.len u rfl).1")
+    return Case("x86_64", f"mov{suffix} {src.text}, {dst.text}",
+                f".mov {size} {dst.term} {src.term}", f"t.getReg {size} .{dst.reg} = {src.value}",
+                src.address % (1 << 64), law, exact_decode=True)
+
+
 def rip_lea(site, args):
     """One 64-bit register result, no relocations or address inputs."""
     match = re.fullmatch(r"(-?(?:0|[1-9][0-9]{0,9}))?\(%rip\)\s*,\s*\$(?:0|\{0:q\})", args)
@@ -255,6 +283,10 @@ def x86(site, text):
     mnemonic, args = parts
     if not lock and mnemonic in ("lea", "leaq"):
         return rip_lea(site, args)
+    if not lock and mnemonic in ("mov", "movb", "movw", "movl", "movq"):
+        absolute = re.fullmatch(r"%(fs|gs):(-?(?:0|[1-9][0-9]{0,9}))\s*,\s*\$(?:0|\{0:([bwkq])\})", args)
+        if absolute:
+            return segment_read(site, mnemonic, absolute)
     if mnemonic in X86_OPS:
         width = {"i8": "b", "i16": "w", "i32": "l", "i64": "q", "ptr": "q"}
         suffix = width.get(site["signature"])
@@ -1142,7 +1174,8 @@ def encode(case, mc):
     return data
 
 
-PRELUDE = """import Klean.Isa
+PRELUDE = """import Solver.Binary.Decode
+import Klean.Isa
 import Klean.AxiomGate
 
 open X86
@@ -1479,15 +1512,17 @@ theorem {name} : let t := X86.step {name}Instr (initial 0)
     t.stopped = false ∧ t.rip = 3 := by decide +kernel
 """
         length = f"({name}Bytes.length)"
+        decoded = (f"Solver.Binary.decode {name}Bytes = some (.user {name}Instr) ∧ "
+                   if case.exact_decode else "")
         law = case.law or "dataOf (X86.step INSTR u) = dataOf (u.setRip nr) := rfl"
         return f"""
-def {name}Bytes : List (BitVec 8) := [{encoded}]
+def {name}Bytes : List UInt8 := [{encoded}]
 def {name}Instr : Instr := ⟨{case.op}, {length}⟩
 theorem {name}Effect (s : Cpu) :
     let u := {{s with ms := none}}
     let nr := u.rip + {len(data)}
     {law.replace("INSTR", name + "Instr")}
-theorem {name} : let t := X86.step {name}Instr (initial {case.address or 0})
+theorem {name} : {decoded}let t := X86.step {name}Instr (initial {case.address or 0})
     t.stopped = false ∧ t.rip = {len(data)}{(' ∧ ' + case.post) if case.post else ''} :=
   by decide +kernel
 """

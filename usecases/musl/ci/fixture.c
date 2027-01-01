@@ -54,3 +54,10 @@ void hint(void)
 {
     __asm__ volatile ("nop");
 }
+
+unsigned long thread_word(void)
+{
+    unsigned long word;
+    __asm__ ("mov %%fs:0,%0" : "=r"(word));
+    return word;
+}

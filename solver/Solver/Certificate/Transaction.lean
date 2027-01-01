@@ -50,7 +50,7 @@ def cpuSafe (s : State) : Bool :=
 def dmaSafe (s : State) : Bool :=
   !s.dmaFault && (!s.freed || (!s.rights && s.bus == .idle))
 
-private def execute (p : Program) (inIrq : Bool) (s : State) : Op → State
+def execute (p : Program) (inIrq : Bool) (s : State) : Op → State
   | .mask => { s with masks := s.masks + 1 }
   | .lock => { s with locks := s.locks + 1, cpuFault := s.cpuFault || s.masks == 0 }
   | .unlock => { s with locks := s.locks - 1, cpuFault := s.cpuFault || s.locks == 0 }

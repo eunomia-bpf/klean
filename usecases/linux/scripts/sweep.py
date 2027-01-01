@@ -28,7 +28,8 @@ def local_tiers(total, replayed):
 
 def partition(src, build, manifest):
     scopes = tomllib.loads(manifest.read_text())["scopes"]
-    groups = {key: dict(units=0, functions=Counter(), assembly=Counter()) for key in [*scopes, "other"]}
+    groups = {key: dict(units=0, functions=Counter(), assembly=Counter(), debt=Counter(),
+                        clobbers=Counter(), locked=Counter()) for key in [*scopes, "other"]}
     units = {}
     for entry in json.loads((build / "compile_commands.json").read_text()):
         unit = entry["file"]
@@ -62,7 +63,13 @@ def ledger(work, extract, asm, units):
             category = row["category"]
             if row["binary_binding"] != "MissingBinaryBinding":
                 raise ValueError("unexpected binary binding")
-            units[site["source"]]["assembly"][category] += 1
+            scope = units[site["source"]]
+            scope["assembly"][category] += 1
+            clobber = "memory" in site["clobbers"]
+            if row["compiler_barrier"] != clobber or (category == "emptyMemoryClobber" and not clobber):
+                raise ValueError("compiler barrier mismatch")
+            if clobber:
+                scope["clobbers"][category] += 1
             if fn not in after:
                 prefix[category] += 1
             if site["callbr"]:
@@ -70,8 +77,10 @@ def ledger(work, extract, asm, units):
             totals[category] += 1
             kinds[site["kind"]] += 1
             if site["kind"].startswith("x86Lock"):
+                scope["locked"][category] += 1
                 locked[category] += 1
             if category == "PrivAsmTCB":
+                scope["debt"][row["debt"]] += 1
                 groups[row["debt"]] += 1
             elif category != "emptyMemoryClobber":
                 names = {n for edge in row.get("cfg", []) for n in edge["instructions"]}
@@ -133,7 +142,14 @@ def scoped_tiers(groups, extract):
     results = {}
     for name, data in groups.items():
         funcs, sites = data["functions"], data["assembly"]
+        # Memory clobbers can also occur on locked instructions and on
+        # unresolved sites. Keep these overlapping counts out of the tiers.
+        if data["debt"].total() != sites["PrivAsmTCB"]:
+            raise ValueError(f"inconsistent assembly debt in {name}")
         results[name] = dict(units=data["units"], statuses=funcs,
+                             primary_debt=data["debt"], MissingBinaryBinding=sites.total(),
+                             memory_clobbers_by_category=data["clobbers"],
+                             locked_by_category=data["locked"],
                              functions=local_tiers(funcs.total(), funcs["candidate"]),
                              assembly=local_tiers(sites.total(), sites.total() - sites["PrivAsmTCB"]
                                                  - sites["emptyMemoryClobber"]))
@@ -245,6 +261,11 @@ def main():
                   assembly=ledger(work, extract, asm, units), scopes=scoped_tiers(groups, extract),
                   elapsed_seconds=round(time.monotonic() - started, 2),
                   sites_sha256=asm["input_sha256"])
+    for key in ("primary_debt", "locked_by_category", "memory_clobbers_by_category"):
+        combined = sum((Counter(scope[key]) for scope in report["scopes"].values()), Counter())
+        if key in report["assembly"] and combined != report["assembly"][key]:
+            raise ValueError(f"subsystem totals disagree for {key}")
+        report["assembly"][key] = combined
     report["ir"] = check_snapshot(work, original, extract)
     if driver is not None:
         report["transaction"] = driver

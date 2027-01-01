@@ -136,7 +136,7 @@ def choices (x : State) : List (Action × State) :=
   sw ++ (device p x).map fun y =>
     (if x.resetting && !y.resetting then Action.ack else .advance x.bus, y)
 
-private theorem choice_step {x y : State} {a : Action} (mem : (a, y) ∈ choices p x) :
+theorem choice_step {x y : State} {a : Action} (mem : (a, y) ∈ choices p x) :
     (execution b regs p).step (encode x) (a.label b regs) (encode y) := by
   rcases List.mem_append.mp mem with sw | hw
   · split at sw

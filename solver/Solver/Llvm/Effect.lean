@@ -1,4 +1,4 @@
-import Solver.Machine.DMA
+import Solver.Machine.DMA.Drain
 import Solver.Llvm.Semantics
 
 namespace Klean.Llvm.Effect
@@ -494,6 +494,68 @@ theorem teardown_trace (b : Binding) (s : System p d) (r : Region)
   refine ⟨u, ?_, freed, ?_⟩
   · exact hardware_steps b steps
   exact fun _ _ run => isolated_trace safe run
+
+/-- Project every interleaving, including CPU faults, onto the outstanding
+queue. LLVM control updates cannot fabricate a completion. -/
+theorem queue_projection (p : Platform) (d : DeviceSpec) (b : Binding) :
+    DMA.Drain.Projects (base := platform p) (d := d) (machine p d b) := by
+  suffices ∀ (s : System p d) l (t : System p d), Interleave p d b s l t →
+      DMA.Drain.Change s.iommu.outstanding l t.iommu.outstanding from this
+  intro s l t step
+  cases step with
+  | hardware h => exact DMA.Drain.step_change h
+  | cpu c _ h =>
+    cases h with
+    | tau | ret => exact .idle rfl rfl
+    | vis _ _ _ _ _ _ _ _ handled =>
+      rcases handled.refines with hw | ⟨rfl, why, rfl⟩
+      · exact DMA.Drain.step_change hw
+      · exact .idle rfl rfl
+
+/-- For a reachable queue starting from empty, during a quiet interval
+the completion check decides whether any DMA still pins the region. -/
+theorem drain_iff {b : Binding} {init s t : System p d} {tr r}
+    (empty : init.iommu.outstanding = [])
+    (reach : Reachable (machine p d b) init s)
+    (run : Steps (machine p d b) s tr t)
+    (quiet : ∀ l ∈ tr, (DMA.Drain.target l).any r = false) :
+    DMA.Drain.check r s.iommu.outstanding tr = true ↔
+      DMA.NoOutstandingDMA (base := platform p) (d := d) t r := by
+  have proj := queue_projection p d b
+  apply DMA.Drain.check_iff proj run _ quiet
+  exact DMA.Drain.unique_reachable proj (by simp [DMA.Drain.Unique,
+    DMA.Drain.multiplicity, empty]) reach
+
+/-- Only live CPU references need a separate drain premise. Device
+completions are checked against the queue at the start of the interval. -/
+theorem drained_of_check {b : Binding} {s t : System p d} {tr r}
+    (run : Steps (machine p d b) s tr t)
+    (pass : DMA.Drain.check r s.iommu.outstanding tr = true)
+    (refs : ∀ c, (t.memorySys.refs c).any r = false) :
+    DMA.drained (base := platform p) (d := d) t r := by
+  have noDMA := DMA.Drain.check_sound (queue_projection p d b) run pass
+  exact ⟨refs, List.any_eq_false.mpr (fun x hx => by simp [noDMA x hx])⟩
+
+/-- A stale hit can submit a transfer during the initial invalidations.
+Start counting from the queue after those submissions. The final window
+can overlap the remaining invalidations and the last write to the region. -/
+theorem checked_teardown {b : Binding} {s mid t : System p d} {pre window r}
+    (covered : DMA.Covered (base := platform p) (d := d) s r (pre ++ window))
+    (before : Steps (machine p d b) s pre mid)
+    (run : Steps (machine p d b) mid window t)
+    (pass : DMA.Drain.check r mid.iommu.outstanding window = true)
+    (refs : ∀ c, (t.memorySys.refs c).any r = false) :
+    ∃ u, Steps (machine p d b) s (pre ++ window ++ [.tau]) u ∧
+      DMA.Free (base := platform p) (d := d) u r ∧
+      u.cpus = t.cpus ∧ u.iommu = t.iommu ∧ u.memory = t.memory ∧
+      ∀ rest z, Steps (machine p d b) u rest z →
+        DMA.Isolated (base := platform p) (d := d) z r ∧
+        (∀ l ∈ rest, DMA.Avoids r l) ∧ ∀ pa, r pa = true → z.memory pa = t.memory pa := by
+  have path := before.trans run
+  obtain ⟨u, release, free, cpus, io, bytes, safe⟩ :=
+    selective_teardown covered path (drained_of_check run pass refs)
+  refine ⟨u, path.trans (.single release), free, cpus, io, bytes, ?_⟩
+  simpa only [bytes] using safe
 
 private theorem irq_balance {cfg : DeviceConfig} {b : Binding}
     (dev : DeviceId) (ordered : cfg.completionBeforeIrq = true)

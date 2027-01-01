@@ -7,7 +7,9 @@ import Solver.Llvm.Summary
 supplies sparse block entry sets. Every edge must establish the destination
 set, including back edges. Untracked results, including those of external
 calls, kill any older binding unless a certificate opts into
-`results`, which `VerifiedDefinedCalls` backs with an explicit contract. -/
+`results`, which `VerifiedDefinedCalls` backs with an explicit contract.
+A certificate may also name the phis of a block that bind words. Every edge
+into the block must then give each of them a definite input. -/
 namespace Solver.EndToEnd.Dispatch
 open Solver.Core Solver.Machine Klean.Llvm Klean.Llvm.Effect
 
@@ -73,10 +75,31 @@ def produces (xs : Names) (reads : Bool) (i : Instr) (results : Bool := false) :
     | none => results && answered a
   | _ => false
 
-def advance (reads : Bool) (xs : Names) (st : Stmt) (results : Bool := false) : Names :=
+def isPhi (st : Stmt) : Bool :=
+  match st.body with
+  | .phi .. => true
+  | _ => false
+
+/-- No phi follows any other instruction. -/
+def phisLead : List Stmt → Bool
+  | [] => true
+  | st :: rest => if isPhi st then phisLead rest else rest.all (!isPhi ·)
+
+/-- On the edge from `pred`, every phi in `ready` selects a definite input. -/
+def feeds (ready : Names) (pred : String) (xs : Names) (body : List Stmt) : Bool :=
+  (body.takeWhile isPhi).all fun st =>
+    match st.result, st.body with
+    | some n, .phi _ inc =>
+      !ready.contains n || (inc.find? fun x => x.2 == pred).any fun x => known xs x.1
+    | _, _ => true
+
+def advance (reads : Bool) (xs : Names) (st : Stmt) (results : Bool := false)
+    (ready : Names := []) : Names :=
   match st.result with
   | none => xs
-  | some n => if produces xs reads st.body results then n :: xs else xs.filter (· != n)
+  | some n =>
+    if produces xs reads st.body results || (isPhi st && ready.contains n) then n :: xs
+    else xs.filter (· != n)
 
 def supported : Instr → Bool
   | .extram .. => false
@@ -258,19 +281,26 @@ def targets : Term → Names
 
 def selector (xs : Names) : Term → Bool
   | .cbr v .. | .switch v .. => known xs v
-  | .br .. | .ret .. => true
+  | .br .. | .ret .. | .unreachable => true
   | _ => false
 
+/-- `joins` lists, by block, the phi results that the block may rely on. -/
 def blockOK (facts : Facts) (reads : Bool) (xs : Names) (b : Block)
-    (results : Bool := false) : Bool :=
-  let out := b.body.foldl (fun ys st => advance reads ys st results) xs
-  b.body.all (fun s => supported s.body) && selector out b.term &&
-    (targets b.term).all fun l => (incoming facts l).all out.contains
+    (results : Bool := false) (joins : Facts := []) (blocks : List Block := []) : Bool :=
+  let out := b.body.foldl
+    (fun ys st => advance reads ys st results (incoming joins b.label)) xs
+  b.body.all (fun s => supported s.body) && phisLead b.body && selector out b.term &&
+    (targets b.term).all fun l => (incoming facts l).all out.contains &&
+      (blocks.find? fun a => a.label == l).all fun d =>
+        feeds (incoming joins l) b.label out d.body
 
-def check (fn : Fn) (facts : Facts) (reads : Bool) (results : Bool := false) : Bool :=
+def check (fn : Fn) (facts : Facts) (reads : Bool) (results : Bool := false)
+    (joins : Facts := []) : Bool :=
   (fn.blocks.any fun b => b.label == "entry") &&
   (incoming facts "entry").all (fn.params.map Prod.fst).contains &&
-  fn.blocks.all fun b => blockOK facts reads (incoming facts b.label) b results
+  (incoming joins "entry").isEmpty &&
+  fn.blocks.all fun b =>
+    blockOK facts reads (incoming facts b.label) b results joins fn.blocks
 
 /-- The load premise only constrains an actual change of control that
 resumes execution after a load. Faults and stuttering need no result. -/
@@ -288,25 +318,42 @@ def callStep (results : Bool) (x y : Control) : Prop :=
     f.block.body = ⟨some n, .call a⟩ :: rest → answered a = true →
     ∃ v, g.rt.get n = some (.word v)
 
-variable {fn : Fn} {facts : Facts} {results : Bool}
+variable {fn : Fn} {facts joins : Facts} {results : Bool}
 
-def inv (fn : Fn) (facts : Facts) (reads results : Bool) : Control → Prop
-  | .running f => f.fn = fn ∧ ∃ xs, holds f.rt xs ∧ blockOK facts reads xs f.block results
+/-- The promised phis that have not run yet select words on the edge taken. -/
+def pending (ready : Names) (r : Rt) (body : List Stmt) : Prop :=
+  ∀ st ∈ body.takeWhile isPhi, ∀ n ty inc, st = ⟨some n, .phi ty inc⟩ → n ∈ ready →
+    ∃ p x, (inc.find? fun e => e.2 == r.pred) = some p ∧
+      evalScalar r.phiSource ty.bits p.1 = some (.word x)
+
+def inv (fn : Fn) (facts : Facts) (reads results : Bool) (joins : Facts := []) :
+    Control → Prop
+  | .running f => f.fn = fn ∧ ∃ xs, holds f.rt xs ∧
+      blockOK facts reads xs f.block results joins fn.blocks ∧
+      pending (incoming joins f.block.label) f.rt f.block.body
   | _ => True
 
 private theorem continueBlock {f : Frame} {rest : List Stmt}
     (same : f.fn = fn) (h : holds f.rt xs)
-    (ok : blockOK facts reads xs f.block results = true)
+    (ok : blockOK facts reads xs f.block results joins fn.blocks = true)
+    (wait : pending (incoming joins f.block.label) f.rt f.block.body)
     (body : f.block.body = st :: rest)
     (keepReg : ∀ m, st.result ≠ some m → t.get m = f.rt.get m)
-    (word : ∀ n, st.result = some n → produces xs reads st.body results = true →
+    (keepEdge : isPhi st = true → t.phiSource = f.rt.phiSource ∧ t.pred = f.rt.pred)
+    (word : ∀ n, st.result = some n →
+      (produces xs reads st.body results ||
+        (isPhi st && (incoming joins f.block.label).contains n)) = true →
       (∀ ty ptr a, st.body = .load ty ptr a → ∃ v, t.get n = some (.word v)) →
       ∃ v, t.get n = some (.word v))
     (load : loadStep reads (.running f) (resume f rest t)) :
-    inv fn facts reads results (resume f rest t) := by
+    inv fn facts reads results joins (resume f rest t) := by
   by_cases eq : resume f rest t = .running f
-  · rw [eq]; exact ⟨same, xs, h, ok⟩
-  refine ⟨same, advance reads xs st results, ?_, ?_⟩
+  · rw [eq]; exact ⟨same, xs, h, ok, wait⟩
+  have lead : phisLead (st :: rest) = true := by
+    rw [← body]
+    simp only [blockOK, Bool.and_eq_true] at ok
+    exact ok.1.1.2
+  refine ⟨same, advance reads xs st results (incoming joins f.block.label), ?_, ?_, ?_⟩
   · intro m hm
     by_cases written : st.result = some m
     · simp only [advance, written] at hm
@@ -314,8 +361,10 @@ private theorem continueBlock {f : Frame} {rest : List Stmt}
       · rename_i good
         apply word m written good
         intro ty ptr a he
-        rw [he] at good
-        apply load good eq f { f with rt := t, block := { f.block with body := rest } }
+        have read : produces xs reads (.load ty ptr a) results = true := by
+          simp only [isPhi, he, Bool.false_and, Bool.or_false] at good
+          simpa only [produces] using good
+        apply load read eq f { f with rt := t, block := { f.block with body := rest } }
           m ty ptr a rest rfl rfl
         rw [body, ← he, ← written]
       · simp at hm
@@ -327,21 +376,48 @@ private theorem continueBlock {f : Frame} {rest : List Stmt}
       · split at hm <;> simp_all only [List.mem_cons, List.mem_filter,
           ne_eq, Option.some.injEq, bne_iff_ne] <;> grind
   · simp only [blockOK, body, List.all_cons, List.foldl_cons, Bool.and_eq_true] at ok
-    exact Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr ⟨ok.1.1.2, ok.1.2⟩, ok.2⟩
+    have tail : phisLead rest = true := by
+      unfold phisLead at lead
+      split at lead
+      · exact lead
+      · cases rest with
+        | nil => rfl
+        | cons a l =>
+          simp only [List.all_cons, Bool.and_eq_true, Bool.not_eq_true'] at lead
+          simp only [phisLead, lead.1, Bool.false_eq_true, ↓reduceIte, lead.2]
+    exact Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr
+      ⟨Bool.and_eq_true_iff.mpr ⟨ok.1.1.1.2, tail⟩, ok.1.2⟩, ok.2⟩
+  · intro s mem n ty inc shape promised
+    cases first : isPhi st with
+    | true =>
+      obtain ⟨source, pred⟩ := keepEdge first
+      obtain ⟨p, x, found, value⟩ := wait s
+        (by rw [body, List.takeWhile_cons, first]; exact List.mem_cons_of_mem _ mem)
+        n ty inc shape promised
+      exact ⟨p, x, by simpa only [pred] using found, by simpa only [source] using value⟩
+    | false =>
+      simp only [phisLead, first, Bool.false_eq_true, ↓reduceIte] at lead
+      cases rest with
+      | nil => simp at mem
+      | cons a l =>
+        simp only [List.all_cons, Bool.and_eq_true, Bool.not_eq_true'] at lead
+        simp [lead.1] at mem
 
 /-- An external call writes at most its own result register. Nothing is assumed about
 the returned value or about memory, so the result stays untracked. -/
 private theorem returned {f : Frame} {name : Option String} {a : Call} {rest : List Stmt}
     (same : f.fn = fn) (h : holds f.rt xs)
-    (ok : blockOK facts reads xs f.block results = true)
+    (ok : blockOK facts reads xs f.block results joins fn.blocks = true)
+    (wait : pending (incoming joins f.block.label) f.rt f.block.body)
     (body : f.block.body = ⟨name, .call a⟩ :: rest)
     (external : (scalarCall a).isSome = false)
     (keeps : ∀ m, name ≠ some m → t.get m = f.rt.get m)
     (answer : results = true → answered a = true → ∀ n, name = some n →
       ∃ v, t.get n = some (.word v)) :
-    inv fn facts reads results (resume f rest t) := by
-  apply continueBlock same h ok body keeps
+    inv fn facts reads results joins (resume f rest t) := by
+  apply continueBlock same h ok wait body keeps (fun phi => nomatch phi)
   · intro n eq good _
+    simp only [isPhi, Bool.false_and, Bool.or_false] at good
     cases sc : scalarCall a with
     | none =>
       simp only [produces, sc, Bool.and_eq_true] at good
@@ -368,21 +444,33 @@ private theorem jumps {term : Term} {dest : String} {ty : Ty}
     | some c => exact .inr ⟨c, List.mem_of_find?_eq_some e, rfl⟩
 
 private theorem jumpBlock {f : Frame} {dest : String} {b : Block}
-    (checked : check fn facts reads results = true) (same : f.fn = fn)
-    (h : holds f.rt xs) (ok : blockOK facts reads xs f.block results = true)
+    (checked : check fn facts reads results joins = true) (same : f.fn = fn)
+    (h : holds f.rt xs) (ok : blockOK facts reads xs f.block results joins fn.blocks = true)
     (empty : f.block.body = []) (localOk : localTerm f.block.term = true)
     (step : finish f.rt f.fn.ret f.block.term = some (.jump dest))
     (found : f.fn.blocks.find? (fun a => a.label == dest) = some b) :
-    inv fn facts reads results (.running ⟨f.fn, b, f.rt.arrive f.block.label⟩) := by
+    inv fn facts reads results joins (.running ⟨f.fn, b, f.rt.arrive f.block.label⟩) := by
   rw [same] at found
-  refine ⟨same, incoming facts b.label, ?_, List.all_eq_true.mp
-    (Bool.and_eq_true_iff.mp checked).2 b (List.mem_of_find?_eq_some found)⟩
   have edge := (jumps step).resolve_right (by simp [localOk])
-  have sub := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 dest edge
-  intro n hn
+  have sub := Bool.and_eq_true_iff.mp
+    (List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 dest edge)
+  simp only [empty, List.foldl_nil, found, Option.all_some] at sub
   have label : b.label = dest := by simpa using (List.find?_some (p := fun a : Block => a.label == dest) found)
-  rw [label] at hn
-  exact h n (by simpa [empty] using List.all_eq_true.mp sub n hn)
+  refine ⟨same, incoming facts b.label, ?_, List.all_eq_true.mp
+    (Bool.and_eq_true_iff.mp checked).2 b (List.mem_of_find?_eq_some found), ?_⟩
+  · intro n hn
+    rw [label] at hn
+    exact h n (by simpa using List.all_eq_true.mp sub.1 n hn)
+  · intro s mem n ty inc shape promised
+    change n ∈ incoming joins b.label at promised
+    rw [label] at promised
+    have fed := List.all_eq_true.mp sub.2 s mem
+    simp only [shape, List.contains_iff_mem.mpr promised, Bool.not_true, Bool.false_or,
+      Option.any_eq_true] at fed
+    obtain ⟨p, chosen, definite⟩ := fed
+    have regs : holds (f.rt.arrive f.block.label).phiSource xs := h
+    obtain ⟨x, hx⟩ := value regs definite ty.bits
+    exact ⟨p, x, chosen, hx⟩
 
 private def follows (P : Control → Prop) (reads results : Bool) (f : Frame) : Outcome → Prop
   | .ret _ => True
@@ -390,11 +478,11 @@ private def follows (P : Control → Prop) (reads results : Bool) (f : Frame) : 
   | .vis req k => (∀ n, req ≠ .call n) → ∀ a, loadStep reads (.running f) (k a) → P (k a)
 
 private theorem next_ok {f : Frame} (resolve : Resolve)
-    (checked : check fn facts reads results = true)
-    (start : inv fn facts reads results (.running f)) :
-    follows (inv fn facts reads results) reads results f (next resolve f) := by
-  obtain ⟨same, xs, h, ok⟩ := start
-  have failed (why) : follows (inv fn facts reads results) reads results f (fault why) :=
+    (checked : check fn facts reads results joins = true)
+    (start : inv fn facts reads results joins (.running f)) :
+    follows (inv fn facts reads results joins) reads results f (next resolve f) := by
+  obtain ⟨same, xs, h, ok, wait⟩ := start
+  have failed (why) : follows (inv fn facts reads results joins) reads results f (fault why) :=
     fun _ _ _ => trivial
   unfold next
   cases body : f.block.body with
@@ -415,7 +503,8 @@ private theorem next_ok {f : Frame} (resolve : Resolve)
       exact failed _
   | cons st rest =>
     have valid : supported st.body = true := by
-      have all := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).1
+      have all := (Bool.and_eq_true_iff.mp
+        (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).1).1
       rw [body, List.all_cons] at all
       exact (Bool.and_eq_true_iff.mp all).1
     by_cases inside : internal f.rt st.body = true
@@ -424,10 +513,29 @@ private theorem next_ok {f : Frame} (resolve : Resolve)
       | none => exact failed _
       | some t =>
         refine fun load _ =>
-          continueBlock same h ok body (fun _ ne => keep valid step ne) ?_ load
-        intro n eq good load
-        rw [eq] at step
-        exact result h inside good load step
+          continueBlock same h ok wait body (fun _ ne => keep valid step ne) ?_ ?_ load
+        · intro phi
+          obtain ⟨name, i⟩ := st
+          cases i <;> simp only [isPhi, Bool.false_eq_true] at phi
+          refine ⟨phi_preserves_source step, ?_⟩
+          simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
+            Option.pure_def, Option.some.injEq] at step
+          obtain ⟨_, _, _, _, rfl⟩ := step
+          cases name <;> rfl
+        · intro n eq good load
+          rw [eq] at step
+          rcases (Bool.or_eq_true _ _).mp good with good | joined
+          · exact result h inside good load step
+          obtain ⟨name, i⟩ := st
+          cases i <;> simp only [isPhi, Bool.false_and, Bool.false_eq_true] at joined
+          case phi ty inc =>
+          simp only [Bool.true_and, List.contains_iff_mem] at joined
+          obtain ⟨p, x, found, read⟩ := wait ⟨name, .phi ty inc⟩
+            (by rw [body]; exact List.mem_cons_self) n ty inc (by simp only at eq; rw [eq]) joined
+          simp only [applyInstr, found, read, Option.bind_eq_bind, Option.bind_some,
+            Option.pure_def, Option.some.injEq] at step
+          subst t
+          exact ⟨x, by simp [Rt.bindResult, Rt.set, Rt.get]⟩
     · simp only [inside, Bool.false_eq_true, ↓reduceIte]
       obtain ⟨name, i⟩ := st
       cases i <;> simp only [internal, supported, not_true_eq_false] at inside valid
@@ -440,19 +548,20 @@ private theorem next_ok {f : Frame} (resolve : Resolve)
           cases res with
           | faulted | unit => exact fun _ => trivial
           | poison | word =>
-            apply continueBlock same h ok body
+            apply continueBlock same h ok wait body
             · intro m ne
               cases name with
               | none => rfl
               | some n => exact other _ (fun e => ne (congrArg some e.symm))
+            · exact fun phi => nomatch phi
             · intro n _ _ load
               exact load ty ptr a rfl
       case store ty ptr v a =>
         have resumed : loadStep reads (.running f) (resume f rest f.rt) →
-            inv fn facts reads results (resume f rest f.rt) := by
-          apply continueBlock same h ok body (fun _ _ => rfl)
+            inv fn facts reads results joins (resume f rest f.rt) := by
+          apply continueBlock same h ok wait body (fun _ _ => rfl) (fun phi => nomatch phi)
           intro n _ good
-          contradiction
+          simp [produces, isPhi] at good
         dsimp only
         cases ac : access resolve f.rt ty ptr <;> cases val : evalScalar f.rt ty.bits v <;>
           try exact failed _
@@ -482,20 +591,25 @@ def entry (fn : Fn) (x : Control) : Prop :=
   ∃ args r, fn.params.length = args.length ∧ enter fn args r = some x
 
 private theorem initial {x : Control} (start : entry fn x)
-    (checked : check fn facts reads results = true) :
-    inv fn facts reads results x := by
+    (checked : check fn facts reads results joins = true) :
+    inv fn facts reads results joins x := by
   obtain ⟨args, rt, len, pc⟩ := start
   simp only [enter, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
     Option.some.injEq] at pc
   obtain ⟨b, found, rfl⟩ := pc
-  refine ⟨rfl, incoming facts b.label, ?_, List.all_eq_true.mp
-    (Bool.and_eq_true_iff.mp checked).2 b (List.mem_of_find?_eq_some found)⟩
-  intro n hn
   have label : b.label = "entry" := by
     simpa using (List.find?_some (p := fun a : Block => a.label == "entry") found)
-  rw [label] at hn
-  exact boundParam fn.params args len (by
-    simpa using List.all_eq_true.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp checked).1).2 n hn)
+  have parts := Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp checked).1
+  refine ⟨rfl, incoming facts b.label, ?_, List.all_eq_true.mp
+    (Bool.and_eq_true_iff.mp checked).2 b (List.mem_of_find?_eq_some found), ?_⟩
+  · intro n hn
+    rw [label] at hn
+    exact boundParam fn.params args len (by
+      simpa using List.all_eq_true.mp (Bool.and_eq_true_iff.mp parts.1).2 n hn)
+  · intro _ _ n _ _ _ promised
+    change n ∈ incoming joins b.label at promised
+    rw [label, List.isEmpty_iff.mp parts.2] at promised
+    cases promised
 
 /-- Every reached conditional terminator can evaluate its selector.
 This property does not require execution to reach a terminator. -/
@@ -507,10 +621,10 @@ def safe : Control → Prop
     | _ => True
   | _ => True
 
-private theorem dispatch {x : Control} (h : inv fn facts reads results x) : safe x := by
+private theorem dispatch {x : Control} (h : inv fn facts reads results joins x) : safe x := by
   cases x with
   | running f =>
-    obtain ⟨_, xs, regs, ok⟩ := h
+    obtain ⟨_, xs, regs, ok, _⟩ := h
     intro empty
     have k := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).2
     rw [empty, List.foldl_nil] at k
@@ -535,10 +649,10 @@ private theorem handled_ordinary {s u : Hardware.System p d} {k : CpuId}
 private theorem frame {s u : Hardware.System p d} {l : Label}
     (step : (Hardware.machine p d b).step s l u) :
     (u.cpus c).control = (s.cpus c).control ∨
-    (∀ fn facts reads results, check fn facts reads results = true →
-      inv fn facts reads results (s.cpus c).control →
+    (∀ fn facts reads results joins, check fn facts reads results joins = true →
+      inv fn facts reads results joins (s.cpus c).control →
       loadStep reads (s.cpus c).control (u.cpus c).control →
-      inv fn facts reads results (u.cpus c).control) := by
+      inv fn facts reads results joins (u.cpus c).control) := by
   cases step with
   | hardware h =>
     exact .inl (DMA.control_frame (base := platform p) (d := d) h c (.halted .poison)).1
@@ -546,7 +660,7 @@ private theorem frame {s u : Hardware.System p d} {l : Label}
     by_cases eq : k = c
     · subst k
       right
-      intro fn facts reads results checked start
+      intro fn facts reads results joins checked start
       cases run with
       | ret => simp [setControl, inv]
       | tau f y pc move =>
@@ -604,7 +718,8 @@ def Verified (fn : Fn) (reads : Bool) : Prop :=
     AllAssumptionsHold (residual p d b c init reads) →
     ContractSatisfied (Hardware.machine p d b) init (contract p d fn c)
 
-theorem verified (checked : check fn facts reads = true) : Verified fn reads := by
+theorem verifiedJoins (checked : check fn facts reads false joins = true) :
+    Verified fn reads := by
   intro p d b c init start ledger
   refine ⟨start, fun _ _ _ _ _ => trivial, ?_, fun _ _ _ => trivial⟩
   let M := Hardware.machine p d b
@@ -617,19 +732,23 @@ theorem verified (checked : check fn facts reads = true) : Verified fn reads := 
     ⟨.refl _, .refl _⟩ (fun _ _ _ h step => ⟨h.1.step step, h.2.step ⟨h.1, step⟩⟩)
   intro s reached
   apply dispatch (fn := fn) (facts := facts) (reads := reads) (results := false)
-  refine View.frameLift_sound (M := R) (Inv := inv fn facts reads false) proj
-    (fun x _ y => inv fn facts reads false x → inv fn facts reads false y) ?_
+    (joins := joins)
+  refine View.frameLift_sound (M := R) (Inv := inv fn facts reads false joins) proj
+    (fun x _ y => inv fn facts reads false joins x → inv fn facts reads false joins y) ?_
     (initial start checked) (fun _ _ _ h step => step h) s (run s reached).2
   intro a l u edge
   rcases frame (c := c) (p := p) (d := d) (b := b) edge.2 with eq | move
   · exact .inl eq
   right
   intro h
-  apply move fn facts reads false checked h
+  apply move fn facts reads false joins checked h
   intro enabled
   subst reads
   have impl : ContractSatisfied M init (loads p d c) := ledger.1
   exact impl.stepGuar a l u edge.1 edge.2 rfl
+
+theorem verified (checked : check fn facts reads = true) : Verified fn reads :=
+  verifiedJoins (joins := []) checked
 
 theorem Verified.discharge {name : String} {rest : List Assumption} {goal : Prop}
     {init : Hardware.System p d} (proof : Verified fn reads)
@@ -682,7 +801,7 @@ def answers (p : Platform) (d : DeviceSpec) (c : CpuId) : Contract (Target p d) 
 
 /-- Selector safety on any machine whose steps refine `returning` and which
 meets the contracts that the certificate relies on. -/
-private theorem refined (checked : check fn facts reads results = true)
+private theorem refined (checked : check fn facts reads results joins = true)
     (M : MachineSemantics (Target p d)) (init : Hardware.System p d)
     (sub : ∀ s l u, M.step s l u → (returning p d b c).step s l u)
     (start : entry fn (init.cpus c).control)
@@ -698,8 +817,10 @@ private theorem refined (checked : check fn facts reads results = true)
     ⟨.refl _, .refl _⟩ (fun _ _ _ h step => ⟨h.1.step step, h.2.step ⟨h.1, step⟩⟩)
   intro s reached
   apply dispatch (fn := fn) (facts := facts) (reads := reads) (results := results)
-  refine View.frameLift_sound (M := R) (Inv := inv fn facts reads results) proj
-    (fun x _ y => inv fn facts reads results x → inv fn facts reads results y) ?_
+    (joins := joins)
+  refine View.frameLift_sound (M := R) (Inv := inv fn facts reads results joins) proj
+    (fun x _ y =>
+      inv fn facts reads results joins x → inv fn facts reads results joins y) ?_
     (initial start checked) (fun _ _ _ h step => step h) s (run s reached).2
   intro a l u edge
   rcases sub a l u edge.2 with hw | ret
@@ -707,7 +828,7 @@ private theorem refined (checked : check fn facts reads results = true)
     · exact .inl eq
     right
     intro h
-    apply move fn facts reads results checked h
+    apply move fn facts reads results joins checked h
     intro enabled
     exact (loaded enabled).stepGuar a l u edge.1 edge.2 rfl
   · right
@@ -715,9 +836,9 @@ private theorem refined (checked : check fn facts reads results = true)
     have guar := fun on => (called on).stepGuar a l u edge.1 edge.2
     cases ret with
     | resume w f name a' rest t pc body external keeps =>
-      change inv fn facts reads results (proj _) at h
+      change inv fn facts reads results joins (proj _) at h
       simp only [proj, pc] at h
-      obtain ⟨same, xs, regs, ok⟩ := h
+      obtain ⟨same, xs, regs, ok, wait⟩ := h
       have answer : results = true → answered a' = true → ∀ n, name = some n →
           ∃ v, t.get n = some (.word v) := by
         intro on ans n eq
@@ -727,15 +848,19 @@ private theorem refined (checked : check fn facts reads results = true)
         simp only [setControl, ↓reduceIte, Effect.resume, pc, Control.running.injEq] at stuck
         have len := congrArg (fun g : Frame => g.block.body.length) stuck
         simp [body] at len
-      simpa [proj, setControl] using returned same regs ok body external keeps answer
+      simpa [proj, setControl] using returned same regs ok wait body external keeps answer
 
-theorem verifiedReturning (checked : check fn facts reads = true) :
+theorem verifiedReturningJoins (checked : check fn facts reads false joins = true) :
     VerifiedReturning fn reads := by
   intro p d b c init start ledger
   refine refined checked _ init (fun _ _ _ step => step) start (fun enabled => ?_)
     (fun h => nomatch h)
   subst reads
   exact ledger.1
+
+theorem verifiedReturning (checked : check fn facts reads = true) :
+    VerifiedReturning fn reads :=
+  verifiedReturningJoins (joins := []) checked
 
 theorem VerifiedReturning.discharge {name : String} {rest : List Assumption} {goal : Prop}
     {init : Hardware.System p d} (proof : VerifiedReturning fn reads)
@@ -764,12 +889,16 @@ def VerifiedDefinedCalls (fn : Fn) (reads : Bool) : Prop :=
     AllAssumptionsHold (callResidual M init c reads) →
     ContractSatisfied M init (contract p d fn c)
 
-theorem verifiedDefinedCalls (checked : check fn facts reads true = true) :
+theorem verifiedDefinedCallsJoins (checked : check fn facts reads true joins = true) :
     VerifiedDefinedCalls fn reads := by
   intro p d b c M init sub start ledger
   refine refined checked M init sub start (fun enabled => ?_) (fun _ => ledger.1)
   subst reads
   exact ledger.2.1
+
+theorem verifiedDefinedCalls (checked : check fn facts reads true = true) :
+    VerifiedDefinedCalls fn reads :=
+  verifiedDefinedCallsJoins (joins := []) checked
 
 theorem VerifiedDefinedCalls.discharge {name : String} {rest : List Assumption} {goal : Prop}
     {M : MachineSemantics (Target p d)} {init : Hardware.System p d}

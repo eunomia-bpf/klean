@@ -32,14 +32,16 @@ def baseline(files):
                 continue
             code = rp.declaration(fn)
             result = search(fn)
-            closed = result is not None and not any(result[1:])
+            closed = result is not None and not any(result[1:3])
             if closed:
                 i = len(pending)
                 name = f"Before{i}.fn_{rp.extract.lean_symbol(fn['name'])}"
                 facts = ", ".join(f"({json.dumps(p)}, {json.dumps(xs)})" for p, xs in result[0])
+                joins = ", ".join(f"({json.dumps(p)}, {json.dumps(xs)})" for p, xs in result[3])
                 pending.append(f"namespace Before{i}\n{code}end Before{i}\n"
                                f"theorem cert_{i} : Dispatch.Verified {name} false :=\n"
-                               f"  Dispatch.verified (facts := [{facts}]) (by decide +kernel)\n")
+                               f"  Dispatch.verifiedJoins (facts := [{facts}]) (joins := [{joins}]) "
+                               "(by decide +kernel)\n")
                 if len(pending) == 16:
                     flush()
             yield key, sha256(code.encode()).hexdigest(), closed

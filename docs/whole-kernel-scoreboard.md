@@ -427,8 +427,7 @@ each instruction and every outgoing edge, including back edges, against
 the emitted function. An overwrite drops the old fact unless the new
 value is proved concrete. The sweep skips bodies with inline assembly,
 unsupported transfers or unresolved aggregate offsets. It gives no credit for
-branches whose selectors depend on a loop-carried phi or an intrinsic without
-a scalar evaluator. Selectors that depend on a callee's result are conditional
+branches whose selectors depend on an intrinsic without a scalar evaluator. Selectors that depend on a callee's result are conditional
 on [the call-result contract](#selectors-over-callee-results).
 
 `View.frameLift_sound` lifts the register invariant to the selected CPU.
@@ -510,6 +509,21 @@ proposed. Checked arithmetic is an instruction rather than a call here.
 
 To check the proposals from the emitted function to the kernel, run
 `python3 tests/extractor/test_dispatch_sweep.py` after `lake build`.
+
+#### Selectors through phis
+
+A certificate lists, per block, the phi results it relies on. Every edge into
+the block, back edges included, must give each of them a definite input, and
+the entry block may list none.
+[Dispatch.verifiedJoins](../solver/Solver/EndToEnd/Dispatch.lean) and its
+returning and call-result forms carry this through execution. An `unreachable`
+terminator has no selector, so its block is admitted. Reaching it is outside
+this property.
+
+A replay over the emitted functions of the minimal build had the kernel accept
+4,159 selector proposals with no failed batch, up from 3,569. The closed count
+rose from 298 to 332. As below, this replay skipped the inventory identity
+check, so the tables here keep their earlier counts.
 
 #### Selectors over callee results
 

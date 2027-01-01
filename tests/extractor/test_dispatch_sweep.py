@@ -1,4 +1,5 @@
 """Selector proposals of the whole-build sweep, checked by the Lean kernel."""
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -142,6 +143,75 @@ out:
 """
 
 
+PHIS = """
+declare i1 @flag()
+
+define void @join(i1 %c, i1 %d) {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  br label %m
+b:
+  br label %m
+m:
+  %p = phi i1 [ true, %a ], [ %d, %b ]
+  br i1 %p, label %out, label %trap
+out:
+  ret void
+trap:
+  unreachable
+}
+
+define void @swap(i1 %c) {
+entry:
+  br label %loop
+loop:
+  %x = phi i1 [ %c, %entry ], [ %y, %loop ]
+  %y = phi i1 [ false, %entry ], [ %x, %loop ]
+  br i1 %x, label %loop, label %out
+out:
+  ret void
+}
+
+define void @count(i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %0 ], [ %next, %loop ]
+  %next = add i64 %i, 1
+  %c = icmp ult i64 %next, %n
+  br i1 %c, label %loop, label %out
+out:
+  ret void
+}
+
+define void @partial(i1 %c) {
+entry:
+  br i1 %c, label %a, label %m
+a:
+  %r = call i1 @flag()
+  br label %m
+m:
+  %p = phi i1 [ false, %entry ], [ %r, %a ]
+  br i1 %p, label %out, label %out
+out:
+  ret void
+}
+
+define void @undefined(i1 %c) {
+entry:
+  br i1 %c, label %a, label %m
+a:
+  br label %m
+m:
+  %p = phi i1 [ false, %entry ], [ undef, %a ]
+  br i1 %p, label %out, label %out
+out:
+  ret void
+}
+"""
+
+
 class SweepProposals(unittest.TestCase):
     def setUp(self):
         self.functions = {fn["name"]: fn for fn in llvm.iter_functions(IR, asm_rules={})}
@@ -279,6 +349,38 @@ attributes #0 = {{ nounwind }}
     def test_rejects_shifts_that_can_produce_poison(self):
         self.assertIsNone(self.proposal("overshift"))
         self.assertIsNone(self.proposal("exact"))
+
+    def test_phis_need_a_definite_input_on_every_edge(self):
+        join, swap, count, partial, undefined = llvm.parse_ll(
+            PHIS.replace("[ 0, %0 ]", "[ 0, %entry ]"))
+        batch = [dispatch.candidate("unit.c", fn, False) for fn in (join, swap, count, partial)]
+        self.assertEqual([row["residual"] for _, row in batch],
+                         [[], [], [], ["softwareContract"]])
+        self.assertEqual(batch[0][1]["joins"], [("m", ["p"])])
+        self.assertEqual(batch[1][1]["joins"], [("loop", ["x", "y"])])
+        self.assertIsNone(dispatch.candidate("unit.c", undefined, False))
+        code = dispatch.certificates(batch)
+        self.assertEqual(code.count("Joins (facts := "), len(batch))
+
+        def table(rows):
+            return ", ".join(f"({json.dumps(label)}, {json.dumps(xs)})" for label, xs in rows)
+
+        # Without the promised phis the same facts fail. One edge into the
+        # partial join carries a callee result, so it fails without that premise.
+        rejected = [(i, "false", []) for i in range(3)]
+        rejected.append((3, "false", batch[3][1]["joins"]))
+        for i, (n, results, joins) in enumerate(rejected):
+            row = batch[n][1]
+            name = f"Dispatch{n}.fn_{llvm.lean_symbol(row['name'])}"
+            code += (f"theorem cert_{len(batch) + i} : check {name} "
+                     f"[{table(row['incoming'])}] false {results} [{table(joins)}] = false := "
+                     "by decide +kernel\n")
+        # An undefined input cannot be promised.
+        code += (f"namespace Undefined\n{declaration(undefined)}end Undefined\n"
+                 f'theorem cert_{len(batch) + len(rejected)} : check Undefined.fn_undefined '
+                 '[("entry", ["c"])] false false [("m", ["p"])] = false := by decide +kernel\n')
+        dispatch.flow_cache.run_lean(code, len(batch) + len(rejected) + 1,
+                                     dispatch.flow_cache.MEMORY_MIB)
 
     def test_rejects_calls_beside_returns_twice(self):
         self.assertIsNone(self.proposal("guarded", returns_twice=True))

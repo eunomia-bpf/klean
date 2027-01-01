@@ -20,11 +20,14 @@ import summary as flow_summary
 # Lean rechecks each edge and each instruction on the emitted function.
 # A selector that needs the result of a non-intrinsic call sets `answered`,
 # which makes the certificate rest on a contract for call results.
+# A needed phi asks each predecessor for its incoming value and is listed in
+# `joins`, which Lean checks on every edge into the block.
 def entry_facts(fn):
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
         return None
-    terms = {"br", "cbr", "switch", "ret"}
+    terms = {"br", "cbr", "switch", "ret", "unreachable"}
+    entry = fn.get("entry_slot")
     scalar = {"add", "sub", "mul", "and", "or", "xor", "icmp"}
     shifts = {"shl", "lshr", "ashr"}
     casts = {"ptrtoint", "inttoptr"}
@@ -56,6 +59,7 @@ def entry_facts(fn):
                 or re.fullmatch(r"-?\d+", val) is not None)
 
     blocks_in = {}
+    joins = {label: set() for label in blocks}
     pending = set(blocks)
     reads = answered = False
     while pending:
@@ -72,6 +76,21 @@ def entry_facts(fn):
                 continue
             regs.remove(name)
             op = ins["op"]
+            if op == "phi":
+                # The entry block has no incoming edge to establish a value.
+                if label == "entry":
+                    return None
+                joins[label].add(name)
+                for value, source in ins["incoming"]:
+                    # Name the predecessor as the emitter does.
+                    source = "entry" if source == entry else source.removeprefix("%")
+                    wanted = set()
+                    if source not in blocks or not require(wanted, value):
+                        return None
+                    if not wanted.issubset(needed[source]):
+                        needed[source].update(wanted)
+                        pending.add(source)
+                continue
             if op == "load":
                 reads = True
                 continue
@@ -135,7 +154,8 @@ def entry_facts(fn):
                 pending.add(pred)
         blocks_in[label] = regs
     return [(label, sorted(n[1:] for n in blocks_in[label]))
-            for label in blocks if blocks_in[label]], reads, answered
+            for label in blocks if blocks_in[label]], reads, answered, [
+                (label, sorted(n[1:] for n in joins[label])) for label in blocks if joins[label]]
 
 
 # Return the emitted definition and its receipt for one proposed function.
@@ -149,7 +169,7 @@ def candidate(unit, fn, returns_twice):
     proof = entry_facts(fn)
     if proof is None:
         return None
-    facts, reads, answered = proof
+    facts, reads, answered, joins = proof
     out = StringIO()
     llvm.emit_lean_fn(out, fn)
     # The supported syntax has no assembly. Keep the function
@@ -166,16 +186,20 @@ def candidate(unit, fn, returns_twice):
                       ssa_sha256=sha256(code.encode()).hexdigest(),
                       blocks=len(fn["blocks"]), branches=counts["cbr"],
                       switches=counts["switch"], incoming=facts, returning=returning,
-                      loads=reads, call_results=answered, residual=residual)
+                      loads=reads, call_results=answered, joins=joins, residual=residual)
 
 
 def certificates(batch):
     llvm = flow_summary.extract
     chunks = ["import Solver.EndToEnd.Dispatch\n"
               "open Klean.Llvm Solver.EndToEnd.Dispatch\nset_option maxRecDepth 100000\n"]
+    def table(rows):
+        return ", ".join(f"({json.dumps(label)}, {json.dumps(xs)})" for label, xs in rows)
+
     for i, (code, row) in enumerate(batch):
-        facts = ", ".join(f"({json.dumps(label)}, {json.dumps(xs)})"
-                          for label, xs in row["incoming"])
+        facts = table(row["incoming"])
+        suffix, joins = (("Joins", f" (joins := [{table(row['joins'])}])") if row["joins"]
+                         else ("", ""))
         reads = "true" if row["loads"] else "false"
         name = f"Dispatch{i}.fn_{llvm.lean_symbol(row['name'])}"
         goal, rule = (("VerifiedDefinedCalls", "verifiedDefinedCalls") if row["call_results"]
@@ -183,7 +207,7 @@ def certificates(batch):
                       else ("Verified", "verified"))
         chunks.append(f"namespace Dispatch{i}\n{code}end Dispatch{i}\n"
                       f"theorem cert_{i} : {goal} {name} {reads} :=\n"
-                      f"  {rule} (facts := [{facts}]) (by decide +kernel)\n")
+                      f"  {rule}{suffix} (facts := [{facts}]){joins} (by decide +kernel)\n")
     return "".join(chunks)
 
 

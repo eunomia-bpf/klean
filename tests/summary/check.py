@@ -274,7 +274,13 @@ def calls():
 
     replay("use_count", ("and i32 %x, 15", "and i32 %x, 31"),
            ("i32 1, %k", "i32 65536, %k"),
-           ("sdiv i32 %shift, -3", "sdiv i32 %shift, -1"))
+           ("sdiv i32 %shift, -3", "sdiv i32 -2147483648, -1"))
+    # The checked callee bounds k by 15, so 1 << k cannot be signed minimum.
+    negated = list(rp.extract.iter_functions(source.replace("sdiv i32 %shift, -3",
+                                                            "sdiv i32 %shift, -1")))
+    selected = rp.dispatch(names["use_count"], negated, bindings, posts, plans)
+    assert selected
+    chunks.append(rp.theorem(len(chunks) - 1, negated, selected, ranks))
     replay("recursive_client", ("ret i32 0", "ret i32 poison"))
     replay("use_divisor", ("ret i32 9", "ret i32 0"),
            ("udiv i32", "udiv exact i32"))
@@ -291,7 +297,7 @@ def calls():
            ("or disjoint i32 %field, 32", "or disjoint i32 %field, 64"),
            ("and i32 %x, 15", "and i32 %x, 31"))
     rp.cache.run_lean("".join(chunks), len(chunks)-1, rp.cache.MEMORY_MIB)
-    print(f"Checked six call certificates and rejected {rejected} mutations")
+    print(f"Checked seven call certificates and rejected {rejected} mutations")
 
 
 if __name__ == "__main__":

@@ -426,16 +426,19 @@ def asm_kind(site):
     return "unknown"
 
 
+PARENS = re.compile(rf'{QUOTED}|[()]')
+
+
 def closing_paren(body, start):
     """Index of the matching ')' given the position just after '('."""
     depth = 1
-    for token in re.finditer(rf'{QUOTED}|[()]', body[start:]):
+    for token in PARENS.finditer(body, start):
         if token[0] == "(":
             depth += 1
         elif token[0] == ")":
             depth -= 1
             if not depth:
-                return start + token.start()
+                return token.start()
     return None
 
 
@@ -474,6 +477,39 @@ CALL_TARGET = re.compile(
 # the original direct call for call graph and contract consumers.
 OVERFLOW = re.compile(r"@llvm\.([su])(add|sub|mul)\.with\.overflow\.i([1-9]\d*)")
 PAIR = re.compile(r"\{\s*i([1-9]\d*)\s*,\s*i1\s*\}")
+
+
+def decode_hex_escapes(text):
+    return re.sub(r"\\([0-9A-Fa-f]{2})", lambda m: chr(int(m[1], 16)), text)
+
+
+def call_ranges(text):
+    """Keep literal return intervals. An unknown entry marks a parameter
+    constraint, !range metadata or an unparsed interval."""
+    if "range" not in text and "\\" not in text:
+        return []
+    # Metadata names can contain escaped bytes.
+    plain = decode_hex_escapes(re.sub(QUOTED, '""', text))
+    ranges = re.findall(r"\brange\s*\(|!range\b", plain)
+    if not ranges:
+        return []
+    ret = re.search(r"\brange\s*\(\s*i(\d+)\s+(-?\d+)\s*,\s*(-?\d+)\s*\)",
+                    plain.partition("@")[0])
+    return [list(ret.groups()) if ret and len(ranges) == 1 else None]
+
+
+def intrinsic_ranges(text):
+    """An intrinsic declaration can follow the caller."""
+    ranges = {}
+    if "range" in text:
+        for m in re.finditer(rf'^[ \t]*declare\b[^@]*@({SYMBOL})\s*\(', text, re.M):
+            name = decode_hex_escapes(m[1].strip('"'))
+            if not name.startswith("llvm."):
+                continue
+            end = closing_paren(text, m.end())
+            if end is not None and (attrs := call_ranges(text[m.start():end + 1])):
+                ranges[name] = attrs
+    return ranges
 
 
 def parse_call(body, result, op):
@@ -658,7 +694,12 @@ def parse_one_insn(text, triple="", *, abi=None):
         return {**parse_call(s[len(kw):].strip(), result, kw), "raw": s}
     if kw == "call":
         body = s[len(kw):].strip()
-        return parse_inline_asm(body, result, triple) or parse_call(body, result, kw)
+        ins = parse_inline_asm(body, result, triple) or parse_call(body, result, kw)
+        # Inspect the original instruction before metadata and argument
+        # attributes disappear from the compact operand representation.
+        if (ins.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(text)):
+            ins["call_ranges"] = attrs
+        return ins
     if kw in ("load", "store"):
         return {"result": result, "op": kw, "raw": s}
     if kw == "alloca":
@@ -846,6 +887,11 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None):
 
     for raw in lines:
         st = raw.strip()
+        # A call's trailing group or metadata may start on the next line.
+        if buf is None and st.startswith((",", "#")) and blocks and blocks[-1][1]:
+            prev = blocks[-1][1][-1]
+            if (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
+                prev.setdefault("call_ranges", []).extend(attrs)
         if not st or st.startswith(";") or st.startswith("#"):
             continue
         if buf is None:
@@ -1490,6 +1536,7 @@ def iter_functions(text, *, asm_rules=None):
     n = len(lines)
     debug = DebugFields(lines) if "!DICompositeType(" in text else None
     callees = callee_sets(text)
+    ranges = intrinsic_ranges(text)
     tags = declaration_tags(text)
     abi = DataLayout(text, {"%" + name: body for name, body in parse_types(text)})
     widths = {space: size for space, (size, _) in abi.pointers.items()} if abi.available else {}
@@ -1516,6 +1563,8 @@ def iter_functions(text, *, asm_rules=None):
             blocks = parse_fn_body(body, triple, callees, abi=abi)
             for _, block in blocks:
                 for ins in block:
+                    if ranges and ins.get("callee") in ranges:
+                        ins.setdefault("call_ranges", []).extend(ranges[ins["callee"]])
                     if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
                         if ins.get("addrspace"):
                             ins["byte_offset"] = None
@@ -1613,7 +1662,7 @@ def canon_fn(fn):
 def canon_insn(ins, norm):
     op = ins.get("op")
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
-            or (op == "extractvalue" and "idx" in ins)):
+            or "call_ranges" in ins or (op == "extractvalue" and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)
@@ -1782,6 +1831,14 @@ def lean_call(ins):
     return f"{{ callee := {callee}, args := {args}, ret := {ret} }}"
 
 
+# `lean_ty` sizes only these. Every other type would become an 8-byte pointer.
+SIZED = r"(?:i[1-9]\d*|ptr)"
+SIZED_ACCESS = re.compile(
+    rf"(?:load|store)(?:\s+(?:atomic|volatile))*\s+{SIZED}(?![\w(]|\s+addrspace\b)")
+# No emitted instruction defines this register, so reading it has no result.
+UNSIZED = '(Val.reg "<unsized>")'
+
+
 def emit_insn(ins, entry_slot=None):
     r = ins.get("result")
     res = "some " + json.dumps(r[1:]) if r and r.startswith("%") else "none"
@@ -1814,6 +1871,12 @@ def emit_insn(ins, entry_slot=None):
         if op == "trunc" and ins.get("flags"):
             flags = ", ".join(f"{k} := true" for k in ("nsw", "nuw") if ins["flags"].get(k))
             body += f" {{ {flags} }}"
+    elif op in ("load", "store") and not SIZED_ACCESS.match(ins.get("raw", "")):
+        body = (f"Instr.load (Ty.i 8) {UNSIZED} 0" if op == "load"
+                else f"Instr.store (Ty.i 8) {UNSIZED} {UNSIZED} 0")
+    elif (op == "gep" and not {"byte_offset", "stride_bytes"} & ins.keys()
+          and not re.fullmatch(SIZED, ins.get("elem", ""))):
+        body = f"Instr.gep (Ty.i 8) {UNSIZED} []"
     elif "pointer_bits" in ins:
         # The scalar evaluator represents integral pointers as packed words.
         src, dst = (int(iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))

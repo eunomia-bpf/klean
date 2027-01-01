@@ -14,6 +14,7 @@ import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
 import Solver.Machine.Memory.Progress
 import Solver.Machine.Memory.Lock
+import Solver.Machine.Memory.LockedTrace
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
@@ -789,6 +790,16 @@ open Lean
     ``Solver.Machine.Memory.step_simulation,
     ``Solver.Machine.Memory.tso_simulation,
     ``Solver.Machine.Memory.tso_sequential,
+    ``Solver.Machine.Memory.Locked.fault,
+    ``Solver.Machine.Memory.Locked.effect,
+    ``Solver.Machine.Memory.Locked.patch,
+    ``Solver.Machine.Memory.Locked.atomic,
+    ``Solver.Machine.Memory.Locked.lift_step,
+    ``Solver.Machine.Memory.Locked.simulation,
+    ``Solver.Machine.Memory.Locked.satisfied,
+    ``Solver.Machine.Memory.Locked.enabled,
+    ``Solver.Machine.Memory.Locked.local_effect,
+    ``Solver.Machine.Memory.Locked.verified,
     ``Solver.Machine.Memory.tso_forward,
     ``Solver.Machine.Memory.sc_visible,
     ``Solver.Machine.Memory.controller_frame,

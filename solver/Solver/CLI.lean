@@ -12,6 +12,7 @@ def usage : String :=
     "  cache [args...]        Run incremental cached Flow replay (solver/flow/cache.py)",
     "  protocol PACK --ir FILE   Check callback bounds, Flow and reader drain",
     "  asm [args...]          Replay inline assembly and report remaining obligations (solver/isa/discharge.py)",
+    "  asm --linked-lock ELF [--json FILE]   Replay locked updates at linked addresses",
     "  asm --linked ELF --json FILE [--load-bias N] [--ssa-dir IR]   Check and pair x86-64 leaves",
     "  linked ELF --work-dir DIR   Replay sequential write exclusion on linked x86-64 ranges",
     "  equiv [args...]        Replay structural relational and Flow certificates (solver/llvm/equiv.py)",
@@ -47,6 +48,8 @@ def run (cwd : System.FilePath) (args : List String) : IO UInt32 := do
       runPython root ("solver" / "flow" / "solve.py") rest
   | "cache" :: rest =>
       runPython root ("solver" / "flow" / "cache.py") rest
+  | "asm" :: "--linked-lock" :: rest =>
+      runPython root ("solver" / "isa" / "linked_lock.py") rest
   | "protocol" :: rest =>
       runPython root ("solver" / "flow" / "protocol.py") rest
   | "asm" :: rest =>

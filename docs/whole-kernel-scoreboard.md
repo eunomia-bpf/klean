@@ -7,9 +7,9 @@ the minimal bootable build below. The function checks use `1327b9f`.
 The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`. The linked row counts distinct
-address ranges in the final executable. Its denominator differs from the
-SSA and inline assembly inventories.
+function on `Klean.Llvm.Effect.Hardware.machine`. The linked rows count function
+ranges and individual instruction addresses in the final executable.
+Each has its own denominator independent of the SSA and inline inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
@@ -20,6 +20,7 @@ SSA and inline assembly inventories.
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
+| [Interrupts and TSO paths for locked updates](../solver/Solver/Machine/Memory/LockedTrace.lean), linked instruction addresses | 3,464 | 3,239 | 3,239 | 3,239 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -35,6 +36,50 @@ SSA and inline assembly inventories.
   of one machine, with residual assumptions in its premises.
 - **ClosedForProperty** requires transitive implementation, hardware and
   artifact obligations to be settled for the named property.
+
+### Linked LOCK traces with interrupts
+
+The [sweep](../solver/isa/linked_lock.py) found 3,464 distinct addresses
+reported as LOCK by GNU objdump on the minimal executable below. Of these,
+223 fall outside executable file-backed load windows. This includes code
+in sections whose containing segment lacks execute permission. Two more
+use a 16-byte compare-exchange outside the supported widths. The other
+**3,239** have a kernel-checked contract. LLVM disassembly independently
+matched all accepted addresses and bytes. These addresses can also
+appear in sequential instruction counts. Do not add the totals.
+
+Lean packs the entire input file into numeric literals. The kernel checks
+the fixed ELF64 layout, fetches the bytes at each proposed link address
+and [decodes](../solver/Solver/Machine/Memory/Locked.lean) each full slice.
+The decoded families cover arithmetic, logic, bit updates, exchange-add
+and compare-exchange. Register bit offsets select a byte using signed
+address arithmetic. The ISA stops on a noncanonical bit-string address.
+An exchange-add whose source participates in addressing is excluded.
+
+`Locked.verified` proves a contract for traces of these instructions
+interleaved with controller raises, deliveries and returns on any CPU.
+A live CPU at a checked PC with an empty store buffer and a valid bit
+address can retire. The forward simulation establishes the next PC, the
+shared byte update, preservation outside its footprint, unchanged IF
+and cleared interrupt shadow. Each update has a single-location
+`TSOWord.lockedWrite_path` with the observed values and unchanged peer
+buffers. A failed comparison preserves memory and still orders the access.
+
+The instruction inventory and file identity are external inputs. This
+property uses immutable link-time text, separate shared ISA data and
+indivisible retirement. It does not cover ordinary buffered instructions,
+buffer drain progress, page faults, DMA, patching, boot reachability or
+a global mixed-width TSO history. The 3,455 source templates have no
+proven mapping to these addresses and receive no additional credit.
+
+The whole-build report records `linked_lock` and the SHA-256 of
+`linked-lock.json`. Two replays produced
+`697177d5f18e393e0f286475e5042c41bdd43e18d0f34b98f45ae31fc7eec75b`.
+
+```sh
+flock "$LOCK" .lake/build/bin/klean-solve asm --linked-lock "$BUILD/vmlinux" \
+  --json "$WORK/linked-lock.json"
+```
 
 ### Linked executable memory preservation
 

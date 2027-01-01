@@ -404,13 +404,19 @@ def main():
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
     dispatch_report = dispatch.replay(work, build, pack, args.lock, extract, units)
     properties = ssa.replay(work, build, pack, args.lock, extract, units)
-    linked = None
+    linked = linked_lock = None
     if binary in inputs:
         output = subprocess.check_output([*solve, "linked", binary,
                                           "--work-dir", work / "linked"], cwd=ROOT, text=True)
         linked = json.loads(output)
         if linked["elf_sha256"] != before[str(binary)]:
             raise ValueError("linked image differs from the input inventory")
+        output = subprocess.check_output([*solve, "asm", "--linked-lock", binary,
+                                          "--json", work / "linked-lock.json"], cwd=ROOT, text=True)
+        linked_lock = json.loads(output)
+        linked_lock["receipt_sha256"] = digest(work / "linked-lock.json")
+        if linked_lock["elf_sha256"] != before[str(binary)]:
+            raise ValueError("locked updates use a different executable")
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")
     asm = json.loads((work / "asm.json").read_text())
@@ -420,6 +426,7 @@ def main():
         raise ValueError("build or rules changed during replay")
     report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
                   graph_sha256=graph_digest, dispatch=dispatch_report, linked=linked,
+                  linked_lock=linked_lock,
                   tiers=coverage(work, extract, *runs, units, verified, framed),
                   call_frames=frame_report,
                   flow_machine=dict(functions=len(verified), theorem="Solver.EndToEnd.Flow.verified",

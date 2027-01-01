@@ -4,6 +4,7 @@ import argparse
 from hashlib import sha1
 import itertools
 import json
+import platform
 import re
 import shlex
 from pathlib import Path
@@ -500,6 +501,37 @@ other:
         "quot": [], "rem": [], "bit": [], "loaded": ["softwareContract"]}
 
 
+def check_linked_lock(root):
+    image = root / "locked"
+    receipt = root / "locked.json"
+    source = """
+    .text
+    .globl _start
+    _start:
+        lock incl -4(%rdi)
+        lock addq $-3, 8(%rbx,%rcx,4)
+        lock orb $128, cell(%rip)
+        lock cmpxchg %r9d, (%r10)
+        lock xadd %eax, (%rbx)
+        lock btsq %r11, (%r12)
+        lock btrl $5, (%rsi)
+        lock xadd %eax, (%rax)
+        lock cmpxchg16b (%rdi)
+        addq $1, (%rdi)
+    .data
+    cell: .byte 0
+    """
+    subprocess.run(["clang", "--target=x86_64-linux-gnu", "-nostdlib", "-no-pie",
+                    "-x", "assembler", "-o", image, "-"], input=source, text=True, check=True)
+    cmd = [ROOT / ".lake/build/bin/klean-solve", "asm", "--linked-lock", image, "--json", receipt]
+    subprocess.run(cmd, cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    result = json.loads(receipt.read_text())
+    assert result["tiers"] == dict(Extracted=9, LocallyCertified=7,
+                                    ConditionallyMachineVerified=7, ClosedForProperty=7)
+    assert result["open_reasons"] == {"encoding": 2}
+    assert len({row["pc"] for row in result["entries"]}) == 7
+
+
 def check_flow_matrix(directory):
     spec = tomllib.loads((HERE / "pillars.toml").read_text())["cross_config"]
     rules = flow_summary.load_pack(HERE / spec["flow_pack"])
@@ -531,6 +563,8 @@ def main(argv=None):
         root = Path(tmp)
         check_sequence(root / "seq")
         check_profiles(root / "prof")
+        if args.lean and platform.machine() == "x86_64":
+            check_linked_lock(root)
         check_pillars(root / "pillars")
         check_safety(root / "safety", args.lean)
         check_dispatch(root / "dispatch")

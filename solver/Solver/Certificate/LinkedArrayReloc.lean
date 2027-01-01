@@ -25,33 +25,42 @@ inductive Imports (client provider : File) : List Row → Prop where
 def relocate (m : Mem) (writes : List (Nat × Val)) : Mem :=
   writes.foldl (fun acc w => acc.writeSize .q (BitVec.ofNat 64 w.1) w.2) m
 
+/-- A qword relocation preserves every byte outside its nonwrapping span. -/
+theorem relocate_byte (m : Mem) (writes : List (Nat × Val)) (a : UInt64)
+    (apart : ∀ w ∈ writes, w.1 + 8 ≤ 2^64 ∧ (a.toNat < w.1 ∨ w.1 + 8 ≤ a.toNat)) :
+    mirror (relocate m writes) a = mirror m a := by
+  induction writes generalizing m with
+  | nil => rfl
+  | cons w ws ih =>
+    rw [relocate, List.foldl_cons, ← relocate, ih _ (fun v hv => apart v (List.mem_cons_of_mem _ hv))]
+    have sep := apart w (by simp)
+    let plan : Transfer.Plan := ⟨.fill, .q, false, BitVec.ofNat 64 w.1, 0, w.2⟩
+    apply congrArg UInt8.ofBitVec
+    apply Transfer.frame 1 plan m a.toBitVec
+    simp only [Transfer.writes, List.append_nil, Mem.span, plan]
+    intro hit
+    obtain ⟨j, hj, eq⟩ := List.mem_map.mp hit
+    have lt : j < 8 := List.mem_range.mp hj
+    rw [← BitVec.ofNat_add] at eq
+    have h := congrArg BitVec.toNat eq
+    change (w.1 + j) % 2^64 = a.toNat at h
+    rw [Nat.mod_eq_of_lt (by omega)] at h
+    omega
+
 private theorem fetch_relocate {array : Symbol} {writes : List (Nat × Val)}
     (apart : ∀ w ∈ writes, separate array w.1 = true)
     (m : Mem) (a n : Nat) (lo : array.addr ≤ a) (hi : a + n ≤ array.addr + array.size) :
     fetch (mirror (relocate m writes)) a n = fetch (mirror m) a n := by
-  induction writes generalizing m with
-  | nil => rfl
-  | cons w ws ih =>
-    rw [relocate, List.foldl_cons, ← relocate, ih (fun v hv => apart v (List.mem_cons_of_mem _ hv))]
-    have sep := of_decide_eq_true (apart w (by simp))
-    let plan : Transfer.Plan := ⟨.fill, .q, false, BitVec.ofNat 64 w.1, 0, w.2⟩
-    clear ih
-    induction n generalizing a with
-    | zero => rfl
-    | succ n step =>
-      rw [fetch, fetch, step (a + 1) (by omega) (by omega)]
-      congr 1
-      apply congrArg UInt8.ofBitVec
-      apply Transfer.frame 1 plan m (BitVec.ofNat 64 a)
-      simp only [Transfer.writes, List.append_nil, Mem.span, plan]
-      intro hit
-      obtain ⟨j, hj, eq⟩ := List.mem_map.mp hit
-      have lt : j < 8 := List.mem_range.mp hj
-      rw [← BitVec.ofNat_add] at eq
-      have h := congrArg BitVec.toNat eq
-      simp only [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show w.1 + j < 2^64 by omega),
-        Nat.mod_eq_of_lt (show a < 2^64 by omega)] at h
-      omega
+  induction n generalizing a with
+  | zero => rfl
+  | succ n step =>
+    rw [fetch, fetch, step (a + 1) (by omega) (by omega)]
+    congr 1
+    apply relocate_byte
+    intro w hw
+    have sep := of_decide_eq_true (apart w hw)
+    rw [UInt64.toNat_ofNat', Nat.mod_eq_of_lt (show a < 2^64 by omega)]
+    omega
 
 /-- This covers any sequence drawn from the certified sites, including prefixes
 and repeated bindings. Completeness of the list of loader writes is separate. -/
@@ -234,7 +243,7 @@ private theorem lookup {client provider : File} {rows : List Row}
     · exact ⟨_, proof⟩
     · exact ih tail
 
-private theorem apart {xs ys : List Segment} {x y : Segment}
+theorem segments_apart {xs ys : List Segment} {x y : Segment}
     (ok : separated (xs ++ ys) = true) (hx : x ∈ xs) (hy : y ∈ ys) :
     disjoint x y = true := by
   induction xs with
@@ -288,7 +297,7 @@ theorem fetched {client provider : File} {c p : Image} {bias : Nat} {rows : List
     obtain ⟨clientImg, parsedClient, g, mem, _, start, stop⟩ := slot.2.1
     have : clientImg = c := Option.some.inj (parsedClient.symm.trans consumer)
     subst clientImg
-    have d := apart sep mem (show shifted.segment provider ∈
+    have d := segments_apart sep mem (show shifted.segment provider ∈
       p.segments.map (fun g => { g with base := g.base + bias }) from List.mem_map_of_mem member)
     simp only [disjoint, Bool.or_eq_true, decide_eq_true_eq] at d
     change g.base + g.size ≤ text.base + bias ∨ text.base + bias + text.size ≤ g.base at d

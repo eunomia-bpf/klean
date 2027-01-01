@@ -28,7 +28,7 @@ def check(work):
     provider = work / "functions.so"
     subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", "-shared",
                     "-O2", "-fcf-protection=none", "-x", "c", "-", "-o", provider], check=True, text=True,
-                   input="int left(void) { return 1; } int right(void) { return 2; }")
+                   input="unsigned char tail[4096]; int left(void) { return 1; } int right(void) { return 2; }")
     subprocess.run([*cc, "-nostdlib", "-no-pie", "-Wl,-e,dispatch", provider, "-o", image],
                    check=True)
     _, names = arrays.initializer(work, "choices")
@@ -70,6 +70,11 @@ def check(work):
     assert stability["relocation_count"] == 2
     assert stability["tiers"] == {tier: 1 for tier in imports["tiers"]}
     fetch = imports["code_fetch"]
+    memory = imports["memory_preservation"]
+    assert memory["theorem"] == "Solver.Certificate.LinkedArray.memoryPreserved"
+    assert memory["provider_bias"] == fetch["provider_bias"]
+    assert memory["relocation_count"] == 2
+    assert memory["tiers"]["ClosedForProperty"] == 1
     joint = table["installed_fetch"]
     assert joint["theorem"] == "Solver.Certificate.LinkedArray.jointFetch"
     assert joint["decode"]["theorem"] == "Solver.Certificate.LinkedArray.jointDecode"
@@ -142,6 +147,38 @@ example (m : X86.Mem) (bias q : X86.Val) :
     bias = 0x100000
     data = provider.read_bytes()
     library, _ = arrays.pointers.load_map(data, provider)
+    # Write just one slot twice, with unrelated values. The last byte of
+    # each zero-filled tail and the prior byte outside both images survive.
+    code += """
+open Solver.EndToEnd.LinkedBlock
+def repeated : List (Nat × X86.Val) := [(row0.site, 17), (row0.site, 42)]
+def afterWrites (prior : X86.Mem) := relocate (Solver.EndToEnd.LinkedPointer.store
+  (joined image Provider.image providerBias) prior) repeated
+theorem kept (prior : X86.Mem) :
+    MemoryPreserved image Provider.image providerBias bindings prior (afterWrites prior) :=
+  importMemory prior repeated (by simp [repeated, bindings])
+example (prior : X86.Mem) : mirror (afterWrites prior) 0 = mirror prior 0 :=
+  (kept prior).outside 0 (by
+    simp only [Solver.Machine.Image.find, joined, image, Provider.image, segments,
+      Provider.segments, List.map_cons, List.map_nil, List.cons_append, List.nil_append,
+      List.find?_cons, List.find?_nil] <;> decide +kernel)
+"""
+    for raw, mapping_set, side in [(elf.data, loads, "client"), (data, library, "provider")]:
+        last = max(mapping_set, key=lambda i: mapping_set[i][0])
+        base, _, size, _ = mapping_set[last]
+        addr = arrays.load_end(raw, mapping_set) - 1
+        assert addr >= base + size
+        shifted = addr + (fetch["provider_bias"] if side == "provider" else 0)
+        member = f"Provider.mem{last}" if side == "provider" else f"mem{last}"
+        away = "" if side == "provider" else " (by simp [OutsideSlots, bindings, row0, row1])"
+        code += (
+            f"example (prior : X86.Mem) : mirror (afterWrites prior) {shifted} = 0 := by\n"
+            f"  refine ((kept prior).{side} _ {member} {addr} (by decide +kernel){away}).trans ?_\n"
+            "  unfold Segment.byte\n"
+            "  rw [getElem?_neg]\n"
+            "  · rfl\n"
+            "  · simp only [Mapping.segment, File.segment_size] <;> decide +kernel\n")
+
     for i, row in enumerate(imports["entries"]):
         code += (f"example : (install {{}} {bias} [row1, row0]).readSize .q {row['site']} "
                  f"= {bias + row['pc']} := by decide +kernel\n")
@@ -241,9 +278,36 @@ example (prior : X86.Mem) :
     fallback, old = arrays.replay_with_imports(image, work, "choices", provider, work, ["left", "right"])
     assert "installed_fetch" not in fallback
     assert "partial_fetch" not in old
+    assert "memory_preservation" not in old
     assert fallback["code_fetch"] == table["code_fetch"]
     assert old["installation"] == imports["installation"] and "code_fetch" not in old
     assert old["replay_stability"] == stability
+
+    # Vary only the zero-fill tail of the highest client PT_LOAD, keeping
+    # p_filesz fixed. An end exactly on a page boundary must report that page;
+    # one byte past it must round to the next page for both fetch paths.
+    base = bytearray(elf.data)
+    highest = loads[last][0]
+    filesz, = struct.unpack_from("<Q", base, phoff + stride * last + 32)
+    page = fetch["provider_bias"]
+    for tail, bias in ((0, page), (1, page + 4096)):
+        changed = bytearray(base)
+        memsz = page - highest + tail
+        assert memsz > filesz
+        struct.pack_into("<Q", changed, phoff + stride * last + 40, memsz)
+        boundary = work / f"table_boundary_{tail}"
+        boundary.write_bytes(changed)
+        margs, _ = arrays.pointers.header(bytes(changed), boundary)
+        assert arrays.load_end(bytes(changed), margs) == page + tail
+        assert struct.unpack_from("<Q", changed, phoff + stride * last + 32) == (filesz,)
+        btable, bimports = arrays.replay_with_imports(
+            boundary, work, "choices", provider, work, ["left", "right"])
+        assert bimports["code_fetch"]["provider_bias"] == bias, (tail, bimports["code_fetch"])
+        assert btable["installed_fetch"]["provider_bias"] == bias, (tail, btable["installed_fetch"])
+        assert bimports["code_fetch"]["theorem"] == "Solver.Certificate.LinkedArray.fetched"
+        assert btable["installed_fetch"]["theorem"] == "Solver.Certificate.LinkedArray.jointFetch"
+        assert btable["installed_fetch"]["tiers"] == btable["tiers"]
+        assert btable["tiers"] == table["tiers"]
 
 
 if __name__ == "__main__":

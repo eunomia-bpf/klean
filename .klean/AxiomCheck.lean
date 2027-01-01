@@ -1,4 +1,5 @@
 import Solver.Certificate.LinkedArrayDecode
+import Solver.Certificate.LinkedArrayMemory
 import Solver.Certificate.LinkedOperand
 import Solver.AxiomGate
 import Solver.Core
@@ -130,6 +131,7 @@ import Solver.EndToEnd.PolledRoundtrip
 import Solver.EndToEnd.PostedSplit
 import Solver.EndToEnd.PostedBudget
 import Solver.EndToEnd.PostedBudgetPair
+import Solver.EndToEnd.PostedBudgetInterleave
 import Solver.EndToEnd.PostedBudgetResume
 import Solver.EndToEnd.PostedBudgetCost
 import Solver.EndToEnd.PostedBudgetReplay
@@ -1492,6 +1494,7 @@ open Lean
     ``Solver.Machine.Memory.Lock.sound,
     ``Solver.Machine.Memory.Lock.satisfied,
     ``Solver.EndToEnd.LinkedPointer.store_loaded,
+    ``Solver.EndToEnd.LinkedPointer.store_outside,
     ``Solver.EndToEnd.LinkedPointer.stable_of_frame,
     ``Solver.EndToEnd.LinkedPointer.graphRuns,
     ``Solver.EndToEnd.LinkedPointer.batch,
@@ -1519,6 +1522,7 @@ open Lean
     ``Klean.Llvm.Reduced.reduce_exact,
     ``Klean.Llvm.Reduced.Span.mayOnes_sound,
     ``Klean.Llvm.Reduced.Span.reversed_sound,
+    ``Klean.Llvm.Reduced.population_mono,
     ``Klean.Llvm.Reduced.Span.population_sound,
     ``Klean.Llvm.Reduced.Span.trailingZeros_sound,
     ``Klean.Llvm.Reduced.Span.disjoint,
@@ -1793,6 +1797,9 @@ run_meta do
 
 run_meta do
   let bad := Klean.badAxiomsOf (← getEnv) [``Solver.Certificate.LinkedArray.verified,
+    ``Solver.Certificate.LinkedArray.relocate_byte,
+    ``Solver.Certificate.LinkedArray.segments_apart,
+    ``Solver.Certificate.LinkedArray.memoryPreserved,
     ``Solver.Certificate.LinkedArray.preserved,
     ``Solver.Certificate.LinkedArray.preservedCode,
     ``Solver.Certificate.LinkedArray.installed,
@@ -1836,6 +1843,8 @@ run_meta do
     ``Solver.EndToEnd.PostedBudget.finish_steps,
     ``Solver.EndToEnd.PostedBudget.finish_commute,
     ``Solver.EndToEnd.PostedBudget.execute_pair,
+    ``Solver.EndToEnd.PostedBudget.finish_cons,
+    ``Solver.EndToEnd.PostedBudget.execute_interleave,
     ``Solver.EndToEnd.PostedRetry.flatten,
     ``Solver.EndToEnd.PostedRetry.execute,
     ``Solver.EndToEnd.PostedRetryReturn.sent_append,

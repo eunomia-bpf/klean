@@ -69,7 +69,9 @@ and a code mapping truncated by one byte. It installs the two imports in
 reverse order with a nonzero load bias, checks both resulting pointers,
 and rejects duplicate, partially overlapping or wrapping slots. In the
 same installed memory it checks the addresses and code bytes for all
-three dispatch slots and fetches through both import pointers.
+three dispatch slots and fetches through both import pointers. A separate
+sequence writes one slot twice and checks the last zero-filled byte of
+each image and an address outside both images.
 
 ## Measured build
 
@@ -229,6 +231,20 @@ the bias and counts slots separately from `LinkedBinaryClosed`.
 
 This ideal load does not establish runtime placement, address translation,
 other loader writes, call reachability or execution of the fetched bytes.
+
+### Memory outside function import slots
+
+For a checked placement, `Solver.Certificate.LinkedArray.memoryPreserved`
+covers any sequence of eight-byte writes at the listed function slots.
+The sequence may omit slots, repeat a slot or write arbitrary values.
+Every provider segment and every client byte outside the listed slots
+retain the loaded contents, including zero-filled tails. Addresses outside
+both images retain their prior values.
+
+The sweep reports one checked layout under
+`function_relocations.memory_preservation` when the placement fits. The
+count leaves `LinkedBinaryClosed` unchanged. The proof does not cover
+writes to other locations or establish which writes a runtime loader makes.
 
 ### Dispatch and imports in one memory
 

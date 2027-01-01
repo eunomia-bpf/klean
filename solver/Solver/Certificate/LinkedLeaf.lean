@@ -114,15 +114,6 @@ def checkPath : Nat → List UInt8 → Bool
 def check (pc : Nat) (bs : List UInt8) (rank : Nat) : Bool :=
   decide (pc + bs.length ≤ 2^64) && checkPath rank bs
 
-private theorem take_fetch (m : PhysicalMemory) (a k n : Nat) (h : k ≤ n) :
-    (fetch m a n).take k = fetch m a k := by
-  induction k generalizing a n with
-  | zero => rfl
-  | succ k ih =>
-    cases n with
-    | zero => omega
-    | succ n => simp [fetch, ih _ n (by omega)]
-
 /-- A leaf step fetches exactly the instruction it executes at the current
 RIP. The remaining lookahead is outside that instruction. -/
 theorem issue_exact {s t : State} (ok : issue s = some t) :
@@ -132,17 +123,8 @@ theorem issue_exact {s t : State} (ok : issue s = some t) :
   simp only [issue, Option.bind_eq_bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at ok
   obtain ⟨_, _, ⟨op, n⟩, dec, rfl⟩ := ok
   obtain ⟨pos, len, same⟩ := decode_exact dec
-  rw [take_fetch _ _ _ _ len] at same
+  rw [fetch_take _ _ _ _ len] at same
   exact ⟨⟨op.elim Op.ret Scalar.op, n⟩, pos, len, same, by simp [cpu, retire]⟩
-
-private theorem drop_fetch (m : PhysicalMemory) (a k n : Nat) :
-    (fetch m a n).drop k = fetch m (a+k) (n-k) := by
-  induction k generalizing a n with
-  | zero => simp
-  | succ k ih =>
-    cases n with
-    | zero => simp [fetch]
-    | succ n => simp [fetch, ih, Nat.add_assoc, Nat.add_comm 1]
 
 /-- A witness includes progress. A stuck decoder cannot certify a region. -/
 inductive Path : State → Nat → Prop
@@ -171,7 +153,7 @@ theorem path {pc rank : Nat} {bs : List UInt8} {s : State}
     | some pair =>
       obtain ⟨op, n⟩ := pair
       have port : fetch s.memory pc 15 = bs.take 15 := by
-        rw [← take_fetch _ _ _ _ (enough h), bytes]
+        rw [← fetch_take _ _ _ _ (enough h), bytes]
       have issued : issue s = some (retire s
           (X86.step ⟨op.elim Op.ret Scalar.op, n⟩ (cpu s)) op.isNone) := by
         simp [issue, guard, start, live, atPC, port, h]
@@ -197,7 +179,7 @@ theorem path {pc rank : Nat} {bs : List UInt8} {s : State}
         · have small : n < 2^64 := by omega
           rw [after, rip, BitVec.toNat_add, atPC, BitVec.toNat_ofNat,
             Nat.mod_eq_of_lt small, Nat.mod_eq_of_lt (by omega)]
-        · rw [List.length_drop, ← drop_fetch, show t.memory = s.memory from rfl, bytes]
+        · rw [List.length_drop, ← fetch_drop, show t.memory = s.memory from rfl, bytes]
 
 def preserved (s t : State) : Prop :=
   (cpu t).mem = (cpu s).mem ∧ t.memory = s.memory

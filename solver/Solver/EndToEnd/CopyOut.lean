@@ -38,6 +38,17 @@ theorem mapM_total {α β : Type} {f : α → Option β} {l : List α}
     obtain ⟨ys, hys, len⟩ := ih fun z hz => h z (by simp [hz])
     exact ⟨y :: ys, by simp [List.mapM_cons, hy, hys], by simp [len]⟩
 
+/-- A successful iteration witnesses a readable source byte, including
+when the copy stops early. No sender translation is needed here. -/
+theorem completed_prefix {q : UserCopy.Request} {m : PhysicalMemory} {n : Nat} {r : UserCopy.Result}
+    (ok : UserCopy.Exact q m n r) :
+    ∃ bs, source q m r.done = some bs ∧ bs.length = r.done := by
+  obtain ⟨bs, read, size⟩ := mapM_total (l := List.range r.done)
+    (f := fun j => (q.src.resolve j).map m) fun j hj => by
+      obtain ⟨_, _, hit, _⟩ := ok.copied j (List.mem_range.mp hj)
+      simp [hit]
+  exact ⟨bs, read, size.trans (List.length_range ..)⟩
+
 /-- Even on a fault, a sender aliasing just the completed part reads the
 original source prefix. No mapping for the denied byte is required. -/
 theorem buffered_prefix {q : UserCopy.Request} {m : PhysicalMemory} {n : Nat} {r : UserCopy.Result}
@@ -89,17 +100,15 @@ theorem certified {site : UserCopy.Site} {pc pa : Nat} {m : PhysicalMemory}
     Certified site pc pa m := by
   intro p s i q n mem fit safe mapped text table sender r
   obtain ⟨ok, ⟨tr, path, len⟩, _⟩ := copy p s i q n mem fit safe text table
-  obtain ⟨bs, read, size⟩ := mapM_total (f := fun j => (q.src.resolve j).map m)
-    (l := List.range n) fun j hj => by
-      simpa using (mapped j (List.mem_range.mp hj)).1
-  rw [List.length_range] at size
+  obtain ⟨bs, read, size⟩ := completed_prefix ok
+  rw [(ok.complete mapped).2] at read size
   refine ⟨bs, read, size, ⟨tr, path, by rw [len, (ok.complete mapped).2]⟩, ?_⟩
   intro P z pt allow cfg d port a same live sink alias trace count
   have dec : Certificate.LinkedPort.decode (fetch z.memory pa 1) = some byteOut := by
     rw [same, UserCopy.preserved ok sender, out]
     rfl
   rw [TranslatedPort.stream live small dec sink, count, same, buffered ok mapped alias,
-    source, read, Option.map_some, Option.some.injEq, eq_comm]
+    read, Option.map_some, Option.some.injEq, eq_comm]
 
 /-- Compose the two receipts of one ELF file. Both are read from its single
 physical load image. The data of the source buffer is arbitrary. -/

@@ -65,7 +65,10 @@ Leading phi operands read one predecessor snapshot. Replay reduces masks,
 signed ranges and packed pointer displacements to unsigned bounds and can
 refine both edges of an unsigned comparison. Arithmetic checks include
 shift counts, wrap flags, nonzero divisors and signed division overflow.
-An exact division needs more than a nonzero divisor and stays unsupported.
+For `udiv exact` and `sdiv exact`, replay also proves zero remainder when
+the dividend is zero, the divisor is a unit (1 or signed −1), or both
+operands are constants and the divisor divides the dividend. Other cases
+remain inconclusive, even if both dividend endpoints are divisible.
 
 For unsigned division, replay divides the smallest dividend by the largest
 divisor for the lower bound and the largest dividend by the smallest divisor

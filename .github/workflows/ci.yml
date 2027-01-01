@@ -3,18 +3,22 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, closed]
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # A merged close reports the base branch in github.ref, so key PR runs by number.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   pick-runner:
+    if: github.event.action != 'closed'
     uses: ./.github/workflows/pick-runner.yml
     with:
       hosted: ubuntu-latest
       jobs: 1
 
   build:
+    if: github.event.action != 'closed'
     needs: pick-runner
     runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-latest"') }}
     steps:
@@ -148,6 +152,7 @@ jobs:
         run: |
           python3 tests/summary/check.py
           python3 tests/extractor/test_dispatch_sweep.py
+          python3 tests/extractor/test_callees.py
           python3 tests/extractor/test_indexed_gep.py
           python3 tests/extractor/test_lowered_admission.py
           python3 tests/extractor/test_barrier_admission.py
@@ -174,6 +179,7 @@ jobs:
         run: |
           lake env lean -DwarningAsError=true tests/resource/check.lean
           python3 tests/resource/test_tx.py
+          python3 tests/resource/test_linked_counter.py
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean

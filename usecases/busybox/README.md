@@ -56,7 +56,10 @@ solver reports, region manifest and range proofs alongside the summary.
 For the offline CI check, run `python3 usecases/busybox/ci/smoke.py`.
 It compiles and links a freestanding command table, a syscall wrapper and
 two handlers, then checks the resolved targets, SSA certificates, ordered
-ELF slots and linked system entry. It needs neither release archive.
+ELF slots and linked system entry. A second fixture links a caller
+against a small shared object. It exercises both function relocation kinds
+and rejects changes to the proposed name, symbol indices, relocation site,
+kind, address and size. The fixtures need neither release archive.
 Run `python3 tests/binary/test_linked_array.py` to check a repeated target
 and rejection of reordered, shortened and misnamed proposals.
 
@@ -121,6 +124,38 @@ The theorem concerns the fixed-address ELF before runtime fixups. The
 table lies in an initially writable load segment. Open obligations include
 pointer preservation across loading and later writes, selection of the
 correct index for a command, and the selected handler's output.
+
+### Function imports
+
+The sweep writes the proposals and both input digests to
+`coverage.json` under `function_relocations`. To replay the certificates
+with the original binaries still in place, run
+`lake env lean -DwarningAsError=true --stdin < "$report/imports.proof"`
+with `report` set to the printed report directory.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Function relocation matched to an executable definition | 119 | 119 | 119 | 119 |
+
+The import replay used BusyBox SHA-256
+`763e721736fcb0ec675bd178db5a241cd9346dac51715dafd7329a1c5212f409`
+and musl SHA-256
+`da100e57a72dcad6be7cdb6815371936eba5b8fcdd7ffdc43a5a69e23e5c43f2`.
+It covered 117 `JUMP_SLOT` and two `GLOB_DAT` function relocations.
+The seven imported objects are outside this count.
+
+For each row, Lean checks the zero-addend RELA record, a writable
+eight-byte slot in the client load map, the undefined function symbol,
+and an exact name match in the provider's dynamic symbol table.
+Both symbols must have default visibility and global or weak binding.
+The definition's section and executable load segment must agree on the
+file offset. The proof relates the declared bytes to initial memory at
+the link address. For six zero-sized symbols it covers only the entry byte.
+
+This checks the two files' section tables and initial load maps. Runtime
+symbol lookup, versioning, interposition, relocation writes, persistence
+of the installed pointers and callee behavior remain open. These rows
+do not contribute to `LinkedBinaryClosed`.
 
 ### Linked ELF
 

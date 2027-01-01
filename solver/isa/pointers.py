@@ -45,14 +45,11 @@ def inventory(raw, entries):
     return slots, symbols
 
 
-def header(raw, elf):
+def load_map(raw, elf):
     entry, off = struct.unpack_from("<QQ", raw, 24)
     stride, count = struct.unpack_from("<HH", raw, 54)
     loads = {}
-    lines = ["import Solver.EndToEnd.LinkedPointer", "import Solver.AxiomGate",
-             "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedPointer",
-             "noncomputable section", "set_option maxHeartbeats 0", "set_option maxRecDepth 8192",
-             f"def binary : File := load_map% {json.dumps(str(elf), ensure_ascii=False)}"]
+    lines = [f"def binary : File := load_map% {json.dumps(str(elf), ensure_ascii=False)}"]
     for i in range(count):
         kind, flags, start, va, _, size, mem = struct.unpack_from("<II5Q", raw, off + i*stride)
         if kind == 1:
@@ -79,6 +76,14 @@ def header(raw, elf):
                       f"theorem mem{i} : {segment(i)} ∈ image.segments := by",
                       "  simp [image, segments]"])
     return loads, lines
+
+
+def header(raw, elf):
+    loads, lines = load_map(raw, elf)
+    return loads, ["import Solver.EndToEnd.LinkedPointer", "import Solver.AxiomGate",
+                   "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedPointer",
+                   "noncomputable section", "set_option maxHeartbeats 0",
+                   "set_option maxRecDepth 8192", *lines]
 
 
 def locate(loads, addr, size):
@@ -110,9 +115,11 @@ def replay(elf, work, ranges, blocks, digest):
         entries[pc].update(names)
     slots, symbols = inventory(raw, entries)
     loads, lines = header(raw, elf)
-    # Only a unique extent can stand for the complete destination.
+    # LinkedPointer checks linear bodies with LinkedBlock.accept. Keep the
+    # landing proof for graphs until their branch edges can be composed.
     extents = Counter(pc for pc, _ in ranges)
-    checked = {int(r["pc"], 16): r for r in blocks if extents[int(r["pc"], 16)] == 1}
+    checked = {int(r["pc"], 16): r for r in blocks
+               if r["exit"] in ("return", "direct_jump") and extents[int(r["pc"], 16)] == 1}
     groups, missed = defaultdict(list), Counter()
     for addr, pc in sorted(slots.items()):
         data = locate(loads, addr, 8)

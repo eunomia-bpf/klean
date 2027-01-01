@@ -50,6 +50,8 @@ def replay(cases, counts, asm, lock, cache):
             if case.arch == "x86_64":
                 if record["instr"] != f"X86.Instr.mk ({case.op}) {len(data)}":
                     raise ValueError("instruction mismatch")
+                if case.test_byte and record.get("condition") != case.test_byte[1]:
+                    raise ValueError("TEST condition mismatch")
             elif record["word"] != f"0x{int.from_bytes(data, 'little'):08x}":
                 raise ValueError("instruction word mismatch")
             direct[name] = counts[name]

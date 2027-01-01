@@ -1,6 +1,8 @@
 import Solver.AxiomGate
 import Solver.Core
 import Solver.CallGraph
+import Solver.Certificate.Cutpoint
+import Solver.Certificate.LinkedRead
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
@@ -1163,7 +1165,20 @@ open Lean
     ``Solver.Core.Run.LeadsTo.trans,
     ``Solver.Machine.Memory.step_buffer,
     ``Solver.Machine.Memory.eventually_commits,
-    ``Solver.Machine.Memory.eventually_empty]
+    ``Solver.Machine.Memory.eventually_empty,
+    ``Solver.Core.View.reducedProduct_sound,
+    ``Solver.Certificate.Cutpoint.bounded,
+    ``Solver.Certificate.Cutpoint.ranked,
+    ``Solver.Certificate.LinkedLeaf.fallthrough,
+    ``Solver.Certificate.LinkedLeaf.graph_trace,
+    ``Solver.Certificate.LinkedLeaf.path,
+    ``Solver.Certificate.LinkedLeaf.verified,
+    ``Solver.Certificate.LinkedLeaf.Verified.loaded,
+    ``Solver.Certificate.LinkedLeaf.closed,
+    ``Solver.Certificate.LinkedImage.valid_values,
+    ``Solver.Certificate.LinkedImage.loaded,
+    ``Solver.Certificate.LinkedImage.verified,
+    ``Solver.Certificate.LinkedRead.paired]
   let bad := Klean.badAxiomsOf env cs
   let reduced := [
     ``Klean.Llvm.Reduced.reduce_exact,

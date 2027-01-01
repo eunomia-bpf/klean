@@ -19,7 +19,10 @@ usecases/musl/scripts/fetch-and-verify.sh "$target"
 The offline smoke runs the same checkers on seven freestanding functions.
 It includes a missing release, a syscall interface and two byte buffers.
 A byte copy closes access ordering while retaining a load assumption for
-the defined-store property.
+the defined-store property. The smoke also links a freestanding assembly
+leaf as an executable and a shared object. Reversing the load into a
+store removes its receipt in each case. A relocation into the code
+window fails replay. A duplicate source definition prevents pairing.
 The full command checks the archive before unpacking, configures an
 out-of-tree build with `CC=clang CFLAGS="-g -fno-discard-value-names"` and
 `--disable-static`, then builds `lib/libc.so`. Clang's `-MJ` fragments
@@ -40,7 +43,90 @@ textual IR from the compilation database. `summary.json` records input and IR
 digests. The directory also contains layouts, source-qualified call and
 assembly records, per-property receipts and the full gap inventory.
 
-## Measured baseline
+## Linked bytes
+
+The sweep measured **74 LinkedBinaryClosed** among 1,840 distinct
+function entry addresses in `.text` on the unmodified shared object.
+The SHA-256 was
+`cf328dd024800c022991f639ee914b5c3da0cd071dba9d7d851f0a12b899f752`.
+The property is preservation of the ISA data memory and an upper bound
+on instruction steps through the first near return, including a faulting
+return. Of the 74 entries, 21 consist of a return, 52 take two steps and
+one takes three. Aliases share an entry. The 30 standalone assembly
+inputs are listed with their object symbols in `linked.assembly_symbols`.
+One such entry, `__tlsdesc_static`, closes with a load and return.
+The copy, fill and syscall routines remain open.
+
+| Linked property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+|---|---:|---:|---:|---:|
+| Memory preservation and step bound | 1,840 | 74 | 74 | 74 |
+
+The sweep pairs 69 of these entries with read-only SSA definitions.
+All 69 source digests agree with the read-only receipts. For any
+relation on SSA physical memory and ISA data memory, a selected CPU
+step on the SSA side and any instruction prefix on the linked side
+preserve that relation. This compares memory effects only. Other CPUs
+and devices can still change memory. The 69 are included in the 74.
+Three entries have ambiguous local names and two lack a matching
+read-only definition.
+
+To run linked replay with the existing SSA snapshot, use GNU readelf
+and the built solver. Omit both snapshot options for binary-only checks.
+
+```sh
+.lake/build/bin/klean-solve asm --linked "$target/build/lib/libc.so" \
+  --load-bias 0x400000 --ssa-dir "$target/replay/ir" \
+  --snapshot-build "$target/build" --json linked.json
+```
+
+The same command accepts a freestanding x86-64 ET_EXEC with bias zero.
+The runtime reader uses PT_LOAD and PT_DYNAMIC. It checked that 65
+relative, 15 global-data and 6 jump-slot relocations avoid executable
+bytes. Their values can vary arbitrarily. This proves no resolution
+policy for a dynamic linker. The proof does not follow PLT calls.
+
+The reader supplies the file projection and symbol addresses. Lean
+rechecks each concrete byte window and rank in the kernel, audits the
+theorem, and proves it applies to every accepted layout with that
+projection. File I/O, symbol attribution and the digest are outside the
+kernel. The sequential machine fetches from the loaded code mapping
+and runs x86 instructions with arbitrary initial ISA data memory. A
+forward simulation tracks both memories and remaining instructions.
+It excludes concurrent patching and does not establish address
+translation, fault freedom, return-target validity or C equivalence.
+The 14 trailing bytes in each receipt are decoder lookahead. Regions
+without that executable lookahead stay open.
+
+## Forward SSA replay
+
+```sh
+.lake/build/bin/klean-solve flow --work-dir "$target/replay/ir" \
+  --snapshot-build "$target/build" --cutpoints cutpoints.json
+```
+
+The forward worklist intersects definite words and unions possible
+prior writes at joins and back edges. For selectors that lose facts
+at joins, it retries with the [edge interval checker](../../tests/summary/README.md).
+That checker reads phi inputs from a common predecessor snapshot.
+Lean checks the emitted facts and edge budgets. The budget proof recovers missing credit
+from the current control state and combines the bound with a satisfied
+contract for that same invocation. Ordinary external calls, loads
+needed for selector definedness and unproved phi results earn no
+credit. Ranking covers acyclic graphs and internal scalar intrinsics.
+
+| Forward property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+|---|---:|---:|---:|---:|
+| Defined selectors | 1,843 | 15 | 15 | 15 |
+| Defined shared stores | 1,843 | 19 | 19 | 19 |
+| No read after write | 1,843 | 30 | 30 | 30 |
+| Step bound | 1,843 | 240 | 240 | 240 |
+
+These are separate searches over the same emitted SSA. The forward
+receipts include all 225 earlier step bounds plus 15 more. Compare
+`cutpoints.jsonl` by source unit and function. Counts overlap both
+within and across the tables.
+
+## Whole-build reference search
 
 Debian Clang 19.1.7, x86_64-pc-linux-gnu, Lean 4.35.0. Of 1,347 linked
 musl objects, 1,317 came from C and 30 from standalone assembly. The
@@ -55,17 +141,17 @@ Aliases do not count as additional definitions.
 | Resource balance | 1,843 | 425 | 425 | 0 |
 | Read-only execution | 1,843 | 180 | 180 | 180 |
 | Step bound | 1,843 | 225 | 225 | 225 |
-| Defined shared stores | 1,843 | 41 | 41 | 18 |
-| No read after write | 1,843 | 29 | 29 | 29 |
-| Inline assembly sites | 914 | 152 | 29 | 0 |
+| Defined shared stores | 1,843 | 42 | 42 | 18 |
+| No read after write | 1,843 | 30 | 30 | 30 |
+| Inline assembly sites | 914 | 157 | 34 | 0 |
 | Fixed buffer bounds | 4 | 4 | 0 | 0 |
 
 Rows overlap. Each SSA property is checked against the emitted function on
 `Klean.Llvm.Effect.Hardware.machine`. Closure here covers that property at
-LLVM level only. Translation to the linked ELF and correctness of the C
+LLVM level only. Equivalence of the emitted SSA to the linked ELF and correctness of the C
 implementation remain open. For example, `memcmp` has a read-only receipt.
-This says nothing about the validity of its input ranges. Of 41 defined-store
-receipts, 23 retain a software contract on loads.
+This says nothing about the validity of its input ranges. Of 42 defined-store
+receipts, 24 retain a software contract on loads.
 
 The bounds row covers the four declared network byte readers and writers
 (`ns_get16`, `ns_get32`, `ns_put16`, `ns_put32`). The local checker verifies
@@ -108,9 +194,9 @@ checked receipts with outstanding assumptions.
 | No load | — | 28 |
 | Store source or shape | 38 | — |
 | Access order or control flow | — | 22 |
-| SSA emission | 4 | 4 |
-| Residual load contract | 23 | 0 |
-| Total open | 1,825 | 1,814 |
+| SSA emission | 3 | 3 |
+| Residual load contract | 24 | 0 |
+| Total open | 1,825 | 1,813 |
 
 Step bounds remain open for 1,618 functions. The search accepts scalar
 stores and needs an acyclic control-flow graph. Its three largest gaps

@@ -7,10 +7,12 @@ def usage : String :=
   String.intercalate "\n" [
     "usage: klean-solve <flow|cache|protocol|asm|linked|equiv|conformance> [ARGS...]",
     "  flow [args...]         Run the generic Flow invariant solver (solver/flow/solve.py)",
+    "  flow --work-dir IR --cutpoints FILE [--snapshot-build DIR]   Check SSA invariants and budgets",
     "  flow scc [args...]     Infer and replay call graph summaries over LLVM IR",
     "  cache [args...]        Run incremental cached Flow replay (solver/flow/cache.py)",
     "  protocol PACK --ir FILE   Check callback bounds, Flow and reader drain",
     "  asm [args...]          Replay inline assembly and report remaining obligations (solver/isa/discharge.py)",
+    "  asm --linked ELF --json FILE [--load-bias N] [--ssa-dir IR]   Check and pair x86-64 leaves",
     "  linked ELF --work-dir DIR   Replay sequential write exclusion on linked x86-64 ranges",
     "  equiv [args...]        Replay structural relational and Flow certificates (solver/llvm/equiv.py)",
     "  conformance [out.json] Emit verified conformance test vectors"

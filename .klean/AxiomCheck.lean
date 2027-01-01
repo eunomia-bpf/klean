@@ -21,6 +21,7 @@ import Solver.Machine.Interrupt.Shadow
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
 import Solver.Machine.Memory.Progress
+import Solver.Machine.Interrupt.PortTrace
 import Solver.Machine.Memory.Lock
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
@@ -1289,6 +1290,12 @@ open Lean
     ``Solver.EndToEnd.SerialTrace.unique,
     ``Solver.EndToEnd.SerialTrace.transmit,
     ``Solver.EndToEnd.SerialTrace.batch,
+    ``Solver.Machine.Interrupt.PortTrace.retirement,
+    ``Solver.Machine.Interrupt.PortTrace.transfer,
+    ``Solver.Machine.Interrupt.PortTrace.ordered,
+    ``Solver.Machine.Interrupt.PortTrace.satisfied,
+    ``Solver.Machine.Interrupt.PortTrace.install,
+    ``Solver.Machine.Interrupt.PortTrace.verified,
     ``Solver.Certificate.LinkedPort.event,
     ``Solver.Certificate.LinkedPort.exchange_step,
     ``Solver.Certificate.LinkedPort.exchange_effect,

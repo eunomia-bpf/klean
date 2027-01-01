@@ -115,9 +115,11 @@ def replay(elf, work, ranges, blocks, digest):
         entries[pc].update(names)
     slots, symbols = inventory(raw, entries)
     loads, lines = header(raw, elf)
-    # Only a unique extent can stand for the complete destination.
+    # LinkedPointer checks linear bodies with LinkedBlock.accept. Keep the
+    # landing proof for graphs until their branch edges can be composed.
     extents = Counter(pc for pc, _ in ranges)
-    checked = {int(r["pc"], 16): r for r in blocks if extents[int(r["pc"], 16)] == 1}
+    checked = {int(r["pc"], 16): r for r in blocks
+               if r["exit"] in ("return", "direct_jump") and extents[int(r["pc"], 16)] == 1}
     groups, missed = defaultdict(list), Counter()
     for addr, pc in sorted(slots.items()):
         data = locate(loads, addr, 8)

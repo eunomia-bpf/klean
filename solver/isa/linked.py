@@ -187,6 +187,7 @@ def replay(elf, work, *, ports_only=False):
     proposals, ports, gates = propose(elf, ranges, spans)
     if ports_only:
         report = dict(elf_sha256=original, ports=replay_ports(elf, work, ports, gates))
+        report["ports"]["trace"] = translated.port_trace(elf, work, report["ports"], digest)
         if digest(elf) != original:
             raise ValueError("ELF changed during port replay")
         (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -247,6 +248,9 @@ def replay(elf, work, *, ports_only=False):
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
                   tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
                              ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+    port_report["trace"] = translated.port_trace(elf, work, port_report, digest)
+    if digest(elf) != original:
+        raise ValueError("ELF changed during trace replay")
     report["pointers"] = pointers.replay(elf, work, ranges, rows, original)
     report["ports"] = port_report
     steps = [row["steps"] for row in rows if "steps" in row]

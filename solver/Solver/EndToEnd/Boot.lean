@@ -79,7 +79,7 @@ def Executes (M : MachineSemantics P) (init : MachineState P) (c : Cert D) : Pro
     ∀ i len, I.decode (fetch s.memory (I.pc s) I.span) = some (i, len) →
       I.retire i (I.pc s) len s l t
 
-private theorem covered_sound {c : Cert D} {p : Nat × D.A} (h : covered D c p = true)
+theorem covered_sound {c : Cert D} {p : Nat × D.A} (h : covered D c p = true)
     {s : MachineState P} (at_ : I.pc s = p.1) (holds : D.holds p.2 s) :
     (∃ n ∈ c.exits, I.pc s = n.1 ∧ D.holds n.2 s) ∨ InEntry D c s := by
   obtain ⟨q, mem, ok⟩ := List.any_eq_true.mp h

@@ -234,6 +234,27 @@ theorem range_sound {op : BinOp} {fl : Flags} {a b : Span}
     simp [evalBinop, sw, Nat.not_le_of_lt fit, Nat.not_le_of_lt small, signedOf, ax]
     omega
 
+/-- The modular difference is monotone in the left operand and antitone
+in the right while the borrow stays constant. A change of borrow spans
+both zero and the maximum unsigned word. -/
+def Span.difference (a b : Span) (w : Nat) : Bound :=
+  if b.hi ≤ a.lo then some ⟨a.lo - b.hi, a.hi - b.lo⟩
+  else if a.hi < b.lo then some ⟨a.lo + 2^w - b.hi, a.hi + 2^w - b.lo⟩
+  else none
+
+private theorem Span.difference_sound {a b : Span} (hx : a.has x) (hy : b.has y)
+    (lt : x < 2^w) : fit (maskU w (x + 2^w - y)) (a.difference b w) := by
+  simp only [Span.has, Word] at hx hy
+  unfold difference maskU
+  split
+  · rw [show x + 2^w - y = x - y + 2^w by omega, Nat.add_mod_right,
+      Nat.mod_eq_of_lt (show x - y < 2^w by omega)]
+    simp only [fit, Span.has, Word]; omega
+  split
+  · rw [Nat.mod_eq_of_lt (show x + 2^w - y < 2^w by omega)]
+    simp only [fit, Span.has, Word]; omega
+  · trivial
+
 /-- Above the highest differing bit the whole interval shares a prefix.
 Below it an interior value can set bits absent from both endpoints. -/
 def Span.mayOnes (s : Span) : Nat :=
@@ -274,6 +295,8 @@ theorem Span.disjoint {a b : Span} (hx : a.has x) (hy : b.has y)
 def binary (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Value :=
   if op == .and && b.lo == b.hi then
     some (some (reduce ⟨⟨0, a.hi⟩, [.bits 0 b.hi]⟩).unsigned)
+  else if op == .sub && rangeOK .sub fl m a b then
+    some (a.difference b m)
   else if op == .add && checkedAdd fl m a b then
     some (some ⟨a.lo + b.lo, a.hi + b.hi⟩)
   else if op == .or && decide (a.mayOnes &&& b.mayOnes = 0 ∧ a.hi + b.hi < 2^m) then
@@ -305,6 +328,20 @@ theorem binary_sound (op : BinOp) (fl : Flags) (w x y : Nat) {a b : Span}
     apply ((reduce_exact _ _).mpr ?_).1
     refine ⟨⟨Nat.zero_le _, Nat.le_trans Nat.and_le_left hx.2⟩, ?_⟩
     simp [Constraint.has, ey, Nat.and_assoc]
+  split
+  · rename_i ok
+    have eq : op = .sub := by
+      have h := (Bool.and_eq_true_iff.mp ok).1
+      cases op <;> first | rfl | contradiction
+    subst op
+    obtain ⟨z, hz⟩ := Option.ne_none_iff_exists'.mp
+      (range_sound hx hy (Bool.and_eq_true_iff.mp ok).2)
+    refine ⟨z, by simp [evalBinary, deferred, hz], ?_⟩
+    simp only [evalBinop, BitVec.toNat_ofNat] at hz
+    split at hz <;> try contradiction
+    split at hz <;> try contradiction
+    rw [← Option.some.inj hz]
+    exact Span.difference_sound hx hy (Nat.mod_lt _ (Nat.pow_pos (by decide)))
   split
   · rename_i ok
     have eq : op = .add := by

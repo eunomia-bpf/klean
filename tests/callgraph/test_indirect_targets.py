@@ -125,6 +125,94 @@ entry:
 }
 """
 
+    _borrow = """
+define hidden i32 @invoke(ptr %record) {
+entry:
+  %addr = getelementptr i8, ptr %record, i64 8
+  %fn = load ptr, ptr %addr
+  %result = call i32 %fn()
+  ret i32 %result
+}
+"""
+    _owner = """
+declare hidden i32 @invoke(ptr)
+declare void @other()
+define internal i32 @callback() {
+entry:
+  ret i32 7
+}
+define i32 @outer(i1 %choose) {
+entry:
+  %frame = alloca [16 x i8], align 8
+  %cell = getelementptr [16 x i8], ptr %frame, i64 0, i64 8
+  store ptr @callback, ptr %cell
+  call void @other()
+  store i64 0, ptr %frame
+  %value = call i32 @invoke(ptr %frame)
+  ret i32 %value
+}
+"""
+
+    def test_borrowed_field_across_call(self):
+        report, stats = self._run_scc({"a.ll": self._header + self._borrow,
+                                       "b.ll": self._header + self._owner}, replay=True)
+        self.assertEqual(stats["callback_sites"], 1)
+        rows = report["rows"]
+        site, = next(r["sites"] for r in rows if r["name"] == "invoke")
+        self.assertEqual([rows[i]["name"] for i in site["targets"]], ["callback"])
+        witness, = site["callback_inputs"]
+        self.assertEqual((witness["offset"], witness["extent"], witness["writes"]), (8, 16, [[0, 8]]))
+
+    def test_unknown_borrow_stays_open(self):
+        owner = self._owner
+        for change in [
+            owner.replace("store i64", "store i128"),
+            owner.replace("store i64 0", "store ptr %cell"),
+            owner.replace("call void @other()", "call void @other(ptr %frame)").replace(
+                "declare void @other()", "declare void @other(ptr)"),
+            owner.replace("  store ptr", "  br i1 %choose, label %init, label %join\ninit:\n  store ptr")
+                 .replace("  call void", "  br label %join\njoin:\n  call void"),
+            owner.replace("i64 8", "i64 7"),
+            owner.replace("i32 @callback()", "i64 @callback()").replace("ret i32 7", "ret i64 7"),
+            owner + "@escaped = global ptr @invoke\n",
+            owner.replace("store ptr @callback, ptr %cell", ""),
+        ]:
+            with self.subTest(ir=change):
+                _, stats = self._run_scc({"a.ll": self._header + self._borrow,
+                                          "b.ll": self._header + change})
+                self.assertEqual(stats["resolved_indirect"], 0)
+
+    def test_all_incoming_arguments_are_required(self):
+        ir = self._header + """
+define internal i32 @apply(ptr %fn) {
+entry:
+  %result = call i32 %fn()
+  ret i32 %result
+}
+define i32 @first() {
+entry:
+  ret i32 1
+}
+define i32 @second() {
+entry:
+  ret i32 2
+}
+define i32 @both(ptr %unknown) {
+entry:
+  %a = call i32 @apply(ptr @first)
+  %b = call i32 @apply(ptr @second)
+  ret i32 %b
+}
+"""
+        report, stats = self._run_scc({"args.ll": ir}, replay=True)
+        self.assertEqual(stats["callback_sites"], 1)
+        rows = report["rows"]
+        self.assertEqual([rows[i]["name"] for i in rows[0]["sites"][0]["initial"]], ["first", "second"])
+        for changed in [ir.replace("ptr @second", "ptr %unknown"), ir.replace("internal ", ""),
+                        ir.replace("ptr %fn)", "ptr inreg %fn)")]:
+            _, stats = self._run_scc({"args.ll": changed})
+            self.assertEqual(stats["resolved_indirect"], 0)
+
     def test_external_table_binds_in_the_defining_unit(self):
         units = {"a.ll": self._consumer, "b.ll": self._producer}
         for flags in [(), ("--memory",), ("--dispatch",)]:

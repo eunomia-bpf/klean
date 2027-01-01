@@ -282,6 +282,7 @@ open Lean
     ``Solver.EndToEnd.LinkedGraph.goodAt,
     ``Solver.EndToEnd.LinkedGraph.Good.steps,
     ``Solver.EndToEnd.LinkedGraph.runs,
+    ``Solver.EndToEnd.LinkedGraph.follow,
     ``Solver.EndToEnd.LinkedGraph.replay,
     ``Solver.Machine.Privilege.isolated,
     ``Solver.Machine.Privilege.resume,

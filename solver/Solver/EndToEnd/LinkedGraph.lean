@@ -223,6 +223,27 @@ theorem runs {s : State p} {pc : Nat} {xs : Block}
   have good := goodAt ok ram live atPC hit
   exact ⟨more, verified good, fun _ _ => good.steps⟩
 
+/-- The jump has already retired. Only the control annotation changes. -/
+def resume (s : State p) (i : CpuId) (xs : Block) : State p :=
+  replaceCpu s i { s.cpus i with control := xs }
+
+theorem follow {s : State p} {pc : Nat} {xs : Block}
+    (ok : accept pc xs = true) (ram : s.memory = mirror (cpu s i).mem)
+    (live : (cpu s i).stopped = false) (atPC : (cpu s i).rip = BitVec.ofNat 64 pc)
+    (hit : fetch (cpu s i).mem (BitVec.ofNat 64 pc) xs.flatten.length = xs.flatten) :
+    cpu (resume s i xs) i = cpu s i ∧ (resume s i xs).memory = s.memory ∧
+    Runs (resume s i xs) i pc xs := by
+  have same : cpu (resume s i xs) i = cpu s i := by simp [resume, replaceCpu, cpu]
+  refine ⟨same, rfl, runs ok ?_ ?_ ?_ ?_ ?_⟩
+  · rw [same]; exact ram
+  · rw [same]; exact live
+  · rw [same]; exact atPC
+  · rw [same]
+    change fetch (cpu s i).mem (cpu s i).rip xs.flatten.length = xs.flatten
+    rwa [atPC]
+  · have ne : xs ≠ [] := by intro h; simp [accept, h] at ok
+    simpa [resume, replaceCpu, code] using ne
+
 open Solver.Machine.Image in
 def Receipt (pc : Nat) (raw : List UInt8) (xs : Block) : Prop :=
   xs ≠ [] ∧ xs.flatten = raw.map UInt8.toBitVec ∧

@@ -913,13 +913,39 @@ theorem other {n m : String} (v : Scalar) (ne : m ≠ n) :
     by_cases h : a.1 = m <;> simp [h, ne]
   simp only [Rt.set, Rt.get, List.find?_cons, beq_eq_false_iff_ne.mpr (Ne.symm ne), List.find?_filter, eq]
 
+/-- At block entry, consecutive phis share the predecessor snapshot. After
+a checked operation, consecutive projections share its aggregate result. -/
+inductive Source where
+  | phi (pred : String) (regs : Env)
+  | pair (name : String) (bits : Nat)
+
 structure State where
   regs : Env
-  source : Option (String × Env)
+  source : Option Source
 
-def Snapshot (r : Rt) : Option (String × Env) → Prop
+def projection (w : Nat) : Nat → Value
+  | 0 => some (some (clip w none))
+  | 1 => some (some ⟨0, 1⟩)
+  | _ => none
+
+def Snapshot (r : Rt) : Option Source → Prop
   | none => True
-  | some (p, src) => r.pred = p ∧ Holds r.phiSource src
+  | some (.phi p src) => r.pred = p ∧ Holds r.phiSource src
+  | some (.pair n w) => ∀ i, satisfies (r.project (.reg n) i) (projection w i)
+
+def projectValue : Option Source → Val → Nat → Value
+  | some (.pair n w), .reg m, i => if n = m then projection w i else none
+  | _, _, _ => none
+
+theorem projectValue_sound {src : Option Source} (h : Snapshot r src) (v : Val) (idx : Nat) :
+    satisfies (r.project v idx) (projectValue src v idx) := by
+  unfold projectValue
+  split
+  · split
+    · subst_vars
+      exact h idx
+    · trivial
+  · trivial
 
 def Valid (r : Rt) (a : State) := Holds r a.regs ∧ Snapshot r a.source
 
@@ -1471,8 +1497,9 @@ theorem compareSpan_sound (order : IcmpPred → Word → Word → Bool)
 
 def inferValue (a : State) : Instr → Value
   | .call c => scalarValue a.regs c
+  | .extractvalue v idx => projectValue a.source v idx
   | .phi ty inc => do
-    let (p, src) ← a.source
+    let .phi p src ← a.source | none
     let (v, _) ← inc.find? (·.2 == p)
     read src ty.bits v
   | .binop op fl w x y => do
@@ -1505,11 +1532,24 @@ def inferValue (a : State) : Instr → Value
     then (read a.regs 64 base).map address else none
   | _ => none
 
+def nextSource (a : State) (name : Option String) : Instr → Option Source
+  | .phi .. => match a.source with
+    | some (.phi p src) => some (.phi p src)
+    | _ => none
+  | .checked _ _ w u v =>
+    if 0 < w && (read a.regs w u).isSome && (read a.regs w v).isSome then
+      name.map (fun n => .pair n w)
+    else none
+  | .extractvalue .. => match a.source with
+    | some (.pair n w) => some (.pair n w)
+    | _ => none
+  | _ => none
+
 def advance (a : State) (st : Stmt) : State :=
   let regs := match st.result with
     | none => a.regs
     | some n => put a.regs n (inferValue a st.body)
-  ⟨regs, match st.body with | .phi .. => a.source | _ => none⟩
+  ⟨regs, nextSource a st.result st.body⟩
 
 variable {a : State} {n : String} {i : Instr}
 
@@ -1518,6 +1558,37 @@ private theorem operand {b : Bound} (h : Holds r e) (eq : read e w v = some b) :
   have k := read_sound h w v
   rw [eq] at k
   exact k
+
+/-- When both inputs are known words, both fields of a successful checked
+instruction are defined even when the operation overflows. -/
+theorem checked_sound {op : OverflowOp} {signed : Bool} {u v : Val} {name : Option String}
+    (h : Holds r a.regs) (run : applyInstr r name (.checked op signed w u v) = some t) :
+    Snapshot t (nextSource a name (.checked op signed w u v)) := by
+  simp only [nextSource, Bool.and_eq_true, decide_eq_true_eq]
+  split
+  · rename_i ok
+    obtain ⟨⟨hw, ha⟩, hb⟩ := ok
+    obtain ⟨_, hu⟩ := Option.isSome_iff_exists.mp ha
+    obtain ⟨_, hv⟩ := Option.isSome_iff_exists.mp hb
+    obtain ⟨x, hx, _⟩ := operand h hu
+    obtain ⟨y, hy, _⟩ := operand h hv
+    cases name with
+    | none => trivial
+    | some n =>
+      simp [applyInstr, guard, hw, hx, hy] at run
+      subst t
+      have pair := Rt.project_setPair r n (op.eval signed w (.word x) (.word y))
+      intro i
+      match i with
+      | 0 =>
+        rw [pair.1]
+        exact ⟨_, rfl, Nat.zero_le _, Nat.le_sub_one_of_lt (BitVec.isLt _)⟩
+      | 1 =>
+        rw [pair.2]
+        cases flag : op.overflow signed (BitVec.ofNat w x) (BitVec.ofNat w y) <;>
+          simp [projection, satisfies, OverflowOp.eval, flag, fit, Span.has]
+      | _ + 2 => trivial
+  · trivial
 
 private theorem indices {ss : List GepStep} {xs : List Scalar} (h : Holds r e)
     (ok : ss.all (fun s => (read e s.ty.bits s.value).isSome) = true)
@@ -1643,8 +1714,17 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
       obtain ⟨xs, hx, v, hv, rfl⟩ := run
       obtain ⟨x, rfl, fitx⟩ := scalarTransfer_sound h.1 transfer hx hv
       exact bind x fitx
+    case extractvalue v idx =>
+      have hs := projectValue_sound h.2 v idx
+      rw [fact] at hs
+      obtain ⟨x, eq, hx⟩ := hs
+      simp [applyInstr, eq] at run
+      subst t
+      exact bind x hx
     case phi ty inc =>
-      obtain ⟨⟨p, src⟩, hp, ⟨v, l⟩, hv, eq⟩ := fact
+      obtain ⟨s, hp, rest⟩ := fact
+      cases s <;> simp [Option.bind_eq_some_iff] at rest
+      obtain ⟨v, ⟨l, hv⟩, eq⟩ := rest
       have hs := h.2
       rw [hp] at hs
       obtain ⟨z, hz, fitz⟩ := operand hs.2 eq
@@ -1804,16 +1884,32 @@ theorem advance_sound (h : Valid r a)
   · intro m hm
     rw [hm] at run
     exact result h run
-  · cases eq : st.body <;> simp only [advance, eq, Snapshot] <;> try trivial
-    rw [eq] at run
-    have hp := phi_preserves_source run
-    have hs := h.2
-    cases src : a.source with
-    | none => trivial
-    | some pair =>
-      rw [src] at hs
-      have pred := congrArg Rt.pred hp
-      exact ⟨pred.trans hs.1, hp.symm ▸ hs.2⟩
+  · cases eq : st.body <;> simp only [advance, eq, nextSource, Snapshot] <;> try trivial
+    case checked =>
+      rw [eq] at run
+      exact checked_sound h.1 run
+    case phi =>
+      rw [eq] at run
+      have hp := phi_preserves_source run
+      have hs := h.2
+      cases src : a.source with
+      | none => trivial
+      | some s =>
+        cases s <;> try trivial
+        rw [src] at hs
+        have pred := congrArg Rt.pred hp
+        exact ⟨pred.trans hs.1, hp.symm ▸ hs.2⟩
+    case extractvalue =>
+      rw [eq] at run
+      simp [applyInstr, Option.bind_eq_some_iff] at run
+      obtain ⟨_, _, rfl⟩ := run
+      have hs := h.2
+      cases src : a.source with
+      | none => trivial
+      | some s =>
+        cases s <;> try trivial
+        rw [src] at hs
+        cases st.result <;> exact hs
 
 /-- A comparison is available only through the immediately following
 terminator. A later write (even to a different name) forgets it. -/
@@ -2118,7 +2214,7 @@ def replay (cs : Plan) (p : String) (term : Term) (a : State) (g : Option Test) 
   | [] => exitOK cs p a.regs g term
   | st :: rest => replay cs p term (transfer cs a st) (testOf a st) rest
 
-def start (d : Cut) : State := ⟨d.regs, some (d.pred, d.regs)⟩
+def start (d : Cut) : State := ⟨d.regs, some (.phi d.pred d.regs)⟩
 
 def checkPlan (fn : Fn) (cs : Plan) : Bool :=
   arrives cs "" "entry" (fn.params.map fun p => (p.1, none)) &&
@@ -2307,7 +2403,7 @@ private theorem next_sound (resolve : Resolve) (ok : checkPlan fn cs = true)
               split
               · subst m; simpa [Rt.get, Rt.set] using hv
               · rename_i ne; rw [other _ ne]; exact h.1 m
-          · cases name <;> simp [transfer, outside, advance, Snapshot]
+          · cases name <;> simp [transfer, outside, advance, nextSource, Snapshot]
         have unitResult (noRet : c.ret = none) : Inv fn cs (resume f rest f.rt) := by
           refine ⟨same, transfer cs a ⟨name, .call c⟩, none, ⟨?_, ?_⟩, trivial, tail⟩
           · cases name with
@@ -2318,7 +2414,7 @@ private theorem next_sound (resolve : Resolve) (ok : checkPlan fn cs = true)
               split
               · cases eq : c.callee <;> simp [callValue, eq, noRet, satisfies]
               · exact h.1 m
-          · cases name <;> simp [transfer, outside, advance, Snapshot]
+          · cases name <;> simp [transfer, outside, advance, nextSource, Snapshot]
         cases target : c.callee <;> try exact failed _
         rename_i n
         intro res fits

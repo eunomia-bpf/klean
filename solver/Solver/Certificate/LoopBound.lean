@@ -127,7 +127,7 @@ def initial : Visit := ⟨"", "entry", [], 0⟩
 def cost (v : Visit) (b : Block) := v.spent + b.body.length + 1
 
 def expand (v : Visit) (b : Block) : List Visit :=
-  let out := b.body.foldl advance ⟨v.regs, some (v.pred, v.regs)⟩
+  let out := b.body.foldl advance ⟨v.regs, some (.phi v.pred v.regs)⟩
   (successors out.regs b.term).map fun dst => ⟨b.label, dst, out.regs, cost v b⟩
 
 def explore (fn : Fn) : Nat → Nat → List Visit → Option Nat
@@ -252,7 +252,7 @@ private theorem explore_sound {fn : Fn} {fuel peak limit : Nat} {pending : List 
         cases Option.some.inj (found.symm.trans hit)
         have body := (Bool.and_eq_true_iff.mp
           (List.all_eq_true.mp inside b (List.mem_of_find?_eq_some found))).2
-        have valid : Valid (r.arrive u.pred) ⟨u.regs, some (u.pred, u.regs)⟩ := ⟨hr, rfl, hr⟩
+        have valid : Valid (r.arrive u.pred) ⟨u.regs, some (.phi u.pred u.regs)⟩ := ⟨hr, rfl, hr⟩
         rw [show limit - u.spent = limit - cost u b + b.body.length + 1 by
           unfold cost at *; omega]
         apply block_sound valid

@@ -70,6 +70,16 @@ the dividend is zero, the divisor is a unit (1 or signed −1), or both
 operands are constants and the divisor divides the dividend. Other cases
 remain inconclusive, even if both dividend endpoints are divisible.
 
+For signed and unsigned `llvm.*.with.overflow` addition, subtraction and
+multiplication, both inputs must be defined words. Even on overflow,
+field 0 lies in `[0, 2^w - 1]` for the positive operand width `w` and
+field 1 lies in `[0, 1]`. The checker keeps the pair name and width in
+`Reduced.State.source` through consecutive `extractvalue` instructions in
+the same block. Only projections from that pair yield scalar bounds.
+At a block entry, `Reduced.start` uses the predecessor snapshot instead.
+Run `python3 tests/summary/overflow_pair.py` to replay a branch on the
+flag and a caller using the returned low bits.
+
 For unsigned division, replay divides the smallest dividend by the largest
 divisor for the lower bound and the largest dividend by the smallest divisor
 for the upper bound. A remainder is at most the dividend and strictly below

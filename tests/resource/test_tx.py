@@ -47,6 +47,11 @@ UNITS = {
                      + call("deeper") + DEC + "  br label %out\nout:\n  ret void\n")
             + define("grows", "  br label %loop\nloop:\n" + INC
                      + "  br i1 %c, label %loop, label %out\nout:\n  ret void\n")
+            # Callers of unbounded recursion keep their net change.
+            + straight("over", call("deeper"), INC, call("deeper"), DEC)
+            # Releasing before each recursion has no finite requirement.
+            + define("drains", "  br i1 %c, label %more, label %out\nmore:\n" + DEC
+                     + call("drains") + "  br label %out\nout:\n  ret void\n")
             + straight("twice", call("either")),
     "b.ll": straight("either", INC),
     "c.ll": straight("either"),
@@ -103,8 +108,11 @@ class ResourceTest(unittest.TestCase):
             "weighted": (0, 512, [0]), "again": (0, 1, [0]),
             "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0]),
             "namesake": (0, 0, [0])})
+        self.assertEqual(
+            {f["name"]: (f["req"], f["deltas"]) for f in report["net_only"]},
+            {"deeper": (0, [0]), "over": (0, [0])})
         self.assertEqual(report["stats"]["unsummarized"], {
-            "unmodeled counter update": 14, "callee without summary": 2, "unbounded height": 1,
+            "unmodeled counter update": 14, "callee without summary": 3, "unbounded height": 2,
             "no fixed point": 1})
 
     def test_root_underflow(self):

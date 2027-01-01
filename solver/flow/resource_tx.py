@@ -306,6 +306,44 @@ def infer(rows, graph, limit):
                 rows[i].update(active=active, open=opened)
 
 
+def infer_net(rows, graph, limit, blocked):
+    """Requirement and net change for functions without a bounded summary.
+
+    Peaks are fixed at zero, so recursion which holds the counter converges.
+    Rows in `blocked` were rejected by the scan and are never summarized.
+    """
+    summaries = {i: (r["summary"][0], 0, r["summary"][2])
+                 for i, r in enumerate(rows) if "summary" in r}
+    for members in tarjan(graph):
+        inside = set(members)
+        if any(i in summaries or i in blocked for i in members) or any(
+                j not in inside and j not in summaries for i in members for j in graph[i]):
+            continue
+        summaries.update((i, (0, 0, ())) for i in members)
+        heights = {}
+        # A large component needs a round per link of its longest call chain.
+        for _ in range(len(members) + limit + 2):
+            changed = False
+            for i in members:
+                found = explore(rows[i]["blocks"], summaries, limit)
+                if found is None:
+                    break
+                (req, _, deltas), heights[i] = found
+                changed |= (req, 0, deltas) != summaries[i]
+                summaries[i] = req, 0, deltas
+            if found is None or not changed:
+                break
+        if found is None or changed:
+            for i in members:
+                del summaries[i]
+            continue
+        opened = any(rows[i]["open"] or any(rows[j]["open"] for j in graph[i]) for i in members)
+        active = any(kind != "call" or (j not in inside and rows[j]["active"])
+                     for i in members for block in rows[i]["blocks"] for kind, j in block["acts"])
+        for i in members:
+            rows[i].update(net=summaries[i], heights=heights[i], open=opened, active=active)
+
+
 def category(row):
     req, _, deltas = row["summary"]
     if not deltas:
@@ -329,7 +367,7 @@ def render_fn(row, keys):
             return ".need"
         return f".{kind} {keys[callee] if kind == 'call' else callee}"
 
-    req, peak, deltas = row["summary"]
+    req, peak, deltas = row.get("summary") or row["net"]
     blocks = ", ".join(
         f'⟨[{", ".join(act(*a) for a in b["acts"])}], {b["succ"]}, '
         f'{str(b["ret"]).lower()}, {ints(h)}⟩'
@@ -337,44 +375,70 @@ def render_fn(row, keys):
     return f"⟨⟨{req}, {peak}, {ints(deltas)}⟩, [{blocks}]⟩"
 
 
-def render(rows, keys):
-    order = list(keys)
-    parts, proofs = [], []
+def closure(rows, roots):
+    """`roots` and everything they call: the table `checkNet` needs."""
+    seen, todo = set(roots), list(roots)
+    while todo:
+        for block in rows[todo.pop()]["blocks"]:
+            for kind, j in block["acts"]:
+                if kind == "call" and j not in seen:
+                    seen.add(j)
+                    todo.append(j)
+    return {i: k for k, i in enumerate(sorted(seen))}
 
-    def tree(lo, hi):
-        if hi - lo == 1:
-            return f"(.leaf {lo} {render_fn(rows[order[lo]], keys)})"
-        mid = (lo + hi) // 2
-        return f"(.fork {mid} {tree(lo, mid)}\n{tree(mid, hi)})"
 
-    def split(lo, hi):
-        if hi - lo <= 64:
-            parts.append(f"def part{lo} : Tree := {tree(lo, hi)}")
-            proofs.append(f"theorem pass{lo} : checkPart graph part{lo} = true := by decide +kernel")
-            return f"part{lo}", f"pass{lo}"
-        mid = (lo + hi) // 2
-        a, ha = split(lo, mid)
-        b, hb = split(mid, hi)
-        return f"(.fork {mid} {a} {b})", f"(combine {mid} {ha} {hb})"
+def render(rows, keys, net={}):
+    parts = []
 
-    graph, proof = split(0, len(order))
+    def table(keys, part, whole, check, join):
+        order, proofs = list(keys), []
+
+        def tree(lo, hi):
+            if hi - lo == 1:
+                return f"(.leaf {lo} {render_fn(rows[order[lo]], keys)})"
+            mid = (lo + hi) // 2
+            return f"(.fork {mid} {tree(lo, mid)}\n{tree(mid, hi)})"
+
+        def split(lo, hi):
+            if hi - lo <= 64:
+                parts.append(f"def {part}{lo} : Tree := {tree(lo, hi)}")
+                proofs.append(f"theorem {part}Pass{lo} : {check}Part {whole} {part}{lo} = true "
+                              ":= by decide +kernel")
+                return f"{part}{lo}", f"{part}Pass{lo}"
+            mid = (lo + hi) // 2
+            a, ha = split(lo, mid)
+            b, hb = split(mid, hi)
+            return f"(.fork {mid} {a} {b})", f"({join} {mid} {ha} {hb})"
+
+        top, proof = split(0, len(order))
+        parts.extend([f"def {whole} : Tree := {top}", *proofs,
+                      f"theorem {whole}Checked : {check} {whole} = true := {proof}"])
+
+    table(keys, "part", "graph", "check", "combine")
+    parts.append("theorem replay (f : Nat) : Verified graph f := verified graphChecked f")
+    names = ["replay"]
+    if net:
+        table(net, "netPart", "netGraph", "checkNet", "combineNet")
+        names.append("netGraphChecked")
+    audits = "".join(f"""  unless Klean.constantOk (← Lean.getEnv) ``{name} do
+    throwError "resource summary audit failed"
+""" for name in names)
     return "\n".join(["""import Solver.Resource.FlowLift
+import Solver.Resource.Net
 import Solver.AxiomGate
 open Solver.Resource
 set_option maxRecDepth 100000
-set_option maxHeartbeats 0""", *parts, f"def graph : Tree := {graph}", *proofs,
-        f"theorem checked : check graph = true := {proof}",
-        "theorem replay (f : Nat) : Verified graph f := verified checked f", """
+set_option maxHeartbeats 0""", *parts, f"""
 run_meta do
-  unless Klean.constantOk (← Lean.getEnv) ``replay do
-    throwError "resource summary audit failed"
-"""])
+{audits}"""])
 
 
 def analyze(paths, rules, resource, limit, flags=0):
     rows = [r for unit, path in paths for r in scan(unit, path, rules, resource, flags)]
     graph = resolve(rows)
+    blocked = {i for i, row in enumerate(rows) if row["reason"]}
     infer(rows, graph, limit)
+    infer_net(rows, graph, limit, blocked)
     keys = {}
     for i, row in enumerate(rows):
         if "summary" in row:
@@ -414,14 +478,16 @@ def main():
         ap.error("no function has a summary")
     args.out_dir.mkdir(parents=True, exist_ok=True)
     source = args.out_dir / "ResourceReplay.lean"
-    source.write_text(render(rows, keys))
+    unbounded = [i for i, r in enumerate(rows) if "net" in r]
+    source.write_text(render(rows, keys, closure(rows, unbounded)))
     if not args.propose_only:
         subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true",
                         str(source.resolve())], cwd=ROOT, check=True)
     certified = [rows[i] for i in keys if rows[i]["unit"] != "*"]
     defined = [r for r in rows if r["unit"] != "*"]
     active = [r for r in certified if r["active"]]
-    roots = {name: [r.get("summary", [None])[0] for r in defined if r["name"] == name]
+    net = [rows[i] for i in unbounded if rows[i]["unit"] != "*"]
+    roots = {name: [(r.get("summary") or r.get("net") or [None])[0] for r in defined if r["name"] == name]
              for name in args.root}
     rejected = sorted(name for name, reqs in roots.items() if reqs != [0])
     stats = dict(
@@ -431,6 +497,8 @@ def main():
         without_assumed_callees=sum(not r["open"] for r in certified),
         active_without_assumed_callees=sum(not r["open"] for r in active),
         unsummarized=dict(Counter(r["reason"] for r in defined if "summary" not in r)),
+        net_only=len(net), net_only_categories=dict(Counter(
+            category(dict(summary=r["net"])) for r in net if r["active"])),
         rejected_roots=rejected, replayed=not args.propose_only)
     if args.json:
         listing = [dict(key=k, unit=rows[i]["unit"], name=rows[i]["name"],
@@ -438,7 +506,11 @@ def main():
                         deltas=rows[i]["summary"][2], active=rows[i]["active"],
                         assumed_callees=rows[i]["open"])
                    for i, k in keys.items() if rows[i]["unit"] != "*"]
-        args.json.write_text(json.dumps(dict(stats=stats, functions=listing), indent=1))
+        # Underflow freedom and net change only: these have no peak.
+        unpeaked = [dict(unit=r["unit"], name=r["name"], req=r["net"][0], deltas=r["net"][2],
+                         active=r["active"], assumed_callees=r["open"]) for r in net]
+        args.json.write_text(json.dumps(
+            dict(stats=stats, functions=listing, net_only=unpeaked), indent=1))
     print(json.dumps(stats))
     return 1 if rejected else 0
 

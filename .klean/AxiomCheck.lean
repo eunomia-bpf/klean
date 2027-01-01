@@ -1795,6 +1795,8 @@ run_meta do
     ``Solver.Resource.Nested.reachable,
     ``Solver.Resource.Nested.sound,
     ``Solver.Resource.Nested.verified,
+    ``Solver.Resource.combineNet,
+    ``Solver.Resource.soundNet,
     ``Solver.Resource.counter_valid,
     ``Solver.Resource.Shared.Steps.trans,
     ``Solver.Resource.Shared.Split.safe,

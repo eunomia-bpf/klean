@@ -35,12 +35,15 @@ local = {
             uses_soft="external_call"),
     **named("collide", step="closed", collides="external_call", uses_shared="external_call"),
     **named("twin", shared="closed"),
+    **named("scalars", bounds="closed", bits="closed", same="closed", frozen="closed",
+            zero_poison="not_closed", min_poison="not_closed", flag_open="not_closed",
+            frozen_undef="unsupported_instruction", assumes="external_call"),
 }
 
 data, status = run()
 assert status == local, status
 coverage = data["coverage"]
-assert coverage["ClosedForProperty"] == coverage["ConditionallyMachineVerified"] == 12, coverage
+assert coverage["ClosedForProperty"] == coverage["ConditionallyMachineVerified"] == 16, coverage
 assert data["closed_over_linked_definitions"] == 0, data
 
 # Linking closes the unit-crossing chains, but only conditionally.
@@ -49,8 +52,8 @@ assert status == {**local,
                   **named("user", uses_twice="closed", outer="closed", uses_via="closed"),
                   **named("collide", collides="link_name_collision")}, status
 coverage = data["coverage"]
-assert coverage["ClosedForProperty"] == 12, coverage
-assert coverage["ConditionallyMachineVerified"] == 15, coverage
+assert coverage["ClosedForProperty"] == 16, coverage
+assert coverage["ConditionallyMachineVerified"] == 19, coverage
 assert {row["name"] for row in data["functions"] if row.get("linked")} == \
     {"uses_twice", "outer", "uses_via"}, data["functions"]
 print("call closure ok")

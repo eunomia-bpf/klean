@@ -1,4 +1,4 @@
-"""Replay write exclusion and scalar port exchanges in linked ELF64 files."""
+"""Replay write exclusion, store footprints and scalar port exchanges in linked ELF64 files."""
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
@@ -66,10 +66,66 @@ def propose(elf, ranges, path):
             if addr == end and parts[-1][0] in (0xc3, 0xe9, 0xeb):
                 print(pc, *map(len, parts), file=out)
                 proposals[pc, size] = parts
-    return proposals, ports
+    # TEST AL, imm8 followed by a short backward JE. Lean recovers both
+    # instructions and the mask from the loaded segment.
+    gates = {pc: raw[1] for pc, raw in insns.items()
+             if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
+             and len(branch := insns.get(pc + 2, b"")) == 2
+             and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
+    return proposals, ports, gates
 
 
-def replay_ports(elf, work, candidates):
+def replay_serial(elf, work, candidates, gates, rows):
+    """Check reusable fragments, without inferring calls between their sites."""
+    outputs = {pc for pc, raw in candidates.items() if raw == b"\xee"}
+    report = dict(property="Exact polled byte stream at linked instruction entries",
+                  unit="distinct byte OUT via DX, under driver invocation",
+                  tiers=dict(Extracted=len(outputs), LocallyCertified=0,
+                             ConditionallyMachineVerified=0, ClosedForProperty=0))
+    if not outputs or not gates:
+        return report
+    maps = translated.layout(elf.read_bytes())
+    if maps is None:
+        return report
+    header, loads, _ = maps
+    if not (work / "ElfData.olean").exists():
+        translated.compile_image(elf, work, header, loads)
+    proof = work / "SerialReplay.lean"
+    batches = []
+    with proof.open("w") as out:
+        print("import ElfData\nimport Solver.EndToEnd.SerialTrace\nimport Solver.AxiomGate", file=out)
+        print("open Solver.EndToEnd.SerialTrace", file=out)
+        for j, (_, va, _, size, _, flags) in enumerate(loads):
+            if not flags & 1:
+                continue
+            inputs = [pc for pc in rows if va <= pc < va + size and candidates[pc] == b"\xec"]
+            writes = [pc for pc in rows if va <= pc < va + size and pc in outputs]
+            tests = [(pc, mask) for pc, mask in sorted(gates.items()) if va <= pc <= va + size - 4]
+            if not inputs or not writes or not tests:
+                continue
+            name = f"serial{j}"
+            checks = ", ".join(f"⟨{pc}, {mask}⟩" for pc, mask in tests)
+            print(f"def inputs{j} : List Nat := {inputs}", file=out)
+            print(f"def outputs{j} : List Nat := {writes}", file=out)
+            print(f"def gates{j} : List Gate := [{checks}]", file=out)
+            print(f"theorem {name} : ∀ rx ∈ inputs{j}, ∀ tx ∈ outputs{j}, ∀ g ∈ gates{j}, "
+                  f"Receipt binary ⟨{header[0]}, virt⟩ rx tx g :=", file=out)
+            print(f"  batch virtParsed virt{j}Valid virt{j}Mem "
+                  "(by decide +kernel) (by decide +kernel) (by decide +kernel)", file=out)
+            print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                  'throwError "serial replay audit failed"', file=out)
+            batches.append(dict(inputs=list(map(hex, inputs)), outputs=list(map(hex, writes)),
+                                tests={hex(pc): mask for pc, mask in tests}, theorem=name))
+    translated.check_proof(work, proof)
+    count = len({pc for batch in batches for pc in batch["outputs"]})
+    report["tiers"].update(LocallyCertified=count, ConditionallyMachineVerified=count,
+                           ClosedForProperty=count)
+    report.update(batches=batches, proof_sha256=digest(proof),
+                  image_proof_sha256=digest(work / "ElfData.lean"))
+    return report
+
+
+def replay_ports(elf, work, candidates, gates):
     spans = work / "ports.txt"
     spans.write_text("".join(f"{pc} {len(bs)}\n" for pc, bs in sorted(candidates.items())))
     lines = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Ports.lean",
@@ -92,9 +148,7 @@ def replay_ports(elf, work, candidates):
             raw, direction, width, port = fields
             if candidates[pc] != bytes(raw):
                 raise ValueError("inconsistent port window")
-            size = {1: "byte", 2: "word", 4: "dword"}[width]
-            imm = "none" if port is None else f"some {port}"
-            op = f"\u27e8.{direction}, .{size}, {imm}\u27e9"
+            op = translated.port_instruction(direction, width, "dx" if port is None else port)
             name = f"port{len(rows)}"
             print(f"theorem {name} : Receipt {pc} {raw} {op} := "
                   "replay (by rfl) (by decide +kernel) (by decide +kernel)", file=out)
@@ -111,27 +165,40 @@ def replay_ports(elf, work, candidates):
     receipts = work / "ports.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows.values()))
     count = len(rows)
-    return dict(property="Scalar port retirement iff the register bank accepts the exact request",
-                unit="distinct disassembled scalar IN or OUT address", layout_checked=bool(lines),
-                receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-                directions=Counter(row["direction"] for row in rows.values()),
-                widths=Counter(row["width"] for row in rows.values()),
-                rejected=rejected,
-                tiers=dict(Extracted=len(candidates), LocallyCertified=count,
-                           ConditionallyMachineVerified=count, ClosedForProperty=count))
+    report = dict(property="Scalar port retirement iff the register bank accepts the exact request",
+                  unit="distinct disassembled scalar IN or OUT address", layout_checked=bool(lines),
+                  receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+                  serial=replay_serial(elf, work, candidates, gates, rows),
+                  directions=Counter(row["direction"] for row in rows.values()),
+                  widths=Counter(row["width"] for row in rows.values()),
+                  rejected=rejected,
+                  tiers=dict(Extracted=len(candidates), LocallyCertified=count,
+                             ConditionallyMachineVerified=count, ClosedForProperty=count))
+    return report, rows.values()
 
 
-def replay(elf, work):
+def replay(elf, work, *, ports_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
-    ranges = inventory(elf)
+    ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, ports = propose(elf, ranges, spans)
+    proposals, ports, gates = propose(elf, ranges, spans)
+    if ports_only:
+        port_report, exchanges = replay_ports(elf, work, ports, gates)
+        _, port_report["translated"], _ = translated.replay(
+            elf, work, ranges, [], digest, exchanges, len(ports))
+        report = dict(elf_sha256=original, ports=port_report)
+        report["ports"]["trace"] = translated.port_trace(elf, work, report["ports"], digest)
+        if digest(elf) != original:
+            raise ValueError("ELF changed during port replay")
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     pending = len(ranges) - len(proposals)
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
     rows = []
+    writes = {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
@@ -139,10 +206,16 @@ def replay(elf, work):
               "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
         for line in result.splitlines():
-            pc, (linear, (bounded, chunks)) = json.loads(line)
+            pc, (kind, (detail, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
             key = pc, len(raw)
+            if kind == "writes":
+                if proposals[key] != parts or key in writes:
+                    raise ValueError("inconsistent store proposal")
+                writes[key] = detail, chunks
+                continue
+            linear, bounded = kind, detail
             if proposals.pop(key) != parts:
                 raise ValueError("disassembly disagrees with executable load bytes")
             name = f"block{len(rows)}"
@@ -170,20 +243,25 @@ def replay(elf, work):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
+    write_report = replay_writes(elf, work, ranges, writes)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
-    instruction_fetch = translated.replay(elf, work, ranges, rows, digest)
-    port_report = replay_ports(elf, work, ports)
+    port_report, exchanges = replay_ports(elf, work, ports, gates)
+    instruction_fetch, port_report["translated"], interleaved = translated.replay(
+        elf, work, ranges, rows, digest, exchanges, len(ports))
     if digest(elf) != original:
         raise ValueError("ELF changed during replay")
     receipts = work / "linked.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-                  translated=instruction_fetch,
+                  translated=instruction_fetch, writes=write_report, interleaved=interleaved,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
                   tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
                              ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+    port_report["trace"] = translated.port_trace(elf, work, port_report, digest)
+    if digest(elf) != original:
+        raise ValueError("ELF changed during trace replay")
     report["pointers"] = pointers.replay(elf, work, ranges, rows, original)
     report["ports"] = port_report
     steps = [row["steps"] for row in rows if "steps" in row]
@@ -196,9 +274,48 @@ def replay(elf, work):
     return report
 
 
+def replay_writes(elf, work, ranges, candidates):
+    raw = elf.read_bytes()
+    loads, header = pointers.load_map(raw, elf)
+    _, symbols = pointers.inventory(raw, {})
+    proof = work / "Writes.lean"
+    rows = []
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedWrites\nimport Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedWrites",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 8192", *header, sep="\n", file=out)
+        for key, (stores, chunks) in candidates.items():
+            pc, size = key
+            text = pointers.locate(loads, pc, size)
+            if not text or not text[2] & 1 or key not in symbols:
+                continue
+            segment, off, _ = text
+            table, slot = symbols[key]
+            name = f"writes{len(rows)}"
+            print(f"theorem {name} : Receipt binary image ⟨{table}, {slot}, {pc}, "
+                  f"{chunks}, {stores}⟩ := replay parsed ok{segment} mem{segment} "
+                  "(by decide +kernel)", file=out)
+            print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                  'throwError "store audit failed"', file=out)
+            rows.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]),
+                             table=table, symbol=slot, offset=off, widths=list(map(len, chunks)),
+                             stores=stores, bytes=raw[off:off+size].hex(), theorem=name, residual=[]))
+    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    receipts = work / "writes.jsonl"
+    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    return dict(property="Sequential data write footprints through return or direct jump",
+                unit="distinct nonempty STT_FUNC range", receipts_sha256=digest(receipts),
+                proof_sha256=digest(proof), store_widths=Counter(w for r in rows for w in r["stores"]),
+                tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
+                           ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
+    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))

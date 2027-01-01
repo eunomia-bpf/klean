@@ -215,14 +215,14 @@ private theorem pushed {g : Graph} {peak : Nat} {base nr : Val} {a : Cpu} {c : C
     first | exact safe.1 | exact safe.2
 
 set_option maxHeartbeats 1500000 in
-theorem advance {g : Graph} {peak : Nat} {base : Val} {trap : Bool} {c : Ctx}
-    (a : Cpu) (i : Action) (n : Nat) (h : ready g base a (some c))
+theorem advanceFrom {g : Graph} {peak : Nat} {base : Val} {trap : Bool} {c : Ctx}
+    (a : Cpu) (i : Action) (n : Nat) (live : a.stopped = false)
+    (sp : a.regs.get .rsp = base + c.1) (keep : intact base a.mem c.2)
     (run : i ≠ .syscall) (legal : i.op.lockIllegal = false)
     (ok : allowed peak trap c (a.rip + BitVec.ofNat 64 n) i = true)
     (edges : linked g c (a.rip + BitVec.ofNat 64 n) i = true) :
     let b := X86.step ⟨i.op, n⟩ a
     preserves base peak a.mem b.mem ∧ ready g base b (update c (a.rip + BitVec.ofNat 64 n) i) := by
-  obtain ⟨live, _, sp, keep⟩ := h
   have refl : preserves base peak a.mem a.mem := fun _ _ => rfl
   cases i with
   | syscall => contradiction
@@ -314,6 +314,15 @@ theorem advance {g : Graph} {peak : Nat} {base : Val} {trap : Bool} {c : Ctx}
         List.isEmpty_cons, Bool.false_eq_true, List.tail_cons]
       refine ⟨refl, live, by simpa using edges, ?_, fun s hs => keep s (List.mem_cons_of_mem _ hs)⟩
       simp [Cpu.setReg, sp, BitVec.add_assoc]
+
+theorem advance {g : Graph} {peak : Nat} {base : Val} {trap : Bool} {c : Ctx}
+    (a : Cpu) (i : Action) (n : Nat) (h : ready g base a (some c))
+    (run : i ≠ .syscall) (legal : i.op.lockIllegal = false)
+    (ok : allowed peak trap c (a.rip + BitVec.ofNat 64 n) i = true)
+    (edges : linked g c (a.rip + BitVec.ofNat 64 n) i = true) :
+    let b := X86.step ⟨i.op, n⟩ a
+    preserves base peak a.mem b.mem ∧ ready g base b (update c (a.rip + BitVec.ofNat 64 n) i) :=
+  advanceFrom a i n h.1 h.2.2.1 h.2.2.2 run legal ok edges
 
 def platform : Platform := { LinkedLeaf.platform with ControlState := Option Ctx }
 abbrev State := MachineState platform

@@ -98,6 +98,7 @@ import Solver.Isa.Jit.Elf
 import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedGraph
 import Solver.EndToEnd.TranslatedBlock
+import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -278,6 +279,10 @@ open Lean
     ``Solver.EndToEnd.TranslatedBlock.runs,
     ``Solver.EndToEnd.TranslatedBlock.relocated,
     ``Solver.EndToEnd.TranslatedBlock.replay,
+    ``Solver.EndToEnd.LinkedBlock.Good.shared,
+    ``Solver.EndToEnd.LinkedBlock.Closed.interleaved,
+    ``Solver.EndToEnd.LinkedBlock.Receipt.interleaved,
+    ``Solver.EndToEnd.LinkedBlock.keeps_poke,
     ``Solver.EndToEnd.Boot.reach_split,
     ``Solver.EndToEnd.Boot.boot_safety,
     ``Solver.EndToEnd.Boot.elf_boot_safety,
@@ -452,6 +457,7 @@ open Lean
     ``Solver.Core.View.product_sound,
     ``Solver.Core.dischargeAssumption,
     ``Solver.Core.contract_discharge_sound,
+    ``Solver.Core.ContractSatisfied.weaken,
     ``Solver.Core.semantic_certificate_compose,
     ``Solver.Machine.DMA.control_frame,
     ``Klean.Llvm.Effect.runFn_of_frame,
@@ -1397,3 +1403,11 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} submachine statements)"
+  let cs := [``Solver.CallGraph.Returns.verified,
+    ``Solver.CallGraph.Returns.supplies,
+    ``Solver.CallGraph.Returns.selected,
+    ``Solver.CallGraph.Returns.stable,
+    ``Solver.CallGraph.Returns.linked]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} return summary statements)"

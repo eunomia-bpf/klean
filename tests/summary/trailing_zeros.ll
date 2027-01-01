@@ -26,7 +26,7 @@ no:
   ret i1 false
 }
 
-define internal i8 @defined_zero(i8 %input) {
+define internal i8 @defined_trailing_zero(i8 %input) {
 entry:
   %zeros = call i8 @llvm.cttz.i8(i8 %input, i1 false)
   ret i8 %zeros

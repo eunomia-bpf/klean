@@ -39,7 +39,9 @@ def main():
     _, functions, bindings, graph = rp.inventory([path])
     posts, plans, ranks = rp.analyze(functions, bindings, graph)
     names = {fn["name"]: i for i, fn in enumerate(functions)}
-    dep, root, zero = (names[n] for n in ("alignment_count", "shift_by_alignment", "defined_zero"))
+    dep, root = names["alignment_count"], names["shift_by_alignment"]
+    zero = names["defined_trailing_zero"]
+    assert plans[dep].cuts["entry", "count"]["%offset"] == rp.Span(13, 20)
     assert posts[dep] == rp.Span(0, 4) and posts[zero] == rp.Span(0, 8)
     assert rp.infer(functions[root]) is None
     selected = rp.dispatch(root, functions, bindings, posts, plans)
@@ -58,9 +60,13 @@ def main():
         reject(functions, {**selected, dep: replace(selected[dep], post=post)})
     reject(functions, {zero: replace(plans[zero], post=rp.Span(0, 7))})
 
-    for operand in ("0", "poison", "32"):
+    for operand, expected in (("0", None), ("poison", None), ("32", rp.Span(5, 5))):
         changed = list(rp.extract.iter_functions(source.replace("i8 %offset,", f"i8 {operand},")))
+        plan = rp.propose(changed[dep], {}, {})
+        assert plan.post == expected
         reject(changed, selected)
+        if expected is None:
+            reject(changed, {dep: replace(plan, post=rp.WORD)})
     changed = list(rp.extract.iter_functions(source.replace("i1 false)", "i1 true)")))
     assert rp.propose(changed[zero], {}, {}).post is None
     reject(changed, {zero: replace(plans[zero], post=rp.WORD)})

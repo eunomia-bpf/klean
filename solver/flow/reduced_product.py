@@ -60,7 +60,7 @@ class Span:
 
 
 WORD = Span()
-# ctlz and cttz may produce poison on zero, so it is not a total intrinsic.
+# Both zero-count intrinsics can produce poison on zero.
 ZERO_COUNT = re.compile(r"llvm\.(ctlz|cttz)\.i([1-9]\d*)")
 TOTAL_INTRINSIC = re.compile(r"llvm\.(fsh[lr]|[us]m(?:in|ax)|[us](?:add|sub)\.sat|ctpop|bitreverse|bswap)\.i([1-9]\d*)")
 SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "ashr", "lshr",

@@ -21,3 +21,5 @@ example : (ScalarOp.count .trailing).eval 8 [.word 256, .word 1] = some .poison 
 example : trailing (some ⟨1, 255⟩) 2 = none := rfl
 example : scalarTransfer [] 8 (.count .trailing) [.poison, .int 1 0] = none := rfl
 example : scalarTransfer [] 8 (.count .trailing) [.null] = none := rfl
+example : scalarTransfer [("f", some ⟨0, 0⟩)] 8 (.count .trailing) [.null, .reg "f"] = none := rfl
+example : scalarTransfer [] 1 (.count .trailing) [.int 1 1, .int 1 1] = exactWord 0 := rfl

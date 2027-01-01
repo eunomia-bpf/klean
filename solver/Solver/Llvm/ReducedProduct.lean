@@ -998,12 +998,14 @@ theorem Span.trailingZeros_sound {s : Span} {flag : Int} {v : Scalar}
 
 def scalarTransfer (e : Env) (w : Nat) (op : ScalarOp) (args : List Val) : Value :=
   match op, args with
-  | .count .leading, [u, .int _ flag] => do
+  | .count kind, [u, .int _ flag] => do
     let a ← read e w u
     let s := clip w a
     guard (flag = 0 ∨ flag = 1 ∧ 0 < s.lo)
-    return some (s.leadingZeros w)
-  | .count .leading, _ => none
+    match kind with
+    | .leading => return some (s.leadingZeros w)
+    | .trailing => return some (s.trailingZeros w)
+    | .population => none
   | .limit signed high, [u, v] => do
     let a ← read e w u
     let b ← read e w v
@@ -1013,13 +1015,7 @@ def scalarTransfer (e : Env) (w : Nat) (op : ScalarOp) (args : List Val) : Value
   | .count .population, [u] => do
     let a ← read e w u
     return some ((clip w a).population w)
-  | .count .population, _ => none
-  | .count .trailing, [u, .int _ flag] => do
-    let a ← read e w u
-    let s := clip w a
-    guard (flag = 0 ∨ flag = 1 ∧ 0 < s.lo)
-    return some (s.trailingZeros w)
-  | .count .trailing, _ => none
+  | .count _, _ => none
   | _, _ => do
     guard (totalScalar op && args.all fun v => (read e w v).isSome)
     some none
@@ -1207,18 +1203,20 @@ theorem scalarTransfer_sound {op : ScalarOp} {args : List Val} {xs : List Scalar
     ∃ x, v = .word x ∧ fit x b := by
   unfold scalarTransfer at fact
   split at fact
-  · rename_i _ bits flag
+  · rename_i kind _ bits flag
     simp [guard, failure, Option.bind_eq_some_iff] at fact
-    obtain ⟨_, hu, ok, rfl⟩ := fact
+    obtain ⟨a, hu, ok, result⟩ := fact
     obtain ⟨_, eu, fu⟩ := operand h hu
     have ef : evalScalar r w (.int bits flag) = some (.word (mask w flag)) := rfl
     simp [List.mapM_cons, eu, ef] at inputs
     subst xs
-    refine Span.leadingZeros_sound (clip_sound fu w) ?_ run
-    by_cases hf : flag = 0
-    · exact .inl hf
-    · exact .inr ⟨(ok hf).1, Nat.pos_of_ne_zero (ok hf).2⟩
-  · contradiction
+    have valid : flag = 0 ∨ flag = 1 ∧ 0 < (clip w a).lo := by
+      by_cases hf : flag = 0
+      · exact .inl hf
+      · exact .inr ⟨(ok hf).1, Nat.pos_of_ne_zero (ok hf).2⟩
+    cases kind <;> cases result
+    · exact Span.leadingZeros_sound (clip_sound fu w) valid run
+    · exact Span.trailingZeros_sound (clip_sound fu w) valid run
   · rename_i signed high _ _
     simp [Option.bind_eq_some_iff] at fact
     obtain ⟨_, hu, _, hv, rfl⟩ := fact
@@ -1238,18 +1236,6 @@ theorem scalarTransfer_sound {op : ScalarOp} {args : List Val} {xs : List Scalar
     subst xs
     cases run
     exact ⟨_, rfl, Span.population_sound _ fu⟩
-  · contradiction
-  · rename_i _ bits flag
-    simp [guard, failure, Option.bind_eq_some_iff] at fact
-    obtain ⟨_, hu, ok, rfl⟩ := fact
-    obtain ⟨_, eu, fu⟩ := operand h hu
-    have ef : evalScalar r w (.int bits flag) = some (.word (mask w flag)) := rfl
-    simp [List.mapM_cons, eu, ef] at inputs
-    subst xs
-    refine Span.trailingZeros_sound (clip_sound fu w) ?_ run
-    by_cases hf : flag = 0
-    · exact .inl hf
-    · exact .inr ⟨(ok hf).1, Nat.pos_of_ne_zero (ok hf).2⟩
   · contradiction
   · simp [guard, failure, Option.bind_eq_some_iff] at fact
     obtain ⟨⟨known, reads⟩, rfl⟩ := fact

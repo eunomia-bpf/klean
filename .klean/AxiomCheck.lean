@@ -125,6 +125,7 @@ import Solver.EndToEnd.CopyOut
 import Solver.EndToEnd.PolledCopy
 import Solver.EndToEnd.PolledReturn
 import Solver.EndToEnd.PostedCopy
+import Solver.EndToEnd.PostedSplit
 import Solver.EndToEnd.PostedReturn
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
@@ -1751,6 +1752,8 @@ run_meta do
     ``Solver.EndToEnd.PolledCopy.execute,
     ``Solver.EndToEnd.PostedCopy.check_iff,
     ``Solver.EndToEnd.PostedCopy.execute,
+    ``Solver.EndToEnd.PostedSplit.split_feed,
+    ``Solver.EndToEnd.PostedSplit.execute,
     ``Solver.EndToEnd.CopyOut.buffered,
     ``Solver.EndToEnd.CopyOut.certified,
     ``Solver.EndToEnd.CopyOut.replay]

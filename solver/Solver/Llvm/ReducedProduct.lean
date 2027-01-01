@@ -145,11 +145,108 @@ theorem signedSpan_sound {s : Span} (h : s.has x) (lt : x < 2^w) :
   simp only [signedSpan, signedOf, Word, show (2^w : Int) = ↑(2^w : Nat) by simp]
   repeat' first | split | omega
 
-def shiftOK (op : BinOp) (fl : Flags) (m : Nat) (b : Span) : Bool :=
+private theorem signedOf_toNat (z : BitVec w) : signedOf w z.toNat = z.toInt := by
+  simp [signedOf, BitVec.toInt_eq_msb_cond, BitVec.msb_eq_decide, ← Nat.not_lt]
+
+/-- Restrict a sign-crossing span to the actual signed limits before
+multiplication, so multiplying an arbitrary word by one remains defined. -/
+private def factor (w : Nat) (a : Span) : Int × Int :=
+  let p := signedSpan w a
+  (max (-(2^(w-1) : Int)) p.1, min (2^(w-1) - 1) p.2)
+
+private theorem factor_sound {a : Span} (h : a.has (maskU w x)) :
+    (factor w a).1 ≤ (BitVec.ofNat w x).toInt ∧ (BitVec.ofNat w x).toInt ≤ (factor w a).2 := by
+  have hs := signedSpan_sound h (Nat.mod_lt _ (Nat.two_pow_pos w))
+  simp only [maskU, ← BitVec.toNat_ofNat, signedOf_toNat] at hs
+  exact ⟨Int.max_le.mpr ⟨BitVec.le_toInt _, hs.1⟩, Int.le_min.mpr ⟨BitVec.toInt_le, hs.2⟩⟩
+
+/-- Each factor is monotone or antitone when the other is fixed.
+The four corners therefore suffice, including for mixed signs. -/
+private def productHull (p q : Int × Int) : Int × Int :=
+  (min (min (p.1 * q.1) (p.1 * q.2)) (min (p.2 * q.1) (p.2 * q.2)),
+   max (max (p.1 * q.1) (p.1 * q.2)) (max (p.2 * q.1) (p.2 * q.2)))
+
+private theorem productHull_sound {p q : Int × Int} {u v : Int}
+    (ax : p.1 ≤ u ∧ u ≤ p.2) (ay : q.1 ≤ v ∧ v ≤ q.2) :
+    (productHull p q).1 ≤ u * v ∧ u * v ≤ (productHull p q).2 := by
+  have edge (k : Int) :
+      min (k * q.1) (k * q.2) ≤ k * v ∧
+      k * v ≤ max (k * q.1) (k * q.2) := by
+    rcases Int.le_total 0 k with h | h
+    · exact ⟨Int.le_trans (Int.min_le_left ..) (Int.mul_le_mul_of_nonneg_left ay.1 h),
+        Int.le_trans (Int.mul_le_mul_of_nonneg_left ay.2 h) (Int.le_max_right ..)⟩
+    · exact ⟨Int.le_trans (Int.min_le_right ..) (Int.mul_le_mul_of_nonpos_left h ay.2),
+        Int.le_trans (Int.mul_le_mul_of_nonpos_left h ay.1) (Int.le_max_left ..)⟩
+  have lo := edge p.1
+  have hi := edge p.2
+  rcases Int.le_total 0 v with h | h
+  · exact ⟨Int.le_trans (Int.min_le_left ..) (Int.le_trans lo.1 (Int.mul_le_mul_of_nonneg_right ax.1 h)),
+      Int.le_trans (Int.mul_le_mul_of_nonneg_right ax.2 h) (Int.le_trans hi.2 (Int.le_max_right ..))⟩
+  · exact ⟨Int.le_trans (Int.min_le_right ..) (Int.le_trans hi.1 (Int.mul_le_mul_of_nonpos_right ax.2 h)),
+      Int.le_trans (Int.mul_le_mul_of_nonpos_right ax.1 h) (Int.le_trans lo.2 (Int.le_max_left ..))⟩
+
+def Span.signedProduct (a b : Span) (w : Nat) : Int × Int :=
+  productHull (factor w a) (factor w b)
+
+theorem Span.signedProduct_sound {a b : Span} (hx : a.has (maskU w x)) (hy : b.has (maskU w y)) :
+    (a.signedProduct b w).1 ≤ (BitVec.ofNat w x).toInt * (BitVec.ofNat w y).toInt ∧
+    (BitVec.ofNat w x).toInt * (BitVec.ofNat w y).toInt ≤ (a.signedProduct b w).2 := by
+  exact productHull_sound (factor_sound hx) (factor_sound hy)
+
+/-- Keep the scale positive even for the largest legal count, where
+interpreting the scale as a signed word would negate it. -/
+def Span.signedShift (a b : Span) (w : Nat) : Int × Int :=
+  productHull (factor w a) (2^b.lo, 2^b.hi)
+
+theorem Span.signedShift_sound {a b : Span} (hx : a.has (maskU w x)) (hy : b.has y) :
+    (a.signedShift b w).1 ≤ (BitVec.ofNat w x).toInt * 2^y ∧
+    (BitVec.ofNat w x).toInt * 2^y ≤ (a.signedShift b w).2 := by
+  apply productHull_sound (factor_sound hx) (q := ((2 : Int)^b.lo, 2^b.hi))
+  have mono {i j : Nat} (h : i ≤ j) : (2 : Int)^i ≤ 2^j := by
+    simpa using (Int.ofNat_le.mpr (Nat.pow_le_pow_right (by decide : 0 < 2) h))
+  exact ⟨mono hy.1, mono hy.2⟩
+
+private def fitsSigned (w : Nat) (p : Int × Int) : Bool :=
+  decide (-(2^(w-1) : Int) ≤ p.1 ∧ p.2 < 2^(w-1))
+
+/-- A zero count discards nothing. For positive counts a contiguous
+interval can contain only aligned values if it is a singleton. -/
+def Span.exactShift (a : Span) (count : Nat) : Bool :=
+  decide (count = 0 ∨ (a.lo = a.hi ∧ a.lo % 2^count = 0))
+
+theorem Span.exactShift_sound {a b : Span} (hx : a.has x) (hy : b.has y)
+    (ok : a.exactShift b.hi = true) : x % 2^y = 0 := by
+  rcases of_decide_eq_true ok with zero | ⟨same, aligned⟩
+  · have : y = 0 := Nat.eq_zero_of_le_zero (zero ▸ hy.2)
+    simp [this, Nat.mod_one]
+  · have eq : x = a.lo := Nat.le_antisymm (same ▸ hx.2) hx.1
+    rw [eq]
+    exact Nat.mod_eq_zero_of_dvd (Nat.dvd_trans (Nat.pow_dvd_pow 2 hy.2)
+      (Nat.dvd_of_mod_eq_zero aligned))
+
+def shiftOK (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Bool :=
   decide (b.hi < m) && match op with
     | .shl => !fl.nsw && !fl.nuw
-    | .lshr | .ashr => !fl.exact
+    | .lshr | .ashr => !fl.exact || a.exactShift b.hi
     | _ => false
+
+/-- Check divisibility over the entire product of two integer intervals.
+Zero and unit cases allow one varying operand. Checking just the endpoints
+of a wider interval would miss inexact divisions in its interior. -/
+def exactDivOK (p q : Int × Int) : Bool :=
+  decide ((p.1 = 0 ∧ p.2 = 0) ∨
+    (q.1 = q.2 ∧ (q.1 = 1 ∨ q.1 = -1 ∨ (p.1 = p.2 ∧ p.1.tmod q.1 = 0))))
+
+theorem exactDivOK_sound {p q : Int × Int} {u v : Int}
+    (hu : p.1 ≤ u ∧ u ≤ p.2) (hv : q.1 ≤ v ∧ v ≤ q.2)
+    (ok : exactDivOK p q = true) : u.tmod v = 0 := by
+  unfold exactDivOK at ok
+  rcases of_decide_eq_true ok with zero | ⟨singleton, unit | neg | pair⟩
+  · simp [show u = 0 by omega]
+  · simp [show v = 1 by omega]
+  · simp [show v = -1 by omega]
+  · rw [show u = p.1 by omega, show v = q.1 by omega]
+    exact pair.2
 
 /-- Endpoint tests are performed on the masked operands. A signed quotient
 or remainder must also exclude the minimum divided by minus one. -/
@@ -158,18 +255,19 @@ def rangeOK (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Bool :=
   let q := signedSpan m b
   let sign : Nat := 2^(m-1)
   match op with
-  | .udiv | .urem => decide (0 < b.lo) && (op == .urem || !fl.exact)
+  | .udiv | .urem => decide (0 < b.lo) &&
+    (op == .urem || !fl.exact || exactDivOK (a.lo, a.hi) (b.lo, b.hi))
   | .sdiv | .srem =>
-    (op == .srem || !fl.exact) && decide ((0 < q.1 ∨ q.2 < 0) ∧
+    (op == .srem || !fl.exact || exactDivOK p q) && decide ((0 < q.1 ∨ q.2 < 0) ∧
       (q.2 < -1 ∨ -1 < q.1 ∨ -(sign : Int) < p.1))
   | .sub => (!fl.nuw || decide (b.hi ≤ a.lo)) && (!fl.nsw ||
     decide (-(sign : Int) ≤ p.1 - q.2 ∧ p.2 - q.1 < sign))
   | .add => (!fl.nuw || decide (a.hi + b.hi < 2^m)) && (!fl.nsw ||
     decide (-(sign : Int) ≤ p.1 + q.1 ∧ p.2 + q.2 < sign))
-  | .mul => decide (a.hi * b.hi < 2^m) && (!fl.nsw ||
-    decide (a.hi < sign ∧ b.hi < sign ∧ a.hi * b.hi < sign))
-  | .shl => decide (b.hi < m) && decide (a.hi * 2^b.hi < 2^m) &&
-    (!fl.nsw || decide (a.hi < sign ∧ a.hi * 2^b.hi < sign))
+  | .mul => (!fl.nuw || decide (a.hi * b.hi < 2^m)) &&
+    (!fl.nsw || fitsSigned m (a.signedProduct b m))
+  | .shl => decide (b.lo ≤ b.hi ∧ b.hi < m) &&
+    (!fl.nuw || decide (a.hi * 2^b.hi < 2^m)) && (!fl.nsw || fitsSigned m (a.signedShift b m))
   | _ => false
 
 theorem range_sound {op : BinOp} {fl : Flags} {a b : Span}
@@ -181,7 +279,13 @@ theorem range_sound {op : BinOp} {fl : Flags} {a b : Span}
   cases op <;> simp [rangeOK] at ok
   case udiv =>
     have nz : y % 2^w ≠ 0 := by omega
-    simp [evalBinop, nz, ok.2.resolve_left (by decide)]
+    rcases ok.2 with (bad | plain) | div
+    · contradiction
+    · simp [evalBinop, nz, plain]
+    · have rem := exactDivOK_sound (u := ↑(x % 2^w)) (v := ↑(y % 2^w))
+        (by simpa only [Int.ofNat_le] using hx) (by simpa only [Int.ofNat_le] using hy) div
+      rw [← Int.ofNat_tmod] at rem
+      simp [evalBinop, nz, Int.ofNat_inj.mp rem]
   case urem =>
     have nz : y % 2^w ≠ 0 := by omega
     simp [evalBinop, nz]
@@ -189,7 +293,10 @@ theorem range_sound {op : BinOp} {fl : Flags} {a b : Span}
     have nz : signedOf w (y % 2^w) ≠ 0 := by omega
     have no : ¬(signedOf w (x % 2^w) = -(2^(w-1) : Int) ∧
         signedOf w (y % 2^w) = -1) := by omega
-    simp [evalBinop, nz, no, ok.1.resolve_left (by decide)]
+    rcases ok.1 with (bad | plain) | div
+    · contradiction
+    · simp [evalBinop, nz, no, plain]
+    · simp [evalBinop, nz, no, exactDivOK_sound sx sy div]
   case srem =>
     have nz : signedOf w (y % 2^w) ≠ 0 := by omega
     have no : ¬(signedOf w (x % 2^w) = -(2^(w-1) : Int) ∧
@@ -199,32 +306,16 @@ theorem range_sound {op : BinOp} {fl : Flags} {a b : Span}
     cases sw : fl.nsw <;> cases uw : fl.nuw <;> simp [sw, uw, evalBinop] at ok ⊢ <;> omega
   case mul =>
     have upper := Nat.mul_le_mul hx.2 hy.2
-    have fit := Nat.lt_of_le_of_lt upper ok.1
-    cases sw : fl.nsw
-    · simp [evalBinop, sw, fit]
-    have bounds := ok.2.resolve_left (by simp [sw])
-    have ax := Nat.lt_of_le_of_lt hx.2 bounds.1
-    have by' := Nat.lt_of_le_of_lt hy.2 bounds.2.1
-    have lim := Nat.lt_of_le_of_lt upper bounds.2.2
-    have hi := Int.ofNat_lt.mpr lim
-    have low := Int.natCast_nonneg ((x % 2^w) * (y % 2^w))
-    simp at low hi
-    simp [evalBinop, sw, fit, signedOf, ax, by']
-    omega
+    have prod := Span.signedProduct_sound (w := w) (x := x) (y := y) (a := a) (b := b) hx hy
+    simp only [← signedOf_toNat, BitVec.toNat_ofNat] at prod
+    cases sw : fl.nsw <;> cases uw : fl.nuw <;>
+      simp [sw, uw, evalBinop, fitsSigned] at ok ⊢ <;> omega
   case shl =>
-    have small := Nat.lt_of_le_of_lt hy.2 ok.1.1
     have upper := Nat.mul_le_mul hx.2 (Nat.pow_le_pow_right (by decide : 0 < 2) hy.2)
-    have fit := Nat.lt_of_le_of_lt upper ok.1.2
-    cases sw : fl.nsw
-    · simp [evalBinop, sw, Nat.not_le_of_lt fit, Nat.not_le_of_lt small]
-    have bounds := ok.2.resolve_left (by simp [sw])
-    have ax := Nat.lt_of_le_of_lt hx.2 bounds.1
-    have lim := Nat.lt_of_le_of_lt upper bounds.2
-    have hi := Int.ofNat_lt.mpr lim
-    have low := Int.natCast_nonneg ((x % 2^w) * 2^(y % 2^w))
-    simp at low hi
-    simp [evalBinop, sw, Nat.not_le_of_lt fit, Nat.not_le_of_lt small, signedOf, ax]
-    omega
+    have bounds := Span.signedShift_sound (w := w) (x := x) (a := a) (b := b) (y := y % 2^w) hx hy
+    simp only [← signedOf_toNat, BitVec.toNat_ofNat] at bounds
+    cases sw : fl.nsw <;> cases uw : fl.nuw <;>
+      simp [sw, uw, evalBinop, fitsSigned] at ok ⊢ <;> omega
 
 /-- Masked operands can carry at most once. If the carry changes within
 the sum interval, the range contains both zero and the largest word. -/
@@ -523,6 +614,81 @@ theorem Span.productWithin_sound {a b : Span} (hx : a.has x) (hy : b.has y) (w :
     exact ⟨Nat.mul_le_mul hx.1 hy.1, upper⟩
   · trivial
 
+/-- Prefer the unsigned interval when it fits. Otherwise a signed product
+can still describe the masked word exactly on either side of zero. -/
+def Span.productBound (a b : Span) (w : Nat) : Bound :=
+  match a.productWithin b w with
+  | some s => some s
+  | none =>
+    let p := a.signedProduct b w
+    if fitsSigned w p then some (Constraint.signed w p.1 p.2).bounds else none
+
+theorem Span.productBound_sound {a b : Span} (hx : a.has (maskU w x)) (hy : b.has (maskU w y)) :
+    fit (maskU w (maskU w x * maskU w y)) (a.productBound b w) := by
+  unfold productBound
+  cases hu : a.productWithin b w with
+  | some s => simpa only [hu] using productWithin_sound hx hy w
+  | none =>
+    simp only
+    split
+    · rename_i ok
+      have prod := signedProduct_sound hx hy
+      have safe : ¬(BitVec.ofNat w x).smulOverflow (BitVec.ofNat w y) := by
+        simp [BitVec.smulOverflow, fitsSigned] at ok ⊢
+        omega
+      apply Constraint.bounds_sound (c := .signed w (a.signedProduct b w).1 (a.signedProduct b w).2)
+      let z := BitVec.ofNat w x * BitVec.ofNat w y
+      change z.toNat < 2^w ∧ _ ≤ signedOf w z.toNat ∧ signedOf w z.toNat ≤ _
+      rw [signedOf_toNat, show z.toInt = _ from BitVec.toInt_mul_of_not_smulOverflow safe]
+      exact ⟨z.isLt, prod⟩
+    · trivial
+
+/-- The unsigned product is precise until it wraps. A signed shift
+that stays in range can still give a nonzero unsigned lower bound. -/
+def Span.shiftBound (a b : Span) (w : Nat) : Bound :=
+  if b.lo ≤ b.hi ∧ b.hi < w then
+    match a.productWithin ⟨2^b.lo, 2^b.hi⟩ w with
+    | some s => some s
+    | none =>
+      let p := a.signedShift b w
+      if fitsSigned w p then some (Constraint.signed w p.1 p.2).bounds else none
+  else none
+
+theorem Span.shiftBound_sound {a b : Span} (hx : a.has (maskU w x)) (hy : b.has y) :
+    fit (maskU w (maskU w x * 2^y)) (a.shiftBound b w) := by
+  unfold shiftBound
+  split
+  · rename_i counts
+    cases hu : a.productWithin ⟨2^b.lo, 2^b.hi⟩ w with
+    | some s =>
+      simp only
+      rw [← hu]
+      exact productWithin_sound (b := ⟨2^b.lo, 2^b.hi⟩) (y := 2^y) hx
+        ⟨Nat.pow_le_pow_right (by decide : 0 < 2) hy.1,
+         Nat.pow_le_pow_right (by decide : 0 < 2) hy.2⟩ w
+    | none =>
+      simp only
+      split
+      · rename_i ok
+        have bounds := signedShift_sound hx hy
+        let v := (BitVec.ofNat w x).toInt * 2^y
+        have eq : (BitVec.ofInt w v).toNat = maskU w (maskU w x * 2^y) := by
+          have scale : (2 : Int)^y = ↑((2 : Nat)^y) := by simp
+          unfold v
+          rw [BitVec.ofInt_mul, BitVec.ofInt_toInt, scale,
+            BitVec.ofInt_natCast, BitVec.toNat_mul, BitVec.toNat_ofNat, BitVec.toNat_ofNat,
+            Nat.mul_mod_mod]
+          rfl
+        rw [← eq]
+        apply Constraint.bounds_sound (c := .signed w (a.signedShift b w).1 (a.signedShift b w).2)
+        refine ⟨(BitVec.ofInt w v).isLt, ?_⟩
+        simp [fitsSigned] at ok
+        rw [signedOf_toNat, BitVec.toInt_ofInt_eq_self (by omega)
+          (Int.le_trans ok.1 bounds.1) (Int.lt_of_le_of_lt bounds.2 ok.2)]
+        exact bounds
+      · trivial
+  · trivial
+
 /-- The unsigned endpoints can have different signs. For a negative
 word, shift its complement as an unsigned number and complement back.
 This reverses the choice of count for each negative endpoint. -/
@@ -580,8 +746,8 @@ def scaleBound (op : BinOp) (w : Nat) (a b : Span) : Bound :=
   match op with
   | .sdiv => a.signedQuotient b w
   | .srem => a.signedRemainder b w
-  | .mul => a.productWithin b w
-  | .shl => if b.lo ≤ b.hi ∧ b.hi < w then a.productWithin ⟨2^b.lo, 2^b.hi⟩ w else none
+  | .mul => a.productBound b w
+  | .shl => a.shiftBound b w
   | .ashr => if b.lo ≤ b.hi ∧ b.hi < w then some (a.ashr b w) else none
   | .lshr => if b.lo ≤ b.hi ∧ b.hi < w then some ⟨a.lo / 2^b.hi, a.hi / 2^b.lo⟩ else none
   | _ => none
@@ -600,14 +766,8 @@ theorem scaleBound_sound {op : BinOp} {fl : Flags} {a b : Span} {z : Word}
     rw [Int.mul_comm, ← Int.tmod_def]
     exact Span.signedRemainder_sound hx hy
       (Nat.mod_lt _ (Nat.pow_pos (by decide))) (Nat.mod_lt _ (Nat.pow_pos (by decide)))
-  case mul => exact Span.productWithin_sound hx hy w
-  case shl =>
-    simp only [scaleBound]
-    split
-    · exact Span.productWithin_sound hx
-        ⟨Nat.pow_le_pow_right (by decide : 0 < 2) hy.1,
-         Nat.pow_le_pow_right (by decide : 0 < 2) hy.2⟩ w
-    · trivial
+  case mul => exact Span.productBound_sound hx hy
+  case shl => exact Span.shiftBound_sound hx hy
   case ashr =>
     simp only [scaleBound]
     split
@@ -630,7 +790,7 @@ def binary (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Value :=
   else if op == .or && decide (a.mayOnes &&& b.mayOnes = 0 ∧ a.hi + b.hi < 2^m) then
     some (some ⟨a.lo + b.lo, a.hi + b.hi⟩)
   else if op == .or && !fl.disjoint then some (some (a.bitOr b))
-  else if opSafeWide op fl m || shiftOK op fl m b || rangeOK op fl m a b then
+  else if opSafeWide op fl m || shiftOK op fl m a b || rangeOK op fl m a b then
     match op with
     | .add => some (a.sum b m)
     | .udiv => some (some (a.quotient b))
@@ -638,13 +798,19 @@ def binary (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Value :=
     | _ => some (scaleBound op m a b)
   else none
 
-private theorem shift_sound {op : BinOp} {fl : Flags} {b : Span}
-    (hy : b.has (maskU w y)) (ok : shiftOK op fl w b = true) (x : Nat) :
+private theorem shift_sound {op : BinOp} {fl : Flags} {a b : Span}
+    (hx : a.has (maskU w x)) (hy : b.has (maskU w y)) (ok : shiftOK op fl w a b = true) :
     evalBinop op fl w x y ≠ none := by
   have lt : y % 2^w < w :=
     Nat.lt_of_le_of_lt hy.2 (of_decide_eq_true (Bool.and_eq_true_iff.mp ok).1)
   cases op <;> simp [shiftOK] at ok
-  all_goals simp [evalBinop, Nat.not_le_of_lt lt, ok]
+  case shl => simp [evalBinop, Nat.not_le_of_lt lt, ok]
+  all_goals
+    rcases ok.2 with plain | aligned
+    · simp [evalBinop, Nat.not_le_of_lt lt, plain]
+    · have zero := Span.exactShift_sound hx hy aligned
+      simp [maskU] at zero
+      simp [evalBinop, Nat.not_le_of_lt lt, zero]
 
 theorem binary_sound (op : BinOp) (fl : Flags) (w x y : Nat) {a b : Span}
     (hx : a.has (maskU w x)) (hy : b.has (maskU w y)) :
@@ -702,7 +868,7 @@ theorem binary_sound (op : BinOp) (fl : Flags) (w x y : Nat) {a b : Span}
       rcases Bool.or_eq_true_iff.mp ok with old | range
       · rcases Bool.or_eq_true_iff.mp old with wide | shift
         · exact evalBinop_ne_none_of_opSafeWide _ _ _ _ _ wide
-        · exact shift_sound hy shift x
+        · exact shift_sound hx hy shift
       · exact range_sound hx hy range
     obtain ⟨z, hz⟩ := Option.ne_none_iff_exists'.mp good
     have result : evalBinary op fl w (.word x) (.word y) = some (.word z) := by
@@ -747,13 +913,39 @@ theorem other {n m : String} (v : Scalar) (ne : m ≠ n) :
     by_cases h : a.1 = m <;> simp [h, ne]
   simp only [Rt.set, Rt.get, List.find?_cons, beq_eq_false_iff_ne.mpr (Ne.symm ne), List.find?_filter, eq]
 
+/-- At block entry, consecutive phis share the predecessor snapshot. After
+a checked operation, consecutive projections share its aggregate result. -/
+inductive Source where
+  | phi (pred : String) (regs : Env)
+  | pair (name : String) (bits : Nat)
+
 structure State where
   regs : Env
-  source : Option (String × Env)
+  source : Option Source
 
-def Snapshot (r : Rt) : Option (String × Env) → Prop
+def projection (w : Nat) : Nat → Value
+  | 0 => some (some (clip w none))
+  | 1 => some (some ⟨0, 1⟩)
+  | _ => none
+
+def Snapshot (r : Rt) : Option Source → Prop
   | none => True
-  | some (p, src) => r.pred = p ∧ Holds r.phiSource src
+  | some (.phi p src) => r.pred = p ∧ Holds r.phiSource src
+  | some (.pair n w) => ∀ i, satisfies (r.project (.reg n) i) (projection w i)
+
+def projectValue : Option Source → Val → Nat → Value
+  | some (.pair n w), .reg m, i => if n = m then projection w i else none
+  | _, _, _ => none
+
+theorem projectValue_sound {src : Option Source} (h : Snapshot r src) (v : Val) (idx : Nat) :
+    satisfies (r.project v idx) (projectValue src v idx) := by
+  unfold projectValue
+  split
+  · split
+    · subst_vars
+      exact h idx
+    · trivial
+  · trivial
 
 def Valid (r : Rt) (a : State) := Holds r a.regs ∧ Snapshot r a.source
 
@@ -976,9 +1168,6 @@ def Span.signedLimit (high : Bool) (w : Nat) (a b : Span) : Span :=
   let edge := fun x y : Int => if high then max x y else min x y
   let sign := (2^(w-1) : Int)
   (Constraint.signed w (max (-sign) (edge p.1 q.1)) (min (sign - 1) (edge p.2 q.2))).bounds
-
-private theorem signedOf_toNat (z : BitVec w) : signedOf w z.toNat = z.toInt := by
-  simp [signedOf, BitVec.toInt_eq_msb_cond, BitVec.msb_eq_decide, ← Nat.not_lt]
 
 private theorem signedInput {a : Bound} (w : Nat) (hx : fit x a) :
     (signedSpan w (clip w a)).1 ≤ (BitVec.ofNat w x).toInt ∧
@@ -1308,8 +1497,9 @@ theorem compareSpan_sound (order : IcmpPred → Word → Word → Bool)
 
 def inferValue (a : State) : Instr → Value
   | .call c => scalarValue a.regs c
+  | .extractvalue v idx => projectValue a.source v idx
   | .phi ty inc => do
-    let (p, src) ← a.source
+    let .phi p src ← a.source | none
     let (v, _) ← inc.find? (·.2 == p)
     read src ty.bits v
   | .binop op fl w x y => do
@@ -1342,11 +1532,24 @@ def inferValue (a : State) : Instr → Value
     then (read a.regs 64 base).map address else none
   | _ => none
 
+def nextSource (a : State) (name : Option String) : Instr → Option Source
+  | .phi .. => match a.source with
+    | some (.phi p src) => some (.phi p src)
+    | _ => none
+  | .checked _ _ w u v =>
+    if 0 < w && (read a.regs w u).isSome && (read a.regs w v).isSome then
+      name.map (fun n => .pair n w)
+    else none
+  | .extractvalue .. => match a.source with
+    | some (.pair n w) => some (.pair n w)
+    | _ => none
+  | _ => none
+
 def advance (a : State) (st : Stmt) : State :=
   let regs := match st.result with
     | none => a.regs
     | some n => put a.regs n (inferValue a st.body)
-  ⟨regs, match st.body with | .phi .. => a.source | _ => none⟩
+  ⟨regs, nextSource a st.result st.body⟩
 
 variable {a : State} {n : String} {i : Instr}
 
@@ -1355,6 +1558,37 @@ private theorem operand {b : Bound} (h : Holds r e) (eq : read e w v = some b) :
   have k := read_sound h w v
   rw [eq] at k
   exact k
+
+/-- When both inputs are known words, both fields of a successful checked
+instruction are defined even when the operation overflows. -/
+theorem checked_sound {op : OverflowOp} {signed : Bool} {u v : Val} {name : Option String}
+    (h : Holds r a.regs) (run : applyInstr r name (.checked op signed w u v) = some t) :
+    Snapshot t (nextSource a name (.checked op signed w u v)) := by
+  simp only [nextSource, Bool.and_eq_true, decide_eq_true_eq]
+  split
+  · rename_i ok
+    obtain ⟨⟨hw, ha⟩, hb⟩ := ok
+    obtain ⟨_, hu⟩ := Option.isSome_iff_exists.mp ha
+    obtain ⟨_, hv⟩ := Option.isSome_iff_exists.mp hb
+    obtain ⟨x, hx, _⟩ := operand h hu
+    obtain ⟨y, hy, _⟩ := operand h hv
+    cases name with
+    | none => trivial
+    | some n =>
+      simp [applyInstr, guard, hw, hx, hy] at run
+      subst t
+      have pair := Rt.project_setPair r n (op.eval signed w (.word x) (.word y))
+      intro i
+      match i with
+      | 0 =>
+        rw [pair.1]
+        exact ⟨_, rfl, Nat.zero_le _, Nat.le_sub_one_of_lt (BitVec.isLt _)⟩
+      | 1 =>
+        rw [pair.2]
+        cases flag : op.overflow signed (BitVec.ofNat w x) (BitVec.ofNat w y) <;>
+          simp [projection, satisfies, OverflowOp.eval, flag, fit, Span.has]
+      | _ + 2 => trivial
+  · trivial
 
 private theorem indices {ss : List GepStep} {xs : List Scalar} (h : Holds r e)
     (ok : ss.all (fun s => (read e s.ty.bits s.value).isSome) = true)
@@ -1480,8 +1714,17 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
       obtain ⟨xs, hx, v, hv, rfl⟩ := run
       obtain ⟨x, rfl, fitx⟩ := scalarTransfer_sound h.1 transfer hx hv
       exact bind x fitx
+    case extractvalue v idx =>
+      have hs := projectValue_sound h.2 v idx
+      rw [fact] at hs
+      obtain ⟨x, eq, hx⟩ := hs
+      simp [applyInstr, eq] at run
+      subst t
+      exact bind x hx
     case phi ty inc =>
-      obtain ⟨⟨p, src⟩, hp, ⟨v, l⟩, hv, eq⟩ := fact
+      obtain ⟨s, hp, rest⟩ := fact
+      cases s <;> simp [Option.bind_eq_some_iff] at rest
+      obtain ⟨v, ⟨l, hv⟩, eq⟩ := rest
       have hs := h.2
       rw [hp] at hs
       obtain ⟨z, hz, fitz⟩ := operand hs.2 eq
@@ -1641,16 +1884,32 @@ theorem advance_sound (h : Valid r a)
   · intro m hm
     rw [hm] at run
     exact result h run
-  · cases eq : st.body <;> simp only [advance, eq, Snapshot] <;> try trivial
-    rw [eq] at run
-    have hp := phi_preserves_source run
-    have hs := h.2
-    cases src : a.source with
-    | none => trivial
-    | some pair =>
-      rw [src] at hs
-      have pred := congrArg Rt.pred hp
-      exact ⟨pred.trans hs.1, hp.symm ▸ hs.2⟩
+  · cases eq : st.body <;> simp only [advance, eq, nextSource, Snapshot] <;> try trivial
+    case checked =>
+      rw [eq] at run
+      exact checked_sound h.1 run
+    case phi =>
+      rw [eq] at run
+      have hp := phi_preserves_source run
+      have hs := h.2
+      cases src : a.source with
+      | none => trivial
+      | some s =>
+        cases s <;> try trivial
+        rw [src] at hs
+        have pred := congrArg Rt.pred hp
+        exact ⟨pred.trans hs.1, hp.symm ▸ hs.2⟩
+    case extractvalue =>
+      rw [eq] at run
+      simp [applyInstr, Option.bind_eq_some_iff] at run
+      obtain ⟨_, _, rfl⟩ := run
+      have hs := h.2
+      cases src : a.source with
+      | none => trivial
+      | some s =>
+        cases s <;> try trivial
+        rw [src] at hs
+        cases st.result <;> exact hs
 
 /-- A comparison is available only through the immediately following
 terminator. A later write (even to a different name) forgets it. -/
@@ -1955,7 +2214,7 @@ def replay (cs : Plan) (p : String) (term : Term) (a : State) (g : Option Test) 
   | [] => exitOK cs p a.regs g term
   | st :: rest => replay cs p term (transfer cs a st) (testOf a st) rest
 
-def start (d : Cut) : State := ⟨d.regs, some (d.pred, d.regs)⟩
+def start (d : Cut) : State := ⟨d.regs, some (.phi d.pred d.regs)⟩
 
 def checkPlan (fn : Fn) (cs : Plan) : Bool :=
   arrives cs "" "entry" (fn.params.map fun p => (p.1, none)) &&
@@ -2144,7 +2403,7 @@ private theorem next_sound (resolve : Resolve) (ok : checkPlan fn cs = true)
               split
               · subst m; simpa [Rt.get, Rt.set] using hv
               · rename_i ne; rw [other _ ne]; exact h.1 m
-          · cases name <;> simp [transfer, outside, advance, Snapshot]
+          · cases name <;> simp [transfer, outside, advance, nextSource, Snapshot]
         have unitResult (noRet : c.ret = none) : Inv fn cs (resume f rest f.rt) := by
           refine ⟨same, transfer cs a ⟨name, .call c⟩, none, ⟨?_, ?_⟩, trivial, tail⟩
           · cases name with
@@ -2155,7 +2414,7 @@ private theorem next_sound (resolve : Resolve) (ok : checkPlan fn cs = true)
               split
               · cases eq : c.callee <;> simp [callValue, eq, noRet, satisfies]
               · exact h.1 m
-          · cases name <;> simp [transfer, outside, advance, Snapshot]
+          · cases name <;> simp [transfer, outside, advance, nextSource, Snapshot]
         cases target : c.callee <;> try exact failed _
         rename_i n
         intro res fits

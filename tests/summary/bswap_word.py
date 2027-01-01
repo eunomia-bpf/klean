@@ -1,9 +1,7 @@
-"""Exercise an i32 byte swap of a value with a fixed high byte.
+"""Exercise i32 byte swaps with a fixed byte at either end of the input.
 
-The swapped value always has 0x01 in its low byte, so the result lies in
-[1, 0xffffff01] and is a nonzero divisor for the caller. A zero-inclusive
-bound at the caller loses the positive lower bound, and clearing the fixed
-high byte lets the result reach zero, removing caller credit.
+Each caller depends on its helper returning a nonzero divisor. Check the
+exact output interval and lose caller credit when the tag can be zero.
 """
 from dataclasses import replace
 from pathlib import Path
@@ -31,12 +29,7 @@ def main():
     _, functions, bindings, graph = rp.inventory([path])
     posts, plans, ranks = rp.analyze(functions, bindings, graph)
     names = {fn["name"]: i for i, fn in enumerate(functions)}
-    dep, root = names["swap_fixed_low"], names["use_swap"]
-    assert posts[dep] == rp.Span(1, 0xffffff01)
-    assert rp.infer(functions[root]) is None
-    selected = rp.dispatch(root, functions, bindings, posts, plans)
-    assert selected and selected[root].dependencies == (dep,)
-    chunks = [rp.HEADER, rp.theorem(0, functions, selected, ranks)]
+    chunks = [rp.HEADER]
 
     def reject(bodies, proposals):
         index = len(chunks) - 1
@@ -44,24 +37,34 @@ def main():
         chunks.append(defs + f"theorem cert_{index} : Reduced.checkTable [{', '.join(refs)}] "
                       "= false := by decide +kernel\n")
 
-    # A zero-inclusive bound at the caller no longer proves a nonzero divisor.
-    reject(functions, {**selected, dep: replace(selected[dep], post=rp.Span(0, 0xffffff01))})
-    # Narrowing drops results that the swap reaches.
-    reject(functions, {**selected, dep: replace(selected[dep], post=rp.Span(2, 0xffffff01))})
-    reject(functions, {**selected, dep: replace(selected[dep], post=rp.Span(1, 0xffffff00))})
+    cases = [
+        ("swap_fixed_low", "use_swap", 1, 0xffffff01,
+         "or i32 %low, 16777216", "or i32 %low, 0", 0xffffff00),
+        ("swap_fixed_input_low", "use_input_low", 0x01000000, 0x01000001,
+         "[ 1, %a ], [ 16777217, %b ]", "[ 0, %a ], [ 16777216, %b ]", 1),
+    ]
+    for helper, caller, lo, hi, old, new, cleared_hi in cases:
+        dep, root = names[helper], names[caller]
+        assert posts[dep] == rp.Span(lo, hi), posts[dep]
+        assert rp.infer(functions[root]) is None
+        selected = rp.dispatch(root, functions, bindings, posts, plans)
+        assert selected and selected[root].dependencies == (dep,)
+        chunks.append(rp.theorem(len(chunks) - 1, functions, selected, ranks))
 
-    # Clear the fixed high byte: the swapped value can now be zero.
-    changed = list(rp.extract.iter_functions(source.replace("or i32 %low, 16777216",
-                                                           "or i32 %low, 0")))
-    assert rp.declaration(changed[dep]) != rp.declaration(functions[dep])
-    assert rp.propose(changed[dep], {}, {}).post == rp.Span(0, 0xffffff00)
-    reject(changed, selected)
-    new_posts, new_plans, _ = rp.analyze(changed, bindings, graph)
-    assert new_posts[dep] == rp.Span(0, 0xffffff00)
-    assert rp.dispatch(root, changed, bindings, new_posts, new_plans) is None
+        # Allowing zero loses caller safety. Narrowing drops a real result.
+        for post in (rp.Span(0, hi), rp.Span(lo + 1, hi), rp.Span(lo, hi - 1)):
+            reject(functions, {**selected, dep: replace(selected[dep], post=post)})
+
+        assert source.count(old) == 1
+        changed = list(rp.extract.iter_functions(source.replace(old, new)))
+        assert rp.declaration(changed[dep]) != rp.declaration(functions[dep])
+        reject(changed, selected)
+        new_posts, new_plans, _ = rp.analyze(changed, bindings, graph)
+        assert new_posts[dep] == rp.Span(0, cleared_hi), new_posts[dep]
+        assert rp.dispatch(root, changed, bindings, new_posts, new_plans) is None
 
     rp.cache.run_lean("".join(chunks), len(chunks) - 1, rp.cache.MEMORY_MIB)
-    print(f"Checked an i32 byte swap table and rejected {len(chunks) - 2} invalid tables")
+    print(f"Checked {len(cases)} i32 byte swap tables and rejected {len(chunks) - 1 - len(cases)} invalid tables")
 
 
 if __name__ == "__main__":

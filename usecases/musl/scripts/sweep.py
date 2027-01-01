@@ -116,7 +116,10 @@ def blocker(fn, key, plans):
     allowed = ssa.SCALAR | {"ret", "br", "cbr", "switch", "unreachable"}
     if key == "step_bounds":
         allowed.add("store")
+    modelled = ssa.lowered(fn)
     for _, _, ins in extract.instructions(fn):
+        if modelled(ins):
+            continue
         op = ins["op"]
         if op == "call":
             if ssa.intrinsic(ins):

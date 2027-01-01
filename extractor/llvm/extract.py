@@ -1782,6 +1782,37 @@ def lean_call(ins):
     return f"{{ callee := {callee}, args := {args}, ret := {ret} }}"
 
 
+def emit_access(op, raw):
+    """Emit a load/store from its raw text, or an extram when an operand is unreadable.
+
+    Operands are read with the existing operand reader, which knows globals
+    (`@g`), quoted symbols and aggregates.  A `getelementptr` or other
+    constant expression is not a readable operand, so the access has no
+    result instead of replaying `undef` as the zero word.
+    """
+    rest = raw[len(op):].strip()
+    while (m := re.match(r"^(?:volatile|atomic)\s+", rest)):
+        rest = rest[m.end():]
+    parts = split_top(rest)
+    try:
+        if op == "load":
+            ty, _ = read_ty(parts[0], 0)
+            (ptr, kind), _ = read_val(parts[1], 0)
+            if len(parts) < 2 or not ty or kind == "raw":
+                raise ValueError
+            return f"Instr.load {lean_ty(ty)} {lean_val(ptr)} 0"
+        if len(parts) < 2:
+            raise ValueError
+        ty, _ = read_ty(parts[0], 0)
+        (value, value_kind), _ = read_val(parts[0], 0)
+        (ptr, kind), _ = read_val(parts[1], 0)
+        if not ty or value_kind == "raw" or kind == "raw":
+            raise ValueError
+        return f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
+    except (IndexError, ValueError):
+        return 'Instr.extram "unresolved access" 0 Val.poison Val.poison'
+
+
 def emit_insn(ins, entry_slot=None):
     r = ins.get("result")
     res = "some " + json.dumps(r[1:]) if r and r.startswith("%") else "none"
@@ -1845,20 +1876,8 @@ def emit_insn(ins, entry_slot=None):
             steps.append(f"{{ ty := {lean_ty(ty)}, value := {lean_val(v, iw(ty, 64))} }}")
         body = (f"Instr.gep {lean_ty(ins.get('elem'))} {lean_val(ins.get('base'))} "
                 f"[{', '.join(steps)}]")
-    elif op == "load":
-        raw = ins.get("raw", "")
-        m = re.match(r"^load(?:\s+(?:volatile|atomic))?\s+(.*?),\s*ptr\s+(.*?)(?:,\s*align.*|,\s*!.*)?$", raw)
-        ty = m.group(1).strip() if m else "i64"
-        ptr = m.group(2).strip() if m else "undef"
-        body = f"Instr.load {lean_ty(ty)} {lean_val(ptr)} 0"
-    elif op == "store":
-        raw = ins.get("raw", "")
-        m = re.match(r"^store(?:\s+(?:volatile|atomic))?\s+(.*?)\s+([~%A-Za-z0-9_.$-]+(?:\([^)]*\))?),\s*ptr\s+([~%A-Za-z0-9_.$-]+)(?:,\s*align.*|,.*)?$", raw)
-        if m:
-            ty, value, ptr = m.group(1).strip(), m.group(2).strip(), m.group(3).strip()
-        else:
-            ty, value, ptr = "i64", "undef", "undef"
-        body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
+    elif op in ("load", "store"):
+        body = emit_access(op, ins.get("raw", ""))
     elif op == "alloca":
         raw = ins.get("raw", "")
         m = re.match(r"^alloca(?:\s+inalloca)?\s+(i[0-9]+|ptr|\{[^}]*\}|\[[^\]]*\])", raw)

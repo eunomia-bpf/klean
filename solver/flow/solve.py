@@ -99,6 +99,8 @@ def main():
     ap.add_argument("--build-dir", help="build directory with compile_commands.json")
     ap.add_argument("--work-dir", default="/tmp/klean_ll")
     ap.add_argument("--pack", type=Path, help="declarative resource and target conventions")
+    ap.add_argument("--reduced-product", action="store_true",
+                    help="infer and replay defined selector certificates on emitted SSA")
     ap.add_argument("--out-lean", default=None)
     ap.add_argument("--json", default=None)
     ap.add_argument("--emit-lean", help="directory for certificate shards")
@@ -106,6 +108,8 @@ def main():
     ap.add_argument("--only", default=None, help="substring filter on .ll path")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args()
+    if args.reduced_product and (args.out_lean or args.pack):
+        ap.error("--reduced-product uses --emit-lean and takes no resource pack")
     if args.shard_size < 1:
         ap.error("--shard-size must be positive")
     try:
@@ -120,6 +124,10 @@ def main():
         files = [f for f in files if args.only in str(f)]
     if args.limit:
         files = files[:args.limit]
+
+    if args.reduced_product:
+        import reduced_product
+        return reduced_product.solve(files, args.shard_size, args.json, args.emit_lean)
 
     header = "import EnvSpec.FlowScan\nopen Klean.Flow\nset_option maxRecDepth 100000\n"
     verdicts, pending = [], []

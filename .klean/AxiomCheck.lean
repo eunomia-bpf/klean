@@ -1,3 +1,4 @@
+import Solver.EndToEnd.LinkedCounter
 import Solver.Certificate.LinkedArray
 import Solver.Certificate.LinkedOperand
 import Solver.AxiomGate
@@ -1563,6 +1564,14 @@ run_meta do
     ``Solver.Resource.Shared.sound_shared,
     ``Solver.Resource.Shared.view_update,
     ``Solver.Resource.Shared.owned_step,
+    ``Solver.EndToEnd.LinkedInline.Window.fetched,
+    ``Solver.EndToEnd.LinkedInline.issue,
+    ``Solver.EndToEnd.LinkedInline.segment,
+    ``Solver.EndToEnd.LinkedInline.serialize,
+    ``Solver.EndToEnd.LinkedCounter.balance,
+    ``Solver.EndToEnd.LinkedCounter.path,
+    ``Solver.EndToEnd.LinkedCounter.deterministic,
+    ``Solver.EndToEnd.LinkedCounter.replay,
     ``Solver.Resource.Shared.verified]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"

@@ -21,7 +21,8 @@ private def candidate (img : Image) (pc : Nat) (widths : List Nat) : Option Bloc
   return xs
 
 def main (args : List String) : IO Unit := do
-  let [path, spans] := args | throw (IO.userError "expected ELF and span list")
+  let raw := args.head? == some "--windows"
+  let [path, spans] := if raw then args.drop 1 else args | throw (IO.userError "expected ELF and span list")
   let file ← IO.FS.readBinFile path
   unless le file 16 2 == some 2 && le file 18 2 == some 62 do
     throw (IO.userError "expected x86-64 ET_EXEC")
@@ -31,6 +32,9 @@ def main (args : List String) : IO Unit := do
     let some (pc :: widths) := (line.splitOn " ").mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
+      if raw then
+        IO.println (Lean.toJson (pc, xs.map (·.map BitVec.toNat))).compress
+        continue
       let linear := accept pc xs
       if linear || Solver.EndToEnd.LinkedGraph.accept pc xs then
         let bounded := linear || Solver.EndToEnd.LinkedGraph.forwardTable

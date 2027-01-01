@@ -25,6 +25,10 @@ class Span:
     def clip(self, width):
         return self if self.hi is not None and self.hi < 1 << width else Span(0, (1 << width) - 1)
 
+    def may_ones(self):
+        """Keep the common high bits and allow every lower bit to vary."""
+        return self.lo | ((1 << (self.lo ^ self.hi).bit_length()) - 1)
+
     def signed(self, width):
         sign = 1 << (width - 1)
         if self.hi < sign:
@@ -63,6 +67,8 @@ def binary(op, flags, width, left, right):
     if op == "and" and b.lo == b.hi:
         # Bits outside the possible-one mask vanish.
         return Span(0, min(a.hi, b.hi))
+    if op == "or" and not (a.may_ones() & b.may_ones()) and a.hi + b.hi < 1 << width:
+        return Span(a.lo + b.lo, a.hi + b.hi)
     sign = 1 << (width - 1)
     x, y = a.signed(width), b.signed(width)
     if op == "add" and a.hi + b.hi < 1 << width:

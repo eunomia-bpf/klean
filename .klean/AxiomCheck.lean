@@ -1209,6 +1209,8 @@ open Lean
   let bad := Klean.badAxiomsOf env cs
   let reduced := [
     ``Klean.Llvm.Reduced.reduce_exact,
+    ``Klean.Llvm.Reduced.Span.mayOnes_sound,
+    ``Klean.Llvm.Reduced.Span.disjoint,
     ``Klean.Llvm.Reduced.binary_sound,
     ``Klean.Llvm.Reduced.address_sound,
     ``Klean.Llvm.Reduced.signExtend_sound,

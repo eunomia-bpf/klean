@@ -32,6 +32,14 @@ refine the taken edge of an unsigned comparison. Arithmetic checks include
 shift counts, wrap flags, nonzero divisors and signed division overflow.
 An exact division needs more than a nonzero divisor and stays unsupported.
 
+For OR, the bits above the highest difference between interval endpoints
+are fixed. The mask allows the differing bit and every lower bit to be
+set, including bits clear at both endpoints. If these masks are disjoint
+and the upper sum fits, replay checks the `disjoint` promise and bounds the
+result by adding the interval endpoints. This also refines plain OR.
+Overlapping masks keep plain OR defined without a bound and leave
+`or disjoint` unproved.
+
 Search first tries arbitrary external replies. When a selector needs a call
 result, the solver checks the scalar ABI, layout and linkage, then includes
 the actual definitions used by the proof. A flat effect name must resolve

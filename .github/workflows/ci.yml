@@ -140,6 +140,8 @@ jobs:
           lake env lean tests/flow/check.lean
           lake env lean tests/callgraph/check.lean
           python3 -m unittest tests/callgraph/test_indirect_targets.py
+      - name: Forward selector certificates
+        run: python3 tests/summary/check.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks

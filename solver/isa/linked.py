@@ -7,8 +7,9 @@ from pathlib import Path
 import subprocess
 
 if __package__:
-    from . import pointers, translated
+    from . import elf_projection, pointers, translated
 else:
+    import elf_projection
     import pointers
     import translated
 
@@ -484,10 +485,55 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
     return report
 
 
+def stack_frames(elf, work):
+    """Audit callee-saved preservation separately from stack-window preservation.
+
+    `elf_projection.replay` discharges each function with `LinkedFrame.verified`
+    only when `LinkedFrame.check` replays the save plan; otherwise it falls
+    back to the weaker `LinkedStack.verified`. Count the stronger tier
+    separately so a corrupted restore is never promoted by the window result.
+    """
+    elf, work = elf.resolve(), work.resolve()
+    work.mkdir(parents=True, exist_ok=False)
+    report = elf_projection.replay(elf)
+    frame = report["frame"]
+    audited = frame["callee_saved"]["ClosedForProperty"]
+    window_only = frame["through_return"]["ClosedForProperty"] - audited
+    rows = [dict(pc=hex(row["address"]), symbols=row["symbols"], peak=row["frame"]["peak"],
+                 syscall_cut=row["frame"]["syscall_cut"], callee_saved=row["frame"]["callee_saved"],
+                 call_depth=row["frame"]["call_depth"], has_simd=row["frame"]["has_simd"],
+                 theorem="Solver.Certificate.LinkedFrame.verified" if row["frame"]["callee_saved"]
+                 else "Solver.Certificate.LinkedStack.verified")
+            for row in report["entries"] if "frame" in row]
+    (work / "saved-frames.jsonl").write_text(
+        "".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    result = dict(property="Callee-saved registers preserved at outer RET",
+                  stronger_than="data unchanged outside the stack window below entry RSP",
+                  unit="distinct .text function entry with a stack graph",
+                  audited_registers=audited,
+                  audited=audited, window_only=window_only,
+                  frames=len(rows), entries=rows,
+                  elf_sha256=report["sha256"],
+                  callee_saved=frame["callee_saved"],
+                  through_return=frame["through_return"],
+                  syscall_cut=frame["syscall_cut"],
+                  direct_callers=frame["direct_callers"],
+                  nested_callers=frame["nested_callers"])
+    if audited <= 0:
+        raise ValueError("no callee-saved register audits passed")
+    (work / "summary.json").write_text(json.dumps(result, indent=2) + "\n")
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    parser.add_argument("--stack-frames", action="store_true",
+                        help="only audit callee-saved register preservation at outer returns")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    if args.stack_frames:
+        print(json.dumps(stack_frames(args.elf, args.work_dir)))
+    else:
+        print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))

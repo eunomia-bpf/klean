@@ -2,6 +2,7 @@
 import json
 import os
 import struct
+import sys
 from pathlib import Path
 import subprocess
 import tempfile
@@ -86,10 +87,43 @@ zero_fill: .zero 1
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
 
 
+def check_stack_frames(work):
+    """Saved-register audits must not be promoted by stack-window results.
+
+    `saved` (push/pop RBX) and `nested` (a call inside a saved frame) must
+    audit as callee-saved. `mismatched` restores RBX's slot into R12, so its
+    stack window is still fine but no callee-saved audit may be claimed.
+    """
+    source, elf, out = work / "saved.S", work / "saved", work / "saved-frames"
+    source.write_text(".text\n.globl saved\n"
+                      ".type saved,@function\nsaved: pushq %rbx; movq $1, %rbx; popq %rbx; ret\n"
+                      ".size saved,.-saved\n"
+                      ".type nested,@function\nnested: pushq %rbx; call saved; popq %rbx; ret\n"
+                      ".size nested,.-nested\n"
+                      ".type mismatched,@function\nmismatched: pushq %rbx; popq %r12; ret\n"
+                      ".size mismatched,.-mismatched\n")
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,saved", source, "-o", elf],
+                   check=True)
+    report = json.loads(subprocess.check_output(
+        [sys.executable, str(ROOT / "solver/isa/linked.py"), elf,
+         "--stack-frames", "--work-dir", out], cwd=ROOT, text=True))
+    by_name = {row["symbols"][0]: row for row in report["entries"]}
+    assert report["audited_registers"] > 0, report
+    assert report["frames"] >= 3 and "saved" in by_name and "nested" in by_name
+    assert by_name["saved"]["callee_saved"], report
+    assert by_name["nested"]["callee_saved"], report
+    assert by_name["nested"]["call_depth"] > 0, report
+    if "mismatched" in by_name:
+        assert not by_name["mismatched"]["callee_saved"], report
+        assert by_name["mismatched"]["theorem"] == "Solver.Certificate.LinkedStack.verified", report
+    assert report["callee_saved"]["ClosedForProperty"] == report["audited_registers"]
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         check_range_bounds(work)
+        check_stack_frames(work)
         elf = work / "image"
         source = work / "ranges.S"
         transfers = []

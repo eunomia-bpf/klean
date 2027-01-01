@@ -59,10 +59,28 @@ def check(work):
     assert table["code_fetch"]["tiers"]["ClosedForProperty"] == 3
     assert table["code_fetch"]["relocation_count"] == 2
     assert table["distinct_addresses"] == 2
+    assert imports["installation"]["tiers"] == imports["tiers"]
+    assert imports["installation"]["tiers"]["ClosedForProperty"] == 2
+    assert imports["installation"]["theorem"] == "Solver.Certificate.LinkedArray.installed"
+
+    code = (work / "imports.proof").read_text() + "\nopen Client Solver.Certificate.LinkedArray\n"
+    # Admission checks are independent of the data and code footprint tests.
+    for a, b, ok in [(0, 8, True), (8, 0, True), (0, 0, False), (0, 7, False),
+                     (7, 0, False), (0, 2**64 - 8, True), (0, 2**64 - 7, False)]:
+        code += (f"example : checkSlots [{{ row0 with site := {a} }}, {{ row1 with site := {b} }}] "
+                 f"= {str(ok).lower()} := by decide +kernel\n")
+    code += "example : checkSlots [{ row0 with site := 2^64 - 7 }] = false := by decide +kernel\n"
+    # Check the actual qword values independently, with the first site written last.
+    bias = 0x100000
+    for i, row in enumerate(imports["entries"]):
+        code += (f"example : (install {{}} {bias} [row1, row0]).readSize .q {row['site']} "
+                 f"= {bias + row['pc']} := by decide +kernel\n")
+        code += (f"example (m : X86.Mem) : (install m {bias} [row1, row0]).readSize .q {row['site']} "
+                 f"= {bias + row['pc']} := (installedSlots.2 m {bias} [row1, row0] "
+                 f"(List.Perm.swap _ _ []) row{i} (by simp [bindings])).2\n")
 
     # Modify the last write to touch only the final, distinct destination.
     # The table itself is still separate, so the load check alone would pass.
-    code = (work / "imports.proof").read_text() + "\nopen Client Solver.Certificate.LinkedArray\n"
     text = mapping(targets[-1])
     dst = arrays.literal(targets[-1])
     start = targets[-1]["addr"]

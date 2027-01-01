@@ -49,10 +49,11 @@ def Scalar.valid : Scalar → Bool
 
 set_option maxHeartbeats 3000000 in
 theorem scalar_frame (d : GPR) (i : Scalar) (n : Nat) (a : Cpu) (live : a.stopped = false)
-    (legal : (i.op d).lockIllegal = false) (valid : i.valid = true) :
+    (legal : (i.op d).lockIllegal = false) (valid : i.valid = true)
+    (reg : GPR := .rsp) :
     let b := X86.step ⟨i.op d, n⟩ a
     b.mem = a.mem ∧ b.rip = a.rip + BitVec.ofNat 64 n ∧ b.stopped = false ∧
-      (d ≠ .rsp → b.regs.get .rsp = a.regs.get .rsp) := by
+      (d ≠ reg → b.regs.get reg = a.regs.get reg) := by
   simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
   cases i
   case' alu k _ _ _ => cases k

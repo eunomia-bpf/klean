@@ -9,7 +9,8 @@ The other rows retain their earlier property-specific measurements.
 
 Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`, except that selector proofs
+function on `Klean.Llvm.Effect.Hardware.machine`, except that callee execution uses
+[a machine with a call stack](#write-exclusion-through-direct-callees) and selector proofs
 for functions with calls use
 [the machine in which calls return](#functions-that-make-calls). The linked rows count distinct
 function ranges, instruction addresses, taken edges, interrupt flag updates
@@ -21,6 +22,7 @@ inline assembly inventories.
 | [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | [1 guarded](ssa-counter-return.md) |
 | [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
+| [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls | 16,979 | 241 | 241 | 241 |
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
@@ -548,6 +550,28 @@ proposed. Checked arithmetic is an instruction rather than a call here.
 
 To check the proposals from the emitted function to the kernel, run
 `python3 tests/extractor/test_dispatch_sweep.py` after `lake build`.
+
+### Write exclusion through direct callees
+
+[CallGraph.ReadOnly.verified](../solver/Solver/CallGraph/ReadOnly.lean)
+enters each callee body, saves the caller continuation and shows that no
+step of the selected CPU writes RAM or MMIO. The whole-build search binds
+a direct call to a non-weak definition in the same unit, or else to the
+one strong definition among the objects in `vmlinux.a`. It keeps the
+functions whose whole call tree stores nothing. Indirect calls, inline
+assembly, LLVM intrinsics without a scalar evaluator and unbound symbols
+exclude a function.
+
+On `beeee83a` with the IR snapshot below, 241 functions with direct calls
+are closed, 180 of them through a callee in another unit. The 1,545
+functions of the write exclusion row make no such call, so the two rows
+are disjoint. Symbol binding, like extraction, is an input to the theorem.
+The claim does not cover other CPUs, devices or runtime text patching.
+
+To repeat the count, extract with `klean-extract llvm --pack
+tests/extractor/preempt.toml --work-dir W/ir --json W/extract.json` and run
+`python3 usecases/linux/scripts/callees.py --build-dir B --work-dir W
+--inventory W/extract.json --lock W/lock`.
 
 ### Pointer casts and checked arithmetic
 

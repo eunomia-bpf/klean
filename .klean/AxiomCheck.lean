@@ -52,6 +52,7 @@ import Solver.Isa.Arm
 import Solver.Isa.Transfer
 import Solver.Isa.System
 import Solver.Isa.Refinement
+import Solver.Isa.Broadcast
 import Solver.Isa.Serialization
 import Solver.Isa.Descriptor
 import Solver.Isa.Interruptible
@@ -233,6 +234,17 @@ open Lean
     ``Solver.Isa.Retirement.refine,
     ``Solver.Isa.Retirement.x86Sim,
     ``Solver.Isa.Retirement.armSim,
+    ``Solver.Machine.Arch.X86.Broadcast.Request.covers_iff,
+    ``Solver.Machine.Arch.X86.Broadcast.launch,
+    ``Solver.Machine.Arch.X86.Broadcast.issue_preserves,
+    ``Solver.Machine.Arch.X86.Broadcast.response_preserves,
+    ``Solver.Isa.Broadcast.effect,
+    ``Solver.Isa.Broadcast.simulation,
+    ``Solver.Isa.Broadcast.protected_steps,
+    ``Solver.Isa.Broadcast.sync_step,
+    ``Solver.Isa.Broadcast.completed,
+    ``Solver.Isa.Jit.Backend.vmStep,
+    ``Solver.Isa.Jit.Backend.interleavedVmSim,
     ``Solver.Isa.Serialization.memorySim,
     ``Solver.Isa.Serialization.cpuidSim,
     ``Solver.Isa.Serialization.cpuid_step,

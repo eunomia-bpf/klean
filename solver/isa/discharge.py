@@ -534,12 +534,40 @@ def syscall_case(site):
     return Case("x86_64", "syscall", ".enter", kind="syscall")
 
 
+def broadcast_op(body):
+    if body in ("invlpgb", "tlbsync"):
+        return body
+    raw = re.fullmatch(r"\.byte\s+0[xX]0?[fF]\s*,\s*0[xX]0?1\s*,\s*0[xX][fF]([eEfF])", body)
+    if raw:
+        return "invlpgb" if raw[1].lower() == "e" else "tlbsync"
+
+
+def broadcast_case(site, op):
+    """Implicit long-mode descriptor registers, with no invented memory clobber."""
+    clobbers = site["clobbers"]
+    args = site["operands"]
+    inputs = ["{ax}", "{cx}", "{dx}"] if op == "invlpgb" else []
+    if (site["flags"] != ["sideeffect"] or site["signature"] != "void"
+            or site["result"] is not None or len(args) != len(inputs)
+            or len(set(clobbers)) != len(clobbers)
+            or set(clobbers) - {"cc", "dirflag", "fpsr", "flags", "memory"}
+            or site["constraints"] != ",".join(inputs + ["~{" + c + "}" for c in clobbers])):
+        return None
+    for arg, width in zip(args, (64, 32, 32)):
+        m = re.fullmatch(rf"i{width} (?:%[-a-zA-Z$._0-9]+|(-?[0-9]+))", arg)
+        if not m or (m[1] and not -(1 << (width - 1)) <= int(m[1]) < 1 << width):
+            return None
+    return Case("x86_64", op, "." + op, kind=op)
+
+
 def privilege_case(site, text):
     """Successful long-mode paths, with explicit register and clobber checks."""
     # An AT&T comment consumes the rest of its line. Never discard directives.
     body = re.sub(r"#[^\n]*", "", text).strip()
     if body == "syscall":
         return syscall_case(site)
+    if op := broadcast_op(body):
+        return broadcast_case(site, op)
     if status := msr_status_case(site, body):
         return status
     if debug := debug_case(site, body):
@@ -944,6 +972,13 @@ def project(site, reason):
             edge.update(requires="EFER.SCE", register_binding="external", handler="external",
                         return_path="external", continuation=site["index"] + 1,
                         number_operand=site["constraints"].split(",").index("0") - 1)
+        if special.kind in ("invlpgb", "tlbsync"):
+            edge.update(privilege="ring0", feature="INVLPGB", access="external")
+            if special.kind == "invlpgb":
+                edge.update(register_binding="external", translation_selection="external",
+                            completion="asynchronous")
+            else:
+                edge.update(completion="issuer", access_drain="external")
         if special.kind in ("hlt", "stiHlt"):
             edge["wake"] = "external"
         if special.kind in ("rdpkru", "wrpkru"):
@@ -1185,6 +1220,8 @@ theorem {name} : let t := X86.step {name}Instr (initial 0)
 # encoding. The kernel checks the bytes before instantiating each theorem.
 ENCODED_EFFECTS = {
     "syscall": ("Solver.Isa.Syscall", "Direction"),
+    **{op: ("Solver.Isa.Broadcast", "Solver.Machine.Arch.X86.Broadcast.Code")
+       for op in ("invlpgb", "tlbsync")},
     "counter": ("Solver.Isa.Counter", "Code"),
     "msrStatus": ("Solver.Isa.MsrStatus", "Direction"),
     "readDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
@@ -1674,6 +1711,8 @@ def debt_kind(site, reason):
         return "MissingDeviceSemantics"
     if re.search(r"\b(?:cli|sti|iretq?|pushfq?|popfq?|hlt|int3?|daifset|daifclr)\b", text):
         return "MissingInterruptSemantics"
+    if broadcast_op(text.strip()):
+        return "MissingPrivilegeSemantics"
     if reason in ("rdmsr", "wrmsr", "control-register") or re.search(
             r"\b(?:stac|clac|invlpg|invpcid|swapgs|syscall|sysretq?|[ls][ig]dtq?|wbinvd|"
             r"mrs|msr|eret)\b|%(?:cr|db|dr)\d+", text):

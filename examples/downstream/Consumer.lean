@@ -110,11 +110,20 @@ theorem shortIdt {p : Platform} (g : Gates p) (s : Solver.Isa.Descriptor.System 
   intro t step
   exact Nat.not_le_of_lt short ((deliver_iff g s i v).mp ⟨t, step⟩).2.1.2
 
+open Solver.Core Solver.Isa.RepeatStore Solver.Machine.Arch.X86
+  Solver.Machine.Arch.X86.RepeatStore in
+theorem noEarlyFence {p : Platform} (site : EnvSpec.Asm.Site) (pol : Policy) (i : CpuId)
+    (sz : X86.Size) (s : MachineState (platform p)) (more : 0 < count (s.cpus i).arch) :
+    ∀ t, ¬ (machine p site pol sz).step s (.vis (.fence i .compilerBarrier)) t := by
+  intro t step
+  exact Nat.ne_of_gt more (fence_requires_empty site pol sz i step).2.1
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
-      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace, ``shortIdt] do
+      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace,
+      ``shortIdt, ``noEarlyFence] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

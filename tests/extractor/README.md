@@ -77,11 +77,19 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks both
 the general effect theorem and a concrete execution. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `0bd3b59` after
-restoring CPUID certificate emission. The 172 distinct certificates cover
-21,185 local sites (95.99%). The remaining 884 sites include control-flow, ISA, privilege,
-interrupt and device gaps. All 22,069 sites still lack binary binding.
-The two machine verification tiers remain at zero for this artifact.
+The aggregate compares the same ordered 22,069 sites with `8584827`.
+The 175 distinct certificates cover 21,210 local sites (96.11%).
+The remaining 859 sites include control-flow, ISA, privilege, interrupt
+and device gaps. All 22,069 sites still lack binary binding. The two
+machine verification tiers remain at zero for this artifact.
+
+The 25 standalone `REP STOS` sites use a separate step per element.
+A zero count advances RIP and emits the requested compiler barrier.
+On a page fault the completed stores remain visible in the local virtual
+byte view, with RCX, RDI and the saved RIP identifying where to resume.
+The caller supplies byte permissions and the fault gate. Instruction
+selection, physical coherence, interrupt interleaving, other exceptions
+and handler execution remain open.
 
 Use `--previous-mapping old.jsonl` to compare two runs. Python checks the
 ordered site digests and preserves existing categories. Each bit of a

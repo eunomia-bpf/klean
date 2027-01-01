@@ -31,6 +31,7 @@ import Solver.Isa.System
 import Solver.Isa.Refinement
 import Solver.Isa.Serialization
 import Solver.Isa.Descriptor
+import Solver.Isa.RepeatStore
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -82,6 +83,14 @@ open Lean
     ``Solver.Isa.Serialization.mfenceSim,
     ``Solver.Machine.Arch.X86.Descriptor.roundtrip,
     ``Solver.Machine.Arch.X86.Descriptor.Transfer.correct,
+    ``Solver.Machine.Arch.X86.RepeatStore.progress,
+    ``Solver.Machine.Arch.X86.RepeatStore.remaining,
+    ``Solver.Isa.RepeatStore.checked,
+    ``Solver.Isa.RepeatStore.simulation,
+    ``Solver.Isa.RepeatStore.fence_requires_empty,
+    ``Solver.Isa.RepeatStore.stores,
+    ``Solver.Isa.RepeatStore.effect,
+    ``Solver.Isa.RepeatStore.fault,
     ``Solver.Isa.Descriptor.simulation,
     ``Solver.Isa.Descriptor.effect,
     ``Solver.Isa.Descriptor.deliver_iff,

@@ -119,6 +119,45 @@ class DischargeTest(unittest.TestCase):
             self.assertEqual(report["instructions"][row["instruction"]]["bytes"], expected)
             self.assertEqual(row["cfg"][0]["compiler_barrier"], expected == "0f011e")
 
+    def test_repeat_store(self):
+        rows = []
+        for suffix, bits in zip("bwlq", (8, 16, 32, 64)):
+            row, = extract(f'%r = call {{ ptr, i64 }} asm sideeffect "rep stos{suffix}", '
+                           f'"={{di}},={{cx}},{{ax}},0,1,~{{memory}}"(i{bits} 42, ptr %p, i64 3)')
+            rows.append(row)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["x86_groups"], {"repeatStore": 4})
+            self.assertEqual(report["MissingBinaryBinding"], 4)
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            for n, code in enumerate(("f3aa", "f366ab", "f3ab", "f348ab")):
+                edge, = index[n]["cfg"]
+                self.assertEqual(edge["operand_bytes"], 1 << n)
+                self.assertTrue(edge["compiler_barrier"])
+                self.assertEqual(edge["access"], "external")
+                entry = report["instructions"][index[n]["instruction"]]
+                self.assertEqual(entry["bytes"], code)
+                self.assertEqual(entry["machine_lemma"], "Solver.Isa.RepeatStore.simulation")
+            (ops, _), = D.project(rows[0], D.lower(rows[0]))
+            bad = work / "WrongSize.lean"
+            bad.write_text(D.PRELUDE + D.certificate(ops[0], bytes.fromhex("f3ab"), "wrong"))
+            result = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("decide", result.stdout)
+
+        for change in (dict(result=None), dict(signature="{ ptr, i32 }"),
+                       dict(operands=["i16 42", "ptr %p", "i64 3"]),
+                       dict(operands=["i8 42", "ptr %p", "i32 3"]),
+                       dict(constraints="={di},={cx},{ax},1,0,~{memory}"),
+                       dict(constraints="={di},={cx},{ax},0,1", clobbers=[])):
+            with self.assertRaises(ValueError):
+                D.project(dict(rows[0], **change), "unsupported")
+        self.assertFalse(D.project(dict(rows[0], text="rep stosb; nop"), "unsupported"))
+
     def test_cpuid_registers_and_order(self):
         rows = extract("""%a = call { i32, i32, i32, i32 } asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},0,2,~{memory}"(i32 %v, i32 1)
   %b = call i32 asm "cpuid", "={ax},{ax},~{ebx},~{ecx},~{edx}"(i32 0)

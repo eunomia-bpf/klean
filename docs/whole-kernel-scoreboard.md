@@ -33,6 +33,7 @@ inline assembly inventories.
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
+| [Direct call, destination fetch and saved continuation](#direct-call-sites), linked x86-64 call addresses | 48,056 | 43,590 | 43,590 | 43,590 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
@@ -256,6 +257,30 @@ samples. Enough ready samples give the entire payload. The observation
 ends at the synchronous bus. This does not establish a path between
 fragments in the original program, timeout behavior, device progress,
 physical delivery or additional whole-function or inline assembly coverage.
+
+### Direct call sites
+
+The same minimal image has **48,056** distinct direct call addresses proposed
+by GNU objdump. The sweep closed **43,590** sites reaching **8,082** distinct
+destinations. Of the remaining sites, 4,058 have at least one instruction
+outside executable file-backed segments and 408 failed decoding or address
+checks. Calls can occur after earlier transfers or unsupported instructions.
+The count is independent of function symbols and includes 19,908 calls to
+lower addresses.
+
+[LinkedCallSite](../solver/Solver/EndToEnd/LinkedCallSite.lean) checks three
+instruction windows against one ELF64 load map. From a live CPU at the call,
+the byte and graph steps agree. RIP becomes the canonical destination
+computed from the signed displacement, RSP decreases by eight and the word
+read back there is the address immediately after the call. Both the new RIP
+and that saved word select complete decoded instructions in the resulting
+text. Each row of `call-sites.jsonl` records all three windows, a theorem and
+an index within its batch. The default sweep reports `linked.call_sites`.
+
+The step uses immutable instruction bytes and a separate total virtual data
+store. The result does not establish that execution reaches the call, that
+the stack is mapped, that either endpoint executes or that the callee returns.
+It gives no additional credit to whole functions or source-level calls.
 
 ### Linked data slots and target execution
 
@@ -814,6 +839,7 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --call-sites --work-dir "$WORK/call-sites"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```

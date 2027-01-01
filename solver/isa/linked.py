@@ -33,7 +33,8 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, *, include_calls=True):
+    destinations = {}
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
@@ -46,6 +47,11 @@ def propose(elf, ranges, path):
                 addr = int(cols[0][:-1], 16)
                 insns[addr] = bytes.fromhex(cols[1])
                 words = cols[2].split()
+                if include_calls and len(words) > 1 and words[0] in ("call", "callq"):
+                    try:
+                        destinations[addr] = int(words[1], 16)
+                    except ValueError:
+                        pass  # Indirect call.
                 if len(words) > 1 and words[0].startswith("j"):
                     targets = jumps if words[0] == "jmp" else branches
                     try:
@@ -62,6 +68,13 @@ def propose(elf, ranges, path):
     sources = {}
     entries = {pc for pc, _ in ranges}
     with path.open("w") as out:
+        calls = {}
+        for pc, dest in sorted(destinations.items()):
+            call = insns[pc]
+            first, back = insns.get(dest), insns.get(pc + len(call))
+            calls[pc] = dest, (call, first, back)
+            if first and back:
+                print("call", pc, len(call), dest, len(first), len(back), file=out)
         for pc, size in sorted(ranges):
             end = pc + size
             addr = pc
@@ -105,7 +118,7 @@ def propose(elf, ranges, path):
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, edges, sources, landings
+    return proposals, whole, ports, gates, edges, sources, landings, calls
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -210,13 +223,70 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay_call_sites(elf, work, calls, checked):
+    """One receipt per instruction address, independent of symbol coverage."""
+    loads, header = pointers.load_map(elf.read_bytes(), elf)
+    groups, missed = defaultdict(list), Counter()
+    for pc, (dest, parts) in sorted(calls.items()):
+        call, first, back = parts
+        if not first or not back:
+            missed["missing_instruction"] += 1
+            continue
+        segs = [pointers.locate(loads, addr, len(part))
+                for addr, part in zip((pc, dest, pc + len(call)), parts)]
+        if any(not seg or not seg[2] & 1 for seg in segs):
+            missed["not_executable"] += 1
+        elif pc not in checked:
+            missed["rejected_decode_or_address"] += 1
+        else:
+            groups[tuple(seg[0] for seg in segs)].append((pc, dest, parts))
+
+    proof = work / "CallSites.lean"
+    rows = []
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedCallSite", "import Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedCallSite",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 8192", *header, sep="\n", file=out)
+        for segments, sites in sorted(groups.items()):
+            mappings = " ".join(f"ok{i} mem{i}" for i in segments)
+            for start in range(0, len(sites), 64):
+                j = len(rows)
+                name = f"calls{j}"
+                vals = []
+                for k, (pc, dest, (call, first, back)) in enumerate(sites[start:start+64]):
+                    vals.append(f"⟨⟨{pc}, {list(call)}⟩, ⟨{dest}, {list(first)}⟩, {list(back)}⟩")
+                    rows.append(dict(pc=hex(pc), call=call.hex(), target=hex(dest),
+                                     first=first.hex(), continuation=hex(pc + len(call)),
+                                     resume=back.hex(), theorem=name, index=k, residual=[]))
+                print(f"def sites{j} : List Site := [{', '.join(vals)}]",
+                      f"theorem {name} : ∀ x ∈ sites{j}, Receipt binary image x :=",
+                      f"  batch parsed {mappings} (by decide +kernel)",
+                      f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                      'throwError "call site audit failed"', sep="\n", file=out)
+    before = digest(proof)
+    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    if before != digest(proof) or len(rows) + missed.total() != len(calls):
+        raise ValueError("inconsistent call site replay")
+    receipts = work / "call-sites.jsonl"
+    receipts.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
+    return dict(property="Direct call step with decoded target and saved continuation",
+                unit="distinct direct call address", missed=missed,
+                targets=len({r["target"] for r in rows}),
+                receipts_sha256=digest(receipts), proof_sha256=before,
+                tiers=dict(Extracted=len(calls), LocallyCertified=len(rows),
+                           ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+
+
+def replay(elf, work, *, ports_only=False, calls_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
-    ranges = {} if ports_only else inventory(elf)
+    ranges = {} if ports_only or calls_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings, calls = propose(
+        elf, ranges, spans, include_calls=not ports_only)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -230,6 +300,22 @@ def replay(elf, work, *, ports_only=False):
     pending = len(ranges) - len(proposals)
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
+    blocks, checked_calls = [], set()
+    for line in result.splitlines():
+        pc, (kind, (detail, chunks)) = json.loads(line)
+        if kind == "call":
+            if pc in checked_calls or calls.get(pc) != (detail, tuple(map(bytes, chunks))):
+                raise ValueError("inconsistent direct call proposal")
+            checked_calls.add(pc)
+        else:
+            blocks.append((pc, kind, detail, chunks))
+    call_report = replay_call_sites(elf, work, calls, checked_calls)
+    if digest(elf) != original:
+        raise ValueError("ELF changed during call replay")
+    if calls_only:
+        report = dict(elf_sha256=original, call_sites=call_report)
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     # Ranges sharing an address can share a checked prefix. Rows arrive in span order.
     checked = defaultdict(list)
     for (pc, size), parts in sorted(proposals.items()):
@@ -244,8 +330,7 @@ def replay(elf, work, *, ports_only=False):
         print("import Solver.EndToEnd.LinkedBound\nimport Solver.EndToEnd.LinkedGraph\n"
               "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
-        for line in result.splitlines():
-            pc, (kind, (detail, chunks)) = json.loads(line)
+        for pc, kind, detail, chunks in blocks:
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
             if kind == "source":
@@ -315,7 +400,7 @@ def replay(elf, work, *, ports_only=False):
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
-                  range_bound=range_report, conditional_targets=conditional,
+                  range_bound=range_report, conditional_targets=conditional, call_sites=call_report,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -488,6 +573,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--call-sites", action="store_true", help="only replay direct call sites")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            calls_only=args.call_sites)))

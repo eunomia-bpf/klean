@@ -86,9 +86,56 @@ zero_fill: .zero 1
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
 
 
+def check_call_sites(work):
+    source, elf, out = work / "calls.S", work / "calls", work / "calls-out"
+    source.write_text("""
+.text
+.globl entry
+entry:
+    call *%rax
+    call target
+    xor %eax, %eax
+    call entry
+    ret
+target:
+    push %rbx
+    call datum
+    ret
+    call target
+    .byte 0x06  # Invalid in long mode.
+.data
+datum: .byte 0xc3
+""")
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,entry", source, "-o", elf],
+                   check=True)
+    result = subprocess.check_output([SOLVE, "linked", elf, "--call-sites", "--work-dir", out],
+                                     cwd=ROOT, text=True)
+    report = json.loads(result)["call_sites"]
+    assert report["tiers"] == dict(Extracted=4, LocallyCertified=2,
+                                   ConditionallyMachineVerified=2, ClosedForProperty=2), report
+    assert report["missed"] == {"missing_instruction": 1, "rejected_decode_or_address": 1}
+    forward, backward = map(json.loads, (out / "call-sites.jsonl").read_text().splitlines())
+    assert forward["first"] == "53" and forward["resume"] == "31c0"
+    assert backward["first"] == "ffd0" and backward["resume"] == "c3"
+    proof = (out / "CallSites.lean").read_text()
+
+    def target(row):
+        return f"⟨{int(row['target'], 16)}, {list(bytes.fromhex(row['first']))}⟩"
+
+    # Substitute a real destination with matching bytes, then a different valid resume opcode.
+    for old, new in [(target(forward), target(backward)), ("[49, 192]", "[51, 192]")]:
+        assert proof.count(old) == 1
+        bad = work / "BadCall.lean"
+        bad.write_text(proof.replace(old, new))
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        check_call_sites(work)
         check_range_bounds(work)
         elf = work / "image"
         source = work / "ranges.S"
@@ -159,6 +206,7 @@ def main():
                                          cwd=ROOT, text=True)
         report = json.loads(result)
         assert report["conditional_targets"]["tiers"]["ClosedForProperty"] == 1
+        assert report["call_sites"]["tiers"]["ClosedForProperty"] == 1
         totals = report["tiers"]
         assert totals["Extracted"] == range_count and totals["ClosedForProperty"] == 7
         linked = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]

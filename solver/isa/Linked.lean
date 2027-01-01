@@ -1,5 +1,6 @@
 import Solver.EndToEnd.LinkedWrites
 import Solver.EndToEnd.LinkedRange
+import Solver.EndToEnd.LinkedCallSite
 import Lean
 
 /-! Search over proposed instruction boundaries in fixed-address executables.
@@ -50,6 +51,18 @@ def main (args : List String) : IO Unit := do
   let input ← IO.FS.lines spans
   for line in input do
     let fields := line.splitOn " "
+    if fields.head? == some "call" then
+      let some [pc, n, dst, k, m] := fields.tail.mapM String.toNat?
+        | throw (IO.userError "invalid call proposal")
+      let some call := window img (fun _ => true) pc n | continue
+      let some first := window img (fun _ => true) dst k | continue
+      let some back := window img (fun _ => true) (pc+n) m | continue
+      let site : Solver.EndToEnd.LinkedCallSite.Site := ⟨⟨pc, call⟩, ⟨dst, first⟩, back⟩
+      if Solver.EndToEnd.LinkedCallSite.matchesCall site &&
+          (Solver.Binary.decode first).isSome && (Solver.Binary.decode back).isSome then
+        let parts := [call, first, back].map (List.map UInt8.toNat)
+        IO.println (Lean.toJson (pc, "call", dst, parts)).compress
+      continue
     let source := fields.head? == some "source"
     let landing := fields.head? == some "landing"
     let whole := fields.head? == some "range"

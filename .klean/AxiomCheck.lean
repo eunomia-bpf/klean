@@ -11,6 +11,7 @@ import Solver.EndToEnd.Quiescence
 import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
+import Solver.Machine.Interrupt.Shadow
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
 import Solver.Machine.Memory.Progress
@@ -762,6 +763,12 @@ open Lean
     ``Solver.Machine.Transaction.Publication.complete,
     ``Solver.Machine.Transaction.Publication.stale,
     ``Solver.Machine.Transaction.Publication.late,
+    ``Solver.Machine.Interrupt.Shadow.interval_step,
+    ``Solver.Machine.Interrupt.Shadow.admission_iff,
+    ``Solver.Machine.Interrupt.Shadow.successor,
+    ``Solver.Machine.Interrupt.Shadow.satisfied,
+    ``Solver.Machine.Interrupt.Shadow.transition,
+    ``Solver.Machine.Interrupt.Shadow.verified,
     ``Solver.Machine.Interrupt.raise_pending,
     ``Solver.Machine.Interrupt.delivery_requires,
     ``Solver.Machine.Interrupt.blocked_raise,

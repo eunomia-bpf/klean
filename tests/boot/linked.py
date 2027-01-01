@@ -19,6 +19,8 @@ def main():
             "write": "movq %rax, 8(%rdi); ret",
             "early": "ret; ret",
             "nested": "call read; ret",
+            "flags": "cli; incq %gs:8(%rip); sti; popq %rax; sti; jmp read",
+            "special": "cli; hlt; sti; rep movsb; cli; syscall",
             "unfinished": "xorl %eax, %eax",
         }
         source.write_text(".text\n.globl read\n" + "".join(
@@ -34,6 +36,15 @@ def main():
         rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
         assert {row["exit"]: row["symbols"] for row in rows} == {
             "return": ["alias_read", "read"], "direct_jump": ["transfer"]}
+        shadow = work / "shadow"
+        checked = json.loads(subprocess.check_output(
+            [SOLVE, "linked", "--shadow", elf, "--work-dir", shadow], cwd=ROOT, text=True))
+        assert checked["tiers"]["Extracted"] == 6 and checked["tiers"]["ClosedForProperty"] == 3
+        assert checked["closed_by_opcode"] == {"sti": 2, "cli": 1}
+        assert checked["open_windows"] == {"successor": 3}
+        spans = [json.loads(line) for line in (shadow / "shadow.jsonl").read_text().splitlines()]
+        assert [row["op"] for row in spans] == ["cli", "sti", "sti"]
+        assert spans[0]["bytes"] == "fa6548ff0508000000" and spans[1]["bytes"] == "fb58"
         # Reverse the direction of the memory move, retaining the same length.
         image = elf.read_bytes()
         load = bytes.fromhex("488b4708")

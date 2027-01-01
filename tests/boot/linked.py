@@ -130,6 +130,10 @@ def main():
             "trailing": "movq %rdx, (%rdi); ret; ret",
             "early": "ret; ret",
             "nested": "call read; ret",
+            "mixed": ("pushq %rax; movb %al, (%rsp); test %edi,%edi; jne 1f; "
+                      "movl %eax,(%rsi); 1: ret"),
+            "near_branch": "1: movw %ax, (%rsi); .byte 0x0f, 0x85; .long 1b - . - 4",
+            "after_call": "pushq %rax; call read; jne 1f; 1: ret",
             "flags": "cli; incq %gs:8(%rip); sti; popq %rax; sti; jmp read",
             "special": "cli; hlt; sti; rep movsb; cli; syscall",
             "unfinished": "xorl %eax, %eax",
@@ -257,6 +261,23 @@ def main():
         stack = next(r for r in stores if r["symbols"] == ["stack"])
         stale_claim("ReorderedPush", stack, row_claim(stack, stores=[2, 1, 8]),
                     "stores := [2, 1, 8]")
+        # A valid return plan with unchanged ELF bytes is not a conditional exit.
+        stale_claim("WrongTransfer", marked, row_claim(marked) + " true", "is false")
+        entries = report["entry_writes"]
+        assert entries["tiers"] == dict(Extracted=range_count, LocallyCertified=2,
+                                        ConditionallyMachineVerified=2, ClosedForProperty=2)
+        mixed, near = map(json.loads, (out / "entry-writes.jsonl").read_text().splitlines())
+        assert mixed["symbols"] == ["mixed"] and mixed["stores"] == [8, 1]
+        assert mixed["widths"][-1] == 2 and mixed["size"] < mixed["extent"]
+        assert near["symbols"] == ["near_branch"] and near["stores"] == [2]
+        assert near["widths"][-1] == 6 and near["size"] == near["extent"]
+        proof = (out / "EntryWrites.lean").read_text()
+        stale_claim("WrongEntryExtent", mixed, row_claim(mixed, extent=mixed["size"]),
+                    f"extent := {mixed['size']}")
+        focused = json.loads(subprocess.check_output(
+            [SOLVE, "linked", elf, "--entry-writes", "--work-dir", work / "entry"],
+            cwd=ROOT, text=True))
+        assert focused == {"elf_sha256": report["elf_sha256"], "entry_writes": entries}
         intact = subprocess.run(["lake", "env", "lean", out / "Writes.lean"], cwd=ROOT,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert intact.returncode == 0, intact.stdout

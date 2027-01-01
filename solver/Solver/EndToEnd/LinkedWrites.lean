@@ -2,7 +2,7 @@ import Solver.Certificate.LinkedStep
 import Solver.Certificate.LoadMap
 import Solver.Binary.MemLoop
 
-/-! Complete straight-line ranges with data stores. The instruction port
+/-! Straight-line prefixes with stores through the first transfer. The instruction port
 reads immutable ELF bytes. Effective addresses and values use the current
 ISA state, including the results of all preceding stores. -/
 namespace Solver.EndToEnd.LinkedWrites
@@ -79,6 +79,7 @@ inductive Action where
   | pop (z : Size) (dst : GPR)
   | ret
   | jump (d : Val)
+  | branch (cc : Cc) (d : Val)
 
 def Action.op : Action → X86.Op
   | .scalar d s => s.op d
@@ -87,9 +88,10 @@ def Action.op : Action → X86.Op
   | .pop z d => .pop z (.reg d)
   | .ret => .ret
   | .jump d => .jmp (.rel d)
+  | .branch cc d => .jcc cc d
 
 def Action.last : Action → Bool
-  | .ret | .jump .. => true
+  | .ret | .jump .. | .branch .. => true
   | _ => false
 
 def Action.valid : Action → Bool
@@ -101,6 +103,7 @@ def classifyOp (op : X86.Op) : Option Action :=
   match classify op with
   | some (.plain d s) => some (.scalar d s)
   | some .ret => some .ret
+  | some (.branch cc d) => some (.branch cc d)
   | some (.jump d) => some (.jump d)
   | _ => match op with
     | .push z x => some (.push z x)
@@ -125,12 +128,19 @@ def checkPlan : Plan → Bool
   | [] => true
   | (a, _) :: xs => a.valid && !a.op.lockIllegal && a.last == xs.isEmpty && checkPlan xs
 
-def propose (pc : Nat) (body : Control.Body) : Option Plan := do
+/-- checkPlan forbids earlier transfers. Keep conditional exits separate
+from the return and direct jump property even at the exact symbol end. -/
+def endsInBranch (xs : Plan) : Bool :=
+  match xs.getLast? with
+  | some (.branch .., _) => true
+  | _ => false
+
+def propose (pc : Nat) (body : Control.Body) (conditional := false) : Option Plan := do
   let g ← lift (layout pc body)
   let xs ← g.mapM fun (_, op) => do
     let .user u := op | none
     return (← classifyOp u.op, u.len)
-  guard (checkPlan xs && !(widths xs).isEmpty)
+  guard (checkPlan xs && endsInBranch xs == conditional && !(widths xs).isEmpty)
   return xs
 
 /-- PUSH reads the source with the old stack pointer, then writes below it. -/
@@ -185,6 +195,16 @@ theorem Action.frame (a : Action) (n : Nat) (c : Cpu) (live : c.stopped = false)
   | ret =>
     have same := ((LinkedBlock.Action.exit).frame n c live legal).1
     exact ⟨⟨same, fun q _ => congrArg (fun m : Mem => m.read q) same⟩, by simp [last]⟩
+  | branch cc d =>
+    have preserved : (Action.run (.branch cc d) n c).mem = c.mem := by
+      simp only [run, X86.step, live, legal, Bool.false_eq_true, ite_false]
+      simp only [op, Cpu.setRipChecked, Cpu.halt]
+      split
+      · split
+        · rfl
+        · split <;> rfl
+      · rfl
+    exact ⟨⟨preserved, fun q _ => congrArg (fun m : Mem => m.read q) preserved⟩, by simp [last]⟩
   | jump d =>
     have same := ((LinkedBlock.Action.jump d).frame n c live legal).1
     exact ⟨⟨same, fun q _ => congrArg (fun m : Mem => m.read q) same⟩, by simp [last]⟩
@@ -203,15 +223,22 @@ theorem footprint_length (xs : Plan) (c : Cpu) :
     rw [footprint, List.length_append, ih]
     cases x <;> simp [Action.span, widths]
 
+/-- Each update uses the state produced by the preceding instruction.
+The final state includes the ISA's actual choice at a conditional exit. -/
+def Ordered : Plan → Cpu → Cpu → Prop
+  | [], c, b => b = c
+  | (x, n) :: xs, c, b =>
+    x.Frame n c (x.run n c) ∧ Ordered xs (x.run n c) b
+
 def graph (pc : Val) (xs : Plan) := chain pc (instructions xs)
 
 theorem execution {xs : Plan} {g : Graph} (ok : checkPlan xs = true)
     (i : CpuId) (a : State) (live : xs ≠ [] → a.isa.stopped = false)
     (sub : ∀ x ∈ graph a.isa.rip xs, x ∈ g) :
     ∃ b, Path g i a (List.replicate xs.length .tau) b ∧
-      ∀ q, q ∉ footprint xs a.isa → b.isa.mem.read q = a.isa.mem.read q := by
+      Ordered xs a.isa b.isa ∧ ∀ q, q ∉ footprint xs a.isa → b.isa.mem.read q = a.isa.mem.read q := by
   induction xs generalizing a with
-  | nil => exact ⟨a, .done _, fun _ _ => rfl⟩
+  | nil => exact ⟨a, .done _, rfl, fun _ _ => rfl⟩
   | cons head xs ih =>
     obtain ⟨x, n⟩ := head
     simp only [checkPlan, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at ok
@@ -228,10 +255,10 @@ theorem execution {xs : Plan} {g : Graph} (ok : checkPlan xs = true)
       change y ∈ graph (x.run n a.isa).rip xs at mem
       rw [(more e).1] at mem
       exact sub y (List.mem_cons_of_mem _ mem)
-    obtain ⟨z, path, outside⟩ := ih tail b (fun ne => (more ne).2) suffix
+    obtain ⟨z, path, ordered, outside⟩ := ih tail b (fun ne => (more ne).2) suffix
     rw [List.length_cons, List.replicate_succ]
     refine ⟨z, .next (op := .user ⟨x.op, n⟩) (sub _ (List.mem_cons_self ..))
-      ⟨alive, by simp⟩ rfl path, ?_⟩
+      ⟨alive, by simp⟩ rfl path, ⟨frame, ordered⟩, ?_⟩
     intro q miss
     rw [footprint, List.mem_append, not_or] at miss
     exact (outside q miss.2).trans (frame.2 q miss.1)
@@ -280,21 +307,22 @@ structure Row where
   /-- Size of the function symbol. The checked body is a prefix of it. -/
   extent : Nat
 
-def inspect (f : File) (text : Mapping) (r : Row) : Bool :=
+def inspect (f : File) (text : Mapping) (r : Row) (conditional := false) : Bool :=
   let n := r.body.flatten.length
   decide (text.base ≤ r.pc ∧ r.pc + n ≤ text.base + text.len) && decide (n ≤ r.extent) &&
     f.function r.table r.symbol r.pc r.extent &&
     f.slice (text.off + (r.pc - text.base)) n == r.body.flatten &&
-    (propose r.pc r.body).any fun xs =>
-      checkPlan xs && !(widths xs).isEmpty && widths xs == r.stores &&
+    (propose r.pc r.body conditional).any fun xs =>
+      checkPlan xs && endsInBranch xs == conditional && !(widths xs).isEmpty && widths xs == r.stores &&
       decide (lift (layout r.pc r.body) = some (graph (BitVec.ofNat 64 r.pc) xs))
 
-def Receipt (f : File) (img : Image) (r : Row) : Prop :=
+def Receipt (f : File) (img : Image) (r : Row) (conditional := false) : Prop :=
   let code := layout r.pc r.body
   let pc := BitVec.ofNat 64 r.pc
   parse f.bytes false = some img ∧ f.function r.table r.symbol r.pc r.extent = true ∧
   r.body.flatten.length ≤ r.extent ∧
-  ∃ xs, checkPlan xs = true ∧ widths xs = r.stores ∧ widths xs ≠ [] ∧ lift code = some (graph pc xs) ∧
+  ∃ xs, checkPlan xs = true ∧ endsInBranch xs = conditional ∧
+    widths xs = r.stores ∧ widths xs ≠ [] ∧ lift code = some (graph pc xs) ∧
     ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
       s.memory = load img before →
       ContractSatisfied (machine p (fromBytes code)) s (contract p (graph pc xs)) ∧
@@ -302,16 +330,17 @@ def Receipt (f : File) (img : Image) (r : Row) : Prop :=
         a.isa.rip = pc → a.isa.stopped = false →
         (footprint xs a.isa).length = r.stores.sum ∧
         ∃ t, Steps (machine p (fromBytes code)) s (List.replicate xs.length .tau) t ∧
+          Ordered xs a.isa (t.cpus i).arch.isa ∧
           ∀ q, q ∉ footprint xs a.isa → (t.cpus i).arch.isa.mem.read q = a.isa.mem.read q
 
-theorem replay {f : File} {img : Image} {text : Mapping} {r : Row}
+theorem replay {f : File} {img : Image} {text : Mapping} {r : Row} {conditional : Bool}
     (parsed : parse f.bytes false = some img) (valid : text.ok f)
-    (mem : text.segment f ∈ img.segments) (ok : inspect f text r = true) :
-    Receipt f img r := by
+    (mem : text.segment f ∈ img.segments) (ok : inspect f text r conditional = true) :
+    Receipt f img r conditional := by
   simp only [inspect, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Option.any_eq_true,
     Bool.not_eq_true', List.isEmpty_eq_false_iff] at ok
-  obtain ⟨⟨⟨⟨extent, prefixed⟩, sym⟩, bytes⟩, xs, _, ⟨⟨⟨ck, writes⟩, eq⟩, lifted⟩⟩ := ok
-  refine ⟨parsed, sym, prefixed, xs, ck, eq, writes, lifted, ?_⟩
+  obtain ⟨⟨⟨⟨extent, prefixed⟩, sym⟩, bytes⟩, xs, _, ⟨⟨⟨⟨ck, exitKind⟩, writes⟩, eq⟩, lifted⟩⟩ := ok
+  refine ⟨parsed, sym, prefixed, xs, ck, exitKind, eq, writes, lifted, ?_⟩
   intro before p s loaded
   have bound : Bound (layout r.pc r.body) s.memory := by
     rw [loaded]
@@ -320,9 +349,9 @@ theorem replay {f : File} {img : Image} {text : Mapping} {r : Row}
     exact bound before
   refine ⟨verified ck lifted p s bound, ?_⟩
   intro i a rip live
-  obtain ⟨b, path, outside⟩ := execution (g := graph (BitVec.ofNat 64 r.pc) xs)
+  obtain ⟨b, path, ordered, outside⟩ := execution (g := graph (BitVec.ofNat 64 r.pc) xs)
     ck i a (fun _ => live) (by rw [rip]; exact fun _ h => h)
   obtain ⟨t, steps, last⟩ := path.steps lifted s bound rfl
-  exact ⟨by rw [footprint_length, eq], t, steps, by rw [last]; exact outside⟩
+  exact ⟨by rw [footprint_length, eq], t, steps, by rw [last]; exact ⟨ordered, outside⟩⟩
 
 end Solver.EndToEnd.LinkedWrites

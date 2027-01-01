@@ -33,11 +33,12 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, *, entry_only=False):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
     jumps = {}
+    transfers = set()
     branches = {}
     with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:
@@ -46,6 +47,8 @@ def propose(elf, ranges, path):
                 addr = int(cols[0][:-1], 16)
                 insns[addr] = bytes.fromhex(cols[1])
                 words = cols[2].split()
+                if words and words[0] in ("call", "jmp", "ret"):
+                    transfers.add(addr)
                 if len(words) > 1 and words[0].startswith("j"):
                     targets = jumps if words[0] == "jmp" else branches
                     try:
@@ -57,6 +60,7 @@ def propose(elf, ranges, path):
         if proc.wait():
             raise ValueError("disassembly failed")
     proposals = {}
+    entry_prefixes = {}
     whole = {}
     edges = {}
     sources = {}
@@ -66,12 +70,19 @@ def propose(elf, ranges, path):
             end = pc + size
             addr = pc
             parts = []
-            internal = branched = external = False
+            internal = branched = external = transferred = False
             prefix = None
             while addr < end and (part := insns.get(addr)):
                 internal |= addr in jumps and pc <= jumps[addr] < end
                 conditional = (0x70 <= part[0] <= 0x7f or
                                (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
+                # Lean independently checks the terminal opcode and every earlier step.
+                if conditional and not transferred and addr + len(part) <= end:
+                    entry_prefixes[pc, size] = parts + [part]
+                    print("entry", size, pc, *map(len, entry_prefixes[pc, size]), file=out)
+                transferred |= conditional or addr in transfers
+                if entry_only and transferred:
+                    break
                 if conditional and addr in branches and not pc <= branches[addr] < end:
                     external = True
                     target = branches[addr]
@@ -83,6 +94,8 @@ def propose(elf, ranges, path):
                 if (prefix is None and part[0] in (0xc3, 0xe9, 0xeb)
                         and (addr == end or not branched and addr < end)):
                     prefix = len(parts)
+            if entry_only:
+                continue
             # Preserve the first-transfer prefix for existing properties.
             # Range bounds always use the entire symbol.
             if external and addr == end:
@@ -105,7 +118,7 @@ def propose(elf, ranges, path):
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, edges, sources, landings
+    return proposals, whole, ports, gates, edges, sources, landings, entry_prefixes
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -210,13 +223,14 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay(elf, work, *, ports_only=False, entry_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings, entry_prefixes = propose(
+        elf, ranges, spans, entry_only=entry_only)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -236,6 +250,7 @@ def replay(elf, work, *, ports_only=False):
         checked[pc, sum(map(len, parts))].append(size)
     rows = []
     writes = {}
+    entry_writes = {}
     ranked = {}
     checked_sources, checked_landings = {}, {}
     counts = Counter()
@@ -248,6 +263,13 @@ def replay(elf, work, *, ports_only=False):
             pc, (kind, (detail, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
+            if kind == "entry":
+                extent, stores = detail
+                key = pc, extent
+                if entry_prefixes.pop(key, None) != parts:
+                    raise ValueError("inconsistent conditional write prefix")
+                entry_writes[key] = stores, chunks
+                continue
             if kind == "source":
                 if sources.pop((pc, detail)) != parts:
                     raise ValueError("inconsistent branch source")
@@ -302,6 +324,13 @@ def replay(elf, work, *, ports_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
+    entry_report = replay_symbols(elf, work, ranges, entry_writes, bounds=False, entry=True)
+    if entry_only:
+        if digest(elf) != original:
+            raise ValueError("ELF changed during entry write replay")
+        report = dict(elf_sha256=original, entry_writes=entry_report)
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
@@ -314,7 +343,8 @@ def replay(elf, work, *, ports_only=False):
     receipts = work / "linked.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-                  translated=instruction_fetch, writes=write_report, interleaved=interleaved,
+                  translated=instruction_fetch, writes=write_report, entry_writes=entry_report,
+                  interleaved=interleaved,
                   range_bound=range_report, conditional_targets=conditional,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
@@ -424,14 +454,20 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
                            ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
-def replay_symbols(elf, work, ranges, candidates, *, bounds):
+def replay_symbols(elf, work, ranges, candidates, *, bounds, entry=False):
     """Bind symbol claims to their executable mapping and symbol-table entry."""
     if bounds:
         module, stem, label = "LinkedRange", "RangeBounds", "rangeBound"
         prop = "Sequential step bound through internal direct jumps to RET or external JMP"
+        filename = "range-bounds.jsonl"
+    elif entry:
+        module, stem, label = "LinkedWrites", "EntryWrites", "entryWrites"
+        prop = "Sequential write footprints from entry through the first conditional transfer"
+        filename = "entry-writes.jsonl"
     else:
         module, stem, label = "LinkedWrites", "Writes", "writes"
         prop = "Sequential data write footprints through return or direct jump"
+        filename = "writes.jsonl"
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
     _, symbols = pointers.inventory(raw, {})
@@ -458,10 +494,11 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
             else:
                 claim = extent
                 details = dict(stores=values)
-                if size < extent:
+                if entry or size < extent:
                     details["extent"] = extent
+            mode = " true" if entry else ""
             print(f"theorem {name} : Receipt binary image ⟨{table}, {slot}, {pc}, "
-                  f"{chunks}, {values}, {claim}⟩ := replay parsed ok{segment} mem{segment} "
+                  f"{chunks}, {values}, {claim}⟩{mode} := replay parsed ok{segment} mem{segment} "
                   "(by decide +kernel)", file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   f'throwError "{audit} audit failed"', file=out)
@@ -470,7 +507,7 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
                              bytes=raw[off:off+size].hex(), theorem=name, residual=[], **details))
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
-    receipts = work / ("range-bounds.jsonl" if bounds else "writes.jsonl")
+    receipts = work / filename
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(property=prop, unit="distinct nonempty STT_FUNC range",
                   receipts_sha256=digest(receipts), proof_sha256=digest(proof),
@@ -488,6 +525,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode.add_argument("--entry-writes", action="store_true",
+                      help="only replay write footprints through the first conditional transfer")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            entry_only=args.entry_writes)))

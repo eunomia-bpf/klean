@@ -53,9 +53,18 @@ def main (args : List String) : IO Unit := do
     let source := fields.head? == some "source"
     let landing := fields.head? == some "landing"
     let whole := fields.head? == some "range"
-    let some (pc :: widths) := (if whole || source || landing then fields.tail else fields).mapM String.toNat?
+    let entry := fields.head? == some "entry"
+    let rest := if entry then fields.drop 2 else if whole || source || landing then fields.tail else fields
+    let some (pc :: widths) := rest.mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
+      if entry then
+        let some extent := fields[1]!.toNat? | throw (IO.userError "invalid symbol extent")
+        let body := xs.map (List.map UInt8.ofBitVec)
+        if let some plan := Solver.EndToEnd.LinkedWrites.propose pc body true then
+          let stores := Solver.EndToEnd.LinkedWrites.widths plan
+          IO.println (Lean.toJson (pc, "entry", (extent, stores), body.map (List.map UInt8.toNat))).compress
+        continue
       if source || landing then
         let body := xs.map (List.map UInt8.ofBitVec)
         let ok := if source then (Solver.Binary.lift (Solver.Binary.layout pc body)).isSome

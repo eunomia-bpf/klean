@@ -25,6 +25,7 @@ inline assembly inventories.
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
+| [Writes through the first conditional transfer](#writes-through-the-first-conditional-transfer), linked x86-64 entries | 16,435 | 4,007 | 4,007 | 4,007 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
@@ -193,6 +194,23 @@ Instruction fetch uses the immutable load image at link addresses. Data
 and return-stack operands use the CPU's total virtual store. The property
 does not establish permissions, text and data coherence, stack balance,
 successful return, destination behavior, boot reachability or source equivalence.
+
+### Writes through the first conditional transfer
+
+On the same image, **4,007** distinct function ranges have a checked
+entry prefix with at least one write and a conditional jump as the first
+transfer. All stop inside the symbol. The 2,975 short and 1,032 near jumps
+end prefixes containing 43,806 instructions and 18,350 writes. Of these
+prefixes, 2,855 write only via PUSH, 908 combine PUSH with other stores,
+and 244 contain only other stores.
+
+[LinkedWrites.replay](../solver/Solver/EndToEnd/LinkedWrites.lean) checks
+the full symbol extent and binds the shorter instruction sequence to
+executable load bytes. For a live CPU at entry, each step uses the preceding
+state to compute its write span and memory update. The final CPU state
+includes the conditional step, with unchanged memory at that step.
+The proof stops there, even on a backward edge. It covers neither successor
+path. These counts are separate from the RET and direct JMP results above.
 
 ### Selected CPU write exclusion under interference
 
@@ -795,6 +813,7 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked --entry-writes "$BUILD/vmlinux" --work-dir "$WORK/entry-writes"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
@@ -819,6 +838,12 @@ The sweep exposes scalar store footprints under `linked.writes`. The
 standalone report uses `writes`. The ordered store widths in `writes.jsonl`
 are checked in `Writes.lean`. The receipt SHA-256 is
 `7632023b9619cf9e1fc42324fe8cb6f04afa77cc0b0f33f494653788c606ab4c`.
+
+The full sweep reports conditional entry prefixes under `linked.entry_writes`.
+The standalone and `--entry-writes` reports use `entry_writes`. Each row in
+`entry-writes.jsonl` names its theorem in `EntryWrites.lean`, with `extent`
+for the symbol size and `size` for the checked bytes. The receipt SHA-256 is
+`f91425f1b52a2f93dee2a60e63e8255ba11b98a9659e75baf57b88e46775342c`.
 
 The port results are in `ports.tiers` and `ports.rejected` under `linked`
 in the sweep. The standalone command writes these fields at the report

@@ -173,6 +173,7 @@ open Lean
     ``Solver.EndToEnd.CallResource.preserve,
     ``Solver.EndToEnd.CallResource.valid_safe,
     ``Solver.EndToEnd.CallResource.verified,
+    ``Solver.EndToEnd.CallResource.return_enabled,
     ``Solver.EndToEnd.CallResource.Verified.discharge,
     ``Solver.Core.CpuRule.view,
     ``Solver.Core.CpuRule.refine,

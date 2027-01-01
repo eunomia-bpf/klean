@@ -10,6 +10,7 @@ import Solver.Isa.Serialization
 import Solver.Isa.Descriptor
 import Solver.Isa.Interruptible
 import Solver.Isa.Compare
+import Solver.Isa.Wide
 import Solver.Isa.ProtectionKey
 import Solver.Isa.Counter
 import Solver.Isa.MsrStatus

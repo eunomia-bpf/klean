@@ -44,6 +44,7 @@ import Solver.Isa.Serialization
 import Solver.Isa.Descriptor
 import Solver.Isa.Interruptible
 import Solver.Isa.Compare
+import Solver.Isa.Wide
 import Solver.Isa.ProtectionKey
 import Solver.Isa.Counter
 import Solver.Isa.MsrStatus
@@ -74,6 +75,17 @@ open Lean
     ``Solver.Isa.Dispatch.x86Entry,
     ``Solver.Isa.Dispatch.armEntry,
     ``Solver.Machine.Arch.X86.iretq_enter_isa,
+    ``Solver.Isa.Wide.Code.roundtrip,
+    ``Solver.Isa.Wide.Code.decode_exact,
+    ``Solver.Isa.Wide.Code.checked,
+    ``Solver.Isa.Wide.Code.divide_error,
+    ``Solver.Isa.Wide.Code.frame,
+    ``Solver.Isa.Wide.Code.sound,
+    ``Solver.Isa.Wide.Code.precise,
+    ``Solver.Isa.Wide.Code.effect,
+    ``Solver.Isa.Wide.Code.mapped,
+    ``Solver.Isa.Jit.Block.replay,
+    ``Solver.Isa.Jit.Block.table_replay,
     ``Solver.Isa.Compare.Code.cmp_checked,
     ``Solver.Isa.Compare.Code.consumer_checked,
     ``Solver.Isa.Compare.Code.checked,

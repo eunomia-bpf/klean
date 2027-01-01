@@ -100,7 +100,8 @@ def blocker(fn, key, plans):
     if key in plans:
         return "SSA emission"
     if key in ("defined_stores", "access_order"):
-        ops = {ins["op"] for _, _, ins in extract.instructions(fn)}
+        ops = {ins["op"] for _, _, ins in extract.instructions(fn)
+               if key == "defined_stores" or not ssa.intrinsic(ins)}
         if ops & {"call", "call_asm", "callbr", "invoke", "extram"}:
             return "call or external effect"
         if "store" not in ops:
@@ -116,6 +117,8 @@ def blocker(fn, key, plans):
     for _, _, ins in extract.instructions(fn):
         op = ins["op"]
         if op == "call":
+            if ssa.intrinsic(ins):
+                continue
             return "call " + (ins["callee"] or "<indirect>")
         if op == "call_asm":
             return "asm " + extract.asm_text(ins["site"])

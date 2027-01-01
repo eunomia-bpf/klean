@@ -74,6 +74,30 @@ read:
         self.assertFalse(forward.solve(function(body)))
         self.assertIn("StepBound", forward.solve(function(body.replace("@unknown", "@llvm.bswap.i64"))))
 
+    def test_scalar_overloads(self):
+        call = dict(op="call", callee="llvm.bswap.i32", indirect=False)
+        for op in ("ctlz", "cttz", "ctpop", "bitreverse", "bswap", "fshl", "fshr",
+                   "umin", "umax", "smin", "smax", "abs"):
+            self.assertTrue(forward.intrinsic(call | dict(callee=f"llvm.{op}.i32")))
+        for name in ("llvm.bswap.i8", "llvm.ctpop.i0", "llvm.abs.i032", "llvm.ctpop.v4i32",
+                     "llvm.fshl.i32.extra", "llvm.uadd.with.overflow.i32", "external"):
+            self.assertFalse(forward.intrinsic(call | dict(callee=name)))
+        self.assertFalse(forward.intrinsic(call | dict(indirect=True)))
+        self.assertFalse(forward.intrinsic(call | dict(checked=True)))
+        self.assertFalse(forward.intrinsic(call | dict(op="invoke")))
+
+    def test_scalar_access_order(self):
+        load = "  %v = load i64, ptr %p"
+        call = "  %x = call i64 @llvm.bswap.i64(i64 %n)"
+        store = "  store i64 %n, ptr %p"
+        def plan(*body):
+            return forward.solve(function("\n".join((*body, "  ret void"))))
+        self.assertEqual(set(plan(load, call, store)), {"AccessOrder", "StepBound"})
+        self.assertNotIn("AccessOrder", plan(store, call, load))
+        self.assertFalse(plan(load, call.replace("@llvm.bswap.i64", "@external"), store))
+        checked = "  %pair = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %n, i64 1)"
+        self.assertEqual(set(plan(load, checked, store)), {"StepBound"})
+
     def test_integral_cast(self):
         body = "  %a = ptrtoint ptr %p to i32\n  ret void"
         def emit(layout):

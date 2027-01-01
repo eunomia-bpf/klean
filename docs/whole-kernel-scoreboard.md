@@ -21,7 +21,7 @@ SSA and inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,774 | 2,774 | 2,774 |
-| [Step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,197 | 2,197 | 2,197 |
+| [Step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,596 | 2,596 | 2,596 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -87,13 +87,12 @@ Each receipt has an empty residual list and passes the axiom audit.
 
 `LinkedBound.Closed.bounded` gives each straight-line range a step bound on
 the selected processor without interference. Execution from the entry
-retires at most the recorded instruction count, at most 21 in this build,
-and can step exactly until it reaches that count.
-
-`LinkedGraph.Receipt.bounded` extends the bound to conditional ranges whose
-successors all lie at higher addresses. Loops receive no bound. The table row
-and the largest count above predate this extension and count straight-line
-ranges only.
+retires at most the recorded instruction count and can step exactly until
+it reaches that count. `LinkedGraph.Receipt.bounded` gives the same upper
+bound to conditional ranges whose successors all lie at higher addresses,
+which can step until they exit. The bound covers 2,197 straight-line and 399
+conditional ranges, at most 172 instructions in this build. Conditional
+ranges with a backward or self edge receive no bound.
 
 The scope ends at the first RET or unconditional direct JMP, including
 a possible terminal fault. The destination has no implied contract.

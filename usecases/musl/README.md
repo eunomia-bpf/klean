@@ -31,12 +31,17 @@ Adding a store only to the innermost SSA function removes both caller
 pairs while leaving the binary frames intact. The direct
 jump to the loop still reaches the same entry. A store on one branch,
 a clobbered return slot pointer, a store after a call and an indirect
-jump stay open. A relocation into code fails replay.
+jump stay open for through-return proofs. The first-call check covers
+both calls with unsafe callees or continuations up to callee entry.
+A relocation into code fails replay.
 A duplicate source definition prevents pairing. A second fixture checks
 a negative integer return, a direct tail jump and a system entry in both
 ELF formats. Mutating the syscall immediate changes the verified number
 and removes its SSA match. A store or unknown accumulator input blocks
-that proof.
+that proof. A register-save fixture reproduces the exact JSON twice
+per ELF format. Changing the destination of a pop or writing one byte
+across a saved register removes the register proof while keeping the
+stack-window proof.
 
 The full command checks the archive before unpacking, configures an
 out-of-tree build with `CC=clang CFLAGS="-g -fno-discard-value-names"` and
@@ -50,7 +55,8 @@ python3 usecases/musl/scripts/sweep.py --build-dir "$target/build" \
   --work-dir "$target/replay"
 ```
 
-Both commands accept `--lock FILE` for shared replay. The default lock is
+Both commands accept `--lock FILE` for shared replay. A fresh directory
+under `.klean/work/` can also hold the build and reports. The default lock is
 local to the report. Keep the build, archive and source at their original
 paths. Clang records the absolute build directory. Replay checks that
 directory, compares the source tree with the archive and regenerates
@@ -59,6 +65,61 @@ digests. The directory also contains layouts, source-qualified call and
 assembly records, per-property receipts and the full gap inventory.
 
 ## Linked bytes
+
+Binary-only replay on a fresh pinned build raised **LinkedBinaryClosed
+from 624 to 1,040 of 1,840 distinct entries**. The two runs used the
+same file and load bias. Every earlier receipt was retained. All 416
+additional entries have a path to a direct call, including 69 that
+also have a return path. This count is the union across properties.
+The through-return stack-window count remains 254.
+
+To reproduce the binary-only measurement with the build above, run
+
+```sh
+.lake/build/bin/klean-solve asm --linked "$target/build/lib/libc.so" \
+  --load-bias 0x400000 --json "$target/linked.json"
+```
+
+| SHA-256 | Debian Clang 19.1.7, Lean 4.35.0 |
+|---|---|
+| Shared object including debug information | `c8331ac15f6e40f18312d21eb5edbbfb17eb007a090957a4b95ad0ef23c77e18` |
+| `.text` | `f9e07999621dfc852aa5c1542d89100d0eda9cb70744594104fb8ff1c05d8b20` |
+| Binary-only `linked.json` | `4ef41d13c3f44970d178b06e652f2969e877c5631d32a864dd1dcede25e88090` |
+
+### Register recovery at calls and returns
+
+| Linked property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+|---|---:|---:|---:|---:|
+| Nonvolatile register recovery | 1,840 | 753 | 753 | 753 |
+
+Of 753 graphs, 198 have only returns, 442 have only calls and 113
+have both. For example, `__syscall_ret` returns directly on one path
+and saves RBX before calling a helper on the other. Across the graphs,
+424 include live register saves. An independent disassembly with
+`llvm-objdump` matched all 10,466 instruction windows.
+
+The `abi` property follows all branches until the first direct CALL or
+near RET on each path. At every prefix the entry value of each of RBX,
+RBP and R12–R15 is either in the original register or readable in a
+specific eight-byte stack slot. Each instruction preserves memory
+outside the reported window below entry RSP. Stack stores and new
+pushes must miss every live save, even at a one-byte overlap.
+
+At a direct call, the checked step reaches the decoded target and
+places its actual continuation at the new RSP. The proof ends before
+the callee executes. At a return, all six registers have their entry
+values and RSP has been restored before the pop. A canonical target
+pops eight bytes. A noncanonical target stops without moving RSP.
+The certificate proves safety for finite prefixes, including loops.
+It establishes neither termination nor stack allocation.
+
+Each `abi.graph` node records the runtime PC, fetched bytes, RSP
+offset and live saves as pairs of x86 register number and offset.
+Offsets are relative to entry RSP modulo 2⁶⁴. Both incoming paths at a
+join must agree on this layout. The `calls` and `returns` arrays give
+instruction PCs. A graph can contain both kinds of exit.
+
+### Earlier linked sweep with SSA pairing
 
 The linked sweep measured **624 LinkedBinaryClosed** among 1,840 distinct
 function entry addresses in `.text`, with **501 SSA pairs**. These are

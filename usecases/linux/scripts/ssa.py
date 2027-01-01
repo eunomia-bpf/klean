@@ -81,9 +81,14 @@ def calls_out(fn):
     return any(external_call(i) for _, ins in fn["blocks"] for i in ins)
 
 
+def has_assembly(fn):
+    return any(i["op"] == "call_asm" for _, ins in fn["blocks"] for i in ins)
+
+
 def step_plan(fn, *, calls=False):
     """Propose longest-path budgets for scalar CFGs, optionally with returning calls."""
-    body = SCALAR | {"store"} | ({"call"} if calls else set())
+    # An assembly statement counts once, like a returning call.
+    body = SCALAR | {"store"} | ({"call", "call_asm"} if calls else set())
     graph, lengths = {}, {}
     modelled = lowered(fn)
     for label, ins in fn["blocks"]:
@@ -125,7 +130,7 @@ def step_plan(fn, *, calls=False):
 
 def returning_step_plan(fn):
     """Only functions outside the call-free search, so the two rows never overlap."""
-    if calls_out(fn):
+    if calls_out(fn) or has_assembly(fn):
         return step_plan(fn, calls=True)
     return None
 
@@ -237,14 +242,20 @@ def plans(fn):
 
 
 def returning_plans(fn):
-    """Functions with an external call, so no row overlaps its call-free one."""
+    """Functions outside the call-free rows, so no row overlaps its call-free one.
+
+    Only the step bound admits assembly without an external call: it counts the
+    statement and claims nothing about its effects.
+    """
     result = {}
+    if bound := returning_step_plan(fn):
+        result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1])
+        if has_assembly(fn):
+            result["returning_step_bounds"]["assembly"] = True
     if not calls_out(fn):
         return result
     if read_only_candidate(fn, calls=True):
         result["returning_read_only"] = {}
-    if bound := returning_step_plan(fn):
-        result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1])
     if order := access_plan(fn, calls=True):
         marked, counts = order
         result["returning_access_order"] = dict(marked=marked, loads=counts["load"],
@@ -271,7 +282,9 @@ def candidates(work, build, pack, inventory):
             out = StringIO()
             extract.emit_lean_fn(out, fn)
             definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-            if not marker or any(extract.asm_sites(fn)):
+            # Only the step bound's proposal marks that it expects assembly.
+            expected = proposed.get("returning_step_bounds", {}).get("assembly", False)
+            if not marker or any(extract.asm_sites(fn)) != expected:
                 raise ValueError("unexpected assembly in SSA replay: " + key)
             if "Instr.extram " in definition:
                 continue
@@ -331,6 +344,7 @@ def tiers(total, counts):
 def replay(work, build, pack, lock, inventory, units):
     paths = {k: work / (k.replace("_", "-") + ".jsonl") for k in [*PROPERTIES, *RETURNING]}
     totals = {k: Counter() for k in paths}
+    assembly = Counter()
     with ExitStack() as stack, lock.open("a") as guard:
         streams = {k: stack.enter_context(p.open("w")) for k, p in paths.items()}
         inputs = candidates(work, build, pack, inventory["function_hashes"])
@@ -345,6 +359,9 @@ def replay(work, build, pack, lock, inventory, units):
                         counts["checked"] += 1
                         if not receipt["residual"]:
                             counts["closed"] += 1
+                    if plan.get("assembly"):
+                        assembly["checked"] += 1
+                        assembly["closed"] += not receipt["residual"]
                     print(json.dumps(receipt, sort_keys=True), file=streams[key])
     result = {key: dict(property=title, unit="emitted SSA function",
                       theorem=f"Solver.EndToEnd.{module}.verified",
@@ -359,4 +376,7 @@ def replay(work, build, pack, lock, inventory, units):
             machine="Solver.EndToEnd.Dispatch.returning",
             tiers=tiers(inventory["functions_extracted"], totals[key]),
             receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
+    # A subset of the returning row. Nothing inside a statement is claimed.
+    result["step_bounds"]["returning_calls"]["inline_assembly"] = tiers(
+        inventory["functions_extracted"], assembly)
     return result

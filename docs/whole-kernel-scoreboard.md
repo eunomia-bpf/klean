@@ -17,7 +17,7 @@ inline assembly inventories.
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | 0 |
-| [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
+| [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 2,478 | 2,478 | 350 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
@@ -391,7 +391,9 @@ every reachable state of `Hardware.machine` for arbitrary platform, device,
 address binding and CPU, including other CPU steps and raw hardware steps.
 
 Of 16,979 extracted functions, 11,896 contain at least one conditional
-branch or switch. The 1,973 certified functions span 414 translation units,
+branch or switch. There are 2,478 certified functions, 505 of which
+[contain inline assembly](#functions-that-contain-inline-assembly). The
+other 1,973 span 414 translation units,
 9,744 blocks, 4,045 conditional branches and 190 switches. In 460 functions
 the proof needs register facts on entry to a non-entry block. Counts
 refer to syntax in the certified bodies, without assuming every block runs.
@@ -400,16 +402,15 @@ The [search](../usecases/linux/scripts/dispatch.py) propagates register
 requirements backwards to a fixed point. Lean checks parameter bindings,
 each instruction and every outgoing edge, including back edges, against
 the emitted function. An overwrite drops the old fact unless the new
-value is proved concrete. The sweep skips bodies with inline assembly,
-unsupported transfers or unresolved aggregate offsets. It gives no credit for
+value is proved concrete. The sweep skips bodies with unsupported transfers or unresolved aggregate offsets. It gives no credit for
 branches whose selectors depend on unproved results such as a call result or
 a loop-carried phi.
 
 `View.frameLift_sound` lifts the register invariant to the selected CPU.
-For 1,676 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
+For 2,128 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
 `ContractSatisfied` for defined load results. On a reachable step that
 resumes execution after a named load, the destination register must hold
-a word. This covers both private and shared loads. The other 297 functions
+a word. This covers both private and shared loads. The other 350 functions
 have an empty residual list. `Verified.discharge` consumes the exact
 selector contract for the same machine, entry and CPU while retaining
 the load premise when needed and the caller's remaining obligations.
@@ -422,17 +423,17 @@ Function counts for different properties can overlap.
 
 | Selector definedness by scope | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| mm | 1,680 | 194 | 194 | 30 |
-| fs | 2,224 | 231 | 231 | 33 |
+| mm | 1,680 | 240 | 240 | 35 |
+| fs | 2,224 | 315 | 315 | 40 |
 | ipc | 0 | 0 | 0 | 0 |
-| kernel/locking | 138 | 14 | 14 | 1 |
-| kernel/sched | 672 | 88 | 88 | 9 |
-| drivers | 2,386 | 361 | 361 | 44 |
+| kernel/locking | 138 | 19 | 19 | 2 |
+| kernel/sched | 672 | 128 | 128 | 10 |
+| drivers | 2,386 | 402 | 402 | 47 |
 | net | 0 | 0 | 0 | 0 |
 | crypto | 0 | 0 | 0 | 0 |
-| kernel/bpf | 2,544 | 280 | 280 | 72 |
-| Other | 7,335 | 805 | 805 | 108 |
-| Total | 16,979 | 1,973 | 1,973 | 297 |
+| kernel/bpf | 2,544 | 321 | 321 | 79 |
+| Other | 7,335 | 1,053 | 1,053 | 137 |
+| Total | 16,979 | 2,478 | 2,478 | 350 |
 
 #### Casts, addresses, allocations and shifts
 
@@ -460,11 +461,30 @@ The sweep submits functions with calls against this theorem and the others
 against `Dispatch.verified`. Of the certified functions, 423 make no calls
 and 76 of those are closed. The other 1,550 make calls and 221 are closed.
 `dispatch.returning` in the summary reports the second group and each receipt
-records its machine in `returning`. Functions with inline assembly are not
-proposed. Checked arithmetic is an instruction rather than a call here.
+records its machine in `returning`. These counts exclude functions with
+inline assembly. Checked arithmetic is an instruction rather than a call here.
 
 To check the proposals from the emitted function to the kernel, run
 `python3 tests/extractor/test_dispatch_sweep.py` after `lake build`.
+
+#### Functions that contain inline assembly
+
+An assembly statement is a call without a scalar evaluator, so the returning
+machine resumes it under the same rules: shared state and the statement's
+result are arbitrary, and the caller's other SSA registers are unchanged.
+The selector and step bound sweeps submit these functions against their
+`verifiedReturning` theorems. A selector that needs an assembly result is
+rejected. A step bound counts the statement once and claims nothing about
+the instructions inside it, including whether they finish. `callbr` and
+modules that mention `returns_twice` stay excluded.
+
+A replay over the emitted functions of the minimal build had the kernel accept
+**505** selector certificates, 53 of them closed, and **2,742** step bounds,
+all closed. No certificate was rejected. The replay skipped the inventory
+identity check of the full sweep. The selector tables include the 505. The
+2,742 step bounds belong to the returning-call row, apart from the 1,847
+call-free bounds in the main table. The sweep reports both groups under
+`inline_assembly`.
 
 ### Pointer casts and checked arithmetic
 

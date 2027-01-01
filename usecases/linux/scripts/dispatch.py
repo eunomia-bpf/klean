@@ -16,7 +16,7 @@ import summary as flow_summary
 
 # Compute only the entry facts needed by selectors or a successor.
 # Lean rechecks each edge and each instruction on the emitted function.
-# A call result is never tracked, so a selector that needs one is rejected.
+# A call or assembly result is never tracked, so a selector that needs one is rejected.
 def entry_facts(fn):
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
@@ -27,7 +27,8 @@ def entry_facts(fn):
     casts = {"ptrtoint", "inttoptr"}
     supported = scalar | shifts | casts | {"udiv", "sdiv", "urem", "srem", "zext",
                           "sext", "trunc", "select", "gep", "load", "store", "alloca",
-                          "phi", "freeze", "call"}
+                          "phi", "freeze", "call",
+                          "call_asm"}
     preds = {label: set() for label in blocks}
     needed = {label: set() for label in blocks}
     for label, body in blocks.items():
@@ -124,7 +125,7 @@ def candidate(unit, fn, returns_twice):
     llvm = flow_summary.extract
     counts = Counter(i["op"] for _, _, i in llvm.instructions(fn))
     # The return model does not cover a call that returns more than once.
-    if counts["call"] and returns_twice:
+    if (counts["call"] or counts["call_asm"]) and returns_twice:
         return None
     proof = entry_facts(fn)
     if proof is None:
@@ -132,19 +133,22 @@ def candidate(unit, fn, returns_twice):
     facts, reads = proof
     out = StringIO()
     llvm.emit_lean_fn(out, fn)
-    # The supported syntax has no assembly. Keep the function
-    # declaration and omit the separate empty site inventory.
+    # Keep the function declaration and omit the separate site
+    # inventory. No certificate refers to it.
     code, sep, _ = out.getvalue().partition("\ndef asmSites_")
     if not sep:
         raise ValueError("missing emitted function boundary: " + fn["name"])
     code += "\n"
     # Checked arithmetic is emitted as an instruction, not as a call.
-    returning = any(i["op"] == "call" and "checked" not in i
-                    for _, _, i in llvm.instructions(fn))
+    # Assembly has no response on the hardware machine either.
+    assembly = bool(counts["call_asm"])
+    returning = assembly or any(i["op"] == "call" and "checked" not in i
+                                for _, _, i in llvm.instructions(fn))
     return code, dict(unit=unit, name=fn["name"],
                       ssa_sha256=sha256(code.encode()).hexdigest(),
                       blocks=len(fn["blocks"]), branches=counts["cbr"],
                       switches=counts["switch"], incoming=facts, returning=returning,
+                      assembly=assembly,
                       residual=["softwareContract"] if reads else [])
 
 
@@ -203,9 +207,10 @@ def replay(work, build, pack, lock, extract, units):
                 for stats in (totals, units[row["unit"]].setdefault("dispatch", Counter())):
                     stats["proved"] += 1
                     stats["closed"] += not row["residual"]
-                if row["returning"]:
-                    totals["returning_proved"] += 1
-                    totals["returning_closed"] += not row["residual"]
+                for kind in ("returning", "assembly"):
+                    if row[kind]:
+                        totals[kind + "_proved"] += 1
+                        totals[kind + "_closed"] += not row["residual"]
                 print(json.dumps(row), file=receipts)
     if pending:
         raise ValueError("incomplete dispatch replay")
@@ -214,6 +219,9 @@ def replay(work, build, pack, lock, extract, units):
                 returning_theorem="Solver.EndToEnd.Dispatch.verifiedReturning",
                 returning=dict(LocallyCertified=totals["returning_proved"],
                                ClosedForProperty=totals["returning_closed"]),
+                # A subset of the returning row. Nothing inside a statement is claimed.
+                inline_assembly=dict(LocallyCertified=totals["assembly_proved"],
+                                     ClosedForProperty=totals["assembly_closed"]),
                 receipts_sha256=sha256(path.read_bytes()).hexdigest(),
                 with_dispatch=totals["with_dispatch"],
                 tiers=tiers(len(extract["function_hashes"]), totals))

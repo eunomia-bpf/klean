@@ -1,11 +1,14 @@
 """Selector proposals of the whole-build sweep, checked by the Lean kernel."""
 import sys
+import tempfile
 import unittest
+from io import StringIO
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "usecases/linux/scripts"))
 import dispatch
+import ssa
 
 llvm = dispatch.flow_summary.extract
 
@@ -82,6 +85,23 @@ out:
 }
 
 declare ptr @pointer()
+
+define void @assembled(i1 %c) {
+entry:
+  call void asm sideeffect "mfence", "~{memory}"()
+  br i1 %c, label %out, label %out
+out:
+  ret void
+}
+
+define void @assembly_result() {
+entry:
+  %r = call i32 asm sideeffect "rdtsc", "={ax}"()
+  %c = icmp eq i32 %r, 0
+  br i1 %c, label %out, label %out
+out:
+  ret void
+}
 """
 
 
@@ -113,6 +133,31 @@ class SweepProposals(unittest.TestCase):
 
     def test_rejects_an_address_over_an_untracked_base(self):
         self.assertIsNone(self.proposal("unguarded_base"))
+
+    def test_assembly_uses_the_returning_machine(self):
+        batch = [self.proposal("assembled")]
+        self.assertTrue(batch[0][1]["returning"])
+        self.assertTrue(batch[0][1]["assembly"])
+        dispatch.flow_cache.run_lean(dispatch.certificates(batch), len(batch),
+                                     dispatch.flow_cache.MEMORY_MIB)
+        self.assertIsNone(self.proposal("assembly_result"))
+        self.assertIsNone(self.proposal("assembled", returns_twice=True))
+
+    def test_step_bound_counts_an_assembly_statement(self):
+        fn = self.functions["assembled"]
+        plans = ssa.returning_plans(fn)
+        self.assertEqual(list(plans), ["returning_step_bounds"])
+        self.assertTrue(plans["returning_step_bounds"]["assembly"])
+        self.assertNotIn("step_bounds", ssa.plans(fn))
+        out = StringIO()
+        llvm.emit_lean_fn(out, fn)
+        definition = out.getvalue().partition("\ndef asmSites_")[0]
+        ssa.check([(dict(name=fn["name"]), definition, plans)], self.lock())
+
+    def lock(self):
+        guard = tempfile.TemporaryFile()
+        self.addCleanup(guard.close)
+        return guard
 
     def test_rejects_calls_beside_returns_twice(self):
         self.assertIsNone(self.proposal("guarded", returns_twice=True))

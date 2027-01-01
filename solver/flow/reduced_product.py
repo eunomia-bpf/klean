@@ -215,10 +215,12 @@ def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
             w = int(extract.iw(test["ty"], 32)) or 32
             s = env[test["lhs"]]
             if s.hi is not None and s.hi < 1 << w:
-                limit = max(0, int(test["rhs"]) % (1 << w) - 1)
-                yes = env.copy()
-                yes[test["lhs"]] = Span(s.lo, min(s.hi, limit))
+                limit = int(test["rhs"]) % (1 << w)
+                yes, no = env.copy(), env.copy()
+                yes[test["lhs"]] = Span(s.lo, max(s.lo, min(s.hi, limit - 1)))
+                no[test["lhs"]] = Span(min(s.hi, max(s.lo, limit)), s.hi)
                 edges[0] = (edges[0][0], yes)
+                edges[1] = (edges[1][0], no)
     return edges
 
 

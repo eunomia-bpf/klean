@@ -1490,6 +1490,7 @@ open Lean
   let reduced := [
     ``Klean.Llvm.Reduced.reduce_exact,
     ``Klean.Llvm.Reduced.Span.mayOnes_sound,
+    ``Klean.Llvm.Reduced.Span.reversed_sound,
     ``Klean.Llvm.Reduced.Span.population_sound,
     ``Klean.Llvm.Reduced.Span.trailingZeros_sound,
     ``Klean.Llvm.Reduced.Span.disjoint,

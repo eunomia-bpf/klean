@@ -75,7 +75,9 @@ def ssa_body(fn, layout, edges):
         scaled = dict(ins, steps=[steps[1]], stride_bytes=shape["size_bits"] // 8)
         if not offset:
             return [scaled]
-        tmp = "%table." + ins["result"][1:]
+        # A quote in the middle of an unquoted name truncates its use.
+        name = ins["result"][1:]
+        tmp = "%table." + (extract.lean_symbol(name) if name.startswith('"') else name)
         while tmp in names:
             tmp += "."
         names.add(tmp)
@@ -95,7 +97,7 @@ def ssa_body(fn, layout, edges):
         term = block[-1]
         extra = term["op"] == "switch" and term["v"].startswith("%") and int(term["ty"][1:]) < 64
         cfg.append((label, len(block) + int(extra), sorted(edges(term))))
-    return definition, cfg
+    return (definition, cfg), fn
 
 
 def tarjan(graph):
@@ -195,10 +197,13 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
                 imports.append(site)
         if internal:
             row["direct"] = sorted(set(row["direct"]) | {"result"})
-        row.update(sites=imports, scalar_sites=internal, body=ssa_body(fn, layout, forward.edges))
+        body, lowered = ssa_body(fn, layout, forward.edges) or (None, None)
+        row.update(sites=imports, scalar_sites=internal, body=body)
 
-        if memory and row["body"]:
-            row["memory"] = memory_input(fn, row)
+        if memory and body:
+            # Imports use original instruction indices. A split table GEP
+            # needs both bindings from the function given to the emitter.
+            row["memory"] = memory_input(fn, row, lowered)
 
     yield from scan_functions(unit, text, extract.iter_functions(text), owned, rules, ambiguous,
                               prepare=prepare, table_imports=table_imports)
@@ -392,17 +397,15 @@ class MemoryInput:
     returns: list
 
 
-def memory_input(fn, row):
+def memory_input(fn, row, lowered):
     """Retain the order of accesses and imports, including across joins."""
     import forward
-    from reduced_product import TOTAL_INTRINSIC
 
     if "Val.undef" in row["body"][0]:
         return None
     sites = {(s["block"], s["index"]): n for n, s in enumerate(row["sites"])}
     events, direct, stores, returns = {}, set(), [], []
-    definitions, results = [], {}
-    scalar_ops = forward.BINARY | forward.CAST | {"select", "freeze"}
+    results = {}
     for b, (label, block) in enumerate(fn["blocks"]):
         events[label] = []
         for i, ins in enumerate(block):
@@ -418,9 +421,7 @@ def memory_input(fn, row):
                     results[sites[b, i]] = ins["result"]
             elif ins["op"] == "ret" and ins["v"] is not None:
                 returns.append(ins["v"])
-            elif ins.get("result") and (ins["op"] in scalar_ops or
-                    (forward.intrinsic(ins) and TOTAL_INTRINSIC.fullmatch(ins["callee"]))):
-                definitions.append(ins)
+    definitions = forward.store_definitions(lowered)
     leaves = forward.solve(fn) if not sites and "store" in direct else {}
     params = {v for v in fn["pnames"] if v.startswith("%")}
     return MemoryInput(events, direct, all(forward.known(set(), v) for v in stores), leaves,
@@ -444,21 +445,7 @@ def payload_group(rows, members, inputs, checked, footprint):
                 if all(j in words or (j in checked and checked[j]["word_candidate"])
                        for j in rows[i]["sites"][n]["targets"]):
                     keys.add(name)
-            # Definitions need not be in dominance order in the input.
-            while True:
-                size = len(keys)
-                for ins in facts.definitions:
-                    if ins["result"] in keys:
-                        continue
-                    if ins["op"] == "call":
-                        # Only word-preserving internal calls enter definitions.
-                        defined = all(forward.known(keys, arg) for arg in ins["args"])
-                    else:
-                        defined = forward.produces(keys, ins)
-                    if defined:
-                        keys.add(ins["result"])
-                if len(keys) == size:
-                    break
+            keys = forward.store_sources(keys, facts.definitions)
             if not all(forward.known(keys, v) for v in facts.stores):
                 return {}
             group[i] = dict(marked=[], sources=sorted(v[1:] for v in keys), footprint=sorted(footprint),

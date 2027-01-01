@@ -115,7 +115,7 @@ theorem execute {stub : Binary.Chunks} {ms : List Binary.Stub.Move} {site : User
   let tr := trace c x.i x.d samples payload
   obtain ⟨used, replay, _⟩ := replay_generated c x.i x.d samples payload
   have accepted : PolledCopy.replay c x.i x.d x.sender (x.copied b) tr = some used := by
-    unfold PolledCopy.replay Context.copied
+    unfold PolledCopy.replay CopyOut.withPayload Context.copied
     rw [CopyOut.buffered_prefix ok alias, length, src]
     exact replay
   have observed : observe c x.i x.d tr = payload := complete c x.i x.d samples payload enough

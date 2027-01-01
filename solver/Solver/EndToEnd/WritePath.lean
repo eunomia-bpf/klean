@@ -154,19 +154,6 @@ theorem unchanged {space : Privilege.Space} {entries : Tlb} {priv : Region} {a :
   rw [outside] at supervisor
   contradiction
 
-/-- The copy itself witnesses readability up to its stopping point. -/
-private theorem completed_prefix {space : Privilege.Space} {entries : Tlb} {a : State}
-    {dst : UserCopy.Window} {m : PhysicalMemory} {r : UserCopy.Result}
-    (ok : UserCopy.Exact (request space entries a dst) m (count a) r) :
-    ∃ bs, prefixBytes space entries m a r.done = some bs ∧ bs.length = r.done := by
-  obtain ⟨bs, read, size⟩ := CopyOut.mapM_total
-    (f := fun j => ((request space entries a dst).src.resolve j).map m)
-    (l := List.range r.done) fun j hj => by
-      obtain ⟨_, _, hit, _⟩ := ok.copied j (List.mem_range.mp hj)
-      simp [hit]
-  exact ⟨bs, (prefix_source_eq space entries m a dst r.done).symm.trans read,
-    size.trans (List.length_range ..)⟩
-
 theorem buffer_trap (space : Privilege.Space) (entries : Tlb) (m : PhysicalMemory) (a : State) :
     buffer space entries m (syscall a) = buffer space entries m a := by
   have keep : (syscall a).isa.regs.get .rsi = a.isa.regs.get .rsi ∧
@@ -205,10 +192,9 @@ theorem sent {site : UserCopy.Site} {pc pa : Nat} {space : Privilege.Space} {ent
   have fit : count a < 2^64 := (a.isa.regs.get .rdx).isLt
   have disjoint := safe sep b.toCopyBounds
   have ok := UserCopy.exact_copy _ m _ disjoint
-  obtain ⟨bs, before, size⟩ := completed_prefix ok
-  rw [(ok.complete b.mapped).2] at before size
-  change buffer space entries m a = some bs at before
-  have source := (source_eq space entries m a dst).trans before
+  obtain ⟨bs, source, size⟩ := CopyOut.completed_prefix ok
+  rw [(ok.complete b.mapped).2] at source size
+  have before := (source_eq space entries m a dst).symm.trans source
   have same : buffer space entries
       (UserCopy.run (request space entries a dst) m (count a)).ram a = some bs := by
     rw [← before]
@@ -334,7 +320,8 @@ theorem copy_return (s : Memory.State p .sc) (i : CpuId) {b : State} {entries : 
   obtain ⟨exactCopy, ⟨tr, steps, len⟩, _, _, recovery⟩ :=
     copy p s i q _ rfl fit (safe sep bounds) text table
   have isolatedView := unchanged sep bounds s.memory
-  obtain ⟨bs, before, size⟩ := completed_prefix exactCopy
+  obtain ⟨bs, before, size⟩ := CopyOut.completed_prefix exactCopy
+  rw [prefix_source_eq] at before
   refine ⟨exactCopy, isolatedView, recovery, tr, bs, steps, len, before, size, ?_⟩
   intro cfg w u ram saved step mapping
   rw [(returned_prefix step saved mapping).2, ram, ← before]

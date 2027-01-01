@@ -146,24 +146,25 @@ theorem console :
 run_cmd unless Klean.constantOk (← Lean.getEnv) ``console do throwError "console audit failed"
 """
     return proof, dict(dispatch=targets[idx], slot=idx, ir_sha256=ir_hash, relocation=row,
-                       output=output, finish=finish, copy_site=site, ports=ports)
+                       output=output, finish=finish, copy_site=site, ports=ports), names
 
 
 def replay(image, libc, kernel, ir, work):
     inputs = [image, libc, kernel, PACKS / "serial-ready.toml", PACKS / "user-copy.toml"]
-    before = {p.name: digest(p) for p in inputs}
+    before = {p: p.read_bytes() for p in inputs}
+    hashes = {p.name: digest(p) for p in inputs}
     payload, (write_ip, exit_ip) = capture(image, libc, work)
     output = fragment(libc, "__syscall_cp_asm", write_ip)
     finish = fragment(libc, "_Exit", exit_ip)
     site = copy_site(kernel, work)
-    proof, evidence = certificate(image, libc, ir, payload, output, finish, site, port_config())
+    proof, evidence, entries = certificate(image, libc, ir, payload, output, finish, site, port_config())
     path = work / "Console.lean"
     path.write_text(proof)
     translated.check_proof(work, path)
-    if (before != {p.name: digest(p) for p in inputs} or path.read_text() != proof
-            or linked_array.initializer(ir, "applet_main")[0] != evidence["ir_sha256"]):
+    if (before != {p: p.read_bytes() for p in inputs} or path.read_text() != proof
+            or linked_array.initializer(ir, "applet_main")[1] != entries):
         raise ValueError("replay inputs changed")
-    report = dict(sha256=before, proof_sha256=digest(path), evidence=evidence,
+    report = dict(sha256=hashes, proof_sha256=digest(path), evidence=evidence,
                   host=dict(args=WORDS, stdout=payload.decode(), status=0, resume_ips=[write_ip, exit_ip]),
                   property="Full polled write, caller-visible completion and zero-status exit request",
                   theorem="Solver.EndToEnd.LinkedWrite.linked", unit="invocation",

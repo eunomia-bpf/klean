@@ -136,12 +136,13 @@ theorem linked {client lib kernel : File} {img : Image.Image}
   refine ⟨pi, parsed, ?_⟩
   intro prior order perm m app fn
   have dispatchPC : app = targets[idx].addr := by
-    apply dispatch.2.2 prior _ _ idx.val idx.isLt
+    apply dispatch.2.2 (LinkedPointer.store img prior) (dispatch.1.2.2.2.1 prior) _ _ idx.val idx.isLt
     intro w hw
     obtain ⟨s, hs, rfl⟩ := List.mem_map.mp hw
     exact List.mem_map_of_mem (perm.mem_iff.mpr hs)
   have fnPC := (slots.2 (LinkedPointer.store img prior) (BitVec.ofNat 64 bias) order perm row member).2
-  refine ⟨dispatchPC, ((dispatch.1.2.2.2 prior).2 idx.val idx.isLt).2.1, fnPC,
+  have loaded := dispatch.1.2.2.2.1 prior
+  refine ⟨dispatchPC, (dispatch.1.2.2.2.2 _ loaded idx.val idx.isLt).2.1, fnPC,
     ⟨text, binding, out, last⟩, ?_⟩
   intro p x user start wrapper first second before atApp left atFn right pc prepared memory ready cont
   obtain ⟨descriptor, len, source, regs, preserved⟩ := prepared

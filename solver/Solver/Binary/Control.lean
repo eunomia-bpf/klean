@@ -192,20 +192,13 @@ private theorem layout_cons (pc : Nat) (bs : List UInt8) (xs : List (List UInt8)
 
 theorem bound_chunks {m : PhysicalMemory} {pc : Nat} {xs : List (List UInt8)}
     (h : fetch m pc xs.flatten.length = xs.flatten) : Bound (layout pc xs) m := by
-  have append (a b p : Nat) :
-      fetch m p (a + b) = fetch m p a ++ fetch m (p + a) b := by
-    induction a generalizing p with
-    | zero => simp [fetch]
-    | succ a ih =>
-      rw [Nat.succ_add, fetch, fetch, ih, show p + 1 + a = p + a.succ by omega]
-      rfl
-  have len (a p : Nat) : (fetch m p a).length = a := by
-    induction a generalizing p <;> simp_all [fetch]
   induction xs generalizing pc with
   | nil => simp [Bound, layout]
   | cons bs xs ih =>
-    rw [List.flatten_cons, List.length_append, append] at h
-    obtain ⟨front, back⟩ := List.append_inj h (len ..)
+    rw [List.flatten_cons, List.length_append] at h
+    have split := List.take_append_drop bs.length (fetch m pc (bs.length + xs.flatten.length))
+    rw [fetch_take _ _ _ _ (Nat.le_add_right ..), fetch_drop, Nat.add_sub_cancel_left, h] at split
+    obtain ⟨front, back⟩ := List.append_inj split (fetch_length ..)
     rw [layout_cons]
     intro x hx
     rcases List.mem_cons.mp hx with rfl | rest

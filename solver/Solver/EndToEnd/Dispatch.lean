@@ -20,14 +20,45 @@ def known (xs : Names) : Val → Bool
   | .int .. | .null | .glob _ => true
   | _ => false
 
+/-- A shift by a literal below the width, without wrap or exact flags, yields
+a word for every left operand. -/
+def shiftInRange (op : BinOp) (fl : Flags) (m : Nat) (b : Val) : Bool :=
+  (op == .shl || op == .lshr || op == .ashr) && !fl.nsw && !fl.nuw && !fl.exact &&
+    match cval [] m b with
+    | some y => decide (y < m)
+    | none => false
+
+private theorem shift_total {op : BinOp} {fl : Flags} {m x y : Nat} {b : Val} {r : Rt}
+    (ok : shiftInRange op fl m b = true) (read : evalVal r m b = some y) :
+    evalBinop op fl m x y ≠ none := by
+  simp only [shiftInRange, Bool.and_eq_true, Bool.not_eq_true'] at ok
+  obtain ⟨⟨⟨⟨kind, nsw⟩, nuw⟩, exact⟩, amount⟩ := ok
+  split at amount
+  · rename_i c literal
+    have same := evalVal_of_cval [] r m (by simp [AgreeAt]) b c literal
+    rw [read] at same
+    cases same
+    have below : y < m := of_decide_eq_true amount
+    have low : y % 2 ^ m = y :=
+      Nat.mod_eq_of_lt (Nat.lt_trans below Nat.lt_two_pow_self)
+    have inRange : ¬ m ≤ y := Nat.not_le.mpr below
+    cases op <;> first
+      | (exfalso; revert kind; decide)
+      | simp [evalBinop, low, inRange, nsw, nuw, exact]
+  · cases amount
+
 def produces (xs : Names) (reads : Bool) : Instr → Bool
   | .icmp _ _ a b => known xs a && known xs b
-  | i@(.binop _ _ _ a b) => instrSafe [] i && known xs a && known xs b
+  | i@(.binop op fl w a b) =>
+    (instrSafe [] i || shiftInRange op fl (if w == 0 then 32 else w) b) &&
+      known xs a && known xs b
   | .select c _ a b => known xs c && known xs a && known xs b
   | .zext _ _ a nneg => !nneg && known xs a
   | .sext _ _ a => known xs a
   | .trunc _ _ a fl => !fl.nsw && !fl.nuw && known xs a
   | .freeze .. => true
+  | .gep _ base steps => known xs base && steps.all fun s => known xs s.value
+  | .alloca .. => true
   | .load .. => reads
   | _ => false
 
@@ -78,6 +109,18 @@ private theorem keep {name : Option String} {i : Instr} {m : String}
       | simp only [Option.some.injEq, Option.bind_eq_some_iff] at step
     all_goals first | rfl | exact bind _
 
+private theorem words {α : Type} {f : α → Option Scalar} {l : List α} {out : List Scalar}
+    (all : ∀ a ∈ l, ∃ v, f a = some (.word v)) (h : l.mapM f = some out) :
+    Scalar.poison ∉ out := by
+  induction l generalizing out with
+  | nil => simp at h; simp [h]
+  | cons a l ih =>
+    obtain ⟨v, hv⟩ := all a List.mem_cons_self
+    simp only [List.mapM_cons, hv, Option.bind_eq_bind, Option.bind_some,
+      Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at h
+    obtain ⟨rest, hr, rfl⟩ := h
+    simpa using ih (fun b mem => all b (List.mem_cons_of_mem _ mem)) hr
+
 private theorem result {i : Instr} {n : String}
     (h : holds r xs) (ok : produces xs reads i = true)
     (load : ∀ ty p a, i = .load ty p a → ∃ v, t.get n = some (.word v))
@@ -93,8 +136,10 @@ private theorem result {i : Instr} {n : String}
     obtain ⟨y, hy⟩ := value h ok.2 m
     have vx : evalVal r m a = some x := by simp [evalVal, hx, Scalar.concrete]
     have vy : evalVal r m b = some y := by simp [evalVal, hy, Scalar.concrete]
-    have safe : evalBinop op fl m x y ≠ none :=
-      evalBinop_of_instrSafe [] r op fl w a b x y ok.1.1 (by simp [AgreeAt]) vx vy
+    have safe : evalBinop op fl m x y ≠ none := by
+      rcases (Bool.or_eq_true _ _).mp ok.1.1 with pure | shift
+      · exact evalBinop_of_instrSafe [] r op fl w a b x y pure (by simp [AgreeAt]) vx vy
+      · exact shift_total shift vy
     obtain ⟨v, hv⟩ := Option.ne_none_iff_exists'.mp safe
     have total : evalBinary op fl m (.word x) (.word y) = some (.word v) := by
       cases op <;> simp [evalBinary, deferred, hv]
@@ -117,6 +162,36 @@ private theorem result {i : Instr} {n : String}
       Option.pure_def, Option.some.injEq] at step
     subst t
     exact bind _
+  case gep elem base steps =>
+    obtain ⟨x, hx⟩ := value h ok.1 64
+    simp only [applyInstr, hx, Option.bind_eq_bind, Option.bind_some,
+      Option.bind_eq_some_iff] at step
+    obtain ⟨indices, read, step⟩ := step
+    have clean : Scalar.poison ∉ indices :=
+      words (fun s mem => value h (List.all_eq_true.mp ok.2 s mem) s.ty.bits) read
+    split at step
+    · rename_i poisoned
+      rcases (Bool.or_eq_true _ _).mp poisoned with poisonedBase | index
+      · cases poisonedBase
+      · obtain ⟨a, mem, eq⟩ := List.contains_iff_exists_mem_beq.mp index
+        cases a
+        · cases eq
+        · exact absurd mem clean
+    · simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at step
+      obtain ⟨_, _, _, _, rfl⟩ := step
+      exact bind _
+  case alloca elem count =>
+    cases count with
+    | none =>
+      simp only [applyInstr, Option.bind_eq_bind, Option.bind_some, Option.pure_def,
+        Option.some.injEq] at step
+      subst t
+      exact bind _
+    | some c =>
+      simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
+        Option.some.injEq] at step
+      obtain ⟨_, _, rfl⟩ := step
+      exact bind _
   case trunc fw tw a fl =>
     obtain ⟨x, hx⟩ := value h ok.2 fw
     simp [applyInstr, hx, evalTrunc, ok.1.1, ok.1.2] at step

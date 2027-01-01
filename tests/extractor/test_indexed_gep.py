@@ -34,6 +34,38 @@ def split(line):
     return None
 
 
+def returned_path(fn):
+    """Recover (stride, offset) for a straight-line pointer and index probe."""
+    base, index = fn["pnames"]
+    (_, body), = fn["blocks"]
+    pointers = {base: (0, 0)}
+    scales = {index: 1}
+    for ins in body:
+        if ins["op"] == "ret":
+            return pointers[ins["v"]]
+        # Clang can scale the index explicitly before a byte GEP.
+        if ins["op"] == "mul" and ins["ty"] == "i64":
+            scales[ins["result"]] = scales[ins["lhs"]] * int(ins["rhs"])
+            continue
+        if ins["op"] != "gep" or "Instr.gep " not in K.emit_insn(ins):
+            raise ValueError(f"unexpected address instruction: {ins}")
+        stride, offset = pointers[ins["base"]]
+        if "indexed" in ins:
+            scale, extra = ins["indexed"]
+            offset += extra
+            (idx,) = [v for _, v in ins["steps"] if v.startswith("%")]
+        else:
+            # A constant byte step can precede or follow the scaled step.
+            ((_, idx),) = ins["steps"]
+            scale = ins.get("stride_bytes") or {"i8": 1, "i64": 8}[ins["elem"]]
+        if idx.startswith("%"):
+            stride += scale * scales[idx]
+        else:
+            offset += scale * int(idx)
+        pointers[ins["result"]] = stride, offset
+    raise ValueError("missing pointer return")
+
+
 class IndexedGep(unittest.TestCase):
     def test_paths(self):
         cases = {
@@ -84,6 +116,26 @@ class IndexedGep(unittest.TestCase):
                 self.assertIn("Instr.extram", emit(path, layout))
         self.assertIn("Instr.extram", emit(path.replace(", ptr %p,", ", ptr addrspace(1) %p,")))
 
+    def test_split_offsets(self):
+        # Exercise both split forms independently of the installed compiler.
+        paths = (
+            ("%n = mul nsw i64 %i, 24\n  %a = getelementptr i8, ptr %p, i64 16\n"
+             "  %r = getelementptr i8, ptr %a, i64 %n"),
+            ("%a = getelementptr %entry, ptr %p, i64 %i\n"
+             "  %r = getelementptr i8, ptr %a, i64 16"),
+        )
+        for path in paths:
+            with self.subTest(path=path):
+                fn, = K.parse_ll(f"""{TYPES}
+define ptr @run(ptr %p, i64 %i) {{
+entry:
+  {path}
+  %unused = getelementptr i8, ptr %p, i64 42
+  ret ptr %r
+}}
+""")
+                self.assertEqual(returned_path(fn), (24, 16))
+
     @unittest.skipUnless(shutil.which("clang"), "requires clang")
     def test_clang_offsets(self):
         c = """
@@ -101,19 +153,7 @@ class IndexedGep(unittest.TestCase):
         ir = subprocess.check_output(
             ["clang", "--target=x86_64-linux-gnu", "-O2", "-fstrict-flex-arrays=3",
              "-S", "-emit-llvm", "-x", "c", "-", "-o", "-"], text=True, input=c)
-        # The compiler may split a member offset into a preceding byte step.
-        found = {}
-        for fn in K.parse_ll(ir):
-            before = 0
-            for _, block in fn["blocks"]:
-                for ins in block:
-                    if ins["op"] != "gep":
-                        continue
-                    if ins["elem"] == "i8":
-                        before += int(ins["steps"][0][1])
-                    else:
-                        stride, offset = ins["indexed"]
-                        found[fn["name"]] = stride, before + offset
+        found = {fn["name"]: returned_path(fn) for fn in K.parse_ll(ir)}
         self.assertEqual(found, dict(value=(24, 16), record=(392, 80), item=(8, 8)))
 
 

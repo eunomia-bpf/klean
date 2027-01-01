@@ -25,15 +25,21 @@ class Span:
     def clip(self, width):
         return self if self.hi is not None and self.hi < 1 << width else Span(0, (1 << width) - 1)
 
+    def masked(self, width):
+        """Mask endpoints only when every value loses the same multiple."""
+        modulus = 1 << width
+        if self.lo // modulus != self.hi // modulus:
+            return WORD
+        return Span(self.lo % modulus, self.hi % modulus)
+
     def truncate(self, fw, tw, flags):
-        """A common quotient makes the masked result monotone on this span."""
         s = self.clip(fw)
         modulus = 1 << tw
         if flags.get("nuw") and s.hi >= modulus:
             return None
-        if s.lo // modulus != s.hi // modulus:
+        result = s.masked(tw)
+        if result == WORD:
             return None if flags.get("nsw") else Span(0, modulus - 1)
-        result = Span(s.lo % modulus, s.hi % modulus)
         if flags.get("nsw"):
             # A span crossing a sign bit has no single signed interval.
             if s.lo < 1 << (fw - 1) <= s.hi or result.lo < 1 << (tw - 1) <= result.hi:
@@ -48,9 +54,17 @@ class Span:
 
     def remainder(self, divisor):
         """Remainder of nonnegative magnitudes with a positive divisor."""
-        if self.hi < divisor.lo:
-            return self
+        q = self.lo // divisor.hi
+        if q == self.hi // divisor.lo:
+            return Span(self.lo - q * divisor.hi, self.hi - q * divisor.lo)
         return Span(0, min(self.hi, divisor.hi - 1))
+
+    def divisible_by(self, divisor):
+        """The caller has already excluded zero divisors and signed overflow."""
+        return (self.lo == self.hi == 0 or
+                (divisor.lo == divisor.hi and
+                 (abs(divisor.lo) == 1 or
+                  (self.lo == self.hi and self.lo % divisor.lo == 0))))
 
     def magnitude(self):
         """Absolute bounds of a signed interval with a uniform sign."""
@@ -63,6 +77,16 @@ class Span:
         if self.lo >= sign:
             return Span(self.lo - 2 * sign, self.hi - 2 * sign)
         return Span(-2 * sign, 2 * sign)
+
+    @staticmethod
+    def from_signed(lo, hi, width):
+        """Map in-range signed endpoints back to one unsigned interval."""
+        if lo >= 0:
+            return Span(lo, hi)
+        modulus = 1 << width
+        if hi < 0:
+            return Span(lo + modulus, hi + modulus)
+        return Span(0, modulus - 1)
 
 
 WORD = Span()
@@ -120,7 +144,6 @@ def binary(op, flags, width, left, right):
         if flags.get("nuw"):
             return None
         return Span(lo - modulus, hi - modulus) if lo >= modulus else WORD
-    wrap = flags.get("nsw") or flags.get("nuw")
     if op == "sub" and (not flags.get("nuw") or b.hi <= a.lo):
         if not flags.get("nsw") or (-sign <= x.lo - y.hi and x.hi - y.lo < sign):
             if b.hi <= a.lo:
@@ -131,12 +154,14 @@ def binary(op, flags, width, left, right):
             return WORD
     if op in ("udiv", "urem") and 0 < b.lo <= b.hi:
         if op == "udiv":
-            if flags.get("exact"):
+            if flags.get("exact") and not a.divisible_by(b):
                 return None
             return Span(a.lo // b.hi, a.hi // b.lo)
         return a.remainder(b)
-    if op in ("sdiv", "srem") and (op == "srem" or not flags.get("exact")):
+    if op in ("sdiv", "srem"):
         if (y.lo > 0 or y.hi < 0) and (y.hi < -1 or y.lo > -1 or x.lo > -sign):
+            if op == "sdiv" and flags.get("exact") and not x.divisible_by(y):
+                return None
             if x.lo < 0 <= x.hi:
                 return WORD
             u, v = x.magnitude(), y.magnitude()
@@ -155,17 +180,32 @@ def binary(op, flags, width, left, right):
             if magnitude.lo == 0:
                 return WORD
             return Span((1 << width) - magnitude.hi, (1 << width) - magnitude.lo)
-    if op == "mul" or (op == "shl" and b.lo <= b.hi < width):
-        upper = a.hi * (b.hi if op == "mul" else 1 << b.hi)
-        if upper < 1 << width and (not flags.get("nsw") or
-                (max(a.hi, upper) < sign and (op == "shl" or b.hi < sign))):
-            lower = a.lo * (b.lo if op == "mul" else 1 << b.lo)
-            return Span(lower, upper)
-    if op in ("sub", "mul") and not wrap:
-        return WORD
-    if op == "shl" and b.hi < width and not wrap:
-        return WORD
-    if op in ("ashr", "lshr") and b.hi < width and not flags.get("exact"):
+    if op in ("mul", "shl"):
+        # Use a positive scale, even for a shift into the sign bit.
+        if op == "shl":
+            if not b.lo <= b.hi < width:
+                return None
+            b = y = Span(1 << b.lo, 1 << b.hi)
+        else:
+            y = Span(max(-sign, y.lo), min(sign - 1, y.hi))
+        upper = a.hi * b.hi
+        if flags.get("nuw") and upper >= 2 * sign:
+            return None
+        # Clip sign-crossing words before taking the four products.
+        products = [i * j for i in (max(-sign, x.lo), min(sign - 1, x.hi))
+                    for j in (y.lo, y.hi)]
+        lo, hi = min(products), max(products)
+        fits = -sign <= lo and hi < sign
+        if flags.get("nsw") and not fits:
+            return None
+        result = Span(a.lo * b.lo, upper).masked(width)
+        if result != WORD or not fits:
+            return result
+        return Span.from_signed(lo, hi, width)
+    if op in ("ashr", "lshr") and b.hi < width:
+        # Alignment for the largest shift implies alignment for every smaller one.
+        if flags.get("exact") and b.hi and (a.lo != a.hi or a.lo % (1 << b.hi)):
+            return None
         if b.lo > b.hi:
             return WORD
         if op == "lshr":
@@ -254,21 +294,25 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                 hi, lo, count = (read(env, arg, width) for arg in ins["args"])
                 if hi is None or lo is None or count is None:
                     return None
-                count = count.clip(width)
-                if count.lo != count.hi:
-                    return WORD
-                hi, lo = hi.clip(width), lo.clip(width)
-                n = count.lo % width
-                if not n:
-                    return hi if intrinsic[1] == "fshl" else lo
-                offset = width - n if intrinsic[1] == "fshl" else n
-
-                def window(a, b):
-                    return ((a << width | b) >> offset) & ((1 << width) - 1)
-
+                hi, lo, count = hi.clip(width), lo.clip(width), count.clip(width)
+                left = intrinsic[1] == "fshl"
                 va, vb = hi.varying_bits(), lo.varying_bits()
-                return Span(window(hi.lo & ~va, lo.lo & ~vb),
-                            window(hi.lo | va, lo.lo | vb))
+                must = ((hi.lo & ~va) << width) | (lo.lo & ~vb)
+                may = ((hi.lo | va) << width) | (lo.lo | vb)
+                mask = (1 << width) - 1
+
+                def window(amount):
+                    n = amount % width
+                    if not n:
+                        return hi if left else lo
+                    offset = width - n if left else n
+                    return Span((must >> offset) & mask, (may >> offset) & mask)
+
+                # Every further count repeats a window from the first period.
+                result = window(count.lo)
+                for amount in range(count.lo + 1, min(count.hi + 1, count.lo + width)):
+                    result = hull(result, window(amount))
+                return result
             if intrinsic[1] in ("ctpop", "bitreverse", "bswap"):
                 if len(ins["args"]) != 1:
                     return None
@@ -279,7 +323,9 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                 varying = a.varying_bits()
                 must, may = a.lo & ~varying, a.lo | varying
                 if intrinsic[1] == "ctpop":
-                    return Span(must.bit_count(), may.bit_count())
+                    # Only the masks themselves can attain the extreme counts.
+                    return Span(must.bit_count() + (must < a.lo),
+                                may.bit_count() - (a.hi < may))
                 if intrinsic[1] == "bswap" and width % 16:
                     return None
 
@@ -321,11 +367,7 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                 else:
                     lo = max(-sign, limit(a.lo, b.lo))
                     hi = min(sign - 1, limit(a.hi, b.hi))
-                if lo >= 0:
-                    return Span(lo, hi)
-                if hi < 0:
-                    return Span(lo + 2 * sign, hi + 2 * sign)
-                return Span(0, 2 * sign - 1)
+                return Span.from_signed(lo, hi, width)
     if "pointer_bits" in ins:
         src, dst = (int(extract.iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))
         value = read(env, ins["v"], src)
@@ -382,16 +424,32 @@ def successors(term):
     return [l.lstrip("%") for l in names + [l for _, l in term.get("cases", [])]]
 
 
+def signed_guard(s, width, cut, below):
+    """Intersect in each sign half before joining in unsigned order."""
+    sign = 1 << (width - 1)
+    pieces = []
+    for lo, stop, boundary in ((s.lo, min(sign, s.hi + 1), cut),
+                               (max(sign, s.lo), s.hi + 1, cut + (1 << width))):
+        if below:
+            stop = min(stop, boundary)
+        else:
+            lo = max(lo, boundary)
+        if lo < stop:
+            pieces.append(Span(lo, stop - 1))
+    return Span(pieces[0].lo, pieces[-1].hi) if pieces else s
+
+
 def guard_bounds(test, selector, env):
     """Refine the compared register only when its full word fits the comparison."""
     pred = test.get("pred")
-    if (pred not in ("eq", "ne", "ult", "ule", "ugt", "uge") or test["result"] != selector
-            or not test["ty"].startswith("i")):
+    if (pred not in ("eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge")
+            or test["result"] != selector or not test["ty"].startswith("i")):
         return None
     reg, literal = test["lhs"], test["rhs"]
     if not reg.startswith("%"):
         reg, literal = literal, reg
-        pred = {"ult": "ugt", "ule": "uge", "ugt": "ult", "uge": "ule"}.get(pred, pred)
+        if pred not in ("eq", "ne"):
+            pred = pred[0] + {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le"}[pred[1:]]
     literal = {"true": "1", "false": "0"}.get(literal, literal)
     if reg == selector or reg not in env or not literal.lstrip("-").isdigit():
         return None
@@ -410,18 +468,40 @@ def guard_bounds(test, selector, env):
             other = Span(s.lo, s.hi - 1)
         return (reg, same, other) if pred == "eq" else (reg, other, same)
     # First value on the high side, possibly one past the maximum.
-    cut = k + (pred in ("ule", "ugt"))
-    low = Span(s.lo, max(s.lo, min(s.hi, cut - 1)))
-    high = Span(min(s.hi, max(s.lo, cut)), s.hi)
-    return (reg, low, high) if pred in ("ult", "ule") else (reg, high, low)
+    cut = k + (pred[1:] in ("le", "gt"))
+    if pred.startswith("s"):
+        if k >= 1 << (w - 1):
+            cut -= 1 << w
+        low = signed_guard(s, w, cut, True)
+        high = signed_guard(s, w, cut, False)
+    else:
+        low = Span(s.lo, max(s.lo, min(s.hi, cut - 1)))
+        high = Span(min(s.hi, max(s.lo, cut)), s.hi)
+    return (reg, low, high) if pred[1:] in ("lt", "le") else (reg, high, low)
 
 
 def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
     env = snapshot.copy()
+    # A checked pair lives outside the scalar environment, only through
+    # consecutive projections in this block. Raw extracts emit Instr.extram.
+    pair = None
     for ins in body[:-1]:
         name = ins.get("result")
+        value = None
+        if ins["op"] == "extractvalue" and "idx" in ins:
+            if pair and ins["v"] == pair[0] and ins["idx"] in (0, 1):
+                value = Span(0, (1 << pair[1]) - 1 if ins["idx"] == 0 else 1)
+        else:
+            pair = None
+            if ins["op"] == "call" and "checked" in ins:
+                width = int(ins["checked"][2])
+                args = ins["args"]
+                if (name and width > 0 and len(args) == 2 and
+                        all(read(env, arg, width) is not None for arg in args)):
+                    pair = (name, width)
+            elif name:
+                value = evaluate(ins, env, snapshot, pred, slot, calls)
         if name:
-            value = evaluate(ins, env, snapshot, pred, slot, calls)
             if value is None:
                 env.pop(name, None)
             else:
@@ -451,7 +531,8 @@ def live_inputs(blocks):
     for label, body in blocks.items():
         for ins in body:
             uses = [ins.get(k) for k in ("lhs", "rhs", "v", "base", "cond")]
-            if ins["op"] == "call" and (TOTAL_INTRINSIC.fullmatch(ins["callee"] or "") or
+            if ins["op"] == "call" and ("checked" in ins or
+                                        TOTAL_INTRINSIC.fullmatch(ins["callee"] or "") or
                                         ZERO_COUNT.fullmatch(ins["callee"] or "")):
                 uses.extend(ins["args"])
             if ins["op"] == "select":

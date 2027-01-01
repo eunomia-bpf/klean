@@ -10,14 +10,14 @@ in several rows. All five SSA rows count proofs about the emitted
 function on `Klean.Llvm.Effect.Hardware.machine`, except that selector proofs
 for functions with calls use
 [the machine in which calls return](#functions-that-make-calls). The linked rows count distinct
-function ranges, instruction addresses, interrupt flag updates or data slots in
-the final executable. These populations overlap and differ from the SSA and
+function ranges, instruction addresses, taken edges, interrupt flag updates
+or data slots in the final executable. These populations overlap and differ from the SSA and
 inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | 0 |
-| [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,730 | 1,730 | 268 |
+| [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
@@ -34,6 +34,7 @@ inline assembly inventories.
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
+| [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -133,6 +134,34 @@ traversal of LLVM disassembly found 125 internal jumps reachable from the
 entry across 77 ranges, including backward jumps in 22 ranges. The other
 three contain internal jumps only outside the entry path. This traversal
 counts graph paths without testing flag feasibility.
+
+### External conditional destinations
+
+The minimal image has **544** proposed external conditional edges.
+Lean verified **461** from 171 source ranges to 358 distinct entries.
+Short branches account for 25 positive and 3 negative displacements.
+Near branches account for 322 positive and 111 negative displacements.
+The other 83 edges lack a checked partition of the entire source function.
+
+The `conditional_targets` report counts each pair of branch and destination
+addresses once. Aliases with the same address and extent share a receipt. The
+ledger `conditional-targets.jsonl` records the source and target names,
+instruction bytes, displacement, theorem and index within its batch.
+Different extents proposed for the same destination remain open.
+
+[`LinkedExit`](../solver/Solver/EndToEnd/LinkedExit.lean) checks both
+function symbols and the complete source partition against one ELF64 file.
+Each proposed Jcc must occur at a decoded boundary. For a live CPU at that
+boundary with the condition true, the byte machine and lifted graph take
+the same step. RIP advances by the instruction length plus the sign-extended
+rel8 or rel32 displacement. Its canonical result must equal the proposed
+entry outside the source extent. The first instruction there must decode
+in full within the destination symbol and the file-backed part of an
+executable load segment. Its bytes are fetched from the resulting state.
+
+The property stops before executing the destination. It gives no credit
+for source write exclusion, reachability of the branch, address translation
+or destination behavior.
 
 ### Linked scalar store footprints
 
@@ -362,8 +391,8 @@ every reachable state of `Hardware.machine` for arbitrary platform, device,
 address binding and CPU, including other CPU steps and raw hardware steps.
 
 Of 16,979 extracted functions, 11,896 contain at least one conditional
-branch or switch. The 1,730 certified functions span 390 translation units,
-8,230 blocks, 3,342 conditional branches and 153 switches. In 328 functions
+branch or switch. The 1,973 certified functions span 414 translation units,
+9,744 blocks, 4,045 conditional branches and 190 switches. In 460 functions
 the proof needs register facts on entry to a non-entry block. Counts
 refer to syntax in the certified bodies, without assuming every block runs.
 
@@ -377,10 +406,10 @@ branches whose selectors depend on unproved results such as a call result or
 a loop-carried phi.
 
 `View.frameLift_sound` lifts the register invariant to the selected CPU.
-For 1,462 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
+For 1,676 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
 `ContractSatisfied` for defined load results. On a reachable step that
 resumes execution after a named load, the destination register must hold
-a word. This covers both private and shared loads. The other 268 functions
+a word. This covers both private and shared loads. The other 297 functions
 have an empty residual list. `Verified.discharge` consumes the exact
 selector contract for the same machine, entry and CPU while retaining
 the load premise when needed and the caller's remaining obligations.
@@ -393,17 +422,29 @@ Function counts for different properties can overlap.
 
 | Selector definedness by scope | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| mm | 1,680 | 159 | 159 | 27 |
-| fs | 2,224 | 205 | 205 | 31 |
+| mm | 1,680 | 194 | 194 | 30 |
+| fs | 2,224 | 231 | 231 | 33 |
 | ipc | 0 | 0 | 0 | 0 |
 | kernel/locking | 138 | 14 | 14 | 1 |
-| kernel/sched | 672 | 75 | 75 | 9 |
-| drivers | 2,386 | 319 | 319 | 41 |
+| kernel/sched | 672 | 88 | 88 | 9 |
+| drivers | 2,386 | 361 | 361 | 44 |
 | net | 0 | 0 | 0 | 0 |
 | crypto | 0 | 0 | 0 | 0 |
-| kernel/bpf | 2,544 | 244 | 244 | 62 |
-| Other | 7,335 | 714 | 714 | 97 |
-| Total | 16,979 | 1,730 | 1,730 | 268 |
+| kernel/bpf | 2,544 | 280 | 280 | 72 |
+| Other | 7,335 | 805 | 805 | 108 |
+| Total | 16,979 | 1,973 | 1,973 | 297 |
+
+#### Casts, addresses, allocations and shifts
+
+The selector search follows `ptrtoint` and `inttoptr` over integral 64-bit
+pointers, which the extractor emits as integer casts. It also follows `gep`,
+`alloca` and shifts by a literal below the width without an `exact`, `nsw`
+or `nuw` flag. A `gep` needs a word for its base and every index.
+
+A replay over the emitted functions of the minimal build had the kernel accept
+all 1,973 proposals, 243 more than the 1,730 of the previous search, with
+29 more closed. The replay skipped the inventory identity check of the full
+sweep. The tables here use its counts.
 
 #### Functions that make calls
 
@@ -416,14 +457,52 @@ rebind its caller's SSA registers. A call that returns more than once, as
 calls in a module that mentions `returns_twice`. No module in this build does.
 
 The sweep submits functions with calls against this theorem and the others
-against `Dispatch.verified`. Of the certified functions, 376 make no calls
-and 72 of those are closed. The other 1,354 make calls and 196 are closed.
+against `Dispatch.verified`. Of the certified functions, 423 make no calls
+and 76 of those are closed. The other 1,550 make calls and 221 are closed.
 `dispatch.returning` in the summary reports the second group and each receipt
 records its machine in `returning`. Functions with inline assembly are not
 proposed. Checked arithmetic is an instruction rather than a call here.
 
 To check the proposals from the emitted function to the kernel, run
 `python3 tests/extractor/test_dispatch_sweep.py` after `lake build`.
+
+### Pointer casts and checked arithmetic
+
+The write exclusion and step bound searches also accept `ptrtoint`,
+`inttoptr`, checked arithmetic and the field reads of its result. Both
+properties hold for every register value, so they do not depend on the
+pointer provenance that an integer round trip loses. Defined stores does
+not use this admission.
+
+A replay over 16,979 emitted functions compared the searches before and
+after this change. The kernel accepted every newly proposed certificate,
+for 918 functions. The replay did not repeat the inventory identity check
+of the full sweep, so the table above keeps its earlier measurement.
+
+| Proposal | Before | After |
+| --- | ---: | ---: |
+| Write exclusion | 1,761 | 1,854 |
+| Step bound | 2,034 | 2,143 |
+| Step bound with returning calls | 6,257 | 7,040 |
+
+The earlier column counts proposals made by the previous search on the same
+input. Only the new certificates were checked in this replay.
+
+### Write exclusion and access order across returning calls
+
+[ReadOnly.verifiedReturning](../solver/Solver/EndToEnd/ReadOnly.lean) and
+[AccessOrder.verifiedReturning](../solver/Solver/EndToEnd/AccessOrder.lean)
+cover functions that make calls, on the same returning-call machine. Both
+claims concern the steps of this invocation only: a callee may read and
+write anything. Inline assembly and `llvm.*` intrinsics without a scalar
+evaluator are effects of the caller, so functions containing them are not
+proposed. The sweep reports these rows as `returning_calls`, apart from the
+call-free rows, and skips modules that mention `returns_twice`.
+
+A replay over the emitted functions of the minimal build had the kernel
+accept 4,315 write exclusion and 484 access order certificates. No batch
+failed. The replay skipped the inventory identity check of the full sweep,
+so these counts are not part of the tables above.
 
 ### Write, progress and order contracts for emitted SSA
 

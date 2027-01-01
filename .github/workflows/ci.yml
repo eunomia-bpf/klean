@@ -3,18 +3,21 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, closed]
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   pick-runner:
+    if: github.event.action != 'closed'
     uses: ./.github/workflows/pick-runner.yml
     with:
       hosted: ubuntu-latest
       jobs: 1
 
   build:
+    if: github.event.action != 'closed'
     needs: pick-runner
     runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-latest"') }}
     steps:

@@ -490,6 +490,27 @@ theorem posted_store {b : Binding} {s : System p d} {c dev pa} {f : Frame}
     by_cases h : i = dev <;> simp [setControl, DMA.update, h]
   · simp [setControl, a, cont]
 
+/-- A routed poison payload faults at the MMIO boundary. No write is
+queued and no outstanding transfer or physical byte is changed. -/
+theorem poison_mmio {b : Binding} {s : System p d} {c dev pa} {f : Frame}
+    {bits align : Nat} {ptr value : Val} {rest : List Stmt}
+    (pc : (s.cpus c).control = .running f)
+    (body : f.block.body = ⟨none, .store (.i bits) ptr value align⟩ :: rest)
+    (poison : evalScalar f.rt bits value = some .poison)
+    (route : routed (p := p) (d := d) b s c pa (typeSize (.i bits)) (some dev) = true) :
+    Interleave p d b s (.vis (.fault c "unsupported poison MMIO"))
+      (setControl (p := DMA.platform p d) s c (.faulted "unsupported poison MMIO")) := by
+  obtain ⟨v, addr, hit, _⟩ := routed_hit route
+  simp only [pc, operand, body] at addr
+  obtain ⟨shared, resolved⟩ := resolve_hit (p := p) (d := d) (s := s) (c := c) addr hit
+  have req : ∃ k, next (resolve (p := p) (d := d) b s c) f =
+      .vis (.storePoison pa (typeSize (.i bits))) k ∧
+      k (.faulted "unsupported poison MMIO") = .faulted "unsupported poison MMIO" := by
+    simp [next, body, internal, shared, resolved, Ty.bits, poison]
+  obtain ⟨k, step, cont⟩ := req
+  rw [← cont]
+  exact .cpu c (routed_ready route) (.vis _ _ f _ k _ _ pc step (.ioPoison _ c dev _ _ route))
+
 private theorem no_operand (b : Binding) (f : Frame) (st : Stmt) (rest : List Stmt)
     (ok : internal f.rt st.body = true) :
     operand b (resume f (st :: rest) f.rt) = none := by

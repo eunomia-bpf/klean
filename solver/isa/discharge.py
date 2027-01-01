@@ -760,6 +760,36 @@ def arithmetic_case(site, text):
     return Case("x86_64", "\n".join(asm), "[" + ", ".join(rows) + "]", kind="arithmetic")
 
 
+def literal_case(site, text):
+    """Register immediate followed by a unary operation on the same output."""
+    m = re.fullmatch(
+        r"(movl?|movabsq)\s+\$\$(~?)(0[xX][0-9A-Fa-f]+|0|[1-9][0-9]*),\s*\$0"
+        r"\s*(?:;|\n)\s*(not|inc|dec|neg)([lq]?)\s+\$0", text)
+    if not m:
+        return None
+    mov, invert, token, op, suffix = m.groups()
+    require(site["result"] and not site["operands"] and site["signature"] in ("i32", "i64"))
+    clobbers = site["clobbers"]
+    require(set(clobbers) <= {"cc", "flags", "dirflag", "fpsr", "memory"})
+    require(op == "not" or {"cc", "flags"}.intersection(clobbers))
+    output, *rest = site["constraints"].split(",")
+    require(output in ("=r", "=&r") and rest == ["~{" + c + "}" for c in clobbers])
+    wide = site["signature"] == "i64"
+    size, reg, tag = (64, "%rcx", "q") if wide else (32, "%ecx", "l")
+    # For 64 bits require the explicit immediate form. The short MOV
+    # sign-extends imm32 and must not be assigned a ten-byte instruction.
+    require((mov == "movabsq") == wide and suffix in ("", tag))
+    value = int(token, 0)
+    require(value < 1 << size)
+    if invert:
+        value = (1 << size) - 1 - value
+    printed = value - (1 << 64) if wide and value >= 1 << 63 else value
+    mnemonic = "movabsq" if wide else "movl"
+    asm = f"{mnemonic} ${printed}, {reg}\n{op}{tag} {reg}"
+    return Case("x86_64", asm, f"{str(wide).lower()} .rcx {value} .{op}",
+                kind="literal", lengths=(10, 3) if wide else (5, 2))
+
+
 def compare_case(site, text):
     """Two register instructions with explicit ties and independent widths."""
     match = re.fullmatch(
@@ -882,7 +912,7 @@ def project(site, reason):
         return [([transfer(op) for op in ops], dict(local_target=targets[0])
                  if isinstance(targets[0], int) else dict(successors=targets))
                 for ops, targets in paths]
-    if pair := compare_case(site, text) or arithmetic_case(site, text):
+    if pair := compare_case(site, text) or arithmetic_case(site, text) or literal_case(site, text):
         return [([pair], dict(fallthrough=True, compiler_barrier="memory" in site["clobbers"],
                               register_binding="external"))]
     if repeat := re.fullmatch(r"rep\s+stos([bwlq])", text):
@@ -948,7 +978,7 @@ def project(site, reason):
 
 def encode(case, mc):
     """Round-trip each instruction separately. Reject fixups and extra rows."""
-    if case.kind == "compare":
+    if case.kind in ("compare", "literal"):
         parts = [encode(Case(case.arch, op), mc) for op in case.asm.splitlines()]
         require(tuple(map(len, parts)) == case.lengths, "unexpected instruction boundaries")
         return b"".join(parts)
@@ -1290,6 +1320,13 @@ theorem {name} :
         return privilege_certificate(case, data, name)
     if case.arch == "x86_64":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
+        if case.kind == "literal":
+            return f"""
+open Solver.Isa.Jit.Expansion.X64 in
+theorem {name} : [{encoded}] = encoding {case.op} := by decide +kernel
+open Solver.Isa.Jit.Expansion.X64 in
+theorem {name}Effect : Effect {case.op} [{encoded}] := effect _ _ _ _ {name}
+"""
         if case.kind == "repeatStore":
             size = case.op.split()[-1]
             width = SIZES[case.asm.split()[1][-1]] // 8
@@ -1431,7 +1468,8 @@ def discharge(sites, work, mc, mapping=None):
                 category = "emptyRegister"
             else:
                 category = "x86lean"
-                group = next((k for k in ("hint", "trap", "repeatStore", "compare", "arithmetic") if k in kinds), case)
+                groups = ("hint", "trap", "repeatStore", "compare", "arithmetic", "literal")
+                group = next((k for k in groups if k in kinds), case)
                 x86_groups[group] += 1
         elif isinstance(case, Case):
             name = cases.setdefault(case, f"insn{len(cases)}")
@@ -1482,6 +1520,9 @@ def discharge(sites, work, mc, mapping=None):
             record["word"] = f"0x{int.from_bytes(data, 'little'):08x}"
         elif case.kind == "arithmetic":
             record.update(interface=case.op, machine_lemma="Solver.Isa.Jit.X64.Arithmetic.block")
+        elif case.kind == "literal":
+            record.update(interface=case.op, lengths=case.lengths,
+                          machine_lemma="Solver.Isa.Jit.Expansion.X64.effect")
         elif case.kind == "compare":
             record.update(interface=case.op, lengths=case.lengths,
                           machine_lemma="Solver.Isa.Compare.Code.effect")

@@ -26,6 +26,13 @@ def mask (w : Nat) (v : Int) : Word :=
 
 def maskU (w : Nat) (v : Word) : Word := v % 2 ^ w
 
+theorem masked_store_fits (w : Nat) (x : Word) :
+    (maskU w x).toUInt64.toNat < 2 ^ (8 * typeSize (.i w)) := by
+  have le : w ≤ 8 * typeSize (.i w) := by
+    cases w <;> simp [typeSize, layout, layoutAux, tyDepth] <;> omega
+  have lt := Nat.mod_lt x (Nat.pow_pos (n := w) (by decide : 0 < 2))
+  exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) (Nat.lt_of_lt_of_le lt (Nat.pow_le_pow_right (by decide) le))
+
 /-- Pack a pointer (block, byte offset) into a word. -/
 def ptrOf (b ofs : Nat) : Word := b * 2 ^ 64 + ofs
 def blockOf (w : Word) : Nat := w / 2 ^ 64
@@ -421,7 +428,7 @@ def evalBinop (op : BinOp) (fl : Flags) (m : Nat) (x y : Word) : Option Word :=
       else if fl.nsw && ¬(smin ≤ sx * sy ∧ sx * sy ≤ smax) then none
       else some (maskU m (x * y))
   | .and => some (lhs &&& rhs).toNat
-  | .or => some (lhs ||| rhs).toNat
+  | .or => if fl.disjoint && (x &&& y) != 0 then none else some (lhs ||| rhs).toNat
   | .xor => some (lhs ^^^ rhs).toNat
   | .shl =>
       if y ≥ m then none
@@ -475,6 +482,28 @@ theorem overflow_is_poison (op : BinOp) (fl : Flags) (w x y : Nat)
     evalBinary op fl w (.word x) (.word y) = some .poison := by
   simp only [evalBinary, deferred, h]
   rcases arith with rfl | rfl | rfl | rfl <;> rfl
+
+/-- The overlap test is on the instruction width, even for wider host words. -/
+theorem disjoint_result (m x y : Nat) :
+    evalBinary .or { disjoint := true } m (.word x) (.word y) =
+      some (if (maskU m x &&& maskU m y) = 0 then .word (maskU m x ||| maskU m y)
+            else .poison) := by
+  simp [evalBinary, deferred, evalBinop, maskU, BitVec.toNat_or]
+  split <;> simp_all
+
+/-- The sign promise applies to the source width before extension. -/
+def evalZext (fw tw : Bits) (nneg : Bool) (v : Scalar) : Scalar :=
+  if nneg then
+    match v with
+    | .poison => .poison
+    | .word x =>
+      if maskU fw x < 2^(fw - 1) then .word (maskU tw (maskU fw x)) else .poison
+  else v.map (maskU tw ∘ maskU fw)
+
+theorem nneg_result {w : Nat} (x : BitVec w) (tw : Bits) :
+    evalZext w tw true (.word x.toNat) =
+      if x.msb then .poison else .word (x.setWidth tw).toNat := by
+  simp [evalZext, maskU, BitVec.msb_eq_decide, ← Nat.not_lt, BitVec.toNat_setWidth]
 
 /-- Unsigned truncation may discard only zeros. Signed truncation must
 preserve the signed value, including the sign bit of the narrow result. -/
@@ -536,7 +565,7 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         match evalScalar r ty.bits t, evalScalar r ty.bits f with
         | some (.word a), some (.word b) => return bind (.word (if cv != 0 then a else b))
         | a, b => return bind (← if cv != 0 then a else b)
-  | .zext fw tw v => return bind ((← evalScalar r fw v).map (maskU tw ∘ maskU fw))
+  | .zext fw tw v nneg => return bind (evalZext fw tw nneg (← evalScalar r fw v))
   | .sext fw tw v => return bind ((← evalScalar r fw v).map (mask tw ∘ signedOf fw))
   | .trunc fw tw v fl => return bind (evalTrunc fw tw fl (← evalScalar r fw v))
   | .gep elem base steps =>

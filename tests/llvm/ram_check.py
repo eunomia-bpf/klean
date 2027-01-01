@@ -185,4 +185,6 @@ def main : IO Unit := do
 proof = work / "Ram.lean"
 proof.write_text(out.getvalue())
 subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", "--run", proof], cwd=ROOT, check=True)
+subprocess.run(["lake", "env", "lean", "-DwarningAsError=true",
+                "tests/llvm/RamLoop.lean"], cwd=ROOT, check=True)
 print(f"8 universal translated specifications, {len(observations)} byte and {len(returns)} spill observations passed")

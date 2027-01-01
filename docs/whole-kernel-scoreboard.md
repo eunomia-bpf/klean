@@ -14,7 +14,6 @@ have different units and must be read separately.
 | --- | ---: | ---: | ---: | ---: |
 | Minimal build, [preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | 0 |
 | Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 17,195 | 0 | 0 |
-| [PVSCSI](../usecases/linux/packs/pvscsi.toml), one projected transaction, no access after free | 1 | 1 | 1 | 0 |
 
 - **Extracted** counts parsed LLVM functions for the compilation database,
   or the separately compiled slice with selected CFG walks.
@@ -468,10 +467,3 @@ barrier flag against the extracted constraints at each site.
 The `assembly.locked_tiers` totals and `locked_kinds` entries separate
 sequential effects from concurrent atomicity. The sweep reconciles the
 scoped kinds with the extractor and the solver's site categories.
-
-The transaction writes `paths.json` only after the Lean audit succeeds.
-It records its own tiers, residual premises, field layouts,
-`descriptor_field`, `descriptor_bytes`, CFG walks and digests for inputs,
-generated LLVM modules and the temporary proof. Each run's `slot` records
-the layout and SSA operands. The `indexed_publication` entry identifies
-the checked theorem and its software dependency.

@@ -348,3 +348,25 @@ premises, every later reachable state has no pins in the region and
 preserves both byte observations. Fresh interrupts are possible.
 The CLI checks local evidence only. It does not establish that the trace
 can execute, discharge posted writes or bind a binary to the projection.
+
+### Read-only interrupt snapshots
+
+Set `snapshot_vectors = [2]` in the **livepatch** pack's `[equiv]` table
+and supply the extended retirement pack above. Each selected vector must
+occur in a delivery and belong to the retirement pack's `vectors`. The same
+trace covers every invocation and the eventual free.
+
+A request may arrive while a CPU still has buffered stores. At delivery
+all CPUs must have drained the range and no device may still pin it.
+Until the matching return on that CPU the range must remain free of
+stores, atomic updates and DMA pins, including read-only pins. Disjoint
+transfers may complete. Nested interrupts and a second CPU servicing the
+same vector keep the original snapshot in force. A later fence or drain
+at free cannot repair an earlier violation.
+
+For a matching execution, each byte load in that interval sees the RAM
+value at delivery. The device observation remains stable separately.
+A load covered by the allocation cannot occur after free. The theorem
+also gives the retirement guarantees above. The fixture supplies local
+evidence only. It leaves the old implementation, controller and memory
+projections, device contract, physical trace and binary binding open.

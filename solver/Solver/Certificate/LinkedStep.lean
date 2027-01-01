@@ -21,6 +21,7 @@ inductive Scalar where
   | bit (z : Size) (r : GPR)
   | multiply (z : Size) (src : Operand) (imm : Option Val)
   | swap (wide : Bool)
+  | flag (k : FlagOp)
   | nop (src : Option Operand)
   | landing
 
@@ -38,6 +39,7 @@ def Scalar.op (d : GPR) : Scalar → Op
   | .bit z r => .bit .bt z (.reg d) (.reg r)
   | .multiply z x imm => .imulr z d x imm
   | .swap w => .bswap (if w then .q else .d) d
+  | .flag k => .flagop k
   | .nop x => .nop x
   | .landing => .endbr64
 
@@ -102,6 +104,7 @@ def classify : Op → Option Action
   | .imulr z d x imm => some (.plain d (.multiply z x imm))
   | .bswap .d d => some (.plain d (.swap false))
   | .bswap .q d => some (.plain d (.swap true))
+  | .flagop k => some (.plain .rax (.flag k))
   | .nop x => some (.plain .rax (.nop x))
   | .endbr64 => some (.plain .rax .landing)
   | .jcc c k => some (.branch c k)

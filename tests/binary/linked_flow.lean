@@ -37,6 +37,30 @@ example : Verified 100 0 (caller ++ resumeAt ++ callee) true :=
 
 end FlowTest
 
+namespace FlagOpsTest
+open Solver.Certificate.LinkedFlow
+
+-- CLC, STC and CMC are single-byte flag-only steps.
+example : Solver.Binary.decode [0xf8] = some (.user ⟨.flagop .clc, 1⟩) := by decide +kernel
+example : Solver.Binary.decode [0xf9] = some (.user ⟨.flagop .stc, 1⟩) := by decide +kernel
+example : Solver.Binary.decode [0xfa] = some (.user ⟨.flagop .cmc, 1⟩) := by decide +kernel
+#guard (Solver.Binary.decode [0xf8, 0xc3]).isNone
+#guard (Solver.Binary.decode [0xf9, 0x90]).isNone
+#guard (Solver.Binary.decode [0xfa, 0xf8]).isNone
+#guard (Solver.Certificate.LinkedFlow.decode [0xf8, 0xc3]).isNone
+#guard (Solver.Certificate.LinkedFlow.decode [0xf9, 0xf9]).isNone
+
+-- clc; stc; cmc; ret
+private def flagged : Code :=
+  [((0, false), [0xf8]), ((1, false), [0xf9]), ((2, false), [0xfa]),
+   ((3, false), [0xc3])]
+
+example : Verified 0 0 flagged true := verified (by decide +kernel)
+example : Verified 0 0 flagged false := verified (by decide +kernel)
+#guard !check (flagged.take 3) true 0
+
+end FlagOpsTest
+
 namespace FrameEpilogueTest
 open Solver.Certificate.LinkedFlow
 

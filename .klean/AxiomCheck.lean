@@ -8,6 +8,7 @@ import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
+import Solver.Machine.Memory.Ownership
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
@@ -703,6 +704,11 @@ open Lean
     ``Solver.Machine.Interrupt.nested_step,
     ``Solver.Machine.Interrupt.nested_reachable,
     ``Solver.Machine.Interrupt.checkQuiet_sound,
+    ``Solver.Machine.Memory.Coherent.empty,
+    ``Solver.Machine.Memory.Coherent.memory_eq,
+    ``Solver.Machine.Memory.step_simulation,
+    ``Solver.Machine.Memory.tso_simulation,
+    ``Solver.Machine.Memory.tso_sequential,
     ``Solver.Machine.Memory.tso_forward,
     ``Solver.Machine.Memory.sc_visible,
     ``Solver.Machine.Memory.controller_frame,

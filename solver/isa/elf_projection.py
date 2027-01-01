@@ -314,6 +314,11 @@ def replay(path, bias=0):
     proofs = [rows[pc]["frame"] for pc in framed]
     frame = dict(theorem="Solver.Certificate.LinkedStack.verified",
                  property="data unchanged outside the reported window below entry RSP",
+                 through_return_theorem="Solver.Certificate.LinkedStack.Verified.terminal",
+                 through_return_property="a terminal state is a SIMD stop or an outer RET. "
+                                         "RET resumes at the entry stack word "
+                                         "with RSP advanced by eight or stops before the pop "
+                                         "if the word is noncanonical",
                  callee_saved_theorem="Solver.Certificate.LinkedFrame.verified",
                  callee_saved=tiers(sum(r["callee_saved"] for r in proofs)),
                  through_return=tiers(sum(not r["syscall_cut"] for r in proofs)),

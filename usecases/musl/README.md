@@ -36,6 +36,8 @@ A caller spills a quadword and a 16-byte XMM register before a nested
 call. Moving either spill one byte into the return slot loses that
 frame proof. Redirecting a floating-point conversion from RAX to RBX
 keeps the stack window but loses register restoration.
+Leaving eight bytes allocated at the outer RET also loses the proof,
+even though the saved address is intact.
 The callee saves RBX, clears it, calls the loop and restores RBX.
 Changing its POP destination to RCX keeps all five stack-window
 proofs but loses register restoration for the callee and its caller.
@@ -450,6 +452,17 @@ same invariant, including the continuation stack. A return graph
 checks through the outer RET. A graph with a syscall cut stops
 immediately before the fetched `0f 05` on that path. This does not
 establish syscall execution or the behavior of the handler.
+
+For graphs without syscall cuts, `LinkedStack.Verified.terminal` proves
+that a finite execution unable to issue another instruction has either
+stopped on a SIMD instruction or executed the outer RET. At that RET,
+if the word at entry RSP is canonical, the CPU
+is running with RIP equal to that original word and RSP equal to entry
+RSP plus eight. A noncanonical word stops the model with RSP still at
+its entry value. Replay checks the same `peak < 2^63` bound as discovery,
+so the writable window excludes all eight bytes of the caller word
+even across address wraparound. This leaves termination, exception
+delivery and execution at the caller open.
 
 The sweep adds **56 SSA pairs** for the stack-window property,
 including 19 with two or more levels of calls, such as `getenv`,

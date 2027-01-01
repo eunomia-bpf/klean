@@ -92,6 +92,18 @@ def intact (base : Val) (m : Mem) (slots : Slots) : Prop :=
 def preserves (base : Val) (peak : Nat) (m m' : Mem) : Prop :=
   ∀ x, below peak x = false → m'.read (base + x) = m.read (base + x)
 
+/-- The caller's eight bytes lie outside the window even if the word
+straddles address zero. The bound is on the relative offset only. -/
+theorem callerWord {base : Val} {peak : Nat} {m m' : Mem}
+    (small : peak < 2^63) (keep : preserves base peak m m') :
+    m'.readSize .q base = m.readSize .q base := by
+  apply Mem.readN_congr
+  intro i hi
+  apply keep
+  change i < 8 at hi
+  simp only [below, decide_eq_false_iff_not, BitVec.toNat_neg, BitVec.toNat_ofNat]
+  omega
+
 theorem spill {z : Size} {off : Val} {peak : Nat} {slots : Slots} {base : Val}
     {m : Mem} (v : Val) (ok : writable peak slots z off = true) (h : intact base m slots) :
     let m' := m.writeSize z (base + off) v
@@ -261,7 +273,8 @@ def checkRow (g : Graph) (peak : Nat) (trap : Bool) (key : Key) (bs : List UInt8
     (i.cut == (bs == [0x0f, 0x05])) && !i.op.lockIllegal && allowed peak trap key.2 nr i && indexed g key.2 nr i
 
 def check (g : Graph) (peak : Nat) (trap : Bool) (entry : Nat) : Bool :=
-  (g.lookup (entry, initial)).isSome && g.all fun (k, bs) => checkRow g peak trap k bs
+  (g.lookup (entry, initial)).isSome && decide (peak < 2^63) &&
+    g.all fun (k, bs) => checkRow g peak trap k bs
 
 def ready (g : Graph) (base : Val) (a : Cpu) : Option Ctx → Prop
   | none => True
@@ -453,8 +466,32 @@ def invariant (g : Graph) (base : Val) (s : State) : Prop :=
 def finished (g : Graph) (trap : Bool) (s : State) : Prop :=
   context s = none ∨ (trap = true ∧ fetch s.memory (cpu s).rip.toNat 2 = [0x0f, 0x05]) ∨ vectorStop g s
 
+/-- A canonical caller word resumes execution. A noncanonical word
+stops the model before the stack pop commits. -/
+def returned (base target : Val) (b : Cpu) : Prop :=
+  if canonical target then
+    b.stopped = false ∧ b.rip = target ∧ b.regs.get .rsp = base + 8
+  else
+    b.stopped = true ∧ b.regs.get .rsp = base
+
+theorem outerReturn {peak : Nat} {trap : Bool} {base : Val} {c : Ctx}
+    (a : Cpu) (i : Action) (n : Nat) (live : a.stopped = false)
+    (sp : a.regs.get .rsp = base + c.1)
+    (ok : allowed peak trap c (a.rip + BitVec.ofNat 64 n) i = true)
+    (done : update c (a.rip + BitVec.ofNat 64 n) i = none) :
+    returned base (a.readMem .q base) (X86.step ⟨i.op, n⟩ a) := by
+  cases i <;> simp [update] at done
+  simp [allowed, done] at ok
+  rw [ok, BitVec.add_zero] at sp
+  simp only [Action.op, X86.step, live, Bool.false_eq_true, ↓reduceIte, sp, returned]
+  split
+  · exact ⟨live, rfl, by simp [Cpu.setReg]⟩
+  · have running : a.ms = none := by simpa [Cpu.stopped] using live
+    simp [Cpu.halt, running, Cpu.stopped, sp]
+
 def guarantee (base : Val) (peak : Nat) (s t : State) : Prop :=
-  s.memory = t.memory ∧ preserves base peak (cpu s).mem (cpu t).mem
+  s.memory = t.memory ∧ preserves base peak (cpu s).mem (cpu t).mem ∧
+    (context t = none → returned base ((cpu s).readMem .q base) (cpu t))
 
 theorem progress {g : Graph} {peak entry : Nat} {trap : Bool} {base : Val} {s : State}
     (ok : check g peak trap entry = true) (inv : invariant g base s) :
@@ -492,9 +529,10 @@ theorem progress {g : Graph} {peak entry : Nat} {trap : Bool} {base : Val} {s : 
       legal permit (indexed_sound edges)
     let t := retire s (X86.step ⟨i.op, bs.length⟩ (cpu s))
       (update c ((cpu s).rip + BitVec.ofNat 64 bs.length) i)
-    refine .inr ⟨t, ?_, ⟨rfl, ?_⟩, bound, ?_⟩
+    refine .inr ⟨t, ?_, ⟨rfl, ?_, ?_⟩, bound, ?_⟩
     · simp [issue, ctx, live.1, guard, found, bytes, cut, dec, t]
     · simpa [t, retire, cpu] using same
+    · exact outerReturn (cpu s) i bs.length live.1 live.2.2.1 permit
     · rcases after with next | ⟨vec, stop, rip⟩
       · left; simpa [t, retire, cpu, context] using next
       · right
@@ -512,7 +550,8 @@ def summary (g : Graph) (peak : Nat) (trap : Bool) : Solver.CallGraph.Summary pl
     { pre := fun s => invariant g base s ∧ context s = some initial ∧ (cpu s).rip.toNat = entry
       post := fun s => invariant g base s ∧ s.memory = init.memory ∧
         preserves base peak (cpu init).mem (cpu s).mem ∧
-        (finished g trap s ∨ ∃ t, issue g s = some t)
+        (finished g trap s ∨ ∃ t, issue g s = some t) ∧
+        (context s = none → returned base ((cpu init).readMem .q base) (cpu s))
       rely := fun _ _ => True
       guarantee := guarantee base peak
       traceSafe := fun _ => True }
@@ -530,16 +569,21 @@ theorem sound {g : Graph} {peak entry : Nat} {trap : Bool}
       exact safe
   have ind := Reachable.invariant_induction (M := machine g) (init := init)
     (Inv := fun s => invariant g base s ∧ s.memory = init.memory ∧
-      preserves base peak (cpu init).mem (cpu s).mem)
-    ⟨pre.1, rfl, fun _ _ => rfl⟩ (by
-      rintro s l t ⟨inv, text, data⟩ edge
-      obtain ⟨⟨codeEq, mem⟩, next⟩ := one s l t inv edge
-      exact ⟨next, codeEq.symm.trans text, fun q h => (mem q h).trans (data q h)⟩)
+      preserves base peak (cpu init).mem (cpu s).mem ∧
+      (context s = none → returned base ((cpu init).readMem .q base) (cpu s)))
+    ⟨pre.1, rfl, fun _ _ => rfl, by simp [pre.2.1]⟩ (by
+      rintro s l t ⟨inv, text, data, _⟩ edge
+      obtain ⟨⟨codeEq, mem, exit⟩, next⟩ := one s l t inv edge
+      refine ⟨next, codeEq.symm.trans text, fun q h => (mem q h).trans (data q h), ?_⟩
+      have small : peak < 2^63 :=
+        of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).2
+      simp only [Cpu.readMem, callerWord small data] at exit
+      exact exit)
   refine ⟨pre, fun s l t path edge => (one s l t (ind s path).1 edge).1,
     ?_, fun _ _ _ => trivial⟩
   intro s path
-  obtain ⟨inv, text, data⟩ := ind s path
-  refine ⟨inv, text, data, ?_⟩
+  obtain ⟨inv, text, data, exit⟩ := ind s path
+  refine ⟨inv, text, data, ?_, exit⟩
   rcases progress ok inv with ⟨done, _⟩ | ⟨t, edge, _⟩
   · exact .inl done
   · exact .inr ⟨t, edge⟩
@@ -566,11 +610,25 @@ theorem verified {addr bias peak : Nat} {g : Graph} {trap : Bool}
     apply sound ok (addr + bias) s _ trivial
     refine ⟨⟨bytes, .inl ?_⟩, start, rip⟩
     rw [start]
-    exact ⟨live, by simpa only [rip] using (Bool.and_eq_true_iff.mp ok).1,
+    exact ⟨live, by simpa only [rip] using (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).1,
       by simp [initial], by simp [initial, intact]⟩
   exact ⟨run, fun _ _ _ valid span values s start live rip =>
     run { s with memory := load (patch _ _) s.memory } start live rip
       (LinkedFlow.bound values valid span _)⟩
+
+/-- Without syscall cuts, every finite run that cannot issue another
+instruction has either stopped on a SIMD instruction or executed the
+outer RET. No termination premise is built into the graph check. -/
+theorem Verified.terminal {addr bias peak : Nat} {g : Graph} {s t : State}
+    (cert : Verified addr bias g peak false)
+    (start : context s = some initial) (live : (cpu s).stopped = false)
+    (rip : (cpu s).rip.toNat = addr + bias) (bytes : LinkedFlow.Bound (code g) s.memory)
+    (path : Reachable (machine g) s t) (stop : issue g t = none) :
+    let base := (cpu s).regs.get .rsp
+    vectorStop g t ∨ (context t = none ∧ returned base ((cpu s).readMem .q base) (cpu t)) := by
+  obtain ⟨_, _, _, progress, exit⟩ := (cert.1 s start live rip bytes).reachPost t path
+  have done : context t = none ∨ vectorStop g t := by simpa [finished, stop] using progress
+  exact done.elim (fun h => .inr ⟨h, exit h⟩) .inl
 
 /-- Reject recursive call sites and inconsistent loop heights during
 search. Acceptance depends on the replay of every proposed successor. -/

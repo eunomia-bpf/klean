@@ -36,10 +36,10 @@ def writesNothing (st : Stmt) : Bool :=
   | .store .. | .extram .. => false
   | _ => true
 
-private theorem accepted {st : Stmt} (h : accepts st = true) : writesNothing st = true := by
+theorem accepted {st : Stmt} (h : accepts st = true) : writesNothing st = true := by
   cases eq : st.body <;> simp_all [accepts, writesNothing]
 
-private theorem acceptedReturning {st : Stmt} (h : acceptsReturning st = true) :
+theorem acceptedReturning {st : Stmt} (h : acceptsReturning st = true) :
     writesNothing st = true := by
   cases eq : st.body <;> simp_all [acceptsReturning, accepts, writesNothing]
 
@@ -49,18 +49,18 @@ def valid (ok : Stmt → Bool) : Control → Prop
   | _ => True
 
 /-- A call request has no hardware handler, so it performs no write. -/
-private def allowed : EffectRequest → Prop
+def allowed : EffectRequest → Prop
   | .load .. | .fault .. | .call .. => True
   | _ => False
 
-private def safe (A : Stmt → Bool) : Outcome → Prop
+def safe (A : Stmt → Bool) : Outcome → Prop
   | .tau x => valid A x
   | .ret _ => True
   | .vis req k => allowed req ∧ ∀ res, valid A (k res)
 
 variable {A : Stmt → Bool}
 
-private theorem safe_next {f : Frame} (r : Resolve)
+theorem safe_next {f : Frame} (r : Resolve)
     (sound : ∀ st, A st = true → writesNothing st = true) (ok : valid A (.running f)) :
     safe A (next r f) := by
   obtain ⟨all, here⟩ := ok
@@ -104,7 +104,7 @@ def readLabel : Label → Prop
   | .tau | .vis (.fault ..) | .vis (.memRead ..) | .vis (.mmioRead ..) => True
   | _ => False
 
-private theorem handler {req res} (h : Handle p d b s c req res l t) (ok : allowed req) :
+theorem handler {req res} (h : Handle p d b s c req res l t) (ok : allowed req) :
     t.memory = s.memory ∧ t.memorySys = s.memorySys ∧ readLabel l := by
   cases h with
   | read | fault => exact ⟨rfl, rfl, trivial⟩

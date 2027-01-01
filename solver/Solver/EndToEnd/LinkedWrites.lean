@@ -277,17 +277,20 @@ structure Row where
   pc : Nat
   body : Control.Body
   stores : List Nat
-  /-- Size of the function symbol. The checked body is a prefix of it. -/
+  /-- Size of the enclosing function symbol. -/
   extent : Nat
 
-def inspect (f : File) (text : Mapping) (r : Row) : Bool :=
+def inspectBody (f : File) (text : Mapping) (r : Row) : Bool :=
   let n := r.body.flatten.length
-  decide (text.base ≤ r.pc ∧ r.pc + n ≤ text.base + text.len) && decide (n ≤ r.extent) &&
-    f.function r.table r.symbol r.pc r.extent &&
+  decide (text.base ≤ r.pc ∧ r.pc + n ≤ text.base + text.len) &&
     f.slice (text.off + (r.pc - text.base)) n == r.body.flatten &&
     (propose r.pc r.body).any fun xs =>
       checkPlan xs && !(widths xs).isEmpty && widths xs == r.stores &&
       decide (lift (layout r.pc r.body) = some (graph (BitVec.ofNat 64 r.pc) xs))
+
+def inspect (f : File) (text : Mapping) (r : Row) : Bool :=
+  decide (r.body.flatten.length ≤ r.extent) && f.function r.table r.symbol r.pc r.extent &&
+    inspectBody f text r
 
 def Receipt (f : File) (img : Image) (r : Row) : Prop :=
   let code := layout r.pc r.body
@@ -308,9 +311,9 @@ theorem replay {f : File} {img : Image} {text : Mapping} {r : Row}
     (parsed : parse f.bytes false = some img) (valid : text.ok f)
     (mem : text.segment f ∈ img.segments) (ok : inspect f text r = true) :
     Receipt f img r := by
-  simp only [inspect, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Option.any_eq_true,
+  simp only [inspect, inspectBody, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Option.any_eq_true,
     Bool.not_eq_true', List.isEmpty_eq_false_iff] at ok
-  obtain ⟨⟨⟨⟨extent, prefixed⟩, sym⟩, bytes⟩, xs, _, ⟨⟨⟨ck, writes⟩, eq⟩, lifted⟩⟩ := ok
+  obtain ⟨⟨prefixed, sym⟩, ⟨extent, bytes⟩, xs, _, ⟨⟨⟨ck, writes⟩, eq⟩, lifted⟩⟩ := ok
   refine ⟨parsed, sym, prefixed, xs, ck, eq, writes, lifted, ?_⟩
   intro before p s loaded
   have bound : Bound (layout r.pc r.body) s.memory := by

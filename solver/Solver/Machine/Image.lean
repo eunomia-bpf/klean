@@ -28,7 +28,7 @@ def Segment.covers (g : Segment) (a : Nat) : Bool :=
   decide (g.base ≤ a) && decide (a < g.base + g.size)
 
 def Segment.byte (g : Segment) (a : Nat) : UInt8 :=
-  g.data.data[a - g.base]?.getD 0
+  g.data[a - g.base]?.getD 0
 
 def disjoint (g h : Segment) : Bool :=
   decide (g.base + g.size ≤ h.base) || decide (h.base + h.size ≤ g.base)
@@ -153,7 +153,7 @@ theorem Protects.reachable {P : Platform} {M : MachineSemantics P} {init : Machi
 def le (f : ByteArray) (off : Nat) : Nat → Option Nat
   | 0 => some 0
   | n + 1 => do
-    let b ← f.data[off]?
+    let b ← f[off]?
     let rest ← le f (off + 1) n
     return b.toNat + 256 * rest
 

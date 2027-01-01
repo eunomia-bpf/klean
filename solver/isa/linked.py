@@ -444,7 +444,7 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
         module, stem, label = "LinkedRange", "RangeBounds", "rangeBound"
         prop = "Sequential step bound through internal direct jumps to RET or external JMP"
     else:
-        module, stem, label = "LinkedWrites", "Writes", "writes"
+        module, stem, label = "LinkedWritesBound", "Writes", "writes"
         prop = "Sequential data write footprints through return or direct jump"
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
@@ -453,8 +453,9 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
     proof = work / f"{stem}.lean"
     rows = []
     with proof.open("w") as out:
+        namespace = module.removesuffix("Bound")
         print(f"import Solver.EndToEnd.{module}\nimport Solver.AxiomGate",
-              f"open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.{module}",
+              f"open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.{namespace}",
               "noncomputable section", "set_option maxHeartbeats 0",
               "set_option maxRecDepth 8192", *header, sep="\n", file=out)
         for key, (values, chunks) in candidates.items():
@@ -474,11 +475,18 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
                 details = dict(stores=values)
                 if size < extent:
                     details["extent"] = extent
-            print(f"theorem {name} : Receipt binary image ⟨{table}, {slot}, {pc}, "
-                  f"{chunks}, {values}, {claim}⟩ := replay parsed ok{segment} mem{segment} "
-                  "(by decide +kernel)", file=out)
+            row = f"⟨{table}, {slot}, {pc}, {chunks}, {values}, {claim}⟩"
+            print(f"theorem {name} : Receipt binary image {row} := replay parsed ok{segment} "
+                  f"mem{segment} (by decide +kernel)", file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   f'throwError "{audit} audit failed"', file=out)
+            if not bounds:
+                count = f"{name}_count"
+                print(f"theorem {count} : Bounded image {row} := bounded parsed ok{segment} "
+                      f"mem{segment} (by decide +kernel) (by decide +kernel)", file=out)
+                print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{count} do "
+                      'throwError "step count audit failed"', file=out)
+                details.update(count_theorem=count, steps=len(chunks))
             rows.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]),
                              table=table, symbol=slot, offset=off, widths=list(map(len, chunks)),
                              bytes=raw[off:off+size].hex(), theorem=name, residual=[], **details))
@@ -495,6 +503,11 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
         report["largest"] = max((r["steps"] for r in rows), default=0)
     else:
         report["store_widths"] = Counter(w for r in rows for w in r["stores"])
+        report["step_count"] = dict(
+            property="Every selected execution of at most the recorded instruction count is "
+                     "determined by the entry state",
+            largest=max((r["steps"] for r in rows), default=0),
+            tiers=dict(report["tiers"]))
     return report
 
 

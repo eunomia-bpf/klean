@@ -22,6 +22,9 @@ extern void kfree(const void *);
 extern struct proc_dir_entry *entry;
 extern struct timer_list *timer;
 extern void *label;
+extern unsigned control, status;
+extern void writel(unsigned, volatile void *);
+extern unsigned readl(const volatile void *);
 
 void callback(void)
 {
@@ -50,6 +53,15 @@ void teardown(void)
 #ifndef BROKEN_DRAIN
     timer_shutdown_sync(timer);
 #endif
+#endif
+    writel(0, &control);
+#ifdef BROKEN_REGISTER
+    readl(&control);
+#elif !defined(BROKEN_READBACK)
+    readl(&status);
+#endif
+#ifdef BROKEN_REPOST
+    writel(0, &control);
 #endif
     kfree(label);
 }

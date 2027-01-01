@@ -107,6 +107,22 @@ theorem return_restores_stack (h : (semantics p).step s (.vis (.irqReturn c v)) 
   cases h with
   | returnIRQ _ _ _ _ top => simpa [switch] using top
 
+/-- Intervening execution may run on other CPUs or nest on this one.
+Once the delivered stack is restored, returning pops just this frame.
+No restoration of shared memory or device state follows from this. -/
+theorem resume_after {u : MachineState (platform P)}
+    (entry : Step p s (.vis (.irqDeliver c v)) t)
+    (balanced : u.irq.inService c = t.irq.inService c) :
+    ∃ w, Step p u (.vis (.irqReturn c v)) w ∧
+      w.irq.inService c = s.irq.inService c ∧
+      (∀ j, j ≠ c → w.irq.inService j = u.irq.inService j ∧ w.cpus j = u.cpus j) ∧
+      w.memorySys = u.memorySys ∧ w.bus = u.bus := by
+  obtain ⟨_, ready, _, pushed⟩ := delivery_requires entry
+  refine ⟨_, Step.returnIRQ u c v _ ready.1 (balanced.trans pushed), ?_, ?_, rfl, rfl⟩
+  · simp [switch]
+  · intro j other
+    simp [switch, other]
+
 /-- A second request can arrive during service, but cannot reenter
 the same vector on this CPU. Another CPU has its own service stack. -/
 theorem pending_during_service (p : Ports P) (s : MachineState (platform P))

@@ -164,6 +164,8 @@ def check_safety(directory, extensive):
     assert report["interleaving"] == "per-instruction-shared-context"
     assert report["retirement"] == "conditional-on-old-implementation-and-trace"
     assert "initial queues and checked drain trace" in report["obligations"]
+    assert report["posted_io"] == {side: ["write", "readback"] for side in ("old", "new")}
+    assert "interleaved I/O binding through free" in report["obligations"]
     pair, selector = report["pairs"]
     assert selector["old"] == selector["new"] == "configuration"
     assert pair["repeatable"] and not pair["unprojected_calls"]
@@ -181,6 +183,7 @@ def check_safety(directory, extensive):
     changes = ["BROKEN_RESULT", "BROKEN_PATCH_LEAK", "BROKEN_DRAIN"]
     if extensive:
         changes.extend(["BROKEN_PATCH_OBJECT", "CONFIG_SMP", "BROKEN_ORDER"])
+        changes.extend(["BROKEN_READBACK", "BROKEN_REPOST", "BROKEN_REGISTER"])
     for mutation in changes:
         changed, mutated = compile_fixture(directory / mutation, HERE / spec["source"],
                                            ["-D" + mutation])
@@ -190,6 +193,10 @@ def check_safety(directory, extensive):
         failed = subprocess.run([*command[:3], str(changed), *command[4:]],
                                 text=True, capture_output=True)
         assert failed.returncode != 0, mutation
+        if mutation in ("BROKEN_READBACK", "BROKEN_REPOST"):
+            assert "is false" in failed.stderr, failed.stderr
+        if mutation == "BROKEN_REGISTER":
+            assert "unmatched posted_io arguments" in failed.stderr, failed.stderr
         if mutation in ("BROKEN_DRAIN", "BROKEN_ORDER"):
             assert "teardown: Flow missing-required" in failed.stderr, failed.stderr
 

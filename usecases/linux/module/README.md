@@ -121,3 +121,25 @@ removal of the proc entry before timer shutdown. Swapping these calls still
 drains both sources before free but violates the resource dependency.
 Extended smoke rejects this swap, a changed lock operand that preserves
 resource counts, and a change confined to the configuration selector.
+
+## Posted writes at teardown
+
+The optional `[equiv.posted_io]` table in `livepatch.toml` names two direct
+calls by symbol and exact LLVM operands. The free site comes from the
+protocol pack. For each version Lean checks that the last selected operation
+before free is a readback. The initial queue may be nonempty. Extended smoke
+removes the readback, changes its register and issues another write after it.
+
+For a machine trace the projection includes writes to the selected device,
+reads of the designated register on that device and all port outputs, whose
+labels omit the device. Interference can occur before any matched operation.
+A handler write after the last readback invalidates the binding even when
+the interrupted CPU resumes with an empty service stack.
+
+The conditional theorem requires the old implementation's lifecycle and
+queue proofs plus a match between the projected trace and either teardown.
+It yields queue emptiness at free and excludes later accesses to that
+allocation generation. Device behavior, call lowering and the match through
+free remain obligations. A register read alone proves neither descriptor
+publication nor completion of outstanding DMA. The unlinked fixture supplies
+local certificates only.

@@ -448,6 +448,37 @@ theorem interleaved_link {pairs : List (Fn × Fn)} (h : InterleavedRefinement pa
   frame s l t hs := (old holds).frame s l t (h ctx hs)
   covered s l t hs := (old holds).covered s l t (h ctx hs)
 
+open Solver.Machine.Memory.Posted in
+/-- Either teardown can run under per-instruction version changes.
+Its effect binding includes interleaved I/O through the free boundary.
+A local resource certificate cannot establish this binding. -/
+def PostedRefinement (pairs : List (Fn × Fn)) (old new : List Effect) : Prop :=
+  ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext Q)
+    (a : Lifecycle.Accounting Q N) (emptyQ : MachineState Q → Prop)
+    (dev : DeviceId) (reg : PhysAddr) (residual : List Assumption),
+    AllAssumptionsHold residual →
+    (AllAssumptionsHold residual → Lifecycle.Link (interleave ctx pairs false) a ∧
+      Frame (interleave ctx pairs false) emptyQ dev reg) →
+    ∀ {start s tr}, a.project start = Lifecycle.init N →
+      Steps (interleave ctx pairs true) start tr s →
+      ∀ (i : Fin N), a.slot s i = .freed →
+      ∀ (patched : Bool), Lifecycle.Interspersed (if patched then new else old)
+        (tr.filterMap (project dev reg)) →
+      emptyQ s ∧ ∀ t, Reachable (interleave ctx pairs true) s t →
+        a.cpu t i = 0 ∧ a.irq t i = 0 ∧ a.dma t i = 0 ∧
+          ∀ l u, (interleave ctx pairs true).step t l u → ¬ a.access i l
+
+open Solver.Machine.Memory.Posted in
+theorem posted_refinement {pairs : List (Fn × Fn)} {old new : List Effect}
+    (h : InterleavedRefinement pairs) (left : check old = true) (right : check new = true) :
+    PostedRefinement pairs old new := by
+  intro Q N ctx a emptyQ dev reg residual holds impl start s tr initial run i dead patched binding
+  have checked : check (if patched then new else old) = true := by cases patched <;> assumption
+  apply Lifecycle.posted_retirement a emptyQ dev reg residual holds _ initial run i dead checked binding
+  intro ok
+  exact ⟨interleaved_link h ctx a residual ok (fun facts => (impl facts).1),
+    fun x l y step => (impl ok).2 x l y (h ctx step)⟩
+
 open Solver.Machine in
 /-- The old implementation supplies the protocol and hardware proofs.
 A mixed prefix may change versions on any CPU. The suffix can include

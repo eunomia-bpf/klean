@@ -375,6 +375,9 @@ def main():
     started = time.monotonic()
     manifest = ROOT / "usecases/linux/packs/sweep.toml"
     inputs = [build / "compile_commands.json", build / ".config", pack, manifest]
+    binary = build / "vmlinux"
+    if binary.is_file():
+        inputs.append(binary)
     before = {str(p): digest(p) for p in inputs}
     groups, units = partition(src, build, manifest)
     revision = subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip()
@@ -396,6 +399,9 @@ def main():
         runs.append(json.loads((work / f"flow-{name}.log").read_text().splitlines()[-1]))
     subprocess.run([*solve, "asm", work / "sites.jsonl", "--json", work / "asm.json",
                     "--mapping", work / "asm-index.jsonl"], cwd=ROOT, check=True)
+    if binary in inputs:
+        subprocess.run([*solve, "asm", "--linked-return", binary, "--json", work / "linked-return.json"],
+                       cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
     verified = machine_replay(work, build, pack, args.lock)
     extract = json.loads((work / "extract.json").read_text())
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
@@ -440,6 +446,12 @@ def main():
             if sum(row[key][tier] for row in report["scopes"].values()) != total:
                 raise ValueError(f"subsystem totals disagree for {key} {tier}")
         report[key] = prop
+    if binary in inputs:
+        returns = json.loads((work / "linked-return.json").read_text())
+        if returns["elf_sha256"] != before[str(binary)]:
+            raise ValueError("linked receipt refers to a different build")
+        report["linked_return"] = {k: v for k, v in returns.items() if k != "entries"}
+        report["linked_return"]["receipt_sha256"] = digest(work / "linked-return.json")
     report["ir"] = check_snapshot(work, original, extract)
     check_partitions(report)
     check_locked(report, extract)

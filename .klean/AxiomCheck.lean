@@ -8,6 +8,7 @@ import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
+import Solver.Machine.Memory.Return
 import Solver.Machine.Memory.Ownership
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
@@ -635,6 +636,15 @@ open Lean
     ``Solver.Machine.DMA.reclamation_invariant,
     ``Solver.Machine.Interrupt.Service.update_sound,
     ``Solver.Machine.Interrupt.Service.check_sound,
+    ``Solver.Machine.Memory.Leaf.linear,
+    ``Solver.Machine.Memory.Leaf.counts,
+    ``Solver.Machine.Memory.Leaf.controller_counts,
+    ``Solver.Machine.Memory.Leaf.trace_bound,
+    ``Solver.Machine.Memory.Leaf.preservation,
+    ``Solver.Machine.Memory.Leaf.satisfied,
+    ``Solver.Machine.Memory.Leaf.masked,
+    ``Solver.Machine.Memory.Leaf.completes,
+    ``Solver.Machine.Memory.Leaf.verified,
     ``Solver.Machine.Memory.Region.advance_sound,
     ``Solver.Machine.Memory.Region.check_sound,
     ``Solver.Machine.Interrupt.Service.quiet_vectors,

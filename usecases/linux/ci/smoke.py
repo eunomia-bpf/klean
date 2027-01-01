@@ -487,9 +487,43 @@ def check_flow_matrix(directory):
     replay(proofs)
 
 
+def check_linked(directory):
+    """Only the nonempty, stack-preserving, file-backed leaf earns credit."""
+    image, receipt = directory / "leaves", directory / "leaves.json"
+    asm = r"""
+    .macro leaf name, body
+    .type \name,@function
+    \name:
+    endbr64
+    \body
+    ret
+    .size \name, .-\name
+    .endm
+    .text
+    .globl entry
+    leaf entry, "mov 8(%rdi), %rax"
+    .type alias,@function
+    .set alias,entry
+    leaf write, "mov %rdi, (%rax)"
+    leaf pivot, "mov %rdi, %rsp"
+    leaf empty, ""
+    leaf branch, "jmp entry"
+    .data
+    leaf data, "xor %eax, %eax"
+    """
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,entry", "-x", "assembler",
+                    "-", "-o", image], input=asm, text=True, check=True)
+    subprocess.run([ROOT / ".lake/build/bin/klean-solve", "asm", "--linked-return", image, "--json", receipt],
+                   cwd=ROOT, check=True, stdout=subprocess.DEVNULL)
+    report = json.loads(receipt.read_text())
+    assert report["tiers"]["Extracted"] == 6 and report["tiers"]["ClosedForProperty"] == 1
+    entry, = report["entries"]
+    assert entry["names"] == ["alias", "entry"] and report["residual"] == []
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--lean", action="store_true", help="Also replay invalid resource certificates and require rejection")
+    ap.add_argument("--lean", action="store_true", help="Include rejection checks and linked ELF replay")
     args = ap.parse_args(argv)
     with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
@@ -498,6 +532,8 @@ def main(argv=None):
         check_pillars(root / "pillars")
         check_safety(root / "safety", args.lean)
         check_flow_matrix(root / "matrix")
+        if args.lean:
+            check_linked(root)
     print("linux declarative smoke ok")
 
 

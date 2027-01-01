@@ -4,14 +4,15 @@
 
 Measured 2027-01-01 UTC with Clang 19.1.7 and Lean 4.35.0 against
 the minimal bootable build below. The function checks use `1327b9f`.
-The assembly replay uses this change on `b63097f` with the same ordered
+The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`. **No property has
-a closed proof for the linked kernel.**
+function on `Klean.Llvm.Effect.Hardware.machine`. The linked row counts distinct
+entry addresses in the executable.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
+| [Bounded return and masked interrupt exclusion](../solver/Solver/Machine/Memory/Return.lean), linked entries | 16,435 | 607 | 607 | 607 |
 | [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | 0 |
 | [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 376 | 376 | 72 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
@@ -181,7 +182,7 @@ observation must match entry and control transfers. The invocation
 stack and resource observation must match entry and every machine step,
 including interference, by stuttering or following a projected move.
 Neither call resolution nor the local instruction receipts prove these
-bindings. No function is closed for the linked kernel.
+bindings. Preemption balance remains open on the linked kernel.
 
 ### Subsystem totals
 
@@ -219,6 +220,54 @@ defined-store property has a smaller closed count.
 | kernel/bpf | 292 | 314 | 24 | 11 | 19 |
 | Other | 818 | 975 | 72 | 27 | 35 |
 | Total | 1,545 | 1,847 | 167 | 68 | 101 |
+
+### Bounded return with masked interrupts
+
+The [linked return sweep](../solver/isa/linked_return.py) counted 16,435
+distinct entry addresses among 16,490 defined function symbols in the
+minimal x86-64 `vmlinux`. The executable SHA-256 was
+`b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`.
+The 607 closed entries have 155 different byte strings. Aliases count once.
+No SSA function or inline assembly site receives credit by name.
+
+GNU `readelf` proposes extents. `Image.parse` and `Jit.Elf.backed` select
+file-backed candidates. The [kernel replay](../solver/Solver/Machine/Memory/Linked.lean)
+uses a tree of packed natural literals containing the complete input file.
+It reads the ELF64 header and load map, checks executable coverage and
+compares each reported byte with `Image.fetch` on the loaded image.
+[Decoding](../solver/Solver/Machine/Memory/Leaf.lean) consumes the whole
+span through a final near return. Each accepted body has at least one
+instruction besides ENDBR64 and RET. Conflicting extents, stores, stack
+pointer writes and unsupported encodings receive no credit.
+
+[Leaf.verified](../solver/Solver/Machine/Memory/Return.lean) starts a live
+CPU with a canonical return address on its stack. The predecoded invocation
+preserves ISA memory, physical memory, memory queues and IF. At every
+retirement before RET, RIP plus the remaining byte count is the end of
+the span. RET reaches the original stack target and increments RSP by eight.
+The instruction count bounds retirements on every finite trace, and an
+uninterrupted execution attains it. Requests may become pending at any
+boundary. Starting with IF clear and an empty service stack, the full
+controller permits delivery and return on other CPUs while the selected
+CPU stays ineligible for delivery.
+
+The theorem has no residual software or binary binding premise. It uses
+fixed virtual link addresses for instruction fetch and arbitrary x86 ISA
+memory for data and stack reads. The file input, symbol inventory and
+processor semantics remain trust boundaries. The result excludes runtime
+text rewrites, translation faults, external memory writes, execution of
+handler code, scheduling progress and reachability from boot.
+
+The whole-build sweep records `linked_return` when the executable is
+present. To reproduce just this row after building, run
+
+```sh
+flock "$LOCK" .lake/build/bin/klean-solve asm --linked-return "$BUILD/vmlinux" \
+  --json "$WORK/linked-return.json"
+```
+
+The receipt records the checked addresses, aliases and bytes. Its SHA-256 is
+`3f035c77eaf5c458f7d7e9e35b23fda1f8b3c089ceaadd8d80ab5f5e51455d56`.
 
 ## Minimal build and assembly accounting
 

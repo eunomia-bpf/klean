@@ -9,6 +9,7 @@ def usage : String :=
     "  flow [args...]         Run the generic Flow invariant solver (solver/flow/solve.py)",
     "  cache [args...]        Run incremental cached Flow replay (solver/flow/cache.py)",
     "  protocol PACK --ir FILE   Check callback bounds, Flow and reader drain",
+    "  asm --linked-return ELF [--json FILE]  Check bounded x86-64 returns and interrupt exclusion",
     "  asm [args...]          Replay inline assembly and report remaining obligations (solver/isa/discharge.py)",
     "  equiv [args...]        Replay structural relational and Flow certificates (solver/llvm/equiv.py)",
     "  conformance [out.json] Emit verified conformance test vectors"
@@ -43,6 +44,8 @@ def run (cwd : System.FilePath) (args : List String) : IO UInt32 := do
       runPython root ("solver" / "flow" / "cache.py") rest
   | "protocol" :: rest =>
       runPython root ("solver" / "flow" / "protocol.py") rest
+  | "asm" :: "--linked-return" :: rest =>
+      runPython root ("solver" / "isa" / "linked_return.py") rest
   | "asm" :: rest =>
       runPython root ("solver" / "isa" / "discharge.py") rest
   | "equiv" :: rest =>

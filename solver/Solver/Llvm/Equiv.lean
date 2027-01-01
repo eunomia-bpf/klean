@@ -511,4 +511,54 @@ theorem mixed_returns {old new : Cfg} {left right : Inv} {held : List String}
     · simpa [List.foldlM_cons, returns old left ho bs first] using rest
     · simpa [List.foldlM_cons, returns new right hn bs first] using rest
 
+namespace Publication
+open Solver.Machine Memory.Publication
+
+/-- External effects are conditional on lowering the declared direct calls.
+Unrelated calls still require their own contracts and frame proofs. -/
+structure Rules where
+  write : String × List Val
+  barrier : String × List Val
+  notify : String × List Val
+
+def effect (r : Rules) (stmt : Stmt) : Option Action := do
+  let .call call := stmt.body | none
+  let .fn name := call.callee | return .conflict
+  let actual := (name, call.args)
+  if actual == r.write then return .write
+  if actual == r.barrier then return .barrier
+  if actual == r.notify then return .notify
+  if [r.write.1, r.barrier.1, r.notify.1].contains name then return .conflict
+  none
+
+/-- Reject branching callbacks until all paths can be projected. -/
+def script (r : Rules) (f : Fn) : List Action :=
+  match f.blocks with
+  | [⟨_, body, .ret _⟩] => body.filterMap (effect r)
+  | _ => [.conflict]
+
+def Refinement (pairs : List (Fn × Fn)) (pair : Fn × Fn) (r : Rules) : Prop :=
+  pair ∈ pairs ∧ script r pair.1 = script r pair.2 ∧ check (script r pair.1) = true ∧
+  ∀ {Q : Platform} {N : Nat}
+    (ctx : InstructionContext (Memory.platform (Interrupt.platform Q) .device))
+    (ports : Interrupt.Ports (Memory.platform Q .device))
+    (a : Lifecycle.Accounting (Memory.platform (Interrupt.platform Q) .device) N)
+    (k : Target) (residual : List Assumption), AllAssumptionsHold residual →
+    (AllAssumptionsHold residual → Lifecycle.Link (interleave ctx pairs false) a ∧
+      Frame ports (interleave ctx pairs false) k) →
+    Lifecycle.PublishedRead (interleave ctx pairs true) a k (script r pair.1)
+
+theorem refinement {pairs : List (Fn × Fn)} {pair : Fn × Fn} {r : Rules}
+    (h : InterleavedRefinement pairs) (member : pair ∈ pairs)
+    (same : script r pair.1 = script r pair.2) (ok : check (script r pair.1) = true) :
+    Refinement pairs pair r := by
+  refine ⟨member, same, ok, ?_⟩
+  intro Q N ctx ports a k residual holds old
+  refine Lifecycle.published_read ports a k residual holds ?_ ok
+  intro valid
+  exact ⟨interleaved_link h ctx a residual valid (fun hs => (old hs).1),
+    fun s l t step => (old valid).2 s l t (h ctx step)⟩
+
+end Publication
+
 end Klean.Llvm

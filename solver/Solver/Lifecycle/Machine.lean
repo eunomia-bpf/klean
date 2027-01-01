@@ -137,6 +137,54 @@ theorem retired_trace {m : Memory.MemoryModel}
       · exact noAccess _ h
     · rwa [stable.2.1, stable.2.2] at last
 
+open Memory.Publication
+
+/-- Follow one descriptor from publication to a physical DMA read and
+through any later reclamation. The implementation binds the same allocation
+generation and supplies coverage for CPU, handler and autonomous accesses.
+The transfer address and the unmodified interval are explicit premises. -/
+def PublishedRead
+    (machine : MachineSemantics (Memory.platform (Interrupt.platform P) .device))
+    (a : Accounting (Memory.platform (Interrupt.platform P) .device) N)
+    (k : Target) (script : List Action) : Prop :=
+  ∀ {start entry bell posted fetch done before delay b va},
+    a.project start = init N → Reachable machine start entry →
+    Steps machine entry before bell →
+    before.filterMap (project k) ++ [.notify] = script →
+    before.foldlM (Interrupt.track k.cpu) [] = some [] →
+    machine.step bell (.vis (.mmioWrite k.cpu k.dev k.reg 1 b)) posted →
+    Steps machine posted delay fetch → delay.filterMap (project k) = [] →
+    machine.step fetch (.vis (.dmaRead k.dev va k.byte 1)) done →
+    ∀ i, a.overlaps i k.byte 1 →
+    Visible k bell ∧ bell.irq.inService k.cpu = entry.irq.inService k.cpu ∧
+    Visible k fetch ∧ a.slot bell i ≠ .freed ∧ a.slot fetch i ≠ .freed ∧
+    ∀ stop, Reachable machine done stop → a.slot stop i = .freed →
+      a.cpu stop i = 0 ∧ a.irq stop i = 0 ∧ a.dma stop i = 0 ∧
+      ∀ l t, machine.step stop l t → ¬ a.access i l
+
+theorem published_read
+    (ports : Interrupt.Ports (Memory.platform P .device))
+    {machine : MachineSemantics (Memory.platform (Interrupt.platform P) .device)}
+    (a : Accounting (Memory.platform (Interrupt.platform P) .device) N)
+    (k : Target) (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (implementation : AllAssumptionsHold residual → Link machine a ∧ Frame ports machine k)
+    {script : List Action} (checked : check script = true) :
+    PublishedRead machine a k script := by
+  intro start entry bell posted fetch done before delay b va initial reach run binding
+    balanced ring wait quiet read i inside
+  obtain ⟨link, frame⟩ := implementation holds
+  obtain ⟨visible, stack⟩ := check_sound frame run checked binding balanced
+  obtain ⟨_, prior⟩ := reach
+  have toFetch := (Steps.single ring).trans wait
+  have reached := (prior.trans run).trans toFetch
+  have live := no_uaf (protocol_reachable a link initial fetch ⟨_, reached⟩)
+    (link.covered _ _ _ read i inside)
+  refine ⟨visible, stack, until_fetch frame ring wait quiet visible,
+    fun h => live (retired_suffix a link toFetch i h), live, ?_⟩
+  rintro stop ⟨_, rest⟩ dead
+  exact driver_no_access_after_free a residual (fun _ => link) holds initial
+    ⟨_, (reached.trans (Steps.single read)).trans rest⟩ i dead
+
 /-- Execution may also include device and language steps. They must leave
 the controller stacks, priority mapping and CPU queues alone, and cannot
 invent a CPU memory label. The footprint condition in HardwareFrame still

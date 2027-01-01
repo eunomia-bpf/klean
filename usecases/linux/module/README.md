@@ -19,6 +19,33 @@ replays structural return-or-trap equivalence and both Flow boundary contracts.
 An arithmetic-result mutation and a lost unlock must fail. Identical traps
 satisfy this relational property; it does not claim absolute UB freedom.
 
+## Descriptor publication during a live update
+
+The optional `[publication]` table in `livepatch.toml` selects one pair of
+straight-line callbacks. Each pattern lists the direct callee followed by
+its operands in extracted order. Lean projects both bodies and checks the
+same sequence of writes, outbound barriers and a final notification.
+A different operand on a named primitive fails the check. The Flow pack
+also requires the lock around all three calls. Extended smoke changes
+both inputs together to test a missing barrier, a second write after the
+barrier and a notification to the wrong register.
+
+For a matching device trace, the byte has the requested value in RAM and
+in the DMA view at the doorbell. The issuing CPU may service nested
+interrupts and must return to its original service stack. A matching
+rewrite needs a fresh barrier. Conflicting stores, atomic updates and
+early notifications invalidate the projection. Other CPUs' fences,
+compiler barriers, CPU fences and register reads cannot publish the byte.
+
+The machine theorem requires an implementation proof for the old context,
+a binding from calls to physical events, and a frame for other transitions
+including silent device effects. A subsequent DMA read of the same physical
+byte retains visibility if the intervening projection is empty. Given that
+read and lifecycle coverage for the same allocation generation, the slot
+is live at notification and fetch. Any later freed state has no readers
+or overlapping access. The fixture supplies local certificates only.
+Device behavior, address translation and binary binding remain open.
+
 ## Resolved configuration replay
 
 After building the executables, run from the package root with an existing

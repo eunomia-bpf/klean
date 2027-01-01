@@ -166,6 +166,10 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     let src := if set || op == 0xb6 || op == 0xbe then Size.b
                else if op == 0xb7 || op == 0xbf then .w else sz
     let a ← modRM seg rex src ys
+    if op == 0xba then
+      let kind ← [BitKind.bt, .bts, .btr, .btc][a.digit - 4]?
+      guard (a.digit ≥ 4 && !a.rm.isMem)
+      return .bit kind sz a.rm (.imm (← field 1 a.rest false))
     guard a.rest.isEmpty
     if set then return .setcc (condition op) a.rm
     if 0x40 ≤ op && op ≤ 0x4f then return .cmov (condition op) sz (reg a.r) a.rm
@@ -174,6 +178,13 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
       guard (src.bytes < sz.bytes)
       return .movx (if op < 0xbe then .zero else .sign) sz src (reg a.r) a.rm
     | 0xa3 => return .bit .bt sz a.rm (.reg (reg a.r))
+    | 0xab | 0xb3 | 0xbb =>
+      guard (!a.rm.isMem)
+      let k := if op == 0xab then BitKind.bts else if op == 0xb3 then .btr else .btc
+      return .bit k sz a.rm (.reg (reg a.r))
+    | 0xbc | 0xbd =>
+      guard (sz != .w)
+      return .bitcnt (if op == 0xbd then .bsr else .bsf) sz (reg a.r) a.rm
     | 0xaf => return .imulr sz (reg a.r) a.rm none
     | 0x1f => guard (a.digit == 0); return .nop (some a.rm)
     | _ => none
@@ -183,6 +194,9 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
   let width := if byte then Size.b else sz
   if arith && (opcode % 8 == 4 || opcode % 8 == 5) then
     return .bin (← binary (opcode / 8)) width (.reg .rax) (.imm (← field (min width.bytes 4) xs))
+  if opcode == 0xa8 || opcode == 0xa9 then
+    let z := if opcode == 0xa8 then Size.b else sz
+    return .bin .test z (.reg .rax) (.imm (← field (min z.bytes 4) xs (z != .b)))
   let a ← modRM seg rex width xs
   let r := operand rex a.r width
   let n := min width.bytes 4
@@ -239,7 +253,10 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
 private def parse (xs : List Nat) : Option Op := do
   match xs with
   | [0xf3, 0x0f, 0x1e, 0xfa] => return .endbr64
-  | [0xa8, v] => return .bin .test .b (.reg .rax) (.imm (BitVec.ofNat 64 v))
+  | [0x98] => return .cext .cwde
+  | [0x48, 0x98] => return .cext .cdqe
+  | [0x99] => return .cext .cdq
+  | [0x48, 0x99] => return .cext .cqo
   | [0xf4] => return .hlt
   | [0xc3] => return .ret
   | [0xfc] => return .flagop .cld
@@ -286,5 +303,26 @@ def decode (bytes : List UInt8) : Option Insn := do
   if bytes == [0x0f, 0x05] then return .trap
   let xs := bytes.map UInt8.toNat
   return .user ⟨← Decode.parse xs <|> Decode.vector xs, bytes.length⟩
+
+/-- A property may restrict the instruction set. Its classification must
+reconstruct the exact instruction, including the proposed length. -/
+def decodeAs {α : Type} (classify : Op → Option α) (op : α → Op)
+    (bs : List UInt8) : Option α := do
+  let some (.user ins) := decode bs | none
+  let a ← classify ins.op
+  if ins = ⟨op a, bs.length⟩ ∧ (op a).lockIllegal = false then some a else none
+
+theorem decodeAs_exact {α : Type} {classify : Op → Option α} {op : α → Op}
+    {bs : List UInt8} {a : α} (ok : decodeAs classify op bs = some a) :
+    decode bs = some (.user ⟨op a, bs.length⟩) ∧ (op a).lockIllegal = false := by
+  unfold decodeAs at ok
+  split at ok <;> try contradiction
+  next ins hit =>
+    simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at ok
+    obtain ⟨b, _, h⟩ := ok
+    split at h <;> try contradiction
+    next good =>
+      cases h
+      exact ⟨by rw [hit, good.1], good.2⟩
 
 end Solver.Binary

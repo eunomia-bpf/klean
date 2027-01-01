@@ -1,3 +1,4 @@
+import Solver.EndToEnd.LinkedWrites
 import Solver.EndToEnd.LinkedBound
 import Lean
 
@@ -35,3 +36,8 @@ def main (args : List String) : IO Unit := do
         let bounded := linear || Solver.EndToEnd.LinkedGraph.forwardTable
           (Solver.EndToEnd.LinkedGraph.layout (BitVec.ofNat 64 pc) xs)
         IO.println (Lean.toJson (pc, linear, bounded, xs.map (List.map BitVec.toNat))).compress
+      else
+        let body := xs.map (List.map UInt8.ofBitVec)
+        if let some plan := Solver.EndToEnd.LinkedWrites.propose pc body then
+          let stores := Solver.EndToEnd.LinkedWrites.widths plan
+          IO.println (Lean.toJson (pc, "writes", stores, xs.map (List.map BitVec.toNat))).compress

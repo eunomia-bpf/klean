@@ -115,6 +115,43 @@ def contract (cfg : DeviceConfig) (i d pc : Nat) (op : Instruction) (s : System 
     ∃ v, Result op (arch u i) (arch t i) v
   traceSafe tr := tr = [] ∨ ∃ v, tr = [.vis (op.event i (arch s i) v)]
 
+/-- The fetch may fill translation caches. The contract only requires
+preservation of the issuing architecture, physical bytes and bus inputs. -/
+theorem contract_of_exchange {M : MachineSemantics (platform (base p))} {u : System p}
+    (ready : Ready s i pc) (size : 0 < op.bytes.length ∧ op.bytes.length < 2^64)
+    (atEntry : ∀ x l y, M.step x l y → (arch x i).isa.rip.toNat = pc)
+    (frame : arch u i = arch s i ∧ u.memory = s.memory ∧ u.devices d = s.devices d ∧ u.bus = s.bus)
+    (exactStep : ∀ l t, M.step s l t ↔ Exchange cfg i d op u l t) :
+    ContractSatisfied M s (contract cfg i d pc op s) := by
+  have next : ∀ l t, M.step s l t → (arch t i).isa.rip.toNat ≠ pc := by
+    intro l t step
+    obtain ⟨_, _, result⟩ := (exchange_effect ((exactStep l t).mp step)).2.2
+    rw [result.1, frame.1, BitVec.toNat_add, BitVec.toNat_ofNat, ready.1]
+    omega
+  have inv : ∀ u, Reachable M s u →
+      u = s ∨ (arch u i).isa.rip.toNat ≠ pc := by
+    refine Reachable.invariant_induction (Inv := fun u => u = s ∨ (arch u i).isa.rip.toNat ≠ pc)
+      (.inl rfl) ?_
+    rintro u l t (rfl | ne) step
+    · exact .inr (next l t step)
+    · exact False.elim (ne (atEntry _ _ _ step))
+  refine ⟨ready, ?_, inv, ?_⟩
+  · intro u l t reach step
+    rcases inv u reach with rfl | ne
+    · obtain ⟨mem, valid, v, _, effect⟩ := exchange_effect ((exactStep l t).mp step)
+      rw [frame.1] at effect
+      rw [frame.2.2.1, frame.2.2.2] at valid
+      exact ⟨mem.trans frame.2.1, valid, v, effect⟩
+    · exact False.elim (ne (atEntry _ _ _ step))
+  · intro tr t run
+    cases run with
+    | refl => exact .inl rfl
+    | step h rest =>
+      obtain ⟨v, _, _, _, eq, _⟩ := (exactStep _ _).mp h
+      cases rest with
+      | refl => exact .inr ⟨v, by rw [eq, frame.1]⟩
+      | step h' _ => exact False.elim (next _ _ h (atEntry _ _ _ h'))
+
 theorem verified (ready : Ready s i pc) (dec : decode (fetch s.memory pc n) = some op)
     (size : 0 < op.bytes.length ∧ op.bytes.length < 2^64) :
     ContractSatisfied (machine p cfg i d pc n) s (contract cfg i d pc op s) ∧
@@ -122,32 +159,8 @@ theorem verified (ready : Ready s i pc) (dec : decode (fetch s.memory pc n) = so
   have exactStep : ∀ l t, (machine p cfg i d pc n).step s l t ↔ Exchange cfg i d op s l t := by
     intro l t
     simp only [machine, ready.1, ready.2.1, ready.2.2, dec, true_and]
-  have next : ∀ l t, (machine p cfg i d pc n).step s l t → (arch t i).isa.rip.toNat ≠ pc := by
-    intro l t step
-    obtain ⟨_, _, result⟩ := (exchange_effect ((exactStep l t).mp step)).2.2
-    rw [result.1, BitVec.toNat_add, BitVec.toNat_ofNat, ready.1]
-    omega
-  have inv : ∀ u, Reachable (machine p cfg i d pc n) s u →
-      u = s ∨ (arch u i).isa.rip.toNat ≠ pc := by
-    refine Reachable.invariant_induction (Inv := fun u => u = s ∨ (arch u i).isa.rip.toNat ≠ pc)
-      (.inl rfl) ?_
-    rintro u l t (rfl | ne) step
-    · exact .inr (next l t step)
-    · exact False.elim (ne step.1)
-  refine ⟨⟨ready, ?_, inv, ?_⟩, exactStep⟩
-  · intro u l t reach step
-    rcases inv u reach with rfl | ne
-    · obtain ⟨mem, valid, v, _, effect⟩ := exchange_effect ((exactStep l t).mp step)
-      exact ⟨mem, valid, v, effect⟩
-    · exact False.elim (ne step.1)
-  · intro tr t run
-    cases run with
-    | refl => exact .inl rfl
-    | step h rest =>
-      obtain ⟨v, _, _, _, eq, _⟩ := (exactStep _ _).mp h
-      cases rest with
-      | refl => exact .inr ⟨v, by rw [eq]⟩
-      | step h' _ => exact False.elim (next _ _ h h'.1)
+  exact ⟨contract_of_exchange ready size (fun _ _ _ h => h.1)
+    ⟨rfl, rfl, rfl, rfl⟩ exactStep, exactStep⟩
 
 /-- Every accepted transaction has a concrete retirement, and every
 retirement has exactly the register-bank semantics of the decoded request. -/

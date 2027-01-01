@@ -78,7 +78,7 @@ def intrinsic(ins):
     """Propose only direct scalar calls handled internally by Klean.Llvm.scalarCall."""
     if ins["op"] != "call" or ins.get("indirect") or "checked" in ins:
         return False
-    match = re.fullmatch(r"llvm\.(fshl|fshr|umin|umax|smin|smax|abs|ctlz|cttz|ctpop|bitreverse|bswap)\.i([1-9][0-9]*)",
+    match = re.fullmatch(r"llvm\.(fshl|fshr|umin|umax|smin|smax|abs|uadd\.sat|usub\.sat|sadd\.sat|ssub\.sat|ctlz|cttz|ctpop|bitreverse|bswap)\.i([1-9][0-9]*)",
                          ins.get("callee") or "")
     return match is not None and (match[1] != "bswap" or int(match[2]) % 16 == 0)
 

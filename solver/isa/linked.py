@@ -6,6 +6,11 @@ import json
 from pathlib import Path
 import subprocess
 
+if __package__:
+    from . import pointers
+else:
+    import pointers
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -101,6 +106,7 @@ def replay(elf, work):
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
                   tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
                              ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+    report["pointers"] = pointers.replay(elf, work, ranges, rows, original)
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

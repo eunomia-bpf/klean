@@ -7,9 +7,9 @@ the minimal bootable build below. The function checks use `1327b9f`.
 The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`. The linked row counts distinct
-address ranges in the final executable. Its denominator differs from the
-SSA and inline assembly inventories.
+function on `Klean.Llvm.Effect.Hardware.machine`. The linked rows count distinct function
+ranges or distinct data addresses in the final executable. These populations
+overlap and do not add to the SSA or inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
@@ -21,6 +21,8 @@ SSA and inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
+| [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 912 | 912 | 912 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -76,6 +78,38 @@ no implied contract. This sequential result covers neither concurrent
 interference nor translation, runtime patching, boot reachability,
 successful return or source correspondence. No SSA or inline site
 receives credit from a matching name.
+
+### Linked data slots and target execution
+
+The [pointer sweep](../solver/isa/pointers.py) scans every eight-byte aligned
+word in allocated, non-executable PROGBITS sections of the same fixed-address
+ELF. It proposes each distinct slot whose little-endian value matches a
+sized function entry. This finds 4,193 slots. Of these, 247 lack an
+executable file-backed destination window and two lack ENDBR64.
+
+For **3,944 slots at 2,953 distinct targets**, Lean checks the load map and
+bytes against a literal of the entire file. The [file reader](../solver/Solver/Certificate/LoadMap.lean)
+supplies a tree of numeric literals. Lean reduces individual reads through
+[Artifact](../solver/Solver/Binary/Artifact.lean) and checks the shared
+virtual-address loader. The slot load selects RIP in the same
+store that serves data, instruction fetch and stack reads. The first step
+must advance RIP by four and preserve the rest of the CPU and memory.
+A frame proof keeps the slot value fixed in every reachable state.
+
+For **912 of those slots at 651 targets**, Lean checks a defined function
+symbol, its executable section, entry address and exact extent in the file.
+A second proof runs the complete straight-line partition from the loaded
+target. The memory and slot contracts hold through 544 near returns and
+368 direct jumps. Of these,
+779 slots lead to work between ENDBR64 and the transfer. The remaining
+3,032 landing proofs give no credit for a complete body. The 651 targets
+already occur among the 1,833 ranges above.
+
+Candidate enumeration and alias names are external. A matching word may be data
+that no caller uses. The proof starts at the selected entry and covers
+sequential execution at link-time addresses. It establishes neither the
+dispatching call site nor runtime relocation, patching, hardware branch
+tracking, successful return or boot reachability.
 
 ### Defined branch and switch selectors
 
@@ -383,7 +417,7 @@ python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUI
 ```
 
 When `$BUILD/vmlinux` exists the sweep includes `linked` in its report.
-To replay just the linked property after building, use a fresh directory.
+To replay just the linked properties after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
@@ -392,7 +426,12 @@ flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$W
 `linked.jsonl` records addresses, symbol aliases, widths, bytes, exit
 kinds and theorem names. Its SHA-256 is
 `9097df63b31d5016536946c1181b03e9a74365056f53cdd1383ff75ba6464fda`.
-`summary.json` also records the digest of `LinkedReplay.lean`.
+`pointers.jsonl` records each accepted slot, target and batch theorem.
+Its SHA-256 is
+`1b6e9bd4ce6dbb3dfde5fb4c54d6c6ffbf534a237d987c63606d9be11688c131`.
+`summary.json` records both ledgers and the digests of `LinkedReplay.lean`
+and `Pointers.lean`. The latter includes the local ELF path. The full
+sweep exposes these counts under `linked.pointers`.
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass
 `--pack usecases/linux/packs/resources.toml` for a separate resource

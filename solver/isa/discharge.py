@@ -509,12 +509,49 @@ def debug_case(site, body):
     return Case("x86_64", f"movq %rcx, %dr{write[1]}", f"(.write .dr{write[1]})", kind="writeDR")
 
 
+def segment_case(site, body):
+    """Register-direct selector reads and 32/64-bit FS/GS base transfers."""
+    sel = re.fullmatch(r"movl\s+%([ecsdfg]s),\s*(\$0|\$\{0:k\})", body)
+    base = re.fullmatch(r"(rd|wr)([fg]s)base([lq]?)\s+\$0", body)
+    if not (sel or base):
+        return None
+    clobbers = site["clobbers"]
+    require(len(set(clobbers)) == len(clobbers))
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
+    write = base and base[1] == "wr"
+    require(site["constraints"] == ("r" if write else "=r") +
+            "".join(",~{" + c + "}" for c in clobbers))
+    if write:
+        require(site["flags"] == ["sideeffect"] and site["signature"] == "void")
+        require(site["result"] is None and len(site["operands"]) == 1)
+        arg = re.fullmatch(r"(i32|i64) (?:%[-a-zA-Z$._0-9]+|-?[0-9]+)", site["operands"][0])
+        require(arg)
+        ty = arg[1]
+    else:
+        require(site["flags"] in ([], ["sideeffect"]))
+        require(site["result"] and not site["operands"])
+        ty = site["signature"]
+        require(ty in ("i32", "i64"))
+    if sel:
+        require(ty == "i32" or sel[2] != "$0")
+        return Case("x86_64", f"movl %{sel[1]}, %ecx", f"⟨.selector .{sel[1]}, .rcx⟩",
+                    kind="readSelector")
+    wide = ty == "i64"
+    suffix, reg = ("q", "%rcx") if wide else ("l", "%ecx")
+    require(base[3] in ("", suffix))
+    op = "write" if write else "read"
+    return Case("x86_64", f"{base[1]}{base[2]}base{suffix} {reg}",
+                f"⟨.{op} .{base[2]} {str(wide).lower()}, .rcx⟩", kind=op + "Base")
+
+
 def privilege_case(site, text):
     """Successful long-mode paths, with explicit register and clobber checks."""
     # An AT&T comment consumes the rest of its line. Never discard directives.
     body = re.sub(r"#[^\n]*", "", text).strip()
     if status := msr_status_case(site, body):
         return status
+    if segment := segment_case(site, body):
+        return segment
     if debug := debug_case(site, body):
         return debug
     if body == "cpuid":
@@ -924,6 +961,14 @@ def project(site, reason):
             edge.update(privilege="ring0", general_detect="clear", status_flags="undefined")
             if special.kind == "writeDR" and special.asm.endswith(("%dr6", "%dr7")):
                 edge["write_readback"] = "external"
+        if special.kind in ("readSelector", "readBase", "writeBase"):
+            edge.update(register_binding="external")
+            if special.kind == "readSelector":
+                edge.update(selector_state="external", result="zero_extend_16")
+            else:
+                edge.update(requires="FSGSBASE and CR4.FSGSBASE")
+                if special.kind == "writeBase":
+                    edge.update(canonical_base="external")
         if special.kind == "descriptor":
             edge.update(platform=special.asm[:4], operand_bytes=10, access="external",
                         memory_view="virtual", address_binding="external")
@@ -1153,6 +1198,8 @@ theorem {name} : let t := X86.step {name}Instr (initial 0)
 # Namespace and operation type for effects parameterized by a canonical
 # encoding. The kernel checks the bytes before instantiating each theorem.
 ENCODED_EFFECTS = {
+    **{k: ("Solver.Isa.Segment", "Solver.Machine.Arch.X86.Segment.Code")
+       for k in ("readSelector", "readBase", "writeBase")},
     "counter": ("Solver.Isa.Counter", "Code"),
     "msrStatus": ("Solver.Isa.MsrStatus", "Direction"),
     "readDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
@@ -1181,7 +1228,9 @@ theorem {name}Effect : Solver.Isa.HaltEffect {flag} [{encoded}] :=
         if case.kind == "counter":
             fenced = str(case.asm.startswith("lfence\n")).lower()
             op = f"⟨.{op}, {fenced}⟩"
-        if case.kind in ("rdpkru", "wrpkru"):
+        if namespace == "Solver.Isa.Segment":
+            encoding = f"{namespace}.decode [{encoded}] = some {name}Op"
+        elif case.kind in ("rdpkru", "wrpkru"):
             encoding = f"Solver.Machine.Arch.X86.ProtectionKey.decode [{encoded}] = some {name}Op"
         else:
             encoding = f"{name}Op.bytes = [{encoded}]"
@@ -1644,7 +1693,7 @@ def debt_kind(site, reason):
         return "MissingInterruptSemantics"
     if reason in ("rdmsr", "wrmsr", "control-register") or re.search(
             r"\b(?:stac|clac|invlpg|invpcid|swapgs|syscall|sysretq?|[ls][ig]dtq?|wbinvd|"
-            r"mrs|msr|eret)\b|%(?:cr|db|dr)\d+", text):
+            r"mrs|msr|eret|(?:rd|wr)[fg]sbase[lq]?)\b|%(?:cr|db|dr)\d+", text):
         return "MissingPrivilegeSemantics"
     return "IsaContractDebt"
 

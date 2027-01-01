@@ -496,3 +496,189 @@ theorem table_replay (table : Lookup P) {vm : CpuRule Q} {rel : CpuState P → C
   replay transfer (CpuRule.refine_steps (Dispatch.refine table) path) start
 
 end Solver.Isa.Jit.Block
+
+/-! Carry the original code image and any protected register or data
+locations across a whole dispatch trace. This removes repeated fetch
+obligations only for instructions with a proved frame. A store through an
+alias needs the same disjointness proof as a direct store. -/
+namespace Solver.Isa.Jit.Image
+open Solver.Core Dispatch
+
+variable {P : Platform} {Key Cell : Type}
+
+structure Layout (P : Platform) (Key Cell : Type) where
+  pc : P.ArchState → BitVec 64
+  read : P.ArchState → Key → Cell
+
+/-- The footprint may include instruction bytes, live registers and
+data bytes. An absent key imposes no constraint. -/
+abbrev Image (Key Cell : Type) := Key → Option Cell
+
+def Bound (layout : Layout P Key Cell) (im : Image Key Cell) (a : P.ArchState) : Prop :=
+  ∀ k v, im k = some v → layout.read a k = v
+
+structure Row (P : Platform) (Key Cell : Type) where
+  entry : Entry P
+  requires : Key → Cell → Prop
+  writes : P.ArchState → Key → Prop
+
+abbrev Table (P : Platform) (Key Cell : Type) := BitVec 64 → Option (Row P Key Cell)
+
+variable (layout : Layout P Key Cell) (im : Image Key Cell) (table : Table P Key Cell)
+
+/-- Static image coverage, an effect frame, and exclusion of writes to
+the protected image. The last obligation may depend on the current PC
+and mapped operand values. -/
+structure Valid : Prop where
+  covers : ∀ pc row, table pc = some row → ∀ k v, row.requires k v → im k = some v
+  frame : ∀ pc row, table pc = some row → ∀ i c l d, row.entry.effect i c l d →
+    ∀ k, ¬row.writes c.arch k → layout.read d.arch k = layout.read c.arch k
+  separate : ∀ i c l d row, table (layout.pc c.arch) = some row →
+    Bound layout im c.arch → row.entry.effect i c l d →
+    ∀ k v, im k = some v → ¬row.writes c.arch k
+
+def issued : CpuRule P := fun i c l d =>
+  ∃ row, table (layout.pc c.arch) = some row ∧ row.entry.actual i c l d
+
+def fetched : CpuRule P := fun i c l d =>
+  ∃ row, table (layout.pc c.arch) = some row ∧
+    (∀ k v, row.requires k v → layout.read c.arch k = v) ∧ row.entry.effect i c l d
+
+def Holds (s : MachineState P) : Prop := ∀ i, Bound layout im (s.cpus i).arch
+
+theorem preserve (valid : Valid layout im table) {s t : MachineState P} {l : Label}
+    (start : Holds layout im s) (h : (CpuRule.machine (issued layout table)).step s l t) :
+    (CpuRule.machine (fetched layout table)).step s l t ∧ Holds layout im t := by
+  obtain ⟨i, d, ⟨row, found, step⟩, rfl⟩ := h
+  have he := row.entry.sound i _ _ _ step
+  refine ⟨⟨i, d, ⟨row, found, fun k v req =>
+    start i k v (valid.covers _ _ found k v req), he⟩, rfl⟩, ?_⟩
+  intro j
+  by_cases eq : j = i
+  · subst j
+    simp only [replaceCpu, ite_true]
+    intro k v mem
+    rw [valid.frame _ _ found _ _ _ _ he k (valid.separate _ _ _ _ _ found (start i) he k v mem)]
+    exact start i k v mem
+  · simpa only [replaceCpu, ite_eq_right eq] using start j
+
+/-- All labels, including compiler barriers, survive. Interference may
+change unprotected locations but must maintain the selected image. -/
+def simulation (valid : Valid layout im table) (env : MachineSemantics P)
+    (stable : ∀ s l t, Holds layout im s → env.step s l t → Holds layout im t) :
+    ForwardSim (CpuRule.interleave (issued layout table) env)
+      (CpuRule.interleave (fetched layout table) env) some where
+  rel s t := s = t ∧ Holds layout im s
+  sim := by
+    rintro s l t _ ⟨rfl, start⟩ (issue | other)
+    · obtain ⟨step, next⟩ := preserve layout im table valid start issue
+      exact ⟨t, Steps.single (M := CpuRule.interleave _ env) (l := l) (.inl step), rfl, next⟩
+    · exact ⟨t, Steps.single (M := CpuRule.interleave _ env) (l := l) (.inr other),
+        rfl, stable _ _ _ start other⟩
+
+theorem replay (valid : Valid layout im table) {s t : MachineState P} {tr : Trace}
+    (start : Holds layout im s) (run : Steps (CpuRule.machine (issued layout table)) s tr t) :
+    Steps (CpuRule.machine (fetched layout table)) s tr t ∧ Holds layout im t := by
+  induction run with
+  | refl => exact ⟨.refl _, start⟩
+  | step h _ ih =>
+    obtain ⟨step, next⟩ := preserve layout im table valid start h
+    obtain ⟨path, done⟩ := ih next
+    exact ⟨.step step path, done⟩
+
+/-- Project a protected subset through a register allocation and address
+mapping. The maps need not be injective. Every alias must agree with the
+same initial cell. -/
+theorem mapped {V A : Type} (regs : V → Key) (mem : A → Key)
+    (valid : Valid layout im table) {s t : MachineState P} {tr : Trace}
+    (start : Holds layout im s) (run : Steps (CpuRule.machine (issued layout table)) s tr t)
+    (i : CpuId) (r : V) (x : A) (hr : im (regs r) ≠ none) (hx : im (mem x) ≠ none) :
+    let read := fun (z : MachineState P) => layout.read (z.cpus i).arch
+    read t (regs r) = read s (regs r) ∧ read t (mem x) = read s (mem x) := by
+  have done := (replay layout im table valid start run).2
+  have same (k : Key) (h : im k ≠ none) :
+      layout.read (t.cpus i).arch k = layout.read (s.cpus i).arch k := by
+    obtain ⟨v, hv⟩ := Option.ne_none_iff_exists'.mp h
+    exact (done i k v hv).trans (start i k v hv).symm
+  exact ⟨same _ hr, same _ hx⟩
+
+/-- A checked family supplies a whole-state update. Frame obligations
+are then stated over the update alone, without invoking the interpreter. -/
+structure Update (P : Platform) (Key Cell : Type) where
+  entry : Entry P
+  requires : BitVec 64 → Key → Cell → Prop
+  next : P.ArchState → P.ArchState
+  exactEffect : ∀ i c l d, entry.effect i c l d → d.arch = next c.arch
+
+def Update.row (pc : BitVec 64) (u : Update P Key Cell) : Row P Key Cell where
+  entry := u.entry
+  requires := u.requires pc
+  writes a k := layout.read (u.next a) k ≠ layout.read a k
+
+def compile (program : BitVec 64 → Option (Update P Key Cell)) : Table P Key Cell :=
+  fun pc => (program pc).map (Update.row layout pc)
+
+theorem validate (program : BitVec 64 → Option (Update P Key Cell))
+    (covers : ∀ pc u, program pc = some u → ∀ k v, u.requires pc k v → im k = some v)
+    (frame : ∀ a u, program (layout.pc a) = some u → Bound layout im a →
+      ∀ k v, im k = some v → layout.read (u.next a) k = layout.read a k) :
+    Valid layout im (compile layout program) := by
+  constructor
+  · intro pc e found
+    obtain ⟨u, hu, rfl⟩ := Option.map_eq_some_iff.mp found
+    exact covers pc u hu
+  · intro pc e found i c l d step k outside
+    obtain ⟨u, _, rfl⟩ := Option.map_eq_some_iff.mp found
+    rw [u.exactEffect i c l d step]
+    exact Classical.byContradiction outside
+  · intro i c l d e found bound _ k v h
+    obtain ⟨u, hu, rfl⟩ := Option.map_eq_some_iff.mp found
+    exact fun ne => ne (frame c.arch u hu bound k v h)
+
+open Klean.Isa.IsaDischarge EnvSpec
+
+abbrev XKey := Sum X86.GPR X86.Val
+
+def x86Layout (p : Platform) : Layout (Machine.Arch.X86.platform p) XKey X86.Val where
+  pc a := a.isa.rip
+  read a
+    | .inl r => a.isa.regs.get r
+    | .inr x => (a.isa.mem.read x).setWidth 64
+
+def byteRange (pc : X86.Val) (bs : List (BitVec 8)) (key : XKey) (v : X86.Val) : Prop :=
+  ∃ n : Fin bs.length, key = .inr (pc + BitVec.ofNat 64 n.val) ∧ v = (bs.get n).setWidth 64
+
+/-- The caller supplies the x86 decoder and proves the instruction
+boundary. Allocation, translation and decoder fidelity remain explicit. -/
+def x86Update {p : Platform} (decode : List (BitVec 8) → Option X86.Instr)
+    (bs : List (BitVec 8)) (site : Asm.Site) {op : X86.Instr} {f}
+    (_decoded : decode bs = some op) (_length : op.len = bs.length ∧ 0 < op.len ∧ op.len ≤ 15)
+    (checked : x86 [op] f) : Update (Machine.Arch.X86.platform p) XKey X86.Val where
+  entry := x86Entry site checked
+  requires pc := byteRange pc bs
+  next a := Machine.Arch.X86.retire a (f a.isa)
+  exactEffect := by rintro i c l _ ⟨_, _, rfl⟩; rfl
+
+/-- AArch64 instruction fetch and data reads have independent stores. -/
+inductive ArmKey where
+  | reg (r : BitVec 5)
+  | data (x : BitVec 64)
+  | code (pc : BitVec 64)
+
+def armLayout (p : Platform) :
+    Layout (Machine.Arch.Arm.platform p) ArmKey (Option (BitVec 64)) where
+  pc a := read_pc a.isa
+  read a
+    | .reg r => some (read_gpr 64 r a.isa)
+    | .data x => some ((read_mem x a.isa).setWidth 64)
+    | .code pc => (fetch_inst pc a.isa).map (BitVec.setWidth 64)
+
+def armUpdate {p : Platform} (site : Asm.Site)
+    (a b c d : BitVec 8) {f} (checked : arm64 (d ++ c ++ b ++ a) f) :
+    Update (Machine.Arch.Arm.platform p) ArmKey (Option (BitVec 64)) where
+  entry := armEntry site checked
+  requires pc k v := k = .code pc ∧ v = some ((d ++ c ++ b ++ a).setWidth 64)
+  next s := { s with isa := f s.isa }
+  exactEffect := by rintro i c l _ ⟨_, _, _, rfl⟩; rfl
+
+end Solver.Isa.Jit.Image

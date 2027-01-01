@@ -29,7 +29,10 @@ masked HLT, protection keys, counter reads, refused MSR transfers and
 debug register writes. A denied byte prevents a partial scalar store.
 A failed division retains the exception event across silent steps without
 retiring a compiler barrier or changing software control.
-AxiomGate audits all 28 results.
+The segment transfer example supplies the initial byte image and excludes
+protected registers from the destination set. It derives fetch and frame
+preservation for the entire trace.
+AxiomGate audits all 29 results.
 
 `jitTrace` takes a checked PC index, a finite list of rows, register and
 byte address maps, and a guest transition rule. Use `Solver.Isa.Jit.X64.backend`

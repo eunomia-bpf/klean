@@ -297,10 +297,28 @@ theorem divideTrap {p : Platform} (k : Wide.Code) (site : EnvSpec.Asm.Site)
   obtain ⟨rfl, noMarker, _, _, _, _, _, _, ctrl⟩ := k.precise site gate i c d l bad step
   exact ⟨rfl, noMarker, ctrl⟩
 
+open Solver.Core Solver.Isa.Jit.Image Solver.Isa.Segment Solver.Machine.Arch.X86.Segment in
+theorem segmentTrace {p : Platform} (cfg : Features) (prog : Solver.Isa.Segment.Program) (im : Image Key X86.Val)
+    (covered : ∀ pc b, prog pc = some b → ∀ n : Fin b.bytes.length,
+      im (.inr (pc + BitVec.ofNat 64 n.val)) = some ((b.bytes.get n).setWidth 64))
+    (safe : ∀ pc b k, prog pc = some b → decode b.bytes = some k →
+      ∀ r, k.destination = some r → im (.inl r) = none)
+    {s t : MachineState (platform p)} {tr : Trace} (start : Holds (layout p) im s)
+    (path : Steps (CpuRule.machine (issued (layout p) (table p cfg prog))) s tr t)
+    (i : CpuId) (r : X86.GPR) (x : X86.Val)
+    (hr : im (.inl r) ≠ none) (hx : im (.inr x) ≠ none) :
+    Steps (CpuRule.machine (fetched (layout p) (table p cfg prog))) s tr t ∧
+    let cpu := fun (u : MachineState (platform p)) => ((u.cpus i).arch : Context).cpu.isa
+    (cpu t).regs.get r = (cpu s).regs.get r ∧ (cpu t).mem.read x = (cpu s).mem.read x := by
+  have ok := valid (p := p) cfg prog im covered safe
+  obtain ⟨reg, byte⟩ := mapped _ _ _ Sum.inl Sum.inr ok start path i r x hr hx
+  refine ⟨(replay _ _ _ ok start path).1, reg, ?_⟩
+  simpa [layout] using congrArg (BitVec.setWidth 8) byte
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  for n in [``divideTrap, ``groupedTrace, ``literalTrace,
+  for n in [``segmentTrace, ``divideTrap, ``groupedTrace, ``literalTrace,
       ``recover, ``jitProgress, ``jitTrace, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
       ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace,
       ``shortIdt, ``noEarlyFence, ``armInterruptTrace, ``maskedHalt, ``armPair, ``writeKey,

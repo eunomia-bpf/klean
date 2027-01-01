@@ -466,6 +466,41 @@ record reg=$0, kind=3
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("decide", result.stdout)
 
+    def test_segment_transfers(self):
+        sel, read, write, narrow = extract("""%a = call i64 asm "movl %gs,${0:k}", "=r"()
+  %b = call i64 asm sideeffect "rdfsbase $0", "=r"()
+  call void asm sideeffect "wrgsbase $0", "r,~{memory}"(i64 %b)
+  call void asm sideeffect "wrfsbasel $0", "r"(i32 %v)""")
+        bad = [dict(sel, text=t) for t in ("movl %gs,$0", "movl %gs,${0:w}",
+               "movl %gs,${0:k}; nop", "movl %gs,${1:k}")]
+        bad += [dict(read, text="rdgsbasel $0"), dict(read, constraints="=m"),
+                dict(write, flags=[]), dict(write, operands=["i16 0"]),
+                dict(write, constraints="r"), dict(narrow, text="wrfsbaseq $0")]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as out:
+                rows = [sel, read, write, narrow, *bad]
+                report = D.discharge(map(json.dumps, rows), work, "llvm-mc", out)
+                out.seek(0)
+                a, b, c, d, *other = map(json.loads, out)
+            self.assertTrue(all(r["category"] == D.TCB for r in other))
+            self.assertEqual([report["instructions"][r["instruction"]]["bytes"]
+                              for r in (a, b, c, d)], ["8ce9", "f3480faec1", "f3480faed9", "f30faed1"])
+            self.assertEqual(a["cfg"][0]["selector_state"], "external")
+            self.assertIn("CR4.FSGSBASE", b["cfg"][0]["requires"])
+            self.assertEqual(c["cfg"][0]["canonical_base"], "external")
+            self.assertTrue(c["cfg"][0]["compiler_barrier"])
+            self.assertFalse(d["cfg"][0]["compiler_barrier"])
+            self.assertEqual(report["MissingBinaryBinding"], len(rows))
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            (ops, _), = D.project(write, D.lower(write))
+            wrong = work / "WrongBase.lean"
+            wrong.write_text(D.PRELUDE + D.certificate(ops[0], bytes.fromhex("f3480faed1"), "wrong"))
+            result = subprocess.run(["lake", "env", "lean", wrong], cwd=ROOT,
+                                    text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("decide", result.stdout)
+
     def test_debug_register_transfers(self):
         read, write = extract("""%a = call i64 asm "mov %db2, $0", "=r,~{flags}"()
   call void asm sideeffect "movq $0, %dr7", "r,~{flags},~{memory}"(i64 %a)""")

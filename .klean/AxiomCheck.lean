@@ -38,6 +38,7 @@ import Solver.BPF
 import Solver.Isa.Bytes
 import Solver.Isa.AsmContract
 import Solver.Isa.JitRefinement
+import Solver.Isa.Segment
 import Solver.Isa.X86
 import Solver.Isa.Arm
 import Solver.Isa.Transfer
@@ -65,6 +66,22 @@ open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
+    ``Solver.Isa.Jit.Image.preserve,
+    ``Solver.Isa.Jit.Image.simulation,
+    ``Solver.Isa.Jit.Image.replay,
+    ``Solver.Isa.Jit.Image.mapped,
+    ``Solver.Isa.Jit.Image.validate,
+    ``Solver.Isa.Jit.Image.x86Update,
+    ``Solver.Isa.Jit.Image.armUpdate,
+    ``Solver.Isa.Segment.domain,
+    ``Solver.Machine.Arch.X86.Segment.Code.result,
+    ``Solver.Machine.Arch.X86.Segment.write_address,
+    ``Solver.Machine.Arch.X86.Segment.write_swapgs,
+    ``Solver.Isa.Segment.exact_bytes,
+    ``Solver.Isa.Segment.roundtrip,
+    ``Solver.Isa.Segment.effect,
+    ``Solver.Isa.Segment.issue,
+    ``Solver.Isa.Segment.valid,
     ``Solver.Core.CpuRule.interleaveSim,
     ``Solver.Machine.Arch.X86.Halt.waiting,
     ``Solver.Machine.Arch.X86.Halt.sti_hlt_wake,

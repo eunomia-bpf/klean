@@ -124,6 +124,36 @@ memory and ISA data memory. This compares memory
 effects only. Other CPUs and devices can still change memory. Entries
 allowing pushes receive no read-only pairing credit.
 
+### Register restoration and indirect jump
+
+Scanning the complete linked `.text` finds one record restore at
+`0x79260`. The same receipt covers the entire 37-byte `longjmp`
+assembly region, one of 26 nonempty standalone regions. The symbol is
+unsized. This separate property leaves the entry and SSA counts above
+unchanged.
+
+From a running CPU at the first instruction, the proof constructs 11
+sequential steps through the indirect jump. RAX receives the low 32 bits
+of the incoming RSI, zero-extended, with zero replaced by one. RBX, RBP,
+R12 through R15 and RSP receive the seven successive quadwords starting
+at entry RDI. All other general-purpose registers and local data memory
+are unchanged. If the quadword at entry RDI + 56 is canonical, the CPU
+remains running with that RIP. Otherwise the model stops at the jump.
+
+The proof checks the executable mapping and bytes against the complete
+file. It assumes immutable text and uses local ISA data memory. It does
+not establish that a matching save produced the record, that the
+destination is executable, or that execution there resumes a valid C
+continuation. Translation, fault delivery and interference remain open.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py "$image" > "$target/text.jsonl"
+lake env lean --run tests/binary/check.lean --restore "$image" \
+  "$target/text.jsonl" > "$target/Restore.lean"
+lake env lean "$target/Restore.lean"
+```
+
 ### Backward byte copy
 
 In the reference ELF, the `.text` scan finds one `STD`, `REP MOVSB`,

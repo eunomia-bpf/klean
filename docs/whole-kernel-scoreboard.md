@@ -425,6 +425,28 @@ proposed. Checked arithmetic is an instruction rather than a call here.
 To check the proposals from the emitted function to the kernel, run
 `python3 tests/extractor/test_dispatch_sweep.py` after `lake build`.
 
+### Pointer casts and checked arithmetic
+
+The write exclusion and step bound searches also accept `ptrtoint`,
+`inttoptr`, checked arithmetic and the field reads of its result. Both
+properties hold for every register value, so they do not depend on the
+pointer provenance that an integer round trip loses. Defined stores does
+not use this admission.
+
+A replay over 16,979 emitted functions compared the searches before and
+after this change. The kernel accepted every newly proposed certificate,
+for 918 functions. The replay did not repeat the inventory identity check
+of the full sweep, so the table above keeps its earlier measurement.
+
+| Proposal | Before | After |
+| --- | ---: | ---: |
+| Write exclusion | 1,761 | 1,854 |
+| Step bound | 2,034 | 2,143 |
+| Step bound with returning calls | 6,257 | 7,040 |
+
+The earlier column counts proposals made by the previous search on the same
+input. Only the new certificates were checked in this replay.
+
 ### Write, progress and order contracts for emitted SSA
 
 For these four properties the sweep checks every source unit, symbol

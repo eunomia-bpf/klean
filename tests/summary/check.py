@@ -7,10 +7,12 @@ sys.path.insert(0, str(HERE.parents[1] / "solver/flow"))
 import forward
 import reduced_product as rp
 import ashr
+import exact_shifts
 import addition
 import bitwise
 import extrema
 import equality_guard
+import exact_division
 import funnel
 import funnel_multiple
 import leading_zeros
@@ -19,6 +21,7 @@ import signed_guard
 import population
 import signed_remainder
 import signed_product
+import signed_shift
 import reversal
 import subtraction
 import truncation
@@ -409,10 +412,12 @@ def calls():
 
 if __name__ == "__main__":
     ashr.main()
+    exact_shifts.main()
     addition.main()
     bitwise.main()
     extrema.main()
     equality_guard.main()
+    exact_division.main()
     funnel.main()
     funnel_multiple.main()
     leading_zeros.main()
@@ -421,6 +426,7 @@ if __name__ == "__main__":
     population.main()
     signed_remainder.main()
     signed_product.main()
+    signed_shift.main()
     reversal.main()
     subtraction.main()
     truncation.main()

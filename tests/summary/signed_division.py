@@ -7,8 +7,7 @@ unsigned spans at width 32, as in the Lean `Span` representation.
 
 Covered: masked -1, zero and minimum-signed dividends; zero divisors;
 non-overflowing negative divisors; divisors straddling zero; exact
-division (accepted only through `srem`, since a range guard cannot prove
-divisibility for `sdiv`); and the minimum-by-minus-one overflow.
+division with and without a remainder, and minimum-by-minus-one overflow.
 """
 from pathlib import Path
 import sys
@@ -64,9 +63,10 @@ CASES = [
     ("straddling divisor srem", "srem", {}, span(0, 100), span(0, u(-2)), False),
     # A divisor span straddling the sign bit is unbounded in signed form.
     ("sign-straddling divisor", "sdiv", {}, span(0, 100), span(SIGN - 1, SIGN), False),
-    # Exact division: a range guard cannot prove divisibility for sdiv.
-    ("exact sdiv 6 by 2", "sdiv", {"exact": True}, span(6, 6), span(2, 2), False),
-    ("exact sdiv -6 by 2", "sdiv", {"exact": True}, span(u(-6), u(-6)), span(2, 2), False),
+    # Signed exact division needs a zero remainder even for negative dividends.
+    ("exact sdiv 6 by 2", "sdiv", {"exact": True}, span(6, 6), span(2, 2), True),
+    ("exact sdiv -6 by 2", "sdiv", {"exact": True}, span(u(-6), u(-6)), span(2, 2), True),
+    ("exact sdiv -7 by 2", "sdiv", {"exact": True}, span(u(-7), u(-7)), span(2, 2), False),
     ("exact srem 6 by 2", "srem", {"exact": True}, span(6, 6), span(2, 2), True),
     ("exact srem -6 by 2", "srem", {"exact": True}, span(u(-6), u(-6)), span(2, 2), True),
 ]

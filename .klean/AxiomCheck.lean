@@ -128,9 +128,11 @@ import Solver.EndToEnd.PolledReturn
 import Solver.EndToEnd.PolledRoundtrip
 import Solver.EndToEnd.PostedSplit
 import Solver.EndToEnd.PostedBudget
+import Solver.EndToEnd.PostedBudgetResume
 import Solver.EndToEnd.PostedRetry
 import Solver.EndToEnd.PostedRetryReturn
 import Solver.EndToEnd.PostedRoundtrip
+import Solver.EndToEnd.RetryReplay
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
@@ -1527,10 +1529,14 @@ open Lean
     ``Klean.Llvm.Reduced.preserve,
     ``Klean.Llvm.Reduced.represented,
     ``Klean.Llvm.Reduced.verified,
+    ``Klean.Llvm.Reduced.exactDivOK_sound,
     ``Klean.Llvm.Reduced.range_sound,
     ``Klean.Llvm.Reduced.Span.productWithin_sound,
     ``Klean.Llvm.Reduced.Span.signedProduct_sound,
     ``Klean.Llvm.Reduced.Span.productBound_sound,
+    ``Klean.Llvm.Reduced.Span.signedShift_sound,
+    ``Klean.Llvm.Reduced.Span.shiftBound_sound,
+    ``Klean.Llvm.Reduced.Span.exactShift_sound,
     ``Klean.Llvm.Reduced.scaleBound_sound,
     ``Klean.Llvm.Reduced.covers_sound,
     ``Klean.Llvm.Reduced.executions,
@@ -1788,11 +1794,16 @@ run_meta do
     ``Solver.EndToEnd.PostedBudget.retry,
     ``Solver.EndToEnd.PostedBudget.complete_iff,
     ``Solver.EndToEnd.PostedBudget.execute,
+    ``Solver.EndToEnd.PostedBudget.attempts_append,
+    ``Solver.EndToEnd.PostedBudget.resume,
+    ``Solver.EndToEnd.PostedBudget.execute_resume,
     ``Solver.EndToEnd.PostedRetry.flatten,
     ``Solver.EndToEnd.PostedRetry.execute,
     ``Solver.EndToEnd.PostedRetryReturn.sent_append,
     ``Solver.EndToEnd.PostedRetryReturn.split,
     ``Solver.EndToEnd.PostedRetryReturn.execute,
+    ``Solver.EndToEnd.RetryReplay.match_drained,
+    ``Solver.EndToEnd.RetryReplay.execute,
     ``Solver.EndToEnd.CopyOut.buffered,
     ``Solver.EndToEnd.CopyOut.certified,
     ``Solver.EndToEnd.CopyOut.replay]

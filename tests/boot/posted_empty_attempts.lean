@@ -53,7 +53,7 @@ example : copied.done = 3 ∧ copied.fault = none ∧
 example : PostedRetryReturn.sent cfg 1 3 attempts = [31, 32] ∧
     PostedRetry.check cfg 1 3 dst copied attempts = some [33] ∧
     PostedRetry.check cfg 1 3 dst copied (attempts ++ [[[]]]) = some [33] ∧
-    PostedRetry.check cfg 1 3 dst copied ([] ++ attempts) = some [33] := by
+    PostedRetry.check cfg 1 3 dst copied ([[]] ++ attempts) = some [33] := by
   decide +kernel
 
 -- An empty boundary keeps every copied byte residual. The split at the
@@ -61,21 +61,21 @@ example : PostedRetryReturn.sent cfg 1 3 attempts = [31, 32] ∧
 example :
     buffer pages (fun _ _ => true) copied.ram cold 0x4000 3 = some [31, 32, 33] ∧
     PostedRetry.check cfg 1 3 dst copied [[], [[]]] = some [31, 32, 33] ∧
-    PostedRetry.retry cfg 1 3 [31, 32, 33] [[], pair, [], [[]]] = some [33] := by
+    PostedRetry.retry cfg 1 3 [31, 32, 33] [pair, [], [[]]] = some [33] := by
   have h := PostedRetryReturn.split cfg 1 3 (sender := dst) (r := copied) (rest := [33])
-    (xs := [[], [[]]]) (ys := [[], pair, [], [[]]]) (by decide +kernel)
-  have s : PostedRetryReturn.sent cfg 1 3 [[], pair, [], [[]]] = [31, 32] := by decide +kernel
+    (xs := [[], [[]]]) (ys := [pair, [], [[]]]) (by decide +kernel)
+  have s : PostedRetryReturn.sent cfg 1 3 [pair, [], [[]]] = [31, 32] := by decide +kernel
   rw [s] at h
   exact ⟨by decide +kernel, h.1, h.2⟩
 
 -- After the writing attempt the residual is the third copied byte, still
 -- visible in its own translated frame. Trailing empty attempts keep it.
 example :
-    PostedRetry.check cfg 1 3 dst copied ([[], pair]) = some [33] ∧
+    PostedRetry.check cfg 1 3 dst copied [[], [[]], pair] = some [33] ∧
     PostedRetry.retry cfg 1 3 [33] [[], [[]]] = some [33] ∧
     buffer pages (fun _ _ => true) copied.ram cold 0x4002 1 = some [33] := by
   have h := PostedRetryReturn.split cfg 1 3 (sender := dst) (r := copied) (rest := [33])
-    (xs := [[], pair]) (ys := [[], [[]]]) (by decide +kernel)
+    (xs := [[], [[]], pair]) (ys := [[], [[]]]) (by decide +kernel)
   have s : PostedRetryReturn.sent cfg 1 3 [[], [[]]] = [] := by decide +kernel
   rw [s] at h
   exact ⟨h.1, h.2, by decide +kernel⟩
@@ -89,7 +89,7 @@ private def late : List (List Trace) :=
 
 example : PostedRetry.retry cfg 1 3 [31, 32, 33] late = none ∧
     PostedRetry.check cfg 1 3 dst copied late = none ∧
-    PostedRetry.check cfg 1 3 dst copied [[], pair, [], [[]]] = some [33] ∧
+    PostedRetry.check cfg 1 3 dst copied attempts = some [33] ∧
     PostedCopy.check cfg 1 3 dst copied late.flatten = some [33] := by
   decide +kernel
 
@@ -99,6 +99,21 @@ example :
     PostedRetry.check cfg 1 3 dst copied [[], pair, [[.tau]]] = none ∧
     PostedRetry.retry cfg 1 3 [31, 32, 33] [[], [[], first, [.tau], []], []] = none ∧
     PostedRetry.check cfg 1 3 dst copied [[], pair, [[]], [[.tau], []], []] = none := by
+  decide +kernel
+
+-- A source fault after the third byte leaves the same residual when the
+-- sender reads the destination through a distinct virtual alias.
+private def short := UserCopy.run
+  ⟨{ src with permit := fun v _ => v < 0x7003 }, dst⟩ ram 4
+private def sender : UserCopy.Window :=
+  ⟨0x5000, fun v => pages ⟨v.addr - 0x1000⟩, cold, allow⟩
+private def ports : PolledOutput.Config := ⟨.pio 7 8, 1⟩
+private def send (b : UInt64) : List Trace :=
+  [[.vis (.portIn 1 8 1 1)], [.vis (.portOut 1 7 1 b)], [.tau]]
+
+example : short.done = 3 ∧ short.fault = some 0x7003 ∧
+    PostedRetry.check ports 1 0 sender short [[], send 31 ++ [[]] ++ send 32, []] = some [33] ∧
+    PostedRetry.check ports 1 0 sender short [[], (send 31).take 2, send 32] = none := by
   decide +kernel
 
 end PostedEmptyAttemptsTest

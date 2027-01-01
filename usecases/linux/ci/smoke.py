@@ -136,14 +136,35 @@ def replay(proofs, expected=True):
 def check_handoff(directory, old, new, extensive):
     pack = PACKAGE / "module/interrupt.toml"
 
-    def replay_pair(a, b, manifest):
+    def replay_pair(a, b, manifest, *options):
         return subprocess.run([str(ROOT / ".lake/build/bin/klean-solve"), "equiv",
-                               str(a), str(b), "--pack", str(manifest)],
+                               str(a), str(b), "--pack", str(manifest), *options],
                               text=True, capture_output=True)
 
-    result = replay_pair(old, new, pack)
+    # The last byte is pinned by a device write. A later read by the
+    # same device aliases its IOVA but points beyond the retired range.
+    region = directory / "region.toml"
+    region.write_text('profile = "device"\nbase = 64\nsize = 8\nvectors = [2, 3]\n'
+                      'trace = "events.json"\n')
+    request = ["irqRaise", 7, 2]
+    complete = ["dmaCompletion", 7, 9]
+    outside = ["dmaRead", 7, 64, 72, 1]
+    submission = ["dmaWrite", 7, 64, 71, 1]
+    enter = [request, request, ["irqDeliver", 0, 2], ["irqRaise", 8, 3], ["irqDeliver", 0, 3]]
+    leave = [["irqReturn", 0, 3], ["irqReturn", 0, 2]]
+    store = ["memWrite", 0, "normal", 64, 1, 5, "none"]
+    publish = ["fence", 0, "dmaWmb"]
+
+    def replay_region(rows):
+        (directory / "events.json").write_text(json.dumps(rows))
+        return replay_pair(old, new, pack, "--retirement-pack", region)
+
+    result = replay_region([submission, complete, *enter, store, publish, *leave, outside])
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
+    retired = report["region_retirement"]
+    assert retired["property"] == "quiet-vectors-and-drained-unpinned-region"
+    assert retired["vectors"] == [2, 3] and retired["coverage"] == "LocallyCertified"
     assert report["handoff"]["property"] == "drained-on-every-return"
     assert report["handoff"]["dispatch"] == "per-block-including-nested-handlers"
     assert report["coverage"] == dict(Extracted=1, LocallyCertified=1,
@@ -154,6 +175,12 @@ def check_handoff(directory, old, new, extensive):
         failed = replay_pair(changed, changed, pack)
         assert failed.returncode and "is false" in failed.stderr, failed.stderr
     if extensive:
+        # Each vector balances independently even when the stack order is wrong.
+        for rows in ([*enter, request, *leave], [*enter, *reversed(leave)],
+                     [submission, outside, complete], [submission, ["dmaCompletion", 8, 9]],
+                     [*enter, store, ["fence", 0, "dmaRmb"], *leave]):
+            failed = replay_region(rows)
+            assert failed.returncode and "is false" in failed.stderr, (rows, failed.stderr)
         manifest = directory / "fence.toml"
         text = pack.read_text().replace('"safety.toml"', f'"{pack.parent / "safety.toml"}"')
         for tag in ("compilerBarrier", "mfence"):

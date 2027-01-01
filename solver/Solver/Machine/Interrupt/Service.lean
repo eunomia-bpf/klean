@@ -85,4 +85,27 @@ theorem check_sound {M : MachineSemantics (platform P)} {tr : Trace}
   intro c
   exact List.eq_nil_iff_forall_not_mem.mpr fun w hw => List.not_mem_nil (last c w hw)
 
+/-- Stack balance alone does not exclude a raise during service. Replay
+all selected vectors against the same prefix, including coalesced raises.
+The projection may omit only events irrelevant to the selected signals. -/
+theorem quiet_vectors {M : MachineSemantics (platform P)} {tr : Trace}
+    {keep : Label → Bool} {vectors : List Nat}
+    (frame : Frame ports M) (run : Steps M s tr t)
+    (idle : ∀ c, s.irq.inService c = [])
+    (quiet : ∀ v ∈ vectors, ∀ d, s.irq.pending d v = false)
+    (complete : ∀ v ∈ vectors, ∀ l, keep l = false → signal v l = none)
+    (ok : vectors.all (fun v => checkQuiet v (tr.filter keep)) = true) :
+    ∀ v ∈ vectors, Quiescent t.irq v := by
+  intro v hv
+  apply checkQuiet_sound frame run (by simp [Nested, idle]) ⟨quiet v hv, by simp [idle]⟩
+  have checked := List.all_eq_true.mp ok v hv
+  have eq : (tr.filter keep).filterMap (signal v) = tr.filterMap (signal v) := by
+    rw [List.filterMap_filter]
+    congr 1
+    funext l
+    cases h : keep l
+    · simp [complete v hv l h]
+    · rfl
+  rwa [checkQuiet, eq] at checked
+
 end Solver.Machine.Interrupt.Service

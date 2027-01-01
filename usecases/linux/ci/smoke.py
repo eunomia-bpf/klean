@@ -3,6 +3,7 @@
 import argparse
 import itertools
 import json
+import re
 import shlex
 from pathlib import Path
 import subprocess
@@ -249,6 +250,8 @@ def check_safety(directory, extensive):
     result = subprocess.run(command, check=True, text=True, capture_output=True)
     report = json.loads(result.stdout)
     assert report["status"] == "proved" and report["flow_certificates"] == 6
+    assert report["module_observation"] == "exact"
+    assert report["module_contract"] == "conditional-on-old-contract-and-lifecycle"
     assert report["transition"] == "mixed-version-call-boundary"
     assert report["quiescence"] == "conditional-per-vector-and-device"
     assert report["reader_refinement"] == "conditional-on-old-shared-gate"
@@ -339,6 +342,29 @@ def check_safety(directory, extensive):
     if extensive:
         check_layout(directory, command[:2], pair)
         check_reception(directory, command[:2], manifest_data["reception"])
+        check_operands(directory, command)
+
+
+def check_operands(directory, command):
+    # Keep the original pack, including all interrupt and device evidence.
+    # Clang normally puts the literal last, so vary the IR after extraction.
+    source = Path(command[3]).read_text()
+    changed = directory / "operands.ll"
+    swapped, count = re.subn(r"( = add i32 )(%[a-zA-Z0-9._]+), 1\b", r"\g<1>1, \2", source)
+    assert count
+    changed.write_text(swapped)
+    args = [*command[:3], str(changed), *command[4:]]
+    result = subprocess.run(args, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["module_observation"] == "ordered-symmetric-operands"
+    assert [p["alignment"] for p in report["pairs"]] == ["commutative", "exact", "exact"]
+    assert report["coverage"]["ConditionallyMachineVerified"] == 0
+    assert report["coverage"]["ClosedForProperty"] == 0
+    changed.write_text(swapped.replace(" = add i32 1,", " = add nsw i32 1,"))
+    failed = subprocess.run(args, text=True, capture_output=True)
+    assert failed.returncode and "equivalence unproved" in failed.stderr
+
 
 
 def check_reception(directory, command, rules):

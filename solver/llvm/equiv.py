@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Replay mixed-version call refinement and both versions' Flow contracts.
 
-Equality of typed blocks by label proves Equiv for all arguments,
+Typed block alignment by label proves Equiv for all arguments,
 initial runtimes and fuel bounds. This is deliberately incomplete: changed SSA
-names or algebraically different bodies may remain unproved. It proves return
+names may remain unproved. Lean can exchange operands of symmetric
+integer operations while preserving flags, widths and poison. It proves return
 observations, including equal traps, under the existing call-return oracle; it
 leaves UB freedom and the concrete implementation of effects open.
 Only scalar integer instructions, direct calls and ordinary control flow are
@@ -125,13 +126,13 @@ def io_certificate(section, spec, pairs, functions, index, simulation):
     pos = pairs.index(spec["pair"])
     member = "List.mem_cons_of_mem _ <| " * pos + "List.mem_cons_self .."
     namespace = section.capitalize()
-    # SameCode establishes identical lookup by label, even after layout changes.
+    # Operand ordering preserves call arguments and control flow.
     table, route = io_table(functions[pos][0], spec)
     evidence = f"(table := {table})"
     if not publication:
         evidence += f" (route := {json.dumps(route)})"
     proof = f"{namespace}.refinement {evidence} cert_{simulation} ({member})"
-    return (f"theorem cert_{index} : {namespace}.Refinement pairedBodies "
+    return (f"theorem cert_{index} : {namespace}.Refinement (view := stmtView) pairedBodies "
             f"(Before{pos}.fn_body, After{pos}.fn_body) {{ {', '.join(rules)} }} :=\n"
             f"  {proof} (by decide +kernel)\n")
 
@@ -167,7 +168,7 @@ def quiescence_certificate(spec, index, simulation):
             f"  vector := {natural(spec['vector'])}, device := {natural(spec['device'])}, "
             f"register := {natural(spec['register'])},\n"
             f"  interrupts := [{', '.join(irq)}], transfers := {transfers}, posted := {posted} }}\n"
-            f"theorem cert_{index} : ProjectedQuiescence pairedBodies shutdown :=\n"
+            f"theorem cert_{index} : ProjectedQuiescence (view := stmtView) pairedBodies shutdown :=\n"
             f"  projected_quiescence cert_{simulation} (by decide +kernel)\n")
 
 
@@ -236,7 +237,7 @@ def posted_certificate(traces, count, size, pack_end):
     bodies = "[" + ", ".join(f"(Before{i}.fn_body, After{i}.fn_body)" for i in range(size)) + "]"
     proofs = ", ".join(f"cert_{i}" for i in range(4 * size, pack_end))
     left, right = scripts
-    code.append(f"theorem cert_{count+2} : PostedRefinement {bodies} {left} {right} :=\n"
+    code.append(f"theorem cert_{count+2} : PostedRefinement (view := stmtView) {bodies} {left} {right} :=\n"
                 f"  posted_refinement (by solve_by_elim only [{proofs}]) cert_{count} cert_{count+1}\n")
     return "".join(code)
 
@@ -249,14 +250,20 @@ def certificate(pairs, functions, rules, contracts=None):
     for i, ((old_name, new_name), (a, b)) in enumerate(zip(pairs, functions, strict=True)):
         # Keep both independent extracted definitions; only their display names
         # are changed. Register names, flags, operands and block labels survive.
-        pieces.extend([f"namespace Before{i}\n", definition(a, "body"), "end Before" + str(i) + "\n",
-                       f"namespace After{i}\n", definition(b, "body"), "end After" + str(i) + "\n"])
+        left_body, right_body = definition(a, "body"), definition(b, "body")
+        pieces.extend([f"namespace Before{i}\n", left_body, f"end Before{i}\n",
+                       f"namespace After{i}\n", right_body, f"end After{i}\n"])
         reordered = [label for label, _ in a["blocks"]] != [label for label, _ in b["blocks"]]
-        # Keep the constant-size reflexivity proof for identical layouts.
+        # Select a proof strategy only. Both original definitions reach Lean.
+        changed = (sorted(extract.emit_block(block, a) for block in a["blocks"]) !=
+                   sorted(extract.emit_block(block, b) for block in b["blocks"])
+                   if reordered else left_body != right_body)
+        left, right = f"Before{i}.fn_body", f"After{i}.fn_body"
+        if changed:
+            left, right = f"(orderedFn {left})", f"(orderedFn {right})"
         proof = ("sameCode_of_table rfl rfl (by rfl)" if reordered else
                  "by exact ⟨rfl, rfl, fun _ => rfl⟩")
-        pieces.append(f"theorem cert_{4*i} : SameCode Before{i}.fn_body After{i}.fn_body :=\n"
-                      f"  {proof}\n")
+        pieces.append(f"theorem cert_{4*i} : SameCode {left} {right} :=\n  {proof}\n")
         bodies.append(f"(Before{i}.fn_body, After{i}.fn_body)")
         boundaries = []
         checks = []
@@ -293,23 +300,37 @@ def certificate(pairs, functions, rules, contracts=None):
             pieces.append(f"theorem cert_{4*i+3} :\n"
                           f"    ({left} : List (List String)) = {right} := by rfl\n")
         verdicts.append(dict(old=old_name, new=new_name, repeatable=repeatable, reordered=reordered,
+                             alignment="commutative" if changed else "exact",
                              external_calls=sorted(assumptions),
                              unprojected_calls=sorted(n for n in assumptions if ("calls", n) not in rules)))
     # One simulation covers arbitrary dispatch across the entire pack.
-    aligned = "".join(f"aligned_cons cert_{4*i} <| " for i in range(len(pairs)))
+    changed = any(v["alignment"] == "commutative" for v in verdicts)
     base = 4 * len(pairs)
+    if changed:
+        relation, simulation = "Ordered", "ordered_refinement"
+        aligned = "".join(f"ordered_cons cert_{4*i}"
+                          + (".ordered" if v["alignment"] == "exact" else "") + " <| "
+                          for i, v in enumerate(verdicts)) + "(by simp [Ordered])"
+        equivalent = f"ordered_equiv (cert_{base} p hp)"
+    else:
+        relation, simulation = "Aligned", "aligned_refinement"
+        aligned = "".join(f"aligned_cons cert_{4*i} <| " for i in range(len(pairs))) + "aligned_nil"
+        equivalent = f"(cert_{base} p hp).equiv"
+    view = "orderedStmt" if changed else "id"
+    pieces.append(f"abbrev stmtView : Stmt → Stmt := {view}\n")
     pieces.append(f"def pairedBodies : List (Fn × Fn) := [{', '.join(bodies)}]\n")
-    pieces.append(f"theorem cert_{base} : Aligned pairedBodies :=\n"
-                  f"  {aligned}aligned_nil\n")
+    pieces.append(f"theorem cert_{base} : {relation} pairedBodies :=\n  {aligned}\n")
     pieces.append(f"theorem cert_{base+1} : ContextualRefinement pairedBodies :=\n"
-                  f"  contextual_refinement (fun p hp => (cert_{base} p hp).equiv)\n")
-    pieces.append(f"theorem cert_{base+2} : InterleavedRefinement pairedBodies :=\n"
-                  f"  aligned_refinement cert_{base}\n")
-    pieces.append(f"theorem cert_{base+3} : RetirementRefinement pairedBodies :=\n"
+                  f"  contextual_refinement (fun p hp => {equivalent})\n")
+    pieces.append(f"theorem cert_{base+2} : StepRefinement stmtView pairedBodies :=\n"
+                  f"  {simulation} cert_{base}\n")
+    pieces.append(f"theorem cert_{base+3} : RetirementRefinement (view := stmtView) pairedBodies :=\n"
                   f"  retirement_refinement cert_{base+2}\n")
-    pieces.append(f"theorem cert_{base+4} : QuiescenceRefinement pairedBodies :=\n"
+    pieces.append(f"theorem cert_{base+4} : QuiescenceRefinement (view := stmtView) pairedBodies :=\n"
                   f"  quiescence_refinement cert_{base+2}\n")
-    return "".join(pieces), verdicts, base + 5, base + 2
+    pieces.append(f"theorem cert_{base+5} : ModuleRefinement stmtView pairedBodies :=\n"
+                  f"  module_refinement cert_{base+2}\n")
+    return "".join(pieces), verdicts, base + 6, base + 2
 
 
 def handoff_table(fn, profile, fences, readback, channel):
@@ -394,14 +415,14 @@ def handoff_certificate(spec, pairs, before, index):
     proofs = ", ".join(f"cert_{i}" for i in range(4 * len(pairs), index))
     code = (f"def policy : Handoff.Policy := {{ profile := {selected}, fences := [{rules}], "
             f"readback := {pattern} }}\n" + checked("cpu", index) +
-            f"theorem cert_{index+1} : Handoff.Returns policy pairedBodies :=\n"
+            f"theorem cert_{index+1} : Handoff.Returns (view := stmtView) policy pairedBodies :=\n"
             f"  Handoff.returns cert_{index} (by solve_by_elim only [{proofs}])\n"
-            f"theorem cert_{index+2} : Handoff.Retires policy pairedBodies :=\n"
+            f"theorem cert_{index+2} : Handoff.Retires (view := stmtView) policy pairedBodies :=\n"
             f"  Handoff.retires cert_{index} (by solve_by_elim only [{proofs}])\n")
     if readback is None:
         return code, 3
     code += checked("posted", index+3)
-    code += (f"theorem cert_{index+4} : Handoff.PostedReturns policy pairedBodies :=\n"
+    code += (f"theorem cert_{index+4} : Handoff.PostedReturns (view := stmtView) policy pairedBodies :=\n"
              f"  Handoff.posted_returns cert_{index} cert_{index+3} (by solve_by_elim only [{proofs}])\n")
     return code, 5
 
@@ -418,7 +439,7 @@ def snapshot_certificate(selected, region, simulation, retirement_index):
     profile = "." + region["profile"]
     if "cpu" in region:
         profile = f"({profile} {region['cpu']})"
-    return (f"theorem cert_{retirement_index + 1} : SnapshotRefinement pairedBodies {profile} "
+    return (f"theorem cert_{retirement_index + 1} : SnapshotRefinement (view := stmtView) pairedBodies {profile} "
             f"⟨{region['base']}, {region['size']}⟩ {region['vectors']} {selected} retirementPrefix :=\n"
             f"  snapshot_refinement cert_{simulation} cert_{retirement_index} "
             "(by decide +kernel) (by decide +kernel) (by decide +kernel)\n")
@@ -494,7 +515,7 @@ def main(argv=None):
                 j, right = drains["new"][source]
                 code += (f"theorem cert_{count} : Klean.Lifecycle.Drain.MixedSafe {left} {right} :=\n"
                          f"  Klean.Lifecycle.Drain.mixed_safe cert_{i} cert_{j}\n")
-                code += (f"theorem cert_{count+1} : DrainRefinement pairedBodies {left} {right} :=\n"
+                code += (f"theorem cert_{count+1} : DrainRefinement (view := stmtView) pairedBodies {left} {right} :=\n"
                          f"  drain_refinement cert_{simulation} cert_{count}\n")
                 count += 2
         if args.retirement_pack:
@@ -515,7 +536,10 @@ def main(argv=None):
         if args.json:
             args.json.write_text(json.dumps(dict(status="unproved", method="structural")) + "\n")
         return 1
-    report = dict(status="proved", method="structural", pairs=verdicts,
+    changed = any(v["alignment"] == "commutative" for v in verdicts)
+    report = dict(status="proved", method="commutative" if changed else "structural",
+                  pairs=verdicts, module_contract="conditional-on-old-contract-and-lifecycle",
+                  module_observation="ordered-symmetric-operands" if changed else "exact",
                   flow_certificates=2 * len(verdicts), flow_relation="equal-entry-exit",
                   observation="return-or-trap", transition="mixed-version-call-boundary",
                   interleaving="per-instruction-shared-context",
@@ -527,6 +551,9 @@ def main(argv=None):
                                "dispatch and binary binding", "old lifecycle projection and access coverage",
                                "interrupt and memory frames", "initial queues and checked drain trace",
                                "initially quiet vector and idle device", "controller and DMA transfer projection"])
+    report["obligations"].append("old machine contract for the same initial state")
+    if changed:
+        report["obligations"].append("effect handler observes symmetric operands in canonical order")
     if args.retirement_pack:
         report["region_retirement"] = region
         report["obligations"].extend(["initially empty handler stacks and region queues",

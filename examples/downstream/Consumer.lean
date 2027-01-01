@@ -287,10 +287,20 @@ theorem literalTrace (p : Platform) (site : EnvSpec.Asm.Site) (i : CpuId)
   · simpa [Solver.Isa.marker, mem] using steps
   · simp [replaceCpu]
 
+open Solver.Core Solver.Isa Solver.Machine.Arch.X86 in
+theorem divideTrap {p : Platform} (k : Wide.Code) (site : EnvSpec.Asm.Site)
+    (gate : CpuId → State → Gate) (i : CpuId) (c d : CpuState (platform p)) (l : Label)
+    (bad : k.result (c.arch : State).isa = none)
+    (step : (k.entry site gate).actual i c l d) :
+    mapTrace Jit.Block.visible [l] = [.vis (.exceptionEnter i 0 0)] ∧
+    l ≠ marker site i ∧ d.control = c.control := by
+  obtain ⟨rfl, noMarker, _, _, _, _, _, _, ctrl⟩ := k.precise site gate i c d l bad step
+  exact ⟨rfl, noMarker, ctrl⟩
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  for n in [``groupedTrace, ``literalTrace,
+  for n in [``divideTrap, ``groupedTrace, ``literalTrace,
       ``recover, ``jitProgress, ``jitTrace, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
       ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace,
       ``shortIdt, ``noEarlyFence, ``armInterruptTrace, ``maskedHalt, ``armPair, ``writeKey,

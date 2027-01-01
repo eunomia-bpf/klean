@@ -61,12 +61,14 @@ applies to every selected pair. Its `profile` is `device`, `x86Tso`, `sc` or
 `sequential` (with an explicit `cpu`). The `fences` table binds direct
 zero-argument calls to ordering tags. Every other call may write.
 
-The checker starts each invocation with a potentially dirty queue. Lean
-checks all edges of the typed bodies, including loop back edges, and requires
-a drain on every returning path. The fixture needs `dmaWmb`. A CPU fence,
-a compiler barrier, a path bypassing the barrier or a later write fails
-the device check. A completed nested callback of either version can
-intervene even after the final barrier.
+Each invocation starts with a potentially dirty queue. The solver proposes
+reachable pairs of block labels and queue states. Lean checks each pair
+against both typed bodies, including every successor and loop back edge.
+The handler can switch versions at each block. Nested handlers can do the
+same, even when they interrupt the caller after its final barrier. Each
+return must leave the queue drained. The device fixture requires `dmaWmb`.
+A CPU fence, a compiler barrier, a path bypassing the barrier or a later
+write fails the device check. Termination remains a separate obligation.
 
 The machine theorem pairs delivery and return on the same CPU. Nested
 interrupts must balance without popping the interrupted frame. Return

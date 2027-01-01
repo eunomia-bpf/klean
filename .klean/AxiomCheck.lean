@@ -366,6 +366,7 @@ open Lean
     ``Klean.Llvm.Publication.verify_sound,
     ``Klean.Llvm.Publication.refinement,
     ``Klean.Llvm.mixed_contract,
+    ``Klean.Llvm.Handoff.walk_drained,
     ``Klean.Llvm.Handoff.check_sound,
     ``Klean.Llvm.Handoff.checked_cons,
     ``Klean.Llvm.Handoff.covers_sound,

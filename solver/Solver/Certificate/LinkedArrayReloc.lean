@@ -1,6 +1,6 @@
 import Solver.Certificate.LinkedArray
 import Solver.Binary.Import
-import Solver.Binary.MemLoop
+import Solver.Binary.Save
 
 /-! Preservation of ordered function pointers during ELF64 import installation. -/
 namespace Solver.Certificate.LinkedArray
@@ -113,5 +113,46 @@ theorem preservedCode {client provider : File} {img : Image} {text : Mapping}
     fetch_slice valid mem loaded (by omega) (by omega)]
   rw [show text.off + (targets[i].addr + off - text.base) =
     text.off + (targets[i].addr - text.base) + off by omega]
+
+/-- Each slot must fit without wrapping. The modular distance test also
+rejects partial overlap and duplicate sites, independent of row order. -/
+def checkSlots (rows : List Row) : Bool :=
+  rows.all (fun r => decide (r.site + 8 ≤ 2^64)) &&
+  decide ((rows.map fun r => BitVec.ofNat 64 r.site).Pairwise Save.Separate)
+
+/-- Install every entry at the same provider bias using the relocation
+writes covered by the dispatch load and fetch theorems above. -/
+def install (m : Mem) (bias : Val) (rows : List Row) : Mem :=
+  relocate m (rows.map fun r => (r.site, bias + BitVec.ofNat 64 r.pc))
+
+private theorem install_eq (m : Mem) (bias : Val) (rows : List Row) :
+    install m bias rows = Save.write 0#64 m
+      (rows.map fun r => (BitVec.ofNat 64 r.site, bias + BitVec.ofNat 64 r.pc)) := by
+  induction rows generalizing m with
+  | nil => rfl
+  | cons r rs ih =>
+    rw [List.map_cons, Save.write, BitVec.zero_add, ← ih]
+    rfl
+
+/-- Every permutation of the complete batch leaves all listed slots bound
+in the same final memory. Address addition is modulo 2^64. Provider choice
+and runtime placement remain external. -/
+def Installed (client provider : File) (rows : List Row) : Prop :=
+  Imports client provider rows ∧ ∀ (m : Mem) (bias : Val) (order : List Row),
+    rows.Perm order → ∀ r ∈ rows, r.site + 8 ≤ 2^64 ∧
+      (install m bias order).readSize .q (BitVec.ofNat 64 r.site) = bias + BitVec.ofNat 64 r.pc
+
+theorem installed {client provider : File} {rows : List Row}
+    (imports : Imports client provider rows) (ok : checkSlots rows = true) :
+    Installed client provider rows := by
+  simp only [checkSlots, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
+  refine ⟨imports, fun m bias order perm r hr => ⟨ok.1 r hr, ?_⟩⟩
+  let word := fun s : Row => (BitVec.ofNat 64 s.site, bias + BitVec.ofNat 64 s.pc)
+  have apart : ((order.map word).map Prod.fst).Pairwise Save.Separate := by
+    rw [List.map_map]
+    exact (perm.map (fun s => BitVec.ofNat 64 s.site)).pairwise ok.2 (fun h => h.symm)
+  rw [install_eq]
+  simpa only [word, BitVec.zero_add] using
+    Save.readWord 0#64 m (order.map word) apart (word r) (List.mem_map_of_mem (perm.mem_iff.mp hr))
 
 end Solver.Certificate.LinkedArray

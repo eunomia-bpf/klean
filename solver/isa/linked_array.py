@@ -146,6 +146,10 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             f"def bindings : List Row := [{row_list}]",
             "theorem checked : Imports binary Provider.binary bindings :=",
             f"  {receipts}",
+            "theorem installedSlots : Installed binary Provider.binary bindings :=",
+            "  installed checked (by decide +kernel)",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``installedSlots do "
+            'throwError "import installation audit failed"',
             "theorem stableLoad : Preserved binary Provider.binary image arrayObject destinations bindings :=",
             "  preserved indexedLoad checked (by decide +kernel)",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stableLoad do "
@@ -158,6 +162,10 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             "end Client", ""])
 
     relocations = imports.replay(image, provider, work, expected, extend=extend)
+    relocations["installation"] = dict(
+        property="each slot reads its biased provider entry after any ordering of all listed writes",
+        theorem="Solver.Certificate.LinkedArray.installed",
+        unit="function relocation slot", tiers=relocations["tiers"].copy())
     table = report(image, elf, digest, obj, targets)
     table["preservation"] = dict(
         property="indexed loads after arbitrary eight-byte writes at checked function relocation sites",

@@ -65,7 +65,9 @@ Run `python3 tests/binary/test_linked_array.py` to check a repeated target,
 two imported functions and rejection of reordered, shortened and misnamed
 proposals. The test checks adjacent writes and one-byte overlaps at both ends of
 the table and a destination function. It also covers address wraparound
-and a code mapping truncated by one byte.
+and a code mapping truncated by one byte. It installs the two imports in
+reverse order with a nonzero load bias, checks both resulting pointers,
+and rejects duplicate, partially overlapping or wrapping slots.
 
 ## Measured build
 
@@ -187,10 +189,26 @@ The definition's section and executable load segment must agree on the
 file offset. The proof relates the declared bytes to initial memory at
 the link address. For six zero-sized symbols it covers only the entry byte.
 
-This checks the two files' section tables and initial load maps. Runtime
-symbol lookup, versioning, interposition, relocation writes, persistence
-of the installed pointers and callee behavior remain open. These rows
-do not contribute to `LinkedBinaryClosed`.
+### Function slots after installation
+
+The combined dispatch replay uses the BusyBox and musl digests in
+[Measured build](#measured-build). It checks the full list of function
+relocations for duplicate sites, partial overlap and address wraparound.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Function slots reading the provider address plus bias after installation | 119 | 119 | 119 | 119 |
+
+`Solver.Certificate.LinkedArray.installed` starts with arbitrary x86 memory
+and a common provider load bias. It writes each listed slot once, in any
+order. In the resulting memory, an eight-byte read at every listed site
+returns that symbol's checked link address plus the bias modulo 2⁶⁴.
+The sweep reports this under `function_relocations.installation` separately
+from the eight dispatch slots and the `LinkedBinaryClosed` entry count.
+
+The theorem describes the specified writes. Runtime symbol lookup,
+versioning, interposition, valid placement of the provider, the loader's
+actual writes, later pointer stability and callee behavior remain open.
 
 ### Linked ELF
 

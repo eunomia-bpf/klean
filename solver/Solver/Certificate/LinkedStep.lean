@@ -23,6 +23,7 @@ inductive Scalar where
   | swap (wide : Bool)
   | nop (src : Option Operand)
   | landing
+  | flag (k : FlagOp)
 
 def Scalar.op (d : GPR) : Scalar → Op
   | .mov z hi x => .mov z (.reg d hi) x
@@ -40,6 +41,7 @@ def Scalar.op (d : GPR) : Scalar → Op
   | .swap w => .bswap (if w then .q else .d) d
   | .nop x => .nop x
   | .landing => .endbr64
+  | .flag k => .flagop k
 
 def Scalar.valid : Scalar → Bool
   | .multiply z _ _ => decide (z ≠ .b)
@@ -60,6 +62,7 @@ theorem scalar_frame (d : GPR) (i : Scalar) (n : Nat) (a : Cpu) (live : a.stoppe
   case' compare t _ _ x => cases t <;> cases x <;> simp [Scalar.valid, Operand.isMem] at valid
   case' multiply z x imm => cases z <;> cases imm <;> simp [Scalar.valid] at valid
   case' swap wide => cases wide
+  case' flag k => cases k
   case' rotate k z v => simp only [Scalar.op]; split
   case' shift k z amt => cases amt <;> cases k <;> simp only [Scalar.op] <;> split
   all_goals
@@ -102,6 +105,7 @@ def classify : Op → Option Action
   | .bswap .q d => some (.plain d (.swap true))
   | .nop x => some (.plain .rax (.nop x))
   | .endbr64 => some (.plain .rax .landing)
+  | .flagop k => some (.plain .rax (.flag k))
   | .jcc c k => some (.branch c k)
   | .jmp (.rel k) => some (.jump k)
   | .call (.rel k) => some (.call k)

@@ -27,6 +27,7 @@ inline assembly inventories.
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
+| [Linked preemption counter preservation](#linked-preemption-counter-preservation), x86-64 ranges | 16,435 | 982 | 982 | 982 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
@@ -242,6 +243,42 @@ instructions, including 101 prefixes that end before their symbol does.
 Conditional graphs have no such bound. The theorem does not say that the
 selected CPU is ever scheduled and bounds neither outside steps nor elapsed
 time.
+
+### Linked preemption counter preservation
+
+The [counter replay](../solver/flow/linked_resource.py) closed **982** distinct
+ranges in the minimal executable, covering 3,900 instruction spans and
+13,223 bytes. Two ranges contain conditional branches. The replay selects
+unambiguous names shared by the ELF inventory and the
+[counter pack](../tests/resource/preempt.toml) analysis of the 16,979 emitted
+functions. Each candidate has a single
+returning resource block, no actions or assumed callees, and zero entry
+requirement, peak and net change. Aliases count once. These results use a
+different property and unit from the source Flow row.
+
+Lean checks the complete function symbol and executable load window again.
+The [binding proof](../solver/Solver/EndToEnd/PreemptionClosure.lean)
+projects each selected instruction onto the checked resource stack.
+Intermediate steps leave it unchanged and RET pops it. Every 32-bit word
+in the entry store is covered, including a counter at any fixed per-CPU
+address. The [Iris proof](../solver/Solver/Iris/Adequacy.lean) derives
+valid ownership for every split of that word and restores the caller's
+share and the original word on return. After interference the guarantee
+restarts from the current word. Other CPUs may have changed it.
+
+The proof covers sequential execution at link addresses. It provides no
+termination or compiler correspondence guarantee. Functions with counter
+updates, calls or tail jumps receive no credit here. The replay proof
+SHA-256 is `c54a93eae95079d92eb15e475ac8aa5e481eba06e212d81df5f134e75f2f3f79`.
+
+To reproduce with the sweep's emitted IR and the linked replay's proposals,
+run the following after building the libraries.
+
+```sh
+python3 solver/flow/linked_resource.py "$BUILD/vmlinux" \
+  --ir "$WORK/sweep/ir" --pack tests/resource/preempt.toml --resource pinned \
+  --ledger "$WORK/binary/interleaved.jsonl" --work "$WORK/counter"
+```
 
 ### Linked scalar port exchanges
 
@@ -649,7 +686,8 @@ observation must match entry and control transfers. The invocation
 stack and resource observation must match entry and every machine step,
 including interference, by stuttering or following a projected move.
 Neither call resolution nor the local instruction receipts prove these
-bindings. Preemption balance remains open on the linked kernel.
+bindings for the Flow row. The [linked counter proof](#linked-preemption-counter-preservation)
+discharges a separate preserving case directly from executable bytes.
 
 ### Subsystem totals
 

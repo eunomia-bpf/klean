@@ -203,6 +203,46 @@ class DischargeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             D.project(dict(rows[-1], operands=["i32 %v"]), "unsupported")
 
+    def test_protection_key_registers(self):
+        read, write = extract(r"""%a = call { i32, i32 } asm sideeffect "rdpkru", "={ax},={dx},{cx}"(i32 0)
+  call void asm sideeffect "wrpkru", "{ax},{cx},{dx},~{memory}"(i32 %v, i32 0, i32 0)""")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, [read, write]), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["platform_obligations"], {"rdpkru": 1, "wrpkru": 1})
+            self.assertEqual(report["coverage"]["LocallyCertified"], 2)
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            self.assertEqual(report["MissingBinaryBinding"], 2)
+            for row, enc, marker in zip(index, ["0f01ee", "0f01ef"], [False, True], strict=True):
+                record = report["instructions"][row["instruction"]]
+                self.assertEqual(record["bytes"], enc)
+                self.assertEqual(record["machine_lemma"], "Solver.Isa.ProtectionKey.effect")
+                edge, = row["cfg"]
+                self.assertEqual(edge["compiler_barrier"], marker)
+                self.assertEqual(edge["requires"], "CR4.PKE")
+                self.assertEqual(edge["exception_delivery"], "external")
+                self.assertEqual(edge["register_binding"], "external")
+            (ops, _), = D.project(read, D.lower(read))
+            bad = work / "WrongKey.lean"
+            bad.write_text(D.PRELUDE + D.certificate(ops[0], bytes.fromhex("0f01ef"), "wrongKey"))
+            result = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("decide", result.stdout)
+
+        for change in (dict(result=None), dict(flags=[]), dict(signature="i32"),
+                       dict(operands=["i32 1"]), dict(constraints="={dx},={ax},{cx}")):
+            with self.assertRaises(ValueError):
+                D.project(dict(read, **change), "unsupported")
+        for args in (["i32 3"], ["i64 %v", "i32 0", "i32 0"], ["i32 %v", "i32 1", "i32 0"],
+                     ["i32 %v", "i32 0", "i32 1"], ["i32 %v", "i32 0", "i32 %v"]):
+            with self.assertRaises(ValueError):
+                D.project(dict(write, operands=args), "unsupported")
+        for text in ("wrpkru; nop", "rdpkru; wrpkru", ".byte 0x0f, 0x01, 0xfe"):
+            self.assertFalse(D.project(dict(write, text=text), "unsupported"))
+
     def test_barrier_requires_clobbers_only(self):
         barrier, = extract('call void asm sideeffect "", "~{memory},~{flags}"()')
         dependent, = extract('call void asm sideeffect "", "r,~{memory}"(i32 %v)')

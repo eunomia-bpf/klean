@@ -28,6 +28,7 @@ import Solver.Isa.Transfer
 import Solver.Isa.System
 import Solver.Isa.Refinement
 import Solver.Isa.Serialization
+import Solver.Isa.ProtectionKey
 import Solver.Tactics.BitArith
 import EnvSpec.Asm
 import EnvSpec.Flow
@@ -50,6 +51,13 @@ open Lean
     ``Solver.Machine.Arch.X86.pushfq_popfq_if,
     ``Solver.Machine.Arch.X86.saveFlags,
     ``Solver.Machine.Arch.X86.fault_frame,
+    ``Solver.Machine.Arch.X86.ProtectionKey.finish_result,
+    ``Solver.Machine.Arch.X86.ProtectionKey.refine,
+    ``Solver.Machine.Arch.X86.ProtectionKey.simulation,
+    ``Solver.Machine.Arch.X86.ProtectionKey.denied_fault,
+    ``Solver.Machine.Arch.X86.ProtectionKey.write_then_fault,
+    ``Solver.Isa.ProtectionKey.effect,
+    ``Solver.Isa.ProtectionKey.mixedSim,
     ``Solver.Machine.Arch.X86.syscall_return,
     ``Solver.Machine.Arch.X86.invlpg_page,
     ``Solver.Machine.Arch.X86.delivery_requires_if,

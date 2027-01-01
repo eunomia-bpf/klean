@@ -7,6 +7,7 @@ import Solver.Isa.Transfer
 import Solver.Isa.System
 import Solver.Isa.Refinement
 import Solver.Isa.Serialization
+import Solver.Isa.ProtectionKey
 
 /-!
 ISA bridge for `klean`: byte views (`Bytes`), `EF_inline_asm` contract

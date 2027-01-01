@@ -90,11 +90,40 @@ theorem cpuidTrace {p : Platform} (site : EnvSpec.Asm.Site) (i : CpuId)
   obtain ⟨n, eq⟩ := trace_shape site i _ h done
   exact ⟨path, n, by simpa [start, Solver.Isa.siteTrace, Solver.Isa.marker, mem, cpuid, fence] using eq⟩
 
+open Solver.Machine.Arch.X86 Solver.Machine.Arch.X86.ProtectionKey in
+theorem keyAccess :
+    let a : Context := ⟨⟨{}, .kernel, fun _ => 0x400000, fun _ => 0, 0, false, []⟩, 0x80000000⟩
+    let user := { a with mode := Mode.user }
+    let wp := { a with cr := fun _ => 0x410000 }
+    let disabled := { a with cr := fun _ => 0 }
+    let ecx := { a with isa := a.isa.setReg .d .rcx 1 }
+    let edx := { a with isa := a.isa.setReg .d .rdx 1 }
+    ready .wrpkru disabled = false ∧ ready .rdpkru disabled = false ∧
+    ready .rdpkru ecx = false ∧ ready .wrpkru ecx = false ∧
+    ready .rdpkru edx = true ∧ ready .wrpkru edx = false ∧
+    denied disabled 15 true = false ∧ denied a 15 true = false ∧
+    denied user 15 true = true ∧ denied wp 15 true = true ∧
+    denied user 15 false = false ∧ denied user 14 true = false ∧
+    errorCode .user true = 0x27 ∧ errorCode .kernel false = 0x21 := by decide +kernel
+
+open Solver.Core Solver.Isa Solver.Machine.Arch.X86.ProtectionKey in
+theorem writeKey {p : Platform} (tag : Nat) (site : EnvSpec.Asm.Site) (i : CpuId)
+    (s : MachineState (keyed p)) (ok : ready .wrpkru (s.cpus i).arch = true)
+    (mem : "memory" ∈ site.clobbers) :
+    ∃ t, Steps (marked (CpuRule.machine (contract tag .wrpkru)) site i) s
+      [.vis (.writeSysReg i tag (low (s.cpus i).arch .rax).toNat.toUInt64),
+       .vis (.fence i .compilerBarrier)] t ∧
+      ((t.cpus i).arch : Context).pkru = low (s.cpus i).arch .rax ∧
+      (t.cpus i).control = (s.cpus i).control := by
+  obtain ⟨t, _, path, result, ctrl, _⟩ :=
+    (Solver.Isa.ProtectionKey.effect .wrpkru (bytes := [0x0f, 0x01, 0xef]) rfl).2 tag site i s ok
+  exact ⟨t, by simpa [siteTrace, marker, mem, event] using path, result.2.1, ctrl⟩
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
-      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace] do
+      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``keyAccess, ``writeKey] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

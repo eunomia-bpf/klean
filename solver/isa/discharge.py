@@ -435,13 +435,26 @@ def privilege_case(site, text):
     save = re.fullmatch(r"pushfq?(?:\s*;\s*|\s*\n\s*)popq?\s+\$0", body)
     invalidate = re.fullmatch(r"invlpg\s+\(\$0\)", body)
     port = port_case(site, body)
-    if not (save or invalidate or port or body == "swapgs"):
+    if not (save or invalidate or port or body in ("swapgs", "rdpkru", "wrpkru")):
         return None
     clobbers = site["clobbers"]
     require(site["flags"] == ["sideeffect"])
     require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
     if port:
         return port
+    if body in ("rdpkru", "wrpkru"):
+        reading = body == "rdpkru"
+        expected = "={ax},={dx},{cx}" if reading else "{ax},{cx},{dx}"
+        require(site["constraints"] == expected + "".join(",~{" + c + "}" for c in clobbers))
+        args = site["operands"]
+        if reading:
+            require(site["signature"] == "{ i32, i32 }" and site["result"] and args == ["i32 0"])
+        else:
+            require(site["signature"] == "void" and site["result"] is None)
+            require(len(args) == 3 and args[1:] == ["i32 0", "i32 0"])
+            value = re.fullmatch(r"i32 (?:%[-a-zA-Z$._0-9]+|(-?[0-9]+))", args[0])
+            require(value and (value[1] is None or -(2**31) <= int(value[1]) < 2**32))
+        return Case("x86_64", body, "." + body, kind=body)
     require("memory" in clobbers)
     if body == "swapgs":
         require(site["signature"] == "void" and site["result"] is None and not site["operands"])
@@ -573,6 +586,8 @@ def project(site, reason):
         if special.kind == "cpuid":
             edge.update(response="external", order="hwFence",
                         subleaf="operand" if len(site["operands"]) == 2 else "incoming_ecx")
+        if special.kind in ("rdpkru", "wrpkru"):
+            edge.update(requires="CR4.PKE", register_binding="external")
         if special.kind == "portIO":
             edge["device_spec"] = "external"
         return [([special], edge)]
@@ -681,6 +696,7 @@ def encode(case, mc):
 
 
 PRELUDE = """import Solver.Isa.Serialization
+import Solver.Isa.ProtectionKey
 import Klean.Isa.X86
 import Klean.Isa.Arm
 import Solver.Isa.Transfer
@@ -792,6 +808,23 @@ theorem {name} :
     b.isa.regs.get .rcx = 3 ∧ b.isa.regs.get .rdx = 4 ∧
     b.isa.rip = 2 ∧ b.shadow = false ∧ irqEnabled b = true := by decide +kernel
 """
+    if case.kind in ("rdpkru", "wrpkru"):
+        encoded = ", ".join(f"0x{b:02x}" for b in data)
+        post = ("b.pkru = a.pkru ∧ b.isa.regs.get .rax = 0x80000001 ∧ b.isa.regs.get .rdx = 0"
+                if case.kind == "rdpkru" else "b.pkru = 86 ∧ b.isa.regs.get .rax = 0x100000056")
+        return f"""
+open Solver.Isa.ProtectionKey in
+theorem {name}Effect : Effect {case.op} [{encoded}] :=
+  effect _ (by decide +kernel)
+open Solver.Machine.Arch.X86 Solver.Machine.Arch.X86.ProtectionKey in
+theorem {name} :
+    let cpu := (((initial 0).setReg .q .rcx 0x100000000).setReg .q .rdx 0x100000000).setReg
+      .q .rax 0x100000056
+    let a : Context := ⟨⟨cpu, .user, fun _ => 0x400000, fun _ => 0, 512, true, []⟩, 0x80000001⟩
+    let b := finish a {case.op}
+    ready {case.op} a = true ∧ b.isa.rip = {len(data)} ∧ b.shadow = false ∧
+      irqEnabled b.toState = true ∧ {post} := by decide +kernel
+"""
     if case.kind == "portIO":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
         mnemonic, operands = case.asm.split(" ", 1)
@@ -870,6 +903,8 @@ theorem {name} :
 
 
 MACHINE_LEMMAS = {"cpuid": "Solver.Isa.Serialization.cpuid_effect",
+                  "rdpkru": "Solver.Isa.ProtectionKey.effect",
+                  "wrpkru": "Solver.Isa.ProtectionKey.effect",
                   "saveFlags": "Solver.Isa.saveFlags_steps", "invlpg": "Solver.Isa.invalidate_step",
                   "swapgs": "Solver.Isa.swapgs_steps", "portIO": "Solver.Isa.port_effect"}
 

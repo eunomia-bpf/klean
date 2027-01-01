@@ -77,9 +77,9 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks both
 the general effect theorem and a concrete execution. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `7f9b649`.
-The 166 distinct certificates cover 20,987 local sites (95.10%).
-The remaining 1,082 sites include control-flow, ISA, privilege,
+The aggregate compares the same ordered 22,069 sites with `9a89ed2`.
+The 168 distinct certificates cover 21,012 local sites (95.21%).
+The remaining 1,057 sites include control-flow, ISA, privilege,
 interrupt and device gaps. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
@@ -105,7 +105,7 @@ from an existing proof requires separate evidence.
   and platform. Each instruction is checked separately. No proof of the
   patched layout or path composition is implied. Relative transfers use
   `llvm-mc` and `llvm-objcopy` for a resolved sample displacement.
-- `x86System` counts 1,814 local interface checks separately from x86lean.
+- `x86System` counts 1,964 local interface checks separately from x86lean.
   The IF/shadow projection has a conditional `Solver.Core` proof. The
   machine-specific frame premise remains open for this artifact. CR and
   MSR operations expose typed requests, successful register effects and
@@ -123,6 +123,15 @@ from an existing proof requires separate evidence.
   The single-site trace proof checks their order on every completed
   repetition. It does not establish speculation control, code coherence,
   fault delivery or the sequence of sites in a linked program.
+- The 18 RDPKRU and seven WRPKRU sites require CR4.PKE and zero ECX.
+  Writes also require zero EDX. The instruction proof checks the exact
+  canonical bytes, register widths, IF preservation and shadow retirement.
+  A completed trace includes the register event and any compiler marker.
+  A separate theorem proves that setting access-disable blocks the next
+  ordinary byte access to a user page on a TLB hit with the specified key.
+  The platform supplies the cached key, other page permissions and gate.
+  Register allocation, linked bytes, context restore and instruction
+  faults remain external.
 - The 274 flags saves use PUSHFQ followed by register POP. The proof
   preserves the stack write and restores RSP assuming a successful stack
   access with no intervening write. The six INVLPG sites invalidate

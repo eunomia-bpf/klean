@@ -175,6 +175,7 @@ jobs:
           lake env lean -DwarningAsError=true tests/boot/relocated.lean
           lake env lean -DwarningAsError=true tests/flow/edge.lean
           lake env lean -DwarningAsError=true tests/llvm/Call.lean
+          lake env lean -DwarningAsError=true tests/llvm/CallbrTerminator.lean
       - name: Compile and attack C examples
         run: |
           bash c/falsify.sh c/bounds.c c/harness_bounds.c /tmp/klean-bounds

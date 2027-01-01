@@ -182,11 +182,11 @@ The transfer address and the unmodified interval are explicit premises. -/
 def PublishedRead
     (machine : MachineSemantics (Memory.platform (Interrupt.platform P) .device))
     (a : Accounting (Memory.platform (Interrupt.platform P) .device) N)
-    (k : Target) (script : List Action) : Prop :=
+    (k : Target) (script : List Memory.Publication.Action) : Prop :=
   ∀ {start entry bell posted fetch done before delay b va},
     a.project start = init N → Reachable machine start entry →
     Steps machine entry before bell →
-    before.filterMap (project k) ++ [.notify] = script →
+    before.filterMap (project k) ++ [Memory.Publication.Action.notify] = script →
     before.foldlM (Interrupt.track k.cpu) [] = some [] →
     machine.step bell (.vis (.mmioWrite k.cpu k.dev k.reg 1 b)) posted →
     Steps machine posted delay fetch → delay.filterMap (project k) = [] →
@@ -204,7 +204,7 @@ theorem published_read
     (a : Accounting (Memory.platform (Interrupt.platform P) .device) N)
     (k : Target) (residual : List Assumption) (holds : AllAssumptionsHold residual)
     (implementation : AllAssumptionsHold residual → Link machine a ∧ Frame ports machine k)
-    {script : List Action} (checked : check script = true) :
+    {script : List Memory.Publication.Action} (checked : check script = true) :
     PublishedRead machine a k script := by
   intro start entry bell posted fetch done before delay b va initial reach run binding
     balanced ring wait quiet read i inside

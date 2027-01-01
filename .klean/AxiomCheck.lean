@@ -14,6 +14,7 @@ import Solver.EndToEnd.CallFrame
 import Solver.EndToEnd.Boot
 import Solver.Flow
 import Solver.EndToEnd.Flow
+import Solver.EndToEnd.Dispatch
 import Solver.FlowCheck
 import Solver.Machine.DMA
 import Solver.Llvm.Effect
@@ -245,6 +246,8 @@ open Lean
     ``Solver.Core.View.frameLift_sound,
     ``Solver.EndToEnd.Flow.verified,
     ``Solver.EndToEnd.Flow.Verified.discharge,
+    ``Solver.EndToEnd.Dispatch.verified,
+    ``Solver.EndToEnd.Dispatch.Verified.discharge,
     ``Solver.Core.View.product_sound,
     ``Solver.Core.dischargeAssumption,
     ``Solver.Core.contract_discharge_sound,

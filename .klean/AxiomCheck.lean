@@ -1433,6 +1433,9 @@ open Lean
     ``Klean.Llvm.Reduced.range_sound,
     ``Klean.Llvm.Reduced.Span.productWithin_sound,
     ``Klean.Llvm.Reduced.scaleBound_sound,
+    ``Klean.Llvm.Reduced.covers_sound,
+    ``Klean.Llvm.Reduced.executions,
+    ``Klean.Llvm.Reduced.composeWith,
     ``Klean.Llvm.Reduced.prefixes,
     ``Klean.Llvm.Reduced.compose,
     ``Klean.Llvm.symbolicGlobal_ne_null,
@@ -1642,6 +1645,8 @@ run_meta do
     ``Solver.CallGraph.Returns.supplies,
     ``Solver.CallGraph.Returns.selected,
     ``Solver.CallGraph.Returns.stable,
+    ``Solver.CallGraph.Returns.accepts,
+    ``Solver.CallGraph.Returns.implements,
     ``Solver.CallGraph.Returns.linked]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"

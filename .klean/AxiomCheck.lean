@@ -1213,7 +1213,10 @@ open Lean
     ``Klean.Llvm.Reduced.test_sound,
     ``Klean.Llvm.Reduced.preserve,
     ``Klean.Llvm.Reduced.represented,
-    ``Klean.Llvm.Reduced.verified]
+    ``Klean.Llvm.Reduced.verified,
+    ``Klean.Llvm.Reduced.range_sound,
+    ``Klean.Llvm.Reduced.prefixes,
+    ``Klean.Llvm.Reduced.compose]
   let bad := bad ++ Klean.badAxiomsOf env reduced
   let cs := cs ++ reduced
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"

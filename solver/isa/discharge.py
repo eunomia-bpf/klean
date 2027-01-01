@@ -10,6 +10,9 @@ AArch64 Lean decodes the little-endian word. Certificates check effects on
 running x86 states or ARM progress for any error-free state fetching the
 word. Platform transfers can require
 additional readiness, response and fault premises.
+Direct instructions and zero-instruction barriers also replay against
+machine traces under an explicit site and binary binding premise. A path
+through a larger template cannot inherit a constituent's machine proof.
 Neither compiler allocation, relocations, concurrent atomicity nor a C-level
 contract follows from these checks. Unsupported sites stay in PrivAsmTCB.
 
@@ -637,6 +640,7 @@ def lower(site):
     if asm_kind(site) == BARRIER:
         clobbers = ",".join("~{" + c + "}" for c in site["clobbers"])
         if (site["signature"] == "void" and site.get("result") is None and not site["operands"]
+                and not site["text"].strip(" \t\r\n")
                 and site["constraints"] == clobbers and site.get("kind") == BARRIER):
             return BARRIER
         return "empty-with-operands"
@@ -1499,11 +1503,67 @@ def system_transfer(case):
     return case.kind == "system" and not case.op.endswith(" .cr8")
 
 
-def check_shard(entries, path):
+def machine_certificate(case, data, name, theorem):
+    """Reuse the local equation, including data-dependent results, at every selected key."""
+    if case.arch == "aarch64":
+        return f"""
+open Solver.Isa.Dispatch.Occurrence in
+theorem {theorem} (p : Solver.Core.Platform) (selectKey : EnvSpec.Asm.Key → Bool) :
+    Verified selectKey (fetched (p := p) {name}Raw) progress :=
+  armReplay _ {name}Effect selectKey
+"""
+    law = case.law or "dataOf (X86.step INSTR u) = dataOf (u.setRip nr) := rfl"
+    bindings, eq, result = law.partition("dataOf (X86.step INSTR u) = ")
+    rhs, proof, _ = result.partition(" := ")
+    if not eq or not proof:
+        raise ValueError("unrecognized sequential instruction equation")
+    return f"""
+open Solver.EndToEnd.Instruction in
+def {name}Entry : Entry where
+  op := {name}Instr
+  effect u :=
+    let nr := u.rip + {len(data)}
+    {bindings}{rhs}
+open Solver.EndToEnd.Instruction in
+theorem {theorem} (selectKey : EnvSpec.Asm.Key → Bool) :
+    Verified (occurrences selectKey {name}Entry) :=
+  replay (e := {name}Entry) {name}Effect selectKey
+"""
+
+
+def barrier_shape(site):
+    """Only location and target are irrelevant to the checked barrier predicate."""
+    if lower(site) != BARRIER:
+        raise ValueError("invalid compiler barrier")
+    return site["text"], tuple(site["flags"]), site["constraints"], tuple(site["clobbers"])
+
+
+def barrier_certificate(shape, name):
+    text, flags, constraints, clobbers = (json.dumps(x, ensure_ascii=False) for x in shape)
+    return f"""
+def {name}Site (block : String) (index : Nat) (triple : String) : EnvSpec.Asm.Site :=
+  ⟨block, index, none, false, [], triple, .emptyMemoryClobber,
+    {text}, {flags}, {constraints}, {clobbers}, "void", []⟩
+open Solver.Isa.Dispatch.Occurrence in
+theorem {name} (source function block : String) (index : Nat) (triple : String)
+    (p : Solver.Core.Platform) (hardware : Solver.Core.MachineSemantics p) :
+    BarrierCertificate ⟨source, function, {name}Site block index triple⟩ hardware :=
+  barrierReplay _ rfl hardware
+"""
+
+
+def check_shard(entries, path, direct=(), barriers=()):
     names = [name for name, _, _ in entries]
     names += [name + "Effect" for name, _, _ in entries]
-    source = PRELUDE + "".join(certificate(case, data, name) for name, case, data in entries)
+    source = "import Solver.EndToEnd.Instruction\n" + PRELUDE
+    for shape, name in barriers:
+        names.append(name)
+        source += barrier_certificate(shape, name)
     for name, case, data in entries:
+        source += certificate(case, data, name)
+        if name in direct:
+            names.append(name + "Machine")
+            source += machine_certificate(case, data, name, name + "Machine")
         if system_transfer(case):
             names.append(name + "Machine")
             encoded = ", ".join(f"0x{b:02x}" for b in data)
@@ -1520,12 +1580,14 @@ run_cmd do
     unless Klean.constantOk env n do throwError "unexpected axioms in {n}"
 """
     path.write_text(source)
-    subprocess.run(["lake", "env", "lean", "-j2", str(path.resolve())], cwd=ROOT, check=True)
+    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", str(path.resolve())],
+                   cwd=ROOT, check=True)
 
 
 def discharge(sites, work, mc, mapping=None):
     counts, prefix = Counter(), Counter()
     reasons, cases, uses = Counter(), {}, Counter()
+    direct, barriers, barrier_uses = Counter(), {}, Counter()
     targets, x86_groups = Counter(), Counter()
     functions, residual = set(), set()
     callees, hardware, debt = Counter(), Counter(), Counter()
@@ -1593,6 +1655,14 @@ def discharge(sites, work, mc, mapping=None):
         else:
             category = BARRIER if case == BARRIER else TCB
             reason = case
+        machine = None
+        if category == BARRIER:
+            machine = barriers.setdefault(barrier_shape(site), f"barrier{len(barriers)}")
+            barrier_uses[machine] += 1
+        elif isinstance(case, Case) and not case.reason and not case.kind:
+            # A canonical instruction can occur on a CFG edge as well as alone.
+            direct[name] += 1
+            machine = name + "Machine"
         if category == TCB:
             residual.add(fn)
             debt[debt_kind(site, reason)] += 1
@@ -1611,6 +1681,8 @@ def discharge(sites, work, mc, mapping=None):
             row.update(site_sha256=hashlib.sha256(key).hexdigest(), category=category, instruction=name)
             row["binary_binding"] = "MissingBinaryBinding"
             row["compiler_barrier"] = "memory" in site["clobbers"]
+            if machine:
+                row["machine_effect"] = machine
             if cfg:
                 row["cfg"] = cfg
                 if site["callbr"]:
@@ -1650,6 +1722,10 @@ def discharge(sites, work, mc, mapping=None):
             record["fault_lemma"] = "Solver.Isa.RepeatStore.fault"
         if case.asm == "mfence":
             record["machine_lemma"] = "Solver.Isa.Serialization.mfenceSim"
+        if name in direct:
+            record.update(machine_effect=name + "Machine", direct_sites=direct[name],
+                          machine_lemma=("Solver.EndToEnd.Instruction.replay" if case.arch == "x86_64"
+                                         else "Solver.Isa.Dispatch.Occurrence.armReplay"))
         if case.reason:
             record["reason"] = case.reason
         else:
@@ -1658,7 +1734,10 @@ def discharge(sites, work, mc, mapping=None):
             checks.append((name, case, data))
         evidence[name] = record
     for i in range(0, len(checks), 32):
-        check_shard(checks[i:i+32], work / f"Asm{i//32}.lean")
+        check_shard(checks[i:i+32], work / f"Asm{i//32}.lean", direct)
+    shapes = list(barriers.items())
+    for i in range(0, len(shapes), 32):
+        check_shard([], work / f"Barrier{i//32}.lean", barriers=shapes[i:i+32])
 
     def totals(c):
         return {"sites": sum(c.values()), **{k: c[k] for k in COUNTS}}
@@ -1672,7 +1751,14 @@ def discharge(sites, work, mc, mapping=None):
             "coverage": {"property": "canonical sequential instruction effect",
                          "Extracted": sum(counts.values()),
                          "LocallyCertified": sum(counts.values()) - counts[TCB],
-                         "ConditionallyMachineVerified": 0, "ClosedForProperty": 0},
+                         "ConditionallyMachineVerified": direct.total() + barrier_uses.total(),
+                         "ClosedForProperty": 0},
+            "machine": {"residual": ["binaryBinding"], "by_instruction": dict(direct),
+                        "barriers": dict(barrier_uses),
+                        "barrier_lemma": "Solver.Isa.Dispatch.Occurrence.barrierReplay",
+                        "properties": {"x86lean": "registers, memory, PC, stop, shadow and marker",
+                                       "LNSym": "fetched PC progress, error freedom and marker",
+                                       BARRIER: "compiler marker with unchanged machine state"}},
             "residual_debt": dict(debt),
             "MissingBinaryBinding": sum(counts.values()),
             "callee_obligations": dict(callees), "platform_obligations": dict(hardware),

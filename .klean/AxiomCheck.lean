@@ -1273,6 +1273,8 @@ open Lean
     ``Solver.Core.View.reducedProduct_sound,
     ``Solver.Certificate.Cutpoint.bounded,
     ``Solver.Certificate.Cutpoint.ranked,
+    ``Solver.Certificate.LinkedLeaf.decode_exact,
+    ``Solver.Certificate.LinkedLeaf.issue_exact,
     ``Solver.Certificate.LinkedLeaf.fallthrough,
     ``Solver.Certificate.LinkedLeaf.graph_trace,
     ``Solver.Certificate.LinkedLeaf.path,

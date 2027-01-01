@@ -260,6 +260,27 @@ def main():
         intact = subprocess.run(["lake", "env", "lean", out / "Writes.lean"], cwd=ROOT,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert intact.returncode == 0, intact.stdout
+        returns = report["returns"]
+        assert returns["tiers"] == dict(Extracted=range_count, LocallyCertified=4,
+                                        ConditionallyMachineVerified=4, ClosedForProperty=4)
+        returning = [json.loads(line) for line in (out / "returns.jsonl").read_text().splitlines()]
+        assert {tuple(r["symbols"]) for r in returning} == {
+            ("alias_read", "read"), ("select_value",), ("split_path",), ("early",)}
+        focused = subprocess.check_output(
+            [SOLVE, "linked", "--returns", elf, "--work-dir", work / "returns"], cwd=ROOT, text=True)
+        assert json.loads(focused)["tiers"] == returns["tiers"]
+        assert (work / "returns" / "returns.jsonl").read_bytes() == (out / "returns.jsonl").read_bytes()
+        # The same load into RSP still preserves memory but loses the continuation.
+        load = bytes.fromhex("488b4708")
+        assert image.count(load) == 1
+        elf.write_bytes(image.replace(load, bytes.fromhex("488b6708")))
+        clobbered = subprocess.check_output(
+            [SOLVE, "linked", "--returns", elf, "--work-dir", work / "clobber"], cwd=ROOT, text=True)
+        assert json.loads(clobbered)["tiers"]["ClosedForProperty"] == 3
+        stale = subprocess.run(["lake", "env", "lean", out / "Returns.lean"], cwd=ROOT,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert stale.returncode and "decide" in stale.stdout, stale.stdout
+        elf.write_bytes(image)
         pointers = report["pointers"]
         assert pointers["landing"] == dict(Extracted=6, LocallyCertified=5,
                                            ConditionallyMachineVerified=5, ClosedForProperty=5)

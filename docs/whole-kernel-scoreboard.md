@@ -36,6 +36,7 @@ inline assembly inventories.
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
+| [Bounded live return](#linked-live-returns), linked x86-64 ranges | 16,435 | 1,322 | 1,322 | 1,322 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -134,6 +135,36 @@ traversal of LLVM disassembly found 125 internal jumps reachable from the
 entry across 77 ranges, including backward jumps in 22 ranges. The other
 three contain internal jumps only outside the entry path. This traversal
 counts graph paths without testing flag feasibility.
+
+### Linked live returns
+
+The minimal image yields **1,322** ranges for which
+[LinkedReturn.replay](../solver/Solver/EndToEnd/LinkedReturn.lean) proves a
+bounded live return. Of these, 221 contain a conditional branch, 1,132 do
+work besides ENDBR64 and RET, and 50 check a prefix which is shorter than
+the function symbol. The ranges hold 8,441 instructions and the largest
+bound is 190.
+
+The graph must only move forward and must leave through RET. Instructions
+before RET are conditional branches or register operations which leave RSP
+unchanged. The caller supplies a canonical word at entry RSP after the
+image is loaded. Every execution is then bounded by the graph size and can
+be extended to completion. It ends live at that word with RSP advanced by
+eight and memory unchanged. Instruction fetch and the stack read use the
+same store.
+
+The property covers sequential execution from the entry. Caller
+reachability, translation, runtime patching, interference and execution
+after the return remain open. It adds no inline assembly or SSA credit.
+
+```sh
+.lake/build/bin/klean-solve linked --returns "$BUILD/vmlinux" --work-dir "$WORK/returns"
+```
+
+The default linked sweep reports the same property under `returns`, with
+the ledger `returns.jsonl`. The focused run on the image above wrote a
+ledger with SHA-256
+`b373ad2ad5ce9655d5cf8590dd40a1f92a9159f8185545922e8956044871cf21`.
 
 ### External conditional destinations
 

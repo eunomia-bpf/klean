@@ -1,5 +1,6 @@
 import Solver.EndToEnd.LinkedWrites
 import Solver.EndToEnd.LinkedRange
+import Solver.EndToEnd.LinkedReturn
 import Lean
 
 /-! Search over proposed instruction boundaries in fixed-address executables.
@@ -69,8 +70,12 @@ def main (args : List String) : IO Unit := do
         continue
       let linear := accept pc xs
       if linear || Solver.EndToEnd.LinkedGraph.accept pc xs then
-        let bounded := linear || Solver.EndToEnd.LinkedGraph.forwardTable
-          (Solver.EndToEnd.LinkedGraph.layout (BitVec.ofNat 64 pc) xs)
+        let g := Solver.EndToEnd.LinkedGraph.layout (BitVec.ofNat 64 pc) xs
+        let forward := Solver.EndToEnd.LinkedGraph.forwardTable g
+        let bounded := linear || forward
+        if forward && Solver.EndToEnd.LinkedGraph.accept pc xs &&
+            Solver.EndToEnd.LinkedReturn.checkReturns g then
+          IO.println (Lean.toJson (pc, "returns", xs.length, xs.map (List.map BitVec.toNat))).compress
         IO.println (Lean.toJson (pc, linear, bounded, xs.map (List.map BitVec.toNat))).compress
       else
         let body := xs.map (List.map UInt8.ofBitVec)

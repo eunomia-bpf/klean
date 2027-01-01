@@ -1,4 +1,4 @@
-"""Replay write exclusion, store footprints and scalar port exchanges in linked ELF64 files."""
+"""Replay write exclusion, store footprints, bounded returns and scalar port exchanges in linked ELF64 files."""
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
@@ -210,9 +210,49 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay_returns(elf, work):
+    """Replay only the return property from one snapshot of the executable."""
+    raw = elf.read_bytes()
+    ranges = inventory(elf)
+    spans = work / "spans.txt"
+    proposals = propose(elf, ranges, spans)[0]
+    result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
+                                      elf, spans], cwd=ROOT, text=True)
+    checked = extents(proposals)
+    returns = {}
+    for line in result.splitlines():
+        pc, (kind, (detail, chunks)) = json.loads(line)
+        if kind != "returns":
+            # Every proposal ends with one block or store row, in extent order.
+            if kind not in ("source", "landing", "range"):
+                checked[pc, sum(map(len, chunks))].pop(0)
+            continue
+        parts = list(map(bytes, chunks))
+        key = pc, checked[pc, sum(map(len, parts))][0]
+        if proposals[key] != parts:
+            raise ValueError("inconsistent return proposal")
+        returns[key] = detail, chunks
+    report = replay_symbols(elf, work, ranges, returns, "returns")
+    if elf.read_bytes() != raw:
+        raise ValueError("ELF changed during return replay")
+    report["elf_sha256"] = sha256(raw).hexdigest()
+    (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def extents(proposals):
+    """Ranges sharing an address can share a checked prefix. Rows arrive in span order."""
+    checked = defaultdict(list)
+    for (pc, size), parts in sorted(proposals.items()):
+        checked[pc, sum(map(len, parts))].append(size)
+    return checked
+
+
+def replay(elf, work, *, ports_only=False, returns_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
+    if returns_only:
+        return replay_returns(elf, work)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
@@ -230,10 +270,8 @@ def replay(elf, work, *, ports_only=False):
     pending = len(ranges) - len(proposals)
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
-    # Ranges sharing an address can share a checked prefix. Rows arrive in span order.
-    checked = defaultdict(list)
-    for (pc, size), parts in sorted(proposals.items()):
-        checked[pc, sum(map(len, parts))].append(size)
+    checked = extents(proposals)
+    returns = {}
     rows = []
     writes = {}
     ranked = {}
@@ -263,6 +301,13 @@ def replay(elf, work, *, ports_only=False):
                 if whole.pop(key) != parts or key in ranked:
                     raise ValueError("inconsistent range proposal")
                 ranked[key] = detail, chunks
+                continue
+            if kind == "returns":
+                # Precedes the block row of the same proposal.
+                key = pc, checked[pc, len(raw)][0]
+                if proposals[key] != parts or key in returns:
+                    raise ValueError("inconsistent return proposal")
+                returns[key] = detail, chunks
                 continue
             key = pc, checked[pc, len(raw)].pop(0)
             if kind == "writes":
@@ -303,8 +348,9 @@ def replay(elf, work, *, ports_only=False):
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
     conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
-    write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
-    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
+    write_report = replay_symbols(elf, work, ranges, writes, "writes")
+    range_report = replay_symbols(elf, work, ranges, ranked, "range")
+    return_report = replay_symbols(elf, work, ranges, returns, "returns")
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     port_report, exchanges = replay_ports(elf, work, ports, gates)
     instruction_fetch, port_report["translated"], interleaved = translated.replay(
@@ -315,7 +361,8 @@ def replay(elf, work, *, ports_only=False):
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
-                  range_bound=range_report, conditional_targets=conditional,
+                  range_bound=range_report, returns=return_report,
+                  conditional_targets=conditional,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -424,18 +471,20 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
                            ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
-def replay_symbols(elf, work, ranges, candidates, *, bounds):
+def replay_symbols(elf, work, ranges, candidates, kind):
     """Bind symbol claims to their executable mapping and symbol-table entry."""
-    if bounds:
-        module, stem, label = "LinkedRange", "RangeBounds", "rangeBound"
-        prop = "Sequential step bound through internal direct jumps to RET or external JMP"
-    else:
-        module, stem, label = "LinkedWrites", "Writes", "writes"
-        prop = "Sequential data write footprints through return or direct jump"
+    module, stem, label, audit, ledger, prop = {
+        "range": ("LinkedRange", "RangeBounds", "rangeBound", "range", "range-bounds",
+                  "Sequential step bound through internal direct jumps to RET or external JMP"),
+        "writes": ("LinkedWrites", "Writes", "writes", "store", "writes",
+                   "Sequential data write footprints through return or direct jump"),
+        "returns": ("LinkedReturn", "Returns", "returns", "return", "returns",
+                    "Bounded live return to the canonical entry stack word, RSP + 8, "
+                    "unchanged memory"),
+    }[kind]
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
     _, symbols = pointers.inventory(raw, {})
-    audit = "range" if bounds else "store"
     proof = work / f"{stem}.lean"
     rows = []
     with proof.open("w") as out:
@@ -452,16 +501,19 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
             segment, off, _ = text
             table, slot = symbols[key]
             name = f"{label}{len(rows)}"
-            if bounds:
-                claim = values[0]
-                details = dict(ranks=values, steps=claim)
+            if kind == "range":
+                fields = f"{chunks}, {values}, {values[0]}"
+                details = dict(ranks=values, steps=values[0])
             else:
-                claim = extent
+                fields = f"{chunks}, {values}, {extent}"
                 details = dict(stores=values)
+                if kind == "returns":
+                    fields = f"{chunks}, {extent}"
+                    details = dict(steps=values)
                 if size < extent:
                     details["extent"] = extent
             print(f"theorem {name} : Receipt binary image ⟨{table}, {slot}, {pc}, "
-                  f"{chunks}, {values}, {claim}⟩ := replay parsed ok{segment} mem{segment} "
+                  f"{fields}⟩ := replay parsed ok{segment} mem{segment} "
                   "(by decide +kernel)", file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   f'throwError "{audit} audit failed"', file=out)
@@ -470,16 +522,16 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
                              bytes=raw[off:off+size].hex(), theorem=name, residual=[], **details))
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
-    receipts = work / ("range-bounds.jsonl" if bounds else "writes.jsonl")
+    receipts = work / f"{ledger}.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(property=prop, unit="distinct nonempty STT_FUNC range",
                   receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
                              ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
-    if bounds:
+    if kind == "range":
         report["unit"] += " containing an internal direct jump"
         report["largest"] = max((r["steps"] for r in rows), default=0)
-    else:
+    elif kind == "writes":
         report["store_widths"] = Counter(w for r in rows for w in r["stores"])
     return report
 
@@ -488,6 +540,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    focus.add_argument("--returns", action="store_true", help="only replay bounded near returns")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            returns_only=args.returns)))

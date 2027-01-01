@@ -42,6 +42,7 @@ import Solver.EndToEnd.BootRelocation
 import Solver.EndToEnd.Deadlock
 import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
+import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
@@ -1333,6 +1334,12 @@ open Lean
     ``Solver.EndToEnd.LinkedPointer.store_loaded,
     ``Solver.EndToEnd.LinkedPointer.stable_of_frame,
     ``Solver.EndToEnd.LinkedPointer.batch,
+    ``Solver.EndToEnd.LinkedWrites.Action.frame,
+    ``Solver.EndToEnd.LinkedWrites.footprint_length,
+    ``Solver.EndToEnd.LinkedWrites.execution,
+    ``Solver.EndToEnd.LinkedWrites.checked,
+    ``Solver.EndToEnd.LinkedWrites.verified,
+    ``Solver.EndToEnd.LinkedWrites.replay,
     ``Solver.EndToEnd.LinkedTable.load_certified,
     ``Solver.EndToEnd.LinkedTable.table_safety,
     ``Solver.EndToEnd.LinkedTable.elf_table_safety,

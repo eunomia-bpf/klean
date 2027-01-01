@@ -24,6 +24,7 @@ inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
+| [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 295 | 295 | 295 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
@@ -108,6 +109,28 @@ a possible terminal fault. The destination has no implied contract.
 This sequential result excludes concurrent interference, translation,
 runtime patching, boot reachability, successful return and source
 correspondence. No SSA or inline site receives credit from a matching name.
+
+### Linked scalar store footprints
+
+The same executable yielded **295** complete straight-line ranges with
+at least one memory-destination MOV. Of these, 245 end in RET and 50 in
+a direct JMP. The 2,192 instructions include 723 stores, with 37 byte,
+19 word, 187 doubleword and 480 quadword writes. There are 169 ranges
+with multiple stores. All 295 remain open for write exclusion.
+
+[LinkedWrites.replay](../solver/Solver/EndToEnd/LinkedWrites.lean) checks
+the function extent, executable mapping and every byte against the ELF
+literal. The shared decoder must lift the entire partition to the proposed
+instruction chain. From a live CPU at entry, the proof constructs a trace
+through the terminal instruction on the byte machine. The step contract
+gives each store's address, width and value from the state at that step.
+All bytes outside the accumulated spans retain their initial values.
+Overlapping writes count separately, even when the stored value is unchanged.
+
+Instruction fetch uses the immutable load image at link addresses. Data
+and return-stack operands use the CPU's total virtual store. The property
+does not establish permissions, text and data coherence, successful return,
+destination behavior, boot reachability or source equivalence.
 
 ### Linked scalar port exchanges
 
@@ -609,6 +632,11 @@ The shadow summary also records the digests of the input image,
 paths and theorem names. Its SHA-256 is
 `559031fbbdaf94d511248e0c8ff3f8df31bae22cda044a3515f7328aa3512b60`.
 `summary.json` also records the digest of `LinkedReplay.lean`.
+The sweep exposes scalar store footprints under `linked.writes`. The
+standalone report uses `writes`. The ordered store widths in `writes.jsonl`
+are checked in `Writes.lean`. The receipt SHA-256 is
+`dd6541096aaf85c717cfdaeb7152f9cce1e9a74f5f0116270327fadc75bbf5ef`.
+
 The port results are in `ports.tiers` and `ports.rejected` under `linked`
 in the sweep. The standalone command writes these fields at the report
 root alongside the range results. It emits `PortReplay.lean` and

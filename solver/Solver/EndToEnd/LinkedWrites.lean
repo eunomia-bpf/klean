@@ -1,0 +1,237 @@
+import Solver.Certificate.LinkedStep
+import Solver.Certificate.LoadMap
+import Solver.Binary.MemLoop
+
+/-! Complete straight-line ranges with data stores. The instruction port
+reads immutable ELF bytes. Effective addresses and values use the current
+ISA state, including the results of all preceding stores. -/
+namespace Solver.EndToEnd.LinkedWrites
+open Solver.Core Solver.Binary Solver.Binary.Artifact Solver.Machine.Image
+open Solver.Machine.Arch.X86 Solver.Certificate.LinkedFlow X86
+
+inductive Action where
+  | scalar (dst : GPR) (s : Scalar)
+  | store (z : Size) (ea : Ea) (src : Operand)
+  | ret
+  | jump (d : Val)
+
+def Action.op : Action → X86.Op
+  | .scalar d s => s.op d
+  | .store z ea src => .mov z (.mem ea) src
+  | .ret => .ret
+  | .jump d => .jmp (.rel d)
+
+def Action.last : Action → Bool
+  | .ret | .jump .. => true
+  | _ => false
+
+def Action.valid : Action → Bool
+  | .scalar _ s => s.valid
+  | .store _ _ x => !x.isMem
+  | _ => true
+
+def classifyOp : X86.Op → Option Action
+  | .mov z (.mem ea) x => some (.store z ea x)
+  | .ret => some .ret
+  | .jmp (.rel d) => some (.jump d)
+  | op => match classify op with
+    | some (.plain d s) => some (.scalar d s)
+    | _ => none
+
+abbrev Plan := List (Action × Nat)
+
+def instructions (xs : Plan) : List Insn :=
+  xs.map fun (a, n) => .user ⟨a.op, n⟩
+
+def widths (xs : Plan) : List Nat :=
+  xs.filterMap fun (a, _) => match a with
+    | .store z .. => some z.bytes
+    | _ => none
+
+def checkPlan : Plan → Bool
+  | [] => true
+  | (a, _) :: xs => a.valid && !a.op.lockIllegal && a.last == xs.isEmpty && checkPlan xs
+
+def propose (pc : Nat) (body : Control.Body) : Option Plan := do
+  let g ← lift (layout pc body)
+  let xs ← g.mapM fun (_, op) => do
+    let .user u := op | none
+    return (← classifyOp u.op, u.len)
+  guard (checkPlan xs && !(widths xs).isEmpty)
+  return xs
+
+def Action.span (a : Action) (n : Nat) (c : Cpu) : List Val :=
+  match a with
+  | .store z ea _ => Mem.span z (ea.addr c (c.rip + BitVec.ofNat 64 n))
+  | _ => []
+
+def Action.update (a : Action) (n : Nat) (c : Cpu) : Mem :=
+  let next := c.rip + BitVec.ofNat 64 n
+  match a with
+  | .store z ea x => c.mem.writeSize z (ea.addr c next) (c.readOperand z next x)
+  | _ => c.mem
+
+def Action.run (a : Action) (n : Nat) (c : Cpu) : Cpu := X86.step ⟨a.op, n⟩ c
+
+def Action.Frame (a : Action) (n : Nat) (c b : Cpu) : Prop :=
+  b.mem = a.update n c ∧ ∀ q, q ∉ a.span n c → b.mem.read q = c.mem.read q
+
+theorem Action.frame (a : Action) (n : Nat) (c : Cpu) (live : c.stopped = false)
+    (valid : a.valid = true) (legal : a.op.lockIllegal = false) :
+    a.Frame n c (a.run n c) ∧ (a.last = false →
+      (a.run n c).rip = c.rip + BitVec.ofNat 64 n ∧ (a.run n c).stopped = false) := by
+  cases a with
+  | scalar d s =>
+    obtain ⟨same, rip, ok, _⟩ := scalar_frame d s n c live legal valid
+    exact ⟨⟨same, fun _ _ => by rw [run, op, same]⟩, fun _ => ⟨rip, ok⟩⟩
+  | store z ea x =>
+    have form : wellFormed2 (.mem ea) x = true := valid
+    simp only [op] at legal
+    simp only [Frame, run, X86.step, live, legal, Bool.false_eq_true, ite_false, op, form,
+      Bool.not_true, Cpu.writeOperand]
+    refine ⟨⟨rfl, ?_⟩, fun _ => ⟨rfl, live⟩⟩
+    intro q outside
+    let next := c.rip + BitVec.ofNat 64 n
+    let p : Transfer.Plan := ⟨.fill, z, false, ea.addr c next, 0, c.readOperand z next x⟩
+    apply Transfer.frame 1 p c.mem q
+    simpa only [Transfer.writes, List.append_nil, p, next, span] using outside
+  | ret =>
+    have same := ((LinkedBlock.Action.exit).frame n c live legal).1
+    exact ⟨⟨same, fun q _ => congrArg (fun m : Mem => m.read q) same⟩, by simp [last]⟩
+  | jump d =>
+    have same := ((LinkedBlock.Action.jump d).frame n c live legal).1
+    exact ⟨⟨same, fun q _ => congrArg (fun m : Mem => m.read q) same⟩, by simp [last]⟩
+
+def footprint : Plan → Cpu → List Val
+  | [], _ => []
+  | (a, n) :: xs, c => a.span n c ++ footprint xs (a.run n c)
+
+/-- Count every access, including overlapping and same-value writes. -/
+theorem footprint_length (xs : Plan) (c : Cpu) :
+    (footprint xs c).length = (widths xs).sum := by
+  induction xs generalizing c with
+  | nil => rfl
+  | cons head xs ih =>
+    obtain ⟨x, n⟩ := head
+    rw [footprint, List.length_append, ih]
+    cases x <;> simp [Action.span, widths]
+
+def graph (pc : Val) (xs : Plan) := chain pc (instructions xs)
+
+theorem execution {xs : Plan} {g : Graph} (ok : checkPlan xs = true)
+    (i : CpuId) (a : State) (live : xs ≠ [] → a.isa.stopped = false)
+    (sub : ∀ x ∈ graph a.isa.rip xs, x ∈ g) :
+    ∃ b, Path g i a (List.replicate xs.length .tau) b ∧
+      ∀ q, q ∉ footprint xs a.isa → b.isa.mem.read q = a.isa.mem.read q := by
+  induction xs generalizing a with
+  | nil => exact ⟨a, .done _, fun _ _ => rfl⟩
+  | cons head xs ih =>
+    obtain ⟨x, n⟩ := head
+    simp only [checkPlan, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at ok
+    obtain ⟨⟨⟨valid, legal⟩, last⟩, tail⟩ := ok
+    have alive := live (by simp)
+    obtain ⟨frame, next⟩ := x.frame n _ alive valid legal
+    have more (ne : xs ≠ []) := next (last.trans (List.isEmpty_eq_false_iff.mpr ne))
+    let b := retire a (x.run n a.isa)
+    simp only [graph, instructions, List.map_cons, chain] at sub
+    have suffix : ∀ y ∈ graph b.isa.rip xs, y ∈ g := by
+      intro y mem
+      by_cases e : xs = []
+      · simp [e, graph, instructions, chain] at mem
+      change y ∈ graph (x.run n a.isa).rip xs at mem
+      rw [(more e).1] at mem
+      exact sub y (List.mem_cons_of_mem _ mem)
+    obtain ⟨z, path, outside⟩ := ih tail b (fun ne => (more ne).2) suffix
+    rw [List.length_cons, List.replicate_succ]
+    refine ⟨z, .next (op := .user ⟨x.op, n⟩) (sub _ (List.mem_cons_self ..))
+      ⟨alive, by simp⟩ rfl path, ?_⟩
+    intro q miss
+    rw [footprint, List.mem_append, not_or] at miss
+    exact (outside q miss.2).trans (frame.2 q miss.1)
+
+def contract (p : Platform) (g : Graph) : Contract (platform p) where
+  pre _ := True
+  post _ := True
+  rely _ _ := True
+  guarantee s t := t.memory = s.memory ∧ ∃ i x n, let a : State := (s.cpus i).arch
+    (∀ j, j ≠ i → t.cpus j = s.cpus j) ∧
+    (a.isa.rip.toNat, Insn.user ⟨Action.op x, n⟩) ∈ g ∧ x.Frame n a.isa (t.cpus i).arch.isa
+  traceSafe _ := True
+
+theorem checked {pc : Val} {xs : Plan} (ok : checkPlan xs = true)
+    {addr : Nat} {op : Insn} (mem : (addr, op) ∈ graph pc xs) :
+    ∃ x n, op = .user ⟨Action.op x, n⟩ ∧ x.valid = true ∧ x.op.lockIllegal = false := by
+  induction xs generalizing pc with
+  | nil => simp [graph, instructions, chain] at mem
+  | cons head xs ih =>
+    obtain ⟨x, n⟩ := head
+    simp only [checkPlan, Bool.and_eq_true, Bool.not_eq_true'] at ok
+    simp only [graph, instructions, List.map_cons, chain, List.mem_cons] at mem
+    rcases mem with eq | tail
+    · cases eq
+      exact ⟨x, n, rfl, ok.1.1⟩
+    · exact ih ok.2 tail
+
+theorem verified {pc : Val} {xs : Plan} {code : List Slice}
+    (ok : checkPlan xs = true) (lifted : lift code = some (graph pc xs))
+    (p : Platform) (s : MachineState (platform p)) (bound : Bound code s.memory) :
+    ContractSatisfied (machine p (fromBytes code)) s (contract p (graph pc xs)) := by
+  apply Solver.Binary.verified lifted bound
+  refine ⟨trivial, ?_, fun _ _ => trivial, fun _ _ _ => trivial⟩
+  rintro u l t _ ⟨i, op, hit, live, _, rfl⟩
+  obtain ⟨x, n, rfl, valid, legal⟩ := checked ok hit
+  refine ⟨rfl, i, x, n, fun j ne => by simp [replaceCpu, ne], hit, ?_⟩
+  simp only [replaceCpu, ↓reduceIte]
+  exact (x.frame n _ live.1 valid legal).1
+
+structure Row where
+  table : Nat
+  symbol : Nat
+  pc : Nat
+  body : Control.Body
+  stores : List Nat
+
+def inspect (f : File) (text : Mapping) (r : Row) : Bool :=
+  let n := r.body.flatten.length
+  decide (text.base ≤ r.pc ∧ r.pc + n ≤ text.base + text.len) &&
+    f.function r.table r.symbol r.pc n &&
+    f.slice (text.off + (r.pc - text.base)) n == r.body.flatten &&
+    (propose r.pc r.body).any fun xs =>
+      checkPlan xs && !(widths xs).isEmpty && widths xs == r.stores &&
+      decide (lift (layout r.pc r.body) = some (graph (BitVec.ofNat 64 r.pc) xs))
+
+def Receipt (f : File) (img : Image) (r : Row) : Prop :=
+  let code := layout r.pc r.body
+  let pc := BitVec.ofNat 64 r.pc
+  parse f.bytes false = some img ∧ f.function r.table r.symbol r.pc r.body.flatten.length = true ∧
+  ∃ xs, checkPlan xs = true ∧ widths xs = r.stores ∧ widths xs ≠ [] ∧ lift code = some (graph pc xs) ∧
+    ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
+      s.memory = load img before →
+      ContractSatisfied (machine p (fromBytes code)) s (contract p (graph pc xs)) ∧
+      ∀ i, let a : State := (s.cpus i).arch
+        a.isa.rip = pc → a.isa.stopped = false →
+        (footprint xs a.isa).length = r.stores.sum ∧
+        ∃ t, Steps (machine p (fromBytes code)) s (List.replicate xs.length .tau) t ∧
+          ∀ q, q ∉ footprint xs a.isa → (t.cpus i).arch.isa.mem.read q = a.isa.mem.read q
+
+theorem replay {f : File} {img : Image} {text : Mapping} {r : Row}
+    (parsed : parse f.bytes false = some img) (valid : text.ok f)
+    (mem : text.segment f ∈ img.segments) (ok : inspect f text r = true) :
+    Receipt f img r := by
+  simp only [inspect, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Option.any_eq_true,
+    Bool.not_eq_true', List.isEmpty_eq_false_iff] at ok
+  obtain ⟨⟨⟨extent, sym⟩, bytes⟩, xs, _, ⟨⟨⟨ck, writes⟩, eq⟩, lifted⟩⟩ := ok
+  refine ⟨parsed, sym, xs, ck, eq, writes, lifted, ?_⟩
+  intro before p s loaded
+  have bound : Bound (layout r.pc r.body) s.memory := by
+    rw [loaded]
+    apply Control.bound_chunks
+    rw [fetch_slice valid mem (load_loaded (parse_check parsed) before) extent.1 extent.2, bytes]
+  refine ⟨verified ck lifted p s bound, ?_⟩
+  intro i a rip live
+  obtain ⟨b, path, outside⟩ := execution (g := graph (BitVec.ofNat 64 r.pc) xs)
+    ck i a (fun _ => live) (by rw [rip]; exact fun _ h => h)
+  obtain ⟨t, steps, last⟩ := path.steps lifted s bound rfl
+  exact ⟨by rw [footprint_length, eq], t, steps, by rw [last]; exact outside⟩
+
+end Solver.EndToEnd.LinkedWrites

@@ -1,4 +1,4 @@
-"""Replay write exclusion and scalar port exchanges in linked ELF64 files."""
+"""Replay write exclusion, store footprints and scalar port exchanges in linked ELF64 files."""
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
@@ -198,6 +198,7 @@ def replay(elf, work, *, ports_only=False):
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
     rows = []
+    writes = {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
@@ -205,10 +206,16 @@ def replay(elf, work, *, ports_only=False):
               "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
         for line in result.splitlines():
-            pc, (linear, (bounded, chunks)) = json.loads(line)
+            pc, (kind, (detail, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
             key = pc, len(raw)
+            if kind == "writes":
+                if proposals[key] != parts or key in writes:
+                    raise ValueError("inconsistent store proposal")
+                writes[key] = detail, chunks
+                continue
+            linear, bounded = kind, detail
             if proposals.pop(key) != parts:
                 raise ValueError("disassembly disagrees with executable load bytes")
             name = f"block{len(rows)}"
@@ -236,6 +243,7 @@ def replay(elf, work, *, ports_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
+    write_report = replay_writes(elf, work, ranges, writes)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     port_report, exchanges = replay_ports(elf, work, ports, gates)
     instruction_fetch, port_report["translated"] = translated.replay(
@@ -245,7 +253,7 @@ def replay(elf, work, *, ports_only=False):
     receipts = work / "linked.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-                  translated=instruction_fetch,
+                  translated=instruction_fetch, writes=write_report,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -264,6 +272,44 @@ def replay(elf, work, *, ports_only=False):
                    ConditionallyMachineVerified=len(steps), ClosedForProperty=len(steps)))
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
+
+
+def replay_writes(elf, work, ranges, candidates):
+    raw = elf.read_bytes()
+    loads, header = pointers.load_map(raw, elf)
+    _, symbols = pointers.inventory(raw, {})
+    proof = work / "Writes.lean"
+    rows = []
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedWrites\nimport Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedWrites",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 8192", *header, sep="\n", file=out)
+        for key, (stores, chunks) in candidates.items():
+            pc, size = key
+            text = pointers.locate(loads, pc, size)
+            if not text or not text[2] & 1 or key not in symbols:
+                continue
+            segment, off, _ = text
+            table, slot = symbols[key]
+            name = f"writes{len(rows)}"
+            print(f"theorem {name} : Receipt binary image ⟨{table}, {slot}, {pc}, "
+                  f"{chunks}, {stores}⟩ := replay parsed ok{segment} mem{segment} "
+                  "(by decide +kernel)", file=out)
+            print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                  'throwError "store audit failed"', file=out)
+            rows.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]),
+                             table=table, symbol=slot, offset=off, widths=list(map(len, chunks)),
+                             stores=stores, bytes=raw[off:off+size].hex(), theorem=name, residual=[]))
+    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    receipts = work / "writes.jsonl"
+    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    return dict(property="Sequential data write footprints through return or direct jump",
+                unit="distinct nonempty STT_FUNC range", receipts_sha256=digest(receipts),
+                proof_sha256=digest(proof), store_widths=Counter(w for r in rows for w in r["stores"]),
+                tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
+                           ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
 
 
 if __name__ == "__main__":

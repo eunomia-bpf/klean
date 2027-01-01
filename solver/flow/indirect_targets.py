@@ -102,11 +102,6 @@ def _globals(text):
             yield m, _prefix_tokens(m[2])
 
 
-def non_local_globals(text):
-    """Return global symbol names with non-local definitions in one LLVM IR unit."""
-    return {m[1] for m, tokens in _globals(text) if not tokens & (LOCAL_LINKAGES | {"external"})}
-
-
 @dataclass
 class FunctionSymbols:
     """Function imports, competing non-function exports and local alias edges."""

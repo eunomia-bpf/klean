@@ -61,6 +61,7 @@ import Solver.Flow.Projection
 import Solver.FlowCheck
 import Solver.Machine.DMA
 import Solver.Machine.Device.PostedOutput
+import Solver.Machine.Device.ReadyPrefix
 import Solver.Llvm.Poison
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
@@ -1322,6 +1323,8 @@ open Lean
     ``Solver.Certificate.LinkedLeaf.Verified.loaded,
     ``Solver.Certificate.LinkedLeaf.closed,
     ``Solver.Certificate.LinkedLeaf.fetch_loaded,
+    ``Solver.Machine.Device.ReadyPrefix.countP_mono,
+    ``Solver.Machine.Device.ReadyPrefix.observed_prefix,
     ``Solver.Machine.PolledOutput.observed,
     ``Solver.Machine.PolledOutput.complete,
     ``Solver.Machine.PolledOutput.output_poll,

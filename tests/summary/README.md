@@ -28,9 +28,18 @@ saves repeated edge lookups on large switches.
 
 Leading phi operands read one predecessor snapshot. Replay reduces masks,
 signed ranges and packed pointer displacements to unsigned bounds and can
-refine the taken edge of an unsigned comparison. Arithmetic checks include
+refine both edges of an unsigned comparison. Arithmetic checks include
 shift counts, wrap flags, nonzero divisors and signed division overflow.
 An exact division needs more than a nonzero divisor and stays unsupported.
+
+For unsigned division, replay divides the smallest dividend by the largest
+divisor for the lower bound and the largest dividend by the smallest divisor
+for the upper bound. A remainder is at most the dividend and strictly below
+the divisor. If the entire dividend interval lies below every divisor,
+the remainder keeps that interval. In `calls.ll`, `quotient` returns a value
+in [1, 31]. Its caller uses that value as a shift count and its remainder
+modulo 32 as a nonzero divisor. The separate `remainder` function returns
+a value in [0, 31], enough to justify a shift even for an arbitrary dividend.
 
 For OR, the bits above the highest difference between interval endpoints
 are fixed. The mask allows the differing bit and every lower bit to be
@@ -86,13 +95,27 @@ equality. Within one block it uses the signed or unsigned 64-bit offset
 order. Across blocks the embedding supplies `Rt.ptrOrder`. The default
 `false` is one replay choice and gives no evidence about address order.
 The selector proof covers both outcomes. Only integer comparisons against
-a literal can tighten the taken edge's unsigned bound.
+a literal can tighten the outgoing unsigned bounds.
 
 Standalone replay assigns each global name a symbolic nonzero pointer.
 `Rt.globalAddr` can supply actual bindings, including aliases or a null
 weak reference. The forward checker treats a global as an arbitrary
 defined word. Unsupported pointer expressions, non-integral address
 spaces and explicitly non-64-bit pointer layouts remain open.
+
+## Unsigned guards
+
+When a branch uses the immediately preceding `icmp ult` result, replay
+checks that the compared register already fits the integer width. It
+masks the literal to that width. For a threshold `k`, the true edge
+implies `x < k` and the false edge implies `x ≥ k`. An infeasible edge
+keeps a singleton at the nearest endpoint. If both edges have the same
+destination, its cut must cover both outcomes.
+
+Run `python3 tests/summary/guard_bounds.py` to replay a shift and division
+on opposite paths and a caller whose divisor comes from a phi. Comparing
+with `i8 -8` gives the false edge a lower bound of 248. The fallback value
+250 keeps the joined return interval within [248, 255].
 
 ## Pointer values across SSA choices
 

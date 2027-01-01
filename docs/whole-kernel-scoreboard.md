@@ -22,8 +22,10 @@ inline assembly inventories.
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
-| [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
+| [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
+| [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 295 | 295 | 295 |
+| [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
@@ -108,6 +110,51 @@ a possible terminal fault. The destination has no implied contract.
 This sequential result excludes concurrent interference, translation,
 runtime patching, boot reachability, successful return and source
 correspondence. No SSA or inline site receives credit from a matching name.
+
+### Linked scalar store footprints
+
+The same executable yielded **295** complete straight-line ranges with
+at least one memory-destination MOV. Of these, 245 end in RET and 50 in
+a direct JMP. The 2,192 instructions include 723 stores, with 37 byte,
+19 word, 187 doubleword and 480 quadword writes. There are 169 ranges
+with multiple stores. All 295 remain open for write exclusion.
+
+[LinkedWrites.replay](../solver/Solver/EndToEnd/LinkedWrites.lean) checks
+the function extent, executable mapping and every byte against the ELF
+literal. The shared decoder must lift the entire partition to the proposed
+instruction chain. From a live CPU at entry, the proof constructs a trace
+through the terminal instruction on the byte machine. The step contract
+gives each store's address, width and value from the state at that step.
+All bytes outside the accumulated spans retain their initial values.
+Overlapping writes count separately, even when the stored value is unchanged.
+
+Instruction fetch uses the immutable load image at link addresses. Data
+and return-stack operands use the CPU's total virtual store. The property
+does not establish permissions, text and data coherence, successful return,
+destination behavior, boot reachability or source equivalence.
+
+### Selected CPU write exclusion under interference
+
+The [interleaved replay](../solver/Solver/EndToEnd/LinkedInterleave.lean)
+checks **2,842** ranges on the same executable. The earlier straight-line
+result applies to 2,206 of them. The new graph proof also covers 636
+conditional ranges, including 204 with backward or self edges. The ranges
+coincide with the sequential row and count once per property.
+
+Lean checks the complete ELF literal, executable symbol extent and virtual
+load map, then starts execution in the loaded store. All 21,204 instruction
+spans (74,110 bytes) were also checked against LLVM disassembly. For every
+finite interleaving, the graph reproduces the trace and final state.
+Until the first RET or direct JMP the selected CPU can take another step.
+Each selected step preserves memory, including the terminal step.
+
+Outside steps may write data and change flags and registers. They must
+preserve RIP, control, liveness and every graph instruction window, and
+keep shared memory coherent with the ISA store. A back edge can revisit
+earlier bytes. `LinkedGraph.keeps_poke` proves that a byte store outside
+all windows is permitted. The result closes this restricted property only.
+It gives no bound on interleaved execution and leaves actual handler
+behavior, runtime patching, address translation and boot reachability open.
 
 ### Linked scalar port exchanges
 
@@ -237,17 +284,6 @@ This property uses link-time addresses and local ISA data. It does not
 establish instruction reachability from boot, data coherence, successful
 retirement on hardware, fault handling, runtime text patching, eventual
 delivery or software preemption balance. It gives no source-site credit.
-
-[Receipt.interleaved](../solver/Solver/EndToEnd/LinkedInterleave.lean)
-extends each of these receipts to interleaved execution. Between any two
-instructions, other steps may change data memory and registers arbitrarily
-if they keep the instruction pointer, liveness and the unexecuted bytes,
-and keep shared memory coherent with the ISA view. The remaining
-instructions can then still step without writing memory. These four
-conditions are premises. Nothing here proves them for Linux interrupt
-handlers, other processors, devices or text patching. Store buffers,
-translation and the jump destination remain outside the statement. The
-counts above are unchanged.
 
 ### Defined branch and switch selectors
 
@@ -432,12 +468,12 @@ proofs form a subset of Flow. Empty scopes have no compiled C inputs.
 | ipc | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | kernel/locking | 9 | 138 | 29 | 10 | 561 | 560 | 456 |
 | kernel/sched | 4 | 672 | 187 | 114 | 1,285 | 1,284 | 1,046 |
-| drivers | 88 | 2,386 | 286 | 280 | 1,171 | 1,167 | 698 |
+| drivers | 88 | 2,386 | 286 | 280 | 1,171 | 1,171 | 698 |
 | net | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | crypto | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | kernel/bpf | 60 | 2,544 | 676 | 570 | 2,901 | 2,891 | 2,302 |
-| Other | 459 | 7,335 | 1,593 | 1,381 | 9,949 | 9,605 | 6,445 |
-| Total | 773 | 16,979 | 3,402 | 2,757 | 22,069 | 21,677 | 15,814 |
+| Other | 459 | 7,335 | 1,593 | 1,381 | 9,949 | 9,621 | 6,445 |
+| Total | 773 | 16,979 | 3,402 | 2,757 | 22,069 | 21,697 | 15,814 |
 
 For the following four properties the local and conditional counts coincide. Only the
 defined-store property has a smaller closed count.
@@ -479,8 +515,9 @@ only through each function's first multiline `callbr` reproduces the older
 Standalone assembly files are outside this count.
 
 The old cutoff omitted 1,309 instruction receipts, 233 empty compiler
-barriers and 91 unresolved sites. Those 91 comprise 18 control-flow,
-65 ISA contract, 3 privilege and 5 interrupt obligations. Every omitted
+barriers and 91 unresolved sites. The register instruction replay later
+covers 15 of them. The remaining 76 comprise 18 control-flow,
+50 ISA contract, 3 privilege and 5 interrupt obligations. Every omitted
 site also needs binary binding. The sweep checks the two disjoint parts
 against the full stream at each tier and reconciles each part across
 subsystems. Read `callbr_partition` under `assembly` or an individual
@@ -488,9 +525,9 @@ scope for both sets of tiers and the later sites' primary debt.
 
 | Inline assembly sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| Through first `callbr` or end of function | 20,436 | 20,135 | 15,115 | 0 |
-| After first `callbr` | 1,633 | 1,542 | 699 | 0 |
-| Full stream | 22,069 | 21,677 | 15,814 | 0 |
+| Through first `callbr` or end of function | 20,436 | 20,140 | 15,115 | 0 |
+| After first `callbr` | 1,633 | 1,557 | 699 | 0 |
+| Full stream | 22,069 | 21,697 | 15,814 | 0 |
 
 **Atomic ops = 0** counts the LLVM opcodes `atomicrmw`, `cmpxchg` and `fence`.
 The sweep cross-checks these counts against Clang IR. It separately
@@ -512,7 +549,7 @@ These counts are subsets of the 22,069 sites and do not increase that total.
 | Concurrent atomicity | 3,455 | 0 | 0 | 0 |
 
 Of 12,308 sites with a memory clobber, 4,427 are empty compiler barriers,
-7,727 have instruction certificates and 154 remain unresolved. Of the
+7,735 have instruction certificates and 146 remain unresolved. Of the
 locked templates, 3,247 also carry a memory clobber. These populations
 overlap. A clobber constrains the compiler and alone cannot establish
 device visibility.
@@ -522,15 +559,15 @@ device visibility.
 | Empty memory clobber | 4,194 | 4,427 |
 | Empty register constraint | 70 | 75 |
 | Sequential x86lean | 13,776 | 14,708 |
-| System interface | 2,095 | 2,467 |
+| System interface | 2,100 | 2,487 |
 | LNSym | 0 | 0 |
-| PrivAsmTCB | 301 | 392 |
+| PrivAsmTCB | 296 | 372 |
 | Total | 20,436 | 22,069 |
 
-The assembly command and sweep agree on 21,677 locally certified sites.
-Of these, 17,250 reference 218 distinct instruction certificates. Another
+The assembly command and sweep agree on 21,697 locally certified sites.
+Of these, 17,270 reference 227 distinct instruction certificates. Another
 4,427 match one audited empty barrier template. Of 5,457 functions with
-sites, 5,242 have no residual site in the assembly command's classification.
+sites, 5,248 have no residual site in the assembly command's classification.
 
 The sweep independently rechecks site keys, lowering, canonical bytes
 and machine proofs. Of 15,814 conditional results, 11,387 direct sites
@@ -549,17 +586,31 @@ hardware ordering follows. Empty templates with input dependencies
 are excluded from this rule.
 
 The sweep reads the solver's debt assignment for each residual site.
-The first five rows partition all 392 residuals. The last row overlaps
+The first five rows partition all 372 residuals. The last row overlaps
 every category because canonical replay leaves final binary binding open.
 
 | Debt | Sites | Next obligation |
 | --- | ---: | --- |
 | ControlFlowLiftingDebt | 108 | Branching assembly and alternatives |
-| IsaContractDebt | 255 | Operand constraints, decoding and remaining instruction effects |
+| IsaContractDebt | 235 | Operand constraints, decoding and remaining instruction effects |
 | MissingInterruptSemantics | 8 | Interrupt acceptance and restore |
 | MissingPrivilegeSemantics | 10 | Privileged register effects |
 | MissingDeviceSemantics | 11 | Remaining device interactions |
 | MissingBinaryBinding | 22,069 | Link final instruction bytes, operands and relocations |
+
+### Register instructions
+
+[PlatformRegister.effect](../solver/Solver/Isa/PlatformRegister.lean)
+covers 20 sites: SERIALIZE (5), XGETBV (2), RDRAND (3), RDSEED (2),
+RDFSBASE (3), RDGSBASE (1), WRFSBASE (2), WRGSBASE (1) and STR (1).
+SERIALIZE retires only with an empty issuer store buffer. The CR4 gates,
+the canonical address check for base writes and the zeroed arithmetic
+flags of the random instructions are part of the model. Values of XGETBV,
+RDRAND, RDSEED and STR come from an external response source. Feature
+support, fault delivery, operand allocation and binary binding remain
+open, so no site gains a conditional or closed result. WBINVD and VERW
+stay residual because their effect on caches and CPU buffers is not
+modelled.
 
 ## Reproduce
 
@@ -592,8 +643,13 @@ The shadow summary also records the digests of the input image,
 
 `linked.jsonl` records addresses, symbol aliases, widths, bytes, replay
 paths and theorem names. Its SHA-256 is
-`559031fbbdaf94d511248e0c8ff3f8df31bae22cda044a3515f7328aa3512b60`.
+`71c8289079aa43df1c36151198a7336e03d45f7b03bf0090486c08dcf8883401`.
 `summary.json` also records the digest of `LinkedReplay.lean`.
+The sweep exposes scalar store footprints under `linked.writes`. The
+standalone report uses `writes`. The ordered store widths in `writes.jsonl`
+are checked in `Writes.lean`. The receipt SHA-256 is
+`dd6541096aaf85c717cfdaeb7152f9cce1e9a74f5f0116270327fadc75bbf5ef`.
+
 The port results are in `ports.tiers` and `ports.rejected` under `linked`
 in the sweep. The standalone command writes these fields at the report
 root alongside the range results. It emits `PortReplay.lean` and
@@ -606,6 +662,11 @@ as translated replay. Its SHA-256 is
 `bd8f8bbec4fc221815563b970c3a5d76ecccac2f32e7c7b138699d8b637522be`.
 `pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `1b6e9bd4ce6dbb3dfde5fb4c54d6c6ffbf534a237d987c63606d9be11688c131`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
 
+The Linux sweep reports `linked.interleaved`. The standalone report uses
+`interleaved`. Each row in `interleaved.jsonl` identifies the symbol slot,
+file offset, partition and audited theorem. Its SHA-256 is
+`32119a1b850b83b5cd543aadbd54843411f2dbf67a2fb3b5697062764504dc3a`.
+
 The translated result is under `linked.translated` in the Linux sweep and
 `translated` in the standalone report. `translated.jsonl` adds physical
 addresses, file offsets and checked symbol slots. To repeat only the Lean
@@ -616,6 +677,7 @@ DIR="$WORK/binary"
 LEANCC_ELF="$BUILD/vmlinux" lake env lean -DwarningAsError=true --root="$DIR" \
   -o "$DIR/ElfData.olean" "$DIR/ElfData.lean"
 LEAN_PATH="$DIR" lake env lean -DwarningAsError=true "$DIR/TranslatedReplay.lean"
+LEAN_PATH="$DIR" lake env lean -DwarningAsError=true "$DIR/InterleavedReplay.lean"
 ```
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass

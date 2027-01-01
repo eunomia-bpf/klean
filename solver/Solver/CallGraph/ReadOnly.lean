@@ -248,7 +248,7 @@ private theorem dma_arch {s t : DMA.State p d} (step : DMA.Step p d s l t) (c : 
   cases step <;> try rfl
   all_goals simp only [DMA.update]; split <;> simp_all
 
-theorem arch (step : Interleave (stacked p) d bind s l t) (c : CpuId) :
+theorem arch {s t : System p d} (step : Interleave p d bind s l t) (c : CpuId) :
     (t.cpus c).arch = (s.cpus c).arch := by
   cases step with
   | hardware h => exact dma_arch h c

@@ -1,4 +1,3 @@
-import Solver.Certificate.LinkedImage
 import Solver.Binary.BlockLift
 
 /-! Linked control flow on the sequential instruction port. Each cutpoint

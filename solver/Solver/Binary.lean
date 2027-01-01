@@ -1,5 +1,4 @@
-import Solver.Binary.Backward
-import Solver.Binary.SyscallStub
+import Solver.Binary.Overlap
 
 /-! Recognition proposes a parametric summary. Replay compares the entire
 instantiated instruction chain (including PC, displacement and length) with

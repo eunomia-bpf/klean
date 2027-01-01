@@ -1,3 +1,4 @@
+import Solver.Certificate.LinkedStep
 import Solver.Isa.Jit.Elf
 import Solver.Machine.Relocation
 import Solver.ThirdParty.EDSL.ELF.Format
@@ -8,97 +9,73 @@ the transition relation. A RET ends the invocation, including a faulting
 return. The data port is the ISA memory, independent of the code mapping. -/
 namespace Solver.Certificate.LinkedLeaf
 open Solver.Core Solver.Machine.Image X86
-open Solver.Isa.Jit
 
-inductive Scalar where
-  | move (w : Bool) (dst : GPR) (src : Operand)
-  | address (w : Bool) (dst : GPR) (ea : Ea)
-  | binary (w : Bool) (k : X64.Alu) (dst : GPR) (src : X64.Source)
-  | landing
-  | nop
+/-- A fall-through action carries exactly the side conditions required by
+the scalar frame proof shared with the graph checker. -/
+structure Scalar where
+  dst : GPR
+  body : LinkedFlow.Scalar
+  legal : (body.op dst).lockIllegal = false
+  valid : body.valid = true
 
-private def unlocked : Operand → Operand
-  | .mem ea => .mem { ea with lock := false }
-  | x => x
+def Scalar.op (i : Scalar) : Op := i.body.op i.dst
 
-def Scalar.op : Scalar → Op
-  | .move w d a => .mov (X64.width w) (.reg d) (unlocked a)
-  | .address w d a => .lea (X64.width w) d { a with lock := false }
-  | .binary w k d a => X64.operation (.alu w k d a)
-  | .landing => .endbr64
-  | .nop => .nop none
+/-- Select the first complete instruction before asking whether it belongs
+to the leaf fragment. In particular a store or branch ends the search. -/
+private def first (bs : List UInt8) : Option (Solver.Binary.Insn × Nat) :=
+  (List.range 15).findSome? fun k =>
+    (Solver.Binary.decode (bs.take (k+1))).map (·, k+1)
 
-private def reg (idx : Nat) := GPR.ofIndex (Fin.ofNat 16 idx)
-
-private def imm32 (xs : List UInt8) : BitVec 32 :=
-  BitVec.ofNat 32 (Solver.Machine.Relocation.number (xs.take 4))
-
-/-- Only the no-SIB forms. Mod 00 with r/m 101 is RIP-relative even
-with REX.B. The caller supplies a full 15-byte instruction window. -/
-private def operand (m rex : Nat) (xs : List UInt8) : Option (Ea × Nat) := do
-  let mode := m / 64
-  let rm := m % 8
-  guard (mode < 3 && rm != 4)
-  if mode == 0 && rm == 5 then
-    return ({ ripRel := true, disp := (imm32 xs).signExtend 64 }, 4)
-  let base := some (reg (rm + 8 * (rex % 2)))
-  match mode with
-  | 0 => return ({ base }, 0)
-  | 1 => return ({ base, disp := (← xs.head?).toBitVec.signExtend 64 }, 1)
-  | _ => return ({ base, disp := (imm32 xs).signExtend 64 }, 4)
-
-private def arithmetic (field : Nat) : Option X64.Alu :=
-  [.add, .or, .adc, .and, .sub, .xor].find? (fun k : X64.Alu => k.field == field)
-
-/-- The outer option rejects unknown encodings. The inner option
-distinguishes a near return from fall-through. -/
+/-- The outer option rejects unsupported instructions. The inner option
+distinguishes a near return from scalar fall-through. -/
 def decode (bs : List UInt8) : Option (Option Scalar × Nat) := do
   guard (bs.length == 15)
-  if bs.head? == some 0xc3 then return (none, 1)
-  if bs.head? == some 0x90 then return (some .nop, 1)
-  if bs.take 4 == [0xf3, 0x0f, 0x1e, 0xfa] then return (some .landing, 4)
-  let (rex, n, tail) := match bs with
-    | x :: xs => if x.toNat / 16 == 4 then (x.toNat, 3, xs) else (0, 2, bs)
-    | [] => (0, 2, bs)
-  let op :: modrm :: xs := tail | none
-  let w := rex.testBit 3
-  let m := modrm.toNat
-  let field := m / 8 % 8
-  let r := reg (field + 8 * (rex / 4 % 2))
-  let b := reg (m % 8 + 8 * (rex % 2))
-  if op.toNat / 8 == 23 then
-    let width := if w then 8 else 4
-    let v := Solver.Machine.Relocation.number ((modrm :: xs).take width)
-    return (some (.move w (reg (op.toNat % 8 + 8 * (rex % 2))) (.imm (BitVec.ofNat 64 v))),
-      n - 1 + width)
-  if m < 192 then
-    let (ea, size) ← operand m rex xs
-    match op with
-    | 0x8b => return (some (.move w r (.mem ea)), n + size)
-    | 0x8d => return (some (.address w r ea), n + size)
-    | _ => none
-  else
-    match op with
-    | 0x89 => return (some (.move w b (.reg r)), n)
-    | 0x8b => return (some (.move w r (.reg b)), n)
-    | 0x83 => return (some (.binary w (← arithmetic field) b (.short (← xs.head?).toBitVec)), n+1)
-    | 0x81 => return (some (.binary w (← arithmetic field) b (.imm (imm32 xs))), n+4)
-    | _ =>
-      guard (op.toNat % 8 == 1 || op.toNat % 8 == 3)
-      let (dst, src) := if op.toNat % 8 == 1 then (b, r) else (r, b)
-      return (some (.binary w (← arithmetic (op.toNat / 8)) dst (.reg src)), n)
+  let (.user ins, n) ← first bs | none
+  if ins = ⟨.ret, n⟩ then return (none, n)
+  let some (.plain d i) := LinkedFlow.classify ins.op | none
+  if h : ins = ⟨i.op d, n⟩ ∧ (i.op d).lockIllegal = false ∧ i.valid = true then
+    return (some ⟨d, i, h.2.1, h.2.2⟩, n)
+  none
 
-set_option maxHeartbeats 2000000 in
+private theorem first_exact {bs : List UInt8} {i : Solver.Binary.Insn} {n : Nat}
+    (ok : first bs = some (i, n)) :
+    0 < n ∧ n ≤ 15 ∧ Solver.Binary.decode (bs.take n) = some i := by
+  obtain ⟨pre, k, post, eq, hit, _⟩ := List.findSome?_eq_some_iff.mp ok
+  have small := List.mem_range.mp (show k ∈ List.range 15 by simp [eq])
+  simp only [Option.map_eq_some_iff, Prod.mk.injEq] at hit
+  obtain ⟨_, dec, rfl, rfl⟩ := hit
+  exact ⟨by omega, small, dec⟩
+
+/-- Every accepted fetch, including the final RET, has the same operation
+and length in the exact-slice decoder. -/
+theorem decode_exact {bs : List UInt8} {op : Option Scalar} {n : Nat}
+    (ok : decode bs = some (op, n)) :
+    0 < n ∧ n ≤ 15 ∧ Solver.Binary.decode (bs.take n) =
+      some (.user ⟨op.elim Op.ret Scalar.op, n⟩) := by
+  simp only [decode, Option.bind_eq_bind, Option.bind_eq_some_iff] at ok
+  obtain ⟨_, _, ⟨ins, k⟩, hit, ok⟩ := ok
+  obtain ⟨pos, small, exactSlice⟩ := first_exact hit
+  cases ins with
+  | trap => contradiction
+  | user ins =>
+    simp only [pure] at ok
+    split at ok
+    · next ret =>
+      obtain ⟨rfl, rfl⟩ := ok
+      rw [ret] at exactSlice
+      exact ⟨pos, small, exactSlice⟩
+    split at ok <;> try contradiction
+    split at ok <;> try contradiction
+    next eq =>
+      obtain ⟨rfl, rfl⟩ := ok
+      rw [eq.1] at exactSlice
+      exact ⟨pos, small, exactSlice⟩
+
 theorem fallthrough (i : Scalar) (n : Nat) (a : Cpu) (live : a.stopped = false) :
     let t := X86.step ⟨i.op, n⟩ a
     t.mem = a.mem ∧ t.rip = a.rip + BitVec.ofNat 64 n ∧ t.stopped = false := by
-  cases i with
-  | binary w k d src =>
-    cases k <;> cases src <;> simp only [Scalar.op, X64.operation, X64.Alu.kind, X86.step, live] <;>
-      exact ⟨rfl, rfl, live⟩
-  | move w d src =>
-    cases src <;> simp only [Scalar.op, X86.step, live] <;> exact ⟨rfl, rfl, live⟩
-  | _ => simp only [Scalar.op, X86.step, live] <;> exact ⟨rfl, rfl, live⟩
+  obtain ⟨mem, rip, alive, _⟩ := LinkedFlow.scalar_frame i.dst i.body n a live i.legal i.valid
+  exact ⟨mem, rip, alive⟩
 
 private theorem ret_mem (a : Cpu) (n : Nat) (live : a.stopped = false) :
     (X86.step ⟨.ret, n⟩ a).mem = a.mem := by
@@ -145,6 +122,18 @@ private theorem take_fetch (m : PhysicalMemory) (a k n : Nat) (h : k ≤ n) :
     cases n with
     | zero => omega
     | succ n => simp [fetch, ih _ n (by omega)]
+
+/-- A leaf step fetches exactly the instruction it executes at the current
+RIP. The remaining lookahead is outside that instruction. -/
+theorem issue_exact {s t : State} (ok : issue s = some t) :
+    ∃ i : Instr, 0 < i.len ∧ i.len ≤ 15 ∧
+      Solver.Binary.decode (fetch s.memory (cpu s).rip.toNat i.len) = some (.user i) ∧
+      cpu t = X86.step i (cpu s) := by
+  simp only [issue, Option.bind_eq_bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at ok
+  obtain ⟨_, _, ⟨op, n⟩, dec, rfl⟩ := ok
+  obtain ⟨pos, len, same⟩ := decode_exact dec
+  rw [take_fetch _ _ _ _ len] at same
+  exact ⟨⟨op.elim Op.ret Scalar.op, n⟩, pos, len, same, by simp [cpu, retire]⟩
 
 private theorem drop_fetch (m : PhysicalMemory) (a k n : Nat) :
     (fetch m a n).drop k = fetch m (a+k) (n-k) := by

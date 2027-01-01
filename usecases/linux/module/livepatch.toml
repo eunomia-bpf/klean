@@ -29,3 +29,16 @@ interrupts = [
 ]
 transfers = ["submit", "submit", "complete", "complete"]
 posted = ["write", "readback"]
+
+# Hypothetical mixed execution. The first CPU switches during remote service.
+[cutover]
+profile = "device"
+cpus = [0, 1]
+ack = "patch_checkpoint"
+events = [
+    ["irqDeliver", 1, 41], ["irqDeliver", 1, 42],
+    ["fence", 0, "dmaWmb"], ["ack", 0],
+    ["memWrite", 1, "normal", 4096, 1, 1, "none"],
+    ["irqReturn", 1, 42], ["irqReturn", 1, 41],
+    ["fence", 1, "dmaWmb"], ["ack", 1],
+]

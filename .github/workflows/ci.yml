@@ -8,13 +8,49 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  pick-runner:
+    uses: ./.github/workflows/pick-runner.yml
+    with:
+      hosted: ubuntu-latest
+      jobs: 1
+
   build:
-    runs-on: ubuntu-latest
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v4
+      - name: Cache elan toolchain, Lake packages, and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            .lake/packages
+            .lake/build
+          key: lean4-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-${{ github.sha }}
+          restore-keys: |
+            lean4-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-
+            lean4-${{ runner.os }}-${{ hashFiles('lean-toolchain') }}-
+      - name: Ensure build tools (self-hosted VM runners)
+        if: runner.environment == 'self-hosted'
+        run: |
+          NEED=()
+          command -v clang >/dev/null 2>&1 || NEED+=(clang)
+          command -v gcc >/dev/null 2>&1 || NEED+=(gcc g++)
+          command -v python3 >/dev/null 2>&1 || NEED+=(python3)
+          command -v curl >/dev/null 2>&1 || NEED+=(curl ca-certificates)
+          command -v zstd >/dev/null 2>&1 || NEED+=(zstd)
+          if [ "${#NEED[@]}" -gt 0 ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends "${NEED[@]}"
+          fi
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
       - name: Install elan
         run: |
-          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build klean
         run: lake build
@@ -66,11 +102,14 @@ jobs:
           test -f KleanBundle/Hex/HexProg.lean
           grep -q 'add_u32' .klean/Specs.lean
           python3 -c 'import json; m=json.load(open(".klean/manifest.json")); assert any(d["path"]=="fn:add_u32" for d in m["deps"]); assert "add_one" in m["assumed"]'
+      - name: Simulation contract transfer checks
+        run: lake env lean -DwarningAsError=true tests/refinement/Simulation.lean
       - name: LLVM SSA backend (extract + differential)
         run: |
           python3 extractor/llvm/extract.py --help >/dev/null
           python3 solver/flow/solve.py --help >/dev/null
           python3 usecases/linux/ci/smoke.py --lean
+          PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 usecases/musl/ci/smoke.py
           python3 tests/llvm/diff_check.py /tmp/klean-llvm-diff
           python3 tests/llvm/symbolic_check.py /tmp/klean-llvm-symbolic
           python3 tests/llvm/ub_check.py /tmp/klean-llvm-ub
@@ -78,12 +117,16 @@ jobs:
           python3 tests/llvm/equiv_check.py /tmp/klean-llvm-equiv
           python3 tests/llvm/protocol_check.py
           python3 tests/llvm/ram_check.py /tmp/klean-llvm-ram
-      - name: LLVM range certificates
-        run: lake env lean -DwarningAsError=true tests/llvm/Range.lean
+      - name: Private memory separation
+        run: lake env lean -DwarningAsError=true tests/llvm/Private.lean
       - name: Flow CFG checks
         run: lake env lean tests/flow/check.lean
+      - name: Grace period checks
+        run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks
         run: lake env lean -DwarningAsError=true tests/compose/RelyGuarantee.lean
+      - name: Layered component refinement checks
+        run: lake env lean -DwarningAsError=true tests/compose/Layers.lean
       - name: Linked image entry composition
         run: lake env lean -DwarningAsError=true tests/boot/check.lean
       - name: Entry code write protection

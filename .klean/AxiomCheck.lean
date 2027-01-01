@@ -3,6 +3,7 @@ import Solver.Core
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
+import Solver.EndToEnd.Quiescence
 import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
@@ -11,7 +12,9 @@ import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
 import Solver.EndToEnd.CallFrame
+import Solver.EndToEnd.Simulation
 import Solver.EndToEnd.RelyGuarantee
+import Solver.EndToEnd.Layers
 import Solver.EndToEnd.Boot
 import Solver.EndToEnd.BootWrites
 import Solver.EndToEnd.CallResource
@@ -25,15 +28,18 @@ import Solver.EndToEnd.DefinedStores
 import Solver.EndToEnd.AccessOrder
 import Solver.EndToEnd.Flow
 import Solver.EndToEnd.Dispatch
+import Solver.Flow.Projection
 import Solver.FlowCheck
 import Solver.Machine.DMA
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Llvm.Loop
+import Solver.Llvm.Private
 import Solver.Llvm.Summary
 import Solver.Llvm.Range
 import Solver.Llvm.Buffer
 import Solver.Llvm.Symbolic.Ram
+import Solver.Llvm.Symbolic.Transmit
 import Solver.Llvm.Symbolic.RamLoop
 import Solver.Llvm.Equiv
 import Solver.Llvm.Symbolic.Store
@@ -53,6 +59,7 @@ import Solver.Isa.Arm
 import Solver.Isa.Transfer
 import Solver.Isa.System
 import Solver.Isa.Refinement
+import Solver.Isa.Broadcast
 import Solver.Isa.Serialization
 import Solver.Isa.Descriptor
 import Solver.Isa.Interruptible
@@ -71,11 +78,26 @@ import EnvSpec.Asm
 import EnvSpec.Flow
 import EnvSpec.FlowScan
 import Solver.ThirdParty
+import Solver.Certificate.FlowOwnership
 open Lean
 
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
+    ``Solver.EndToEnd.Quiescence.Run.of_steps,
+    ``Solver.EndToEnd.Quiescence.Run.steps,
+    ``Solver.EndToEnd.Quiescence.Run.invariant,
+    ``Solver.EndToEnd.Quiescence.Run.append,
+    ``Solver.EndToEnd.Quiescence.Cache.drained,
+    ``Solver.EndToEnd.Quiescence.Cache.absent,
+    ``Solver.EndToEnd.Quiescence.revoked_revokeRegion,
+    ``Solver.EndToEnd.Quiescence.revoked_step,
+    ``Solver.EndToEnd.Quiescence.tlb,
+    ``Solver.EndToEnd.Quiescence.iotlb,
+    ``Solver.EndToEnd.Quiescence.refs,
+    ``Solver.EndToEnd.Quiescence.pins,
+    ``Solver.EndToEnd.Quiescence.isolated_after_grace,
+    ``Solver.EndToEnd.Quiescence.no_access_after_grace,
     ``Solver.Core.CpuRule.interleaveSim,
     ``Solver.Machine.Arch.X86.Halt.waiting,
     ``Solver.Machine.Arch.X86.Halt.sti_hlt_wake,
@@ -151,6 +173,10 @@ open Lean
     ``Solver.Isa.FaultMove.resume,
     ``Solver.Isa.FaultMove.effect,
     ``Klean.Flow.balanceStepK_release_sound,
+    ``Klean.Flow.certified_entry,
+    ``Klean.Flow.certified_next,
+    ``Klean.Flow.flow_projection_sound,
+    ``Klean.Flow.flow_projection_safety,
     ``Klean.FlowCheck.nested_release_preserves_outer,
     ``Klean.FlowCheck.nested_release_balanced,
     ``Klean.FlowCheck.nested_overrelease_rejected,
@@ -168,6 +194,10 @@ open Lean
     ``Solver.EndToEnd.RelyGuarantee.Component.pullback,
     ``Solver.EndToEnd.RelyGuarantee.family_satisfied,
     ``Solver.EndToEnd.RelyGuarantee.discharge_family,
+    ``Solver.EndToEnd.RelyGuarantee.Run.sound,
+    ``Solver.EndToEnd.RelyGuarantee.Component.stable_star,
+    ``Solver.EndToEnd.RelyGuarantee.Refines.component,
+    ``Solver.EndToEnd.RelyGuarantee.Refines.project,
     ``Solver.EndToEnd.CallFrame.preserve,
     ``Solver.EndToEnd.CallFrame.verified,
     ``Solver.EndToEnd.CallFrame.effects,
@@ -234,6 +264,17 @@ open Lean
     ``Solver.Isa.Retirement.refine,
     ``Solver.Isa.Retirement.x86Sim,
     ``Solver.Isa.Retirement.armSim,
+    ``Solver.Machine.Arch.X86.Broadcast.Request.covers_iff,
+    ``Solver.Machine.Arch.X86.Broadcast.launch,
+    ``Solver.Machine.Arch.X86.Broadcast.issue_preserves,
+    ``Solver.Machine.Arch.X86.Broadcast.response_preserves,
+    ``Solver.Isa.Broadcast.effect,
+    ``Solver.Isa.Broadcast.simulation,
+    ``Solver.Isa.Broadcast.protected_steps,
+    ``Solver.Isa.Broadcast.sync_step,
+    ``Solver.Isa.Broadcast.completed,
+    ``Solver.Isa.Jit.Backend.vmStep,
+    ``Solver.Isa.Jit.Backend.interleavedVmSim,
     ``Solver.Isa.Serialization.memorySim,
     ``Solver.Isa.Serialization.cpuidSim,
     ``Solver.Isa.Serialization.cpuid_step,
@@ -329,6 +370,28 @@ open Lean
     ``Klean.Llvm.Symbolic.signed_cast,
     ``Klean.Llvm.Symbolic.unsigned_cast,
     ``Klean.Llvm.Symbolic.byte,
+    ``Klean.Llvm.Mem.writeByte_spec,
+    ``Klean.Llvm.Mem.writeByte_some,
+    ``Klean.Llvm.Mem.storeLE_spec,
+    ``Klean.Llvm.Mem.storeLE_some,
+    ``Klean.Llvm.Mem.loadLE_congr,
+    ``Klean.Llvm.Mem.loadLE_storeLE_same,
+    ``Klean.Llvm.Mem.loadLE_storeLE_apart,
+    ``Klean.Llvm.Mem.hasPoison_iff,
+    ``Klean.Llvm.Mem.hasPoison_storeLE_same,
+    ``Klean.Llvm.Mem.hasPoison_storeLE_apart,
+    ``Klean.Llvm.Mem.alloc_wf,
+    ``Klean.Llvm.Mem.alloc_size,
+    ``Klean.Llvm.Mem.alloc_readByte,
+    ``Klean.Llvm.Mem.alloc_marked,
+    ``Klean.Llvm.Mem.loadLE_alloc,
+    ``Klean.Llvm.Mem.lt_next,
+    ``Klean.Llvm.applyInstr_wf,
+    ``Klean.Llvm.runBlock_wf,
+    ``Klean.Llvm.store_writes,
+    ``Klean.Llvm.load_after_store,
+    ``Klean.Llvm.load_after_poison,
+    ``Klean.Llvm.load_across_store,
     ``Klean.Llvm.Range.binop_sound,
     ``Klean.Llvm.Range.operand_sound,
     ``Klean.Llvm.Range.value_sound,
@@ -437,6 +500,11 @@ open Lean
     ``Klean.Llvm.funnel_rotate,
     ``Klean.Llvm.extremum_value,
     ``Klean.Llvm.extremum_toNat,
+    ``Klean.Llvm.Rt.project_setPair,
+    ``Klean.Llvm.OverflowOp.propagate,
+    ``Klean.Llvm.OverflowOp.flagged,
+    ``Klean.Llvm.OverflowOp.recover,
+    ``Klean.Llvm.Effect.next_checked,
     ``Klean.Llvm.ScalarOp.propagate,
     ``Klean.Llvm.ScalarOp.abs_poison,
     ``Klean.Llvm.Effect.next_scalar,
@@ -493,6 +561,18 @@ open Lean
     ``Solver.Machine.DMA.Drain.check_sound,
     ``Solver.Machine.DMA.Drain.check_iff,
     ``Solver.Machine.DMA.Drain.drained_dma,
+    ``Solver.Machine.DMA.Transmit.Ready.identify,
+    ``Solver.Machine.DMA.Transmit.step_progress,
+    ``Solver.Machine.DMA.Transmit.check_sound,
+    ``Solver.Machine.DMA.Transmit.hardware,
+    ``Solver.Machine.DMA.Transmit.bank_data,
+    ``Solver.Machine.DMA.Transmit.pin_sound,
+    ``Solver.Machine.DMA.Transmit.bank_schedule,
+    ``Solver.Machine.DMA.Transmit.check_schedule,
+    ``Klean.Llvm.Symbolic.Transmit.projection,
+    ``Klean.Llvm.Symbolic.Transmit.machine_path,
+    ``Klean.Llvm.Symbolic.Transmit.bank_path,
+    ``Klean.Llvm.Symbolic.Transmit.reclaim,
     ``Klean.Llvm.Effect.Hardware.queue_projection,
     ``Klean.Llvm.Effect.Hardware.drain_iff,
     ``Klean.Llvm.Effect.Hardware.drained_of_check,
@@ -517,11 +597,23 @@ open Lean
     ``Solver.Machine.Memory.Snapshot.advance_bound,
     ``Solver.Machine.Memory.Snapshot.at_prefix,
     ``Solver.Machine.Memory.Snapshot.protected_byte,
+    ``Klean.Lifecycle.Readback.scan_prefix,
+    ``Klean.Lifecycle.Readback.scan_sound,
+    ``Klean.Lifecycle.Readback.sound,
+    ``Klean.Lifecycle.Readback.contract_satisfied,
+    ``Klean.Llvm.readback_refinement,
     ``Klean.Lifecycle.Reclamation.preserve,
     ``Klean.Lifecycle.Snapshot.frozen,
     ``Klean.Lifecycle.Snapshot.sound,
     ``Klean.Llvm.interleaved_hardware,
     ``Klean.Llvm.snapshot_refinement,
+    ``Solver.Machine.Interrupt.Service.normal_of_filter,
+    ``Solver.Machine.Memory.Region.fold_subset,
+    ``Solver.Machine.Memory.Region.localDrain_sound,
+    ``Klean.Lifecycle.Cutover.check_sound,
+    ``Klean.Llvm.Cutover.step_iff,
+    ``Klean.Llvm.Cutover.suffix_iff,
+    ``Klean.Llvm.Cutover.refinement,
     ``Klean.Lifecycle.region_retirement,
     ``Klean.Llvm.region_refinement,
     ``Klean.Llvm.Equiv.concrete,
@@ -579,6 +671,12 @@ open Lean
     ``Solver.EndToEnd.PreservesSteps.reaches,
     ``Solver.EndToEnd.PreservesSteps.satisfied,
     ``Solver.EndToEnd.PreservesSteps.discharge,
+    ``Solver.EndToEnd.Simulation.reachable_image,
+    ``Solver.EndToEnd.Simulation.satisfied,
+    ``Solver.EndToEnd.Simulation.satisfied_observed,
+    ``Solver.EndToEnd.Simulation.ofReachable,
+    ``Solver.EndToEnd.Simulation.ofReachable_start,
+    ``Solver.EndToEnd.Simulation.discharge_refinement,
     ``Solver.Machine.Transaction.choice_step,
     ``Solver.Machine.Transaction.Publication.stores_trace,
     ``Solver.Machine.Transaction.Publication.projection,
@@ -940,7 +1038,29 @@ open Lean
     ``EDSL.ELF.segment_inside_pages,
     ``EDSL.ELF.install_preserves_existing,
     ``EDSL.WordMath.countInvariant_increment32,
-    ``Klean.Llvm.refines_addFn_drop_nsw]
+    ``Klean.Llvm.refines_addFn_drop_nsw,
+    ``Iris.OFE.eq_dist,
+    ``Iris.fixpoint_unique,
+    ``Iris.ORA.validN_op_right,
+    ``Iris.LocalUpdate.op_frame,
+    ``Iris.Update.op,
+    ``Iris.BI.sep_assoc,
+    ``Iris.BI.wand_frame_right,
+    ``Iris.bupd_frame_right,
+    ``Iris.UPred.ownM_op,
+    ``Iris.UPred.ownM_valid,
+    ``Iris.UPred.pure_soundness,
+    ``Iris.UPred.later_soundness,
+    ``Iris.UPred.ownM_update_frame,
+    ``UPred.bupd_soundness,
+    ``MachCSL.kapply_gen,
+    ``MachCSL.kperm_base,
+    ``MachCSL.kperm_step,
+    ``MachCSL.iOwn_alloc_same_name,
+    ``Solver.Certificate.FlowOwnership.snapshot_updates,
+    ``Solver.Certificate.FlowOwnership.snapshot_exclusive,
+    ``Solver.Certificate.FlowOwnership.verified,
+    ``Solver.Certificate.FlowOwnership.refined]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} generic solver statements)"

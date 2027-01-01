@@ -350,6 +350,30 @@ theorem rejectReturn (p : Solver.Core.Platform) (cfg : Config) (a : State)
   intro h
   cases bad.symm.trans h.2.2.2.2
 
+open Solver.Core Solver.Isa Solver.Machine.Arch.X86.Broadcast in
+theorem broadcastTrace {p : Platform} (cfg : Policy p) (sites : Broadcast.Sites)
+    (table : Jit.Expansion.X64.Table) (checked : (Jit.Expansion.X64.mixed (base p)).Checked table)
+    (s u t : World p) (start finish : EnvSpec.Asm.Site) (i j : CpuId) (x : VirtAddr)
+    (tr : Trace) (target : j < cfg.count)
+    (hit : cfg.selects (request (s.cpus i).arch) j x = true) :
+    let cpu := ((s.cpus i).arch : Solver.Machine.Arch.X86.State).isa
+    let M := CpuRule.interleave ((Jit.Expansion.X64.mixed (base p)).actual table)
+      (Broadcast.hardware cfg sites table)
+    Broadcast.bound sites table cpu.rip .invlpgb start →
+    Jit.X64.fetch cpu 3 = Code.invlpgb.bytes → ready cfg s i .invlpgb →
+    Steps M (issue cfg s i .invlpgb) tr u →
+    Broadcast.bound sites table ((u.cpus i).arch : Solver.Machine.Arch.X86.State).isa.rip
+      .tlbsync finish →
+    M.step u (.vis (.fence i .compilerBarrier)) t →
+    Steps M s (marker start i :: (tr ++ [.vis (.fence i .compilerBarrier)])) t ∧
+      ((t.cpus j).tlb : Solver.Machine.Arch.X86.Tlb) x = none ∧ cfg.drained u i := by
+  intro cpu M first fetch ok path last sync
+  have launch := (Broadcast.effect .invlpgb rfl).2 cfg sites table start s i
+    (id : X86.GPR → X86.GPR) id first fetch ok
+  exact ⟨.step (Or.inr launch.1) (path.trans (.single sync)),
+    Broadcast.completed cfg sites table (Jit.Expansion.X64.mixed (base p))
+      checked (fun _ => rfl) target hit path last sync⟩
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
@@ -357,7 +381,8 @@ open Lean in
       ``recover, ``jitProgress, ``jitTrace, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
       ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace,
       ``shortIdt, ``noEarlyFence, ``armInterruptTrace, ``maskedHalt, ``armPair, ``writeKey,
-      ``counterTrace, ``refusedWrite, ``setGeneralDetect, ``armSequence, ``noPartialStore, ``assemblyFetch] do
+      ``counterTrace, ``refusedWrite, ``setGeneralDetect, ``armSequence, ``noPartialStore, ``assemblyFetch,
+      ``broadcastTrace] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

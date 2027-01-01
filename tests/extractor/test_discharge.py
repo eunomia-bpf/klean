@@ -327,6 +327,37 @@ class DischargeTest(unittest.TestCase):
         self.assertTrue(edge["compiler_barrier"])
         self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
 
+    def test_broadcast_translation(self):
+        launch, sync = extract("""call void asm sideeffect ".byte 0x0f,0x01,0xfe", "{ax},{cx},{dx}"(i64 0, i32 %v, i32 0)
+  call void asm sideeffect "tlbsync", "~{memory}"()""")
+        invalid = [dict(launch, operands=["i32 0", "i32 %v", "i32 0"]),
+                   dict(launch, constraints="{ax},{dx},{cx}"),
+                   dict(launch, text="invlpgb; tlbsync"),
+                   dict(sync, text=".byte 0xf, 0x1, 0xff, 0x90"),
+                   dict(sync, flags=[]), dict(sync, operands=["i32 0"])]
+        rows = [launch, sync, dict(launch, text="invlpgb"),
+                dict(sync, text=".byte 0xf, 0x1, 0xff"), *invalid]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["certificates"], 2)
+            self.assertEqual(report["platform_obligations"], {"invlpgb": 2, "tlbsync": 2})
+            self.assertEqual(report["coverage"]["LocallyCertified"], 4)
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            self.assertEqual(report["MissingBinaryBinding"], len(rows))
+            self.assertTrue(all(r["category"] == D.TCB for r in index[4:]))
+            self.assertEqual(index[4]["debt"], "MissingPrivilegeSemantics")
+            for row, code, marker in zip(index[:4], ["0f01fe", "0f01ff"] * 2, [False, True] * 2):
+                proof = report["instructions"][row["instruction"]]
+                self.assertEqual(proof["bytes"], code)
+                self.assertEqual(proof["machine_lemma"], "Solver.Isa.Broadcast.effect")
+                edge, = row["cfg"]
+                self.assertEqual(edge["compiler_barrier"], marker)
+                self.assertEqual(edge["completion"], "issuer" if marker else "asynchronous")
+
     def test_protection_key_registers(self):
         read, write = extract(r"""%a = call { i32, i32 } asm sideeffect "rdpkru", "={ax},={dx},{cx}"(i32 0)
   call void asm sideeffect "wrpkru", "{ax},{cx},{dx},~{memory}"(i32 %v, i32 0, i32 0)""")

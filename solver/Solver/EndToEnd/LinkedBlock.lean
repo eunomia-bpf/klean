@@ -4,7 +4,8 @@ import Solver.Binary.BlockLift
 import Solver.Certificate.LinkedStep
 
 /-! A sequential x86-64 invocation, from a linked virtual address through
-the first return or direct jump. Instruction lengths are proposals. Each
+the first return or direct or indirect near jump. An indirect jump's
+destination has no contract. Instruction lengths are proposals. Each
 step fetches from the same byte store used by operands and the return stack.
 Failed decoding permits arbitrary changes. -/
 namespace Solver.EndToEnd.LinkedBlock
@@ -33,6 +34,8 @@ inductive Action where
   | nop (src : Option Operand)
   | exit
   | jump (disp : Val)
+  | indirect (target : Operand)
+  | probe (z : Size) (ea : Ea) (index : Val)
 
 def Action.op : Action → Op
   | .landing => .endbr64
@@ -55,9 +58,11 @@ def Action.op : Action → Op
   | .nop x => .nop x
   | .exit => X64.operation .exit
   | .jump d => .jmp (.rel d)
+  | .indirect o => .jmp (.indirect o)
+  | .probe z ea n => .bit .bt z (.mem ea) (.imm n)
 
 def Action.terminal : Action → Bool
-  | .exit | .jump _ => true
+  | .exit | .jump _ | .indirect _ => true
   | _ => false
 
 /-- Restrict the shared decoder to the register-only write fragment.
@@ -89,6 +94,10 @@ def classify : Op → Option Action
   | .nop x => some (.nop x)
   | .ret => some .exit
   | .jmp (.rel d) => some (.jump d)
+  | .jmp (.indirect o) => some (.indirect o)
+  -- Only the immediate bit number: a register offset can address outside the
+  -- operand and halt on a non-canonical byte.
+  | .bit .bt z (.mem ea) (.imm n) => some (.probe z ea n)
   | _ => none
 
 /-- Both graph and block use the same prefix policy and exact-slice check. -/
@@ -179,6 +188,10 @@ theorem Action.frame (a : Action) (n : Nat) (s : Cpu) (live : s.stopped = false)
   | jump d =>
     simp only [op, Cpu.setRipChecked, terminal, Bool.true_eq_false, false_implies, and_true]
     split <;> cases h : s.ms <;> simp [Cpu.halt, h]
+  | indirect o =>
+    simp only [op, Cpu.setRipChecked, terminal, Bool.true_eq_false, false_implies, and_true]
+    split <;> cases h : s.ms <;> simp [Cpu.halt, h]
+  | probe z ea n => exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
 
 abbrev Block := List Bytes
 

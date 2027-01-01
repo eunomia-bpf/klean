@@ -35,6 +35,13 @@ def inventory(elf):
     return ranges
 
 
+def indirect_jump(part):
+    """Near JMP r/m64 (FF /4), after an optional NOTRACK and REX."""
+    i = int(part[:1] == b"\x3e")
+    i += int(len(part) > i and 0x40 <= part[i] <= 0x4f)
+    return len(part) > i + 1 and part[i] == 0xff and part[i + 1] >> 3 & 7 == 4
+
+
 def propose(elf, ranges, path, *, entries_only=False):
     # Disassembly only selects candidate spans and entry operands. Lean rechecks them.
     insns = {}
@@ -88,7 +95,7 @@ def propose(elf, ranges, path, *, entries_only=False):
                 addr += len(part)
                 # A conditional edge may skip an earlier return or jump.
                 branched |= conditional
-                if (prefix is None and part[0] in (0xc3, 0xe9, 0xeb)
+                if (prefix is None and (part[0] in (0xc3, 0xe9, 0xeb) or indirect_jump(part))
                         and (addr == end or not branched and addr < end)):
                     prefix = len(parts)
             # Preserve the first-transfer prefix for existing properties.
@@ -405,7 +412,8 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
                 print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{selected} do "
                       'throwError "axiom audit failed"', file=out)
                 extra.update(selected_theorem=selected, selected_steps=len(parts))
-            end = "return" if parts[-1] == b"\xc3" else "direct_jump"
+            end = ("return" if parts[-1] == b"\xc3" else
+                   "indirect_jump" if indirect_jump(parts[-1]) else "direct_jump")
             payload = len(parts) - 1 - int(parts[0] == bytes.fromhex("f30f1efa"))
             if not linear:
                 end = "conditional_graph"

@@ -171,7 +171,8 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     let a ← modRM seg rex src ys
     if op == 0xba then
       let kind ← [BitKind.bt, .bts, .btr, .btc][a.digit - 4]?
-      guard (a.digit ≥ 4 && !a.rm.isMem)
+      -- Memory BT only reads. The read-modify-write forms stay rejected.
+      guard (a.digit ≥ 4 && (a.digit == 4 || !a.rm.isMem))
       return .bit kind sz a.rm (.imm (← field 1 a.rest false))
     guard a.rest.isEmpty
     if set then return .setcc (condition op) a.rm

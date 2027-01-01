@@ -88,10 +88,35 @@ zero_fill: .zero 1
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
 
 
+def check_jumps_and_probes(work):
+    """Indirect jumps end a range. Only immediate memory bit tests are admitted."""
+    source, elf, out = work / "probes.S", work / "probes", work / "probed"
+    cases = {
+        "through_register": "movq (%rdi), %rax; jmp *%rax",
+        "through_high_register": "jmp *%r11",
+        "through_memory": "jmp *8(%rdi,%rsi,8)",
+        "immediate_bit": "btl $3, (%rsi); btq $63, 8(%rsi); ret",
+        "register_bit": "btl %eax, (%rsi); ret",
+        "set_bit": "btsl $3, (%rsi); jmp *%rax",
+        "indirect_call": "call *%rax; ret",
+    }
+    source.write_text(".text\n.globl through_register\n" + "".join(
+        f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
+        for name, body in cases.items()))
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,through_register", source, "-o", elf],
+                   check=True)
+    subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out], cwd=ROOT, text=True)
+    rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
+    assert {row["symbols"][0]: row["exit"] for row in rows} == {
+        "through_register": "indirect_jump", "through_high_register": "indirect_jump",
+        "through_memory": "indirect_jump", "immediate_bit": "return"}, rows
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         check_range_bounds(work)
+        check_jumps_and_probes(work)
         elf = work / "image"
         source = work / "ranges.S"
         transfers = []

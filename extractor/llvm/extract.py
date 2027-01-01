@@ -596,6 +596,10 @@ def flow_operand(piece, abi, ty=None):
     return read_val(piece, 0)[0][0]
 
 
+# Before LLVM 19 debug records were calls. They have no runtime effect.
+DEBUG_CALL = re.compile(r"(?:tail )?call void @llvm\.dbg\.(?:value|declare|assign|label)\(")
+
+
 def parse_one_insn(text, triple="", *, abi=None):
     """Parse one instruction (all continuation lines joined). Returns dict or None."""
     s = " ".join(x.strip() for x in text.split("\n"))
@@ -605,7 +609,7 @@ def parse_one_insn(text, triple="", *, abi=None):
     if m:
         result = m.group(1)
         s = m.group(2)
-    if s.startswith("#dbg") or s.startswith(";") or not s:
+    if s.startswith("#dbg") or s.startswith(";") or not s or DEBUG_CALL.match(s):
         return None
     flags = s.split()
     kw = flags[0]

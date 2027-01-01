@@ -20,25 +20,38 @@ private def candidate (img : Image) (pc : Nat) (widths : List Nat) : Option Bloc
   guard rest.isEmpty
   return xs
 
-/-- Propagate ranks from exits in waves. Unresolved nodes keep rank zero.
-The emitted proof rechecks the proposed ranks against every decoded edge. -/
+open Solver.EndToEnd.LinkedGraph Solver.EndToEnd.LinkedRange X86 in
+/-- Visit both arms of every branch from entry. Zero in the cache marks a
+pending visit, so a back edge rejects the proposal. Shared tails are ranked once. -/
+private def visit (e : Extent) (spans : Std.HashMap Val Bytes)
+    (pc : Val) (cache : Std.HashMap Val Nat) : Nat → Option (Std.HashMap Val Nat)
+  | 0 => none
+  | fuel + 1 => do
+    if let some n := cache[pc]? then
+      guard (n != 0)
+      return cache
+    let b ← spans[pc]?
+    let a ← decodeNode b
+    let next := pc + BitVec.ofNat 64 b.length
+    let targets : List Val := match a with
+      | .branch _ d => [next, next + d]
+      | .scalar _ => if a.done then (internal e next a).toList else [next]
+    let mut seen := cache.insert pc 0
+    let mut height := 0
+    for dst in targets do
+      seen ← visit e spans dst seen fuel
+      height := max height (seen.getD dst 0)
+    return seen.insert pc (height + 1)
+
+open Solver.EndToEnd.LinkedGraph Solver.EndToEnd.LinkedRange in
 private def rangeRanks (pc : Nat) (xs : Block) : Option (List Nat) := do
-  let e : Solver.EndToEnd.LinkedRange.Extent := ⟨pc, xs.flatten.length⟩
-  let g := Solver.EndToEnd.LinkedGraph.layout (BitVec.ofNat 64 pc) xs
-  guard (Solver.EndToEnd.LinkedGraph.accept pc xs && Solver.EndToEnd.LinkedRange.hasJump e g)
-  let mut ns := List.replicate g.length 0
-  for k in [:g.length] do
-    let r := Solver.EndToEnd.LinkedRange.ranks g ns
-    let updated := g.map fun (addr, b) =>
-      if r addr != 0 then r addr else
-      match Solver.EndToEnd.LinkedGraph.decodeNode b with
-      | none => 0
-      | some a =>
-        if Solver.EndToEnd.LinkedRange.successors e (fun dst => r dst != 0)
-            (addr + BitVec.ofNat 64 b.length) a then k+1 else 0
-    if updated == ns then break
-    ns := updated
-  guard (ns.headD 0 != 0)
+  let start := BitVec.ofNat 64 pc
+  let e : Extent := ⟨pc, xs.flatten.length⟩
+  let g := layout start xs
+  let cache ← visit e (Std.HashMap.ofList g) start {} g.length
+  let ns := g.map fun (addr, _) => cache.getD addr 0
+  let r := ranks g ns
+  guard (acceptRanked pc xs r && hasJump e g && checkRanks e g r)
   return ns
 
 def main (args : List String) : IO Unit := do

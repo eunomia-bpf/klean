@@ -49,10 +49,14 @@ abbrev Rank := Val → Nat
 def lower (g : Table) (r : Rank) (pc dst : Val) : Bool :=
   boundary g dst && decide (0 < r dst ∧ r dst < r pc)
 
-/-- Zero omits a node only when no positive node leads to it. -/
+/-- Select by address so all spans at a live RIP remain subject to checking. -/
+def selected (g : Table) (r : Rank) : Table :=
+  g.filter fun node => 0 < r node.1
+
+/-- All continuations, including internal jumps, stay in the selected table. -/
 def checkRanks (e : Extent) (g : Table) (r : Rank) : Bool :=
-  allNodes g fun pc next a =>
-    r pc == 0 || successors e (lower g r pc) next a
+  allNodes (selected g r) fun pc next a =>
+    successors e (lower (selected g r) r pc) next a
 
 variable {p : Platform} {i : CpuId} {g : Table} {e : Extent} {r : Rank}
 
@@ -60,24 +64,36 @@ def budget (r : Rank) (s : State p) (i : CpuId) : Nat :=
   if code s i = [] then 0 else r (cpu s i).rip
 
 def Ready (g : Table) (r : Rank) (s : State p) (i : CpuId) : Prop :=
-  LinkedGraph.Good g s i ∧ (code s i ≠ [] → 0 < r (cpu s i).rip)
+  LinkedGraph.Good (selected g r) s i ∧ (code s i ≠ [] → 0 < r (cpu s i).rip)
+
+/-- At a live ranked PC the entire partition and its restriction allow
+exactly the same steps, even before ruling out failed fetches. -/
+theorem step_iff {s t : State p} {l : Label} (ok : Ready g r s i) (concrete : Bool) :
+    (LinkedGraph.machine p i g concrete (finish e)).step s l t ↔
+    (LinkedGraph.machine p i (selected g r) concrete (finish e)).step s l t := by
+  constructor
+  · rintro ⟨label, more, b, mem, run⟩
+    exact ⟨label, more, b, List.mem_filter.mpr ⟨mem, decide_eq_true (ok.2 more)⟩, run⟩
+  · rintro ⟨label, more, b, mem, run⟩
+    exact ⟨label, more, b, (List.mem_filter.mp mem).1, run⟩
 
 theorem advance {s t : State p} {l : Label} (ck : checkRanks e g r = true)
     (ok : Ready g r s i) (step : (LinkedGraph.machine p i g true (finish e)).step s l t) :
     Ready g r t i ∧ budget r t i < budget r s i ∧ (cpu t i).mem = (cpu s i).mem ∧
       t.memory = s.memory ∧ (LinkedGraph.machine p i g false (finish e)).step s l t := by
-  obtain ⟨lifted, more, b, a, mem, dec, here, rfl⟩ := checked_step ok.1 step
+  obtain ⟨lifted, more, b, a, mem, dec, here, rfl⟩ :=
+    checked_step ok.1 ((step_iff ok true).mp step)
   have pos := ok.2 more
   have ranks := List.all_eq_true.mp ck _ mem
-  simp only [dec, beq_iff_eq, Bool.or_eq_true] at ranks
+  simp only [dec] at ranks
   obtain ⟨ram, table, windows, ready⟩ := ok.1
   have live := (ready more).1
   have same := (Node.frame live here).1
   have ram' : mirror (a.run b.length (cpu s i)).mem = s.memory := by rw [same, ram]
   have next (hd : finish e ((cpu s i).rip + BitVec.ofNat 64 b.length) a = false) :=
-    retire live here (lower g r _) (ranks.resolve_left (Nat.ne_of_gt pos)) hd
+    retire live here _ ranks hd
   simp only [lower, Bool.and_eq_true, decide_eq_true_eq] at next
-  refine ⟨?_, ?_, by rw [cpu_install, same], ram', lifted⟩ <;>
+  refine ⟨?_, ?_, by rw [cpu_install, same], ram', (step_iff ok false).mpr lifted⟩ <;>
     simp only [Ready, LinkedGraph.Good, budget, code_install, cpu_install, ite_eq_right more] <;>
     cases hd : finish e ((cpu s i).rip + BitVec.ofNat 64 b.length) a
   · specialize next hd
@@ -112,10 +128,12 @@ theorem verified {s : State p} (ck : checkRanks e g r = true) (ok : Ready g r s 
   have inv := Reachable.invariant_induction (M := LinkedGraph.machine p i g true (finish e))
     (Inv := fun u => Ready g r u i) ok (fun _ _ _ h step => (advance ck h step).1)
   refine ⟨⟨ok, rfl⟩, ?_, fun t path =>
-    ⟨inv t path, progressWith (finish e) (inv t path).1⟩, ?_⟩
+    ⟨inv t path, fun more => ?_⟩, ?_⟩
   · intro u l t path step
     obtain ⟨_, _, same, ram, _⟩ := advance ck (inv u path) step
     exact ⟨same, ram⟩
+  · obtain ⟨u, step⟩ := progressWith (finish e) (inv t path).1 more
+    exact ⟨u, (step_iff (inv t path) true).mpr step⟩
   · intro tr t path
     change tr.length ≤ budget r s i
     clear inv
@@ -145,12 +163,17 @@ def hasJump (e : Extent) (g : Table) : Bool :=
   | some a => (internal e (pc + BitVec.ofNat 64 b.length) a).isSome
   | none => false
 
+def acceptRanked (pc : Nat) (xs : Block) (r : Rank) : Bool :=
+  let active := selected (layout (BitVec.ofNat 64 pc) xs) r
+  decide (pc + xs.flatten.length ≤ 2^64) && xs.all (fun b => !b.isEmpty) &&
+    boundary active (BitVec.ofNat 64 pc) && checkTable active
+
 def inspect (f : File) (text : Mapping) (x : Row) : Bool :=
   let n := x.body.flatten.length
   decide (text.base ≤ x.pc ∧ x.pc + n ≤ text.base + text.len) &&
   f.function x.table x.symbol x.pc n &&
   (f.slice (text.off + (x.pc - text.base)) n).map UInt8.toBitVec == x.body.flatten &&
-  LinkedGraph.accept x.pc x.body && hasJump x.extent x.graph &&
+  acceptRanked x.pc x.body x.rank && hasJump x.extent x.graph &&
   decide (x.values.length = x.body.length ∧ 0 < x.steps ∧ x.steps ≤ x.body.length ∧
     x.rank (BitVec.ofNat 64 x.pc) = x.steps) && checkRanks x.extent x.graph x.rank
 
@@ -177,12 +200,20 @@ theorem replay {f : File} {img : Image} {text : Mapping} {x : Row}
   refine ⟨loaded, ?_⟩
   intro p s i start exec
   have ready : Ready x.graph x.rank start i := by
-    refine ⟨good_install s i _ accepted ?_, ?_⟩
-    · rw [LinkedPointer.fetch_mirror, fetch_slice tv tm loaded lo hi, eq]
-    · simp only [start, cpu_install, rank]
-      exact fun _ => pos
+    obtain ⟨before, table⟩ := Bool.and_eq_true_iff.mp accepted
+    have entryPC := (Bool.and_eq_true_iff.mp before).2
+    simp only [start, Ready, LinkedGraph.Good, cpu_install, code_install, rank]
+    refine ⟨⟨rfl, table, ?_, fun _ => ⟨rfl, entryPC⟩⟩, fun _ => pos⟩
+    intro addr b mem
+    refine windows (c := { cpu s i with mem := LinkedPointer.store img prior })
+      (pc := BitVec.ofNat 64 x.pc) (xs := x.body) ?_ addr b
+      (List.mem_filter.mp mem).1
+    dsimp only
+    rw [LinkedPointer.fetch_mirror, fetch_slice tv tm loaded lo hi, eq]
   have cost : budget x.rank start i = x.steps := by
-    have ne : x.body ≠ [] := by intro h; simp [LinkedGraph.accept, h] at accepted
+    have ne : x.body ≠ [] := by
+      intro h
+      simp [acceptRanked, h, layout, selected, boundary] at accepted
     simp [budget, start, ne, rank]
   refine ⟨cost ▸ verified ck ready, ?_⟩
   intro tr t path

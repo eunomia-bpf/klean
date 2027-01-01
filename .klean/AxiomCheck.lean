@@ -352,6 +352,7 @@ open Lean
     ``Solver.EndToEnd.LinkedGraph.advance,
     ``Solver.EndToEnd.LinkedGraph.progressWith,
     ``Solver.EndToEnd.LinkedRange.retire,
+    ``Solver.EndToEnd.LinkedRange.step_iff,
     ``Solver.EndToEnd.LinkedRange.advance,
     ``Solver.EndToEnd.LinkedRange.simulation,
     ``Solver.EndToEnd.LinkedRange.verified,

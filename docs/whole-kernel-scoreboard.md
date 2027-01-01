@@ -38,7 +38,7 @@ inline assembly inventories.
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
-| [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
+| [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 104 | 104 | 104 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -121,22 +121,27 @@ This sequential result excludes concurrent interference, translation,
 runtime patching, boot reachability, successful return and source
 correspondence. No SSA or inline site receives credit from a matching name.
 
-The separate `range_bound` check covers 80 whole symbols containing internal
-direct jumps, out of 6,906 proposed partitions with such jumps. Lean checks
-the executable mapping, symbol extent and instruction bytes. From the entry,
-each ordinary successor, both conditional successors and every internal
-direct jump must reach a checked boundary with a smaller positive rank.
-A zero rank can only occur off the entry path. The selected processor
-preserves the loaded store and can step until RET or an out-of-range JMP,
-including possible terminal faults. The largest entry rank is 55. The same
-sequential execution limits apply.
+The separate `range_bound` replay closed **104** ranges among 6,906
+complete symbol partitions containing internal direct jumps. On the same
+image, the previous check at `0dfffe31` closed 87. All 87 retain their
+entry bounds. The 17 additions select 132 of 771 proposed instructions.
 
-Of these 80 ranges, 26 lacked a first-transfer bound, 51 had a conditional
-graph bound and three had a prefix bound. The counts overlap. A separate
-traversal of LLVM disassembly found 125 internal jumps reachable from the
-entry across 77 ranges, including backward jumps in 22 ranges. The other
-three contain internal jumps only outside the entry path. This traversal
-counts graph paths without testing flag feasibility.
+Lean checks the mapping, symbol extent and bytes of the entire partition.
+The search ranks instructions from entry, following fall-through, both
+conditional successors and direct jumps inside the original extent.
+Each continuation must land on a boundary with a smaller positive rank.
+A zero rank skips the instruction check only off those paths.
+`LinkedRange.step_iff` preserves every step of the full partition at a
+live ranked PC. The selected processor preserves the loaded store and
+can step until RET or an out-of-range JMP, including possible terminal
+faults. The largest bound is 55 steps. The same sequential limits apply.
+
+An independent traversal of LLVM 19 disassembly matched all 2,855 selected
+instructions and found 139 internal direct jumps on entry paths across
+86 ranges. Of these, 25 have a backward jump. In the remaining 18 ranges
+all internal jumps lie outside the entry paths. Two of the 17 additions
+reach a backward jump and 15 exit before reaching any internal jump.
+These counts follow both conditional edges without testing flag feasibility.
 
 ### Store range execution
 
@@ -883,6 +888,7 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --range-bounds --work-dir "$WORK/bounds"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
@@ -901,7 +907,7 @@ The sweep reports range-exit bounds under `linked.range_bound`. The standalone
 command emits `RangeBounds.lean` and `range-bounds.jsonl` with offsets,
 symbol slots, widths, bytes, per-instruction ranks and entry bounds. The
 receipt SHA-256 is
-`c777056ce43f9bc59c86a31de7597f86c129d62ab8917fa5219bf17d275e8d66`.
+`c14cf99be328560f78867966e171aa2f5e863c2e7847b5adc872b92cbce1649d`.
 
 The sweep exposes scalar store footprints under `linked.writes`. The
 standalone report uses `writes`. The ordered store widths in `writes.jsonl`

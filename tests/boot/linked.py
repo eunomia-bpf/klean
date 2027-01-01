@@ -16,6 +16,10 @@ def check_range_bounds(work):
         "backward": ".Lnear: jmp 2f; 1: ret; 2: xor %eax,%eax; jmp 1b",
         "split": "test %edi,%edi; je 1f; jmp 2f; 1: inc %eax; 2: jmp backward",
         "skip_cycle": "jmp 2f; 1: jmp 1b; 2: ret",
+        "skip_writes": "jmp 1f; movl %eax,(%rsi); ud2; 1: ret",
+        "fall_store": "je 1f; movl %eax,(%rsi); 1: jmp 2f; 2: ret",
+        "taken_store": "je 1f; jmp 2f; 1: movl %eax,(%rsi); 2: ret",
+        "jump_trap": "jmp 1f; ret; 1: ud2",
         "self_loop": "1: jmp 1b",
         "cycle": "1: test %eax,%eax; je 2f; jmp 1b; 2: ret",
         "unaligned": "jmp 1f+1; 1: movl $1,%eax; ret",
@@ -71,19 +75,32 @@ zero_fill: .zero 1
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
     report = summary["range_bound"]
-    assert report["tiers"] == dict(Extracted=11, LocallyCertified=3,
-                                   ConditionallyMachineVerified=3, ClosedForProperty=3)
+    assert report["tiers"] == dict(Extracted=15, LocallyCertified=4,
+                                   ConditionallyMachineVerified=4, ClosedForProperty=4)
     rows = [json.loads(line) for line in (out / "range-bounds.jsonl").read_text().splitlines()]
     assert {row["symbols"][0]: row["ranks"] for row in rows} == {
-        "backward": [4, 1, 3, 2], "split": [4, 3, 2, 2, 1], "skip_cycle": [2, 0, 1]}
+        "backward": [4, 1, 3, 2], "split": [4, 3, 2, 2, 1], "skip_cycle": [2, 0, 1],
+        "skip_writes": [2, 0, 0, 1]}
+    focused = work / "focused"
+    result = subprocess.check_output([SOLVE, "linked", elf, "--range-bounds", "--work-dir", focused],
+                                     cwd=ROOT, text=True)
+    assert json.loads(result)["range_bound"] == report
     assert all(row["steps"] == row["ranks"][0] for row in rows)
-    # Forge a rank that fails to decrease on the first jump.
-    bad = work / "BadRank.lean"
+    # The original extent still governs jumps. Neither branch arm can
+    # be hidden by marking its instruction as unselected.
     proof = (out / "RangeBounds.lean").read_text()
-    bad.write_text(proof.replace("[4, 1, 3, 2], 4", "[4, 1, 4, 2], 4"))
-    rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+    for ranks, forged in [
+        ("[4, 1, 3, 2]", "[4, 1, 4, 2]"),
+        ("[2, 0, 0, 1]", "[2, 0, 0, 0]"),
+        ("[4, 3, 2, 2, 1]", "[4, 3, 0, 2, 1]"),
+        ("[4, 3, 2, 2, 1]", "[4, 3, 2, 0, 1]"),
+    ]:
+        assert proof.count(ranks) == 1
+        bad = work / "BadRank.lean"
+        bad.write_text(proof.replace(ranks, forged))
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
 
 
 def main():

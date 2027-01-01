@@ -33,7 +33,7 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, *, bounds_only=False):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
@@ -72,7 +72,8 @@ def propose(elf, ranges, path):
                 internal |= addr in jumps and pc <= jumps[addr] < end
                 conditional = (0x70 <= part[0] <= 0x7f or
                                (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
-                if conditional and addr in branches and not pc <= branches[addr] < end:
+                if (not bounds_only and conditional and addr in branches
+                        and not pc <= branches[addr] < end):
                     external = True
                     target = branches[addr]
                     edges.setdefault((addr, target), []).append((pc, size))
@@ -91,7 +92,7 @@ def propose(elf, ranges, path):
             if internal and addr == end:
                 print("range", pc, *map(len, parts), file=out)
                 whole[pc, size] = parts
-            if prefix is not None:
+            if not bounds_only and prefix is not None:
                 print(pc, *map(len, parts[:prefix]), file=out)
                 proposals[pc, size] = parts[:prefix]
         landings = {}
@@ -210,13 +211,14 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay(elf, work, *, ports_only=False, bounds_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings = propose(
+        elf, ranges, spans, bounds_only=bounds_only)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -230,13 +232,31 @@ def replay(elf, work, *, ports_only=False):
     pending = len(ranges) - len(proposals)
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
+    ranked = {}
+    other = []
+    for pc, (kind, (detail, chunks)) in map(json.loads, result.splitlines()):
+        if kind == "range":
+            parts = list(map(bytes, chunks))
+            key = pc, sum(map(len, parts))
+            if whole.get(key) != parts or key in ranked:
+                raise ValueError("inconsistent range proposal")
+            ranked[key] = detail, chunks
+        else:
+            other.append((pc, kind, detail, chunks))
+    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
+    range_report["partitions"] = len(whole)
+    if bounds_only:
+        if digest(elf) != original:
+            raise ValueError("ELF changed during range replay")
+        report = dict(elf_sha256=original, range_bound=range_report)
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     # Ranges sharing an address can share a checked prefix. Rows arrive in span order.
     checked = defaultdict(list)
     for (pc, size), parts in sorted(proposals.items()):
         checked[pc, sum(map(len, parts))].append(size)
     rows = []
     writes = {}
-    ranked = {}
     checked_sources, checked_landings = {}, {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
@@ -245,8 +265,7 @@ def replay(elf, work, *, ports_only=False):
               "import Solver.EndToEnd.LinkedInterleave\n"
               "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
-        for line in result.splitlines():
-            pc, (kind, (detail, chunks)) = json.loads(line)
+        for pc, kind, detail, chunks in other:
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
             if kind == "source":
@@ -258,12 +277,6 @@ def replay(elf, work, *, ports_only=False):
                 if [landings.pop(pc)] != parts:
                     raise ValueError("inconsistent first instruction")
                 checked_landings[pc] = chunks[0]
-                continue
-            if kind == "range":
-                key = pc, len(raw)
-                if whole.pop(key) != parts or key in ranked:
-                    raise ValueError("inconsistent range proposal")
-                ranked[key] = detail, chunks
                 continue
             key = pc, checked[pc, len(raw)].pop(0)
             if kind == "writes":
@@ -312,7 +325,6 @@ def replay(elf, work, *, ports_only=False):
                              theorem=name, residual=[], **extra))
     conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
-    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     port_report, exchanges = replay_ports(elf, work, ports, gates)
     instruction_fetch, port_report["translated"], interleaved = translated.replay(
@@ -515,6 +527,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--range-bounds", action="store_true", help="only replay range-exit bounds")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            bounds_only=args.range_bounds)))

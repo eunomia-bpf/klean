@@ -1780,7 +1780,8 @@ run_meta do
     ``Solver.Certificate.LinkedArray.preserved,
     ``Solver.Certificate.LinkedArray.preservedCode,
     ``Solver.Certificate.LinkedArray.installed,
-    ``Solver.Certificate.LinkedArray.fetched]
+    ``Solver.Certificate.LinkedArray.fetched,
+    ``Solver.Certificate.LinkedArray.jointFetch]
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println "AxiomGate ok (indexed ELF function array)"
 

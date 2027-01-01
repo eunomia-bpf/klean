@@ -57,22 +57,23 @@ and repeated bindings. Completeness of the list of loader writes is separate. -/
 def Preserved (client provider : File) (img : Image) (array : Symbol)
     (targets : List Symbol) (rows : List Row) : Prop :=
   Verified client img array targets ∧ Imports client provider rows ∧
-  ∀ prior (writes : List (Nat × Val)), (∀ w ∈ writes, w.1 ∈ rows.map Row.site) →
+  ∀ m : Mem, Loaded img (mirror m) →
+    ∀ writes : List (Nat × Val), (∀ w ∈ writes, w.1 ∈ rows.map Row.site) →
     ∀ i (h : i < targets.length),
       (layout array.addr targets.length).load
-        (mirror (relocate (LinkedPointer.store img prior) writes)) i = targets[i].addr
+        (mirror (relocate m writes)) i = targets[i].addr
 
 theorem preserved {client provider : File} {img : Image} {array : Symbol}
     {targets : List Symbol} {rows : List Row}
     (initial : Verified client img array targets) (imports : Imports client provider rows)
     (ok : (rows.map Row.site).all (separate array) = true) :
     Preserved client provider img array targets rows := by
-  refine ⟨initial, imports, fun prior writes sites i h => ?_⟩
+  refine ⟨initial, imports, fun m loaded writes sites i h => ?_⟩
   have apart := fun w hw => List.all_eq_true.mp ok _ (sites w hw)
   have len := initial.2.2.1
   change LinkedTable.unsigned (fetch _ (array.addr + i * 8) 8) = _
   rw [fetch_relocate apart _ _ _ (by omega) (by omega)]
-  exact ((initial.2.2.2 prior).2 i h).1
+  exact (initial.2.2.2.2 _ loaded i h).1
 
 /-- Check the complete executable extent, including its last byte, against
 every proposed import site. Multiple slots may select the same symbol. -/
@@ -88,9 +89,10 @@ def PreservedCode (client provider : File) (img : Image) (text : Mapping)
     (array : Symbol) (targets : List Symbol) (rows : List Row) : Prop :=
   Preserved client provider img array targets rows ∧
   text.ok client ∧ text.segment client ∈ img.segments ∧
-  ∀ prior (writes : List (Nat × Val)), (∀ w ∈ writes, w.1 ∈ rows.map Row.site) →
+  ∀ m : Mem, Loaded img (mirror m) →
+    ∀ writes : List (Nat × Val), (∀ w ∈ writes, w.1 ∈ rows.map Row.site) →
     ∀ i (h : i < targets.length) (off n : Nat), off + n ≤ targets[i].size →
-      let m := relocate (LinkedPointer.store img prior) writes
+      let m := relocate m writes
       let pc := (layout array.addr targets.length).load (mirror m) i
       Solver.Isa.Jit.Expansion.X64.fetch m (BitVec.ofNat 64 pc + BitVec.ofNat 64 off) n =
         (client.slice (text.off + (targets[i].addr - text.base) + off) n).map UInt8.toBitVec
@@ -101,14 +103,13 @@ theorem preservedCode {client provider : File} {img : Image} {text : Mapping}
     (valid : text.ok client) (mem : text.segment client ∈ img.segments)
     (ok : checkCode text targets rows = true) :
     PreservedCode client provider img text array targets rows := by
-  refine ⟨stable, valid, mem, fun prior writes sites i h off n bound => ?_⟩
+  refine ⟨stable, valid, mem, fun m loaded writes sites i h off n bound => ?_⟩
   have checked := List.all_eq_true.mp ok targets[i] (List.getElem_mem h)
   obtain ⟨extent, apart⟩ := Bool.and_eq_true_iff.mp checked
   obtain ⟨lo, hi⟩ := of_decide_eq_true extent
   have frame := fun w hw => List.all_eq_true.mp apart _ (sites w hw)
-  have loaded := (stable.1.2.2.2 prior).1
   dsimp only
-  rw [stable.2.2 prior writes sites i h, ← BitVec.ofNat_add, LinkedPointer.fetch_mirror,
+  rw [stable.2.2 m loaded writes sites i h, ← BitVec.ofNat_add, LinkedPointer.fetch_mirror,
     fetch_relocate frame _ _ _ (by omega) (by omega),
     fetch_slice valid mem loaded (by omega) (by omega)]
   rw [show text.off + (targets[i].addr + off - text.base) =
@@ -120,10 +121,13 @@ def checkSlots (rows : List Row) : Bool :=
   rows.all (fun r => decide (r.site + 8 ≤ 2^64)) &&
   decide ((rows.map fun r => BitVec.ofNat 64 r.site).Pairwise Save.Separate)
 
+private def installationWrites (bias : Val) (rows : List Row) : List (Nat × Val) :=
+  rows.map fun r => (r.site, bias + BitVec.ofNat 64 r.pc)
+
 /-- Install every entry at the same provider bias using the relocation
 writes covered by the dispatch load and fetch theorems above. -/
 def install (m : Mem) (bias : Val) (rows : List Row) : Mem :=
-  relocate m (rows.map fun r => (r.site, bias + BitVec.ofNat 64 r.pc))
+  relocate m (installationWrites bias rows)
 
 private theorem install_eq (m : Mem) (bias : Val) (rows : List Row) :
     install m bias rows = Save.write 0#64 m
@@ -216,7 +220,7 @@ theorem fetched {client provider : File} {c p : Image} {bias : Nat} {rows : List
   change text.base + bias + text.size ≤ 2^64 at limit
   let dst : Symbol := ⟨r.name, r.providerTable, r.target, r.pc + bias, max 1 r.size⟩
   intro prior order perm off n range
-  have frame : ∀ w ∈ order.map (fun s => (s.site, BitVec.ofNat 64 bias + BitVec.ofNat 64 s.pc)),
+  have frame : ∀ w ∈ installationWrites (BitVec.ofNat 64 bias) order,
       separate dst w.1 = true := by
     intro w hw
     obtain ⟨s, hs, rfl⟩ := List.mem_map.mp hw
@@ -241,5 +245,36 @@ theorem fetched {client provider : File} {c p : Image} {bias : Nat} {rows : List
       (by dsimp [shifted]; omega)]
   rw [show shifted.off + (bias + r.pc + off - shifted.base) =
     text.off + (r.pc - text.base) + off by dsimp [shifted]; omega]
+
+/-- Both pointer paths use the same two images, bias and installation order.
+The dispatch index is supplied by the caller. This makes no claim about
+which calls execute or how a runtime loader chooses the placement. -/
+structure JointFetch (client provider : File) (c p : Image) (bias : Nat)
+    (text : Mapping) (array : Symbol) (targets : List Symbol) (rows : List Row) : Prop where
+  imports : Fetched client provider c p bias rows
+  clientCode : PreservedCode client provider c text array targets rows
+  dispatch : ∀ (prior : Mem) (order : List Row), rows.Perm order →
+    ∀ i (h : i < targets.length),
+      let m := install (LinkedPointer.store (joined c p bias) prior) (BitVec.ofNat 64 bias) order
+      let pc := (layout array.addr targets.length).load (mirror m) i
+      pc = targets[i].addr ∧ ∀ off n : Nat, off + n ≤ targets[i].size →
+        Solver.Isa.Jit.Expansion.X64.fetch m (BitVec.ofNat 64 pc + BitVec.ofNat 64 off) n =
+          (client.slice (text.off + (targets[i].addr - text.base) + off) n).map UInt8.toBitVec
+
+theorem jointFetch {client provider : File} {c p : Image} {bias : Nat}
+    {text : Mapping} {array : Symbol} {targets : List Symbol} {rows : List Row}
+    (imports : Fetched client provider c p bias rows)
+    (stable : PreservedCode client provider c text array targets rows) :
+    JointFetch client provider c p bias text array targets rows := by
+  refine ⟨imports, stable, fun prior order perm i h => ?_⟩
+  let m := LinkedPointer.store (joined c p bias) prior
+  have loaded : Loaded c (mirror m) :=
+    fun g hg => LinkedPointer.store_loaded imports.layout prior g (List.mem_append_left _ hg)
+  let writes := installationWrites (BitVec.ofNat 64 bias) order
+  have sites : ∀ w ∈ writes, w.1 ∈ rows.map Row.site := by
+    intro w hw
+    obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hw
+    exact List.mem_map_of_mem (perm.mem_iff.mpr hr)
+  exact ⟨stable.1.2.2 m loaded writes sites i h, stable.2.2.2 m loaded writes sites i h⟩
 
 end Solver.Certificate.LinkedArray

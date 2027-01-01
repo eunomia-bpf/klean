@@ -495,8 +495,9 @@ def check_scc(work, result):
     assert scc["dispatch"]["using_summaries"] == 1
     assert {r["name"]: r["also_forward"] for r in scc["dispatch"]["functions"]} == {
         "local_shift": True, "direct_shift": False}
-    assert scc["symbolic_dispatch"]["functions"] == [
-        dict(unit=callers, name="indirect_shift", also_forward=False)]
+    indirect, = scc["symbolic_dispatch"]["functions"]
+    assert indirect["unit"] == callers and indirect["name"] == "indirect_shift"
+    assert not indirect["also_forward"]
     returns = scc["defined_return"]
     assert returns["indirect_sites"] == 2 and returns["symbolic_sites"] == 3
     assert {r["name"]: (r["lower"], r["upper"]) for r in returns["functions"]} == {
@@ -508,6 +509,7 @@ def check_scc(work, result):
     assert by_name["wide_shift"]["sites"][0]["defined_result"] == "symbolic"
     assert "symbolic_dispatch" not in by_name["wide_shift"]
     route = by_name["indirect_shift"]["symbolic_dispatch"]
+    assert indirect["return_ranges"] == route["return_ranges"]
     bound, = route["return_ranges"].values()
     assert bound == dict(lower=0, upper=31)
     for record, field, value in [(bound, "upper", 30),

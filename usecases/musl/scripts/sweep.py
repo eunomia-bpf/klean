@@ -190,7 +190,7 @@ def projections(work, build, lock, contracts, properties):
 def scc_sources(graph, inventory):
     stats, bodies = graph["stats"], graph["rows"]
     identities = [(r["unit"], r["name"], r["implementation"]) for r in bodies]
-    if (not stats["replayed"] or graph["required_frames"] or graph["owned"]
+    if (stats["replayed"] is not True or graph["required_frames"] or graph["owned"]
             or stats["functions"] != len(inventory) or len(bodies) != len(inventory)
             or set(identities) != inventory.keys()):
         raise ValueError("incomplete or mismatched SCC replay")
@@ -243,13 +243,13 @@ def summarize_dispatch(work, graph, inventory, forward):
     scc_summary.resolve(expected, {}, set(), symbols=symbols)
     # Only the replayed graph supplies evidence. Regenerate its proposals to
     # detect stale indices, changed table slots and even plausible stale bounds.
-    plans = scc_summary.result_plan(functions, expected)
-    counts = scc_summary.result_coverage(expected, *plans)
+    counts = scc_summary.result_coverage(expected, *scc_summary.result_plan(functions, expected))
     if any(graph["stats"][k] != v for k, v in counts.items()):
         raise ValueError("inconsistent SCC dispatch totals")
-    fields = ("implementation", "sites", "definition_sha256", *counts)
+    fields = ("unit", "name", "implementation", "sites", "definition_sha256", *counts)
+    missing = object()
     for row, proposal in zip(graph["rows"], expected, strict=True):
-        if any(row.get(k) != proposal.get(k) for k in fields):
+        if any(row.get(k, missing) != proposal.get(k, missing) for k in fields):
             raise ValueError(f"mismatched SCC dispatch receipt for {row['name']}")
 
     local = {}
@@ -279,27 +279,30 @@ def summarize_dispatch(work, graph, inventory, forward):
                     item.update(lower=row[k]["lower"], upper=row[k]["upper"])
                 else:
                     item["also_forward"] = source in local
+                    if k == "symbolic_dispatch":
+                        item["return_ranges"] = row[k]["return_ranges"]
                 groups[k].append(item)
     return {k: dict(graph["stats"][k], functions=items) for k, items in groups.items()}
 
 
 def scc(work, lock, inventory, local, forward):
     result = dict(properties={}, receipts_sha256={})
-    for filename, flags, keys in [("scc.json", [], ("read_only", "step_bounds")),
-                                  ("scc-memory.json", ["--memory"], ("defined_stores", "access_order")),
-                                  ("scc-dispatch.json", ["--dispatch"], ())]:
+
+    def replay(filename, *flags):
         path = work / filename
         subprocess.run(["flock", lock, BIN / "klean-solve", "flow", "scc", *flags,
                         "--work-dir", work / "ir", "--json", path], cwd=ROOT, check=True)
-        graph = load(path)
         result["receipts_sha256"][filename] = whole.digest(path)
-        if not keys:
-            result.update(summarize_dispatch(work, graph, inventory, forward))
-            continue
+        return load(path)
+
+    for filename, flags, keys in [("scc.json", [], ("read_only", "step_bounds")),
+                                  ("scc-memory.json", ["--memory"], ("defined_stores", "access_order"))]:
+        graph = replay(filename, *flags)
         result["properties"].update(summarize_scc(graph, inventory, local, keys))
         for key in ("functions", "components", "recursive", "open_sites", "resolved_indirect"):
             if result.setdefault(key, graph["stats"][key]) != graph["stats"][key]:
                 raise ValueError("inconsistent SCC graphs")
+    result.update(summarize_dispatch(work, replay("scc-dispatch.json", "--dispatch"), inventory, forward))
     return result
 
 

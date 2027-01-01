@@ -16,7 +16,7 @@ target=$(mktemp -d)
 usecases/musl/scripts/fetch-and-verify.sh "$target"
 ```
 
-The offline smoke runs the same checkers on 14 freestanding functions
+The offline smoke runs the same checkers on 21 freestanding functions
 in two translation units. Three callers import a byte reader or a byte
 writer. Reading before clearing closes access ordering. Clearing first
 leaves it open. The smoke also checks that the report rejects stale
@@ -24,6 +24,11 @@ identities, missing call targets and extra credit for supporting bodies.
 It checks write exclusion for a byte-swapping read, access ordering for
 a population count between a load and a store, and the rejection of a
 read after a write.
+Four callers branch on a shifted value. The shift count comes from
+a local mask, a direct call, or one of two constant function tables.
+Only the table that permits a shift by 32 leaves the selector open.
+The smoke also changes return bounds, dependencies, targets and counts
+to check that the summary rejects stale receipts.
 It includes a missing release, a syscall interface, an FS-relative load
 and two byte buffers.
 A byte copy closes access ordering while retaining a load assumption for
@@ -668,16 +673,18 @@ within and across the tables.
 
 ## Cross-function SSA replay
 
-The sweep runs `flow scc` twice on the same IR. The first pass checks
+The sweep runs `flow scc` three times on the same IR. The first pass checks
 write exclusion and step bounds. The second uses `--memory` to check
-defined stores and access ordering. To replay just these checks, run
+defined stores and access ordering. The third uses `--dispatch` to
+check return values and branch selectors. To replay these checks, run
 
 ```sh
 .lake/build/bin/klean-solve flow scc --work-dir "$target/replay/ir" --json scc.json
 .lake/build/bin/klean-solve flow scc --memory --work-dir "$target/replay/ir" --json scc-memory.json
+.lake/build/bin/klean-solve flow scc --dispatch --work-dir "$target/replay/ir" --json scc-dispatch.json
 ```
 
-On the unmodified 1.2.5 build with Debian Clang 19.1.7, both passes
+On the unmodified 1.2.5 build with Debian Clang 19.1.7, the first two passes
 covered the same 1,843 definitions in 1,317 C units. The graph had
 1,840 strongly connected components, including 21 recursive components.
 The table compares closed properties with the per-function search on
@@ -707,6 +714,31 @@ digest. The per-function gap files still describe the local search.
 The SCC machine executes emitted SSA bodies with symbolic imports.
 Physical pointer binding and correspondence with linked code remain
 open. These counts do not contribute to `LinkedBinaryClosed`.
+
+### Scalar returns and branch selectors
+
+The sweep checks the rows of `scc-dispatch.json` against the source inventory
+and regenerates the candidate tables from the IR to compare call targets,
+dependencies, intervals and totals. Only replayed proofs contribute to the
+following three lists in `summary.json`. Each list identifies functions by
+source unit and name.
+
+- `scc.defined_return.functions` records the inclusive range of each
+  referenced scalar implementation's successful returns. A null upper
+  bound means that the proof establishes a defined word without a numeric
+  bound. It gives no termination guarantee.
+- `scc.dispatch.functions` lists proofs that reached branch and switch
+  choices are stable under poison refinement. These proofs may use
+  direct callee summaries.
+- `scc.symbolic_dispatch.functions` lists additional callers that use
+  symbolic table imports. Each SSA register has its own `return_ranges`
+  entry covering all its possible callees. The runtime binding of the
+  table remains an assumption.
+
+For both selector lists, `also_forward` records whether the forward
+checker independently covered the same definition in `cutpoints.jsonl`.
+Keep the counts separate. A callee return proof alone gives no selector
+credit to its callers.
 
 ## Whole-build reference search
 

@@ -56,6 +56,7 @@ import Solver.EndToEnd.ReadOnly
 import Solver.EndToEnd.StepBound
 import Solver.EndToEnd.DefinedStores
 import Solver.EndToEnd.AccessOrder
+import Solver.EndToEnd.PrivateSlot
 import Solver.EndToEnd.Flow
 import Solver.Flow.Edge
 import Solver.EndToEnd.Dispatch
@@ -580,6 +581,11 @@ open Lean
     ``Solver.EndToEnd.AccessOrder.Verified.discharge,
     ``Solver.EndToEnd.AccessOrder.verifiedReturning,
     ``Solver.EndToEnd.AccessOrder.VerifiedReturning.discharge,
+    ``Solver.EndToEnd.PrivateSlot.slot_agrees,
+    ``Solver.EndToEnd.PrivateSlot.readOnly_verified,
+    ``Solver.EndToEnd.PrivateSlot.readOnly_verifiedReturning,
+    ``Solver.EndToEnd.PrivateSlot.readsFirst_verified,
+    ``Solver.EndToEnd.PrivateSlot.readsFirst_verifiedReturning,
     ``Solver.EndToEnd.Flow.verified,
     ``Solver.EndToEnd.Flow.Verified.discharge,
     ``Solver.Flow.Edge.verified,

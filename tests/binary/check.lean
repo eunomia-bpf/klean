@@ -27,6 +27,27 @@ example : Certified 32 [[0xa4], [0xff, 0xca], [0x75, 0xfb]] := certify (by decid
 example : Certified 32 [[0x48, 0xab], [0x48, 0xff, 0xc9], [0x75, 0xf9]] :=
   certify (by decide +kernel)
 
+-- Both successors must be valid. A displacement into an immediate,
+-- an unsupported suffix after RET, or an indirect call breaks closure.
+example : Control.Closed 32 8 [[0x74, 5], [0xb8, 1, 2, 3, 4], [0xc3]] :=
+  Control.closed (by decide +kernel)
+example : Control.Closed 32 5 [[0xf3, 0xa4], [0x75, 0xfc], [0xc3]] :=
+  Control.closed (by decide +kernel)
+example : Control.Closed 32 4 [[0x90], [0x0f, 5], [0xc3]] :=
+  Control.closed (by decide +kernel)
+example : Control.accept 32 8 [[0x74, 4], [0xb8, 1, 2, 3, 4], [0xc3]] = false := by decide +kernel
+example : Control.accept 32 2 [[0xc3], [0x0f]] = false := by decide +kernel
+example : Control.accept 32 3 [[0xff, 0xd0], [0xc3]] = false := by decide +kernel
+example : Control.accept 32 2 [[0x75, 0xfe]] = false := by decide +kernel
+example : Control.accept 32 1 [[0xc3], [0xc3]] = false := by decide +kernel
+example : Control.accept (2^64-1) 2 [[0x90], [0xc3]] = false := by decide +kernel
+example : decode [0x48, 0x63, 0xc6] = some (.user
+    ⟨.movx .sign .q .d .rax (.reg .rsi), 3⟩) := by decide +kernel
+example : decode [0x0f, 0x94, 0xc4] = some (.user
+    ⟨.setcc .e (.reg .rax true), 3⟩) := by decide +kernel
+example : decode [0x48, 0xd3, 0xf8] = some (.user
+    ⟨.shift .sar .q (.reg .rax) .cl, 3⟩) := by decide +kernel
+
 -- Wrong boundaries, incomplete ModRM/SIB, unsupported prefix, wrong back
 -- edge, and counter/pointer aliasing must not earn a certificate.
 #guard (lift (layout 0 [[0xf3], [0xa4]])).isNone
@@ -47,14 +68,47 @@ private def seed := (Mem.empty.write 1 11).write 2 22
 #guard Transfer.writes 2 (overlap true) == [3, 2]
 #guard Transfer.writes 0 (overlap true) == []
 
+namespace Fixture
+open Solver.Machine.Image Solver.Binary.Artifact
+
+-- ELF64 ET_DYN, one RX PT_LOAD at file offset 120 and link address 4096.
+private def file (last : Nat) : File :=
+  let elf := 0x00010102464c457f + (3 <<< 128) + (62 <<< 144) + (1 <<< 160) +
+    (4096 <<< 192) + (64 <<< 256) + (64 <<< 416) + (56 <<< 432) + (1 <<< 448)
+  let ph := 1 + (5 <<< 32) + (120 <<< 64) + (4096 <<< 128) +
+    (2 <<< 256) + (2 <<< 320) + (1 <<< 384)
+  ⟨122, .leaf (elf + (ph <<< 512) + (0x90 <<< 960) + (last <<< 968))⟩
+
+private def text : Mapping := ⟨120, 2, 4096, 2, false⟩
+private def img : Image := ⟨4096, [text.segment (file 0xc3)]⟩
+
+private theorem parsed : parse (file 0xc3).bytes false = some img := by
+  unfold img
+  apply File.parsed (off := 64) (stride := 56) (count := 1)
+  · decide +kernel
+  · simp only [headers, header, File.le_eq, File.length] <;> rfl
+  · simp only [check, List.all_cons, List.all_nil, text, Mapping.segment, File.segment_size] <;> rfl
+
+example : Linked (file 0xc3) 4096 2 [[0x90], [0xc3]] :=
+  linked (r := text) parsed (by decide +kernel) (.head _) (by decide +kernel)
+    (by decide +kernel) (Control.closed (by decide +kernel))
+
+example : (file 0xcc).slice 120 2 ≠ [0x90, 0xc3] := by decide +kernel
+example : (file 0xc3).slice 119 2 ≠ [0x90, 0xc3] := by decide +kernel
+example : ¬({text with len := 3}).ok (file 0xc3) := by decide +kernel
+
+end Fixture
+
 /- Optional artifact replay. The command in extract_asm_regions.py emits
-only numeric literals into Lean. Re-elaborate that output to kernel-check
-the reported candidates. ELF I/O and the runtime comparison are outside
-the kernel. bound_elf states the exact remaining image premise. -/
+numeric literals for kernel replay. In --whole mode these include the complete
+file, program headers, exact instruction windows and optional symbol slots.
+The default mode only checks fragments, with file binding at runtime. -/
 
 private structure Region where
   name : String
   pc : Nat
+  size : Option Nat
+  symbol : Option (Nat × Nat)
   offset : Nat
   linked : Bool
   chunks : List (List Nat)
@@ -102,24 +156,105 @@ private def scan (r : Region) (bs : Chunks) : IO Unit := do
     moves := if (op.bind move?).isSome then s.bytes :: moves else []
     tail := rest
 
-open Solver.Machine.Image in
+open Solver.Machine.Image
+
+-- The literal is balanced so one instruction fetch reduces only a
+-- logarithmic path, even for multi-megabyte files.
+private def tree (file : ByteArray) (start len : Nat) : String :=
+  if len ≤ 1024 then Id.run do
+    let mut bits := 0
+    for j in [:len] do
+      bits := bits * 256 + file[start + len - 1 - j]!.toNat
+    return s!"(.leaf {bits})"
+  else
+    let n := len / 2
+    s!"(.node {n} {tree file start n} {tree file (start+n) (len-n)})"
+termination_by len
+
+private def emitFile (file : ByteArray) (img : Image) : IO (Array (Nat × Nat)) := do
+  let some off := le file 32 8 | throw (IO.userError "missing program table")
+  let some stride := le file 54 2 | throw (IO.userError "missing program stride")
+  let some count := le file 56 2 | throw (IO.userError "missing program count")
+  IO.println "open Solver.Machine.Image Solver.Binary.Artifact"
+  IO.println "noncomputable section"
+  IO.println "set_option maxHeartbeats 4000000"
+  IO.println s!"def binary : File := ⟨{file.size}, {tree file 0 file.size}⟩"
+  let mut segments := #[]
+  let mut exec := #[]
+  for i in [:count] do
+    let pos := off + i * stride
+    let some (some seg) := header file false pos | continue
+    let some start := le file (pos + 8) 8 | throw (IO.userError "missing segment offset")
+    let fields := s!"{start} {seg.data.size} {seg.base} {seg.size} {seg.write}"
+    segments := segments.push s!"binary.segment {fields} {seg.exec}"
+    if seg.exec then exec := exec.push (seg.base, seg.base + seg.data.size, fields)
+  IO.println s!"def segments : List Segment := [{String.intercalate ", " segments.toList}]"
+  IO.println s!"theorem parsed : parse binary.bytes false = some ⟨{img.entry}, segments⟩ := by"
+  IO.println s!"  apply File.parsed (off := {off}) (stride := {stride}) (count := {count})"
+  IO.println "  · decide +kernel"
+  IO.println "  · simp only [headers, header, File.le_eq, File.length] <;> rfl"
+  IO.println "  · simp only [check, segments, List.all_cons, List.all_nil, File.segment_size] <;> rfl"
+  for (base, _, fields) in exec do
+    IO.println s!"def text{base} : Mapping := ⟨{fields.replace " " ", "}⟩"
+    IO.println s!"theorem valid{base} : (text{base}).ok binary := by decide +kernel"
+    IO.println s!"theorem mem{base} : (text{base}).segment binary ∈ segments := by"
+    IO.println s!"  simp [segments, text{base}, Mapping.segment]"
+  return exec.map fun (base, last, _) => (base, last)
+
 def main (args : List String) : IO Unit := do
-  let [image, manifest] := args | throw (IO.userError "expected IMAGE REGIONS.jsonl")
+  let whole := args.head? == some "--whole"
+  let [image, manifest] := (if whole then args.drop 1 else args)
+    | throw (IO.userError "expected [--whole] IMAGE REGIONS.jsonl")
   let file ← IO.FS.readBinFile image
   unless le file 18 2 == some 62 do throw (IO.userError "expected x86-64")
   let linked := le file 16 2 != some 1
+  if whole then
+    unless [some 2, some 3].contains (le file 16 2) do
+      throw (IO.userError "expected linked ELF64 executable or shared object")
   let img := parse file false
+  let mut seen : Std.HashSet (Nat × Nat) := {}
+  let mut count := 0
+  if whole then IO.println "import Solver.AxiomGate"
   IO.println "import Solver.Binary\nopen Solver.Binary\nset_option maxRecDepth 8192"
+  let exec ← if whole then do
+               let some im := img | throw (IO.userError "invalid load map")
+               emitFile file im
+             else pure #[]
   for line in ← IO.FS.lines manifest do
     let r : Region ← IO.ofExcept (Lean.Json.parse line >>= Lean.fromJson?)
     let bs := r.chunks.map (·.map UInt8.ofNat)
     let raw := bs.flatten
+    let size := r.size.getD 0
     unless r.linked == linked && !raw.isEmpty && bs.map (·.map UInt8.toNat) == r.chunks &&
         (file.extract r.offset (r.offset + raw.length)).data.toList == raw do
       throw (IO.userError s!"invalid file slice at {address r.pc}")
     if linked then
       let some im := img | throw (IO.userError "invalid load segments")
+      if whole then
+        unless size == raw.length && r.pc < 2^64 &&
+            Solver.Isa.Jit.Elf.backed im (BitVec.ofNat 64 r.pc) size &&
+            !seen.contains (r.pc, size) do
+          throw (IO.userError s!"invalid or duplicate extent at {address r.pc}")
+        seen := seen.insert (r.pc, size)
       for s in layout r.pc bs do
         unless window im (fun addr => (find im addr).any (·.exec)) s.pc s.bytes.length == some s.bytes do
           throw (IO.userError s!"invalid executable window at {address s.pc}")
-    scan r bs
+    if whole then
+      if Control.accept r.pc size bs then
+        IO.eprintln s!"candidate {address r.pc} {size} {r.name}"
+        let some (base, _) := exec.find? (fun (a,b) => a ≤ r.pc && r.pc + size ≤ b)
+          | throw (IO.userError "missing executable segment")
+        let goal := s!"Linked binary {r.pc} {size} {bs}"
+        if let some (table, slot) := r.symbol then
+          IO.println s!"theorem range{count} : binary.function {table} {slot} {r.pc} {size} = true ∧ {goal} :="
+          IO.println "  And.intro (by decide +kernel) <|"
+        else
+          IO.println s!"theorem range{count} : {goal} :="
+        IO.println s!"    linked parsed valid{base} mem{base} (by decide +kernel) (by decide +kernel)"
+        IO.println "      (Control.closed (by decide +kernel))"
+        IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``range{count} do throwError \"axiom audit failed\""
+        count := count + 1
+    else
+      scan r bs
+  if whole then
+    IO.eprintln s!"ranges={seen.size} proposed={count} open={seen.size - count}"

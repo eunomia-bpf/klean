@@ -112,3 +112,15 @@ example, the two possible results in `choose_address` give a caller
 the interval [3, 7] through a freeze and a call. The caller needs both
 endpoints to justify its shift and remainder. The tests replay the same
 certificates after changing either bound or introducing poison.
+
+## Subtraction across calls
+
+For masked intervals `[a,b]` and `[c,d]`, subtraction yields `[a-d,b-c]`
+when `d ≤ a`. When `b < c`, every pair borrows, so replay adds the word
+modulus to both differences. Otherwise the result can include both zero
+and the maximum word. Replay then retains only definedness. In all cases
+the existing checks for `nuw` and `nsw` must succeed.
+
+The summary checks include `subtraction.ll`. Run
+`python3 tests/summary/subtraction.py` to isolate the shift, division and
+mixed-borrow callers and the rejected return promises and body mutations.

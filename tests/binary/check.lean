@@ -1,4 +1,5 @@
-import Solver.Binary
+import Solver.Binary.Forward
+import Solver.Certificate.RipLea
 import Lean.Data.Json
 
 open Solver.Binary X86
@@ -34,6 +35,48 @@ example : Direction.accept 16 3 [[0xfd], [0xf3, 0xa4]] = false := by decide +ker
 example : Direction.accept 16 3 [[0xfd], [15, 5]] = false := by decide +kernel
 example : Direction.accept 16 3 [[0xfd], [0xff, 0xe0]] = false := by decide +kernel
 example : Direction.accept 16 2 [[0xfc], [0xc3], [0xfd]] = false := by decide +kernel
+
+section
+open Solver.Certificate.RipLea
+
+-- A backward reference from R9, and both limits of the signed disp32 field.
+example : Verified [0x4c, 0x8d, 0x0d, 0xf8, 0xff, 0xff, 0xff] .r9 0x1000 0xfff :=
+  verified (by decide +kernel)
+example : Verified [0x48, 0x8d, 5, 0, 0, 0, 0x80] .rax 0x80000000 7 :=
+  verified (by decide +kernel)
+example : Verified [0x48, 0x8d, 5, 0xff, 0xff, 0xff, 0x7f] .rax 0 0x80000006 :=
+  verified (by decide +kernel)
+
+-- Fetch a relocated instruction and observe the result on the issuing CPU.
+namespace Slide
+open Solver.Core Solver.Machine.Arch.X86
+
+def base : Platform :=
+  ⟨.x86_64, .sequential, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit⟩
+
+def bytes : List UInt8 := [0x4c, 0x8d, 0x0d, 0xf8, 0xff, 0xff, 0xff]
+
+def start : MachineState (platform base) :=
+  let a : State := ⟨{ rip := 0x30 }, .user, fun _ => 0, fun _ => 0, 0, false, []⟩
+  ⟨fun _ => ⟨a, (), fun _ => none, ()⟩, fun addr => bytes[addr.toNat - 0x30]?.getD 0,
+    (), fun _ => (), (), (), ()⟩
+
+example : ∃ t, (machine base (fromBytes [⟨0x30, bytes⟩])).step start .tau t ∧
+    ((t.cpus 0).arch : State).isa.regs.get .r9 = 0x2f ∧
+    ((t.cpus 0).arch : State).isa.rip = 0x37 ∧ t.memory = start.memory := by
+  have ok : Verified bytes .r9 0x10 0xf := verified (by decide +kernel)
+  have step := ok.step (p := base) (code := [⟨0x30, bytes⟩]) 0 start 0x20
+    (.head _) (by decide +kernel) rfl rfl
+  exact ⟨_, step, rfl, rfl, rfl⟩
+end Slide
+
+-- Reject zero extension, a different allocation, truncation and extra bytes.
+example : check [0x48, 0x8d, 5, 0, 0, 0, 0x80] .rax 0 0x80000007 = false := by decide +kernel
+example : check [0x4c, 0x8d, 0x0d, 0xf8, 0xff, 0xff, 0xff] .rcx 0x1000 0xfff = false :=
+  by decide +kernel
+example : check [0x48, 0x8d, 5, 0, 0, 0] .rax 0 7 = false := by decide +kernel
+example : check [0x48, 0x8d, 5, 0, 0, 0, 0, 0x90] .rax 0 7 = false := by decide +kernel
+end
 
 -- Width, REX extensions, SIB, RIP-relative and signed fields.
 example : decode [0x4f, 0x8b, 0x54, 0xac, 0xf8] = some (.user
@@ -104,18 +147,33 @@ private def seed := (Mem.empty.write 1 11).write 2 22
 #guard Transfer.writes 2 (overlap true) == [3, 2]
 #guard Transfer.writes 0 (overlap true) == []
 
+open Transfer.Backward in
+private def backward? (pc : Nat) (xs : Chunks) : Option Nat := do
+  let [_, rep, _] := xs | none
+  guard (decide (lift (layout pc xs) = some (chain (BitVec.ofNat 64 pc) (ops rep.length))))
+  return rep.length
+
+example : backward? 16 [[0xfd], [0xf3, 0xa4], [0xfc]] = some 2 := by decide +kernel
+example : backward? 16 [[0xfd], [0xf3, 0x40, 0xa4], [0xfc]] = some 3 := by decide +kernel
+#guard (backward? 16 [[0xfd], [0xf3, 0xa4], [0x90]]).isNone
+#guard (backward? 16 [[0xfc], [0xf3, 0xa4], [0xfc]]).isNone
+#guard (backward? 16 [[0xfd], [0xf3, 0xa5], [0xfc]]).isNone
+#guard (backward? 16 [[0xfd], [0xf3, 0xaa], [0xfc]]).isNone
+#guard (backward? 16 [[0xfd, 0xf3], [0xa4], [0xfc]]).isNone
+#guard (backward? (2^64 - 3) [[0xfd], [0xf3, 0xa4], [0xfc]]).isNone
+
 namespace Fixture
 open Solver.Machine.Image Solver.Binary.Artifact
 
 -- ELF64 ET_DYN, one RX PT_LOAD at file offset 120 and link address 4096.
-private def file (last : Nat) : File :=
+private def file (second : Nat) : File :=
   let elf := 0x00010102464c457f + (3 <<< 128) + (62 <<< 144) + (1 <<< 160) +
     (4096 <<< 192) + (64 <<< 256) + (64 <<< 416) + (56 <<< 432) + (1 <<< 448)
   let ph := 1 + (5 <<< 32) + (120 <<< 64) + (4096 <<< 128) +
-    (2 <<< 256) + (2 <<< 320) + (1 <<< 384)
-  ⟨122, .leaf (elf + (ph <<< 512) + (0x90 <<< 960) + (last <<< 968))⟩
+    (6 <<< 256) + (6 <<< 320) + (1 <<< 384)
+  ⟨126, .leaf (elf + (ph <<< 512) + (0x90 <<< 960) + (second <<< 968) + (0xfca4f3fd <<< 976))⟩
 
-private def text : Mapping := ⟨120, 2, 4096, 2, false⟩
+private def text : Mapping := ⟨120, 6, 4096, 6, false⟩
 private def img : Image := ⟨4096, [text.segment (file 0xc3)]⟩
 
 private theorem parsed : parse (file 0xc3).bytes false = some img := by
@@ -123,7 +181,8 @@ private theorem parsed : parse (file 0xc3).bytes false = some img := by
   apply File.parsed (off := 64) (stride := 56) (count := 1)
   · decide +kernel
   · simp only [headers, header, File.le_eq, File.length] <;> rfl
-  · simp only [check, List.all_cons, List.all_nil, text, Mapping.segment, File.segment_size] <;> rfl
+  · simp only [check, List.all_cons, List.all_nil, text, Mapping.segment, File.segment_size]
+    decide +kernel
 
 example : Linked (file 0xc3) 4096 2 [[0x90], [0xc3]] :=
   linked (r := text) parsed (by decide +kernel) (.head _) (by decide +kernel)
@@ -131,11 +190,15 @@ example : Linked (file 0xc3) 4096 2 [[0x90], [0xc3]] :=
 
 example : (file 0xcc).slice 120 2 ≠ [0x90, 0xc3] := by decide +kernel
 example : (file 0xc3).slice 119 2 ≠ [0x90, 0xc3] := by decide +kernel
-example : ¬({text with len := 3}).ok (file 0xc3) := by decide +kernel
+example : ¬({text with len := 7}).ok (file 0xc3) := by decide +kernel
 
 example : LinkedDirection (file 0xc3) 4096 2 [[0x90], [0xc3]] :=
   linkedDirection (r := text) parsed (by decide +kernel) (.head _) (by decide +kernel)
     (by decide +kernel) (Direction.closed (by decide +kernel))
+
+example : Transfer.Backward.Linked (file 0xc3) 4098 2 [[0xfd], [0xf3, 0xa4], [0xfc]] :=
+  Transfer.Backward.linked (r := text) parsed (by decide +kernel) (.head _)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel)
 
 end Fixture
 
@@ -143,7 +206,9 @@ end Fixture
 numeric literals for kernel replay. --whole checks control flow and --direction
 checks the direction flag. Both modes include the complete
 file, program headers, exact instruction windows and optional symbol slots.
-The default mode only checks fragments, with file binding at runtime. -/
+--backward binds descending copy fragments within the supplied regions to
+the complete file. --forward checks REP and counted transfers under a clear
+DF premise. The default checks fragments with file binding at runtime. -/
 
 private structure Region where
   name : String
@@ -242,24 +307,59 @@ private def emitFile (file : ByteArray) (img : Image) : IO (Array (Nat × Nat)) 
     IO.println s!"  simp [segments, text{base}, Mapping.segment]"
   return exec.map fun (base, last, _) => (base, last)
 
+-- Emit the operation and width as part of the proposition. The kernel
+-- rechecks the full slice sequence, including the counted back edge.
+private def forward (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
+    (seen : Std.HashSet Nat) : IO (Std.HashSet Nat) := do
+  let mut sites := seen
+  let mut tail := bs
+  for s in layout pc bs do
+    let here := tail
+    tail := tail.drop 1
+    if sites.contains s.pc then continue
+    let xs ← match decode s.bytes with
+      | some (.user ⟨.repstrop .., _⟩) => pure [s.bytes]
+      | some (.user ⟨.strop .., _⟩) => pure (here.take 3)
+      | _ => continue
+    let some f := summarize s.pc xs | continue
+    let term ← match f with
+      | .repeated k sz len => pure s!"(.repeated {repr k} {repr sz} {len})"
+      | .counted l =>
+        pure (s!"(.counted ⟨{repr l.kind}, {repr l.size}, {repr l.counter}, " ++
+          s!"{repr l.width}, {l.bodyLen}, {l.decLen}, {l.jumpLen}⟩)")
+      | _ => continue
+    let some (base, _) := exec.find? (fun (a,b) => a ≤ s.pc && s.pc + xs.flatten.length ≤ b)
+      | throw (IO.userError "missing executable segment")
+    IO.eprintln s!"candidate {address s.pc} {term}"
+    IO.println s!"theorem site{s.pc} : Transfer.Forward.Linked binary {s.pc} {xs} {term} :="
+    IO.println s!"  Transfer.Forward.linked parsed valid{base} mem{base} (by decide +kernel)"
+    IO.println "    (by decide +kernel) (Transfer.Forward.verified (by rfl) rfl)"
+    IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``site{s.pc} do throwError \"axiom audit failed\""
+    sites := sites.insert s.pc
+  return sites
+
 def main (args : List String) : IO Unit := do
   let direction := args.head? == some "--direction"
-  let whole := direction || args.head? == some "--whole"
+  let backward := args.head? == some "--backward"
+  let transfers := args.head? == some "--forward"
+  let bindFile := transfers || backward || direction || args.head? == some "--whole"
   let accept := if direction then Direction.accept else Control.accept
-  let [image, manifest] := (if whole then args.drop 1 else args)
-    | throw (IO.userError "expected [--whole | --direction] IMAGE REGIONS.jsonl")
+  let [image, manifest] := (if bindFile then args.drop 1 else args)
+    | throw (IO.userError "expected [--whole | --direction | --backward | --forward] IMAGE REGIONS.jsonl")
   let file ← IO.FS.readBinFile image
   unless le file 18 2 == some 62 do throw (IO.userError "expected x86-64")
   let linked := le file 16 2 != some 1
-  if whole then
+  if bindFile then
     unless [some 2, some 3].contains (le file 16 2) do
       throw (IO.userError "expected linked ELF64 executable or shared object")
   let img := parse file false
   let mut seen : Std.HashSet (Nat × Nat) := {}
+  let mut copies : Std.HashSet Nat := {}
   let mut count := 0
-  if whole then IO.println "import Solver.AxiomGate"
-  IO.println "import Solver.Binary\nopen Solver.Binary\nset_option maxRecDepth 8192"
-  let exec ← if whole then do
+  if bindFile then IO.println "import Solver.AxiomGate"
+  IO.println (if transfers then "import Solver.Binary.Forward" else "import Solver.Binary")
+  IO.println "open Solver.Binary\nset_option maxRecDepth 8192"
+  let exec ← if bindFile then do
                let some im := img | throw (IO.userError "invalid load map")
                emitFile file im
              else pure #[]
@@ -273,7 +373,7 @@ def main (args : List String) : IO Unit := do
       throw (IO.userError s!"invalid file slice at {address r.pc}")
     if linked then
       let some im := img | throw (IO.userError "invalid load segments")
-      if whole then
+      if bindFile then
         unless size == raw.length && r.pc < 2^64 &&
             Solver.Isa.Jit.Elf.backed im (BitVec.ofNat 64 r.pc) size &&
             !seen.contains (r.pc, size) do
@@ -282,7 +382,29 @@ def main (args : List String) : IO Unit := do
       for s in layout r.pc bs do
         unless window im (fun addr => (find im addr).any (·.exec)) s.pc s.bytes.length == some s.bytes do
           throw (IO.userError s!"invalid executable window at {address s.pc}")
-    if whole then
+    if transfers then
+      copies ← forward r.pc bs exec copies
+    else if backward then
+      let mut tail := bs
+      let mut pos := r.pc
+      for chunk in bs do
+        let pc := pos
+        let rest := tail
+        tail := tail.drop 1
+        pos := pos + chunk.length
+        let some (.user ⟨.flagop .std, _⟩) := decode chunk | continue
+        let xs := rest.take 3
+        let some len := backward? pc xs | continue
+        if copies.contains pc then continue
+        let some (base, _) := exec.find? (fun (a,b) => a ≤ pc && pc + xs.flatten.length ≤ b)
+          | throw (IO.userError "missing executable segment")
+        copies := copies.insert pc
+        IO.eprintln s!"backward copy {address pc} {xs.flatten.length} bytes {r.name}"
+        IO.println s!"theorem copy{pc} : Transfer.Backward.Linked binary {pc} {len} {xs} :="
+        IO.println s!"  Transfer.Backward.linked parsed valid{base} mem{base}"
+        IO.println "    (by decide +kernel) (by decide +kernel) (by decide +kernel)"
+        IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``copy{pc} do throwError \"axiom audit failed\""
+    else if bindFile then
       if accept r.pc size bs then
         IO.eprintln s!"candidate {address r.pc} {size} {r.name}"
         let some (base, _) := exec.find? (fun (a,b) => a ≤ r.pc && r.pc + size ≤ b)
@@ -302,5 +424,9 @@ def main (args : List String) : IO Unit := do
         count := count + 1
     else
       scan r bs
-  if whole then
+  if transfers then
+    IO.eprintln s!"regions={seen.size} proposedForward={copies.size}"
+  else if backward then
+    IO.eprintln s!"regions={seen.size} proposedCopies={copies.size}"
+  else if bindFile then
     IO.eprintln s!"ranges={seen.size} proposed={count} open={seen.size - count}"

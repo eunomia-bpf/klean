@@ -70,3 +70,23 @@ Inspect `misc_seq_start` and `misc_seq_stop` in both graphs: the sweep reports
 `exit-conflict` and `release-unheld`; the interface replay reports `candidate`
 for both and records Lean-checked receipts. No upstream patch is indicated by
 these two diagnostics.
+
+## Scalar port traces
+
+Run `klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/ports"` with a
+fresh directory. The `ports.trace` entry in `summary.json` counts addresses
+in one joint proof over the ELF literal. Each row in `port-trace.jsonl`
+identifies a member of `checkedPorts` in `PortTrace.lean`. These addresses
+overlap the single-instruction receipts.
+
+The contract projects accepted requests on one register bank. It covers
+maskable interrupts, ordinary decoded instructions with local ISA data,
+and memory steps preserving the port instruction bytes at link addresses.
+Posted writes count at issue. The contract does not establish reachability,
+page-table setup, queue drainage, or external device behavior.
+
+`serial-ready.toml` supplies a ready-state fixture for
+`tests/boot/port_trace.lean`. The test supplies register inputs to a status
+read and a byte output for each payload byte. It checks the accepted bytes
+and rejects blocked readbacks. The fixture does not establish a calling
+path from a system call or behavior of a physical serial device.

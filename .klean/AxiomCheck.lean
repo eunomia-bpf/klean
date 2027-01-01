@@ -1,3 +1,4 @@
+import Solver.Certificate.LinkedArray
 import Solver.Certificate.LinkedOperand
 import Solver.AxiomGate
 import Solver.Core
@@ -7,6 +8,7 @@ import Solver.CallGraph
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
 import Solver.Certificate.LinkedPort
+import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
 import Solver.Certificate.LinkedStackPair
 import Solver.Certificate.Precedence
@@ -20,6 +22,7 @@ import Solver.Machine.Interrupt.Shadow
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
 import Solver.Machine.Memory.Progress
+import Solver.Machine.Interrupt.PortTrace
 import Solver.Machine.Memory.Lock
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
@@ -100,7 +103,10 @@ import Solver.Isa.Jit.Elf
 import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
+import Solver.EndToEnd.SerialTrace
 import Solver.EndToEnd.TranslatedBlock
+import Solver.EndToEnd.SyscallEntry
+import Solver.EndToEnd.UserCopy
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
@@ -109,7 +115,10 @@ import EnvSpec.Flow
 import EnvSpec.FlowScan
 import Solver.ThirdParty
 import Solver.Binary
+import Solver.Binary.Import
+import Solver.Binary.Forward
 import Solver.Certificate.FlowOwnership
+import Solver.Certificate.RipLea
 import Solver.Llvm.Symbolic.Call
 open Lean
 
@@ -147,6 +156,10 @@ open Lean
     ``Solver.Isa.Dispatch.Occurrence.barrierReplay,
     ``Solver.Isa.Dispatch.Occurrence.armReplay,
     ``Solver.Machine.Arch.X86.iretq_enter_isa,
+    ``Klean.Isa.IsaDischarge.ripLea,
+    ``Solver.Certificate.RipLea.verified,
+    ``Solver.Certificate.RipLea.Verified.step,
+    ``Solver.Certificate.RipLea.relocated,
     ``Solver.Isa.Wide.Code.roundtrip,
     ``Solver.Isa.Wide.Code.decode_exact,
     ``Solver.Isa.Wide.Code.checked,
@@ -284,6 +297,13 @@ open Lean
     ``Solver.EndToEnd.LinkedGraph.verified,
     ``Solver.EndToEnd.LinkedGraph.windows,
     ``Solver.EndToEnd.LinkedGraph.replay,
+    ``Solver.Machine.Privilege.isolated,
+    ``Solver.Machine.Privilege.resume,
+    ``Solver.EndToEnd.SyscallEntry.linked,
+    ``Solver.EndToEnd.SyscallEntry.translated,
+    ``Solver.EndToEnd.SyscallEntry.shuffle_frame,
+    ``Solver.EndToEnd.SyscallEntry.enter,
+    ``Solver.EndToEnd.SyscallEntry.leave,
     ``Solver.EndToEnd.TranslatedBlock.split_read,
     ``Solver.EndToEnd.TranslatedBlock.fill_stable,
     ``Solver.EndToEnd.TranslatedBlock.read_mapped,
@@ -295,6 +315,17 @@ open Lean
     ``Solver.EndToEnd.TranslatedBlock.runs,
     ``Solver.EndToEnd.TranslatedBlock.relocated,
     ``Solver.EndToEnd.TranslatedBlock.replay,
+    ``Solver.EndToEnd.UserCopy.filled,
+    ``Solver.EndToEnd.UserCopy.Safe.init,
+    ``Solver.EndToEnd.UserCopy.Exact.bound,
+    ``Solver.EndToEnd.UserCopy.Exact.complete,
+    ``Solver.EndToEnd.UserCopy.exact_copy,
+    ``Solver.EndToEnd.UserCopy.physical,
+    ``Solver.EndToEnd.UserCopy.iteration,
+    ``Solver.EndToEnd.UserCopy.recovery,
+    ``Solver.EndToEnd.UserCopy.preserved,
+    ``Solver.EndToEnd.UserCopy.verified,
+    ``Solver.EndToEnd.UserCopy.replay,
     ``Solver.EndToEnd.LinkedBlock.Good.shared,
     ``Solver.EndToEnd.LinkedBlock.Closed.interleaved,
     ``Solver.EndToEnd.LinkedBlock.Receipt.interleaved,
@@ -628,6 +659,8 @@ open Lean
     ``Klean.Llvm.funnel_rotate,
     ``Klean.Llvm.extremum_value,
     ``Klean.Llvm.extremum_toNat,
+    ``Klean.Llvm.saturate_unsigned,
+    ``Klean.Llvm.saturate_signed,
     ``Klean.Llvm.Rt.project_setPair,
     ``Klean.Llvm.OverflowOp.propagate,
     ``Klean.Llvm.OverflowOp.flagged,
@@ -1013,6 +1046,7 @@ open Lean
     ``Klean.Isa.bytesOfWith_succ,
     ``Klean.Isa.bytesOf_head,
     ``Klean.Isa.asmDischarges_of_find,
+    ``Klean.Isa.IsaDischarge.segmentRead,
     ``Klean.Isa.env_discharges_of_find,
     ``Solver.Isa.Jit.patch_frame,
     ``Solver.Isa.Jit.Delta.frame,
@@ -1245,13 +1279,44 @@ open Lean
     ``Solver.Certificate.LinkedLeaf.Verified.loaded,
     ``Solver.Certificate.LinkedLeaf.closed,
     ``Solver.Certificate.LinkedLeaf.fetch_loaded,
+    ``Solver.Machine.SerialPort.observed,
+    ``Solver.Machine.SerialPort.complete,
+    ``Solver.Machine.SerialPort.read,
+    ``Solver.Machine.SerialPort.write,
+    ``Solver.EndToEnd.SerialTrace.trunc_nat,
+    ``Solver.EndToEnd.SerialTrace.byte_nat,
+    ``Solver.EndToEnd.SerialTrace.mask_byte,
+    ``Solver.EndToEnd.SerialTrace.decision,
+    ``Solver.EndToEnd.SerialTrace.dx,
+    ``Solver.EndToEnd.SerialTrace.al,
+    ``Solver.EndToEnd.SerialTrace.entry,
+    ``Solver.EndToEnd.SerialTrace.poll_step,
+    ``Solver.EndToEnd.SerialTrace.send_step,
+    ``Solver.EndToEnd.SerialTrace.fall_iff,
+    ``Solver.EndToEnd.SerialTrace.branch_result,
+    ``Solver.EndToEnd.SerialTrace.execute,
+    ``Solver.EndToEnd.SerialTrace.read_effect,
+    ``Solver.EndToEnd.SerialTrace.unique,
+    ``Solver.EndToEnd.SerialTrace.transmit,
+    ``Solver.EndToEnd.SerialTrace.batch,
+    ``Solver.Machine.Interrupt.PortTrace.retirement,
+    ``Solver.Machine.Interrupt.PortTrace.transfer,
+    ``Solver.Machine.Interrupt.PortTrace.ordered,
+    ``Solver.Machine.Interrupt.PortTrace.satisfied,
+    ``Solver.Machine.Interrupt.PortTrace.install,
+    ``Solver.Machine.Interrupt.PortTrace.verified,
     ``Solver.Certificate.LinkedPort.event,
     ``Solver.Certificate.LinkedPort.exchange_step,
     ``Solver.Certificate.LinkedPort.exchange_effect,
     ``Solver.Certificate.LinkedPort.simulation,
+    ``Solver.Certificate.LinkedPort.contract_of_exchange,
     ``Solver.Certificate.LinkedPort.verified,
     ``Solver.Certificate.LinkedPort.loaded,
     ``Solver.Certificate.LinkedPort.replay,
+    ``Solver.EndToEnd.TranslatedPort.verified,
+    ``Solver.EndToEnd.TranslatedPort.stream,
+    ``Solver.EndToEnd.TranslatedPort.closed,
+    ``Solver.EndToEnd.TranslatedPort.replay,
     ``Solver.Certificate.LinkedImage.valid_values,
     ``Solver.Certificate.LinkedImage.loaded,
     ``Solver.Certificate.LinkedImage.verified,
@@ -1315,8 +1380,16 @@ open Lean
     ``Solver.Binary.Transfer.ordered_copy,
     ``Solver.Binary.Transfer.progress,
     ``Solver.Binary.Transfer.repeated,
+    ``Solver.Binary.Transfer.repeated_state,
+    ``Solver.Binary.Transfer.Backward.pointers,
+    ``Solver.Binary.Transfer.Backward.copy,
+    ``Solver.Binary.Transfer.Backward.execute,
+    ``Solver.Binary.Transfer.Backward.linked,
     ``Solver.Binary.Transfer.Loop.rank,
     ``Solver.Binary.Transfer.Loop.counted,
+    ``Solver.Binary.Transfer.Forward.bytes,
+    ``Solver.Binary.Transfer.Forward.verified,
+    ``Solver.Binary.Transfer.Forward.linked,
     ``Solver.Binary.Stub.Move.correct,
     ``Solver.Binary.Stub.enters,
     ``Solver.Binary.Stub.trap_frame,
@@ -1335,6 +1408,7 @@ open Lean
     ``Solver.Binary.Artifact.File.le_eq,
     ``Solver.Binary.Artifact.File.parsed,
     ``Solver.Binary.Artifact.fetch_slice,
+    ``Solver.Binary.Import.receipt,
     ``Solver.Binary.Artifact.linked,
     ``Solver.Certificate.LinkedFlow.scalar_frame,
     ``Solver.Certificate.LinkedFlow.advance,
@@ -1348,6 +1422,9 @@ open Lean
     ``Solver.Certificate.LinkedValue.execute,
     ``Solver.Certificate.LinkedValue.loaded,
     ``Solver.Certificate.LinkedValue.verified,
+    ``Solver.Certificate.LinkedValue.entry,
+    ``Solver.Certificate.LinkedValue.Verified.entry,
+    ``Solver.Certificate.LinkedValue.pairedNumber,
     ``Solver.Certificate.LinkedValue.pairedEntry,
     ``Solver.Certificate.LinkedValue.pairedReturn,
     ``Solver.Certificate.LinkedValue.pairedTail,
@@ -1414,7 +1491,15 @@ run_meta do
     ``Solver.Resource.run_prefix_le,
     ``Solver.Resource.sound,
     ``Solver.Resource.verified,
-    ``Solver.Resource.counter_valid]
+    ``Solver.Resource.counter_valid,
+    ``Solver.Resource.Shared.Steps.trans,
+    ``Solver.Resource.Shared.Split.safe,
+    ``Solver.Resource.Shared.Split.step,
+    ``Solver.Resource.Shared.reachable_split,
+    ``Solver.Resource.Shared.sound_shared,
+    ``Solver.Resource.Shared.view_update,
+    ``Solver.Resource.Shared.owned_step,
+    ``Solver.Resource.Shared.verified]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} counter summary statements)"
@@ -1443,3 +1528,8 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} return summary statements)"
+
+run_meta do
+  let bad := Klean.badAxiomsOf (← getEnv) [``Solver.Certificate.LinkedArray.verified]
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println "AxiomGate ok (indexed ELF function array)"

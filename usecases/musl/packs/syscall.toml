@@ -1,0 +1,7 @@
+# Assumed Linux x86-64 syscall interface. Matching a site only identifies
+# the obligation. The ISA replay independently checks the complete site.
+[asm.syscall]
+result = "i64"
+output = "={ax}"
+inputs = ["{ax}", "{di}", "{si}", "{dx}", "{r10}", "{r8}", "{r9}"]
+clobbers = ["rcx", "r11", "memory"]

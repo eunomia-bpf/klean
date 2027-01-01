@@ -123,7 +123,8 @@ def index(db, inputs, stats, rules=None):
         stats["units"] += 1
         for row in records:
             if not row["local"]:
-                public[row["name"]].append((unit, row["spec_hash"]))
+                public[row["name"]].append(
+                    (unit, row["spec_hash"], row.get("contract_origin", "assumed")))
         del records, data, hit
     if not units:
         raise ValueError("no input units")
@@ -139,8 +140,14 @@ def dependencies(calls, local, public, specs):
             kind = "ambiguous"
         else:
             kind = "direct"
-        return dict(callee=name, kind=kind, targets=[unit for unit, _ in targets],
-                    spec_hash=digest([kind, targets, specs.get(name) if not targets else None]))
+        # ADR-008: a caller may trust a callee interface only as `assumed`
+        # unless that exact target's own certificate discharged it.
+        origin = (targets[0][2] if kind == "direct"
+                  and len(targets[0]) > 2 else "assumed")
+        return dict(callee=name, kind=kind, targets=[unit for unit, *_ in targets],
+                    contract_origin=origin,
+                    spec_hash=digest([kind, targets, origin,
+                                      specs.get(name) if not targets else None]))
 
     for (name, operand, names), count in calls:
         if name is not None:
@@ -157,7 +164,8 @@ def dependencies(calls, local, public, specs):
 def misses(db, units, public, specs, checker, graph, stats):
     for unit, key in units.items():
         records = json.loads(db.execute("SELECT records FROM units WHERE id=?", (key,)).fetchone()[0])
-        local = {r["name"]: [(unit, r["spec_hash"])] for r in records if r["local"]}
+        local = {r["name"]: [(unit, r["spec_hash"], r.get("contract_origin", "assumed"))]
+                 for r in records if r["local"]}
         for row in records:
             proof = row.pop("proof")
             edges = list(dependencies(row.pop("calls"), local, public, specs))

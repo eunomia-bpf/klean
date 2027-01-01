@@ -179,6 +179,14 @@ theorem next_scalar {f : Frame} {name : Option String} {c : Call} {rest : List S
     next resolve f = .tau (resume f rest (f.rt.bindResult name v)) := by
   simp [next, internal, body, known, applyInstr, inputs, result]
 
+/-- The checked operation is one local step, even when its flag is set.
+The branch on that flag and subsequent bus accesses remain separate steps. -/
+theorem next_checked {f : Frame} {name op signed w a b rest x y} (resolve : Resolve)
+    (body : f.block.body = ⟨some name, .checked op signed w a b⟩ :: rest)
+    (width : 0 < w) (left : evalScalar f.rt w a = some x) (right : evalScalar f.rt w b = some y) :
+    next resolve f = .tau (resume f rest (f.rt.setPair name (op.eval signed w x y))) := by
+  simp [next, internal, body, applyInstr, guard, width, left, right]
+
 abbrev platform (p : Platform) : Platform := { p with ControlState := Control }
 abbrev State (p : Platform) := MachineState (platform p)
 

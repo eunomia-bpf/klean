@@ -132,7 +132,10 @@ jobs:
       - name: Private memory separation
         run: lake env lean -DwarningAsError=true tests/llvm/Private.lean
       - name: Flow CFG checks
-        run: lake env lean tests/flow/check.lean
+        run: |
+          lake env lean tests/flow/check.lean
+          lake env lean tests/callgraph/check.lean
+          python3 -m unittest tests/callgraph/test_indirect_targets.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks

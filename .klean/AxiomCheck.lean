@@ -19,6 +19,7 @@ import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
+import Solver.Llvm.Symbolic.Ram
 import Solver.Llvm.Equiv
 import Solver.Lifecycle
 import Solver.Lifecycle.Protocol
@@ -267,6 +268,18 @@ open Lean
     ``Klean.Llvm.Effect.Hardware.Handle.poison_store,
     ``Klean.Llvm.Effect.Hardware.Handle.load_poison_iff,
     ``Klean.Llvm.Effect.Hardware.read_after_store,
+    ``Klean.Llvm.Symbolic.Ram.run_sound,
+    ``Klean.Llvm.Symbolic.Ram.machine_path,
+    ``Klean.Llvm.Symbolic.Ram.dma_read_irq,
+    ``Klean.Llvm.Symbolic.Ram.stop,
+    ``Klean.Llvm.Symbolic.Ram.advance,
+    ``Klean.Llvm.Symbolic.Ram.defer,
+    ``Klean.Llvm.Symbolic.Ram.selectWord,
+    ``Klean.Llvm.Symbolic.Ram.loadWord,
+    ``Klean.Llvm.Symbolic.Ram.jump,
+    ``Klean.Llvm.Symbolic.Ram.branch,
+    ``Klean.Llvm.Symbolic.Ram.dispatch,
+    ``Klean.Llvm.Symbolic.Ram.target,
     ``Klean.Llvm.Effect.Hardware.isolated_marks_trace,
     ``Solver.Machine.DMA.writeLE_preserves,
     ``Solver.Machine.DMA.isolated_range,

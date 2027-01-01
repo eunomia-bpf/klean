@@ -35,6 +35,7 @@ jobs:
         run: |
           NEED=()
           command -v clang >/dev/null 2>&1 || NEED+=(clang)
+          command -v llvm-mc >/dev/null 2>&1 || NEED+=(llvm)
           command -v gcc >/dev/null 2>&1 || NEED+=(gcc g++)
           command -v python3 >/dev/null 2>&1 || NEED+=(python3)
           command -v curl >/dev/null 2>&1 || NEED+=(curl ca-certificates)
@@ -127,6 +128,8 @@ jobs:
         run: lake env lean -DwarningAsError=true tests/compose/RelyGuarantee.lean
       - name: Layered component refinement checks
         run: lake env lean -DwarningAsError=true tests/compose/Layers.lean
+      - name: Replay linked x86-64 function ranges
+        run: python3 tests/boot/linked.py
       - name: Linked image entry composition
         run: lake env lean -DwarningAsError=true tests/boot/check.lean
       - name: Entry code write protection

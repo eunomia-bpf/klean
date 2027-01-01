@@ -714,13 +714,44 @@ theorem Span.limit_sound {a b : Bound} (high : Bool) (w : Nat)
   cases high <;> simp only [Span.limit, Span.has, Word, extremum_toNat,
     Bool.false_eq_true, ↓reduceIte] <;> split <;> omega
 
+/-- Take extrema in signed order and intersect with the representable range.
+Even a sign-crossing input can yield a one-sided result. Convert back to
+word order only after the intersection. -/
+def Span.signedLimit (high : Bool) (w : Nat) (a b : Span) : Span :=
+  let p := signedSpan w a
+  let q := signedSpan w b
+  let edge := fun x y : Int => if high then max x y else min x y
+  let sign := (2^(w-1) : Int)
+  (Constraint.signed w (max (-sign) (edge p.1 q.1)) (min (sign - 1) (edge p.2 q.2))).bounds
+
+theorem Span.signedLimit_sound {a b : Bound} (high : Bool) (w : Nat)
+    (hx : fit x a) (hy : fit y b) :
+    (Span.signedLimit high w (clip w a) (clip w b)).has
+      (extremum true high (BitVec.ofNat w x) (.ofNat w y)).toNat := by
+  have cast (z : BitVec w) : signedOf w z.toNat = z.toInt := by
+    simp [signedOf, BitVec.toInt_eq_msb_cond, BitVec.msb_eq_decide, ← Nat.not_lt]
+  have input {n : Nat} {c : Bound} (h : fit n c) :=
+    signedSpan_sound (clip_sound h w) (Nat.mod_lt _ (Nat.pow_pos (by decide)))
+  have ax := input hx
+  have ay := input hy
+  simp only [maskU, ← BitVec.toNat_ofNat, cast] at ax ay
+  unfold Span.signedLimit
+  apply Constraint.bounds_sound
+  simp only [Constraint.has, cast]
+  refine ⟨BitVec.isLt _, Int.max_le.mpr ⟨BitVec.le_toInt _, ?_⟩,
+    Int.le_min.mpr ⟨BitVec.toInt_le, ?_⟩⟩
+  all_goals
+    have eq := extremum_value true high (BitVec.ofNat w x) (.ofNat w y)
+    cases high <;> simp only [Bool.false_eq_true, ↓reduceIte] at eq ⊢ <;> omega
+
 def scalarTransfer (e : Env) (w : Nat) (op : ScalarOp) (args : List Val) : Value :=
   match op, args with
-  | .limit false high, [u, v] => do
+  | .limit signed high, [u, v] => do
     let a ← read e w u
     let b ← read e w v
-    return some (Span.limit high (clip w a) (clip w b))
-  | .limit false _, _ => none
+    return some (if signed then Span.signedLimit high w (clip w a) (clip w b)
+                 else Span.limit high (clip w a) (clip w b))
+  | .limit .., _ => none
   | _, _ => do
     guard (totalScalar op && args.all fun v => (read e w v).isSome)
     some none
@@ -935,14 +966,17 @@ theorem scalarTransfer_sound {op : ScalarOp} {args : List Val} {xs : List Scalar
     ∃ x, v = .word x ∧ fit x b := by
   unfold scalarTransfer at fact
   split at fact
-  · simp [Option.bind_eq_some_iff] at fact
+  · rename_i signed high _ _
+    simp [Option.bind_eq_some_iff] at fact
     obtain ⟨_, hu, _, hv, rfl⟩ := fact
     obtain ⟨_, eu, fu⟩ := operand h hu
     obtain ⟨_, ev, fv⟩ := operand h hv
     simp [List.mapM_cons, eu, ev] at inputs
     subst xs
     cases run
-    exact ⟨_, rfl, Span.limit_sound _ _ fu fv⟩
+    cases signed
+    · exact ⟨_, rfl, Span.limit_sound _ _ fu fv⟩
+    · exact ⟨_, rfl, Span.signedLimit_sound _ _ fu fv⟩
   · contradiction
   · simp [guard, failure, Option.bind_eq_some_iff] at fact
     obtain ⟨⟨known, reads⟩, rfl⟩ := fact

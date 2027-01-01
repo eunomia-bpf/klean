@@ -148,4 +148,20 @@ theorem drain_valid (ok : cfg.validBank = true) (inv : Valid cfg s q) :
     obtain ⟨r, v⟩ := x
     exact ih (s := DeviceConfig.write s r v) (flush_valid ok inv rfl)
 
+/-- Draining an appended queue applies the first part, then the second. -/
+theorem drain_append (d : DeviceSpec) (s : d.State) (q₁ q₂ : Queue) :
+    drain d s (q₁ ++ q₂) = drain d (drain d s q₁) q₂ := by
+  simp only [drain, List.foldl_append]
+
+/-- One flush step leaves the eventual drained state unchanged. -/
+theorem drain_of_flush (d : DeviceSpec) (s t : d.State) (q q' : Queue)
+    (h : flush d s q = some (t, q')) : drain d s q = drain d t q' := by
+  cases q with
+  | nil => simp [flush] at h
+  | cons x rest =>
+    obtain ⟨r, v⟩ := x
+    simp only [flush, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    simp only [drain, List.foldl_cons]
+
 end Solver.Machine.Bus

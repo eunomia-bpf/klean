@@ -3,7 +3,7 @@
 ## Property-relative coverage
 
 Measured 2027-01-01 UTC with Clang 19.1.7 and Lean 4.35.0. The Flow and
-assembly rules are from revision `7f9b649`. Each column counts
+assembly rules are from revision `9a89ed2`. Each column counts
 evidence for the property and unit in that row. Zero means no proof at
 that tier was produced. Function, instruction site and transaction counts
 have different units and must be read separately.
@@ -11,7 +11,7 @@ have different units and must be read separately.
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Minimal build, [preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 645 | 0 | 0 |
-| Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 16,435 | 0 | 0 |
+| Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 16,560 | 0 | 0 |
 | [PVSCSI](../usecases/linux/packs/pvscsi.toml), one projected transaction, no access after free | 1 | 1 | 1 | 0 |
 
 - **Extracted** counts parsed LLVM functions for the compilation database,
@@ -45,8 +45,8 @@ tiers are zero for every scope. An empty scope has no compiled C input.
 | net | 0 | 0 | 0 | 0 | 0 |
 | crypto | 0 | 0 | 0 | 0 | 0 |
 | kernel/bpf | 60 | 2,544 | 106 | 2,901 | 2,086 |
-| Other | 459 | 7,335 | 212 | 9,949 | 7,458 |
-| Total | 773 | 16,979 | 645 | 22,069 | 16,435 |
+| Other | 459 | 7,335 | 212 | 9,949 | 7,583 |
+| Total | 773 | 16,979 | 645 | 22,069 | 16,560 |
 
 ## Minimal build and assembly accounting
 
@@ -70,6 +70,20 @@ only through each function's first multiline `callbr` reproduces the older
 20,436. The other 1,633 sites occur later in those same functions.
 Standalone assembly files are outside this count.
 
+The old cutoff omitted 1,098 instruction receipts, 233 empty compiler
+barriers and 302 unresolved sites. Those 302 comprise 153 control-flow,
+130 ISA contract, 14 privilege and 5 interrupt obligations. Every omitted
+site also needs binary binding. The sweep checks the two disjoint parts
+against the full stream at each tier and reconciles each part across
+subsystems. Read `callbr_partition` under `assembly` or an individual
+scope for both sets of tiers and the later sites' primary debt.
+
+| Inline assembly sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Through first `callbr` or end of function | 20,436 | 15,462 | 0 | 0 |
+| After first `callbr` | 1,633 | 1,098 | 0 | 0 |
+| Full stream | 22,069 | 16,560 | 0 | 0 |
+
 **Atomic ops = 0** counts the LLVM opcodes `atomicrmw`, `cmpxchg` and `fence`.
 The sweep cross-checks these counts against Clang IR. It separately
 finds zero `load atomic` and zero `store atomic` instructions in this build.
@@ -83,27 +97,28 @@ atomicity and ordering remain open.
 | Empty memory clobber | 4,194 | 4,427 |
 | Empty register constraint | 70 | 75 |
 | Sequential x86lean | 13,618 | 14,546 |
-| System interface | 1,657 | 1,814 |
+| System interface | 1,774 | 1,939 |
 | LNSym | 0 | 0 |
-| PrivAsmTCB | 897 | 1,207 |
+| PrivAsmTCB | 780 | 1,082 |
 | Total | 20,436 | 22,069 |
 
-The assembly command counts 20,862 sites outside `PrivAsmTCB`. Its
+The assembly command counts 20,987 sites outside `PrivAsmTCB`. Its
 coverage field includes 4,427 empty memory clobbers recognized by syntax.
 For the stricter **LocallyCertified** column, the sweep requires each
 site's canonical instruction references to resolve to audited theorems.
-That leaves 16,435 sites backed by 165 distinct certificates. A compiler
-clobber alone gives no DMA ordering proof. Of 5,457 functions with sites,
-4,956 have no residual site in the assembly command's classification.
+That leaves 16,560 sites backed by 166 distinct certificates. The
+system interface now includes 125 `cpuid` sites on the same ordered
+stream as revision `7f9b649`. Of 5,457 functions with sites, 5,011 have
+no residual site in the assembly command's classification.
 
 The sweep reads the solver's debt assignment for each residual site.
-The first five rows partition all 1,207 residuals. The last row overlaps
+The first five rows partition all 1,082 residuals. The last row overlaps
 every category because canonical replay leaves final binary binding open.
 
 | Debt | Sites | Next obligation |
 | --- | ---: | --- |
 | ControlFlowLiftingDebt | 415 | Branching assembly and alternatives |
-| IsaContractDebt | 627 | Operand constraints, decoding and remaining instruction effects |
+| IsaContractDebt | 502 | Operand constraints, decoding and remaining instruction effects |
 | MissingInterruptSemantics | 16 | Interrupt acceptance and restore |
 | MissingPrivilegeSemantics | 138 | Privileged register effects |
 | MissingDeviceSemantics | 11 | Remaining device interactions |
@@ -164,6 +179,40 @@ The two source mutations use scratch copies. The device variant tests a
 trust assumption. None of these checks establishes an upstream defect.
 The barrier deletion refutes ordered publication. Only the reset and
 drain variants exhibit access after free.
+
+### Ordering on every execution prefix
+
+The pack's `[order]` section lists required subsequences independently of
+path selection. The [ordering checker](../solver/Solver/EndToEnd/Order.lean)
+checks the history before each enabled action and at every reached state,
+including terminal states. `choices_cover` proves that every CPU or device
+step has a corresponding action with the same Core label. The proof keeps
+an action walk for each trace, so a silent action can still be identified
+in the projected execution. A fuel limit reached during replay fails the
+check.
+
+The [transaction proof](../solver/Solver/Certificate/Precedence.lean)
+requires masking, locking, descriptor write, release, publication and
+doorbell before a DMA fetch. A completion interrupt requires the fetch,
+write and raise in order. Handler consumption additionally requires
+delivery and the handler's own mask, lock and read. Reclamation requires
+stop, mute, IRQ detachment, reset and acknowledgement. Shutdown can cancel
+the request before completion.
+
+`orderedCycle` proves `ContractSatisfied` for the intersection of this
+order and the retirement contract on one execution. `dischargeJoint`
+uses two implementation proofs for the same machine and initial state,
+retaining their dependencies in `AllAssumptionsHold`. The retirement
+proof uses `semantic_certificate_compose` for CPU and DMA safety and
+`contract_discharge_sound` for the software implementation.
+
+The three negative theorems refute that same combined contract. In
+`releaseRejected` an enabled fetch has a prefix with no release fence.
+In `resetRejected` and `noDrainRejected` a late write contradicts
+retirement. The non-draining device **passes** the order check alone,
+showing why acknowledgement order cannot establish quiescence.
+The transaction records the checked policy and the four theorem names
+under `order` and `ordered_retirement`.
 
 ### From the doorbell to the last access
 

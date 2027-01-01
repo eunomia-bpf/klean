@@ -1,5 +1,6 @@
 import Solver.AxiomGate
 import Solver.Core
+import Solver.Certificate.Precedence
 import Solver.Certificate.Reclamation
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
@@ -148,6 +149,15 @@ open Lean
     ``Solver.Machine.DMA.teardown_reaches_free,
     ``Solver.Machine.DMA.reclamation_invariant,
     ``Klean.Llvm.Equiv.concrete,
+    ``Solver.EndToEnd.Order.satisfied,
+    ``Solver.EndToEnd.joint_satisfied,
+    ``Solver.EndToEnd.dischargeJoint,
+    ``Solver.Machine.Transaction.choices_cover,
+    ``Solver.Machine.Transaction.precedence_satisfied,
+    ``Solver.Machine.Transaction.fetch_ordered,
+    ``Solver.Machine.Transaction.ordered_retirement,
+    ``Solver.Machine.Transaction.missing_release,
+    ``Solver.Machine.Transaction.late_access,
     ``Solver.EndToEnd.dischargeWith,
     ``Solver.Machine.Transaction.retirement_satisfied,
     ``Solver.Machine.Transaction.retirement_refined,

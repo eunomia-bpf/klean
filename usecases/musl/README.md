@@ -51,7 +51,9 @@ the syscall number to the first argument keeps the binary observation
 and removes its SSA match. A store or unknown accumulator input blocks
 the binary proof.
 
-The full command checks the archive before unpacking, configures an
+The full command records the archive's SHA-256 as provenance metadata
+only, alongside the pinned value, without blocking unpacking on a
+mismatch, then configures an
 out-of-tree build with `CC=clang CFLAGS="-g -fno-discard-value-names"` and
 `--disable-static`, then builds `lib/libc.so`. Clang's `-MJ` fragments
 and the assembler pipelines from the build log are reconciled with every

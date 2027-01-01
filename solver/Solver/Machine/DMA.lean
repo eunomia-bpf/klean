@@ -124,6 +124,46 @@ inductive Step (base : Platform) (d : DeviceSpec) :
 def machine (base : Platform) (d : DeviceSpec) : MachineSemantics (platform base d) :=
   ⟨Step base d⟩
 
+/-- Replace only a CPU's language continuation. In particular the TLB is
+still the hardware cache and can be changed by any subsequent walk. -/
+def withControl {P : Platform} (s : MachineState P) (c : CpuId) (x : P.ControlState) : MachineState P :=
+  { s with cpus := fun k => { s.cpus k with control := if k = c then x else (s.cpus k).control } }
+
+theorem control_frame {s t : State base d} {l} (h : Step base d s l t)
+    (c : CpuId) (x : base.ControlState) :
+    (t.cpus c).control = (s.cpus c).control ∧
+    Step base d (withControl s c x) l (withControl t c x) := by
+  constructor
+  · cases h <;> try rfl
+    all_goals simp only [update]; split <;> simp_all
+  have transport {l u v} (h : Step base d (withControl s c x) l u) (eq : u = v) :
+      Step base d (withControl s c x) l v := eq ▸ h
+  cases h
+  case io _ _ _ _ _ h => exact .io _ _ _ _ _ _ h
+  case flush _ _ _ h => exact .flush _ _ _ _ h
+  case autonomous _ _ _ kind h => exact .autonomous _ _ _ _ kind h
+  case raise _ _ _ h => exact .raise _ _ _ _ h
+  case issue _ _ _ _ _ _ permit h => exact .issue _ _ _ _ _ _ _ permit h
+  case complete _ _ pending h => exact .complete _ _ _ pending h
+  case revoke => exact .revoke _ _ _
+  case invalidate => exact .invalidate _ _ _
+  case cpuRead => apply Step.cpuRead <;> assumption
+  case cpuWrite => apply Step.cpuWrite <;> assumption
+  case dropRef => exact .dropRef _ _ _
+  case unmap => exact .unmap _ _ _
+  case shootdown => exact .shootdown _ _ _
+  case revokeAll => exact .revokeAll _ _
+  case flushCaches => exact .flushCaches _
+  case free => exact .free _ _
+  case' walk k v miss => refine transport (.walk _ k v miss) ?_
+  case' invlpg k v => refine transport (.invlpg _ k v) ?_
+  all_goals
+    simp only [withControl]
+    congr 1
+    funext i
+    simp only [update]
+    split <;> simp_all
+
 def Free (s : State base d) (r : Region) : Prop :=
   ∀ p, r p = true → s.memorySys.freed p = true
 
@@ -454,6 +494,11 @@ def deviceBinding {P : Platform} (actual : MachineSemantics P) (init : MachineSt
   ⟨cfg.name, .deviceSpec,
     ∃ sim : ForwardSim actual (machine base cfg.spec) some, sim.rel init start⟩
 
+theorem identity_trace (tr : Trace) : mapTrace some tr = tr := by
+  induction tr with
+  | nil => rfl
+  | cons _ _ ih => simp [mapTrace, ih]
+
 theorem external_irq_order {P : Platform} {actual : MachineSemantics P}
     {init : MachineState P} {start : State base cfg.spec}
     (holds : AllAssumptionsHold [deviceBinding actual init base cfg start])
@@ -463,12 +508,7 @@ theorem external_irq_order {P : Platform} {actual : MachineSemantics P}
       (start.devices dev : Bank).completions tr := by
   obtain ⟨sim, related⟩ := holds.1
   obtain ⟨_, path, _⟩ := sim.sound_steps run related
-  have identity : ∀ xs : Trace, mapTrace some xs = xs := by
-    intro xs
-    induction xs with
-    | nil => rfl
-    | cons _ _ ih => simp [mapTrace, ih]
-  rw [identity] at path
+  rw [identity_trace] at path
   exact ordered_of_balance (base := base) (cfg := cfg) dev
     (fun _ _ _ h => step_balance dev ordered h) path
 

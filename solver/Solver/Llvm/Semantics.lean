@@ -72,6 +72,10 @@ structure Rt where
   /-- A replay supplies one arbitrary choice per dynamic freeze. -/
   choices : Nat → Word := fun _ => 0
   cursor : Nat := 0
+  /-- Block identities reserved for private storage by the embedding. It
+  must establish that these allocations never escape to shared memory,
+  another CPU, a device or an external call. No implicit stack exemption. -/
+  privateBlocks : List Nat := []
 
 def Rt.get (r : Rt) (name : String) : Option Scalar :=
   (r.regs.find? (fun x => x.1 == name)).map Prod.snd

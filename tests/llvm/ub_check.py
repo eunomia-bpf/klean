@@ -76,6 +76,18 @@ entry:
   %result = select i1 %overflow, i32 %diff, i32 %r
   ret i32 %result
 }
+define i32 @spill(i32 %x) {
+entry:
+  %p = alloca i32, align 4
+  %a = add nuw i32 %x, 1
+  store i32 %a, ptr %p, align 4
+  %v = load i32, ptr %p, align 4
+  %f = freeze i32 %v
+  %diff = xor i32 %f, %f
+  %overflow = icmp eq i32 %x, -1
+  %result = select i1 %overflow, i32 %diff, i32 %f
+  ret i32 %result
+}
 define i32 @unchanged(i32 %x) {
 entry:
   %a = freeze i32 %x
@@ -85,17 +97,36 @@ entry:
 fixture_path = os.path.join(work, "defined.ll")
 open(fixture_path, "w").write(fixture)
 functions = K.parse_ll(fixture)
-assert {f["name"] for f in functions} == {"stable", "masked", "roundtrip", "unchanged"}
+assert {f["name"] for f in functions} == {"stable", "masked", "roundtrip", "spill", "unchanged"}
 for fn in functions:
     blocks = ", ".join(K.emit_block(b, fn) for b in fn["blocks"])
     lines.append(f'def fn_{fn["name"]} : Fn := {{ name := "{fn["name"]}", '
                  f'params := [("x", .i 32)], ret := .i 32, blocks := [{blocks}] }}')
+# Check the entire private body with the same prefix checker used by
+# Hardware.internal_steps. No external memory response is available here.
+lines.append("""def privateReturn (x : Word) : Option Scalar := do
+  let r : Rt := { mem := Mem.empty, privateBlocks := [1], choices := fun _ => 123 }
+  let .running f ← Effect.enter fn_spill [x] r | none
+  let t ← Effect.runInternal f.rt f.block.body
+  let .running done := Effect.resume f [] t | none
+  let .ret v := Effect.next (fun _ _ _ => none) done | none
+  return v
+""")
 for opt in ("-O0", "-O2"):
     library = os.path.join(work, f"defined{opt}.so")
     subprocess.run(["clang", opt, "-shared", "-fPIC", fixture_path, "-o", library], check=True)
     native = ctypes.CDLL(library)
+    spill = native.spill
+    spill.argtypes = [ctypes.c_uint32]
+    spill.restype = ctypes.c_uint32
+    for x in (0, 7, 0x12345678, 4294967295):
+        expected = spill(x)
+        lines.append(f"#guard runEntry fn_spill 4 [{x}] == some {expected}")
+        lines.append(f"#guard privateReturn {x} == some (.word {expected})")
     for fn in functions:
         name = fn["name"]
+        if name == "spill":
+            continue
         call = getattr(native, name)
         call.argtypes = [ctypes.c_uint32]
         call.restype = ctypes.c_uint32
@@ -110,6 +141,7 @@ print(r.stdout.strip())
 if r.returncode != 0:
     print(r.stderr)
     sys.exit(1)
+print("8 private spill observations agree with Clang")
 # Deeper UB surface: shift range, div/rem by zero, INT_MIN / -1, GEP out of
 # block bounds, null deref and uninitialised stack reads.
 sem = r"""import Klean.Llvm.Summary

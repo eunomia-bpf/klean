@@ -155,8 +155,81 @@ example (d : DeviceSpec) (bank : d.State) (q : Bus.Queue)
   all_goals try exact fun _ _ _ => rfl
   · exact ⟨rfl, rfl⟩
 
+private def spill : List Stmt := [
+  ⟨some "p", .alloca (.i 16) none⟩,
+  ⟨some "x", .binop .add { nsw := true } 16 (.int 16 32767) (.int 16 1)⟩,
+  ⟨none, .store (.i 16) (.reg "p") (.reg "x") 2⟩,
+  ⟨none, .store (.i 8) (.reg "p") (.int 8 42) 1⟩,
+  ⟨some "r", .load (.i 16) (.reg "p") 2⟩,
+  ⟨some "y", .freeze (.i 16) (.reg "r")⟩]
+
+private def publish : List Stmt := [⟨none, .store (.i 16) (.arg 0) (.reg "y") 2⟩]
+
+private def spilling : Effect.Frame :=
+  let f := start (spill ++ publish)
+  { f with rt := { f.rt with privateBlocks := [1] } }
+
+private def spilled := (Effect.runInternal spilling.rt spill).getD spilling.rt
+
+-- Overwriting just the low byte leaves the loaded word poisoned. The
+-- resulting freeze supplies the MMIO value, without publishing the spill.
+#guard spilled.get "r" == some .poison
+#guard spilled.get "y" == some (.word 15)
+#guard (Effect.runInternal spilling.rt (spill ++ publish)).isNone
+#guard (Effect.runInternal { spilling.rt with privateBlocks := [] } spill).isNone
+#guard (Effect.runInternal spilled [⟨none, .store (.i 32) (.reg "p") .poison 1⟩]).isNone
+#guard (Effect.runInternal spilled [⟨none, .load (.i 8) .poison 1⟩]).isNone
+
+example (d : DeviceSpec) (bank : d.State) (q : Bus.Queue)
+    (issued : Bus.issue d d.init [] ⟨.mmio, 64, 2, 15, true⟩ = some (bank, q)) :
+    ∃ t, Steps (machine base d binding) (initial d 64 spilling)
+      (List.replicate spill.length .tau ++ [.vis (.mmioWrite 0 3 64 2 15)]) t ∧
+      t.devices 3 = bank ∧ t.bus 3 = q ∧ t.memory = (initial d 64 spilling).memory := by
+  have pre := internal_steps binding (initial d 64 spilling) 0 spilling spill publish
+    (t := spilled) rfl rfl
+  refine ⟨_, pre.trans (.single (.cpu 0 ?_ (.vis _ _ _ _ _ _ _ rfl rfl
+    (.io _ 0 3 ⟨.mmio, 64, 2, 15, true⟩ bank q rfl rfl issued)))), rfl, rfl, rfl⟩
+  unfold Ready
+  intros
+  rfl
+
+-- A reservation cannot turn a missing block into an external transaction.
+private def rejectsMissing : Bool := Id.run do
+  let f := start [⟨none, .store (.i 16) (.arg 0) (.int 16 1) 2⟩]
+  let .vis (.fault _) _ := Effect.next (fun _ _ _ => some 64)
+    { f with rt := { f.rt with privateBlocks := [2] } } | return false
+  return true
+
+#guard rejectsMissing
+
+-- A shared poison store still cannot be sent as an arbitrary bus word.
+private def rejectsSharedPoison : Bool := Id.run do
+  let f := start [⟨none, .store (.i 16) (.arg 0) .poison 2⟩]
+  let .vis (.fault "unsupported poison store") _ :=
+    Effect.next (fun _ _ _ => some 64) f | return false
+  return true
+
+#guard rejectsSharedPoison
+
 private def done : Label := .vis (.dmaCompletion 3 1)
 private def irq (cfg : DeviceConfig) : Label := .vis (.irqRaise 3 cfg.vector)
+
+private def concurrent (cfg : DeviceConfig) : System base cfg.spec :=
+  { initial cfg.spec 64 spilling with iommu := (pending cfg).iommu }
+
+-- Neither order of the private spill and the DMA write loses the physical
+-- update. Both reach the same continuation just before the MMIO request.
+example (cfg : DeviceConfig) :
+    let silent := List.replicate spill.length Label.tau
+    ∃ t, Steps (machine base cfg.spec binding) (concurrent cfg) (silent ++ [done]) t ∧
+      Steps (machine base cfg.spec binding) (concurrent cfg) (done :: silent) t ∧
+      t.memory 91 = 99 ∧ (t.cpus 0).control = Effect.resume spilling publish spilled := by
+  have run := Steps.single (M := DMA.machine (Effect.platform base) cfg.spec)
+    (DMA.Step.complete (base := Effect.platform base) (d := cfg.spec) (concurrent cfg) ⟨3, 1, ⟨17⟩, 91, some 99⟩
+      { cfg.initial with completions := 1, lastData := 42 } List.mem_cons_self rfl)
+  obtain ⟨first, last⟩ := internal_commutes (p := base) (d := cfg.spec) binding 0
+    spilling spill publish (t := spilled) rfl rfl run
+  exact ⟨_, first, last, rfl, rfl⟩
 
 -- The same IRQ is reachable with one prior completion, without delivering it.
 example (cfg : DeviceConfig) :

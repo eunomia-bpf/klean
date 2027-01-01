@@ -328,11 +328,6 @@ def read_val(s, i):
     return (s[i:].split(",")[0].split(")")[0].strip(), "raw"), i
 
 
-def parse_gep_extra(s, i):
-    """Parse an inline constant expression for a GEP index, e.g. `inttoptr (i8 0 to ptr)`."""
-    return read_val(s, i)
-
-
 INLINE_ASM = re.compile(
     rf'(?<!\S)asm\s+((?:(?:sideeffect|alignstack|inteldialect|unwind)\s+)*)'
     rf'({QUOTED})\s*,\s*({QUOTED})\s*\(')
@@ -540,10 +535,20 @@ def parse_call(body, result, op):
         call = dict(result=result, op=op, callee=operand[1:] if direct else None,
                     indirect=not direct, operand=operand, args=args,
                     arg_tys=[read_ty(a, 0)[0] for a in inputs])
-        # A variadic call spells the function type after the return type.
-        prefix = re.sub(r"\s+\([^()]*\)$", "", body[:match.start()].strip())
-        if (ret := re.search(r"(?<!\S)i([1-9]\d*)$", prefix)) and int(ret[1]) <= 64:
-            call["ret_ty"] = ret[0]
+        # The return type is the first type after tail markers, calling
+        # conventions and result attributes (e.g. `call i8 noundef @f`).
+        prefix = body[:match.start()].strip()
+        for _ in range(8):
+            before = prefix
+            prefix = re.sub(r"^(?:tail|musttail|notail|fastcc|ccc|coldcc|fastcallcc|"
+                            r"x86_fastcallcc|x86_64_sysvcc|win64|aarch64_aapcscc|swiftcc|"
+                            r"ptx_device|amdgpu_\w+|hipcc|cc\d+)\s+", "", prefix)
+            prefix = strip_attrs(prefix)
+            if prefix == before:
+                break
+        ret, _ = read_ty(prefix, 0)
+        if re.fullmatch(r"i([1-9]\d*)", ret or "") and int(ret[1:]) <= 64:
+            call["ret_ty"] = ret
         if op == "call" and result and (checked := OVERFLOW.fullmatch(operand)):
             sign, arithmetic, bits = checked.groups()
             ret = PAIR.fullmatch(body[:match.start()].strip())

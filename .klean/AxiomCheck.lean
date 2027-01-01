@@ -132,6 +132,7 @@ import Solver.EndToEnd.PostedBudget
 import Solver.EndToEnd.PostedBudgetPair
 import Solver.EndToEnd.PostedBudgetResume
 import Solver.EndToEnd.PostedBudgetCost
+import Solver.EndToEnd.PostedBudgetOverlap
 import Solver.EndToEnd.PostedBudgetReplay
 import Solver.EndToEnd.PostedRetry
 import Solver.EndToEnd.PostedRetryReturn
@@ -1407,6 +1408,7 @@ open Lean
     ``Solver.Machine.PostedOutput.Stream.check_iff,
     ``Solver.Machine.PostedOutput.Stream.checkChunks_iff,
     ``Solver.Machine.PostedOutput.Stream.check_execute,
+    ``Solver.Machine.PostedOutput.Stream.step_execute,
     ``Solver.Machine.PostedOutput.Stream.resume,
     ``Solver.Machine.PostedOutput.Stream.feed_execute,
     ``Solver.Machine.PolledOutput.valid_bank,
@@ -1830,6 +1832,7 @@ run_meta do
     ``Solver.EndToEnd.PostedBudget.polls_exhausted,
     ``Solver.EndToEnd.PostedBudget.replay_cost,
     ``Solver.EndToEnd.PostedBudget.execute_cost,
+    ``Solver.EndToEnd.PostedBudget.execute_overlap,
     ``Solver.EndToEnd.PostedBudget.retry_iff,
     ``Solver.EndToEnd.PostedBudget.recovered_count,
     ``Solver.EndToEnd.PostedBudget.execute_recovered,

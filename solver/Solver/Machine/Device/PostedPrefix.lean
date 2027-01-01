@@ -23,13 +23,16 @@ def AtCut (q : Cursor) (seen : List UInt8) (initial bank : Bank) (fifo : Bus.Que
 
 variable {p : Platform}
 
-private theorem step_execute (ok : c.valid = true)
+/-- A checked label changes only the selected bank and queue. Expose both
+updates so that other devices can retain their own in-flight writes. -/
+theorem step_execute (ok : c.valid = true)
     {q r : Cursor} {l : Label} (hit : step c i d q l = some r)
     {seen : List UInt8} {initial : Bank} (s : DMA.State p (c.registerBank true).spec)
     (cut : AtCut c q seen initial (s.devices d) (s.bus d)) :
     q.unsent = observe c i d [l] ++ r.unsent ∧
-    ∃ t, (DMA.machine p (c.registerBank true).spec).step s l t ∧ t.memory = s.memory ∧
-      AtCut c r (seen ++ observe c i d [l]) initial (t.devices d) (t.bus d) := by
+    ∃ bank fifo, (DMA.machine p (c.registerBank true).spec).step s l
+      { s with devices := DMA.update s.devices d bank, bus := DMA.update s.bus d fifo } ∧
+      AtCut c r (seen ++ observe c i d [l]) initial bank fifo := by
   rcases q with ⟨req, due⟩
   cases due with
   | true =>
@@ -42,8 +45,8 @@ private theorem step_execute (ok : c.valid = true)
       refine ⟨by simp [observe, silent, Cursor.unsent], ?_⟩
       have flush : Bus.flush (c.registerBank true).spec (s.devices d) (s.bus d) =
           some (applyByte c (s.devices d) b, []) := by rw [queue]; rfl
-      refine ⟨_, DMA.Step.flush s d _ _ flush, rfl, ?_⟩
-      simp [AtCut, observe, silent, DMA.update, bank]
+      refine ⟨_, _, DMA.Step.flush s d _ _ flush, ?_⟩
+      simp [AtCut, observe, silent, bank]
     · simp [step, h] at hit
   | false =>
     obtain ⟨queue, bank⟩ := cut
@@ -64,8 +67,8 @@ private theorem step_execute (ok : c.valid = true)
             refine ⟨by cases c.ready v <;> simp [Cursor.unsent, observe, output_poll], ?_⟩
             have rd : Bus.issue (c.registerBank true).spec (s.devices d) (s.bus d) (poll c v) =
                 some (s.devices d, []) := by rw [queue]; exact issue_poll c true _ v
-            refine ⟨_, DMA.Step.io s i d _ _ _ rd, rfl, ?_⟩
-            simp [AtCut, observe, output_poll, DMA.update, bank]
+            refine ⟨_, _, DMA.Step.io s i d _ _ _ rd, ?_⟩
+            simp [AtCut, observe, output_poll, bank]
           · simp [step, h, PolledOutput.Stream.step, hv, pollEq] at hit
     | pending b bs =>
       by_cases sendEq : l = .vis ((send c b).event i d)
@@ -76,9 +79,9 @@ private theorem step_execute (ok : c.valid = true)
         have wr : Bus.issue (c.registerBank true).spec (s.devices d) (s.bus d) (send c b) =
             some (s.devices d, [(c.dataRegister true, b.toUInt64)]) := by
           rw [queue]; exact issue_data c true ok _ b
-        refine ⟨_, DMA.Step.io s i d _ _ _ wr, rfl, ?_⟩
+        refine ⟨_, _, DMA.Step.io s i d _ _ _ wr, ?_⟩
         rw [show observe c i d [.vis ((send c b).event i d)] = [b] by simp [observe, output_send]]
-        exact ⟨seen, b, rfl, rfl, by simp [DMA.update], by simp [DMA.update, bank]⟩
+        exact ⟨seen, b, rfl, rfl, rfl, bank⟩
       · simp [step, h, PolledOutput.Stream.step, sendEq] at hit
 
 /-- Resume on the very state reached at a previous cut. A chunk can begin
@@ -100,12 +103,13 @@ theorem resume (ok : c.valid = true)
     | none => simp [feed, one] at hit
     | some u =>
       have tail : feed c i d u tr = some r := by simpa [feed, one] using hit
-      obtain ⟨first, t, move, keep, next⟩ := step_execute c i d ok one s cut
-      obtain ⟨rest, z, run, mem, last⟩ := ih tail t next
+      obtain ⟨first, bank, fifo, move, next⟩ := step_execute c i d ok one s cut
+      let t := { s with devices := DMA.update s.devices d bank, bus := DMA.update s.bus d fifo }
+      obtain ⟨rest, z, run, mem, last⟩ := ih tail t (by simpa [t, DMA.update] using next)
       have split : observe c i d (l :: tr) = observe c i d [l] ++ observe c i d tr :=
         List.filterMap_append (l := [l]) (l' := tr)
       rw [split, ← List.append_assoc seen]
-      exact ⟨by rw [first, rest, List.append_assoc], z, .step move run, mem.trans keep, last⟩
+      exact ⟨by rw [first, rest, List.append_assoc], z, .step move run, mem, last⟩
 
 /-- Every accepted prefix has a concrete execution, even if finish would
 reject the cursor. Observed requests and unsent bytes partition the input. -/

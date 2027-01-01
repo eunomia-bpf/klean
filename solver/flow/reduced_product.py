@@ -39,7 +39,7 @@ class Span:
 
 
 WORD = Span()
-TOTAL_INTRINSIC = re.compile(r"llvm\.(fsh[lr]|[us]m(?:in|ax)|ctpop|bitreverse|bswap)\.i([1-9]\d*)")
+TOTAL_INTRINSIC = re.compile(r"llvm\.(fsh[lr]|[us]m(?:in|ax)|[us](?:add|sub)\.sat|ctpop|bitreverse|bswap)\.i([1-9]\d*)")
 SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "ashr", "lshr",
           "udiv", "sdiv", "urem", "srem"}
 SUPPORTED = SCALAR | {"phi", "icmp", "zext", "sext", "trunc", "freeze",

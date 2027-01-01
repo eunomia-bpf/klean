@@ -631,6 +631,8 @@ open Lean
     ``Klean.Llvm.funnel_rotate,
     ``Klean.Llvm.extremum_value,
     ``Klean.Llvm.extremum_toNat,
+    ``Klean.Llvm.saturate_unsigned,
+    ``Klean.Llvm.saturate_signed,
     ``Klean.Llvm.Rt.project_setPair,
     ``Klean.Llvm.OverflowOp.propagate,
     ``Klean.Llvm.OverflowOp.flagged,

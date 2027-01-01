@@ -295,13 +295,14 @@ probes = {}
 for width in (8, 13, 32, 64):
     ty = f"i{width}"
     sign = 1 << (width - 1)
-    for op in ("fshl", "fshr", "smin", "smax", "umin", "umax", "abs"):
+    for op in ("fshl", "fshr", "smin", "smax", "umin", "umax", "abs",
+               "uadd.sat", "usub.sat", "sadd.sat", "ssub.sat"):
         funnel = op in ("fshl", "fshr")
         params = f"{ty}, i1 immarg" if op == "abs" else ", ".join([ty] * (3 if funnel else 2))
         symbol = f"llvm.{op}.{ty}"
         overloads[symbol] = f"declare {ty} @{symbol}({params})"
         for flag in ([False, True] if op == "abs" else [False]):
-            name = f"{op}{width}" + ("_checked" if flag else "")
+            name = f"{op.replace('.', '_')}{width}" + ("_checked" if flag else "")
             prefix = "" if width == 64 else "\n".join(
                 f"  %{a} = trunc i64 %{a}0 to {ty}" for a in "abn")
             a, b, n = (f"%{x}0" if width == 64 else f"%{x}" for x in "abn")

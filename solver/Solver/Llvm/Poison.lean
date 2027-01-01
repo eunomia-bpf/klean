@@ -322,7 +322,7 @@ theorem StateBelow.arrive {r t : Rt} (h : StateBelow r t) (label : String) :
 
 /-- Instructions whose execution is monotone in definedness. -/
 def monotoneInstr : Instr → Bool
-  | .gep .. | .store .. | .freeze .. => false
+  | .gep .. | .store .. | .freeze .. | .checked .. => false
   | .call c => (scalarCall c).isSome
   | _ => true
 
@@ -333,7 +333,7 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
   have mem : t.mem = r.mem := by rw [h.rest]
   have pred : t.pred = r.pred := by rw [h.rest]
   cases i with
-  | gep | store | freeze => simp [monotoneInstr] at ok
+  | gep | store | freeze | checked => simp [monotoneInstr] at ok
   | binop op flags w a b =>
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at run ⊢
@@ -459,8 +459,8 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at run ⊢
     obtain ⟨x, hx, rfl⟩ := run
-    obtain ⟨x', hx', bx⟩ := evalScalar_below h _ _ x hx
-    exact ⟨_, ⟨x', hx', rfl⟩, h.bind name bx⟩
+    have hpairs : t.pairs = r.pairs := by rw [h.rest]
+    exact ⟨_, ⟨x, by simpa [Rt.project, hpairs] using hx, rfl⟩, h.bind name (.refl x)⟩
   | insertvalue a b _ | extram _ _ a b =>
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at run ⊢

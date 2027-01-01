@@ -1197,7 +1197,7 @@ open Lean
     ``Solver.Machine.Memory.Lock.satisfied,
     ``Solver.EndToEnd.LinkedTable.load_certified,
     ``Solver.EndToEnd.LinkedTable.table_safety,
-    ``Solver.EndToEnd.LinkedTable.elf_table_safety]
+    ``Solver.EndToEnd.LinkedTable.elf_table_safety,
     ``Klean.Llvm.Poison.binary,
     ``Klean.Llvm.Poison.scalarOp,
     ``Klean.Llvm.Poison.apply_below,

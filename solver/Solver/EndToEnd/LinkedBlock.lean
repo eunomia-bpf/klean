@@ -91,10 +91,12 @@ def classify : Op → Option Action
   | .jmp (.rel d) => some (.jump d)
   | _ => none
 
-/-- Both graph and block use the same prefix policy and exact-slice check. -/
+/-- Both graph and block use the same prefix policy and exact-slice check.
+FS and GS overrides are admitted. The action classification still decides the
+destination, so a segment prefix does not admit a memory store. -/
 def decodeWith {α : Type} (view : Op → Option α) (op : α → Op) (bs : Bytes) : Option α :=
   match bs with
-  | [] | 0x64 :: _ | 0x65 :: _ | 0x66 :: _ => none
+  | [] | 0x66 :: _ => none
   | _ => Solver.Binary.decodeAs view op (bs.map UInt8.ofBitVec)
 
 theorem decodeWith_exact {α : Type} {view : Op → Option α} {op : α → Op}
@@ -107,6 +109,16 @@ theorem decodeWith_exact {α : Type} {view : Op → Option α} {op : α → Op}
 
 def decode := decodeWith classify Action.op
 
+/-- No store form is classified, whatever the effective address or segment. -/
+theorem classify_store (z : Size) (ea : Ea) (x : Operand) :
+    classify (.mov z (.mem ea) x) = none ∧
+    (∀ k, k ≠ .cmp → k ≠ .test → classify (.bin k z (.mem ea) x) = none) ∧
+    (∀ k, classify (.un k z (.mem ea)) = none) := by
+  refine ⟨?_, fun k hc ht => ?_, fun _ => ?_⟩
+  · rcases x with ⟨_, _ | _⟩ | _ | _ <;> rfl
+  · cases k <;> first | contradiction | (rcases x with ⟨_, _ | _⟩ | _ | _ <;> rfl)
+  · simp [classify]
+
 def check : List Bytes → Bool
   | [] => true
   | x :: xs => match decode x with
@@ -115,6 +127,19 @@ def check : List Bytes → Bool
 
 def Action.run (a : Action) (n : Nat) (s : Cpu) : Cpu :=
   X86.step ⟨a.op, n⟩ s
+
+/-- A load through FS or GS reads at that segment's base plus the effective
+offset, at the width of the instruction. -/
+theorem Action.segment_load (z : Size) (dst : GPR) (ea : Ea) (sg : Seg) (n : Nat) (s : Cpu)
+    (live : s.stopped = false) (over : ea.seg = some sg)
+    (legal : (Action.mov z dst (.mem ea)).op.lockIllegal = false) :
+    ((Action.mov z dst (.mem ea)).run n s) =
+      (s.setReg z dst (s.readMem z (s.segBase (some sg) +
+        ea.offset s (s.rip + BitVec.ofNat 64 n)))).setRip (s.rip + BitVec.ofNat 64 n) := by
+  have unlocked : (Op.mov z (.reg dst) (.mem ea)).lockIllegal = false := legal
+  simp only [run, X86.step, live, unlocked, Bool.false_eq_true, ite_false, op, Cpu.readOperand,
+    Ea.addr, over, wellFormed2, Operand.isMem, Bool.false_and, Bool.not_false,
+    Bool.not_true, Cpu.writeOperand]
 
 private theorem scan_frame (k : BitCntKind) (hk : k = .bsf ∨ k = .bsr) (z : Size) (hz : z = .d ∨ z = .q)
     (d : GPR) (src : Operand) (n : Nat) (s : Cpu) (live : s.stopped = false)

@@ -86,8 +86,29 @@ zero_fill: .zero 1
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
 
 
+def check_segment_reads(work):
+    source, elf, out = work / "segment.S", work / "segment", work / "segment-out"
+    cases = {
+        "gs_read": "mov %gs:0x10(%rip),%eax; ret",
+        "fs_read": "mov %fs:(%rdi),%rax; ret",
+        "gs_branch": "cmpl $0,%gs:8; je 1f; mov %gs:(%rsi),%ecx; 1: ret",
+        "gs_store": "mov %eax,%gs:8; ret",
+        "gs_update": "incl %gs:(%rdi); ret",
+    }
+    source.write_text(".text\n.globl gs_read\n" + "".join(
+        f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
+        for name, body in cases.items()))
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,gs_read", source, "-o", elf],
+                   check=True)
+    subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out], cwd=ROOT, text=True)
+    rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
+    assert {row["symbols"][0]: row["exit"] for row in rows} == {
+        "gs_read": "return", "fs_read": "return", "gs_branch": "conditional_graph"}, rows
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
+        check_segment_reads(Path(tmp))
         work = Path(tmp)
         check_range_bounds(work)
         elf = work / "image"

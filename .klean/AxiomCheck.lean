@@ -320,6 +320,8 @@ open Lean
     ``Solver.Machine.Image.parse_check,
     ``Solver.EndToEnd.LinkedBlock.Action.frame,
     ``Solver.EndToEnd.LinkedBlock.decodeWith_exact,
+    ``Solver.EndToEnd.LinkedBlock.classify_store,
+    ``Solver.EndToEnd.LinkedBlock.Action.segment_load,
     ``Solver.EndToEnd.LinkedBlock.checked_head,
     ``Solver.EndToEnd.LinkedBlock.split_fetch,
     ``Solver.EndToEnd.LinkedBlock.mirror_fetch,

@@ -25,6 +25,7 @@ import Solver.EndToEnd.Boot
 import Solver.EndToEnd.BootWrites
 import Solver.EndToEnd.Stages
 import Solver.EndToEnd.BootPatch
+import Solver.EndToEnd.Bringup
 import Solver.EndToEnd.CallResource
 import Solver.EndToEnd.BootRelocation
 import Solver.EndToEnd.Deadlock
@@ -278,6 +279,11 @@ open Lean
     ``Solver.EndToEnd.Boot.Variant.fetch_mem,
     ``Solver.EndToEnd.Boot.patched_split,
     ``Solver.EndToEnd.Boot.elf_patched_safety,
+    ``Solver.EndToEnd.Bringup.guard_complete,
+    ``Solver.EndToEnd.Bringup.Processor.status,
+    ``Solver.EndToEnd.Bringup.Processor.released_after,
+    ``Solver.EndToEnd.Bringup.all_joint,
+    ``Solver.EndToEnd.Bringup.elf_bringup_safety,
     ``Solver.EndToEnd.CallResource.preserve,
     ``Solver.EndToEnd.CallResource.valid_safe,
     ``Solver.EndToEnd.CallResource.verified,

@@ -9,6 +9,7 @@ import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
 import Solver.Certificate.LinkedPort
 import Solver.Certificate.LinkedRead
+import Solver.Certificate.LinkedStackBound
 import Solver.Certificate.LinkedStackPair
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
@@ -1348,6 +1349,11 @@ open Lean
     ``Solver.Certificate.LinkedStack.spill,
     ``Solver.Certificate.LinkedStack.indexed_sound,
     ``Solver.Certificate.LinkedStack.advance,
+    ``Solver.Certificate.LinkedStack.progressAlong,
+    ``Solver.Certificate.LinkedStack.Follows.decreases,
+    ``Solver.Certificate.LinkedStack.endsWithin,
+    ``Solver.Certificate.LinkedStack.bounded,
+    ``Solver.Certificate.LinkedStack.Bounded.loaded,
     ``Solver.Certificate.LinkedStack.progress,
     ``Solver.Certificate.LinkedStack.sound,
     ``Solver.Certificate.LinkedStack.verified,

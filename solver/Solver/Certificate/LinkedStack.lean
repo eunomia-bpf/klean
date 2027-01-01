@@ -215,8 +215,8 @@ private theorem pushed {g : Graph} {peak : Nat} {base nr : Val} {a : Cpu} {c : C
     first | exact safe.1 | exact safe.2
 
 set_option maxHeartbeats 1500000 in
-theorem advance {g : Graph} {peak : Nat} {base : Val} {trap : Bool} {c : Ctx}
-    (a : Cpu) (i : Action) (n : Nat) (h : ready g base a (some c))
+theorem advance {src g : Graph} {peak : Nat} {base : Val} {trap : Bool} {c : Ctx}
+    (a : Cpu) (i : Action) (n : Nat) (h : ready src base a (some c))
     (run : i ≠ .syscall) (legal : i.op.lockIllegal = false)
     (ok : allowed peak trap c (a.rip + BitVec.ofNat 64 n) i = true)
     (edges : linked g c (a.rip + BitVec.ofNat 64 n) i = true) :
@@ -348,10 +348,18 @@ def finished (trap : Bool) (s : State) : Prop :=
 def guarantee (base : Val) (peak : Nat) (s t : State) : Prop :=
   s.memory = t.memory ∧ preserves base peak (cpu s).mem (cpu t).mem
 
-theorem progress {g : Graph} {peak entry : Nat} {trap : Bool} {base : Val} {s : State}
+/-- The machine follows a decoded edge, including the whole continuation
+stack at its destination. Only an outer return can discard the context. -/
+def Follows (g : Graph) (s t : State) : Prop :=
+  ∃ c bs i, context s = some c ∧ (((cpu s).rip.toNat, c), bs) ∈ g ∧
+    decode bs = some i ∧ i ≠ .syscall ∧
+    ∀ d, context t = some d →
+      ((cpu t).rip.toNat, d) ∈ targets c ((cpu s).rip + BitVec.ofNat 64 bs.length) i
+
+theorem progressAlong {g : Graph} {peak entry : Nat} {trap : Bool} {base : Val} {s : State}
     (ok : check g peak trap entry = true) (inv : invariant g base s) :
     (finished trap s ∧ issue g s = none) ∨
-    ∃ t, issue g s = some t ∧ guarantee base peak s t ∧ invariant g base t := by
+    ∃ t, issue g s = some t ∧ guarantee base peak s t ∧ invariant g base t ∧ Follows g s t := by
   obtain ⟨bound, live⟩ := inv
   cases ctx : context s with
   | none => exact .inl ⟨.inl ctx, by simp [issue, ctx]⟩
@@ -382,10 +390,36 @@ theorem progress {g : Graph} {peak entry : Nat} {trap : Bool} {base : Val} {s : 
       legal permit (indexed_sound edges)
     let t := retire s (X86.step ⟨i.op, bs.length⟩ (cpu s))
       (update c ((cpu s).rip + BitVec.ofNat 64 bs.length) i)
-    refine .inr ⟨t, ?_, ⟨rfl, ?_⟩, bound, ?_⟩
+    refine .inr ⟨t, ?_, ⟨rfl, ?_⟩, ⟨bound, ?_⟩, c, bs, i, ctx, row, dec, run, ?_⟩
     · simp [issue, ctx, live.1, guard, found, bytes, cut, dec, t]
     · simpa [t, retire, cpu] using same
     · simpa [t, retire, cpu, context] using after
+    · intro d hd
+      -- Instantiate the successor obligation with exactly the decoded
+      -- targets. No property of the bytes at the next PC is used here.
+      let nr := (cpu s).rip + BitVec.ofNat 64 bs.length
+      let dst : Graph := (targets c nr i).map fun key => (key, [])
+      have has (k : Key) : (dst.lookup k).isSome = true ↔ k ∈ targets c nr i := by
+        simp [dst]
+        constructor
+        · rintro ⟨_, _, _, _, h, rfl, _⟩
+          exact h
+        · exact fun h => ⟨[], k.1, k.2.1, k.2.2, h, rfl, rfl⟩
+      have hits : linked dst c nr i = true :=
+        List.all_eq_true.mpr fun k hk => (has k).mpr hk
+      have next : ready dst base (cpu t) (context t) := by
+        simpa [t, retire, cpu, context] using
+          (advance (cpu s) i bs.length live run legal permit hits).2
+      rw [hd] at next
+      exact (has _).mp next.2.1
+
+theorem progress {g : Graph} {peak entry : Nat} {trap : Bool} {base : Val} {s : State}
+    (ok : check g peak trap entry = true) (inv : invariant g base s) :
+    (finished trap s ∧ issue g s = none) ∨
+    ∃ t, issue g s = some t ∧ guarantee base peak s t ∧ invariant g base t := by
+  rcases progressAlong ok inv with stop | ⟨t, step, safe, next, _⟩
+  · exact .inl stop
+  · exact .inr ⟨t, step, safe, next⟩
 
 def summary (g : Graph) (peak : Nat) (trap : Bool) : Solver.CallGraph.Summary platform Nat where
   rely _ _ := True

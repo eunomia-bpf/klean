@@ -1,3 +1,4 @@
+import Solver.Certificate.LinkedStackBound
 import Solver.Certificate.LinkedStackPair
 
 open Solver.Certificate.LinkedStack
@@ -50,3 +51,29 @@ private def shared : Graph :=
    ((11, outer, [(outer, 10)]), [0xc3])]
 example : Verified 0 0 shared 8 false := verified (by decide +kernel)
 #guard !check (shared.take 4) 8 false 0
+
+-- Each inner return resumes at the actual saved continuation. The two
+-- visits to PC 11 need distinct ranks for the two different callers.
+example : Bounded 0 0 shared 8 false 5 :=
+  bounded [5, 3, 1, 4, 2] (by decide +kernel) (by decide +kernel)
+#guard proposeRanks shared 0 == some (5, [5, 3, 1, 4, 2])
+#guard !checkRanks shared [5, 3, 1, 2, 4] 0 5
+#guard !checkRanks shared [5, 3, 1, 4, 2] 0 4
+#guard !checkRanks shared [5, 3, 1, 4] 0 5
+example : Bounded 100 0 (nested 4) 24 false 8 :=
+  bounded [8, 1, 7, 2, 6, 5, 4, 3] (by decide +kernel) (by decide +kernel)
+
+-- A return counts, a cut does not. Every conditional successor matters.
+example : Bounded 0 0 cut 0 true 2 :=
+  bounded [2, 1, 0] (by decide +kernel) (by decide +kernel)
+#guard !checkRanks cut [1, 1, 0] 0 1
+#guard !checkRanks cut [2, 1, 1] 0 2
+private def backward : Graph :=
+  [((1, initial), [0xc3]), ((2, initial), [0x75, 0xfd]), ((4, initial), [0xc3])]
+example : Bounded 2 0 backward 0 false 2 :=
+  bounded [1, 2, 1] (by decide +kernel) (by decide +kernel)
+
+private def loop : Graph := [((2, initial), [0x75, 0xfe]), ((4, initial), [0xc3])]
+example : Verified 2 0 loop 0 false := verified (by decide +kernel)
+#guard (proposeRanks loop 2).isNone
+#guard !checkRanks loop [2, 1] 2 2

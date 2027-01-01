@@ -13,18 +13,21 @@ inductive Store where
   | mov (src : Operand)
   | binary (k : BinKind) (src : Operand)
   | unary (k : UnKind)
+  | shift (k : ShiftKind) (amt : ShiftAmt)
   | set (cc : Cc)
 
 def Store.op (z : Size) (ea : Ea) : Store → X86.Op
   | .mov x => .mov z (.mem ea) x
   | .binary k x => .bin k z (.mem ea) x
   | .unary k => .un k z (.mem ea)
+  | .shift k amt => .shift k z (.mem ea) amt
   | .set cc => .setcc cc (.mem ea)
 
 def Store.valid (z : Size) : Store → Bool
   | .mov x => !x.isMem
   | .binary k x => !x.isMem && decide (k ≠ .cmp ∧ k ≠ .test)
   | .unary _ => true
+  | .shift _ _ => true
   | .set _ => decide (z = .b)
 
 /-- Read both operands and the carry bit before updating memory. CMP and
@@ -47,6 +50,14 @@ def Store.value (w : Store) (z : Size) (ea : Ea) (next : Val) (c : Cpu) : Val :=
   | .unary .dec => Flags.subResult z a 1
   | .unary .neg => Flags.subResult z 0 a
   | .unary .not => Value.trunc z (~~~a)
+  | .shift k amt =>
+    let cnt : BitVec 8 := match amt with
+      | .imm8 v => v | .cl => (c.getReg .b .rcx).setWidth 8
+    let n := Flags.shiftCount z cnt
+    match k with
+    | .shl => Value.trunc z (a <<< n)
+    | .shr => (Value.trunc z a) >>> n
+    | .sar => Value.sar z a n
   | .set cc => if cc.eval c.flags then 1 else 0
 
 theorem Store.step (w : Store) (z : Size) (ea : Ea) (n : Nat) (c : Cpu)
@@ -67,6 +78,10 @@ theorem Store.step (w : Store) (z : Size) (ea : Ea) (n : Nat) (c : Cpu)
     simp only [op, form, Bool.not_true, Bool.false_eq_true, ite_false]
     cases k <;> first | exact ⟨rfl, rfl, live⟩ | simp [valid] at ok
   | unary k => cases k <;> exact ⟨rfl, rfl, live⟩
+  | shift k amt =>
+    cases amt <;> cases k <;> simp only [op] <;>
+      split <;> simp only [Cpu.writeOperand, Cpu.writeMem, Cpu.setRip] <;>
+      refine ⟨?_, ?_, ?_⟩ <;> first | rfl | exact live | simp
   | set cc =>
     have hz : z = .b := of_decide_eq_true ok
     subst z
@@ -108,6 +123,7 @@ def classifyOp (op : X86.Op) : Option Action :=
     | .mov z (.mem ea) x => some (.store z ea (.mov x))
     | .bin k z (.mem ea) x => some (.store z ea (.binary k x))
     | .un k z (.mem ea) => some (.store z ea (.unary k))
+    | .shift k z (.mem ea) amt => some (.store z ea (.shift k amt))
     | .setcc cc (.mem ea) => some (.store .b ea (.set cc))
     | _ => none
 

@@ -125,12 +125,17 @@ def checkPlan : Plan → Bool
   | [] => true
   | (a, _) :: xs => a.valid && !a.op.lockIllegal && a.last == xs.isEmpty && checkPlan xs
 
-def propose (pc : Nat) (body : Control.Body) : Option Plan := do
+def plan (pc : Nat) (body : Control.Body) : Option Plan := do
   let g ← lift (layout pc body)
   let xs ← g.mapM fun (_, op) => do
     let .user u := op | none
     return (← classifyOp u.op, u.len)
-  guard (checkPlan xs && !(widths xs).isEmpty)
+  guard (checkPlan xs)
+  return xs
+
+def propose (pc : Nat) (body : Control.Body) : Option Plan := do
+  let xs ← plan pc body
+  guard (!(widths xs).isEmpty)
   return xs
 
 /-- PUSH reads the source with the old stack pointer, then writes below it. -/
@@ -205,13 +210,18 @@ theorem footprint_length (xs : Plan) (c : Cpu) :
 
 def graph (pc : Val) (xs : Plan) := chain pc (instructions xs)
 
+/-- Every instruction starts live. The last step may stop the CPU. -/
+def Runs : Plan → Cpu → Cpu → Prop
+  | [], c, z => z = c
+  | (x, n) :: xs, c, z => c.stopped = false ∧ Runs xs (x.run n c) z
+
 theorem execution {xs : Plan} {g : Graph} (ok : checkPlan xs = true)
     (i : CpuId) (a : State) (live : xs ≠ [] → a.isa.stopped = false)
     (sub : ∀ x ∈ graph a.isa.rip xs, x ∈ g) :
-    ∃ b, Path g i a (List.replicate xs.length .tau) b ∧
+    ∃ b, Path g i a (List.replicate xs.length .tau) b ∧ Runs xs a.isa b.isa ∧
       ∀ q, q ∉ footprint xs a.isa → b.isa.mem.read q = a.isa.mem.read q := by
   induction xs generalizing a with
-  | nil => exact ⟨a, .done _, fun _ _ => rfl⟩
+  | nil => exact ⟨a, .done _, rfl, fun _ _ => rfl⟩
   | cons head xs ih =>
     obtain ⟨x, n⟩ := head
     simp only [checkPlan, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at ok
@@ -228,10 +238,10 @@ theorem execution {xs : Plan} {g : Graph} (ok : checkPlan xs = true)
       change y ∈ graph (x.run n a.isa).rip xs at mem
       rw [(more e).1] at mem
       exact sub y (List.mem_cons_of_mem _ mem)
-    obtain ⟨z, path, outside⟩ := ih tail b (fun ne => (more ne).2) suffix
+    obtain ⟨z, path, runs, outside⟩ := ih tail b (fun ne => (more ne).2) suffix
     rw [List.length_cons, List.replicate_succ]
     refine ⟨z, .next (op := .user ⟨x.op, n⟩) (sub _ (List.mem_cons_self ..))
-      ⟨alive, by simp⟩ rfl path, ?_⟩
+      ⟨alive, by simp⟩ rfl path, ⟨alive, runs⟩, ?_⟩
     intro q miss
     rw [footprint, List.mem_append, not_or] at miss
     exact (outside q miss.2).trans (frame.2 q miss.1)
@@ -320,7 +330,7 @@ theorem replay {f : File} {img : Image} {text : Mapping} {r : Row}
     exact bound before
   refine ⟨verified ck lifted p s bound, ?_⟩
   intro i a rip live
-  obtain ⟨b, path, outside⟩ := execution (g := graph (BitVec.ofNat 64 r.pc) xs)
+  obtain ⟨b, path, _, outside⟩ := execution (g := graph (BitVec.ofNat 64 r.pc) xs)
     ck i a (fun _ => live) (by rw [rip]; exact fun _ h => h)
   obtain ⟨t, steps, last⟩ := path.steps lifted s bound rfl
   exact ⟨by rw [footprint_length, eq], t, steps, by rw [last]; exact outside⟩

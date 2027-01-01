@@ -52,10 +52,17 @@ def main (args : List String) : IO Unit := do
     let fields := line.splitOn " "
     let source := fields.head? == some "source"
     let landing := fields.head? == some "landing"
+    let transfer := fields.head? == some "transfer"
     let whole := fields.head? == some "range"
-    let some (pc :: widths) := (if whole || source || landing then fields.tail else fields).mapM String.toNat?
+    let some (pc :: widths) := (if whole || source || landing || transfer then fields.tail else fields).mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
+      if transfer then
+        let body := xs.map (List.map UInt8.ofBitVec)
+        if let some plan := Solver.EndToEnd.LinkedWrites.plan pc body then
+          let stores := Solver.EndToEnd.LinkedWrites.widths plan
+          IO.println (Lean.toJson (pc, "transfer", stores, body.map (List.map UInt8.toNat))).compress
+        continue
       if source || landing then
         let body := xs.map (List.map UInt8.ofBitVec)
         let ok := if source then (Solver.Binary.lift (Solver.Binary.layout pc body)).isSome

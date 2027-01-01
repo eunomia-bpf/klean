@@ -70,6 +70,29 @@ zero_fill: .zero 1
     rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+    transfers = work / "transfers"
+    result = subprocess.check_output([SOLVE, "linked", elf, "--edge-transfers",
+                                      "--work-dir", transfers], cwd=ROOT, text=True)
+    paths = json.loads(result)["edge_transfers"]
+    assert summary["edge_transfers"]["tiers"] == paths["tiers"]
+    assert (out / "edge-transfers.jsonl").read_bytes() == (transfers / "edge-transfers.jsonl").read_bytes()
+    assert paths["tiers"] == exits["tiers"] and paths["missed"] == exits["missed"]
+    assert paths["exits"] == {"return": 1, "direct_jump": 1} and paths["with_stores"] == 1
+    jump, ret = map(json.loads, (transfers / "edge-transfers.jsonl").read_text().splitlines())
+    assert jump["target"] == back["target"] and jump["exit"] == "direct_jump"
+    assert jump["bytes"] == back["first"] and jump["stores"] == []
+    assert ret["target"] == forward["target"] and ret["exit"] == "return"
+    assert ret["bytes"] == forward["first"] + "c3" and ret["stores"] == [4]
+    # Keep the taken edge and the first store intact, replacing only the RET.
+    image = elf.read_bytes()
+    body = bytes.fromhex(ret["bytes"])
+    assert image.count(body) == 1
+    elf.write_bytes(image.replace(body, body[:-1] + bytes([0x90])))
+    stale = subprocess.run(["lake", "env", "lean", transfers / "EdgeTransfers.lean"], cwd=ROOT,
+                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert stale.returncode and "is false" in stale.stdout, stale.stdout
+    elf.write_bytes(image)
+
     report = summary["range_bound"]
     assert report["tiers"] == dict(Extracted=11, LocallyCertified=3,
                                    ConditionallyMachineVerified=3, ClosedForProperty=3)

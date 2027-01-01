@@ -35,6 +35,7 @@ inline assembly inventories.
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
+| [Taken conditional branch through destination RET or direct JMP](#terminal-destination-paths), linked x86-64 edges | 544 | 169 | 169 | 169 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -162,6 +163,32 @@ executable load segment. Its bytes are fetched from the resulting state.
 The property stops before executing the destination. It gives no credit
 for source write exclusion, reachability of the branch, address translation
 or destination behavior.
+
+### Terminal destination paths
+
+The `edge_transfers` report closes **169 of 544** external conditional
+edges from 27 source ranges to 101 distinct entries. Of the 461 edges
+with a checked first fetch, 292 lack a checked straight-line path through
+RET or direct JMP. The other 83 proposals already lack a source partition.
+
+| Last instruction | Edges | With preceding instructions | With stores |
+| --- | ---: | ---: | ---: |
+| RET | 134 | 131 | 0 |
+| Direct JMP | 35 | 35 | 13 |
+
+[`LinkedExit.transfer`](../solver/Solver/EndToEnd/LinkedExit.lean) starts
+at a live Jcc with its condition true. The branch preserves the ISA state
+except for RIP. The same CPU then executes the checked destination bytes
+from that state, including the last instruction. [`LinkedWrites`](../solver/Solver/EndToEnd/LinkedWrites.lean)
+computes each store span using the state at that instruction. Every data
+byte outside those spans retains its value from before the branch.
+
+A RET uses the current stack word and can stop on a noncanonical address.
+The counts identify the final instruction, without requiring a successful
+return or following the next jump. Three paths end before the destination
+symbol ends. The result excludes live fall-through prefixes and makes no
+claim about reaching the Jcc from the source entry. Instruction fetch uses
+immutable loaded text and data accesses use the CPU's virtual store.
 
 ### Linked scalar store footprints
 
@@ -795,9 +822,16 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked --edge-transfers "$BUILD/vmlinux" --work-dir "$WORK/edge-transfers"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
+
+The default linked replay checks `linked.edge_transfers` alongside
+`linked.conditional_targets` in `ConditionalTargets.lean`. The focused
+command emits `EdgeTransfers.lean` and `edge-transfers.jsonl`. Its receipt
+SHA-256 is `ddf2b0afacc8c7f49d2903d5d253b67c984422c9ab59749e02d639b204eb91f9`.
+Batch indices and theorem names can differ between the two modes.
 
 `shadow.jsonl` records each checked address, operation and byte sequence.
 Its SHA-256 is

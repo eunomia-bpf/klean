@@ -1,6 +1,7 @@
 """Replay write exclusion, store footprints and scalar port exchanges in linked ELF64 files."""
 import argparse
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -33,7 +34,7 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, *, transfers_only=False):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
@@ -60,7 +61,7 @@ def propose(elf, ranges, path):
     whole = {}
     edges = {}
     sources = {}
-    entries = {pc for pc, _ in ranges}
+    entries = Counter(pc for pc, _ in ranges)
     with path.open("w") as out:
         for pc, size in sorted(ranges):
             end = pc + size
@@ -88,14 +89,20 @@ def propose(elf, ranges, path):
             if external and addr == end:
                 print("source", pc, *map(len, parts), file=out)
                 sources[pc, size] = parts
-            if internal and addr == end:
+            if internal and addr == end and not transfers_only:
                 print("range", pc, *map(len, parts), file=out)
                 whole[pc, size] = parts
             if prefix is not None:
-                print(pc, *map(len, parts[:prefix]), file=out)
+                if not transfers_only:
+                    print(pc, *map(len, parts[:prefix]), file=out)
                 proposals[pc, size] = parts[:prefix]
+        targets = {target for _, target in edges}
+        destinations = {pc: parts for (pc, _), parts in proposals.items()
+                        if pc in targets and entries[pc] == 1}
         landings = {}
-        for target in sorted({target for _, target in edges}):
+        for target in sorted(targets):
+            if target in destinations:
+                print("transfer", target, *map(len, destinations[target]), file=out)
             if target in entries and target in insns:
                 landings[target] = insns[target]
                 print("landing", target, len(insns[target]), file=out)
@@ -105,7 +112,7 @@ def propose(elf, ranges, path):
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, edges, sources, landings
+    return proposals, whole, ports, gates, edges, sources, landings, destinations
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -210,13 +217,14 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay(elf, work, *, ports_only=False, transfers_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings, destinations = propose(
+        elf, ranges, spans, transfers_only=transfers_only)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -234,16 +242,17 @@ def replay(elf, work, *, ports_only=False):
     checked = defaultdict(list)
     for (pc, size), parts in sorted(proposals.items()):
         checked[pc, sum(map(len, parts))].append(size)
+    checked_sources, checked_landings, transfers = {}, {}, {}
     rows = []
     writes = {}
     ranked = {}
-    checked_sources, checked_landings = {}, {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
-    with proof.open("w") as out:
-        print("import Solver.EndToEnd.LinkedBound\nimport Solver.EndToEnd.LinkedGraph\n"
-              "import Solver.AxiomGate", file=out)
-        print("open Solver.EndToEnd", file=out)
+    with (nullcontext() if transfers_only else proof.open("w")) as out:
+        if out is not None:
+            print("import Solver.EndToEnd.LinkedBound\nimport Solver.EndToEnd.LinkedGraph\n"
+                  "import Solver.AxiomGate", file=out)
+            print("open Solver.EndToEnd", file=out)
         for line in result.splitlines():
             pc, (kind, (detail, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
@@ -258,6 +267,13 @@ def replay(elf, work, *, ports_only=False):
                     raise ValueError("inconsistent first instruction")
                 checked_landings[pc] = chunks[0]
                 continue
+            if kind == "transfer":
+                if destinations.pop(pc) != parts:
+                    raise ValueError("inconsistent terminal path")
+                transfers[pc] = detail, chunks
+                continue
+            if out is None:
+                raise ValueError("unexpected range in terminal replay")
             if kind == "range":
                 key = pc, len(raw)
                 if whole.pop(key) != parts or key in ranked:
@@ -302,7 +318,14 @@ def replay(elf, work, *, ports_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
-    conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
+    conditional, terminal = replay_exits(elf, work, ranges, edges, checked_sources,
+                                         checked_landings, transfers, transfers_only)
+    if transfers_only:
+        if digest(elf) != original:
+            raise ValueError("ELF changed during transfer replay")
+        report = dict(elf_sha256=original, edge_transfers=terminal)
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
@@ -315,7 +338,7 @@ def replay(elf, work, *, ports_only=False):
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
-                  range_bound=range_report, conditional_targets=conditional,
+                  range_bound=range_report, conditional_targets=conditional, edge_transfers=terminal,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -336,7 +359,7 @@ def replay(elf, work, *, ports_only=False):
     return report
 
 
-def replay_exits(elf, work, ranges, edges, sources, landings):
+def replay_exits(elf, work, ranges, edges, sources, landings, transfers, transfers_only):
     """Count each taken edge once, retaining alias names on both ranges."""
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
@@ -356,6 +379,7 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
             branches[source, addr] = chunk
             addr += len(chunk)
     groups, missed = defaultdict(list), Counter()
+    incomplete = 0
     for (pc, target), origins in sorted(edges.items()):
         if len(origins) != 1 or len(entries[target]) > 1:
             missed["ambiguous_extent"] += 1
@@ -378,11 +402,18 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
                 or source not in symbols or dest not in symbols):
             missed["unbound_range"] += 1
             continue
+        path = transfers.get(target)
+        if path and pointers.locate(loads, target, sum(map(len, path[1]))) != dst:
+            path = None
+        if path is None:
+            incomplete += 1
+            if transfers_only:
+                continue
         branch = branches[source, pc]
-        groups[source, src[0], dst[0]].append((pc, branch, dest, first))
+        groups[source, src[0], dst[0]].append((pc, branch, dest, first, path))
 
-    proof = work / "ConditionalTargets.lean"
-    rows = []
+    proof = work / ("EdgeTransfers.lean" if transfers_only else "ConditionalTargets.lean")
+    rows, paths = [], []
     with proof.open("w") as out:
         print("import Solver.EndToEnd.LinkedExit", "import Solver.AxiomGate",
               "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedExit",
@@ -390,8 +421,9 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
               "set_option maxRecDepth 32768", *header, sep="\n", file=out)
         for j, ((source, src, dst), exits) in enumerate(groups.items()):
             name = f"conditional{j}"
+            start = len(rows)
             vals = []
-            for k, (pc, branch, dest, first) in enumerate(exits):
+            for k, (pc, branch, dest, first, _) in enumerate(exits):
                 vals.append(f"⟨⟨{pc}, {branch}⟩, {entry(dest)}, {first}⟩")
                 # The decoder has checked this address modulo the 64-bit RIP.
                 delta = (dest[0] - pc - len(branch)) % (1 << 64)
@@ -409,19 +441,48 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
                   "(by decide +kernel) (by decide +kernel) (by decide +kernel)",
                   f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "conditional exit audit failed"', sep="\n", file=out)
+            for k, (_, _, _, _, path) in enumerate(exits):
+                if path is None:
+                    continue
+                stores, chunks = path
+                ret = chunks[-1] == [0xc3]
+                terminal = ".ret" if ret else ".jump"
+                claim = f"edge{j}_{k}"
+                print(f"theorem {claim} : Transfer binary image "
+                      f"⟨exits{j}[{k}], {entry(source)}, body{j}⟩ "
+                      f"⟨{chunks}, {stores}, {terminal}⟩ :=",
+                      f"  transfer ({name} _ (List.getElem_mem (l := exits{j}) (n := {k}) (by decide))) "
+                      f"ok{dst} mem{dst} (by decide +kernel)",
+                      f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{claim} do "
+                      'throwError "terminal transfer audit failed"', sep="\n", file=out)
+                paths.append(dict(rows[start + k], theorem=claim, stores=stores,
+                                  exit="return" if ret else "direct_jump",
+                                  widths=list(map(len, chunks)), bytes=b"".join(map(bytes, chunks)).hex()))
     subprocess.run(["lake", "env", "lean", "-j2", "-s65536", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
-    receipts = work / "conditional-targets.jsonl"
-    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
-    count = len(rows)
-    return dict(property="Taken conditional RIP and first decoded instruction at an executable entry",
-                unit="distinct external conditional edge (branch address, target address)",
-                targets=len({r["target"] for r in rows}), missed=missed,
-                negative=sum(r["displacement"] < 0 for r in rows),
-                positive=sum(r["displacement"] > 0 for r in rows),
-                receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-                tiers=dict(Extracted=len(edges), LocallyCertified=count,
-                           ConditionallyMachineVerified=count, ClosedForProperty=count))
+    proof_digest = digest(proof)
+
+    def report(filename, prop, records, rejected, **extra):
+        receipts = work / filename
+        receipts.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in records))
+        count = len(records)
+        return dict(property=prop, **extra,
+                    unit="distinct external conditional edge (branch address, target address)",
+                    targets=len({r["target"] for r in records}), missed=rejected,
+                    negative=sum(r["displacement"] < 0 for r in records),
+                    positive=sum(r["displacement"] > 0 for r in records),
+                    receipts_sha256=digest(receipts), proof_sha256=proof_digest,
+                    tiers=dict(Extracted=len(edges), LocallyCertified=count,
+                               ConditionallyMachineVerified=count, ClosedForProperty=count))
+
+    conditional = None if transfers_only else report(
+        "conditional-targets.jsonl", "Taken conditional RIP and first decoded instruction at an executable entry",
+        rows, missed)
+    terminal = report(
+        "edge-transfers.jsonl", "Taken conditional branch through destination RET or direct JMP with write footprint",
+        paths, missed + Counter(no_checked_transfer=incomplete),
+        exits=Counter(r["exit"] for r in paths), with_stores=sum(bool(r["stores"]) for r in paths))
+    return conditional, terminal
 
 
 def replay_symbols(elf, work, ranges, candidates, *, bounds):
@@ -488,6 +549,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--edge-transfers", action="store_true",
+                      help="follow taken external conditional edges through RET or direct JMP")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            transfers_only=args.edge_transfers)))

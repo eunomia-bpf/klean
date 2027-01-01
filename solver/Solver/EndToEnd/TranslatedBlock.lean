@@ -387,15 +387,7 @@ theorem relocated {img : Image} {fs : List Fix} {n : Nat}
     unfold load
     rw [back]
     cases hp : find (patch img fs) a <;> cases hi : find img a <;> simp_all
-  suffices ∀ a k, pa ≤ a → a+k ≤ pa+n →
-      fetch (load (patch img fs) before) a k = fetch (load img before) a k from
-    this pa n (by omega) (by omega)
-  intro a k
-  induction k generalizing a with
-  | zero => intros; rfl
-  | succ k ih =>
-    intro lo hi
-    rw [fetch, fetch, eq a (by simp [region]; omega), ih _ (by omega) (by omega)]
+  exact fetch_congr fun j hj => eq (pa + j) (by simp [region, hj])
 
 /-- Exact executable symbol, two checked ELF load maps, and a common file
 slice. The cold mapping is constructed. Any warm cache with the same

@@ -99,32 +99,6 @@ def poke (m : PhysicalMemory) (base : Nat) (bytes : List UInt8) : PhysicalMemory
 def apart (x y : Site) : Prop :=
   x.base + x.len ≤ y.base ∨ y.base + y.len ≤ x.base
 
-private theorem fetch_congr {m m' : PhysicalMemory} {a n : Nat}
-    (h : ∀ i, i < n → m' (UInt64.ofNat (a + i)) = m (UInt64.ofNat (a + i))) :
-    fetch m' a n = fetch m a n := by
-  induction n generalizing a with
-  | zero => rfl
-  | succ n ih =>
-    have first := h 0 (Nat.succ_pos n)
-    rw [Nat.add_zero] at first
-    simp only [fetch, first]
-    rw [ih fun i lt => by
-      rw [Nat.add_assoc, Nat.add_comm 1]
-      exact h (i + 1) (Nat.succ_lt_succ lt)]
-
-private theorem fetch_of_bytes {m : PhysicalMemory} {a : Nat} {bytes : List UInt8}
-    (h : ∀ i (lt : i < bytes.length), m (UInt64.ofNat (a + i)) = bytes[i]) :
-    fetch m a bytes.length = bytes := by
-  induction bytes generalizing a with
-  | nil => rfl
-  | cons b rest ih =>
-    have first := h 0 (Nat.succ_pos _)
-    rw [Nat.add_zero] at first
-    simp only [List.length_cons, fetch, first, List.getElem_cons_zero]
-    rw [ih fun i lt => by
-      rw [Nat.add_assoc, Nat.add_comm 1]
-      exact h (i + 1) (Nat.succ_lt_succ lt)]
-
 private theorem toNat_small {a : Nat} (h : a < 2 ^ 64) : (UInt64.ofNat a).toNat = a := by
   simp [Nat.mod_eq_of_lt h]
 
@@ -219,22 +193,6 @@ private theorem mapM_mem {α β : Type} {f : α → Option β} {l : List α} {ou
     · exact ⟨y, List.mem_cons_self .., hy⟩
     · obtain ⟨z, hz, fz⟩ := ih hys later
       exact ⟨z, List.mem_cons_of_mem _ hz, fz⟩
-
-private theorem fetch_drop (m : PhysicalMemory) (a n k : Nat) :
-    (fetch m a n).drop k = fetch m (a + k) (n - k) := by
-  induction k generalizing a n with
-  | zero => simp
-  | succ k ih =>
-    cases n with
-    | zero => simp [fetch]
-    | succ n =>
-      rw [fetch, List.drop_succ_cons, ih, Nat.succ_sub_succ, Nat.add_assoc, Nat.add_comm 1]
-
-private theorem fetch_length (m : PhysicalMemory) (a n : Nat) :
-    (fetch m a n).length = n := by
-  induction n generalizing a with
-  | zero => rfl
-  | succ n ih => simp [fetch, ih]
 
 theorem Variant.fetch_mem {img : Image} {keep : Nat → Bool} {sites : List Site}
     {m : PhysicalMemory} (h : Variant img keep sites m) {a n : Nat}

@@ -68,10 +68,6 @@ structure Target (P : Platform) (Op R : Type) [DecidableEq R] where
   ready : ∀ op a m n, coherent a m n → valid op a →
     backend.ready op ((fetch m (backend.observe a).pc.toNat n).map UInt8.toBitVec) a
 
-private theorem fetch_length (m : PhysicalMemory) (a n : Nat) :
-    (fetch m a n).length = n := by
-  induction n generalizing a <;> simp_all [fetch]
-
 open Solver.Machine.Arch.X86 in
 def x64 (p : Platform) : Target (platform p) X64.Code X86.GPR where
   machine := 62

@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PostedReturn
+import Solver.EndToEnd.PolledReturn
 
 /-! A translated user stub, the block at LSTAR, a faultable copy, posted
 output and a translated return. The handler must connect these sites,

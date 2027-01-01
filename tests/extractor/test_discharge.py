@@ -327,6 +327,37 @@ class DischargeTest(unittest.TestCase):
         self.assertTrue(edge["compiler_barrier"])
         self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
 
+    def test_broadcast_translation(self):
+        launch, sync = extract("""call void asm sideeffect ".byte 0x0f,0x01,0xfe", "{ax},{cx},{dx}"(i64 0, i32 %v, i32 0)
+  call void asm sideeffect "tlbsync", "~{memory}"()""")
+        invalid = [dict(launch, operands=["i32 0", "i32 %v", "i32 0"]),
+                   dict(launch, constraints="{ax},{dx},{cx}"),
+                   dict(launch, text="invlpgb; tlbsync"),
+                   dict(sync, text=".byte 0xf, 0x1, 0xff, 0x90"),
+                   dict(sync, flags=[]), dict(sync, operands=["i32 0"])]
+        rows = [launch, sync, dict(launch, text="invlpgb"),
+                dict(sync, text=".byte 0xf, 0x1, 0xff"), *invalid]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["certificates"], 2)
+            self.assertEqual(report["platform_obligations"], {"invlpgb": 2, "tlbsync": 2})
+            self.assertEqual(report["coverage"]["LocallyCertified"], 4)
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            self.assertEqual(report["MissingBinaryBinding"], len(rows))
+            self.assertTrue(all(r["category"] == D.TCB for r in index[4:]))
+            self.assertEqual(index[4]["debt"], "MissingPrivilegeSemantics")
+            for row, code, marker in zip(index[:4], ["0f01fe", "0f01ff"] * 2, [False, True] * 2):
+                proof = report["instructions"][row["instruction"]]
+                self.assertEqual(proof["bytes"], code)
+                self.assertEqual(proof["machine_lemma"], "Solver.Isa.Broadcast.effect")
+                edge, = row["cfg"]
+                self.assertEqual(edge["compiler_barrier"], marker)
+                self.assertEqual(edge["completion"], "issuer" if marker else "asynchronous")
+
     def test_protection_key_registers(self):
         read, write = extract(r"""%a = call { i32, i32 } asm sideeffect "rdpkru", "={ax},={dx},{cx}"(i32 0)
   call void asm sideeffect "wrpkru", "{ax},{cx},{dx},~{memory}"(i32 %v, i32 0, i32 0)""")
@@ -552,6 +583,32 @@ record reg=$0, kind=3
                 D.project(dict(load, **change), "callbr")
         with self.assertRaises(ValueError):
             D.project(dict(store, operands=["i32 0", store["operands"][1]]), "callbr")
+
+    def test_syscall_bindings(self):
+        rows = extract("""%a = call i64 asm "syscall", "={ax},{di},0,~{rcx},~{r11},~{memory}"(ptr %p, i64 1)
+  %b = call i64 asm sideeffect "syscall", "={rax},0,{rsi},{dx},~{rcx},~{r11}"(i64 %a, ptr %p, i32 %v)""")
+        a, b = rows
+        bad = [dict(a, text="syscall; nop"), dict(a, signature="i32"),
+               dict(a, operands=["ptr %p", "i32 %v"]),
+               dict(a, constraints=a["constraints"].replace(",0,", ",r,")),
+               dict(b, constraints=b["constraints"].replace("{dx}", "{si}")),
+               dict(b, constraints=b["constraints"].replace(",~{r11}", ""), clobbers=["rcx"])]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows + bad), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+        self.assertEqual(report["platform_obligations"], {"syscall": 2})
+        self.assertEqual(report["residual_debt"], {"MissingPrivilegeSemantics": len(bad)})
+        self.assertEqual(report["MissingBinaryBinding"], len(index))
+        self.assertEqual(report["instructions"][index[0]["instruction"]]["bytes"], "0f05")
+        for row, slot, barrier in zip(index[:2], [1, 0], [True, False], strict=True):
+            edge, = row["cfg"]
+            self.assertEqual(edge["number_operand"], slot)
+            self.assertEqual(edge["compiler_barrier"], barrier)
+            self.assertEqual(edge["return_path"], "external")
+            self.assertEqual(edge["handler"], "external")
 
     def test_privilege_paths(self):
         save, invalidate = extract(r"""%f = call i64 asm sideeffect "# flags\0Apushf ; pop $0", "=r,~{memory}"()

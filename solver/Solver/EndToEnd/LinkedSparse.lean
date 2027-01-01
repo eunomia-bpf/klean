@@ -1,4 +1,5 @@
 import Solver.EndToEnd.LinkedPointer
+import Solver.EndToEnd.LinkedGraph
 
 /-! First-transfer graphs can omit instructions after an early RET or JMP.
 The symbol and byte partition cover the full extent. Only selected boundaries
@@ -57,7 +58,7 @@ theorem replay {f : File} {img : Image} {text : Mapping} {x : Row}
     intro addr b h
     apply windows (pc := BitVec.ofNat 64 x.pc) (xs := x.body)
       (c := { cpu s i with mem := LinkedPointer.store img prior }) _ addr b (List.mem_filter.mp h).1
-    rw [LinkedPointer.fetch_mirror, fetch_slice tv tm loaded lo hi, eq]
+    rw [Solver.EndToEnd.LinkedPointer.fetch_mirror, fetch_slice tv tm loaded lo hi, eq]
   refine ⟨LinkedGraph.verified good, ?_⟩
   intro tr t path
   obtain ⟨_, graph, _, rfl⟩ := (LinkedGraph.simulation p i x.graph).sound_steps path

@@ -74,6 +74,9 @@ zero_fill: .zero 1
     rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+    graph, = map(json.loads, (out / "conditional-write-exclusion.jsonl").read_text().splitlines())
+    assert graph["symbols"] == ["outward", "outward_alias"] and not graph["residual"]
+
     exits = summary["conditional_targets"]
     assert exits["tiers"] == dict(Extracted=6, LocallyCertified=2,
                                   ConditionallyMachineVerified=2, ClosedForProperty=2), exits
@@ -138,6 +141,9 @@ def main():
             "branch_store": "endbr64; test %ecx,%ecx; je 1f; movl $1, (%rsi); 1: ret",
             "mid_instruction": "je 1f+1; 1: movl $1,%eax; ret",
             "outside": "jne read; ret",
+            "mixed_middle": "jne read; je 1f+1; 1: movl $1,%eax; ret",
+            "fall_store": "je read; movl %eax,(%rsi); ret",
+            "fall_past_end": "jne read",
             "byte_store": "sete (%rdi); ret",
             "arithmetic": ("cmpb $0, (%rdi); addq %rax, (%rdi); adcl $1, 2(%rdi); "
                            "subw %cx, (%rdi); sbbb $1, (%rdi); testb %al, (%rdi); "
@@ -219,7 +225,14 @@ def main():
         result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                          cwd=ROOT, text=True)
         report = json.loads(result)
-        assert report["conditional_targets"]["tiers"]["ClosedForProperty"] == 1
+        # All four external edges land at an entry. Only one source is write-free
+        # with valid internal boundaries on every path.
+        assert report["conditional_targets"]["tiers"]["ClosedForProperty"] == 4
+        assert report["conditional_write_exclusion"]["tiers"] == dict(
+            Extracted=4, LocallyCertified=1, ConditionallyMachineVerified=1, ClosedForProperty=1)
+        graph, = map(json.loads, (out / "conditional-write-exclusion.jsonl").read_text().splitlines())
+        assert graph["symbols"] == ["outside"] and graph["widths"] in ([2, 1], [6, 1]), graph
+        assert image[graph["offset"]:graph["offset"] + graph["size"]].hex() == graph["bytes"]
         totals = report["tiers"]
         assert totals["Extracted"] == range_count and totals["ClosedForProperty"] == 7
         linked = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]

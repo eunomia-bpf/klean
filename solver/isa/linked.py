@@ -372,7 +372,7 @@ def replay(elf, work, *, ports_only=False, first_transfer=False, saves_only=Fals
     rows = []
     writes = {}
     ranked = {}
-    checked_sources, checked_landings = {}, {}
+    checked_sources, checked_landings, exclusions = {}, {}, {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
@@ -390,6 +390,14 @@ def replay(elf, work, *, ports_only=False, first_transfer=False, saves_only=Fals
                     raise ValueError("inconsistent sparse proposal")
                 if key not in closed:
                     extra_graphs[key] = detail, chunks
+                continue
+            if kind == "exclusion":
+                key = pc, detail
+                if sources[key] != parts or key in exclusions:
+                    raise ValueError("inconsistent conditional graph")
+                # A shorter first-transfer prefix has its own receipt.
+                if key not in proposals or proposals[key] == parts:
+                    exclusions[key] = chunks
                 continue
             if kind == "source":
                 if sources.pop((pc, detail)) != parts:
@@ -455,6 +463,14 @@ def replay(elf, work, *, ports_only=False, first_transfer=False, saves_only=Fals
                              theorem=name, residual=[], **extra))
     sparse_report = replay_symbols(elf, work, ranges, extra_graphs, kind="sparse")
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
+    if not first_transfer:
+        conditional, external = replay_exits(
+            elf, work, ranges, edges, checked_sources, checked_landings, exclusions)
+        write_report = replay_symbols(elf, work, ranges, writes, kind="writes")
+        range_report = replay_symbols(elf, work, ranges, ranked, kind="bounds")
+        port_report, exchanges = replay_ports(elf, work, ports, gates)
+        instruction_fetch, port_report["translated"], interleaved = translated.replay(
+            elf, work, ranges, rows, digest, exchanges, len(ports))
     receipts = work / "linked.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     added = sparse_report["tiers"]["ClosedForProperty"]
@@ -470,13 +486,10 @@ def replay(elf, work, *, ports_only=False, first_transfer=False, saves_only=Fals
                   tiers=dict(Extracted=len(ranges), LocallyCertified=total,
                              ConditionallyMachineVerified=total, ClosedForProperty=total))
     if not first_transfer:
-        report["conditional_targets"] = replay_exits(
-            elf, work, ranges, edges, checked_sources, checked_landings)
-        report["writes"] = replay_symbols(elf, work, ranges, writes, kind="writes")
-        report["range_bound"] = replay_symbols(elf, work, ranges, ranked, kind="bounds")
-        port_report, exchanges = replay_ports(elf, work, ports, gates)
-        report["translated"], port_report["translated"], report["interleaved"] = translated.replay(
-            elf, work, ranges, rows, digest, exchanges, len(ports))
+        report.update(translated=instruction_fetch, writes=write_report,
+                      interleaved=interleaved, range_bound=range_report,
+                      conditional_targets=conditional,
+                      conditional_write_exclusion=external)
         port_report["trace"] = translated.port_trace(elf, work, port_report, digest)
         report["pointers"] = pointers.replay(elf, work, ranges, rows, original)
         report["ports"] = port_report
@@ -498,7 +511,7 @@ def replay(elf, work, *, ports_only=False, first_transfer=False, saves_only=Fals
     return report
 
 
-def replay_exits(elf, work, ranges, edges, sources, landings):
+def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
     """Count each taken edge once, retaining alias names on both ranges."""
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
@@ -544,7 +557,7 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
         groups[source, src[0], dst[0]].append((pc, branch, dest, first))
 
     proof = work / "ConditionalTargets.lean"
-    rows = []
+    rows, graphs = [], []
     with proof.open("w") as out:
         print("import Solver.EndToEnd.LinkedExit", "import Solver.AxiomGate",
               "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedExit",
@@ -571,12 +584,26 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
                   "(by decide +kernel) (by decide +kernel) (by decide +kernel)",
                   f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "conditional exit audit failed"', sep="\n", file=out)
+        for key, chunks in exclusions.items():
+            text = pointers.locate(loads, *key)
+            if not text or not text[2] & 1 or key not in symbols:
+                continue
+            segment, off, _ = text
+            pc, size = key
+            name = f"exclusion{len(graphs)}"
+            print(f"theorem {name} : Exclusion binary image {entry(key)} {chunks} :=",
+                  f"  exclusion parsed ok{segment} mem{segment} (by decide +kernel)",
+                  f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                  'throwError "conditional graph audit failed"', sep="\n", file=out)
+            graphs.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]),
+                               source_symbol=symbols[key], offset=off, widths=list(map(len, chunks)),
+                               bytes=raw[off:off+size].hex(), theorem=name, residual=[]))
     subprocess.run(["lake", "env", "lean", "-j2", "-s65536", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
     receipts = work / "conditional-targets.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     count = len(rows)
-    return dict(property="Taken conditional RIP and first decoded instruction at an executable entry",
+    targets = dict(property="Taken conditional RIP and first decoded instruction at an executable entry",
                 unit="distinct external conditional edge (branch address, target address)",
                 targets=len({r["target"] for r in rows}), missed=missed,
                 negative=sum(r["displacement"] < 0 for r in rows),
@@ -584,6 +611,15 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
                 receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                 tiers=dict(Extracted=len(edges), LocallyCertified=count,
                            ConditionallyMachineVerified=count, ClosedForProperty=count))
+    receipts = work / "conditional-write-exclusion.jsonl"
+    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in graphs))
+    count = len(graphs)
+    return targets, dict(
+        property="Sequential memory preservation through RET, direct JMP or taken external Jcc",
+        unit="distinct STT_FUNC range with an external conditional edge",
+        receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+        tiers=dict(Extracted=len({key for origins in edges.values() for key in origins}),
+                   LocallyCertified=count, ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
 def replay_symbols(elf, work, ranges, candidates, *, kind):
@@ -620,13 +656,12 @@ def replay_symbols(elf, work, ranges, candidates, *, kind):
             table, slot = symbols[key]
             name = f"{label}{len(rows)}"
             if kind == "sparse":
-                claim = ""
                 details = dict(selected=list(map(hex, values)))
             elif bounds:
-                claim = f", {values[0]}"
+                claim = values[0]
                 details = dict(ranks=values, steps=values[0])
             else:
-                claim = f", {extent}"
+                claim = extent
                 details = dict(stores=values)
                 if size < extent:
                     details["extent"] = extent

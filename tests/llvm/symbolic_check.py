@@ -199,6 +199,52 @@ entry:
 """)
                 observations += 1
 
+# Lookalikes and non-scalar overloads must stay outside local execution.
+call = "%r = call { i32, i1 } @llvm.smul.with.overflow.i32(i32 %x, i32 %y)"
+for invalid in [call.replace("i32(", "i16("), call.replace("@llvm", "@other"),
+                call.replace("i32 %y", "i16 %y"), call.replace("i32", "<2 x i32>"),
+                call + ' [ "deopt"(i32 0) ]']:
+    assert "Instr.checked" not in K.emit_insn(K.parse_one_insn(invalid))
+fields = [K.parse_one_insn(f"%v = extractvalue {{ i32, i1 }} %r, {idx}") for idx in (0, 1, 2)]
+assert K.canon_insn(fields[0], str) != K.canon_insn(fields[1], str)
+assert "Instr.extram" in K.emit_insn(fields[2])
+
+# Overflow is a defined bit even when the wrapped field is used on that
+# edge. Freeze a poisoned projection with an arbitrary dynamic choice.
+for w in (7, 32, 64):
+    ty = f"{{ i{w}, i1 }}"
+    for signed in ("s", "u"):
+        for op, symbol in [("add", "+"), ("sub", "-"), ("mul", "*")]:
+            name = f"wrap_{signed}{op}{w}"
+            emit(f"""define i{w} @{name}(i{w} %x, i{w} %y) {{
+entry:
+  %pair = call {ty} @llvm.{signed}{op}.with.overflow.i{w}(i{w} %x, i{w} %y)
+  %failed = extractvalue {ty} %pair, 1
+  br i1 %failed, label %wrap, label %ok
+wrap:
+  %value = extractvalue {ty} %pair, 0
+  ret i{w} %value
+ok:
+  ret i{w} 0
+}}
+""")
+            check(name, f"(fun i : BitVec {w} × BitVec {w} => [i.1.toNat,i.2.toNat])",
+                  f"fun i _ x => x = .word (if i.1.{signed}{op}Overflow i.2 "
+                  f"then (i.1 {symbol} i.2).toNat else 0)")
+    for idx, bits in enumerate((w, 1)):
+        name = f"freeze_field{idx}_{w}"
+        emit(f"""define i{bits} @{name}(i{w} %x) {{
+entry:
+  %pair = call {ty} @llvm.uadd.with.overflow.i{w}(i{w} %x, i{w} poison)
+  %value = extractvalue {ty} %pair, {idx}
+  %frozen = freeze i{bits} %value
+  ret i{bits} %frozen
+}}
+""")
+        check(name, f"(fun i : BitVec {w} × BitVec {bits} => [i.1.toNat])",
+              "fun i _ x => x = .word i.2.toNat",
+              "(fun i => {mem := Mem.empty, choices := fun _ => i.2.toNat})")
+
 # Exercise typed aggregate GEP even on compilers that emit byte GEPs.
 layout = 'target datalayout = "e-i64:64"\n'
 for tag, fields, pad in [("natural", "{ i8, i32, i8 }", 3), ("packed", "<{ i8, i32, i8 }>", 0)]:

@@ -136,8 +136,94 @@ def select(blocks, effects, required):
     raise ValueError(f"no returning path through {required}: {effects}")
 
 
+def allocation_fields(ir, spec):
+    """Resolve only the selected DWARF members. Ambiguous layouts fail closed."""
+    names = [spec[k] for k in ("embedded", "storage", "handle", "bar", "descriptors",
+                               "write", "publish", "consume")] + spec["read"]
+    fields = {}
+    for layout in extract.iter_layouts(ir):
+        if layout["format"] != "dwarf":
+            continue
+        for member in layout.get("members", []):
+            key = f"{layout.get('name')}.{member['name']}"
+            if key not in names:
+                continue
+            offset = member["offset_bits"]
+            if key in fields or offset % 8 or "DIFlagBitField" in (member["flags"] or ""):
+                raise ValueError(f"ambiguous allocation field: {key}")
+            fields[key] = dict(offset=offset // 8, bits=member.get("size_bits"))
+    if missing := set(names) - fields.keys():
+        raise ValueError(f"missing allocation fields: {missing}")
+    return fields
+
+
+def check_accesses(raw, blocks, debug, spec, fields, accesses):
+    """Follow selected SSA operands back to one owner within this function."""
+    defs = {i["result"]: i for _, block in blocks for i in block if i.get("result")}
+    bindings, _, _ = debug.bindings(raw)
+    owner = spec["storage"].split(".")[0]
+    roots = set()
+
+    def address(ptr):
+        ins = defs.get(ptr, {})
+        if ins.get("op") == "gep" and ins["elem"] == "i8" and len(ins["steps"]) == 1:
+            return ins["base"], int(ins["steps"][0][1])
+        return ptr, 0
+
+    def loaded(value, ty):
+        ins = defs.get(value, {})
+        match = re.match(rf"load {ty}, ptr (%[\w.]+),", ins.get("raw", ""))
+        if not match:
+            raise ValueError(f"expected {ty} load for {value}")
+        return match[1]
+
+    def owned(ptr, key):
+        base, offset = address(ptr)
+        struct = debug.node(bindings.get(base)).get("name")
+        expected = fields[spec[key]]["offset"]
+        if struct == spec["embedded"].split(".")[0]:
+            expected += fields[spec["embedded"]]["offset"]
+        elif struct != owner:
+            raise ValueError(f"unresolved owner for {key}")
+        if offset != expected:
+            raise ValueError(f"wrong allocation field for {key}")
+        roots.add(base)
+
+    seen = set()
+    for op, line in accesses:
+        if op == "reclaim":
+            args = extract.parse_one_insn(line.strip())["args"]
+            owned(loaded(args[spec["free_pointer_arg"]], "ptr"), "storage")
+            bits = fields[spec["handle"]]["bits"]
+            owned(loaded(args[spec["free_handle_arg"]], f"i{bits}"), "handle")
+        elif op in ("ring", "notify", "mute", "reset"):
+            ptr = re.search(r"elementtype\(i\d+\) (%[\w.]+)", line)[1]
+            owned(loaded(address(ptr)[0], "ptr"), "bar")
+        elif op in ("write", "publish", "consume", "read"):
+            bits, ptr = re.search(r"\b(?:load|store) (?:volatile )?i(\d+)[^,]*, ptr (%[\w.]+),", line).groups()
+            value, offset = address(ptr)
+            if op == "write":
+                gep = defs[value]
+                if gep["op"] != "gep" or gep["elem"] != "%struct." + spec[op].split(".")[0]:
+                    raise ValueError("unexpected descriptor element type")
+                owned(loaded(gep["base"], "ptr"), "descriptors")
+            else:
+                owned(loaded(value, "ptr"), "storage")
+            choices = spec[op] if op == "read" else [spec[op]]
+            matches = [key for key in choices if fields[key] == dict(offset=offset, bits=int(bits))]
+            if len(matches) != 1:
+                raise ValueError(f"wrong field or access width for {op}")
+            if op == "read":
+                seen.update(matches)
+    if len(roots) > 1 or (seen and seen != set(spec["read"])):
+        raise ValueError("inconsistent allocation owner or incomplete index reads")
+
+
 def project(ir, source, unit, pack):
     lines = source.splitlines()
+    spec = pack["allocation"]
+    fields = allocation_fields(ir, spec)
+    debug = extract.DebugFields(ir.splitlines())
     # Line numbers in inlined headers are relative to their own DIFile.
     files = {ref for ref, name, directory in re.findall(
         r'^!(\d+) = !DIFile\(filename: "([^"]+)", directory: "([^"]*)"', ir, re.M)
@@ -176,6 +262,7 @@ def project(ir, source, unit, pack):
         raw = body(ir, name)
         blocks = extract.parse_fn_body(raw)
         effects = {label: [] for label, _ in blocks}
+        accesses = {label: [] for label in effects}
         label = "entry"
         for line in raw:
             if m := extract.LABEL_RE.match(line.strip()):
@@ -199,8 +286,11 @@ def project(ir, source, unit, pack):
                         valid = " = load ptr, ptr " in definition
                     if not valid or f"(i{bits} {rule['value']}," not in line:
                         raise ValueError(f"register mismatch: {op}")
+                accesses[label].append((op, line))
                 effects[label].append((op, None))
         walk = select(blocks, effects, required)
+        check_accesses(raw, blocks, debug, spec, fields,
+                       (item for block in walk for item in accesses[block]))
         walks[("irq." if irq else "") + name] = walk
         stack = []
         for block in walk:
@@ -221,7 +311,7 @@ def project(ir, source, unit, pack):
 
     fg = [op for name in pack["foreground"] for op in expand(name)]
     irq = list(expand(pack["handler"], irq=True))
-    return dict(foreground=fg, handler=irq, walks=walks)
+    return dict(foreground=fg, handler=irq, walks=walks, fields=fields)
 
 
 def replay(out, runs, pack):
@@ -231,7 +321,7 @@ def replay(out, runs, pack):
             raise ValueError("invalid operation")
         return "[" + ", ".join("." + x for x in xs) + "]"
 
-    source = """import Solver.Certificate.Execution
+    source = """import Solver.Certificate.Reclamation
 import Solver.AxiomGate
 open Solver.Core Solver.Machine.Transaction
 set_option maxRecDepth 8192
@@ -274,8 +364,21 @@ theorem {name}Witness :
     {witness} = true := by decide +kernel
 """
         names.extend([name + "Check", name + "Witness"])
-    names.extend(["projectedSafety", "orderedRead", "successfulCompletion",
-                  "staleRead", "lateWrite", "sliceSafety"])
+    # A reset command with a non-draining acknowledgement must also fail.
+    depth = len(runs["base"]["foreground"]) + len(runs["base"]["handler"]) + 6
+    source += f"""
+def noDrain : Program := {{ basePath with resetDrains := false }}
+theorem noDrainCheck : check noDrain {depth} = false := by decide +kernel
+theorem noDrainWitness :
+    possible noDrain (fun s => s.freed && s.bus == .outstanding)
+      {depth} (initial noDrain) = true := by decide +kernel
+theorem noDrainWrite (b : Binding) :
+    ¬ noAccessAfterFree (execution b registers noDrain) (encode (initial noDrain)) (region b) :=
+  late_write b registers noDrain noDrainWitness
+"""
+    names.extend(["noDrainCheck", "noDrainWitness", "noDrainWrite",
+                  "projectedSafety", "orderedRead", "successfulCompletion",
+                  "staleRead", "lateWrite", "sliceSafety", "physicalSafety"])
     source += """
 theorem projectedSafety (b : Binding) :
     noAccessAfterFree (execution b registers basePath) (encode (initial basePath)) (region b) :=
@@ -325,6 +428,16 @@ theorem sliceSafety {P : Platform} (M : MachineSemantics P) (init : MachineState
     (h : AllAssumptionsHold (residual M init read basePath a)) :
     noAccessAfterFree M init a :=
   driver_no_access_after_free M init read basePath a basePathCheck h
+
+theorem physicalSafety {P base : Platform} {d : Solver.Machine.DeviceSpec}
+    (M : MachineSemantics P) (init : MachineState P) (read : MachineState P → State)
+    (a : Allocation P) (before : MachineState P → Solver.Machine.DMA.State base d)
+    (r : Solver.Machine.Region)
+    (h : AllAssumptionsHold (Solver.EndToEnd.requiresContract M init "allocation accounting"
+      (tracking read a before r) :: residual M init read basePath a)) :
+    noAccessAfterFree M init a ∧
+      ∀ s, Reachable M init s → a.reclaimed s → physicalRelease (before s) r :=
+  reclaim_sound M init read basePath a before r basePathCheck h
 
 open Lean in
 run_cmd do
@@ -383,7 +496,8 @@ def main():
         if anchor:
             expected = runs["base"]["foreground"].copy()
             expected.remove(variant)
-            if run["foreground"] != expected or run["handler"] != runs["base"]["handler"]:
+            if (run["foreground"] != expected or run["handler"] != runs["base"]["handler"]
+                    or run["fields"] != runs["base"]["fields"]):
                 raise ValueError(f"unexpected projection change: {variant}")
         run["ir_sha256"] = sha256(ir.encode()).hexdigest()
         runs[variant] = run
@@ -393,12 +507,14 @@ def main():
     record = dict(property="driver_no_access_after_free", unit="projected transaction",
                   tiers=dict(Extracted=1, LocallyCertified=1, ConditionallyMachineVerified=1,
                              ClosedForProperty=0),
+                  residual=dict(softwareContract=["projected software effects", "allocation accounting"],
+                                deviceSpec=["coherent allocation, posted writes, reset acknowledgement and interrupt routing"]),
                   helper_walks=helpers, inputs=before, runs=runs,
                   lock_ir_sha256=sha256((out / "lock.ll").read_bytes()).hexdigest(),
                   replay_sha256=sha256((out / "Replay.lean").read_bytes()).hexdigest())
     (out / "paths.json").write_text(json.dumps(record, indent=2) + "\n")
     print(json.dumps(record["tiers"]))
-    print("driver_no_access_after_free passed. Release and reset deletions rejected.")
+    print("Projected replay passed. Release deletion, reset deletion and non-draining reset rejected.")
 
 
 if __name__ == "__main__":

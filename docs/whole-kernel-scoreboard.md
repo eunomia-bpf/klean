@@ -27,6 +27,27 @@ have different units and must be read separately.
 - **ClosedForProperty** requires transitive implementation, hardware and
   artifact obligations to be settled for the named property.
 
+### Subsystem totals
+
+The [scope manifest](../usecases/linux/packs/sweep.toml) partitions all C
+inputs by source path. The two properties above are measured independently.
+Each pair below gives extracted and locally certified counts. Both higher
+tiers are zero for every scope. An empty scope has no compiled C input.
+
+| Scope | C units | Functions extracted | Functions certified | Sites extracted | Sites certified |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| mm | 58 | 1,680 | 61 | 2,947 | 2,290 |
+| fs | 95 | 2,224 | 168 | 3,255 | 2,140 |
+| ipc | 0 | 0 | 0 | 0 | 0 |
+| kernel/locking | 9 | 138 | 19 | 561 | 421 |
+| kernel/sched | 4 | 672 | 73 | 1,285 | 1,007 |
+| drivers | 88 | 2,386 | 6 | 1,171 | 1,033 |
+| net | 0 | 0 | 0 | 0 | 0 |
+| crypto | 0 | 0 | 0 | 0 | 0 |
+| kernel/bpf | 60 | 2,544 | 106 | 2,901 | 2,086 |
+| Other | 459 | 7,335 | 212 | 9,949 | 7,458 |
+| Total | 773 | 16,979 | 645 | 22,069 | 16,435 |
+
 ## Minimal build and assembly accounting
 
 | Input | Value |
@@ -112,6 +133,14 @@ The replay treats nested masks
 independently of software preemption. It checks the width, offset and
 value of both doorbells, interrupt masking and the reset command.
 
+For each compilation the replay resolves the configured DWARF members
+and follows LLVM pointer operands back through loads and byte offsets.
+It checks the indexed request descriptor, the producer and consumer
+fields, the MMIO base, and both the pointer and DMA handle passed to
+the allocator. Within a function these operations must agree on the
+owner. The embedded private area is located from the host layout.
+Both deletion runs must retain the same layouts and handler effects.
+
 The [transaction execution](../solver/Solver/Certificate/Execution.lean)
 emits Core labels for CPU and handler memory effects, release, posted
 MMIO, autonomous descriptor fetch and completion write, IRQ raise,
@@ -120,15 +149,21 @@ producer index adds no request. A mask write may leave an interrupt pending.
 Detachment prevents later delivery. Device progress can occur between CPU
 steps, even during a masked interval. The search fails on exhaustion.
 
-Lean checks three executions from the same pack and separate LLVM modules.
+Lean checks the original LLVM projection and two separately compiled
+source deletions. A fourth check keeps the original code and changes
+only the device response.
 
 | Source | Machine result |
 | --- | --- |
 | Unmodified | All reachable fetches observe publication. A trace completes the handler and reclaims the region. No CPU, handler or DMA access overlaps the freed region. |
 | Delete `dma_wmb()` | Replay fails. A reachable DMA read can fetch the descriptor before visibility. This violates publication ordering. |
 | Delete the shutdown reset | Replay fails. A reachable DMA write overlaps the reclaimed region, directly refuting `noAccessAfterFree`. |
+| Keep reset but acknowledge without draining | A pending write can reach freed memory even with the command present. |
 
-The two mutations are scratch copies. Neither is an upstream finding.
+The two source mutations use scratch copies. The device variant tests a
+trust assumption. None of these checks establishes an upstream defect.
+The barrier deletion refutes ordered publication. Only the reset and
+drain variants exhibit access after free.
 
 ### From the doorbell to the last access
 
@@ -163,9 +198,22 @@ existence theorem leaves the full multi-byte memory refinement open.
 For a concrete driver machine, `driver_no_access_after_free` composes CPU
 and DMA invariants over the same reachable states. Its residual list
 requires software refinement and a separate `deviceSpec`. The indexed
-closure theorem `checkClosure_discharge` removes one software slot only
-with a proof for the exact machine, initial state and contract. Every
-other active premise remains, even when names coincide.
+closure theorem `checkClosure_dischargeAll` removes a set of software
+slots only when each has a `ContractSatisfied` proof for the exact
+contract, machine and initial state. All other active premises remain,
+including entries with the same name.
+
+The [physical reclamation theorem](../solver/Solver/Certificate/Reclamation.lean)
+adds an allocation accounting contract. It relates each physical byte
+to the tracked allocation and requires the projection to reflect all CPU
+and handler references and pending transfers at logical release.
+Given that accounting, replay establishes the drain condition. Revoking
+the mappings, flushing translation caches and freeing the pages then
+gives a physical execution in `Solver.Machine.DMA`. Every finite hardware
+continuation preserves isolation and the contents of those bytes,
+including completions that can write memory without a new request.
+This proves a sufficient teardown sequence. The Linux allocator's
+implementation of that sequence remains open.
 
 The slice tracks one coherent region, one request, one foreground CPU
 and a non-nesting handler. Physical addresses and IOVAs are symbolic.
@@ -195,9 +243,16 @@ python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUI
   --work-dir "$WORK/sweep" --lock "$LOCK" --driver-pack usecases/linux/packs/pvscsi.toml
 ```
 
+The default Flow property uses `tests/extractor/preempt.toml`. Pass
+`--pack usecases/linux/packs/resources.toml` for a separate resource
+sweep in a fresh directory. The subsystem boundaries stay the same.
+
 The sweep checks function identities, cold and warm graph hashes, proof
 counts, ordered site hashes and per-instruction receipts before writing
 `summary.json`. Read `tiers` for functions and `assembly.tiers` for sites.
+Each entry in `scopes` carries both four-tier counts. The
+`atomic_opcodes` breakdown must sum to `atomic_ops`. The assembly report
+retains the category counts through and after the first `callbr`.
 The transaction writes `paths.json` only after the Lean audit succeeds.
-It records its own tiers, helper and driver CFG walks and digests for
+It records its own tiers, residual premises, field layouts, CFG walks and digests for
 inputs, generated LLVM modules and the temporary proof.

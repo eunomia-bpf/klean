@@ -92,13 +92,40 @@ theorem compose (left right : α → Bool) (n : Nat)
 
 end Projection
 
-/-- Remove just one index from the premise list. Identically named contracts
-in other slots, device assumptions and duplicate uses remain well defined. -/
-def TcbLedger.exceptSlot (l : TcbLedger) (i : Nat) : List Assumption :=
-  ((List.range l.slots.size).filter (· != i)).filterMap l.lookup
+/-- Keep the original slot identities, including duplicate names. -/
+def TcbLedger.exceptSlots (l : TcbLedger) (ids : List Nat) : List Assumption :=
+  ((List.range l.slots.size).filter (fun j => !ids.contains j)).filterMap l.lookup
 
-/-- The reflected closure still checks every dependency against the original
-slots. Only its semantic premises may shrink, and only for the exact proof. -/
+/-- The closure check still runs against every dependency. Each removed
+slot requires a refinement of that exact contract on this execution. -/
+theorem checkClosure_dischargeAll {l : TcbLedger} {cs : List (Certificate M init l.slots)}
+    {ids : List Nat} (checked : checkClosure l cs = true)
+    (proofs : ∀ i ∈ ids, ∃ name c, l.lookup i = some (requiresContract M init name c) ∧
+      ContractSatisfied M init c)
+    (rest : AllAssumptionsHold (l.exceptSlots ids)) :
+    ∀ s, Reachable M init s → ∀ cert ∈ cs, cert.safe s := by
+  apply checkClosure_sound checked
+  suffices restore : ∀ xs : List Nat,
+      AllAssumptionsHold ((xs.filter (fun j => !ids.contains j)).filterMap l.lookup) →
+      AllAssumptionsHold (xs.filterMap l.lookup) from
+    restore _ rest
+  intro xs
+  induction xs with
+  | nil => exact id
+  | cons j xs ih =>
+    by_cases mem : j ∈ ids
+    · obtain ⟨name, c, slot, sat⟩ := proofs j mem
+      simp only [List.filter_cons, List.contains_iff_mem.mpr mem, Bool.not_true,
+        Bool.false_eq_true, ↓reduceIte, List.filterMap_cons, slot]
+      exact discharge (name := name) (fun h => ⟨h.1, ih h.2⟩) sat
+    · simp [mem, List.filterMap_cons]
+      cases l.lookup j with
+      | none => exact ih
+      | some a => exact fun tail => ⟨tail.1, ih tail.2⟩
+
+def TcbLedger.exceptSlot (l : TcbLedger) (i : Nat) : List Assumption :=
+  l.exceptSlots [i]
+
 theorem checkClosure_discharge {l : TcbLedger} {cs : List (Certificate M init l.slots)}
     {i : Nat} {name : String} {c : Contract P}
     (checked : checkClosure l cs = true)
@@ -106,25 +133,9 @@ theorem checkClosure_discharge {l : TcbLedger} {cs : List (Certificate M init l.
     (sat : ContractSatisfied M init c)
     (rest : AllAssumptionsHold (l.exceptSlot i)) :
     ∀ s, Reachable M init s → ∀ cert ∈ cs, cert.safe s := by
-  refine discharge (name := name) ?_ sat rest
-  intro h
-  apply checkClosure_sound checked
-  suffices restore : ∀ xs : List Nat,
-      AllAssumptionsHold ((xs.filter (· != i)).filterMap l.lookup) →
-      AllAssumptionsHold (xs.filterMap l.lookup) from
-    restore _ h.2
-  intro xs
-  induction xs with
-  | nil => exact id
-  | cons j xs ih =>
-    by_cases eq : j = i
-    · subst j
-      simp only [List.filter_cons, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte,
-        List.filterMap_cons, slot]
-      exact fun tail => ⟨h.1, ih tail⟩
-    · simp [eq, List.filterMap_cons]
-      cases l.lookup j with
-      | none => exact ih
-      | some a => exact fun tail => ⟨tail.1, ih tail.2⟩
+  apply checkClosure_dischargeAll (ids := [i]) checked _ rest
+  intro j mem
+  obtain rfl := List.mem_singleton.mp mem
+  exact ⟨name, c, slot, sat⟩
 
 end Solver.EndToEnd

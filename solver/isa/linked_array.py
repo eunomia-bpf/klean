@@ -157,6 +157,14 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             "      List.all_nil, Mapping.segment, File.segment_size] <;> decide +kernel) installedSlots",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``installedFetch do "
             'throwError "installed import fetch audit failed"',
+            "theorem importMemory (prior : X86.Mem) (writes : List (Nat × X86.Val))",
+            "    (sites : ∀ w ∈ writes, w.1 ∈ bindings.map Row.site) :",
+            "    MemoryPreserved image Provider.image providerBias bindings prior",
+            "      (relocate (Solver.EndToEnd.LinkedPointer.store",
+            "        (joined image Provider.image providerBias) prior) writes) :=",
+            "  memoryPreserved installedFetch prior writes sites",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``importMemory do "
+            'throwError "import memory audit failed"',
             "theorem joint : JointFetch binary Provider.binary image Provider.image providerBias "
             f"seg{text} arrayObject destinations bindings :=",
             "  jointFetch installedFetch stableFetch",
@@ -166,7 +174,12 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             f"seg{text} arrayObject destinations bindings :=",
             "  partialFetch joint slotCheck",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stages do "
-            'throwError "partial installation audit failed"']
+            'throwError "partial installation audit failed"',
+            "theorem decoded : JointDecode binary Provider.binary image Provider.image providerBias "
+            f"seg{text} arrayObject destinations bindings :=",
+            "  jointDecode joint",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``decoded do "
+            'throwError "installed instruction decode audit failed"']
 
     def extend(client, rows):
         if client != elf.data:
@@ -174,7 +187,8 @@ def replay_with_imports(image, ir, name, provider, work, expected):
         indices = range(len(rows))
         row_list = ", ".join(f"row{i}" for i in indices)
         receipts = "".join(f".cons match{i} (" for i in indices) + ".nil" + ")" * len(rows)
-        return "import Solver.Certificate.LinkedArrayPartial\n", "\n".join([
+        preamble = "import Solver.Certificate.LinkedArrayDecode\nimport Solver.Certificate.LinkedArrayMemory\n"
+        return preamble, "\n".join([
             "namespace Client", body,
             f"def bindings : List Row := [{row_list}]",
             "theorem checked : Imports binary Provider.binary bindings :=",
@@ -219,6 +233,11 @@ def replay_with_imports(image, ir, name, provider, work, expected):
                      "and pending slots retain their original words",
             theorem="Solver.Certificate.LinkedArray.partialFetch", provider_bias=bias,
             unit="function relocation slot", tiers=relocations["tiers"].copy())
+        relocations["memory_preservation"] = dict(
+            property="writes at listed slots preserve provider bytes, other client bytes and unmapped memory",
+            theorem="Solver.Certificate.LinkedArray.memoryPreserved", provider_bias=bias,
+            relocation_count=len(relocations["entries"]), unit="joint load layout",
+            tiers=dict(Extracted=1, LocallyCertified=1, ConditionallyMachineVerified=1, ClosedForProperty=1))
         relocations["code_fetch"] = dict(
             property="fetch through each installed slot agrees with the shifted provider's file bytes",
             theorem="Solver.Certificate.LinkedArray.fetched", provider_bias=bias,
@@ -237,4 +256,7 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             property="dispatch and installed import fetches agree with both files in the same memory",
             theorem="Solver.Certificate.LinkedArray.jointFetch", provider_bias=bias,
             unit="array slot", relocation_count=len(relocations["entries"]), tiers=table["tiers"].copy())
+        table["installed_fetch"]["decode"] = dict(
+            property="exact x86-64 decode agrees with each file for all in-bounds windows, including failures",
+            theorem="Solver.Certificate.LinkedArray.jointDecode")
     return table, relocations

@@ -1,8 +1,8 @@
 import Solver.EndToEnd.LinkedBlock
 
-/-! Sequential write exclusion over linked x86-64 control flow. Both arms
-of each conditional branch must land at checked instruction boundaries.
-Back edges need no unrolling. The invocation ends on RET or direct JMP. -/
+/-! Sequential write exclusion over linked x86-64 control flow. By default both
+arms must land at checked boundaries. A range can also end on a taken
+external branch. Back edges need no unrolling. -/
 namespace Solver.EndToEnd.LinkedGraph
 open Solver.Core Solver.Isa.Jit X86 Solver.EndToEnd.LinkedBlock
 open Solver.Isa.Jit.Expansion.X64 (fetch)
@@ -42,8 +42,11 @@ def Node.successors (P : Val → Bool) (next : Val) : Node → Bool
   | .scalar a => a.terminal || P next
   | .branch _ d => P next && P (next + d)
 
-def Node.checkAt (g : Table) (next : Val) (a : Node) : Bool :=
-  a.successors (boundary g) next && match a with
+/-- Compare the fall-through address with the actual successor. -/
+abbrev Cut := Val → Val → Bool
+
+def Node.checkAt (g : Table) (next : Val) (a : Node) (cut : Cut := fun _ _ => false) : Bool :=
+  a.successors (fun dst => if cut next dst then true else boundary g dst) next && match a with
   | .scalar x => !x.op.lockIllegal
   | .branch _ d => canonical (next + d)
 
@@ -52,7 +55,8 @@ def allNodes (g : Table) (P : Val → Val → Node → Bool) : Bool :=
     | none => false
     | some a => P pc (pc + BitVec.ofNat 64 b.length) a
 
-def checkTable (g : Table) : Bool := allNodes g fun _ => Node.checkAt g
+def checkTable (g : Table) (cut : Cut := fun _ _ => false) : Bool :=
+  allNodes g fun _ next a => a.checkAt g next cut
 
 def Node.run (n : Nat) (c : Cpu) : Node → Cpu
   | .scalar a => a.run n c
@@ -62,8 +66,10 @@ def Node.done : Node → Bool
   | .scalar a => a.terminal
   | .branch .. => false
 
+variable {cut : Cut}
+
 theorem Node.retire {g : Table} {a : Node} {n : Nat} {c : Cpu} (live : c.stopped = false)
-    (ok : a.checkAt g (c.rip + BitVec.ofNat 64 n) = true) (P : Val → Bool)
+    (ok : a.checkAt g (c.rip + BitVec.ofNat 64 n) cut = true) (P : Val → Bool)
     (all : a.successors P (c.rip + BitVec.ofNat 64 n) = true) :
     (a.run n c).mem = c.mem ∧ (a.done = false →
       (a.run n c).stopped = false ∧ P (a.run n c).rip = true) := by
@@ -93,34 +99,38 @@ theorem Node.frame {g : Table} {a : Node} {n : Nat} {c : Cpu} (live : c.stopped 
 
 variable {p : Platform} {i : CpuId} {g : Table}
 
-def Good (g : Table) (s : State p) (i : CpuId) : Prop :=
+def Good (g : Table) (s : State p) (i : CpuId) (cut : Cut := fun _ _ => false) : Prop :=
   let c := cpu s i
-  s.memory = mirror c.mem ∧ checkTable g = true ∧
+  s.memory = mirror c.mem ∧ checkTable g cut = true ∧
   (∀ pc b, (pc, b) ∈ g → fetch c.mem pc b.length = b) ∧
   (code s i ≠ [] → c.stopped = false ∧ boundary g c.rip = true)
 
 /-- Concrete execution gets only the span width at RIP. Decode failure
 permits arbitrary changes. The graph uses the fixed bytes at that node.
-The exit policy sees the sequential next address and the decoded node. -/
+The static policy sees the decoded node. The cut also sees the retired RIP. -/
 def machine (p : Platform) (i : CpuId) (g : Table) (concrete : Bool)
-    (finish : Val → Node → Bool := fun _ => Node.done) :
+    (finish : Val → Node → Bool := fun _ => Node.done) (cut : Cut := fun _ _ => false) :
     MachineSemantics (platform p) where
   step s l t := l = .tau ∧ code s i ≠ [] ∧
     ∃ b, ((cpu s i).rip, b) ∈ g ∧
       match decodeNode (if concrete then fetch (cpu s i).mem (cpu s i).rip b.length else b) with
       | none => True
       | some a => t = install s i (a.run b.length (cpu s i))
-        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a then [] else code s i)
+        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a then []
+         else if cut ((cpu s i).rip + BitVec.ofNat 64 b.length) (a.run b.length (cpu s i)).rip
+           then [] else code s i)
 
 /-- The concrete step selects a checked node at the current RIP. The
 same witness drives the lifted step, memory frame, and progress bound. -/
-theorem checked_step {finish : Val → Node → Bool} {s t : State p} {l : Label} (ok : Good g s i)
-    (step : (machine p i g true finish).step s l t) :
-    (machine p i g false finish).step s l t ∧ code s i ≠ [] ∧
+theorem checked_step {finish : Val → Node → Bool} {s t : State p} {l : Label} (ok : Good g s i cut)
+    (step : (machine p i g true finish cut).step s l t) :
+    (machine p i g false finish cut).step s l t ∧ code s i ≠ [] ∧
     ∃ b a, ((cpu s i).rip, b) ∈ g ∧ decodeNode b = some a ∧
-      a.checkAt g ((cpu s i).rip + BitVec.ofNat 64 b.length) = true ∧
+      a.checkAt g ((cpu s i).rip + BitVec.ofNat 64 b.length) cut = true ∧
       t = install s i (a.run b.length (cpu s i))
-        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a then [] else code s i) := by
+        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a then []
+         else if cut ((cpu s i).rip + BitVec.ofNat 64 b.length) (a.run b.length (cpu s i)).rip
+           then [] else code s i) := by
   obtain ⟨rfl, more, b, mem, run⟩ := step
   simp only [ite_true, ok.2.2.1 _ _ mem] at run
   refine ⟨⟨rfl, more, b, mem, run⟩, more, ?_⟩
@@ -131,56 +141,61 @@ theorem checked_step {finish : Val → Node → Bool} {s t : State p} {l : Label
     simp only [h] at run here
     exact ⟨b, a, mem, h, here, run⟩
 
-theorem advance {s t : State p} {l : Label} (ok : Good g s i)
-    (step : (machine p i g true).step s l t) :
-    Good g t i ∧ (cpu t i).mem = (cpu s i).mem ∧ t.memory = s.memory ∧
-      (machine p i g false).step s l t := by
+theorem advance {s t : State p} {l : Label} (ok : Good g s i cut)
+    (step : (machine p i g true (cut := cut)).step s l t) :
+    Good g t i cut ∧ (cpu t i).mem = (cpu s i).mem ∧ t.memory = s.memory ∧
+      (machine p i g false (cut := cut)).step s l t := by
   obtain ⟨lifted, more, b, a, _, _, here, rfl⟩ := checked_step ok step
   obtain ⟨mirrorEq, ck, bytes, ready⟩ := ok
-  obtain ⟨same, next⟩ := Node.frame (ready more).1 here
+  obtain ⟨same, next⟩ := Node.retire (ready more).1 here _ (Bool.and_eq_true_iff.mp here).1
   refine ⟨?_, by rw [cpu_install, same], ?_, lifted⟩
   · simp only [Good, cpu_install, code_install]
-    refine ⟨rfl, ck, by rw [same]; exact bytes, fun ne => next ?_⟩
+    refine ⟨rfl, ck, by rw [same]; exact bytes, fun ne => ?_⟩
     cases hd : a.done
-    · rfl
+    · simp only [hd, Bool.false_eq_true, ite_false] at ne
+      split at ne
+      · contradiction
+      next inside => simpa [inside] using next hd
     · simp [hd] at ne
   · change mirror (a.run b.length (cpu s i)).mem = s.memory
     rw [same, mirrorEq]
 
-theorem progressWith (finish : Val → Node → Bool) {s : State p} (ok : Good g s i)
+theorem progressWith (finish : Val → Node → Bool) {s : State p} (ok : Good g s i cut)
     (more : code s i ≠ []) :
-    ∃ t, (machine p i g true finish).step s .tau t := by
+    ∃ t, (machine p i g true finish cut).step s .tau t := by
   obtain ⟨b, mem⟩ := boundary_iff.mp (ok.2.2.2 more).2
   have checked := List.all_eq_true.mp ok.2.1 _ mem
   cases dec : decodeNode b with
   | none => simp [dec] at checked
   | some a =>
     refine ⟨install s i (a.run b.length (cpu s i))
-        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a then [] else code s i),
+        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a then []
+         else if cut ((cpu s i).rip + BitVec.ofNat 64 b.length) (a.run b.length (cpu s i)).rip
+           then [] else code s i),
       rfl, more, b, mem, ?_⟩
     simp only [ite_true, ok.2.2.1 _ _ mem, dec]
 
-theorem progress {s : State p} (ok : Good g s i) (more : code s i ≠ []) :
-    ∃ t, (machine p i g true).step s .tau t :=
+theorem progress {s : State p} (ok : Good g s i cut) (more : code s i ≠ []) :
+    ∃ t, (machine p i g true (cut := cut)).step s .tau t :=
   progressWith (fun _ => Node.done) ok more
 
-def simulation (p : Platform) (i : CpuId) (g : Table) :
-    ForwardSim (machine p i g true) (machine p i g false) some where
-  rel s t := Good g s i ∧ s = t
+def simulation (p : Platform) (i : CpuId) (g : Table) (cut : Cut := fun _ _ => false) :
+    ForwardSim (machine p i g true (cut := cut)) (machine p i g false (cut := cut)) some where
+  rel s t := Good g s i cut ∧ s = t
   sim := by
     rintro s l t _ ⟨ok, rfl⟩ step
     obtain ⟨good, _, _, lifted⟩ := advance ok step
     exact ⟨_, Steps.single lifted, good, rfl⟩
 
-def contract (p : Platform) (i : CpuId) (g : Table) : Contract (platform p) where
-  pre s := Good g s i
-  post s := Good g s i ∧ (code s i ≠ [] → ∃ t, (machine p i g true).step s .tau t)
+def contract (p : Platform) (i : CpuId) (g : Table) (cut : Cut := fun _ _ => false) : Contract (platform p) where
+  pre s := Good g s i cut
+  post s := Good g s i cut ∧ (code s i ≠ [] → ∃ t, (machine p i g true (cut := cut)).step s .tau t)
   rely _ _ := True
   guarantee s t := (cpu t i).mem = (cpu s i).mem ∧ t.memory = s.memory
   traceSafe _ := True
 
-theorem verified {s : State p} (ok : Good g s i) :
-    ContractSatisfied (machine p i g true) s (contract p i g) := by
+theorem verified {s : State p} (ok : Good g s i cut) :
+    ContractSatisfied (machine p i g true (cut := cut)) s (contract p i g cut) := by
   refine Solver.Binary.checked_execution ok (fun _ h => ⟨h, progress h⟩) (fun _ => trivial) ?_
   intro u l t good step
   obtain ⟨next, mem, ram, _⟩ := advance good step
@@ -199,14 +214,22 @@ theorem windows {c : Cpu} {pc : Val} {xs : Block}
     · cases eq; exact front
     · exact ih back _ _ tail
 
-def accept (pc : Nat) (xs : Block) : Bool :=
+def accept (pc : Nat) (xs : Block) (cut : Cut := fun _ _ => false) : Bool :=
   (!xs.isEmpty && decide (pc + xs.flatten.length ≤ 2^64)) &&
-    checkTable (layout (BitVec.ofNat 64 pc) xs)
+    checkTable (layout (BitVec.ofNat 64 pc) xs) cut
+
+/-- Fall-through always needs a boundary, including at the last byte.
+Only a distinct taken target outside the entire extent ends the invocation. -/
+def outside (pc size : Nat) : Cut := fun next dst =>
+  dst != next && decide (dst.toNat < pc ∨ pc + size ≤ dst.toNat)
+
+def acceptExit (pc : Nat) (xs : Block) : Bool :=
+  accept pc xs (outside pc xs.flatten.length) && !accept pc xs
 
 theorem good_install {pc : Nat} {xs : Block} (s : State p) (i : CpuId) (m : Mem)
-    (ok : accept pc xs = true) (hit : fetch m (BitVec.ofNat 64 pc) xs.flatten.length = xs.flatten) :
+    (ok : accept pc xs cut = true) (hit : fetch m (BitVec.ofNat 64 pc) xs.flatten.length = xs.flatten) :
     Good (layout (BitVec.ofNat 64 pc) xs)
-      (install s i { cpu s i with mem := m, rip := BitVec.ofNat 64 pc, ms := none } xs) i := by
+      (install s i { cpu s i with mem := m, rip := BitVec.ofNat 64 pc, ms := none } xs) i cut := by
   simp only [Good, cpu_install, code_install]
   refine ⟨rfl, (Bool.and_eq_true_iff.mp ok).2, windows (c := { cpu s i with mem := m }) hit, ?_⟩
   intro ne

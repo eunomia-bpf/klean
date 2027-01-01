@@ -216,7 +216,7 @@ theorem summaries {g : Binary.Graph} {ms : Marks} {site : Nat} (root : Insn)
               rw [restore, read_above kept _ _ (Nat.le_refl _) bound]; exact canon
             · rw [restore]
               exact Nat.le_trans (of_decide_eq_true (Bool.and_eq_true_iff.mp cont).2).2 space
-          | push _ | pop _ => contradiction
+          | push _ | pop _ | leave => contradiction
 
 open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd
 open Solver.EndToEnd.LinkedBlock (mirror)

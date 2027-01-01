@@ -55,6 +55,20 @@ theorem store_loaded {img : Image} (ok : Solver.Machine.Image.check img = true) 
     · exact .inl (by simpa [Segment.covers] using cov)
     · exact .inr (ih tail)
 
+/-- Populating the image leaves the original bytes in unmapped holes. -/
+theorem store_outside {img : Image} (prior : Mem) (a : UInt64)
+    (outside : Solver.Machine.Image.find img a.toNat = none) :
+    mirror (store img prior) a = mirror prior a := by
+  have same : load img (mirror prior) a = mirror prior a := by simp [load, outside]
+  refine Eq.trans ?_ same
+  unfold store
+  generalize load img (mirror prior) = src at same ⊢
+  induction img.segments with
+  | nil => exact same.symm
+  | cons g gs ih =>
+    rw [populate]
+    simpa using copy_read src (populate src prior gs) g.base g.size a.toNat (.inr (by simpa using ih))
+
 theorem fetch_mirror (m : Mem) (pc n : Nat) :
     Solver.Isa.Jit.Expansion.X64.fetch m (BitVec.ofNat 64 pc) n =
       (fetch (mirror m) pc n).map UInt8.toBitVec :=

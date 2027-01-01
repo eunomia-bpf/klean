@@ -4,8 +4,8 @@ import Solver.Llvm.Summary
 
 /-! Definite scalar registers at branch and switch dispatch. A certificate
 supplies sparse block entry sets. Every edge must establish the destination
-set, including back edges. Untracked results, including those of calls, kill
-any older binding. -/
+set, including back edges. Untracked results, including those of external
+calls, kill any older binding. -/
 namespace Solver.EndToEnd.Dispatch
 open Solver.Core Solver.Machine Klean.Llvm Klean.Llvm.Effect
 
@@ -60,6 +60,10 @@ def produces (xs : Names) (reads : Bool) : Instr → Bool
   | .gep _ base steps => known xs base && steps.all fun s => known xs s.value
   | .alloca .. => true
   | .load .. => reads
+  | .call a =>
+    match scalarCall a with
+    | some (op, _) => op.preservesWords && a.args.all (known xs)
+    | none => false
   | _ => false
 
 def advance (reads : Bool) (xs : Names) (st : Stmt) : Names :=
@@ -111,15 +115,33 @@ private theorem keep {name : Option String} {i : Instr} {m : String}
 
 private theorem words {α : Type} {f : α → Option Scalar} {l : List α} {out : List Scalar}
     (all : ∀ a ∈ l, ∃ v, f a = some (.word v)) (h : l.mapM f = some out) :
-    Scalar.poison ∉ out := by
+    ∃ ws : List Word, out = ws.map Scalar.word := by
   induction l generalizing out with
-  | nil => simp at h; simp [h]
+  | nil => exact ⟨[], by simpa using h.symm⟩
   | cons a l ih =>
     obtain ⟨v, hv⟩ := all a List.mem_cons_self
     simp only [List.mapM_cons, hv, Option.bind_eq_bind, Option.bind_some,
       Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at h
     obtain ⟨rest, hr, rfl⟩ := h
-    simpa using ih (fun b mem => all b (List.mem_cons_of_mem _ mem)) hr
+    obtain ⟨ws, rfl⟩ := ih (fun b mem => all b (List.mem_cons_of_mem _ mem)) hr
+    exact ⟨v :: ws, rfl⟩
+
+/-- A tracked scalar call binds a word on success. Its value comes from the
+internal evaluator, so this needs no assumption about external returns. -/
+theorem scalarResult {a : Call} {n : String}
+    (h : holds r xs) (ok : produces xs reads (.call a) = true)
+    (step : applyInstr r (some n) (.call a) = some t) : ∃ v, t.get n = some (.word v) := by
+  cases sc : scalarCall a with
+  | none => simp [produces, sc] at ok
+  | some pair =>
+    obtain ⟨op, w⟩ := pair
+    simp only [produces, sc, Bool.and_eq_true] at ok
+    simp only [applyInstr, sc, Option.bind_eq_bind, Option.bind_eq_some_iff,
+      Option.pure_def, Option.some.injEq] at step
+    obtain ⟨args, inputs, v, run, rfl⟩ := step
+    obtain ⟨ws, rfl⟩ := words (fun a mem => value h (List.all_eq_true.mp ok.2 a mem) w) inputs
+    obtain ⟨x, rfl⟩ := ScalarOp.word_of_eval ok.1 run
+    exact ⟨x, by simp [Rt.bindResult, Rt.set, Rt.get]⟩
 
 private theorem result {i : Instr} {n : String}
     (h : holds r xs) (ok : produces xs reads i = true)
@@ -130,6 +152,7 @@ private theorem result {i : Instr} {n : String}
   cases i <;> simp only [produces, Bool.and_eq_true, Bool.not_eq_true',
     Bool.false_eq_true] at ok
   case load => exact load _ _ _ rfl
+  case call => exact scalarResult (reads := reads) h ok step
   case binop op fl w a b =>
     let m := if w == 0 then 32 else w
     obtain ⟨x, hx⟩ := value h ok.1.2 m
@@ -167,7 +190,7 @@ private theorem result {i : Instr} {n : String}
     simp only [applyInstr, hx, Option.bind_eq_bind, Option.bind_some,
       Option.bind_eq_some_iff] at step
     obtain ⟨indices, read, step⟩ := step
-    have clean : Scalar.poison ∉ indices :=
+    obtain ⟨ws, rfl⟩ :=
       words (fun s mem => value h (List.all_eq_true.mp ok.2 s mem) s.ty.bits) read
     split at step
     · rename_i poisoned
@@ -176,7 +199,7 @@ private theorem result {i : Instr} {n : String}
       · obtain ⟨a, mem, eq⟩ := List.contains_iff_exists_mem_beq.mp index
         cases a
         · cases eq
-        · exact absurd mem clean
+        · simp at mem
     · simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at step
       obtain ⟨_, _, _, _, rfl⟩ := step
       exact bind _
@@ -286,16 +309,17 @@ private theorem continueBlock {f : Frame} {rest : List Stmt}
   · simp only [blockOK, body, List.all_cons, List.foldl_cons, Bool.and_eq_true] at ok
     exact Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr ⟨ok.1.1.2, ok.1.2⟩, ok.2⟩
 
-/-- A call writes at most its own result register. Nothing is assumed about
+/-- An external call writes at most its own result register. Nothing is assumed about
 the returned value or about memory, so the result stays untracked. -/
 private theorem returned {f : Frame} {name : Option String} {a : Call} {rest : List Stmt}
     (same : f.fn = fn) (h : holds f.rt xs) (ok : blockOK facts reads xs f.block = true)
     (body : f.block.body = ⟨name, .call a⟩ :: rest)
+    (external : (scalarCall a).isSome = false)
     (keeps : ∀ m, name ≠ some m → t.get m = f.rt.get m) :
     inv fn facts reads (resume f rest t) := by
   apply continueBlock same h ok body keeps
   · intro n _ good
-    simp [produces] at good
+    cases sc : scalarCall a <;> simp [produces, sc] at external good
   · intro _ _ f' g n ty ptr a' rest' hx _ hb
     cases hx
     rw [body] at hb
@@ -407,7 +431,8 @@ private theorem next_ok {f : Frame} (resolve : Resolve) (checked : check fn fact
         cases x <;> intro res <;> cases res <;> first | exact resumed | exact fun _ => trivial
       case call a =>
         have resumed (t : Rt) (keeps : ∀ m, name ≠ some m → t.get m = f.rt.get m) :
-            inv fn facts reads (resume f rest t) := returned same h ok body keeps
+            inv fn facts reads (resume f rest t) :=
+          returned same h ok body (Bool.eq_false_iff.mpr inside) keeps
         have bound (v : Scalar) : ∀ m, name ≠ some m →
             (f.rt.bindResult name v).get m = f.rt.get m := by
           intro m ne
@@ -580,9 +605,9 @@ theorem Verified.discharge {name : String} {rest : List Assumption} {goal : Prop
 /-! ### Calls that return
 
 The hardware machine has no response for an external call, so execution stops
-there. The machine below adds a return from any direct or indirect call. The
-callee may leave memory, devices and other processors in any state and may
-return any value. It cannot rebind the SSA registers of its caller. -/
+there. The machine below adds a return from any direct or indirect external
+call. The callee may leave memory, devices and other processors in any state
+and may return any value. It cannot rebind the SSA registers of its caller. -/
 
 /-- The selected CPU resumes after a call. `u` is the unconstrained state left
 by the callee, and `t` agrees with the caller away from the result register. -/
@@ -645,7 +670,7 @@ theorem verifiedReturning (checked : check fn facts reads = true) :
       change inv fn facts reads (proj _) at h
       simp only [proj, pc] at h
       obtain ⟨same, xs, regs, ok⟩ := h
-      simpa [proj, setControl] using returned same regs ok body keeps
+      simpa [proj, setControl] using returned same regs ok body external keeps
 
 theorem VerifiedReturning.discharge {name : String} {rest : List Assumption} {goal : Prop}
     {init : Hardware.System p d} (proof : VerifiedReturning fn reads)

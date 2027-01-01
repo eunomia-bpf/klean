@@ -48,6 +48,8 @@ zero_fill: .zero 1
     result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                      cwd=ROOT, text=True)
     summary = json.loads(result)
+    graph, = map(json.loads, (out / "conditional-write-exclusion.jsonl").read_text().splitlines())
+    assert graph["symbols"] == ["outward", "outward_alias"] and not graph["residual"]
     exits = summary["conditional_targets"]
     assert exits["tiers"] == dict(Extracted=6, LocallyCertified=2,
                                   ConditionallyMachineVerified=2, ClosedForProperty=2), exits
@@ -112,6 +114,9 @@ def main():
             "branch_store": "endbr64; test %ecx,%ecx; je 1f; movl $1, (%rsi); 1: ret",
             "mid_instruction": "je 1f+1; 1: movl $1,%eax; ret",
             "outside": "jne read; ret",
+            "mixed_middle": "jne read; je 1f+1; 1: movl $1,%eax; ret",
+            "fall_store": "je read; movl %eax,(%rsi); ret",
+            "fall_past_end": "jne read",
             "byte_store": "sete (%rdi); ret",
             "arithmetic": ("cmpb $0, (%rdi); addq %rax, (%rdi); adcl $1, 2(%rdi); "
                            "subw %cx, (%rdi); sbbb $1, (%rdi); testb %al, (%rdi); "
@@ -132,6 +137,11 @@ def main():
             "nested": "call read; ret",
             "flags": "cli; incq %gs:8(%rip); sti; popq %rax; sti; jmp read",
             "special": "cli; hlt; sti; rep movsb; cli; syscall",
+            "short_frame": "endbr64; push %rbx; push %r12; subq $24,%rsp; nop",
+            "long_frame": "push %rbp; subq $256,%rsp",
+            "release": "push %rbx; addq $24,%rsp",
+            "replace_sp": "push %rbx; movq %rax,%rsp",
+            "negative": "push %rbx; subq $-8,%rsp",
             "unfinished": "xorl %eax, %eax",
         }
         source.write_text(".text\n.globl read\n" + "".join(
@@ -154,11 +164,48 @@ def main():
         elf.write_bytes(image)
         # A larger extent at the same address must not reuse the shorter symbol's slot.
         range_count = len(cases) + 1
+        allocated = work / "allocated"
+        result = subprocess.check_output([SOLVE, "linked", elf, "--saves", "--work-dir", allocated],
+                                         cwd=ROOT, text=True)
+        assert json.loads(result)["allocated"]["tiers"] == dict(
+            Extracted=range_count, LocallyCertified=2, ConditionallyMachineVerified=2,
+            ClosedForProperty=2)
+        frames = [json.loads(line) for line in (allocated / "allocated.jsonl").read_text().splitlines()]
+        assert [(r["symbols"], r["registers"], r["reserved"], r["written"]) for r in frames] == [
+            (["short_frame"], ["rbx", "r12"], 24, 16), (["long_frame"], ["rbp"], 256, 8)]
+        # Keep the actual ELF bytes in each claim. A stale amount and a
+        # different RSP operation must both fail the instruction lift.
+        proof = (allocated / "Allocated.lean").read_text()
+
+        def reject_frame(old, new):
+            assert proof.count(old) == 1
+            bad = allocated / "WrongReservation.lean"
+            bad.write_text(proof.replace(old, new))
+            rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+        reject_frame("], 256, 7", "], 128, 7")
+        short = frames[0]
+        end = short["offset"] + sum(short["widths"])
+        original = image[end-4:end]
+        changed = bytearray(original)
+        changed[2] ^= 0x28  # SUB /5 to ADD /0, same operand, width and immediate.
+        elf.write_bytes(image[:end-4] + changed + image[end:])
+        reject_frame(str(list(original)), str(list(changed)))
+        elf.write_bytes(image)
         out = work / "result"
         result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                          cwd=ROOT, text=True)
         report = json.loads(result)
-        assert report["conditional_targets"]["tiers"]["ClosedForProperty"] == 1
+        # All four external edges land at an entry. Only one source is write-free
+        # with valid internal boundaries on every path.
+        assert report["conditional_targets"]["tiers"]["ClosedForProperty"] == 4
+        assert report["conditional_write_exclusion"]["tiers"] == dict(
+            Extracted=4, LocallyCertified=1, ConditionallyMachineVerified=1, ClosedForProperty=1)
+        graph, = map(json.loads, (out / "conditional-write-exclusion.jsonl").read_text().splitlines())
+        assert graph["symbols"] == ["outside"] and graph["widths"] in ([2, 1], [6, 1]), graph
+        assert image[graph["offset"]:graph["offset"] + graph["size"]].hex() == graph["bytes"]
         totals = report["tiers"]
         assert totals["Extracted"] == range_count and totals["ClosedForProperty"] == 7
         linked = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
@@ -226,6 +273,7 @@ def main():
         assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=8,
                                        ConditionallyMachineVerified=8, ClosedForProperty=8)
         assert writes["store_widths"] == {"1": 7, "2": 4, "4": 5, "8": 7}
+        assert writes["step_count"]["tiers"] == writes["tiers"]
         stores = [json.loads(line) for line in (out / "writes.jsonl").read_text().splitlines()]
         assert {r["symbols"][0]: r["stores"] for r in stores} == {
             "write": [8], "multi": [1, 2, 4], "byte_store": [1],
@@ -326,6 +374,15 @@ def main():
         # A prefix has no symbol-bound receipt.
         assert mixed["tiers"] == dict(totals, LocallyCertified=5, ConditionallyMachineVerified=5,
                                       ClosedForProperty=5) and mixed["exits"]["conditional_graph"] == 2
+        # Only straight-line receipts carry a selected-step count.
+        selected = {row["symbols"][0]: row["selected_steps"]
+                    for row in rows if "selected_steps" in row}
+        assert set(selected) == {"alias_read", "early", "transfer", "long_transfer", "select_value"}
+        assert selected["alias_read"] == 4 and selected["transfer"] == 2
+        assert report["selected_step_bound"]["tiers"]["ClosedForProperty"] == 5
+        assert all(f"theorem {row['selected_theorem']} : LinkedBlock.SelectedBounded"
+                   in (out / "LinkedReplay.lean").read_text()
+                   for row in rows if "selected_theorem" in row)
         shared = [json.loads(line) for line in (out / "interleaved.jsonl").read_text().splitlines()]
         assert [r["pc"] for r in shared] == [r["pc"] for r in rows if "extent" not in r]
         for row in shared:

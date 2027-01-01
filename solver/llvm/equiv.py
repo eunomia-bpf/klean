@@ -12,7 +12,9 @@ A second certificate permits version changes at every instruction under a
 shared scheduler and effect handler, including suspended invocations. Neutral
 resource contracts also support repeated callback handoffs across versions.
 The retirement certificate transfers a checked drain and an old implementation
-proof to mixed traces. It does not supply the implementation or trace.
+proof to mixed traces. With --retirement-pack, replay the supplied projection
+for every byte in a physical region and check handler exit across CPUs.
+The implementation and binding of the projection remain explicit premises.
 An optional [publication] section binds exact call operands in a paired
 straight-line callback to descriptor, outbound barrier and doorbell effects.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
@@ -34,6 +36,7 @@ import extract
 import summary
 import cache
 import protocol
+import retirement
 
 OPS = frozenset(("add sub mul and or xor shl lshr ashr udiv sdiv urem srem "
                  "icmp select zext sext trunc phi call br cbr switch ret unreachable").split())
@@ -216,6 +219,8 @@ def main(argv=None):
     ap.add_argument("--fn", help="same symbol in both worlds")
     ap.add_argument("--pack", type=Path, required=True,
                     help="TOML with [equiv].pairs and flow_pack (relative to this file)")
+    ap.add_argument("--retirement-pack", type=Path,
+                    help="TOML memory profile, physical region and projected trace through free")
     ap.add_argument("--json", type=Path)
     args = ap.parse_args(argv)
     try:
@@ -272,6 +277,10 @@ def main(argv=None):
                 code += (f"theorem cert_{count+1} : DrainRefinement pairedBodies {left} {right} :=\n"
                          f"  drain_refinement cert_{simulation} cert_{count}\n")
                 count += 2
+        if args.retirement_pack:
+            extra, region = retirement.certificate(args.retirement_pack, simulation, count)
+            code += extra
+            count += 1
         cache.run_lean(code, count, cache.MEMORY_MIB)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as err:
         print(f"equivalence unproved: {err}", file=sys.stderr)
@@ -290,6 +299,11 @@ def main(argv=None):
                                "dispatch and binary binding", "old lifecycle projection and access coverage",
                                "interrupt and memory frames", "initial queues and checked drain trace",
                                "initially quiet vector and idle device", "controller and DMA transfer projection"])
+    if args.retirement_pack:
+        report["region_retirement"] = region
+        report["obligations"].extend(["initially empty handler stacks and region queues",
+                                      "projected prefix binding through free and controller steps",
+                                      "physical range bound to the same allocation generation"])
     if worlds:
         if "posted_io" in config:
             report["posted_io"] = posted

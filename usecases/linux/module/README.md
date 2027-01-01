@@ -158,3 +158,45 @@ allocation generation. Device behavior, call lowering and the match through
 free remain obligations. A register read alone proves neither descriptor
 publication nor completion of outstanding DMA. The unlinked fixture supplies
 local certificates only.
+
+## Retirement of a physical region
+
+Add `--retirement-pack region.toml` to `klean-solve equiv old.ll new.ll --pack livepatch.toml`
+to replay a projected machine trace ending at reclamation. For example,
+the following pack selects 64 bytes starting at physical address 4096.
+
+```toml
+profile = "device"
+base = 4096
+size = 64
+trace = "events.json"
+```
+
+The range must be nonempty and fit in the 64-bit physical address space.
+Other profiles are `sc`, `x86Tso` and `sequential`. Only `sequential` takes a
+`cpu` integer. Resolve the JSON path relative to the pack. Supply a JSON
+array of rows with the exact fields below, in execution order across all
+CPUs. Include every event of these kinds, even at unrelated addresses.
+
+| Event | Row |
+| --- | --- |
+| Store | `["memWrite", cpu, domain, address, 1, value, order]` |
+| Atomic update | `["atomicRMW", cpu, address, 1, old, new, order]` |
+| Fence | `["fence", cpu, order]` |
+| Entry | `["irqDeliver", cpu, vector]` |
+| Return | `["irqReturn", cpu, vector]` |
+
+Use the spelling of the Core order tags. A `normal` store takes `none`.
+An `atomic` store takes `relaxed`, `release` or `seqCst`. Updates and fences
+follow the byte semantics. The checker tracks CPUs with outstanding stores
+across the range without enumerating bytes. Each return must match the most
+recent delivery on its CPU. A store inside a handler can reopen a drain
+obligation. A request that is only pending has no service frame.
+
+The report binds the local check to the trace digest. The machine theorem
+requires the exact projection of a valid execution through free, the old
+implementation's lifecycle and hardware proofs, initially empty service
+stacks and queues for the range, and a binding to one allocation generation.
+It preserves the separate RAM and DMA observations for every byte across
+later interleavings. A successful replay leaves pending requests, device
+completion, posted writes, and binary binding as separate obligations.

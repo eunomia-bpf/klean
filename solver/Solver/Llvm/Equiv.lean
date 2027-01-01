@@ -1,6 +1,6 @@
 import Solver.Llvm.Semantics
 import Solver.Core
-import Solver.Lifecycle.Machine
+import Solver.Lifecycle.Region
 import Solver.Flow
 
 /-!
@@ -616,6 +616,36 @@ theorem drain_refinement {pairs : List (Fn × Fn)} (h : InterleavedRefinement pa
   intro Q ctx proj residual holds frame patched i j start initial s reach dead
   exact safe (interleave ctx pairs true) proj residual holds
     (fun ha u l w step => frame ha u l w (h ctx step)) patched i j start initial s reach dead
+
+open Solver.Machine in
+/-- The same projected prefix witnesses both handler exit and publication
+queue drain. The old implementation must account for the entire region,
+including background steps that occur while an invocation is suspended. -/
+def RegionRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
+    (r : Memory.Region) (script : Trace) : Prop :=
+  ∀ {Q : Platform} {N : Nat}
+    (ctx : InstructionContext (Memory.platform (Interrupt.platform Q) m))
+    (ports : Interrupt.Ports (Memory.platform Q m))
+    (a : Lifecycle.Accounting (Memory.platform (Interrupt.platform Q) m) N)
+    (residual : List Assumption), AllAssumptionsHold residual →
+    (AllAssumptionsHold residual → Lifecycle.RegionLink ports (interleave ctx pairs false) a) →
+    ∀ {start s t before after}, a.project start = Lifecycle.init N →
+      (∀ c, start.irq.inService c = []) →
+      Steps (interleave ctx pairs true) start before s →
+      before.filter Memory.Region.relevant = script →
+      Steps (interleave ctx pairs true) s after t →
+      ∀ (i : Fin N), a.slot s i = .freed →
+      (∀ x, r.contains x = true → a.overlaps i x 1) →
+      (∀ x, r.contains x = true → Memory.DrainedAt start.memorySys x) →
+      Lifecycle.RegionSafe a i r s t after
+
+theorem region_refinement {pairs : List (Fn × Fn)} {m : Solver.Machine.Memory.MemoryModel}
+    {r : Solver.Machine.Memory.Region} {script : Trace}
+    (h : InterleavedRefinement pairs) (checked : r.check m script = true) :
+    RegionRefinement pairs m r script := by
+  intro Q N ctx ports a residual holds old start s t before after initial idle prior binding later
+  exact Lifecycle.region_retirement checked residual holds old initial idle
+    (interleaved_trace h ctx prior) binding (interleaved_trace h ctx later)
 
 open Klean.Flow
 

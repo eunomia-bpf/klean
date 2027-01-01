@@ -8,7 +8,9 @@ LLVM IR, lowers both to `Klean.Llvm.Fn`, and checks:
   * the signed division traps (b = 0, INT_MIN / -1) evaluate to `none`
     while a defined division matches natively.
 """
+import hashlib
 import json
+from pathlib import Path
 import os
 import re
 import subprocess
@@ -53,6 +55,50 @@ def emit_fns(ir, fns, namespace, extra_suffix=""):
     return lines
 
 
+def check_retirement(work, command, report):
+    pack = Path(work) / "retirement.toml"
+    trace = pack.with_suffix(".json")
+
+    def replay(profile, rows, error=None, base=64, size=8):
+        single = "cpu = 0\n" if profile == "sequential" else ""
+        pack.write_text(f'profile = "{profile}"\nbase = {base}\nsize = {size}\n'
+                        f'trace = "{trace.name}"\n{single}')
+        trace.write_text(json.dumps(rows))
+        result = subprocess.run([*command, "--retirement-pack", pack], cwd=ROOT,
+                                capture_output=True, text=True)
+        data = json.loads(Path(report).read_text())
+        if error:
+            assert result.returncode and error in result.stderr, result.stderr
+            assert data["status"] == "unproved"
+            return
+        assert not result.returncode, result.stderr
+        region = data["region_retirement"]
+        assert region["trace_sha256"] == hashlib.sha256(trace.read_bytes()).hexdigest()
+        assert region["coverage"] == "LocallyCertified" and region["events"] == len(rows)
+        assert data["coverage"]["ConditionallyMachineVerified"] == 0
+        assert data["coverage"]["ClosedForProperty"] == 0
+
+    first = ["memWrite", 0, "normal", 64, 1, 9, "none"]
+    last = ["memWrite", 1, "atomic", 71, 1, 12, "release"]
+    publish = ["fence", 1, "dmaWmb"]
+    # CPU 0 can resume while CPU 1 is still in a nested handler.
+    nested = [first, ["fence", 0, "dmaWmb"], ["irqDeliver", 0, 2],
+              ["irqDeliver", 1, 2], ["irqDeliver", 1, 3], ["irqReturn", 0, 2],
+              publish, last, ["irqReturn", 1, 3], ["irqReturn", 1, 2]]
+    replay("device", nested + [publish, ["memWrite", 1, "normal", 72, 1, 2, "none"]])
+    replay("device", nested + [["fence", 0, "dmaWmb"], ["fence", 1, "mfence"]], "is false")
+    replay("device", nested[:-1] + [publish], "is false")
+    replay("device", nested[:-2] + nested[-2:][::-1] + [publish], "is false")
+    replay("x86Tso", [first, ["fence", 0, "compilerBarrier"]], "is false")
+    replay("x86Tso", [first, ["atomicRMW", 0, 72, 1, 1, 2, "locked"]])
+    replay("sc", [first, last], base=0, size=2**64)
+    replay("sequential", [first])
+    replay("sequential", [last], "another CPU")
+    replay("device", [first], "wrapping", base=2**64 - 1)
+    replay("sc", [["memWrite", 0, "normal", 64, 2, 1, "none"]], "byte transaction")
+    replay("sc", [["irqRaise", 0, 1]], "unknown projected event")
+
+
 def check_structural_cli(work, old, new):
     pack = os.path.join(work, "pairs.toml")
     flow = os.path.join(work, "flow.toml")
@@ -67,6 +113,7 @@ def check_structural_cli(work, old, new):
         raise RuntimeError(result.stdout + result.stderr)
     data = json.load(open(report))
     assert data["status"] == "proved" and data["flow_certificates"] == 4
+    check_retirement(work, command, report)
     # The same manifest also supports explicit single-symbol selection.
     subprocess.run([*command, "--fn", "add1"], cwd=ROOT, check=True, capture_output=True)
     assert json.load(open(report))["flow_certificates"] == 2

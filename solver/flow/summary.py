@@ -135,6 +135,11 @@ def load_pack(path):
     data = read_pack(path)
     target = data.pop("target", None)
     bindings = extract.asm_global_rules(data.pop("asm_globals")) if "asm_globals" in data else {}
+    masks = data.pop("flag_bits", {})
+    if not isinstance(masks, dict) or any(
+            ("asm_globals", name) not in bindings or type(mask) is not int or not 0 < mask < 1 << 64
+            for name, mask in masks.items()):
+        raise ValueError("flag_bits maps a bound global to a nonzero 64-bit mask")
     for section, table in data.items():
         if section not in ("calls", "asm", "functions") or not isinstance(table, dict):
             raise ValueError(f"invalid Flow section: {section}")
@@ -172,7 +177,8 @@ def load_pack(path):
         raise ValueError("empty Flow pack")
     if target is not None:
         rules["target", "conventions"] = target
-    return {**rules, **bindings}
+    return {**rules, **bindings,
+            **{("flag_bits", name): mask for name, mask in masks.items()}}
 
 
 def lookup(selector, rules):

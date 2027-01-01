@@ -1072,6 +1072,15 @@ The default Flow property uses `tests/extractor/preempt.toml`. Pass
 `--pack usecases/linux/packs/resources.toml` for a separate resource
 sweep in a fresh directory. The subsystem boundaries stay the same.
 
+A pack's `flag_bits` table names the bits of a bound counter word that are not
+part of the count. The x86-64 `__preempt_count` keeps its inverted reschedule
+flag in bit 63. An `and` or `or` confined to declared bits adds no counter
+action, under the side conditions of
+[Resource.Flags](../solver/Solver/Resource/Flags.lean). On a Linux IR snapshot
+of 16979 functions this takes summarized functions from 8571 to 8606 and
+unmodeled counter updates from 16 to 8. The theorems are over one word; they
+do not connect the template text to that operation.
+
 The sweep checks function identities, cold and warm graph hashes, proof
 counts, ordered site hashes and per-instruction receipts before writing
 `summary.json`. Read `tiers` for Flow, `dispatch.tiers` for selector

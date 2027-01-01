@@ -168,7 +168,9 @@ def scan(unit, path, rules, resource, flags=0):
                     acts += [(a, 1) for a in found]
                 elif "site" in ins:
                     if any(names_global(o, n) for o in ins["site"]["operands"] for n in bound):
-                        found = update(ins["site"], selector, bound, flags)
+                        declared = (rules.get(("flag_bits", selector[1]), 0)
+                                    if selector[0] == "asm_globals" else 0)
+                        found = update(ins["site"], selector, bound, flags | declared)
                         if found is None:
                             row["reason"] = "unmodeled counter update"
                             break

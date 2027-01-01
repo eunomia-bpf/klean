@@ -9,6 +9,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 PACK = ROOT / "tests/resource/preempt.toml"
+sys.path.insert(0, str(ROOT / "solver/flow"))
+import summary  # noqa: E402
 HEAD = 'target triple = "x86_64-unknown-linux-gnu"\n@__preempt_count = external global i64\n'
 
 
@@ -38,6 +40,9 @@ UNITS = {
     "a.ll": straight("unlock", DEC) + straight("lock", INC)
             + straight("nested", call("lock"), call("lock"), call("unlock"), call("unlock"))
             + straight("weighted", site("addq", 512), site("addq", -511), DEC)
+            # The pack declares bit 63 a flag, so these leave the count alone.
+            + straight("resched", site("andq", (1 << 63) - 1), site("orq", -(1 << 63)))
+            + straight("masked", site("andq", -2))
             + straight("opaque", site("addq", "%v"))
             + straight("above", call("opaque"))
             + define("again", "  br i1 %c, label %more, label %out\nmore:\n" + INC
@@ -99,13 +104,22 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(sorted(f["peak"] for f in report["functions"] if f["name"] == "either"), [0, 1])
         del found["either"]
         self.assertEqual(found, {
-            "unlock": (1, 0, [-1]), "lock": (0, 1, [1]), "nested": (0, 2, [0]),
+            "unlock": (1, 0, [-1]), "resched": (0, 0, [0]), "lock": (0, 1, [1]), "nested": (0, 2, [0]),
             "weighted": (0, 512, [0]), "again": (0, 1, [0]),
             "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0]),
             "namesake": (0, 0, [0])})
         self.assertEqual(report["stats"]["unsummarized"], {
-            "unmodeled counter update": 14, "callee without summary": 2, "unbounded height": 1,
+            "unmodeled counter update": 15, "callee without summary": 2, "unbounded height": 1,
             "no fixed point": 1})
+
+    def test_flag_bits_need_a_bound_global(self):
+        for table in ('other = 1', '__preempt_count = 0', '__preempt_count = true'):
+            with tempfile.TemporaryDirectory() as tmp:
+                pack = Path(tmp) / "pack.toml"
+                pack.write_text('[asm_globals]\n__preempt_count = "preempt"\n'
+                                f'[flag_bits]\n{table}\n')
+                with self.assertRaisesRegex(ValueError, "flag_bits"):
+                    summary.load_pack(pack)
 
     def test_root_underflow(self):
         code, report = self.run_tool("--root", "unlock", "--propose-only")

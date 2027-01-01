@@ -1796,6 +1796,8 @@ run_meta do
     ``Solver.Resource.run_prefix_le,
     ``Solver.Resource.sound,
     ``Solver.Resource.verified,
+    ``Solver.Resource.Flags.count_and,
+    ``Solver.Resource.Flags.count_or,
     ``Solver.Resource.Nested.Activations.outermost,
     ``Solver.Resource.Nested.Activations.safe,
     ``Solver.Resource.Nested.Activations.length,

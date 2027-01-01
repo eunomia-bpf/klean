@@ -33,7 +33,10 @@ klean-solve flow calls --work-dir <ir> --json calls.json
 Each closed function reaches a return for all arguments of its declared
 widths, and every direct call runs the body of another closed function of the
 same program (`Solver.Llvm.Symbolic.Closed`). No contract or pack is
-read. Loops, recursion, indirect or undefined calls, memory access,
+read. Pointer comparisons, `freeze` of a defined operand and scalar intrinsics
+with no poison-producing operand are followed. The walk keeps the bits which may
+be set in each register, so a wrap flag, `disjoint`, `nneg` or a variable shift
+amount is accepted where those bits rule out poison. Loops, recursion, indirect or undefined calls, memory access,
 assembly and operations which can trap or produce poison stay open. 
 A program is one translation unit. `--link` also treats the snapshot as one
 link image and imports the only non-local, non-replaceable definition of a
@@ -61,6 +64,12 @@ call stack and counter follow the checked graph. That correspondence, indirect
 calls, unmatched assembly and functions absent from the IR remain premises.
 A function has no summary if its block heights do not stay finite, if it writes
 the counter in another way, or if a callee has no summary.
+
+[Nested](Solver/Resource/Nested.lean) lets handlers interrupt a function, and
+each other, between any two steps. For handlers whose summary requires nothing
+and has no nonzero net change, the interrupted function is in a state it also
+reaches alone, and the counter grows by at most the active peaks. Which
+functions a machine starts as handlers remains a premise.
 
 ## Structural relational replay
 

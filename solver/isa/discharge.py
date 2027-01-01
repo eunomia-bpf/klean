@@ -3,9 +3,10 @@
 
 Each distinct canonical instruction is assembled once. On x86 we check the
 disassembly round trip and give Lean a post-decode Instr, trusting LLVM and
-the operand translation. Register pair arithmetic also checks the complete
-encoding and proves both retirement and divide errors. System transfers use
-a separate ring-zero interface with explicit platform obligations. On
+the operand translation. Displacement-only segment loads and register pair
+arithmetic also check the complete encoding. The latter proves both
+retirement and divide errors. System transfers use a separate ring-zero
+interface with explicit platform obligations. On
 AArch64 Lean decodes the little-endian word. Certificates check effects on
 running x86 states or ARM progress for any error-free state fetching the
 word. Platform transfers can require
@@ -21,7 +22,7 @@ Run after lake build, for example
 """
 import argparse
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 from itertools import zip_longest
 import json
@@ -55,6 +56,9 @@ class Case:
     reason: str = ""     # encoded but outside the ISA semantics
     kind: str = ""
     lengths: tuple[int, ...] = ()
+    exact_decode: bool = False
+    test_byte: tuple[int, str] | None = None  # mask and flag output (same bytes for Z and NZ)
+    cmpxchg_size: str | None = None
 
 
 class Unsupported(ValueError):
@@ -169,6 +173,32 @@ def x86_operand(token, site, suffix, lock):
     return Operand(f"${v}", f"(.imm {v})", v)
 
 
+def segment_read(site, mnemonic, match):
+    """Infer a displacement-only MOV width from its sole register output."""
+    seg, literal, view = match.groups()
+    suffix = {"i8": "b", "i16": "w", "i32": "l", "i64": "q"}.get(site["signature"])
+    require(suffix and mnemonic in ("mov", "mov" + suffix))
+    require(view in (None, "k" if suffix == "l" else suffix))
+    require(site.get("result") and not site["operands"])
+    require(set(site["flags"]) <= {"sideeffect", "alignstack"})
+    require(set(site["clobbers"]) <= {"dirflag", "fpsr", "flags", "memory"})
+    output, *rest = site["constraints"].split(",")
+    require(output in ("=r", "=&r") and rest == ["~{" + c + "}" for c in site["clobbers"]])
+    disp = int(literal)
+    require(-(1 << 31) <= disp < (1 << 31))
+    src = memory("", disp, seg, False)
+    dst = register(REGS[0], suffix, 3)
+    size = "." + ("d" if suffix == "l" else suffix)
+    value = disp % (1 << 64)
+    law = (f"dataOf (X86.step INSTR u) = dataOf ((u.setReg {size} .{dst.reg} "
+           f"(u.readMem {size} (u.{seg}Base + {value}))).setRip nr) := by\n"
+           f"    intro u nr\n    exact congrArg dataOf (Klean.Isa.IsaDischarge.segmentRead "
+           f".{seg} {size} {value} .{dst.reg} INSTR.len u rfl).1")
+    return Case("x86_64", f"mov{suffix} {src.text}, {dst.text}",
+                f".mov {size} {dst.term} {src.term}", f"t.getReg {size} .{dst.reg} = {src.value}",
+                src.address % (1 << 64), law, exact_decode=True)
+
+
 def rip_lea(site, args):
     """One 64-bit register result, no relocations or address inputs."""
     match = re.fullmatch(r"(-?(?:0|[1-9][0-9]{0,9}))?\(%rip\)\s*,\s*\$(?:0|\{0:q\})", args)
@@ -185,6 +215,26 @@ def rip_lea(site, args):
            f"    intro u nr\n    exact congrArg dataOf (Klean.Isa.IsaDischarge.ripLea .{dst.reg} "
            f"{value} INSTR.len u rfl).1")
     return Case("x86_64", asm, op, f"t.getReg .q .{dst.reg} = t.rip + {value}", law=law)
+
+
+def symbolic_lea(site, text):
+    """A single global immediate and an independently allocated pointer result."""
+    if not re.fullmatch(r"leaq[ \t]+\$\{1:c\}\(%rip\)[ \t]*,[ \t]*\$(?:0|\{0:q\})", text):
+        return None
+    require("x32" not in site["triple"] and "ilp32" not in site["triple"])
+    require(site["flags"] in ([], ["sideeffect"]))
+    require(site["signature"] == "ptr" and site.get("result"))
+    clobbers = site["clobbers"]
+    require(len(set(clobbers)) == len(clobbers))
+    require(set(clobbers) <= {"memory", "flags", "dirflag", "fpsr", "cc"})
+    require(site["constraints"] == "=r,i" + "".join(",~{" + c + "}" for c in clobbers))
+    require(len(site["operands"]) == 1)
+    symbol = re.fullmatch(r"ptr (?:nonnull )?@([A-Za-z_.$][A-Za-z_.$0-9]*)", site["operands"][0])
+    require(symbol)
+    # Only the header is fixed. Never substitute the zero field for a resolved address.
+    op = Case("x86_64", "leaq (%rip), %rcx", kind="symbolicLea")
+    return [([op], dict(fallthrough=True, compiler_barrier="memory" in clobbers,
+                        symbol=symbol[1], relocation="external", register_binding="external"))]
 
 
 def effect(op, size, dst, src):
@@ -255,6 +305,10 @@ def x86(site, text):
     mnemonic, args = parts
     if not lock and mnemonic in ("lea", "leaq"):
         return rip_lea(site, args)
+    if not lock and mnemonic in ("mov", "movb", "movw", "movl", "movq"):
+        absolute = re.fullmatch(r"%(fs|gs):(-?(?:0|[1-9][0-9]{0,9}))\s*,\s*\$(?:0|\{0:([bwkq])\})", args)
+        if absolute:
+            return segment_read(site, mnemonic, absolute)
     if mnemonic in X86_OPS:
         width = {"i8": "b", "i16": "w", "i32": "l", "i64": "q", "ptr": "q"}
         suffix = width.get(site["signature"])
@@ -432,6 +486,38 @@ def cpuid_case(site):
     return Case("x86_64", "cpuid", kind="cpuid")
 
 
+# Text form, canonical operands, register constraints, result and input types.
+REGISTER_OPS = {
+    ".byte 0xf, 0x1, 0xe8": ("serialize", "serialize", [], "void", []),
+    "xgetbv": ("xgetbv", "xgetbv", ["={ax}", "={dx}", "{cx}"], "{ i32, i32 }", ["i32"]),
+    **{f"{op} $1": (op, f"{op}q %rcx", ["={@ccc}", "=r"], "{ i8, i64 }", [])
+       for op in ("rdrand", "rdseed")},
+    **{f"{op} $0": (op, f"{op}q %rcx", ["=r"], "i64", [])
+       for op in ("rdfsbase", "rdgsbase", "str")},
+    **{f"{op} $0": (op, f"{op}q %rcx", ["r"], "void", ["i64"])
+       for op in ("wrfsbase", "wrgsbase")},
+    # MOV r32, Sreg zero-extends the selector. Loads of a segment stay open.
+    **{f"movl %{seg},${{0:k}}": (f"readSegment .{seg}", f"movl %{seg}, %ecx",
+                                ["=r"], "i64", [])
+       for seg in ("es", "ds", "fs", "gs")},
+}
+
+
+def register_case(site, body):
+    """Instructions with register effects only and their exact LLVM interface."""
+    if body not in REGISTER_OPS:
+        return None
+    op, asm, constraints, signature, inputs = REGISTER_OPS[body]
+    clobbers = site["clobbers"]
+    require(site["flags"] == ["sideeffect"] and site["signature"] == signature)
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
+    require(site["constraints"] == ",".join(constraints + ["~{" + c + "}" for c in clobbers]))
+    require(bool(site.get("result")) == (signature != "void"))
+    for arg, ty in zip(site["operands"], inputs, strict=True):
+        require(re.fullmatch(ty + r" (?:%[-a-zA-Z$._0-9]+|-?[0-9]+)", arg))
+    return Case("x86_64", asm, "." + op, kind="platformRegister")
+
+
 def counter_paths(site, text):
     """Check complete counter paths and the shared fixed-register interface."""
     sections = [templates.operations(s) for s in templates.split_sections(text)]
@@ -589,6 +675,8 @@ def privilege_case(site, text):
         return debug
     if body == "cpuid":
         return cpuid_case(site)
+    if register_op := register_case(site, body):
+        return register_op
     if match := re.fullmatch(r"([ls])([gi]dt)q?\s+\$0", body):
         load = match[1] == "l"
         clobbers = site["clobbers"]
@@ -643,6 +731,52 @@ def privilege_case(site, text):
     return Case("x86_64", "invlpg (%rsi)", kind="invlpg")
 
 
+def test_byte(site):
+    """One indirect byte input and a direct condition-code result."""
+    require(not re.search("x32|ilp32", site["triple"], re.I))
+    require(set(site["flags"]) <= {"sideeffect", "alignstack"})
+    require(site["signature"] == "i8" and site.get("result"))
+    clobbers = site["clobbers"]
+    require(len(set(clobbers)) == len(clobbers))
+    require(set(clobbers) <= {"memory", "dirflag", "fpsr", "flags", "cc"})
+    cs = site["constraints"].split(",")
+    require(cs[0] in ("={@ccz}", "={@ccnz}"))
+    require(cs[1:] == ["*m", "i"] + ["~{" + c + "}" for c in clobbers])
+    require(len(site["operands"]) == 2)
+    address, value = site["operands"]
+    require(re.fullmatch(r"ptr (?:nonnull )?elementtype\(i8\) %[-a-zA-Z$._0-9]+", address))
+    m = re.fullmatch(r"i(?:8|16|32|64) ([0-9]{1,3})", value)
+    require(m and int(m[1]) < 256)
+    mask = int(m[1])
+    printed = mask if mask < 128 else mask - 256
+    cc = "nz" if cs[0] == "={@ccnz}" else "z"
+    return Case("x86_64", f"testb ${printed}, (%rsi)", f"Solver.Certificate.TestByte.op .rsi 0 {mask}",
+                exact_decode=True, test_byte=(mask, cc))
+
+
+def implicit_cmpxchg(site):
+    """The result, indirect destination, accumulator and source must agree."""
+    require(site.get("kind") == "x86LockCmpxchg" and site.get("result"))
+    require(not re.search("x32|ilp32", site["triple"], re.I))
+    flags, clobbers = site["flags"], site["clobbers"]
+    require(len(set(flags)) == len(flags) and set(flags) <= {"sideeffect", "alignstack"})
+    require(len(set(clobbers)) == len(clobbers))
+    require("memory" in clobbers and set(clobbers) <= {"memory", "dirflag", "fpsr", "flags", "cc"})
+    require(site["constraints"].split(",") ==
+            ["={ax}", "=*m", "{ax}", "r"] + ["~{" + c + "}" for c in clobbers])
+    ty = site["signature"]
+    suffix = {"i8": "b", "i16": "w", "i32": "l", "i64": "q"}.get(ty)
+    require(suffix and len(site["operands"]) == 3)
+    address, old, new = site["operands"]
+    require(re.fullmatch(rf"ptr (?:nonnull )?elementtype\({ty}\) [%@][-a-zA-Z$._0-9]+", address))
+    bits = SIZES[suffix]
+    for value in (old, new):
+        m = re.fullmatch(ty + r" (?:%[-a-zA-Z$._0-9]+|(-?[0-9]{1,20}))", value)
+        require(m and (m[1] is None or -(1 << (bits - 1)) <= int(m[1]) < 1 << bits))
+    case = x86(site, f"lock cmpxchg{suffix} $3, $1")
+    return replace(case, cmpxchg_size="d" if suffix == "l" else suffix)
+
+
 def lower(site):
     """Return a canonical instruction or a reason for leaving the site open."""
     if site["callbr"] or site.get("successors"):
@@ -659,7 +793,8 @@ def lower(site):
     if "inteldialect" in site["flags"]:
         return "dialect"
     arch = site["triple"].partition("-")[0]
-    text = asm_text(site).strip().rstrip(";").strip()
+    raw = asm_text(site)
+    text = raw.strip().rstrip(";").strip()
     # Case matters for operand modifiers. Do not fold a distinct modifier
     # into the supported grammar while normalizing mnemonics.
     if re.search(r"\$\{\d+:[A-Z]\}", text):
@@ -680,6 +815,14 @@ def lower(site):
             return "call"
         if text == "nop":
             return Case(arch, text, ".nop none")
+        if re.fullmatch(r"(?i:testb)[ \t]+\$2[ \t]*,[ \t]*\$1", raw.strip(" \t")):
+            return test_byte(site)
+        if re.fullmatch(r"lock(?:[ \t]*;[ \t]*|[ \t]+)cmpxchg[ \t]+\$3[ \t]*,[ \t]*\$1",
+                        raw.strip(" \t"), re.I | re.ASCII):
+            try:
+                return implicit_cmpxchg(site)
+            except Unsupported:
+                return "implicit-width"
         if re.match(r"lock\s+cmpxchg16b\s", text):
             return "cmpxchg16b"
         return x86(site, text)
@@ -748,6 +891,25 @@ def alternative(site, text):
     raise Unsupported("alternative")
 
 
+def divider_clear(site, text):
+    """An input-only 32-bit DIV of 0:0 by 1, used to overwrite divider state.
+
+    The constraints declare no output. The literal operands make the quotient
+    and remainder equal the EAX and EDX inputs. Other operands are rejected.
+    """
+    require(re.fullmatch(r"div\s+\$2", text))
+    require(site["flags"] == ["sideeffect"] and site["signature"] == "void")
+    require(site["result"] is None)
+    clobbers = site["clobbers"]
+    require(set(clobbers) <= {"flags", "cc", "dirflag", "fpsr", "memory"})
+    require({"flags", "cc"} & set(clobbers))
+    require(site["constraints"].split(",") ==
+            ["{ax}", "{dx}", "r"] + ["~{" + c + "}" for c in clobbers])
+    require(templates.inputs(site) == {0: "i32 0", 1: "i32 0", 2: "i32 1"})
+    code = "⟨.div, false, .rcx⟩"
+    return Case("x86_64", "divl %ecx", code, kind="wide")
+
+
 def access_paths(site, text):
     """One flag operation, optionally replaced by an empty executable path."""
     sections = [templates.operations(s) for s in templates.split_sections(text)]
@@ -795,6 +957,29 @@ def repeat_store(site, suffix):
     return [([case], dict(operand_bytes=SIZES[suffix] // 8, compiler_barrier=True,
                           memory_view="virtual", access="external", address_binding="external",
                           fault_gate="external", interrupt_interleaving="external"))]
+
+
+def string_move(site, suffix):
+    """One MOVS element with RDI and RSI tied to early-clobber outputs."""
+    require(site["flags"] == ["sideeffect"] and site.get("result"))
+    require(site["signature"] == "{ ptr, ptr }")
+    clobbers = site["clobbers"]
+    require("memory" in clobbers and len(clobbers) == len(set(clobbers)))
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
+    require(site["constraints"].split(",") == ["=&{di}", "=&{si}", "0", "1"] +
+            ["~{" + c + "}" for c in clobbers])
+    require(len(site["operands"]) == 2 and all(
+        re.fullmatch(r"ptr %[-a-zA-Z$._0-9]+", arg) for arg in site["operands"]))
+    size = "." + ("d" if suffix == "l" else suffix)
+    width = SIZES[suffix] // 8
+    # DF stays a premise of the state. The theorem covers both directions.
+    law = f"X86.step INSTR u = (X86.stringIter .movs {size} u).setRip nr := rfl"
+    case = Case("x86_64", f"movs{suffix} (%rsi), %es:(%rdi)", f".strop .movs {size}",
+                f"t.readMem {size} 6 = 86 ∧ t.regs.get .rsi = {width} ∧ "
+                f"t.regs.get .rdi = {6 + width}", law=law)
+    return [([case], dict(fallthrough=True, operand_bytes=width, compiler_barrier=True,
+                          memory_view="virtual", access="external", address_binding="external",
+                          fault_gate="external"))]
 
 
 def arithmetic_case(site, text):
@@ -1014,6 +1199,14 @@ def project(site, reason):
                         subleaf="operand" if len(site["operands"]) == 2 else "incoming_ecx")
         if special.kind == "portIO":
             edge["device_spec"] = "external"
+        if special.kind == "platformRegister":
+            edge.update(operation=special.op[1:], feature="external",
+                        register_binding="external")
+            if special.op.startswith(".readSegment") or special.op in (
+                    ".rdrand", ".rdseed", ".xgetbv", ".str"):
+                edge["response"] = "external"
+            if special.op == ".serialize":
+                edge["order"] = "hwFence"
         return [([special], edge)]
     if site["callbr"] or site.get("successors"):
         if record := templates.relative_fixup(text):
@@ -1022,9 +1215,13 @@ def project(site, reason):
         return [([transfer(op) for op in ops], dict(local_target=targets[0])
                  if isinstance(targets[0], int) else dict(successors=targets))
                 for ops, targets in paths]
+    if paths := symbolic_lea(site, text):
+        return paths
     if pair := compare_case(site, text) or arithmetic_case(site, text) or literal_case(site, text):
         return [([pair], dict(fallthrough=True, compiler_barrier="memory" in site["clobbers"],
                               register_binding="external"))]
+    if move := re.fullmatch(r"movs([bwlq])", text):
+        return string_move(site, move[1])
     if repeat := re.fullmatch(r"rep\s+stos([bwlq])", text):
         return repeat_store(site, repeat[1])
     if re.search(r"\b(?:stac|clac)\b", re.sub(r"#[^\n]*", "", text)):
@@ -1080,7 +1277,11 @@ def project(site, reason):
                 paths.append(([], dict(fallthrough=True)))
                 continue
             op, = ops
-            if target := templates.direct_call(site, op):
+            if re.match(r"div\s", op):
+                paths.append(([divider_clear(site, op)],
+                              dict(fallthrough=True, fault="DE", exception_delivery="external",
+                                   register_binding="external")))
+            elif target := templates.direct_call(site, op):
                 paths.append(([transfer("callq")], dict(callee=target, continuation=site["index"] + 1)))
             else:
                 paths.append(([alternative(site, op)], dict(fallthrough=True)))
@@ -1106,6 +1307,8 @@ def encode(case, mc):
             require(case.asm == ("sti\nhlt" if case.kind == "stiHlt" else "pushfq\npopq %rcx"))
         return b"".join(encode(Case(case.arch, op), mc) for op in case.asm.splitlines())
     cmd = [mc, "-triple=" + case.arch]
+    if case.asm == "serialize":
+        cmd.append("-mattr=+serialize")
     if case.reason == "lse":
         cmd.append("-mattr=+lse")
     if case.kind == "emptyRegister":
@@ -1142,8 +1345,12 @@ def encode(case, mc):
     return data
 
 
-PRELUDE = """import Klean.Isa
+PRELUDE = """import Solver.Binary.Decode
+import Klean.Isa
 import Klean.AxiomGate
+import Solver.Certificate.RipLea
+import Solver.Certificate.TestByte
+import Solver.Certificate.LockCmpxchg
 
 open X86
 def dataOf (s : Cpu) := (s.regs, s.mem, s.rip, s.stopped)
@@ -1243,6 +1450,8 @@ ENCODED_EFFECTS = {
     "readDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
     "writeDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
     "faultMove": ("Solver.Isa.FaultMove", "Move"),
+    "platformRegister": ("Solver.Isa.PlatformRegister",
+                         "Solver.Machine.Arch.X86.PlatformRegister.Op"),
     "rdpkru": ("Solver.Isa.ProtectionKey", "Solver.Machine.Arch.X86.ProtectionKey.Instruction"),
     "wrpkru": ("Solver.Isa.ProtectionKey", "Solver.Machine.Arch.X86.ProtectionKey.Instruction"),
 }
@@ -1409,6 +1618,20 @@ MACHINE_LEMMAS = {"descriptor": "Solver.Isa.Descriptor.effect",
 
 
 def certificate(case, data, name):
+    if case.kind == "symbolicLea":
+        require(len(data) == 7 and data[3:] == bytes(4), "expected an empty disp32 field")
+        header = ", ".join(f"0x{b:02x}" for b in data[:3])
+        return f"""
+open Solver.Certificate.RipLea in
+theorem {name} : Encodes [{header}] .rcx := by
+  intro a b c d
+  rfl
+open Solver.Certificate.RipLea in
+theorem {name}Effect (a b c d : UInt8) (pc symbol : Val)
+    (resolved : disp32 a b c d = symbol - (pc + 7)) :
+    Verified [{header}, a, b, c, d] .rcx pc symbol :=
+  relocated {name} a b c d pc symbol resolved
+"""
     if case.kind == "arithmetic":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
         return f"""
@@ -1479,15 +1702,17 @@ theorem {name} : let t := X86.step {name}Instr (initial 0)
     t.stopped = false ∧ t.rip = 3 := by decide +kernel
 """
         length = f"({name}Bytes.length)"
+        decoded = (f"Solver.Binary.decode {name}Bytes = some (.user {name}Instr) ∧ "
+                   if case.exact_decode else "")
         law = case.law or "dataOf (X86.step INSTR u) = dataOf (u.setRip nr) := rfl"
         return f"""
-def {name}Bytes : List (BitVec 8) := [{encoded}]
+def {name}Bytes : List UInt8 := [{encoded}]
 def {name}Instr : Instr := ⟨{case.op}, {length}⟩
 theorem {name}Effect (s : Cpu) :
     let u := {{s with ms := none}}
     let nr := u.rip + {len(data)}
     {law.replace("INSTR", name + "Instr")}
-theorem {name} : let t := X86.step {name}Instr (initial {case.address or 0})
+theorem {name} : {decoded}let t := X86.step {name}Instr (initial {case.address or 0})
     t.stopped = false ∧ t.rip = {len(data)}{(' ∧ ' + case.post) if case.post else ''} :=
   by decide +kernel
 """
@@ -1517,6 +1742,22 @@ def system_transfer(case):
 
 def machine_certificate(case, data, name, theorem):
     """Reuse the local equation, including data-dependent results, at every selected key."""
+    if case.cmpxchg_size:
+        args = f".{case.cmpxchg_size} .rsi .rdi {name}Bytes.length"
+        return f"""
+open Solver.Certificate.LockCmpxchg in
+theorem {theorem} (selectKey : EnvSpec.Asm.Key → Bool) :
+    {name}Instr = instr {args} ∧ Receipt {args} selectKey :=
+  ⟨rfl, replay _ _ _ _ selectKey⟩
+"""
+    if case.test_byte:
+        mask, cc = case.test_byte
+        return f"""
+open Solver.Certificate.TestByte in
+theorem {theorem} (selectKey : EnvSpec.Asm.Key → Bool) :
+    Receipt {name}Bytes .rsi 0 {mask} {str(cc == "nz").lower()} selectKey :=
+  replay {name}.1 _ selectKey
+"""
     if case.arch == "aarch64":
         return f"""
 open Solver.Isa.Dispatch.Occurrence in
@@ -1570,12 +1811,16 @@ def syscall_shape(site):
     return output, tuple((fields[i], v.split()[0]) for i, v in enumerate(site["operands"]))
 
 
-def syscall_certificate(shape, slot, instruction, name):
+def syscall_layout(shape):
     output, inputs = shape
     args = ", ".join(f"({json.dumps(c)}, {json.dumps(t)})" for c, t in inputs)
+    return f"⟨{json.dumps(output)}, [{args}]⟩"
+
+
+def syscall_certificate(shape, slot, instruction, name):
     return f"""
 open Solver.Isa.Syscall in
-theorem {name} : Numbered ⟨{json.dumps(output)}, [{args}]⟩ {slot} Direction.enter.bytes :=
+theorem {name} : Numbered {syscall_layout(shape)} {slot} Direction.enter.bytes :=
   numbered {instruction}Effect (by decide +kernel)
 """
 
@@ -1673,7 +1918,8 @@ def discharge(sites, work, mc, mapping=None):
                 category = "emptyRegister"
             else:
                 category = "x86lean"
-                groups = ("hint", "trap", "repeatStore", "compare", "arithmetic", "literal", "wide")
+                groups = ("hint", "trap", "repeatStore", "compare", "arithmetic", "literal", "wide",
+                          "symbolicLea")
                 group = next((k for k in groups if k in kinds), case)
                 x86_groups[group] += 1
         elif isinstance(case, Case):
@@ -1733,6 +1979,9 @@ def discharge(sites, work, mc, mapping=None):
         record = {"sites": uses[name], "asm": case.asm, "arch": case.arch, "bytes": data.hex()}
         if case.arch == "aarch64":
             record["word"] = f"0x{int.from_bytes(data, 'little'):08x}"
+        elif case.kind == "symbolicLea":
+            record.update(interface="symbolicLea", relocation="signed disp32 at byte 3",
+                          machine_lemma="Solver.Certificate.RipLea.Verified.step")
         elif case.kind == "arithmetic":
             record.update(interface=case.op, machine_lemma="Solver.Isa.Jit.X64.Arithmetic.block")
         elif case.kind == "literal":
@@ -1765,6 +2014,10 @@ def discharge(sites, work, mc, mapping=None):
         if case.reason:
             record["reason"] = case.reason
         else:
+            if case.test_byte:
+                record.update(condition=case.test_byte[1], machine_lemma="Solver.Certificate.TestByte.replay")
+            if case.cmpxchg_size:
+                record["machine_lemma"] = "Solver.Certificate.LockCmpxchg.replay"
             record["effect"] = name + "Effect"
             record["theorem"] = name
             checks.append((name, case, data))

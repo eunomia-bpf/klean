@@ -1,0 +1,34 @@
+[device]
+name = "8250 data and ready status, divisor latch disabled"
+dma_first = 0
+dma_last = 0
+dma_read = false
+dma_write = false
+
+[registers.data]
+space = "pio"
+address = 0x3f8
+width = 1
+reset = 0
+r2c = false
+w1c = false
+posted = false
+nondeterministic = false
+
+[registers.status]
+space = "pio"
+address = 0x3fd
+width = 1
+reset = 0x20
+r2c = false
+w1c = false
+posted = false
+nondeterministic = false
+
+[protocol]
+reset = false
+cancel = false
+
+[protocol.irq]
+vector = 4
+completion_before_irq = false

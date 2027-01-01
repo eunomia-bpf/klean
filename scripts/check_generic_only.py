@@ -46,6 +46,53 @@ if manifest.exists() and '"type": "path"' in manifest.read_text(encoding="utf-8"
     ERRORS.append('lake-manifest.json must not contain "type": "path" entries')
 
 bad_kw = re.compile(r'\b(sorry|admit|native_decide|bv_decide|partial\s+def|unsafe\s+def|unsafe\s+theorem|implemented_by|@\[extern)\b|^\s*(axiom|opaque)\b')
+
+
+def lean_code_lines(lines):
+    """Yield `(lineno, code)` for Lean source outside comments and strings.
+
+    Block comments nest in Lean 4, and comment delimiters inside string
+    literals or line comments must not change the comment state.  Only the
+    code fragments of a line are returned, with strings blanked, so a
+    forbidden construct is reported exactly where it appears in real code.
+    """
+    depth = 0
+    for lineno, line in enumerate(lines, 1):
+        code_parts = []
+        i = 0
+        while i < len(line):
+            if depth > 0:
+                if line.startswith("/-", i):
+                    depth += 1
+                    i += 2
+                elif line.startswith("-/", i):
+                    depth -= 1
+                    i += 2
+                else:
+                    i += 1
+            elif line.startswith("/-", i):
+                depth = 1
+                i += 2
+            elif line.startswith("--", i):
+                break
+            elif line[i] == '"':
+                i += 1
+                while i < len(line):
+                    if line[i] == "\\":
+                        i += 2
+                    elif line[i] == '"':
+                        i += 1
+                        break
+                    else:
+                        i += 1
+                code_parts.append('""')
+            else:
+                code_parts.append(line[i])
+                i += 1
+        if depth == 0 or code_parts:
+            yield lineno, "".join(code_parts)
+
+
 for top in ("extractor", "solver", "EnvSpec", "Klean"):
     base = ROOT / top
     if not base.exists():
@@ -54,20 +101,10 @@ for top in ("extractor", "solver", "EnvSpec", "Klean"):
         rel = lean_file.relative_to(ROOT).as_posix()
         if rel.endswith("AxiomSelftest.lean"):
             continue
-        in_block = False
-        for lineno, line in enumerate(lean_file.read_text(encoding="utf-8").splitlines(), 1):
-            if "/-" in line and "-/" not in line:
-                in_block = True
-                continue
-            if "-/" in line:
-                in_block = False
-                continue
-            if in_block:
-                continue
-            code = line.split("--", 1)[0]
-            code_no_str = re.sub(r'"(?:\\.|[^"\\])*"', '""', code)
-            if bad_kw.search(code_no_str):
-                ERRORS.append(f"forbidden Lean construct in {rel}:{lineno}: {line.strip()}")
+        source_lines = lean_file.read_text(encoding="utf-8").splitlines()
+        for lineno, code in lean_code_lines(source_lines):
+            if bad_kw.search(code):
+                ERRORS.append(f"forbidden Lean construct in {rel}:{lineno}: {source_lines[lineno - 1].strip()}")
 
 
 kernel_hardcode = re.compile(
@@ -86,24 +123,54 @@ for top in ("extractor", "solver", "EnvSpec"):
         if src_file.suffix not in (".lean", ".py", ".rs"):
             continue
         rel = src_file.relative_to(ROOT).as_posix()
-        in_block = False
-        for lineno, line in enumerate(src_file.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
-            if src_file.suffix == ".lean":
-                if "/-" in line and "-/" not in line:
-                    in_block = True
-                    continue
-                if "-/" in line:
-                    in_block = False
-                    continue
-                if in_block:
-                    continue
-                code = line.split("--", 1)[0]
-            elif src_file.suffix == ".py":
-                code = line.split("#", 1)[0]
-            else:
-                code = line.split("//", 1)[0]
-            if kernel_hardcode.search(code):
-                ERRORS.append(f"prohibited kernel-specific hardcoding in {rel}:{lineno}: {line.strip()}")
+        source_lines = src_file.read_text(encoding="utf-8", errors="ignore").splitlines()
+        if src_file.suffix == ".lean":
+            # Keep string contents visible here: a kernel name in a string
+            # literal is still a target-specific reference in the source.
+            depth = 0
+            for lineno, line in enumerate(source_lines, 1):
+                # Strip only the comment portion, preserving nesting depth
+                # across lines and ignoring delimiters in strings.
+                code = []
+                i = 0
+                while i < len(line):
+                    if depth > 0:
+                        if line.startswith("/-", i):
+                            depth += 1
+                            i += 2
+                        elif line.startswith("-/", i):
+                            depth -= 1
+                            i += 2
+                        else:
+                            i += 1
+                    elif line.startswith("/-", i):
+                        depth = 1
+                        i += 2
+                    elif line.startswith("--", i):
+                        break
+                    elif line[i] == '"':
+                        code.append(line[i])
+                        i += 1
+                        while i < len(line):
+                            code.append(line[i])
+                            if line[i] == "\\" and i + 1 < len(line):
+                                code.append(line[i + 1])
+                                i += 2
+                            elif line[i] == '"':
+                                i += 1
+                                break
+                            else:
+                                i += 1
+                    else:
+                        code.append(line[i])
+                        i += 1
+                if kernel_hardcode.search("".join(code)):
+                    ERRORS.append(f"prohibited kernel-specific hardcoding in {rel}:{lineno}: {line.strip()}")
+        else:
+            comment = "#" if src_file.suffix == ".py" else "//"
+            for lineno, line in enumerate(source_lines, 1):
+                if kernel_hardcode.search(line.split(comment, 1)[0]):
+                    ERRORS.append(f"prohibited kernel-specific hardcoding in {rel}:{lineno}: {line.strip()}")
 
 
 for banned in ("usecases/linux/packs/pvscsi.toml", "usecases/linux/scripts/driver.py"):

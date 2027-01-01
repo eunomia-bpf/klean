@@ -214,7 +214,10 @@ dsimproc ↓ reduceScalarWidth (scalarWidth _) := fun e => do
 
 private def scalarName (name : String) : Option (String × Nat) := do
   -- Character lists keep literal call sites reducible in kernel replay.
-  let ["llvm", op, ty] := (name.toList.splitOn '.').map String.ofList | none
+  let (op, ty) ← match (name.toList.splitOn '.').map String.ofList with
+    | ["llvm", op, ty] => some (op, ty)
+    | ["llvm", op, "sat", ty] => some (op ++ ".sat", ty)
+    | _ => none
   let w := scalarWidth name
   guard (w > 0 && ty == "i" ++ toString w)
   return (op, w)
@@ -367,6 +370,38 @@ theorem extremum_value {w : Nat} (signed high : Bool) (x y : BitVec w) :
   all_goals split <;> split <;> try rfl
   all_goals first | omega | (congr 1; exact BitVec.eq_of_toInt_eq (by omega))
 
+/-- Add or subtract at the declared width, then clamp the exact result to
+the unsigned or signed range of that width. -/
+def saturate {w : Nat} (signed minus : Bool) (x y : BitVec w) : BitVec w :=
+  if signed then
+    let z := if minus then x.toInt - y.toInt else x.toInt + y.toInt
+    .ofInt w (max (-(2^(w-1) : Int)) (min (2^(w-1) - 1) z))
+  else .ofNat w (if minus then x.toNat - y.toNat else min (2^w - 1) (x.toNat + y.toNat))
+
+theorem saturate_unsigned {w : Nat} (minus : Bool) (x y : BitVec w) :
+    ((saturate false minus x y).toNat : Int) =
+      max 0 (min (2^w - 1) (if minus then (x.toNat : Int) - y.toNat
+        else (x.toNat : Int) + y.toNat)) := by
+  have hx := x.isLt
+  have hy := y.isLt
+  have size : (2^w : Int) = ↑(2^w : Nat) := by simp
+  rw [size]
+  cases minus <;>
+    simp only [saturate, Bool.false_eq_true, ↓reduceIte, BitVec.toNat_ofNat]
+  · rw [Nat.mod_eq_of_lt (by omega)]; omega
+  · rw [Nat.mod_eq_of_lt (by omega)]; omega
+
+theorem saturate_signed {w : Nat} (pos : 0 < w) (minus : Bool) (x y : BitVec w) :
+    (saturate true minus x y).toInt =
+      max (-(2^(w-1) : Int)) (min (2^(w-1) - 1)
+        (if minus then x.toInt - y.toInt else x.toInt + y.toInt)) := by
+  have size : 2^w = 2 * 2^(w-1) := by
+    rw [← Nat.pow_succ']; congr 1; omega
+  have half : (2^(w-1) : Int) = ↑(2^(w-1) : Nat) := by simp
+  have positive : 0 < 2^(w-1) := Nat.two_pow_pos _
+  simp only [saturate, ↓reduceIte, BitVec.toInt_ofInt]
+  apply Int.bmod_eq_of_le <;> rw [half, size] <;> omega
+
 /-- One decoder for concrete evaluation, private replay and effect dispatch.
 Only exact scalar overloads can avoid an external response. -/
 inductive ScalarOp where
@@ -375,6 +410,7 @@ inductive ScalarOp where
   | funnelShift (left : Bool)
   | limit (signed high : Bool)
   | abs
+  | saturate (signed minus : Bool)
 
 def ScalarOp.parse (name : String) : Option (ScalarOp × Nat) := do
   let (op, w) ← scalarName name
@@ -386,6 +422,10 @@ def ScalarOp.parse (name : String) : Option (ScalarOp × Nat) := do
     | "smin" => some (.limit true false)
     | "smax" => some (.limit true true)
     | "abs" => some .abs
+    | "uadd.sat" => some (.saturate false false)
+    | "usub.sat" => some (.saturate false true)
+    | "sadd.sat" => some (.saturate true false)
+    | "ssub.sat" => some (.saturate true true)
     | _ => (BitCount.decode op).map ScalarOp.count <|>
         (Reversal.decode op w).map ScalarOp.reverse
   return (kind, w)
@@ -400,6 +440,9 @@ def ScalarOp.eval (op : ScalarOp) (w : Nat) (args : List Scalar) : Option Scalar
   | .limit signed high, [.word a, .word b] =>
     some (.word (extremum signed high (BitVec.ofNat w a) (.ofNat w b)).toNat)
   | .limit .., [_, _] => some .poison
+  | .saturate signed minus, [.word a, .word b] =>
+    some (.word (Klean.Llvm.saturate signed minus (BitVec.ofNat w a) (.ofNat w b)).toNat)
+  | .saturate .., [_, _] => some .poison
   | .abs, [a, .word flag] => do
     guard (flag ≤ 1)
     let .word x := a | return .poison
@@ -407,14 +450,49 @@ def ScalarOp.eval (op : ScalarOp) (w : Nat) (args : List Scalar) : Option Scalar
     return if flag == 1 && v == BitVec.intMin w then .poison else .word v.abs.toNat
   | _, _ => none
 
+/-- With word inputs, a successful evaluation produces a word. The operation
+can still fail to evaluate, for example on an argument list of the wrong length. -/
+def ScalarOp.preservesWords : ScalarOp → Bool
+  | .count .population | .reverse _ | .limit .. | .funnelShift _ | .saturate .. => true
+  | _ => false
+
+theorem ScalarOp.word_of_eval {op : ScalarOp} {w : Nat} {xs : List Word} {v : Scalar}
+    (known : op.preservesWords = true) (run : op.eval w (xs.map Scalar.word) = some v) :
+    ∃ x, v = .word x := by
+  cases op with
+  | count k =>
+    cases k <;> try contradiction
+    match xs with
+    | [x] => cases run; exact ⟨_, rfl⟩
+    | [] | _ :: _ :: _ => contradiction
+  | reverse k =>
+    match xs with
+    | [x] => cases run; exact ⟨_, rfl⟩
+    | [] | _ :: _ :: _ => contradiction
+  | limit =>
+    match xs with
+    | [x,y] => cases run; exact ⟨_, rfl⟩
+    | [] | [_] | _ :: _ :: _ :: _ => contradiction
+  | funnelShift =>
+    match xs with
+    | [x,y,z] => cases run; exact ⟨_, rfl⟩
+    | [] | [_] | [_,_] | _ :: _ :: _ :: _ :: _ => contradiction
+  | abs => contradiction
+  | saturate =>
+    match xs with
+    | [x,y] => cases run; exact ⟨_, rfl⟩
+    | [] | [_] | _ :: _ :: _ :: _ => contradiction
+
 theorem ScalarOp.propagate (w : Nat) (a b : Scalar) (dir high : Bool) :
     (funnelShift dir).eval w [.poison, a, b] = some .poison ∧
     (funnelShift dir).eval w [a, .poison, b] = some .poison ∧
     (funnelShift dir).eval w [a, b, .poison] = some .poison ∧
     (limit dir high).eval w [.poison, a] = some .poison ∧
     (limit dir high).eval w [a, .poison] = some .poison ∧
-    abs.eval w [.poison, .word high.toNat] = some .poison := by
-  cases a <;> cases b <;> cases high <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+    abs.eval w [.poison, .word high.toNat] = some .poison ∧
+    (saturate dir high).eval w [.poison, a] = some .poison ∧
+    (saturate dir high).eval w [a, .poison] = some .poison := by
+  cases a <;> cases b <;> cases high <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem ScalarOp.abs_poison {w : Nat} (x : BitVec w) (flag : Bool) :
     abs.eval w [.word x.toNat, .word flag.toNat] = some .poison ↔
@@ -676,6 +754,11 @@ def comparePtr (order : IcmpPred → Word → Word → Bool) (pred : IcmpPred) (
   | .int w => compareInt pred (if w == 0 then 32 else w) x y
   | .ptr => comparePtr order pred x y
 
+/-- These intrinsics write a `va_list` object. No variadic argument model
+supplies its bytes, so the word evaluator gives no result for them. -/
+def writesVarList (callee : String) : Bool :=
+  callee.startsWith "llvm.va_start" || callee.startsWith "llvm.va_copy"
+
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name
@@ -737,6 +820,8 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       if let some (op, w) := scalarCall c then
         let args ← c.args.mapM (evalScalar r w)
         return bind (← op.eval w args)
+      if let .fn n := c.callee then
+        guard (!writesVarList n)
       let args ← c.args.mapM (evalScalar r 64)
       if args.contains .poison then
         match c.callee with
@@ -760,10 +845,15 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       let src := r.phiSource
       return { bind (← evalScalar src ty.bits v) with phiRegs := some src.regs }
   | .extractvalue src idx => return bind (← r.project src idx)
-  | .insertvalue v x _ | .extram _ _ v x =>
-      let a ← evalScalar r 64 v
-      let b ← evalScalar r 64 x
-      return bind (if b == .poison then .poison else a)
+  | .insertvalue .. | .extram .. =>
+      -- Unsupported operations may write memory or compute any value.
+      none
+
+/-- A `va_list` write never continues with the object's earlier bytes. -/
+theorem applyInstr_varList {r : Rt} {name : Option String} {c : Call} {n : String}
+    (scalar : scalarCall c = none) (callee : c.callee = .fn n)
+    (writes : writesVarList n = true) : applyInstr r name (.call c) = none := by
+  simp [applyInstr, scalar, callee, writes, guard, failure]
 
 /-- Even if the result shadows a loop-carried operand, subsequent phis
 read exactly the same predecessor state, including its poison values. -/

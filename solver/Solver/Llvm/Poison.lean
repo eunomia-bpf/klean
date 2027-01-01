@@ -175,6 +175,18 @@ theorem scalarOp {op : ScalarOp} {w : Nat} {as bs : List Scalar} (h : ListBelow 
         try simp [Below]
     | .nil, hv | .cons _ .nil, hv | .cons _ (.cons _ (.cons _ _)), hv =>
       simp [ScalarOp.eval] at hv
+  | saturate signed minus =>
+    match h, hv with
+    | .cons (a := a) (b := a') ha (.cons (a := c) (b := c') hc .nil), hv =>
+      cases a <;> cases a' <;> simp [Below] at ha <;>
+        cases c <;> cases c' <;> simp [Below] at hc
+      all_goals
+        subst_vars
+        simp [ScalarOp.eval] at hv ⊢
+        try subst hv
+        try simp [Below]
+    | .nil, hv | .cons _ .nil, hv | .cons _ (.cons _ (.cons _ _)), hv =>
+      simp [ScalarOp.eval] at hv
   | abs =>
     match h, hv with
     | .cons (a := a) (b := a') ha (.cons (a := f) (b := f') hf .nil), hv =>
@@ -465,18 +477,8 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
     obtain ⟨x, hx, rfl⟩ := run
     have hpairs : t.pairs = r.pairs := by rw [h.rest]
     exact ⟨_, ⟨x, by simpa [Rt.project, hpairs] using hx, rfl⟩, h.bind name (.refl x)⟩
-  | insertvalue a b _ | extram _ _ a b =>
-    simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
-      Option.some.injEq] at run ⊢
-    obtain ⟨x, hx, y, hy, rfl⟩ := run
-    obtain ⟨x', hx', bx⟩ := evalScalar_below h _ _ x hx
-    obtain ⟨y', hy', by_⟩ := evalScalar_below h _ _ y hy
-    refine ⟨_, ⟨x', hx', y', hy', rfl⟩, h.bind name ?_⟩
-    rcases by_ with rfl | rfl
-    · exact .poison _
-    · split
-      · exact .refl _
-      · exact bx
+  | insertvalue => simp [applyInstr] at run
+  | extram => simp [applyInstr] at run
 
 def monotoneBlock (b : Block) : Bool := b.body.all fun s => monotoneInstr s.body
 

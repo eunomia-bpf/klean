@@ -1,4 +1,4 @@
-"""Untrusted invariant search for defined branch and switch selectors.
+"""Untrusted invariant search for defined selectors and store payloads.
 
 Each cutpoint is an incoming CFG edge. Absence from the edge map means
 unreachable, absence from the register map means possibly poison. The
@@ -25,9 +25,50 @@ class Span:
     def clip(self, width):
         return self if self.hi is not None and self.hi < 1 << width else Span(0, (1 << width) - 1)
 
-    def may_ones(self):
-        """Keep the common high bits and allow every lower bit to vary."""
-        return self.lo | ((1 << (self.lo ^ self.hi).bit_length()) - 1)
+    def masked(self, width):
+        """Mask endpoints only when every value loses the same multiple."""
+        modulus = 1 << width
+        if self.lo // modulus != self.hi // modulus:
+            return WORD
+        return Span(self.lo % modulus, self.hi % modulus)
+
+    def truncate(self, fw, tw, flags):
+        s = self.clip(fw)
+        modulus = 1 << tw
+        if flags.get("nuw") and s.hi >= modulus:
+            return None
+        result = s.masked(tw)
+        if result == WORD:
+            return None if flags.get("nsw") else Span(0, modulus - 1)
+        if flags.get("nsw"):
+            # A span crossing a sign bit has no single signed interval.
+            if s.lo < 1 << (fw - 1) <= s.hi or result.lo < 1 << (tw - 1) <= result.hi:
+                return None
+            if s.signed(fw) != result.signed(tw):
+                return None
+        return result
+
+    def varying_bits(self):
+        """All bits below the common prefix can vary inside the interval."""
+        return (1 << (self.lo ^ self.hi).bit_length()) - 1
+
+    def remainder(self, divisor):
+        """Remainder of nonnegative magnitudes with a positive divisor."""
+        q = self.lo // divisor.hi
+        if q == self.hi // divisor.lo:
+            return Span(self.lo - q * divisor.hi, self.hi - q * divisor.lo)
+        return Span(0, min(self.hi, divisor.hi - 1))
+
+    def divisible_by(self, divisor):
+        """The caller has already excluded zero divisors and signed overflow."""
+        return (self.lo == self.hi == 0 or
+                (divisor.lo == divisor.hi and
+                 (abs(divisor.lo) == 1 or
+                  (self.lo == self.hi and self.lo % divisor.lo == 0))))
+
+    def magnitude(self):
+        """Absolute bounds of a signed interval with a uniform sign."""
+        return Span(-self.hi, -self.lo) if self.hi < 0 else self
 
     def signed(self, width):
         sign = 1 << (width - 1)
@@ -37,9 +78,21 @@ class Span:
             return Span(self.lo - 2 * sign, self.hi - 2 * sign)
         return Span(-2 * sign, 2 * sign)
 
+    @staticmethod
+    def from_signed(lo, hi, width):
+        """Map in-range signed endpoints back to one unsigned interval."""
+        if lo >= 0:
+            return Span(lo, hi)
+        modulus = 1 << width
+        if hi < 0:
+            return Span(lo + modulus, hi + modulus)
+        return Span(0, modulus - 1)
+
 
 WORD = Span()
-TOTAL_INTRINSIC = re.compile(r"llvm\.(fsh[lr]|[us]m(?:in|ax)|ctpop|bitreverse|bswap)\.i([1-9]\d*)")
+# Both zero-count intrinsics can produce poison on zero.
+ZERO_COUNT = re.compile(r"llvm\.(ctlz|cttz)\.i([1-9]\d*)")
+TOTAL_INTRINSIC = re.compile(r"llvm\.(fsh[lr]|[us]m(?:in|ax)|[us](?:add|sub)\.sat|ctpop|bitreverse|bswap)\.i([1-9]\d*)")
 SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "ashr", "lshr",
           "udiv", "sdiv", "urem", "srem"}
 SUPPORTED = SCALAR | {"phi", "icmp", "zext", "sext", "trunc", "freeze",
@@ -66,40 +119,125 @@ def read(env, value, width):
 
 def binary(op, flags, width, left, right):
     a, b = left.clip(width), right.clip(width)
-    if op == "and" and b.lo == b.hi:
-        # Bits outside the possible-one mask vanish.
-        return Span(0, min(a.hi, b.hi))
-    if op == "or" and not (a.may_ones() & b.may_ones()) and a.hi + b.hi < 1 << width:
-        return Span(a.lo + b.lo, a.hi + b.hi)
+    if op in ("and", "or", "xor"):
+        va, vb = a.varying_bits(), b.varying_bits()
+        if op == "xor":
+            base, varying = a.lo ^ b.lo, va | vb
+            return Span(base & ~varying, base | varying)
+        must_a, must_b = a.lo & ~va, b.lo & ~vb
+        may_a, may_b = a.lo | va, b.lo | vb
+        if op == "and":
+            return Span(must_a & must_b, min(a.hi, b.hi, may_a & may_b))
+        if not (may_a & may_b) and a.hi + b.hi < 1 << width:
+            return Span(a.lo + b.lo, a.hi + b.hi)
+        if flags.get("disjoint"):
+            return None
+        return Span(max(a.lo, b.lo, must_a | must_b), may_a | may_b)
     sign = 1 << (width - 1)
     x, y = a.signed(width), b.signed(width)
-    if op == "add" and a.hi + b.hi < 1 << width:
-        if not flags.get("nsw") or (-sign <= x.lo + y.lo and x.hi + y.hi < sign):
-            return Span(a.lo + b.lo, a.hi + b.hi)
-    wrap = flags.get("nsw") or flags.get("nuw")
+    if op == "add":
+        lo, hi, modulus = a.lo + b.lo, a.hi + b.hi, 1 << width
+        if flags.get("nsw") and not (-sign <= x.lo + y.lo and x.hi + y.hi < sign):
+            return None
+        if hi < modulus:
+            return Span(lo, hi)
+        if flags.get("nuw"):
+            return None
+        return Span(lo - modulus, hi - modulus) if lo >= modulus else WORD
     if op == "sub" and (not flags.get("nuw") or b.hi <= a.lo):
         if not flags.get("nsw") or (-sign <= x.lo - y.hi and x.hi - y.lo < sign):
+            if b.hi <= a.lo:
+                return Span(a.lo - b.hi, a.hi - b.lo)
+            if a.hi < b.lo:
+                modulus = 1 << width
+                return Span(a.lo + modulus - b.hi, a.hi + modulus - b.lo)
             return WORD
-    if op == "add" and not flags.get("nuw") and -sign <= x.lo + y.lo and x.hi + y.hi < sign:
-        return WORD
-    if op in ("udiv", "urem") and b.lo > 0 and (op == "urem" or not flags.get("exact")):
-        return WORD
-    if op in ("sdiv", "srem") and (op == "srem" or not flags.get("exact")):
+    if op in ("udiv", "urem") and 0 < b.lo <= b.hi:
+        if op == "udiv":
+            if flags.get("exact") and not a.divisible_by(b):
+                return None
+            return Span(a.lo // b.hi, a.hi // b.lo)
+        return a.remainder(b)
+    if op in ("sdiv", "srem"):
         if (y.lo > 0 or y.hi < 0) and (y.hi < -1 or y.lo > -1 or x.lo > -sign):
+            if op == "sdiv" and flags.get("exact") and not x.divisible_by(y):
+                return None
+            if x.lo < 0 <= x.hi:
+                return WORD
+            u, v = x.magnitude(), y.magnitude()
+            if not v.lo or not v.hi:
+                return WORD
+            if op == "srem":
+                magnitude = u.remainder(v)
+                negative = x.lo < 0
+            else:
+                magnitude = Span(u.lo // v.hi, u.hi // v.lo)
+                negative = (x.lo < 0) != (y.lo < 0)
+            if magnitude.hi >= 1 << width:
+                return WORD
+            if not negative or magnitude.hi == 0:
+                return magnitude
+            if magnitude.lo == 0:
+                return WORD
+            return Span((1 << width) - magnitude.hi, (1 << width) - magnitude.lo)
+    if op in ("mul", "shl"):
+        # Use a positive scale, even for a shift into the sign bit.
+        if op == "shl":
+            if not b.lo <= b.hi < width:
+                return None
+            b = y = Span(1 << b.lo, 1 << b.hi)
+        else:
+            y = Span(max(-sign, y.lo), min(sign - 1, y.hi))
+        upper = a.hi * b.hi
+        if flags.get("nuw") and upper >= 2 * sign:
+            return None
+        # Clip sign-crossing words before taking the four products.
+        products = [i * j for i in (max(-sign, x.lo), min(sign - 1, x.hi))
+                    for j in (y.lo, y.hi)]
+        lo, hi = min(products), max(products)
+        fits = -sign <= lo and hi < sign
+        if flags.get("nsw") and not fits:
+            return None
+        result = Span(a.lo * b.lo, upper).masked(width)
+        if result != WORD or not fits:
+            return result
+        return Span.from_signed(lo, hi, width)
+    if op in ("ashr", "lshr") and b.hi < width:
+        # Alignment for the largest shift implies alignment for every smaller one.
+        if flags.get("exact") and b.hi and (a.lo != a.hi or a.lo % (1 << b.hi)):
+            return None
+        if b.lo > b.hi:
             return WORD
-    if op == "mul" or (op == "shl" and b.hi < width):
-        upper = a.hi * (b.hi if op == "mul" else 1 << b.hi)
-        if upper < 1 << width and (not flags.get("nsw") or
-                (max(a.hi, upper) < sign and (op == "shl" or b.hi < sign))):
-            return WORD
-    if op in ("add", "sub", "mul") and not wrap:
-        return WORD
-    if op in ("and", "xor") or (op == "or" and not flags.get("disjoint")):
-        return WORD
-    if b.hi < width and ((op == "shl" and not wrap) or
-                         (op in ("ashr", "lshr") and not flags.get("exact"))):
-        return WORD
+        if op == "lshr":
+            return Span(a.lo >> b.hi, a.hi >> b.lo)
+        # Arithmetic shifts move negative endpoints toward -1. Choose
+        # counts independently even when the interval crosses the sign bit.
+        top = (1 << width) - 1
+        lo = a.lo >> b.hi if a.lo < sign else top - ((top - a.lo) >> b.lo)
+        hi = a.hi >> b.lo if a.hi < sign else top - ((top - a.hi) >> b.hi)
+        return Span(lo, hi)
     return None
+
+
+def comparison(pred, width, left, right):
+    """Only force an i1 when the whole product of masked ranges agrees."""
+    a, b = left.clip(width), right.clip(width)
+    if pred in ("eq", "ne"):
+        same = a.lo == a.hi == b.lo == b.hi
+        apart = a.hi < b.lo or b.hi < a.lo
+        yes, no = (same, apart) if pred == "eq" else (apart, same)
+    else:
+        if pred.startswith("s"):
+            a, b = a.signed(width), b.signed(width)
+        if pred in ("ugt", "uge", "sgt", "sge"):
+            a, b = b, a
+        if pred in ("ult", "ugt", "slt", "sgt"):
+            yes, no = a.hi < b.lo, b.hi <= a.lo
+        elif pred in ("ule", "uge", "sle", "sge"):
+            yes, no = a.hi <= b.lo, b.hi < a.lo
+        else:
+            return Span(0, 1)
+    return Span(1, 1) if yes else Span(0, 0) if no else Span(0, 1)
 
 
 def incoming(ins, pred, slot):
@@ -115,20 +253,121 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
     if op == "icmp":
         operands = extract.icmp_operands(ins)
         width = int(extract.iw(ins["ty"]))
-        if operands and all(read(env, v, width) for v in operands):
+        if not operands:
+            return None
+        a, b = (read(env, v, width) for v in operands)
+        if a is None or b is None:
+            return None
+        if not ins["ty"].startswith("i"):
             return Span(0, 1)
-        return None
+        return comparison(ins["pred"], width, a, b)
     w = int(extract.iw(ins.get("ty"), 32)) or 32
     if op == "call" and "checked" not in ins:
         name = ins["callee"]
         if name in calls:
             return calls[name].clip(64)
+        zeros = ZERO_COUNT.fullmatch(name or "")
+        if zeros:
+            args = ins["args"]
+            if len(args) != 2 or args[1] not in ("true", "false", "1", "0"):
+                return None
+            width = int(zeros[2])
+            value = read(env, args[0], width)
+            if value is None:
+                return None
+            s = value.clip(width)
+            if args[1] in ("true", "1") and s.lo == 0:
+                return None
+            if zeros[1] == "ctlz":
+                return Span(width - s.hi.bit_length(), width - s.lo.bit_length())
+            # Only the lower endpoint can have the whole varying suffix clear.
+            n = (s.lo & -s.lo).bit_length() - 1 if s.lo else width
+            if s.lo == s.hi:
+                return Span(n, n)
+            return Span(0, max(n, (s.lo ^ s.hi).bit_length() - 1))
         intrinsic = TOTAL_INTRINSIC.fullmatch(name or "")
         if intrinsic:
             width = int(intrinsic[2])
-            if (intrinsic[1] != "bswap" or width % 16 == 0) and all(
-                    read(env, arg, width) for arg in ins["args"]):
-                return WORD
+            if intrinsic[1] in ("fshl", "fshr"):
+                if len(ins["args"]) != 3:
+                    return None
+                hi, lo, count = (read(env, arg, width) for arg in ins["args"])
+                if hi is None or lo is None or count is None:
+                    return None
+                hi, lo, count = hi.clip(width), lo.clip(width), count.clip(width)
+                left = intrinsic[1] == "fshl"
+                va, vb = hi.varying_bits(), lo.varying_bits()
+                must = ((hi.lo & ~va) << width) | (lo.lo & ~vb)
+                may = ((hi.lo | va) << width) | (lo.lo | vb)
+                mask = (1 << width) - 1
+
+                def window(amount):
+                    n = amount % width
+                    if not n:
+                        return hi if left else lo
+                    offset = width - n if left else n
+                    return Span((must >> offset) & mask, (may >> offset) & mask)
+
+                # Every further count repeats a window from the first period.
+                result = window(count.lo)
+                for amount in range(count.lo + 1, min(count.hi + 1, count.lo + width)):
+                    result = hull(result, window(amount))
+                return result
+            if intrinsic[1] in ("ctpop", "bitreverse", "bswap"):
+                if len(ins["args"]) != 1:
+                    return None
+                value = read(env, ins["args"][0], width)
+                if value is None:
+                    return None
+                a = value.clip(width)
+                varying = a.varying_bits()
+                must, may = a.lo & ~varying, a.lo | varying
+                if intrinsic[1] == "ctpop":
+                    # Only the masks themselves can attain the extreme counts.
+                    return Span(must.bit_count() + (must < a.lo),
+                                may.bit_count() - (a.hi < may))
+                if intrinsic[1] == "bswap" and width % 16:
+                    return None
+
+                # Both permutations preserve bit inclusion irrespective of numeric order.
+                def reverse(x):
+                    if intrinsic[1] == "bitreverse":
+                        return int(f"{x:0{width}b}"[::-1], 2)
+                    return int.from_bytes(x.to_bytes(width // 8, "little"), "big")
+
+                return Span(reverse(must), reverse(may))
+            if intrinsic[1] in ("umin", "umax", "smin", "smax") or intrinsic[1].endswith(".sat"):
+                if len(ins["args"]) != 2:
+                    return None
+                a, b = (read(env, arg, width) for arg in ins["args"])
+                if a is None or b is None:
+                    return None
+                a, b = a.clip(width), b.clip(width)
+                if intrinsic[1] == "uadd.sat":
+                    cap = (1 << width) - 1
+                    return Span(min(cap, a.lo + b.lo), min(cap, a.hi + b.hi))
+                if intrinsic[1] == "usub.sat":
+                    return Span(max(0, a.lo - b.hi), max(0, a.hi - b.lo))
+                limit = max if intrinsic[1] in ("umax", "smax") else min
+                if intrinsic[1].startswith("u"):
+                    return Span(limit(a.lo, b.lo), limit(a.hi, b.hi))
+                a, b = a.signed(width), b.signed(width)
+                sign = 1 << (width - 1)
+                if intrinsic[1] in ("sadd.sat", "ssub.sat"):
+                    def clamp(z):
+                        return max(-sign, min(sign - 1, z))
+
+                    # Bound both signed inputs before combining the endpoints.
+                    a_lo, a_hi = max(-sign, a.lo), min(sign - 1, a.hi)
+                    b_lo, b_hi = max(-sign, b.lo), min(sign - 1, b.hi)
+                    if intrinsic[1] == "ssub.sat":
+                        lo, hi = clamp(a_lo - b_hi), clamp(a_hi - b_lo)
+                    else:
+                        lo, hi = clamp(a_lo + b_lo), clamp(a_hi + b_hi)
+                else:
+                    lo = max(-sign, limit(a.lo, b.lo))
+                    hi = min(sign - 1, limit(a.hi, b.hi))
+                return Span.from_signed(lo, hi, width)
     if "pointer_bits" in ins:
         src, dst = (int(extract.iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))
         value = read(env, ins["v"], src)
@@ -144,7 +383,8 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
         return read(env, ins["v"], int(extract.iw(ins["ty"]))) or WORD
     if op == "alloca":
         return WORD
-    if op == "gep" and (ins.get("byte_offset", 0) is not None or "stride_bytes" in ins):
+    if op == "gep" and (ins.get("byte_offset", 0) is not None
+                        or "stride_bytes" in ins or "indexed" in ins):
         base = read(env, ins["base"], 64)
         if base and all(read(env, v, 64) for _, v in ins["steps"]):
             if base.hi is not None and base.lo >> 64 == base.hi >> 64:
@@ -165,8 +405,10 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
     if op in ("zext", "sext", "trunc"):
         fw, tw = int(extract.iw(ins["from"], 32)), int(extract.iw(ins["to"], 32))
         a = read(env, ins["v"], fw)
-        if a is None or flags.get("nsw") or flags.get("nuw"):
+        if a is None:
             return None
+        if op == "trunc":
+            return a.truncate(fw, tw, flags)
         if op == "sext":
             if a.hi is not None and a.hi < 1 << max(0, min(fw, tw) - 1):
                 return a
@@ -182,12 +424,94 @@ def successors(term):
     return [l.lstrip("%") for l in names + [l for _, l in term.get("cases", [])]]
 
 
-def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
+def signed_guard(s, width, cut, below):
+    """Intersect in each sign half before joining in unsigned order."""
+    sign = 1 << (width - 1)
+    pieces = []
+    for lo, stop, boundary in ((s.lo, min(sign, s.hi + 1), cut),
+                               (max(sign, s.lo), s.hi + 1, cut + (1 << width))):
+        if below:
+            stop = min(stop, boundary)
+        else:
+            lo = max(lo, boundary)
+        if lo < stop:
+            pieces.append(Span(lo, stop - 1))
+    return Span(pieces[0].lo, pieces[-1].hi) if pieces else s
+
+
+def guard_bounds(test, selector, env):
+    """Refine the compared register only when its full word fits the comparison."""
+    pred = test.get("pred")
+    if (pred not in ("eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge")
+            or test["result"] != selector or not test["ty"].startswith("i")):
+        return None
+    reg, literal = test["lhs"], test["rhs"]
+    if not reg.startswith("%"):
+        reg, literal = literal, reg
+        if pred not in ("eq", "ne"):
+            pred = pred[0] + {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le"}[pred[1:]]
+    literal = {"true": "1", "false": "0"}.get(literal, literal)
+    if reg == selector or reg not in env or not literal.lstrip("-").isdigit():
+        return None
+    w = int(extract.iw(test["ty"], 32)) or 32
+    s = env[reg]
+    if s.hi is None or s.hi >= 1 << w:
+        return None
+    k = int(literal) % (1 << w)
+    if pred in ("eq", "ne"):
+        same = Span(k, k) if s.lo <= k <= s.hi else s
+        # An interval cannot exclude an interior point or represent an empty edge.
+        other = s
+        if k == s.lo < s.hi:
+            other = Span(s.lo + 1, s.hi)
+        elif s.lo < s.hi == k:
+            other = Span(s.lo, s.hi - 1)
+        return (reg, same, other) if pred == "eq" else (reg, other, same)
+    # First value on the high side, possibly one past the maximum.
+    cut = k + (pred[1:] in ("le", "gt"))
+    if pred.startswith("s"):
+        if k >= 1 << (w - 1):
+            cut -= 1 << w
+        low = signed_guard(s, w, cut, True)
+        high = signed_guard(s, w, cut, False)
+    else:
+        low = Span(s.lo, max(s.lo, min(s.hi, cut - 1)))
+        high = Span(min(s.hi, max(s.lo, cut)), s.hi)
+    return (reg, low, high) if pred[1:] in ("lt", "le") else (reg, high, low)
+
+
+def store_value(ins):
+    """Accept only scalar operands that survive lowering to an actual store."""
+    match = re.fullmatch(r"store (?:volatile )?(?:i[1-9]\d*|ptr) ([-%@\w.$]+), ptr .*", ins["raw"])
+    if match and "Val.undef" not in extract.emit_insn(ins):
+        return match[1]
+    return ""
+
+
+def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None, stores=False):
     env = snapshot.copy()
+    # A checked pair lives outside the scalar environment, only through
+    # consecutive projections in this block. Raw extracts emit Instr.extram.
+    pair = None
     for ins in body[:-1]:
+        if stores and ins["op"] == "store" and read(env, store_value(ins), 64) is None:
+            return None
         name = ins.get("result")
+        value = None
+        if ins["op"] == "extractvalue" and "idx" in ins:
+            if pair and ins["v"] == pair[0] and ins["idx"] in (0, 1):
+                value = Span(0, (1 << pair[1]) - 1 if ins["idx"] == 0 else 1)
+        else:
+            pair = None
+            if ins["op"] == "call" and "checked" in ins:
+                width = int(ins["checked"][2])
+                args = ins["args"]
+                if (name and width > 0 and len(args) == 2 and
+                        all(read(env, arg, width) is not None for arg in args)):
+                    pair = (name, width)
+            elif name:
+                value = evaluate(ins, env, snapshot, pred, slot, calls)
         if name:
-            value = evaluate(ins, env, snapshot, pred, slot, calls)
             if value is None:
                 env.pop(name, None)
             else:
@@ -202,22 +526,14 @@ def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
         values.append(read(env, term["v"], width) if term["v"] else Span(0, 0))
     edges = [(l, env) for l in successors(term)]
     if term["op"] == "cbr" and len(body) > 1:
-        test = body[-2]
-        if (test.get("pred") == "ult" and test["ty"].startswith("i") and
-                test["result"] == selector and
-                test["lhs"] != selector and test["lhs"] in env and
-                test["rhs"].lstrip("-").isdigit()):
-            w = int(extract.iw(test["ty"], 32)) or 32
-            s = env[test["lhs"]]
-            if s.hi is not None and s.hi < 1 << w:
-                limit = max(0, int(test["rhs"]) % (1 << w) - 1)
-                yes = env.copy()
-                yes[test["lhs"]] = Span(s.lo, min(s.hi, limit))
-                edges[0] = (edges[0][0], yes)
+        bounds = guard_bounds(body[-2], selector, env)
+        if bounds:
+            reg, yes, no = bounds
+            edges = [(edges[0][0], {**env, reg: yes}), (edges[1][0], {**env, reg: no})]
     return edges
 
 
-def live_inputs(blocks):
+def live_inputs(blocks, *, stores=False):
     """Propagate uses to definitions. Phi alternatives read the old snapshot."""
     live = {label: set() for label in blocks}
     defs = {label: set() for label in blocks}
@@ -225,8 +541,12 @@ def live_inputs(blocks):
     for label, body in blocks.items():
         for ins in body:
             uses = [ins.get(k) for k in ("lhs", "rhs", "v", "base", "cond")]
-            if ins["op"] == "call" and TOTAL_INTRINSIC.fullmatch(ins["callee"] or ""):
+            if ins["op"] == "call" and ("checked" in ins or
+                                        TOTAL_INTRINSIC.fullmatch(ins["callee"] or "") or
+                                        ZERO_COUNT.fullmatch(ins["callee"] or "")):
                 uses.extend(ins["args"])
+            if stores and ins["op"] == "store":
+                uses.append(store_value(ins))
             if ins["op"] == "select":
                 uses.extend((ins["t"], ins["f"]))
             uses.extend(v for _, v in ins.get("steps", []))
@@ -269,7 +589,7 @@ def join(a, b, thresholds=()):
     return merged
 
 
-def infer(fn, calls=None, results=None, *, selectors=True):
+def infer(fn, calls=None, results=None, *, selectors=True, stores=False, parameters=None):
     calls = calls or {}
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
@@ -294,10 +614,12 @@ def infer(fn, calls=None, results=None, *, selectors=True):
                     k = int(value)
                     thresholds.update((max(0, k-1), k, k+1))
     thresholds = sorted(thresholds)
-    live = live_inputs(blocks)
+    live = live_inputs(blocks, stores=stores)
     index = {l: i for i, l in enumerate(blocks)}
     start = ("", "entry")
-    initial = {n: WORD for n in fn["pnames"] if n in live["entry"]}
+    if parameters is None:
+        parameters = fn["pnames"]
+    initial = {n: WORD for n in parameters if n in live["entry"]}
     cuts = {start: initial}
     pending = deque([start])
     queued = {start}
@@ -336,27 +658,59 @@ def infer(fn, calls=None, results=None, *, selectors=True):
         if image == cuts or iteration == len(blocks):
             break
         cuts = image
+    if not selectors and results is None and not stores:
+        return cuts
     returns = (int(extract.iw(fn["ret"])), results) if results is not None else None
     for (pred, label), env in cuts.items():
         if transfer(blocks[label], pred, fn.get("entry_slot"), env, calls,
-                    check=selectors, returns=returns) is None:
+                    check=selectors, returns=returns, stores=stores) is None:
             return None
     return cuts
+
+
+def store_plan(fn):
+    """Check explicit stores even across arbitrary replies.
+
+    Unhandled intrinsics and assembly lower to calls. Transfer forgets
+    their results, just as it forgets loads. Keep range attributes out
+    because lowering a scalar intrinsic can lose a poison condition.
+    """
+    if not any(i["op"] == "store" for _, _, i in extract.instructions(fn)):
+        return None
+    if any("call_ranges" in i for _, _, i in extract.instructions(fn)):
+        return None
+    cuts = infer(fn, selectors=False, stores=True)
+    if cuts is None:
+        return None
+    return dict(cuts=certificate(cuts))
+
+
+def store_report(total, count):
+    return dict(property="no poison shared store requests from explicit SSA stores, "
+                         "excluding writes inside calls and assembly",
+                unit="emitted SSA function with matching argument count",
+                machine="Solver.EndToEnd.Dispatch.returning",
+                theorem="Klean.Llvm.Reduced.verifiedStores",
+                tiers=dict(Extracted=total, LocallyCertified=count,
+                           ConditionallyMachineVerified=count, ClosedForProperty=count))
+
+
+def store_theorem(index, name, plan):
+    return (f"theorem cert_{index} : Klean.Llvm.Reduced.StoresVerified {name} :=\n"
+            f"  Klean.Llvm.Reduced.verifiedStores (cuts := {plan['cuts']}) (by decide +kernel)\n")
 
 
 def bound(s):
     return "none" if s.hi is None else f"some ⟨{s.lo}, {s.hi}⟩"
 
 
-def certificate(cuts):
-    def binding(name, s):
-        return f"({json.dumps(name[1:])}, {bound(s)})"
+def cutpoint(p, label, env):
+    values = ", ".join(f"({json.dumps(n[1:])}, {bound(s)})" for n, s in sorted(env.items()))
+    return f"⟨{json.dumps(p)}, {json.dumps(label)}, [{values}]⟩"
 
-    rows = []
-    for (p, l), env in sorted(cuts.items()):
-        values = ", ".join(binding(n, s) for n, s in sorted(env.items()))
-        rows.append(f"⟨{json.dumps(p)}, {json.dumps(l)}, [{values}]⟩")
-    return "[" + ", ".join(rows) + "]"
+
+def certificate(cuts):
+    return "[" + ", ".join(cutpoint(p, l, env) for (p, l), env in sorted(cuts.items())) + "]"
 
 
 HEADER = """import Solver.Llvm.ReducedProduct
@@ -407,26 +761,15 @@ def inventory(files):
         units[str(path)] = sha256(data).hexdigest()
         text = data.decode()
         parsed = list(extract.iter_functions(text))
+        returns_twice = re.search(r"\breturns_twice\b", text) is not None
         rows.extend(scc_summary.scan_functions(str(path), text, parsed, set(), {}))
         for fn in parsed:
             fn["file"] = str(path)
+            fn["returns_twice"] = returns_twice
             del fn["body"], fn["header"]
         functions.extend(parsed)
     scc_summary.resolve(rows, {}, set())
-    bindings, graph = [], {}
-    for i, row in enumerate(rows):
-        names = {}
-        for site in row["sites"]:
-            if site["indirect"]:
-                continue
-            name = site["operand"][1:]
-            targets = site["targets"]
-            dst = targets[0] if len(targets) == 1 else None
-            # A name in an effect request carries no site index. Every
-            # occurrence must agree on the definition and scalar ABI.
-            names[name] = dst if names.get(name, dst) == dst else None
-        bindings.append(names)
-        graph[i] = sorted({j for j in names.values() if j is not None})
+    bindings, graph = scc_summary.result_bindings(rows)
     return units, functions, bindings, graph
 
 
@@ -559,16 +902,19 @@ def theorem(index, functions, proposals, ranks):
 
 def solve(files, shard_size, report_path, output):
     pending, rows = [], []
+    stores = checked = 0
 
     def flush():
+        nonlocal checked
         if not pending:
             return
         code = HEADER + "".join(pending)
         cache.run_lean(code, len(pending), cache.MEMORY_MIB)
+        checked += len(pending)
         if output:
             directory = Path(output)
             directory.mkdir(parents=True, exist_ok=True)
-            (directory / f"Cutpoints{len(rows)}.lean").write_text(
+            (directory / f"Cutpoints{checked}.lean").write_text(
                 cache.AUDIT_IMPORT + code + cache.AUDIT.format(len(pending)))
         pending.clear()
 
@@ -577,6 +923,18 @@ def solve(files, shard_size, report_path, output):
     for i, fn in enumerate(functions):
         row = dict(file=fn["file"], name=fn["name"], status="no selector")
         rows.append(row)
+        if not fn["returns_twice"] and (plan := store_plan(fn)):
+            definition = declaration(fn)
+            if "Instr.extram " not in definition:
+                ns = f"Store{i}"
+                name = f"{ns}.fn_{extract.lean_symbol(fn['name'])}"
+                code = f"namespace {ns}\n{definition}end {ns}\n" + store_theorem(len(pending), name, plan)
+                pending.append(code)
+                row["stores"] = dict(ssa_sha256=sha256(definition.encode()).hexdigest(),
+                                     certificate_sha256=sha256(code.encode()).hexdigest(), residual=[])
+                stores += 1
+                if len(pending) == shard_size:
+                    flush()
         if not any(ins["op"] in ("cbr", "switch") for _, _, ins in extract.instructions(fn)):
             continue
         selected = dispatch(i, functions, bindings, posts, plans)
@@ -597,7 +955,8 @@ def solve(files, shard_size, report_path, output):
     tiers = dict(Extracted=len(rows), LocallyCertified=count,
                  ConditionallyMachineVerified=count, ClosedForProperty=count)
     report = dict(property="defined branch and switch selectors", unit="emitted SSA function",
-                  theorem="Klean.Llvm.Reduced.compose", tiers=tiers, ir_sha256=units, functions=rows)
+                  theorem="Klean.Llvm.Reduced.compose", tiers=tiers, ir_sha256=units, functions=rows,
+                  defined_stores=store_report(len(rows), stores))
     if report_path:
         Path(report_path).write_text(json.dumps(report, indent=1))
     print(json.dumps(tiers))

@@ -50,13 +50,18 @@ def replay(cases, counts, asm, lock, cache):
             if case.arch == "x86_64":
                 if record["instr"] != f"X86.Instr.mk ({case.op}) {len(data)}":
                     raise ValueError("instruction mismatch")
+                if case.test_byte and record.get("condition") != case.test_byte[1]:
+                    raise ValueError("TEST condition mismatch")
+                if case.cmpxchg_size and record.get("machine_lemma") != "Solver.Certificate.LockCmpxchg.replay":
+                    raise ValueError("CMPXCHG receipt mismatch")
             elif record["word"] != f"0x{int.from_bytes(data, 'little'):08x}":
                 raise ValueError("instruction word mismatch")
             direct[name] = counts[name]
             code += discharge.certificate(case, data, f"op_{i}")
             code += discharge.machine_certificate(case, data, f"op_{i}", f"cert_{i}")
         code += cache.AUDIT.format(len(batch))
-        subprocess.run(["flock", lock, "lake", "env", "lean", "-j2", "-DwarningAsError=true",
+        guard = ["flock", lock] if lock is not None else []
+        subprocess.run([*guard, "lake", "env", "lean", "-j2", "-DwarningAsError=true",
                         "--stdin"], cwd=ROOT, input=code, text=True, check=True)
         hashes.append(sha256(code.encode()).hexdigest())
     machine = asm["machine"]

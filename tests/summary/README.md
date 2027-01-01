@@ -16,6 +16,81 @@ report and pass `--before earlier.json` to the comparison. Both reports
 must refer to the same files. The comparison checks input hashes, function
 identities and the emitted SSA hashes of closed functions.
 
+## Step bounds for cyclic control flow
+
+Run with and without residual path search on the same emitted functions.
+
+```sh
+.lake/build/bin/klean-solve flow --work-dir tests/summary --loop-visits 0 \
+    --cutpoints .lake/static.json
+.lake/build/bin/klean-solve flow --work-dir tests/summary \
+    --cutpoints .lake/paths.json
+```
+
+The fast path ranks acyclic graphs by block. For a self-loop with a
+phi updated by a constant unsigned division or logical right shift, the
+solver first tries induction. The reduced product widens incoming edge
+intervals at back edges, narrows them, and refines both sides of the last
+comparison. Each incoming edge has a separate phi snapshot. The checker
+reads successors by array index and rechecks both labels, the invariant
+and the remaining credit. Sorted selector and store certificates use a
+binary search over a shared cut array, with an existential search on a
+miss for unordered or duplicate entries.
+
+The rank is the unsigned word carried on the self edge. For example, if
+the rank lies in [1,25] and the update divides by ten, its image lies in
+[0,2]. Split at 3. The high band can re-enter only in the low band and
+the low band must exit when the quotient is zero. Lean checks the split,
+the strict decrease of the actual word and every feasible successor. The
+first iteration is paid separately. Each remaining band pays for one
+whole block including its terminator. Removing the ranked self edges must
+leave an acyclic graph. Unresolved cycles and switches can still use the
+path search.
+
+`--loop-visits` limits only that last search (default 384, zero disables
+it). A visit tracks the predecessor, word facts and steps spent. Unknown
+selectors retain every successor. Exhaustion earns no bound. The JSONL
+StepBound plan for a successful search records `visits` and `limit`.
+For induction it records `rows`, `induction` (number of ranked headers)
+and `limit`. Both proofs establish `LoopBound.Verified` for arbitrary
+argument lists and runtimes. The checker seeds a first-parameter
+word fact only when an empty argument list faults immediately. Other CPUs and device steps
+do not consume the budget. The bound permits faults and gives no guarantee
+of scheduling, successful return or linked execution. For private execution
+`InductiveBound.defined_iff` shows that the same limit suffices whenever
+a successful replay exists.
+
+### Replaying the release snapshots
+
+Use the Clang 19.1.7 IR directories from the musl and BusyBox use cases.
+Run this on the parent and on the change, with the same IR and separate
+output names. The direct driver below takes the same path as
+`klean-solve flow --cutpoints`.
+
+```sh
+python3 solver/flow/solve.py --work-dir "$IR" --cutpoints "$OUT.json"
+python3 - "$OUT.jsonl" <<'PYTHON'
+import json, sys
+for line in open(sys.argv[1]):
+    row = json.loads(line)
+    step = row["plans"].get("StepBound")
+    if isinstance(step, dict):
+        print(row["name"], step["limit"], step.get("induction", 0))
+PYTHON
+```
+
+Count functions by translation unit and name. A cyclic CFG has a cycle
+among its emitted blocks. Here every non-static receipt is cyclic.
+
+| Snapshot | IR files | Extracted | Cyclic | StepBound closed | Cyclic closed | By induction |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| musl 1.2.5 | 1,317 | 1,843 | 362 | 249 → 250 | 2 → 3 | 1 |
+| BusyBox 1.37.0 | 148 | 676 | 224 | 26 → 28 | 3 → 5 | 2 |
+
+The additions are `l64a` (72 steps), `smart_ulltoa4` (76) and
+`smart_ulltoa5` (79). Every previously certified bound is unchanged.
+These counts concern one SSA property.
+
 ## Invariants and returns
 
 Each incoming edge carries a sparse map of defined registers with optional
@@ -28,17 +103,55 @@ saves repeated edge lookups on large switches.
 
 Leading phi operands read one predecessor snapshot. Replay reduces masks,
 signed ranges and packed pointer displacements to unsigned bounds and can
-refine the taken edge of an unsigned comparison. Arithmetic checks include
+refine both edges of an unsigned comparison. Arithmetic checks include
 shift counts, wrap flags, nonzero divisors and signed division overflow.
-An exact division needs more than a nonzero divisor and stays unsupported.
+For `udiv exact` and `sdiv exact`, replay also proves zero remainder when
+the dividend is zero, the divisor is a unit (1 or signed −1), or both
+operands are constants and the divisor divides the dividend. Other cases
+remain inconclusive, even if both dividend endpoints are divisible.
 
-For OR, the bits above the highest difference between interval endpoints
-are fixed. The mask allows the differing bit and every lower bit to be
-set, including bits clear at both endpoints. If these masks are disjoint
-and the upper sum fits, replay checks the `disjoint` promise and bounds the
-result by adding the interval endpoints. This also refines plain OR.
-Overlapping masks keep plain OR defined without a bound and leave
-`or disjoint` unproved.
+For signed and unsigned `llvm.*.with.overflow` addition, subtraction and
+multiplication, both inputs must be defined words. Even on overflow,
+field 0 lies in `[0, 2^w - 1]` for the positive operand width `w` and
+field 1 lies in `[0, 1]`. The checker keeps the pair name and width in
+`Reduced.State.source` through consecutive `extractvalue` instructions in
+the same block. Only projections from that pair yield scalar bounds.
+At a block entry, `Reduced.start` uses the predecessor snapshot instead.
+Run `python3 tests/summary/overflow_pair.py` to replay a branch on the
+flag and a caller using the returned low bits.
+
+For unsigned division, replay divides the smallest dividend by the largest
+divisor for the lower bound and the largest dividend by the smallest divisor
+for the upper bound. A remainder is at most the dividend and strictly below
+the divisor. If the entire dividend interval lies below every divisor,
+the remainder keeps that interval. In `calls.ll`, `quotient` returns a value
+in [1, 31]. Its caller uses that value as a shift count and its remainder
+modulo 32 as a nonzero divisor. The separate `remainder` function returns
+a value in [0, 31], enough to justify a shift even for an arbitrary dividend.
+
+For arithmetic right shifts, replay chooses the shift count for each
+unsigned endpoint independently. Larger counts move nonnegative words
+toward zero and negative words toward minus one. For example, shifting
+the eight-bit interval `[124,131]` by one or two places gives unsigned
+bounds `[31,224]`. Both extremes use a shift of two. The checker still
+requires every count to be below the width and leaves `ashr exact`
+unproved. Run `python3 tests/summary/ashr.py` to check all legal interval
+pairs at widths one through five and replay the call certificates.
+
+For AND, OR and XOR, the bits above the highest difference between
+interval endpoints are fixed. Every lower bit may vary, even if the
+endpoints agree on it. AND intersects the required and possible masks
+and caps the result at both input upper bounds. Plain OR unions each
+pair of masks and keeps both input lower bounds. If the possible masks
+are disjoint and the upper sum fits, replay uses the tighter sum of
+intervals for either OR form. Overlap leaves `or disjoint` unproved.
+
+XOR fixes each bit where both inputs are fixed. For example, XOR of
+`[12,15]` and `[10,11]` cancels bit 3 and keeps bit 2 set, yielding
+`[4,7]`. The caller can use that result as both an eight-bit shift count
+and a nonzero divisor. Run `python3 tests/summary/bitwise.py` to replay
+all three operations across calls and reject stale return bounds,
+poison operands and a false disjointness promise.
 
 Search first tries arbitrary external replies. When a selector needs a call
 result, the solver checks the scalar ABI, layout and linkage, then includes
@@ -52,6 +165,45 @@ its own selectors is unproved. Only a row checking its own selectors can
 earn dispatch credit. The recursive rule uses `Solver.CallGraph.bottomUp`.
 A lower rank supplies a complete proof. At the same rank only a strictly
 shorter execution can supply a result. A higher rank gives no value fact.
+
+## Callback arguments and borrowed fields
+
+The default `klean-solve flow scc --work-dir IR --json graph.json --out-lean replay.lean`
+and its `--memory` variant join the direct callers of local and hidden definitions.
+A callback can arrive in a parameter or in a fixed field of an entry allocation.
+The field needs a dominating initializer. Publishing the pointer, missing a caller,
+or writing even one overlapping byte leaves the site open.
+
+`stats.callback_sites` is a subset of `resolved_indirect`. Each such site lists
+`callback_inputs` in table order, with the supplying implementation, call position
+and argument index. For fields the report also gives the allocation, byte offset,
+extent, initializer and separate writes. The table enumerates alternatives across
+invocations. Its indices have no physical address interpretation.
+
+`ObjectFrame.discharge` checks these alternatives against the same table used by
+the SCC graph. Given an initializing store and a projection of intervening steps
+to the write footprint, the proof preserves both the bytes and poison status.
+Binding actual invocations to the incoming edges, mapping addresses to
+implementations and justifying that projection (including interference) remain
+obligations. These counts give no linked execution or return-range credit.
+
+## Indirect return ranges
+
+`klean-solve flow scc --dispatch` also checks callers that need results
+from immutable callback tables. Each indirect SSA register gets a separate
+interval spanning every candidate's successful returns. Lean checks that
+the interface covers every target and that the caller's cutpoints hold
+after the response crosses the 64-bit effect interface. Each invocation
+can select a different target.
+
+The JSON field `symbolic_dispatch.return_ranges` records the bounds before
+conversion, keyed by register. A null upper bound means any defined word.
+These callers count separately from `dispatch.ClosedForProperty`. The proof
+uses symbolic imports and leaves physical table binding open.
+
+Run `python3 -m unittest tests/callgraph/test_indirect_targets.py` to replay
+a divisor in [1, 32] and a shift count in [0, 31] in the same caller. The
+test also checks zero, excessive shifts, poison and mutable alternatives.
 
 ## Scope of the count
 
@@ -86,13 +238,27 @@ equality. Within one block it uses the signed or unsigned 64-bit offset
 order. Across blocks the embedding supplies `Rt.ptrOrder`. The default
 `false` is one replay choice and gives no evidence about address order.
 The selector proof covers both outcomes. Only integer comparisons against
-a literal can tighten the taken edge's unsigned bound.
+a literal can tighten the outgoing unsigned bounds.
 
 Standalone replay assigns each global name a symbolic nonzero pointer.
 `Rt.globalAddr` can supply actual bindings, including aliases or a null
 weak reference. The forward checker treats a global as an arbitrary
 defined word. Unsupported pointer expressions, non-integral address
 spaces and explicitly non-64-bit pointer layouts remain open.
+
+## Unsigned guards
+
+When a branch uses the immediately preceding `icmp ult` result, replay
+checks that the compared register already fits the integer width. It
+masks the literal to that width. For a threshold `k`, the true edge
+implies `x < k` and the false edge implies `x ≥ k`. An infeasible edge
+keeps a singleton at the nearest endpoint. If both edges have the same
+destination, its cut must cover both outcomes.
+
+Run `python3 tests/summary/guard_bounds.py` to replay a shift and division
+on opposite paths and a caller whose divisor comes from a phi. Comparing
+with `i8 -8` gives the false edge a lower bound of 248. The fallback value
+250 keeps the joined return interval within [248, 255].
 
 ## Pointer values across SSA choices
 
@@ -112,3 +278,38 @@ example, the two possible results in `choose_address` give a caller
 the interval [3, 7] through a freeze and a call. The caller needs both
 endpoints to justify its shift and remainder. The tests replay the same
 certificates after changing either bound or introducing poison.
+
+## Subtraction across calls
+
+For masked intervals `[a,b]` and `[c,d]`, subtraction yields `[a-d,b-c]`
+when `d ≤ a`. When `b < c`, every pair borrows, so replay adds the word
+modulus to both differences. Otherwise the result can include both zero
+and the maximum word. Replay then retains only definedness. In all cases
+the existing checks for `nuw` and `nsw` must succeed.
+
+The summary checks include `subtraction.ll`. Run
+`python3 tests/summary/subtraction.py` to isolate the shift, division and
+mixed-borrow callers and the rejected return promises and body mutations.
+
+## Integer minimum and maximum
+
+Replay masks both operands at the intrinsic width. For `llvm.smin` and
+`llvm.smax` it takes the minimum or maximum of the signed endpoints and
+intersects the result with the signed range of that width. A negative
+interval maps back to the upper half of the word range. An interval
+covering negative values and zero needs the full unsigned range.
+
+Run `python3 tests/summary/extrema.py` to check both signed and unsigned
+clamps. The signed byte caller needs a lower bound of 1 for division and
+an upper bound of 7 for shifting. The negative clamp returns words in
+[240, 252], representing signed values from -16 through -4.
+
+Run `python3 tests/summary/negative_max.py` to check signed maximum on a
+wholly negative span. A masked offset becomes [-8, -1] and the signed
+floor minus four clamps it to [-4, -1], encoded as [252, 255], which is
+the exact unsigned interval the replay table promises. Subtracting 251 gives
+a shift count and divisor in [1, 4]. The script also checks all unsigned
+intervals and constants at widths two through five against signed maximum
+and checks the sign boundary at byte and word widths. For a full byte
+with a floor of four, signed maximum yields [4, 127]. Switching to
+unsigned maximum invalidates that table and yields [4, 255].

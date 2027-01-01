@@ -18,7 +18,37 @@ private def nested (disp : UInt8) : Graph :=
    ((120, inner - 8, two), [0x48, 0x83, 0xc4, 8]),
    ((124, inner, two), [0xc3])]
 
-example : Verified 100 0 (nested 4) 24 false := verified (by decide +kernel)
+private theorem nestedVerified : Verified 100 0 (nested 4) 24 false := verified (by decide +kernel)
+
+open Solver.Core Solver.Certificate X86 in
+example (s t : State) (start : context s = some initial) (live : (cpu s).stopped = false)
+    (rip : (cpu s).rip.toNat = 100) (bytes : LinkedFlow.Bound (code (nested 4)) s.memory)
+    (path : Reachable (machine (nested 4)) s t) (stop : issue (nested 4) t = none)
+    (target : Val) (word : (cpu s).readMem .q ((cpu s).regs.get .rsp) = target) :
+    (canonical target = true → (cpu t).stopped = false ∧ (cpu t).rip = target ∧
+      (cpu t).regs.get .rsp = (cpu s).regs.get .rsp + 8) ∧
+    (canonical target = false → (cpu t).stopped = true ∧
+      (cpu t).regs.get .rsp = (cpu s).regs.get .rsp) := by
+  rcases nestedVerified.terminal start live rip bytes path stop with halt | ⟨_, result⟩
+  · obtain ⟨_, c, bs, i, _, found, dec, simd⟩ := halt
+    have plain : (nested 4).all (fun row => !((decode row.2).any Action.simd)) = true := by
+      decide +kernel
+    have row : (((cpu t).rip.toNat, c), bs) ∈ nested 4 := by
+      obtain ⟨xs, ys, eq, _⟩ := List.lookup_eq_some_iff.mp found
+      rw [eq]
+      simp
+    have h := List.all_eq_true.mp plain _ row
+    simp [dec, simd] at h
+  cases h : canonical target <;> simpa [returned, word, h] using result
+
+-- A byte store to entry RSP+7 must fail even with an oversized window
+-- that would include the high byte of the caller word modulo 2^64.
+private def overwrite : Graph :=
+  [((0, initial), [0x88, 0x44, 0x24, 7]), ((4, initial), [0xc3])]
+#guard !check overwrite (2^64 - 7) false 0
+#guard !check (nested 4) (2^63) false 100
+#guard check (nested 4) (2^63 - 1) false 100
+
 #guard !check (nested 4) 19 false 100
 #guard !check (nested 5) 24 false 100
 #guard !check (nested 16) 24 false 100

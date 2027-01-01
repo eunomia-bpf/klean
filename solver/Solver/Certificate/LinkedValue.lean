@@ -203,6 +203,15 @@ def bytes (s : System) (pc n : Nat) := some (fetch s.memory pc n)
 def trace (xs : Chunks) (r : Result) : Trace :=
   List.replicate (xs.length - 1) .tau ++ [r.label]
 
+private theorem trap_bytes {bs : List UInt8} (dec : Solver.Binary.decode bs = some .trap) :
+    bs = [0x0f, 0x05] := by
+  unfold Solver.Binary.decode at dec
+  simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at dec
+  obtain ⟨_, _, dec⟩ := dec
+  split at dec
+  · next h => exact eq_of_beq h
+  simp [Option.bind_eq_some_iff, pure] at dec
+
 theorem execute {pc : Nat} {v : Option Val} {xs : Chunks} {s : System} {r : Result}
     (ok : check pc v xs = some r) (bound : Covers (bytes s) pc xs)
     (lens : widths s = xs.map List.length)
@@ -250,13 +259,7 @@ theorem execute {pc : Nat} {v : Option Val} {xs : Chunks} {s : System} {r : Resu
       · next trap =>
         subst op
         cases ok
-        have two : bs.length = 2 := by
-          unfold Solver.Binary.decode at dec
-          simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at dec
-          obtain ⟨_, _, dec⟩ := dec
-          split at dec
-          · next h => simp [eq_of_beq h]
-          simp [Option.bind_eq_some_iff, pure] at dec
+        have two : bs.length = 2 := by rw [trap_bytes dec]; rfl
         have enters := edge (.inr can)
         simp only [Solver.Binary.effect, value] at enters
         refine ⟨_, .next enters ⟨rfl, ?_⟩ (.done ?_), ?_⟩
@@ -336,7 +339,9 @@ theorem loaded {pc : Nat} {l : LinkedImage.Layout} {xs : Chunks} (s : System)
   | nil => trivial
   | cons bs rest ih => exact ⟨congrArg some (before.fetch_eq span.1), ih span.2⟩
 
-def Verified (addr bias : Nat) (xs : Chunks) (r : Result) : Prop :=
+/-- Keep the ELF, initial-state and postcondition obligations common to
+both the complete trace and witnesses that expose its final transition. -/
+def VerifiedBy (addr bias : Nat) (xs : Chunks) (r : Result) (path : System → System → Prop) : Prop :=
   ∀ file l, LinkedImage.layout file bias = some l →
     LinkedImage.valid l (fun _ => 0) = true → Covers (LinkedImage.project l) (addr + bias) xs →
     ∀ (values : Nat → Val) (s : System), (arch s).isa.stopped = false →
@@ -344,7 +349,10 @@ def Verified (addr bias : Nat) (xs : Chunks) (r : Result) : Prop :=
     let t := put { s with memory := load (patch l.img (l.fixes values)) s.memory }
       (arch s) (xs.map List.length)
     ContractSatisfied machine t (contract t (trace xs r) r) ∧
-      ∃ z, Steps machine t (trace xs r) z ∧ r.post (arch s) (arch z)
+      ∃ z, path t z ∧ r.post (arch s) (arch z)
+
+def Verified (addr bias : Nat) (xs : Chunks) (r : Result) : Prop :=
+  VerifiedBy addr bias xs r fun t z => Steps machine t (trace xs r) z
 
 theorem verified {addr bias : Nat} {xs : Chunks} {r : Result}
     (ok : check (addr + bias) none xs = some r) : Verified addr bias xs r := by
@@ -354,5 +362,56 @@ theorem verified {addr bias : Nat} {xs : Chunks} {r : Result}
   obtain ⟨z, run, post⟩ := execute ok (s := t) (loaded s values valid span)
     (by simp [t, widths, put]) live can rip (by simp [known])
   exact ⟨run.satisfies live can post, z, run.steps, eq ▸ post⟩
+
+/-- A linked witness for the register just before SYSCALL. Instruction
+fetch uses the same physical memory and RIP as the replaying machine. -/
+def Entry (pre : Trace) (n : Nat) (s z : System) : Prop :=
+  ∃ u, Steps machine s pre u ∧ machine.step u (.vis (.syscallEnter 0 n)) z ∧
+    (arch u).isa.stopped = false ∧ ((arch u).read .efer)[0] = true ∧
+    fetch u.memory (arch u).isa.rip.toNat 2 = [0x0f, 0x05] ∧
+    ((arch u).isa.regs.get .rax).toNat = n ∧ arch z = syscall (arch u)
+
+theorem entry {s z : System} {pre : Trace} {n : Nat}
+    (run : Steps machine s (pre ++ [.vis (.syscallEnter 0 n)]) z) : Entry pre n s z := by
+  induction pre generalizing s with
+  | cons _ _ ih =>
+    cases run with
+    | step edge tail =>
+      obtain ⟨u, path, rest⟩ := ih tail
+      exact ⟨u, .step edge path, rest⟩
+  | nil =>
+    cases run with
+    | step edge tail =>
+      cases tail
+      refine ⟨s, .refl _, edge, ?_⟩
+      change issue s = some (_, _) at edge
+      cases lens : widths s with
+      | nil => simp [issue, lens] at edge
+      | cons k ks =>
+        simp only [issue, lens, Option.bind_eq_bind, Option.bind_eq_some_iff, guard] at edge
+        obtain ⟨_, live, op, dec, _, can, eq⟩ := edge
+        cases op with
+        | user => simp [Solver.Binary.effect, pure] at eq
+        | trap =>
+          have code := trap_bytes dec
+          have two : k = 2 := (fetch_length s.memory (arch s).isa.rip.toNat k).symm.trans
+            (congrArg List.length code)
+          subst k
+          simp [Solver.Binary.effect, pure] at eq
+          obtain ⟨rfl, rfl⟩ := eq
+          refine ⟨?_, ?_, code, rfl, by simp [arch, put]⟩
+          · split at live
+            · next h => simpa using h
+            contradiction
+          · split at can
+            · next h => simpa using h
+            contradiction
+
+theorem Verified.entry {addr bias n resume : Nat} {xs : Chunks}
+    (h : Verified addr bias xs (.enter n resume)) :
+    VerifiedBy addr bias xs (.enter n resume) (Entry (List.replicate (xs.length - 1) .tau) n) := by
+  intro file l shape valid span values s live can rip
+  obtain ⟨sat, z, path, post⟩ := h file l shape valid span values s live can rip
+  exact ⟨sat, z, LinkedValue.entry path, post⟩
 
 end Solver.Certificate.LinkedValue

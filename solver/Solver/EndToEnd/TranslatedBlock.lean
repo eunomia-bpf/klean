@@ -54,6 +54,48 @@ theorem fill_stable (pt : PageTable) (cache : Tlb) (v w : CpuVA) :
     · subst w; cases g : MMU.walk pt v <;> simp [MMU.translate, h, g]
     · cases g : cache w <;> simp [MMU.translate, h, e, g]
 
+/-- A successful fetch changes exactly the requested cache window to the
+effective translations. A warm hit takes precedence over a later walk. -/
+theorem read_cache {n : Nat} {bs : Bytes} (fit : pc+n ≤ 2^64)
+    (got : readText pt m cache pc n = some (bs, last)) (v : CpuVA) :
+    last v = if pc ≤ v.addr.toNat ∧ v.addr.toNat < pc+n then
+      (MMU.translate pt cache v).1 else cache v := by
+  induction n generalizing cache pc bs with
+  | zero =>
+    simp [readText] at got
+    rw [← got.2, ite_eq_right (by omega)]
+  | succ n ih =>
+    let w : CpuVA := ⟨pc.toUInt64⟩
+    have addr : w.addr.toNat = pc := by
+      simp [w, Nat.mod_eq_of_lt (show pc < 2^64 by omega)]
+    rw [readText] at got
+    cases h : MMU.translate pt cache w with
+    | mk opt next =>
+      rw [show MMU.translate pt cache ⟨pc.toUInt64⟩ = _ from h] at got
+      cases opt with
+      | none => contradiction
+      | some a =>
+        simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at got
+        obtain ⟨⟨_, t⟩, tail, eq⟩ := got
+        cases eq
+        rw [ih (by omega) tail]
+        have stable := fill_stable pt cache w v
+        rw [h] at stable
+        rw [show (MMU.translate pt next v).1 = _ from stable]
+        by_cases e : v = w
+        · subst v
+          rw [ite_eq_right (by omega), ite_eq_left (by omega)]
+          cases hit : cache w <;> simp [MMU.translate, hit] at h ⊢ <;> simp [← h.2, hit]
+        · have diff : v.addr.toNat ≠ pc := by
+            intro same
+            apply e
+            have eq := UInt64.toNat_inj.mp (same.trans addr.symm)
+            exact congrArg CpuVA.mk eq
+          have unchanged : next v = cache v := by
+            cases hit : cache w <;> simp [MMU.translate, hit] at h <;> simp [← h.2, e]
+          rw [unchanged]
+          split <;> split <;> first | rfl | omega
+
 theorem read_mapped (m : PhysicalMemory) {n : Nat} (h : Maps pt cache pc pa n) :
     ∃ t, readText pt m cache pc n = some ((Image.fetch m pa n).map UInt8.toBitVec, t) := by
   induction n generalizing cache pc pa with
@@ -128,6 +170,9 @@ theorem advance {s : State p} (ok : Ready pt s i) (more : code s i ≠ []) :
     ∃ t, (∀ l u, (machine p pt i).step s l u ↔ l = .tau ∧ u = t) ∧
       Ready pt t i ∧ (cpu t i).mem = (cpu s i).mem ∧ t.memory = s.memory ∧
       code t i = (code s i).tail ∧
+      (∀ x xs, code s i = x :: xs →
+        readText pt s.memory (tlb s i) (cpu s i).rip.toNat x.length = some (x, tlb t i) ∧
+        (xs ≠ [] → (cpu t i).rip.toNat = (cpu s i).rip.toNat + x.length)) ∧
       ∀ g : State p, cpu g i = cpu s i → code g i = code s i →
         ∃ u, (LinkedBlock.machine p i false).step g .tau u ∧
           cpu u i = cpu t i ∧ code u i = code t i := by
@@ -136,37 +181,41 @@ theorem advance {s : State p} (ok : Ready pt s i) (more : code s i ≠ []) :
   cases h : code s i with
   | nil => contradiction
   | cons x xs =>
-    rw [h, LinkedBlock.check] at ck
-    cases d : LinkedBlock.decode x with
-    | none => simp [d] at ck
-    | some a =>
-      simp only [d, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at ck
-      obtain ⟨⟨legal, terminal⟩, tail⟩ := ck
-      rw [h, List.flatten_cons] at got bound
-      obtain ⟨mid, front, back⟩ := split_read x xs.flatten got
-      obtain ⟨mem, linear⟩ := a.frame x.length _ live legal
-      refine ⟨put s i (a.run x.length (cpu s i)) xs mid, ?_, ?_, ?_, rfl, by simp, ?_⟩
-      · simp [machine, h, front, d, mem]
-      · simp only [Ready, code_put, cpu_put, tlb_put]
-        refine ⟨tail, fun ne => ?_⟩
-        obtain ⟨rip, active⟩ := linear (by simp [terminal, ne])
-        rw [List.length_append] at bound
-        have pos : 0 < xs.flatten.length := by
-          cases xs with
-          | nil => contradiction
-          | cons y ys =>
-            cases y with
-            | nil => simp [LinkedBlock.check, LinkedBlock.decode] at tail
-            | cons b bs => simp
-        have pcEq : (a.run x.length (cpu s i)).rip.toNat = (cpu s i).rip.toNat + x.length := by
-          rw [rip, BitVec.toNat_add, BitVec.toNat_ofNat,
-            Nat.mod_eq_of_lt (show x.length < 2^64 by omega), Nat.mod_eq_of_lt (by omega)]
-        rw [pcEq]
-        exact ⟨active, by omega, last, back⟩
-      · rw [cpu_put, mem]
-      · intro g same left
-        refine ⟨LinkedBlock.install g i (a.run x.length (cpu s i)) xs, ?_, by simp, by simp⟩
-        simp [LinkedBlock.machine, left, same, d]
+    rw [h] at ck
+    obtain ⟨a, d, tail, mem, linear⟩ := LinkedBlock.checked_head ck live
+    rw [h, List.flatten_cons] at got bound
+    obtain ⟨mid, front, back⟩ := split_read x xs.flatten got
+    have fall (ne : xs ≠ []) : (a.run x.length (cpu s i)).stopped = false ∧
+        (a.run x.length (cpu s i)).rip.toNat = (cpu s i).rip.toNat + x.length := by
+      obtain ⟨rip, active⟩ := linear ne
+      rw [List.length_append] at bound
+      have pos : 0 < xs.flatten.length := by
+        cases xs with
+        | nil => contradiction
+        | cons y ys =>
+          cases y with
+          | nil => simp [LinkedBlock.check, LinkedBlock.decode, LinkedBlock.decodeWith] at tail
+          | cons b bs => simp
+      have pcEq : (a.run x.length (cpu s i)).rip.toNat = (cpu s i).rip.toNat + x.length := by
+        rw [rip, BitVec.toNat_add, BitVec.toNat_ofNat,
+          Nat.mod_eq_of_lt (show x.length < 2^64 by omega), Nat.mod_eq_of_lt (by omega)]
+      exact ⟨active, pcEq⟩
+    refine ⟨put s i (a.run x.length (cpu s i)) xs mid, ?_, ?_, ?_, rfl, by simp, ?_, ?_⟩
+    · simp [machine, h, front, d, mem]
+    · simp only [Ready, code_put, cpu_put, tlb_put]
+      refine ⟨tail, fun ne => ?_⟩
+      obtain ⟨active, pcEq⟩ := fall ne
+      rw [List.length_append] at bound
+      rw [pcEq]
+      exact ⟨active, by omega, last, back⟩
+    · rw [cpu_put, mem]
+    · intro y ys eq
+      cases eq
+      rw [tlb_put, cpu_put]
+      exact ⟨front, fun ne => (fall ne).2⟩
+    · intro g same left
+      refine ⟨LinkedBlock.install g i (a.run x.length (cpu s i)) xs, ?_, by simp, by simp⟩
+      simp [LinkedBlock.machine, left, same, d]
 
 def simulation (p : Platform) (pt : PageTable) (i : CpuId) :
     ForwardSim (machine p pt i) (LinkedBlock.machine p i false) some where
@@ -174,7 +223,7 @@ def simulation (p : Platform) (pt : PageTable) (i : CpuId) :
   sim := by
     rintro s l t g ⟨ok, same, left⟩ step
     have ne : code s i ≠ [] := fun h => by simp [machine, h] at step
-    obtain ⟨_, det, next, _, _, _, graph⟩ := advance ok ne
+    obtain ⟨_, det, next, _, _, _, _, graph⟩ := advance ok ne
     obtain ⟨rfl, rfl⟩ := (det l t).mp step
     obtain ⟨u, run, eq, rest⟩ := graph g same left
     exact ⟨u, Steps.single run, next, eq, rest⟩
@@ -188,33 +237,103 @@ def contract (p : Platform) (pt : PageTable) (i : CpuId) : Contract (platform p)
 
 theorem verified {s : State p} (ok : Ready pt s i) :
     ContractSatisfied (machine p pt i) s (contract p pt i) := by
-  have inv : ∀ u, Reachable (machine p pt i) s u → Ready pt u i := by
-    refine Reachable.invariant_induction (Inv := fun u => Ready pt u i) ok ?_
-    intro u l t good step
-    have ne : code u i ≠ [] := fun h => by simp [machine, h] at step
-    obtain ⟨_, det, next, _⟩ := advance good ne
-    exact (det l t |>.mp step).2.symm ▸ next
-  refine ⟨ok, ?_, inv, fun _ _ _ => trivial⟩
-  intro u l t reach step
+  refine Solver.Binary.checked_execution ok (fun _ h => h) (fun _ => trivial) ?_
+  intro u l t good step
   have ne : code u i ≠ [] := fun h => by simp [machine, h] at step
-  obtain ⟨_, det, _, mem, ram, _⟩ := advance (inv u reach) ne
+  obtain ⟨_, det, next, mem, ram, _⟩ := advance good ne
   obtain ⟨_, rfl⟩ := (det l t).mp step
-  exact ⟨mem, ram⟩
+  exact ⟨next, mem, ram⟩
 
 theorem complete {s : State p} (ok : Ready pt s i) :
     ∃ t, Steps (machine p pt i) s (List.replicate (code s i).length .tau) t ∧ code t i = [] := by
-  generalize h : code s i = xs
-  induction xs generalizing s with
-  | nil => exact ⟨s, .refl _, h⟩
-  | cons x xs ih =>
-    obtain ⟨u, det, next, _, _, eq, _⟩ := advance ok (by simp [h])
-    obtain ⟨t, path, done⟩ := ih next (by rw [eq, h]; rfl)
-    rw [List.length_cons, List.replicate_succ]
-    exact ⟨t, .step ((det _ _).mpr ⟨rfl, rfl⟩) path, done⟩
+  apply LinkedBlock.complete_of_tail (inv := fun u => Ready pt u i) ok
+  intro u good ne
+  obtain ⟨t, det, next, _, _, eq, _⟩ := advance good ne
+  exact ⟨t, (det _ _).mpr ⟨rfl, rfl⟩, next, eq⟩
 
 def start (s : State p) (i : CpuId) (pc : Nat) (xs : Block) (cache : Tlb)
     (m : PhysicalMemory) : State p :=
   put { s with memory := m } i (cpu (LinkedBlock.entry s i pc xs) i) xs cache
+
+/-- The cache after any path is the cache obtained by reading just the
+retired instruction bytes. In particular the final transfer need not
+leave RIP at the end of the window. -/
+theorem prefix_read {s t : State p} {tr : Trace} (ok : Ready pt s i)
+    (path : Steps (machine p pt i) s tr t) :
+    let front := ((code s i).take tr.length).flatten
+    tr.length ≤ (code s i).length ∧ code t i = (code s i).drop tr.length ∧
+      Ready pt t i ∧
+      readText pt s.memory (tlb s i) (cpu s i).rip.toNat front.length =
+        some (front, tlb t i) := by
+  induction path with
+  | refl => exact ⟨Nat.zero_le _, rfl, ok, rfl⟩
+  | @step s u t l tr step _ ih =>
+    have more : code s i ≠ [] := fun h => by simp [machine, h] at step
+    obtain ⟨_, det, next, _, ram, left, fetch, _⟩ := advance ok more
+    obtain ⟨_, rfl⟩ := (det l u).mp step
+    obtain ⟨count, rest, ready, read⟩ := ih next
+    obtain ⟨x, xs, eq⟩ := List.exists_cons_of_ne_nil more
+    rw [eq, List.tail_cons] at left
+    rw [left] at count rest read
+    simp only [eq, List.length_cons, List.take_succ_cons, List.flatten_cons, List.drop_succ_cons]
+    refine ⟨Nat.succ_le_succ count, rest, ready, ?_⟩
+    obtain ⟨first, rip⟩ := fetch x xs eq
+    by_cases empty : xs = []
+    · rw [empty] at read ⊢
+      simp [readText] at read
+      simpa [read] using first
+    rw [ram, rip empty] at read
+    obtain ⟨_, _, last, all⟩ := ok.2 more
+    rw [eq, ← List.take_append_drop tr.length xs, List.flatten_cons,
+        List.flatten_append, ← List.append_assoc] at all
+    obtain ⟨mid, front, _⟩ := split_read _ _ all
+    obtain ⟨after, head, tail⟩ := split_read _ _ front
+    rw [first] at head
+    cases head
+    rw [read] at tail
+    cases tail
+    exact front
+
+/-- Exact instruction count, progress and cache footprint at every prefix.
+Unfetched addresses retain their initial entries, even inside the symbol. -/
+def Prefixes (pt : PageTable) (init : State p) (i : CpuId) (pc pa : Nat) (xs : Block) : Prop :=
+  ∀ tr t, Steps (machine p pt i) init tr t →
+    let n := (xs.take tr.length).flatten.length
+    tr.length ≤ xs.length ∧ code t i = xs.drop tr.length ∧
+    ((∃ l u, (machine p pt i).step t l u) ↔ tr.length < xs.length) ∧
+    ∀ v : CpuVA, tlb t i v = if pc ≤ v.addr.toNat ∧ v.addr.toNat < pc+n then
+      some (pa + (v.addr.toNat-pc)).toUInt64 else tlb init i v
+
+theorem prefixes {s : State p} {xs : Block} (ok : Ready pt s i)
+    (left : code s i = xs) (rip : (cpu s i).rip.toNat = pc)
+    (fit : pc + xs.flatten.length ≤ 2^64) (maps : Maps pt (tlb s i) pc pa xs.flatten.length) :
+    Prefixes pt s i pc pa xs := by
+  intro tr t path n
+  obtain ⟨count, rest, ready, read⟩ := prefix_read ok path
+  rw [left] at count rest read
+  rw [rip] at read
+  refine ⟨count, rest, ?_, ?_⟩
+  · have len : (code t i).length = xs.length - tr.length := by rw [rest, List.length_drop]
+    constructor
+    · rintro ⟨l, u, step⟩
+      have ne : code t i ≠ [] := fun h => by simp [machine, h] at step
+      have := List.length_pos_iff.mpr ne
+      omega
+    · intro short
+      obtain ⟨u, det, _⟩ := advance ready (List.length_pos_iff.mp (by omega))
+      exact ⟨.tau, u, (det _ _).mpr ⟨rfl, rfl⟩⟩
+  · have le : n ≤ xs.flatten.length := by
+      have eq := congrArg (fun ys : Block => ys.flatten.length) (List.take_append_drop tr.length xs)
+      simp only [List.flatten_append, List.length_append] at eq
+      exact Nat.le.intro eq
+    intro v
+    rw [read_cache (Nat.le_trans (Nat.add_le_add_left le pc) fit) read]
+    split
+    · rename_i inside
+      have hit := maps (v.addr.toNat-pc) (by omega)
+      rw [Nat.add_sub_of_le inside.1] at hit
+      simpa using hit
+    · rfl
 
 def Runs (pc pa : Nat) (xs : Block) (m : PhysicalMemory) : Prop :=
   ∀ (pt : PageTable) (cache : Tlb), Maps pt cache pc pa xs.flatten.length →
@@ -222,6 +341,7 @@ def Runs (pc pa : Nat) (xs : Block) (m : PhysicalMemory) : Prop :=
       let init := start s i pc xs cache m
       let trace := List.replicate xs.length Label.tau
       ContractSatisfied (machine p pt i) init (contract p pt i) ∧
+      Prefixes pt init i pc pa xs ∧
       ∃ t u, Steps (machine p pt i) init trace t ∧
         Steps (LinkedBlock.machine p i false) (LinkedBlock.entry s i pc xs) trace u ∧
         cpu u i = cpu t i ∧ code t i = [] ∧ code u i = []
@@ -242,13 +362,13 @@ theorem runs {xs : Block} (ok : LinkedBlock.accept pc xs = true)
   have left : code (start s i pc xs cache m) i = xs := code_put ..
   rw [left] at path
   have eq : cpu (start s i pc xs cache m) i = cpu (LinkedBlock.entry s i pc xs) i := cpu_put ..
-  obtain ⟨u, graph, _, same, rest⟩ := (simulation p pt i).sound_steps path
+  obtain ⟨u, graph, _, same, rest⟩ := Solver.Binary.replay_steps (simulation p pt i) path
     (s₂ := LinkedBlock.entry s i pc xs) ⟨good, eq.symm, by rw [left]; exact LinkedBlock.code_install ..⟩
-  have idTrace : ∀ tr, mapTrace some tr = tr := by
-    intro tr
-    induction tr <;> simp_all only [mapTrace]
-  rw [idTrace] at graph
-  exact ⟨verified good, t, u, path, graph, same, done, rest.trans done⟩
+  refine ⟨verified good, prefixes good left ?_ (of_decide_eq_true bound) ?_,
+    t, u, path, graph, same, done, rest.trans done⟩
+  · simp only [start, cpu_put, LinkedBlock.entry, LinkedBlock.cpu_install,
+      BitVec.toNat_ofNat, Nat.mod_eq_of_lt small]
+  · simpa only [start, tlb_put] using maps
 
 open Solver.Machine.Image Solver.Machine.Relocation Solver.Binary.Artifact
 
@@ -267,15 +387,7 @@ theorem relocated {img : Image} {fs : List Fix} {n : Nat}
     unfold load
     rw [back]
     cases hp : find (patch img fs) a <;> cases hi : find img a <;> simp_all
-  suffices ∀ a k, pa ≤ a → a+k ≤ pa+n →
-      fetch (load (patch img fs) before) a k = fetch (load img before) a k from
-    this pa n (by omega) (by omega)
-  intro a k
-  induction k generalizing a with
-  | zero => intros; rfl
-  | succ k ih =>
-    intro lo hi
-    rw [fetch, fetch, eq a (by simp [region]; omega), ih _ (by omega) (by omega)]
+  exact fetch_congr fun j hj => eq (pa + j) (by simp [region, hj])
 
 /-- Exact executable symbol, two checked ELF load maps, and a common file
 slice. The cold mapping is constructed. Any warm cache with the same

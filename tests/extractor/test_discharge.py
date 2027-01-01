@@ -1,4 +1,5 @@
 """After lake build, run python3 -m unittest discover -s tests/extractor."""
+from collections import Counter
 import json
 from pathlib import Path
 import subprocess
@@ -129,6 +130,129 @@ class DischargeTest(unittest.TestCase):
         for row, expected in zip(index[:4], ("0f011e", "0f0116", "0f010e", "0f0106"), strict=True):
             self.assertEqual(report["instructions"][row["instruction"]]["bytes"], expected)
             self.assertEqual(row["cfg"][0]["compiler_barrier"], expected == "0f011e")
+
+    def test_implicit_cmpxchg(self):
+        template = ('%r = call i32 asm sideeffect "lock ; cmpxchg $3, $1", '
+                    '"={ax},=*m,{ax},r,~{memory},~{dirflag},~{fpsr},~{flags}"'
+                    '(ptr elementtype(i32) %p, i32 1, i32 -1)')
+        rows = [extract(template.replace("i32", ty))[0] for ty in ("i8", "i16", "i32", "i64")]
+        first = rows[2]
+        rows += extract(template.replace("lock ;", "lock").replace("i32 1", "i32 %v"))
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], len(rows))
+            self.assertEqual(report["coverage"]["ClosedForProperty"], 0)
+            self.assertEqual(report["machine"]["residual"], ["binaryBinding"])
+            self.assertEqual(index[2]["instruction"], index[4]["instruction"])
+            source = (work / "Asm0.lean").read_text()
+            encodings = ("f0400fb03e", "66f00fb13e", "f00fb13e", "f0480fb13e")
+            for row, size, data in zip(index[:4], "bwdq", encodings, strict=True):
+                self.assertEqual(row["binary_binding"], "MissingBinaryBinding")
+                proof = report["instructions"][row["instruction"]]
+                self.assertEqual(proof["bytes"], data)
+                self.assertEqual(proof["machine_lemma"], "Solver.Certificate.LockCmpxchg.replay")
+                source += f"""
+example (selectKey : EnvSpec.Asm.Key → Bool) :
+    Solver.Certificate.LockCmpxchg.Receipt .{size} .rsi .rdi {len(data)//2} selectKey :=
+  ({row["machine_effect"]} selectKey).2
+"""
+            subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
+                           cwd=ROOT, input=source, text=True, check=True)
+            with patch.object(sys, "path", [str(ROOT / "usecases/linux/scripts"), *sys.path]):
+                import cache
+                import instructions
+            name, case = instructions.direct(first, index[2])
+            report["instructions"][name]["machine_lemma"] = "Solver.EndToEnd.Instruction.replay"
+            with self.assertRaisesRegex(ValueError, "CMPXCHG receipt mismatch"):
+                instructions.replay({name: case}, Counter({name: 2}), report, work / "lock", cache)
+
+        addr, old, new = first["operands"]
+        cs = first["constraints"]
+        bad = [dict(first, text=t) for t in ("cmpxchg $3,$1", "lock cmpxchg $2,$1", "lock cmpxchg $1,$3",
+                                             "lock cmpxchg $3,$1; nop", "lock cmpxchg $3,$1\nnop")]
+        bad += [dict(first, operands=ops) for ops in (
+            [addr, old], [addr, old, new, old], [addr, "i16 1", new], [addr, old, "i8 1"],
+            [addr.replace("i32", "i64"), old, new], ["ptr %p", old, new],
+            ["ptr elementtype(i32) getelementptr (i32, ptr @p, i64 1)", old, new],
+            [addr, "i32 poison", new], [addr, old, "i32 undef"], [addr, old, "i32 4294967296"])]
+        bad += [dict(first, **change) for change in (
+            dict(signature="i64"), dict(signature="ptr"), dict(result=None), dict(callbr=True),
+            dict(triple="x86_64-linux-gnux32"), dict(flags=["inteldialect"]), dict(flags=["unwind"]),
+            dict(constraints=cs.replace("{ax},r", "r,{ax}")), dict(constraints=cs.replace("=*m", "=r")),
+            dict(constraints=cs.replace(",~{memory}", ""), clobbers=first["clobbers"][1:]),
+            dict(clobbers=[]), dict(constraints=cs + ",~{flags}", clobbers=first["clobbers"] + ["flags"]))]
+        bad += [dict(rows[0], operands=rows[0]["operands"][:2] + [value]) for value in ("i8 -129", "i8 256")]
+        with tempfile.TemporaryDirectory() as tmp:
+            report = D.discharge(map(json.dumps, bad), Path(tmp), "llvm-mc")
+            self.assertEqual(report["counts"]["PrivAsmTCB"], len(bad))
+
+    def test_byte_conditions(self):
+        template = ('%r = call i8 asm sideeffect "testb $2,$1", '
+                    '"={@ccnz},*m,i,~{memory},~{dirflag},~{fpsr},~{flags}"(ptr elementtype(i8) %p, i32 128)')
+        first, = extract(template)
+        rows = [first, *extract(template.replace("@ccnz", "@ccz"))]
+        rows += [extract(template.replace("128", str(v)))[0] for v in (0, 3, 255)]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], len(rows))
+            self.assertEqual(report["coverage"]["ClosedForProperty"], 0)
+            self.assertEqual(report["machine"]["residual"], ["binaryBinding"])
+            self.assertNotEqual(index[0]["instruction"], index[1]["instruction"])
+            for i, (row, mask) in enumerate(zip(index, (128, 128, 0, 3, 255), strict=True)):
+                self.assertEqual(row["binary_binding"], "MissingBinaryBinding")
+                self.assertTrue(row["compiler_barrier"])
+                proof = report["instructions"][row["instruction"]]
+                self.assertEqual(proof["bytes"], f"f606{mask:02x}")
+                self.assertEqual(proof["condition"], "z" if i == 1 else "nz")
+                self.assertEqual(proof["machine_effect"], row["machine_effect"])
+                self.assertEqual(proof["machine_lemma"], "Solver.Certificate.TestByte.replay")
+            # Check both theorem types even though the machine code is identical.
+            source = (work / "Asm0.lean").read_text()
+            for row, nz in zip(index[:2], ("true", "false"), strict=True):
+                source += f"""
+example (selectKey : EnvSpec.Asm.Key → Bool) :
+    Solver.Certificate.TestByte.Receipt [0xf6, 6, 128] .rsi 0 128 {nz} selectKey :=
+  {row["machine_effect"]} selectKey
+"""
+            subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
+                           cwd=ROOT, input=source, text=True, check=True)
+            with patch.object(sys, "path", [str(ROOT / "usecases/linux/scripts"), *sys.path]):
+                import cache
+                import instructions
+            name, case = instructions.direct(first, index[0])
+            report["instructions"][name]["condition"] = "z"
+            with self.assertRaisesRegex(ValueError, "TEST condition mismatch"):
+                instructions.replay({name: case}, Counter([name]), report, work / "lock", cache)
+            # Good opcode and address, but the opposite end of the signed byte range.
+            wrong = D.PRELUDE + D.certificate(case, bytes.fromhex("f6067f"), "wrongMask")
+            result = subprocess.run(["lake", "env", "lean", "-j2", "--stdin"], cwd=ROOT,
+                                    text=True, input=wrong, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("wrongMaskBytes", result.stdout)
+
+        rejected = []
+        for change in (dict(text="testb $1,$2"), dict(text="testw $2,$1"), dict(callbr=True),
+                       dict(text="lock; testb $2,$1"), dict(text="testb $2,$1; nop"),
+                       dict(signature="i32"), dict(result=None), dict(flags=["inteldialect"]),
+                       dict(constraints=first["constraints"].replace("@ccnz", "@ccc")),
+                       dict(constraints=first["constraints"].replace("*m,i", "i,*m")),
+                       dict(clobbers=[]), dict(triple="x86_64-unknown-linux-gnux32"),
+                       dict(operands=["ptr elementtype(i16) %p", "i32 1"]),
+                       *(dict(operands=[first["operands"][0], "i32 " + v]) for v in ("-1", "256", "%v"))):
+            site = dict(first, **change)
+            self.assertIsInstance(D.lower(site), str, change)
+            rejected.append(site)
+        with tempfile.TemporaryDirectory() as tmp:
+            report = D.discharge(map(json.dumps, rejected), Path(tmp), "llvm-mc")
+            self.assertEqual(report["counts"]["PrivAsmTCB"], len(rejected))
 
     def test_repeat_store(self):
         rows = []
@@ -621,6 +745,65 @@ record reg=$0, kind=3
             self.assertEqual(edge["return_path"], "external")
             self.assertEqual(edge["handler"], "external")
 
+    def test_register_instructions(self):
+        rows = extract(r"""call void asm sideeffect ".byte 0xf, 0x1, 0xe8", "~{memory}"()
+  %a = call { i32, i32 } asm sideeffect "xgetbv", "={ax},={dx},{cx}"(i32 1)
+  %b = call { i8, i64 } asm sideeffect "rdrand $1", "={@ccc},=r"()
+  %c = call { i8, i64 } asm sideeffect "rdseed $1", "={@ccc},=r"()
+  %d = call i64 asm sideeffect "rdfsbase $0", "=r"()
+  %e = call i64 asm sideeffect "rdgsbase $0", "=r"()
+  call void asm sideeffect "wrfsbase $0", "r,~{memory}"(i64 %d)
+  call void asm sideeffect "wrgsbase $0", "r,~{memory}"(i64 %e)
+  %f = call i64 asm sideeffect "str $0", "=r"()
+  %g = call i64 asm sideeffect "movl %es,${0:k}", "=r"()
+  %h = call i64 asm sideeffect "movl %ds,${0:k}", "=r"()
+  %i = call i64 asm sideeffect "movl %fs,${0:k}", "=r"()
+  %j = call i64 asm sideeffect "movl %gs,${0:k}", "=r"()""")
+        sync, xcr, random, _, base, _, write, _, task, segment = rows[:10]
+        bad = [dict(sync, text=".byte 0xf, 0x1, 0xe9"), dict(sync, flags=[]),
+               dict(xcr, constraints="={ax},={dx},{si}"), dict(xcr, operands=["ptr %p"]),
+               dict(random, constraints="=r,={@ccc}"), dict(random, signature="{ i8, i32 }"),
+               dict(base, text="rdfsbase $0; nop"), dict(base, signature="i32"),
+               dict(write, operands=["i32 %v"]), dict(task, constraints="=m"),
+               dict(task, triple="i386-unknown-linux-code16"),
+               dict(segment, text="movl $0,%es"), dict(segment, constraints="=m")]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows + bad), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+        self.assertEqual(report["platform_obligations"], {"platformRegister": len(rows)})
+        self.assertEqual(report["counts"]["PrivAsmTCB"], len(bad))
+        self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+        self.assertEqual([report["instructions"][row["instruction"]]["bytes"]
+                          for row in index[:len(rows)]],
+                         ["0f01e8", "0f01d0", "480fc7f1", "480fc7f9", "f3480faec1",
+                          "f3480faec9", "f3480faed1", "f3480faed9", "480f00c9",
+                          "8cc1", "8cd9", "8ce1", "8ce9"])
+        self.assertEqual(index[0]["cfg"][0]["order"], "hwFence")
+
+    def test_string_moves(self):
+        rows = extract("\n".join(
+            f"""  %{s} = call {{ ptr, ptr }} asm sideeffect "movs{s}", "=&{{di}},=&{{si}},0,1,~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}"(ptr %p, ptr %p)"""
+            for s in "bwlq"))
+        byte = rows[0]
+        bad = [dict(byte, text="movsb; movsb"), dict(byte, flags=[]),
+               dict(byte, constraints=byte["constraints"].replace("=&{di}", "=&r")),
+               dict(byte, constraints=byte["constraints"].replace(",~{memory}", ""),
+                    clobbers=["dirflag", "fpsr", "flags"]),
+               dict(byte, operands=["ptr %p", "i64 0"])]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows + bad), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+        self.assertEqual(report["counts"]["x86lean"], len(rows))
+        self.assertEqual(report["counts"]["PrivAsmTCB"], len(bad))
+        self.assertEqual([report["instructions"][row["instruction"]]["bytes"]
+                          for row in index[:len(rows)]], ["a4", "66a5", "a5", "48a5"])
+
     def test_syscall_number(self):
         a, b = extract("""%a = call i64 asm sideeffect "syscall", "={ax},{ax},{di},~{rcx},~{r11}"(i64 1, ptr %p)
   %b = call i64 asm "syscall", "={rax},{si},{rax},~{rcx},~{r11}"(i32 %v, i64 %a)""")
@@ -796,6 +979,40 @@ example (l : Layout) (n : Nat) : ¬ Numbered l n [0x90] := by
         self.assertEqual(D.lower(row), "dialect")
         self.assertEqual(D.lower(dict(row, flags=[], triple="riscv64")), "target")
 
+    def test_segment_loads(self):
+        site, = extract('%a = call i64 asm "mov %fs:0,$0", "=r,~{dirflag},~{fpsr},~{flags}"()')
+        cases = [D.lower(site)]
+        self.assertEqual(cases[0], D.lower(dict(site, text="movq %fs:0, ${0:q}")))
+        for width, text in [(8, "movb %gs:-8, ${0:b}"), (16, "mov %fs:12, ${0:w}"),
+                            (32, "movl %gs:2147483647, ${0:k}"), (64, "mov %fs:-2147483648, $0")]:
+            cases.append(D.lower(dict(site, signature=f"i{width}", text=text)))
+        entries = [(f"load{i}", case, D.encode(case, "llvm-mc")) for i, case in enumerate(cases)]
+        raw = entries[0][2]
+        self.assertEqual(raw.hex(), "64488b0c2500000000")
+        with tempfile.TemporaryDirectory() as tmp:
+            D.check_shard(entries, Path(tmp) / "Loads.lean", direct={name for name, _, _ in entries})
+            # Keep the proposed operation fixed and mutate only the canonical bytes.
+            bad = D.PRELUDE
+            for name, offset, value in [("wrongBase", 0, 0x65), ("store", 2, 0x89),
+                                        ("wrongOffset", 5, 1)]:
+                changed = raw[:offset] + bytes([value]) + raw[offset + 1:]
+                bad += D.certificate(cases[0], changed, name)
+            result = subprocess.run(["lake", "env", "lean", "--stdin"], cwd=ROOT,
+                                    input=bad, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            for name in ("wrongBase", "store", "wrongOffset"):
+                self.assertIn(name + "Bytes", result.stdout)
+
+        for text in ("mov %fs:2147483648,$0", "mov %gs:-2147483649,$0", "mov %fs:010,$0",
+                     "mov %fs:symbol,$0", "mov %gs:0,$1", "mov %fs:0,${0:k}", "movl %gs:0,$0",
+                     "mov $0,%fs:0", "lock movq %fs:0,$0", "mov %fs:0,$0; nop"):
+            with self.subTest(text=text):
+                self.assertIsInstance(D.lower(dict(site, text=text)), str)
+        for change in (dict(signature="float"), dict(constraints="=m"), dict(operands=["i64 2"]),
+                       dict(result=None), dict(clobbers=[]), dict(flags=["inteldialect"])):
+            with self.subTest(change=change):
+                self.assertIsInstance(D.lower(dict(site, **change)), str)
+
     def test_rip_relative_lea(self):
         site, = extract('%a = call i64 asm "lea 0(%rip), $0", "=r,~{flags}"()')
         cases = [D.lower(dict(site, text=text)) for text in
@@ -812,6 +1029,52 @@ example (l : Layout) (n : Nat) : ¬ Numbered l n [0x90] := by
                 self.assertIsInstance(D.lower(dict(site, text=text)), str)
         for change in (dict(signature="i32"), dict(constraints="=m"), dict(operands=["i64 2"])):
             self.assertEqual(D.lower(dict(site, **change)), "operands")
+
+    def test_symbolic_rip_relative_lea(self):
+        site, = extract('%a = call ptr asm "leaq ${1:c}(%rip), $0", "=r,i,~{flags}"'
+                        '(ptr nonnull @MixedCase)')
+        other = dict(site, flags=["sideeffect"], operands=["ptr @second"],
+                     clobbers=["memory"], constraints="=r,i,~{memory}")
+        invalid = [dict(site, text=text) for text in (
+            "leaq ${1:C}(%rip), $0", "leaq ${0:c}(%rip), $0", "leaq ${1:c}(%rip), ${0:k}",
+            "leaq ${1:c}(%rip), $0; nop", "lea symbol(%rip), $0", "lea ${1:c}(%rip), $0",
+            r"leaq\0A${1:c}(%rip), $0")]
+        invalid += [dict(site, operands=[arg]) for arg in
+                    ("ptr %arg", "ptr @a+4", "ptr addrspace(1) @a", "i64 42")]
+        invalid += [dict(site, result=None), dict(site, signature="i32"),
+                    dict(site, flags=["inteldialect"]), dict(site, triple="i386-linux-gnu"),
+                    dict(site, triple="x86_64-linux-gnux32"),
+                    dict(site, constraints="=r,r,~{flags}"), dict(site, clobbers=[]),
+                    dict(site, operands=["ptr @a", "ptr @b"])]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, [site, other, *invalid]), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                a, b, *rest = map(json.loads, mapping)
+            self.assertTrue(all(row["category"] == D.TCB for row in rest))
+            self.assertEqual(report["coverage"]["LocallyCertified"], 2)
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            self.assertEqual(a["instruction"], b["instruction"])
+            record = report["instructions"][a["instruction"]]
+            self.assertEqual(record["bytes"], "488d0d00000000")
+            self.assertEqual(record["interface"], "symbolicLea")
+            for row, symbol, barrier in [(a, "MixedCase", False), (b, "second", True)]:
+                self.assertEqual(row["binary_binding"], "MissingBinaryBinding")
+                self.assertNotIn("machine_effect", row)
+                edge, = row["cfg"]
+                self.assertEqual(edge["symbol"], symbol)
+                self.assertEqual(edge["compiler_barrier"], barrier)
+                self.assertEqual(edge["register_binding"], "external")
+                self.assertEqual(edge["relocation"], "external")
+            (ops, _), = D.project(site, D.lower(site))
+            with self.assertRaises(D.Unsupported):
+                D.certificate(ops[0], bytes.fromhex("488d0d01000000"), "nonzero")
+            wrong = work / "WrongDestination.lean"
+            wrong.write_text(D.PRELUDE + D.certificate(ops[0], bytes.fromhex("488d0500000000"), "bad"))
+            result = subprocess.run(["lake", "env", "lean", wrong], cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("rfl", result.stdout)
 
     def test_site_monotonicity(self):
         def row(key, category, number=None):
@@ -847,6 +1110,24 @@ example (l : Layout) (n : Nat) : ¬ Numbered l n [0x90] := by
         for text in ("sti; hlt; nop", "cli; nop", "rdmsr", "mov %cr3, $0"):
             with self.assertRaises(ValueError):
                 D.project(dict(extract(X86)[10], text=text), "cli")
+
+    def test_divider_clear_alternative(self):
+        row, = extract('call void asm sideeffect "div $2", "{ax},{dx},r,~{flags}"(i32 0,i32 0,i32 1)')
+        row = dict(row, text='; .pushsection .variant,"ax"; div $2; .popsection')
+        paths = D.project(row, "alternatives")
+        self.assertEqual([[c.op for c in ops] for ops, _ in paths], [[], ["⟨.div, false, .rcx⟩"]])
+        self.assertEqual(paths[1][1]["fault"], "DE")
+        changes = (dict(operands=["i32 1", "i32 0", "i32 1"]),
+                   dict(operands=["i32 0", "i32 0", "i32 0"]),
+                   dict(constraints="{ax},{cx},r,~{flags}"),
+                   dict(clobbers=[], constraints="{ax},{dx},r"),
+                   dict(text=row["text"].replace("div", "idiv")))
+        for change in changes:
+            with self.assertRaises(ValueError):
+                D.project(dict(row, **change), "alternatives")
+        with tempfile.TemporaryDirectory() as tmp:
+            report = D.discharge([json.dumps(row) + "\n"], Path(tmp), "llvm-mc")
+        self.assertEqual(report["counts"][D.TCB], 0)
 
     def test_all_paths_and_ledger(self):
         row, = extract('call void asm sideeffect "call Label", ""()')

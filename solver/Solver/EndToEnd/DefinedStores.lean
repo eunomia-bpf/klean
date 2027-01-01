@@ -30,6 +30,7 @@ def produces (ns : Sources) : Instr → Bool
   | .select c _ a b => source ns c && source ns a && source ns b
   | .zext _ _ v false | .sext _ _ v => source ns v
   | .trunc _ _ v fl => !fl.nsw && !fl.nuw && source ns v
+  | .gep _ base steps => source ns base && steps.all fun s => source ns s.value
   | _ => false
 
 def checkStmt (ns : Sources) (st : Stmt) : Bool :=
@@ -43,12 +44,12 @@ def check (fn : Fn) (ns : Sources) : Bool :=
   fn.blocks.any (fun b => b.label == "entry") &&
   fn.blocks.all fun b => localTerm b.term && b.body.all (checkStmt ns)
 
-private def Clean (ns : Sources) (r : Rt) : Prop :=
+def Clean (ns : Sources) (r : Rt) : Prop :=
   ∀ x ∈ r.regs, x.1 ∈ ns.keys → x.2 ≠ .poison
 
 variable {ns : Sources} {r t : Rt}
 
-private theorem value (h : Clean ns r) {v : Val} (ok : source ns v = true) (w : Nat) :
+theorem value (h : Clean ns r) {v : Val} (ok : source ns v = true) (w : Nat) :
     evalScalar r w v ≠ some .poison := by
   cases v <;> simp [evalScalar, source] at *
   · rename_i n
@@ -61,7 +62,7 @@ private theorem value (h : Clean ns r) {v : Val} (ok : source ns v = true) (w : 
         simp at e
         exact e.symm ▸ ok) eq
 
-private theorem bindClean {name : Option String} {v : Scalar} (h : Clean ns r)
+theorem bindClean {name : Option String} {v : Scalar} (h : Clean ns r)
     (ok : name.any ns.keys.contains = true → v ≠ .poison) :
     Clean ns (r.bindResult name v) := by
   cases name with
@@ -95,6 +96,22 @@ private theorem concrete {a : Val} {w : Nat} {x : Scalar} (h : Clean ns r)
   | word n => exact ⟨n, rfl⟩
   | poison => exact (value h ok w hx).elim
 
+/-- Each index is evaluated at its own width. This says nothing about
+whether the address computation itself succeeds. -/
+theorem gepIndices {steps : List GepStep} {xs : List Scalar} (h : Clean ns r)
+    (ok : steps.all (fun s => source ns s.value) = true)
+    (run : steps.mapM (fun s => evalScalar r s.ty.bits s.value) = some xs) :
+    xs.contains .poison = false := by
+  induction steps generalizing xs with
+  | nil => cases run; rfl
+  | cons s steps ih =>
+    simp only [List.all_cons, Bool.and_eq_true] at ok
+    simp [List.mapM_cons, Option.bind_eq_some_iff] at run
+    obtain ⟨_, hx, _, rest, rfl⟩ := run
+    obtain ⟨x, rfl⟩ := concrete h ok.1 hx
+    simpa [List.contains_cons, show (Scalar.poison == Scalar.word x) = false from rfl] using
+      ih ok.2 rest
+
 private theorem total {op : BinOp} {fl : Flags} {w x y} {z : Scalar}
     (good : totalOp op = true) (s : fl.nsw = false) (u : fl.nuw = false) (d : fl.disjoint = false)
     (eq : evalBinary op fl w (.word x) (.word y) = some z) : z ≠ .poison := by
@@ -114,7 +131,7 @@ def ReadStep (ns : Sources) (f : Frame) (after : Control) : Prop :=
   | st :: _, .running g => LoadResult ns st g.rt
   | _, _ => True
 
-private theorem loaded {name : Option String} {ty ptr align} {v : Scalar}
+theorem loaded {name : Option String} {ty ptr align} {v : Scalar}
     (h : Clean ns r) (ok : checkStmt ns ⟨name, .load ty ptr align⟩ = true)
     (read : LoadResult ns ⟨name, .load ty ptr align⟩ (r.bindResult name v)) :
     Clean ns (r.bindResult name v) := by
@@ -127,7 +144,7 @@ private theorem loaded {name : Option String} {ty ptr align} {v : Scalar}
     have result := read enabled (by simpa using key)
     simpa [Rt.get, Rt.bindResult, Rt.set] using result
 
-private theorem internalClean {st : Stmt} (h : Clean ns r) (ok : checkStmt ns st = true)
+theorem internalClean {st : Stmt} (h : Clean ns r) (ok : checkStmt ns st = true)
     (step : applyInstr r st.result st.body = some t) (read : LoadResult ns st t) : Clean ns t := by
   obtain ⟨name, i⟩ := st
   cases key : name.any ns.keys.contains with
@@ -141,6 +158,14 @@ private theorem internalClean {st : Stmt} (h : Clean ns r) (ok : checkStmt ns st
     case load =>
       obtain ⟨_, _, _, _, rfl⟩ := step
       exact loaded h ok read
+    case gep elem _ steps =>
+      obtain ⟨_, hb, _, hi, step⟩ := step
+      obtain ⟨x, rfl⟩ := concrete h good.1 hb
+      have indices := gepIndices h (List.all_eq_true.mpr good.2) hi
+      simp [indices, Scalar.concrete] at step
+      cases he : gepOf r.mem elem x r steps <;> rw [he] at step <;> cases step
+      apply bindClean h
+      simp
     case binop =>
       obtain ⟨x, hx, y, hy, z, hz, rfl⟩ := step
       obtain ⟨⟨⟨⟨⟨op, signed⟩, unsigned⟩, separate⟩, left⟩, right⟩ := good
@@ -334,7 +359,7 @@ def contract (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId)
     (Hardware.Handle p d b) c s l t → ∀ a, t.memorySys.poison a = true → s.memorySys.poison a = true
   traceSafe _ := True
 
-private theorem marks (safe : NoPoison (s.cpus c).control) :
+theorem marks (safe : NoPoison (s.cpus c).control) :
     (contract p d b c fn).guarantee s t := by
   intro label cpu a
   cases cpu with

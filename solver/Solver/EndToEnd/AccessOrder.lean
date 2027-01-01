@@ -1,4 +1,5 @@
 import Solver.Core.Contract
+import Solver.EndToEnd.Dispatch
 import Solver.EndToEnd.SSA
 
 /-! Check whether all reads precede all writes by one invocation.
@@ -9,50 +10,52 @@ open Solver.EndToEnd.SSA
 open Solver.Core Solver.Machine Klean.Llvm Klean.Llvm.Effect
 open Klean.Llvm.Effect.Hardware
 
-def scan (marked : List String) (term : Term) : Bool → List Stmt → Bool
+/-- `returns` admits calls that leave the function and may return. -/
+def scan (returns : Bool) (marked : List String) (term : Term) : Bool → List Stmt → Bool
   | late, [] => !late || (targets term).all marked.contains
   | late, st :: rest =>
     match st.body with
-    | .load .. => !late && scan marked term late rest
-    | .store .. => scan marked term true rest
-    | .call c => (scalarCall c).isSome && scan marked term late rest
+    | .load .. => !late && scan returns marked term late rest
+    | .store .. => scan returns marked term true rest
+    | .call c => ((scalarCall c).isSome || returns && external c) &&
+        scan returns marked term late rest
     | .extram .. => false
-    | _ => scan marked term late rest
+    | _ => scan returns marked term late rest
 
-def check (fn : Fn) (marked : List String) : Bool :=
+def check (fn : Fn) (marked : List String) (returns : Bool := false) : Bool :=
   fn.blocks.any (fun a => a.label == "entry") &&
   fn.blocks.all fun a => localTerm a.term &&
     (targets a.term).all (fun n => fn.blocks.any fun b => b.label == n) &&
-    scan marked a.term (marked.contains a.label) a.body
+    scan returns marked a.term (marked.contains a.label) a.body
 
-variable {m : List String} {late : Bool} {fn : Fn}
+variable {m : List String} {late returns : Bool} {fn : Fn}
 
-private def Inv (m : List String) (late : Bool) : Control → Prop
-  | .running f => check f.fn m = true ∧ ∃ phase : Bool,
-      (late = true → phase = true) ∧ scan m f.block.term phase f.block.body = true
+def Inv (returns : Bool) (m : List String) (late : Bool) : Control → Prop
+  | .running f => check f.fn m returns = true ∧ ∃ phase : Bool,
+      (late = true → phase = true) ∧ scan returns m f.block.term phase f.block.body = true
   | _ => True
 
-private theorem block {a : Block} (ok : check fn m = true) (mem : a ∈ fn.blocks)
+theorem block {a : Block} (ok : check fn m returns = true) (mem : a ∈ fn.blocks)
     (after : late = true → m.contains a.label = true) (rt : Rt) :
-    Inv m late (.running ⟨fn, a, rt⟩) :=
+    Inv returns m late (.running ⟨fn, a, rt⟩) :=
   ⟨ok, _, after, (Bool.and_eq_true_iff.mp
     (List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 a mem)).2⟩
 
-private def Safe (m : List String) (late : Bool) : Outcome → Prop
+def Safe (returns : Bool) (m : List String) (late : Bool) : Outcome → Prop
   | .ret _ => True
-  | .tau x => Inv m late x
+  | .tau x => Inv returns m late x
   | .vis req k =>
     match req with
-    | .load .. => late = false ∧ ∀ res, Inv m late (k res)
-    | .store .. | .storePoison .. => ∀ res, Inv m true (k res)
-    | .fault .. => ∀ res, Inv m late (k res)
+    | .load .. => late = false ∧ ∀ res, Inv returns m late (k res)
+    | .store .. | .storePoison .. => ∀ res, Inv returns m true (k res)
+    | .fault .. | .call .. => ∀ res, Inv returns m late (k res)
     | _ => False
 
-private theorem faultSafe (why : String) : Safe m late (fault why) := by
+private theorem faultSafe (why : String) : Safe returns m late (fault why) := by
   simp [Safe, fault, Inv]
 
-private theorem progress {f : Frame} (addr : Resolve) (ok : Inv m late (.running f)) :
-    Safe m late (next addr f) := by
+theorem progress {f : Frame} (addr : Resolve) (ok : Inv returns m late (.running f)) :
+    Safe returns m late (next addr f) := by
   obtain ⟨all, phase, after, suffix⟩ := ok
   unfold next
   cases body : f.block.body with
@@ -77,9 +80,9 @@ private theorem progress {f : Frame} (addr : Resolve) (ok : Inv m late (.running
       (targets f.block.term).all m.contains = true) dest (jump dispatch)
   | cons st rest =>
     rw [body] at suffix
-    have cont {ph : Bool} (scanTail : scan m f.block.term ph rest = true)
+    have cont {ph : Bool} (scanTail : scan returns m f.block.term ph rest = true)
         {mode : Bool} (order : mode = true → ph = true) (t : Rt) :
-        Inv m mode (resume f rest t) := ⟨all, ph, order, scanTail⟩
+        Inv returns m mode (resume f rest t) := ⟨all, ph, order, scanTail⟩
     obtain ⟨name, i⟩ := st
     simp only
     split
@@ -91,11 +94,17 @@ private theorem progress {f : Frame} (addr : Resolve) (ok : Inv m late (.running
           | exact cont suffix.2 after _
           | exact cont suffix (fun _ => rfl) _
       · exact faultSafe _
-    rename_i external
+    rename_i shared
     cases i <;> try exact faultSafe _
-    case call =>
+    case call a =>
       simp only [scan, Bool.and_eq_true] at suffix
-      exact (external suffix.1).elim
+      simp only
+      split
+      · intro res
+        cases res <;> simp only
+        all_goals repeat' split
+        all_goals first | trivial | exact cont suffix.2 after _
+      · exact faultSafe _
     case load =>
       simp only [scan, Bool.and_eq_true, Bool.not_eq_true'] at suffix
       simp only
@@ -123,18 +132,18 @@ def writes : Label → Bool
   | .vis (.memWrite ..) | .vis (.mmioWrite ..) => true
   | _ => false
 
-private theorem weaken {x : Control} (ok : Inv m true x) : Inv m late x := by
+theorem weaken {x : Control} (ok : Inv returns m true x) : Inv returns m late x := by
   cases x <;> try trivial
   obtain ⟨all, phase, order, tail⟩ := ok
   exact ⟨all, phase, fun _ => order rfl, tail⟩
 
-private def Transition (m : List String) (late : Bool) (l : Label) (x : Control) : Prop :=
-  Inv m late x ∧ (writes l = true → Inv m true x) ∧ (late = true → reads l = false)
+def Transition (returns : Bool) (m : List String) (late : Bool) (l : Label) (x : Control) : Prop :=
+  Inv returns m late x ∧ (writes l = true → Inv returns m true x) ∧ (late = true → reads l = false)
 
-private theorem handled {req : EffectRequest} {res : EffectResponse}
+theorem handled {req : EffectRequest} {res : EffectResponse}
     {k : EffectResponse → Control}
-    (ok : Safe m late (.vis req k)) (h : Handle p d b s c req res l t) :
-    Transition m late l (k res) := by
+    (ok : Safe returns m late (.vis req k)) (h : Handle p d b s c req res l t) :
+    Transition returns m late l (k res) := by
   cases h with
   | read => exact ⟨ok.2 _, by simp [writes], by simp [ok.1]⟩
   | write | writePoison | ioPoison => exact ⟨weaken (ok _), fun _ => ok _, fun _ => rfl⟩
@@ -146,8 +155,8 @@ private theorem handled {req : EffectRequest} {res : EffectResponse}
     · exact ⟨ok.2 _, by simp [writes], by simp [ok.1]⟩
     · exact ⟨weaken (ok _), fun _ => ok _, fun _ => rfl⟩
 
-private theorem cpu (h : selected b c s l t) (ok : Inv m late (s.cpus c).control) :
-    Transition m late l (t.cpus c).control := by
+private theorem cpu (h : selected b c s l t) (ok : Inv returns m late (s.cpus c).control) :
+    Transition returns m late l (t.cpus c).control := by
   cases h with
   | tau f x pc edge =>
     rw [pc] at ok
@@ -164,8 +173,8 @@ private theorem cpu (h : selected b c s l t) (ok : Inv m late (s.cpus c).control
     simp only [setControl, ↓reduceIte]
     exact handled good run
 
-private theorem lift (ok : Inv m late (s.cpus c).control)
-    (reach : Reachable (Hardware.machine p d b) s t) : Inv m late (t.cpus c).control := by
+private theorem lift (ok : Inv returns m late (s.cpus c).control)
+    (reach : Reachable (Hardware.machine p d b) s t) : Inv returns m late (t.cpus c).control := by
   let advance := fun (x : Control) (label : Label) (y : Control) =>
     ∃ u v : System p d, x = (u.cpus c).control ∧ y = (v.cpus c).control ∧ selected b c u label v
   refine View.frameLift_sound (M := Hardware.machine p d b) (fun u => (u.cpus c).control)
@@ -198,7 +207,7 @@ def Verified (fn : Fn) : Prop :=
 theorem verified (ok : check fn m = true) : Verified fn := by
   intro p d b c s start
   refine ⟨start, fun _ _ _ _ _ => trivial, ?_, fun _ _ _ => trivial⟩
-  have init : Inv m false (s.cpus c).control := by
+  have init : Inv false m false (s.cpus c).control := by
     obtain ⟨args, rt, enterEq⟩ := start
     simp only [enter, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at enterEq
@@ -214,6 +223,77 @@ theorem Verified.discharge {name : String} {rest : List Assumption} {goal : Prop
     (caller : AllAssumptionsHold
       (⟨name, .softwareContract, ContractSatisfied (Hardware.machine p d b) s
         (contract p d b c fn)⟩ :: rest) → goal) :
+    AllAssumptionsHold rest → goal :=
+  contract_discharge_sound caller (proof p d b c s start)
+
+/-! ### Calls that return -/
+
+private def Own (b : Binding) (c : CpuId) (s : System p d) (l : Label) (t : System p d) : Prop :=
+  selected b c s l t ∨ Dispatch.CallReturn c s l t
+
+private theorem resumed (h : Dispatch.CallReturn c s l t)
+    (ok : Inv true m late (s.cpus c).control) : Transition true m late l (t.cpus c).control := by
+  cases h with
+  | resume u f name a rest rt pc body external keeps =>
+    rw [pc] at ok
+    obtain ⟨all, phase, order, tail⟩ := ok
+    rw [body] at tail
+    simp only [scan, Bool.and_eq_true] at tail
+    have next : Inv true m late (Effect.resume f rest rt) :=
+      ⟨all, phase, order, tail.2⟩
+    simp only [setControl, ↓reduceIte]
+    exact ⟨next, by simp [writes], fun _ => rfl⟩
+
+private theorem returningLift (ok : Inv true m late (s.cpus c).control)
+    (reach : Reachable (Dispatch.returning p d b c) s t) :
+    Inv true m late (t.cpus c).control := by
+  let advance := fun (x : Control) (label : Label) (y : Control) =>
+    ∃ u v : System p d, x = (u.cpus c).control ∧ y = (v.cpus c).control ∧ Own b c u label v
+  refine View.frameLift_sound (M := Dispatch.returning p d b c) (fun u => (u.cpus c).control)
+    advance ?_ ok ?_ t reach
+  · intro u label v step
+    rcases step with hw | ret
+    · exact (frame hw c).imp_right fun h => ⟨u, v, rfl, rfl, .inl h⟩
+    · exact .inr ⟨u, v, rfl, rfl, .inr ret⟩
+  · rintro x label y inv ⟨u, v, rfl, rfl, h⟩
+    exact h.elim (fun run => (cpu run inv).1) (fun run => (resumed run inv).1)
+
+def returningContract (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId)
+    (fn : Fn) : Contract (DMA.platform (platform p) d) where
+  pre s := Entry fn (s.cpus c).control
+  post s := ∀ l t, selected b c s l t → writes l = true →
+    ∀ u, Reachable (Dispatch.returning p d b c) t u →
+      ∀ label v, selected b c u label v → reads label = false
+  rely _ _ := True
+  guarantee _ _ := True
+  traceSafe _ := True
+
+/-- The order of `Verified` on the machine where calls may return. Accesses
+made by a callee are outside the claim. -/
+def VerifiedReturning (fn : Fn) : Prop :=
+  ∀ (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId)
+    (s : System p d), Entry fn (s.cpus c).control →
+      ContractSatisfied (Dispatch.returning p d b c) s (returningContract p d b c fn)
+
+theorem verifiedReturning (ok : check fn m true = true) : VerifiedReturning fn := by
+  intro p d b c s start
+  refine ⟨start, fun _ _ _ _ _ => trivial, ?_, fun _ _ _ => trivial⟩
+  have init : Inv true m false (s.cpus c).control := by
+    obtain ⟨args, rt, enterEq⟩ := start
+    simp only [enter, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
+      Option.some.injEq] at enterEq
+    obtain ⟨a, found, pc⟩ := enterEq
+    rw [← pc]
+    exact block ok (List.mem_of_find?_eq_some found) (by simp) _
+  intro u reach l t issue write v path label z nextStep
+  have after := (cpu issue (returningLift init reach)).2.1 write
+  exact (cpu nextStep (returningLift after path)).2.2 rfl
+
+theorem VerifiedReturning.discharge {name : String} {rest : List Assumption} {goal : Prop}
+    (proof : VerifiedReturning fn) (start : Entry fn (s.cpus c).control)
+    (caller : AllAssumptionsHold
+      (⟨name, .softwareContract, ContractSatisfied (Dispatch.returning p d b c) s
+        (returningContract p d b c fn)⟩ :: rest) → goal) :
     AllAssumptionsHold rest → goal :=
   contract_discharge_sound caller (proof p d b c s start)
 

@@ -22,9 +22,10 @@ make -C "$targets/musl-1.2.5/build" lib/crt1.o lib/crti.o lib/crtn.o
 python3 usecases/busybox/scripts/sweep.py --target-dir "$targets/busybox"
 ```
 
-Use `--musl-dir DIR` if musl is elsewhere. The sweep checks the SHA-256 of
-each downloaded or cached release before unpacking it or comparing it to
-an existing source tree. The [BusyBox pin](busybox-pin.json) uses the
+Use `--musl-dir DIR` if musl is elsewhere. The sweep records the SHA-256 of
+each downloaded or cached release as provenance metadata only, alongside
+the pinned value, without blocking download, unpacking, or comparison
+against an existing source tree on a mismatch. The [BusyBox pin](busybox-pin.json) uses the
 [upstream checksum](https://busybox.net/downloads/busybox-1.37.0.tar.bz2.sha256).
 The [musl pin](../musl/musl-pin.json) also applies to the headers used here.
 The build starts with `allnoconfig`, enables the multi-call
@@ -56,9 +57,21 @@ solver reports, region manifest and range proofs alongside the summary.
 For the offline CI check, run `python3 usecases/busybox/ci/smoke.py`.
 It compiles and links a freestanding command table, a syscall wrapper and
 two handlers, then checks the resolved targets, SSA certificates, ordered
-ELF slots and linked system entry. It needs neither release archive.
-Run `python3 tests/binary/test_linked_array.py` to check a repeated target
-and rejection of reordered, shortened and misnamed proposals.
+ELF slots and linked system entry. A second fixture links a caller
+against a small shared object. It exercises both function relocation kinds
+and rejects changes to the proposed name, symbol indices, relocation site,
+kind, address and size. The fixtures need neither release archive.
+Run `python3 tests/binary/test_linked_array.py` to check a repeated target,
+two imported functions and rejection of reordered, shortened and misnamed
+proposals. The test checks adjacent writes and one-byte overlaps at both ends of
+the table and a destination function. It also covers address wraparound
+and a code mapping truncated by one byte. It installs the two imports in
+reverse order with a nonzero load bias, checks both resulting pointers,
+and rejects duplicate, partially overlapping or wrapping slots. In the
+same installed memory it checks the addresses and code bytes for all
+three dispatch slots and fetches through both import pointers. A separate
+sequence writes one slot twice and checks the last zero-filled byte of
+each image and an address outside both images.
 
 ## Measured build
 
@@ -117,10 +130,167 @@ both held `ash_main`, giving seven distinct addresses. Matching the SCC
 target set is a separate consistency check. These eight slots do not add
 to `LinkedBinaryClosed`, which counts entry addresses.
 
-The theorem concerns the fixed-address ELF before runtime fixups. The
-table lies in an initially writable load segment. Open obligations include
-pointer preservation across loading and later writes, selection of the
-correct index for a command, and the selected handler's output.
+The table lies in an initially writable load segment. The initial load
+theorem concerns the fixed-address ELF before runtime fixups.
+
+### Dispatch after function relocations
+
+The combined replay on the measured build above checked **119 distinct
+function relocation sites** against the same 64-byte table. These include
+117 `JUMP_SLOT` and two `GLOB_DAT` sites.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Dispatch slots preserved across function relocation writes | 8 | 8 | 8 | 8 |
+| Slots fetching the original function bytes after those writes | 8 | 8 | 8 | 8 |
+
+`Solver.Certificate.LinkedArray.preserved` uses the initial array proof
+and the import receipts for the same executable. Lean checks that each
+eight-byte write fits in the address space and misses the entire table.
+For any sequence of such writes, in any order and with any values, every
+in-bounds index still loads its original named destination. The sweep saves
+the proof in `imports.proof` and reports the slot count separately under
+`dispatch_table.preservation`. These slots add no linked entry addresses.
+
+The same replay verifies that each function fits inside the executable
+load segment and that all 119 write sites miss its entire extent.
+`Solver.Certificate.LinkedArray.preservedCode` loads the pointer and
+fetches from that address in the same post-write x86 memory. For any
+in-bounds byte range within the selected function, the fetch equals the
+corresponding bytes in the executable. For slot 2 this covers all 184
+bytes of `echo_main`. The `dispatch_table.code_fetch` row counts slots,
+so the two slots sharing a handler count separately.
+
+The proof leaves open whether the loader makes only these writes, how it
+handles the seven imported objects, and whether later execution changes the
+table or code. Command selection and the selected handler's output also
+remain open.
+
+### Function imports
+
+The sweep writes the proposals and both input digests to
+`coverage.json` under `function_relocations`. To replay the certificates
+with the original binaries still in place, run
+`lake env lean -DwarningAsError=true --stdin < "$report/imports.proof"`
+with `report` set to the printed report directory.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Function relocation matched to an executable definition | 119 | 119 | 119 | 119 |
+
+The import replay used BusyBox SHA-256
+`763e721736fcb0ec675bd178db5a241cd9346dac51715dafd7329a1c5212f409`
+and musl SHA-256
+`da100e57a72dcad6be7cdb6815371936eba5b8fcdd7ffdc43a5a69e23e5c43f2`.
+It covered 117 `JUMP_SLOT` and two `GLOB_DAT` function relocations.
+The seven imported objects are outside this count.
+
+For each row, Lean checks the zero-addend RELA record, a writable
+eight-byte slot in the client load map, the undefined function symbol,
+and an exact name match in the provider's dynamic symbol table.
+Both symbols must have default visibility and global or weak binding.
+The definition's section and executable load segment must agree on the
+file offset. The proof relates the declared bytes to initial memory at
+the link address. For six zero-sized symbols it covers only the entry byte.
+
+### Function slots after installation
+
+The combined dispatch replay uses the BusyBox and musl digests in
+[Measured build](#measured-build). It checks the full list of function
+relocations for duplicate sites, partial overlap and address wraparound.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Function slots reading the provider address plus bias after installation | 119 | 119 | 119 | 119 |
+
+`Solver.Certificate.LinkedArray.installed` starts with arbitrary x86 memory
+and a common provider load bias. It writes each listed slot once, in any
+order. In the resulting memory, an eight-byte read at every listed site
+returns that symbol's checked link address plus the bias modulo 2⁶⁴.
+The sweep reports this under `function_relocations.installation` separately
+from the eight dispatch slots and the `LinkedBinaryClosed` entry count.
+
+The theorem describes the specified writes. Runtime symbol lookup,
+versioning, interposition, valid placement of the provider, the loader's
+actual writes, later pointer stability and callee behavior remain open.
+
+### Fetch through installed imports
+
+The combined replay proposes one layout with the provider shifted by the
+client's highest load segment end rounded up to 4 KiB, including zero fill.
+Lean checks that all segments fit without overlap or 64-bit wraparound.
+If the proposal would overflow, the installation result is still available
+and the sweep omits `function_relocations.code_fetch`.
+
+`Solver.Certificate.LinkedArray.fetched` loads both images over arbitrary
+x86 memory and installs the listed function slots in any order. For each
+slot it reads back the pointer and fetches through it in that same memory.
+Every window in the declared extent agrees with the provider file bytes.
+For an unsized symbol this covers only the entry byte. The report records
+the bias and counts slots separately from `LinkedBinaryClosed`.
+
+This ideal load does not establish runtime placement, address translation,
+other loader writes, call reachability or execution of the fetched bytes.
+
+### Memory outside function import slots
+
+For a checked placement, `Solver.Certificate.LinkedArray.memoryPreserved`
+covers any sequence of eight-byte writes at the listed function slots.
+The sequence may omit slots, repeat a slot or write arbitrary values.
+Every provider segment and every client byte outside the listed slots
+retain the loaded contents, including zero-filled tails. Addresses outside
+both images retain their prior values.
+
+The sweep reports one checked layout under
+`function_relocations.memory_preservation` when the placement fits. The
+count leaves `LinkedBinaryClosed` unchanged. The proof does not cover
+writes to other locations or establish which writes a runtime loader makes.
+
+### Dispatch and imports in one memory
+
+On the [measured build](#measured-build), the replay placed musl at a bias
+of 4,276,224 bytes. `Solver.Certificate.LinkedArray.jointFetch` checks all
+eight dispatch slots in the same memory used to fetch through the 119
+installed imports. For any prior memory and any order of the listed writes,
+each index still selects its original function. Every byte window inside
+that function agrees with the BusyBox executable. The theorem leaves the
+choice of index and the execution of the selected function open.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Dispatch slots sharing the checked layout and writes with provider fetches | 8 | 8 | 8 | 8 |
+
+The sweep reports `dispatch_table.installed_fetch` only when the proposed
+layout fits. It counts repeated slots separately and leaves
+`LinkedBinaryClosed` unchanged.
+
+The nested `dispatch_table.installed_fetch.decode` result records
+`Solver.Certificate.LinkedArray.jointDecode`. For any window within a
+dispatch target or imported function, the exact x86-64 decoder returns
+the same instruction and length, or the same failure, on the installed
+bytes and the corresponding file slice. An unsized import still exposes
+only its entry byte. Splitting the slice into proposed instructions also
+gives the memory binding required by `Solver.Binary.step_iff`. The caller
+must still establish a successful graph lift. This result adds no count
+of decoded instructions or executed calls.
+
+### Partially installed imports
+
+`Solver.Certificate.LinkedArray.partialFetch` covers every point between
+the listed writes, including the initial and final stores, in any order.
+At each point the eight dispatch slots and the imports already installed
+fetch the corresponding file bytes in the same memory. Each pending slot
+still reads the eight-byte word it held before installation. That word
+need not be a valid function pointer.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Function slots at every installation boundary | 119 | 119 | 119 | 119 |
+
+`function_relocations.partial_fetch` counts each slot once across all
+orders and boundaries. Like the complete fetch proof, it requires a
+checked placement of both images. The result assumes the listed writes
+with no intervening changes. Runtime binding and execution remain open.
 
 ### Linked ELF
 
@@ -149,3 +319,61 @@ Neither range count contributes to the entry union.
 Closure is relative to each row. No row establishes compiler equivalence,
 all dynamic relocations, musl contract discharge, Linux syscall handling
 and return, memory translation, interrupts, or a hardware output trace.
+
+## Full write and exit request
+
+Run the replay with the sweep's printed directory in `report`, the installed
+musl 1.2.5 shared object in `libc` and the unstripped Linux 7.4 image in
+`vmlinux`. The measured installation has the same digest as the build's
+`lib/libc.so`. This command requires GNU objdump and a host that permits
+`strace -i`. It uses the existing artifacts without rebuilding them.
+
+```sh
+python3 usecases/busybox/scripts/console.py \
+  --image "$targets/busybox/build/busybox" --libc "$libc" \
+  --ir "$report/ir" --vmlinux "$vmlinux" --work-dir "$targets"
+```
+
+The printed directory contains the original host trace, the generated
+`Console.lean` proof, the embedded kernel image and `console.json` with
+digests, proposed instruction boundaries, measurements and open premises.
+The host observed a 12-byte write to fd 1, `exit_group(0)` and status zero.
+The two resume addresses give a common proposed load bias. This run used the
+BusyBox and musl digests in [Measured build](#measured-build) and Linux
+7.4.0+ vmlinux SHA-256
+`b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Full polled output, caller-visible completion and zero-status exit request | 1 | 1 | 1 | 0 |
+
+The generated theorem applies `Solver.EndToEnd.LinkedWrite.linked` once.
+Lean checks the following facts for this invocation.
+
+- Slot 2 loads `echo_main` after installing the `write` import. That slot
+  and the biased address of musl's `write` are read in the same store.
+  This replay installs only that relocation.
+- The move sequence ending in `SYSCALL` in `__syscall_cp_asm` passes the
+  number, descriptor, address and length from RSI, RDX, RCX and R8.
+  The second fragment in `_Exit` requests syscall 231 and retains RDI.
+  Both sequences match bytes in the provider's executable mapping.
+- The kernel copy site lies in `_copy_from_user`. Its loaded REP MOVSB
+  and relative exception entry match the user-copy pack.
+- Joining the two command arguments with a space and appending a newline
+  yields the captured stdout. For the proposed twelve ready samples,
+  the 8250 port observation is exactly `hello world\n`. The replay uses
+  the synchronous data and status ports from `serial-ready.toml` and its
+  reset status 0x20 as both the ready mask and the proposed sample value.
+
+The machine result assumes the application reaches the installed function
+with that buffer, the library delivers its arguments and preserves the
+bytes, and the instruction and buffer mappings hold. The translated entry
+block, physical copy, synchronous device execution and SYSRET share RAM at
+their boundaries. The handler must connect the sites, route the bytes,
+restore the frame and report the copy count. Under those premises the
+caller reads all 12 bytes and receives 12 in RAX. Given a continuation
+that compares that count with the request and reaches the exit stub, the
+next trap carries status zero. Runtime loading, the intervening control
+paths, coherence of stack operands, actual device readiness, physical
+delivery and process termination remain open. The host trace supplies no
+evidence of UART traffic.

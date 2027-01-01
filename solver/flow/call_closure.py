@@ -25,6 +25,7 @@ from pathlib import Path
 import re
 import sys
 
+import forward
 import scc_summary as graph
 from cache import MEMORY_MIB, run_lean, shards
 from summary import extract
@@ -55,8 +56,12 @@ def values(*items):
 def supported(ins):
     """The operand types and spellings which the emitter preserves."""
     op = ins["op"]
-    if op in BINARY or op == "icmp":
+    if op in BINARY:
         return integer(ins.get("ty")) and values(ins["lhs"], ins["rhs"])
+    if op == "icmp":
+        return word(ins.get("ty")) and values(ins["lhs"], ins["rhs"])
+    if op == "freeze":
+        return word(ins.get("ty")) and values(ins["v"])
     if op == "select":
         return word(ins.get("ty")) and values(ins["cond"], ins["t"], ins["f"])
     if op in ("zext", "sext", "trunc"):
@@ -130,6 +135,11 @@ def screen(row, resolve):
         return "call-shape", None
     sites = []
     for ins, (operand, signature, _) in zip(calls, row["calls"]):
+        # The semantics evaluates these itself. There is no callee to bind.
+        if forward.intrinsic(ins):
+            if not values(*ins["args"]):
+                return "unsupported-instruction", None
+            continue
         target, callee = resolve(ins["callee"])
         if callee is None:
             return "external-call", None

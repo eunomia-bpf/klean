@@ -52,6 +52,63 @@ example {P : Platform} {M : MachineSemantics P} {init : MachineState P}
 
 end CallGraphTests
 
+namespace LinkedCalls
+open Solver.CallGraph.Linked
+
+-- The inner CALL saves 21. Both returns read their own pushed words.
+private def nested : Call :=
+  ⟨0, [0xe8, 11, 0, 0, 0], [0x90], [], [16], 16,
+    [(16, 2, 8, [0xe8, 11, 0, 0, 0]), (21, 1, 0, [0xc3]), (32, 0, 0, [0xc3])], false⟩
+
+example : nested.check = true := by decide +kernel
+example : Call.check { nested with peak := 8 } = false := by decide +kernel
+example : Call.check { nested with targets := [32] } = false := by decide +kernel
+example : Call.check { nested with continuation := [0xe8] } = false := by decide +kernel
+example : Call.check { nested with rows := nested.rows.take 1 ++ nested.rows.drop 2 } = false :=
+  by decide +kernel
+example : Call.check { nested with rows := (32, 3, 0, [0xc3]) :: nested.rows.take 2 } = false :=
+  by decide +kernel
+example : Call.check { nested with rows := (32, 0, 0, [0x48, 0x89, 4, 0x24]) :: nested.rows } =
+    false := by decide +kernel
+
+-- RIP-relative load at 64. Either branch outcome must be safe, even
+-- when the taken branch stays in the same component indefinitely.
+private def fixed : Call :=
+  ⟨0, [0xff, 0x15, 58, 0, 0, 0], [0x90], [(64, 16)], [16], 8,
+    [(16, 1, 0, [0x74, 0xfe]), (18, 0, 0, [0xc3])], false⟩
+
+example : fixed.check = true := by decide +kernel
+example : Call.check { fixed with slots := [(72, 16)] } = false := by decide +kernel
+example : Call.check { fixed with slots := [(64, 18)] } = false := by decide +kernel
+example : Call.check { fixed with rows := fixed.rows.take 1 } = false := by decide +kernel
+
+private def file (target : Nat) : Solver.Binary.Artifact.File :=
+  ⟨72, .leaf (0x900000003a15ff + (0xc3fe74 <<< 128) + (target <<< 512))⟩
+
+example : inspect (file 16) ⟨0, 19, 0, 19, false⟩ ⟨64, 8, 64, 8, false⟩ fixed = true :=
+  by decide +kernel
+example : inspect (file 18) ⟨0, 19, 0, 19, false⟩ ⟨64, 8, 64, 8, false⟩ fixed = false :=
+  by decide +kernel
+
+-- A dynamic selector needs an address bound and both implementations.
+private def indexed : Call :=
+  { fixed with
+    bytes := [0xff, 0x14, 0xc5, 64, 0, 0, 0], indexed := true,
+    slots := [(64, 16), (72, 32)], targets := [16, 32], rows := (32, 0, 0, [0xc3]) :: fixed.rows }
+
+example : indexed.check = true := by decide +kernel
+example : Call.check { indexed with indexed := false } = false := by decide +kernel
+example : Call.check { indexed with targets := [16] } = false := by decide +kernel
+example : Call.check { indexed with rows := fixed.rows } = false := by decide +kernel
+
+-- With no supported bodies the same bytes justify the transfer only.
+example : Call.check { indexed with rows := [] } false = true := by decide +kernel
+example : Call.check { indexed with rows := [] } true = false := by decide +kernel
+example : Call.check { indexed with rows := [], targets := [16] } false = false :=
+  by decide +kernel
+
+end LinkedCalls
+
 namespace ReturnTests
 open Klean.Llvm Solver.CallGraph.Returns
 
@@ -60,16 +117,33 @@ private def graph : Graph := .fork 2
            (.leaf 1 ⟨12, 0, 4, [.result], [], [.result]⟩))
   (.leaf 2 ⟨13, 1, 5, [], [.known 4 ⟨[0, 1], [], [0, 1]⟩], [.result]⟩)
 
-private def result (i : Nat) (v : Val) : Body :=
+private def result (i : Nat) (v : Val) (lo := 0) (hi := 1) : Body :=
   let fn : Fn := { name := "value", params := [], ret := .i 8, blocks := [⟨"entry", [], .ret (some v)⟩] }
-  ⟨i, i + 11, ⟨fn, [], 0, some (some ⟨0, 1⟩), false⟩, []⟩
+  ⟨i, i + 11, ⟨fn, [], 0, some (some ⟨lo, hi⟩), false⟩, []⟩
 
 private def both : Group graph :=
   ⟨2, 4, ⟨[0, 1], [], [0, 1]⟩,
-   [⟨result 0 (.int 8 0), Returns.verified (by decide +kernel)⟩,
-    ⟨result 1 (.int 8 1), Returns.verified (by decide +kernel)⟩]⟩
+   [⟨result 0 (.int 8 0) 0 0, Returns.verified (by decide +kernel)⟩,
+    ⟨result 1 (.int 8 1) 1 1, Returns.verified (by decide +kernel)⟩]⟩
 
-private def imports : List (Route graph) := [⟨"fp", both, supplies (by decide +kernel)⟩]
+private def route : Route graph := ⟨"fp", both, supplies (by decide +kernel)⟩
+
+private def imports := [route]
+
+-- Both endpoints must be covered by the interface found under this register.
+example : (interface route).post = some (some ⟨0, 1⟩) := by decide +kernel
+example : route.check [{ interface route with post := Reduced.exactWord 0 }] = false := by decide +kernel
+example : route.check [{ interface route with post := Reduced.exactWord 1 }] = false := by decide +kernel
+example : route.check [interface { route with register := "other" }] = false := by decide +kernel
+
+-- A successful callee return really resumes the caller with that response.
+example {rows fn n f resolve k j a m v}
+    (run : Reduced.Execution rows (replies imports) fn n (.running f))
+    (step : Effect.next resolve f = .vis (.call (portFor "fp")) k)
+    (mem : j ∈ both.slots.targets) (found : both.lookup j = some a)
+    (child : Reduced.Prefix a.rows a.root.fn m (.halted v)) :
+    Reduced.Execution rows (replies imports) fn (n + 1) (k (Reduced.response v)) :=
+  accepts (route := route) List.mem_cons_self run step mem found child
 
 private def caller : Fn :=
   let call : Call := { callee := .indirect (.reg "fp"), args := [], ret := some (.i 8) }
@@ -80,6 +154,8 @@ private def caller : Fn :=
 example : Linked imports caller [] := linked (by decide +kernel)
 example : checkLinked (g := graph) [] caller [] = false := by decide +kernel
 example : checkLinked imports { caller with name := port } [] = false := by decide +kernel
+example : checkLinked imports { caller with name := portFor "fp" } [] = false := by decide +kernel
+example : checkLinked imports (link imports caller) [] = false := by decide +kernel
 example : (result 0 .poison).check graph = false := by decide +kernel
 example : (result 0 (.int 8 2)).check graph = false := by decide +kernel
 example : ({ result 0 (.int 8 1) with implementation := 12 }).check graph = false := by
@@ -259,5 +335,78 @@ example : Memory.checkPart .order recGraph (joinMemory [] [loadWord])
     (joinMemory [] [loadWord]) = false := by decide +kernel
 example : Memory.checkPart .order recGraph (joinMemory ["join"] [loadWord])
     (joinMemory ["join"] [loadWord]) = false := by decide +kernel
+
+private def answer (name : String) (v : Val) : Fn :=
+  { name, params := [], ret := .i 32, blocks := [⟨"entry", [], .ret (some v)⟩] }
+
+private def dispatchStore (v : Val) (keys : List String) (slots := [0, 1])
+    (extra : List Stmt := []) : Memory.Code :=
+  let call : Call := { callee := .indirect (.reg "fp"), args := [], ret := some (.i 32) }
+  let caller := { function "save" ([⟨some "x", .call call⟩] ++ extra ++ [saveWord (.reg "x")])
+    with params := [("p", .ptr), ("fp", .ptr)] }
+  .fork 2
+    (.fork 1
+      (.leaf 0 ⟨⟨10, answer "a" (.int 32 1), []⟩, false, [], none⟩)
+      (.leaf 1 ⟨⟨11, answer "b" v, []⟩, false, [], none⟩))
+    (.leaf 2 ⟨⟨12, caller, [("%fp", slots)]⟩, true, [], some keys⟩)
+
+private def checkedPayload (code : Memory.Code) := Payload.checkPart memoryGraph code code
+
+example : Payload.Verified (dispatchStore (.int 32 2) ["x"]) :=
+  Payload.verified (g := memoryGraph) (by decide +kernel)
+
+-- A proposal cannot hide a poisoned slot, omit the result register or
+-- overwrite a tracked result with a potentially poisoned read.
+example : checkedPayload (dispatchStore .poison ["x"]) = false := by decide +kernel
+example : checkedPayload (dispatchStore .poison ["x"] [0]) = false := by decide +kernel
+example : checkedPayload (dispatchStore .null []) = false := by decide +kernel
+example : checkedPayload (dispatchStore .null ["x"] [0, 1] [loadWord]) = false := by decide +kernel
+
+-- Keep the proposed source list fixed when overwriting the saved call result.
+private def transformResult (op : String) (args : List Val) (dst := "x") : Memory.Code :=
+  let call : Call := { callee := .fn op, args, ret := some (.i 32) }
+  dispatchStore .null ["x"] [0, 1] [⟨some dst, .call call⟩]
+
+-- Resume with the first slot's result and observe the next shared request.
+private def storeAfterReturn (code : Memory.Code) (p : Word := 32) : Option EffectRequest := do
+  let caller ← code.lookup 2
+  let .running f ← Effect.enter caller.fn [p, 64] { mem := Mem.empty } | none
+  let ⟨name, .call c⟩ :: rest := f.block.body | none
+  let .running g := Payload.resumeCall f rest name c (.word 1) | none
+  let resolve : Effect.Resolve := fun _ p _ => some p.toUInt64
+  let .tau (.running h) := Effect.next resolve g | none
+  let .vis req _ := Effect.next resolve h | none
+  return req
+
+example : Payload.Verified (transformResult "llvm.bswap.i32" [.reg "x"]) :=
+  Payload.verified (g := memoryGraph) (by decide +kernel)
+example : storeAfterReturn (transformResult "llvm.bswap.i32" [.reg "x"]) =
+    some (.store .normal 32 4 0x01000000 .none) := rfl
+example : checkedPayload (transformResult "llvm.umin.i32" [.reg "x", .poison]) = false :=
+  by decide +kernel
+example : checkedPayload (transformResult "llvm.fshl.i32" [.reg "x", .reg "y", .reg "x"]) =
+    false := by decide +kernel
+example : checkedPayload (transformResult "llvm.ctlz.i32" [.int 32 0, .int 1 1]) = false :=
+  by decide +kernel
+example : storeAfterReturn (transformResult "llvm.ctlz.i32" [.int 32 0, .int 1 1]) =
+    some (.storePoison 32 4) := rfl
+example : checkedPayload (transformResult "llvm.ctlz.i32" [.int 32 0, .int 1 1] "unused") =
+    true := by decide +kernel
+
+-- Use the returned word as the last index and store the low 32 bits.
+-- Keep the proposed keys fixed when poisoning either operand.
+private def indexedStore (base index : Val) : Memory.Code :=
+  dispatchStore .null ["p", "x"] [0, 1] [⟨some "x", .gep (.arr 4 (.i 8)) base
+    [⟨.i 64, .int 64 0⟩, ⟨.i 32, index⟩]⟩]
+
+example : Payload.Verified (indexedStore (.reg "p") (.reg "x")) :=
+  Payload.verified (g := memoryGraph) (by decide +kernel)
+example : storeAfterReturn (indexedStore (.reg "p") (.reg "x")) (ptrOf 1 32) =
+    some (.store .normal 32 4 33 .none) := rfl
+example : checkedPayload (indexedStore .poison (.reg "x")) = false := by decide +kernel
+example : checkedPayload (indexedStore (.reg "p") .poison) = false := by decide +kernel
+example : checkedPayload (indexedStore (.reg "p") (.reg "fp")) = false := by decide +kernel
+example : storeAfterReturn (indexedStore (.reg "p") .poison) (ptrOf 1 32) =
+    some (.storePoison 32 4) := rfl
 
 end CallGraphTests

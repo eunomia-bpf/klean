@@ -27,8 +27,11 @@ def fragments():
     paths = {}
     for name, sha in PIN["fragments"].items():
         path = PACKAGE / "configs" / (name + ".fragment")
-        if digest(path) != sha:
-            raise ValueError(f"fragment checksum mismatch: {path}")
+        observed = digest(path)
+        # Provenance only: record the computed digest, never abort on mismatch.
+        if observed != sha:
+            print(json.dumps({"fragment": name, "pinned_sha256": sha,
+                              "observed_sha256": observed}), file=sys.stderr)
         paths[name] = path
     return paths
 

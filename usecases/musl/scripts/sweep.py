@@ -4,6 +4,7 @@ import argparse
 from collections import Counter, defaultdict
 from contextlib import ExitStack
 import fcntl
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -15,12 +16,15 @@ ROOT = HERE.parents[1]
 BIN = ROOT / ".lake/build/bin"
 # Reuse the existing audited replay drivers, including their identity checks.
 sys.path[:0] = [str(ROOT), str(ROOT / "solver/flow"), str(ROOT / "usecases/linux/scripts")]
+from solver.isa.elf_projection import copy_entries
+from solver.isa.linked import digest
 from usecases.linux.scripts import sweep as whole
 from usecases.musl.scripts.build import PIN, check_source, database
 import buffer
 import cache
 import extract
 import frames
+import scc_summary
 import ssa
 
 
@@ -47,8 +51,8 @@ def flow(work, build, pack, lock, inventory, units):
                             "--jobs", "2", "--graph-jsonl", graph], stdout=out, cwd=ROOT, check=True)
         runs.append(json.loads(log.read_text().splitlines()[-1]))
         if phase == "cold":
-            digest = whole.digest(graph)
-        elif whole.digest(graph) != digest:
+            cold_graph = graph.read_bytes()
+        elif graph.read_bytes() != cold_graph:
             raise ValueError("Flow graph changed on warm replay")
 
     files = dict(cache.inputs(ir, build))
@@ -64,7 +68,7 @@ def flow(work, build, pack, lock, inventory, units):
                 statuses=Counter(r["status"] for r in rows(graph)),
                 active=dict(functions=len(verified), theorem="Solver.EndToEnd.Flow.verified",
                             residual=["binaryBinding", "softwareContract"]),
-                graph_sha256=digest)
+                graph_sha256=sha256(cold_graph).hexdigest())
 
 
 def assembly(work, lock, inventory, units, contracts):
@@ -114,7 +118,10 @@ def blocker(fn, key, plans):
     allowed = ssa.SCALAR | {"ret", "br", "cbr", "switch", "unreachable"}
     if key == "step_bounds":
         allowed.add("store")
+    modelled = ssa.lowered(fn)
     for _, _, ins in extract.instructions(fn):
+        if modelled(ins):
+            continue
         op = ins["op"]
         if op == "call":
             if ssa.intrinsic(ins):
@@ -129,23 +136,31 @@ def blocker(fn, key, plans):
 
 def projections(work, build, lock, contracts, properties):
     pending, failures, streams = {}, {}, {}
+    inventory, local = {}, defaultdict(dict)
     accesses, proofs = {}, []
     with ExitStack() as stack:
         for key, prop in properties.items():
             stem = key.replace("_", "-")
             receipts = rows(work / f"{stem}.jsonl")
-            pending[key] = {(r["unit"], r["name"]): r["residual"] for r in receipts}
+            pending[key] = {(r["unit"], r["name"]): r for r in receipts}
             if len(pending[key]) != prop["tiers"]["LocallyCertified"]:
                 raise ValueError(f"inconsistent {key} receipts")
             failures[key] = Counter()
             streams[key] = stack.enter_context((work / f"{stem}-gaps.jsonl").open("w"))
         for unit, path in cache.inputs(work / "ir", build):
-            for fn in extract.iter_functions(path.read_text()):
+            text = path.read_text()
+            module = scc_summary.digest(text)
+            relative = path.relative_to(work / "ir").as_posix()
+            for fn in extract.iter_functions(text):
                 name = fn["name"]
+                identity = scc_summary.implementation_id(relative, module, fn)
+                inventory[relative, name, identity] = (unit, name)
                 plans = ssa.plans(fn)
                 for key, receipts in pending.items():
-                    residual = receipts.pop((unit, name), None)
+                    receipt = receipts.pop((unit, name), None)
+                    residual = receipt["residual"] if receipt else None
                     if residual == []:
+                        local[key][unit, name] = receipt["definition_sha256"]
                         continue
                     reason = ("residual " + ", ".join(residual) if residual
                               else blocker(fn, key, plans))
@@ -159,7 +174,9 @@ def projections(work, build, lock, contracts, properties):
                     accesses[name] = dict(unit=unit, accesses=uses)
     for key, prop in properties.items():
         tiers = prop["tiers"]
-        if pending[key] or failures[key].total() + tiers["ClosedForProperty"] != tiers["Extracted"]:
+        if (pending[key] or len(inventory) != tiers["Extracted"]
+                or len(local[key]) != tiers["ClosedForProperty"]
+                or failures[key].total() + len(local[key]) != len(inventory)):
             raise ValueError(f"{key} receipts and gaps do not partition the inventory")
         prop["gaps"] = dict(sorted(failures[key].items(), key=lambda kv: (-kv[1], kv[0])))
     if accesses.keys() != contracts.keys():
@@ -170,7 +187,64 @@ def projections(work, build, lock, contracts, properties):
     bounds = dict(property="fixed buffer access bounds and initialization",
                   tiers=whole.local_tiers(len(accesses), len(accesses)), functions=accesses,
                   theorem="Klean.Llvm.Buffer.check_sound")
-    return bounds
+    return bounds, inventory, local
+
+
+def summarize_scc(graph, inventory, local, keys):
+    """Compare roots on the same source inventory, keeping the two machines separate."""
+    stats, bodies = graph["stats"], graph["rows"]
+    identities = [(r["unit"], r["name"], r["implementation"]) for r in bodies]
+    if (not stats["replayed"] or graph["required_frames"] or graph["owned"]
+            or stats["functions"] != len(inventory) or len(bodies) != len(inventory)
+            or set(identities) != inventory.keys()):
+        raise ValueError("incomplete or mismatched SCC replay")
+    sources = [inventory[i] for i in identities]
+    result = {}
+    for key in keys:
+        field = "step_bound" if key == "step_bounds" else key
+        prop = stats[field]
+        after = prop["after"]
+        memory = key in ("defined_stores", "access_order")
+        checked = {i for i, r in enumerate(bodies) if field in r}
+        roots = {i for i in checked if not memory or bodies[i][field]["relevant"]}
+        # Memory replay also checks supporting implementations without
+        # the requested footprint. Only relevant roots earn coverage.
+        for i in checked:
+            row = bodies[i]
+            if (row[field]["residual"] != [] or not row.get("definition_sha256")
+                    or (sources[i] in local[key] and local[key][sources[i]] != row["definition_sha256"])
+                    or any(not s["targets"] or s["needs_ownership"] or not checked.issuperset(s["targets"])
+                           for s in row["sites"])):
+                raise ValueError(f"incomplete SCC {key} certificate")
+        if (after["Extracted"] != len(inventory)
+                or any(after[t] != len(roots) for t in
+                       ("LocallyCertified", "ConditionallyMachineVerified", "ClosedForProperty"))
+                or after.get("supporting_bodies", 0) != len(checked - roots)
+                or after["callers_with_imports"] != sum(bool(bodies[i]["sites"]) for i in roots)):
+            raise ValueError(f"inconsistent SCC {key} counts")
+        closed = {sources[i] for i in roots}
+        leaves = local[key].keys()
+        result[key] = dict(property=prop["property"], machine=prop["machine"], theorem=prop["theorem"],
+                           tiers=after, both=len(closed & leaves),
+                           local_only=[dict(unit=u, name=n) for u, n in sorted(leaves - closed)],
+                           scc_only=[dict(unit=u, name=n) for u, n in sorted(closed - leaves)])
+    return result
+
+
+def scc(work, lock, inventory, local):
+    result = dict(properties={}, receipts_sha256={})
+    for filename, flags, keys in [("scc.json", [], ("read_only", "step_bounds")),
+                                  ("scc-memory.json", ["--memory"], ("defined_stores", "access_order"))]:
+        path = work / filename
+        subprocess.run(["flock", lock, BIN / "klean-solve", "flow", "scc", *flags,
+                        "--work-dir", work / "ir", "--json", path], cwd=ROOT, check=True)
+        graph = load(path)
+        result["properties"].update(summarize_scc(graph, inventory, local, keys))
+        result["receipts_sha256"][filename] = digest(path)
+        for key in ("functions", "components", "recursive", "open_sites", "resolved_indirect"):
+            if result.setdefault(key, graph["stats"][key]) != graph["stats"][key]:
+                raise ValueError("inconsistent SCC graphs")
+    return result
 
 
 def linked(work, build, lock, artifact, commands):
@@ -184,17 +258,23 @@ def linked(work, build, lock, artifact, commands):
 def summarize_linked(path, build, artifact, commands):
     report = load(path)
     entries = report.pop("entries")
+    copied = copy_entries(report, entries)
 
     def closed(row):
         return (row.get("residual") == [] or row.get("boundary", {}).get("residual") == []
-                or row.get("frame", {}).get("residual") == [])
+                or row.get("frame", {}).get("residual") == [] or row["address"] in copied)
 
     frames = [r["frame"] for r in entries if "frame" in r]
     for cut, label in [(False, "through_return"), (True, "syscall_cut")]:
         n = sum(f["syscall_cut"] == cut and f["residual"] == [] for f in frames)
         if n != report["frame"][label]["ClosedForProperty"]:
             raise ValueError("inconsistent stack receipts")
+    restored = [f for f in frames if f["callee_saved"]]
+    if (len(restored) != report["frame"]["callee_saved"]["ClosedForProperty"]
+            or any(f["syscall_cut"] or f["residual"] for f in restored)):
+        raise ValueError("inconsistent callee-saved receipts")
     if (sum("ssa" in f and not f["syscall_cut"] for f in frames) != report["frame"]["paired"]
+            or sum(f["has_simd"] for f in frames) != report["frame"]["simd_graphs"]
             or sum(f["call_depth"] > 0 for f in frames) != report["frame"]["direct_callers"]
             or sum(f["call_depth"] > 1 for f in frames) != report["frame"]["nested_callers"]):
         raise ValueError("inconsistent stack summaries")
@@ -215,8 +295,7 @@ def summarize_linked(path, build, artifact, commands):
         if (len(receipts) != report["boundary"][kind]["ClosedForProperty"]
                 or sum("ssa" in r for r in receipts) != report["boundary"]["paired"][kind]):
             raise ValueError("inconsistent boundary receipts")
-    if (report["sha256"] != whole.digest(artifact)
-            or len({r["address"] for r in entries}) != report["tiers"]["Extracted"]
+    if (len({r["address"] for r in entries}) != report["tiers"]["Extracted"]
             or sum("ssa" in r and r.get("residual") == [] and not r.get("stack_pushes")
                    for r in entries) != report["paired_read_only"]
             or sum("rank" in r for r in entries) != report["bounded_leaves"]
@@ -244,7 +323,8 @@ def summarize_linked(path, build, artifact, commands):
             name: [dict(address=r["address"], closed=closed(r)) for r in symbols[name]]
             for name in sorted(names)}
     report["assembly_symbols"] = units
-    report["receipts_sha256"] = whole.digest(path)
+    report["sha256"] = digest(artifact)
+    report["receipts_sha256"] = digest(path)
     return report
 
 
@@ -263,7 +343,7 @@ def run(build, work, lock, properties, artifact=None):
     paths = [db, pack, syscall, properties, HERE / "klean.toml"]
     if artifact:
         paths.extend([artifact, build / "config.mak", HERE / "musl-pin.json"])
-    before = {p.name: whole.digest(p) for p in paths}
+    before = {p: p.read_bytes() for p in paths}
     commands = load(db)
     if artifact:
         check_source(build.parent)
@@ -284,7 +364,8 @@ def run(build, work, lock, properties, artifact=None):
                       for line in p.read_text().splitlines())
     if inventory["tus_parsed"] != len(units) or definitions != inventory["functions_total"]:
         raise ValueError("incomplete C inventory")
-    report = dict(inputs=before, c_units=len(units), standalone_assembly=standalone,
+    report = dict(inputs={p.name: sha256(data).hexdigest() for p, data in before.items()},
+                  c_units=len(units), standalone_assembly=standalone,
                   functions=definitions, unknown_ops=inventory["ops_unknown"])
     if artifact:
         report["linked"] = linked(work, build, lock, artifact, commands)
@@ -298,9 +379,10 @@ def run(build, work, lock, properties, artifact=None):
     report["flow"] = flow(work, build, pack, lock, inventory, units)
     report["assembly"] = assembly(work, lock, inventory, units, contracts)
     report["ssa"] = ssa.replay(work, build, pack, lock, inventory, units)
-    report["bounds"] = projections(work, build, lock, spec["buffers"], report["ssa"])
+    report["bounds"], identities, local = projections(work, build, lock, spec["buffers"], report["ssa"])
+    report["scc"] = scc(work, lock, identities, local)
     report["ir"] = whole.check_snapshot(work, snapshot, inventory)
-    if before != {p.name: whole.digest(p) for p in paths}:
+    if any(p.read_bytes() != data for p, data in before.items()):
         raise ValueError("build or packs changed during replay")
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
@@ -322,6 +404,8 @@ def main():
         print(name, report[name]["tiers"])
     for name, prop in report["ssa"].items():
         print(name, prop["tiers"])
+    for name, prop in report["scc"]["properties"].items():
+        print("SCC", name, prop["tiers"], "SCC only", len(prop["scc_only"]))
     print("Top ten read-only gaps", list(report["ssa"]["read_only"]["gaps"].items())[:10])
 
 

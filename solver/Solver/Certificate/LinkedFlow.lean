@@ -1,3 +1,4 @@
+import Solver.Certificate.LinkedImage
 import Solver.Certificate.LinkedStep
 import Solver.CallGraph.Match
 

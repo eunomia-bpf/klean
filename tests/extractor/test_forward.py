@@ -22,6 +22,36 @@ entry:
 
 
 class Forward(unittest.TestCase):
+    def test_inductive_bound(self):
+        text = """define i8 @digits(i64 %input) {
+entry:
+  %seed = trunc i64 %input to i8
+  br label %loop
+loop:
+  %i = phi i8 [ %seed, %entry ], [ %q, %loop ]
+  %q = udiv i8 %i, 10
+  %again = icmp ne i8 %q, 0
+  br i1 %again, label %loop, label %exit
+exit:
+  ret i8 %q
+}
+"""
+        def search(source, visits=0):
+            fn, = extract.iter_functions(source)
+            return forward.search(fn, loop_visits=visits)
+
+        plans = search(text)
+        step = plans["StepBound"]
+        self.assertEqual((step["limit"], step["induction"]), (15, 1))
+        self.assertIn('some ("q", [3])', step["rows"])
+        self.assertIn('("q", some ⟨1, 25⟩)', plans["Dispatch"]["cuts"])
+        self.assertEqual(step, search(text, 1)["StepBound"])
+        self.assertIn("induction", search(text.replace("udiv", "lshr").replace(", 10", ", 2"))["StepBound"])
+        for changed in (text.replace(", 10", ", 1"), text.replace("icmp ne", "icmp eq"),
+                        text.replace("udiv", "udiv exact"), text.replace("%q, %loop", "%seed, %loop")):
+            self.assertNotIn("StepBound", search(changed))
+            self.assertEqual(search(changed, 7)["StepBound"], {"visits": 7})
+
     def test_phi_retry(self):
         body = """
   br label %head
@@ -69,6 +99,26 @@ read:
         self.assertEqual(plan["StepBound"][1], 5)
         self.assertNotIn("DefinedStores", forward.solve(function(body.replace("i64 7", "i64 poison"))))
 
+    def test_gep_store_sources_are_not_dispatch_facts(self):
+        body = """
+  br i1 %cond, label %make, label %exit
+write:
+  %v = select i1 %cond, ptr %q, ptr null
+  store ptr %v, ptr %p
+  br label %exit
+make:
+  %q = getelementptr i8, ptr %p, i64 %n
+  br label %write
+exit:
+  ret void"""
+        plan = forward.solve(function(body))
+        self.assertIn("q", plan["DefinedStores"])
+        self.assertIn("v", plan["DefinedStores"])
+        self.assertNotIn("q", dict(plan["Dispatch"])["write"])
+        for operands in ("ptr poison, i64 %n", "ptr %p, i64 poison"):
+            bad = body.replace("ptr %p, i64 %n", operands)
+            self.assertNotIn("DefinedStores", forward.solve(function(bad)))
+
     def test_external_is_not_a_summary(self):
         body = "  %x = call i64 @unknown(i64 %n)\n  ret void"
         self.assertFalse(forward.solve(function(body)))
@@ -77,7 +127,8 @@ read:
     def test_scalar_overloads(self):
         call = dict(op="call", callee="llvm.bswap.i32", indirect=False)
         for op in ("ctlz", "cttz", "ctpop", "bitreverse", "bswap", "fshl", "fshr",
-                   "umin", "umax", "smin", "smax", "abs"):
+                   "umin", "umax", "smin", "smax", "abs",
+                   "uadd.sat", "usub.sat", "sadd.sat", "ssub.sat"):
             self.assertTrue(forward.intrinsic(call | dict(callee=f"llvm.{op}.i32")))
         for name in ("llvm.bswap.i8", "llvm.ctpop.i0", "llvm.abs.i032", "llvm.ctpop.v4i32",
                      "llvm.fshl.i32.extra", "llvm.uadd.with.overflow.i32", "external"):

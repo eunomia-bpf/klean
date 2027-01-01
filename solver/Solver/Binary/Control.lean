@@ -174,17 +174,6 @@ theorem graph_verified {f : Range} (ok : check f = true) (s : MachineState (plat
 
 open Solver.Machine.Image
 open Solver.EndToEnd
-open Solver.Isa.Jit.Expansion
-
-private theorem mirror_fetch (m : Mem) (pc n : Nat) :
-    (fetch (LinkedBlock.mirror m) pc n).map UInt8.toBitVec =
-      X64.fetch m (BitVec.ofNat 64 pc) n := by
-  induction n generalizing pc with
-  | zero => simp [fetch, X64.fetch]
-  | succ n ih =>
-    rw [fetch, List.map_cons, ih, Nat.add_comm n 1, X64.fetch_append]
-    simp [X64.fetch, LinkedBlock.mirror, List.range_one, BitVec.ofNat_add]
-    rfl
 
 private theorem layout_cons (pc : Nat) (bs : List UInt8) (xs : List (List UInt8)) :
     layout pc (bs :: xs) = ⟨pc, bs⟩ :: layout (pc + bs.length) xs := by
@@ -203,20 +192,13 @@ private theorem layout_cons (pc : Nat) (bs : List UInt8) (xs : List (List UInt8)
 
 theorem bound_chunks {m : PhysicalMemory} {pc : Nat} {xs : List (List UInt8)}
     (h : fetch m pc xs.flatten.length = xs.flatten) : Bound (layout pc xs) m := by
-  have append (a b p : Nat) :
-      fetch m p (a + b) = fetch m p a ++ fetch m (p + a) b := by
-    induction a generalizing p with
-    | zero => simp [fetch]
-    | succ a ih =>
-      rw [Nat.succ_add, fetch, fetch, ih, show p + 1 + a = p + a.succ by omega]
-      rfl
-  have len (a p : Nat) : (fetch m p a).length = a := by
-    induction a generalizing p <;> simp_all [fetch]
   induction xs generalizing pc with
   | nil => simp [Bound, layout]
   | cons bs xs ih =>
-    rw [List.flatten_cons, List.length_append, append] at h
-    obtain ⟨front, back⟩ := List.append_inj h (len ..)
+    rw [List.flatten_cons, List.length_append] at h
+    have split := List.take_append_drop bs.length (fetch m pc (bs.length + xs.flatten.length))
+    rw [fetch_take _ _ _ _ (Nat.le_add_right ..), fetch_drop, Nat.add_sub_cancel_left, h] at split
+    obtain ⟨front, back⟩ := List.append_inj split (fetch_length ..)
     rw [layout_cons]
     intro x hx
     rcases List.mem_cons.mp hx with rfl | rest
@@ -230,7 +212,7 @@ theorem installed (m : Mem) (pc : Nat) (xs : List (List UInt8))
       (LinkedBlock.overlay m pc (xs.flatten.map UInt8.toBitVec))) := by
   apply bound_chunks
   have eq := LinkedBlock.fetched m pc (xs.flatten.map UInt8.toBitVec) (by rw [List.length_map]; exact bound)
-  rw [List.length_map, ← mirror_fetch] at eq
+  rw [List.length_map, LinkedBlock.mirror_fetch] at eq
   simpa [List.map_map, Function.comp_def] using congrArg (List.map UInt8.ofBitVec) eq
 
 abbrev Body := List (List UInt8)

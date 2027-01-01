@@ -11,6 +11,9 @@ import tempfile
 from build import HERE, MUSL, PIN, build_target, digest
 
 ROOT = HERE.parents[1]
+sys.path.insert(0, str(ROOT / "solver/isa"))
+import linked_array
+
 BIN = ROOT / ".lake/build/bin"
 SOLVE = BIN / "klean-solve"
 
@@ -92,17 +95,31 @@ def selectors(build, work):
     return dict(cutpoints=load(work / "cutpoints.json"), reduced_product=reduced)
 
 
-def linked(build, image, work):
-    run(SOLVE, "asm", "--linked", image, "--ssa-dir", work / "ir",
-        "--snapshot-build", build, "--json", work / "linked.json")
+def linked(image, work, *, pair_build=None):
+    pairing = [] if pair_build is None else ["--ssa-dir", work / "ir", "--snapshot-build", pair_build]
+    run(SOLVE, "asm", "--linked", image, *pairing, "--json", work / "linked.json")
     report = load(work / "linked.json")
     entries = report.pop("entries")
     closed = {r["address"] for r in entries if r.get("residual") == []
-              or r.get("boundary", {}).get("residual") == []}
+              or r.get("boundary", {}).get("residual") == []
+              or r.get("frame", {}).get("residual") == []}
+    frames = [r["frame"] for r in entries if r.get("frame", {}).get("residual") == []]
+    for cut, prop in [(False, "through_return"), (True, "syscall_cut")]:
+        if sum(f["syscall_cut"] == cut for f in frames) != report["frame"][prop]["ClosedForProperty"]:
+            raise ValueError("inconsistent linked stack receipts")
     if (report["sha256"] != digest(image) or report["LinkedBinaryClosed"] != len(closed)
             or len(entries) != report["tiers"]["Extracted"]):
         raise ValueError("inconsistent linked receipts")
     return report
+
+
+def match_dispatch(table, graph):
+    targets = {s["name"] for s in table["destinations"]}
+    # A matching target set is a cross-check, not a proof of caller behavior.
+    sites = [site for site in graph["indirect_sites"] if set(site["targets"]) == targets]
+    if not sites:
+        raise ValueError("no SCC site with the linked table's targets")
+    return dict(table, matching_scc_sites=sites)
 
 
 def ranges(image, work):
@@ -142,8 +159,13 @@ def sweep(root, musl, work):
     inventory = extract(build, work)
     snapshot = {p: digest(p) for p in (work / "ir").rglob("*.ll")}
     report["llvm"] = inventory | flow(work, inventory["functions"]) | selectors(build, work)
-    report["linked"] = linked(build, image, work)
+    report["linked"] = linked(image, work, pair_build=build)
     report["LinkedBinaryClosed"] = report["linked"]["LinkedBinaryClosed"]
+    table = linked_array.replay(image, work / "ir", "applet_main")
+    if (table["sha256"] != before["busybox"] or table["ir_sha256"] not in snapshot.values()
+            or len(table["destinations"]) != len(report["runtime"]["applets"])):
+        raise ValueError("dispatch inventory disagrees with the build")
+    report["dispatch_table"] = match_dispatch(table, report["llvm"])
     report["sized_ranges"] = ranges(image, work)
     report["range_scope"] = {
         "Direction": "DF discipline from a clear direction flag on entry",
@@ -151,7 +173,7 @@ def sweep(root, musl, work):
         "unit": "sized ELF .text range at its linked address before dynamic loading",
     }
     report["open_obligations"] = [
-        "Compiler and linker correspondence, runtime relocations and indirect target binding",
+        "Compiler and linker correspondence, runtime relocations, table protection and caller index selection",
         "musl implementation contracts and Linux syscall entry, handlers and return",
         "Hardware execution, page tables, interrupts, console routing and UART trace",
     ]
@@ -173,8 +195,11 @@ def summary(report):
         "SCC StepBound": llvm["scc"]["step_bound"]["after"],
         **llvm["cutpoints"],
         "ReducedProduct": llvm["reduced_product"]["tiers"],
-        "Linked frame": elf["tiers"],
+        "Linked pushes": elf["tiers"],
+        "Linked stack through return": elf["frame"]["through_return"],
+        "Linked stack to syscall": elf["frame"]["syscall_cut"],
         **{f"Linked {k}": elf["boundary"][k] for k in ("ret", "tail", "syscall")},
+        "Initial dispatch slots": report["dispatch_table"]["tiers"],
         **report["sized_ranges"],
     }
     tiers = ("Extracted", "LocallyCertified", "ConditionallyMachineVerified", "ClosedForProperty")

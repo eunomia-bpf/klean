@@ -7,6 +7,7 @@ sys.path.insert(0, str(HERE.parents[1] / "solver/flow"))
 import forward
 import reduced_product as rp
 import ashr
+import exact_shifts
 import addition
 import bitwise
 import extrema
@@ -411,6 +412,7 @@ def calls():
 
 if __name__ == "__main__":
     ashr.main()
+    exact_shifts.main()
     addition.main()
     bitwise.main()
     extrema.main()

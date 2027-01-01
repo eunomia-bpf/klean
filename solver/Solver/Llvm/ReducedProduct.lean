@@ -209,10 +209,25 @@ theorem Span.signedShift_sound {a b : Span} (hx : a.has (maskU w x)) (hy : b.has
 private def fitsSigned (w : Nat) (p : Int × Int) : Bool :=
   decide (-(2^(w-1) : Int) ≤ p.1 ∧ p.2 < 2^(w-1))
 
-def shiftOK (op : BinOp) (fl : Flags) (m : Nat) (b : Span) : Bool :=
+/-- A zero count discards nothing. For positive counts a contiguous
+interval can contain only aligned values if it is a singleton. -/
+def Span.exactShift (a : Span) (count : Nat) : Bool :=
+  decide (count = 0 ∨ (a.lo = a.hi ∧ a.lo % 2^count = 0))
+
+theorem Span.exactShift_sound {a b : Span} (hx : a.has x) (hy : b.has y)
+    (ok : a.exactShift b.hi = true) : x % 2^y = 0 := by
+  rcases of_decide_eq_true ok with zero | ⟨same, aligned⟩
+  · have : y = 0 := Nat.eq_zero_of_le_zero (zero ▸ hy.2)
+    simp [this, Nat.mod_one]
+  · have eq : x = a.lo := Nat.le_antisymm (same ▸ hx.2) hx.1
+    rw [eq]
+    exact Nat.mod_eq_zero_of_dvd (Nat.dvd_trans (Nat.pow_dvd_pow 2 hy.2)
+      (Nat.dvd_of_mod_eq_zero aligned))
+
+def shiftOK (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Bool :=
   decide (b.hi < m) && match op with
     | .shl => !fl.nsw && !fl.nuw
-    | .lshr | .ashr => !fl.exact
+    | .lshr | .ashr => !fl.exact || a.exactShift b.hi
     | _ => false
 
 /-- Check divisibility over the entire product of two integer intervals.
@@ -775,7 +790,7 @@ def binary (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Value :=
   else if op == .or && decide (a.mayOnes &&& b.mayOnes = 0 ∧ a.hi + b.hi < 2^m) then
     some (some ⟨a.lo + b.lo, a.hi + b.hi⟩)
   else if op == .or && !fl.disjoint then some (some (a.bitOr b))
-  else if opSafeWide op fl m || shiftOK op fl m b || rangeOK op fl m a b then
+  else if opSafeWide op fl m || shiftOK op fl m a b || rangeOK op fl m a b then
     match op with
     | .add => some (a.sum b m)
     | .udiv => some (some (a.quotient b))
@@ -783,13 +798,19 @@ def binary (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Value :=
     | _ => some (scaleBound op m a b)
   else none
 
-private theorem shift_sound {op : BinOp} {fl : Flags} {b : Span}
-    (hy : b.has (maskU w y)) (ok : shiftOK op fl w b = true) (x : Nat) :
+private theorem shift_sound {op : BinOp} {fl : Flags} {a b : Span}
+    (hx : a.has (maskU w x)) (hy : b.has (maskU w y)) (ok : shiftOK op fl w a b = true) :
     evalBinop op fl w x y ≠ none := by
   have lt : y % 2^w < w :=
     Nat.lt_of_le_of_lt hy.2 (of_decide_eq_true (Bool.and_eq_true_iff.mp ok).1)
   cases op <;> simp [shiftOK] at ok
-  all_goals simp [evalBinop, Nat.not_le_of_lt lt, ok]
+  case shl => simp [evalBinop, Nat.not_le_of_lt lt, ok]
+  all_goals
+    rcases ok.2 with plain | aligned
+    · simp [evalBinop, Nat.not_le_of_lt lt, plain]
+    · have zero := Span.exactShift_sound hx hy aligned
+      simp [maskU] at zero
+      simp [evalBinop, Nat.not_le_of_lt lt, zero]
 
 theorem binary_sound (op : BinOp) (fl : Flags) (w x y : Nat) {a b : Span}
     (hx : a.has (maskU w x)) (hy : b.has (maskU w y)) :
@@ -847,7 +868,7 @@ theorem binary_sound (op : BinOp) (fl : Flags) (w x y : Nat) {a b : Span}
       rcases Bool.or_eq_true_iff.mp ok with old | range
       · rcases Bool.or_eq_true_iff.mp old with wide | shift
         · exact evalBinop_ne_none_of_opSafeWide _ _ _ _ _ wide
-        · exact shift_sound hy shift x
+        · exact shift_sound hx hy shift
       · exact range_sound hx hy range
     obtain ⟨z, hz⟩ := Option.ne_none_iff_exists'.mp good
     have result : evalBinary op fl w (.word x) (.word y) = some (.word z) := by

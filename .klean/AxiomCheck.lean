@@ -131,6 +131,7 @@ import Solver.EndToEnd.PostedBudget
 import Solver.EndToEnd.PostedRetry
 import Solver.EndToEnd.PostedRetryReturn
 import Solver.EndToEnd.PostedRoundtrip
+import Solver.EndToEnd.RetryReplay
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
@@ -1534,6 +1535,7 @@ open Lean
     ``Klean.Llvm.Reduced.Span.productBound_sound,
     ``Klean.Llvm.Reduced.Span.signedShift_sound,
     ``Klean.Llvm.Reduced.Span.shiftBound_sound,
+    ``Klean.Llvm.Reduced.Span.exactShift_sound,
     ``Klean.Llvm.Reduced.scaleBound_sound,
     ``Klean.Llvm.Reduced.covers_sound,
     ``Klean.Llvm.Reduced.executions,
@@ -1796,6 +1798,8 @@ run_meta do
     ``Solver.EndToEnd.PostedRetryReturn.sent_append,
     ``Solver.EndToEnd.PostedRetryReturn.split,
     ``Solver.EndToEnd.PostedRetryReturn.execute,
+    ``Solver.EndToEnd.RetryReplay.match_drained,
+    ``Solver.EndToEnd.RetryReplay.execute,
     ``Solver.EndToEnd.CopyOut.buffered,
     ``Solver.EndToEnd.CopyOut.certified,
     ``Solver.EndToEnd.CopyOut.replay]

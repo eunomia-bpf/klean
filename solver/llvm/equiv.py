@@ -17,6 +17,8 @@ for every byte in a physical region and check handler exit across CPUs.
 The implementation and binding of the projection remain explicit premises.
 An optional [publication] section binds exact call operands in a paired
 straight-line callback to descriptor, outbound barrier and doorbell effects.
+An optional [handoff] table checks the ordering of writes and barriers
+on every returning path of each paired callback, including loops.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
 """
 
@@ -212,6 +214,91 @@ def certificate(pairs, functions, rules, contracts=None):
     return "".join(pieces), verdicts, base + 5, base + 2
 
 
+def dirty_entries(fn, profile, fences):
+    """Compute a may-dirty fixpoint. Lean checks every edge on the typed body."""
+    blocks = fn["blocks"]
+    cfg = summary.flow.cfg_of_fn(fn)
+    outgoing = [[] for _ in blocks]
+    for src, dst in cfg["edges"]:
+        outgoing[src].append(dst)
+    drains = {"dmaWmb"}
+    if profile != "device":
+        drains.update(("mfence", "seqCst", "smpMb", "hwFence"))
+    # A last writer or draining barrier overrides the incoming state.
+    transfer = []
+    for _, block in blocks:
+        last = None
+        for ins in block:
+            if ins["op"] != "call":
+                continue
+            tag = fences.get(ins["callee"])
+            if tag is None:
+                last = True
+            elif ins["args"]:
+                raise ValueError(f"{fn['name']}: handoff fence requires zero arguments")
+            elif tag in drains:
+                last = False
+        transfer.append(last)
+    dirty = {0}
+    pending = list(range(len(blocks)))
+    while pending:
+        i = pending.pop()
+        if transfer[i] is False or (transfer[i] is None and i not in dirty):
+            continue
+        for dst in outgoing[i]:
+            if dst not in dirty:
+                dirty.add(dst)
+                pending.append(dst)
+    # Avoid a vacuous result for a loop with no path to a return.
+    reached = {0}
+    pending = [0]
+    while pending:
+        for dst in outgoing[pending.pop()]:
+            if dst not in reached:
+                reached.add(dst)
+                pending.append(dst)
+    if not any(src in reached for src, _ in cfg["actions"]):
+        raise ValueError(f"{fn['name']}: no reachable handoff return")
+    return [blocks[i][0] for i in sorted(dirty)]
+
+
+def handoff_certificate(spec, pairs, before, after, index):
+    if not isinstance(spec, dict) or set(spec) - {"profile", "cpu", "fences"}:
+        raise ValueError("invalid handoff table")
+    profile, fences = spec.get("profile"), spec.get("fences")
+    if profile not in ("device", "x86Tso", "sc", "sequential"):
+        raise ValueError("invalid handoff profile")
+    selected = "." + profile
+    if profile == "sequential":
+        cpu = spec.get("cpu")
+        if type(cpu) is not int or cpu < 0:
+            raise ValueError("sequential handoff requires a CPU number")
+        selected += f" {cpu}"
+    elif "cpu" in spec:
+        raise ValueError("only sequential handoff selects a CPU")
+    tags = {"compilerBarrier", "acquire", "release", "acqRel", "seqCst",
+            "smpMb", "hwFence", "mfence", "dmaWmb"}
+    if not isinstance(fences, dict) or not fences or any(
+            not re.fullmatch(extract.SYMBOL, sym) or not isinstance(tag, str) or tag not in tags
+            for sym, tag in fences.items()):
+        raise ValueError("expected direct handoff fence symbols with valid orders")
+    rules = ", ".join(f"({json.dumps(sym)}, .{tag})" for sym, tag in sorted(fences.items()))
+    chain = []
+    for left, right in pairs:
+        a = json.dumps(dirty_entries(before[left], profile, fences))
+        b = json.dumps(dirty_entries(after[right], profile, fences))
+        chain.append(f"Handoff.checked_cons (left := {a}) (right := {b}) "
+                     "(by decide +kernel) (by decide +kernel) <| ")
+    proofs = ", ".join(f"cert_{i}" for i in range(4 * len(pairs), index))
+    return (f"def policy : Handoff.Policy := {{ profile := {selected}, fences := [{rules}] }}\n"
+            f"theorem cert_{index} : Handoff.Checked policy pairedBodies :=\n"
+            f"  {''.join(chain)}(by simp [Handoff.Checked])\n"
+            f"theorem cert_{index+1} : Handoff.Returns policy pairedBodies :=\n"
+            f"  Handoff.returns cert_{index} (by solve_by_elim only [{proofs}])\n"
+            f"theorem cert_{index+2} : Handoff.Retires policy pairedBodies :=\n"
+            f"  Handoff.retires cert_{index} (by solve_by_elim only [{proofs}])\n")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("old", type=Path)
@@ -225,6 +312,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         spec = tomllib.loads(args.pack.read_text())
+        handoff = spec.pop("handoff", None)
         publication = spec.pop("publication", None)
         config = spec.get("equiv")
         if (set(spec) != {"equiv"} or not isinstance(config, dict) or
@@ -250,6 +338,9 @@ def main(argv=None):
         after = protocol.select(args.new, names | {p[1] for p in pairs})
         functions = [(before[a], after[b]) for a, b in pairs]
         code, verdicts, count, simulation = certificate(pairs, functions, rules, contracts)
+        if handoff is not None:
+            code += handoff_certificate(handoff, pairs, before, after, count)
+            count += 3
         worlds = {}
         if publication is not None:
             code += publication_certificate(publication, pairs, count)
@@ -318,6 +409,12 @@ def main(argv=None):
         report["obligations"].extend(["call lowering and physical descriptor and register binding",
                                       "balanced local interrupts and projected trace through doorbell",
                                       "device frame and unchanged descriptor until DMA read"])
+    if handoff is not None:
+        report["handoff"] = dict(handoff, property="drained-on-every-return")
+        report["obligations"].extend(["fence implementations and per-CPU trace projection",
+                                      "matched delivery, balanced nested callbacks and return"])
+        if handoff["profile"] != "device":
+            report["obligations"].append("inactive device queues start clear")
     if args.json:
         args.json.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, sort_keys=True))

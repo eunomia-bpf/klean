@@ -46,6 +46,33 @@ is live at notification and fetch. Any later freed state has no readers
 or overlapping access. The fixture supplies local certificates only.
 Device behavior, address translation and binary binding remain open.
 
+## Interrupt return across versions
+
+Run `klean-solve equiv old.ll new.ll --pack usecases/linux/module/interrupt.toml`
+on the two extractions of `../ci/safety.c`. The optional `[handoff]` table
+applies to every selected pair. Its `profile` is `device`, `x86Tso`, `sc` or
+`sequential` (with an explicit `cpu`). The `fences` table binds direct
+zero-argument calls to ordering tags. Every other call may write.
+
+The checker starts each invocation with a potentially dirty queue. Lean
+checks all edges of the typed bodies, including loop back edges, and requires
+a drain on every returning path. The fixture needs `dmaWmb`. A CPU fence,
+a compiler barrier, a path bypassing the barrier or a later write fails
+the device check. A completed nested callback of either version can
+intervene even after the final barrier.
+
+The machine theorem pairs delivery and return on the same CPU. Nested
+interrupts must balance without popping the interrupted frame. Return
+restores the original service stack, preserves pending requests and leaves
+no buffered write to the selected byte on this CPU. Other CPUs can still
+have active handlers. CPU-only profiles require the inactive device queue
+to start clear for this byte.
+
+Covering every CPU's writes and fences by completed invocations supplies
+the queue check for retirement. These local certificates leave the trace
+binding, fence implementations, active users, the old implementation's
+lifecycle proof and binary binding open.
+
 ## Resolved configuration replay
 
 After building the executables, run from the package root with an existing

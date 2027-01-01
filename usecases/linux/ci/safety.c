@@ -138,6 +138,24 @@ unsigned replacement_locked(unsigned x)
 #define BPF_BIT 0
 #endif
 
+extern void write_completion(unsigned);
+extern void publish_completion(void);
+
+unsigned completion(unsigned n)
+{
+#ifdef BROKEN_HANDOFF
+    if (!n)
+        return 0;
+#endif
+    while (n)
+        write_completion(n--);
+    publish_completion();
+#ifdef BROKEN_LATE_WRITE
+    write_completion(n);
+#endif
+    return n;
+}
+
 void spin_sleep(void)
 {
     plain_lock(&plain_object);

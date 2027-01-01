@@ -234,6 +234,50 @@ def OrderFrame {m : Memory.MemoryModel}
        t.memorySys.stores = s.memorySys.stores ∧ t.memorySys.dirty = s.memorySys.dirty ∧
        ∀ e, l = .vis e → e.category ≠ .cpuMem)
 
+theorem OrderFrame.queues {m : Memory.MemoryModel}
+    {ports : Interrupt.Ports (Memory.platform P m)}
+    {machine : MachineSemantics (Memory.platform (Interrupt.platform P) m)}
+    (order : OrderFrame ports machine) :
+    Memory.QueueFrame (P := Interrupt.platform P) (m := m) machine := by
+  intro u l v h
+  rcases order u l v h with mem | irq | other
+  · exact .inl mem
+  · right
+    have eq := (Interrupt.memory_frame irq).2
+    refine ⟨by rw [eq], by rw [eq], ?_⟩
+    intro e he
+    subst l
+    exact Interrupt.non_memory irq
+  · exact .inr other.2.2
+
+/-- The interrupted stack is restored, with no buffered write to the
+selected byte on this CPU. A remote handler may still be active. -/
+def Resumed {m : Memory.MemoryModel}
+    (before s t : Memory.State (Interrupt.platform P) m) (c v : Nat) (x : PhysAddr) : Prop :=
+  t.irq.inService c = before.irq.inService c ∧
+  (∀ w ∈ t.irq.inService c, before.irq.priority w < before.irq.priority v) ∧
+  t.irq.pending = s.irq.pending ∧
+  (∀ j, j ≠ c → t.irq.inService j = s.irq.inService j) ∧
+  (∀ b, (x,b) ∉ t.memorySys.stores c) ∧ x ∉ t.memorySys.dirty c
+
+theorem handler_return {m : Memory.MemoryModel}
+    (ports : Interrupt.Ports (Memory.platform P m))
+    {machine : MachineSemantics (Memory.platform (Interrupt.platform P) m)}
+    (controller : Interrupt.Frame ports machine)
+    (queues : Memory.QueueFrame (P := Interrupt.platform P) (m := m) machine)
+    {before start s t tr c v}
+    (enter : machine.step before (.vis (.irqDeliver c v)) start)
+    (run : Steps machine start tr s) (balanced : tr.foldlM (Interrupt.track c) [] = some [])
+    (leave : machine.step s (.vis (.irqReturn c v)) t)
+    (clean : (tr.filterMap (Memory.Handoff.project c)).foldl (Memory.Handoff.update m) true = false)
+    (x : PhysAddr) (inactive : m ≠ .device → x ∉ start.memorySys.dirty c) :
+    Resumed (P := P) (m := m) before s t c v x := by
+  obtain ⟨stack, higher, pending, remote⟩ :=
+    Interrupt.matched_return controller enter run balanced leave
+  refine ⟨stack, higher, pending, remote, ?_⟩
+  apply Memory.Handoff.return_drained queues (run.trans (Steps.single leave)) _ inactive
+  simpa [List.filterMap_append, List.filterMap_cons, Memory.Handoff.project] using clean
+
 /-- Compute the drain obligation from the prefix ending at reclamation.
 The suffix may contain arbitrary nested deliveries and autonomous DMA.
 The initial queues need only exclude the selected allocation byte. -/
@@ -254,18 +298,7 @@ theorem checked_retirement {m : Memory.MemoryModel}
     Interrupt.Nested t.irq ∧ (∀ l ∈ after, ¬ a.access i l) ∧
       Memory.Stable t x (s.memory x) (Memory.dmaView s x) := by
   obtain ⟨link, hw, order⟩ := implementation holds
-  have queues : Memory.QueueFrame (P := Interrupt.platform P) (m := m) machine := by
-    intro u l v h
-    rcases order u l v h with mem | irq | other
-    · exact .inl mem
-    · right
-      have eq := (Interrupt.memory_frame irq).2
-      refine ⟨by rw [eq], by rw [eq], ?_⟩
-      intro e he
-      subst l
-      exact Interrupt.non_memory irq
-    · exact .inr other.2.2
-  have drained := Memory.outstanding_sound queues prior clean checked
+  have drained := Memory.outstanding_sound order.queues prior clean checked
   refine ⟨?_, retired_trace ports a residual holds (fun _ => ⟨link, hw⟩)
     initial ⟨_, prior⟩ later i dead x inside drained⟩
   refine Interrupt.nested_reachable (P := Memory.platform P m) ports (M := machine) ?_ nested ⟨_, prior.trans later⟩

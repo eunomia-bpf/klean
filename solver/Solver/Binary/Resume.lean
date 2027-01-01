@@ -90,14 +90,12 @@ private theorem includeCode {p : Platform} {small big : List Slice} (sub : small
 /-- Execute both fragments on one byte machine. The caller may supply
 additional instruction boundaries for the intervening trace. No reachability
 claim is made about the second entry. -/
-def Linked (file : File) (pc : Nat) (xs : Control.Body) (l : Save.Layout) (fs : Save.Fields)
-    (dest : Nat) (ys : Control.Body) (r : Restore.Record) (x : Restore.Adjustment) : Prop :=
+def Runs (pc : Nat) (xs : Control.Body) (l : Save.Layout) (fs : Save.Fields)
+    (dest : Nat) (ys : Control.Body) (r : Restore.Record) (x : Restore.Adjustment)
+    (m : PhysicalMemory) : Prop :=
   let code := layout pc xs ++ layout dest ys
-  Compatible l fs r x ∧
-  ∃ img, parse file.bytes false = some img ∧
-    (∀ before, Bound code (load img before)) ∧
-    ∀ (before : PhysicalMemory) (p : Platform) (extra : List Slice)
-      (s : MachineState (platform p)), s.memory = load img before → ∀ (i : CpuId),
+  ∀ (p : Platform) (extra : List Slice)
+      (s : MachineState (platform p)), s.memory = m → ∀ (i : CpuId),
       let M := machine p (fromBytes (code ++ extra))
       let a : State := (s.cpus i).arch
       a.isa.rip.toNat = pc → a.isa.stopped = false →
@@ -114,6 +112,33 @@ def Linked (file : File) (pc : Nat) (xs : Control.Body) (l : Save.Layout) (fs : 
             Steps M s (List.replicate (fs.length + 6) .tau ++ tr ++ tail) v ∧
             Resumed fs x a b c (v.cpus i).arch
 
+theorem runs {pc dest xs ys l fs r x m}
+    (first : Save.Runs pc xs l fs m) (last : Restore.Runs dest ys ⟨r, some x⟩)
+    (bound : Bound (layout dest ys) m) (compat : Compatible l fs r x) :
+    Runs pc xs l fs dest ys r x m := by
+  intro p extra s init i M a start live safe canon
+  obtain ⟨t, run, ret, stored, _⟩ := first p s init i start live safe canon
+  have beginRun : Steps M s _ t := Steps.of_subset (includeCode
+    ((List.subset_append_left _ _).trans (List.subset_append_left _ _))) run
+  refine ⟨t, beginRun, ret, stored, ?_⟩
+  intro tr u middle c atDest active keep tail
+  have path := beginRun.trans middle
+  have mem : u.memory = m := by
+    refine Steps.invariant_induction (Inv := fun v => v.memory = m) ?_ path init
+    exact fun _ _ _ h step => (text_preserved step).trans h
+  obtain ⟨v, run', jump⟩ := last p u (mem.symm ▸ bound) i atDest active
+  have endRun : Steps M u tail v := Steps.of_subset (includeCode
+    ((List.subset_append_right _ _).trans (List.subset_append_left _ _))) run'
+  exact ⟨v, endRun, path.trans endRun, resume compat canon ret stored keep jump⟩
+
+def Linked (file : File) (pc : Nat) (xs : Control.Body) (l : Save.Layout) (fs : Save.Fields)
+    (dest : Nat) (ys : Control.Body) (r : Restore.Record) (x : Restore.Adjustment) : Prop :=
+  let code := layout pc xs ++ layout dest ys
+  Compatible l fs r x ∧
+  ∃ img, parse file.bytes false = some img ∧
+    (∀ before, Bound code (load img before)) ∧
+    ∀ before, Runs pc xs l fs dest ys r x (load img before)
+
 theorem linked {file : File} {pc dest : Nat} {xs ys : Control.Body} {l : Save.Layout}
     {fs : Save.Fields} {r : Restore.Record} {x : Restore.Adjustment}
     (save : Save.Linked file pc xs l fs)
@@ -125,19 +150,6 @@ theorem linked {file : File} {pc dest : Nat} {xs ys : Control.Body} {l : Save.La
   subst im
   refine ⟨compat, img, parsed, fun before sl h =>
     (List.mem_append.mp h).elim (bound before sl) (bound' before sl), ?_⟩
-  intro before p extra s init i M a start live safe canon
-  obtain ⟨t, run, ret, stored, _⟩ := first before p s init i start live safe canon
-  have beginRun : Steps M s _ t := Steps.of_subset (includeCode
-    ((List.subset_append_left _ _).trans (List.subset_append_left _ _))) run
-  refine ⟨t, beginRun, ret, stored, ?_⟩
-  intro tr u middle c atDest active keep tail
-  have path := beginRun.trans middle
-  have mem : u.memory = load img before := by
-    refine Steps.invariant_induction (Inv := fun v => v.memory = load img before) ?_ path init
-    exact fun _ _ _ h step => (text_preserved step).trans h
-  obtain ⟨v, run', jump⟩ := last p u (mem.symm ▸ bound' before) i atDest active
-  have endRun : Steps M u tail v := Steps.of_subset (includeCode
-    ((List.subset_append_right _ _).trans (List.subset_append_left _ _))) run'
-  exact ⟨v, endRun, path.trans endRun, resume compat canon ret stored keep jump⟩
+  exact fun before => runs (first before) last (bound' before) compat
 
 end Solver.Binary.Resume

@@ -240,13 +240,24 @@ def recognize (pc : Nat) (xs : Control.Body) : Option Plan := do
 
 open Solver.Machine.Image Artifact
 
-def Linked (f : File) (pc : Nat) (xs : Control.Body) (p : Plan) : Prop :=
-  Installed f pc xs ∧
+def Runs (pc : Nat) (xs : Control.Body) (p : Plan) : Prop :=
   ∀ (env : Platform) (s : MachineState (platform env)), Bound (layout pc xs) s.memory →
     ∀ (i : CpuId), let a : State := (s.cpus i).arch
     a.isa.rip.toNat = pc → a.isa.stopped = false →
     ∃ t, Steps (machine env (fromBytes (layout pc xs))) s (List.replicate p.ops.length .tau) t ∧
       Restored p.record a (t.cpus i).arch (p.frame a)
+
+theorem runs {pc xs p} (ok : check pc xs p = true) : Runs pc xs p := by
+  obtain ⟨legal, decoded⟩ := Bool.and_eq_true_iff.mp ok
+  intro env s bound i a start live
+  have pcEq : a.isa.rip = BitVec.ofNat 64 pc := by simp [← start]
+  obtain ⟨z, path, result⟩ := execute (g := chain (BitVec.ofNat 64 pc) p.ops) p i a
+    (by rw [pcEq]; exact List.Subset.refl _) live legal
+  obtain ⟨t, run, last⟩ := path.steps (of_decide_eq_true decoded) s bound rfl
+  exact ⟨t, run, last.symm ▸ result⟩
+
+def Linked (f : File) (pc : Nat) (xs : Control.Body) (p : Plan) : Prop :=
+  Installed f pc xs ∧ Runs pc xs p
 
 theorem linked {f : File} {img : Image} {r : Mapping} {pc : Nat} {xs : Control.Body} {p : Plan}
     (parsed : parse f.bytes false = some img) (valid : r.ok f)
@@ -254,13 +265,6 @@ theorem linked {f : File} {img : Image} {r : Mapping} {pc : Nat} {xs : Control.B
     (extent : r.base ≤ pc ∧ pc + xs.flatten.length ≤ r.base + r.len)
     (raw : f.slice (r.off + (pc-r.base)) xs.flatten.length = xs.flatten)
     (ok : check pc xs p = true) : Linked f pc xs p := by
-  obtain ⟨legal, decoded⟩ := Bool.and_eq_true_iff.mp ok
-  refine ⟨installed parsed valid mem extent raw rfl, ?_⟩
-  intro env s bound i a start live
-  have pcEq : a.isa.rip = BitVec.ofNat 64 pc := by simp [← start]
-  obtain ⟨z, path, result⟩ := execute (g := chain (BitVec.ofNat 64 pc) p.ops) p i a
-    (by rw [pcEq]; exact List.Subset.refl _) live legal
-  obtain ⟨t, run, last⟩ := path.steps (of_decide_eq_true decoded) s bound rfl
-  exact ⟨t, run, last.symm ▸ result⟩
+  exact ⟨installed parsed valid mem extent raw rfl, runs ok⟩
 
 end Solver.Binary.Restore

@@ -13,6 +13,7 @@ import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
 import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedCopy
+import Solver.Certificate.LinkedResume
 import Solver.Certificate.LinkedStackPair
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
@@ -1432,6 +1433,7 @@ open Lean
     ``Solver.Certificate.LinkedImage.verified,
     ``Solver.Certificate.LinkedCopy.forward,
     ``Solver.Certificate.LinkedCopy.move,
+    ``Solver.Certificate.LinkedResume.verified,
     ``Solver.Certificate.LinkedRead.paired,
     ``Solver.Machine.Memory.Lock.Inv.initial,
     ``Solver.Machine.Memory.Lock.Inv.holder_reads,
@@ -1547,12 +1549,15 @@ open Lean
     ``Solver.Binary.Restore.adjust,
     ``Solver.Binary.Restore.restore,
     ``Solver.Binary.Restore.execute,
+    ``Solver.Binary.Restore.runs,
     ``Solver.Binary.Restore.linked,
     ``Solver.Binary.Save.frame,
     ``Solver.Binary.Save.readWord,
     ``Solver.Binary.Save.execute,
+    ``Solver.Binary.Save.runs,
     ``Solver.Binary.Save.linked,
     ``Solver.Binary.Resume.resume,
+    ``Solver.Binary.Resume.runs,
     ``Solver.Binary.Resume.linked,
     ``Solver.Binary.Stub.Move.correct,
     ``Solver.Binary.Stub.enters,

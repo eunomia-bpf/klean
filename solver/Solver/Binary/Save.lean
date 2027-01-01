@@ -230,12 +230,9 @@ def propose (pc : Nat) (xs : Control.Body) : Option (Layout × Fields) := do
 
 open Solver.Machine.Image Artifact
 
-def Linked (f : File) (pc : Nat) (xs : Control.Body) (l : Layout) (fs : Fields) : Prop :=
-  Valid pc xs l fs ∧
-  ∃ img, parse f.bytes false = some img ∧
-    (∀ before, Bound (layout pc xs) (load img before)) ∧
-    ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
-      s.memory = load img before → ∀ (i : CpuId),
+def Runs (pc : Nat) (xs : Control.Body) (l : Layout) (fs : Fields) (m : PhysicalMemory) : Prop :=
+  ∀ (p : Platform) (s : MachineState (platform p)),
+      s.memory = m → ∀ (i : CpuId),
       let a : State := (s.cpus i).arch
       let ptr := a.isa.regs.get l.base
       a.isa.rip.toNat = pc → a.isa.stopped = false →
@@ -246,20 +243,14 @@ def Linked (f : File) (pc : Nat) (xs : Control.Body) (l : Layout) (fs : Fields) 
         (∀ w ∈ l.words fs a, z.isa.mem.readSize .q (ptr + w.1) = w.2) ∧
         ∀ q, Outside ptr q (l.offsets fs) → z.isa.mem.read q = a.isa.mem.read q
 
-theorem linked {f : File} {img : Image} {r : Mapping} {pc : Nat} {xs : Control.Body}
-    {l : Layout} {fs : Fields}
-    (parsed : parse f.bytes false = some img) (valid : r.ok f) (mem : r.segment f ∈ img.segments)
-    (extent : r.base ≤ pc ∧ pc + xs.flatten.length ≤ r.base + r.len)
-    (raw : f.slice (r.off + (pc-r.base)) xs.flatten.length = xs.flatten)
-    (ok : Valid pc xs l fs) : Linked f pc xs l fs := by
-  obtain ⟨im, parseEq, bound⟩ := installed parsed valid mem extent raw rfl
-  refine ⟨ok, im, parseEq, bound, ?_⟩
-  intro before p s loadEq i a ptr start live safe canon
+theorem runs {pc xs l fs} (ok : Valid pc xs l fs) {m : PhysicalMemory}
+    (bound : Bound (layout pc xs) m) : Runs pc xs l fs m := by
+  intro p s loadEq i a ptr start live safe canon
   obtain ⟨base, stack, apart, decoded⟩ := ok
   have hit : chain a.isa.rip (l.ops fs) ⊆ chain (BitVec.ofNat 64 pc) (l.ops fs) := by
     simp [← start]
   obtain ⟨z, path, post, data⟩ := execute l fs i a hit live base stack safe canon
-  obtain ⟨t, run, eq⟩ := path.steps decoded s (loadEq.symm ▸ bound before) rfl
+  obtain ⟨t, run, eq⟩ := path.steps decoded s (loadEq.symm ▸ bound) rfl
   refine ⟨t, run, ?_⟩
   have offsets : (l.words fs a).map Prod.fst = l.offsets fs := by
     simp [Layout.words, Layout.offsets, Function.comp_def]
@@ -269,5 +260,20 @@ theorem linked {f : File} {img : Image} {r : Mapping} {pc : Nat} {xs : Control.B
     exact readWord ptr _ _ (offsets.symm ▸ apart)
   · rw [data, ← offsets]
     exact fun q => frame ptr q _ _
+
+def Linked (f : File) (pc : Nat) (xs : Control.Body) (l : Layout) (fs : Fields) : Prop :=
+  Valid pc xs l fs ∧
+  ∃ img, parse f.bytes false = some img ∧
+    (∀ before, Bound (layout pc xs) (load img before)) ∧
+    ∀ before, Runs pc xs l fs (load img before)
+
+theorem linked {f : File} {img : Image} {r : Mapping} {pc : Nat} {xs : Control.Body}
+    {l : Layout} {fs : Fields}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f) (mem : r.segment f ∈ img.segments)
+    (extent : r.base ≤ pc ∧ pc + xs.flatten.length ≤ r.base + r.len)
+    (raw : f.slice (r.off + (pc-r.base)) xs.flatten.length = xs.flatten)
+    (ok : Valid pc xs l fs) : Linked f pc xs l fs := by
+  obtain ⟨im, parseEq, bound⟩ := installed parsed valid mem extent raw rfl
+  exact ⟨ok, im, parseEq, bound, fun before => runs ok (bound before)⟩
 
 end Solver.Binary.Save

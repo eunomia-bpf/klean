@@ -40,6 +40,7 @@ def entries(path):
 # Search only selects which concrete byte lists to send to the kernel.
 DRIVER = r"""
 import Solver.Certificate.LinkedCopy
+import Solver.Certificate.LinkedResume
 import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedValue
 import Solver.AxiomGate
@@ -85,9 +86,15 @@ run_cmd do
   let mut values := 0
   let mut frames := 0
   let mut copies : Std.HashMap Nat (List (List Nat) × Solver.Binary.Transfer.Forward.Layout) := {}
+  let mut saves := #[]
+  let mut restores := #[]
   let mut dispatches := #[]
   for (addr, extent) in entries do
     let pc := addr + bias
+    if let some body := LinkedResume.discover l width pc extent then
+      match body with
+      | .inl xs => saves := saves.push (addr, xs)
+      | .inr ys => restores := restores.push (addr, ys)
     if let some (xs, plan) := LinkedCopy.discover l width pc extent then
       let data := xs.map (·.map UInt8.toNat)
       match plan with
@@ -170,7 +177,21 @@ run_cmd do
     unless Klean.constantOk (← getEnv) name do throwError "move certificate audit failed"
     IO.println s!"copy {addr} {target} {data}"
     moves := moves + 1
-  IO.println s!"checked {count} {values} {frames} {copies.size + moves}"
+  let mut pairs := 0
+  for (addr, xs) in saves do
+    for (dest, ys) in restores do
+      unless LinkedResume.check (addr + bias) xs (dest + bias) ys do continue
+      let left := xs.map (·.map UInt8.toNat)
+      let right := ys.map (·.map UInt8.toNat)
+      let name := Name.mkSimple s!"resume_{addr}_{dest}"
+      let id := mkIdent name
+      elabCommand (← `(theorem $id : LinkedResume.Verified $(quote addr) $(quote dest) $(quote bias)
+        (Values.chunksOf $(quote left)) (Values.chunksOf $(quote right)) :=
+        LinkedResume.verified (by decide +kernel)))
+      unless Klean.constantOk (← getEnv) name do throwError "continuation certificate audit failed"
+      IO.println s!"resume {addr} {dest} {[left, right]}"
+      pairs := pairs + 1
+  IO.println s!"checked {count} {values} {frames} {copies.size + moves} {saves.size * restores.size} {pairs}"
 """
 
 
@@ -209,7 +230,9 @@ def replay(path, bias=0):
                          text=True, stdout=subprocess.PIPE, env=dict(os.environ, KLEAN_ELF=str(path)))
     if run.returncode:
         raise ValueError(run.stdout[-3000:])
-    slots = count = values = frames = copies = None
+    slots = count = values = frames = copies = candidates = pairs = None
+    resumed = {"save": set(), "restore": set()}
+    edges = set()
     copied = set()
     framed = set()
     observed = set()
@@ -269,6 +292,25 @@ def replay(path, bias=0):
                 receipt.update(kind="move", target=int(target))
             rows[pc].update(runtime_pc=pc + bias, copy=receipt)
             copied.add(pc)
+        elif tag == "resume":
+            addr, dest, data = value.split(" ", 2)
+            left, right = json.loads(data)
+            a, b = int(addr), int(dest)
+            if (a, b) in edges or a == b:
+                raise ValueError("duplicate or self-referential continuation")
+            edges.add((a, b))
+            for kind, pc, peer, body in [("save", a, b, left), ("restore", b, a, right)]:
+                chunks = [bytes(bs) for bs in body]
+                if (pc not in rows or not 0 < sum(map(len, chunks)) <= rows[pc]["extent"]
+                        or any(not 0 < len(bs) <= 15 for bs in chunks)):
+                    raise ValueError("inconsistent continuation extent")
+                text = [bs.hex() for bs in chunks]
+                receipt = rows[pc].setdefault("resume", dict(kind=kind, chunks=text, peers=[], residual=[]))
+                if receipt["kind"] != kind or receipt["chunks"] != text:
+                    raise ValueError("inconsistent continuation body")
+                receipt["peers"].append(peer + bias)
+                rows[pc]["runtime_pc"] = pc + bias
+                resumed[kind].add(pc)
         elif tag == "frame":
             addr, peak, trap, restored, simd, data = value.split(" ", 5)
             pc = int(addr)
@@ -292,9 +334,9 @@ def replay(path, bias=0):
                 call_depth=max(len(r["saved"]) for r in graph)))
             framed.add(pc)
         elif tag == "checked":
-            count, values, frames, copies = map(int, value.split())
+            count, values, frames, copies, candidates, pairs = map(int, value.split())
     if (count != len(closed) or values != len(observed) or frames != len(framed)
-            or copies != len(copied) or slots is None
+            or copies != len(copied) or pairs != len(edges) or candidates < pairs or slots is None
             or sha256(path.read_bytes()).hexdigest() != digest):
         raise ValueError("incomplete replay or changed ELF")
 
@@ -311,6 +353,13 @@ def replay(path, bias=0):
                               move="Solver.Certificate.LinkedCopy.move"))
     for kind in ("forward", "move"):
         copy[kind] = tiers(sum(rows[pc]["copy"]["kind"] == kind for pc in copied))
+    resume = dict(theorem="Solver.Certificate.LinkedResume.verified",
+                  property="save a continuation through RET or restore registers through an indirect jump",
+                  save=tiers(len(resumed["save"])), restore=tiers(len(resumed["restore"])),
+                  pairs=dict(Extracted=candidates, LocallyCertified=pairs,
+                             ConditionallyMachineVerified=pairs, ClosedForProperty=0,
+                             residual=["reach the restore on the same running CPU",
+                                       "preserve the record address and saved words"]))
     proofs = [rows[pc]["frame"] for pc in framed]
     frame = dict(theorem="Solver.Certificate.LinkedStack.verified",
                  property="data unchanged outside the reported window below entry RSP",
@@ -328,8 +377,8 @@ def replay(path, bias=0):
                 bounded_leaves=leaves, read_only=count - stack_graphs, stack_graphs=stack_graphs,
                 direct_callers=callers,
                 relocations=dict(relative=slots.count(8), glob_dat=slots.count(6), jump_slot=slots.count(7)),
-                tiers=tiers(count), boundary=boundary, frame=frame, copy=copy,
-                LinkedBinaryClosed=len(closed | observed | framed | copied),
+                tiers=tiers(count), boundary=boundary, frame=frame, copy=copy, resume=resume,
+                LinkedBinaryClosed=len(closed.union(observed, framed, copied, *resumed.values())),
                 entries=list(rows.values()))
 
 
@@ -355,6 +404,32 @@ def copy_entries(report, entries):
         if len(addresses) != report["copy"][kind]["ClosedForProperty"]:
             raise ValueError("inconsistent copy totals")
     return pcs["forward"] | pcs["move"]
+
+
+def resume_entries(report, entries):
+    """Count distinct endpoints only for reciprocal runtime continuation pairs."""
+    peers = {"save": set(), "restore": set()}
+    bias = report["load_bias"]
+    for row in entries:
+        if "resume" not in row:
+            continue
+        receipt = row["resume"]
+        kind, addr = receipt["kind"], row["address"]
+        if (kind not in peers or row["runtime_pc"] != addr + bias or receipt["residual"] != []
+                or not receipt["peers"] or len(set(receipt["peers"])) != len(receipt["peers"])):
+            raise ValueError("inconsistent continuation receipt")
+        peers[kind].update((addr, other - bias) for other in receipt["peers"])
+    pairs = report["resume"]["pairs"]
+    if (peers["save"] != {(a, b) for b, a in peers["restore"]}
+            or len(peers["save"]) != pairs["ConditionallyMachineVerified"]
+            or len(peers["save"]) != pairs["LocallyCertified"]
+            or len(peers["save"]) > pairs["Extracted"] or pairs["ClosedForProperty"] != 0):
+        raise ValueError("inconsistent continuation pairs")
+    pcs = {kind: {a for a, _ in edges} for kind, edges in peers.items()}
+    for kind, addresses in pcs.items():
+        if len(addresses) != report["resume"][kind]["ClosedForProperty"]:
+            raise ValueError("inconsistent continuation totals")
+    return pcs["save"] | pcs["restore"]
 
 
 def pair(report, work, build):

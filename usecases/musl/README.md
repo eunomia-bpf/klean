@@ -419,6 +419,44 @@ lake env lean --run tests/binary/check.lean --resume "$image" \
 lake env lean "$target/Resume.lean"
 ```
 
+### Continuations at runtime addresses
+
+The [runtime checker](../../solver/Solver/Certificate/LinkedResume.lean)
+in `asm --linked` discovers saves ending in RET and restores ending in
+a memory-indirect jump. It checks the instruction bytes of both entries
+in one executable image at the requested load bias. Each saved register,
+including the caller's stack pointer, must be loaded from its own slot.
+The indirect jump must read the saved PC. Load order and record base
+registers may differ.
+
+In `linked.json`, `resume.save` and `resume.restore` count the distinct
+entries of compatible pairs. Each has a separate proof of the entry's
+effects through its final transfer. Only those entry properties contribute
+to `LinkedBinaryClosed`. Each entry lists the instruction bytes in
+`resume.chunks` and the matching runtime PCs in `resume.peers`. Aliases
+and multiple matches do not multiply entry counts. These receipts give
+no SSA credit.
+
+The separate `resume.pairs` table counts candidate combinations under
+`Extracted` and compatible pairs under `ConditionallyMachineVerified`.
+The caller still has to reach the restore and preserve the record, so
+`ClosedForProperty` stays zero for the pair.
+
+A focused replay of the two unmodified assembly files from musl 1.2.5
+with Clang 19.1.7 produced five names at two addresses, one compatible
+pair and two closed entry properties. The 23 instructions covered all 80
+bytes of this shared object's text. The whole-library totals above
+predate this replay.
+
+```sh
+tar -xOf "$target/musl-1.2.5.tar.gz" \
+  musl-1.2.5/src/setjmp/x86_64/longjmp.s \
+  musl-1.2.5/src/setjmp/x86_64/setjmp.s | \
+  clang -target x86_64-linux-gnu -x assembler -nostdlib -shared -o "$target/record.so" -
+.lake/build/bin/klean-solve asm --linked "$target/record.so" \
+  --load-bias 0x400000 --json "$target/record.json"
+```
+
 ### Stack windows and nested calls
 
 The earlier paired sweep produced the following counts.

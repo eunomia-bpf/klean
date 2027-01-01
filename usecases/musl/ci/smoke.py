@@ -344,6 +344,94 @@ alternate:
         assert replay(bias)["LinkedBinaryClosed"] == 0
 
 
+def check_continuations(root):
+    """Two save entries share a restore, with different record base registers."""
+    source = root / "resume.s"
+    source.write_text("""
+.text
+.globl put, alias_put, get, put_again
+.type put,@function
+.type alias_put,@function
+.type get,@function
+.type put_again,@function
+.macro save_record
+    mov %r9,-8(%rsi)
+    lea 8(%rsp),%rcx
+    mov %rcx,(%rsi)
+    mov (%rsp),%rcx
+    mov %rcx,8(%rsi)
+    xor %eax,%eax
+    ret
+.endm
+put:
+alias_put:
+    save_record
+get:
+    xor %eax,%eax
+    cmp $1,%edi
+    adc %edi,%eax
+    mov (%r8),%rsp
+    mov -8(%r8),%r9
+    jmp *8(%r8)
+put_again:
+    save_record
+.data
+.quad put
+""")
+    image, report = root / "resume", root / "resume.json"
+    snapshot = root / "resume-ir"
+    snapshot.mkdir()
+    (snapshot / "put.ll").write_text("define i32 @put() {\nentry:\n  ret i32 0\n}\n")
+    solve = HERE.parents[2] / ".lake/build/bin/klean-solve"
+
+    def replay(bias):
+        subprocess.run([solve, "asm", "--linked", image, "--load-bias", str(bias),
+                        "--ssa-dir", snapshot, "--json", report], check=True)
+        result = json.loads(report.read_text())
+        assert summarize_linked(report, root, image, [])["resume"] == result["resume"]
+        return result
+
+    for mode, bias in [("-no-pie", 0), ("-shared", 0x400000)]:
+        subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", mode,
+                        "-Wl,-Bsymbolic,-e,put", source, "-o", image], check=True)
+        result = replay(bias)
+        first, get, second = result["entries"]
+        assert first["symbols"] == ["alias_put", "put"]
+        assert result["LinkedBinaryClosed"] == 3 and result["paired_entries"] == 0
+        pairs = result["resume"]["pairs"]
+        assert pairs["Extracted"] == pairs["ConditionallyMachineVerified"] == 2
+        assert pairs["ClosedForProperty"] == 0 and pairs["residual"]
+        assert result["resume"]["save"]["ClosedForProperty"] == 2
+        assert result["resume"]["restore"]["ClosedForProperty"] == 1
+        assert get["resume"]["peers"] == [r["address"] + bias for r in (first, second)]
+        assert all(r["resume"]["peers"] == [get["address"] + bias] for r in (first, second))
+        first["resume"]["peers"][0] += 1
+        report.write_text(json.dumps(result))
+        try:
+            summarize_linked(report, root, image, [])
+        except ValueError as err:
+            assert "inconsistent continuation pairs" in str(err)
+        else:
+            raise AssertionError("accepted a mismatched continuation PC")
+        raw = image.read_bytes()
+        # A one-byte overlap invalidates only the first record.
+        store = bytes.fromhex("4c894ef8")
+        assert raw.count(store) == 2
+        image.write_bytes(raw.replace(store, bytes.fromhex("4c894ef9"), 1))
+        changed = replay(bias)
+        assert changed["LinkedBinaryClosed"] == 2
+        assert changed["resume"]["pairs"]["ConditionallyMachineVerified"] == 1
+        assert "resume" not in changed["entries"][0]
+        # A different jump slot still decodes but matches neither save.
+        jump = bytes.fromhex("41ff6008")
+        assert raw.count(jump) == 1
+        image.write_bytes(raw.replace(jump, bytes.fromhex("41ff6009")))
+        changed = replay(bias)
+        assert changed["LinkedBinaryClosed"] == 0
+        assert changed["resume"]["pairs"]["Extracted"] == 2
+        assert changed["resume"]["pairs"]["ConditionallyMachineVerified"] == 0
+
+
 def check_values(root):
     """A syscall number and a narrow return have separate observations."""
     source = root / "value.c"
@@ -490,6 +578,7 @@ def main():
         check_linked(build)
         check_values(build)
         check_copies(build)
+        check_continuations(build)
         work = build / "run"
         args = ["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2", "-g",
                 "-fno-discard-value-names", "-c"]

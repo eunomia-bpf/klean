@@ -1,4 +1,4 @@
-import Solver.Binary.Resume
+import Solver.Certificate.LinkedResume
 
 open Solver.Binary Solver.Binary.Save Solver.Binary.Artifact
 open Solver.Machine.Image Solver.Machine.Arch.X86 X86
@@ -87,6 +87,18 @@ private theorem restore : Restore.Linked file 4121 loads ⟨record, some adj⟩ 
 
 private theorem pair : Resume.Linked file 4096 code spec fields 4121 loads record adj :=
   Resume.linked save restore (by decide +kernel)
+
+-- Replay the pair after rebasing both PCs. Each modified half below still
+-- decodes independently, but the register or continuation slots disagree.
+open Solver.Certificate.LinkedResume in
+example : Verified 4096 4121 0x400000 code loads := verified (by decide +kernel)
+
+#guard (propose 4096 (code.set 0 [0x4c, 0x89, 0x46, 0xf8])).isSome
+#guard !Solver.Certificate.LinkedResume.check 4096
+  (code.set 0 [0x4c, 0x89, 0x46, 0xf8]) 4121 loads
+#guard (Restore.recognize 4121 (loads.set 5 [0x41, 0xff, 0x60, 9])).isSome
+#guard !Solver.Certificate.LinkedResume.check 4096 code 4121
+  (loads.set 5 [0x41, 0xff, 0x60, 9])
 
 -- Reordering loads is harmless. Swapping their offsets, omitting SP,
 -- changing the jump slot or adjusting the wrong register breaks the pair.

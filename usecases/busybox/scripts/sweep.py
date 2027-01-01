@@ -13,7 +13,7 @@ from build import HERE, MUSL, PIN, build_target, digest
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "solver/isa"))
 import linked_array
-from elf_projection import copy_entries
+from elf_projection import copy_entries, resume_entries
 from imports import replay as replay_imports
 
 BIN = ROOT / ".lake/build/bin"
@@ -121,6 +121,7 @@ def linked(image, work, *, pair_build=None):
               or r.get("boundary", {}).get("residual") == []
               or r.get("frame", {}).get("residual") == []}
     closed.update(copy_entries(report, entries))
+    closed.update(resume_entries(report, entries))
     frames = [r["frame"] for r in entries if r.get("frame", {}).get("residual") == []]
     for cut, prop in [(False, "through_return"), (True, "syscall_cut")]:
         if sum(f["syscall_cut"] == cut for f in frames) != report["frame"][prop]["ClosedForProperty"]:

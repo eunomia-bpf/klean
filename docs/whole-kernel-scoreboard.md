@@ -25,6 +25,7 @@ inline assembly inventories.
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
+| [Memory shift footprints](#linked-scalar-store-footprints), linked x86-64 instruction addresses | 22 | 19 | 19 | 19 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
@@ -188,6 +189,20 @@ through the terminal instruction on the byte machine. The step contract
 gives each store's address, width and value from the state at that step.
 All bytes outside the accumulated spans retain their initial values.
 Overlapping writes count separately, even when the stored value is unchanged.
+For memory SHL, SHR and SAR, the effective footprint excludes a zero count
+after masking. The ISA still writes back the original value in that case.
+`Store.inactive` proves that every byte reads as before. The ordered widths
+omit masked-zero immediates. A CL shift contributes a potential width, and
+`skippedBytes` accounts for it when the current CL gives a zero count.
+
+The same sweep closed **19 of 22** memory shift addresses with
+`LinkedWrites.replayShift` (one byte, one word, six doublewords and eleven
+quadwords). Five read CL. Three addresses lie in a non-executable load
+segment. Each site proof starts a live CPU at the recorded address, fetches
+the instruction from the loaded ELF and proves one sequential step, including
+the next RIP, the exact memory update and preservation outside the effective
+span. All 414 range receipts remain unchanged. The site proofs
+do not establish that execution reaches them from the function entry.
 
 Instruction fetch uses the immutable load image at link addresses. Data
 and return-stack operands use the CPU's total virtual store. The property
@@ -818,7 +833,10 @@ receipt SHA-256 is
 The sweep exposes scalar store footprints under `linked.writes`. The
 standalone report uses `writes`. The ordered store widths in `writes.jsonl`
 are checked in `Writes.lean`. The receipt SHA-256 is
-`7632023b9619cf9e1fc42324fe8cb6f04afa77cc0b0f33f494653788c606ab4c`.
+`7825e299e3c91c01027adc254ab499cd2f2c2b9c70fe381e12bd0439364dc2a3`.
+The separate `writes.shifts` counts refer to `shifts.jsonl` in the same
+directory. Its receipts are also checked in `Writes.lean` and have SHA-256
+`4ab01b449193c7121527819596befb76251ec64182013a4503b3573bda8b9aac`.
 
 The port results are in `ports.tiers` and `ports.rejected` under `linked`
 in the sweep. The standalone command writes these fields at the report

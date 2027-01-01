@@ -121,6 +121,9 @@ def main():
             "locked": "movl %eax, (%rdi); lock incl (%rdi); ret",
             "shift_store": "shrl $1, (%rsi); ret",
             "shift_store_cl": "shrl %cl, (%rsi); ret",
+            "overlap_shift": ("shlq $64, (%rsi); sarw %cl, 1(%rsi); "
+                              "shlb $3, (%rsi); sarb %cl, (%rsi); shrb $1, (%rsi); ret"),
+            "zero_shift": "shrl $32, (%rsi); ret",
             "write": "movq %rax, 8(%rdi); ret",
             "multi": ("movb $1, (%rsi); movw %ax, 2(%rsi,%rdi,2); "
                       "movl %eax, (%rsi); jmp read"),
@@ -192,11 +195,17 @@ def main():
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
         writes = report["writes"]
-        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=10,
-                                       ConditionallyMachineVerified=10, ClosedForProperty=10)
-        assert writes["store_widths"] == {"1": 7, "2": 4, "4": 7, "8": 7}
+        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=11,
+                                       ConditionallyMachineVerified=11, ClosedForProperty=11)
+        assert writes["shifts"]["tiers"] == dict(Extracted=8, LocallyCertified=8,
+                                                 ConditionallyMachineVerified=8, ClosedForProperty=8)
+        shifts = [json.loads(line) for line in (out / "shifts.jsonl").read_text().splitlines()]
+        assert [r["width"] for r in shifts] == [4, 4, 8, 2, 1, 1, 1, 4]
+        assert all("shift" not in r["symbols"][0] for r in linked)
+        assert writes["store_widths"] == {"1": 10, "2": 5, "4": 7, "8": 7}
         stores = [json.loads(line) for line in (out / "writes.jsonl").read_text().splitlines()]
         assert {r["symbols"][0]: r["stores"] for r in stores} == {
+            "overlap_shift": [2, 1, 1, 1],
             "write": [8], "multi": [1, 2, 4], "byte_store": [1],
             "arithmetic": [8, 4, 2, 1, 1], "logic": [8, 4, 2, 1, 1, 4, 8],
             "stack": [8, 1, 2], "stack_mem": [8, 4], "trailing": [8],

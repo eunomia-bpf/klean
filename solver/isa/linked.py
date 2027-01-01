@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import subprocess
 
 if __package__:
@@ -37,6 +38,7 @@ def propose(elf, ranges, path):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
+    shifts = {}
     jumps = {}
     branches = {}
     with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
@@ -52,6 +54,9 @@ def propose(elf, ranges, path):
                         targets[addr] = int(words[1], 16)
                     except ValueError:
                         pass  # Indirect operand.
+                if (len(words) > 1 and re.fullmatch(r"(?:sh[lr]|sa[lr])[bwlq]?", words[0])
+                        and not re.fullmatch(r"%[a-z0-9]+", words[1].rsplit(",", 1)[-1])):
+                    shifts[addr] = insns[addr]
                 if words and words[0] in ("in", "out", "inb", "inw", "inl", "outb", "outw", "outl"):
                     ports[addr] = insns[addr]
         if proc.wait():
@@ -94,6 +99,8 @@ def propose(elf, ranges, path):
             if prefix is not None:
                 print(pc, *map(len, parts[:prefix]), file=out)
                 proposals[pc, size] = parts[:prefix]
+        for pc, bs in sorted(shifts.items()):
+            print("shift", pc, len(bs), file=out)
         landings = {}
         for target in sorted({target for _, target in edges}):
             if target in entries and target in insns:
@@ -105,7 +112,7 @@ def propose(elf, ranges, path):
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, edges, sources, landings
+    return proposals, whole, ports, gates, edges, sources, landings, shifts
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -216,7 +223,7 @@ def replay(elf, work, *, ports_only=False):
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings, shifts = propose(elf, ranges, spans)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -236,6 +243,7 @@ def replay(elf, work, *, ports_only=False):
         checked[pc, sum(map(len, parts))].append(size)
     rows = []
     writes = {}
+    checked_shifts = {}
     ranked = {}
     checked_sources, checked_landings = {}, {}
     counts = Counter()
@@ -246,6 +254,11 @@ def replay(elf, work, *, ports_only=False):
         print("open Solver.EndToEnd", file=out)
         for line in result.splitlines():
             pc, (kind, (detail, chunks)) = json.loads(line)
+            if kind == "shift":
+                if pc in checked_shifts or shifts[pc] != bytes(chunks):
+                    raise ValueError("inconsistent shift proposal")
+                checked_shifts[pc] = detail, chunks
+                continue
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
             if kind == "source":
@@ -303,7 +316,8 @@ def replay(elf, work, *, ports_only=False):
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
     conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
-    write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
+    write_report = replay_symbols(elf, work, ranges, writes, bounds=False,
+                                  shifts=checked_shifts, shift_count=len(shifts))
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     port_report, exchanges = replay_ports(elf, work, ports, gates)
@@ -424,7 +438,7 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
                            ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
-def replay_symbols(elf, work, ranges, candidates, *, bounds):
+def replay_symbols(elf, work, ranges, candidates, *, bounds, shifts=None, shift_count=0):
     """Bind symbol claims to their executable mapping and symbol-table entry."""
     if bounds:
         module, stem, label = "LinkedRange", "RangeBounds", "rangeBound"
@@ -443,6 +457,20 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
               f"open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.{module}",
               "noncomputable section", "set_option maxHeartbeats 0",
               "set_option maxRecDepth 8192", *header, sep="\n", file=out)
+        sites = []
+        for pc, (width, bs) in (shifts or {}).items():
+            text = pointers.locate(loads, pc, len(bs))
+            if not text or not text[2] & 1:
+                continue
+            segment, off, _ = text
+            name = f"shift{len(sites)}"
+            print(f"theorem {name} : ShiftReceipt binary image {pc} {bs} {width} := "
+                  f"replayShift parsed ok{segment} mem{segment} "
+                  "(by decide +kernel) (by decide +kernel) (by decide +kernel)", file=out)
+            print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                  'throwError "shift audit failed"', file=out)
+            sites.append(dict(pc=hex(pc), bytes=bytes(bs).hex(), width=width, offset=off,
+                              theorem=name, residual=[]))
         for key, (values, chunks) in candidates.items():
             pc, extent = key
             size = sum(map(len, chunks))
@@ -481,6 +509,13 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
         report["largest"] = max((r["steps"] for r in rows), default=0)
     else:
         report["store_widths"] = Counter(w for r in rows for w in r["stores"])
+        ledger = work / "shifts.jsonl"
+        ledger.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in sites))
+        report["shifts"] = dict(
+            property="Sequential memory shift update and effective byte footprint",
+            unit="distinct memory shift address", receipts_sha256=digest(ledger),
+            tiers=dict(Extracted=shift_count, LocallyCertified=len(sites),
+                       ConditionallyMachineVerified=len(sites), ClosedForProperty=len(sites)))
     return report
 
 

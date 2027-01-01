@@ -30,6 +30,15 @@ def Store.valid (z : Size) : Store → Bool
   | .shift _ _ => true
   | .set _ => decide (z = .b)
 
+def count (z : Size) (c : Cpu) (amt : ShiftAmt) : Nat :=
+  Flags.shiftCount z (match amt with
+    | .imm8 v => v
+    | .cl => (c.getReg .b .rcx).setWidth 8)
+
+def Store.active (z : Size) (c : Cpu) : Store → Bool
+  | .shift _ amt => count z c amt != 0
+  | _ => true
+
 /-- Read both operands and the carry bit before updating memory. CMP and
 TEST discard the result and are excluded by Store.valid. -/
 def Store.value (w : Store) (z : Size) (ea : Ea) (next : Val) (c : Cpu) : Val :=
@@ -51,9 +60,7 @@ def Store.value (w : Store) (z : Size) (ea : Ea) (next : Val) (c : Cpu) : Val :=
   | .unary .neg => Flags.subResult z 0 a
   | .unary .not => Value.trunc z (~~~a)
   | .shift k amt =>
-    let cnt : BitVec 8 := match amt with
-      | .imm8 v => v | .cl => (c.getReg .b .rcx).setWidth 8
-    let n := Flags.shiftCount z cnt
+    let n := count z c amt
     match k with
     | .shl => Value.trunc z (a <<< n)
     | .shr => (Value.trunc z a) >>> n
@@ -86,6 +93,44 @@ theorem Store.step (w : Store) (z : Size) (ea : Ea) (n : Nat) (c : Cpu)
     have hz : z = .b := of_decide_eq_true ok
     subst z
     exact ⟨rfl, rfl, live⟩
+
+theorem write_same (m : Mem) (a v : Val) (n : Nat)
+    (same : ∀ i, i < 8*n → v.getLsbD i = (m.readN a n).getLsbD i)
+    (small : 8*n ≤ 64) (q : Val) : (m.writeN a v n).read q = m.read q := by
+  induction n generalizing a v m with
+  | zero => rfl
+  | succ n ih =>
+    have low : v.setWidth 8 = m.read a := by
+      apply BitVec.eq_of_getLsbD_eq
+      intro i hi
+      have h := same i (by omega)
+      simp [Mem.readN, hi, show i < 64 by omega] at h
+      simpa [hi, show i < 64 by omega] using h
+    have unchanged (x : Val) : (m.write a (v.setWidth 8)).read x = m.read x := by
+      by_cases e : x = a
+      · rw [e, Mem.read_write_same, low]
+      · exact Mem.read_write_ne _ _ _ _ e
+    rw [Mem.writeN, ih _ _ _ _ (by omega), unchanged]
+    intro i hi
+    rw [Mem.readN_congr _ m _ _ (fun _ _ => unchanged _)]
+    have h := same (i + 8) (by omega)
+    simp [Mem.readN, show i + 8 < 64 by omega, show ¬i + 8 < 8 by omega] at h
+    simpa [BitVec.getLsbD_ushiftRight, Nat.add_comm 8 i, show i + 8 < 64 by omega,
+      show i < 64 by omega] using h
+
+/-- The ISA writes back even for a masked count of zero. In that case
+every byte reads as before, including those in the destination. -/
+theorem Store.inactive (w : Store) (z : Size) (ea : Ea) (next : Val) (c : Cpu)
+    (off : w.active z c = false) (q : Val) :
+    (c.mem.writeSize z (ea.addr c next) (w.value z ea next c)).read q = c.mem.read q := by
+  cases w <;> simp [active] at off
+  next k amt =>
+    apply write_same _ _ _ _ _ (by cases z <;> decide)
+    intro i hi
+    have lt : i < z.bits := by rw [show z.bits = 8 * z.bytes by cases z <;> rfl]; exact hi
+    cases k <;> simp only [value, off, Cpu.readOperand, Cpu.readMem, Mem.readSize]
+    all_goals simp [Value.sar, Value.signExt, Value.trunc, lt]
+    split <;> simp [lt]
 
 inductive Action where
   | scalar (dst : GPR) (s : Scalar)
@@ -132,8 +177,11 @@ abbrev Plan := List (Action × Nat)
 def instructions (xs : Plan) : List Insn :=
   xs.map fun (a, n) => .user ⟨a.op, n⟩
 
+/-- Potential widths in program order. Immediate zero counts never
+contribute. A CL shift can drop out at execution time. -/
 def widths (xs : Plan) : List Nat :=
   xs.filterMap fun (a, _) => match a with
+    | .store z _ (.shift _ (.imm8 v)) => if Flags.shiftCount z v = 0 then none else some z.bytes
     | .store z .. | .push z _ => some z.bytes
     | _ => none
 
@@ -156,7 +204,8 @@ def pushAddress (c : Cpu) (z : Size) : Val :=
 def Action.span (a : Action) (n : Nat) (c : Cpu) : List Val :=
   match a with
   | .push z _ => Mem.span z (pushAddress c z)
-  | .store z ea _ => Mem.span z (ea.addr c (c.rip + BitVec.ofNat 64 n))
+  | .store z ea w =>
+    if w.active z c then Mem.span z (ea.addr c (c.rip + BitVec.ofNat 64 n)) else []
   | _ => []
 
 def Action.update (a : Action) (n : Nat) (c : Cpu) : Mem :=
@@ -189,7 +238,10 @@ theorem Action.frame (a : Action) (n : Nat) (c : Cpu) (live : c.stopped = false)
     refine ⟨⟨same, ?_⟩, fun _ => ⟨rip, ok⟩⟩
     intro q outside
     rw [run, op, same]
-    exact write_frame _ _ _ _ q outside
+    simp only [span] at outside
+    split at outside
+    · exact write_frame _ _ _ _ q outside
+    · exact w.inactive z ea _ c (by simp_all only [Bool.not_eq_true]) q
   | push z x =>
     simp only [op] at legal
     simp only [Frame, run, X86.step, live, legal, Bool.false_eq_true, ite_false, op]
@@ -209,15 +261,29 @@ def footprint : Plan → Cpu → List Val
   | [], _ => []
   | (a, n) :: xs, c => a.span n c ++ footprint xs (a.run n c)
 
-/-- Count every access, including overlapping and same-value writes. -/
+def skippedBytes : Plan → Cpu → Nat
+  | [], _ => 0
+  | (a, n) :: xs, c =>
+    let skipped := match a with
+      | .store z _ (.shift _ .cl) => if count z c .cl = 0 then z.bytes else 0
+      | _ => 0
+    skipped + skippedBytes xs (a.run n c)
+
+/-- Overlapping effective writes count separately, even for equal values. -/
 theorem footprint_length (xs : Plan) (c : Cpu) :
-    (footprint xs c).length = (widths xs).sum := by
+    (footprint xs c).length + skippedBytes xs c = (widths xs).sum := by
   induction xs generalizing c with
   | nil => rfl
   | cons head xs ih =>
     obtain ⟨x, n⟩ := head
-    rw [footprint, List.length_append, ih]
-    cases x <;> simp [Action.span, widths]
+    specialize ih (x.run n c)
+    unfold widths at *
+    rw [footprint, List.length_append]
+    cases x
+    case' store z ea w => cases w
+    case' shift k amt => cases amt
+    all_goals simp [Action.span, Store.active, skippedBytes, count] at ih ⊢
+    all_goals first | omega | split <;> simp_all <;> omega
 
 def graph (pc : Val) (xs : Plan) := chain pc (instructions xs)
 
@@ -287,6 +353,49 @@ theorem verified {pc : Val} {xs : Plan} {code : List Slice}
   simp only [replaceCpu, ↓reduceIte]
   exact (x.frame n _ live.1 valid legal).1
 
+/-- A site may lie beyond the first branch or call. Recover the operand
+from exactly the bytes fetched at that address, independently of reachability. -/
+def shiftWidth (bs : List UInt8) : Option Nat :=
+  match decodeAs classifyOp Action.op bs with
+  | some (.store z _ (.shift ..)) => some z.bytes
+  | _ => none
+
+def ShiftReceipt (f : File) (img : Image) (pc : Nat) (bs : List UInt8) (width : Nat) : Prop :=
+  parse f.bytes false = some img ∧
+  ∃ z ea k amt, let a := Action.store z ea (.shift k amt)
+    z.bytes = width ∧ decodeAs classifyOp Action.op bs = some a ∧
+    ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)) (i : CpuId),
+      let c : Cpu := (s.cpus i).arch.isa
+      s.memory = load img before → c.rip.toNat = pc → c.stopped = false →
+      ∃ t, (machine p (fromBytes [⟨pc, bs⟩])).step s .tau t ∧
+        let b : Cpu := (t.cpus i).arch.isa
+        a.Frame bs.length c b ∧ b.rip = c.rip + BitVec.ofNat 64 bs.length ∧ b.stopped = false
+
+theorem replayShift {f : File} {img : Image} {text : Mapping} {pc width : Nat} {bs : List UInt8}
+    (parsed : parse f.bytes false = some img) (valid : text.ok f)
+    (mem : text.segment f ∈ img.segments)
+    (extent : text.base ≤ pc ∧ pc + bs.length ≤ text.base + text.len)
+    (raw : f.slice (text.off + (pc - text.base)) bs.length = bs)
+    (ok : shiftWidth bs = some width) : ShiftReceipt f img pc bs width := by
+  unfold shiftWidth at ok
+  split at ok <;> try contradiction
+  next z ea k amt dec =>
+    let a := Action.store z ea (.shift k amt)
+    obtain ⟨decoded, legal⟩ := decodeAs_exact dec
+    refine ⟨parsed, z, ea, k, amt, Option.some.inj ok, dec, ?_⟩
+    intro before p s i c loaded rip live
+    have bytes : fetch s.memory pc bs.length = bs := by
+      rw [loaded, fetch_slice valid mem (load_loaded (parse_check parsed) before)
+        extent.1 extent.2, raw]
+    let b := retire (s.cpus i).arch (a.run bs.length c)
+    refine ⟨replaceCpu s i { s.cpus i with arch := b }, ?_, ?_⟩
+    · exact ⟨i, .user ⟨a.op, bs.length⟩,
+        ⟨⟨pc, bs⟩, by simp, rip.symm, by simp only [bytes]; exact decoded⟩,
+        ⟨live, by simp⟩, rfl, rfl⟩
+    · simp only [replaceCpu, ↓reduceIte]
+      obtain ⟨frame, next⟩ := a.frame bs.length c live rfl legal
+      exact ⟨frame, next rfl⟩
+
 structure Row where
   table : Nat
   symbol : Nat
@@ -316,7 +425,7 @@ def Receipt (f : File) (img : Image) (r : Row) : Prop :=
       ContractSatisfied (machine p (fromBytes code)) s (contract p (graph pc xs)) ∧
       ∀ i, let a : State := (s.cpus i).arch
         a.isa.rip = pc → a.isa.stopped = false →
-        (footprint xs a.isa).length = r.stores.sum ∧
+        (footprint xs a.isa).length + skippedBytes xs a.isa = r.stores.sum ∧
         ∃ t, Steps (machine p (fromBytes code)) s (List.replicate xs.length .tau) t ∧
           ∀ q, q ∉ footprint xs a.isa → (t.cpus i).arch.isa.mem.read q = a.isa.mem.read q
 

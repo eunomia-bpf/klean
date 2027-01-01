@@ -51,11 +51,17 @@ def main (args : List String) : IO Unit := do
   for line in input do
     let fields := line.splitOn " "
     let source := fields.head? == some "source"
+    let shift := fields.head? == some "shift"
     let landing := fields.head? == some "landing"
     let whole := fields.head? == some "range"
-    let some (pc :: widths) := (if whole || source || landing then fields.tail else fields).mapM String.toNat?
+    let some (pc :: widths) := (if whole || source || landing || shift then fields.tail else fields).mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
+      if shift then
+        let bs := xs.flatten.map UInt8.ofBitVec
+        if let some width := Solver.EndToEnd.LinkedWrites.shiftWidth bs then
+          IO.println (Lean.toJson (pc, "shift", width, bs.map UInt8.toNat)).compress
+        continue
       if source || landing then
         let body := xs.map (List.map UInt8.ofBitVec)
         let ok := if source then (Solver.Binary.lift (Solver.Binary.layout pc body)).isSome

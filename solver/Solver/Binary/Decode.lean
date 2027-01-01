@@ -190,7 +190,7 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     | _ => none
   let arith := opcode < 0x40
   let byte := (arith && opcode % 2 == 0) ||
-    [0x80, 0x88, 0x8a, 0x84, 0xc6, 0xf6].contains opcode
+    [0x80, 0x88, 0x8a, 0x84, 0xc0, 0xc6, 0xd0, 0xd2, 0xf6].contains opcode
   let width := if byte then Size.b else sz
   if arith && (opcode % 8 == 4 || opcode % 8 == 5) then
     return .bin (← binary (opcode / 8)) width (.reg .rax) (.imm (← field (min width.bytes 4) xs))
@@ -211,17 +211,18 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     if a.digit == 0 then return .bin .test width a.rm (.imm (← field n a.rest))
     guard (a.rest.isEmpty && (a.digit == 2 || a.digit == 3))
     return .un (if a.digit == 2 then .not else .neg) width a.rm
-  | 0xc1 | 0xd1 | 0xd3 =>
+  | 0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xd2 | 0xd3 =>
+    guard (!byte || a.rm.isMem)
     if opcode == 0xc1 && a.digit < 2 then
       let [k] := a.rest | none
       return .rot (if a.digit == 0 then .rol else .ror) width a.rm (.imm8 (BitVec.ofNat 8 k))
     let kind ← match a.digit with
       | 4 => some ShiftKind.shl | 5 => some .shr | 7 => some .sar | _ => none
-    if opcode == 0xc1 then
+    if opcode == 0xc0 || opcode == 0xc1 then
       let [k] := a.rest | none
       return .shift kind width a.rm (.imm8 (BitVec.ofNat 8 k))
     guard a.rest.isEmpty
-    return .shift kind width a.rm (if opcode == 0xd1 then .imm8 1 else .cl)
+    return .shift kind width a.rm (if opcode == 0xd0 || opcode == 0xd1 then .imm8 1 else .cl)
   | _ =>
     guard a.rest.isEmpty
     match opcode with

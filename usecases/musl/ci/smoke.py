@@ -529,7 +529,18 @@ def main():
         assert result["ssa"]["defined_stores"]["tiers"]["ClosedForProperty"] == 1
         assert result["ssa"]["defined_stores"]["gaps"]["residual softwareContract"] == 1
         assert result["ssa"]["access_order"]["tiers"]["ClosedForProperty"] == 2
+        returning = result["ssa"]["step_bounds"]["returning_calls"]["tiers"]
+        resumed = {r["name"] for r in rows(work / "returning-step-bounds.jsonl")}
+        print("returning-call step bounds", sorted(resumed))
+        assert returning["ClosedForProperty"] == len(resumed) > 0
         limits = {r["name"]: r["limit"] for r in rows(work / "step-bounds.jsonl")}
+        assert not resumed & limits.keys()
+        for key in ("read_only", "access_order"):
+            stem = key.replace("_", "-")
+            called = {r["name"] for r in rows(work / f"returning-{stem}.jsonl")}
+            print("returning-call", key, sorted(called))
+            assert result["ssa"][key]["returning_calls"]["tiers"]["ClosedForProperty"] == len(called)
+            assert not called & {r["name"] for r in rows(work / f"{stem}.jsonl")}
         assert limits["read_swapped"] == 3 and limits["store_count"] == 4
         assert "paired" not in limits
         for key, prop in result["ssa"].items():

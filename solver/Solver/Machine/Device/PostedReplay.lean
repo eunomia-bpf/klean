@@ -1,5 +1,4 @@
 import Solver.Machine.Device.PolledReplay
-import Solver.Machine.Device.PostedOutput
 
 /-! Replay captures of posted byte writes drained immediately after each request.
 Silent completions are part of the input and must occur in the recorded order. -/
@@ -51,7 +50,9 @@ theorem replay_execute {p : Platform} (ok : c.valid = true)
       ∃ t, Steps (DMA.machine p (c.registerBank true).spec) s tr t ∧
         t.bus d = [] ∧ t.memory = s.memory ∧
         t.devices d = (observe c i d tr).foldl (applyByte c) (s.devices d) := by
-  rw [← replay_sound c i d accepted, observed_schedule]
-  exact ⟨rfl, execute_schedule c i d true ok vs bs s empty⟩
+  simp only [replay] at accepted
+  split at accepted
+  · exact replay_schedule c i d true ok accepted (by assumption) s empty
+  · contradiction
 
 end Solver.Machine.PostedOutput

@@ -1,8 +1,8 @@
-"""Reject unsupported pointer array initializers and keep valid order."""
+"""Reject unsupported pointer array initializers and ELF symbol tables offline."""
 from hashlib import sha256
 from pathlib import Path
+import struct
 import sys
-import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "solver/isa"))
@@ -96,6 +96,90 @@ def check(work):
     rejects(scalar, "choices", "incomplete pointer array")
 
 
+SHT_SYMTAB = 2
+STT_OBJECT, STT_FUNC = 1, 2
+WANTED = {"choices": STT_OBJECT, "first": STT_FUNC, "second": STT_FUNC}
+SHNDX = 5
+
+
+def symtab(entries):
+    """Build a SYMTAB payload and its string table from (name, kind, idx, addr, size)."""
+    names = bytearray(b"\0")
+    data = bytearray()
+    for name, kind, idx, addr, size in entries:
+        pos = len(names) if name else 0
+        if name:
+            names += name.encode() + b"\0"
+        data += struct.pack("<IBBHQQ", pos, (1 << 4) | kind, 0, idx, addr, size)
+    return bytes(data), bytes(names)
+
+
+class SyntheticElf:
+    """Just the section view consumed by linked_array.symbols."""
+
+    def __init__(self, entries):
+        payload, strings = symtab(entries)
+        nul = b""
+        # name, type, flags, addr, offset, size, link, info, align, entsize
+        self.sections = [
+            (0, 3, 0, 0, 0, len(nul), 0, 0, 1, 0),              # .strtab filler
+            (0, SHT_SYMTAB, 0, 0, 0, len(payload), 2, 1, 8, 24),
+            (0, 3, 0, 0, 0, len(strings), 0, 0, 1, 0),            # .strtab
+        ]
+        self._data = {0: nul, 1: payload, 2: strings}
+
+    def section(self, index):
+        return self._data[index]
+
+
+VALID_ENTRIES = [
+    ("", 0, 0, 0, 0),
+    ("choices", STT_OBJECT, SHNDX, 0x402000, 24),
+    ("first", STT_FUNC, SHNDX, 0x401000, 12),
+    ("second", STT_FUNC, SHNDX, 0x401020, 20),
+]
+
+
+def rejects_symbols(entries, fragment):
+    try:
+        arrays.symbols(SyntheticElf(entries), WANTED)
+    except ValueError as error:
+        assert fragment in str(error), error
+    else:
+        raise AssertionError(f"accepted {fragment}")
+
+
+def check_symbols():
+    # Valid table keeps the exact table, index, address and extent of each name.
+    got = arrays.symbols(SyntheticElf(VALID_ENTRIES), WANTED)
+    assert set(got) == set(WANTED), got
+    for name, index in [("choices", 1), ("first", 2), ("second", 3)]:
+        row = got[name]
+        expected = VALID_ENTRIES[index]
+        assert row == dict(name=name, table=1, index=index,
+                           addr=expected[3], size=expected[4]), row
+
+    # Duplicate defined names reject, whether the extents differ or agree.
+    rejects_symbols(VALID_ENTRIES + [("first", STT_FUNC, SHNDX, 0x401040, 8)], "first")
+    rejects_symbols(VALID_ENTRIES + [VALID_ENTRIES[2]], "first")
+
+    # A defined entry of the wrong kind rejects.
+    wrong = [VALID_ENTRIES[0], VALID_ENTRIES[1],
+             ("first", STT_OBJECT, SHNDX, 0x401000, 12), VALID_ENTRIES[3]]
+    rejects_symbols(wrong, "first")
+
+    # A missing name rejects with the remaining name listed.
+    rejects_symbols([VALID_ENTRIES[0], VALID_ENTRIES[1], VALID_ENTRIES[2]], "second")
+
+    # Undefined and zero-sized entries do not satisfy a wanted symbol.
+    undefined = [VALID_ENTRIES[0], VALID_ENTRIES[1], VALID_ENTRIES[2],
+                 ("second", STT_FUNC, 0, 0, 20)]
+    rejects_symbols(undefined, "second")
+    zero = [VALID_ENTRIES[0], VALID_ENTRIES[1], VALID_ENTRIES[2],
+            ("second", STT_FUNC, SHNDX, 0x401020, 0)]
+    rejects_symbols(zero, "second")
+
+
 class NoElf:
     def __init__(self, *args, **kwargs):
         raise AssertionError("initializer opened the ELF image")
@@ -110,10 +194,12 @@ def run(work):
     arrays.subprocess.run, arrays.Elf = no_tool, NoElf
     try:
         check(work)
+        check_symbols()
     finally:
         arrays.subprocess.run, arrays.Elf = original_run, original_elf
 
 
 if __name__ == "__main__":
+    import tempfile
     with tempfile.TemporaryDirectory() as tmp:
         run(Path(tmp).resolve())

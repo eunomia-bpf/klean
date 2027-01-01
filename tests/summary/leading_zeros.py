@@ -9,6 +9,10 @@ import reduced_product as rp
 
 
 def main():
+    ins = dict(op="call", callee="llvm.ctlz.i16")
+    for value, expected in ((255, rp.Span(8, 8)), (256, rp.Span(7, 7))):
+        assert rp.evaluate(dict(ins, args=["%x", "1"]), {"%x": rp.Span(value, value)}, None, None, None, {}) == expected
+    assert rp.evaluate(dict(ins, args=["%x", "1"]), {"%x": rp.Span(255, 256)}, None, None, None, {}) == rp.Span(7, 8)
     ins = dict(op="call", callee="llvm.ctlz.i8")
     env = {"%x": rp.Span(255, 256), "%flag": rp.Span(0, 0)}
     for args in (["%x", "1"], ["%x", "%flag"], ["%x", "2"], ["%x"], ["%x", "0", "1"]):
@@ -30,8 +34,12 @@ def main():
     zero = names["defined_zero"]
     assert posts[zero] == rp.Span(4, 8)
     single = {zero: plans[zero]}
+    wide = names["leading_count_i16"]
+    assert posts[wide] == rp.Span(7, 8)
+    single_i16 = {wide: plans[wide]}
     chunks = [rp.HEADER, rp.theorem(0, functions, selected, ranks),
-              rp.theorem(1, functions, single, ranks)]
+              rp.theorem(1, functions, single, ranks),
+              rp.theorem(2, functions, single_i16, ranks)]
 
     def reject(bodies, proposals):
         i = len(chunks) - 1
@@ -42,6 +50,10 @@ def main():
     # Narrower claims fail in the callee. Wider ones lose division or shift safety.
     for post in (rp.Span(2, 7), rp.Span(1, 6), rp.Span(0, 7), rp.Span(1, 8)):
         reject(functions, {**selected, count: replace(selected[count], post=post)})
+
+    # A stale postcondition pinned to one endpoint fails on the other.
+    for post in (rp.Span(7, 7), rp.Span(8, 8)):
+        reject(functions, {wide: replace(single_i16[wide], post=post)})
 
     def mutate(dep, table, old, new, expected):
         assert source.count(old) == 1
@@ -61,7 +73,7 @@ def main():
     mutate(zero, single, "i8 %x, 15", "i8 %x, 16", rp.Span(3, 8))
 
     rp.cache.run_lean("".join(chunks), len(chunks) - 1, rp.cache.MEMORY_MIB)
-    print(f"Checked two leading-zero tables and rejected {len(chunks) - 3} invalid tables")
+    print(f"Checked three leading-zero tables and rejected {len(chunks) - 4} invalid tables")
 
 
 if __name__ == "__main__":

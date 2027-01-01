@@ -138,6 +138,54 @@ entry:
                 self.assertIn("write", caller["effects"])
                 self.assertEqual(site["imported_tables"][0]["table"], "@ops")
 
+    def test_gep_payload_after_table_call(self):
+        # Keep the computed slot across the call. The emitted SSA first
+        # scales the record index, then adds the nonzero field offset.
+        caller = self._consumer.replace("@caller(i64 %i)", "@caller(i64 %i, ptr %out, ptr %table.slot)")
+        caller = caller.replace("  ret i32 %r", """  store ptr %slot, ptr %out
+  store i32 %r, ptr %table.slot
+  ret i32 %r""")
+        for value in ("2", "poison"):
+            producer = self._producer.replace("ret i32 2", "ret i32 " + value)
+            report, _ = self._run_scc({"a.ll": caller, "b.ll": producer}, "--memory", replay=True)
+            row = next(r for r in report["rows"] if r["name"] == "caller")
+            site, = row["sites"]
+            self.assertEqual((site["index"], len(site["targets"])), (2, 2))
+            if value == "poison":
+                self.assertNotIn("return_stores", row)
+            else:
+                self.assertTrue(row["return_stores"]["relevant"])
+                self.assertTrue({"slot", "table.slot.", "r"} <= set(row["return_stores"]["sources"]))
+
+    def test_quoted_table_gep_keeps_existing_replay(self):
+        extra = '  %"aux slot" = getelementptr [2 x %record], ptr @ops, i64 0, i64 %i, i32 1\n'
+        caller = self._consumer.replace("  %slot =", extra + "  %slot =")
+        report, _ = self._run_scc({"a.ll": caller, "b.ll": self._producer}, "--memory", replay=True)
+        row = next(r for r in report["rows"] if r["name"] == "caller")
+        self.assertIn('"aux slot"', row["return_stores"]["sources"])
+
+    def test_gep_returned_to_store(self):
+        source = self._header + """
+define internal ptr @offset(ptr %p, i32 %i) {
+entry:
+  %q = getelementptr i8, ptr %p, i32 %i
+  ret ptr %q
+}
+define void @save(ptr %p, i32 %i, ptr %out) {
+entry:
+  %r = call ptr @offset(ptr %p, i32 %i)
+  store ptr %r, ptr %out
+  ret void
+}
+"""
+        for index in ("%i", "poison"):
+            unit = source.replace("ptr %p, i32 %i\n", "ptr %p, i32 " + index + "\n")
+            report, _ = self._run_scc({"offset.ll": unit}, "--memory", replay=True)
+            rows = {r["name"]: r for r in report["rows"]}
+            self.assertIn("definition_sha256", rows["offset"])
+            self.assertEqual("return_stores" in rows["save"], index == "%i")
+            self.assertNotIn("defined_stores", rows["save"])
+
     def test_external_table_preserves_distinct_targets_through_select(self):
         consumer = self._consumer.replace("%r = call i32 %fn()", """%c = icmp eq i64 %i, 0
   %selected = select i1 %c, ptr %fn, ptr @callback

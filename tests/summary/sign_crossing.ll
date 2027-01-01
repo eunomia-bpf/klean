@@ -5,7 +5,7 @@ declare i8 @llvm.umax.i8(i8, i8)
 
 ; Source interval [126, 129] straddles the i8 sign bit: 126 and 127 are
 ; non-negative, 128 and 129 are negative. Sign-extending to i16 therefore
-; reaches both the low word (126, 127) and the high word (65407..65408).
+; reaches both the low word (126, 127) and the high word (65408..65409).
 define internal i16 @cross_sign(i8 %x) {
 entry:
   %capped = call i8 @llvm.umin.i8(i8 %x, i8 129)

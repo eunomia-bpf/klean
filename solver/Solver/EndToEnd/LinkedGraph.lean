@@ -179,6 +179,50 @@ def accept (pc : Nat) (xs : Block) : Bool :=
   (!xs.isEmpty && decide (pc + xs.flatten.length ≤ 2^64)) &&
     checkTable (layout (BitVec.ofNat 64 pc) xs)
 
+/-- Enter a graph with the current CPU and store, including flags set by a predecessor. -/
+theorem goodAt {s : State p} {pc : Nat} {xs : Block}
+    (ok : accept pc xs = true) (ram : s.memory = mirror (cpu s i).mem)
+    (live : (cpu s i).stopped = false) (atPC : (cpu s i).rip = BitVec.ofNat 64 pc)
+    (hit : X64.fetch (cpu s i) xs.flatten.length = xs.flatten) :
+    Good (layout (BitVec.ofNat 64 pc) xs) s i := by
+  change fetch (cpu s i).mem (cpu s i).rip xs.flatten.length = xs.flatten at hit
+  rw [atPC] at hit
+  refine ⟨ram, (Bool.and_eq_true_iff.mp ok).2, windows (c := cpu s i) hit,
+    fun _ => ⟨live, ?_⟩⟩
+  rw [atPC]
+  cases xs with
+  | nil => simp [accept] at ok
+  | cons x tail => exact boundary_iff.mpr ⟨x, List.mem_cons_self ..⟩
+
+/-- The invariant covers every finite prefix, including repeated visits to a node. -/
+theorem Good.steps {s t : State p} {tr : Trace} (ok : Good g s i)
+    (path : Steps (machine p i g true) s tr t) :
+    Steps (machine p i g false) s (mapTrace some tr) t ∧
+    (cpu t i).mem = (cpu s i).mem ∧ t.memory = s.memory := by
+  induction path with
+  | refl => exact ⟨.refl _, rfl, rfl⟩
+  | step first _ ih =>
+    obtain ⟨next, mem, ram, lifted⟩ := advance ok first
+    obtain ⟨rest, mem', ram'⟩ := ih next
+    exact ⟨.step lifted rest, mem'.trans mem, ram'.trans ram⟩
+
+/-- A nonempty continuation at the actual instruction pointer. A back edge
+requires no bound on the number of steps taken before the next transfer. -/
+def Runs (s : State p) (i : CpuId) (pc : Nat) (xs : Block) : Prop :=
+  let g := layout (BitVec.ofNat 64 pc) xs
+  code s i ≠ [] ∧ ContractSatisfied (machine p i g true) s (contract p i g) ∧
+  ∀ tr t, Steps (machine p i g true) s tr t →
+    Steps (machine p i g false) s (mapTrace some tr) t ∧
+    (cpu t i).mem = (cpu s i).mem ∧ t.memory = s.memory
+
+theorem runs {s : State p} {pc : Nat} {xs : Block}
+    (ok : accept pc xs = true) (ram : s.memory = mirror (cpu s i).mem)
+    (live : (cpu s i).stopped = false) (atPC : (cpu s i).rip = BitVec.ofNat 64 pc)
+    (hit : X64.fetch (cpu s i) xs.flatten.length = xs.flatten)
+    (more : code s i ≠ []) : Runs s i pc xs := by
+  have good := goodAt ok ram live atPC hit
+  exact ⟨more, verified good, fun _ _ => good.steps⟩
+
 open Solver.Machine.Image in
 def Receipt (pc : Nat) (raw : List UInt8) (xs : Block) : Prop :=
   xs ≠ [] ∧ xs.flatten = raw.map UInt8.toBitVec ∧
@@ -198,30 +242,20 @@ theorem replay {pc : Nat} {raw : List UInt8} {xs : Block}
     (ok : accept pc xs = true) (bytes : xs.flatten = raw.map UInt8.toBitVec) :
     Receipt pc raw xs := by
   have ne : xs ≠ [] := by intro h; simp [accept, h] at ok
-  simp only [accept, Bool.and_eq_true, decide_eq_true_eq] at ok
+  obtain ⟨⟨_, bound⟩, _⟩ := Bool.and_eq_true_iff.mp ok |>.imp_left Bool.and_eq_true_iff.mp
   refine ⟨ne, bytes, ?_⟩
   intro p s i start g
   have hit : X64.fetch (cpu start i) xs.flatten.length = xs.flatten := by
     simp only [start, entry, cpu_install]
-    exact fetched _ _ _ ok.1.2
+    exact fetched _ _ _ (of_decide_eq_true bound)
   have atPC : (cpu start i).rip = BitVec.ofNat 64 pc := by
     simp only [start, entry, cpu_install]
-  have image := hit
-  change Solver.Isa.Jit.Expansion.X64.fetch (cpu start i).mem (cpu start i).rip
-    xs.flatten.length = xs.flatten at image
-  rw [atPC] at image
   have good : Good g start i := by
-    refine ⟨?_, ok.2, windows (c := cpu start i) image, fun _ => ?_⟩
+    apply goodAt ok _ _ atPC hit
     · simp only [start, entry, cpu_install]; rfl
-    · simp only [start, entry, cpu_install, g]
-      cases xs with
-      | nil => contradiction
-      | cons x tail => exact ⟨rfl, boundary_iff.mpr ⟨x, List.mem_cons_self ..⟩⟩
+    · simp only [start, entry, cpu_install]; rfl
   refine ⟨verified good, ?_, ?_⟩
-  · intro tr t path
-    obtain ⟨_, graph, _, rfl⟩ := (simulation p i g).sound_steps path
-      (s₂ := start) ⟨good, rfl⟩
-    exact graph
+  · exact fun _ _ path => (good.steps path).1
   · intro file img parsed w before
     rw [bytes, List.length_map] at hit
     rw [((load_loaded (parse_check parsed) before).sealed _).fetch_eq w]

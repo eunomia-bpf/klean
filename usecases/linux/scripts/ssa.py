@@ -66,14 +66,19 @@ def read_only_candidate(fn, *, calls=False):
                 for _, ins in blocks))
 
 
+def barrier(ins):
+    """Mirror SSA.external: a blank assembly template executes no instruction."""
+    return ins["op"] == "call_asm" and all(c in " \t\r\n" for c in ins["text"])
+
+
 def external_call(ins):
     """A call with no scalar evaluator: only the returning-call machine resumes it."""
-    return ins["op"] == "call" and "checked" not in ins and not intrinsic(ins)
+    return barrier(ins) or ins["op"] == "call" and "checked" not in ins and not intrinsic(ins)
 
 
 def may_return(ins):
     """Mirror SSA.external: inline assembly and intrinsics act for the caller."""
-    return (external_call(ins) and
+    return barrier(ins) or (external_call(ins) and
             bool(ins.get("indirect") or not (ins.get("callee") or "llvm.").startswith("llvm.")))
 
 
@@ -271,7 +276,9 @@ def candidates(work, build, pack, inventory):
             out = StringIO()
             extract.emit_lean_fn(out, fn)
             definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-            if not marker or any(extract.asm_sites(fn)):
+            # Only a proposal that passed the barrier admission may carry sites.
+            if not marker or not all(barrier(i) for _, ins in fn["blocks"]
+                                     for i in ins if "site" in i):
                 raise ValueError("unexpected assembly in SSA replay: " + key)
             if "Instr.extram " in definition:
                 continue

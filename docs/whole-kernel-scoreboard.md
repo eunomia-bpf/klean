@@ -519,8 +519,8 @@ each instruction and every outgoing edge, including back edges, against
 the emitted function. An overwrite drops the old fact unless the new
 value is proved concrete. The sweep skips bodies with inline assembly,
 unsupported transfers or unresolved aggregate offsets. It gives no credit for
-branches whose selectors depend on unproved results such as an external
-return value or a loop-carried phi.
+branches whose selectors depend on an intrinsic without a scalar evaluator. Selectors that depend on a callee's result are conditional
+on [the call-result contract](#selectors-over-callee-results).
 
 `View.frameLift_sound` lifts the register invariant to the selected CPU.
 For 1,676 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
@@ -602,6 +602,39 @@ proposed. Checked arithmetic is an instruction rather than a call here.
 To check the proposals from the emitted function to the kernel, run
 `python3 tests/extractor/test_dispatch_sweep.py` after `lake build`.
 
+#### Selectors through phis
+
+A certificate lists, per block, the phi results it relies on. Every edge into
+the block, back edges included, must give each of them a definite input, and
+the entry block may list none.
+[Dispatch.verifiedJoins](../solver/Solver/EndToEnd/Dispatch.lean) and its
+returning and call-result forms carry this through execution. An `unreachable`
+terminator has no selector, so its block is admitted. Reaching it is outside
+this property.
+
+A replay over the emitted functions of the minimal build had the kernel accept
+4,159 selector proposals with no failed batch, up from 3,569. The closed count
+rose from 298 to 332. As below, this replay skipped the inventory identity
+check, so the tables here keep their earlier counts.
+
+#### Selectors over callee results
+
+[Dispatch.verifiedDefinedCalls](../solver/Solver/EndToEnd/Dispatch.lean)
+covers selectors computed from the result of a direct or indirect call to a
+function that is not an LLVM intrinsic. The returning machine accepts any
+register state on return, so no contract over it can promise a word. The
+theorem instead takes any machine whose steps refine the returning machine and
+asks for `ContractSatisfied` on two guarantees: a return into a named result
+leaves a word there, and, where needed, loads do too. `answering_answers` and
+`answering_returns` show that the call premise holds on the restricted machine
+and that a pending call can still return there. Every such certificate is
+conditional. It does not show that any callee in this build meets the premise.
+
+A replay over the emitted functions of the minimal build had the kernel accept
+3,569 selector proposals with no failed batch. Of these, 1,580 rest on the
+call premise, 813 of them also on the load premise. The closed count is 298.
+The replay skipped the inventory identity check of the full sweep, so the
+tables here keep their earlier counts.
 ### Write exclusion through direct callees
 
 [CallGraph.ReadOnly.verified](../solver/Solver/CallGraph/ReadOnly.lean)

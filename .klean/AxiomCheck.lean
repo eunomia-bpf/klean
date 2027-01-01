@@ -46,6 +46,7 @@ import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
+import Solver.Certificate.TestByte
 import Solver.EndToEnd.ReadOnly
 import Solver.EndToEnd.StepBound
 import Solver.EndToEnd.DefinedStores
@@ -117,9 +118,10 @@ import EnvSpec.Flow
 import EnvSpec.FlowScan
 import Solver.ThirdParty
 import Solver.Binary
-import Solver.Binary.Save
 import Solver.Binary.Import
 import Solver.Binary.Move
+import Solver.Binary.Restore
+import Solver.Binary.Save
 import Solver.Certificate.FlowOwnership
 import Solver.Certificate.RipLea
 import Solver.Llvm.Symbolic.Call
@@ -493,6 +495,9 @@ open Lean
     ``Solver.EndToEnd.Instruction.verified,
     ``Solver.EndToEnd.Instruction.replay,
     ``Solver.EndToEnd.Instruction.Verified.discharge,
+    ``Solver.Certificate.TestByte.checked,
+    ``Solver.Certificate.TestByte.condition,
+    ``Solver.Certificate.TestByte.replay,
     ``Solver.EndToEnd.ReadOnly.verified,
     ``Solver.EndToEnd.ReadOnly.Verified.discharge,
     ``Solver.EndToEnd.StepBound.erasure,
@@ -1426,6 +1431,10 @@ open Lean
     ``Solver.Binary.Transfer.Forward.linkedCopy,
     ``Solver.Binary.Transfer.Move.execute,
     ``Solver.Binary.Transfer.Move.linked,
+    ``Solver.Binary.Restore.adjust,
+    ``Solver.Binary.Restore.restore,
+    ``Solver.Binary.Restore.execute,
+    ``Solver.Binary.Restore.linked,
     ``Solver.Binary.Save.frame,
     ``Solver.Binary.Save.readWord,
     ``Solver.Binary.Save.execute,
@@ -1523,6 +1532,7 @@ run_cmd do
   let env ← getEnv
   let cs : List Name := [
     ``Klean.Llvm.Symbolic.Closed.scalar_sound,
+    ``Klean.Llvm.Symbolic.Closed.transfer_sound,
     ``Klean.Llvm.Symbolic.Closed.walk_sound,
     ``Klean.Llvm.Symbolic.Closed.Ordered.discharges,
     ``Klean.Llvm.Symbolic.Closed.Ordered.returns,

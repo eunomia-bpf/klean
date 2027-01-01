@@ -42,9 +42,9 @@ class Span:
                 return None
         return result
 
-    def may_ones(self):
-        """Keep the common high bits and allow every lower bit to vary."""
-        return self.lo | ((1 << (self.lo ^ self.hi).bit_length()) - 1)
+    def varying_bits(self):
+        """All bits below the common prefix can vary inside the interval."""
+        return (1 << (self.lo ^ self.hi).bit_length()) - 1
 
     def signed(self, width):
         sign = 1 << (width - 1)
@@ -83,11 +83,20 @@ def read(env, value, width):
 
 def binary(op, flags, width, left, right):
     a, b = left.clip(width), right.clip(width)
-    if op == "and" and b.lo == b.hi:
-        # Bits outside the possible-one mask vanish.
-        return Span(0, min(a.hi, b.hi))
-    if op == "or" and not (a.may_ones() & b.may_ones()) and a.hi + b.hi < 1 << width:
-        return Span(a.lo + b.lo, a.hi + b.hi)
+    if op in ("and", "or", "xor"):
+        va, vb = a.varying_bits(), b.varying_bits()
+        if op == "xor":
+            base, varying = a.lo ^ b.lo, va | vb
+            return Span(base & ~varying, base | varying)
+        must_a, must_b = a.lo & ~va, b.lo & ~vb
+        may_a, may_b = a.lo | va, b.lo | vb
+        if op == "and":
+            return Span(must_a & must_b, min(a.hi, b.hi, may_a & may_b))
+        if not (may_a & may_b) and a.hi + b.hi < 1 << width:
+            return Span(a.lo + b.lo, a.hi + b.hi)
+        if flags.get("disjoint"):
+            return None
+        return Span(max(a.lo, b.lo, must_a | must_b), may_a | may_b)
     sign = 1 << (width - 1)
     x, y = a.signed(width), b.signed(width)
     if op == "add" and a.hi + b.hi < 1 << width:
@@ -119,8 +128,6 @@ def binary(op, flags, width, left, right):
                 (max(a.hi, upper) < sign and (op == "shl" or b.hi < sign))):
             return WORD
     if op in ("add", "sub", "mul") and not wrap:
-        return WORD
-    if op in ("and", "xor") or (op == "or" and not flags.get("disjoint")):
         return WORD
     if b.hi < width and ((op == "shl" and not wrap) or
                          (op in ("ashr", "lshr") and not flags.get("exact"))):

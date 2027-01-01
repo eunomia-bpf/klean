@@ -1,4 +1,5 @@
 """After lake build, run python3 -m unittest discover -s tests/extractor."""
+from collections import Counter
 import json
 from pathlib import Path
 import subprocess
@@ -129,6 +130,70 @@ class DischargeTest(unittest.TestCase):
         for row, expected in zip(index[:4], ("0f011e", "0f0116", "0f010e", "0f0106"), strict=True):
             self.assertEqual(report["instructions"][row["instruction"]]["bytes"], expected)
             self.assertEqual(row["cfg"][0]["compiler_barrier"], expected == "0f011e")
+
+    def test_byte_conditions(self):
+        template = ('%r = call i8 asm sideeffect "testb $2,$1", '
+                    '"={@ccnz},*m,i,~{memory},~{dirflag},~{fpsr},~{flags}"(ptr elementtype(i8) %p, i32 128)')
+        first, = extract(template)
+        rows = [first, *extract(template.replace("@ccnz", "@ccz"))]
+        rows += [extract(template.replace("128", str(v)))[0] for v in (0, 3, 255)]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], len(rows))
+            self.assertEqual(report["coverage"]["ClosedForProperty"], 0)
+            self.assertEqual(report["machine"]["residual"], ["binaryBinding"])
+            self.assertNotEqual(index[0]["instruction"], index[1]["instruction"])
+            for i, (row, mask) in enumerate(zip(index, (128, 128, 0, 3, 255), strict=True)):
+                self.assertEqual(row["binary_binding"], "MissingBinaryBinding")
+                self.assertTrue(row["compiler_barrier"])
+                proof = report["instructions"][row["instruction"]]
+                self.assertEqual(proof["bytes"], f"f606{mask:02x}")
+                self.assertEqual(proof["condition"], "z" if i == 1 else "nz")
+                self.assertEqual(proof["machine_effect"], row["machine_effect"])
+                self.assertEqual(proof["machine_lemma"], "Solver.Certificate.TestByte.replay")
+            # Check both theorem types even though the machine code is identical.
+            source = (work / "Asm0.lean").read_text()
+            for row, nz in zip(index[:2], ("true", "false"), strict=True):
+                source += f"""
+example (selectKey : EnvSpec.Asm.Key → Bool) :
+    Solver.Certificate.TestByte.Receipt [0xf6, 6, 128] .rsi 0 128 {nz} selectKey :=
+  {row["machine_effect"]} selectKey
+"""
+            subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
+                           cwd=ROOT, input=source, text=True, check=True)
+            with patch.object(sys, "path", [str(ROOT / "usecases/linux/scripts"), *sys.path]):
+                import cache
+                import instructions
+            name, case = instructions.direct(first, index[0])
+            report["instructions"][name]["condition"] = "z"
+            with self.assertRaisesRegex(ValueError, "TEST condition mismatch"):
+                instructions.replay({name: case}, Counter([name]), report, work / "lock", cache)
+            # Good opcode and address, but the opposite end of the signed byte range.
+            wrong = D.PRELUDE + D.certificate(case, bytes.fromhex("f6067f"), "wrongMask")
+            result = subprocess.run(["lake", "env", "lean", "-j2", "--stdin"], cwd=ROOT,
+                                    text=True, input=wrong, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("wrongMaskBytes", result.stdout)
+
+        rejected = []
+        for change in (dict(text="testb $1,$2"), dict(text="testw $2,$1"), dict(callbr=True),
+                       dict(text="lock; testb $2,$1"), dict(text="testb $2,$1; nop"),
+                       dict(signature="i32"), dict(result=None), dict(flags=["inteldialect"]),
+                       dict(constraints=first["constraints"].replace("@ccnz", "@ccc")),
+                       dict(constraints=first["constraints"].replace("*m,i", "i,*m")),
+                       dict(clobbers=[]), dict(triple="x86_64-unknown-linux-gnux32"),
+                       dict(operands=["ptr elementtype(i16) %p", "i32 1"]),
+                       *(dict(operands=[first["operands"][0], "i32 " + v]) for v in ("-1", "256", "%v"))):
+            site = dict(first, **change)
+            self.assertIsInstance(D.lower(site), str, change)
+            rejected.append(site)
+        with tempfile.TemporaryDirectory() as tmp:
+            report = D.discharge(map(json.dumps, rejected), Path(tmp), "llvm-mc")
+            self.assertEqual(report["counts"]["PrivAsmTCB"], len(rejected))
 
     def test_repeat_store(self):
         rows = []

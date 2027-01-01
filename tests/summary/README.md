@@ -41,13 +41,20 @@ in [1, 31]. Its caller uses that value as a shift count and its remainder
 modulo 32 as a nonzero divisor. The separate `remainder` function returns
 a value in [0, 31], enough to justify a shift even for an arbitrary dividend.
 
-For OR, the bits above the highest difference between interval endpoints
-are fixed. The mask allows the differing bit and every lower bit to be
-set, including bits clear at both endpoints. If these masks are disjoint
-and the upper sum fits, replay checks the `disjoint` promise and bounds the
-result by adding the interval endpoints. This also refines plain OR.
-Overlapping masks keep plain OR defined without a bound and leave
-`or disjoint` unproved.
+For AND, OR and XOR, the bits above the highest difference between
+interval endpoints are fixed. Every lower bit may vary, even if the
+endpoints agree on it. AND intersects the required and possible masks
+and caps the result at both input upper bounds. Plain OR unions each
+pair of masks and keeps both input lower bounds. If the possible masks
+are disjoint and the upper sum fits, replay uses the tighter sum of
+intervals for either OR form. Overlap leaves `or disjoint` unproved.
+
+XOR fixes each bit where both inputs are fixed. For example, XOR of
+`[12,15]` and `[10,11]` cancels bit 3 and keeps bit 2 set, yielding
+`[4,7]`. The caller can use that result as both an eight-bit shift count
+and a nonzero divisor. Run `python3 tests/summary/bitwise.py` to replay
+all three operations across calls and reject stale return bounds,
+poison operands and a false disjointness promise.
 
 Search first tries arbitrary external replies. When a selector needs a call
 result, the solver checks the scalar ABI, layout and linkage, then includes

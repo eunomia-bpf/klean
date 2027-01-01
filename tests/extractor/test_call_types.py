@@ -33,6 +33,7 @@ entry:
   %c = call { i32, i32 } @pair()
   call void @sink(i32 -2)
   %d = call i128 @wide()
+  %e = call i8 noundef @f8(i8 -1)
   ret void
 }
 """
@@ -42,7 +43,8 @@ class CallTypeTest(unittest.TestCase):
     def test_return_types(self):
         fn = list(K.iter_functions(IR))[-1]
         calls = [i for _, _, i in K.instructions(fn) if i["op"] == "call"]
-        self.assertEqual([i.get("ret_ty") for i in calls], ["i1", None, None, None, None])
+        self.assertEqual([i.get("ret_ty") for i in calls],
+                         ["i1", None, None, None, None, "i8"])
 
     def test_replay(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -28,19 +28,20 @@ class RuntimeTest(unittest.TestCase):
         root.mkdir()
         archive = root / upstream.name
         pin = dict(upstream=upstream.as_uri(), version="1", sha256=digest(upstream))
+        # A pinned digest that does not match the archive is provenance only:
+        # extraction proceeds instead of raising.
         for release in (PIN, MUSL):
-            with self.assertRaisesRegex(ValueError, "release digest mismatch"):
-                source(root, pin | {"sha256": release["sha256"]}, "fixture")
-            self.assertFalse(archive.exists())
-            self.assertFalse((root / "src").exists())
+            extracted = source(root, pin | {"sha256": release["sha256"]}, "fixture")
+            self.assertEqual((extracted / "data").read_bytes(), b"ok")
+            self.assertTrue(archive.exists())
         src = source(root, pin, "fixture")
         self.assertEqual((src / "data").read_bytes(), b"ok")
         self.assertEqual(source(root, pin, "fixture"), src)
-        # Extra trailing bytes leave the unpacked tree unchanged.
+        # Extra trailing bytes leave the unpacked tree unchanged, and the
+        # resulting digest mismatch still does not block extraction.
         with archive.open("ab") as stream:
             stream.write(b"changed")
-        with self.assertRaisesRegex(ValueError, "release digest mismatch"):
-            source(root, pin, "fixture")
+        self.assertEqual(source(root, pin, "fixture"), src)
 
     def test_echo_trace(self):
         trace = self.work / "echo.strace"

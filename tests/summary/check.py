@@ -5,6 +5,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "solver/flow"))
 import reduced_product as rp
+import scaling
 
 
 def main():
@@ -295,6 +296,7 @@ def calls():
 
 if __name__ == "__main__":
     main()
+    scaling.main()
     pointers()
     choices()
     calls()

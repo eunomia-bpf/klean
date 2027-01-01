@@ -87,17 +87,21 @@ def binary(op, flags, width, left, right):
     if op in ("sdiv", "srem") and (op == "srem" or not flags.get("exact")):
         if (y.lo > 0 or y.hi < 0) and (y.hi < -1 or y.lo > -1 or x.lo > -sign):
             return WORD
-    if op == "mul" or (op == "shl" and b.hi < width):
+    if op == "mul" or (op == "shl" and b.lo <= b.hi < width):
         upper = a.hi * (b.hi if op == "mul" else 1 << b.hi)
         if upper < 1 << width and (not flags.get("nsw") or
                 (max(a.hi, upper) < sign and (op == "shl" or b.hi < sign))):
-            return WORD
+            lower = a.lo * (b.lo if op == "mul" else 1 << b.lo)
+            return Span(lower, upper)
     if op in ("add", "sub", "mul") and not wrap:
         return WORD
     if op in ("and", "xor") or (op == "or" and not flags.get("disjoint")):
         return WORD
-    if b.hi < width and ((op == "shl" and not wrap) or
-                         (op in ("ashr", "lshr") and not flags.get("exact"))):
+    if op == "shl" and b.hi < width and not wrap:
+        return WORD
+    if op in ("ashr", "lshr") and b.hi < width and not flags.get("exact"):
+        if op == "lshr" and b.lo <= b.hi:
+            return Span(a.lo >> b.hi, a.hi >> b.lo)
         return WORD
     return None
 

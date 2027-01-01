@@ -64,6 +64,16 @@ class Span:
             return Span(self.lo - 2 * sign, self.hi - 2 * sign)
         return Span(-2 * sign, 2 * sign)
 
+    @staticmethod
+    def from_signed(lo, hi, width):
+        """Map in-range signed endpoints back to one unsigned interval."""
+        if lo >= 0:
+            return Span(lo, hi)
+        modulus = 1 << width
+        if hi < 0:
+            return Span(lo + modulus, hi + modulus)
+        return Span(0, modulus - 1)
+
 
 WORD = Span()
 # Both zero-count intrinsics can produce poison on zero.
@@ -120,7 +130,6 @@ def binary(op, flags, width, left, right):
         if flags.get("nuw"):
             return None
         return Span(lo - modulus, hi - modulus) if lo >= modulus else WORD
-    wrap = flags.get("nsw") or flags.get("nuw")
     if op == "sub" and (not flags.get("nuw") or b.hi <= a.lo):
         if not flags.get("nsw") or (-sign <= x.lo - y.hi and x.hi - y.lo < sign):
             if b.hi <= a.lo:
@@ -155,15 +164,28 @@ def binary(op, flags, width, left, right):
             if magnitude.lo == 0:
                 return WORD
             return Span((1 << width) - magnitude.hi, (1 << width) - magnitude.lo)
-    if op == "mul" or (op == "shl" and b.lo <= b.hi < width):
-        upper = a.hi * (b.hi if op == "mul" else 1 << b.hi)
-        if upper < 1 << width and (not flags.get("nsw") or
-                (max(a.hi, upper) < sign and (op == "shl" or b.hi < sign))):
-            lower = a.lo * (b.lo if op == "mul" else 1 << b.lo)
-            return Span(lower, upper)
-    if op in ("sub", "mul") and not wrap:
-        return WORD
-    if op == "shl" and b.hi < width and not wrap:
+    if op == "mul":
+        upper = a.hi * b.hi
+        if flags.get("nuw") and upper >= 2 * sign:
+            return None
+        # Clip the signed hull of a sign-crossing operand before taking
+        # the four products. The extrema need not be on the diagonal.
+        products = [i * j for i in (max(-sign, x.lo), min(sign - 1, x.hi))
+                    for j in (max(-sign, y.lo), min(sign - 1, y.hi))]
+        lo, hi = min(products), max(products)
+        fits = -sign <= lo and hi < sign
+        if flags.get("nsw") and not fits:
+            return None
+        if upper < 2 * sign:
+            return Span(a.lo * b.lo, upper)
+        if not fits:
+            return WORD
+        return Span.from_signed(lo, hi, width)
+    if op == "shl" and b.lo <= b.hi < width:
+        upper = a.hi << b.hi
+        if upper < 1 << width and (not flags.get("nsw") or max(a.hi, upper) < sign):
+            return Span(a.lo << b.lo, upper)
+    if op == "shl" and b.hi < width and not (flags.get("nsw") or flags.get("nuw")):
         return WORD
     if op in ("ashr", "lshr") and b.hi < width and not flags.get("exact"):
         if b.lo > b.hi:
@@ -321,11 +343,7 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                 else:
                     lo = max(-sign, limit(a.lo, b.lo))
                     hi = min(sign - 1, limit(a.hi, b.hi))
-                if lo >= 0:
-                    return Span(lo, hi)
-                if hi < 0:
-                    return Span(lo + 2 * sign, hi + 2 * sign)
-                return Span(0, 2 * sign - 1)
+                return Span.from_signed(lo, hi, width)
     if "pointer_bits" in ins:
         src, dst = (int(extract.iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))
         value = read(env, ins["v"], src)

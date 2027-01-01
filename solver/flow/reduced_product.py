@@ -589,7 +589,7 @@ def join(a, b, thresholds=()):
     return merged
 
 
-def infer(fn, calls=None, results=None, *, selectors=True, stores=False):
+def infer(fn, calls=None, results=None, *, selectors=True, stores=False, parameters=None):
     calls = calls or {}
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
@@ -617,7 +617,9 @@ def infer(fn, calls=None, results=None, *, selectors=True, stores=False):
     live = live_inputs(blocks, stores=stores)
     index = {l: i for i, l in enumerate(blocks)}
     start = ("", "entry")
-    initial = {n: WORD for n in fn["pnames"] if n in live["entry"]}
+    if parameters is None:
+        parameters = fn["pnames"]
+    initial = {n: WORD for n in parameters if n in live["entry"]}
     cuts = {start: initial}
     pending = deque([start])
     queued = {start}
@@ -656,6 +658,8 @@ def infer(fn, calls=None, results=None, *, selectors=True, stores=False):
         if image == cuts or iteration == len(blocks):
             break
         cuts = image
+    if not selectors and results is None and not stores:
+        return cuts
     returns = (int(extract.iw(fn["ret"])), results) if results is not None else None
     for (pred, label), env in cuts.items():
         if transfer(blocks[label], pred, fn.get("entry_slot"), env, calls,
@@ -665,15 +669,16 @@ def infer(fn, calls=None, results=None, *, selectors=True, stores=False):
 
 
 def store_plan(fn):
-    """No facts about returned words, including indirect calls and loads."""
+    """Check explicit stores even across arbitrary replies.
+
+    Unhandled intrinsics and assembly lower to calls. Transfer forgets
+    their results, just as it forgets loads. Keep range attributes out
+    because lowering a scalar intrinsic can lose a poison condition.
+    """
     if not any(i["op"] == "store" for _, _, i in extract.instructions(fn)):
         return None
-    for _, _, ins in extract.instructions(fn):
-        if ("site" in ins or "call_ranges" in ins or
-                (ins["op"] == "call" and (ins.get("callee") or "").startswith("llvm.")
-                 and "checked" not in ins and not TOTAL_INTRINSIC.fullmatch(ins["callee"])
-                 and not ZERO_COUNT.fullmatch(ins["callee"]))):
-            return None
+    if any("call_ranges" in i for _, _, i in extract.instructions(fn)):
+        return None
     cuts = infer(fn, selectors=False, stores=True)
     if cuts is None:
         return None
@@ -681,7 +686,8 @@ def store_plan(fn):
 
 
 def store_report(total, count):
-    return dict(property="no poison shared store requests by the caller, excluding callee writes",
+    return dict(property="no poison shared store requests from explicit SSA stores, "
+                         "excluding writes inside calls and assembly",
                 unit="emitted SSA function with matching argument count",
                 machine="Solver.EndToEnd.Dispatch.returning",
                 theorem="Klean.Llvm.Reduced.verifiedStores",
@@ -698,15 +704,13 @@ def bound(s):
     return "none" if s.hi is None else f"some ⟨{s.lo}, {s.hi}⟩"
 
 
-def certificate(cuts):
-    def binding(name, s):
-        return f"({json.dumps(name[1:])}, {bound(s)})"
+def cutpoint(p, label, env):
+    values = ", ".join(f"({json.dumps(n[1:])}, {bound(s)})" for n, s in sorted(env.items()))
+    return f"⟨{json.dumps(p)}, {json.dumps(label)}, [{values}]⟩"
 
-    rows = []
-    for (p, l), env in sorted(cuts.items()):
-        values = ", ".join(binding(n, s) for n, s in sorted(env.items()))
-        rows.append(f"⟨{json.dumps(p)}, {json.dumps(l)}, [{values}]⟩")
-    return "[" + ", ".join(rows) + "]"
+
+def certificate(cuts):
+    return "[" + ", ".join(cutpoint(p, l, env) for (p, l), env in sorted(cuts.items())) + "]"
 
 
 HEADER = """import Solver.Llvm.ReducedProduct

@@ -97,10 +97,6 @@ def Mem.hasPoison (m : Mem) (b ofs w : Nat) : Bool :=
   | some blk => ((blk.poison.drop ofs).take w).any id
   | none => false
 
-/-- Round `x` up to a multiple of `a` (identity for `a = 0`). -/
-def alignTo (x a : Nat) : Nat :=
-  if a = 0 then x else ((x + a - 1) / a) * a
-
 /-- Nesting depth of a type's aggregate/array structure (termination measure). -/
 def tyDepth (t : Ty) : Nat :=
   match t with
@@ -114,6 +110,16 @@ where
   | [] => 0
   | f :: rest => Nat.max (tyDepth f) (tyDepthList rest)
 
+/-- Round `x` up to a multiple of `a` (identity for `a = 0`). -/
+def alignTo (x a : Nat) : Nat :=
+  if a = 0 then x else ((x + a - 1) / a) * a
+
+/-- ABI alignment of an integer stored in `bytes` bytes under the x86-64 data
+layout: the next power of two, at most 16. -/
+def intAlign (bytes : Nat) : Nat :=
+  if bytes ≤ 1 then 1 else if bytes ≤ 2 then 2 else if bytes ≤ 4 then 4
+  else if bytes ≤ 8 then 8 else 16
+
 /-- Byte size and alignment of a type under the x86-64 System V layout
 (pointers 8 bytes, structures padded to their largest member alignment).
 Total: recursion is bounded by the type's nesting depth. -/
@@ -124,7 +130,7 @@ def layoutAux (fuel : Nat) (t : Ty) : Nat × Nat :=
     match t with
     | .void => (0, 1)
     | .i 0 => (0, 1)
-    | .i w => ((w + 7) / 8, alignTo ((w + 7) / 8) 1)
+    | .i w => ((w + 7) / 8, intAlign ((w + 7) / 8))
     | .ptr => (8, 8)
     | .arr len elem =>
         let (s, a) := layoutAux fuel' elem
@@ -139,12 +145,15 @@ where
     | [] => (off, maxA)
     | f :: rest =>
         let (s, a) := layoutAux fuel' f
-        layoutFields fuel' rest (alignTo off a + s) (Nat.max maxA a)
+        layoutFields fuel' rest (alignTo off a + alignTo s a) (Nat.max maxA a)
 
 def layout (t : Ty) : Nat × Nat := layoutAux (tyDepth t + 1) t
 
 def typeSize (t : Ty) : Nat := (layout t).1
 def typeAlign (t : Ty) : Nat := (layout t).2
+/-- Distance between adjacent objects of this type. `typeSize` is the number of
+bytes a load or store accesses, which is smaller for `i24`, `i40`, `i48`, `i56`. -/
+def allocSize (t : Ty) : Nat := alignTo (typeSize t) (typeAlign t)
 
 /-- Byte offset of field `idx` inside a struct type (0 for non-aggregates). -/
 def fieldOffsetList (t : Ty) (i : Nat) (fs : List Ty) (off : Nat) : Nat :=
@@ -153,7 +162,7 @@ def fieldOffsetList (t : Ty) (i : Nat) (fs : List Ty) (off : Nat) : Nat :=
   | f :: rest =>
       let (s, a) := layout f
       let start := alignTo off a
-      if i == 0 then start else fieldOffsetList t (i - 1) rest (start + s)
+      if i == 0 then start else fieldOffsetList t (i - 1) rest (start + alignTo s a)
 
 def fieldOffset (t : Ty) (idx : Nat) : Nat :=
   match t with

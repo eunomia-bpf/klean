@@ -1,5 +1,4 @@
 """Call trees bound by the whole-build sweep, checked by the Lean kernel."""
-import fcntl
 import json
 import subprocess
 import sys

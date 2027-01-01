@@ -98,6 +98,45 @@ read:
         checked = "  %pair = call { i64, i1 } @llvm.uadd.with.overflow.i64(i64 %n, i64 1)"
         self.assertEqual(set(plan(load, checked, store)), {"StepBound"})
 
+    def test_shared_memory_cuts(self):
+        body = """
+  %d = freeze i64 3
+  br label %write
+write:
+  %q = udiv i64 42, %d
+  store i64 %q, ptr %p
+  %ptr = inttoptr i64 %d to ptr
+  %nz = icmp ne ptr %ptr, null
+  br i1 %nz, label %done, label %read
+read:
+  %x = load i64, ptr %p
+  br label %done
+done:
+  ret void"""
+        plans = forward.search(function(body))
+        order = plans["AccessOrder"]
+        self.assertTrue(order["shared"])
+        self.assertEqual(order["cuts"], plans["DefinedStores"]["cuts"])
+        self.assertEqual(order["marked"], ("done",))
+        self.assertNotIn('"read"', order["cuts"])
+        self.assertIn("localContracts", forward.statement(0, "f", "AccessOrder", order))
+        for divisor in ("0", "%n"):
+            bad = forward.search(function(body.replace("freeze i64 3", "freeze i64 " + divisor)))
+            self.assertNotIn("DefinedStores", bad)
+            self.assertNotIn("AccessOrder", bad)
+
+    def test_memory_loop_rechecks_widened_edge(self):
+        body = """
+  br label %loop
+loop:
+  %d = phi i1 [ true, %entry ], [ false, %loop ]
+  store i64 1, ptr %p
+  br i1 %d, label %loop, label %read
+read:
+  %x = load i64, ptr %p
+  ret void"""
+        self.assertNotIn("AccessOrder", forward.search(function(body)))
+
     def test_integral_cast(self):
         body = "  %a = ptrtoint ptr %p to i32\n  ret void"
         def emit(layout):

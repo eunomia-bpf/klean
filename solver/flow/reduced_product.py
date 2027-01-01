@@ -299,7 +299,7 @@ def join(a, b, thresholds=()):
     return merged
 
 
-def infer(fn, calls=None, results=None, *, selectors=True):
+def infer(fn, calls=None, results=None, *, selectors=True, parameters=True):
     calls = calls or {}
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
@@ -327,7 +327,7 @@ def infer(fn, calls=None, results=None, *, selectors=True):
     live = live_inputs(blocks)
     index = {l: i for i, l in enumerate(blocks)}
     start = ("", "entry")
-    initial = {n: WORD for n in fn["pnames"] if n in live["entry"]}
+    initial = {n: WORD for n in fn["pnames"] if n in live["entry"]} if parameters else {}
     cuts = {start: initial}
     pending = deque([start])
     queued = {start}

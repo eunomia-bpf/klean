@@ -172,6 +172,20 @@ def pairs(rows):
 def statement(i, fn, key, plan):
     ns = "Solver.EndToEnd." + key
     prop, proof, args = "Verified", "verified", ""
+    if isinstance(plan, dict) and key in ("DefinedStores", "AccessOrder"):
+        defined = key == "DefinedStores" or plan.get("shared", False)
+        order = key == "AccessOrder"
+        policy = reduced_product.Effects(defined, False, plan.get("marked"))
+        goals = []
+        if defined:
+            goals.append(f"Solver.EndToEnd.DefinedStores.Verified {fn} ⟨[], false⟩")
+        if order:
+            goals.append(f"Solver.EndToEnd.AccessOrder.Verified {fn}")
+        proof = "⟨h.1 rfl, h.2 rfl⟩" if defined and order else ("h.1 rfl" if defined else "h.2 rfl")
+        return (f"theorem cert_{i} : {' ∧ '.join(goals)} := by\n"
+                f"  have h := Klean.Llvm.Reduced.localContracts (fn := {fn}) "
+                f"(cuts := {plan['cuts']}) (pol := {policy.policy()}) (by decide +kernel)\n"
+                f"  exact {proof}\n")
     if key == "Dispatch":
         if isinstance(plan, dict):
             return (f"theorem cert_{i} : {ns}.Verified {fn} false := "
@@ -187,8 +201,33 @@ def statement(i, fn, key, plan):
     return f"theorem cert_{i} : {ns}.{prop} {fn}{args} := {ns}.{proof} (by decide +kernel)\n"
 
 
+def memory_plans(fn, plans):
+    ops = {ins["op"] for _, _, ins in extract.instructions(fn)}
+    defined = "DefinedStores" not in plans
+    order = "AccessOrder" not in plans and "load" in ops
+    if "store" not in ops or "call_asm" in ops or not (defined or order):
+        return
+    if any(ins["op"] == "call" and not intrinsic(ins)
+           for _, _, ins in extract.instructions(fn)):
+        return
+    # Entry in both original contracts permits a short argument list.
+    cuts = reduced_product.infer(fn, selectors=False, parameters=False)
+    if cuts is None:
+        return
+    effects = reduced_product.effects(fn, cuts, {})
+    defined = defined and effects.defined
+    marked = effects.marked if order or defined else None
+    if defined or marked is not None:
+        cert = reduced_product.certificate(cuts)
+        if defined:
+            plans["DefinedStores"] = {"cuts": cert}
+        if marked is not None:
+            plans["AccessOrder"] = {"cuts": cert, "marked": marked, "shared": defined}
+
+
 def search(fn):
     plans = solve(fn)
+    memory_plans(fn, plans)
     # A join can lose the predecessor required to interpret a parallel
     # phi copy. Retry those selectors with per-edge word intervals.
     if "Dispatch" not in plans and any(
@@ -233,6 +272,10 @@ def replay(work, build, output):
                 code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")
                 name = f"Input{i}.fn_{extract.lean_symbol(row['name'])}"
                 for key, plan in row["plans"].items():
+                    if key == "DefinedStores" and isinstance(plan, dict):
+                        order = row["plans"].get("AccessOrder")
+                        if isinstance(order, dict) and order.get("shared"):
+                            continue  # localContracts proves both properties
                     code.append(statement(n, name, key, plan))
                     n += 1
             cache.run_lean("".join(code), n, cache.MEMORY_MIB)

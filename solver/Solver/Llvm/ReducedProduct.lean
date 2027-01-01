@@ -1826,6 +1826,23 @@ def interface (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (fn : Fn) (
       (DefinedStores.contract p d b x.cpu fn).guarantee s t
     traceSafe _ := True }
 
+private theorem orderPost (ok : checkPlan fn cs = true)
+    (bits : cs.bits = fn.ret.bits ∨ cs.post = none)
+    (inv : Inv fn cs (s.cpus c).control) (on : cs.policy.ordered.isSome = true) :
+    (AccessOrder.contract p d b c fn).post s := by
+  intro label t step write u path l' z read
+  have late := (selectedEffects ok inv step).1.2 write
+  have after := Reachable.invariant_induction (M := Hardware.machine p d b) (init := t)
+    (Inv := fun s => Inv fn cs (s.cpus c).control ∧ Late cs (s.cpus c).control)
+    ⟨selectedPreserve ok bits inv step, late⟩
+    (by
+      intro y event v h edge
+      refine ⟨preserve ok bits h.1 edge, ?_⟩
+      rcases SSA.frame edge c with same | cpu
+      · rw [same]; exact h.2
+      exact ((selectedEffects ok h.1 cpu).1.1 on h.2).2) u path
+  exact ((selectedEffects ok after.1 read).1.1 on after.2).1
+
 theorem interface_valid (ok : checkPlan fn cs = true) (bits : cs.bits = fn.ret.bits ∨ cs.post = none) :
     (interface p d b fn cs).Valid (Hardware.machine p d b) := by
   intro x init pre _
@@ -1841,18 +1858,48 @@ theorem interface_valid (ok : checkPlan fn cs = true) (bits : cs.bits = fn.ret.b
   refine ⟨observe ok (inv a reached), ?_, ?_⟩
   · intro on label t step
     exact (selectedEffects ok (inv a reached) (b := b) step).2.1 on
-  intro on label t step write u path l' z read
-  have late := (selectedEffects ok (inv a reached) step).1.2 write
-  have after := Reachable.invariant_induction (M := Hardware.machine p d b) (init := t)
-    (Inv := fun s => Inv fn cs (s.cpus x.cpu).control ∧ Late cs (s.cpus x.cpu).control)
-    ⟨selectedPreserve ok bits (inv a reached) step, late⟩
-    (by
-      intro y event v h edge
-      refine ⟨preserve ok bits h.1 edge, ?_⟩
-      rcases SSA.frame edge x.cpu with same | cpu
-      · rw [same]; exact h.2
-      exact ((selectedEffects ok h.1 cpu).1.1 on h.2).2) u path
-  exact ((selectedEffects ok after.1 read).1.1 on after.2).1
+  exact orderPost ok bits (inv a reached)
+
+/-- Original per-invocation memory contracts permit any argument count.
+The empty entry environment assumes nothing about missing registers. -/
+def localPlan (cuts : Cert) (pol : Policy) : Plan :=
+  { cuts, selectors := false, policy := pol }
+
+def checkLocal (fn : Fn) (cuts : Cert) (pol : Policy) : Bool :=
+  edge cuts "" "entry" [] && checkPlan fn (localPlan cuts pol)
+
+private theorem localReach {cuts : Cert} {pol : Policy}
+    (ok : checkLocal fn cuts pol = true) (start : DefinedStores.Entry fn (s.cpus c).control)
+    (path : Reachable (Hardware.machine p d b) s t) :
+    Inv fn (localPlan cuts pol) (t.cpus c).control := by
+  obtain ⟨go, checked⟩ := Bool.and_eq_true_iff.mp ok
+  refine Reachable.invariant_induction (M := Hardware.machine p d b) (init := s)
+    (Inv := fun u => Inv fn (localPlan cuts pol) (u.cpus c).control) ?_
+    (fun _ _ _ inv step => preserve checked (.inr rfl) inv step) t path
+  obtain ⟨args, r, run⟩ := start
+  simp only [enter, Option.bind_eq_bind, Option.bind_eq_some_iff,
+    Option.pure_def, Option.some.injEq] at run
+  obtain ⟨a, found, pc⟩ := run
+  rw [← pc]
+  exact enterCut checked (e := []) go found (fun _ => trivial) rfl rfl
+
+/-- Project both original contracts from one policy check. Neither
+projection requires an ABI length premise or a defined-load guarantee. -/
+theorem localContracts {cuts : Cert} {pol : Policy} (ok : checkLocal fn cuts pol = true) :
+    (pol.definedStores = true → DefinedStores.Verified fn ⟨[], false⟩) ∧
+    (pol.ordered.isSome = true → AccessOrder.Verified fn) := by
+  have checked := (Bool.and_eq_true_iff.mp ok).2
+  constructor
+  · intro on p d b c s start _
+    refine ⟨start, ?_, ?_, fun _ _ _ => trivial⟩
+    · intro a _ z path _ label step
+      exact (selectedEffects checked (localReach ok start path) (b := b) step).2.2 on
+    · intro a path
+      exact (observe checked (localReach ok start path)).2.1 on
+  · intro on p d b c s start
+    refine ⟨start, fun _ _ _ _ _ => trivial, ?_, fun _ _ _ => trivial⟩
+    intro a path
+    exact orderPost checked (.inr rfl) (localReach ok start path) on
 
 /-- A policy attaches to the root body. A name collision only adds
 obligations, and does not supply any fact about an unchecked body. -/

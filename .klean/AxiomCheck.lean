@@ -1285,6 +1285,7 @@ open Lean
     ``Klean.Llvm.Reduced.comparison_sound,
     ``Klean.Llvm.Reduced.prefixesWith,
     ``Klean.Llvm.Reduced.interface_valid,
+    ``Klean.Llvm.Reduced.localContracts,
     ``Klean.Llvm.Reduced.certifyEffects,
     ``Klean.Llvm.Reduced.EffectsCertified.linked,
     ``Klean.Llvm.symbolicGlobal_ne_null,

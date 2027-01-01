@@ -1,6 +1,7 @@
 import Solver.AxiomGate
 import Solver.Core
 import Solver.Certificate.Reclamation
+import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
 import Solver.Lifecycle.Machine
@@ -174,6 +175,18 @@ open Lean
     ``Solver.Machine.Transaction.delivery_eligible,
     ``Solver.Machine.Transaction.fetch_visible,
     ``Solver.Machine.Transaction.descriptor_byte,
+    ``Solver.EndToEnd.PreservesSteps.trace,
+    ``Solver.EndToEnd.PreservesSteps.reaches,
+    ``Solver.EndToEnd.PreservesSteps.satisfied,
+    ``Solver.EndToEnd.PreservesSteps.discharge,
+    ``Solver.Machine.Transaction.choice_step,
+    ``Solver.Machine.Transaction.Publication.stores_trace,
+    ``Solver.Machine.Transaction.Publication.projection,
+    ``Solver.Machine.Transaction.Publication.safe,
+    ``Solver.Machine.Transaction.Publication.fetch,
+    ``Solver.Machine.Transaction.Publication.complete,
+    ``Solver.Machine.Transaction.Publication.stale,
+    ``Solver.Machine.Transaction.Publication.late,
     ``Solver.Machine.Interrupt.raise_pending,
     ``Solver.Machine.Interrupt.delivery_requires,
     ``Solver.Machine.Interrupt.blocked_raise,

@@ -322,6 +322,7 @@ def replay(out, runs, pack):
         return "[" + ", ".join("." + x for x in xs) + "]"
 
     source = """import Solver.Certificate.Reclamation
+import Solver.Certificate.Publication
 import Solver.AxiomGate
 open Solver.Core Solver.Machine.Transaction
 set_option maxRecDepth 8192
@@ -340,7 +341,12 @@ set_option maxHeartbeats 4000000
 
     if register("notify") != register("ring"):
         raise ValueError("shutdown must notify the same register")
+    field = pack["allocation"]["write"]
+    bits = runs["base"]["fields"][field]["bits"]
+    if type(bits) is not int or bits <= 0 or bits % 8:
+        raise ValueError(f"invalid descriptor field width: {field}")
     source += f"""
+def descriptorBytes : Nat := {bits // 8}
 def registers : Registers :=
   ⟨{register("ring")}, {register("mute")}, {register("reset")}⟩
 """
@@ -379,7 +385,59 @@ theorem noDrainWrite (b : Binding) :
     names.extend(["noDrainCheck", "noDrainWitness", "noDrainWrite",
                   "projectedSafety", "orderedRead", "successfulCompletion",
                   "staleRead", "lateWrite", "sliceSafety", "physicalSafety"])
+    names.extend(["fieldSafe", "fieldFetch", "fieldCompletion", "staleField",
+                  "resetField", "noDrainField"])
     source += """
+section
+open Solver.Machine.Transaction.Publication
+variable (b : Binding) (payload ram : PhysicalMemory)
+
+theorem fieldSafe :
+    noAccessAfterFree (machine b registers basePath payload) (start basePath ram) (allocation b) :=
+  safe b registers basePath payload ram basePathCheck
+
+theorem fieldFetch (width : b.descriptorWidth = descriptorBytes) {s t : World}
+    (hr : Reachable (machine b registers basePath payload) (start basePath ram) s)
+    (hs : (machine b registers basePath payload).step s
+      (.vis (.dmaRead b.dev b.descriptorIova b.descriptor descriptorBytes)) t)
+    {k : Nat} {u : World}
+    (wait : Steps (Solver.Machine.Memory.semantics base .device) s (List.replicate k .tau) u)
+    (i : Nat) (hi : i < descriptorBytes) :
+    let addr := b.descriptor + i.toUInt64
+    Solver.Machine.Memory.dmaView (P := base) (m := .device) u addr = payload addr := by
+  rw [← width] at hs hi
+  exact fetch b registers basePath payload ram basePathCheck hr hs wait i hi
+
+theorem fieldCompletion :
+    ∃ t, Steps (machine b registers basePath payload) (start basePath ram)
+      ((throughRaise basePath ++ afterRaise basePath).map (Action.label b registers)) t ∧
+      (control b t).served = true ∧ (control b t).freed = true :=
+  complete b registers basePath payload ram basePathWitness
+
+theorem staleField (width : b.descriptorWidth = descriptorBytes)
+    (i : Nat) (hi : i < descriptorBytes)
+    (changed : ram (b.descriptor + i.toUInt64) ≠ payload (b.descriptor + i.toUInt64)) :
+    ∃ s t, Reachable (machine b registers releasePath payload) (start releasePath ram) s ∧
+      (machine b registers releasePath payload).step s
+        (.vis (.dmaRead b.dev b.descriptorIova b.descriptor descriptorBytes)) t ∧
+      Solver.Machine.Memory.dmaView (P := base) (m := .device) t
+        (b.descriptor + i.toUInt64) ≠ s.memory (b.descriptor + i.toUInt64) := by
+  obtain ⟨s, t, hr, hs, _, old, new⟩ :=
+    stale b registers releasePath payload ram (by decide +kernel)
+  rw [← width] at hi ⊢
+  exact ⟨s, t, hr, hs, by rw [old, new i hi]; exact changed⟩
+
+theorem resetField :
+    ¬ noAccessAfterFree (machine b registers resetPath payload) (start resetPath ram)
+      (allocation b) :=
+  late b registers resetPath payload ram (by decide +kernel)
+
+theorem noDrainField :
+    ¬ noAccessAfterFree (machine b registers noDrain payload) (start noDrain ram)
+      (allocation b) :=
+  late b registers noDrain payload ram (by decide +kernel)
+end
+
 theorem projectedSafety (b : Binding) :
     noAccessAfterFree (execution b registers basePath) (encode (initial basePath)) (region b) :=
   execution_safe b registers basePath basePathCheck
@@ -509,6 +567,8 @@ def main():
                              ClosedForProperty=0),
                   residual=dict(softwareContract=["projected software effects", "allocation accounting"],
                                 deviceSpec=["coherent allocation, posted writes, reset acknowledgement and interrupt routing"]),
+                  descriptor_field=pack["allocation"]["write"],
+                  descriptor_bytes=runs["base"]["fields"][pack["allocation"]["write"]]["bits"] // 8,
                   helper_walks=helpers, inputs=before, runs=runs,
                   lock_ir_sha256=sha256((out / "lock.ll").read_bytes()).hexdigest(),
                   replay_sha256=sha256((out / "Replay.lean").read_bytes()).hexdigest())

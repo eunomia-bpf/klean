@@ -3,7 +3,7 @@
 ## Property-relative coverage
 
 Measured 2027-01-01 UTC with Clang 19.1.7 and Lean 4.35.0. The Flow and
-assembly rules are from revision `7f9b649`. Each column counts
+assembly rules are from revision `9a89ed2`. Each column counts
 evidence for the property and unit in that row. Zero means no proof at
 that tier was produced. Function, instruction site and transaction counts
 have different units and must be read separately.
@@ -11,7 +11,7 @@ have different units and must be read separately.
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Minimal build, [preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 645 | 0 | 0 |
-| Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 16,435 | 0 | 0 |
+| Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 16,560 | 0 | 0 |
 | [PVSCSI](../usecases/linux/packs/pvscsi.toml), one projected transaction, no access after free | 1 | 1 | 1 | 0 |
 
 - **Extracted** counts parsed LLVM functions for the compilation database,
@@ -45,8 +45,8 @@ tiers are zero for every scope. An empty scope has no compiled C input.
 | net | 0 | 0 | 0 | 0 | 0 |
 | crypto | 0 | 0 | 0 | 0 | 0 |
 | kernel/bpf | 60 | 2,544 | 106 | 2,901 | 2,086 |
-| Other | 459 | 7,335 | 212 | 9,949 | 7,458 |
-| Total | 773 | 16,979 | 645 | 22,069 | 16,435 |
+| Other | 459 | 7,335 | 212 | 9,949 | 7,583 |
+| Total | 773 | 16,979 | 645 | 22,069 | 16,560 |
 
 ## Minimal build and assembly accounting
 
@@ -78,32 +78,39 @@ Of 3,455 locked x86 templates, 3,453 have sequential instruction
 proofs and two `cmpxchg16b` sites use the system interface. Concurrent
 atomicity and ordering remain open.
 
+Of 12,308 sites with a memory clobber, 4,427 are empty compiler barriers,
+7,477 have instruction certificates and 404 remain unresolved. Of the
+locked templates, 3,247 also carry a memory clobber. These populations
+overlap. A clobber constrains the compiler and alone cannot establish
+device visibility.
+
 | Assembly result | Through first `callbr` | Full stream |
 | --- | ---: | ---: |
 | Empty memory clobber | 4,194 | 4,427 |
 | Empty register constraint | 70 | 75 |
 | Sequential x86lean | 13,618 | 14,546 |
-| System interface | 1,657 | 1,814 |
+| System interface | 1,774 | 1,939 |
 | LNSym | 0 | 0 |
-| PrivAsmTCB | 897 | 1,207 |
+| PrivAsmTCB | 780 | 1,082 |
 | Total | 20,436 | 22,069 |
 
-The assembly command counts 20,862 sites outside `PrivAsmTCB`. Its
+The assembly command counts 20,987 sites outside `PrivAsmTCB`. Its
 coverage field includes 4,427 empty memory clobbers recognized by syntax.
 For the stricter **LocallyCertified** column, the sweep requires each
 site's canonical instruction references to resolve to audited theorems.
-That leaves 16,435 sites backed by 165 distinct certificates. A compiler
-clobber alone gives no DMA ordering proof. Of 5,457 functions with sites,
-4,956 have no residual site in the assembly command's classification.
+That leaves 16,560 sites backed by 166 distinct certificates. The
+system interface now includes 125 `cpuid` sites on the same ordered
+stream as revision `7f9b649`. Of 5,457 functions with sites, 5,011 have
+no residual site in the assembly command's classification.
 
 The sweep reads the solver's debt assignment for each residual site.
-The first five rows partition all 1,207 residuals. The last row overlaps
+The first five rows partition all 1,082 residuals. The last row overlaps
 every category because canonical replay leaves final binary binding open.
 
 | Debt | Sites | Next obligation |
 | --- | ---: | --- |
 | ControlFlowLiftingDebt | 415 | Branching assembly and alternatives |
-| IsaContractDebt | 627 | Operand constraints, decoding and remaining instruction effects |
+| IsaContractDebt | 502 | Operand constraints, decoding and remaining instruction effects |
 | MissingInterruptSemantics | 16 | Interrupt acceptance and restore |
 | MissingPrivilegeSemantics | 138 | Privileged register effects |
 | MissingDeviceSemantics | 11 | Remaining device interactions |
@@ -160,6 +167,28 @@ only the device response.
 | Delete the shutdown reset | Replay fails. A reachable DMA write overlaps the reclaimed region, directly refuting `noAccessAfterFree`. |
 | Keep reset but acknowledge without draining | A pending write can reach freed memory even with the command present. |
 
+The [descriptor memory proof](../solver/Solver/Certificate/Publication.lean)
+uses the width of `PVSCSIRingReqDesc.context` from DWARF, checked against
+the LLVM store. For this build the field spans eight bytes. The replay
+treats the physical address as the start of the field and the payload
+as a function from physical addresses to bytes. It leaves the actual
+payload and initial memory arbitrary.
+
+`Publication.stores_trace` realizes the field update with byte stores in
+`Solver.Machine.Memory`. The device may publish dirty bytes in any order
+between transaction actions. The release action must take a real
+`dmaWmb` fence step, which requires the issuing CPU's queues to drain.
+`Publication.fetch` proves that every byte in the device view equals the
+payload at every matching reachable fetch. The proof uses the same
+execution as `Publication.safe` and `Publication.complete`. The latter
+constructs a schedule through completion, interrupt service and free.
+
+The deletion checks also run on this execution. With the release removed,
+`staleField` exhibits a fetch where the device still sees the original
+byte and CPU memory holds the new value, for any changed byte in the field.
+`resetField` and `noDrainField` delay a completion write across reclaim
+and refute safety even with correct publication.
+
 The two source mutations use scratch copies. The device variant tests a
 trust assumption. None of these checks establishes an upstream defect.
 The barrier deletion refutes ordered publication. Only the reset and
@@ -185,15 +214,30 @@ allocation requires a new generation. `retirement_refined` uses
 exact contract. Any dependencies of the proof remain in
 `AllAssumptionsHold` alongside the independent device specification.
 
+The [contract projection](../solver/Solver/EndToEnd/Transport.lean)
+preserves each transaction label and pulls the contract back along the
+state projection. The proof transfers the initial condition, step
+guarantee, reachable postcondition and trace property. The memory
+execution discharges the projected retirement premise with this
+`ContractSatisfied` proof. Dependencies of a conditional implementation
+remain in the combined ledger.
+
 ### Scope of the proof
 
 For the projected instruction stream, `implementation` proves the precise
 `ContractSatisfied` obligation and `device_spec` checks the response relation.
 `possible_reachable` lifts successful witness searches to Core traces.
 `delivery_eligible` checks the single routed vector against interrupt
-eligibility and CPU masking. `descriptor_byte` realizes visible and pending
-bytes in the device memory semantics under clean initial queues. This
-existence theorem leaves the full multi-byte memory refinement open.
+eligibility and CPU masking.
+
+The memory proof tracks only the selected field. It groups the byte
+stores into one action, assumes other accesses leave the field alone,
+and retains representative values in the outer transaction labels.
+It does not establish atomicity of the machine store, visibility of other
+descriptor members or a translation from a compiler clobber to a hardware
+fence. The pack supplies the release interpretation. Field placement,
+non-wrapping address ranges and disjointness from other storage remain
+binding obligations.
 
 For a concrete driver machine, `driver_no_access_after_free` composes CPU
 and DMA invariants over the same reachable states. Its residual list
@@ -253,6 +297,13 @@ counts, ordered site hashes and per-instruction receipts before writing
 Each entry in `scopes` carries both four-tier counts. The
 `atomic_opcodes` breakdown must sum to `atomic_ops`. The assembly report
 retains the category counts through and after the first `callbr`.
+The per-scope `primary_debt` partition excludes `MissingBinaryBinding`,
+which applies to every site. `locked_by_category` and
+`memory_clobbers_by_category` are overlapping counts. The latter includes
+nonempty assembly with a memory clobber. The sweep checks the compiler
+barrier flag against the extracted constraints at each site.
+
 The transaction writes `paths.json` only after the Lean audit succeeds.
-It records its own tiers, residual premises, field layouts, CFG walks and digests for
-inputs, generated LLVM modules and the temporary proof.
+It records its own tiers, residual premises, field layouts,
+`descriptor_field`, `descriptor_bytes`, CFG walks and digests for inputs,
+generated LLVM modules and the temporary proof.

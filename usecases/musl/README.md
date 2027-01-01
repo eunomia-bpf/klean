@@ -32,6 +32,11 @@ as a freestanding executable and a shared object. Changing a loop load
 to a store removes the loop and all three dependent return proofs.
 A caller spills a quadword and makes a call two levels deep. Moving
 its spill one byte across the return slot loses that frame proof.
+The callee saves RBX, clears it, calls the loop and restores RBX.
+Changing its POP destination to RCX keeps all five stack-window
+proofs but loses register restoration for the callee and its caller.
+Replaying the executable with unchanged inputs reproduces the JSON
+byte for byte.
 Adding a store only to the innermost SSA function removes both caller
 pairs while leaving the binary frames intact. The direct
 jump to the loop still reaches the same entry. A store on one branch,
@@ -224,6 +229,30 @@ SSA step, including calls and returns, to every linked prefix outside
 the window. The paired theorem compares memory effects. It does not
 establish corresponding call sequences, argument values or results.
 
+### Callee-saved registers
+
+Replaying the archived `linked.json` for the reference shared object
+proved register restoration for **all 254 through-return entries**.
+The replay checked 13,440 instruction and context pairs. Of the 254
+graphs, 62 contain a PUSH of at least one callee-saved register and
+56 contain direct calls. The sets overlap. These proofs strengthen
+existing entries, so the count of distinct closed addresses stays at
+624. The archived report has SHA-256
+`04d0382c7465dc65448cc886952f922386bb437256eddff4e55c44fcd4fcaddd`.
+
+For each through-return graph, the checker follows the entry values of
+RBX, RBP and R12–R15. After a PUSH the checker tracks the saved value
+in an eight-byte slot below the initial RSP. A nested save of the same
+register leaves the original slot live. The checker tests every byte
+written by a store, PUSH or CALL against live slots. A POP from the
+original slot into the corresponding register restores the value.
+
+All incoming paths to a given instruction and call context must agree
+on each value's location. At the outer RET the six registers must hold
+their entry values, including when the return address faults. This is
+a safety property of finite executions. It leaves termination and
+other ABI obligations open. Syscall cuts receive no restoration credit.
+
 ### Values at the first control transfer
 
 | Linked observation | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty | SSA pairs |
@@ -273,8 +302,10 @@ subset. It carries no `number_operand`. Both are counted once under
 
 `linked.json` stores the original frame counts under `tiers` and the
 three first-transfer counts under `boundary`. The `frame` section
-separates `through_return` and `syscall_cut`. Frame nodes record
-the PC, unsigned modular offset from entry RSP, live slot offsets
+separates `through_return` and `syscall_cut`. The `callee_saved` tiers
+count a subset of `through_return`. Each frame receipt has a matching
+boolean flag. Frame nodes record the PC, unsigned modular offset
+from entry RSP, live slot offsets
 and return words, and the fetched bytes. The SSA image lists the
 definition digests and symbolic dependency indices.
 Each boundary receipt lists

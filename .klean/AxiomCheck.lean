@@ -22,6 +22,7 @@ import Solver.Llvm.Loop
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
 import Solver.Llvm.Symbolic.Ram
+import Solver.Llvm.Symbolic.RamLoop
 import Solver.Llvm.Equiv
 import Solver.Llvm.Symbolic.Store
 import Solver.Lifecycle
@@ -293,6 +294,19 @@ open Lean
     ``Klean.Llvm.Effect.Hardware.Handle.poison_store,
     ``Klean.Llvm.Effect.Hardware.Handle.load_poison_iff,
     ``Klean.Llvm.Effect.Hardware.read_after_store,
+    ``Klean.Llvm.Symbolic.Ram.Completes.of_returns,
+    ``Klean.Llvm.Symbolic.Ram.Completes.via,
+    ``Klean.Llvm.Symbolic.Ram.Completes.stop,
+    ``Klean.Llvm.Symbolic.Ram.Completes.advance,
+    ``Klean.Llvm.Symbolic.Ram.Completes.walk,
+    ``Klean.Llvm.Symbolic.Ram.Completes.load,
+    ``Klean.Llvm.Symbolic.Ram.Completes.store,
+    ``Klean.Llvm.Symbolic.Ram.Completes.jump,
+    ``Klean.Llvm.Symbolic.Ram.Completes.at_control,
+    ``Klean.Llvm.Symbolic.Ram.Completes.loop,
+    ``Klean.Llvm.Symbolic.Ram.Completes.sound,
+    ``Klean.Llvm.Symbolic.Ram.Completes.machine_path,
+    ``Klean.Llvm.Symbolic.Ram.run_mono,
     ``Klean.Llvm.Symbolic.Ram.run_sound,
     ``Klean.Llvm.Symbolic.Ram.machine_path,
     ``Klean.Llvm.Symbolic.Ram.dma_read_irq,

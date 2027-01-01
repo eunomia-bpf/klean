@@ -41,6 +41,21 @@ private def rangeRanks (pc : Nat) (xs : Block) : Option (List Nat) := do
   guard (ns.headD 0 != 0)
   return ns
 
+open Solver.EndToEnd.LinkedWrites in
+/-- Keep the last decodable instruction for the successor fetch. -/
+private def livePrefix (xs : Block) : Option (List Nat × Block) := do
+  let mut rev : Plan := []
+  let mut best := none
+  for b in xs do
+    let some op := Solver.Binary.decode (b.map UInt8.ofBitVec) | break
+    if !rev.isEmpty then best := some rev
+    let .user u := op | break
+    let some a := classifyOp u.op | break
+    if a.last || !a.valid || a.op.lockIllegal then break
+    rev := (a, u.len) :: rev
+  let actions ← best
+  return (widths actions.reverse, xs.take (actions.length + 1))
+
 def main (args : List String) : IO Unit := do
   let [path, spans] := args | throw (IO.userError "expected ELF and span list")
   let file ← IO.FS.readBinFile path
@@ -52,10 +67,15 @@ def main (args : List String) : IO Unit := do
     let fields := line.splitOn " "
     let source := fields.head? == some "source"
     let landing := fields.head? == some "landing"
+    let follow := fields.head? == some "follow"
     let whole := fields.head? == some "range"
-    let some (pc :: widths) := (if whole || source || landing then fields.tail else fields).mapM String.toNat?
+    let some (pc :: widths) := (if whole || source || landing || follow then fields.tail else fields).mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
+      if follow then
+        if let some (stores, chunks) := livePrefix xs then
+          IO.println (Lean.toJson (pc, "follow", stores, chunks.map (List.map BitVec.toNat))).compress
+        continue
       if source || landing then
         let body := xs.map (List.map UInt8.ofBitVec)
         let ok := if source then (Solver.Binary.lift (Solver.Binary.layout pc body)).isSome

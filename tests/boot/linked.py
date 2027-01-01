@@ -29,7 +29,7 @@ def check_range_bounds(work):
 .set backward_alias,backward
 .space 160,0x90
 .type far_target,@function
-far_target: movl %eax,(%rsi); ret
+far_target: movl %eax,(%rsi); pushq %rbx; popq %rbx; ret
 .size far_target,.-far_target
 .type tiny,@function
 tiny: movl $1,%eax
@@ -58,6 +58,18 @@ zero_fill: .zero 1
     assert back["target_symbols"] == ["backward", "backward_alias"]
     assert forward["target_symbols"] == ["far_target"] and forward["first"] == "8906"
     assert len(back["branch"]) == 4 and len(forward["branch"]) == 12
+    # The backward destination starts with a jump, so only the forward edge
+    # steps through a live destination prefix.
+    assert exits["prefixes"]["tiers"] == dict(Extracted=6, LocallyCertified=1,
+                                               ConditionallyMachineVerified=1, ClosedForProperty=1)
+    assert exits["prefixes"]["with_writes"] == 1
+    row, = map(json.loads, (out / "edge-prefixes.jsonl").read_text().splitlines())
+    assert row["pc"] == forward["pc"] and row["target"] == forward["target"]
+    assert row["body"] == "8906535b" and row["stores"] == [4, 8] and row["next"] == "c3"
+    assert int(row["stop"], 16) == int(row["target"], 16) + 4
+    focused = subprocess.check_output([SOLVE, "linked", elf, "--edge-prefixes",
+                                       "--work-dir", work / "focused"], cwd=ROOT, text=True)
+    assert json.loads(focused)["conditional_targets"] == exits
     # Substitute another valid entry and its matching bytes, leaving the Jcc intact.
     proof = (out / "ConditionalTargets.lean").read_text()
     def destination(row):
@@ -70,6 +82,13 @@ zero_fill: .zero 1
     rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+    original = "[[137, 6], [83], [91]], [4, 8], [195]"
+    assert proof.count(original) == 1
+    for changed in (original.replace("[195]", "[144]"), original.replace("[4, 8]", "[4]")):
+        bad.write_text(proof.replace(original, changed))
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
     report = summary["range_bound"]
     assert report["tiers"] == dict(Extracted=11, LocallyCertified=3,
                                    ConditionallyMachineVerified=3, ClosedForProperty=3)

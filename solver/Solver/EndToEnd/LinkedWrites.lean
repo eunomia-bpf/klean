@@ -121,15 +121,22 @@ def widths (xs : Plan) : List Nat :=
     | .store z .. | .push z _ => some z.bytes
     | _ => none
 
-def checkPlan : Plan → Bool
+/-- A live prefix has no transfer. A terminal plan ends at its only transfer. -/
+def checkEnd (terminal : Bool) : Plan → Bool
   | [] => true
-  | (a, _) :: xs => a.valid && !a.op.lockIllegal && a.last == xs.isEmpty && checkPlan xs
+  | (a, _) :: xs => a.valid && !a.op.lockIllegal && a.last == (terminal && xs.isEmpty) &&
+      checkEnd terminal xs
 
-def propose (pc : Nat) (body : Control.Body) : Option Plan := do
+abbrev checkPlan := checkEnd true
+
+def plan (pc : Nat) (body : Control.Body) : Option Plan := do
   let g ← lift (layout pc body)
-  let xs ← g.mapM fun (_, op) => do
+  g.mapM fun (_, op) => do
     let .user u := op | none
     return (← classifyOp u.op, u.len)
+
+def propose (pc : Nat) (body : Control.Body) : Option Plan := do
+  let xs ← plan pc body
   guard (checkPlan xs && !(widths xs).isEmpty)
   return xs
 
@@ -205,20 +212,26 @@ theorem footprint_length (xs : Plan) (c : Cpu) :
 
 def graph (pc : Val) (xs : Plan) := chain pc (instructions xs)
 
-theorem execution {xs : Plan} {g : Graph} (ok : checkPlan xs = true)
+def endRip (pc : Val) : Plan → Val
+  | [] => pc
+  | (_, n) :: xs => endRip (pc + BitVec.ofNat 64 n) xs
+
+theorem execution {xs : Plan} {g : Graph} {terminal : Bool} (ok : checkEnd terminal xs = true)
     (i : CpuId) (a : State) (live : xs ≠ [] → a.isa.stopped = false)
     (sub : ∀ x ∈ graph a.isa.rip xs, x ∈ g) :
     ∃ b, Path g i a (List.replicate xs.length .tau) b ∧
-      ∀ q, q ∉ footprint xs a.isa → b.isa.mem.read q = a.isa.mem.read q := by
+      (∀ q, q ∉ footprint xs a.isa → b.isa.mem.read q = a.isa.mem.read q) ∧
+      (terminal = false → a.isa.stopped = false →
+        b.isa.stopped = false ∧ b.isa.rip = endRip a.isa.rip xs) := by
   induction xs generalizing a with
-  | nil => exact ⟨a, .done _, fun _ _ => rfl⟩
+  | nil => exact ⟨a, .done _, fun _ _ => rfl, fun _ h => ⟨h, rfl⟩⟩
   | cons head xs ih =>
     obtain ⟨x, n⟩ := head
-    simp only [checkPlan, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at ok
+    simp only [checkEnd, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at ok
     obtain ⟨⟨⟨valid, legal⟩, last⟩, tail⟩ := ok
     have alive := live (by simp)
     obtain ⟨frame, next⟩ := x.frame n _ alive valid legal
-    have more (ne : xs ≠ []) := next (last.trans (List.isEmpty_eq_false_iff.mpr ne))
+    have more (ne : xs ≠ []) := next (by simp [last, ne])
     let b := retire a (x.run n a.isa)
     simp only [graph, instructions, List.map_cons, chain] at sub
     have suffix : ∀ y ∈ graph b.isa.rip xs, y ∈ g := by
@@ -228,13 +241,18 @@ theorem execution {xs : Plan} {g : Graph} (ok : checkPlan xs = true)
       change y ∈ graph (x.run n a.isa).rip xs at mem
       rw [(more e).1] at mem
       exact sub y (List.mem_cons_of_mem _ mem)
-    obtain ⟨z, path, outside⟩ := ih tail b (fun ne => (more ne).2) suffix
+    obtain ⟨z, path, outside, ready⟩ := ih tail b (fun ne => (more ne).2) suffix
     rw [List.length_cons, List.replicate_succ]
     refine ⟨z, .next (op := .user ⟨x.op, n⟩) (sub _ (List.mem_cons_self ..))
-      ⟨alive, by simp⟩ rfl path, ?_⟩
-    intro q miss
-    rw [footprint, List.mem_append, not_or] at miss
-    exact (outside q miss.2).trans (frame.2 q miss.1)
+      ⟨alive, by simp⟩ rfl path, ?_, ?_⟩
+    · intro q miss
+      rw [footprint, List.mem_append, not_or] at miss
+      exact (outside q miss.2).trans (frame.2 q miss.1)
+    · intro fall _
+      obtain ⟨rip, go⟩ := next (by simp [last, fall])
+      have eq : b.isa.rip = a.isa.rip + BitVec.ofNat 64 n := rip
+      rw [endRip, ← eq]
+      exact ready fall go
 
 def contract (p : Platform) (g : Graph) : Contract (platform p) where
   pre _ := True
@@ -245,14 +263,14 @@ def contract (p : Platform) (g : Graph) : Contract (platform p) where
     (a.isa.rip.toNat, Insn.user ⟨Action.op x, n⟩) ∈ g ∧ x.Frame n a.isa (t.cpus i).arch.isa
   traceSafe _ := True
 
-theorem checked {pc : Val} {xs : Plan} (ok : checkPlan xs = true)
+theorem checked {pc : Val} {xs : Plan} {terminal : Bool} (ok : checkEnd terminal xs = true)
     {addr : Nat} {op : Insn} (mem : (addr, op) ∈ graph pc xs) :
     ∃ x n, op = .user ⟨Action.op x, n⟩ ∧ x.valid = true ∧ x.op.lockIllegal = false := by
   induction xs generalizing pc with
   | nil => simp [graph, instructions, chain] at mem
   | cons head xs ih =>
     obtain ⟨x, n⟩ := head
-    simp only [checkPlan, Bool.and_eq_true, Bool.not_eq_true'] at ok
+    simp only [checkEnd, Bool.and_eq_true, Bool.not_eq_true'] at ok
     simp only [graph, instructions, List.map_cons, chain, List.mem_cons] at mem
     rcases mem with eq | tail
     · cases eq
@@ -260,7 +278,7 @@ theorem checked {pc : Val} {xs : Plan} (ok : checkPlan xs = true)
     · exact ih ok.2 tail
 
 theorem verified {pc : Val} {xs : Plan} {code : List Slice}
-    (ok : checkPlan xs = true) (lifted : lift code = some (graph pc xs))
+    {terminal : Bool} (ok : checkEnd terminal xs = true) (lifted : lift code = some (graph pc xs))
     (p : Platform) (s : MachineState (platform p)) (bound : Bound code s.memory) :
     ContractSatisfied (machine p (fromBytes code)) s (contract p (graph pc xs)) := by
   apply Solver.Binary.verified lifted bound
@@ -320,7 +338,7 @@ theorem replay {f : File} {img : Image} {text : Mapping} {r : Row}
     exact bound before
   refine ⟨verified ck lifted p s bound, ?_⟩
   intro i a rip live
-  obtain ⟨b, path, outside⟩ := execution (g := graph (BitVec.ofNat 64 r.pc) xs)
+  obtain ⟨b, path, outside, _⟩ := execution (g := graph (BitVec.ofNat 64 r.pc) xs)
     ck i a (fun _ => live) (by rw [rip]; exact fun _ h => h)
   obtain ⟨t, steps, last⟩ := path.steps lifted s bound rfl
   exact ⟨by rw [footprint_length, eq], t, steps, by rw [last]; exact outside⟩

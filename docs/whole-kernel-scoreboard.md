@@ -35,6 +35,7 @@ inline assembly inventories.
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
+| [Live destination prefix after a taken branch](#external-conditional-destinations), linked x86-64 edges | 544 | 456 | 456 | 456 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -159,9 +160,28 @@ entry outside the source extent. The first instruction there must decode
 in full within the destination symbol and the file-backed part of an
 executable load segment. Its bytes are fetched from the resulting state.
 
-The property stops before executing the destination. It gives no credit
-for source write exclusion, reachability of the branch, address translation
-or destination behavior.
+The first-fetch result stops before executing the destination. A stronger
+check, `linked.conditional_targets.prefixes`, continues from the actual
+post-branch CPU state on **456** of these edges to **353** distinct entries.
+Three of the other five destinations start with RET. At the other two,
+the decoder rejects the second instruction (PUSHF or LOCK DEC).
+Both counts use the same 544 candidate edges and overlap.
+
+[LinkedExit.replayPrefix](../solver/Solver/EndToEnd/LinkedExit.lean) reuses
+the straight-line store checker with transfers excluded. It proves a nonempty
+trace from the destination, preservation of every data byte outside the
+dynamic write spans and a live RIP at the next decoded instruction. The
+executed prefix and the successor must fit the same executable mapping
+and sized destination symbol. **215** edges execute at least one store,
+including stack pushes. These edges account for 1,054 stores.
+Across all 456 edges, the prefixes execute **2,945**
+instructions, counting shared destinations once per incoming edge.
+Seven prefixes execute only ENDBR64.
+
+These results assume a live CPU at the branch with the condition true.
+Instruction fetch uses immutable loaded text and data accesses use the
+CPU's virtual store. The proofs leave source reachability, address translation,
+text and data coherence, and execution of the successor open.
 
 ### Linked scalar store footprints
 
@@ -795,9 +815,17 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked --edge-prefixes "$BUILD/vmlinux" --work-dir "$WORK/edges"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
+
+The focused edge command and the default linked sweep both check
+`ConditionalTargets.lean`. Join `edge-prefixes.jsonl` to `conditional-targets.jsonl`
+by branch PC and target address. Each prefix row records the executed bytes,
+instruction and store widths, successor address and bytes, and audited theorem.
+The prefix ledger SHA-256 is
+`3a46989b5d0719fba800e059ea933ab571f9309f6cd2c77332b41a2d0e4f7109`.
 
 `shadow.jsonl` records each checked address, operation and byte sequence.
 Its SHA-256 is

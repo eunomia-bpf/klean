@@ -33,7 +33,7 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, *, edges_only=False):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
@@ -60,7 +60,9 @@ def propose(elf, ranges, path):
     whole = {}
     edges = {}
     sources = {}
-    entries = {pc for pc, _ in ranges}
+    entries = defaultdict(list)
+    for pc, size in ranges:
+        entries[pc].append(size)
     with path.open("w") as out:
         for pc, size in sorted(ranges):
             end = pc + size
@@ -88,24 +90,38 @@ def propose(elf, ranges, path):
             if external and addr == end:
                 print("source", pc, *map(len, parts), file=out)
                 sources[pc, size] = parts
+            if edges_only:
+                continue
             if internal and addr == end:
                 print("range", pc, *map(len, parts), file=out)
                 whole[pc, size] = parts
             if prefix is not None:
                 print(pc, *map(len, parts[:prefix]), file=out)
                 proposals[pc, size] = parts[:prefix]
-        landings = {}
+        landings, windows = {}, {}
         for target in sorted({target for _, target in edges}):
             if target in entries and target in insns:
                 landings[target] = insns[target]
                 print("landing", target, len(insns[target]), file=out)
+                if len(entries[target]) != 1:
+                    continue
+                end = target + entries[target][0]
+                addr, parts = target, []
+                while addr < end and (part := insns.get(addr)) and addr + len(part) <= end:
+                    parts.append(part)
+                    if addr in jumps or addr in branches or part[0] in (0xc3, 0xe8):
+                        break
+                    addr += len(part)
+                if len(parts) > 1:
+                    windows[target] = parts
+                    print("follow", target, *map(len, parts), file=out)
     # TEST AL, imm8 followed by a short backward JE. Lean recovers both
     # instructions and the mask from the loaded segment.
     gates = {pc: raw[1] for pc, raw in insns.items()
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, edges, sources, landings
+    return proposals, whole, ports, gates, edges, sources, landings, windows
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -210,13 +226,14 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay(elf, work, *, ports_only=False, edges_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings, windows = propose(
+        elf, ranges, spans, edges_only=edges_only)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -237,27 +254,40 @@ def replay(elf, work, *, ports_only=False):
     rows = []
     writes = {}
     ranked = {}
-    checked_sources, checked_landings = {}, {}
+    checked_sources, checked_landings, prefixes = {}, {}, {}
+    ordinary = []
+    for line in result.splitlines():
+        pc, (kind, (detail, chunks)) = json.loads(line)
+        if kind == "source":
+            if sources.pop((pc, detail)) != list(map(bytes, chunks)):
+                raise ValueError("inconsistent branch source")
+            checked_sources[pc, detail] = chunks
+        elif kind == "landing":
+            if [landings.pop(pc)] != list(map(bytes, chunks)):
+                raise ValueError("inconsistent first instruction")
+            checked_landings[pc] = chunks[0]
+        elif kind == "follow":
+            if windows.pop(pc)[:len(chunks)] != list(map(bytes, chunks)):
+                raise ValueError("inconsistent destination prefix")
+            prefixes[pc] = detail, chunks
+        else:
+            ordinary.append((pc, kind, detail, chunks))
+    conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings, prefixes)
+    if edges_only:
+        if digest(elf) != original:
+            raise ValueError("ELF changed during conditional replay")
+        report = dict(elf_sha256=original, conditional_targets=conditional)
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
         print("import Solver.EndToEnd.LinkedBound\nimport Solver.EndToEnd.LinkedGraph\n"
               "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
-        for line in result.splitlines():
-            pc, (kind, (detail, chunks)) = json.loads(line)
+        for pc, kind, detail, chunks in ordinary:
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
-            if kind == "source":
-                if sources.pop((pc, detail)) != parts:
-                    raise ValueError("inconsistent branch source")
-                checked_sources[pc, detail] = chunks
-                continue
-            if kind == "landing":
-                if [landings.pop(pc)] != parts:
-                    raise ValueError("inconsistent first instruction")
-                checked_landings[pc] = chunks[0]
-                continue
             if kind == "range":
                 key = pc, len(raw)
                 if whole.pop(key) != parts or key in ranked:
@@ -302,7 +332,6 @@ def replay(elf, work, *, ports_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
-    conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
@@ -336,7 +365,7 @@ def replay(elf, work, *, ports_only=False):
     return report
 
 
-def replay_exits(elf, work, ranges, edges, sources, landings):
+def replay_exits(elf, work, ranges, edges, sources, landings, prefixes):
     """Count each taken edge once, retaining alias names on both ranges."""
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
@@ -382,7 +411,7 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
         groups[source, src[0], dst[0]].append((pc, branch, dest, first))
 
     proof = work / "ConditionalTargets.lean"
-    rows = []
+    rows, followed = [], []
     with proof.open("w") as out:
         print("import Solver.EndToEnd.LinkedExit", "import Solver.AxiomGate",
               "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedExit",
@@ -409,14 +438,40 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
                   "(by decide +kernel) (by decide +kernel) (by decide +kernel)",
                   f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "conditional exit audit failed"', sep="\n", file=out)
+            for k, (pc, _, dest, _) in enumerate(exits):
+                if dest[0] not in prefixes:
+                    continue
+                stores, chunks = prefixes[dest[0]]
+                end = dest[0] + sum(map(len, chunks[:-1]))
+                label = f"follow{len(followed)}"
+                claim = f"⟨{chunks[:-1]}, {stores}, {chunks[-1]}⟩"
+                print(f"theorem {label} : PrefixReceipt binary image "
+                      f"⟨exits{j}[{k}], {entry(source)}, body{j}⟩ {claim} :=",
+                      f"  replayPrefix ({name} _ (List.getElem_mem (l := exits{j}) "
+                      f"(n := {k}) (by decide))) ok{dst} mem{dst} (by decide +kernel)",
+                      f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{label} do "
+                      'throwError "destination prefix audit failed"', sep="\n", file=out)
+                followed.append(dict(pc=hex(pc), target=hex(dest[0]), stop=hex(end),
+                                     widths=list(map(len, chunks[:-1])), stores=stores,
+                                     body=bytes(b for chunk in chunks[:-1] for b in chunk).hex(),
+                                     next=bytes(chunks[-1]).hex(), theorem=label, residual=[]))
     subprocess.run(["lake", "env", "lean", "-j2", "-s65536", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
+    ledger = work / "edge-prefixes.jsonl"
+    ledger.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in followed))
+    n = len(followed)
+    live = dict(property="Taken branch, destination write footprint and live successor fetch",
+                unit="distinct external conditional edge (branch address, target address)",
+                targets=len({r["target"] for r in followed}), receipts_sha256=digest(ledger),
+                with_writes=sum(bool(r["stores"]) for r in followed),
+                tiers=dict(Extracted=len(edges), LocallyCertified=n,
+                           ConditionallyMachineVerified=n, ClosedForProperty=n))
     receipts = work / "conditional-targets.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     count = len(rows)
     return dict(property="Taken conditional RIP and first decoded instruction at an executable entry",
                 unit="distinct external conditional edge (branch address, target address)",
-                targets=len({r["target"] for r in rows}), missed=missed,
+                targets=len({r["target"] for r in rows}), missed=missed, prefixes=live,
                 negative=sum(r["displacement"] < 0 for r in rows),
                 positive=sum(r["displacement"] > 0 for r in rows),
                 receipts_sha256=digest(receipts), proof_sha256=digest(proof),
@@ -488,6 +543,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--edge-prefixes", action="store_true",
+                      help="only replay external conditional edges and destination prefixes")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            edges_only=args.edge_prefixes)))

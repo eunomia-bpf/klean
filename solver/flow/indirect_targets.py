@@ -5,11 +5,20 @@ the selected definition to loaded bytes is a separate Lean obligation.
 Untracked values mean top, never the empty set. Mutable globals require an
 explicit ownership projection, including entry contents and interference.
 """
-from collections import deque
+from collections import defaultdict, deque
 from dataclasses import dataclass
 import re
 
-from summary import extract, flow
+from summary import digest, extract, flow
+
+
+@dataclass(frozen=True)
+class ImportedTarget:
+    """Resolve a relocation in the defining unit, even after a phi or select."""
+    unit: str
+    table: str
+    module: str
+    name: str
 
 
 @dataclass(frozen=True)
@@ -51,39 +60,115 @@ INTERPOSABLE_LINKAGES = frozenset({
 
 LOCAL_LINKAGES = frozenset({"internal", "private"})
 
-_GLOBAL_DEF_RE = re.compile(rf"(@{extract.SYMBOL}) = ([^=]*?)\b(constant|global) (.*)")
+_GLOBAL_DEF_RE = re.compile(rf"(@{extract.SYMBOL})\s*=\s*([^=]*?)\b(constant|global|alias|ifunc)\s+(.*)")
 
 
 def _prefix_tokens(prefix):
     return set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", prefix))
 
 
+def _public_globals(text):
+    for line in text.splitlines():
+        if line.startswith("@") and (m := _GLOBAL_DEF_RE.match(line)):
+            tokens = _prefix_tokens(m[2])
+            if not tokens & LOCAL_LINKAGES:
+                yield m, tokens
+
+
 def non_local_globals(text):
     """Return global symbol names with non-local definitions in one LLVM IR unit."""
-    defined = set()
-    for line in text.splitlines():
-        if not line.startswith("@"):
-            continue
-        m = _GLOBAL_DEF_RE.match(line)
-        if not m:
-            continue
-        tokens = _prefix_tokens(m[2])
-        if tokens & LOCAL_LINKAGES or "external" in tokens:
-            continue
-        defined.add(m[1])
-    return defined
+    return {m[1] for m, tokens in _public_globals(text) if "external" not in tokens}
+
+
+def _global_index(units):
+    """Collect imports and definitions in one pass, including conflicts with
+    aliases, mutable storage and interposable definitions of any type."""
+    seen, ambiguous = set(), set()
+    declarations, definitions = defaultdict(list), {}
+    for unit, text in units:
+        for m, tokens in _public_globals(text):
+            name, _, kind, item = m.groups()
+            if "external" not in tokens:
+                if name in seen:
+                    ambiguous.add(name)
+                seen.add(name)
+            if kind != "constant" or tokens & {"thread_local", "addrspace", "externally_initialized"}:
+                continue
+            if "external" in tokens:
+                ty, end = extract.read_ty(item, 0)
+                suffix = item[end:].lstrip()
+                if not suffix or suffix.startswith(","):
+                    declarations[name].append((unit, ty))
+            elif not tokens & INTERPOSABLE_LINKAGES and "ptr @" in item:
+                definitions[name] = (unit, m[0])
+    return frozenset(ambiguous), declarations, definitions
 
 
 def ambiguous_globals(texts):
     """Return non-local global names defined in more than one translation unit."""
-    counts = {}
-    for text in texts:
-        for sym in non_local_globals(text):
-            counts[sym] = counts.get(sym, 0) + 1
-    return frozenset(sym for sym, n in counts.items() if n > 1)
+    return _global_index(enumerate(texts))[0]
 
 
-def initializers(text, owned, ambiguous=frozenset()):
+def target_layout(text):
+    return re.findall(r"^target (?:datalayout|triple) = .+$", text, re.M)
+
+
+def _same_types(ty, left, right):
+    """Named types are module-local. Compare the entire reachable definition."""
+    pending = [ty]
+    seen = set()
+    while pending:
+        for name in re.findall(rf"%({extract.SYMBOL})", pending.pop()):
+            if name in seen:
+                continue
+            if name not in left or left[name] == "opaque" or left[name] != right.get(name):
+                return False
+            seen.add(name)
+            pending.append(left[name])
+    return True
+
+
+def table_imports(units):
+    """Match explicit external constant declarations to unique strong definitions.
+
+    Keep the defining module digest even for a unit containing only data.
+    This makes the imported initializer part of the caller's summary cache key.
+    """
+    ambiguous, declarations, definitions = _global_index(units.items())
+    schemas, sources = {}, {}
+    imports = defaultdict(list)
+
+    def schema(unit):
+        if unit not in schemas:
+            text = units[unit]
+            schemas[unit] = target_layout(text), dict(extract.parse_types(text))
+        return schemas[unit]
+
+    for name in (declarations.keys() & definitions.keys()) - ambiguous:
+        source, line = definitions[name]
+        roots, slots, _ = initializers(line, set())
+        layout, types = schema(source)
+        if source not in sources:
+            # An opaque pointer can also name data. A local data symbol must
+            # never resolve to a public function in a different module.
+            functions = re.findall(rf"^(?:define|declare) [^@\n]*@({extract.SYMBOL})\(",
+                                   units[source], re.M)
+            sources[source] = digest(units[source]), set(functions)
+        module, functions = sources[source]
+        qualified = {}
+        for key, value in slots.items():
+            if value.initial <= functions:
+                refs = (ImportedTarget(source, name, module, n) for n in value.initial)
+                qualified[key] = Targets(frozenset(refs))
+        for unit, ty in declarations[name]:
+            other_layout, other_types = schema(unit)
+            if (roots.get(name) == ty and layout == other_layout and
+                    _same_types(ty, types, other_types)):
+                imports[unit].append((name, ty, qualified))
+    return ambiguous, imports
+
+
+def initializers(text, owned, ambiguous=frozenset(), imports=()):
     """Index nested aggregates by typed field path, retaining unknown leaves.
 
     Rejects interposable linkages (weak, linkonce, common, extern_weak,
@@ -91,6 +176,9 @@ def initializers(text, owned, ambiguous=frozenset()):
     symbol has multiple non-local definitions across translation units.
     """
     roots, slots, mutable = {}, {}, set()
+    for name, ty, entries in imports:
+        roots[name] = ty
+        slots.update(entries)
 
     def visit(item, key, protected):
         ty, pos = extract.read_ty(item, 0)
@@ -109,7 +197,7 @@ def initializers(text, owned, ambiguous=frozenset()):
         if not line.startswith("@") or "ptr @" not in line:
             continue
         m = _GLOBAL_DEF_RE.match(line)
-        if not m:
+        if not m or m[3] not in ("constant", "global"):
             continue
         tokens = _prefix_tokens(m[2])
         if tokens & INTERPOSABLE_LINKAGES:

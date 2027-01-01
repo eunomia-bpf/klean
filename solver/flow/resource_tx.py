@@ -98,7 +98,11 @@ def exposes(line, names):
 
 
 def names_global(text, name):
-    return re.search(rf"@{re.escape(name)}(?![A-Za-z0-9_.$-])", text)
+    """LLVM spells one global as @g or @"g", with hex escapes inside quotes."""
+    return any(name == re.sub(r"\\(\\|[0-9a-fA-F]{2})",
+                              lambda m: "\\" if m[1] == "\\" else chr(int(m[1], 16)),
+                              symbol.strip('"'))
+               for symbol in re.findall(rf"@({extract.SYMBOL})", text))
 
 
 def scan(unit, path, rules, resource, flags=0):

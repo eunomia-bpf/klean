@@ -32,7 +32,7 @@ def check(name, args, post, init="(fun _ => {mem := Mem.empty})"):
 
 # Each table supplies C and BitVec operations. No SSA names, block labels or
 # manual stepping enter the specifications.
-operations = [(3, "^", "^^^"), (17, "&", "&&&"), (251, "|", "|||")]
+operations = [(3, "^", "^^^"), (17, "&", "&&&"), (251, "|", "|||"), (1021, "^", "^^^")]
 observations = 0
 for w, ty in [(32, "unsigned"), (64, "unsigned long long")]:
     cases = "".join(f"case {key}: return a {op} b;\n" for key, op, _ in operations)

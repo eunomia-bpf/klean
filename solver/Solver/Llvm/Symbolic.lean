@@ -242,6 +242,6 @@ macro "llvm_paths" : tactic => `(tactic|
      UInt8.toNat_ofNat, Nat.and_comm, Nat.or_comm, Nat.xor_comm, Nat.add_comm]
    all_goals try simp (disch := omega) only [Nat.mod_mod, Nat.mod_eq_of_lt,
      ite_eq_left, ite_eq_right, Option.map_some, Option.getD_some, Option.isSome_some]
-   all_goals first | rfl | omega | skip))
+   all_goals first | rfl | (solve | simp) | omega | skip))
 
 end Klean.Llvm.Symbolic

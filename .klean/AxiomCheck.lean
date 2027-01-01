@@ -1489,6 +1489,7 @@ run_cmd do
   let env ← getEnv
   let cs : List Name := [
     ``Klean.Llvm.Symbolic.Closed.scalar_sound,
+    ``Klean.Llvm.Symbolic.Closed.transfer_sound,
     ``Klean.Llvm.Symbolic.Closed.walk_sound,
     ``Klean.Llvm.Symbolic.Closed.Ordered.discharges,
     ``Klean.Llvm.Symbolic.Closed.Ordered.returns,

@@ -152,6 +152,7 @@ jobs:
         run: |
           python3 tests/summary/check.py
           python3 tests/extractor/test_dispatch_sweep.py
+          python3 tests/extractor/test_callees.py
           python3 tests/extractor/test_indexed_gep.py
           python3 tests/extractor/test_lowered_admission.py
           python3 tests/extractor/test_read_templates.py

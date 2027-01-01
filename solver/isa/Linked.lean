@@ -58,6 +58,8 @@ def main (args : List String) : IO Unit := do
     if let some xs := candidate img pc widths then
       if source || landing then
         let body := xs.map (List.map UInt8.ofBitVec)
+        if source && Solver.EndToEnd.LinkedGraph.acceptExit pc xs then
+          IO.println (Lean.toJson (pc, "exclusion", widths.sum, body.map (List.map UInt8.toNat))).compress
         let ok := if source then (Solver.Binary.lift (Solver.Binary.layout pc body)).isSome
           else (Solver.Binary.decode body.flatten).isSome
         if ok then

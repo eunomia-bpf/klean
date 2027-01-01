@@ -328,11 +328,6 @@ def read_val(s, i):
     return (s[i:].split(",")[0].split(")")[0].strip(), "raw"), i
 
 
-def parse_gep_extra(s, i):
-    """Parse an inline constant expression for a GEP index, e.g. `inttoptr (i8 0 to ptr)`."""
-    return read_val(s, i)
-
-
 INLINE_ASM = re.compile(
     rf'(?<!\S)asm\s+((?:(?:sideeffect|alignstack|inteldialect|unwind)\s+)*)'
     rf'({QUOTED})\s*,\s*({QUOTED})\s*\(')
@@ -540,10 +535,20 @@ def parse_call(body, result, op):
         call = dict(result=result, op=op, callee=operand[1:] if direct else None,
                     indirect=not direct, operand=operand, args=args,
                     arg_tys=[read_ty(a, 0)[0] for a in inputs])
-        # A variadic call spells the function type after the return type.
-        prefix = re.sub(r"\s+\([^()]*\)$", "", body[:match.start()].strip())
-        if (ret := re.search(r"(?<!\S)i([1-9]\d*)$", prefix)) and int(ret[1]) <= 64:
-            call["ret_ty"] = ret[0]
+        # The return type is the first type after tail markers, calling
+        # conventions and result attributes (e.g. `call i8 noundef @f`).
+        prefix = body[:match.start()].strip()
+        for _ in range(8):
+            before = prefix
+            prefix = re.sub(r"^(?:tail|musttail|notail|fastcc|ccc|coldcc|fastcallcc|"
+                            r"x86_fastcallcc|x86_64_sysvcc|win64|aarch64_aapcscc|swiftcc|"
+                            r"ptx_device|amdgpu_\w+|hipcc|cc\d+)\s+", "", prefix)
+            prefix = strip_attrs(prefix)
+            if prefix == before:
+                break
+        ret, _ = read_ty(prefix, 0)
+        if re.fullmatch(r"i([1-9]\d*)", ret or "") and int(ret[1:]) <= 64:
+            call["ret_ty"] = ret
         if op == "call" and result and (checked := OVERFLOW.fullmatch(operand)):
             sign, arithmetic, bits = checked.groups()
             ret = PAIR.fullmatch(body[:match.start()].strip())
@@ -727,6 +732,8 @@ def parse_one_insn(text, triple="", *, abi=None):
                "base": base_val, "steps": steps}
         if match := re.match(r"ptr\s+addrspace\((\d+)\)", base.strip()):
             ins["addrspace"] = int(match[1])
+        if base.strip().startswith("<") or any(str(ty).startswith("<") for ty, _ in steps):
+            ins["vector"] = True
         return ins
     if kw in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
         rest = s[len(kw):].strip()
@@ -788,8 +795,11 @@ def parse_one_insn(text, triple="", *, abi=None):
             return {"result": result, "op": "extram", "raw": s[:200]}
         parts = split_top(m.group(2))
         c, _ = read_val(parts[0], 0)
-        return {"result": result, "op": "select", "ty": read_ty(parts[1].strip(), 0)[0],
-                "cond": c[0], "t": flow_operand(parts[1], abi), "f": flow_operand(parts[2], abi)}
+        ins = {"result": result, "op": "select", "ty": read_ty(parts[1].strip(), 0)[0],
+               "cond": c[0], "t": flow_operand(parts[1], abi), "f": flow_operand(parts[2], abi)}
+        if m[1] != "i1":
+            ins["vector"] = True
+        return ins
     if kw == "phi":
         rest = s[len("phi"):].strip()
         ty, i = read_ty(rest, 0)
@@ -1846,6 +1856,18 @@ def lean_call(ins):
     return f"{{ callee := {callee}, args := {args}, ret := {ret} }}"
 
 
+def lanewise(ins):
+    """True when the operation computes one value per vector lane."""
+    if ins.get("vector"):
+        return True
+    key = {"zext": "from", "sext": "from", "trunc": "from",
+           "ptrtoint": "from", "inttoptr": "from"}.get(ins.get("op"), "ty")
+    return (ins.get("op") in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr",
+                              "udiv", "sdiv", "urem", "srem", "zext", "sext", "trunc",
+                              "ptrtoint", "inttoptr")
+            and str(ins.get(key, "")).startswith("<"))
+
+
 # `lean_ty` sizes only these. Every other type would become an 8-byte pointer.
 SIZED = r"(?:i[1-9]\d*|ptr)"
 SIZED_ACCESS = re.compile(
@@ -1858,7 +1880,11 @@ def emit_insn(ins, entry_slot=None):
     r = ins.get("result")
     res = "some " + json.dumps(r[1:]) if r and r.startswith("%") else "none"
     op = ins.get("op")
-    if op in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
+    if lanewise(ins):
+        # The evaluator holds one word per register. No emitted instruction
+        # defines this operand, so the operation has no result.
+        body = 'Instr.freeze (Ty.i 1) (Val.reg "<vector>")'
+    elif op in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
         fl = ins.get("flags", {})
         w = iw(ins.get("ty"), 32)
         f = (f"{{ nsw := {str(fl.get('nsw', False)).lower()}, "

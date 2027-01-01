@@ -1,5 +1,6 @@
-"""Blank assembly templates reach the returning-call replay. Others do not."""
+"""Only the explicit store replay accepts arbitrary assembly templates here."""
 
+from hashlib import sha1
 from pathlib import Path
 from io import StringIO
 import sys
@@ -37,6 +38,34 @@ class BarrierAdmission(unittest.TestCase):
 
     def test_instructions_are_rejected(self):
         self.assertEqual(ssa.returning_plans(parse("mfence")), {})
+
+    def test_only_explicit_stores_cross_nonblank_assembly(self):
+        source = """define void @write(ptr %p, i32 %x) {
+entry:
+  call void asm sideeffect "mfence", "~{memory}"()
+  store i32 %x, ptr %p
+  ret void
+}
+"""
+        with tempfile.TemporaryDirectory() as temp:
+            work = Path(temp)
+            (work / "ir").mkdir()
+            pack = ROOT / "tests/extractor/preempt.toml"
+
+            def candidates(text):
+                (work / "ir/input.ll").write_text(text)
+                fn, = K.parse_ll(text)
+                inventory = {"write@input.ll": sha1(K.canon_fn(fn).encode()).hexdigest()[:16]}
+                return list(ssa.candidates(work, None, pack, inventory))
+
+            batch = candidates(source)
+            (_, definition, plans), = batch
+            self.assertIn('Callee.asm "mfence"', definition)
+            self.assertEqual(list(plans), ["reduced_stores"])
+            with tempfile.NamedTemporaryFile() as guard:
+                ssa.check(batch, guard)
+            self.assertEqual(candidates(source.replace(") {", ") returns_twice {")), [])
+            self.assertEqual(candidates(source.replace("  store", "  %v = fneg float 1.0\n  store")), [])
 
 
 if __name__ == "__main__":

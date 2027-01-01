@@ -102,19 +102,29 @@ done:
     fn, = rp.extract.iter_functions(text)
     plan = rp.store_plan(fn)
     assert plan
-    chunks = [rp.HEADER, rp.declaration(fn), rp.store_theorem(0, "fn_write_loop", plan)]
+    chunks = [rp.HEADER]
+    call = "call i8 @read_byte()"
+    replies = [call, 'call i8 asm sideeffect "mov $1, $0", "=r,r,~{memory}"(i8 %i)',
+               "call i8 @llvm.expect.i8(i8 %i, i8 0)"]
+    for i, reply in enumerate(replies):
+        caller, = rp.extract.iter_functions(text.replace(call, reply))
+        candidate = rp.store_plan(caller)
+        assert candidate
+        chunks.append(f"namespace Reply{i}\n{rp.declaration(caller)}end Reply{i}\n" +
+                      rp.store_theorem(i, f"Reply{i}.fn_write_loop", candidate))
+
     result = text.replace("store i8 %next", "store i8 %r")
     for i, changed in enumerate([
-            result,
-            result.replace("call i8 @read_byte()", "load i8, ptr %p"),
+            *(result.replace(call, reply) for reply in replies),
+            result.replace(call, "load i8, ptr %p"),
             text.replace("[ %next, %body ]", "[ poison, %body ]"),
-            text.replace("%i, 1", "%i, 255")], 1):
+            text.replace("%i, 1", "%i, 255")], len(replies)):
         bad, = rp.extract.iter_functions(changed)
         assert rp.store_plan(bad) is None
         chunks.append(f"namespace Bad{i}\n{rp.declaration(bad)}end Bad{i}\n"
                       f"theorem cert_{i} : Reduced.checkPlan Bad{i}.fn_write_loop "
                       f"(Reduced.storePlan {plan['cuts']}) = false := by decide +kernel\n")
-    rp.cache.run_lean("".join(chunks), 5, rp.cache.MEMORY_MIB)
+    rp.cache.run_lean("".join(chunks), len(chunks) - 1, rp.cache.MEMORY_MIB)
 
 
 def main():

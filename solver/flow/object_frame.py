@@ -1,13 +1,14 @@
 """Propose closed incoming callback sets for the symbolic SCC replay.
 
-Only direct callers of local/hidden definitions are considered. As for
-initializer tables, binding to the complete linked program remains explicit.
+Direct callers supply local or hidden definitions. Extending this to DSO
+definitions requires an explicit closed snapshot. Machine steps, guards and
+the completeness of the projection remain binding obligations.
 """
 from collections import Counter, defaultdict
 import re
 
 from summary import extract
-from indirect_targets import CallbackTarget, Targets
+from indirect_targets import CallbackTarget, Targets, callback_arms, installations
 
 
 _LOCAL = rf"%{extract.SYMBOL}"
@@ -29,24 +30,6 @@ def aliases(fn, layout, base):
                 counts[ins["result"]] -= 1
                 offsets[ins["result"]] = offsets[ins["base"]] + delta
     return offsets, counts
-
-
-def formal(fn, layout, operand):
-    params = [(i, v) for i, (v, t) in enumerate(zip(fn["pnames"], fn["ptypes"])) if t == "ptr" and v]
-    for index, name in params:
-        if operand == name:
-            return index, None
-    for index, name in params:
-        offsets, counts = aliases(fn, layout, name)
-        field = None
-        for _, _, ins in extract.instructions(fn):
-            if ins["op"] == "load" and (m := _LOAD.match(ins["raw"])) and m[2] in offsets:
-                counts[m[2]] -= 1
-                if ins["result"] == operand and m[1] == "ptr":
-                    field = offsets[m[2]]
-        if field is not None and not any(counts[v] for v in offsets):
-            return index, field
-    return None
 
 
 def dominates(fn, store, call):
@@ -118,8 +101,8 @@ def stack_field(fn, layout, base, offset, call):
         if start + width <= offset or offset + 8 <= start:
             writes.append((start, width))
         elif (init is None and start == offset and m[1] == "ptr"
-              and re.fullmatch(rf"@{extract.SYMBOL}", m[2])):
-            init = (block, i), m[2][1:]
+              and re.fullmatch(rf"[@%]{extract.SYMBOL}", m[2])):
+            init = (block, i), m[2]
         else:
             return None
     if not init or any(counts[v] for v in offsets) or not dominates(fn, init[0], call):
@@ -128,30 +111,70 @@ def stack_field(fn, layout, base, offset, call):
                          store=init[0], writes=sorted(set(writes)))
 
 
-def propose(rows, units):
-    """Join all incoming alternatives, never a subset of known callers."""
-    pending = [(r, s) for r in rows for s in r["sites"] if s["indirect"] and not s["target"]
-               and r["callback_scope"]]
-    if not pending:
-        return
-    names = {r["name"] for r, _ in pending}
-    incoming, needed = defaultdict(list), defaultdict(set)
-    for r, _ in pending:
-        needed[r["unit"]].add(r["name"])
+def borrow(row, fn, layout, operand):
+    """Recognize a stable field across self calls. Record all callbacks that
+    take the record itself: *each* must be bound to non-capturing readers."""
+    sites = {(s["block"], s["index"]): s for s in row["sites"]}
+    for index, (base, ty) in enumerate(zip(fn["pnames"], fn["ptypes"])):
+        if ty != "ptr" or not base:
+            continue
+        offsets, counts = aliases(fn, layout, base)
+        fields, writes, readers = {}, set(), []
+        for _, _, ins in extract.instructions(fn):
+            if ins["op"] == "load" and (m := _LOAD.match(ins["raw"])) and m[2] in offsets:
+                counts[m[2]] -= 1
+                if m[1] == "ptr":
+                    fields[ins["result"]] = offsets[m[2]]
+            if ins["op"] == "store" and (m := _STORE.match(ins["raw"])) and m[3] in offsets:
+                counts[m[3]] -= 1
+                width = 8 if m[1] == "ptr" else (int(m[1][1:]) + 7) // 8
+                writes.add((offsets[m[3]], width))
+        if operand not in fields:
+            continue
+        for b, (_, block) in enumerate(fn["blocks"]):
+            for i, ins in enumerate(block):
+                if ins["op"] != "call" or base not in ins["args"]:
+                    continue
+                arg = ins["args"].index(base)
+                if ins["callee"] == fn["name"] and arg == index:
+                    counts[base] -= 1
+                elif ins["indirect"] and ins["operand"] in fields and (b, i) in sites:
+                    counts[base] -= 1
+                    readers.append((fields[ins["operand"]], arg, sites[b, i]["signature"]))
+        if not any(counts[v] for v in offsets):
+            return index, fields[operand], writes, readers
+    return None
+
+
+def incoming_index(rows, units, pending):
+    """Index the backwards slice, including wrappers with no indirect sites."""
+    incoming = defaultdict(list)
     for row in rows:
         for site in row["sites"]:
-            if not site["indirect"] and site["operand"][1:] in names:
+            if not site["indirect"]:
                 incoming[site["operand"][1:]].append((row, site))
-                needed[row["unit"]].add(row["name"])
-    # Address taking, aliases, unparsed calls and competing definitions all
-    # prevent closing an incoming set. Count references outside debug data.
-    uses, total, bodies = {}, Counter(), {}
+    needed, names, calls = defaultdict(set), set(), {}
+    todo = [r for r, _ in pending]
+    while todo:
+        row = todo.pop()
+        unit, name = row["unit"], row["name"]
+        if name in needed[unit]:
+            continue
+        needed[unit].add(name)
+        if not row["callback_scope"] or not row["abi"]:
+            continue
+        names.add(name)
+        edges = [(r, s) for r, s in incoming[name] if not row["local"] or r["unit"] == unit]
+        if edges and all(s["signature"] == row["abi"] for _, s in edges):
+            calls[unit, name] = edges
+            todo.extend(r for r, _ in edges)
+
+    uses, total, bodies, headers = {}, Counter(), {}, {}
+    local = {(r["unit"], r["name"]): r["abi"] for r in rows if r["local"]}
     for unit, text in units.items():
         refs = Counter()
         for line in text.splitlines():
-            if line.startswith("!") or line.lstrip().startswith("#"):
-                continue
-            if line.startswith("declare "):
+            if line.startswith(("!", "declare ")) or line.lstrip().startswith("#"):
                 continue
             refs.update(n for n in re.findall(rf"@({extract.SYMBOL})", line) if n in names)
         total.update(refs)
@@ -159,40 +182,179 @@ def propose(rows, units):
         if unit in needed:
             layout = extract.DataLayout(text, {"%" + n: t for n, t in extract.parse_types(text)})
             for fn in extract.iter_functions(text):
+                if (unit, fn["name"]) in local:
+                    headers[unit, fn["name"]] = fn["header"], local[unit, fn["name"]]
                 if fn["name"] in needed[unit]:
-                    bodies[unit, fn["name"]] = fn, layout
-
-    for row, site in pending:
+                    defs = {i["result"]: i for _, _, i in extract.instructions(fn) if i["result"]}
+                    bodies[unit, fn["name"]] = fn, layout, defs
+    for row in rows:
         unit, name = row["unit"], row["name"]
-        calls = [(r, s) for r, s in incoming[name] if not row["local"] or r["unit"] == unit]
         refs = uses[unit][name] if row["local"] else total[name]
-        if not calls or refs != 1 + len(calls) or not row["abi"]:
-            continue
-        param = formal(*bodies[unit, name], site["operand"])
-        if not param:
-            continue
-        index, offset = param
-        entries, inputs = set(), []
-        for caller, edge in calls:
-            if edge["signature"] != row["abi"] or index >= len(edge["args"]):
-                break
-            fn, layout = bodies[caller["unit"], caller["name"]]
-            actual = edge["args"][index]
-            if offset is None:
-                if not re.fullmatch(rf"@{extract.SYMBOL}", actual):
-                    break
-                target, frame = actual[1:], {}
-            else:
-                call = fn["blocks"][edge["block"]][0], edge["index"]
-                result = stack_field(fn, layout, actual, offset, call)
-                if result is None:
-                    break
-                target, frame = result
-            entries.add(((len(inputs),), CallbackTarget(caller["unit"], target)))
-            inputs.append(dict(caller=caller["implementation"], block=edge["block"],
-                               index=edge["index"], argument=index, **frame))
+        if refs != 1 + len(calls.get((unit, name), ())):
+            calls.pop((unit, name), None)
+    return calls, bodies, headers
+
+
+def scalar(row, operand, calls, bodies):
+    """Construct a finite graph, never interpreting a cycle as an input.
+    A port is specific to a definition, its SSA value and its null policy."""
+    ports, ids, queue = [], {}, []
+
+    def port(r, value, default=None):
+        key = r["unit"], r["name"], value, default
+        if key not in ids:
+            ids[key] = len(queue)
+            queue.append((r, value, default))
+        return ids[key]
+
+    port(row, operand)
+    # New dependencies append to this worklist while it is being traversed.
+    for r, value, default in queue:
+        key = r["unit"], r["name"]
+        fn, _, defs = bodies[key]
+        inputs, parents = [], []
+        ports.append((inputs, parents))
+        if re.fullmatch(rf"@{extract.SYMBOL}", value):
+            inputs.append((CallbackTarget(r["unit"], value[1:]), {}))
+        elif value in fn["pnames"] and value:
+            index = fn["pnames"].index(value)
+            if fn["ptypes"][index] != "ptr" or key not in calls:
+                return None
+            for caller, edge in calls[key]:
+                if index >= len(edge["args"]):
+                    return None
+                actual = edge["args"][index]
+                proof = dict(caller=caller["implementation"], block=edge["block"],
+                             index=edge["index"], argument=index)
+                if actual == "null" and default:
+                    inputs.append((default, proof))
+                elif re.fullmatch(rf"@{extract.SYMBOL}", actual):
+                    inputs.append((CallbackTarget(caller["unit"], actual[1:]), proof))
+                else:
+                    parents.append(port(caller, actual, default))
+        elif arms := callback_arms(fn, defs.get(value, {}), defs):
+            for arm, replacement in arms:
+                if replacement:
+                    replacement = CallbackTarget(r["unit"], replacement[1:])
+                parents.append(port(r, arm, replacement or default))
         else:
-            site.update(target=Targets(frozenset(entries)), callback_inputs=inputs)
+            return None
+
+    # Every dependency must have at least one concrete originating input.
+    live = {i for i, (inputs, _) in enumerate(ports) if inputs}
+    while more := {i for i, (_, ps) in enumerate(ports) if i not in live and live.intersection(ps)}:
+        live.update(more)
+    return ports if len(live) == len(ports) else None
+
+
+def reader(headers, target, arg, signature):
+    header, abi = headers.get((target.unit, target.name), ("", None))
+    if not abi or signature != abi:
+        return False
+    _, sep, rest = header.partition("@" + target.name + "(")
+    end = extract.closing_paren(rest, 0) if sep else None
+    params = extract.split_top(rest[:end]) if end is not None else []
+    if arg >= len(params):
+        return False
+    attrs = set(params[arg].split())
+    return {"ptr", "nocapture"} <= attrs and bool(attrs & {"readnone", "readonly"})
+
+
+def field_ports(row, operand, calls, bodies, headers):
+    key = row["unit"], row["name"]
+    fn, layout, _ = bodies[key]
+    info = borrow(row, fn, layout, operand)
+    if not info:
+        return None
+    index, offset, writes, readers = info
+    ports = [([], [])]
+    for caller, edge in calls[key]:
+        if index >= len(edge["args"]):
+            return None
+        base = edge["args"][index]
+        if caller is row and base == fn["pnames"][index]:
+            ports[0][1].append(0)
+            continue
+        owner, abi, _ = bodies[caller["unit"], caller["name"]]
+        call = owner["blocks"][edge["block"]][0], edge["index"]
+        for field in sorted({offset} | {k for k, _, _ in readers}):
+            result = stack_field(owner, abi, base, field, call)
+            if not result:
+                return None
+            value, frame = result
+            graph = scalar(caller, value, calls, bodies)
+            if not graph or any(start + size > frame["extent"] or
+                                (start < field + 8 and field < start + size)
+                                for start, size in writes):
+                return None
+            for k, arg, signature in readers:
+                if k == field and not all(reader(headers, t, arg, signature)
+                                          for xs, _ in graph for t, _ in xs):
+                    return None
+            if field != offset:
+                continue
+            frame.update(caller=caller["implementation"], block=edge["block"],
+                         index=edge["index"], argument=index, writes=sorted(set(frame["writes"]) | writes))
+            start = len(ports)
+            ports[0][1].append(start)
+            for xs, ps in graph:
+                inputs = [(t, dict(frame, **({"source": proof} if proof else {}))) for t, proof in xs]
+                ports.append((inputs, [start + j for j in ps]))
+    return ports if len(ports) > 1 else None
+
+
+def guarded_slot(row, site, bodies, installed):
+    """Require a non-null test of this same SSA value on every incoming edge."""
+    import forward
+
+    fn, _, defs = bodies[row["unit"], row["name"]]
+    load = defs.get(site["operand"], {})
+    m = re.match(rf"load ptr, ptr (@{extract.SYMBOL})(?:,|$)", load.get("raw", ""))
+    if not m or (row["unit"], m[1]) not in installed or not site["block"]:
+        return None
+    guards = []
+    label = fn["blocks"][site["block"]][0]
+    for _, block in fn["blocks"]:
+        if not block or block[-1]["op"] not in forward.TERMS:
+            return None
+        term = block[-1]
+        if label not in forward.edges(term):
+            continue
+        if term["op"] != "cbr" or term["t"] == term["f"]:
+            return None
+        test = defs.get(term["cond"], {})
+        pred = "ne" if term["t"] == "%" + label else "eq"
+        if (test.get("op") != "icmp" or test["ty"] != "ptr" or test["pred"] != pred or
+                test["lhs"] != site["operand"] or test["rhs"] != "null"):
+            return None
+        guards.append(term["cond"])
+    if guards:
+        return [([(installed[row["unit"], m[1]], dict(slot=m[1], guards=guards))], [])]
+    return None
+
+
+def propose(rows, units):
+    installed = installations(units)
+    readers = {unit for unit, _ in installed}
+    pending = [(r, s) for r in rows for s in r["sites"] if s["indirect"] and not s["target"]
+               and (r["callback_scope"] or r["unit"] in readers)]
+    if not pending:
+        return
+    calls, bodies, headers = incoming_index(rows, units, pending)
+    for row, site in pending:
+        ports = guarded_slot(row, site, bodies, installed) if row["unit"] in readers else None
+        if not ports and (row["unit"], row["name"]) in calls:
+            operand = site["operand"]
+            ports = scalar(row, operand, calls, bodies) or field_ports(row, operand, calls, bodies, headers)
+        if not ports:
+            continue
+        entries, inputs = set(), []
+        for xs, _ in ports:
+            for target, proof in xs:
+                entries.add(((len(inputs),), target))
+                inputs.append(proof)
+        site.update(target=Targets(frozenset(entries)), callback_inputs=inputs,
+                    callback_ports=[(len(xs), ps) for xs, ps in ports])
 
 
 def render(site, name):
@@ -200,14 +362,19 @@ def render(site, name):
     sources = []
     for target, proof in zip(site["initial"], site["callback_inputs"], strict=True):
         if "allocation" not in proof:
-            sources.append(f".arg {target}")
+            kind = "installed" if "slot" in proof else "arg"
+            sources.append(f".{kind} {target}")
             continue
         obj = f'.stack {len(sources)}'
         writes = [".shared", *(f".field ⟨{obj}, {start}, {width}⟩" for start, width in proof["writes"])]
         sources.append(f'.field {target} ⟨{obj}, {proof["offset"]}, 8⟩ {proof["extent"]} '
                        f'[{", ".join(writes)}]')
+    ports, start = [], 0
+    for n, parents in site["callback_ports"]:
+        ports.append(f'⟨[{", ".join(sources[start:start+n])}], {parents}⟩')
+        start += n
     return (f'def {name} : Table := ⟨{site["initial"]}, [], {site["targets"]}⟩\n'
-            f'theorem {name}_ok : ObjectFrame.Discharged [{", ".join(sources)}] {name} :=\n'
-            '  ObjectFrame.discharge (by decide +kernel)\n'
+            f'theorem {name}_ok : ObjectFrame.Routed [{", ".join(ports)}] {name} :=\n'
+            '  ObjectFrame.route (by decide +kernel)\n'
             f'run_meta do\n  unless Klean.constantOk (← Lean.getEnv) ``{name}_ok do\n'
             '    throwError "callback frame audit failed"')

@@ -3,21 +3,21 @@
 ## Property-relative coverage
 
 Measured 2027-01-01 UTC with Clang 19.1.7 and Lean 4.35.0. The extractor, local
-Flow rules and assembly checks are from `e038f64`. The machine replay combines
+Flow rules and assembly checks are from `eb818a2`. The Flow replay combines
 [Flow.verified](../solver/Solver/EndToEnd/Flow.lean) and
 [CallFrame.balanced](../solver/Solver/EndToEnd/CallFrame.lean). Each column counts
 evidence for the property and unit in that row. Zero means no proof at
-that tier was produced. Function, instruction site and transaction counts
+that tier was produced. Function and instruction site counts
 have different units and must be read separately.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Minimal build, [preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | 0 |
-| Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 17,195 | 0 | 0 |
-| [PVSCSI](../usecases/linux/packs/pvscsi.toml), one projected transaction, no access after free | 1 | 1 | 1 | 0 |
+| Minimal build, defined branch and switch selectors, emitted SSA functions | 16,979 | 376 | 376 | 72 |
+| Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 17,198 | 0 | 0 |
 
-- **Extracted** counts parsed LLVM functions for the compilation database,
-  or the separately compiled slice with selected CFG walks.
+- **Extracted** counts parsed LLVM functions and inline assembly sites
+  from the compilation database.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
   The sweep checks a binary discipline for preemption increments and
   decrements. Of 860 active functions, 645 passed, 102 released an unheld
@@ -30,6 +30,58 @@ have different units and must be read separately.
   of one machine, with residual assumptions in its premises.
 - **ClosedForProperty** requires transitive implementation, hardware and
   artifact obligations to be settled for the named property.
+
+### Defined branch and switch selectors
+
+[Dispatch.verified](../solver/Solver/EndToEnd/Dispatch.lean) proves that
+whenever the selected CPU reaches a conditional branch or switch with
+no instructions left in the block, the selector evaluates to a word.
+The theorem starts at `Effect.enter` with one word per parameter. It covers
+every reachable state of `Hardware.machine` for arbitrary platform, device,
+address binding and CPU, including other CPU steps and raw hardware steps.
+
+Of 16,979 extracted functions, 11,896 contain at least one conditional
+branch or switch. The 376 certified functions span 168 translation units,
+1,940 blocks, 780 conditional branches and 66 switches. In 91 functions
+the proof needs register facts on entry to a non-entry block. Counts
+refer to syntax in the certified bodies, without assuming every block runs.
+
+The [search](../usecases/linux/scripts/dispatch.py) propagates register
+requirements backwards to a fixed point. Lean checks parameter bindings,
+each instruction and every outgoing edge, including back edges, against
+the emitted function. An overwrite drops the old fact unless the new
+value is proved concrete. The sweep skips bodies with calls, unsupported
+transfers or unresolved aggregate offsets. It gives no credit for branches
+whose selectors depend on unproved results such as a loop-carried phi.
+
+`View.frameLift_sound` lifts the register invariant to the selected CPU.
+For 304 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
+`ContractSatisfied` for defined load results. On a reachable step that
+resumes execution after a named load, the destination register must hold
+a word. This covers both private and shared loads. The other 72 functions
+have an empty residual list. `Verified.discharge` consumes the exact
+selector contract for the same machine, entry and CPU while retaining
+the load premise when needed and the caller's remaining obligations.
+
+Closure here concerns only selector definedness on the emitted SSA.
+The proof allows earlier faults and does not establish termination,
+correct lowering of the source, or correspondence to linked instruction
+bytes. **Zero functions are closed for this property on the linked kernel.**
+Function counts for different properties can overlap.
+
+| Selector definedness by scope | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| mm | 1,680 | 23 | 23 | 5 |
+| fs | 2,224 | 44 | 44 | 10 |
+| ipc | 0 | 0 | 0 | 0 |
+| kernel/locking | 138 | 1 | 1 | 1 |
+| kernel/sched | 672 | 20 | 20 | 2 |
+| drivers | 2,386 | 43 | 43 | 7 |
+| net | 0 | 0 | 0 | 0 |
+| crypto | 0 | 0 | 0 | 0 |
+| kernel/bpf | 2,544 | 76 | 76 | 22 |
+| Other | 7,335 | 169 | 169 | 25 |
+| Total | 16,979 | 376 | 376 | 72 |
 
 ### What the conditional Flow count means
 
@@ -91,12 +143,12 @@ including interference, by stuttering or following a projected move.
 Neither call resolution nor the local instruction receipts prove these
 bindings. No function is closed for the linked kernel.
 
-### Subsystem totals
+### Flow and assembly subsystem totals
 
 The [scope manifest](../usecases/linux/packs/sweep.toml) partitions all C
-inputs by source path. The two build properties are measured independently.
-The frame column is a subset of both function proof columns. No function
-or site has a closed proof, and no assembly site has a conditional proof.
+inputs by source path. Flow and assembly are measured independently.
+The frame column is a subset of both Flow proof columns. No Flow function
+or assembly site has a closed proof, and no assembly site has a conditional proof.
 An empty scope has no compiled C input.
 
 | Scope | C units | Functions extracted | Functions local | Functions conditional | Frame proofs | Sites extracted | Sites local |
@@ -110,8 +162,8 @@ An empty scope has no compiled C input.
 | net | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | crypto | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | kernel/bpf | 60 | 2,544 | 676 | 676 | 570 | 2,901 | 2,130 |
-| Other | 459 | 7,335 | 1,593 | 1,593 | 1,381 | 9,949 | 8,047 |
-| Total | 773 | 16,979 | 3,402 | 3,402 | 2,757 | 22,069 | 17,195 |
+| Other | 459 | 7,335 | 1,593 | 1,593 | 1,381 | 9,949 | 8,050 |
+| Total | 773 | 16,979 | 3,402 | 3,402 | 2,757 | 22,069 | 17,198 |
 
 ## Minimal build and assembly accounting
 
@@ -145,9 +197,9 @@ scope for both sets of tiers and the later sites' primary debt.
 
 | Inline assembly sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| Through first `callbr` or end of function | 20,436 | 15,907 | 0 | 0 |
+| Through first `callbr` or end of function | 20,436 | 15,910 | 0 | 0 |
 | After first `callbr` | 1,633 | 1,288 | 0 | 0 |
-| Full stream | 22,069 | 17,195 | 0 | 0 |
+| Full stream | 22,069 | 17,198 | 0 | 0 |
 
 **Atomic ops = 0** counts the LLVM opcodes `atomicrmw`, `cmpxchg` and `fence`.
 The sweep cross-checks these counts against Clang IR. It separately
@@ -178,259 +230,35 @@ device visibility.
 | --- | ---: | ---: |
 | Empty memory clobber | 4,194 | 4,427 |
 | Empty register constraint | 70 | 75 |
-| Sequential x86lean | 13,747 | 14,677 |
+| Sequential x86lean | 13,750 | 14,680 |
 | System interface | 2,090 | 2,443 |
 | LNSym | 0 | 0 |
-| PrivAsmTCB | 335 | 447 |
+| PrivAsmTCB | 332 | 444 |
 | Total | 20,436 | 22,069 |
 
-The assembly command counts 21,622 sites outside `PrivAsmTCB`. Its
+The assembly command counts 21,625 sites outside `PrivAsmTCB`. Its
 coverage field includes 4,427 empty memory clobbers recognized by syntax.
 For the stricter **LocallyCertified** column, the sweep requires each
 site's canonical instruction references to resolve to audited theorems.
-That leaves 17,195 sites backed by 209 distinct certificates. Of 5,457
-functions with sites, 5,223 have no residual site in the assembly command's classification.
+That leaves 17,198 sites backed by 211 distinct certificates. Of 5,457
+functions with sites, 5,224 have no residual site in the assembly command's classification.
 
 The sweep reads the solver's debt assignment for each residual site.
-The first five rows partition all 447 residuals. The last row overlaps
+The first five rows partition all 444 residuals. The last row overlaps
 every category because canonical replay leaves final binary binding open.
 
 | Debt | Sites | Next obligation |
 | --- | ---: | --- |
 | ControlFlowLiftingDebt | 108 | Branching assembly and alternatives |
-| IsaContractDebt | 305 | Operand constraints, decoding and remaining instruction effects |
+| IsaContractDebt | 302 | Operand constraints, decoding and remaining instruction effects |
 | MissingInterruptSemantics | 8 | Interrupt acceptance and restore |
 | MissingPrivilegeSemantics | 15 | Privileged register effects |
 | MissingDeviceSemantics | 11 | Remaining device interactions |
 | MissingBinaryBinding | 22,069 | Link final instruction bytes, operands and relocations |
 
-## P5 transaction and trust boundary
-
-PCI is disabled in the minimal build. This extra translation unit uses
-the existing generated headers and flags from `drivers/base/core.c` with
-`-DCONFIG_PCI=1`, debug information and declaration emission. The driver
-is outside the linked kernel. Its unmodified source has SHA-256
-`5a9133fcebfadedcc61679532d9956c685d226ef1a342d24cbd45c6f68c5f722`.
-
-The replay follows a successful non-read/write submission through the
-queue, a handler unmapping the buffers, recording success, calling
-`scsi_done` and advancing the consumer index, and removal
-through shutdown and coherent ring-state reclamation. It follows LLVM
-successors, resolves each inlined location against its own debug file,
-and checks lock pointer and saved flag pairing. Returning paths through
-the compiled helpers supply flag save, CLI, locked compare-exchange,
-unlock and conditional STI evidence. The helper must return the saved
-flags SSA value and use the lock argument for both compare-exchange
-memory operands and the unlocking store. The pack identifies the interrupt
-enable bit. The replay follows the test on that bit to both successors
-and checks that a masked restore skips STI and rejoins the enabled path.
-The replay treats nested masks
-independently of software preemption. It checks the width, offset and
-value of both doorbells, interrupt masking and the reset command.
-
-For each compilation the replay resolves the configured DWARF members
-and follows LLVM pointer operands back through loads and byte offsets.
-It checks the indexed request descriptor, the producer and consumer
-fields, the MMIO base, and both the pointer and DMA handle passed to
-the allocator. Within a function these operations must agree on the
-owner. The embedded private area is located from the host layout.
-Both deletion runs must retain the same layouts and handler effects.
-
-The [transaction execution](../solver/Solver/Certificate/Execution.lean)
-emits Core labels for CPU and handler memory effects, release, posted
-MMIO, autonomous descriptor fetch and completion write, IRQ raise,
-delivery and reset acknowledgement. A second notification of the same
-producer index adds no request. A mask write may leave an interrupt pending.
-Detachment prevents later delivery. Device progress can occur between CPU
-steps, even during a masked interval. The search fails on exhaustion.
-
-Lean checks the original LLVM projection and two separately compiled
-source deletions. A fourth check keeps the original code and changes
-only the device response.
-
-| Source | Machine result |
-| --- | --- |
-| Unmodified | All reachable fetches observe publication. A trace completes the handler and reclaims the region. No CPU, handler or DMA access overlaps the freed region. |
-| Delete `dma_wmb()` | Replay fails. A reachable DMA read can fetch the descriptor before visibility. This violates publication ordering. |
-| Delete the shutdown reset | Replay fails. A reachable DMA write overlaps the reclaimed region, directly refuting `noAccessAfterFree`. |
-| Keep reset but acknowledge without draining | A pending write can reach freed memory even with the command present. |
-
-The [descriptor memory proof](../solver/Solver/Certificate/Publication.lean)
-uses the width of `PVSCSIRingReqDesc.context` from DWARF, checked against
-the LLVM store. For this build the field spans eight bytes. The replay
-treats the physical address as the start of the field and the payload
-as a function from physical addresses to bytes. It leaves the actual
-payload and initial memory arbitrary.
-
-`Publication.stores_trace` realizes the field update with byte stores in
-`Solver.Machine.Memory`. The device may publish dirty bytes in any order
-between transaction actions. The release action must take a real
-`dmaWmb` fence step, which requires the issuing CPU's queues to drain.
-`Publication.fetch` proves that every byte in the device view equals the
-payload at every matching reachable fetch. The proof uses the same
-execution as `Publication.safe` and `Publication.complete`. The latter
-constructs a schedule through completion, interrupt service and free.
-
-The deletion checks also run on this execution. With the release removed,
-`staleField` exhibits a fetch where the device still sees the original
-byte and CPU memory holds the new value, for any changed byte in the field.
-`resetField` and `noDrainField` delay a completion write across reclaim
-and refute safety even with correct publication.
-
-The two source mutations use scratch copies. The device variant tests a
-trust assumption. None of these checks establishes an upstream defect.
-The barrier deletion refutes ordered publication. Only the reset and
-drain variants exhibit access after free.
-
-### Which slot does the device fetch?
-
-The submission walk takes the unsigned capacity check on the difference
-between the request producer and completion consumer. The replay follows
-the same producer load into the masked index, zero extension and descriptor
-address. It checks the shift operand against the ring size field, the
-consumer against the same ring state, and the address against the indexed
-store. After the field write, the intact path executes the release, reloads
-the producer through the same pointer and stores its wrapping increment.
-Both source deletions must retain this operand chain, apart from the
-deliberately removed release.
-
-The [slot proof](../solver/Solver/Certificate/Slot.lean) uses the extracted
-32-bit counter width, 128-byte descriptor stride and eight-byte field at
-offset zero. For a defined shift and a passing guard, the masked slot is
-outside the circular interval of outstanding indices. If the two producer
-loads agree, the increment advertises this exact slot even when the
-counter wraps. Given the PA and IOVA base bindings and space for the ring,
-every fetched field byte fits in both address ranges without wraparound.
-
-`indexedCycle` proves this result together with ordered submission, byte
-visibility and retirement on the same memory execution. The
-[projection proof](../solver/Solver/EndToEnd/Transport.lean) discharges
-the projected order and retirement contract and the concrete read contract
-using separate `ContractSatisfied` proofs. Their dependencies remain in
-the ledger. In particular, `Slot.observations` requires a software proof
-of producer stability at fetch. Seeing the same pointer twice cannot
-discharge it. The successful completion trace contains an actual fetch.
-`wrongSlot` uses that trace to refute the same property whenever the
-increment advertises a different slot.
-
-Actual counter values, the interpretation of the outstanding
-interval, field address translation and device behavior remain binding
-obligations. The guard checks the LLVM path. It provides no source-level
-proof about signed shifts.
-
-### Ordering on every execution prefix
-
-The pack's `[order]` section lists required subsequences independently of
-path selection. The [ordering checker](../solver/Solver/EndToEnd/Order.lean)
-checks the history before each enabled action and at every reached state,
-including terminal states. `choices_cover` proves that every CPU or device
-step has a corresponding action with the same Core label. The proof keeps
-an action walk for each trace, so a silent action can still be identified
-in the projected execution. A fuel limit reached during replay fails the
-check.
-
-The [transaction proof](../solver/Solver/Certificate/Precedence.lean)
-requires masking, locking, descriptor write, release, publication and
-doorbell before a DMA fetch. A completion interrupt requires the fetch,
-write and raise in order. Handler consumption additionally requires
-delivery and the handler's own mask, lock and read. Reclamation requires
-stop, mute, IRQ detachment, reset and acknowledgement. Shutdown can cancel
-the request before completion.
-
-`orderedCycle` proves `ContractSatisfied` for the intersection of this
-order and the retirement contract on one execution. `dischargeJoint`
-uses two implementation proofs for the same machine and initial state,
-retaining their dependencies in `AllAssumptionsHold`. The retirement
-proof uses `semantic_certificate_compose` for CPU and DMA safety and
-`contract_discharge_sound` for the software implementation.
-
-The three negative theorems refute that same combined contract. In
-`releaseRejected` an enabled fetch has a prefix with no release fence.
-In `resetRejected` and `noDrainRejected` a late write contradicts
-retirement. The non-draining device **passes** the order check alone,
-showing why acknowledgement order cannot establish quiescence.
-The transaction records the checked policy and the four theorem names
-under `order` and `ordered_retirement`.
-
-### From the doorbell to the last access
-
-The positive witness checks one schedule against the same CPU and device
-successors used for safety. `completeCycle_sound` gives two Core traces
-sharing one intermediate state. The first ends with a DMA read, a DMA
-write and an IRQ raise while the CPU still masks delivery. In the second,
-the foreground restores flags, the controller delivers the pending IRQ,
-the extracted handler runs and teardown reaches reset acknowledgement
-and reclaim. The witness establishes existence. Safety still quantifies
-over every reachable interleaving of the projected program.
-
-`retirement_satisfied` turns the one-step property into a
-`ContractSatisfied` proof for a single allocation generation. Every
-finite continuation after reclaim stays retired. No CPU, handler or
-DMA access label in that suffix overlaps the region. Reuse as a new
-allocation requires a new generation. `retirement_refined` uses
-`dischargeWith` to replace the software premise with a proof of that
-exact contract. Any dependencies of the proof remain in
-`AllAssumptionsHold` alongside the independent device specification.
-
-The [contract projection](../solver/Solver/EndToEnd/Transport.lean)
-preserves each transaction label and pulls the contract back along the
-state projection. The proof transfers the initial condition, step
-guarantee, reachable postcondition and trace property. The memory
-execution discharges the projected retirement premise with this
-`ContractSatisfied` proof. Dependencies of a conditional implementation
-remain in the combined ledger.
-
-### Scope of the proof
-
-For the projected instruction stream, `implementation` proves the precise
-`ContractSatisfied` obligation and `device_spec` checks the response relation.
-`possible_reachable` lifts successful witness searches to Core traces.
-`delivery_eligible` checks the single routed vector against interrupt
-eligibility and CPU masking.
-
-The memory proof tracks only the selected field. It groups the byte
-stores into one action, assumes other accesses leave the field alone,
-and retains representative values in the outer transaction labels.
-It does not establish atomicity of the machine store, visibility of other
-descriptor members or a translation from a compiler clobber to a hardware
-fence. The pack supplies the release interpretation. Field placement,
-non-wrapping address ranges and disjointness from other storage remain
-binding obligations.
-
-For a concrete driver machine, `driver_no_access_after_free` composes CPU
-and DMA invariants over the same reachable states. Its residual list
-requires software refinement and a separate `deviceSpec`. The indexed
-closure theorem `checkClosure_dischargeAll` removes a set of software
-slots only when each has a `ContractSatisfied` proof for the exact
-contract, machine and initial state. All other active premises remain,
-including entries with the same name.
-
-The [physical reclamation theorem](../solver/Solver/Certificate/Reclamation.lean)
-adds an allocation accounting contract. It relates each physical byte
-to the tracked allocation and requires the projection to reflect all CPU
-and handler references and pending transfers at logical release.
-Given that accounting, replay establishes the drain condition. Revoking
-the mappings, flushing translation caches and freeing the pages then
-gives a physical execution in `Solver.Machine.DMA`. Every finite hardware
-continuation preserves isolation and the contents of those bytes,
-including completions that can write memory without a new request.
-This proves a sufficient teardown sequence. The Linux allocator's
-implementation of that sequence remains open.
-
-The slice tracks one coherent region, one request, one foreground CPU
-and a non-nesting handler. Physical addresses and IOVAs are symbolic.
-The program projection, path feasibility, access completeness, allocation
-and translation binding, interrupt routing and flag restoration, device
-ordering, reset drain and correspondence to linked bytes remain external.
-The theorem does not establish closure for the Linux binary.
-
 ## Reproduce
 
-With `--driver-pack`, the sweep compiles and replays the separate unit in
-`$WORK/sweep/driver`, checks the input and proof digests, and includes
-`transaction.tiers` in the summary. Omit that option for the minimal
-build alone. The extra unit never contributes to the function or site
-denominators. The `ir` field records the module digest and atomic
+The `ir` field records the module digest and atomic
 load and store counts.
 
 Set SOURCE and BUILD to the existing Linux source and build directories.
@@ -451,12 +279,18 @@ sweep in a fresh directory. The subsystem boundaries stay the same.
 
 The sweep checks function identities, cold and warm graph hashes, proof
 counts, ordered site hashes and per-instruction receipts before writing
-`summary.json`. Read `tiers` for functions and `assembly.tiers` for sites.
+`summary.json`. Read `tiers` for Flow, `dispatch.tiers` for selector
+definedness and `assembly.tiers` for instruction effects.
+`dispatch.jsonl` lists the source unit, function, IR hash, emitted function
+digest, block entry facts, residual categories and branch and switch counts
+for every audited selector proof. The receipt file SHA-256 is
+`a6143b1af7069df1b4c1beb8143e96a99c96f9e26f62e98b8868f27a665f450e`.
+
 `flow_machine` and `call_frames` give the separate proof counts and residual
 categories. The latter records digests of the replay and `frames.jsonl`,
 which maps graph indices to source units, symbols, IR hashes and callees.
 The cold and warm cache counts cover only the local invariant path.
-Each entry in `scopes` carries both four-tier counts. The
+Each entry in `scopes` carries all three sets of four-tier counts. The
 `atomic_opcodes` breakdown must sum to `atomic_ops`. The assembly report
 retains the category counts through and after the first `callbr`.
 The per-scope `primary_debt` partition excludes `MissingBinaryBinding`,
@@ -468,10 +302,3 @@ barrier flag against the extracted constraints at each site.
 The `assembly.locked_tiers` totals and `locked_kinds` entries separate
 sequential effects from concurrent atomicity. The sweep reconciles the
 scoped kinds with the extractor and the solver's site categories.
-
-The transaction writes `paths.json` only after the Lean audit succeeds.
-It records its own tiers, residual premises, field layouts,
-`descriptor_field`, `descriptor_bytes`, CFG walks and digests for inputs,
-generated LLVM modules and the temporary proof. Each run's `slot` records
-the layout and SSA operands. The `indexed_publication` entry identifies
-the checked theorem and its software dependency.

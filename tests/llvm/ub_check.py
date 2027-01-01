@@ -592,4 +592,5 @@ if "(none, none, none, some 42, none, some 42)" not in out2:
 print(f"poison, immediate faults and {observations} Clang observations agree with scalar and hardware replay")
 subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", "--run",
                 "tests/llvm/Hardware.lean"], cwd=ROOT, check=True)
-
+subprocess.run(["lake", "env", "lean", "-DwarningAsError=true",
+                "tests/llvm/Loop.lean"], cwd=ROOT, check=True)

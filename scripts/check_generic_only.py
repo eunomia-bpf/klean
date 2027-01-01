@@ -102,6 +102,11 @@ for top in ("extractor", "solver"):
             if kernel_hardcode.search(code):
                 ERRORS.append(f"prohibited kernel-specific hardcoding in {rel}:{lineno}: {line.strip()}")
 
+
+for banned in ("usecases/linux/packs/pvscsi.toml", "usecases/linux/scripts/driver.py"):
+    if (ROOT / banned).exists():
+        ERRORS.append(f"prohibited single-driver hack artifact: {banned}")
+
 if ERRORS:
     print("check_generic_only FAILED:", file=sys.stderr)
     for err in ERRORS:

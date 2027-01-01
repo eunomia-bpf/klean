@@ -11,13 +11,6 @@ open Solver.Core Solver.Machine Effect Effect.Hardware
 
 variable {p : Platform} {d : DeviceSpec} {b : Binding} {c : CpuId}
 
-private theorem fits (w : Nat) (x : Word) :
-    (maskU w x).toUInt64.toNat < 2 ^ (8 * typeSize (.i w)) := by
-  have le : w ≤ 8 * typeSize (.i w) := by
-    cases w <;> simp [typeSize, layout, layoutAux, tyDepth] <;> omega
-  have lt := Nat.mod_lt x (Nat.pow_pos (n := w) (by decide : 0 < 2))
-  exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) (Nat.lt_of_lt_of_le lt (Nat.pow_le_pow_right (by decide) le))
-
 /-- Restrict memory operations to scalar integers and refuse placeholder
 instructions whose aggregate or instruction semantics are unavailable. -/
 def supported (f : Frame) : Bool :=
@@ -49,7 +42,7 @@ private theorem store_fits {resolve : Resolve} {f : Frame} {pa w x k}
       obtain ⟨⟨rfl, rfl, rfl⟩, rfl⟩ := req
       simp [access, Option.bind_eq_some_iff, guard] at haddr
       obtain ⟨_, _, _, _, _, _, _, rfl⟩ := haddr
-      exact fits bits y
+      exact masked_store_fits bits y
 
 structure Move (p : Platform) (d : DeviceSpec) (b : Binding) (s : System p d) where
   label : Label
@@ -224,7 +217,7 @@ only when the binary semantics itself supplies this equality. -/
 theorem defer {f name op flags bits lhs rhs rest a z}
     (pc : (s.cpus c).control = .running f)
     (body : f.block.body = ⟨name, .binop op flags bits lhs rhs⟩ :: rest)
-    (_flagged : flags.nsw || flags.nuw)
+    (_flagged : flags.nsw || flags.nuw || flags.disjoint)
     (left : evalScalar f.rt bits lhs = some (.word a))
     (right : evalScalar f.rt bits rhs = some (.word z))
     (width : (bits == 0) = false)
@@ -344,7 +337,7 @@ macro "llvm_ram" : tactic => `(tactic|
        dsimp +zetaDelta only [Effect.setControl, DMA.store]
        simp (disch := omega) [Nat.toUInt64, UInt64.lt_iff_toNat_lt, Nat.mod_eq_of_lt,
          ite_eq_left, ite_eq_right] <;> rfl
-   all_goals try simp [mask, maskU] at *
+   all_goals try simp [mask, maskU, evalZext] at *
    all_goals try simp_all only [Option.isNone_none, Option.isNone_some]
    all_goals try dsimp +zetaDelta only [Effect.setControl, DMA.store]
    all_goals try simp [DMA.writeLE, DMA.readLE, DMA.mark, typeSize, layout, layoutAux,

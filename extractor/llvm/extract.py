@@ -538,7 +538,12 @@ def parse_call(body, result, op):
         inputs = [a.strip() for a in split_top(body[start:end]) if a.strip()]
         args = [read_val(a, 0)[0][0] for a in inputs]
         call = dict(result=result, op=op, callee=operand[1:] if direct else None,
-                    indirect=not direct, operand=operand, args=args)
+                    indirect=not direct, operand=operand, args=args,
+                    arg_tys=[read_ty(a, 0)[0] for a in inputs])
+        # A variadic call spells the function type after the return type.
+        prefix = re.sub(r"\s+\([^()]*\)$", "", body[:match.start()].strip())
+        if (ret := re.search(r"(?<!\S)i([1-9]\d*)$", prefix)) and int(ret[1]) <= 64:
+            call["ret_ty"] = ret[0]
         if op == "call" and result and (checked := OVERFLOW.fullmatch(operand)):
             sign, arithmetic, bits = checked.groups()
             ret = PAIR.fullmatch(body[:match.start()].strip())
@@ -1808,9 +1813,18 @@ def lean_site(site):
     return "{ " + ", ".join(fields) + " }"
 
 
+def lean_arg(value, ty):
+    """A call argument. The evaluator reads all 64 bits of a literal, so a
+    negative one is written as the word of its declared width."""
+    bits = int(iw(ty))
+    if bits <= 64 and re.fullmatch(r"-?\d+", value):
+        value = str(int(value) % (1 << bits))
+    return lean_val(value, bits)
+
+
 def lean_asm_call(ins):
     site = ins["site"]
-    args = [lean_val(value, iw(read_ty(operand, 0)[0]))
+    args = [lean_arg(value, read_ty(operand, 0)[0])
             for value, operand in zip(ins["args"], site["operands"])]
     ty = strip_attrs(site["signature"])
     if ty.startswith("{") and ty.endswith("}"):
@@ -1826,8 +1840,9 @@ def lean_call(ins):
         callee = f"Callee.indirect {lean_val(ins['operand'])}"
     else:
         callee = f"Callee.fn {json.dumps(ins['callee'])}"
-    args = lean_list(lean_val(a) for a in ins["args"])
-    ret = "none" if ins["op"] == "callbr" else "some (Ty.i 64)"
+    args = lean_list(map(lean_arg, ins["args"], ins["arg_tys"]))
+    # Void, pointer and aggregate returns keep the one-word default.
+    ret = "none" if ins["op"] == "callbr" else "some " + lean_ty(ins.get("ret_ty", "i64"))
     return f"{{ callee := {callee}, args := {args}, ret := {ret} }}"
 
 

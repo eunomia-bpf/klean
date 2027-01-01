@@ -27,6 +27,10 @@ import linked_sites
 import ssa
 
 
+def digest(path):
+    return sha256(path.read_bytes()).hexdigest()
+
+
 def local_tiers(total, replayed):
     return dict(Extracted=total, LocallyCertified=replayed,
                 ConditionallyMachineVerified=0, ClosedForProperty=0)

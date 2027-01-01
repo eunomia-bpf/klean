@@ -39,7 +39,7 @@ class Span:
 
 
 WORD = Span()
-TOTAL_INTRINSIC = re.compile(r"llvm\.(fsh[lr]|[us]m(?:in|ax)|ctpop|bitreverse|bswap)\.i([1-9]\d*)")
+TOTAL_INTRINSIC = re.compile(r"llvm\.(fsh[lr]|[us]m(?:in|ax)|[us](?:add|sub)\.sat|ctpop|bitreverse|bswap)\.i([1-9]\d*)")
 SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "ashr", "lshr",
           "udiv", "sdiv", "urem", "srem"}
 SUPPORTED = SCALAR | {"phi", "icmp", "zext", "sext", "trunc", "freeze",
@@ -79,6 +79,11 @@ def binary(op, flags, width, left, right):
     wrap = flags.get("nsw") or flags.get("nuw")
     if op == "sub" and (not flags.get("nuw") or b.hi <= a.lo):
         if not flags.get("nsw") or (-sign <= x.lo - y.hi and x.hi - y.lo < sign):
+            if b.hi <= a.lo:
+                return Span(a.lo - b.hi, a.hi - b.lo)
+            if a.hi < b.lo:
+                modulus = 1 << width
+                return Span(a.lo + modulus - b.hi, a.hi + modulus - b.lo)
             return WORD
     if op == "add" and not flags.get("nuw") and -sign <= x.lo + y.lo and x.hi + y.hi < sign:
         return WORD

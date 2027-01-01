@@ -70,6 +70,24 @@ def emit(out, header, loads):
             print(f"  simp [{prefix}, {name}, Mapping.segment]", file=out)
 
 
+def compile_image(elf, work, header, loads):
+    """Embed the input once for all audits using these load maps."""
+    source = work / "ElfData.lean"
+    with source.open("w") as out:
+        emit(out, header, loads)
+    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", f"--root={work}",
+                    "-o", source.with_suffix(".olean"), source],
+                   cwd=ROOT, env=dict(os.environ, LEANCC_ELF=str(elf)), check=True)
+    return source
+
+
+def check_proof(work, proof):
+    env = dict(os.environ)
+    env["LEAN_PATH"] = os.pathsep.join(filter(None, (str(work), env.get("LEAN_PATH"))))
+    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof],
+                   cwd=ROOT, env=env, check=True)
+
+
 def replay(elf, work, ranges, rows, digest):
     maps = layout(elf.read_bytes())
     counts = Counter()
@@ -80,11 +98,7 @@ def replay(elf, work, ranges, rows, digest):
         counts["invalid_physical_layout"] = len(rows)
     elif rows:
         header, loads, slots = maps
-        source = work / "ElfData.lean"
-        obj = source.with_suffix(".olean")
         proof = work / "TranslatedReplay.lean"
-        with source.open("w") as out:
-            emit(out, header, loads)
         with proof.open("w") as out:
             print("import ElfData\nimport Solver.EndToEnd.TranslatedBlock\nimport Solver.AxiomGate",
                   file=out)
@@ -120,12 +134,8 @@ def replay(elf, work, ranges, rows, digest):
                       'throwError "translated replay audit failed"', file=out)
                 receipts.append(dict(row, theorem=name, physical=hex(pa), offset=start+pc-va,
                                      symbol_table=table, slot=slot))
-        # Compile the input once so all audits share its checked dependencies.
-        env = dict(os.environ, LEANCC_ELF=str(elf))
-        lean = ["lake", "env", "lean", "-DwarningAsError=true"]
-        subprocess.run([*lean, f"--root={work}", "-o", obj, source], cwd=ROOT, env=env, check=True)
-        env["LEAN_PATH"] = os.pathsep.join(filter(None, (str(work), env.get("LEAN_PATH"))))
-        subprocess.run([*lean, proof], cwd=ROOT, env=env, check=True)
+        source = compile_image(elf, work, header, loads)
+        check_proof(work, proof)
         artifacts = dict(image_proof_sha256=digest(source), proof_sha256=digest(proof))
     path = work / "translated.jsonl"
     path.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in receipts))

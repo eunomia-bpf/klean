@@ -16,7 +16,11 @@ target=$(mktemp -d)
 usecases/musl/scripts/fetch-and-verify.sh "$target"
 ```
 
-The offline smoke runs the same checkers on ten freestanding functions.
+The offline smoke runs the same checkers on 13 freestanding functions
+in two translation units. Three callers import a byte reader or a byte
+writer. Reading before clearing closes access ordering. Clearing first
+leaves it open. The smoke also checks that the report rejects stale
+identities, missing call targets and extra credit for supporting bodies.
 It checks write exclusion for a byte-swapping read, access ordering for
 a population count between a load and a store, and the rejection of a
 read after a write.
@@ -33,10 +37,11 @@ jump to the loop still reaches the same entry. A store on one branch,
 a clobbered return slot pointer, a store after a call and an indirect
 jump stay open. A relocation into code fails replay.
 A duplicate source definition prevents pairing. A second fixture checks
-a negative integer return, a direct tail jump and a system entry in both
-ELF formats. Mutating the syscall immediate changes the verified number
+a negative integer return, a direct tail jump and two system entries in
+both ELF formats. One wrapper ties its second input to the output. Changing
+the syscall number to the first argument keeps the binary observation
 and removes its SSA match. A store or unknown accumulator input blocks
-that proof.
+the binary proof.
 
 The full command checks the archive before unpacking, configures an
 out-of-tree build with `CC=clang CFLAGS="-g -fno-discard-value-names"` and
@@ -99,8 +104,9 @@ The 30 standalone assembly inputs are listed with their object symbols
 in `linked.assembly_symbols`. The same checker closes `__tlsdesc_static`
 as a bounded leaf and `__tlsdesc_dynamic` with pushes. The transfer
 proofs below cover system entry for `__restore_rt`, `__set_thread_area`
-and `__unmapself`, plus the jump in `dlsym`. Copy, fill and execution
-through a syscall handler remain open. Aliases at one address count once.
+and `__unmapself`, plus the jump in `dlsym`. Whole-function copy and fill
+proofs and execution through a syscall handler remain open. Aliases at
+one address count once.
 
 The sweep pairs **147** read-only entries with unambiguous emitted SSA
 definitions, including 69 leaves and 78 graphs. Examples include
@@ -111,6 +117,36 @@ linked instruction prefix preserve any relation on SSA physical
 memory and ISA data memory. This compares memory
 effects only. Other CPUs and devices can still change memory. Entries
 allowing pushes receive no read-only pairing credit.
+
+### Backward byte copy
+
+In the reference ELF, the `.text` scan finds one `STD`, `REP MOVSB`,
+`CLD` sequence at `0x7933c` inside `memmove`. Replay checks
+the executable mapping and all four bytes against the complete file.
+This fragment does not add a whole-function proof to the counts above.
+
+At `STD`, the selected CPU must be running with RCX equal to the byte
+count `n`. RDI and RSI must equal `base + n - 1` modulo 2⁶⁴ for the
+destination and source respectively. The destination must start at or above the source
+and its exclusive end must be at most 2⁶⁴. Overlap and equal addresses
+are allowed. The proof constructs `n + 3` sequential steps, including
+the zero-count REP exit. Each destination byte then equals its original
+source byte, and all other data bytes are unchanged. RCX is zero, DF
+is clear, RDI and RSI are one byte below their bases modulo 2⁶⁴, and
+all other general-purpose registers are unchanged.
+
+The proof starts after the branch and pointer setup and ends before
+the return-value calculation. It uses immutable instruction bytes and
+local ISA data memory. It does not cover address translation, faults,
+concurrent interference or the forward path.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py "$image" > "$target/text.jsonl"
+lake env lean --run tests/binary/check.lean --backward "$image" \
+  "$target/text.jsonl" > "$target/Backward.lean"
+lake env lean "$target/Backward.lean"
+```
 
 ### Stack windows and nested calls
 
@@ -171,9 +207,13 @@ The final instruction determines the observation.
 
 - For `SYSCALL`, the event and RAX carry the verified number. With
   EFER.SCE enabled, execution enters kernel mode at LSTAR, RCX holds
-  the rebased continuation and RSP is unchanged. The SSA check selects
-  the entry-block inline statement by index and evaluates its fixed
-  accumulator input for arbitrary register contents.
+  the rebased continuation and RSP is unchanged. The `pairedNumber`
+  proof checks the ordered constraints of the supplied assembly site
+  and its entry-block call. It selects the unique
+  i64 input fixed or tied to RAX, and evaluates that literal for every
+  SSA register state. The linked trace reaches a state where RAX has
+  that value and the machine fetches `0f 05` at RIP from physical memory.
+  The following step applies the architectural syscall transition.
 - For a near return with a canonical saved address, the machine pops
   that address and returns a constant in RAX. A paired literal return
   evaluates to the same low bits at the LLVM integer width.
@@ -187,6 +227,12 @@ equivalence, reachability of the SSA site, execution after a transfer
 and handler behavior remain open. The separate inline-assembly ledger
 below measures full site contracts and receives no credit for a number
 match alone.
+
+The zero-based `boundary.ssa.number_operand` identifies the checked
+input in each such receipt. The weaker `pairedEntry` can still
+report the original first-input observation for layouts outside this
+subset. It carries no `number_operand`. Both are counted once under
+`boundary.paired.syscall`.
 
 `linked.json` stores the original frame counts under `tiers` and the
 three first-transfer counts under `boundary`. The `frame` section
@@ -267,6 +313,48 @@ These are separate searches over the same emitted SSA. The forward
 receipts include all 225 earlier step bounds plus 15 more. Compare
 `cutpoints.jsonl` by source unit and function. Counts overlap both
 within and across the tables.
+
+## Cross-function SSA replay
+
+The sweep runs `flow scc` twice on the same IR. The first pass checks
+write exclusion and step bounds. The second uses `--memory` to check
+defined stores and access ordering. To replay just these checks, run
+
+```sh
+.lake/build/bin/klean-solve flow scc --work-dir "$target/replay/ir" --json scc.json
+.lake/build/bin/klean-solve flow scc --memory --work-dir "$target/replay/ir" --json scc-memory.json
+```
+
+On the unmodified 1.2.5 build with Debian Clang 19.1.7, both passes
+covered the same 1,843 definitions in 1,317 C units. The graph had
+1,840 strongly connected components, including 21 recursive components.
+The table compares closed properties with the per-function search on
+this same snapshot. The older reference search below used an earlier
+version of the solver.
+
+| Property | Per-function | SCC | Both | SCC only | SCC roots with imports |
+|---|---:|---:|---:|---:|---:|
+| Read-only execution | 189 | 241 | 189 | 52 | 46 |
+| Step bound | 234 | 251 | 234 | 17 | 11 |
+| Defined shared stores | 18 | 21 | 18 | 3 | 2 |
+| No read after write | 30 | 32 | 30 | 2 | 2 |
+
+For example, `secure_getenv` imports `getenv` in the read-only proof.
+The access-order proofs for `dirname` and `wcstok` include calls to
+string readers. Five additional bodies support access-order proofs
+without earning coverage of their own. The search fragments differ
+even on leaves, which accounts for the six read-only additions without
+imports.
+
+In `summary.json`, `scc.properties` records each theorem, its counts,
+the overlap and the source file and function for each difference.
+The sweep matches every graph row to its IR path, module contents and
+definition header. Shared receipts must agree on the emitted definition
+digest. The per-function gap files still describe the local search.
+
+The SCC machine executes emitted SSA bodies with symbolic imports.
+Physical pointer binding and correspondence with linked code remain
+open. These counts do not contribute to `LinkedBinaryClosed`.
 
 ## Whole-build reference search
 

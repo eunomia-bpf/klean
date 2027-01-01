@@ -640,6 +640,7 @@ open Lean
     ``Klean.Llvm.Mem.loadLE_alloc,
     ``Klean.Llvm.Mem.lt_next,
     ``Klean.Llvm.applyInstr_wf,
+    ``Klean.Llvm.applyInstr_voidCall,
     ``Klean.Llvm.runBlock_wf,
     ``Klean.Llvm.store_writes,
     ``Klean.Llvm.load_after_store,

@@ -754,6 +754,26 @@ def comparePtr (order : IcmpPred → Word → Word → Bool) (pred : IcmpPred) (
   | .int w => compareInt pred (if w == 0 then 32 else w) x y
   | .ptr => comparePtr order pred x y
 
+/-- Intrinsics that write no memory: lifetime markers, debug records, alias
+scope declarations and `va_end`. -/
+def effectFreeName (name : String) : Bool :=
+  ["llvm.lifetime.start.", "llvm.lifetime.end.", "llvm.dbg.",
+    "llvm.experimental.noalias.scope.decl", "llvm.va_end"].any
+    fun stem => stem.toList.isPrefixOf name.toList
+
+/-- The void calls the word evaluator may step over. It has no callee body or
+assembly semantics, so any other call could write memory unseen. `llvm.assume`
+continues only when its condition is true. -/
+def skipsVoid (callee : Callee) (args : List Scalar) : Bool :=
+  match callee with
+  | .fn n =>
+    if n == "llvm.assume" then
+      match args with
+      | .word v :: _ => maskU 1 v == 1
+      | _ => false
+    else effectFreeName n
+  | _ => false
+
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name
@@ -816,14 +836,17 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         let args ← c.args.mapM (evalScalar r w)
         return bind (← op.eval w args)
       let args ← c.args.mapM (evalScalar r 64)
+      -- Void calls leave registers and memory unchanged, so only those
+      -- without effects may continue. Other effects require Effect.next.
+      if c.ret.isNone then
+        guard (skipsVoid c.callee args)
+        return r
       if args.contains .poison then
         match c.callee with
         | .fn n => if n.startsWith "llvm." then return bind .poison
         | _ => pure ()
         failure
-      -- The local return oracle supplies words only. Void calls leave
-      -- registers unchanged. External side effects require Effect.next.
-      if c.ret.isNone then return r
+      -- The local return oracle supplies words only.
       let ws ← args.mapM Scalar.concrete
       let out ← match c.callee with
         | .fn n => r.callRet n ws
@@ -842,6 +865,21 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       let a ← evalScalar r 64 v
       let b ← evalScalar r 64 x
       return bind (if b == .poison then .poison else a)
+
+/-- A void call outside the effect-free list never continues with the
+caller's earlier memory. -/
+theorem applyInstr_voidCall {r t : Rt} {name : Option String} {c : Call}
+    (scalar : scalarCall c = none) (void : c.ret = none)
+    (h : applyInstr r name (.call c) = some t) :
+    t = r ∧ ∃ args, c.args.mapM (evalScalar r 64) = some args ∧
+      skipsVoid c.callee args = true := by
+  simp only [applyInstr, scalar, void, Option.isNone_none, ite_true,
+    Option.bind_eq_bind, Option.bind_eq_some_iff] at h
+  obtain ⟨args, evaluated, h⟩ := h
+  cases allowed : skipsVoid c.callee args
+  · simp [allowed, guard, failure] at h
+  · simp [allowed, guard] at h
+    exact ⟨h.symm, args, evaluated, allowed⟩
 
 /-- Even if the result shadows a loop-carried operand, subsequent phis
 read exactly the same predecessor state, including its poison values. -/

@@ -75,7 +75,6 @@ jobs:
         run: |
           lake env lean tests/flow/check.lean
           lake env lean -DwarningAsError=true tests/flow/edge.lean
-        run: lake env lean tests/flow/check.lean
       - name: Linked image entry composition
         run: lake env lean -DwarningAsError=true tests/boot/check.lean
       - name: Compile and attack C examples

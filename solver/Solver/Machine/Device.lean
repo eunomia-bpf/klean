@@ -113,6 +113,69 @@ def spec (cfg : DeviceConfig) : DeviceSpec where
     (if w then cfg.dmaWrite else cfg.dmaRead)
   invariant s := ∀ r ∈ cfg.registers, r.fits (s.value r.space r.address) = true
 
+/-- Every register must be the one selected by its bank key, with a
+representable reset value. Checked independently of the TOML frontend. -/
+def validBank (cfg : DeviceConfig) : Bool :=
+  cfg.registers.all fun r => r.fits r.reset &&
+    decide (cfg.registers.find? (fun x => x.space == r.space && x.address == r.address) = some r)
+
+variable {cfg : DeviceConfig} {s t : Bank} {r : Register} {v : UInt64}
+
+private theorem register_spec (ok : cfg.validBank = true) (mem : r ∈ cfg.registers) :
+    r.fits r.reset = true ∧
+      cfg.registers.find? (fun x => x.space == r.space && x.address == r.address) = some r := by
+  simpa using List.all_eq_true.mp ok r mem
+
+theorem initial_invariant (ok : cfg.validBank = true) : cfg.spec.invariant cfg.initial := by
+  intro r mem
+  obtain ⟨fit, found⟩ := register_spec ok mem
+  simp [initial, found, fit]
+
+private theorem put_invariant (ok : cfg.validBank = true) (inv : cfg.spec.invariant s)
+    (mem : r ∈ cfg.registers) (fit : r.fits v = true) :
+    cfg.spec.invariant (put s r v) := by
+  intro x hx
+  simp only [put]
+  split
+  · rename_i h
+    have eq := (register_spec ok hx).2
+    rw [h.1, h.2, (register_spec ok mem).2] at eq
+    exact Option.some.inj eq ▸ fit
+  · exact inv x hx
+
+private theorem fits_le {x : UInt64} (fit : r.fits v = true) (le : x.toNat ≤ v.toNat) :
+    r.fits x = true := by
+  simp only [Register.fits, Bool.and_eq_true, decide_eq_true_eq] at *
+  exact ⟨fit.1, Nat.lt_of_le_of_lt le fit.2⟩
+
+theorem write_invariant (ok : cfg.validBank = true) (inv : cfg.spec.invariant s)
+    (mem : r ∈ cfg.registers) (fit : r.fits v = true) :
+    cfg.spec.invariant (write s r v) := by
+  apply put_invariant ok inv mem
+  split
+  · apply fits_le (inv r mem)
+    rw [UInt64.toNat_and]
+    exact Nat.and_le_left
+  · exact fit
+
+theorem read_invariant (ok : cfg.validBank = true) (inv : cfg.spec.invariant s)
+    (mem : r ∈ cfg.registers) (h : read s r v = some t) :
+    cfg.spec.invariant t := by
+  simp [read, guard, failure] at h
+  split at h <;> simp at h
+  subst t
+  split
+  · exact put_invariant ok inv mem (fits_le (inv r mem) (Nat.zero_le _))
+  · exact inv
+
+theorem advance_invariant (ok : cfg.validBank = true) (inv : cfg.spec.invariant s)
+    {a : Action} (h : cfg.advance s a t) : cfg.spec.invariant t := by
+  cases a with
+  | tick | complete => cases h; exact inv
+  | raise => obtain ⟨_, _, rfl⟩ := h; exact inv
+  | cancel => obtain ⟨_, rfl⟩ := h; exact inv
+  | reset => obtain ⟨_, rfl⟩ := h; exact initial_invariant ok
+
 theorem irq_requires_completion (cfg : DeviceConfig) (s t : Bank) (v : Nat)
     (ordered : cfg.completionBeforeIrq = true) (h : cfg.advance s (.raise v) t) :
     s.completions > 0 ∧ t.completions + 1 = s.completions := by

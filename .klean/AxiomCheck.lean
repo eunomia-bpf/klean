@@ -29,6 +29,7 @@ import Solver.Isa.System
 import Solver.Isa.Refinement
 import Solver.Isa.Serialization
 import Solver.Tactics.BitArith
+import EnvSpec.Hardware
 import EnvSpec.Asm
 import EnvSpec.Flow
 import EnvSpec.FlowScan
@@ -130,6 +131,20 @@ open Lean
     ``Solver.Machine.IommuState.submit_spec,
     ``Solver.Machine.IommuState.unmap_preserves_hit,
     ``Solver.Machine.IommuState.invalidate_preserves_dma,
+    ``EnvSpec.Hardware.decode_valid,
+    ``Solver.Machine.DeviceConfig.initial_invariant,
+    ``Solver.Machine.DeviceConfig.write_invariant,
+    ``Solver.Machine.DeviceConfig.read_invariant,
+    ``Solver.Machine.DeviceConfig.advance_invariant,
+    ``Solver.Machine.Bus.initial_valid,
+    ``Solver.Machine.Bus.issue_valid,
+    ``Solver.Machine.Bus.flush_valid,
+    ``Solver.Machine.DMA.valid_devices_step,
+    ``Klean.Llvm.Effect.Hardware.valid_devices,
+    ``Klean.Llvm.Effect.Hardware.external_valid_devices,
+    ``Klean.Llvm.BitCount.propagate,
+    ``Klean.Llvm.BitCount.zero_poison,
+    ``Klean.Llvm.Effect.next_count,
     ``Solver.Machine.DeviceConfig.irq_requires_completion,
     ``Solver.Machine.DeviceConfig.external_irq_order,
     ``Solver.Machine.Bus.posted_invisible,

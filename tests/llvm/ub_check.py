@@ -72,6 +72,40 @@ lines += ["#guard runEntryValue fn_ov 20 [2147483647, 1] == some .poison",
 # Only compare defined observations. A frozen poison word may differ across
 # runs, but two uses of the same frozen value must agree.
 fixture = """
+declare i32 @llvm.ctlz.i32(i32, i1 immarg)
+declare i32 @llvm.cttz.i32(i32, i1 immarg)
+declare i32 @llvm.ctpop.i32(i32)
+
+define i32 @counts(i32 %x) {
+entry:
+  %a = call i32 @llvm.ctlz.i32(i32 %x, i1 false)
+  %b = call i32 @llvm.cttz.i32(i32 %x, i1 false)
+  %c = call i32 @llvm.ctpop.i32(i32 %x)
+  %hi = shl i32 %a, 16
+  %mid = shl i32 %b, 8
+  %pair = or i32 %hi, %mid
+  %result = or i32 %pair, %c
+  ret i32 %result
+}
+define i32 @frozen_count(i32 %x) {
+entry:
+  %a = add nuw i32 %x, 1
+  %b = call i32 @llvm.cttz.i32(i32 %a, i1 true)
+  %c = call i32 @llvm.ctpop.i32(i32 %b)
+  %d = freeze i32 %c
+  %same = xor i32 %d, %d
+  %overflow = icmp eq i32 %x, -1
+  %result = select i1 %overflow, i32 %same, i32 %d
+  ret i32 %result
+}
+define i32 @zero_count(i32 %x) {
+entry:
+  %a = call i32 @llvm.ctlz.i32(i32 %x, i1 true)
+  %b = freeze i32 %a
+  %zero = icmp eq i32 %x, 0
+  %result = select i1 %zero, i32 17, i32 %b
+  ret i32 %result
+}
 define i32 @stable(i32 %x) {
 entry:
   %a = add nsw i32 %x, 1
@@ -120,7 +154,8 @@ entry:
 fixture_path = os.path.join(work, "defined.ll")
 open(fixture_path, "w").write(fixture)
 functions = K.parse_ll(fixture)
-assert {f["name"] for f in functions} == {"stable", "masked", "roundtrip", "spill", "unchanged"}
+assert {f["name"] for f in functions} == {
+    "spill", "stable", "masked", "roundtrip", "unchanged", "counts", "frozen_count", "zero_count"}
 for fn in functions:
     blocks = ", ".join(K.emit_block(b, fn) for b in fn["blocks"])
     lines.append(f'def fn_{fn["name"]} : Fn := {{ name := "{fn["name"]}", '
@@ -135,6 +170,7 @@ lines.append("""def privateReturn (x : Word) : Option Scalar := do
   let .ret v := Effect.next (fun _ _ _ => none) done | none
   return v
 """)
+observations = 0
 for opt in ("-O0", "-O2"):
     library = os.path.join(work, f"defined{opt}.so")
     subprocess.run(["clang", opt, "-shared", "-fPIC", fixture_path, "-o", library], check=True)
@@ -156,6 +192,7 @@ for opt in ("-O0", "-O2"):
         io = "[(true, 64, 4), (false, 64, 4)]" if name == "roundtrip" else "[]"
         for x in (0, 7, 0x12345678, 2147483647, 4294967295):
             expected = call(x)
+            observations += 1
             lines.append(f"#guard runEntry fn_{name} 4 [{x}] == some {expected}")
             lines.append(f"example (s : System p d) : Returns (p := p) (d := d) "
                          f"(start (p := p) (d := d) s fn_{name} {x}) {expected} {io} := by replay")
@@ -217,7 +254,7 @@ if r2.returncode != 0 or "(none, none, none, none, some 2147483648, some 4294967
 if "(none, none, none, some 42, none, some 42)" not in out2:
     print("memory UB mismatch")
     sys.exit(1)
-print("poison, immediate faults and 40 Clang observations agree with scalar and hardware replay")
+print(f"poison, immediate faults and {observations} Clang observations agree with scalar and hardware replay")
 subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", "--run",
                 "tests/llvm/Hardware.lean"], cwd=ROOT, check=True)
 

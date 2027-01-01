@@ -717,17 +717,30 @@ mark in its own CPU steps. Calls can change memory and return poison.
 Callee writes, selector safety, termination and linked execution are
 outside this property.
 
-A store-only replay of the minimal build at `a298668a` with this change
-checked all 16,979 function identities from 773 units. Of 8,113 functions
-containing a store, 574 passed with no residual premises, including 96
-with cyclic control flow and 454 with external calls. These sets overlap.
-The original register search on the same inputs certified 221 functions,
-89 without a load premise. All 89 identities appear in the new set.
-The two entry contracts differ, so keep these rows separate.
+The search treats inline assembly and intrinsics without a result
+rule as calls. A reply can change the result register. Values saved
+in other SSA registers survive. A store of the reply itself requires
+evidence of definedness. The property excludes writes inside assembly
+and intrinsics, including memory copies and fills. The sweep still
+rejects intrinsic range attributes, unsupported lowering and units
+with `returns_twice`.
+
+A store-only replay compared both searches on 773 freshly extracted
+units of the minimal build. The search at `ae5b2b78` closed 574 of
+the 8,113 functions containing a store. All 574 proofs replayed with
+the same cuts. Of the 921 additions, the old search excluded 228 for
+inline assembly, 490 for intrinsics and 203 for both. Of the 431
+functions with assembly, 393 had a nonblank template. These counts
+give no credit for the instructions inside those templates.
 
 | Emitted SSA functions | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| Minimal build, caller store payloads | 16,979 | 574 | 574 | 574 |
+| Minimal build, caller store payloads | 16,979 | 1,495 | 1,495 | 1,495 |
+
+The earlier replay at `a298668a` included 96 cyclic functions and 454
+with external calls among its 574 proofs. It covered all 89 functions
+closed by the register search under a different entry contract.
+Keep the two counts separate.
 
 The Linux and musl sweeps record `defined_stores.reduced_product` and
 `reduced-stores.jsonl`. The standalone `klean-solve flow --reduced-product`

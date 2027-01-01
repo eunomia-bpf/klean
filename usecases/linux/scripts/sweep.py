@@ -398,6 +398,10 @@ def main():
     extract = json.loads((work / "extract.json").read_text())
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
     dispatch_report = dispatch.replay(work, build, pack, args.lock, extract, units)
+    # Count syntax across complete bodies, including functions without selectors.
+    for op in ("phi", "cbr", "switch"):
+        if sum(row[op] for row in dispatch_report["syntax"].values()) != extract["op_counts"].get(op, 0):
+            raise ValueError(f"dispatch partition disagrees with extraction for {op}")
     properties = ssa.replay(work, build, pack, args.lock, extract, units)
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")

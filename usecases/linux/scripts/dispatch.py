@@ -14,9 +14,9 @@ import cache as flow_cache
 import summary as flow_summary
 
 
-# Compute only the entry facts needed by selectors or a successor.
+# Summarize the facts each predecessor must deliver to its successors.
 # Lean rechecks each edge and each instruction on the emitted function.
-def entry_facts(fn):
+def exit_facts(fn):
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
         return None
@@ -32,6 +32,10 @@ def entry_facts(fn):
                 any(i["op"] not in supported or ("byte_offset" in i and i["byte_offset"] is None)
                     for i in body[:-1])):
             return None
+        # Only the leading parallel copies share a predecessor snapshot.
+        for left, right in zip(body, body[1:]):
+            if right["op"] == "phi" and left["op"] != "phi":
+                return None
         term = body[-1]
         edges = [term[k] for k in ("target", "t", "f", "default") if k in term]
         for dest in edges + [v for _, v in term.get("cases", [])]:
@@ -47,7 +51,6 @@ def entry_facts(fn):
         return (val.startswith("@") or val in ("true", "false", "null", "zeroinitializer")
                 or re.fullmatch(r"-?\d+", val) is not None)
 
-    blocks_in = {}
     pending = set(blocks)
     reads = False
     while pending:
@@ -55,6 +58,9 @@ def entry_facts(fn):
         body = blocks[label]
         term = body[-1]
         regs = needed[label].copy()
+        # Leading phis read a common snapshot, even across a loop back edge.
+        # Keep each operand separate until all local definitions are removed.
+        edge = {pred: set() for pred in preds[label]}
         if term["op"] in ("cbr", "switch") and not require(
                 regs, term["cond"] if term["op"] == "cbr" else term["v"]):
             return None
@@ -67,11 +73,32 @@ def entry_facts(fn):
             if op == "load":
                 reads = True
                 continue
-            if op == "freeze":
+            if op in ("freeze", "alloca"):
                 continue
-            if any(ins.get("flags", {}).get(flag) for flag in ("nsw", "nuw", "nneg", "disjoint")):
+            if op == "phi":
+                inputs = {}
+                for val, src in ins["incoming"]:
+                    pred = "entry" if src == fn.get("entry_slot") else src.removeprefix("%")
+                    if pred in inputs and inputs[pred] != val:
+                        return None
+                    inputs[pred] = val
+                if label == "entry" or inputs.keys() != edge.keys() or not all(
+                        require(edge[pred], val) for pred, val in inputs.items()):
+                    return None
+                continue
+            if op == "gep":
+                if not require(regs, ins["base"]) or ("byte_offset" not in ins and
+                        not all(require(regs, v) for _, v in ins["steps"])):
+                    return None
+                continue
+            if any(ins.get("flags", {}).values()):
                 return None
-            if op in scalar:
+            if op in ("shl", "lshr", "ashr"):
+                width = int(flow_summary.extract.iw(ins["ty"], 32))
+                if not ins["rhs"].isdigit() or int(ins["rhs"]) >= width:
+                    return None
+                fields = ("lhs",)
+            elif op in scalar:
                 fields = ("lhs", "rhs")
             elif op in ("zext", "sext", "trunc"):
                 fields = ("v",)
@@ -83,13 +110,13 @@ def entry_facts(fn):
                 return None
         if label == "entry" and not regs.issubset(fn["pnames"]):
             return None
-        for pred in preds[label]:
-            if not regs.issubset(needed[pred]):
-                needed[pred].update(regs)
+        for pred, operands in edge.items():
+            operands.update(regs)
+            if not operands.issubset(needed[pred]):
+                needed[pred].update(operands)
                 pending.add(pred)
-        blocks_in[label] = regs
-    return [(label, sorted(n[1:] for n in blocks_in[label]))
-            for label in blocks if blocks_in[label]], reads
+    return [(label, sorted(n[1:] for n in needed[label]))
+            for label in blocks if needed[label]], reads
 
 
 def replay(work, build, pack, lock, extract, units):
@@ -98,6 +125,7 @@ def replay(work, build, pack, lock, extract, units):
     rules = llvm.asm_global_rules(data["asm_globals"]) if "asm_globals" in data else {}
     pending = extract["function_hashes"].copy()
     totals = Counter()
+    syntax = {k: Counter() for k in ("certified", "uncertified")}
     path = work / "dispatch.jsonl"
 
     def candidates():
@@ -108,10 +136,12 @@ def replay(work, build, pack, lock, extract, units):
                 if pending.pop(key, None) != ir_hash:
                     raise ValueError("dispatch replay identity mismatch: " + key)
                 counts = Counter(i["op"] for _, _, i in llvm.instructions(fn))
-                if not (counts["cbr"] or counts["switch"]):
-                    continue
-                totals["with_dispatch"] += 1
-                proof = entry_facts(fn)
+                has_selector = bool(counts["cbr"] or counts["switch"])
+                totals["with_dispatch"] += has_selector
+                proof = exit_facts(fn) if has_selector else None
+                group = syntax["uncertified" if proof is None else "certified"]
+                for op in ("phi", "cbr", "switch"):
+                    group[op] += counts[op]
                 if proof is None:
                     continue
                 facts, reads = proof
@@ -126,7 +156,7 @@ def replay(work, build, pack, lock, extract, units):
                 data = dict(unit=unit, name=fn["name"], ir_hash=ir_hash,
                             ssa_sha256=sha256(code.encode()).hexdigest(),
                             blocks=len(fn["blocks"]), branches=counts["cbr"],
-                            switches=counts["switch"], incoming=facts,
+                            switches=counts["switch"], phis=counts["phi"], outgoing=facts,
                             residual=["softwareContract"] if reads else [])
                 yield code, data
 
@@ -137,7 +167,7 @@ def replay(work, build, pack, lock, extract, units):
             chunks = [header]
             for i, (code, row) in enumerate(batch):
                 facts = ", ".join(f"({json.dumps(label)}, {json.dumps(xs)})"
-                                  for label, xs in row["incoming"])
+                                  for label, xs in row["outgoing"])
                 reads = "true" if row["residual"] else "false"
                 name = f"Dispatch{i}.fn_{llvm.lean_symbol(row['name'])}"
                 chunks.append(f"namespace Dispatch{i}\n{code}end Dispatch{i}\n"
@@ -158,7 +188,7 @@ def replay(work, build, pack, lock, extract, units):
     return dict(property="defined branch and switch selectors", unit="emitted SSA function",
                 theorem="Solver.EndToEnd.Dispatch.verified",
                 receipts_sha256=sha256(path.read_bytes()).hexdigest(),
-                with_dispatch=totals["with_dispatch"],
+                with_dispatch=totals["with_dispatch"], syntax=syntax,
                 tiers=tiers(len(extract["function_hashes"]), totals))
 
 

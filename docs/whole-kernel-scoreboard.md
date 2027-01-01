@@ -3,8 +3,8 @@
 ## Property-relative coverage
 
 Measured 2027-01-01 UTC with Clang 19.1.7 and Lean 4.35.0 against
-the minimal bootable build below. The extraction and local checks use
-`1327b9f`. Each row counts a separate property. A function can occur
+the minimal bootable build below, using `b5a99eb` with the selector
+changes described below. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
 function on `Klean.Llvm.Effect.Hardware.machine`. **No property has
 a closed proof for the linked kernel.**
@@ -12,12 +12,12 @@ a closed proof for the linked kernel.**
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | 0 |
-| [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 376 | 376 | 72 |
+| [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 466 | 466 | 77 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
-| [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 17,226 | 11,387 | 0 |
+| [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 17,231 | 11,387 | 0 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -43,24 +43,36 @@ every reachable state of `Hardware.machine` for arbitrary platform, device,
 address binding and CPU, including other CPU steps and raw hardware steps.
 
 Of 16,979 extracted functions, 11,896 contain at least one conditional
-branch or switch. The 376 certified functions span 168 translation units,
-1,940 blocks, 780 conditional branches and 66 switches. In 91 functions
-the proof needs register facts on entry to a non-entry block. Counts
-refer to syntax in the certified bodies, without assuming every block runs.
+branch or switch. The 466 certified functions span 194 translation units
+and 2,656 blocks. They include all 376 functions certified at `f3fcd20`.
+The 90 additional proofs include five with no residual assumptions.
 
 The [search](../usecases/linux/scripts/dispatch.py) propagates register
-requirements backwards to a fixed point. Lean checks parameter bindings,
-each instruction and every outgoing edge, including back edges, against
-the emitted function. An overwrite drops the old fact unless the new
-value is proved concrete. The sweep skips bodies with calls, unsupported
-transfers or unresolved aggregate offsets. It gives no credit for branches
-whose selectors depend on unproved results such as a loop-carried phi.
+requirements backwards to a fixed point. It records sparse exit facts
+for 173 functions. Each predecessor must supply the values used along
+its own edges. Lean replays each destination from the predecessor's
+exit facts, including on loop back edges. Leading phi instructions read
+the same incoming snapshot even when one result shadows another input.
+The checker drops the snapshot at the first non-phi instruction. An
+unproved result kills any older fact for its destination.
+
+The checker also tracks successful allocations, pointer calculations
+with defined bases and indices, and unflagged shifts by in-range constants.
+The sweep skips bodies with calls, unsupported transfers or unresolved
+aggregate offsets. It counts instructions in whole bodies, including
+blocks that may never execute. The phi count includes unused results.
+
+| Syntax | Certified bodies | Other bodies | Full build |
+| --- | ---: | ---: | ---: |
+| Conditional branches | 1,159 | 84,702 | 85,861 |
+| Switches | 97 | 2,281 | 2,378 |
+| Phi instructions | 702 | 42,785 | 43,487 |
 
 `View.frameLift_sound` lifts the register invariant to the selected CPU.
-For 304 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
+For 389 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
 `ContractSatisfied` for defined load results. On a reachable step that
 resumes execution after a named load, the destination register must hold
-a word. This covers both private and shared loads. The other 72 functions
+a word. This covers both private and shared loads. The other 77 functions
 have an empty residual list. `Verified.discharge` consumes the exact
 selector contract for the same machine, entry and CPU while retaining
 the load premise when needed and the caller's remaining obligations.
@@ -73,17 +85,17 @@ Function counts for different properties can overlap.
 
 | Selector definedness by scope | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| mm | 1,680 | 23 | 23 | 5 |
-| fs | 2,224 | 44 | 44 | 10 |
+| mm | 1,680 | 31 | 31 | 5 |
+| fs | 2,224 | 57 | 57 | 10 |
 | ipc | 0 | 0 | 0 | 0 |
 | kernel/locking | 138 | 1 | 1 | 1 |
-| kernel/sched | 672 | 20 | 20 | 2 |
-| drivers | 2,386 | 43 | 43 | 7 |
+| kernel/sched | 672 | 21 | 21 | 3 |
+| drivers | 2,386 | 47 | 47 | 7 |
 | net | 0 | 0 | 0 | 0 |
 | crypto | 0 | 0 | 0 | 0 |
-| kernel/bpf | 2,544 | 76 | 76 | 22 |
-| Other | 7,335 | 169 | 169 | 25 |
-| Total | 16,979 | 376 | 376 | 72 |
+| kernel/bpf | 2,544 | 93 | 93 | 23 |
+| Other | 7,335 | 216 | 216 | 28 |
+| Total | 16,979 | 466 | 466 | 77 |
 
 ### Write, progress and order contracts for emitted SSA
 
@@ -199,8 +211,8 @@ proofs form a subset of Flow. Empty scopes have no compiled C inputs.
 | net | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | crypto | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | kernel/bpf | 60 | 2,544 | 676 | 570 | 2,901 | 2,130 | 1,541 |
-| Other | 459 | 7,335 | 1,593 | 1,381 | 9,949 | 8,064 | 4,928 |
-| Total | 773 | 16,979 | 3,402 | 2,757 | 22,069 | 17,226 | 11,387 |
+| Other | 459 | 7,335 | 1,593 | 1,381 | 9,949 | 8,069 | 4,928 |
+| Total | 773 | 16,979 | 3,402 | 2,757 | 22,069 | 17,231 | 11,387 |
 
 For the following four properties the local and conditional counts coincide. Only the
 defined-store property has a smaller closed count.
@@ -251,9 +263,9 @@ scope for both sets of tiers and the later sites' primary debt.
 
 | Inline assembly sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| Through first `callbr` or end of function | 20,436 | 15,936 | 10,921 | 0 |
+| Through first `callbr` or end of function | 20,436 | 15,941 | 10,921 | 0 |
 | After first `callbr` | 1,633 | 1,290 | 466 | 0 |
-| Full stream | 22,069 | 17,226 | 11,387 | 0 |
+| Full stream | 22,069 | 17,231 | 11,387 | 0 |
 
 **Atomic ops = 0** counts the LLVM opcodes `atomicrmw`, `cmpxchg` and `fence`.
 The sweep cross-checks these counts against Clang IR. It separately
@@ -275,7 +287,7 @@ These counts are subsets of the 22,069 sites and do not increase that total.
 | Concurrent atomicity | 3,455 | 0 | 0 | 0 |
 
 Of 12,308 sites with a memory clobber, 4,427 are empty compiler barriers,
-7,710 have instruction certificates and 171 remain unresolved. Of the
+7,715 have instruction certificates and 166 remain unresolved. Of the
 locked templates, 3,247 also carry a memory clobber. These populations
 overlap. A clobber constrains the compiler and alone cannot establish
 device visibility.
@@ -285,17 +297,17 @@ device visibility.
 | Empty memory clobber | 4,194 | 4,427 |
 | Empty register constraint | 70 | 75 |
 | Sequential x86lean | 13,776 | 14,708 |
-| System interface | 2,090 | 2,443 |
+| System interface | 2,095 | 2,448 |
 | LNSym | 0 | 0 |
-| PrivAsmTCB | 306 | 416 |
+| PrivAsmTCB | 301 | 411 |
 | Total | 20,436 | 22,069 |
 
-The assembly command counts 21,653 sites outside `PrivAsmTCB`. Its
+The assembly command counts 21,658 sites outside `PrivAsmTCB`. Its
 coverage field includes 4,427 empty memory clobbers recognized by syntax.
 For the stricter **LocallyCertified** column, the sweep requires each
 site's canonical instruction references to resolve to audited theorems.
-That leaves 17,226 sites backed by 215 distinct certificates. Of 5,457
-functions with sites, 5,234 have no residual site in the assembly command's classification.
+That leaves 17,231 sites backed by 216 distinct certificates. Of 5,457
+functions with sites, 5,238 have no residual site in the assembly command's classification.
 
 For 11,387 direct sites, the sweep rechecks the lowering and canonical
 encoding against the site mapping. `Instruction.replay` lifts 88 distinct
@@ -305,7 +317,7 @@ operands and sequential step rule. Multi-instruction paths and system
 interfaces receive no credit from a constituent instruction alone.
 
 The sweep reads the solver's debt assignment for each residual site.
-The first five rows partition all 416 residuals. The last row overlaps
+The first five rows partition all 411 residuals. The last row overlaps
 every category because canonical replay leaves final binary binding open.
 
 | Debt | Sites | Next obligation |
@@ -313,7 +325,7 @@ every category because canonical replay leaves final binary binding open.
 | ControlFlowLiftingDebt | 108 | Branching assembly and alternatives |
 | IsaContractDebt | 274 | Operand constraints, decoding and remaining instruction effects |
 | MissingInterruptSemantics | 8 | Interrupt acceptance and restore |
-| MissingPrivilegeSemantics | 15 | Privileged register effects |
+| MissingPrivilegeSemantics | 10 | Privileged register effects |
 | MissingDeviceSemantics | 11 | Remaining device interactions |
 | MissingBinaryBinding | 22,069 | Link final instruction bytes, operands and relocations |
 
@@ -345,8 +357,10 @@ categories. The latter records digests of the replay and `frames.jsonl`,
 which maps graph indices to source units, symbols, IR hashes and callees.
 The cold and warm cache counts cover only the local invariant path.
 `dispatch.jsonl` records function identities, definition digests, block
-entry facts, residual categories and branch and switch counts. Its SHA-256
-is `dd1761e0a4469c902dad8d0c172dbaac7414bec4d1b16409cc5519343a824ede`.
+exit facts (`outgoing`), residual categories and instruction counts.
+The two groups in `dispatch.syntax` must sum to the extractor totals
+for each opcode. The receipt file SHA-256 is
+`9b0626922ecb4b4e918493340758f041afab12cf7f3a7dda8b916f4d89d3c42d`.
 The `read_only`, `step_bounds`, `defined_stores` and `access_order` entries
 give SSA tiers and receipt digests. Their JSONL file names use hyphens in
 place of underscores. Each `scopes` entry reports all seven sets of tiers.

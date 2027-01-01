@@ -3,15 +3,16 @@ import Solver.Llvm.Effect
 import Solver.Llvm.Summary
 
 /-! Definite scalar registers at branch and switch dispatch. A certificate
-supplies sparse block entry sets. Every edge must establish the destination
-set, including back edges. Untracked results kill any older binding. -/
+supplies sparse block exit sets. Each edge replays the destination
+from the corresponding predecessor snapshot, including back edges.
+Untracked results kill any older binding. -/
 namespace Solver.EndToEnd.Dispatch
 open Solver.Core Solver.Machine Klean.Llvm Klean.Llvm.Effect
 
 abbrev Names := List String
 abbrev Facts := List (String × Names)
 
-def incoming (facts : Facts) (label : String) : Names :=
+def outgoing (facts : Facts) (label : String) : Names :=
   ((facts.find? fun x => x.1 == label).map Prod.snd).getD []
 
 def known (xs : Names) : Val → Bool
@@ -19,21 +20,48 @@ def known (xs : Names) : Val → Bool
   | .int .. | .null | .glob _ => true
   | _ => false
 
-def produces (xs : Names) (reads : Bool) : Instr → Bool
-  | .icmp _ _ a b => known xs a && known xs b
-  | .binop op fl w a b => opSafeWide op fl w && known xs a && known xs b
-  | .select c _ a b => known xs c && known xs a && known xs b
-  | .zext _ _ a nneg => !nneg && known xs a
-  | .sext _ _ a => known xs a
-  | .trunc _ _ a fl => !fl.nsw && !fl.nuw && known xs a
+/-- The source survives exactly the leading sequence of parallel copies. -/
+structure Info where
+  regs : Names
+  source : Option (String × Names)
+
+def arrive (pred : String) (regs : Names) : Info :=
+  ⟨regs, some (pred, regs)⟩
+
+def shiftSafe (op : BinOp) (fl : Flags) (m : Nat) (b : Val) : Bool :=
+  match b with
+  | .int _ k =>
+    let y := (BitVec.ofNat m (mask m k)).toNat
+    decide (y < m) && match op with
+      | .shl => !fl.nsw && !fl.nuw
+      | .lshr | .ashr => !fl.exact
+      | _ => false
+  | _ => false
+
+def produces (info : Info) (reads : Bool) : Instr → Bool
+  | .icmp _ _ a b => known info.regs a && known info.regs b
+  | .binop op fl w a b =>
+    let m := if w == 0 then 32 else w
+    (opSafeWide op fl m || shiftSafe op fl m b) && known info.regs a && known info.regs b
+  | .phi _ inc => match info.source with
+    | none => false
+    | some (pred, src) =>
+      (inc.find? fun x => x.2 == pred).any fun pair => known src pair.1
+  | .gep _ base steps => known info.regs base && steps.all fun s => known info.regs s.value
+  | .alloca .. => true
+  | .select c _ a b => known info.regs c && known info.regs a && known info.regs b
+  | .zext _ _ a nneg => !nneg && known info.regs a
+  | .sext _ _ a => known info.regs a
+  | .trunc _ _ a fl => !fl.nsw && !fl.nuw && known info.regs a
   | .freeze .. => true
   | .load .. => reads
   | _ => false
 
-def advance (reads : Bool) (xs : Names) (st : Stmt) : Names :=
-  match st.result with
-  | none => xs
-  | some n => if produces xs reads st.body then n :: xs else xs.filter (· != n)
+def advance (reads : Bool) (info : Info) (st : Stmt) : Info :=
+  let regs := match st.result with
+    | none => info.regs
+    | some n => if produces info reads st.body then n :: info.regs else info.regs.filter (· != n)
+  ⟨regs, match st.body with | .phi .. => info.source | _ => none⟩
 
 def supported : Instr → Bool
   | .call .. | .extram .. => false
@@ -42,7 +70,11 @@ def supported : Instr → Bool
 def holds (r : Rt) (xs : Names) : Prop :=
   ∀ n ∈ xs, ∃ v, r.get n = some (.word v)
 
-variable {r t : Rt} {xs : Names} {reads : Bool} {st : Stmt}
+def tracks (r : Rt) (info : Info) : Prop :=
+  holds r info.regs ∧ ∀ pred src, info.source = some (pred, src) →
+    r.pred = pred ∧ holds r.phiSource src
+
+variable {info : Info} {r t : Rt} {xs : Names} {reads : Bool} {st : Stmt}
 
 private theorem value {v : Val} (h : holds r xs) (k : known xs v = true) (w : Nat) :
     ∃ x, evalScalar r w v = some (.word x) := by
@@ -77,21 +109,73 @@ private theorem keep {name : Option String} {i : Instr} {m : String}
       | simp only [Option.some.injEq, Option.bind_eq_some_iff] at step
     all_goals exact bind _
 
+private theorem indices (h : holds r xs) (steps : List GepStep)
+    (ok : steps.all (fun s => known xs s.value) = true) :
+    ∃ vs, steps.mapM (fun s => evalScalar r s.ty.bits s.value) = some vs ∧
+      vs.contains .poison = false := by
+  induction steps with
+  | nil => exact ⟨[], rfl, rfl⟩
+  | cons s rest ih =>
+    simp only [List.all_cons, Bool.and_eq_true] at ok
+    obtain ⟨v, hv⟩ := value h ok.1 s.ty.bits
+    obtain ⟨vs, hm, hp⟩ := ih ok.2
+    refine ⟨.word v :: vs, by simp [List.mapM_cons, hv, hm], ?_⟩
+    rw [List.contains_cons, hp]; rfl
+
+private theorem shift {op : BinOp} {fl : Flags} {m x y : Nat} {b : Val}
+    (ok : shiftSafe op fl m b = true) (hy : evalScalar r m b = some (.word y)) :
+    evalBinop op fl m x y ≠ none := by
+  cases b <;> simp only [shiftSafe, Bool.false_eq_true] at ok
+  simp [evalScalar] at hy
+  subst y
+  cases op <;> simp [Bool.and_eq_true] at ok <;>
+    simp [evalBinop, ok, Nat.not_le.mpr ok.1]
+
 private theorem result {i : Instr} {n : String}
-    (h : holds r xs) (ok : produces xs reads i = true)
+    (regs : tracks r info) (ok : produces info reads i = true)
     (load : ∀ ty p a, i = .load ty p a → ∃ v, t.get n = some (.word v))
     (step : applyInstr r (some n) i = some t) : ∃ v, t.get n = some (.word v) := by
   have bind (v : Word) : ∃ x, (r.bindResult (some n) (.word v)).get n = some (.word x) :=
     ⟨v, by simp [Rt.bindResult, Rt.set, Rt.get]⟩
+  have h := regs.1
   cases i <;> simp only [produces, Bool.and_eq_true, Bool.not_eq_true',
     Bool.false_eq_true] at ok
   case load => exact load _ _ _ rfl
+  case phi ty inc =>
+    cases src : info.source with
+    | none => simp [src] at ok
+    | some pair =>
+      obtain ⟨pred, names⟩ := pair
+      obtain ⟨hp, hs⟩ := regs.2 pred names src
+      cases pick : inc.find? (fun x => x.2 == pred) with
+      | none => simp [src, pick] at ok
+      | some pair =>
+        simp only [src, pick, Option.any_some] at ok
+        obtain ⟨x, hx⟩ := value hs ok ty.bits
+        simp [applyInstr, hp, pick, hx] at step
+        subst t
+        exact bind _
+  case alloca elem count =>
+    cases count <;> simp [applyInstr, Option.bind_eq_some_iff] at step
+    · subst t; exact bind _
+    · obtain ⟨_, _, rfl⟩ := step
+      exact bind _
+  case gep elem base steps =>
+    obtain ⟨v, hv⟩ := value h ok.1 64
+    obtain ⟨vs, hm, hp⟩ := indices h steps ok.2
+    have ne : (Scalar.word v == .poison) = false := rfl
+    simp [applyInstr, hv, hm, hp, ne, Scalar.concrete, Option.bind_eq_some_iff] at step
+    obtain ⟨_, _, rfl⟩ := step
+    exact bind _
   case binop op fl w a b =>
     let m := if w == 0 then 32 else w
     obtain ⟨x, hx⟩ := value h ok.1.2 m
     obtain ⟨y, hy⟩ := value h ok.2 m
-    obtain ⟨v, hv⟩ := Option.ne_none_iff_exists'.mp
-      (evalBinop_ne_none_of_opSafeWide op fl m x y ok.1.1)
+    have totalOp : evalBinop op fl m x y ≠ none := by
+      rcases Bool.or_eq_true_iff.mp ok.1.1 with wide | shifted
+      · exact evalBinop_ne_none_of_opSafeWide op fl m x y wide
+      · exact shift shifted hy
+    obtain ⟨v, hv⟩ := Option.ne_none_iff_exists'.mp totalOp
     have total : evalBinary op fl m (.word x) (.word y) = some (.word v) := by
       cases op <;> simp [evalBinary, deferred, hv]
     dsimp only [m] at hx hy total
@@ -148,15 +232,20 @@ def selector (xs : Names) : Term → Bool
   | .br .. | .ret .. => true
   | _ => false
 
-def blockOK (facts : Facts) (reads : Bool) (xs : Names) (b : Block) : Bool :=
-  let out := b.body.foldl (advance reads) xs
+def blockOK (facts : Facts) (reads : Bool) (info : Info) (b : Block) : Bool :=
+  let out := (b.body.foldl (advance reads) info).regs
   b.body.all (fun s => supported s.body) && selector out b.term &&
-    (targets b.term).all fun l => (incoming facts l).all out.contains
+    (outgoing facts b.label).all out.contains
+
+def edges (fn : Fn) (facts : Facts) (reads : Bool) (b : Block) : Bool :=
+  (targets b.term).all fun dest =>
+    (fn.blocks.find? fun a => a.label == dest).any
+      (blockOK facts reads (arrive b.label (outgoing facts b.label)))
 
 def check (fn : Fn) (facts : Facts) (reads : Bool) : Bool :=
-  (fn.blocks.any fun b => b.label == "entry") &&
-  (incoming facts "entry").all (fn.params.map Prod.fst).contains &&
-  fn.blocks.all fun b => blockOK facts reads (incoming facts b.label) b
+  (fn.blocks.find? fun b => b.label == "entry").any
+    (blockOK facts reads (arrive "" (fn.params.map Prod.fst))) &&
+  fn.blocks.all (edges fn facts reads)
 
 /-- The load premise only constrains an actual change of control that
 resumes execution after a load. Faults and stuttering need no result. -/
@@ -169,22 +258,25 @@ def loadStep (reads : Bool) (x y : Control) : Prop :=
 variable {fn : Fn} {facts : Facts}
 
 def inv (fn : Fn) (facts : Facts) (reads : Bool) : Control → Prop
-  | .running f => f.fn = fn ∧ ∃ xs, holds f.rt xs ∧ blockOK facts reads xs f.block
+  | .running f => f.fn = fn ∧ edges fn facts reads f.block ∧
+      ∃ info, tracks f.rt info ∧ blockOK facts reads info f.block
   | _ => True
 
 private theorem continueBlock {f : Frame} {rest : List Stmt}
-    (same : f.fn = fn) (h : holds f.rt xs)
-    (ok : blockOK facts reads xs f.block = true)
+    (same : f.fn = fn) (links : edges fn facts reads f.block = true)
+    (h : tracks f.rt info) (ok : blockOK facts reads info f.block = true)
     (body : f.block.body = st :: rest)
     (keepReg : ∀ m, st.result ≠ some m → t.get m = f.rt.get m)
-    (word : ∀ n, st.result = some n → produces xs reads st.body = true →
+    (snapshot : ∀ ty inc, st.body = .phi ty inc →
+      t.pred = f.rt.pred ∧ t.phiSource = f.rt.phiSource)
+    (word : ∀ n, st.result = some n → produces info reads st.body = true →
       (∀ ty ptr a, st.body = .load ty ptr a → ∃ v, t.get n = some (.word v)) →
       ∃ v, t.get n = some (.word v))
     (load : loadStep reads (.running f) (resume f rest t)) :
     inv fn facts reads (resume f rest t) := by
   by_cases eq : resume f rest t = .running f
-  · rw [eq]; exact ⟨same, xs, h, ok⟩
-  refine ⟨same, advance reads xs st, ?_, ?_⟩
+  · rw [eq]; exact ⟨same, links, info, h, ok⟩
+  refine ⟨same, links, advance reads info st, ⟨?_, ?_⟩, ?_⟩
   · intro m hm
     by_cases written : st.result = some m
     · simp only [advance, written] at hm
@@ -198,12 +290,20 @@ private theorem continueBlock {f : Frame} {rest : List Stmt}
         rw [body, ← he, ← written]
       · simp at hm
     · rw [keepReg _ written]
-      apply h
-      unfold advance at hm
+      apply h.1
+      simp only [advance] at hm
       split at hm
       · exact hm
       · split at hm <;> simp_all only [List.mem_cons, List.mem_filter,
           ne_eq, Option.some.injEq, bne_iff_ne] <;> grind
+  · intro pred src source
+    simp only [advance] at source
+    split at source
+    · rename_i ty inc eq
+      obtain ⟨hp, hs⟩ := snapshot ty inc eq
+      rw [hp, hs]
+      exact h.2 pred src source
+    · contradiction
   · simp only [blockOK, body, List.all_cons, List.foldl_cons, Bool.and_eq_true] at ok
     exact Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr ⟨ok.1.1.2, ok.1.2⟩, ok.2⟩
 
@@ -224,20 +324,26 @@ private theorem jumps {term : Term} {dest : String} {ty : Ty}
 
 private theorem jumpBlock {f : Frame} {dest : String} {b : Block}
     (checked : check fn facts reads = true) (same : f.fn = fn)
-    (h : holds f.rt xs) (ok : blockOK facts reads xs f.block = true)
+    (links : edges fn facts reads f.block = true)
+    (h : tracks f.rt info) (ok : blockOK facts reads info f.block = true)
     (empty : f.block.body = []) (localOk : localTerm f.block.term = true)
     (step : finish f.rt f.fn.ret f.block.term = some (.jump dest))
     (found : f.fn.blocks.find? (fun a => a.label == dest) = some b) :
     inv fn facts reads (.running ⟨f.fn, b, f.rt.arrive f.block.label⟩) := by
   rw [same] at found
-  refine ⟨same, incoming facts b.label, ?_, List.all_eq_true.mp
-    (Bool.and_eq_true_iff.mp checked).2 b (List.mem_of_find?_eq_some found)⟩
   have edge := (jumps step).resolve_right (by simp [localOk])
-  have sub := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 dest edge
-  intro n hn
-  have label : b.label = dest := by simpa using (List.find?_some (p := fun a : Block => a.label == dest) found)
-  rw [label] at hn
-  exact h n (by simpa [empty] using List.all_eq_true.mp sub n hn)
+  have destOK := List.all_eq_true.mp links dest edge
+  rw [found, Option.any_some] at destOK
+  have out : holds f.rt (outgoing facts f.block.label) := by
+    intro n hn
+    apply h.1
+    simpa [empty] using List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 n hn
+  refine ⟨same, List.all_eq_true.mp (Bool.and_eq_true_iff.mp checked).2 b
+    (List.mem_of_find?_eq_some found), arrive f.block.label (outgoing facts f.block.label),
+    ⟨out, ?_⟩, destOK⟩
+  intro pred src eq
+  cases eq
+  exact ⟨rfl, out⟩
 
 private def follows (P : Control → Prop) (reads : Bool) (f : Frame) : Outcome → Prop
   | .ret _ => True
@@ -247,7 +353,7 @@ private def follows (P : Control → Prop) (reads : Bool) (f : Frame) : Outcome 
 private theorem next_ok {f : Frame} (resolve : Resolve) (checked : check fn facts reads = true)
     (start : inv fn facts reads (.running f)) :
     follows (inv fn facts reads) reads f (next resolve f) := by
-  obtain ⟨same, xs, h, ok⟩ := start
+  obtain ⟨same, links, info, h, ok⟩ := start
   have failed (why) : follows (inv fn facts reads) reads f (fault why) :=
     fun _ _ => trivial
   unfold next
@@ -264,7 +370,7 @@ private theorem next_ok {f : Frame} (resolve : Resolve) (checked : check fn fact
           dsimp only
           cases found : f.fn.blocks.find? (fun a => a.label == dest) with
           | none => exact failed _
-          | some b => exact fun _ => jumpBlock checked same h ok body loc move found
+          | some b => exact fun _ => jumpBlock checked same links h ok body loc move found
     · simp only [show localTerm f.block.term = false by simp [loc], Bool.not_false, ↓reduceIte]
       exact failed _
   | cons st rest =>
@@ -277,7 +383,14 @@ private theorem next_ok {f : Frame} (resolve : Resolve) (checked : check fn fact
       cases step : applyInstr f.rt st.result st.body with
       | none => exact failed _
       | some t =>
-        apply continueBlock same h ok body (fun _ ne => keep valid step ne)
+        apply continueBlock same links h ok body (fun _ ne => keep valid step ne)
+        · intro ty inc eq
+          rw [eq] at step
+          refine ⟨?_, phi_preserves_source step⟩
+          simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
+            Option.pure_def, Option.some.injEq] at step
+          obtain ⟨_, _, _, _, rfl⟩ := step
+          cases st.result <;> rfl
         intro n eq good load
         rw [eq] at step
         exact result h good load step
@@ -293,17 +406,19 @@ private theorem next_ok {f : Frame} (resolve : Resolve) (checked : check fn fact
           cases res with
           | faulted | unit => exact fun _ => trivial
           | poison | word =>
-            apply continueBlock same h ok body
+            apply continueBlock same links h ok body
             · intro m ne
               cases name with
               | none => rfl
               | some n => exact other _ (fun e => ne (congrArg some e.symm))
+            · intro _ _ eq; contradiction
             · intro n _ _ load
               exact load ty ptr a rfl
       case store ty ptr v a =>
         have resumed : loadStep reads (.running f) (resume f rest f.rt) →
             inv fn facts reads (resume f rest f.rt) := by
-          apply continueBlock same h ok body (fun _ _ => rfl)
+          apply continueBlock same links h ok body (fun _ _ => rfl)
+          · intro _ _ eq; contradiction
           intro n _ good
           contradiction
         dsimp only
@@ -336,14 +451,14 @@ private theorem initial {x : Control} (start : entry fn x) (checked : check fn f
   simp only [enter, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
     Option.some.injEq] at pc
   obtain ⟨b, found, rfl⟩ := pc
-  refine ⟨rfl, incoming facts b.label, ?_, List.all_eq_true.mp
-    (Bool.and_eq_true_iff.mp checked).2 b (List.mem_of_find?_eq_some found)⟩
-  intro n hn
-  have label : b.label = "entry" := by
-    simpa using (List.find?_some (p := fun a : Block => a.label == "entry") found)
-  rw [label] at hn
-  exact boundParam fn.params args len (by
-    simpa using List.all_eq_true.mp (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp checked).1).2 n hn)
+  have first := (Bool.and_eq_true_iff.mp checked).1
+  rw [found, Option.any_some] at first
+  refine ⟨rfl, List.all_eq_true.mp (Bool.and_eq_true_iff.mp checked).2 b
+    (List.mem_of_find?_eq_some found), _, ⟨?_, ?_⟩, first⟩
+  · exact fun _ hn => boundParam fn.params args len hn
+  · intro pred src eq
+    cases eq
+    exact ⟨rfl, fun _ hn => boundParam fn.params args len hn⟩
 
 /-- Every reached conditional terminator can evaluate its selector.
 This property does not require execution to reach a terminator. -/
@@ -358,12 +473,12 @@ def safe : Control → Prop
 private theorem dispatch {x : Control} (h : inv fn facts reads x) : safe x := by
   cases x with
   | running f =>
-    obtain ⟨_, xs, regs, ok⟩ := h
+    obtain ⟨_, _, info, regs, ok⟩ := h
     intro empty
     have k := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).2
     rw [empty, List.foldl_nil] at k
-    have word (v : Val) (w : Nat) (ok : known xs v = true) : ∃ x, evalVal f.rt w v = some x := by
-      obtain ⟨x, hx⟩ := value regs ok w
+    have word (v : Val) (w : Nat) (ok : known info.regs v = true) : ∃ x, evalVal f.rt w v = some x := by
+      obtain ⟨x, hx⟩ := value regs.1 ok w
       exact ⟨x, by simp [evalVal, hx, Scalar.concrete]⟩
     cases term : f.block.term <;> try trivial
     all_goals rw [term] at k; exact word _ _ k

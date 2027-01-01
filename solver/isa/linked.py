@@ -58,6 +58,7 @@ def propose(elf, ranges, path):
             raise ValueError("disassembly failed")
     proposals = {}
     whole = {}
+    internal_edges = defaultdict(list)
     edges = {}
     sources = {}
     entries = {pc for pc, _ in ranges}
@@ -69,7 +70,10 @@ def propose(elf, ranges, path):
             internal = branched = external = False
             prefix = None
             while addr < end and (part := insns.get(addr)):
-                internal |= addr in jumps and pc <= jumps[addr] < end
+                if addr in jumps and pc <= jumps[addr] < end:
+                    internal = True
+                    target = jumps[addr]
+                    internal_edges[addr, target].append((pc, size))
                 conditional = (0x70 <= part[0] <= 0x7f or
                                (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
                 if conditional and addr in branches and not pc <= branches[addr] < end:
@@ -94,6 +98,15 @@ def propose(elf, ranges, path):
             if prefix is not None:
                 print(pc, *map(len, parts[:prefix]), file=out)
                 proposals[pc, size] = parts[:prefix]
+        jump_spans = {}
+        for (addr, target), owners in sorted(internal_edges.items()):
+            if len(owners) != 1 or target not in insns:
+                continue
+            pc, size = owners[0]
+            a, b = insns[addr], insns[target]
+            if max(addr + len(a), target + len(b)) <= pc + size:
+                jump_spans[addr, target] = (owners[0], a, b)
+                print("jump", addr, target, len(a), len(b), file=out)
         landings = {}
         for target in sorted({target for _, target in edges}):
             if target in entries and target in insns:
@@ -105,7 +118,7 @@ def propose(elf, ranges, path):
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, edges, sources, landings
+    return proposals, whole, ports, gates, edges, sources, landings, jump_spans, len(internal_edges)
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -216,7 +229,8 @@ def replay(elf, work, *, ports_only=False):
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    (proposals, whole, ports, gates, edges, sources, landings,
+     jump_spans, jump_count) = propose(elf, ranges, spans)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -237,6 +251,7 @@ def replay(elf, work, *, ports_only=False):
     rows = []
     writes = {}
     ranked = {}
+    jumps = defaultdict(list)
     checked_sources, checked_landings = {}, {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
@@ -248,6 +263,12 @@ def replay(elf, work, *, ports_only=False):
             pc, (kind, (detail, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
+            if kind == "jump":
+                owner, src, dst = jump_spans.pop((pc, detail))
+                if parts != [src, dst]:
+                    raise ValueError("inconsistent internal jump windows")
+                jumps[owner].append((pc, detail, src, dst))
+                continue
             if kind == "source":
                 if sources.pop((pc, detail)) != parts:
                     raise ValueError("inconsistent branch source")
@@ -302,6 +323,7 @@ def replay(elf, work, *, ports_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
+    internal = replay_jumps(elf, work, ranges, jumps, jump_count)
     conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
@@ -315,7 +337,7 @@ def replay(elf, work, *, ports_only=False):
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
-                  range_bound=range_report, conditional_targets=conditional,
+                  range_bound=range_report, conditional_targets=conditional, internal_jumps=internal,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -334,6 +356,60 @@ def replay(elf, work, *, ports_only=False):
                    ConditionallyMachineVerified=len(steps), ClosedForProperty=len(steps)))
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
+
+
+def replay_jumps(elf, work, ranges, jumps, total):
+    """Check both instructions against one executable segment and sized symbol."""
+    raw = elf.read_bytes()
+    loads, header = pointers.load_map(raw, elf)
+    _, symbols = pointers.inventory(raw, {})
+    groups = defaultdict(list)
+    for key, edges in jumps.items():
+        text = pointers.locate(loads, *key)
+        if text and text[2] & 1 and key in symbols:
+            groups[text[0]].append((key, edges))
+
+    proof = work / "InternalJumps.lean"
+    rows = []
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedExit", "import Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedExit",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 8192", *header, sep="\n", file=out)
+        for seg, entries in groups.items():
+            for start in range(0, len(entries), 24):
+                name = f"jumps{seg}_{start}"
+                batch = []
+                for index, (key, edges) in enumerate(entries[start:start+24]):
+                    base, size = key
+                    table, slot = symbols[key]
+                    vals = []
+                    for k, (pc, target, a, b) in enumerate(edges):
+                        vals.append(f"⟨⟨{pc}, {list(a)}⟩, ⟨{target}, {list(b)}⟩⟩")
+                        rows.append(dict(pc=hex(pc), target=hex(target), branch=a.hex(),
+                                         first=b.hex(), source=hex(base), extent=size,
+                                         symbols=sorted(ranges[key]), table=table, symbol=slot,
+                                         theorem=name, entry=index, index=k, residual=[]))
+                    batch.append(f"(⟨{table}, {slot}, {base}, {size}⟩, [{', '.join(vals)}])")
+                print(f"def {name}Rows : List (Entry × List Jump) := [{', '.join(batch)}]",
+                      f"theorem {name} : ∀ row ∈ {name}Rows, ∀ j ∈ row.2, "
+                      "Jump.Receipt binary image row.1 j :=",
+                      f"  Jump.batch parsed ok{seg} mem{seg} (by decide +kernel)",
+                      f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                      'throwError "internal jump audit failed"', sep="\n", file=out)
+    subprocess.run(["lake", "env", "lean", "-j2", "-s65536", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    receipts = work / "internal-jumps.jsonl"
+    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    count = len(rows)
+    return dict(property="Direct jump and destination execution inside one loaded function",
+                unit="distinct internal direct edge (jump address, target address)",
+                ranges=len({(r["source"], r["extent"]) for r in rows}),
+                backward=sum(int(r["target"], 16) < int(r["pc"], 16) for r in rows),
+                self_edges=sum(r["pc"] == r["target"] for r in rows),
+                receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+                tiers=dict(Extracted=total, LocallyCertified=count,
+                           ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
 def replay_exits(elf, work, ranges, edges, sources, landings):

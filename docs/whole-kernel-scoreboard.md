@@ -35,6 +35,7 @@ inline assembly inventories.
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
+| [Internal direct jump and destination step](#internal-direct-jumps), linked x86-64 edges | 27,318 | 25,574 | 25,574 | 25,574 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -134,6 +135,30 @@ traversal of LLVM disassembly found 125 internal jumps reachable from the
 entry across 77 ranges, including backward jumps in 22 ranges. The other
 three contain internal jumps only outside the entry path. This traversal
 counts graph paths without testing flag feasibility.
+
+### Internal direct jumps
+
+The minimal executable has **27,318** proposed internal direct jumps in
+6,906 sized function ranges. The sweep verified **25,574** edges in **6,403**
+distinct ranges, including 16,214 forward and 9,360 backward jumps. There
+are 16,567 short and 9,007 near jumps to 19,039 distinct destinations.
+Of the remaining edges, 1,504 lie in a load segment without execute
+permission. The shared decoder rejected 240 other pairs. LLVM 19 identifies
+101 of those destinations as LOCK-prefixed instructions and 31 as PAUSE.
+
+[LinkedExit.Jump](../solver/Solver/EndToEnd/LinkedExit.lean) checks both
+instruction windows against the same ELF64 function and executable load
+segment. From a live CPU at the jump, the loaded bytes and lifted graph
+take the same two steps. The first step sets RIP to the canonical target
+computed with the signed displacement. The second fetches and executes
+the destination instruction on that CPU, including any data write or
+terminal fault. Both steps use immutable instruction text and the CPU's
+virtual data store.
+
+Each pair of jump and destination addresses counts once. Symbol aliases
+share the same evidence. The proof starts at the jump and needs no path
+from the function entry. It gives no range-exit bound, loop termination,
+address translation or boot reachability guarantee.
 
 ### External conditional destinations
 
@@ -814,6 +839,13 @@ command emits `RangeBounds.lean` and `range-bounds.jsonl` with offsets,
 symbol slots, widths, bytes, per-instruction ranks and entry bounds. The
 receipt SHA-256 is
 `c777056ce43f9bc59c86a31de7597f86c129d62ab8917fa5219bf17d275e8d66`.
+
+The sweep reports two-step jump execution under `linked.internal_jumps`.
+The standalone command emits `InternalJumps.lean` and `internal-jumps.jsonl`.
+Each row records both addresses and byte strings, the source symbol and
+its extent, the batch theorem and the entry and edge indices.
+The receipt SHA-256 is
+`15d44c90bcef97175cf30cda37a96e8d74010997326d44d732015524eb1ea1c1`.
 
 The sweep exposes scalar store footprints under `linked.writes`. The
 standalone report uses `writes`. The ordered store widths in `writes.jsonl`

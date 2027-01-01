@@ -21,6 +21,7 @@ def check_range_bounds(work):
         "unaligned": "jmp 1f+1; 1: movl $1,%eax; ret",
         "outward": ("je .Lnear; jne far_target; jb backward+1; ja datum; "
                     "js zero_fill; jp tiny; ret"),
+        "near_store": "jmp 1f; .space 160,0x90; 1: movl %eax,(%rdi); ret",
     }
     source.write_text(".text\n.globl backward\n" + "".join(
         f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
@@ -70,8 +71,27 @@ zero_fill: .zero 1
     rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+    jumps = summary["internal_jumps"]
+    assert jumps["tiers"] == dict(Extracted=9, LocallyCertified=8,
+                                  ConditionallyMachineVerified=8, ClosedForProperty=8), jumps
+    assert jumps["ranges"] == 6 and jumps["backward"] == jumps["self_edges"] == 2
+    edges = list(map(json.loads, (out / "internal-jumps.jsonl").read_text().splitlines()))
+    assert len(edges) == len({e["pc"] for e in edges}) == 8
+    near = next(e for e in edges if "near_store" in e["symbols"])
+    assert len(near["branch"]) == 10 and near["first"] == "8907"
+    # Retarget the forward jump to the other valid instruction in this symbol.
+    a, b = (e for e in edges if e["symbols"] == ["backward", "backward_alias"])
+    def window(edge):
+        return f"⟨{int(edge['target'], 16)}, {list(bytes.fromhex(edge['first']))}⟩"
+
+    proof = (out / "InternalJumps.lean").read_text()
+    bad = work / "WrongInternal.lean"
+    bad.write_text(proof.replace(window(a), window(b), 1))
+    rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
     report = summary["range_bound"]
-    assert report["tiers"] == dict(Extracted=11, LocallyCertified=3,
+    assert report["tiers"] == dict(Extracted=12, LocallyCertified=3,
                                    ConditionallyMachineVerified=3, ClosedForProperty=3)
     rows = [json.loads(line) for line in (out / "range-bounds.jsonl").read_text().splitlines()]
     assert {row["symbols"][0]: row["ranks"] for row in rows} == {

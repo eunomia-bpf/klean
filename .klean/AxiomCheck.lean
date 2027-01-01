@@ -345,6 +345,8 @@ open Lean
     ``Solver.EndToEnd.LinkedExit.taken,
     ``Solver.EndToEnd.LinkedExit.replay,
     ``Solver.EndToEnd.LinkedExit.batch,
+    ``Solver.EndToEnd.LinkedExit.Jump.execute,
+    ``Solver.EndToEnd.LinkedExit.Jump.batch,
     ``Solver.EndToEnd.LinkedGraph.boundary_iff,
     ``Solver.EndToEnd.LinkedGraph.Node.retire,
     ``Solver.EndToEnd.LinkedGraph.checked_step,

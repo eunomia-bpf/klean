@@ -1,3 +1,4 @@
+import Solver.EndToEnd.LinkedExit
 import Solver.EndToEnd.LinkedWrites
 import Solver.EndToEnd.LinkedRange
 import Lean
@@ -50,6 +51,15 @@ def main (args : List String) : IO Unit := do
   let input ← IO.FS.lines spans
   for line in input do
     let fields := line.splitOn " "
+    if let ["jump", fromPc, toPc, n, k] := fields then
+      let some [src, dst, i, j] := [fromPc, toPc, n, k].mapM String.toNat?
+        | throw (IO.userError "invalid jump span")
+      let some a := window img (fun _ => true) src i | continue
+      let some b := window img (fun _ => true) dst j | continue
+      let edge : Solver.EndToEnd.LinkedExit.Jump := ⟨⟨src, a⟩, ⟨dst, b⟩⟩
+      if edge.check then
+        IO.println (Lean.toJson (src, "jump", dst, [a, b].map (List.map UInt8.toNat))).compress
+      continue
     let source := fields.head? == some "source"
     let landing := fields.head? == some "landing"
     let whole := fields.head? == some "range"

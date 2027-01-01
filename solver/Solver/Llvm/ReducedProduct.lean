@@ -651,10 +651,34 @@ def totalScalar : ScalarOp → Bool
   | .count .population | .reverse _ | .limit .. | .funnelShift _ | .saturate .. => true
   | _ => false
 
+/-- Unsigned minimum and maximum are monotone in both masked operands. -/
+def Span.limit (high : Bool) (a b : Span) : Span :=
+  if high then ⟨max a.lo b.lo, max a.hi b.hi⟩ else ⟨min a.lo b.lo, min a.hi b.hi⟩
+
+theorem Span.limit_sound {a b : Bound} (high : Bool) (w : Nat)
+    (hx : fit x a) (hy : fit y b) :
+    (Span.limit high (clip w a) (clip w b)).has
+      (extremum false high (BitVec.ofNat w x) (.ofNat w y)).toNat := by
+  have ax := clip_sound hx w
+  have ay := clip_sound hy w
+  simp only [Span.has, maskU, Word, ← BitVec.toNat_ofNat] at ax ay
+  cases high <;> simp only [Span.limit, Span.has, Word, extremum_toNat,
+    Bool.false_eq_true, ↓reduceIte] <;> split <;> omega
+
+def scalarTransfer (e : Env) (w : Nat) (op : ScalarOp) (args : List Val) : Value :=
+  match op, args with
+  | .limit false high, [u, v] => do
+    let a ← read e w u
+    let b ← read e w v
+    return some (Span.limit high (clip w a) (clip w b))
+  | .limit false _, _ => none
+  | _, _ => do
+    guard (totalScalar op && args.all fun v => (read e w v).isSome)
+    some none
+
 def scalarValue (e : Env) (c : Call) : Value := do
   let (op, w) ← scalarCall c
-  guard (totalScalar op && c.args.all fun v => (read e w v).isSome)
-  some none
+  scalarTransfer e w op c.args
 
 /-- Join alternatives as full words. In particular, a pointer in a register
 can carry a block above the low 64 bits. -/
@@ -856,6 +880,29 @@ private theorem scalarResult {op : ScalarOp} {xs : List Word} {v : Scalar}
     | [x,y] => cases run; exact ⟨_, rfl⟩
     | [] | [_] | _ :: _ :: _ :: _ => contradiction
 
+theorem scalarTransfer_sound {op : ScalarOp} {args : List Val} {xs : List Scalar}
+    {v : Scalar} {b : Bound} (h : Holds r e) (fact : scalarTransfer e w op args = some b)
+    (inputs : args.mapM (evalScalar r w) = some xs) (run : op.eval w xs = some v) :
+    ∃ x, v = .word x ∧ fit x b := by
+  unfold scalarTransfer at fact
+  split at fact
+  · simp [Option.bind_eq_some_iff] at fact
+    obtain ⟨_, hu, _, hv, rfl⟩ := fact
+    obtain ⟨_, eu, fu⟩ := operand h hu
+    obtain ⟨_, ev, fv⟩ := operand h hv
+    simp [List.mapM_cons, eu, ev] at inputs
+    subst xs
+    cases run
+    exact ⟨_, rfl, Span.limit_sound _ _ fu fv⟩
+  · contradiction
+  · simp [guard, failure, Option.bind_eq_some_iff] at fact
+    obtain ⟨⟨known, reads⟩, rfl⟩ := fact
+    obtain ⟨ys, hy⟩ := scalarArgs (w := w) h args (by simpa [Option.isSome_iff_ne_none] using reads)
+    rw [hy] at inputs
+    cases inputs
+    obtain ⟨x, rfl⟩ := scalarResult known run
+    exact ⟨x, rfl, trivial⟩
+
 private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) :
     satisfies (t.get n) (inferValue a i) := by
   cases fact : inferValue a i with
@@ -867,13 +914,12 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
     cases i <;> simp only [inferValue, Option.bind_eq_bind, Option.bind_eq_some_iff,
       Option.some.injEq, reduceCtorEq] at fact
     case call c =>
-      simp [scalarValue, guard, failure, Option.bind_eq_some_iff] at fact
-      obtain ⟨op, w, parsed, ⟨known, inputs⟩, rfl⟩ := fact
-      obtain ⟨xs, hx⟩ := scalarArgs (w := w) h.1 c.args (by simpa [Option.isSome_iff_ne_none] using inputs)
-      simp [applyInstr, parsed, hx, Option.bind_eq_some_iff] at run
-      obtain ⟨v, hv, rfl⟩ := run
-      obtain ⟨x, rfl⟩ := scalarResult known hv
-      exact bind x trivial
+      simp [scalarValue, Option.bind_eq_some_iff] at fact
+      obtain ⟨op, w, parsed, transfer⟩ := fact
+      simp [applyInstr, parsed, Option.bind_eq_some_iff] at run
+      obtain ⟨xs, hx, v, hv, rfl⟩ := run
+      obtain ⟨x, rfl, fitx⟩ := scalarTransfer_sound h.1 transfer hx hv
+      exact bind x fitx
     case phi ty inc =>
       obtain ⟨⟨p, src⟩, hp, ⟨v, l⟩, hv, eq⟩ := fact
       have hs := h.2

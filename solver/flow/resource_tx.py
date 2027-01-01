@@ -105,7 +105,7 @@ def names_global(text, name):
                for symbol in re.findall(rf"@({extract.SYMBOL})", text))
 
 
-def scan(unit, path, rules, resource, flags=0):
+def scan(unit, path, rules, resource, flags=0, effects=effects_of):
     """Keep the control flow, the ordered counter actions and the direct calls."""
     bound = counters(rules, resource)
     for fn in extract.iter_functions(path.read_text()):
@@ -150,7 +150,7 @@ def scan(unit, path, rules, resource, flags=0):
                     continue
                 rule = summary.lookup(selector, rules)
                 if rule is not None:
-                    found = effects_of(rule, resource)
+                    found = effects(rule, resource)
                     if found is None:
                         row["reason"] = "rule is not a counter action"
                         break

@@ -170,6 +170,7 @@ jobs:
         run: |
           lake env lean -DwarningAsError=true tests/resource/check.lean
           python3 tests/resource/test_tx.py
+          python3 tests/resource/test_exclusion.py
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean

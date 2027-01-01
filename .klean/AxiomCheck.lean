@@ -5,6 +5,7 @@ import Solver.AxiomGate
 import Solver.Core
 import Solver.Core.Submachine
 import Solver.Resource
+import Solver.Resource.Exclusion
 import Solver.CallGraph
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
@@ -1755,6 +1756,7 @@ run_meta do
     ``Solver.Resource.run_prefix_le,
     ``Solver.Resource.sound,
     ``Solver.Resource.verified,
+    ``Solver.Resource.release_enabled,
     ``Solver.Resource.counter_valid,
     ``Solver.Resource.Shared.Steps.trans,
     ``Solver.Resource.Shared.Split.safe,

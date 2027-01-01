@@ -2,3 +2,7 @@
 pairs = [["previous_locked", "replacement_locked"], ["configuration", "configuration"]]
 flow_pack = "safety.toml"
 protocol_pack = "transition.toml"
+
+[equiv.posted_io]
+write = ["writel", "0", "@control"]
+readback = ["readl", "@status"]

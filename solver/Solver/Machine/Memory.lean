@@ -1,5 +1,6 @@
 import Solver.Core
 import Solver.Machine.Interrupt
+import Solver.Machine.DMA
 
 /-! Byte-access ordering fragment. Instruction issue order comes from the
 frontend. Translation, wider accesses, cache attributes, device register
@@ -202,6 +203,164 @@ theorem dma_publication (s : State P .device) (c : CpuId) (a : PhysAddr) (b : UI
   refine ⟨t, ?_, by simp [dmaView, t, u, put, issue, commit]⟩
   exact Steps.step (Step.store (c := c) (dom := .normal) (o := .none) s trivial trivial a b (by simp))
     (Steps.step (Step.publish u rfl hd) (Steps.single (Step.fence t trivial ready)))
+
+/-- Returning to normal execution can restore the service stack while
+leaving a posted write behind, even immediately after a valid readback.
+The delivery and memory rules operate on the very same machine state. -/
+theorem interrupted_readback (ports : Interrupt.Ports (platform P .device))
+    (u : State (Interrupt.platform P) .device) (c src v d : Nat) (reg dst : PhysAddr)
+    (r b : UInt8) (normal : u.irq.inService c = [])
+    (ready : Interrupt.Deliverable ports u c src v)
+    (emptyQ : u.memorySys.posted d = []) (flush : u.memorySys.readback d reg = true) :
+    let M : MachineSemantics (platform (Interrupt.platform P) .device) :=
+      ⟨fun x l y => Step _ .device x l y ∨ Interrupt.Step ports x l y⟩
+    ∃ w, Steps M u [.vis (.mmioRead c d reg 1 r.toUInt64), .vis (.irqDeliver c v),
+        .vis (.mmioWrite c d dst 1 b.toUInt64), .vis (.irqReturn c v)] w ∧
+      w.irq.inService c = [] ∧ w.memorySys.posted d = [(dst,b)] ∧
+      ∀ z, ¬ M.step w (.vis (.mmioRead c d reg 1 r.toUInt64)) z := by
+  intro M
+  let h : State (Interrupt.platform P) .device := Interrupt.deliver ports u c src v
+  let k : State (Interrupt.platform P) .device := { h with memorySys :=
+    { h.memorySys with posted := put h.memorySys.posted d (h.memorySys.posted d ++ [(dst,b)]) } }
+  have entry : Interrupt.Step ports u (.vis (.irqDeliver c v)) h := .deliverIRQ ready
+  obtain ⟨w, ret, stack, _, queues, _⟩ := Interrupt.resume_after (P := platform P .device) (u := k) entry rfl
+  have pending : w.memorySys.posted d = [(dst,b)] := by
+    simp [queues, k, h, Interrupt.deliver, Interrupt.switch, put, emptyQ]
+  refine ⟨w, .step (.inl (Step.mmioRead u rfl trivial d reg r (fun _ => emptyQ)))
+    (.step (.inr entry) (.step (.inl (Step.postWrite h rfl trivial d dst b))
+      (.single (.inr ret)))), stack.trans normal, pending, ?_⟩
+  intro z bad
+  rcases bad with readStep | irq
+  · have clean := readback_drained (P := Interrupt.platform P) readStep (by rw [queues]; exact flush)
+    simp [pending] at clean
+  · have impossible {x y : MachineState (Interrupt.platform (platform P .device))}
+        (hs : Interrupt.Step ports x (.vis (.mmioRead c d reg 1 r.toUInt64)) y) : False := by
+      cases hs
+    exact impossible irq
+
+namespace Posted
+
+inductive Effect where
+  | write
+  | readback
+  deriving DecidableEq
+
+/-- Port outputs carry no device identifier. Conservatively invalidate
+all devices. A read must match both device and designated register. -/
+def project (dev : DeviceId) (reg : PhysAddr) : Label → Option Effect
+  | .vis (.mmioWrite _ d _ _ _) => if d = dev then some .write else none
+  | .vis (.portOut ..) => some .write
+  | .vis (.mmioRead _ d a _ _) => if d = dev ∧ a = reg then some .readback else none
+  | _ => none
+
+/-- Start with unknown queue contents. Silent completions are allowed
+but cannot serve as evidence of an empty queue. -/
+def check (xs : List Effect) : Bool := xs.getLast? == some .readback
+
+def Preserves (before after : Prop) : Option Effect → Prop
+  | none => before → after
+  | some .write => True
+  | some .readback => after
+
+def Frame {Q : Platform} (M : MachineSemantics Q) (emptyQ : MachineState Q → Prop)
+    (dev : DeviceId) (reg : PhysAddr) : Prop :=
+  ∀ u l w, M.step u l w → Preserves (emptyQ u) (emptyQ w) (project dev reg l)
+
+theorem check_sound {Q : Platform} {M : MachineSemantics Q} {emptyQ : MachineState Q → Prop}
+    {dev reg} (frame : Frame M emptyQ dev reg) {u w tr} (run : Steps M u tr w)
+    (checked : check (tr.filterMap (project dev reg)) = true) : emptyQ w := by
+  have aux (initial : Option Effect) (safe : initial = some .readback → emptyQ u)
+      (last : ((tr.filterMap (project dev reg)).getLast?.or initial) = some .readback) :
+      emptyQ w := by
+    clear checked
+    induction run generalizing initial with
+    | refl => exact safe last
+    | @step x y z l trace hs _ ih =>
+      have h := frame x l y hs
+      cases he : project dev reg l with
+      | none =>
+        rw [he] at h
+        exact ih initial (fun ok => h (safe ok)) (by simpa [he] using last)
+      | some e =>
+        apply ih (some e)
+        · intro eq
+          rw [he, eq] at h
+          exact h
+        · rw [List.filterMap_cons, he] at last
+          cases ht : trace.filterMap (project dev reg) <;> simp [ht] at last ⊢
+          all_goals rw [last] <;> rfl
+  exact aux none (by simp) (by simpa [check] using checked)
+
+theorem memory_step {dev reg l} (h : Step P m s l t)
+    (flush : s.memorySys.readback dev reg = true) :
+    Preserves (s.memorySys.posted dev = []) (t.memorySys.posted dev = []) (project dev reg l) := by
+  cases h with
+  | @postWrite _ _ _ _ d _ _ =>
+    by_cases eq : d = dev <;> simp [project, Preserves, put, eq, Ne.symm]
+  | @complete d _ _ _ _ fifo =>
+    by_cases eq : d = dev
+    · subst d
+      simp [project, Preserves, fifo]
+    · simp [project, Preserves, put, Ne.symm eq]
+  | mmioRead _ _ _ d a _ drain =>
+    by_cases eq : d = dev ∧ a = reg
+    · obtain ⟨rfl, rfl⟩ := eq
+      exact by simpa [project, Preserves] using drain flush
+    · simp [project, Preserves, eq]
+  | store => cases m <;> split <;> exact id
+  | rmw => cases m <;> exact id
+  | _ => exact id
+
+private theorem issue_read {d : DeviceSpec} {x y : d.State} {q q' : Bus.Queue}
+    {a : Bus.Access} (read : a.write = false)
+    (h : Bus.issue d x q a = some (y, q')) : q' = [] := by
+  unfold Bus.issue at h
+  cases he : d.addressMap.find? (fun r =>
+      r.address == a.addr && r.space == a.space && r.width == a.width) with
+  | none => simp [he] at h
+  | some r =>
+    simp [he, read, guard, failure] at h
+    split at h <;> simp_all
+    split at h <;> simp_all
+    cases hr : d.read x r a.value <;> simp [hr] at h
+    exact h.2
+
+/-- The bus implementation validates reads and waits for that device's
+FIFO. Port writes, including posted ones, cannot bypass the projection. -/
+theorem dma_frame {base : Platform} {spec : DeviceSpec} (dev : DeviceId) (reg : PhysAddr) :
+    Frame (DMA.machine base spec) (fun u => u.bus dev = []) dev reg := by
+  intro u l w step
+  cases step with
+  | io c d a next q issued =>
+    by_cases same : d = dev
+    · subst d
+      cases hw : a.write
+      · have drained := issue_read hw issued
+        cases a with
+        | mk space addr width value write =>
+          change write = _ at hw
+          cases space <;> simp [Bus.Access.event, hw, project, DMA.update, drained, Preserves]
+          split <;> simp
+      · cases a with
+        | mk space addr width value write =>
+          change write = _ at hw
+          cases space <;> simp [Bus.Access.event, hw, project, Preserves]
+    · cases a with
+      | mk space addr width value write =>
+        cases space <;> cases write <;>
+          simp [Bus.Access.event, project, Preserves, DMA.update, Ne.symm same, same]
+  | flush d next q flushed =>
+    by_cases same : d = dev
+    · subst d
+      intro empty
+      simp [Bus.flush, empty] at flushed
+    · simp [project, Preserves, DMA.update, Ne.symm same]
+  | issue _ _ _ _ tx _ _ _ =>
+    unfold DMA.transferEvent
+    split <;> exact id
+  | _ => exact id
+
+end Posted
 
 /-- Both queues matter at retirement, even when the next label is silent.
 The byte can have different last CPU and device observations. -/

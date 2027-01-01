@@ -83,6 +83,42 @@ theorem retired_suffix (a : Accounting P N) (h : Link M a)
 
 open Solver.Machine
 
+open Memory.Posted in
+/-- Match the teardown operations in order. Other CPUs and handlers
+may interpose any effects before each matched operation. The interval
+after the last operation must contain no further projected effect. -/
+inductive Interspersed : List Effect → List Effect → Prop where
+  | nil : Interspersed [] []
+  | snoc (extra : List Effect) (e : Effect) (h : Interspersed xs ys) :
+      Interspersed (xs ++ [e]) (ys ++ extra ++ [e])
+
+open Memory.Posted in
+theorem interspersed_check {xs ys : List Effect} (h : Interspersed xs ys)
+    (ok : check xs = true) : check ys = true := by
+  cases h <;> simp [check] at ok ⊢
+  exact ok
+
+open Memory.Posted in
+/-- Empty bus queue at reclamation and no access to the retired
+generation at any subsequent step. A successful register read does
+not discharge CPU, IRQ or DMA reader accounting. -/
+theorem posted_retirement (a : Accounting P N) (emptyQ : MachineState P → Prop)
+    (dev : DeviceId) (reg : PhysAddr) (residual : List Assumption)
+    (holds : AllAssumptionsHold residual)
+    (implementation : AllAssumptionsHold residual → Link M a ∧ Frame M emptyQ dev reg)
+    {start s tr} (initial : a.project start = init N) (run : Steps M start tr s)
+    (i : Fin N) (dead : a.slot s i = .freed)
+    {script : List Effect} (checked : check script = true)
+    (binding : Interspersed script (tr.filterMap (project dev reg))) :
+    emptyQ s ∧ ∀ t, Reachable M s t →
+      a.cpu t i = 0 ∧ a.irq t i = 0 ∧ a.dma t i = 0 ∧
+        ∀ l u, M.step t l u → ¬ a.access i l := by
+  obtain ⟨link, frame⟩ := implementation holds
+  refine ⟨check_sound frame run (interspersed_check binding checked), ?_⟩
+  rintro t ⟨_, suffix⟩
+  exact driver_no_access_after_free a residual (fun _ => link) holds initial
+    ⟨_, run.trans suffix⟩ i (retired_suffix a link suffix i dead)
+
 /-- Memory and controller rules share the same physical state. Other
 transitions, including DMA, must justify a local frame for bytes outside
 their access footprint. This obligation includes silent device effects. -/

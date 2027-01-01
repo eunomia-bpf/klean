@@ -56,6 +56,55 @@ def definition(fn, name):
     return out.getvalue().partition("\ndef asmSites_")[0] + "\n"
 
 
+def posted_prefix(functions, teardown, patterns):
+    """Project exact direct calls up to the protocol's checked free site."""
+    if not isinstance(patterns, dict) or patterns.keys() != {"write", "readback"}:
+        raise ValueError("posted_io requires write and readback call patterns")
+    effects = {}
+    for kind, pattern in patterns.items():
+        if (not isinstance(pattern, list) or not pattern or
+                not all(isinstance(s, str) and s for s in pattern)):
+            raise ValueError("expected [symbol, argument, ...] for posted_io")
+        effects[tuple(pattern)] = kind
+    symbols = {key[0] for key in effects}
+    free = teardown["free"][0]
+    if len(effects) != 2 or free in symbols:
+        raise ValueError("ambiguous posted_io patterns")
+    # protocol.obligations validates the straight-line control flow, direct
+    # calls and exact release operands. A later read cannot justify this free.
+    trace = []
+    for ins in functions[teardown["function"]]["blocks"][0][1]:
+        if ins["op"] != "call":
+            continue
+        name = ins["callee"]
+        if name == free:
+            return trace
+        if name in symbols:
+            key = (name, *ins["args"])
+            if key not in effects:
+                raise ValueError(f"unmatched posted_io arguments for {name}")
+            trace.append(effects[key])
+    raise ValueError("missing release in posted_io teardown")
+
+
+def posted_certificate(traces, count, size, pack_end):
+    code = []
+    scripts = []
+    for i, trace in enumerate(traces):
+        script = "[" + ", ".join("." + event for event in trace) + "]"
+        scripts.append(script)
+        code.append(f"theorem cert_{count+i} : Solver.Machine.Memory.Posted.check "
+                    f"{script} = true := by decide +kernel\n")
+    # Resolve the simulation by its Lean type among the pack theorems.
+    # Adding another relational property must not shift the proof reference.
+    bodies = "[" + ", ".join(f"(Before{i}.fn_body, After{i}.fn_body)" for i in range(size)) + "]"
+    proofs = ", ".join(f"cert_{i}" for i in range(4 * size, pack_end))
+    left, right = scripts
+    code.append(f"theorem cert_{count+2} : PostedRefinement {bodies} {left} {right} :=\n"
+                f"  posted_refinement (by solve_by_elim only [{proofs}]) cert_{count} cert_{count+1}\n")
+    return "".join(code)
+
+
 def certificate(pairs, functions, rules, contracts=None):
     pieces = ["import Solver.Llvm.Equiv\n", cache.SCAN_HEADER,
               "open Klean.Llvm\n"]
@@ -130,7 +179,7 @@ def main(argv=None):
         spec = tomllib.loads(args.pack.read_text())
         config = spec.get("equiv")
         if (set(spec) != {"equiv"} or not isinstance(config, dict) or
-                set(config) - {"pairs", "flow_pack", "protocol_pack"} or
+                set(config) - {"pairs", "flow_pack", "protocol_pack", "posted_io"} or
                 not isinstance(config.get("flow_pack"), str) or not config["flow_pack"]):
             raise ValueError("expected [equiv] with pairs and a flow_pack path")
         pairs = [[args.fn, args.fn]] if args.fn else config.get("pairs")
@@ -142,6 +191,8 @@ def main(argv=None):
             raise ValueError("duplicate relational pair")
         rules = summary.load_pack(args.pack.parent / config["flow_pack"])
         names, contracts = set(), None
+        if "posted_io" in config and "protocol_pack" not in config:
+            raise ValueError("posted_io requires a protocol_pack with a teardown")
         if "protocol_pack" in config:
             if not isinstance(config["protocol_pack"], str):
                 raise ValueError("expected a protocol pack path")
@@ -153,6 +204,7 @@ def main(argv=None):
         worlds = {}
         if contracts:
             code = "import Solver.Lifecycle.Machine\n" + protocol.IMPORTS + code
+            pack_end = count
             drains = {}
             for side, functions in (("old", before), ("new", after)):
                 extra, worlds[side] = protocol.obligations(functions, contracts, count)
@@ -161,6 +213,11 @@ def main(argv=None):
                                 for index, (source, trace) in enumerate(worlds[side]["readers"].items(), count)}
                 count += worlds[side]["certificates"]
                 code += extra
+            if "posted_io" in config:
+                posted = {side: posted_prefix(fns, contracts["teardown"], config["posted_io"])
+                          for side, fns in (("old", before), ("new", after))}
+                code += posted_certificate(posted.values(), count, len(pairs), pack_end)
+                count += 3
             for source, (i, left) in drains["old"].items():
                 j, right = drains["new"][source]
                 code += (f"theorem cert_{count} : Klean.Lifecycle.Drain.MixedSafe {left} {right} :=\n"
@@ -183,6 +240,10 @@ def main(argv=None):
                                "dispatch and binary binding", "old lifecycle projection and access coverage",
                                "interrupt and memory frames", "initial queues and checked drain trace"])
     if worlds:
+        if "posted_io" in config:
+            report["posted_io"] = posted
+            report["obligations"].extend(["device readback semantics and queue projection",
+                                          "interleaved I/O binding through free"])
         report["protocol"] = worlds
         report["mixed_reader_sources"] = sorted(drains["old"])
         report["obligations"].append("shared registration and synchronous drain")

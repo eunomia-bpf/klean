@@ -640,28 +640,22 @@ def parse_one_insn(text, triple=""):
         return {"result": result, "op": kw, "flags": fl, "ty": ty, "lhs": l[0], "rhs": r[0]}
     if kw in ("zext", "sext", "trunc", "bitcast", "inttoptr", "ptrtoint", "addrspacecast", "sitofp", "uitofp", "fptosi", "fptoui"):
         rest = s[len(kw):].strip()
+        flags = {}
         if kw == "trunc":
-            while True:
-                mf = re.match(r"^(nsw|nuw|exact)\s+", rest)
-                if mf:
-                    rest = rest[mf.end():]
-                else:
-                    break
+            while mf := re.match(r"^(nsw|nuw)\s+", rest):
+                flags[mf.group(1)] = True
+                rest = rest[mf.end():]
         ty1, i = read_ty(rest, 0)
         after = rest[i:].strip()
-        if kw == "trunc":
-            while True:
-                mf = re.match(r"^(nsw|nuw|exact)\s+", after)
-                if mf:
-                    after = after[mf.end():]
-                else:
-                    break
         mto = re.match(r"^(.*?)\s+to\s+(.*)$", after)
         if not mto:
             return {"result": result, "op": "extram", "raw": s[:200]}
         v, _ = read_val(mto.group(1), 0)
         ty2, k = read_ty(mto.group(2), 0)
-        return {"result": result, "op": kw, "from": ty1, "to": ty2, "v": v[0]}
+        cast = {"result": result, "op": kw, "from": ty1, "to": ty2, "v": v[0]}
+        if flags:
+            cast["flags"] = flags
+        return cast
 
     if kw == "icmp":
         rest = s[len("icmp"):].strip()
@@ -1484,7 +1478,8 @@ def canon_insn(ins, norm):
     if op == "callbr":
         return f"{ins['result']} = callbr {ins.get('callee')} -> {ins['t']} {ins.get('other')}"
     if op in ("zext", "sext", "trunc", "bitcast", "inttoptr", "ptrtoint", "addrspacecast"):
-        return f"{ins['result']} = {op} {ins.get('from')}->{ins.get('to')} {norm(ins.get('v'))}"
+        fs = "".join(k + " " for k in ("nsw", "nuw") if ins.get("flags", {}).get(k))
+        return f"{ins['result']} = {op} {fs}{ins.get('from')}->{ins.get('to')} {norm(ins.get('v'))}"
     if op == "freeze":
         return f"{ins['result']} = freeze {ins['ty']} {norm(ins.get('v'))}"
     if op == "alloca":
@@ -1620,7 +1615,10 @@ def emit_insn(ins, entry_slot=None):
                 f"{lean_ty(ins.get('ty'))} {lean_val(ins.get('t'))} {lean_val(ins.get('f'))}")
     elif op in ("zext", "sext", "trunc"):
         body = (f"Instr.{op} {iw(ins.get('from'), 32)} {iw(ins.get('to'), 32)} "
-                f"{lean_val(ins.get('v'))}")
+                f"{lean_val(ins.get('v'), iw(ins.get('from'), 32))}")
+        if op == "trunc" and ins.get("flags"):
+            flags = ", ".join(f"{k} := true" for k in ("nsw", "nuw") if ins["flags"].get(k))
+            body += f" {{ {flags} }}"
     elif op == "gep":
         steps = []
         for ty, v in ins.get("steps", []):

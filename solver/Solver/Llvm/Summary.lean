@@ -6,7 +6,8 @@ import Solver.Llvm.Semantics
 A function is *arithmetically UB-free* when every binary operation in it is
 safe for all operand words (`opSafeWide`: no `nsw`/`nuw`/`exact` flag on
 `add`/`sub`/`mul` and bitwise ops) or, when its operands are known
-constants, `evalBinop` itself succeeds.
+constants, `evalBinop` itself succeeds. Flagged truncations additionally
+require a known operand that narrows without producing poison.
 
 `Summary.lean` builds a bottom-up summary table ordered by call rank: a
 function receives rank `1 + max rank of its defined callees`, so ranks
@@ -125,9 +126,16 @@ def instrSafe (e : CEnv) (i : Instr) : Bool :=
   | .binop op fl w a b =>
       let m := if w == 0 then 32 else w
       binopSafe op fl m (cval e m a) (cval e m b)
+  | .trunc fw tw v fl =>
+      if fl.nuw || fl.nsw then
+        -- The zero witness for undef cannot justify a no-wrap flag.
+        v != .undef && match cval e fw v with
+        | some x => (evalTrunc fw tw fl (.word x)).concrete.isSome
+        | none => false
+      else true
   | _ => true
 
-/-- All binary operations in a function are safe under the propagated
+/-- All binary operations and truncations in a function are safe under the propagated
 constants of its entry block. -/
 def fnSafe (f : Fn) : Bool :=
   let e := fnConstEnv f
@@ -160,6 +168,31 @@ theorem evalVal_of_cval (e : CEnv) (r : Rt) (m : Nat) (h : AgreeAt e r m) :
   | undef => simp [cval, evalVal, evalScalar, Scalar.concrete] at hc ⊢; exact hc
   | poison => simp [cval] at hc
   | unit => simp [cval, evalVal, evalScalar, Scalar.concrete] at hc ⊢; exact hc
+
+/-- Arithmetic certification rules out newly introduced poison. An input
+already carrying poison still propagates it through the cast. -/
+theorem applyInstr_trunc_safe {e : CEnv} {r : Rt} {fw tw : Bits} {v : Val} {fl : Flags}
+    {x : Word} (name : Option String) (safe : instrSafe e (.trunc fw tw v fl) = true)
+    (agree : AgreeAt e r fw) (value : evalScalar r fw v = some (.word x)) :
+    applyInstr r name (.trunc fw tw v fl) =
+      some (r.bindResult name (.word (maskU tw (maskU fw x)))) := by
+  suffices evalTrunc fw tw fl (.word x) = .word (maskU tw (maskU fw x)) by
+    simp [applyInstr, value, this]
+  simp only [instrSafe] at safe
+  split at safe
+  · simp only [Bool.and_eq_true] at safe
+    obtain ⟨_, safe⟩ := safe
+    cases known : cval e fw v with
+    | none => simp [known] at safe
+    | some y =>
+      have read := evalVal_of_cval e r fw agree v y known
+      simp [evalVal, value, Scalar.concrete] at read
+      subst y
+      simp only [known, evalTrunc] at safe ⊢
+      split <;> simp_all [Scalar.concrete]
+  · rename_i plain
+    simp at plain
+    simp [evalTrunc, plain]
 
 /-- A binop accepted by `instrSafe` never traps on operands that evaluate
 to words, provided the runtime state agrees with the propagated constants. -/

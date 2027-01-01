@@ -883,7 +883,10 @@ terminator. A later write (even to a different name) forgets it. -/
 structure Test where
   flag : String
   reg : String
-  bound : Span
+  yes : Span
+  no : Span
+
+def Test.bound (g : Test) (taken : Bool) := if taken then g.yes else g.no
 
 def testOf (a : State) (st : Stmt) : Option Test := do
   let .icmp .ult (.int w) (.reg n) (.int _ k) := st.body | none
@@ -891,12 +894,15 @@ def testOf (a : State) (st : Stmt) : Option Test := do
   let some (some s) := lookup a.regs n | none
   let m := width w
   guard (flag != n && s.hi < 2^m)
-  return ⟨flag, n, ⟨s.lo, min s.hi (mask m k - 1)⟩⟩
+  let limit := mask m k
+  -- Keep an ordered interval even for an infeasible successor.
+  return ⟨flag, n, ⟨s.lo, max s.lo (min s.hi (limit - 1))⟩,
+    ⟨min s.hi (max s.lo limit), s.hi⟩⟩
 
 def Implies (r : Rt) : Option Test → Prop
   | none => True
-  | some g => ∀ z, evalVal r 1 (.reg g.flag) = some z → z ≠ 0 →
-    satisfies (r.get g.reg) (some (some g.bound))
+  | some g => ∀ z, evalVal r 1 (.reg g.flag) = some z →
+    satisfies (r.get g.reg) (some (some (g.bound (z != 0))))
 
 theorem test_sound (h : Valid r a) (run : applyInstr r st.result st.body = some t) :
     Implies t (testOf a st) := by
@@ -919,25 +925,29 @@ theorem test_sound (h : Valid r a) (run : applyInstr r st.result st.body = some 
     simp only [applyInstr, compareWords, compareInt, scalarWidth, evalScalar, hx, Option.bind_eq_bind, Option.bind_some,
       Option.pure_def, Option.some.injEq, ← width.eq_def, ex] at run
     subst t
-    intro z hz nz
+    intro z hz
     simp only [Rt.bindResult, other _ ok.1.symm]
-    refine ⟨x, hx, fx.1, Nat.le_min.mpr ⟨fx.2, ?_⟩⟩
-    have lt : x < maskU (width w) (mask (width w) k) := by
-      apply Classical.byContradiction
-      intro bad
-      simp [evalVal, evalScalar, Rt.get, Rt.set, Rt.bindResult, bad, Scalar.concrete] at hz
-      exact nz hz.symm
-    exact Nat.le_sub_one_of_lt (Nat.lt_of_lt_of_le lt (Nat.mod_le _ _))
+    have masked : maskU (width w) (mask (width w) k) = mask (width w) k :=
+      Nat.mod_eq_of_lt (Address.mask_lt _ _)
+    by_cases lt : x < mask (width w) k
+    · simp [evalVal, evalScalar, Rt.get, Rt.set, Rt.bindResult, masked, lt, Scalar.concrete] at hz
+      subst z
+      exact ⟨x, hx, fx.1, Nat.le_trans
+        (Nat.le_min.mpr ⟨fx.2, Nat.le_sub_one_of_lt lt⟩) (Nat.le_max_right _ _)⟩
+    · simp [evalVal, evalScalar, Rt.get, Rt.set, Rt.bindResult, masked, lt, Scalar.concrete] at hz
+      subst z
+      exact ⟨x, hx, Nat.le_trans (Nat.min_le_right _ _)
+        (Nat.max_le.mpr ⟨fx.1, Nat.le_of_not_lt lt⟩), fx.2⟩
   · simp only [ok, guard]; trivial
 
-def refineTrue (e : Env) (g : Option Test) (c : Val) : Env :=
+def refineBranch (e : Env) (g : Option Test) (c : Val) (taken : Bool) : Env :=
   match g, c with
-  | some g, .reg n => if g.flag == n then put e g.reg (some (some g.bound)) else e
+  | some g, .reg n => if g.flag == n then put e g.reg (some (some (g.bound taken))) else e
   | _, _ => e
 
 theorem refine_sound {g : Option Test} (h : Holds r e) (hg : Implies r g)
-    (hv : evalVal r 1 v = some x) (nz : x ≠ 0) : Holds r (refineTrue e g v) := by
-  unfold refineTrue
+    (hv : evalVal r 1 v = some x) : Holds r (refineBranch e g v (x != 0)) := by
+  unfold refineBranch
   split <;> try exact h
   split <;> try exact h
   rename_i g n eq
@@ -946,7 +956,7 @@ theorem refine_sound {g : Option Test} (h : Holds r e) (hg : Implies r g)
   intro m
   rw [lookup_put]
   split
-  · subst m; exact hg x hv nz
+  · subst m; exact hg x hv
   · exact h m
 
 def covers (src : Value) (dst : Bound) : Bool :=
@@ -1053,7 +1063,7 @@ all of its own selectors can be used as a dispatch root. -/
 def exitOK (cs : Plan) (p : String) (e : Env) (g : Option Test) (term : Term) : Bool :=
   match term with
   | .cbr c yes no => (!cs.selectors || (read e 1 c).isSome) &&
-    arrives cs p yes (refineTrue e g c) && arrives cs p no e
+    arrives cs p yes (refineBranch e g c true) && arrives cs p no (refineBranch e g c false)
   | .switch v .. => (!cs.selectors || (read e 64 v).isSome) && (SSA.targets term).all fun l => arrives cs p l e
   | .br l => arrives cs p l e
   | .ret v => returns cs e v
@@ -1148,10 +1158,12 @@ private theorem jump_sound {l : String} {b : Block}
   case cbr =>
     simp [finish, Option.bind_eq_some_iff] at run
     obtain ⟨x, hx, rfl⟩ := run
+    have kept := refine_sound h hg hx
     split
-    · exact ⟨e, out.2, h⟩
+    · rename_i zero
+      exact ⟨_, out.2, by simpa [zero] using kept⟩
     · rename_i nz
-      exact ⟨_, out.1.2, refine_sound h hg hx nz⟩
+      exact ⟨_, out.1.2, by rwa [bne_iff_ne.mpr nz] at kept⟩
 
 def replyFits (cs : Plan) : EffectRequest → EffectResponse → Prop
   | .call n, .word v => ∀ b, summary cs n = some b →

@@ -90,11 +90,25 @@ theorem cpuidTrace {p : Platform} (site : EnvSpec.Asm.Site) (i : CpuId)
   obtain ⟨n, eq⟩ := trace_shape site i _ h done
   exact ⟨path, n, by simpa [start, Solver.Isa.siteTrace, Solver.Isa.marker, mem, cpuid, fence] using eq⟩
 
+open Solver.Core Solver.Isa.Counter Solver.Machine.Arch.X86.Counter in
+theorem counterTrace {p : Platform} (site : EnvSpec.Asm.Site) (i : CpuId)
+    (tag : Tag) (actual spec : Source) (ok : AllAssumptionsHold [responses actual spec])
+    {s t : World p} {tr : Trace}
+    (h : Steps (run ⟨.rdtsc, true⟩ site i tag actual) s tr t)
+    (start : phase s i = .fence) (done : phase t i = .done)
+    (mem : "memory" ∈ site.clobbers) :
+    ∃ r, let a := Code.input ⟨.rdtsc, true⟩ (s.cpus i).arch
+         accepts spec i .rdtsc a r ∧
+         tr = [.tau, event tag i .rdtsc a r, .vis (.fence i .compilerBarrier)] ∧
+         (t.cpus i).arch = finish .rdtsc a r := by
+  obtain ⟨r, valid, eq, result⟩ := trace_shape _ site i tag actual h start done
+  exact ⟨r, ok.1 _ _ _ _ valid, by simpa [Solver.Isa.siteTrace, Solver.Isa.marker, mem] using eq, result⟩
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
-      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace] do
+      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``counterTrace] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

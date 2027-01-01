@@ -28,6 +28,7 @@ import Solver.Isa.Transfer
 import Solver.Isa.System
 import Solver.Isa.Refinement
 import Solver.Isa.Serialization
+import Solver.Isa.Counter
 import Solver.Tactics.BitArith
 import EnvSpec.Asm
 import EnvSpec.Flow
@@ -73,6 +74,12 @@ open Lean
     ``Solver.Isa.Serialization.cpuid_effect,
     ``Solver.Isa.Serialization.mfence_checked,
     ``Solver.Isa.Serialization.mfenceSim,
+    ``Solver.Machine.Arch.X86.Counter.finish_result,
+    ``Solver.Isa.Counter.lfence_checked,
+    ``Solver.Isa.Counter.fence_shadow,
+    ``Solver.Isa.Counter.simulation,
+    ``Solver.Isa.Counter.effect,
+    ``Solver.Isa.Counter.trace_shape,
     ``Solver.Isa.clobber_steps,
     ``Solver.Isa.x86_effect,
     ``Solver.Isa.x86Sim,

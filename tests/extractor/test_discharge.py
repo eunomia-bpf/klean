@@ -142,6 +142,45 @@ class DischargeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             D.certificate(ops[0], bytes.fromhex("0faee8"), "wrongFence")
 
+    def test_counter_paths(self):
+        rows = extract(r"""%a = call { i64, i64 } asm sideeffect "rdtsc", "={ax},={dx}"()
+  %b = call { i32, i32 } asm sideeffect "rdpmc", "={ax},={dx},{cx}"(i32 %v)
+  %c = call { i64, i64 } asm sideeffect "rdtsc; .pushsection .fast,\22ax\22; lfence; rdtsc; .popsection; .pushsection .aux,\22ax\22; rdtscp; .popsection", "={ax},={dx},~{ecx},~{memory}"()""")
+        tsc, pmc, alt = rows
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["platform_obligations"], {"timestamp": 2, "rdpmc": 1})
+            self.assertEqual(report["certificates"], 4)
+            self.assertEqual(report["MissingBinaryBinding"], 3)
+            paths = index[2]["cfg"]
+            self.assertEqual([edge["operations"] for edge in paths],
+                             [["rdtsc"], ["lfence", "rdtsc"], ["rdtscp"]])
+            self.assertTrue(all(e["compiler_barrier"] and e["selection"] == "external" for e in paths))
+            self.assertFalse(index[0]["compiler_barrier"])
+            self.assertEqual([report["instructions"][e["instructions"][0]]["bytes"] for e in paths],
+                             ["0f31", "0faee80f31", "0f01f9"])
+            ops, _ = D.project(alt, "alternatives")[1]
+            bad = work / "Reversed.lean"
+            bad.write_text(D.PRELUDE + D.certificate(ops[0], bytes.fromhex("0f310faee8"), "reversed"))
+            result = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("decide", result.stdout)
+
+        call, = extract('call void asm sideeffect "call rdtsc", ""()')
+        self.assertEqual(D.project(call, D.lower(call))[0][1]["callee"], "rdtsc")
+        for row in (dict(tsc, text="rdtscp"), dict(tsc, text="rdtsc; nop"),
+                    dict(tsc, constraints="={dx},={ax}"), dict(tsc, signature="{ i32, i64 }"),
+                    dict(pmc, operands=["i64 1"]), dict(pmc, operands=[]),
+                    dict(alt, text=alt["text"].replace("rdtscp", "rdpmc")),
+                    dict(alt, text=alt["text"].replace("lfence", "mfence")),
+                    dict(alt, text=alt["text"].replace("rdtscp", ""))):
+            with self.assertRaises(ValueError):
+                D.project(row, D.lower(row))
+
     def test_privilege_paths(self):
         save, invalidate = extract(r"""%f = call i64 asm sideeffect "# flags\0Apushf ; pop $0", "=r,~{memory}"()
   call void asm sideeffect "invlpg ($0)", "r,~{memory}"(ptr %p)""")

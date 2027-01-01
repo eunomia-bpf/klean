@@ -426,6 +426,39 @@ def cpuid_case(site):
     return Case("x86_64", "cpuid", kind="cpuid")
 
 
+def counter_paths(site, text):
+    """Check complete counter paths and the shared fixed-register interface."""
+    sections = [templates.operations(s) for s in templates.split_sections(text)]
+    # A replacement may change ECX only with an explicit clobber. A PMC
+    # selector is an input, so it must not be shared with that clobber.
+    pmc = sections == [["rdpmc"]]
+    clobbers = site["clobbers"]
+    require(site["flags"] == ["sideeffect"] and site.get("result"))
+    require(re.fullmatch(r"\{\s*i(32|64),\s*i\1\s*\}", site["signature"]))
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr", "ecx", "rcx"})
+    constraints = "={ax},={dx}"
+    if pmc:
+        require(not {"ecx", "rcx"}.intersection(clobbers))
+        require(len(site["operands"]) == 1 and re.fullmatch(r"i32 .+", site["operands"][0]))
+        constraints += ",{cx}"
+    else:
+        require(not site["operands"])
+    require(site["constraints"] == constraints + "".join(",~{" + c + "}" for c in clobbers))
+    paths = []
+    for ops in sections:
+        require(pmc or ops in (["rdtsc"], ["rdtscp"], ["lfence", "rdtsc"]))
+        if ops[-1] == "rdtscp":
+            require({"ecx", "rcx"}.intersection(clobbers))
+        case = Case("x86_64", "\n".join(ops), ops[-1], kind="counter")
+        edge = dict(platform="rdpmc" if pmc else "timestamp", response="external",
+                    exception_delivery="external", compiler_barrier="memory" in clobbers,
+                    operations=ops, ordering="external")
+        if len(sections) > 1:
+            edge["selection"] = "external"
+        paths.append(([case], edge))
+    return paths
+
+
 def privilege_case(site, text):
     """Successful long-mode paths, with explicit register and clobber checks."""
     # An AT&T comment consumes the rest of its line. Never discard directives.
@@ -567,6 +600,9 @@ def project(site, reason):
             or set(site["flags"]) - {"sideeffect", "alignstack"}):
         return None
     text = asm_text(site).strip()
+    if not (site["callbr"] or site.get("successors")) and re.search(
+            r"(?:^|[;:\n])\s*(?:rdtscp?|rdpmc)\b", re.sub(r"#[^\n]*", "", text)):
+        return counter_paths(site, text)
     if not (site["callbr"] or site.get("successors")) and (special := privilege_case(site, text)):
         edge = dict(platform=special.kind, exception_delivery="external",
                     compiler_barrier="memory" in site["clobbers"])
@@ -640,6 +676,10 @@ def project(site, reason):
 
 def encode(case, mc):
     """Round-trip each instruction separately. Reject fixups and extra rows."""
+    if case.kind == "counter":
+        require(case.op in ("rdtsc", "rdtscp", "rdpmc"))
+        require(case.asm == case.op or case.asm == "lfence\nrdtsc" and case.op == "rdtsc")
+        return b"".join(encode(Case(case.arch, op), mc) for op in case.asm.splitlines())
     if case.kind == "saveFlags":
         require(case.asm == "pushfq\npopq %rcx")
         return b"".join(encode(Case(case.arch, op), mc) for op in case.asm.splitlines())
@@ -681,6 +721,7 @@ def encode(case, mc):
 
 
 PRELUDE = """import Solver.Isa.Serialization
+import Solver.Isa.Counter
 import Klean.Isa.X86
 import Klean.Isa.Arm
 import Solver.Isa.Transfer
@@ -775,6 +816,27 @@ theorem {name} : let t := X86.step {name}Instr (initial 0)
 
 
 def privilege_certificate(case, data, name):
+    if case.kind == "counter":
+        encoded = ", ".join(f"0x{b:02x}" for b in data)
+        fenced = str(case.asm.startswith("lfence\n")).lower()
+        ecx = "0x89abcdef" if case.op == "rdtscp" else "0x100000003"
+        selector = "some 3" if case.op == "rdpmc" else "none"
+        return f"""
+open Solver.Isa.Counter in
+theorem {name}Effect : Effect ⟨.{case.op}, {fenced}⟩ [{encoded}] :=
+  effect _ (by decide +kernel)
+open Solver.Machine.Arch.X86 Solver.Machine.Arch.X86.Counter Solver.Isa.Counter in
+theorem {name} :
+    let code : Code := ⟨.{case.op}, {fenced}⟩
+    let cpu := (initial 0).setReg .q .rcx 0x100000003
+    let a : State := ⟨cpu, .kernel, fun _ => 4, fun _ => 0, 512, true, []⟩
+    let u := code.input a
+    let b := finish code.op u ⟨0xfedcba9876543210, 0x89abcdef⟩
+    allowed code.op u = true ∧ allowed code.op {{ u with mode := .user }} = false ∧
+    selector code.op u = {selector} ∧ b.isa.regs.get .rax = 0x76543210 ∧
+    b.isa.regs.get .rdx = 0xfedcba98 ∧ b.isa.regs.get .rcx = {ecx} ∧
+    b.isa.rip = {len(data)} ∧ b.shadow = false ∧ irqEnabled b = true := by decide +kernel
+"""
     if case.kind == "cpuid":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
         return f"""
@@ -869,7 +931,8 @@ theorem {name} :
 """
 
 
-MACHINE_LEMMAS = {"cpuid": "Solver.Isa.Serialization.cpuid_effect",
+MACHINE_LEMMAS = {"counter": "Solver.Isa.Counter.effect",
+                  "cpuid": "Solver.Isa.Serialization.cpuid_effect",
                   "saveFlags": "Solver.Isa.saveFlags_steps", "invlpg": "Solver.Isa.invalidate_step",
                   "swapgs": "Solver.Isa.swapgs_steps", "portIO": "Solver.Isa.port_effect"}
 

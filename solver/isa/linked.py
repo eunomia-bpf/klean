@@ -33,7 +33,30 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def selected_nodes(pc, parts, branches):
+    """Follow both Jcc edges, stopping at the first RET or direct JMP on each path."""
+    nodes = {}
+    addr = pc
+    for part in parts:
+        nodes[addr] = part
+        addr += len(part)
+    pending, seen = [pc], set()
+    while pending:
+        addr = pending.pop()
+        if addr in seen:
+            continue
+        if addr not in nodes:
+            return []
+        seen.add(addr)
+        part = nodes[addr]
+        if part[0] not in (0xc3, 0xe9, 0xeb):
+            pending.append(addr + len(part))
+            if addr in branches:
+                pending.append(branches[addr])
+    return sorted(seen) if len(seen) < len(parts) else []
+
+
+def propose(elf, ranges, path, *, first_transfer=False):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
@@ -58,6 +81,7 @@ def propose(elf, ranges, path):
             raise ValueError("disassembly failed")
     proposals = {}
     whole = {}
+    sparse = {}
     edges = {}
     sources = {}
     entries = {pc for pc, _ in ranges}
@@ -85,18 +109,25 @@ def propose(elf, ranges, path):
                     prefix = len(parts)
             # Preserve the first-transfer prefix for existing properties.
             # Range bounds always use the entire symbol.
-            if external and addr == end:
+            if external and addr == end and not first_transfer:
                 print("source", pc, *map(len, parts), file=out)
                 sources[pc, size] = parts
-            if internal and addr == end:
+            if internal and addr == end and not first_transfer:
                 print("range", pc, *map(len, parts), file=out)
                 whole[pc, size] = parts
             if prefix is not None:
                 print(pc, *map(len, parts[:prefix]), file=out)
                 proposals[pc, size] = parts[:prefix]
+            # Keep the complete symbol even if a jump skips unsupported bytes.
+            # The kernel checks entry and successors independently of this search.
+            if branched and addr == end and prefix in (None, len(parts)):
+                selected = selected_nodes(pc, parts, branches)
+                if selected:
+                    print("sparse", ",".join(map(str, selected)), pc, *map(len, parts), file=out)
+                    sparse[pc, size] = selected, parts
         landings = {}
         for target in sorted({target for _, target in edges}):
-            if target in entries and target in insns:
+            if not first_transfer and target in entries and target in insns:
                 landings[target] = insns[target]
                 print("landing", target, len(insns[target]), file=out)
     # TEST AL, imm8 followed by a short backward JE. Lean recovers both
@@ -105,7 +136,7 @@ def propose(elf, ranges, path):
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, edges, sources, landings
+    return proposals, whole, ports, gates, edges, sources, landings, sparse
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -210,13 +241,14 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay(elf, work, *, ports_only=False, first_transfer=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings, sparse = propose(
+        elf, ranges, spans, first_transfer=first_transfer)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -227,7 +259,9 @@ def replay(elf, work, *, ports_only=False):
             raise ValueError("ELF changed during port replay")
         (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
         return report
-    pending = len(ranges) - len(proposals)
+    pending = len(ranges.keys() - proposals.keys() - sparse.keys())
+    extra_graphs = {}
+    closed = set()
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
     # Ranges sharing an address can share a checked prefix. Rows arrive in span order.
@@ -248,6 +282,13 @@ def replay(elf, work, *, ports_only=False):
             pc, (kind, (detail, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
+            if kind == "sparse":
+                key = pc, len(raw)
+                if sparse.pop(key) != (detail, parts):
+                    raise ValueError("inconsistent sparse proposal")
+                if key not in closed:
+                    extra_graphs[key] = detail, chunks
+                continue
             if kind == "source":
                 if sources.pop((pc, detail)) != parts:
                     raise ValueError("inconsistent branch source")
@@ -273,6 +314,7 @@ def replay(elf, work, *, ports_only=False):
             linear, bounded = kind, detail
             if proposals.pop(key) != parts:
                 raise ValueError("disassembly disagrees with executable load bytes")
+            closed.add(key)
             name = f"block{len(rows)}"
             module = "LinkedBlock" if linear else "LinkedGraph"
             print(f"theorem {name} : {module}.Receipt {pc} {list(raw)} {chunks} := "
@@ -302,30 +344,35 @@ def replay(elf, work, *, ports_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
-    conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
-    write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
-    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
-    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
-    port_report, exchanges = replay_ports(elf, work, ports, gates)
-    instruction_fetch, port_report["translated"], interleaved = translated.replay(
-        elf, work, ranges, rows, digest, exchanges, len(ports))
-    if digest(elf) != original:
-        raise ValueError("ELF changed during replay")
+    sparse_report = replay_symbols(elf, work, ranges, extra_graphs, kind="sparse")
+    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     receipts = work / "linked.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    added = sparse_report["tiers"]["ClosedForProperty"]
+    total = len(rows) + added
+    if added:
+        counts["conditional_graph"] += added
+        counts["conditional_graph_with_body"] += added
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-                  translated=instruction_fetch, writes=write_report, interleaved=interleaved,
-                  range_bound=range_report, conditional_targets=conditional,
+                  sparse=sparse_report,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
-                  open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
-                  tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
-                             ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
-    port_report["trace"] = translated.port_trace(elf, work, port_report, digest)
+                  open_ranges=dict(no_complete_proposal=pending, rejected=len(ranges) - total - pending),
+                  tiers=dict(Extracted=len(ranges), LocallyCertified=total,
+                             ConditionallyMachineVerified=total, ClosedForProperty=total))
+    if not first_transfer:
+        report["conditional_targets"] = replay_exits(
+            elf, work, ranges, edges, checked_sources, checked_landings)
+        report["writes"] = replay_symbols(elf, work, ranges, writes, kind="writes")
+        report["range_bound"] = replay_symbols(elf, work, ranges, ranked, kind="bounds")
+        port_report, exchanges = replay_ports(elf, work, ports, gates)
+        report["translated"], port_report["translated"], report["interleaved"] = translated.replay(
+            elf, work, ranges, rows, digest, exchanges, len(ports))
+        port_report["trace"] = translated.port_trace(elf, work, port_report, digest)
+        report["pointers"] = pointers.replay(elf, work, ranges, rows, original)
+        report["ports"] = port_report
     if digest(elf) != original:
-        raise ValueError("ELF changed during trace replay")
-    report["pointers"] = pointers.replay(elf, work, ranges, rows, original)
-    report["ports"] = port_report
+        raise ValueError("ELF changed during replay")
     steps = [row["steps"] for row in rows if "steps" in row]
     report["step_bound"] = dict(
         property="At most the recorded instruction count, without interference",
@@ -424,9 +471,13 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
                            ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
-def replay_symbols(elf, work, ranges, candidates, *, bounds):
+def replay_symbols(elf, work, ranges, candidates, *, kind):
     """Bind symbol claims to their executable mapping and symbol-table entry."""
-    if bounds:
+    bounds = kind == "bounds"
+    if kind == "sparse":
+        module, stem, label = "LinkedSparse", "Sparse", "sparse"
+        prop = "Additional first-transfer write exclusion on selected boundaries"
+    elif bounds:
         module, stem, label = "LinkedRange", "RangeBounds", "rangeBound"
         prop = "Sequential step bound through internal direct jumps to RET or external JMP"
     else:
@@ -435,7 +486,6 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
     _, symbols = pointers.inventory(raw, {})
-    audit = "range" if bounds else "store"
     proof = work / f"{stem}.lean"
     rows = []
     with proof.open("w") as out:
@@ -452,25 +502,28 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
             segment, off, _ = text
             table, slot = symbols[key]
             name = f"{label}{len(rows)}"
-            if bounds:
-                claim = values[0]
-                details = dict(ranks=values, steps=claim)
+            if kind == "sparse":
+                claim = ""
+                details = dict(selected=list(map(hex, values)))
+            elif bounds:
+                claim = f", {values[0]}"
+                details = dict(ranks=values, steps=values[0])
             else:
-                claim = extent
+                claim = f", {extent}"
                 details = dict(stores=values)
                 if size < extent:
                     details["extent"] = extent
             print(f"theorem {name} : Receipt binary image ⟨{table}, {slot}, {pc}, "
-                  f"{chunks}, {values}, {claim}⟩ := replay parsed ok{segment} mem{segment} "
+                  f"{chunks}, {values}{claim}⟩ := replay parsed ok{segment} mem{segment} "
                   "(by decide +kernel)", file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
-                  f'throwError "{audit} audit failed"', file=out)
+                  f'throwError "{kind} audit failed"', file=out)
             rows.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]),
                              table=table, symbol=slot, offset=off, widths=list(map(len, chunks)),
                              bytes=raw[off:off+size].hex(), theorem=name, residual=[], **details))
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
-    receipts = work / ("range-bounds.jsonl" if bounds else "writes.jsonl")
+    receipts = work / ("range-bounds.jsonl" if bounds else f"{kind}.jsonl")
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(property=prop, unit="distinct nonempty STT_FUNC range",
                   receipts_sha256=digest(receipts), proof_sha256=digest(proof),
@@ -479,7 +532,7 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
     if bounds:
         report["unit"] += " containing an internal direct jump"
         report["largest"] = max((r["steps"] for r in rows), default=0)
-    else:
+    elif kind == "writes":
         report["store_widths"] = Counter(w for r in rows for w in r["stores"])
     return report
 
@@ -488,6 +541,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--first-transfer", action="store_true",
+                      help="only replay first-transfer write exclusion")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                           first_transfer=args.first_transfer)))

@@ -16,6 +16,9 @@ def check_range_bounds(work):
         "backward": ".Lnear: jmp 2f; 1: ret; 2: xor %eax,%eax; jmp 1b",
         "split": "test %edi,%edi; je 1f; jmp 2f; 1: inc %eax; 2: jmp backward",
         "skip_cycle": "jmp 2f; 1: jmp 1b; 2: ret",
+        "gap": "je 1f; ret; movl %eax,(%rdi); 1: ret",
+        "live_store": "je 1f; ret; nop; 1: movl %eax,(%rdi); ret",
+        "redundant": "je 1f; ret; nop; 1: ret",
         "self_loop": "1: jmp 1b",
         "cycle": "1: test %eax,%eax; je 2f; jmp 1b; 2: ret",
         "unaligned": "jmp 1f+1; 1: movl $1,%eax; ret",
@@ -25,6 +28,7 @@ def check_range_bounds(work):
     source.write_text(".text\n.globl backward\n" + "".join(
         f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
         for name, body in cases.items()) + """
+.set gap_alias,gap
 .set outward_alias,outward
 .set backward_alias,backward
 .space 160,0x90
@@ -48,6 +52,28 @@ zero_fill: .zero 1
     result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                      cwd=ROOT, text=True)
     summary = json.loads(result)
+    # Only the skipped store needs a new receipt. Both partitions of
+    # redundant pass, while live_store has a write on its taken edge.
+    assert summary["sparse"]["tiers"] == dict(
+        Extracted=14, LocallyCertified=1, ConditionallyMachineVerified=1, ClosedForProperty=1)
+    gap = json.loads((out / "sparse.jsonl").read_text())
+    assert gap["symbols"] == ["gap", "gap_alias"]
+    pc = int(gap["pc"], 16)
+    selected = [pc, pc + 2, pc + 5]
+    assert gap["selected"] == list(map(hex, selected)) and gap["size"] == 6
+    dense = (out / "linked.jsonl").read_text().splitlines()
+    assert summary["tiers"]["ClosedForProperty"] == len(dense) + 1
+    assert sum(summary["open_ranges"].values()) + len(dense) + 1 == 14
+    assert summary["exits"]["conditional_graph"] == 1 + sum(
+        json.loads(row)["exit"] == "conditional_graph" for row in dense)
+    assert sum("redundant" in json.loads(row)["symbols"] for row in dense) == 1
+    # Omit the taken destination without changing the executable or partition.
+    proof = (out / "Sparse.lean").read_text()
+    bad = work / "MissingSuccessor.lean"
+    bad.write_text(proof.replace(str(selected), str(selected[:-1])))
+    rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
     exits = summary["conditional_targets"]
     assert exits["tiers"] == dict(Extracted=6, LocallyCertified=2,
                                   ConditionallyMachineVerified=2, ClosedForProperty=2), exits
@@ -71,7 +97,7 @@ zero_fill: .zero 1
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
     report = summary["range_bound"]
-    assert report["tiers"] == dict(Extracted=11, LocallyCertified=3,
+    assert report["tiers"] == dict(Extracted=14, LocallyCertified=3,
                                    ConditionallyMachineVerified=3, ClosedForProperty=3)
     rows = [json.loads(line) for line in (out / "range-bounds.jsonl").read_text().splitlines()]
     assert {row["symbols"][0]: row["ranks"] for row in rows} == {

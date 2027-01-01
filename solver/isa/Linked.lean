@@ -1,5 +1,6 @@
 import Solver.EndToEnd.LinkedWrites
 import Solver.EndToEnd.LinkedRange
+import Solver.EndToEnd.LinkedSparse
 import Lean
 
 /-! Search over proposed instruction boundaries in fixed-address executables.
@@ -53,9 +54,18 @@ def main (args : List String) : IO Unit := do
     let source := fields.head? == some "source"
     let landing := fields.head? == some "landing"
     let whole := fields.head? == some "range"
-    let some (pc :: widths) := (if whole || source || landing then fields.tail else fields).mapM String.toNat?
+    let sparse := fields.head? == some "sparse"
+    let spans := if sparse then fields.drop 2
+      else if whole || source || landing then fields.tail else fields
+    let some (pc :: widths) := spans.mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
+      if sparse then
+        let some addresses := ((fields[1]?.getD "").splitOn ",").mapM String.toNat?
+          | throw (IO.userError "invalid graph addresses")
+        if Solver.EndToEnd.LinkedSparse.accept pc xs addresses then
+          IO.println (Lean.toJson (pc, "sparse", addresses, xs.map (List.map BitVec.toNat))).compress
+        continue
       if source || landing then
         let body := xs.map (List.map UInt8.ofBitVec)
         let ok := if source then (Solver.Binary.lift (Solver.Binary.layout pc body)).isSome

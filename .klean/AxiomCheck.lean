@@ -45,6 +45,7 @@ import Solver.EndToEnd.Deadlock
 import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
 import Solver.EndToEnd.LinkedRange
+import Solver.EndToEnd.LinkedSparse
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.EndToEnd.SSA
@@ -354,6 +355,7 @@ open Lean
     ``Solver.EndToEnd.LinkedRange.simulation,
     ``Solver.EndToEnd.LinkedRange.verified,
     ``Solver.EndToEnd.LinkedRange.replay,
+    ``Solver.EndToEnd.LinkedSparse.replay,
     ``Solver.EndToEnd.LinkedGraph.progress,
     ``Solver.EndToEnd.LinkedGraph.simulation,
     ``Solver.EndToEnd.LinkedGraph.verified,

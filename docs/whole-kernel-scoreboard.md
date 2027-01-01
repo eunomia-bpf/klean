@@ -23,7 +23,7 @@ inline assembly inventories.
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
-| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
+| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,065 | 3,065 | 3,065 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
@@ -57,41 +57,52 @@ The minimal `vmlinux` has SHA-256
 `b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`.
 Its 16,490 nonempty function symbols describe 16,435 distinct pairs of
 virtual address and size. Aliases at the same range count once. The
-[sweep](../solver/isa/linked.py) closed **3,053** ranges for sequential
+[sweep](../solver/isa/linked.py) closed **3,065** ranges for sequential
 memory preservation through the first RET or unconditional direct JMP.
-This retains all 1,833 ranges from `a871cf8` and adds 422 straight-line
-ranges, 697 with conditional branches and 101 that transfer before the
-symbol ends. The last group has no earlier conditional branch, so the
-property covers the prefix through that transfer. Its receipts record the
-symbol size as `extent`, and replays bound to a whole symbol skip them.
-Of the remaining 13,382 ranges, 512 lacked a complete proposal ending in a
-supported transfer. Lean rejected 12,870 proposals, including unsupported
-instructions, unresolved conditional edges and windows outside executable
-segments.
+It retains all 3,053 earlier receipts and closes 12 additional ranges
+by checking the instructions reachable before that transfer. Of the
+13,370 open ranges, 503 lacked a complete proposal and 12,867 failed
+replay, including unsupported instructions, unresolved conditional edges
+and windows outside executable segments.
 
 | Replay path | Closed ranges |
 | --- | ---: |
 | Straight line ending in a near return | 1,114 |
 | Straight line ending in a direct jump | 1,242 |
-| Conditional control flow | 697 |
+| Conditional control flow, complete partition | 697 |
+| Conditional control flow, selected boundaries only | 12 |
 
 Of the straight-line ranges, 924 returning and 998 jumping ranges contain
-work before the transfer beyond ENDBR64. The conditional ranges contain
-2,549 conditional jumps. Of these ranges, 241 contain a backward or
-self edge and 596 contain multiple RET or JMP instructions. These counts
-describe the decoded graph. A particular execution may visit only part of it.
+work before the transfer beyond ENDBR64. In 101 straight-line ranges the
+first transfer precedes the end of the symbol. Their receipts record the
+symbol size as `extent`, and whole-symbol replays skip them. The 697
+complete conditional graphs contain 2,549 conditional jumps. Of these
+ranges, 241 contain a backward or self edge and 596 contain multiple RET
+or JMP instructions. These counts describe the decoded graph. A particular
+execution may visit only part of it.
+
+[LinkedSparse.replay](../solver/Solver/EndToEnd/LinkedSparse.lean) checks
+the full symbol extent, executable mapping and byte partition in the ELF
+literal. The 12 additional ranges select 132 of 574 proposed instruction
+boundaries. Lean requires the entry, every continuing fall-through and both
+successors of each selected Jcc to be present. The shared decoder checks
+every selected instruction. The proof starts on the loaded store and lifts
+each execution to the selected graph with the same final state. This lets
+a branch skip a store after an early return without ignoring a store on
+either live arm. The sweep counts a range only once if both checks pass.
+The additional ranges receive no step bound or interference credit.
 
 GNU `readelf` supplies the inventory and `objdump` proposes instruction
 lengths. Lean parses the ELF64 program headers with `Machine.Image`,
 requires one executable file-backed segment via `Jit.Elf.backed` and
 checks each window against loaded memory. The driver compares those bytes
-with the disassembly. The kernel checks each literal address, byte list
-and partition with `LinkedBlock.replay` or
+with the disassembly. For the original 3,053 ranges, the kernel checks each
+literal address, byte list and partition with `LinkedBlock.replay` or
 [`LinkedGraph.replay`](../solver/Solver/EndToEnd/LinkedGraph.lean).
 The file digest and symbol inventory are external provenance. The loader
 theorem applies to any parsed image with the recorded window.
 
-Each proof starts a live CPU at that address with the window copied over
+These proofs start a live CPU at that address with the window copied over
 arbitrary x86 memory. Data, stack and instruction fetches use that same
 store. A failed decode would allow arbitrary changes. The invariant
 excludes that case, and `ContractSatisfied` proves every step preserves
@@ -805,9 +816,16 @@ Its SHA-256 is
 The shadow summary also records the digests of the input image,
 `spans.txt` and `ShadowReplay.lean`.
 
-`linked.jsonl` records addresses, symbol aliases, widths, bytes, replay
-paths and theorem names. Its SHA-256 is
-`71c8289079aa43df1c36151198a7336e03d45f7b03bf0090486c08dcf8883401`.
+To replay just sequential write exclusion and the existing first-transfer
+bounds, run `.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --first-transfer --work-dir "$WORK/first-transfer"`.
+The full and first-transfer sweeps include the additional ranges in
+`tiers` and report them separately under `sparse.tiers`. `Sparse.lean`
+checks the selections in `sparse.jsonl` with receipt SHA-256
+`63e5e55ddfc994d69482d990659570025a584c61ec53e47cbad225b46d98f857`.
+
+For the original ranges, `linked.jsonl` records addresses, symbol aliases,
+widths, bytes, replay paths and theorem names. Its SHA-256 is
+`0e077094faf2ca8bfbfb74bbcfbf2d619002872ad2c22453a22f4e0c2e372a55`.
 `summary.json` also records the digest of `LinkedReplay.lean`.
 The sweep reports range-exit bounds under `linked.range_bound`. The standalone
 command emits `RangeBounds.lean` and `range-bounds.jsonl` with offsets,

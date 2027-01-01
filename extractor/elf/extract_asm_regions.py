@@ -13,8 +13,8 @@ checks that DF stays clear except at a repeat followed by CLD or at CLD
 itself. It places no restriction on the destination of an indirect call.
 Run either mode separately on the object manifest to include unsized code.
 Use --backward on the Lean command line to check STD, REP MOVSB, CLD
-fragments within the supplied regions, including unsized code when scanning
-all of .text. Only count receipts after the emitted file passes Lean.
+fragments and enclosing overlap tests through RET, including unsized code in
+.text. Only count receipts after the emitted file passes Lean.
 
 With ET_REL inputs after IMAGE, map each object's text section through its
 defined symbols, including zero-size aliases. Check non-relocated bytes and

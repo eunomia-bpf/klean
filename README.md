@@ -1,6 +1,8 @@
-# klean
+# Leancc
 
-A generic, zero-intrusion **C / LLVM IR / Assembly -> Lean 4** formal verification framework built on two strictly separated top-level components:
+**Leancc** (`eunomia-bpf/leancc`, formerly `klean`) is an automated formal modeling and verification engine in **Lean 4** for **operating-system behavior, hardware interaction, C/C++, and LLVM-compiled code**—built around a scalable, domain-agnostic core verification kernel and targeting complete, bootable unmodified Linux kernels under `usecases/linux/`.
+
+A generic, zero-intrusion **C / C++ / LLVM IR / Assembly -> Lean 4** formal verification framework built on two strictly separated top-level components:
 
 - **`extractor/` (`klean-extract` / `klean extract`)**: extracts unmodified C (`compile_commands.json` -> ProofCert `Csyntax`), Clang LLVM IR SSA/CFG/DWARF, and inline-assembly sites with content-addressed fingerprints.
 - **`solver/` (`klean-solve` / `klean solve`)**: houses generic formal semantics, Flow invariant solvers & total Lean kernel verifiers, LLVM UB summaries & relational equivalence, hardware ISA discharge (`x86lean` / `LNSym`), parameterized concurrency/lifecycle checking, reusable WP tactics, and `AxiomGate`.

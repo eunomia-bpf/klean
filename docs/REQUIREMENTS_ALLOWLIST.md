@@ -1,6 +1,6 @@
 # Verbatim Requirements & Architectural Directions (Explicit Allowlist)
 
-This document records the project sponsor's verbatim technical, architectural, verification-scope, and governance directives for `eunomia-bpf/klean`, governed by an **explicit allowlist**.
+This document records the project sponsor's verbatim technical, architectural, verification-scope, and governance directives for `eunomia-bpf/leancc` (formerly `eunomia-bpf/klean`), governed by an **explicit allowlist**.
 
 ## Explicit Allowlist Policy
 
@@ -330,4 +330,64 @@ allowed_calls API 白名单隔离 我觉得不够好。别的可以做
 
 ```text
 这个仓库包括 research 仓库的这个是可以提交的，每个地方原话提交都是要有明确的白名单，包括这个仓库和另外一个现在的 link for agent 的那个也都得全部提交上去。
+```
+
+### `K-103` — C++, Self-Bootstrapping & General OS/Hardware/LLVM Prover (`2026-12-31T23:23:46Z`)
+
+```text
+我们后续能不能验证 C++ 代码？就是一些复杂的 C++ 程序，用这个东西来实现自举。我们本质上是对操作系统行为，就是硬件行为、C++ 代码或者一些 LLVM 编译的东西的一个证明器吗？自动化建模的证明器。
+```
+
+### `K-104` — Project Naming & Impact (`2026-12-31T23:34:57Z`)
+
+```text
+你觉得这个名字好不好？有没有类似的概念，怎样才能做一个宣传起来非常大的新闻？
+```
+
+### `K-105` — Considering Renaming (`2026-12-31T23:35:06Z`)
+
+```text
+我的意思就是让名字改成别的会不会更好一些？比如说 Lingshi。
+```
+
+### `K-106` — Proposed Name: Leancc (`2026-12-31T23:52:46Z`)
+
+```text
+Leancc
+```
+
+### `K-107` — Entire Bootable Kernel Scope (`2026-12-31T23:53:22Z`)
+
+```text
+什么叫做一个全链路？我们说的是整个 kernel，整个能 boot 起来的 kernel。
+```
+
+### `K-108` — Reject Conservative Framing (`2026-12-31T23:53:39Z`)
+
+```text
+现在的这个新闻现在都变得不算新闻了，你这个差不多太保守了。
+```
+
+### `K-109` — Confirm Rename to Leancc (`2026-12-31T23:53:51Z`)
+
+```text
+那就改名。
+```
+
+### `K-110` — Multiple Patches in `patches/` (`2026-12-31T23:54:08Z`)
+
+```text
+然后我们的 patch 是可以写好多个，自己放在 patch 目录里面是不是？
+```
+
+### `K-111` — Keep Kernel Under `usecases/` in the Same Repo for Now (`2026-12-31T23:54:41Z`)
+
+```text
+然后我觉得 Leancc 和 kernel 这个是不是要不要分开 repo 还是先放在一起后面再考虑分开？我觉得先放在一起吧，放在 use case 里面。
+```
+
+### `K-112` — Verbatim Fidelity, Complete Execution, Zero Ad Hoc & Massively Scalable Core Verification Kernel (`2026-12-31T23:55:23Z`)
+
+```text
+我说的原话都记进去吗？不要任何地方给我偷偷加戏，我要的是完整的、百分之百尽可能做到的，不要做任何 ad hoc 的事情。然后我们也要尽可能有这个能大规模推广的这个核心的验证 kernel。
 ```

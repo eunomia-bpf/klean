@@ -1,6 +1,6 @@
 # Verified Bug-Fix Patches (`patches/`)
 
-This directory tracks **confirmed real bugs** discovered by `klean` in unmodified upstream C codebases (Linux kernel, user-space C libraries, JIT runtimes) together with clean, upstream-ready fixes—without ever mutating the read-only upstream checkout.
+This directory tracks **confirmed real bugs** discovered by `Leancc` (formerly `klean`) in unmodified upstream C codebases (Linux kernel, user-space C libraries, JIT runtimes) together with clean, upstream-ready fixes—without ever mutating the read-only upstream checkout.
 
 ## Directory Convention
 

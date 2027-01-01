@@ -113,3 +113,16 @@ Every use case (whole-kernel Linux subsystems/drivers/`.ko`/livepatches/`kfunc`,
 
 - Reports MUST separately account for: (1) `Extracted` (syntax/layout extraction), (2) `LocallyCertified` (isolated local certificate replay), (3) `ConditionallyMachineVerified` (connected to `Solver.Core` under explicit residual assumptions), and (4) `ClosedForProperty` (transitive obligations discharged for a named property and exact build artifact).
 - `PrivAsmTCB` MUST separate control-flow/artifact lifting debt, ISA contract debt, missing privilege/interrupt/device semantics, and missing binary binding—never collapsing unsupported instructions into an irreducible hardware floor.
+
+---
+
+## ADR-011: Rename to `Leancc`, Complete Bootable Kernel Scope & Scalable Core Verification Kernel
+
+**Status:** Mandatory (2026-12-31)
+
+- **Name & Compatibility**: The repository and project name is **`Leancc`** (`eunomia-bpf/leancc`, renamed from `eunomia-bpf/klean`). Backward-compatible Lean module exports (`Klean.*`) and existing CLI aliases remain intact so downstream consumers do not break.
+- **No Ad Hoc Shortcuts, No Unrequested Additions**: Implement complete, general automated verification mechanisms; do not downsize the primary goal to ad-hoc per-driver or per-function shortcuts, and do not add unrequested constraints or claims beyond recorded requirements (`docs/REQUIREMENTS_ALLOWLIST.md`).
+- **Two Mutually Reinforcing Goals**:
+  1. **Entire Bootable Unmodified Linux Kernel** (arbitrary configs, starting from minimal bootable `vmlinux`/`bzImage`), kept under `usecases/linux/` inside `eunomia-bpf/leancc` for now (decoupled from `extractor/` and `solver/` so a future split remains zero-refactoring).
+  2. **Massively Scalable Core Verification Kernel**: an automated modeling and proving engine for OS behavior, hardware behavior, C/C++, and LLVM-compiled code, capable of scaling broadly across codebases and future self-bootstrapping.
+- **Patches (`patches/`)**: Multiple confirmed upstream bug fixes are maintained as independent standard unified diffs under `patches/<target>/<NNN>-<slug>.patch` without modifying read-only upstream checkouts.

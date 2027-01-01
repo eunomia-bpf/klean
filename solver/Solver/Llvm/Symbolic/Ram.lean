@@ -315,7 +315,6 @@ macro "llvm_ram" : tactic => `(tactic|
        intro state
    all_goals try simp [mask, maskU] at *
    all_goals try simp_all only [Option.isNone_none, Option.isNone_some]
-   all_goals try solve | repeat' first | rfl | apply And.intro
    all_goals try dsimp +zetaDelta only [Effect.setControl, DMA.store]
    all_goals try simp [DMA.writeLE, DMA.readLE, DMA.mark, typeSize, layout, layoutAux,
      tyDepth, mask, maskU, Word, Bits, Ty.bits, List.range_succ] at *

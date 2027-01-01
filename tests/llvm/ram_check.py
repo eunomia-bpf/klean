@@ -26,7 +26,7 @@ def routes : Binding where
   decode _ := none
 
 def tables (v : CpuVA) : Option PhysAddr :=
-  if v.addr == 17 then some 65 else if 32 ≤ v.addr && v.addr < 36 then some (v.addr + 48) else none
+  if 17 ≤ v.addr && v.addr < 25 || 32 ≤ v.addr && v.addr < 36 then some (v.addr + 48) else none
 
 abbrev beginRam (s : System p d) (f : Fn) (op arg : Word) (byte : UInt8) : System p d :=
   let args := [op, ptrOf 1 0, ptrOf 2 0, arg]
@@ -94,6 +94,21 @@ no:
 out.write("""example (s : System p d) (op : BitVec 32) (x y : BitVec 8) :
     Returns p d routes 0 16 (beginRam (p := p) (d := d) s fn_choose op.toNat y.toNat x.toNat.toUInt8)
       (fun _ t _ => (t.memory 80).toNat = (if op.toNat < 8 then y else x).toNat) := by llvm_ram
+""")
+
+# The low byte is symbolic and higher bytes are zero. Walk every byte
+# before reducing the multi-byte response at the scalar width.
+for w in (16, 32, 64):
+    emit(f"""define i{w} @wide{w}(i32 %op, ptr %src, ptr %dst, i8 %arg) {{
+entry:
+  %p = getelementptr i8, ptr %src, i64 1
+  %v = load i{w}, ptr %p, align 1
+  ret i{w} %v
+}}
+""")
+    out.write(f"""example (s : System p d) (x : BitVec 8) :
+    Returns p d routes 0 16 (beginRam (p := p) (d := d) s fn_wide{w} 0 0 x.toNat.toUInt8)
+      (fun _ _ v => v = .word x.toNat) := by llvm_ram
 """)
 
 # A partial overwrite must not clear the high poison bytes. Compare only
@@ -171,4 +186,4 @@ def main : IO Unit := do
 proof = work / "Ram.lean"
 proof.write_text(out.getvalue())
 subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", "--run", proof], cwd=ROOT, check=True)
-print(f"5 universal translated specifications, {len(observations)} byte and {len(returns)} spill observations passed")
+print(f"8 universal translated specifications, {len(observations)} byte and {len(returns)} spill observations passed")

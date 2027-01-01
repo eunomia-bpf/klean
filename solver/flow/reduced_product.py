@@ -256,6 +256,29 @@ def successors(term):
     return [l.lstrip("%") for l in names + [l for _, l in term.get("cases", [])]]
 
 
+def guard_bounds(test, selector, env):
+    """Refine the compared register only when its full word fits the comparison."""
+    pred = test.get("pred")
+    if (pred not in ("ult", "ule", "ugt", "uge") or test["result"] != selector
+            or not test["ty"].startswith("i")):
+        return None
+    reg, literal = test["lhs"], test["rhs"]
+    if reg.lstrip("-").isdigit():
+        reg, literal = literal, reg
+        pred = {"ult": "ugt", "ule": "uge", "ugt": "ult", "uge": "ule"}[pred]
+    if reg == selector or reg not in env or not literal.lstrip("-").isdigit():
+        return None
+    w = int(extract.iw(test["ty"], 32)) or 32
+    s = env[reg]
+    if s.hi is None or s.hi >= 1 << w:
+        return None
+    # First value on the high side, possibly one past the maximum.
+    cut = int(literal) % (1 << w) + (pred in ("ule", "ugt"))
+    low = Span(s.lo, max(s.lo, min(s.hi, cut - 1)))
+    high = Span(min(s.hi, max(s.lo, cut)), s.hi)
+    return (reg, low, high) if pred in ("ult", "ule") else (reg, high, low)
+
+
 def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
     env = snapshot.copy()
     for ins in body[:-1]:
@@ -276,20 +299,10 @@ def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
         values.append(read(env, term["v"], width) if term["v"] else Span(0, 0))
     edges = [(l, env) for l in successors(term)]
     if term["op"] == "cbr" and len(body) > 1:
-        test = body[-2]
-        if (test.get("pred") == "ult" and test["ty"].startswith("i") and
-                test["result"] == selector and
-                test["lhs"] != selector and test["lhs"] in env and
-                test["rhs"].lstrip("-").isdigit()):
-            w = int(extract.iw(test["ty"], 32)) or 32
-            s = env[test["lhs"]]
-            if s.hi is not None and s.hi < 1 << w:
-                limit = int(test["rhs"]) % (1 << w)
-                yes, no = env.copy(), env.copy()
-                yes[test["lhs"]] = Span(s.lo, max(s.lo, min(s.hi, limit - 1)))
-                no[test["lhs"]] = Span(min(s.hi, max(s.lo, limit)), s.hi)
-                edges[0] = (edges[0][0], yes)
-                edges[1] = (edges[1][0], no)
+        bounds = guard_bounds(body[-2], selector, env)
+        if bounds:
+            reg, yes, no = bounds
+            edges = [(edges[0][0], {**env, reg: yes}), (edges[1][0], {**env, reg: no})]
     return edges
 
 

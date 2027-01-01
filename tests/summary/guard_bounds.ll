@@ -49,3 +49,15 @@ yes:
 no:
   ret i1 false
 }
+
+; Both successors use %n, including the infeasible edge at an extreme.
+define i8 @guard_limits(i8 %x) {
+entry:
+  %n = and i8 %x, 255
+  %in = icmp ule i8 %n, -1
+  br i1 %in, label %yes, label %no
+yes:
+  ret i8 %n
+no:
+  ret i8 %n
+}

@@ -280,15 +280,41 @@ theorem relocated {img : Image} {fs : List Fix} {n : Nat}
 /-- Exact executable symbol, two checked ELF load maps, and a common file
 slice. The cold mapping is constructed. Any warm cache with the same
 effective translations also works, including after disjoint fixups. -/
-def Receipt (f : File) (table slot pc pa n : Nat) (xs : Block) : Prop :=
+def ImageReceipt (run : PhysicalMemory → Prop) (f : File) (table slot pc pa n : Nat) (xs : Block) : Prop :=
   f.function table slot pc n = true ∧ xs.flatten.length = n ∧
   Maps (mapping pc pa n) (fun _ => none) pc pa n ∧
   ∃ vi pi, parse f.bytes false = some vi ∧ parse f.bytes true = some pi ∧
     ∀ before, (fetch (load vi before) pc n).map UInt8.toBitVec = xs.flatten ∧
       (fetch (load pi before) pa n).map UInt8.toBitVec = xs.flatten ∧
-      Runs pc pa xs (load pi before) ∧
+      run (load pi before) ∧
       ∀ fs, admissible pi fs = true → avoids (region pa n) fs = true →
-        Runs pc pa xs (load (patch pi fs) before)
+        run (load (patch pi fs) before)
+
+theorem replayImage {run : PhysicalMemory → Prop} {f : File} {vi pi : Image} {v r : Mapping} {table slot n : Nat} {xs : Block}
+    (virt : parse f.bytes false = some vi) (phys : parse f.bytes true = some pi)
+    (vv : v.ok f) (vm : v.segment f ∈ vi.segments)
+    (pv : r.ok f) (pm : r.segment f ∈ pi.segments)
+    (sym : f.function table slot pc n = true)
+    (ext : v.base ≤ pc ∧ pc+n ≤ v.base+v.len ∧ r.base ≤ pa ∧ pa+n ≤ r.base+r.len ∧
+      v.off + (pc-v.base) = r.off + (pa-r.base) ∧ pc < 2^64 ∧ pa+n ≤ 2^64 ∧ xs.flatten.length = n)
+    (slice : (f.slice (v.off + (pc-v.base)) n).map UInt8.toBitVec = xs.flatten)
+    (fit : pc + xs.flatten.length ≤ 2^64)
+    (prove : ∀ m, pc < 2^64 → (fetch m pa xs.flatten.length).map UInt8.toBitVec = xs.flatten →
+      run m) : ImageReceipt run f table slot pc pa n xs := by
+  obtain ⟨vl, vh, pl, ph, offset, small, bound, len⟩ := ext
+  rw [len] at fit
+  refine ⟨sym, len, cold fit, vi, pi, virt, phys, ?_⟩
+  intro before
+  have virtual := fetch_slice vv vm (load_loaded (parse_check virt) before) vl vh
+  have physical := fetch_slice pv pm (load_loaded (parse_check phys) before) pl ph
+  rw [← offset] at physical
+  refine ⟨by rw [virtual, slice], by rw [physical, slice],
+    prove _ small (by rw [len, physical, slice]), ?_⟩
+  intro fs valid clear
+  exact prove _ small (by rw [len, relocated valid clear bound, physical, slice])
+
+def Receipt (f : File) (table slot pc pa n : Nat) (xs : Block) : Prop :=
+  ImageReceipt (Runs pc pa xs) f table slot pc pa n xs
 
 theorem replay {f : File} {vi pi : Image} {v r : Mapping} {table slot n : Nat} {xs : Block}
     (virt : parse f.bytes false = some vi) (phys : parse f.bytes true = some pi)
@@ -299,17 +325,8 @@ theorem replay {f : File} {vi pi : Image} {v r : Mapping} {table slot n : Nat} {
       v.off + (pc-v.base) = r.off + (pa-r.base) ∧ pc < 2^64 ∧ pa+n ≤ 2^64 ∧ xs.flatten.length = n)
     (slice : (f.slice (v.off + (pc-v.base)) n).map UInt8.toBitVec = xs.flatten)
     (ok : LinkedBlock.accept pc xs = true) : Receipt f table slot pc pa n xs := by
-  obtain ⟨vl, vh, pl, ph, offset, small, bound, len⟩ := ext
-  have fit := of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).2
-  rw [len] at fit
-  refine ⟨sym, len, cold fit, vi, pi, virt, phys, ?_⟩
-  intro before
-  have virtual := fetch_slice vv vm (load_loaded (parse_check virt) before) vl vh
-  have physical := fetch_slice pv pm (load_loaded (parse_check phys) before) pl ph
-  rw [← offset] at physical
-  refine ⟨by rw [virtual, slice], by rw [physical, slice],
-    runs ok small (by rw [len, physical, slice]), ?_⟩
-  intro fs valid clear
-  exact runs ok small (by rw [len, relocated valid clear bound, physical, slice])
+  exact replayImage virt phys vv vm pv pm sym ext slice
+    (of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).2)
+    (fun _ => runs ok)
 
 end Solver.EndToEnd.TranslatedBlock

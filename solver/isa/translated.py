@@ -86,13 +86,12 @@ def replay(elf, work, ranges, rows, digest):
         with source.open("w") as out:
             emit(out, header, loads)
         with proof.open("w") as out:
-            print("import ElfData\nimport Solver.EndToEnd.TranslatedBlock\nimport Solver.AxiomGate",
+            print("import ElfData\nimport Solver.EndToEnd.TranslatedGraph\nimport Solver.AxiomGate",
                   file=out)
-            print("open Solver.EndToEnd.TranslatedBlock", file=out)
+            print("open Solver.EndToEnd", file=out)
             for row in rows:
-                if row.get("exit") == "conditional_graph":
-                    counts["conditional_graph"] += 1
-                    continue
+                module = ("TranslatedGraph" if row["exit"] == "conditional_graph"
+                          else "TranslatedBlock")
                 pc, n = int(row["pc"], 16), row["size"]
                 if (pc, n) not in slots:
                     counts["no_executable_symbol"] += 1
@@ -111,14 +110,16 @@ def replay(elf, work, ranges, rows, digest):
                     chunks.append(list(raw[:width]))
                     raw = raw[width:]
                 name = f"translated{len(receipts)}"
-                print(f"theorem {name} : Receipt binary {table} {slot} {pc} {pa} {n} {chunks} :=",
+                print(f"theorem {name} : {module}.Receipt binary {table} {slot} {pc} {pa} {n} {chunks} :=",
                       file=out)
-                print(f"  replay virtParsed physParsed virt{j}Valid virt{j}Mem phys{j}Valid phys{j}Mem",
+                print(f"  {module}.replay virtParsed physParsed virt{j}Valid virt{j}Mem phys{j}Valid phys{j}Mem",
                       file=out)
                 print("    " + " ".join(["(by decide +kernel)"] * 4), file=out)
                 print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                       'throwError "translated replay audit failed"', file=out)
-                receipts.append(dict(row, theorem=name, physical=hex(pa), offset=start+pc-va,
+                # Step bounds refer to the flat execution only.
+                receipt = {k: v for k, v in row.items() if k not in ("bound_theorem", "steps")}
+                receipts.append(dict(receipt, theorem=name, physical=hex(pa), offset=start+pc-va,
                                      symbol_table=table, slot=slot))
         # Compile the input once so all audits share its checked dependencies.
         env = dict(os.environ, LEANCC_ELF=str(elf))

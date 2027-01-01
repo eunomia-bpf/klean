@@ -22,11 +22,11 @@ inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,774 | 2,774 | 2,774 |
-| [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 2,774 | 2,774 | 2,774 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
-| [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 912 | 912 | 912 |
+| [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 990 | 990 | 990 |
 | [Step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,596 | 2,596 | 2,596 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -143,14 +143,16 @@ store that serves data, instruction fetch and stack reads. The first step
 must advance RIP by four and preserve the rest of the CPU and memory.
 A frame proof keeps the slot value fixed in every reachable state.
 
-For **912 of those slots at 651 targets**, Lean checks a defined function
+For **990 of those slots at 712 targets**, Lean checks a defined function
 symbol, its executable section, entry address and exact extent in the file.
 A second proof runs the complete straight-line partition from the loaded
-target. The memory and slot contracts hold through 544 near returns and
-368 direct jumps. Of these,
-779 slots lead to work between ENDBR64 and the transfer. The remaining
-3,032 landing proofs give no credit for a complete body. The 651 targets
-already occur among the 1,833 ranges above.
+target. The memory and slot contracts hold through 597 near returns and
+393 direct jumps. Of these,
+857 slots lead to work between ENDBR64 and the transfer. The remaining
+2,954 landing proofs include 103 slots targeting conditional graphs.
+The slot checker uses a linear body proof, so these 103 slots receive
+landing credit only. All 712 complete targets already occur among the
+2,197 straight-line ranges above.
 
 Candidate enumeration and alias names are external. A matching word may be data
 that no caller uses. The proof starts at the selected entry and covers
@@ -160,12 +162,22 @@ tracking, successful return or boot reachability.
 
 ### Instruction fetch from physical memory
 
-The [translated replay](../solver/Solver/EndToEnd/TranslatedBlock.lean)
-closed all **1,833** ranges from the flat replay, covering 6,010 instruction
-spans and 23,283 bytes. Every range has distinct physical and virtual
-addresses. Two cross a 4 KiB boundary. The remaining 14,602 ranges lack a
-flat proof. The SHA-256 of `translated.jsonl` is
-`7b0f57abafea0234710c817980fb8a8f32cbaddcaeecbcd5d78260ae08529f9e`.
+On the minimal executable above, **2,774 of 16,435** ranges closed for
+translated instruction fetch and sequential write exclusion. This retains
+all 2,197 straight-line ranges from the translated stage at `3211d94`
+and adds 577 conditional graphs, including 178 with backward or self edges.
+Together the 2,774 ranges cover 19,419 instruction spans and 68,163 bytes.
+Each range has distinct virtual and physical addresses. Nine cross a 4 KiB
+boundary. The remaining 13,661 ranges lack a flat proof. The SHA-256 of
+`translated.jsonl` is
+`3d7fac65be4109f848ef2fdd79adcc75708d032dd1a71895767c7055e50b9033`.
+
+The [linear replay](../solver/Solver/EndToEnd/TranslatedBlock.lean)
+checks a complete instruction sequence. The
+[graph replay](../solver/Solver/EndToEnd/TranslatedGraph.lean) checks the
+same executable symbol and physical load window for conditional branches.
+It uses the flat graph's decoder and verifies both successors of every
+conditional jump.
 
 Lean embeds the ELF file once as a balanced tree of natural number literals
 and checks the virtual and physical load maps. For each range it checks a function
@@ -178,10 +190,14 @@ Each receipt constructs a byte-granular page table for that range and an
 empty TLB. It also covers every fixed page table and initial TLB whose
 effective translations reach the same physical bytes. Fetches use cached
 hits first, walk on misses and retain fills across instructions. A stale
-hit can change the fetched bytes. The contract excludes failed fetches,
-decode failures and writes through the terminal instruction. A forward
-simulation gives the same final ISA state as the lifted sequence. Admissible
-physical relocation writes outside the window preserve this result.
+hit can change the fetched bytes. Cache fills preserve the effective
+translation at every instruction boundary, including earlier addresses.
+The contract excludes failed fetches, decode failures and writes up to
+and including the first return or direct jump. Every live state can step.
+A forward simulation matches each finite trace to a path with the same ISA
+state and exit status. The linear proof also gives a complete execution.
+The graph proof allows cycles and gives no termination guarantee. Admissible
+physical relocation writes outside the window preserve these results.
 
 Data and stack operands still use the total virtual ISA store. The result
 does not establish the boot-time page tables, execute permissions, data
@@ -564,18 +580,20 @@ The shadow summary also records the digests of the input image,
 
 `linked.jsonl` records addresses, symbol aliases, widths, bytes, replay
 paths and theorem names. Its SHA-256 is
-`559031fbbdaf94d511248e0c8ff3f8df31bae22cda044a3515f7328aa3512b60`.
+`68143896fef7811e9f120674a91485378649fb54ca747fa30c56c94965335f71`.
 `summary.json` also records the digest of `LinkedReplay.lean`.
 The port results are in `ports.tiers` and `ports.rejected` under `linked`
 in the sweep. The standalone command writes these fields at the report
 root alongside the range results. It emits `PortReplay.lean` and
 `ports.jsonl` with receipt SHA-256
 `447830e43b5bd478c3bdb9f8d971de022df6357fb76059d5a71309a5e151b19f`.
-`pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `1b6e9bd4ce6dbb3dfde5fb4c54d6c6ffbf534a237d987c63606d9be11688c131`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
+`pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `762b351b379f0c17ed0a3b9fcc4b10e9885398934e5d0f41e5d2650261c071e6`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
 
 The translated result is under `linked.translated` in the Linux sweep and
 `translated` in the standalone report. `translated.jsonl` adds physical
-addresses, file offsets and checked symbol slots. To repeat only the Lean
+addresses, file offsets and checked symbol slots. Filter on
+`exit == "conditional_graph"` for graph receipts. Step bounds in
+`linked.jsonl` apply to flat execution only. To repeat only the Lean
 checks with the original executable and generated files, run
 
 ```sh

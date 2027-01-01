@@ -29,7 +29,7 @@ def main():
             "select_value": ("movzbl 8(%rdi,%r12,2), %eax; shrl $2, %eax; "
                              "cmpq $0, (%rsi); cmovne %edx, %eax; sete %cl; ret"),
             "split_path": "testq %rdi, %rdi; je 1f; movslq (%rdi), %rax; ret; 1: xor %eax,%eax; ret",
-            "back_edge": "1: dec %ecx; jne 1b; ret",
+            "back_edge": "endbr64; 1: dec %ecx; jne 1b; ret",
             "branch_store": "test %ecx,%ecx; je 1f; movl $1, (%rsi); 1: ret",
             "mid_instruction": "je 1f+1; 1: movl $1,%eax; ret",
             "outside": "jne read; ret",
@@ -45,7 +45,7 @@ def main():
         source.write_text(".text\n.globl read\n" + "".join(
             f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
             for name, body in cases.items()) + ".globl alias_read\n.set alias_read,read\n"
-            ".data\n.balign 8\n.quad read, alias_read, write, 0\n")
+            ".data\n.balign 8\n.quad read, alias_read, write, back_edge, 0\n")
         subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,read", source, "-o", elf],
                        check=True)
         # Put every load segment at a different physical address.
@@ -66,27 +66,33 @@ def main():
         totals = report["tiers"]
         assert totals["Extracted"] == len(cases) and totals["ClosedForProperty"] == 5
         assert report["translated"]["tiers"]["Extracted"] == len(cases)
-        assert report["translated"]["tiers"]["ClosedForProperty"] == 3
+        assert report["translated"]["tiers"] == totals
         physical = [json.loads(line) for line in (out / "translated.jsonl").read_text().splitlines()]
-        assert len(physical) == 3
+        assert len(physical) == 5
+        graphs = [row for row in physical if row["exit"] == "conditional_graph"]
+        assert {tuple(r["symbols"]) for r in graphs} == {("split_path",), ("back_edge",)}
+        assert all("bound_theorem" not in r and "steps" not in r for r in physical)
         for row in physical:
             assert int(row["physical"], 16) == int(row["pc"], 16) + delta
             assert image[row["offset"]:row["offset"] + row["size"]].hex() == row["bytes"]
         # A proposed physical address is part of the checked theorem.
         bad = work / "WrongAddress.lean"
         proof = (out / "TranslatedReplay.lean").read_text()
-        pa = int(physical[0]["physical"], 16)
+        pa = int(graphs[0]["physical"], 16)
         bad.write_text(proof.replace(f" {pa} ", f" {pa + 1} ", 1))
         rejected_pa = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                                      env=dict(os.environ, LEAN_PATH=str(out)),
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
         pointers = report["pointers"]
-        assert pointers["landing"] == dict(Extracted=3, LocallyCertified=2,
-                                          ConditionallyMachineVerified=2, ClosedForProperty=2)
+        # The graph has a translated proof, but the slot checker verifies
+        # complete bodies only for straight-line targets.
+        assert pointers["landing"] == dict(Extracted=4, LocallyCertified=3,
+                                          ConditionallyMachineVerified=3, ClosedForProperty=3)
         assert pointers["missed"] == {"no_landing": 1}
-        assert pointers["write_exclusion"] == pointers["landing"]
-        assert pointers["complete_targets"] == pointers["targets"] == 1
+        assert pointers["write_exclusion"] == dict(Extracted=4, LocallyCertified=2,
+                                                  ConditionallyMachineVerified=2, ClosedForProperty=2)
+        assert pointers["complete_targets"] == 1 and pointers["targets"] == 2
         rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
         assert {tuple(row["symbols"]): row["exit"] for row in rows} == {
             ("alias_read", "read"): "return", ("transfer",): "direct_jump",
@@ -122,7 +128,7 @@ def main():
         changed = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "changed"],
                                           cwd=ROOT, text=True)
         assert json.loads(changed)["tiers"]["ClosedForProperty"] == 4
-        assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2
+        assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
         after = json.loads(changed)["pointers"]
         assert after["landing"] == pointers["landing"]

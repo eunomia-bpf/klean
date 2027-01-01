@@ -77,9 +77,9 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks both
 the general effect theorem and a concrete execution. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `7f9b649`.
-The 168 distinct certificates cover 21,162 local sites (95.89%).
-The remaining 907 sites include control-flow, ISA, privilege,
+The aggregate compares the same ordered 22,069 sites with `0bd3b59` after
+restoring CPUID certificate emission. The 172 distinct certificates cover
+21,185 local sites (95.99%). The remaining 884 sites include control-flow, ISA, privilege,
 interrupt and device gaps. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
@@ -112,6 +112,11 @@ from an existing proof requires separate evidence.
   refusal. Platform access, exception handling, address translation and
   concurrency remain external. Locked CMPXCHG16B checks the aligned
   sequential outcomes with explicit support and memory access conditions.
+- The 10 LIDT, seven LGDT, five SGDT and one SIDT sites transfer a
+  16-bit limit and 64-bit base through the virtual byte view. The
+  controller checks that the full gate fits the loaded IDT before
+  successful delivery. Operand binding, physical coherence, gate decoding,
+  stack selection and fault paths remain external.
 - The 125 long-mode CPUID sites read EAX and ECX and zero-extend four
   32-bit results. Every destination must be an output or a clobber.
   Two sites leave the subleaf in incoming ECX. Each response depends on

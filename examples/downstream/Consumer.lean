@@ -102,11 +102,19 @@ theorem writeBaseTrace {p : Platform} (cfg : Config) (site : EnvSpec.Asm.Site) (
     (SystemTransfer.wrmsr.simulation checked cfg .gsBase site i).sound_steps h (s₂ := s) rfl
   exact path
 
+open Solver.Core Solver.Isa.Descriptor Solver.Machine.Arch.X86.Descriptor in
+theorem shortIdt {p : Platform} (g : Gates p) (s : Solver.Isa.Descriptor.System p)
+    (i : CpuId) (v : Nat)
+    (short : (((s.cpus i).arch : File).tables .idt).limit.toNat < 16 * v + 15) :
+    ∀ t, ¬ (controller g).step s (.vis (.irqDeliver i v)) t := by
+  intro t step
+  exact Nat.not_le_of_lt short ((deliver_iff g s i v).mp ⟨t, step⟩).2.1.2
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
-      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace] do
+      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace, ``shortIdt] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

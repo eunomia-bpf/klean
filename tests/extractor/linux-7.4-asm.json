@@ -17,8 +17,8 @@
     "emptyRegister": 75,
     "x86lean": 14546,
     "LNSym": 0,
-    "x86System": 2114,
-    "PrivAsmTCB": 907
+    "x86System": 2137,
+    "PrivAsmTCB": 884
   },
   "through_first_callbr": {
     "sites": 20436,
@@ -26,13 +26,13 @@
     "emptyRegister": 70,
     "x86lean": 13618,
     "LNSym": 0,
-    "x86System": 1877,
-    "PrivAsmTCB": 677
+    "x86System": 1900,
+    "PrivAsmTCB": 654
   },
   "functions": {
     "with_sites": 5457,
-    "with_residual": 444,
-    "all_sites_discharged": 5013
+    "with_residual": 430,
+    "all_sites_discharged": 5027
   },
   "targets": {
     "i386-unknown-linux-code16": 66,
@@ -52,14 +52,14 @@
   "coverage": {
     "property": "canonical sequential instruction effect",
     "Extracted": 22069,
-    "LocallyCertified": 21162,
+    "LocallyCertified": 21185,
     "ConditionallyMachineVerified": 0,
     "ClosedForProperty": 0
   },
   "residual_debt": {
-    "IsaContractDebt": 502,
+    "IsaContractDebt": 496,
     "MissingInterruptSemantics": 16,
-    "MissingPrivilegeSemantics": 138,
+    "MissingPrivilegeSemantics": 121,
     "MissingDeviceSemantics": 11,
     "ControlFlowLiftingDebt": 240
   },
@@ -67,7 +67,9 @@
   "platform_obligations": {
     "cpuid": 125,
     "control-register": 52,
+    "lidt": 10,
     "portIO": 338,
+    "lgdt": 7,
     "sti": 373,
     "cli": 299,
     "rdmsr": 191,
@@ -75,13 +77,15 @@
     "saveFlags": 274,
     "stac": 74,
     "clac": 101,
+    "sgdt": 5,
     "invlpg": 6,
     "swapgs": 4,
+    "sidt": 1,
     "cmpxchg16b": 2
   },
   "tcb_reasons": {
     "target": 66,
-    "unsupported": 557,
+    "unsupported": 409,
     "implicit-width": 57,
     "operands": 64,
     "alternatives": 110,
@@ -91,12 +95,12 @@
     "sti": 2,
     "empty-other": 2
   },
-  "certificates": 168,
+  "certificates": 172,
   "residual_comparison": {
-    "previous": 1207,
-    "current": 907,
-    "removed": 300,
-    "base": "7f9b649"
+    "previous": 907,
+    "current": 884,
+    "removed": 23,
+    "base": "0bd3b59"
   },
   "callee_obligations": {
     "edges": 1631,

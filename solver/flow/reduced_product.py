@@ -237,7 +237,7 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
         intrinsic = TOTAL_INTRINSIC.fullmatch(name or "")
         if intrinsic:
             width = int(intrinsic[2])
-            if intrinsic[1] == "ctpop":
+            if intrinsic[1] in ("ctpop", "bitreverse", "bswap"):
                 if len(ins["args"]) != 1:
                     return None
                 value = read(env, ins["args"][0], width)
@@ -245,7 +245,19 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                     return None
                 a = value.clip(width)
                 varying = a.varying_bits()
-                return Span((a.lo & ~varying).bit_count(), (a.lo | varying).bit_count())
+                must, may = a.lo & ~varying, a.lo | varying
+                if intrinsic[1] == "ctpop":
+                    return Span(must.bit_count(), may.bit_count())
+                if intrinsic[1] == "bswap" and width % 16:
+                    return None
+
+                # Both permutations preserve bit inclusion irrespective of numeric order.
+                def reverse(x):
+                    if intrinsic[1] == "bitreverse":
+                        return int(f"{x:0{width}b}"[::-1], 2)
+                    return int.from_bytes(x.to_bytes(width // 8, "little"), "big")
+
+                return Span(reverse(must), reverse(may))
             if intrinsic[1] in ("umin", "umax", "smin", "smax") or intrinsic[1].endswith(".sat"):
                 if len(ins["args"]) != 2:
                     return None
@@ -282,8 +294,7 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                 if hi < 0:
                     return Span(lo + 2 * sign, hi + 2 * sign)
                 return Span(0, 2 * sign - 1)
-            if (intrinsic[1] != "bswap" or width % 16 == 0) and all(
-                    read(env, arg, width) for arg in ins["args"]):
+            if all(read(env, arg, width) for arg in ins["args"]):
                 return WORD
     if "pointer_bits" in ins:
         src, dst = (int(extract.iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))

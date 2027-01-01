@@ -991,6 +991,33 @@ theorem Span.population_sound {b : Bound} (w : Nat) (hx : fit x b) :
     have eq := congrArg (fun n : Nat => n.testBit i) (mayOnes_sound masked)
     simpa [maskU, List.mem_range.mp hi, bit] using eq
 
+/-- Group reversal permutes bit positions, so reverse the required and
+possible ones separately. Numeric endpoints need not give the extrema. -/
+def Span.reversed (s : Span) (k n : Nat) : Span :=
+  ⟨reverseGroups k s.mustOnes n, reverseGroups k s.mayOnes n⟩
+
+theorem Span.reversed_sound {s : Span} {k n : Nat} (hk : 0 < k) (hw : k * n ≤ w)
+    (hx : s.has (maskU w x)) :
+    (s.reversed k n).has (reverseGroups k x n) := by
+  apply Constraint.bounds_sound (c := .bits (reverseGroups k s.mustOnes n)
+    (reverseGroups k s.mayOnes n))
+  constructor <;> apply Nat.eq_of_testBit_eq <;> intro b
+  all_goals
+    have hi := Nat.mod_lt b hk
+    rw [← Nat.div_add_mod b k, Nat.testBit_and, reverseGroups_bit _ _ _ _ _ hi,
+      reverseGroups_bit _ _ _ _ _ hi]
+    by_cases h : b / k < n
+    · have pred : n - 1 < n := Nat.sub_lt (Nat.zero_lt_of_lt h) (by decide)
+      have lt := Nat.mul_le_mul_left k (Nat.succ_le_of_lt (Nat.lt_of_le_of_lt
+        (Nat.sub_le _ (b / k)) pred))
+      rw [Nat.mul_succ] at lt
+      have inside : k * (n - 1 - b / k) + b % k < w := by omega
+      let bit := fun y : Nat => y.testBit (k * (n - 1 - b / k) + b % k)
+      first
+      | simpa [bit, maskU, inside, h] using congrArg bit (mustOnes_sound hx)
+      | simpa [bit, maskU, inside, h] using congrArg bit (mayOnes_sound hx)
+    · simp [h]
+
 private def trailingCount (w x : Nat) : Nat :=
   ((List.range w).find? x.testBit).getD w
 
@@ -1056,6 +1083,13 @@ theorem Span.trailingZeros_sound {s : Span} {flag : Int} {v : Scalar}
 
 def scalarTransfer (e : Env) (w : Nat) (op : ScalarOp) (args : List Val) : Value :=
   match op, args with
+  | .reverse kind, [u] => do
+    let a ← read e w u
+    let s := clip w a
+    return some (match kind with
+      | .bits => s.reversed 1 w
+      | .bytes => s.reversed 8 (w / 8))
+  | .reverse _, _ => none
   | .count kind, [u, .int _ flag] => do
     let a ← read e w u
     let s := clip w a
@@ -1267,6 +1301,16 @@ theorem scalarTransfer_sound {op : ScalarOp} {args : List Val} {xs : List Scalar
     ∃ x, v = .word x ∧ fit x b := by
   unfold scalarTransfer at fact
   split at fact
+  · rename_i kind _
+    simp [Option.bind_eq_some_iff] at fact
+    obtain ⟨_, hu, rfl⟩ := fact
+    obtain ⟨_, eu, fu⟩ := operand h hu
+    simp [List.mapM_cons, eu] at inputs
+    subst xs
+    cases kind <;> cases run
+    · exact ⟨_, rfl, Span.reversed_sound (by decide) (by simp) (clip_sound fu w)⟩
+    · exact ⟨_, rfl, Span.reversed_sound (by decide) (Nat.mul_div_le w 8) (clip_sound fu w)⟩
+  · contradiction
   · rename_i kind _ bits flag
     simp [guard, failure, Option.bind_eq_some_iff] at fact
     obtain ⟨a, hu, ok, result⟩ := fact

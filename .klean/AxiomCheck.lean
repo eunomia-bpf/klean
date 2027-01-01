@@ -111,6 +111,7 @@ import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
 import Solver.EndToEnd.SerialTrace
 import Solver.Machine.Device.PolledReplay
+import Solver.Machine.Device.PolledStream
 import Solver.Machine.Device.ReadyPrefix
 import Solver.EndToEnd.TranslatedBlock
 import Solver.EndToEnd.SyscallEntry
@@ -706,6 +707,10 @@ open Lean
     ``Klean.Llvm.ScalarOp.propagate,
     ``Klean.Llvm.ScalarOp.abs_poison,
     ``Klean.Llvm.Effect.next_scalar,
+    ``Solver.Machine.Bus.read_queue,
+    ``Solver.Machine.Bus.read_success_empty_queue,
+    ``Solver.Machine.Bus.pending_read_fails,
+    ``Solver.Machine.Bus.read_iff_nondeterministic,
     ``Solver.Machine.Bus.read_iff,
     ``Solver.Machine.Bus.drain_valid,
     ``Solver.Machine.DMA.flush_queue,
@@ -1340,6 +1345,12 @@ open Lean
     ``Solver.Machine.PolledOutput.replay_generated,
     ``Solver.Machine.PolledOutput.replay_iff,
     ``Solver.Machine.PolledOutput.replay_execute,
+    ``Solver.Machine.PolledOutput.sample_poll,
+    ``Solver.Machine.PolledOutput.Stream.feed_append,
+    ``Solver.Machine.PolledOutput.Stream.checkChunks_eq,
+    ``Solver.Machine.PolledOutput.Stream.check_trace,
+    ``Solver.Machine.PolledOutput.Stream.check_iff,
+    ``Solver.Machine.PolledOutput.Stream.check_execute,
     ``Solver.Machine.PolledOutput.ReadyPrefix.countP_le_of_ready_le,
     ``Solver.Machine.PolledOutput.ReadyPrefix.observed_prefix,
     ``Solver.Machine.PolledOutput.ReadyPrefix.observed_strict,
@@ -1403,6 +1414,7 @@ open Lean
     ``Solver.EndToEnd.LinkedPointer.batch,
     ``Solver.EndToEnd.LinkedPointer.Receipt.bounded,
     ``Solver.EndToEnd.LinkedPointer.batchBounds,
+    ``Solver.EndToEnd.LinkedWrites.Store.step,
     ``Solver.EndToEnd.LinkedWrites.Action.frame,
     ``Solver.EndToEnd.LinkedWrites.footprint_length,
     ``Solver.EndToEnd.LinkedWrites.execution,
@@ -1439,6 +1451,9 @@ open Lean
     ``Klean.Llvm.Reduced.range_sound,
     ``Klean.Llvm.Reduced.Span.productWithin_sound,
     ``Klean.Llvm.Reduced.scaleBound_sound,
+    ``Klean.Llvm.Reduced.covers_sound,
+    ``Klean.Llvm.Reduced.executions,
+    ``Klean.Llvm.Reduced.composeWith,
     ``Klean.Llvm.Reduced.prefixes,
     ``Klean.Llvm.Reduced.compose,
     ``Klean.Llvm.symbolicGlobal_ne_null,
@@ -1575,6 +1590,9 @@ run_meta do
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
     ``Solver.CallGraph.ReadOnly.discharge,
+    ``Solver.CallGraph.LinkedDispatch.loadAt,
+    ``Solver.CallGraph.LinkedDispatch.resolve,
+    ``Solver.CallGraph.LinkedDispatch.Resolved.invoke,
     ``Solver.CallGraph.ownership,
     ``Solver.CallGraph.Budget.Code.lookup_image,
     ``Solver.CallGraph.Budget.erasure,
@@ -1648,6 +1666,8 @@ run_meta do
     ``Solver.CallGraph.Returns.supplies,
     ``Solver.CallGraph.Returns.selected,
     ``Solver.CallGraph.Returns.stable,
+    ``Solver.CallGraph.Returns.accepts,
+    ``Solver.CallGraph.Returns.implements,
     ``Solver.CallGraph.Returns.linked]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
@@ -1676,6 +1696,9 @@ run_meta do
     ``Solver.EndToEnd.WritePath.sent,
     ``Solver.EndToEnd.WritePath.replay,
     ``Solver.EndToEnd.WritePath.trapped,
+    ``Solver.EndToEnd.WritePath.SameBufferMapping.fills,
+    ``Solver.EndToEnd.WritePath.SameBufferMapping.read,
+    ``Solver.EndToEnd.WritePath.returned_buffer,
     ``Solver.EndToEnd.WritePath.roundtrip]
   let bad := Klean.badAxiomsOf (← getEnv) cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"

@@ -6,6 +6,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "solver/flow"))
 import forward
 import reduced_product as rp
+import ashr
 import bitwise
 import extrema
 import guard_bounds
@@ -394,6 +395,7 @@ def calls():
 
 
 if __name__ == "__main__":
+    ashr.main()
     bitwise.main()
     extrema.main()
     guard_bounds.main()

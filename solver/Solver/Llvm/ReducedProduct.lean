@@ -399,12 +399,64 @@ theorem Span.productWithin_sound {a b : Span} (hx : a.has x) (hy : b.has y) (w :
     exact ⟨Nat.mul_le_mul hx.1 hy.1, upper⟩
   · trivial
 
+/-- The unsigned endpoints can have different signs. For a negative
+word, shift its complement as an unsigned number and complement back.
+This reverses the choice of count for each negative endpoint. -/
+def Span.ashr (a counts : Span) (w : Nat) : Span :=
+  let top := 2^w - 1
+  let sign := 2^(w-1)
+  ⟨if a.lo < sign then a.lo / 2^counts.hi else top - (top - a.lo) / 2^counts.lo,
+   if a.hi < sign then a.hi / 2^counts.lo else top - (top - a.hi) / 2^counts.hi⟩
+
+private theorem mask_fdiv_neg {d : Nat} (lt : x < 2^w) (pos : 0 < d) :
+    mask w (Int.fdiv ((x : Int) - 2^w) d) = 2^w - 1 - (2^w - 1 - x) / d := by
+  let n := 2^w - 1 - x
+  have p : 0 < (2^w : Nat) := Nat.pow_pos (by decide)
+  have small : n / d < 2^w := Nat.lt_of_le_of_lt (Nat.div_le_self _ _) (by unfold n; omega)
+  have eq : (x : Int) - 2^w = Int.negSucc n := by
+    rw [Int.negSucc_eq, show (2^w : Int) = ↑(2^w : Nat) by simp]
+    unfold n
+    omega
+  have dp := Int.ofNat_lt.mpr pos
+  rw [eq, Int.fdiv_eq_ediv_of_nonneg _ (Int.le_of_lt dp), Int.negSucc_ediv _ dp]
+  change mask w (-((↑n : Int) / ↑d + 1)) = _
+  rw [Int.ofNat_ediv_ofNat, ← Int.negSucc_eq, mask,
+      show (2^w : Int) = ↑(2^w : Nat) by simp, Int.negSucc_emod _ (Int.ofNat_lt.mpr p),
+      Int.emod_eq_of_lt (Int.natCast_nonneg _) (Int.ofNat_lt.mpr small)]
+  change _ = 2^w - 1 - n / d
+  omega
+
+private theorem Span.ashr_sound {a b : Span} (hx : a.has x) (hy : b.has y) (lt : x < 2^w) :
+    (a.ashr b w).has (mask w (Int.fdiv (signedOf w x) (2^y))) := by
+  have pow : (Span.mk (2^b.lo) (2^b.hi)).has (2^y) :=
+    ⟨Nat.pow_le_pow_right (by decide) hy.1, Nat.pow_le_pow_right (by decide) hy.2⟩
+  have pos : 0 < 2^b.lo := Nat.pow_pos (by decide)
+  rw [signedOf, show (2^y : Int) = ↑(2^y : Nat) by simp]
+  split
+  · have small := Nat.lt_of_le_of_lt (Nat.div_le_self x (2^y)) lt
+    rw [Int.fdiv_eq_ediv_of_nonneg _ (Int.natCast_nonneg _), Int.ofNat_ediv_ofNat,
+        Address.mask_of_lt small]
+    have h := quotient_sound hx pow pos
+    have down := Nat.div_le_self x (2^y)
+    have := Nat.div_le_self (2^w - 1 - a.hi) (2^b.hi)
+    simp only [has, quotient, ashr, Word] at *
+    split <;> split <;> omega
+  · rw [mask_fdiv_neg lt (Nat.pow_pos (by decide))]
+    have inv : (Span.mk (2^w - 1 - a.hi) (2^w - 1 - a.lo)).has (2^w - 1 - x) :=
+      ⟨Nat.sub_le_sub_left hx.2 _, Nat.sub_le_sub_left hx.1 _⟩
+    have h := quotient_sound inv pow pos
+    have down := Nat.div_le_self (2^w - 1 - x) (2^y)
+    have := Nat.div_le_self a.lo (2^b.hi)
+    simp only [has, quotient, ashr, Word] at *
+    split <;> split <;> omega
+
 /-- Refine an already defined result. Guard shift counts before computing
 powers, and reverse the count endpoints for unsigned right shifts. -/
 def scaleBound (op : BinOp) (w : Nat) (a b : Span) : Bound :=
   match op with
   | .mul => a.productWithin b w
   | .shl => if b.lo ≤ b.hi ∧ b.hi < w then a.productWithin ⟨2^b.lo, 2^b.hi⟩ w else none
+  | .ashr => if b.lo ≤ b.hi ∧ b.hi < w then some (a.ashr b w) else none
   | .lshr => if b.lo ≤ b.hi ∧ b.hi < w then some ⟨a.lo / 2^b.hi, a.hi / 2^b.lo⟩ else none
   | _ => none
 
@@ -422,6 +474,11 @@ theorem scaleBound_sound {op : BinOp} {fl : Flags} {a b : Span} {z : Word}
     · exact Span.productWithin_sound hx
         ⟨Nat.pow_le_pow_right (by decide : 0 < 2) hy.1,
          Nat.pow_le_pow_right (by decide : 0 < 2) hy.2⟩ w
+    · trivial
+  case ashr =>
+    simp only [scaleBound]
+    split
+    · exact Span.ashr_sound hx hy (Nat.mod_lt _ (Nat.pow_pos (by decide)))
     · trivial
   case lshr =>
     simp only [scaleBound]
@@ -1228,6 +1285,15 @@ def covers (src : Value) (dst : Bound) : Bool :=
   | some (some s), some d => decide (d.lo ≤ s.lo ∧ s.hi ≤ d.hi)
   | _, _ => false
 
+theorem covers_sound {src : Value} {dst : Bound} {v : Option Scalar}
+    (ok : covers src dst = true) (h : satisfies v src) : satisfies v (some dst) := by
+  cases src with
+  | none => cases dst <;> contradiction
+  | some b =>
+    obtain ⟨z, hz, fz⟩ := h
+    refine ⟨z, hz, ?_⟩
+    cases b <;> cases dst <;> simp [covers, fit, Span.has, Word] at ok fz ⊢ <;> omega
+
 def subset (src dst : Env) := dst.all fun p => covers (lookup src p.1) p.2
 
 theorem subset_sound {dst : Env} (h : Holds r e) (ok : subset e dst = true) :
@@ -1240,15 +1306,7 @@ theorem subset_sound {dst : Env} (h : Holds r e) (ok : subset e dst = true) :
     have eq : p.1 = m := by simpa using (List.find?_some (p := fun a : String × Bound => a.1 == m) found)
     have sub := List.all_eq_true.mp ok p (List.mem_of_find?_eq_some found)
     subst m
-    have hs := h p.1
-    cases src : lookup e p.1 with
-    | none => simp [src, covers] at sub
-    | some b =>
-      rw [src] at hs
-      obtain ⟨z, hz, fz⟩ := hs
-      refine ⟨z, hz, ?_⟩
-      cases b <;> cases hd : p.2 <;>
-        simp [src, hd, covers, fit, Span.has, Word] at sub fz ⊢ <;> omega
+    exact covers_sound sub (h p.1)
 
 structure Cut where
   pred : String
@@ -1753,25 +1811,46 @@ private theorem arbitrary_sound {rest : List Stmt} (v : Scalar)
   · rw [empty.2.2.1]
     trivial
 
-inductive Prefix (table : Table) : Fn → Nat → Control → Prop where
-  | start {fn : Fn} {f : Frame} : Dispatch.entry fn (.running f) → Prefix table fn 0 (.running f)
+/-- A separately checked implementation may supply a successful return.
+The relation describes actual returns independently of any proposed range. -/
+abbrev Imports := String → Scalar → Prop
+
+def noImports : Imports := fun _ _ => False
+
+inductive Execution (table : Table) (imports : Imports) : Fn → Nat → Control → Prop where
+  | start {fn : Fn} {f : Frame} : Dispatch.entry fn (.running f) → Execution table imports fn 0 (.running f)
   | arbitrary {fn : Fn} {n : Nat} {f : Frame} {st : Stmt} {rest : List Stmt} (v : Scalar) :
-      Prefix table fn n (.running f) → f.block.body = st :: rest →
+      Execution table imports fn n (.running f) → f.block.body = st :: rest →
       arbitraryResult st.body = true →
-      Prefix table fn (n+1) (resume f rest (f.rt.bindResult st.result v))
-  | tau {fn : Fn} {n : Nat} {f : Frame} {resolve : Resolve} {u : Control} : Prefix table fn n (.running f) →
-      next resolve f = .tau u → Prefix table fn (n+1) u
-  | ret {fn : Fn} {n : Nat} {f : Frame} {resolve : Resolve} {v : Scalar} : Prefix table fn n (.running f) →
-      next resolve f = .ret v → Prefix table fn (n+1) (.halted v)
+      Execution table imports fn (n+1) (resume f rest (f.rt.bindResult st.result v))
+  | tau {fn : Fn} {n : Nat} {f : Frame} {resolve : Resolve} {u : Control} :
+      Execution table imports fn n (.running f) → next resolve f = .tau u → Execution table imports fn (n+1) u
+  | ret {fn : Fn} {n : Nat} {f : Frame} {resolve : Resolve} {v : Scalar} :
+      Execution table imports fn n (.running f) → next resolve f = .ret v → Execution table imports fn (n+1) (.halted v)
   | vis {fn : Fn} {n : Nat} {f : Frame} {resolve : Resolve}
       {req : EffectRequest} {k : EffectResponse → Control} (res : EffectResponse) :
-      Prefix table fn n (.running f) →
-      next resolve f = .vis req k → external table req → Prefix table fn (n+1) (k res)
+      Execution table imports fn n (.running f) →
+      next resolve f = .vis req k → external table req → Execution table imports fn (n+1) (k res)
   | call {fn : Fn} {n : Nat} {f : Frame} {resolve : Resolve}
       {name : String} {k : EffectResponse → Control} {row : Row} {m : Nat} {v : Scalar} :
-      Prefix table fn n (.running f) →
+      Execution table imports fn n (.running f) →
       next resolve f = .vis (.call name) k → target table name = some row →
-      Prefix table row.fn m (.halted v) → Prefix table fn (n+m+1) (k (response v))
+      Execution table imports row.fn m (.halted v) → Execution table imports fn (n+m+1) (k (response v))
+  | imported {fn : Fn} {n : Nat} {f : Frame} {resolve : Resolve}
+      {name : String} {k : EffectResponse → Control} {v : Scalar} :
+      Execution table imports fn n (.running f) →
+      next resolve f = .vis (.call name) k → imports name v →
+      Execution table imports fn (n+1) (k (response v))
+
+/-- The ordinary prefix relation has no separately supplied calls. -/
+abbrev Prefix (table : Table) := Execution table noImports
+
+namespace Prefix
+export Execution (start arbitrary tau ret vis call)
+end Prefix
+
+def Implements (table : Table) (imports : Imports) : Prop :=
+  ∀ name v, imports name v → ∃ row, target table name = some row ∧ satisfies (some v) row.post
 
 def checkTable (table : Table) : Bool :=
   table.all fun row => checkPlan row.fn (row.plan table)
@@ -1800,12 +1879,13 @@ private theorem callFits {row callee : Row} {name : String} {v : Scalar}
       exact ⟨x, rfl, fitx⟩
   · cases v <;> simp [response, replyFits, summary, Row.plan, found, le]
 
-theorem prefixes (ok : checkTable table = true) :
-    ∀ row n, row ∈ table → ∀ u, Prefix table row.fn n u → Inv row.fn (row.plan table) u := by
+theorem executions {imports : Imports} (ok : checkTable table = true)
+    (impl : Implements table imports) :
+    ∀ row n, row ∈ table → ∀ u, Execution table imports row.fn n u → Inv row.fn (row.plan table) u := by
   apply Solver.CallGraph.bottomUp Row.rank
   intro row n prior shorter mem u run
   have checked := List.all_eq_true.mp ok row mem
-  have progress {m f} (lt : m < n) (path : Prefix table row.fn m (.running f)) (resolve) :=
+  have progress {m f} (lt : m < n) (path : Execution table imports row.fn m (.running f)) (resolve) :=
     next_sound resolve checked (.inl rfl) (shorter row rfl m lt mem _ path)
   cases run with
   | start entry => exact init_sound checked entry
@@ -1823,6 +1903,11 @@ theorem prefixes (ok : checkTable table = true) :
     have out := progress (by omega) path resolve
     rw [step] at out
     exact out res (externalFits free res)
+  | @imported _ m f resolve name k v path step result =>
+    have out := progress (by omega) path resolve
+    rw [step] at out
+    obtain ⟨callee, found, fits⟩ := impl name v result
+    exact out _ (callFits found (fun _ => fits))
   | @call _ m f resolve name k callee j v path step found child =>
     have out := progress (by omega) path resolve
     rw [step] at out
@@ -1834,18 +1919,28 @@ theorem prefixes (ok : checkTable table = true) :
       · exact (shorter callee eq j (by omega) inside _ child)
     exact out _ (callFits found result)
 
+theorem prefixes (ok : checkTable table = true) :
+    ∀ row n, row ∈ table → ∀ u, Prefix table row.fn n u → Inv row.fn (row.plan table) u :=
+  executions ok (fun _ _ h => False.elim h)
+
 /-- Same selector contract on the hardware machine, plus a second proof
 covering returning calls on the supplied SSA bodies and arbitrary replies
 for every other external effect. -/
-def Certified (fn : Fn) (table : Table) : Prop :=
-  Dispatch.Verified fn false ∧ ∀ n u, Prefix table fn n u → Dispatch.safe u
+def Certified (fn : Fn) (table : Table) (imports : Imports := noImports) : Prop :=
+  Dispatch.Verified fn false ∧ ∀ n u, Execution table imports fn n u → Dispatch.safe u
 
-theorem compose {root : Row} {rest : Table}
-    (checked : (root.selectors && checkTable (root :: rest)) = true) :
-    Certified root.fn (root :: rest) := by
+theorem composeWith {root : Row} {rest : Table} {imports : Imports}
+    (checked : (root.selectors && checkTable (root :: rest)) = true)
+    (impl : Implements (root :: rest) imports) :
+    Certified root.fn (root :: rest) imports := by
   obtain ⟨required, ok⟩ := Bool.and_eq_true_iff.mp checked
   have mem : root ∈ root :: rest := List.mem_cons_self
   exact ⟨verifiedPlan (List.all_eq_true.mp ok root mem) (.inl rfl) required,
-    fun n u run => safe (cs := root.plan (root :: rest)) required (prefixes ok root n mem u run)⟩
+    fun n u run => safe (cs := root.plan (root :: rest)) required (executions ok impl root n mem u run)⟩
+
+theorem compose {root : Row} {rest : Table}
+    (checked : (root.selectors && checkTable (root :: rest)) = true) :
+    Certified root.fn (root :: rest) :=
+  composeWith checked (fun _ _ h => False.elim h)
 
 end Klean.Llvm.Reduced

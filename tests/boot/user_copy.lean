@@ -26,6 +26,23 @@ example : observe ⟨{ source with table := fun _ => none }, dest⟩ 2 =
     (0, some 4095, 91, 42, 8) := by decide +kernel
 example : observe ⟨source, { dest with permit := fun _ pa => pa != 42 }⟩ 2 =
     (1, some 8192, 31, 42, 8) := by decide +kernel
+-- Both sides deny the second byte: the source VA faults, the first byte
+-- stays, and the mapped third byte is never reached.
+private def source3 : Window :=
+  { source with table := fun v => if v.addr == 4095 then some 31 else
+      if v.addr == 4096 then some 8 else if v.addr == 4097 then some 33 else none }
+
+private def dest3 : Window :=
+  { dest with table := fun v => if v.addr == 8191 then some 91 else
+      if v.addr == 8192 then some 42 else if v.addr == 8193 then some 99 else none }
+
+private def bothDenied : Request :=
+  ⟨{ source3 with permit := fun _ pa => pa != 8 },
+    { dest3 with permit := fun _ pa => pa != 42 }⟩
+
+example : (fun r => (r.done, r.fault, r.ram 91, r.ram 42, r.ram 99))
+    (run bothDenied initial 3) = (1, some 4096, 31, 42, 99) := by decide +kernel
+example : observe bothDenied 0 = (0, none, 91, 42, 8) := by decide +kernel
 
 private def stale : Window :=
   { source with cache := fun v => if v.addr == 4096 then some 73 else none }

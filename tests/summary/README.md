@@ -76,6 +76,15 @@ in [1, 31]. Its caller uses that value as a shift count and its remainder
 modulo 32 as a nonzero divisor. The separate `remainder` function returns
 a value in [0, 31], enough to justify a shift even for an arbitrary dividend.
 
+For arithmetic right shifts, replay chooses the shift count for each
+unsigned endpoint independently. Larger counts move nonnegative words
+toward zero and negative words toward minus one. For example, shifting
+the eight-bit interval `[124,131]` by one or two places gives unsigned
+bounds `[31,224]`. Both extremes use a shift of two. The checker still
+requires every count to be below the width and leaves `ashr exact`
+unproved. Run `python3 tests/summary/ashr.py` to check all legal interval
+pairs at widths one through five and replay the call certificates.
+
 For AND, OR and XOR, the bits above the highest difference between
 interval endpoints are fixed. Every lower bit may vary, even if the
 endpoints agree on it. AND intersects the required and possible masks
@@ -103,6 +112,24 @@ its own selectors is unproved. Only a row checking its own selectors can
 earn dispatch credit. The recursive rule uses `Solver.CallGraph.bottomUp`.
 A lower rank supplies a complete proof. At the same rank only a strictly
 shorter execution can supply a result. A higher rank gives no value fact.
+
+## Indirect return ranges
+
+`klean-solve flow scc --dispatch` also checks callers that need results
+from immutable callback tables. Each indirect SSA register gets a separate
+interval spanning every candidate's successful returns. Lean checks that
+the interface covers every target and that the caller's cutpoints hold
+after the response crosses the 64-bit effect interface. Each invocation
+can select a different target.
+
+The JSON field `symbolic_dispatch.return_ranges` records the bounds before
+conversion, keyed by register. A null upper bound means any defined word.
+These callers count separately from `dispatch.ClosedForProperty`. The proof
+uses symbolic imports and leaves physical table binding open.
+
+Run `python3 -m unittest tests/callgraph/test_indirect_targets.py` to replay
+a divisor in [1, 32] and a shift count in [0, 31] in the same caller. The
+test also checks zero, excessive shifts, poison and mutable alternatives.
 
 ## Scope of the count
 

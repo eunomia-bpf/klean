@@ -117,16 +117,33 @@ private def graph : Graph := .fork 2
            (.leaf 1 ⟨12, 0, 4, [.result], [], [.result]⟩))
   (.leaf 2 ⟨13, 1, 5, [], [.known 4 ⟨[0, 1], [], [0, 1]⟩], [.result]⟩)
 
-private def result (i : Nat) (v : Val) : Body :=
+private def result (i : Nat) (v : Val) (lo := 0) (hi := 1) : Body :=
   let fn : Fn := { name := "value", params := [], ret := .i 8, blocks := [⟨"entry", [], .ret (some v)⟩] }
-  ⟨i, i + 11, ⟨fn, [], 0, some (some ⟨0, 1⟩), false⟩, []⟩
+  ⟨i, i + 11, ⟨fn, [], 0, some (some ⟨lo, hi⟩), false⟩, []⟩
 
 private def both : Group graph :=
   ⟨2, 4, ⟨[0, 1], [], [0, 1]⟩,
-   [⟨result 0 (.int 8 0), Returns.verified (by decide +kernel)⟩,
-    ⟨result 1 (.int 8 1), Returns.verified (by decide +kernel)⟩]⟩
+   [⟨result 0 (.int 8 0) 0 0, Returns.verified (by decide +kernel)⟩,
+    ⟨result 1 (.int 8 1) 1 1, Returns.verified (by decide +kernel)⟩]⟩
 
-private def imports : List (Route graph) := [⟨"fp", both, supplies (by decide +kernel)⟩]
+private def route : Route graph := ⟨"fp", both, supplies (by decide +kernel)⟩
+
+private def imports := [route]
+
+-- Both endpoints must be covered by the interface found under this register.
+example : (interface route).post = some (some ⟨0, 1⟩) := by decide +kernel
+example : route.check [{ interface route with post := Reduced.exactWord 0 }] = false := by decide +kernel
+example : route.check [{ interface route with post := Reduced.exactWord 1 }] = false := by decide +kernel
+example : route.check [interface { route with register := "other" }] = false := by decide +kernel
+
+-- A successful callee return really resumes the caller with that response.
+example {rows fn n f resolve k j a m v}
+    (run : Reduced.Execution rows (replies imports) fn n (.running f))
+    (step : Effect.next resolve f = .vis (.call (portFor "fp")) k)
+    (mem : j ∈ both.slots.targets) (found : both.lookup j = some a)
+    (child : Reduced.Prefix a.rows a.root.fn m (.halted v)) :
+    Reduced.Execution rows (replies imports) fn (n + 1) (k (Reduced.response v)) :=
+  accepts (route := route) List.mem_cons_self run step mem found child
 
 private def caller : Fn :=
   let call : Call := { callee := .indirect (.reg "fp"), args := [], ret := some (.i 8) }
@@ -137,6 +154,8 @@ private def caller : Fn :=
 example : Linked imports caller [] := linked (by decide +kernel)
 example : checkLinked (g := graph) [] caller [] = false := by decide +kernel
 example : checkLinked imports { caller with name := port } [] = false := by decide +kernel
+example : checkLinked imports { caller with name := portFor "fp" } [] = false := by decide +kernel
+example : checkLinked imports (link imports caller) [] = false := by decide +kernel
 example : (result 0 .poison).check graph = false := by decide +kernel
 example : (result 0 (.int 8 2)).check graph = false := by decide +kernel
 example : ({ result 0 (.int 8 1) with implementation := 12 }).check graph = false := by

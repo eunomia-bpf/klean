@@ -304,6 +304,12 @@ def category(row):
     return "balanced, entry requirement" if req else "balanced, no requirement"
 
 
+def handler(row):
+    """A summarized function that can serve as an interrupt handler: entered
+    with the counter at zero and no nonzero net change on any return."""
+    return "summary" in row and row["summary"][0] == 0 and bool(row["summary"][2]) \
+        and all(d == 0 for d in row["summary"][2])
+
 def integer(n):
     return str(n) if n >= 0 else f"({n})"
 
@@ -419,6 +425,8 @@ def main():
         active_categories=dict(Counter(map(category, active))),
         without_assumed_callees=sum(not r["open"] for r in certified),
         active_without_assumed_callees=sum(not r["open"] for r in active),
+        interrupt_handlers=sum(handler(r) for r in certified),
+        interrupt_handlers_without_assumed_callees=sum(handler(r) and not r["open"] for r in certified),
         unsummarized=dict(Counter(r["reason"] for r in defined if "summary" not in r)),
         rejected_roots=rejected, replayed=not args.propose_only)
     if args.json:

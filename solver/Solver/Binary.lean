@@ -1,4 +1,5 @@
 import Solver.Binary.Artifact
+import Solver.Binary.LinkedJumpTable
 import Solver.Binary.MemLoop
 import Solver.Binary.SyscallStub
 

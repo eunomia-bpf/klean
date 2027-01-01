@@ -52,6 +52,13 @@ class Span:
             return self
         return Span(0, min(self.hi, divisor.hi - 1))
 
+    def divisible_by(self, divisor):
+        """The caller has already excluded zero divisors and signed overflow."""
+        return (self.lo == self.hi == 0 or
+                (divisor.lo == divisor.hi and
+                 (abs(divisor.lo) == 1 or
+                  (self.lo == self.hi and self.lo % divisor.lo == 0))))
+
     def magnitude(self):
         """Absolute bounds of a signed interval with a uniform sign."""
         return Span(-self.hi, -self.lo) if self.hi < 0 else self
@@ -131,12 +138,14 @@ def binary(op, flags, width, left, right):
             return WORD
     if op in ("udiv", "urem") and 0 < b.lo <= b.hi:
         if op == "udiv":
-            if flags.get("exact"):
+            if flags.get("exact") and not a.divisible_by(b):
                 return None
             return Span(a.lo // b.hi, a.hi // b.lo)
         return a.remainder(b)
-    if op in ("sdiv", "srem") and (op == "srem" or not flags.get("exact")):
+    if op in ("sdiv", "srem"):
         if (y.lo > 0 or y.hi < 0) and (y.hi < -1 or y.lo > -1 or x.lo > -sign):
+            if op == "sdiv" and flags.get("exact") and not x.divisible_by(y):
+                return None
             if x.lo < 0 <= x.hi:
                 return WORD
             u, v = x.magnitude(), y.magnitude()

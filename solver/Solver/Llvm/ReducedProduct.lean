@@ -151,6 +151,24 @@ def shiftOK (op : BinOp) (fl : Flags) (m : Nat) (b : Span) : Bool :=
     | .lshr | .ashr => !fl.exact
     | _ => false
 
+/-- Check divisibility over the entire product of two integer intervals.
+Zero and unit cases allow one varying operand. Checking just the endpoints
+of a wider interval would miss inexact divisions in its interior. -/
+def exactDivOK (p q : Int × Int) : Bool :=
+  decide ((p.1 = 0 ∧ p.2 = 0) ∨
+    (q.1 = q.2 ∧ (q.1 = 1 ∨ q.1 = -1 ∨ (p.1 = p.2 ∧ p.1.tmod q.1 = 0))))
+
+theorem exactDivOK_sound {p q : Int × Int} {u v : Int}
+    (hu : p.1 ≤ u ∧ u ≤ p.2) (hv : q.1 ≤ v ∧ v ≤ q.2)
+    (ok : exactDivOK p q = true) : u.tmod v = 0 := by
+  unfold exactDivOK at ok
+  rcases of_decide_eq_true ok with zero | ⟨singleton, unit | neg | pair⟩
+  · simp [show u = 0 by omega]
+  · simp [show v = 1 by omega]
+  · simp [show v = -1 by omega]
+  · rw [show u = p.1 by omega, show v = q.1 by omega]
+    exact pair.2
+
 /-- Endpoint tests are performed on the masked operands. A signed quotient
 or remainder must also exclude the minimum divided by minus one. -/
 def rangeOK (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Bool :=
@@ -158,9 +176,10 @@ def rangeOK (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Bool :=
   let q := signedSpan m b
   let sign : Nat := 2^(m-1)
   match op with
-  | .udiv | .urem => decide (0 < b.lo) && (op == .urem || !fl.exact)
+  | .udiv | .urem => decide (0 < b.lo) &&
+    (op == .urem || !fl.exact || exactDivOK (a.lo, a.hi) (b.lo, b.hi))
   | .sdiv | .srem =>
-    (op == .srem || !fl.exact) && decide ((0 < q.1 ∨ q.2 < 0) ∧
+    (op == .srem || !fl.exact || exactDivOK p q) && decide ((0 < q.1 ∨ q.2 < 0) ∧
       (q.2 < -1 ∨ -1 < q.1 ∨ -(sign : Int) < p.1))
   | .sub => (!fl.nuw || decide (b.hi ≤ a.lo)) && (!fl.nsw ||
     decide (-(sign : Int) ≤ p.1 - q.2 ∧ p.2 - q.1 < sign))
@@ -181,7 +200,13 @@ theorem range_sound {op : BinOp} {fl : Flags} {a b : Span}
   cases op <;> simp [rangeOK] at ok
   case udiv =>
     have nz : y % 2^w ≠ 0 := by omega
-    simp [evalBinop, nz, ok.2.resolve_left (by decide)]
+    rcases ok.2 with (bad | plain) | div
+    · contradiction
+    · simp [evalBinop, nz, plain]
+    · have rem := exactDivOK_sound (u := ↑(x % 2^w)) (v := ↑(y % 2^w))
+        (by simpa only [Int.ofNat_le] using hx) (by simpa only [Int.ofNat_le] using hy) div
+      rw [← Int.ofNat_tmod] at rem
+      simp [evalBinop, nz, Int.ofNat_inj.mp rem]
   case urem =>
     have nz : y % 2^w ≠ 0 := by omega
     simp [evalBinop, nz]
@@ -189,7 +214,10 @@ theorem range_sound {op : BinOp} {fl : Flags} {a b : Span}
     have nz : signedOf w (y % 2^w) ≠ 0 := by omega
     have no : ¬(signedOf w (x % 2^w) = -(2^(w-1) : Int) ∧
         signedOf w (y % 2^w) = -1) := by omega
-    simp [evalBinop, nz, no, ok.1.resolve_left (by decide)]
+    rcases ok.1 with (bad | plain) | div
+    · contradiction
+    · simp [evalBinop, nz, no, plain]
+    · simp [evalBinop, nz, no, exactDivOK_sound sx sy div]
   case srem =>
     have nz : signedOf w (y % 2^w) ≠ 0 := by omega
     have no : ¬(signedOf w (x % 2^w) = -(2^(w-1) : Int) ∧

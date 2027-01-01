@@ -11,6 +11,7 @@ import addition
 import bitwise
 import extrema
 import equality_guard
+import exact_division
 import funnel
 import leading_zeros
 import guard_bounds
@@ -411,6 +412,7 @@ if __name__ == "__main__":
     bitwise.main()
     extrema.main()
     equality_guard.main()
+    exact_division.main()
     funnel.main()
     leading_zeros.main()
     guard_bounds.main()

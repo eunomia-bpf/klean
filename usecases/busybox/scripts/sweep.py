@@ -229,6 +229,8 @@ def summary(report):
     }
     if fetch := report["function_relocations"].get("code_fetch"):
         properties["Provider code fetch through installed function slots"] = fetch["tiers"]
+    if joint := report["dispatch_table"].get("installed_fetch"):
+        properties["Dispatch slots in the same memory as installed imports"] = joint["tiers"]
     tiers = ("Extracted", "LocallyCertified", "ConditionallyMachineVerified", "ClosedForProperty")
     print("Property", *tiers, sep="\t")
     for prop, values in properties.items():

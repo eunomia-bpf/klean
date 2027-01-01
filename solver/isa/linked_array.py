@@ -156,7 +156,12 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             "      List.map_cons, List.map_nil, List.cons_append, List.nil_append, List.all_cons,",
             "      List.all_nil, Mapping.segment, File.segment_size] <;> decide +kernel) installedSlots",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``installedFetch do "
-            'throwError "installed import fetch audit failed"']
+            'throwError "installed import fetch audit failed"',
+            "theorem joint : JointFetch binary Provider.binary image Provider.image providerBias "
+            f"seg{text} arrayObject destinations bindings :=",
+            "  jointFetch installedFetch stableFetch",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``joint do "
+            'throwError "joint function fetch audit failed"']
 
     def extend(client, rows):
         if client != elf.data:
@@ -173,7 +178,6 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             "  installed checked (by decide +kernel)",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``installedSlots do "
             'throwError "import installation audit failed"',
-            *fetch,
             "theorem stableLoad : Preserved binary Provider.binary image arrayObject destinations bindings :=",
             "  preserved indexedLoad checked (by decide +kernel)",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stableLoad do "
@@ -183,6 +187,7 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             f"  preservedCode stableLoad ok{text} mem{text} (by decide +kernel)",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stableFetch do "
             'throwError "relocated function fetch audit failed"',
+            *fetch,
             "end Client", ""])
 
     relocations = imports.replay(image, provider, work, expected, extend=extend)
@@ -206,4 +211,9 @@ def replay_with_imports(image, ir, name, provider, work, expected):
         property="x86 fetch through each relocated array slot agrees with the executable file bytes",
         theorem="Solver.Certificate.LinkedArray.preservedCode",
         unit="array slot", relocation_count=len(relocations["entries"]), tiers=table["tiers"].copy())
+    if fetch:
+        table["installed_fetch"] = dict(
+            property="dispatch and installed import fetches agree with both files in the same memory",
+            theorem="Solver.Certificate.LinkedArray.jointFetch", provider_bias=bias,
+            unit="array slot", relocation_count=len(relocations["entries"]), tiers=table["tiers"].copy())
     return table, relocations

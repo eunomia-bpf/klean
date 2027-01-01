@@ -65,6 +65,11 @@ def check(work):
     assert imports["installation"]["tiers"]["ClosedForProperty"] == 2
     assert imports["installation"]["theorem"] == "Solver.Certificate.LinkedArray.installed"
     fetch = imports["code_fetch"]
+    joint = table["installed_fetch"]
+    assert joint["theorem"] == "Solver.Certificate.LinkedArray.jointFetch"
+    assert joint["tiers"] == table["tiers"]
+    assert joint["provider_bias"] == fetch["provider_bias"]
+    assert joint["relocation_count"] == len(imports["entries"])
     assert fetch["tiers"] == imports["tiers"]
     assert fetch["theorem"] == "Solver.Certificate.LinkedArray.fetched"
     assert fetch["provider_bias"] >= max(va + size for va, _, size, _ in loads.values()) + 32768
@@ -82,6 +87,25 @@ def check(work):
         code += (f"example : checkSlots [{{ row0 with site := {a} }}, {{ row1 with site := {b} }}] "
                  f"= {str(ok).lower()} := by decide +kernel\n")
     code += "example : checkSlots [{ row0 with site := 2^64 - 7 }] = false := by decide +kernel\n"
+    # Both paths below use this exact store, with the proposed bindings reversed.
+    code += (
+        "def installedMemory (prior : X86.Mem) := install (Solver.EndToEnd.LinkedPointer.store\n"
+        "  (joined image Provider.image providerBias) prior) (BitVec.ofNat 64 providerBias) [row1, row0]\n")
+    for i, target in enumerate(targets):
+        size = target["size"]
+        _, pos, _ = arrays.pointers.locate(loads, target["addr"], size)
+        receipt = f"(joint.dispatch prior [row1, row0] (List.Perm.swap _ _ []) {i} (by decide +kernel))"
+        pc = (f"(layout arrayObject.addr destinations.length).load "
+              f"(Solver.EndToEnd.LinkedBlock.mirror (installedMemory prior)) {i}")
+        code += (f"example (prior : X86.Mem) : {pc} = {target['addr']} := "
+                 f"{receipt}.1.trans (by decide +kernel)\n")
+        for off, n in [(0, size), (size - 1, 1)]:
+            code += (
+                "example (prior : X86.Mem) :\n"
+                f"    Solver.Isa.Jit.Expansion.X64.fetch (installedMemory prior) "
+                f"(BitVec.ofNat 64 ({pc}) + {off}) {n} = {list(elf.data[pos + off:pos + off + n])} :=\n"
+                f"  ({receipt}.2 {off} {n} (by decide +kernel)).trans (by decide +kernel)\n")
+
     # Check the actual qword values independently, with the first site written last.
     bias = 0x100000
     data = provider.read_bytes()
@@ -98,11 +122,10 @@ def check(work):
         for off, n in [(0, 1), (size - 1, 1), (0, size)]:
             code += (
                 "example (prior : X86.Mem) :\n"
-                "    let m := install (Solver.EndToEnd.LinkedPointer.store\n"
-                "      (joined image Provider.image providerBias) prior) (BitVec.ofNat 64 providerBias) [row1, row0]\n"
+                "    let m := installedMemory prior\n"
                 f"    Solver.Isa.Jit.Expansion.X64.fetch m (m.readSize .q {row['site']} + {off}) {n} "
                 f"= {list(data[pos + off:pos + off + n])} :=\n"
-                f"  (installedFetch.fetch row{i} (by simp [bindings]) Provider.seg{seg} match{i} prior\n"
+                f"  (joint.imports.fetch row{i} (by simp [bindings]) Provider.seg{seg} match{i} prior\n"
                 f"    [row1, row0] (List.Perm.swap _ _ []) {off} {n} (by decide +kernel)).trans (by decide +kernel)\n")
 
     # Modify the last write to touch only the final, distinct destination.
@@ -129,7 +152,9 @@ def check(work):
     last = max(loads, key=lambda i: loads[i][0])
     struct.pack_into("<Q", full, phoff + stride * last + 40, 2**64 - loads[last][0])
     image.write_bytes(full)
-    _, old = arrays.replay_with_imports(image, work, "choices", provider, work, ["left", "right"])
+    fallback, old = arrays.replay_with_imports(image, work, "choices", provider, work, ["left", "right"])
+    assert "installed_fetch" not in fallback
+    assert fallback["code_fetch"] == table["code_fetch"]
     assert old["installation"] == imports["installation"] and "code_fetch" not in old
 
 

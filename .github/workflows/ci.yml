@@ -75,6 +75,8 @@ jobs:
         run: lake env lean tests/flow/check.lean
       - name: Linked image entry composition
         run: lake env lean -DwarningAsError=true tests/boot/check.lean
+      - name: Staged entry through address translation
+        run: lake env lean -DwarningAsError=true tests/boot/stages.lean
       - name: Compile and attack C examples
         run: |
           bash c/falsify.sh c/bounds.c c/harness_bounds.c /tmp/klean-bounds

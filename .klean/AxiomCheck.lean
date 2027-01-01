@@ -12,6 +12,7 @@ import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
 import Solver.EndToEnd.CallFrame
 import Solver.EndToEnd.Boot
+import Solver.EndToEnd.Stages
 import Solver.Flow
 import Solver.EndToEnd.Flow
 import Solver.FlowCheck
@@ -160,6 +161,15 @@ open Lean
     ``Solver.EndToEnd.Boot.reach_split,
     ``Solver.EndToEnd.Boot.boot_safety,
     ``Solver.EndToEnd.Boot.elf_boot_safety,
+    ``Solver.EndToEnd.Stages.Visible.fetch_eq,
+    ``Solver.EndToEnd.Stages.visible_identity,
+    ``Solver.EndToEnd.Stages.fetchVia_identity,
+    ``Solver.EndToEnd.Stages.visible_of_mapped,
+    ``Solver.EndToEnd.Stages.checkFrom_entry,
+    ``Solver.EndToEnd.Stages.Runs.physical,
+    ``Solver.EndToEnd.Stages.reach_split,
+    ``Solver.EndToEnd.Stages.stage_safety,
+    ``Solver.EndToEnd.Stages.handover,
     ``Solver.Core.CpuRule.view,
     ``Solver.Core.CpuRule.refine,
     ``Solver.Core.CpuRule.refine_steps,

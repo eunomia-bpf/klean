@@ -3,7 +3,10 @@
 A declarative pack names the actions: `acquire` adds one to a counter,
 `release` subtracts one and `requires` needs it to be positive. Nesting is
 allowed. Other constant additions to a global counter declared by the pack
-are weighted actions; any other uncovered write to it leaves no summary. For every function the search proposes an entry requirement, a peak,
+are weighted actions; any other uncovered write to it leaves no summary. So does
+an LLVM instruction other than a load that names such a counter, since it may
+write it or let its address escape. Writes through a pointer obtained elsewhere
+remain part of the premise below. For every function the search proposes an entry requirement, a peak,
 the alternative net changes and the net heights of each block. Lean checks
 all of them on the projected call graph (`Solver.Resource.check`).
 
@@ -84,6 +87,20 @@ def update(site, selector, bound, flags):
     return None
 
 
+def exposes(line, names):
+    """A non-assembly instruction, other than a load, naming one of the globals."""
+    line = line.strip()
+    if line.startswith((";", "#")) or extract.INLINE_ASM.search(line):
+        return False
+    if re.match(rf"(?:%{extract.SYMBOL}\s*=\s*)?load\s", line):
+        return False
+    return any(names_global(line, n) for n in names)
+
+
+def names_global(text, name):
+    return re.search(rf"@{re.escape(name)}(?![A-Za-z0-9_.$-])", text)
+
+
 def scan(unit, path, rules, resource, flags=0):
     """Keep the control flow, the ordered counter actions and the direct calls."""
     bound = counters(rules, resource)
@@ -97,6 +114,10 @@ def scan(unit, path, rules, resource, flags=0):
         cfg = flow.cfg_of_fn(fn)
         if not labels or len(labels) != cfg["n"]:
             row["reason"] = "unsupported control flow"
+            yield row
+            continue
+        if any(exposes(line, bound) for line in fn["body"]):
+            row["reason"] = "unmodeled counter update"
             yield row
             continue
         blocks = []
@@ -131,7 +152,7 @@ def scan(unit, path, rules, resource, flags=0):
                         break
                     acts += [(a, 1) for a in found]
                 elif "site" in ins:
-                    if any(o.endswith(" @" + n) for o in ins["site"]["operands"] for n in bound):
+                    if any(names_global(o, n) for o in ins["site"]["operands"] for n in bound):
                         found = update(ins["site"], selector, bound, flags)
                         if found is None:
                             row["reason"] = "unmodeled counter update"

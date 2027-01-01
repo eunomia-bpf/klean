@@ -128,12 +128,35 @@ def report(image, elf, digest, obj, targets):
                            ClosedForProperty=n))
 
 
+def load_end(data, loads):
+    """Use p_memsz so the proposed placement also leaves room for zero fill."""
+    off, = struct.unpack_from("<Q", data, 32)
+    stride, = struct.unpack_from("<H", data, 54)
+    return max(va + struct.unpack_from("<Q", data, off + i * stride + 40)[0]
+               for i, (va, _, _, _) in loads.items())
+
+
 def replay_with_imports(image, ir, name, provider, work, expected):
     """Reuse the client load map and the actual import receipts in one proof."""
     elf = Elf(image.resolve())
     digest, names = initializer(ir, name)
     loads, _ = pointers.load_map(elf.data, elf.path)
     obj, targets, text, body = array_body(elf, loads, name, names)
+    library = provider.read_bytes()
+    mappings, _ = pointers.load_map(library, provider)
+    bias = (load_end(elf.data, loads) + 4095) // 4096 * 4096
+    fetch = []
+    if bias + load_end(library, mappings) <= 2**64:
+        # The address is only a proposal. Recheck the entire shifted image in Lean.
+        fetch = [
+            f"def providerBias : Nat := {bias}",
+            "theorem installedFetch : Fetched binary Provider.binary image Provider.image providerBias bindings :=",
+            "  fetched parsed Provider.parsed (by",
+            "    simp only [check, joined, image, Provider.image, segments, Provider.segments,",
+            "      List.map_cons, List.map_nil, List.cons_append, List.nil_append, List.all_cons,",
+            "      List.all_nil, Mapping.segment, File.segment_size] <;> decide +kernel) installedSlots",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``installedFetch do "
+            'throwError "installed import fetch audit failed"']
 
     def extend(client, rows):
         if client != elf.data:
@@ -150,6 +173,7 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             "  installed checked (by decide +kernel)",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``installedSlots do "
             'throwError "import installation audit failed"',
+            *fetch,
             "theorem stableLoad : Preserved binary Provider.binary image arrayObject destinations bindings :=",
             "  preserved indexedLoad checked (by decide +kernel)",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stableLoad do "
@@ -162,10 +186,17 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             "end Client", ""])
 
     relocations = imports.replay(image, provider, work, expected, extend=extend)
+    if provider.read_bytes() != library:
+        raise ValueError("provider changed during array replay")
     relocations["installation"] = dict(
         property="each slot reads its biased provider entry after any ordering of all listed writes",
         theorem="Solver.Certificate.LinkedArray.installed",
         unit="function relocation slot", tiers=relocations["tiers"].copy())
+    if fetch:
+        relocations["code_fetch"] = dict(
+            property="fetch through each installed slot agrees with the shifted provider's file bytes",
+            theorem="Solver.Certificate.LinkedArray.fetched", provider_bias=bias,
+            unit="function relocation slot", tiers=relocations["tiers"].copy())
     table = report(image, elf, digest, obj, targets)
     table["preservation"] = dict(
         property="indexed loads after arbitrary eight-byte writes at checked function relocation sites",

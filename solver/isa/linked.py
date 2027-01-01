@@ -34,9 +34,10 @@ def inventory(elf):
 
 
 def propose(elf, ranges, path):
-    # The disassembler proposes widths, never operands or the semantics.
+    # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
+    jumps = {}
     with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:
             cols = line.split("\t")
@@ -44,38 +45,49 @@ def propose(elf, ranges, path):
                 addr = int(cols[0][:-1], 16)
                 insns[addr] = bytes.fromhex(cols[1])
                 words = cols[2].split()
+                if len(words) > 1 and words[0] == "jmp":
+                    try:
+                        jumps[addr] = int(words[1], 16)
+                    except ValueError:
+                        pass  # Indirect operand.
                 if words and words[0] in ("in", "out", "inb", "inw", "inl", "outb", "outw", "outl"):
                     ports[addr] = insns[addr]
         if proc.wait():
             raise ValueError("disassembly failed")
     proposals = {}
+    whole = {}
     with path.open("w") as out:
         for pc, size in sorted(ranges):
             end = pc + size
             addr = pc
             parts = []
-            branched = False
+            internal = branched = False
+            prefix = None
             while addr < end and (part := insns.get(addr)):
+                internal |= addr in jumps and pc <= jumps[addr] < end
                 parts.append(part)
                 addr += len(part)
                 # A conditional edge may skip an earlier return or jump.
                 branched |= (0x70 <= part[0] <= 0x7f or
                              (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
-                if not branched and part[0] in (0xc3, 0xe9, 0xeb):
-                    break
-            # Without an earlier branch the property ends at the first transfer, so
-            # later bytes of the symbol are outside it.
-            if (parts and parts[-1][0] in (0xc3, 0xe9, 0xeb)
-                    and (addr == end or not branched and addr < end)):
-                print(pc, *map(len, parts), file=out)
-                proposals[pc, size] = parts
+                if (prefix is None and part[0] in (0xc3, 0xe9, 0xeb)
+                        and (addr == end or not branched and addr < end)):
+                    prefix = len(parts)
+            # Preserve the first-transfer prefix for existing properties.
+            # Range bounds always use the entire symbol.
+            if internal and addr == end:
+                print("range", pc, *map(len, parts), file=out)
+                whole[pc, size] = parts
+            if prefix is not None:
+                print(pc, *map(len, parts[:prefix]), file=out)
+                proposals[pc, size] = parts[:prefix]
     # TEST AL, imm8 followed by a short backward JE. Lean recovers both
     # instructions and the mask from the loaded segment.
     gates = {pc: raw[1] for pc, raw in insns.items()
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, ports, gates
+    return proposals, whole, ports, gates
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -186,7 +198,7 @@ def replay(elf, work, *, ports_only=False):
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, ports, gates = propose(elf, ranges, spans)
+    proposals, whole, ports, gates = propose(elf, ranges, spans)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -206,6 +218,7 @@ def replay(elf, work, *, ports_only=False):
         checked[pc, sum(map(len, parts))].append(size)
     rows = []
     writes = {}
+    ranked = {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
@@ -216,6 +229,12 @@ def replay(elf, work, *, ports_only=False):
             pc, (kind, (detail, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
+            if kind == "range":
+                key = pc, len(raw)
+                if whole.pop(key) != parts or key in ranked:
+                    raise ValueError("inconsistent range proposal")
+                ranked[key] = detail, chunks
+                continue
             key = pc, checked[pc, len(raw)].pop(0)
             if kind == "writes":
                 if proposals[key] != parts or key in writes:
@@ -254,7 +273,8 @@ def replay(elf, work, *, ports_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
-    write_report = replay_writes(elf, work, ranges, writes)
+    write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
+    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     port_report, exchanges = replay_ports(elf, work, ports, gates)
     instruction_fetch, port_report["translated"], interleaved = translated.replay(
@@ -265,6 +285,7 @@ def replay(elf, work, *, ports_only=False):
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
+                  range_bound=range_report,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -285,18 +306,26 @@ def replay(elf, work, *, ports_only=False):
     return report
 
 
-def replay_writes(elf, work, ranges, candidates):
+def replay_symbols(elf, work, ranges, candidates, *, bounds):
+    """Bind symbol claims to their executable mapping and symbol-table entry."""
+    if bounds:
+        module, stem, label = "LinkedRange", "RangeBounds", "rangeBound"
+        prop = "Sequential step bound through internal direct jumps to RET or external JMP"
+    else:
+        module, stem, label = "LinkedWrites", "Writes", "writes"
+        prop = "Sequential data write footprints through return or direct jump"
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
     _, symbols = pointers.inventory(raw, {})
-    proof = work / "Writes.lean"
+    audit = "range" if bounds else "store"
+    proof = work / f"{stem}.lean"
     rows = []
     with proof.open("w") as out:
-        print("import Solver.EndToEnd.LinkedWrites\nimport Solver.AxiomGate",
-              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedWrites",
+        print(f"import Solver.EndToEnd.{module}\nimport Solver.AxiomGate",
+              f"open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.{module}",
               "noncomputable section", "set_option maxHeartbeats 0",
               "set_option maxRecDepth 8192", *header, sep="\n", file=out)
-        for key, (stores, chunks) in candidates.items():
+        for key, (values, chunks) in candidates.items():
             pc, extent = key
             size = sum(map(len, chunks))
             text = pointers.locate(loads, pc, size)
@@ -304,25 +333,37 @@ def replay_writes(elf, work, ranges, candidates):
                 continue
             segment, off, _ = text
             table, slot = symbols[key]
-            name = f"writes{len(rows)}"
+            name = f"{label}{len(rows)}"
+            if bounds:
+                claim = values[0]
+                details = dict(ranks=values, steps=claim)
+            else:
+                claim = extent
+                details = dict(stores=values)
+                if size < extent:
+                    details["extent"] = extent
             print(f"theorem {name} : Receipt binary image ⟨{table}, {slot}, {pc}, "
-                  f"{chunks}, {stores}, {extent}⟩ := replay parsed ok{segment} mem{segment} "
+                  f"{chunks}, {values}, {claim}⟩ := replay parsed ok{segment} mem{segment} "
                   "(by decide +kernel)", file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
-                  'throwError "store audit failed"', file=out)
-            prefix = dict(extent=extent) if size < extent else {}
-            rows.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]), **prefix,
+                  f'throwError "{audit} audit failed"', file=out)
+            rows.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]),
                              table=table, symbol=slot, offset=off, widths=list(map(len, chunks)),
-                             stores=stores, bytes=raw[off:off+size].hex(), theorem=name, residual=[]))
+                             bytes=raw[off:off+size].hex(), theorem=name, residual=[], **details))
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
-    receipts = work / "writes.jsonl"
+    receipts = work / ("range-bounds.jsonl" if bounds else "writes.jsonl")
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
-    return dict(property="Sequential data write footprints through return or direct jump",
-                unit="distinct nonempty STT_FUNC range", receipts_sha256=digest(receipts),
-                proof_sha256=digest(proof), store_widths=Counter(w for r in rows for w in r["stores"]),
-                tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
-                           ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+    report = dict(property=prop, unit="distinct nonempty STT_FUNC range",
+                  receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+                  tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
+                             ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+    if bounds:
+        report["unit"] += " containing an internal direct jump"
+        report["largest"] = max((r["steps"] for r in rows), default=0)
+    else:
+        report["store_widths"] = Counter(w for r in rows for w in r["stores"])
+    return report
 
 
 if __name__ == "__main__":

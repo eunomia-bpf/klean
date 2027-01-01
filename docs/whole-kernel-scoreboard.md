@@ -33,7 +33,8 @@ inline assembly inventories.
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
-| [Step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,739 | 2,739 | 2,739 |
+| [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,739 | 2,739 | 2,739 |
+| [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -110,11 +111,28 @@ which can step until they exit. The bound covers 2,307 straight-line and 432
 conditional ranges, at most 172 instructions in this build. Conditional
 ranges with a backward or self edge receive no bound.
 
-The scope ends at the first RET or unconditional direct JMP, including
+The first-transfer check ends at the first RET or unconditional direct JMP, including
 a possible terminal fault. The destination has no implied contract.
 This sequential result excludes concurrent interference, translation,
 runtime patching, boot reachability, successful return and source
 correspondence. No SSA or inline site receives credit from a matching name.
+
+The separate `range_bound` check covers 80 whole symbols containing internal
+direct jumps, out of 6,906 proposed partitions with such jumps. Lean checks
+the executable mapping, symbol extent and instruction bytes. From the entry,
+each ordinary successor, both conditional successors and every internal
+direct jump must reach a checked boundary with a smaller positive rank.
+A zero rank can only occur off the entry path. The selected processor
+preserves the loaded store and can step until RET or an out-of-range JMP,
+including possible terminal faults. The largest entry rank is 55. The same
+sequential execution limits apply.
+
+Of these 80 ranges, 26 lacked a first-transfer bound, 51 had a conditional
+graph bound and three had a prefix bound. The counts overlap. A separate
+traversal of LLVM disassembly found 125 internal jumps reachable from the
+entry across 77 ranges, including backward jumps in 22 ranges. The other
+three contain internal jumps only outside the entry path. This traversal
+counts graph paths without testing flag feasibility.
 
 ### Linked scalar store footprints
 
@@ -661,6 +679,24 @@ open, so no site gains a conditional or closed result. WBINVD and VERW
 stay residual because their effect on caches and CPU buffers is not
 modelled.
 
+The same family reads the ES, DS, FS and GS selectors into a 32-bit
+register, which zero-extends to 64 bits. The selector is an external
+response. This covers 16 further sites, measured after the counts in the
+tables above: on the same site stream they move from `IsaContractDebt` to
+the system interface and leave 343 `PrivAsmTCB` sites. Segment loads stay
+residual. No site gains a conditional or closed result.
+
+### String moves
+
+The assembly command also accepts the single-element `movsb`, `movsw`,
+`movsl` and `movsq` interface with RDI and RSI tied to early-clobber
+outputs. Four `movsb` and `movsw` sites in `memcpy_fromio` and
+`memcpy_toio` leave `IsaContractDebt`, taking the full-stream `PrivAsmTCB`
+from 359 to 355 in a separate run without the selector changes above.
+The certificate covers either direction flag on the virtual byte view. Device behaviour, fault delivery
+and binary binding remain premises. The sweep tables above were not
+re-measured for this change.
+
 ## Reproduce
 
 Set SOURCE and BUILD to the existing Linux source and build directories.
@@ -694,6 +730,12 @@ The shadow summary also records the digests of the input image,
 paths and theorem names. Its SHA-256 is
 `71c8289079aa43df1c36151198a7336e03d45f7b03bf0090486c08dcf8883401`.
 `summary.json` also records the digest of `LinkedReplay.lean`.
+The sweep reports range-exit bounds under `linked.range_bound`. The standalone
+command emits `RangeBounds.lean` and `range-bounds.jsonl` with offsets,
+symbol slots, widths, bytes, per-instruction ranks and entry bounds. The
+receipt SHA-256 is
+`c777056ce43f9bc59c86a31de7597f86c129d62ab8917fa5219bf17d275e8d66`.
+
 The sweep exposes scalar store footprints under `linked.writes`. The
 standalone report uses `writes`. The ordered store widths in `writes.jsonl`
 are checked in `Writes.lean`. The receipt SHA-256 is

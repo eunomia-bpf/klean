@@ -10,9 +10,43 @@ ROOT = Path(__file__).resolve().parents[2]
 SOLVE = ROOT / ".lake/build/bin/klean-solve"
 
 
+def check_range_bounds(work):
+    source, elf, out = work / "jumps.S", work / "jumps", work / "bounds"
+    cases = {
+        "backward": "jmp 2f; 1: ret; 2: xor %eax,%eax; jmp 1b",
+        "split": "test %edi,%edi; je 1f; jmp 2f; 1: inc %eax; 2: jmp backward",
+        "skip_cycle": "jmp 2f; 1: jmp 1b; 2: ret",
+        "self_loop": "1: jmp 1b",
+        "cycle": "1: test %eax,%eax; je 2f; jmp 1b; 2: ret",
+        "unaligned": "jmp 1f+1; 1: movl $1,%eax; ret",
+    }
+    source.write_text(".text\n.globl backward\n" + "".join(
+        f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
+        for name, body in cases.items()))
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,backward", source, "-o", elf],
+                   check=True)
+    result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
+                                     cwd=ROOT, text=True)
+    report = json.loads(result)["range_bound"]
+    assert report["tiers"] == dict(Extracted=6, LocallyCertified=3,
+                                   ConditionallyMachineVerified=3, ClosedForProperty=3)
+    rows = [json.loads(line) for line in (out / "range-bounds.jsonl").read_text().splitlines()]
+    assert {row["symbols"][0]: row["ranks"] for row in rows} == {
+        "backward": [4, 1, 3, 2], "split": [4, 3, 2, 2, 1], "skip_cycle": [2, 0, 1]}
+    assert all(row["steps"] == row["ranks"][0] for row in rows)
+    # Forge a rank that fails to decrease on the first jump.
+    bad = work / "BadRank.lean"
+    proof = (out / "RangeBounds.lean").read_text()
+    bad.write_text(proof.replace("[4, 1, 3, 2], 4", "[4, 1, 4, 2], 4"))
+    rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        check_range_bounds(work)
         elf = work / "image"
         source = work / "ranges.S"
         transfers = []

@@ -60,4 +60,14 @@ example : altered 4 [0x48, 0x01, 0xd0] = false := by decide +kernel -- wrong bas
 example : altered 5 [0xff, 0xe1] = false := by decide +kernel -- wrong target
 example : Control.accept 4096 21 body = false := by decide +kernel
 
+-- With a nonzero upper half, CMP EAX sees zero while the SIB uses
+-- 2^32. The short branch therefore cannot bound the table access.
+private def plan := (recognize 4096 body).get (by decide +kernel)
+private def input (index : X86.Val) := ({rip := 4096} : X86.Cpu).setReg .q .rax index
+
+example : ¬plan.fits (input (2^32)) := by unfold Dispatch.fits; decide +kernel
+example : X86.Cc.a.eval (plan.flags (input (2^32))) = false := by decide +kernel
+example : plan.cost (input 2) = 6 ∧ plan.cost (input 3) = 2 := by decide +kernel
+example : plan.target (input 3) = other.1.toUInt64.toBitVec := by decide +kernel
+
 end Guarded

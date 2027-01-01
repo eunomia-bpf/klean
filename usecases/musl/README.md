@@ -19,10 +19,13 @@ usecases/musl/scripts/fetch-and-verify.sh "$target"
 The offline smoke runs the same checkers on seven freestanding functions.
 It includes a missing release, a syscall interface and two byte buffers.
 A byte copy closes access ordering while retaining a load assumption for
-the defined-store property. The smoke also links a freestanding assembly
-leaf as an executable and a shared object. Reversing the load into a
-store removes its receipt in each case. A relocation into the code
-window fails replay. A duplicate source definition prevents pairing.
+the defined-store property. The smoke also links eight assembly entries
+as a freestanding executable and a shared object. Changing a loop load
+to a store removes the loop, tail caller and direct caller receipts in
+each image. A store on one branch, a clobbered return slot pointer,
+a store after a call and an indirect jump stay open. A relocation into code fails replay.
+A duplicate source definition prevents pairing.
+
 The full command checks the archive before unpacking, configures an
 out-of-tree build with `CC=clang CFLAGS="-g -fno-discard-value-names"` and
 `--disable-static`, then builds `lib/libc.so`. Clang's `-MJ` fragments
@@ -45,33 +48,48 @@ assembly records, per-property receipts and the full gap inventory.
 
 ## Linked bytes
 
-The sweep measured **74 LinkedBinaryClosed** among 1,840 distinct
-function entry addresses in `.text` on the unmodified shared object.
-The SHA-256 was
+The linked sweep measured **207 LinkedBinaryClosed** among 1,840
+distinct function entry addresses in `.text` on the unmodified shared
+object with SHA-256
 `cf328dd024800c022991f639ee914b5c3da0cd071dba9d7d851f0a12b899f752`.
-The property is preservation of the ISA data memory and an upper bound
-on instruction steps through the first near return, including a faulting
-return. Of the 74 entries, 21 consist of a return, 52 take two steps and
-one takes three. Aliases share an entry. The 30 standalone assembly
-inputs are listed with their object symbols in `linked.assembly_symbols`.
-One such entry, `__tlsdesc_static`, closes with a load and return.
-The copy, fill and syscall routines remain open.
+The common property allows a data-memory change only by a quadword
+push at the current stack pointer minus eight. It holds for every
+finite instruction prefix through the outer near return, including a
+faulting return. An invocation that has yet to return can take another
+checked step. The stronger rows below overlap.
 
 | Linked property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 |---|---:|---:|---:|---:|
-| Memory preservation and step bound | 1,840 | 74 | 74 | 74 |
+| Writes confined to quadword pushes | 1,840 | 207 | 207 | 207 |
+| Data memory unchanged | 1,840 | 185 | 185 | 185 |
+| Data memory unchanged and bounded steps | 1,840 | 74 | 74 | 74 |
 
-The sweep pairs 69 of these entries with read-only SSA definitions.
-All 69 source digests agree with the read-only receipts. For any
-relation on SSA physical memory and ISA data memory, a selected CPU
-step on the SSA side and any instruction prefix on the linked side
-preserve that relation. This compares memory effects only. Other CPUs
-and devices can still change memory. The 69 are included in the 74.
-Three entries have ambiguous local names and two lack a matching
-read-only definition.
+The 74 bounded leaves retain the original proof. Of these, 21 take
+one step, 52 take two and one takes three. Graph replay adds 111
+read-only entries and 22 entries allowing pushes. Of those 22, 19
+have direct calls in the checked graph. Each caller includes its
+callee bytes and the continuation after the call. Both successors
+of a conditional transfer must close. A back edge reuses the invariant
+at its destination. This proves safety even for an unbounded loop.
 
-To run linked replay with the existing SSA snapshot, use GNU readelf
-and the built solver. Omit both snapshot options for binary-only checks.
+The 30 standalone assembly inputs are listed with their object symbols
+in `linked.assembly_symbols`. The same checker closes `__tlsdesc_static`
+as a bounded leaf and `__tlsdesc_dynamic` with pushes. Copy, fill and
+syscall routines remain open. Aliases at one address count once.
+
+The sweep pairs **145** read-only entries with unambiguous emitted SSA
+definitions, including 69 leaves and 76 graphs. Examples include
+`memcmp`, `strcmp`, `strlen` and `wcslen`. Of these pairs, 140 match
+the exact definition digests of the reference read-only search. Five
+more pass direct replay after lowering integral pointer casts that the
+reference search skips. Each pair proves that a selected CPU step on
+the SSA side and any linked instruction prefix preserve any relation
+on SSA physical memory and ISA data memory. This compares memory
+effects only. Other CPUs and devices can still change memory. Entries
+allowing pushes receive no read-only pairing credit.
+
+To run linked replay with the existing SSA snapshot, use GNU readelf,
+objdump and the built solver. Omit both snapshot options for binary-only checks.
 
 ```sh
 .lake/build/bin/klean-solve asm --linked "$target/build/lib/libc.so" \
@@ -85,17 +103,22 @@ relative, 15 global-data and 6 jump-slot relocations avoid executable
 bytes. Their values can vary arbitrarily. This proves no resolution
 policy for a dynamic linker. The proof does not follow PLT calls.
 
-The reader supplies the file projection and symbol addresses. Lean
-rechecks each concrete byte window and rank in the kernel, audits the
-theorem, and proves it applies to every accepted layout with that
-projection. File I/O, symbol attribution and the digest are outside the
-kernel. The sequential machine fetches from the loaded code mapping
-and runs x86 instructions with arbitrary initial ISA data memory. A
-forward simulation tracks both memories and remaining instructions.
-It excludes concurrent patching and does not establish address
+The reader supplies the file projection and symbol addresses. The
+disassembler proposes instruction lengths. Lean fetches executable
+windows, decodes them, checks the graph in the kernel, audits each
+theorem and proves it applies to every accepted layout with those
+windows. Each graph receipt records runtime PCs, byte slices and the
+call context. Leaf receipts retain 14 bytes of decoder lookahead.
+File I/O, symbol attribution and the digest are outside the kernel.
+
+The sequential machine uses a fixed code mapping and arbitrary initial
+ISA data memory. A direct call pushes its real continuation. The callee
+must preserve that word and the stack pointer up to its return. Direct
+tail jumps can cross symbols. Further nested calls, unresolved indirect
+targets and unsupported instructions stay open. The push property
+does not prove stack allocation, stack-pointer balance, address
 translation, fault freedom, return-target validity or C equivalence.
-The 14 trailing bytes in each receipt are decoder lookahead. Regions
-without that executable lookahead stay open.
+Concurrent code patching is outside the execution semantics.
 
 ## Forward SSA replay
 

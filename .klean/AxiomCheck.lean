@@ -1246,7 +1246,14 @@ open Lean
     ``Solver.Binary.Family.sound,
     ``Solver.Binary.realized,
     ``Solver.Binary.certify,
-    ``Solver.Binary.lifted]
+    ``Solver.Binary.lifted,
+    ``Solver.Certificate.LinkedFlow.scalar_frame,
+    ``Solver.Certificate.LinkedFlow.advance,
+    ``Solver.Certificate.LinkedFlow.progress,
+    ``Solver.Certificate.LinkedFlow.sound,
+    ``Solver.Certificate.LinkedFlow.bound,
+    ``Solver.Certificate.LinkedFlow.verified,
+    ``Solver.Certificate.LinkedRead.flowPaired]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} binary statements)"

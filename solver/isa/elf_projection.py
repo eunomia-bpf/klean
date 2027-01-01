@@ -39,7 +39,7 @@ def entries(path):
 # File paths and symbol strings do not enter the generated declarations.
 # Search only selects which concrete byte lists to send to the kernel.
 DRIVER = r"""
-import Solver.Certificate.LinkedImage
+import Solver.Certificate.LinkedFlow
 import Solver.AxiomGate
 open Lean Elab Command Solver.Certificate.LinkedImage Solver.Certificate.LinkedLeaf
 set_option maxRecDepth 100000
@@ -51,20 +51,52 @@ run_cmd do
   let some l := layout file bias | throwError "unsupported ELF layout"
   unless valid l (fun _ => 0) do throwError "invalid relocation footprint"
   IO.println ("slots " ++ toString (l.slots.map Slot.kind))
+  let widths := "WIDTHS".toUTF8
+  let width := fun pc => if pc < BASE + bias then 0 else
+    (widths[pc - (BASE + bias)]?.getD 65).toNat - 65
   let mut count := 0
   for (addr, extent) in (ENTRIES : Array (Nat × Nat)) do
     let pc := addr + bias
-    let some (rank, bs) := discover l pc extent | continue
     let name := Name.mkSimple s!"cert_{count}"
     let ident := mkIdent name
-    elabCommand (← `(theorem $ident : Solver.Certificate.LinkedImage.Verified
-      $(quote addr) $(quote bias) ($(quote (bs.map UInt8.toNat)).map UInt8.ofNat) $(quote rank) :=
-      Solver.Certificate.LinkedImage.verified (by decide +kernel)))
+    if let some (rank, bs) := discover l pc extent then
+      elabCommand (← `(theorem $ident : Solver.Certificate.LinkedImage.Verified
+        $(quote addr) $(quote bias) ($(quote (bs.map UInt8.toNat)).map UInt8.ofNat) $(quote rank) :=
+        Solver.Certificate.LinkedImage.verified (by decide +kernel)))
+      IO.println s!"leaf {addr} {rank} {bs}"
+    else
+      let some (stack, g) := Solver.Certificate.LinkedFlow.discover l width pc extent widths.size
+        | continue
+      let rows := g.map fun ((a, ctx), bs) => (a, ctx, bs.map UInt8.toNat)
+      elabCommand (← `(theorem $ident : Solver.Certificate.LinkedFlow.Verified
+        $(quote addr) $(quote bias) (Solver.Certificate.LinkedFlow.codeOf $(quote rows))
+        $(quote stack) := Solver.Certificate.LinkedFlow.verified (by decide +kernel)))
+      let data := rows.map fun (a, ctx, bs) => [a, if ctx then 1 else 0] ++ bs
+      IO.println s!"graph {addr} {stack} {data}"
     unless Klean.constantOk (← getEnv) name do throwError "certificate audit failed"
-    IO.println s!"leaf {addr} {rank} {bs}"
     count := count + 1
   IO.println s!"checked {count}"
 """
+
+
+def boundaries(path):
+    """Dense byte offsets. The disassembler proposes lengths only."""
+    lines = subprocess.check_output(["objdump", "-dw", "-j", ".text", path],
+                                    text=True, env=dict(os.environ, LC_ALL="C"))
+    widths = bytearray()
+    base = None
+    for line in lines.splitlines():
+        fields = line.split("\t")
+        if len(fields) < 3 or not fields[0].endswith(":"):
+            continue
+        pc = int(fields[0][:-1], 16)
+        if base is None:
+            base = pc
+        size = len(fields[1].split())
+        if 0 < size <= 15 and pc >= base + len(widths):
+            widths.extend(b"A" * (pc - base - len(widths)))
+            widths.append(65 + size)
+    return base or 0, widths.decode("ascii")
 
 
 def replay(path, bias=0):
@@ -76,12 +108,15 @@ def replay(path, bias=0):
         raise ValueError("no defined .text functions")
     pcs = ", ".join(f"({pc}, {row['extent']})" for pc, row in rows.items())
     source = DRIVER.replace("BIAS", str(bias)).replace("ENTRIES", "#[" + pcs + "]")
+    base, widths = boundaries(path)
+    source = source.replace("BASE", str(base)).replace("WIDTHS", widths)
     run = subprocess.run(["lake", "env", "lean", "-j2", "--stdin"], input=source, cwd=ROOT,
                          text=True, stdout=subprocess.PIPE, env=dict(os.environ, KLEAN_ELF=str(path)))
     if run.returncode:
         raise ValueError(run.stdout[:3000])
     slots = count = None
     closed = set()
+    leaves = stack_graphs = callers = 0
     for line in run.stdout.splitlines():
         tag, _, value = line.partition(" ")
         if tag == "slots":
@@ -95,12 +130,31 @@ def replay(path, bias=0):
             rows[pc].update(runtime_pc=pc + bias, rank=int(rank), text=window[:-14].hex(),
                             lookahead=window[-14:].hex(), residual=[])
             closed.add(pc)
+            leaves += 1
+        elif tag == "graph":
+            addr, mode, data = value.split(" ", 2)
+            pc = int(addr)
+            graph = [dict(pc=a, nested=bool(ctx), text=bytes(bs).hex())
+                     for a, ctx, *bs in json.loads(data)]
+            keys = {(r["pc"], r["nested"]) for r in graph}
+            if (pc in closed or mode not in {"true", "false"} or len(keys) != len(graph)
+                    or (pc + bias, False) not in keys):
+                raise ValueError("inconsistent graph receipt")
+            stack = mode == "true"
+            rows[pc].update(runtime_pc=pc + bias, graph=graph, stack_pushes=stack, residual=[])
+            stack_graphs += stack
+            callers += any(r["nested"] for r in graph)
+            closed.add(pc)
         elif tag == "checked":
             count = int(value)
     if count != len(closed) or slots is None or sha256(path.read_bytes()).hexdigest() != digest:
         raise ValueError("incomplete replay or changed ELF")
-    return dict(sha256=digest, load_bias=bias, property="data memory preservation and step bound through RET",
-                theorem="Solver.Certificate.LinkedImage.verified", unit="distinct .text function entry",
+    return dict(sha256=digest, load_bias=bias, unit="distinct .text function entry",
+                property="data writes confined to quadword pushes through outer RET",
+                theorems=dict(leaf="Solver.Certificate.LinkedImage.verified",
+                              graph="Solver.Certificate.LinkedFlow.verified"),
+                bounded_leaves=leaves, read_only=count - stack_graphs, stack_graphs=stack_graphs,
+                direct_callers=callers,
                 relocations=dict(relative=slots.count(8), glob_dat=slots.count(6), jump_slot=slots.count(7)),
                 tiers=dict(Extracted=len(rows), LocallyCertified=count,
                            ConditionallyMachineVerified=count, ClosedForProperty=count),
@@ -128,7 +182,7 @@ def pair(report, work, build):
     def candidates():
         for row in report["entries"]:
             matches = [name for name in row["symbols"] if name in sources]
-            if row.get("residual") != [] or len(matches) != 1:
+            if row.get("residual") != [] or row.get("stack_pushes") or len(matches) != 1:
                 continue
             name, = matches
             if len(addresses[name]) != 1 or len(sources[name]) != 1:
@@ -143,19 +197,29 @@ def pair(report, work, build):
 
     count = 0
     for batch in cache.shards(candidates(), 16):
-        code = ["import Solver.Certificate.LinkedRead\nopen Klean.Llvm\nset_option maxRecDepth 100000\n"]
+        code = ["import Solver.Certificate.LinkedRead\nopen Klean.Llvm\n"
+                "set_option maxRecDepth 100000\nset_option maxHeartbeats 0\n"]
         for i, (row, unit, name, definition) in enumerate(batch):
             code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")
-            body = list(bytes.fromhex(row["text"] + row["lookahead"]))
-            code.append(f"theorem cert_{i} : Solver.Certificate.LinkedRead.Paired "
+            if "graph" in row:
+                nodes = ", ".join(f"({r['pc']}, {str(r['nested']).lower()}, {list(bytes.fromhex(r['text']))})"
+                                  for r in row["graph"])
+                args = f"(Solver.Certificate.LinkedFlow.codeOf [{nodes}])"
+                prop, proof = "FlowPaired", "flowPaired"
+            else:
+                body = list(bytes.fromhex(row["text"] + row["lookahead"]))
+                args = f"{body} {row['rank']}"
+                prop, proof = "Paired", "paired"
+            code.append(f"theorem cert_{i} : Solver.Certificate.LinkedRead.{prop} "
                         f"Input{i}.fn_{extract.lean_symbol(name)} {json.dumps(name)} "
-                        f"{row['address']} {report['load_bias']} {body} {row['rank']} := "
-                        "Solver.Certificate.LinkedRead.paired (by decide +kernel)\n")
+                        f"{row['address']} {report['load_bias']} {args} := "
+                        f"Solver.Certificate.LinkedRead.{proof} (by decide +kernel)\n")
         audited = cache.AUDIT_IMPORT + "".join(code) + cache.AUDIT.format(len(batch))
         subprocess.run(["lake", "env", "lean", "-j1", f"-M{cache.MEMORY_MIB}", "--stdin"],
                        cwd=ROOT, text=True, input=audited, check=True, stdout=sys.stderr)
         for row, unit, name, definition in batch:
             row["ssa"] = dict(unit=unit, name=name, sha256=sha256(definition.encode()).hexdigest(),
-                              theorem="Solver.Certificate.LinkedRead.paired")
+                              theorem="Solver.Certificate.LinkedRead." +
+                              ("flowPaired" if "graph" in row else "paired"))
             count += 1
     report["paired_read_only"] = count

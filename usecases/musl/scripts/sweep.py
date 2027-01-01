@@ -179,7 +179,11 @@ def linked(work, build, lock, artifact, commands):
     entries = report.pop("entries")
     if (report["sha256"] != whole.digest(artifact)
             or len({r["address"] for r in entries}) != report["tiers"]["Extracted"]
-            or sum("ssa" in r and r.get("residual") == [] for r in entries) != report["paired_read_only"]
+            or sum("ssa" in r and r.get("residual") == [] and not r.get("stack_pushes")
+                   for r in entries) != report["paired_read_only"]
+            or sum("rank" in r for r in entries) != report["bounded_leaves"]
+            or sum(bool(r.get("stack_pushes")) for r in entries) != report["stack_graphs"]
+            or report["read_only"] + report["stack_graphs"] != report["LinkedBinaryClosed"]
             or sum(r.get("residual") == [] for r in entries) != report["LinkedBinaryClosed"]):
         raise ValueError("inconsistent linked receipts")
     # Object symbols provide provenance only. The proof starts at the

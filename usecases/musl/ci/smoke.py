@@ -42,7 +42,7 @@ def check_linked(root):
 .type alias_slot,@function
 read_slot:
 alias_slot:
-    mov 8(%rdi), %rax
+    mov 8(%rdi,%rsi,8), %rax
     ret
 .size read_slot, .-read_slot
 
@@ -114,7 +114,7 @@ unknown_target:
     snapshot = root / "ir"
     snapshot.mkdir()
     source = root / "read.c"
-    source.write_text("long read_slot(long *p) { return p[1]; }\n"
+    source.write_text("long read_slot(long *p, long i) { return p[i + 1]; }\n"
                       "__attribute__((noinline)) unsigned scan(unsigned char *p, unsigned n) {\n"
                       "  unsigned x = 0; while (n--) x = *p++; return x; }\n"
                       "__attribute__((noinline)) unsigned call_scan(unsigned char *p, unsigned n) { return scan(p, n); }\n"

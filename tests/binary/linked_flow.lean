@@ -14,6 +14,12 @@ example : decode [0x08, 0xc1] = some (.user ⟨.bin .or .b (.reg .rcx) (.reg .ra
   by decide +kernel
 example : decode [0x66, 0xc1, 0xc0, 8] = some (.user ⟨.rot .rol .w (.reg .rax) (.imm8 8), 4⟩) :=
   by decide +kernel
+example : decode [0xf5] = some (.user ⟨.flagop .cmc, 1⟩) := by decide +kernel
+example : decode [0xf8] = some (.user ⟨.flagop .clc, 1⟩) := by decide +kernel
+example : decode [0xf9] = some (.user ⟨.flagop .stc, 1⟩) := by decide +kernel
+#guard (decode [0xf5, 0x90]).isNone
+#guard (decode [0xf8, 0xc3]).isNone
+#guard (decode [0xf9, 0x90]).isNone
 #guard (decode [0x41, 0x0f, 0x94]).isNone
 #guard (decode [0x66, 0xc1, 0xc0]).isNone
 #guard (decode [0x0f, 0x43, 0xc1, 0xc3]).isNone
@@ -34,6 +40,18 @@ example : Verified 100 0 (caller ++ resumeAt ++ callee) true :=
 #guard !check (caller ++ resumeAt ++ [((106, false), [0xc3])]) true 100
 #guard !check [((0, false), [0x75, 0xfe])] false 0
 #guard !check [((0, false), [0x75, 1]), ((2, false), [0xc3])] false 0
+#guard check [((0, false), [0xf5]), ((1, false), [0xc3])] false 0
+#guard check [((0, false), [0xf8]), ((1, false), [0xc3])] false 0
+#guard check [((0, false), [0xf9]), ((1, false), [0xc3])] false 0
+#guard !check [((0, false), [0xf5, 0x90]), ((2, false), [0xc3])] false 0
+#guard !check [((0, false), [0xf8, 0x90]), ((2, false), [0xc3])] false 0
+#guard !check [((0, false), [0xf9, 0x90]), ((2, false), [0xc3])] false 0
+example : Verified 0 0 [((0, false), [0xf5]), ((1, false), [0xc3])] false :=
+  verified (by decide +kernel)
+example : Verified 0 0 [((0, false), [0xf8]), ((1, false), [0xc3])] false :=
+  verified (by decide +kernel)
+example : Verified 0 0 [((0, false), [0xf9]), ((1, false), [0xc3])] false :=
+  verified (by decide +kernel)
 
 end FlowTest
 

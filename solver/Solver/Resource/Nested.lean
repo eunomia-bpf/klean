@@ -26,6 +26,27 @@ structure Handler (t : Tree) (g : Nat) (G : Fn) (B : Block) : Prop where
   first : G.blocks[0]? = some B
   balanced : balanced G.sum = true
 
+/-- Executable test that `g` may be started as a handler of the table. -/
+def admits (t : Tree) (g : Nat) : Bool :=
+  match t.lookup g with
+  | some G => G.blocks[0]?.isSome && balanced G.sum
+  | none => false
+
+theorem admits_handler {t : Tree} {g : Nat} (h : admits t g = true) :
+    ∃ G B, Handler t g G B := by
+  unfold admits at h
+  split at h
+  next G found =>
+    obtain ⟨entry, free⟩ := Bool.and_eq_true_iff.mp h
+    obtain ⟨B, first⟩ := Option.isSome_iff_exists.mp entry
+    exact ⟨G, B, found, first, free⟩
+  next => cases h
+
+/-- Lets a large table check its handlers in parts. -/
+theorem admitsAppend {t : Tree} {a b : List Nat} (ha : a.all (admits t) = true)
+    (hb : b.all (admits t) = true) : (a ++ b).all (admits t) = true := by
+  rw [List.all_append, ha, hb]; rfl
+
 /-- Activations, the running one first. The counter is the `count` of the head.
 The others keep the value at which they were interrupted. `allowed` selects the
 functions that may be started as handlers. -/

@@ -3,6 +3,8 @@
   klean-solve flow scc --work-dir ir --json graph.json --out-lean graph.lean
   klean-solve flow scc --dispatch --work-dir ir --json results.json --out-lean results.lean
 
+Across a --work-dir snapshot, external constant tables can import symbolic
+targets from a unique matching definition, including its private callbacks.
 Use --memory to replay read-before-write and defined shared store contracts.
 The projected graph retains binding premises. The read_only and step_bound replays
 check emitted SSA bodies with symbolic imports, including every member
@@ -164,7 +166,7 @@ def call_info(fn, attrs):
     return calls
 
 
-def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=False):
+def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=False, table_imports=()):
     text = path.read_text() if text is None else text
     # The forward solver also uses the shared scanner through reduced_product.
     # Keep its raw call inventory intact and specialize only this replay.
@@ -186,15 +188,16 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
             row["memory"] = memory_input(fn, row)
 
     yield from scan_functions(unit, text, extract.iter_functions(text), owned, rules, ambiguous,
-                              prepare=prepare)
+                              prepare=prepare, table_imports=table_imports)
 
 
-def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *, prepare=None):
+def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *, prepare=None,
+                   table_imports=()):
     """Share a single parsed snapshot with clients that also need SSA bodies."""
     module = digest(text)
     data_layout = extract.DataLayout(text, {"%" + n: ty for n, ty in extract.parse_types(text)})
-    layout = re.findall(r"^target (?:datalayout|triple) = .+$", text, re.M)
-    tables = indirect.initializers(text, owned, ambiguous=ambiguous)
+    layout = indirect.target_layout(text)
+    tables = indirect.initializers(text, owned, ambiguous, table_imports)
     attrs = dict(re.findall(r"^attributes (#\d+) = \{ (.*) \}$", text, re.M))
     for fn in functions:
         name = fn["name"]
@@ -262,22 +265,31 @@ def resolve(rows, rules, frames):
             sig = site.pop("signature")
             resolved = {}
             if proposal and sig:
-                for name in proposal.initial | proposal.updates:
-                    idx = local.get((row["unit"], name))
+                sources = set()
+                for ref in proposal.initial | proposal.updates:
+                    if isinstance(ref, indirect.ImportedTarget):
+                        unit, name = ref.unit, ref.name
+                        sources.add((unit, ref.table, ref.module))
+                    else:
+                        unit, name = row["unit"], ref
+                    idx = local.get((unit, name))
                     if idx is None or not rows[idx]["local"]:
                         if len(public[name]) != 1:
                             break
                         idx = public[name][0]
                     if rows[idx]["abi"] != sig:
                         break
-                    resolved[name] = idx
+                    resolved[ref] = idx
                 else:
                     ids = sorted(set(resolved.values()))
                     site.update(targets=ids, abi=abis[digest(sig)], needs_ownership=proposal.needs_ownership,
-                                initial=sorted(resolved[n] for n in proposal.initial),
-                                updates=sorted(resolved[n] for n in proposal.updates))
+                                initial=sorted({resolved[n] for n in proposal.initial}),
+                                updates=sorted({resolved[n] for n in proposal.updates}))
+                    if sources:
+                        site["imported_tables"] = [dict(unit=u, table=t, module=m)
+                                                   for u, t, m in sorted(sources)]
                     edges.update(ids)
-                    if any(("calls", n) in rules for n in resolved):
+                    if any(("calls", rows[j]["name"]) in rules for j in ids):
                         row["direct"] = sorted(set(row["direct"]) | {"resource"})
                     continue
             site["targets"] = []
@@ -655,12 +667,13 @@ def render_property(rows, indices, uses, plans=None, *, memory=None):
     return "\n".join(lines)
 
 
-def result_scan(loaded, owned, rules, ambiguous):
+def result_scan(loaded, owned, rules):
     """Keep the exact same parsed SSA snapshot for linkage and return proofs."""
     functions, rows = [], []
+    ambiguous, imports = indirect.table_imports({unit: text for unit, _, text in loaded})
     for unit, _, text in loaded:
         parsed = list(extract.iter_functions(text))
-        rows.extend(scan_functions(unit, text, parsed, owned, rules, ambiguous))
+        rows.extend(scan_functions(unit, text, parsed, owned, rules, ambiguous, table_imports=imports[unit]))
         for fn in parsed:
             del fn["header"], fn["body"]
         functions.extend(parsed)
@@ -889,8 +902,7 @@ def dispatch_main(ap, args, paths, rules):
     import reduced_product as rp
 
     loaded = [(unit, path, path.read_text()) for unit, path in paths]
-    ambiguous = indirect.ambiguous_globals(text for _, _, text in loaded)
-    functions, rows = result_scan(loaded, set(args.owned), rules, ambiguous)
+    functions, rows = result_scan(loaded, set(args.owned), rules)
     del loaded
     if not rows:
         ap.error("no definitions in input")
@@ -1012,10 +1024,11 @@ def main():
     if args.dispatch:
         return dispatch_main(ap, args, paths, rules)
     loaded = [(unit, path, path.read_text()) for unit, path in paths]
-    ambiguous = indirect.ambiguous_globals(text for _, _, text in loaded)
+    ambiguous, imports = indirect.table_imports({unit: text for unit, _, text in loaded})
     rows = [r for unit, path, text in loaded
-            for r in scan(unit, path, set(args.owned), rules, ambiguous=ambiguous, text=text, memory=args.memory)]
-    del loaded
+            for r in scan(unit, path, set(args.owned), rules, ambiguous, text, memory=args.memory,
+                          table_imports=imports[unit])]
+    del loaded, imports
     if not rows:
         ap.error("no definitions in input")
     definitions, cfgs = {}, {}

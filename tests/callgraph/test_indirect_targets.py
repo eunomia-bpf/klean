@@ -61,7 +61,7 @@ class IndirectTargetsLinkageTest(unittest.TestCase):
         self.assertNotIn(("@ops", 0), slots_a)
         self.assertEqual(slots_a[("@priv", 0)].initial, frozenset(["quiet"]))
 
-    def _run_scc(self, units):
+    def _run_scc(self, units, *args):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             for name, content in units.items():
@@ -73,7 +73,7 @@ class IndirectTargetsLinkageTest(unittest.TestCase):
                     str(ROOT / "solver/flow/scc_summary.py"),
                     "--work-dir",
                     str(work),
-                    "--propose-only",
+                    "--propose-only", *args,
                     "--json",
                     str(out_json),
                 ],
@@ -83,6 +83,108 @@ class IndirectTargetsLinkageTest(unittest.TestCase):
                 check=True,
             )
             return json.loads(out_json.read_text(encoding="utf-8")), json.loads(proc.stdout)
+
+    _header = """target datalayout = "e-p:64:64"
+target triple = "x86_64-unknown-linux-gnu"
+%record = type { %tag, ptr }
+%tag = type { i32 }
+"""
+    _consumer = _header + """
+@ops = external local_unnamed_addr constant [2 x %record], align 8
+
+define internal i32 @callback() {
+entry:
+  ret i32 0
+}
+
+define i32 @caller(i64 %i) {
+entry:
+  %slot = getelementptr [2 x %record], ptr @ops, i64 0, i64 %i, i32 1
+  %fn = load ptr, ptr %slot
+  %r = call i32 %fn()
+  ret i32 %r
+}
+"""
+    _table = ("@ops = dso_local constant [2 x %record] "
+              "[%record { %tag zeroinitializer, ptr @callback }, "
+              "%record { %tag zeroinitializer, ptr @other }]\n")
+    _producer = _header + _table + """
+@g = global i32 0
+
+define private i32 @callback() {
+entry:
+  %p = getelementptr i32, ptr @g, i64 0
+  store i32 1, ptr %p
+  ret i32 1
+}
+
+define internal i32 @other() {
+entry:
+  ret i32 2
+}
+"""
+
+    def test_external_table_binds_in_the_defining_unit(self):
+        units = {"a.ll": self._consumer, "b.ll": self._producer}
+        for flags in [(), ("--memory",), ("--dispatch",)]:
+            with self.subTest(flags=flags):
+                report, _ = self._run_scc(units, *flags)
+                caller = next(r for r in report["rows"] if r["name"] == "caller")
+                site, = caller["sites"]
+                targets = [report["rows"][j] for j in site["targets"]]
+                self.assertEqual([(t["unit"], t["name"]) for t in targets],
+                                 [("b.ll", "callback"), ("b.ll", "other")])
+                self.assertIn("write", caller["effects"])
+                self.assertEqual(site["imported_tables"][0]["table"], "@ops")
+
+    def test_external_table_preserves_distinct_targets_through_select(self):
+        consumer = self._consumer.replace("%r = call i32 %fn()", """%c = icmp eq i64 %i, 0
+  %selected = select i1 %c, ptr %fn, ptr @callback
+  %r = call i32 %selected()""")
+        report, _ = self._run_scc({"a.ll": consumer, "b.ll": self._producer})
+        caller = next(r for r in report["rows"] if r["name"] == "caller")
+        self.assertEqual(len(caller["sites"][0]["targets"]), 3)
+
+    def test_external_table_rejects_incomplete_or_incompatible_definitions(self):
+        for old, new in [
+            ("dso_local", "internal"), ("dso_local", "weak"), ("constant", "global"),
+            ("dso_local", "thread_local"), ("dso_local", "externally_initialized"),
+            ("e-p:64:64", "e-p:32:32"), ("%tag = type { i32 }", "%tag = type { i64 }"),
+            ("ptr @other", "ptr null"), ("@other()", "@other(i32 %x)"),
+        ]:
+            with self.subTest(change=new):
+                report, stats = self._run_scc({"a.ll": self._consumer,
+                                               "b.ll": self._producer.replace(old, new)})
+                self.assertEqual(stats["resolved_indirect"], 0)
+                self.assertEqual(stats["open_sites"], 1)
+                caller = next(r for r in report["rows"] if r["name"] == "caller")
+                self.assertIn("write", caller["effects"])
+
+    def test_external_table_rejects_competing_definitions(self):
+        for conflict in [self._producer, "@ops = weak global i64 0",
+                         "@data = global i32 0\n@ops = alias i32, ptr @data"]:
+            with self.subTest(conflict=conflict):
+                _, stats = self._run_scc({"a.ll": self._consumer, "b.ll": self._producer,
+                                         "c.ll": conflict})
+                self.assertEqual(stats["resolved_indirect"], 0)
+
+    def test_table_only_unit_is_a_summary_dependency(self):
+        table = self._header + self._table + "declare i32 @callback()\ndeclare i32 @other()\n"
+        functions = self._producer.replace(self._table, "").replace("private ", "").replace("internal ", "")
+
+        def scan(source):
+            report, stats = self._run_scc({"a.ll": self._consumer, "b.ll": source, "c.ll": functions})
+            self.assertEqual(stats["resolved_indirect"], 1)
+            caller = next(r for r in report["rows"] if r["name"] == "caller")
+            return report["components"][caller["rank"]]["key"]
+
+        # Even a permutation with the same two targets changes the input.
+        swapped = table.replace("ptr @other", "ptr @tmp").replace(
+            "ptr @callback", "ptr @other").replace("ptr @tmp", "ptr @callback")
+        self.assertNotEqual(scan(table), scan(swapped))
+        data = table.replace("declare i32 @callback()", "@callback = private global i32 0")
+        _, stats = self._run_scc({"a.ll": self._consumer, "b.ll": data, "c.ll": functions})
+        self.assertEqual(stats["resolved_indirect"], 0)
 
     def test_two_unit_weak_table_overridden_by_strong_writer_stays_open(self):
         unit_caller = """target datalayout = "e-m:e-i64:64-f80:128-n8:16:32:64-S128"

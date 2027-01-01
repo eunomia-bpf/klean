@@ -804,4 +804,72 @@ theorem outstanding_sound {M : MachineSemantics (platform P m)}
 theorem irq_frame {l : Label} (hs : Step P m s l t) : t.irq = s.irq :=
   (controller_frame hs).1
 
+
+/-- The completion label carries no physical address. Keep the submitted
+transfer until completion, even if its translation has since changed. -/
+inductive TransferStep : List Transfer → Label → List Transfer → Prop where
+  | submit (tx : Transfer) : TransferStep xs (.vis (DMA.transferEvent tx)) (tx :: xs)
+  | complete (tx : Transfer) (pending : tx ∈ xs) :
+      TransferStep xs (.vis (.dmaCompletion tx.dev tx.id)) (xs.erase tx)
+  | frame (other : ∀ d, DMA.submitted d l = false ∧ DMA.completed d l = false) :
+      TransferStep xs l xs
+
+/-- Projection of the concrete DMA rules, including unmap and invalidation. -/
+theorem dma_projection {base : Platform} {spec : DeviceSpec}
+    {u w : DMA.State base spec} {l : Label} (h : DMA.Step base spec u l w) :
+    TransferStep u.iommu.outstanding l w.iommu.outstanding := by
+  cases h with
+  | issue _ _ _ _ tx _ _ submit =>
+    obtain ⟨_, _, _, queued, _⟩ := IommuState.submit_spec submit
+    rw [show IommuState.outstanding _ = _ from queued]
+    exact .submit tx
+  | complete tx _ pending _ => exact .complete tx pending
+  | io _ _ a _ _ _ =>
+    cases a with
+    | mk space _ _ _ write =>
+      cases space <;> cases write <;> exact .frame (fun _ => ⟨rfl, rfl⟩)
+  | _ => exact .frame (fun _ => ⟨rfl, rfl⟩)
+
+theorem TransferStep.balance {xs ys l} (h : TransferStep xs l ys) (d : DeviceId) :
+    ys.countP (fun tx => tx.dev == d) + (DMA.completed d l).toNat =
+    xs.countP (fun tx => tx.dev == d) + (DMA.submitted d l).toNat := by
+  cases h with
+  | submit tx =>
+    unfold DMA.transferEvent
+    split <;> simp [List.countP_cons, DMA.submitted, DMA.completed, Bool.toNat]
+  | complete tx pending =>
+    have count := (List.perm_cons_erase pending).countP_eq (fun x => x.dev == d)
+    rw [List.countP_cons] at count
+    simpa [DMA.completed, DMA.submitted, Bool.toNat] using count.symm
+  | frame other => simp [(other d).1, (other d).2]
+
+/-- A device-wide wait is stronger than draining one byte. Neither a CPU
+fence nor an IRQ nor a completion on a different device counts as a wait. -/
+def checkDmaDrained (d : DeviceId) (tr : Trace) : Bool :=
+  tr.countP (DMA.submitted d) == tr.countP (DMA.completed d)
+
+def TransferFrame {Q : Platform} (M : MachineSemantics Q)
+    (pending : MachineState Q → List Transfer) : Prop :=
+  ∀ s l t, M.step s l t → TransferStep (pending s) l (pending t)
+
+theorem checkDmaDrained_sound {Q : Platform} {M : MachineSemantics Q}
+    {pending : MachineState Q → List Transfer} (frame : TransferFrame M pending)
+    {u w tr} (run : Steps M u tr w) {d : DeviceId}
+    (empty : ∀ tx ∈ pending u, tx.dev ≠ d) (ok : checkDmaDrained d tr = true) :
+    ∀ tx ∈ pending w, tx.dev ≠ d := by
+  let count := fun x => (pending x).countP (fun tx => tx.dev == d)
+  have total : count w + tr.countP (DMA.completed d) = count u + tr.countP (DMA.submitted d) := by
+    clear empty ok
+    induction run with
+    | refl => rfl
+    | @step a b _ l _ h _ ih =>
+      have eq := (frame a l b h).balance d
+      unfold count at *
+      simp [List.countP_cons, Bool.toNat] at eq ⊢
+      omega
+  have zero : count u = 0 := by simpa [count, List.countP_eq_zero] using empty
+  rw [zero, show tr.countP (DMA.submitted d) = _ from beq_iff_eq.mp ok] at total
+  have last : count w = 0 := by omega
+  simpa [count, List.countP_eq_zero] using last
+
 end Solver.Machine.Memory

@@ -241,4 +241,125 @@ theorem nested_reachable {M : MachineSemantics (platform P)} (p : Ports P)
     rw [stacks, priority]
     exact hu
 
+
+/-- A request remains outstanding through delivery, including across a
+change of CPU. Repeated raises can coalesce, so this is an upper bound. -/
+def debt (v : Nat) (n : Nat) : Label → Nat
+  | .vis (.irqRaise _ w) => if w = v then n + 1 else n
+  | .vis (.irqReturn _ w) => if w = v then n - 1 else n
+  | _ => n
+
+def Quiescent (q : Controller) (v : Nat) : Prop :=
+  (∀ d, q.pending d v = false) ∧ ∀ c, v ∉ q.inService c
+
+def checkQuiet (v : Nat) (tr : Trace) : Bool :=
+  tr.foldl (debt v) 0 == 0
+
+/-- The delivery label omits the source. Witnesses for pending sources
+and active CPUs are needed only in the proof, never in the trace. -/
+private def Bound (q : Controller) (v n : Nat) : Prop :=
+  ∃ src cpu : List Nat, src.length + cpu.length ≤ n ∧
+    (∀ d, q.pending d v = true → d ∈ src) ∧
+    (∀ c, v ∈ q.inService c → c ∈ cpu)
+
+private theorem bound_step {l : Label} {n : Nat} (h : Step p s l t)
+    (nested : Nested s.irq) (bound : Bound s.irq v n) : Bound t.irq v (debt v n l) := by
+  obtain ⟨src, cpu, size, pending, active⟩ := bound
+  cases h with
+  | raise d w =>
+    by_cases eq : w = v
+    · refine ⟨d :: src, cpu, by simp [debt, eq]; omega, ?_, active⟩
+      intro j hj
+      simp [Controller.raise] at hj
+      grind
+    · refine ⟨src, cpu, by simpa [debt, eq] using size, ?_, active⟩
+      intro j hj
+      exact pending j (by simpa [Controller.raise, Ne.symm eq] using hj)
+  | @deliverIRQ c d w hd =>
+    by_cases eq : w = v
+    · subst w
+      have mem := pending d hd.2.2.2.1.1
+      refine ⟨src.erase d, c :: cpu, ?_, ?_, ?_⟩
+      · have := List.length_pos_of_mem mem
+        simp [debt, List.length_erase_of_mem mem]
+        omega
+      · intro j hj
+        by_cases e : j = d
+        · simp [deliver, e] at hj
+        · exact (List.mem_erase_of_ne e).mpr (pending j (by simpa [deliver, e] using hj))
+      · intro j hj
+        by_cases e : j = c
+        · simp [e]
+        · exact List.mem_cons_of_mem _ (active j (by simpa [deliver, switch, e] using hj))
+    · refine ⟨src, cpu, size, ?_, ?_⟩
+      · intro j hj
+        exact pending j (by simpa [deliver, Ne.symm eq] using hj)
+      · intro j hj
+        apply active
+        by_cases e : j = c <;> simpa [deliver, switch, e, Ne.symm eq] using hj
+  | returnIRQ c w rest _ top =>
+    by_cases eq : w = v
+    · subst w
+      have mem := active c (by simp [top])
+      refine ⟨src, cpu.erase c, ?_, pending, ?_⟩
+      · have := List.length_pos_of_mem mem
+        simp [debt, List.length_erase_of_mem mem]
+        omega
+      · intro j hj
+        by_cases e : j = c
+        · subst j
+          have ord := nested c
+          rw [top] at ord
+          exact (Nat.lt_irrefl _ ((List.pairwise_cons.mp ord).1 v (by simpa [switch] using hj))).elim
+        · exact (List.mem_erase_of_ne e).mpr (active j (by simpa [switch, e] using hj))
+    · refine ⟨src, cpu, by simpa [debt, eq] using size, pending, ?_⟩
+      intro j hj
+      apply active
+      by_cases e : j = c
+      · simp [e, top, Ne.symm eq]
+        simpa [switch, e] using hj
+      · simpa [switch, e] using hj
+
+/-- The controller effect must match, even when the raising device
+also updates its own registers in the same machine step. -/
+def Frame (ports : Ports P) (M : MachineSemantics (platform P)) : Prop :=
+  ∀ s l t, M.step s l t → (∃ u, Step ports s l u ∧ t.irq = u.irq) ∨
+    (t.irq.pending = s.irq.pending ∧ t.irq.inService = s.irq.inService ∧
+      t.irq.priority = s.irq.priority ∧ ∀ e, l = .vis e → e.category ≠ .interrupt)
+
+theorem checkQuiet_sound {M : MachineSemantics (platform P)} (frame : Frame p M)
+    {tr : Trace} (run : Steps M s tr t) (ordered : Nested s.irq)
+    (initial : Quiescent s.irq v) (ok : checkQuiet v tr = true) : Quiescent t.irq v := by
+  have aux (n : Nat) (h : Bound s.irq v n) : Bound t.irq v (tr.foldl (debt v) n) := by
+    clear initial ok
+    induction run generalizing n with
+    | refl => exact h
+    | @step a b _ l _ first _ ih =>
+      rcases frame a l b first with ⟨u, irq, same⟩ | ⟨hp, hs, ho, other⟩
+      · apply ih
+        · rw [same]
+          exact nested_step irq ordered
+        · rw [same]
+          exact bound_step irq ordered h
+      · have eq : debt v n l = n := by
+          cases l with
+          | tau => rfl
+          | vis e =>
+            have := other e rfl
+            cases e <;> first | rfl | exact (this rfl).elim
+        simp only [List.foldl_cons, eq]
+        apply ih
+        · unfold Nested
+          rw [hs, ho]
+          exact ordered
+        · unfold Bound
+          rw [hp, hs]
+          exact h
+  have last := aux 0 ⟨[], [], by simp [initial.1, initial.2]⟩
+  rw [show tr.foldl (debt v) 0 = 0 from beq_iff_eq.mp ok] at last
+  obtain ⟨src, cpu, size, hp, ha⟩ := last
+  simp at size
+  simp [Quiescent, size.1, size.2] at hp ha ⊢
+  exact ⟨hp, ha⟩
+
 end Solver.Machine.Interrupt

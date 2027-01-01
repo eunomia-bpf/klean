@@ -191,6 +191,16 @@ def emit_ports(out, loads, ports, receipts):
                              byte_stream=stream))
 
 
+def prefix_report(ranges, receipts):
+    steps = [r["prefix_steps"] for r in receipts if "prefix_steps" in r]
+    return dict(
+        property="Exact TLB contents and remaining steps after each translated linear prefix",
+        unit="distinct nonempty STT_FUNC range",
+        largest=max(steps, default=0),
+        tiers=dict(Extracted=len(ranges), LocallyCertified=len(steps),
+                   ConditionallyMachineVerified=len(steps), ClosedForProperty=len(steps)))
+
+
 def replay(elf, work, ranges, rows, digest, ports, candidates):
     maps = layout(elf.read_bytes())
     counts = Counter()
@@ -208,6 +218,8 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
             print("import ElfData\nimport Solver.EndToEnd.TranslatedBlock\nimport Solver.AxiomGate",
                   file=out)
             print("open Solver.EndToEnd.TranslatedBlock", file=out)
+            print("run_cmd unless Klean.constantOk (← Lean.getEnv) ``prefixes do "
+                  'throwError "translated prefix audit failed"', file=out)
             for row in rows:
                 if row.get("exit") == "conditional_graph":
                     counts["conditional_graph"] += 1
@@ -236,7 +248,10 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
                 print("    " + " ".join(["(by decide +kernel)"] * 4), file=out)
                 print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                       'throwError "translated replay audit failed"', file=out)
-                receipts.append(dict(row, theorem=name, physical=hex(pa), offset=start+pc-va,
+                # Runs in this same ELF receipt covers every prefix, including
+                # the final transfer. Its bound is the checked block length.
+                receipts.append(dict(row, theorem=name, prefix_steps=len(chunks),
+                                     physical=hex(pa), offset=start+pc-va,
                                      symbol_table=table, slot=slot))
         source = work / "ElfData.lean"
         if not source.with_suffix(".olean").exists():
@@ -264,6 +279,7 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
     path.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in receipts))
     return dict(property="Translated instruction fetch and sequential write exclusion",
                 unit="distinct nonempty STT_FUNC range", receipts_sha256=digest(path),
+                prefixes=prefix_report(ranges, receipts),
                 open_ranges=counts, tiers=dict(Extracted=len(ranges), LocallyCertified=len(receipts),
                                                ConditionallyMachineVerified=len(receipts),
                                                ClosedForProperty=len(receipts)), **artifacts), port_report

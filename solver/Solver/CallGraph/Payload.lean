@@ -29,6 +29,7 @@ def accepts (g : Graph) (code : Code) (r : Row) (b : Entry) (st : Stmt) : Bool :
     | some (op, _) => !tracked || (op.preservesWords && a.args.all (source (sources b)))
     | none => Memory.importOK g code r b false a &&
       (!tracked || (a.ret.isSome && (b.targets a).all fun j => (code.lookup j).any returnsWord))
+  | .phi .. => !(st.result.any (sources b).keys.contains)
   | _ => checkStmt (sources b) st
 
 def blockOK (g : Graph) (code : Code) (r : Row) (b : Entry) (blk : Block) :=
@@ -191,9 +192,20 @@ private theorem progress {f : Frame} (addr : Resolve) (h : valid g code b (.runn
           intro tracked
           simp [accepts, found, tracked] at ok
           exact scalarDefined clean ok.1 (List.all_eq_true.mpr ok.2) inputs run
+        | phi ty incoming =>
+          have fresh : name.any (sources b).keys.contains = false := by
+            simpa only [accepts, Bool.not_eq_true'] using ok
+          have checked : checkStmt (sources b) ⟨name, .phi ty incoming⟩ = true := by
+            simp only [checkStmt, fresh, Bool.not_false, Bool.true_or, Bool.and_true]
+          exact internalClean clean checked
+            (fun _ tracked => absurd (fresh.symm.trans tracked) Bool.false_ne_true) step
+            (by cases name <;> simp [Solver.EndToEnd.DefinedStores.LoadResult])
         | _ =>
-          apply internalClean (st := ⟨name, _⟩) clean _ step
-          all_goals first | exact ok | cases name <;> simp [Solver.EndToEnd.DefinedStores.LoadResult, sources]
+          apply internalClean (st := ⟨name, _⟩) clean _ _ step
+          all_goals first
+            | exact ok
+            | exact fun phi => by cases phi
+            | cases name <;> simp [Solver.EndToEnd.DefinedStores.LoadResult, sources]
       · exact bad _
     cases i <;> try exact bad _
     case call =>

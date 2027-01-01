@@ -175,6 +175,8 @@ def store_sources(fn, *, calls=False):
             work.extend([ins["cond"], ins["t"], ins["f"]])
         elif ins["op"] in ("zext", "sext", "trunc"):
             work.append(ins["v"])
+        elif ins["op"] == "phi":
+            work.extend(value for value, _ in ins["incoming"])
         elif ins["op"] != "freeze":
             return None
     return sorted(v[1:] for v in names), reads, counts

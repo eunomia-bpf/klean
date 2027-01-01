@@ -33,7 +33,7 @@ def intrinsicCall : Fn :=
   { publishing with blocks := [
       { label := "entry",
         body := [{ result := none,
-                   body := .call { callee := .fn "llvm.trap", args := [], ret := none } }],
+                   body := .call { callee := .fn "llvm.sideeffect", args := [], ret := none } }],
         term := .ret none }] }
 
 example : checkReturning intrinsicCall ⟨[], false⟩ = false := by decide +kernel

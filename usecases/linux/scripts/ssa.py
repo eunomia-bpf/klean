@@ -22,6 +22,9 @@ PROPERTIES = {
 }
 # Reported inside the named property, with separate receipts: the machine differs.
 RETURNING = {"returning_" + k: k for k in ("read_only", "step_bounds", "defined_stores", "access_order")}
+# Write exclusion over read-only inline assembly, conditional on instruction binding.
+TEMPLATES = "template_read_only"
+X86_LIB = cache.ROOT / ".lake/packages/x86lean/.lake/build/lib/lean"
 RETURNING_CLAIMS = {
     "read_only": ("no RAM or MMIO writes by own steps; callee writes excluded", "ReadOnly"),
     "step_bounds": ("upper bound on own steps; each returning call counts once, callee steps excluded",
@@ -89,6 +92,38 @@ def may_return(ins):
     name = ins.get("callee") or "llvm."
     return barrier(ins) or (external_call(ins) and bool(
         ins.get("indirect") or not name.startswith("llvm.") or name in WRITE_FREE))
+
+
+READ_LOADS = {"movb", "movw", "movl", "movq"}
+READ_SCANS = {m + s for m in ("tzcnt", "lzcnt", "popcnt", "bsf", "bsr") for s in ("", "w", "l", "q")}
+SLOT = re.compile(r"\$(?:\d|\{\d:[A-Za-z]\})")
+
+
+def read_template(ins):
+    """Mirror Isa.ReadTemplate.kind. Lean decides; this only selects proposals."""
+    if ins["op"] != "call_asm":
+        return False
+    words = [w for w in re.split(r"[ ,\t]", ins["text"]) if w]
+    if words == ["pause"]:
+        return True
+    if len(words) != 3 or not SLOT.fullmatch(words[2]):
+        return False
+    op, src, _ = words
+    return bool(op in READ_LOADS and src[:4] in ("%fs:", "%gs:") and SLOT.fullmatch(src[4:])
+                or op in READ_SCANS and SLOT.fullmatch(src))
+
+
+def template_candidate(fn):
+    """Functions the returning search rejects only for their read templates."""
+    terms = {"ret", "br", "cbr", "switch", "unreachable"}
+    blocks = fn["blocks"]
+    modelled = lowered(fn)
+    return (bool(blocks) and blocks[0][0] == "entry" and
+            any(read_template(i) for _, ins in blocks for i in ins) and
+            all(ins and ins[-1]["op"] in terms and
+                all(i["op"] in SCALAR or intrinsic(i) or modelled(i) or may_return(i)
+                    or read_template(i) for i in ins[:-1])
+                for _, ins in blocks))
 
 
 def calls_out(fn):
@@ -235,6 +270,8 @@ def plans(fn):
 def returning_plans(fn):
     """Functions with an external call, so no row overlaps its call-free one."""
     result = {}
+    if template_candidate(fn):
+        result["template_read_only"] = {"residual": ["binaryBinding"]}
     if not calls_out(fn):
         return result
     if read_only_candidate(fn, calls=True):
@@ -271,9 +308,13 @@ def candidates(work, build, pack, inventory):
             out = StringIO()
             extract.emit_lean_fn(out, fn)
             definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-            # Only a proposal that passed the barrier admission may carry sites.
-            if not marker or not all(barrier(i) for _, ins in fn["blocks"]
-                                     for i in ins if "site" in i):
+            # Only the reduced store proof excludes effects inside arbitrary
+            # assembly calls. Every other proposal still requires a barrier,
+            # except read templates of a proposal that checks them.
+            if not marker or (proposed.keys() - {"reduced_stores"} and any(
+                    "site" in i and not barrier(i)
+                    and not (TEMPLATES in proposed and read_template(i))
+                    for _, _, i in extract.instructions(fn))):
                 raise ValueError("unexpected assembly in SSA replay: " + key)
             if "Instr.extram " in definition:
                 continue
@@ -289,6 +330,9 @@ def candidates(work, build, pack, inventory):
 
 
 def certificate(i, name, key, plan):
+    if key == TEMPLATES:
+        return (f"theorem cert_{i} : Solver.EndToEnd.ReadOnly.VerifiedTemplates {name} :=\n"
+                "  Solver.EndToEnd.ReadOnly.verifiedTemplates (by decide +kernel)\n")
     if key == "reduced_stores":
         return rp.store_theorem(i, name, plan)
     base = RETURNING.get(key, key)
@@ -311,6 +355,9 @@ def certificate(i, name, key, plan):
 def check(batch, guard):
     code = [f"import Solver.EndToEnd.{m}\n" for m, _ in PROPERTIES.values()]
     code.append(rp.HEADER)
+    templates = any(TEMPLATES in proposed for _, _, proposed in batch)
+    if templates:
+        code.insert(len(code) - 1, "import Solver.EndToEnd.AsmReadOnly\n")
     count = 0
     for i, (row, definition, proposed) in enumerate(batch):
         code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")
@@ -320,7 +367,7 @@ def check(batch, guard):
             count += 1
     fcntl.flock(guard, fcntl.LOCK_EX)
     try:
-        cache.run_lean("".join(code), count, cache.MEMORY_MIB)
+        cache.run_lean("".join(code), count, cache.MEMORY_MIB, (X86_LIB,) if templates else ())
     finally:
         fcntl.flock(guard, fcntl.LOCK_UN)
 
@@ -333,7 +380,8 @@ def tiers(total, counts):
 
 
 def replay(work, build, pack, lock, inventory, units):
-    paths = {k: work / (k.replace("_", "-") + ".jsonl") for k in [*PROPERTIES, *RETURNING, "reduced_stores"]}
+    paths = {k: work / (k.replace("_", "-") + ".jsonl")
+             for k in [*PROPERTIES, *RETURNING, "reduced_stores", TEMPLATES]}
     totals = {k: Counter() for k in paths}
     with ExitStack() as stack, lock.open("a") as guard:
         streams = {k: stack.enter_context(p.open("w")) for k, p in paths.items()}
@@ -367,4 +415,12 @@ def replay(work, build, pack, lock, inventory, units):
             machine="Solver.EndToEnd.Dispatch.returning",
             tiers=tiers(inventory["functions_extracted"], totals[key]),
             receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
+    result["read_only"]["read_templates"] = dict(
+        property="no RAM or MMIO writes by own steps and recognized read templates; "
+                 "callee writes excluded",
+        theorem="Solver.EndToEnd.ReadOnly.verifiedTemplates",
+        machine="Solver.EndToEnd.ReadOnly.templated",
+        residual=["binaryBinding"],
+        tiers=tiers(inventory["functions_extracted"], totals[TEMPLATES]),
+        receipts_sha256=sha256(paths[TEMPLATES].read_bytes()).hexdigest())
     return result

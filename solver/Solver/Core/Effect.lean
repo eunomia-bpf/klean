@@ -13,6 +13,8 @@ namespace Solver.Core
 inductive EffectRequest where
   | load   (dom : AccessDomain) (addr : PhysAddr) (width : Nat) (ord : MemOrder)
   | store  (dom : AccessDomain) (addr : PhysAddr) (width : Nat) (val : UInt64) (ord : MemOrder)
+  /-- No payload is selected by the language for a deferred poison store. -/
+  | storePoison (addr : PhysAddr) (width : Nat)
   | atomic (addr : PhysAddr) (width : Nat) (val : UInt64) (ord : MemOrder)
   | fence  (ord : MemOrder)
   | sysReg (isWrite : Bool) (regId : Nat) (val : UInt64)
@@ -25,6 +27,7 @@ inductive EffectRequest where
 inductive EffectResponse where
   | unit
   | word (val : UInt64)
+  | poison
   | faulted (kind : String)
   deriving Repr, DecidableEq
 

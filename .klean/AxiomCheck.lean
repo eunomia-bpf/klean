@@ -6,6 +6,7 @@ import Solver.CallGraph
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
 import Solver.Certificate.LinkedPort
+import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
@@ -1224,9 +1225,14 @@ open Lean
     ``Solver.Certificate.LinkedPort.exchange_step,
     ``Solver.Certificate.LinkedPort.exchange_effect,
     ``Solver.Certificate.LinkedPort.simulation,
+    ``Solver.Certificate.LinkedPort.contract_of_exchange,
     ``Solver.Certificate.LinkedPort.verified,
     ``Solver.Certificate.LinkedPort.loaded,
     ``Solver.Certificate.LinkedPort.replay,
+    ``Solver.EndToEnd.TranslatedPort.verified,
+    ``Solver.EndToEnd.TranslatedPort.stream,
+    ``Solver.EndToEnd.TranslatedPort.closed,
+    ``Solver.EndToEnd.TranslatedPort.replay,
     ``Solver.Certificate.LinkedImage.valid_values,
     ``Solver.Certificate.LinkedImage.loaded,
     ``Solver.Certificate.LinkedImage.verified,

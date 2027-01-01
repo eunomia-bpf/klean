@@ -32,8 +32,10 @@ as a freestanding executable and a shared object. An indexed load
 followed by a return earns a two-step bound. Reversing that load into
 a store removes the proof. Changing a loop load
 to a store removes the loop and all three dependent return proofs.
-A caller spills a quadword and makes a call two levels deep. Moving
-its spill one byte across the return slot loses that frame proof.
+A caller spills a quadword and a 16-byte XMM register before a nested
+call. Moving either spill one byte into the return slot loses that
+frame proof. Redirecting a floating-point conversion from RAX to RBX
+keeps the stack window but loses register restoration.
 The callee saves RBX, clears it, calls the loop and restores RBX.
 Changing its POP destination to RCX keeps all five stack-window
 proofs but loses register restoration for the callee and its caller.
@@ -76,9 +78,10 @@ assembly records, per-property receipts and the full gap inventory.
 ## Linked bytes
 
 Binary-only replay at bias `0x400000` closed at least one property
-for **626 of 1,840 distinct entries** in a fresh Clang 19.1.7 build.
-The [copy receipts](#copy-receipts-at-runtime-addresses) add two
-entries to the 624 verified on the same file before this change.
+for **748 of 1,840 distinct entries** in a fresh Clang 19.1.7 build.
+The [SIMD stack graphs](#simd-instructions-in-stack-graphs) add 122
+entries to the previous 626, which include the two
+[copy receipts](#copy-receipts-at-runtime-addresses).
 
 The earlier paired sweep measured **624 LinkedBinaryClosed** among 1,840 distinct
 function entry addresses in `.text`, with **501 SSA pairs**. These are
@@ -418,6 +421,8 @@ lake env lean "$target/Resume.lean"
 
 ### Stack windows and nested calls
 
+The earlier paired sweep produced the following counts.
+
 | Stack-window property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 |---|---:|---:|---:|---:|
 | Through the outer return | 1,840 | 254 | 254 | 254 |
@@ -438,8 +443,8 @@ Minimum stack requirements and allocation remain open.
 
 The graph key includes the stack offset and all live continuation
 slots. A direct call writes the actual return PC. Every subsequent
-push, call or RSP-relative scalar store must miss every byte of each
-live slot. An inner return must read the saved word at the right RSP.
+push, call or RSP-relative store must miss every byte of each live
+slot. An inner return must read the saved word at the right RSP.
 Both conditional successors are checked. A loop back edge reuses the
 same invariant, including the continuation stack. A return graph
 checks through the outer RET. A graph with a syscall cut stops
@@ -454,6 +459,45 @@ imports. Lean checks the transitive bodies for write exclusion and relates each 
 SSA step, including calls and returns, to every linked prefix outside
 the window. The paired theorem compares memory effects. It does not
 establish corresponding call sequences, argument values or results.
+
+### SIMD instructions in stack graphs
+
+On an unmodified Clang 19.1.7 build of musl 1.2.5 at bias `0x400000`,
+SIMD support added **128 stack graphs**. Of these, 107 check through
+the outer return and prove callee-saved register restoration. The other
+21 include a syscall cut. Of the new graphs, 37 contain a direct call.
+The largest, `tanh`, has 558 instruction and context pairs.
+Six entries already had a first-transfer proof, so the union gained
+122 distinct addresses.
+
+The binary-only replay retained all 507 earlier stack graphs. All
+25,281 instruction and context pairs matched LLVM disassembly.
+
+| Property | Earlier graphs | Added with SIMD | Total |
+|---|---:|---:|---:|
+| Stack window through return | 254 | 107 | 361 |
+| Stack window with a syscall cut | 253 | 21 | 274 |
+| Callee-saved registers at outer return | 254 | 107 | 361 |
+
+Replaying the 128 new graphs using instruction lengths from LLVM objdump
+checked all 9,799 instruction and context pairs against the same ELF.
+Its SHA-256 was
+`14c44f8d1245e9b8c857e71de4a00e868e4765f6ab3e3c2cc81b43e7a4ea0a17`.
+
+The stack checker follows the shared decoder's SSE moves, arithmetic,
+comparisons, logical operations and conversions. A move or conversion
+that writes a general-purpose register must preserve RSP. If it writes
+RBX, RBP or R12–R15, the entry value must already be saved for the
+restoration proof. An XMM spill needs a constant displacement from RSP.
+The proof checks both quadwords of a 16-byte spill against the window,
+live return addresses and tracked register saves.
+
+Replay checks the fallthrough path even when an instruction can fault.
+A stop in the ISA model, for example on a misaligned MOVAPS or an
+unmasked floating-point exception, keeps RIP at that instruction and
+retains the call context. The memory guarantee includes the stopping
+step. Register restoration applies only at the outer RET. The proofs
+leave exception delivery, numerical accuracy and termination open.
 
 ### Callee-saved registers
 
@@ -530,7 +574,8 @@ subset. It carries no `number_operand`. Both are counted once under
 three first-transfer counts under `boundary`. The `frame` section
 separates `through_return` and `syscall_cut`. The `callee_saved` tiers
 count a subset of `through_return`. Each frame receipt has a matching
-boolean flag. Frame nodes record the PC, unsigned modular offset
+boolean flag. `frame.simd_graphs` counts the frames marked `has_simd`
+across both exit policies. Frame nodes record the PC, unsigned modular offset
 from entry RSP, live slot offsets
 and return words, and the fetched bytes. The SSA image lists the
 definition digests and symbolic dependency indices.

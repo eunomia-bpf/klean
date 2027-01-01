@@ -277,7 +277,8 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
         return read(env, ins["v"], int(extract.iw(ins["ty"]))) or WORD
     if op == "alloca":
         return WORD
-    if op == "gep" and (ins.get("byte_offset", 0) is not None or "stride_bytes" in ins):
+    if op == "gep" and (ins.get("byte_offset", 0) is not None
+                        or "stride_bytes" in ins or "indexed" in ins):
         base = read(env, ins["base"], 64)
         if base and all(read(env, v, 64) for _, v in ins["steps"]):
             if base.hi is not None and base.lo >> 64 == base.hi >> 64:

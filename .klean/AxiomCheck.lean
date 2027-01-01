@@ -562,6 +562,7 @@ open Lean
     ``Klean.Llvm.Address.in_bounds,
     ``Klean.Llvm.Address.defined,
     ``Klean.Llvm.Address.path_element,
+    ``Klean.Llvm.Address.path_strided,
     ``Klean.Llvm.Address.elements_apart,
     ``Klean.Llvm.Address.fields_apart,
     ``Klean.Llvm.Address.apply_gep,

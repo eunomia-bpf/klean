@@ -19,6 +19,7 @@ import Solver.EndToEnd.Layers
 import Solver.EndToEnd.Boot
 import Solver.EndToEnd.BootWrites
 import Solver.EndToEnd.Stages
+import Solver.EndToEnd.BootPatch
 import Solver.EndToEnd.CallResource
 import Solver.EndToEnd.BootRelocation
 import Solver.Flow
@@ -243,6 +244,12 @@ open Lean
     ``Solver.EndToEnd.Stages.reach_split,
     ``Solver.EndToEnd.Stages.stage_safety,
     ``Solver.EndToEnd.Stages.handover,
+    ``Solver.EndToEnd.Boot.Loaded.variant,
+    ``Solver.EndToEnd.Boot.Patching.reachable,
+    ``Solver.EndToEnd.Boot.Keeps.poke,
+    ``Solver.EndToEnd.Boot.Variant.fetch_mem,
+    ``Solver.EndToEnd.Boot.patched_split,
+    ``Solver.EndToEnd.Boot.elf_patched_safety,
     ``Solver.EndToEnd.CallResource.preserve,
     ``Solver.EndToEnd.CallResource.valid_safe,
     ``Solver.EndToEnd.CallResource.verified,

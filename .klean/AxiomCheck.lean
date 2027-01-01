@@ -87,6 +87,7 @@ import EnvSpec.Asm
 import EnvSpec.Flow
 import EnvSpec.FlowScan
 import Solver.ThirdParty
+import Solver.Binary
 import Solver.Certificate.FlowOwnership
 import Solver.Llvm.Symbolic.Call
 open Lean
@@ -1156,3 +1157,35 @@ open Lean
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} generic solver statements)"
+
+#eval show CoreM Unit from do
+  let env ← getEnv
+  let cs : List Name := [
+    ``Solver.Binary.lift_exact,
+    ``Solver.Binary.bound_elf,
+    ``Solver.Binary.step_iff,
+    ``Solver.Binary.simulation,
+    ``Solver.Binary.verified,
+    ``Solver.Binary.Path.steps,
+    ``Solver.Binary.Transfer.footprint,
+    ``Solver.Binary.Transfer.write_count,
+    ``Solver.Binary.Transfer.frame,
+    ``Solver.Binary.Transfer.disjoint_ordered,
+    ``Solver.Binary.Transfer.ordered_copy,
+    ``Solver.Binary.Transfer.progress,
+    ``Solver.Binary.Transfer.repeated,
+    ``Solver.Binary.Transfer.Loop.rank,
+    ``Solver.Binary.Transfer.Loop.counted,
+    ``Solver.Binary.Stub.Move.correct,
+    ``Solver.Binary.Stub.enters,
+    ``Solver.Binary.Stub.trap_frame,
+    ``Solver.Binary.Stub.returns,
+    ``Solver.Binary.Stub.leafReturn,
+    ``Solver.Binary.summarize_sound,
+    ``Solver.Binary.Family.sound,
+    ``Solver.Binary.realized,
+    ``Solver.Binary.certify,
+    ``Solver.Binary.lifted]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} binary statements)"

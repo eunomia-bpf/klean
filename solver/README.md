@@ -70,6 +70,12 @@ The checked counter is a natural number.
 width for one thread or an interleaving of threads, when the initial value plus
 the checked peaks fits in that width.
 
+[Nested](Solver/Resource/Nested.lean) lets handlers interrupt a function, and
+each other, between any two steps. For handlers whose summary requires nothing
+and has no nonzero net change, the interrupted function is in a state it also
+reaches alone, and the counter grows by at most the active peaks. Which
+functions a machine starts as handlers remains a premise.
+
 ## Structural relational replay
 
 ```bash

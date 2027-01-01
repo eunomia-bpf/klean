@@ -16,8 +16,10 @@ target=$(mktemp -d)
 usecases/musl/scripts/fetch-and-verify.sh "$target"
 ```
 
-The offline smoke runs the same checkers on six freestanding functions.
+The offline smoke runs the same checkers on seven freestanding functions.
 It includes a missing release, a syscall interface and two byte buffers.
+A byte copy closes access ordering while retaining a load assumption for
+the defined-store property.
 The full command checks the archive before unpacking, configures an
 out-of-tree build with `CC=clang CFLAGS="-g -fno-discard-value-names"` and
 `--disable-static`, then builds `lib/libc.so`. Clang's `-MJ` fragments
@@ -31,9 +33,10 @@ python3 usecases/musl/scripts/sweep.py --build-dir "$target/build" \
 ```
 
 Both commands accept `--lock FILE` for shared replay. The default lock is
-local to the report. Keep the build, archive and source together. Replay
-checks the entire source tree against the archive and regenerates textual
-IR from the compilation database. `summary.json` records input and IR
+local to the report. Keep the build, archive and source at their original
+paths. Clang records the absolute build directory. Replay checks that
+directory, compares the source tree with the archive and regenerates
+textual IR from the compilation database. `summary.json` records input and IR
 digests. The directory also contains layouts, source-qualified call and
 assembly records, per-property receipts and the full gap inventory.
 
@@ -86,7 +89,35 @@ pack identifies the assumed register interface. All 504 syscall sites use
 a fixed accumulator input (`{ax}`) where the current checker requires a
 tied input (`0`). Matching the pack supplies no proof of the syscall.
 
-## Top ten read-only gaps
+## SSA coverage gaps
+
+Each SSA property has a `*-gaps.jsonl` file keyed by source unit and
+function. Its rows and the receipts with empty residuals partition the
+1,843 definitions. The sweep checks this partition and reports the counts
+in `ssa.<property>.gaps` in `summary.json`.
+
+For defined stores and access ordering, we group functions without a
+proof plan by calls or external effects first, then by missing memory
+operations. We count plans dropped during SSA emission separately from
+checked receipts with outstanding assumptions.
+
+| Gap | Defined shared stores | No read after write |
+|---|---:|---:|
+| Call or external effect | 1,553 | 1,553 |
+| No store | 207 | 207 |
+| No load | — | 28 |
+| Store source or shape | 38 | — |
+| Access order or control flow | — | 22 |
+| SSA emission | 4 | 4 |
+| Residual load contract | 23 | 0 |
+| Total open | 1,825 | 1,814 |
+
+Step bounds remain open for 1,618 functions. The search accepts scalar
+stores and needs an acyclic control-flow graph. Its three largest gaps
+are `call llvm.lifetime.start.p0` (336), `ptrtoint` (201) and `bitcast`
+(101). See `step-bounds-gaps.jsonl` for the full inventory.
+
+### Top ten read-only gaps
 
 For each of the 1,663 functions without a read-only receipt, count the
 first operation outside the search fragment in printed IR order. Calls

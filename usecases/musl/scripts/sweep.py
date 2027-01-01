@@ -2,6 +2,7 @@
 """Replay the shared whole-build checkers on one musl compilation database."""
 import argparse
 from collections import Counter, defaultdict
+from contextlib import ExitStack
 import fcntl
 import json
 from pathlib import Path
@@ -94,39 +95,70 @@ def assembly(work, lock, inventory, units, contracts):
     return result
 
 
-def blocker(fn):
-    """First operation outside the read-only search fragment in printed IR order."""
+def blocker(fn, key, plans):
+    """Diagnose absent receipts without promoting a search result to a proof."""
+    if key in plans:
+        return "SSA emission"
+    if key in ("defined_stores", "access_order"):
+        ops = {ins["op"] for _, _, ins in extract.instructions(fn)}
+        if ops & {"call", "call_asm", "callbr", "invoke", "extram"}:
+            return "call or external effect"
+        if "store" not in ops:
+            return "no store"
+        if key == "defined_stores":
+            return "store source or shape"
+        return "no load" if "load" not in ops else "access order or control flow"
+
+    # The step-bound search also accepts scalar stores.
+    allowed = ssa.SCALAR | {"ret", "br", "cbr", "switch", "unreachable"}
+    if key == "step_bounds":
+        allowed.add("store")
     for _, _, ins in extract.instructions(fn):
         op = ins["op"]
         if op == "call":
             return "call " + (ins["callee"] or "<indirect>")
         if op == "call_asm":
             return "asm " + extract.asm_text(ins["site"])
-        if op not in ssa.SCALAR and op not in {"ret", "br", "cbr", "switch", "unreachable"}:
+        if op not in allowed:
             return op
-    return "SSA emission" if ssa.read_only_candidate(fn) else "control flow"
+    return "control flow"
 
 
-def projections(work, build, lock, contracts, read_only):
-    checked = {(r["unit"], r["name"]) for r in rows(work / "read-only.jsonl")}
-    failures, accesses, proofs = Counter(), {}, []
-    with (work / "read-only-gaps.jsonl").open("w") as gaps:
+def projections(work, build, lock, contracts, properties):
+    pending, failures, streams = {}, {}, {}
+    accesses, proofs = {}, []
+    with ExitStack() as stack:
+        for key, prop in properties.items():
+            stem = key.replace("_", "-")
+            receipts = rows(work / f"{stem}.jsonl")
+            pending[key] = {(r["unit"], r["name"]): r["residual"] for r in receipts}
+            if len(pending[key]) != prop["tiers"]["LocallyCertified"]:
+                raise ValueError(f"inconsistent {key} receipts")
+            failures[key] = Counter()
+            streams[key] = stack.enter_context((work / f"{stem}-gaps.jsonl").open("w"))
         for unit, path in cache.inputs(work / "ir", build):
             for fn in extract.iter_functions(path.read_text()):
                 name = fn["name"]
-                if (unit, name) not in checked:
-                    reason = blocker(fn)
-                    failures[reason] += 1
-                    print(json.dumps(dict(unit=unit, name=name, reason=reason)), file=gaps)
+                plans = ssa.plans(fn)
+                for key, receipts in pending.items():
+                    residual = receipts.pop((unit, name), None)
+                    if residual == []:
+                        continue
+                    reason = ("residual " + ", ".join(residual) if residual
+                              else blocker(fn, key, plans))
+                    failures[key][reason] += 1
+                    print(json.dumps(dict(unit=unit, name=name, reason=reason)), file=streams[key])
                 if name in contracts:
                     if name in accesses:
                         raise ValueError(f"ambiguous buffer contract for {name}")
                     parts, uses = buffer.certificates(fn, contracts[name], len(proofs))
                     proofs.extend(parts)
                     accesses[name] = dict(unit=unit, accesses=uses)
-    if (len(checked) != read_only["ClosedForProperty"]
-            or failures.total() + len(checked) != read_only["Extracted"]):
-        raise ValueError("read-only receipts do not partition the inventory")
+    for key, prop in properties.items():
+        tiers = prop["tiers"]
+        if pending[key] or failures[key].total() + tiers["ClosedForProperty"] != tiers["Extracted"]:
+            raise ValueError(f"{key} receipts and gaps do not partition the inventory")
+        prop["gaps"] = dict(sorted(failures[key].items(), key=lambda kv: (-kv[1], kv[0])))
     if accesses.keys() != contracts.keys():
         raise ValueError("missing buffer contract targets")
     with lock.open("a") as guard:
@@ -135,7 +167,7 @@ def projections(work, build, lock, contracts, read_only):
     bounds = dict(property="fixed buffer access bounds and initialization",
                   tiers=whole.local_tiers(len(accesses), len(accesses)), functions=accesses,
                   theorem="Klean.Llvm.Buffer.check_sound")
-    return bounds, dict(sorted(failures.items(), key=lambda kv: (-kv[1], kv[0])))
+    return bounds
 
 
 def run(build, work, lock, properties, artifact=None):
@@ -179,9 +211,7 @@ def run(build, work, lock, properties, artifact=None):
     report["flow"] = flow(work, build, pack, lock, inventory, units)
     report["assembly"] = assembly(work, lock, inventory, units, contracts)
     report["ssa"] = ssa.replay(work, build, pack, lock, inventory, units)
-    read_only = report["ssa"]["read_only"]
-    report["bounds"], read_only["gaps"] = projections(
-        work, build, lock, spec["buffers"], read_only["tiers"])
+    report["bounds"] = projections(work, build, lock, spec["buffers"], report["ssa"])
     report["ir"] = whole.check_snapshot(work, snapshot, inventory)
     if before != {p.name: whole.digest(p) for p in paths}:
         raise ValueError("build or packs changed during replay")

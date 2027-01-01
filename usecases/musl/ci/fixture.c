@@ -22,6 +22,11 @@ void clear_byte(unsigned char *p)
     *p = 0;
 }
 
+void copy_byte(unsigned char *dst, const unsigned char *src)
+{
+    *dst = *src;
+}
+
 long service(long number)
 {
     long result;

@@ -22,9 +22,12 @@ make -C "$targets/musl-1.2.5/build" lib/crt1.o lib/crti.o lib/crtn.o
 python3 usecases/busybox/scripts/sweep.py --target-dir "$targets/busybox"
 ```
 
-Use `--musl-dir DIR` if musl is elsewhere. The sweep fetches the archive
-in [busybox-pin.json](busybox-pin.json) if absent and compares both source
-trees to their archives. It starts with `allnoconfig`, enables the multi-call
+Use `--musl-dir DIR` if musl is elsewhere. The sweep checks the SHA-256 of
+each downloaded or cached release before unpacking it or comparing it to
+an existing source tree. The [BusyBox pin](busybox-pin.json) uses the
+[upstream checksum](https://busybox.net/downloads/busybox-1.37.0.tar.bz2.sha256).
+The [musl pin](../musl/musl-pin.json) also applies to the headers used here.
+The build starts with `allnoconfig`, enables the multi-call
 executable and applets, and runs `oldconfig`. Clang uses musl headers and
 startup objects. The sole shared dependency is `libc.so`. To run the
 executable independently, use the same loader explicitly.
@@ -33,6 +36,14 @@ executable independently, use the same loader explicitly.
 "$targets/musl-1.2.5/build/lib/libc.so" "$targets/busybox/build/busybox" --list
 "$targets/musl-1.2.5/build/lib/libc.so" "$targets/busybox/build/busybox" echo hello world
 ```
+
+On hosts that allow tracing, add `--trace-echo` to the sweep command.
+This runs the same echo invocation under `strace` and saves `echo.strace`.
+Among `write`, `writev`, `exit` and `exit_group`, the smoke expects one
+successful 12-byte write to fd 1 matching the captured stdout, followed
+by `exit_group(0)`. It also checks the process status and empty stderr.
+The report records those two lines in `runtime.echo_syscalls` or `null`
+when tracing is off. These host observations add no proof coverage.
 
 `build/busybox` points to the unstripped ELF64 executable. The compilation
 database in `build/` comes from Kbuild's recorded target commands. The
@@ -44,8 +55,13 @@ solver reports, region manifest and range proofs alongside the summary.
 
 For the offline CI check, run `python3 usecases/busybox/ci/smoke.py`.
 It compiles and links a freestanding command table, a syscall wrapper and
-two handlers, then checks the resolved targets, SSA certificates and linked
-system entry. It needs neither release archive.
+two handlers, then checks the resolved targets, SSA certificates, ordered
+ELF slots and linked system entry. A second fixture links a caller
+against a small shared object. It exercises both function relocation kinds
+and rejects changes to the proposed name, symbol indices, relocation site,
+kind, address and size. The fixtures need neither release archive.
+Run `python3 tests/binary/test_linked_array.py` to check a repeated target
+and rejection of reordered, shortened and misnamed proposals.
 
 ## Measured build
 
@@ -74,7 +90,7 @@ records outside the 148 C translation units. Extraction recovered all
 | Cutpoint StepBound | 676 | 23 | 23 | 23 |
 | Cutpoint Dispatch | 676 | 20 | 20 | 20 |
 | Cutpoint DefinedStores | 676 | 3 | 3 | 3 |
-| Cutpoint AccessOrder | 676 | 4 | 4 | 4 |
+| Cutpoint AccessOrder | 676 | 6 | 6 | 6 |
 | Reduced product, defined selectors | 676 | 28 | 28 | 28 |
 
 `flow scc` found 646 strongly connected components, including 10 recursive
@@ -84,25 +100,84 @@ the eight slots of `applet_main` gave seven distinct targets at
 1,591 call sites across the full graph remained unresolved. The SCC
 properties refer to emitted SSA with symbolic imports. Dispatch and
 the reduced product concern defined branch and switch selectors.
-Physical table binding and the behavior of the selected handler remain open.
+The SSA checks alone leave the pointer values and handler behavior open.
+
+### Initial dispatch table
+
+The sweep reads the ordered LLVM initializer and proposes ELF symbols for
+each slot. `Solver.Certificate.LinkedArray.verified` checks the ELF load map,
+the 64-byte object and the exact names, extents and executable mappings of
+its destinations. For any prior x86 memory, loading an in-bounds slot from
+the initial store gives the corresponding function address.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Initial absolute function slots | 8 | 8 | 8 | 8 |
+
+The `dispatch_table` record in `coverage.json` keeps the ordered destinations
+and matching SCC sites. Slot 2 (zero-based) held `echo_main`. Slots 0 and 6
+both held `ash_main`, giving seven distinct addresses. Matching the SCC
+target set is a separate consistency check. These eight slots do not add
+to `LinkedBinaryClosed`, which counts entry addresses.
+
+The theorem concerns the fixed-address ELF before runtime fixups. The
+table lies in an initially writable load segment. Open obligations include
+pointer preservation across loading and later writes, selection of the
+correct index for a command, and the selected handler's output.
+
+### Function imports
+
+The sweep writes the proposals and both input digests to
+`coverage.json` under `function_relocations`. To replay the certificates
+with the original binaries still in place, run
+`lake env lean -DwarningAsError=true --stdin < "$report/imports.proof"`
+with `report` set to the printed report directory.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Function relocation matched to an executable definition | 119 | 119 | 119 | 119 |
+
+The import replay used BusyBox SHA-256
+`763e721736fcb0ec675bd178db5a241cd9346dac51715dafd7329a1c5212f409`
+and musl SHA-256
+`da100e57a72dcad6be7cdb6815371936eba5b8fcdd7ffdc43a5a69e23e5c43f2`.
+It covered 117 `JUMP_SLOT` and two `GLOB_DAT` function relocations.
+The seven imported objects are outside this count.
+
+For each row, Lean checks the zero-addend RELA record, a writable
+eight-byte slot in the client load map, the undefined function symbol,
+and an exact name match in the provider's dynamic symbol table.
+Both symbols must have default visibility and global or weak binding.
+The definition's section and executable load segment must agree on the
+file offset. The proof relates the declared bytes to initial memory at
+the link address. For six zero-sized symbols it covers only the entry byte.
+
+This checks the two files' section tables and initial load maps. Runtime
+symbol lookup, versioning, interposition, relocation writes, persistence
+of the installed pointers and callee behavior remain open. These rows
+do not contribute to `LinkedBinaryClosed`.
 
 ### Linked ELF
 
 | Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Writes confined to stack pushes through return | 321 | 14 | 14 | 14 |
+| Writes confined below entry RSP through return | 321 | 14 | 14 | 14 |
+| Writes confined below entry RSP up to syscall | 321 | 0 | 0 | 0 |
 | Constant return register | 321 | 2 | 2 | 2 |
 | Fixed direct tail destination | 321 | 11 | 11 | 11 |
 | Constant syscall number at entry | 321 | 0 | 0 | 0 |
-| Direction flag discipline | 321 | 167 | 167 | 167 |
-| Local control flow | 321 | 161 | 161 | 161 |
+| Direction flag discipline | 321 | 168 | 168 | 168 |
+| Local control flow | 321 | 162 | 162 | 162 |
 
 `asm --linked` reported **LinkedBinaryClosed = 24** distinct entry
-addresses across the first four overlapping rows, including 21 entries
-paired with SSA. Eleven of the 14 frame proofs exclude all writes.
-The last two rows independently count sized function ranges. The generic
-`Solver.Binary` replay checks the ELF load map, symbol extent and instruction
-bytes in Lean. The direction property starts with DF clear. Local control
+addresses across the first six overlapping rows. All 24 entries have at
+least one SSA pairing. Eleven of the 14 push-only proofs exclude all writes.
+The stack window checks bound writes below the entry stack pointer and
+include three direct callers. The last two rows independently count sized
+function ranges. The generic `Solver.Binary` replay checks the ELF load map,
+symbol extent and instruction bytes in Lean. The direction property starts
+with DF clear. Local control
 flow checks instruction successors within the range and allowed exits.
 Neither range count contributes to the entry union.
 

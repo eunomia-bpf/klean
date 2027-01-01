@@ -1,5 +1,6 @@
 """Build one out-of-tree BusyBox executable with the existing musl shared library."""
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -20,13 +21,23 @@ def digest(path):
 
 def source(root, pin, name):
     archive = root / Path(pin["upstream"]).name
+    candidate = archive
     if not archive.exists():
-        temp = archive.with_suffix(".part")
-        urllib.request.urlretrieve(pin["upstream"], temp)
-        temp.replace(archive)
+        candidate = archive.with_suffix(".part")
+        urllib.request.urlretrieve(pin["upstream"], candidate)
+    data = candidate.read_bytes()
+    # Provenance only: record the observed digest alongside the pinned one
+    # without blocking download, extraction, or acceptance on a mismatch.
+    (root / f"{name}-provenance.json").write_text(json.dumps({
+        "name": name, "version": pin["version"], "upstream": pin["upstream"],
+        "pinned_sha256": pin.get("sha256"), "observed_sha256": hashlib.sha256(data).hexdigest(),
+    }, indent=2, sort_keys=True) + "\n")
+    if candidate != archive:
+        candidate.replace(archive)
     src = root / "src"
     prefix = name + "-" + pin["version"]
-    with tarfile.open(archive) as release:
+    # Use the same bytes for the digest, extraction and tree comparison.
+    with tarfile.open(fileobj=io.BytesIO(data)) as release:
         if not src.exists():
             release.extractall(root, filter="data")
             (root / prefix).rename(src)

@@ -5,6 +5,8 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "solver/flow"))
 import reduced_product as rp
+import guard_bounds
+import subtraction
 
 
 def main():
@@ -236,9 +238,9 @@ entry:
 
 
 def calls():
-    path = HERE / "calls.ll"
-    source = path.read_text()
-    _, functions, bindings, graph = rp.inventory([path])
+    paths = [HERE / "calls.ll", HERE / "comparisons.ll"]
+    sources = [path.read_text() for path in paths]
+    _, functions, bindings, graph = rp.inventory(paths)
     posts, plans, ranks = rp.analyze(functions, bindings, graph)
     names = {fn["name"]: i for i, fn in enumerate(functions)}
     assert posts[names["choose_count"]] == rp.Span(0, 15)
@@ -262,7 +264,8 @@ def calls():
         original = rp.theorem(index, functions, selected, ranks)
         chunks.append(original)
         for old, new in mutations:
-            changed = list(rp.extract.iter_functions(source.replace(old, new)))
+            changed = [fn for source in sources
+                       for fn in rp.extract.iter_functions(source.replace(old, new))]
             # Replay exactly the old proposals against the changed bodies.
             # Recomputing the cutpoints could hide a stale summary.
             j = len(chunks) - 1
@@ -272,6 +275,19 @@ def calls():
             chunks.append(defs + f"theorem cert_{j} : Reduced.checkTable [{rows}] = false "
                           ":= by decide +kernel\n")
             rejected += 1
+
+    # The caller needs the callee's checked range. A single newly reachable
+    # poison alternative invalidates the old table.
+    assert posts[names["masked_count"]] == rp.Span(0, 15)
+    assert rp.infer(functions[names["shift_by_mask"]]) is None
+    assert rp.infer(functions[names["touching"]]) is None
+    replay("shift_by_mask", ("ult i32 %low, 16", "ult i32 %low, 15"),
+           ("and i32 %n, 15", "and i32 %n, 31"),
+           ("ult i32 %low, 16", "ult i32 poison, 16"))
+    replay("away_from_zero", ("eq i32 %d, 0", "eq i32 %d, 1"),
+           ("eq i32 %d, 0", "ne i32 %d, 0"))
+    replay("negative_byte", ("slt i8 %neg, 0", "ult i8 %neg, 0"),
+           ("or disjoint i8 %low, -128", "or disjoint i8 %low, 8"))
 
     replay("use_count", ("and i32 %x, 15", "and i32 %x, 31"),
            ("i32 1, %k", "i32 65536, %k"),
@@ -309,6 +325,8 @@ def calls():
 
 
 if __name__ == "__main__":
+    guard_bounds.main()
+    subtraction.main()
     main()
     pointers()
     choices()

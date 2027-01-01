@@ -28,7 +28,7 @@ saves repeated edge lookups on large switches.
 
 Leading phi operands read one predecessor snapshot. Replay reduces masks,
 signed ranges and packed pointer displacements to unsigned bounds and can
-refine the taken edge of an unsigned comparison. Arithmetic checks include
+refine both edges of an unsigned comparison. Arithmetic checks include
 shift counts, wrap flags, nonzero divisors and signed division overflow.
 An exact division needs more than a nonzero divisor and stays unsupported.
 
@@ -95,13 +95,27 @@ equality. Within one block it uses the signed or unsigned 64-bit offset
 order. Across blocks the embedding supplies `Rt.ptrOrder`. The default
 `false` is one replay choice and gives no evidence about address order.
 The selector proof covers both outcomes. Only integer comparisons against
-a literal can tighten the taken edge's unsigned bound.
+a literal can tighten the outgoing unsigned bounds.
 
 Standalone replay assigns each global name a symbolic nonzero pointer.
 `Rt.globalAddr` can supply actual bindings, including aliases or a null
 weak reference. The forward checker treats a global as an arbitrary
 defined word. Unsupported pointer expressions, non-integral address
 spaces and explicitly non-64-bit pointer layouts remain open.
+
+## Unsigned guards
+
+When a branch uses the immediately preceding `icmp ult` result, replay
+checks that the compared register already fits the integer width. It
+masks the literal to that width. For a threshold `k`, the true edge
+implies `x < k` and the false edge implies `x ≥ k`. An infeasible edge
+keeps a singleton at the nearest endpoint. If both edges have the same
+destination, its cut must cover both outcomes.
+
+Run `python3 tests/summary/guard_bounds.py` to replay a shift and division
+on opposite paths and a caller whose divisor comes from a phi. Comparing
+with `i8 -8` gives the false edge a lower bound of 248. The fallback value
+250 keeps the joined return interval within [248, 255].
 
 ## Pointer values across SSA choices
 
@@ -121,3 +135,15 @@ example, the two possible results in `choose_address` give a caller
 the interval [3, 7] through a freeze and a call. The caller needs both
 endpoints to justify its shift and remainder. The tests replay the same
 certificates after changing either bound or introducing poison.
+
+## Subtraction across calls
+
+For masked intervals `[a,b]` and `[c,d]`, subtraction yields `[a-d,b-c]`
+when `d ≤ a`. When `b < c`, every pair borrows, so replay adds the word
+modulus to both differences. Otherwise the result can include both zero
+and the maximum word. Replay then retains only definedness. In all cases
+the existing checks for `nuw` and `nsw` must succeed.
+
+The summary checks include `subtraction.ll`. Run
+`python3 tests/summary/subtraction.py` to isolate the shift, division and
+mixed-borrow callers and the rejected return promises and body mutations.

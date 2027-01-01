@@ -156,12 +156,19 @@ theorem gsSubImm (sz : Size) (d imm : Val) (len : Nat) :
   intro s h
   exact ⟨by simp [step, h, gs], h⟩
 
-theorem preemptRead (sz : Size) (d : Val) (r : GPR) (len : Nat) :
-    x86 [⟨.mov sz (.reg r) (gs d), len⟩] fun s =>
-      (s.setReg sz r (s.readMem sz (s.gsBase + d))).advance len := by
+/-- A displacement-only load uses the selected segment base on every live
+input. The decoder has already sign-extended the displacement. -/
+theorem segmentRead (seg : Seg) (sz : Size) (d : Val) (r : GPR) (len : Nat) :
+    x86 [⟨.mov sz (.reg r) (.mem { seg := some seg, disp := d }), len⟩] fun s =>
+      (s.setReg sz r (s.readMem sz (s.segBase (some seg) + d))).advance len := by
   apply x86_one
   intro s h
-  exact ⟨by simp [step, h, gs], h⟩
+  exact ⟨by simp [step, h], h⟩
+
+theorem preemptRead (sz : Size) (d : Val) (r : GPR) (len : Nat) :
+    x86 [⟨.mov sz (.reg r) (gs d), len⟩] fun s =>
+      (s.setReg sz r (s.readMem sz (s.gsBase + d))).advance len :=
+  segmentRead .gs sz d r len
 
 /-- With distinct registers the write address is unchanged when XADD
 returns the old memory value in src. -/

@@ -3,22 +3,27 @@ import Solver.Llvm.Effect
 import EnvSpec.Asm
 
 /-! Compare the selected accumulator observation with the emitted SSA.
-For a system entry the observation is the first fixed input of the
+For a system entry the observation is a fixed accumulator input of the
 specified inline statement, independent of every other SSA register.
 The handler, the other arguments and the continuation are outside it. -/
 namespace Solver.Certificate.LinkedValue
 open Klean.Llvm
 
-def input (f : Fn) (site : EnvSpec.Asm.Site) : Option Val := do
+private def statement (f : Fn) (site : EnvSpec.Asm.Site) : Option (Stmt × Call) := do
   let block ← f.blocks.find? (fun b => b.label == "entry")
   guard (block.label == site.block && !site.callbr && site.text == "syscall" &&
     site.signature == "i64" && site.flags.contains "sideeffect" &&
-    "x86_64-".toList.isPrefixOf site.triple.toList &&
-    ("={ax},{ax},".toList.isPrefixOf site.constraints.toList ||
-     "={ax},0,".toList.isPrefixOf site.constraints.toList))
+    "x86_64-".toList.isPrefixOf site.triple.toList)
   let st ← block.body[site.index]?
   let .call c := st.body | none
   let .asm "syscall" true := c.callee | none
+  return (st, c)
+
+/-- The original first-operand observation does not check the remaining constraints. -/
+def input (f : Fn) (site : EnvSpec.Asm.Site) : Option Val := do
+  let (_, c) ← statement f site
+  guard ("={ax},{ax},".toList.isPrefixOf site.constraints.toList ||
+    "={ax},0,".toList.isPrefixOf site.constraints.toList)
   c.args.head?
 
 def agrees (f : Fn) (site : EnvSpec.Asm.Site) (n : Nat) : Bool :=
@@ -43,6 +48,41 @@ theorem pairedEntry {f : Fn} {symbol : String} {site : EnvSpec.Asm.Site}
   next v eq =>
     rw [← eq_of_beq arg] at code
     exact ⟨name, _, eq, fun _ => ⟨_, rfl, eq_of_beq arg, verified code⟩⟩
+
+/-- Match the ordered constraints and type spellings to the site, and
+the selected literal to the call. Other register values are not checked. -/
+def numberInput (f : Fn) (site : EnvSpec.Asm.Site) (l : Solver.Isa.Syscall.Layout)
+    (slot : Nat) : Option Int := do
+  let (st, c) ← statement f site
+  let some (.i 64) := c.ret | none
+  let clobbers := site.clobbers.map fun r => "~{" ++ r ++ "}"
+  let types := site.operands.map fun v => String.ofList (v.toList.takeWhile (!·.isWhitespace))
+  guard (site.successors.isEmpty && site.result.isSome && site.result == st.result.map ("%" ++ ·) &&
+    c.args.length == site.operands.length &&
+    site.clobbers.contains "rcx" && site.clobbers.contains "r11" &&
+    site.clobbers.all (fun r => site.clobbers.count r == 1 &&
+      ["rcx", "r11", "memory", "cc", "dirflag", "fpsr", "flags"].contains r) &&
+    site.constraints == String.intercalate "," (l.output :: l.inputs.map Prod.fst ++ clobbers) &&
+    l.inputs.map Prod.snd == types)
+  let .int 64 v ← c.args[slot]? | none
+  guard (site.operands[slot]? == some ("i64 " ++ toString v))
+  return v
+
+def PairedNumber (f : Fn) (symbol : String) (site : EnvSpec.Asm.Site)
+    (l : Solver.Isa.Syscall.Layout) (slot addr bias : Nat) (xs : Chunks) (n resume : Nat) : Prop :=
+  f.name = symbol ∧ l.check slot = true ∧ ∃ v, numberInput f site l slot = some v ∧
+    (∀ rt, evalVal rt 64 (.int 64 v) = some n) ∧
+    VerifiedBy addr bias xs (.enter n resume) (Entry (List.replicate (xs.length - 1) .tau) n)
+
+theorem pairedNumber {f : Fn} {symbol : String} {site : EnvSpec.Asm.Site}
+    {l : Solver.Isa.Syscall.Layout} {slot addr bias n resume : Nat} {xs : Chunks}
+    (ok : f.name = symbol ∧ l.check slot = true ∧
+      (numberInput f site l slot).map (mask 64) = some n ∧
+      check (addr + bias) none xs = some (.enter n resume)) :
+    PairedNumber f symbol site l slot addr bias xs n resume := by
+  obtain ⟨name, layout, arg, code⟩ := ok
+  obtain ⟨v, value, rfl⟩ := Option.map_eq_some_iff.mp arg
+  exact ⟨name, layout, v, value, fun _ => rfl, (verified code).entry⟩
 
 def returns (f : Fn) (value : Nat) : Bool :=
   match f.blocks, f.ret with

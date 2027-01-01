@@ -13,6 +13,7 @@ import Solver.Isa.Interruptible
 import Solver.Isa.Compare
 import Solver.Isa.Wide
 import Solver.Isa.ProtectionKey
+import Solver.Isa.PlatformRegister
 import Solver.Isa.Counter
 import Solver.Isa.MsrStatus
 import Solver.Isa.Debug

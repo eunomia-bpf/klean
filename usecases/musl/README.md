@@ -16,27 +16,40 @@ target=$(mktemp -d)
 usecases/musl/scripts/fetch-and-verify.sh "$target"
 ```
 
-The offline smoke runs the same checkers on ten freestanding functions.
+The offline smoke runs the same checkers on 14 freestanding functions
+in two translation units. Three callers import a byte reader or a byte
+writer. Reading before clearing closes access ordering. Clearing first
+leaves it open. The smoke also checks that the report rejects stale
+identities, missing call targets and extra credit for supporting bodies.
 It checks write exclusion for a byte-swapping read, access ordering for
 a population count between a load and a store, and the rejection of a
 read after a write.
-It includes a missing release, a syscall interface and two byte buffers.
+It includes a missing release, a syscall interface, an FS-relative load
+and two byte buffers.
 A byte copy closes access ordering while retaining a load assumption for
 the defined-store property. The smoke also links nine assembly entries
-as a freestanding executable and a shared object. Changing a loop load
+as a freestanding executable and a shared object. An indexed load
+followed by a return earns a two-step bound. Reversing that load into
+a store removes the proof. Changing a loop load
 to a store removes the loop and all three dependent return proofs.
 A caller spills a quadword and makes a call two levels deep. Moving
 its spill one byte across the return slot loses that frame proof.
+The callee saves RBX, clears it, calls the loop and restores RBX.
+Changing its POP destination to RCX keeps all five stack-window
+proofs but loses register restoration for the callee and its caller.
+Replaying the executable with unchanged inputs reproduces the JSON
+byte for byte.
 Adding a store only to the innermost SSA function removes both caller
 pairs while leaving the binary frames intact. The direct
 jump to the loop still reaches the same entry. A store on one branch,
 a clobbered return slot pointer, a store after a call and an indirect
 jump stay open. A relocation into code fails replay.
 A duplicate source definition prevents pairing. A second fixture checks
-a negative integer return, a direct tail jump and a system entry in both
-ELF formats. Mutating the syscall immediate changes the verified number
+a negative integer return, a direct tail jump and two system entries in
+both ELF formats. One wrapper ties its second input to the output. Changing
+the syscall number to the first argument keeps the binary observation
 and removes its SSA match. A store or unknown accumulator input blocks
-that proof.
+the binary proof.
 
 The full command checks the archive before unpacking, configures an
 out-of-tree build with `CC=clang CFLAGS="-g -fno-discard-value-names"` and
@@ -85,11 +98,22 @@ checked step. The stronger rows below overlap.
 |---|---:|---:|---:|---:|
 | Writes confined to quadword pushes | 1,840 | 219 | 219 | 219 |
 | Data memory unchanged | 1,840 | 187 | 187 | 187 |
-| Data memory unchanged and bounded steps | 1,840 | 74 | 74 | 74 |
+| Data memory unchanged and bounded steps | 1,840 | 141 | 141 | 141 |
 
-The 74 bounded leaves retain the original proof. Of these, 21 take
-one step, 52 take two and one takes three. Graph replay adds 113
-read-only entries and 32 entries allowing pushes. Of those 32, 21
+Replaying the leaf checker on the same ELF retained all 74 earlier
+bounds and added 67, including `isalpha`, `htonl` and `ns_get32`.
+The 141 leaves cover 1,399 instruction bytes and 535 instructions,
+with bounds of 1 to 20 steps including the return. All 67 additions
+also passed read-only graph replay, so the union stays at 187
+read-only entries. Of these, 46 still need graph replay.
+
+The leaf checker tries prefixes of each 15-byte fetch in increasing
+length using the same exact-slice decoder as graph replay. It accepts
+the first decoded instruction only if it is a checked scalar operation
+or a near return. Lean proves that every issued step executes the
+instruction decoded from precisely the consumed bytes at RIP.
+
+Graph replay also covers 32 entries allowing pushes. Of those 32, 21
 have direct calls in the checked graph. Each caller includes its
 callee bytes and the continuation after the call. Both successors
 of a conditional transfer must close. A back edge reuses the invariant
@@ -99,11 +123,13 @@ The 30 standalone assembly inputs are listed with their object symbols
 in `linked.assembly_symbols`. The same checker closes `__tlsdesc_static`
 as a bounded leaf and `__tlsdesc_dynamic` with pushes. The transfer
 proofs below cover system entry for `__restore_rt`, `__set_thread_area`
-and `__unmapself`, plus the jump in `dlsym`. Copy, fill and execution
-through a syscall handler remain open. Aliases at one address count once.
+and `__unmapself`, plus the jump in `dlsym`. Whole-function copy and fill
+proofs and execution through a syscall handler remain open. Aliases at
+one address count once.
 
-The sweep pairs **147** read-only entries with unambiguous emitted SSA
-definitions, including 69 leaves and 78 graphs. Examples include
+The earlier SSA sweep paired **147** read-only entries with unambiguous
+emitted definitions. Its split of 69 leaves and 78 graphs predates the
+shared decoder. Examples include
 `memcmp`, `strcmp`, `strlen` and `wcslen`. Of these pairs, 135 match
 the exact definition digests of the earlier read-only snapshot.
 Each pair proves that a selected CPU step on the SSA side and any
@@ -111,6 +137,94 @@ linked instruction prefix preserve any relation on SSA physical
 memory and ISA data memory. This compares memory
 effects only. Other CPUs and devices can still change memory. Entries
 allowing pushes receive no read-only pairing credit.
+
+### Backward byte copy
+
+In the reference ELF, the `.text` scan finds one `STD`, `REP MOVSB`,
+`CLD` sequence at `0x7933c` inside `memmove`. Replay checks
+the executable mapping and all four bytes against the complete file.
+This fragment does not add a whole-function proof to the counts above.
+
+At `STD`, the selected CPU must be running with RCX equal to the byte
+count `n`. RDI and RSI must equal `base + n - 1` modulo 2⁶⁴ for the
+destination and source respectively. The destination must start at or above the source
+and its exclusive end must be at most 2⁶⁴. Overlap and equal addresses
+are allowed. The proof constructs `n + 3` sequential steps, including
+the zero-count REP exit. Each destination byte then equals its original
+source byte, and all other data bytes are unchanged. RCX is zero, DF
+is clear, RDI and RSI are one byte below their bases modulo 2⁶⁴, and
+all other general-purpose registers are unchanged.
+
+### Overlap test through return
+
+The same `--backward` scan checks a second receipt for all 37 bytes from
+`0x79320` through `RET` at `0x79344`. This receipt starts with the destination
+in RDI, the source in RSI and the byte count `n` in RDX. The selected CPU
+must be running. The proof derives the branch from the carry flag after
+the unsigned comparison of `dst - src` with `n`.
+
+* When `src ≤ dst < src + n`, execution falls through. The destination
+  must end at or below 2⁶⁴ (exclusive end) and miss every byte of the
+  saved return address. That address must be canonical. The proof derives
+  RCX and both last-byte pointers, applies the descending copy proof,
+  then checks the result calculation and the stack pop. After `n + 12`
+  steps, every destination byte equals its original source byte. All
+  other bytes are unchanged. RAX holds the original destination, RIP
+  holds the original return address, RSP has advanced by eight and DF is
+  clear. RCX is zero. RDI and RSI are one byte below their original
+  values modulo 2⁶⁴. All remaining general-purpose registers are unchanged.
+* Otherwise, including `n = 0`, the source must end at or below 2⁶⁴ and
+  the jump target must be canonical. Four steps reach the decoded target
+  (`0x792ec` here) with data memory, DF and every general-purpose register
+  except RAX unchanged. Execution at the target remains open.
+
+Both receipts use immutable instruction bytes and local ISA data memory.
+They exclude address translation, faults and concurrent interference.
+The two receipts overlap and leave the whole-function counts unchanged.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py "$image" > "$target/text.jsonl"
+lake env lean --run tests/binary/check.lean --backward "$image" \
+  "$target/text.jsonl" > "$target/Backward.lean"
+lake env lean "$target/Backward.lean"
+```
+
+### Forward string transfers
+
+The linked replay checks each fragment against executable bytes in the
+complete reference ELF. Three sites occur in forward copy and fill code.
+
+| Link address | Instruction sequence | Iterations |
+|---|---|---|
+| `0x79310` in `memcpy` | REP MOVSQ | RCX |
+| `0x79318` in `memcpy` | MOVSB, DEC EDX, JNE back | positive EDX |
+| `0x793ef` in `memset` | REP STOSQ | RCX |
+
+A fourth receipt at `0x7933d` describes REP MOVSB **if DF is clear**.
+The preceding STD in `memmove` sets DF, so the forward theorem cannot
+establish that path. None of these fragments adds a whole-function proof.
+
+Each theorem starts at the indicated instruction with a running CPU
+and clear DF. Source and destination spans must fit without wrapping.
+For a copy, they may overlap if the destination starts at or below the
+source. Each destination byte then equals its original source byte.
+A fill repeats the low accumulator element in little-endian order and
+places no condition on RSI. All bytes outside the destination are unchanged.
+
+The sequential machine takes `n + 1` steps for REP, including the
+zero-count exit, or `3 * n` for a counted loop with a canonical back
+edge. It reaches the next instruction with the counter zero. The proof
+uses fixed instruction bytes and local ISA data memory. Entry register
+setup, address translation, interference and the enclosing return remain open.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py "$image" > "$target/text.jsonl"
+lake env lean --run tests/binary/check.lean --forward "$image" \
+  "$target/text.jsonl" > "$target/Forward.lean"
+lake env lean "$target/Forward.lean"
+```
 
 ### Stack windows and nested calls
 
@@ -151,6 +265,30 @@ SSA step, including calls and returns, to every linked prefix outside
 the window. The paired theorem compares memory effects. It does not
 establish corresponding call sequences, argument values or results.
 
+### Callee-saved registers
+
+Replaying the archived `linked.json` for the reference shared object
+proved register restoration for **all 254 through-return entries**.
+The replay checked 13,440 instruction and context pairs. Of the 254
+graphs, 62 contain a PUSH of at least one callee-saved register and
+56 contain direct calls. The sets overlap. These proofs strengthen
+existing entries, so the count of distinct closed addresses stays at
+624. The archived report has SHA-256
+`04d0382c7465dc65448cc886952f922386bb437256eddff4e55c44fcd4fcaddd`.
+
+For each through-return graph, the checker follows the entry values of
+RBX, RBP and R12–R15. After a PUSH the checker tracks the saved value
+in an eight-byte slot below the initial RSP. A nested save of the same
+register leaves the original slot live. The checker tests every byte
+written by a store, PUSH or CALL against live slots. A POP from the
+original slot into the corresponding register restores the value.
+
+All incoming paths to a given instruction and call context must agree
+on each value's location. At the outer RET the six registers must hold
+their entry values, including when the return address faults. This is
+a safety property of finite executions. It leaves termination and
+other ABI obligations open. Syscall cuts receive no restoration credit.
+
 ### Values at the first control transfer
 
 | Linked observation | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty | SSA pairs |
@@ -171,9 +309,13 @@ The final instruction determines the observation.
 
 - For `SYSCALL`, the event and RAX carry the verified number. With
   EFER.SCE enabled, execution enters kernel mode at LSTAR, RCX holds
-  the rebased continuation and RSP is unchanged. The SSA check selects
-  the entry-block inline statement by index and evaluates its fixed
-  accumulator input for arbitrary register contents.
+  the rebased continuation and RSP is unchanged. The `pairedNumber`
+  proof checks the ordered constraints of the supplied assembly site
+  and its entry-block call. It selects the unique
+  i64 input fixed or tied to RAX, and evaluates that literal for every
+  SSA register state. The linked trace reaches a state where RAX has
+  that value and the machine fetches `0f 05` at RIP from physical memory.
+  The following step applies the architectural syscall transition.
 - For a near return with a canonical saved address, the machine pops
   that address and returns a constant in RAX. A paired literal return
   evaluates to the same low bits at the LLVM integer width.
@@ -188,10 +330,18 @@ and handler behavior remain open. The separate inline-assembly ledger
 below measures full site contracts and receives no credit for a number
 match alone.
 
+The zero-based `boundary.ssa.number_operand` identifies the checked
+input in each such receipt. The weaker `pairedEntry` can still
+report the original first-input observation for layouts outside this
+subset. It carries no `number_operand`. Both are counted once under
+`boundary.paired.syscall`.
+
 `linked.json` stores the original frame counts under `tiers` and the
 three first-transfer counts under `boundary`. The `frame` section
-separates `through_return` and `syscall_cut`. Frame nodes record
-the PC, unsigned modular offset from entry RSP, live slot offsets
+separates `through_return` and `syscall_cut`. The `callee_saved` tiers
+count a subset of `through_return`. Each frame receipt has a matching
+boolean flag. Frame nodes record the PC, unsigned modular offset
+from entry RSP, live slot offsets
 and return words, and the fetched bytes. The SSA image lists the
 definition digests and symbolic dependency indices.
 Each boundary receipt lists
@@ -268,6 +418,48 @@ receipts include all 225 earlier step bounds plus 15 more. Compare
 `cutpoints.jsonl` by source unit and function. Counts overlap both
 within and across the tables.
 
+## Cross-function SSA replay
+
+The sweep runs `flow scc` twice on the same IR. The first pass checks
+write exclusion and step bounds. The second uses `--memory` to check
+defined stores and access ordering. To replay just these checks, run
+
+```sh
+.lake/build/bin/klean-solve flow scc --work-dir "$target/replay/ir" --json scc.json
+.lake/build/bin/klean-solve flow scc --memory --work-dir "$target/replay/ir" --json scc-memory.json
+```
+
+On the unmodified 1.2.5 build with Debian Clang 19.1.7, both passes
+covered the same 1,843 definitions in 1,317 C units. The graph had
+1,840 strongly connected components, including 21 recursive components.
+The table compares closed properties with the per-function search on
+this same snapshot. The older reference search below used an earlier
+version of the solver.
+
+| Property | Per-function | SCC | Both | SCC only | SCC roots with imports |
+|---|---:|---:|---:|---:|---:|
+| Read-only execution | 189 | 241 | 189 | 52 | 46 |
+| Step bound | 234 | 251 | 234 | 17 | 11 |
+| Defined shared stores | 18 | 21 | 18 | 3 | 2 |
+| No read after write | 30 | 32 | 30 | 2 | 2 |
+
+For example, `secure_getenv` imports `getenv` in the read-only proof.
+The access-order proofs for `dirname` and `wcstok` include calls to
+string readers. Five additional bodies support access-order proofs
+without earning coverage of their own. The search fragments differ
+even on leaves, which accounts for the six read-only additions without
+imports.
+
+In `summary.json`, `scc.properties` records each theorem, its counts,
+the overlap and the source file and function for each difference.
+The sweep matches every graph row to its IR path, module contents and
+definition header. Shared receipts must agree on the emitted definition
+digest. The per-function gap files still describe the local search.
+
+The SCC machine executes emitted SSA bodies with symbolic imports.
+Physical pointer binding and correspondence with linked code remain
+open. These counts do not contribute to `LinkedBinaryClosed`.
+
 ## Whole-build reference search
 
 Debian Clang 19.1.7, x86_64-pc-linux-gnu, Lean 4.35.0. Of 1,347 linked
@@ -285,7 +477,7 @@ Aliases do not count as additional definitions.
 | Step bound | 1,843 | 225 | 225 | 225 |
 | Defined shared stores | 1,843 | 42 | 42 | 18 |
 | No read after write | 1,843 | 30 | 30 | 30 |
-| Inline assembly sites (Ubuntu Clang 19.1.7 replay) | 914 | 661 | 34 | 0 |
+| Inline assembly sites | 914 | 749 | 122 | 0 |
 | Fixed buffer bounds | 4 | 4 | 0 | 0 |
 
 Rows overlap. Each SSA property is checked against the emitted function on
@@ -310,8 +502,19 @@ and block-effect contracts. Frame proofs retain binary binding. The pack
 tracks resource classes, so this does not establish lock object identity.
 
 Of the inline sites, 5 empty memory clobbers have no instruction theorem.
-All 914 lack binary binding. Replaying the 914 sites with fixed
-accumulator support leaves 252 `IsaContractDebt` and 1 `ControlFlowLiftingDebt`.
+All 914 lack binary binding. On the same extracted stream, checking
+the 88 `mov %fs:0,$0` loads raised local coverage from 661 to 749 and
+conditional machine coverage from 34 to 122. Comparing the two site
+mappings left 164 `IsaContractDebt` and 1 `ControlFlowLiftingDebt`,
+with no newly unsupported sites.
+
+The canonical load is `movq %fs:0, %rcx` (`64488b0c2500000000`).
+Lean decodes those bytes and proves that the instruction reads a
+quadword at the current FS base into RCX, advances RIP by nine bytes
+and preserves data memory. The compiler's choice of register and the
+corresponding executable bytes remain external. This proof also leaves
+open whether the load returns a valid thread pointer.
+
 The 504 syscall sites use seven input layouts and one instruction encoding.
 The syscall pack identifies the assumed register interface. Separate Lean
 certificates check the number operand against each layout and prove the

@@ -10,8 +10,8 @@ in several rows. All five SSA rows count proofs about the emitted
 function on `Klean.Llvm.Effect.Hardware.machine`, except that selector proofs
 for functions with calls use
 [the machine in which calls return](#functions-that-make-calls). The linked rows count distinct
-function ranges, instruction addresses, interrupt flag updates or data slots in
-the final executable. These populations overlap and differ from the SSA and
+function ranges, instruction addresses, taken edges, interrupt flag updates
+or data slots in the final executable. These populations overlap and differ from the SSA and
 inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
@@ -34,6 +34,7 @@ inline assembly inventories.
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
+| [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -133,6 +134,34 @@ traversal of LLVM disassembly found 125 internal jumps reachable from the
 entry across 77 ranges, including backward jumps in 22 ranges. The other
 three contain internal jumps only outside the entry path. This traversal
 counts graph paths without testing flag feasibility.
+
+### External conditional destinations
+
+The minimal image has **544** proposed external conditional edges.
+Lean verified **461** from 171 source ranges to 358 distinct entries.
+Short branches account for 25 positive and 3 negative displacements.
+Near branches account for 322 positive and 111 negative displacements.
+The other 83 edges lack a checked partition of the entire source function.
+
+The `conditional_targets` report counts each pair of branch and destination
+addresses once. Aliases with the same address and extent share a receipt. The
+ledger `conditional-targets.jsonl` records the source and target names,
+instruction bytes, displacement, theorem and index within its batch.
+Different extents proposed for the same destination remain open.
+
+[`LinkedExit`](../solver/Solver/EndToEnd/LinkedExit.lean) checks both
+function symbols and the complete source partition against one ELF64 file.
+Each proposed Jcc must occur at a decoded boundary. For a live CPU at that
+boundary with the condition true, the byte machine and lifted graph take
+the same step. RIP advances by the instruction length plus the sign-extended
+rel8 or rel32 displacement. Its canonical result must equal the proposed
+entry outside the source extent. The first instruction there must decode
+in full within the destination symbol and the file-backed part of an
+executable load segment. Its bytes are fetched from the resulting state.
+
+The property stops before executing the destination. It gives no credit
+for source write exclusion, reachability of the branch, address translation
+or destination behavior.
 
 ### Linked scalar store footprints
 

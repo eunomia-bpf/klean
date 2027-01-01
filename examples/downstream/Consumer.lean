@@ -76,10 +76,24 @@ theorem portTrace {p : Platform} (actual spec : MachineSemantics (platform p))
     induction tr <;> simp_all [mapTrace]
   rwa [keep] at path
 
+open Solver.Core Solver.Isa.Retirement Solver.Isa.Serialization Solver.Machine.Arch.X86.Cpuid in
+theorem cpuidTrace {p : Platform} (site : EnvSpec.Asm.Site) (i : CpuId)
+    (actual spec : Source) (ok : AllAssumptionsHold [responses actual spec])
+    {s t : State (tso p)} {tr : Trace}
+    (h : Steps (machine site i (cpuid p actual i)) s tr t)
+    (start : pending s i = false) (done : pending t i = false)
+    (mem : "memory" ∈ site.clobbers) :
+    Steps (machine site i (cpuid p spec i)) s (mapTrace some tr) t ∧
+    ∃ n, tr = (List.replicate n [Label.vis (.fence i .hwFence),
+      .vis (.fence i .compilerBarrier)]).flatten := by
+  obtain ⟨_, path, rfl⟩ := (cpuidSim p site i actual spec ok).sound_steps h (s₂ := s) rfl
+  obtain ⟨n, eq⟩ := trace_shape site i _ h done
+  exact ⟨path, n, by simpa [start, Solver.Isa.siteTrace, Solver.Isa.marker, mem, cpuid, fence] using eq⟩
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult,
+  for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
       ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"

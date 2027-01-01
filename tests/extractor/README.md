@@ -77,9 +77,9 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks both
 the general effect theorem and a concrete execution. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `e9382d3`.
-The 165 distinct certificates cover 20,862 local sites (94.53%).
-The remaining 1,207 sites include control-flow, ISA, privilege,
+The aggregate compares the same ordered 22,069 sites with `7f9b649`.
+The 166 distinct certificates cover 20,987 local sites (95.10%).
+The remaining 1,082 sites include control-flow, ISA, privilege,
 interrupt and device gaps. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
@@ -112,6 +112,17 @@ from an existing proof requires separate evidence.
   refusal. Platform access, exception handling, address translation and
   concurrency remain external. Locked CMPXCHG16B checks the aligned
   sequential outcomes with explicit support and memory access conditions.
+- The 125 long-mode CPUID sites read EAX and ECX and zero-extend four
+  32-bit results. Every destination must be an output or a clobber.
+  Two sites leave the subleaf in incoming ECX. Each response depends on
+  the processor, state, leaf and subleaf. The platform must justify the
+  returned data. Seven 16-bit CPUID sites remain open.
+- CPUID and the 13 MFENCE sites require an empty local store queue in the
+  TSO fragment. The hardware fence and compiler barrier are distinct
+  events. Of the 125 CPUID sites, 116 request the compiler barrier.
+  The single-site trace proof checks their order on every completed
+  repetition. It does not establish speculation control, code coherence,
+  fault delivery or the sequence of sites in a linked program.
 - The 274 flags saves use PUSHFQ followed by register POP. The proof
   preserves the stack write and restores RSP assuming a successful stack
   access with no intervening write. The six INVLPG sites invalidate

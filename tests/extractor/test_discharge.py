@@ -96,6 +96,52 @@ class DischargeTest(unittest.TestCase):
             self.assertEqual(evidence[mapped[17]["instruction"]]["bytes"], "480fc8")
             self.assertEqual(evidence[mapped[18]["instruction"]]["word"], "0xdac00c20")
 
+    def test_cpuid_registers_and_order(self):
+        rows = extract("""%a = call { i32, i32, i32, i32 } asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},0,2,~{memory}"(i32 %v, i32 1)
+  %b = call i32 asm "cpuid", "={ax},{ax},~{ebx},~{ecx},~{edx}"(i32 0)
+  %c = call { i32, i32, i32 } asm "cpuid", "={ax},={bx},={cx},{ax},{cx},~{edx}"(i32 7, i32 0)
+  call void asm sideeffect "mfence", "~{memory}"()""")
+        full, partial, _, fence = rows
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["platform_obligations"], {"cpuid": 3})
+            self.assertEqual(report["MissingBinaryBinding"], 4)
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            self.assertEqual(report["certificates"], 2)
+            for n, row in enumerate(index[:3]):
+                edge, = row["cfg"]
+                self.assertEqual(edge["order"], "hwFence")
+                self.assertEqual(edge["compiler_barrier"], n == 0)
+                self.assertEqual(edge["response"], "external")
+                self.assertEqual(edge["subleaf"], "incoming_ecx" if n == 1 else "operand")
+                self.assertEqual(report["instructions"][row["instruction"]]["bytes"], "0fa2")
+            self.assertEqual(report["instructions"][index[3]["instruction"]]["machine_lemma"],
+                             "Solver.Isa.Serialization.mfenceSim")
+            (ops, _), = D.project(full, D.lower(full))
+            bad = work / "BadOpcode.lean"
+            bad.write_text(D.PRELUDE + D.certificate(ops[0], bytes.fromhex("0f31"), "badOpcode"))
+            result = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("decide", result.stdout)
+
+        for change in (dict(result=None), dict(signature="i32"), dict(clobbers=[]),
+                       dict(operands=["i32 %v", "i64 0"]), dict(operands=["i32 %v"]),
+                       dict(constraints=full["constraints"].replace("0,2", "0,1"))):
+            with self.assertRaises(ValueError):
+                D.project(dict(full, **change), "unsupported")
+        with self.assertRaises(ValueError):
+            D.project(dict(partial, clobbers=["ebx", "edx"],
+                           constraints="={ax},{ax},~{ebx},~{edx}"), "unsupported")
+        self.assertFalse(D.project(dict(full, text="cpuid; nop"), "unsupported"))
+        self.assertFalse(D.project(dict(full, triple="i386-unknown-linux-code16"), "target"))
+        (ops, _), = D.project(fence, D.lower(fence))
+        with self.assertRaises(ValueError):
+            D.certificate(ops[0], bytes.fromhex("0faee8"), "wrongFence")
+
     def test_privilege_paths(self):
         save, invalidate = extract(r"""%f = call i64 asm sideeffect "# flags\0Apushf ; pop $0", "=r,~{memory}"()
   call void asm sideeffect "invlpg ($0)", "r,~{memory}"(ptr %p)""")

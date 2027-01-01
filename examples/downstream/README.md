@@ -17,4 +17,6 @@ check rejects a new assumption in a second word. The CLI/STI subrelation
 supplies the frame proof for the shadow certificate. The fetched AArch64
 NOP trace preserves every compiler marker. The port trace transfers each
 hardware event and compiler marker under a typed device response premise.
-AxiomGate audits all eleven results.
+The CPUID trace requires a platform response refinement and proves that
+every completed repetition carries the hardware fence followed by the
+declared compiler barrier. AxiomGate audits all twelve results.

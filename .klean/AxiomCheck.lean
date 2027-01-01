@@ -27,6 +27,7 @@ import Solver.Isa.Arm
 import Solver.Isa.Transfer
 import Solver.Isa.System
 import Solver.Isa.Refinement
+import Solver.Isa.Serialization
 import Solver.Tactics.BitArith
 import EnvSpec.Asm
 import EnvSpec.Flow
@@ -59,6 +60,19 @@ open Lean
     ``Solver.Machine.Arch.Arm.delivery_unmasked,
     ``Solver.Isa.memory_visible,
     ``Solver.Isa.barrier_step,
+    ``Solver.Machine.Arch.X86.Cpuid.finish_result,
+    ``Solver.Isa.Retirement.marker_only,
+    ``Solver.Isa.Retirement.complete,
+    ``Solver.Isa.Retirement.trace_shape,
+    ``Solver.Isa.Retirement.refine,
+    ``Solver.Isa.Retirement.x86Sim,
+    ``Solver.Isa.Retirement.armSim,
+    ``Solver.Isa.Serialization.memorySim,
+    ``Solver.Isa.Serialization.cpuidSim,
+    ``Solver.Isa.Serialization.cpuid_step,
+    ``Solver.Isa.Serialization.cpuid_effect,
+    ``Solver.Isa.Serialization.mfence_checked,
+    ``Solver.Isa.Serialization.mfenceSim,
     ``Solver.Isa.clobber_steps,
     ``Solver.Isa.x86_effect,
     ``Solver.Isa.x86Sim,

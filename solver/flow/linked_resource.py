@@ -6,6 +6,7 @@ Names guide selection and are not a proof of compiler correspondence.
 """
 import argparse
 from collections import Counter
+import hashlib
 import json
 from pathlib import Path
 import sys
@@ -50,8 +51,9 @@ def candidates(rows, ranges, ledger):
 
 def replay(elf, ir, pack, resource, ledger, work):
     work.mkdir(parents=True, exist_ok=True)
-    digest = linked.digest(elf)
-    header, loads, slots = translated.layout(elf.read_bytes())
+    snapshot = elf.read_bytes()
+    digest = hashlib.sha256(snapshot).hexdigest()
+    header, loads, slots = translated.layout(snapshot)
     ranges = linked.inventory(elf)
     paths = [(p.relative_to(ir).as_posix(), p) for p in sorted(ir.rglob("*.ll"))]
     rules = resource_tx.summary.load_pack(pack)
@@ -85,7 +87,7 @@ def replay(elf, ir, pack, resource, ledger, work):
     if receipts:
         image = translated.compile_image(elf, work, header, loads)
         translated.check_proof(work, proof)
-    if linked.digest(elf) != digest:
+    if elf.read_bytes() != snapshot:
         raise ValueError("ELF changed during replay")
     report = dict(property="Selected CPU dword preservation through RET at link addresses",
                   resource=resource, elf_sha256=digest, pack_sha256=linked.digest(pack),

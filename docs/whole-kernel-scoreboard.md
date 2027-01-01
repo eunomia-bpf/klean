@@ -26,7 +26,7 @@ inline assembly inventories.
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
-| [Linked preemption counter preservation](#linked-preemption-counter-preservation), x86-64 ranges | 16,435 | 964 | 964 | 964 |
+| [Linked preemption counter preservation](#linked-preemption-counter-preservation), x86-64 ranges | 16,435 | 982 | 982 | 982 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
@@ -221,9 +221,9 @@ behavior, runtime patching, address translation and boot reachability open.
 
 ### Linked preemption counter preservation
 
-The [counter replay](../solver/flow/linked_resource.py) closed **964** distinct
-ranges in the minimal executable, covering 3,769 instruction spans and
-12,681 bytes. Two ranges contain conditional branches. The replay selects
+The [counter replay](../solver/flow/linked_resource.py) closed **982** distinct
+ranges in the minimal executable, covering 3,900 instruction spans and
+13,223 bytes. Two ranges contain conditional branches. The replay selects
 unambiguous names shared by the ELF inventory and the
 [counter pack](../tests/resource/preempt.toml) analysis of the 16,979 emitted
 functions. Each candidate has a single
@@ -244,7 +244,7 @@ restarts from the current word. Other CPUs may have changed it.
 The proof covers sequential execution at link addresses. It provides no
 termination or compiler correspondence guarantee. Functions with counter
 updates, calls or tail jumps receive no credit here. The replay proof
-SHA-256 is `19eebd2d7f732ec318f07dd02e085b6b3fb4f225ac5b5364f0c9a5da544e5009`.
+SHA-256 is `c54a93eae95079d92eb15e475ac8aa5e481eba06e212d81df5f134e75f2f3f79`.
 
 To reproduce with the sweep's emitted IR and the linked replay's proposals,
 run the following after building the libraries.

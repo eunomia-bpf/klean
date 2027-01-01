@@ -22,7 +22,7 @@ class LinkedCounterTest(unittest.TestCase):
             subprocess.run(["clang", "-O2", "-nostdlib", "-no-pie", "-Wl,-e,identity",
                             src, "-o", elf], check=True)
             ranges = linked.inventory(elf)
-            proposals, _, _ = linked.propose(elf, ranges, work / "spans")
+            proposals = linked.propose(elf, ranges, work / "spans")[0]
             key, = (key for key in proposals if "identity" in ranges[key])
             chunks = proposals[key]
             row = dict(pc=hex(key[0]), size=key[1], widths=list(map(len, chunks)),

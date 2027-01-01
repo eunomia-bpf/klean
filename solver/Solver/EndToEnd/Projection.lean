@@ -20,6 +20,15 @@ theorem discharge {name : String} {c : Contract P} {rest : List Assumption}
     AllAssumptionsHold rest → goal :=
   contract_discharge_sound (name := name) proof implementation
 
+private theorem splitLedger {deps rest : List Assumption}
+    (h : AllAssumptionsHold (deps ++ rest)) :
+    AllAssumptionsHold deps ∧ AllAssumptionsHold rest := by
+  induction deps with
+  | nil => exact ⟨trivial, h⟩
+  | cons a tail ih =>
+    obtain ⟨left, right⟩ := ih h.2
+    exact ⟨⟨h.1, left⟩, right⟩
+
 /-- Inline a callee proof under its own residual assumptions. Its dependencies
 survive even when the caller needs no other contracts. -/
 theorem dischargeWith {name : String} {c : Contract P} {deps rest : List Assumption}
@@ -27,14 +36,20 @@ theorem dischargeWith {name : String} {c : Contract P} {deps rest : List Assumpt
     (caller : AllAssumptionsHold (requiresContract M init name c :: rest) → goal)
     (callee : AllAssumptionsHold deps → ContractSatisfied M init c)
     (h : AllAssumptionsHold (deps ++ rest)) : goal := by
-  have split : AllAssumptionsHold deps ∧ AllAssumptionsHold rest := by
-    clear callee
-    induction deps with
-    | nil => exact ⟨trivial, h⟩
-    | cons a tail ih =>
-      obtain ⟨left, right⟩ := ih h.2
-      exact ⟨⟨h.1, left⟩, right⟩
+  have split := splitLedger h
   exact discharge caller (callee split.1) split.2
+
+/-- Refine two distinct obligations on a shared execution. Neither proof
+may use the other's conclusion in place of its own residual premises. -/
+theorem dischargePairWith {first second : String} {a b : Contract P}
+    {left right rest : List Assumption} {goal : Prop}
+    (caller : AllAssumptionsHold (requiresContract M init first a ::
+      requiresContract M init second b :: rest) → goal)
+    (ha : AllAssumptionsHold left → ContractSatisfied M init a)
+    (hb : AllAssumptionsHold right → ContractSatisfied M init b)
+    (h : AllAssumptionsHold (left ++ (right ++ rest))) : goal := by
+  obtain ⟨hl, hr⟩ := splitLedger h
+  exact dischargeWith (name := second) (discharge (name := first) caller (ha hl)) hb hr
 
 /-- Exhaustion fails, even if the frontier appears safe. A successful replay
 therefore gives an inductive set, with no bound on concrete execution length. -/

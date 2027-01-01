@@ -125,6 +125,104 @@ theorem verified {s : State p} (ck : checkRanks e g r = true) (ok : Ready g r s 
       obtain ⟨next, less, _⟩ := advance ck ok step
       exact Nat.succ_le_of_lt (Nat.lt_of_le_of_lt (ih next) less)
 
+/-- Every successor spends one unit, and only RET or an external JMP spends
+the last one. Zero omits a node, as in `checkRanks`. -/
+def checkExact (e : Extent) (g : Table) (r : Rank) : Bool :=
+  allNodes g fun pc next a =>
+    r pc == 0 || (successors e (fun dst => lower g r pc dst && r dst + 1 == r pc) next a &&
+      (!finish e next a || r pc == 1))
+
+theorem exact_ranks (ck : checkExact e g r = true) : checkRanks e g r = true := by
+  refine List.all_eq_true.mpr fun node mem => ?_
+  have here := List.all_eq_true.mp ck node mem
+  obtain ⟨pc, b⟩ := node
+  cases dec : decodeNode b with
+  | none => simp [dec] at here
+  | some a =>
+    simp only [dec, Bool.or_eq_true, Bool.and_eq_true] at here ⊢
+    refine here.imp_right fun ⟨all, _⟩ => ?_
+    have weaken : ∀ dst, (lower g r pc dst && r dst + 1 == r pc) = true →
+        lower g r pc dst = true := fun _ h => (Bool.and_eq_true_iff.mp h).1
+    obtain ⟨ordinary, jump⟩ := Bool.and_eq_true_iff.mp all
+    refine Bool.and_eq_true_iff.mpr ⟨?_, ?_⟩
+    · cases a with
+      | scalar x =>
+        simp only [Node.successors, Bool.or_eq_true] at ordinary ⊢
+        exact ordinary.imp_right (weaken _)
+      | branch cc d =>
+        obtain ⟨fall, taken⟩ := Bool.and_eq_true_iff.mp ordinary
+        exact Bool.and_eq_true_iff.mpr ⟨weaken _ fall, weaken _ taken⟩
+    · cases h : internal e (pc + BitVec.ofNat 64 b.length) a with
+      | none => rfl
+      | some dst =>
+        rw [h] at jump
+        obtain ⟨canon, hit⟩ := Bool.and_eq_true_iff.mp jump
+        exact Bool.and_eq_true_iff.mpr ⟨canon, weaken _ hit⟩
+
+/-- One graph step spends exactly one unit of the entry rank. -/
+theorem spend {s t : State p} {l : Label} (ck : checkExact e g r = true)
+    (ok : Ready g r s i) (step : (LinkedGraph.machine p i g true (finish e)).step s l t) :
+    budget r t i + 1 = budget r s i := by
+  obtain ⟨_, more, b, a, mem, dec, here, rfl⟩ := checked_step ok.1 step
+  have pos := ok.2 more
+  have ranks := List.all_eq_true.mp ck _ mem
+  simp only [dec, beq_iff_eq, Bool.or_eq_true] at ranks
+  obtain ⟨all, last⟩ := Bool.and_eq_true_iff.mp (ranks.resolve_left (Nat.ne_of_gt pos))
+  have live := (ok.1.2.2.2 more).1
+  simp only [budget, code_install, cpu_install, ite_eq_right more]
+  cases hd : finish e ((cpu s i).rip + BitVec.ofNat 64 b.length) a
+  · have next := (retire live here _ all hd).2
+    simp only [Bool.and_eq_true, beq_iff_eq] at next
+    simpa only [Bool.false_eq_true, ite_false, ite_eq_right more] using next.2
+  · simp only [hd, Bool.not_true, Bool.false_or, beq_iff_eq] at last
+    simpa only [ite_true, Nat.zero_add] using last.symm
+
+/-- Each execution has spent as many units as it has steps. -/
+theorem spent {s t : State p} {tr : List Label} (ck : checkExact e g r = true)
+    (ok : Ready g r s i)
+    (path : Steps (LinkedGraph.machine p i g true (finish e)) s tr t) :
+    Ready g r t i ∧ tr.length + budget r t i = budget r s i := by
+  induction path with
+  | refl => exact ⟨ok, Nat.zero_add _⟩
+  | step step _ ih =>
+    obtain ⟨next, _⟩ := advance (exact_ranks ck) ok step
+    obtain ⟨last, count⟩ := ih next
+    have one := spend ck ok step
+    refine ⟨last, ?_⟩
+    simp only [List.length_cons]
+    omega
+
+/-- The invocation has ended exactly when the whole entry rank is spent. -/
+theorem completed_iff {s t : State p} {tr : List Label} (ck : checkExact e g r = true)
+    (ok : Ready g r s i)
+    (path : Steps (LinkedGraph.machine p i g true (finish e)) s tr t) :
+    code t i = [] ↔ tr.length = budget r s i := by
+  obtain ⟨last, count⟩ := spent ck ok path
+  constructor
+  · intro done
+    have zero : budget r t i = 0 := by simp [budget, done]
+    omega
+  · intro full
+    refine Classical.byContradiction fun more => ?_
+    have pos := last.2 more
+    have left : budget r t i = r (cpu t i).rip := by simp [budget, more]
+    omega
+
+/-- Progress and the spent rank together reach the end, so the exact length
+is not vacuous. -/
+theorem completes {s : State p} (ck : checkExact e g r = true) (ok : Ready g r s i) :
+    ∃ tr t, Steps (LinkedGraph.machine p i g true (finish e)) s tr t ∧ code t i = [] := by
+  generalize h : budget r s i = n
+  induction n using Nat.strongRecOn generalizing s with
+  | ind n ih =>
+    by_cases more : code s i = []
+    · exact ⟨[], s, .refl _, more⟩
+    · obtain ⟨t, step⟩ := progressWith (finish e) ok.1 more
+      have one := spend ck ok step
+      obtain ⟨tr, u, path, done⟩ :=
+        ih (budget r t i) (by omega) (advance (exact_ranks ck) ok step).1 rfl
+      exact ⟨.tau :: tr, u, .step step path, done⟩
+
 def ranks (g : Table) (ns : List Nat) : Rank :=
   fun pc => (((g.map Prod.fst).zip ns).lookup pc).getD 0
 
@@ -166,6 +264,24 @@ def Receipt (f : File) (img : Image) (x : Row) : Prop :=
       ∀ tr t, Steps exec start tr t →
         Steps (LinkedGraph.machine p i x.graph false (finish x.extent)) start (mapTrace some tr) t
 
+/-- The loaded symbol entry is ready with the entry rank as its budget. -/
+theorem entry {f : File} {img : Image} {text : Mapping} {x : Row} {m}
+    (tv : text.ok f) (tm : text.segment f ∈ img.segments) (loaded : Loaded img (mirror m))
+    (lo : text.base ≤ x.pc) (hi : x.pc + x.body.flatten.length ≤ text.base + text.len)
+    (eq : (f.slice (text.off + (x.pc - text.base)) x.body.flatten.length).map UInt8.toBitVec =
+      x.body.flatten)
+    (accepted : LinkedGraph.accept x.pc x.body = true) (pos : 0 < x.steps)
+    (rank : x.rank (BitVec.ofNat 64 x.pc) = x.steps) (p : Platform) (s : State p) (i : CpuId) :
+    let start := install s i { cpu s i with mem := m, rip := BitVec.ofNat 64 x.pc, ms := none } x.body
+    Ready x.graph x.rank start i ∧ budget x.rank start i = x.steps := by
+  intro start
+  refine ⟨⟨good_install s i _ accepted ?_, ?_⟩, ?_⟩
+  · rw [LinkedPointer.fetch_mirror, fetch_slice tv tm loaded lo hi, eq]
+  · simp only [start, cpu_install, rank]
+    exact fun _ => pos
+  · have ne : x.body ≠ [] := by intro h; simp [LinkedGraph.accept, h] at accepted
+    simp [budget, start, ne, rank]
+
 theorem replay {f : File} {img : Image} {text : Mapping} {x : Row}
     (parsed : parse f.bytes false = some img)
     (tv : text.ok f) (tm : text.segment f ∈ img.segments)
@@ -176,17 +292,39 @@ theorem replay {f : File} {img : Image} {text : Mapping} {x : Row}
   have loaded := LinkedPointer.store_loaded (parse_check parsed) prior
   refine ⟨loaded, ?_⟩
   intro p s i start exec
-  have ready : Ready x.graph x.rank start i := by
-    refine ⟨good_install s i _ accepted ?_, ?_⟩
-    · rw [LinkedPointer.fetch_mirror, fetch_slice tv tm loaded lo hi, eq]
-    · simp only [start, cpu_install, rank]
-      exact fun _ => pos
-  have cost : budget x.rank start i = x.steps := by
-    have ne : x.body ≠ [] := by intro h; simp [LinkedGraph.accept, h] at accepted
-    simp [budget, start, ne, rank]
+  obtain ⟨ready, cost⟩ := entry tv tm loaded lo hi eq accepted pos rank p s i
   refine ⟨cost ▸ verified ck ready, ?_⟩
   intro tr t path
   obtain ⟨_, graph, _, rfl⟩ := (simulation p i ck).sound_steps path (s₂ := start) ⟨ready, rfl⟩
   exact graph
+
+def inspectExact (f : File) (text : Mapping) (x : Row) : Bool :=
+  inspect f text x && checkExact x.extent x.graph x.rank
+
+/-- Every completed execution from the loaded symbol entry has `x.steps` steps,
+and an execution that long has completed. A faulting RET also ends it. -/
+def ExactReceipt (f : File) (img : Image) (x : Row) : Prop :=
+  parse f.bytes false = some img ∧ f.function x.table x.symbol x.pc x.body.flatten.length = true ∧
+  ∀ prior, let m := LinkedPointer.store img prior
+    Loaded img (mirror m) ∧ ∀ (p : Platform) (s : State p) (i : CpuId),
+      let start := install s i { cpu s i with mem := m, rip := BitVec.ofNat 64 x.pc, ms := none } x.body
+      let exec := LinkedGraph.machine p i x.graph true (finish x.extent)
+      (∃ tr t, Steps exec start tr t ∧ code t i = []) ∧
+      ∀ tr t, Steps exec start tr t → (code t i = [] ↔ tr.length = x.steps)
+
+theorem replayExact {f : File} {img : Image} {text : Mapping} {x : Row}
+    (parsed : parse f.bytes false = some img)
+    (tv : text.ok f) (tm : text.segment f ∈ img.segments)
+    (ok : inspectExact f text x = true) : ExactReceipt f img x := by
+  obtain ⟨base, ck⟩ := Bool.and_eq_true_iff.mp ok
+  simp only [inspect, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at base
+  obtain ⟨⟨⟨⟨⟨⟨⟨lo, hi⟩, sym⟩, eq⟩, accepted⟩, _⟩, _, pos, _, rank⟩, _⟩ := base
+  refine ⟨parsed, sym, fun prior => ?_⟩
+  have loaded := LinkedPointer.store_loaded (parse_check parsed) prior
+  refine ⟨loaded, ?_⟩
+  intro p s i start exec
+  obtain ⟨ready, cost⟩ := entry tv tm loaded lo hi eq accepted pos rank p s i
+  refine ⟨completes ck ready, fun tr t path => ?_⟩
+  exact cost ▸ completed_iff ck ready path
 
 end Solver.EndToEnd.LinkedRange

@@ -1053,6 +1053,18 @@ symbol slots, widths, bytes, per-instruction ranks and entry bounds. The
 receipt SHA-256 is
 `c777056ce43f9bc59c86a31de7597f86c129d62ab8917fa5219bf17d275e8d66`.
 
+`linked.range_bound.exact_length` counts the ranked ranges where every
+reachable instruction lowers the remaining cost by one on each successor and
+RET or an external JMP spends the last unit. Their `exactLength` theorems say
+that an execution from the symbol entry has completed exactly when it has the
+recorded number of steps, and that one completes. A faulting RET also
+completes it; no successful return is claimed. Cycles and unequal branches
+keep only their upper bound, if any.
+On the minimal x86-64 image
+(SHA-256 `b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`),
+3 of the 87 ranges with an upper bound also have an exact length, the longest
+7 instructions. The denominator is 16,435 distinct symbol ranges.
+
 The sweep exposes scalar store footprints under `linked.writes`. The
 standalone report uses `writes`. The ordered store widths in `writes.jsonl`
 are checked in `Writes.lean`. The receipt SHA-256 is

@@ -338,6 +338,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
     rows = []
     writes = {}
     ranked = {}
+    exact = {}
     checked_sources, checked_landings, exclusions = {}, {}, {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
@@ -373,6 +374,12 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
                 if whole.pop(key) != parts or key in ranked:
                     raise ValueError("inconsistent range proposal")
                 ranked[key] = detail, chunks
+                continue
+            if kind == "exact":
+                key = pc, len(raw)
+                if ranked.get(key, (None, None))[1] != chunks or key in exact:
+                    raise ValueError("inconsistent exact length proposal")
+                exact[key] = detail
                 continue
             key = pc, checked[pc, len(raw)].pop(0)
             if kind == "writes":
@@ -422,7 +429,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
     conditional, external = replay_exits(
         elf, work, ranges, edges, checked_sources, checked_landings, exclusions)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
-    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
+    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True, exact=exact)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     port_report, exchanges = replay_ports(elf, work, ports, gates)
     instruction_fetch, port_report["translated"], interleaved = translated.replay(
@@ -572,7 +579,7 @@ def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
                    LocallyCertified=count, ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
-def replay_symbols(elf, work, ranges, candidates, *, bounds):
+def replay_symbols(elf, work, ranges, candidates, *, bounds, exact=()):
     """Bind symbol claims to their executable mapping and symbol-table entry."""
     if bounds:
         module, stem, label = "LinkedRange", "RangeBounds", "rangeBound"
@@ -621,6 +628,15 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
                 print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{count} do "
                       'throwError "step count audit failed"', file=out)
                 details.update(count_theorem=count, steps=len(chunks))
+            if key in exact:
+                ends = f"exactLength{len(rows)}"
+                ranks = exact[key]
+                row = f"⟨{table}, {slot}, {pc}, {chunks}, {ranks}, {ranks[0]}⟩"
+                print(f"theorem {ends} : ExactReceipt binary image {row} := replayExact parsed "
+                      f"ok{segment} mem{segment} (by decide +kernel)", file=out)
+                print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{ends} do "
+                      'throwError "exact length audit failed"', file=out)
+                details.update(exact_theorem=ends, exact_ranks=ranks)
             rows.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]),
                              table=table, symbol=slot, offset=off, widths=list(map(len, chunks)),
                              bytes=raw[off:off+size].hex(), theorem=name, residual=[], **details))
@@ -635,6 +651,13 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
     if bounds:
         report["unit"] += " containing an internal direct jump"
         report["largest"] = max((r["steps"] for r in rows), default=0)
+        ends = [r for r in rows if "exact_theorem" in r]
+        report["exact_length"] = dict(
+            property="Every completed execution from the symbol entry has exactly the recorded "
+                     "number of instructions; a faulting RET also completes it",
+            largest=max((r["steps"] for r in ends), default=0),
+            tiers=dict(Extracted=len(ranges), LocallyCertified=len(ends),
+                       ConditionallyMachineVerified=len(ends), ClosedForProperty=len(ends)))
     else:
         report["store_widths"] = Counter(w for r in rows for w in r["stores"])
         report["step_count"] = dict(

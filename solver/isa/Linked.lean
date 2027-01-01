@@ -41,6 +41,24 @@ private def rangeRanks (pc : Nat) (xs : Block) : Option (List Nat) := do
   guard (ns.headD 0 != 0)
   return ns
 
+/-- Drop ranks the entry cannot reach, then propose exact lengths for what
+remains. The emitted proof rechecks them. -/
+private def exactRanks (pc : Nat) (xs : Block) (ns : List Nat) : Option (List Nat) := do
+  let e : Solver.EndToEnd.LinkedRange.Extent := ⟨pc, xs.flatten.length⟩
+  let g := Solver.EndToEnd.LinkedGraph.layout (BitVec.ofNat 64 pc) xs
+  let mut seen := [BitVec.ofNat 64 pc]
+  for _ in g do
+    for (addr, b) in g do
+      if seen.contains addr then
+        if let some a := Solver.EndToEnd.LinkedGraph.decodeNode b then
+          for (dst, _) in g do
+            if !seen.contains dst && !Solver.EndToEnd.LinkedRange.successors e (· != dst)
+                (addr + BitVec.ofNat 64 b.length) a then
+              seen := dst :: seen
+  let ms := (g.zip ns).map fun ((addr, _), n) => if seen.contains addr then n else 0
+  guard (Solver.EndToEnd.LinkedRange.checkExact e g (Solver.EndToEnd.LinkedRange.ranks g ms))
+  return ms
+
 def main (args : List String) : IO Unit := do
   let [path, spans] := args | throw (IO.userError "expected ELF and span list")
   let file ← IO.FS.readBinFile path
@@ -68,6 +86,8 @@ def main (args : List String) : IO Unit := do
       if whole then
         if let some ranks := rangeRanks pc xs then
           IO.println (Lean.toJson (pc, "range", ranks, xs.map (List.map BitVec.toNat))).compress
+          if let some exact := exactRanks pc xs ranks then
+            IO.println (Lean.toJson (pc, "exact", exact, xs.map (List.map BitVec.toNat))).compress
         continue
       let linear := accept pc xs
       if linear || Solver.EndToEnd.LinkedGraph.accept pc xs then

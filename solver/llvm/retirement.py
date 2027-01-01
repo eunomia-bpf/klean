@@ -97,11 +97,11 @@ def certificate(pack, simulation, index):
     events = ",\n  ".join(label(row, single, vectors is not None) for row in rows)
     target = f"pairedBodies {memory} ⟨{base}, {size}⟩"
     if vectors is None:
-        claim = f"RegionRefinement {target}"
+        claim = f"RegionRefinement (view := stmtView) {target}"
         proof = "region_refinement"
         scope = "empty-service-stacks-and-drained-region"
     else:
-        claim = f"ReclamationRefinement {target} {vectors}"
+        claim = f"ReclamationRefinement (view := stmtView) {target} {vectors}"
         proof = "reclamation_refinement"
         scope = "quiet-vectors-and-drained-unpinned-region"
     code = (f"def retirementPrefix : Solver.Core.Trace := [\n  {events}]\n"

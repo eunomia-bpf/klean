@@ -1,11 +1,16 @@
-klean
-Copyright 2026 Eunomia Labs
+Leancc
+Copyright (c) 2026 Eunomia Labs / Leancc Contributors
 
-Licensed under the Apache License, Version 2.0 (see LICENSE).
+This product includes software developed by third parties and vendored under
+`solver/Solver/ThirdParty/`. See THIRD_PARTY_LICENSES.md for complete copyright
+notices, provenance, modification summaries, and full license texts.
 
-Third-party components:
-- compcertlean-verifier / proofcert (facebookresearch/proofcert): pinned Lake
-  git dependency (.lake/packages/compcertlean-verifier/) with its own
-  license boundary. compcert-port/ is LGPL-2.1-or-later; verifier/ is
-  Apache-2.0 (except six LGPL modules listed in its NOTICE).
-  See THIRD_PARTY_NOTICES.md.
+1. MoverLogicLeanProof (MIT License)
+   Copyright (c) 2024 Cormac Flanagan and Stephen N. Freund
+   Source: https://github.com/stephenfreund/MoverLogicLeanProof (commit 316ecc9)
+   Location: solver/Solver/ThirdParty/MoverLogic.lean, solver/Solver/ThirdParty/MoverLogic/
+
+2. eDieSeL (Apache License 2.0)
+   Copyright 2026 Irvinwop
+   Source: https://github.com/Irvinwop/eDieSeL (commit da86efb)
+   Location: solver/Solver/ThirdParty/EDSL.lean, solver/Solver/ThirdParty/EDSL/

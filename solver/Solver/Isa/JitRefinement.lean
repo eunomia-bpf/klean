@@ -1,3 +1,5 @@
+import Solver.Isa.Dispatch
+import Solver.Isa.Bytes
 import Std.Data.HashMap.Lemmas
 import Solver.Isa.Jit.X86
 import Solver.Isa.Jit.Arm
@@ -430,3 +432,67 @@ theorem stepProg_mono : ∀ (k : Nat) (prog : List JitInstr) (n : Nat),
             exact Nat.le_trans (Nat.le_succ n) (ih rest (n + 1))
 
 end Klean.Isa
+
+/-! A guest instruction may span several native instructions. A silent
+interior step can leave the guest at the same PC only if the simulation
+relation still holds. A visible event always needs a matching guest step. -/
+namespace Solver.Isa.Jit.Block
+open Solver.Core Solver.Isa.Dispatch
+
+variable {P Q : Platform}
+
+def visible : Label → Option Label
+  | .tau => none
+  | .vis e => some (.vis e)
+
+def Linked (rel : CpuState P → CpuState Q → Prop)
+    (s : MachineState P) (q : MachineState Q) : Prop :=
+  ∀ i, rel (s.cpus i) (q.cpus i)
+
+/-- The relation may depend on the native PC, for instance to recover
+a temporarily spilled register. Apply one transfer rule per family. -/
+def Transfer (spec : CpuRule P) (vm : CpuRule Q) (rel : CpuState P → CpuState Q → Prop) : Prop :=
+  ∀ i c l d q, spec i c l d → rel c q →
+    (l = .tau ∧ rel d q) ∨ ∃ u, vm i q l u ∧ rel d u
+
+/-- Remove only silent native stutters. The guest may itself have silent
+instructions. Neither compiler barriers nor traps disappear. -/
+theorem replay {spec : CpuRule P} {vm : CpuRule Q} {rel : CpuState P → CpuState Q → Prop}
+    (transfer : Transfer spec vm rel)
+    {s t : MachineState P} {tr : Trace} (path : Steps (CpuRule.machine spec) s tr t)
+    {q : MachineState Q} (start : Linked rel s q) :
+    ∃ u guest, Steps (CpuRule.machine vm) q guest u ∧ Linked rel t u ∧
+      mapTrace visible guest = mapTrace visible tr := by
+  induction path generalizing q with
+  | refl => exact ⟨q, [], .refl _, start, rfl⟩
+  | @step s mid t l tr step _ ih =>
+    obtain ⟨i, d, localStep, rfl⟩ := step
+    rcases transfer i _ _ _ _ localStep (start i) with ⟨rfl, same⟩ | ⟨v, move, next⟩
+    · apply ih
+      intro j
+      by_cases eq : j = i
+      · subst j
+        simpa only [replaceCpu, ite_true] using same
+      · simpa only [replaceCpu, ite_eq_right eq] using start j
+    · have linked : Linked rel (replaceCpu s i d) (replaceCpu q i v) := by
+        intro j
+        by_cases eq : j = i
+        · subst j
+          simpa only [replaceCpu, ite_true] using next
+        · simpa only [replaceCpu, ite_eq_right eq] using start j
+      obtain ⟨u, guest, tail, done, labels⟩ := ih linked
+      refine ⟨u, l :: guest, .step ⟨i, v, move, rfl⟩ tail, done, ?_⟩
+      simp only [mapTrace, labels]
+
+/-- A table may mix arithmetic, memory and control transfers with
+faulting instructions. Proofs need only the selected entry's effect. -/
+theorem table_replay (table : Lookup P) {vm : CpuRule Q} {rel : CpuState P → CpuState Q → Prop}
+    (transfer : Transfer (issue table Entry.effect) vm rel)
+    {s t : MachineState P} {tr : Trace}
+    (path : Steps (CpuRule.machine (issue table Entry.actual)) s tr t)
+    {q : MachineState Q} (start : Linked rel s q) :
+    ∃ u guest, Steps (CpuRule.machine vm) q guest u ∧ Linked rel t u ∧
+      mapTrace visible guest = mapTrace visible tr :=
+  replay transfer (CpuRule.refine_steps (Dispatch.refine table) path) start
+
+end Solver.Isa.Jit.Block

@@ -10,6 +10,81 @@ ROOT = Path(__file__).resolve().parents[2]
 SOLVE = ROOT / ".lake/build/bin/klean-solve"
 
 
+def check_call_slots(work):
+    source, elf, out = work / "slots.S", work / "slots", work / "calls"
+    source.write_text("""
+.text
+.globl caller
+.type caller,@function
+caller:
+    call *fixed(%rip)
+    call *mutable(%rip)
+    call *missing(%rip)
+    call *interior(%rip)
+    call *nonexec(%rip)
+    call *%rax
+    call target
+    ret
+.size caller,.-caller
+.type target,@function
+target: nop; ret
+.size target,.-target
+.section .rodata
+fixed: .quad target
+missing: .quad 0
+interior: .quad target+1
+nonexec: .quad literal
+.type literal,@function
+literal: .byte 0
+.size literal,.-literal
+.data
+mutable: .quad target
+""")
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,caller", source, "-o", elf],
+                   check=True)
+    result = subprocess.check_output(["python3", "solver/isa/linked.py", elf,
+                                      "--indirect-calls", "--work-dir", out], cwd=ROOT, text=True)
+    slots = json.loads(result)["slots"]
+    assert slots["tiers"] == dict(Extracted=5, LocallyCertified=1,
+                                  ConditionallyMachineVerified=1, ClosedForProperty=1)
+    assert slots["missed"] == dict(mutable=1, unresolved=1, non_entry=1, non_executable_target=1)
+    rows = [json.loads(line) for line in (out / "call-slots.jsonl").read_text().splitlines()]
+    fixed, = [r for r in rows if "theorem" in r]
+    assert len(rows) == 5 and slots["targets"] == 1
+    proof = (out / "CallSlots.lean").read_text()
+    image = elf.read_bytes()
+
+    def reject(raw, code):
+        elf.write_bytes(raw)
+        bad = work / "BadSlot.lean"
+        bad.write_text(code)
+        result = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert result.returncode and "is false" in result.stdout, result.stdout
+
+    # Another executable function is still the wrong loaded target.
+    changed = bytearray(image)
+    struct.pack_into("<Q", changed, fixed["slot_offset"], int(fixed["site"], 16))
+    reject(changed, proof)
+
+    # Change the actual PT_LOAD permission and its matching proof input.
+    # The image still parses, but the slot check must reject PF_W.
+    changed = bytearray(image)
+    phoff, = struct.unpack_from("<Q", image, 32)
+    stride, count = struct.unpack_from("<HH", image, 54)
+    for i in range(count):
+        pos = phoff + stride*i
+        kind, flags, off, _, _, size = struct.unpack_from("<II4Q", image, pos)
+        if kind == 1 and off <= fixed["slot_offset"] < off + size:
+            struct.pack_into("<I", changed, pos+4, flags | 2)
+            mapping = next(line for line in proof.splitlines() if line.startswith(f"def seg{i} :"))
+            assert "false" in mapping
+            reject(changed, proof.replace(mapping, mapping.replace("false", "true")))
+            break
+    else:
+        raise AssertionError("missing slot mapping")
+
+
 def check_range_bounds(work):
     source, elf, out = work / "jumps.S", work / "jumps", work / "bounds"
     cases = {
@@ -46,6 +121,7 @@ def check_range_bounds(work):
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        check_call_slots(work)
         check_range_bounds(work)
         elf = work / "image"
         source = work / "ranges.S"

@@ -7,8 +7,9 @@ from pathlib import Path
 import subprocess
 
 if __package__:
-    from . import pointers, translated
+    from . import call_slots, pointers, translated
 else:
+    import call_slots
     import pointers
     import translated
 
@@ -192,10 +193,16 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay(elf, work, *, ports_only=False, indirect_calls=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
+    if indirect_calls:
+        report = dict(elf_sha256=original, slots=call_slots.replay(elf, work))
+        if digest(elf) != original:
+            raise ValueError("ELF changed during indirect call replay")
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
     proposals, whole, ports, gates = propose(elf, ranges, spans)
@@ -370,6 +377,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--indirect-calls", action="store_true", help="replay RIP-relative call slots")
+    modes.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            indirect_calls=args.indirect_calls)))

@@ -53,7 +53,7 @@ private theorem write_below (m : Mem) (v x y : Val) (n : Nat) (lt : y.toNat+n �
     · rw [BitVec.toNat_add, show (1 : Val).toNat = 1 from rfl, Nat.mod_eq_of_lt (by omega)]
       omega
 
-private theorem pushed (a : Cpu) (k dst : Val) (space : 8 ≤ (sp a).toNat) :
+theorem pushed (a : Cpu) (k dst : Val) (space : 8 ≤ (sp a).toNat) :
     let b := (a.push .q k).setRip dst
     sp b = sp a - 8 ∧ (sp b).toNat = (sp a).toNat - 8 ∧
       saved b = k ∧ Above a b := by
@@ -229,7 +229,7 @@ def word : List UInt8 → Val
 def pointer (addr : Nat) : LinkedTable.Layout :=
   ⟨addr, 8, 8, 1, fun _ bs => (word bs).toNat⟩
 
-private theorem read_word (m : Mem) (addr n : Nat) :
+theorem read_word (m : Mem) (addr n : Nat) :
     m.readN (BitVec.ofNat 64 addr) n = word (fetch (mirror m) addr n) := by
   induction n generalizing addr with
   | zero => rfl

@@ -44,6 +44,7 @@ import Solver.EndToEnd.BootRelocation
 import Solver.EndToEnd.Deadlock
 import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
+import Solver.EndToEnd.LinkedCallSlot
 import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
@@ -1850,6 +1851,9 @@ run_meta do
 run_meta do
   let env ← getEnv
   let cs := [``Solver.CallGraph.Linked.summaries,
+    ``Solver.CallGraph.Linked.pushed,
+    ``Solver.CallGraph.Linked.read_word,
+    ``Solver.EndToEnd.LinkedCallSlot.batch,
     ``Solver.CallGraph.Linked.included,
     ``Solver.CallGraph.Linked.enter,
     ``Solver.CallGraph.Linked.verified,

@@ -31,6 +31,7 @@ inline assembly inventories.
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
+| [Call through a read-only RIP-relative slot](#rip-relative-call-slots), linked call addresses | 100 | 26 | 26 | 26 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
@@ -227,6 +228,26 @@ samples. Enough ready samples give the entire payload. The observation
 ends at the synchronous bus. This does not establish a path between
 fragments in the original program, timeout behavior, device progress,
 physical delivery or additional whole-function or inline assembly coverage.
+
+### RIP-relative call slots
+
+Of 100 distinct RIP-relative indirect CALL addresses in the minimal image,
+**26 calls through seven slots** select seven executable function entries.
+The [replay](../solver/isa/call_slots.py) counts each site once. It excludes
+32 sites outside executable file-backed loads, then 39 calls through writable
+slots and three unresolved calls. Two of those three slots lack eight
+file-backed bytes and one contains zero. No remaining pointer lands inside
+a function away from its entry.
+
+The [transfer proof](../solver/Solver/EndToEnd/LinkedCallSlot.lean) starts
+at a live call with space for a return word and a common loaded view of
+instruction and data memory. Lean decodes the fetched bytes, checks the
+RIP-relative address against a non-writable segment and reads the qword
+before the push. The resulting RIP matches a sized function symbol whose
+entire extent lies in an executable load. The step saves the continuation
+and decreases RSP by eight. The result covers the sequential transfer in
+the fixed image. Reachability, runtime patching, page permissions, callee
+execution and return remain open.
 
 ### Linked data slots and target execution
 
@@ -757,6 +778,13 @@ flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$W
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
+
+For the separate RIP-relative call inventory, run
+`python3 solver/isa/linked.py "$BUILD/vmlinux" --indirect-calls --work-dir "$WORK/slots"`.
+The `slots` field in `summary.json` records the counts and digests.
+`call-slots.jsonl` lists each site with its rejection reason or the audited
+batch theorem in `CallSlots.lean`. The ledger SHA-256 is
+`8257d100be32c39fc5b50a999884a381f11af8fdaecafb1ce4b6e53b31c70ed1`.
 
 `shadow.jsonl` records each checked address, operation and byte sequence.
 Its SHA-256 is

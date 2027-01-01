@@ -11,10 +11,13 @@ import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
 import Solver.EndToEnd.CallFrame
+import Solver.EndToEnd.RelyGuarantee
 import Solver.EndToEnd.Boot
 import Solver.EndToEnd.Stages
+import Solver.EndToEnd.CallResource
 import Solver.Flow
 import Solver.EndToEnd.Flow
+import Solver.EndToEnd.Dispatch
 import Solver.FlowCheck
 import Solver.Machine.DMA
 import Solver.Llvm.Effect
@@ -57,6 +60,7 @@ import EnvSpec.Hardware
 import EnvSpec.Asm
 import EnvSpec.Flow
 import EnvSpec.FlowScan
+import Solver.ThirdParty
 open Lean
 
 #eval show CoreM Unit from do
@@ -148,6 +152,12 @@ open Lean
     ``Solver.Certificate.Path.Realizes.unique,
     ``Solver.EndToEnd.TransactionRefinement.satisfied,
     ``Solver.EndToEnd.linked_transaction,
+    ``Solver.EndToEnd.RelyGuarantee.Component.reachable,
+    ``Solver.EndToEnd.RelyGuarantee.Component.satisfied,
+    ``Solver.EndToEnd.RelyGuarantee.par,
+    ``Solver.EndToEnd.RelyGuarantee.Component.pullback,
+    ``Solver.EndToEnd.RelyGuarantee.family_satisfied,
+    ``Solver.EndToEnd.RelyGuarantee.discharge_family,
     ``Solver.EndToEnd.CallFrame.preserve,
     ``Solver.EndToEnd.CallFrame.verified,
     ``Solver.EndToEnd.CallFrame.effects,
@@ -170,6 +180,10 @@ open Lean
     ``Solver.EndToEnd.Stages.reach_split,
     ``Solver.EndToEnd.Stages.stage_safety,
     ``Solver.EndToEnd.Stages.handover,
+    ``Solver.EndToEnd.CallResource.preserve,
+    ``Solver.EndToEnd.CallResource.valid_safe,
+    ``Solver.EndToEnd.CallResource.verified,
+    ``Solver.EndToEnd.CallResource.Verified.discharge,
     ``Solver.Core.CpuRule.view,
     ``Solver.Core.CpuRule.refine,
     ``Solver.Core.CpuRule.refine_steps,
@@ -255,6 +269,8 @@ open Lean
     ``Solver.Core.View.frameLift_sound,
     ``Solver.EndToEnd.Flow.verified,
     ``Solver.EndToEnd.Flow.Verified.discharge,
+    ``Solver.EndToEnd.Dispatch.verified,
+    ``Solver.EndToEnd.Dispatch.Verified.discharge,
     ``Solver.Core.View.product_sound,
     ``Solver.Core.dischargeAssumption,
     ``Solver.Core.contract_discharge_sound,
@@ -329,6 +345,11 @@ open Lean
     ``Klean.Llvm.Symbolic.Ram.Completes.sound,
     ``Klean.Llvm.Symbolic.Ram.Completes.machine_path,
     ``Klean.Llvm.Symbolic.Ram.run_mono,
+    ``Klean.Llvm.Symbolic.Ram.issued,
+    ``Klean.Llvm.Symbolic.Ram.issueWrite,
+    ``Klean.Llvm.Symbolic.Ram.issueRead,
+    ``Klean.Llvm.Symbolic.Ram.transfer,
+    ``Klean.Llvm.Symbolic.Ram.reclaim_after_read,
     ``Klean.Llvm.Symbolic.Ram.run_sound,
     ``Klean.Llvm.Symbolic.Ram.machine_path,
     ``Klean.Llvm.Symbolic.Ram.dma_read_irq,
@@ -801,6 +822,21 @@ open Lean
     ``Klean.Llvm.runEntry_add_const,
     ``Klean.Llvm.runEntry_udiv_zero,
     ``Klean.Llvm.runEntry_alloca_store_load,
+    ``MoverLogic.reduction_proved,
+    ``MoverLogic.soundness',
+    ``MoverLogic.verified_not_wrong,
+    ``MoverLogic.thread_effect_reducible,
+    ``EDSL.Concurrency.C23Atomic.CoherentAlong.happensBefore,
+    ``EDSL.Concurrency.C23Atomic.ReleaseMember.induction,
+    ``EDSL.Concurrency.C23Atomic.Check.check_sound,
+    ``EDSL.Concurrency.TSOWord.lockedWrite_path,
+    ``EDSL.Concurrency.Linearizability.linearize,
+    ``EDSL.Concurrency.Linearizability.check_sound,
+    ``EDSL.ELF.load_success,
+    ``EDSL.ELF.load_ok,
+    ``EDSL.ELF.segment_inside_pages,
+    ``EDSL.ELF.install_preserves_existing,
+    ``EDSL.WordMath.countInvariant_increment32,
     ``Klean.Llvm.refines_addFn_drop_nsw]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"

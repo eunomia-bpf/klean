@@ -1,4 +1,4 @@
-import Solver.Certificate.LinkedArrayPartial
+import Solver.Certificate.LinkedArrayDecode
 import Solver.Certificate.LinkedArrayMemory
 import Solver.Certificate.LinkedOperand
 import Solver.AxiomGate
@@ -12,6 +12,7 @@ import Solver.Certificate.LoopBound
 import Solver.Certificate.LinkedPort
 import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
+import Solver.Certificate.LinkedArrayRetry
 import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedCopy
 import Solver.Certificate.LinkedStackPair
@@ -47,6 +48,7 @@ import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
 import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
+import Solver.EndToEnd.LinkedWritesBound
 import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
@@ -128,21 +130,13 @@ import Solver.EndToEnd.CopyOut
 import Solver.EndToEnd.CopyReplay
 import Solver.EndToEnd.PolledReturn
 import Solver.EndToEnd.PolledRoundtrip
+import Solver.EndToEnd.LinkedWrite
 import Solver.EndToEnd.PostedSplit
 import Solver.EndToEnd.PostedBudget
-import Solver.EndToEnd.PostedBudgetPair
-import Solver.EndToEnd.PostedBudgetInterleave
-import Solver.EndToEnd.PostedBudgetResume
-import Solver.EndToEnd.PostedBudgetCost
-import Solver.EndToEnd.PostedBudgetReplay
-import Solver.EndToEnd.PostedRetry
-import Solver.EndToEnd.PostedRetryReturn
 import Solver.EndToEnd.PostedRoundtrip
-import Solver.EndToEnd.RetryReplay
-import Solver.EndToEnd.RetryBoundary
-import Solver.EndToEnd.RetrySteps
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
+import Solver.EndToEnd.PreemptionClosure
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -337,6 +331,11 @@ open Lean
     ``Solver.EndToEnd.LinkedBlock.Good.bounded,
     ``Solver.EndToEnd.LinkedBlock.Closed.bounded,
     ``Solver.EndToEnd.LinkedBlock.Receipt.bounded,
+    ``Solver.EndToEnd.LinkedBlock.Mixed.of_steps,
+    ``Solver.EndToEnd.LinkedBlock.Mixed.steps,
+    ``Solver.EndToEnd.LinkedBlock.Good.mixed,
+    ``Solver.EndToEnd.LinkedBlock.Closed.selectedBounded,
+    ``Solver.EndToEnd.LinkedBlock.Receipt.selectedBounded,
     ``Solver.EndToEnd.LinkedGraph.Node.ascends,
     ``Solver.EndToEnd.LinkedGraph.remaining_step,
     ``Solver.EndToEnd.LinkedGraph.Good.forward_steps,
@@ -588,6 +587,7 @@ open Lean
     ``Solver.EndToEnd.Flow.verified,
     ``Solver.EndToEnd.Flow.Verified.discharge,
     ``Solver.Flow.Edge.verified,
+    ``Solver.EndToEnd.Dispatch.scalarResult,
     ``Solver.EndToEnd.Dispatch.verified,
     ``Solver.EndToEnd.Dispatch.Verified.discharge,
     ``Solver.EndToEnd.Dispatch.verifiedReturning,
@@ -640,6 +640,7 @@ open Lean
     ``Klean.Llvm.Mem.loadLE_alloc,
     ``Klean.Llvm.Mem.lt_next,
     ``Klean.Llvm.applyInstr_wf,
+    ``Klean.Llvm.applyInstr_varList,
     ``Klean.Llvm.runBlock_wf,
     ``Klean.Llvm.store_writes,
     ``Klean.Llvm.load_after_store,
@@ -1508,6 +1509,11 @@ open Lean
     ``Solver.EndToEnd.LinkedWrites.checked,
     ``Solver.EndToEnd.LinkedWrites.verified,
     ``Solver.EndToEnd.LinkedWrites.replay,
+    ``Solver.EndToEnd.LinkedWrites.ascending_unique,
+    ``Solver.EndToEnd.LinkedWrites.forced,
+    ``Solver.EndToEnd.LinkedWrites.selected_path,
+    ``Solver.EndToEnd.LinkedWrites.path_selected,
+    ``Solver.EndToEnd.LinkedWrites.bounded,
     ``Solver.EndToEnd.LinkedTable.load_certified,
     ``Solver.EndToEnd.LinkedTable.table_safety,
     ``Solver.EndToEnd.LinkedTable.elf_table_safety,
@@ -1713,6 +1719,7 @@ run_meta do
     ``Solver.CallGraph.LinkedDispatch.loadAt,
     ``Solver.CallGraph.LinkedDispatch.resolve,
     ``Solver.CallGraph.LinkedDispatch.Resolved.invoke,
+    ``Solver.CallGraph.LinkedDispatch.budgetAt,
     ``Solver.CallGraph.ownership,
     ``Solver.CallGraph.Budget.Code.lookup_image,
     ``Solver.CallGraph.Budget.erasure,
@@ -1755,6 +1762,12 @@ run_meta do
     ``Solver.Resource.run_prefix_le,
     ``Solver.Resource.sound,
     ``Solver.Resource.verified,
+    ``Solver.Resource.Nested.Activations.outermost,
+    ``Solver.Resource.Nested.Activations.safe,
+    ``Solver.Resource.Nested.Activations.length,
+    ``Solver.Resource.Nested.reachable,
+    ``Solver.Resource.Nested.sound,
+    ``Solver.Resource.Nested.verified,
     ``Solver.Resource.counter_valid,
     ``Solver.Resource.Shared.Steps.trans,
     ``Solver.Resource.Shared.Split.safe,
@@ -1763,7 +1776,14 @@ run_meta do
     ``Solver.Resource.Shared.sound_shared,
     ``Solver.Resource.Shared.view_update,
     ``Solver.Resource.Shared.owned_step,
-    ``Solver.Resource.Shared.verified]
+    ``Solver.Resource.Shared.verified,
+    ``Solver.Resource.Shared.stateInterp_update,
+    ``Solver.Resource.Shared.view_valid_iff,
+    ``Solver.Resource.Shared.adequate,
+    ``Solver.EndToEnd.PreemptionClosure.binding,
+    ``Solver.EndToEnd.PreemptionClosure.closed,
+    ``Solver.EndToEnd.PreemptionClosure.Closed.balance,
+    ``Solver.EndToEnd.PreemptionClosure.replay]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} counter summary statements)"
@@ -1802,12 +1822,16 @@ run_meta do
     ``Solver.Certificate.LinkedArray.memoryPreserved,
     ``Solver.Certificate.LinkedArray.preserved,
     ``Solver.Certificate.LinkedArray.preservedCode,
+    ``Solver.Certificate.LinkedArray.install_read,
+    ``Solver.Certificate.LinkedArray.coveringReads,
+    ``Solver.Certificate.LinkedArray.retryFetch,
     ``Solver.Certificate.LinkedArray.installed,
     ``Solver.Certificate.LinkedArray.install_frame,
     ``Solver.Certificate.LinkedArray.stableInstallation,
     ``Solver.Certificate.LinkedArray.fetched,
     ``Solver.Certificate.LinkedArray.jointFetch,
-    ``Solver.Certificate.LinkedArray.partialFetch]
+    ``Solver.Certificate.LinkedArray.partialFetch,
+    ``Solver.Certificate.LinkedArray.jointDecode]
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println "AxiomGate ok (indexed ELF function array)"
 
@@ -1887,6 +1911,8 @@ run_meta do
     ``Solver.EndToEnd.PolledReturn.ready_count,
     ``Solver.EndToEnd.PolledReturn.execute,
     ``Solver.EndToEnd.PolledRoundtrip.execute,
+    ``Solver.EndToEnd.FullWrite.execute,
+    ``Solver.EndToEnd.LinkedWrite.linked,
     ``Solver.EndToEnd.PostedReturn.prefix_take,
     ``Solver.EndToEnd.PostedReturn.execute,
     ``Solver.EndToEnd.PostedRoundtrip.execute,

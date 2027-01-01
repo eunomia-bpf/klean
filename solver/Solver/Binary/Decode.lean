@@ -265,6 +265,7 @@ private def parse (xs : List Nat) : Option Op := do
   | [0xc9] => return .leave
   | [0xfc] => return .flagop .cld
   | [0xfd] => return .flagop .std
+  | [0xf3, 0x90] => return .hintop .pause
   | [0x90] | [0x66, 0x90] => return .nop none
   | 0xe9 :: ys => return .jmp (.rel (← field 4 ys))
   | 0xeb :: ys => return .jmp (.rel (← field 1 ys))

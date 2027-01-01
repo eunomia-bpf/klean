@@ -101,6 +101,7 @@ private def preserves (op : X86.Op) : Option (PLift (Keeps op)) :=
   | .movx .. => some ⟨by keep_df⟩
   | .nop .. => some ⟨by keep_df⟩
   | .endbr64 => some ⟨by keep_df⟩
+  | .hintop .. => some ⟨by keep_df⟩
   | .push .. => some ⟨by keep_df⟩
   | .pop .. => some ⟨by keep_df⟩
   | .setcc .. => some ⟨by keep_df⟩

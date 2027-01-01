@@ -23,6 +23,14 @@ example : decode [0xf2, 0xf3, 0x0f, 0x10, 0xc0] = none := by decide +kernel
 example : decode [0xf2, 0x0f, 0x59, 0x44, 0x88] = none := by decide +kernel
 example : decode [0x0f, 0x57, 0xc0, 0xc3] = none := by decide +kernel
 
+example : decode [0xf3, 0x90] = some (.user ⟨.hintop .pause, 2⟩) := by decide +kernel
+example : decode [0xf3] = none := by decide +kernel
+example : decode [0x90, 0x90] = none := by decide +kernel
+example : Control.Closed 32 3 [[0xf3, 0x90], [0xc3]] :=
+  Control.closed (by decide +kernel)
+example : Direction.Closed 16 3 [[0xf3, 0x90], [0xc3]] :=
+  Direction.closed (by decide +kernel)
+
 -- DF can be set across REP restarts, never across an exit or system entry.
 example : Direction.Closed 16 5
     [[0xfd], [0xf3, 0xa4], [0xfc], [0xc3]] :=

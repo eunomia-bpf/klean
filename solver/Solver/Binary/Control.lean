@@ -51,6 +51,7 @@ def route (op : X86.Op) : Option { r : Route // Sound op r } :=
   | .push .. => some ⟨.fall, linear _ (by retire_pc; rfl)⟩
   | .pop .. => some ⟨.fall, linear _ (by retire_pc; rfl)⟩
   | .flagop .. => some ⟨.fall, linear _ (by retire_pc; rfl)⟩
+  | .hintop .. => some ⟨.fall, linear _ (by retire_pc; rfl)⟩
   | .setcc .. => some ⟨.fall, linear _ (by retire_pc; rfl)⟩
   | .cmov .. => some ⟨.fall, linear _ (by retire_pc; rfl)⟩
   | .strop .. => some ⟨.fall, linear _ (by retire_pc; rfl)⟩

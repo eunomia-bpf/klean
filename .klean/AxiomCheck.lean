@@ -101,6 +101,7 @@ import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
 import Solver.EndToEnd.TranslatedBlock
 import Solver.EndToEnd.LinkedInterleave
+import Solver.EndToEnd.PreemptionClosure
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -1257,6 +1258,14 @@ open Lean
     ``Solver.Machine.Memory.Lock.satisfied,
     ``Solver.EndToEnd.LinkedPointer.store_loaded,
     ``Solver.EndToEnd.LinkedPointer.stable_of_frame,
+    ``Solver.Iris.agreement,
+    ``Solver.Iris.adequate,
+    ``Solver.Iris.preserve,
+    ``Solver.EndToEnd.LinkedPointer.fetch_mirror,
+    ``Solver.EndToEnd.PreemptionClosure.local_step,
+    ``Solver.EndToEnd.PreemptionClosure.balance,
+    ``Solver.EndToEnd.PreemptionClosure.closed,
+    ``Solver.EndToEnd.PreemptionClosure.batch,
     ``Solver.EndToEnd.LinkedPointer.batch,
     ``Solver.EndToEnd.LinkedTable.load_certified,
     ``Solver.EndToEnd.LinkedTable.table_safety,

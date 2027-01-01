@@ -92,6 +92,12 @@ def main():
             ("alias_read", "read"): "return", ("transfer",): "direct_jump",
             ("select_value",): "return", ("split_path",): "conditional_graph",
             ("back_edge",): "conditional_graph"}
+        balance = report["preemption"]
+        assert balance["tiers"] == dict(Extracted=len(cases), LocallyCertified=2,
+                                        ConditionallyMachineVerified=2, ClosedForProperty=2)
+        leaves = [json.loads(line) for line in (out / "preemption.jsonl").read_text().splitlines()]
+        assert {tuple(r["symbols"]) for r in leaves} == {("alias_read", "read"), ("select_value",)}
+        assert all(r["residual"] == [] and r["exit"] == "return" for r in leaves)
         report = json.loads(result)["ports"]
         assert report["layout_checked"] and set(report["tiers"].values()) == {len(expected)}
         ports = [json.loads(line) for line in (out / "ports.jsonl").read_text().splitlines()]
@@ -124,17 +130,19 @@ def main():
         assert json.loads(changed)["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2
         assert json.loads(changed)["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
+        assert json.loads(changed)["preemption"]["tiers"]["ClosedForProperty"] == 1
         after = json.loads(changed)["pointers"]
         assert after["landing"] == pointers["landing"]
         assert after["write_exclusion"]["ClosedForProperty"] == 0
 
         # The original receipt must reject changes in code, slot or symbol extent.
-        def rejected():
-            stale = subprocess.run(["lake", "env", "lean", out / "Pointers.lean"],
+        def rejected(proof="Pointers.lean"):
+            stale = subprocess.run(["lake", "env", "lean", out / proof],
                                    cwd=ROOT, stdout=subprocess.PIPE, text=True)
             assert stale.returncode and "decide" in stale.stdout, stale.stdout
 
         rejected()
+        rejected("Preemption.lean")
         pc = int(next(r["pc"] for r in rows if "read" in r["symbols"]), 16).to_bytes(8, "little")
         sections = subprocess.check_output(["objdump", "-h", elf], text=True)
         off = next(int(line.split()[5], 16) for line in sections.splitlines()
@@ -150,6 +158,7 @@ def main():
         size = table + pointer["symbol"] * 24 + 16
         elf.write_bytes(image[:size] + bytes(8) + image[size+8:])
         rejected()
+        rejected("Preemption.lean")
 
 
 if __name__ == "__main__":

@@ -15,6 +15,7 @@ inline assembly inventories.
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | 0 |
+| [Preemption counter preservation](../solver/Solver/EndToEnd/PreemptionClosure.lean), linked x86-64 ranges | 16,435 | 1,021 | 1,021 | 1,021 |
 | [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 376 | 376 | 72 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
@@ -105,6 +106,28 @@ a possible terminal fault. The destination has no implied contract.
 This sequential result excludes concurrent interference, translation,
 runtime patching, boot reachability, successful return and source
 correspondence. No SSA or inline site receives credit from a matching name.
+
+### Linked preemption counter preservation
+
+The linked sweep closed **1,021** straight-line leaves ending in RET,
+including 881 with instructions beyond ENDBR64 and RET. The proof checks
+the ELF function extent and executable mapping against the file literal.
+It constructs a loaded store and also covers arbitrary initial data with
+the same instruction bytes. The remaining 1,176 direct jumps, 577 conditional
+graphs and 13,661 ranges without a checked partition receive no credit here.
+
+[PreemptionClosure.batch](../solver/Solver/EndToEnd/PreemptionClosure.lean)
+reads a little-endian counter at any fixed address and width in shared
+memory. This includes each fixed per-CPU location. The selected CPU
+preserves that value at every step. The [Iris interpretation](../solver/Solver/Iris/Adequacy.lean)
+keeps the caller's fragment valid, so the authority must agree with the
+entry count. The concrete projection discharges both binding premises of
+`Resource.verified` with zero entry requirement, peak and return delta.
+A fault on RET leaves the frame active.
+
+Under `LinkedBlock.shared`, the guarantee applies to each selected step.
+Other steps can change the count. This result gives no credit for scheduler
+behavior, CPU migration, interrupt handlers, or source-level balance.
 
 ### Linked scalar port exchanges
 
@@ -390,7 +413,8 @@ observation must match entry and control transfers. The invocation
 stack and resource observation must match entry and every machine step,
 including interference, by stuttering or following a projected move.
 Neither call resolution nor the local instruction receipts prove these
-bindings. Preemption balance remains open on the linked kernel.
+bindings. The linked counter proofs above do not establish either
+binding for these source functions.
 
 ### Subsystem totals
 
@@ -572,6 +596,11 @@ root alongside the range results. It emits `PortReplay.lean` and
 `ports.jsonl` with receipt SHA-256
 `447830e43b5bd478c3bdb9f8d971de022df6357fb76059d5a71309a5e151b19f`.
 `pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `1b6e9bd4ce6dbb3dfde5fb4c54d6c6ffbf534a237d987c63606d9be11688c131`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
+
+The Linux sweep exposes `linked.preemption.tiers`. The standalone report
+uses `preemption.tiers` and `preemption.open_ranges`. The 32 batches in
+`Preemption.lean` correspond to the entries in `preemption.jsonl` (SHA-256
+`8b8b618b87f48c2a4c196ba185e6984f6fee5cffa81c70b83c9a612734b735ce`).
 
 The translated result is under `linked.translated` in the Linux sweep and
 `translated` in the standalone report. `translated.jsonl` adds physical

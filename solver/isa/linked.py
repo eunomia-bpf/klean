@@ -1,10 +1,11 @@
-"""Replay write exclusion and scalar port exchanges in linked ELF64 files."""
+"""Replay memory, counter and scalar port properties in linked ELF64 files."""
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
+import sys
 
 if __package__:
     from . import pointers, translated
@@ -121,6 +122,59 @@ def replay_ports(elf, work, candidates):
                            ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
+def replay_preemption(elf, work, ranges, blocks, original):
+    raw = elf.read_bytes()
+    if sha256(raw).hexdigest() != original:
+        raise ValueError("ELF changed before counter replay")
+    _, symbols = pointers.inventory(raw, set())
+    loads, lines = pointers.header(raw, elf, "PreemptionClosure")
+    groups = defaultdict(list)
+    missed = Counter(no_flat_proof=len(ranges) - len(blocks))
+    for row in blocks:
+        if row["exit"] != "return":
+            missed[row["exit"]] += 1
+            continue
+        pc, size = int(row["pc"], 16), row["size"]
+        text = pointers.locate(loads, pc, size)
+        if not text or not text[2] & 1 or (pc, size) not in symbols:
+            missed["unbound_extent"] += 1
+            continue
+        table, symbol = symbols[pc, size]
+        groups[text[0]].append(dict(pc=row["pc"], size=size, symbols=row["symbols"],
+                                    widths=row["widths"], bytes=row["bytes"], exit=row["exit"],
+                                    table=table, symbol=symbol, residual=[]))
+    receipts = []
+    batches = 0
+    for seg, rows in sorted(groups.items()):
+        for j in range(0, len(rows), 32):
+            part = rows[j:j+32]
+            name = f"balance{batches}"
+            vals = ", ".join(f"⟨{r['pc']}, {pointers.body(r)}, {r['table']}, {r['symbol']}⟩"
+                             for r in part)
+            lines.extend([f"def rows{batches} : List Row := [{vals}]",
+                          f"theorem {name} : ∀ r ∈ rows{batches}, Receipt binary image r :=",
+                          f"  batch parsed ok{seg} mem{seg} (by decide +kernel)",
+                          f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                          'throwError "counter audit failed"'])
+            receipts.extend(dict(r, theorem=name) for r in part)
+            batches += 1
+    proof = work / "Preemption.lean"
+    code = "\n".join(lines) + "\n"
+    proof.write_text(code)
+    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True, stdout=sys.stderr)
+    if proof.read_text() != code or digest(elf) != original:
+        raise ValueError("counter replay input changed")
+    ledger = work / "preemption.jsonl"
+    ledger.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in receipts))
+    count = len(receipts)
+    return dict(property="Preemption counter preservation through RET at any fixed memory location",
+                unit="distinct nonempty STT_FUNC range", batches=batches, open_ranges=missed,
+                proof_sha256=digest(proof), receipts_sha256=digest(ledger),
+                tiers=dict(Extracted=len(ranges), LocallyCertified=count,
+                           ConditionallyMachineVerified=count, ClosedForProperty=count))
+
+
 def replay(elf, work):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
@@ -184,6 +238,7 @@ def replay(elf, work):
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
                   tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
                              ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+    report["preemption"] = replay_preemption(elf, work, ranges, rows, original)
     report["pointers"] = pointers.replay(elf, work, ranges, rows, original)
     report["ports"] = port_report
     steps = [row["steps"] for row in rows if "steps" in row]

@@ -197,6 +197,8 @@ def solve(fn, *, loop_visits=0):
                                          check=True) is not None
                 for (pred, label), env in cuts.items()):
             plans["Dispatch"] = {"cuts": reduced_product.certificate(cuts)}
+    elif linear := linear_bound(fn, blocks, graph):
+        plans["StepBound"] = linear
     elif loop_visits:
         plans["StepBound"] = {"visits": loop_visits}
     return plans
@@ -307,6 +309,127 @@ def inductive_bound(fn, blocks, graph):
     return dict(limit=limit, rows="#[" + ", ".join(rows) + "]", induction=len(ranks)), cuts
 
 
+@dataclass(frozen=True)
+class CounterLoop:
+    header: str
+    latch: str
+    phi: str
+    result: str
+    bits: int
+    floor: int
+    update: int
+    scale: int
+
+
+def counter_loop(component, blocks, graph, slot):
+    """Cut a single guarded latch. Every other intra-component path
+    must be acyclic, so a full traversal costs at most the sum of sizes."""
+    members = set(component)
+    scale = sum(len(blocks[b]) for b in component)
+    for latch in component:
+        body = blocks[latch]
+        if len(body) < 3 or body[-1]["op"] != "cbr":
+            continue
+        test, term = body[-2:]
+        if test["op"] != "icmp" or test["result"] != term["cond"]:
+            continue
+        targets = reduced_product.successors(term)
+        if sum(dst in members for dst in targets) != 1:
+            continue
+        side = targets[0] in members
+        header = targets[0 if side else 1]
+        if any(b != latch and header in graph[b] for b in members):
+            continue
+        for pos, update in enumerate(body[:-2]):
+            if update["op"] not in ("add", "sub") or update["result"] != test["lhs"]:
+                continue
+            floor = reduced_product.counter_floor(update, test, side)
+            if floor is None:
+                continue
+            for phi in blocks[header]:
+                if phi["op"] != "phi":
+                    break
+                if (phi["result"] == update["lhs"] and
+                        reduced_product.incoming(phi, latch, slot) == update["result"]):
+                    return CounterLoop(header, latch, phi["result"][1:], update["result"][1:],
+                                       int(update["ty"][1:]), floor, pos, scale)
+
+
+def linear_bound(fn, blocks, graph):
+    """Price each incoming edge in reverse topological order. Before the
+    first checked latch there is no assumption about argument arity, the
+    initial counter, or a memory response. The two phases share exits."""
+    if any(body[-1]["op"] == "switch" for body in blocks.values()):
+        return None
+    loops, exits = {}, {}
+    for component in scc_summary.tarjan(graph):
+        if len(component) == 1 and component[0] not in graph[component[0]]:
+            continue
+        loop = counter_loop(component, blocks, graph, fn.get("entry_slot"))
+        if loop is None:
+            return None
+        loops.update(dict.fromkeys(component, loop))
+        exits[loop.latch] = {(b, dst, False) for b in component for dst in graph[b]
+                             if loops.get(dst) != loop}
+    if not loops:
+        return None
+
+    # Rows are indexed by incoming edge and whether the latch has been
+    # crossed. Only a strict transition may refer back to an unpaid row.
+    start = ("", "entry", False)
+    ids = {start: 0}
+    pending = deque([start])
+    links, deps, incoming = {}, {}, {}
+    while pending:
+        edge = pending.popleft()
+        _, label, active = edge
+        loop = loops.get(label)
+        links[edge], deps[edge] = [], set()
+        for dst in reduced_product.successors(blocks[label][-1]):
+            back = loop and (label, dst) == (loop.latch, loop.header)
+            target = (label, dst, bool(back or (active and loops.get(dst) == loop)))
+            if target not in ids:
+                ids[target] = len(ids)
+                pending.append(target)
+            links[edge].append(ids[target])
+            if not (active and back):
+                deps[edge].add(target)
+        # The latch reserves enough for the largest exit anywhere in
+        # its component, including an early exit from a different arm.
+        if active and label in exits:
+            deps[edge].update(exits[label])
+    for edge in ids:
+        for target in deps[edge]:
+            incoming.setdefault(target, []).append(edge)
+
+    ready = deque(edge for edge in ids if not deps[edge])
+    rows = [None] * len(ids)
+    base, peak = {}, {}
+    while ready:
+        edge = ready.popleft()
+        pred, label, active = edge
+        loop = loops[label] if active else None
+        cost = len(blocks[label]) + base.get(edge, 0)
+        key, bits, floor, update, scale = "", 0, 0, 0, 0
+        if loop:
+            key = loop.result if label == loop.header else loop.phi
+            bits, floor, update, scale = loop.bits, loop.floor, loop.update, loop.scale
+        peak[edge] = cost + (scale << bits)
+        yes, no = (links[edge] + [0, 0])[:2]
+        args = (pred, label, cost, scale, key, bits, floor, update, yes, no)
+        rows[ids[edge]] = "⟨" + ", ".join(map(json.dumps, args)) + "⟩"
+        for src in incoming.get(edge, ()):
+            carry = loop and src[2] and loops[src[1]] == loop
+            base[src] = max(base.get(src, 0), cost if carry else peak[edge])
+            deps[src].remove(edge)
+            if not deps[src]:
+                ready.append(src)
+    if None in rows:
+        return None
+    return dict(limit=peak[start], rows="#[" + ", ".join(rows) + "]",
+                induction=len(exits), ranking="linear")
+
+
 def pairs(rows):
     return "[" + ", ".join(f"({json.dumps(b)}, {json.dumps(v)})" for b, v in rows) + "]"
 
@@ -326,6 +449,10 @@ def statement(i, fn, key, plan):
     elif key == "StepBound" and isinstance(plan, dict):
         ns = "Solver.Certificate.LoopBound"
         args = f" {plan['limit']}"
+        if plan.get("ranking") == "linear":
+            return (f"theorem cert_{i} : {ns}.Verified {fn}{args} := "
+                    f"Solver.Certificate.InductiveBound.Linear.verified (a := {plan['rows']}) "
+                    "(by decide +kernel)\n")
         if "rows" in plan:
             return (f"theorem cert_{i} : {ns}.Verified {fn}{args} := "
                     f"Solver.Certificate.InductiveBound.verified (rows := {plan['rows']}) "
@@ -349,11 +476,16 @@ def search(fn, *, loop_visits=0):
     return plans
 
 
-def candidates(work, build, counts, loop_visits=0):
+def candidates(work, build, counts, loop_visits=0, *, step_only=False):
     for unit, path in cache.inputs(work, build):
         for fn in extract.iter_functions(path.read_text()):
             counts["total"] += 1
-            if not (plans := search(fn, loop_visits=loop_visits)):
+            if step_only:
+                step = solve(fn, loop_visits=loop_visits).get("StepBound")
+                plans = {"StepBound": step} if step else {}
+            else:
+                plans = search(fn, loop_visits=loop_visits)
+            if not plans:
                 continue
             stream = StringIO()
             extract.emit_lean_fn(stream, fn)
@@ -401,15 +533,16 @@ def loop_bounds(batch):
     return [(definition, row) for definition, row in batch if row["plans"]]
 
 
-def replay(work, build, output, *, loop_visits=None):
+def replay(work, build, output, *, loop_visits=None, step_only=False):
     if loop_visits is None:
         loop_visits = 384
     counts = Counter()
     receipts = output.with_suffix(".jsonl")
     if output == receipts:
         raise ValueError("use a .json report path")
+    items = candidates(work, build, counts, loop_visits, step_only=step_only)
     with receipts.open("w") as stream:
-        for chunk in cache.shards(candidates(work, build, counts, loop_visits), 32):
+        for chunk in cache.shards(items, 32):
             batch = loop_bounds(chunk)
             if not batch:
                 continue
@@ -429,6 +562,6 @@ def replay(work, build, output, *, loop_visits=None):
         raise ValueError("no SSA definitions in snapshot")
     result = {k: dict(Extracted=counts["total"], LocallyCertified=counts[k],
                       ConditionallyMachineVerified=counts[k], ClosedForProperty=counts[k])
-              for k in TITLES}
+              for k in (("StepBound",) if step_only else TITLES)}
     output.write_text(json.dumps(result, indent=2) + "\n")
     return result

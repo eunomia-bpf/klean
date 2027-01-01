@@ -29,6 +29,15 @@ example : checkChunks ports 1 2 [255] [[ready], [busy, sent]] = none ∧
     checkChunks ports 1 2 [255] [[ready], [.vis (.portOut 2 15 1 255)]] = none := by
   decide +kernel
 
+-- A busy poll does not validate the next sample: a ready-looking value with
+-- high bits set, a wrong status port, or a wrong CPU in a later chunk is
+-- rejected, while the same payload and write split across chunks succeed.
+example : checkChunks ports 1 2 [255] [[busy], [ready], [sent]] = some [] ∧
+    checkChunks ports 1 2 [255] [[busy], [.vis (.portIn 1 16 1 261)], [sent]] = none ∧
+    checkChunks ports 1 2 [255] [[busy], [.vis (.portIn 1 17 1 5)], [sent]] = none ∧
+    checkChunks ports 1 2 [255] [[busy], [.vis (.portIn 2 16 1 5)], [sent]] = none := by
+  decide +kernel
+
 def mapped : Config := ⟨.mmio 0x10000000f 0x200000010, 4⟩
 def rd : Label := .vis (.mmioRead 1 2 0x200000010 1 5)
 def wr : Label := .vis (.mmioWrite 1 2 0x10000000f 1 255)

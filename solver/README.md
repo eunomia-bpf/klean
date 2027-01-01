@@ -24,6 +24,16 @@ lake build klean-solve
 .lake/build/bin/klean-solve asm <sites.jsonl> --json <report.json>
 ```
 
+## Linked scalar returns
+
+After the default and CLI builds, use `klean-solve linked FILE --work-dir DIR` on a
+fixed-address little-endian x86-64 ELF executable with sized function
+symbols. GNU readelf and objdump propose ranges and instruction
+widths. Lean checks the loaded bytes, the register and memory frames and
+the return from each accepted range. See `returns.jsonl` for the checked
+symbol indices, instruction widths and conservative GPR destinations. The [coverage report](../docs/whole-kernel-scoreboard.md#read-only-return-on-the-linked-image)
+describes the execution assumptions and excluded ranges.
+
 ## Structural relational replay
 
 ```bash

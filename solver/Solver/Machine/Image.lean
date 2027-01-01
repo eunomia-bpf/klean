@@ -55,7 +55,7 @@ def load (img : Image) (before : PhysicalMemory) : PhysicalMemory := fun p =>
   | some g => g.byte p.toNat
   | none => before p
 
-private theorem find_separated {segs : List Segment} (ok : separated segs = true)
+theorem find_separated {segs : List Segment} (ok : separated segs = true)
     {g : Segment} (mem : g ∈ segs) {a : Nat} (cov : g.covers a = true) :
     segs.find? (·.covers a) = some g := by
   induction segs with

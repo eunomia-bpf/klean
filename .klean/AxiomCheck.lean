@@ -81,6 +81,7 @@ import Solver.Isa.Debug
 import Solver.Isa.FaultMove
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
+import Solver.Isa.Jit.Leaf
 import Solver.EndToEnd.LinkedBlock
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
@@ -955,6 +956,17 @@ open Lean
     ``Solver.Isa.Jit.Elf.Valid.issue,
     ``Solver.Isa.Jit.Elf.Valid.simulation,
     ``Solver.Isa.Jit.Elf.Valid.guest,
+    ``Solver.Isa.Jit.Elf.File.field_eq,
+    ``Solver.Isa.Jit.Elf.File.parsed,
+    ``Solver.Isa.Jit.Elf.File.fetched,
+    ``Solver.Isa.Jit.Elf.Leaf.Scalar.frame,
+    ``Solver.Isa.Jit.Elf.Leaf.simulation,
+    ``Solver.Isa.Jit.Elf.Leaf.Path.preserves,
+    ``Solver.Isa.Jit.Elf.Leaf.Path.prefix,
+    ``Solver.Isa.Jit.Elf.Leaf.progress,
+    ``Solver.Isa.Jit.Elf.Leaf.enter,
+    ``Solver.Isa.Jit.Elf.Leaf.verified,
+    ``Solver.Isa.Jit.Elf.Leaf.batch,
     ``Solver.Isa.Jit.X64.Arithmetic.single,
     ``Solver.Isa.Jit.X64.Arithmetic.sequence,
     ``Solver.Isa.Jit.X64.Arithmetic.block,

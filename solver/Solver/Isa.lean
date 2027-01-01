@@ -19,6 +19,7 @@ import Solver.Isa.Debug
 import Solver.Isa.FaultMove
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
+import Solver.Isa.Jit.Leaf
 
 /-!
 ISA bridge for `klean`: byte views (`Bytes`), `EF_inline_asm` contract

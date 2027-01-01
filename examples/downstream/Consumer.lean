@@ -1,3 +1,5 @@
+import Solver.EndToEnd.Boot
+import Solver.Machine.Relocation
 import Solver.EndToEnd
 import Klean.Isa
 import Klean.BpfLean
@@ -251,6 +253,26 @@ theorem assemblyFetch {p : Platform} {Op R : Type} [DecidableEq R]
   have initial : Loaded img init.memory := loaded.symm ▸ load_loaded (parse_check valid.parsed) before
   exact (valid.fetch_eq initial protect reach hit).2
 
+open Solver.Core Solver.Machine.Image Solver.Machine.Relocation Solver.EndToEnd.Boot
+  Solver.Isa.Jit.Elf.Leaf in
+theorem bootReturn {p : Platform} {i : CpuId} {s : World p}
+    {file : Solver.Isa.Jit.Elf.File} {a : Solver.Isa.Jit.Elf.Leaf.Range}
+    {img out : Image} {rs : List Record} {fs : List Fix} {keep : Nat → Bool}
+    {I : Isa (target p)} {D : Domain I} {c : Cert D}
+    (closed : Closed file a) (parsed : parse file.bytes false = some img)
+    (fixed : relocate img rs = some (fs, out)) (clear : avoids keep fs = true)
+    (exit : AtExit D out keep c s)
+    (kept : ∀ j, a.pc ≤ j → j < a.pc + a.size → keep j = true)
+    (entry : entered i a s) :
+    ContractSatisfied (machine p i) s (contract i a s) := by
+  obtain ⟨_, actual, _, _, same, _, _, _, run⟩ := closed
+  cases Option.some.inj (parsed.symm.trans same)
+  obtain ⟨_, ok, rfl⟩ := relocate_sound fixed
+  have loaded : Sealed img keep s.memory := by
+    intro j b h
+    exact exit.1 j b ((sealedByte_untouched ok (avoids_sound clear) j).trans h)
+  exact (run p i s keep loaded kept entry).2.1
+
 open Solver.Core Solver.Isa.Jit in
 theorem jitTrace {p q : Platform} {Op R V : Type} [DecidableEq R]
     (b : Backend p Op R) (regs : RegMap V R) (mem : MemRel)
@@ -382,7 +404,7 @@ open Lean in
       ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace,
       ``shortIdt, ``noEarlyFence, ``armInterruptTrace, ``maskedHalt, ``armPair, ``writeKey,
       ``counterTrace, ``refusedWrite, ``setGeneralDetect, ``armSequence, ``noPartialStore, ``assemblyFetch,
-      ``broadcastTrace] do
+      ``broadcastTrace, ``bootReturn] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

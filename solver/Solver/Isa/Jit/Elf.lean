@@ -17,7 +17,7 @@ private def immediate : Bytes → Option (BitVec 32)
   | [a,b,c,d] => some (d ++ c ++ b ++ a)
   | _ => none
 
-private def condition (idx : Nat) : Option X86.Cc :=
+def condition (idx : Nat) : Option X86.Cc :=
   [.o, .no, .b, .ae, .e, .ne, .be, .a, .s, .ns, .p, .np, .l, .ge, .le, .g][idx]?
 
 private def alu (field : Nat) : Option X64.Alu :=

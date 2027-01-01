@@ -32,7 +32,7 @@ retiring a compiler barrier or changing software control.
 The system call trace allows arbitrary intervening handler steps. Restoring
 RCX and R11 recovers the continuation and interrupt enable bit, while RAX
 comes from the handler. A noncanonical RCX blocks successful SYSRETQ.
-AxiomGate audits all 31 results.
+AxiomGate audits all 32 results.
 
 `broadcastTrace` combines fetched INVLPGB and TLBSYNC sites with checked
 scalar and literal rows. A response may arrive between any two instructions.
@@ -81,3 +81,9 @@ Instruction boundaries, source attribution, coverage of reachable PCs,
 address translation, execute permissions, runtime patching and instruction
 port coherence need independent evidence. A successful check alone does
 not establish a whole-program result.
+
+For a complete scalar leaf, `bootReturn` consumes a `Leaf.Closed`
+certificate after a boot exit on a relocated image. The relocation
+table must avoid the sealed footprint, which covers the entire leaf.
+The caller supplies the entry state and boot exit evidence. The result
+is a `ContractSatisfied` proof on the leaf machine.

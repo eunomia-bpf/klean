@@ -7,9 +7,9 @@ the minimal bootable build below. The function checks use `1327b9f`.
 The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`. The linked row counts distinct
-address ranges in the final executable. Its denominator differs from the
-SSA and inline assembly inventories.
+function on `Klean.Llvm.Effect.Hardware.machine`. The linked rows count distinct
+address ranges in the final executable. The two properties overlap.
+Their denominator differs from the SSA and inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
@@ -21,6 +21,7 @@ SSA and inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Read-only return](../solver/Solver/Isa/Jit/Leaf.lean), linked ELF ranges | 16,435 | 814 | 814 | 814 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -76,6 +77,45 @@ no implied contract. This sequential result covers neither concurrent
 interference nor translation, runtime patching, boot reachability,
 successful return or source correspondence. No SSA or inline site
 receives credit from a matching name.
+
+### Read-only return on the linked image
+
+The same sweep emits a separate `read_only_return` summary and a
+`returns.jsonl` receipt file. Reproduce both properties after the default
+and CLI builds, using a fresh output directory.
+
+```sh
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/linked"
+```
+
+The inventory groups defined, sized function symbols by address and size.
+Of 16,435 ranges, 11,312 lacked a complete disassembly proposal ending in
+a near return. Lean rejected 4,309 further proposals. Of the 814 accepted
+ranges, 674 have scalar work beyond the landing instruction and return.
+The two checkers support different instruction subsets. Do not add
+their totals or transfer either result to source functions or inline sites.
+
+[Replay](../solver/isa/SymbolReplay.lean) packs the complete ELF into literals.
+Lean checks the ELF64 load layout, symbol record, executable file extent
+and every instruction boundary. The parser proof relates random access
+to `Machine.Image.parse` and fetch from the loaded image. Each accepted
+batch passes the axiom gate. External enumeration, counting and the file
+digest are reporting operations.
+
+`Leaf.verified` proves a nonempty entry predicate and a forward simulation
+to a linear effect graph. Given a live CPU at entry and a canonical return
+address on its stack, a complete path exists. Every prefix preserves
+instruction and data memory. The final step returns to the original stack
+target and advances RSP by eight. Each receipt lists a conservative set
+of destination registers in `may_write_gpr` using x86 register numbers.
+Every GPR outside that set has its entry value on return. The bound is the
+checked instruction count, including RET. There are no callee assumptions.
+
+The machine runs one uninterrupted CPU with fixed linked virtual addresses,
+an ideal instruction load and arbitrary total data memory. It excludes
+translation faults, CET enforcement, concurrent modification and device
+effects. Boot reachability and fidelity of the decoder and ISA semantics
+to hardware remain outside this property.
 
 ### Defined branch and switch selectors
 

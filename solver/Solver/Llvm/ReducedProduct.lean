@@ -2,8 +2,9 @@ import Solver.CallGraph.SccSummary
 import Solver.Llvm.Address
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Dispatch
+import Solver.EndToEnd.DefinedStores
 
-/-! Sparse forward replay for defined selectors on the emitted SSA machine.
+/-! Sparse forward replay for defined selectors and stores on the emitted SSA machine.
 A missing edge is bottom. A missing register can be absent or poison.
 Arguments are arbitrary words, even when their declared widths are narrow. -/
 namespace Klean.Llvm.Reduced
@@ -2256,11 +2257,12 @@ structure Plan where
   bits : Nat := 0
   uniform : Option Env := none
   selectors : Bool := true
+  stores : Bool := false
 
 def Row.plan (row : Row) (table : Table) : Plan :=
   -- An empty list requests the parameter invariant at every block.
   let shared := if row.cuts.isEmpty then some (row.fn.params.map fun p => (p.1, none)) else none
-  ⟨row.cuts, table, row.rank, row.post, row.fn.ret.bits, shared, row.selectors⟩
+  ⟨row.cuts, table, row.rank, row.post, row.fn.ret.bits, shared, row.selectors, false⟩
 
 def summary (cs : Plan) (name : String) : Value := do
   let row ← target cs.table name
@@ -2306,10 +2308,15 @@ def exitOK (cs : Plan) (p : String) (e : Env) (g : Option Test) (term : Term) : 
   | .unreachable => true
   | _ => false
 
+def payload (e : Env) : Instr → Bool
+  | .store ty _ v _ => (read e ty.bits v).isSome
+  | _ => true
+
 def replay (cs : Plan) (p : String) (term : Term) (a : State) (g : Option Test) :
     List Stmt → Bool
   | [] => exitOK cs p a.regs g term
-  | st :: rest => replay cs p term (transfer cs a st) (testOf a st) rest
+  | st :: rest => (!cs.stores || payload a.regs st.body) &&
+    replay cs p term (transfer cs a st) (testOf a st) rest
 
 def start (d : Cut) : State := ⟨d.regs, some (.phi d.pred d.regs)⟩
 
@@ -2467,7 +2474,7 @@ private theorem next_sound (resolve : Resolve) (ok : checkPlan fn cs = true)
         | some b => exact jump_sound ok same h.1 hg checkBody move found
   | cons st rest =>
     rw [body, replay] at checkBody
-    have tail := checkBody
+    have tail := (Bool.and_eq_true_iff.mp checkBody).2
     dsimp only
     split
     · rename_i inside
@@ -2679,37 +2686,31 @@ theorem verified {cs : Cert} (ok : check fn cs = true) : Dispatch.Verified fn fa
   verifiedPlan (cs := { cuts := cs }) ok (.inr rfl) rfl
 
 /-- An external call keeps the other registers and may leave any value, or no
-value, in its result. The checked suffix holds for every such register file. -/
-private theorem returned_sound {cs : Cert} {rest : List Stmt} {name : Option String}
-    {call : Call} {t : Rt} (inv : Inv fn { cuts := cs } (.running f))
-    (body : f.block.body = ⟨name, .call call⟩ :: rest)
-    (external : (scalarCall call).isSome = false)
-    (keeps : ∀ m, name ≠ some m → t.get m = f.rt.get m) :
-    Inv fn { cuts := cs } (resume f rest t) := by
-  obtain ⟨same, a, g, h, _, tail⟩ := inv
-  rw [body, replay] at tail
-  have after : Holds t (transfer { cuts := cs } a ⟨name, .call call⟩).regs ∧
-      (transfer { cuts := cs } a ⟨name, .call call⟩).source = none ∧
-      testOf a ⟨name, .call call⟩ = none := by
-    cases name with
-    | none => exact ⟨update h keeps (fun _ eq => (nomatch eq)), rfl, rfl⟩
-    | some n =>
-      have unknown : callValue { cuts := cs } call = none := by
-        unfold callValue
-        cases call.callee <;> try rfl
-        cases call.ret <;> rfl
-      simp only [transfer, external, Bool.false_eq_true, ↓reduceIte, unknown]
-      refine ⟨fun m => ?_, trivial, rfl⟩
-      rw [lookup_put]
-      split
-      · trivial
-      · rw [keeps m (by simp only [ne_eq, Option.some.injEq]; grind)]
-        exact h.1 m
-  rw [after.2.2] at tail
-  refine ⟨same, transfer { cuts := cs } a ⟨name, .call call⟩, none,
-    ⟨after.1, ?_⟩, trivial, tail⟩
-  rw [after.2.1]
-  trivial
+value, in its result. Without a summary table the checked suffix holds for every
+such register file. -/
+private theorem returned {s t : Hardware.System p d} {l : Label} (bare : cs.table = [])
+    (inv : Inv fn cs (s.cpus c).control) (ret : Dispatch.CallReturn c s l t) :
+    Inv fn cs (t.cpus c).control := by
+  cases ret with
+  | resume w f name call rest rt pc body outside keeps =>
+    rw [pc] at inv
+    obtain ⟨same, a, _, valid, _, tail⟩ := inv
+    rw [body, replay, Bool.and_eq_true] at tail
+    simp only [setControl, ↓reduceIte]
+    refine ⟨same, transfer cs a ⟨name, .call call⟩, none,
+      ⟨?_, ?_⟩, trivial, tail.2⟩
+    · intro m
+      cases name with
+      | none => rw [keeps m (by simp)]; exact valid.1 m
+      | some n =>
+        simp only [transfer, outside, Bool.false_eq_true, ↓reduceIte, lookup_put]
+        split
+        · cases callee : call.callee <;>
+            simp [callValue, callee, summary, target, bare, satisfies]
+        · rename_i ne
+          rw [keeps m (by simp [Ne.symm ne])]
+          exact valid.1 m
+    · cases name <;> simp [transfer, outside, advance, nextSource, Snapshot]
 
 /-- The same certificate covers executions in which external calls return,
 whatever they do to memory and devices. -/
@@ -2723,10 +2724,65 @@ theorem verifiedReturning {cs : Cert} (ok : check fn cs = true) :
       (init_sound ok entry) (fun s l u h step => ?_) s reached)
   rcases step with hardware | returns
   · exact preserve ok (.inr rfl) h hardware
-  · cases returns with
-    | resume w f name call rest t pc body external keeps =>
-      rw [pc] at h
-      simpa [setControl] using returned_sound h body external keeps
+  · exact returned rfl h returns
+
+/-- Caller stores are checked independently of selectors. Calls may return
+poison and change all memory, so no return summary or load premise is used. -/
+def storePlan (cuts : Cert) : Plan :=
+  { cuts, selectors := false, stores := true }
+
+private theorem storeSafe {u : Control} (required : cs.stores = true)
+    (h : Inv fn cs u) : DefinedStores.NoPoison u := by
+  cases u with
+  | running f =>
+    obtain ⟨_, a, _, valid, _, checked⟩ := h
+    intro resolve addr width k
+    unfold next
+    cases body : f.block.body with
+    | nil =>
+      dsimp only
+      repeat' first | split | simp [fault]
+    | cons st rest =>
+      rw [body, replay, Bool.and_eq_true] at checked
+      have known := checked.1
+      simp only [required, Bool.not_true, Bool.false_or] at known
+      dsimp only
+      split
+      · split <;> simp [fault]
+      obtain ⟨name, i⟩ := st
+      cases i <;> try simp [fault]
+      case load => split <;> simp
+      case call => split <;> simp
+      case store ty ptr v align _ =>
+        obtain ⟨_, eq⟩ := Option.isSome_iff_exists.mp
+          (show (read a.regs ty.bits v).isSome = true from known)
+        obtain ⟨x, hx, _⟩ := operand valid.1 eq
+        simp only [hx]
+        cases access resolve f.rt ty ptr <;> simp
+  | _ => trivial
+
+def StoresVerified (fn : Fn) : Prop :=
+  ∀ (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId)
+    (s : Hardware.System p d), Dispatch.entry fn (s.cpus c).control →
+    ContractSatisfied (Dispatch.returning p d b c) s (DefinedStores.contract p d b c fn)
+
+theorem verifiedStores {cuts : Cert} (ok : checkPlan fn (storePlan cuts) = true) :
+    StoresVerified fn := by
+  intro p d b c s entry
+  have post : ∀ t, Reachable (Dispatch.returning p d b c) s t →
+      DefinedStores.NoPoison (t.cpus c).control := by
+    intro t reach
+    apply storeSafe (fn := fn) (cs := storePlan cuts) rfl
+    refine Reachable.invariant_induction (M := Dispatch.returning p d b c)
+      (Inv := fun u => Inv fn (storePlan cuts) (u.cpus c).control)
+      (init_sound ok entry) ?_ t reach
+    intro u l v inv step
+    rcases step with hw | ret
+    · exact preserve ok (.inr rfl) inv hw
+    · exact returned rfl inv ret
+  obtain ⟨args, r, _, start⟩ := entry
+  exact ⟨⟨args, r, start⟩, fun u _ _ reach _ => DefinedStores.marks (post u reach),
+    post, fun _ _ _ => trivial⟩
 
 /-- A call returns the actual emitted body's result through the 64-bit
 effect interface. Each invocation starts with arbitrary word parameters.
@@ -2754,7 +2810,8 @@ private theorem arbitrary_sound {rest : List Stmt} (v : Scalar)
     (arbitrary : arbitraryResult st.body = true) :
     Inv fn cs (resume f rest (f.rt.bindResult st.result v)) := by
   obtain ⟨same, a, g, h, _, tail⟩ := inv
-  rw [body, replay] at tail
+  rw [body, replay, Bool.and_eq_true] at tail
+  replace tail := tail.2
   have empty : inferValue a st.body = none ∧ transfer cs a st = advance a st ∧
       (advance a st).source = none ∧ testOf a st = none := by
     obtain ⟨name, i⟩ := st

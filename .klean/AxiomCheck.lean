@@ -46,6 +46,7 @@ import Solver.EndToEnd.BootRelocation
 import Solver.EndToEnd.Deadlock
 import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
+import Solver.EndToEnd.LinkedAllocation
 import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
 import Solver.EndToEnd.LinkedWritesBound
@@ -126,6 +127,7 @@ import Solver.Machine.Device.PolledIsolation
 import Solver.Machine.Device.PolledStream
 import Solver.Machine.Device.ReadyPrefix
 import Solver.EndToEnd.TranslatedBlock
+import Solver.EndToEnd.PagedBlock
 import Solver.EndToEnd.SyscallEntry
 import Solver.EndToEnd.UserCopy
 import Solver.EndToEnd.CopyOut
@@ -366,6 +368,16 @@ open Lean
     ``Solver.EndToEnd.LinkedGraph.replay,
     ``Solver.Machine.Privilege.isolated,
     ``Solver.Machine.Privilege.resume,
+    ``Solver.Machine.PageWalk.read64_congr,
+    ``Solver.Machine.PageWalk.descend_congr,
+    ``Solver.Machine.PageWalk.table_frame,
+    ``Solver.Machine.PageWalk.table_unmapped,
+    ``Solver.Machine.PageWalk.unmap_shootdown,
+    ``Solver.Machine.PageWalk.space_user,
+    ``Solver.Machine.PageWalk.walk_page,
+    ``Solver.EndToEnd.PagedBlock.span_page,
+    ``Solver.EndToEnd.PagedBlock.maps,
+    ``Solver.EndToEnd.PagedBlock.runs,
     ``Solver.EndToEnd.SyscallEntry.linked,
     ``Solver.EndToEnd.SyscallEntry.translated,
     ``Solver.EndToEnd.SyscallEntry.shuffle_frame,
@@ -1366,6 +1378,12 @@ open Lean
     ``Solver.CallGraph.compose,
     ``Solver.CallGraph.included,
     ``Solver.CallGraph.relocatedSlot,
+    ``Solver.CallGraph.ObjectFrame.separate,
+    ``Solver.CallGraph.ObjectFrame.preserve,
+    ``Solver.CallGraph.ObjectFrame.frameRule,
+    ``Solver.CallGraph.ObjectFrame.loaded,
+    ``Solver.CallGraph.ObjectFrame.verified,
+    ``Solver.CallGraph.ObjectFrame.discharge,
     ``Solver.CallGraph.close,
     ``Solver.CallGraph.sound,
     ``Solver.CallGraph.verified,
@@ -1510,6 +1528,12 @@ open Lean
     ``Solver.EndToEnd.LinkedPointer.batch,
     ``Solver.EndToEnd.LinkedPointer.Receipt.bounded,
     ``Solver.EndToEnd.LinkedPointer.batchBounds,
+    ``Solver.EndToEnd.LinkedAllocation.reserve_step,
+    ``Solver.EndToEnd.LinkedAllocation.extend_frame,
+    ``Solver.EndToEnd.LinkedAllocation.execution,
+    ``Solver.EndToEnd.LinkedAllocation.entry,
+    ``Solver.EndToEnd.LinkedAllocation.verified,
+    ``Solver.EndToEnd.LinkedAllocation.batch,
     ``Solver.EndToEnd.LinkedWrites.Store.step,
     ``Solver.EndToEnd.LinkedWrites.write_frame,
     ``Solver.EndToEnd.LinkedWrites.Action.frame,
@@ -1570,6 +1594,7 @@ open Lean
     ``Klean.Llvm.Reduced.represented,
     ``Klean.Llvm.Reduced.verified,
     ``Klean.Llvm.Reduced.verifiedReturning,
+    ``Klean.Llvm.Reduced.verifiedStores,
     ``Klean.Llvm.Reduced.exactDivOK_sound,
     ``Klean.Llvm.Reduced.range_sound,
     ``Klean.Llvm.Reduced.Span.maskWithin_sound,

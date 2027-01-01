@@ -3,7 +3,6 @@ import json
 import os
 import struct
 from pathlib import Path
-import struct
 import subprocess
 import tempfile
 
@@ -29,13 +28,13 @@ def main():
             "select_value": ("movzbl 8(%rdi,%r12,2), %eax; shrl $2, %eax; "
                              "cmpq $0, (%rsi); cmovne %edx, %eax; sete %cl; ret"),
             "split_path": "testq %rdi, %rdi; je 1f; movslq (%rdi), %rax; ret; 1: xor %eax,%eax; ret",
-            "back_edge": "1: dec %ecx; jne 1b; ret",
+            "back_edge": "endbr64; 1: dec %ecx; jne 1b; ret",
             "branch_store": "test %ecx,%ecx; je 1f; movl $1, (%rsi); 1: ret",
             "mid_instruction": "je 1f+1; 1: movl $1,%eax; ret",
             "outside": "jne read; ret",
             "byte_store": "sete (%rdi); ret",
             "shift_store": "shrl $1, (%rsi); ret",
-            "write": "movq %rax, 8(%rdi); ret",
+            "write": "endbr64; movq %rax, 8(%rdi); ret",
             "early": "ret; ret",
             "nested": "call read; ret",
             "flags": "cli; incq %gs:8(%rip); sti; popq %rax; sti; jmp read",
@@ -45,7 +44,7 @@ def main():
         source.write_text(".text\n.globl read\n" + "".join(
             f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
             for name, body in cases.items()) + ".globl alias_read\n.set alias_read,read\n"
-            ".data\n.balign 8\n.quad read, alias_read, write, 0\n")
+            ".data\n.balign 8\n.quad read, alias_read, write, back_edge, transfer, 0\n")
         subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,read", source, "-o", elf],
                        check=True)
         # Put every load segment at a different physical address.
@@ -82,11 +81,18 @@ def main():
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
         pointers = report["pointers"]
-        assert pointers["landing"] == dict(Extracted=3, LocallyCertified=2,
-                                          ConditionallyMachineVerified=2, ClosedForProperty=2)
+        assert pointers["landing"] == dict(Extracted=5, LocallyCertified=4,
+                                          ConditionallyMachineVerified=4, ClosedForProperty=4)
         assert pointers["missed"] == {"no_landing": 1}
-        assert pointers["write_exclusion"] == pointers["landing"]
-        assert pointers["complete_targets"] == pointers["targets"] == 1
+        assert pointers["write_exclusion"]["ClosedForProperty"] == 2
+        assert pointers["complete_targets"] == 1 and pointers["targets"] == 3
+        bound = pointers["step_bound"]
+        assert bound["tiers"] == dict(Extracted=5, LocallyCertified=2,
+                                      ConditionallyMachineVerified=2, ClosedForProperty=2)
+        assert bound["largest"] == 4 and bound["targets"] == 1
+        slots = [json.loads(line) for line in (out / "pointers.jsonl").read_text().splitlines()]
+        assert [r.get("steps") for r in slots] == [4, 4, None, None]
+        assert [r["symbols"] for r in slots[2:]] == [["write"], ["back_edge"]]
         rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
         assert {tuple(row["symbols"]): row["exit"] for row in rows} == {
             ("alias_read", "read"): "return", ("transfer",): "direct_jump",
@@ -127,6 +133,8 @@ def main():
         after = json.loads(changed)["pointers"]
         assert after["landing"] == pointers["landing"]
         assert after["write_exclusion"]["ClosedForProperty"] == 0
+        assert after["step_bound"]["tiers"]["ClosedForProperty"] == 0
+        assert after["step_bound"]["largest"] == 0
 
         # The original receipt must reject changes in code, slot or symbol extent.
         def rejected():

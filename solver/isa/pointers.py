@@ -112,7 +112,10 @@ def replay(elf, work, ranges, blocks, digest):
     loads, lines = header(raw, elf)
     # Only a unique extent can stand for the complete destination.
     extents = Counter(pc for pc, _ in ranges)
-    checked = {int(r["pc"], 16): r for r in blocks if extents[int(r["pc"], 16)] == 1}
+    # Only submit complete bodies supported by the slot receipt. A separate
+    # range proof alone cannot justify a bound in the dispatch store.
+    checked = {int(r["pc"], 16): r for r in blocks
+               if extents[int(r["pc"], 16)] == 1 and r["exit"] != "conditional_graph"}
     groups, missed = defaultdict(list), Counter()
     for addr, pc in sorted(slots.items()):
         data = locate(loads, addr, 8)
@@ -129,7 +132,7 @@ def replay(elf, work, ranges, blocks, digest):
                 block = checked[pc]
                 table, symbol = symbols[pc, block["size"]]
                 row.update(widths=block["widths"], bytes=block["bytes"], exit=block["exit"],
-                           table=table, symbol=symbol)
+                           table=table, symbol=symbol, steps=len(block["widths"]))
             groups[data[0], text[0]].append(row)
     receipts = []
     batches = 0
@@ -163,10 +166,15 @@ def replay(elf, work, ranges, blocks, digest):
                     ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows))
 
     full = [r for r in receipts if "widths" in r]
+    bounded = [r for r in receipts if "steps" in r]
+    step_bound = dict(property="Instructions from the loaded target through its first transfer, "
+                               "without interference",
+                      tiers=tiers(bounded), largest=max((r["steps"] for r in bounded), default=0),
+                      targets=len({r["pc"] for r in bounded}))
     return dict(unit="aligned absolute slot matching a sized function entry",
                 landing=tiers(receipts), write_exclusion=tiers(full), missed=missed,
                 targets=len({r["pc"] for r in receipts}), complete_targets=len({r["pc"] for r in full}),
-                landing_only=len(receipts) - len(full),
+                step_bound=step_bound, landing_only=len(receipts) - len(full),
                 with_body=sum(len(r["widths"]) > 2 for r in full),
                 exits=Counter(r["exit"] for r in full), batches=batches,
                 proof_sha256=sha256(code.encode()).hexdigest(),

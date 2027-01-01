@@ -1,5 +1,5 @@
 import Solver.Certificate.LoadMap
-import Solver.EndToEnd.LinkedBlock
+import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedTable
 
 /-! Absolute pointers and their destinations share a sequential x86-64 store.
@@ -160,6 +160,7 @@ private theorem lands {m : Mem} {slot pc : Nat} (s : State p) (i : CpuId)
 def Runs (s : State p) (i : CpuId) (slot pc : Nat) (xs : Block) : Prop :=
   ContractSatisfied (machine p i true) s (stable p slot pc) ∧
   ContractSatisfied (machine p i true) s (contract p i) ∧
+  BoundedFrom s i xs.length ∧
   ∃ t, Steps (machine p i true) s (List.replicate xs.length .tau) t ∧
     Steps (machine p i false) s (List.replicate xs.length .tau) t ∧ code t i = []
 
@@ -173,13 +174,15 @@ private theorem runs {m : Mem} {slot pc : Nat} {xs : Block} (s : State p) (i : C
     simp only [Good, a, start, cpu_install, code_install, target, fetch_mirror, bytes]
     exact ⟨rfl, (Bool.and_eq_true_iff.mp ok).2, fun _ => ⟨rfl, trivial⟩⟩
   obtain ⟨t, path, done⟩ := complete good
-  rw [show code a i = xs from code_install ..] at path
+  have bound := good.bounded
+  rw [show code a i = xs from code_install ..] at path bound
   obtain ⟨_, lifted, _, rfl⟩ := (simulation p i).sound_steps path (s₂ := a) ⟨good, rfl⟩
   have same : ∀ tr, mapTrace some tr = tr := by
     intro tr
     induction tr <;> simp_all only [mapTrace]
   rw [same] at lifted
-  refine ⟨stable_of_frame (fun u => Good u i) good target ?_, verified good, t, path, lifted, done⟩
+  refine ⟨stable_of_frame (fun u => Good u i) good target ?_, verified good,
+    bound, t, path, lifted, done⟩
   intro u l v valid edge
   have cert := verified valid
   exact ⟨cert.reachPost v ⟨_, Steps.single edge⟩, (cert.stepGuar u l v (.refl _) edge).2⟩

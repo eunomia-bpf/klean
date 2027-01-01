@@ -128,6 +128,7 @@ import Solver.EndToEnd.PolledReturn
 import Solver.EndToEnd.PolledRoundtrip
 import Solver.EndToEnd.PostedSplit
 import Solver.EndToEnd.PostedBudget
+import Solver.EndToEnd.PostedBudgetPair
 import Solver.EndToEnd.PostedBudgetResume
 import Solver.EndToEnd.PostedRetry
 import Solver.EndToEnd.PostedRetryReturn
@@ -1381,6 +1382,7 @@ open Lean
     ``Solver.Machine.PolledOutput.valid_registerBank,
     ``Solver.Machine.PolledOutput.issue_poll,
     ``Solver.Machine.PolledOutput.issue_data,
+    ``Solver.Machine.PolledOutput.execute_schedule_exact,
     ``Solver.Machine.PolledOutput.execute_schedule,
     ``Solver.Machine.PostedOutput.visible,
     ``Solver.Machine.PostedOutput.observe_filter,
@@ -1804,6 +1806,9 @@ run_meta do
     ``Solver.EndToEnd.PostedBudget.attempts_append,
     ``Solver.EndToEnd.PostedBudget.resume,
     ``Solver.EndToEnd.PostedBudget.execute_resume,
+    ``Solver.EndToEnd.PostedBudget.finish_steps,
+    ``Solver.EndToEnd.PostedBudget.finish_commute,
+    ``Solver.EndToEnd.PostedBudget.execute_pair,
     ``Solver.EndToEnd.PostedRetry.flatten,
     ``Solver.EndToEnd.PostedRetry.execute,
     ``Solver.EndToEnd.PostedRetryReturn.sent_append,

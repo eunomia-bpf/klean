@@ -57,6 +57,7 @@ class Case:
     kind: str = ""
     lengths: tuple[int, ...] = ()
     exact_decode: bool = False
+    test_byte: tuple[int, str] | None = None  # mask and flag output (same bytes for Z and NZ)
 
 
 class Unsupported(ValueError):
@@ -725,6 +726,29 @@ def privilege_case(site, text):
     return Case("x86_64", "invlpg (%rsi)", kind="invlpg")
 
 
+def test_byte(site):
+    """One indirect byte input and a direct condition-code result."""
+    require(not re.search("x32|ilp32", site["triple"], re.I))
+    require(set(site["flags"]) <= {"sideeffect", "alignstack"})
+    require(site["signature"] == "i8" and site.get("result"))
+    clobbers = site["clobbers"]
+    require(len(set(clobbers)) == len(clobbers))
+    require(set(clobbers) <= {"memory", "dirflag", "fpsr", "flags", "cc"})
+    cs = site["constraints"].split(",")
+    require(cs[0] in ("={@ccz}", "={@ccnz}"))
+    require(cs[1:] == ["*m", "i"] + ["~{" + c + "}" for c in clobbers])
+    require(len(site["operands"]) == 2)
+    address, value = site["operands"]
+    require(re.fullmatch(r"ptr (?:nonnull )?elementtype\(i8\) %[-a-zA-Z$._0-9]+", address))
+    m = re.fullmatch(r"i(?:8|16|32|64) ([0-9]{1,3})", value)
+    require(m and int(m[1]) < 256)
+    mask = int(m[1])
+    printed = mask if mask < 128 else mask - 256
+    cc = "nz" if cs[0] == "={@ccnz}" else "z"
+    return Case("x86_64", f"testb ${printed}, (%rsi)", f"Solver.Certificate.TestByte.op .rsi 0 {mask}",
+                exact_decode=True, test_byte=(mask, cc))
+
+
 def lower(site):
     """Return a canonical instruction or a reason for leaving the site open."""
     if site["callbr"] or site.get("successors"):
@@ -741,7 +765,8 @@ def lower(site):
     if "inteldialect" in site["flags"]:
         return "dialect"
     arch = site["triple"].partition("-")[0]
-    text = asm_text(site).strip().rstrip(";").strip()
+    raw = asm_text(site)
+    text = raw.strip().rstrip(";").strip()
     # Case matters for operand modifiers. Do not fold a distinct modifier
     # into the supported grammar while normalizing mnemonics.
     if re.search(r"\$\{\d+:[A-Z]\}", text):
@@ -762,6 +787,8 @@ def lower(site):
             return "call"
         if text == "nop":
             return Case(arch, text, ".nop none")
+        if re.fullmatch(r"(?i:testb)[ \t]+\$2[ \t]*,[ \t]*\$1", raw.strip(" \t")):
+            return test_byte(site)
         if re.match(r"lock\s+cmpxchg16b\s", text):
             return "cmpxchg16b"
         return x86(site, text)
@@ -1239,6 +1266,7 @@ PRELUDE = """import Solver.Binary.Decode
 import Klean.Isa
 import Klean.AxiomGate
 import Solver.Certificate.RipLea
+import Solver.Certificate.TestByte
 
 open X86
 def dataOf (s : Cpu) := (s.regs, s.mem, s.rip, s.stopped)
@@ -1630,6 +1658,14 @@ def system_transfer(case):
 
 def machine_certificate(case, data, name, theorem):
     """Reuse the local equation, including data-dependent results, at every selected key."""
+    if case.test_byte:
+        mask, cc = case.test_byte
+        return f"""
+open Solver.Certificate.TestByte in
+theorem {theorem} (selectKey : EnvSpec.Asm.Key → Bool) :
+    Receipt {name}Bytes .rsi 0 {mask} {str(cc == "nz").lower()} selectKey :=
+  replay {name}.1 _ selectKey
+"""
     if case.arch == "aarch64":
         return f"""
 open Solver.Isa.Dispatch.Occurrence in
@@ -1886,6 +1922,8 @@ def discharge(sites, work, mc, mapping=None):
         if case.reason:
             record["reason"] = case.reason
         else:
+            if case.test_byte:
+                record.update(condition=case.test_byte[1], machine_lemma="Solver.Certificate.TestByte.replay")
             record["effect"] = name + "Effect"
             record["theorem"] = name
             checks.append((name, case, data))

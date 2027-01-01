@@ -79,7 +79,7 @@ def Executes (M : MachineSemantics P) (init : MachineState P) (c : Cert D) : Pro
     ∀ i len, I.decode (fetch s.memory (I.pc s) I.span) = some (i, len) →
       I.retire i (I.pc s) len s l t
 
-private theorem covered_sound {c : Cert D} {p : Nat × D.A} (h : covered D c p = true)
+theorem covered_sound {c : Cert D} {p : Nat × D.A} (h : covered D c p = true)
     {s : MachineState P} (at_ : I.pc s = p.1) (holds : D.holds p.2 s) :
     (∃ n ∈ c.exits, I.pc s = n.1 ∧ D.holds n.2 s) ∨ InEntry D c s := by
   obtain ⟨q, mem, ok⟩ := List.any_eq_true.mp h
@@ -89,6 +89,72 @@ private theorem covered_sound {c : Cert D} {p : Nat × D.A} (h : covered D c p =
   rcases List.mem_append.mp mem with e | n
   · exact Or.inl ⟨q, e, pc, held⟩
   · exact Or.inr ⟨q, n, pc, held⟩
+
+/-- A checked node, opened: its bytes are fixed by the image, decode to one
+    instruction, and every abstract successor is covered. -/
+theorem checkNode_elim {img : Image} {keep : Nat → Bool} {c : Cert D}
+    {n : Nat × D.A} (node : checkNode D img keep c n = true) :
+    ∃ bytes i len out, window img keep n.1 I.span = some bytes ∧
+      I.decode bytes = some (i, len) ∧ D.next i n.1 len n.2 = some out ∧
+      ∀ p ∈ out, covered D c p = true := by
+  unfold checkNode at node
+  split at node
+  · contradiction
+  rename_i bytes win
+  split at node
+  · contradiction
+  rename_i i len dec
+  split at node
+  · contradiction
+  rename_i out next
+  exact ⟨bytes, i, len, out, win, dec, next, List.all_eq_true.mp node⟩
+
+/-- The induction behind entry composition. Code bytes need only be stable
+    across steps taken from inside the entry code; later layers may rewrite
+    them. Inside the entry code the sealed bytes are still in memory. -/
+theorem split_of_stable {M : MachineSemantics P} {init : MachineState P}
+    {img : Image} {keep : Nat → Bool} {reset : D.A} {c : Cert D}
+    (ok : check D img keep reset c = true)
+    (loaded : Sealed img keep init.memory)
+    (stable : ∀ s l t, Reachable M init s → InEntry D c s →
+      Sealed img keep s.memory → M.step s l t → Sealed img keep t.memory)
+    (runs : Executes D M init c)
+    (start : I.pc init = img.entry) (state : D.holds reset init) :
+    ∀ s, Reachable M init s → (InEntry D c s ∧ Sealed img keep s.memory) ∨
+      ∃ h, Reachable M init h ∧ AtExit D img keep c h ∧ Reachable M h s := by
+  obtain ⟨first, nodes⟩ := Bool.and_eq_true_iff.mp ok
+  have initial : InEntry D c init := by
+    rcases covered_sound D (c := ⟨c.nodes, []⟩) first start state with ⟨_, mem, _⟩ | h
+    · cases mem
+    · exact h
+  have both : ∀ s, Reachable M init s → Reachable M init s ∧
+      ((InEntry D c s ∧ Sealed img keep s.memory) ∨
+        ∃ h, Reachable M init h ∧ AtExit D img keep c h ∧ Reachable M h s) := by
+    apply Reachable.invariant_induction
+    · exact ⟨.refl _, Or.inl ⟨initial, loaded⟩⟩
+    rintro s l t ⟨hr, inv⟩ step
+    have ht := hr.step step
+    refine ⟨ht, ?_⟩
+    rcases inv with ⟨here, sealed_⟩ | ⟨h, reached, exit, rest⟩
+    case inr =>
+      exact Or.inr ⟨h, reached, exit, rest.step step⟩
+    have after := stable s l t hr here sealed_ step
+    rcases runs s l t hr here step with ⟨same, held⟩ | retire
+    · obtain ⟨n, mem, pc, now⟩ := here
+      exact Or.inl ⟨⟨n, mem, same.trans pc, held _ now⟩, after⟩
+    obtain ⟨n, mem, pc, held⟩ := here
+    obtain ⟨bytes, i, len, out, win, dec, next, all⟩ :=
+      checkNode_elim D (List.all_eq_true.mp nodes n mem)
+    have fetched : fetch s.memory (I.pc s) I.span = bytes := by
+      rw [pc]
+      exact sealed_.fetch_eq win
+    have edge := retire i len (by rw [fetched]; exact dec)
+    rw [pc] at edge
+    obtain ⟨p, hp, tpc, theld⟩ := D.next_sound _ _ _ _ _ _ _ _ next pc held edge
+    rcases covered_sound D (all p hp) tpc theld with exit | again
+    · exact Or.inr ⟨t, ht, ⟨after, exit⟩, .refl _⟩
+    · exact Or.inl ⟨again, after⟩
+  exact fun s hr => (both s hr).2
 
 /-- Every reachable state is still in the entry code, or lies on an execution
     that passed through a declared exit with its contract established. -/
@@ -101,47 +167,13 @@ theorem reach_split {M : MachineSemantics P} {init : MachineState P}
     (start : I.pc init = img.entry) (state : D.holds reset init) :
     ∀ s, Reachable M init s → InEntry D c s ∨
       ∃ h, Reachable M init h ∧ AtExit D img keep c h ∧ Reachable M h s := by
-  obtain ⟨first, nodes⟩ := Bool.and_eq_true_iff.mp ok
-  have initial : InEntry D c init := by
-    rcases covered_sound D (c := ⟨c.nodes, []⟩) first start state with ⟨_, mem, _⟩ | h
-    · cases mem
-    · exact h
-  have code := protects.reachable loaded
-  have both : ∀ s, Reachable M init s → Reachable M init s ∧ (InEntry D c s ∨
-      ∃ h, Reachable M init h ∧ AtExit D img keep c h ∧ Reachable M h s) := by
-    apply Reachable.invariant_induction
-    · exact ⟨.refl _, Or.inl initial⟩
-    rintro s l t ⟨hr, inv⟩ step
-    have ht := hr.step step
-    refine ⟨ht, ?_⟩
-    rcases inv with here | ⟨h, reached, exit, rest⟩
-    case inr =>
-      exact Or.inr ⟨h, reached, exit, rest.step step⟩
-    rcases runs s l t hr here step with ⟨same, keep⟩ | retire
-    · obtain ⟨n, mem, pc, held⟩ := here
-      exact Or.inl ⟨n, mem, same.trans pc, keep _ held⟩
-    obtain ⟨n, mem, pc, held⟩ := here
-    have node := List.all_eq_true.mp nodes n mem
-    unfold checkNode at node
-    split at node
-    · contradiction
-    rename_i bytes win
-    split at node
-    · contradiction
-    rename_i i len dec
-    split at node
-    · contradiction
-    rename_i out next
-    have fetched : fetch s.memory (I.pc s) I.span = bytes := by
-      rw [pc]
-      exact (code s hr).fetch_eq win
-    have edge := retire i len (by rw [fetched]; exact dec)
-    rw [pc] at edge
-    obtain ⟨p, hp, tpc, theld⟩ := D.next_sound _ _ _ _ _ _ _ _ next pc held edge
-    rcases covered_sound D (List.all_eq_true.mp node p hp) tpc theld with exit | again
-    · exact Or.inr ⟨t, ht, ⟨code t ht, exit⟩, .refl _⟩
-    · exact Or.inl again
-  exact fun s hr => (both s hr).2
+  intro s hr
+  have stable : ∀ s l t, Reachable M init s → InEntry D c s →
+      Sealed img keep s.memory → M.step s l t → Sealed img keep t.memory :=
+    fun s l t hr _ sealed_ step a b eq => by
+      rw [protects s l t hr step a b eq]
+      exact sealed_ a b eq
+  exact (split_of_stable D ok loaded stable runs start state s hr).imp_left (·.1)
 
 /-- Compose the binary entry code with a safety theorem of the following layer.
     `body` may come from any view or contract proved over the same machine. -/

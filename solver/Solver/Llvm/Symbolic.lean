@@ -91,7 +91,7 @@ def exitTree (f : Fn) (blk : Block) (s : State ι) (jump : String → Tree ι) :
 /-- No fallback semantics for placeholder operations in an extracted body. -/
 def supported (st : Stmt) : Bool :=
   match st.body with
-  | .extram .. | .insertvalue .. | .extractvalue .. => false
+  | .extram .. | .insertvalue .. => false
   | _ => true
 
 def compile (f : Fn) : Nat → String → State ι → Tree ι
@@ -232,8 +232,9 @@ macro "llvm_paths" : tactic => `(tactic|
      | apply And.intro
      | refine byte (by rfl) ?_
    all_goals try simp only [Function.comp_apply, signed_cast, unsigned_cast]
-   all_goals try simp [Word, Bits, mask, maskU, evalZext, evalTrunc, Ty.bits] at *
-   all_goals try simp only [Scalar.freeze]
+   all_goals try simp [Word, Bits, mask, maskU, evalZext, evalTrunc, Ty.bits,
+     OverflowOp.overflow, OverflowOp.wrapped] at *
+   all_goals try simp only [Scalar.freeze, Rt.bindResult, Rt.setPair, Rt.set, entryState, Rt.arrive]
    all_goals try simp [-Int.natCast_emod, -Int.natCast_ediv, Word, Bits,
      Scalar.map, deferred.eq_1, Scalar.concrete, signedOf, evalTrunc, evalBinop,
      BitVec.toNat_ofNat, mask, maskU, Ty.bits, BitVec.toNat_add, BitVec.toNat_sub,
@@ -242,6 +243,6 @@ macro "llvm_paths" : tactic => `(tactic|
      UInt8.toNat_ofNat, Nat.and_comm, Nat.or_comm, Nat.xor_comm, Nat.add_comm]
    all_goals try simp (disch := omega) only [Nat.mod_mod, Nat.mod_eq_of_lt,
      ite_eq_left, ite_eq_right, Option.map_some, Option.getD_some, Option.isSome_some]
-   all_goals first | rfl | (solve | simp) | omega | skip))
+   all_goals first | rfl | (solve | simp [*]) | omega | skip))
 
 end Klean.Llvm.Symbolic

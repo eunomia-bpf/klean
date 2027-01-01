@@ -22,12 +22,14 @@ the region stays stable from each selected delivery until its matching return.
 An optional [equiv.quiescence] table checks controller, transfer and posted
 I/O projections through the same free under an explicit trace binding.
 An optional [publication] section binds exact call operands in a paired
-callback across branches and loops to descriptor, outbound barrier and doorbell effects.
+callback to every field write, outbound barrier and repeated doorbell across branches and loops.
 An optional [handoff] table checks the ordering of writes and barriers
 on every returning path of each paired callback, including loops. An exact
 readback pattern additionally requires a drain of the shared posted queue.
 An optional [reception] section checks inbound ordering at every selected
 load across mixed-version branches and loops in an interrupt handler.
+An optional [cutover] table checks a normal-path acknowledgement with
+drained local queues on each CPU before replacement-only dispatch.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
 """
 
@@ -81,7 +83,8 @@ def io_table(fn, spec):
                 tag = patterns.get((ins["callee"], *ins["args"]))
                 if tag == "initial" and witness is None:
                     witness = block
-                if tag is not None:
+                # Outbound barriers can only release a pending field.
+                if tag is not None and (tag != "ready" or "read" in spec or phase == "pending"):
                     phase = tag
         for dst in outgoing[block]:
             parent.setdefault(dst, block)
@@ -110,29 +113,40 @@ def call_pattern(pattern, section):
 def io_certificate(section, spec, pairs, functions, index, simulation):
     """Bind direct call operands in both typed bodies to one instruction simulation."""
     publication = section == "publication"
-    keys = ("write", "barrier", "notify") if publication else ("barrier", "read")
-    if (not isinstance(spec, dict) or set(spec) != {"pair", *keys}
-            or spec["pair"] not in pairs):
-        raise ValueError(f"{section} requires a selected pair and {', '.join(keys)} patterns")
-    rules = []
+    keys = ("barrier", "notify") if publication else ("barrier", "read")
+    required = {"pair", *keys}
+    if publication:
+        required.add("writes" if isinstance(spec, dict) and "writes" in spec else "write")
+    if not isinstance(spec, dict) or set(spec) != required or spec["pair"] not in pairs:
+        raise ValueError(f"{section} requires {', '.join(sorted(required))} with a selected pair")
     seen = set()
-    for key in keys:
-        pattern = spec[key]
+
+    def encode(key, pattern):
         rendered = call_pattern(pattern, section)
         if tuple(pattern) in seen:
             raise ValueError(f"ambiguous {section} {key} pattern")
         seen.add(tuple(pattern))
-        rules.append(f"{key} := {rendered}")
+        return rendered
+
+    rules = [f"{k} := {encode(k, spec[k])}" for k in keys]
     pos = pairs.index(spec["pair"])
     member = "List.mem_cons_of_mem _ <| " * pos + "List.mem_cons_self .."
-    namespace = section.capitalize()
-    # Operand ordering preserves call arguments and control flow.
-    table, route = io_table(functions[pos][0], spec)
-    evidence = f"(table := {table})"
-    if not publication:
-        evidence += f" (route := {json.dumps(route)})"
-    proof = f"{namespace}.refinement {evidence} cert_{simulation} ({member})"
-    return (f"theorem cert_{index} : {namespace}.Refinement (view := stmtView) pairedBodies "
+    if publication:
+        writes = spec["writes"] if "writes" in spec else [spec["write"]]
+        if not isinstance(writes, list) or not writes:
+            raise ValueError("publication requires at least one write pattern")
+        patterns = [encode("write", write) for write in writes]
+        rules.append(f"writes := [{', '.join(patterns)}]")
+        # Operand ordering preserves call arguments and control flow.
+        tables = ", ".join(io_table(functions[pos][0], dict(spec, write=w))[0] for w in writes)
+        goal = "Publication.DescriptorRefinement"
+        proof = f"Publication.descriptor_refinement (tables := [{tables}]) cert_{simulation} ({member})"
+    else:
+        goal = "Reception.Refinement"
+        table, route = io_table(functions[pos][0], spec)
+        proof = (f"Reception.refinement (table := {table}) (route := {json.dumps(route)}) "
+                 f"cert_{simulation} ({member})")
+    return (f"theorem cert_{index} : {goal} (view := stmtView) pairedBodies "
             f"(Before{pos}.fn_body, After{pos}.fn_body) {{ {', '.join(rules)} }} :=\n"
             f"  {proof} (by decide +kernel)\n")
 
@@ -170,6 +184,39 @@ def quiescence_certificate(spec, index, simulation):
             f"  interrupts := [{', '.join(irq)}], transfers := {transfers}, posted := {posted} }}\n"
             f"theorem cert_{index} : ProjectedQuiescence (view := stmtView) pairedBodies shutdown :=\n"
             f"  projected_quiescence cert_{simulation} (by decide +kernel)\n")
+
+
+def cutover_certificate(spec, index, simulation):
+    """Replay each CPU's first acknowledgement in one ordered projection."""
+    if not isinstance(spec, dict) or set(spec) != {"profile", "cpus", "ack", "events"}:
+        raise ValueError("cutover requires profile, cpus, ack and events")
+    cpus, name, profile = spec["cpus"], spec["ack"], spec["profile"]
+    if (not isinstance(cpus, list) or not cpus or
+            any(type(c) is not int or c < 0 for c in cpus) or len(set(cpus)) != len(cpus)):
+        raise ValueError("expected distinct nonnegative cutover CPUs")
+    if not isinstance(name, str) or not re.fullmatch(extract.SYMBOL, name):
+        raise ValueError("expected a cutover acknowledgement symbol")
+    if profile not in ("device", "x86Tso", "sc", "sequential"):
+        raise ValueError("invalid cutover profile")
+    if profile == "sequential" and len(cpus) != 1:
+        raise ValueError("sequential cutover requires one CPU")
+    single = cpus[0] if profile == "sequential" else None
+    memory = f"(.sequential {single})" if single is not None else f".{profile}"
+    if not isinstance(spec["events"], list):
+        raise ValueError("expected a list of cutover events")
+    events = []
+    for row in spec["events"]:
+        if isinstance(row, list) and row and row[0] == "ack":
+            _, cpu = row
+            if retirement.natural(cpu) not in cpus:
+                raise ValueError("acknowledgement from an unlisted CPU")
+            events.append(f".vis (.externalReturn {cpu} {json.dumps(name)})")
+        else:
+            events.append(retirement.label(row, single))
+    return (f"def cutoverTrace : Solver.Core.Trace := [{', '.join(events)}]\n"
+            f"theorem cert_{index} : Cutover.Refinement (view := stmtView) pairedBodies {memory} "
+            f"{json.dumps(name)} {cpus} cutoverTrace :=\n"
+            f"  Cutover.refinement cert_{simulation} (by decide +kernel)\n")
 
 
 def scalar(ty):
@@ -427,7 +474,7 @@ def handoff_certificate(spec, pairs, before, index):
     return code, 5
 
 
-def snapshot_certificate(selected, region, simulation, retirement_index):
+def snapshot_certificate(selected, region, simulation, retirement_index, index):
     """Reuse the exact projected trace and reclamation proof from this replay."""
     if "vectors" not in region:
         raise ValueError("snapshot_vectors requires vectors in the retirement pack")
@@ -439,7 +486,7 @@ def snapshot_certificate(selected, region, simulation, retirement_index):
     profile = "." + region["profile"]
     if "cpu" in region:
         profile = f"({profile} {region['cpu']})"
-    return (f"theorem cert_{retirement_index + 1} : SnapshotRefinement (view := stmtView) pairedBodies {profile} "
+    return (f"theorem cert_{index} : SnapshotRefinement (view := stmtView) pairedBodies {profile} "
             f"⟨{region['base']}, {region['size']}⟩ {region['vectors']} {selected} retirementPrefix :=\n"
             f"  snapshot_refinement cert_{simulation} cert_{retirement_index} "
             "(by decide +kernel) (by decide +kernel) (by decide +kernel)\n")
@@ -458,6 +505,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         spec = tomllib.loads(args.pack.read_text())
+        cutover = spec.pop("cutover", None)
         handoff = spec.pop("handoff", None)
         io_specs = {key: spec.pop(key) for key in ("publication", "reception") if key in spec}
         config = spec.get("equiv")
@@ -519,16 +567,20 @@ def main(argv=None):
                          f"  drain_refinement cert_{simulation} cert_{count}\n")
                 count += 2
         if args.retirement_pack:
-            extra, region = retirement.certificate(args.retirement_pack, simulation, count)
+            retirement_index = count
+            extra, region, count = retirement.certificate(args.retirement_pack, simulation, count)
             code += extra
             if "snapshot_vectors" in config:
-                code += snapshot_certificate(config["snapshot_vectors"], region, simulation, count)
+                code += snapshot_certificate(config["snapshot_vectors"], region, simulation,
+                                             retirement_index, count)
                 region["snapshot_vectors"] = config["snapshot_vectors"]
                 region["snapshot_property"] = "stable-from-delivery-until-matching-return"
                 count += 1
-            count += 1
         if "quiescence" in config:
             code += quiescence_certificate(config["quiescence"], count, simulation)
+            count += 1
+        if cutover is not None:
+            code += cutover_certificate(cutover, count, simulation)
             count += 1
         cache.run_lean(code, count, cache.MEMORY_MIB)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as err:
@@ -559,6 +611,10 @@ def main(argv=None):
         report["obligations"].extend(["initially empty handler stacks and region queues",
                                       "projected prefix binding through free and controller steps",
                                       "physical range bound to the same allocation generation"])
+        if "readbacks" in region:
+            region["posted_queues"] = "drained-before-selected-deliveries-and-at-free"
+            report["obligations"].extend(["all MMIO reads, writes and port outputs through free",
+                                          "device specifications and addressed queue drain frames"])
         if "snapshot_vectors" in region:
             report["obligations"].append("device contract and matching handler loads in the same execution")
         if "vectors" in region:
@@ -578,6 +634,13 @@ def main(argv=None):
         report["mixed_reader_sources"] = sorted(drains["old"])
         report["reader_refinement"] = "conditional-on-old-shared-gate"
         report["obligations"].append("shared registration and synchronous drain")
+    if cutover is not None:
+        report["cutover"] = dict(cutover, property="conditional-replacement-only-suffix")
+        report["obligations"].extend(["one cutover trace with initially empty service stacks",
+                                      "all dispatch CPUs covered and acknowledgements persistent",
+                                      "normal-path acknowledgement implementation and queue projection"])
+        if cutover["profile"] != "device":
+            report["obligations"].append("inactive device queues clear at cutover trace entry")
     report.update(io_specs)
     if "reception" in io_specs:
         report["reception_paths"] = "mixed-block-prefixes-and-returns"
@@ -586,9 +649,12 @@ def main(argv=None):
                                       "balanced handler and exact inbound barrier and load binding",
                                       "drained byte, no competing CPU or pinned DMA write"])
     if "publication" in io_specs:
+        publication = io_specs["publication"]
+        report["publication_fields"] = len(publication["writes"]) if "writes" in publication else 1
         report["publication_paths"] = "mixed-block-prefixes-and-returns"
         report["obligations"].extend(["call lowering and physical descriptor and register binding",
-                                      "balanced local interrupts and projected trace through doorbell",
+                                      "one physical trace for every field through the same doorbell",
+                                      "projected effects at the issuing invocation's interrupt depth",
                                       "device frame and unchanged descriptor until DMA read"])
     if handoff is not None:
         report["handoff"] = dict(handoff, property="drained-on-every-return",

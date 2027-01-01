@@ -518,6 +518,12 @@ evaluator are effects of the caller, so functions containing them are not
 proposed. The sweep reports these rows as `returning_calls`, apart from the
 call-free rows, and skips modules that mention `returns_twice`.
 
+A blank assembly template is the exception: it executes no instruction, so
+the search proposes functions whose only assembly is such a barrier. Over the
+emitted functions of the minimal build this adds 28 write exclusion and 61
+access order certificates, all accepted by the kernel. This replay also skipped
+the inventory identity check.
+
 A replay over the emitted functions of the minimal build had the kernel
 accept 4,315 write exclusion and 484 access order certificates. No batch
 failed. The replay skipped the inventory identity check of the full sweep,

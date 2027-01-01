@@ -34,13 +34,14 @@ theorem jump {rt : Rt} {ty : Ty} {term : Term} {dest : String}
           ⟨c, List.mem_of_find?_eq_some found, h⟩)
   | _ => simp [finish, failure] at h <;> simp [targets, h]
 
-/-- A call whose body belongs to someone else. Inline assembly and LLVM
-intrinsics are effects of the calling function, so they are not. -/
+/-- A call with no own effect to account for before it returns. Inline assembly
+and LLVM intrinsics are effects of the calling function, so they are excluded.
+The exception is a blank assembly template, which executes no instruction. -/
 def external (c : Call) : Bool :=
   match c.callee with
   | .fn n => !"llvm.".toList.isPrefixOf n.toList
   | .indirect _ => true
-  | .asm .. => false
+  | .asm t _ => t.toList.all Char.isWhitespace
 
 variable {p : Platform} {d : DeviceSpec} {b : Binding} {c : CpuId}
   {s t : System p d} {l : Label}

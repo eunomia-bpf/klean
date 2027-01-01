@@ -118,3 +118,36 @@ def branch_paths(site, text):
     if not any(ops for ops, _ in paths):
         raise ValueError("no control transfer")
     return paths
+
+
+def integer_table(text):
+    """Recognize a trailing non-executable table with a local data macro.
+
+    Check containment only. Register numbering, relocation and interpretation
+    of the table belong to the external handler and assembler.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if (len(lines) < 3 or lines[-1] != ".popsection" or not re.fullmatch(
+            r'\.pushsection\s+[\w.]+,\s*"(?:aM|a)"(?:,\s*@progbits,\s*\d+)?', lines[0])):
+        return False
+    stack, macro = [], None
+    for line in lines[1:-1]:
+        if re.fullmatch(r"\.(?:long|balign)\s+[-+ *().,\dfb]+", line):
+            continue
+        if not stack:
+            if macro is None and (m := re.fullmatch(r"\.macro\s+(\w+)\s+(?:\w+:req[ ,]*)+", line)):
+                macro = m[1]
+                stack.append(".endm")
+            elif macro and line == ".purgem " + macro:
+                macro = None
+            elif not (macro and re.fullmatch(macro + r"\s+\w+=\$0,\s*\w+=\d+", line)):
+                return False
+        elif line == stack[-1]:
+            stack.pop()
+        elif re.fullmatch(r"\.irp\s+\w+(?:,\w+)+", line):
+            stack.append(".endr")
+        elif re.fullmatch(r"\.ifc\s+\\\w+,\s*%\\\w+|\.if\s+\(\.\w+\s*!=\s*\d+\)", line):
+            stack.append(".endif")
+        elif not re.fullmatch(r'\.(?:set|long)\s+[-+ (),.\\<\w]+|\.error\s+"[\w :]+"', line):
+            return False
+    return not stack and macro is None

@@ -52,6 +52,66 @@ ARM = r'''%a = call i32 asm "add ${0:w}, ${1:w}, ${2:w}", "=r,r,r"(i32 %v, i32 3
 
 
 class DischargeTest(unittest.TestCase):
+    def test_msr_status_paths(self):
+        read, write = extract(r'''%a = call { i32, i64, i64 } asm sideeffect "1: rdmsr ; xor $0,$0\0A2:", "=r,={ax},={dx},{cx},~{flags}"(i32 %v)
+  %b = call i32 asm sideeffect "wrmsr\0Axorl $0, $0", "={ax},{cx},0,{dx},~{memory},~{cc}"(i32 3, i32 %v, i32 4)''')
+        table = r'''
+.pushsection .records, "aM", @progbits, 12
+.balign 4
+.long (1b) - .
+.long (2b) - .
+.macro record reg:req kind:req
+.set .Lindex, 0
+.irp r,eax,ebx,esi
+.ifc \reg, %\r
+.long \kind + (.Lindex << 8)
+.endif
+.set .Lindex, .Lindex+1
+.endr
+.endm
+record reg=$0, kind=3
+.purgem record
+.popsection'''
+        tagged = dict(read, text=read["text"] + table)
+        invalid = [dict(read, result=None), dict(write, flags=[]),
+                   dict(write, operands=["i32 1", "i32 2", "i64 3"]),
+                   dict(write, constraints=write["constraints"].replace(",0,", ",1,")),
+                   dict(read, signature="{ i64, i64, i64 }"),
+                   dict(read, text=read["text"].replace("xor $0,$0", "xor $1,$0")),
+                   dict(read, text=read["text"] + " nop")]
+        for change in (table.replace('"aM"', '"ax"'), table + "\ncli",
+                       table.replace(".endr", ".endr\n.text"), table.replace(".endif", ""),
+                       table.replace(".long", ".byte"), table.replace(".endm", "nop\n.endm")):
+            invalid.append(dict(read, text=read["text"] + change))
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "index").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, [tagged, write, read] + invalid),
+                                     work, "llvm-mc", mapping)
+                mapping.seek(0)
+                rows = list(map(json.loads, mapping))
+            self.assertEqual(report["certificates"], 2)
+            self.assertEqual(report["coverage"]["LocallyCertified"], 3)
+            self.assertEqual(report["platform_obligations"], {"msrStatus": 3})
+            self.assertEqual(report["MissingBinaryBinding"], len(rows))
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            self.assertEqual(report["coverage"]["ClosedForProperty"], 0)
+            self.assertTrue(all(row["category"] == D.TCB for row in rows[3:]))
+            self.assertEqual(rows[0]["instruction"], rows[2]["instruction"])
+            for row, data, barrier in zip(rows, ("0f3231f6", "0f3031c0"), (False, True)):
+                self.assertEqual(report["instructions"][row["instruction"]]["bytes"], data)
+                edge, = row["cfg"]
+                self.assertEqual(edge["exception_fixup"], "external")
+                self.assertEqual(edge["compiler_barrier"], barrier)
+                self.assertEqual(edge["fault"], "GP(0)")
+            (ops, _), = D.project(read, D.lower(read))
+            bad = work / "BadStatus.lean"
+            bad.write_text(D.PRELUDE + D.certificate(ops[0], bytes.fromhex("0f3231c0"), "alias"))
+            result = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                    text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("decide", result.stdout)
+
     def test_both_isa_steps(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)

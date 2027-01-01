@@ -426,10 +426,36 @@ def cpuid_case(site):
     return Case("x86_64", "cpuid", kind="cpuid")
 
 
+def msr_status_case(site, body):
+    """Successful transfer and status clear, with a separate fault exit."""
+    pair = re.fullmatch(
+        r"(?:\d+:\s*)?(rdmsr|wrmsr)\s*(?:;|\n)\s*xorl?\s+\$0,\s*\$0"
+        r"(?:\s*\n\s*\d+:)?(?:\s*\n\s*(\.pushsection\s+.*))?", body, re.S)
+    if not pair:
+        return None
+    require(not pair[2] or templates.integer_table(pair[2]))
+    require(site["flags"] == ["sideeffect"] and site["result"])
+    clobbers = site["clobbers"]
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
+    require("flags" in clobbers or "cc" in clobbers)
+    if pair[1] == "rdmsr":
+        constraints, nargs, reg = "=r,={ax},={dx},{cx}", 1, "%esi"
+        require(site["signature"] in ("{ i32, i32, i32 }", "{ i32, i64, i64 }"))
+    else:
+        constraints, nargs, reg = "={ax},{cx},0,{dx}", 3, "%eax"
+        require(site["signature"] == "i32")
+    require(site["constraints"] == constraints + "".join(",~{" + c + "}" for c in clobbers))
+    require(len(site["operands"]) == nargs and
+            all(re.fullmatch(r"i32 .+", arg) for arg in site["operands"]))
+    return Case("x86_64", f"{pair[1]}\nxorl {reg}, {reg}", kind="msrStatus")
+
+
 def privilege_case(site, text):
     """Successful long-mode paths, with explicit register and clobber checks."""
     # An AT&T comment consumes the rest of its line. Never discard directives.
     body = re.sub(r"#[^\n]*", "", text).strip()
+    if status := msr_status_case(site, body):
+        return status
     if body == "cpuid":
         return cpuid_case(site)
     save = re.fullmatch(r"pushfq?(?:\s*;\s*|\s*\n\s*)popq?\s+\$0", body)
@@ -573,6 +599,9 @@ def project(site, reason):
         if special.kind == "cpuid":
             edge.update(response="external", order="hwFence",
                         subleaf="operand" if len(site["operands"]) == 2 else "incoming_ecx")
+        if special.kind == "msrStatus":
+            edge.update(access="external", fault="GP(0)", exception_fixup="external",
+                        status="zero_on_success")
         if special.kind == "portIO":
             edge["device_spec"] = "external"
         return [([special], edge)]
@@ -640,6 +669,9 @@ def project(site, reason):
 
 def encode(case, mc):
     """Round-trip each instruction separately. Reject fixups and extra rows."""
+    if case.kind == "msrStatus":
+        require(case.asm in ("rdmsr\nxorl %esi, %esi", "wrmsr\nxorl %eax, %eax"))
+        return b"".join(encode(Case(case.arch, op), mc) for op in case.asm.splitlines())
     if case.kind == "saveFlags":
         require(case.asm == "pushfq\npopq %rcx")
         return b"".join(encode(Case(case.arch, op), mc) for op in case.asm.splitlines())
@@ -681,6 +713,7 @@ def encode(case, mc):
 
 
 PRELUDE = """import Solver.Isa.Serialization
+import Solver.Isa.MsrStatus
 import Klean.Isa.X86
 import Klean.Isa.Arm
 import Solver.Isa.Transfer
@@ -811,6 +844,29 @@ theorem {name} :
     b.isa.rip = {len(data)} ∧ b.isa.regs.get .rax = {value} ∧
     b.shadow = false ∧ irqEnabled b = true := by decide +kernel
 """
+    if case.kind == "msrStatus":
+        encoded = ", ".join(f"0x{b:02x}" for b in data)
+        read = case.asm.startswith("rdmsr\n")
+        direction = ".read" if read else ".write"
+        check = ("t.regs.get .rax = 7 ∧ t.regs.get .rdx = 1" if read else
+                 "b.read .gsBase = 17179869270")
+        return f"""
+open Solver.Isa.MsrStatus in
+theorem {name}Effect : Effect {direction} [{encoded}] :=
+  effect _ (by decide +kernel)
+open Solver.Core Solver.Machine.Arch.X86 Solver.Isa.MsrStatus in
+theorem {name} :
+    let p : Platform := ⟨.x86_64, .sequential, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit⟩
+    let cfg : Config := ⟨id, fun _ => 0, fun _ => 3, fun _ _ t => t⟩
+    let cpu := {{ initial 0 with gsBase := 4294967303 }}
+    let a : State := ⟨cpu, .kernel, fun _ => 0, fun _ => 0, 512, true, []⟩
+    let c : CpuState (platform p) := ⟨a, (), fun _ => none, ()⟩
+    let dir : Direction := {direction}
+    let b : State := (execute cfg 0 c (dir.transfer .gsBase)).2.arch
+    let t := X86.step (xorInstr dir.status) b.isa
+    b.shadow = false ∧ irqEnabled b = true ∧ t.rip = 4 ∧ t.flags.zf = true ∧
+    t.regs.get dir.status = 0 ∧ {check} := by decide +kernel
+"""
     if case.kind == "swapgs":
         require(data == bytes.fromhex("0f01f8"), "unexpected SWAPGS encoding")
         return f"""
@@ -870,6 +926,7 @@ theorem {name} :
 
 
 MACHINE_LEMMAS = {"cpuid": "Solver.Isa.Serialization.cpuid_effect",
+                  "msrStatus": "Solver.Isa.MsrStatus.effect",
                   "saveFlags": "Solver.Isa.saveFlags_steps", "invlpg": "Solver.Isa.invalidate_step",
                   "swapgs": "Solver.Isa.swapgs_steps", "portIO": "Solver.Isa.port_effect"}
 

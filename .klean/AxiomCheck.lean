@@ -22,6 +22,7 @@ import Solver.BPF
 import Solver.Isa.Bytes
 import Solver.Isa.AsmContract
 import Solver.Isa.JitRefinement
+import Solver.Isa.MsrStatus
 import Solver.Isa.X86
 import Solver.Isa.Arm
 import Solver.Isa.Transfer
@@ -79,6 +80,14 @@ open Lean
     ``Solver.Isa.arm_effect,
     ``Solver.Isa.armSim,
     ``Solver.Isa.instruction_safety,
+    ``Solver.Isa.MsrStatus.clear_checked,
+    ``Solver.Isa.MsrStatus.Site.simulation,
+    ``Solver.Isa.MsrStatus.Site.refused,
+    ``Solver.Isa.MsrStatus.Site.fault_frame,
+    ``Solver.Isa.MsrStatus.Site.transfer_result,
+    ``Solver.Isa.MsrStatus.Site.success,
+    ``Solver.Isa.MsrStatus.Site.deterministic,
+    ``Solver.Isa.MsrStatus.effect,
     ``Solver.Isa.mask_frame,
     ``Solver.Isa.saveFlags_steps,
     ``Solver.Isa.invalidate_step,

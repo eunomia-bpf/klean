@@ -77,9 +77,9 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks both
 the general effect theorem and a concrete execution. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `7f9b649`.
-The 166 distinct certificates cover 20,987 local sites (95.10%).
-The remaining 1,082 sites include control-flow, ISA, privilege,
+The aggregate compares the same ordered 22,069 sites with `9a89ed2`.
+The 168 distinct certificates cover 21,052 local sites (95.39%).
+The remaining 1,017 sites include control-flow, ISA, privilege,
 interrupt and device gaps. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
@@ -105,7 +105,7 @@ from an existing proof requires separate evidence.
   and platform. Each instruction is checked separately. No proof of the
   patched layout or path composition is implied. Relative transfers use
   `llvm-mc` and `llvm-objcopy` for a resolved sample displacement.
-- `x86System` counts 1,814 local interface checks separately from x86lean.
+- `x86System` counts 2,004 local interface checks separately from x86lean.
   The IF/shadow projection has a conditional `Solver.Core` proof. The
   machine-specific frame premise remains open for this artifact. CR and
   MSR operations expose typed requests, successful register effects and
@@ -123,6 +123,17 @@ from an existing proof requires separate evidence.
   The single-site trace proof checks their order on every completed
   repetition. It does not establish speculation control, code coherence,
   fault delivery or the sequence of sites in a linked program.
+- At 38 RDMSR and 27 WRMSR sites, the next instruction clears a
+  32-bit status register. The canonical read uses ESI and preserves
+  the EDX and EAX results. The write consumes EDX and EAX before
+  clearing EAX. All 27 writes carry a compiler barrier at the XOR.
+  The first retirement consumes the STI shadow. If the platform selects
+  a general protection fault, the gate saves the transfer PC and the
+  register file for MSRs stays unchanged. The proof covers the two
+  local retirements or fault entry. Register allocation, access policy,
+  gate selection, table interpretation and handler recovery remain
+  external. The replay accepts a trailing non-executable integer table
+  with a restricted local macro and rejects additional code.
 - The 274 flags saves use PUSHFQ followed by register POP. The proof
   preserves the stack write and restores RSP assuming a successful stack
   access with no intervening write. The six INVLPG sites invalidate

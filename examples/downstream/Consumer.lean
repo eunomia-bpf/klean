@@ -76,6 +76,14 @@ theorem portTrace {p : Platform} (actual spec : MachineSemantics (platform p))
     induction tr <;> simp_all [mapTrace]
   rwa [keep] at path
 
+open Solver.Core Solver.Isa.MsrStatus Solver.Machine.Arch.X86 in
+theorem refusedWrite {p : Platform} (x : Site) (i : CpuId) {s t : MachineState (platform p)}
+    (g : Gate) (pc : ((s.cpus i).arch : State).isa.rip = x.pc)
+    (denied : x.fault (s.cpus i).arch = some g)
+    (h : (x.machine i).step s (.vis (.writeSysReg i tag value)) t) : False := by
+  have impossible := (x.fault_frame i g pc denied h).1
+  cases impossible
+
 open Solver.Core Solver.Isa.Retirement Solver.Isa.Serialization Solver.Machine.Arch.X86.Cpuid in
 theorem cpuidTrace {p : Platform} (site : EnvSpec.Asm.Site) (i : CpuId)
     (actual spec : Source) (ok : AllAssumptionsHold [responses actual spec])
@@ -93,7 +101,7 @@ theorem cpuidTrace {p : Platform} (site : EnvSpec.Asm.Site) (i : CpuId)
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
+  for n in [``refusedWrite, ``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
       ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"

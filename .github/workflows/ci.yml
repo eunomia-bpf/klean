@@ -6,8 +6,9 @@ on:
     types: [opened, synchronize, reopened, closed]
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # A merged close reports the base branch in github.ref, so key PR runs by number.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   pick-runner:
     if: github.event.action != 'closed'

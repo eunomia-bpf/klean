@@ -242,42 +242,51 @@ def returning_plans(fn):
     return result
 
 
-def candidates(work, build, pack, inventory):
+def checked_inputs(work, build, pack, inventory):
+    """Bind one parsed snapshot to the extraction manifest for all SSA properties."""
     data = extract.read_pack(pack)
     rules = extract.asm_global_rules(data["asm_globals"]) if "asm_globals" in data else {}
-    pending = inventory.copy()
-    for unit, path in cache.inputs(work / "ir", build):
-        source = path.read_text()
-        # The return model does not cover a call that returns more than once.
-        returns_twice = re.search(r"\breturns_twice\b", source) is not None
-        for fn in extract.iter_functions(source, asm_rules=rules):
-            key = quote(fn["name"], safe="$") + "@" + unit
-            ir_hash = sha1(extract.canon_fn(fn).encode()).hexdigest()[:16]
-            if pending.pop(key, None) != ir_hash:
-                raise ValueError("SSA identity mismatch: " + key)
-            proposed = plans(fn) | ({} if returns_twice else returning_plans(fn))
-            if not returns_twice and (plan := rp.store_plan(fn)):
-                proposed["reduced_stores"] = plan
-            if not proposed:
-                continue
-            out = StringIO()
-            extract.emit_lean_fn(out, fn)
-            definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-            # Only a proposal that passed the barrier admission may carry sites.
-            if not marker or not all(barrier(i) for _, ins in fn["blocks"]
-                                     for i in ins if "site" in i):
-                raise ValueError("unexpected assembly in SSA replay: " + key)
-            if "Instr.extram " in definition:
-                continue
-            if "Val.undef" in definition:
-                proposed.pop("access_order", None)
-                proposed.pop("returning_access_order", None)
-            if proposed:
-                row = dict(unit=unit, name=fn["name"], blocks=len(fn["blocks"]), ir_hash=ir_hash,
-                           definition_sha256=sha256(definition.encode()).hexdigest())
-                yield row, definition, proposed
-    if pending:
+    sources = {str(path): unit for unit, path in cache.inputs(work / "ir", build)}
+    _, functions, bindings, graph = rp.inventory(sources, asm_rules=rules)
+    pending = inventory["function_hashes"].copy()
+    identities = []
+    for fn in functions:
+        unit = sources[fn["file"]]
+        key = quote(fn["name"], safe="$") + "@" + unit
+        ir_hash = sha1(extract.canon_fn(fn).encode()).hexdigest()[:16]
+        if pending.pop(key, None) != ir_hash:
+            raise ValueError("SSA identity mismatch: " + key)
+        identities.append(dict(unit=unit, name=fn["name"], ir_hash=ir_hash))
+    if pending or len(identities) != inventory["functions_extracted"]:
         raise ValueError("incomplete SSA replay")
+    return identities, functions, bindings, graph
+
+
+def candidates(identities, functions):
+    for identity, fn in zip(identities, functions, strict=True):
+        proposed = plans(fn)
+        if not fn["returns_twice"]:
+            proposed.update(returning_plans(fn))
+            if plan := rp.store_plan(fn):
+                proposed["reduced_stores"] = plan
+        if not proposed:
+            continue
+        out = StringIO()
+        extract.emit_lean_fn(out, fn)
+        definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
+        # Only a proposal that passed the barrier admission may carry sites.
+        if not marker or not all(barrier(i) for _, ins in fn["blocks"]
+                                 for i in ins if "site" in i):
+            raise ValueError(f"unexpected assembly in SSA replay: {identity}")
+        if "Instr.extram " in definition:
+            continue
+        if "Val.undef" in definition:
+            proposed.pop("access_order", None)
+            proposed.pop("returning_access_order", None)
+        if proposed:
+            row = dict(identity, blocks=len(fn["blocks"]),
+                       definition_sha256=sha256(definition.encode()).hexdigest())
+            yield row, definition, proposed
 
 
 def certificate(i, name, key, plan):
@@ -324,12 +333,33 @@ def tiers(total, counts):
                 ConditionallyMachineVerified=counts["checked"], ClosedForProperty=counts["closed"])
 
 
+def reduced_selectors(work, lock, identities, functions, bindings, graph):
+    def check(code, count):
+        with lock.open("a") as guard:
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            cache.run_lean(code, count, cache.MEMORY_MIB)
+
+    rows = rp.replay_selectors(functions, bindings, graph, 32, check)
+    path = work / "reduced-selectors.jsonl"
+    with path.open("w") as stream:
+        for i, row in sorted(rows.items()):
+            receipt = identities[i] | row | dict(residual=[])
+            for field in ("roots", "dependencies"):
+                receipt[field] = [identities[j] for j in row[field]]
+            print(json.dumps(receipt, sort_keys=True), file=stream)
+    report = rp.selector_report(len(identities), rows)
+    report["receipts_sha256"] = sha256(path.read_bytes()).hexdigest()
+    return report
+
+
 def replay(work, build, pack, lock, inventory, units):
+    identities, functions, bindings, graph = checked_inputs(work, build, pack, inventory)
+    selectors = reduced_selectors(work, lock, identities, functions, bindings, graph)
     paths = {k: work / (k.replace("_", "-") + ".jsonl") for k in [*PROPERTIES, *RETURNING, "reduced_stores"]}
     totals = {k: Counter() for k in paths}
     with ExitStack() as stack, lock.open("a") as guard:
         streams = {k: stack.enter_context(p.open("w")) for k, p in paths.items()}
-        inputs = candidates(work, build, pack, inventory["function_hashes"])
+        inputs = candidates(identities, functions)
         for batch in cache.shards(inputs, 32):
             check(batch, guard)
             for row, _, proposed in batch:
@@ -359,4 +389,4 @@ def replay(work, build, pack, lock, inventory, units):
             machine="Solver.EndToEnd.Dispatch.returning",
             tiers=tiers(inventory["functions_extracted"], totals[key]),
             receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
-    return result
+    return result, selectors

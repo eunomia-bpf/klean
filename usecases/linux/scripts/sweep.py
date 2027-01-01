@@ -26,6 +26,10 @@ import linked_sites
 import ssa
 
 
+def digest(path):
+    return sha256(path.read_bytes()).hexdigest()
+
+
 def local_tiers(total, replayed):
     return dict(Extracted=total, LocallyCertified=replayed,
                 ConditionallyMachineVerified=0, ClosedForProperty=0)
@@ -406,7 +410,7 @@ def main():
     extract = json.loads((work / "extract.json").read_text())
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
     dispatch_report = dispatch.replay(work, build, pack, args.lock, extract, units)
-    properties = ssa.replay(work, build, pack, args.lock, extract, units)
+    properties, selectors = ssa.replay(work, build, pack, args.lock, extract, units)
     linked = shadow = None
     if binary in inputs:
         output = subprocess.check_output([*solve, "linked", binary,
@@ -425,6 +429,7 @@ def main():
     report = dict(revision=revision, inputs={str(p): sha256(data).hexdigest() for p, data in before.items()},
                   property="Flow:" + pack.name, unit="function",
                   graph_sha256=sha256(graph).hexdigest(), dispatch=dispatch_report, linked=linked,
+                  reduced_product=selectors,
                   linked_shadow=shadow,
                   tiers=coverage(work, extract, *runs, units, verified, framed),
                   call_frames=frame_report,

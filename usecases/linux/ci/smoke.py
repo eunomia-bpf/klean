@@ -23,6 +23,7 @@ sys.path.insert(0, str(ROOT / "solver" / "flow"))
 
 import compare
 import dispatch
+import ssa
 import verify
 from cross_config import profiles
 import extract as llvm_extract
@@ -498,6 +499,20 @@ other:
     rows = (directory / "dispatch.jsonl").read_text().splitlines()
     assert {r["name"]: r["residual"] for r in map(json.loads, rows)} == {
         "quot": [], "rem": [], "bit": [], "loaded": ["softwareContract"]}
+
+    inventory = dict(function_hashes=hashes, functions_extracted=len(hashes))
+    _, reduced = ssa.replay(directory, None, pack, directory / "lock", inventory, {"selectors.ll": {}})
+    rows = [json.loads(line) for line in (directory / "reduced-selectors.jsonl").read_text().splitlines()]
+    assert reduced["tiers"]["ClosedForProperty"] == len(rows) == 3
+    assert {r["name"] for r in rows} == {"quot", "rem", "bit"}
+    assert all(r["ir_hash"] == hashes[r["name"] + "@" + r["unit"]] for r in rows)
+    hashes["loaded@selectors.ll"] = "stale"
+    try:
+        ssa.checked_inputs(directory, None, pack, inventory)
+    except ValueError as err:
+        assert "SSA identity mismatch" in str(err)
+    else:
+        raise AssertionError("accepted a stale function outside the selector proofs")
 
 
 def check_flow_matrix(directory):

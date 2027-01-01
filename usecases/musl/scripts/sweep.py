@@ -375,7 +375,7 @@ def run(build, work, lock, properties, artifact=None):
         raise ValueError("incomplete cutpoint replay")
     report["flow"] = flow(work, build, pack, lock, inventory, units)
     report["assembly"] = assembly(work, lock, inventory, units, contracts)
-    report["ssa"] = ssa.replay(work, build, pack, lock, inventory, units)
+    report["ssa"], report["reduced_product"] = ssa.replay(work, build, pack, lock, inventory, units)
     report["bounds"], identities, local = projections(work, build, lock, spec["buffers"], report["ssa"])
     report["scc"] = scc(work, lock, identities, local)
     report["ir"] = whole.check_snapshot(work, snapshot, inventory)

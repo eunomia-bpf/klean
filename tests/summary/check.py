@@ -357,6 +357,39 @@ entry:
     print(f"Checked {len(checks)} concrete choices and {len(chunks)-1} certificate cases")
 
 
+def shared_selectors():
+    path = HERE / "calls.ll"
+    _, functions, bindings, graph = rp.inventory([path])
+    posts, plans, ranks = rp.analyze(functions, bindings, graph)
+    names = {fn["name"]: i for i, fn in enumerate(functions)}
+    left, right = names["packed_count"], names["shift_byte_pair"]
+    callee = names["bounded"]
+
+    def shared():
+        return [(roots, support) for roots, support in
+                rp.selector_groups(functions, bindings, posts, plans, 32) if len(roots) > 1]
+
+    [(roots, support)] = shared()
+    assert list(roots) == [left, right] and list(support) == [callee]
+    assert all(rp.infer(functions[i]) is None for i in roots)
+    code = rp.HEADER + rp.selector_proof(0, functions, roots, support, ranks)
+    # Neither a stale callee nor a newly poisoned second selector may pass.
+    for j, (before, after) in enumerate([("and i32 %x, 15", "and i32 %x, 31"),
+                                         ("shl i16 1, %count", "shl i16 poison, %count")], 1):
+        changed = list(rp.extract.iter_functions(path.read_text().replace(before, after)))
+        defs, rows = rp.table(j, changed, roots | support, ranks, len(roots))
+        code += defs + f"theorem cert_{j} : Reduced.checkTable [{', '.join(rows)}] = false " \
+                       ":= by decide +kernel\n"
+    rp.cache.run_lean(code, 3, rp.cache.MEMORY_MIB)
+    # An unresolved reference must remain external, even if the other
+    # caller happens to define a function with that spelling.
+    bindings[left][functions[right]["name"]] = None
+    assert not shared()
+    del bindings[left][functions[right]["name"]]
+    functions[right]["name"] = functions[left]["name"]
+    assert not shared()
+
+
 def calls():
     paths = [HERE / "calls.ll", HERE / "comparisons.ll"]
     sources = [path.read_text() for path in paths]
@@ -483,5 +516,6 @@ if __name__ == "__main__":
     scaling.main()
     pointers()
     choices()
+    shared_selectors()
     calls()
     overflow_pair.main()

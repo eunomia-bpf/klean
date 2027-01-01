@@ -1602,6 +1602,7 @@ open Lean
     ``Klean.Llvm.Reduced.composeWith,
     ``Klean.Llvm.Reduced.prefixes,
     ``Klean.Llvm.Reduced.compose,
+    ``Klean.Llvm.Reduced.composeRoots,
     ``Klean.Llvm.symbolicGlobal_ne_null,
     ``Klean.Llvm.comparePtr_identity,
     ``Klean.Llvm.comparePtr_cross,

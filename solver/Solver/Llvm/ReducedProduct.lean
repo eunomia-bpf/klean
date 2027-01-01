@@ -2935,14 +2935,32 @@ for every other external effect. -/
 def Certified (fn : Fn) (table : Table) (imports : Imports := noImports) : Prop :=
   Dispatch.Verified fn false ∧ ∀ n u, Execution table imports fn n u → Dispatch.safe u
 
+private theorem certifiedOfMem {row : Row} {imports : Imports}
+    (ok : checkTable table = true) (impl : Implements table imports)
+    (mem : row ∈ table) (required : row.selectors = true) :
+    Certified row.fn table imports :=
+  ⟨verifiedPlan (List.all_eq_true.mp ok row mem) (.inl rfl) required,
+    fun n u run => safe (cs := row.plan table) required (executions ok impl row n mem u run)⟩
+
+/-- Only the listed roots receive selector proofs. Shared callees can have
+unchecked selectors, but must establish their promised return bounds. -/
+def CertifiedRoots (roots support : Table) : Prop :=
+  ∀ row ∈ roots, Certified row.fn (roots ++ support)
+
+theorem composeRoots {roots support : Table}
+    (checked : (roots.all (·.selectors) && checkTable (roots ++ support)) = true) :
+    CertifiedRoots roots support := by
+  obtain ⟨required, ok⟩ := Bool.and_eq_true_iff.mp checked
+  intro row mem
+  exact certifiedOfMem ok (fun _ _ h => False.elim h) (List.mem_append_left _ mem)
+    (List.all_eq_true.mp required row mem)
+
 theorem composeWith {root : Row} {rest : Table} {imports : Imports}
     (checked : (root.selectors && checkTable (root :: rest)) = true)
     (impl : Implements (root :: rest) imports) :
     Certified root.fn (root :: rest) imports := by
   obtain ⟨required, ok⟩ := Bool.and_eq_true_iff.mp checked
-  have mem : root ∈ root :: rest := List.mem_cons_self
-  exact ⟨verifiedPlan (List.all_eq_true.mp ok root mem) (.inl rfl) required,
-    fun n u run => safe (cs := root.plan (root :: rest)) required (executions ok impl root n mem u run)⟩
+  exact certifiedOfMem ok impl List.mem_cons_self required
 
 theorem compose {root : Row} {rest : Table}
     (checked : (root.selectors && checkTable (root :: rest)) = true) :

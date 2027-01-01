@@ -750,13 +750,13 @@ def propose(fn, bindings, posts, *, selectors=True):
     return Proposal(cuts, post, tuple(sorted(deps.values())))
 
 
-def inventory(files):
+def inventory(files, *, asm_rules=None):
     units, functions, rows = {}, [], []
     for path in files:
         data = Path(path).read_bytes()
         units[str(path)] = sha256(data).hexdigest()
         text = data.decode()
-        parsed = list(extract.iter_functions(text))
+        parsed = list(extract.iter_functions(text, asm_rules=asm_rules))
         returns_twice = re.search(r"\breturns_twice\b", text) is not None
         rows.extend(scc_summary.scan_functions(str(path), text, parsed, set(), {}))
         for fn in parsed:
@@ -875,7 +875,7 @@ def compact(functions, proposals):
     return result
 
 
-def table(index, functions, proposals, ranks):
+def table(index, functions, proposals, ranks, root_count=1):
     chunks, rows = [], []
     for pos, (i, plan) in enumerate(proposals.items()):
         fn = functions[i]
@@ -884,7 +884,7 @@ def table(index, functions, proposals, ranks):
         post = f"some ({bound(plan.post)})" if plan.post else "none"
         chunks.append(f"namespace {ns}\n{declaration(fn)}end {ns}\n"
                       f"def {ns}.row : Reduced.Row := "
-                      f"⟨{name}, {certificate(plan.cuts)}, {ranks[i]}, {post}, {str(pos == 0).lower()}⟩\n")
+                      f"⟨{name}, {certificate(plan.cuts)}, {ranks[i]}, {post}, {str(pos < root_count).lower()}⟩\n")
         rows.append(f"{ns}.row")
     return "".join(chunks), rows
 
@@ -896,29 +896,115 @@ def theorem(index, functions, proposals, ranks):
             f"  Reduced.compose (by decide +kernel)\n")
 
 
+def selector_groups(functions, bindings, posts, plans, size):
+    """Share identical support tables without changing any call resolution.
+
+    Even a row without a return bound changes which calls count as external.
+    Keep roots apart when adding either name would capture a direct call.
+    """
+    groups = {}
+    for i, fn in enumerate(functions):
+        if not any(ins["op"] in ("cbr", "switch") for _, _, ins in extract.instructions(fn)):
+            continue
+        selected = dispatch(i, functions, bindings, posts, plans)
+        if not selected:
+            continue
+        root = selected.pop(i)
+        if not selected:
+            yield {i: root}, selected
+            continue
+        key = tuple(sorted(selected))
+        # The support rows are compacted independently of the root.
+        name = fn["name"]
+        if any(name in bindings[j] for j in selected):
+            yield {i: root}, selected
+            continue
+        batches, _ = groups.setdefault(key, ([], selected))
+        for roots in batches:
+            if len(roots) < size and all(
+                    functions[j]["name"] != name and name not in bindings[j]
+                    and functions[j]["name"] not in bindings[i] for j in roots):
+                roots[i] = root
+                break
+        else:
+            batches.append({i: root})
+    for batches, support in groups.values():
+        for roots in batches:
+            yield roots, support
+
+
+def selector_proof(index, functions, roots, support, ranks):
+    if len(roots) == 1:
+        return theorem(index, functions, roots | support, ranks)
+    declarations, rows = table(index, functions, roots | support, ranks, len(roots))
+    goals = ", ".join(rows[:len(roots)])
+    deps = ", ".join(rows[len(roots):])
+    return (declarations +
+            f"theorem cert_{index} : Reduced.CertifiedRoots [{goals}] [{deps}] :=\n"
+            f"  Reduced.composeRoots (by decide +kernel)\n")
+
+
+def replay_selectors(functions, bindings, graph, size, check):
+    """Replay each group once. Return receipts only after every audit passes."""
+    posts, plans, ranks = analyze(functions, bindings, graph)
+    rows = {}
+    groups = selector_groups(functions, bindings, posts, plans, size)
+    for batch in cache.shards(groups, size):
+        chunks = []
+        for roots, support in batch:
+            code = selector_proof(len(chunks), functions, roots, support, ranks)
+            chunks.append(code)
+            digest = sha256(code.encode()).hexdigest()
+            for i, plan in roots.items():
+                definition = declaration(functions[i])
+                rows[i] = dict(status="closed", ssa_sha256=sha256(definition.encode()).hexdigest(),
+                               certificate_sha256=digest, cuts=len(plan.cuts),
+                               uses_summary=bool(plan.dependencies), dependencies=list(support),
+                               roots=list(roots), arbitrary_results=any(
+                                   op in code for op in ("Instr.extram", "Callee.asm", "Callee.indirect")))
+        check(HEADER + "".join(chunks), len(chunks))
+    return rows
+
+
+def selector_report(total, rows):
+    count = len(rows)
+    return dict(property="defined branch and switch selectors", unit="emitted SSA function",
+                theorem="Klean.Llvm.Reduced.compose", shared_theorem="Klean.Llvm.Reduced.composeRoots",
+                with_summary=sum(r["uses_summary"] for r in rows.values()),
+                shared_roots=sum(len(r["roots"]) > 1 for r in rows.values()),
+                tiers=dict(Extracted=total, LocallyCertified=count,
+                           ConditionallyMachineVerified=count, ClosedForProperty=count))
+
+
 def solve(files, shard_size, report_path, output):
     pending, rows = [], []
     stores = checked = 0
 
-    def flush():
+    def check(code, count):
         nonlocal checked
-        if not pending:
-            return
-        code = HEADER + "".join(pending)
-        cache.run_lean(code, len(pending), cache.MEMORY_MIB)
-        checked += len(pending)
+        cache.run_lean(code, count, cache.MEMORY_MIB)
+        checked += count
         if output:
             directory = Path(output)
             directory.mkdir(parents=True, exist_ok=True)
             (directory / f"Cutpoints{checked}.lean").write_text(
-                cache.AUDIT_IMPORT + code + cache.AUDIT.format(len(pending)))
-        pending.clear()
+                cache.AUDIT_IMPORT + code + cache.AUDIT.format(count))
+
+    def flush():
+        if pending:
+            check(HEADER + "".join(pending), len(pending))
+            pending.clear()
 
     units, functions, bindings, graph = inventory(files)
-    posts, plans, ranks = analyze(functions, bindings, graph)
+    selectors = replay_selectors(functions, bindings, graph, shard_size, check)
     for i, fn in enumerate(functions):
-        row = dict(file=fn["file"], name=fn["name"], status="no selector")
+        row = dict(file=fn["file"], name=fn["name"])
         rows.append(row)
+        if i in selectors:
+            row.update(selectors[i])
+        else:
+            has_selector = any(ins["op"] in ("cbr", "switch") for _, _, ins in extract.instructions(fn))
+            row.update(status="inconclusive" if has_selector else "no selector")
         if not fn["returns_twice"] and (plan := store_plan(fn)):
             definition = declaration(fn)
             if "Instr.extram " not in definition:
@@ -931,29 +1017,10 @@ def solve(files, shard_size, report_path, output):
                 stores += 1
                 if len(pending) == shard_size:
                     flush()
-        if not any(ins["op"] in ("cbr", "switch") for _, _, ins in extract.instructions(fn)):
-            continue
-        selected = dispatch(i, functions, bindings, posts, plans)
-        if not selected:
-            row.update(status="inconclusive")
-            continue
-        code = theorem(len(pending), functions, selected, ranks)
-        pending.append(code)
-        row.update(status="closed", ssa_sha256=sha256(declaration(fn).encode()).hexdigest(),
-                   certificate_sha256=sha256(code.encode()).hexdigest(), cuts=len(selected[i].cuts),
-                   uses_summary=bool(selected[i].dependencies), dependencies=list(selected)[1:],
-                   arbitrary_results="Instr.extram" in code or "Callee.asm" in code or
-                                     "Callee.indirect" in code)
-        if len(pending) == shard_size:
-            flush()
     flush()
-    count = sum(r["status"] == "closed" for r in rows)
-    tiers = dict(Extracted=len(rows), LocallyCertified=count,
-                 ConditionallyMachineVerified=count, ClosedForProperty=count)
-    report = dict(property="defined branch and switch selectors", unit="emitted SSA function",
-                  theorem="Klean.Llvm.Reduced.compose", tiers=tiers, ir_sha256=units, functions=rows,
-                  defined_stores=store_report(len(rows), stores))
+    report = selector_report(len(rows), selectors)
+    report.update(ir_sha256=units, functions=rows, defined_stores=store_report(len(rows), stores))
     if report_path:
         Path(report_path).write_text(json.dumps(report, indent=1))
-    print(json.dumps(tiers))
+    print(json.dumps(report["tiers"]))
     return 0

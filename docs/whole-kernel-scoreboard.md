@@ -549,6 +549,38 @@ proposed. Checked arithmetic is an instruction rather than a call here.
 To check the proposals from the emitted function to the kernel, run
 `python3 tests/extractor/test_dispatch_sweep.py` after `lake build`.
 
+#### Reduced-product selector replay
+
+Linux and musl report `reduced_product` separately from register dispatch.
+Both use the same checked return summaries as the BusyBox
+`klean-solve flow --reduced-product` sweep. The results below count
+functions with a branch or switch, once per definition.
+
+| Emitted SSA | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty | Using summaries | Sharing a table |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Linux 7.4 minimal | 16,979 | 779 | 779 | 779 | 234 | 107 |
+| musl 1.2.5 | 1,843 | 156 | 156 | 156 | 33 | 12 |
+| BusyBox | 676 | 34 | 34 | 34 | 5 | 0 |
+
+[Reduced.composeRoots](../solver/Solver/Llvm/ReducedProduct.lean) checks
+a common table of return bounds once for several callers. Each caller
+must also prove its own selectors defined. A supporting function earns
+no selector credit merely by proving its return bound. The proof covers
+`Dispatch.Verified fn false` on the hardware machine and selector safety
+on `Reduced.Execution` with the supplied bodies and no imports. Calls
+outside the table may give arbitrary replies. Actual linkage, source
+translation, termination and linked execution remain open.
+
+A selector-only replay on the same inputs as the single-root search
+retained every certified identity. The Linux and musl sweeps checked
+the extraction manifests and wrote `reduced-selectors.jsonl` with caller
+and dependency identities. On these inputs all 298 closed Linux register
+proofs and all 78 closed musl register proofs matched by unit, name and
+emitted definition digest. The reduced product covered 481 and 78
+additional definitions respectively. The contracts differ, so the totals
+stay separate. The Linux IR map SHA-256 was
+`ea104f36a17a7cce908da414c2249d050ec702924fcf0ed8a0874788894550f9`.
+
 ### Pointer casts and checked arithmetic
 
 The write exclusion and step bound searches also accept `ptrtoint`,

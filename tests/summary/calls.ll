@@ -191,6 +191,21 @@ no:
   ret i1 false
 }
 
+; A second caller shares the same return bound. Its selector also
+; requires the narrower upper endpoint, independent of packed_count.
+define i1 @shift_byte_pair(i32 %x) {
+entry:
+  %k = call i32 @bounded(i32 %x)
+  %count = trunc i32 %k to i16
+  %mask = shl i16 1, %count
+  %test = icmp eq i16 %mask, 256
+  br i1 %test, label %yes, label %no
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}
+
 ; Both ends of the quotient interval matter to the caller. Taking a
 ; remainder by a larger constant must retain the nonzero lower bound.
 define internal i32 @quotient(i1 %pick, i1 %large) {

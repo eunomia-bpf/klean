@@ -11,6 +11,9 @@ structure Allocation where
   tables : CpuId → PageTable
   refs : CpuId → List PhysAddr
   freed : Region
+  /-- Language definedness by physical byte, shared across CPU aliases.
+  Devices see the concrete bytes in physical memory. -/
+  poison : Region
 
 abbrev platform (base : Platform) (d : DeviceSpec) : Platform :=
   { base with
@@ -47,6 +50,42 @@ def writeLE (mem : PhysicalMemory) (p : PhysAddr) (w : Nat) (x : UInt64) : Physi
   fun a =>
     let i := a.toNat - p.toNat
     if p.toNat ≤ a.toNat ∧ i < w then (x.toNat / 2^(8*i)).toUInt8 else mem a
+
+/-- A scalar is poisoned if any of its bytes is still marked. -/
+def hasPoison (marks : Region) (p : PhysAddr) (w : Nat) : Bool :=
+  (List.range w).any fun i => marks (p.toNat + i).toUInt64
+
+def mark (marks : Region) (p : PhysAddr) (w : Nat) (value : Bool) : Region :=
+  fun a => if p.toNat ≤ a.toNat ∧ a.toNat - p.toNat < w then value else marks a
+
+def store (s : State base d) (p : PhysAddr) (w : Nat) (x : UInt64) (poison : Bool) :
+    State base d :=
+  { s with memory := writeLE s.memory p w x
+           memorySys := { s.memorySys with poison := mark s.memorySys.poison p w poison } }
+
+/-- Submission and translation changes leave definedness untouched.
+Only a completed write replaces the pinned physical byte. -/
+def completeMarks (marks : Region) (tx : Transfer) : Region :=
+  fun a => if tx.payload.isSome ∧ a = tx.pa then false else marks a
+
+theorem mark_byte (marks : Region) (p : PhysAddr) (w : Nat) (value : Bool)
+    (extent : p.toNat + w ≤ 2^64) (i : Nat) (hi : i < w) :
+    mark marks p w value (p.toNat + i).toUInt64 = value := by
+  have bound : p.toNat + i < 2^64 := by omega
+  simp [mark, Nat.toUInt64, Nat.mod_eq_of_lt bound, hi]
+
+theorem hasPoison_mark (marks : Region) (p : PhysAddr) (w : Nat) (value : Bool)
+    (width : 0 < w) (extent : p.toNat + w ≤ 2^64) :
+    hasPoison (mark marks p w value) p w = value := by
+  cases value with
+  | false =>
+    simp only [hasPoison, List.any_eq_false, List.mem_range]
+    intro i hi
+    rw [mark_byte marks p w false extent i hi]
+    decide
+  | true =>
+    simp only [hasPoison, List.any_eq_true, List.mem_range]
+    exact ⟨0, width, mark_byte marks p w true extent 0 width⟩
 
 def DisjointBytes (r : Region) (p : PhysAddr) (w : Nat) : Prop :=
   ∀ i, i < w → r (p.toNat + i).toUInt64 = false
@@ -108,6 +147,7 @@ inductive Step (base : Platform) (d : DeviceSpec) :
         { s with
           devices := update s.devices t.dev next
           memory := commit s.memory t
+          memorySys := { s.memorySys with poison := completeMarks s.memorySys.poison t }
           iommu := { (s.iommu : IommuState) with outstanding := s.iommu.outstanding.erase t } }
   | revoke (s : State base d) (domain : Nat) (v : DeviceVA) :
       Step base d s .tau { s with iommu := IommuState.unmap s.iommu domain v }
@@ -118,9 +158,9 @@ inductive Step (base : Platform) (d : DeviceSpec) :
       (hit : MMU.hitRange (s.cpus c).tlb v p w = true) :
       Step base d s (.vis (.memRead c .normal p w (readLE s.memory p w) .none)) s
   | cpuWrite (s : State base d) (c : CpuId) (v : CpuVA) (p : PhysAddr) (w : Nat) (x : UInt64)
-      (hit : MMU.hitRange (s.cpus c).tlb v p w = true) (fits : x.toNat < 2^(8*w)) :
+      (poison : Bool) (hit : MMU.hitRange (s.cpus c).tlb v p w = true) (fits : x.toNat < 2^(8*w)) :
       Step base d s (.vis (.memWrite c .normal p w x .none))
-        { s with memory := writeLE s.memory p w x }
+        (store s p w x poison)
   | dropRef (s : State base d) (c : CpuId) (p : PhysAddr) :
       Step base d s .tau { s with memorySys := { s.memorySys with
         refs := update s.memorySys.refs c ((s.memorySys.refs c).erase p) } }
@@ -148,6 +188,49 @@ inductive Step (base : Platform) (d : DeviceSpec) :
 
 def machine (base : Platform) (d : DeviceSpec) : MachineSemantics (platform base d) :=
   ⟨Step base d⟩
+
+def eraseMarks (s : State base d) : State base d :=
+  { s with memorySys := { s.memorySys with poison := fun _ => false } }
+
+/-- Raw hardware can replay every marked trace with only concrete writes,
+including DMA samples of a chosen representation. This projection does
+not erase poison before a language continuation consumes a load. -/
+def physicalSim (base : Platform) (d : DeviceSpec) :
+    ForwardSim (machine base d) (machine base d) some where
+  rel s t := t = eraseMarks s
+  sim s l t u eq h := by
+    subst u
+    refine ⟨eraseMarks t, Steps.single (M := machine base d) ?_, rfl⟩
+    change Step base d (eraseMarks s) l (eraseMarks t)
+    cases h
+    case io _ _ _ _ _ h => exact .io _ _ _ _ _ _ h
+    case flush _ _ _ h => exact .flush _ _ _ _ h
+    case autonomous _ _ _ kind h => exact .autonomous _ _ _ _ kind h
+    case raise _ _ _ h => exact .raise _ _ _ _ h
+    case issue _ _ _ _ _ _ permit h => exact .issue _ _ _ _ _ _ _ permit h
+    case revoke => exact .revoke _ _ _
+    case invalidate => exact .invalidate _ _ _
+    case cpuRead => apply Step.cpuRead <;> assumption
+    case dropRef => exact .dropRef _ _ _
+    case unmap => exact .unmap _ _ _
+    case shootdown => exact .shootdown _ _ _
+    case revokeAll => exact .revokeAll _ _
+    case flushCaches => exact .flushCaches _
+    case free => exact .free _ _
+    case walk _ _ miss => exact .walk _ _ _ miss
+    case invlpg => exact .invlpg _ _ _
+    case complete tx x pending h =>
+      have clear : completeMarks (fun _ => false) tx = fun _ => false := by
+        funext a
+        simp [completeMarks]
+      simpa only [eraseMarks, clear] using
+        Step.complete (base := base) (d := d) (eraseMarks s) tx x pending h
+    case cpuWrite c v p w x _ hit fits =>
+      have clear : mark (fun _ => false) p w false = fun _ => false := by
+        funext a
+        simp [mark]
+      simpa only [eraseMarks, store, clear] using
+        Step.cpuWrite (base := base) (d := d) (eraseMarks s) c v p w x false hit fits
 
 /-- Replace only a CPU's language continuation. In particular the TLB is
 still the hardware cache and can be changed by any subsequent walk. -/
@@ -439,10 +522,29 @@ theorem isolated_access {s t : State base d} {l : Label} {r : Region}
     simp only [commit]
     cases tx.payload <;> simp [ne]
   | cpuRead c v p w hit => exact ⟨isolated_range (c := c) safe hit, fun _ _ => rfl⟩
-  | cpuWrite c v p w x hit _ =>
+  | cpuWrite c v p w x _ hit _ =>
     have away := isolated_range (c := c) safe hit
     exact ⟨away, writeLE_preserves away s.memory x⟩
   | _ => exact ⟨trivial, fun _ _ => rfl⟩
+
+/-- Reclamation protects deferred values as well as physical bytes.
+A write of identical bytes could otherwise silently clear poison. -/
+theorem isolated_marks {s t : State base d} {l : Label} {r : Region}
+    (safe : Isolated s r) (hs : Step base d s l t) (a : PhysAddr) (ha : r a = true) :
+    t.memorySys.poison a = s.memorySys.poison a := by
+  cases hs with
+  | complete tx _ ht _ =>
+    have ne : a ≠ tx.pa := fun eq => by simp [eq, safe.2.2.1 tx ht] at ha
+    simp [completeMarks, ne]
+  | cpuWrite c v p w x value hit _ =>
+    have away := isolated_range (c := c) safe hit
+    simp only [store, mark]
+    split
+    · rename_i inside
+      have h := away _ inside.2
+      simp [Nat.add_sub_of_le inside.1, ha] at h
+    · rfl
+  | _ => rfl
 
 def drained (s : State base d) (r : Region) : Prop :=
   (∀ c, (s.memorySys.refs c).any r = false) ∧

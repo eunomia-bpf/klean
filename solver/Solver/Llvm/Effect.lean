@@ -57,7 +57,7 @@ def localTerm : Term → Bool
 
 /-- Private accesses share the scalar interpreter, including bounds,
 initialization and per-byte poison. Shared memory and external calls suspend for
-a response. The word-only interface cannot carry shared poison stores. -/
+a response. A poison payload still requires a valid address. -/
 def next (resolve : Resolve) (f : Frame) : Outcome :=
   let r := f.rt
   match f.block.body with
@@ -81,6 +81,8 @@ def next (resolve : Resolve) (f : Frame) : Outcome :=
       let reply (ty : Option Ty) : EffectResponse → Control
         | .faulted why => .faulted why
         | .unit => if ty.isNone then cont r else .faulted "missing word"
+        | .poison => if ty.isSome then cont (r.bindResult st.result .poison)
+                     else .faulted "expected unit"
         | .word v =>
           match ty with
           | some t => cont (r.bindResult st.result (.word (maskU t.bits v.toNat)))
@@ -94,7 +96,7 @@ def next (resolve : Resolve) (f : Frame) : Outcome :=
         match access resolve r ty ptr, evalScalar r ty.bits v with
         | some (pa, w), some (.word x) =>
           .vis (.store .normal pa w (maskU ty.bits x).toUInt64 .none) (reply none)
-        | _, some .poison => fault "unsupported poison store"
+        | some (pa, w), some .poison => .vis (.storePoison pa w) (reply none)
         | _, _ => fault "invalid store"
       | .call c =>
         match c.callee with
@@ -254,19 +256,38 @@ def request (a : Bus.Access) : EffectRequest :=
   if a.write then .store .normal a.addr a.width a.value .none
   else .load .normal a.addr a.width .none
 
+/-- The physical trace records bytes. A language load observes definedness
+through the translated address, even for a different CPU or virtual alias. -/
+def readResponse (s : System p d) (pa : PhysAddr) (w : Nat) : EffectResponse :=
+  if DMA.hasPoison s.memorySys.poison pa w then .poison
+  else .word (DMA.readLE s.memory pa w)
+
 /-- RAM uses contiguous little-endian words. Register accesses validate
 the bus queue separately, so a read can wait for a posted write. -/
 inductive Handle (p : Platform) (d : DeviceSpec) (b : Binding) :
     Handler (DMA.platform p d) where
   | read (s : System p d) (c : CpuId) (pa : PhysAddr) (w : Nat)
       (ram : routed (p := p) (d := d) b s c pa w none = true) :
-      Handle p d b s c (.load .normal pa w .none) (.word (DMA.readLE s.memory pa w))
+      Handle p d b s c (.load .normal pa w .none) (readResponse (p := p) (d := d) s pa w)
         (.vis (.memRead c .normal pa w (DMA.readLE s.memory pa w) .none)) s
   | write (s : System p d) (c : CpuId) (pa : PhysAddr) (w : Nat) (x : UInt64)
       (ram : routed (p := p) (d := d) b s c pa w none = true) (fits : x.toNat < 2^(8*w)) :
       Handle p d b s c (.store .normal pa w x .none) .unit
         (.vis (.memWrite c .normal pa w x .none))
-        { s with memory := DMA.writeLE s.memory pa w x }
+        (DMA.store (base := platform p) (d := d) s pa w x false)
+  /-- Any fitting physical representation is possible. This does not freeze
+  the LLVM value. No register accepts a deferred poison payload. -/
+  | writePoison (s : System p d) (c : CpuId) (pa : PhysAddr) (w : Nat) (x : UInt64)
+      (ram : routed (p := p) (d := d) b s c pa w none = true) (fits : x.toNat < 2^(8*w)) :
+      Handle p d b s c (.storePoison pa w) .unit
+        (.vis (.memWrite c .normal pa w x .none))
+        (DMA.store (base := platform p) (d := d) s pa w x true)
+  /-- Report the unsupported device observation explicitly. No bus issue
+  occurs and the fault is not a claim of language-level undefined behavior. -/
+  | ioPoison (s : System p d) (c dev : Nat) (pa : PhysAddr) (w : Nat)
+      (route : routed (p := p) (d := d) b s c pa w (some dev) = true) :
+      Handle p d b s c (.storePoison pa w) (.faulted "unsupported poison MMIO")
+        (.vis (.fault c "unsupported poison MMIO")) s
   | io (s : System p d) (c dev : Nat) (a : Bus.Access) (t : d.State) (q : Bus.Queue)
       (space : a.space = .mmio)
       (route : routed (p := p) (d := d) b s c a.addr a.width (some dev) = true)
@@ -276,6 +297,46 @@ inductive Handle (p : Platform) (d : DeviceSpec) (b : Binding) :
         { s with devices := DMA.update s.devices dev t, bus := DMA.update s.bus dev q }
   | fault (s : System p d) (c : CpuId) (why : String) :
       Handle p d b s c (.fault why) (.faulted why) (.vis (.fault c why)) s
+
+/-- A poison store either reaches translated RAM or faults without
+changing any hardware state. It cannot enqueue a posted write. -/
+theorem Handle.poison_store {b : Binding} {s t : System p d} {c req res l pa w}
+    (h : Handle p d b s c req res l t) (store : req = .storePoison pa w) :
+    (routed (p := p) (d := d) b s c pa w none = true ∧ res = .unit ∧
+      ∃ x : UInt64, x.toNat < 2^(8*w) ∧ l = .vis (.memWrite c .normal pa w x .none) ∧
+        t = DMA.store (base := platform p) (d := d) s pa w x true) ∨
+    (res = .faulted "unsupported poison MMIO" ∧
+      l = .vis (.fault c "unsupported poison MMIO") ∧ t = s) := by
+  cases h with
+  | writePoison =>
+    rename_i p' w' x fits ram
+    cases store
+    exact .inl ⟨ram, rfl, x, fits, rfl, rfl⟩
+  | ioPoison => exact .inr ⟨rfl, rfl, rfl⟩
+  | io =>
+    unfold request at store
+    split at store <;> contradiction
+  | _ => contradiction
+
+/-- A shared load observes exactly the marked physical bytes. CPU identity,
+virtual aliases and the particular stored representation are irrelevant. -/
+theorem Handle.load_poison_iff {b : Binding} {s t : System p d} {c req res l pa w x}
+    (h : Handle p d b s c req res l t) (read : l = .vis (.memRead c .normal pa w x .none)) :
+    res = .poison ↔ ∃ i, i < w ∧ s.memorySys.poison (pa.toNat + i).toUInt64 = true := by
+  cases h with
+  | read =>
+    cases read
+    simp [readResponse, DMA.hasPoison, List.any_eq_true]
+  | io =>
+    unfold Bus.Access.event at read
+    split at read <;> cases read
+  | _ => cases read
+
+theorem read_after_store (s : System p d) (pa : PhysAddr) (w : Nat) (x : UInt64)
+    (poison : Bool) (width : 0 < w) (extent : pa.toNat + w ≤ 2^64) :
+    readResponse (p := p) (d := d) (DMA.store (base := platform p) (d := d) s pa w x poison)
+        pa w = .poison ↔ poison = true := by
+  simp [readResponse, DMA.store, DMA.hasPoison_mark _ _ _ _ width extent]
 
 /-- Include all raw hardware interleavings, even early release, stale
 translations and late completions. Unsupported requests have no response. -/
@@ -670,11 +731,15 @@ theorem Handle.refines {b : Binding} {s t : System p d} {c req res l}
   | write =>
     rename_i pa w x fits ram
     obtain ⟨v, _, hit, _⟩ := routed_hit ram
-    exact .inl (.cpuWrite (base := platform p) (d := d) s c v pa w x hit fits)
+    exact .inl (.cpuWrite (base := platform p) (d := d) s c v pa w x false hit fits)
+  | writePoison =>
+    rename_i pa w x fits ram
+    obtain ⟨v, _, hit, _⟩ := routed_hit ram
+    exact .inl (.cpuWrite (base := platform p) (d := d) s c v pa w x true hit fits)
   | io =>
     rename_i dev a t q _ issue _
     exact .inl (.io (base := platform p) (d := d) s c dev a t q issue)
-  | fault => exact .inr ⟨rfl, _, rfl⟩
+  | ioPoison | fault => exact .inr ⟨rfl, _, rfl⟩
 
 /-- Every reachable bank and pending posted write respects the register
 map, including while LLVM control is suspended or a transfer is pinned. -/
@@ -762,6 +827,25 @@ theorem isolated_trace {b : Binding} {u : System p d} {r : Region}
     rcases List.mem_cons.mp hl with rfl | hl
     · exact avoid
     · exact tailSafe l hl
+
+/-- Even a pending DMA completion cannot clear a mark after isolation. -/
+theorem isolated_marks_trace {b : Binding} {u : System p d} {r : Region}
+    (safe : DMA.Isolated (base := platform p) (d := d) u r)
+    {tr t} (run : Steps (machine p d b) u tr t) (a : PhysAddr) (ha : r a = true) :
+    t.memorySys.poison a = u.memorySys.poison a := by
+  induction run with
+  | refl => rfl
+  | step h _ ih =>
+    refine (ih (isolated_step safe h).1).trans ?_
+    cases h with
+    | hardware hw => exact DMA.isolated_marks safe hw a ha
+    | cpu c _ exec =>
+      cases exec with
+      | tau | ret => rfl
+      | vis u f req k res l pc next handled =>
+        rcases handled.refines with hw | ⟨rfl, _, _⟩
+        · exact DMA.isolated_marks safe hw a ha
+        · rfl
 
 private theorem covered_control {s : System p d} {r : Region} {tr : Trace}
     (h : DMA.Covered (base := platform p) (d := d) s r tr) (c : CpuId) (x : Control) :

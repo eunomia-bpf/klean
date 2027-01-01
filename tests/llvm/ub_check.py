@@ -19,7 +19,7 @@ open Solver.Core Solver.Machine Klean.Llvm.Effect.Hardware
 
 -- Map one local allocation into contiguous RAM. Each byte has its own TLB entry.
 def binding : Binding where
-  locate _ ptr w := if ptr == ptrOf 1 0 && w == 4 then some ⟨16⟩ else none
+  locate _ ptr w := if ptr == ptrOf 1 0 && (w == 4 || w == 1) then some ⟨16⟩ else none
   decode _ := none
 
 variable {p : Platform} {d : DeviceSpec}
@@ -31,7 +31,7 @@ def start (s : System p d) (f : Fn) (x : Word) : System p d :=
       control := (Effect.enter f [x] r).getD (.faulted "entry")
       tlb := fun v => if 16 ≤ v.addr && v.addr < 20 then some (v.addr + 48) else none }
     memory := fun _ => 37
-    memorySys := { s.memorySys with tables := fun _ _ => none } }
+    memorySys := { s.memorySys with tables := fun _ _ => none, poison := fun _ => false } }
 
 def accesses : Label → List (Bool × PhysAddr × Nat)
   | .vis (.memWrite _ _ pa w ..) => [(true, pa, w)]
@@ -52,11 +52,13 @@ theorem advance {s t : System p d} {l x io}
 macro "replay" : tactic => `(tactic|
   repeat' first
     | refine advance (.cpu 0 (fun _ _ _ _ _ _ => rfl) (.ret _ _ _ rfl rfl)) ⟨[], _, .refl _, rfl, ?_⟩
-      simp only [Effect.setControl, ite_true, eq_self, start]
+      simp only [Effect.setControl, DMA.store, ite_true, eq_self, start]
       rfl
     | refine advance (.cpu 0 (fun _ _ _ _ _ _ => rfl) (.tau _ _ _ rfl rfl)) ?_
     | refine advance (.cpu 0 (fun _ _ _ _ _ _ => rfl)
         (.vis _ _ _ _ _ _ _ rfl rfl (.write _ _ _ _ _ rfl (by decide)))) ?_
+    | refine advance (.cpu 0 (fun _ _ _ _ _ _ => rfl)
+        (.vis _ _ _ _ _ _ _ rfl rfl (.writePoison _ _ _ _ 19 rfl (by decide)))) ?_
     | refine advance (.cpu 0 (fun _ _ _ _ _ _ => rfl)
         (.vis _ _ _ _ _ _ _ rfl rfl (.read _ _ _ _ rfl))) ?_)
 """]
@@ -142,6 +144,19 @@ entry:
   %f = freeze i32 %v
   %diff = xor i32 %f, %f
   %overflow = icmp eq i32 %x, -1
+  %result = select i1 %overflow, i32 %diff, i32 %f
+  ret i32 %result
+}
+define i32 @partial_spill(i32 %x) {
+entry:
+  %p = alloca i32, align 4
+  %a = sub nsw i32 %x, 1
+  store i32 %a, ptr %p, align 4
+  store i8 23, ptr %p, align 1
+  %v = load i32, ptr %p, align 4
+  %f = freeze i32 %v
+  %diff = xor i32 %f, %f
+  %overflow = icmp eq i32 %x, -2147483648
   %result = select i1 %overflow, i32 %diff, i32 %f
   ret i32 %result
 }
@@ -233,7 +248,8 @@ fixture_path = os.path.join(work, "defined.ll")
 open(fixture_path, "w").write(fixture + loops + reversals)
 functions = K.parse_ll(fixture)
 assert {f["name"] for f in functions} == {
-    "spill", "stable", "masked", "roundtrip", "unchanged", "counts", "frozen_count", "zero_count"}
+    "spill", "partial_spill", "stable", "masked", "roundtrip", "unchanged",
+    "counts", "frozen_count", "zero_count"}
 for fn in functions:
     blocks = ", ".join(K.emit_block(b, fn) for b in fn["blocks"])
     lines.append(f'def fn_{fn["name"]} : Fn := {{ name := "{fn["name"]}", '
@@ -312,13 +328,15 @@ for opt in ("-O0", "-O2"):
         lines.append(f"#guard privateReturn {x} == some (.word {expected})")
     for fn in functions:
         name = fn["name"]
-        if name == "spill":
-            continue
         call = getattr(native, name)
         call.argtypes = [ctypes.c_uint32]
         call.restype = ctypes.c_uint32
-        io = "[(true, 64, 4), (false, 64, 4)]" if name == "roundtrip" else "[]"
-        for x in (0, 7, 0x12345678, 2147483647, 4294967295):
+        io = "[]"
+        if name in ("roundtrip", "spill"):
+            io = "[(true, 64, 4), (false, 64, 4)]"
+        elif name == "partial_spill":
+            io = "[(true, 64, 4), (true, 64, 1), (false, 64, 4)]"
+        for x in (0, 7, 0x12345678, 2147483647, 2147483648, 4294967295):
             expected = call(x)
             observations += 1
             lines.append(f"#guard runEntry fn_{name} 4 [{x}] == some {expected}")

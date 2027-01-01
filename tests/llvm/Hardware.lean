@@ -134,7 +134,7 @@ private def initial (d : DeviceSpec) (pa : PhysAddr) (f : Effect.Frame) : System
   cpus := fun _ => ⟨(), .running f, fun v =>
     if 7 ≤ v.addr && v.addr < 15 then some (pa + (v.addr - 7)) else none, ()⟩
   memory := fun _ => 42
-  memorySys := ⟨fun _ _ => none, fun _ => [], fun _ => false⟩
+  memorySys := ⟨fun _ _ => none, fun _ => [], fun _ => false, fun _ => false⟩
   devices := fun _ => d.init
   irq := []
   iommu := ⟨fun _ => none, fun _ _ => none, fun _ _ => none, []⟩
@@ -405,14 +405,79 @@ private def rejectsMissing : Bool := Id.run do
 
 #guard rejectsMissing
 
--- A shared poison store still cannot be sent as an arbitrary bus word.
-private def rejectsSharedPoison : Bool := Id.run do
-  let f := start [⟨none, .store (.i 16) (.arg 0) .poison 2⟩]
-  let .vis (.fault "unsupported poison store") _ :=
-    Effect.next (fun _ _ _ => some 64) f | return false
-  return true
+-- A poison store still needs a valid address and cannot become a bus word.
+private def poisoned := start [⟨none, .store (.i 16) (.arg 0) .poison 2⟩]
 
-#guard rejectsSharedPoison
+example (d : DeviceSpec) :
+    ∃ t, Interleave base d binding (initial d 64 poisoned)
+      (.vis (.fault 0 "unsupported poison MMIO")) t ∧
+      (t.cpus 0).control = .faulted "unsupported poison MMIO" ∧ t.bus 3 = [] := by
+  exact ⟨_, .cpu 0 (fun _ _ _ _ _ _ => rfl)
+    (.vis _ _ poisoned _ _ _ _ rfl rfl (.ioPoison _ 0 3 64 2 rfl)), rfl, rfl⟩
+
+#guard (match Effect.next (fun _ _ _ => none) poisoned with
+  | .vis (.fault "invalid store") _ => true
+  | _ => false)
+
+private def aliasBinding : Binding where
+  locate r ptr w := if ptr == ptrOf 3 0 then some ⟨17⟩ else binding.locate r ptr w
+  decode := binding.decode
+
+private def producer := start [
+  ⟨some "x", .binop .add { nsw := true } 16 (.int 16 32767) (.int 16 1)⟩,
+  ⟨none, .store (.i 16) (.arg 0) (.reg "x") 2⟩]
+
+private def consumer : Effect.Frame :=
+  let f := start [
+    ⟨some "before", .load (.i 16) (.arg 0) 2⟩,
+    ⟨some "frozen", .freeze (.i 16) (.reg "before")⟩,
+    ⟨some "after", .load (.i 16) (.arg 0) 2⟩]
+  { f with rt := { f.rt with args := [ptrOf 3 0] } }
+
+private def shared (cfg : DeviceConfig) : System base cfg.spec :=
+  let s := initial cfg.spec 91 producer
+  { s with
+    cpus := DMA.update s.cpus 1 { s.cpus 1 with
+      control := .running consumer
+      tlb := fun v => if v.addr == 17 then some 91 else if v.addr == 18 then some 92 else none }
+    iommu := { (s.iommu : IommuState) with outstanding :=
+      [⟨3, 0, ⟨16⟩, 92, none⟩, ⟨3, 1, ⟨17⟩, 91, some 99⟩, ⟨3, 2, ⟨18⟩, 92, some 3⟩] } }
+
+private def observe (name : String) : Effect.Control → Option Scalar
+  | .running f => f.rt.get name
+  | _ => none
+
+-- Two stale virtual aliases share the same physical bytes. DMA reads the
+-- representation. Only the second completed write clears the last mark.
+example (cfg : DeviceConfig) :
+    ∃ tr t, Steps (machine base cfg.spec aliasBinding) (shared cfg) tr t ∧ tr =
+      [.tau, .vis (.memWrite 0 .normal 91 2 0x3456 .none),
+       .vis (.dmaCompletion 3 0), .vis (.dmaCompletion 3 1),
+       .vis (.memRead 1 .normal 91 2 0x3463 .none), .tau,
+       .vis (.dmaCompletion 3 2), .vis (.memRead 1 .normal 91 2 0x363 .none)] ∧
+      observe "before" (t.cpus 1).control = some .poison ∧
+      observe "frozen" (t.cpus 1).control = some (.word 15) ∧
+      observe "after" (t.cpus 1).control = some (.word 0x363) := by
+  refine ⟨_, _,
+    .step (.cpu 0 ?_ (.tau _ producer _ rfl rfl)) <|
+    .step (.cpu 0 ?_ (.vis _ _ _ _ _ _ _ rfl rfl (.writePoison _ 0 91 2 0x3456 rfl (by decide)))) <|
+    .step (.hardware (.complete _ ⟨3, 0, ⟨16⟩, 92, none⟩
+      { cfg.initial with completions := 1, lastData := 0x34 } List.mem_cons_self (by rfl))) <|
+    .step (.hardware (.complete _ ⟨3, 1, ⟨17⟩, 91, some 99⟩
+      { cfg.initial with completions := 2, lastData := 0x56 } List.mem_cons_self (by rfl))) <|
+    .step (.cpu 1 ?_ (.vis _ _ consumer _ _ _ _ rfl rfl (.read _ 1 91 2 rfl))) <|
+    .step (.cpu 1 ?_ (.tau _ _ _ rfl rfl)) <|
+    .step (.hardware (.complete _ ⟨3, 2, ⟨18⟩, 92, some 3⟩
+      { cfg.initial with completions := 3, lastData := 0x34 } List.mem_cons_self (by rfl))) <|
+    .single (.cpu 1 ?_ (.vis _ _ _ _ _ _ _ rfl rfl (.read _ 1 91 2 rfl))),
+    ?_, ?_, ?_, ?_⟩
+  all_goals try exact fun _ _ _ _ _ _ => rfl
+  · simp only [DMA.store, Effect.setControl, shared, DMA.commit, initial]
+    decide
+  all_goals
+    simp [DMA.store, Effect.setControl, DMA.update, shared, DMA.commit, initial,
+      readResponse, DMA.completeMarks, DMA.hasPoison, DMA.mark]
+    decide
 
 private def done : Label := .vis (.dmaCompletion 3 1)
 private def irq (cfg : DeviceConfig) : Label := .vis (.irqRaise 3 cfg.vector)

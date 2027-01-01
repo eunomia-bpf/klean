@@ -1039,6 +1039,7 @@ open Lean
     ``Solver.Isa.Syscall.entry_frame,
     ``Solver.Isa.Syscall.exit_frame,
     ``Solver.Isa.Syscall.effect,
+    ``Solver.Isa.Syscall.numbered,
     ``Klean.Isa.runProg_mono,
     ``Klean.Isa.stepProg_mono,
     ``Klean.Isa.Transfer.directCall,

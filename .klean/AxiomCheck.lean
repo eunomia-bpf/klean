@@ -1649,6 +1649,8 @@ run_meta do
     ``Solver.Resource.Nested.admits_handler,
     ``Solver.Resource.Nested.admitsAppend,
     ``Solver.Resource.Nested.verified,
+    ``Solver.Resource.combineNet,
+    ``Solver.Resource.soundNet,
     ``Solver.Resource.counter_valid,
     ``Solver.Resource.Shared.Steps.trans,
     ``Solver.Resource.Shared.Split.safe,

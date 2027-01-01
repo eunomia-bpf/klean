@@ -1095,7 +1095,7 @@ private theorem keep {name : Option String} {m : String}
 
 variable {st : Stmt}
 
-private theorem update (h : Valid r a)
+theorem update (h : Valid r a)
     (same : ∀ m, st.result ≠ some m → t.get m = r.get m)
     (write : ∀ n, st.result = some n → satisfies (t.get n) (inferValue a st.body)) :
     Holds t (advance a st).regs := by
@@ -1111,7 +1111,7 @@ private theorem update (h : Valid r a)
     · rw [same m (by simp_all only [ne_eq, Option.some.injEq]; grind)]
       exact h.1 m
 
-private theorem advance_sound (h : Valid r a)
+theorem advance_sound (h : Valid r a)
     (localStep : internal r st.body = true)
     (run : applyInstr r st.result st.body = some t) : Valid t (advance a st) := by
   have unchanged (m : String) (ne : st.result ≠ some m) : t.get m = r.get m := by

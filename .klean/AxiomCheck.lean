@@ -7,6 +7,7 @@ import Solver.Resource
 import Solver.CallGraph
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
+import Solver.Certificate.LoopBound
 import Solver.Certificate.LinkedPort
 import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
@@ -1309,6 +1310,11 @@ open Lean
     ``Solver.Certificate.Cutpoint.ranked,
     ``Solver.Certificate.LinkedLeaf.decode_exact,
     ``Solver.Certificate.LinkedLeaf.issue_exact,
+    ``Solver.Certificate.LoopBound.successors_sound,
+    ``Solver.Certificate.LoopBound.decrease,
+    ``Solver.Certificate.LoopBound.verified,
+    ``Solver.Certificate.LoopBound.counted_iff,
+    ``Solver.Certificate.LoopBound.Verified.bound,
     ``Solver.Certificate.LinkedLeaf.fallthrough,
     ``Solver.Certificate.LinkedLeaf.graph_trace,
     ``Solver.Certificate.LinkedLeaf.path,

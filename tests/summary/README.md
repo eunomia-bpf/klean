@@ -16,6 +16,41 @@ report and pass `--before earlier.json` to the comparison. Both reports
 must refer to the same files. The comparison checks input hashes, function
 identities and the emitted SSA hashes of closed functions.
 
+## Step bounds for cyclic control flow
+
+Run both searches on the same emitted functions to compare coverage.
+
+```sh
+.lake/build/bin/klean-solve flow --work-dir tests/summary --loop-visits 0 \
+    --cutpoints .lake/static.json
+.lake/build/bin/klean-solve flow --work-dir tests/summary \
+    --cutpoints .lake/paths.json
+```
+
+The fast path ranks acyclic graphs by block. When that fails on a cycle
+or disconnected block, the solver explores from entry. Each visit tracks
+the incoming label, register bounds and steps already spent on that path.
+All leading phi instructions read the same predecessor snapshot. Integer
+operations on known words use the scalar evaluator, including overflow
+flags. An exact selector determines one destination. Unknown selectors
+retain every successor, including a switch default.
+
+`--loop-visits` limits the total number of block visits explored per
+function (default 384). Zero disables the fallback. If any work remains,
+the fallback supplies no bound. The JSONL receipt for a successful walk
+records both `visits` (the search budget) and `limit` (the largest step
+count on any explored path). For example, `guarded_count` needs 257
+visits and has a bound of 640 steps. Each statement and terminator costs
+one step, including the truncation emitted before a narrow register switch.
+
+The evaluator proposes a number. Kernel replay of `LoopBound.verified`
+checks the emitted function and the number together. The contract bounds
+every finite prefix of the selected CPU's invocation for arbitrary argument
+lists and runtimes. Other CPUs and device steps do not consume this budget.
+External calls and unsupported operations are excluded by the same
+`internalBody` check as static ranking. The result allows faults and does
+not guarantee scheduling, successful return or a bound on linked code.
+
 ## Invariants and returns
 
 Each incoming edge carries a sparse map of defined registers with optional

@@ -45,6 +45,7 @@ import Solver.EndToEnd.Deadlock
 import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
 import Solver.EndToEnd.LinkedRange
+import Solver.EndToEnd.LinkedBranch
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.EndToEnd.SSA
@@ -1469,6 +1470,12 @@ open Lean
     ``Solver.EndToEnd.LinkedPointer.batch,
     ``Solver.EndToEnd.LinkedPointer.Receipt.bounded,
     ``Solver.EndToEnd.LinkedPointer.batchBounds,
+    ``Solver.EndToEnd.LinkedBranch.route_sound,
+    ``Solver.EndToEnd.LinkedBranch.branch_step,
+    ``Solver.EndToEnd.LinkedBranch.Checked.execution,
+    ``Solver.EndToEnd.LinkedBranch.Checked.frame,
+    ``Solver.EndToEnd.LinkedBranch.Checked.verified,
+    ``Solver.EndToEnd.LinkedBranch.replay,
     ``Solver.EndToEnd.LinkedWrites.Store.step,
     ``Solver.EndToEnd.LinkedWrites.write_frame,
     ``Solver.EndToEnd.LinkedWrites.Action.frame,

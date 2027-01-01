@@ -33,7 +33,7 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, *, branches_only=False):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
@@ -70,12 +70,19 @@ def propose(elf, ranges, path):
                 # A conditional edge may skip an earlier return or jump.
                 branched |= (0x70 <= part[0] <= 0x7f or
                              (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
+                if branches_only:
+                    if branched and addr <= end:
+                        prefix = len(parts)
+                        break
+                    if part[0] in (0xc3, 0xe9, 0xeb):
+                        break
+                    continue
                 if (prefix is None and part[0] in (0xc3, 0xe9, 0xeb)
                         and (addr == end or not branched and addr < end)):
                     prefix = len(parts)
             # Preserve the first-transfer prefix for existing properties.
             # Range bounds always use the entire symbol.
-            if internal and addr == end:
+            if not branches_only and internal and addr == end:
                 print("range", pc, *map(len, parts), file=out)
                 whole[pc, size] = parts
             if prefix is not None:
@@ -192,13 +199,13 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay(elf, work, *, ports_only=False, branches_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates = propose(elf, ranges, spans)
+    proposals, whole, ports, gates = propose(elf, ranges, spans, branches_only=branches_only)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -210,12 +217,27 @@ def replay(elf, work, *, ports_only=False):
         (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
         return report
     pending = len(ranges) - len(proposals)
+    mode = ["--branches"] if branches_only else []
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
-                                      elf, spans], cwd=ROOT, text=True)
+                                      *mode, elf, spans], cwd=ROOT, text=True)
     # Ranges sharing an address can share a checked prefix. Rows arrive in span order.
     checked = defaultdict(list)
     for (pc, size), parts in sorted(proposals.items()):
         checked[pc, sum(map(len, parts))].append(size)
+    if branches_only:
+        branches = {}
+        for line in result.splitlines():
+            pc, (fall, (taken, chunks)) = json.loads(line)
+            key = pc, checked[pc, sum(map(len, chunks))].pop(0)
+            if proposals[key] != list(map(bytes, chunks)) or key in branches:
+                raise ValueError("inconsistent branch proposal")
+            branches[key] = (fall, taken), chunks
+        report = replay_symbols(elf, work, ranges, branches, kind="branch")
+        if digest(elf) != original:
+            raise ValueError("ELF changed during branch replay")
+        report.update(elf_sha256=original, proposed=len(proposals))
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     rows = []
     writes = {}
     ranked = {}
@@ -273,8 +295,8 @@ def replay(elf, work, *, ports_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
-    write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
-    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
+    write_report = replay_symbols(elf, work, ranges, writes, kind="store")
+    range_report = replay_symbols(elf, work, ranges, ranked, kind="range")
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     port_report, exchanges = replay_ports(elf, work, ports, gates)
     instruction_fetch, port_report["translated"], interleaved = translated.replay(
@@ -306,9 +328,12 @@ def replay(elf, work, *, ports_only=False):
     return report
 
 
-def replay_symbols(elf, work, ranges, candidates, *, bounds):
+def replay_symbols(elf, work, ranges, candidates, *, kind):
     """Bind symbol claims to their executable mapping and symbol-table entry."""
-    if bounds:
+    if kind == "branch":
+        module, stem, label = "LinkedBranch", "Branches", "branch"
+        prop = "Memory and RSP preservation through the first conditional branch"
+    elif kind == "range":
         module, stem, label = "LinkedRange", "RangeBounds", "rangeBound"
         prop = "Sequential step bound through internal direct jumps to RET or external JMP"
     else:
@@ -317,7 +342,6 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
     _, symbols = pointers.inventory(raw, {})
-    audit = "range" if bounds else "store"
     proof = work / f"{stem}.lean"
     rows = []
     with proof.open("w") as out:
@@ -334,34 +358,38 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
             segment, off, _ = text
             table, slot = symbols[key]
             name = f"{label}{len(rows)}"
-            if bounds:
-                claim = values[0]
-                details = dict(ranks=values, steps=claim)
+            if kind == "branch":
+                claim = f"{extent}, {chunks}, {values}"
+                details = dict(extent=extent, fallthrough=hex(values[0]), taken=hex(values[1]))
+            elif kind == "range":
+                claim = f"{chunks}, {values}, {values[0]}"
+                details = dict(ranks=values, steps=values[0])
             else:
-                claim = extent
+                claim = f"{chunks}, {values}, {extent}"
                 details = dict(stores=values)
                 if size < extent:
                     details["extent"] = extent
             print(f"theorem {name} : Receipt binary image ⟨{table}, {slot}, {pc}, "
-                  f"{chunks}, {values}, {claim}⟩ := replay parsed ok{segment} mem{segment} "
+                  f"{claim}⟩ := replay parsed ok{segment} mem{segment} "
                   "(by decide +kernel)", file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
-                  f'throwError "{audit} audit failed"', file=out)
+                  f'throwError "{kind} audit failed"', file=out)
             rows.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]),
                              table=table, symbol=slot, offset=off, widths=list(map(len, chunks)),
                              bytes=raw[off:off+size].hex(), theorem=name, residual=[], **details))
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
-    receipts = work / ("range-bounds.jsonl" if bounds else "writes.jsonl")
+    receipts = work / {"range": "range-bounds.jsonl", "store": "writes.jsonl",
+                       "branch": "branches.jsonl"}[kind]
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(property=prop, unit="distinct nonempty STT_FUNC range",
                   receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
                              ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
-    if bounds:
+    if kind == "range":
         report["unit"] += " containing an internal direct jump"
         report["largest"] = max((r["steps"] for r in rows), default=0)
-    else:
+    elif kind == "store":
         report["store_widths"] = Counter(w for r in rows for w in r["stores"])
     return report
 
@@ -370,6 +398,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--branches", action="store_true", help="only replay read-only branch prefixes")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            branches_only=args.branches)))

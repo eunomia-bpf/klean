@@ -1,3 +1,4 @@
+import Solver.EndToEnd.LinkedBranch
 import Solver.EndToEnd.LinkedWrites
 import Solver.EndToEnd.LinkedRange
 import Lean
@@ -42,7 +43,9 @@ private def rangeRanks (pc : Nat) (xs : Block) : Option (List Nat) := do
   return ns
 
 def main (args : List String) : IO Unit := do
-  let [path, spans] := args | throw (IO.userError "expected ELF and span list")
+  let branches := args.head? == some "--branches"
+  let [path, spans] := (if branches then args.drop 1 else args)
+    | throw (IO.userError "expected ELF and span list")
   let file ← IO.FS.readBinFile path
   unless le file 16 2 == some 2 && le file 18 2 == some 62 do
     throw (IO.userError "expected x86-64 ET_EXEC")
@@ -57,6 +60,13 @@ def main (args : List String) : IO Unit := do
       if whole then
         if let some ranks := rangeRanks pc xs then
           IO.println (Lean.toJson (pc, "range", ranks, xs.map (List.map BitVec.toNat))).compress
+        continue
+      if branches then
+        let body := xs.map (List.map UInt8.ofBitVec)
+        let some g := Solver.Binary.lift (Solver.Binary.layout pc body) | continue
+        let some (fall, taken) := Solver.EndToEnd.LinkedBranch.route (BitVec.ofNat 64 pc) g
+          | continue
+        IO.println (Lean.toJson (pc, fall, taken, xs.map (List.map BitVec.toNat))).compress
         continue
       let linear := accept pc xs
       if linear || Solver.EndToEnd.LinkedGraph.accept pc xs then

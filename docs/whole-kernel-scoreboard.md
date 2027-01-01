@@ -24,6 +24,7 @@ inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,943 | 2,943 | 2,943 |
+| [Memory and RSP through the first conditional jump](#read-only-branch-prefixes), linked x86-64 ranges | 16,435 | 2,714 | 2,714 | 2,714 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
@@ -133,6 +134,28 @@ traversal of LLVM disassembly found 125 internal jumps reachable from the
 entry across 77 ranges, including backward jumps in 22 ranges. The other
 three contain internal jumps only outside the entry path. This traversal
 counts graph paths without testing flag feasibility.
+
+### Read-only branch prefixes
+
+[LinkedBranch.replay](../solver/Solver/EndToEnd/LinkedBranch.lean) closes
+**2,714** of 16,435 ranges through their first conditional jump. Of these,
+623 also pass sequential write exclusion through a return or direct jump.
+The other 2,091 gain a prefix result only. All 2,714 prefixes contain work
+before the jump beyond an optional ENDBR64. They cover 11,907 instructions
+(44,480 bytes), with 2,333 short and 381 near jumps. The longest prefix
+has 44 instructions. In 118 cases the taken address lies outside the symbol.
+
+Lean checks the symbol slot and extent, executable segment and exact prefix
+bytes in the ELF literal. The shared byte lift reconstructs a sequence of
+scalar operations followed by Jcc. For any live entry, a path on the byte
+machine retires the sequence and ends live at the fall-through or taken
+address. Both addresses must be canonical. The step contract preserves
+instruction memory, data memory and RSP. There are no callee premises.
+
+The instruction port reads immutable text at link addresses. Operands use
+the CPU's total virtual store. The proof stops after Jcc, before fetching
+either successor. It gives no credit for the rest of the function, address
+translation, interference, source correspondence or boot reachability.
 
 ### Linked scalar store footprints
 
@@ -716,6 +739,7 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked --branches "$BUILD/vmlinux" --work-dir "$WORK/branches"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
@@ -740,6 +764,12 @@ The sweep exposes scalar store footprints under `linked.writes`. The
 standalone report uses `writes`. The ordered store widths in `writes.jsonl`
 are checked in `Writes.lean`. The receipt SHA-256 is
 `7632023b9619cf9e1fc42324fe8cb6f04afa77cc0b0f33f494653788c606ab4c`.
+
+The sweep reports the branch prefixes under `linked.branches`.
+`branches.jsonl` records the full extent, checked prefix, both successor
+addresses and theorem name for each range. `summary.json` includes the
+digests of the ELF, receipts and `Branches.lean`. The receipt SHA-256 is
+`474465395964ff920bdc4418cc936a0982bfe6cedd9a371facdf3ff7faf9277a`.
 
 The port results are in `ports.tiers` and `ports.rejected` under `linked`
 in the sweep. The standalone command writes these fields at the report

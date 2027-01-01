@@ -12,8 +12,11 @@ the alternative net changes and the net heights of each block. Lean checks
 all of them on the projected call graph (`Solver.Resource.check`).
 
 Indirect calls, unmatched assembly and functions without a definition in the
-snapshot are assumed not to change the counter. That assumption and the
-correspondence between IR and execution remain premises of the theorem.
+snapshot are assumed not to change the counter. The kinds are recorded
+separately (`indirect`, `assembly`, `undefined`) and propagated through the
+call graph, so the statistics can name the largest premise to discharge. That
+assumption and the correspondence between IR and execution remain premises
+of the theorem.
 Rules with exclusions, conditional acquisition or per-object names are not
 counters; functions using them, and their callers, receive no summary.
 
@@ -121,6 +124,7 @@ def scan(unit, path, rules, resource, flags=0):
         if not name:
             raise ValueError(f"unrecognized definition in {unit}")
         row = dict(unit=unit, name=name, blocks=None, reason=None, open=False,
+                   assumptions=set(),
                    local=bool(re.match(r"define\s+(?:internal|private)\s", fn["header"])))
         labels = {label: i for i, (label, _) in enumerate(fn["blocks"])}
         cfg = flow.cfg_of_fn(fn)
@@ -151,6 +155,7 @@ def scan(unit, path, rules, resource, flags=0):
                     selector = extract.asm_selector(ins["site"])
                 elif ins["op"] in ("call", "callbr"):
                     if ins["indirect"]:
+                        row["assumptions"].add("indirect")
                         row["open"] = True
                         continue
                     selector = ("calls", ins["callee"])
@@ -174,6 +179,7 @@ def scan(unit, path, rules, resource, flags=0):
                             break
                         acts += found
                     else:
+                        row["assumptions"].add("assembly")
                         row["open"] = True
                 else:
                     acts.append(("call", ins["callee"]))
@@ -240,6 +246,8 @@ def resolve(rows, aliases=None):
         """Rows a call may reach, or an empty list if it is assumed."""
         if (unit, callee) in aliases and aliases[(unit, callee)][1]:
             return resolve_alias(unit, callee) or []
+        if (unit, callee) in local and rows[local[(unit, callee)]]["local"]:
+            return [local[(unit, callee)]]
         found = set(public.get(callee, []))
         for (u, name), (_, is_local) in aliases.items():
             if name == callee and not is_local:
@@ -257,6 +265,7 @@ def resolve(rows, aliases=None):
                     continue
                 found = resolve_call(row["unit"], callee)
                 if not found:
+                    row["assumptions"].add("undefined")
                     row["open"] = True
                     continue
                 j = found[0]
@@ -278,7 +287,8 @@ def choice(name, found):
     """A function which calls any one of several definitions and returns."""
     arms = [dict(acts=[("call", j)], succ=[], ret=True) for j in found]
     entry = dict(acts=[], succ=list(range(1, len(found) + 1)), ret=False)
-    return dict(unit="*", name=name, blocks=[entry, *arms], reason=None, open=False, local=False)
+    return dict(unit="*", name=name, blocks=[entry, *arms], reason=None, open=False,
+                assumptions=set(), local=False)
 
 
 def explore(blocks, summaries, limit):
@@ -341,16 +351,18 @@ def infer(rows, graph, limit):
                 summaries.pop(i, None)
             else:
                 rows[i]["summary"] = summaries[i]
-                rows[i]["open"] |= any(rows[j]["open"] for j in graph[i])
+                rows[i]["assumptions"] |= set().union(
+                    *(rows[j]["assumptions"] for j in graph[i]), set())
+                rows[i]["open"] = bool(rows[i]["assumptions"])
                 rows[i]["active"] = any(
                     kind != "call" or rows[j].get("active")
                     for block in rows[i]["blocks"] for kind, j in block["acts"])
         if not bad:
             # A member of a cycle is active when any member is.
             active = any(rows[i]["active"] for i in members)
-            opened = any(rows[i]["open"] for i in members)
+            assumed = set().union(*(rows[i]["assumptions"] for i in members), set())
             for i in members:
-                rows[i].update(active=active, open=opened)
+                rows[i].update(active=active, open=bool(assumed), assumptions=set(assumed))
 
 
 def category(row):
@@ -475,19 +487,27 @@ def main():
     roots = {name: [r.get("summary", [None])[0] for r in defined if r["name"] == name]
              for name in args.root}
     rejected = sorted(name for name, reqs in roots.items() if reqs != [0])
+    by_kind = Counter(kind for r in certified for kind in r["assumptions"])
+    active_by_kind = Counter(kind for r in active for kind in r["assumptions"])
     stats = dict(
         resource=resource, flag_mask=args.flag_mask, functions=len(defined), summarized=len(certified),
         active=len(active), preserving=len(certified) - len(active),
         active_categories=dict(Counter(map(category, active))),
         without_assumed_callees=sum(not r["open"] for r in certified),
         active_without_assumed_callees=sum(not r["open"] for r in active),
+        assumed_callees_by_kind=dict(sorted(by_kind.items())),
+        active_assumed_callees_by_kind=dict(sorted(active_by_kind.items())),
+        largest_assumed_premise=max(
+            ((kind, count) for kind, count in by_kind.items()), key=lambda kv: (kv[1], kv[0]),
+            default=None),
         unsummarized=dict(Counter(r["reason"] for r in defined if "summary" not in r)),
         rejected_roots=rejected, replayed=not args.propose_only)
     if args.json:
         listing = [dict(key=k, unit=rows[i]["unit"], name=rows[i]["name"],
                         req=rows[i]["summary"][0], peak=rows[i]["summary"][1],
-                        deltas=rows[i]["summary"][2], active=rows[i]["active"],
-                        assumed_callees=rows[i]["open"])
+                        deltas=rows[i]["summary"][2],                         active=rows[i]["active"],
+                        assumed_callees=rows[i]["open"],
+                        assumptions=sorted(rows[i]["assumptions"]))
                    for i, k in keys.items() if rows[i]["unit"] != "*"]
         args.json.write_text(json.dumps(dict(stats=stats, functions=listing), indent=1))
     print(json.dumps(stats))

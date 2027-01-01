@@ -1,3 +1,4 @@
+import Solver.Certificate.LinkedStep
 import Solver.Certificate.CounterTransfer
 import Solver.Certificate.LinkedArray
 import Solver.Isa.AsmDischarge
@@ -160,11 +161,10 @@ theorem returned (entry dst : Nat) (a : Val) (c : Cpu) (live : c.stopped = false
 
 variable {p : Platform} {xs : Control.Body} {pc : Val}
 
-theorem bound_after {s t : MachineState (platform p)} {tr : Trace}
-    (bound : Bound (Binary.layout pc.toNat xs) s.memory)
-    (run : Steps (machine p (fromBytes (Binary.layout pc.toNat xs))) s tr t) :
-    Bound (Binary.layout pc.toNat xs) t.memory :=
-  run.invariant_induction (Inv := fun x => Bound (Binary.layout pc.toNat xs) x.memory)
+theorem bound_after {code : List Slice} {s t : MachineState (platform p)} {tr : Trace}
+    (bound : Bound code s.memory) (run : Steps (machine p (fromBytes code)) s tr t) :
+    Bound code t.memory :=
+  run.invariant_induction (Inv := fun x => Bound code x.memory)
     (fun _ _ _ h step => by rw [text_preserved step]; exact h) bound
 
 open Solver.Machine.Image Solver.Binary.Artifact
@@ -254,4 +254,284 @@ theorem replay {f : File} {img : Image} {r : Mapping} {fn obj : Symbol}
   rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt size.2]
   exact Control.bound_chunks ((fetch_slice valid mem loaded extent.1 extent.2).trans raw)
 
+/-! General call-free walks. Keep the straight-line theorem above for
+entries that require only headroom and a nonzero initial word. -/
+namespace Fast
+open Solver.Certificate
+
+/-- Sparse instruction sequence in execution order. The successor of every
+branch is checked against the computed RIP, including backward jumps. -/
+structure Plan where
+  front : List Slice
+  inc : Slice
+  body : List Slice
+  dec : Slice
+  test : Slice
+  tail : List Slice
+  ret : Slice
+
+def Plan.code (q : Plan) :=
+  q.front ++ [q.inc] ++ q.body ++ [q.dec, q.test] ++ q.tail ++ [q.ret]
+
+def atPC (x : Arch) (b : Slice) : Bool :=
+  !x.isa.stopped && x.isa.rip.toNat == b.pc
+
+def scalar : LinkedFlow.Action → Bool
+  | .plain d a => a.valid && decide (d ≠ .rsp)
+  | .branch .. | .jump .. => true
+  | _ => false
+
+def through : List Slice → Arch → Option Arch
+  | [], x => some x
+  | b :: bs, x => do
+    let a ← LinkedFlow.decode b.bytes
+    guard (atPC x b && scalar a)
+    through bs (retire x (X86.step ⟨a.op, b.bytes.length⟩ x.isa))
+
+theorem scalar_mem {a : LinkedFlow.Action} {c : Cpu} {n : Nat}
+    (live : c.stopped = false) (legal : a.op.lockIllegal = false) (ok : scalar a = true) :
+    (X86.step ⟨a.op, n⟩ c).mem = c.mem := by
+  cases a with
+  | plain d op =>
+    exact (LinkedFlow.scalar_frame d op n c live legal (Bool.and_eq_true_iff.mp ok).1).1
+  | branch cond k | jump k =>
+    simp only [X86.step, live, Bool.false_eq_true, ite_false, LinkedFlow.Action.op,
+      Cpu.setRipChecked, Cpu.halt, show c.ms = none by simpa [Cpu.stopped] using live]
+    repeat' first | rfl | split
+  | _ => contradiction
+
+variable {code : List Slice} {g : Graph} {x y : Arch} {b : Slice}
+
+theorem single (i : CpuId) {op : Instr}
+    (lifted : lift code = some g) (mem : b ∈ code) (here : atPC x b = true)
+    (dec : decode b.bytes = some (.user op)) :
+    Path g i x [.tau] (retire x (X86.step op x.isa)) := by
+  simp only [atPC, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at here
+  exact .next (op := .user op) ((lift_exact lifted _ _).mpr ⟨b, mem, here.2.symm, dec⟩)
+    ⟨here.1, by simp⟩ rfl (.done _)
+
+theorem guarded {p : Prop} [Decidable p] {u : Unit}
+    (ok : guard p = some u) : p := by
+  by_cases h : p
+  · exact h
+  · simp [guard, h] at ok
+
+theorem through_path (i : CpuId) {bs : List Slice} (lifted : lift code = some g)
+    (sub : bs ⊆ code) (ok : through bs x = some y) :
+    Path g i x (List.replicate bs.length .tau) y ∧ y.isa.mem = x.isa.mem := by
+  induction bs generalizing x with
+  | nil =>
+    cases Option.some.inj ok
+    exact ⟨.done _, rfl⟩
+  | cons b bs ih =>
+    simp only [through, Option.bind_eq_bind, Option.bind_eq_some_iff] at ok
+    obtain ⟨a, dec, _, pass, rest⟩ := ok
+    obtain ⟨here, good⟩ := Bool.and_eq_true_iff.mp (guarded pass)
+    have live : x.isa.stopped = false := by simp [atPC] at here; exact here.1
+    obtain ⟨op, legal⟩ := decodeAs_exact dec
+    obtain ⟨tail, keep⟩ := ih (fun _ h => sub (.tail _ h)) rest
+    rw [List.length_cons, List.replicate_succ]
+    exact ⟨(single i lifted (sub (.head _)) here op).append tail,
+      keep.trans (scalar_mem live legal good)⟩
+
+def dest (s : Slice) (slot : Val) := slot - (BitVec.ofNat 64 s.pc + 8)
+
+def writes (slot base : Val) (k : UnKind) (s : Slice) (x : Arch) : Bool :=
+  atPC x s && x.isa.gsBase == base &&
+    decide (decode s.bytes = some (.user (update k (dest s slot))))
+
+theorem write_path (i : CpuId) {base slot : Val} {k : UnKind}
+    (lifted : lift code = some g) (mem : b ∈ code) (ok : writes slot base k b x = true)
+    (kind : k = .inc ∨ k = .dec) :
+    Path g i x [.tau] (retire x (change (if k = .inc then .inc else .dec) (base + slot) x.isa)) := by
+  simp only [writes, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
+  obtain ⟨⟨here, gs⟩, op⟩ := ok
+  have run := single i lifted mem here op
+  simp only [atPC, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at here
+  have eq : x.isa.rip + 8 + dest b slot = slot := by
+    rw [dest, ← here.2, BitVec.ofNat_toNat, BitVec.setWidth_eq, BitVec.add_comm, BitVec.sub_add_cancel]
+  rcases kind with rfl | rfl
+  · rw [inc_step _ here.1, eq, gs] at run; exact run
+  · rw [dec_step _ here.1, eq, gs] at run; exact run
+
+theorem branch_flags {c : Cpu} {j : Instr} (live : c.stopped = false)
+    (cond : ∃ cc d, j.op = .jcc cc d) : (X86.step j c).flags = c.flags := by
+  obtain ⟨cc, d, op⟩ := cond
+  simp only [X86.step, live, op, Bool.false_eq_true, ite_false, Cpu.setRipChecked, Cpu.halt,
+    show c.ms = none by simpa [Cpu.stopped] using live]
+  repeat' first | rfl | split
+
+def zeroTest (b : Slice) : Bool :=
+  match decode b.bytes with
+  | some (.user ⟨.jcc .e _, _⟩) | some (.user ⟨.jcc .ne _, _⟩) => true
+  | _ => false
+
+theorem test_flags (ok : zeroTest b = true) (run : through [b] x = some y) :
+    y.isa.flags = x.isa.flags := by
+  simp only [through, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.some.injEq] at run
+  obtain ⟨a, dec, _, pass, rfl⟩ := run
+  have here := (Bool.and_eq_true_iff.mp (guarded pass)).1
+  simp [atPC] at here
+  apply branch_flags here.1
+  rw [zeroTest, (decodeAs_exact dec).1] at ok
+  split at ok <;> try contradiction
+  all_goals
+    rename_i d len eq
+    exact ⟨_, _, congrArg Instr.op (Insn.user.inj (Option.some.inj eq))⟩
+
+/-- Compute the branch domain from the entry CPU. No test of the final
+word or intermediate counter values is part of path selection. -/
+def select (q : Plan) (slot : Val) (x : Arch) : Option (Arch × Arch × Arch) := do
+  let a := x.isa.gsBase + slot
+  let p ← through q.front x
+  guard (writes slot x.isa.gsBase .inc q.inc p)
+  let h := retire p (change .inc a p.isa)
+  let m ← through q.body h
+  guard (writes slot x.isa.gsBase .dec q.dec m && zeroTest q.test)
+  let d := retire m (change .dec a m.isa)
+  let u ← through [q.test] d
+  guard (location 0 1 x.isa u.isa == some 1)
+  let z ← through q.tail u
+  guard (atPC z q.ret && z.isa.regs.get .rsp == x.isa.regs.get .rsp &&
+    decide (decode q.ret.bytes = some (.user ⟨.ret, 1⟩)))
+  return (h, u, retire z (X86.step ⟨.ret, 1⟩ z.isa))
+
+def domain (q : Plan) (pc slot : Val) (x : Arch) : Bool :=
+  let n := word (x.isa.gsBase + slot) x.isa
+  !x.isa.stopped && x.isa.rip == pc && n != 0 && decide (n.toNat + 1 < 2^64) &&
+    (select q slot x).isSome
+
+def Plan.first (q : Plan) : Trace := List.replicate q.front.length .tau ++ [.tau]
+def Plan.second (q : Plan) : Trace := List.replicate q.body.length .tau ++ [.tau, .tau]
+def Plan.last (q : Plan) : Trace := List.replicate q.tail.length .tau ++ [.tau]
+
+theorem finish (c z : Cpu) (live : z.stopped = false) (sp : z.regs.get .rsp = c.regs.get .rsp) :
+    let t := X86.step ⟨.ret, 1⟩ z
+    t.mem = z.mem ∧ location 0 1 c t = none := by
+  simp [X86.step, live]
+  split
+  · simp [location, Cpu.setReg, Value.writeView, sp]
+  · simp [location, Cpu.halt, show z.ms = none by simpa [Cpu.stopped] using live, Cpu.stopped]
+
+set_option maxHeartbeats 2000000 in
+theorem path (i : CpuId) {q : Plan} {slot : Val} {h u t : Arch}
+    (nz : word (x.isa.gsBase + slot) x.isa ≠ 0)
+    (lifted : lift q.code = some g) (ok : select q slot x = some (h, u, t)) :
+    let a := x.isa.gsBase + slot
+    Path g i x q.first h ∧ Path g i h q.second u ∧ Path g i u q.last t ∧
+    location 0 1 x.isa u.isa = some 1 ∧ location 0 1 x.isa t.isa = none ∧
+    u.isa.flags.zf = false ∧
+    word a h.isa = word a x.isa + 1 ∧ word a u.isa = word a x.isa ∧ word a t.isa = word a u.isa := by
+  intro a
+  simp only [select, Option.bind_eq_bind, Option.bind_eq_some_iff, pure, Option.some.injEq,
+    Prod.mk.injEq] at ok
+  obtain ⟨p, pRun, _, pOk, m, mRun, _, mOk, v, vRun, _, loc, z, zRun, _, zOk,
+    rfl, rfl, rfl⟩ := ok
+  have inc := write_path i lifted (b := q.inc) (by simp [Plan.code]) (guarded pOk) (.inl rfl)
+  have dec := write_path i lifted (b := q.dec) (by simp [Plan.code])
+    (Bool.and_eq_true_iff.mp (guarded mOk)).1 (.inr rfl)
+  obtain ⟨pre, pm⟩ := through_path i lifted (by intro b hb; simp [Plan.code, hb]) pRun
+  obtain ⟨mid, mm⟩ := through_path i lifted (by intro b hb; simp [Plan.code, hb]) mRun
+  obtain ⟨test, vm⟩ := through_path i lifted (by simp [Plan.code]) vRun
+  obtain ⟨post, zm⟩ := through_path i lifted (by intro b hb; simp [Plan.code, hb]) zRun
+  have pass := guarded zOk
+  simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at pass
+  obtain ⟨⟨here, sp⟩, ret⟩ := pass
+  have last := single i lifted (by simp [Plan.code]) here ret
+  have live : z.isa.stopped = false := by simp [atPC] at here; exact here.1
+  obtain ⟨tm, exit⟩ := finish x.isa z.isa live sp
+  have midVal : word a m.isa = word a x.isa + 1 := by
+    have eq : word a m.isa = word a (change .inc a p.isa) := congrArg (·.readSize .q a) mm
+    rw [eq, read_inc]
+    simp only [word, Cpu.readMem, pm]
+  refine ⟨pre.append inc, mid.append (dec.append test), post.append last,
+    beq_iff_eq.mp (guarded loc), exit, ?_, ?_, ?_, ?_⟩
+  · rw [test_flags (Bool.and_eq_true_iff.mp (guarded mOk)).2 vRun]
+    change Value.isZero .q (Flags.subResult .q (word a m.isa) 1) = false
+    rw [Flags.subResult, Value.trunc_q, midVal, BitVec.add_sub_cancel]
+    simp [Value.isZero]
+    exact nz
+  · change word a (change .inc a p.isa) = _
+    rw [read_inc]; simp only [word, Cpu.readMem, pm]
+  · have eq : word a v.isa = word a (change .dec a m.isa) := congrArg (·.readSize .q a) vm
+    rw [eq, read_dec, midVal, BitVec.add_sub_cancel]
+  · exact congrArg (·.readSize .q a) (tm.trans zm)
+
+/-- Nonempty invocation domain and universal execution on that domain.
+The selected CPU reaches RET through actual fetched steps. -/
+def Closed (img : Image) (pc slot : Val) (q : Plan) (cfg : Cfg) (r : Route) (key : String) : Prop :=
+  (∃ x, domain q pc slot x = true) ∧
+  ∀ {p : Platform} (s : MachineState (platform p)) (i : CpuId) (x : Arch),
+    (s.cpus i).arch = x → Loaded img s.memory → domain q pc slot x = true →
+    let M := machine p (fromBytes q.code)
+    ∃ h u t, Steps M s q.first h ∧ Steps M h q.second u ∧ Steps M u q.last t ∧
+      (∀ g, lift q.code = some g → ∀ tr z, Path g i x tr z →
+        (tr.length = q.first.length → z = (h.cpus i).arch) ∧
+        (tr.length = (q.first ++ q.second).length → z = (u.cpus i).arch) ∧
+        (tr.length = (q.first ++ q.second ++ q.last).length → z = (t.cpus i).arch)) ∧
+      (u.cpus i).arch.isa.flags.zf = false ∧
+      Routed r cfg key i s h u t (fun y => location 0 1 x.isa (y.cpus i).arch.isa)
+        (fun y => (word (x.isa.gsBase + slot) (y.cpus i).arch.isa).toNat)
+
+theorem closed {img : Image} {slot : Val} {q : Plan} {cfg : Cfg} {inv : Inv} {r : Route}
+    {key : String} {witness : Arch}
+    (lifted : lift q.code = some g) (nd : (g.map Prod.fst).Nodup)
+    (checked : checkInvE cfg inv [] [] = true) (ok : r.check cfg key = true)
+    (exampleRun : domain q pc slot witness = true)
+    (fetch : ∀ m, Loaded img m → Bound q.code m) :
+    Closed img pc slot q cfg r key := by
+  refine ⟨⟨_, exampleRun⟩, ?_⟩
+  intro p s i x cpu loaded input M
+  simp only [domain, Bool.and_eq_true, Bool.not_eq_true', decide_eq_true_eq,
+    Option.isSome_iff_exists] at input
+  obtain ⟨⟨⟨⟨live, _⟩, nz⟩, room⟩, ⟨⟨a, b, c⟩, run⟩⟩ := input
+  obtain ⟨first, second, last, loc, exit, flag, up, down, kept⟩ := path i (by simpa using nz) lifted run
+  have bound := fetch _ loaded
+  obtain ⟨h, sh, peak⟩ := first.steps lifted s bound cpu
+  obtain ⟨u, hu, branch⟩ := second.steps lifted h (bound_after bound sh) peak
+  obtain ⟨t, ut, after⟩ := last.steps lifted u (bound_after (bound_after bound sh) hu) branch
+  refine ⟨h, u, t, sh, hu, ut, ?_, ?_⟩
+  · intro graph eq tr z other
+    rw [lifted] at eq
+    cases eq
+    rw [peak, branch, after]
+    exact ⟨deterministic nd other first, deterministic nd other (first.append second),
+      deterministic nd other ((first.append second).append last)⟩
+  refine ⟨by rw [branch]; exact flag, ?_⟩
+  apply routed checked ok
+  · simp [cpu, location, live]
+  · rw [branch]; exact loc
+  · rw [after]; exact exit
+  · rw [peak, cpu, up, BitVec.toNat_add]
+    exact Nat.mod_eq_of_lt room
+  · rw [branch, cpu, down]
+  · rw [after, branch, kept]
+
+def Receipt (f : File) (fn obj : Symbol) (q : Plan) (cfg : Cfg) (r : Route)
+    (key : String) : Prop :=
+  fn.matches f true = true ∧ obj.matches f false = true ∧ obj.size = 8 ∧
+  r.check cfg key = true ∧ ∃ img, parse f.bytes false = some img ∧
+    Closed img (BitVec.ofNat 64 fn.addr) (BitVec.ofNat 64 obj.addr) q cfg r key
+
+theorem replay {f : File} {img : Image} {m : Mapping} {fn obj : Symbol}
+    {q : Plan} {cfg : Cfg} {inv : Inv} {r : Route} {key : String}
+    (parsed : parse f.bytes false = some img) (valid : m.ok f) (mem : m.segment f ∈ img.segments)
+    (sym : fn.matches f true = true ∧ obj.matches f false = true ∧ obj.size = 8)
+    (raw : q.code.all (fun s => decide (fn.addr ≤ s.pc ∧ s.pc + s.bytes.length ≤ fn.addr + fn.size ∧
+      m.base ≤ s.pc ∧ s.pc + s.bytes.length ≤ m.base + m.len ∧
+      f.slice (m.off + (s.pc-m.base)) s.bytes.length = s.bytes)) = true)
+    (lifted : (lift q.code).isSome = true)
+    (nd : (((lift q.code).getD []).map Prod.fst).Nodup)
+    (checked : checkInvE cfg inv [] [] = true) (ok : r.check cfg key = true)
+    (witness : Arch)
+    (sample : domain q (BitVec.ofNat 64 fn.addr) (BitVec.ofNat 64 obj.addr) witness = true) :
+    Receipt f fn obj q cfg r key := by
+  obtain ⟨g, eq⟩ := Option.isSome_iff_exists.mp lifted
+  rw [eq, Option.getD_some] at nd
+  refine ⟨sym.1, sym.2.1, sym.2.2, ok, img, parsed, closed eq nd checked ok sample ?_⟩
+  intro memory loaded s hit
+  obtain ⟨_, _, lo, hi, bytes⟩ := of_decide_eq_true (List.all_eq_true.mp raw s hit)
+  exact (fetch_slice valid mem loaded lo hi).trans bytes
+
+end Fast
 end Solver.EndToEnd.LinkedCounter

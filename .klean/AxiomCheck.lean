@@ -1760,7 +1760,13 @@ run_meta do
     ``Solver.Resource.Shared.sound_shared,
     ``Solver.Resource.Shared.view_update,
     ``Solver.Resource.Shared.owned_step,
-    ``Solver.Resource.Shared.verified]
+    ``Solver.Resource.Shared.verified,
+    ``Solver.Resource.Word.Step.mirror,
+    ``Solver.Resource.Word.tracks,
+    ``Solver.Resource.Word.sound,
+    ``Solver.Resource.Word.shared_tracks,
+    ``Solver.Resource.Word.sound_shared,
+    ``Solver.Resource.Word.verified]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} counter summary statements)"

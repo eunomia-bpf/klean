@@ -65,6 +65,11 @@ calls, unmatched assembly and functions absent from the IR remain premises.
 A function has no summary if its block heights do not stay finite, if it writes
 the counter in another way, or if a callee has no summary.
 
+The checked counter is a natural number.
+[Word](Solver/Resource/Word.lean) carries the result to a wrapping word of any
+width for one thread or an interleaving of threads, when the initial value plus
+the checked peaks fits in that width.
+
 ## Structural relational replay
 
 ```bash

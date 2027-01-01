@@ -1738,7 +1738,8 @@ run_meta do
   let bad := Klean.badAxiomsOf (← getEnv) [``Solver.Certificate.LinkedArray.verified,
     ``Solver.Certificate.LinkedArray.preserved,
     ``Solver.Certificate.LinkedArray.preservedCode,
-    ``Solver.Certificate.LinkedArray.installed]
+    ``Solver.Certificate.LinkedArray.installed,
+    ``Solver.Certificate.LinkedArray.fetched]
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println "AxiomGate ok (indexed ELF function array)"
 

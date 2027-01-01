@@ -210,6 +210,24 @@ The theorem describes the specified writes. Runtime symbol lookup,
 versioning, interposition, valid placement of the provider, the loader's
 actual writes, later pointer stability and callee behavior remain open.
 
+### Fetch through installed imports
+
+The combined replay proposes one layout with the provider shifted by the
+client's highest load segment end rounded up to 4 KiB, including zero fill.
+Lean checks that all segments fit without overlap or 64-bit wraparound.
+If the proposal would overflow, the installation result is still available
+and the sweep omits `function_relocations.code_fetch`.
+
+`Solver.Certificate.LinkedArray.fetched` loads both images over arbitrary
+x86 memory and installs the listed function slots in any order. For each
+slot it reads back the pointer and fetches through it in that same memory.
+Every window in the declared extent agrees with the provider file bytes.
+For an unsized symbol this covers only the entry byte. The report records
+the bias and counts slots separately from `LinkedBinaryClosed`.
+
+This ideal load does not establish runtime placement, address translation,
+other loader writes, call reachability or execution of the fetched bytes.
+
 ### Linked ELF
 
 | Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |

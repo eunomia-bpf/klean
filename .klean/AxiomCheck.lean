@@ -1,4 +1,5 @@
 import Solver.Certificate.LinkedOperand
+import Solver.Certificate.LinkedJump
 import Solver.AxiomGate
 import Solver.Core
 import Solver.Core.Submachine
@@ -1248,6 +1249,9 @@ open Lean
     ``Solver.Certificate.LinkedImage.valid_values,
     ``Solver.Certificate.LinkedImage.loaded,
     ``Solver.Certificate.LinkedImage.verified,
+    ``Solver.Certificate.LinkedJump.read_slot,
+    ``Solver.Certificate.LinkedJump.execute,
+    ``Solver.Certificate.LinkedJump.verified,
     ``Solver.Certificate.LinkedRead.paired,
     ``Solver.Machine.Memory.Lock.Inv.initial,
     ``Solver.Machine.Memory.Lock.Inv.holder_reads,

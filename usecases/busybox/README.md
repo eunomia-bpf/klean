@@ -65,6 +65,35 @@ discarded by the linker. Five separate assembly inputs have compilation
 records outside the 148 C translation units. Extraction recovered all
 676 LLVM definitions, with 58 inline assembly sites and zero unknown operations.
 
+### Imported function jumps
+
+The sweep records `import_jumps` separately from the linked function entry
+union. Run `python3 tests/binary/test_linked_jump.py` for an offline shared
+object fixture with a nonzero load bias and incorrect slot and byte proposals.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Imported functions with a jump through a relocated pointer | 119 | 119 | 119 | 119 |
+
+This replay used BusyBox SHA-256
+`38b08d1b9e162449ddc3754afd546f16d7585bd7301c0aaade74570d59848d0a`
+and musl SHA-256
+`d5fc827a856c33d4fb8d267d560c906558ebaca0255f12992ce573dcdd8644b9`.
+The procedure linkage table (PLT) contained 117 jumps through
+`R_X86_64_JUMP_SLOT` relocations, including those labeled `write`, `exit`
+and `_exit`. Two more jumps in `.plt.got` used `R_X86_64_GLOB_DAT` slots.
+
+Lean reads the executable mapping and dynamic relocation sites from the ELF.
+For each proposed jump, `Solver.Certificate.LinkedJump.verified` checks
+the instruction and its signed displacement. In the sequential x86 model,
+one step from the jump reaches the canonical address installed in the slot,
+preserving general-purpose registers, flags and memory. The same patched
+store supplies the instruction bytes and the pointer.
+
+Names come from the dynamic symbol inventory. The proof leaves open which
+address the loader chooses, whether the slot stays unchanged until the
+jump, which stubs an invocation reaches and what the destination does.
+
 ### Emitted SSA
 
 | Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |

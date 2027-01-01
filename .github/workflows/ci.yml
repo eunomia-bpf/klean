@@ -150,7 +150,9 @@ jobs:
       - name: Layered component refinement checks
         run: lake env lean -DwarningAsError=true tests/compose/Layers.lean
       - name: Replay linked x86-64 function ranges
-        run: python3 tests/boot/linked.py
+        run: |
+          python3 tests/boot/linked.py
+          python3 tests/binary/test_linked_jump.py
       - name: Linked ranges under interference
         run: lake env lean -DwarningAsError=true tests/boot/interleave.lean
       - name: Linked image entry composition

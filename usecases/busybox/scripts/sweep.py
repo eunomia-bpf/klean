@@ -13,6 +13,8 @@ from build import HERE, MUSL, PIN, build_target, digest
 ROOT = HERE.parents[1]
 BIN = ROOT / ".lake/build/bin"
 SOLVE = BIN / "klean-solve"
+sys.path.insert(0, str(ROOT / "solver/isa"))
+import linked_jump
 
 
 def run(*args, cwd=ROOT, **kwargs):
@@ -139,6 +141,10 @@ def sweep(root, musl, work):
     report = dict(release=PIN, sha256=before, runtime=runtime(image, loader),
                   config=[s for s in (build / ".config").read_text().splitlines() if s.startswith("CONFIG_")],
                   clang=run("clang", "--version", capture_output=True, text=True).stdout.splitlines()[0])
+    jumps = linked_jump.replay(image, report["runtime"]["imported_functions"])
+    if jumps["sha256"] != before["busybox"]:
+        raise ValueError("jump replay used a different executable")
+    report["import_jumps"] = jumps
     inventory = extract(build, work)
     snapshot = {p: digest(p) for p in (work / "ir").rglob("*.ll")}
     report["llvm"] = inventory | flow(work, inventory["functions"]) | selectors(build, work)
@@ -152,6 +158,7 @@ def sweep(root, musl, work):
     }
     report["open_obligations"] = [
         "Compiler and linker correspondence, runtime relocations and indirect target binding",
+        "Dynamic symbol resolution, PLT reachability and slot stability after loading",
         "musl implementation contracts and Linux syscall entry, handlers and return",
         "Hardware execution, page tables, interrupts, console routing and UART trace",
     ]
@@ -169,6 +176,7 @@ def summary(report):
     print("Applets", *report["runtime"]["applets"])
     print("Echo stdout", repr(report["runtime"]["echo_stdout"]))
     properties = {
+        "Imported functions with verified jump stubs": report["import_jumps"]["tiers"],
         "SCC ReadOnly": llvm["scc"]["read_only"]["after"],
         "SCC StepBound": llvm["scc"]["step_bound"]["after"],
         **llvm["cutpoints"],

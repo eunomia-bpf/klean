@@ -1,0 +1,16 @@
+import Solver.Certificate.LinkedJump
+
+open Solver.Certificate.LinkedJump
+
+-- The displacement is signed and relative to the end of the instruction.
+example : Verified 0x2000 0x400000 0x1000 7 [0xff, 0x25, 0xfa, 0xef, 0xff, 0xff] :=
+  verified (by decide +kernel)
+example : Verified 0x1000 0 0x2000 6 [0xff, 0x25, 0xfa, 0x0f, 0, 0] :=
+  verified (by decide +kernel)
+
+-- Reject a shifted slot, a relative relocation, CALL, segment override and trailing bytes.
+example : check 0x1000 0x2008 7 [0xff, 0x25, 0xfa, 0x0f, 0, 0] = false := by decide +kernel
+example : check 0x1000 0x2000 8 [0xff, 0x25, 0xfa, 0x0f, 0, 0] = false := by decide +kernel
+example : check 0x1000 0x2000 7 [0xff, 0x15, 0xfa, 0x0f, 0, 0] = false := by decide +kernel
+example : check 0x1000 0x2000 7 [0x64, 0xff, 0x25, 0xf9, 0x0f, 0, 0] = false := by decide +kernel
+example : check 0x1000 0x2000 7 [0xff, 0x25, 0xfa, 0x0f, 0, 0, 0x90] = false := by decide +kernel

@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Replay a whole-build Flow property and account for separate assembly debt."""
 import argparse
+import fcntl
+import sys
 from collections import Counter
 from hashlib import sha256
 import json
@@ -14,6 +16,9 @@ from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[3]
 BIN = ROOT / ".lake/build/bin"
+sys.path.insert(0, str(ROOT / "solver/flow"))
+import cache as flow_cache
+import summary as flow_summary
 
 
 def digest(path):
@@ -21,7 +26,6 @@ def digest(path):
 
 
 def local_tiers(total, replayed):
-    # Neither local pipeline supplies machine or transitive proof receipts.
     return dict(Extracted=total, LocallyCertified=replayed,
                 ConditionallyMachineVerified=0, ClosedForProperty=0)
 
@@ -124,7 +128,54 @@ def ledger(work, extract, asm, units):
                 certificates=len(receipts))
 
 
-def coverage(work, extract, cold, warm, units):
+def machine_certificate(i, proof):
+    """Replay the scanned invariant and audit the resulting machine theorem."""
+    cfg, _, entry, post = proof
+    checked = f"Local.cert_{i}"
+    if flow_summary.has_guards(cfg):
+        checked = f"(Bool.and_eq_true_iff.mp {checked}).1"
+    return ("namespace Local\n" + flow_summary.render_scan(i, proof) + "end Local\n"
+            f"theorem cert_{i} : Solver.EndToEnd.Flow.Verified Local.cfg_f{i} "
+            f"{json.dumps(entry)} {json.dumps(post)} :=\n"
+            f"  Solver.EndToEnd.Flow.verified (by decide +kernel) {checked}\n")
+
+
+def machine_replay(work, build, pack, lock):
+    """Reconstruct every candidate from the frozen IR, independently of cache hits."""
+    rules = flow_summary.load_pack(pack)
+
+    def records():
+        for unit, path in flow_cache.inputs(work / "ir", build):
+            for row in flow_summary.summarize(path.read_text(), rules):
+                yield unit, row
+
+    def candidates():
+        with (work / "graph.jsonl").open() as stream:
+            for line, (unit, row) in zip(stream, records(), strict=True):
+                saved = json.loads(line)
+                if unit != saved["unit"] or any(saved[k] != row[k] for k in
+                                                ("name", "ir_hash", "status", "spec_hash")):
+                    raise ValueError("machine replay does not match the Flow graph")
+                if row["status"] == "candidate":
+                    yield unit, row["name"], row["proof"]
+
+    verified = set()
+    header = "import Solver.EndToEnd.Flow\n" + flow_cache.SCAN_HEADER
+    with lock.open("a") as guard:
+        for batch in flow_cache.shards(candidates(), 64):
+            code = header + "".join(machine_certificate(i, proof)
+                                    for i, (_, _, proof) in enumerate(batch))
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            try:
+                flow_cache.run_lean(code, len(batch), flow_cache.MEMORY_MIB)
+            finally:
+                fcntl.flock(guard, fcntl.LOCK_UN)
+            verified.update((unit, name) for unit, name, _ in batch)
+    return verified
+
+
+def coverage(work, extract, cold, warm, units, verified):
+    pending = verified.copy()
     ids, statuses = set(), Counter()
     with (work / "graph.jsonl").open() as rows:
         for line in rows:
@@ -133,6 +184,12 @@ def coverage(work, extract, cold, warm, units):
             if key in ids:
                 raise ValueError("duplicate function: " + key)
             ids.add(key)
+            if row["status"] == "candidate":
+                if (row["unit"], row["name"]) not in pending:
+                    raise ValueError("missing machine certificate: " + key)
+                pending.remove((row["unit"], row["name"]))
+                group = units[row["unit"]]
+                group["verified"] = group.get("verified", 0) + 1
             statuses[row["status"]] += 1
             units[row["unit"]]["functions"][row["status"]] += 1
     if (ids != extract["function_hashes"].keys() or len(ids) != extract["functions_total"]
@@ -146,7 +203,10 @@ def coverage(work, extract, cold, warm, units):
                 or any(run.get(k, 0) != v for k, v in statuses.items())
                 or run["candidate"] != run["checked"] + run["hits"]):
             raise ValueError("incomplete Flow replay")
-    return local_tiers(len(ids), statuses["candidate"])
+    if pending:
+        raise ValueError("unexpected machine certificates")
+    return dict(local_tiers(len(ids), statuses["candidate"]),
+                ConditionallyMachineVerified=len(verified))
 
 
 def callbr_partition(sites, later, debt):
@@ -219,6 +279,7 @@ def scoped_tiers(groups, extract):
                              functions=local_tiers(funcs.total(), funcs["candidate"]),
                              assembly=local_tiers(sites.total(), sites.total() - sites["PrivAsmTCB"]
                                                  - sites["emptyMemoryClobber"]))
+        results[name]["functions"]["ConditionallyMachineVerified"] = data.get("verified", 0)
         results[name]["callbr_partition"] = callbr_partition(sites, data["later"], data["later_debt"])
     if sum(g["units"] for g in results.values()) != extract["tus_parsed"]:
         raise ValueError("incomplete compilation unit partition")
@@ -314,6 +375,9 @@ def main():
         runs.append(json.loads((work / f"flow-{name}.log").read_text().splitlines()[-1]))
     subprocess.run([*solve, "asm", work / "sites.jsonl", "--json", work / "asm.json",
                     "--mapping", work / "asm-index.jsonl"], cwd=ROOT, check=True)
+    verified = machine_replay(work, build, pack, args.lock)
+    if graph_digest != digest(work / "graph.jsonl"):
+        raise ValueError("Flow graph changed during machine replay")
     extract = json.loads((work / "extract.json").read_text())
     driver = transaction(src, build, work, args.driver_pack.resolve()) if args.driver_pack else None
     asm = json.loads((work / "asm.json").read_text())
@@ -323,7 +387,11 @@ def main():
         raise ValueError("build or rules changed during replay")
     report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
                   graph_sha256=graph_digest,
-                  tiers=coverage(work, extract, *runs, units), flow_cold=runs[0], flow_warm=runs[1],
+                  tiers=coverage(work, extract, *runs, units, verified),
+                  flow_machine=dict(theorem="Solver.EndToEnd.Flow.verified",
+                                    property="block resource balance and exclusions",
+                                    residual=["binaryBinding", "softwareContract"]),
+                  flow_cold=runs[0], flow_warm=runs[1],
                   atomic_ops=extract["atomic_ops"], atomic_opcodes=atomic_counts(extract),
                   assembly=ledger(work, extract, asm, units), scopes=scoped_tiers(groups, extract),
                   elapsed_seconds=round(time.monotonic() - started, 2),
@@ -333,6 +401,9 @@ def main():
         if key in report["assembly"] and combined != report["assembly"][key]:
             raise ValueError(f"subsystem totals disagree for {key}")
         report["assembly"][key] = combined
+    for tier, total in report["tiers"].items():
+        if sum(scope["functions"][tier] for scope in report["scopes"].values()) != total:
+            raise ValueError(f"subsystem function totals disagree for {tier}")
     report["ir"] = check_snapshot(work, original, extract)
     check_partitions(report)
     check_locked(report, extract)

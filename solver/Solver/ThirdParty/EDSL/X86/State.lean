@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 Vendored from https://github.com/Irvinwop/eDieSeL (commit da86efb).
 Namespace relocated under `Solver.ThirdParty.EDSL`; standalone `#audit_edsl`
 invocations removed in favor of Leancc's repository-wide `AxiomGate`.
-See THIRD_PARTY_LICENSES.md and NOTICE for attribution and license text.
+See THIRD_PARTY_NOTICES.md and NOTICE for attribution and license text.
 -/
 
 namespace EDSL.X86

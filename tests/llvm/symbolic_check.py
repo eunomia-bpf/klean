@@ -14,9 +14,69 @@ work.mkdir(parents=True, exist_ok=True)
 out = StringIO()
 out.write("""import Solver.Llvm.Symbolic
 import EnvSpec.Asm
+import Solver.Llvm.Symbolic.Transmit
 open Klean.Llvm Klean.Llvm.Symbolic
 set_option maxRecDepth 8192
 set_option maxHeartbeats 2000000
+open Solver.Core Solver.Machine Klean.Llvm.Effect.Hardware
+open Klean.Llvm.Symbolic.Transmit
+
+abbrev cfg : DeviceConfig := ⟨"test", [], 16, 31, true, false, 0, true, false, false⟩
+def route : Binding where
+  locate _ ptr _ := if ptr == ptrOf 1 0 then some ⟨32⟩ else none
+  decode _ := none
+
+-- Two devices use the same ID. One sees a stale entry and the other walks.
+abbrev lo : Transfer := ⟨1, 7, ⟨16⟩, 80, none⟩
+abbrev hi : Transfer := ⟨2, 7, ⟨17⟩, 81, none⟩
+def pins : IommuState where
+  domains := fun _ => some 3
+  translations := fun _ v => if v.addr == 17 then some ⟨81,true,false⟩ else some ⟨91,true,false⟩
+  iotlb := fun dev v => if dev == 1 && v.addr == 16 then some ⟨80,true,false⟩ else none
+  outstanding := []
+
+abbrev producer (p : Platform) (s : System p cfg.spec) (f : Fn) (args : List Word)
+    (choice : Word := 0) : System p cfg.spec :=
+  { s with
+    cpus := fun c => { s.cpus c with
+      control := (Effect.enter f (ptrOf 1 0 :: args)
+        {mem := Mem.empty, choices := fun _ => choice}).getD (.faulted "entry")
+      tlb := fun _ => none }
+    memorySys := {s.memorySys with tables := fun _ v => some (v.addr + 48), poison := fun _ => true}
+    devices := fun _ => cfg.initial
+    iommu := pins }
+
+def base : Platform := ⟨.custom "test",.sequential,Unit,Unit,Unit,Unit,Unit,Unit,Unit,Unit,Unit⟩
+def initial : System base cfg.spec where
+  cpus := fun _ => ⟨(), .halted (.word 0), fun _ => none, ()⟩
+  memory := fun _ => 0
+  memorySys := ⟨fun _ _ => none, fun _ => [], fun _ => false, fun _ => false⟩
+  devices := fun _ => cfg.initial
+  irq := []
+  iommu := pins
+  bus := fun _ => []
+
+def agrees (fn : Fn) (args : List Word) (low high : UInt8) : Bool := Id.run do
+  let some (_, t) := Ram.run base cfg.spec route 0 32 (producer base initial fn args)
+    | return false
+  return payload t.memory t.memorySys.poison [(lo,low),(hi,high)]
+
+def order : Trace := [.vis (.iommuInvalidate 1 none), DMA.Transmit.done hi,
+  .vis (.memWrite 0 .normal 81 2 0 .none), DMA.Transmit.done lo]
+def checkReads (tr : Trace) (q : List Transfer := [hi,lo]) :=
+  [lo,hi].all (DMA.Transmit.check q tr)
+#guard checkReads order
+#guard !checkReads (order.drop 2)
+#guard !checkReads (.vis (.memWrite 0 .normal 79 2 0 .none) :: order)
+#guard !checkReads (.vis (.dmaWrite 3 20 81 1) :: order)
+#guard !checkReads order [lo,hi,{hi with dev := 3, payload := some 0}]
+#guard !checkReads [DMA.Transmit.done lo, DMA.Transmit.done lo]
+#guard !payload (fun _ => 0) (fun pa => pa == hi.pa) [(lo,0),(hi,0)]
+#guard (DMA.Transmit.pin cfg.spec (fun _ => cfg.initial) pins [lo,lo]).isNone
+#guard (DMA.Transmit.pin cfg.spec (fun _ => cfg.initial) (pins.invalidate 1 none) [lo]).isNone
+#guard (DMA.Transmit.pin cfg.spec (fun _ => cfg.initial) pins [{lo with pa := 91}]).isNone
+#guard (DMA.Transmit.pin cfg.spec (fun _ => {cfg.initial with active := false}) pins [lo]).isNone
+
 """)
 
 
@@ -33,6 +93,14 @@ def check(name, args, post, init="(fun _ => {mem := Mem.empty})"):
 # Each table supplies C and BitVec operations. No SSA names, block labels or
 # manual stepping enter the specifications.
 operations = [(3, "^", "^^^"), (17, "&", "&&&"), (251, "|", "|||"), (1021, "^", "^^^")]
+
+
+def expected(key, lhs, rhs):
+    arms = "".join(f"if {key}.toNat = {k} then ({rhs} {op} {lhs}).toNat else "
+                   for k, _, op in operations)
+    return f"{arms}({rhs} + {lhs}).toNat"
+
+
 observations = 0
 for w, ty in [(32, "unsigned"), (64, "unsigned long long")]:
     cases = "".join(f"case {key}: return a {op} b;\n" for key, op, _ in operations)
@@ -45,16 +113,24 @@ for w, ty in [(32, "unsigned"), (64, "unsigned long long")]:
     switch (op) {{ {cases} default: return a + b; }}
 }}
 {linkage}
+void publish{w}({ty} *dst, {ty} op, {ty} a, {ty} b) {{
+    *dst = dispatch{w}(op, a, b);
+}}
+{linkage}
 int widen{w}({ty} op, signed char a, unsigned char b) {{
     return op < 19 ? a : b;
 }}
 """)
     ir = subprocess.check_output(["clang", "-O1", "-S", "-emit-llvm", source, "-o", "-"], text=True)
     emit(ir)
-    expected = "".join(f"if i.1.toNat = {k} then (i.2.2 {op} i.2.1).toNat else "
-                       for k, _, op in operations)
+
     args = f"(fun i : BitVec {w} × BitVec {w} × BitVec {w} => [i.1.toNat,i.2.1.toNat,i.2.2.toNat])"
-    check(f"dispatch{w}", args, f"fun i _ x => x = .word ({expected}(i.2.2 + i.2.1).toNat)")
+    check(f"dispatch{w}", args, f"fun i _ x => x = .word ({expected('i.1', 'i.2.1', 'i.2.2')})")
+    out.write(f"""example (p : Platform) (s : System p cfg.spec) (op a b : BitVec {w}) :
+    Produces p cfg.spec route 0 32 (producer p s fn_publish{w} [op.toNat,a.toNat,b.toNat])
+      (let v := {expected('op', 'a', 'b')}
+       [(lo,v.toUInt8), (hi,(v / 256).toUInt8)]) (fun _ _ _ => True) := by llvm_transmit
+""")
     check(f"widen{w}", f"(fun i : BitVec {w} × BitVec 8 × BitVec 8 => "
           "[i.1.toNat,i.2.1.toNat,i.2.2.toNat])",
           "fun i _ x => x = .word (if i.1.toNat < 19 then (i.2.1.signExtend 32).toNat "
@@ -85,18 +161,89 @@ entry:
         check(name, args, "fun _ _ x => x = .word 0",
               "(fun i => {mem := Mem.empty, choices := fun _ => i.1.toNat})")
 
-    so = work / f"family{w}.so"
-    subprocess.run(["clang", "-shared", "-fPIC", "-O2", source, "-o", so], check=True)
-    native = getattr(ctypes.CDLL(str(so)), f"dispatch{w}")
-    native.restype = getattr(ctypes, f"c_uint{w}")
-    native.argtypes = [native.restype] * 3
-    for op in [k for k, _, _ in operations] + [0, 2**w - 1]:
-        for a, b in [(0, 1), (2**w - 1, 2), (12345, 65432)]:
-            out.write(f"""#guard (((Symbolic.summarize fn_dispatch{w} 8
+        emit(f"""define void @send_{flag}{w}(ptr %dst, i{w} %x) {{
+entry:
+  %v = add {flag} i{w} %x, 1
+  %f = freeze i{w} %v
+  store i{w} %f, ptr %dst
+  ret void
+}}
+""")
+        limit = (1 << (w - (flag == "nsw"))) - 1
+        out.write(f"""example (p : Platform) (s : System p cfg.spec) (x k : BitVec {w}) :
+    Produces p cfg.spec route 0 16 (producer p s fn_send_{flag}{w} [x.toNat] k.toNat)
+      (let v := if x.toNat = {limit} then k.toNat else (x + 1).toNat
+       [(lo,v.toUInt8), (hi,(v / 256).toUInt8)]) (fun _ _ _ => True) := by llvm_transmit
+""")
+
+    for opt in ("-O0", "-O2"):
+        so = work / f"family{w}{opt}.so"
+        subprocess.run(["clang", "-shared", "-fPIC", opt, source, "-o", so], check=True)
+        library = ctypes.CDLL(str(so))
+        word = getattr(ctypes, f"c_uint{w}")
+        native = getattr(library, f"dispatch{w}")
+        native.restype = word
+        native.argtypes = [word] * 3
+        send = getattr(library, f"publish{w}")
+        send.restype = None
+        send.argtypes = [ctypes.POINTER(word), word, word, word]
+        for op in [k for k, _, _ in operations] + [0, 2**w - 1]:
+            for a, b in [(0, 1), (2**w - 1, 2), (12345, 65432)]:
+                dst = word()
+                send(ctypes.byref(dst), op, a, b)
+                low, high = bytes(dst)[:2]
+                out.write(f"""#guard (((Symbolic.summarize fn_dispatch{w} 8
   (fun _ => [{op},{a},{b}]) (fun _ => {{mem := Mem.empty}})).eval ()).map Prod.snd)
   == some (.word {native(op, a, b)})
+#guard agrees fn_publish{w} [{op},{a},{b}] {low} {high}
 """)
-            observations += 1
+                observations += 1
+
+# Lookalikes and non-scalar overloads must stay outside local execution.
+call = "%r = call { i32, i1 } @llvm.smul.with.overflow.i32(i32 %x, i32 %y)"
+for invalid in [call.replace("i32(", "i16("), call.replace("@llvm", "@other"),
+                call.replace("i32 %y", "i16 %y"), call.replace("i32", "<2 x i32>"),
+                call + ' [ "deopt"(i32 0) ]']:
+    assert "Instr.checked" not in K.emit_insn(K.parse_one_insn(invalid))
+fields = [K.parse_one_insn(f"%v = extractvalue {{ i32, i1 }} %r, {idx}") for idx in (0, 1, 2)]
+assert K.canon_insn(fields[0], str) != K.canon_insn(fields[1], str)
+assert "Instr.extram" in K.emit_insn(fields[2])
+
+# Overflow is a defined bit even when the wrapped field is used on that
+# edge. Freeze a poisoned projection with an arbitrary dynamic choice.
+for w in (7, 32, 64):
+    ty = f"{{ i{w}, i1 }}"
+    for signed in ("s", "u"):
+        for op, symbol in [("add", "+"), ("sub", "-"), ("mul", "*")]:
+            name = f"wrap_{signed}{op}{w}"
+            emit(f"""define i{w} @{name}(i{w} %x, i{w} %y) {{
+entry:
+  %pair = call {ty} @llvm.{signed}{op}.with.overflow.i{w}(i{w} %x, i{w} %y)
+  %failed = extractvalue {ty} %pair, 1
+  br i1 %failed, label %wrap, label %ok
+wrap:
+  %value = extractvalue {ty} %pair, 0
+  ret i{w} %value
+ok:
+  ret i{w} 0
+}}
+""")
+            check(name, f"(fun i : BitVec {w} × BitVec {w} => [i.1.toNat,i.2.toNat])",
+                  f"fun i _ x => x = .word (if i.1.{signed}{op}Overflow i.2 "
+                  f"then (i.1 {symbol} i.2).toNat else 0)")
+    for idx, bits in enumerate((w, 1)):
+        name = f"freeze_field{idx}_{w}"
+        emit(f"""define i{bits} @{name}(i{w} %x) {{
+entry:
+  %pair = call {ty} @llvm.uadd.with.overflow.i{w}(i{w} %x, i{w} poison)
+  %value = extractvalue {ty} %pair, {idx}
+  %frozen = freeze i{bits} %value
+  ret i{bits} %frozen
+}}
+""")
+        check(name, f"(fun i : BitVec {w} × BitVec {bits} => [i.1.toNat])",
+              "fun i _ x => x = .word i.2.toNat",
+              "(fun i => {mem := Mem.empty, choices := fun _ => i.2.toNat})")
 
 # Exercise typed aggregate GEP even on compilers that emit byte GEPs.
 layout = 'target datalayout = "e-i64:64"\n'
@@ -139,4 +286,4 @@ out.write("""#guard ((dispatch (fun _ : Unit => none)
 proof = work / "Families.lean"
 proof.write_text(out.getvalue())
 subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
-print(f"Symbolic path families passed, {observations} native Clang observations agree")
+print(f"Symbolic path families passed, {observations} scalar and {observations} buffer observations agree with Clang")

@@ -1,3 +1,5 @@
+import Solver.Isa.Syscall
+import Solver.Isa.Jit.Body
 import Solver.Isa.Dispatch
 import Solver.Isa.Bytes
 import Std.Data.HashMap.Lemmas
@@ -117,21 +119,56 @@ def Implements (vm : CpuRule Q) (rel : Snapshot V → CpuState Q → Prop) (f : 
     ∃ q', vm i q (row.label i) q' ∧
       rel (((b.effect row.op s).apply (b.observe s)).project regs mem) q'
 
+theorem vmStep (checked : b.Checked table) (vm : CpuRule Q) (rel : Snapshot V → CpuState Q → Prop)
+    (matchesVM : ∀ f, b.Implements table regs mem vm rel f)
+    {s : MachineState P} {u : MachineState Q} {i : CpuId} {l : Label} {d : CpuState P}
+    (linked : ∀ j, rel (b.project regs mem (s.cpus j).arch) (u.cpus j))
+    (step : b.actual table i (s.cpus i) l d) :
+    ∃ q, vm i (u.cpus i) l q ∧
+      ∀ j, rel (b.project regs mem ((replaceCpu s i d).cpus j).arch) ((replaceCpu u i q).cpus j) := by
+  obtain ⟨row, h, rfl, _, _, _, _, eq⟩ := b.sound table checked i _ _ _ step
+  obtain ⟨q, hq, link⟩ := matchesVM _ i _ row _ rfl h (linked i)
+  refine ⟨q, hq, ?_⟩
+  intro j
+  by_cases hj : j = i
+  · subst j
+    simpa only [replaceCpu, ite_true, project, eq] using link
+  · simpa only [replaceCpu, ite_eq_right hj] using linked j
+
 def vmSim (checked : b.Checked table) (vm : CpuRule Q) (rel : Snapshot V → CpuState Q → Prop)
     (matchesVM : ∀ f, b.Implements table regs mem vm rel f) :
     ForwardSim (CpuRule.machine (b.actual table)) (CpuRule.machine vm) some where
   rel s t := ∀ i, rel (b.project regs mem (s.cpus i).arch) (t.cpus i)
   sim := by
     rintro s l _ t linked ⟨i, d, step, rfl⟩
-    obtain ⟨row, h, rfl, _, _, _, _, eq⟩ := b.sound table checked i _ _ _ step
-    obtain ⟨q, hq, link⟩ := matchesVM _ i _ row _ rfl h (linked i)
-    refine ⟨replaceCpu t i q, Steps.single (M := CpuRule.machine vm) (l := row.label i)
-      ⟨i, q, hq, rfl⟩, ?_⟩
-    intro j
-    by_cases hj : j = i
-    · subst j
-      simpa only [replaceCpu, ite_true, project, eq] using link
-    · simpa only [replaceCpu, ite_eq_right hj] using linked j
+    obtain ⟨q, hq, link⟩ := b.vmStep table regs mem checked vm rel matchesVM linked step
+    exact ⟨replaceCpu t i q, .single (M := CpuRule.machine vm) (l := l) ⟨i, q, hq, rfl⟩, link⟩
+
+/-- Relate mixed executions without hiding hardware events. A guest
+supplies one rule per scalar family and a separate transfer for the
+environment. The shared frame can relate queues and translations on
+platforms with different CPU state types. -/
+def interleavedVmSim (checked : b.Checked table) (vm : CpuRule Q)
+    (rel : Snapshot V → CpuState Q → Prop)
+    (matchesVM : ∀ f, b.Implements table regs mem vm rel f)
+    (host : MachineSemantics P) (guest : MachineSemantics Q)
+    (frame : MachineState P → MachineState Q → Prop)
+    (localFrame : ∀ s u i a d l, frame s u → vm i (u.cpus i) l d →
+      frame (replaceCpu s i { s.cpus i with arch := a }) (replaceCpu u i d))
+    (external : ∀ s l t u, frame s u →
+      (∀ i, rel (b.project regs mem (s.cpus i).arch) (u.cpus i)) → host.step s l t →
+      ∃ v, guest.step u l v ∧ frame t v ∧
+        ∀ i, rel (b.project regs mem (t.cpus i).arch) (v.cpus i)) :
+    ForwardSim (CpuRule.interleave (b.actual table) host) (CpuRule.interleave vm guest) some where
+  rel s u := frame s u ∧ ∀ i, rel (b.project regs mem (s.cpus i).arch) (u.cpus i)
+  sim := by
+    rintro s l t u ⟨fr, link⟩ (⟨i, d, step, rfl⟩ | env)
+    · obtain ⟨q, hq, next⟩ := b.vmStep table regs mem checked vm rel matchesVM link step
+      obtain ⟨_, _, _, rfl⟩ := step
+      exact ⟨replaceCpu u i q, .single (M := CpuRule.interleave vm guest) (l := l)
+        (Or.inl ⟨i, q, hq, rfl⟩), localFrame _ _ _ _ _ _ fr hq, next⟩
+    · obtain ⟨v, hv, next⟩ := external s l t u fr link env
+      exact ⟨v, .single (M := CpuRule.interleave vm guest) (l := l) (Or.inr hv), next⟩
 
 /-- A guest operation ends at the first marked row. Intermediate PCs,
 including taken branches, come from actual execution. A missing row or a
@@ -496,3 +533,126 @@ theorem table_replay (table : Lookup P) {vm : CpuRule Q} {rel : CpuState P → C
   replay transfer (CpuRule.refine_steps (Dispatch.refine table) path) start
 
 end Solver.Isa.Jit.Block
+
+namespace Solver.Isa.Jit.Continuation
+open Solver.Core Solver.Isa.Dispatch EnvSpec
+
+variable {p q : Platform} {ι family : Type}
+
+/-- A target supplies a PC map and a family classifier. Lowering supplies
+verified native rows. No callee names or calling convention are fixed. -/
+structure Program (p : Platform) (ι family : Type) where
+  atPC : Word → Option ι
+  classify : ι → family
+  lower : ι → Row p
+
+namespace Program
+variable (prog : Program p ι family) (k : Link p)
+
+def table : FamilyTable p := fun pc => (prog.atPC pc).map prog.lower
+
+/-- Each family proves transfer from the calculated update. The guest must
+take a matching step, preserving the complete event including barriers. -/
+def Implements (vm : MachineSemantics q) (rel : MachineState p → MachineState q → Prop)
+    (f : family) : Prop :=
+  ∀ i (s : MachineState p) v op, prog.classify op = f →
+    prog.atPC (k.pc (s.cpus i).arch) = some op → (prog.lower op).ready (s.cpus i).arch →
+    rel s v → ∃ w, vm.step v ((prog.lower op).label i (s.cpus i).arch) w ∧
+      rel (Link.put (prog.lower op) i s) w
+
+/-- Interference can change guest state. The environment must supply a
+matching event and re-establish the same relation. -/
+def guest (env : MachineSemantics p) (vm : MachineSemantics q)
+    (rel : MachineState p → MachineState q → Prop)
+    (transfer : ∀ f, prog.Implements k vm rel f)
+    (external : ∀ s l t v, env.step s l t → rel s v → ∃ w, vm.step v l w ∧ rel t w) :
+    ForwardSim (k.machine prog.table env) vm some where
+  rel := rel
+  sim := by
+    rintro s l t v h (⟨i, d, ⟨e, found, step⟩, rfl⟩ | other)
+    · unfold Link.lookup table at found
+      obtain ⟨r, selected, rfl⟩ := Option.map_eq_some_iff.mp found
+      obtain ⟨op, pc, rfl⟩ := Option.map_eq_some_iff.mp selected
+      obtain ⟨ready, rfl, rfl⟩ := (prog.lower op).entry.sound _ _ _ _ step
+      obtain ⟨w, run, post⟩ := transfer _ i s v op rfl pc ready h
+      exact ⟨w, Steps.single run, post⟩
+    · obtain ⟨w, run, post⟩ := external s l t v other h
+      exact ⟨w, Steps.single run, post⟩
+
+theorem completed (env : MachineSemantics p) (vm : MachineSemantics q)
+    (rel : MachineState p → MachineState q → Prop)
+    (transfer : ∀ f, prog.Implements k vm rel f)
+    (external : ∀ s l t v, env.step s l t → rel s v → ∃ w, vm.step v l w ∧ rel t w)
+    (site : Asm.Site) (i : CpuId) {s t : MachineState p} {tr : Trace} {v : MachineState q}
+    (init : rel s v) (first : prog.table (k.pc (s.cpus i).arch) = some k.call)
+    (start : k.call.ready (s.cpus i).arch)
+    (body : Steps (k.machine prog.table env) (Link.put k.call i s) tr t)
+    (last : prog.table (k.pc (t.cpus i).arch) = some k.exit)
+    (done : k.exit.ready (t.cpus i).arch)
+    (link : k.saved (t.cpus i).arch = k.saved ((Link.put k.call i s).cpus i).arch) :
+    let u := Link.put k.exit i t
+    k.pc (u.cpus i).arch = k.next (s.cpus i).arch ∧
+    ∃ w, Steps (marked vm site i) v
+      (k.call.label i (s.cpus i).arch :: (tr ++ siteTrace site i (k.exit.label i (t.cpus i).arch))) w ∧
+      rel u w := by
+  obtain ⟨path, pc, _⟩ := k.replay prog.table env site i first start body last done link
+  have identity (ls : Trace) : mapTrace some ls = ls := by
+    induction ls <;> simp_all only [mapTrace]
+  obtain ⟨w, run, post⟩ :=
+    (markedSimAcross (prog.guest k env vm rel transfer external) site i).sound_steps path (s₂ := v) init
+  rw [identity] at run
+  exact ⟨pc, w, run, post⟩
+
+end Program
+
+namespace X64
+open Solver.Machine.Arch.X86 _root_.X86
+
+inductive Family where
+  | alu64Reg | alu64Imm | alu32 | load | store | branch | jump | call | exit
+
+inductive Instruction where
+  | body (code : Code) (site : Asm.Site)
+  | call (disp : BitVec 32)
+  | exit
+
+/-- The relative displacement is attached to the call site. Near returns
+are shared between all callers. Use Dispatch.interior on nonfinal rows
+of a multi-instruction template. -/
+def program (p : Platform) (atPC : Word → Option Instruction) :
+    Program (platform p) Instruction Family where
+  atPC := atPC
+  classify
+    | .body (.alu true _ (.pair ..)) _ => .alu64Reg
+    | .body (.alu true _ (.accumulator ..)) _ => .alu64Imm
+    | .body (.alu false ..) _ => .alu32
+    | .body (.slot true ..) _ => .load
+    | .body (.slot false ..) _ => .store
+    | .body (.branch none _) _ => .jump
+    | .body (.branch (some _) _) _ => .branch
+    | .call _ => .call
+    | .exit => .exit
+  lower
+    | .body c site => c.bind p site
+    | .call d => (direct p d).call
+    | .exit => nearReturn p
+
+abbrev RegMap (V : Type) := V → GPR
+abbrev MemRel := Word → Word → Prop
+
+/-- Byte relations need not be injective. Every related address must
+avoid the write footprint, including aliases of a protected guest byte. -/
+theorem mapped {V : Type} (p : Platform) (regs : RegMap V) (mem : MemRel)
+    (c : Code) (site : Asm.Site) (a : State) (v : V) (x : Word)
+    (ready : (c.bind p site).ready a)
+    (reg : c.dst ≠ some (regs v))
+    (safe : ∀ y, mem x y → y ∉ Code.writes a.isa c) (y : Word) (hy : mem x y) :
+    let b : State := (c.bind p site).run a
+    b.isa.regs.get (regs v) = a.isa.regs.get (regs v) ∧
+    b.isa.mem.read y = a.isa.mem.read y ∧ b.shadow = false ∧ irqEnabled b = irqEnabled a := by
+  rw [(c.bind p site).correct a ready]
+  obtain ⟨hr, hm⟩ := c.preserved _ _ _ reg (safe y hy)
+  exact ⟨hr, hm, rfl, rfl⟩
+
+end X64
+end Solver.Isa.Jit.Continuation

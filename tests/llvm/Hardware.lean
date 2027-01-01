@@ -17,6 +17,10 @@ private def exercise (cfg : DeviceConfig) : Option Bool := do
   let (posted, q) ← Bus.issue d cfg.initial [] write
   guard ((Bus.issue d posted q read).isNone && (Bus.issue d posted [] { read with width := 1 }).isNone)
   guard ((posted : Bank).value .mmio 64 == 255)
+  let (_, pair) ← Bus.issue d posted q { write with value := 48 }
+  let drained : Bank := Bus.drain d posted pair
+  guard (drained.value .mmio 64 == 192)
+  guard (Bus.issue d drained [] read).isNone
   let (s, q') ← Bus.flush d posted q
   let (cleared, _) ← Bus.issue d s q' read
   guard ((cleared : Bank).value .mmio 64 == 0)
@@ -68,6 +72,26 @@ private def replay : Option Scalar := do
 #guard evalBinary .udiv {} 8 (.word 7) .poison == none
 #guard (finish { mem := Mem.empty } .void (.cbr .poison "a" "b")).isNone
 #guard (applyInstr { mem := Mem.empty } none (.load (.i 8) .poison 1)).isNone
+
+#guard (Reversal.parse "llvm.bswap.i24").isNone
+#guard (Reversal.parse "llvm.bitreverse.v2i32").isNone
+#guard (Reversal.parse "llvm.bitreverse.i0").isNone
+#guard intrinsic "llvm.bswap.i16" [0x123456] == some 0x5634
+#guard intrinsic "llvm.bitreverse.i32" [1] == some 2147483648
+
+-- Distinguish deferred poison from a defined zero before freeze.
+private def reversePoison : Option Scalar := do
+  let r : Rt := { mem := Mem.empty, choices := fun _ => 0x12345 }
+  let body : List Stmt := [
+    ⟨some "a", .binop .add { nuw := true } 16 (.int 16 65535) (.int 16 1)⟩,
+    ⟨some "b", .call ⟨.fn "llvm.bswap.i16", [.reg "a"], some (.i 16), false⟩⟩,
+    ⟨some "c", .call ⟨.fn "llvm.bitreverse.i16", [.reg "b"], some (.i 16), false⟩⟩,
+    ⟨some "d", .freeze (.i 16) (.reg "c")⟩]
+  let t ← Effect.runInternal r body
+  guard (t.get "b" == some .poison && t.get "c" == some .poison && t.cursor == 1)
+  t.get "d"
+
+#guard reversePoison == some (.word 0x2345)
 
 private def loadResponse : Bool := Id.run do
   let block : Block := ⟨"entry", [⟨some "v", .load (.i 8) (.arg 0) 1⟩], .ret (some (.reg "v"))⟩
@@ -177,6 +201,52 @@ private def pending (cfg : DeviceConfig) : System base cfg.spec :=
   let s := initial cfg.spec 91 reading
   { s with iommu := { (s.iommu : IommuState) with
       outstanding := [⟨3, 1, ⟨17⟩, 91, some 99⟩] } }
+
+private def decodeStatus : List Stmt := [
+  ⟨some "y", .call ⟨.fn "llvm.bswap.i16", [.reg "x"], some (.i 16), false⟩⟩,
+  ⟨some "z", .call ⟨.fn "llvm.bitreverse.i16", [.reg "y"], some (.i 16), false⟩⟩]
+
+-- A two-byte readback through stale TLB hits drains two posted writes,
+-- then clears the register. The same device still pins a DMA write.
+example (cfg : DeviceConfig) (ok : cfg.validBank = true)
+    (r : Register) (mmio : r.space = .mmio) (addr : r.address = 64) (width : r.width = 2)
+    (det : r.nondeterministic = false) (clear : r.r2c = true)
+    (found : cfg.registers.find? (fun x =>
+      x.address == r.address && x.space == r.space && x.width == r.width) = some r)
+    (valid : Bus.Valid cfg cfg.initial [(r, 15), (r, 48)])
+    (w1c : r.w1c = true) (reset : cfg.initial.value .mmio 64 = 255) :
+    let f := start (⟨some "x", .load (.i 16) (.arg 0) 2⟩ :: decodeStatus)
+    let s : System base cfg.spec := { initial cfg.spec 64 f with
+      iommu := (pending cfg).iommu, bus := fun _ => [(r, 15), (r, 48)] }
+    ∃ t, Steps (machine base cfg.spec binding) s
+      [.tau, .tau, .vis (.mmioRead 0 3 64 2 192), .tau, .tau] t ∧
+      (t.devices 3 : Bank).value .mmio 64 = 0 ∧ t.bus 3 = [] ∧
+      t.iommu.outstanding = [⟨3, 1, ⟨17⟩, 91, some 99⟩] ∧
+      ∃ g : Effect.Frame, (t.cpus 0).control = .running g ∧ g.rt.get "z" = some (.word 3) := by
+  intro f s
+  have route : routed (p := base) (d := cfg.spec) binding s 0 r.address r.width (some 3) = true := by
+    rw [addr, width]; rfl
+  obtain ⟨t, path, pc, empty, bank, io, _⟩ := mmio_readback (p := base) (cfg := cfg)
+    (s := s) (f := f) (rest := decodeStatus) (name := some "x") (bits := 16)
+    (ptr := .arg 0) (align := 2) rfl rfl route mmio det found ok valid
+  have val : (Bus.drain cfg.spec (s.devices 3) (s.bus 3) : Bank).value r.space r.address = 192 := by
+    change (Bus.drain cfg.spec cfg.initial [(r, 15), (r, 48)] : Bank).value r.space r.address = 192
+    simp [Bus.drain, DeviceConfig.spec, DeviceConfig.write, DeviceConfig.put, w1c, mmio, addr, reset]
+    rfl
+  rw [val, addr, width] at path
+  rw [val] at pc
+  let loaded := f.rt.set "x" (.word 192)
+  let after := (loaded.set "y" (.word 0xc000)).set "z" (.word 3)
+  have localRun := internal_steps (p := base) (d := cfg.spec) binding t 0
+    { f with rt := loaded } decodeStatus [] (t := after) pc rfl
+  refine ⟨_, path.trans localRun, ?_, empty, ?_,
+    { f with rt := after, block := { f.block with body := [] } }, ?_, rfl⟩
+  · change (t.devices 3 : Bank).value .mmio 64 = 0
+    rw [bank]
+    simp [clear, DeviceConfig.put, mmio, addr]
+  · change t.iommu.outstanding = _
+    rw [io]; rfl
+  · simp [Effect.setControl, Effect.resume]
 
 -- Even a full shootdown cannot substitute for draining a pending write.
 example (cfg : DeviceConfig) :

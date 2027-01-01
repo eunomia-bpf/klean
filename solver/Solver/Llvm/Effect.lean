@@ -40,7 +40,7 @@ def privatePtr (r : Rt) (ptr : Val) : Bool :=
 def internal (r : Rt) : Instr → Bool
   | .load (.i _) ptr _ | .store (.i _) ptr _ _ => privatePtr r ptr
   | .load .. | .store .. => false
-  | .call c => (countCall c).isSome
+  | .call c => (countCall c).isSome || (reversalCall c).isSome
   | _ => true
 
 def access {α : Type} (resolve : Rt → Word → Nat → Option α) (r : Rt) (ty : Ty) (ptr : Val) :
@@ -472,6 +472,99 @@ theorem hardware_steps {s u : System p d} {tr} (b : Binding)
   induction run with
   | refl => exact .refl _
   | step h _ ih => exact .step (.hardware h) ih
+
+/-- Routing entails both the absence of a pending walk and the exact
+load request emitted by the scalar continuation. -/
+theorem routed_load {b : Binding} {s : System p d} {c pa w dev} {f : Frame}
+    {name bits ptr align rest}
+    (pc : (s.cpus c).control = .running f)
+    (body : f.block.body = ⟨name, .load (.i bits) ptr align⟩ :: rest)
+    (route : routed (p := p) (d := d) b s c pa w dev = true) :
+    Ready (p := p) (d := d) b s c ∧
+    ∃ k, next (resolve b s c) f = .vis (.load .normal pa w .none) k ∧
+      ∀ x : UInt64, k (.word x) =
+        resume f rest (f.rt.bindResult name (.word (maskU bits x.toNat))) := by
+  obtain ⟨v, op, hit, _⟩ := routed_hit route
+  rw [pc] at op
+  simp only [operand, body] at op
+  obtain ⟨shared, load⟩ := resolve_hit (p := p) (d := d) (s := s) (c := c) op hit
+  refine ⟨routed_ready route, ?_⟩
+  simp only [next, body, internal, shared, Bool.false_eq_true, ↓reduceIte, load]
+  exact ⟨_, rfl, fun _ => rfl⟩
+
+/-- Every successful LLVM read of this register requires a full route
+and an empty queue. The event carries the value before read-to-clear. -/
+theorem mmio_read_observed {cfg : DeviceConfig} {b : Binding} {s t : System p cfg.spec}
+    {c dev v} {r : Register}
+    (mmio : r.space = .mmio) (det : r.nondeterministic = false)
+    (found : cfg.registers.find? (fun x =>
+      x.address == r.address && x.space == r.space && x.width == r.width) = some r)
+    (step : Step (DMA.platform p cfg.spec) (resolve b s c) (Handle p cfg.spec b) c s
+      (.vis (.mmioRead c dev r.address r.width v)) t) :
+    routed (p := p) (d := cfg.spec) b s c r.address r.width (some dev) = true ∧
+    s.bus dev = [] ∧ t.bus dev = [] ∧ v = (s.devices dev : Bank).value r.space r.address ∧
+    t.devices dev = (if r.r2c then DeviceConfig.put (s.devices dev) r 0 else s.devices dev) := by
+  generalize eq : Label.vis (.mmioRead c dev r.address r.width v) = l at step
+  cases step with
+  | tau | ret => contradiction
+  | vis u f req k res l pc next handled =>
+    cases handled with
+    | io =>
+      rename_i dev' a bank q space issue route
+      cases a with
+      | mk sp addr width val write =>
+        cases sp <;> cases write <;> simp [Bus.Access.event] at eq
+        obtain ⟨rfl, rfl, rfl, rfl⟩ := eq
+        rw [← mmio] at issue
+        obtain ⟨empty, _, sample, post, rfl⟩ := (Bus.read_iff cfg _ _ _ _ r _ found det).mp issue
+        refine ⟨route, empty, ?_, sample, ?_⟩
+        · simp [setControl, DMA.update]
+        · simp only [setControl, DMA.update, ↓reduceIte, eq_self]
+          exact post
+    | _ => simp at eq
+
+/-- A deterministic register can be read by draining the pending FIFO,
+sampling its resulting value, and resuming the LLVM load. The post-state
+includes the optional read-to-clear update. No DMA transaction is drained. -/
+theorem mmio_readback {cfg : DeviceConfig} {b : Binding} {s : System p cfg.spec}
+    {c dev : Nat} {f : Frame} {name bits ptr align rest} {r : Register}
+    (pc : (s.cpus c).control = .running f)
+    (body : f.block.body = ⟨name, .load (.i bits) ptr align⟩ :: rest)
+    (route : routed (p := p) (d := cfg.spec) b s c r.address r.width (some dev) = true)
+    (mmio : r.space = .mmio) (det : r.nondeterministic = false)
+    (found : cfg.registers.find? (fun x =>
+      x.address == r.address && x.space == r.space && x.width == r.width) = some r)
+    (ok : cfg.validBank = true)
+    (valid : Bus.Valid cfg (s.devices dev) (s.bus dev)) :
+    let bank : Bank := Bus.drain cfg.spec (s.devices dev) (s.bus dev)
+    let v := bank.value r.space r.address
+    ∃ t, Steps (machine p cfg.spec b) s
+      (List.replicate (s.bus dev).length .tau ++ [.vis (.mmioRead c dev r.address r.width v)]) t ∧
+      (t.cpus c).control = resume f rest (f.rt.bindResult name (.word (maskU bits v.toNat))) ∧
+      t.bus dev = [] ∧ t.devices dev = (if r.r2c then DeviceConfig.put bank r 0 else bank) ∧
+      t.iommu = s.iommu ∧ t.memory = s.memory := by
+  intro bank v
+  let u : System p cfg.spec := { s with devices := DMA.update s.devices dev bank
+                                        bus := DMA.update s.bus dev [] }
+  have path := hardware_steps (p := p) (d := cfg.spec) b
+    (DMA.flush_queue (base := platform p) (d := cfg.spec) s dev)
+  obtain ⟨ready, k, requestEq, reply⟩ := routed_load (p := p) (d := cfg.spec)
+    (s := u) (f := f) pc body route
+  have inv := Bus.drain_valid ok valid
+  have fits : r.fits v = true := inv r (List.mem_of_find?_eq_some found)
+  let t := if r.r2c then DeviceConfig.put bank r 0 else bank
+  have issue : Bus.issue cfg.spec (u.devices dev) (u.bus dev)
+      ⟨r.space, r.address, r.width, v, false⟩ = some (t, []) := by
+    apply (Bus.read_iff cfg _ _ _ _ r _ found det).mpr
+    simp [u, DMA.update, fits, v, t]
+  have step := Step.vis (p := DMA.platform p cfg.spec) (resolve := resolve b u c)
+    (handle := Handle p cfg.spec b) (c := c)
+    u _ f _ k _ _ pc requestEq
+    (.io u c dev ⟨r.space, r.address, r.width, v, false⟩ t [] mmio route issue)
+  rw [show Bus.Access.event ⟨r.space, r.address, r.width, v, false⟩ c dev =
+    .mmioRead c dev r.address r.width v by simp [Bus.Access.event, mmio]] at step
+  refine ⟨_, path.trans (.single (.cpu c ready step)), ?_, ?_, ?_, rfl, rfl⟩
+  all_goals simp [setControl, DMA.update, reply, t] <;> rfl
 
 /-- The same private computation can run before or after any finite raw
 hardware trace, with identical final state. This does not move a shared

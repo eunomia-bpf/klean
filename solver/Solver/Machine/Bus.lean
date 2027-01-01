@@ -36,6 +36,26 @@ def flush (d : DeviceSpec) (s : d.State) : Queue → Option (d.State × Queue)
   | [] => none
   | (r, v) :: rest => some (d.write s r v, rest)
 
+/-- Evaluate the pending FIFO in issue order. Each write sees the
+result of the previous one, including write-one-to-clear masks. -/
+def drain (d : DeviceSpec) (s : d.State) (q : Queue) : d.State :=
+  q.foldl (fun bank x => d.write bank x.1 x.2) s
+
+/-- A read cannot bypass even a single posted write. For a deterministic
+register the returned value must be the sample taken before clearing. -/
+theorem read_iff (cfg : DeviceConfig) (s t : Bank) (q q' : Queue) (r : Register)
+    (v : UInt64) (found : cfg.registers.find? (fun x =>
+      x.address == r.address && x.space == r.space && x.width == r.width) = some r)
+    (det : r.nondeterministic = false) :
+    issue cfg.spec s q ⟨r.space, r.address, r.width, v, false⟩ = some (t, q') ↔
+      q = [] ∧ r.fits v = true ∧ v = s.value r.space r.address ∧
+      t = (if r.r2c then DeviceConfig.put s r 0 else s) ∧ q' = [] := by
+  cases q <;> simp only [issue, DeviceConfig.spec, found, DeviceConfig.read, det,
+    guard, failure, Option.bind_eq_bind, Option.bind_some]
+  all_goals
+    split <;> simp_all
+  split <;> simp_all [@eq_comm Bank _ t, @eq_comm Queue _ q']
+
 theorem posted_invisible (d : DeviceSpec) (s : d.State) (q : Queue) (a : Access)
     (r : Register) (h : d.addressMap.find? (fun x =>
       x.address == a.addr && x.space == a.space && x.width == a.width) = some r)
@@ -119,5 +139,13 @@ theorem flush_valid (ok : cfg.validBank = true) (inv : Valid cfg s q)
     obtain ⟨mem, _, fit⟩ := inv.2 _ List.mem_cons_self
     exact ⟨DeviceConfig.write_invariant ok inv.1 mem fit,
       fun x hx => inv.2 x (List.mem_cons_of_mem _ hx)⟩
+
+theorem drain_valid (ok : cfg.validBank = true) (inv : Valid cfg s q) :
+    cfg.spec.invariant (drain cfg.spec s q) := by
+  induction q generalizing s with
+  | nil => exact inv.1
+  | cons x q ih =>
+    obtain ⟨r, v⟩ := x
+    exact ih (s := DeviceConfig.write s r v) (flush_valid ok inv rfl)
 
 end Solver.Machine.Bus

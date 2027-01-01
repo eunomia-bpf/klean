@@ -189,6 +189,36 @@ theorem control_frame {s t : State base d} {l} (h : Step base d s l t)
     simp only [update]
     split <;> simp_all
 
+/-- One possible schedule drains just this device, with one physical
+bus completion per pending write. No progress or fairness is assumed. -/
+theorem flush_queue (s : State base d) (dev : DeviceId) :
+    Steps (machine base d) s (List.replicate (s.bus dev).length .tau)
+      { s with devices := update s.devices dev (Bus.drain d (s.devices dev) (s.bus dev))
+               bus := update s.bus dev [] } := by
+  generalize eq : s.bus dev = q
+  induction q generalizing s with
+  | nil =>
+    have idUpdate {α : Type} (f : Nat → α) : update f dev (f dev) = f := by
+      funext i
+      by_cases h : i = dev <;> simp [update, h]
+    simp only [Bus.drain, List.foldl_nil, idUpdate]
+    rw [show update s.bus dev [] = s.bus by rw [← eq, idUpdate]]
+    exact .refl _
+  | cons x q ih =>
+    obtain ⟨r, v⟩ := x
+    let t := d.write (s.devices dev) r v
+    have flush : Bus.flush d (s.devices dev) (s.bus dev) = some (t, q) := by rw [eq]; rfl
+    rw [List.length_cons, List.replicate_succ]
+    refine .step (.flush s dev t q flush) ?_
+    have tail := ih { s with devices := update s.devices dev t, bus := update s.bus dev q }
+      (by simp [update])
+    have overwrite {α : Type} (f : Nat → α) (x y : α) :
+        update (update f dev x) dev y = update f dev y := by
+      funext i
+      by_cases h : i = dev <;> simp [update, h]
+    have here : update s.devices dev t dev = t := by simp [update]
+    simpa only [overwrite, here, Bus.drain, List.foldl_cons, t] using tail
+
 def Free (s : State base d) (r : Region) : Prop :=
   ∀ p, r p = true → s.memorySys.freed p = true
 

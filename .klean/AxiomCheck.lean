@@ -1,6 +1,6 @@
 import Solver.AxiomGate
 import Solver.Core
-import Solver.Certificate.Execution
+import Solver.Certificate.Reclamation
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
 import Solver.Lifecycle.Machine
@@ -126,6 +126,10 @@ open Lean
     ``Solver.Machine.Transaction.driver_no_access_after_free,
     ``Solver.Machine.Transaction.verified_implementation,
     ``Solver.EndToEnd.checkClosure_discharge,
+    ``Solver.EndToEnd.checkClosure_dischargeAll,
+    ``Solver.Machine.Transaction.isolated_suffix,
+    ``Solver.Machine.Transaction.reclaim_sound,
+    ``Solver.Machine.Transaction.reclaim_refined,
     ``Solver.Machine.Transaction.decode_encode,
     ``Solver.Machine.Transaction.implementation,
     ``Solver.Machine.Transaction.device_spec,

@@ -94,3 +94,17 @@ ir = "store volatile i32 "
 source = "cmd->result = (DID_OK << 16);"
 ir = "store i32 0,"
 anchor_only = true
+
+# Resolve offsets in each compiled unit, including the embedded private area.
+[allocation]
+embedded = "Scsi_Host.hostdata"
+storage = "pvscsi_adapter.rings_state"
+handle = "pvscsi_adapter.ringStatePA"
+bar = "pvscsi_adapter.mmioBase"
+descriptors = "pvscsi_adapter.req_ring"
+write = "PVSCSIRingReqDesc.context"
+publish = "PVSCSIRingsState.reqProdIdx"
+read = ["PVSCSIRingsState.cmpProdIdx", "PVSCSIRingsState.cmpConsIdx"]
+consume = "PVSCSIRingsState.cmpConsIdx"
+free_pointer_arg = 2
+free_handle_arg = 3

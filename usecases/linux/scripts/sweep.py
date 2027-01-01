@@ -6,6 +6,8 @@ from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
+import time
+import tomllib
 from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[3]
@@ -16,7 +18,30 @@ def digest(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
-def ledger(work, extract, asm):
+def local_tiers(total, replayed):
+    # Neither local pipeline supplies machine or transitive proof receipts.
+    return dict(Extracted=total, LocallyCertified=replayed,
+                ConditionallyMachineVerified=0, ClosedForProperty=0)
+
+
+def partition(src, build, manifest):
+    scopes = tomllib.loads(manifest.read_text())["scopes"]
+    groups = {key: dict(units=0, functions=Counter(), assembly=Counter()) for key in [*scopes, "other"]}
+    units = {}
+    for entry in json.loads((build / "compile_commands.json").read_text()):
+        unit = entry["file"]
+        if unit.endswith((".s", ".S")):
+            continue
+        hits = [k for k, rule in scopes.items() if Path(unit).is_relative_to(src / rule["prefix"])]
+        if len(hits) > 1 or unit in units:
+            raise ValueError(f"ambiguous compilation unit: {unit}")
+        group = groups[hits[0] if hits else "other"]
+        group["units"] += 1
+        units[unit] = group
+    return groups, units
+
+
+def ledger(work, extract, asm, units):
     sites = work / "sites.jsonl"
     if digest(sites) != asm["input_sha256"]:
         raise ValueError("assembly stream changed")
@@ -33,6 +58,9 @@ def ledger(work, extract, asm):
             if any(row[k] != site[k] for k in ("source", "function", "block", "index")):
                 raise ValueError("assembly identity mismatch")
             category = row["category"]
+            if row["binary_binding"] != "MissingBinaryBinding":
+                raise ValueError("unexpected binary binding")
+            units[site["source"]]["assembly"][category] += 1
             if fn not in after:
                 prefix[category] += 1
             if site["callbr"]:
@@ -47,7 +75,8 @@ def ledger(work, extract, asm):
                 names = {n for edge in row.get("cfg", []) for n in edge["instructions"]}
                 if row["instruction"]:
                     names.add(row["instruction"])
-                if not names or any(asm["instructions"][n].get("theorem") != n for n in names):
+                if not names or any(asm["instructions"][n].get("theorem") != n or
+                                    asm["instructions"][n].get("effect") != n + "Effect" for n in names):
                     raise ValueError("missing canonical instruction receipt")
                 receipts.update(names)
     total = totals.total()
@@ -65,15 +94,15 @@ def ledger(work, extract, asm):
         raise ValueError("assembly denominators or receipts disagree")
     # Empty compiler barriers are recognized syntactically without an instruction theorem.
     return dict(property=asm["coverage"]["property"], unit="inline assembly site",
-                tiers=dict(Extracted=total, LocallyCertified=certified,
-                           ConditionallyMachineVerified=0, ClosedForProperty=0),
+                tiers=local_tiers(total, certified), through_first_callbr_counts=prefix,
+                after_first_callbr_counts=totals - prefix,
                 sites=total, through_first_callbr=prefix.total(), after_first_callbr=total-prefix.total(),
                 counts=asm["counts"], primary_debt=groups, MissingBinaryBinding=total,
                 locked_templates=locked.total(), locked_by_category=locked,
                 certificates=len(receipts))
 
 
-def coverage(work, extract, cold, warm):
+def coverage(work, extract, cold, warm, units):
     ids, statuses = set(), Counter()
     with (work / "graph.jsonl").open() as rows:
         for line in rows:
@@ -83,6 +112,7 @@ def coverage(work, extract, cold, warm):
                 raise ValueError("duplicate function: " + key)
             ids.add(key)
             statuses[row["status"]] += 1
+            units[row["unit"]]["functions"][row["status"]] += 1
     if (ids != extract["function_hashes"].keys() or len(ids) != extract["functions_total"]
             or len(ids) != extract["functions_extracted"]):
         raise ValueError("incomplete or mismatched extraction")
@@ -94,9 +124,27 @@ def coverage(work, extract, cold, warm):
                 or any(run.get(k, 0) != v for k, v in statuses.items())
                 or run["candidate"] != run["checked"] + run["hits"]):
             raise ValueError("incomplete Flow replay")
-    # This pipeline produces no machine or transitive property proof receipts.
-    return dict(Extracted=len(ids), LocallyCertified=statuses["candidate"],
-                ConditionallyMachineVerified=0, ClosedForProperty=0)
+    return local_tiers(len(ids), statuses["candidate"])
+
+
+def scoped_tiers(groups, extract):
+    results = {}
+    for name, data in groups.items():
+        funcs, sites = data["functions"], data["assembly"]
+        results[name] = dict(units=data["units"], statuses=funcs,
+                             functions=local_tiers(funcs.total(), funcs["candidate"]),
+                             assembly=local_tiers(sites.total(), sites.total() - sites["PrivAsmTCB"]
+                                                 - sites["emptyMemoryClobber"]))
+    if sum(g["units"] for g in results.values()) != extract["tus_parsed"]:
+        raise ValueError("incomplete compilation unit partition")
+    return results
+
+
+def atomic_counts(extract):
+    counts = {op: extract["op_counts"].get(op, 0) for op in ("atomicrmw", "cmpxchg", "fence")}
+    if sum(counts.values()) != extract["atomic_ops"]:
+        raise ValueError("LLVM atomic opcode counts disagree")
+    return counts
 
 
 def main():
@@ -112,8 +160,11 @@ def main():
     if any(work.is_relative_to(p) for p in (src, build, ROOT)):
         ap.error("use a new external scratch directory")
     work.mkdir(parents=True, exist_ok=False)
-    inputs = [build / "compile_commands.json", build / ".config", pack]
+    started = time.monotonic()
+    manifest = ROOT / "usecases/linux/packs/sweep.toml"
+    inputs = [build / "compile_commands.json", build / ".config", pack, manifest]
     before = {str(p): digest(p) for p in inputs}
+    groups, units = partition(src, build, manifest)
     revision = subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip()
     common = ["--build-dir", build, "--work-dir", work / "ir", "--pack", pack]
     subprocess.run([BIN / "klean-extract", "llvm", *common, "--jobs", "1",
@@ -134,12 +185,16 @@ def main():
                     "--mapping", work / "asm-index.jsonl"], cwd=ROOT, check=True)
     extract = json.loads((work / "extract.json").read_text())
     asm = json.loads((work / "asm.json").read_text())
+    if revision != subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip():
+        raise ValueError("source revision changed during replay")
     if before != {str(p): digest(p) for p in inputs}:
         raise ValueError("build or rules changed during replay")
     report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
                   graph_sha256=graph_digest,
-                  tiers=coverage(work, extract, *runs), flow_cold=runs[0], flow_warm=runs[1],
-                  atomic_ops=extract["atomic_ops"], assembly=ledger(work, extract, asm),
+                  tiers=coverage(work, extract, *runs, units), flow_cold=runs[0], flow_warm=runs[1],
+                  atomic_ops=extract["atomic_ops"], atomic_opcodes=atomic_counts(extract),
+                  assembly=ledger(work, extract, asm, units), scopes=scoped_tiers(groups, extract),
+                  elapsed_seconds=round(time.monotonic() - started, 2),
                   sites_sha256=asm["input_sha256"])
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report["tiers"]))

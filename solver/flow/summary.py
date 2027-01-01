@@ -96,13 +96,39 @@ def digest(value):
     return hashlib.sha256(data).hexdigest()
 
 
+IDENTITY = re.compile(r"\{(arg:([0-9]+)|ret)\}")
+
+
+def expand_resource(name, ins):
+    """Instantiate an object-aware resource identity from a direct call site.
+
+    `{arg:N}` is the printed zero-based operand and `{ret}` is the call's
+    result name. Literal strings without placeholders are unchanged.
+    """
+    def token(match):
+        key, index = match.group(1), match.group(2)
+        if key == "ret":
+            value = ins.get("result")
+        else:
+            args = ins.get("args", [])
+            value = args[int(index)] if int(index) < len(args) else None
+        if not value:
+            raise ValueError(f"unresolved resource identity {match.group(0)}")
+        return value
+    return IDENTITY.sub(token, name)
+
+
 def load_pack(path):
     """Compile a TOML pack to ordered actions and explicit local contracts."""
-    def kinds(values):
+    def kinds(values, templates=False):
         if not isinstance(values, list) or any(
                 not isinstance(k, str) or not k or not k.isascii() or not k.isprintable()
                 for k in values):
             raise ValueError("expected an array of nonempty printable ASCII resource names")
+        if not templates and any(IDENTITY.search(k) for k in values):
+            raise ValueError("resource identity placeholders require a calls rule")
+        if templates and any(set(IDENTITY.sub("", k)) & {"{", "}"} for k in values):
+            raise ValueError("malformed resource identity placeholder")
         return values
 
     rules = {}
@@ -123,11 +149,12 @@ def load_pack(path):
             if rule.keys() - {"requires", "forbid_while", "acquire", "release", "cond_acquire"}:
                 raise ValueError(f"invalid action for {section}.{name}")
             actions = []
+            templated = section == "calls"
             for key, prefix in (("requires", "req:"), ("forbid_while", "ban:"),
                                 ("release", "rel:"), ("acquire", "acq:")):
                 if key in rule:
                     values = rule[key] if key in ("requires", "forbid_while") else [rule[key]]
-                    actions.extend(prefix + k for k in kinds(values))
+                    actions.extend(prefix + k for k in kinds(values, templated))
             if "cond_acquire" in rule:
                 cond = rule["cond_acquire"]
                 if (section != "calls" or "acquire" in rule or not isinstance(cond, dict)
@@ -136,8 +163,8 @@ def load_pack(path):
                     raise ValueError(f"invalid cond_acquire for {section}.{name}")
                 if cond["on"] == "not_is_err" and "err_ptr_range" not in (target or {}):
                     raise ValueError("not_is_err requires target.err_ptr_range")
-                kinds([cond["resource"]])
-                actions.append(cond)
+                kinds([cond["resource"]], section == "calls")
+                actions.append(dict(cond))
             if not actions:
                 raise ValueError(f"empty action for {section}.{name}")
             rules[section, name] = actions
@@ -235,10 +262,17 @@ def project(fn, rules, selectors):
             selectors.add(key)
             for effect in lookup(key, rules) or ():
                 if isinstance(effect, str):
-                    actions.append((b, effect))
+                    prefix, _, body = effect.partition(":")
+                    try:
+                        expanded = expand_resource(body, ins)
+                    except ValueError as err:
+                        raise ValueError(f"{fn['name']}: {err}") from err
+                    actions.append((b, f"{prefix}:{expanded}"))
                     continue
                 arm = success_arm(block, i, effect["on"], target, fn.get("pointer_widths", {}))
-                actions.append((b, dict(arm=arm, callee=ins["callee"], **effect)))
+                resource = expand_resource(effect["resource"], ins)
+                actions.append((b, dict(arm=arm, callee=ins["callee"],
+                                        on=effect["on"], resource=resource)))
     key = ("functions", fn["name"])
     selectors.add(key)
     return actions, rules.get(key)
@@ -316,6 +350,21 @@ def lower_actions(fn, cfg, actions):
     return True
 
 
+def contract_origin(status, proof, contract=None):
+    """ADR-008 provenance for a local interface.
+
+    `proved` means this definition's own checked CFG certificate discharged
+    exactly the declared interface. `assumed` covers every unchecked
+    callee contract: declarations without a local certificate, failed or
+    unsupported obligations, and undeclared implicit interfaces.
+    """
+    if status != "candidate" or proof is None or contract is None:
+        return "assumed"
+    if proof[2:] != contract:
+        return "assumed"
+    return "proved"
+
+
 def obligation(fn, projection=None):
     cfg = flow.cfg_of_fn(fn)
     actions, contract = projection if projection is not None else (cfg["actions"], None)
@@ -371,11 +420,23 @@ def summarize(text, rules=None, selectors=None):
         # Hash the original instructions even when the SSA lowering omits operands.
         definition, used = local_ir("\n".join([fn["header"], *fn["body"]]), records)
         ir_hash = digest([target, definition, used, conventions])
-        projection = project(fn, rules or {}, selectors)
+        unresolved = None
+        try:
+            projection = project(fn, rules or {}, selectors)
+        except ValueError as err:
+            unresolved = str(err)
+            projection = ([], rules.get(("functions", name)))
         status, proof = obligation(fn, projection)
+        if unresolved is not None:
+            status, proof = "unresolved-identity", None
         interface = proof[2:] if proof else None
+        contract = projection[1]
+        origin = contract_origin(status, proof, contract)
+        # Callee contracts never become proved from local caller checks:
+        # only a definition's own discharged interface carries `proved`.
         row = dict(name=name, local=local, ir_hash=ir_hash, calls=list(calls.items()),
-                   target=conventions, status=status, spec_hash=digest([status, interface]), proof=proof)
+                   target=conventions, status=status, contract_origin=origin,
+                   spec_hash=digest([status, interface, origin]), proof=proof)
         projected = proof[0]["actions"] if proof else projection[0]
         row["flow_actions"] = [(b, a) for b, a in projected if isinstance(a, str) and a != "ret"]
         if fn["btf_decl_tags"]:

@@ -470,6 +470,12 @@ CALL_TARGET = re.compile(
     r'getelementptr(?: inbounds)?)\s*\(')
 
 
+# Only the scalar {iN, i1} overload has this local interpretation. Preserve
+# the original direct call for call graph and contract consumers.
+OVERFLOW = re.compile(r"@llvm\.([su])(add|sub|mul)\.with\.overflow\.i([1-9]\d*)")
+PAIR = re.compile(r"\{\s*i([1-9]\d*)\s*,\s*i1\s*\}")
+
+
 def parse_call(body, result, op):
     """Keep direct symbols distinct from SSA and constant pointer operands."""
     for match in CALL_TARGET.finditer(body):
@@ -493,9 +499,18 @@ def parse_call(body, result, op):
             if end is None:
                 break
         direct = operand.startswith("@")
-        args = [read_val(a.strip(), 0)[0][0] for a in split_top(body[start:end]) if a.strip()]
-        return dict(result=result, op=op, callee=operand[1:] if direct else None,
+        inputs = [a.strip() for a in split_top(body[start:end]) if a.strip()]
+        args = [read_val(a, 0)[0][0] for a in inputs]
+        call = dict(result=result, op=op, callee=operand[1:] if direct else None,
                     indirect=not direct, operand=operand, args=args)
+        if op == "call" and result and (checked := OVERFLOW.fullmatch(operand)):
+            sign, arithmetic, bits = checked.groups()
+            ret = PAIR.fullmatch(body[:match.start()].strip())
+            if (ret and ret[1] == bits and len(inputs) == 2 and not body[end + 1:].strip()
+                    and all(re.fullmatch(rf"i{bits}\s+(?:%{SYMBOL}|-?\d+|poison|true|false)", a)
+                            for a in inputs)):
+                call["checked"] = (arithmetic, sign == "s", bits)
+        return call
     return {"result": result, "op": "extram", "raw": body}
 
 
@@ -704,8 +719,11 @@ def parse_one_insn(text, triple=""):
         v, _ = read_val(rest, 0)
         return {"result": result, "op": "freeze", "ty": read_ty(rest, 0)[0], "v": v[0]}
     if kw in ("extractvalue", "insertvalue"):
-        rest = s[len(kw):].strip()
-        m = re.match(r"^(.*?),\s*([^.]+)\.\.\.|^(.*)$", rest)
+        if kw == "extractvalue":
+            ty, pos = read_ty(s, len(kw))
+            field = re.fullmatch(rf"\s*(%{SYMBOL})\s*,\s*([01])", s[pos:])
+            if PAIR.fullmatch(ty) and field:
+                return {"result": result, "op": kw, "ty": ty, "v": field[1], "idx": int(field[2])}
         return {"result": result, "op": kw, "raw": s}
     if kw in ("atomicrmw", "cmpxchg", "fence", "extractelement", "insertelement", "shufflevector",
               "va_arg", "fadd", "fsub", "fmul", "fdiv", "frem", "fneg", "fcmp", "fptrunc", "fpext"):
@@ -1489,7 +1507,8 @@ def canon_fn(fn):
 
 def canon_insn(ins, norm):
     op = ins.get("op")
-    if "site" in ins or ins.get("indirect"):
+    if ("site" in ins or ins.get("indirect") or "checked" in ins
+            or (op == "extractvalue" and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)
@@ -1713,6 +1732,12 @@ def emit_insn(ins, entry_slot=None):
         body = f"Instr.phi {lean_ty(ins.get('ty'))} [{incs}]"
     elif op == "freeze":
         body = f"Instr.freeze {lean_ty(ins['ty'])} {lean_val(ins.get('v'), iw(ins['ty']))}"
+    elif op == "call" and "checked" in ins:
+        arithmetic, signed, bits = ins["checked"]
+        x, y = (lean_val(a, bits) for a in ins["args"])
+        body = f"Instr.checked .{arithmetic} {str(signed).lower()} {bits} {x} {y}"
+    elif op == "extractvalue" and "idx" in ins:
+        body = f"Instr.extractvalue {lean_val(ins['v'])} {ins['idx']}"
     elif op == "call":
         body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":

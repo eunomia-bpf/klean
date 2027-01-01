@@ -235,9 +235,9 @@ Of 100 distinct RIP-relative indirect CALL addresses in the minimal image,
 **26 calls through seven slots** select seven executable function entries.
 The [replay](../solver/isa/call_slots.py) counts each site once. It excludes
 32 sites outside executable file-backed loads, then 39 calls through writable
-slots and three unresolved calls. Two of those three slots lack eight
-file-backed bytes and one contains zero. No remaining pointer lands inside
-a function away from its entry.
+slots and three unresolved calls. Two calls share a slot without eight
+file-backed bytes. The third reads a null pointer. No other site was
+excluded for a non-entry destination.
 
 The [transfer proof](../solver/Solver/EndToEnd/LinkedCallSlot.lean) starts
 at a live call with space for a return word and a common loaded view of

@@ -32,6 +32,14 @@ example : PostedOutput.replay ports 2 3 [255] [busy, sent, .tau] = none ∧
   decide +kernel
 
 def mapped : Config := ⟨.mmio 0x100000009 0x200000009, 4⟩
+
+def wideReady : Label := .vis (.portIn 2 10 1 261)
+def wideWidthReady : Label := .vis (.portIn 2 10 2 5)
+def otherCpuReady : Label := .vis (.portIn 3 10 1 5)
+def readStatusWide : Label := .vis (.mmioRead 2 3 0x200000009 1 261)
+def readStatusWideWidth : Label := .vis (.mmioRead 2 3 0x200000009 2 5)
+def readStatusOtherCpu : Label := .vis (.mmioRead 3 3 0x200000009 1 5)
+
 def readStatus : Label := .vis (.mmioRead 2 3 0x200000009 1 5)
 def writeData (b : UInt64) : Label := .vis (.mmioWrite 2 3 0x100000009 1 b)
 def capture : Trace := [readStatus, writeData 255, .tau, readStatus, writeData 0, .tau]
@@ -43,6 +51,20 @@ example : PostedOutput.replay mapped 2 3 [255, 0, 9] capture = some [5, 5] ∧
       none ∧
     PostedOutput.replay mapped 2 3 [255, 0]
       [readStatus, writeData 255, readStatus, writeData 0, .tau, .tau] = none := by
+  decide +kernel
+
+-- The status read must keep its full recorded value, access width and CPU.
+-- The write and its silent completion stay valid in every mutation.
+example : PostedOutput.replay ports 2 3 [255] [busy, ready, sent, .tau] = some [1, 5] ∧
+    PostedOutput.replay ports 2 3 [255] [busy, wideReady, sent, .tau] = none ∧
+    PostedOutput.replay ports 2 3 [255] [busy, wideWidthReady, sent, .tau] = none ∧
+    PostedOutput.replay ports 2 3 [255] [busy, otherCpuReady, sent, .tau] = none := by
+  decide +kernel
+
+example : PostedOutput.replay mapped 2 3 [255] [readStatus, writeData 255, .tau] = some [5] ∧
+    PostedOutput.replay mapped 2 3 [255] [readStatusWide, writeData 255, .tau] = none ∧
+    PostedOutput.replay mapped 2 3 [255] [readStatusWideWidth, writeData 255, .tau] = none ∧
+    PostedOutput.replay mapped 2 3 [255] [readStatusOtherCpu, writeData 255, .tau] = none := by
   decide +kernel
 
 -- Execute precisely the supplied labels, leaving the last payload byte unsent.

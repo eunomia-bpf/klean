@@ -1,4 +1,5 @@
 import Solver.Binary
+import Solver.Binary.Indirect
 import Lean.Data.Json
 
 open Solver.Binary X86
@@ -143,6 +144,7 @@ end Fixture
 numeric literals for kernel replay. --whole checks control flow and --direction
 checks the direction flag. Both modes include the complete
 file, program headers, exact instruction windows and optional symbol slots.
+--indirect emits file-bound fragments ending at indirect calls and jumps.
 The default mode only checks fragments, with file binding at runtime. -/
 
 private structure Region where
@@ -242,12 +244,54 @@ private def emitFile (file : ByteArray) (img : Image) : IO (Array (Nat × Nat)) 
     IO.println s!"  simp [segments, text{base}, Mapping.segment]"
   return exec.map fun (base, last, _) => (base, last)
 
+private def indirect? : Insn → Option Indirect.Transfer
+  | .user ⟨.call (.indirect src), n⟩ => some ⟨true, src, n⟩
+  | .user ⟨.jmp (.indirect src), n⟩ => some ⟨false, src, n⟩
+  | _ => none
+
+-- Emit an explicit target so a changed operand cannot replay as the old
+-- observation. The kernel reconstructs the address well-formedness proof.
+private def operandTerm : Operand → String
+  | .mem ea =>
+    s!"(.mem \{ base := {repr ea.base}, index := {repr ea.index}, " ++
+    s!"scale := {repr ea.scale}, disp := {ea.disp.toNat}, ripRel := {ea.ripRel} })"
+  | o => reprStr o
+
+private def emitIndirect (r : Region) (bs : Chunks) (exec : Array (Nat × Nat))
+    (seen : Std.HashSet Nat) : IO (Std.HashSet Nat) := do
+  let mut sites := seen
+  let mut prior : List (Slice × Insn) := []
+  for s in layout r.pc bs do
+    let some op := decode s.bytes
+      | prior := []
+        continue
+    if let some t := indirect? op then
+      if t.valid && !sites.contains s.pc then
+        let pre := prior.takeWhile fun (_, u) => Indirect.setup t.src u
+        let xs := (pre.map (·.1.bytes)).reverse ++ [s.bytes]
+        let size := xs.flatten.length
+        let pc := s.pc + t.len - size
+        let some (base, _) := exec.find? (fun (a,b) => a ≤ pc && pc + size ≤ b)
+          | throw (IO.userError "missing executable segment")
+        unless Indirect.accept pc size xs t do throw (IO.userError "invalid indirect fragment")
+        let kind := if t.call then "call" else "jump"
+        let src := operandTerm t.src
+        IO.eprintln s!"{kind} {address s.pc} start={address pc} bytes={size} setup={pre.length} {src}"
+        IO.println s!"theorem site{s.pc} : Indirect.Linked binary {pc} {size} {xs} ⟨{t.call}, {src}, {t.len}⟩ :="
+        IO.println s!"  Indirect.linked parsed valid{base} mem{base} (by decide +kernel)"
+        IO.println "    (by decide +kernel) (by decide +kernel)"
+        IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``site{s.pc} do throwError \"axiom audit failed\""
+        sites := sites.insert s.pc
+    prior := (s, op) :: prior
+  return sites
+
 def main (args : List String) : IO Unit := do
   let direction := args.head? == some "--direction"
-  let whole := direction || args.head? == some "--whole"
+  let indirect := args.head? == some "--indirect"
+  let whole := indirect || direction || args.head? == some "--whole"
   let accept := if direction then Direction.accept else Control.accept
   let [image, manifest] := (if whole then args.drop 1 else args)
-    | throw (IO.userError "expected [--whole | --direction] IMAGE REGIONS.jsonl")
+    | throw (IO.userError "expected [--whole | --direction | --indirect] IMAGE REGIONS.jsonl")
   let file ← IO.FS.readBinFile image
   unless le file 18 2 == some 62 do throw (IO.userError "expected x86-64")
   let linked := le file 16 2 != some 1
@@ -257,6 +301,8 @@ def main (args : List String) : IO Unit := do
   let img := parse file false
   let mut seen : Std.HashSet (Nat × Nat) := {}
   let mut count := 0
+  let mut sites : Std.HashSet Nat := {}
+  if indirect then IO.println "import Solver.Binary.Indirect"
   if whole then IO.println "import Solver.AxiomGate"
   IO.println "import Solver.Binary\nopen Solver.Binary\nset_option maxRecDepth 8192"
   let exec ← if whole then do
@@ -282,7 +328,9 @@ def main (args : List String) : IO Unit := do
       for s in layout r.pc bs do
         unless window im (fun addr => (find im addr).any (·.exec)) s.pc s.bytes.length == some s.bytes do
           throw (IO.userError s!"invalid executable window at {address s.pc}")
-    if whole then
+    if indirect then
+      sites ← emitIndirect r bs exec sites
+    else if whole then
       if accept r.pc size bs then
         IO.eprintln s!"candidate {address r.pc} {size} {r.name}"
         let some (base, _) := exec.find? (fun (a,b) => a ≤ r.pc && r.pc + size ≤ b)
@@ -302,5 +350,7 @@ def main (args : List String) : IO Unit := do
         count := count + 1
     else
       scan r bs
-  if whole then
+  if indirect then
+    IO.eprintln s!"ranges={seen.size} indirect_sites={sites.size}"
+  else if whole then
     IO.eprintln s!"ranges={seen.size} proposed={count} open={seen.size - count}"

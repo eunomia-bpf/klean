@@ -125,12 +125,23 @@ def checkPlan : Plan → Bool
   | [] => true
   | (a, _) :: xs => a.valid && !a.op.lockIllegal && a.last == xs.isEmpty && checkPlan xs
 
-def propose (pc : Nat) (body : Control.Body) : Option Plan := do
+def proposeAny (pc : Nat) (body : Control.Body) : Option Plan := do
   let g ← lift (layout pc body)
   let xs ← g.mapM fun (_, op) => do
     let .user u := op | none
     return (← classifyOp u.op, u.len)
-  guard (checkPlan xs && !(widths xs).isEmpty)
+  guard (checkPlan xs)
+  return xs
+
+def propose (pc : Nat) (body : Control.Body) : Option Plan := do
+  let xs ← proposeAny pc body
+  guard !(widths xs).isEmpty
+  return xs
+
+/-- As `propose`, but the plan writes nothing: no data stores and no PUSH. -/
+def proposeReadOnly (pc : Nat) (body : Control.Body) : Option Plan := do
+  let xs ← proposeAny pc body
+  guard (widths xs).isEmpty
   return xs
 
 /-- PUSH reads the source with the old stack pointer, then writes below it. -/
@@ -286,6 +297,16 @@ def inspectBody (f : File) (text : Mapping) (r : Row) : Bool :=
     f.slice (text.off + (r.pc - text.base)) n == r.body.flatten &&
     (propose r.pc r.body).any fun xs =>
       checkPlan xs && !(widths xs).isEmpty && widths xs == r.stores &&
+      decide (lift (layout r.pc r.body) = some (graph (BitVec.ofNat 64 r.pc) xs))
+
+/-- As `inspectBody`, but the accepted plan has no stores and no PUSH, so
+`r.stores` must be empty. Register POP, RET and direct JMP are all allowed. -/
+def inspectReadOnlyBody (f : File) (text : Mapping) (r : Row) : Bool :=
+  let n := r.body.flatten.length
+  decide (text.base ≤ r.pc ∧ r.pc + n ≤ text.base + text.len) &&
+    f.slice (text.off + (r.pc - text.base)) n == r.body.flatten &&
+    (proposeReadOnly r.pc r.body).any fun xs =>
+      checkPlan xs && (widths xs).isEmpty && widths xs == r.stores &&
       decide (lift (layout r.pc r.body) = some (graph (BitVec.ofNat 64 r.pc) xs))
 
 def inspect (f : File) (text : Mapping) (r : Row) : Bool :=

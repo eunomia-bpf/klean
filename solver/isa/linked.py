@@ -223,8 +223,11 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def continuation_writes(elf, work, ranges, disassembly):
-    """Count direct CALL sites once, even where function symbols overlap."""
+def continuation_writes(elf, work, ranges, disassembly, *, readonly=False):
+    """Count direct CALL sites once, even where function symbols overlap.
+
+    With `readonly`, only continuations whose plan writes nothing (no data
+    stores and no PUSH; register POP is allowed) are certified."""
     insns, _, jumps, _, calls, stops = disassembly
     sites = sorted(calls)
     owners = {}
@@ -267,11 +270,11 @@ def continuation_writes(elf, work, ranges, disassembly):
             if raw[text[1]:text[1]+size] != b"".join(parts):
                 raise ValueError("call site disagrees with executable load bytes")
             proposals[site] = key, parts, text
-            print("resume", site, *map(len, parts), file=out)
+            print("readonly" if readonly else "resume", site, *map(len, parts), file=out)
 
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
-    proof = work / "ContinuationWrites.lean"
+    proof = work / ("ContinuationReadOnly.lean" if readonly else "ContinuationWrites.lean")
     rows = []
     with proof.open("w") as out:
         print("import Solver.EndToEnd.LinkedWritesBound", "import Solver.AxiomGate",
@@ -290,8 +293,8 @@ def continuation_writes(elf, work, ranges, disassembly):
             name = f"resume{len(rows)}"
             body = f"⟨{table}, {slot}, {pc}, {chunks[1:]}, {stores}, {extent}⟩"
             row = f"⟨{entry}, {site}, {chunks[0]}, {body}⟩"
-            print(f"theorem {name} : Continuation.Receipt binary image {row} := "
-                  f"Continuation.replay parsed ok{segment} mem{segment} (by decide +kernel)",
+            print(f"theorem {name} : {'Continuation.ReceiptReadOnly' if readonly else 'Continuation.Receipt'} binary image {row} := "
+                  f"{'Continuation.replayReadOnly' if readonly else 'Continuation.replay'} parsed ok{segment} mem{segment} (by decide +kernel)",
                   file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "continuation audit failed"', file=out)
@@ -300,29 +303,38 @@ def continuation_writes(elf, work, ranges, disassembly):
                              call=parts[0].hex(), bytes=b"".join(parts[1:]).hex(),
                              widths=list(map(len, parts[1:])), stores=stores, steps=len(parts)-1,
                              theorem=name, residual=[]))
-    missed["no_checked_store_plan"] = len(proposals)
+    missed["no_write_free_plan" if readonly else "no_checked_store_plan"] = len(proposals)
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
-    receipts = work / "continuation-writes.jsonl"
+    receipts = work / ("continuation-readonly.jsonl" if readonly else "continuation-writes.jsonl")
     receipts.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
-    return dict(property="Saved return PC and data write footprints from live resumption "
-                         "through RET or direct JMP", unit="distinct direct CALL site",
+    return dict(property=("Saved return PC and write-free suffixes from live resumption "
+                          "through RET or direct JMP" if readonly else
+                          "Saved return PC and data write footprints from live resumption "
+                          "through RET or direct JMP"), unit="distinct direct CALL site",
                 ranges=len({(r["entry"], r["extent"]) for r in rows}), missed=missed,
                 receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                 tiers=dict(Extracted=len(sites), LocallyCertified=len(rows),
                            ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
 
 
-def replay(elf, work, *, ports_only=False, saves_only=False, continuations=False):
+def replay(elf, work, *, ports_only=False, saves_only=False, continuations=False, readonly_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     disassembly = disassemble(elf)
-    if not ports_only:
+    if not ports_only and not saves_only:
         resumed = continuation_writes(elf, work, ranges, disassembly)
+        readonly_report = continuation_writes(elf, work, ranges, disassembly, readonly=True)
     if continuations:
         report = dict(elf_sha256=original, continuation_writes=resumed)
+        if digest(elf) != original:
+            raise ValueError("ELF changed during continuation replay")
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
+    if readonly_only:
+        report = dict(elf_sha256=original, continuation_readonly=readonly_report)
         if digest(elf) != original:
             raise ValueError("ELF changed during continuation replay")
         (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
@@ -444,6 +456,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False, continuations=False
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
                   range_bound=range_report, conditional_targets=conditional,
                   continuation_writes=resumed,
+                  continuation_readonly=readonly_report,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -639,7 +652,10 @@ if __name__ == "__main__":
     mode.add_argument("--saves", action="store_true", help="replay entry saves through stack allocation")
     mode.add_argument("--continuation-writes", action="store_true",
                       help="replay writes at direct call continuations")
+    mode.add_argument("--continuation-readonly", action="store_true",
+                      help="replay write-free suffixes from direct call continuations")
     mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
     print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports, saves_only=args.saves,
-                            continuations=args.continuation_writes)))
+                            continuations=args.continuation_writes,
+                            readonly_only=args.continuation_readonly)))

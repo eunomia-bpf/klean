@@ -195,6 +195,18 @@ this property in a fresh output directory, run
 The SHA-256 of `continuation-writes.jsonl` is
 `c9df849aecbaac4f8802042f0b913358343e3001e6c1e98182638e4914576929`.
 
+The same inventory also certifies the write-free continuations separately
+as `continuation_readonly`, counted independently of the store-bearing
+sites above. A continuation closes only when its plan has no data stores
+and no PUSH; register POP, RET and direct JMP are allowed. From any live
+state at the saved return PC, every prefix through the first RET or direct
+JMP preserves every byte, since the footprint is empty. To replay just
+this property in a fresh output directory, run
+
+```sh
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --continuation-readonly --work-dir "$WORK/readonly"
+```
+
 ### Write exclusion through external conditional transfers
 
 On the same minimal image, 249 distinct source ranges contain a proposed

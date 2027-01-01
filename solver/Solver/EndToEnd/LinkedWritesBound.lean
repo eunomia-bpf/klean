@@ -257,6 +257,67 @@ theorem bounded {f : File} {img : Image} {text : Mapping} {r : Row}
     (order : boundaries r = true) : Bounded img r :=
   boundedBody parsed valid mem (Bool.and_eq_true_iff.mp ok).2 order
 
+/-- As `Bounded`, but the plan writes nothing: every `widths` entry is
+absent, so no instruction stores to memory or pushes to the stack. -/
+def BoundedReadOnly (img : Image) (r : Row) : Prop :=
+  let code := layout r.pc r.body
+  ∃ xs : Plan, checkPlan xs = true ∧ widths xs = r.stores ∧ widths xs = [] ∧
+    lift code = some (graph (BitVec.ofNat 64 r.pc) xs) ∧ xs.length = code.length ∧
+    ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
+      s.memory = load img before →
+      ContractSatisfied (machine p (fromBytes code)) s (contract p (graph (BitVec.ofNat 64 r.pc) xs)) ∧
+      ∀ i, let a : State := (s.cpus i).arch
+        a.isa.rip = BitVec.ofNat 64 r.pc → a.isa.stopped = false →
+        ∀ k, k ≤ code.length →
+          let b := after (xs.take k) a
+          (∀ tr t, tr.length = k →
+            (Steps (selected p (fromBytes code) i) s tr t ↔
+              tr = List.replicate k .tau ∧ t = replaceCpu s i { s.cpus i with arch := b })) ∧
+          (∀ q, q ∉ footprint (xs.take k) a.isa → b.isa.mem.read q = a.isa.mem.read q) ∧
+          (k < code.length → b.isa.stopped = false ∧
+            (code.map Slice.pc)[k]? = some b.isa.rip.toNat)
+
+theorem boundedReadOnlyBody {f : File} {img : Image} {text : Mapping} {r : Row}
+    (parsed : parse f.bytes false = some img) (valid : text.ok f)
+    (mem : text.segment f ∈ img.segments) (ok : inspectReadOnlyBody f text r = true)
+    (order : boundaries r = true) : BoundedReadOnly img r := by
+  simp only [inspectReadOnlyBody, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq,
+    Option.any_eq_true] at ok
+  obtain ⟨⟨extent, bytes⟩, xs, _, ⟨⟨⟨ck, empty⟩, eq⟩, lifted⟩⟩ := ok
+  have empty' : widths xs = [] := by
+    cases h : widths xs with
+    | nil => rfl
+    | cons _ _ => simp [h] at empty
+  simp only [boundaries, lifted, Option.any_some, Bool.and_eq_true, beq_iff_eq] at order
+  obtain ⟨sorted, addresses⟩ := order
+  have chain_length (pc : Val) (ops : List Insn) : (chain pc ops).length = ops.length := by
+    induction ops generalizing pc with
+    | nil => rfl
+    | cons op ops ih => simp [chain, ih]
+  have count : xs.length = (layout r.pc r.body).length := by
+    simpa [graph, instructions, chain_length] using congrArg List.length addresses
+  refine ⟨xs, ck, eq, empty', lifted, count, ?_⟩
+  intro before p s loaded
+  have bound : Bound (layout r.pc r.body) s.memory := by
+    rw [loaded]
+    obtain ⟨_, same, bound⟩ := installed (xs := r.body) parsed valid mem extent bytes rfl
+    cases Option.some.inj (same.symm.trans parsed)
+    exact bound before
+  refine ⟨verified ck lifted p s bound, ?_⟩
+  intro i a rip live k le
+  obtain ⟨path, only, outside, boundary⟩ :=
+    forced (g := graph (BitVec.ofNat 64 r.pc) xs) ck sorted i a (fun _ => live)
+      (by rw [show a.isa.rip = _ from rip]; exact fun _ h => h) k (count ▸ le)
+  refine ⟨fun tr t len => ⟨fun run => ?_, ?_⟩, outside, fun short => ?_⟩
+  · obtain ⟨walk, last⟩ := selected_path lifted run bound
+    obtain ⟨trace, state⟩ := only _ _ walk len
+    exact ⟨trace, state ▸ last⟩
+  · rintro ⟨rfl, rfl⟩
+    exact path_selected lifted path s bound rfl
+  · obtain ⟨running, address⟩ := boundary (count ▸ short)
+    rw [show a.isa.rip = _ from rip, ← List.getElem?_map, addresses] at address
+    exact ⟨running, address⟩
+
 /-- The symbol begins at entry. The plan begins at the saved return PC. -/
 structure Continuation where
   entry : Nat
@@ -299,22 +360,60 @@ def Receipt (f : File) (img : Image) (c : Continuation) : Prop :=
           (t.cpus i).arch.isa.rip = pc + d ∧ (t.cpus i).arch.isa.stopped = false ∧
           Solver.Certificate.LinkedFlow.saved (t.cpus i).arch.isa = pc
 
-theorem replay {f : File} {img : Image} {text : Mapping} {c : Continuation}
+def checkReadOnly (f : File) (text : Mapping) (c : Continuation) : Bool :=
+  let r := c.body
+  let n := c.callBytes.length
+  f.function r.table r.symbol c.entry r.extent &&
+    decide (c.entry ≤ c.site ∧ c.site + n = r.pc ∧ r.pc + r.body.flatten.length ≤ c.entry + r.extent) &&
+    decide (text.base ≤ c.site ∧ c.site + n ≤ text.base + text.len ∧
+      r.pc < 2^64 ∧ r.pc + r.body.flatten.length ≤ 2^64) &&
+    f.slice (text.off + (c.site - text.base)) n == c.callBytes &&
+    ((displacement c.callBytes).any fun d =>
+      canonical (BitVec.ofNat 64 r.pc) && canonical (BitVec.ofNat 64 r.pc + d)) &&
+    inspectReadOnlyBody f text r && boundaries r
+
+/-- As `Receipt`, but the continuation plan writes nothing: no data stores
+and no PUSH, so every byte outside the (empty) footprint keeps its value. -/
+def ReceiptReadOnly (f : File) (img : Image) (c : Continuation) : Prop :=
+  let r := c.body
+  let pc := BitVec.ofNat 64 r.pc
+  parse f.bytes false = some img ∧ f.function r.table r.symbol c.entry r.extent = true ∧
+  (c.entry ≤ c.site ∧ c.site + c.callBytes.length = r.pc ∧
+    r.pc + r.body.flatten.length ≤ c.entry + r.extent) ∧
+  r.pc < 2^64 ∧ BoundedReadOnly img r ∧ canonical pc = true ∧
+  ∃ d, decode c.callBytes = some (.user ⟨.call (.rel d), c.callBytes.length⟩) ∧
+    ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
+      s.memory = load img before → ∀ i, let a : State := (s.cpus i).arch
+        a.isa.rip.toNat = c.site → a.isa.stopped = false →
+        ∃ t, (selected p (fromBytes [⟨c.site, c.callBytes⟩]) i).step s .tau t ∧
+          (t.cpus i).arch.isa.rip = pc + d ∧ (t.cpus i).arch.isa.stopped = false ∧
+          Solver.Certificate.LinkedFlow.saved (t.cpus i).arch.isa = pc
+
+/-- Shared proof that the CALL step saves the continuation PC. -/
+private theorem callStep {f : File} {img : Image} {text : Mapping} {c : Continuation}
     (parsed : parse f.bytes false = some img) (valid : text.ok f)
-    (mem : text.segment f ∈ img.segments) (ok : check f text c = true) :
-    Receipt f img c := by
-  simp only [check, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Option.any_eq_true] at ok
-  obtain ⟨⟨⟨⟨⟨⟨sym, extent⟩, ⟨lo, hi, fits, _⟩⟩, bytes⟩, d, disp, canon, target⟩, body⟩, order⟩ := ok
-  have call : Solver.Certificate.LinkedFlow.decode c.callBytes = some (.call d) := by
-    unfold displacement at disp
-    cases h : Solver.Certificate.LinkedFlow.decode c.callBytes with
-    | none => simp [h] at disp
-    | some op => cases op <;> simp [h] at disp <;> rw [disp]
-  have dec := (decodeAs_exact call).1
-  refine ⟨parsed, sym, extent, fits, boundedBody parsed valid mem body order, canon, d, dec, ?_⟩
+    (mem : text.segment f ∈ img.segments)
+    (_sym : f.function c.body.table c.body.symbol c.entry c.body.extent = true)
+    (extent : c.entry ≤ c.site ∧ c.site + c.callBytes.length = c.body.pc ∧
+      c.body.pc + c.body.body.flatten.length ≤ c.entry + c.body.extent)
+    (lo : text.base ≤ c.site ∧ c.site + c.callBytes.length ≤ text.base + text.len ∧
+      c.body.pc < 2^64 ∧ c.body.pc + c.body.body.flatten.length ≤ 2^64)
+    (bytes : f.slice (text.off + (c.site - text.base)) c.callBytes.length = c.callBytes)
+    (d : Val) (disp : Solver.Certificate.LinkedFlow.decode c.callBytes = some (.call d))
+    (target : canonical (BitVec.ofNat 64 c.body.pc + d) = true) :
+    ∃ d', decode c.callBytes = some (.user ⟨.call (.rel d'), c.callBytes.length⟩) ∧
+      ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
+        s.memory = load img before → ∀ i, let a : State := (s.cpus i).arch
+          a.isa.rip.toNat = c.site → a.isa.stopped = false →
+          ∃ t, (selected p (fromBytes [⟨c.site, c.callBytes⟩]) i).step s .tau t ∧
+            (t.cpus i).arch.isa.rip = BitVec.ofNat 64 c.body.pc + d' ∧
+            (t.cpus i).arch.isa.stopped = false ∧
+            Solver.Certificate.LinkedFlow.saved (t.cpus i).arch.isa = BitVec.ofNat 64 c.body.pc := by
+  have dec := (decodeAs_exact disp).1
+  refine ⟨d, dec, ?_⟩
   intro before p s loaded i a rip live
   have fetchEq : fetch s.memory c.site c.callBytes.length = c.callBytes := by
-    rw [loaded, fetch_slice valid mem (load_loaded (parse_check parsed) before) lo hi, bytes]
+    rw [loaded, fetch_slice valid mem (load_loaded (parse_check parsed) before) lo.1 lo.2.1, bytes]
   let op : Insn := .user ⟨.call (.rel d), c.callBytes.length⟩
   let b := (effect op i a).2
   refine ⟨replaceCpu s i { s.cpus i with arch := b },
@@ -330,6 +429,34 @@ theorem replay {f : File} {img : Image} {text : Mapping} {c : Continuation}
     refine ⟨rfl, live, ?_⟩
     simp [Solver.Certificate.LinkedFlow.saved, Cpu.push, Cpu.setRip, Cpu.readMem, Cpu.writeMem,
       Cpu.setReg, Value.writeView, Solver.Machine.Arch.X86.readBack]
+
+theorem replay {f : File} {img : Image} {text : Mapping} {c : Continuation}
+    (parsed : parse f.bytes false = some img) (valid : text.ok f)
+    (mem : text.segment f ∈ img.segments) (ok : check f text c = true) :
+    Receipt f img c := by
+  simp only [check, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Option.any_eq_true] at ok
+  obtain ⟨⟨⟨⟨⟨⟨sym, extent⟩, ⟨lo, hi, fits, ub⟩⟩, bytes⟩, d, disp, canon, target⟩, body⟩, order⟩ := ok
+  have call : Solver.Certificate.LinkedFlow.decode c.callBytes = some (.call d) := by
+    unfold displacement at disp
+    cases h : Solver.Certificate.LinkedFlow.decode c.callBytes with
+    | none => simp [h] at disp
+    | some op => cases op <;> simp [h] at disp <;> rw [disp]
+  obtain ⟨d', dec', step⟩ := callStep parsed valid mem sym extent ⟨lo, hi, fits, ub⟩ bytes d call target
+  exact ⟨parsed, sym, extent, fits, boundedBody parsed valid mem body order, canon, d', dec', step⟩
+
+theorem replayReadOnly {f : File} {img : Image} {text : Mapping} {c : Continuation}
+    (parsed : parse f.bytes false = some img) (valid : text.ok f)
+    (mem : text.segment f ∈ img.segments) (ok : checkReadOnly f text c = true) :
+    ReceiptReadOnly f img c := by
+  simp only [checkReadOnly, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Option.any_eq_true] at ok
+  obtain ⟨⟨⟨⟨⟨⟨sym, extent⟩, ⟨lo, hi, fits, ub⟩⟩, bytes⟩, d, disp, canon, target⟩, body⟩, order⟩ := ok
+  have call : Solver.Certificate.LinkedFlow.decode c.callBytes = some (.call d) := by
+    unfold displacement at disp
+    cases h : Solver.Certificate.LinkedFlow.decode c.callBytes with
+    | none => simp [h] at disp
+    | some op => cases op <;> simp [h] at disp <;> rw [disp]
+  obtain ⟨d', dec', step⟩ := callStep parsed valid mem sym extent ⟨lo, hi, fits, ub⟩ bytes d call target
+  exact ⟨parsed, sym, extent, fits, boundedReadOnlyBody parsed valid mem body order, canon, d', dec', step⟩
 
 end Continuation
 end Solver.EndToEnd.LinkedWrites

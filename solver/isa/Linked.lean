@@ -54,17 +54,19 @@ def main (args : List String) : IO Unit := do
     let landing := fields.head? == some "landing"
     let whole := fields.head? == some "range"
     let resume := fields.head? == some "resume"
-    let args := if whole || source || landing || resume then fields.tail else fields
+    let readonly := fields.head? == some "readonly"
+    let args := if whole || source || landing || resume || readonly then fields.tail else fields
     let some (pc :: widths) := args.mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
-      if resume then
+      if resume || readonly then
         let call :: body := xs.map (List.map UInt8.ofBitVec) | continue
         let next := pc + call.length
         let some d := Solver.EndToEnd.LinkedWrites.Continuation.displacement call | continue
         let rip := BitVec.ofNat 64 next
         unless X86.canonical rip && X86.canonical (rip + d) do continue
-        let some plan := Solver.EndToEnd.LinkedWrites.propose next body | continue
+        let some plan := (if readonly then Solver.EndToEnd.LinkedWrites.proposeReadOnly
+          else Solver.EndToEnd.LinkedWrites.propose) next body | continue
         IO.println (Lean.toJson (pc, Solver.EndToEnd.LinkedWrites.widths plan,
           xs.map (List.map BitVec.toNat))).compress
         continue

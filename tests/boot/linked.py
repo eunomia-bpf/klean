@@ -113,6 +113,26 @@ def check_continuations(work):
     assert report["tiers"] == dict(Extracted=5, LocallyCertified=2,
                                    ConditionallyMachineVerified=2, ClosedForProperty=2), report
     assert report["missed"] == {"no_straight_exit": 2, "no_checked_store_plan": 1}
+    # Write-free suffixes only: the POP continuation closes; the store
+    # continuations and the PUSH tail do not.
+    readonly = json.loads(subprocess.check_output(
+        [SOLVE, "linked", elf, "--continuation-readonly", "--work-dir", work / "readonly"],
+        cwd=ROOT, text=True))["continuation_readonly"]
+    assert json.loads(full)["continuation_readonly"] == readonly
+    assert readonly["tiers"] == dict(Extracted=5, LocallyCertified=1,
+                                     ConditionallyMachineVerified=1, ClosedForProperty=1), readonly
+    assert readonly["missed"] == {"no_straight_exit": 2, "no_write_free_plan": 2}, readonly
+    clean = json.loads((work / "readonly" / "continuation-readonly.jsonl").read_text())
+    assert clean["stores"] == [] and clean["steps"] == 2, clean
+    assert clean["bytes"] == "58c3", clean  # POP %rax; RET
+    proof = (work / "readonly" / "ContinuationReadOnly.lean").read_text()
+    assert proof.count(f"{clean['pc']}, [[88], [195]]") == 1, proof
+    bad = work / "StaleReadOnly.lean"
+    bad.write_text(proof.replace(f"{clean['pc']}, [[88], [195]]",
+                                 f"{int(clean['pc'], 16) + 1}, [[88], [195]]"))
+    rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
     writer, tail = map(json.loads, (out / "continuation-writes.jsonl").read_text().splitlines())
     assert writer["symbols"] == ["writer", "writer_alias"] and writer["stores"] == [4]
     assert tail["stores"] == [8] and tail["steps"] == 3

@@ -234,6 +234,38 @@ does not prove stack allocation, stack-pointer balance, address
 translation, fault freedom, return-target validity or C equivalence.
 Concurrent code patching is outside the execution semantics.
 
+### Guarded relative jump tables
+
+On the same shared object, the separate `--tables` replay scanned 1,805
+distinct sized function ranges. Lean checked **20 dispatches in 19 ranges**
+with **514 ordered slots** reaching 153 distinct table destinations.
+Each dispatch also has a checked default branch. These are
+`ConditionallyMachineVerified` instruction sequences. They do not increase
+the count of verified function entries.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py --functions "$image" > "$target/functions.jsonl"
+lake env lean --run tests/binary/check.lean --tables "$image" "$target/functions.jsonl" > "$target/tables.lean"
+lake env lean "$target/tables.lean"
+```
+
+The first Lean command proposes sites. The second checks the ELF64 file,
+load mappings and emitted theorems. From the comparison at the link address,
+an unsigned index above the limit takes the default branch in two steps.
+An in-range index takes six steps through `LEA`, `MOVSXD`, `ADD` and
+the indirect jump. Lean checks each signed displacement against a
+file-backed, non-writable segment and fetches a decodable instruction at
+the resulting canonical address in executable text. The ISA data memory
+is unchanged.
+
+For 16 sites the 32-bit comparison requires the upper half of the index
+register to be zero on entry. The other four compare all 64 bits. On the
+table path the selected four data bytes must agree with the loaded image.
+The proof stops at the landing address. It leaves entry reachability,
+dynamic relocation, runtime mapping coherence and execution of the
+destination open.
+
 ## Forward SSA replay
 
 The SSA and gap tables below record the reference run before support

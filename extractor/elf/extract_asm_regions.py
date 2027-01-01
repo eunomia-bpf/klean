@@ -12,6 +12,9 @@ IMAGE on the Lean command line, use --whole for local control flow or
 checks that DF stays clear except at a repeat followed by CLD or at CLD
 itself. It places no restriction on the destination of an indirect call.
 Run either mode separately on the object manifest to include unsized code.
+Use --tables for individual guarded relative jump tables at link addresses.
+It checks both the default and the ordered slots, including repeated targets.
+The table mode reports dispatch sites, which can share a function range.
 Only count receipts after the emitted file passes Lean.
 
 With ET_REL inputs after IMAGE, map each object's text section through its

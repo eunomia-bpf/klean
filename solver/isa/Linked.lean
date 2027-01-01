@@ -52,7 +52,7 @@ def main (args : List String) : IO Unit := do
   for line in input do
     let fields := line.splitOn " "
     if fields.head? == some "call" then
-      let some [pc, n, dst, k, m] := fields.tail.mapM String.toNat?
+      let some [pc, n, dst, k, m, extra] := fields.tail.mapM String.toNat?
         | throw (IO.userError "invalid call proposal")
       let some call := window img (fun _ => true) pc n | continue
       let some first := window img (fun _ => true) dst k | continue
@@ -60,8 +60,16 @@ def main (args : List String) : IO Unit := do
       let site : Solver.EndToEnd.LinkedCallSite.Site := ⟨⟨pc, call⟩, ⟨dst, first⟩, back⟩
       if Solver.EndToEnd.LinkedCallSite.matchesCall site &&
           (Solver.Binary.decode first).isSome && (Solver.Binary.decode back).isSome then
-        let parts := [call, first, back].map (List.map UInt8.toNat)
-        IO.println (Lean.toJson (pc, "call", dst, parts)).compress
+        let suffix := if extra == 0 then [] else
+          (window img (fun _ => true) (dst+k) extra).getD []
+        let save := match Solver.Binary.decode first with
+          | some (.user ⟨.endbr64, _⟩) => Solver.Binary.decode suffix
+          | op => op
+        let reg := match save with
+          | some (.user ⟨.push .q (.reg r false), _⟩) => some (toString r)
+          | _ => none
+        let parts := [call, first, back, suffix].map (List.map UInt8.toNat)
+        IO.println (Lean.toJson (pc, "call", (dst, reg), parts)).compress
       continue
     let source := fields.head? == some "source"
     let landing := fields.head? == some "landing"

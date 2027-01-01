@@ -72,9 +72,10 @@ def propose(elf, ranges, path, *, include_calls=True):
         for pc, dest in sorted(destinations.items()):
             call = insns[pc]
             first, back = insns.get(dest), insns.get(pc + len(call))
-            calls[pc] = dest, (call, first, back)
+            suffix = insns.get(dest + len(first), b"") if first == pointers.LANDING else b""
+            calls[pc] = dest, (call, first, back, suffix)
             if first and back:
-                print("call", pc, len(call), dest, len(first), len(back), file=out)
+                print("call", pc, len(call), dest, len(first), len(back), len(suffix), file=out)
         for pc, size in sorted(ranges):
             end = pc + size
             addr = pc
@@ -223,25 +224,30 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay_call_sites(elf, work, calls, checked):
+def replay_call_sites(elf, work, calls, checked, *, saves=False):
     """One receipt per instruction address, independent of symbol coverage."""
     loads, header = pointers.load_map(elf.read_bytes(), elf)
     groups, missed = defaultdict(list), Counter()
     for pc, (dest, parts) in sorted(calls.items()):
-        call, first, back = parts
+        call, first, back, suffix = parts
         if not first or not back:
             missed["missing_instruction"] += 1
             continue
+        windows = (call, first + suffix if saves else first, back)
         segs = [pointers.locate(loads, addr, len(part))
-                for addr, part in zip((pc, dest, pc + len(call)), parts)]
+                for addr, part in zip((pc, dest, pc + len(call)), windows)]
         if any(not seg or not seg[2] & 1 for seg in segs):
             missed["not_executable"] += 1
         elif pc not in checked:
             missed["rejected_decode_or_address"] += 1
+        elif saves and checked[pc] is None:
+            missed["no_register_push"] += 1
         else:
             groups[tuple(seg[0] for seg in segs)].append((pc, dest, parts))
 
-    proof = work / "CallSites.lean"
+    proof = work / ("CalleeSaves.lean" if saves else "CallSites.lean")
+    site_type, receipt, batch = (("SaveSite", "SaveReceipt", "batchSaves") if saves else
+                                 ("Site", "Receipt", "batch"))
     rows = []
     with proof.open("w") as out:
         print("import Solver.EndToEnd.LinkedCallSite", "import Solver.AxiomGate",
@@ -252,16 +258,22 @@ def replay_call_sites(elf, work, calls, checked):
             mappings = " ".join(f"ok{i} mem{i}" for i in segments)
             for start in range(0, len(sites), 64):
                 j = len(rows)
-                name = f"calls{j}"
+                name = f"saves{j}" if saves else f"calls{j}"
                 vals = []
-                for k, (pc, dest, (call, first, back)) in enumerate(sites[start:start+64]):
-                    vals.append(f"⟨⟨{pc}, {list(call)}⟩, ⟨{dest}, {list(first)}⟩, {list(back)}⟩")
-                    rows.append(dict(pc=hex(pc), call=call.hex(), target=hex(dest),
-                                     first=first.hex(), continuation=hex(pc + len(call)),
-                                     resume=back.hex(), theorem=name, index=k, residual=[]))
-                print(f"def sites{j} : List Site := [{', '.join(vals)}]",
-                      f"theorem {name} : ∀ x ∈ sites{j}, Receipt binary image x :=",
-                      f"  batch parsed {mappings} (by decide +kernel)",
+                for k, (pc, dest, (call, first, back, suffix)) in enumerate(sites[start:start+64]):
+                    val = f"⟨⟨{pc}, {list(call)}⟩, ⟨{dest}, {list(first)}⟩, {list(back)}⟩"
+                    row = dict(pc=hex(pc), call=call.hex(), target=hex(dest),
+                               first=first.hex(), continuation=hex(pc + len(call)),
+                               resume=back.hex(), theorem=name, index=k, residual=[])
+                    if saves:
+                        row.update(register=checked[pc], width=8, push=(suffix or first).hex(),
+                                   push_pc=hex(dest + (len(first) if suffix else 0)))
+                        val = f"⟨{val}, {list(suffix)}, .{checked[pc]}, {row['width']}⟩"
+                    vals.append(val)
+                    rows.append(row)
+                print(f"def sites{j} : List {site_type} := [{', '.join(vals)}]",
+                      f"theorem {name} : ∀ x ∈ sites{j}, {receipt} binary image x :=",
+                      f"  {batch} parsed {mappings} (by decide +kernel)",
                       f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                       'throwError "call site audit failed"', sep="\n", file=out)
     before = digest(proof)
@@ -269,9 +281,11 @@ def replay_call_sites(elf, work, calls, checked):
                    cwd=ROOT, check=True)
     if before != digest(proof) or len(rows) + missed.total() != len(calls):
         raise ValueError("inconsistent call site replay")
-    receipts = work / "call-sites.jsonl"
+    receipts = work / ("callee-saves.jsonl" if saves else "call-sites.jsonl")
     receipts.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
-    return dict(property="Direct call step with decoded target and saved continuation",
+    description = ("Direct call and first register push preserve both stack words" if saves else
+                   "Direct call step with decoded target and saved continuation")
+    return dict(property=description,
                 unit="distinct direct call address", missed=missed,
                 targets=len({r["target"] for r in rows}),
                 receipts_sha256=digest(receipts), proof_sha256=before,
@@ -279,11 +293,11 @@ def replay_call_sites(elf, work, calls, checked):
                            ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
 
 
-def replay(elf, work, *, ports_only=False, calls_only=False):
+def replay(elf, work, *, ports_only=False, calls_only=False, saves_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
-    ranges = {} if ports_only or calls_only else inventory(elf)
+    ranges = {} if ports_only or calls_only or saves_only else inventory(elf)
     spans = work / "spans.txt"
     proposals, whole, ports, gates, edges, sources, landings, calls = propose(
         elf, ranges, spans, include_calls=not ports_only)
@@ -300,20 +314,29 @@ def replay(elf, work, *, ports_only=False, calls_only=False):
     pending = len(ranges) - len(proposals)
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
-    blocks, checked_calls = [], set()
+    blocks, checked_calls = [], {}
     for line in result.splitlines():
         pc, (kind, (detail, chunks)) = json.loads(line)
         if kind == "call":
-            if pc in checked_calls or calls.get(pc) != (detail, tuple(map(bytes, chunks))):
+            dest, reg = detail
+            parts = tuple(map(bytes, chunks))
+            proposed, windows = calls[pc]
+            if pc in checked_calls or dest != proposed or parts[:3] != windows[:3]:
                 raise ValueError("inconsistent direct call proposal")
-            checked_calls.add(pc)
+            if reg and parts[3] != windows[3]:
+                raise ValueError("inconsistent callee push proposal")
+            checked_calls[pc] = reg
         else:
             blocks.append((pc, kind, detail, chunks))
-    call_report = replay_call_sites(elf, work, calls, checked_calls)
+    call_reports = {}
+    if not saves_only:
+        call_reports["call_sites"] = replay_call_sites(elf, work, calls, checked_calls)
+    if not calls_only:
+        call_reports["callee_saves"] = replay_call_sites(elf, work, calls, checked_calls, saves=True)
     if digest(elf) != original:
         raise ValueError("ELF changed during call replay")
-    if calls_only:
-        report = dict(elf_sha256=original, call_sites=call_report)
+    if calls_only or saves_only:
+        report = dict(elf_sha256=original, **call_reports)
         (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
         return report
     # Ranges sharing an address can share a checked prefix. Rows arrive in span order.
@@ -400,7 +423,7 @@ def replay(elf, work, *, ports_only=False, calls_only=False):
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
-                  range_bound=range_report, conditional_targets=conditional, call_sites=call_report,
+                  range_bound=range_report, conditional_targets=conditional, **call_reports,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -575,7 +598,8 @@ if __name__ == "__main__":
     parser.add_argument("--work-dir", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--call-sites", action="store_true", help="only replay direct call sites")
+    mode.add_argument("--callee-saves", action="store_true", help="only replay first callee pushes")
     mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
     print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
-                            calls_only=args.call_sites)))
+                            calls_only=args.call_sites, saves_only=args.callee_saves)))

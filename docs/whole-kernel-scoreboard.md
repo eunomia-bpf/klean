@@ -34,6 +34,7 @@ inline assembly inventories.
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [Direct call, destination fetch and saved continuation](#direct-call-sites), linked x86-64 call addresses | 48,056 | 43,590 | 43,590 | 43,590 |
+| [First register save below the continuation](#first-callee-stack-save), linked x86-64 call addresses | 48,056 | 23,978 | 23,978 | 23,978 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
@@ -281,6 +282,29 @@ The step uses immutable instruction bytes and a separate total virtual data
 store. The result does not establish that execution reaches the call, that
 the stack is mapped, that either endpoint executes or that the callee returns.
 It gives no additional credit to whole functions or source-level calls.
+
+### First callee stack save
+
+Of the direct calls above, **23,978** closed through a register push at
+**5,117** distinct destinations. The push was the first instruction at
+7,811 sites and followed ENDBR64 at 16,167. Another 19,612 checked calls
+lacked this prefix. The same 4,058 mapping and 408 decode or address
+failures remain open.
+
+[`LinkedCallSite.batchSaves`](../solver/Solver/EndToEnd/LinkedCallSite.lean)
+checks the register and eight-byte width against the loaded instructions.
+Starting at a live call with RSP equal to `s`, the byte and graph steps
+reach RSP `s - 16`. The word there holds the register value just before
+PUSH, including `s - 8` for PUSH RSP. The word at `s - 8` still holds the
+continuation. Both addresses use modular 64-bit arithmetic. The same
+immutable text and separate virtual data assumptions apply. This gives
+no entry reachability, stack mapping, register restoration or return
+guarantee.
+
+The sweep reports `linked.callee_saves` separately. Each row of
+`callee-saves.jsonl` identifies the call, target, continuation, push,
+register, width and batch proof. The ledger SHA-256 is
+`a300efdc19508fc9aad23e146ae906dfbf3ac3b435e4e3a582d7edc1fa75a718`.
 
 ### Linked data slots and target execution
 
@@ -840,6 +864,7 @@ To replay the linked checks after building, use a fresh directory.
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
 .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --call-sites --work-dir "$WORK/call-sites"
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --callee-saves --work-dir "$WORK/callee-saves"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```

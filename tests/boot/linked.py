@@ -132,10 +132,50 @@ datum: .byte 0xc3
         assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
 
 
+def check_callee_saves(work):
+    source, elf, out = work / "saves.S", work / "saves", work / "saves-out"
+    source.write_text("""
+.text
+.globl entry
+direct: push %rsp
+entry:
+    call direct
+    call guarded
+    call narrow
+    call indirect
+    ret
+guarded: endbr64; push %r15
+narrow: pushw %ax
+indirect: pushq (%rax)
+""")
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,entry", source, "-o", elf],
+                   check=True)
+    result = subprocess.check_output([SOLVE, "linked", elf, "--callee-saves", "--work-dir", out],
+                                     cwd=ROOT, text=True)
+    report = json.loads(result)["callee_saves"]
+    assert report["tiers"] == dict(Extracted=4, LocallyCertified=2,
+                                   ConditionallyMachineVerified=2, ClosedForProperty=2), report
+    assert report["missed"] == {"no_register_push": 2}, report
+    direct, guarded = map(json.loads, (out / "callee-saves.jsonl").read_text().splitlines())
+    assert direct["register"] == "rsp" and direct["target"] == direct["push_pc"]
+    assert guarded["register"] == "r15" and guarded["push"] == "4157"
+    assert int(guarded["push_pc"], 16) == int(guarded["target"], 16) + 4
+    assert direct["width"] == guarded["width"] == 8
+    proof = (out / "CalleeSaves.lean").read_text()
+    for replacement in (".r14, 8", ".r15, 2"):
+        assert proof.count(".r15, 8") == 1
+        bad = work / "BadSave.lean"
+        bad.write_text(proof.replace(".r15, 8", replacement))
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         check_call_sites(work)
+        check_callee_saves(work)
         check_range_bounds(work)
         elf = work / "image"
         source = work / "ranges.S"
@@ -207,6 +247,7 @@ def main():
         report = json.loads(result)
         assert report["conditional_targets"]["tiers"]["ClosedForProperty"] == 1
         assert report["call_sites"]["tiers"]["ClosedForProperty"] == 1
+        assert report["callee_saves"]["tiers"]["ClosedForProperty"] == 0
         totals = report["tiers"]
         assert totals["Extracted"] == range_count and totals["ClosedForProperty"] == 7
         linked = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]

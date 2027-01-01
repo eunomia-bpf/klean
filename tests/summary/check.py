@@ -7,8 +7,10 @@ sys.path.insert(0, str(HERE.parents[1] / "solver/flow"))
 import forward
 import reduced_product as rp
 import ashr
+import addition
 import bitwise
 import extrema
+import equality_guard
 import guard_bounds
 import subtraction
 import truncation
@@ -396,8 +398,10 @@ def calls():
 
 if __name__ == "__main__":
     ashr.main()
+    addition.main()
     bitwise.main()
     extrema.main()
+    equality_guard.main()
     guard_bounds.main()
     subtraction.main()
     truncation.main()

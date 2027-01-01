@@ -43,6 +43,12 @@ CASES = [
     ("zero sdiv 0", "sdiv", {}, span(0, 0), span(0, 0), False),
     ("zero srem 0", "srem", {}, span(0, 0), span(0, 0), False),
     # Minimum signed dividend: only -1 overflows.
+    # Divisor interval ending at -1: INT_MIN in the dividend may trap,
+    # raising the dividend's lower endpoint by one excludes it.
+    ("range sdiv -2..-1 with INT_MIN", "sdiv", {}, span(SIGN, u(-1)), span(u(-2), u(-1)), False),
+    ("range srem -2..-1 with INT_MIN", "srem", {}, span(SIGN, u(-1)), span(u(-2), u(-1)), False),
+    ("range sdiv -2..-1 above INT_MIN", "sdiv", {}, span(SIGN + 1, u(-1)), span(u(-2), u(-1)), True),
+    ("range srem -2..-1 above INT_MIN", "srem", {}, span(SIGN + 1, u(-1)), span(u(-2), u(-1)), True),
     ("minimum sdiv -1", "sdiv", {}, span(SIGN, SIGN), span(u(-1), u(-1)), False),
     ("minimum srem -1", "srem", {}, span(SIGN, SIGN), span(u(-1), u(-1)), False),
     ("minimum sdiv -2", "sdiv", {}, span(SIGN, SIGN), span(u(-2), u(-2)), True),

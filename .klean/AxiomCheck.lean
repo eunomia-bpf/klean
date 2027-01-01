@@ -62,6 +62,7 @@ import Solver.FlowCheck
 import Solver.Machine.DMA
 import Solver.Machine.Device.PostedOutput
 import Solver.Machine.Device.PostedReplay
+import Solver.Machine.Device.PostedStream
 import Solver.Llvm.Poison
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
@@ -118,6 +119,7 @@ import Solver.EndToEnd.TranslatedBlock
 import Solver.EndToEnd.SyscallEntry
 import Solver.EndToEnd.UserCopy
 import Solver.EndToEnd.CopyOut
+import Solver.EndToEnd.PolledCopy
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
@@ -706,6 +708,7 @@ open Lean
     ``Klean.Llvm.OverflowOp.recover,
     ``Klean.Llvm.Effect.next_checked,
     ``Klean.Llvm.ScalarOp.propagate,
+    ``Klean.Llvm.ScalarOp.word_of_eval,
     ``Klean.Llvm.ScalarOp.abs_poison,
     ``Klean.Llvm.Effect.next_scalar,
     ``Solver.Machine.Bus.read_queue,
@@ -714,6 +717,8 @@ open Lean
     ``Solver.Machine.Bus.read_iff_nondeterministic,
     ``Solver.Machine.Bus.read_iff,
     ``Solver.Machine.Bus.drain_valid,
+    ``Solver.Machine.Bus.drain_append,
+    ``Solver.Machine.Bus.drain_of_flush,
     ``Solver.Machine.DMA.flush_queue,
     ``Klean.Llvm.Effect.Hardware.routed_load,
     ``Klean.Llvm.Effect.Hardware.mmio_read_observed,
@@ -1331,6 +1336,10 @@ open Lean
     ``Solver.Certificate.LinkedLeaf.fetch_loaded,
     ``Solver.Machine.PolledOutput.observed,
     ``Solver.Machine.PolledOutput.complete,
+    ``Solver.Machine.PolledOutput.trace_split,
+    ``Solver.Machine.PolledOutput.observe_split,
+    ``Solver.Machine.PolledOutput.trace_all_busy,
+    ``Solver.Machine.PolledOutput.trace_drained,
     ``Solver.Machine.PolledOutput.output_poll,
     ``Solver.Machine.PolledOutput.output_send,
     ``Solver.Machine.PolledOutput.valid_registerBank,
@@ -1343,10 +1352,16 @@ open Lean
     ``Solver.Machine.PostedOutput.replay_generated,
     ``Solver.Machine.PostedOutput.replay_iff,
     ``Solver.Machine.PostedOutput.replay_execute,
+    ``Solver.Machine.PostedOutput.Stream.feed_append,
+    ``Solver.Machine.PostedOutput.Stream.checkChunks_eq,
+    ``Solver.Machine.PostedOutput.Stream.check_iff,
+    ``Solver.Machine.PostedOutput.Stream.checkChunks_iff,
+    ``Solver.Machine.PostedOutput.Stream.check_execute,
     ``Solver.Machine.PolledOutput.valid_bank,
     ``Solver.Machine.PolledOutput.read,
     ``Solver.Machine.PolledOutput.write,
     ``Solver.Machine.PolledOutput.execute,
+    ``Solver.Machine.PolledOutput.execute_split,
     ``Solver.Machine.PolledOutput.replay_sound,
     ``Solver.Machine.PolledOutput.replay_generated,
     ``Solver.Machine.PolledOutput.replay_iff,
@@ -1441,15 +1456,18 @@ open Lean
     ``Klean.Llvm.Reduced.reduce_exact,
     ``Klean.Llvm.Reduced.Span.mayOnes_sound,
     ``Klean.Llvm.Reduced.Span.disjoint,
+    ``Klean.Llvm.Reduced.Span.sum_sound,
     ``Klean.Llvm.Reduced.Span.quotient_sound,
     ``Klean.Llvm.Reduced.Span.remainder_sound,
     ``Klean.Llvm.Reduced.binary_sound,
     ``Klean.Llvm.Reduced.address_sound,
     ``Klean.Llvm.Reduced.signExtend_sound,
     ``Klean.Llvm.Reduced.Span.limit_sound,
+    ``Klean.Llvm.Reduced.Span.signedLimit_sound,
     ``Klean.Llvm.Reduced.scalarTransfer_sound,
     ``Klean.Llvm.Reduced.compareSpan_sound,
     ``Klean.Llvm.Reduced.truncateValue_sound,
+    ``Klean.Llvm.Reduced.Span.equalGuard_sound,
     ``Klean.Llvm.Reduced.test_sound,
     ``Klean.Llvm.Reduced.preserve,
     ``Klean.Llvm.Reduced.represented,
@@ -1614,6 +1632,7 @@ run_meta do
     ``Solver.CallGraph.Memory.verified,
     ``Solver.CallGraph.Memory.discharge,
     ``Solver.CallGraph.Payload.combine,
+    ``Solver.CallGraph.Payload.scalarDefined,
     ``Solver.CallGraph.Payload.verified,
     ``Solver.CallGraph.Payload.discharge]
   let bad := Klean.badAxiomsOf env cs
@@ -1691,12 +1710,16 @@ run_meta do
   IO.println "AxiomGate ok (indexed ELF function array)"
 
 run_meta do
-  let cs := [``Solver.EndToEnd.CopyOut.buffered,
+  let cs := [``Solver.EndToEnd.CopyOut.buffered_prefix,
+    ``Solver.EndToEnd.PolledCopy.payload,
+    ``Solver.EndToEnd.PolledCopy.replay_iff,
+    ``Solver.EndToEnd.PolledCopy.execute,
+    ``Solver.EndToEnd.CopyOut.buffered,
     ``Solver.EndToEnd.CopyOut.certified,
     ``Solver.EndToEnd.CopyOut.replay]
   let bad := Klean.badAxiomsOf (← getEnv) cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
-  IO.println s!"AxiomGate ok ({cs.length} copy to port statements)"
+  IO.println s!"AxiomGate ok ({cs.length} copy to device statements)"
 
 run_meta do
   let cs := [``Solver.EndToEnd.WritePath.source_eq,

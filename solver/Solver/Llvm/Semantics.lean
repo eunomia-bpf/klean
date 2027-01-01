@@ -450,6 +450,39 @@ def ScalarOp.eval (op : ScalarOp) (w : Nat) (args : List Scalar) : Option Scalar
     return if flag == 1 && v == BitVec.intMin w then .poison else .word v.abs.toNat
   | _, _ => none
 
+/-- With word inputs, a successful evaluation produces a word. The operation
+can still fail to evaluate, for example on an argument list of the wrong length. -/
+def ScalarOp.preservesWords : ScalarOp → Bool
+  | .count .population | .reverse _ | .limit .. | .funnelShift _ | .saturate .. => true
+  | _ => false
+
+theorem ScalarOp.word_of_eval {op : ScalarOp} {w : Nat} {xs : List Word} {v : Scalar}
+    (known : op.preservesWords = true) (run : op.eval w (xs.map Scalar.word) = some v) :
+    ∃ x, v = .word x := by
+  cases op with
+  | count k =>
+    cases k <;> try contradiction
+    match xs with
+    | [x] => cases run; exact ⟨_, rfl⟩
+    | [] | _ :: _ :: _ => contradiction
+  | reverse k =>
+    match xs with
+    | [x] => cases run; exact ⟨_, rfl⟩
+    | [] | _ :: _ :: _ => contradiction
+  | limit =>
+    match xs with
+    | [x,y] => cases run; exact ⟨_, rfl⟩
+    | [] | [_] | _ :: _ :: _ :: _ => contradiction
+  | funnelShift =>
+    match xs with
+    | [x,y,z] => cases run; exact ⟨_, rfl⟩
+    | [] | [_] | [_,_] | _ :: _ :: _ :: _ :: _ => contradiction
+  | abs => contradiction
+  | saturate =>
+    match xs with
+    | [x,y] => cases run; exact ⟨_, rfl⟩
+    | [] | [_] | _ :: _ :: _ :: _ => contradiction
+
 theorem ScalarOp.propagate (w : Nat) (a b : Scalar) (dir high : Bool) :
     (funnelShift dir).eval w [.poison, a, b] = some .poison ∧
     (funnelShift dir).eval w [a, .poison, b] = some .poison ∧

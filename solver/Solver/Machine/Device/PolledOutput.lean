@@ -99,6 +99,38 @@ theorem complete (vs bs : List UInt8) (enough : bs.length ≤ vs.countP c.ready)
     observe c i d (trace c i d vs bs) = bs := by
   rw [observed, List.take_of_length_le enough]
 
+/-- A status schedule splits its trace without dropping the payload that
+the busy prefix left behind. -/
+theorem trace_split (xs ys bs : List UInt8) :
+    trace c i d (xs ++ ys) bs =
+      trace c i d xs bs ++ trace c i d ys (bs.drop (xs.countP c.ready)) := by
+  induction xs generalizing bs with
+  | nil => simp [trace]
+  | cons v vs ih =>
+    cases bs with
+    | nil => simp [trace]
+    | cons b bs =>
+      rw [List.cons_append]
+      simp only [trace, List.countP_cons]
+      cases c.ready v <;> simp [ih]
+
+theorem observe_split (xs ys bs : List UInt8) :
+    observe c i d (trace c i d (xs ++ ys) bs) =
+      observe c i d (trace c i d xs bs) ++
+        observe c i d (trace c i d ys (bs.drop (xs.countP c.ready))) := by
+  rw [trace_split, observe, List.filterMap_append]
+  rfl
+
+/-- An all-busy prefix leaves every payload byte for the rest of the schedule. -/
+theorem trace_all_busy (xs ys bs : List UInt8) (busy : xs.countP c.ready = 0) :
+    trace c i d (xs ++ ys) bs = trace c i d xs bs ++ trace c i d ys bs := by
+  rw [trace_split, busy]; simp
+
+/-- A prefix that already exhausted the payload leaves no suffix output. -/
+theorem trace_drained (xs ys bs : List UInt8) (short : bs.length ≤ xs.countP c.ready) :
+    trace c i d (xs ++ ys) bs = trace c i d xs bs := by
+  rw [trace_split, List.drop_eq_nil_of_le short]; simp [trace]
+
 private theorem same : (c.space == c.space) = true := by cases c.space <;> rfl
 
 theorem valid_registerBank (posted : Bool) (ok : c.valid = true) :
@@ -214,5 +246,18 @@ theorem execute (ok : c.valid = true) (vs bs : List UInt8)
       t.bus d = [] ∧ t.memory = s.memory := by
   obtain ⟨t, run, done, mem, _⟩ := execute_schedule c i d false ok vs bs s empty
   exact ⟨t, run, done, mem⟩
+
+/-- Realize a split status schedule on the same device. The suffix starts
+where the prefix left its queue and memory. -/
+theorem execute_split (ok : c.valid = true) (xs ys bs : List UInt8)
+    (s : DMA.State p c.bank.spec) (empty : s.bus d = []) :
+    ∃ t, Steps (DMA.machine p c.bank.spec) s (trace c i d (xs ++ ys) bs) t ∧
+      t.bus d = [] ∧ t.memory = s.memory := by
+  obtain ⟨u, first, clear, mem⟩ := execute c i d ok xs bs s empty
+  obtain ⟨t, second, done, keep⟩ :=
+    execute c i d ok ys (bs.drop (xs.countP c.ready)) u clear
+  refine ⟨t, ?_, done, keep.trans mem⟩
+  rw [trace_split]
+  exact Steps.trans first second
 
 end Solver.Machine.PolledOutput

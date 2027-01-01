@@ -38,6 +38,21 @@ theorem mapM_total {α β : Type} {f : α → Option β} {l : List α}
     obtain ⟨ys, hys, len⟩ := ih fun z hz => h z (by simp [hz])
     exact ⟨y :: ys, by simp [List.mapM_cons, hy, hys], by simp [len]⟩
 
+/-- Even on a fault, a sender aliasing just the completed part reads the
+original source prefix. No mapping for the denied byte is required. -/
+theorem buffered_prefix {q : UserCopy.Request} {m : PhysicalMemory} {n : Nat} {r : UserCopy.Result}
+    (ok : UserCopy.Exact q m n r)
+    {pt : PageTable} {allow : VirtAddr → PhysAddr → Bool} {c : Machine.Tlb} {a : Nat}
+    (alias : Alias pt allow c a q.dst r.done) :
+    buffer pt allow r.ram c a r.done = source q m r.done := by
+  refine mapM_congr fun j hj => ?_
+  have lt := List.mem_range.mp hj
+  obtain ⟨u, v, hu, hv, byte⟩ := ok.copied j lt
+  obtain ⟨hit, permit⟩ := alias.2 j lt v hv
+  have small : a + j < 2^64 := Nat.lt_of_lt_of_le (Nat.add_lt_add_left lt a) alias.1
+  simp only [sample, hit, permit, hu, Option.map_some]
+  simp [small, byte, guard]
+
 /-- A complete copy makes the sender's buffer equal to the original source. -/
 theorem buffered {q : UserCopy.Request} {m : PhysicalMemory} {n : Nat} {r : UserCopy.Result}
     (ok : UserCopy.Exact q m n r)
@@ -45,13 +60,9 @@ theorem buffered {q : UserCopy.Request} {m : PhysicalMemory} {n : Nat} {r : User
     {pt : PageTable} {allow : VirtAddr → PhysAddr → Bool} {c : Machine.Tlb} {a : Nat}
     (alias : Alias pt allow c a q.dst n) :
     buffer pt allow r.ram c a n = source q m n := by
-  refine mapM_congr fun j hj => ?_
-  have lt := List.mem_range.mp hj
-  obtain ⟨u, v, hu, hv, byte⟩ := ok.copied j ((ok.complete mapped).2.symm ▸ lt)
-  obtain ⟨hit, permit⟩ := alias.2 j lt v hv
-  have small : a + j < 2^64 := Nat.lt_of_lt_of_le (Nat.add_lt_add_left lt a) alias.1
-  simp only [sample, hit, permit, hu, Option.map_some]
-  simp [small, byte, guard]
+  have done := (ok.complete mapped).2
+  rw [← done] at alias ⊢
+  exact buffered_prefix ok alias
 
 /-- For a loaded image `m`: a copy which avoids the checked instructions and
 the exception record completes, and the port then observes exactly the source

@@ -99,9 +99,15 @@ def binary(op, flags, width, left, right):
         return Span(max(a.lo, b.lo, must_a | must_b), may_a | may_b)
     sign = 1 << (width - 1)
     x, y = a.signed(width), b.signed(width)
-    if op == "add" and a.hi + b.hi < 1 << width:
-        if not flags.get("nsw") or (-sign <= x.lo + y.lo and x.hi + y.hi < sign):
-            return Span(a.lo + b.lo, a.hi + b.hi)
+    if op == "add":
+        lo, hi, modulus = a.lo + b.lo, a.hi + b.hi, 1 << width
+        if flags.get("nsw") and not (-sign <= x.lo + y.lo and x.hi + y.hi < sign):
+            return None
+        if hi < modulus:
+            return Span(lo, hi)
+        if flags.get("nuw"):
+            return None
+        return Span(lo - modulus, hi - modulus) if lo >= modulus else WORD
     wrap = flags.get("nsw") or flags.get("nuw")
     if op == "sub" and (not flags.get("nuw") or b.hi <= a.lo):
         if not flags.get("nsw") or (-sign <= x.lo - y.hi and x.hi - y.lo < sign):
@@ -111,8 +117,6 @@ def binary(op, flags, width, left, right):
                 modulus = 1 << width
                 return Span(a.lo + modulus - b.hi, a.hi + modulus - b.lo)
             return WORD
-    if op == "add" and not flags.get("nuw") and -sign <= x.lo + y.lo and x.hi + y.hi < sign:
-        return WORD
     if op in ("udiv", "urem") and 0 < b.lo <= b.hi:
         if op == "udiv":
             if flags.get("exact"):
@@ -128,7 +132,7 @@ def binary(op, flags, width, left, right):
                 (max(a.hi, upper) < sign and (op == "shl" or b.hi < sign))):
             lower = a.lo * (b.lo if op == "mul" else 1 << b.lo)
             return Span(lower, upper)
-    if op in ("add", "sub", "mul") and not wrap:
+    if op in ("sub", "mul") and not wrap:
         return WORD
     if op == "shl" and b.hi < width and not wrap:
         return WORD
@@ -196,15 +200,25 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
         intrinsic = TOTAL_INTRINSIC.fullmatch(name or "")
         if intrinsic:
             width = int(intrinsic[2])
-            if intrinsic[1] in ("umin", "umax"):
+            if intrinsic[1] in ("umin", "umax", "smin", "smax"):
                 if len(ins["args"]) != 2:
                     return None
                 a, b = (read(env, arg, width) for arg in ins["args"])
                 if a is None or b is None:
                     return None
                 a, b = a.clip(width), b.clip(width)
-                limit = max if intrinsic[1] == "umax" else min
-                return Span(limit(a.lo, b.lo), limit(a.hi, b.hi))
+                limit = max if intrinsic[1] in ("umax", "smax") else min
+                if intrinsic[1].startswith("u"):
+                    return Span(limit(a.lo, b.lo), limit(a.hi, b.hi))
+                a, b = a.signed(width), b.signed(width)
+                sign = 1 << (width - 1)
+                lo = max(-sign, limit(a.lo, b.lo))
+                hi = min(sign - 1, limit(a.hi, b.hi))
+                if lo >= 0:
+                    return Span(lo, hi)
+                if hi < 0:
+                    return Span(lo + 2 * sign, hi + 2 * sign)
+                return Span(0, 2 * sign - 1)
             if (intrinsic[1] != "bswap" or width % 16 == 0) and all(
                     read(env, arg, width) for arg in ins["args"]):
                 return WORD
@@ -266,21 +280,32 @@ def successors(term):
 def guard_bounds(test, selector, env):
     """Refine the compared register only when its full word fits the comparison."""
     pred = test.get("pred")
-    if (pred not in ("ult", "ule", "ugt", "uge") or test["result"] != selector
+    if (pred not in ("eq", "ne", "ult", "ule", "ugt", "uge") or test["result"] != selector
             or not test["ty"].startswith("i")):
         return None
     reg, literal = test["lhs"], test["rhs"]
-    if reg.lstrip("-").isdigit():
+    if not reg.startswith("%"):
         reg, literal = literal, reg
-        pred = {"ult": "ugt", "ule": "uge", "ugt": "ult", "uge": "ule"}[pred]
+        pred = {"ult": "ugt", "ule": "uge", "ugt": "ult", "uge": "ule"}.get(pred, pred)
+    literal = {"true": "1", "false": "0"}.get(literal, literal)
     if reg == selector or reg not in env or not literal.lstrip("-").isdigit():
         return None
     w = int(extract.iw(test["ty"], 32)) or 32
     s = env[reg]
     if s.hi is None or s.hi >= 1 << w:
         return None
+    k = int(literal) % (1 << w)
+    if pred in ("eq", "ne"):
+        same = Span(k, k) if s.lo <= k <= s.hi else s
+        # An interval cannot exclude an interior point or represent an empty edge.
+        other = s
+        if k == s.lo < s.hi:
+            other = Span(s.lo + 1, s.hi)
+        elif s.lo < s.hi == k:
+            other = Span(s.lo, s.hi - 1)
+        return (reg, same, other) if pred == "eq" else (reg, other, same)
     # First value on the high side, possibly one past the maximum.
-    cut = int(literal) % (1 << w) + (pred in ("ule", "ugt"))
+    cut = k + (pred in ("ule", "ugt"))
     low = Span(s.lo, max(s.lo, min(s.hi, cut - 1)))
     high = Span(min(s.hi, max(s.lo, cut)), s.hi)
     return (reg, low, high) if pred in ("ult", "ule") else (reg, high, low)

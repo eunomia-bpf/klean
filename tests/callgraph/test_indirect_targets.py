@@ -562,6 +562,24 @@ class ReturnStoresTest(unittest.TestCase):
             changed, _ = replay(source.replace("ret i32 7", "ret i32 poison"))
             self.assertEqual(changed, roots - {"save_recursive"})
 
+            # Both dispatch slots depend on first(), one via a nested call.
+            # Preserve the table and change only the producer of its return.
+            def with_intrinsic(call):
+                return source.replace("and i32 %x, 127", "call i32 " + call) + """
+declare i32 @llvm.bswap.i32(i32)
+declare i32 @llvm.ctlz.i32(i32, i1)
+declare i32 @llvm.uadd.sat.i32(i32, i32)
+"""
+
+            good = with_intrinsic("@llvm.bswap.i32(i32 %x)")
+            self.assertEqual(replay(good)[0], roots)
+            self.assertEqual(replay(with_intrinsic("@llvm.uadd.sat.i32(i32 %x, i32 1)"))[0], roots)
+            for call in ("@llvm.bswap.i32(i32 poison)", "@llvm.ctlz.i32(i32 0, i1 true)"):
+                self.assertEqual(replay(with_intrinsic(call))[0], roots - {"save_table"})
+            cached, stats = replay(good)
+            self.assertEqual(cached, roots)
+            self.assertEqual(stats["cache_hits"], stats["components"])
+
 
 if __name__ == "__main__":
     unittest.main()

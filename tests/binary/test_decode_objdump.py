@@ -156,7 +156,7 @@ def expected(op, length):
     packed = lambda d: "pd" if d == "true" else "ps"
     fp = lambda s: "QWORD" if size(s) == "q" else "DWORD"
     relative = lambda v: ("imm", (length + number(v)) & MASK)
-    if kind in ("endbr64", "hlt", "ret", "trap"):
+    if kind in ("endbr64", "hlt", "ret", "leave", "trap"):
         return {"trap": "syscall"}.get(kind, kind), []
     if kind in ("flagop", "cext"):
         return tail(args[0]), []

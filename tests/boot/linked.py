@@ -94,6 +94,16 @@ def main():
             ("alias_read", "read"): "return", ("transfer",): "direct_jump",
             ("select_value",): "return", ("split_path",): "conditional_graph",
             ("back_edge",): "conditional_graph"}
+        returns = report["returns"]
+        assert returns["tiers"] == dict(Extracted=len(cases), LocallyCertified=3,
+                                        ConditionallyMachineVerified=3, ClosedForProperty=3)
+        assert returns["paths"] == {"return": 2, "conditional_graph": 1}
+        successful = [json.loads(line) for line in (out / "returns.jsonl").read_text().splitlines()]
+        assert {tuple(r["symbols"]) for r in successful} == {
+            ("alias_read", "read"), ("select_value",), ("split_path",)}
+        focused = subprocess.check_output([SOLVE, "linked", "--returns", elf,
+                                           "--work-dir", work / "returns"], cwd=ROOT, text=True)
+        assert json.loads(focused) == returns
         report = json.loads(result)["ports"]
         assert report["layout_checked"] and set(report["tiers"].values()) == {len(expected)}
         ports = [json.loads(line) for line in (out / "ports.jsonl").read_text().splitlines()]
@@ -134,6 +144,14 @@ def main():
         # Reverse the direction of the memory move, retaining the same length.
         load = bytes.fromhex("488b4708")
         assert image.count(load) == 1
+        # The same load into RSP still preserves memory but loses the continuation.
+        elf.write_bytes(image.replace(load, bytes.fromhex("488b6708")))
+        altered = subprocess.check_output([SOLVE, "linked", "--returns", elf,
+                                           "--work-dir", work / "clobber"], cwd=ROOT, text=True)
+        assert json.loads(altered)["tiers"]["ClosedForProperty"] == 2
+        stale = subprocess.run(["lake", "env", "lean", out / "Returns.lean"],
+                               cwd=ROOT, stdout=subprocess.PIPE, text=True)
+        assert stale.returncode and "decide" in stale.stdout, stale.stdout
         # Replace one port instruction with a same-size NOP pair.
         pattern = bytes.fromhex("eceee4ffe6ff")
         assert image.count(pattern) == 1

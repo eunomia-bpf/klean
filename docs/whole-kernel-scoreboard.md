@@ -29,6 +29,7 @@ inline assembly inventories.
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 912 | 912 | 912 |
 | [Step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,638 | 2,638 | 2,638 |
+| [Bounded live return](../solver/Solver/EndToEnd/LinkedReturn.lean), linked x86-64 ranges | 16,435 | 1,232 | 1,232 | 1,232 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -106,6 +107,33 @@ a possible terminal fault. The destination has no implied contract.
 This sequential result excludes concurrent interference, translation,
 runtime patching, boot reachability, successful return and source
 correspondence. No SSA or inline site receives credit from a matching name.
+
+### Bounded near returns on the loaded image
+
+On the same minimal executable, Lean proved that **1,232** ranges return
+to the address saved on the entry stack within the checked bound. They
+include 1,025 straight-line ranges and 207 conditional graphs. Of these
+1,232 ranges, 1,092 contain instructions beyond ENDBR64 and RET. The 77
+audited batches cover 7,430 instruction spans, including 582 conditional
+branches. The largest bound is 172 steps.
+All 1,232 are among the 2,638 ranges with step bounds. Of the other
+1,406 bounded ranges, 1,391 contain direct jumps and 15 fail the scalar
+stack check. In total, 15,203 ranges remain open for this property.
+
+The [return checker](../solver/Solver/EndToEnd/LinkedReturn.lean) strengthens
+the step bound for forward graphs whose only exits are near returns. The
+proof checks the ELF64 load map, executable symbol extent, bytes and
+instruction boundaries. The initial register state and prior memory are
+arbitrary. The caller supplies a canonical eight-byte continuation at
+entry RSP in the loaded store. Code, stack and data share this store.
+
+Every concrete trace has a matching graph trace and takes at most the
+number of instructions in the partition. Every prefix extends to an exit.
+Until RET, RSP keeps its initial value. At exit the CPU is live, RIP equals
+the original continuation and RSP has advanced by eight modulo 2^64.
+Memory remains unchanged throughout. The result excludes interference,
+address translation, runtime patching, caller reachability and execution
+after the return.
 
 ### Linked scalar port exchanges
 
@@ -573,6 +601,7 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked --returns "$BUILD/vmlinux" --work-dir "$WORK/returns"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
@@ -582,6 +611,13 @@ Its SHA-256 is
 `e61d1001e9ef960cc263cb6745f9823d4e9b0ee427fd256f1419abd780bc412f`.
 The shadow summary also records the digests of the input image,
 `spans.txt` and `ShadowReplay.lean`.
+
+The default linked command includes the near-return report under
+`returns`. The focused command writes the same report at the root of
+`summary.json`. Replay `Returns.lean` with the original executable at its
+recorded path. Each entry in `returns.jsonl` identifies the symbol slot,
+partition, step bound and audited batch theorem. The ledger SHA-256 is
+`f2170a090145fdb231c7dea5e5bbf2a752435458f9eaee9e97a93f772e2f381a`.
 
 `linked.jsonl` records addresses, symbol aliases, widths, bytes, replay
 paths and theorem names. Its SHA-256 is

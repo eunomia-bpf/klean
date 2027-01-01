@@ -1,4 +1,4 @@
-"""Replay write exclusion and scalar port exchanges in linked ELF64 files."""
+"""Replay write exclusion, bounded returns and scalar port exchanges in linked ELF64 files."""
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
@@ -178,7 +178,59 @@ def replay_ports(elf, work, candidates, gates):
                            ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
-def replay(elf, work, *, ports_only=False):
+def replay_returns(elf, work, ranges, candidates, original):
+    raw = elf.read_bytes()
+    if sha256(raw).hexdigest() != original:
+        raise ValueError("ELF changed before return replay")
+    _, symbols = pointers.inventory(raw, {})
+    loads, header = pointers.load_map(raw, elf)
+    lines = ["import Solver.EndToEnd.LinkedReturn", "import Solver.AxiomGate",
+             "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedReturn",
+             "noncomputable section", "set_option maxRecDepth 8192", *header]
+    groups = defaultdict(list)
+    missed = Counter(no_return_proof=len(ranges) - len(candidates))
+    for row in candidates:
+        pc, size = int(row["pc"], 16), row["size"]
+        text = pointers.locate(loads, pc, size)
+        if not text or not text[2] & 1 or (pc, size) not in symbols:
+            missed["missing_executable_extent"] += 1
+            continue
+        table, slot = symbols[pc, size]
+        groups[text[0]].append(dict(row, table=table, symbol=slot))
+    receipts = []
+    batches = 0
+    for seg, rows in sorted(groups.items()):
+        for j in range(0, len(rows), 16):
+            part = rows[j:j+16]
+            name = f"ret{batches}"
+            vals = ", ".join(f"⟨{r['pc']}, {r['table']}, {r['symbol']}, {pointers.body(r)}⟩"
+                             for r in part)
+            lines.extend([f"def rows{batches} : List Row := [{vals}]",
+                          f"theorem {name} : ∀ r ∈ rows{batches}, Receipt binary image r :=",
+                          f"  replay parsed ok{seg} mem{seg} (by decide +kernel)",
+                          f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                          'throwError "return audit failed"'])
+            receipts.extend(dict(r, theorem=name) for r in part)
+            batches += 1
+    proof = work / "Returns.lean"
+    code = "\n".join(lines) + "\n"
+    proof.write_text(code)
+    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    if proof.read_text() != code or elf.read_bytes() != raw:
+        raise ValueError("return replay input changed")
+    ledger = work / "returns.jsonl"
+    ledger.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in receipts))
+    count = len(receipts)
+    return dict(property="Bounded live return to the canonical entry stack word, RSP + 8, unchanged memory",
+                unit="distinct nonempty STT_FUNC range", elf_sha256=original,
+                receipts_sha256=digest(ledger), proof_sha256=digest(proof), batches=batches,
+                paths=Counter(r["exit"] for r in receipts), open_ranges=missed,
+                tiers=dict(Extracted=len(ranges), LocallyCertified=count,
+                           ConditionallyMachineVerified=count, ClosedForProperty=count))
+
+
+def replay(elf, work, *, ports_only=False, returns_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
@@ -195,6 +247,28 @@ def replay(elf, work, *, ports_only=False):
     pending = len(ranges) - len(proposals)
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
+    candidates, accepted = [], []
+    for line in result.splitlines():
+        pc, (linear, (bounded, (can_return, chunks))) = json.loads(line)
+        parts = list(map(bytes, chunks))
+        raw = b"".join(parts)
+        key = pc, len(raw)
+        if proposals.pop(key) != parts:
+            raise ValueError("disassembly disagrees with executable load bytes")
+        end = "return" if parts[-1] == b"\xc3" else "direct_jump"
+        payload = len(parts) - 1 - int(parts[0] == bytes.fromhex("f30f1efa"))
+        if not linear:
+            end = "conditional_graph"
+        row = dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
+                   widths=list(map(len, parts)), bytes=raw.hex(), exit=end, residual=[])
+        if can_return:
+            candidates.append(dict(row, steps=len(parts)))
+        if not returns_only:
+            accepted.append((row, linear, bounded, chunks, payload))
+    returns = replay_returns(elf, work, ranges, candidates, original)
+    if returns_only:
+        (work / "summary.json").write_text(json.dumps(returns, indent=2) + "\n")
+        return returns
     rows = []
     counts = Counter()
     proof = work / "LinkedReplay.lean"
@@ -202,13 +276,8 @@ def replay(elf, work, *, ports_only=False):
         print("import Solver.EndToEnd.LinkedBound\nimport Solver.EndToEnd.LinkedGraph\n"
               "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
-        for line in result.splitlines():
-            pc, (linear, (bounded, chunks)) = json.loads(line)
-            parts = list(map(bytes, chunks))
-            raw = b"".join(parts)
-            key = pc, len(raw)
-            if proposals.pop(key) != parts:
-                raise ValueError("disassembly disagrees with executable load bytes")
+        for row, linear, bounded, chunks, payload in accepted:
+            pc, raw, end = int(row["pc"], 16), bytes.fromhex(row["bytes"]), row["exit"]
             name = f"block{len(rows)}"
             module = "LinkedBlock" if linear else "LinkedGraph"
             print(f"theorem {name} : {module}.Receipt {pc} {list(raw)} {chunks} := "
@@ -223,17 +292,11 @@ def replay(elf, work, *, ports_only=False):
                       file=out)
                 print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{bound} do "
                       'throwError "axiom audit failed"', file=out)
-                extra = dict(bound_theorem=bound, steps=len(parts))
-            end = "return" if parts[-1] == b"\xc3" else "direct_jump"
-            payload = len(parts) - 1 - int(parts[0] == bytes.fromhex("f30f1efa"))
-            if not linear:
-                end = "conditional_graph"
+                extra = dict(bound_theorem=bound, steps=len(chunks))
             counts[end] += 1
             if payload:
                 counts[end + "_with_body"] += 1
-            rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
-                             widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
-                             theorem=name, residual=[], **extra))
+            rows.append(dict(row, theorem=name, **extra))
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     instruction_fetch = translated.replay(elf, work, ranges, rows, digest)
     port_report = replay_ports(elf, work, ports, gates)
@@ -242,7 +305,7 @@ def replay(elf, work, *, ports_only=False):
     receipts = work / "linked.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-                  translated=instruction_fetch,
+                  translated=instruction_fetch, returns=returns,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -267,6 +330,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    focus.add_argument("--returns", action="store_true", help="only replay bounded near returns")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports, returns_only=args.returns)))

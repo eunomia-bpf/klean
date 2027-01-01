@@ -100,6 +100,7 @@ import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
 import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedBound
+import Solver.EndToEnd.LinkedReturn
 import Solver.EndToEnd.LinkedGraph
 import Solver.EndToEnd.SerialTrace
 import Solver.EndToEnd.TranslatedBlock
@@ -276,6 +277,13 @@ open Lean
     ``Solver.EndToEnd.LinkedBlock.Good.steps,
     ``Solver.EndToEnd.LinkedBlock.Closed.bounded,
     ``Solver.EndToEnd.LinkedBlock.Receipt.bounded,
+    ``Solver.EndToEnd.LinkedReturn.keeps,
+    ``Solver.EndToEnd.LinkedReturn.effect,
+    ``Solver.EndToEnd.LinkedReturn.preserve,
+    ``Solver.EndToEnd.LinkedReturn.finish,
+    ``Solver.EndToEnd.LinkedReturn.verified,
+    ``Solver.EndToEnd.LinkedPointer.fetch_mirror,
+    ``Solver.EndToEnd.LinkedReturn.replay,
     ``Solver.EndToEnd.LinkedGraph.Node.ascends,
     ``Solver.EndToEnd.LinkedGraph.remaining_step,
     ``Solver.EndToEnd.LinkedGraph.Good.forward_steps,

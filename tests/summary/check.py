@@ -4,10 +4,56 @@ import sys
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "solver/flow"))
+import forward
 import reduced_product as rp
 
 
+def loop_bounds():
+    text = (HERE / "loops.ll").read_text()
+    batch = []
+    for fn in rp.extract.iter_functions(text):
+        assert "StepBound" not in forward.solve(fn)
+        batch.append((rp.declaration(fn), dict(name=fn["name"], plans=forward.search(fn, loop_visits=16))))
+    proposed = forward.loop_bounds(batch)
+    limits = {row["name"]: row["plans"]["StepBound"]["limit"] for _, row in proposed
+              if "StepBound" in row["plans"]}
+    assert limits == {"choose_trip_count": 15, "rotate_switch": 10, "copy_twice": 14, "skip_cycle": 2}
+    # Losing the bound must not discard an independently checked selector.
+    assert any(row["name"] == "optional_spin" and "Dispatch" in row["plans"] for _, row in proposed)
+    ns = "Solver.Certificate.LoopBound"
+    checks = []
+    chunks = [forward.HEADER]
+    for definition, row in batch:
+        chunks.append(definition)
+        name = row["name"]
+        fn = f"fn_{name}"
+        if name in limits:
+            checks.append(forward.statement(len(checks), fn, "StepBound", row["plans"]["StepBound"]))
+            checks.append(f"theorem cert_{len(checks)} : {ns}.bound {fn} 16 ≠ some {limits[name]-1} "
+                          ":= by decide +kernel\n")
+        else:
+            checks.append(f"theorem cert_{len(checks)} : {ns}.bound {fn} 16 = none := by decide +kernel\n")
+
+    # The first arm finishes in three visits. The other arm is still pending.
+    checks.append(f"theorem cert_{len(checks)} : {ns}.bound fn_choose_trip_count 3 = none "
+                  ":= by decide +kernel\n")
+    for i, (name, old, new) in enumerate([
+            ("choose_trip_count", "sub nuw i8 %i, 1", "sub nuw i8 %i, 0"),
+            ("rotate_switch", "i8 2, label %done", "i8 4, label %done"),
+            ("copy_twice", "icmp ult i32 %next, 2", "icmp ult i32 %x, 2"),
+            ("skip_cycle", "br i1 false", "br i1 true"),
+            ("copy_twice", "load i32, ptr %src", "call i32 @unknown(ptr %src)")]):
+        assert old in text
+        changed = next(f for f in rp.extract.iter_functions(text.replace(old, new)) if f["name"] == name)
+        chunks.append(f"namespace Changed{i}\n{rp.declaration(changed)}end Changed{i}\n")
+        checks.append(f"theorem cert_{len(checks)} : {ns}.bound Changed{i}.fn_{name} 16 = none "
+                      ":= by decide +kernel\n")
+    rp.cache.run_lean("".join(chunks + checks), len(checks), rp.cache.MEMORY_MIB)
+    print(f"Checked {len(limits)} loop bounds and {len(checks) - len(limits)} negative cases")
+
+
 def main():
+    loop_bounds()
     text = (HERE / "selectors.ll").read_text()
     functions = {f["name"]: f for f in rp.extract.iter_functions(text)}
     proofs = {k: rp.infer(v) for k, v in functions.items()}

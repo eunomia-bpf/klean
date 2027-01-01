@@ -25,6 +25,7 @@ inline assembly inventories.
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Live read-only entry and successor fetch](#live-entry-prefixes), linked x86-64 ranges | 16,435 | 5,455 | 5,455 | 5,455 |
+| [Stable pointer through a read-only prefix and one branch](#slot-branches), linked slots | 4,193 | 577 | 577 | 577 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
@@ -160,6 +161,24 @@ The standalone command emits `ReadPrefixes.lean` and `read-prefixes.jsonl`.
 The latter lists the symbol extent, executed bytes and widths, successor
 address and bytes, and theorem name. Its SHA-256 is
 `a56ab93c5d5a142379796288a15286dc8a3cf58f69fff1af6e6063545cf76850`.
+
+### Slot branches
+
+The `--read-prefixes` command also joins each aligned pointer slot to the
+read-only prefix of its destination when that prefix starts at `ENDBR64`
+and stops at a conditional branch.
+[LinkedSlotBranch](../solver/Solver/EndToEnd/LinkedSlotBranch.lean) starts
+at the address loaded from the slot and proves that the slot keeps this
+value at every cut of the prefix and after either outcome of the branch.
+The branch is a separate step on the graph machine. Nothing after it runs,
+and interference, translation and call-site reachability stay excluded.
+
+Of 4,193 proposed slots, **577** pass, with 416 distinct targets. A separate
+comparison found 455 of them at destinations without a complete
+first-transfer proof. These counts overlap the other pointer rows. The
+report records them under `slot_branches`, with `SlotBranches.lean` and
+`slot-branches.jsonl` (SHA-256
+`1fa52178069f96fe6edf1937632c311a7fb5ffdc26bd8ac7463587b184150d76`).
 
 ### External conditional destinations
 

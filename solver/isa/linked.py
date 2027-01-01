@@ -256,6 +256,7 @@ def replay(elf, work, *, ports_only=False, read_prefixes=False):
                 raise ValueError("inconsistent entry prefix")
             candidates[pc, extent] = successor, chunks
         report = replay_symbols(elf, work, ranges, candidates, kind="read")
+        report["slot_branches"] = pointers.branches(elf, work, ranges, candidates)
         if digest(elf) != original:
             raise ValueError("ELF changed during prefix replay")
         report["elf_sha256"] = original

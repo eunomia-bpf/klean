@@ -45,6 +45,7 @@ import Solver.EndToEnd.Deadlock
 import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
 import Solver.EndToEnd.LinkedPrefix
+import Solver.EndToEnd.LinkedSlotBranch
 import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
@@ -355,6 +356,7 @@ open Lean
     ``Solver.EndToEnd.LinkedPrefix.simulation,
     ``Solver.EndToEnd.LinkedPrefix.verified,
     ``Solver.EndToEnd.LinkedPrefix.replay,
+    ``Solver.EndToEnd.LinkedSlotBranch.replay,
     ``Solver.EndToEnd.LinkedRange.retire,
     ``Solver.EndToEnd.LinkedRange.advance,
     ``Solver.EndToEnd.LinkedRange.simulation,

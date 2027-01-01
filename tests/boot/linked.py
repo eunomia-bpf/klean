@@ -100,6 +100,19 @@ def check_read_prefixes(work, elf, count):
     assert names["branch_store"]["successor"].startswith("74")
     row = names["arithmetic"]
     assert row["widths"] == [3] and row["successor"] == "480107"
+    slots = report["slot_branches"]
+    assert slots["tiers"] == dict(Extracted=6, LocallyCertified=3,
+                                  ConditionallyMachineVerified=3, ClosedForProperty=3), slots
+    branches = (out / "slot-branches.jsonl").read_text().splitlines()
+    hit = next(r for r in map(json.loads, branches) if int(r["pc"], 16) ==
+               int(names["branch_store"]["pc"], 16))
+    # A slot holding another address is not a receipt for this destination.
+    code = (out / "SlotBranches.lean").read_text()
+    stale = work / "StaleSlot.lean"
+    stale.write_text(code.replace(f"⟨{int(hit['slot'], 16)}, ", f"⟨{int(hit['slot'], 16) - 8}, "))
+    refused = subprocess.run(["lake", "env", "lean", stale], cwd=ROOT,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert refused.returncode and "is false" in refused.stdout, refused.stdout
     assert int(row["next_pc"], 16) == int(row["pc"], 16) + row["size"]
     # Change ADD to SUB at the same length and address.
     proof = (out / "ReadPrefixes.lean").read_text()

@@ -266,21 +266,32 @@ def successors(term):
 def guard_bounds(test, selector, env):
     """Refine the compared register only when its full word fits the comparison."""
     pred = test.get("pred")
-    if (pred not in ("ult", "ule", "ugt", "uge") or test["result"] != selector
+    if (pred not in ("eq", "ne", "ult", "ule", "ugt", "uge") or test["result"] != selector
             or not test["ty"].startswith("i")):
         return None
     reg, literal = test["lhs"], test["rhs"]
-    if reg.lstrip("-").isdigit():
+    if not reg.startswith("%"):
         reg, literal = literal, reg
-        pred = {"ult": "ugt", "ule": "uge", "ugt": "ult", "uge": "ule"}[pred]
+        pred = {"ult": "ugt", "ule": "uge", "ugt": "ult", "uge": "ule"}.get(pred, pred)
+    literal = {"true": "1", "false": "0"}.get(literal, literal)
     if reg == selector or reg not in env or not literal.lstrip("-").isdigit():
         return None
     w = int(extract.iw(test["ty"], 32)) or 32
     s = env[reg]
     if s.hi is None or s.hi >= 1 << w:
         return None
+    k = int(literal) % (1 << w)
+    if pred in ("eq", "ne"):
+        same = Span(k, k) if s.lo <= k <= s.hi else s
+        # An interval cannot exclude an interior point or represent an empty edge.
+        other = s
+        if k == s.lo < s.hi:
+            other = Span(s.lo + 1, s.hi)
+        elif s.lo < s.hi == k:
+            other = Span(s.lo, s.hi - 1)
+        return (reg, same, other) if pred == "eq" else (reg, other, same)
     # First value on the high side, possibly one past the maximum.
-    cut = int(literal) % (1 << w) + (pred in ("ule", "ugt"))
+    cut = k + (pred in ("ule", "ugt"))
     low = Span(s.lo, max(s.lo, min(s.hi, cut - 1)))
     high = Span(min(s.hi, max(s.lo, cut)), s.hi)
     return (reg, low, high) if pred in ("ult", "ule") else (reg, high, low)

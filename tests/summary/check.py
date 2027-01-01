@@ -9,6 +9,7 @@ import reduced_product as rp
 import ashr
 import bitwise
 import extrema
+import equality_guard
 import guard_bounds
 import subtraction
 import truncation
@@ -398,6 +399,7 @@ if __name__ == "__main__":
     ashr.main()
     bitwise.main()
     extrema.main()
+    equality_guard.main()
     guard_bounds.main()
     subtraction.main()
     truncation.main()

@@ -145,15 +145,18 @@ A frame proof keeps the slot value fixed in every reachable state.
 
 For **1,093 of those slots at 783 targets**, Lean checks a defined function
 symbol, its executable section, entry address and exact extent in the file.
-A second proof starts from the loaded target. Straight-line targets run the
-complete partition: 597 slots reach a near return and 393 a direct jump.
-The other 103 slots lead to conditional control flow and use the
-`LinkedGraph` checker. Every finite execution from such a target keeps the
-slot and memory fixed, and every reachable running state can step.
-Termination is not claimed for these. In total 960 slots lead to work between
-ENDBR64 and the transfer. The remaining 2,851 landing proofs give no credit
-for a complete body. The 783 targets already occur among the 2,774 ranges
-above.
+Lean selects the execution proof from the bytes and partition. The
+straight-line checker proves completion for 597 slots ending in a near
+return and 393 ending in a direct jump. The graph checker covers 103
+slots at 71 conditional targets. Every finite execution preserves memory
+and the slot value and has a matching path in the lifted graph. Every
+reachable running state can step. Twenty slots lead to graphs with a
+backward or self edge. These proofs leave termination open.
+
+Across both paths, 960 slots lead to work beyond ENDBR64 and the transfer.
+The remaining 2,851 landing proofs give no credit for body execution.
+The 783 targets overlap the linked range inventory. The slot counts use
+the decoder at `169aee8`.
 
 Candidate enumeration and alias names are external. A matching word may be data
 that no caller uses. The proof starts at the selected entry and covers
@@ -574,7 +577,7 @@ in the sweep. The standalone command writes these fields at the report
 root alongside the range results. It emits `PortReplay.lean` and
 `ports.jsonl` with receipt SHA-256
 `447830e43b5bd478c3bdb9f8d971de022df6357fb76059d5a71309a5e151b19f`.
-`pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `1b6e9bd4ce6dbb3dfde5fb4c54d6c6ffbf534a237d987c63606d9be11688c131`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
+`pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `a10cf57ac5d63a2c6069dc1fb3fc083bfe4cca94e86fa9383fc13855fb841f2b`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
 
 The translated result is under `linked.translated` in the Linux sweep and
 `translated` in the standalone report. `translated.jsonl` adds physical

@@ -100,6 +100,7 @@ import Solver.Isa.Jit.Elf
 import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
+import Solver.EndToEnd.SerialTrace
 import Solver.EndToEnd.TranslatedBlock
 import Solver.EndToEnd.SyscallEntry
 import Solver.EndToEnd.LinkedInterleave
@@ -1250,6 +1251,26 @@ open Lean
     ``Solver.Certificate.LinkedLeaf.Verified.loaded,
     ``Solver.Certificate.LinkedLeaf.closed,
     ``Solver.Certificate.LinkedLeaf.fetch_loaded,
+    ``Solver.Machine.SerialPort.observed,
+    ``Solver.Machine.SerialPort.complete,
+    ``Solver.Machine.SerialPort.read,
+    ``Solver.Machine.SerialPort.write,
+    ``Solver.EndToEnd.SerialTrace.trunc_nat,
+    ``Solver.EndToEnd.SerialTrace.byte_nat,
+    ``Solver.EndToEnd.SerialTrace.mask_byte,
+    ``Solver.EndToEnd.SerialTrace.decision,
+    ``Solver.EndToEnd.SerialTrace.dx,
+    ``Solver.EndToEnd.SerialTrace.al,
+    ``Solver.EndToEnd.SerialTrace.entry,
+    ``Solver.EndToEnd.SerialTrace.poll_step,
+    ``Solver.EndToEnd.SerialTrace.send_step,
+    ``Solver.EndToEnd.SerialTrace.fall_iff,
+    ``Solver.EndToEnd.SerialTrace.branch_result,
+    ``Solver.EndToEnd.SerialTrace.execute,
+    ``Solver.EndToEnd.SerialTrace.read_effect,
+    ``Solver.EndToEnd.SerialTrace.unique,
+    ``Solver.EndToEnd.SerialTrace.transmit,
+    ``Solver.EndToEnd.SerialTrace.batch,
     ``Solver.Certificate.LinkedPort.event,
     ``Solver.Certificate.LinkedPort.exchange_step,
     ``Solver.Certificate.LinkedPort.exchange_effect,

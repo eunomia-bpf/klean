@@ -25,6 +25,7 @@ inline assembly inventories.
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
+| [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 912 | 912 | 912 |
 | [Step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,638 | 2,638 | 2,638 |
@@ -125,6 +126,25 @@ validity of the bank and posted queue. It quantifies over register banks.
 A blocked request cannot retire. The result gives no device progress,
 physical output, fault handling, boot reachability or source binding
 guarantee. External device conformance remains a `deviceSpec` obligation.
+
+### Polled byte output
+
+The minimal image has 111 distinct byte OUT via DX addresses, all already
+counted in the scalar row. In the same executable segment Lean found
+34 byte IN via DX addresses and 24 TEST AL / backward JE pairs. Two pairs
+use the ready mask from the [serial regression](../tests/boot/serial_trace.lean).
+The receipt quantifies over all choices from these sets. It counts each
+output address once, regardless of the number of possible combinations.
+
+The polling driver supplies the entry PCs, port arguments and payload.
+For a live supervisor CPU with an empty posted queue, the checked
+instructions sample the status port, branch on the masked AL byte and
+write one byte on fall-through. Every finite sample sequence has a run.
+Every run emits exactly the payload prefix selected by the number of ready
+samples. Enough ready samples give the entire payload. The observation
+ends at the synchronous bus. This does not establish a path between
+fragments in the original program, timeout behavior, device progress,
+physical delivery or additional whole-function or inline assembly coverage.
 
 ### Linked data slots and target execution
 
@@ -549,10 +569,11 @@ python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUI
 ```
 
 When `$BUILD/vmlinux` exists the sweep includes `linked` and `linked_shadow`.
-To replay either property after building, use a fresh directory.
+To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
 
@@ -571,6 +592,11 @@ in the sweep. The standalone command writes these fields at the report
 root alongside the range results. It emits `PortReplay.lean` and
 `ports.jsonl` with receipt SHA-256
 `447830e43b5bd478c3bdb9f8d971de022df6357fb76059d5a71309a5e151b19f`.
+The full and port-only commands both report `ports.serial` in `summary.json`.
+Its batches identify the input and output addresses, branch sites, masks
+and theorem names. `SerialReplay.lean` imports the same checked `ElfData`
+as translated replay. Its SHA-256 is
+`bd8f8bbec4fc221815563b970c3a5d76ecccac2f32e7c7b138699d8b637522be`.
 `pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `1b6e9bd4ce6dbb3dfde5fb4c54d6c6ffbf534a237d987c63606d9be11688c131`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
 
 The translated result is under `linked.translated` in the Linux sweep and

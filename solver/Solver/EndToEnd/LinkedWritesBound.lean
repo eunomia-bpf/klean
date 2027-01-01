@@ -78,7 +78,7 @@ where
         obtain ⟨rfl, rfl⟩ := ih rest (Nat.succ.inj len)
         exact ⟨rfl, rfl⟩
 
-variable {p : Platform} {code : List Slice} {g : Graph} {i : CpuId} {tr : Trace}
+variable {p : Platform} {code : List Slice} {g : Graph}
 
 private theorem replace_arch (s : MachineState (platform p)) (i : CpuId) (a b : State) :
     let u := replaceCpu s i { s.cpus i with arch := a }
@@ -89,7 +89,8 @@ private theorem replace_arch (s : MachineState (platform p)) (i : CpuId) (a b : 
   by_cases h : j = i <;> simp [h]
 
 /-- Selected executions of the shared-text machine are graph paths. -/
-theorem selected_path (ok : lift code = some g) {s t : MachineState (platform p)}
+theorem selected_path {p : Platform} {code : List Slice} {g : Graph} (ok : lift code = some g)
+    {i : CpuId} {s t : MachineState (platform p)} {tr : Trace}
     (run : Steps (selected p (fromBytes code) i) s tr t) (bound : Bound code s.memory) :
     Path g i (s.cpus i).arch tr (t.cpus i).arch ∧
       t = replaceCpu s i { s.cpus i with arch := (t.cpus i).arch } := by
@@ -102,7 +103,8 @@ theorem selected_path (ok : lift code = some g) {s t : MachineState (platform p)
     simp only [replaceCpu, ↓reduceIte] at path
     exact ⟨.next hit live rfl path, last.trans (replace_arch ..)⟩
 
-theorem path_selected (ok : lift code = some g) {a z : State} (path : Path g i a tr z)
+theorem path_selected {p : Platform} {code : List Slice} {g : Graph} (ok : lift code = some g)
+    {i : CpuId} {a z : State} {tr : Trace} (path : Path g i a tr z)
     (s : MachineState (platform p)) (bound : Bound code s.memory) (start : (s.cpus i).arch = a) :
     Steps (selected p (fromBytes code) i) s tr (replaceCpu s i { s.cpus i with arch := z }) := by
   induction path generalizing s with

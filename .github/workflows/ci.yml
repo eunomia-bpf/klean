@@ -71,6 +71,7 @@ jobs:
           python3 tests/llvm/equiv_check.py /tmp/klean-llvm-equiv
           python3 tests/llvm/protocol_check.py
           python3 tests/llvm/ram_check.py /tmp/klean-llvm-ram
+          lake env lean -DwarningAsError=true tests/llvm/Call.lean
       - name: Flow CFG checks
         run: lake env lean tests/flow/check.lean
       - name: Linked image entry composition

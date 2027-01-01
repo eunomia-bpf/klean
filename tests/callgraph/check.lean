@@ -153,3 +153,73 @@ example : Budget.checkPart (.leaf 0 ⟨10, 0, 0, [], [target 0], []⟩) selfCall
   by decide +kernel
 
 end CallGraphTests
+
+namespace CallGraphTests
+open Klean.Llvm
+
+private def loadWord : Stmt := ⟨some "x", .load (.i 32) (.reg "p") 4⟩
+private def saveWord (v : Val) : Stmt := ⟨none, .store (.i 32) (.reg "p") v 4⟩
+
+private def memoryGraph : Graph := .fork 2
+  (pair ⟨10, 0, 0, [], [], []⟩ ⟨11, 1, 0, [.write], [], [.write]⟩)
+  (.leaf 2 ⟨12, 2, 0, [], [.known 0 ⟨[0, 1], [], [0, 1]⟩], [.write]⟩)
+
+private def tableMemory (before after : List Stmt := []) (slots : List Nat := [0, 1])
+    (payload : Val := .reg "v") (writes := true) : Memory.Code := .fork 2
+  (.fork 1
+    (.leaf 0 ⟨⟨10, function "a" [loadWord], []⟩, false, [], none⟩)
+    (.leaf 1 ⟨⟨11, { function "b" [saveWord payload] with params := [("v", .i 32)] }, []⟩,
+      writes, ["entry"], some ["v"]⟩))
+  (.leaf 2 ⟨⟨12, function "dispatch" (before ++ invocation (.indirect (.reg "fp")) :: after),
+    [("%fp", slots)]⟩, true, [], none⟩)
+
+example : Memory.Verified .order (tableMemory [loadWord]) :=
+  Memory.verified (g := memoryGraph) (by decide +kernel)
+example : Memory.Verified .defined (tableMemory [] [loadWord]) :=
+  Memory.verified (g := memoryGraph) (by decide +kernel)
+
+example : Memory.Discharged .defined (tableMemory []) [⟨2, [0, 1]⟩] :=
+  Memory.discharge (g := memoryGraph) (Memory.verified (g := memoryGraph) (by decide +kernel))
+    (by decide +kernel)
+
+private def passes (goal : Memory.Goal) (c : Memory.Code) :=
+  Memory.checkPart goal memoryGraph c c
+
+-- A read in one alternative forbids an earlier store. A write in the
+-- other forbids a later read, even when the caller itself never writes.
+example : passes .order (tableMemory [saveWord .null]) = false := by decide +kernel
+example : passes .order (tableMemory [] [loadWord]) = false := by decide +kernel
+example : passes .order (tableMemory (writes := false)) = false := by decide +kernel
+example : passes .order (tableMemory (slots := [0])) = false := by decide +kernel
+example : passes .defined (tableMemory (payload := .poison)) = false := by decide +kernel
+example : passes .defined (tableMemory [loadWord] [saveWord (.reg "x")]) = false := by decide +kernel
+example : passes .defined (tableMemory [] [saveWord .null]) = true := by decide +kernel
+
+private def recGraph : Graph := .leaf 0 ⟨10, 0, 0, [.write], [target 0], [.write]⟩
+
+private def recursiveMemory (suffix : List Stmt) : Memory.Code :=
+  .leaf 0 ⟨⟨10, function "a" ([loadWord, invocation (.fn "a"), saveWord .null] ++ suffix),
+    [("@a", [0])]⟩, true, [], none⟩
+
+example : Memory.Verified .order (recursiveMemory []) :=
+  Memory.verified (g := recGraph) (by decide +kernel)
+example : Memory.Verified .defined (recursiveMemory []) :=
+  Memory.verified (g := recGraph) (by decide +kernel)
+example : Memory.checkPart .order recGraph (recursiveMemory [loadWord])
+    (recursiveMemory [loadWord]) = false := by decide +kernel
+
+-- The continuation crosses a CFG edge. Omitting its mark cannot hide
+-- a load after a nested write.
+private def joinMemory (marked : List String) (tail : List Stmt) : Memory.Code :=
+  .leaf 0 ⟨⟨10, { function "a" [] with blocks := [
+    ⟨"entry", [loadWord, invocation (.fn "a")], .br "join"⟩,
+    ⟨"join", tail, .ret none⟩] }, [("@a", [0])]⟩, true, marked, none⟩
+
+example : Memory.Verified .order (joinMemory ["join"] [saveWord .null]) :=
+  Memory.verified (g := recGraph) (by decide +kernel)
+example : Memory.checkPart .order recGraph (joinMemory [] [loadWord])
+    (joinMemory [] [loadWord]) = false := by decide +kernel
+example : Memory.checkPart .order recGraph (joinMemory ["join"] [loadWord])
+    (joinMemory ["join"] [loadWord]) = false := by decide +kernel
+
+end CallGraphTests

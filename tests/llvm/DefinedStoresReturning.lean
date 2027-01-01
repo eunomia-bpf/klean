@@ -28,12 +28,13 @@ def forwarding : Fn :=
 
 example : checkReturning forwarding ⟨["status"], true⟩ = false := by decide +kernel
 
-/-- An intrinsic is an effect of the caller, not a returning call. -/
+/-- An intrinsic outside the write-free set is an effect of the caller, not a
+returning call. -/
 def intrinsicCall : Fn :=
   { publishing with blocks := [
       { label := "entry",
         body := [{ result := none,
-                   body := .call { callee := .fn "llvm.trap", args := [], ret := none } }],
+                   body := .call { callee := .fn "llvm.memcpy.p0.p0.i64", args := [], ret := none } }],
         term := .ret none }] }
 
 example : checkReturning intrinsicCall ⟨[], false⟩ = false := by decide +kernel

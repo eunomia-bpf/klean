@@ -15,7 +15,7 @@ certify the complete `snapshot.c` module.
 `livepatch.toml` selects the locked functions, the configuration selector
 and the receive handler in that fixture.
 `klean-solve equiv old.ll new.ll --pack usecases/linux/module/livepatch.toml`
-replays structural return-or-trap equivalence and both Flow boundary contracts.
+replays return-or-trap equivalence and both Flow boundary contracts.
 An arithmetic-result mutation and a lost unlock must fail. Identical traps
 satisfy this relational property; it does not claim absolute UB freedom.
 
@@ -187,16 +187,32 @@ drain readers from both versions before reclamation. Each reader source
 uses the instruction simulation to transfer the shared gate and wait
 contract from the old context to the mixed execution.
 
+## Instruction observations across versions
+
 The call proof compares return observations. The instruction proof allows
-a CPU to resume at any instruction after a version change. It exposes the
-extracted statement and evaluator result or the block terminator to the same
-effect handler in both executions. Background steps can run between instructions.
-The evaluator starts at `entry`. Replay checks that the first block has
-this label and that each label resolves to the same typed block in both
-versions. The remaining blocks may appear in a different order. The proof
-preserves every instruction, terminator and intermediate state. A lifecycle
-projection proved for the old execution then transfers to mixed execution,
-including its access coverage obligations.
+a CPU to resume at any instruction after a version change, with background
+steps between instructions. Both bodies must start at `entry`. Other
+blocks may appear in a different order. Replay checks lookup by label.
+
+Each pair reports its `alignment`. For `exact` pairs the typed statements
+match. A `commutative` pair can exchange the operands of integer `add`,
+`mul`, `and`, `or` and `xor`. Widths, flags, destinations, call arguments
+and terminators must still match. Lean evaluates each original instruction
+and proves equality of intermediate states, including poison propagation.
+
+The pack uses one `module_observation` for the instruction simulation and
+all hardware certificates. It defaults to `exact`. If any pair needs
+commutation, the effect handler sees symmetric operands in canonical order
+throughout the pack. A handler that depends on their original order is
+outside this guarantee. Extended smoke swaps operands inside a locked
+callback and then adds a signed overflow flag to test rejection.
+
+The `module_contract` result requires a machine contract and lifecycle
+projection for the old execution on the same initial state. Given those
+proofs and the residual assumptions, the mixed execution preserves the
+contract and excludes CPU, interrupt and DMA accesses to freed generations.
+The simulation must preserve covered accesses and agree on allocation
+generations and outstanding reader counts.
 
 The fixture reports three extracted and locally certified pairs. Both higher
 tiers remain at zero. The real scheduler, saved continuations, effect handler,

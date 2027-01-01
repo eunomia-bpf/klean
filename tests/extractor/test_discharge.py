@@ -303,6 +303,30 @@ class DischargeTest(unittest.TestCase):
         self.assertTrue(edge["compiler_barrier"])
         self.assertEqual(edge["register_binding"], "external")
 
+    def test_double_width_arithmetic(self):
+        rows = extract(r"""%a = call { i64, i64 } asm "mulq $2", "={ax},={dx},rm,0,~{flags}"(i64 7, i64 11)
+  %b = call { i32, i32 } asm "imull $2", "={ax},={dx},r,0,~{cc}"(i32 %v, i32 -1)
+  %c = call { i64, i64 } asm "divq $2", "={ax},={dx},rm,0,1,~{flags},~{memory}"(i64 0, i64 5, i64 0)
+  %d = call { i32, i32 } asm "idivl $2", "={ax},={dx},r,0,1,~{cc}"(i32 -1, i32 %v, i32 -1)""")
+        mul, _, div, _ = rows
+        bad = [dict(div, constraints=div["constraints"].replace("0,1", "1,0")),
+               dict(div, signature="i64"), dict(div, clobbers=["flags"]),
+               dict(div, text="divl $2"), dict(div, text="divq $1"),
+               dict(mul, operands=["i32 7", "i64 11"]),
+               dict(mul, constraints=mul["constraints"].replace("rm", "*m")),
+               dict(mul, text="mulq $2; nop")]
+        with tempfile.TemporaryDirectory() as tmp:
+            report = D.discharge(map(json.dumps, rows + bad), Path(tmp), "llvm-mc")
+        self.assertEqual(report["x86_groups"], {"wide": 4})
+        self.assertEqual(report["residual_debt"], {"IsaContractDebt": len(bad)})
+        self.assertEqual([e["bytes"] for e in report["instructions"].values()],
+                         ["48f7e1", "f7e9", "48f7f1", "f7f9"])
+        (_, edge), = D.project(div, D.lower(div))
+        self.assertEqual(edge["memory_alternative"], "external")
+        self.assertEqual(edge["fault"], "DE")
+        self.assertTrue(edge["compiler_barrier"])
+        self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+
     def test_protection_key_registers(self):
         read, write = extract(r"""%a = call { i32, i32 } asm sideeffect "rdpkru", "={ax},={dx},{cx}"(i32 0)
   call void asm sideeffect "wrpkru", "{ax},{cx},{dx},~{memory}"(i32 %v, i32 0, i32 0)""")

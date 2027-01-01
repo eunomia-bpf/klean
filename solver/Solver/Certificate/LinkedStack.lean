@@ -1,5 +1,6 @@
 import Solver.Certificate.LinkedFlow
 import Solver.Binary.MemLoop
+import Solver.Certificate.LinkedVector
 
 /-! Stack offsets are relative to the entry RSP modulo 2^64. A continuation
 records both its slot and the word written there by CALL. The instruction
@@ -14,8 +15,20 @@ abbrev Graph := List (Key × List UInt8)
 
 def initial : Ctx := (0, [])
 
+inductive VectorStore where
+  | scalar (z : Size)
+  | integer (z : Size)
+  | packed (k : VMovKind)
+
+def VectorStore.op (disp : Val) (x : XmmReg) : VectorStore → Op
+  | .scalar z => .vmovsst z {base := some .rsp, disp} x
+  | .integer z => .vmovgst z {base := some .rsp, disp} x
+  | .packed k => .vstore k {base := some .rsp, disp} x
+
 inductive Action where
   | simple (d : GPR) (i : LinkedFlow.Scalar)
+  | vector (v : LinkedVector.Read)
+  | spillXmm (kind : VectorStore) (disp : Val) (src : XmmReg)
   | adjust (sub : Bool) (amount : Val)
   | store (z : Size) (disp : Val) (src : Operand)
   | push (src : Operand)
@@ -28,6 +41,8 @@ inductive Action where
 
 def Action.op : Action → Op
   | .simple d i => i.op d
+  | .vector v => v.op
+  | .spillXmm k disp x => k.op disp x
   | .adjust sub v => .bin (if sub then .sub else .add) .q (.reg .rsp) (.imm v)
   | .store z k x => .mov z (.mem {base := some .rsp, disp := k}) x
   | .push x => .push .q x
@@ -43,8 +58,12 @@ def classify (op : Op) : Option Action := do
   | .bin .sub .q (.reg .rsp false) (.imm v) => return .adjust true v
   | .bin .add .q (.reg .rsp false) (.imm v) => return .adjust false v
   | .mov z (.mem ea) x => return .store z ea.disp x
+  | .vmovsst z ea x => return .spillXmm (.scalar z) ea.disp x
+  | .vmovgst z ea x => return .spillXmm (.integer z) ea.disp x
+  | .vstore k ea x => return .spillXmm (.packed k) ea.disp x
   | _ =>
-    match ← LinkedFlow.classify op with
+    let some action := LinkedFlow.classify op | return .vector (← LinkedVector.classify op)
+    match action with
     | .plain d i => return .simple d i
     | .branch c k => return .branch c k
     | .jump k => return .jump k
@@ -102,6 +121,49 @@ theorem spill {z : Size} {off : Val} {peak : Nat} {slots : Slots} {base : Val}
     exact of_decide_eq_true (List.all_eq_true.mp safe s hs)
       (List.mem_map.mpr ⟨j, List.mem_range.mpr hj, rfl⟩)
 
+/-- The ISA writes a packed lane as two quadwords, low half first.
+Check both spans against every live continuation or register save. -/
+def VectorStore.safe (peak : Nat) (slots : Slots) (off : Val) : VectorStore → Bool
+  | .scalar z | .integer z => writable peak slots z off
+  | .packed _ => writable peak slots .q off && writable peak slots .q (off + 8)
+
+theorem vectorSpill (k : VectorStore) (disp : Val) (x : XmmReg) (a : Cpu) (n : Nat)
+    {base sp : Val} (live : a.stopped = false) (rsp : a.regs.get .rsp = base + sp)
+    (legal : (k.op disp x).lockIllegal = false) :
+    let b := X86.step ⟨k.op disp x, n⟩ a
+    b.regs = a.regs ∧
+      ((b.stopped = false ∧ b.rip = a.rip + BitVec.ofNat 64 n) ∨
+        (b.stopped = true ∧ b.rip = a.rip)) ∧
+      ∀ peak slots, k.safe peak slots (sp + disp) = true → intact base a.mem slots →
+        preserves base peak a.mem b.mem ∧ intact base b.mem slots := by
+  have addr : Ea.addr {base := some .rsp, disp} a (a.rip + BitVec.ofNat 64 n) =
+      base + (sp + disp) := by
+    change a.regs.get .rsp + 0#64 + disp = _
+    rw [BitVec.add_zero, rsp, BitVec.add_assoc]
+  simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+  cases k <;> simp only [VectorStore.op, addr]
+  case scalar | integer =>
+    exact ⟨rfl, .inl ⟨live, rfl⟩, fun _ _ ok keep => spill ((a.getXmm x).setWidth 64) ok keep⟩
+  case packed k =>
+    have halt (e : MsErr) : (a.halt e).regs = a.regs ∧
+        (a.halt e).stopped = true ∧ (a.halt e).rip = a.rip ∧ (a.halt e).mem = a.mem := by
+      cases h : a.ms <;> simp [Cpu.halt, Cpu.stopped, h]
+    split
+    · obtain ⟨regs, stop, pc, mem⟩ := halt (.byDesign _)
+      rw [mem]
+      exact ⟨regs, .inr ⟨stop, pc⟩, fun _ _ _ keep => ⟨fun _ _ => rfl, keep⟩⟩
+    split
+    · obtain ⟨regs, stop, pc, mem⟩ := halt (.illegalOperands _)
+      rw [mem]
+      exact ⟨regs, .inr ⟨stop, pc⟩, fun _ _ _ keep => ⟨fun _ _ => rfl, keep⟩⟩
+    refine ⟨rfl, .inl ⟨live, rfl⟩, ?_⟩
+    intro peak slots ok keep
+    obtain ⟨lo, hi⟩ := Bool.and_eq_true_iff.mp ok
+    have first := spill ((a.getXmm x).setWidth 64) lo keep
+    have second := spill (((a.getXmm x) >>> 64).setWidth 64) hi first.2
+    simp only [Cpu.writeMem128, Cpu.setRip, Cpu.writeMem, BitVec.add_assoc] at *
+    exact ⟨fun q h => (second.1 q h).trans (first.1 q h), second.2⟩
+
 def update (c : Ctx) (nr : Val) : Action → Option Ctx
   | .adjust sub v => some (if sub then c.1 - v else c.1 + v, c.2)
   | .push _ => some (c.1 - 8, c.2)
@@ -123,6 +185,8 @@ def targets (c : Ctx) (nr : Val) (i : Action) : List Key :=
 
 def allowed (peak : Nat) (trap : Bool) (c : Ctx) (nr : Val) : Action → Bool
   | .simple d i => i.valid && decide (d ≠ .rsp)
+  | .spillXmm k disp _ => k.safe peak c.2 (c.1 + disp)
+  | .vector v => decide (v.dst ≠ some .rsp)
   | .adjust .. => true
   | .store z k x => !x.isMem && writable peak c.2 z (c.1 + k)
   | .push _ => writable peak c.2 .q (c.1 - 8)
@@ -183,6 +247,10 @@ theorem indexed_sound {g : Graph} {c : Ctx} {nr : Val} {i : Action}
     (ok : indexed g c nr i = true) : linked g c nr i = true :=
   List.all_eq_true.mpr fun k h => Index.hit k _ g (List.all_eq_true.mp ok k h)
 
+def Action.simd : Action → Bool
+  | .vector _ | .spillXmm .. => true
+  | _ => false
+
 def Action.cut : Action → Bool
   | .syscall => true
   | _ => false
@@ -222,24 +290,43 @@ theorem advanceFrom {g : Graph} {peak : Nat} {base : Val} {trap : Bool} {c : Ctx
     (ok : allowed peak trap c (a.rip + BitVec.ofNat 64 n) i = true)
     (edges : linked g c (a.rip + BitVec.ofNat 64 n) i = true) :
     let b := X86.step ⟨i.op, n⟩ a
-    preserves base peak a.mem b.mem ∧ ready g base b (update c (a.rip + BitVec.ofNat 64 n) i) := by
+    preserves base peak a.mem b.mem ∧
+      (ready g base b (update c (a.rip + BitVec.ofNat 64 n) i) ∨
+        (i.simd = true ∧ b.stopped = true ∧ b.rip = a.rip)) := by
   have refl : preserves base peak a.mem a.mem := fun _ _ => rfl
-  cases i with
-  | syscall => contradiction
-  | simple d i =>
+  cases i <;> simp only [Action.simd, Bool.false_eq_true, false_and, or_false, true_and]
+  case syscall => contradiction
+  case spillXmm k disp x =>
+    obtain ⟨regs, next, writes⟩ := vectorSpill k disp x a n live sp legal
+    obtain ⟨safe, slots⟩ := writes peak c.2 ok keep
+    simp only [linked, targets, update, List.all_cons, List.all_nil, Bool.and_true] at edges
+    simp only [Action.op, update]
+    refine ⟨safe, ?_⟩
+    rcases next with ⟨alive, rip⟩ | stopped
+    · exact .inl ⟨alive, rip.symm ▸ edges, by rw [regs, sp], slots⟩
+    · exact .inr stopped
+  case vector v =>
+    obtain ⟨mem, reg, next⟩ := v.frame n a live legal
+    simp only [linked, targets, update, List.all_cons, List.all_nil, Bool.and_true] at edges
+    simp only [Action.op, update, mem]
+    refine ⟨refl, ?_⟩
+    rcases next with ⟨alive, rip⟩ | stopped
+    · exact .inl ⟨alive, rip.symm ▸ edges, (reg .rsp (of_decide_eq_true ok)).trans sp, mem.symm ▸ keep⟩
+    · exact .inr stopped
+  case simple d i =>
     obtain ⟨valid, ne⟩ := Bool.and_eq_true_iff.mp ok
     obtain ⟨mem, rip, alive, rsp⟩ := LinkedFlow.scalar_frame d i n a live legal valid
     simp only [linked, targets, update, List.all_cons, List.all_nil, Bool.and_true] at edges
     simp only [Action.op, update, ready, mem, rip, rsp (of_decide_eq_true ne)]
     exact ⟨refl, alive, edges, sp, keep⟩
-  | adjust sub v =>
+  case adjust sub v =>
     cases sub <;>
       simp only [linked, targets, update, List.all_cons, List.all_nil, Bool.and_true] at edges <;>
       simp only [Action.op, Bool.false_eq_true, ↓reduceIte, X86.step, live, update] <;>
       refine ⟨refl, live, edges, ?_, keep⟩ <;>
       simp [Cpu.setRip, Cpu.writeOperand, Cpu.setReg, Cpu.readOperand, Cpu.getReg,
         wellFormed2, Operand.isMem, Flags.addResult, Flags.subResult, sp, BitVec.sub_eq_add_neg, BitVec.add_assoc]
-  | store z k x =>
+  case store z k x =>
     obtain ⟨src, permit⟩ := Bool.and_eq_true_iff.mp ok
     have form : wellFormed2 (.mem {base := some .rsp, disp := k}) x = true := src
     simp only [linked, targets, update, List.all_cons, List.all_nil, Bool.and_true] at edges
@@ -253,19 +340,19 @@ theorem advanceFrom {g : Graph} {peak : Nat} {base : Val} {trap : Bool} {c : Ctx
     rw [ea]
     have safe := spill (a.readOperand z (a.rip + BitVec.ofNat 64 n) x) permit keep
     exact ⟨safe.1, live, edges, sp, safe.2⟩
-  | push x =>
+  case push x =>
     simp only [linked, targets, update, List.all_cons, List.all_nil, Bool.and_true] at edges
     simp only [Action.op] at legal
     simp only [X86.step, live, legal, Bool.false_eq_true, ite_false, Action.op, update]
     exact pushed _ live sp keep ok edges
-  | pop d =>
+  case pop d =>
     simp only [linked, targets, update, List.all_cons, List.all_nil, Bool.and_true] at edges
     simp only [Action.op, X86.step, live, Bool.false_eq_true, ite_false, update]
     refine ⟨refl, live, edges, ?_, keep⟩
     have ne : d ≠ .rsp := of_decide_eq_true ok
     simp [Cpu.popValue, Cpu.writeOperand, Cpu.setReg, Cpu.setRip,
       Regs.get_set_ne _ _ _ _ ne, sp, Size.bytes, BitVec.add_assoc]
-  | branch cond k =>
+  case branch cond k =>
     simp only [linked, targets, update, List.all_cons, List.all_nil, Bool.and_true,
       Bool.and_eq_true] at edges
     simp only [allowed] at ok
@@ -275,12 +362,12 @@ theorem advanceFrom {g : Graph} {peak : Nat} {base : Val} {trap : Bool} {c : Ctx
     split
     · exact ⟨refl, live, edges.1, sp, keep⟩
     · exact ⟨refl, live, edges.2, sp, keep⟩
-  | jump k =>
+  case jump k =>
     simp only [linked, targets, update, List.all_cons, List.all_nil, Bool.and_true] at edges
     simp only [allowed] at ok
     simp only [Action.op, X86.step, live, Cpu.setRipChecked, ok, ↓reduceIte, update]
     exact ⟨refl, live, edges, sp, keep⟩
-  | call k =>
+  case call k =>
     simp only [allowed, Bool.and_eq_true] at ok
     simp only [linked, targets, update, List.all_cons, List.all_nil, Bool.and_true] at edges
     simp only [Action.op] at legal
@@ -296,7 +383,7 @@ theorem advanceFrom {g : Graph} {peak : Nat} {base : Val} {trap : Bool} {c : Ctx
       rcases List.mem_cons.mp hs with rfl | h
       · exact Solver.Machine.Arch.X86.readBack _ _ _
       · exact safe.2 _ h
-  | ret =>
+  case ret =>
     cases slots : c.2 with
     | nil =>
       simp [slots, update, ready, Action.op, X86.step, live, Cpu.setReg, Cpu.halt]
@@ -321,7 +408,9 @@ theorem advance {g : Graph} {peak : Nat} {base : Val} {trap : Bool} {c : Ctx}
     (ok : allowed peak trap c (a.rip + BitVec.ofNat 64 n) i = true)
     (edges : linked g c (a.rip + BitVec.ofNat 64 n) i = true) :
     let b := X86.step ⟨i.op, n⟩ a
-    preserves base peak a.mem b.mem ∧ ready g base b (update c (a.rip + BitVec.ofNat 64 n) i) :=
+    preserves base peak a.mem b.mem ∧
+      (ready g base b (update c (a.rip + BitVec.ofNat 64 n) i) ∨
+        (i.simd = true ∧ b.stopped = true ∧ b.rip = a.rip)) :=
   advanceFrom a i n h.1 h.2.2.1 h.2.2.2 run legal ok edges
 
 def platform : Platform := { LinkedLeaf.platform with ControlState := Option Ctx }
@@ -348,20 +437,32 @@ def machine (g : Graph) : MachineSemantics platform :=
 
 def code (g : Graph) : LinkedFlow.Code := g.map fun ((pc, _), bs) => ((pc, false), bs)
 
-def invariant (g : Graph) (base : Val) (s : State) : Prop :=
-  LinkedFlow.Bound (code g) s.memory ∧ ready g base (cpu s) (context s)
+/-- A SIMD stop retains the current PC and live return context. It is
+neither an outer return nor a syscall cut. -/
+def vectorStop (g : Graph) (s : State) : Prop :=
+  (cpu s).stopped = true ∧ ∃ c bs i, context s = some c ∧
+    g.lookup ((cpu s).rip.toNat, c) = some bs ∧ decode bs = some i ∧ i.simd = true
 
-def finished (trap : Bool) (s : State) : Prop :=
-  context s = none ∨ (trap = true ∧ fetch s.memory (cpu s).rip.toNat 2 = [0x0f, 0x05])
+theorem vectorStop.no_issue {g : Graph} {s : State} (stop : vectorStop g s) :
+    issue g s = none := by
+  cases ctx : context s <;> simp [issue, ctx, stop.1, guard]
+
+def invariant (g : Graph) (base : Val) (s : State) : Prop :=
+  LinkedFlow.Bound (code g) s.memory ∧ (ready g base (cpu s) (context s) ∨ vectorStop g s)
+
+def finished (g : Graph) (trap : Bool) (s : State) : Prop :=
+  context s = none ∨ (trap = true ∧ fetch s.memory (cpu s).rip.toNat 2 = [0x0f, 0x05]) ∨ vectorStop g s
 
 def guarantee (base : Val) (peak : Nat) (s t : State) : Prop :=
   s.memory = t.memory ∧ preserves base peak (cpu s).mem (cpu t).mem
 
 theorem progress {g : Graph} {peak entry : Nat} {trap : Bool} {base : Val} {s : State}
     (ok : check g peak trap entry = true) (inv : invariant g base s) :
-    (finished trap s ∧ issue g s = none) ∨
+    (finished g trap s ∧ issue g s = none) ∨
     ∃ t, issue g s = some t ∧ guarantee base peak s t ∧ invariant g base t := by
   obtain ⟨bound, live⟩ := inv
+  rcases live with live | stop
+  case inr => exact .inl ⟨.inr (.inr stop), stop.no_issue⟩
   cases ctx : context s with
   | none => exact .inl ⟨.inl ctx, by simp [issue, ctx]⟩
   | some c =>
@@ -382,7 +483,7 @@ theorem progress {g : Graph} {peak entry : Nat} {trap : Bool} {base : Val} {s : 
       have eq : i = .syscall := Option.some.inj (dec.symm.trans (by rfl))
       subst i
       change fetch s.memory (cpu s).rip.toNat 2 = [0x0f, 0x05] at bytes
-      exact .inl ⟨.inr ⟨permit, bytes⟩, by simp [issue, ctx, live.1, guard, found, bytes]⟩
+      exact .inl ⟨.inr (.inl ⟨permit, bytes⟩), by simp [issue, ctx, live.1, guard, found, bytes]⟩
     have run : i ≠ .syscall := by
       intro eq
       subst i
@@ -394,7 +495,15 @@ theorem progress {g : Graph} {peak entry : Nat} {trap : Bool} {base : Val} {s : 
     refine .inr ⟨t, ?_, ⟨rfl, ?_⟩, bound, ?_⟩
     · simp [issue, ctx, live.1, guard, found, bytes, cut, dec, t]
     · simpa [t, retire, cpu] using same
-    · simpa [t, retire, cpu, context] using after
+    · rcases after with next | ⟨vec, stop, rip⟩
+      · left; simpa [t, retire, cpu, context] using next
+      · right
+        have sameCtx : ∀ nr, update c nr i = some c := by
+          cases i <;> simp [Action.simd, update] at vec ⊢
+        have result : cpu t = X86.step ⟨i.op, bs.length⟩ (cpu s) := by simp [t, retire, cpu]
+        refine ⟨by rw [result, stop], c, bs, i, ?_, ?_, dec, vec⟩
+        · simp [t, retire, context, sameCtx]
+        · rw [result, rip, found]
 
 def summary (g : Graph) (peak : Nat) (trap : Bool) : Solver.CallGraph.Summary platform Nat where
   rely _ _ := True
@@ -403,7 +512,7 @@ def summary (g : Graph) (peak : Nat) (trap : Bool) : Solver.CallGraph.Summary pl
     { pre := fun s => invariant g base s ∧ context s = some initial ∧ (cpu s).rip.toNat = entry
       post := fun s => invariant g base s ∧ s.memory = init.memory ∧
         preserves base peak (cpu init).mem (cpu s).mem ∧
-        (finished trap s ∨ ∃ t, issue g s = some t)
+        (finished g trap s ∨ ∃ t, issue g s = some t)
       rely := fun _ _ => True
       guarantee := guarantee base peak
       traceSafe := fun _ => True }
@@ -455,7 +564,7 @@ theorem verified {addr bias peak : Nat} {g : Graph} {trap : Bool}
       ContractSatisfied (machine g) s ((summary g peak trap).contract (addr + bias) s) := by
     intro s start live rip bytes
     apply sound ok (addr + bias) s _ trivial
-    refine ⟨⟨bytes, ?_⟩, start, rip⟩
+    refine ⟨⟨bytes, .inl ?_⟩, start, rip⟩
     rw [start]
     exact ⟨live, by simpa only [rip] using (Bool.and_eq_true_iff.mp ok).1,
       by simp [initial], by simp [initial, intact]⟩
@@ -493,7 +602,7 @@ def discover (l : LinkedImage.Layout) (width : Nat → Nat) (start extent budget
       guard (!c.2.any fun s => s.2 == nr)
       peak := max peak (depth + 8)
     | .push _ => peak := max peak (depth + 8)
-    | .store _ k _ => peak := max peak (-(c.1+k)).toNat
+    | .store _ k _ | .spillXmm _ k _ => peak := max peak (-(c.1+k)).toNat
     | .syscall => trap := true
     | _ => pure ()
     guard (peak < 2^63 && allowed peak trap c nr i)

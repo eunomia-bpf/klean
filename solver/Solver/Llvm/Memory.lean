@@ -164,4 +164,186 @@ def fieldOffset (t : Ty) (idx : Nat) : Nat :=
 def elemTy (t : Ty) : Ty :=
   match t with | .arr _ e => e | _ => t
 
+/-! ## Byte ranges
+
+A cell keeps the value together with its initialisation and poison bits, so a
+copy moves all three. -/
+
+abbrev Cell := UInt8 × Bool × Bool
+
+def Mem.cell (m : Mem) (b i : Nat) : Option Cell := do
+  let d ← m.block? b
+  return (← d.bytes[i]?, ← d.init[i]?, ← d.poison[i]?)
+
+private def overwrite {α : Type} (l : List α) (ofs : Nat) (new : List α) : List α :=
+  l.take ofs ++ new ++ l.drop (ofs + new.length)
+
+private theorem overwrite_get {α : Type} (l new : List α) (ofs i : Nat)
+    (fits : ofs + new.length ≤ l.length) :
+    (overwrite l ofs new)[i]? =
+      if ofs ≤ i ∧ i < ofs + new.length then new[i - ofs]? else l[i]? := by
+  have front : (l.take ofs).length = ofs := by rw [List.length_take]; omega
+  unfold overwrite
+  rw [List.append_assoc, List.getElem?_append, front]
+  by_cases before : i < ofs
+  · rw [ite_eq_left before, ite_eq_right (by omega), List.getElem?_take_of_lt before]
+  · rw [ite_eq_right before, List.getElem?_append]
+    by_cases inside : i - ofs < new.length
+    · rw [ite_eq_left inside, ite_eq_left (by omega)]
+    · rw [ite_eq_right inside, ite_eq_right (by omega), List.getElem?_drop]
+      congr 1
+      omega
+
+def Mem.replace (m : Mem) (b : Nat) (d : Data) : Mem :=
+  { m with blocks := m.blocks.map (fun x => if x.1 == b then (b, d) else x) }
+
+private theorem Mem.block?_replace (m : Mem) (b b' : Nat) (d : Data) :
+    (m.replace b d).block? b' =
+      if b' = b then (m.block? b).map (fun _ => d) else m.block? b' := by
+  simp only [Mem.block?, Mem.replace]
+  induction m.blocks with
+  | nil => simp
+  | cons x xs ih =>
+    rw [List.map_cons]
+    by_cases hit : x.1 = b
+    · by_cases same : b' = b
+      · simp [hit, same]
+      · have other : ¬b = b' := Ne.symm same
+        simpa [List.find?_cons, hit, same, other] using ih
+    · by_cases here : x.1 = b'
+      · have other : ¬b' = b := fun h => hit (here.trans h)
+        simp [here, other]
+      · simpa [List.find?_cons, hit, here] using ih
+
+/-- Replace a range inside one block. The whole range must lie in the block. -/
+def Mem.splice (m : Mem) (b ofs : Nat) (cells : List Cell) : Option Mem := do
+  let d ← m.block? b
+  guard (ofs + cells.length ≤ d.bytes.length ∧ d.init.length = d.bytes.length ∧
+    d.poison.length = d.bytes.length)
+  return m.replace b
+    ⟨overwrite d.bytes ofs (cells.map (·.1)), overwrite d.init ofs (cells.map (·.2.1)),
+      overwrite d.poison ofs (cells.map (·.2.2))⟩
+
+/-- Exactly the addressed range changes; every other byte and block is kept. -/
+theorem Mem.cell_splice {m m' : Mem} {b ofs : Nat} {cells : List Cell}
+    (run : m.splice b ofs cells = some m') (b' i : Nat) :
+    m'.cell b' i =
+      if b' = b ∧ ofs ≤ i ∧ i < ofs + cells.length then cells[i - ofs]?
+      else m.cell b' i := by
+  simp only [Mem.splice, Option.bind_eq_bind, Option.bind_eq_some_iff] at run
+  obtain ⟨d, found, _, checked, done⟩ := run
+  simp only [guard] at checked
+  split at checked
+  case isFalse => contradiction
+  case isTrue fits =>
+    obtain ⟨fits, initLen, poisonLen⟩ := fits
+    cases done
+    by_cases same : b' = b
+    · subst b'
+      simp only [Mem.cell, Mem.block?_replace, ↓reduceIte, found, Option.map_some,
+        Option.bind_eq_bind, Option.bind_some, true_and]
+      rw [overwrite_get _ _ _ _ (by simpa using fits),
+        overwrite_get _ _ _ _ (by simpa [initLen] using fits),
+        overwrite_get _ _ _ _ (by simpa [poisonLen] using fits)]
+      simp only [List.length_map, List.getElem?_map]
+      split
+      · rename_i inside
+        have lt : i - ofs < cells.length := by omega
+        simp [List.getElem?_eq_getElem lt]
+      · rfl
+    · simp [Mem.cell, Mem.block?_replace, same]
+
+/-- A range write issues no block, and the rewritten table keeps its three
+lists the same length. -/
+theorem Mem.splice_tables {m m' : Mem} {b ofs : Nat} {cells : List Cell}
+    (run : m.splice b ofs cells = some m') :
+    m'.next = m.next ∧ (∃ d, m.block? b = some d) ∧
+    ∀ x ∈ m'.blocks, x ∈ m.blocks ∨
+      (x.1 = b ∧ x.2.init.length = x.2.bytes.length ∧
+        x.2.poison.length = x.2.bytes.length) := by
+  simp only [Mem.splice, Option.bind_eq_bind, Option.bind_eq_some_iff] at run
+  obtain ⟨d, found, _, checked, done⟩ := run
+  simp only [guard] at checked
+  split at checked
+  case isFalse => contradiction
+  case isTrue fits =>
+    obtain ⟨fits, initLen, poisonLen⟩ := fits
+    cases done
+    refine ⟨rfl, ⟨d, found⟩, fun x member => ?_⟩
+    obtain ⟨y, old, rfl⟩ := List.mem_map.mp member
+    split
+    · refine .inr ⟨rfl, ?_, ?_⟩ <;>
+        simp only [overwrite, List.length_append, List.length_take, List.length_drop,
+          List.length_map, initLen, poisonLen]
+    · exact .inl old
+
+/-- Write one cell value over `n` bytes. The bound is checked before the list is
+built, so an oversized length fails immediately. -/
+def Mem.fill (m : Mem) (b ofs n : Nat) (c : Cell) : Option Mem := do
+  let d ← m.block? b
+  guard (ofs + n ≤ d.bytes.length)
+  m.splice b ofs (List.replicate n c)
+
+theorem Mem.cell_fill {m m' : Mem} {b ofs n : Nat} {c : Cell}
+    (run : m.fill b ofs n c = some m') (b' i : Nat) :
+    m'.cell b' i =
+      if b' = b ∧ ofs ≤ i ∧ i < ofs + n then some c else m.cell b' i := by
+  simp only [Mem.fill, Option.bind_eq_bind, Option.bind_eq_some_iff] at run
+  obtain ⟨_, _, _, _, run⟩ := run
+  rw [Mem.cell_splice run, List.length_replicate]
+  split
+  · rename_i inside
+    rw [List.getElem?_replicate, ite_eq_left (by omega)]
+  · rfl
+
+private def Mem.cells (m : Mem) (b ofs : Nat) : Nat → Option (List Cell)
+  | 0 => some []
+  | n + 1 => do
+    let c ← m.cell b ofs
+    return c :: (← m.cells b (ofs + 1) n)
+
+private theorem Mem.cells_get {m : Mem} {b : Nat} :
+    ∀ {n ofs : Nat} {out : List Cell}, m.cells b ofs n = some out →
+      out.length = n ∧ ∀ i, i < n → out[i]? = m.cell b (ofs + i) := by
+  intro n
+  induction n with
+  | zero =>
+    intro ofs out run
+    cases run
+    exact ⟨rfl, fun i h => absurd h (Nat.not_lt_zero i)⟩
+  | succ n ih =>
+    intro ofs out run
+    simp only [Mem.cells, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
+      Option.some.injEq] at run
+    obtain ⟨c, head, rest, tail, rfl⟩ := run
+    obtain ⟨len, get⟩ := ih tail
+    refine ⟨by simp [len], fun i h => ?_⟩
+    cases i with
+    | zero => simpa using head.symm
+    | succ i =>
+      rw [List.getElem?_cons_succ, get i (by omega)]
+      congr 1
+      omega
+
+/-- Read the whole source range before writing, so overlapping ranges copy the
+original bytes. -/
+def Mem.copy (m : Mem) (db dofs sb sofs n : Nat) : Option Mem := do
+  let d ← m.block? sb
+  guard (sofs + n ≤ d.bytes.length)
+  let cells ← m.cells sb sofs n
+  m.splice db dofs cells
+
+theorem Mem.cell_copy {m m' : Mem} {db dofs sb sofs n : Nat}
+    (run : m.copy db dofs sb sofs n = some m') (b' i : Nat) :
+    m'.cell b' i =
+      if b' = db ∧ dofs ≤ i ∧ i < dofs + n then m.cell sb (sofs + (i - dofs))
+      else m.cell b' i := by
+  simp only [Mem.copy, Option.bind_eq_bind, Option.bind_eq_some_iff] at run
+  obtain ⟨_, _, _, _, cells, read, run⟩ := run
+  obtain ⟨len, get⟩ := Mem.cells_get read
+  rw [Mem.cell_splice run, len]
+  split
+  · exact get _ (by omega)
+  · rfl
+
 end Klean.Llvm

@@ -38,6 +38,7 @@ import Solver.Llvm.Private
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
 import Solver.Llvm.Symbolic.Ram
+import Solver.Llvm.Symbolic.Transmit
 import Solver.Llvm.Symbolic.RamLoop
 import Solver.Llvm.Equiv
 import Solver.Llvm.Symbolic.Store
@@ -527,6 +528,18 @@ open Lean
     ``Solver.Machine.DMA.Drain.check_sound,
     ``Solver.Machine.DMA.Drain.check_iff,
     ``Solver.Machine.DMA.Drain.drained_dma,
+    ``Solver.Machine.DMA.Transmit.Ready.identify,
+    ``Solver.Machine.DMA.Transmit.step_progress,
+    ``Solver.Machine.DMA.Transmit.check_sound,
+    ``Solver.Machine.DMA.Transmit.hardware,
+    ``Solver.Machine.DMA.Transmit.bank_data,
+    ``Solver.Machine.DMA.Transmit.pin_sound,
+    ``Solver.Machine.DMA.Transmit.bank_schedule,
+    ``Solver.Machine.DMA.Transmit.check_schedule,
+    ``Klean.Llvm.Symbolic.Transmit.projection,
+    ``Klean.Llvm.Symbolic.Transmit.machine_path,
+    ``Klean.Llvm.Symbolic.Transmit.bank_path,
+    ``Klean.Llvm.Symbolic.Transmit.reclaim,
     ``Klean.Llvm.Effect.Hardware.queue_projection,
     ``Klean.Llvm.Effect.Hardware.drain_iff,
     ``Klean.Llvm.Effect.Hardware.drained_of_check,

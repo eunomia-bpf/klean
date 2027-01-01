@@ -10,19 +10,18 @@ import subprocess
 
 import cache
 import reduced_product
+import scc_summary
 from summary import extract
 
 TERMS = {"br", "cbr", "switch", "ret", "unreachable"}
 BINARY = {"add", "sub", "mul", "and", "or", "xor", "icmp"}
 CAST = {"zext", "sext", "trunc", "inttoptr", "ptrtoint"}
 TITLES = ("Dispatch", "DefinedStores", "AccessOrder", "StepBound")
-HEADER = "import Solver.Certificate.LoopBound\n" + reduced_product.HEADER
+HEADER = "import Solver.Certificate.InductiveBound\n" + reduced_product.HEADER
 
 
 def edges(term):
-    names = [term[k] for k in ("target", "t", "f", "default") if k in term]
-    names.extend(dst for _, dst in term.get("cases", []))
-    return {dst.removeprefix("%") for dst in names}
+    return set(reduced_product.successors(term))
 
 
 def known(words, value):
@@ -117,7 +116,7 @@ def solve(fn, *, loop_visits=0):
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
         return {}
-    graph, pred, lengths = {}, {b: set() for b in blocks}, {}
+    graph, lengths = {}, {}
     ops = Counter()
     stores = []
     for b, body in blocks.items():
@@ -141,8 +140,6 @@ def solve(fn, *, loop_visits=0):
         graph[b] = edges(term)
         if not graph[b] <= blocks.keys():
             return {}
-        for dest in graph[b]:
-            pred[dest].add(b)
         narrow = (term["op"] == "switch" and term["v"].startswith("%")
                   and int(term["ty"][1:]) < 64)
         lengths[b] = len(body) + int(narrow)
@@ -186,22 +183,127 @@ def solve(fn, *, loop_visits=0):
     if not ops["checked"] and stores and ops["load"] and ordered:
         plans["AccessOrder"] = sorted(b for b in blocks if incoming[b].written)
 
-    # Sink-first ranking. Never extrapolate a bound through an unranked cycle.
-    remaining = {b: len(graph[b]) for b in blocks}
-    pending = deque(b for b in blocks if not remaining[b])
-    cost = {}
-    while pending:
-        b = pending.popleft()
-        cost[b] = lengths[b] + max((cost[t] for t in graph[b]), default=0)
-        for source in pred[b]:
-            remaining[source] -= 1
-            if not remaining[source]:
-                pending.append(source)
-    if len(cost) == len(blocks):
-        plans["StepBound"] = ([(b, cost[b] - lengths[b]) for b in blocks if graph[b]], cost["entry"])
+    # Reuse sink-first ranking for acyclic graphs and the residual graph after induction.
+    cfg = [(b, lengths[b], graph[b]) for b in blocks]
+    if bound := scc_summary.rank_blocks(cfg, [], {}):
+        plans["StepBound"] = bound
+    elif ranked := inductive_bound(fn, blocks, graph):
+        plans["StepBound"], cuts = ranked
+        # Reuse the same fixed point when its weaker entry assumptions
+        # also suffice for Dispatch. Otherwise search with the full arity.
+        if "Dispatch" not in plans and all(
+                reduced_product.transfer(blocks[label], pred, fn.get("entry_slot"), env, {},
+                                         check=True) is not None
+                for (pred, label), env in cuts.items()):
+            plans["Dispatch"] = {"cuts": reduced_product.certificate(cuts)}
     elif loop_visits:
         plans["StepBound"] = {"visits": loop_visits}
     return plans
+
+
+def induction_variables(label, body, slot):
+    """Find a phi fed by a contracting unsigned recurrence on the latch."""
+    if body[-1]["op"] != "cbr":
+        return
+    definitions = {i["result"]: i for i in body if i.get("result")}
+    for phi in body:
+        if phi["op"] != "phi":
+            break
+        key = reduced_product.incoming(phi, label, slot)
+        update = definitions.get(key, {})
+        if (update.get("op") not in ("lshr", "udiv") or update["lhs"] != phi["result"]
+                or not update["rhs"].isdigit()):
+            continue
+        if int(update["rhs"]) >= (1 if update["op"] == "lshr" else 2):
+            yield key
+
+
+def split_points(label, body, slot, env, key):
+    """Tighten the upper endpoint until the guard excludes the latch.
+    Each nonterminal interval must contract. No path or trip-count fuel."""
+    span = env.get(key)
+    points = []
+    while span and span.hi is not None:
+        snapshot = {**env, key: span}
+        edges = reduced_product.transfer(body, label, slot, snapshot, {})
+        incoming = []
+        for taken, (dst, out) in zip((True, False), edges, strict=True):
+            if dst != label:
+                continue
+            guard = reduced_product.read(out, body[-1]["cond"], 1)
+            if guard and guard.lo == guard.hi and bool(guard.lo) != taken:
+                continue
+            if key not in out or out[key].hi is None:
+                return None
+            incoming.append(out[key].hi)
+        if not incoming:
+            return points
+        hi = max(incoming)
+        if not span.lo <= hi < span.hi:
+            return None
+        points.append(hi + 1)
+        span = reduced_product.Span(span.lo, hi)
+
+
+def inductive_bound(fn, blocks, graph):
+    """One indexed row per incoming edge. Rank the residual DAG with
+    the same cost calculation as static StepBound, paying once per band."""
+    slot = fn.get("entry_slot")
+    loops = {}
+    for label, body in blocks.items():
+        if body[-1]["op"] == "switch":
+            return None
+        if label in graph[label]:
+            keys = list(induction_variables(label, body, slot))
+            if not keys:
+                return None
+            loops[label] = keys
+    if not loops:
+        return None
+
+    # Unlike selector safety the step contract allows short argument lists.
+    first = blocks["entry"][0]
+    strict = (first["op"] in reduced_product.SCALAR | {"icmp", "trunc"}
+              and first.get("lhs", first.get("v", "")).startswith("%"))
+    cuts = reduced_product.infer(fn, selectors=False, parameters=fn["pnames"][:1] if strict else ())
+    if not cuts:
+        return None
+    ranks = {}
+    for label, keys in loops.items():
+        for key in keys:
+            points = split_points(label, blocks[label], slot, cuts[label, label], key)
+            if points is not None:
+                ranks[label, label] = (key[1:], points)
+                break
+        else:
+            return None
+
+    ids = {edge: i for i, edge in enumerate(cuts)}
+    cfg, links, costs = [], {}, {}
+    for edge in cuts:
+        pred, label = edge
+        body = blocks[label]
+        targets = [(label, dst) for dst in reduced_product.successors(body[-1])]
+        links[edge] = [ids[t] for t in targets]
+        costs[edge] = len(body) * (1 + len(ranks[edge][1]) if edge in ranks else 1)
+        cfg.append(("entry" if not pred else edge, costs[edge], {t for t in targets if t != edge}))
+    result = scc_summary.rank_blocks(cfg, [], {})
+    if not result:
+        return None
+    credits, limit = result
+    credit = dict(credits)
+    rows = []
+    for edge, env in cuts.items():
+        pred, label = edge
+        cut = reduced_product.cutpoint(pred, label, env)
+        total = costs[edge] + credit.get("entry" if not pred else edge, 0)
+        yes, no = (links[edge] + [0, 0])[:2]
+        rank = "none"
+        if edge in ranks:
+            key, points = ranks[edge]
+            rank = f"some ({json.dumps(key)}, {points})"
+        rows.append(f"⟨{cut}, {total}, {yes}, {no}, {rank}⟩")
+    return dict(limit=limit, rows="#[" + ", ".join(rows) + "]", induction=len(ranks)), cuts
 
 
 def pairs(rows):
@@ -223,6 +325,10 @@ def statement(i, fn, key, plan):
     elif key == "StepBound" and isinstance(plan, dict):
         ns = "Solver.Certificate.LoopBound"
         args = f" {plan['limit']}"
+        if "rows" in plan:
+            return (f"theorem cert_{i} : {ns}.Verified {fn}{args} := "
+                    f"Solver.Certificate.InductiveBound.verified (rows := {plan['rows']}) "
+                    "(by decide +kernel)\n")
         proof = f"verified (fuel := {plan['visits']})"
     else:
         ns, prop, proof = "Solver.Certificate.Cutpoint", "Ranked", "ranked"
@@ -269,7 +375,7 @@ def loop_bounds(batch):
     pending = []
     for i, (definition, row) in enumerate(batch):
         plan = row["plans"].get("StepBound")
-        if not isinstance(plan, dict):
+        if not isinstance(plan, dict) or "visits" not in plan:
             continue
         pending.append(row["plans"])
         name = f"Input{i}.fn_{extract.lean_symbol(row['name'])}"

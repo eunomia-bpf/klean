@@ -23,6 +23,7 @@ inductive Scalar where
   | swap (wide : Bool)
   | nop (src : Option Operand)
   | landing
+  | flag (k : FlagOp)
 
 def Scalar.op (d : GPR) : Scalar → Op
   | .mov z hi x => .mov z (.reg d hi) x
@@ -40,6 +41,7 @@ def Scalar.op (d : GPR) : Scalar → Op
   | .swap w => .bswap (if w then .q else .d) d
   | .nop x => .nop x
   | .landing => .endbr64
+  | .flag k => .flagop k
 
 def Scalar.valid : Scalar → Bool
   | .multiply z _ _ => decide (z ≠ .b)
@@ -60,6 +62,7 @@ theorem scalar_frame (d : GPR) (i : Scalar) (n : Nat) (a : Cpu) (live : a.stoppe
   case' compare t _ _ x => cases t <;> cases x <;> simp [Scalar.valid, Operand.isMem] at valid
   case' multiply z x imm => cases z <;> cases imm <;> simp [Scalar.valid] at valid
   case' swap wide => cases wide
+  case' flag k => cases k
   case' rotate k z v => simp only [Scalar.op]; split
   case' shift k z amt => cases amt <;> cases k <;> simp only [Scalar.op] <;> split
   all_goals
@@ -73,6 +76,7 @@ inductive Action where
   | call (offset : Val)
   | push (x : Operand)
   | pop (d : GPR)
+  | leave
   | ret
 
 def Action.op : Action → Op
@@ -82,6 +86,7 @@ def Action.op : Action → Op
   | .call k => .call (.rel k)
   | .push x => .push .q x
   | .pop d => .pop .q (.reg d)
+  | .leave => .leave
   | .ret => .ret
 
 def classify : Op → Option Action
@@ -102,11 +107,13 @@ def classify : Op → Option Action
   | .bswap .q d => some (.plain d (.swap true))
   | .nop x => some (.plain .rax (.nop x))
   | .endbr64 => some (.plain .rax .landing)
+  | .flagop k => some (.plain .rax (.flag k))
   | .jcc c k => some (.branch c k)
   | .jmp (.rel k) => some (.jump k)
   | .call (.rel k) => some (.call k)
   | .push .q x => some (.push x)
   | .pop .q (.reg d false) => some (.pop d)
+  | .leave => some .leave
   | .ret => some .ret
   | _ => none
 
@@ -124,7 +131,7 @@ def edges (g : Code) (stack nested : Bool) (next : Val) : Action → Bool
   | .call k => stack && !nested && canonical (next+k) && atKey g (next+k) true &&
       canonical next && atKey g next false
   | .push _ => stack && !nested && atKey g next false
-  | .pop _ => !nested && atKey g next false
+  | .pop _ | .leave => !nested && atKey g next false
   | .ret => true
 
 def checkRow (g : Code) (stack : Bool) (pc : Nat) (nested : Bool) (bs : List UInt8) : Bool :=
@@ -199,6 +206,11 @@ theorem advance {g : Code} {stack nested : Bool} (a : Cpu) (i : Action) (n : Nat
     simp only [X86.step, live, legal, Bool.false_eq_true, ite_false, Action.op]
     exact ⟨.inr ⟨rfl, _, rfl⟩, live, cont, by simp⟩
   | pop d =>
+    simp only [edges, Bool.and_eq_true, Bool.not_eq_true'] at ok
+    obtain ⟨rfl, cont⟩ := ok
+    simp only [Action.op, X86.step, live, Bool.false_eq_true, ite_false]
+    exact ⟨.inl rfl, live, cont, by simp⟩
+  | leave =>
     simp only [edges, Bool.and_eq_true, Bool.not_eq_true'] at ok
     obtain ⟨rfl, cont⟩ := ok
     simp only [Action.op, X86.step, live, Bool.false_eq_true, ite_false]

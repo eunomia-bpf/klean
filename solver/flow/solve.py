@@ -100,11 +100,11 @@ def main():
     ap.add_argument("--work-dir", default="/tmp/klean_ll")
     ap.add_argument("--pack", type=Path, help="declarative resource and target conventions")
     ap.add_argument("--loop-visits", type=int,
-                    help="block visits per path-sensitive --cutpoints search (default 384, 0 disables)")
+                    help="visits for the residual path search (default 384, 0 keeps only static and inductive bounds)")
     ap.add_argument("--cutpoints", type=Path, help="replay forward SSA certificates into JSON and JSONL")
     ap.add_argument("--snapshot-build", type=Path, help="identify existing IR by compilation database")
     ap.add_argument("--reduced-product", action="store_true",
-                    help="infer and replay defined selector certificates on emitted SSA")
+                    help="infer and replay defined selector and store certificates on emitted SSA")
     ap.add_argument("--out-lean", default=None)
     ap.add_argument("--json", default=None)
     ap.add_argument("--emit-lean", help="directory for certificate shards")

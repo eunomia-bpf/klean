@@ -76,6 +76,87 @@ theorem keeps_poke (s : State p) (i : CpuId) (a : Val) (b : BitVec 8)
   · rw [cpu_install]
     rfl
 
+/-! ### Counting the selected steps
+
+Both kinds of transition carry the same trace label, so a trace alone cannot
+say who moved. `Mixed s n u` records the choice: `n` counts only the steps of
+the selected CPU. It says nothing about how often that CPU is scheduled, or
+about the number of outside steps. -/
+
+inductive Mixed (p : Platform) (i : CpuId) : State p → Nat → State p → Prop where
+  | refl (s : State p) : Mixed p i s 0 s
+  | selected {s t u : State p} {l : Label} {n : Nat} :
+      (machine p i true).step s l t → Mixed p i t n u → Mixed p i s (n+1) u
+  | external {s t u : State p} {n : Nat} :
+      Keeps i s t → Mixed p i t n u → Mixed p i s n u
+
+/-- Every finite trace under interference has such a count. -/
+theorem Mixed.of_steps {s u : State p} {i : CpuId} {tr : Trace}
+    (path : Steps (shared p i) s tr u) : ∃ n, Mixed p i s n u := by
+  induction path with
+  | refl => exact ⟨0, .refl _⟩
+  | step first _ ih =>
+    obtain ⟨n, rest⟩ := ih
+    rcases first with own | other
+    · exact ⟨n+1, .selected own rest⟩
+    · exact ⟨n, .external other rest⟩
+
+/-- A counted execution is an execution under interference. -/
+theorem Mixed.steps {s u : State p} {i : CpuId} {n : Nat} (path : Mixed p i s n u) :
+    ∃ tr, Steps (shared p i) s tr u := by
+  induction path with
+  | refl => exact ⟨[], .refl _⟩
+  | selected own _ ih =>
+    obtain ⟨_, rest⟩ := ih
+    exact ⟨_, .step (.inl own) rest⟩
+  | external other _ ih =>
+    obtain ⟨_, rest⟩ := ih
+    exact ⟨_, .step (l := .tau) (.inr other) rest⟩
+
+/-- Selected steps consume the partition; outside steps leave it unchanged. -/
+theorem Good.mixed {s u : State p} {i : CpuId} {n : Nat} (ok : Good s i)
+    (path : Mixed p i s n u) : Good u i ∧ n + (code u i).length = (code s i).length := by
+  induction path with
+  | refl => exact ⟨ok, Nat.zero_add _⟩
+  | @selected s t u l n own _ ih =>
+    have more : code s i ≠ [] := fun h => by simp [machine, h] at own
+    obtain ⟨v, det, _, next, _, _, tail⟩ := advance ok more
+    obtain ⟨_, rfl⟩ := (det l t).mp own
+    obtain ⟨good, count⟩ := ih next
+    refine ⟨good, ?_⟩
+    have : (code s i).length ≠ 0 := by simpa using more
+    rw [tail, List.length_tail] at count
+    omega
+  | external other _ ih =>
+    obtain ⟨good, count⟩ := ih (ok.keeps other)
+    exact ⟨good, other.control ▸ count⟩
+
+/-- At most `xs.length` selected steps occur from the entry, however many
+outside steps intervene. Below that count the selected CPU can still step. At
+that count it cannot, even after further interference. -/
+def SelectedBounded (pc : Nat) (xs : Block) : Prop :=
+  ∀ (p : Platform) (s : State p) (i : CpuId) (n : Nat) (u : State p),
+    Mixed p i (entry s i pc xs) n u →
+    n ≤ xs.length ∧
+    (n < xs.length → ∃ t, (machine p i true).step u .tau t) ∧
+    (n = xs.length → ∀ l t, ¬ (machine p i true).step u l t)
+
+theorem Closed.selectedBounded {pc : Nat} {xs : Block} (closed : Closed pc xs) :
+    SelectedBounded pc xs := by
+  intro p s i n u path
+  obtain ⟨good, count⟩ := Good.mixed (closed p s i).1.initPre path
+  simp only [entry, code_install] at count
+  refine ⟨by omega, fun short => ?_, fun full l t step => ?_⟩
+  · have more : code u i ≠ [] := fun h => by simp [h] at count; omega
+    obtain ⟨t, det, _⟩ := advance good more
+    exact ⟨t, (det _ _).mpr ⟨rfl, rfl⟩⟩
+  · have done : code u i = [] := List.length_eq_zero_iff.mp (by omega)
+    simp [machine, done] at step
+
+theorem Receipt.selectedBounded {pc : Nat} {raw : List UInt8} {xs : Block}
+    (r : Receipt pc raw xs) : SelectedBounded pc xs :=
+  Closed.selectedBounded r.2.2.1
+
 end Solver.EndToEnd.LinkedBlock
 
 namespace Solver.EndToEnd.LinkedGraph

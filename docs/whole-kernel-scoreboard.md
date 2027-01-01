@@ -32,7 +32,7 @@ inline assembly inventories.
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
-| [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 912 | 912 | 912 |
+| [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [Step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,638 | 2,638 | 2,638 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -213,14 +213,20 @@ store that serves data, instruction fetch and stack reads. The first step
 must advance RIP by four and preserve the rest of the CPU and memory.
 A frame proof keeps the slot value fixed in every reachable state.
 
-For **912 of those slots at 651 targets**, Lean checks a defined function
+For **1,093 of those slots at 783 targets**, Lean checks a defined function
 symbol, its executable section, entry address and exact extent in the file.
-A second proof runs the complete straight-line partition from the loaded
-target. The memory and slot contracts hold through 544 near returns and
-368 direct jumps. Of these,
-779 slots lead to work between ENDBR64 and the transfer. The remaining
-3,032 landing proofs give no credit for a complete body. The 651 targets
-already occur among the 1,833 ranges above.
+Lean selects the execution proof from the bytes and partition. The
+straight-line checker proves completion for 597 slots ending in a near
+return and 393 ending in a direct jump. The graph checker covers 103
+slots at 71 conditional targets. Every finite execution preserves memory
+and the slot value and has a matching path in the lifted graph. Every
+reachable running state can step. Twenty slots lead to graphs with a
+backward or self edge. These proofs leave termination open.
+
+Across both paths, 960 slots lead to work beyond ENDBR64 and the transfer.
+The remaining 2,851 landing proofs give no credit for body execution.
+The 783 targets overlap the linked range inventory. The slot counts use
+the decoder at `169aee8`.
 
 Candidate enumeration and alias names are external. A matching word may be data
 that no caller uses. The proof starts at the selected entry and covers
@@ -688,7 +694,15 @@ Its batches identify the input and output addresses, branch sites, masks
 and theorem names. `SerialReplay.lean` imports the same checked `ElfData`
 as translated replay. Its SHA-256 is
 `bd8f8bbec4fc221815563b970c3a5d76ecccac2f32e7c7b138699d8b637522be`.
-`pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `1b6e9bd4ce6dbb3dfde5fb4c54d6c6ffbf534a237d987c63606d9be11688c131`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
+`pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `a10cf57ac5d63a2c6069dc1fb3fc083bfe4cca94e86fa9383fc13855fb841f2b`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
+
+The [slot bound replay](https://github.com/eunomia-bpf/leancc/pull/396)
+used the same range receipts and added a theorem and row index for each
+bounded slot. Its `pointers.jsonl` has SHA-256
+`9d7f9ec239f56bec923cb4c920a9961fec4733c8efad29c7a6b93f7fc0aa3565`.
+The `pointers.step_bound` report counts 990 straight-line slots and 83
+forward-branch slots. The 20 cyclic or backward-edge slots retain only
+their stability result.
 
 The Linux sweep reports `linked.interleaved`. The standalone report uses
 `interleaved`. Each row in `interleaved.jsonl` identifies the symbol slot,

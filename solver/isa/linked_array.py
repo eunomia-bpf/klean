@@ -177,7 +177,12 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             f"seg{text} arrayObject destinations bindings :=",
             "  partialFetch joint slotCheck",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stages do "
-            'throwError "partial installation audit failed"']
+            'throwError "partial installation audit failed"',
+            "theorem decoded : JointDecode binary Provider.binary image Provider.image providerBias "
+            f"seg{text} arrayObject destinations bindings :=",
+            "  jointDecode joint",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``decoded do "
+            'throwError "installed instruction decode audit failed"']
     if rebase:
         fetch += [
             f"def alternateBias : Nat := {alternate}",
@@ -196,7 +201,9 @@ def replay_with_imports(image, ir, name, provider, work, expected):
         indices = range(len(rows))
         row_list = ", ".join(f"row{i}" for i in indices)
         receipts = "".join(f".cons match{i} (" for i in indices) + ".nil" + ")" * len(rows)
-        preamble = "import Solver.Certificate.LinkedArrayPartial\nimport Solver.Certificate.LinkedArrayRebase\n"
+        preamble = ("import Solver.Certificate.LinkedArrayDecode\n"
+                    "import Solver.Certificate.LinkedArrayMemory\n"
+                    "import Solver.Certificate.LinkedArrayRebase\n")
         return preamble, "\n".join([
             "namespace Client", body,
             f"def bindings : List Row := [{row_list}]",
@@ -265,6 +272,9 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             property="dispatch and installed import fetches agree with both files in the same memory",
             theorem="Solver.Certificate.LinkedArray.jointFetch", provider_bias=bias,
             unit="array slot", relocation_count=len(relocations["entries"]), tiers=table["tiers"].copy())
+        table["installed_fetch"]["decode"] = dict(
+            property="exact x86-64 decode agrees with each file for all in-bounds windows, including failures",
+            theorem="Solver.Certificate.LinkedArray.jointDecode")
     if rebase:
         table["rebased_fetch"] = dict(
             property="complete installations at two provider placements, in any orders, agree on "

@@ -160,6 +160,8 @@ def check_safety(directory, extensive):
     report = json.loads(result.stdout)
     assert report["status"] == "proved" and report["flow_certificates"] == 4
     assert report["transition"] == "mixed-version-call-boundary"
+    assert report["quiescence"] == "conditional-per-vector-and-device"
+    assert report["reader_refinement"] == "conditional-on-old-shared-gate"
     assert report["mixed_reader_sources"] == ["proc", "timer"]
     assert report["interleaving"] == "per-instruction-shared-context"
     assert report["retirement"] == "conditional-on-old-implementation-and-trace"
@@ -212,6 +214,31 @@ def check_safety(directory, extensive):
                     'flow_pack = "different-flow.toml"\n')
     failed = subprocess.run([*command[:-1], str(pair)], text=True, capture_output=True)
     assert failed.returncode != 0 and "Flow boundary mismatch" in failed.stderr
+
+    if extensive:
+        check_layout(directory, command[:2], pair)
+
+
+def check_layout(directory, command, pack):
+    # Keep the branch and labels fixed while changing the layout in the IR.
+    entry = "define i32 @choose(i1 %x) {\nentry:\n  br i1 %x, label %yes, label %no\n"
+    yes = "yes:\n  ret i32 1\n"
+    no = "no:\n  ret i32 0\n"
+    before, after = directory / "before.ll", directory / "after.ll"
+    args = [*command, str(before), str(after), "--fn", "choose", "--pack", str(pack)]
+    before.write_text(entry + yes + no + "}\n")
+    after.write_text(entry + no + yes + "}\n")
+    result = subprocess.run(args, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["pairs"][0]["reordered"]
+    after.write_text(entry + no + yes.replace("i32 1", "i32 2") + "}\n")
+    changed = subprocess.run(args, text=True, capture_output=True)
+    assert changed.returncode != 0 and "equivalence unproved" in changed.stderr
+    # Two failed entry lookups would otherwise agree for every fuel bound.
+    for path in (before, after):
+        path.write_text(entry.replace("entry:", "start:") + no + yes + "}\n")
+    missing = subprocess.run(args, text=True, capture_output=True)
+    assert missing.returncode != 0 and "first block" in missing.stderr
 
 
 def check_flow_matrix(directory):

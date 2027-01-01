@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Replay mixed-version call refinement and both versions' Flow contracts.
 
-Equality of the extracted typed functions proves Equiv for all arguments,
+Equality of typed blocks by label proves Equiv for all arguments,
 initial runtimes and fuel bounds. This is deliberately incomplete: changed SSA
 names or algebraically different bodies may remain unproved. It proves return
 observations, including equal traps, under the existing call-return oracle; it
@@ -42,6 +42,8 @@ def scalar(ty):
 
 
 def definition(fn, name):
+    if not fn["blocks"] or fn["blocks"][0][0] != "entry":
+        raise ValueError(f"{fn['name']}: evaluator requires the first block to be entry")
     if not scalar(fn["ret"]) or not all(map(scalar, fn["ptypes"])):
         raise ValueError("only integer function signatures are supported")
     for _, block in fn["blocks"]:
@@ -66,8 +68,12 @@ def certificate(pairs, functions, rules, contracts=None):
         # are changed. Register names, flags, operands and block labels survive.
         pieces.extend([f"namespace Before{i}\n", definition(a, "body"), "end Before" + str(i) + "\n",
                        f"namespace After{i}\n", definition(b, "body"), "end After" + str(i) + "\n"])
-        pieces.append(f"theorem cert_{4*i} : Equiv Before{i}.fn_body After{i}.fn_body :=\n"
-                      f"  equiv_of_eq (by rfl)\n")
+        reordered = [label for label, _ in a["blocks"]] != [label for label, _ in b["blocks"]]
+        # Keep the constant-size reflexivity proof for identical layouts.
+        proof = ("sameCode_of_table rfl rfl (by rfl)" if reordered else
+                 "by exact ⟨rfl, rfl, fun _ => rfl⟩")
+        pieces.append(f"theorem cert_{4*i} : SameCode Before{i}.fn_body After{i}.fn_body :=\n"
+                      f"  {proof}\n")
         bodies.append(f"(Before{i}.fn_body, After{i}.fn_body)")
         boundaries = []
         checks = []
@@ -103,18 +109,24 @@ def certificate(pairs, functions, rules, contracts=None):
         else:
             pieces.append(f"theorem cert_{4*i+3} :\n"
                           f"    ({left} : List (List String)) = {right} := by rfl\n")
-        verdicts.append(dict(old=old_name, new=new_name, repeatable=repeatable,
+        verdicts.append(dict(old=old_name, new=new_name, repeatable=repeatable, reordered=reordered,
                              external_calls=sorted(assumptions),
                              unprojected_calls=sorted(n for n in assumptions if ("calls", n) not in rules)))
     # One simulation covers arbitrary dispatch across the entire pack.
-    chain = "".join(f"matched_cons cert_{4*i} <| " for i in range(len(pairs)))
-    pieces.append(f"theorem cert_{4*len(pairs)} : ContextualRefinement [{', '.join(bodies)}] :=\n"
-                  f"  contextual_refinement <| {chain}matched_nil\n")
-    pieces.append(f"theorem cert_{4*len(pairs)+1} : InterleavedRefinement [{', '.join(bodies)}] :=\n"
-                  "  interleaved_refinement (by rfl)\n")
-    pieces.append(f"theorem cert_{4*len(pairs)+2} : RetirementRefinement [{', '.join(bodies)}] :=\n"
-                  f"  retirement_refinement cert_{4*len(pairs)+1}\n")
-    return "".join(pieces), verdicts
+    aligned = "".join(f"aligned_cons cert_{4*i} <| " for i in range(len(pairs)))
+    base = 4 * len(pairs)
+    pieces.append(f"def pairedBodies : List (Fn × Fn) := [{', '.join(bodies)}]\n")
+    pieces.append(f"theorem cert_{base} : Aligned pairedBodies :=\n"
+                  f"  {aligned}aligned_nil\n")
+    pieces.append(f"theorem cert_{base+1} : ContextualRefinement pairedBodies :=\n"
+                  f"  contextual_refinement (fun p hp => (cert_{base} p hp).equiv)\n")
+    pieces.append(f"theorem cert_{base+2} : InterleavedRefinement pairedBodies :=\n"
+                  f"  aligned_refinement cert_{base}\n")
+    pieces.append(f"theorem cert_{base+3} : RetirementRefinement pairedBodies :=\n"
+                  f"  retirement_refinement cert_{base+2}\n")
+    pieces.append(f"theorem cert_{base+4} : QuiescenceRefinement pairedBodies :=\n"
+                  f"  quiescence_refinement cert_{base+2}\n")
+    return "".join(pieces), verdicts, base + 5, base + 2
 
 
 def main(argv=None):
@@ -148,8 +160,8 @@ def main(argv=None):
             names, contracts = protocol.load(args.pack.parent / config["protocol_pack"])
         before = protocol.select(args.old, names | {p[0] for p in pairs})
         after = protocol.select(args.new, names | {p[1] for p in pairs})
-        code, verdicts = certificate(pairs, [(before[a], after[b]) for a, b in pairs], rules, contracts)
-        count = 4 * len(verdicts) + 3
+        functions = [(before[a], after[b]) for a, b in pairs]
+        code, verdicts, count, simulation = certificate(pairs, functions, rules, contracts)
         worlds = {}
         if contracts:
             code = "import Solver.Lifecycle.Machine\n" + protocol.IMPORTS + code
@@ -165,7 +177,9 @@ def main(argv=None):
                 j, right = drains["new"][source]
                 code += (f"theorem cert_{count} : Klean.Lifecycle.Drain.MixedSafe {left} {right} :=\n"
                          f"  Klean.Lifecycle.Drain.mixed_safe cert_{i} cert_{j}\n")
-                count += 1
+                code += (f"theorem cert_{count+1} : DrainRefinement pairedBodies {left} {right} :=\n"
+                         f"  drain_refinement cert_{simulation} cert_{count}\n")
+                count += 2
         cache.run_lean(code, count, cache.MEMORY_MIB)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as err:
         print(f"equivalence unproved: {err}", file=sys.stderr)
@@ -177,14 +191,17 @@ def main(argv=None):
                   observation="return-or-trap", transition="mixed-version-call-boundary",
                   interleaving="per-instruction-shared-context",
                   retirement="conditional-on-old-implementation-and-trace",
+                  quiescence="conditional-per-vector-and-device",
                   coverage=dict(Extracted=len(verdicts), LocallyCertified=len(verdicts),
                                 ConditionallyMachineVerified=0, ClosedForProperty=0),
                   obligations=["external contracts", "scheduler and instruction effect binding",
                                "dispatch and binary binding", "old lifecycle projection and access coverage",
-                               "interrupt and memory frames", "initial queues and checked drain trace"])
+                               "interrupt and memory frames", "initial queues and checked drain trace",
+                               "initially quiet vector and idle device", "controller and DMA transfer projection"])
     if worlds:
         report["protocol"] = worlds
         report["mixed_reader_sources"] = sorted(drains["old"])
+        report["reader_refinement"] = "conditional-on-old-shared-gate"
         report["obligations"].append("shared registration and synchronous drain")
     if args.json:
         args.json.write_text(json.dumps(report, indent=2) + "\n")

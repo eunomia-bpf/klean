@@ -62,15 +62,20 @@ in both inputs. The two packs must agree on the Flow rules used by a shared
 callback. For neutral Flow contracts,
 any sequence of completed old and replacement callback walks restores the
 entry resources. Either teardown must close the shared registration and
-drain readers from both versions before reclamation.
+drain readers from both versions before reclamation. Each reader source
+uses the instruction simulation to transfer the shared gate and wait
+contract from the old context to the mixed execution.
 
-The first relational certificate compares call results. The second allows
+The call proof compares return observations. The instruction proof allows
 a CPU to resume at any instruction after a version change. It exposes the
 extracted statement and evaluator result or the block terminator to the same
 effect handler in both executions. Background steps can run between instructions.
-Structural equality of the paired bodies gives an old-only execution with the
-same labels and states. A lifecycle projection proved for the old execution
-then transfers to mixed execution, including its access coverage obligations.
+The evaluator starts at `entry`. Replay checks that the first block has
+this label and that each label resolves to the same typed block in both
+versions. The remaining blocks may appear in a different order. The proof
+preserves every instruction, terminator and intermediate state. A lifecycle
+projection proved for the old execution then transfers to mixed execution,
+including its access coverage obligations.
 
 The fixture reports two extracted and locally certified pairs. Both higher
 tiers remain at zero. The real scheduler, saved continuations, effect handler,
@@ -88,6 +93,16 @@ may go unrecognized. For accepted prefixes the theorem preserves the RAM
 and DMA observations separately and excludes overlapping accesses throughout
 the suffix. The command supplies neither a concrete trace nor the proof of
 the old implementation.
+
+A separate conditional check starts with a quiet interrupt vector and an
+idle device. Each raise counts until a return on that vector. Delivery
+moves a request into service. Coalesced raises may leave an overestimate.
+The DMA check balances submissions against completions on the same device.
+When both checks pass on a valid prefix, the vector is quiet at free and
+no outstanding transfer on that device can touch the retired generation
+at any later reachable state. Fresh interrupts and unrelated transfers
+remain possible. The implementation must supply the controller and
+transfer projections, including the physical byte pinned at submission.
 
 Both inputs also replay the teardown Flow contract. The fixture requires
 removal of the proc entry before timer shutdown. Swapping these calls still

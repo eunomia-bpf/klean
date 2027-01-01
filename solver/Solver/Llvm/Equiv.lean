@@ -286,6 +286,43 @@ theorem equiv_of_refines_ubImpl {a b : Fn} (h1 : Refines a b) (h2 : UBImpl a b) 
 
 open Solver.Core
 
+/-- Block order is irrelevant to both evaluators. Compare lookup results,
+including all statement operands, flags, predecessor names and terminators. -/
+def blockAt (f : Fn) (lbl : String) : Option Block :=
+  f.blocks.find? (fun b => b.label == lbl)
+
+structure SameCode (a b : Fn) : Prop where
+  params : a.params = b.params
+  ret : a.ret = b.ret
+  lookup : ∀ lbl, blockAt a lbl = blockAt b lbl
+
+/-- It suffices to replay the finite union of label domains. A label
+absent from both lists returns no block in either version. -/
+theorem sameCode_of_table {a b : Fn} (params : a.params = b.params) (ret : a.ret = b.ret)
+    (table : let labels := (a.blocks ++ b.blocks).map Block.label
+             labels.map (blockAt a) = labels.map (blockAt b)) : SameCode a b := by
+  refine ⟨params, ret, fun lbl => ?_⟩
+  by_cases present : lbl ∈ (a.blocks ++ b.blocks).map Block.label
+  · exact List.map_inj_left.mp table lbl present
+  · have miss (f : Fn) (sub : ∀ x ∈ f.blocks, x ∈ a.blocks ++ b.blocks) :
+        blockAt f lbl = none := by
+      apply List.find?_eq_none.mpr
+      intro x hx eq
+      exact present (List.mem_map.mpr ⟨x, sub x hx, beq_iff_eq.mp eq⟩)
+    rw [miss a (by simp_all), miss b (by simp_all)]
+
+theorem SameCode.equiv {a b : Fn} (h : SameCode a b) : Equiv a b := by
+  have run (k : Nat) (r : Rt) (lbl : String) : runFn a k r lbl = runFn b k r lbl := by
+    induction k generalizing r lbl with
+    | zero => rfl
+    | succ k ih =>
+      have eq := h.lookup lbl
+      unfold blockAt at eq
+      simp only [runFn, eq, h.ret, ih]
+  intro fuel args r
+  simp only [runEntryValue, entryState, h.params, run]
+  exact equiv_refl b fuel args r
+
 /-- A context owns dispatch, version selection, and interleaved environment
 steps. The version may differ across CPUs and change on any transition.
 The call boundary exposes the evaluator result, including failure or fuel
@@ -415,6 +452,28 @@ def InterleavedRefinement (pairs : List (Fn × Fn)) : Prop :=
   ∀ {Q : Platform} (ctx : InstructionContext Q) {s l t},
     (interleave ctx pairs true).step s l t → (interleave ctx pairs false).step s l t
 
+def Aligned (pairs : List (Fn × Fn)) : Prop :=
+  ∀ p ∈ pairs, SameCode p.1 p.2
+
+theorem aligned_cons {a b : Fn} {tail : List (Fn × Fn)}
+    (h : SameCode a b) (rest : Aligned tail) : Aligned ((a,b) :: tail) := by
+  intro p hp
+  rcases List.mem_cons.mp hp with rfl | ht
+  · exact h
+  · exact rest p ht
+
+theorem aligned_nil : Aligned [] := by simp [Aligned]
+
+theorem aligned_refinement {pairs : List (Fn × Fn)} (same : Aligned pairs) :
+    InterleavedRefinement pairs := by
+  intro Q ctx s l t step
+  rcases step with bg | ⟨c, pair, block, pc, r, hp, active, effect⟩
+  · exact Or.inl bg
+  refine Or.inr ⟨c, pair, block, pc, r, hp, active, ?_⟩
+  have eq := (same pair hp).lookup block
+  unfold blockAt at eq
+  cases hv : ctx.patched s c <;> simpa [hv, observe, eq] using effect
+
 theorem interleaved_refinement {pairs : List (Fn × Fn)}
     (equal : pairs.map Prod.fst = pairs.map Prod.snd) : InterleavedRefinement pairs := by
   have same : ∀ p ∈ pairs, p.1 = p.2 := by
@@ -427,9 +486,10 @@ theorem interleaved_refinement {pairs : List (Fn × Fn)}
       · exact equal.1
       · exact ih equal.2 q ht
   intro Q ctx s l t step
-  rcases step with bg | ⟨c, pair, block, pc, r, hp, active, effect⟩
-  · exact Or.inl bg
-  exact Or.inr ⟨c, pair, block, pc, r, hp, active, by simpa [same pair hp] using effect⟩
+  apply aligned_refinement (pairs := pairs) _ ctx step
+  intro p hp
+  rw [same p hp]
+  exact ⟨rfl, rfl, fun _ => rfl⟩
 
 theorem interleaved_trace {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs)
     (ctx : InstructionContext P) {s t tr} (hs : Steps (interleave ctx pairs true) s tr t) :
@@ -477,6 +537,54 @@ theorem retirement_refinement {pairs : List (Fn × Fn)} (h : InterleavedRefineme
   intro Q m N ctx ports a residual holds old start s t before after initial nested prior later
   exact Lifecycle.checked_retirement ports a residual holds old initial nested
     (interleaved_trace h ctx prior) (interleaved_trace h ctx later)
+
+open Solver.Machine in
+/-- Check the actual interrupt controller and the implementation's
+outstanding transfer list on the same mixed-version execution. -/
+def QuiescenceRefinement (pairs : List (Fn × Fn)) : Prop :=
+  ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext (Interrupt.platform Q))
+    (ports : Interrupt.Ports Q) (a : Lifecycle.Accounting (Interrupt.platform Q) N)
+    (pending : MachineState (Interrupt.platform Q) → List Transfer)
+    (residual : List Assumption), AllAssumptionsHold residual →
+    (AllAssumptionsHold residual →
+      Lifecycle.Link (interleave ctx pairs false) a ∧
+      Interrupt.Frame ports (interleave ctx pairs false) ∧
+      Memory.TransferFrame (interleave ctx pairs false) pending) →
+    ∀ {start s tr}, a.project start = Lifecycle.init N → Interrupt.Nested start.irq →
+      Steps (interleave ctx pairs true) start tr s →
+      ∀ (i : Fin N), a.slot s i = .freed →
+      ∀ (v : Nat) (dev : DeviceId), Interrupt.Quiescent start.irq v →
+      (∀ tx ∈ pending start, tx.dev ≠ dev) →
+      Interrupt.checkQuiet v tr = true → Memory.checkDmaDrained dev tr = true →
+      Interrupt.Quiescent s.irq v ∧
+        ∀ t, Reachable (interleave ctx pairs true) s t → Lifecycle.NoPinned a i dev (pending t)
+
+theorem quiescence_refinement {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs) :
+    QuiescenceRefinement pairs := by
+  intro Q N ctx ports a pending residual holds old start s tr initial nested prior i dead v d
+    quiet idle irqs dma
+  obtain ⟨boundary, later⟩ := Lifecycle.checked_quiescence ports a pending residual holds old
+    initial nested (interleaved_trace h ctx prior) i dead v d quiet idle irqs dma
+  exact ⟨boundary, fun t ⟨_, run⟩ => later t ⟨_, interleaved_trace h ctx run⟩⟩
+
+open Lifecycle.Drain in
+/-- A checked removal script on each side suffices for both populations
+under the old implementation's shared registration and wait contract. -/
+def DrainRefinement (pairs : List (Fn × Fn)) (old new : List Lifecycle.Drain.Event) : Prop :=
+  ∀ {Q : Platform} (ctx : InstructionContext Q) (proj : MachineState Q → Mixed)
+    (residual : List Assumption), AllAssumptionsHold residual →
+    (AllAssumptionsHold residual → ∀ s l t, (interleave ctx pairs false).step s l t →
+      proj t = proj s ∨ MixedStep (proj s) (proj t)) →
+    ∀ (patched : Bool) (i j : Nat) (start : MachineState Q),
+      proj start = ⟨if patched then new else old, true, i, j, false⟩ →
+      ∀ s, Reachable (interleave ctx pairs true) start s → (proj s).freed = true →
+        (proj s).accepting = false ∧ (proj s).previous = 0 ∧ (proj s).replacement = 0
+
+theorem drain_refinement {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs)
+    {old new} (safe : Lifecycle.Drain.MixedSafe old new) : DrainRefinement pairs old new := by
+  intro Q ctx proj residual holds frame patched i j start initial s reach dead
+  exact safe (interleave ctx pairs true) proj residual holds
+    (fun ha u l w step => frame ha u l w (h ctx step)) patched i j start initial s reach dead
 
 open Klean.Flow
 

@@ -193,6 +193,59 @@ theorem checked_retirement {m : Memory.MemoryModel}
   · exact .inl irq
   · exact .inr ⟨other.1, other.2.1⟩
 
+/-- An overlapping transfer may have been submitted before free. The
+completion event alone does not tell us which generation it touches. -/
+def NoPinned (a : Accounting P N) (i : Fin N) (dev : DeviceId) (xs : List Transfer) : Prop :=
+  ∀ tx ∈ xs, tx.dev = dev → ¬ a.overlaps i tx.pa 1
+
+theorem noPinned_step {a : Accounting P N} {i : Fin N} {dev xs ys l}
+    (before : NoPinned a i dev xs) (step : Memory.TransferStep xs l ys)
+    (safe : ¬ a.access i l) : NoPinned a i dev ys := by
+  intro tx mem
+  cases step with
+  | frame => exact before tx mem
+  | complete => exact before tx (List.mem_of_mem_erase mem)
+  | submit x =>
+    rcases List.mem_cons.mp mem with rfl | rest
+    · intro _
+      unfold DMA.transferEvent at safe
+      split at safe <;> exact safe
+    · exact before tx rest
+
+/-- Starting with a quiet vector and idle device, check the prefix up to
+free. The vector is quiet at that boundary. At every later reachable
+state no transaction on this device can complete against the retired
+generation. Other transfers and new raises are still possible. -/
+theorem checked_quiescence (ports : Interrupt.Ports P)
+    {machine : MachineSemantics (Interrupt.platform P)}
+    (a : Accounting (Interrupt.platform P) N)
+    (pending : MachineState (Interrupt.platform P) → List Transfer)
+    (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (implementation : AllAssumptionsHold residual → Link machine a ∧
+      Interrupt.Frame ports machine ∧ Memory.TransferFrame machine pending)
+    {start s tr} (initial : a.project start = init N) (nested : Interrupt.Nested start.irq)
+    (prior : Steps machine start tr s) (i : Fin N) (dead : a.slot s i = .freed)
+    (v : Nat) (dev : DeviceId) (quiet : Interrupt.Quiescent start.irq v)
+    (idle : ∀ tx ∈ pending start, tx.dev ≠ dev)
+    (irqs : Interrupt.checkQuiet v tr = true) (dma : Memory.checkDmaDrained dev tr = true) :
+    Interrupt.Quiescent s.irq v ∧
+      ∀ t, Reachable machine s t → NoPinned a i dev (pending t) := by
+  obtain ⟨link, controller, transfers⟩ := implementation holds
+  have empty := Memory.checkDmaDrained_sound transfers prior idle dma
+  refine ⟨Interrupt.checkQuiet_sound controller prior nested quiet irqs, ?_⟩
+  have base : NoPinned a i dev (pending s) :=
+    fun tx mem same => (empty tx mem same).elim
+  intro t ht
+  have inv : Reachable machine start t ∧ a.slot t i = .freed ∧ NoPinned a i dev (pending t) := by
+    refine Reachable.invariant_induction
+      (Inv := fun u => Reachable machine start u ∧ a.slot u i = .freed ∧ NoPinned a i dev (pending u))
+      ⟨⟨tr, prior⟩, dead, base⟩ ?_ t ht
+    rintro u l w ⟨hr, retired, free⟩ step
+    have safe := driver_no_access_after_free a residual (fun _ => link) holds initial hr i retired
+    exact ⟨hr.step step, retired_suffix a link (Steps.single step) i retired,
+      noPinned_step free (transfers _ _ _ step) (safe.2.2.2 l w step)⟩
+  exact inv.2.2
+
 end Klean.Lifecycle
 
 namespace Klean.Lifecycle.Drain

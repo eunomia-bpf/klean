@@ -7,7 +7,9 @@ the minimal bootable build below. The function checks use `1327b9f`.
 The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`. The linked rows count distinct
+function on `Klean.Llvm.Effect.Hardware.machine`, except that selector proofs
+for functions with calls use
+[the machine in which calls return](#functions-that-make-calls). The linked rows count distinct
 function ranges, instruction addresses, interrupt flag updates or data slots in
 the final executable. These populations overlap and differ from the SSA and
 inline assembly inventories.
@@ -15,7 +17,7 @@ inline assembly inventories.
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | 0 |
-| [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 376 | 376 | 72 |
+| [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,730 | 1,730 | 268 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
@@ -257,8 +259,8 @@ every reachable state of `Hardware.machine` for arbitrary platform, device,
 address binding and CPU, including other CPU steps and raw hardware steps.
 
 Of 16,979 extracted functions, 11,896 contain at least one conditional
-branch or switch. The 376 certified functions span 168 translation units,
-1,940 blocks, 780 conditional branches and 66 switches. In 91 functions
+branch or switch. The 1,730 certified functions span 390 translation units,
+8,230 blocks, 3,342 conditional branches and 153 switches. In 328 functions
 the proof needs register facts on entry to a non-entry block. Counts
 refer to syntax in the certified bodies, without assuming every block runs.
 
@@ -266,15 +268,16 @@ The [search](../usecases/linux/scripts/dispatch.py) propagates register
 requirements backwards to a fixed point. Lean checks parameter bindings,
 each instruction and every outgoing edge, including back edges, against
 the emitted function. An overwrite drops the old fact unless the new
-value is proved concrete. The sweep skips bodies with calls, unsupported
-transfers or unresolved aggregate offsets. It gives no credit for branches
-whose selectors depend on unproved results such as a loop-carried phi.
+value is proved concrete. The sweep skips bodies with inline assembly,
+unsupported transfers or unresolved aggregate offsets. It gives no credit for
+branches whose selectors depend on unproved results such as a call result or
+a loop-carried phi.
 
 `View.frameLift_sound` lifts the register invariant to the selected CPU.
-For 304 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
+For 1,462 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
 `ContractSatisfied` for defined load results. On a reachable step that
 resumes execution after a named load, the destination register must hold
-a word. This covers both private and shared loads. The other 72 functions
+a word. This covers both private and shared loads. The other 268 functions
 have an empty residual list. `Verified.discharge` consumes the exact
 selector contract for the same machine, entry and CPU while retaining
 the load premise when needed and the caller's remaining obligations.
@@ -287,33 +290,37 @@ Function counts for different properties can overlap.
 
 | Selector definedness by scope | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| mm | 1,680 | 23 | 23 | 5 |
-| fs | 2,224 | 44 | 44 | 10 |
+| mm | 1,680 | 159 | 159 | 27 |
+| fs | 2,224 | 205 | 205 | 31 |
 | ipc | 0 | 0 | 0 | 0 |
-| kernel/locking | 138 | 1 | 1 | 1 |
-| kernel/sched | 672 | 20 | 20 | 2 |
-| drivers | 2,386 | 43 | 43 | 7 |
+| kernel/locking | 138 | 14 | 14 | 1 |
+| kernel/sched | 672 | 75 | 75 | 9 |
+| drivers | 2,386 | 319 | 319 | 41 |
 | net | 0 | 0 | 0 | 0 |
 | crypto | 0 | 0 | 0 | 0 |
-| kernel/bpf | 2,544 | 76 | 76 | 22 |
-| Other | 7,335 | 169 | 169 | 25 |
-| Total | 16,979 | 376 | 376 | 72 |
+| kernel/bpf | 2,544 | 244 | 244 | 62 |
+| Other | 7,335 | 714 | 714 | 97 |
+| Total | 16,979 | 1,730 | 1,730 | 268 |
 
 #### Functions that make calls
 
-The hardware machine has no response for an external call, so the sweep
-skips these bodies and the table above gives them no credit.
+The hardware machine has no response for an external call.
 [Dispatch.verifiedReturning](../solver/Solver/EndToEnd/Dispatch.lean) proves
 the same property with a return step added for every direct or indirect call.
 The callee may leave shared state arbitrary and return any value. It cannot
 rebind its caller's SSA registers. A call that returns more than once, as
-`setjmp` does, is outside this model.
+`setjmp` does, is outside this model, so the sweep skips every function with
+calls in a module that mentions `returns_twice`. No module in this build does.
 
-A one-off replay over 708 LLVM files holding the same 16,979 functions
-proposed 1,354 functions with both calls and selectors. Lean accepted all of
-them, 196 with an empty residual list. Functions with inline assembly or
-checked arithmetic calls were not proposed. The sweep does not yet submit
-these proposals, so the tier counts above are unchanged.
+The sweep submits functions with calls against this theorem and the others
+against `Dispatch.verified`. Of the certified functions, 376 make no calls
+and 72 of those are closed. The other 1,354 make calls and 196 are closed.
+`dispatch.returning` in the summary reports the second group and each receipt
+records its machine in `returning`. Functions with inline assembly are not
+proposed. Checked arithmetic is an instruction rather than a call here.
+
+To check the proposals from the emitted function to the kernel, run
+`python3 tests/extractor/test_dispatch_sweep.py` after `lake build`.
 
 ### Write, progress and order contracts for emitted SSA
 
@@ -626,7 +633,7 @@ which maps graph indices to source units, symbols, IR hashes and callees.
 The cold and warm cache counts cover only the local invariant path.
 `dispatch.jsonl` records function identities, definition digests, block
 entry facts, residual categories and branch and switch counts. Its SHA-256
-is `dd1761e0a4469c902dad8d0c172dbaac7414bec4d1b16409cc5519343a824ede`.
+is `960453e5131760ea2bf7dd7aa46bb86dbb84fd8cc4e550c02b23946fdf23aea4`.
 The `read_only`, `step_bounds`, `defined_stores` and `access_order` entries
 give SSA tiers and receipt digests. Their JSONL file names use hyphens in
 place of underscores. Each `scopes` entry reports all seven sets of tiers.

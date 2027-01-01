@@ -170,6 +170,39 @@ def projections(work, build, lock, contracts, properties):
     return bounds
 
 
+def linked(work, build, lock, artifact, commands):
+    path = work / "linked.json"
+    subprocess.run(["flock", lock, BIN / "klean-solve", "asm", "--linked", artifact,
+                    "--load-bias", "0x400000", "--ssa-dir", work / "ir",
+                    "--snapshot-build", build, "--json", path], cwd=ROOT, check=True)
+    report = load(path)
+    entries = report.pop("entries")
+    if (report["sha256"] != whole.digest(artifact)
+            or len({r["address"] for r in entries}) != report["tiers"]["Extracted"]
+            or sum("ssa" in r and r.get("residual") == [] for r in entries) != report["paired_read_only"]
+            or sum(r.get("residual") == [] for r in entries) != report["LinkedBinaryClosed"]):
+        raise ValueError("inconsistent linked receipts")
+    # Object symbols provide provenance only. The proof starts at the
+    # linked PC and never assumes a source-to-instruction correspondence.
+    symbols = defaultdict(list)
+    for row in entries:
+        for name in row["symbols"]:
+            symbols[name].append(row)
+    units = {}
+    for command in commands:
+        if not command["file"].endswith((".s", ".S")):
+            continue
+        lines = subprocess.check_output(["readelf", "-Ws", build / command["output"]], text=True)
+        names = {x[7] for line in lines.splitlines() if len(x := line.split()) >= 8
+                 and x[3] == "FUNC" and x[6].isdigit()}
+        units[command["file"]] = {
+            name: [dict(address=r["address"], closed=r.get("residual") == []) for r in symbols[name]]
+            for name in sorted(names)}
+    report["assembly_symbols"] = units
+    report["receipts_sha256"] = whole.digest(path)
+    return report
+
+
 def run(build, work, lock, properties, artifact=None):
     # Re-emission may replace intermediate IR. Never reuse proof receipts.
     work.mkdir(parents=True, exist_ok=True)
@@ -192,7 +225,7 @@ def run(build, work, lock, properties, artifact=None):
         if commands != database(build):
             raise ValueError("database differs from the linked build")
     standalone = [e["file"] for e in commands if e["file"].endswith((".s", ".S"))]
-    scope = defaultdict(Counter, locked_kinds={})
+    scope = defaultdict(Counter, locked_kinds={}, issued=Counter())
     units = {e["file"]: scope for e in commands if e["file"].endswith(".c")}
     if not units or len(units) + len(standalone) != len(commands):
         raise ValueError("unexpected compilation database")
@@ -208,6 +241,15 @@ def run(build, work, lock, properties, artifact=None):
         raise ValueError("incomplete C inventory")
     report = dict(inputs=before, c_units=len(units), standalone_assembly=standalone,
                   functions=definitions, unknown_ops=inventory["ops_unknown"])
+    if artifact:
+        report["linked"] = linked(work, build, lock, artifact, commands)
+        report["LinkedBinaryClosed"] = report["linked"]["LinkedBinaryClosed"]
+    forward = work / "cutpoints.json"
+    subprocess.run(["flock", lock, BIN / "klean-solve", "flow", "--work-dir", work / "ir",
+                    "--snapshot-build", build, "--cutpoints", forward], cwd=ROOT, check=True)
+    report["cutpoints"] = load(forward)
+    if any(t["Extracted"] != definitions for t in report["cutpoints"].values()):
+        raise ValueError("incomplete cutpoint replay")
     report["flow"] = flow(work, build, pack, lock, inventory, units)
     report["assembly"] = assembly(work, lock, inventory, units, contracts)
     report["ssa"] = ssa.replay(work, build, pack, lock, inventory, units)
@@ -226,10 +268,11 @@ def main():
     ap.add_argument("--lock", type=Path)
     args = ap.parse_args()
     build, work = args.build_dir.resolve(), args.work_dir.resolve()
-    if work.is_relative_to(ROOT) or work.is_relative_to(build):
-        ap.error("use a fresh external work directory")
+    if (work.is_relative_to(ROOT) and not work.is_relative_to(ROOT / ".klean/work")) or work.is_relative_to(build):
+        ap.error("use a fresh report directory outside the build, external or under .klean/work")
     lock = args.lock.resolve() if args.lock else work / "replay.lock"
     report = run(build, work, lock, HERE / "packs/properties.toml", build / PIN["artifact"])
+    print("LinkedBinaryClosed", report["LinkedBinaryClosed"])
     for name in ("flow", "assembly", "bounds"):
         print(name, report[name]["tiers"])
     for name, prop in report["ssa"].items():

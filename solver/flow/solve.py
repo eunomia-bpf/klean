@@ -99,6 +99,8 @@ def main():
     ap.add_argument("--build-dir", help="build directory with compile_commands.json")
     ap.add_argument("--work-dir", default="/tmp/klean_ll")
     ap.add_argument("--pack", type=Path, help="declarative resource and target conventions")
+    ap.add_argument("--cutpoints", type=Path, help="replay forward SSA certificates into JSON and JSONL")
+    ap.add_argument("--snapshot-build", type=Path, help="identify existing IR by compilation database")
     ap.add_argument("--out-lean", default=None)
     ap.add_argument("--json", default=None)
     ap.add_argument("--emit-lean", help="directory for certificate shards")
@@ -106,6 +108,12 @@ def main():
     ap.add_argument("--only", default=None, help="substring filter on .ll path")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args()
+    if args.cutpoints:
+        import forward
+        if args.build_dir or args.limit or args.only:
+            ap.error("--cutpoints uses a complete existing --work-dir snapshot")
+        print(json.dumps(forward.replay(Path(args.work_dir), args.snapshot_build, args.cutpoints)))
+        return 0
     if args.shard_size < 1:
         ap.error("--shard-size must be positive")
     try:

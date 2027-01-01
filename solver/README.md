@@ -73,6 +73,10 @@ each other, between any two steps. For handlers whose summary requires nothing
 and has no nonzero net change, the interrupted function is in a state it also
 reaches alone, and the counter grows by at most the active peaks. Which
 functions a machine starts as handlers remains a premise.
+The checked counter is a natural number.
+[Word](Solver/Resource/Word.lean) carries the result to a wrapping word of any
+width for one thread or an interleaving of threads, when the initial value plus
+the checked peaks fits in that width.
 
 ## Structural relational replay
 

@@ -6,3 +6,4 @@ import Solver.Resource.MoverBridge
 import Solver.Resource.Shared
 import Solver.Resource.Nested
 import Solver.Resource.Net
+import Solver.Resource.Word

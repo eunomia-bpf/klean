@@ -20,6 +20,7 @@ import Solver.Machine.DMA
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Llvm.Loop
+import Solver.Llvm.Private
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
 import Solver.Llvm.Symbolic.Ram
@@ -267,6 +268,28 @@ open Lean
     ``Klean.Llvm.Symbolic.signed_cast,
     ``Klean.Llvm.Symbolic.unsigned_cast,
     ``Klean.Llvm.Symbolic.byte,
+    ``Klean.Llvm.Mem.writeByte_spec,
+    ``Klean.Llvm.Mem.writeByte_some,
+    ``Klean.Llvm.Mem.storeLE_spec,
+    ``Klean.Llvm.Mem.storeLE_some,
+    ``Klean.Llvm.Mem.loadLE_congr,
+    ``Klean.Llvm.Mem.loadLE_storeLE_same,
+    ``Klean.Llvm.Mem.loadLE_storeLE_apart,
+    ``Klean.Llvm.Mem.hasPoison_iff,
+    ``Klean.Llvm.Mem.hasPoison_storeLE_same,
+    ``Klean.Llvm.Mem.hasPoison_storeLE_apart,
+    ``Klean.Llvm.Mem.alloc_wf,
+    ``Klean.Llvm.Mem.alloc_size,
+    ``Klean.Llvm.Mem.alloc_readByte,
+    ``Klean.Llvm.Mem.alloc_marked,
+    ``Klean.Llvm.Mem.loadLE_alloc,
+    ``Klean.Llvm.Mem.lt_next,
+    ``Klean.Llvm.applyInstr_wf,
+    ``Klean.Llvm.runBlock_wf,
+    ``Klean.Llvm.store_writes,
+    ``Klean.Llvm.load_after_store,
+    ``Klean.Llvm.load_after_poison,
+    ``Klean.Llvm.load_across_store,
     ``Klean.Llvm.Loop.visit_body,
     ``Klean.Llvm.Loop.run_succ,
     ``Klean.Llvm.Loop.run_mono,

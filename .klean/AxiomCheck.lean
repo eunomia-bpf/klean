@@ -10,6 +10,7 @@ import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
+import Solver.Machine.Memory.Progress
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
@@ -23,6 +24,7 @@ import Solver.EndToEnd.Stages
 import Solver.EndToEnd.BootPatch
 import Solver.EndToEnd.CallResource
 import Solver.EndToEnd.BootRelocation
+import Solver.EndToEnd.Deadlock
 import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
@@ -50,6 +52,7 @@ import Solver.Llvm.Symbolic.RamLoop
 import Solver.Llvm.Equiv
 import Solver.Llvm.Symbolic.Store
 import Solver.Llvm.Symbolic.Receive
+import Solver.Llvm.Address
 import Solver.Lifecycle
 import Solver.Lifecycle.Protocol
 import Solver.Lifecycle.Drain
@@ -201,6 +204,15 @@ open Lean
     ``Solver.EndToEnd.boundaryMask_known,
     ``Solver.EndToEnd.establish_known,
     ``Solver.EndToEnd.checkClosed_sound,
+    ``Solver.EndToEnd.Deadlock.Ordered.not_deadlocked,
+    ``Solver.EndToEnd.Deadlock.Ordered.exists_runnable,
+    ``Solver.EndToEnd.Deadlock.check_sound,
+    ``Solver.EndToEnd.Deadlock.satisfied,
+    ``Solver.EndToEnd.Deadlock.progress,
+    ``Solver.EndToEnd.Deadlock.Nesting.ordered,
+    ``Solver.EndToEnd.Deadlock.inversion_deadlocked,
+    ``Solver.EndToEnd.Deadlock.Nesting.no_inversion,
+    ``Solver.EndToEnd.Deadlock.service_satisfied,
     ``Solver.EndToEnd.RelyGuarantee.Component.reachable,
     ``Solver.EndToEnd.RelyGuarantee.Component.satisfied,
     ``Solver.EndToEnd.RelyGuarantee.par,
@@ -394,6 +406,16 @@ open Lean
     ``Solver.Machine.DMA.control_frame,
     ``Klean.Llvm.Effect.runFn_of_frame,
     ``Klean.Llvm.Effect.Hardware.frame_path,
+    ``Klean.Llvm.Address.gepOf_eq,
+    ``Klean.Llvm.Address.result,
+    ``Klean.Llvm.Address.provenance,
+    ``Klean.Llvm.Address.distinct_blocks,
+    ``Klean.Llvm.Address.in_bounds,
+    ``Klean.Llvm.Address.defined,
+    ``Klean.Llvm.Address.path_element,
+    ``Klean.Llvm.Address.elements_apart,
+    ``Klean.Llvm.Address.fields_apart,
+    ``Klean.Llvm.Address.apply_gep,
     ``Klean.Llvm.Symbolic.fold_eq,
     ``Klean.Llvm.Symbolic.register_eq,
     ``Klean.Llvm.Symbolic.dispatch_eq,
@@ -1123,7 +1145,14 @@ open Lean
     ``Solver.CallGraph.relocatedSlot,
     ``Solver.CallGraph.close,
     ``Solver.CallGraph.sound,
-    ``Solver.CallGraph.verified]
+    ``Solver.CallGraph.verified,
+    ``Solver.Core.Run.reachable,
+    ``Solver.Core.Run.eventually_takes,
+    ``Solver.Core.Run.leadsTo_ranked,
+    ``Solver.Core.Run.LeadsTo.trans,
+    ``Solver.Machine.Memory.step_buffer,
+    ``Solver.Machine.Memory.eventually_commits,
+    ``Solver.Machine.Memory.eventually_empty]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} generic solver statements)"

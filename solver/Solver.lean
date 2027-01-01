@@ -2,6 +2,7 @@ import Solver.Core
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
+import Solver.Machine.Memory.Progress
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.AxiomGate
@@ -25,6 +26,7 @@ import Solver.Llvm.Symbolic.Separation
 import Solver.Llvm.Equiv
 import Solver.Llvm.Symbolic.Store
 import Solver.Llvm.Symbolic.Receive
+import Solver.Llvm.Address
 import Solver.Lifecycle
 import Solver.Lifecycle.Protocol
 import Solver.Lifecycle.Drain

@@ -66,13 +66,19 @@ void teardown(void)
     kfree(label);
 }
 
-extern unsigned char descriptor, doorbell;
+extern unsigned char descriptor, length_byte, doorbell;
 extern void store_byte(unsigned char *, unsigned char);
 extern void dma_wmb(void);
 extern void writeb(unsigned char, volatile void *);
 
-static inline void publish(unsigned x)
+static inline __attribute__((always_inline)) void publish(unsigned x)
 {
+#ifdef BROKEN_DOORBELL
+    unsigned char *reg = &descriptor;
+#else
+    unsigned char *reg = &doorbell;
+#endif
+    store_byte(&length_byte, 2);
     store_byte(&descriptor, 1);
     if (x == 0)
         dma_wmb();
@@ -83,11 +89,17 @@ static inline void publish(unsigned x)
     if (x != 0)
         store_byte(&descriptor, 1);
 #endif
-#ifdef BROKEN_DOORBELL
-    writeb(1, &descriptor);
-#else
-    writeb(1, &doorbell);
+    writeb(1, reg);
+    if (x != 0) {
+        store_byte(&descriptor, 1);
+#ifndef BROKEN_FIELD
+        store_byte(&length_byte, 2);
 #endif
+#ifndef BROKEN_SECOND_BARRIER
+        dma_wmb();
+#endif
+        writeb(1, reg);
+    }
 }
 
 unsigned previous_locked(unsigned x)

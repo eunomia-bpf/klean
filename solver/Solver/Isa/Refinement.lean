@@ -222,7 +222,7 @@ theorem marked_empty (M : MachineSemantics p) (site : Asm.Site) (i : CpuId) (s :
   Steps.single (Or.inr ⟨mem, rfl, rfl⟩)
 
 /-- Shared compiler markers survive simulation without hiding hardware events. -/
-def markedSim {M N : MachineSemantics p} (S : ForwardSim M N some)
+def markedSimAcross {q : Platform} {M : MachineSemantics p} {N : MachineSemantics q} (S : ForwardSim M N some)
     (site : Asm.Site) (i : CpuId) : ForwardSim (marked M site i) (marked N site i) some where
   rel := S.rel
   sim := by
@@ -233,6 +233,10 @@ def markedSim {M N : MachineSemantics p} (S : ForwardSim M N some)
         cases tail
         exact ⟨_, Steps.single (M := marked N site i) (Or.inl edge), hv⟩
     · exact ⟨u, Steps.single (M := marked N site i) (Or.inr ⟨mem, rfl, rfl⟩), related⟩
+
+def markedSim {M N : MachineSemantics p} (S : ForwardSim M N some)
+    (site : Asm.Site) (i : CpuId) : ForwardSim (marked M site i) (marked N site i) some :=
+  markedSimAcross S site i
 
 section
 open Machine.Arch.X86

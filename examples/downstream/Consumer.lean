@@ -236,6 +236,21 @@ theorem noPartialStore {p : Platform} (size : X86.Size) (probe : Probe)
   obtain ⟨_, mem, _, _, _, _, _, rfl, _⟩ := precise _ probe site i s blocked h
   exact ⟨by unfold marker; split <;> simp, mem⟩
 
+open Solver.Core Solver.Isa.Jit Solver.Isa.Jit.Elf Solver.Machine.Image in
+theorem assemblyFetch {p : Platform} {Op R : Type} [DecidableEq R]
+    (target : Target p Op R) (file : ByteArray) (keep : Nat → Bool)
+    (spans : List (Word × Bytes)) (img : Image) (idx : Index Op)
+    (checked : assembly target keep file spans = some (img, idx))
+    (pc : Word) (bs : Bytes) (selected : (pc, bs) ∈ spans)
+    (M : MachineSemantics p) (init s : MachineState p)
+    (before : PhysicalMemory) (loaded : init.memory = load img before)
+    (protect : Protects M init img keep) (reach : Reachable M init s) :
+    (fetch s.memory pc.toNat bs.length).map UInt8.toBitVec = bs := by
+  obtain ⟨valid, allRows⟩ := assembly_sound checked
+  obtain ⟨op, hit⟩ := allRows pc bs selected
+  have initial : Loaded img init.memory := loaded.symm ▸ load_loaded (parse_check valid.parsed) before
+  exact (valid.fetch_eq initial protect reach hit).2
+
 open Solver.Core Solver.Isa.Jit in
 theorem jitTrace {p q : Platform} {Op R V : Type} [DecidableEq R]
     (b : Backend p Op R) (regs : RegMap V R) (mem : MemRel)
@@ -297,14 +312,77 @@ theorem divideTrap {p : Platform} (k : Wide.Code) (site : EnvSpec.Asm.Site)
   obtain ⟨rfl, noMarker, _, _, _, _, _, _, ctrl⟩ := k.precise site gate i c d l bad step
   exact ⟨rfl, noMarker, ctrl⟩
 
+open Solver.Core Solver.Isa Solver.Isa.Jit.Continuation Solver.Machine.Arch.X86 in
+theorem syscallTrace {p : Platform} (cfg : Config) (site : EnvSpec.Asm.Site)
+    (i : CpuId) (table : FamilyTable (platform p)) (env : MachineSemantics (platform p))
+    {s t : MachineState (platform p)} {tr : Trace}
+    (first : table ((s.cpus i).arch : State).isa.rip = some (Syscall.link p cfg).call)
+    (start : (Syscall.link p cfg).call.ready (s.cpus i).arch)
+    (body : Steps ((Syscall.link p cfg).machine table env)
+      (Link.put (Syscall.link p cfg).call i s) tr t)
+    (last : table ((t.cpus i).arch : State).isa.rip = some (Syscall.link p cfg).exit)
+    (done : (Syscall.link p cfg).exit.ready (t.cpus i).arch)
+    (rcx : ((t.cpus i).arch : State).isa.regs.get .rcx =
+      (syscall (s.cpus i).arch).isa.regs.get .rcx)
+    (r11 : ((t.cpus i).arch : State).isa.regs.get .r11 =
+      (syscall (s.cpus i).arch).isa.regs.get .r11) :
+    let a : State := (s.cpus i).arch
+    let u := Link.put (Syscall.link p cfg).exit i t
+    let b : State := (u.cpus i).arch
+    Steps (marked ((Syscall.link p cfg).machine table env) site i) s
+      (.vis (.syscallEnter i (a.isa.regs.get .rax).toNat) ::
+        (tr ++ siteTrace site i (.vis (.syscallReturn i)))) u ∧
+    b.isa.rip = a.isa.rip + 2 ∧ deliverable b = irqEnabled a ∧
+    b.isa.regs.get .rax = ((t.cpus i).arch : State).isa.regs.get .rax := by
+  obtain ⟨path, pc, _⟩ := (Syscall.link p cfg).replay table env site i first start body last done
+    (by simp only [Link.put, replaceCpu, ite_true]; exact rcx)
+  refine ⟨path, pc, ?_⟩
+  simp only [Link.put, replaceCpu, ite_true]
+  refine ⟨(Syscall.exit_frame (t.cpus i).arch).2.2.2.1.trans ?_, rfl⟩
+  rw [r11, ← (Syscall.exit_frame (syscall (s.cpus i).arch)).2.2.2.1]
+  simpa only [deliverable, (Syscall.exit_frame _).2.1, Bool.not_false, Bool.and_true] using
+    (syscall_return (s.cpus i).arch).2.2.2.2
+
+open Solver.Isa.Syscall Solver.Machine.Arch.X86 in
+theorem rejectReturn (p : Solver.Core.Platform) (cfg : Config) (a : State)
+    (bad : X86.canonical (a.isa.regs.get .rcx) = false) :
+    ¬(link p cfg).exit.ready a := by
+  intro h
+  cases bad.symm.trans h.2.2.2.2
+
+open Solver.Core Solver.Isa Solver.Machine.Arch.X86.Broadcast in
+theorem broadcastTrace {p : Platform} (cfg : Policy p) (sites : Broadcast.Sites)
+    (table : Jit.Expansion.X64.Table) (checked : (Jit.Expansion.X64.mixed (base p)).Checked table)
+    (s u t : World p) (start finish : EnvSpec.Asm.Site) (i j : CpuId) (x : VirtAddr)
+    (tr : Trace) (target : j < cfg.count)
+    (hit : cfg.selects (request (s.cpus i).arch) j x = true) :
+    let cpu := ((s.cpus i).arch : Solver.Machine.Arch.X86.State).isa
+    let M := CpuRule.interleave ((Jit.Expansion.X64.mixed (base p)).actual table)
+      (Broadcast.hardware cfg sites table)
+    Broadcast.bound sites table cpu.rip .invlpgb start →
+    Jit.X64.fetch cpu 3 = Code.invlpgb.bytes → ready cfg s i .invlpgb →
+    Steps M (issue cfg s i .invlpgb) tr u →
+    Broadcast.bound sites table ((u.cpus i).arch : Solver.Machine.Arch.X86.State).isa.rip
+      .tlbsync finish →
+    M.step u (.vis (.fence i .compilerBarrier)) t →
+    Steps M s (marker start i :: (tr ++ [.vis (.fence i .compilerBarrier)])) t ∧
+      ((t.cpus j).tlb : Solver.Machine.Arch.X86.Tlb) x = none ∧ cfg.drained u i := by
+  intro cpu M first fetch ok path last sync
+  have launch := (Broadcast.effect .invlpgb rfl).2 cfg sites table start s i
+    (id : X86.GPR → X86.GPR) id first fetch ok
+  exact ⟨.step (Or.inr launch.1) (path.trans (.single sync)),
+    Broadcast.completed cfg sites table (Jit.Expansion.X64.mixed (base p))
+      checked (fun _ => rfl) target hit path last sync⟩
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  for n in [``divideTrap, ``groupedTrace, ``literalTrace,
+  for n in [``syscallTrace, ``rejectReturn, ``divideTrap, ``groupedTrace, ``literalTrace,
       ``recover, ``jitProgress, ``jitTrace, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
       ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace,
       ``shortIdt, ``noEarlyFence, ``armInterruptTrace, ``maskedHalt, ``armPair, ``writeKey,
-      ``counterTrace, ``refusedWrite, ``setGeneralDetect, ``armSequence, ``noPartialStore] do
+      ``counterTrace, ``refusedWrite, ``setGeneralDetect, ``armSequence, ``noPartialStore, ``assemblyFetch,
+      ``broadcastTrace] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

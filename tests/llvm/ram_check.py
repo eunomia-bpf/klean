@@ -12,11 +12,11 @@ import extract as K
 work = Path(sys.argv[1])
 work.mkdir(parents=True, exist_ok=True)
 out = StringIO()
-out.write("""import Solver.Llvm.Symbolic.Ram
+out.write("""import Solver.Llvm.Symbolic.Receive
 import EnvSpec.Asm
 import EnvSpec.Hardware
 open Klean.Llvm Solver.Core Solver.Machine Klean.Llvm.Effect.Hardware
-open Klean.Llvm.Symbolic.Ram
+open Klean.Llvm.Symbolic.Ram Klean.Llvm.Symbolic.Receive
 set_option maxRecDepth 8192
 set_option maxHeartbeats 2000000
 
@@ -28,19 +28,54 @@ def routes : Binding where
 def ioRoutes : Binding := {routes with decode := fun a => if a == 80 then some 3 else none}
 
 abbrev ioConfig (nd : Bool) : DeviceConfig :=
-  ⟨"test", [⟨.mmio,80,1,0,false,false,true,nd⟩], 0,0,false,false,0,true,false,false⟩
+  ⟨"test", [⟨.mmio,80,1,0,false,false,true,nd⟩], 16,31,false,true,0,true,false,false⟩
 
 def tables (v : CpuVA) : Option PhysAddr :=
   if 17 ≤ v.addr && v.addr < 25 || 32 ≤ v.addr && v.addr < 36 then some (v.addr + 48) else none
 
-abbrev beginRam (s : System p d) (f : Fn) (op arg : Word) (data : Word) : System p d :=
-  let args := [op, ptrOf 1 0, ptrOf 2 0, arg]
+abbrev beginArgs (s : System p d) (f : Fn) (args : List Word) (data : Word) : System p d :=
   { s with
     cpus := fun c => { s.cpus c with
       control := (Effect.enter f args {mem := Mem.empty, choices := fun _ => 123}).getD (.faulted "entry")
       tlb := fun _ => none }
     memory := fun a => if a < 65 then 0 else (data / 2 ^ (8 * (a.toNat - 65))).toUInt8
     memorySys := {s.memorySys with tables := fun _ => tables, poison := fun _ => false } }
+
+abbrev beginRam (s : System p d) (f : Fn) (op arg : Word) (data : Word) : System p d :=
+  beginArgs (p := p) (d := d) s f [op, ptrOf 1 0, ptrOf 2 0, arg] data
+
+def buffer : Region := fun a => 65 ≤ a && a < 73
+
+def snapshot (s : System p d) (xs : List Transfer) : System p d :=
+  { s with iommu := { s.iommu with outstanding := xs }
+           memorySys := { s.memorySys with poison := buffer } }
+
+abbrev consumer (t : System p d) (f : Fn) (op arg choice : Word) : System p d :=
+  { t with
+    cpus := fun c => { t.cpus c with
+      control := (Effect.enter f [op, ptrOf 1 0, ptrOf 2 0, arg]
+        { mem := Mem.empty, choices := fun _ => choice }).getD (.faulted "entry")
+      tlb := fun _ => none }
+    memorySys := { t.memorySys with tables := fun _ => tables } }
+
+def pair (x y : UInt8) : List Transfer :=
+  [⟨0, 7, ⟨17⟩, 65, some x⟩, ⟨1, 7, ⟨19⟩, 65, some y⟩]
+
+def window (first last : DeviceId) : Trace :=
+  [.vis (.iommuInvalidate first none), .vis (.dmaCompletion first 7),
+   .vis (.dmaCompletion last 7)]
+
+-- A read cannot define a byte or release the reference it still pins.
+#guard (DMA.Receive.check buffer [⟨0, 7, ⟨17⟩, 65, none⟩] []).isSome
+#guard !(DMA.Drain.check buffer [⟨0, 7, ⟨17⟩, 65, none⟩] [])
+#guard (DMA.Receive.check buffer (pair 1 2) (window 0 0)).isNone
+#guard (DMA.Receive.check buffer (pair 1 2) (window 0 1 ++
+  [.vis (.memWrite 0 .normal 63 4 0 .none)])).isNone
+#guard (DMA.Receive.check buffer (pair 1 2) (window 1 0 ++
+  [.vis (.dmaWrite 0 17 65 1)])).isNone
+#guard (DMA.Receive.check buffer (pair 1 2) (window 0 1 ++
+  [.vis (.dmaWrite 0 17 91 1), .vis (.dmaCompletion 0 7)])).bind (·[(65 : PhysAddr)]?) == some 2
+#guard (DMA.Receive.check buffer (pair 1 2) (window 1 0)).bind (·[(65 : PhysAddr)]?) == some 1
 """)
 
 
@@ -83,6 +118,21 @@ example (s : System p (ioConfig false).spec) (op : BitVec {w}) (x y : BitVec 8) 
       (fun _ t v => v = .word ({expected}x).toNat ∧ t.bus 3 = [])
       (some (bankSamples (ioConfig false) (fun _ _ _ => none))) := by llvm_ram
 """)
+    # Two devices share an ID and target one physical byte. The later
+    # completion supplies the switch input, regardless of the stale tables.
+    out.write(f"""example (s t : System p d) (op : BitVec {w}) (x y : BitVec 8) (other : UInt8) :
+    Consumes p d routes 0 buffer
+      (snapshot (p := p) (d := d) s (pair other x.toNat.toUInt8)) (window 0 1)
+      (consumer (p := p) (d := d) t fn_buffer{w} op.toNat y.toNat 0)
+      (fun _ u _ => (u.memory 80).toNat = ({expected}x).toNat) := by llvm_receive 24
+example (s t : System p (ioConfig false).spec) (op : BitVec {w}) (x y : BitVec 8) (other : UInt8) :
+    Consumes p (ioConfig false).spec ioRoutes 0 buffer
+      (snapshot (p := p) (d := (ioConfig false).spec) s (pair other x.toNat.toUInt8)) (window 0 1)
+      (consumer (p := p) (d := (ioConfig false).spec) {{t with bus := fun _ => []}}
+        fn_mixed{w} op.toNat y.toNat 0)
+      (fun _ u v => v = .word ({expected}x).toNat ∧ u.bus 3 = [])
+      (some (bankSamples (ioConfig false) (fun _ _ _ => none))) := by llvm_receive 32
+""")
     for opt in ("-O0", "-O2"):
         so = work / f"buffer{w}{opt}.so"
         subprocess.run(["clang", opt, "-shared", "-fPIC", source, "-o", so], check=True)
@@ -99,6 +149,52 @@ example (s : System p (ioConfig false).spec) (op : BitVec {w}) (x y : BitVec 8) 
                 observations.append(f"(fn_buffer{w}, {op}, {y}, {x}, {dst.value})")
                 result = mixed(op, (byte * 2)(0, x), ctypes.byref(dst), y)
                 readbacks.append(f"(fn_mixed{w}, {op}, {y}, {x}, {result})")
+
+# Check the return and the posted queue on both edges of a checked write.
+checked = []
+for sign, ty, ext in [("u", "unsigned char", "c"), ("s", "signed char", "cpp")]:
+    source = work / f"checked.{ext}"
+    linkage = 'extern "C"' if ext == "cpp" else ""
+    ops = [("add", "+"), ("sub", "-"), ("mul", "*")]
+    source.write_text("".join(f"""
+{linkage}
+int checked_{sign}{op}({ty} x, {ty} y, volatile {ty} *dst) {{
+    {ty} result;
+    if (__builtin_{op}_overflow(x, y, &result)) return 0;
+    *dst = result;
+    return 1;
+}}
+""" for op, _ in ops))
+    emit(subprocess.check_output(["clang", "-O1", "-S", "-emit-llvm", source, "-o", "-"], text=True))
+    for op, symbol in ops:
+        out.write(f"""example (s : System p (ioConfig false).spec) (x y : BitVec 8) :
+    Returns p (ioConfig false).spec ioRoutes 0 16
+      (beginArgs (p := p) (d := (ioConfig false).spec) {{s with bus := fun _ => []}}
+        fn_checked_{sign}{op} [x.toNat, y.toNat, ptrOf 2 0] 0)
+      (fun tr t v => if x.{sign}{op}Overflow y then
+        v = .word 0 ∧ t.bus 3 = [] ∧ tr.all (fun l => match l with
+          | .vis (.mmioWrite ..) => false
+          | _ => true) = true
+        else v = .word 1 ∧ (match t.bus 3 with
+          | [(_, a)] => a.toNat = (x {symbol} y).toNat
+          | _ => False))
+      (some (bankSamples (ioConfig false) (fun _ _ _ => none))) := by llvm_ram
+""")
+    for opt in ("-O0", "-O2"):
+        so = work / f"checked{sign}{opt}.so"
+        subprocess.run(["clang", opt, "-shared", "-fPIC", source, "-o", so], check=True)
+        for op, _ in ops:
+            name = f"checked_{sign}{op}"
+            call = getattr(ctypes.CDLL(str(so)), name)
+            byte = ctypes.c_uint8 if sign == "u" else ctypes.c_int8
+            call.argtypes = [byte, byte, ctypes.POINTER(byte)]
+            call.restype = ctypes.c_int
+            for x, y in [(0, 1), (127, 1), (128, 1), (128, 255), (255, 1), (17, 16), (3, 2)]:
+                dst = byte(42)
+                result = call(x, y, ctypes.byref(dst))
+                if not result and dst.value != 42:
+                    raise AssertionError("unexpected write on overflow")
+                checked.append(f"(fn_{name}, {x}, {y}, {result}, {dst.value % 256})")
 
 # Repeated reads must consume independent samples only after successful issue.
 emit("""define i8 @sample(i32 %op, ptr %src, ptr %dst, i8 %arg) {
@@ -166,6 +262,24 @@ entry:
       (fun _ _ v => v = .word x.toNat) := by llvm_ram
 """)
 
+    # An inbound write to the low byte cannot define an entire wider
+    # load. Freeze must consume the supplied arbitrary choice.
+    emit(f"""define i{w} @partial{w}(i32 %op, ptr %src, ptr %dst, i8 %arg) {{
+entry:
+  %p = getelementptr i8, ptr %src, i64 1
+  %v = load i{w}, ptr %p, align 1
+  %f = freeze i{w} %v
+  ret i{w} %f
+}}
+""")
+    out.write(f"""example (s t : System p d) (x y : UInt8) (choice : BitVec {w}) :
+    Consumes p d routes 0 buffer
+      (snapshot (p := p) (d := d) s (pair x y)) (window 0 1)
+      (consumer (p := p) (d := d) t fn_partial{w} 0 0 choice.toNat)
+      (fun _ u v => v = .word choice.toNat ∧ u.memory 65 = y ∧
+        u.memorySys.poison 65 = false ∧ u.memorySys.poison 66 = true) := by llvm_receive 16
+""")
+
 # A partial overwrite must not clear the high poison bytes. Compare only
 # defined results, using two references to the same frozen value on overflow.
 spills = ""
@@ -216,15 +330,53 @@ def initial (d : DeviceSpec) : System base d where
   bus := fun _ => []
 
 def main : IO Unit := do
-  let d := (← EnvSpec.Hardware.load "tests/llvm/device.toml").spec
+  let config ← EnvSpec.Hardware.load "tests/llvm/device.toml"
+  let d := config.spec
   let start := beginRam (p := base) (d := d) (initial d)
   let replay := run base d routes 0 24
   let writes : List (Fn × Word × Word × UInt8 × UInt8) := [""" + ",\n    ".join(observations) + """]
   for (f, op, arg, byte, expected) in writes do
     let some (_, t) := replay (start f op arg byte.toNat) | throw (IO.userError "missing write")
+    -- One table walk and one stale hit pin the same destination.
+    let idle := snapshot (p := base) (d := d) (start f op arg 0) []
+    let io : IommuState := {
+      domains := fun dev => some dev
+      translations := fun dom _ => some ⟨if dom == 0 then 65 else 66, false, true⟩
+      iotlb := fun dev va => if dev == 1 && va.addr == 19 then some ⟨65,false,true⟩ else none
+      outstanding := [] }
+    let submit := DMA.Receive.submit (Effect.platform base) d
+    let some ⟨one, _⟩ := submit {idle with iommu := io} 1 7 ⟨19⟩ byte
+      | throw (IO.userError "stale hit rejected")
+    let some ⟨src, _⟩ := submit one 0 7 ⟨17⟩ (~~~byte) | throw (IO.userError "table walk rejected")
+    unless src.iommu.outstanding == pair (~~~byte) byte && (submit one 1 7 ⟨19⟩ byte).isNone &&
+        (submit one 0 7 ⟨32⟩ byte).isNone do throw (IO.userError "invalid pin, key or extent")
+    let raise := Label.vis (.irqRaise 1 config.vector)
+    let schedule : Trace := [.vis (.iommuInvalidate 1 (some 19))] ++ window 0 1 ++ [raise]
+    let bank := DMA.Receive.bankRun (Effect.platform base) config src
+    unless (bank [raise]).isNone && (bank (window 0 0)).isNone do
+      throw (IO.userError "invalid credit or duplicate completion")
+    let some ⟨ready, _⟩ := bank schedule | throw (IO.userError "invalid schedule")
+    let some out := DMA.Receive.check buffer src.iommu.outstanding schedule
+      | throw (IO.userError "missing completion")
+    let rx := overlay (p := base) (d := d) buffer src ready out
+    for input in [ready, rx] do
+      let some (_, rxEnd) := replay input | throw (IO.userError "missing consumer")
+      unless rxEnd.memory 80 == expected && !rxEnd.memorySys.poison 80 &&
+          rxEnd.memorySys.poison 66 && rxEnd.irq == [(1, config.vector)] do
+        throw (IO.userError "DMA byte mismatch")
     unless t.memory 80 == expected && !t.memorySys.poison 80 do throw (IO.userError "byte mismatch")
   let cfg := ioConfig false
   let samples := some (bankSamples cfg (fun _ _ _ => none))
+  let checked : List (Fn × Word × Word × Word × Word) := [""" + ",\n    ".join(checked) + """]
+  for (f, x, y, result, expected) in checked do
+    let s := beginArgs (p := base) (d := cfg.spec) (initial cfg.spec) f [x, y, ptrOf 2 0] 0
+    let some (tr, t) := run base cfg.spec ioRoutes 0 16 s samples | throw (IO.userError "missing check")
+    let .halted (.word v) := (t.cpus 0).control | throw (IO.userError "missing status")
+    let writes := tr.filterMap fun l => match l with
+      | .vis (.mmioWrite _ _ _ _ a) => some a.toNat
+      | _ => none
+    unless v == result && writes == (if result == 0 then [] else [expected]) &&
+        writes == (t.bus 3).map (fun a => a.2.toNat) do throw (IO.userError "checked write")
   let mixed : List (Fn × Word × Word × UInt8 × UInt8) := [""" + ",\n    ".join(readbacks) + """]
   for (f, op, arg, byte, expected) in mixed do
     let s := beginRam (p := base) (d := cfg.spec) (initial cfg.spec) f op arg byte.toNat
@@ -285,5 +437,5 @@ proof.write_text(out.getvalue())
 subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", "--run", proof], cwd=ROOT, check=True)
 subprocess.run(["lake", "env", "lean", "-DwarningAsError=true",
                 "tests/llvm/RamLoop.lean"], cwd=ROOT, check=True)
-print(f"11 universal translated specifications, {len(observations)} byte, "
-      f"{len(readbacks)} readback and {len(returns)} spill observations passed")
+print(f"24 universal translated specifications, {len(checked)} checked writes, {len(observations)} byte, "
+      f"{len(observations)} inbound DMA, {len(readbacks)} readback and {len(returns)} spill observations passed")

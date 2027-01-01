@@ -1,0 +1,22 @@
+# Assumed direct-call effects. Tokens track resource classes, not addresses.
+[calls.__lock]
+acquire = "internal_lock"
+[calls.__unlock]
+release = "internal_lock"
+
+[calls.__tl_lock]
+acquire = "thread_list"
+[calls.__tl_unlock]
+release = "thread_list"
+
+[calls.__acquire_ptc]
+acquire = "ptc"
+[calls.__inhibit_ptc]
+acquire = "ptc"
+[calls.__release_ptc]
+release = "ptc"
+
+[calls.__lockfile]
+cond_acquire = { on = "nonzero", resource = "stream" }
+[calls.__unlockfile]
+release = "stream"

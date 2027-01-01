@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check deferred poison separately from division and memory faults."""
 import ctypes
+from io import StringIO
 import json, os, subprocess, sys
 ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.join(ROOT, "extractor", "llvm"))
@@ -14,6 +15,7 @@ subprocess.run(["clang", "-O1", "-S", "-emit-llvm", "-o", ir,
                 os.path.join(ROOT, "tests/llvm/ub.c")], check=True)
 fns = {f["name"]: f for f in K.parse_ll(open(ir).read())}
 lines = ["""import Solver.Llvm.Effect
+import EnvSpec.Asm
 open Klean.Llvm
 open Solver.Core Solver.Machine Klean.Llvm.Effect.Hardware
 
@@ -243,9 +245,105 @@ for fn in reverse_fns:
     ty = K.lean_ty(fn["ret"])
     lines.append(f'def fn_{fn["name"]} : Fn := {{ name := "{fn["name"]}", '
                  f'params := [("x", {ty})], ret := {ty}, blocks := [{blocks}] }}')
+# Prove the same source-level specifications for arbitrary inputs. The
+# compiler chooses the SSA names, instruction sequence and overloads.
+families = []
+specs = {}
+for width, base in ((8, "char"), (16, "short"), (32, "int"), (64, "long long")):
+    for op in ("rotl", "rotr", "umin", "umax", "smin", "smax"):
+        name = f"family_{op}{width}"
+        signed = op.startswith("s")
+        ty = ("signed " if signed else "unsigned ") + base
+        if op.startswith("rot"):
+            side = "left" if op == "rotl" else "right"
+            expr = f"__builtin_rotate{side}{width}(x, y)"
+            result = f"(x.rotate{side.capitalize()} y.toNat).toNat"
+        else:
+            cmp = "<" if op.endswith("min") else ">"
+            expr = f"x {cmp} y ? x : y"
+            proj = "toInt" if signed else "toNat"
+            result = f"(if x.{proj} {cmp} y.{proj} then x.toNat else y.toNat)"
+        families.append(f"{ty} {name}({ty} x, {ty} y) {{ return {expr}; }}")
+        specs[name] = width, result
+compiled = subprocess.check_output(["clang", "-O2", "-S", "-emit-llvm", "-xc", "-", "-o", "-"],
+                                   input="\n".join(families), text=True)
+emitted = StringIO()
+emitted.write("""
+theorem privateResult {f : Fn} {args a b}
+    (run : Effect.runLocal f 1 (entryState f args {mem := Mem.empty}) = some (.word a))
+    (eq : a = b) :
+    Effect.runLocal f 1 (entryState f args {mem := Mem.empty}) = some (.word b) := eq ▸ run
+""")
+parsed = K.parse_ll(compiled)
+assert {fn["name"] for fn in parsed} == set(specs)
+for fn in parsed:
+    K.emit_lean_fn(emitted, fn)
+    name = fn["name"]
+    width, result = specs[name]
+    emitted.write(f"""example (x y : BitVec {width}) :
+    Effect.runLocal fn_{name} 1 (entryState fn_{name} [x.toNat,y.toNat] {{mem := Mem.empty}}) =
+      some (.word {result}) := by
+  refine privateResult (by rfl) ?_
+  simp
+""")
+lines.append(emitted.getvalue())
+
+# Exercise both halves of a funnel, signed and unsigned extrema and both
+# absolute value modes. Keep a fixed ABI even for a non-byte operand width.
+overloads = {}
+probes = {}
+for width in (8, 13, 32, 64):
+    ty = f"i{width}"
+    sign = 1 << (width - 1)
+    for op in ("fshl", "fshr", "smin", "smax", "umin", "umax", "abs"):
+        funnel = op in ("fshl", "fshr")
+        params = f"{ty}, i1 immarg" if op == "abs" else ", ".join([ty] * (3 if funnel else 2))
+        symbol = f"llvm.{op}.{ty}"
+        overloads[symbol] = f"declare {ty} @{symbol}({params})"
+        for flag in ([False, True] if op == "abs" else [False]):
+            name = f"{op}{width}" + ("_checked" if flag else "")
+            prefix = "" if width == 64 else "\n".join(
+                f"  %{a} = trunc i64 %{a}0 to {ty}" for a in "abn")
+            a, b, n = (f"%{x}0" if width == 64 else f"%{x}" for x in "abn")
+            args = f"{ty} {a}, {ty} {b}"
+            if funnel:
+                args += f", {ty} {n}"
+            elif op == "abs":
+                args = f"{ty} {a}, i1 {str(flag).lower()}"
+            # At the signed minimum observe only equality of repeated uses.
+            freeze = f"""  %f = freeze {ty} %r
+  %same = xor {ty} %f, %f
+  %overflow = icmp eq {ty} {a}, -{sign}
+  %v = select i1 %overflow, {ty} %same, {ty} %f""" if flag else ""
+            v = "%v" if flag else "%r"
+            ret = f"ret i64 {v}" if width == 64 else f"%z = zext {ty} {v} to i64\n  ret i64 %z"
+            overloads[name] = f"""define i64 @{name}(i64 %a0, i64 %b0, i64 %n0) {{
+entry:
+{prefix}
+  %r = call {ty} @{symbol}({args})
+{freeze}
+  {ret}
+}}
+"""
+            probes[name] = [(sign, sign - 1, 0), (0, 2*sign - 1, width), (1, sign, width + 1),
+                            (2*sign - 1, 3, width - 1), (0x123456789abcdef, 0xbad, 2**64 - 1)]
+scalar_ir = "\n".join(overloads.values())
+scalar_fns = K.parse_ll(scalar_ir)
+assert {f["name"] for f in scalar_fns} == set(probes)
+for fn in scalar_fns:
+    block = K.emit_block(fn["blocks"][0], fn)
+    lines.append(f'def fn_{fn["name"]} : Fn := {{ name := "{fn["name"]}", '
+                 f'params := [("a0", .i 64), ("b0", .i 64), ("n0", .i 64)], '
+                 f'ret := .i 64, blocks := [{block}] }}')
+lines.append("""def agrees (f : Fn) (args : List Word) (v : Word) : Bool :=
+  let init : Rt := { mem := Mem.empty }
+  runEntryValue f 1 args init == some (.word v) &&
+    Effect.runLocal f 1 (entryState f args init) == some (.word v)
+""")
+scalar_checks = 0
 reverse_checks = 0
 fixture_path = os.path.join(work, "defined.ll")
-open(fixture_path, "w").write(fixture + loops + reversals)
+open(fixture_path, "w").write(fixture + loops + reversals + scalar_ir)
 functions = K.parse_ll(fixture)
 assert {f["name"] for f in functions} == {
     "spill", "partial_spill", "stable", "masked", "roundtrip", "unchanged",
@@ -298,6 +396,13 @@ for opt in ("-O0", "-O2"):
     library = os.path.join(work, f"defined{opt}.so")
     subprocess.run(["clang", opt, "-shared", "-fPIC", fixture_path, "-o", library], check=True)
     native = ctypes.CDLL(library)
+    for name, cases in probes.items():
+        call = getattr(native, name)
+        call.argtypes = [ctypes.c_uint64] * 3
+        call.restype = ctypes.c_uint64
+        for args in cases:
+            lines.append(f"#guard agrees fn_{name} {list(args)} {call(*args)}")
+            scalar_checks += 1
     for fn in reverse_fns:
         name = fn["name"]
         call = getattr(native, name)
@@ -421,6 +526,8 @@ if r.returncode != 0:
     sys.exit(1)
 print(f"{2 * len(inputs) * len(narrow)} narrowing observations agree with Clang")
 print("8 private spill observations agree with Clang")
+print(f"{len(specs)} universal scalar specifications passed")
+print(f"{scalar_checks} scalar and private intrinsic observations agree with Clang")
 print(f"{reverse_checks} scalar and local reversal observations agree with Clang")
 print("12 loop observations agree with Clang and hardware replay")
 # Deeper UB surface: shift range, div/rem by zero, INT_MIN / -1, GEP out of

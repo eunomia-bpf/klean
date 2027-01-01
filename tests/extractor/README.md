@@ -261,6 +261,16 @@ exit = ["buffer"]
 - `functions` sets the ordered entry and return states for a definition.
   Each defaults to `[]`. An explicit contract also activates a definition
   without matched actions. Contracts do not insert effects at call sites.
+- A `calls` rule may instantiate object identities from the direct call site.
+  `{arg:N}` selects the zero-based printed operand and `{ret}` the call result.
+  `"lock:{arg:0}"` tracks a lock per object; `"flags:{arg:0}:{ret}"` on a
+  flag-saving call pairs with `requires`/`release` of
+  `"flags:{arg:0}:{arg:1}"` on the matching restore, so a restore against a
+  different object or a missing save fails. Unresolved placeholders report
+  `unresolved-identity` and produce no certificate.
+- Graph rows report `contract_origin`: `proved` only when the definition's
+  own checked certificate discharged exactly its declared interface, and
+  `assumed` for every unchecked or undeclared callee interface.
 - Graph rows include the ordered `flow_actions` as pairs of zero-based
   block number and action. A guard failure reports `missing-required` or
   `forbidden-held`. Inspect statuses as well as the exit code. Only candidates

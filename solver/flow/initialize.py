@@ -82,6 +82,7 @@ def project(fn, config, rules, teardown):
         block = blocks[label]
         term = block[-1]
         effects.extend(a for b, a in actions if b == indices[label] and a != "ret")
+        resources = []
         for ins in block:
             if ins["op"] == "phi":
                 value, = [v for v, src in ins["incoming"] if src == pred]
@@ -90,12 +91,15 @@ def project(fn, config, rules, teardown):
                 if term["op"] != "cbr":
                     raise ValueError("untested acquisition result")
                 seen.add(ins["callee"])
+                resources.append(summary.expand_resource(
+                    acquire[ins["callee"]]["resource"], ins))
         origin = fn["entry_slot"] if label == "entry" else "%" + label
         if term["op"] == "cbr":
             rule, success_on_true, result = branch(block, acquire, rules, guards)
+            resource, = resources
             for arm in ("t", "f"):
                 taken = success_on_true == (arm == "t")
-                edge = ["acq:" + rule["resource"]] if taken else []
+                edge = ["acq:" + resource] if taken else []
                 updated = dict(facts)
                 if rule["on"] == "zero":
                     updated[result] = taken

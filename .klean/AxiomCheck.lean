@@ -129,6 +129,7 @@ import Solver.EndToEnd.PolledRoundtrip
 import Solver.EndToEnd.PostedSplit
 import Solver.EndToEnd.PostedRetry
 import Solver.EndToEnd.PostedRetryReturn
+import Solver.EndToEnd.PostedRetryRoundtrip
 import Solver.EndToEnd.PostedRoundtrip
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
@@ -1817,6 +1818,8 @@ run_meta do
     ``Solver.EndToEnd.PostedReturn.prefix_take,
     ``Solver.EndToEnd.PostedReturn.execute,
     ``Solver.EndToEnd.PostedRoundtrip.execute,
+    ``Solver.EndToEnd.PostedRetryRoundtrip.slice,
+    ``Solver.EndToEnd.PostedRetryRoundtrip.execute,
     ``Solver.EndToEnd.WritePath.roundtrip]
   let bad := Klean.badAxiomsOf (← getEnv) cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"

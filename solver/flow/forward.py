@@ -4,7 +4,9 @@ from dataclasses import dataclass
 from hashlib import sha256
 from io import StringIO
 import json
+import os
 import re
+import subprocess
 
 import cache
 import reduced_product
@@ -14,6 +16,7 @@ TERMS = {"br", "cbr", "switch", "ret", "unreachable"}
 BINARY = {"add", "sub", "mul", "and", "or", "xor", "icmp"}
 CAST = {"zext", "sext", "trunc", "inttoptr", "ptrtoint"}
 TITLES = ("Dispatch", "DefinedStores", "AccessOrder", "StepBound")
+HEADER = "import Solver.Certificate.LoopBound\n" + reduced_product.HEADER
 
 
 def edges(term):
@@ -80,7 +83,7 @@ def intrinsic(ins):
     return match is not None and (match[1] != "bswap" or int(match[2]) % 16 == 0)
 
 
-def solve(fn):
+def solve(fn, *, loop_visits=0):
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
         return {}
@@ -126,9 +129,10 @@ def solve(fn):
             if new != old:
                 incoming[dest] = new
                 pending.append(dest)
-    # The reflective checkers inspect even unreachable blocks.
+    # The static checkers inspect even unreachable blocks. The path
+    # checker starts at entry and checks each feasible visit instead.
     if incoming.keys() != blocks.keys():
-        return {}
+        return {"StepBound": {"visits": loop_visits}} if loop_visits else {}
     selectors, ordered = True, True
     sources = set(entry.words)
     for b, body in blocks.items():
@@ -162,6 +166,8 @@ def solve(fn):
                 pending.append(source)
     if len(cost) == len(blocks):
         plans["StepBound"] = ([(b, cost[b] - lengths[b]) for b in blocks if graph[b]], cost["entry"])
+    elif loop_visits:
+        plans["StepBound"] = {"visits": loop_visits}
     return plans
 
 
@@ -181,14 +187,18 @@ def statement(i, fn, key, plan):
         args = f" {{ keys := {json.dumps(plan)}, loads := false }}"
     elif key == "AccessOrder":
         proof = f"verified (m := {json.dumps(plan)})"
+    elif key == "StepBound" and isinstance(plan, dict):
+        ns = "Solver.Certificate.LoopBound"
+        args = f" {plan['limit']}"
+        proof = f"verified (fuel := {plan['visits']})"
     else:
         ns, prop, proof = "Solver.Certificate.Cutpoint", "Ranked", "ranked"
         args = f" {pairs(plan[0])} {plan[1]}"
     return f"theorem cert_{i} : {ns}.{prop} {fn}{args} := {ns}.{proof} (by decide +kernel)\n"
 
 
-def search(fn):
-    plans = solve(fn)
+def search(fn, *, loop_visits=0):
+    plans = solve(fn, loop_visits=loop_visits)
     # A join can lose the predecessor required to interpret a parallel
     # phi copy. Retry those selectors with per-edge word intervals.
     if "Dispatch" not in plans and any(
@@ -199,11 +209,11 @@ def search(fn):
     return plans
 
 
-def candidates(work, build, counts):
+def candidates(work, build, counts, loop_visits=0):
     for unit, path in cache.inputs(work, build):
         for fn in extract.iter_functions(path.read_text()):
             counts["total"] += 1
-            if not (plans := search(fn)):
+            if not (plans := search(fn, loop_visits=loop_visits)):
                 continue
             stream = StringIO()
             extract.emit_lean_fn(stream, fn)
@@ -220,14 +230,50 @@ def candidates(work, build, counts):
                                    ssa_sha256=sha256(definition.encode()).hexdigest())
 
 
-def replay(work, build, output):
+def loop_bounds(batch):
+    """Evaluate all pending walks together. Only the later proof earns credit."""
+    code = ["import Lean\n", HEADER]
+    pending = []
+    for i, (definition, row) in enumerate(batch):
+        plan = row["plans"].get("StepBound")
+        if not isinstance(plan, dict):
+            continue
+        pending.append(row["plans"])
+        name = f"Input{i}.fn_{extract.lean_symbol(row['name'])}"
+        code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n"
+                    f"#eval IO.println (Lean.toJson (Solver.Certificate.LoopBound.bound "
+                    f"{name} {plan['visits']})).compress\n")
+    if not pending:
+        return batch
+    result = subprocess.run(["lean", "-j1", f"-M{cache.MEMORY_MIB}", "--stdin"],
+                            input="".join(code), text=True, capture_output=True, cwd=cache.ROOT,
+                            env=dict(os.environ, LEAN_PATH=str(cache.LIB)))
+    if result.returncode:
+        raise ValueError("loop search failed:\n" + result.stdout + result.stderr)
+    for plans, line in zip(pending, result.stdout.splitlines(), strict=True):
+        limit = json.loads(line)
+        if limit is None:
+            del plans["StepBound"]
+        elif type(limit) is int and limit > 0:
+            plans["StepBound"]["limit"] = limit
+        else:
+            raise ValueError(f"invalid loop bound: {line}")
+    return [(definition, row) for definition, row in batch if row["plans"]]
+
+
+def replay(work, build, output, *, loop_visits=None):
+    if loop_visits is None:
+        loop_visits = 384
     counts = Counter()
     receipts = output.with_suffix(".jsonl")
     if output == receipts:
         raise ValueError("use a .json report path")
     with receipts.open("w") as stream:
-        for batch in cache.shards(candidates(work, build, counts), 32):
-            code = ["import Solver.Certificate.Cutpoint\n", reduced_product.HEADER]
+        for chunk in cache.shards(candidates(work, build, counts, loop_visits), 32):
+            batch = loop_bounds(chunk)
+            if not batch:
+                continue
+            code = [HEADER]
             n = 0
             for i, (definition, row) in enumerate(batch):
                 code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")

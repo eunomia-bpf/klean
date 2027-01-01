@@ -32,7 +32,13 @@ retiring a compiler barrier or changing software control.
 The system call trace allows arbitrary intervening handler steps. Restoring
 RCX and R11 recovers the continuation and interrupt enable bit, while RAX
 comes from the handler. A noncanonical RCX blocks successful SYSRETQ.
-AxiomGate audits all 30 results.
+AxiomGate audits all 31 results.
+
+`broadcastTrace` combines fetched INVLPGB and TLBSYNC sites with checked
+scalar and literal rows. A response may arrive between any two instructions.
+The issuing CPU must reach the synchronization site with a memory clobber
+and the required access drain. The theorem covers selected final translations
+under stable tags and no refills. It does not establish progress.
 
 `jitTrace` takes a checked PC index, a finite list of rows, register and
 byte address maps, and a guest transition rule. Use `Solver.Isa.Jit.X64.backend`

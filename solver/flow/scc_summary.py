@@ -1,17 +1,27 @@
 """Infer property-relative SCC summaries from a snapshot of Clang LLVM IR.
 
+  klean-solve flow scc --linked executable --out-lean calls.lean --json calls.json
   klean-solve flow scc --work-dir ir --json graph.json --out-lean graph.lean
   klean-solve flow scc --dispatch --work-dir ir --json results.json --out-lean results.lean
 
+Across a --work-dir snapshot, external constant tables can import symbolic
+targets from a unique matching definition, including its private callbacks.
+Indirect sites may follow internal or private function aliases within that
+definition's unit. Direct imports still require the original function name.
 Use --memory to replay read-before-write and defined shared store contracts.
+The separate return_stores count covers callers with imports on a stack
+that restores the caller's registers and binds the actual scalar result.
+It overlaps defined_stores, which permits an arbitrary resumed register file.
 The projected graph retains binding premises. The read_only and step_bound replays
 check emitted SSA bodies with symbolic imports, including every member
-of each immutable dispatch table. No credit for linked bytes or physical
-pointer binding. Cached proposals are checked again on every hit.
+of each immutable dispatch table. The separate --linked mode checks call
+sites in the loaded ELF at link addresses, without any SSA assumptions.
+Cached proposals are checked again on every hit.
 """
 import argparse
 from collections import defaultdict, deque
 from contextlib import closing
+from dataclasses import dataclass
 from functools import reduce
 from hashlib import sha256
 from io import StringIO
@@ -21,6 +31,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 
 import indirect_targets as indirect
@@ -146,6 +157,8 @@ def call_info(fn, attrs):
     Reject alignment ambiguity and unsupported multiline signatures."""
     calls = []
     for line in fn["body"]:
+        if extract.DEBUG_CALL.match(line.strip()):
+            continue
         m = re.match(rf"\s*(?:%{extract.SYMBOL}\s*=\s*)?(?:musttail |notail |tail )?"
                      r"(?:call|invoke|callbr)\s+(.*)", line)
         if not m:
@@ -165,7 +178,7 @@ def call_info(fn, attrs):
     return calls
 
 
-def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=False):
+def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=False, table_imports=()):
     text = path.read_text() if text is None else text
     # The forward solver also uses the shared scanner through reduced_product.
     # Keep its raw call inventory intact and specialize only this replay.
@@ -187,15 +200,21 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
             row["memory"] = memory_input(fn, row)
 
     yield from scan_functions(unit, text, extract.iter_functions(text), owned, rules, ambiguous,
-                              prepare=prepare)
+                              prepare=prepare, table_imports=table_imports)
 
 
-def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *, prepare=None):
+def implementation_id(unit, module_digest, fn):
+    """Bind a call-graph row to its snapshot path, complete module and definition."""
+    return digest([unit, module_digest, fn["header"]])
+
+
+def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *, prepare=None,
+                   table_imports=()):
     """Share a single parsed snapshot with clients that also need SSA bodies."""
     module = digest(text)
     data_layout = extract.DataLayout(text, {"%" + n: ty for n, ty in extract.parse_types(text)})
-    layout = re.findall(r"^target (?:datalayout|triple) = .+$", text, re.M)
-    tables = indirect.initializers(text, owned, ambiguous=ambiguous)
+    layout = indirect.target_layout(text)
+    tables = indirect.initializers(text, owned, ambiguous, table_imports)
     attrs = dict(re.findall(r"^attributes (#\d+) = \{ (.*) \}$", text, re.M))
     for fn in functions:
         name = fn["name"]
@@ -226,14 +245,14 @@ def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *
                 if op not in ("call", "callbr", "invoke") or "site" in ins:
                     continue
                 target = (points.get((b, i)) if ins["indirect"] else
-                          indirect.Targets(frozenset([ins["callee"]])))
+                          indirect.Targets.single(ins["callee"]))
                 sites.append(dict(block=b, index=i, operand=ins["operand"], indirect=ins["indirect"],
                                   args=ins["args"], target=target))
         if len(info) != len(sites) or any(s["operand"] != c[0] for s, c in zip(sites, info)):
             info = [(None, None, False)] * len(sites)
         for site, (_, sig, readonly) in zip(sites, info):
             site.update(signature=[layout, sig] if sig else None, readonly=readonly)
-        row = dict(unit=unit, name=name, implementation=digest([unit, module, fn["header"]]),
+        row = dict(unit=unit, name=name, implementation=implementation_id(unit, module, fn),
                    local=bool(re.match(r"define (?:private|internal) ", head)),
                    abi=[layout, abi] if abi else None, direct=sorted(direct), sites=sites)
         if prepare:
@@ -241,7 +260,7 @@ def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *
         yield row
 
 
-def resolve(rows, rules, frames):
+def resolve(rows, rules, frames, *, symbols=None):
     """Local linkage wins. A unique definition and matching ABI are necessary
     even for direct calls. Actual linkage remains in the binding premise."""
     public, local, abis = defaultdict(list), {}, {}
@@ -263,22 +282,48 @@ def resolve(rows, rules, frames):
             sig = site.pop("signature")
             resolved = {}
             if proposal and sig:
-                for name in proposal.initial | proposal.updates:
-                    idx = local.get((row["unit"], name))
+                sources = set()
+                aliases = set()
+                for ref in proposal.initial | proposal.updates:
+                    if isinstance(ref, indirect.ImportedTarget):
+                        unit, name = ref.unit, ref.name
+                        sources.add((unit, ref.table, ref.module))
+                    else:
+                        unit, name = row["unit"], ref
+                    if symbols and site["indirect"] and (unit, name) in symbols.aliases:
+                        _, (ret, _), *args = sig[1]
+                        types = f"{ret} ({', '.join(ty for ty, _ in args)})"
+                        binding = symbols.alias_chain(unit, name, types)
+                        if not binding or (unit, binding[0]) not in local:
+                            break
+                        name, chain = binding
+                        aliases.update((unit, n, t) for n, t in chain.items())
+                    idx = local.get((unit, name))
                     if idx is None or not rows[idx]["local"]:
+                        # A ptr relocation can name data, an ifunc or an
+                        # unsupported alias. Only import declared functions.
+                        if symbols and (name in symbols.conflicts or
+                                        (idx is None and (unit, name) not in symbols.declarations)):
+                            break
                         if len(public[name]) != 1:
                             break
                         idx = public[name][0]
                     if rows[idx]["abi"] != sig:
                         break
-                    resolved[name] = idx
+                    resolved[ref] = idx
                 else:
                     ids = sorted(set(resolved.values()))
                     site.update(targets=ids, abi=abis[digest(sig)], needs_ownership=proposal.needs_ownership,
-                                initial=sorted(resolved[n] for n in proposal.initial),
-                                updates=sorted(resolved[n] for n in proposal.updates))
+                                initial=proposal.ordered_initial(resolved),
+                                updates=sorted({resolved[n] for n in proposal.updates}))
+                    if sources:
+                        site["imported_tables"] = [dict(unit=u, table=t, module=m)
+                                                   for u, t, m in sorted(sources)]
+                    if aliases:
+                        site["aliases"] = [dict(unit=u, name=n, target=t) for u, n, t in sorted(aliases)]
                     edges.update(ids)
-                    if any(("calls", n) in rules for n in resolved):
+                    if (any(("calls", rows[j]["name"]) in rules for j in ids) or
+                            any(("calls", n) in rules for _, n, _ in aliases)):
                         row["direct"] = sorted(set(row["direct"]) | {"resource"})
                     continue
             site["targets"] = []
@@ -328,6 +373,19 @@ def infer(rows, graph, version, db):
     return components, hits
 
 
+@dataclass
+class MemoryInput:
+    events: dict
+    direct: set
+    literals: bool
+    leaves: dict
+    params: set
+    results: dict
+    definitions: list
+    stores: list
+    returns: list
+
+
 def memory_input(fn, row):
     """Retain the order of accesses and imports, including across joins."""
     import forward
@@ -335,7 +393,9 @@ def memory_input(fn, row):
     if "Val.undef" in row["body"][0]:
         return None
     sites = {(s["block"], s["index"]): n for n, s in enumerate(row["sites"])}
-    events, direct, literals = {}, set(), True
+    events, direct, stores, returns = {}, set(), [], []
+    definitions, results = [], {}
+    scalar_ops = forward.BINARY | forward.CAST | {"select", "freeze"}
     for b, (label, block) in enumerate(fn["blocks"]):
         events[label] = []
         for i, ins in enumerate(block):
@@ -343,12 +403,56 @@ def memory_input(fn, row):
                 events[label].append(ins["op"])
                 direct.add(ins["op"])
                 if ins["op"] == "store":
-                    match = re.match(r"store (?:volatile )?(?:i\d+|ptr) ([-@\w.$]+), ptr ", ins["raw"])
-                    literals &= bool(match and forward.known(set(), match[1]))
+                    match = re.match(r"store (?:volatile )?(?:i\d+|ptr) ([-%@\w.$]+), ptr ", ins["raw"])
+                    stores.append(match[1] if match else None)
             elif (b, i) in sites:
                 events[label].append(sites[b, i])
+                if ins.get("result"):
+                    results[sites[b, i]] = ins["result"]
+            elif ins["op"] == "ret" and ins["v"] is not None:
+                returns.append(ins["v"])
+            elif ins.get("result") and ins["op"] in scalar_ops:
+                definitions.append(ins)
     leaves = forward.solve(fn) if not sites and "store" in direct else {}
-    return events, direct, literals, leaves
+    params = {v for v in fn["pnames"] if v.startswith("%")}
+    return MemoryInput(events, direct, all(forward.known(set(), v) for v in stores), leaves,
+                       params, results, definitions, stores, returns)
+
+
+def payload_group(rows, members, inputs, checked, footprint):
+    """Withdraw recursive word guarantees until every return supports them.
+    A poison result may still be ignored or frozen. Lean checks all bindings
+    of every proposed register, including unreachable blocks and back edges.
+    """
+    import forward
+
+    words = set(members)
+    while True:
+        group = {}
+        for i in members:
+            facts = inputs[i]
+            keys = facts.params.copy()
+            for n, name in facts.results.items():
+                if all(j in words or (j in checked and checked[j]["word_candidate"])
+                       for j in rows[i]["sites"][n]["targets"]):
+                    keys.add(name)
+            # Definitions need not be in dominance order in the input.
+            while True:
+                size = len(keys)
+                for ins in facts.definitions:
+                    if ins["result"] not in keys and forward.produces(keys, ins):
+                        keys.add(ins["result"])
+                if len(keys) == size:
+                    break
+            if not all(forward.known(keys, v) for v in facts.stores):
+                return {}
+            group[i] = dict(marked=[], sources=sorted(v[1:] for v in keys), footprint=sorted(footprint),
+                            local=sorted(facts.direct), relevant=bool(rows[i]["sites"]) and "store" in footprint,
+                            baseline=None, word_candidate=all(forward.known(keys, v) for v in facts.returns))
+        updated = {i for i in words if group[i]["word_candidate"]}
+        if updated == words:
+            return group
+        words = updated
 
 
 def order_marks(cfg, events, calls, reads):
@@ -382,7 +486,7 @@ def memory_plans(rows, graph, components, cfgs, inputs):
     with relevant effects and the implementations they actually import.
     """
     footprints = {}
-    plans = {"AccessOrder": {}, "DefinedStores": {}}
+    plans = {"AccessOrder": {}, "DefinedStores": {}, "Payload": {}}
     for component in components:
         members = component["members"]
         inside = set(members)
@@ -390,32 +494,35 @@ def memory_plans(rows, graph, components, cfgs, inputs):
         if (not deps <= footprints.keys() or any(not inputs[i] for i in members)
                 or any(not s["targets"] or s["needs_ownership"] for i in members for s in rows[i]["sites"])):
             continue
-        footprint = set().union(*(inputs[i][1] for i in members), *(footprints[j] for j in deps))
+        footprint = set().union(*(inputs[i].direct for i in members), *(footprints[j] for j in deps))
         footprints.update(dict.fromkeys(members, footprint))
         for key, checked in plans.items():
             if not deps <= checked.keys():
                 continue
+            if key == "Payload":
+                checked.update(payload_group(rows, members, inputs, checked, footprint))
+                continue
             group = {}
             for i in members:
-                events, direct, literals, leaves = inputs[i]
+                facts = inputs[i]
                 sources = None
                 if key == "AccessOrder":
                     calls = {n: set().union(*(footprints[j] for j in site["targets"]))
                              for n, site in enumerate(rows[i]["sites"])}
-                    marked = order_marks(cfgs[i], events, calls, "load" in footprint)
+                    marked = order_marks(cfgs[i], facts.events, calls, "load" in footprint)
                     if marked is None:
                         break
                 else:
                     # A resumed register file is arbitrary. Only a fresh leaf
                     # entry can use a register-dependent payload certificate.
-                    if not literals:
-                        sources = leaves.get(key)
+                    if not facts.literals:
+                        sources = facts.leaves.get(key)
                         if sources is None:
                             break
-                    marked = sorted(events)
+                    marked = sorted(facts.events)
                 relevant = "store" in footprint and (key == "DefinedStores" or "load" in footprint)
                 group[i] = dict(marked=marked, sources=sources, footprint=sorted(footprint),
-                                local=sorted(direct), relevant=relevant, baseline=leaves.get(key))
+                                local=sorted(facts.direct), relevant=relevant, baseline=facts.leaves.get(key))
             else:
                 checked.update(group)
 
@@ -442,11 +549,14 @@ def memory_uses(rows, checked):
 def memory_coverage(rows, plans, uses):
     stats = {}
     for key, checked in plans.items():
-        name, title = (("access_order", "read before write") if key == "AccessOrder" else
-                       ("defined_stores", "defined shared stores"))
+        name, title = {
+            "AccessOrder": ("access_order", "read before write"),
+            "DefinedStores": ("defined_stores", "defined shared stores"),
+            "Payload": ("return_stores", "defined shared stores in callers with saved registers"),
+        }[key]
         roots = [i for i, plan in checked.items() if plan["relevant"]]
         for i, plan in checked.items():
-            rows[i][name] = dict(**plan, residual=[])
+            rows[i][name] = dict(**{k: v for k, v in plan.items() if k != "word_candidate"}, residual=[])
         for _, site in uses[key]:
             site[name + "_discharged"] = True
         sites = [s for i in roots for s in rows[i]["sites"]]
@@ -460,6 +570,11 @@ def memory_coverage(rows, plans, uses):
                                       sites_in_closed_callers=len(sites),
                                       indirect_in_closed_callers=sum(s["indirect"] for s in sites),
                                       supporting_bodies=len(checked) - len(roots)))
+        if key == "Payload":
+            overlap = sum(i in plans["DefinedStores"] for i in roots)
+            stats[name].update(machine="Solver.CallGraph.Payload.machine",
+                               theorem="Solver.CallGraph.Payload.verified",
+                               before=dict(also_in_defined_stores=overlap))
     return stats
 
 
@@ -572,13 +687,16 @@ def render_property(rows, indices, uses, plans=None, *, memory=None):
     mode = ""
     if memory:
         key, plans = memory
-        ns, ty = "Memory", "Code"
-        mode = " .order" if key == "AccessOrder" else " .defined"
+        ns = "Payload" if key == "Payload" else "Memory"
+        ty = "Memory.Code"
+        if key != "Payload":
+            mode = " .order" if key == "AccessOrder" else " .defined"
         before = [i for i in indices if plans[i]["baseline"] is not None]
     else:
         key, ns, ty = (("step_bound", "Budget", "Code") if plans is not None
                        else ("read_only", "ReadOnly", "Image"))
         before = [i for i in indices if baseline(rows[i], key)]
+        ty = f"{ns}.{ty}"
     namespace = "Replay" + (key if memory else ns)
     lines = [f"namespace {namespace}"]
     for i in before:
@@ -622,7 +740,7 @@ def render_property(rows, indices, uses, plans=None, *, memory=None):
 
     def split(lo, hi):
         if hi - lo <= 32:
-            lines.append(f"def code{lo} : {ns}.{ty} := {tree(lo, hi)}")
+            lines.append(f"def code{lo} : {ty} := {tree(lo, hi)}")
             proofs.append(f"theorem checked{lo} : {checker} graph program code{lo} = true "
                           ":= by decide +kernel")
             return f"code{lo}", f"checked{lo}"
@@ -636,7 +754,7 @@ def render_property(rows, indices, uses, plans=None, *, memory=None):
     claim = f"{ns}.Verified{mode}"
     term = (f"ReadOnly.verified graphOK {proof} (by decide +kernel)" if ns == "ReadOnly"
             else f"{ns}.verified {proof}")
-    lines.extend([f"def program : {ns}.{ty} := {program}", *proofs,
+    lines.extend([f"def program : {ty} := {program}", *proofs,
                   f"theorem closed : {claim} program := {term}"])
     audits = ["``closed"]
     for offset in range(0, len(uses), 64):
@@ -656,16 +774,17 @@ def render_property(rows, indices, uses, plans=None, *, memory=None):
     return "\n".join(lines)
 
 
-def result_scan(loaded, owned, rules, ambiguous):
+def result_scan(loaded, owned, rules):
     """Keep the exact same parsed SSA snapshot for linkage and return proofs."""
     functions, rows = [], []
+    ambiguous, imports, symbols = indirect.table_imports({unit: text for unit, _, text in loaded})
     for unit, _, text in loaded:
         parsed = list(extract.iter_functions(text))
-        rows.extend(scan_functions(unit, text, parsed, owned, rules, ambiguous))
+        rows.extend(scan_functions(unit, text, parsed, owned, rules, ambiguous, table_imports=imports[unit]))
         for fn in parsed:
             del fn["header"], fn["body"]
         functions.extend(parsed)
-    return functions, rows
+    return functions, rows, symbols
 
 
 def result_bindings(rows):
@@ -901,15 +1020,14 @@ def dispatch_main(ap, args, paths, rules):
     import reduced_product as rp
 
     loaded = [(unit, path, path.read_text()) for unit, path in paths]
-    ambiguous = indirect.ambiguous_globals(text for _, _, text in loaded)
-    functions, rows = result_scan(loaded, set(args.owned), rules, ambiguous)
+    functions, rows, symbols = result_scan(loaded, set(args.owned), rules)
     del loaded
     if not rows:
         ap.error("no definitions in input")
     for row in rows:
         row.pop("definition", None)
     try:
-        graph = resolve(rows, rules, set(args.require_frame))
+        graph = resolve(rows, rules, set(args.require_frame), symbols=symbols)
     except ValueError as err:
         ap.error(str(err))
     sources = [__file__, rp.__file__, indirect.__file__, summary.__file__, extract.__file__,
@@ -996,11 +1114,148 @@ run_meta do
 """])
 
 
+def linked_plan(calls, edges, decoded, indexed):
+    """Compute ranks and stack peaks on the reachable instruction graph.
+    A call needs a summary for both its target and the resumed caller.
+    A cycle with positive stack growth has no finite peak in this domain.
+    """
+    graph = {}
+    todo = [c[1] for c in calls.values() if c]
+    todo.extend(dst for _, slots, _ in indexed.values() for _, dst in slots)
+    while todo:
+        pc = todo.pop()
+        if pc not in graph:
+            graph[pc] = edges.get(pc, ())
+            todo.extend(graph[pc])
+    marks, cycles = {}, set()
+    for rank, component in enumerate(tarjan(graph)):
+        group = set(component)
+        if any(pc not in edges or (pc in calls and edges[pc][1] in group) for pc in group):
+            continue
+        deps = [(dst, 8 if pc in calls and i == 1 else 0)
+                for pc in group for i, dst in enumerate(edges[pc]) if dst not in group]
+        if any(dst not in marks for dst, _ in deps):
+            continue
+        depth = max((marks[dst][1] + push for dst, push in deps), default=0)
+        if len(group) > 1 or component[0] in graph[component[0]]:
+            cycles.update(group)
+        for pc in component:
+            marks[pc] = rank, depth
+    plans = {}
+    for site, call in calls.items():
+        if site in indexed:
+            after, slots, data = indexed[site]
+            targets = sorted({dst for _, dst in slots})
+        elif call:
+            after, dst, slot, data = call
+            slots = [] if slot is None else [(slot, dst)]
+            targets = [dst]
+        else:
+            continue
+        if after not in decoded:
+            continue
+        nodes = set()
+        if all(dst in marks for dst in targets):
+            for dst in targets:
+                if dst not in plans:
+                    seen, todo = set(), [dst]
+                    while todo:
+                        pc = todo.pop()
+                        if pc not in seen:
+                            seen.add(pc)
+                            todo.extend(edges[pc])
+                    plans[dst] = seen
+                nodes.update(plans[dst])
+        complete = bool(nodes) and site not in nodes and after not in nodes
+        if not complete:
+            # Keep the entry proof for a checked table. Do not use it to
+            # discharge a return path or silently drop a difficult target.
+            if not slots or after in targets or site in targets:
+                continue
+            nodes = set()
+        depth = max(marks[dst][1] for dst in targets) if complete else 0
+        yield dict(site=site, continuation=after, targets=targets, slots=slots, data=data,
+                   stack_bytes=8+depth, cyclic=complete and bool(cycles & nodes),
+                   through_return=complete, requires_selector=site in indexed,
+                   nodes=[(pc, *marks[pc]) for pc in sorted(nodes)])
+
+
+def linked_replay(lines, text, plans, chunk):
+    def render(plan):
+        pc = plan["site"]
+        rows = ", ".join(f"({a}, {rank}, {depth}, {chunk(a)})" for a, rank, depth in plan["nodes"])
+        selector = str(plan["requires_selector"]).lower()
+        return (f"⟨{pc}, {chunk(pc)}, {chunk(plan['continuation'])}, {plan['slots']}, {plan['targets']}, "
+                f"{plan['stack_bytes']}, [{rows}], {selector}⟩")
+
+    lines.insert(0, "import Solver.CallGraph.Linked")
+    lines.append("open Solver.CallGraph.Linked")
+    groups = defaultdict(list)
+    for plan in plans:
+        groups[plan["data"], str(plan["through_return"]).lower()].append(plan)
+    batch = 0
+    for (data, mode), rows in groups.items():
+        for start in range(0, len(rows), 16):
+            part = rows[start:start+16]
+            cert = f"calls{batch}"
+            for plan in part:
+                plan["theorem"] = cert
+            vals = ",\n  ".join(map(render, part))
+            lines += [f"def cuts{batch} : List Call := [\n  {vals}]",
+                      f"theorem {cert} : ∀ r ∈ cuts{batch}, Solver.CallGraph.Linked.Receipt binary image r {mode} :=",
+                      f"  Solver.CallGraph.Linked.batch {mode} parsed ok{text} mem{text} ok{data} mem{data} (by decide +kernel)",
+                      f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{cert} do "
+                      'throwError "linked call audit failed"']
+            batch += 1
+    return "\n".join(lines) + "\n"
+
+
+def linked_main(ap, args):
+    if args.pack or args.dispatch or args.owned or args.require_frame or args.cache or getattr(args, "memory", False):
+        ap.error("--linked consumes ELF bytes only")
+    sys.path.insert(0, str(ROOT))
+    from solver.isa import pointers
+
+    path = args.linked.resolve()
+    raw = path.read_bytes()
+    loads, lines = pointers.header(raw, path)
+    text, decoded, calls, edges, chunk, indexed = indirect.linked_graph(path, raw, loads, ROOT)
+    base, _, length, _ = loads[text]
+    proposals = [r for r in linked_plan(calls, edges, decoded, indexed)
+                 if all(base <= pc < base + length for pc in r["targets"])]
+    proposals.sort(key=lambda r: (not r["slots"], not r["through_return"], -r["stack_bytes"], not r["cyclic"], r["site"]))
+    plans = proposals[:args.max_sites]
+    code = linked_replay(lines, text, plans, chunk)
+    if args.out_lean:
+        args.out_lean.write_text(code)
+    if not args.propose_only:
+        subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
+                       input=code, text=True, cwd=ROOT, check=True)
+    if raw != path.read_bytes():
+        raise ValueError("ELF changed during replay")
+    stats = dict(property="sequential call prefixes through the saved continuation at link addresses",
+                 sha256=sha256(raw).hexdigest(), Extracted=len(calls), proposed=len(proposals),
+                 selected=len(plans), replayed=not args.propose_only)
+    if not args.propose_only:
+        verified = [r for r in plans if r["through_return"]]
+        closed = [r for r in verified if not r["requires_selector"]]
+        stats.update(LocallyCertified=len(verified), ConditionallyMachineVerified=len(verified),
+                     ClosedForProperty=len(closed), indirect=sum(bool(r["slots"]) for r in closed),
+                     nested=sum(r["stack_bytes"] > 8 for r in closed), cyclic=sum(r["cyclic"] for r in closed),
+                     entry_only=len(plans)-len(verified),
+                     indexed_with_selector_premise=sum(r["requires_selector"] for r in plans))
+    if args.json:
+        args.json.write_text(json.dumps(dict(stats=stats, calls=plans), indent=1))
+    print(json.dumps(stats))
+
+
 def main():
     import forward
 
     ap = argparse.ArgumentParser(description=__doc__)
     inputs = ap.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--linked", type=Path, help="replay linked x86-64 call sites in .text")
+    ap.add_argument("--max-sites", type=int, help="limit linked replay, prioritizing indirect and nested calls")
     inputs.add_argument("--work-dir", type=Path, help="snapshot of .ll translation units")
     inputs.add_argument("--ir", type=Path, help="one .ll translation unit")
     ap.add_argument("--pack", type=Path)
@@ -1018,16 +1273,21 @@ def main():
     ap.add_argument("--out-lean", type=Path)
     ap.add_argument("--propose-only", action="store_true", help="skip replay and cache writes")
     args = ap.parse_args()
+    if args.max_sites is not None and (not args.linked or args.max_sites < 1):
+        ap.error("--max-sites expects a positive count and --linked")
+    if args.linked:
+        return linked_main(ap, args)
     paths = ([(args.ir.name, args.ir)] if args.ir else
              [(p.relative_to(args.work_dir).as_posix(), p) for p in sorted(args.work_dir.rglob("*.ll"))])
     rules = summary.load_pack(args.pack) if args.pack else {}
     if args.dispatch:
         return dispatch_main(ap, args, paths, rules)
     loaded = [(unit, path, path.read_text()) for unit, path in paths]
-    ambiguous = indirect.ambiguous_globals(text for _, _, text in loaded)
+    ambiguous, imports, symbols = indirect.table_imports({unit: text for unit, _, text in loaded})
     rows = [r for unit, path, text in loaded
-            for r in scan(unit, path, set(args.owned), rules, ambiguous=ambiguous, text=text, memory=args.memory)]
-    del loaded
+            for r in scan(unit, path, set(args.owned), rules, ambiguous, text, memory=args.memory,
+                          table_imports=imports[unit])]
+    del loaded, imports
     if not rows:
         ap.error("no definitions in input")
     definitions, cfgs = {}, {}
@@ -1037,7 +1297,7 @@ def main():
             definitions[i] = definition
             r["definition_sha256"] = sha256(definition.encode()).hexdigest()
     try:
-        graph = resolve(rows, rules, set(args.require_frame))
+        graph = resolve(rows, rules, set(args.require_frame), symbols=symbols)
     except ValueError as err:
         ap.error(str(err))
     sources = [__file__, forward.__file__, indirect.__file__, summary.__file__, extract.__file__, summary.flow.__file__,
@@ -1065,7 +1325,7 @@ def main():
         if args.memory:
             memory = memory_plans(rows, graph, components, cfgs, facts)
             chosen = set().union(*memory.values())
-            header = "import Solver.CallGraph.Memory\n" + render(rows)
+            header = "import Solver.CallGraph.Payload\n" + render(rows)
             memory_sites = {key: memory_uses(rows, plan) for key, plan in memory.items()}
             proofs = [render_property(rows, sorted(plan), memory_sites[key], memory=(key, plan))
                       for key, plan in memory.items()]

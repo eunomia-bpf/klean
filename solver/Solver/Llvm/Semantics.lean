@@ -214,7 +214,10 @@ dsimproc ↓ reduceScalarWidth (scalarWidth _) := fun e => do
 
 private def scalarName (name : String) : Option (String × Nat) := do
   -- Character lists keep literal call sites reducible in kernel replay.
-  let ["llvm", op, ty] := (name.toList.splitOn '.').map String.ofList | none
+  let (op, ty) ← match (name.toList.splitOn '.').map String.ofList with
+    | ["llvm", op, ty] => some (op, ty)
+    | ["llvm", op, "sat", ty] => some (op ++ ".sat", ty)
+    | _ => none
   let w := scalarWidth name
   guard (w > 0 && ty == "i" ++ toString w)
   return (op, w)
@@ -367,6 +370,38 @@ theorem extremum_value {w : Nat} (signed high : Bool) (x y : BitVec w) :
   all_goals split <;> split <;> try rfl
   all_goals first | omega | (congr 1; exact BitVec.eq_of_toInt_eq (by omega))
 
+/-- Add or subtract at the declared width, then clamp the exact result to
+the unsigned or signed range of that width. -/
+def saturate {w : Nat} (signed minus : Bool) (x y : BitVec w) : BitVec w :=
+  if signed then
+    let z := if minus then x.toInt - y.toInt else x.toInt + y.toInt
+    .ofInt w (max (-(2^(w-1) : Int)) (min (2^(w-1) - 1) z))
+  else .ofNat w (if minus then x.toNat - y.toNat else min (2^w - 1) (x.toNat + y.toNat))
+
+theorem saturate_unsigned {w : Nat} (minus : Bool) (x y : BitVec w) :
+    ((saturate false minus x y).toNat : Int) =
+      max 0 (min (2^w - 1) (if minus then (x.toNat : Int) - y.toNat
+        else (x.toNat : Int) + y.toNat)) := by
+  have hx := x.isLt
+  have hy := y.isLt
+  have size : (2^w : Int) = ↑(2^w : Nat) := by simp
+  rw [size]
+  cases minus <;>
+    simp only [saturate, Bool.false_eq_true, ↓reduceIte, BitVec.toNat_ofNat]
+  · rw [Nat.mod_eq_of_lt (by omega)]; omega
+  · rw [Nat.mod_eq_of_lt (by omega)]; omega
+
+theorem saturate_signed {w : Nat} (pos : 0 < w) (minus : Bool) (x y : BitVec w) :
+    (saturate true minus x y).toInt =
+      max (-(2^(w-1) : Int)) (min (2^(w-1) - 1)
+        (if minus then x.toInt - y.toInt else x.toInt + y.toInt)) := by
+  have size : 2^w = 2 * 2^(w-1) := by
+    rw [← Nat.pow_succ']; congr 1; omega
+  have half : (2^(w-1) : Int) = ↑(2^(w-1) : Nat) := by simp
+  have positive : 0 < 2^(w-1) := Nat.two_pow_pos _
+  simp only [saturate, ↓reduceIte, BitVec.toInt_ofInt]
+  apply Int.bmod_eq_of_le <;> rw [half, size] <;> omega
+
 /-- One decoder for concrete evaluation, private replay and effect dispatch.
 Only exact scalar overloads can avoid an external response. -/
 inductive ScalarOp where
@@ -375,6 +410,7 @@ inductive ScalarOp where
   | funnelShift (left : Bool)
   | limit (signed high : Bool)
   | abs
+  | saturate (signed minus : Bool)
 
 def ScalarOp.parse (name : String) : Option (ScalarOp × Nat) := do
   let (op, w) ← scalarName name
@@ -386,6 +422,10 @@ def ScalarOp.parse (name : String) : Option (ScalarOp × Nat) := do
     | "smin" => some (.limit true false)
     | "smax" => some (.limit true true)
     | "abs" => some .abs
+    | "uadd.sat" => some (.saturate false false)
+    | "usub.sat" => some (.saturate false true)
+    | "sadd.sat" => some (.saturate true false)
+    | "ssub.sat" => some (.saturate true true)
     | _ => (BitCount.decode op).map ScalarOp.count <|>
         (Reversal.decode op w).map ScalarOp.reverse
   return (kind, w)
@@ -400,6 +440,9 @@ def ScalarOp.eval (op : ScalarOp) (w : Nat) (args : List Scalar) : Option Scalar
   | .limit signed high, [.word a, .word b] =>
     some (.word (extremum signed high (BitVec.ofNat w a) (.ofNat w b)).toNat)
   | .limit .., [_, _] => some .poison
+  | .saturate signed minus, [.word a, .word b] =>
+    some (.word (Klean.Llvm.saturate signed minus (BitVec.ofNat w a) (.ofNat w b)).toNat)
+  | .saturate .., [_, _] => some .poison
   | .abs, [a, .word flag] => do
     guard (flag ≤ 1)
     let .word x := a | return .poison
@@ -413,8 +456,10 @@ theorem ScalarOp.propagate (w : Nat) (a b : Scalar) (dir high : Bool) :
     (funnelShift dir).eval w [a, b, .poison] = some .poison ∧
     (limit dir high).eval w [.poison, a] = some .poison ∧
     (limit dir high).eval w [a, .poison] = some .poison ∧
-    abs.eval w [.poison, .word high.toNat] = some .poison := by
-  cases a <;> cases b <;> cases high <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+    abs.eval w [.poison, .word high.toNat] = some .poison ∧
+    (saturate dir high).eval w [.poison, a] = some .poison ∧
+    (saturate dir high).eval w [a, .poison] = some .poison := by
+  cases a <;> cases b <;> cases high <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 theorem ScalarOp.abs_poison {w : Nat} (x : BitVec w) (flag : Bool) :
     abs.eval w [.word x.toNat, .word flag.toNat] = some .poison ↔

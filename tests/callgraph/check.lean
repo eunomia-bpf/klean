@@ -52,6 +52,63 @@ example {P : Platform} {M : MachineSemantics P} {init : MachineState P}
 
 end CallGraphTests
 
+namespace LinkedCalls
+open Solver.CallGraph.Linked
+
+-- The inner CALL saves 21. Both returns read their own pushed words.
+private def nested : Call :=
+  ⟨0, [0xe8, 11, 0, 0, 0], [0x90], [], [16], 16,
+    [(16, 2, 8, [0xe8, 11, 0, 0, 0]), (21, 1, 0, [0xc3]), (32, 0, 0, [0xc3])], false⟩
+
+example : nested.check = true := by decide +kernel
+example : Call.check { nested with peak := 8 } = false := by decide +kernel
+example : Call.check { nested with targets := [32] } = false := by decide +kernel
+example : Call.check { nested with continuation := [0xe8] } = false := by decide +kernel
+example : Call.check { nested with rows := nested.rows.take 1 ++ nested.rows.drop 2 } = false :=
+  by decide +kernel
+example : Call.check { nested with rows := (32, 3, 0, [0xc3]) :: nested.rows.take 2 } = false :=
+  by decide +kernel
+example : Call.check { nested with rows := (32, 0, 0, [0x48, 0x89, 4, 0x24]) :: nested.rows } =
+    false := by decide +kernel
+
+-- RIP-relative load at 64. Either branch outcome must be safe, even
+-- when the taken branch stays in the same component indefinitely.
+private def fixed : Call :=
+  ⟨0, [0xff, 0x15, 58, 0, 0, 0], [0x90], [(64, 16)], [16], 8,
+    [(16, 1, 0, [0x74, 0xfe]), (18, 0, 0, [0xc3])], false⟩
+
+example : fixed.check = true := by decide +kernel
+example : Call.check { fixed with slots := [(72, 16)] } = false := by decide +kernel
+example : Call.check { fixed with slots := [(64, 18)] } = false := by decide +kernel
+example : Call.check { fixed with rows := fixed.rows.take 1 } = false := by decide +kernel
+
+private def file (target : Nat) : Solver.Binary.Artifact.File :=
+  ⟨72, .leaf (0x900000003a15ff + (0xc3fe74 <<< 128) + (target <<< 512))⟩
+
+example : inspect (file 16) ⟨0, 19, 0, 19, false⟩ ⟨64, 8, 64, 8, false⟩ fixed = true :=
+  by decide +kernel
+example : inspect (file 18) ⟨0, 19, 0, 19, false⟩ ⟨64, 8, 64, 8, false⟩ fixed = false :=
+  by decide +kernel
+
+-- A dynamic selector needs an address bound and both implementations.
+private def indexed : Call :=
+  { fixed with
+    bytes := [0xff, 0x14, 0xc5, 64, 0, 0, 0], indexed := true,
+    slots := [(64, 16), (72, 32)], targets := [16, 32], rows := (32, 0, 0, [0xc3]) :: fixed.rows }
+
+example : indexed.check = true := by decide +kernel
+example : Call.check { indexed with indexed := false } = false := by decide +kernel
+example : Call.check { indexed with targets := [16] } = false := by decide +kernel
+example : Call.check { indexed with rows := fixed.rows } = false := by decide +kernel
+
+-- With no supported bodies the same bytes justify the transfer only.
+example : Call.check { indexed with rows := [] } false = true := by decide +kernel
+example : Call.check { indexed with rows := [] } true = false := by decide +kernel
+example : Call.check { indexed with rows := [], targets := [16] } false = false :=
+  by decide +kernel
+
+end LinkedCalls
+
 namespace ReturnTests
 open Klean.Llvm Solver.CallGraph.Returns
 
@@ -278,5 +335,30 @@ example : Memory.checkPart .order recGraph (joinMemory [] [loadWord])
     (joinMemory [] [loadWord]) = false := by decide +kernel
 example : Memory.checkPart .order recGraph (joinMemory ["join"] [loadWord])
     (joinMemory ["join"] [loadWord]) = false := by decide +kernel
+
+private def answer (name : String) (v : Val) : Fn :=
+  { name, params := [], ret := .i 32, blocks := [⟨"entry", [], .ret (some v)⟩] }
+
+private def dispatchStore (v : Val) (keys : List String) (slots := [0, 1])
+    (extra : List Stmt := []) : Memory.Code :=
+  let call : Call := { callee := .indirect (.reg "fp"), args := [], ret := some (.i 32) }
+  let caller := function "save" ([⟨some "x", .call call⟩] ++ extra ++ [saveWord (.reg "x")])
+  .fork 2
+    (.fork 1
+      (.leaf 0 ⟨⟨10, answer "a" (.int 32 1), []⟩, false, [], none⟩)
+      (.leaf 1 ⟨⟨11, answer "b" v, []⟩, false, [], none⟩))
+    (.leaf 2 ⟨⟨12, caller, [("%fp", slots)]⟩, true, [], some keys⟩)
+
+private def checkedPayload (code : Memory.Code) := Payload.checkPart memoryGraph code code
+
+example : Payload.Verified (dispatchStore (.int 32 2) ["x"]) :=
+  Payload.verified (g := memoryGraph) (by decide +kernel)
+
+-- A proposal cannot hide a poisoned slot, omit the result register or
+-- overwrite a tracked result with a potentially poisoned read.
+example : checkedPayload (dispatchStore .poison ["x"]) = false := by decide +kernel
+example : checkedPayload (dispatchStore .poison ["x"] [0]) = false := by decide +kernel
+example : checkedPayload (dispatchStore .null []) = false := by decide +kernel
+example : checkedPayload (dispatchStore .null ["x"] [0, 1] [loadWord]) = false := by decide +kernel
 
 end CallGraphTests

@@ -106,7 +106,7 @@ different:
   ret i32 1
 }
 
-; The threshold overshoots the stable upper bound of 15.
+; The back edge fixes %next at 5. With mask 7 the test also exercises narrowing.
 define i8 @bounded_cycle(i8 %limit) {
 entry:
   br label %loop

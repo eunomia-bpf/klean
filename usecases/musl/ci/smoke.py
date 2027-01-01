@@ -10,7 +10,7 @@ HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parents[2]))
 from usecases.musl.scripts.build import database
-from usecases.musl.scripts.sweep import rows, run, summarize_linked
+from usecases.musl.scripts.sweep import rows, run, summarize_linked, summarize_scc
 
 
 def check_build_paths(root):
@@ -42,7 +42,7 @@ def check_linked(root):
 .type alias_slot,@function
 read_slot:
 alias_slot:
-    mov 8(%rdi), %rax
+    mov 8(%rdi,%rsi,8), %rax
     ret
 .size read_slot, .-read_slot
 
@@ -65,6 +65,7 @@ tail_scan:
 .type call_scan,@function
 call_scan:
     push %rbx
+    xor %ebx, %ebx
     call scan
     pop %rbx
     ret
@@ -114,7 +115,7 @@ unknown_target:
     snapshot = root / "ir"
     snapshot.mkdir()
     source = root / "read.c"
-    source.write_text("long read_slot(long *p) { return p[1]; }\n"
+    source.write_text("long read_slot(long *p, long i) { return p[i + 1]; }\n"
                       "__attribute__((noinline)) unsigned scan(unsigned char *p, unsigned n) {\n"
                       "  unsigned x = 0; while (n--) x = *p++; return x; }\n"
                       "__attribute__((noinline)) unsigned call_scan(unsigned char *p, unsigned n) { return scan(p, n); }\n"
@@ -145,6 +146,11 @@ unknown_target:
         assert outer["frame"]["ssa"]["name"] == "outer_scan"
         assert result["frame"]["paired"] == 2
         assert result["frame"]["through_return"]["ClosedForProperty"] == 5
+        assert result["frame"]["callee_saved"]["ClosedForProperty"] == 5
+        assert outer["frame"]["callee_saved"]
+        if not bias:
+            original = report.read_bytes()
+            assert replay(bias) == result and report.read_bytes() == original
         assert result["bounded_leaves"] == 1 and result["read_only"] == 3
         assert result["stack_graphs"] == 1
         closed = {r["symbols"][0]: r for r in result["entries"] if r.get("residual") == []}
@@ -177,6 +183,16 @@ unknown_target:
             image.write_bytes(raw[:offset] + leaf["address"].to_bytes(8, "little") + raw[offset+8:])
             bad = subprocess.run(command(bias), capture_output=True, text=True)
             assert bad.returncode and "invalid relocation footprint" in bad.stderr + bad.stdout
+        # POP RCX instead of RBX balances the stack but loses the saved
+        # value in this function and in its caller.
+        assert raw.count(b"\x5b\xc3") == 1
+        image.write_bytes(raw.replace(b"\x5b\xc3", b"\x59\xc3"))
+        changed = replay(bias)
+        assert changed["frame"]["through_return"]["ClosedForProperty"] == 5
+        assert changed["frame"]["callee_saved"]["ClosedForProperty"] == 3
+        assert {r["symbols"][0] for r in changed["entries"]
+                if "frame" in r and not r["frame"]["callee_saved"]} == {"call_scan", "outer_scan"}
+        assert summarize_linked(report, root, image, [])["LinkedBinaryClosed"] == 5
         body = bytes.fromhex(leaf["text"])
         assert raw.count(body) == 1
         # Reverse the MOV direction, preserving the symbol and extent.
@@ -207,6 +223,109 @@ unknown_target:
     assert changed["frame"]["through_return"]["ClosedForProperty"] == 5
 
 
+def check_copies(root):
+    """An unsized dispatch jumps ahead to an aliased forward entry."""
+    source = root / "copies.s"
+    source.write_text("""
+.text
+.globl choose, stream, alternate
+.type choose,@function
+choose:
+    mov %rdi,%rax
+    sub %rsi,%rax
+    cmp %rdx,%rax
+    jae .Lstream
+    mov %rdx,%rcx
+    lea -1(%rdi,%rdx),%rdi
+    lea -1(%rsi,%rdx),%rsi
+    std
+    rep movsb
+    cld
+    lea 1(%rdi),%rax
+    ret
+.type stream,@function
+.type alternate,@function
+stream:
+alternate:
+.Lstream:
+    mov %rdi,%rax
+    cmp $8,%rdx
+    jb .Lwide
+    test $7,%edi
+    je .Lwide
+.Lalign:
+    movsb
+    dec %rdx
+    test $7,%edi
+    jne .Lalign
+.Lwide:
+    mov %rdx,%rcx
+    shr $3,%rcx
+    rep movsq
+    and $7,%edx
+    je .Lret
+.Lbytes:
+    movsb
+    dec %edx
+    jne .Lbytes
+.Lret:
+    ret
+.size stream, .-stream
+.data
+.quad choose
+""")
+    # A same-named scalar definition cannot earn a read-only pair for a copy.
+    snapshot = root / "copy-ir"
+    snapshot.mkdir()
+    (snapshot / "choose.ll").write_text("define i32 @choose() {\nentry:\n  ret i32 1\n}\n")
+    image, report = root / "copies", root / "copies.json"
+    solve = HERE.parents[2] / ".lake/build/bin/klean-solve"
+
+    def replay(bias):
+        subprocess.run([solve, "asm", "--linked", image, "--load-bias", str(bias),
+                        "--ssa-dir", snapshot, "--json", report], check=True)
+        return json.loads(report.read_text())
+
+    for mode, bias in [("-no-pie", 0), ("-shared", 0x400000)]:
+        subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", mode,
+                        "-Wl,-Bsymbolic,-e,choose", source, "-o", image], check=True)
+        result = replay(bias)
+        dispatch, forward = result["entries"]
+        assert forward["symbols"] == ["alternate", "stream"]
+        assert forward["copy"]["kind"] == "forward"
+        assert dispatch["copy"]["kind"] == "move"
+        assert dispatch["copy"]["target"] == forward["runtime_pc"] == forward["address"] + bias
+        assert result["copy"]["forward"]["ClosedForProperty"] == 1
+        assert result["copy"]["move"]["ClosedForProperty"] == 1
+        assert result["LinkedBinaryClosed"] == 2 and result["paired_entries"] == 0
+        assert summarize_linked(report, root, image, [])["LinkedBinaryClosed"] == 2
+        raw = image.read_bytes()
+        if bias:
+            original = report.read_bytes()
+            assert replay(bias) == result and report.read_bytes() == original
+            # The summary must not credit a move with an orphaned target.
+            dispatch["copy"]["target"] += 1
+            report.write_text(json.dumps(result))
+            try:
+                summarize_linked(report, root, image, [])
+            except ValueError as err:
+                assert "missing forward copy target" in str(err)
+            else:
+                raise AssertionError("accepted an unmatched copy target")
+        # Moving the JAE one byte into the target loses just the dispatch.
+        branch = bytes.fromhex(dispatch["copy"]["chunks"][3])
+        assert branch[0] == 0x73 and raw.count(branch) == 1
+        image.write_bytes(raw.replace(branch, bytes([0x73, branch[1] + 1])))
+        changed = replay(bias)
+        assert changed["LinkedBinaryClosed"] == 1
+        assert changed["copy"]["move"]["ClosedForProperty"] == 0
+        # REP STOSQ has the same width but cannot discharge either copy.
+        wide = bytes.fromhex("f348a5")
+        assert raw.count(wide) == 1
+        image.write_bytes(raw.replace(wide, bytes.fromhex("f348ab")))
+        assert replay(bias)["LinkedBinaryClosed"] == 0
+
+
 def check_values(root):
     """A syscall number and a narrow return have separate observations."""
     source = root / "value.c"
@@ -214,6 +333,12 @@ def check_values(root):
 long transfer(int x) {
     long result;
     __asm__ volatile ("syscall" : "=a"(result) : "a"(12345L), "D"((long)x)
+                      : "rcx", "r11", "memory");
+    return result;
+}
+long reordered(void) {
+    long result;
+    __asm__ volatile ("syscall" : "=a"(result) : "D"(24679L), "0"(24680L)
                       : "rcx", "r11", "memory");
     return result;
 }
@@ -257,33 +382,87 @@ cleared:
                         "--load-bias", str(bias), "--ssa-dir", ir, "--json", report], check=True)
         result = json.loads(report.read_text())
         by_name = {r["symbols"][0]: r for r in result["entries"]}
-        assert result["LinkedBinaryClosed"] == 5 and len(by_name) == 7
+        assert result["LinkedBinaryClosed"] == 6 and len(by_name) == 8
         assert by_name["unfixed"]["frame"]["syscall_cut"]
+        assert not by_name["unfixed"]["frame"]["callee_saved"]
         assert "frame" not in by_name["spill"]
         forward = by_name["forward"]["boundary"]
         assert forward["kind"] == "tail" and forward["ssa"]["site"]["callee"] == "destination"
         assert forward["value"] == by_name["destination"]["address"] + bias
-        assert result["boundary"]["syscall"]["ClosedForProperty"] == 2
+        assert result["boundary"]["syscall"]["ClosedForProperty"] == 3
         assert result["boundary"]["ret"]["ClosedForProperty"] == 1
         assert by_name["answer"]["boundary"]["value"] == 2**32 - 7
         assert "ssa" in by_name["answer"]["boundary"]
         assert by_name["cleared"]["boundary"]["value"] == 0
         assert "boundary" not in by_name["unfixed"] and "boundary" not in by_name["spill"]
-        return result, by_name["transfer"]["boundary"]
+        return result, by_name["transfer"]["boundary"], by_name["reordered"]["boundary"]
 
     for mode, bias in [("-no-pie", 0), ("-shared", 0x400000)]:
         subprocess.run([*cc, "-nostdlib", mode, "-Wl,-e,transfer", source, asm, "-o", image], check=True)
-        result, entry = replay(bias)
+        result, entry, other = replay(bias)
         assert entry["value"] == 12345 and entry["ssa"]["site"]["text"] == "syscall"
-        assert result["paired_entries"] == 3
-        # A changed immediate still proves the binary property but loses SSA agreement.
+        assert other["value"] == 24680 and other["ssa"]["site"]["operands"] == ["i64 24679", "i64 24680"]
+        for slot, obs in enumerate([entry, other]):
+            assert obs["ssa"]["number_operand"] == slot
+            assert obs["ssa"]["theorem"] == "Solver.Certificate.LinkedValue.pairedNumber"
+        assert result["paired_entries"] == 4
+        # Both binary observations survive the mutation. Matching the first
+        # argument is insufficient when output zero is tied to input one.
         raw = image.read_bytes()
-        body = bytes.fromhex("".join(entry["chunks"]))
-        assert raw.count(body) == 1 and body.count(b"\x39\x30\x00\x00") == 1
-        image.write_bytes(raw.replace(body, body.replace(b"\x39\x30", b"\x38\x30")))
-        result, entry = replay(bias)
+        for obs in [entry, other]:
+            body = bytes.fromhex("".join(obs["chunks"]))
+            imm = obs["value"].to_bytes(4, "little")
+            assert raw.count(body) == 1 and body.count(imm) == 1
+            raw = raw.replace(body, body.replace(imm, (obs["value"] - 1).to_bytes(4, "little")))
+        image.write_bytes(raw)
+        result, entry, other = replay(bias)
         assert entry["value"] == 12344 and "ssa" not in entry
+        assert other["value"] == 24679 and "ssa" not in other
         assert result["paired_entries"] == 2
+
+
+def check_scc(work, result):
+    props = result["scc"]["properties"]
+    callers = str(HERE / "callers.c")
+    for key, expected in {
+        "read_only": {"forwarded"},
+        "step_bounds": {"forwarded", "read_clear", "clear_read"},
+        "defined_stores": {"read_clear", "clear_read"},
+        "access_order": {"read_clear"},
+    }.items():
+        prop = props[key]
+        assert prop["tiers"]["Extracted"] == result["functions"]
+        assert prop["tiers"]["callers_with_imports"] == len(expected)
+        assert {r["name"] for r in prop["scc_only"] if r["unit"] == callers} == expected
+        assert prop["both"] + len(prop["local_only"]) == result["ssa"][key]["tiers"]["ClosedForProperty"]
+        assert prop["both"] + len(prop["scc_only"]) == prop["tiers"]["ClosedForProperty"]
+
+    graph = json.loads((work / "scc-memory.json").read_text())
+    inventory = {(r["unit"], r["name"], r["implementation"]): (r["unit"], r["name"])
+                 for r in graph["rows"]}
+    support = next(r for r in graph["rows"] if r["name"] == "read_byte")
+    root = next(r for r in graph["rows"] if r["name"] == "copy_byte")
+    local = {"access_order": {(root["unit"], root["name"]): root["definition_sha256"]}}
+    caller = next(r for r in graph["rows"] if r["name"] == "read_clear")
+    assert not support["access_order"]["relevant"]
+    assert props["access_order"]["tiers"]["supporting_bodies"] == 2
+    summarize_scc(graph, inventory, local, ["access_order"])
+    # Keep the total number of rows fixed while breaking their identity,
+    # replay status or the distinction between roots and supporting bodies.
+    for record, field, value in [(support, "implementation", "stale"),
+                                 (root, "definition_sha256", "changed"),
+                                 (caller["sites"][0], "targets", []),
+                                 (graph["stats"], "replayed", False),
+                                 (support["access_order"], "relevant", True)]:
+        original = record[field]
+        record[field] = value
+        try:
+            summarize_scc(graph, inventory, local, ["access_order"])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted altered SCC {field}")
+        record[field] = original
 
 
 def main():
@@ -292,12 +471,13 @@ def main():
         check_build_paths(build)
         check_linked(build)
         check_values(build)
+        check_copies(build)
         work = build / "run"
-        src = HERE / "fixture.c"
         args = ["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2", "-g",
-                "-fno-discard-value-names", "-c", str(src), "-o", "fixture.o"]
+                "-fno-discard-value-names", "-c"]
         (build / "compile_commands.json").write_text(json.dumps([
-            dict(directory=str(build), file=str(src), arguments=args)]))
+            dict(directory=str(build), file=str(src), arguments=[*args, str(src), "-o", src.stem + ".o"])
+            for src in (HERE / "fixture.c", HERE / "callers.c")]))
         pack = build / "fixture.toml"
         pack.write_text('''ssa = ["read_only", "step_bounds", "defined_stores", "access_order"]
 [buffers.read_byte]
@@ -306,7 +486,8 @@ def main():
 "arg:0" = [1, 0, 1]
 ''')
         result = run(build, work, build / "lock", pack)
-        assert result["functions"] == 10
+        assert result["functions"] == 14
+        check_scc(work, result)
         assert result["cutpoints"]["StepBound"]["ClosedForProperty"] == 6
         assert result["cutpoints"]["AccessOrder"]["ClosedForProperty"] == 2
         ordered = {r["name"] for r in rows(work / "cutpoints.jsonl") if "AccessOrder" in r["plans"]}
@@ -338,14 +519,17 @@ def main():
             if key == "defined_stores":
                 assert gaps["store_count"] == "call or external effect"
         asm = result["assembly"]
-        assert asm["sites"] == asm["MissingBinaryBinding"] == 2
+        assert asm["sites"] == asm["MissingBinaryBinding"] == 3
+        load, = (row for row in rows(work / "asm-index.jsonl") if row["function"] == "thread_word")
+        assert load["category"] == "x86lean" and load["machine_effect"] == load["instruction"] + "Machine"
+        assert asm["machine"]["by_instruction"][load["instruction"]] == 1
         assert asm["contracts"]["syscall"] == {"x86System": 1}
         syscall, = (edge for row in rows(work / "asm-index.jsonl") for edge in row.get("cfg", [])
                     if edge.get("platform") == "syscall")
         assert syscall["number_operand"] == 0 and syscall["number_certificate"]
         assert syscall["register_binding"] == syscall["handler"] == syscall["return_path"] == "external"
-        assert asm["tiers"]["LocallyCertified"] == 2
-        assert asm["tiers"]["ConditionallyMachineVerified"] == 1
+        assert asm["tiers"]["LocallyCertified"] == 3
+        assert asm["tiers"]["ConditionallyMachineVerified"] == 2
         assert asm["tiers"]["ClosedForProperty"] == 0
         print("musl smoke passed")
 

@@ -1,0 +1,110 @@
+import Solver.CallGraph.IndirectTarget
+import Solver.CallGraph.ReadOnly
+import Solver.EndToEnd.LinkedPointer
+
+/-! Three immutable slots, two distinct implementations. Use the linked entry
+addresses as graph keys so the symbolic call and the physical load can share
+one ordered table. The linked execution covers the landing instruction only. -/
+namespace IndirectArray
+open Solver.Core Solver.CallGraph Klean.Llvm
+open Solver.Binary.Artifact Solver.Machine.Image
+open Solver.EndToEnd.LinkedBlock Solver.EndToEnd.LinkedPointer
+
+-- Nonzero upper halves exercise the full width of the pointer loads.
+private def leftPC : Nat := 0x100001000
+private def rightPC : Nat := leftPC + 4
+
+private def table : Table := ⟨[leftPC, rightPC, leftPC], [], [leftPC, rightPC]⟩
+
+private def graph : Graph := .fork leftPC
+  (.leaf 0 ⟨0, 1, 0, [], [.known 0 table], []⟩)
+  (.fork rightPC (.leaf leftPC ⟨1, 0, 0, [], [], []⟩) (.leaf rightPC ⟨2, 0, 0, [], [], []⟩))
+
+private def handler (name : String) : Fn :=
+  { name, params := [], ret := .void, blocks := [⟨"entry", [], .ret none⟩] }
+
+private def caller : Fn :=
+  let call : Call := { callee := .indirect (.reg "fp"), args := [], ret := none }
+  { name := "dispatch", params := [("fp", .ptr)], ret := .void,
+    blocks := [⟨"entry", [⟨none, .call call⟩], .ret none⟩] }
+
+private def program (slots : List Nat) : ReadOnly.Image := .fork leftPC
+  (.leaf 0 ⟨0, caller, [("%fp", slots)]⟩)
+  (.fork rightPC (.leaf leftPC ⟨1, handler "left", []⟩) (.leaf rightPC ⟨2, handler "right", []⟩))
+
+example : ReadOnly.Verified (program table.initial) :=
+  ReadOnly.verified (g := graph) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+
+-- Dropping a destination fails coverage. Deduplicating the ordered import
+-- keeps both destinations but loses a valid selector.
+example : ({ table with targets := [leftPC] }).check = false := by decide +kernel
+example : ReadOnly.checkPart graph (program table.targets) (program table.targets) = false := by
+  decide +kernel
+
+-- ELF64 ET_EXEC with two RX landing instructions and a separate read-only array.
+private def segment (flags off base size : Nat) : Nat :=
+  1 + (flags <<< 32) + (off <<< 64) + (base <<< 128) + (base <<< 192) +
+    (size <<< 256) + (size <<< 320) + (1 <<< 384)
+
+private def file : File :=
+  let elf := 0x00010102464c457f + (2 <<< 128) + (62 <<< 144) + (1 <<< 160) +
+    (leftPC <<< 192) + (64 <<< 256) + (64 <<< 416) + (56 <<< 432) + (2 <<< 448)
+  let entries := 0x100001000 + (0x100001004 <<< 64) + (0x100001000 <<< 128)
+  ⟨208, .leaf (elf + (segment 5 176 leftPC 8 <<< (8 * 64)) +
+    (segment 4 184 0x100002000 24 <<< (8 * 120)) +
+    (0xfa1e0ff3fa1e0ff3 <<< (8 * 176)) + (entries <<< (8 * 184)))⟩
+
+private def text : Mapping := ⟨176, 8, leftPC, 8, false⟩
+private def data : Mapping := ⟨184, 24, 0x100002000, 24, false⟩
+private def img : Image := ⟨leftPC, [text.segment file, data.segment file false]⟩
+
+private theorem parsed : parse file.bytes false = some img := by
+  unfold img
+  apply File.parsed (off := 64) (stride := 56) (count := 2)
+  · decide +kernel
+  · simp only [headers, header, File.le_eq, File.length] <;> rfl
+  · simp only [Solver.Machine.Image.check, List.all_cons, List.all_nil, text, data,
+      Mapping.segment, File.segment_size]
+    decide +kernel
+
+private def slot (k : Nat) := data.base + 8 * k
+private def row (k pc : Nat) : Solver.EndToEnd.LinkedPointer.Row := ⟨slot k, pc, [], 0, 0⟩
+
+private theorem receipt {k pc : Nat} (hit : table.initial[k]? = some pc) :
+    Receipt file img (row k pc) := by
+  apply batch (data := data) (text := text) (exec := false) (rows := table.initial.mapIdx row)
+    parsed (by decide +kernel) (.tail _ (.head _)) (by decide +kernel) (.head _)
+    (by decide +kernel)
+  apply List.mem_of_getElem? (i := k)
+  rw [List.getElem?_mapIdx, hit]
+  rfl
+
+-- Slot 1 cannot select the other valid handler. Slot 3 is past the array.
+example : inspect file data text (row 1 leftPC) = false := by decide +kernel
+example : inspect file data text (row 3 leftPC) = false := by decide +kernel
+
+private def read {p : Platform} (s : State p) (k : Nat) : Nat :=
+  (pointer (slot k)).load s.memory 0
+
+-- Whichever slot starts execution, the landing step preserves the whole
+-- array. A fresh in-bounds selection at any reachable cut stays in the graph.
+example {p : Platform} (s : State p) (i : CpuId) (prior : X86.Mem)
+    {k pc : Nat} (hit : table.initial[k]? = some pc) :
+    let init := start (store img prior) (slot k) s i [landing]
+    Lands init i (slot k) pc ∧
+    ∀ u, Reachable (machine p i true) init u →
+      ∀ j, j < table.initial.length → read u j ∈ table.targets := by
+  intro init
+  have land : Lands init i (slot k) pc := (((receipt hit).2 prior).2.2 p s i).1
+  have bound : Binding (machine p i true) init table read (fun _ _ => False) := by
+    constructor
+    · intro j target entry
+      exact ((receipt entry).2 prior).2.1
+    · intro u l v j reach step _
+      have same : v.memory = u.memory := land.1.stepGuar u l v reach step
+      exact .inl (congrArg (fun m => (pointer (slot j)).load m 0) same)
+  refine ⟨land, fun u reach j lt => ?_⟩
+  apply included (actual := fun v => some (read v j)) (by decide +kernel) bound _ u _ reach rfl
+  exact fun _ _ _ eq => ⟨j, lt, Option.some.inj eq⟩
+
+end IndirectArray

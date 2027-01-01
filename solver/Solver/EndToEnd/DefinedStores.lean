@@ -43,12 +43,12 @@ def check (fn : Fn) (ns : Sources) : Bool :=
   fn.blocks.any (fun b => b.label == "entry") &&
   fn.blocks.all fun b => localTerm b.term && b.body.all (checkStmt ns)
 
-private def Clean (ns : Sources) (r : Rt) : Prop :=
+def Clean (ns : Sources) (r : Rt) : Prop :=
   ∀ x ∈ r.regs, x.1 ∈ ns.keys → x.2 ≠ .poison
 
 variable {ns : Sources} {r t : Rt}
 
-private theorem value (h : Clean ns r) {v : Val} (ok : source ns v = true) (w : Nat) :
+theorem value (h : Clean ns r) {v : Val} (ok : source ns v = true) (w : Nat) :
     evalScalar r w v ≠ some .poison := by
   cases v <;> simp [evalScalar, source] at *
   · rename_i n
@@ -61,7 +61,7 @@ private theorem value (h : Clean ns r) {v : Val} (ok : source ns v = true) (w : 
         simp at e
         exact e.symm ▸ ok) eq
 
-private theorem bindClean {name : Option String} {v : Scalar} (h : Clean ns r)
+theorem bindClean {name : Option String} {v : Scalar} (h : Clean ns r)
     (ok : name.any ns.keys.contains = true → v ≠ .poison) :
     Clean ns (r.bindResult name v) := by
   cases name with
@@ -114,7 +114,7 @@ def ReadStep (ns : Sources) (f : Frame) (after : Control) : Prop :=
   | st :: _, .running g => LoadResult ns st g.rt
   | _, _ => True
 
-private theorem loaded {name : Option String} {ty ptr align} {v : Scalar}
+theorem loaded {name : Option String} {ty ptr align} {v : Scalar}
     (h : Clean ns r) (ok : checkStmt ns ⟨name, .load ty ptr align⟩ = true)
     (read : LoadResult ns ⟨name, .load ty ptr align⟩ (r.bindResult name v)) :
     Clean ns (r.bindResult name v) := by
@@ -127,7 +127,7 @@ private theorem loaded {name : Option String} {ty ptr align} {v : Scalar}
     have result := read enabled (by simpa using key)
     simpa [Rt.get, Rt.bindResult, Rt.set] using result
 
-private theorem internalClean {st : Stmt} (h : Clean ns r) (ok : checkStmt ns st = true)
+theorem internalClean {st : Stmt} (h : Clean ns r) (ok : checkStmt ns st = true)
     (step : applyInstr r st.result st.body = some t) (read : LoadResult ns st t) : Clean ns t := by
   obtain ⟨name, i⟩ := st
   cases key : name.any ns.keys.contains with
@@ -334,7 +334,7 @@ def contract (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId)
     (Hardware.Handle p d b) c s l t → ∀ a, t.memorySys.poison a = true → s.memorySys.poison a = true
   traceSafe _ := True
 
-private theorem marks (safe : NoPoison (s.cpus c).control) :
+theorem marks (safe : NoPoison (s.cpus c).control) :
     (contract p d b c fn).guarantee s t := by
   intro label cpu a
   cases cpu with

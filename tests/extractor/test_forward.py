@@ -77,7 +77,8 @@ read:
     def test_scalar_overloads(self):
         call = dict(op="call", callee="llvm.bswap.i32", indirect=False)
         for op in ("ctlz", "cttz", "ctpop", "bitreverse", "bswap", "fshl", "fshr",
-                   "umin", "umax", "smin", "smax", "abs"):
+                   "umin", "umax", "smin", "smax", "abs",
+                   "uadd.sat", "usub.sat", "sadd.sat", "ssub.sat"):
             self.assertTrue(forward.intrinsic(call | dict(callee=f"llvm.{op}.i32")))
         for name in ("llvm.bswap.i8", "llvm.ctpop.i0", "llvm.abs.i032", "llvm.ctpop.v4i32",
                      "llvm.fshl.i32.extra", "llvm.uadd.with.overflow.i32", "external"):

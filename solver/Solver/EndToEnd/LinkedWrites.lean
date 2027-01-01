@@ -277,11 +277,13 @@ structure Row where
   pc : Nat
   body : Control.Body
   stores : List Nat
+  /-- Size of the function symbol. The checked body is a prefix of it. -/
+  extent : Nat
 
 def inspect (f : File) (text : Mapping) (r : Row) : Bool :=
   let n := r.body.flatten.length
-  decide (text.base ≤ r.pc ∧ r.pc + n ≤ text.base + text.len) &&
-    f.function r.table r.symbol r.pc n &&
+  decide (text.base ≤ r.pc ∧ r.pc + n ≤ text.base + text.len) && decide (n ≤ r.extent) &&
+    f.function r.table r.symbol r.pc r.extent &&
     f.slice (text.off + (r.pc - text.base)) n == r.body.flatten &&
     (propose r.pc r.body).any fun xs =>
       checkPlan xs && !(widths xs).isEmpty && widths xs == r.stores &&
@@ -290,7 +292,8 @@ def inspect (f : File) (text : Mapping) (r : Row) : Bool :=
 def Receipt (f : File) (img : Image) (r : Row) : Prop :=
   let code := layout r.pc r.body
   let pc := BitVec.ofNat 64 r.pc
-  parse f.bytes false = some img ∧ f.function r.table r.symbol r.pc r.body.flatten.length = true ∧
+  parse f.bytes false = some img ∧ f.function r.table r.symbol r.pc r.extent = true ∧
+  r.body.flatten.length ≤ r.extent ∧
   ∃ xs, checkPlan xs = true ∧ widths xs = r.stores ∧ widths xs ≠ [] ∧ lift code = some (graph pc xs) ∧
     ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
       s.memory = load img before →
@@ -307,8 +310,8 @@ theorem replay {f : File} {img : Image} {text : Mapping} {r : Row}
     Receipt f img r := by
   simp only [inspect, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Option.any_eq_true,
     Bool.not_eq_true', List.isEmpty_eq_false_iff] at ok
-  obtain ⟨⟨⟨extent, sym⟩, bytes⟩, xs, _, ⟨⟨⟨ck, writes⟩, eq⟩, lifted⟩⟩ := ok
-  refine ⟨parsed, sym, xs, ck, eq, writes, lifted, ?_⟩
+  obtain ⟨⟨⟨⟨extent, prefixed⟩, sym⟩, bytes⟩, xs, _, ⟨⟨⟨ck, writes⟩, eq⟩, lifted⟩⟩ := ok
+  refine ⟨parsed, sym, prefixed, xs, ck, eq, writes, lifted, ?_⟩
   intro before p s loaded
   have bound : Bound (layout r.pc r.body) s.memory := by
     rw [loaded]

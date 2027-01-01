@@ -24,7 +24,7 @@ inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,943 | 2,943 | 2,943 |
-| [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 381 | 381 | 381 |
+| [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
@@ -118,16 +118,14 @@ correspondence. No SSA or inline site receives credit from a matching name.
 
 ### Linked scalar store footprints
 
-The same executable yielded **381** complete straight-line ranges with
-scalar or stack writes, 314 ending in RET and 67 in a direct JMP. Replaying
-the checker from `2e34e08e` on the same partition yielded 354 eligible
-ranges, one more than the previous measurement. All 354 retain their bytes
-and ordered store widths. The 27 additional ranges contain 28 PUSH and
-28 register POP instructions. Three also write through explicit memory
-operands. None receives credit for write exclusion.
+The same executable yielded **414** straight-line ranges with scalar or
+stack writes through the first RET or direct JMP, 316 ending in RET and 98 in
+a direct JMP. Of these, 381 cover the whole symbol and 33 stop before it ends.
+A shorter receipt records the symbol size as `extent`, and its theorem says
+nothing about the bytes after the transfer.
 
-The 2,845 instructions include 872 stores (54 byte, 29 word, 211 doubleword
-and 578 quadword). There are 193 ranges with multiple stores. PUSH reads
+The 3,177 instructions include 1,012 stores (57 byte, 30 word, 216 doubleword
+and 709 quadword). There are 219 ranges with multiple stores. PUSH reads
 its operand before decrementing the stack pointer and writes at the new
 address. A register POP reads the current store without writing memory.
 Arithmetic and logic updates read the destination from the current store.
@@ -136,7 +134,7 @@ contribute no writes. Memory-destination POP and LOCK-prefixed updates
 remain outside this check.
 
 [LinkedWrites.replay](../solver/Solver/EndToEnd/LinkedWrites.lean) checks
-the function extent, executable mapping and every byte against the ELF
+the symbol size, executable mapping and every checked byte against the ELF
 literal. The shared decoder must lift the entire partition to the proposed
 instruction chain. From a live CPU at entry, the proof constructs a trace
 through the terminal instruction on the byte machine. The step contract

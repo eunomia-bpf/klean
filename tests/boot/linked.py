@@ -113,14 +113,17 @@ def main():
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
         writes = report["writes"]
-        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=7,
-                                       ConditionallyMachineVerified=7, ClosedForProperty=7)
-        assert writes["store_widths"] == {"1": 7, "2": 4, "4": 5, "8": 6}
+        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=8,
+                                       ConditionallyMachineVerified=8, ClosedForProperty=8)
+        assert writes["store_widths"] == {"1": 7, "2": 4, "4": 5, "8": 7}
         stores = [json.loads(line) for line in (out / "writes.jsonl").read_text().splitlines()]
         assert {r["symbols"][0]: r["stores"] for r in stores} == {
             "write": [8], "multi": [1, 2, 4], "byte_store": [1],
             "arithmetic": [8, 4, 2, 1, 1], "logic": [8, 4, 2, 1, 1, 4, 8],
-            "stack": [8, 1, 2], "stack_mem": [8, 4]}
+            "stack": [8, 1, 2], "stack_mem": [8, 4], "trailing": [8]}
+        # Only the prefix through the first return is covered, under the real symbol size.
+        tail, = (r for r in stores if "extent" in r)
+        assert tail["symbols"] == ["trailing"] and tail["extent"] == tail["size"] + 1
         # A same-size change to the store displacement invalidates the original proof.
         off = next(r["offset"] for r in stores if r["symbols"] == ["write"])
         modified = image.copy()
@@ -138,7 +141,7 @@ def main():
         other = next(r for r in stores if r["symbols"] == ["multi"])
         assert marked["symbol"] != other["symbol"] and marked["stores"] == [8]
 
-        def row_claim(row, *, stores=None, symbol=None):
+        def row_claim(row, *, stores=None, symbol=None, extent=None):
             raw = bytes.fromhex(row["bytes"])
             body, pos = [], 0
             for width in row["widths"]:
@@ -146,13 +149,16 @@ def main():
                 pos += width
             assert pos == len(raw)
             claim = dict(table=row["table"], symbol=row["symbol"],
-                         pc=int(row["pc"], 16), body=body, stores=row["stores"])
+                         pc=int(row["pc"], 16), body=body, stores=row["stores"],
+                         extent=row.get("extent", row["size"]))
             if stores is not None:
                 claim["stores"] = stores
             if symbol is not None:
                 claim["symbol"] = symbol
+            if extent is not None:
+                claim["extent"] = extent
             return (f"\u27e8{claim['table']}, {claim['symbol']}, {claim['pc']}, "
-                    f"{claim['body']}, {claim['stores']}\u27e9")
+                    f"{claim['body']}, {claim['stores']}, {claim['extent']}\u27e9")
 
         def stale_claim(name, row, claim, proposition):
             path = work / f"{name}.lean"
@@ -168,6 +174,8 @@ def main():
         stale_claim("StaleWidth", marked, row_claim(marked, stores=[4]), "stores := [4]")
         stale_claim("StaleSymbol", marked, row_claim(marked, symbol=other["symbol"]),
                     f"symbol := {other['symbol']}")
+        stale_claim("StaleExtent", tail, row_claim(tail, extent=tail["size"]),
+                    f"extent := {tail['size']}")
         stack = next(r for r in stores if r["symbols"] == ["stack"])
         stale_claim("ReorderedPush", stack, row_claim(stack, stores=[2, 1, 8]),
                     "stores := [2, 1, 8]")

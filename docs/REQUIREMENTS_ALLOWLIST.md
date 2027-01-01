@@ -391,3 +391,9 @@ Leancc
 ```text
 我说的原话都记进去吗？不要任何地方给我偷偷加戏，我要的是完整的、百分之百尽可能做到的，不要做任何 ad hoc 的事情。然后我们也要尽可能有这个能大规模推广的这个核心的验证 kernel。
 ```
+
+### `K-113` — Ban Ad Hoc in Leancc & Minimize Manual Ad Hoc in Downstream Consumers (`2027-01-01T02:37:27Z`)
+
+```text
+ubpf 也减少手动 adhoc 写？leancc 也是禁止 adhoc
+```

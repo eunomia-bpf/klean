@@ -11,6 +11,7 @@ import addition
 import bitwise
 import extrema
 import equality_guard
+import leading_zeros
 import guard_bounds
 import population
 import subtraction
@@ -403,6 +404,7 @@ if __name__ == "__main__":
     bitwise.main()
     extrema.main()
     equality_guard.main()
+    leading_zeros.main()
     guard_bounds.main()
     population.main()
     subtraction.main()

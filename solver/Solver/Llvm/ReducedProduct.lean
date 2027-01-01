@@ -833,6 +833,39 @@ theorem signExtend_sound {b : Bound} (h : fit x b) (fw tw : Nat) :
 
 abbrev totalScalar := ScalarOp.preservesWords
 
+private def leadingZeros (w x : Nat) : Nat :=
+  if x = 0 then w else w - 1 - x.log2
+
+private theorem leadingZeros_anti (w : Nat) (h : x ≤ y) :
+    leadingZeros w y ≤ leadingZeros w x := by
+  by_cases hx : x = 0
+  · subst x
+    simp only [leadingZeros, ↓reduceIte]
+    split <;> omega
+  have hy : y ≠ 0 := by omega
+  have le := (Nat.le_log2 hy).mpr (Nat.le_trans (Nat.log2_self_le hx) h)
+  simp only [leadingZeros, hx, hy, ↓reduceIte]
+  omega
+
+/-- Leading zeros decrease as the masked input increases. Zero contributes
+the full width only when the call defines its result there. -/
+def Span.leadingZeros (s : Span) (w : Nat) : Span :=
+  ⟨Reduced.leadingZeros w s.hi, Reduced.leadingZeros w s.lo⟩
+
+theorem Span.leadingZeros_sound {s : Span} {flag : Int} {v : Scalar}
+    (hx : s.has (maskU w x)) (ok : flag = 0 ∨ flag = 1 ∧ 0 < s.lo)
+    (run : BitCount.leading.eval w [.word x, .word (mask w flag)] = some v) :
+    ∃ n, v = .word n ∧ (s.leadingZeros w).has n := by
+  refine ⟨Reduced.leadingZeros w (maskU w x), ?_,
+    leadingZeros_anti w hx.2, leadingZeros_anti w hx.1⟩
+  by_cases hz : maskU w x = 0
+  · have hf : flag = 0 := ok.resolve_right fun h =>
+      (Nat.ne_of_gt (Nat.lt_of_lt_of_le h.2 hx.1)) hz
+    simp [BitCount.eval, guard, hz, hf, mask] at run
+    simp [Reduced.leadingZeros, hz, ← run]
+  · simp [BitCount.eval, guard, failure, hz, Option.bind_eq_some_iff] at run
+    simp [Reduced.leadingZeros, hz, ← run.2]
+
 /-- Unsigned minimum and maximum are monotone in both masked operands. -/
 def Span.limit (high : Bool) (a b : Span) : Span :=
   if high then ⟨max a.lo b.lo, max a.hi b.hi⟩ else ⟨min a.lo b.lo, min a.hi b.hi⟩
@@ -897,6 +930,12 @@ theorem Span.population_sound {b : Bound} (w : Nat) (hx : fit x b) :
 
 def scalarTransfer (e : Env) (w : Nat) (op : ScalarOp) (args : List Val) : Value :=
   match op, args with
+  | .count .leading, [u, .int _ flag] => do
+    let a ← read e w u
+    let s := clip w a
+    guard (flag = 0 ∨ flag = 1 ∧ 0 < s.lo)
+    return some (s.leadingZeros w)
+  | .count .leading, _ => none
   | .limit signed high, [u, v] => do
     let a ← read e w u
     let b ← read e w v
@@ -1094,6 +1133,18 @@ theorem scalarTransfer_sound {op : ScalarOp} {args : List Val} {xs : List Scalar
     ∃ x, v = .word x ∧ fit x b := by
   unfold scalarTransfer at fact
   split at fact
+  · rename_i _ bits flag
+    simp [guard, failure, Option.bind_eq_some_iff] at fact
+    obtain ⟨_, hu, ok, rfl⟩ := fact
+    obtain ⟨_, eu, fu⟩ := operand h hu
+    have ef : evalScalar r w (.int bits flag) = some (.word (mask w flag)) := rfl
+    simp [List.mapM_cons, eu, ef] at inputs
+    subst xs
+    refine Span.leadingZeros_sound (clip_sound fu w) ?_ run
+    by_cases hf : flag = 0
+    · exact .inl hf
+    · exact .inr ⟨(ok hf).1, Nat.pos_of_ne_zero (ok hf).2⟩
+  · contradiction
   · rename_i signed high _ _
     simp [Option.bind_eq_some_iff] at fact
     obtain ⟨_, hu, _, hv, rfl⟩ := fact

@@ -60,6 +60,8 @@ class Span:
 
 
 WORD = Span()
+# ctlz may produce poison on zero, so it is not a total intrinsic.
+LEADING_ZERO = re.compile(r"llvm\.ctlz\.i([1-9]\d*)")
 TOTAL_INTRINSIC = re.compile(r"llvm\.(fsh[lr]|[us]m(?:in|ax)|[us](?:add|sub)\.sat|ctpop|bitreverse|bswap)\.i([1-9]\d*)")
 SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "ashr", "lshr",
           "udiv", "sdiv", "urem", "srem"}
@@ -213,6 +215,19 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
         name = ins["callee"]
         if name in calls:
             return calls[name].clip(64)
+        leading = LEADING_ZERO.fullmatch(name or "")
+        if leading:
+            args = ins["args"]
+            if len(args) != 2 or args[1] not in ("true", "false", "1", "0"):
+                return None
+            width = int(leading[1])
+            value = read(env, args[0], width)
+            if value is None:
+                return None
+            s = value.clip(width)
+            if args[1] in ("true", "1") and s.lo == 0:
+                return None
+            return Span(width - s.hi.bit_length(), width - s.lo.bit_length())
         intrinsic = TOTAL_INTRINSIC.fullmatch(name or "")
         if intrinsic:
             width = int(intrinsic[2])
@@ -371,7 +386,8 @@ def live_inputs(blocks):
     for label, body in blocks.items():
         for ins in body:
             uses = [ins.get(k) for k in ("lhs", "rhs", "v", "base", "cond")]
-            if ins["op"] == "call" and TOTAL_INTRINSIC.fullmatch(ins["callee"] or ""):
+            if ins["op"] == "call" and (TOTAL_INTRINSIC.fullmatch(ins["callee"] or "") or
+                                        LEADING_ZERO.fullmatch(ins["callee"] or "")):
                 uses.extend(ins["args"])
             if ins["op"] == "select":
                 uses.extend((ins["t"], ins["f"]))

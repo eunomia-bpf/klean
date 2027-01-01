@@ -243,6 +243,7 @@ def replay(elf, work, *, ports_only=False):
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
         print("import Solver.EndToEnd.LinkedBound\nimport Solver.EndToEnd.LinkedGraph\n"
+              "import Solver.EndToEnd.LinkedInterleave\n"
               "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
         for line in result.splitlines():
@@ -294,6 +295,13 @@ def replay(elf, work, *, ports_only=False):
                 print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{bound} do "
                       'throwError "axiom audit failed"', file=out)
                 extra = dict(bound_theorem=bound, steps=len(parts))
+            if linear:
+                selected = f"{name}_selected"
+                print(f"theorem {selected} : LinkedBlock.SelectedBounded {pc} {chunks} := "
+                      f"{name}.selectedBounded", file=out)
+                print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{selected} do "
+                      'throwError "axiom audit failed"', file=out)
+                extra.update(selected_theorem=selected, selected_steps=len(parts))
             end = "return" if parts[-1] == b"\xc3" else "direct_jump"
             payload = len(parts) - 1 - int(parts[0] == bytes.fromhex("f30f1efa"))
             if not linear:
@@ -340,6 +348,12 @@ def replay(elf, work, *, ports_only=False):
         largest=max(steps, default=0),
         tiers=dict(Extracted=len(ranges), LocallyCertified=len(steps),
                    ConditionallyMachineVerified=len(steps), ClosedForProperty=len(steps)))
+    selected = [row["selected_steps"] for row in rows if "selected_steps" in row]
+    report["selected_step_bound"] = dict(
+        property="At most the recorded count of selected CPU steps under interference",
+        largest=max(selected, default=0),
+        tiers=dict(Extracted=len(ranges), LocallyCertified=len(selected),
+                   ConditionallyMachineVerified=len(selected), ClosedForProperty=len(selected)))
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

@@ -131,17 +131,7 @@ import Solver.EndToEnd.PolledReturn
 import Solver.EndToEnd.PolledRoundtrip
 import Solver.EndToEnd.PostedSplit
 import Solver.EndToEnd.PostedBudget
-import Solver.EndToEnd.PostedBudgetPair
-import Solver.EndToEnd.PostedBudgetInterleave
-import Solver.EndToEnd.PostedBudgetResume
-import Solver.EndToEnd.PostedBudgetCost
-import Solver.EndToEnd.PostedBudgetReplay
-import Solver.EndToEnd.PostedRetry
-import Solver.EndToEnd.PostedRetryReturn
 import Solver.EndToEnd.PostedRoundtrip
-import Solver.EndToEnd.RetryReplay
-import Solver.EndToEnd.RetryBoundary
-import Solver.EndToEnd.RetrySteps
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
@@ -345,6 +335,11 @@ open Lean
     ``Solver.EndToEnd.LinkedGraphWrites.verified,
     ``Solver.EndToEnd.LinkedGraphWrites.good_entry,
     ``Solver.EndToEnd.LinkedGraphWrites.replay,
+    ``Solver.EndToEnd.LinkedBlock.Mixed.of_steps,
+    ``Solver.EndToEnd.LinkedBlock.Mixed.steps,
+    ``Solver.EndToEnd.LinkedBlock.Good.mixed,
+    ``Solver.EndToEnd.LinkedBlock.Closed.selectedBounded,
+    ``Solver.EndToEnd.LinkedBlock.Receipt.selectedBounded,
     ``Solver.EndToEnd.LinkedGraph.Node.ascends,
     ``Solver.EndToEnd.LinkedGraph.remaining_step,
     ``Solver.EndToEnd.LinkedGraph.Good.forward_steps,
@@ -596,6 +591,7 @@ open Lean
     ``Solver.EndToEnd.Flow.verified,
     ``Solver.EndToEnd.Flow.Verified.discharge,
     ``Solver.Flow.Edge.verified,
+    ``Solver.EndToEnd.Dispatch.scalarResult,
     ``Solver.EndToEnd.Dispatch.verified,
     ``Solver.EndToEnd.Dispatch.Verified.discharge,
     ``Solver.EndToEnd.Dispatch.verifiedReturning,
@@ -1721,6 +1717,7 @@ run_meta do
     ``Solver.CallGraph.LinkedDispatch.loadAt,
     ``Solver.CallGraph.LinkedDispatch.resolve,
     ``Solver.CallGraph.LinkedDispatch.Resolved.invoke,
+    ``Solver.CallGraph.LinkedDispatch.budgetAt,
     ``Solver.CallGraph.ownership,
     ``Solver.CallGraph.Budget.Code.lookup_image,
     ``Solver.CallGraph.Budget.erasure,

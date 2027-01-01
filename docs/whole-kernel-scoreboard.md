@@ -34,6 +34,7 @@ inline assembly inventories.
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
+| [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
@@ -232,8 +233,19 @@ preserve RIP, control, liveness and every graph instruction window, and
 keep shared memory coherent with the ISA store. A back edge can revisit
 earlier bytes. `LinkedGraph.keeps_poke` proves that a byte store outside
 all windows is permitted. The result closes this restricted property only.
-It gives no bound on interleaved execution and leaves actual handler
+It leaves actual handler
 behavior, runtime patching, address translation and boot reachability open.
+
+For straight-line ranges, `LinkedBlock.Mixed` also records whether each
+transition belongs to the selected CPU, since both kinds carry the same
+label. `LinkedBlock.SelectedBounded` bounds the selected steps by the
+instruction count of the recorded partition for any number of outside steps.
+Below that count the selected CPU can still step; at that count it cannot.
+Lean checked **2,356** such bounds on the same executable, up to 219
+instructions, including 101 prefixes that end before their symbol does.
+Conditional graphs have no such bound. The theorem does not say that the
+selected CPU is ever scheduled and bounds neither outside steps nor elapsed
+time.
 
 ### Linked scalar port exchanges
 
@@ -419,8 +431,8 @@ each instruction and every outgoing edge, including back edges, against
 the emitted function. An overwrite drops the old fact unless the new
 value is proved concrete. The sweep skips bodies with inline assembly,
 unsupported transfers or unresolved aggregate offsets. It gives no credit for
-branches whose selectors depend on unproved results such as a call result or
-a loop-carried phi.
+branches whose selectors depend on unproved results such as an external
+return value or a loop-carried phi.
 
 `View.frameLift_sound` lifts the register invariant to the selected CPU.
 For 1,676 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
@@ -463,11 +475,30 @@ all 1,973 proposals, 243 more than the 1,730 of the previous search, with
 29 more closed. The replay skipped the inventory identity check of the full
 sweep. The tables here use its counts.
 
+#### Scalar intrinsics
+
+`Dispatch.scalarResult` tracks a direct scalar intrinsic when its arguments
+are known words and `ScalarOp.preservesWords` holds. On successful evaluation
+the destination contains a word. This covers population counts, bit and byte
+reversals, funnel shifts, integer minima and maxima, and saturating arithmetic.
+The rule excludes `abs`, `ctlz` and `cttz`, which can produce poison.
+
+A separate Linux 7.4 `minimal-boot` replay with Clang 19.1.7 used 773 IR
+files and 16,979 functions. With the inventory checks enabled, Lean accepted
+all 1,973 previous certificates and 16 more. The closed count rose from
+297 to 298. The other 15 additions still require defined load results.
+
+This replay used a different configuration from the reference build, so the
+tables retain their earlier counts. Its configuration SHA-256 was
+`c474203f1453ca8ce1ccafae3e72f66052110172be3afcf7b6576a77b3ae17bb`
+and its IR map SHA-256 was
+`7d699d2d96db3d3b1030eab7fcaf980ed0469a04e9836130bd973604e70c7f65`.
+
 #### Functions that make calls
 
 The hardware machine has no response for an external call.
 [Dispatch.verifiedReturning](../solver/Solver/EndToEnd/Dispatch.lean) proves
-the same property with a return step added for every direct or indirect call.
+the same property with a return step for every direct or indirect external call.
 The callee may leave shared state arbitrary and return any value. It cannot
 rebind its caller's SSA registers. A call that returns more than once, as
 `setjmp` does, is outside this model, so the sweep skips every function with
@@ -515,6 +546,12 @@ write anything. Inline assembly and `llvm.*` intrinsics without a scalar
 evaluator are effects of the caller, so functions containing them are not
 proposed. The sweep reports these rows as `returning_calls`, apart from the
 call-free rows, and skips modules that mention `returns_twice`.
+
+A blank assembly template is the exception: it executes no instruction, so
+the search proposes functions whose only assembly is such a barrier. Over the
+emitted functions of the minimal build this adds 28 write exclusion and 61
+access order certificates, all accepted by the kernel. This replay also skipped
+the inventory identity check.
 
 A replay over the emitted functions of the minimal build had the kernel
 accept 4,315 write exclusion and 484 access order certificates. No batch

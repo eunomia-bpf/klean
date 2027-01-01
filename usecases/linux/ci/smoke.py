@@ -480,22 +480,21 @@ other:
 }}
 """
 
-    for expr in ("udiv i8 %x, 0", "urem i8 %x, 256", "udiv i8 %x, %y",
-                 "udiv exact i8 %x, 8", "urem i8 %x, undef", "udiv i8 poison, 8"):
-        fn, = llvm_extract.parse_ll(selector("reject", expr))
-        assert dispatch.entry_facts(fn) is None, expr
-
     # Only the selector that depends on the load needs a load contract.
     ir = (selector("quot", "udiv i8 %x, 8") + selector("rem", "urem i8 %x, -1") +
           selector("bit", "udiv i1 %x, true", "i1") + selector("loaded", "urem i8 %v, 8"))
+    rejected = ("udiv i8 %x, 0", "urem i8 %x, 256", "udiv i8 %x, %y",
+                "udiv exact i8 %x, 8", "urem i8 %x, undef", "udiv i8 poison, 8")
+    ir += "".join(selector(f"reject{i}", expr) for i, expr in enumerate(rejected))
     hashes = {fn["name"] + "@selectors.ll": sha1(llvm_extract.canon_fn(fn).encode()).hexdigest()[:16]
               for fn in llvm_extract.iter_functions(ir)}
     (directory / "ir").mkdir(parents=True)
     (directory / "ir" / "selectors.ll").write_text(ir)
     pack = directory / "rules.toml"
     pack.touch()
-    dispatch.replay(directory, None, pack, directory / "lock", {"function_hashes": hashes},
-                    {"selectors.ll": {}})
+    report = dispatch.replay(directory, None, pack, directory / "lock", {"function_hashes": hashes},
+                             {"selectors.ll": {}})
+    assert report["with_dispatch"] == 4 + len(rejected)
     rows = (directory / "dispatch.jsonl").read_text().splitlines()
     assert {r["name"]: r["residual"] for r in map(json.loads, rows)} == {
         "quot": [], "rem": [], "bit": [], "loaded": ["softwareContract"]}

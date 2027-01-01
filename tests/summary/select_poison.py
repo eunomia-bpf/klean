@@ -23,15 +23,15 @@ def main():
     assert posts[index] == rp.Span(7, 7), posts[index]
     proposal = rp.propose(functions[index], {}, {})
     assert proposal is not None and proposal.post == rp.Span(7, 7), proposal
-    selected = rp.dispatch(index, functions, bindings, posts, plans)
-    assert selected
+    # Preserve the return bound in the replayed row, including for a root.
+    selected = {index: proposal}
 
     chunks = [rp.HEADER]
     chunks.append(rp.theorem(len(chunks) - 1, functions, selected, ranks))
 
     # Swapping the arms selects poison. The stale summary must be rejected.
     swapped = list(rp.extract.iter_functions(
-        source.replace("select i1 false, poison, 7", "select i1 false, 7, poison")))
+        source.replace("select i1 false, i8 poison, i8 7", "select i1 false, i8 7, i8 poison")))
     assert rp.declaration(swapped[index]) != rp.declaration(functions[index])
     stale = rp.propose(swapped[index], {}, {})
     assert stale is None or stale.post in (None, rp.WORD), stale

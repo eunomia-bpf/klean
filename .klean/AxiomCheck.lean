@@ -15,6 +15,7 @@ import Solver.EndToEnd.RelyGuarantee
 import Solver.EndToEnd.Boot
 import Solver.EndToEnd.BootWrites
 import Solver.EndToEnd.CallResource
+import Solver.EndToEnd.BootRelocation
 import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
@@ -187,6 +188,20 @@ open Lean
     ``Solver.EndToEnd.CallResource.valid_safe,
     ``Solver.EndToEnd.CallResource.verified,
     ``Solver.EndToEnd.CallResource.Verified.discharge,
+    ``Solver.Machine.Relocation.Kind.testBit_word,
+    ``Solver.Machine.Relocation.Kind.word_preserves,
+    ``Solver.Machine.Relocation.value_slide_relative,
+    ``Solver.Machine.Relocation.value_slide_absolute,
+    ``Solver.Machine.Relocation.sealedByte_patch,
+    ``Solver.Machine.Relocation.patch_check,
+    ``Solver.Machine.Relocation.window_patch,
+    ``Solver.Machine.Relocation.sealedByte_untouched,
+    ``Solver.Machine.Relocation.avoids_sound,
+    ``Solver.Machine.Relocation.relocate_sound,
+    ``Solver.Machine.Relocation.relocate_record,
+    ``Solver.EndToEnd.Boot.elf_relocated_safety,
+    ``Solver.EndToEnd.Boot.check_relocated,
+    ``Solver.EndToEnd.Boot.elf_position_independent_safety,
     ``Solver.Core.CpuRule.view,
     ``Solver.Core.CpuRule.refine,
     ``Solver.Core.CpuRule.refine_steps,

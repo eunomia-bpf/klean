@@ -25,15 +25,21 @@ class Span:
     def clip(self, width):
         return self if self.hi is not None and self.hi < 1 << width else Span(0, (1 << width) - 1)
 
+    def masked(self, width):
+        """Mask endpoints only when every value loses the same multiple."""
+        modulus = 1 << width
+        if self.lo // modulus != self.hi // modulus:
+            return WORD
+        return Span(self.lo % modulus, self.hi % modulus)
+
     def truncate(self, fw, tw, flags):
-        """A common quotient makes the masked result monotone on this span."""
         s = self.clip(fw)
         modulus = 1 << tw
         if flags.get("nuw") and s.hi >= modulus:
             return None
-        if s.lo // modulus != s.hi // modulus:
+        result = s.masked(tw)
+        if result == WORD:
             return None if flags.get("nsw") else Span(0, modulus - 1)
-        result = Span(s.lo % modulus, s.hi % modulus)
         if flags.get("nsw"):
             # A span crossing a sign bit has no single signed interval.
             if s.lo < 1 << (fw - 1) <= s.hi or result.lo < 1 << (tw - 1) <= result.hi:
@@ -192,10 +198,9 @@ def binary(op, flags, width, left, right):
         fits = -sign <= lo and hi < sign
         if flags.get("nsw") and not fits:
             return None
-        if upper < 2 * sign:
-            return Span(a.lo * b.lo, upper)
-        if not fits:
-            return WORD
+        result = Span(a.lo * b.lo, upper).masked(width)
+        if result != WORD or not fits:
+            return result
         return Span.from_signed(lo, hi, width)
     if op in ("ashr", "lshr") and b.hi < width:
         # Alignment for the largest shift implies alignment for every smaller one.

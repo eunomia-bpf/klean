@@ -16,6 +16,7 @@ import exact_division
 import funnel
 import funnel_multiple
 import leading_zeros
+import modular_product
 import guard_bounds
 import signed_guard
 import population
@@ -423,6 +424,7 @@ if __name__ == "__main__":
     funnel.main()
     funnel_multiple.main()
     leading_zeros.main()
+    modular_product.main()
     guard_bounds.main()
     signed_guard.main()
     population.main()

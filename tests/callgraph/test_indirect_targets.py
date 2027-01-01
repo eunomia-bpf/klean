@@ -213,6 +213,167 @@ entry:
             _, stats = self._run_scc({"args.ll": changed})
             self.assertEqual(stats["resolved_indirect"], 0)
 
+    _forwarding = """
+define internal i32 @apply(ptr %fn, i1 %recur) {
+entry:
+  br i1 %recur, label %again, label %use
+again:
+  %a = call i32 @apply(ptr %fn, i1 false)
+  ret i32 %a
+use:
+  %r = call i32 %fn()
+  ret i32 %r
+}
+define hidden i32 @wrap(ptr %p, i1 %c) {
+entry:
+  br i1 %c, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:
+  %x = phi ptr [ %p, %left ], [ @other, %right ]
+  %r = call i32 @apply(ptr %x, i1 %c)
+  ret i32 %r
+}
+define private i32 @other() {
+entry:
+  ret i32 3
+}
+"""
+    _supply = """
+declare hidden i32 @wrap(ptr, i1)
+define private i32 @other() {
+entry:
+  ret i32 4
+}
+define i32 @entrypoint(i1 %c, ptr %unknown) {
+entry:
+  %r = call i32 @wrap(ptr @other, i1 %c)
+  ret i32 %r
+}
+"""
+
+    def test_recursive_phi_keeps_originating_units(self):
+        units = {"a.ll": self._header + self._forwarding, "b.ll": self._header + self._supply}
+        rows = self._run_scc(units, replay=True)[0]["rows"]
+        site, = [s for r in rows for s in r["sites"] if s["indirect"]]
+        self.assertEqual({rows[i]["unit"] for i in site["targets"]}, set(units))
+        self.assertIn(0, site["callback_ports"][0][1])
+        missing = units["a.ll"].replace(", [ @other, %right ]", "")
+        self.assertEqual(self._run_scc({**units, "a.ll": missing})[1]["resolved_indirect"], 0)
+        for changed in [
+            self._supply.replace("ptr @other,", "ptr %unknown,"),
+            self._supply.replace("ptr @other,", "ptr null,"),
+            self._supply + "@escaped = global ptr @wrap\n",
+            "",
+        ]:
+            _, stats = self._run_scc({**units, "b.ll": self._header + changed})
+            self.assertEqual(stats["resolved_indirect"], 0)
+
+    def test_dso_incoming_closure_is_explicit(self):
+        units = {"a.ll": self._header + self._forwarding.replace("hidden", "dso_local"),
+                 "b.ll": self._header + self._supply.replace("hidden", "dso_local")}
+        self.assertEqual(self._run_scc(units)[1]["resolved_indirect"], 0)
+        _, stats = self._run_scc(units, "--closed-dso")
+        self.assertTrue(stats["assumes_closed_dso"])
+        self.assertEqual(stats["resolved_indirect"], 1)
+        units["b.ll"] += "@published = global ptr @wrap\n"
+        self.assertEqual(self._run_scc(units, "--closed-dso")[1]["resolved_indirect"], 0)
+
+    _recursive_field = """
+define internal void @visit(ptr %p, i1 %recur) {
+entry:
+  %slot = getelementptr i8, ptr %p, i64 8
+  %fn = load ptr, ptr %slot
+  call void %fn(ptr %p)
+  br i1 %recur, label %again, label %done
+again:
+  store i64 1, ptr %p
+  call void @visit(ptr %p, i1 false)
+  br label %done
+done:
+  ret void
+}
+define internal void @reader(ptr nocapture readonly %p) {
+entry:
+  ret void
+}
+define internal void @prepare(ptr %cb) {
+entry:
+  %buf = alloca [16 x i8], align 8
+  %dst = getelementptr i8, ptr %buf, i64 8
+  %absent = icmp eq ptr %cb, null
+  %chosen = select i1 %absent, ptr @reader, ptr %cb
+  store ptr %chosen, ptr %dst
+  call void @visit(ptr %buf, i1 true)
+  ret void
+}
+define void @start(ptr %unknown) {
+entry:
+  call void @prepare(ptr null)
+  ret void
+}
+"""
+
+    def test_recursive_borrow_and_null_default(self):
+        ir = self._header + self._recursive_field
+        rows = self._run_scc({"f.ll": ir}, replay=True)[0]["rows"]
+        site = rows[0]["sites"][0]
+        self.assertEqual([rows[i]["name"] for i in site["targets"]], ["reader"])
+        self.assertEqual(site["callback_inputs"][0]["writes"], [[0, 8]])
+        for changed in [
+            ir.replace("nocapture ", ""), ir.replace("readonly ", ""),
+            ir.replace("store i64 1", "store i128 1"),
+            ir.replace("icmp eq", "icmp ne"),
+            ir.replace("ptr null)", "ptr %unknown)"),
+            ir.replace("store ptr %chosen, ptr %dst", ""),
+            ir.replace("ptr @reader, ptr %cb", "ptr @reader, ptr poison"),
+        ]:
+            with self.subTest(ir=changed):
+                self.assertEqual(self._run_scc({"f.ll": changed})[1]["resolved_indirect"], 0)
+
+    def test_guarded_installation_needs_unique_store_and_guard(self):
+        ir = self._header + """
+@slot = hidden global ptr null
+define void @use() {
+entry:
+  %p = load ptr, ptr @slot
+  %test = icmp ne ptr %p, null
+  br i1 %test, label %hit, label %exit
+hit:
+  call void %p()
+  br label %exit
+exit:
+  ret void
+}
+"""
+        installer = self._header + """
+@slot = external hidden global ptr
+define internal void @target() {
+entry:
+  ret void
+}
+define void @install(ptr %q) {
+entry:
+  store ptr @target, ptr @slot
+  ret void
+}
+"""
+        units = {"a.ll": ir, "b.ll": installer}
+        rows = self._run_scc(units, replay=True)[0]["rows"]
+        self.assertEqual(rows[0]["sites"][0]["targets"], [1])
+        for changed in [
+            {"a.ll": ir.replace("icmp ne", "icmp eq")},
+            {"a.ll": ir.replace("global ptr null", "global ptr undef")},
+            {"a.ll": ir.replace("label %exit", "label %hit", 1)},
+            {"b.ll": installer.replace("ptr @target,", "ptr %q,")},
+            {"b.ll": installer.replace("  store", "  store ptr %q, ptr @slot\n  store")},
+            {"b.ll": installer + "@escaped = global ptr @slot\n"},
+            {"b.ll": installer.replace("external hidden", "external")},
+        ]:
+            self.assertEqual(self._run_scc({**units, **changed})[1]["resolved_indirect"], 0)
+
     def test_external_table_binds_in_the_defining_unit(self):
         units = {"a.ll": self._consumer, "b.ll": self._producer}
         for flags in [(), ("--memory",), ("--dispatch",)]:

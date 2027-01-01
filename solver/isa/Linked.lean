@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedWrites
+import Solver.EndToEnd.LinkedJumpBranch
 import Solver.EndToEnd.LinkedRange
 import Lean
 
@@ -61,7 +61,9 @@ def main (args : List String) : IO Unit := do
         let ok := if source then (Solver.Binary.lift (Solver.Binary.layout pc body)).isSome
           else (Solver.Binary.decode body.flatten).isSome
         if ok then
-          IO.println (Lean.toJson (pc, fields.head!, widths.sum, body.map (List.map UInt8.toNat))).compress
+          let detail := if source then widths.sum
+            else (Solver.EndToEnd.LinkedJumpBranch.linear body.flatten).toNat
+          IO.println (Lean.toJson (pc, fields.head!, detail, body.map (List.map UInt8.toNat))).compress
         continue
       if whole then
         if let some ranks := rangeRanks pc xs then

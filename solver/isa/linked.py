@@ -3,6 +3,7 @@ import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
 import json
+from io import StringIO
 from pathlib import Path
 import subprocess
 
@@ -33,12 +34,13 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, *, branches_only=False):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
     jumps = {}
     branches = {}
+    stops = set()
     with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:
             cols = line.split("\t")
@@ -46,6 +48,8 @@ def propose(elf, ranges, path):
                 addr = int(cols[0][:-1], 16)
                 insns[addr] = bytes.fromhex(cols[1])
                 words = cols[2].split()
+                if not words or words[0].startswith(("j", "call", "ret", "iret", "loop")):
+                    stops.add(addr)
                 if len(words) > 1 and words[0].startswith("j"):
                     targets = jumps if words[0] == "jmp" else branches
                     try:
@@ -59,6 +63,7 @@ def propose(elf, ranges, path):
     proposals = {}
     whole = {}
     edges = {}
+    chains = defaultdict(list)
     sources = {}
     entries = {pc for pc, _ in ranges}
     with path.open("w") as out:
@@ -69,7 +74,16 @@ def propose(elf, ranges, path):
             internal = branched = external = False
             prefix = None
             while addr < end and (part := insns.get(addr)):
-                internal |= addr in jumps and pc <= jumps[addr] < end
+                if addr in jumps and pc <= jumps[addr] < end:
+                    internal = True
+                    branch = jumps[addr]
+                    body = []
+                    while branch < end and branch in insns and branch not in stops:
+                        body.append(branch)
+                        branch += len(insns[branch])
+                    if branch < end and branch in branches:
+                        fall = branch + len(insns[branch])
+                        chains[addr, branch, branches[branch], fall].append(((pc, size), body))
                 conditional = (0x70 <= part[0] <= 0x7f or
                                (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
                 if conditional and addr in branches and not pc <= branches[addr] < end:
@@ -83,6 +97,8 @@ def propose(elf, ranges, path):
                 if (prefix is None and part[0] in (0xc3, 0xe9, 0xeb)
                         and (addr == end or not branched and addr < end)):
                     prefix = len(parts)
+            if branches_only:
+                continue
             # Preserve the first-transfer prefix for existing properties.
             # Range bounds always use the entire symbol.
             if external and addr == end:
@@ -95,8 +111,11 @@ def propose(elf, ranges, path):
                 print(pc, *map(len, parts[:prefix]), file=out)
                 proposals[pc, size] = parts[:prefix]
         landings = {}
-        for target in sorted({target for _, target in edges}):
-            if target in entries and target in insns:
+        windows = set() if branches_only else {target for _, target in edges if target in entries}
+        windows.update(addr for chain in chains for addr in chain)
+        windows.update(addr for origins in chains.values() for _, body in origins for addr in body)
+        for target in sorted(windows):
+            if target in insns:
                 landings[target] = insns[target]
                 print("landing", target, len(insns[target]), file=out)
     # TEST AL, imm8 followed by a short backward JE. Lean recovers both
@@ -105,7 +124,7 @@ def propose(elf, ranges, path):
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, edges, sources, landings
+    return proposals, whole, ports, gates, edges, sources, landings, chains
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -210,13 +229,14 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay(elf, work, *, ports_only=False, branches_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings, chains = propose(
+        elf, ranges, spans, branches_only=branches_only)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -238,9 +258,10 @@ def replay(elf, work, *, ports_only=False):
     writes = {}
     ranked = {}
     checked_sources, checked_landings = {}, {}
+    linear_windows = set()
     counts = Counter()
     proof = work / "LinkedReplay.lean"
-    with proof.open("w") as out:
+    with (StringIO() if branches_only else proof.open("w")) as out:
         print("import Solver.EndToEnd.LinkedBound\nimport Solver.EndToEnd.LinkedGraph\n"
               "import Solver.EndToEnd.LinkedInterleave\n"
               "import Solver.AxiomGate", file=out)
@@ -258,6 +279,8 @@ def replay(elf, work, *, ports_only=False):
                 if [landings.pop(pc)] != parts:
                     raise ValueError("inconsistent first instruction")
                 checked_landings[pc] = chunks[0]
+                if detail:
+                    linear_windows.add(pc)
                 continue
             if kind == "range":
                 key = pc, len(raw)
@@ -310,6 +333,13 @@ def replay(elf, work, *, ports_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
+    jump_branches = replay_jump_branches(elf, work, ranges, chains, checked_landings, linear_windows)
+    if branches_only:
+        if digest(elf) != original:
+            raise ValueError("ELF changed during jump and branch replay")
+        report = dict(elf_sha256=original, jump_branches=jump_branches)
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
@@ -323,7 +353,7 @@ def replay(elf, work, *, ports_only=False):
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
-                  range_bound=range_report, conditional_targets=conditional,
+                  range_bound=range_report, conditional_targets=conditional, jump_branches=jump_branches,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -438,6 +468,73 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
                            ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
+def replay_jump_branches(elf, work, ranges, chains, windows, linear_windows):
+    """Check both successor fetches for a direct jump to a conditional branch."""
+    raw = elf.read_bytes()
+    loads, header = pointers.load_map(raw, elf)
+    _, symbols = pointers.inventory(raw, {})
+    groups, missed = defaultdict(list), Counter()
+    for chain, origins in sorted(chains.items()):
+        if len(origins) != 1:
+            missed["ambiguous_extent"] += 1
+            continue
+        source, body = origins[0]
+        base, size = source
+        src = pointers.locate(loads, base, size)
+        if not src or not src[2] & 1 or source not in symbols:
+            missed["unbound_range"] += 1
+            continue
+        missing = [role for role, pc in zip(("jump", "branch", "target", "fall"), chain)
+                   if pc not in windows or pc < base or pc + len(windows[pc]) > base + size]
+        if any(pc not in linear_windows for pc in body):
+            missing.append("body")
+        if missing:
+            missed["_and_".join(missing)] += 1
+            continue
+        groups[source, src[0]].append((chain, body))
+
+    proof = work / "JumpBranches.lean"
+    rows = []
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedJumpBranch", "import Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedJumpBranch",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 32768", *header, sep="\n", file=out)
+        for j, ((source, seg), sites) in enumerate(groups.items()):
+            name = f"jumpBranch{j}"
+            table, slot = symbols[source]
+            entry = f"⟨{table}, {slot}, {source[0]}, {source[1]}⟩"
+            vals = []
+            for k, (chain, body) in enumerate(sites):
+                jump, branch, target, fall = [f"⟨{pc}, {windows[pc]}⟩" for pc in chain]
+                block = ", ".join(f"⟨{pc}, {windows[pc]}⟩" for pc in body)
+                vals.append(f"⟨{jump}, [{block}], {branch}, {target}, {fall}⟩")
+                fields = {role: dict(pc=hex(pc), bytes=bytes(windows[pc]).hex())
+                          for role, pc in zip(("jump", "branch", "target", "fall"), chain)}
+                rows.append(dict(source=hex(source[0]), extent=source[1], symbols=sorted(ranges[source]),
+                                 body=[dict(pc=hex(pc), bytes=bytes(windows[pc]).hex()) for pc in body],
+                                 theorem=name, index=k, residual=[], **fields))
+            print(f"def sites{j} : List Site := [{', '.join(vals)}]",
+                  f"theorem {name} : ∀ x ∈ sites{j}, Receipt binary image {entry} x :=",
+                  f"  batch parsed ok{seg} mem{seg} (by decide +kernel) (by decide +kernel)",
+                  f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                  'throwError "jump branch audit failed"', sep="\n", file=out)
+    subprocess.run(["lake", "env", "lean", "-j2", "-s65536", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    receipts = work / "jump-branches.jsonl"
+    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    count = len(rows)
+    return dict(property="Both successor fetches after an internal direct jump to a conditional branch",
+                unit="distinct jump and branch address pair", missed=missed, ranges=len(groups),
+                backward=sum(target < branch for sites in groups.values()
+                             for (_, branch, target, _), _ in sites),
+                direct=dict(extracted=sum(not origins[0][1] for origins in chains.values()),
+                            closed=sum(not row["body"] for row in rows)),
+                receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+                tiers=dict(Extracted=len(chains), LocallyCertified=count,
+                           ConditionallyMachineVerified=count, ClosedForProperty=count))
+
+
 def replay_symbols(elf, work, ranges, candidates, *, bounds):
     """Bind symbol claims to their executable mapping and symbol-table entry."""
     if bounds:
@@ -515,6 +612,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--jump-branches", action="store_true", help="only replay direct jumps leading to Jcc")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            branches_only=args.jump_branches)))

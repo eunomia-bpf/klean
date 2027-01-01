@@ -37,6 +37,7 @@ inline assembly inventories.
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
+| [Successor fetches after an internal jump](#successor-fetches-after-an-internal-jump), linked JMP and Jcc pairs | 10,971 | 9,139 | 9,139 | 9,139 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
@@ -149,6 +150,39 @@ those `k` instructions and, below the count, stops on the `k`-th recorded
 boundary. Fetch reads the loaded ELF bytes. The count ends at the first RET or
 unconditional direct JMP. Execution after that transfer, terminal faults,
 interference and the other processors remain open.
+
+### Successor fetches after an internal jump
+
+On the minimal `vmlinux` above, Lean checked **9,139** distinct pairs of
+jump and branch addresses in **2,900** function ranges. All three jumps
+landing directly on a Jcc passed. The other 9,136 checked paths execute
+between one and 94 instructions before the Jcc. The conditional target
+is backward in 1,690 cases and forward in 7,449. Aliases share one receipt.
+
+[The replay](../solver/Solver/EndToEnd/LinkedJumpBranch.lean) starts a live
+CPU at a direct JMP in a sized ELF64 function. Lean checks the displacement,
+the intervening straight-line instructions and the Jcc in the same executable
+mapping. Both complete successor instructions must decode inside the function.
+The byte machine and lifted graph execute the same path to the same state.
+The flags after the intervening instructions select the next fetch. With no
+intervening instructions the flags come from the CPU at the JMP.
+
+The instruction port reads immutable loaded text. The proof stops before
+executing the successor and leaves entry reachability, address translation
+and termination open. Counts overlap other linked properties.
+
+Of 1,832 open pairs, 550 lack a bound executable range. For the rest,
+750 lack a checked intervening block alone, 396 lack one or both successors
+alone and 136 lack both block and successor evidence.
+
+The default linked sweep includes `jump_branches`. To reproduce just this
+property, use a fresh output directory and compare the SHA-256 of
+`jump-branches.jsonl` with
+`263112a4529b196b671cfbb76580139edae4009b6a72eae36eba504b50d05e9d`.
+
+```sh
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --jump-branches --work-dir "$WORK/jump-branches"
+```
 
 ### External conditional destinations
 

@@ -10,6 +10,61 @@ ROOT = Path(__file__).resolve().parents[2]
 SOLVE = ROOT / ".lake/build/bin/klean-solve"
 
 
+def check_jump_branches(work):
+    source, elf, out = work / "branch.S", work / "branch", work / "successors"
+    source.write_text("""
+.text
+.globl entry
+.type entry,@function
+entry: jmp 2f
+1: movl $1,%eax
+2: jne 1b
+ret
+.size entry,.-entry
+.set alias_entry,entry
+.type compare,@function
+compare: jmp 1f
+ret
+1: test %eax,%eax
+je 2f
+ret
+.space 160,0x90
+2: xor %eax,%eax
+ret
+.size compare,.-compare
+.type short_fall,@function
+short_fall: jmp 1f
+1: je 1b
+movl $2,%eax
+.size short_fall,.-short_fall-1
+.type short_target,@function
+short_target: jmp 1f
+1: je 2f
+ret
+2: movl $3,%eax
+.size short_target,.-short_target-1
+""")
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,entry", source, "-o", elf], check=True)
+    result = subprocess.check_output([SOLVE, "linked", elf, "--jump-branches", "--work-dir", out],
+                                     cwd=ROOT, text=True)
+    report = json.loads(result)["jump_branches"]
+    assert report["tiers"] == dict(Extracted=4, LocallyCertified=2,
+                                    ConditionallyMachineVerified=2, ClosedForProperty=2), report
+    assert report["direct"] == {"extracted": 3, "closed": 1} and report["backward"] == 1
+    assert report["missed"] == {"fall": 1, "target": 1}
+    back, forward = map(json.loads, (out / "jump-branches.jsonl").read_text().splitlines())
+    assert back["symbols"] == ["alias_entry", "entry"] and not back["body"]
+    assert len(forward["branch"]["bytes"]) == 12 and len(forward["body"]) == 1
+    proof = (out / "JumpBranches.lean").read_text()
+    # Keep the address and a matching file prefix, but truncate the taken instruction.
+    target = list(bytes.fromhex(back["target"]["bytes"]))
+    bad = work / "ShortSuccessor.lean"
+    bad.write_text(proof.replace(str(target), str(target[:-1]), 1))
+    rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+
 def check_range_bounds(work):
     source, elf, out = work / "jumps.S", work / "jumps", work / "bounds"
     cases = {
@@ -48,6 +103,8 @@ zero_fill: .zero 1
     result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                      cwd=ROOT, text=True)
     summary = json.loads(result)
+    assert summary["jump_branches"]["tiers"]["ClosedForProperty"] == 1
+    assert json.loads((out / "jump-branches.jsonl").read_text())["symbols"] == ["cycle"]
     exits = summary["conditional_targets"]
     assert exits["tiers"] == dict(Extracted=6, LocallyCertified=2,
                                   ConditionallyMachineVerified=2, ClosedForProperty=2), exits
@@ -89,6 +146,7 @@ zero_fill: .zero 1
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        check_jump_branches(work)
         check_range_bounds(work)
         elf = work / "image"
         source = work / "ranges.S"

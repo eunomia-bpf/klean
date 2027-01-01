@@ -114,6 +114,7 @@ import Solver.Isa.Jit.Elf
 import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
+import Solver.EndToEnd.LinkedExit
 import Solver.EndToEnd.SerialTrace
 import Solver.Machine.Device.PolledReplay
 import Solver.Machine.Device.PolledIsolation
@@ -129,11 +130,13 @@ import Solver.EndToEnd.PolledRoundtrip
 import Solver.EndToEnd.PostedSplit
 import Solver.EndToEnd.PostedBudget
 import Solver.EndToEnd.PostedBudgetResume
+import Solver.EndToEnd.PostedBudgetCost
 import Solver.EndToEnd.PostedBudgetReplay
 import Solver.EndToEnd.PostedRetry
 import Solver.EndToEnd.PostedRetryReturn
 import Solver.EndToEnd.PostedRoundtrip
 import Solver.EndToEnd.RetryReplay
+import Solver.EndToEnd.RetrySteps
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
@@ -335,6 +338,9 @@ open Lean
     ``Solver.EndToEnd.LinkedGraph.Good.forward_steps,
     ``Solver.EndToEnd.LinkedGraph.Good.bounded,
     ``Solver.EndToEnd.LinkedGraph.Receipt.bounded,
+    ``Solver.EndToEnd.LinkedExit.taken,
+    ``Solver.EndToEnd.LinkedExit.replay,
+    ``Solver.EndToEnd.LinkedExit.batch,
     ``Solver.EndToEnd.LinkedGraph.boundary_iff,
     ``Solver.EndToEnd.LinkedGraph.Node.retire,
     ``Solver.EndToEnd.LinkedGraph.checked_step,
@@ -1514,6 +1520,7 @@ open Lean
     ``Klean.Llvm.Reduced.Span.sum_sound,
     ``Klean.Llvm.Reduced.Span.quotient_sound,
     ``Klean.Llvm.Reduced.Span.signedQuotient_sound,
+    ``Klean.Llvm.Reduced.Span.fixedQuotient_remainder,
     ``Klean.Llvm.Reduced.Span.remainder_sound,
     ``Klean.Llvm.Reduced.Span.signedRemainder_sound,
     ``Klean.Llvm.Reduced.binary_sound,
@@ -1539,6 +1546,7 @@ open Lean
     ``Klean.Llvm.Reduced.verified,
     ``Klean.Llvm.Reduced.exactDivOK_sound,
     ``Klean.Llvm.Reduced.range_sound,
+    ``Klean.Llvm.Reduced.Span.maskWithin_sound,
     ``Klean.Llvm.Reduced.Span.productWithin_sound,
     ``Klean.Llvm.Reduced.Span.signedProduct_sound,
     ``Klean.Llvm.Reduced.Span.productBound_sound,
@@ -1781,7 +1789,8 @@ run_meta do
     ``Solver.Certificate.LinkedArray.preserved,
     ``Solver.Certificate.LinkedArray.preservedCode,
     ``Solver.Certificate.LinkedArray.installed,
-    ``Solver.Certificate.LinkedArray.fetched]
+    ``Solver.Certificate.LinkedArray.fetched,
+    ``Solver.Certificate.LinkedArray.jointFetch]
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println "AxiomGate ok (indexed ELF function array)"
 
@@ -1805,6 +1814,11 @@ run_meta do
     ``Solver.EndToEnd.PostedBudget.attempts_append,
     ``Solver.EndToEnd.PostedBudget.resume,
     ``Solver.EndToEnd.PostedBudget.execute_resume,
+    ``Solver.EndToEnd.PostedBudget.polls_le_iff,
+    ``Solver.EndToEnd.PostedBudget.polls_minimal,
+    ``Solver.EndToEnd.PostedBudget.polls_exhausted,
+    ``Solver.EndToEnd.PostedBudget.replay_cost,
+    ``Solver.EndToEnd.PostedBudget.execute_cost,
     ``Solver.EndToEnd.PostedBudget.retry_iff,
     ``Solver.EndToEnd.PostedBudget.recovered_count,
     ``Solver.EndToEnd.PostedBudget.execute_recovered,
@@ -1815,6 +1829,11 @@ run_meta do
     ``Solver.EndToEnd.PostedRetryReturn.execute,
     ``Solver.EndToEnd.RetryReplay.match_drained,
     ``Solver.EndToEnd.RetryReplay.execute,
+    ``Solver.EndToEnd.RetryReplay.feed_steps,
+    ``Solver.EndToEnd.RetryReplay.queue_at_cut,
+    ``Solver.EndToEnd.RetryReplay.prefix_steps,
+    ``Solver.EndToEnd.RetryReplay.boundary_steps,
+    ``Solver.EndToEnd.RetryReplay.execute_steps,
     ``Solver.EndToEnd.CopyOut.buffered,
     ``Solver.EndToEnd.CopyOut.certified,
     ``Solver.EndToEnd.CopyOut.replay]

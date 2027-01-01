@@ -22,12 +22,13 @@ def check_bounds():
             wrapped = [x % modulus for x in unsigned]
             signed_ok = -sign <= min(mathematical) and max(mathematical) < sign
             unsigned_ok = max(unsigned) < modulus
+            same_quotient = min(unsigned) // modulus == max(unsigned) // modulus
             for nsw, nuw in product((False, True), repeat=2):
                 flags = dict(nsw=nsw, nuw=nuw)
                 result = rp.binary("shl", flags, width, a, b)
                 if (nuw and not unsigned_ok) or (nsw and not signed_ok):
                     expected = None
-                elif unsigned_ok or signed_ok:
+                elif same_quotient or signed_ok:
                     expected = rp.Span(min(wrapped), max(wrapped))
                 else:
                     expected = rp.WORD

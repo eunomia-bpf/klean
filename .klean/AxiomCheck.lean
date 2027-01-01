@@ -92,6 +92,7 @@ import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
 import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedBound
+import Solver.EndToEnd.LinkedGraph
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -256,6 +257,14 @@ open Lean
     ``Solver.EndToEnd.LinkedBlock.Good.steps,
     ``Solver.EndToEnd.LinkedBlock.Closed.bounded,
     ``Solver.EndToEnd.LinkedBlock.Receipt.bounded,
+    ``Solver.EndToEnd.LinkedGraph.boundary_iff,
+    ``Solver.EndToEnd.LinkedGraph.Node.frame,
+    ``Solver.EndToEnd.LinkedGraph.advance,
+    ``Solver.EndToEnd.LinkedGraph.progress,
+    ``Solver.EndToEnd.LinkedGraph.simulation,
+    ``Solver.EndToEnd.LinkedGraph.verified,
+    ``Solver.EndToEnd.LinkedGraph.windows,
+    ``Solver.EndToEnd.LinkedGraph.replay,
     ``Solver.EndToEnd.Boot.reach_split,
     ``Solver.EndToEnd.Boot.boot_safety,
     ``Solver.EndToEnd.Boot.elf_boot_safety,

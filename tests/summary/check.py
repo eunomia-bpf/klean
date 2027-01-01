@@ -9,6 +9,7 @@ import bitwise
 import guard_bounds
 import subtraction
 import truncation
+import scaling
 
 
 def main():
@@ -303,7 +304,16 @@ def calls():
 
     replay("use_count", ("and i32 %x, 15", "and i32 %x, 31"),
            ("i32 1, %k", "i32 65536, %k"),
-           ("sdiv i32 %shift, -3", "sdiv i32 %shift, -1"))
+           ("sdiv i32 %shift, -3", "sdiv i32 -2147483648, -1"))
+    # The checked callee bounds k by 15, so 1 << k cannot be signed minimum.
+    negated = [fn for source in sources
+               for fn in rp.extract.iter_functions(source.replace("sdiv i32 %shift, -3",
+                                                                  "sdiv i32 %shift, -1"))]
+    root = names["use_count"]
+    assert rp.declaration(negated[root]) != rp.declaration(functions[root])
+    selected = rp.dispatch(root, negated, bindings, posts, plans)
+    assert selected
+    chunks.append(rp.theorem(len(chunks) - 1, negated, selected, ranks))
     replay("recursive_client", ("ret i32 0", "ret i32 poison"))
     replay("use_divisor", ("ret i32 9", "ret i32 0"),
            ("udiv i32", "udiv exact i32"))
@@ -342,6 +352,7 @@ if __name__ == "__main__":
     subtraction.main()
     truncation.main()
     main()
+    scaling.main()
     pointers()
     choices()
     calls()

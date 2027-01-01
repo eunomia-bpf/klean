@@ -1377,6 +1377,8 @@ open Lean
     ``Klean.Llvm.Reduced.represented,
     ``Klean.Llvm.Reduced.verified,
     ``Klean.Llvm.Reduced.range_sound,
+    ``Klean.Llvm.Reduced.Span.productWithin_sound,
+    ``Klean.Llvm.Reduced.scaleBound_sound,
     ``Klean.Llvm.Reduced.prefixes,
     ``Klean.Llvm.Reduced.compose,
     ``Klean.Llvm.symbolicGlobal_ne_null,

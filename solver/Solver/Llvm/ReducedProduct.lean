@@ -384,6 +384,54 @@ theorem Span.remainder_sound {a b : Span} (hx : a.has x) (hy : b.has y)
     exact ⟨Nat.zero_le _, Nat.le_min.mpr ⟨Nat.le_trans (Nat.mod_le x y) hx.2,
       Nat.le_sub_one_of_lt (Nat.lt_of_lt_of_le lt hy.2)⟩⟩
 
+/-- A defined unflagged product can still wrap. Only use monotonicity
+when the whole product fits the operation width. -/
+def Span.productWithin (a b : Span) (w : Nat) : Bound :=
+  if a.hi * b.hi < 2^w then some ⟨a.lo * b.lo, a.hi * b.hi⟩ else none
+
+theorem Span.productWithin_sound {a b : Span} (hx : a.has x) (hy : b.has y) (w : Nat) :
+    fit (maskU w (x * y)) (a.productWithin b w) := by
+  unfold productWithin
+  split
+  · rename_i lt
+    have upper := Nat.mul_le_mul hx.2 hy.2
+    rw [maskU, Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt upper lt)]
+    exact ⟨Nat.mul_le_mul hx.1 hy.1, upper⟩
+  · trivial
+
+/-- Refine an already defined result. Guard shift counts before computing
+powers, and reverse the count endpoints for unsigned right shifts. -/
+def scaleBound (op : BinOp) (w : Nat) (a b : Span) : Bound :=
+  match op with
+  | .mul => a.productWithin b w
+  | .shl => if b.lo ≤ b.hi ∧ b.hi < w then a.productWithin ⟨2^b.lo, 2^b.hi⟩ w else none
+  | .lshr => if b.lo ≤ b.hi ∧ b.hi < w then some ⟨a.lo / 2^b.hi, a.hi / 2^b.lo⟩ else none
+  | _ => none
+
+theorem scaleBound_sound {op : BinOp} {fl : Flags} {a b : Span} {z : Word}
+    (hx : a.has (maskU w x)) (hy : b.has (maskU w y))
+    (run : evalBinop op fl w x y = some z) : fit z (scaleBound op w a b) := by
+  cases op <;> try trivial
+  all_goals
+    simp [evalBinop, ← and_assoc] at run
+    obtain ⟨_, rfl⟩ := run
+  case mul => exact Span.productWithin_sound hx hy w
+  case shl =>
+    simp only [scaleBound]
+    split
+    · exact Span.productWithin_sound hx
+        ⟨Nat.pow_le_pow_right (by decide : 0 < 2) hy.1,
+         Nat.pow_le_pow_right (by decide : 0 < 2) hy.2⟩ w
+    · trivial
+  case lshr =>
+    simp only [scaleBound]
+    split
+    · exact ⟨Nat.div_le_div hx.1 (Nat.pow_le_pow_right (by decide : 0 < 2) hy.2)
+                (Nat.ne_of_gt (Nat.pow_pos (by decide))),
+             Nat.div_le_div hx.2 (Nat.pow_le_pow_right (by decide : 0 < 2) hy.1)
+                (Nat.ne_of_gt (Nat.pow_pos (by decide)))⟩
+    · trivial
+
 def binary (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Value :=
   if op == .and then some (some (a.bitAnd b))
   else if op == .xor then some (some (a.bitXor b))
@@ -398,7 +446,7 @@ def binary (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Value :=
     match op with
     | .udiv => some (some (a.quotient b))
     | .urem => some (some (a.remainder b))
-    | _ => some none
+    | _ => some (scaleBound op m a b)
   else none
 
 private theorem shift_sound {op : BinOp} {fl : Flags} {b : Span}
@@ -492,7 +540,8 @@ theorem binary_sound (op : BinOp) (fl : Flags) (w x y : Nat) {a b : Span}
     obtain ⟨z, hz⟩ := Option.ne_none_iff_exists'.mp good
     have result : evalBinary op fl w (.word x) (.word y) = some (.word z) := by
       cases op <;> simp [evalBinary, deferred, hz]
-    cases op <;> try exact ⟨z, result, trivial⟩
+    have scaled := scaleBound_sound hx hy hz
+    cases op <;> try exact ⟨z, result, scaled⟩
     all_goals
       simp [opSafeWide, shiftOK, rangeOK] at ok
       simp [evalBinop] at hz

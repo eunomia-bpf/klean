@@ -19,6 +19,7 @@ BIN = ROOT / ".lake/build/bin"
 sys.path.insert(0, str(ROOT / "solver/flow"))
 import cache as flow_cache
 import summary as flow_summary
+import callees
 import dispatch
 import frames
 import instructions
@@ -411,6 +412,7 @@ def main():
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
     dispatch_report = dispatch.replay(work, build, pack, args.lock, extract, units)
     properties = ssa.replay(work, build, pack, args.lock, extract, units)
+    call_trees = callees.replay(work, build, pack, args.lock.resolve(), extract)
     linked = shadow = None
     if binary in inputs:
         output = subprocess.check_output([*solve, "linked", binary,
@@ -430,6 +432,7 @@ def main():
                   property="Flow:" + pack.name, unit="function",
                   graph_sha256=sha256(graph).hexdigest(), dispatch=dispatch_report, linked=linked,
                   linked_shadow=shadow,
+                  read_only_callees=call_trees,
                   tiers=coverage(work, extract, *runs, units, verified, framed),
                   call_frames=frame_report,
                   flow_machine=dict(functions=len(verified), theorem="Solver.EndToEnd.Flow.verified",

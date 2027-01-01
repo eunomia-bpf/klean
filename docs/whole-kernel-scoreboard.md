@@ -9,7 +9,8 @@ The other rows retain their earlier property-specific measurements.
 
 Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`, except that selector proofs
+function on `Klean.Llvm.Effect.Hardware.machine`, except that callee execution uses
+[a machine with a call stack](#write-exclusion-through-direct-callees) and selector proofs
 for functions with calls use
 [the machine in which calls return](#functions-that-make-calls). The linked rows count distinct
 function ranges, instruction addresses, taken edges, interrupt flag updates
@@ -18,9 +19,10 @@ inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | [1 guarded](ssa-counter-return.md) |
+| [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | [32 guarded](ssa-counter-return.md) |
 | [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
+| [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls | 16,979 | 241 | 241 | 241 |
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
@@ -28,6 +30,7 @@ inline assembly inventories.
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
+| [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes | 16,435 | 1,853 | 1,853 | 1,853 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Linked preemption counter preservation](#linked-preemption-counter-preservation), x86-64 ranges | 16,435 | 982 | 982 | 982 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
@@ -39,6 +42,7 @@ inline assembly inventories.
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
+| [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
@@ -51,6 +55,11 @@ inline assembly inventories.
   have no explicit actions or declared interface in this pack. The call
   graph replay certifies 2,757 of those functions. The other 13,362
   receive no credit.
+- Of the 645 active certificates, **32** now close on a nonzero,
+  nonwrapping invocation through RET, up from one. Each executes both
+  GS updates. The [replay](ssa-counter-return.md) checks a nonempty
+  domain for each selected path, including 25 walks across more than
+  two SSA blocks. Other data branches remain open.
 - **ConditionallyMachineVerified** requires a theorem on reachable states
   of one machine, with residual assumptions in its premises.
 - **ClosedForProperty** requires transitive implementation, hardware and
@@ -152,6 +161,25 @@ boundary. Fetch reads the loaded ELF bytes. The count ends at the first RET or
 unconditional direct JMP. Execution after that transfer, terminal faults,
 interference and the other processors remain open.
 
+### Write exclusion through external conditional transfers
+
+On the same minimal image, 249 distinct source ranges contain a proposed
+external Jcc. The `conditional_write_exclusion` sweep closed **107 additional
+ranges** from symbol entry through RET, direct JMP or a taken external Jcc.
+Their 884 instructions include 16 short and 113 near external branches.
+The ranges in `conditional-write-exclusion.jsonl` share no entry addresses
+with the 3,053 first-transfer receipts above.
+
+[`LinkedExit.exclusion`](../solver/Solver/EndToEnd/LinkedExit.lean) checks
+the full function extent and bytes against an executable ELF mapping.
+The [graph](../solver/Solver/EndToEnd/LinkedGraph.lean) requires a decoded
+boundary for fall-through and every in-range target. It checks that the
+taken target is canonical and uses the retired RIP to decide whether the
+branch left the symbol. Every live state can step and every step preserves
+memory. This does not establish termination, branch reachability or any
+behavior after the transfer. The separate edge check below starts at the
+branch and requires a destination fetch.
+
 ### External conditional destinations
 
 The minimal image has **544** proposed external conditional edges.
@@ -210,6 +238,31 @@ Instruction fetch uses the immutable load image at link addresses. Data
 and return-stack operands use the CPU's total virtual store. The property
 does not establish permissions, text and data coherence, stack balance,
 successful return, destination behavior, boot reachability or source equivalence.
+
+### Linked entry stack allocation
+
+The `--saves` replay found 1,965 entry prefixes with optional ENDBR64,
+one or more non-RSP register pushes and an immediate positive subtraction
+from RSP. Of these, 112 lacked a file-backed executable load window.
+The other **1,853** entries cover **9,323** saved words. They include
+1,623 short and 230 long immediate encodings. These entries overlap other
+properties and do not increase the counts through a transfer.
+
+[LinkedAllocation.batch](../solver/Solver/EndToEnd/LinkedAllocation.lean)
+checks the exact ELF64 function extent, loaded prefix bytes and decoded
+instructions. From a live entry CPU, the sequential machine executes the
+prefix to a live endpoint. With `n` pushes and reservation `a`, RSP falls
+by `8*n + a` modulo 2^64. The last pushed value is readable at final RSP
+plus `a`, with earlier entry values at successive eight-byte offsets.
+All bytes outside those slots retain their entry values, including the
+reserved space. The step contract permits at most a quadword push below
+the current RSP. Instruction fetch uses immutable physical text and the
+stack uses local ISA memory. The proof ends immediately after SUB and
+does not establish stack mapping, interference safety or a return.
+
+`allocated.jsonl` records register order, written and reserved byte counts
+and the theorem in `Allocated.lean`. Its SHA-256 is
+`c0a06423218606410c1f1906d7c9b2fe5cf73d07edcaaa2f1460bee0d5c1a524`.
 
 ### Selected CPU write exclusion under interference
 
@@ -466,8 +519,8 @@ each instruction and every outgoing edge, including back edges, against
 the emitted function. An overwrite drops the old fact unless the new
 value is proved concrete. The sweep skips bodies with inline assembly,
 unsupported transfers or unresolved aggregate offsets. It gives no credit for
-branches whose selectors depend on unproved results such as an external
-return value or a loop-carried phi.
+branches whose selectors depend on an intrinsic without a scalar evaluator. Selectors that depend on a callee's result are conditional
+on [the call-result contract](#selectors-over-callee-results).
 
 `View.frameLift_sound` lifts the register invariant to the selected CPU.
 For 1,676 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
@@ -549,6 +602,61 @@ proposed. Checked arithmetic is an instruction rather than a call here.
 To check the proposals from the emitted function to the kernel, run
 `python3 tests/extractor/test_dispatch_sweep.py` after `lake build`.
 
+#### Selectors through phis
+
+A certificate lists, per block, the phi results it relies on. Every edge into
+the block, back edges included, must give each of them a definite input, and
+the entry block may list none.
+[Dispatch.verifiedJoins](../solver/Solver/EndToEnd/Dispatch.lean) and its
+returning and call-result forms carry this through execution. An `unreachable`
+terminator has no selector, so its block is admitted. Reaching it is outside
+this property.
+
+A replay over the emitted functions of the minimal build had the kernel accept
+4,159 selector proposals with no failed batch, up from 3,569. The closed count
+rose from 298 to 332. As below, this replay skipped the inventory identity
+check, so the tables here keep their earlier counts.
+
+#### Selectors over callee results
+
+[Dispatch.verifiedDefinedCalls](../solver/Solver/EndToEnd/Dispatch.lean)
+covers selectors computed from the result of a direct or indirect call to a
+function that is not an LLVM intrinsic. The returning machine accepts any
+register state on return, so no contract over it can promise a word. The
+theorem instead takes any machine whose steps refine the returning machine and
+asks for `ContractSatisfied` on two guarantees: a return into a named result
+leaves a word there, and, where needed, loads do too. `answering_answers` and
+`answering_returns` show that the call premise holds on the restricted machine
+and that a pending call can still return there. Every such certificate is
+conditional. It does not show that any callee in this build meets the premise.
+
+A replay over the emitted functions of the minimal build had the kernel accept
+3,569 selector proposals with no failed batch. Of these, 1,580 rest on the
+call premise, 813 of them also on the load premise. The closed count is 298.
+The replay skipped the inventory identity check of the full sweep, so the
+tables here keep their earlier counts.
+### Write exclusion through direct callees
+
+[CallGraph.ReadOnly.verified](../solver/Solver/CallGraph/ReadOnly.lean)
+enters each callee body, saves the caller continuation and shows that no
+step of the selected CPU writes RAM or MMIO. The whole-build search binds
+a direct call to a non-weak definition in the same unit, or else to the
+one strong definition among the objects in `vmlinux.a`. It keeps the
+functions whose whole call tree stores nothing. Indirect calls, inline
+assembly, LLVM intrinsics without a scalar evaluator and unbound symbols
+exclude a function.
+
+On `beeee83a` with the IR snapshot below, 241 functions with direct calls
+are closed, 180 of them through a callee in another unit. The 1,545
+functions of the write exclusion row make no such call, so the two rows
+are disjoint. Symbol binding, like extraction, is an input to the theorem.
+The claim does not cover other CPUs, devices or runtime text patching.
+
+To repeat the count, extract with `klean-extract llvm --pack
+tests/extractor/preempt.toml --work-dir W/ir --json W/extract.json` and run
+`python3 usecases/linux/scripts/callees.py --build-dir B --work-dir W
+--inventory W/extract.json --lock W/lock`.
+
 ### Pointer casts and checked arithmetic
 
 The write exclusion and step bound searches also accept `ptrtoint`,
@@ -570,6 +678,25 @@ of the full sweep, so the table above keeps its earlier measurement.
 
 The earlier column counts proposals made by the previous search on the same
 input. Only the new certificates were checked in this replay.
+
+### Write exclusion across read-only inline assembly
+
+[ReadOnly.verifiedTemplates](../solver/Solver/EndToEnd/AsmReadOnly.lean)
+extends the returning-call exclusion to three template shapes: a `mov` from
+`%fs` or `%gs` memory, the bit-counting instructions between substituted
+operands, and `pause`.
+[ReadTemplate.frame](../solver/Solver/Isa/ReadTemplate.lean) proves that every
+encoding of these shapes preserves x86 memory. That each template return in an
+implementation executes one of those encodings is the residual
+`binaryBinding` premise. These certificates therefore count as conditionally
+machine verified and not as closed.
+
+A replay over 16,979 emitted functions proposed 397 functions, and the kernel
+accepted all of them. The replay did not repeat the inventory identity check
+of the full sweep. The returning-call search rejects every one of these
+functions, so the counts do not overlap. The sweep reports them as
+`read_only.read_templates`. Templates that store, lock a read-modify-write,
+access a port or hold more than one instruction remain rejected.
 
 ### Write exclusion and access order across returning calls
 
@@ -642,17 +769,30 @@ mark in its own CPU steps. Calls can change memory and return poison.
 Callee writes, selector safety, termination and linked execution are
 outside this property.
 
-A store-only replay of the minimal build at `a298668a` with this change
-checked all 16,979 function identities from 773 units. Of 8,113 functions
-containing a store, 574 passed with no residual premises, including 96
-with cyclic control flow and 454 with external calls. These sets overlap.
-The original register search on the same inputs certified 221 functions,
-89 without a load premise. All 89 identities appear in the new set.
-The two entry contracts differ, so keep these rows separate.
+The search treats inline assembly and intrinsics without a result
+rule as calls. A reply can change the result register. Values saved
+in other SSA registers survive. A store of the reply itself requires
+evidence of definedness. The property excludes writes inside assembly
+and intrinsics, including memory copies and fills. The sweep still
+rejects intrinsic range attributes, unsupported lowering and units
+with `returns_twice`.
+
+A store-only replay compared both searches on 773 freshly extracted
+units of the minimal build. The search at `ae5b2b78` closed 574 of
+the 8,113 functions containing a store. All 574 proofs replayed with
+the same cuts. Of the 921 additions, the old search excluded 228 for
+inline assembly, 490 for intrinsics and 203 for both. Of the 431
+functions with assembly, 393 had a nonblank template. These counts
+give no credit for the instructions inside those templates.
 
 | Emitted SSA functions | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| Minimal build, caller store payloads | 16,979 | 574 | 574 | 574 |
+| Minimal build, caller store payloads | 16,979 | 1,495 | 1,495 | 1,495 |
+
+The earlier replay at `a298668a` included 96 cyclic functions and 454
+with external calls among its 574 proofs. It covered all 89 functions
+closed by the register search under a different entry contract.
+Keep the two counts separate.
 
 The Linux and musl sweeps record `defined_stores.reduced_product` and
 `reduced-stores.jsonl`. The standalone `klean-solve flow --reduced-product`
@@ -913,6 +1053,17 @@ outputs. The counts include four `movsb` and `movsw` sites in
 direction flag on the virtual byte view. Device behaviour, fault delivery
 and binary binding remain premises.
 
+### Divider-clearing alternative
+
+The assembly command accepts an alternative whose original path is empty and
+whose replacement is an input-only `div $2` on the literal 32-bit values 0, 0
+and 1. Both paths are recorded, and the replacement uses the checked register
+divide certificate. The literal inputs leave EAX and EDX unchanged, which the
+constraint list assumes. On a separate run, five sites move from
+`ControlFlowLiftingDebt` to `x86lean`, taking the full-stream `PrivAsmTCB` from
+339 to 334. Path selection, patching, operand allocation and binary binding
+remain premises. The sweep tables above were not re-measured for this change.
+
 ## Reproduce
 
 Set SOURCE and BUILD to the existing Linux source and build directories.
@@ -951,6 +1102,7 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --saves --work-dir "$WORK/allocated"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```

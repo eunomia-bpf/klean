@@ -475,3 +475,15 @@ lean cc 加上bpflean 加上x86lean 以外能不能非常简单就能直接证�
 ```text
 我觉得重点不是这个，就是我们重点只有三和四，就是可启动 Linux + 端到端 + 自治。
 ```
+
+### `K-127` — Top Priority: Whole-Build Coverage, Automatic Uplift & Automatic Proof (`2027-01-01T06:26:37Z`)
+
+```text
+重点是不是覆盖率和这个自动的 uplift 和证明是最优先的？
+```
+
+### `K-128` — Arbitrary Input -> Automated End-to-End Behavioral Proof (`2027-01-01T06:27:06Z`)
+
+```text
+有了这个自动化，我们就可以任意证明，我给出一个东西之后会发生什么。
+```

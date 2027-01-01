@@ -194,7 +194,9 @@ Leancc scales to tens of thousands of kernel functions—and from Linux upward t
 
 ---
 
-## 7. Frozen v2.0 Milestones & Vertical Architecture Benchmark
+## 7. Execution Priority (P0) & v2.1 Milestones
+
+> **Execution Priority (P0)**: Expanding **whole-build coverage** and **automated uplift & proof** (`Extracted -> LocallyCertified -> ConditionallyMachineVerified -> ClosedForProperty`) across unmodified Linux (`16,979` functions, `22,069` inline-asm sites, `.S` entry, linked `vmlinux` ELF) is the highest-priority engineering work—because automated uplift and proof is the engine that lets Leancc prove, for any given program, input, or patch, exactly what happens end-to-end.
 
 | Milestone | Scope | Acceptance Criteria (Zero Hand-Written Usecase Lean) |
 | --- | --- | --- |

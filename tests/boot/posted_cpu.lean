@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PostedCopy
+import Solver.EndToEnd.CopyReplay
 
 namespace PostedCpuTest
 open Solver.Core Solver.Machine Solver.EndToEnd

@@ -117,13 +117,15 @@ example : checkChunks mapped 1 2 [255] [[rd], [wr 255], [.tau]] = some [] ∧
     checkChunks mapped 1 2 [255] [[rd2], [wr2 255], [.tau]] = none := by
   decide +kernel
 
--- The same three split points for a two-byte access landing inside a chunk.
+-- A wide access inside a chunk fails even when both writes have a byte
+-- available and each write is followed immediately by its completion.
 example : checkChunks mapped 1 2 [255] [[rd, wr 255, .tau]] = some [] ∧
     checkChunks mapped 1 2 [255] [[rd2, wr 255, .tau]] = none ∧
     checkChunks mapped 1 2 [255] [[rd, wr2 255, .tau]] = none ∧
-    checkChunks mapped 1 2 [255] [[rd, wr 255], [rd2, wr 255], [.tau]] = none ∧
-    checkChunks mapped 1 2 [255] [[rd2, wr 255], [.tau, rd, wr 255, .tau]] = none ∧
-    checkChunks mapped 1 2 [255] [[rd, wr2 255], [.tau, rd, wr 255, .tau]] = none := by
+    checkChunks mapped 1 2 [255, 255] [[rd, wr 255], [.tau, rd, wr 255, .tau]] = some [] ∧
+    checkChunks mapped 1 2 [255, 255] [[rd, wr 255], [.tau, rd2, wr 255, .tau]] = none ∧
+    checkChunks mapped 1 2 [255, 255] [[rd2, wr 255], [.tau, rd, wr 255, .tau]] = none ∧
+    checkChunks mapped 1 2 [255, 255] [[rd, wr2 255], [.tau, rd, wr 255, .tau]] = none := by
   decide +kernel
 
 -- The final completion updates the actual register despite the unsent suffix.

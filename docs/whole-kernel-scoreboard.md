@@ -3,9 +3,13 @@
 ## Property-relative coverage
 
 Measured 2027-01-01 UTC with Clang 19.1.7 and Lean 4.35.0 against
-the minimal bootable build below. The function checks use `1327b9f`.
-The assembly replay uses #219 on `b63097f` with the same ordered
-input stream. Each row counts a separate property. A function can occur
+the minimal bootable build below. The preemption and inline assembly rows use
+fresh extraction from `9765a39c`, [execution proofs at
+`7ca7200b`](../solver/Solver/EndToEnd/LinkedCounter.lean) and the
+[sweep at `d28052e7`](../usecases/linux/scripts/linked_sites.py).
+The SSA rows retain the earlier `1327b9f` measurements. The independent
+linked range, device and slot results below were not rerun for this change.
+Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
 function on `Klean.Llvm.Effect.Hardware.machine`, except that selector proofs
 for functions with calls use
@@ -16,13 +20,13 @@ inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | 0 |
+| [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | 1 |
 | [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,730 | 1,730 | 268 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
-| [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
+| [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,710 | 15,820 | 404 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 295 | 295 | 295 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
@@ -426,8 +430,8 @@ establish faithful lowering from the source or binding to linked bytes.
 ### What the conditional Flow count means
 
 The two proofs establish the same `Flow.balance` contract. The counts
-are disjoint. Every function in both groups still requires a binding to
-the actual execution.
+are disjoint. A separate linked proof closes the counter property for
+one of the local candidates under the entry conditions below.
 
 #### 645 functions with local invariants
 
@@ -435,7 +439,7 @@ The sweep reconstructs each candidate from the frozen LLVM files, matches
 its source, symbol, IR hash, status and interface hash to the call graph,
 and replays the scanned invariant in Lean. It audits the resulting machine
 theorem for each function, including those with warm cache hits. The graph
-SHA-256 is `10b37717d275f5bd8143359b88615548018857a41ce2ec4fd2ebc0515c97340c`.
+SHA-256 is `c16c4ed29757184f2c5625a449a4e7f6f95de98790cfa9a1a6e155e86941da94`.
 
 At every reachable block entry, the ordered effects respect resource
 exclusions and release only held resources. A return restores the
@@ -452,7 +456,7 @@ The proof uses `View.frameLift_sound` and retains two premises in
 A caller can consume the exact balance contract through
 `Verified.discharge`, retaining both premises and its own dependencies.
 These counts cover balance and exclusions in the selected projection.
-Linked execution and callee implementations remain unproved. For other
+These certificates alone leave linked execution and callees open. For other
 packs, additional `req:` guards stay local to the scanned certificate.
 
 #### 2,757 functions with transitive resource preservation
@@ -481,7 +485,47 @@ observation must match entry and control transfers. The invocation
 stack and resource observation must match entry and every machine step,
 including interference, by stuttering or following a projected move.
 Neither call resolution nor the local instruction receipts prove these
-bindings. Preemption balance remains open on the linked kernel.
+bindings for this group.
+
+### Linked counter and inline site replay
+
+The [site sweep](../usecases/linux/scripts/linked_sites.py) matches unique
+source-qualified definitions and sized ELF functions. It checks the
+template, constraints, occurrence and operand against the linked range.
+The ordered key includes the block and instruction index. The compiler's
+source attribution and the ELF symbol inventory are provenance inputs.
+Lean reads the ELF program headers, compares loaded executable bytes with
+each proposed cut, then checks and audits the literal proofs. Nine of
+412 proposed windows lacked executable file backing and received no credit.
+
+**One function** meets the [counter contract](../solver/Solver/EndToEnd/LinkedCounter.lean).
+The extracted increment and decrement in `strict_work_handler` resolve
+to the same eight-byte object. Execution begins at ENDBR64 on a live CPU
+whose GS-relative word is nonzero and below the unsigned maximum. Both
+RIP-relative displacements are checked. INC raises the word by one,
+DEC restores it and clears ZF, so JE falls through to RET. All five-step
+paths on that CPU preserve the incoming word, including a terminal return
+fault. The proof constructs the fetched execution on `Binary.machine`,
+checks the shared counter steps and bound, and gives Iris updates for
+acquiring and releasing the share. The mover proof applies to distinct
+thread-owned cells. No interleaving or shared-memory atomicity is claimed.
+Zero entry can reach an out-of-line call and remains open. The proof
+covers the full word, without inferring scheduling or interrupt behavior.
+
+**404 inline sites** have linked sequential effects. The function proof
+accounts for both updates. [Single-site replay](../solver/Solver/EndToEnd/LinkedInline.lean)
+checks 400 absolute GS loads with the actual destination register and
+displacement and two SERIALIZE instructions with their fence and compiler
+marker. These are instruction-entry results. They use immutable text and
+the ISA's virtual data store. They assume the recorded build, instruction
+support and successful access. They give no runtime patch, page translation
+or source-to-binary compiler correctness guarantee.
+
+The 403 audited theorems in `InlineReplay.lean` have file SHA-256
+`50f87fd1b87f8d6935427a5936f179e87b25ae092ba8949ff7e5e9fe9c42d7b3`.
+The join from ordered site hashes to PCs, bytes and theorem names in
+`inline-linked.jsonl` has SHA-256
+`d562963995ff13d83d9c47839324bbc08a71ca7a2b2f5546c7a7c042949d7cf8`.
 
 ### Subsystem totals
 
@@ -489,19 +533,19 @@ The [scope manifest](../usecases/linux/packs/sweep.toml) partitions C
 inputs by source path. Flow local and conditional counts coincide. Frame
 proofs form a subset of Flow. Empty scopes have no compiled C inputs.
 
-| Scope | C units | Functions | Flow | Frame proofs | Sites | Sites local | Sites conditional |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| mm | 58 | 1,680 | 246 | 185 | 2,947 | 2,933 | 2,267 |
-| fs | 95 | 2,224 | 385 | 217 | 3,255 | 3,237 | 2,600 |
-| ipc | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| kernel/locking | 9 | 138 | 29 | 10 | 561 | 560 | 456 |
-| kernel/sched | 4 | 672 | 187 | 114 | 1,285 | 1,284 | 1,046 |
-| drivers | 88 | 2,386 | 286 | 280 | 1,171 | 1,171 | 698 |
-| net | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| crypto | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
-| kernel/bpf | 60 | 2,544 | 676 | 570 | 2,901 | 2,891 | 2,302 |
-| Other | 459 | 7,335 | 1,593 | 1,381 | 9,949 | 9,621 | 6,445 |
-| Total | 773 | 16,979 | 3,402 | 2,757 | 22,069 | 21,697 | 15,814 |
+| Scope | C units | Functions | Flow | Frame proofs | Sites | Sites local | Sites conditional | Sites closed |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| mm | 58 | 1,680 | 246 | 185 | 2,947 | 2,933 | 2,267 | 57 |
+| fs | 95 | 2,224 | 385 | 217 | 3,255 | 3,237 | 2,600 | 95 |
+| ipc | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| kernel/locking | 9 | 138 | 29 | 10 | 561 | 560 | 456 | 5 |
+| kernel/sched | 4 | 672 | 187 | 114 | 1,285 | 1,284 | 1,046 | 24 |
+| drivers | 88 | 2,386 | 286 | 280 | 1,171 | 1,171 | 698 | 11 |
+| net | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| crypto | 0 | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
+| kernel/bpf | 60 | 2,544 | 676 | 570 | 2,901 | 2,891 | 2,302 | 43 |
+| Other | 459 | 7,335 | 1,593 | 1,381 | 9,949 | 9,634 | 6,451 | 169 |
+| Total | 773 | 16,979 | 3,402 | 2,757 | 22,069 | 21,710 | 15,820 | 404 |
 
 For the following four properties the local and conditional counts coincide. Only the
 defined-store property has a smaller closed count.
@@ -542,20 +586,19 @@ only through each function's first multiline `callbr` reproduces the older
 20,436. The other 1,633 sites occur later in those same functions.
 Standalone assembly files are outside this count.
 
-The old cutoff omitted 1,309 instruction receipts, 233 empty compiler
-barriers and 91 unresolved sites. The register instruction replay later
-covers 15 of them. The remaining 76 comprise 18 control-flow,
-50 ISA contract, 3 privilege and 5 interrupt obligations. Every omitted
-site also needs binary binding. The sweep checks the two disjoint parts
+The omitted suffix has 1,328 instruction receipts, 233 empty compiler
+barriers and 72 unresolved sites. The residuals comprise 18 control-flow,
+46 ISA contract, 3 privilege and 5 interrupt obligations. Two sites
+in this suffix have linked proofs. The sweep checks the two disjoint parts
 against the full stream at each tier and reconciles each part across
 subsystems. Read `callbr_partition` under `assembly` or an individual
 scope for both sets of tiers and the later sites' primary debt.
 
 | Inline assembly sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| Through first `callbr` or end of function | 20,436 | 20,140 | 15,115 | 0 |
-| After first `callbr` | 1,633 | 1,557 | 699 | 0 |
-| Full stream | 22,069 | 21,697 | 15,814 | 0 |
+| Through first `callbr` or end of function | 20,436 | 20,149 | 15,119 | 402 |
+| After first `callbr` | 1,633 | 1,561 | 701 | 2 |
+| Full stream | 22,069 | 21,710 | 15,820 | 404 |
 
 **Atomic ops = 0** counts the LLVM opcodes `atomicrmw`, `cmpxchg` and `fence`.
 The sweep cross-checks these counts against Clang IR. It separately
@@ -577,7 +620,7 @@ These counts are subsets of the 22,069 sites and do not increase that total.
 | Concurrent atomicity | 3,455 | 0 | 0 | 0 |
 
 Of 12,308 sites with a memory clobber, 4,427 are empty compiler barriers,
-7,735 have instruction certificates and 146 remain unresolved. Of the
+7,739 have instruction certificates and 142 remain unresolved. Of the
 locked templates, 3,247 also carry a memory clobber. These populations
 overlap. A clobber constrains the compiler and alone cannot establish
 device visibility.
@@ -586,25 +629,26 @@ device visibility.
 | --- | ---: | ---: |
 | Empty memory clobber | 4,194 | 4,427 |
 | Empty register constraint | 70 | 75 |
-| Sequential x86lean | 13,776 | 14,708 |
+| Sequential x86lean | 13,785 | 14,721 |
 | System interface | 2,100 | 2,487 |
 | LNSym | 0 | 0 |
-| PrivAsmTCB | 296 | 372 |
+| PrivAsmTCB | 287 | 359 |
 | Total | 20,436 | 22,069 |
 
-The assembly command and sweep agree on 21,697 locally certified sites.
-Of these, 17,270 reference 227 distinct instruction certificates. Another
+The assembly command and sweep agree on 21,710 locally certified sites.
+Of these, 17,283 reference 230 distinct instruction certificates. Another
 4,427 match one audited empty barrier template. Of 5,457 functions with
-sites, 5,248 have no residual site in the assembly command's classification.
+sites, 5,254 have no residual site in the assembly command's classification.
 
 The sweep independently rechecks site keys, lowering, canonical bytes
-and machine proofs. Of 15,814 conditional results, 11,387 direct sites
-use 88 distinct effects lifted by `Instruction.replay` to contracts on
+and machine proofs. Of 15,820 conditional results, 11,391 direct sites
+use 90 distinct effects lifted by `Instruction.replay` to contracts on
 the issuing CPU. The `binaryBinding` premise requires dispatch, bytes,
 operand allocation and the sequential step rule. Multi-instruction paths
 and system interfaces receive no credit from a constituent alone.
 
-For the other 4,427 sites, Lean checks `Site.isBarrier` and the identity
+Two additional SERIALIZE results use the linked fence proof.
+For the remaining 4,427 sites, Lean checks `Site.isBarrier` and the identity
 effect of zero instructions in both interpreters. The theorem
 [`Occurrence.barrierReplay`](../solver/Solver/Isa/Dispatch.lean)
 preserves the compiler marker on the full trace. Binding must establish
@@ -614,17 +658,17 @@ hardware ordering follows. Empty templates with input dependencies
 are excluded from this rule.
 
 The sweep reads the solver's debt assignment for each residual site.
-The first five rows partition all 372 residuals. The last row overlaps
-every category because canonical replay leaves final binary binding open.
+The first five rows partition all 359 residuals. The last row overlaps
+every category and excludes the 404 sites with linked receipts.
 
 | Debt | Sites | Next obligation |
 | --- | ---: | --- |
 | ControlFlowLiftingDebt | 108 | Branching assembly and alternatives |
-| IsaContractDebt | 235 | Operand constraints, decoding and remaining instruction effects |
+| IsaContractDebt | 222 | Operand constraints, decoding and remaining instruction effects |
 | MissingInterruptSemantics | 8 | Interrupt acceptance and restore |
 | MissingPrivilegeSemantics | 10 | Privileged register effects |
 | MissingDeviceSemantics | 11 | Remaining device interactions |
-| MissingBinaryBinding | 22,069 | Link final instruction bytes, operands and relocations |
+| MissingBinaryBinding | 21,665 | Link final instruction bytes, operands and relocations |
 
 ### Register instructions
 
@@ -634,33 +678,34 @@ RDFSBASE (3), RDGSBASE (1), WRFSBASE (2), WRGSBASE (1) and STR (1).
 SERIALIZE retires only with an empty issuer store buffer. The CR4 gates,
 the canonical address check for base writes and the zeroed arithmetic
 flags of the random instructions are part of the model. Values of XGETBV,
-RDRAND, RDSEED and STR come from an external response source. Feature
-support, fault delivery, operand allocation and binary binding remain
-open, so no site gains a conditional or closed result. WBINVD and VERW
+RDRAND, RDSEED and STR come from an external response source. Only two of the
+five SERIALIZE windows have executable backing. They close for supported
+execution with no pending marker and an empty issuer queue. The other
+18 register sites retain binding or platform obligations. WBINVD and VERW
 stay residual because their effect on caches and CPU buffers is not
 modelled.
 
 ## Reproduce
 
 Set SOURCE and BUILD to the existing Linux source and build directories.
-Use an external scratch directory and a shared build lock.
+Use a fresh external scratch directory.
 
 ```sh
 export LAKE_JOBS=2
 WORK=$(mktemp -d)
-flock "$LOCK" lake build Solver EnvSpec Extractor Klean klean-extract klean-solve
+lake build Solver EnvSpec Extractor Klean klean-extract klean-solve
 lake env lean .klean/AxiomCheck.lean
 python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUILD" \
-  --work-dir "$WORK/sweep" --lock "$LOCK"
+  --work-dir "$WORK/sweep"
 ```
 
 When `$BUILD/vmlinux` exists the sweep includes `linked` and `linked_shadow`.
 To replay the linked checks after building, use a fresh directory.
 
 ```sh
-flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
-flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
+.lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
 
 `shadow.jsonl` records each checked address, operation and byte sequence.
@@ -718,7 +763,8 @@ sweep in a fresh directory. The subsystem boundaries stay the same.
 The sweep checks function identities, cold and warm graph hashes, proof
 counts, ordered site hashes and per-instruction receipts before writing
 `summary.json`. Read `tiers` for Flow, `dispatch.tiers` for selector
-definedness and `assembly.tiers` for instruction effects. The `ir` field
+definedness and `assembly.tiers` for instruction effects. The `linked_sites` field
+records the entry conditions, counts and receipt digests. The `ir` field
 records the module digest and atomic load and store counts.
 `flow_machine` and `call_frames` give the separate proof counts and residual
 categories. The latter records digests of the replay and `frames.jsonl`,
@@ -734,7 +780,7 @@ place of underscores. Each `scopes` entry reports all seven sets of tiers.
 `atomic_opcodes` breakdown must sum to `atomic_ops`. The assembly report
 retains the category counts through and after the first `callbr`.
 The per-scope `primary_debt` partition excludes `MissingBinaryBinding`,
-which applies to every site. `locked_by_category` and
+which applies to sites without linked receipts. `locked_by_category` and
 `memory_clobbers_by_category` are overlapping counts. The latter includes
 nonempty assembly with a memory clobber. The sweep checks the compiler
 barrier flag against the extracted constraints at each site.

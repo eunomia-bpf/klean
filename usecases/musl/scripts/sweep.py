@@ -15,6 +15,7 @@ ROOT = HERE.parents[1]
 BIN = ROOT / ".lake/build/bin"
 # Reuse the existing audited replay drivers, including their identity checks.
 sys.path[:0] = [str(ROOT), str(ROOT / "solver/flow"), str(ROOT / "usecases/linux/scripts")]
+from solver.isa.elf_projection import copy_entries
 from usecases.linux.scripts import sweep as whole
 from usecases.musl.scripts.build import PIN, check_source, database
 import buffer
@@ -252,10 +253,11 @@ def linked(work, build, lock, artifact, commands):
 def summarize_linked(path, build, artifact, commands):
     report = load(path)
     entries = report.pop("entries")
+    copied = copy_entries(report, entries)
 
     def closed(row):
         return (row.get("residual") == [] or row.get("boundary", {}).get("residual") == []
-                or row.get("frame", {}).get("residual") == [])
+                or row.get("frame", {}).get("residual") == [] or row["address"] in copied)
 
     frames = [r["frame"] for r in entries if "frame" in r]
     for cut, label in [(False, "through_return"), (True, "syscall_cut")]:

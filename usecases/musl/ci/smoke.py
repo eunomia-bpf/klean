@@ -9,6 +9,7 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parents[2]))
+from solver.isa.elf_projection import copy_entries
 from usecases.musl.scripts.build import database
 from usecases.musl.scripts.sweep import rows, run, summarize_linked, summarize_scc
 
@@ -223,6 +224,103 @@ unknown_target:
     assert changed["frame"]["through_return"]["ClosedForProperty"] == 5
 
 
+def check_copies(root):
+    """An unsized dispatch jumps ahead to an aliased forward entry."""
+    source = root / "copies.s"
+    source.write_text("""
+.text
+.globl choose, stream, alternate
+.type choose,@function
+choose:
+    mov %rdi,%rax
+    sub %rsi,%rax
+    cmp %rdx,%rax
+    jae .Lstream
+    mov %rdx,%rcx
+    lea -1(%rdi,%rdx),%rdi
+    lea -1(%rsi,%rdx),%rsi
+    std
+    rep movsb
+    cld
+    lea 1(%rdi),%rax
+    ret
+.type stream,@function
+.type alternate,@function
+stream:
+alternate:
+.Lstream:
+    mov %rdi,%rax
+    cmp $8,%rdx
+    jb .Lwide
+    test $7,%edi
+    je .Lwide
+.Lalign:
+    movsb
+    dec %rdx
+    test $7,%edi
+    jne .Lalign
+.Lwide:
+    mov %rdx,%rcx
+    shr $3,%rcx
+    rep movsq
+    and $7,%edx
+    je .Lret
+.Lbytes:
+    movsb
+    dec %edx
+    jne .Lbytes
+.Lret:
+    ret
+.size stream, .-stream
+.data
+.quad choose
+""")
+    image, report = root / "copies", root / "copies.json"
+    solve = HERE.parents[2] / ".lake/build/bin/klean-solve"
+
+    def replay(bias):
+        subprocess.run([solve, "asm", "--linked", image, "--load-bias", str(bias),
+                        "--json", report], check=True)
+        return json.loads(report.read_text())
+
+    for mode, bias in [("-no-pie", 0), ("-shared", 0x400000)]:
+        subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", mode,
+                        "-Wl,-Bsymbolic,-e,choose", source, "-o", image], check=True)
+        result = replay(bias)
+        dispatch, forward = result["entries"]
+        assert forward["symbols"] == ["alternate", "stream"]
+        assert forward["copy"]["kind"] == "forward"
+        assert dispatch["copy"]["kind"] == "move"
+        assert dispatch["copy"]["target"] == forward["runtime_pc"] == forward["address"] + bias
+        assert result["copy"]["forward"]["ClosedForProperty"] == 1
+        assert result["copy"]["move"]["ClosedForProperty"] == 1
+        assert result["LinkedBinaryClosed"] == 2
+        raw = image.read_bytes()
+        if bias:
+            original = report.read_bytes()
+            assert replay(bias) == result and report.read_bytes() == original
+            # The summary must not credit a move with an orphaned target.
+            dispatch["copy"]["target"] += 1
+            try:
+                copy_entries(result, result["entries"])
+            except ValueError as err:
+                assert "missing forward copy target" in str(err)
+            else:
+                raise AssertionError("accepted an unmatched copy target")
+        # Moving the JAE one byte into the target loses just the dispatch.
+        branch = bytes.fromhex(dispatch["copy"]["chunks"][3])
+        assert branch[0] == 0x73 and raw.count(branch) == 1
+        image.write_bytes(raw.replace(branch, bytes([0x73, branch[1] + 1])))
+        changed = replay(bias)
+        assert changed["LinkedBinaryClosed"] == 1
+        assert changed["copy"]["move"]["ClosedForProperty"] == 0
+        # REP STOSQ has the same width but cannot discharge either copy.
+        wide = bytes.fromhex("f348a5")
+        assert raw.count(wide) == 1
+        image.write_bytes(raw.replace(wide, bytes.fromhex("f348ab")))
+        assert replay(bias)["LinkedBinaryClosed"] == 0
+
+
 def check_values(root):
     """A syscall number and a narrow return have separate observations."""
     source = root / "value.c"
@@ -368,6 +466,7 @@ def main():
         check_build_paths(build)
         check_linked(build)
         check_values(build)
+        check_copies(build)
         work = build / "run"
         args = ["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2", "-g",
                 "-fno-discard-value-names", "-c"]

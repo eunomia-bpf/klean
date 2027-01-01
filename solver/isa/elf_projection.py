@@ -39,6 +39,7 @@ def entries(path):
 # File paths and symbol strings do not enter the generated declarations.
 # Search only selects which concrete byte lists to send to the kernel.
 DRIVER = r"""
+import Solver.Certificate.LinkedCopy
 import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedValue
 import Solver.AxiomGate
@@ -83,8 +84,24 @@ run_cmd do
   let starts := entries.foldl (fun set pair => set.insert (pair.1 + bias)) (∅ : Std.HashSet Nat)
   let mut values := 0
   let mut frames := 0
+  let mut copies : Std.HashMap Nat (List (List Nat) × Solver.Binary.Transfer.Forward.Layout) := {}
+  let mut dispatches := #[]
   for (addr, extent) in entries do
     let pc := addr + bias
+    if let some (xs, plan) := LinkedCopy.discover l width pc extent then
+      let data := xs.map (·.map UInt8.toNat)
+      match plan with
+      | .inl f =>
+        let name := Name.mkSimple s!"copy_{pc}"
+        let id := mkIdent name
+        elabCommand (← `(theorem $id : LinkedCopy.Verified $(quote addr) $(quote bias)
+          (Values.chunksOf $(quote data)) none :=
+          LinkedCopy.forward ⟨$(quote f.repLen), $(quote f.jumpLen)⟩
+            (by decide +kernel) (by decide +kernel)))
+        unless Klean.constantOk (← getEnv) name do throwError "copy certificate audit failed"
+        IO.println s!"copy {addr} forward {data}"
+        copies := copies.insert pc (data, f)
+      | .inr j => dispatches := dispatches.push (addr, data, j)
     if let some (peak, trap, g) := Solver.Certificate.LinkedStack.discover l width pc extent widths.size then
       let rows := Solver.Certificate.LinkedStack.rowsOf g
       let name := Name.mkSimple s!"frame_{frames}"
@@ -137,7 +154,22 @@ run_cmd do
       IO.println s!"graph {addr} {stack} {data}"
     unless Klean.constantOk (← getEnv) name do throwError "certificate audit failed"
     count := count + 1
-  IO.println s!"checked {count} {values} {frames}"
+  -- Resolve targets only after every entry has been checked, in either address order.
+  let mut moves := 0
+  for (addr, data, j) in dispatches do
+    let target := (j.target (BitVec.ofNat 64 (addr + bias))).toNat
+    let some (body, f) := copies[target]? | continue
+    let name := Name.mkSimple s!"move_{addr}"
+    let id := mkIdent name
+    elabCommand (← `(theorem $id : LinkedCopy.Verified $(quote addr) $(quote bias)
+      (Values.chunksOf $(quote data)) (some ($(quote target), Values.chunksOf $(quote body))) :=
+      LinkedCopy.move ⟨BitVec.ofNat 64 $(quote j.disp.toNat), $(quote j.jumpLen), $(quote j.repLen)⟩
+        ⟨$(quote f.repLen), $(quote f.jumpLen)⟩ (by decide +kernel) (by decide +kernel)
+        (by decide +kernel) (by decide +kernel) (by decide +kernel)))
+    unless Klean.constantOk (← getEnv) name do throwError "move certificate audit failed"
+    IO.println s!"copy {addr} {target} {data}"
+    moves := moves + 1
+  IO.println s!"checked {count} {values} {frames} {copies.size + moves}"
 """
 
 
@@ -176,7 +208,8 @@ def replay(path, bias=0):
                          text=True, stdout=subprocess.PIPE, env=dict(os.environ, KLEAN_ELF=str(path)))
     if run.returncode:
         raise ValueError(run.stdout[-3000:])
-    slots = count = values = frames = None
+    slots = count = values = frames = copies = None
+    copied = set()
     framed = set()
     observed = set()
     closed = set()
@@ -220,6 +253,21 @@ def replay(path, bias=0):
             rows[pc].update(runtime_pc=pc + bias, boundary=dict(
                 kind=kind, value=int(number), residual=[], chunks=[bs.hex() for bs in chunks]))
             observed.add(pc)
+        elif tag == "copy":
+            addr, target, data = value.split(" ", 2)
+            pc = int(addr)
+            chunks = [bytes(bs) for bs in json.loads(data)]
+            if (pc in copied or not 0 < sum(map(len, chunks)) <= rows[pc]["extent"]
+                    or any(not 0 < len(bs) <= 15 for bs in chunks)):
+                raise ValueError("inconsistent copy receipt")
+            receipt = dict(kind="forward", chunks=[bs.hex() for bs in chunks], residual=[])
+            if target != "forward":
+                dest = int(target) - bias
+                if dest not in copied or rows[dest]["copy"]["kind"] != "forward":
+                    raise ValueError("missing forward copy target")
+                receipt.update(kind="move", target=int(target))
+            rows[pc].update(runtime_pc=pc + bias, copy=receipt)
+            copied.add(pc)
         elif tag == "frame":
             addr, peak, trap, restored, data = value.split(" ", 4)
             pc = int(addr)
@@ -242,8 +290,9 @@ def replay(path, bias=0):
                 call_depth=max(len(r["saved"]) for r in graph)))
             framed.add(pc)
         elif tag == "checked":
-            count, values, frames = map(int, value.split())
-    if (count != len(closed) or values != len(observed) or frames != len(framed) or slots is None
+            count, values, frames, copies = map(int, value.split())
+    if (count != len(closed) or values != len(observed) or frames != len(framed)
+            or copies != len(copied) or slots is None
             or sha256(path.read_bytes()).hexdigest() != digest):
         raise ValueError("incomplete replay or changed ELF")
 
@@ -255,6 +304,11 @@ def replay(path, bias=0):
                     property="exact trace and unchanged memory with constant RAX at SYSCALL or RET, or fixed tail RIP")
     for kind in ("syscall", "ret", "tail"):
         boundary[kind] = tiers(sum(rows[pc]["boundary"]["kind"] == kind for pc in observed))
+    copy = dict(property="exact byte copy, destination frame, result and step count through RET",
+                theorems=dict(forward="Solver.Certificate.LinkedCopy.forward",
+                              move="Solver.Certificate.LinkedCopy.move"))
+    for kind in ("forward", "move"):
+        copy[kind] = tiers(sum(rows[pc]["copy"]["kind"] == kind for pc in copied))
     proofs = [rows[pc]["frame"] for pc in framed]
     frame = dict(theorem="Solver.Certificate.LinkedStack.verified",
                  property="data unchanged outside the reported window below entry RSP",
@@ -271,9 +325,33 @@ def replay(path, bias=0):
                 bounded_leaves=leaves, read_only=count - stack_graphs, stack_graphs=stack_graphs,
                 direct_callers=callers,
                 relocations=dict(relative=slots.count(8), glob_dat=slots.count(6), jump_slot=slots.count(7)),
-                tiers=tiers(count), boundary=boundary, frame=frame,
-                LinkedBinaryClosed=len(closed | observed | framed),
+                tiers=tiers(count), boundary=boundary, frame=frame, copy=copy,
+                LinkedBinaryClosed=len(closed | observed | framed | copied),
                 entries=list(rows.values()))
+
+
+def copy_entries(report, entries):
+    """Reconcile the two copy tiers and their runtime edges before counting the union."""
+    pcs = {"forward": set(), "move": set()}
+    targets = set()
+    for row in entries:
+        if "copy" not in row:
+            continue
+        receipt = row["copy"]
+        kind, addr = receipt["kind"], row["address"]
+        if (kind not in pcs or receipt["residual"] != []
+                or row["runtime_pc"] != addr + report["load_bias"]
+                or ("target" in receipt) != (kind == "move")):
+            raise ValueError("inconsistent copy receipt")
+        pcs[kind].add(addr)
+        if kind == "move":
+            targets.add(receipt["target"] - report["load_bias"])
+    if not targets <= pcs["forward"]:
+        raise ValueError("missing forward copy target")
+    for kind, addresses in pcs.items():
+        if len(addresses) != report["copy"][kind]["ClosedForProperty"]:
+            raise ValueError("inconsistent copy totals")
+    return pcs["forward"] | pcs["move"]
 
 
 def pair(report, work, build):

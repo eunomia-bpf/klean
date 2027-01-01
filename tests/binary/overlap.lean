@@ -1,4 +1,4 @@
-import Solver.Binary.Move
+import Solver.Certificate.LinkedCopy
 
 open Solver.Binary Solver.Binary.Artifact Solver.Binary.Transfer.Overlap
 open Solver.Machine.Image Solver.Machine.Arch.X86 X86
@@ -88,6 +88,17 @@ private theorem copied : Transfer.Forward.LinkedCopy file 4044 ⟨3, 2⟩ forwar
 
 example : Transfer.Move.Linked file 4096 code 4044 forwardCode :=
   Transfer.Move.linked dispatch copied (by decide +kernel) (by decide +kernel)
+
+-- Both windows move by the same bias. A link-time target cannot stand
+-- in for the actual branch destination at the rebased instruction pointer.
+example : Solver.Certificate.LinkedCopy.Verified 4044 4096 forwardCode none :=
+  Solver.Certificate.LinkedCopy.forward ⟨3, 2⟩ (by decide +kernel) (by decide +kernel)
+
+example : Solver.Certificate.LinkedCopy.Verified 4096 4096 code (some (8140, forwardCode)) :=
+  Solver.Certificate.LinkedCopy.move ⟨-67, 6, 2⟩ ⟨3, 2⟩ (by decide +kernel)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+
+example : Layout.target ⟨-67, 6, 2⟩ 8192 ≠ 4044 := by decide +kernel
 
 -- Altering the declared shift also breaks the independent file binding.
 example : file.slice 120 50 ≠ (forwardCode.set 10 [0x48, 0xc1, 0xe9, 2]).flatten := by decide +kernel

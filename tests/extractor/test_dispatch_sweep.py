@@ -6,6 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "usecases/linux/scripts"))
 import dispatch
+from reduced_product import declaration
 
 llvm = dispatch.flow_summary.extract
 
@@ -84,6 +85,40 @@ out:
 declare ptr @pointer()
 """
 
+SCALARS = """
+declare void @external()
+declare i8 @byte()
+declare i8 @llvm.ctpop.i8(i8)
+declare i8 @llvm.fshl.i8(i8, i8, i8)
+declare i8 @llvm.ctlz.i8(i8, i1 immarg)
+declare i8 @llvm.abs.i8(i8, i1 immarg)
+
+define void @mixed(i8 %x) {
+entry:
+  %r = call i8 @byte()
+  %n = call i8 @llvm.ctpop.i8(i8 %x)
+  %v = call i8 @llvm.fshl.i8(i8 %x, i8 %n, i8 3)
+  call void @external()
+  %c = icmp eq i8 %v, 0
+  br i1 %c, label %yes, label %no
+yes:
+  ret void
+no:
+  ret void
+}
+
+define void @loaded(ptr %p) {
+entry:
+  %x = load i8, ptr %p
+  %n = call i8 @llvm.ctpop.i8(i8 %x)
+  switch i8 %n, label %out [ i8 0, label %zero ]
+zero:
+  ret void
+out:
+  ret void
+}
+"""
+
 
 class SweepProposals(unittest.TestCase):
     def setUp(self):
@@ -100,6 +135,35 @@ class SweepProposals(unittest.TestCase):
 
     def test_rejects_a_selector_on_a_call_result(self):
         self.assertIsNone(self.proposal("unguarded"))
+
+    def test_scalar_calls_and_load_premise(self):
+        mixed, loaded = llvm.parse_ll(SCALARS)
+        batch = [dispatch.candidate("unit.c", fn, False) for fn in (mixed, loaded)]
+        self.assertTrue(batch[0][1]["returning"])
+        self.assertEqual(batch[0][1]["incoming"], [("entry", ["x"])])
+        self.assertEqual(batch[1][1]["incoming"], [])
+        self.assertEqual([row["residual"] for _, row in batch], [[], ["softwareContract"]])
+        self.assertIsNone(dispatch.candidate("unit.c", loaded, True))
+        code = dispatch.certificates(batch)
+        # The load-dependent switch must fail if the read premise is removed.
+        code += "theorem cert_2 : check Dispatch1.fn_loaded [] false = false := by decide +kernel\n"
+        dispatch.flow_cache.run_lean(code, len(batch) + 1, dispatch.flow_cache.MEMORY_MIB)
+
+    def test_rejects_unsafe_scalar_calls_even_with_the_original_facts(self):
+        good = "@llvm.fshl.i8(i8 %x, i8 %n, i8 3)"
+        bad = (good.replace("i8 3", "i8 poison"), good.replace("i8 %n", "i8 %r"),
+               "@llvm.ctlz.i8(i8 %x, i1 true)", "@llvm.abs.i8(i8 %x, i1 true)",
+               "@llvm.bswap.i8(i8 %x)")  # Invalid byte-swap width.
+        self.assertEqual(SCALARS.count(good), 1)
+        code = dispatch.certificates([])
+        for i, call in enumerate(bad):
+            with self.subTest(call=call):
+                mixed, _ = llvm.parse_ll(SCALARS.replace(good, call))
+                self.assertIsNone(dispatch.candidate("unit.c", mixed, False))
+                code += (f"namespace Bad{i}\n{declaration(mixed)}end Bad{i}\n"
+                         f'theorem cert_{i} : check Bad{i}.fn_mixed [("entry", ["x"])] false '
+                         '= false := by decide +kernel\n')
+        dispatch.flow_cache.run_lean(code, len(bad), dispatch.flow_cache.MEMORY_MIB)
 
     def test_tracks_casts_addresses_allocations_and_shifts(self):
         batch = [self.proposal("address")]

@@ -11,12 +11,14 @@ from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "solver/flow"))
 import cache as flow_cache
+import forward
+from reduced_product import TOTAL_INTRINSIC
 import summary as flow_summary
 
 
 # Compute only the entry facts needed by selectors or a successor.
 # Lean rechecks each edge and each instruction on the emitted function.
-# A call result is never tracked, so a selector that needs one is rejected.
+# External return values stay untracked even when the caller may resume.
 def entry_facts(fn):
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
@@ -101,6 +103,10 @@ def entry_facts(fn):
                 if not all(require(regs, v) for v in operands):
                     return None
                 continue
+            elif forward.intrinsic(ins) and TOTAL_INTRINSIC.fullmatch(ins["callee"]):
+                if not all(require(regs, v) for v in ins["args"]):
+                    return None
+                continue
             elif op == "select":
                 fields = ("cond", "t", "f")
             else:
@@ -119,7 +125,7 @@ def entry_facts(fn):
 
 
 # Return the emitted definition and its receipt for one proposed function.
-# Functions that call use the machine in which every call may return.
+# Functions with calls use the machine in which every external call may return.
 def candidate(unit, fn, returns_twice):
     llvm = flow_summary.extract
     counts = Counter(i["op"] for _, _, i in llvm.instructions(fn))

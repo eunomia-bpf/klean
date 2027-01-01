@@ -5,6 +5,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "solver/flow"))
 import reduced_product as rp
+import bitwise
 import guard_bounds
 import subtraction
 import truncation
@@ -33,8 +34,16 @@ def main():
         assert rp.infer(fn) is None
         reject(fn, proofs[name])
 
-    # Widening at a back edge must stabilize without dropping the induction bound.
-    assert proofs["bounded_cycle"]["loop", "loop"]["%next"] == rp.Span(5, 15)
+    # Both 0 & 10 and 5 & 10 are zero, so the back edge fixes %next at 5.
+    stable = proofs["bounded_cycle"]
+    assert stable["loop", "loop"]["%next"] == rp.Span(5, 5)
+    # With mask 7, widening overshoots 12. Narrowing must recover the shift
+    # bound, and the old singleton certificate must fail on the new loop.
+    cycle = next(f for f in rp.extract.iter_functions(text.replace("and i8 %n, 10", "and i8 %n, 7"))
+                 if f["name"] == "bounded_cycle")
+    widened = rp.infer(cycle)
+    assert widened["loop", "loop"]["%next"] == rp.Span(5, 12)
+    reject(cycle, stable)
     loop = proofs["guarded_count"]
     assert loop["loop", "body"]["%i"] == rp.Span(0, 126)
     assert loop["body", "loop"]["%next"] == rp.Span(1, 127)
@@ -64,8 +73,10 @@ def main():
     assert rp.infer(swap) is None
     reject(swap, proofs["swap"])
     rejected = len(chunks) - 1
-    # With overlap, plain OR still supplies a defined word.
-    assert rp.binary("or", {}, 8, rp.Span(8, 11), rp.Span(8, 8)) == rp.WORD
+    replay(functions["bounded_cycle"], stable, True)
+    replay(cycle, widened, True)
+    # The shared high bit survives an overlapping plain OR.
+    assert rp.binary("or", {}, 8, rp.Span(8, 11), rp.Span(8, 8)) == rp.Span(8, 11)
     plain = text.replace("or disjoint i8 4, %field", "or i8 4, %field")
     assert plain != text
     for source in (text, plain):
@@ -326,6 +337,7 @@ def calls():
 
 
 if __name__ == "__main__":
+    bitwise.main()
     guard_bounds.main()
     subtraction.main()
     truncation.main()

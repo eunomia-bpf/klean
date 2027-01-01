@@ -319,7 +319,9 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                 varying = a.varying_bits()
                 must, may = a.lo & ~varying, a.lo | varying
                 if intrinsic[1] == "ctpop":
-                    return Span(must.bit_count(), may.bit_count())
+                    # Only the masks themselves can attain the extreme counts.
+                    return Span(must.bit_count() + (must < a.lo),
+                                may.bit_count() - (a.hi < may))
                 if intrinsic[1] == "bswap" and width % 16:
                     return None
 

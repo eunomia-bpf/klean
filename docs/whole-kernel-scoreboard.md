@@ -21,6 +21,7 @@ SSA and inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -70,6 +71,11 @@ the store and its flat byte projection. `ForwardSim` relates fetch to
 the fixed instruction sequence. Both reach the same final state after
 the recorded number of steps, including a possible terminal fault.
 Each receipt has an empty residual list and passes the axiom audit.
+
+`LinkedBound.Closed.bounded` gives each of these ranges a step bound on
+the selected processor without interference. Execution from the entry
+retires at most the recorded instruction count, at most 10 in this build,
+and can step exactly until it reaches that count.
 
 The scope ends at the transfer. In particular, the jump destination has
 no implied contract. This sequential result covers neither concurrent

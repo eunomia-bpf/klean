@@ -102,6 +102,47 @@ def main():
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert stale.returncode and "decide" in stale.stdout, stale.stdout
         elf.write_bytes(image)
+        # Keep the executable unchanged and alter one claimed field of a
+        # generated receipt. A stale store width or symbol slot must fail the
+        # receipt proposition, while the original receipt still passes.
+        proof = (out / "Writes.lean").read_text()
+        marked = next(r for r in stores if r["symbols"] == ["write"])
+        other = next(r for r in stores if r["symbols"] == ["multi"])
+        assert marked["symbol"] != other["symbol"] and marked["stores"] == [8]
+
+        def row_claim(row, *, stores=None, symbol=None):
+            raw = bytes.fromhex(row["bytes"])
+            body, pos = [], 0
+            for width in row["widths"]:
+                body.append(list(raw[pos:pos + width]))
+                pos += width
+            assert pos == len(raw)
+            claim = dict(table=row["table"], symbol=row["symbol"],
+                         pc=int(row["pc"], 16), body=body, stores=row["stores"])
+            if stores is not None:
+                claim["stores"] = stores
+            if symbol is not None:
+                claim["symbol"] = symbol
+            return (f"\u27e8{claim['table']}, {claim['symbol']}, {claim['pc']}, "
+                    f"{claim['body']}, {claim['stores']}\u27e9")
+
+        def stale_claim(name, claim, proposition):
+            path = work / f"{name}.lean"
+            source = proof.replace(row_claim(marked), claim)
+            assert source != proof and claim in source
+            path.write_text(source)
+            result = subprocess.run(["lake", "env", "lean", path], cwd=ROOT,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True)
+            assert result.returncode and "decide" in result.stdout, result.stdout
+            assert proposition in result.stdout and "is false" in result.stdout, result.stdout
+
+        stale_claim("StaleWidth", row_claim(marked, stores=[4]), "stores := [4]")
+        stale_claim("StaleSymbol", row_claim(marked, symbol=other["symbol"]),
+                    f"symbol := {other['symbol']}")
+        intact = subprocess.run(["lake", "env", "lean", out / "Writes.lean"], cwd=ROOT,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert intact.returncode == 0, intact.stdout
         pointers = report["pointers"]
         assert pointers["landing"] == dict(Extracted=4, LocallyCertified=3,
                                           ConditionallyMachineVerified=3, ClosedForProperty=3)

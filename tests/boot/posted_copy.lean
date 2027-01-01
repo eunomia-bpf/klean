@@ -70,4 +70,25 @@ example {p : Platform} (s : Memory.State p .sc) (start : s.memory = ram)
   rw [start] at runs
   exact ⟨runs.2.1, runs.2.2.2.2⟩
 
+-- A sender TLB hit differs from the walk for both copied bytes, and the
+-- destination denies the following byte. The cached bytes are accepted
+-- with split completion; the walk bytes and the next byte sent early are not.
+def qStale : UserCopy.Request :=
+  ⟨window 200, { window 300 with permit := fun v _ => v < 302 }⟩
+def shortStale := UserCopy.run qStale ram 3
+def senderStale : UserCopy.Window :=
+  { window 300 with cache := fun k =>
+      if k = ⟨300⟩ then some 900 else if k = ⟨301⟩ then some 901 else none }
+def staleFirst : List Trace := [[busy, ready], [send 132]]
+def staleBoth : List Trace :=
+  staleFirst ++ [[.tau, busy], [ready, send 133, .tau]]
+
+example : shortStale.done = 2 ∧ shortStale.fault = some 302 ∧
+    PostedCopy.check ports 1 0 senderStale shortStale staleFirst = none ∧
+    PostedCopy.check ports 1 0 senderStale shortStale (staleFirst ++ [[.tau]]) = some [133] ∧
+    PostedCopy.check ports 1 0 senderStale shortStale staleBoth = some [] ∧
+    PostedCopy.check ports 1 0 senderStale shortStale [[busy, ready], [send 44]] = none ∧
+    PostedCopy.check ports 1 0 senderStale shortStale [[busy, ready], [send 45]] = none := by
+  decide +kernel
+
 end PostedCopyTest

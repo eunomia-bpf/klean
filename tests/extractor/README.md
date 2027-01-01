@@ -77,14 +77,22 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks the
 general effect theorem together with its encoding proof or concrete replay. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `eb818a2`.
-The 212 distinct certificates cover 21,632 local sites (98.02%).
-Of the 437 remaining sites, 295 lack ISA contracts, 108 need control-flow
+The aggregate compares the same ordered 22,069 sites with `90d1c67`.
+The 215 distinct certificates cover 21,653 local sites (98.12%).
+Of the 416 remaining sites, 274 lack ISA contracts, 108 need control-flow
 lifting, 15 need privilege semantics, eight need interrupt semantics and
 11 need device semantics. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
-Seven sites materialize a register literal with MOV followed by NOT.
+The 21 additional sites use double-width arithmetic (10 MUL and 11 DIV).
+The register form checks the fetched bytes and both outputs. A divide
+error enters the supplied gate at vector zero with the original return PC.
+Only successful retirement emits the requested compiler marker.
+Register allocation, selection of a memory operand, the physical exception
+stack and handler execution remain external. A local certificate includes
+the fault case and does not establish that the divisor is safe.
+
+Seven previously covered sites materialize a register literal with MOV followed by NOT.
 The same rule accepts INC, DEC and NEG with a flags clobber. One initial
 byte interval supplies both fetches. Two PC bindings place the compiler
 marker on the final retirement. The register assignment, execute permission,

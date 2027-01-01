@@ -324,6 +324,80 @@ theorem SameCode.equiv {a b : Fn} (h : SameCode a b) : Equiv a b := by
   simp only [runEntryValue, entryState, h.params, run]
   exact equiv_refl b fuel args r
 
+/-- Only operations symmetric even on poison and at signed and unsigned
+overflow may exchange operands. Flags, widths and destinations stay visible. -/
+def symmetricOp : BinOp → Bool
+  | .add | .mul | .and | .or | .xor => true
+  | _ => false
+
+theorem symmetric_eval {op : BinOp} (ok : symmetricOp op = true)
+    (fl : Flags) (w : Nat) (x y : Scalar) :
+    evalBinary op fl w x y = evalBinary op fl w y x := by
+  cases op <;> try contradiction
+  all_goals
+    cases x <;> cases y <;> try rfl
+    simp only [evalBinary, deferred, evalBinop, Nat.add_comm, Int.add_comm, Nat.mul_comm, Int.mul_comm,
+      Nat.and_comm, BitVec.and_comm, BitVec.or_comm, BitVec.xor_comm]
+
+deriving instance Ord for Val
+
+def orderedStmt (s : Stmt) : Stmt :=
+  match s.body with
+  | .binop op fl w x y =>
+    if symmetricOp op && compare x y == .gt then
+      { s with body := .binop op fl w y x }
+    else s
+  | _ => s
+
+theorem ordered_apply (r : Rt) (s : Stmt) :
+    applyInstr r (orderedStmt s).result (orderedStmt s).body =
+    applyInstr r s.result s.body := by
+  obtain ⟨name, inst⟩ := s
+  cases inst <;> try rfl
+  case binop op fl w x y =>
+    simp only [orderedStmt]
+    split
+    · rename_i test
+      simp only [Bool.and_eq_true] at test
+      have ok := test.1
+      simp only [applyInstr]
+      cases evalScalar r (if w == 0 then 32 else w) x <;>
+        cases evalScalar r (if w == 0 then 32 else w) y <;> try rfl
+      simp only [Option.bind_eq_bind, Option.bind, symmetric_eval ok fl _ _ _]
+    · rfl
+
+def orderedBlock (b : Block) : Block := { b with body := b.body.map orderedStmt }
+
+def orderedFn (f : Fn) : Fn := { f with blocks := f.blocks.map orderedBlock }
+
+theorem ordered_runBlock (r : Rt) (b : Block) :
+    runBlock r (orderedBlock b) = runBlock r b := by
+  simp only [runBlock, orderedBlock, List.foldl_map, ordered_apply]
+
+theorem ordered_lookup (f : Fn) (lbl : String) :
+    blockAt (orderedFn f) lbl = (blockAt f lbl).map orderedBlock := by
+  simp only [blockAt, orderedFn, List.find?_map, Function.comp_def, orderedBlock]
+
+theorem ordered_run (f : Fn) (fuel : Nat) (r : Rt) (lbl : String) :
+    runFn (orderedFn f) fuel r lbl = runFn f fuel r lbl := by
+  induction fuel generalizing r lbl with
+  | zero => rfl
+  | succ k ih =>
+    have lookup := ordered_lookup f lbl
+    unfold blockAt at lookup
+    simp only [runFn, lookup]
+    cases f.blocks.find? (fun b => b.label == lbl) with
+    | none => rfl
+    | some b =>
+      simp only [Option.map, Option.bind_eq_bind, Option.bind, ordered_runBlock, ih]
+      rfl
+
+theorem ordered_equiv {a b : Fn} (h : SameCode (orderedFn a) (orderedFn b)) : Equiv a b := by
+  intro fuel args r
+  have result := h.equiv fuel args r
+  simp only [runEntryValue, ordered_run] at result
+  exact result
+
 /-- A context owns dispatch, version selection, and interleaved environment
 steps. The version may differ across CPUs and change on any transition.
 The call boundary exposes the evaluator result, including failure or fuel
@@ -376,6 +450,11 @@ def mixedSimulation (ctx : CallContext P) {pairs : List (Fn × Fn)} (h : Matched
       simp [runEntry, sameVal]
     cases hv : ctx.patched s c <;> simpa [hv, same] using hr
 
+private theorem keep_labels (tr : Trace) : mapTrace some tr = tr := by
+  induction tr with
+  | nil => rfl
+  | cons _ _ ih => simp [mapTrace, ih]
+
 /-- Every finite mixed-version trace has an old-only execution with the
 same final state. The context may schedule different pairs on each call. -/
 def ContextualRefinement (pairs : List (Fn × Fn)) : Prop :=
@@ -388,12 +467,7 @@ theorem contextual_refinement {pairs : List (Fn × Fn)} (h : Matched pairs) :
   obtain ⟨u, hu, eq⟩ := (mixedSimulation ctx h).sound_steps hs (s₂ := s) rfl
   change t = u at eq
   subst u
-  have ident : mapTrace some tr = tr := by
-    clear hs hu
-    induction tr with
-    | nil => rfl
-    | cons _ _ ih => simp [mapTrace, ih]
-  rwa [ident] at hu
+  rwa [keep_labels] at hu
 
 /-- A safety pack still needs an implementation proof for the old context.
 Flow checks alone cannot supply that premise. -/
@@ -440,18 +514,29 @@ structure InstructionContext (P : Platform) where
   commit : MachineState P → CpuId → Fn × Fn → Rt → Option Observation →
     Label → MachineState P → Prop
 
-def interleave (ctx : InstructionContext P) (pairs : List (Fn × Fn)) (mixed : Bool) :
-    MachineSemantics P where
+/-- Change only the statement shown to the effect handler. In particular
+the evaluator still runs the original instruction, including all flags. -/
+def Observation.expose (showStmt : Stmt → Stmt) : Observation → Observation
+  | .instruction stmt result => .instruction (showStmt stmt) result
+  | .terminator term => .terminator term
+
+def interleaveWith (showStmt : Stmt → Stmt) (ctx : InstructionContext P)
+    (pairs : List (Fn × Fn)) (mixed : Bool) : MachineSemantics P where
   step s l t := ctx.background.step s l t ∨
     ∃ c pair block pc r, pair ∈ pairs ∧ ctx.current s c pair block pc r ∧
-      ctx.commit s c pair r (observe (if mixed && ctx.patched s c then pair.2 else pair.1)
-        block pc r) l t
+      ctx.commit s c pair r ((observe (if mixed && ctx.patched s c then pair.2 else pair.1)
+        block pc r).map (Observation.expose showStmt)) l t
 
-/-- Unlike return equality, this certificate preserves each step of
-every shared instruction context, including the exact intermediate state. -/
-def InterleavedRefinement (pairs : List (Fn × Fn)) : Prop :=
+/-- Raw observations are the default. A weaker observation must be
+selected explicitly, including in hardware and contract certificates. -/
+abbrev interleave (ctx : InstructionContext P) := interleaveWith id ctx
+
+def StepRefinement (showStmt : Stmt → Stmt) (pairs : List (Fn × Fn)) : Prop :=
   ∀ {Q : Platform} (ctx : InstructionContext Q) {s l t},
-    (interleave ctx pairs true).step s l t → (interleave ctx pairs false).step s l t
+    (interleaveWith showStmt ctx pairs true).step s l t →
+      (interleaveWith showStmt ctx pairs false).step s l t
+
+abbrev InterleavedRefinement := StepRefinement id
 
 def Aligned (pairs : List (Fn × Fn)) : Prop :=
   ∀ p ∈ pairs, SameCode p.1 p.2
@@ -465,8 +550,10 @@ theorem aligned_cons {a b : Fn} {tail : List (Fn × Fn)}
 
 theorem aligned_nil : Aligned [] := by simp [Aligned]
 
-theorem aligned_refinement {pairs : List (Fn × Fn)} (same : Aligned pairs) :
-    InterleavedRefinement pairs := by
+/-- Exact alignment still works for arbitrary handlers observing raw
+syntax (take showStmt = id), with no arithmetic abstraction. -/
+theorem aligned_steps {pairs : List (Fn × Fn)} (same : Aligned pairs) (showStmt : Stmt → Stmt) :
+    StepRefinement showStmt pairs := by
   intro Q ctx s l t step
   rcases step with bg | ⟨c, pair, block, pc, r, hp, active, effect⟩
   · exact Or.inl bg
@@ -474,6 +561,51 @@ theorem aligned_refinement {pairs : List (Fn × Fn)} (same : Aligned pairs) :
   have eq := (same pair hp).lookup block
   unfold blockAt at eq
   cases hv : ctx.patched s c <;> simpa [hv, observe, eq] using effect
+
+theorem aligned_refinement {pairs : List (Fn × Fn)} (same : Aligned pairs) :
+    InterleavedRefinement pairs := aligned_steps same id
+
+theorem ordered_observe (f : Fn) (lbl : String) (pc : Nat) (r : Rt) :
+    observe (orderedFn f) lbl pc r =
+      (observe f lbl pc r).map (Observation.expose orderedStmt) := by
+  have lookup := ordered_lookup f lbl
+  unfold blockAt at lookup
+  simp only [observe, lookup]
+  cases f.blocks.find? (fun b => b.label == lbl) with
+  | none => rfl
+  | some b =>
+    simp only [Option.map, Option.bind_eq_bind, Option.bind, orderedBlock,
+      List.getElem?_map, List.length_map]
+    cases b.body[pc]? <;> simp [Observation.expose, ordered_apply]
+    split <;> rfl
+
+def Ordered (pairs : List (Fn × Fn)) : Prop :=
+  ∀ p ∈ pairs, SameCode (orderedFn p.1) (orderedFn p.2)
+
+theorem SameCode.ordered {a b : Fn} (h : SameCode a b) :
+    SameCode (orderedFn a) (orderedFn b) :=
+  ⟨h.params, h.ret, fun lbl => by rw [ordered_lookup, ordered_lookup, h.lookup]⟩
+
+theorem ordered_cons {a b : Fn} {tail : List (Fn × Fn)}
+    (h : SameCode (orderedFn a) (orderedFn b)) (rest : Ordered tail) :
+    Ordered ((a,b) :: tail) := by
+  intro p hp
+  rcases List.mem_cons.mp hp with rfl | ht
+  · exact h
+  · exact rest p ht
+
+theorem ordered_refinement {pairs : List (Fn × Fn)} (same : Ordered pairs) :
+    StepRefinement orderedStmt pairs := by
+  intro Q ctx s l t step
+  rcases step with bg | ⟨c, pair, block, pc, r, hp, active, effect⟩
+  · exact Or.inl bg
+  refine Or.inr ⟨c, pair, block, pc, r, hp, active, ?_⟩
+  have eq := (same pair hp).lookup block
+  unfold blockAt at eq
+  have sameObs : observe (orderedFn pair.1) block pc r = observe (orderedFn pair.2) block pc r := by
+    simp only [observe, eq]
+  rw [ordered_observe, ordered_observe] at sameObs
+  cases hv : ctx.patched s c <;> simpa [hv, sameObs] using effect
 
 theorem interleaved_refinement {pairs : List (Fn × Fn)}
     (equal : pairs.map Prod.fst = pairs.map Prod.snd) : InterleavedRefinement pairs := by
@@ -492,12 +624,56 @@ theorem interleaved_refinement {pairs : List (Fn × Fn)}
   rw [same p hp]
   exact ⟨rfl, rfl, fun _ => rfl⟩
 
-theorem interleaved_trace {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs)
-    (ctx : InstructionContext P) {s t tr} (hs : Steps (interleave ctx pairs true) s tr t) :
-    Steps (interleave ctx pairs false) s tr t := by
-  induction hs with
-  | refl => exact .refl _
-  | step head _ ih => exact .step (h ctx head) ih
+/-- The same state and every label survive version selection, including
+background delivery, queue propagation, and autonomous completions. -/
+def StepRefinement.simulation {view pairs} (h : StepRefinement view pairs)
+    (ctx : InstructionContext P) :
+    ForwardSim (interleaveWith view ctx pairs true) (interleaveWith view ctx pairs false) some where
+  rel := Eq
+  sim _ _ t u eq hs := by
+    subst u
+    exact ⟨t, Steps.single (h ctx hs), rfl⟩
+
+theorem interleaved_trace {view pairs} (h : StepRefinement view pairs)
+    (ctx : InstructionContext P) {s t tr}
+    (hs : Steps (interleaveWith view ctx pairs true) s tr t) :
+    Steps (interleaveWith view ctx pairs false) s tr t := by
+  obtain ⟨u, run, eq⟩ := (h.simulation ctx).sound_steps hs (s₂ := s) rfl
+  change t = u at eq
+  subst u
+  rwa [keep_labels] at run
+
+/-- An implementation proof and a lifecycle projection for the same
+unpatched machine transfer together. No local pair check supplies either
+premise, even when both Flow summaries agree. -/
+def ModuleRefinement (view : Stmt → Stmt) (pairs : List (Fn × Fn)) : Prop :=
+  ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext Q)
+    (a : Lifecycle.Accounting Q N) (start : MachineState Q) (spec : Contract Q)
+    (residual : List Assumption), AllAssumptionsHold residual →
+    (AllAssumptionsHold residual →
+      ContractSatisfied (interleaveWith view ctx pairs false) start spec ∧
+      Lifecycle.Link (interleaveWith view ctx pairs false) a) →
+    a.project start = Lifecycle.init N →
+    ContractSatisfied (interleaveWith view ctx pairs true) start spec ∧
+    ∀ s, Reachable (interleaveWith view ctx pairs true) start s →
+      ∀ i, a.slot s i = .freed →
+        a.cpu s i = 0 ∧ a.irq s i = 0 ∧ a.dma s i = 0 ∧
+        ∀ l t, (interleaveWith view ctx pairs true).step s l t → ¬ a.access i l
+
+theorem module_refinement {view pairs} (h : StepRefinement view pairs) :
+    ModuleRefinement view pairs := by
+  intro Q N ctx a start spec residual holds old initial
+  have sat := (old holds).1
+  have reach {s} : Reachable (interleaveWith view ctx pairs true) start s →
+      Reachable (interleaveWith view ctx pairs false) start s :=
+    fun ⟨tr, run⟩ => ⟨tr, interleaved_trace h ctx run⟩
+  refine ⟨⟨sat.initPre, fun s l t hr hs => sat.stepGuar s l t (reach hr) (h ctx hs),
+    fun s hr => sat.reachPost s (reach hr),
+    fun tr s run => sat.traceOk tr s (interleaved_trace h ctx run)⟩, ?_⟩
+  intro s hr i dead
+  exact Lifecycle.refined_no_access_after_free (h.simulation ctx) a a
+    (fun _ _ eq => congrArg a.project eq) (fun _ l hit => ⟨l, rfl, hit⟩)
+    residual holds (fun facts => (old facts).2) (entry := start) rfl initial hr i dead
 
 namespace Handoff
 open Solver.Machine hiding Action
@@ -653,25 +829,26 @@ theorem covers_sound {p q pairs xs ys} (ok : Checked p q pairs) (h : Covers p q 
 /-- Both ends of the interval belong to the same mixed execution.
 The old context supplies the controller and memory projections. Binding
 the path to actual calls and implementing fences remain obligations. -/
-def Returns (p : Policy) (pairs : List (Fn × Fn)) : Prop :=
+def Returns (p : Policy) (pairs : List (Fn × Fn))
+    (view : Stmt → Stmt := id) : Prop :=
   ∀ {Q : Platform} (ctx : InstructionContext (Memory.platform (Interrupt.platform Q) p.profile))
     (ports : Interrupt.Ports (Memory.platform Q p.profile))
     (residual : List Assumption), AllAssumptionsHold residual →
     (AllAssumptionsHold residual →
-      Interrupt.Frame ports (interleave ctx pairs false) ∧
-      Memory.QueueFrame (P := Interrupt.platform Q) (m := p.profile) (interleave ctx pairs false)) →
+      Interrupt.Frame ports (interleaveWith view ctx pairs false) ∧
+      Memory.QueueFrame (P := Interrupt.platform Q) (m := p.profile) (interleaveWith view ctx pairs false)) →
     ∀ {before start s t tr c v pair body},
-      (interleave ctx pairs true).step before (.vis (.irqDeliver c v)) start →
-      Steps (interleave ctx pairs true) start tr s →
+      (interleaveWith view ctx pairs true).step before (.vis (.irqDeliver c v)) start →
+      Steps (interleaveWith view ctx pairs true) start tr s →
       tr.foldlM (Interrupt.track c) [] = some [] →
-      (interleave ctx pairs true).step s (.vis (.irqReturn c v)) t →
+      (interleaveWith view ctx pairs true).step s (.vis (.irqReturn c v)) t →
       pair ∈ pairs → Walk p pair "entry" body →
       Covers p .cpu pairs body (tr.filterMap (project c)) →
       ∀ x : PhysAddr, (p.profile ≠ .device → x ∉ start.memorySys.dirty c) →
         Lifecycle.Resumed (P := Q) (m := p.profile) before s t c v x
 
-theorem returns {p pairs} (ok : Checked p .cpu pairs) (refine : InterleavedRefinement pairs) :
-    Returns p pairs := by
+theorem returns {p pairs} (ok : Checked p .cpu pairs) (refine : StepRefinement view pairs) :
+    Returns p pairs view := by
   intro Q ctx ports residual holds old before start s t tr c v pair body
     enter run balanced leave mem walk covers
   obtain ⟨controller, queues⟩ := old holds
@@ -695,11 +872,11 @@ end Handoff
 
 /-- Transfer both the lifecycle projection and access coverage. The old
 implementation proof must account for background IRQ and DMA actions. -/
-theorem interleaved_link {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs)
+theorem interleaved_link {pairs : List (Fn × Fn)} (h : StepRefinement view pairs)
     (ctx : InstructionContext P) {N : Nat} (a : Lifecycle.Accounting P N)
     (residual : List Assumption) (holds : AllAssumptionsHold residual)
-    (old : AllAssumptionsHold residual → Lifecycle.Link (interleave ctx pairs false) a) :
-    Lifecycle.Link (interleave ctx pairs true) a where
+    (old : AllAssumptionsHold residual → Lifecycle.Link (interleaveWith view ctx pairs false) a) :
+    Lifecycle.Link (interleaveWith view ctx pairs true) a where
   frame s l t hs := (old holds).frame s l t (h ctx hs)
   covered s l t hs := (old holds).covered s l t (h ctx hs)
 
@@ -709,7 +886,8 @@ open Memory.Handoff
 
 /-- Both projections refer to one walk, one delivery and one shared trace.
 The device and register are supplied by the implementation binding. -/
-def PostedReturns (p : Policy) (pairs : List (Fn × Fn)) : Prop :=
+def PostedReturns (p : Policy) (pairs : List (Fn × Fn))
+    (view : Stmt → Stmt := id) : Prop :=
   ∀ {Q : Platform} {N : Nat}
     (ctx : InstructionContext (Memory.platform (Interrupt.platform Q) p.profile))
     (ports : Interrupt.Ports (Memory.platform Q p.profile))
@@ -717,23 +895,23 @@ def PostedReturns (p : Policy) (pairs : List (Fn × Fn)) : Prop :=
     (emptyQ : Memory.State (Interrupt.platform Q) p.profile → Prop)
     (dev : DeviceId) (reg : PhysAddr) (residual : List Assumption), AllAssumptionsHold residual →
     (AllAssumptionsHold residual →
-      Lifecycle.Link (interleave ctx pairs false) a ∧ Interrupt.Frame ports (interleave ctx pairs false) ∧
-      Memory.QueueFrame (P := Interrupt.platform Q) (m := p.profile) (interleave ctx pairs false) ∧
-      Memory.Posted.Frame (interleave ctx pairs false) emptyQ dev reg) →
+      Lifecycle.Link (interleaveWith view ctx pairs false) a ∧ Interrupt.Frame ports (interleaveWith view ctx pairs false) ∧
+      Memory.QueueFrame (P := Interrupt.platform Q) (m := p.profile) (interleaveWith view ctx pairs false) ∧
+      Memory.Posted.Frame (interleaveWith view ctx pairs false) emptyQ dev reg) →
     ∀ {origin before start s t tr c v pair body},
-      a.project origin = Lifecycle.init N → Reachable (interleave ctx pairs true) origin before →
-      (interleave ctx pairs true).step before (.vis (.irqDeliver c v)) start →
-      Steps (interleave ctx pairs true) start tr s →
+      a.project origin = Lifecycle.init N → Reachable (interleaveWith view ctx pairs true) origin before →
+      (interleaveWith view ctx pairs true).step before (.vis (.irqDeliver c v)) start →
+      Steps (interleaveWith view ctx pairs true) start tr s →
       tr.foldlM (Interrupt.track c) [] = some [] →
-      (interleave ctx pairs true).step s (.vis (.irqReturn c v)) t →
+      (interleaveWith view ctx pairs true).step s (.vis (.irqReturn c v)) t →
       pair ∈ pairs → Walk p pair "entry" body →
       Covers p .cpu pairs body (tr.filterMap (project c)) →
       Covers p .posted pairs body ((tr.filterMap (Memory.Posted.project dev reg)).map busAction) →
-      Lifecycle.HandoffSafe (P := Q) (m := p.profile) (interleave ctx pairs true)
+      Lifecycle.HandoffSafe (P := Q) (m := p.profile) (interleaveWith view ctx pairs true)
         a emptyQ before start s t tr c v
 
 theorem posted_returns {p pairs} (cpu : Checked p .cpu pairs) (bus : Checked p .posted pairs)
-    (refine : InterleavedRefinement pairs) : PostedReturns p pairs := by
+    (refine : StepRefinement view pairs) : PostedReturns p pairs view := by
   intro Q N ctx ports a emptyQ dev reg residual holds old origin before start s t tr c v pair body
     initial prior enter run balanced leave mem walk localTrace busTrace
   have localBound := covers_sound cpu localTrace (Bool.le_refl true)
@@ -756,26 +934,27 @@ open Solver.Machine.Memory.Posted in
 /-- Either teardown can run under per-instruction version changes.
 Its effect binding includes interleaved I/O through the free boundary.
 A local resource certificate cannot establish this binding. -/
-def PostedRefinement (pairs : List (Fn × Fn)) (old new : List Effect) : Prop :=
+def PostedRefinement (pairs : List (Fn × Fn)) (old new : List Effect)
+    (view : Stmt → Stmt := id) : Prop :=
   ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext Q)
     (a : Lifecycle.Accounting Q N) (emptyQ : MachineState Q → Prop)
     (dev : DeviceId) (reg : PhysAddr) (residual : List Assumption),
     AllAssumptionsHold residual →
-    (AllAssumptionsHold residual → Lifecycle.Link (interleave ctx pairs false) a ∧
-      Frame (interleave ctx pairs false) emptyQ dev reg) →
+    (AllAssumptionsHold residual → Lifecycle.Link (interleaveWith view ctx pairs false) a ∧
+      Frame (interleaveWith view ctx pairs false) emptyQ dev reg) →
     ∀ {start s tr}, a.project start = Lifecycle.init N →
-      Steps (interleave ctx pairs true) start tr s →
+      Steps (interleaveWith view ctx pairs true) start tr s →
       ∀ (i : Fin N), a.slot s i = .freed →
       ∀ (patched : Bool), Lifecycle.Interspersed (if patched then new else old)
         (tr.filterMap (project dev reg)) →
-      emptyQ s ∧ ∀ t, Reachable (interleave ctx pairs true) s t →
+      emptyQ s ∧ ∀ t, Reachable (interleaveWith view ctx pairs true) s t →
         a.cpu t i = 0 ∧ a.irq t i = 0 ∧ a.dma t i = 0 ∧
-          ∀ l u, (interleave ctx pairs true).step t l u → ¬ a.access i l
+          ∀ l u, (interleaveWith view ctx pairs true).step t l u → ¬ a.access i l
 
 open Solver.Machine.Memory.Posted in
 theorem posted_refinement {pairs : List (Fn × Fn)} {old new : List Effect}
-    (h : InterleavedRefinement pairs) (left : check old = true) (right : check new = true) :
-    PostedRefinement pairs old new := by
+    (h : StepRefinement view pairs) (left : check old = true) (right : check new = true) :
+    PostedRefinement pairs old new view := by
   intro Q N ctx a emptyQ dev reg residual holds impl start s tr initial run i dead patched binding
   have checked : check (if patched then new else old) = true := by cases patched <;> assumption
   apply Lifecycle.posted_retirement a emptyQ dev reg residual holds _ initial run i dead checked binding
@@ -788,41 +967,44 @@ open Solver.Machine in
 A mixed prefix may change versions on any CPU. The suffix can include
 resumptions of earlier calls as well as independent device actions. -/
 def RetirementWith (pairs : List (Fn × Fn))
-    (drain : Memory.MemoryModel → PhysAddr → Trace → Prop) : Prop :=
+    (drain : Memory.MemoryModel → PhysAddr → Trace → Prop)
+    (view : Stmt → Stmt := id) : Prop :=
   ∀ {Q : Platform} {m : Memory.MemoryModel} {N : Nat}
     (ctx : InstructionContext (Memory.platform (Interrupt.platform Q) m))
     (ports : Interrupt.Ports (Memory.platform Q m))
     (a : Lifecycle.Accounting (Memory.platform (Interrupt.platform Q) m) N)
     (residual : List Assumption), AllAssumptionsHold residual →
     (AllAssumptionsHold residual →
-      Lifecycle.Link (interleave ctx pairs false) a ∧
-      Lifecycle.HardwareFrame ports (interleave ctx pairs false) a ∧
-      Lifecycle.OrderFrame ports (interleave ctx pairs false)) →
+      Lifecycle.Link (interleaveWith view ctx pairs false) a ∧
+      Lifecycle.HardwareFrame ports (interleaveWith view ctx pairs false) a ∧
+      Lifecycle.OrderFrame ports (interleaveWith view ctx pairs false)) →
     ∀ {start s t before after}, a.project start = Lifecycle.init N →
       Interrupt.Nested start.irq →
-      Steps (interleave ctx pairs true) start before s →
-      Steps (interleave ctx pairs true) s after t →
+      Steps (interleaveWith view ctx pairs true) start before s →
+      Steps (interleaveWith view ctx pairs true) s after t →
       ∀ (i : Fin N), a.slot s i = .freed →
       ∀ (x : PhysAddr), a.overlaps i x 1 → Memory.DrainedAt start.memorySys x →
       drain m x before →
       Interrupt.Nested t.irq ∧ (∀ l ∈ after, ¬ a.access i l) ∧
         Memory.Stable t x (s.memory x) (Memory.dmaView s x)
 
-def RetirementRefinement (pairs : List (Fn × Fn)) : Prop :=
-  RetirementWith pairs (fun m x tr => Solver.Machine.Memory.checkDrained m x tr = true)
+def RetirementRefinement (pairs : List (Fn × Fn))
+    (view : Stmt → Stmt := id) : Prop :=
+  RetirementWith (view := view) pairs (fun m x tr => Solver.Machine.Memory.checkDrained m x tr = true)
 
 namespace Handoff
 open Solver.Machine hiding Action
 open Memory.Handoff
 
-def Retires (p : Policy) (pairs : List (Fn × Fn)) : Prop :=
-  RetirementWith pairs fun m _ tr =>
+def Retires (p : Policy) (pairs : List (Fn × Fn))
+    (view : Stmt → Stmt := id) : Prop :=
+  RetirementWith (view := view) pairs fun m _ tr =>
     m = p.profile ∧ ∀ c, Covers p .cpu pairs [] (tr.filterMap (project c))
 
 /-- Replace the whole-prefix queue check with per-CPU callback coverage.
 The original implementation, access and hardware premises still apply. -/
-theorem retires {p pairs} (ok : Checked p .cpu pairs) (base : RetirementRefinement pairs) :
-    Retires p pairs := by
+theorem retires {p pairs} (ok : Checked p .cpu pairs) (base : RetirementRefinement pairs view) :
+    Retires p pairs view := by
   intro Q m N ctx ports a residual holds old start s t before after initial nested prior later
     i dead x inside clean binding
   apply base ctx ports a residual holds old initial nested prior later i dead x inside clean
@@ -831,8 +1013,8 @@ theorem retires {p pairs} (ok : Checked p .cpu pairs) (base : RetirementRefineme
 
 end Handoff
 
-theorem retirement_refinement {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs) :
-    RetirementRefinement pairs := by
+theorem retirement_refinement {pairs : List (Fn × Fn)} (h : StepRefinement view pairs) :
+    RetirementRefinement pairs view := by
   intro Q m N ctx ports a residual holds old start s t before after initial nested prior later
   exact Lifecycle.checked_retirement ports a residual holds old initial nested
     (interleaved_trace h ctx prior) (interleaved_trace h ctx later)
@@ -840,26 +1022,27 @@ theorem retirement_refinement {pairs : List (Fn × Fn)} (h : InterleavedRefineme
 open Solver.Machine in
 /-- Check the actual interrupt controller and the implementation's
 outstanding transfer list on the same mixed-version execution. -/
-def QuiescenceRefinement (pairs : List (Fn × Fn)) : Prop :=
+def QuiescenceRefinement (pairs : List (Fn × Fn))
+    (view : Stmt → Stmt := id) : Prop :=
   ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext (Interrupt.platform Q))
     (ports : Interrupt.Ports Q) (a : Lifecycle.Accounting (Interrupt.platform Q) N)
     (pending : MachineState (Interrupt.platform Q) → List Transfer)
     (residual : List Assumption), AllAssumptionsHold residual →
     (AllAssumptionsHold residual →
-      Lifecycle.Link (interleave ctx pairs false) a ∧
-      Interrupt.Frame ports (interleave ctx pairs false) ∧
-      Memory.TransferFrame (interleave ctx pairs false) pending) →
+      Lifecycle.Link (interleaveWith view ctx pairs false) a ∧
+      Interrupt.Frame ports (interleaveWith view ctx pairs false) ∧
+      Memory.TransferFrame (interleaveWith view ctx pairs false) pending) →
     ∀ {start s tr}, a.project start = Lifecycle.init N → Interrupt.Nested start.irq →
-      Steps (interleave ctx pairs true) start tr s →
+      Steps (interleaveWith view ctx pairs true) start tr s →
       ∀ (i : Fin N), a.slot s i = .freed →
       ∀ (v : Nat) (dev : DeviceId), Interrupt.Quiescent start.irq v →
       (∀ tx ∈ pending start, tx.dev ≠ dev) →
       Interrupt.checkQuiet v tr = true → Memory.checkDmaDrained dev tr = true →
       Interrupt.Quiescent s.irq v ∧
-        ∀ t, Reachable (interleave ctx pairs true) s t → Lifecycle.NoPinned a i dev (pending t)
+        ∀ t, Reachable (interleaveWith view ctx pairs true) s t → Lifecycle.NoPinned a i dev (pending t)
 
-theorem quiescence_refinement {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs) :
-    QuiescenceRefinement pairs := by
+theorem quiescence_refinement {pairs : List (Fn × Fn)} (h : StepRefinement view pairs) :
+    QuiescenceRefinement pairs view := by
   intro Q N ctx ports a pending residual holds old start s tr initial nested prior i dead v d
     quiet idle irqs dma
   obtain ⟨boundary, later⟩ := Lifecycle.checked_quiescence ports a pending residual holds old
@@ -869,25 +1052,26 @@ theorem quiescence_refinement {pairs : List (Fn × Fn)} (h : InterleavedRefineme
 open Solver.Machine in
 /-- Specialize to checked hardware projections. The implementation must
 bind all three to the actual mixed run, including interrupted continuations. -/
-def ProjectedQuiescence (pairs : List (Fn × Fn)) (q : Lifecycle.QuiescenceScript) : Prop :=
+def ProjectedQuiescence (pairs : List (Fn × Fn)) (q : Lifecycle.QuiescenceScript)
+    (view : Stmt → Stmt := id) : Prop :=
   ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext (Interrupt.platform Q))
     (ports : Interrupt.Ports Q) (a : Lifecycle.Accounting (Interrupt.platform Q) N)
     (pending : MachineState (Interrupt.platform Q) → List Transfer)
     (emptyQ : MachineState (Interrupt.platform Q) → Prop)
     (residual : List Assumption), AllAssumptionsHold residual →
-    (AllAssumptionsHold residual → Lifecycle.Link (interleave ctx pairs false) a ∧
-      Interrupt.Frame ports (interleave ctx pairs false) ∧
-      Memory.TransferFrame (interleave ctx pairs false) pending ∧
-      Memory.Posted.Frame (interleave ctx pairs false) emptyQ q.device q.register) →
+    (AllAssumptionsHold residual → Lifecycle.Link (interleaveWith view ctx pairs false) a ∧
+      Interrupt.Frame ports (interleaveWith view ctx pairs false) ∧
+      Memory.TransferFrame (interleaveWith view ctx pairs false) pending ∧
+      Memory.Posted.Frame (interleaveWith view ctx pairs false) emptyQ q.device q.register) →
     ∀ {start s tr}, a.project start = Lifecycle.init N → Interrupt.Nested start.irq →
-      Steps (interleave ctx pairs true) start tr s →
+      Steps (interleaveWith view ctx pairs true) start tr s →
       ∀ (i : Fin N), a.slot s i = .freed → Interrupt.Quiescent start.irq q.vector →
       (∀ tx ∈ pending start, tx.dev ≠ q.device) → q.Binds tr →
-      emptyQ s ∧ Lifecycle.QuietRetirement (interleave ctx pairs true) a pending q s i
+      emptyQ s ∧ Lifecycle.QuietRetirement (interleaveWith view ctx pairs true) a pending q s i
 
 theorem projected_quiescence {pairs : List (Fn × Fn)} {q : Lifecycle.QuiescenceScript}
-    (h : InterleavedRefinement pairs) (ok : q.check = true) :
-    ProjectedQuiescence pairs q := by
+    (h : StepRefinement view pairs) (ok : q.check = true) :
+    ProjectedQuiescence pairs q view := by
   intro Q N ctx ports a pending emptyQ residual holds old start s tr initial nested prior
   apply q.sound ok ports a pending emptyQ residual holds _ initial nested prior
   intro facts
@@ -900,20 +1084,21 @@ theorem projected_quiescence {pairs : List (Fn × Fn)} {q : Lifecycle.Quiescence
 open Lifecycle.Drain in
 /-- A checked removal script on each side suffices for both populations
 under the old implementation's shared registration and wait contract. -/
-def DrainRefinement (pairs : List (Fn × Fn)) (old new : List Lifecycle.Drain.Event) : Prop :=
+def DrainRefinement (pairs : List (Fn × Fn)) (old new : List Lifecycle.Drain.Event)
+    (view : Stmt → Stmt := id) : Prop :=
   ∀ {Q : Platform} (ctx : InstructionContext Q) (proj : MachineState Q → Mixed)
     (residual : List Assumption), AllAssumptionsHold residual →
-    (AllAssumptionsHold residual → ∀ s l t, (interleave ctx pairs false).step s l t →
+    (AllAssumptionsHold residual → ∀ s l t, (interleaveWith view ctx pairs false).step s l t →
       proj t = proj s ∨ MixedStep (proj s) (proj t)) →
     ∀ (patched : Bool) (i j : Nat) (start : MachineState Q),
       proj start = ⟨if patched then new else old, true, i, j, false⟩ →
-      ∀ s, Reachable (interleave ctx pairs true) start s → (proj s).freed = true →
+      ∀ s, Reachable (interleaveWith view ctx pairs true) start s → (proj s).freed = true →
         (proj s).accepting = false ∧ (proj s).previous = 0 ∧ (proj s).replacement = 0
 
-theorem drain_refinement {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs)
-    {old new} (safe : Lifecycle.Drain.MixedSafe old new) : DrainRefinement pairs old new := by
+theorem drain_refinement {pairs : List (Fn × Fn)} (h : StepRefinement view pairs)
+    {old new} (safe : Lifecycle.Drain.MixedSafe old new) : DrainRefinement pairs old new view := by
   intro Q ctx proj residual holds frame patched i j start initial s reach dead
-  exact safe (interleave ctx pairs true) proj residual holds
+  exact safe (interleaveWith view ctx pairs true) proj residual holds
     (fun ha u l w step => frame ha u l w (h ctx step)) patched i j start initial s reach dead
 
 open Solver.Machine in
@@ -921,18 +1106,19 @@ open Solver.Machine in
 queue drain. The old implementation must account for the entire region,
 including background steps that occur while an invocation is suspended. -/
 def RegionRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
-    (r : Memory.Region) (script : Trace) : Prop :=
+    (r : Memory.Region) (script : Trace)
+    (view : Stmt → Stmt := id) : Prop :=
   ∀ {Q : Platform} {N : Nat}
     (ctx : InstructionContext (Memory.platform (Interrupt.platform Q) m))
     (ports : Interrupt.Ports (Memory.platform Q m))
     (a : Lifecycle.Accounting (Memory.platform (Interrupt.platform Q) m) N)
     (residual : List Assumption), AllAssumptionsHold residual →
-    (AllAssumptionsHold residual → Lifecycle.RegionLink ports (interleave ctx pairs false) a) →
+    (AllAssumptionsHold residual → Lifecycle.RegionLink ports (interleaveWith view ctx pairs false) a) →
     ∀ {start s t before after}, a.project start = Lifecycle.init N →
       (∀ c, start.irq.inService c = []) →
-      Steps (interleave ctx pairs true) start before s →
+      Steps (interleaveWith view ctx pairs true) start before s →
       before.filter Memory.Region.relevant = script →
-      Steps (interleave ctx pairs true) s after t →
+      Steps (interleaveWith view ctx pairs true) s after t →
       ∀ (i : Fin N), a.slot s i = .freed →
       (∀ x, r.contains x = true → a.overlaps i x 1) →
       (∀ x, r.contains x = true → Memory.DrainedAt start.memorySys x) →
@@ -940,8 +1126,8 @@ def RegionRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
 
 theorem region_refinement {pairs : List (Fn × Fn)} {m : Solver.Machine.Memory.MemoryModel}
     {r : Solver.Machine.Memory.Region} {script : Trace}
-    (h : InterleavedRefinement pairs) (checked : r.check m script = true) :
-    RegionRefinement pairs m r script := by
+    (h : StepRefinement view pairs) (checked : r.check m script = true) :
+    RegionRefinement pairs m r script view := by
   intro Q N ctx ports a residual holds old start s t before after initial idle prior binding later
   exact Lifecycle.region_retirement checked residual holds old initial idle
     (interleaved_trace h ctx prior) binding (interleaved_trace h ctx later)
@@ -950,25 +1136,26 @@ open Solver.Machine Lifecycle.Reception in
 /-- Preserve one physical reclamation boundary across instruction-level
 version changes. Controller, DMA and CPU events share the same prefix. -/
 def ReclamationRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
-    (r : Memory.Region) (vectors : List Nat) (script : Trace) : Prop :=
+    (r : Memory.Region) (vectors : List Nat) (script : Trace)
+    (view : Stmt → Stmt := id) : Prop :=
   ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext (System Q m))
     (ports : Interrupt.Ports (Memory.platform Q m)) (a : Lifecycle.Accounting (System Q m) N)
     (pending : MachineState (System Q m) → List Transfer)
     (residual : List Assumption), AllAssumptionsHold residual →
-    (AllAssumptionsHold residual → Implementation (interleave ctx pairs false) ports a pending ∧
-      Memory.TransferFrame (interleave ctx pairs false) pending) →
-    Lifecycle.Reclamation.Verified (interleave ctx pairs true) a pending r vectors script
+    (AllAssumptionsHold residual → Implementation (interleaveWith view ctx pairs false) ports a pending ∧
+      Memory.TransferFrame (interleaveWith view ctx pairs false) pending) →
+    Lifecycle.Reclamation.Verified (interleaveWith view ctx pairs true) a pending r vectors script
 
 open Solver.Machine Lifecycle.Reception in
 theorem interleaved_hardware {pairs : List (Fn × Fn)} {Q : Platform} {N : Nat} {m}
-    (h : InterleavedRefinement pairs) (ctx : InstructionContext (System Q m))
+    (h : StepRefinement view pairs) (ctx : InstructionContext (System Q m))
     {ports : Interrupt.Ports (Memory.platform Q m)} {a : Lifecycle.Accounting (System Q m) N}
     {pending : MachineState (System Q m) → List Transfer}
     {residual : List Assumption} (facts : AllAssumptionsHold residual)
-    (old : AllAssumptionsHold residual → Implementation (interleave ctx pairs false) ports a pending ∧
-      Memory.TransferFrame (interleave ctx pairs false) pending) :
-    Implementation (interleave ctx pairs true) ports a pending ∧
-      Memory.TransferFrame (interleave ctx pairs true) pending := by
+    (old : AllAssumptionsHold residual → Implementation (interleaveWith view ctx pairs false) ports a pending ∧
+      Memory.TransferFrame (interleaveWith view ctx pairs false) pending) :
+    Implementation (interleaveWith view ctx pairs true) ports a pending ∧
+      Memory.TransferFrame (interleaveWith view ctx pairs true) pending := by
   obtain ⟨impl, transfers⟩ := old facts
   exact ⟨⟨interleaved_link h ctx a residual facts (fun _ => impl.link),
     fun s l t step => impl.irq s l t (h ctx step),
@@ -976,8 +1163,8 @@ theorem interleaved_hardware {pairs : List (Fn × Fn)} {Q : Platform} {N : Nat} 
     fun s l t step => transfers s l t (h ctx step)⟩
 
 theorem reclamation_refinement {pairs : List (Fn × Fn)} {m r vectors script}
-    (h : InterleavedRefinement pairs) (ok : Lifecycle.Reclamation.check m r vectors script = true) :
-    ReclamationRefinement pairs m r vectors script := by
+    (h : StepRefinement view pairs) (ok : Lifecycle.Reclamation.check m r vectors script = true) :
+    ReclamationRefinement pairs m r vectors script view := by
   intro Q N ctx ports a pending residual holds old
   apply Lifecycle.Reclamation.sound (ports := ports) ok residual holds
   intro facts
@@ -985,22 +1172,23 @@ theorem reclamation_refinement {pairs : List (Fn × Fn)} {m r vectors script}
 
 open Solver.Machine Lifecycle.Reception in
 def SnapshotRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
-    (r : Memory.Region) (vectors vs : List Nat) (script : Trace) : Prop :=
+    (r : Memory.Region) (vectors vs : List Nat) (script : Trace)
+    (view : Stmt → Stmt := id) : Prop :=
   ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext (System Q m))
     (ports : Interrupt.Ports (Memory.platform Q m)) (a : Lifecycle.Accounting (System Q m) N)
     (pending : MachineState (System Q m) → List Transfer)
     (spec : DeviceSpec) (actual : spec.State → DeviceEvent → spec.State → Prop)
     (residual : List Assumption), AllAssumptionsHold (spec.assumption actual :: residual) →
     (AllAssumptionsHold (spec.assumption actual :: residual) →
-      Implementation (interleave ctx pairs false) ports a pending ∧
-      Memory.TransferFrame (interleave ctx pairs false) pending) →
-    Lifecycle.Snapshot.Verified (interleave ctx pairs true) ports a pending r vectors vs script
+      Implementation (interleaveWith view ctx pairs false) ports a pending ∧
+      Memory.TransferFrame (interleaveWith view ctx pairs false) pending) →
+    Lifecycle.Snapshot.Verified (interleaveWith view ctx pairs true) ports a pending r vectors vs script
 
 theorem snapshot_refinement {pairs : List (Fn × Fn)} {m r vectors vs script}
-    (h : InterleavedRefinement pairs) (retire : ReclamationRefinement pairs m r vectors script)
+    (h : StepRefinement view pairs) (retire : ReclamationRefinement pairs m r vectors script view)
     (subset : vs.all (vectors.contains ·) = true) (hit : r.contains r.base = true)
     (ok : Solver.Machine.Memory.Snapshot.check r m vs script = true) :
-    SnapshotRefinement pairs m r vectors vs script := by
+    SnapshotRefinement pairs m r vectors vs script view := by
   intro Q N ctx ports a pending spec actual residual holds old
   apply Lifecycle.Snapshot.sound ok _ hit (retire ctx ports a pending _ holds old) _ holds
   · exact fun facts => interleaved_hardware h ctx facts old
@@ -1163,7 +1351,8 @@ theorem verify_sound (ok : verify pair r table = true) : Safe pair r := by
   intro pre rest eq
   exact notify_prefix h.1 eq
 
-def Refinement (pairs : List (Fn × Fn)) (pair : Fn × Fn) (r : Rules) : Prop :=
+def Refinement (pairs : List (Fn × Fn)) (pair : Fn × Fn) (r : Rules)
+    (view : Stmt → Stmt := id) : Prop :=
   pair ∈ pairs ∧ Safe pair r ∧
   ∀ {lbl xs f b pre rest}, Path pair r lbl xs → f ∈ [pair.1, pair.2] →
     blockAt f lbl = some b → xs ++ b.body.filterMap (effect r) = pre ++ .notify :: rest →
@@ -1172,13 +1361,13 @@ def Refinement (pairs : List (Fn × Fn)) (pair : Fn × Fn) (r : Rules) : Prop :=
       (ports : Interrupt.Ports (Memory.platform Q .device))
       (a : Lifecycle.Accounting (Memory.platform (Interrupt.platform Q) .device) N)
       (k : Target) (residual : List Assumption), AllAssumptionsHold residual →
-      (AllAssumptionsHold residual → Lifecycle.Link (interleave ctx pairs false) a ∧
-        Frame ports (interleave ctx pairs false) k) →
-      Lifecycle.PublishedRead (interleave ctx pairs true) a k (pre ++ [.notify])
+      (AllAssumptionsHold residual → Lifecycle.Link (interleaveWith view ctx pairs false) a ∧
+        Frame ports (interleaveWith view ctx pairs false) k) →
+      Lifecycle.PublishedRead (interleaveWith view ctx pairs true) a k (pre ++ [.notify])
 
 theorem refinement {pairs : List (Fn × Fn)}
-    (h : InterleavedRefinement pairs) (member : pair ∈ pairs)
-    (ok : verify pair r table = true) : Refinement pairs pair r := by
+    (h : StepRefinement view pairs) (member : pair ∈ pairs)
+    (ok : verify pair r table = true) : Refinement pairs pair r view := by
   have safe : Safe pair r := verify_sound ok
   refine ⟨member, safe, ?_⟩
   intro lbl xs f b pre rest path side atBlock eq Q N ctx ports a k residual holds old
@@ -1286,7 +1475,8 @@ theorem verify_sound (ok : verify pair r table route = true) : Safe pair r := by
   rw [← eq]
   exact h.1
 
-def Refinement (pairs : List (Fn × Fn)) (pair : Fn × Fn) (r : Rules) : Prop :=
+def Refinement (pairs : List (Fn × Fn)) (pair : Fn × Fn) (r : Rules)
+    (view : Stmt → Stmt := id) : Prop :=
   pair ∈ pairs ∧ (∀ f ∈ [pair.1, pair.2], HasRead r f) ∧ Safe pair r ∧
   ∀ {lbl xs f b pre rest}, Path pair r lbl xs → f ∈ [pair.1, pair.2] →
     blockAt f lbl = some b → xs ++ b.body.filterMap (effect r) = pre ++ .read :: rest →
@@ -1297,19 +1487,19 @@ def Refinement (pairs : List (Fn × Fn)) (pair : Fn × Fn) (r : Rules) : Prop :=
     (residual : List Assumption),
     AllAssumptionsHold (spec.assumption actual :: residual) →
     (AllAssumptionsHold (spec.assumption actual :: residual) →
-      Implementation (interleave ctx pairs false) ports a pending) →
-    HandlerSafe (interleave ctx pairs true) ports a pending (pre ++ [.read])
+      Implementation (interleaveWith view ctx pairs false) ports a pending) →
+    HandlerSafe (interleaveWith view ctx pairs true) ports a pending (pre ++ [.read])
 
 theorem refinement {pairs : List (Fn × Fn)}
-    (h : InterleavedRefinement pairs) (member : pair ∈ pairs)
-    (ok : verify pair r table route = true) : Refinement pairs pair r := by
+    (h : StepRefinement view pairs) (member : pair ∈ pairs)
+    (ok : verify pair r table route = true) : Refinement pairs pair r view := by
   have safe : Safe pair r := verify_sound ok
   refine ⟨member, ?_, safe, ?_⟩
   · intro f side
     exact hits_sound .entry (List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 f side)
   intro lbl xs f b pre rest path side atBlock eq Q m N ctx ports a pending spec actual residual holds old
   obtain ⟨prior, rfl⟩ := (safe path side atBlock).2 pre rest eq
-  refine @handler_safe Q m N (interleave ctx pairs true) ports a pending _ _ holds ?_
+  refine @handler_safe Q m N (interleaveWith view ctx pairs true) ports a pending _ _ holds ?_
     ⟨prior, by simp⟩
   intro valid
   exact ⟨interleaved_link h ctx a _ valid (fun ok => (old ok).link),

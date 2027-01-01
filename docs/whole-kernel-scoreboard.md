@@ -7,9 +7,9 @@ the minimal bootable build below. The function checks use `1327b9f`.
 The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`. The linked row counts distinct
-address ranges in the final executable. Its denominator differs from the
-SSA and inline assembly inventories.
+function on `Klean.Llvm.Effect.Hardware.machine`. The linked rows count distinct
+function ranges or instruction addresses in the final executable. These
+denominators differ from the SSA and inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
@@ -21,6 +21,7 @@ SSA and inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -76,6 +77,26 @@ no implied contract. This sequential result covers neither concurrent
 interference nor translation, runtime patching, boot reachability,
 successful return or source correspondence. No SSA or inline site
 receives credit from a matching name.
+
+### Linked scalar port exchanges
+
+The same image has 337 distinct scalar IN or OUT addresses proposed by
+GNU objdump. Lean checked 319 executable windows, covering 88 inputs
+and 231 outputs. Of these, 202 use DX and 117 use an immediate port.
+The other 18 lie in a writable PT_LOAD without execute permission.
+They remain open pending evidence of the runtime mapping.
+
+[LinkedPort.replay](../solver/Solver/Certificate/LinkedPort.lean) checks
+the literal bytes at each address and their encoding. Its loader theorem
+applies to every matching ELF projection with relocations disjoint from
+executable text. Starting with a live kernel CPU at that address, a
+retirement is possible exactly when the selected register bank accepts
+the request through `Bus.issue`. The proof covers the visible event,
+accumulator update, instruction pointer, flags, memory preservation and
+validity of the bank and posted queue. It quantifies over register banks.
+A blocked request cannot retire. The result gives no device progress,
+physical output, fault handling, boot reachability or source binding
+guarantee. External device conformance remains a `deviceSpec` obligation.
 
 ### Defined branch and switch selectors
 
@@ -383,7 +404,7 @@ python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUI
 ```
 
 When `$BUILD/vmlinux` exists the sweep includes `linked` in its report.
-To replay just the linked property after building, use a fresh directory.
+To replay just the linked properties after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
@@ -393,6 +414,11 @@ flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$W
 kinds and theorem names. Its SHA-256 is
 `9097df63b31d5016536946c1181b03e9a74365056f53cdd1383ff75ba6464fda`.
 `summary.json` also records the digest of `LinkedReplay.lean`.
+The port results are in `ports.tiers` and `ports.rejected` under `linked`
+in the sweep. The standalone command writes these fields at the report
+root alongside the range results. It emits `PortReplay.lean` and
+`ports.jsonl` with receipt SHA-256
+`447830e43b5bd478c3bdb9f8d971de022df6357fb76059d5a71309a5e151b19f`.
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass
 `--pack usecases/linux/packs/resources.toml` for a separate resource

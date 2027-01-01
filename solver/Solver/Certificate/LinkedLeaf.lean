@@ -316,6 +316,17 @@ open Solver.Machine.Relocation
 def text (img : Image) (a : Nat) : Bool :=
   Solver.Isa.Jit.Elf.backed img (BitVec.ofNat 64 a) 1
 
+theorem fetch_loaded {pc : Nat} {bs : List UInt8} {img : Image} {fixes : List Fix}
+    (layout : admissible img fixes = true) (clear : avoids (text img) fixes = true)
+    (span : window img (text img) pc bs.length = some bs) (mem : PhysicalMemory) :
+    fetch (load (patch img fixes) mem) pc bs.length = bs := by
+  have ok := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp layout).1).1
+  have sealed := (load_loaded (patch_check ok fixes) mem).sealed (text img)
+  have before : Sealed img (text img) (load (patch img fixes) mem) := by
+    intro a b h
+    exact sealed a b ((sealedByte_untouched layout (avoids_sound clear) a).trans h)
+  exact before.fetch_eq span
+
 theorem Verified.loaded {pc rank : Nat} {bs : List UInt8}
     (proof : Verified pc bs rank) {img : Image} {fixes : List Fix}
     (layout : admissible img fixes = true) (clear : avoids (text img) fixes = true)
@@ -325,12 +336,7 @@ theorem Verified.loaded {pc rank : Nat} {bs : List UInt8}
     let t := { s with memory := load (patch img fixes) s.memory }
     ContractSatisfied machine t (contract t rank) := by
   apply proof { s with memory := load (Solver.Machine.Relocation.patch img fixes) s.memory } start live rip
-  have ok := (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp layout).1).1
-  have sealed := (load_loaded (patch_check ok fixes) s.memory).sealed (text img)
-  have before : Sealed img (text img) (load (patch img fixes) s.memory) := by
-    intro a b h
-    exact sealed a b ((sealedByte_untouched layout (avoids_sound clear) a).trans h)
-  exact before.fetch_eq span
+  exact fetch_loaded layout clear span s.memory
 
 /-- Project the verified code window over arbitrary other memory. -/
 def region (pc : Nat) (bs : List UInt8) : Image :=

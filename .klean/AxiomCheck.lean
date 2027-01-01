@@ -2,6 +2,7 @@ import Solver.AxiomGate
 import Solver.Core
 import Solver.CallGraph
 import Solver.Certificate.Cutpoint
+import Solver.Certificate.LinkedPort
 import Solver.Certificate.LinkedRead
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
@@ -1185,6 +1186,14 @@ open Lean
     ``Solver.Certificate.LinkedLeaf.verified,
     ``Solver.Certificate.LinkedLeaf.Verified.loaded,
     ``Solver.Certificate.LinkedLeaf.closed,
+    ``Solver.Certificate.LinkedLeaf.fetch_loaded,
+    ``Solver.Certificate.LinkedPort.event,
+    ``Solver.Certificate.LinkedPort.exchange_step,
+    ``Solver.Certificate.LinkedPort.exchange_effect,
+    ``Solver.Certificate.LinkedPort.simulation,
+    ``Solver.Certificate.LinkedPort.verified,
+    ``Solver.Certificate.LinkedPort.loaded,
+    ``Solver.Certificate.LinkedPort.replay,
     ``Solver.Certificate.LinkedImage.valid_values,
     ``Solver.Certificate.LinkedImage.loaded,
     ``Solver.Certificate.LinkedImage.verified,

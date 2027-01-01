@@ -30,6 +30,9 @@ def main():
                              "cmpq $0, (%rsi); cmovne %edx, %eax; sete %cl; ret"),
             "split_path": "testq %rdi, %rdi; je 1f; movslq (%rdi), %rax; ret; 1: xor %eax,%eax; ret",
             "back_edge": "1: dec %ecx; jne 1b; ret",
+            "backward_return": ("test %ecx,%ecx; jne 2f; 1: ret; "
+                                "2: test %edx,%edx; jne 1b; ret"),
+            "dead_cycle": "test %ecx,%ecx; je 1f; ret; 2: jne 2b; ret; 1: ret",
             "branch_store": "test %ecx,%ecx; je 1f; movl $1, (%rsi); 1: ret",
             "mid_instruction": "je 1f+1; 1: movl $1,%eax; ret",
             "outside": "jne read; ret",
@@ -64,7 +67,7 @@ def main():
                                          cwd=ROOT, text=True)
         report = json.loads(result)
         totals = report["tiers"]
-        assert totals["Extracted"] == len(cases) and totals["ClosedForProperty"] == 5
+        assert totals["Extracted"] == len(cases) and totals["ClosedForProperty"] == 7
         assert report["translated"]["tiers"]["Extracted"] == len(cases)
         assert report["translated"]["tiers"]["ClosedForProperty"] == 3
         physical = [json.loads(line) for line in (out / "translated.jsonl").read_text().splitlines()]
@@ -91,7 +94,8 @@ def main():
         assert {tuple(row["symbols"]): row["exit"] for row in rows} == {
             ("alias_read", "read"): "return", ("transfer",): "direct_jump",
             ("select_value",): "return", ("split_path",): "conditional_graph",
-            ("back_edge",): "conditional_graph"}
+            ("back_edge",): "conditional_graph", ("backward_return",): "conditional_graph",
+            ("dead_cycle",): "conditional_graph"}
         report = json.loads(result)["ports"]
         assert report["layout_checked"] and set(report["tiers"].values()) == {len(expected)}
         ports = [json.loads(line) for line in (out / "ports.jsonl").read_text().splitlines()]
@@ -107,9 +111,24 @@ def main():
         assert spans[0]["bytes"] == "fa6548ff0508000000" and spans[1]["bytes"] == "fb58"
         bound = json.loads(result)["step_bound"]
         assert bound["tiers"]["Extracted"] == len(cases)
-        assert bound["tiers"]["ClosedForProperty"] == 4 and bound["largest"] == 6
+        assert bound["tiers"]["ClosedForProperty"] == 6 and bound["largest"] == 6
+        assert bound["ranked"] == 2 and bound["unbounded"] == 1
         steps = {row["symbols"][0]: row["steps"] for row in rows if "steps" in row}
-        assert set(steps) == {"alias_read", "transfer", "select_value", "split_path"}
+        assert set(steps) == {"alias_read", "transfer", "select_value", "split_path",
+                              "backward_return", "dead_cycle"}
+        ranks = {row["symbols"][0]: row["ranks"] for row in rows if "ranks" in row}
+        assert set(ranks) == {"backward_return", "dead_cycle"}
+        assert 0 in ranks["dead_cycle"]
+        # Lean rejects a proposed rank that does not fall along an edge.
+        certificate = ranks["backward_return"]
+        bad = work / "WrongRank.lean"
+        proof = (out / "LinkedReplay.lean").read_text()
+        assert proof.count(f"(ranks := {certificate})") == 1
+        bad.write_text(proof.replace(f"(ranks := {certificate})",
+                                     f"(ranks := {[max(certificate)] * len(certificate)})"))
+        flat = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert flat.returncode and "decide" in flat.stdout, flat.stdout
         assert steps["alias_read"] == 4 and steps["transfer"] == 2
         # Reverse the direction of the memory move, retaining the same length.
         load = bytes.fromhex("488b4708")
@@ -121,7 +140,7 @@ def main():
         elf.write_bytes(mutated.replace(load, bytes.fromhex("48894708")))
         changed = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "changed"],
                                           cwd=ROOT, text=True)
-        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 4
+        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 6
         assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2
         assert json.loads(changed)["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
         after = json.loads(changed)["pointers"]

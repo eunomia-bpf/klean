@@ -139,7 +139,7 @@ def replay(elf, work):
               "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
         for line in result.splitlines():
-            pc, (linear, (bounded, chunks)) = json.loads(line)
+            pc, (linear, (ranks, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
             key = pc, len(raw)
@@ -152,14 +152,22 @@ def replay(elf, work):
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "axiom audit failed"', file=out)
             extra = {}
-            if bounded:
+            if ranks is not None:
                 bound = f"{name}_bound"
-                proof_term = f"{name}.bounded" if linear else f"{name}.bounded (by decide +kernel)"
+                if linear:
+                    proof_term = f"{name}.bounded"
+                elif not ranks:
+                    proof_term = f"{name}.bounded (by decide +kernel)"
+                else:
+                    proof_term = (f"{name}.ranked_bounded (ranks := {ranks}) "
+                                  "(by decide +kernel)")
                 print(f"theorem {bound} : {module}.Bounded {pc} {chunks} := {proof_term}",
                       file=out)
                 print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{bound} do "
                       'throwError "axiom audit failed"', file=out)
                 extra = dict(bound_theorem=bound, steps=len(parts))
+                if ranks:
+                    extra["ranks"] = ranks
             end = "return" if parts[-1] == b"\xc3" else "direct_jump"
             payload = len(parts) - 1 - int(parts[0] == bytes.fromhex("f30f1efa"))
             if not linear:
@@ -189,7 +197,8 @@ def replay(elf, work):
     steps = [row["steps"] for row in rows if "steps" in row]
     report["step_bound"] = dict(
         property="At most the recorded instruction count, without interference",
-        largest=max(steps, default=0),
+        largest=max(steps, default=0), ranked=sum("ranks" in row for row in rows),
+        unbounded=len(rows) - len(steps),
         tiers=dict(Extracted=len(ranges), LocallyCertified=len(steps),
                    ConditionallyMachineVerified=len(steps), ClosedForProperty=len(steps)))
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")

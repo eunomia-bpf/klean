@@ -27,7 +27,7 @@ inline assembly inventories.
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 912 | 912 | 912 |
-| [Step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,596 | 2,596 | 2,596 |
+| [Step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,647 | 2,647 | 2,647 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -96,9 +96,14 @@ the selected processor without interference. Execution from the entry
 retires at most the recorded instruction count and can step exactly until
 it reaches that count. `LinkedGraph.Receipt.bounded` gives the same upper
 bound to conditional ranges whose successors all lie at higher addresses,
-which can step until they exit. The bound covers 2,197 straight-line and 399
-conditional ranges, at most 172 instructions in this build. Conditional
-ranges with a backward or self edge receive no bound.
+which can step until they exit. `LinkedGraph.Receipt.ranked_bounded` covers
+other acyclic layouts. The search proposes one rank per instruction, and Lean
+checks that the entry is ranked and that every successor of a ranked node has
+a smaller, nonzero rank. The bound covers 2,197 straight-line and 450
+conditional ranges, at most 172 instructions in this build. Of the latter,
+399 use the forward-layout proof and 51 use ranks. The remaining 127 ranges
+have a cycle reachable from the entry in the decoded graph and receive no
+bound.
 
 The scope ends at the first RET or unconditional direct JMP, including
 a possible terminal fault. The destination has no implied contract.

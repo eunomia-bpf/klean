@@ -4,7 +4,8 @@ import Solver.EndToEnd.LinkedGraph
 recorded instruction, so no execution from the entry is longer than the
 partition, and a state with instructions left can always step. The bound
 covers the selected processor without interference. A conditional graph has
-the same bound when every successor lies at a higher address. -/
+the same bound when every successor lies at a higher address, or when a
+checked rank falls along every edge the entry can reach. -/
 namespace Solver.EndToEnd.LinkedBlock
 open Solver.Core
 
@@ -58,36 +59,45 @@ end Solver.EndToEnd.LinkedBlock
 namespace Solver.EndToEnd.LinkedGraph
 open Solver.Core Solver.Isa.Jit X86 Solver.EndToEnd.LinkedBlock
 
+/-- The addresses a node can hand control to inside the range. -/
+def Node.successors (next : Val) : Node → List Val
+  | .scalar a => if a.terminal then [] else [next]
+  | .branch _ d => [next, next + d]
+
 /-- Every successor of the node at `pc` lies strictly above it. -/
-def Node.forward (pc next : Val) : Node → Bool
-  | .scalar a => a.terminal || decide (pc.toNat < next.toNat)
-  | .branch _ d => decide (pc.toNat < next.toNat) && decide (pc.toNat < (next + d).toNat)
+def Node.forward (pc next : Val) (a : Node) : Bool :=
+  (a.successors next).all fun t => decide (pc.toNat < t.toNat)
 
 def forwardTable (g : Table) : Bool :=
   g.all fun (pc, b) => match decodeNode b with
     | none => false
     | some a => a.forward pc (pc + BitVec.ofNat 64 b.length)
 
-theorem Node.ascends {g : Table} {a : Node} {n : Nat} {c : Cpu} {pc : Val}
-    (live : c.stopped = false) (ok : a.checkAt g (c.rip + BitVec.ofNat 64 n) = true)
-    (up : a.forward pc (c.rip + BitVec.ofNat 64 n) = true) (more : a.done = false) :
-    pc.toNat < (a.run n c).rip.toNat := by
+/-- A checked node that does not exit moves RIP to one of its successors. -/
+theorem Node.lands {g : Table} {a : Node} {n : Nat} {c : Cpu} (live : c.stopped = false)
+    (ok : a.checkAt g (c.rip + BitVec.ofNat 64 n) = true) (more : a.done = false) :
+    (a.run n c).rip ∈ a.successors (c.rip + BitVec.ofNat 64 n) := by
   cases a with
   | scalar a =>
     simp only [checkAt, Bool.and_eq_true, Bool.not_eq_true'] at ok
     change a.terminal = false at more
     obtain ⟨rip, _⟩ := (a.frame n c live ok.1).2 more
-    simp only [forward, more, Bool.false_or, decide_eq_true_eq] at up
-    simpa only [run, rip] using up
+    simp only [successors, more, Bool.false_eq_true, ite_false, run, rip, List.mem_singleton]
   | branch cc d =>
     simp only [checkAt, Bool.and_eq_true] at ok
-    simp only [forward, Bool.and_eq_true, decide_eq_true_eq] at up
     have legal : (Op.jcc cc d).lockIllegal = false := rfl
-    simp only [run, X86.step, live, legal, Bool.false_eq_true, ite_false]
+    simp only [successors, run, X86.step, live, legal, Bool.false_eq_true, ite_false,
+      List.mem_cons, List.not_mem_nil, or_false]
     split
     · simp only [Cpu.setRipChecked, ok.1.2, ite_true]
-      exact up.2
-    · exact up.1
+      exact Or.inr trivial
+    · exact Or.inl rfl
+
+theorem Node.ascends {g : Table} {a : Node} {n : Nat} {c : Cpu} {pc : Val}
+    (live : c.stopped = false) (ok : a.checkAt g (c.rip + BitVec.ofNat 64 n) = true)
+    (up : a.forward pc (c.rip + BitVec.ofNat 64 n) = true) (more : a.done = false) :
+    pc.toNat < (a.run n c).rip.toNat :=
+  of_decide_eq_true (List.all_eq_true.mp up _ (a.lands live ok more))
 
 private theorem countP_lt {α : Type} {P Q : α → Bool} {xs : List α} {x : α} (mem : x ∈ xs)
     (imp : ∀ y, Q y = true → P y = true) (hit : P x = true) (miss : Q x = false) :
@@ -173,6 +183,97 @@ theorem Receipt.bounded {pc : Nat} {raw : List UInt8} {xs : Block}
     split
     · exact Nat.zero_le _
     · exact Nat.le_trans List.countP_le_length (Nat.le_of_eq (layout_length ..))
+  refine ⟨by omega, ram, fun more => ?_⟩
+  obtain ⟨u, step⟩ := progress good more
+  exact ⟨.tau, u, step⟩
+
+/-! Acyclic graphs whose layout is not monotone carry one proposed rank per
+instruction. Rank zero leaves a node unranked, so a cycle in code that the
+entry cannot reach does not withhold the bound. -/
+
+def rankOf : Table → List Nat → Val → Nat
+  | (at_, _) :: g, r :: rs, pc => if at_ == pc then r else rankOf g rs pc
+  | _, _, _ => 0
+
+/-- Each successor of a ranked node has a smaller, nonzero rank. -/
+def rankedTable (g : Table) (ranks : List Nat) : Bool :=
+  g.all fun (pc, b) => match decodeNode b with
+    | none => false
+    | some a => rankOf g ranks pc == 0 ||
+        (a.successors (pc + BitVec.ofNat 64 b.length)).all fun t =>
+          decide (0 < rankOf g ranks t) && decide (rankOf g ranks t < rankOf g ranks pc)
+
+/-- The entry is ranked, no higher than the instruction count. -/
+def ranked (pc : Val) (xs : Block) (ranks : List Nat) : Bool :=
+  let g := layout pc xs
+  rankedTable g ranks && decide (0 < rankOf g ranks pc) && decide (rankOf g ranks pc ≤ xs.length)
+
+/-- Rank at RIP, or zero once the range has exited. -/
+def level (g : Table) (ranks : List Nat) (s : State p) (i : CpuId) : Nat :=
+  if code s i = [] then 0 else rankOf g ranks (cpu s i).rip
+
+theorem level_step {ranks : List Nat} {s t : State p} {l : Label} (ok : Good g s i)
+    (check : rankedTable g ranks = true) (positive : 0 < level g ranks s i)
+    (step : (machine p i g true).step s l t) :
+    level g ranks t i < level g ranks s i ∧ (code t i ≠ [] → 0 < level g ranks t i) := by
+  obtain ⟨_, ck, bytes, ready⟩ := ok
+  obtain ⟨_, more, b, mem, run⟩ := step
+  have hit := bytes _ _ mem
+  simp only [ite_true, hit] at run
+  have here := List.all_eq_true.mp ck _ mem
+  have falls := List.all_eq_true.mp check _ mem
+  have before : level g ranks s i = rankOf g ranks (cpu s i).rip := ite_eq_right more
+  rw [before] at positive ⊢
+  cases h : decodeNode b with
+  | none => simp [h] at here
+  | some a =>
+    simp only [h] at run here falls
+    subst t
+    simp only [level, code_install, cpu_install]
+    cases hd : a.done
+    · simp only [Bool.false_eq_true, ite_false, ite_eq_right more]
+      simp only [Bool.or_eq_true, beq_iff_eq] at falls
+      rcases falls with zero | falls
+      · omega
+      · have lands := Node.lands (ready more).1 here hd
+        have less := List.all_eq_true.mp falls _ lands
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at less
+        exact ⟨less.2, fun _ => less.1⟩
+    · exact ⟨positive, fun ne => absurd rfl ne⟩
+
+theorem Good.ranked_steps {ranks : List Nat} {s t : State p} {tr : Trace} (ok : Good g s i)
+    (check : rankedTable g ranks = true) (start : code s i ≠ [] → 0 < level g ranks s i)
+    (path : Steps (machine p i g true) s tr t) :
+    Good g t i ∧ tr.length + level g ranks t i ≤ level g ranks s i ∧ t.memory = s.memory := by
+  induction path with
+  | refl => exact ⟨ok, by simp, rfl⟩
+  | step first _ ih =>
+    obtain ⟨next, _, ram, _⟩ := advance ok first
+    obtain ⟨less, alive⟩ := level_step ok check (start first.2.1) first
+    obtain ⟨good, count, ram'⟩ := ih next alive
+    refine ⟨good, ?_, ram'.trans ram⟩
+    rw [List.length_cons]
+    omega
+
+theorem Receipt.ranked_bounded {pc : Nat} {raw : List UInt8} {xs : Block} {ranks : List Nat}
+    (receipt : Receipt pc raw xs) (check : ranked (BitVec.ofNat 64 pc) xs ranks = true) :
+    Bounded pc xs := by
+  intro p s i tr t g path
+  simp only [ranked, Bool.and_eq_true, decide_eq_true_eq] at check
+  have ok : Good g (entry s i pc xs) i := (receipt.2.2 p s i).1.initPre
+  have atPC : (cpu (entry s i pc xs) i).rip = BitVec.ofNat 64 pc := by
+    simp only [entry, cpu_install]
+  have positive : code (entry s i pc xs) i ≠ [] → 0 < level g ranks (entry s i pc xs) i := by
+    intro more
+    rw [level, ite_eq_right more, atPC]
+    exact check.1.2
+  have start : level g ranks (entry s i pc xs) i ≤ xs.length := by
+    unfold level
+    split
+    · exact Nat.zero_le _
+    · rw [atPC]
+      exact check.2
+  obtain ⟨good, count, ram⟩ := Good.ranked_steps ok check.1.1 positive path
   refine ⟨by omega, ram, fun more => ?_⟩
   obtain ⟨u, step⟩ := progress good more
   exact ⟨.tau, u, step⟩

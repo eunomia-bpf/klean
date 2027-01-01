@@ -82,17 +82,21 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     return if opcode < 0x58 then .push width o else .pop width o
   if opcode == 0x0f then
     let op :: ys := xs | none
-    let byte := op == 0xb6 || op == 0xbe || op / 16 == 9
-    let a ← modRM seg rex (if byte then .b else sz) ys
+    if 0xc8 ≤ op && op ≤ 0xcf then
+      guard (ys.isEmpty && sz != .w)
+      return .bswap sz (reg (op % 8 + b))
+    let set := 0x90 ≤ op && op ≤ 0x9f
+    let src := if set || op == 0xb6 || op == 0xbe then Size.b
+               else if op == 0xb7 || op == 0xbf then .w else sz
+    let a ← modRM seg rex src ys
     guard a.rest.isEmpty
-    if op / 16 == 9 then return .setcc (condition op) a.rm
-    if op / 16 == 4 then return .cmov (condition op) sz (reg a.r) a.rm
+    if set then return .setcc (condition op) a.rm
+    if 0x40 ≤ op && op ≤ 0x4f then return .cmov (condition op) sz (reg a.r) a.rm
     match op with
-    | 0xbe => return .movx .sign sz .b (reg a.r) a.rm
-    | 0xb7 | 0xbf =>
-      guard (sz != .w)
-      return .movx (if op == 0xb7 then .zero else .sign) sz .w (reg a.r) a.rm
-    | 0xb6 => return .movx .zero sz .b (reg a.r) a.rm
+    | 0xb6 | 0xb7 | 0xbe | 0xbf =>
+      guard (src.bytes < sz.bytes)
+      return .movx (if op < 0xbe then .zero else .sign) sz src (reg a.r) a.rm
+    | 0xa3 => return .bit .bt sz a.rm (.reg (reg a.r))
     | 0xaf => return .imulr sz (reg a.r) a.rm none
     | 0x1f => guard (a.digit == 0); return .nop (some a.rm)
     | _ => none
@@ -114,6 +118,9 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     guard (a.rest.isEmpty && (a.digit == 2 || a.digit == 3))
     return .un (if a.digit == 2 then .not else .neg) width a.rm
   | 0xc1 | 0xd1 | 0xd3 =>
+    if opcode == 0xc1 && a.digit < 2 then
+      let [k] := a.rest | none
+      return .rot (if a.digit == 0 then .rol else .ror) width a.rm (.imm8 (BitVec.ofNat 8 k))
     let kind ← match a.digit with
       | 4 => some ShiftKind.shl | 5 => some .shr | 7 => some .sar | _ => none
     if opcode == 0xc1 then
@@ -152,6 +159,7 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
 private def parse (xs : List Nat) : Option Op := do
   match xs with
   | [0xf3, 0x0f, 0x1e, 0xfa] => return .endbr64
+  | [0xa8, v] => return .bin .test .b (.reg .rax) (.imm (BitVec.ofNat 64 v))
   | [0xf4] => return .hlt
   | [0xc3] => return .ret
   | [0xfc] => return .flagop .cld
@@ -161,6 +169,13 @@ private def parse (xs : List Nat) : Option Op := do
   | 0xeb :: ys => return .jmp (.rel (← field 1 ys))
   | 0xe8 :: ys => return .call (.rel (← field 4 ys))
   | _ => pure ()
+  -- Alignment padding may repeat the operand-size prefix before a CS override.
+  let padding := xs.dropWhile (· == 0x66)
+  let body := if padding.head? == some 0x2e then padding.drop 1 else padding
+  if let 0x0f :: 0x1f :: tail := body then
+    let a ← modRM none 0 .d tail
+    guard (a.digit == 0 && a.rest.isEmpty)
+    return .nop (some a.rm)
   let o :: ys := xs | none
   if 0x70 ≤ o && o ≤ 0x7f then return .jcc (condition o) (← field 1 ys)
   if o == 0x0f then

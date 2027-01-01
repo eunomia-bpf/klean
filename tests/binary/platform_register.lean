@@ -40,6 +40,12 @@ example : let b := finish .rdrand (state on .kernel 7) none
 example : let b := finish .rdseed (state on .kernel 7) (some 9)
     b.isa.regs.get .rcx = 9 ∧ b.isa.flags.cf = true := by decide +kernel
 
+-- A selector read keeps sixteen bits of the response and needs one.
+example : (finish (.readSegment .ds) (state on .kernel 7) (some 0x12345002b)).isa.regs.get .rcx
+    = 0x2b := by decide +kernel
+example (src : Source) (i : CpuId) (a : State) :
+    ¬ accepts src i (.readSegment .gs) a none := fun h => by simpa using h.2.1
+
 -- A deterministic instruction accepts no response.
 example (src : Source) (i : CpuId) (a : State) :
     ¬ accepts src i .rdfsbase a (some 1) := fun h => by simpa using h.2
@@ -48,6 +54,9 @@ example (src : Source) (i : CpuId) (a : State) :
 
 -- The public certificate pins every encoding.
 example : ¬ Solver.Isa.PlatformRegister.Effect .serialize [0x0f, 0x01, 0xe9] := fun h => by
+  exact absurd h.1 (by decide +kernel)
+example : ¬ Solver.Isa.PlatformRegister.Effect (.readSegment .es)
+    (Op.readSegment .ds).bytes := fun h => by
   exact absurd h.1 (by decide +kernel)
 example : ¬ Solver.Isa.PlatformRegister.Effect .rdrand Op.rdseed.bytes := fun h => by
   exact absurd h.1 (by decide +kernel)

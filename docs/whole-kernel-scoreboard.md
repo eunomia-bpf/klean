@@ -661,6 +661,13 @@ open, so no site gains a conditional or closed result. WBINVD and VERW
 stay residual because their effect on caches and CPU buffers is not
 modelled.
 
+The same family reads the ES, DS, FS and GS selectors into a 32-bit
+register, which zero-extends to 64 bits. The selector is an external
+response. This covers 16 further sites, measured after the counts in the
+tables above: on the same site stream they move from `IsaContractDebt` to
+the system interface and leave 343 `PrivAsmTCB` sites. Segment loads stay
+residual. No site gains a conditional or closed result.
+
 ## Reproduce
 
 Set SOURCE and BUILD to the existing Linux source and build directories.

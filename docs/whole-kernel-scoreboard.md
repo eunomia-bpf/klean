@@ -21,6 +21,7 @@ These populations overlap and differ from the SSA and inline assembly inventorie
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,774 | 2,774 | 2,774 |
+| [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 912 | 912 | 912 |
@@ -144,6 +145,36 @@ that no caller uses. The proof starts at the selected entry and covers
 sequential execution at link-time addresses. It establishes neither the
 dispatching call site nor runtime relocation, patching, hardware branch
 tracking, successful return or boot reachability.
+
+### Instruction fetch from physical memory
+
+The [translated replay](../solver/Solver/EndToEnd/TranslatedBlock.lean)
+closed all **1,833** ranges from the flat replay, covering 6,010 instruction
+spans and 23,283 bytes. Every range has distinct physical and virtual
+addresses. Two cross a 4 KiB boundary. The remaining 14,602 ranges lack a
+flat proof. The SHA-256 of `translated.jsonl` is
+`7b0f57abafea0234710c817980fb8a8f32cbaddcaeecbcd5d78260ae08529f9e`.
+
+Lean embeds the ELF file once as a balanced tree of natural number literals
+and checks the virtual and physical load maps. For each range it checks a function
+symbol in an allocated executable section, the exact extent, and the common
+file offset of the executable windows in both load maps.
+The disassembler supplies only proposed instruction boundaries.
+The external SHA-256 identifies the input file. Symbol names are labels.
+
+Each receipt constructs a byte-granular page table for that range and an
+empty TLB. It also covers every fixed page table and initial TLB whose
+effective translations reach the same physical bytes. Fetches use cached
+hits first, walk on misses and retain fills across instructions. A stale
+hit can change the fetched bytes. The contract excludes failed fetches,
+decode failures and writes through the terminal instruction. A forward
+simulation gives the same final ISA state as the lifted sequence. Admissible
+physical relocation writes outside the window preserve this result.
+
+Data and stack operands still use the total virtual ISA store. The result
+does not establish the boot-time page tables, execute permissions, data
+translation, successful return, concurrent safety or source correspondence.
+The two linked counts overlap and must not be added.
 
 ### Defined branch and switch selectors
 
@@ -467,6 +498,18 @@ root alongside the range results. It emits `PortReplay.lean` and
 `ports.jsonl` with receipt SHA-256
 `447830e43b5bd478c3bdb9f8d971de022df6357fb76059d5a71309a5e151b19f`.
 `pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `1b6e9bd4ce6dbb3dfde5fb4c54d6c6ffbf534a237d987c63606d9be11688c131`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
+
+The translated result is under `linked.translated` in the Linux sweep and
+`translated` in the standalone report. `translated.jsonl` adds physical
+addresses, file offsets and checked symbol slots. To repeat only the Lean
+checks with the original executable and generated files, run
+
+```sh
+DIR="$WORK/binary"
+LEANCC_ELF="$BUILD/vmlinux" lake env lean -DwarningAsError=true --root="$DIR" \
+  -o "$DIR/ElfData.olean" "$DIR/ElfData.lean"
+LEAN_PATH="$DIR" lake env lean -DwarningAsError=true "$DIR/TranslatedReplay.lean"
+```
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass
 `--pack usecases/linux/packs/resources.toml` for a separate resource

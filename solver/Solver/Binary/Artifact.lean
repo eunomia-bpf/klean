@@ -151,11 +151,11 @@ def File.ident (f : File) (entry off stride count : Nat) : Bool :=
   f.field 24 8 == some entry && f.field 32 8 == some off &&
   f.field 54 2 == some stride && f.field 56 2 == some count && decide (56 ≤ stride)
 
-theorem File.parsed {f : File} {entry off stride count : Nat} {segs : List Segment}
+theorem File.parsed {physical : Bool} {f : File} {entry off stride count : Nat} {segs : List Segment}
     (ok : f.ident entry off stride count = true)
-    (hdr : headers f.bytes false off stride count = some segs)
+    (hdr : headers f.bytes physical off stride count = some segs)
     (valid : check ⟨entry, segs⟩ = true) :
-    parse f.bytes false = some ⟨entry, segs⟩ := by
+    parse f.bytes physical = some ⟨entry, segs⟩ := by
   simp only [ident, Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq] at ok
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨magic, cls⟩, order⟩, _⟩, _⟩, e⟩, o⟩, s⟩, n⟩, strideOk⟩ := ok
   simp [parse, File.le_eq, magic, cls, order, e, o, s, n, Nat.not_lt.mpr strideOk, hdr, valid]

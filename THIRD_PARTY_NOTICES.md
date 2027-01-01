@@ -65,37 +65,102 @@ SOFTWARE.
 
 Licensed under the Apache License, Version 2.0 (see repository root [`LICENSE`](LICENSE)).
 
-### 3. Iris-Lean v4.35.0
+### 3. MachCSL
 
-[Upstream source](https://github.com/leanprover-community/iris-lean/tree/9a4ae0df7ea421267d6cbed9496a3845dd14e1e1/Iris/Iris)
-at commit `9a4ae0df7ea421267d6cbed9496a3845dd14e1e1` (Apache-2.0).
+[Upstream source](https://github.com/mit-pdos/xv6iris/tree/5cb9df992c45829f6210b3e4176962d7b7a4c408/MachCSL)
+at commit `5cb9df992c45829f6210b3e4176962d7b7a4c408` (MIT).
 
-Upstream `NOTICE` reads
+The two files in `solver/Solver/ThirdParty/MachCSL/` include provenance
+headers and retain the upstream namespace.
+
+- `OwnAllocSame.lean` allocates two resources at one fresh name in distinct
+  slots. The port uses ordered resource algebras, the additional argument
+  to `UPred.ownM_unit` and Lean 4.35's `dite_eq_right`. The introductory
+  comment omits application-specific examples.
+- `KApply.lean` retains the three BI proofs for applying a rule with two
+  spatial hypotheses. The tactic implementation and its commentary are
+  omitted.
+
+```text
+MIT License
+
+Copyright (c) 2026 Massachusetts Institute of Technology
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+---
+
+## B. Pinned External Lake Dependencies (`lakefile.toml`)
+
+These libraries remain separate external packages fetched by Lake under
+`.lake/packages/` and retain their own upstream licenses without relicensing.
+
+### 1. compcertlean-verifier / proofcert (`facebookresearch/proofcert`)
+
+- **Upstream**: https://github.com/facebookresearch/proofcert
+- **License boundary** (per upstream README / NOTICE):
+
+| Path | License |
+|---|---|
+| `compcert-port/` | LGPL-2.1-or-later (Lean port of CompCert 3.17 Csem, memory model, s-expression loader, Rust exporter `csyntax2sexp-rs`) |
+| `verifier/` | Apache-2.0, except the six LGPL-2.1-or-later modules listed in upstream `NOTICE` |
+| `exporter/` | optional OCaml/Rocq exporter; mixed LGPL-2.1-or-later and Apache-2.0 per file header |
+| `tools/`, etc. | Apache-2.0 |
+
+Leancc code is Apache-2.0 and links against `verifier/` and `compcert-port/` as
+separate Lake modules without relicensing them.
+
+### 2. bpflean (`eunomia-bpf/bpflean`)
+
+- **Upstream**: https://github.com/eunomia-bpf/bpflean
+- **License**: MIT / Apache-2.0 (per upstream repository).
+
+### 3. x86lean (`jyh/x86lean`)
+
+- **Upstream**: https://github.com/jyh/x86lean
+- **License**: Permissive open-source x86-64 ISA semantics in Lean 4 (per upstream repository).
+
+### 4. LNSym (`leanprover/LNSym`) and transitive ELFSage (`GaloisInc/ELFSage`)
+
+- **Upstream**: https://github.com/leanprover/LNSym (Apache-2.0), transitively depending on https://github.com/GaloisInc/ELFSage (MIT License, Copyright (c) 2024 The Charles Stark Draper Laboratory, Inc.).
+
+### 5. Iris-Lean v4.35.0, Batteries and Qq
+
+Lake resolves the following unmodified Apache-2.0 packages at `v4.35.0`.
+
+| Package | Source at the locked revision |
+| --- | --- |
+| Iris-Lean (subdirectory `Iris`) | [`9a4ae0df7ea421267d6cbed9496a3845dd14e1e1`](https://github.com/leanprover-community/iris-lean/tree/9a4ae0df7ea421267d6cbed9496a3845dd14e1e1/Iris) |
+| Batteries | [`66e469188fe07963e5cf666c7d4433f45b8131c5`](https://github.com/leanprover-community/batteries/tree/66e469188fe07963e5cf666c7d4433f45b8131c5) |
+| Qq | [`dce0ad79c486cb1fb504af04f953c3466b0c6db8`](https://github.com/leanprover-community/quote4/tree/dce0ad79c486cb1fb504af04f953c3466b0c6db8) |
+
+The local `Solver.ThirdParty.Iris` module derives a framed ownership update
+using the upstream resource algebra and separation logic.
+
+Upstream Iris-Lean `NOTICE`
 
 > Iris-Lean — Copyright (c) 2022–2026 The Iris-Lean Contributors.
 > Prior per-file copyright notices are preserved in this repository's git history (tag `copyright-notices`).
 
-The 25 modules under `solver/Solver/ThirdParty/Iris/` preserve the
-per-file copyright and author credits. The local umbrella `Iris.lean`
-exports the subset and proves `Iris.UPred.ownM_update_frame`.
-
-- The subset includes ordered families of equivalences, resource algebras,
-  exclusive resources, local and frame-preserving updates, bunched
-  implications (BI), and step-indexed predicates (`UPred`).
-- Imports move under `Solver.ThirdParty.Iris`. The upstream porting
-  annotations, lint extensions and their initialization imports are omitted.
-  The notation helpers import the Lean parser directly.
-- `BI/Updates` retains basic updates. `Instances/UPred/Instance` retains
-  the BI instance, ownership and basic update laws under `Iris.UPred`
-  and uses the concrete `cmraValid` predicate directly. Fancy updates,
-  ProofMode and program logic are outside this subset. Its imports need
-  only Lean 4.35.0, without upstream's Qq and Batteries packages.
-- The `Iris.fixpointP` construction and unfolding proof are retained in an
-  irreducible definition. The notation printer and monotonicity rewrite
-  tactic recurse on explicit depth budgets.
-
 <details>
-<summary>Apache License, Version 2.0 (upstream LICENSE)</summary>
+<summary>Apache License, Version 2.0 (identical in all three packages)</summary>
 
 ```text
                                  Apache License
@@ -302,39 +367,3 @@ exports the subset and proves `Iris.UPred.ownM_update_frame`.
 ```
 
 </details>
-
----
-
-## B. Pinned External Lake Dependencies (`lakefile.toml`)
-
-These libraries remain separate external packages fetched by Lake under
-`.lake/packages/` and retain their own upstream licenses without relicensing.
-
-### 1. compcertlean-verifier / proofcert (`facebookresearch/proofcert`)
-
-- **Upstream**: https://github.com/facebookresearch/proofcert
-- **License boundary** (per upstream README / NOTICE):
-
-| Path | License |
-|---|---|
-| `compcert-port/` | LGPL-2.1-or-later (Lean port of CompCert 3.17 Csem, memory model, s-expression loader, Rust exporter `csyntax2sexp-rs`) |
-| `verifier/` | Apache-2.0, except the six LGPL-2.1-or-later modules listed in upstream `NOTICE` |
-| `exporter/` | optional OCaml/Rocq exporter; mixed LGPL-2.1-or-later and Apache-2.0 per file header |
-| `tools/`, etc. | Apache-2.0 |
-
-Leancc code is Apache-2.0 and links against `verifier/` and `compcert-port/` as
-separate Lake modules without relicensing them.
-
-### 2. bpflean (`eunomia-bpf/bpflean`)
-
-- **Upstream**: https://github.com/eunomia-bpf/bpflean
-- **License**: MIT / Apache-2.0 (per upstream repository).
-
-### 3. x86lean (`jyh/x86lean`)
-
-- **Upstream**: https://github.com/jyh/x86lean
-- **License**: Permissive open-source x86-64 ISA semantics in Lean 4 (per upstream repository).
-
-### 4. LNSym (`leanprover/LNSym`) and transitive ELFSage (`GaloisInc/ELFSage`)
-
-- **Upstream**: https://github.com/leanprover/LNSym (Apache-2.0), transitively depending on https://github.com/GaloisInc/ELFSage (MIT License, Copyright (c) 2024 The Charles Stark Draper Laboratory, Inc.).

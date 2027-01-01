@@ -1,6 +1,7 @@
 import Klean.FlowCheck
 import Solver.Flow.Projection
 import Solver.Core
+import Solver.Certificate.FlowOwnership
 open Klean.FlowCheck
 #check Klean.Flow.checkInv_sound
 #check Klean.FlowCheck.ok_balanced
@@ -70,3 +71,21 @@ theorem reachable_step_exists :
   ⟨tinyInit, Reachable.refl tinyInit, by decide⟩
 
 end FlowProjectionCheck
+
+open Solver.Core Solver.EndToEnd.Flow Solver.Certificate.FlowOwnership Iris
+
+-- A successful return from the acquisition fixture updates the exclusive
+-- snapshot and preserves an arbitrary separate assertion.
+example {P : Platform} (M : MachineSemantics P) (init : MachineState P)
+    (read : MachineState P → Point)
+    (ledger : AllAssumptionsHold (residual M init read takeCfg []))
+    (frame : UPred (Option (Excl (DiscreteO (List String)))))
+    (s : MachineState P) (hr : Reachable M init s) (returned : (read s).pc = none) :
+    UPred.ownM (snapshot []) ∗ frame ⊢ |==> (UPred.ownM (snapshot ["resource"]) ∗ frame) := by
+  have bound : takeCfg.entry < takeCfg.n := by decide
+  obtain ⟨held, eq, upd⟩ := Solver.Certificate.FlowOwnership.verified snapshot
+    (snapshot_updates takeCfg) read bound take_balanced ledger frame s hr
+  have done : safe takeCfg ["resource"] (read s) :=
+    (Solver.EndToEnd.Flow.verified bound take_balanced M init read ledger).reachPost s hr
+  simp only [safe, returned, eq, Option.some.injEq] at done
+  exact done ▸ upd

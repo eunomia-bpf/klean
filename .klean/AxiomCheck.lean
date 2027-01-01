@@ -77,6 +77,7 @@ import EnvSpec.Asm
 import EnvSpec.Flow
 import EnvSpec.FlowScan
 import Solver.ThirdParty
+import Solver.Certificate.FlowOwnership
 open Lean
 
 #eval show CoreM Unit from do
@@ -1035,7 +1036,16 @@ open Lean
     ``Iris.UPred.ownM_valid,
     ``Iris.UPred.pure_soundness,
     ``Iris.UPred.later_soundness,
-    ``Iris.UPred.ownM_update_frame]
+    ``Iris.UPred.ownM_update_frame,
+    ``UPred.bupd_soundness,
+    ``MachCSL.kapply_gen,
+    ``MachCSL.kperm_base,
+    ``MachCSL.kperm_step,
+    ``MachCSL.iOwn_alloc_same_name,
+    ``Solver.Certificate.FlowOwnership.snapshot_updates,
+    ``Solver.Certificate.FlowOwnership.snapshot_exclusive,
+    ``Solver.Certificate.FlowOwnership.verified,
+    ``Solver.Certificate.FlowOwnership.refined]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} generic solver statements)"

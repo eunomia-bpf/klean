@@ -186,7 +186,7 @@ def replay(elf, work, *, ports_only=False):
     proposals, ports, gates = propose(elf, ranges, spans)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
-        _, port_report["translated"] = translated.replay(
+        _, port_report["translated"], _ = translated.replay(
             elf, work, ranges, [], digest, exchanges, len(ports))
         report = dict(elf_sha256=original, ports=port_report)
         report["ports"]["trace"] = translated.port_trace(elf, work, report["ports"], digest)
@@ -246,14 +246,14 @@ def replay(elf, work, *, ports_only=False):
     write_report = replay_writes(elf, work, ranges, writes)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     port_report, exchanges = replay_ports(elf, work, ports, gates)
-    instruction_fetch, port_report["translated"] = translated.replay(
+    instruction_fetch, port_report["translated"], interleaved = translated.replay(
         elf, work, ranges, rows, digest, exchanges, len(ports))
     if digest(elf) != original:
         raise ValueError("ELF changed during replay")
     receipts = work / "linked.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-                  translated=instruction_fetch, writes=write_report,
+                  translated=instruction_fetch, writes=write_report, interleaved=interleaved,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),

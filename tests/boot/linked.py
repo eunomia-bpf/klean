@@ -31,7 +31,7 @@ def main():
             "select_value": ("movzbl 8(%rdi,%r12,2), %eax; shrl $2, %eax; "
                              "cmpq $0, (%rsi); cmovne %edx, %eax; sete %cl; ret"),
             "split_path": "testq %rdi, %rdi; je 1f; movslq (%rdi), %rax; ret; 1: xor %eax,%eax; ret",
-            "back_edge": "1: dec %ecx; jne 1b; ret",
+            "back_edge": "endbr64; 1: dec %ecx; jne 1b; ret",
             "branch_store": "test %ecx,%ecx; je 1f; movl $1, (%rsi); 1: ret",
             "mid_instruction": "je 1f+1; 1: movl $1,%eax; ret",
             "outside": "jne read; ret",
@@ -51,7 +51,7 @@ def main():
         source.write_text(".text\n.globl read\n" + "".join(
             f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
             for name, body in cases.items()) + ".globl alias_read\n.set alias_read,read\n"
-            ".data\n.balign 8\n.quad read, alias_read, write, 0\n")
+            ".data\n.balign 8\n.quad read, alias_read, write, back_edge\n")
         subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,read", source, "-o", elf],
                        check=True)
         # Put every load segment at a different physical address.
@@ -103,16 +103,35 @@ def main():
         assert stale.returncode and "decide" in stale.stdout, stale.stdout
         elf.write_bytes(image)
         pointers = report["pointers"]
-        assert pointers["landing"] == dict(Extracted=3, LocallyCertified=2,
-                                          ConditionallyMachineVerified=2, ClosedForProperty=2)
+        assert pointers["landing"] == dict(Extracted=4, LocallyCertified=3,
+                                          ConditionallyMachineVerified=3, ClosedForProperty=3)
         assert pointers["missed"] == {"no_landing": 1}
-        assert pointers["write_exclusion"] == pointers["landing"]
-        assert pointers["complete_targets"] == pointers["targets"] == 1
+        # The back edge has a checked landing, but no linear body proof.
+        assert pointers["write_exclusion"]["ClosedForProperty"] == 2
+        assert pointers["complete_targets"] == 1 and pointers["targets"] == 2
         rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
         assert {tuple(row["symbols"]): row["exit"] for row in rows} == {
             ("alias_read", "read"): "return", ("transfer",): "direct_jump",
             ("select_value",): "return", ("split_path",): "conditional_graph",
             ("back_edge",): "conditional_graph"}
+        mixed = report["interleaved"]
+        assert mixed["tiers"] == totals and mixed["exits"]["conditional_graph"] == 2
+        shared = [json.loads(line) for line in (out / "interleaved.jsonl").read_text().splitlines()]
+        assert [r["pc"] for r in shared] == [r["pc"] for r in rows]
+        for row in shared:
+            assert image[row["offset"]:row["offset"] + row["size"]].hex() == row["bytes"]
+            assert "steps" not in row
+        # Changing the proposed loop displacement must break the ELF byte proof.
+        loop = next(r for r in shared if "back_edge" in r["symbols"])
+        proof = (out / "InterleavedReplay.lean").read_text()
+        branch = list(bytes.fromhex(loop["bytes"])[-3:-1])
+        assert branch[0] == 0x75 and branch[1] > 127
+        bad = work / "WrongBranch.lean"
+        bad.write_text(proof.replace(str(branch), str([branch[0], 0]), 1))
+        rejected_branch = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                         env=dict(os.environ, LEAN_PATH=str(out)),
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected_branch.returncode and "false" in rejected_branch.stdout, rejected_branch.stdout
         report = json.loads(result)["ports"]
         assert report["layout_checked"] and set(report["tiers"].values()) == {len(expected)}
         ports = [json.loads(line) for line in (out / "ports.jsonl").read_text().splitlines()]
@@ -164,6 +183,7 @@ def main():
                                           cwd=ROOT, text=True)
         assert json.loads(changed)["writes"]["tiers"]["ClosedForProperty"] == 3
         assert json.loads(changed)["tiers"]["ClosedForProperty"] == 4
+        assert json.loads(changed)["interleaved"]["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2
         assert json.loads(changed)["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
         assert json.loads(changed)["ports"]["serial"]["tiers"]["ClosedForProperty"] == 0

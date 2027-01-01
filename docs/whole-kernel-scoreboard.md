@@ -25,6 +25,7 @@ inline assembly inventories.
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 295 | 295 | 295 |
+| [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
@@ -131,6 +132,29 @@ Instruction fetch uses the immutable load image at link addresses. Data
 and return-stack operands use the CPU's total virtual store. The property
 does not establish permissions, text and data coherence, successful return,
 destination behavior, boot reachability or source equivalence.
+
+### Selected CPU write exclusion under interference
+
+The [interleaved replay](../solver/Solver/EndToEnd/LinkedInterleave.lean)
+checks **2,842** ranges on the same executable. The earlier straight-line
+result applies to 2,206 of them. The new graph proof also covers 636
+conditional ranges, including 204 with backward or self edges. The ranges
+coincide with the sequential row and count once per property.
+
+Lean checks the complete ELF literal, executable symbol extent and virtual
+load map, then starts execution in the loaded store. All 21,204 instruction
+spans (74,110 bytes) were also checked against LLVM disassembly. For every
+finite interleaving, the graph reproduces the trace and final state.
+Until the first RET or direct JMP the selected CPU can take another step.
+Each selected step preserves memory, including the terminal step.
+
+Outside steps may write data and change flags and registers. They must
+preserve RIP, control, liveness and every graph instruction window, and
+keep shared memory coherent with the ISA store. A back edge can revisit
+earlier bytes. `LinkedGraph.keeps_poke` proves that a byte store outside
+all windows is permitted. The result closes this restricted property only.
+It gives no bound on interleaved execution and leaves actual handler
+behavior, runtime patching, address translation and boot reachability open.
 
 ### Linked scalar port exchanges
 
@@ -260,17 +284,6 @@ This property uses link-time addresses and local ISA data. It does not
 establish instruction reachability from boot, data coherence, successful
 retirement on hardware, fault handling, runtime text patching, eventual
 delivery or software preemption balance. It gives no source-site credit.
-
-[Receipt.interleaved](../solver/Solver/EndToEnd/LinkedInterleave.lean)
-extends each of these receipts to interleaved execution. Between any two
-instructions, other steps may change data memory and registers arbitrarily
-if they keep the instruction pointer, liveness and the unexecuted bytes,
-and keep shared memory coherent with the ISA view. The remaining
-instructions can then still step without writing memory. These four
-conditions are premises. Nothing here proves them for Linux interrupt
-handlers, other processors, devices or text patching. Store buffers,
-translation and the jump destination remain outside the statement. The
-counts above are unchanged.
 
 ### Defined branch and switch selectors
 
@@ -630,7 +643,7 @@ The shadow summary also records the digests of the input image,
 
 `linked.jsonl` records addresses, symbol aliases, widths, bytes, replay
 paths and theorem names. Its SHA-256 is
-`559031fbbdaf94d511248e0c8ff3f8df31bae22cda044a3515f7328aa3512b60`.
+`71c8289079aa43df1c36151198a7336e03d45f7b03bf0090486c08dcf8883401`.
 `summary.json` also records the digest of `LinkedReplay.lean`.
 The sweep exposes scalar store footprints under `linked.writes`. The
 standalone report uses `writes`. The ordered store widths in `writes.jsonl`
@@ -649,6 +662,11 @@ as translated replay. Its SHA-256 is
 `bd8f8bbec4fc221815563b970c3a5d76ecccac2f32e7c7b138699d8b637522be`.
 `pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `1b6e9bd4ce6dbb3dfde5fb4c54d6c6ffbf534a237d987c63606d9be11688c131`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
 
+The Linux sweep reports `linked.interleaved`. The standalone report uses
+`interleaved`. Each row in `interleaved.jsonl` identifies the symbol slot,
+file offset, partition and audited theorem. Its SHA-256 is
+`32119a1b850b83b5cd543aadbd54843411f2dbf67a2fb3b5697062764504dc3a`.
+
 The translated result is under `linked.translated` in the Linux sweep and
 `translated` in the standalone report. `translated.jsonl` adds physical
 addresses, file offsets and checked symbol slots. To repeat only the Lean
@@ -659,6 +677,7 @@ DIR="$WORK/binary"
 LEANCC_ELF="$BUILD/vmlinux" lake env lean -DwarningAsError=true --root="$DIR" \
   -o "$DIR/ElfData.olean" "$DIR/ElfData.lean"
 LEAN_PATH="$DIR" lake env lean -DwarningAsError=true "$DIR/TranslatedReplay.lean"
+LEAN_PATH="$DIR" lake env lean -DwarningAsError=true "$DIR/InterleavedReplay.lean"
 ```
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass

@@ -60,8 +60,8 @@ class Span:
 
 
 WORD = Span()
-# ctlz may produce poison on zero, so it is not a total intrinsic.
-LEADING_ZERO = re.compile(r"llvm\.ctlz\.i([1-9]\d*)")
+# Both zero-count intrinsics can produce poison on zero.
+ZERO_COUNT = re.compile(r"llvm\.(ctlz|cttz)\.i([1-9]\d*)")
 TOTAL_INTRINSIC = re.compile(r"llvm\.(fsh[lr]|[us]m(?:in|ax)|[us](?:add|sub)\.sat|ctpop|bitreverse|bswap)\.i([1-9]\d*)")
 SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "ashr", "lshr",
           "udiv", "sdiv", "urem", "srem"}
@@ -215,19 +215,25 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
         name = ins["callee"]
         if name in calls:
             return calls[name].clip(64)
-        leading = LEADING_ZERO.fullmatch(name or "")
-        if leading:
+        zeros = ZERO_COUNT.fullmatch(name or "")
+        if zeros:
             args = ins["args"]
             if len(args) != 2 or args[1] not in ("true", "false", "1", "0"):
                 return None
-            width = int(leading[1])
+            width = int(zeros[2])
             value = read(env, args[0], width)
             if value is None:
                 return None
             s = value.clip(width)
             if args[1] in ("true", "1") and s.lo == 0:
                 return None
-            return Span(width - s.hi.bit_length(), width - s.lo.bit_length())
+            if zeros[1] == "ctlz":
+                return Span(width - s.hi.bit_length(), width - s.lo.bit_length())
+            # Only the lower endpoint can have the whole varying suffix clear.
+            n = (s.lo & -s.lo).bit_length() - 1 if s.lo else width
+            if s.lo == s.hi:
+                return Span(n, n)
+            return Span(0, max(n, (s.lo ^ s.hi).bit_length() - 1))
         intrinsic = TOTAL_INTRINSIC.fullmatch(name or "")
         if intrinsic:
             width = int(intrinsic[2])
@@ -388,7 +394,7 @@ def live_inputs(blocks):
         for ins in body:
             uses = [ins.get(k) for k in ("lhs", "rhs", "v", "base", "cond")]
             if ins["op"] == "call" and (TOTAL_INTRINSIC.fullmatch(ins["callee"] or "") or
-                                        LEADING_ZERO.fullmatch(ins["callee"] or "")):
+                                        ZERO_COUNT.fullmatch(ins["callee"] or "")):
                 uses.extend(ins["args"])
             if ins["op"] == "select":
                 uses.extend((ins["t"], ins["f"]))

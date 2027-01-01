@@ -100,6 +100,7 @@ import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
 import Solver.EndToEnd.TranslatedBlock
+import Solver.EndToEnd.UserCopy
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
@@ -288,6 +289,17 @@ open Lean
     ``Solver.EndToEnd.TranslatedBlock.runs,
     ``Solver.EndToEnd.TranslatedBlock.relocated,
     ``Solver.EndToEnd.TranslatedBlock.replay,
+    ``Solver.EndToEnd.UserCopy.filled,
+    ``Solver.EndToEnd.UserCopy.Safe.init,
+    ``Solver.EndToEnd.UserCopy.Exact.bound,
+    ``Solver.EndToEnd.UserCopy.Exact.complete,
+    ``Solver.EndToEnd.UserCopy.exact_copy,
+    ``Solver.EndToEnd.UserCopy.physical,
+    ``Solver.EndToEnd.UserCopy.iteration,
+    ``Solver.EndToEnd.UserCopy.recovery,
+    ``Solver.EndToEnd.UserCopy.preserved,
+    ``Solver.EndToEnd.UserCopy.verified,
+    ``Solver.EndToEnd.UserCopy.replay,
     ``Solver.EndToEnd.LinkedBlock.Good.shared,
     ``Solver.EndToEnd.LinkedBlock.Closed.interleaved,
     ``Solver.EndToEnd.LinkedBlock.Receipt.interleaved,

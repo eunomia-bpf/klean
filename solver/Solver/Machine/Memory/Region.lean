@@ -48,6 +48,48 @@ theorem advance_sound (inside : r.contains x = true) {p q : List CpuId} (sub : p
       unfold outstanding
       split <;> simp [List.subset_def] at sub ⊢ <;> grind
 
+theorem fold_subset (inside : r.contains x = true) {p q : List CpuId} (sub : p ⊆ q) :
+    tr.foldl (outstanding m x) p ⊆ (tr.filter relevant).foldl (advance r m) q := by
+  induction tr generalizing p q with
+  | nil => exact sub
+  | cons l ls ih =>
+    have next := advance_sound (m := m) inside sub l
+    cases h : relevant l <;> simp [h] at next ⊢ <;> exact ih next
+
+/-- Start with a possible backlog on this CPU. Replay the whole physical
+range symbolically, retaining the effects of strong stores and updates.
+Other CPUs may still have outstanding stores at a local checkpoint. -/
+def localDrain (m : MemoryModel) (c : CpuId) (events : Trace) : Bool :=
+  decide (c ∉ (events.filter relevant).foldl (advance ⟨0, UInt64.size⟩ m) [c])
+
+theorem localDrain_sound {P : Platform}
+    {M : MachineSemantics (platform P m)} {s t : State P m} {c : CpuId} {keep : Label → Bool}
+    (frame : QueueProjection (P := P) (m := m) M) (run : Steps M s tr t)
+    (retain : ∀ l, relevant l = true → keep l = true)
+    (clean : localDrain m c (tr.filter keep) = true)
+    (inactive : m ≠ .device → s.memorySys.dirty c = []) :
+    t.memorySys.stores c = [] ∧ t.memorySys.dirty c = [] := by
+  have eq : (tr.filter keep).filter relevant = tr.filter relevant := by
+    rw [List.filter_filter]
+    congr 1
+    funext l
+    cases h : relevant l <;> simp [*]
+  simp only [localDrain, eq, decide_eq_true_eq] at clean
+  have absent (a : PhysAddr) :
+      (∀ b, (a,b) ∉ t.memorySys.stores c) ∧ a ∉ t.memorySys.dirty c := by
+    have h : QueueBound m s.memorySys c a [c] := by
+      refine ⟨by simp, ?_⟩
+      rintro (bad | off)
+      · simp at bad
+      · simp [inactive off]
+    have bound := projected_bound frame run h
+    have inside : contains ⟨0, UInt64.size⟩ a = true := by simp [contains, UInt64.toNat_lt_size]
+    have done : c ∉ tr.foldl (outstanding m a) [c] :=
+      fun hit => clean (fold_subset inside (List.Subset.refl _) hit)
+    exact ⟨bound.1 done, bound.2 (.inl done)⟩
+  exact ⟨List.eq_nil_iff_forall_not_mem.mpr fun w => (absent w.1).1 w.2,
+    List.eq_nil_iff_forall_not_mem.mpr fun a => (absent a).2⟩
+
 /-- One pass suffices for arbitrarily many bytes. The trace may omit
 loads, silent propagation, raises and device events. -/
 theorem check_sound (ok : r.check m (tr.filter relevant) = true) :
@@ -73,15 +115,7 @@ theorem check_sound (ok : r.check m (tr.filter relevant) = true) :
     rw [← same]
     exact ok.2
   · intro a inside
-    have aux (p q : List CpuId) (sub : p ⊆ q) :
-        tr.foldl (outstanding m a) p ⊆ (tr.filter relevant).foldl (advance r m) q := by
-      clear ok
-      induction tr generalizing p q with
-      | nil => exact sub
-      | cons l ls ih =>
-        have next := advance_sound (m := m) inside sub l
-        cases h : relevant l <;> simp [h] at next ⊢ <;> exact ih _ _ next
-    have bound := aux [] [] (by simp)
+    have bound := fold_subset (m := m) (tr := tr) inside (p := []) (q := []) (by simp)
     rw [ok.1.2] at bound
     exact List.isEmpty_iff.mpr (List.subset_nil.mp bound)
 

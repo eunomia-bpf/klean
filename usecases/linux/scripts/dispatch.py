@@ -69,7 +69,7 @@ def entry_facts(fn):
                 continue
             if op == "freeze":
                 continue
-            if any(ins.get("flags", {}).get(flag) for flag in ("nsw", "nuw")):
+            if any(ins.get("flags", {}).get(flag) for flag in ("nsw", "nuw", "nneg", "disjoint")):
                 return None
             if op in scalar:
                 fields = ("lhs", "rhs")

@@ -21,37 +21,45 @@ satisfy this relational property; it does not claim absolute UB freedom.
 
 ## Descriptor publication during a live update
 
-The optional `[publication]` table in `livepatch.toml` selects one pair of
-callbacks. Each pattern lists the direct callee followed by its operands in
-extracted order. The solver proposes the possible publication phases at
-each block entry. Lean checks the entry, every successor and every return
-against both typed bodies. Paths can switch versions at any block. Each
-notification requires a write and an outbound barrier, even on a path
-that never returns. Each normal return requires a completed notification.
-Loops use the same finite invariant. Termination is a separate obligation
-and the optional protocol pack still requires acyclic callbacks.
+The optional `[publication]` table selects one callback pair. Use `write`
+for a single field or `writes` for a nonempty list of distinct field
+patterns. Each pattern names a direct callee followed by its exact LLVM
+operands. The report gives the number of checked patterns in
+`publication_fields`.
 
-The Flow pack requires the lock around all three calls. The fixture joins
-a path with an extra barrier and one without it. Extended smoke removes
-the common barrier, rewrites the byte on one branch after the barrier,
-or changes the notification register in both versions.
+Lean checks a separate block entry table for each field against both
+typed bodies. This avoids enumerating combinations of field states.
+Every field follows the same mixed path to the same notification.
+Each doorbell requires a fresh write to every field since the previous
+doorbell and an outbound barrier after each field's last write. One
+barrier can cover several fields. A barrier before a write gives that
+write no credit. The check covers loop back edges and prefixes of paths
+that never return. Normal returns require a completed publication.
+The optional protocol pack separately requires acyclic callbacks.
 
-For a matching device trace, the byte has the requested value in RAM and
-in the DMA view at the doorbell. The issuing CPU may service nested
-interrupts and must return to its original service stack. At every prefix
-the entry stack remains below the handlers tracked on that CPU. A matching
-rewrite needs a fresh barrier. Conflicting stores, atomic updates and
-early notifications invalidate the projection. Other CPUs' fences,
-compiler barriers, CPU fences and register reads cannot publish the byte.
+The fixture writes two bytes under the lock. One branch publishes
+twice, reversing the field order on the second round. Extended smoke
+omits a field or barrier from that round, removes the first common
+barrier, rewrites a byte after it, or changes the notification register.
+Both versions carry the same defect in each negative check.
 
-The machine theorem requires an implementation proof for the old context,
-a binding from calls to physical events, and a frame for other transitions
-including silent device effects. A subsequent DMA read of the same physical
-byte retains visibility if the intervening projection is empty. Given that
-read and lifecycle coverage for the same allocation generation, the slot
-is live at notification and fetch. Any later freed state has no readers
-or overlapping access. The fixture supplies local certificates only.
-Device behavior, address translation and binary binding remain open.
+For a matching machine execution all fields have their specified values
+in RAM and in the DMA view at the doorbell. Each field projection must
+match the same trace prefix, CPU, device and register. Interrupts can
+nest between effects. The stack check rejects a selected write, barrier
+or notification inside a nested handler, even if the handler returns
+before the doorbell. Raising a request alone leaves the stack unchanged.
+Compiler barriers, CPU fences and register reads cannot publish a byte.
+
+The implementation must bind the calls to physical bytes and prove the
+old context's lifecycle and hardware frames, including silent device
+effects. For each field a later DMA read retains visibility when its
+intervening projection is empty. With access coverage for that generation
+the slot is live at notification and fetch. Any later freed state has
+no readers or overlapping access. Repeated publication alone gives no
+guarantee that the device finished fetching a previous descriptor.
+The fixture supplies local certificates only. Device behavior, address
+translation, execution binding and binary binding remain open.
 
 ## Interrupt return across versions
 
@@ -290,6 +298,35 @@ free remain obligations. A register read alone proves neither descriptor
 publication nor completion of outstanding DMA. The unlinked fixture supplies
 local certificates only.
 
+## Switching to replacement-only dispatch
+
+The optional `[cutover]` table in `livepatch.toml` describes a hypothetical
+execution of the paired functions. List every CPU eligible to dispatch
+them in `cpus`. Use `sequential` for a single selected CPU, or choose
+`sc`, `x86Tso` or `device`. The inline `events` array uses the physical
+region rows below plus `["ack", cpu]` for an external return from the
+symbol in `ack`. Retain all those events in order across CPUs.
+
+Lean checks the prefix before each CPU's first acknowledgement. Starting
+outside interrupt service, the CPU must have returned from all local
+handlers in stack order. Another CPU may still be in a handler. The check
+starts with a possible local backlog and tracks stores over the entire
+physical address range. A locked update drains the TSO FIFO. Under device
+ordering it can itself dirty a byte. An inbound barrier cannot publish
+that byte. Later acknowledgements cannot repair an early one.
+
+The conditional theorem requires the projected events to match one
+execution, the old implementation's lifecycle and hardware proofs, and
+coverage of every dispatch CPU. Inactive device queues must start empty.
+The scheduler must set the version bit at a normal-path acknowledgement
+with drained queues and preserve it thereafter. Under those premises,
+every subsequent mixed trace is also a replacement-only trace with the
+same final state and conversely. After any free, CPU, handler and DMA
+reader counts for that generation are zero and no overlapping access
+is enabled. This leaves the scheduler contract, actual execution, posted
+I/O, translation and binary binding open. The fixture supplies local
+evidence only.
+
 ## Retirement of a physical region
 
 Add `--retirement-pack region.toml` to `klean-solve equiv old.ll new.ll --pack livepatch.toml`
@@ -386,3 +423,35 @@ A load covered by the allocation cannot occur after free. The theorem
 also gives the retirement guarantees above. The fixture supplies local
 evidence only. It leaves the old implementation, controller and memory
 projections, device contract, physical trace and binary binding open.
+
+### Posted queues at delivery and release
+
+In a retirement pack with `vectors`, add `readbacks = [[7, 48], [8, 56]]`
+to select one flush register per device. Include all of the following
+events in the same JSON trace, including accesses by other CPUs.
+
+| Event | Row |
+| --- | --- |
+| MMIO write | `["mmioWrite", cpu, device, address, width, value]` |
+| MMIO read | `["mmioRead", cpu, device, address, width, value]` |
+| Port output | `["portOut", cpu, port, width, value]` |
+
+Widths are in bytes. The value must fit the width and the 64-bit event
+field. Each queue starts unknown. An output to a port invalidates all
+queue evidence because the label omits the destination device. An MMIO
+write invalidates the named device. Only a matching readback reestablishes
+that its queue is empty. Every declared queue must be empty immediately
+before each selected delivery and at release. A raise may precede the
+readback. A later readback cannot repair an early delivery.
+
+The reclamation and optional snapshot proofs use the CPU, interrupt and
+DMA events projected from that same trace. Each device specification and
+its queue semantics remain explicit obligations. The local certificate
+does not establish that the trace occurs in the linked image.
+
+`Klean.Lifecycle.Readback.contract_satisfied` lifts a family of such proofs
+to a machine contract for arbitrary allocation counts. It requires coverage
+of every actual transition into the freed state, including interference,
+as well as the implementation link, initial conditions and physical range
+bindings. The contract rules out later CPU, handler and DMA accesses.
+The queue checks apply at the specified boundaries only.

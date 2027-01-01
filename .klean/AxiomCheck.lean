@@ -13,6 +13,7 @@ import Solver.Machine.Interrupt
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
 import Solver.Machine.Memory.Progress
+import Solver.Machine.Memory.Lock
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
@@ -1179,7 +1180,13 @@ open Lean
     ``Solver.Certificate.LinkedImage.valid_values,
     ``Solver.Certificate.LinkedImage.loaded,
     ``Solver.Certificate.LinkedImage.verified,
-    ``Solver.Certificate.LinkedRead.paired]
+    ``Solver.Certificate.LinkedRead.paired,
+    ``Solver.Machine.Memory.Lock.Inv.initial,
+    ``Solver.Machine.Memory.Lock.Inv.holder_reads,
+    ``Solver.Machine.Memory.Lock.Inv.acquire_free,
+    ``Solver.Machine.Memory.Lock.Inv.step,
+    ``Solver.Machine.Memory.Lock.sound,
+    ``Solver.Machine.Memory.Lock.satisfied]
   let bad := Klean.badAxiomsOf env cs
   let reduced := [
     ``Klean.Llvm.Reduced.reduce_exact,

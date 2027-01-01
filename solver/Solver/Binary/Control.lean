@@ -14,9 +14,11 @@ inductive Route where
   | branch (disp : Val)
   | restart
   | ret
+  | stop
 
 def Route.result (r : Route) (c : Cpu) (nr dst : Val) : Prop :=
   match r with
+  | .stop => False
   | .fall => dst = nr
   | .direct d => dst = nr + d
   | .branch d => dst = nr ∨ dst = nr + d
@@ -42,8 +44,26 @@ local macro "retire_pc" : tactic => `(tactic| (
   simp only [X86.step, live, legal, Bool.false_eq_true, ite_false, Route.result, Cpu.setRipChecked]
   ))
 
+local macro "fall_or_stop" : tactic => `(tactic| (
+  repeat' first | exact .inr rfl | exact .inl (halted ..) | split))
+
+set_option maxHeartbeats 1500000 in
 def route (op : X86.Op) : Option { r : Route // Sound op r } :=
   match op with
+  | .hlt | .ud2 => some ⟨.stop, by retire_pc; exact .inl (halted ..)⟩
+  | .hintop .. | .leave => some ⟨.fall, linear _ (by retire_pc; rfl)⟩
+  | .cext k => some ⟨.fall, linear _ (by retire_pc; cases k <;> rfl)⟩
+  | .mxcsr .. => some ⟨.fall, by retire_pc; simp only [mxcsrMove]; fall_or_stop⟩
+  | .rot .. => some ⟨.fall, linear _ (by retire_pc; split <;> split <;> rfl)⟩
+  | .bswap z .. => some ⟨.fall, by retire_pc; cases z <;> fall_or_stop⟩
+  | .dshift .. => some ⟨.fall, by retire_pc; fall_or_stop⟩
+  | .muldiv k .. => some ⟨.fall, by retire_pc; cases k <;> fall_or_stop⟩
+  | .bit k _ dst off => some ⟨.fall, by
+    cases dst <;> cases off <;> retire_pc <;> cases k <;> fall_or_stop⟩
+  | .bitcnt k .. => some ⟨.fall, by
+    retire_pc; split; exact .inl (halted ..)
+    cases k <;> first | exact .inr rfl | simp only [bitScanStep]; split <;> exact .inr rfl⟩
+  | .cmpxchg .. | .xadd .. | .xchg .. => some ⟨.fall, by retire_pc; fall_or_stop⟩
   | .lea .. => some ⟨.fall, linear _ (by retire_pc; rfl)⟩
   | .movx .. => some ⟨.fall, linear _ (by retire_pc; rfl)⟩
   | .nop .. => some ⟨.fall, linear _ (by retire_pc; rfl)⟩
@@ -93,10 +113,11 @@ def edges (f : Range) (pc nr : Val) : Route → Bool
   | .restart => f.cut pc && f.cut nr
   | .direct d => f.target (nr + d)
   | .branch d => f.cut nr && f.target (nr + d)
-  | .ret => true
+  | .ret | .stop => true
 
-def checkNode (f : Range) (addr : Nat) : Insn → Bool
+def checkNode (f : Range) (addr : Nat) : GraphInsn → Bool
   | .trap => true
+  | .floating _ n => f.cut (BitVec.ofNat 64 addr + BitVec.ofNat 64 n)
   | .user u =>
     let pc := BitVec.ofNat 64 addr
     !u.op.lockIllegal && (route u.op).any fun r =>
@@ -108,7 +129,12 @@ def check (f : Range) : Bool :=
 /-- A retiring user instruction either reaches a decoded boundary, leaves
 by a statically checked direct displacement, or takes its return from RSP.
 SYSCALL saves the exact continuation, independently of handler behavior. -/
-def Successor (f : Range) (a b : State) : Insn → Prop
+def Successor (f : Range) (a b : State) : GraphInsn → Prop
+  | .floating op n =>
+    let nr := a.isa.rip + BitVec.ofNat 64 n
+    b.isa.flags.df = a.isa.flags.df ∧
+    (b.isa.stopped = true ∨ (b.isa.rip = nr ∧ f.cut b.isa.rip = true)) ∧
+    ∀ addr, ¬Floating.writes op nr a.isa addr → b.isa.mem.read addr = a.isa.mem.read addr
   | .trap => b.isa.rip = a.read .lstar ∧ b.isa.regs.get .rcx = a.isa.rip + 2
   | .user u =>
     ∃ r, (route u.op).map Subtype.val = some r ∧
@@ -132,11 +158,17 @@ private theorem destination {f : Range} {c : Cpu} {nr v : Val} {r : Route}
   · exact .inr (.inr rfl)
 
 theorem successor {f : Range} (ok : check f = true) (i : CpuId) (a : State)
-    (op : Insn) (atPC : (a.isa.rip.toNat, op) ∈ f.graph) (live : ready op a) :
+    (op : GraphInsn) (atPC : (a.isa.rip.toNat, op) ∈ f.graph) (live : ready op a) :
     Successor f a (effect op i a).2 op := by
   have h := List.all_eq_true.mp ok _ atPC
   cases op with
   | trap => exact ⟨rfl, rfl⟩
+  | floating op n =>
+    change f.cut (BitVec.ofNat 64 a.isa.rip.toNat + BitVec.ofNat 64 n) = true at h
+    rw [BitVec.ofNat_toNat] at h
+    obtain ⟨df, next⟩ := Floating.advance op n (a.cr .cr0) a.isa
+    refine ⟨df, next.imp_right (fun eq => ⟨eq, ?_⟩), Floating.frame op n (a.cr .cr0) a.isa⟩
+    rw [eq]; exact h
   | user u =>
     change checkNode f a.isa.rip.toNat (.user u) = true at h
     simp only [checkNode, BitVec.ofNat_toNat, Bool.and_eq_true, Bool.not_eq_true'] at h
@@ -154,7 +186,7 @@ variable {p : Platform}
 
 def contract (p : Platform) (f : Range) : Contract (platform p) where
   pre _ := check f = true
-  post s := ∀ i (op : Insn), let a : State := (s.cpus i).arch
+  post s := ∀ i (op : GraphInsn), let a : State := (s.cpus i).arch
     (a.isa.rip.toNat, op) ∈ f.graph → ready op a →
     ∃ t, (machine p (fromGraph f.graph)).step s (effect op i a).1 t
   rely _ _ := True
@@ -249,7 +281,7 @@ def Closed (pc size : Nat) (xs : Body) : Prop :=
     ∀ (p : Platform) (s : MachineState (platform p)), Bound code s.memory →
       ContractSatisfied (machine p (fromBytes code)) s (contract p ⟨pc, pc + size, g⟩) ∧
       ∀ u, Reachable (machine p (fromBytes code)) s u →
-        ∀ i (op : Insn), let a : State := (u.cpus i).arch
+        ∀ i (op : GraphInsn), let a : State := (u.cpus i).arch
           (a.isa.rip.toNat, op) ∈ g → ready op a →
           ∃ t, (machine p (fromBytes code)).step u (effect op i a).1 t
 

@@ -1,18 +1,26 @@
-import X86.Semantics
+import Solver.Binary.Floating
 
 /-! Exact-slice long-mode decoder. A proposed instruction boundary is useful only
 if the entire slice parses. No implicit zero padding or ignored suffixes. -/
 namespace Solver.Binary
 open X86
 
-inductive Insn where
-  | user (i : Instr)
-  | trap
+/-- The scalar and SIMD interface has exact ISA effects. The graph also
+admits a control projection of x87. Indexing keeps that projection out of
+clients that require the full data semantics. -/
+inductive Decoded : Bool → Type where
+  | user {fp} (i : Instr) : Decoded fp
+  | trap {fp} : Decoded fp
+  | floating (op : Floating.Instruction) (len : Nat) : Decoded true
   deriving Repr, DecidableEq
 
-def Insn.length : Insn → Nat
+abbrev Insn := Decoded false
+abbrev GraphInsn := Decoded true
+
+def Decoded.length : GraphInsn → Nat
   | .user i => i.len
   | .trap => 2
+  | .floating _ len => len
 
 namespace Decode
 
@@ -147,8 +155,33 @@ private def binary (digit : Nat) : Option BinKind :=
   | 4 => some .and | 5 => some .sub
   | 6 => some .xor | 7 => some .cmp | _ => none
 
+private def floating (xs : List Nat) : Option Floating.Instruction := do
+  if xs == [0x9b] then return .wait
+  let h :: tail := xs | none
+  let seg := if h == 0x64 then some Seg.fs else if h == 0x65 then some .gs else none
+  let h :: tail := (if seg.isSome then tail else xs) | none
+  let rex := if h / 16 == 4 then h else 0
+  let op :: m :: rest := (if rex == 0 then h :: tail else tail) | none
+  if m ≥ 0xc0 then
+    guard rest.isEmpty
+    return ← Floating.register? op m
+  let a ← modRM seg rex .d (m :: rest)
+  let .mem ea := a.rm | none
+  guard a.rest.isEmpty
+  Floating.memory? op a.digit ea
+
 private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List Nat) : Option Op := do
   let b := rex % 2 * 8
+  if opcode == 0x98 || opcode == 0x99 then
+    guard xs.isEmpty
+    if opcode == 0x98 then return .cext (if sz == .q then .cdqe else if sz == .w then .cbw else .cwde)
+    return .cext (if sz == .q then .cqo else if sz == .w then .cwd else .cdq)
+  if opcode == 0xa8 || opcode == 0xa9 then
+    let z := if opcode == 0xa8 then Size.b else sz
+    return .bin .test z (.reg .rax) (.imm (← field (min z.bytes 4) xs))
+  if opcode == 0x68 || opcode == 0x6a then
+    let z := if sz == .w then Size.w else Size.q
+    return .push z (.imm (← field (if opcode == 0x6a then 1 else min z.bytes 4) xs))
   if 0xb0 ≤ opcode && opcode ≤ 0xbf then
     let width := if opcode < 0xb8 then Size.b else sz
     return .mov width (operand rex (opcode % 8 + b) width) (.imm (← field width.bytes xs false))
@@ -162,6 +195,21 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     if 0xc8 ≤ op && op ≤ 0xcf then
       guard (ys.isEmpty && sz != .w)
       return .bswap sz (reg (op % 8 + b))
+    if [0xa4, 0xa5, 0xac, 0xad].contains op then
+      let a ← modRM seg rex sz ys
+      let amt ← if op % 2 == 0 then do
+          let [v] := a.rest | none
+          pure (ShiftAmt.imm8 (BitVec.ofNat 8 v))
+        else do
+          guard a.rest.isEmpty
+          pure ShiftAmt.cl
+      return .dshift (if op < 0xac then .shld else .shrd) sz a.rm (reg a.r) amt
+    if op == 0xba then
+      let a ← modRM seg rex sz ys
+      let [v] := a.rest | none
+      let kind ← match a.digit with
+        | 4 => some BitKind.bt | 5 => some .bts | 6 => some .btr | 7 => some .btc | _ => none
+      return .bit kind sz a.rm (.imm (BitVec.ofNat 64 v))
     let set := 0x90 ≤ op && op ≤ 0x9f
     let src := if set || op == 0xb6 || op == 0xbe then Size.b
                else if op == 0xb7 || op == 0xbf then .w else sz
@@ -173,13 +221,27 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     | 0xb6 | 0xb7 | 0xbe | 0xbf =>
       guard (src.bytes < sz.bytes)
       return .movx (if op < 0xbe then .zero else .sign) sz src (reg a.r) a.rm
+    | 0xae =>
+      let .mem ea := a.rm | none
+      guard (sz != .w && (a.digit == 2 || a.digit == 3))
+      return .mxcsr (a.digit == 3) ea
     | 0xa3 => return .bit .bt sz a.rm (.reg (reg a.r))
+    | 0xab => return .bit .bts sz a.rm (.reg (reg a.r))
+    | 0xb3 => return .bit .btr sz a.rm (.reg (reg a.r))
+    | 0xbb => return .bit .btc sz a.rm (.reg (reg a.r))
+    | 0xbc | 0xbd => return .bitcnt (if op == 0xbc then .bsf else .bsr) sz (reg a.r) a.rm
+    | 0xb1 => return .cmpxchg sz a.rm (reg a.r)
+    | 0xc1 =>
+      -- The ISA writes the source register before computing the store address.
+      if let .mem ea := a.rm then
+        guard (ea.base != some (reg a.r) && ea.index != some (reg a.r))
+      return .xadd sz a.rm (reg a.r)
     | 0xaf => return .imulr sz (reg a.r) a.rm none
     | 0x1f => guard (a.digit == 0); return .nop (some a.rm)
     | _ => none
   let arith := opcode < 0x40
   let byte := (arith && opcode % 2 == 0) ||
-    [0x80, 0x88, 0x8a, 0x84, 0xc6, 0xf6].contains opcode
+    [0x80, 0x88, 0x8a, 0x84, 0x86, 0xc0, 0xc6, 0xd0, 0xd2, 0xf6, 0xfe].contains opcode
   let width := if byte then Size.b else sz
   if arith && (opcode % 8 == 4 || opcode % 8 == 5) then
     return .bin (← binary (opcode / 8)) width (.reg .rax) (.imm (← field (min width.bytes 4) xs))
@@ -187,24 +249,39 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
   let r := operand rex a.r width
   let n := min width.bytes 4
   match opcode with
+  | 0x69 | 0x6b =>
+    let v ← field (if opcode == 0x6b then 1 else n) a.rest
+    return .imulr width (reg a.r) a.rm (some v)
   | 0xc6 | 0xc7 => guard (a.digit == 0); return .mov width a.rm (.imm (← field n a.rest))
   | 0x80 | 0x81 | 0x83 =>
     return .bin (← binary a.digit) width a.rm (.imm (← field (if opcode == 0x83 then 1 else n) a.rest))
   | 0xf6 | 0xf7 =>
     if a.digit == 0 then return .bin .test width a.rm (.imm (← field n a.rest))
-    guard (a.rest.isEmpty && (a.digit == 2 || a.digit == 3))
-    return .un (if a.digit == 2 then .not else .neg) width a.rm
-  | 0xc1 | 0xd1 | 0xd3 =>
-    if opcode == 0xc1 && a.digit < 2 then
-      let [k] := a.rest | none
-      return .rot (if a.digit == 0 then .rol else .ror) width a.rm (.imm8 (BitVec.ofNat 8 k))
-    let kind ← match a.digit with
-      | 4 => some ShiftKind.shl | 5 => some .shr | 7 => some .sar | _ => none
-    if opcode == 0xc1 then
-      let [k] := a.rest | none
-      return .shift kind width a.rm (.imm8 (BitVec.ofNat 8 k))
     guard a.rest.isEmpty
-    return .shift kind width a.rm (if opcode == 0xd1 then .imm8 1 else .cl)
+    match a.digit with
+    | 2 => return .un .not width a.rm
+    | 3 => return .un .neg width a.rm
+    | 4 => return .muldiv .mul width a.rm
+    | 5 => return .muldiv .imul width a.rm
+    | 6 => return .muldiv .div width a.rm
+    | 7 => return .muldiv .idiv width a.rm
+    | _ => none
+  | 0xc0 | 0xc1 | 0xd0 | 0xd1 | 0xd2 | 0xd3 =>
+    let amt ← if opcode < 0xd0 then do
+        let [k] := a.rest | none
+        pure (ShiftAmt.imm8 (BitVec.ofNat 8 k))
+      else do
+        guard a.rest.isEmpty
+        pure (if opcode < 0xd2 then ShiftAmt.imm8 1 else .cl)
+    match a.digit with
+    | 0 => return .rot .rol width a.rm amt
+    | 1 => return .rot .ror width a.rm amt
+    | 2 => return .rot .rcl width a.rm amt
+    | 3 => return .rot .rcr width a.rm amt
+    | 4 => return .shift .shl width a.rm amt
+    | 5 => return .shift .shr width a.rm amt
+    | 7 => return .shift .sar width a.rm amt
+    | _ => none
   | _ =>
     guard a.rest.isEmpty
     match opcode with
@@ -217,6 +294,10 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
       let .mem ea := a.rm | none
       return .lea width (reg a.r) ea
     | 0x84 | 0x85 => return .bin .test width a.rm r
+    | 0x86 | 0x87 => return .xchg width a.rm r
+    | 0xfe =>
+      guard (a.digit < 2)
+      return .un (if a.digit == 0 then .inc else .dec) width a.rm
     | 0x8f =>
       guard (a.digit == 0)
       return .pop (if sz == .w then .w else .q) a.rm
@@ -233,10 +314,25 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
       let k ← binary (opcode / 8)
       return if opcode % 8 < 2 then .bin k width a.rm r else .bin k width r a.rm
 
+/-- Only a memory destination can carry LOCK. Keep it on the operand and
+check the ISA's legality predicate before accepting the slice. -/
+private def locked (op : Op) : Option Op := do
+  guard op.lockable
+  match op with
+  | .bin k z (.mem e) src => return .bin k z (.mem {e with lock := true}) src
+  | .un k z (.mem e) => return .un k z (.mem {e with lock := true})
+  | .bit k z (.mem e) src => return .bit k z (.mem {e with lock := true}) src
+  | .cmpxchg z (.mem e) src => return .cmpxchg z (.mem {e with lock := true}) src
+  | .xadd z (.mem e) src => return .xadd z (.mem {e with lock := true}) src
+  | .xchg z (.mem e) src => return .xchg z (.mem {e with lock := true}) src
+  | _ => none
+
 private def parse (xs : List Nat) : Option Op := do
   match xs with
   | [0xf3, 0x0f, 0x1e, 0xfa] => return .endbr64
-  | [0xa8, v] => return .bin .test .b (.reg .rax) (.imm (BitVec.ofNat 64 v))
+  | [0xf3, 0x90] => return .hintop .pause
+  | [0x0f, 0x0b] => return .ud2
+  | [0xc9] => return .leave
   | [0xf4] => return .hlt
   | [0xc3] => return .ret
   | [0xfc] => return .flagop .cld
@@ -258,6 +354,9 @@ private def parse (xs : List Nat) : Option Op := do
   if o == 0x0f then
     let k :: tail := ys | none
     if 0x80 ≤ k && k ≤ 0x8f then return .jcc (condition k) (← field 4 tail)
+  let lock := o == 0xf0
+  let xs := if lock then ys else xs
+  let o :: ys := xs | none
   -- The legacy operand-size and repeat prefixes can occur in either order.
   let wordFirst := o == 0x66 && ys.head? == some 0xf3
   let rep := o == 0xf3 || wordFirst
@@ -269,12 +368,13 @@ private def parse (xs : List Nat) : Option Op := do
   let op :: args := (if rex == 0 then h :: tail else tail) | none
   let sz := if rex ≥ 0x48 then Size.q else if word then .w else .d
   if [0xa4, 0xa5, 0xaa, 0xab].contains op then
-    guard (args.isEmpty && seg.isNone)
+    guard (args.isEmpty && seg.isNone && !lock)
     let k := if op < 0xaa then StringOp.movs else .stos
     let width := if op % 2 == 0 then Size.b else sz
     return if rep then .repstrop .rep k width else .strop k width
   guard (!rep && !(word && rex ≥ 0x48))
-  scalar seg rex op sz args
+  let u ← scalar seg rex op sz args
+  if lock then locked u else return u
 
 end Decode
 
@@ -283,5 +383,13 @@ def decode (bytes : List UInt8) : Option Insn := do
   if bytes == [0x0f, 0x05] then return .trap
   let xs := bytes.map UInt8.toNat
   return .user ⟨← Decode.parse xs <|> Decode.vector xs, bytes.length⟩
+
+def decodeGraph (bytes : List UInt8) : Option GraphInsn := do
+  match decode bytes with
+  | some (.user u) => return .user u
+  | some .trap => return .trap
+  | none =>
+    guard (bytes.length ≤ 15)
+    return .floating (← Decode.floating (bytes.map UInt8.toNat)) bytes.length
 
 end Solver.Binary

@@ -16,7 +16,7 @@ inductive Family where
   | ret
   deriving Repr
 
-def Family.ops : Family → List Insn
+def Family.ops : Family → List GraphInsn
   | .repeated k sz len => [repOp k sz len]
   | .counted l => l.ops
   | .entry ms => Stub.entry ms
@@ -35,14 +35,14 @@ private def transferKind : StringOp → Option Kind
   | .stos => some .fill
   | _ => none
 
-def move? : Insn → Option Stub.Move
+def move? : GraphInsn → Option Stub.Move
   | .user ⟨.mov sz (.reg r false) (.reg s false), n⟩ => some ⟨sz, r, .reg s, n⟩
   | .user ⟨.mov sz (.reg r false) (.imm v), n⟩ => some ⟨sz, r, .imm v, n⟩
   | .user ⟨.mov sz (.reg r false) (.mem ea), n⟩ => some ⟨sz, r, .load ea, n⟩
   | .user ⟨.mov sz (.mem ea) (.reg r false), n⟩ => some ⟨sz, r, .store ea, n⟩
   | _ => none
 
-def propose (ops : List Insn) : Option Family := do
+def propose (ops : List GraphInsn) : Option Family := do
   match ops with
   | [.user ⟨.repstrop .rep k sz, len⟩] => return .repeated (← transferKind k) sz len
   | [.user ⟨.strop k sz, n⟩, .user ⟨.un .dec width (.reg r false), d⟩,

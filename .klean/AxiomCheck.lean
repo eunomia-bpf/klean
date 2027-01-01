@@ -1289,7 +1289,9 @@ open Lean
     ``Solver.Certificate.LinkedValue.verified,
     ``Solver.Certificate.LinkedValue.pairedEntry,
     ``Solver.Certificate.LinkedValue.pairedReturn,
-    ``Solver.Certificate.LinkedValue.pairedTail]
+    ``Solver.Certificate.LinkedValue.pairedTail,
+    ``Solver.Binary.Floating.advance,
+    ``Solver.Binary.Floating.frame]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} binary statements)"

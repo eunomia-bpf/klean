@@ -20,7 +20,7 @@ structure Move where
   len : Nat
   deriving Repr
 
-def Move.insn (m : Move) : Insn :=
+def Move.insn (m : Move) : GraphInsn :=
   let r := Operand.reg m.reg
   let op := match m.action with
     | .reg s => X86.Op.mov m.size r (.reg s)
@@ -47,7 +47,7 @@ theorem Move.correct (m : Move) (i : CpuId) (a : State) (live : a.isa.stopped = 
 
 def shuffle (ms : List Move) (a : State) := ms.foldl (fun s m => m.apply s) a
 
-def entry (ms : List Move) : List Insn := ms.map Move.insn ++ [.trap]
+def entry (ms : List Move) : List GraphInsn := ms.map Move.insn ++ [.trap]
 
 def trace (ms : List Move) (i : CpuId) (a : State) : Trace :=
   List.replicate ms.length .tau ++ [.vis (.syscallEnter i ((shuffle ms a).isa.regs.get .rax).toNat)]
@@ -86,7 +86,7 @@ structure Branch where
   jumpLen : Nat
   deriving Repr
 
-def Branch.ops (br : Branch) : List Insn :=
+def Branch.ops (br : Branch) : List GraphInsn :=
   [.user ⟨.bin .cmp br.size (.reg .rax) (.imm br.threshold), br.cmpLen⟩,
    .user ⟨.jcc br.cond br.disp, br.jumpLen⟩]
 

@@ -142,7 +142,7 @@ theorem ordered_copy (n : Nat) (p : Plan) (m initial : Mem) (safe : Ordered n p)
     refine Eq.trans ?_ (same _ (List.mem_append_right _ hq))
     exact frameN _ _ _ _ _ (fun h => safe.1 h hq)
 
-def repOp (k : Kind) (sz : Size) (len : Nat) : Insn :=
+def repOp (k : Kind) (sz : Size) (len : Nat) : GraphInsn :=
   .user ⟨.repstrop .rep k.op sz, len⟩
 
 def tick (k : Kind) (sz : Size) (c : Cpu) : Cpu :=
@@ -202,9 +202,9 @@ def valid (l : Loop) : Prop :=
 def exitPC (l : Loop) (pc : Val) :=
   pc + BitVec.ofNat 64 l.bodyLen + BitVec.ofNat 64 l.decLen + BitVec.ofNat 64 l.jumpLen
 
-def body (l : Loop) : Insn := .user ⟨.strop l.kind.op l.size, l.bodyLen⟩
-def dec (l : Loop) : Insn := .user ⟨.un .dec l.width (.reg l.counter), l.decLen⟩
-def jump (l : Loop) : Insn := .user ⟨.jcc .ne (-(l.exitPC 0)), l.jumpLen⟩
+def body (l : Loop) : GraphInsn := .user ⟨.strop l.kind.op l.size, l.bodyLen⟩
+def dec (l : Loop) : GraphInsn := .user ⟨.un .dec l.width (.reg l.counter), l.decLen⟩
+def jump (l : Loop) : GraphInsn := .user ⟨.jcc .ne (-(l.exitPC 0)), l.jumpLen⟩
 def ops (l : Loop) := [l.body, l.dec, l.jump]
 
 def count (l : Loop) (a : State) := a.isa.getReg l.width l.counter

@@ -12,7 +12,10 @@ IMAGE on the Lean command line, use --whole for local control flow or
 checks that DF stays clear except at a repeat followed by CLD or at CLD
 itself. It places no restriction on the destination of an indirect call.
 Run either mode separately on the object manifest to include unsized code.
-Only count receipts after the emitted file passes Lean.
+Only count receipts after the emitted file passes Lean. For x87, these
+properties use a projection with arbitrary pending faults and data results,
+preserving DF and bounding the bytes affected by stores. WAIT is a separate
+instruction even when the disassembler groups it with the next operation.
 
 With ET_REL inputs after IMAGE, map each object's text section through its
 defined symbols, including zero-size aliases. Check non-relocated bytes and
@@ -113,7 +116,15 @@ class Elf:
             for line in proc.stdout:
                 parts = line.split(b"\t")
                 if len(parts) >= 3 and parts[0].endswith(b":"):
-                    cuts[int(parts[0][:-1], 16)] = len(parts[1].split())
+                    pc = int(parts[0][:-1], 16)
+                    size = len(parts[1].split())
+                    # Some disassemblers group WAIT with a following x87
+                    # instruction. Both have independent retirement points.
+                    if size > 1 and self.text[pc - self.base] == 0x9b:
+                        cuts[pc] = 1
+                        pc += 1
+                        size -= 1
+                    cuts[pc] = size
         if proc.returncode:
             raise ValueError(f"{self.path}: disassembly failed")
         return cuts

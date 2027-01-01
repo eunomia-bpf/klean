@@ -20,18 +20,18 @@ def layout (base : Nat) (chunks : List (List UInt8)) : List Slice :=
     (acc.1 + bs.length, ⟨acc.1, bs⟩ :: acc.2)
   (chunks.foldl place (base, [])).2.reverse
 
-abbrev Graph := List (Nat × Insn)
+abbrev Graph := List (Nat × GraphInsn)
 
 def lift (code : List Slice) : Option Graph :=
   code.mapM fun s => do
     guard (s.pc + s.bytes.length ≤ 2 ^ 64)
-    return (s.pc, ← decode s.bytes)
+    return (s.pc, ← decodeGraph s.bytes)
 
 /-- Both directions matter: a proposed graph cannot omit a failing cut
 or add an instruction not present in the text. -/
 theorem lift_exact {code : List Slice} {g : Graph} (ok : lift code = some g)
-    (pc : Nat) (op : Insn) :
-    (pc, op) ∈ g ↔ ∃ s ∈ code, s.pc = pc ∧ decode s.bytes = some op := by
+    (pc : Nat) (op : GraphInsn) :
+    (pc, op) ∈ g ↔ ∃ s ∈ code, s.pc = pc ∧ decodeGraph s.bytes = some op := by
   unfold lift at ok
   induction code generalizing g with
   | nil => simp at ok; subst g; simp
@@ -56,18 +56,19 @@ theorem bound_elf {keep : Nat → Bool} {file : ByteArray} {img : Image} {code :
     Bound code (load img before) :=
   bound_image (load_loaded (parse_check parsed) before) agree
 
-def effect (op : Insn) (i : CpuId) (a : State) : Label × State :=
+def effect {fp : Bool} (op : Decoded fp) (i : CpuId) (a : State) : Label × State :=
   match op with
+  | .floating op n => (.tau, retire a (Floating.step op n (a.cr .cr0) a.isa))
   | .user u => (.tau, retire a (X86.step u a.isa))
   | .trap => (.vis (.syscallEnter i (a.isa.regs.get .rax).toNat), syscall a)
 
-def ready (op : Insn) (a : State) : Prop :=
+def ready (op : GraphInsn) (a : State) : Prop :=
   a.isa.stopped = false ∧ (op = .trap → (a.read .efer)[0] = true)
 
-abbrev Select := PhysicalMemory → Nat → Insn → Prop
+abbrev Select := PhysicalMemory → Nat → GraphInsn → Prop
 
 def fromBytes (code : List Slice) : Select := fun mem pc op =>
-  ∃ s ∈ code, s.pc = pc ∧ decode (fetch mem s.pc s.bytes.length) = some op
+  ∃ s ∈ code, s.pc = pc ∧ decodeGraph (fetch mem s.pc s.bytes.length) = some op
 
 def fromGraph (g : Graph) : Select := fun _ pc op => (pc, op) ∈ g
 
@@ -143,7 +144,7 @@ theorem Path.steps {code : List Slice} {g : Graph} {i : CpuId} {a z tr}
     exact ⟨t, .step one path, last⟩
 
 /-- Contiguous graph fragment, using the decoded instruction lengths. -/
-def chain : Val → List Insn → Graph
+def chain : Val → List GraphInsn → Graph
   | _, [] => []
   | pc, op :: rest => (pc.toNat, op) :: chain (pc + BitVec.ofNat 64 op.length) rest
 

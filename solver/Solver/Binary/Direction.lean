@@ -97,6 +97,19 @@ local macro "keep_df" : tactic => `(tactic| (
 set_option maxHeartbeats 2000000 in
 private def preserves (op : X86.Op) : Option (PLift (Keeps op)) :=
   match op with
+  | .hintop .. | .leave | .ud2 => some ⟨by keep_df⟩
+  | .cext k => some ⟨by cases k <;> keep_df⟩
+  | .mxcsr .. => some ⟨by execute_op; simp only [mxcsrMove]; repeat' first | rfl | exact (halted ..).1 | split⟩
+  | .bswap z .. => some ⟨by cases z <;> keep_df⟩
+  | .rot .. | .dshift .. | .cmpxchg .. | .xadd .. => some ⟨by keep_df⟩
+  | .muldiv k z _ => some ⟨by cases k <;> keep_df <;> cases z <;> rfl⟩
+  | .bit k _ dst off => some ⟨by cases dst <;> cases off <;> cases k <;> keep_df⟩
+  | .bitcnt k .. => some ⟨by
+    execute_op; split; exact (halted ..).1
+    cases k <;> first | rfl | simp only [bitScanStep]; split <;> rfl⟩
+  | .xchg .. => some ⟨by execute_op; split; exact (halted ..).1
+                         split; exact (halted ..).1
+                         rw [Cpu.setRip, write_df, write_df]⟩
   | .lea .. => some ⟨by keep_df⟩
   | .movx .. => some ⟨by keep_df⟩
   | .nop .. => some ⟨by keep_df⟩
@@ -123,18 +136,18 @@ private def preserves (op : X86.Op) : Option (PLift (Keeps op)) :=
   | .hlt => some ⟨by keep_df⟩
   | op => (vector op).map fun h => ⟨fun n c live ok => (h.down n c live ok).1⟩
 
-private def only (g : Graph) (pc : Val) (test : Insn → Bool) : Bool :=
+private def only (g : Graph) (pc : Val) (test : GraphInsn → Bool) : Bool :=
   g.any (fun x => x.1 == pc.toNat) && g.all (fun x => x.1 != pc.toNat || test x.2)
 
-private theorem tested {g : Graph} {pc : Val} {op : Insn} {test : Insn → Bool}
+private theorem tested {g : Graph} {pc : Val} {op : GraphInsn} {test : GraphInsn → Bool}
     (ok : only g pc test = true) (hit : (pc.toNat, op) ∈ g) : test op = true := by
   simpa using List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 _ hit
 
-private def clears : Insn → Bool
+private def clears : GraphInsn → Bool
   | .user ⟨.flagop .cld, _⟩ => true
   | _ => false
 
-def restoreAt (g : Graph) (pc : Val) : Insn → Bool
+def restoreAt (g : Graph) (pc : Val) : GraphInsn → Bool
   | .user ⟨.repstrop .rep .movs _, n⟩ | .user ⟨.repstrop .rep .stos _, n⟩ =>
     only g (pc + BitVec.ofNat 64 n) clears
   | op => clears op
@@ -157,8 +170,9 @@ private theorem clear_safe {g : Graph} {pc : Val}
     · exact Bool.or_eq_true_iff.mpr (.inr rfl)
     · contradiction
 
-private def node (g : Graph) (pc : Nat) : Insn → Bool
+private def node (g : Graph) (pc : Nat) : GraphInsn → Bool
   | .trap => true
+  | .floating .. => true
   | .user ⟨.flagop .std, n⟩ =>
     let next := BitVec.ofNat 64 pc + BitVec.ofNat 64 n
     only g next (restoreAt g next)
@@ -167,7 +181,7 @@ private def node (g : Graph) (pc : Nat) : Insn → Bool
 
 def check (g : Graph) : Bool := g.all fun x => node g x.1 x.2
 
-private theorem forward {g : Graph} {a : State} (i : CpuId) (op : Insn)
+private theorem forward {g : Graph} {a : State} (i : CpuId) (op : GraphInsn)
     (ok : node g a.isa.rip.toNat op = true) (live : ready op a)
     (df : a.isa.flags.df = false) : Safe g (effect op i a).2 := by
   unfold node at ok
@@ -181,6 +195,9 @@ private theorem forward {g : Graph} {a : State} (i : CpuId) (op : Insn)
         simp [b, f, df, apply_ite (fun x : Val => x[10])]
       simp only [syscall, restore, Cpu.setFlags, BitVec.getElem_and, flag, Bool.false_and]
     exact fun h => Bool.noConfusion (zero.symm.trans h)
+  · rename_i op n
+    have zero := (Floating.advance op n (a.cr .cr0) a.isa).1.trans df
+    exact fun h => Bool.noConfusion (zero.symm.trans h)
   · simp only [BitVec.ofNat_toNat] at ok
     simp only [Safe, effect, retire, X86.step, live.1, Bool.false_eq_true, ite_false]
     exact fun _ => ok
@@ -192,7 +209,7 @@ private theorem forward {g : Graph} {a : State} (i : CpuId) (op : Insn)
     have zero := (pr.down u.len a.isa live.1 (Bool.not_eq_true' _ |>.mp legal)).trans df
     exact fun h => Bool.noConfusion (zero.symm.trans h)
 
-theorem advance {g : Graph} {a : State} (i : CpuId) (op : Insn)
+theorem advance {g : Graph} {a : State} (i : CpuId) (op : GraphInsn)
     (ok : check g = true) (hit : (a.isa.rip.toNat, op) ∈ g)
     (live : ready op a) (inv : Safe g a) : Safe g (effect op i a).2 := by
   cases df : a.isa.flags.df with

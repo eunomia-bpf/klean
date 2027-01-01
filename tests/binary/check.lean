@@ -95,6 +95,64 @@ example : decode [0x48, 0xd3, 0xf8] = some (.user
 #guard (summarize 32 [[0xa4], [0xff, 0xca], [0x75, 0xfc]]).isNone
 #guard (summarize 32 [[0xa4], [0xff, 0xcf], [0x75, 0xfb]]).isNone
 
+-- Graph-only effects do not leak into scalar and SIMD value proofs.
+#guard (decode [0x9b]).isNone
+#guard (decode [0xdb, 0x2f]).isNone
+example : Direction.Closed 0 8 [[0x9b], [0xd9, 0xe8], [0xdf, 0xe9], [0x0f, 0xc8], [0xc3]] :=
+  Direction.closed (by decide +kernel)
+#guard !Direction.accept 0 4 [[0xfd], [0x9b], [0xfc], [0xc3]]
+
+-- WAIT is a separate instruction, even when printed as a prefix. A branch
+-- can enter the following no-wait form, but cannot enter its displacement.
+example : Control.Closed 64 8 [[0x74, 1], [0x9b], [0xd9, 0x7c, 0x24, 8], [0xc3]] :=
+  Control.closed (by decide +kernel)
+example : Control.accept 64 8 [[0x74, 4], [0x9b], [0xd9, 0x7c, 0x24, 8], [0xc3]] = false :=
+  by decide +kernel
+example : decodeGraph [0x43, 0xdb, 0x7c, 0x8d, 0xfe] = some (.floating
+    (.mem 0xdb 7 {base := some .r13, index := some .r9, scale := .s4, disp := -2} true 10) 5) :=
+  by decide +kernel
+example : decodeGraph [0xdd, 0x25, 8, 0, 0, 0] = some (.floating
+    (.mem 0xdd 4 {ripRel := true, disp := 8} false 108) 6) := by decide +kernel
+example : Control.Closed 0 12 [[0xdb, 0x2f], [0xd9, 0xe8], [0xde, 0xc1],
+    [0xdf, 0xe9], [0x0f, 0xae, 0x17], [0xc3]] := Control.closed (by decide +kernel)
+#guard (decodeGraph [0x9b, 0xd9, 0x38]).isNone
+#guard (decodeGraph [0xdb, 0x64, 0x24, 0]).isNone
+#guard (decodeGraph [0xd9, 0xef]).isNone
+#guard (decodeGraph [0xd9, 0x44, 0x24]).isNone
+#guard (decodeGraph [0xf0, 0xdb, 0x38]).isNone
+#guard (decodeGraph [0x0f, 0xae, 0xd0]).isNone
+#guard !Control.accept 0 1 [[0x9b]]
+
+private def pending : Cpu := { oracle := { bits := fun _ => true } }
+#guard (Floating.step .wait 1 0 pending).stopped
+#guard (Floating.step .wait 1 10 {}).stopped
+#guard (Floating.step .wait 1 8 {}).rip == 1
+#guard (Floating.step (.reg 0xdf 0xe0) 2 0 pending).regs.get .rax == 0xffff
+#guard (Floating.step (.mem 0xdb 7 {} true 10) 2 0 pending).mem.read 0 == 0
+#guard (Floating.step (.mem 0xd9 7 {} true 2) 2 0 pending).mem.read 1 == 255
+
+-- Operand widths, signed short immediate, lock legality and terminal faults.
+example : decode [0x4c, 0x6b, 0xc0, 0xfe] = some (.user
+    ⟨.imulr .q .r8 (.reg .rax) (some (-2)), 4⟩) := by decide +kernel
+example : decode [0x4d, 0x0f, 0xac, 0xf7, 2] = some (.user
+    ⟨.dshift .shrd .q (.reg .r15) .r14 (.imm8 2), 5⟩) := by decide +kernel
+#guard (decode [0x0f, 0xa4, 0xd1]).isNone
+#guard (decode [0x0f, 0xa5, 0xd1, 1]).isNone
+example : decode [0xd0, 0xc4] = some (.user
+    ⟨.rot .rol .b (.reg .rax true) (.imm8 1), 2⟩) := by decide +kernel
+example : decode [0xf0, 0x44, 0x0f, 0xb1, 7] = some (.user
+    ⟨.cmpxchg .d (.mem {base := some .rdi, lock := true}) .r8, 5⟩) := by decide +kernel
+example : Control.Closed 0 13 [[0x48, 0x99], [0x48, 0xf7, 0xfb], [0x0f, 0xc8],
+    [0xf0, 0x0f, 0xc1, 7], [0x0f, 0x0b]] := Control.closed (by decide +kernel)
+example : Control.Closed 0 8 [[0x0f, 0xba, 0xe0, 7], [0x0f, 0xbd, 0xc0], [0xc3]] :=
+  Control.closed (by decide +kernel)
+#guard (decode [0xf0, 0x0f, 0xb1, 0xc0]).isNone
+#guard (decode [0xf0, 0x83, 0x38, 1]).isNone
+#guard (decode [0xf0, 0x0f, 0xc1, 0]).isNone
+#guard (decode [0x69, 0xc0, 1, 0]).isNone
+#guard (decode [0xc0, 0xc4]).isNone
+#guard (decode [0x0f, 0xba, 0xc0, 1]).isNone
+
 private def overlap (back : Bool) : Transfer.Plan :=
   ⟨.copy, .b, back, if back then 3 else 2, if back then 2 else 1, 0⟩
 
@@ -172,7 +230,7 @@ private def emit (pc : Nat) (bs : Chunks) : IO Unit := do
 
 private def scan (r : Region) (bs : Chunks) : IO Unit := do
   let code := layout r.pc bs
-  let valid := code.filter fun s => (decode s.bytes).isSome
+  let valid := code.filter fun s => (decodeGraph s.bytes).isSome
   let full := !code.isEmpty && (lift code).isSome
   let n := (valid.flatMap Slice.bytes).length
   IO.eprintln s!"{r.name} {address r.pc} decoded={n}/{bs.flatten.length} full={full}"
@@ -182,7 +240,7 @@ private def scan (r : Region) (bs : Chunks) : IO Unit := do
   let mut tail := bs
   for s in code do
     let rest := tail.drop 1
-    let op := decode s.bytes
+    let op := decodeGraph s.bytes
     match op with
     | some .trap =>
       let pre := moves.reverse
@@ -257,6 +315,7 @@ def main (args : List String) : IO Unit := do
   let img := parse file false
   let mut seen : Std.HashSet (Nat × Nat) := {}
   let mut count := 0
+  let mut undecoded := 0
   if whole then IO.println "import Solver.AxiomGate"
   IO.println "import Solver.Binary\nopen Solver.Binary\nset_option maxRecDepth 8192"
   let exec ← if whole then do
@@ -300,7 +359,10 @@ def main (args : List String) : IO Unit := do
         IO.println s!"      ({close} (by decide +kernel))"
         IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``range{count} do throwError \"axiom audit failed\""
         count := count + 1
+      else if bs.any (fun b => (decodeGraph b).isNone) then
+        undecoded := undecoded + 1
     else
       scan r bs
   if whole then
+    IO.eprintln s!"undecoded={undecoded} decodedOpen={seen.size - count - undecoded}"
     IO.eprintln s!"ranges={seen.size} proposed={count} open={seen.size - count}"

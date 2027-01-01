@@ -17,7 +17,7 @@ inline assembly inventories.
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | 0 |
-| [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,730 | 1,730 | 268 |
+| [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
@@ -362,8 +362,8 @@ every reachable state of `Hardware.machine` for arbitrary platform, device,
 address binding and CPU, including other CPU steps and raw hardware steps.
 
 Of 16,979 extracted functions, 11,896 contain at least one conditional
-branch or switch. The 1,730 certified functions span 390 translation units,
-8,230 blocks, 3,342 conditional branches and 153 switches. In 328 functions
+branch or switch. The 1,973 certified functions span 414 translation units,
+9,744 blocks, 4,045 conditional branches and 190 switches. In 460 functions
 the proof needs register facts on entry to a non-entry block. Counts
 refer to syntax in the certified bodies, without assuming every block runs.
 
@@ -377,10 +377,10 @@ branches whose selectors depend on unproved results such as a call result or
 a loop-carried phi.
 
 `View.frameLift_sound` lifts the register invariant to the selected CPU.
-For 1,462 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
+For 1,676 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
 `ContractSatisfied` for defined load results. On a reachable step that
 resumes execution after a named load, the destination register must hold
-a word. This covers both private and shared loads. The other 268 functions
+a word. This covers both private and shared loads. The other 297 functions
 have an empty residual list. `Verified.discharge` consumes the exact
 selector contract for the same machine, entry and CPU while retaining
 the load premise when needed and the caller's remaining obligations.
@@ -393,17 +393,29 @@ Function counts for different properties can overlap.
 
 | Selector definedness by scope | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| mm | 1,680 | 159 | 159 | 27 |
-| fs | 2,224 | 205 | 205 | 31 |
+| mm | 1,680 | 194 | 194 | 30 |
+| fs | 2,224 | 231 | 231 | 33 |
 | ipc | 0 | 0 | 0 | 0 |
 | kernel/locking | 138 | 14 | 14 | 1 |
-| kernel/sched | 672 | 75 | 75 | 9 |
-| drivers | 2,386 | 319 | 319 | 41 |
+| kernel/sched | 672 | 88 | 88 | 9 |
+| drivers | 2,386 | 361 | 361 | 44 |
 | net | 0 | 0 | 0 | 0 |
 | crypto | 0 | 0 | 0 | 0 |
-| kernel/bpf | 2,544 | 244 | 244 | 62 |
-| Other | 7,335 | 714 | 714 | 97 |
-| Total | 16,979 | 1,730 | 1,730 | 268 |
+| kernel/bpf | 2,544 | 280 | 280 | 72 |
+| Other | 7,335 | 805 | 805 | 108 |
+| Total | 16,979 | 1,973 | 1,973 | 297 |
+
+#### Casts, addresses, allocations and shifts
+
+The selector search follows `ptrtoint` and `inttoptr` over integral 64-bit
+pointers, which the extractor emits as integer casts. It also follows `gep`,
+`alloca` and shifts by a literal below the width without an `exact`, `nsw`
+or `nuw` flag. A `gep` needs a word for its base and every index.
+
+A replay over the emitted functions of the minimal build had the kernel accept
+all 1,973 proposals, 243 more than the 1,730 of the previous search, with
+29 more closed. The replay skipped the inventory identity check of the full
+sweep. The tables here use its counts.
 
 #### Functions that make calls
 
@@ -416,8 +428,8 @@ rebind its caller's SSA registers. A call that returns more than once, as
 calls in a module that mentions `returns_twice`. No module in this build does.
 
 The sweep submits functions with calls against this theorem and the others
-against `Dispatch.verified`. Of the certified functions, 376 make no calls
-and 72 of those are closed. The other 1,354 make calls and 196 are closed.
+against `Dispatch.verified`. Of the certified functions, 423 make no calls
+and 76 of those are closed. The other 1,550 make calls and 221 are closed.
 `dispatch.returning` in the summary reports the second group and each receipt
 records its machine in `returning`. Functions with inline assembly are not
 proposed. Checked arithmetic is an instruction rather than a call here.

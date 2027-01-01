@@ -128,12 +128,22 @@ def report(image, elf, digest, obj, targets):
                            ClosedForProperty=n))
 
 
-def load_end(data, loads):
-    """Use p_memsz so the proposed placement also leaves room for zero fill."""
-    off, = struct.unpack_from("<Q", data, 32)
-    stride, = struct.unpack_from("<H", data, 54)
-    return max(va + struct.unpack_from("<Q", data, off + i * stride + 40)[0]
-               for i, (va, _, _, _) in loads.items())
+def placement(loads, data):
+    """Page-round the end of the client memory image, including its zero fill."""
+    end = max(va + size for va, size in pointers.memory_extents(data, loads).values())
+    return (end + 4095) // 4096 * 4096
+
+
+def fits(loads, mappings, client, provider, bias):
+    """Whether the shifted provider memory is inside the address space and
+    disjoint from the client's declared memory, zero fill included."""
+    spans = [(va, va + size) for va, size in pointers.memory_extents(client, loads).values()]
+    spans += [(va + bias, va + bias + size)
+              for va, size in pointers.memory_extents(provider, mappings).values()]
+    if any(stop > 2**64 for _, stop in spans):
+        return False
+    return all(spans[a][1] <= spans[b][0] or spans[b][1] <= spans[a][0]
+               for a in range(len(spans)) for b in range(len(spans)) if a != b)
 
 
 def replay_with_imports(image, ir, name, provider, work, expected):
@@ -144,9 +154,9 @@ def replay_with_imports(image, ir, name, provider, work, expected):
     obj, targets, text, body = array_body(elf, loads, name, names)
     library = provider.read_bytes()
     mappings, _ = pointers.load_map(library, provider)
-    bias = (load_end(elf.data, loads) + 4095) // 4096 * 4096
+    bias = placement(loads, elf.data)
     fetch = []
-    if bias + load_end(library, mappings) <= 2**64:
+    if fits(loads, mappings, elf.data, library, bias):
         # The address is only a proposal. Recheck the entire shifted image in Lean.
         fetch = [
             f"def providerBias : Nat := {bias}",

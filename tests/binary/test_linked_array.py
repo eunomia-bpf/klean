@@ -19,6 +19,31 @@ int dispatch(unsigned i) { return i < 3 ? choices[i]() : 0; }
 """
 
 
+def memory_end(data, index):
+    """The end of a loadable program header's declared memory image."""
+    phoff, = struct.unpack_from("<Q", data, 32)
+    stride, = struct.unpack_from("<H", data, 54)
+    va, = struct.unpack_from("<Q", data, phoff + stride * index + 16)
+    size, = struct.unpack_from("<Q", data, phoff + stride * index + 40)
+    return va + size
+
+
+def with_memory_end(data, index, end):
+    """Set p_memsz, leaving p_filesz and every other byte unchanged."""
+    full = bytearray(data)
+    phoff, = struct.unpack_from("<Q", full, 32)
+    stride, = struct.unpack_from("<H", full, 54)
+    va, = struct.unpack_from("<Q", full, phoff + stride * index + 16)
+    files, = struct.unpack_from("<Q", full, phoff + stride * index + 32)
+    assert files <= end - va
+    struct.pack_into("<Q", full, phoff + stride * index + 40, end - va)
+    return full
+
+
+def round_up(value):
+    return (value + 4095) // 4096 * 4096
+
+
 def check(work):
     src, image = work / "table.c", work / "table"
     src.write_text(SOURCE)
@@ -72,9 +97,50 @@ def check(work):
     assert joint["relocation_count"] == len(imports["entries"])
     assert fetch["tiers"] == imports["tiers"]
     assert fetch["theorem"] == "Solver.Certificate.LinkedArray.fetched"
+
+    original_proof = (work / "imports.proof").read_text()
+    # The highest client load may end on a page boundary or one byte beyond it.
+    # Only p_memsz changes, so the zero-fill tail fixes the rounded provider bias.
+    highest = max(loads, key=lambda i: loads[i][0])
+    va, _, file_size, _ = loads[highest]
+    others = max(memory_end(elf.data, i) for i in loads if i != highest)
+    target = round_up(max(va + file_size, others))
+    for tail in (0, 1):
+        end = target + tail
+        assert end % 4096 == tail
+        image.write_bytes(with_memory_end(elf.data, highest, end))
+        placed, placed_imports = arrays.replay_with_imports(
+            image, work, "choices", provider, work, ["left", "right"])
+        assert placed_imports["code_fetch"]["provider_bias"] == round_up(end)
+        assert placed["installed_fetch"]["provider_bias"] == round_up(end)
+        assert placed["tiers"]["ClosedForProperty"] == 3
+        assert placed_imports["tiers"]["ClosedForProperty"] == 2
+        assert placed_imports["entries"] == imports["entries"]
+
+    # The provider's own zero fill must also fit below the address-space end.
+    library = provider.read_bytes()
+    mappings, _ = arrays.pointers.load_map(library, provider)
+    bias = fetch["provider_bias"]
+    assert arrays.fits(loads, mappings, elf.data, library, bias)
+    plow = max(mappings, key=lambda i: memory_end(library, i))
+    for extra, ok in [(0, True), (1, False)]:
+        placed = with_memory_end(library, plow, 2**64 - bias + extra)
+        image.write_bytes(elf.data)
+        (work / "overflow.so").write_bytes(placed)
+        over_maps, _ = arrays.pointers.load_map(placed, work / "overflow.so")
+        assert arrays.fits(loads, over_maps, elf.data, placed, bias) == ok
+        assert not arrays.fits(loads, over_maps, elf.data, placed, bias + 4096)
+
+    # A provider shifted onto a client span is not separable at that bias.
+    client_start = min(va for va, _, _, _ in loads.values())
+    provider_start = min(va for va, _, _, _ in mappings.values())
+    overlap = client_start - provider_start
+    assert 0 < overlap < bias and client_start % 4096 == 0
+    assert arrays.fits(loads, mappings, elf.data, library, overlap) is False
+    image.write_bytes(elf.data)
     assert fetch["provider_bias"] >= max(va + size for va, _, size, _ in loads.values()) + 32768
 
-    code = (work / "imports.proof").read_text() + "\nopen Client Solver.Certificate.LinkedArray\n"
+    code = original_proof + "\nopen Client Solver.Certificate.LinkedArray\n"
     code += f"example : providerBias = {fetch['provider_bias']} := rfl\n"
     # A one-byte overlap or wrap must fail, but touching ends are allowed.
     code += "def spanAt (a : Nat) : Image := ⟨0, [⟨a, ByteArray.empty, 8, false, true⟩]⟩\n"
@@ -145,6 +211,7 @@ def check(work):
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
                    input=code, text=True, cwd=ROOT, check=True)
 
+    image.write_bytes(elf.data)
     # Leave no room above the client. The original installation proof still applies.
     full = bytearray(elf.data)
     phoff, = struct.unpack_from("<Q", full, 32)

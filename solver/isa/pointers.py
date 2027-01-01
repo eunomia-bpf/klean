@@ -45,6 +45,14 @@ def inventory(raw, entries):
     return slots, symbols
 
 
+def memory_extents(raw, loads):
+    """The declared p_memsz of each loadable program header, including zero fill."""
+    off, = struct.unpack_from("<Q", raw, 32)
+    stride, = struct.unpack_from("<H", raw, 54)
+    return {i: (va, struct.unpack_from("<Q", raw, off + i*stride + 40)[0])
+            for i, (va, _, _, _) in loads.items()}
+
+
 def load_map(raw, elf):
     entry, off = struct.unpack_from("<QQ", raw, 24)
     stride, count = struct.unpack_from("<HH", raw, 54)

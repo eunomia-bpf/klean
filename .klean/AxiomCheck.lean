@@ -1556,6 +1556,7 @@ open Lean
     ``Klean.Llvm.Reduced.preserve,
     ``Klean.Llvm.Reduced.represented,
     ``Klean.Llvm.Reduced.verified,
+    ``Klean.Llvm.Reduced.verifiedReturning,
     ``Klean.Llvm.Reduced.exactDivOK_sound,
     ``Klean.Llvm.Reduced.range_sound,
     ``Klean.Llvm.Reduced.Span.maskWithin_sound,

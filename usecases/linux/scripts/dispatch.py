@@ -12,8 +12,45 @@ from urllib.parse import quote
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "solver/flow"))
 import cache as flow_cache
 import forward
+import reduced_product
 from reduced_product import TOTAL_INTRINSIC
 import summary as flow_summary
+
+
+# Lean looks up one cut per edge, so a very large function exhausts the kernel.
+MAX_INTERVAL_BLOCKS = 256
+
+
+CASTS = {"ptrtoint", "inttoptr"}
+
+
+# LLVM range violations produce poison. The emitted call omits the
+# attributes, so admit only the full population-count range.
+def ranges_hold(ins):
+    if "call_ranges" not in ins:
+        return True
+    intrinsic = TOTAL_INTRINSIC.fullmatch(ins["callee"])
+    if not intrinsic or intrinsic[1] != "ctpop":
+        return False
+    natural = [intrinsic[2], "0", str(int(intrinsic[2]) + 1)]
+    return all(r == natural for r in ins["call_ranges"])
+
+
+# Whether the emitted instruction keeps the meaning of the source one.
+def emitted_faithfully(ins):
+    return (("byte_offset" not in ins or ins["byte_offset"] is not None)
+            # Only casts over integral 64-bit pointers are emitted as integer casts.
+            and (ins["op"] not in CASTS or "pointer_bits" in ins))
+
+
+# The interval search does not say which results a selector rests on, so
+# every instruction in the function must be admissible.
+def interval_facts(fn):
+    if (len(fn["blocks"]) > MAX_INTERVAL_BLOCKS
+            or any(i["op"] == "call_asm" or not emitted_faithfully(i) or not ranges_hold(i)
+                   for _, body in fn["blocks"] for i in body)):
+        return None
+    return reduced_product.infer(fn)
 
 
 # Compute only the entry facts needed by selectors or a successor.
@@ -26,18 +63,14 @@ def entry_facts(fn):
     terms = {"br", "cbr", "switch", "ret"}
     scalar = {"add", "sub", "mul", "and", "or", "xor", "icmp"}
     shifts = {"shl", "lshr", "ashr"}
-    casts = {"ptrtoint", "inttoptr"}
-    supported = scalar | shifts | casts | {"udiv", "sdiv", "urem", "srem", "zext",
+    supported = scalar | shifts | CASTS | {"udiv", "sdiv", "urem", "srem", "zext",
                           "sext", "trunc", "select", "gep", "load", "store", "alloca",
                           "phi", "freeze", "call"}
     preds = {label: set() for label in blocks}
     needed = {label: set() for label in blocks}
     for label, body in blocks.items():
         if (not body or body[-1]["op"] not in terms or
-                any(i["op"] not in supported or ("byte_offset" in i and i["byte_offset"] is None)
-                    # Only casts over integral 64-bit pointers are emitted as integer casts.
-                    or (i["op"] in casts and "pointer_bits" not in i)
-                    for i in body[:-1])):
+                any(i["op"] not in supported or not emitted_faithfully(i) for i in body[:-1])):
             return None
         term = body[-1]
         edges = [term[k] for k in ("target", "t", "f", "default") if k in term]
@@ -96,21 +129,16 @@ def entry_facts(fn):
                         or int(ins["rhs"]) >= int(ty[1])):
                     return None
                 fields = ("lhs", "rhs")
-            elif op in ("zext", "sext", "trunc") or op in casts:
+            elif op in ("zext", "sext", "trunc") or op in CASTS:
                 fields = ("v",)
             elif op == "gep":
                 operands = [ins["base"]] + [v for _, v in ins.get("steps", [])]
                 if not all(require(regs, v) for v in operands):
                     return None
                 continue
-            elif forward.intrinsic(ins) and (intrinsic := TOTAL_INTRINSIC.fullmatch(ins["callee"])):
-                # LLVM range violations produce poison. The emitted call omits
-                # the attributes, so admit only the full population-count range.
-                if "call_ranges" in ins:
-                    width = intrinsic[2]
-                    natural = [width, "0", str(int(width) + 1)]
-                    if intrinsic[1] != "ctpop" or any(r != natural for r in ins["call_ranges"]):
-                        return None
+            elif forward.intrinsic(ins) and TOTAL_INTRINSIC.fullmatch(ins["callee"]):
+                if not ranges_hold(ins):
+                    return None
                 if not all(require(regs, v) for v in ins["args"]):
                     return None
                 continue
@@ -140,21 +168,31 @@ def candidate(unit, fn, returns_twice):
     if counts["call"] and returns_twice:
         return None
     proof = entry_facts(fn)
-    if proof is None:
+    # Intervals follow phi copies and branch refinements and need no load
+    # premise. Keep the cheaper register facts when they already close.
+    cuts = None
+    if proof is None or proof[1]:
+        cuts = interval_facts(fn)
+    if proof is None and cuts is None:
         return None
-    facts, reads = proof
+    facts, reads = ([], False) if cuts is not None else proof
     out = StringIO()
     llvm.emit_lean_fn(out, fn)
     # The supported syntax has no assembly. Keep the function
     # declaration and omit the separate empty site inventory.
     code, sep, _ = out.getvalue().partition("\ndef asmSites_")
+    # Placeholder instructions have no interval semantics to lean on.
+    if cuts is not None and "Instr.extram" in code:
+        return None
     if not sep:
         raise ValueError("missing emitted function boundary: " + fn["name"])
     code += "\n"
     # Checked arithmetic is emitted as an instruction, not as a call.
     returning = any(i["op"] == "call" and "checked" not in i
                     for _, _, i in llvm.instructions(fn))
-    return code, dict(unit=unit, name=fn["name"],
+    method = ({} if cuts is None else
+              dict(cuts=reduced_product.certificate(cuts)))
+    return code, dict(**method, unit=unit, name=fn["name"],
                       ssa_sha256=sha256(code.encode()).hexdigest(),
                       blocks=len(fn["blocks"]), branches=counts["cbr"],
                       switches=counts["switch"], incoming=facts, returning=returning,
@@ -163,7 +201,7 @@ def candidate(unit, fn, returns_twice):
 
 def certificates(batch):
     llvm = flow_summary.extract
-    chunks = ["import Solver.EndToEnd.Dispatch\n"
+    chunks = ["import Solver.Llvm.ReducedProduct\n"
               "open Klean.Llvm Solver.EndToEnd.Dispatch\nset_option maxRecDepth 100000\n"]
     for i, (code, row) in enumerate(batch):
         facts = ", ".join(f"({json.dumps(label)}, {json.dumps(xs)})"
@@ -172,9 +210,11 @@ def certificates(batch):
         name = f"Dispatch{i}.fn_{llvm.lean_symbol(row['name'])}"
         goal, rule = (("VerifiedReturning", "verifiedReturning") if row["returning"]
                       else ("Verified", "verified"))
+        proof = (f"Reduced.{rule} (cs := {row['cuts']})" if "cuts" in row
+                 else f"{rule} (facts := [{facts}])")
         chunks.append(f"namespace Dispatch{i}\n{code}end Dispatch{i}\n"
                       f"theorem cert_{i} : {goal} {name} {reads} :=\n"
-                      f"  {rule} (facts := [{facts}]) (by decide +kernel)\n")
+                      f"  {proof} (by decide +kernel)\n")
     return "".join(chunks)
 
 
@@ -216,6 +256,7 @@ def replay(work, build, pack, lock, extract, units):
                 for stats in (totals, units[row["unit"]].setdefault("dispatch", Counter())):
                     stats["proved"] += 1
                     stats["closed"] += not row["residual"]
+                totals["interval_proved"] += "cuts" in row
                 if row["returning"]:
                     totals["returning_proved"] += 1
                     totals["returning_closed"] += not row["residual"]
@@ -227,6 +268,9 @@ def replay(work, build, pack, lock, extract, units):
                 returning_theorem="Solver.EndToEnd.Dispatch.verifiedReturning",
                 returning=dict(LocallyCertified=totals["returning_proved"],
                                ClosedForProperty=totals["returning_closed"]),
+                interval_theorem="Klean.Llvm.Reduced.verified",
+                interval_returning_theorem="Klean.Llvm.Reduced.verifiedReturning",
+                intervals=totals["interval_proved"],
                 receipts_sha256=sha256(path.read_bytes()).hexdigest(),
                 with_dispatch=totals["with_dispatch"],
                 tiers=tiers(len(extract["function_hashes"]), totals))

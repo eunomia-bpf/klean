@@ -17,7 +17,7 @@ inline assembly inventories.
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | 0 |
-| [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
+| [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 2,061 | 2,061 | 370 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
@@ -416,9 +416,9 @@ every reachable state of `Hardware.machine` for arbitrary platform, device,
 address binding and CPU, including other CPU steps and raw hardware steps.
 
 Of 16,979 extracted functions, 11,896 contain at least one conditional
-branch or switch. The 1,973 certified functions span 414 translation units,
-9,744 blocks, 4,045 conditional branches and 190 switches. In 460 functions
-the proof needs register facts on entry to a non-entry block. Counts
+branch or switch. The 2,061 certified functions span 426 translation units,
+10,262 blocks, 4,241 conditional branches and 209 switches. In 472 functions
+the register proof needs facts on entry to a non-entry block. Counts
 refer to syntax in the certified bodies, without assuming every block runs.
 
 The [search](../usecases/linux/scripts/dispatch.py) propagates register
@@ -428,13 +428,14 @@ the emitted function. An overwrite drops the old fact unless the new
 value is proved concrete. The sweep skips bodies with inline assembly,
 unsupported transfers or unresolved aggregate offsets. It gives no credit for
 branches whose selectors depend on unproved results such as an external
-return value or a loop-carried phi.
+return value. Selectors behind a phi use
+[interval certificates](#interval-certificates).
 
 `View.frameLift_sound` lifts the register invariant to the selected CPU.
-For 1,676 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
+For 1,691 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
 `ContractSatisfied` for defined load results. On a reachable step that
 resumes execution after a named load, the destination register must hold
-a word. This covers both private and shared loads. The other 297 functions
+a word. This covers both private and shared loads. The other 370 functions
 have an empty residual list. `Verified.discharge` consumes the exact
 selector contract for the same machine, entry and CPU while retaining
 the load premise when needed and the caller's remaining obligations.
@@ -447,17 +448,43 @@ Function counts for different properties can overlap.
 
 | Selector definedness by scope | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| mm | 1,680 | 194 | 194 | 30 |
-| fs | 2,224 | 231 | 231 | 33 |
+| mm | 1,680 | 205 | 205 | 36 |
+| fs | 2,224 | 244 | 244 | 45 |
 | ipc | 0 | 0 | 0 | 0 |
 | kernel/locking | 138 | 14 | 14 | 1 |
-| kernel/sched | 672 | 88 | 88 | 9 |
-| drivers | 2,386 | 361 | 361 | 44 |
+| kernel/sched | 672 | 89 | 89 | 10 |
+| drivers | 2,386 | 377 | 377 | 57 |
 | net | 0 | 0 | 0 | 0 |
 | crypto | 0 | 0 | 0 | 0 |
-| kernel/bpf | 2,544 | 280 | 280 | 72 |
-| Other | 7,335 | 805 | 805 | 108 |
-| Total | 16,979 | 1,973 | 1,973 | 297 |
+| kernel/bpf | 2,544 | 296 | 296 | 86 |
+| Other | 7,335 | 836 | 836 | 135 |
+| Total | 16,979 | 2,061 | 2,061 | 370 |
+
+#### Interval certificates
+
+When the register search rejects a function or needs the load premise, the
+sweep tries an interval certificate. [Reduced.verified](../solver/Solver/Llvm/ReducedProduct.lean)
+follows parallel phi copies and refines intervals on each branch edge.
+`Reduced.verifiedReturning` checks the same certificate on the machine in
+which calls return. Neither theorem has a load premise.
+
+The interval search does not say which results a selector depends on. It
+therefore skips a whole function when any intrinsic carries a range
+constraint other than the full population-count range, since the emitted
+call omits the constraint. It also skips inline assembly and functions with
+more than 256 blocks. Lean exhausted its memory limit on the 476-block
+`x64_sys_call`.
+
+A replay of the minimal build certified 72 functions this way, 58 of them
+with calls, covering 153 conditional branches and 15 switches in 48
+translation units. The register search alone certified 1,989 functions and
+closed 298 on the same extraction, so the totals rise to 2,061 and 370.
+This replay ran `dispatch.replay` with its function identity checks, not
+the full sweep. The tables above use its counts. The extraction report
+SHA-256 is
+`49ff89a47e12e1174c02afe960f6a2c7b62c447451eb3b169965805881da5fc5` and the
+configuration SHA-256 is
+`55270e65c591b8f013435708716d5629223a4e97619eab11c448e72c4df92edc`.
 
 #### Casts, addresses, allocations and shifts
 
@@ -466,10 +493,10 @@ pointers, which the extractor emits as integer casts. It also follows `gep`,
 `alloca` and shifts by a literal below the width without an `exact`, `nsw`
 or `nuw` flag. A `gep` needs a word for its base and every index.
 
-A replay over the emitted functions of the minimal build had the kernel accept
+An earlier replay over the emitted functions of the minimal build had the kernel accept
 all 1,973 proposals, 243 more than the 1,730 of the previous search, with
 29 more closed. The replay skipped the inventory identity check of the full
-sweep. The tables here use its counts.
+sweep.
 
 #### Scalar intrinsics
 
@@ -926,7 +953,8 @@ which maps graph indices to source units, symbols, IR hashes and callees.
 The cold and warm cache counts cover only the local invariant path.
 `dispatch.jsonl` records function identities, definition digests, block
 entry facts, residual categories and branch and switch counts. Its SHA-256
-is `960453e5131760ea2bf7dd7aa46bb86dbb84fd8cc4e550c02b23946fdf23aea4`.
+is `5408019a02c9204627f11d2a604bd79c4bfef5531b7bd10a9576fc888780f8b4`.
+Rows with an interval certificate also record its `cuts`.
 The `read_only`, `step_bounds`, `defined_stores` and `access_order` entries
 give SSA tiers and receipt digests. Their JSONL file names use hyphens in
 place of underscores. Each `scopes` entry reports all seven sets of tiers.

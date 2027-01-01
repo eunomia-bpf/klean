@@ -120,6 +120,42 @@ out:
 """
 
 
+# The selector passes through a loop-carried phi across a returning call.
+PHI = """
+declare void @external()
+declare i32 @status()
+
+define void @counted() {
+entry:
+  %r = call i32 @status()
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %entry ], [ %n, %loop ]
+  call void @external()
+  %n = add i32 %i, 1
+  %c = icmp eq i32 %n, 8
+  br i1 %c, label %out, label %loop
+out:
+  ret void
+}
+
+define void @merged(i1 %b) {
+entry:
+  br i1 %b, label %left, label %right
+left:
+  br label %join
+right:
+  br label %join
+join:
+  %v = phi i32 [ 1, %left ], [ 2, %right ]
+  %c = icmp eq i32 %v, 1
+  br i1 %c, label %out, label %out
+out:
+  ret void
+}
+"""
+
+
 class SweepProposals(unittest.TestCase):
     def setUp(self):
         self.functions = {fn["name"]: fn for fn in llvm.iter_functions(IR, asm_rules={})}
@@ -238,6 +274,33 @@ attributes #0 = {{ nounwind }}
 
     def test_rejects_an_address_over_an_untracked_base(self):
         self.assertIsNone(self.proposal("unguarded_base"))
+
+    def test_follows_phi_copies_with_interval_certificates(self):
+        counted, merged = llvm.parse_ll(PHI)
+        batch = [dispatch.candidate("unit.c", fn, False) for fn in (counted, merged)]
+        self.assertEqual([row["returning"] for _, row in batch], [True, False])
+        self.assertEqual([row["residual"] for _, row in batch], [[], []])
+        self.assertTrue(all("cuts" in row for _, row in batch))
+        self.assertIsNone(dispatch.candidate("unit.c", counted, True))
+        code = dispatch.certificates(batch)
+        # Neither checker may accept an empty certificate.
+        code += ("theorem cert_2 : Klean.Llvm.Reduced.check Dispatch0.fn_counted [] = false "
+                 ":= by decide +kernel\n")
+        dispatch.flow_cache.run_lean(code, len(batch) + 1, dispatch.flow_cache.MEMORY_MIB)
+
+    def test_rejects_a_phi_that_carries_a_call_result(self):
+        start = "[ 0, %entry ]"
+        self.assertEqual(PHI.count(start), 1)
+        counted, _ = llvm.parse_ll(PHI.replace(start, "[ %r, %entry ]"))
+        self.assertIsNone(dispatch.candidate("unit.c", counted, False))
+
+    def test_leaves_very_large_functions_to_register_facts(self):
+        _, merged = llvm.parse_ll(PHI)
+        limit, dispatch.MAX_INTERVAL_BLOCKS = dispatch.MAX_INTERVAL_BLOCKS, len(merged["blocks"]) - 1
+        try:
+            self.assertIsNone(dispatch.candidate("unit.c", merged, False))
+        finally:
+            dispatch.MAX_INTERVAL_BLOCKS = limit
 
     def test_rejects_calls_beside_returns_twice(self):
         self.assertIsNone(self.proposal("guarded", returns_twice=True))

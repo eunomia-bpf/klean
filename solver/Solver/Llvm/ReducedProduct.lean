@@ -2678,6 +2678,56 @@ private theorem verifiedPlan (ok : checkPlan fn cs = true)
 theorem verified {cs : Cert} (ok : check fn cs = true) : Dispatch.Verified fn false :=
   verifiedPlan (cs := { cuts := cs }) ok (.inr rfl) rfl
 
+/-- An external call keeps the other registers and may leave any value, or no
+value, in its result. The checked suffix holds for every such register file. -/
+private theorem returned_sound {cs : Cert} {rest : List Stmt} {name : Option String}
+    {call : Call} {t : Rt} (inv : Inv fn { cuts := cs } (.running f))
+    (body : f.block.body = ⟨name, .call call⟩ :: rest)
+    (external : (scalarCall call).isSome = false)
+    (keeps : ∀ m, name ≠ some m → t.get m = f.rt.get m) :
+    Inv fn { cuts := cs } (resume f rest t) := by
+  obtain ⟨same, a, g, h, _, tail⟩ := inv
+  rw [body, replay] at tail
+  have after : Holds t (transfer { cuts := cs } a ⟨name, .call call⟩).regs ∧
+      (transfer { cuts := cs } a ⟨name, .call call⟩).source = none ∧
+      testOf a ⟨name, .call call⟩ = none := by
+    cases name with
+    | none => exact ⟨update h keeps (fun _ eq => (nomatch eq)), rfl, rfl⟩
+    | some n =>
+      have unknown : callValue { cuts := cs } call = none := by
+        unfold callValue
+        cases call.callee <;> try rfl
+        cases call.ret <;> rfl
+      simp only [transfer, external, Bool.false_eq_true, ↓reduceIte, unknown]
+      refine ⟨fun m => ?_, trivial, rfl⟩
+      rw [lookup_put]
+      split
+      · trivial
+      · rw [keeps m (by simp only [ne_eq, Option.some.injEq]; grind)]
+        exact h.1 m
+  rw [after.2.2] at tail
+  refine ⟨same, transfer { cuts := cs } a ⟨name, .call call⟩, none,
+    ⟨after.1, ?_⟩, trivial, tail⟩
+  rw [after.2.1]
+  trivial
+
+/-- The same certificate covers executions in which external calls return,
+whatever they do to memory and devices. -/
+theorem verifiedReturning {cs : Cert} (ok : check fn cs = true) :
+    Dispatch.VerifiedReturning fn false := by
+  intro p d b c init entry _
+  refine ⟨entry, fun _ _ _ _ _ => trivial, fun s reached => ?_, fun _ _ _ => trivial⟩
+  refine safe (fn := fn) (cs := { cuts := cs }) rfl
+    (Reachable.invariant_induction (M := Dispatch.returning p d b c) (init := init)
+      (Inv := fun s => Inv fn { cuts := cs } (s.cpus c).control)
+      (init_sound ok entry) (fun s l u h step => ?_) s reached)
+  rcases step with hardware | returns
+  · exact preserve ok (.inr rfl) h hardware
+  · cases returns with
+    | resume w f name call rest t pc body external keeps =>
+      rw [pc] at h
+      simpa [setControl] using returned_sound h body external keeps
+
 /-- A call returns the actual emitted body's result through the 64-bit
 effect interface. Each invocation starts with arbitrary word parameters.
 Neither the rank nor any proposed bound occurs in these transition rules. -/

@@ -14,6 +14,7 @@ import Solver.EndToEnd.CallFrame
 import Solver.EndToEnd.RelyGuarantee
 import Solver.EndToEnd.Boot
 import Solver.EndToEnd.CallResource
+import Solver.EndToEnd.LinkedTable
 import Solver.Flow
 import Solver.EndToEnd.Flow
 import Solver.EndToEnd.Dispatch
@@ -827,7 +828,10 @@ open Lean
     ``EDSL.ELF.segment_inside_pages,
     ``EDSL.ELF.install_preserves_existing,
     ``EDSL.WordMath.countInvariant_increment32,
-    ``Klean.Llvm.refines_addFn_drop_nsw]
+    ``Klean.Llvm.refines_addFn_drop_nsw,
+    ``Solver.EndToEnd.LinkedTable.load_certified,
+    ``Solver.EndToEnd.LinkedTable.table_safety,
+    ``Solver.EndToEnd.LinkedTable.elf_table_safety]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} generic solver statements)"

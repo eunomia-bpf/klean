@@ -248,6 +248,24 @@ The sweep reports `dispatch_table.installed_fetch` only when the proposed
 layout fits. It counts repeated slots separately and leaves
 `LinkedBinaryClosed` unchanged.
 
+### Partially installed imports
+
+`Solver.Certificate.LinkedArray.partialFetch` covers every point between
+the listed writes, including the initial and final stores, in any order.
+At each point the eight dispatch slots and the imports already installed
+fetch the corresponding file bytes in the same memory. Each pending slot
+still reads the eight-byte word it held before installation. That word
+need not be a valid function pointer.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Function slots at every installation boundary | 119 | 119 | 119 | 119 |
+
+`function_relocations.partial_fetch` counts each slot once across all
+orders and boundaries. Like the complete fetch proof, it requires a
+checked placement of both images. The result assumes the listed writes
+with no intervening changes. Runtime binding and execution remain open.
+
 ### Linked ELF
 
 | Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |

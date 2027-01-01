@@ -161,7 +161,12 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             f"seg{text} arrayObject destinations bindings :=",
             "  jointFetch installedFetch stableFetch",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``joint do "
-            'throwError "joint function fetch audit failed"']
+            'throwError "joint function fetch audit failed"',
+            "theorem stages : PartialFetch binary Provider.binary image Provider.image providerBias "
+            f"seg{text} arrayObject destinations bindings :=",
+            "  partialFetch joint slotCheck",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stages do "
+            'throwError "partial installation audit failed"']
 
     def extend(client, rows):
         if client != elf.data:
@@ -169,13 +174,14 @@ def replay_with_imports(image, ir, name, provider, work, expected):
         indices = range(len(rows))
         row_list = ", ".join(f"row{i}" for i in indices)
         receipts = "".join(f".cons match{i} (" for i in indices) + ".nil" + ")" * len(rows)
-        return "import Solver.Certificate.LinkedArrayReloc\n", "\n".join([
+        return "import Solver.Certificate.LinkedArrayPartial\n", "\n".join([
             "namespace Client", body,
             f"def bindings : List Row := [{row_list}]",
             "theorem checked : Imports binary Provider.binary bindings :=",
             f"  {receipts}",
+            "theorem slotCheck : checkSlots bindings = true := by decide +kernel",
             "theorem installedSlots : Installed binary Provider.binary bindings :=",
-            "  installed checked (by decide +kernel)",
+            "  installed checked slotCheck",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``installedSlots do "
             'throwError "import installation audit failed"',
             "theorem stableLoad : Preserved binary Provider.binary image arrayObject destinations bindings :=",
@@ -198,6 +204,11 @@ def replay_with_imports(image, ir, name, provider, work, expected):
         theorem="Solver.Certificate.LinkedArray.installed",
         unit="function relocation slot", tiers=relocations["tiers"].copy())
     if fetch:
+        relocations["partial_fetch"] = dict(
+            property="at every installation cut, dispatch and bound imports fetch file bytes "
+                     "and pending slots retain their original words",
+            theorem="Solver.Certificate.LinkedArray.partialFetch", provider_bias=bias,
+            unit="function relocation slot", tiers=relocations["tiers"].copy())
         relocations["code_fetch"] = dict(
             property="fetch through each installed slot agrees with the shifted provider's file bytes",
             theorem="Solver.Certificate.LinkedArray.fetched", provider_bias=bias,

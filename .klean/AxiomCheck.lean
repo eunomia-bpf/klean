@@ -1,4 +1,4 @@
-import Solver.Certificate.LinkedArrayReloc
+import Solver.Certificate.LinkedArrayPartial
 import Solver.Certificate.LinkedOperand
 import Solver.AxiomGate
 import Solver.Core
@@ -1794,7 +1794,8 @@ run_meta do
     ``Solver.Certificate.LinkedArray.preservedCode,
     ``Solver.Certificate.LinkedArray.installed,
     ``Solver.Certificate.LinkedArray.fetched,
-    ``Solver.Certificate.LinkedArray.jointFetch]
+    ``Solver.Certificate.LinkedArray.jointFetch,
+    ``Solver.Certificate.LinkedArray.partialFetch]
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println "AxiomGate ok (indexed ELF function array)"
 

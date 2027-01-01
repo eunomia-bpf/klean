@@ -73,6 +73,10 @@ def check(work):
     assert fetch["tiers"] == imports["tiers"]
     assert fetch["theorem"] == "Solver.Certificate.LinkedArray.fetched"
     assert fetch["provider_bias"] >= max(va + size for va, _, size, _ in loads.values()) + 32768
+    stages = imports["partial_fetch"]
+    assert stages["theorem"] == "Solver.Certificate.LinkedArray.partialFetch"
+    assert stages["tiers"] == imports["tiers"]
+    assert stages["provider_bias"] == joint["provider_bias"]
 
     code = (work / "imports.proof").read_text() + "\nopen Client Solver.Certificate.LinkedArray\n"
     code += f"example : providerBias = {fetch['provider_bias']} := rfl\n"
@@ -128,6 +132,37 @@ def check(work):
                 f"  (joint.imports.fetch row{i} (by simp [bindings]) Provider.seg{seg} match{i} prior\n"
                 f"    [row1, row0] (List.Perm.swap _ _ []) {off} {n} (by decide +kernel)).trans (by decide +kernel)\n")
 
+    # Cut the reversed order before either write, between them and after both.
+    # At the middle cut the first slot is untouched and the second is usable.
+    pending, bound = imports["entries"]
+    seg, pos, _ = arrays.pointers.locate(library, bound["pc"], bound["size"])
+    code += f"""
+example : Pending [] bindings := (stages [] bindings (.refl _)).2
+example : Installed binary Provider.binary [row1, row0] :=
+  (stages [row1, row0] [] (.swap _ _ [])).1.imports.slots
+
+def initialStore (prior : X86.Mem) :=
+  Solver.EndToEnd.LinkedPointer.store (joined image Provider.image providerBias) prior
+def midway (prior : X86.Mem) :=
+  install (initialStore prior) (BitVec.ofNat 64 providerBias) [row1]
+
+example (prior : X86.Mem) :
+    (midway prior).readSize .q {pending['site']} = (initialStore prior).readSize .q {pending['site']} :=
+  (stages [row1] [row0] (.swap _ _ [])).2 (initialStore prior) _ row0 (by simp)
+example (prior : X86.Mem) :
+    Solver.Isa.Jit.Expansion.X64.fetch (midway prior)
+      ((midway prior).readSize .q {bound['site']} + 0#64) {bound['size']} =
+        {list(data[pos:pos + bound['size']])} :=
+  ((stages [row1] [row0] (.swap _ _ [])).1.imports.fetch row1 (by simp)
+    Provider.seg{seg} match1 prior [row1] (.refl _) 0 {bound['size']} (by decide +kernel)).trans
+      (by decide +kernel)
+example (prior : X86.Mem) :
+    (layout arrayObject.addr destinations.length).load
+      (Solver.EndToEnd.LinkedBlock.mirror (midway prior)) 2 = {targets[2]['addr']} :=
+  ((stages [row1] [row0] (.swap _ _ [])).1.dispatch prior [row1] (.refl _) 2
+    (by decide +kernel)).1.trans (by decide +kernel)
+"""
+
     # Modify the last write to touch only the final, distinct destination.
     # The table itself is still separate, so the load check alone would pass.
     text = mapping(targets[-1])
@@ -154,6 +189,7 @@ def check(work):
     image.write_bytes(full)
     fallback, old = arrays.replay_with_imports(image, work, "choices", provider, work, ["left", "right"])
     assert "installed_fetch" not in fallback
+    assert "partial_fetch" not in old
     assert fallback["code_fetch"] == table["code_fetch"]
     assert old["installation"] == imports["installation"] and "code_fetch" not in old
 

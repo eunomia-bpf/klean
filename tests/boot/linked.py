@@ -20,6 +20,10 @@ def main():
             "early": "ret; ret",
             "nested": "call read; ret",
             "unfinished": "xorl %eax, %eax",
+            "loop": "pushq %rdi; testq %rdi, %rdi; jne loop; popq %rdi; ret",
+            "unmask": "xor %eax, %eax; sti; ret",
+            "restore": "popfq; ret",
+            "trap": "syscall; ret",
         }
         source.write_text(".text\n.globl read\n" + "".join(
             f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
@@ -34,6 +38,16 @@ def main():
         rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
         assert {row["exit"]: row["symbols"] for row in rows} == {
             "return": ["alias_read", "read"], "direct_jump": ["transfer"]}
+        irq = work / "irq"
+        result = subprocess.check_output([SOLVE, "linked", "--irq", elf, "--work-dir", irq],
+                                         cwd=ROOT, text=True)
+        report = json.loads(result)
+        rows = [json.loads(line) for line in (irq / "irq.jsonl").read_text().splitlines()]
+        assert report["tiers"]["Extracted"] == len(cases)
+        assert report["tiers"]["ClosedForProperty"] == len(rows) == len(cases) - 3
+        assert {n for row in rows for n in row["symbols"]} == (
+            set(cases) - {"unmask", "restore", "trap"}) | {"alias_read"}
+        assert all(sum(row["widths"]) == row["size"] and not row["residual"] for row in rows)
         # Reverse the direction of the memory move, retaining the same length.
         image = elf.read_bytes()
         load = bytes.fromhex("488b4708")

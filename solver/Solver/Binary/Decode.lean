@@ -129,6 +129,7 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
 
 private def parse (xs : List Nat) : Option Op := do
   match xs with
+  | [0xf3, 0x0f, 0x1e, 0xfa] => return .endbr64
   | [0xf4] => return .hlt
   | [0xc3] => return .ret
   | [0xfc] => return .flagop .cld

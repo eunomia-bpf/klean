@@ -1,5 +1,6 @@
 import Solver.Core
 import Solver.Machine.Interrupt
+import Solver.Machine.Interrupt.Linked
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
 import Solver.Machine.Memory.Progress

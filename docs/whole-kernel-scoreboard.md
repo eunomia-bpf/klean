@@ -7,8 +7,8 @@ the minimal bootable build below. The function checks use `1327b9f`.
 The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`. The linked row counts distinct
-address ranges in the final executable. Its denominator differs from the
+function on `Klean.Llvm.Effect.Hardware.machine`. The linked rows count distinct
+address ranges in the final executable. Their denominator differs from the
 SSA and inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
@@ -21,6 +21,7 @@ SSA and inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Masked interrupt exclusion](../solver/Solver/Machine/Interrupt/Linked.lean), linked x86-64 ranges | 16,435 | 5,009 | 5,009 | 5,009 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -76,6 +77,42 @@ no implied contract. This sequential result covers neither concurrent
 interference nor translation, runtime patching, boot reachability,
 successful return or source correspondence. No SSA or inline site
 receives credit from a matching name.
+
+### Masked interrupt exclusion on linked instruction graphs
+
+On the same ELF, [the interrupt sweep](../solver/isa/linked_irq.py)
+certified **5,009 ranges** covering 76,143 instruction boundaries and
+267,617 bytes. Of these ranges, 2,081 contain conditional branches and
+2,259 contain calls. These sets overlap. LLVM disassembly independently
+matched every accepted address, instruction width and byte.
+
+All 1,833 ranges from the sequential write exclusion row appear here.
+Of the other 3,176 ranges, 1,377 lacked a complete straight-line proposal
+and 1,799 failed sequential replay. Their new certificates concern interrupt
+exclusion only. The remaining 10,107 ranges contain at least one
+unsupported instruction or system transfer and 1,319 lack a complete
+file-backed executable window.
+
+The replay supplies the whole fixed-address ELF64 file to the kernel as
+a tree of numeric literals. Lean checks the load map and fetches each
+instruction from executable memory. It checks batches of ranges separately,
+then combines the proofs before lifting their union through
+[`Binary.BlockLift`](../solver/Solver/Binary/BlockLift.lean). Symbol
+enumeration, boundaries proposed by the disassembler and the file digest
+are external provenance. Each proposed instruction must decode in full.
+
+For any CPU starting with IF clear and an empty service stack, every
+finite trace keeps IF clear and excludes local maskable interrupt delivery
+and return. Requests may become pending. Other CPUs can enter and leave
+service. Independent memory events under each ordering profile must preserve
+the checked text. The simulation retains the complete trace. Every live
+checked boundary admits an ISA step, including across batch boundaries.
+
+The scope follows RIP only while it selects a checked node. It gives
+no guarantee about execution beyond the graph, termination or boot
+reachability. ISA data is local, separate from physical text and external
+memory events. The result does not establish shared-data coherence,
+runtime patch safety, software preemption balance or source correspondence.
 
 ### Defined branch and switch selectors
 
@@ -382,17 +419,25 @@ python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUI
   --work-dir "$WORK/sweep" --lock "$LOCK"
 ```
 
-When `$BUILD/vmlinux` exists the sweep includes `linked` in its report.
-To replay just the linked property after building, use a fresh directory.
+When `$BUILD/vmlinux` exists the sweep includes `linked` and `linked_irq`.
+To replay either linked property after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+flock "$LOCK" .lake/build/bin/klean-solve linked --irq "$BUILD/vmlinux" --work-dir "$WORK/irq"
 ```
 
 `linked.jsonl` records addresses, symbol aliases, widths, bytes, exit
 kinds and theorem names. Its SHA-256 is
 `9097df63b31d5016536946c1181b03e9a74365056f53cdd1383ff75ba6464fda`.
 `summary.json` also records the digest of `LinkedReplay.lean`.
+
+The interrupt replay records addresses, symbol aliases, instruction widths
+and bytes in `irq.jsonl`. Its SHA-256 is
+`8127566aad4e4b9cc2f7470147b1edebfdcf2ee876ca44b377647bbda2ac2f86`.
+The accompanying `summary.json` records digests of `Replay.lean` and
+`spans.txt`. The solver publishes receipts only after the combined
+certificate passes the axiom audit.
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass
 `--pack usecases/linux/packs/resources.toml` for a separate resource

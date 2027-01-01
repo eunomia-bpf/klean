@@ -13,6 +13,7 @@ def usage : String :=
     "  protocol PACK --ir FILE   Check callback bounds, Flow and reader drain",
     "  asm [args...]          Replay inline assembly and report remaining obligations (solver/isa/discharge.py)",
     "  asm --linked ELF --json FILE [--load-bias N] [--ssa-dir IR]   Check and pair x86-64 leaves",
+    "  linked --irq ELF --work-dir DIR   Replay masked interrupt exclusion on linked x86-64 graphs",
     "  linked ELF --work-dir DIR   Replay sequential write exclusion on linked x86-64 ranges",
     "  equiv [args...]        Replay structural relational and Flow certificates (solver/llvm/equiv.py)",
     "  conformance [out.json] Emit verified conformance test vectors"
@@ -51,6 +52,8 @@ def run (cwd : System.FilePath) (args : List String) : IO UInt32 := do
       runPython root ("solver" / "flow" / "protocol.py") rest
   | "asm" :: rest =>
       runPython root ("solver" / "isa" / "discharge.py") rest
+  | "linked" :: "--irq" :: rest =>
+      runPython root ("solver" / "isa" / "linked_irq.py") rest
   | "linked" :: rest =>
       runPython root ("solver" / "isa" / "linked.py") rest
   | "equiv" :: rest =>

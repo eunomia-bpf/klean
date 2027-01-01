@@ -10,6 +10,7 @@ import Solver.EndToEnd.Quiescence
 import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
+import Solver.Machine.Interrupt.Linked
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
 import Solver.Machine.Memory.Progress
@@ -1215,6 +1216,13 @@ open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
+    ``Solver.Machine.Interrupt.Linked.check_append,
+    ``Solver.Machine.Interrupt.Linked.graph_exists,
+    ``Solver.Machine.Interrupt.Linked.simulation,
+    ``Solver.Machine.Interrupt.Linked.graph_step,
+    ``Solver.Machine.Interrupt.Linked.enabled,
+    ``Solver.Machine.Interrupt.Linked.satisfied,
+    ``Solver.Machine.Interrupt.Linked.verified,
     ``Solver.Binary.lift_exact,
     ``Solver.Binary.bound_elf,
     ``Solver.Binary.step_iff,

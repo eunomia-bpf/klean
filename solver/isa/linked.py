@@ -27,14 +27,17 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, *, require_exit=True):
     # The disassembler proposes widths, never operands or the semantics.
     insns = {}
     with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:
             cols = line.split("\t")
             if len(cols) >= 3 and cols[0].endswith(":"):
-                insns[int(cols[0][:-1], 16)] = bytes.fromhex(cols[1])
+                addr = int(cols[0][:-1], 16)
+                raw = bytes.fromhex(cols[1])
+                if not raw or insns.setdefault(addr, raw) != raw:
+                    raise ValueError("empty or conflicting disassembly")
         if proc.wait():
             raise ValueError("disassembly failed")
     proposals = {}
@@ -46,9 +49,9 @@ def propose(elf, ranges, path):
             while addr < end and (part := insns.get(addr)):
                 parts.append(part)
                 addr += len(part)
-                if part[0] in (0xc3, 0xe9, 0xeb):
+                if require_exit and part[0] in (0xc3, 0xe9, 0xeb):
                     break
-            if addr == end and parts[-1][0] in (0xc3, 0xe9, 0xeb):
+            if addr == end and (not require_exit or parts[-1][0] in (0xc3, 0xe9, 0xeb)):
                 print(pc, *map(len, parts), file=out)
                 proposals[pc, size] = parts
     return proposals

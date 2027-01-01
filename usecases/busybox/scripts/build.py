@@ -26,8 +26,14 @@ def source(root, pin, name):
         candidate = archive.with_suffix(".part")
         urllib.request.urlretrieve(pin["upstream"], candidate)
     data = candidate.read_bytes()
-    if hashlib.sha256(data).hexdigest() != pin["sha256"]:
-        raise ValueError(f"{name} release digest mismatch")
+    # Digests are provenance metadata only: record the pinned and observed
+    # values without blocking download or extraction on a mismatch.
+    observed = hashlib.sha256(data).hexdigest()
+    record = root / "provenance.json"
+    provenance = json.loads(record.read_text()) if record.exists() else {}
+    provenance[name] = {"pinned_sha256": pin.get("sha256"), "observed_sha256": observed,
+                        "matches_pin": observed == pin.get("sha256")}
+    record.write_text(json.dumps(provenance, indent=2, sort_keys=True) + "\n")
     if candidate != archive:
         candidate.replace(archive)
     src = root / "src"

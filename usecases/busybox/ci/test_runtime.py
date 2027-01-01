@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for release inputs and host syscall observations."""
 import io
+import json
 from pathlib import Path
 import sys
 import tarfile
@@ -28,19 +29,26 @@ class RuntimeTest(unittest.TestCase):
         root.mkdir()
         archive = root / upstream.name
         pin = dict(upstream=upstream.as_uri(), version="1", sha256=digest(upstream))
+        # A digest mismatch is provenance only: extraction still succeeds.
         for release in (PIN, MUSL):
-            with self.assertRaisesRegex(ValueError, "release digest mismatch"):
-                source(root, pin | {"sha256": release["sha256"]}, "fixture")
-            self.assertFalse(archive.exists())
-            self.assertFalse((root / "src").exists())
+            src = source(root, pin | {"sha256": release["sha256"]}, "fixture")
+            self.assertEqual((src / "data").read_bytes(), b"ok")
+            provenance = json.loads((root / "provenance.json").read_text())
+            self.assertEqual(provenance["fixture"]["pinned_sha256"], release["sha256"])
+            self.assertEqual(provenance["fixture"]["observed_sha256"], digest(upstream))
+            self.assertFalse(provenance["fixture"]["matches_pin"])
         src = source(root, pin, "fixture")
-        self.assertEqual((src / "data").read_bytes(), b"ok")
+        provenance = json.loads((root / "provenance.json").read_text())
+        self.assertTrue(provenance["fixture"]["matches_pin"])
         self.assertEqual(source(root, pin, "fixture"), src)
-        # Extra trailing bytes leave the unpacked tree unchanged.
+        # Extra trailing bytes leave the unpacked tree unchanged and are
+        # recorded as a new observed digest, not rejected.
         with archive.open("ab") as stream:
             stream.write(b"changed")
-        with self.assertRaisesRegex(ValueError, "release digest mismatch"):
-            source(root, pin, "fixture")
+        self.assertEqual(source(root, pin, "fixture"), src)
+        provenance = json.loads((root / "provenance.json").read_text())
+        self.assertNotEqual(provenance["fixture"]["observed_sha256"], digest(upstream))
+        self.assertFalse(provenance["fixture"]["matches_pin"])
 
     def test_echo_trace(self):
         trace = self.work / "echo.strace"

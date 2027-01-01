@@ -145,6 +145,29 @@ entry:
         caller = next(r for r in report["rows"] if r["name"] == "caller")
         self.assertEqual(len(caller["sites"][0]["targets"]), 3)
 
+    def test_selected_local_and_imported_records_use_the_same_layout(self):
+        local = ("@local = internal constant [2 x %record] "
+                 "[%record { %tag zeroinitializer, ptr @callback }, "
+                 "%record { %tag zeroinitializer, ptr @callback }]\n")
+        consumer = self._consumer.replace("@ops = external", local + "@ops = external").replace(
+            "%slot = getelementptr [2 x %record], ptr @ops, i64 0,",
+            """%c = icmp eq i64 %i, 0
+  %table = select i1 %c, ptr @local, ptr @ops
+  %slot = getelementptr %record, ptr %table,""")
+        array = consumer.replace("getelementptr %record, ptr %table,",
+                                 "getelementptr [2 x %record], ptr %table, i64 0,")
+        definitions = []
+        for source in (consumer, array):
+            report, _ = self._run_scc({"a.ll": source, "b.ll": self._producer})
+            rows = report["rows"]
+            caller = next(r for r in rows if r["name"] == "caller")
+            site, = caller["sites"]
+            self.assertEqual({(rows[j]["unit"], rows[j]["name"]) for j in site["targets"]},
+                             {("a.ll", "callback"), ("b.ll", "callback"), ("b.ll", "other")})
+            self.assertEqual(site["imported_tables"][0]["table"], "@ops")
+            definitions.append(caller["definition_sha256"])
+        self.assertEqual(definitions[0], definitions[1])
+
     def test_external_table_rejects_incomplete_or_incompatible_definitions(self):
         for old, new in [
             ("dso_local", "internal"), ("dso_local", "weak"), ("constant", "global"),

@@ -46,6 +46,12 @@ class Span:
         """All bits below the common prefix can vary inside the interval."""
         return (1 << (self.lo ^ self.hi).bit_length()) - 1
 
+    def remainder(self, divisor):
+        """Remainder of nonnegative magnitudes with a positive divisor."""
+        if self.hi < divisor.lo:
+            return self
+        return Span(0, min(self.hi, divisor.hi - 1))
+
     def magnitude(self):
         """Absolute bounds of a signed interval with a uniform sign."""
         return Span(-self.hi, -self.lo) if self.hi < 0 else self
@@ -128,22 +134,27 @@ def binary(op, flags, width, left, right):
             if flags.get("exact"):
                 return None
             return Span(a.lo // b.hi, a.hi // b.lo)
-        return a if a.hi < b.lo else Span(0, min(a.hi, b.hi - 1))
+        return a.remainder(b)
     if op in ("sdiv", "srem") and (op == "srem" or not flags.get("exact")):
         if (y.lo > 0 or y.hi < 0) and (y.hi < -1 or y.lo > -1 or x.lo > -sign):
-            if op == "srem" or x.lo < 0 <= x.hi:
+            if x.lo < 0 <= x.hi:
                 return WORD
             u, v = x.magnitude(), y.magnitude()
             if not v.lo or not v.hi:
                 return WORD
-            lo, hi = u.lo // v.hi, u.hi // v.lo
-            if hi >= 1 << width:
+            if op == "srem":
+                magnitude = u.remainder(v)
+                negative = x.lo < 0
+            else:
+                magnitude = Span(u.lo // v.hi, u.hi // v.lo)
+                negative = (x.lo < 0) != (y.lo < 0)
+            if magnitude.hi >= 1 << width:
                 return WORD
-            if (x.lo < 0) == (y.lo < 0) or hi == 0:
-                return Span(lo, hi)
-            if lo == 0:
+            if not negative or magnitude.hi == 0:
+                return magnitude
+            if magnitude.lo == 0:
                 return WORD
-            return Span((1 << width) - hi, (1 << width) - lo)
+            return Span((1 << width) - magnitude.hi, (1 << width) - magnitude.lo)
     if op == "mul" or (op == "shl" and b.lo <= b.hi < width):
         upper = a.hi * (b.hi if op == "mul" else 1 << b.hi)
         if upper < 1 << width and (not flags.get("nsw") or

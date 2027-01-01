@@ -409,63 +409,6 @@ private theorem magnitude_sound {p : Int × Int} {v : Int} {neg : Bool} {s : Spa
       omega
     · contradiction
 
-/-- Truncation toward zero divides magnitudes. Opposite signs reverse
-the endpoints, unless the interval crosses the encoding gap at zero. -/
-def Span.signedQuotient (a b : Span) (w : Nat) : Bound := do
-  let (na, u) ← magnitude (signedSpan w a)
-  let (nb, v) ← magnitude (signedSpan w b)
-  let q := u.quotient v
-  if v.lo = 0 ∨ v.hi = 0 ∨ 2^w ≤ q.hi then none
-  else if na = nb ∨ q.hi = 0 then some q
-  else if q.lo = 0 then none
-  else some ⟨2^w - q.hi, 2^w - q.lo⟩
-
-theorem Span.signedQuotient_sound {a b : Span} (hx : a.has x) (hy : b.has y)
-    (lx : x < 2^w) (ly : y < 2^w) :
-    fit (mask w ((signedOf w x).tdiv (signedOf w y))) (a.signedQuotient b w) := by
-  unfold signedQuotient
-  cases ha : magnitude (signedSpan w a) with
-  | none => trivial
-  | some pa =>
-    obtain ⟨na, u⟩ := pa
-    cases hb : magnitude (signedSpan w b) with
-    | none => trivial
-    | some pb =>
-      obtain ⟨nb, v⟩ := pb
-      obtain ⟨hu, ex⟩ := magnitude_sound (signedSpan_sound hx lx) ha
-      obtain ⟨hv, ey⟩ := magnitude_sound (signedSpan_sound hy ly) hb
-      let n := (signedOf w x).natAbs / (signedOf w y).natAbs
-      have eq : (signedOf w x).tdiv (signedOf w y) =
-          (if na = nb then (n : Int) else -(n : Int)) := by
-        conv => lhs; rw [ex, ey]
-        cases na <;> cases nb <;> simp [n]
-      simp only [Option.bind_eq_bind, Option.bind]
-      split
-      · trivial
-      rename_i ok
-      have hq : (u.quotient v).has n := quotient_sound hu hv (by omega)
-      have lt : n < 2^w := Nat.lt_of_le_of_lt hq.2 (by omega)
-      split
-      · rename_i same
-        have e : (if na = nb then (n : Int) else -(n : Int)) = n := by
-          split
-          · rfl
-          · rename_i ne
-            have zero := Nat.eq_zero_of_le_zero (Nat.le_trans hq.2 (Nat.le_of_eq (same.resolve_left ne)))
-            simp [zero]
-        rw [eq, e, Address.mask_of_lt lt]
-        exact hq
-      rename_i diff
-      split
-      · trivial
-      rename_i pos
-      have hn := hq.1
-      rw [eq, ite_eq_right (show na ≠ nb from fun he => diff (.inl he)), mask,
-          show (2^w : Int) = ↑(2^w : Nat) by simp, Int.emod_eq_add_self_emod,
-          Int.emod_eq_of_lt (by omega) (by omega)]
-      simp only [fit, has, Word] at hq ⊢
-      omega
-
 /-- Keep the dividend's lower bound when no possible divisor can wrap it. -/
 def Span.remainder (a b : Span) : Span :=
   if a.hi < b.lo then a else ⟨0, min a.hi (b.hi - 1)⟩
@@ -480,6 +423,90 @@ theorem Span.remainder_sound {a b : Span} (hx : a.has x) (hy : b.has y)
   · have lt := Nat.mod_lt x (Nat.lt_of_lt_of_le pos hy.1)
     exact ⟨Nat.zero_le _, Nat.le_min.mpr ⟨Nat.le_trans (Nat.mod_le x y) hx.2,
       Nat.le_sub_one_of_lt (Nat.lt_of_lt_of_le lt hy.2)⟩⟩
+
+/-- Both operations truncate toward zero. A remainder takes the dividend's
+sign alone. A negative result that could also be zero crosses the gap in
+the unsigned encoding, so it only contributes definedness. -/
+private def Span.signedDivRem (a b : Span) (w : Nat) (rem : Bool) : Bound := do
+  let (na, u) ← magnitude (signedSpan w a)
+  let (nb, v) ← magnitude (signedSpan w b)
+  let q := if rem then u.remainder v else u.quotient v
+  let nonneg := if rem then !na else na == nb
+  if v.lo = 0 ∨ v.hi = 0 ∨ 2^w ≤ q.hi then none
+  else if nonneg ∨ q.hi = 0 then some q
+  else if q.lo = 0 then none
+  else some ⟨2^w - q.hi, 2^w - q.lo⟩
+
+private theorem Span.signedDivRem_sound {a b : Span} (hx : a.has x) (hy : b.has y)
+    (lx : x < 2^w) (ly : y < 2^w) (rem : Bool) :
+    fit (mask w (if rem then (signedOf w x).tmod (signedOf w y)
+                 else (signedOf w x).tdiv (signedOf w y))) (a.signedDivRem b w rem) := by
+  unfold signedDivRem
+  cases ha : magnitude (signedSpan w a) with
+  | none => trivial
+  | some pa =>
+    obtain ⟨na, u⟩ := pa
+    cases hb : magnitude (signedSpan w b) with
+    | none => trivial
+    | some pb =>
+      obtain ⟨nb, v⟩ := pb
+      obtain ⟨hu, ex⟩ := magnitude_sound (signedSpan_sound hx lx) ha
+      obtain ⟨hv, ey⟩ := magnitude_sound (signedSpan_sound hy ly) hb
+      let n := if rem then (signedOf w x).natAbs % (signedOf w y).natAbs
+               else (signedOf w x).natAbs / (signedOf w y).natAbs
+      let nonneg := if rem then !na else na == nb
+      have eq : (if rem then (signedOf w x).tmod (signedOf w y)
+                 else (signedOf w x).tdiv (signedOf w y)) =
+          (if nonneg then (n : Int) else -(n : Int)) := by
+        conv => lhs; rw [ex, ey]
+        cases rem <;> cases na <;> cases nb <;> simp [n, nonneg, ← Int.ofNat_tmod]
+      let q := if rem then u.remainder v else u.quotient v
+      simp only [Option.bind_eq_bind, Option.bind]
+      by_cases bad : v.lo = 0 ∨ v.hi = 0 ∨ 2^w ≤ q.hi
+      · rw [ite_eq_left bad]
+        trivial
+      rw [ite_eq_right bad]
+      have pos : 0 < v.lo := by omega
+      have hq : q.has n := by
+        cases rem
+        · exact quotient_sound hu hv pos
+        · exact remainder_sound hu hv pos
+      have lt : n < 2^w := Nat.lt_of_le_of_lt hq.2 (by omega)
+      by_cases positive : nonneg ∨ q.hi = 0
+      · have e : (if nonneg then (n : Int) else -(n : Int)) = n := by
+          split
+          · rfl
+          · rename_i ne
+            have zero := Nat.eq_zero_of_le_zero (Nat.le_trans hq.2
+              (Nat.le_of_eq (positive.resolve_left ne)))
+            simp [zero]
+        rw [ite_eq_left positive, eq, e, Address.mask_of_lt lt]
+        exact hq
+      rw [ite_eq_right positive]
+      by_cases zero : q.lo = 0
+      · rw [ite_eq_left zero]
+        trivial
+      have hn := hq.1
+      rw [ite_eq_right zero, eq, ite_eq_right (show ¬nonneg from fun he => positive (.inl he)), mask,
+          show (2^w : Int) = ↑(2^w : Nat) by simp, Int.emod_eq_add_self_emod,
+          Int.emod_eq_of_lt (by omega) (by omega)]
+      change (Span.mk (2^w - q.hi) (2^w - q.lo)).has _
+      simp only [has, Word] at hq ⊢
+      omega
+
+def Span.signedQuotient (a b : Span) (w : Nat) : Bound := a.signedDivRem b w false
+
+theorem Span.signedQuotient_sound {a b : Span} (hx : a.has x) (hy : b.has y)
+    (lx : x < 2^w) (ly : y < 2^w) :
+    fit (mask w ((signedOf w x).tdiv (signedOf w y))) (a.signedQuotient b w) :=
+  signedDivRem_sound hx hy lx ly false
+
+def Span.signedRemainder (a b : Span) (w : Nat) : Bound := a.signedDivRem b w true
+
+theorem Span.signedRemainder_sound {a b : Span} (hx : a.has x) (hy : b.has y)
+    (lx : x < 2^w) (ly : y < 2^w) :
+    fit (mask w ((signedOf w x).tmod (signedOf w y))) (a.signedRemainder b w) :=
+  signedDivRem_sound hx hy lx ly true
 
 /-- A defined unflagged product can still wrap. Only use monotonicity
 when the whole product fits the operation width. -/
@@ -552,6 +579,7 @@ powers, and reverse the count endpoints for unsigned right shifts. -/
 def scaleBound (op : BinOp) (w : Nat) (a b : Span) : Bound :=
   match op with
   | .sdiv => a.signedQuotient b w
+  | .srem => a.signedRemainder b w
   | .mul => a.productWithin b w
   | .shl => if b.lo ≤ b.hi ∧ b.hi < w then a.productWithin ⟨2^b.lo, 2^b.hi⟩ w else none
   | .ashr => if b.lo ≤ b.hi ∧ b.hi < w then some (a.ashr b w) else none
@@ -567,6 +595,10 @@ theorem scaleBound_sound {op : BinOp} {fl : Flags} {a b : Span} {z : Word}
     obtain ⟨_, rfl⟩ := run
   case sdiv =>
     exact Span.signedQuotient_sound hx hy
+      (Nat.mod_lt _ (Nat.pow_pos (by decide))) (Nat.mod_lt _ (Nat.pow_pos (by decide)))
+  case srem =>
+    rw [Int.mul_comm, ← Int.tmod_def]
+    exact Span.signedRemainder_sound hx hy
       (Nat.mod_lt _ (Nat.pow_pos (by decide))) (Nat.mod_lt _ (Nat.pow_pos (by decide)))
   case mul => exact Span.productWithin_sound hx hy w
   case shl =>

@@ -118,6 +118,8 @@ structure Call where
 inductive Instr where
   | checked (op : OverflowOp) (signed : Bool) (bits : Bits) (lhs rhs : Val)
   | binop (op : BinOp) (flags : Flags) (bits : Bits) (lhs rhs : Val)
+  | ptrCast (toInt : Bool) (integerBits : Bits) (v : Val)
+  | lifetime (start : Bool) (bytes : Nat) (ptr : Val)
   | zext (fromBits toBits : Bits) (v : Val) (nneg : Bool := false)
   | sext (fromBits toBits : Bits) (v : Val)
   | trunc (fromBits toBits : Bits) (v : Val) (flags : Flags := {})
@@ -134,6 +136,9 @@ inductive Instr where
   | freeze (ty : Ty) (v : Val)
   | extram (op : String) (bits : Bits) (lhs rhs : Val)
   deriving Repr, Inhabited, BEq
+
+/-- Reinterpret an equal-width scalar payload, retaining deferred poison. -/
+def Instr.bitcast (bits : Bits) (v : Val) : Instr := .zext bits bits v
 
 /-- Block terminators. -/
 inductive Term where

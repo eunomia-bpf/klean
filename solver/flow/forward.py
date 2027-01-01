@@ -12,7 +12,7 @@ from summary import extract
 
 TERMS = {"br", "cbr", "switch", "ret", "unreachable"}
 BINARY = {"add", "sub", "mul", "and", "or", "xor", "icmp"}
-CAST = {"zext", "sext", "trunc", "inttoptr", "ptrtoint"}
+CAST = {"zext", "sext", "trunc", "bitcast"}
 TITLES = ("Dispatch", "DefinedStores", "AccessOrder", "StepBound")
 
 
@@ -72,7 +72,9 @@ class State:
 
 
 def intrinsic(ins):
-    """Propose only direct scalar calls handled internally by Klean.Llvm.scalarCall."""
+    """Internal scalar operations with a checked lowering in the SSA emitter."""
+    if "pointer_bits" in ins or "payload_bits" in ins or "lifetime" in ins:
+        return True
     if ins["op"] != "call" or ins.get("indirect") or "checked" in ins:
         return False
     match = re.fullmatch(r"llvm\.(fshl|fshr|umin|umax|smin|smax|abs|ctlz|cttz|ctpop|bitreverse|bswap)\.i([1-9][0-9]*)",

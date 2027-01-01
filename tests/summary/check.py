@@ -245,11 +245,20 @@ def calls():
     assert posts[names["divisor"]] == rp.Span(2, 9)
     assert ranks[names["even_step"]] == ranks[names["odd_step"]]
     assert ranks[names["bounded"]] < ranks[names["choose_count"]]
-    assert posts[names["nonzero_address"]] == rp.Span(1, 32)
+    assert posts[names["nonzero_number"]] == rp.Span(1, 32)
+    assert posts[names["nonzero_address"]] == rp.WORD
+    assert rp.dispatch(names["use_address"], functions, bindings, posts, plans) is None
     for name in ("divisor", "untrusted_response", "stack_read", "constant_read"):
         assert rp.dispatch(names[name], functions, bindings, posts, plans) is None
     chunks = [rp.HEADER]
-    rejected = 0
+    # The address may recover a symbolic allocation. The former numeric
+    # range is invalid for the returned pointer itself.
+    i = names["nonzero_address"]
+    forged = rp.Proposal(plans[i].cuts, rp.Span(1, 32), ())
+    defs, refs = rp.table(0, functions, {i: forged}, ranks)
+    chunks.append(defs + f"theorem cert_0 : Reduced.checkTable [{refs[0]}] = false "
+                  ":= by decide +kernel\n")
+    rejected = 1
 
     def replay(name, *mutations):
         nonlocal rejected
@@ -277,7 +286,7 @@ def calls():
     replay("recursive_client", ("ret i32 0", "ret i32 poison"))
     replay("use_divisor", ("ret i32 9", "ret i32 0"),
            ("udiv i32", "udiv exact i32"))
-    replay("use_address", ("i64 %base, 1", "i64 %base, 0"), ("i64 64, %offset", "i64 62, %offset"))
+    replay("use_number", ("i64 %base, 1", "i64 %base, 0"), ("i64 64, %offset", "i64 62, %offset"))
     replay("unused_response", ("i32 %v, 2", "i32 %v, 1073741824"),
            ("@llvm.umin.i32(i32 %x", "@llvm.umin.i32(i32 poison"))
     root = names["packed_count"]

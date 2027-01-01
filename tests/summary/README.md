@@ -76,7 +76,7 @@ faults and do not establish termination, memory safety, link resolution,
 source correspondence or execution of linked bytes.
 
 The tests include a simultaneous phi swap, widening and narrowing, a
-three-body call chain, nonzero pointer returns, mutually recursive calls
+three-body call chain, numeric and pointer returns, mutually recursive calls
 and stale certificates replayed against altered definitions.
 
 ## Pointer comparisons
@@ -93,6 +93,14 @@ Standalone replay assigns each global name a symbolic nonzero pointer.
 weak reference. The forward checker treats a global as an arbitrary
 defined word. Unsupported pointer expressions, non-integral address
 spaces and explicitly non-64-bit pointer layouts remain open.
+
+For integral casts, a flat pointer has its own numeric address. A symbolic
+allocation uses a runtime base and requires a matching inverse binding.
+Only a range wholly within the flat block can pass unchanged through a
+full-width pointer-to-integer cast. In the opposite direction a small
+integer may recover an allocation with a large packed identifier. The
+test for `nonzero_address` rejects a forged [1, 32] return range and checks
+the same arithmetic on a numeric return in `nonzero_number`.
 
 ## Pointer values across SSA choices
 

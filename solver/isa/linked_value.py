@@ -11,8 +11,10 @@ ROOT = Path(__file__).resolve().parents[2]
 
 def proposal(fn, value, extract, addresses, bias):
     """Select an unambiguous entry statement. Lean checks its position and input."""
+    if value["kind"] == "branch":
+        return
     number = value["value"]
-    if value["kind"] == "tail":
+    if value["kind"] in ("call", "tail"):
         for block, index, ins in extract.instructions(fn):
             if block != "entry" or ins["op"] in ("call_asm", "extram"):
                 return
@@ -21,6 +23,8 @@ def proposal(fn, value, extract, addresses, bias):
                 targets = addresses.get(callee, [])
                 if (ins.get("indirect") or not callee or callee.startswith("llvm.")
                         or len(targets) != 1 or targets[0]["address"] + bias != number):
+                    return
+                if value["kind"] == "call" and ins["args"][:1] != [str(value["rdi"])]:
                     return
                 return dict(index=index, callee=callee)
         return
@@ -69,10 +73,11 @@ def pair(report, addresses, sources):
             definition = stream.getvalue().partition("\ndef asmSites_")[0]
             yield row, unit, name, definition, site
 
-    kinds = {"syscall": "Entry", "ret": "Return", "tail": "Tail"}
+    kinds = {"syscall": "Entry", "ret": "Return", "tail": "Tail", "call": "Call"}
     counts = dict.fromkeys(kinds, 0)
     for batch in cache.shards(candidates(), 48):
-        code = ["import Solver.Certificate.LinkedOperand\nopen Klean.Llvm Solver.Certificate.LinkedValue\n"
+        code = ["import Solver.Certificate.LinkedBranchPair\nopen Klean.Llvm Solver.Certificate.LinkedValue\n"
+                "deriving instance DecidableEq for Klean.Llvm.Val\n"
                 "set_option maxRecDepth 100000\nset_option maxHeartbeats 0\n"]
         for i, (row, _, name, definition, site) in enumerate(batch):
             code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")
@@ -81,8 +86,10 @@ def pair(report, addresses, sources):
             pc, bias = row["address"], report["load_bias"]
             args = f"Input{i}.fn_{extract.lean_symbol(name)} {json.dumps(name)} "
             kind = kinds[obs["kind"]]
-            if kind == "Tail":
+            if kind in ("Tail", "Call"):
                 args += f"{json.dumps(site['callee'])} {site['index']} {pc} {bias} {chunks} {obs['value'] - bias}"
+                if kind == "Call":
+                    args += f" {obs['peak']} {obs['next_pc']} {obs['rdi']}"
             else:
                 if kind == "Entry":
                     args += extract.lean_site(site) + " "

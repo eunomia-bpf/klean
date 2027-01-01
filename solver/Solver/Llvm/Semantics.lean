@@ -88,6 +88,12 @@ structure Rt where
   this oracle supplies one replay outcome. Selector proofs quantify over
   all oracles. The default is only one witness, as for freeze choices. -/
   ptrOrder : IcmpPred → Word → Word → Bool := fun _ _ _ => false
+  /-- Address bindings for integral pointer casts. The default represents
+  only flat words. Symbolic blocks require a matching inverse binding. -/
+  blockBase : Nat → Word := fun _ => 0
+  pointerAt : Word → Word := id
+  /-- Ended stack allocations cannot be written until restarted. -/
+  ended : List Nat := []
   /-- external/call oracle: (callee name, argument words) -> result word -/
   callRet : String → List Word → Option Word := fun _ _ => none
   /-- asm oracle: asm text -> input/output words -/
@@ -676,6 +682,53 @@ def comparePtr (order : IcmpPred → Word → Word → Bool) (pred : IcmpPred) (
   | .int w => compareInt pred (if w == 0 then 32 else w) x y
   | .ptr => comparePtr order pred x y
 
+/-- Convert through the embedding's address map, never by truncating the
+packed allocation ID. A conflicting binding fails closed. -/
+def Rt.address (r : Rt) (p : Word) : Word :=
+  if blockOf p = 0 then ofsOf p else maskU 64 (r.blockBase (blockOf p) + ofsOf p)
+
+def Rt.recover (r : Rt) (a : Word) : Word := if a = 0 then 0 else r.pointerAt a
+
+def castPointer (r : Rt) (toInt : Bool) (w : Nat) : Scalar → Option Scalar
+  | .poison => some .poison
+  | .word x => do
+    if toInt then
+      let a := r.address x
+      guard (r.recover a = x)
+      return .word (maskU w a)
+    let a := maskU 64 (maskU w x)
+    let p := r.recover a
+    guard (r.address p = a)
+    return .word p
+
+theorem castPointer_roundtrip {r : Rt} {p a : Word}
+    (h : castPointer r true 64 (.word p) = some (.word a)) :
+    castPointer r false 64 (.word a) = some (.word p) := by
+  have small : r.address p < 2^64 := by
+    unfold Rt.address
+    split <;> exact Nat.mod_lt _ (by decide)
+  have eq : maskU 64 (r.address p) = r.address p := Nat.mod_eq_of_lt small
+  by_cases inv : r.recover (r.address p) = p
+  · simp [castPointer, guard, eq, inv] at h
+    subst a
+    simp [castPointer, guard, eq, inv]
+  simp [castPointer, guard, inv] at h
+  contradiction
+
+/-- A whole-object lifetime restart clears initialization. After an end
+a private load observes poison, including through aliases. Neither marker
+changes the allocation identity, size or the next allocation number. -/
+def Mem.lifetime (m : Mem) (b : Nat) (start : Bool) : Mem :=
+  { m with blocks := m.blocks.map fun x =>
+    if x.1 == b then
+      let marks := List.replicate x.2.bytes.length (!start)
+      (b, { x.2 with init := marks, poison := marks })
+    else x }
+
+theorem bitcast_payload (bits : Bits) (v : Scalar) :
+    evalZext bits bits false v = v.map (maskU bits) := by
+  cases v <;> simp [evalZext, Scalar.map, maskU]
+
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name
@@ -706,6 +759,15 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         match evalScalar r ty.bits t, evalScalar r ty.bits f with
         | some (.word a), some (.word b) => return bind (.word (if cv != 0 then a else b))
         | a, b => return bind (← if cv != 0 then a else b)
+  | .ptrCast toInt w v =>
+      return bind (← castPointer r toInt w (← evalScalar r (if toInt then 64 else w) v))
+  | .lifetime start bytes ptr =>
+      let p ← evalVal r 64 ptr
+      let b := blockOf p
+      let blk ← r.mem.block? b
+      guard (b ≠ 0 ∧ ofsOf p = 0 ∧ blk.bytes.length = bytes)
+      let active := r.ended.filter (· != b)
+      return { r with mem := r.mem.lifetime b start, ended := if start then active else b :: active }
   | .zext fw tw v nneg => return bind (evalZext fw tw nneg (← evalScalar r fw v))
   | .sext fw tw v => return bind ((← evalScalar r fw v).map (mask tw ∘ signedOf fw))
   | .trunc fw tw v fl => return bind (evalTrunc fw tw fl (← evalScalar r fw v))
@@ -722,6 +784,7 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         else .word (maskU elem.bits v))
   | .store elem ptr value _ =>
       let p ← evalVal r 64 ptr
+      guard (!r.ended.contains (blockOf p))
       let v ← evalScalar r elem.bits value
       let mem ← match v with
         | .word x => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) x

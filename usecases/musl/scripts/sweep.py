@@ -116,9 +116,9 @@ def blocker(fn, key, plans):
         allowed.add("store")
     for _, _, ins in extract.instructions(fn):
         op = ins["op"]
+        if ssa.intrinsic(ins):
+            continue
         if op == "call":
-            if ssa.intrinsic(ins):
-                continue
             return "call " + (ins["callee"] or "<indirect>")
         if op == "call_asm":
             return "asm " + extract.asm_text(ins["site"])
@@ -210,10 +210,10 @@ def summarize_linked(path, build, artifact, commands):
                 raise ValueError("stack pair differs from its SSA image")
 
     observations = [r["boundary"] for r in entries if "boundary" in r]
-    for kind in ("syscall", "ret", "tail"):
+    for kind in ("syscall", "ret", "tail", "call", "branch"):
         receipts = [r for r in observations if r["kind"] == kind and r["residual"] == []]
         if (len(receipts) != report["boundary"][kind]["ClosedForProperty"]
-                or sum("ssa" in r for r in receipts) != report["boundary"]["paired"][kind]):
+                or sum("ssa" in r for r in receipts) != report["boundary"]["paired"].get(kind, 0)):
             raise ValueError("inconsistent boundary receipts")
     if (report["sha256"] != whole.digest(artifact)
             or len({r["address"] for r in entries}) != report["tiers"]["Extracted"]
@@ -244,6 +244,21 @@ def summarize_linked(path, build, artifact, commands):
             name: [dict(address=r["address"], closed=closed(r)) for r in symbols[name]]
             for name in sorted(names)}
     report["assembly_symbols"] = units
+    # Export only local SSA agreements with a checked machine observation.
+    # A call receipt describes the callee entry, never its eventual effects.
+    exports = {}
+    for row in entries:
+        obs = row.get("boundary", {})
+        if obs.get("kind") not in ("call", "syscall") or "ssa" not in obs or obs["residual"]:
+            continue
+        name = obs["ssa"]["name"]
+        if name in exports or name not in row["symbols"]:
+            raise ValueError("ambiguous implementation boundary")
+        resume = row["runtime_pc"] + sum(len(bytes.fromhex(c)) for c in obs["chunks"])
+        if obs.get("next_pc", resume) != resume:
+            raise ValueError("inconsistent continuation")
+        exports[name] = dict(obs, runtime_pc=row["runtime_pc"], next_pc=resume)
+    report["implementation_boundaries"] = exports
     report["receipts_sha256"] = whole.digest(path)
     return report
 

@@ -29,14 +29,15 @@ A caller spills a quadword and makes a call two levels deep. Moving
 its spill one byte across the return slot loses that frame proof.
 Adding a store only to the innermost SSA function removes both caller
 pairs while leaving the binary frames intact. The direct
-jump to the loop still reaches the same entry. A store on one branch,
-a clobbered return slot pointer, a store after a call and an indirect
-jump stay open. A relocation into code fails replay.
-A duplicate source definition prevents pairing. A second fixture checks
-a negative integer return, a direct tail jump and a system entry in both
-ELF formats. Mutating the syscall immediate changes the verified number
-and removes its SSA match. A store or unknown accumulator input blocks
-that proof.
+jump to the loop still reaches the same entry. A conditional branch leading to a store
+retains a first-transfer proof only. A clobbered return slot pointer, a
+store after a call and an indirect jump stay open. A relocation into code
+fails replay. A duplicate source definition prevents pairing. A second
+fixture checks a negative integer return, a direct tail jump, a call
+with a literal first argument and a system entry in both ELF formats.
+Changing the call argument or syscall number changes the verified value
+and removes its SSA match and export. A store or unknown accumulator
+input blocks the system entry proof.
 
 The full command checks the archive before unpacking, configures an
 out-of-tree build with `CC=clang CFLAGS="-g -fno-discard-value-names"` and
@@ -60,18 +61,18 @@ assembly records, per-property receipts and the full gap inventory.
 
 ## Linked bytes
 
-The linked sweep measured **624 LinkedBinaryClosed** among 1,840 distinct
-function entry addresses in `.text`, with **501 SSA pairs**. These are
+The linked sweep measured **1,086 LinkedBinaryClosed** among 1,840 distinct
+function entry addresses in `.text`, with **535 SSA pairs**. These are
 unions across properties. The unmodified shared object has SHA-256
 `cf328dd024800c022991f639ee914b5c3da0cd071dba9d7d851f0a12b899f752`.
 
-Of the 624 entries, **254** have through-return stack-window proofs.
-Another **253** have stack-window proofs that permit a cut before
-SYSCALL. The remaining **117** have only a first-transfer proof for a
-direct jump. The earlier sweep counted 515 entries and 455 pairs.
-Through-return memory coverage rose from 207 to 254 entries and from
-145 to 203 pairs. The stricter proof of unchanged data memory
-through return covers 187 entries.
+The previous sweep counted 624 entries and 501 pairs. The new checks
+add **413 conditional branches** and **49 direct calls** at addresses
+without a prior proof. These observations end at the first transfer.
+The through-return count remains **254**. Another **253** entries have
+stack-window proofs allowing a cut before SYSCALL and **117** have
+only a direct jump proof. The stricter property of unchanged data
+memory through return holds at 187 entries.
 
 ### Through-return frames
 
@@ -99,13 +100,15 @@ The 30 standalone assembly inputs are listed with their object symbols
 in `linked.assembly_symbols`. The same checker closes `__tlsdesc_static`
 as a bounded leaf and `__tlsdesc_dynamic` with pushes. The transfer
 proofs below cover system entry for `__restore_rt`, `__set_thread_area`
-and `__unmapself`, plus the jump in `dlsym`. Copy, fill and execution
-through a syscall handler remain open. Aliases at one address count once.
+and `__unmapself`, plus the jump in `dlsym`. Across the assembly inputs,
+12 distinct symbol addresses have a proof. For `memcpy`, `memmove` and
+`memset`, replay checks both possible next PCs and unchanged data
+memory through the first branch. The copy or fill itself remains open.
+Aliases at one address count once.
 
-The sweep pairs **147** read-only entries with unambiguous emitted SSA
-definitions, including 69 leaves and 78 graphs. Examples include
-`memcmp`, `strcmp`, `strlen` and `wcslen`. Of these pairs, 135 match
-the exact definition digests of the earlier read-only snapshot.
+The sweep pairs **149** read-only entries with unambiguous emitted SSA
+definitions, including 69 leaves and 80 graphs. All 149 definition
+digests also occur in the read-only SSA receipts.
 Each pair proves that a selected CPU step on the SSA side and any
 linked instruction prefix preserve any relation on SSA physical
 memory and ISA data memory. This compares memory
@@ -158,16 +161,13 @@ establish corresponding call sequences, argument values or results.
 | System entry number and continuation | 1,840 | 166 | 166 | 166 | 162 |
 | Direct jump destination and unchanged RSP | 1,840 | 152 | 152 | 152 | 148 |
 | Constant integer return and stack pop | 1,840 | 42 | 42 | 42 | 32 |
+| Conditional successors and stack window | 1,840 | 503 | 503 | 503 | 0 |
+| Direct call, saved continuation, RDI and stack window | 1,840 | 54 | 54 | 54 | 32 |
 
-The 32 return pairs overlap the 147 read-only pairs. Twelve jump
-pairs overlap the 56 additional stack-window pairs. The 162 system
-entry pairs and 136 remaining jump pairs add 298 distinct addresses.
-
-The same ELF pass checks a second property on straight-line sequences.
-The proof fetches each instruction at the current RIP. It constructs
-an execution of exactly the reported length, proves that every finite
-trace is a prefix of it and preserves the ISA data memory at every step.
-The final instruction determines the observation.
+Rows overlap with the frame proofs. The checker fetches each instruction
+at the current RIP and constructs an execution of exactly the reported
+length. The first three rows preserve ISA data memory. The last two
+permit writes inside a checked stack window below the incoming RSP.
 
 - For `SYSCALL`, the event and RAX carry the verified number. With
   EFER.SCE enabled, execution enters kernel mode at LSTAR, RCX holds
@@ -181,24 +181,46 @@ The final instruction determines the observation.
   canonical destination from the signed displacement and preserves
   RSP. Pairing checks the first SSA call in the entry block and its
   named call event against an unambiguous symbol at the destination.
+- For a conditional branch, the proof bounds RIP to the taken target
+  or the fallthrough PC. Neither successor body needs to close.
+- For a direct call, the proof establishes the target PC, the exact
+  continuation on the stack and a constant first integer argument in
+  RDI. Pairing checks the destination symbol and the first operand
+  of the first direct call in the emitted entry block.
 
-The SSA observation is local to the selected statement. Argument
-equivalence, reachability of the SSA site, execution after a transfer
+The SSA observation is local to the selected statement. Reachability of
+the SSA site, agreement on other arguments, execution after the transfer
 and handler behavior remain open. The separate inline-assembly ledger
 below measures full site contracts and receives no credit for a number
 match alone.
 
 `linked.json` stores the original frame counts under `tiers` and the
-three first-transfer counts under `boundary`. The `frame` section
+five first-transfer counts under `boundary`. The `frame` section
 separates `through_return` and `syscall_cut`. Frame nodes record
 the PC, unsigned modular offset from entry RSP, live slot offsets
 and return words, and the fetched bytes. The SSA image lists the
 definition digests and symbolic dependency indices.
-Each boundary receipt lists
-the exact instruction slices. Its value is the runtime destination PC
-for a tail jump and the accumulator value otherwise. `LinkedBinaryClosed`
-counts distinct addresses with any of these proofs. `paired_entries`
-counts addresses with at least one corresponding SSA observation.
+Each boundary receipt lists the exact instruction slices. Its `value`
+is the runtime target PC for jumps, branches and calls, or the accumulator
+for returns and syscalls. For branches and calls, `next_pc` is the
+fallthrough or continuation. `LinkedBinaryClosed` counts distinct
+addresses with any of these proofs. `paired_entries` counts addresses
+with at least one corresponding SSA observation.
+
+The sweep exports paired calls and system entries by symbol in
+`summary.json` under `linked.implementation_boundaries`. Use the parent
+ELF digest, load bias and receipt digest to identify the replay.
+Each entry includes the runtime PC, continuation, instruction slices,
+SSA unit, definition digest, site and theorem. A call also includes
+the stack window and RDI. Symbol attribution is external to the proof.
+
+The 194 exports include 162 system entries and 32 direct calls.
+For `_Exit`, replay checks system entry 231 (`exit_group`). For `write`,
+it checks a direct call to `__syscall_cp` with RDI equal to 1 and a
+16-byte stack window. This establishes the request at the helper
+boundary. Execution of the helper, the kernel write and observable
+output remain open. A downstream replay must check its own linked
+bytes and symbol bindings, which can differ in a static executable.
 
 ### Replaying the linked image
 
@@ -212,7 +234,13 @@ objdump and the built solver. Omit both snapshot options for binary-only checks.
 ```
 
 The same command accepts a freestanding x86-64 ET_EXEC with bias zero.
-The runtime reader uses PT_LOAD and PT_DYNAMIC. It checked that 65
+A separate binary-only sample of a Linux 7.4 ELF used every 236th
+entry in ascending address order, starting with the first and stopping
+at 64 of the 15,116 addresses. The same checker closed 33 entries,
+including 22 conditional transfers and 14 through-return stack windows.
+These counts overlap and apply only to that sample.
+
+The runtime reader uses PT_LOAD and PT_DYNAMIC. For libc it checked that 65
 relative, 15 global-data and 6 jump-slot relocations avoid executable
 bytes. Their values can vary arbitrarily. This proves no resolution
 policy for a dynamic linker. The proof does not follow PLT calls.
@@ -236,10 +264,20 @@ Concurrent code patching is outside the execution semantics.
 
 ## Forward SSA replay
 
-The SSA and gap tables below record the reference run before support
-for direct scalar intrinsics in the read-only and access-order checkers
-and in the reference step-bound search. Forward ranking already handled
-these calls. Defined-store search still excludes them.
+The forward and reference searches used the same pinned IR snapshot.
+The extractor recognized 816 lifetime starts and 861 ends for direct
+whole-object stack allocations. An end marks the private block as
+poisoned and prevents private writes. A restart clears initialization.
+Nine starts and nine ends outside the fragment remain calls. Shared
+accesses still use the hardware interface. These results do not prove
+lifetime safety or that a stack address never escapes.
+
+On this layout, 939 pointer-to-integer and 169 integer-to-pointer casts
+use an address map with checked inverse bindings. A successful full-width
+round trip preserves allocation and offset. Smaller integers retain the
+low address bits. The search makes no range inference from a packed
+block identifier. It also recognizes 407 equal-width scalar bitcasts
+that preserve payload and poison. Six unsupported bitcasts remain open.
 
 ```sh
 .lake/build/bin/klean-solve flow --work-dir "$target/replay/ir" \
@@ -258,15 +296,16 @@ credit. Ranking covers acyclic graphs and internal scalar intrinsics.
 
 | Forward property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 |---|---:|---:|---:|---:|
-| Defined selectors | 1,843 | 15 | 15 | 15 |
-| Defined shared stores | 1,843 | 19 | 19 | 19 |
+| Defined selectors | 1,843 | 103 | 103 | 103 |
+| Defined shared stores | 1,843 | 18 | 18 | 18 |
 | No read after write | 1,843 | 30 | 30 | 30 |
-| Step bound | 1,843 | 240 | 240 | 240 |
+| Step bound | 1,843 | 244 | 244 | 244 |
 
-These are separate searches over the same emitted SSA. The forward
-receipts include all 225 earlier step bounds plus 15 more. Compare
-`cutpoints.jsonl` by source unit and function. Counts overlap both
-within and across the tables.
+Compared with the previous published forward run, selector closure
+rose from 15 to 103 and step bounds from 240 to 244. Defined stores
+fell from 19 to 18. Pointer conversions no longer inherit a definite
+word from integer truncation. The tables include changes to the
+underlying searches since that run. Counts overlap across properties.
 
 ## Whole-build reference search
 
@@ -281,13 +320,14 @@ Aliases do not count as additional definitions.
 | Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 |---|---:|---:|---:|---:|
 | Resource balance | 1,843 | 425 | 425 | 0 |
-| Read-only execution | 1,843 | 180 | 180 | 180 |
-| Step bound | 1,843 | 225 | 225 | 225 |
+| Read-only execution | 1,843 | 199 | 199 | 199 |
+| Step bound | 1,843 | 244 | 244 | 244 |
 | Defined shared stores | 1,843 | 42 | 42 | 18 |
 | No read after write | 1,843 | 30 | 30 | 30 |
 | Inline assembly sites (Ubuntu Clang 19.1.7 replay) | 914 | 661 | 34 | 0 |
 | Fixed buffer bounds | 4 | 4 | 0 | 0 |
 
+The resource and inline assembly rows retain the earlier measurements.
 Rows overlap. Each SSA property is checked against the emitted function on
 `Klean.Llvm.Effect.Hardware.machine`. Closure here covers that property at
 LLVM level only. Equivalence of the emitted SSA to the linked ELF and correctness of the C
@@ -332,23 +372,23 @@ checked receipts with outstanding assumptions.
 
 | Gap | Defined shared stores | No read after write |
 |---|---:|---:|
-| Call or external effect | 1,553 | 1,553 |
-| No store | 207 | 207 |
+| Call or external effect | 1,553 | 1,536 |
+| No store | 207 | 216 |
 | No load | — | 28 |
 | Store source or shape | 38 | — |
-| Access order or control flow | — | 22 |
+| Access order or control flow | — | 30 |
 | SSA emission | 3 | 3 |
 | Residual load contract | 24 | 0 |
 | Total open | 1,825 | 1,813 |
 
-Step bounds remain open for 1,618 functions. The search accepts scalar
+Step bounds remain open for 1,599 functions. The search accepts scalar
 stores and needs an acyclic control-flow graph. Its three largest gaps
-are `call llvm.lifetime.start.p0` (336), `ptrtoint` (201) and `bitcast`
-(101). See `step-bounds-gaps.jsonl` for the full inventory.
+are `asm syscall` (212), `asm mov %fs:0,$0` (67) and control flow (46).
+See `step-bounds-gaps.jsonl` for the full inventory.
 
 ### Top ten read-only gaps
 
-For each of the 1,663 functions without a read-only receipt, count the
+For each of the 1,644 functions without a read-only receipt, count the
 first operation outside the search fragment in printed IR order. Calls
 are grouped by callee and inline assembly by template. A store may be
 intentional. These counts measure search coverage and imply no defect.
@@ -357,13 +397,18 @@ and `read-only-gaps.jsonl` for all groups and function identities.
 
 | First gap | Functions |
 |---|---:|
-| `call llvm.lifetime.start.p0` | 328 |
-| `ptrtoint` | 192 |
-| `store` | 148 |
-| `bitcast` | 100 |
-| `asm syscall` | 68 |
-| `asm mov %fs:0,$0` | 54 |
-| `call ___errno_location` | 28 |
+| `store` | 257 |
+| `asm syscall` | 205 |
+| `asm mov %fs:0,$0` | 59 |
+| `call llvm.memset.p0.i64` | 43 |
+| `call ___errno_location` | 37 |
+| `call llvm.va_start.p0` | 36 |
+| `call llvm.fabs.f32` | 32 |
+| `call __syscall_cp` | 30 |
 | `asm lock ; cmpxchg $3, $1` | 22 |
 | `call __lock` | 22 |
-| `call __lockfile` | 18 |
+
+The former first gaps for lifetime starts, pointer-to-integer casts and
+bitcasts went from 328, 192 and 100 to 1, 0 and 1. Most of the affected
+functions now reach another gap. The reference checks closed 19 more
+read-only properties and 19 more step bounds than the earlier run.

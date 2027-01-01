@@ -35,7 +35,7 @@ def ssa_body(fn, layout, edges):
     """Use the scalar emitter for all properties, retaining symbolic imports."""
     ops = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv",
            "urem", "srem", "icmp", "select", "zext", "sext", "trunc", "gep", "load",
-           "alloca", "phi", "freeze", "call", "extractvalue", "ptrtoint", "inttoptr", "store"}
+           "alloca", "phi", "freeze", "call", "extractvalue", "ptrtoint", "inttoptr", "bitcast", "store"}
     blocks = fn["blocks"]
     if not blocks or blocks[0][0] != "entry":
         return None

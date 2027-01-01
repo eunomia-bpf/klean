@@ -137,8 +137,12 @@ unknown_target:
         subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", mode,
                         "-Wl,-Bsymbolic,-e,read_slot", src, "-o", image], check=True)
         result = replay(bias)
-        assert result["LinkedBinaryClosed"] == 5
-        assert summarize_linked(report, root, image, [])["LinkedBinaryClosed"] == 5
+        assert result["LinkedBinaryClosed"] == 6
+        assert result["boundary"]["branch"]["ClosedForProperty"] == 2
+        split, = [r for r in result["entries"] if "bad_branch" in r["symbols"]]
+        assert "frame" not in split and split["boundary"]["kind"] == "branch"
+        assert split["boundary"]["next_pc"] + 1 == split["boundary"]["value"]
+        assert summarize_linked(report, root, image, [])["LinkedBinaryClosed"] == 6
         outer, = [r for r in result["entries"] if "outer_scan" in r["symbols"]]
         assert outer["frame"]["call_depth"] == 2 and outer["frame"]["peak"] == 48
         assert result["frame"]["nested_callers"] == 1 and not outer["frame"]["syscall_cut"]
@@ -181,12 +185,12 @@ unknown_target:
         assert raw.count(body) == 1
         # Reverse the MOV direction, preserving the symbol and extent.
         image.write_bytes(raw.replace(body, body.replace(b"\x8b", b"\x89")))
-        assert replay(bias)["LinkedBinaryClosed"] == 4
+        assert replay(bias)["LinkedBinaryClosed"] == 5
         spill = bytes.fromhex("4889742408")
         assert raw.count(spill) == 1
         # The last byte now overlaps the incoming return address.
         image.write_bytes(raw.replace(spill, bytes.fromhex("4889742411")))
-        assert replay(bias)["LinkedBinaryClosed"] == 4
+        assert replay(bias)["LinkedBinaryClosed"] == 5
         # Changing the loop load to a store invalidates all dependent graphs,
         # even when the transfer and caller instructions stay unchanged.
         load = bytes.fromhex("0fb607")
@@ -195,7 +199,7 @@ unknown_target:
         changed = replay(bias)
         assert changed["tiers"]["ClosedForProperty"] == 1
         # A transfer to the callee entry still holds independently of its body.
-        assert changed["LinkedBinaryClosed"] == 2 and changed["boundary"]["tail"]["ClosedForProperty"] == 1
+        assert changed["LinkedBinaryClosed"] == 4 and changed["boundary"]["tail"]["ClosedForProperty"] == 1
 
     # Keep all linked bytes intact. A store in the innermost SSA body
     # invalidates both callers' joint memory proofs.
@@ -220,6 +224,7 @@ long transfer(int x) {
 int answer(void) { return -7; }
 extern long destination(long);
 long forward(int x) { return destination(x); }
+long invoke(void) { return destination(27) + 3; }
 """)
     asm = root / "value.s"
     asm.write_text("""
@@ -257,7 +262,19 @@ cleared:
                         "--load-bias", str(bias), "--ssa-dir", ir, "--json", report], check=True)
         result = json.loads(report.read_text())
         by_name = {r["symbols"][0]: r for r in result["entries"]}
-        assert result["LinkedBinaryClosed"] == 5 and len(by_name) == 7
+        assert result["LinkedBinaryClosed"] == 6 and len(by_name) == 8
+        call = by_name["invoke"]["boundary"]
+        assert call["kind"] == "call" and call["value"] == by_name["destination"]["address"] + bias
+        assert call["peak"] == 16 and call["next_pc"] > by_name["invoke"]["runtime_pc"]
+        assert (call["rdi"] == 27) == ("ssa" in call)
+        exports = summarize_linked(report, root, image, [])["implementation_boundaries"]
+        assert ("invoke" in exports) == (call["rdi"] == 27)
+        assert ("transfer" in exports) == (by_name["transfer"]["boundary"]["value"] == 12345)
+        if "invoke" in exports:
+            assert exports["invoke"]["ssa"]["site"]["callee"] == "destination"
+        if "transfer" in exports:
+            assert exports["transfer"]["kind"] == "syscall"
+            assert exports["transfer"]["next_pc"] > by_name["transfer"]["runtime_pc"]
         assert by_name["unfixed"]["frame"]["syscall_cut"]
         assert "frame" not in by_name["spill"]
         forward = by_name["forward"]["boundary"]
@@ -275,7 +292,7 @@ cleared:
         subprocess.run([*cc, "-nostdlib", mode, "-Wl,-e,transfer", source, asm, "-o", image], check=True)
         result, entry = replay(bias)
         assert entry["value"] == 12345 and entry["ssa"]["site"]["text"] == "syscall"
-        assert result["paired_entries"] == 3
+        assert result["paired_entries"] == 4
         # A changed immediate still proves the binary property but loses SSA agreement.
         raw = image.read_bytes()
         body = bytes.fromhex("".join(entry["chunks"]))
@@ -283,7 +300,12 @@ cleared:
         image.write_bytes(raw.replace(body, body.replace(b"\x39\x30", b"\x38\x30")))
         result, entry = replay(bias)
         assert entry["value"] == 12344 and "ssa" not in entry
-        assert result["paired_entries"] == 2
+        assert result["paired_entries"] == 3
+        literal = bytes.fromhex("bf1b000000")
+        assert raw.count(literal) == 1
+        image.write_bytes(raw.replace(literal, bytes.fromhex("bf1c000000")))
+        changed, _ = replay(bias)
+        assert changed["paired_entries"] == 3 and changed["boundary"]["paired"]["call"] == 0
 
 
 def main():

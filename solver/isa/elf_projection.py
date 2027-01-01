@@ -39,7 +39,7 @@ def entries(path):
 # File paths and symbol strings do not enter the generated declarations.
 # Search only selects which concrete byte lists to send to the kernel.
 DRIVER = r"""
-import Solver.Certificate.LinkedStack
+import Solver.Certificate.LinkedBranch
 import Solver.Certificate.LinkedValue
 import Solver.AxiomGate
 open Lean Elab Command Solver.Certificate.LinkedImage Solver.Certificate.LinkedLeaf
@@ -83,8 +83,24 @@ run_cmd do
   let starts := entries.foldl (fun set pair => set.insert (pair.1 + bias)) (∅ : Std.HashSet Nat)
   let mut values := 0
   let mut frames := 0
+  let mut transfers := 0
   for (addr, extent) in entries do
     let pc := addr + bias
+    if let some (peak, r, chunks) := Solver.Certificate.LinkedBranch.discover l width pc extent then
+      let data := chunks.map (·.map UInt8.toNat)
+      let name := Name.mkSimple s!"transfer_{transfers}"
+      let id := mkIdent name
+      let (kind, dst, nextPC, arg, term) ← match r with
+        | .branch a b => pure ("branch", a, b, 0, ←
+            `(Solver.Certificate.LinkedBranch.Result.branch $(quote a) $(quote b)))
+        | .call a b v => pure ("call", a, b, v, ←
+            `(Solver.Certificate.LinkedBranch.Result.call $(quote a) $(quote b) $(quote v)))
+      elabCommand (← `(theorem $id : Solver.Certificate.LinkedBranch.Verified $(quote addr) $(quote bias)
+        (Values.chunksOf $(quote data)) $(quote peak) $term :=
+        Solver.Certificate.LinkedBranch.verified (by decide +kernel)))
+      unless Klean.constantOk (← getEnv) name do throwError "transfer certificate audit failed"
+      IO.println s!"transfer {addr} {kind} {peak} {dst} {nextPC} {arg} {data}"
+      transfers := transfers + 1
     if let some (peak, trap, g) := Solver.Certificate.LinkedStack.discover l width pc extent widths.size then
       let rows := Solver.Certificate.LinkedStack.rowsOf g
       let name := Name.mkSimple s!"frame_{frames}"
@@ -129,7 +145,7 @@ run_cmd do
       IO.println s!"graph {addr} {stack} {data}"
     unless Klean.constantOk (← getEnv) name do throwError "certificate audit failed"
     count := count + 1
-  IO.println s!"checked {count} {values} {frames}"
+  IO.println s!"checked {count} {values} {frames} {transfers}"
 """
 
 
@@ -168,7 +184,7 @@ def replay(path, bias=0):
                          text=True, stdout=subprocess.PIPE, env=dict(os.environ, KLEAN_ELF=str(path)))
     if run.returncode:
         raise ValueError(run.stdout[-3000:])
-    slots = count = values = frames = None
+    slots = count = values = frames = transfers = None
     framed = set()
     observed = set()
     closed = set()
@@ -212,6 +228,20 @@ def replay(path, bias=0):
             rows[pc].update(runtime_pc=pc + bias, boundary=dict(
                 kind=kind, value=int(number), residual=[], chunks=[bs.hex() for bs in chunks]))
             observed.add(pc)
+        elif tag == "transfer":
+            addr, kind, peak, dst, resume, arg, data = value.split(" ", 6)
+            pc = int(addr)
+            chunks = [bytes(bs) for bs in json.loads(data)]
+            length = sum(map(len, chunks))
+            if (pc in observed or kind not in {"branch", "call"}
+                    or not 0 < length <= rows[pc]["extent"] or int(resume) != pc + bias + length):
+                raise ValueError("inconsistent transfer receipt")
+            boundary = dict(kind=kind, peak=int(peak), value=int(dst), next_pc=int(resume),
+                            residual=[], chunks=[bs.hex() for bs in chunks])
+            if kind == "call":
+                boundary["rdi"] = int(arg)
+            rows[pc].update(runtime_pc=pc + bias, boundary=boundary)
+            observed.add(pc)
         elif tag == "frame":
             addr, peak, trap, data = value.split(" ", 3)
             pc = int(addr)
@@ -232,8 +262,9 @@ def replay(path, bias=0):
                 call_depth=max(len(r["saved"]) for r in graph)))
             framed.add(pc)
         elif tag == "checked":
-            count, values, frames = map(int, value.split())
-    if (count != len(closed) or values != len(observed) or frames != len(framed) or slots is None
+            count, values, frames, transfers = map(int, value.split())
+    if (count != len(closed) or transfers is None or values + transfers != len(observed)
+            or frames != len(framed) or slots is None
             or sha256(path.read_bytes()).hexdigest() != digest):
         raise ValueError("incomplete replay or changed ELF")
 
@@ -245,6 +276,13 @@ def replay(path, bias=0):
                     property="exact trace and unchanged memory with constant RAX at SYSCALL or RET, or fixed tail RIP")
     for kind in ("syscall", "ret", "tail"):
         boundary[kind] = tiers(sum(rows[pc]["boundary"]["kind"] == kind for pc in observed))
+    boundary["transfer_theorem"] = "Solver.Certificate.LinkedBranch.verified"
+    boundary["transfer_property"] = ("stack confinement through first conditional branch with both PCs, "
+                                     "or direct call with exact RDI, saved continuation and target")
+    for kind in ("branch", "call"):
+        boundary[kind] = tiers(sum(rows[pc]["boundary"]["kind"] == kind for pc in observed))
+    if sum(boundary[k]["ClosedForProperty"] for k in ("branch", "call")) != transfers:
+        raise ValueError("inconsistent transfer count")
     proofs = [rows[pc]["frame"] for pc in framed]
     frame = dict(theorem="Solver.Certificate.LinkedStack.verified",
                  property="data unchanged outside the reported window below entry RSP",

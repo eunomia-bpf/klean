@@ -130,9 +130,16 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                     read(env, arg, width) for arg in ins["args"]):
                 return WORD
     if "pointer_bits" in ins:
-        src, dst = (int(extract.iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))
-        value = read(env, ins["v"], src)
-        return value and value.clip(src).clip(dst)
+        to_int = op == "ptrtoint"
+        value = read(env, ins["v"], 64 if to_int else int(extract.iw(ins["from"])))
+        if not to_int or value is None:
+            return value and WORD
+        flat = value.hi is not None and value.hi < 1 << 64
+        return (value if flat else WORD).clip(int(extract.iw(ins["to"])))
+    if "payload_bits" in ins:
+        width = ins["payload_bits"]
+        value = read(env, ins["v"], width)
+        return value and value.clip(width)
     if op == "phi":
         return read(snapshot, incoming(ins, pred, slot), int(extract.iw(ins["ty"])))
     if op in SCALAR:

@@ -510,6 +510,12 @@ def parse_call(body, result, op):
                     and all(re.fullmatch(rf"i{bits}\s+(?:%{SYMBOL}|-?\d+|poison|true|false)", a)
                             for a in inputs)):
                 call["checked"] = (arithmetic, sign == "s", bits)
+        if (op == "call" and result is None and body[:match.start()].strip() == "void"
+                and not body[end + 1:].strip() and len(inputs) == 2
+                and re.fullmatch(r"@llvm\.lifetime\.(start|end)\.p0", operand)
+                and (size := re.fullmatch(r"i64 (\d+)", inputs[0]))
+                and (ptr := re.fullmatch(rf"ptr (?:nonnull )?(%{SYMBOL})", inputs[1]))):
+            call["marker"] = (operand == "@llvm.lifetime.start.p0", int(size[1]), ptr[1])
         return call
     return {"result": result, "op": "extram", "raw": body}
 
@@ -714,6 +720,10 @@ def parse_one_insn(text, triple="", *, abi=None):
             return {"result": result, "op": "extram", "raw": s[:200]}
         v = flow_operand(mto.group(1), abi, ty1)
         ty2, k = read_ty(mto.group(2), 0)
+        if kw in ("ptrtoint", "inttoptr", "bitcast"):
+            if mto.group(2)[k:].strip() or (v != mto.group(1) and not (
+                    kw == "ptrtoint" and pointer_operand(ty1, mto.group(1)) is not None)):
+                return {"result": result, "op": "extram", "raw": s}
         cast = {"result": result, "op": kw, "from": ty1, "to": ty2, "v": v}
         if flags:
             cast["flags"] = flags
@@ -1443,6 +1453,35 @@ def declaration_tags(text):
     return result
 
 
+FLOAT_BITS = {"half": 16, "float": 32, "double": 64, "x86_fp80": 80, "fp128": 128}
+
+
+def payload_bits(ty):
+    return int(ty[1:]) if re.fullmatch(r"i[1-9]\d*", ty) else FLOAT_BITS.get(ty)
+
+
+def bind_lifetimes(blocks, abi):
+    """Accept fixed whole-object markers only. Keep the original call inventory."""
+    allocations = {}
+    for _, block in blocks:
+        for ins in block:
+            if ins["op"] != "alloca":
+                continue
+            raw = ins["raw"][len("alloca "):]
+            ty, end = read_ty(raw, 0)
+            if (re.fullmatch(r"(?:, align \d+)?", raw[end:])
+                    and (layout := abi.layout(ty)) and layout["size_bits"] % 8 == 0):
+                allocations[ins["result"]] = (ins, layout["size_bits"] // 8)
+    for _, block in blocks:
+        for ins in block:
+            if "marker" not in ins:
+                continue
+            start, size, ptr = ins["marker"]
+            if ptr in allocations and size == allocations[ptr][1]:
+                allocations[ptr][0]["alloc_bytes"] = size
+                ins["lifetime"] = (start, size, ptr)
+
+
 def iter_functions(text, *, asm_rules=None):
     """Yield one function at a time for streaming exports."""
     target = TRIPLE.search(text)
@@ -1476,6 +1515,8 @@ def iter_functions(text, *, asm_rules=None):
             if j == n:
                 raise ValueError(f"unterminated LLVM function: {name}")
             blocks = parse_fn_body(body, triple, callees, abi=abi)
+            if abi.available and abi.pointers[0][0] == 64 and 0 not in abi.non_integral:
+                bind_lifetimes(blocks, abi)
             for _, block in blocks:
                 for ins in block:
                     if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
@@ -1494,11 +1535,18 @@ def iter_functions(text, *, asm_rules=None):
                         space = int(ptr[1] or 0)
                         if not integral_pointer(abi, space):
                             ins["unsupported_ptr_layout"] = True
+                    if ins["op"] == "bitcast":
+                        width = payload_bits(ins["from"])
+                        if (width and width == payload_bits(ins["to"])
+                                and (re.fullmatch(rf"%{SYMBOL}|poison|undef", ins["v"])
+                                     or (ins["from"].startswith("i") and re.fullmatch(r"-?\d+", ins["v"])))):
+                            ins["payload_bits"] = width
                     if ins["op"] in ("ptrtoint", "inttoptr") and abi.available:
                         ptr, integer = ((ins["from"], ins["to"]) if ins["op"] == "ptrtoint"
                                         else (ins["to"], ins["from"]))
                         if (ptr == "ptr" and abi.pointers[0][0] == 64 and 0 not in abi.non_integral
-                                and re.fullmatch(r"i[1-9]\d*", integer) and int(integer[1:]) <= 64):
+                                and re.fullmatch(r"i[1-9]\d*", integer) and int(integer[1:]) <= 64
+                                and re.fullmatch(rf"[%@]{SYMBOL}|poison|undef|null|true|false|-?\d+", ins["v"])):
                             ins["pointer_bits"] = 64
             # parameters: name list and types
             ptypes = []
@@ -1575,7 +1623,8 @@ def canon_fn(fn):
 
 def canon_insn(ins, norm):
     op = ins.get("op")
-    if ("pointer_bits" in ins or "stride_bytes" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
+    if ("alloc_bytes" in ins or "lifetime" in ins or "payload_bits" in ins
+            or "pointer_bits" in ins or "stride_bytes" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
             or (op == "extractvalue" and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
@@ -1643,6 +1692,8 @@ def lean_ty(x):
     if x is None:
         return "Ty.void"
     x = str(x).strip()
+    if x in FLOAT_BITS:
+        return f"(Ty.i {FLOAT_BITS[x]})"
     if x == "ptr":
         return "Ty.ptr"
     if x == "void":
@@ -1778,10 +1829,16 @@ def emit_insn(ins, entry_slot=None):
             flags = ", ".join(f"{k} := true" for k in ("nsw", "nuw") if ins["flags"].get(k))
             body += f" {{ {flags} }}"
     elif "pointer_bits" in ins:
-        # The scalar evaluator represents integral pointers as packed words.
-        src, dst = (int(iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))
-        cast = "trunc" if src > dst else "zext"
-        body = f"Instr.{cast} {src} {dst} {lean_val(ins['v'], src)}"
+        to_int = op == "ptrtoint"
+        width = iw(ins["to" if to_int else "from"])
+        body = (f"Instr.ptrCast {str(to_int).lower()} {width} "
+                f"{lean_val(ins['v'], 64 if to_int else width)}")
+    elif "payload_bits" in ins:
+        width = ins["payload_bits"]
+        body = f"Instr.bitcast {width} {lean_val(ins['v'], width)}"
+    elif "lifetime" in ins:
+        start, size, ptr = ins["lifetime"]
+        body = f"Instr.lifetime {str(start).lower()} {size} {lean_val(ptr)}"
     elif op == "gep" and "stride_bytes" in ins:
         ty, idx = ins["steps"][0]
         body = (f"Instr.gep (Ty.arr {ins['stride_bytes']} (Ty.i 8)) {lean_val(ins['base'])} "
@@ -1814,6 +1871,8 @@ def emit_insn(ins, entry_slot=None):
         else:
             ty, value, ptr = "i64", "undef", "undef"
         body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
+    elif "alloc_bytes" in ins:
+        body = f"Instr.alloca (Ty.arr {ins['alloc_bytes']} (Ty.i 8)) none"
     elif op == "alloca":
         raw = ins.get("raw", "")
         m = re.match(r"^alloca(?:\s+inalloca)?\s+(i[0-9]+|ptr|\{[^}]*\}|\[[^\]]*\])", raw)

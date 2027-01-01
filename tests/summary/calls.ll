@@ -123,8 +123,8 @@ b:
   ret i32 2
 }
 
-; A nonzero packed pointer survives the response conversion. This fact
-; alone gives no permission to dereference it.
+; The numeric address is in [1,32]. Its recovered block and offset
+; need not lie in that interval, even on a successful cast.
 define internal ptr @nonzero_address(i64 %x) {
 entry:
   %offset = and i64 %x, 63
@@ -139,6 +139,28 @@ define i64 @use_address(i64 %x) {
 entry:
   %p = call ptr @nonzero_address(i64 %x)
   %n = ptrtoint ptr %p to i64
+  %r = urem i64 %x, %n
+  %test = icmp ne i64 %r, 0
+  br i1 %test, label %a, label %b
+a:
+  ret i64 %r
+b:
+  ret i64 %n
+}
+
+; Control case with the same arithmetic and a numeric response.
+define internal i64 @nonzero_number(i64 %x) {
+entry:
+  %offset = and i64 %x, 63
+  %address = sub nuw nsw i64 64, %offset
+  %base = and i64 %address, 31
+  %positive = add nuw nsw i64 %base, 1
+  ret i64 %positive
+}
+
+define i64 @use_number(i64 %x) {
+entry:
+  %n = call i64 @nonzero_number(i64 %x)
   %r = urem i64 %x, %n
   %test = icmp ne i64 %r, 0
   br i1 %test, label %a, label %b

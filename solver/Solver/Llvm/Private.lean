@@ -387,6 +387,15 @@ private theorem keeps_bind {α m} {o : Option α} {f : α → Option Rt} (h : �
   obtain ⟨a, -, e⟩ := Option.bind_eq_some_iff.mp e
   exact h a t e
 
+theorem Mem.lifetime_wf {m : Mem} (wf : m.Wf) (b : Nat) (start : Bool) :
+    (m.lifetime b start).Wf := by
+  intro x hx
+  obtain ⟨y, mem, rfl⟩ := List.mem_map.mp hx
+  split
+  · rename_i eq
+    simpa [Mem.lifetime, ← beq_iff_eq.mp eq] using (wf y mem).2.2
+  · exact wf y mem
+
 /-- Every instruction keeps memory well formed and never reissues a block. -/
 theorem applyInstr_wf {r t : Rt} {name i} (wf : r.mem.Wf) (h : applyInstr r name i = some t) :
     t.mem.Wf ∧ r.mem.next ≤ t.mem.next := by
@@ -395,9 +404,14 @@ theorem applyInstr_wf {r t : Rt} {name i} (wf : r.mem.Wf) (h : applyInstr r name
   have bound : ∀ (u : Rt) (x : Scalar), (u.bindResult name x).mem = u.mem := by
     intro u x; cases name <;> rfl
   cases i with
+  | lifetime start bytes ptr =>
+    simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
+      Option.some.injEq] at h
+    obtain ⟨_, _, _, _, _, _, rfl⟩ := h
+    exact ⟨Mem.lifetime_wf wf _ _, Nat.le_refl _⟩
   | store elem ptr value align =>
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff] at h
-    obtain ⟨p, -, x, -, h⟩ := h
+    obtain ⟨p, -, _, _, x, -, h⟩ := h
     cases x <;> simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at h
     all_goals
       obtain ⟨mem, write, rfl⟩ := h
@@ -457,7 +471,7 @@ theorem store_writes {r t : Rt} {name elem ptr value align p}
       t = { r with mem } := by
   simp only [applyInstr, addr, Option.bind_eq_bind, Option.bind_some,
     Option.bind_eq_some_iff] at store
-  obtain ⟨x, -, h⟩ := store
+  obtain ⟨_, _, x, -, h⟩ := store
   cases x <;> simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at h
   all_goals
     obtain ⟨mem, write, rfl⟩ := h
@@ -473,7 +487,7 @@ theorem load_after_store {r t : Rt} {name name' elem ptr ptr' value align align'
       some (t.bindResult name' (.word (maskU elem.bits x))) := by
   simp only [applyInstr, addr, data, Option.bind_eq_bind, Option.bind_some,
     Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at store
-  obtain ⟨mem, write, rfl⟩ := store
+  obtain ⟨_, _, mem, write, rfl⟩ := store
   have loaded := Mem.loadLE_storeLE_same wf write
   have clean : mem.hasPoison (blockOf p) (ofsOf p) (typeSize elem) = false := by
     by_cases width : 0 < typeSize elem
@@ -494,7 +508,7 @@ theorem load_after_poison {r t : Rt} {name name' elem ptr ptr' value align align
     applyInstr t name' (.load elem ptr' align') = some (t.bindResult name' .poison) := by
   simp only [applyInstr, addr, data, Option.bind_eq_bind, Option.bind_some,
     Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at store
-  obtain ⟨mem, write, rfl⟩ := store
+  obtain ⟨_, _, mem, write, rfl⟩ := store
   simp [applyInstr, same, Mem.loadLE_storeLE_same wf write,
     Mem.hasPoison_storeLE_same wf width write]
 

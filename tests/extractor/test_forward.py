@@ -102,9 +102,39 @@ read:
         body = "  %a = ptrtoint ptr %p to i32\n  ret void"
         def emit(layout):
             return extract.emit_insn(function(body, layout)["blocks"][0][1][0])
-        self.assertIn("Instr.trunc 64 32", emit("e-p:64:64"))
+        self.assertIn("Instr.ptrCast true 32", emit("e-p:64:64"))
         for layout in ("e-p:32:32", "e-p:64:64-ni:0"):
             self.assertIn("Instr.extram", emit(layout))
+
+    def test_whole_object_markers(self):
+        body = """  %slot = alloca %pair, align 8
+  call void @llvm.lifetime.start.p0(i64 16, ptr nonnull %slot)
+  call void @llvm.lifetime.end.p0(i64 16, ptr %slot)
+  ret void"""
+        slot, start, end, _ = function(body)["blocks"][0][1]
+        self.assertIn("Ty.arr 16", extract.emit_insn(slot))
+        self.assertIn("Instr.lifetime true 16", extract.emit_insn(start))
+        self.assertIn("Instr.lifetime false 16", extract.emit_insn(end))
+        self.assertTrue(forward.intrinsic(start))
+        self.assertEqual(start["callee"], "llvm.lifetime.start.p0")
+        for variant in (body.replace("16,", "8,"), body.replace("16,", "-1,"),
+                        body.replace("nonnull %slot", "%p"), body.replace("p0(", "p1("),
+                        body.replace("align 8", "i32 2, align 8"),
+                        body.replace("ptr nonnull %slot)", 'ptr %slot) [ "tag"() ]')):
+            ins = function(variant)["blocks"][0][1][1]
+            self.assertFalse(forward.intrinsic(ins))
+            self.assertIn("Instr.call", extract.emit_insn(ins))
+
+    def test_cast_payload(self):
+        def emit(expr):
+            return extract.emit_insn(function(f"  %x = {expr}\n  ret void")["blocks"][0][1][0])
+        self.assertIn("Instr.ptrCast false 8 (Val.int 8 (-1))", emit("inttoptr i8 -1 to ptr"))
+        self.assertIn("Instr.bitcast 64", emit("bitcast i64 %n to double"))
+        self.assertIn("Instr.bitcast 32 Val.poison", emit("bitcast float poison to i32"))
+        for bad in ("bitcast float 1.0 to i32", "bitcast double %n to i32",
+                    "bitcast <2 x i32> %n to i64", "inttoptr i128 %n to ptr",
+                    "ptrtoint ptr addrspace(1) %p to i64"):
+            self.assertIn("Instr.extram", emit(bad))
 
     def test_outer_stride(self):
         body = """  %a = getelementptr %pair, ptr %p, i64 2, i32 1

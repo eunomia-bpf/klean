@@ -325,7 +325,7 @@ theorem StateBelow.arrive {r t : Rt} (h : StateBelow r t) (label : String) :
 
 /-- Instructions whose execution is monotone in definedness. -/
 def monotoneInstr : Instr → Bool
-  | .gep .. | .store .. | .freeze .. | .checked .. => false
+  | .ptrCast .. | .lifetime .. | .gep .. | .store .. | .freeze .. | .checked .. => false
   | .call c => (scalarCall c).isSome
   | _ => true
 
@@ -336,7 +336,7 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
   have mem : t.mem = r.mem := by rw [h.rest]
   have pred : t.pred = r.pred := by rw [h.rest]
   cases i with
-  | gep | store | freeze | checked => simp [monotoneInstr] at ok
+  | ptrCast | lifetime | gep | store | freeze | checked => simp [monotoneInstr] at ok
   | binop op flags w a b =>
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at run ⊢

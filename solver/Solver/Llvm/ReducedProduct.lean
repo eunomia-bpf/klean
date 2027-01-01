@@ -133,6 +133,24 @@ theorem clip_sound {b : Bound} (h : fit x b) (m : Nat) :
       exact h
     · simp only [Span.has]; exact ⟨Nat.zero_le _, Nat.le_sub_one_of_lt this⟩
 
+/-- A flat pointer carries its own address. For an allocation the base
+is supplied by the runtime, so only the result width is known. -/
+def addressBits : Bound → Bound
+  | some s => if s.hi < 2^64 then some s else none
+  | none => none
+
+theorem addressBits_sound {b : Bound} (h : fit x b) :
+    fit (r.address x) (addressBits b) := by
+  cases b with
+  | none => trivial
+  | some s =>
+    simp only [addressBits]
+    split
+    · rename_i small
+      have lt := Nat.lt_of_le_of_lt h.2 small
+      simpa [Rt.address, blockOf, ofsOf, Nat.div_eq_of_lt lt, Nat.mod_eq_of_lt lt] using h
+    · trivial
+
 /-- A single sign half gives an ordered signed interval. -/
 def signedSpan (m : Nat) (s : Span) : Int × Int :=
   if s.hi < 2^(m-1) then (s.lo, s.hi)
@@ -517,6 +535,9 @@ def inferValue (a : State) : Instr → Value
   | .select c ty x y => do
     let cond ← read a.regs 1 c
     selectValue cond (read a.regs ty.bits x) (read a.regs ty.bits y)
+  | .ptrCast toInt w v => do
+    let b ← read a.regs (if toInt then 64 else w) v
+    some (if toInt then some (clip w (addressBits b)) else none)
   | .zext fw tw v nneg => do
     let b ← read a.regs fw v
     let s := clip fw b
@@ -676,6 +697,14 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
       simp [applyInstr, hx, evalTrunc, sw, uw] at run
       subst t
       exact bind _ (clip_sound (b := some _) (clip_sound fx _) _)
+    case ptrCast toInt w v =>
+      obtain ⟨u, hu, rfl⟩ := fact
+      obtain ⟨x, hx, fx⟩ := operand h.1 hu
+      cases toInt <;> simp at hx <;> simp [applyInstr, hx, castPointer, guard, failure, Option.bind_eq_some_iff] at run
+      · obtain ⟨_, ⟨_, rfl⟩, rfl⟩ := run
+        exact bind _ trivial
+      · obtain ⟨_, ⟨_, rfl⟩, rfl⟩ := run
+        exact bind _ (clip_sound (addressBits_sound (r := r) fx) w)
     case zext fw tw v nneg =>
       simp [guard, failure] at fact
       obtain ⟨u, hu, ok, rfl⟩ := fact

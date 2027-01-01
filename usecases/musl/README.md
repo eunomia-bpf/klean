@@ -266,6 +266,39 @@ lake env lean --run tests/binary/check.lean --forward "$image" \
 lake env lean "$target/Forward.lean"
 ```
 
+### Saving a continuation through return
+
+The full linked `.text` scan and a separate scan of the 26 nonempty
+assembly regions produced the same receipt for the 43 bytes at
+`0x79288` in `setjmp`. This entry has no function size. It is counted
+separately from the linked frame and SSA totals above.
+
+The proof starts with a running CPU and a canonical return address
+at entry RSP. The 64 bytes at entry RDI must miss all eight bytes of
+that return slot. After 12 sequential steps, the record contains the
+following quadwords from the entry state.
+
+| Offset from RDI | Value |
+|---|---|
+| 0, 8, 16, 24, 32, 40 | RBX, RBP, R12, R13, R14, R15 respectively |
+| 48 | RSP + 8 |
+| 56 | Return address read at RSP |
+
+All other data bytes are unchanged. RET reaches that original address,
+RSP advances by eight and RAX is zero. All general-purpose registers
+except RAX, RDX and RSP retain their entry values. This uses immutable
+instruction bytes and local ISA data memory. Address translation,
+concurrent writes and the validity of a subsequent nonlocal jump
+remain open.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py "$image" > "$target/text.jsonl"
+lake env lean --run tests/binary/check.lean --save "$image" \
+  "$target/text.jsonl" > "$target/Save.lean"
+lake env lean "$target/Save.lean"
+```
+
 ### Stack windows and nested calls
 
 | Stack-window property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |

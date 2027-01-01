@@ -117,6 +117,7 @@ import EnvSpec.Flow
 import EnvSpec.FlowScan
 import Solver.ThirdParty
 import Solver.Binary
+import Solver.Binary.Save
 import Solver.Binary.Import
 import Solver.Binary.Move
 import Solver.Certificate.FlowOwnership
@@ -1425,6 +1426,10 @@ open Lean
     ``Solver.Binary.Transfer.Forward.linkedCopy,
     ``Solver.Binary.Transfer.Move.execute,
     ``Solver.Binary.Transfer.Move.linked,
+    ``Solver.Binary.Save.frame,
+    ``Solver.Binary.Save.readWord,
+    ``Solver.Binary.Save.execute,
+    ``Solver.Binary.Save.linked,
     ``Solver.Binary.Stub.Move.correct,
     ``Solver.Binary.Stub.enters,
     ``Solver.Binary.Stub.trap_frame,

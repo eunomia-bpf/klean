@@ -114,6 +114,7 @@ import Solver.Isa.Jit.Elf
 import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
+import Solver.EndToEnd.LinkedGraphWrites
 import Solver.EndToEnd.SerialTrace
 import Solver.Machine.Device.PolledReplay
 import Solver.Machine.Device.PolledIsolation
@@ -329,6 +330,13 @@ open Lean
     ``Solver.EndToEnd.LinkedBlock.Good.bounded,
     ``Solver.EndToEnd.LinkedBlock.Closed.bounded,
     ``Solver.EndToEnd.LinkedBlock.Receipt.bounded,
+    ``Solver.EndToEnd.LinkedGraphWrites.Node.frame,
+    ``Solver.EndToEnd.LinkedGraphWrites.advance,
+    ``Solver.EndToEnd.LinkedGraphWrites.progress,
+    ``Solver.EndToEnd.LinkedGraphWrites.Good.footprint,
+    ``Solver.EndToEnd.LinkedGraphWrites.verified,
+    ``Solver.EndToEnd.LinkedGraphWrites.good_entry,
+    ``Solver.EndToEnd.LinkedGraphWrites.replay,
     ``Solver.EndToEnd.LinkedGraph.Node.ascends,
     ``Solver.EndToEnd.LinkedGraph.remaining_step,
     ``Solver.EndToEnd.LinkedGraph.Good.forward_steps,

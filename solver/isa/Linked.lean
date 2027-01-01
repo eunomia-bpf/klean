@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedWrites
+import Solver.EndToEnd.LinkedGraphWrites
 import Solver.EndToEnd.LinkedRange
 import Lean
 
@@ -68,3 +68,8 @@ def main (args : List String) : IO Unit := do
         if let some plan := Solver.EndToEnd.LinkedWrites.propose pc body then
           let stores := Solver.EndToEnd.LinkedWrites.widths plan
           IO.println (Lean.toJson (pc, "writes", stores, xs.map (List.map BitVec.toNat))).compress
+        else if Solver.EndToEnd.LinkedGraphWrites.accept pc xs then
+          let stores := Solver.EndToEnd.LinkedGraphWrites.widths
+            (Solver.EndToEnd.LinkedGraph.layout (BitVec.ofNat 64 pc) xs)
+          IO.println (Lean.toJson (pc, "graph_writes", stores,
+            xs.map (List.map BitVec.toNat))).compress

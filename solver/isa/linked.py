@@ -218,6 +218,7 @@ def replay(elf, work, *, ports_only=False):
         checked[pc, sum(map(len, parts))].append(size)
     rows = []
     writes = {}
+    graph_writes = {}
     ranked = {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
@@ -240,6 +241,11 @@ def replay(elf, work, *, ports_only=False):
                 if proposals[key] != parts or key in writes:
                     raise ValueError("inconsistent store proposal")
                 writes[key] = detail, chunks
+                continue
+            if kind == "graph_writes":
+                if proposals[key] != parts or key in graph_writes:
+                    raise ValueError("inconsistent branch store proposal")
+                graph_writes[key] = detail, chunks
                 continue
             linear, bounded = kind, detail
             if proposals.pop(key) != parts:
@@ -273,8 +279,9 @@ def replay(elf, work, *, ports_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
-    write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
-    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
+    write_report = replay_symbols(elf, work, ranges, writes, "writes")
+    graph_report = replay_symbols(elf, work, ranges, graph_writes, "graph_writes")
+    range_report = replay_symbols(elf, work, ranges, ranked, "range_bound")
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     port_report, exchanges = replay_ports(elf, work, ports, gates)
     instruction_fetch, port_report["translated"], interleaved = translated.replay(
@@ -284,7 +291,8 @@ def replay(elf, work, *, ports_only=False):
     receipts = work / "linked.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-                  translated=instruction_fetch, writes=write_report, interleaved=interleaved,
+                  translated=instruction_fetch, writes=write_report, graph_writes=graph_report,
+                  interleaved=interleaved,
                   range_bound=range_report,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
@@ -306,18 +314,24 @@ def replay(elf, work, *, ports_only=False):
     return report
 
 
-def replay_symbols(elf, work, ranges, candidates, *, bounds):
+SYMBOL_CLAIMS = {
+    "writes": ("LinkedWrites", "Writes", "writes", "store", "writes.jsonl",
+               "Sequential data write footprints through return or direct jump"),
+    "graph_writes": ("LinkedGraphWrites", "GraphWrites", "graphWrites", "branch store",
+                     "graph-writes.jsonl",
+                     "Sequential data write footprints over every finite trace of a branch graph"),
+    "range_bound": ("LinkedRange", "RangeBounds", "rangeBound", "range", "range-bounds.jsonl",
+                    "Sequential step bound through internal direct jumps to RET or external JMP"),
+}
+
+
+def replay_symbols(elf, work, ranges, candidates, claim_kind):
     """Bind symbol claims to their executable mapping and symbol-table entry."""
-    if bounds:
-        module, stem, label = "LinkedRange", "RangeBounds", "rangeBound"
-        prop = "Sequential step bound through internal direct jumps to RET or external JMP"
-    else:
-        module, stem, label = "LinkedWrites", "Writes", "writes"
-        prop = "Sequential data write footprints through return or direct jump"
+    module, stem, label, audit, output, prop = SYMBOL_CLAIMS[claim_kind]
+    bounds = claim_kind == "range_bound"
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
     _, symbols = pointers.inventory(raw, {})
-    audit = "range" if bounds else "store"
     proof = work / f"{stem}.lean"
     rows = []
     with proof.open("w") as out:
@@ -352,7 +366,7 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
                              bytes=raw[off:off+size].hex(), theorem=name, residual=[], **details))
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
-    receipts = work / ("range-bounds.jsonl" if bounds else "writes.jsonl")
+    receipts = work / output
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(property=prop, unit="distinct nonempty STT_FUNC range",
                   receipts_sha256=digest(receipts), proof_sha256=digest(proof),

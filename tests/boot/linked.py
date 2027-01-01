@@ -43,10 +43,44 @@ def check_range_bounds(work):
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
 
 
+def check_branch_writes(work):
+    source, elf, out = work / "arms.S", work / "arms", work / "arm-writes"
+    cases = {
+        "either": "test %edi,%edi; je 1f; movl $1,(%rsi); ret; 1: movq %rax,8(%rsi); ret",
+        "loop": "1: movb $1,(%rsi); incq %rsi; decl %ecx; jne 1b; ret",
+        # An unsupported store on the fall-through arm, then on the taken arm.
+        "locked_fall": "test %edi,%edi; je 1f; lock incl (%rsi); ret; 1: movl $1,(%rsi); ret",
+        "locked_taken": "test %edi,%edi; je 1f; movl $1,(%rsi); ret; 1: lock incl (%rsi); ret",
+        "leaves": "test %edi,%edi; je either; movl $1,(%rsi); ret",
+    }
+    source.write_text(".text\n.globl either\n" + "".join(
+        f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
+        for name, body in cases.items()))
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,either", source, "-o", elf],
+                   check=True)
+    result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
+                                     cwd=ROOT, text=True)
+    report = json.loads(result)["graph_writes"]
+    assert report["tiers"] == dict(Extracted=5, LocallyCertified=2,
+                                   ConditionallyMachineVerified=2, ClosedForProperty=2), report
+    rows = [json.loads(line) for line in (out / "graph-writes.jsonl").read_text().splitlines()]
+    assert {row["symbols"][0]: row["stores"] for row in rows} == {
+        "either": [4, 8], "loop": [1]}, rows
+    # Forge a narrower store width.
+    bad = work / "BadWidth.lean"
+    proof = (out / "GraphWrites.lean").read_text()
+    assert "[4, 8]" in proof
+    bad.write_text(proof.replace("[4, 8]", "[4, 4]"))
+    rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         check_range_bounds(work)
+        check_branch_writes(work)
         elf = work / "image"
         source = work / "ranges.S"
         transfers = []

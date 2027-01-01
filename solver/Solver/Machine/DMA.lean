@@ -184,118 +184,168 @@ def NoStaleTranslations (s : State base d) (r : Region) : Prop :=
 def Isolated (s : State base d) (r : Region) : Prop :=
   NoLiveCPU s r ∧ NoDeviceRights s r ∧ NoOutstandingDMA s r ∧ NoStaleTranslations s r
 
-private theorem lookup_safe (s : State base d) (r : Region) (h : Isolated s r)
-    (dev : DeviceId) (v : DeviceVA) (m : Mapping)
-    (hit : IommuState.lookup s.iommu dev v = some m) : r m.pa = false := by
-  unfold IommuState.lookup at hit
-  cases hc : s.iommu.iotlb dev v with
-  | some x =>
-    simp [hc] at hit
-    exact h.2.2.2.2 dev v m (hit ▸ hc)
-  | none =>
-    simp [hc] at hit
-    cases hd : s.iommu.domains dev with
-    | none => simp [hd] at hit
-    | some n =>
-      simp [hd] at hit
-      exact h.2.1 n v m hit
+/-- After revocation the tables must exclude the region, but cache hits
+may still name it. Each such alias needs an invalidation in the remaining
+trace. A device-wide invalidation covers all IOVAs of that device. -/
+def Covered (s : State base d) (r : Region) (tr : Trace) : Prop :=
+  (∀ c v p, s.memorySys.tables c v = some p → r p = false) ∧ NoDeviceRights s r ∧
+  (∀ c v p, (s.cpus c).tlb v = some p → r p = false ∨
+    Label.vis (.tlbInvalidate c (some v.addr)) ∈ tr) ∧
+  (∀ dev v m, s.iommu.iotlb dev v = some m → r m.pa = false ∨
+    Label.vis (.iommuInvalidate dev (some v.addr)) ∈ tr ∨
+    Label.vis (.iommuInvalidate dev none) ∈ tr)
 
-/-- Neither a refill nor a new autonomous request can reintroduce a reference
-to an isolated region. This statement does not require the allocator to be safe. -/
-theorem isolated_step {s t : State base d} {l : Label} {r : Region}
-    (safe : Isolated s r) (hs : Step base d s l t) : Isolated t r := by
-  obtain ⟨⟨refs, pt⟩, rights, pending, cpu, io⟩ := safe
+private theorem lookup_source {s : IommuState} {dev : DeviceId} {v : DeviceVA} {m : Mapping}
+    (hit : s.lookup dev v = some m) :
+    s.iotlb dev v = some m ∨ ∃ n, s.translations n v = some m := by
+  unfold IommuState.lookup at hit
+  cases hc : s.iotlb dev v with
+  | some x => exact .inl (by simpa [hc, eq_comm] using hit)
+  | none =>
+    simp [hc, Option.bind_eq_some_iff] at hit
+    exact .inr ⟨_, hit.choose_spec.2⟩
+
+/-- No intervening walk or DMA submission can restore a revoked alias
+after its invalidation. Submissions through older hits are still possible
+and must be drained independently before release. -/
+theorem covered_step {s t : State base d} {l : Label} {r : Region} {tr : Trace}
+    (h : Covered s r (l :: tr)) (hs : Step base d s l t) : Covered t r tr := by
+  obtain ⟨pt, rights, cpu, io⟩ := h
   cases hs with
-  | issue dev id v data tx next permit submit =>
-    obtain ⟨m, hit, dest, queued, tables, cached⟩ := IommuState.submit_spec submit
-    have good := lookup_safe s r ⟨⟨refs, pt⟩, rights, pending, cpu, io⟩ dev v m hit
-    refine ⟨⟨refs, pt⟩, ?_, ?_, cpu, ?_⟩
+  | io c dev a _ _ _ =>
+    cases a with
+    | mk space _ _ _ write =>
+      cases space <;> cases write <;> simp [Bus.Access.event] at cpu io <;>
+        exact ⟨pt, rights, cpu, io⟩
+  | issue dev id v data tx next _ submit =>
+    obtain ⟨m, hit, _, _, tables, cached⟩ := IommuState.submit_spec submit
+    have rest : Covered s r tr := by
+      cases htx : tx.payload.isSome <;> simp [transferEvent, htx] at cpu io <;>
+        exact ⟨pt, rights, cpu, io⟩
+    refine ⟨pt, ?_, rest.2.2.1, ?_⟩
     · intro k a x hx
       exact rights k a x (by simpa only [tables] using hx)
-    · intro x hx
-      simp only [queued, List.mem_cons] at hx
-      rcases hx with rfl | hx
-      · exact dest.symm ▸ good
-      · exact pending x hx
     · intro k a x hx
       simp only [cached] at hx
       split at hx
-      · exact (Option.some.inj hx) ▸ good
-      · exact io k a x hx
-  | complete tx next ht h =>
-    exact ⟨⟨refs, pt⟩, rights, fun x hx => pending x (List.mem_of_mem_erase hx), cpu, io⟩
+      · rename_i eq
+        obtain ⟨rfl, rfl⟩ := eq
+        obtain rfl := Option.some.inj hx
+        rcases lookup_source hit with old | ⟨n, fresh⟩
+        · exact rest.2.2.2 _ _ _ old
+        · exact .inl (rights n _ _ fresh)
+      · exact rest.2.2.2 k a x hx
   | revoke n v =>
-    refine ⟨⟨refs, pt⟩, ?_, pending, cpu, io⟩
-    intro k a m h
-    simp only [IommuState.unmap] at h
-    split at h
+    simp at cpu io
+    refine ⟨pt, ?_, cpu, io⟩
+    intro k a m hit
+    simp only [IommuState.unmap] at hit
+    split at hit
     · contradiction
-    · exact rights k a m h
+    · exact rights k a m hit
   | invalidate dev v =>
-    refine ⟨⟨refs, pt⟩, rights, pending, cpu, ?_⟩
-    intro k a m h
-    simp only [IommuState.invalidate] at h
-    split at h
+    simp at cpu
+    refine ⟨pt, rights, cpu, ?_⟩
+    intro k a m hit
+    simp only [IommuState.invalidate] at hit
+    split at hit
     · contradiction
-    · exact io k a m h
-  | dropRef c p =>
-    refine ⟨⟨?_, pt⟩, rights, pending, cpu, io⟩
-    intro k a h
-    simp only [update] at h
-    split at h
-    · exact refs c a (List.mem_of_mem_erase h)
-    · exact refs k a h
+    · rename_i missed
+      specialize io k a m hit
+      cases v with
+      | none => simp at io missed; grind
+      | some b => cases b; cases a; simp at io missed; grind
   | unmap c v =>
-    refine ⟨⟨refs, ?_⟩, rights, pending, cpu, io⟩
-    intro k a p h
-    simp only [update] at h
-    split at h
-    · simp only [MMU.invlpg] at h
-      split at h
+    simp at cpu io
+    refine ⟨?_, rights, cpu, io⟩
+    intro k a p hit
+    simp only [update] at hit
+    split at hit
+    · simp only [MMU.invlpg] at hit
+      split at hit
       · contradiction
-      · exact pt c a p h
-    · exact pt k a p h
+      · exact pt c a p hit
+    · exact pt k a p hit
   | walk c v miss =>
-    refine ⟨⟨refs, pt⟩, rights, pending, ?_, io⟩
-    intro k a p h
-    simp only [update, MMU.translate, miss, MMU.walk] at h
-    split at h
-    · simp only at h
-      split at h
-      · exact pt c v p h
-      · exact cpu c a p h
-    · exact cpu k a p h
+    simp at cpu io
+    refine ⟨pt, rights, ?_, io⟩
+    intro k a p hit
+    simp only [update, MMU.translate, miss, MMU.walk] at hit
+    split at hit
+    · rename_i eq
+      subst k
+      simp only at hit
+      split at hit
+      · exact .inl (pt c v p hit)
+      · exact cpu c a p hit
+    · exact cpu k a p hit
   | invlpg c v =>
-    refine ⟨⟨refs, pt⟩, rights, pending, ?_, io⟩
-    intro k a p h
-    simp only [update] at h
-    split at h
-    · simp only [MMU.invlpg] at h
-      split at h
+    simp at io
+    refine ⟨pt, rights, ?_, io⟩
+    intro k a p hit
+    by_cases eq : k = c
+    · subst k
+      simp only [update, ↓reduceIte, MMU.invlpg] at hit
+      split at hit
       · contradiction
-      · exact cpu c a p h
-    · exact cpu k a p h
+      · rename_i missed
+        specialize cpu c a p hit
+        cases v <;> cases a <;> simp at cpu missed <;> grind
+    · simpa [eq] using cpu k a p (by simpa [update, eq] using hit)
   | shootdown ack v =>
-    refine ⟨⟨refs, pt⟩, rights, pending, ?_, io⟩
-    intro k a p h
-    simp only [MMU.shootdown] at h
-    split at h
-    · simp only [MMU.invlpg] at h
-      split at h
+    simp at cpu io
+    refine ⟨pt, rights, ?_, io⟩
+    intro k a p hit
+    simp only [MMU.shootdown] at hit
+    split at hit
+    · simp only [MMU.invlpg] at hit
+      split at hit
       · contradiction
-      · exact cpu k a p h
-    · exact cpu k a p h
+      · exact cpu k a p hit
+    · exact cpu k a p hit
   | revokeAll region =>
-    refine ⟨⟨refs, ?_⟩, ?_, pending, cpu, io⟩
+    simp at cpu io
+    refine ⟨?_, ?_, cpu, io⟩
     · intro c v p hp
       simp [revokeRegion, Option.filter_eq_some_iff] at hp
       exact pt c v p hp.1
     · intro n v m hm
       simp [revokeRegion, Option.filter_eq_some_iff] at hm
       exact rights n v m hm.1
-  | flushCaches =>
-    exact ⟨⟨refs, pt⟩, rights, pending, by simp [NoStaleTranslations, flushAll]⟩
-  | _ => exact ⟨⟨refs, pt⟩, rights, pending, cpu, io⟩
+  | flushCaches => exact ⟨pt, rights, by simp [flushAll]⟩
+  | _ => simp at cpu io; exact ⟨pt, rights, cpu, io⟩
+
+/-- Neither a refill nor a new autonomous request can reintroduce a reference
+to an isolated region. This statement does not require the allocator to be safe. -/
+theorem isolated_step {s t : State base d} {l : Label} {r : Region}
+    (safe : Isolated s r) (hs : Step base d s l t) : Isolated t r := by
+  obtain ⟨⟨refs, pt⟩, rights, pending, cpu, io⟩ := safe
+  have before : Covered s r [l] :=
+    ⟨pt, rights, fun c v p h => .inl (cpu c v p h), fun k a m h => .inl (io k a m h)⟩
+  have after := covered_step before hs
+  simp [Covered] at after
+  refine ⟨⟨?_, after.1⟩, after.2.1, ?_, after.2.2⟩
+  · cases hs with
+    | dropRef c p =>
+      intro k a h
+      simp only [update] at h
+      split at h
+      · exact refs c a (List.mem_of_mem_erase h)
+      · exact refs k a h
+    | _ => exact refs
+  · cases hs with
+    | issue dev id v data tx next _ submit =>
+      obtain ⟨m, hit, dest, queued, _⟩ := IommuState.submit_spec submit
+      intro x hx
+      simp only [queued, List.mem_cons] at hx
+      rcases hx with rfl | hx
+      · rw [dest]
+        rcases lookup_source hit with old | ⟨n, fresh⟩
+        · exact io dev v m old
+        · exact rights n v m fresh
+      · exact pending x hx
+    | complete => exact fun x hx => pending x (List.mem_of_mem_erase hx)
+    | _ => exact pending
 
 /-- RAM requests in this machine are single bytes. MMIO and port accesses
 belong to device register space. Completion labels carry only an identifier,
@@ -337,11 +387,16 @@ def drained (s : State base d) (r : Region) : Prop :=
   (∀ c, (s.memorySys.refs c).any r = false) ∧
   s.iommu.outstanding.any (fun t => r t.pa) = false
 
-theorem teardown_isolated (s : State base d) (r : Region) (h : drained s r) :
-    Isolated (flushAll (revokeRegion s r)) r := by
+theorem isolated_of_drained {s : State base d} {r : Region}
+    (covered : Covered s r []) (h : drained s r) : Isolated s r := by
   obtain ⟨hc, hd⟩ := h
   simp [List.any_eq_false] at hc hd
-  refine ⟨⟨hc, ?_⟩, ?_, hd, ?_, ?_⟩
+  simp [Covered] at covered
+  exact ⟨⟨hc, covered.1⟩, covered.2.1, hd, covered.2.2⟩
+
+theorem teardown_isolated (s : State base d) (r : Region) (h : drained s r) :
+    Isolated (flushAll (revokeRegion s r)) r := by
+  refine isolated_of_drained ⟨?_, ?_, ?_, ?_⟩ h
   · intro c v p hp
     simp [flushAll, revokeRegion, Option.filter_eq_some_iff] at hp
     exact hp.2

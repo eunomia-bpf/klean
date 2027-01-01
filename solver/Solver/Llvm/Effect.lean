@@ -387,6 +387,57 @@ theorem isolated_trace {b : Binding} {u : System p d} {r : Region}
     · exact avoid
     · exact tailSafe l hl
 
+private theorem covered_control {s : System p d} {r : Region} {tr : Trace}
+    (h : DMA.Covered (base := platform p) (d := d) s r tr) (c : CpuId) (x : Control) :
+    DMA.Covered (base := platform p) (d := d) (setControl (p := DMA.platform p d) s c x) r tr := by
+  obtain ⟨pt, rights, cpu, io⟩ := h
+  refine ⟨pt, rights, ?_, io⟩
+  intro k v pa hit
+  apply cpu k v pa
+  by_cases eq : k = c <;> simpa [setControl, eq] using hit
+
+/-- Check the invalidations in the actual interleaving. Local LLVM steps
+and faults consume no invalidation obligations. -/
+theorem covered_trace {b : Binding} {s t : System p d} {tr : Trace} {r : Region}
+    (h : DMA.Covered (base := platform p) (d := d) s r tr)
+    (run : Steps (machine p d b) s tr t) :
+    DMA.Covered (base := platform p) (d := d) t r [] := by
+  induction run with
+  | refl => exact h
+  | step step _ ih =>
+    apply ih
+    cases step with
+    | hardware hw => exact DMA.covered_step h hw
+    | cpu c _ exec =>
+      cases exec with
+      | tau | ret =>
+        apply covered_control
+        simpa [DMA.Covered] using h
+      | vis u f req k res l pc next handled =>
+        apply covered_control
+        rcases handled.refines with hw | ⟨rfl, why, rfl⟩
+        · exact DMA.covered_step h hw
+        · simpa [DMA.Covered] using h
+
+/-- Release after targeted invalidations. Require a drain at the end of
+the interval because a stale IOTLB hit may have started DMA during it.
+The guarantee starts at this release, with no global cache flush. -/
+theorem selective_teardown {b : Binding} {s t : System p d} {tr : Trace} {r : Region}
+    (covered : DMA.Covered (base := platform p) (d := d) s r tr)
+    (run : Steps (machine p d b) s tr t)
+    (drain : DMA.drained (base := platform p) (d := d) t r) :
+    ∃ u, Interleave p d b t .tau u ∧ DMA.Free (base := platform p) (d := d) u r ∧
+      u.cpus = t.cpus ∧ u.iommu = t.iommu ∧ u.memory = t.memory ∧
+      ∀ tail z, Steps (machine p d b) u tail z →
+        DMA.Isolated (base := platform p) (d := d) z r ∧
+        (∀ l ∈ tail, DMA.Avoids r l) ∧ ∀ pa, r pa = true → z.memory pa = u.memory pa := by
+  have safe := DMA.isolated_of_drained (covered_trace covered run) drain
+  have release := DMA.Step.free (base := platform p) (d := d) t r
+  refine ⟨_, .hardware release, ?_, rfl, rfl, rfl, fun _ _ path =>
+    isolated_trace (DMA.isolated_step safe release) path⟩
+  intro pa hp
+  simp [hp]
+
 /-- The enclosing program proves the first-release protocol. Its other
 steps may freely interleave LLVM execution and hardware activity. -/
 theorem reclamation (b : Binding) (M : MachineSemantics (DMA.platform (platform p) d))

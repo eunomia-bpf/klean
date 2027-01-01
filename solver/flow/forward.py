@@ -10,6 +10,7 @@ import subprocess
 
 import cache
 import reduced_product
+import scc_summary
 from summary import extract
 
 TERMS = {"br", "cbr", "switch", "ret", "unreachable"}
@@ -20,9 +21,7 @@ HEADER = "import Solver.Certificate.LoopBound\n" + reduced_product.HEADER
 
 
 def edges(term):
-    names = [term[k] for k in ("target", "t", "f", "default") if k in term]
-    names.extend(dst for _, dst in term.get("cases", []))
-    return {dst.removeprefix("%") for dst in names}
+    return set(reduced_product.successors(term))
 
 
 def known(words, value):
@@ -118,7 +117,7 @@ def solve(fn, *, loop_visits=0):
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
         return {}
-    graph, pred, lengths = {}, {b: set() for b in blocks}, {}
+    graph, lengths = {}, {}
     ops = Counter()
     stores = []
     for b, body in blocks.items():
@@ -142,8 +141,6 @@ def solve(fn, *, loop_visits=0):
         graph[b] = edges(term)
         if not graph[b] <= blocks.keys():
             return {}
-        for dest in graph[b]:
-            pred[dest].add(b)
         narrow = (term["op"] == "switch" and term["v"].startswith("%")
                   and int(term["ty"][1:]) < 64)
         lengths[b] = len(body) + int(narrow)
@@ -188,18 +185,9 @@ def solve(fn, *, loop_visits=0):
         plans["AccessOrder"] = sorted(b for b in blocks if incoming[b].written)
 
     # Sink-first ranking. Never extrapolate a bound through an unranked cycle.
-    remaining = {b: len(graph[b]) for b in blocks}
-    pending = deque(b for b in blocks if not remaining[b])
-    cost = {}
-    while pending:
-        b = pending.popleft()
-        cost[b] = lengths[b] + max((cost[t] for t in graph[b]), default=0)
-        for source in pred[b]:
-            remaining[source] -= 1
-            if not remaining[source]:
-                pending.append(source)
-    if len(cost) == len(blocks):
-        plans["StepBound"] = ([(b, cost[b] - lengths[b]) for b in blocks if graph[b]], cost["entry"])
+    cfg = [(b, lengths[b], graph[b]) for b in blocks]
+    if bound := scc_summary.rank_blocks(cfg, [], {}):
+        plans["StepBound"] = bound
     elif loop_visits:
         plans["StepBound"] = {"visits": loop_visits}
     return plans

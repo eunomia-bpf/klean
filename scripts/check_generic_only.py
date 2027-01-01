@@ -69,6 +69,39 @@ for top in ("extractor", "solver", "EnvSpec", "Klean"):
             if bad_kw.search(code_no_str):
                 ERRORS.append(f"forbidden Lean construct in {rel}:{lineno}: {line.strip()}")
 
+
+kernel_hardcode = re.compile(
+    r'\b(task_struct|mm_struct|vm_area_struct|_raw_spin_lock|raw_spin_lock|'
+    r'spin_lock_irqsave|copy_from_user|copy_to_user|rcu_read_lock|preempt_disable|'
+    r'pvscsi|e1000|8139cp)\b'
+)
+for top in ("extractor", "solver"):
+    base = ROOT / top
+    if not base.exists():
+        continue
+    for src_file in sorted(base.rglob("*")):
+        if src_file.suffix not in (".lean", ".py", ".rs"):
+            continue
+        rel = src_file.relative_to(ROOT).as_posix()
+        in_block = False
+        for lineno, line in enumerate(src_file.read_text(encoding="utf-8", errors="ignore").splitlines(), 1):
+            if src_file.suffix == ".lean":
+                if "/-" in line and "-/" not in line:
+                    in_block = True
+                    continue
+                if "-/" in line:
+                    in_block = False
+                    continue
+                if in_block:
+                    continue
+                code = line.split("--", 1)[0]
+            elif src_file.suffix == ".py":
+                code = line.split("#", 1)[0]
+            else:
+                code = line.split("//", 1)[0]
+            if kernel_hardcode.search(code):
+                ERRORS.append(f"prohibited kernel-specific hardcoding in {rel}:{lineno}: {line.strip()}")
+
 if ERRORS:
     print("check_generic_only FAILED:", file=sys.stderr)
     for err in ERRORS:

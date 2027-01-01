@@ -25,6 +25,41 @@ example : checkChunks ports 1 2 [] [] = some [] ∧
       some [] := by decide +kernel
 
 -- A completion cannot move across a busy poll, precede its write, or repeat.
+-- A posted PIO stream splits into ready, write and completion chunks. Only
+-- the status port or the data port changes in the captures below, keeping
+-- CPU, value, width and completion placement fixed.
+def badReady : Label := .vis (.portIn 1 17 1 5)
+def badSent (b : UInt64) : Label := .vis (.portOut 1 17 1 b)
+
+example : checkChunks ports 1 2 [255] [[busy, ready], [sent 255], [.tau]] = some [] ∧
+    checkChunks ports 1 2 [255, 0]
+      [[busy, ready], [sent 255], [.tau, ready], [sent 0], [.tau]] = some [] := by
+  decide +kernel
+
+example : feed ports 1 2 ⟨.polling [255], false⟩ [busy, ready] =
+      some ⟨.pending 255 [], false⟩ ∧
+    feed ports 1 2 ⟨.pending 255 [], false⟩ [sent 255] = some ⟨.polling [], true⟩ ∧
+    feed ports 1 2 ⟨.polling [255], false⟩ [busy, badReady] = none ∧
+    feed ports 1 2 ⟨.pending 255 [], false⟩ [badSent 255] = none := by
+  decide +kernel
+
+-- Moving the chunk boundary away from the ready/write split rejects both
+-- wrong ports as well.
+example : checkChunks ports 1 2 [255] [[busy, ready], [sent 255], [.tau]] = some [] ∧
+    checkChunks ports 1 2 [255] [[busy, ready], [.tau, sent 255]] = none ∧
+    checkChunks ports 1 2 [255] [[busy, ready, sent 255, .tau]] = some [] ∧
+    checkChunks ports 1 2 [255] [[busy, badReady, sent 255, .tau]] = none ∧
+    checkChunks ports 1 2 [255] [[busy, ready, badSent 255, .tau]] = none ∧
+    checkChunks ports 1 2 [255] [[busy], [badReady, sent 255], [.tau]] = none ∧
+    checkChunks ports 1 2 [255] [[busy, ready], [badSent 255, .tau]] = none ∧
+    checkChunks ports 1 2 [255, 0]
+      [[busy, ready], [sent 255], [.tau, ready], [sent 0], [.tau]] = some [] ∧
+    checkChunks ports 1 2 [255, 0]
+      [[busy, ready], [badSent 255], [.tau, ready], [sent 0], [.tau]] = none ∧
+    checkChunks ports 1 2 [255, 0]
+      [[busy, ready], [sent 255], [.tau, badReady], [sent 0], [.tau]] = none := by
+  decide +kernel
+
 example : checkChunks ports 1 2 [255, 0] [[ready, sent 255], [busy, .tau]] = none ∧
     checkChunks ports 1 2 [255, 0] [[ready], [.tau, sent 255]] = none ∧
     checkChunks ports 1 2 [255, 0] [[ready, sent 255, .tau], [.tau]] = none ∧

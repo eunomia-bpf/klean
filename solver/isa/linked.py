@@ -63,7 +63,10 @@ def propose(elf, ranges, path):
                              (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
                 if not branched and part[0] in (0xc3, 0xe9, 0xeb):
                     break
-            if addr == end and parts[-1][0] in (0xc3, 0xe9, 0xeb):
+            # Without an earlier branch the property ends at the first transfer, so
+            # later bytes of the symbol are outside it.
+            if (parts and parts[-1][0] in (0xc3, 0xe9, 0xeb)
+                    and (addr == end or not branched and addr < end)):
                 print(pc, *map(len, parts), file=out)
                 proposals[pc, size] = parts
     # TEST AL, imm8 followed by a short backward JE. Lean recovers both
@@ -197,6 +200,10 @@ def replay(elf, work, *, ports_only=False):
     pending = len(ranges) - len(proposals)
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
+    # Ranges sharing an address can share a checked prefix. Rows arrive in span order.
+    checked = defaultdict(list)
+    for (pc, size), parts in sorted(proposals.items()):
+        checked[pc, sum(map(len, parts))].append(size)
     rows = []
     writes = {}
     counts = Counter()
@@ -209,8 +216,11 @@ def replay(elf, work, *, ports_only=False):
             pc, (kind, (detail, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
-            key = pc, len(raw)
+            key = pc, checked[pc, len(raw)].pop(0)
             if kind == "writes":
+                # Store proofs cover whole symbols only.
+                if key[1] != len(raw):
+                    continue
                 if proposals[key] != parts or key in writes:
                     raise ValueError("inconsistent store proposal")
                 writes[key] = detail, chunks
@@ -240,6 +250,10 @@ def replay(elf, work, *, ports_only=False):
             counts[end] += 1
             if payload:
                 counts[end + "_with_body"] += 1
+            if len(raw) < key[1]:
+                # Symbol-bound replays need the whole extent.
+                extra["extent"] = key[1]
+                counts["prefix_of_symbol"] += 1
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))

@@ -1,3 +1,4 @@
+import Solver.Certificate.LinkedOperand
 import Solver.AxiomGate
 import Solver.Core
 import Solver.Resource
@@ -1044,6 +1045,7 @@ open Lean
     ``Solver.Isa.Syscall.entry_frame,
     ``Solver.Isa.Syscall.exit_frame,
     ``Solver.Isa.Syscall.effect,
+    ``Solver.Isa.Syscall.numbered,
     ``Klean.Isa.runProg_mono,
     ``Klean.Isa.stepProg_mono,
     ``Klean.Isa.Transfer.directCall,
@@ -1231,7 +1233,11 @@ open Lean
     ``Klean.Llvm.Reduced.verified,
     ``Klean.Llvm.Reduced.range_sound,
     ``Klean.Llvm.Reduced.prefixes,
-    ``Klean.Llvm.Reduced.compose]
+    ``Klean.Llvm.Reduced.compose,
+    ``Klean.Llvm.symbolicGlobal_ne_null,
+    ``Klean.Llvm.comparePtr_identity,
+    ``Klean.Llvm.comparePtr_cross,
+    ``Klean.Llvm.applyInstr_icmp_defined]
   let bad := bad ++ Klean.badAxiomsOf env reduced
   let cs := cs ++ reduced
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
@@ -1280,17 +1286,43 @@ open Lean
     ``Solver.Certificate.LinkedFlow.sound,
     ``Solver.Certificate.LinkedFlow.bound,
     ``Solver.Certificate.LinkedFlow.verified,
-    ``Solver.Certificate.LinkedRead.flowPaired]
+    ``Solver.Certificate.LinkedRead.flowPaired,
+    ``Solver.Certificate.LinkedValue.setup_frame,
+    ``Solver.Certificate.LinkedValue.Run.satisfies,
+    ``Solver.Certificate.LinkedValue.execute,
+    ``Solver.Certificate.LinkedValue.loaded,
+    ``Solver.Certificate.LinkedValue.verified,
+    ``Solver.Certificate.LinkedValue.pairedEntry,
+    ``Solver.Certificate.LinkedValue.pairedReturn,
+    ``Solver.Certificate.LinkedValue.pairedTail]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} binary statements)"
 
 run_meta do
   let env ← getEnv
+  let cs := [``Solver.Binary.Direction.advance,
+    ``Solver.Binary.Direction.boundary,
+    ``Solver.Binary.Direction.verified,
+    ``Solver.Binary.Direction.closed,
+    ``Solver.Binary.Artifact.installed,
+    ``Solver.Binary.Artifact.linkedDirection]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} direction flag statements)"
+
+run_meta do
+  let env ← getEnv
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
     ``Solver.CallGraph.ReadOnly.discharge,
-    ``Solver.CallGraph.ownership]
+    ``Solver.CallGraph.ownership,
+    ``Solver.CallGraph.Budget.Code.lookup_image,
+    ``Solver.CallGraph.Budget.erasure,
+    ``Solver.CallGraph.Budget.counted_iff,
+    ``Solver.CallGraph.Budget.verified,
+    ``Solver.CallGraph.Budget.bound,
+    ``Solver.CallGraph.Budget.discharge]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} interprocedural statements)"

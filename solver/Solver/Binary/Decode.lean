@@ -59,6 +59,83 @@ private def modRM (seg : Option Seg) (rex : Nat) (sz : Size) (xs : List Nat) : O
           scale := scale, disp := d, seg := seg}
   return ⟨digit, r, .mem ea, tail.drop n⟩
 
+-- The legacy SIMD map reuses exactly the scalar addressing rules. A register
+-- in r/m selects the XMM file unless the opcode explicitly names a GPR.
+private def xmm (n : Nat) : Option XmmReg := XmmReg.all[n]?
+
+private def vector (xs : List Nat) : Option Op := do
+  let h :: tail := xs | none
+  let p := if [0x66, 0xf2, 0xf3].contains h then h else 0
+  let h :: tail := (if p == 0 then xs else tail) | none
+  let rex := if h / 16 == 4 then h else 0
+  let 0x0f :: op :: rest := (if rex == 0 then h :: tail else tail) | none
+  let a ← modRM none rex .d rest
+  guard a.rest.isEmpty
+  let r ← xmm a.r
+  let source (rr : XmmReg → Op) (mem : Ea → Op) : Option Op := do
+    match a.rm with
+    | .reg b false => return rr (← xmm b.index.val)
+    | .mem ea => return mem ea
+    | _ => none
+  let wide := rex ≥ 0x48
+  let scalar := p == 0xf2 || p == 0xf3
+  let dbl := p == 0xf2 || p == 0x66
+  let sz := if dbl then Size.q else Size.d
+  if p == 0x66 && (op == 0x6e || op == 0x7e) then
+    let z := if wide then Size.q else Size.d
+    let load := op == 0x6e
+    match a.rm with
+    | .reg b false => return .vmovg load z r b
+    | .mem ea => return if load then .vmovgld z r ea else .vmovgst z ea r
+    | _ => none
+  if p == 0xf3 && op == 0x7e then return ← source (.vmovq r) (.vmovgld .q r)
+  if p == 0x66 && op == 0xd6 then
+    return ← source (fun b => .vmovq b r) (fun ea => .vmovgst .q ea r)
+  if op == 0x6f || op == 0x7f || op == 0x28 || op == 0x29 || op == 0x10 || op == 0x11 then
+    let load := op == 0x6f || op == 0x28 || op == 0x10
+    if scalar && (op == 0x10 || op == 0x11) then
+      return ← source (fun b => if load then .vmovs sz r b else .vmovs sz b r)
+        (fun ea => if load then .vmovsld sz r ea else .vmovsst sz ea r)
+    let k ← match op with
+      | 0x6f | 0x7f => if p == 0x66 then some VMovKind.dqa else if p == 0xf3 then some .dqu else none
+      | _ => if scalar then none else if op == 0x28 || op == 0x29 then
+               some (if dbl then .apd else .aps) else some (if dbl then .upd else .ups)
+    return ← source (fun b => if load then .vmov k r b else .vmov k b r)
+      (fun ea => if load then .vload k r ea else .vstore k ea r)
+  if let some k := (match op with
+      | 0x58 => some VArithOp.add | 0x59 => some .mul
+      | 0x5c => some .sub | 0x5e => some .div | _ => none) then
+    if scalar then return ← source (.varith k sz r) (.varithm k sz r)
+    return ← source (.vparith k dbl r) (.vparithm k dbl r)
+  if scalar then
+    match op with
+    | 0x51 => source (.vsqrt sz r) (.vsqrtm sz r)
+    | 0x5a => if dbl then source (.vcvtsd2ss r) (.vcvtsd2ssm r)
+              else source (.vcvtss2sd r) (.vcvtss2sdm r)
+    | 0x5d | 0x5f => source (.vminmax (op == 0x5f) sz r) (.vminmaxm (op == 0x5f) sz r)
+    | 0x2a =>
+      match a.rm with
+      | .reg b false => return .vcvtsi2 dbl wide r b
+      | .mem ea => return .vcvtsi2m dbl wide r ea
+      | _ => none
+    | 0x2c => source (.vcvtt2si dbl wide (reg a.r)) (.vcvtt2sim dbl wide (reg a.r))
+    | 0x2d => source (.vcvt2si dbl wide (reg a.r)) (.vcvt2sim dbl wide (reg a.r))
+    | _ => none
+  else
+    if op == 0x2e || op == 0x2f then
+      return ← source (.vcomis (op == 0x2f) sz r) (.vcomism (op == 0x2f) sz r)
+    let k ← match op with
+      | 0x54 => some (if dbl then VBinKind.andpd else .andps)
+      | 0x55 => some (if dbl then .andnpd else .andnps)
+      | 0x56 => some (if dbl then .orpd else .orps)
+      | 0x57 => some (if dbl then .xorpd else .xorps)
+      | 0xdb => if dbl then some .and else none
+      | 0xdf => if dbl then some .andn else none
+      | 0xeb => if dbl then some .or else none
+      | 0xef => if dbl then some .xor else none
+      | _ => none
+    source (.vbin k r) (.vbinm k r)
+
 private def condition (n : Nat) : Cc :=
   match n % 16 with
   | 0 => .o | 1 => .no | 2 => .b | 3 => .ae | 4 => .e | 5 => .ne | 6 => .be | 7 => .a
@@ -204,6 +281,7 @@ end Decode
 def decode (bytes : List UInt8) : Option Insn := do
   guard (bytes.length ≤ 15)
   if bytes == [0x0f, 0x05] then return .trap
-  return .user ⟨← Decode.parse (bytes.map UInt8.toNat), bytes.length⟩
+  let xs := bytes.map UInt8.toNat
+  return .user ⟨← Decode.parse xs <|> Decode.vector xs, bytes.length⟩
 
 end Solver.Binary

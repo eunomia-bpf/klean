@@ -120,3 +120,36 @@ entry:
 }
 
 declare i32 @elsewhere(i32)
+
+define i32 @pick(i8 %k, i32 %x) {
+entry:
+  switch i8 %k, label %other [
+    i8 0, label %zero
+    i8 -1, label %last
+  ]
+
+zero:
+  %m = call i32 @mix(i32 %x, i32 1)
+  ret i32 %m
+
+last:
+  ret i32 7
+
+other:
+  ret i32 %x
+}
+
+; One open switch target keeps the whole function open.
+define i32 @pick_open(i32 %k) {
+entry:
+  switch i32 %k, label %fine [
+    i32 3, label %trap
+  ]
+
+fine:
+  ret i32 %k
+
+trap:
+  %q = udiv i32 1, %k
+  ret i32 %q
+}

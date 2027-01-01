@@ -2,13 +2,13 @@
 
   klean-solve flow scc --work-dir ir --json graph.json --out-lean graph.lean
 
-The projected graph retains binding premises. The read_only replay also
-checks emitted SSA bodies with symbolic imports, including every member
+The projected graph retains binding premises. The read_only and step_bound replays
+check emitted SSA bodies with symbolic imports, including every member
 of each immutable dispatch table. No credit for linked bytes or physical
 pointer binding. Cached proposals are checked again on every hit.
 """
 import argparse
-from collections import defaultdict
+from collections import defaultdict, deque
 from contextlib import closing
 from hashlib import sha256
 from io import StringIO
@@ -24,21 +24,21 @@ from cache import fingerprint
 from summary import digest, extract
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSION = "callgraph-2"
+VERSION = "callgraph-3"
 
 
-def read_only_body(fn, layout):
-    """Use the leaf sweep's scalar fragment plus calls with symbolic imports."""
+def ssa_body(fn, layout, edges):
+    """Use the scalar emitter for both properties, retaining symbolic imports."""
     ops = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv",
            "urem", "srem", "icmp", "select", "zext", "sext", "trunc", "gep", "load",
-           "alloca", "phi", "freeze", "call"}
+           "alloca", "phi", "freeze", "call", "extractvalue", "ptrtoint", "inttoptr", "store"}
     blocks = fn["blocks"]
     if not blocks or blocks[0][0] != "entry":
         return None
     for _, block in blocks:
         if not block or block[-1]["op"] not in ("ret", "br", "cbr", "switch", "unreachable"):
             return None
-        if any(i["op"] not in ops or "checked" in i or "site" in i for i in block[:-1]):
+        if any(i["op"] not in ops or "site" in i for i in block[:-1]):
             return None
     # For pointer tables, the leading zero does not change the address.
     # Reuse the scalar emitter with the element stride from the module ABI.
@@ -58,7 +58,13 @@ def read_only_body(fn, layout):
     definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
     if not marker or "Instr.extram " in definition:
         return None
-    return definition
+    # The emitter narrows a register immediately before a narrow switch.
+    cfg = []
+    for label, block in fn["blocks"]:
+        term = block[-1]
+        extra = term["op"] == "switch" and term["v"].startswith("%") and int(term["ty"][1:]) < 64
+        cfg.append((label, len(block) + int(extra), sorted(edges(term))))
+    return definition, cfg
 
 
 def tarjan(graph):
@@ -142,10 +148,27 @@ def call_info(fn, attrs):
 
 def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None):
     text = path.read_text() if text is None else text
-    yield from scan_functions(unit, text, extract.iter_functions(text), owned, rules, ambiguous)
+    # The forward solver also uses the shared scanner through reduced_product.
+    # Keep its raw call inventory intact and specialize only this replay.
+    import forward
+
+    def prepare(fn, row, layout):
+        imports, internal = [], []
+        for site in row["sites"]:
+            ins = fn["blocks"][site["block"]][1][site["index"]]
+            if ins["op"] == "call" and ("checked" in ins or forward.intrinsic(ins)):
+                internal.append({k: site[k] for k in ("operand", "block", "index")})
+            else:
+                imports.append(site)
+        if internal:
+            row["direct"] = sorted(set(row["direct"]) | {"result"})
+        row.update(sites=imports, scalar_sites=internal, body=ssa_body(fn, layout, forward.edges))
+
+    yield from scan_functions(unit, text, extract.iter_functions(text), owned, rules, ambiguous,
+                              prepare=prepare)
 
 
-def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset()):
+def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *, prepare=None):
     """Share a single parsed snapshot with clients that also need SSA bodies."""
     module = digest(text)
     data_layout = extract.DataLayout(text, {})
@@ -188,10 +211,12 @@ def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset()):
             info = [(None, None, False)] * len(sites)
         for site, (_, sig, readonly) in zip(sites, info):
             site.update(signature=[layout, sig] if sig else None, readonly=readonly)
-        yield dict(unit=unit, name=name, implementation=digest([unit, module, fn["header"]]),
-                   definition=read_only_body(fn, data_layout),
+        row = dict(unit=unit, name=name, implementation=digest([unit, module, fn["header"]]),
                    local=bool(re.match(r"define (?:private|internal) ", head)),
                    abi=[layout, abi] if abi else None, direct=sorted(direct), sites=sites)
+        if prepare:
+            prepare(fn, row, data_layout)
+        yield row
 
 
 def resolve(rows, rules, frames):
@@ -295,43 +320,109 @@ def read_only_plan(rows, components, definitions):
                all(j in closed or j in inside for j in s["targets"])
                for i in members for s in rows[i]["sites"]):
             closed.update(inside)
-    uses = [(i, s) for i, r in enumerate(rows) for s in r["sites"] if s["targets"]
+    return sorted(closed)
+
+
+def rank_blocks(cfg, sites, plans):
+    """Longest path including all nested invocations, one pop per call."""
+    labels = [b for b, _, _ in cfg]
+    lengths = {b: n for b, n, _ in cfg}
+    if len(lengths) != len(labels):
+        return None
+    for site in sites:
+        if not site["targets"] or site["needs_ownership"] or not all(j in plans for j in site["targets"]):
+            return None
+        # The original instruction already pays for entry.
+        lengths[labels[site["block"]]] += 1 + max(plans[j][1] for j in site["targets"])
+    pending, incoming, degree = deque(), defaultdict(list), {}
+    for b, _, targets in cfg:
+        degree[b] = len(targets)
+        if not targets:
+            pending.append(b)
+        for dst in targets:
+            incoming[dst].append(b)
+    credit = dict.fromkeys(labels, 0)
+    seen = 0
+    while pending:
+        b = pending.popleft()
+        seen += 1
+        for src in incoming[b]:
+            credit[src] = max(credit[src], lengths[b] + credit[b])
+            degree[src] -= 1
+            if not degree[src]:
+                pending.append(src)
+    if seen != len(labels):
+        return None
+    return [(b, n) for b, n in credit.items() if n], lengths["entry"] + credit["entry"]
+
+
+def step_plan(rows, components, cfgs):
+    plans = {}
+    for component in components:
+        if component["recursive"]:
+            continue
+        i = component["members"][0]
+        if i in cfgs and (plan := rank_blocks(cfgs[i], rows[i]["sites"], plans)):
+            plans[i] = plan
+    return plans
+
+
+def discharged(rows, indices):
+    closed = set(indices)
+    return [(i, s) for i, r in enumerate(rows) for s in r["sites"] if s["targets"]
             and not s["needs_ownership"] and all(j in closed for j in s["targets"])]
-    return sorted(closed), uses
 
 
-def coverage(rows, components, indices, uses):
+def baseline(row, key):
+    return not row["sites"] and (key == "step_bound" or not row["scalar_sites"])
+
+
+def coverage(rows, components, indices, uses, plans=None):
+    key, title, ns = (("step_bound", "selected CPU step bound", "Budget") if plans is not None
+                      else ("read_only", "per-CPU write exclusion", "ReadOnly"))
     closed = set(indices)
     for _, site in uses:
-        site["read_only_discharged"] = True
-    before = sum(not rows[i]["sites"] for i in indices)
+        site[key + "_discharged"] = True
+    before = sum(baseline(rows[i], key) for i in indices)
     depth = {}
     for rank, component in enumerate(components):
         if component["members"][0] in closed:
             depth[rank] = 1 + max((depth[d] for d in component["dependencies"]), default=0)
     for i in indices:
-        rows[i]["read_only"] = dict(residual=[], baseline=not rows[i]["sites"])
-    return dict(property="per-CPU write exclusion on emitted SSA with symbolic imports",
-                machine="Solver.CallGraph.ReadOnly.machine", theorem="Solver.CallGraph.ReadOnly.verified",
+        rows[i][key] = dict(residual=[], baseline=baseline(rows[i], key))
+        if plans is not None:
+            rows[i][key].update(ranks=plans[i][0], limit=plans[i][1])
+    return dict(property=title + " on emitted SSA with symbolic imports",
+                machine="Solver.CallGraph.ReadOnly.machine", theorem=f"Solver.CallGraph.{ns}.verified",
                 before=dict(ClosedForProperty=before, discharged_sites=0),
                 after=dict(Extracted=len(rows), LocallyCertified=len(closed),
                            ConditionallyMachineVerified=len(closed), ClosedForProperty=len(closed),
                            discharged_sites=len(uses), indirect_sites=sum(s["indirect"] for _, s in uses),
                            sites_in_closed_callers=sum(i in closed for i, _ in uses),
+                           callers_with_imports=sum(bool(rows[i]["sites"]) for i in indices),
+                           indirect_in_closed_callers=sum(i in closed and s["indirect"] for i, s in uses),
                            longest_component_chain=max(depth.values(), default=0),
                            recursive_components=sum(c["recursive"] and c["members"][0] in closed
                                                     for c in components)))
 
 
-def render_read_only(rows, definitions, indices, uses):
+def render_property(rows, indices, uses, plans=None):
+    """Share the program partition, leaf comparison and site audits."""
+    import forward
+
+    bounded = plans is not None
+    key, ns, ty = (("step_bound", "Budget", "Code") if bounded
+                   else ("read_only", "ReadOnly", "Image"))
     if not indices:
         return ""
-    lines = ["open Klean.Llvm"]
-    for i in indices:
-        lines.append(f"namespace Input{i}\n{definitions[i]}\nend Input{i}")
-        if not rows[i]["sites"]:
-            name = f'Input{i}.fn_{extract.lean_symbol(rows[i]["name"])}'
-            lines.append(f"theorem before{i} : Solver.EndToEnd.ReadOnly.Verified {name} :=\n"
+    lines = [f"namespace Replay{ns}"]
+    before = [i for i in indices if baseline(rows[i], key)]
+    for i in before:
+        name = f'Input{i}.fn_{extract.lean_symbol(rows[i]["name"])}'
+        if bounded:
+            lines.append(forward.statement(i, name, "StepBound", plans[i]))
+        else:
+            lines.append(f"theorem cert_{i} : Solver.EndToEnd.ReadOnly.Verified {name} :=\n"
                          "  Solver.EndToEnd.ReadOnly.verified (by decide +kernel)")
 
     def leaf(i):
@@ -342,7 +433,11 @@ def render_read_only(rows, definitions, indices, uses):
             if links.setdefault(s["operand"], s["initial"]) != s["initial"]:
                 raise ValueError("ambiguous SSA import")
         imports = ", ".join(f"({json.dumps(k)}, {v})" for k, v in links.items())
-        return f'(.leaf {i} ⟨0x{row["implementation"]}, {name}, [{imports}]⟩)'
+        body = f'⟨0x{row["implementation"]}, {name}, [{imports}]⟩'
+        if bounded:
+            ranks, limit = plans[i]
+            body = f"⟨{body}, {forward.pairs(ranks)}, {limit}⟩"
+        return f"(.leaf {i} {body})"
 
     proofs = []
 
@@ -354,35 +449,36 @@ def render_read_only(rows, definitions, indices, uses):
 
     def split(lo, hi):
         if hi - lo <= 32:
-            lines.append(f"def code{lo} : ReadOnly.Image := {tree(lo, hi)}")
-            proofs.append(f"theorem checked{lo} : ReadOnly.checkPart graph program code{lo} = true "
+            lines.append(f"def code{lo} : {ns}.{ty} := {tree(lo, hi)}")
+            proofs.append(f"theorem checked{lo} : {ns}.checkPart graph program code{lo} = true "
                           ":= by decide +kernel")
             return f"code{lo}", f"checked{lo}"
         mid = (lo + hi) // 2
         a, ha = split(lo, mid)
         b, hb = split(mid, hi)
         return (f"(.fork {indices[mid]} {a} {b})",
-                f"(ReadOnly.combine {indices[mid]} {ha} {hb})")
+                f"({ns}.combine {indices[mid]} {ha} {hb})")
 
     program, proof = split(0, len(indices))
-    lines.extend([f"def program : ReadOnly.Image := {program}", *proofs,
-                  "theorem closed : ReadOnly.Verified program :=\n"
-                  f"  ReadOnly.verified graphOK {proof} (by decide +kernel)"])
+    term = (f"Budget.verified {proof}" if bounded else
+            f"ReadOnly.verified graphOK {proof} (by decide +kernel)")
+    lines.extend([f"def program : {ns}.{ty} := {program}", *proofs,
+                  f"theorem closed : {ns}.Verified program := {term}"])
     audits = ["``closed"]
     for offset in range(0, len(uses), 64):
         entries = ", ".join(f'⟨{i}, {s["initial"]}⟩' for i, s in uses[offset:offset+64])
         lines.append(f"def uses{offset} : List ReadOnly.Use := [{entries}]\n"
-                     f"theorem sites{offset} : ReadOnly.Discharged program uses{offset} :=\n"
-                     "  ReadOnly.discharge (g := graph) closed (by decide +kernel)")
+                     f"theorem sites{offset} : {ns}.Discharged program uses{offset} :=\n"
+                     f"  {ns}.discharge (g := graph) closed (by decide +kernel)")
         audits.append(f"``sites{offset}")
     lines.append("run_meta do\n  let env ← Lean.getEnv\n"
                  f"  unless (Klean.badAxiomsOf env [{', '.join(audits)}]).isEmpty do\n"
                  '    throwError "SSA audit failed"')
-    baseline = [i for i in indices if not rows[i]["sites"]]
-    if baseline:
-        lines.append(f"  for i in ({baseline} : List Nat) do\n"
-                     '    unless Klean.constantOk env (Lean.Name.mkSimple s!"before{i}") do\n'
+    if before:
+        lines.append(f"  for i in ({before} : List Nat) do\n"
+                     f'    unless Klean.constantOk env (Lean.Name.str (Lean.Name.mkSimple "Replay{ns}") s!"cert_{{i}}") do\n'
                      '      throwError "leaf audit failed"')
+    lines.append(f"end Replay{ns}")
     return "\n".join(lines)
 
 
@@ -427,7 +523,7 @@ def render(rows):
         return f"(.fork {mid} {a} {b})", f"(combine {mid} {ha} {hb})"
 
     graph, proof = split(0, len(rows))
-    return "\n".join(["""import Solver.CallGraph.ReadOnly
+    return "\n".join(["""import Solver.CallGraph.Budget
 import Solver.AxiomGate
 open Solver.CallGraph
 set_option maxRecDepth 100000
@@ -443,6 +539,8 @@ run_meta do
 
 
 def main():
+    import forward
+
     ap = argparse.ArgumentParser(description=__doc__)
     inputs = ap.add_mutually_exclusive_group(required=True)
     inputs.add_argument("--work-dir", type=Path, help="snapshot of .ll translation units")
@@ -465,22 +563,25 @@ def main():
     ambiguous = indirect.ambiguous_globals(text for _, _, text in loaded)
     rows = [r for unit, path, text in loaded
             for r in scan(unit, path, set(args.owned), rules, ambiguous=ambiguous, text=text)]
+    del loaded
     if not rows:
         ap.error("no definitions in input")
-    definitions = {}
+    definitions, cfgs = {}, {}
     for i, r in enumerate(rows):
-        definition = r.pop("definition")
-        if definition:
+        if body := r.pop("body"):
+            definition, cfgs[i] = body
             definitions[i] = definition
             r["definition_sha256"] = sha256(definition.encode()).hexdigest()
     try:
         graph = resolve(rows, rules, set(args.require_frame))
     except ValueError as err:
         ap.error(str(err))
-    sources = [__file__, indirect.__file__, summary.__file__, extract.__file__, summary.flow.__file__,
+    sources = [__file__, forward.__file__, indirect.__file__, summary.__file__, extract.__file__, summary.flow.__file__,
                ROOT / "lean-toolchain", ROOT / "lake-manifest.json",
                ROOT / "solver/Solver/Machine/Relocation.lean",
                ROOT / "solver/Solver/EndToEnd/ReadOnly.lean",
+               ROOT / "solver/Solver/EndToEnd/StepBound.lean",
+               ROOT / "solver/Solver/Certificate/Cutpoint.lean",
                ROOT / "solver/Solver/EndToEnd/SSA.lean",
                ROOT / "solver/Solver/Llvm/Effect.lean",
                ROOT / "solver/Solver/Llvm/Semantics.lean",
@@ -492,8 +593,15 @@ def main():
     with closing(sqlite3.connect(args.cache or ":memory:")) as db:
         db.execute("CREATE TABLE IF NOT EXISTS summaries (id TEXT PRIMARY KEY, effects TEXT NOT NULL)")
         components, hits = infer(rows, graph, version, db)
-        indices, uses = read_only_plan(rows, components, definitions)
-        code = render(rows) + "\n" + render_read_only(rows, definitions, indices, uses)
+        indices = read_only_plan(rows, components, definitions)
+        plans = step_plan(rows, components, cfgs)
+        uses = discharged(rows, indices)
+        bounded_uses = discharged(rows, plans)
+        inputs = [f"namespace Input{i}\n{definitions[i]}\nend Input{i}"
+                  for i in sorted(set(indices) | plans.keys())]
+        code = "\n".join([render(rows), "open Klean.Llvm", *inputs,
+                          render_property(rows, indices, uses),
+                          render_property(rows, sorted(plans), bounded_uses, plans)])
         if args.out_lean:
             args.out_lean.write_text(code)
         if not args.propose_only:
@@ -506,11 +614,13 @@ def main():
                  recursive=sum(c["recursive"] for c in components),
                  resolved_indirect=sum(bool(s["targets"]) and s["indirect"]
                                        for r in rows for s in r["sites"]),
+                 scalar_sites=sum(len(r["scalar_sites"]) for r in rows),
                  open_sites=sum(not s["targets"] for r in rows for s in r["sites"]),
                  frames={e: sum(e not in r["effects"] for r in rows) for e in ("resource", "write")},
                  replayed=not args.propose_only)
     if not args.propose_only:
         stats["read_only"] = coverage(rows, components, indices, uses)
+        stats["step_bound"] = coverage(rows, components, plans, bounded_uses, plans)
     if args.json:
         args.json.write_text(json.dumps(dict(stats=stats, version=version, components=components,
                                              required_frames=args.require_frame, owned=args.owned, rows=rows), indent=1))

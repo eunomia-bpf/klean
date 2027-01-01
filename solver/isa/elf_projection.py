@@ -40,10 +40,34 @@ def entries(path):
 # Search only selects which concrete byte lists to send to the kernel.
 DRIVER = r"""
 import Solver.Certificate.LinkedFlow
+import Solver.Certificate.LinkedValue
 import Solver.AxiomGate
 open Lean Elab Command Solver.Certificate.LinkedImage Solver.Certificate.LinkedLeaf
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0
+namespace Values
+open Solver.Certificate.LinkedValue
+def chunksOf (data : List (List Nat)) : Chunks := data.map (·.map UInt8.ofNat)
+
+/-- Lengths come from the same proposals as the graph pass. Search
+ends at the first control transfer, never at an arbitrary byte match. -/
+def discover (l : Layout) (width : Nat → Nat) (start extent : Nat) :
+    Option (Result × Chunks) := do
+  let mut pc := start
+  let mut chunks := #[]
+  for _ in [:extent] do
+    let n := width pc
+    guard (0 < n && n ≤ 15 && pc+n ≤ start+extent)
+    let bs ← Solver.Certificate.LinkedImage.project l pc n
+    chunks := chunks.push bs
+    match ← Solver.Binary.decode bs with
+    | .trap | .user ⟨.ret, _⟩ | .user ⟨.jmp (.rel _), _⟩ =>
+      return (← Solver.Certificate.LinkedValue.check start none chunks.toList, chunks.toList)
+    | .user u => guard (classify u.op).isSome
+    pc := pc + n
+  none
+end Values
+
 run_cmd do
   let some path ← IO.getEnv "KLEAN_ELF" | throwError "missing file"
   let file ← IO.FS.readBinFile path
@@ -55,8 +79,25 @@ run_cmd do
   let width := fun pc => if pc < BASE + bias then 0 else
     (widths[pc - (BASE + bias)]?.getD 65).toNat - 65
   let mut count := 0
-  for (addr, extent) in (ENTRIES : Array (Nat × Nat)) do
+  let entries : Array (Nat × Nat) := ENTRIES
+  let starts := entries.foldl (fun set pair => set.insert (pair.1 + bias)) (∅ : Std.HashSet Nat)
+  let mut values := 0
+  for (addr, extent) in entries do
     let pc := addr + bias
+    if let some (result, chunks) := Values.discover l width pc extent then
+      if (match result with | .tail dst => starts.contains dst | _ => true) then
+        let data := chunks.map (·.map UInt8.toNat)
+        let name := Name.mkSimple s!"observation_{values}"
+        let id := mkIdent name
+        let (kind, value, term) ← match result with
+          | .tail v => pure ("tail", v, ← `(Solver.Certificate.LinkedValue.Result.tail $(quote v)))
+          | .ret v => pure ("ret", v, ← `(Solver.Certificate.LinkedValue.Result.ret $(quote v)))
+          | .enter v k => pure ("syscall", v, ← `(Solver.Certificate.LinkedValue.Result.enter $(quote v) $(quote k)))
+        elabCommand (← `(theorem $id : Solver.Certificate.LinkedValue.Verified $(quote addr) $(quote bias)
+          (Values.chunksOf $(quote data)) $term := Solver.Certificate.LinkedValue.verified (by decide +kernel)))
+        unless Klean.constantOk (← getEnv) name do throwError "value certificate audit failed"
+        IO.println s!"value {addr} {kind} {value} {data}"
+        values := values + 1
     let name := Name.mkSimple s!"cert_{count}"
     let ident := mkIdent name
     if let some (rank, bs) := discover l pc extent then
@@ -75,7 +116,7 @@ run_cmd do
       IO.println s!"graph {addr} {stack} {data}"
     unless Klean.constantOk (← getEnv) name do throwError "certificate audit failed"
     count := count + 1
-  IO.println s!"checked {count}"
+  IO.println s!"checked {count} {values}"
 """
 
 
@@ -114,7 +155,8 @@ def replay(path, bias=0):
                          text=True, stdout=subprocess.PIPE, env=dict(os.environ, KLEAN_ELF=str(path)))
     if run.returncode:
         raise ValueError(run.stdout[:3000])
-    slots = count = None
+    slots = count = values = None
+    observed = set()
     closed = set()
     leaves = stack_graphs = callers = 0
     for line in run.stdout.splitlines():
@@ -145,10 +187,31 @@ def replay(path, bias=0):
             stack_graphs += stack
             callers += any(r["nested"] for r in graph)
             closed.add(pc)
+        elif tag == "value":
+            addr, kind, number, data = value.split(" ", 3)
+            pc = int(addr)
+            chunks = [bytes(bs) for bs in json.loads(data)]
+            if (pc in observed or kind not in {"ret", "syscall", "tail"}
+                    or (kind == "tail" and int(number) - bias not in rows)
+                    or not 0 < sum(map(len, chunks)) <= rows[pc]["extent"]):
+                raise ValueError("inconsistent boundary receipt")
+            rows[pc].update(runtime_pc=pc + bias, boundary=dict(
+                kind=kind, value=int(number), residual=[], chunks=[bs.hex() for bs in chunks]))
+            observed.add(pc)
         elif tag == "checked":
-            count = int(value)
-    if count != len(closed) or slots is None or sha256(path.read_bytes()).hexdigest() != digest:
+            count, values = map(int, value.split())
+    if (count != len(closed) or values != len(observed) or slots is None
+            or sha256(path.read_bytes()).hexdigest() != digest):
         raise ValueError("incomplete replay or changed ELF")
+
+    def tiers(n):
+        return dict(Extracted=len(rows), LocallyCertified=n,
+                    ConditionallyMachineVerified=n, ClosedForProperty=n)
+
+    boundary = dict(theorem="Solver.Certificate.LinkedValue.verified",
+                    property="exact trace and unchanged memory with constant RAX at SYSCALL or RET, or fixed tail RIP")
+    for kind in ("syscall", "ret", "tail"):
+        boundary[kind] = tiers(sum(rows[pc]["boundary"]["kind"] == kind for pc in observed))
     return dict(sha256=digest, load_bias=bias, unit="distinct .text function entry",
                 property="data writes confined to quadword pushes through outer RET",
                 theorems=dict(leaf="Solver.Certificate.LinkedImage.verified",
@@ -156,9 +219,8 @@ def replay(path, bias=0):
                 bounded_leaves=leaves, read_only=count - stack_graphs, stack_graphs=stack_graphs,
                 direct_callers=callers,
                 relocations=dict(relative=slots.count(8), glob_dat=slots.count(6), jump_slot=slots.count(7)),
-                tiers=dict(Extracted=len(rows), LocallyCertified=count,
-                           ConditionallyMachineVerified=count, ClosedForProperty=count),
-                LinkedBinaryClosed=count, entries=list(rows.values()))
+                tiers=tiers(count), boundary=boundary, LinkedBinaryClosed=len(closed | observed),
+                entries=list(rows.values()))
 
 
 def pair(report, work, build):
@@ -167,6 +229,7 @@ def pair(report, work, build):
     import sys
     sys.path.insert(0, str(ROOT / "solver/flow"))
     import cache
+    import linked_value
     from summary import extract
 
     addresses = defaultdict(list)
@@ -223,3 +286,4 @@ def pair(report, work, build):
                               ("flowPaired" if "graph" in row else "paired"))
             count += 1
     report["paired_read_only"] = count
+    linked_value.pair(report, addresses, sources)

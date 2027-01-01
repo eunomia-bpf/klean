@@ -3,6 +3,38 @@ import Lean.Data.Json
 
 open Solver.Binary X86
 
+-- SIMD mandatory prefixes select an operation and precision. Integer
+-- register width for conversions remains independent of the XMM format.
+example : decode [0xf2, 0x4d, 0x0f, 0x2a, 0xca] = some (.user
+    ⟨.vcvtsi2 true true .x9 .r10, 5⟩) := by decide +kernel
+example : decode [0xf3, 0x0f, 0x11, 0xca] = some (.user
+    ⟨.vmovs .d .x2 .x1, 4⟩) := by decide +kernel
+example : decode [0xf2, 0x0f, 0x59, 0x44, 0x88, 0xfc] = some (.user
+    ⟨.varithm .mul .q .x0 {base := some .rax, index := some .rcx, scale := .s4, disp := -4}, 6⟩) :=
+  by decide +kernel
+example : decode [0x66, 0x45, 0x0f, 0x7f, 0x08] = some (.user
+    ⟨.vstore .dqa {base := some .r8} .x9, 5⟩) := by decide +kernel
+example : decode [0x66, 0x0f, 0x57, 0xc0] = some (.user
+    ⟨.vbin .xorpd .x0 .x0, 4⟩) := by decide +kernel
+example : decode [0xf3, 0x0f, 0x28, 0xc0] = none := by decide +kernel
+example : decode [0xf2, 0xf3, 0x0f, 0x10, 0xc0] = none := by decide +kernel
+example : decode [0xf2, 0x0f, 0x59, 0x44, 0x88] = none := by decide +kernel
+example : decode [0x0f, 0x57, 0xc0, 0xc3] = none := by decide +kernel
+
+-- DF can be set across REP restarts, never across an exit or system entry.
+example : Direction.Closed 16 5
+    [[0xfd], [0xf3, 0xa4], [0xfc], [0xc3]] :=
+  Direction.closed (by decide +kernel)
+example : Direction.Closed 32 7 [[0xfd], [0xf3, 0x48, 0xab], [0xfc], [15, 5]] :=
+  Direction.closed (by decide +kernel)
+example : Direction.Closed 16 6 [[0xf2, 0x0f, 0x58, 0xc1], [0xff, 0xd0]] :=
+  Direction.closed (by decide +kernel)
+example : Direction.accept 16 5 [[0xfd], [0xf3, 0xa4], [0x90], [0xc3]] = false := by decide +kernel
+example : Direction.accept 16 3 [[0xfd], [0xf3, 0xa4]] = false := by decide +kernel
+example : Direction.accept 16 3 [[0xfd], [15, 5]] = false := by decide +kernel
+example : Direction.accept 16 3 [[0xfd], [0xff, 0xe0]] = false := by decide +kernel
+example : Direction.accept 16 2 [[0xfc], [0xc3], [0xfd]] = false := by decide +kernel
+
 -- Width, REX extensions, SIB, RIP-relative and signed fields.
 example : decode [0x4f, 0x8b, 0x54, 0xac, 0xf8] = some (.user
     ⟨.mov .q (.reg .r10) (.mem {base := some .r12, index := some .r13, scale := .s4, disp := -8}), 5⟩) := by decide +kernel
@@ -26,6 +58,10 @@ example : Certified 32 [[0xf3, 0x48, 0xab]] := certify (by decide +kernel)
 example : Certified 32 [[0xa4], [0xff, 0xca], [0x75, 0xfb]] := certify (by decide +kernel)
 example : Certified 32 [[0x48, 0xab], [0x48, 0xff, 0xc9], [0x75, 0xf9]] :=
   certify (by decide +kernel)
+
+example : Control.Closed 32 9 [[0xf2, 0x0f, 0x58, 0xc1], [0x0f, 0x57, 0xc0], [0x90], [0xc3]] :=
+  Control.closed (by decide +kernel)
+example : Control.accept 32 4 [[0xf2, 0x0f, 0x58, 0xc1]] = false := by decide +kernel
 
 -- Both successors must be valid. A displacement into an immediate,
 -- an unsupported suffix after RET, or an indirect call breaks closure.
@@ -97,10 +133,15 @@ example : (file 0xcc).slice 120 2 ≠ [0x90, 0xc3] := by decide +kernel
 example : (file 0xc3).slice 119 2 ≠ [0x90, 0xc3] := by decide +kernel
 example : ¬({text with len := 3}).ok (file 0xc3) := by decide +kernel
 
+example : LinkedDirection (file 0xc3) 4096 2 [[0x90], [0xc3]] :=
+  linkedDirection (r := text) parsed (by decide +kernel) (.head _) (by decide +kernel)
+    (by decide +kernel) (Direction.closed (by decide +kernel))
+
 end Fixture
 
 /- Optional artifact replay. The command in extract_asm_regions.py emits
-numeric literals for kernel replay. In --whole mode these include the complete
+numeric literals for kernel replay. --whole checks control flow and --direction
+checks the direction flag. Both modes include the complete
 file, program headers, exact instruction windows and optional symbol slots.
 The default mode only checks fragments, with file binding at runtime. -/
 
@@ -193,7 +234,7 @@ private def emitFile (file : ByteArray) (img : Image) : IO (Array (Nat × Nat)) 
   IO.println s!"  apply File.parsed (off := {off}) (stride := {stride}) (count := {count})"
   IO.println "  · decide +kernel"
   IO.println "  · simp only [headers, header, File.le_eq, File.length] <;> rfl"
-  IO.println "  · simp only [check, segments, List.all_cons, List.all_nil, File.segment_size] <;> rfl"
+  IO.println "  · simp only [check, segments, List.all_cons, List.all_nil, File.segment_size] <;> decide +kernel"
   for (base, _, fields) in exec do
     IO.println s!"def text{base} : Mapping := ⟨{fields.replace " " ", "}⟩"
     IO.println s!"theorem valid{base} : (text{base}).ok binary := by decide +kernel"
@@ -202,9 +243,11 @@ private def emitFile (file : ByteArray) (img : Image) : IO (Array (Nat × Nat)) 
   return exec.map fun (base, last, _) => (base, last)
 
 def main (args : List String) : IO Unit := do
-  let whole := args.head? == some "--whole"
+  let direction := args.head? == some "--direction"
+  let whole := direction || args.head? == some "--whole"
+  let accept := if direction then Direction.accept else Control.accept
   let [image, manifest] := (if whole then args.drop 1 else args)
-    | throw (IO.userError "expected [--whole] IMAGE REGIONS.jsonl")
+    | throw (IO.userError "expected [--whole | --direction] IMAGE REGIONS.jsonl")
   let file ← IO.FS.readBinFile image
   unless le file 18 2 == some 62 do throw (IO.userError "expected x86-64")
   let linked := le file 16 2 != some 1
@@ -240,18 +283,21 @@ def main (args : List String) : IO Unit := do
         unless window im (fun addr => (find im addr).any (·.exec)) s.pc s.bytes.length == some s.bytes do
           throw (IO.userError s!"invalid executable window at {address s.pc}")
     if whole then
-      if Control.accept r.pc size bs then
+      if accept r.pc size bs then
         IO.eprintln s!"candidate {address r.pc} {size} {r.name}"
         let some (base, _) := exec.find? (fun (a,b) => a ≤ r.pc && r.pc + size ≤ b)
           | throw (IO.userError "missing executable segment")
-        let goal := s!"Linked binary {r.pc} {size} {bs}"
+        let (property, proof, close) := if direction then
+          ("LinkedDirection", "linkedDirection", "Direction.closed")
+        else ("Linked", "linked", "Control.closed")
+        let goal := s!"{property} binary {r.pc} {size} {bs}"
         if let some (table, slot) := r.symbol then
           IO.println s!"theorem range{count} : binary.function {table} {slot} {r.pc} {size} = true ∧ {goal} :="
           IO.println "  And.intro (by decide +kernel) <|"
         else
           IO.println s!"theorem range{count} : {goal} :="
-        IO.println s!"    linked parsed valid{base} mem{base} (by decide +kernel) (by decide +kernel)"
-        IO.println "      (Control.closed (by decide +kernel))"
+        IO.println s!"    {proof} parsed valid{base} mem{base} (by decide +kernel) (by decide +kernel)"
+        IO.println s!"      ({close} (by decide +kernel))"
         IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``range{count} do throwError \"axiom audit failed\""
         count := count + 1
     else

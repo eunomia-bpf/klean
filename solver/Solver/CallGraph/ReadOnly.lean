@@ -25,20 +25,24 @@ def Image.lookup (i : Nat) : Image → Option Body
 
 /-- Direct symbols and SSA registers have disjoint, caller-local namespaces.
 An absent binding permits arbitrary effects, including writes. -/
-def choices (img : Image) (i : Nat) (a : Call) : List Nat :=
-  let links := ((img.lookup i).map Body.imports).getD []
+def Body.targets (b : Body) (a : Call) : List Nat :=
+  let links := b.imports
   match a.callee with
   | .fn name => (links.lookup ("@" ++ name)).getD []
   | .indirect (.reg name) => (links.lookup ("%" ++ name)).getD []
   | _ => []
 
-private def matchesSite (js : List Nat) : Site → Bool
+def choices (img : Image) (i : Nat) (a : Call) : List Nat :=
+  ((img.lookup i).map fun b => b.targets a).getD []
+
+def matchesSite (js : List Nat) : Site → Bool
   | .unknown .. => false
   | .known _ t => t.updates.isEmpty && t.initial == js
 
 def accepts (img : Image) (i : Nat) (r : Row) (st : Stmt) : Bool :=
   match st.body with
   | .call a =>
+    (scalarCall a).isSome ||
     let js := choices img i a
     r.sites.any (matchesSite js) && js.all fun j =>
       (img.lookup j).any fun b => match a.callee with
@@ -84,9 +88,11 @@ private theorem checked (ok : checkPart g img part = true) (found : part.lookup 
 write exclusion follows from the post-fixpoint, including on back edges. -/
 theorem resolveCall (graph : check g = true) (row : g.lookup i = some r)
     (quiet : .write ∉ r.effects) {a : Call} {name}
+    (external : (scalarCall a).isSome = false)
     (site : accepts img i r ⟨name, .call a⟩ = true) :
     choices img i a ≠ [] ∧ ∀ j ∈ choices img i a,
       ∃ b target, img.lookup j = some b ∧ g.lookup j = some target ∧ .write ∉ target.effects := by
+  simp only [accepts, external, Bool.false_or] at site
   obtain ⟨existsSite, bodies⟩ := Bool.and_eq_true_iff.mp site
   obtain ⟨s, mem, eq⟩ := List.any_eq_true.mp existsSite
   cases s with
@@ -130,6 +136,7 @@ inductive Transfer (img : Image) (c : CpuId) : State p d → Label → State p d
   | invoke {s : State p d} {f name a rest j b args rt x} (after : Rt)
       (pc : (s.cpus c).control = .running f)
       (call : f.block.body = ⟨name, .call a⟩ :: rest)
+      (external : (scalarCall a).isSome = false)
       (target : j ∈ choices img (s.cpus c).arch.2.current a)
       (found : img.lookup j = some b) (entry : enter b.fn args rt = some x) :
       Transfer img c s .tau (switch s c ⟨j, ((s.cpus c).arch.2.current, resume f rest after) ::
@@ -140,6 +147,7 @@ inductive Transfer (img : Image) (c : CpuId) : State p d → Label → State p d
   | external {s t : State p d} {l f name a rest}
       (pc : (s.cpus c).control = .running f)
       (call : f.block.body = ⟨name, .call a⟩ :: rest)
+      (external : (scalarCall a).isSome = false)
       (missing : choices img (s.cpus c).arch.2.current a = []) :
       Transfer img c s l t
 
@@ -240,7 +248,7 @@ private theorem dma_arch {s t : DMA.State p d} (step : DMA.Step p d s l t) (c : 
   cases step <;> try rfl
   all_goals simp only [DMA.update]; split <;> simp_all
 
-private theorem arch (step : Interleave (stacked p) d bind s l t) (c : CpuId) :
+theorem arch (step : Interleave (stacked p) d bind s l t) (c : CpuId) :
     (t.cpus c).arch = (s.cpus c).arch := by
   cases step with
   | hardware h => exact dma_arch h c
@@ -264,11 +272,11 @@ private theorem transfer (graph : check g = true) (ok : checkPart g img img = tr
     rw [saved] at stack
     simp only [inv, switch, DMA.update, ↓reduceIte]
     exact ⟨stack _ _ List.mem_cons_self, fun k x mem => stack k x (List.mem_cons_of_mem _ mem)⟩
-  | invoke after pc call target found entry =>
+  | invoke after pc call ext target found entry =>
     rw [pc] at cur
     obtain ⟨r, row, quiet, all, here⟩ := cur
     simp only [blockOK, call, List.all_cons, Bool.and_eq_true] at here
-    obtain ⟨b, dest, eq, lookup, absent⟩ := (resolveCall graph row quiet here.2.1).2 _ target
+    obtain ⟨b, dest, eq, lookup, absent⟩ := (resolveCall graph row quiet ext here.2.1).2 _ target
     cases Option.some.inj (found.symm.trans eq)
     obtain ⟨x, entered, initial⟩ := start ok found lookup absent _ _
     cases Option.some.inj (entry.symm.trans entered)
@@ -279,11 +287,11 @@ private theorem transfer (graph : check g = true) (ok : checkPart g img img = tr
     · cases eq
       exact ⟨r, row, quiet, all, Bool.and_eq_true_iff.mpr ⟨here.1, here.2.2⟩⟩
     exact stack k u rest
-  | external pc call missing =>
+  | external pc call ext missing =>
     rw [pc] at cur
     obtain ⟨r, row, quiet, _, here⟩ := cur
     simp only [blockOK, call, List.all_cons, Bool.and_eq_true] at here
-    exact False.elim ((resolveCall graph row quiet here.2.1).1 missing)
+    exact False.elim ((resolveCall graph row quiet ext here.2.1).1 missing)
 
 /-- Same per-CPU observations as the leaf contract, including transfers.
 A device read need not preserve device state. -/

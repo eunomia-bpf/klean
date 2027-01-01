@@ -65,6 +65,17 @@ def Scalar.freeze (bits choice : Nat) (x : Scalar) : Scalar :=
 theorem freeze_defined (w k : Nat) (x : Scalar) :
     ((x.freeze w k).concrete).isSome := by cases x <;> rfl
 
+/-- Symbolic addresses for standalone replay. A leading digit distinguishes
+lengths, then each Unicode scalar occupies 21 bits. A linked execution can
+supply its own bindings, including aliases and unresolved weak symbols. -/
+def symbolicGlobal (name : String) : Word :=
+  ptrOf (name.toList.foldl (fun acc c => acc * 2^21 + c.toNat) 1 + 1) 0
+
+theorem symbolicGlobal_ne_null (name : String) : symbolicGlobal name ≠ 0 := by
+  unfold symbolicGlobal ptrOf
+  rw [Nat.add_zero, Nat.mul_ne_zero_iff]
+  exact ⟨Nat.succ_ne_zero _, Nat.ne_of_gt (Nat.two_pow_pos 64)⟩
+
 /-- Runtime state. -/
 structure Rt where
   mem : Mem
@@ -72,6 +83,11 @@ structure Rt where
   /-- Direct SSA projections only. An aggregate cannot be consumed as a word. -/
   pairs : List (String × Scalar × Scalar) := []
   args : List Word := []
+  globalAddr : String → Word := symbolicGlobal
+  /-- Distinct allocation IDs carry no address ordering. For such pairs,
+  this oracle supplies one replay outcome. Selector proofs quantify over
+  all oracles. The default is only one witness, as for freeze choices. -/
+  ptrOrder : IcmpPred → Word → Word → Bool := fun _ _ _ => false
   /-- external/call oracle: (callee name, argument words) -> result word -/
   callRet : String → List Word → Option Word := fun _ _ => none
   /-- asm oracle: asm text -> input/output words -/
@@ -128,7 +144,8 @@ def evalScalar (r : Rt) (bits : Nat) : Val → Option Scalar
   | .arg i => r.args[i]?.map Scalar.word
   | .int _ v => some (.word (mask bits v))
   | .poison => some .poison
-  | .glob _ | .null | .undef | .unit => some (.word 0)
+  | .glob name => some (.word (r.globalAddr name))
+  | .null | .undef | .unit => some (.word 0)
 
 /-- Only for uses that require a concrete word, including control and addresses. -/
 def evalVal (r : Rt) (bits : Nat) (v : Val) : Option Word :=
@@ -629,6 +646,36 @@ theorem trunc_defined_iff (fw tw : Bits) (fl : Flags) (v : Word) :
   simp [evalTrunc, x]
   split <;> simp [Scalar.concrete] <;> grind
 
+/-- Integer comparisons operate on the low bits only. -/
+@[simp] def compareInt (pred : IcmpPred) (m x y : Nat) : Bool :=
+  let x := maskU m x
+  let y := maskU m y
+  match pred with
+  | .eq => x == y
+  | .ne => x != y
+  | .ult => x < y
+  | .ule => x ≤ y
+  | .ugt => x > y
+  | .uge => x ≥ y
+  | .slt => signedOf m x < signedOf m y
+  | .sle => signedOf m x ≤ signedOf m y
+  | .sgt => signedOf m x > signedOf m y
+  | .sge => signedOf m x ≥ signedOf m y
+
+/-- Equality uses both components of a packed pointer. Only within a
+single block can the offset order determine the comparison directly. -/
+def comparePtr (order : IcmpPred → Word → Word → Bool) (pred : IcmpPred) (x y : Word) : Bool :=
+  match pred with
+  | .eq => x == y
+  | .ne => x != y
+  | _ => if blockOf x == blockOf y then compareInt pred 64 x y else order pred x y
+
+@[simp] def compareWords (order : IcmpPred → Word → Word → Bool)
+    (pred : IcmpPred) (ty : IcmpType) (x y : Word) : Bool :=
+  match ty with
+  | .int w => compareInt pred (if w == 0 then 32 else w) x y
+  | .ptr => comparePtr order pred x y
+
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name
@@ -641,23 +688,10 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       let m := if w == 0 then 32 else w
       return bind (← evalBinary op fl m (← evalScalar r m a) (← evalScalar r m b))
   | .icmp pred w a b =>
-      let m := if w == 0 then 32 else w
+      let m : Nat := if w == 0 then 32 else w
       match ← evalScalar r m a, ← evalScalar r m b with
       | .word x, .word y =>
-        let x := maskU m x
-        let y := maskU m y
-        let test : Bool := match pred with
-          | .eq => x == y
-          | .ne => x != y
-          | .ult => x < y
-          | .ule => x ≤ y
-          | .ugt => x > y
-          | .uge => x ≥ y
-          | .slt => signedOf m x < signedOf m y
-          | .sle => signedOf m x ≤ signedOf m y
-          | .sgt => signedOf m x > signedOf m y
-          | .sge => signedOf m x ≥ signedOf m y
-        return bind (.word (if test then 1 else 0))
+        return bind (.word (if compareWords r.ptrOrder pred w x y then 1 else 0))
       | _, _ => return bind .poison
   | .select c ty t f =>
       match ← evalScalar r 1 c with

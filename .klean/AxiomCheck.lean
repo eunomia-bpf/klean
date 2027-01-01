@@ -1658,6 +1658,7 @@ run_meta do
     ``Solver.CallGraph.Budget.erasure,
     ``Solver.CallGraph.Budget.counted_iff,
     ``Solver.CallGraph.Budget.verified,
+    ``Solver.CallGraph.Budget.depthVerified,
     ``Solver.CallGraph.Budget.bound,
     ``Solver.CallGraph.Budget.discharge,
     ``Solver.CallGraph.Memory.Code.lookup_image,

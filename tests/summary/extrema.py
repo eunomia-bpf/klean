@@ -61,6 +61,18 @@ def main():
     chunks.append(rp.theorem(len(chunks) - 1, functions, single, ranks))
     mutate(byte, single, "call i8 @llvm.umax", "call i8 @llvm.smax", rp.WORD)
 
+    for name in ("umin_byte", "umin_byte_rev"):
+        idx = names[name]
+        assert posts[idx] == rp.Span(0, 128), name
+        sel = {idx: plans[idx]}
+        chunks.append(rp.theorem(len(chunks) - 1, functions, sel, ranks))
+        # A stale bound of 127 must fail at the return.
+        reject(functions, {**sel, idx: replace(sel[idx], post=rp.Span(0, 127))})
+        if name == "umin_byte":
+            mutate(idx, sel, "llvm.umin.i8(i8 %x, i8 128)", "llvm.umax.i8(i8 %x, i8 128)", rp.Span(128, 255))
+        else:
+            mutate(idx, sel, "llvm.umin.i8(i8 128, i8 %x)", "llvm.umax.i8(i8 128, i8 %x)", rp.Span(128, 255))
+
     rp.cache.run_lean("".join(chunks), len(chunks) - 1, rp.cache.MEMORY_MIB)
     print(f"Checked two unsigned extremum tables and rejected {len(chunks) - 3} invalid tables")
 

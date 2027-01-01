@@ -101,6 +101,7 @@ import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
 import Solver.EndToEnd.TranslatedBlock
+import Solver.EndToEnd.SyscallEntry
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
@@ -278,6 +279,13 @@ open Lean
     ``Solver.EndToEnd.LinkedGraph.verified,
     ``Solver.EndToEnd.LinkedGraph.windows,
     ``Solver.EndToEnd.LinkedGraph.replay,
+    ``Solver.Machine.Privilege.isolated,
+    ``Solver.Machine.Privilege.resume,
+    ``Solver.EndToEnd.SyscallEntry.linked,
+    ``Solver.EndToEnd.SyscallEntry.translated,
+    ``Solver.EndToEnd.SyscallEntry.shuffle_frame,
+    ``Solver.EndToEnd.SyscallEntry.enter,
+    ``Solver.EndToEnd.SyscallEntry.leave,
     ``Solver.EndToEnd.TranslatedBlock.split_read,
     ``Solver.EndToEnd.TranslatedBlock.fill_stable,
     ``Solver.EndToEnd.TranslatedBlock.read_mapped,

@@ -161,6 +161,40 @@ boundary. Fetch reads the loaded ELF bytes. The count ends at the first RET or
 unconditional direct JMP. Execution after that transfer, terminal faults,
 interference and the other processors remain open.
 
+### Writes from direct call continuations
+
+Of 48,056 distinct direct CALL addresses proposed by GNU objdump on the
+minimal image above, **1,247** closed across 1,128 enclosing function ranges.
+The continuations contain 2,284 writes. They end at RET in 576 cases and
+direct JMP in 671, with at most 71 instructions from resumption through the
+transfer. Counts are by call site, including sites inside functions whose
+entry paths remain open. Aliases count once.
+
+[Continuation.replay](../solver/Solver/EndToEnd/LinkedWritesBound.lean)
+checks the enclosing ELF symbol and fetches the call and continuation from
+the same executable mapping. A live CALL pushes the exact start address of
+the checked continuation. From any live state at that address, the selected
+processor has a unique execution for each prefix length up to the transfer.
+The store contract records each write using the current operands. Bytes
+outside the dynamic footprint of each prefix retain their values at
+resumption. Instruction fetch uses immutable text and data accesses use
+the sequential virtual store. The result does not establish that the call
+is reachable, that its callee returns, or that the final transfer succeeds.
+
+The sweep found 163 sites outside sized functions, 33,805 without a
+straight path to a supported exit inside the symbol and 1,042 without a
+matching executable mapping or symbol binding. Of the 13,046 remaining
+proposals, 11,799 lacked an accepted plan with at least one write.
+The default linked sweep includes `continuation_writes`. To replay just
+this property in a fresh output directory, run
+
+```sh
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --continuation-writes --work-dir "$WORK/resumed"
+```
+
+The SHA-256 of `continuation-writes.jsonl` is
+`c9df849aecbaac4f8802042f0b913358343e3001e6c1e98182638e4914576929`.
+
 ### Write exclusion through external conditional transfers
 
 On the same minimal image, 249 distinct source ranges contain a proposed

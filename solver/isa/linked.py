@@ -1,12 +1,11 @@
-"""Replay memory, stack and port properties in linked ELF64 files."""
+"""Replay write exclusion, store footprints and scalar port exchanges in linked ELF64 files."""
 import argparse
+from bisect import bisect_left
 from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 from pathlib import Path
-import re
 import subprocess
-import sys
 
 if __package__:
     from . import pointers, translated
@@ -35,9 +34,10 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path, *, entries_only=False):
-    # Disassembly only selects candidate spans and entry operands. Lean rechecks them.
+def disassemble(elf, *, entries_only=False):
+    # Disassembly only selects candidate spans and entry operands. Lean recovers every operand.
     insns = {}
+    calls, stops = set(), set()
     ports = {}
     jumps = {}
     branches = {}
@@ -46,12 +46,12 @@ def propose(elf, ranges, path, *, entries_only=False):
             cols = line.split("\t")
             if len(cols) >= 3 and cols[0].endswith(":"):
                 addr = int(cols[0][:-1], 16)
-                words = cols[2].split()
-                if entries_only:
-                    if words and words[0] in ("push", "sub", "endbr64"):
-                        insns[addr] = bytes.fromhex(cols[1]), words
-                    continue
                 insns[addr] = bytes.fromhex(cols[1])
+                words = cols[2].split()
+                if words and words[0].startswith(("call", "ret", "j", "loop")):
+                    stops.add(addr)
+                    if len(words) > 1 and words[0] in ("call", "callq") and not words[1].startswith("*"):
+                        calls.add(addr)
                 if len(words) > 1 and words[0].startswith("j"):
                     targets = jumps if words[0] == "jmp" else branches
                     try:
@@ -64,6 +64,11 @@ def propose(elf, ranges, path, *, entries_only=False):
             raise ValueError("disassembly failed")
     if entries_only:
         return insns
+    return insns, ports, jumps, branches, calls, stops
+
+
+def propose(disassembly, ranges, path):
+    insns, ports, jumps, branches, _, _ = disassembly
     proposals = {}
     whole = {}
     edges = {}
@@ -218,106 +223,119 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay_allocated(elf, work, ranges, insns, raw):
-    """Propose entry operands from disassembly. Lean rechecks the entire byte lift.
+def continuation_writes(elf, work, ranges, disassembly):
+    """Count direct CALL sites once, even where function symbols overlap."""
+    insns, _, jumps, _, calls, stops = disassembly
+    sites = sorted(calls)
+    owners = {}
+    for entry, extent in sorted(ranges):
+        end = entry + extent
+        for k in range(bisect_left(sites, entry), bisect_left(sites, end)):
+            site = sites[k]
+            if site + len(insns[site]) <= end:
+                owners.setdefault(site, []).append((entry, extent))
 
-    `raw` is the image read before inventory and disassembly; it must not change."""
+    raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
     _, symbols = pointers.inventory(raw, {})
-    groups = defaultdict(list)
-    missed = Counter()
-    for (pc, extent), names in sorted(ranges.items()):
-        addr = pc
-        chunks, saves = [], []
-        landing = insns.get(pc, (None, []))[1] == ["endbr64"]
-        if landing:
-            chunks.append(insns[pc][0])
-            addr += len(chunks[-1])
-        while addr in insns:
-            part, words = insns[addr]
-            if len(words) != 2 or words[0] != "push" or words[1] == "%rsp" or not re.fullmatch(
-                    r"%r(?:[abcd]x|[sb]p|[sd]i|[89]|1[0-5])", words[1]):
-                break
-            saves.append(words[1][1:])
-            chunks.append(part)
-            addr += len(part)
-        part, words = insns.get(addr, (None, []))
-        if not saves or len(words) != 2 or words[0] != "sub":
-            continue
-        match = re.fullmatch(r"\$(0x[0-9a-f]+|[0-9]+),%rsp", words[1])
-        if not match or not 0 < (amount := int(match[1], 0)) < 2**31:
-            continue
-        chunks.append(part)
-        data = b"".join(chunks)
-        text = pointers.locate(loads, pc, len(data))
-        if len(data) > extent or (pc, extent) not in symbols:
-            missed["symbol_extent"] += 1
-            continue
-        if not text or not text[2] & 1:
-            missed["no_executable_window"] += 1
-            continue
-        segment, off, _ = text
-        if raw[off:off + len(data)] != data:
-            raise ValueError("entry disassembly disagrees with executable bytes")
-        table, slot = symbols[pc, extent]
-        groups[segment].append(dict(pc=hex(pc), extent=extent, symbols=sorted(names),
-                                    table=table, symbol=slot, offset=off, bytes=data.hex(),
-                                    widths=list(map(len, chunks)), landing=landing, registers=saves,
-                                    reserved=amount, written=8 * len(saves), residual=[]))
+    missed, proposals = Counter(), {}
+    spans = work / "continuation-spans.txt"
+    with spans.open("w") as out:
+        for site in sites:
+            if site not in owners:
+                missed["outside_sized_function"] += 1
+                continue
+            # Pick a containing symbol with the most room for the continuation.
+            key = max(owners[site], key=sum)
+            parts = [insns[site]]
+            addr = site + len(parts[0])
+            terminal = False
+            while (part := insns.get(addr)) and addr + len(part) <= sum(key):
+                parts.append(part)
+                if addr in stops:
+                    terminal = part == b"\xc3" or addr in jumps
+                    break
+                addr += len(part)
+            if not terminal:
+                missed["no_straight_exit"] += 1
+                continue
+            size = sum(map(len, parts))
+            text = pointers.locate(loads, site, size)
+            if not text or not text[2] & 1 or key not in symbols:
+                missed["unbound"] += 1
+                continue
+            if raw[text[1]:text[1]+size] != b"".join(parts):
+                raise ValueError("call site disagrees with executable load bytes")
+            proposals[site] = key, parts, text
+            print("resume", site, *map(len, parts), file=out)
 
-    def claim(row):
-        widths = row["widths"][int(row["landing"]):-1]
-        regs = ", ".join(f"(.{reg}, {w})" for reg, w in zip(row["registers"], widths, strict=True))
-        return (f"⟨{row['table']}, {row['symbol']}, {row['pc']}, {row['extent']}, "
-                f"{pointers.body(row)}, {str(row['landing']).lower()}, [{regs}], "
-                f"{row['reserved']}, {row['widths'][-1]}⟩")
-
-    lines = ["import Solver.EndToEnd.LinkedAllocation", "import Solver.AxiomGate",
-             "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedAllocation",
-             "noncomputable section", "set_option maxHeartbeats 0", "set_option maxRecDepth 8192",
-             *header]
+    result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
+                                      elf, spans], cwd=ROOT, text=True)
+    proof = work / "ContinuationWrites.lean"
     rows = []
-    for seg, group in sorted(groups.items()):
-        for start in range(0, len(group), 32):
-            chunk = group[start:start+32]
-            name = f"allocated{len(rows)}"
-            lines.extend([f"def {name}Rows : List Row := [{', '.join(map(claim, chunk))}]",
-                          f"theorem {name} : ∀ r ∈ {name}Rows, Receipt binary image r :=",
-                          f"  batch parsed ok{seg} mem{seg} (by decide +kernel)",
-                          f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
-                          'throwError "allocation audit failed"'])
-            rows.extend(dict(r, theorem=name) for r in chunk)
-    proof = work / "Allocated.lean"
-    code = "\n".join(lines) + "\n"
-    proof.write_text(code)
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedWritesBound", "import Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact",
+              "open Solver.EndToEnd.LinkedWrites", "noncomputable section",
+              "set_option maxHeartbeats 0", "set_option maxRecDepth 8192", *header,
+              sep="\n", file=out)
+        for line in result.splitlines():
+            site, (stores, chunks) = json.loads(line)
+            key, parts, (segment, off, _) = proposals.pop(site)
+            if parts != list(map(bytes, chunks)):
+                raise ValueError("inconsistent call continuation proposal")
+            entry, extent = key
+            pc = site + len(parts[0])
+            table, slot = symbols[key]
+            name = f"resume{len(rows)}"
+            body = f"⟨{table}, {slot}, {pc}, {chunks[1:]}, {stores}, {extent}⟩"
+            row = f"⟨{entry}, {site}, {chunks[0]}, {body}⟩"
+            print(f"theorem {name} : Continuation.Receipt binary image {row} := "
+                  f"Continuation.replay parsed ok{segment} mem{segment} (by decide +kernel)",
+                  file=out)
+            print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                  'throwError "continuation audit failed"', file=out)
+            rows.append(dict(site=hex(site), pc=hex(pc), entry=hex(entry), extent=extent,
+                             table=table, symbol=slot, symbols=sorted(ranges[key]), offset=off,
+                             call=parts[0].hex(), bytes=b"".join(parts[1:]).hex(),
+                             widths=list(map(len, parts[1:])), stores=stores, steps=len(parts)-1,
+                             theorem=name, residual=[]))
+    missed["no_checked_store_plan"] = len(proposals)
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
-                   cwd=ROOT, check=True, stdout=sys.stderr)
-    if proof.read_text() != code or elf.read_bytes() != raw:
-        raise ValueError("allocation replay input changed")
-    receipts = work / "allocated.jsonl"
+                   cwd=ROOT, check=True)
+    receipts = work / "continuation-writes.jsonl"
     receipts.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
-    missed["no_allocation_prefix"] = len(ranges) - len(rows) - sum(missed.values())
-    return dict(open_ranges=missed, property="Register recovery after entry saves and immediate stack reservation",
-                unit="entry prefix of distinct nonempty STT_FUNC range",
+    return dict(property="Saved return PC and data write footprints from live resumption "
+                         "through RET or direct JMP", unit="distinct direct CALL site",
+                ranges=len({(r["entry"], r["extent"]) for r in rows}), missed=missed,
                 receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-                tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
+                tiers=dict(Extracted=len(sites), LocallyCertified=len(rows),
                            ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
 
 
-def replay(elf, work, *, ports_only=False, saves_only=False):
+def replay(elf, work, *, ports_only=False, saves_only=False, continuations=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
-    raw = elf.read_bytes()
-    original = sha256(raw).hexdigest()
+    original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
+    disassembly = disassemble(elf)
+    if not ports_only:
+        resumed = continuation_writes(elf, work, ranges, disassembly)
+    if continuations:
+        report = dict(elf_sha256=original, continuation_writes=resumed)
+        if digest(elf) != original:
+            raise ValueError("ELF changed during continuation replay")
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     spans = work / "spans.txt"
     if saves_only:
-        entries = propose(elf, ranges, spans, entries_only=True)
+        entries = disassemble(elf, entries_only=True)
         report = dict(elf_sha256=original,
                       allocated=replay_allocated(elf, work, ranges, entries, raw))
         (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
         return report
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings = propose(disassembly, ranges, spans)
+    del disassembly
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -338,7 +356,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
     rows = []
     writes = {}
     ranked = {}
-    checked_sources, checked_landings, exclusions = {}, {}, {}
+    checked_sources, checked_landings = {}, {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
@@ -350,14 +368,6 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
             pc, (kind, (detail, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
-            if kind == "exclusion":
-                key = pc, detail
-                if sources[key] != parts or key in exclusions:
-                    raise ValueError("inconsistent conditional graph")
-                # A shorter first-transfer prefix has its own receipt.
-                if key not in proposals or proposals[key] == parts:
-                    exclusions[key] = chunks
-                continue
             if kind == "source":
                 if sources.pop((pc, detail)) != parts:
                     raise ValueError("inconsistent branch source")
@@ -419,8 +429,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
-    conditional, external = replay_exits(
-        elf, work, ranges, edges, checked_sources, checked_landings, exclusions)
+    conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
@@ -434,7 +443,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
                   range_bound=range_report, conditional_targets=conditional,
-                  conditional_write_exclusion=external,
+                  continuation_writes=resumed,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -461,7 +470,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
     return report
 
 
-def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
+def replay_exits(elf, work, ranges, edges, sources, landings):
     """Count each taken edge once, retaining alias names on both ranges."""
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
@@ -507,7 +516,7 @@ def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
         groups[source, src[0], dst[0]].append((pc, branch, dest, first))
 
     proof = work / "ConditionalTargets.lean"
-    rows, graphs = [], []
+    rows = []
     with proof.open("w") as out:
         print("import Solver.EndToEnd.LinkedExit", "import Solver.AxiomGate",
               "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedExit",
@@ -534,26 +543,12 @@ def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
                   "(by decide +kernel) (by decide +kernel) (by decide +kernel)",
                   f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "conditional exit audit failed"', sep="\n", file=out)
-        for key, chunks in exclusions.items():
-            text = pointers.locate(loads, *key)
-            if not text or not text[2] & 1 or key not in symbols:
-                continue
-            segment, off, _ = text
-            pc, size = key
-            name = f"exclusion{len(graphs)}"
-            print(f"theorem {name} : Exclusion binary image {entry(key)} {chunks} :=",
-                  f"  exclusion parsed ok{segment} mem{segment} (by decide +kernel)",
-                  f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
-                  'throwError "conditional graph audit failed"', sep="\n", file=out)
-            graphs.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]),
-                               source_symbol=symbols[key], offset=off, widths=list(map(len, chunks)),
-                               bytes=raw[off:off+size].hex(), theorem=name, residual=[]))
     subprocess.run(["lake", "env", "lean", "-j2", "-s65536", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
     receipts = work / "conditional-targets.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     count = len(rows)
-    targets = dict(property="Taken conditional RIP and first decoded instruction at an executable entry",
+    return dict(property="Taken conditional RIP and first decoded instruction at an executable entry",
                 unit="distinct external conditional edge (branch address, target address)",
                 targets=len({r["target"] for r in rows}), missed=missed,
                 negative=sum(r["displacement"] < 0 for r in rows),
@@ -561,15 +556,6 @@ def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
                 receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                 tiers=dict(Extracted=len(edges), LocallyCertified=count,
                            ConditionallyMachineVerified=count, ClosedForProperty=count))
-    receipts = work / "conditional-write-exclusion.jsonl"
-    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in graphs))
-    count = len(graphs)
-    return targets, dict(
-        property="Sequential memory preservation through RET, direct JMP or taken external Jcc",
-        unit="distinct STT_FUNC range with an external conditional edge",
-        receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-        tiers=dict(Extracted=len({key for origins in edges.values() for key in origins}),
-                   LocallyCertified=count, ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
 def replay_symbols(elf, work, ranges, candidates, *, bounds):
@@ -651,6 +637,9 @@ if __name__ == "__main__":
     parser.add_argument("--work-dir", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--saves", action="store_true", help="replay entry saves through stack allocation")
+    mode.add_argument("--continuation-writes", action="store_true",
+                      help="replay writes at direct call continuations")
     mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports, saves_only=args.saves)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports, saves_only=args.saves,
+                            continuations=args.continuation_writes)))

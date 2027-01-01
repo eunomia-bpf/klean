@@ -137,8 +137,49 @@ def gepOf (m : Mem) (elem : Ty) (base : Word) (r : Rt) (steps : List GepStep) : 
             loop (i + 1) nextObj acc' rest
   loop 0 elem base steps
 
+/-- Scalar bit counts use the overloaded operand width. Vector and
+unrecognized calls remain outside this fragment. -/
+inductive BitCount where
+  | leading | trailing | population
+
+def BitCount.parse (name : String) : Option (BitCount × Nat) := do
+  -- Character lists keep literal call sites reducible in kernel replay.
+  let ["llvm", op, ty] := (name.toList.splitOn '.').map String.ofList | none
+  let kind ← match op with
+    | "ctlz" => some BitCount.leading
+    | "cttz" => some BitCount.trailing
+    | "ctpop" => some BitCount.population
+    | _ => none
+  let w := (ty.toList.drop 1).foldl (fun n c => 10 * n + (c.toNat - '0'.toNat)) 0
+  guard (w > 0 && ty == "i" ++ toString w)
+  return (kind, w)
+
+def BitCount.eval (op : BitCount) (w : Nat) (args : List Scalar) : Option Scalar :=
+  match op, args with
+  | .population, [x] =>
+    some (x.map fun v => (List.range w).countP v.testBit)
+  | .leading, [x, .word flag] | .trailing, [x, .word flag] => do
+    guard (flag ≤ 1)
+    let .word v := x | return .poison
+    let v := maskU w v
+    if v == 0 then return if flag == 1 then .poison else .word w
+    return .word (if let .leading := op then w - 1 - v.log2
+      else ((List.range w).find? v.testBit).getD w)
+  | _, _ => none
+
+theorem BitCount.propagate (w : Nat) (flag : Bool) :
+    leading.eval w [.poison, .word flag.toNat] = some .poison ∧
+    trailing.eval w [.poison, .word flag.toNat] = some .poison ∧
+    population.eval w [.poison] = some .poison := by
+  cases flag <;> exact ⟨rfl, rfl, rfl⟩
+
+theorem BitCount.zero_poison (w : Nat) :
+    leading.eval w [.word 0, .word 1] = some .poison ∧
+    trailing.eval w [.word 0, .word 1] = some .poison := by
+  simp [eval, maskU, guard]
+
 /-- Simple LLVM intrinsics used by clang lowering of C helpers. -/
-def intrinsic (name : String) (args : List Word) : Option Word :=
+private def wordIntrinsic (name : String) (args : List Word) : Option Word :=
   match name, args with
   | "llvm.umin.i8", [a, b] => some (maskU 8 (min a b))
   | "llvm.umin.i16", [a, b] => some (maskU 16 (min a b))
@@ -150,8 +191,6 @@ def intrinsic (name : String) (args : List Word) : Option Word :=
   | "llvm.smin.i64", [a, b] => some (mask 64 (min (signedOf 64 a) (signedOf 64 b)))
   | "llvm.smax.i32", [a, b] => some (mask 32 (max (signedOf 32 a) (signedOf 32 b)))
   | "llvm.smax.i64", [a, b] => some (mask 64 (max (signedOf 64 a) (signedOf 64 b)))
-  | "llvm.ctlz.i32", [a, _] => some (maskU 32 (32 - Nat.log2 (a ||| 1) - 1))
-  | "llvm.cttz.i32", [a, _] => some (maskU 32 (if a == 0 then 32 else 0))
   | "llvm.bswap.i32", [a] => some (maskU 32 ((a % 256) * 2^24 + (a / 256 % 256) * 2^16 + (a / 65536 % 256) * 256 + a / 16777216))
   | "llvm.bswap.i64", [a] =>
       some (maskU 64 (((a % 256) * 2^56) + ((a / 256 % 256) * 2^48) + ((a / 65536 % 256) * 2^40) +
@@ -162,8 +201,17 @@ def intrinsic (name : String) (args : List Word) : Option Word :=
       if r == 0 then some (maskU 32 a)
       else some (maskU 32 (a * 2^r + b / 2^(32 - r)))
   | "llvm.bitreverse.i32", [a] => some (maskU 32 a)
-  | "llvm.ctpop.i32", [a] => some (maskU 32 (a % 2 + (a / 2) % 2 + (a / 4) % 2 + (a / 8) % 2))
   | _, _ => none
+
+def intrinsic (name : String) (args : List Word) : Option Word :=
+  match BitCount.parse name with
+  | some (op, w) => (op.eval w (args.map Scalar.word)).bind Scalar.concrete
+  | none => wordIntrinsic name args
+
+def countCall (c : Call) : Option (BitCount × Nat) :=
+  match c.callee with
+  | .fn n => BitCount.parse n
+  | _ => none
 
 /-- Concrete projection for arithmetic certificates. Both poison and immediate
 failure lack a word. Execution distinguishes them in evalBinary. -/
@@ -299,6 +347,9 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       let (mem, b) := r.mem.alloc (typeSize elem * n)
       return { bind (.word (ptrOf b 0)) with mem }
   | .call c =>
+      if let some (op, w) := countCall c then
+        let args ← c.args.mapM (evalScalar r w)
+        return bind (← op.eval w args)
       let args ← c.args.mapM (evalScalar r 64)
       if args.contains .poison then
         match c.callee with
@@ -310,7 +361,7 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       if c.ret.isNone then return r
       let ws ← args.mapM Scalar.concrete
       let out ← match c.callee with
-        | .fn n => intrinsic n ws <|> r.callRet n ws
+        | .fn n => wordIntrinsic n ws <|> r.callRet n ws
         | .asm t _ => r.asmRet t ws
         | .indirect _ => none
       return bind (.word out)

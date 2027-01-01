@@ -41,7 +41,7 @@ private def register (t : Table) : Except String Register := do
   return r
 
 /-- Standalone device pack. Widths are in bytes and DMA endpoints are inclusive. -/
-def decode (root : Table) : Except String DeviceConfig := do
+private def parseConfig (root : Table) : Except String DeviceConfig := do
   fields root [`device, `registers, `protocol]
   let dev ← table root `device
   fields dev [`name, `dma_first, `dma_last, `dma_read, `dma_write]
@@ -70,6 +70,20 @@ def decode (root : Table) : Except String DeviceConfig := do
     completionBeforeIrq := ← flag irq `completion_before_irq
     resettable := ← flag protocol `reset
     cancellable := ← flag protocol `cancel }
+
+def decode (root : Table) : Except String DeviceConfig :=
+  match parseConfig root with
+  | .error msg => .error msg
+  | .ok cfg => if cfg.validBank then .ok cfg else .error "invalid register bank"
+
+theorem decode_valid {root : Table} {cfg : DeviceConfig} (h : decode root = .ok cfg) :
+    cfg.validBank = true := by
+  unfold decode at h
+  split at h
+  · contradiction
+  · split at h
+    · cases h; assumption
+    · contradiction
 
 def load (path : System.FilePath) : IO DeviceConfig := do
   let input := Parser.mkInputContext (← IO.FS.readFile path) path.toString

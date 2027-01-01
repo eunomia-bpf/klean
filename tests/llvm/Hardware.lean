@@ -5,9 +5,15 @@ import Solver.Llvm.Effect
 open Solver.Machine Solver.Core
 
 private def exercise (cfg : DeviceConfig) : Option Bool := do
+  guard cfg.validBank
+  let some reg := cfg.registers.head? | none
+  let alias := { reg with width := reg.width + 1 }
+  guard (!({ cfg with registers := alias :: cfg.registers }).validBank)
+  guard (!({ cfg with registers := [{ reg with width := 1, reset := 256 }] }).validBank)
   let d := cfg.spec
   let write : Bus.Access := ⟨.mmio, 64, 2, 15, true⟩
   let read : Bus.Access := ⟨.mmio, 64, 2, 240, false⟩
+  guard (Bus.issue d cfg.initial [] { write with value := 65536 }).isNone
   let (posted, q) ← Bus.issue d cfg.initial [] write
   guard ((Bus.issue d posted q read).isNone && (Bus.issue d posted [] { read with width := 1 }).isNone)
   guard ((posted : Bank).value .mmio 64 == 255)
@@ -50,6 +56,13 @@ private def replay : Option Scalar := do
   s.get "c"
 
 #guard replay == some (.word 2)
+#guard BitCount.trailing.eval 16 [.poison, .word 0] == some .poison
+#guard BitCount.leading.eval 16 [.word 65536, .word 1] == some .poison
+#guard BitCount.trailing.eval 16 [.word 0, .word 0] == some (.word 16)
+#guard BitCount.population.eval 64 [.word (2^64 - 1)] == some (.word 64)
+#guard BitCount.population.eval 13 [.word (2^14 - 1)] == some (.word 13)
+#guard BitCount.trailing.eval 16 [.word 0, .word 2] == none
+#guard (BitCount.parse "llvm.ctlz.v4i32").isNone
 #guard evalBinary .shl { nsw := true } 8 (.word 64) (.word 1) == some .poison
 #guard evalBinary .udiv { exact := true } 8 (.word 7) (.word 2) == some .poison
 #guard evalBinary .udiv {} 8 (.word 7) .poison == none
@@ -137,6 +150,42 @@ example (cfg : DeviceConfig) :
       { cfg.initial with completions := 1, lastData := 42 } List.mem_cons_self (by rfl)), rfl, rfl⟩
   intro p hp
   simp [hp]
+
+private def countWriting := start [
+  ⟨some "x", .binop .add { nuw := true } 16 (.int 16 65535) (.int 16 1)⟩,
+  ⟨some "count", .call {
+    callee := .fn "llvm.cttz.i16"
+    args := [.reg "x", .int 1 0], ret := some (.i 16) }⟩,
+  ⟨some "y", .freeze (.i 16) (.reg "count")⟩,
+  ⟨none, .store (.i 16) (.arg 0) (.reg "y") 2⟩]
+
+-- Invalid queue entries cannot be introduced by any hardware or LLVM step.
+example (cfg : DeviceConfig) (ok : cfg.validBank = true) (t dev) (r : Register) (v : UInt64)
+    (reach : Reachable (machine base cfg.spec binding) (initial cfg.spec 64 countWriting) t)
+    (bad : r.fits v = false) : (r, v) ∉ t.bus dev := by
+  have inv := valid_devices ok (fun _ => Bus.initial_valid ok) t reach dev
+  intro mem
+  exact Bool.noConfusion (bad.symm.trans (inv.2 _ mem).2.2)
+
+-- A posted value is still pending across a reset. The subsequent bus
+-- completion applies the frozen operand to the reset register bank.
+example (cfg : DeviceConfig) (r : Register)
+    (found : cfg.registers.find? (fun x =>
+      x.address == 64 && x.space == .mmio && x.width == 2) = some r)
+    (fits : r.fits 15 = true) (posted : r.posted = true) (reset : cfg.resettable = true) :
+    ∃ t, Steps (machine base cfg.spec binding) (initial cfg.spec 64 countWriting)
+      [.tau, .tau, .tau, .vis (.mmioWrite 0 3 64 2 15), .tau, .tau] t ∧
+      t.devices 3 = DeviceConfig.write cfg.initial r 15 ∧ t.bus 3 = [] := by
+  have issue := Bus.posted_invisible cfg.spec cfg.initial [] ⟨.mmio, 64, 2, 15, true⟩
+    r found fits rfl posted
+  refine ⟨_, .step (.cpu 0 ?_ (.tau _ countWriting _ rfl rfl)) <|
+    .step (.cpu 0 ?_ (.tau _ _ _ rfl rfl)) <|
+    .step (.cpu 0 ?_ (.tau _ _ _ rfl rfl)) <|
+    .step (.cpu 0 ?_ (.vis _ _ _ _ _ _ _ rfl rfl
+      (.io _ 0 3 ⟨.mmio, 64, 2, 15, true⟩ _ _ rfl rfl issue))) <|
+    .step (.hardware (.autonomous _ 3 .reset cfg.initial (.inr (.inl rfl)) ⟨reset, rfl⟩)) <|
+    .single (.hardware (.flush _ 3 (DeviceConfig.write cfg.initial r 15) [] rfl)), rfl, rfl⟩
+  all_goals unfold Ready; intros; rfl
 
 private def writing := start [
   ⟨some "x", .binop .add { nuw := true } 16 (.int 16 65535) (.int 16 1)⟩,

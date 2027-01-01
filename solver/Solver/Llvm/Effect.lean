@@ -37,7 +37,7 @@ def access {α : Type} (resolve : Rt → Word → Nat → Option α) (r : Rt) (t
   guard (0 < w && w ≤ 8)
   return (← resolve r p w, w)
 
-/-- Pure steps share the scalar interpreter. Shared memory and calls suspend
+/-- Pure steps share the scalar interpreter. Shared memory and external calls suspend
 until a response arrives. Poison memory requires a richer handler than the
 word-only Core interface, so such stores report an explicit unsupported case. -/
 def next (resolve : Resolve) (f : Frame) : Outcome :=
@@ -63,6 +63,10 @@ def next (resolve : Resolve) (f : Frame) : Outcome :=
         match ty with
         | some t => cont (r.bindResult st.result (.word (maskU t.bits v.toNat)))
         | none => .faulted "expected unit"
+    let pureStep (i : Instr) : Outcome :=
+      match applyInstr r st.result i with
+      | some t => .tau (cont t)
+      | none => fault "invalid instruction"
     match st.body with
     | .load ty ptr _ =>
       match access resolve r ty ptr with
@@ -75,13 +79,20 @@ def next (resolve : Resolve) (f : Frame) : Outcome :=
       | _, some .poison => fault "unsupported poison store"
       | _, _ => fault "invalid store"
     | .call c =>
+      if (countCall c).isSome then pureStep (.call c) else
       match c.callee with
       | .fn n => .vis (.call n) (reply c.ret)
       | _ => fault "unsupported call target"
-    | i =>
-      match applyInstr r st.result i with
-      | some t => .tau (cont t)
-      | none => fault "invalid instruction"
+    | i => pureStep i
+
+/-- A successful count never waits for an external word response, even
+when the bound value is poison and the next instruction freezes it. -/
+theorem next_count {f : Frame} {name : Option String} {c : Call} {rest : List Stmt}
+    {t : Rt} (resolve : Resolve) (body : f.block.body = ⟨name, .call c⟩ :: rest)
+    (known : (countCall c).isSome = true)
+    (step : applyInstr f.rt name (.call c) = some t) :
+    next resolve f = .tau (resume f rest t) := by
+  simp [next, body, known, step]
 
 abbrev platform (p : Platform) : Platform := { p with ControlState := Control }
 abbrev State (p : Platform) := MachineState (platform p)
@@ -214,6 +225,50 @@ theorem Handle.refines {b : Binding} {s t : System p d} {c req res l}
     rename_i dev a t q _ _ issue
     exact .inl (.io (base := platform p) (d := d) s c dev a t q issue)
   | fault => exact .inr ⟨rfl, _, rfl⟩
+
+/-- Every reachable bank and pending posted write respects the register
+map, including while LLVM control is suspended or a transfer is pinned. -/
+theorem valid_devices {cfg : DeviceConfig} {b : Binding} {init : System p cfg.spec}
+    (ok : cfg.validBank = true)
+    (start : DMA.ValidDevices (base := platform p) cfg init) :
+    ∀ t, Reachable (machine p cfg.spec b) init t →
+      DMA.ValidDevices (base := platform p) cfg t := by
+  apply Reachable.invariant_induction start
+  intro s l t inv h
+  cases h with
+  | hardware hw => exact DMA.valid_devices_step ok inv hw
+  | cpu c _ step =>
+    cases step with
+    | tau | ret => exact inv
+    | vis u f req k res l pc h handled =>
+      rcases handled.refines with hw | ⟨rfl, _⟩
+      · exact DMA.valid_devices_step (t := u) ok inv hw
+      · exact inv
+
+/-- Transferring the invariant to an implementation needs state
+correspondence for the observed banks and queues, beyond label agreement. -/
+def bankBinding {P : Platform} (actual : MachineSemantics P) (init : MachineState P)
+    (observe : MachineState P → DeviceId → Bank × Bus.Queue)
+    (p : Platform) (cfg : DeviceConfig) (b : Binding) (start : System p cfg.spec) :
+    Assumption :=
+  ⟨cfg.name, .deviceSpec, ∃ sim : ForwardSim actual (machine p cfg.spec b) some,
+    sim.rel init start ∧ ∀ s t, sim.rel s t →
+      ∀ dev, observe s dev = (t.devices dev, t.bus dev)⟩
+
+theorem external_valid_devices {P : Platform} {actual : MachineSemantics P}
+    {init : MachineState P} {observe : MachineState P → DeviceId → Bank × Bus.Queue}
+    {cfg : DeviceConfig} {b : Binding} {start : System p cfg.spec}
+    (holds : AllAssumptionsHold [bankBinding actual init observe p cfg b start])
+    (ok : cfg.validBank = true)
+    (initial : DMA.ValidDevices (base := platform p) cfg start) :
+    ∀ s, Reachable actual init s → ∀ dev,
+      Bus.Valid cfg (observe s dev).1 (observe s dev).2 := by
+  obtain ⟨sim, related, agree⟩ := holds.1
+  refine sim.sound_safety (AbsSafe := DMA.ValidDevices (base := platform p) cfg)
+    related ?_ (valid_devices ok initial)
+  intro s t rel inv dev
+  rw [agree s t rel dev]
+  exact inv dev
 
 private theorem control_preserves {s : System p d} {r : Region}
     (safe : DMA.Isolated (base := platform p) (d := d) s r) (c : CpuId) (x : Control) :

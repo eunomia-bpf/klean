@@ -367,6 +367,34 @@ def raised (dev : DeviceId) : Label → Bool
 
 variable {cfg : DeviceConfig}
 
+def ValidDevices (cfg : DeviceConfig) (s : State base cfg.spec) : Prop :=
+  ∀ dev, Bus.Valid cfg (s.devices dev) (s.bus dev)
+
+theorem valid_devices_step (ok : cfg.validBank = true)
+    {s t : State base cfg.spec} {l} (inv : ValidDevices (base := base) cfg s)
+    (h : Step base cfg.spec s l t) : ValidDevices (base := base) cfg t := by
+  have changed (k : DeviceId) (x : Bank) (q : Bus.Queue)
+      (good : Bus.Valid cfg x q) (dev : DeviceId) :
+      Bus.Valid cfg (update s.devices k x dev) (update s.bus k q dev) := by
+    by_cases e : dev = k
+    · simpa [update, e] using good
+    · simpa [update, e] using inv dev
+  have action (k : DeviceId) (a : Action) (x : Bank)
+      (step : cfg.advance (s.devices k) a x) (dev : DeviceId) :
+      Bus.Valid cfg (update s.devices k x dev) (s.bus dev) := by
+    by_cases e : dev = k
+    · subst dev
+      simp only [update]
+      exact ⟨DeviceConfig.advance_invariant ok (inv k).1 step, (inv k).2⟩
+    · simpa [update, e] using inv dev
+  cases h with
+  | io c k a x q h => exact changed k x q (Bus.issue_valid ok (inv k) h)
+  | flush k x q h => exact changed k x q (Bus.flush_valid ok (inv k) h)
+  | autonomous k a x _ h => exact action k a x h
+  | raise k v x h => exact action k (.raise v) x h
+  | complete tx x _ h => exact action tx.dev (.complete tx.id (s.memory tx.pa)) x h
+  | _ => exact inv
+
 /-- Outstanding transfers balance exactly. An autonomous reset can discard
 unused completions, so the second balance is an inequality. -/
 def Balance (dev : DeviceId) (s : State base cfg.spec) (l : Label)

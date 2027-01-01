@@ -277,6 +277,37 @@ class DischargeTest(unittest.TestCase):
         for change in (dict(signature="i32"), dict(constraints="=m"), dict(operands=["i64 2"])):
             self.assertEqual(D.lower(dict(site, **change)), "operands")
 
+    def test_halt_and_interrupt_shadow(self):
+        rows = extract(r'''call void asm sideeffect "hlt", ""()
+  call void asm sideeffect "sti; hlt", "~{memory}"()
+  call void asm sideeffect "sti\0Ahlt", ""()''')
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "index").open("w+") as index:
+                report = D.discharge(map(json.dumps, rows), work, "llvm-mc", index)
+                index.seek(0)
+                mapped = list(map(json.loads, index))
+        self.assertEqual(report["platform_obligations"], {"hlt": 1, "stiHlt": 2})
+        self.assertEqual(report["residual_debt"], {})
+        self.assertEqual(report["MissingBinaryBinding"], 3)
+        self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+        self.assertEqual([row["compiler_barrier"] for row in mapped], [False, True, False])
+        for row, code in zip(mapped, ("f4", "fbf4", "fbf4"), strict=True):
+            self.assertEqual(row["cfg"][0]["wake"], "external")
+            self.assertEqual(report["instructions"][row["instruction"]]["bytes"], code)
+        for change in (dict(operands=["i32 %v"]), dict(result="%r"), dict(flags=[]),
+                       dict(constraints=""), dict(signature="i64")):
+            with self.assertRaises(ValueError):
+                D.project(dict(rows[1], **change), "sti")
+        for text in ("hlt; sti", "sti; nop; hlt", "sti; mwait"):
+            with self.assertRaises(ValueError):
+                D.project(dict(rows[1], text=text), "sti")
+        (single, _), = D.project(dict(rows[1], text="sti # hlt"), "sti")
+        self.assertEqual(single[0].asm, "sti")
+        (ops, _), = D.project(rows[1], "sti")
+        with self.assertRaises(ValueError):
+            D.certificate(ops[0], bytes.fromhex("f4fb"), "bad")
+
     def test_site_monotonicity(self):
         def row(key, category, number=None):
             return json.dumps(dict(site_sha256=key, category=category, instruction=number))
@@ -308,7 +339,7 @@ class DischargeTest(unittest.TestCase):
                 D.project(dict(jump, text=text), "callbr")
         with self.assertRaises(ValueError):
             D.project(dict(jump, successors=["%only"]), "callbr")
-        for text in ("sti; hlt", "cli; nop", "rdmsr", "mov %cr3, $0"):
+        for text in ("sti; hlt; nop", "cli; nop", "rdmsr", "mov %cr3, $0"):
             with self.assertRaises(ValueError):
                 D.project(dict(extract(X86)[10], text=text), "cli")
 

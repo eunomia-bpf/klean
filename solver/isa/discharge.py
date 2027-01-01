@@ -435,18 +435,22 @@ def privilege_case(site, text):
     save = re.fullmatch(r"pushfq?(?:\s*;\s*|\s*\n\s*)popq?\s+\$0", body)
     invalidate = re.fullmatch(r"invlpg\s+\(\$0\)", body)
     port = port_case(site, body)
-    if not (save or invalidate or port or body == "swapgs"):
+    halt = re.fullmatch(r"(sti(?:\s*;\s*|\s*\n\s*))?hlt", body)
+    if not (save or invalidate or port or halt or body == "swapgs"):
         return None
     clobbers = site["clobbers"]
     require(site["flags"] == ["sideeffect"])
     require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
     if port:
         return port
-    require("memory" in clobbers)
-    if body == "swapgs":
+    if not halt:
+        require("memory" in clobbers)
+    if halt or body == "swapgs":
         require(site["signature"] == "void" and site["result"] is None and not site["operands"])
         require(site["constraints"] == ",".join("~{" + c + "}" for c in clobbers))
-        return Case("x86_64", body, kind="swapgs")
+        if halt and halt[1]:
+            return Case("x86_64", "sti\nhlt", kind="stiHlt")
+        return Case("x86_64", body, kind=body)
     require(site["constraints"] == ("=r" if save else "r") +
             "".join(",~{" + c + "}" for c in clobbers))
     if save:
@@ -599,6 +603,8 @@ def project(site, reason):
         if special.kind == "cpuid":
             edge.update(response="external", order="hwFence",
                         subleaf="operand" if len(site["operands"]) == 2 else "incoming_ecx")
+        if special.kind in ("hlt", "stiHlt"):
+            edge["wake"] = "external"
         if special.kind == "portIO":
             edge["device_spec"] = "external"
         return [([special], edge)]
@@ -668,8 +674,8 @@ def project(site, reason):
 
 def encode(case, mc):
     """Round-trip each instruction separately. Reject fixups and extra rows."""
-    if case.kind == "saveFlags":
-        require(case.asm == "pushfq\npopq %rcx")
+    if case.kind in ("saveFlags", "stiHlt"):
+        require(case.asm == ("sti\nhlt" if case.kind == "stiHlt" else "pushfq\npopq %rcx"))
         return b"".join(encode(Case(case.arch, op), mc) for op in case.asm.splitlines())
     cmd = [mc, "-triple=" + case.arch]
     if case.reason == "lse":
@@ -709,6 +715,8 @@ def encode(case, mc):
 
 
 PRELUDE = """import Solver.Isa.Serialization
+import Solver.Isa.Refinement
+import Solver.Isa.Interruptible
 import Klean.Isa.X86
 import Klean.Isa.Arm
 import Solver.Isa.Transfer
@@ -836,6 +844,24 @@ theorem {name} :
     b.isa.rip = {len(data)} ∧ b.isa.regs.get .rax = {value} ∧
     b.shadow = false ∧ irqEnabled b = true := by decide +kernel
 """
+    if case.kind in ("hlt", "stiHlt"):
+        enable = case.kind == "stiHlt"
+        require(data == bytes.fromhex("fbf4" if enable else "f4"), "unexpected halt sequence")
+        encoded = ", ".join(f"0x{b:02x}" for b in data)
+        flag = str(enable).lower()
+        before = "{ sti a with isa := a.isa.advance 1 }" if enable else "a"
+        return f"""
+open Solver.Isa in
+theorem {name}Effect : HaltEffect {flag} [{encoded}] :=
+  halt_effect _ (by decide +kernel)
+open Solver.Machine.Arch.X86 in
+theorem {name} :
+    let a : State := ⟨initial 0, .kernel, fun _ => 0, fun _ => 0, 0, false, []⟩
+    let b := {before}
+    let c := retire b (b.isa.advance 1)
+    b.shadow = {flag} ∧ c.isa.rip = {len(data)} ∧ c.shadow = false ∧
+    deliverable c = {flag} := by decide +kernel
+"""
     if case.kind == "swapgs":
         require(data == bytes.fromhex("0f01f8"), "unexpected SWAPGS encoding")
         return f"""
@@ -895,8 +921,10 @@ theorem {name} :
 
 
 MACHINE_LEMMAS = {"accessFlag": "Solver.Isa.access_effect",
-                  "cpuid": "Solver.Isa.Serialization.cpuid_effect",                  "saveFlags": "Solver.Isa.saveFlags_steps", "invlpg": "Solver.Isa.invalidate_step",
-                  "swapgs": "Solver.Isa.swapgs_steps", "portIO": "Solver.Isa.port_effect"}
+                  "cpuid": "Solver.Isa.Serialization.cpuid_effect",
+                  "saveFlags": "Solver.Isa.saveFlags_steps", "invlpg": "Solver.Isa.invalidate_step",
+                  "swapgs": "Solver.Isa.swapgs_steps", "portIO": "Solver.Isa.port_effect",
+                  "hlt": "Solver.Isa.halt_effect", "stiHlt": "Solver.Isa.halt_effect"}
 
 
 def certificate(case, data, name):

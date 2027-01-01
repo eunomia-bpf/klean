@@ -78,8 +78,8 @@ the general effect theorem and a concrete execution. Omit `--lean-dir`
 to discard the shards.
 
 The aggregate compares the same ordered 22,069 sites with `7f9b649`.
-The 168 distinct certificates cover 21,162 local sites (95.89%).
-The remaining 907 sites include control-flow, ISA, privilege,
+The 170 distinct certificates cover 21,170 local sites (95.93%).
+The remaining 899 sites include control-flow, ISA, privilege,
 interrupt and device gaps. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
@@ -105,7 +105,7 @@ from an existing proof requires separate evidence.
   and platform. Each instruction is checked separately. No proof of the
   patched layout or path composition is implied. Relative transfers use
   `llvm-mc` and `llvm-objcopy` for a resolved sample displacement.
-- `x86System` counts 2,114 local interface checks separately from x86lean.
+- `x86System` counts 2,122 local interface checks separately from x86lean.
   The IF/shadow projection has a conditional `Solver.Core` proof. The
   machine-specific frame premise remains open for this artifact. CR and
   MSR operations expose typed requests, successful register effects and
@@ -151,6 +151,13 @@ from an existing proof requires separate evidence.
 - Four SWAPGS sites exchange both GS bases in kernel mode. SWAPGS and
   scalar port instructions consume the STI shadow and preserve IF and
   software control. Access faults and instruction binding remain external.
+- Seven HLT sites and one STI followed by HLT check successful ring-zero
+  execution through entry into the wait state. The two instructions retire
+  separately. With IF initially clear, a request arriving between them
+  remains pending through HLT. If selected for delivery, it wakes the CPU
+  and saves the address following HLT. The mapping keeps `wake = "external"`
+  because routing, arbitration and eventual arrival require platform
+  evidence. Other wake sources and faulting execution remain open.
 - The mapping records `compiler_barrier` and `binary_binding` per site.
   A memory clobber emits a compiler marker even for an empty template.
   A hardware event may precede this marker. The marker alone does not

@@ -30,6 +30,7 @@ import Solver.Isa.Transfer
 import Solver.Isa.System
 import Solver.Isa.Refinement
 import Solver.Isa.Serialization
+import Solver.Isa.Interruptible
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -44,6 +45,15 @@ open Lean
     ``Klean.FlowCheck.nested_release_preserves_outer,
     ``Klean.FlowCheck.nested_release_balanced,
     ``Klean.FlowCheck.nested_overrelease_rejected,
+    ``Solver.Core.CpuRule.interleaveSim,
+    ``Solver.Machine.Arch.X86.Halt.waiting,
+    ``Solver.Machine.Arch.X86.Halt.sti_hlt_wake,
+    ``Solver.Machine.Arch.Arm.irq_roundtrip,
+    ``Solver.Isa.x86IrqSim,
+    ``Solver.Isa.armIrqSim,
+    ``Solver.Isa.waiting_step,
+    ``Solver.Isa.masked_wait,
+    ``Solver.Isa.halt_effect,
     ``Solver.Core.CpuRule.view,
     ``Solver.Core.CpuRule.refine,
     ``Solver.Core.CpuRule.refine_steps,

@@ -44,6 +44,38 @@ theorem frameRequired {P : Solver.Core.Platform} (M : Solver.Core.MachineSemanti
     checkClosure ⟨#[interruptFrame M project], #[0]⟩ [shadowCertificate M project init] = false := by
   simp [checkClosure, shadowCertificate, TcbLedger.lookup]
 
+open Solver.Core Solver.Isa Solver.Machine in
+theorem armInterruptTrace (p : Platform) (site : EnvSpec.Asm.Site)
+    (n : Nat) (vector : Nat → Arch.Arm.State → BitVec 64)
+    {s t : MachineState (Interrupt.platform (Arch.Arm.platform p))} {tr : Trace} :
+    let env := Interrupt.semantics (Arch.Arm.irqPorts (p := p) n vector)
+    let exec := fun f => CpuRule.interleave
+      (armRule (p := Interrupt.platform p) site 0xd503201f f) env
+    Steps (exec stepi) s tr t →
+      Steps (exec (fun a => write_pc (read_pc a + 4) a)) s tr t := by
+  intro env exec h
+  obtain ⟨_, path, rfl⟩ :=
+    (armIrqSim p site n vector Klean.Isa.IsaDischarge.armNop).sound_steps h (s₂ := s) rfl
+  have keep : mapTrace some tr = tr := by
+    clear h path
+    induction tr <;> simp_all [mapTrace]
+  rwa [keep] at path
+
+open Solver.Core Solver.Isa Solver.Machine.Arch.X86 Solver.Machine.Arch.X86.Halt in
+theorem maskedHalt {p : Platform} (cfg : Config) (n : Nat) (gate : Nat → State → Gate)
+    (bad : Nat → State → State) (site : EnvSpec.Asm.Site) (f : X86.Cpu → X86.Cpu)
+    (s : MachineState (system p)) (i : CpuId) (off : irqEnabled (s.cpus i).arch = false) :
+    let q := ports (p := p) n gate bad
+    let M := CpuRule.interleave (running site f) (machine cfg q)
+    let u := replaceCpu s i (halt (s.cpus i))
+    ∀ t, Reachable (marked M site i) u t → asleep (t.cpus i) = true := by
+  intro q M u t reach
+  have wait : asleep (u.cpus i) = true := by simp [u, replaceCpu, asleep, halt]
+  have disabled : irqEnabled (u.cpus i).arch = false := by
+    simpa [u, replaceCpu, halt, retire, irqEnabled] using off
+  rw [masked_wait cfg n gate bad site f u i wait disabled t reach]
+  exact wait
+
 open Solver.EndToEnd in
 theorem rejectNewSlot : checkMonotonic [(3, 1), (0, 2)] = false := by decide +kernel
 
@@ -102,10 +134,42 @@ theorem writeBaseTrace {p : Platform} (cfg : Config) (site : EnvSpec.Asm.Site) (
     (SystemTransfer.wrmsr.simulation checked cfg .gsBase site i).sound_steps h (s₂ := s) rfl
   exact path
 
+open Solver.Core Solver.Isa Solver.Machine in
+theorem armInterruptTrace (p : Platform) (site : EnvSpec.Asm.Site)
+    (n : Nat) (vector : Nat → Arch.Arm.State → BitVec 64)
+    {s t : MachineState (Interrupt.platform (Arch.Arm.platform p))} {tr : Trace} :
+    let env := Interrupt.semantics (Arch.Arm.irqPorts (p := p) n vector)
+    let exec := fun f => CpuRule.interleave
+      (armRule (p := Interrupt.platform p) site 0xd503201f f) env
+    Steps (exec stepi) s tr t →
+      Steps (exec (fun a => write_pc (read_pc a + 4) a)) s tr t := by
+  intro env exec h
+  obtain ⟨_, path, rfl⟩ :=
+    (armIrqSim p site n vector Klean.Isa.IsaDischarge.armNop).sound_steps h (s₂ := s) rfl
+  have keep : mapTrace some tr = tr := by
+    clear h path
+    induction tr <;> simp_all [mapTrace]
+  rwa [keep] at path
+
+open Solver.Core Solver.Isa Solver.Machine.Arch.X86 Solver.Machine.Arch.X86.Halt in
+theorem maskedHalt {p : Platform} (cfg : Config) (n : Nat) (gate : Nat → State → Gate)
+    (bad : Nat → State → State) (site : EnvSpec.Asm.Site) (f : X86.Cpu → X86.Cpu)
+    (s : MachineState (system p)) (i : CpuId) (off : irqEnabled (s.cpus i).arch = false) :
+    let q := ports (p := p) n gate bad
+    let M := CpuRule.interleave (running site f) (machine cfg q)
+    let u := replaceCpu s i (halt (s.cpus i))
+    ∀ t, Reachable (marked M site i) u t → asleep (t.cpus i) = true := by
+  intro q M u t reach
+  have wait : asleep (u.cpus i) = true := by simp [u, replaceCpu, asleep, halt]
+  have disabled : irqEnabled (u.cpus i).arch = false := by
+    simpa [u, replaceCpu, halt, retire, irqEnabled] using off
+  rw [masked_wait cfg n gate bad site f u i wait disabled t reach]
+  exact wait
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
+  for n in [``armInterruptTrace, ``maskedHalt, ``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
       ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"

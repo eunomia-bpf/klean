@@ -128,6 +128,64 @@ theorem memory_frame {l : Label} (h : Step p s l t) :
 theorem non_memory {e : Event} (h : Step p s (.vis e) t) : e.category ≠ .cpuMem := by
   cases h <;> exact fun h => nomatch h
 
+/-- Track just the frames pushed during a local execution interval.
+Returning through the interrupted caller's own frame fails the check.
+Remote deliveries and pending requests leave the local stack alone. -/
+def track (cpu : CpuId) (stack : List Nat) : Label → Option (List Nat)
+  | .vis (.irqDeliver j w) => some (if j = cpu then w :: stack else stack)
+  | .vis (.irqReturn j w) =>
+    if j ≠ cpu then some stack else
+      match stack with
+      | [] => none
+      | v :: rest => if w = v then some rest else none
+  | _ => some stack
+
+theorem track_step {l : Label} (hs : Step p s l t) (cpu : CpuId)
+    {stack base next : List Nat} (start : s.irq.inService cpu = stack ++ base)
+    (ok : track cpu stack l = some next) :
+    t.irq.inService cpu = next ++ base := by
+  cases hs with
+  | raise => simp [track] at ok; exact ok ▸ start
+  | @deliverIRQ j _ _ _ =>
+    by_cases eq : j = cpu
+    · subst j
+      simp [track] at ok
+      simp [deliver, switch, start, ← ok]
+    · simp [track, eq] at ok
+      simp [deliver, switch, Ne.symm eq, start, ok]
+  | returnIRQ j w rest _ top =>
+    by_cases eq : j = cpu
+    · subst j
+      cases stack <;> simp [track] at ok
+      simp [switch]
+      simp [top] at start
+      exact start.2.trans (by rw [ok.2])
+    · simp [track, eq] at ok
+      simp [switch, Ne.symm eq, start, ok]
+
+theorem balanced_interval {M : MachineSemantics (platform P)} (ports : Ports P)
+    (frame : ∀ u l w, M.step u l w → Step ports u l w ∨
+      (w.irq.inService = u.irq.inService ∧ ∀ cpu stack, track cpu stack l = some stack))
+    {tr : Trace} (run : Steps M s tr t) (cpu : CpuId)
+    (ok : tr.foldlM (track cpu) [] = some []) :
+    t.irq.inService cpu = s.irq.inService cpu := by
+  suffices aux : ∀ stack base, s.irq.inService cpu = stack ++ base →
+      tr.foldlM (track cpu) stack = some [] → t.irq.inService cpu = base from
+    aux [] _ rfl ok
+  clear ok
+  induction run with
+  | refl => simp_all
+  | @step u w _ l tr hs _ ih =>
+    intro stack base start h
+    cases he : track cpu stack l with
+    | none => simp [List.foldlM_cons, he] at h
+    | some next =>
+      apply ih next base _ (by simpa [List.foldlM_cons, he] using h)
+      rcases frame u l w hs with irq | ⟨same, skip⟩
+      · exact track_step irq cpu start he
+      · rw [skip] at he
+        rw [same, start, Option.some.inj he]
+
 /-- Each CPU's active handlers are strictly ordered, innermost first.
 A pending bit is not a frame, including when a vector is raised again. -/
 def Nested (q : Controller) : Prop :=

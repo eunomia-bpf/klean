@@ -5,6 +5,12 @@ forbid_while = ["raw"]
 acquire = "raw"
 [calls._raw_spin_unlock]
 release = "raw"
+[calls.store_byte]
+requires = ["raw"]
+[calls.dma_wmb]
+requires = ["raw"]
+[calls.writeb]
+requires = ["raw"]
 [calls.rcu_read_lock]
 acquire = "rcu_read"
 [calls.rcu_read_unlock]

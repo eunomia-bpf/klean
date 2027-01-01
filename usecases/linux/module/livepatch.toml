@@ -1,3 +1,9 @@
+[publication]
+pair = ["previous_locked", "replacement_locked"]
+write = ["store_byte", "@descriptor", "1"]
+barrier = ["dma_wmb"]
+notify = ["writeb", "1", "@doorbell"]
+
 [equiv]
 pairs = [["previous_locked", "replacement_locked"], ["configuration", "configuration"]]
 flow_pack = "safety.toml"

@@ -13,6 +13,8 @@ shared scheduler and effect handler, including suspended invocations. Neutral
 resource contracts also support repeated callback handoffs across versions.
 The retirement certificate transfers a checked drain and an old implementation
 proof to mixed traces. It does not supply the implementation or trace.
+An optional [publication] section binds exact call operands in a paired
+straight-line callback to descriptor, outbound barrier and doorbell effects.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
 """
 
@@ -35,6 +37,35 @@ import protocol
 
 OPS = frozenset(("add sub mul and or xor shl lshr ashr udiv sdiv urem srem "
                  "icmp select zext sext trunc phi call br cbr switch ret unreachable").split())
+
+
+def publication_certificate(spec, pairs, index):
+    """Lean projects both extracted callbacks and checks the publication order."""
+    if (not isinstance(spec, dict) or set(spec) != {"pair", "write", "barrier", "notify"}
+            or spec["pair"] not in pairs):
+        raise ValueError("publication requires a selected pair and write, barrier, notify patterns")
+    rules = []
+    seen = set()
+    for key in ("write", "barrier", "notify"):
+        pattern = spec[key]
+        if (not isinstance(pattern, list) or not pattern or
+                not all(isinstance(x, str) and x for x in pattern) or
+                not re.fullmatch(extract.SYMBOL, pattern[0]) or tuple(pattern) in seen):
+            raise ValueError(f"invalid or ambiguous publication {key} pattern")
+        seen.add(tuple(pattern))
+        args = []
+        for arg in pattern[1:]:
+            if not re.fullmatch(rf"[@%]{extract.SYMBOL}|0|-?[1-9][0-9]*|null", arg):
+                raise ValueError(f"unsupported publication operand {arg}")
+            args.append(extract.lean_val(arg))
+        rules.append(f"{key} := ({json.dumps(pattern[0])}, [{', '.join(args)}])")
+    bodies = [f"(Before{i}.fn_body, After{i}.fn_body)" for i in range(len(pairs))]
+    proofs = ", ".join(f"cert_{i}" for i in range(4 * len(pairs), index))
+    pos = pairs.index(spec["pair"])
+    member = "List.mem_cons_of_mem _ <| " * pos + "List.mem_cons_self .."
+    return (f"theorem cert_{index} : Publication.Refinement [{', '.join(bodies)}] "
+            f"{bodies[pos]} {{ {', '.join(rules)} }} :=\n"
+            f"  Publication.refinement (by solve_by_elim only [{proofs}]) ({member}) rfl (by decide +kernel)\n")
 
 
 def scalar(ty):
@@ -128,6 +159,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         spec = tomllib.loads(args.pack.read_text())
+        publication = spec.pop("publication", None)
         config = spec.get("equiv")
         if (set(spec) != {"equiv"} or not isinstance(config, dict) or
                 set(config) - {"pairs", "flow_pack", "protocol_pack"} or
@@ -151,6 +183,9 @@ def main(argv=None):
         code, verdicts = certificate(pairs, [(before[a], after[b]) for a, b in pairs], rules, contracts)
         count = 4 * len(verdicts) + 3
         worlds = {}
+        if publication is not None:
+            code += publication_certificate(publication, pairs, count)
+            count += 1
         if contracts:
             code = "import Solver.Lifecycle.Machine\n" + protocol.IMPORTS + code
             drains = {}
@@ -186,6 +221,11 @@ def main(argv=None):
         report["protocol"] = worlds
         report["mixed_reader_sources"] = sorted(drains["old"])
         report["obligations"].append("shared registration and synchronous drain")
+    if publication is not None:
+        report["publication"] = publication
+        report["obligations"].extend(["call lowering and physical descriptor and register binding",
+                                      "balanced local interrupts and projected trace through doorbell",
+                                      "device frame and unchanged descriptor until DMA read"])
     if args.json:
         args.json.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, sort_keys=True))

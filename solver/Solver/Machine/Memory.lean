@@ -312,6 +312,195 @@ theorem tso_handler_forward (ports : Interrupt.Ports (platform P .x86Tso))
     rw [← remote]
     exact Step.load (dom := .normal) (o := .none) t trivial trivial x
 
+/-- CPU memory events cannot change the service stack or emit controller labels. -/
+theorem controller_frame {l : Label} (hs : Step P m s l t) :
+    t.irq = s.irq ∧ ∀ cpu stack, Interrupt.track cpu stack l = some stack := by
+  constructor
+  · cases hs <;> try rfl
+    split
+    · rfl
+    · unfold issue
+      split <;> rfl
+  · cases hs <;> intros <;> rfl
+
+namespace Publication
+
+/-- One physical byte and the register that announces it. A separate
+projection can be used for each byte of a descriptor. -/
+structure Target where
+  cpu : CpuId
+  byte : PhysAddr
+  value : UInt64
+  dev : DeviceId
+  reg : PhysAddr
+
+inductive Action where
+  | write | barrier | notify | conflict
+  deriving DecidableEq
+
+inductive Phase where
+  | initial | pending | ready | sent | rejected
+  deriving DecidableEq
+
+def advance : Phase → Action → Phase
+  | .sent, _ | .rejected, _ => .rejected
+  | _, .write => .pending
+  | .pending, .barrier | .ready, .barrier => .ready
+  | .ready, .notify => .sent
+  | _, _ => .rejected
+
+def check (script : List Action) : Bool :=
+  decide (script.foldl advance .initial = .sent)
+
+/-- The byte semantics has unit-width CPU writes. Other transitions must
+frame the byte, including DMA completions with silent labels. -/
+def project (k : Target) : Label → Option Action
+  | .vis (.memWrite c _ a 1 b _) =>
+    if a ≠ k.byte then none else
+      some (if c = k.cpu ∧ b = k.value then .write else .conflict)
+  | .vis (.atomicRMW _ a 1 _ _ _) => if a = k.byte then some .conflict else none
+  | .vis (.fence c .dmaWmb) => if c = k.cpu then some .barrier else none
+  | .vis (.mmioWrite c d a _ _) =>
+    if d = k.dev ∧ a = k.reg then some (if c = k.cpu then .notify else .conflict) else none
+  | _ => none
+
+variable {k : Target} {u w : State P .device} {ph : Phase} {l : Label}
+
+def Visible (k : Target) (u : State P .device) : Prop :=
+  (u.memory k.byte).toUInt64 = k.value ∧ dmaView u k.byte = u.memory k.byte
+
+def Inv (k : Target) (u : State P .device) : Phase → Prop
+  | .pending => (u.memory k.byte).toUInt64 = k.value ∧
+      (k.byte ∈ u.memorySys.dirty k.cpu ∨ dmaView u k.byte = u.memory k.byte)
+  | .ready => Visible k u
+  | _ => True
+
+def update (k : Target) (ph : Phase) (l : Label) : Phase :=
+  ((project k l).map (advance ph)).getD ph
+
+theorem memory_step (hs : Step P .device u l w) (h : Inv k u ph) :
+    Inv k w (update k ph l) := by
+  cases hs with
+  | load | mmioRead | complete => exact h
+  | propagate _ impossible => contradiction
+  | @store c _ _ _ _ _ x b _ =>
+    have store : ∀ (s : State P .device) o,
+        (if o = MemOrder.seqCst then commit s c x b else issue s c x b) = commit s c x b := by
+      simp [issue]
+    rw [store]
+    by_cases eq : x = k.byte
+    · subst x
+      by_cases hit : c = k.cpu ∧ b.toUInt64 = k.value
+      · cases ph <;> simp [update, project, advance, Inv, commit, put, hit.1, hit.2]
+      · cases ph <;> simp [update, project, hit, advance, Inv]
+    · cases ph <;> simp [update, project, eq, Inv, Visible, commit, dmaView, put, Ne.symm eq] at h ⊢
+      all_goals grind
+  | @rmw c _ _ _ _ x b _ =>
+    by_cases eq : x = k.byte
+    · cases ph <;> simp [update, project, eq, advance, Inv]
+    · cases ph <;> simp [update, project, eq, Inv, Visible, commit, dmaView, put, Ne.symm eq] at h ⊢
+      all_goals grind
+  | @publish c pre x post _ _ dirty =>
+    change Inv k _ ph
+    cases ph <;> simp [Inv, Visible, dmaView, put] at h ⊢
+    all_goals by_cases hc : k.cpu = c <;> simp [hc, dirty] at * <;> grind
+  | @fence c o _ _ ready =>
+    cases o <;> try exact h
+    by_cases eq : c = k.cpu
+    · subst c
+      cases ph <;> simp [update, project, advance, Inv, Visible, fenceReady] at h ready ⊢
+      all_goals grind
+    · simpa [update, project, eq] using h
+  | @postWrite c _ _ _ d x _ =>
+    by_cases hit : d = k.dev ∧ x = k.reg
+    · by_cases origin : c = k.cpu <;> cases ph <;> simp [update, project, hit, origin, advance, Inv]
+    · simpa [update, project, hit, Inv, Visible, dmaView] using h
+
+/-- Project the queue and RAM effects of a CPU instruction independently
+of its control update. Other transitions may change unrelated storage.
+The implementation must account for silent device effects on this byte. -/
+def Frame (ports : Interrupt.Ports (platform P .device))
+    (M : MachineSemantics (platform (Interrupt.platform P) .device)) (target : Target) : Prop :=
+  ∀ s e t, M.step s e t →
+    (∃ out, Step (Interrupt.platform P) .device s e out ∧
+      t.irq.inService = out.irq.inService ∧ t.memory = out.memory ∧ t.memorySys = out.memorySys) ∨
+    Interrupt.Step ports s e t ∨
+    (t.irq.inService = s.irq.inService ∧
+      (∀ cpu stack, Interrupt.track cpu stack e = some stack) ∧
+      project target e = none ∧ t.memory target.byte = s.memory target.byte ∧
+      t.memorySys.visible target.byte = s.memorySys.visible target.byte ∧
+      t.memorySys.dirty target.cpu = s.memorySys.dirty target.cpu)
+
+variable {ports : Interrupt.Ports (platform P .device)}
+  {M : MachineSemantics (platform (Interrupt.platform P) .device)}
+  {s₀ s₁ : State (Interrupt.platform P) .device} {tr : Trace}
+
+private theorem interrupt_skip {p : Interrupt.Ports P} {x y}
+    (step : Interrupt.Step p x l y) : project k l = none := by
+  cases step <;> rfl
+
+theorem replay (frame : Frame ports M k) (run : Steps M s₀ tr s₁) (h : Inv k s₀ ph) :
+    Inv k s₁ ((tr.filterMap (project k)).foldl advance ph) := by
+  induction run generalizing ph with
+  | refl => exact h
+  | @step s t _ e rest hs _ ih =>
+    have next : Inv k t (update k ph e) := by
+      rcases frame s e t hs with mem | irq | ⟨_, _, skip, ram, view, queue⟩
+      · obtain ⟨out, step, _, ram, q⟩ := mem
+        have result := memory_step step h
+        cases eq : update k ph e <;>
+          simp [eq, Inv, Visible, dmaView, ram, q] at result ⊢ <;> exact result
+      · obtain ⟨ram, q⟩ := Interrupt.memory_frame irq
+        have skip := interrupt_skip (k := k) irq
+        cases ph <;> simp [Inv, Visible, dmaView, update, skip, ram, q] at h ⊢ <;> exact h
+      · cases ph <;> simp [Inv, Visible, dmaView, update, skip, ram, view, queue] at h ⊢ <;> exact h
+    specialize ih next
+    cases eq : project k e <;> simpa [List.filterMap_cons, update, eq] using ih
+
+/-- Evaluate the prefix immediately before the matching doorbell. The
+notification is checked separately so no later fence can repair its order. -/
+theorem check_sound (frame : Frame ports M k) (run : Steps M s₀ tr s₁)
+    {script : List Action} (checked : check script = true)
+    (binding : tr.filterMap (project k) ++ [.notify] = script)
+    (balanced : tr.foldlM (Interrupt.track k.cpu) [] = some []) :
+    Visible k s₁ ∧ s₁.irq.inService k.cpu = s₀.irq.inService k.cpu := by
+  constructor
+  · have h := replay (ph := .initial) frame run trivial
+    rw [← binding] at checked
+    simp only [check, List.foldl_append, List.foldl_cons, List.foldl_nil,
+      decide_eq_true_eq] at checked
+    cases eq : (tr.filterMap (project k)).foldl advance .initial <;>
+      simp [eq, advance] at checked h
+    exact h
+  · refine Interrupt.balanced_interval (P := platform P .device) ports (M := M) ?_ run _ balanced
+    intro s e t hs
+    rcases frame s e t hs with mem | irq | other
+    · obtain ⟨_, step, stacks, _⟩ := mem
+      obtain ⟨same, skip⟩ := controller_frame step
+      exact .inr ⟨by rw [stacks, same], skip⟩
+    · exact .inl irq
+    · exact .inr ⟨other.1, other.2.1⟩
+
+/-- A posted doorbell leaves both observations intact. If no further
+projected effect intervenes, visibility still holds at the fetch. -/
+theorem until_fetch (frame : Frame ports M k)
+    {posted b} (ring : M.step s₀ (.vis (.mmioWrite k.cpu k.dev k.reg 1 b)) posted)
+    (run : Steps M posted tr s₁) (quiet : tr.filterMap (project k) = [])
+    (visible : Visible k s₀) : Visible k s₁ := by
+  have postedVisible : Visible k posted := by
+    rcases frame _ _ _ ring with mem | irq | other
+    · obtain ⟨out, step, _, ram, q⟩ := mem
+      cases step
+      simpa [Visible, dmaView, ram, q] using visible
+    · exact False.elim (by simpa [project] using interrupt_skip (k := k) irq)
+    · have skip := other.2.2.1
+      simp [project] at skip
+  have h := replay (ph := .ready) frame run postedVisible
+  rw [quiet] at h
+  exact h
+
+end Publication
+
 /-- A conservative per-CPU trace check. A later write invalidates an
 earlier fence, even when the write came from an interrupt handler.
 CPU fences alone never establish outbound device visibility. -/
@@ -453,11 +642,7 @@ theorem outstanding_sound {M : MachineSemantics (platform P m)}
   rw [checked] at bound
   exact ⟨bound.1 (by simp), bound.2 (.inl (by simp))⟩
 
-theorem irq_frame {l : Label} (hs : Step P m s l t) : t.irq = s.irq := by
-  cases hs <;> try rfl
-  split
-  · rfl
-  · unfold issue
-    split <;> rfl
+theorem irq_frame {l : Label} (hs : Step P m s l t) : t.irq = s.irq :=
+  (controller_frame hs).1
 
 end Solver.Machine.Memory

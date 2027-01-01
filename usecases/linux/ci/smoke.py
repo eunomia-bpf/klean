@@ -169,6 +169,9 @@ def check_safety(directory, extensive):
     assert pair["repeatable"] and not pair["unprojected_calls"]
     assert report["coverage"] == dict(Extracted=2, LocallyCertified=2,
                                       ConditionallyMachineVerified=0, ClosedForProperty=0)
+    assert report["publication"] == tomllib.loads(
+        (HERE / spec["relational_pack"]).read_text())["publication"]
+    assert "device frame and unchanged descriptor until DMA read" in report["obligations"]
     for world in ("old", "new"):
         result = report["protocol"][world]
         assert set(result["readers"]) == {"proc", "timer"}
@@ -189,6 +192,16 @@ def check_safety(directory, extensive):
         assert failed.returncode != 0, mutation
         if mutation in ("BROKEN_DRAIN", "BROKEN_ORDER"):
             assert "teardown: Flow missing-required" in failed.stderr, failed.stderr
+
+    if extensive:
+        # Equal versions can both be unsafe. Keep the two bodies identical
+        # so structural equivalence cannot account for a rejection.
+        for mutation in ("BROKEN_PUBLICATION", "BROKEN_REWRITE", "BROKEN_DOORBELL"):
+            changed, _ = compile_fixture(directory / mutation, HERE / spec["source"],
+                                         ["-D" + mutation])
+            failed = subprocess.run([*command[:2], str(changed), str(changed), *command[4:]],
+                                    text=True, capture_output=True)
+            assert failed.returncode and "is false" in failed.stderr, (mutation, failed.stderr)
 
     # The two packs must agree on effects of a shared callback, even if
     # both independently balance the same acquisition and release.

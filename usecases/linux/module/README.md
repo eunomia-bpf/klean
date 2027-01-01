@@ -86,23 +86,29 @@ lifecycle proof and binary binding open.
 
 The optional `[reception]` table in `livepatch.toml` selects a handler pair,
 an inbound barrier and a byte load by direct callee and exact operands.
-Lean checks both extracted bodies. Each block with selected effects must
-contain one barrier followed by one load, and at least one such block
-must exist. Branches that skip both operations are permitted. A barrier
-in a predecessor block cannot justify the load. Extended smoke changes
-both versions together to test an outbound barrier, a late barrier and
-a read from a different object.
+Lean checks one table of block labels and ordering states against both
+typed bodies. A barrier can precede a branch or a version change. Each
+load consumes its barrier, so every loop iteration must order its own
+load. A path may skip both operations. Returning with an unused barrier,
+reusing a barrier, or reaching a conflicting operand fails replay.
+Both bodies must also have a path from entry to a selected read. This
+checks graph reachability only. Branch feasibility remains open.
 
 The conditional theorem follows a coherent DMA write by device and
 transaction ID to the physical byte pinned at submission. The byte must
 start drained and pass the per-CPU drain check up to completion. The
 inbound barrier orders the handler read without draining buffered stores
-or publishing outbound writes. A conflicting CPU write or any additional
-DMA completion before the load falls outside the proof.
+or publishing outbound writes. No CPU may write the byte before the
+load. Intervening DMA completions can read the same byte or write other
+bytes. For every matching device and transaction ID, the proof uses the
+outstanding transfer immediately before that completion, including
+transfers submitted during the wait.
 
-The vector must have no pending sources at completion. When only the
-selected device raises it during the wait, delivery implies a fresh
-request from that device. The handler can be interrupted again. Neither
+The selected source must have no pending request on this vector at
+completion. At delivery it must be the only pending source routed to
+this CPU for the vector. Other devices can share the vector on other
+CPUs. Delivery then implies a fresh raise by the selected device.
+The handler can be interrupted again. Neither
 a nested handler nor another CPU can supply its barrier. At the load,
 the delivered frame is on top and the byte equals the completed payload.
 The lifecycle projection excludes prior free of this generation and

@@ -29,6 +29,25 @@ theorem pending_origin (frame : Frame ports M) (run : Steps M s tr t)
         exact .inl bit
     · exact .inr (List.mem_cons_of_mem _ later)
 
+/-- Use the routing at delivery. Other sources can share the vector,
+including pending requests at the start of the interval. Only a source
+that could actually reach this CPU needs to be disambiguated. -/
+theorem routed_delivery {u : MachineState (platform P)}
+    (frame : Frame ports M) (run : Steps M s tr t)
+    (fresh : s.irq.pending d v = false)
+    (unique : ∀ j, t.irq.routing j v c = true → t.irq.pending j v = true → j = d)
+    (entry : M.step t (.vis (.irqDeliver c v)) u) :
+    .vis (.irqRaise d v) ∈ tr ∧ Deliverable ports t c d v ∧
+      u.irq.pending d v = false ∧ u.irq.inService c = v :: t.irq.inService c := by
+  rcases frame _ _ _ entry with ⟨out, irq, same⟩ | ⟨_, _, _, other⟩
+  · obtain ⟨j, ready, clear, stack⟩ := delivery_requires irq
+    obtain ⟨bit, route, _⟩ := ready.2.2.2.1
+    have eq := unique j route bit
+    subst j
+    rw [same]
+    exact ⟨(pending_origin frame run bit).resolve_left (by simp [fresh]), ready, clear, stack⟩
+  · exact (other _ rfl rfl).elim
+
 /-- Delivery hides the device identity. Recover it from a fresh vector
 and the sources observed during the wait, even with coalesced requests. -/
 theorem attributed_delivery {u : MachineState (platform P)}
@@ -38,11 +57,8 @@ theorem attributed_delivery {u : MachineState (platform P)}
     (entry : M.step t (.vis (.irqDeliver c v)) u) :
     .vis (.irqRaise d v) ∈ tr ∧ Deliverable ports t c d v ∧
       u.irq.pending d v = false ∧ u.irq.inService c = v :: t.irq.inService c := by
-  rcases frame _ _ _ entry with ⟨out, irq, same⟩ | ⟨_, _, _, other⟩
-  · obtain ⟨j, ready, clear, stack⟩ := delivery_requires irq
-    have raised := (pending_origin frame run ready.2.2.2.1.1).resolve_left (by simp [fresh])
-    rw [same, ← unique j raised]
-    exact ⟨raised, ready, clear, stack⟩
-  · exact (other _ rfl rfl).elim
+  apply routed_delivery frame run (fresh d) _ entry
+  intro j _ bit
+  exact unique j ((pending_origin frame run bit).resolve_left (by simp [fresh]))
 
 end Solver.Machine.Interrupt

@@ -22,7 +22,7 @@ callback across branches and loops to descriptor, outbound barrier and doorbell 
 An optional [handoff] table checks the ordering of writes and barriers
 on every returning path of each paired callback, including loops.
 An optional [reception] section checks inbound ordering at every selected
-load site in both versions of an interrupt handler.
+load across mixed-version branches and loops in an interrupt handler.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
 """
 
@@ -48,14 +48,19 @@ OPS = frozenset(("add sub mul and or xor shl lshr ashr udiv sdiv urem srem "
                  "icmp select zext sext trunc phi call br cbr switch ret unreachable").split())
 
 
-def publication_table(fn, spec):
+def io_table(fn, spec):
     """Propose block entry phases. Lean checks edge closure in both bodies."""
     cfg = summary.flow.cfg_of_fn(fn)
     outgoing = [[] for _ in fn["blocks"]]
     for src, dst in cfg["edges"]:
         outgoing[src].append(dst)
-    patterns = {tuple(spec["write"]): "pending", tuple(spec["barrier"]): "ready",
-                tuple(spec["notify"]): "sent"}
+    patterns = {tuple(spec[key]): phase for key, phase in
+                (("write", "pending"), ("barrier", "ready"), ("notify", "sent"), ("read", "initial"))
+                if key in spec}
+    # Only one structural route to a read is needed. The phase table
+    # separately checks all paths, including back edges and joins.
+    parent = {cfg["entry"]: None}
+    witness = None
     pending = [(cfg["entry"], "initial")]
     seen = set()
     points = []
@@ -68,9 +73,19 @@ def publication_table(fn, spec):
         points.append(f"({json.dumps(label)}, .{phase})")
         for ins in body:
             if ins["op"] == "call":
-                phase = patterns.get((ins["callee"], *ins["args"]), phase)
-        pending.extend((dst, phase) for dst in outgoing[block])
-    return "[" + ", ".join(points) + "]"
+                tag = patterns.get((ins["callee"], *ins["args"]))
+                if tag == "initial" and witness is None:
+                    witness = block
+                if tag is not None:
+                    phase = tag
+        for dst in outgoing[block]:
+            parent.setdefault(dst, block)
+            pending.append((dst, phase))
+    route = []
+    while witness is not None and witness != cfg["entry"]:
+        route.append(fn["blocks"][witness][0])
+        witness = parent[witness]
+    return "[" + ", ".join(points) + "]", route[::-1]
 
 
 def io_certificate(section, spec, pairs, functions, index, simulation):
@@ -98,12 +113,12 @@ def io_certificate(section, spec, pairs, functions, index, simulation):
     pos = pairs.index(spec["pair"])
     member = "List.mem_cons_of_mem _ <| " * pos + "List.mem_cons_self .."
     namespace = section.capitalize()
-    if publication:
-        # SameCode establishes identical lookup by label, even after layout changes.
-        table = publication_table(functions[pos][0], spec)
-        proof = f"Publication.refinement (table := {table}) cert_{simulation} ({member})"
-    else:
-        proof = f"Reception.refinement cert_{simulation} ({member}) (by decide +kernel)"
+    # SameCode establishes identical lookup by label, even after layout changes.
+    table, route = io_table(functions[pos][0], spec)
+    evidence = f"(table := {table})"
+    if not publication:
+        evidence += f" (route := {json.dumps(route)})"
+    proof = f"{namespace}.refinement {evidence} cert_{simulation} ({member})"
     return (f"theorem cert_{index} : {namespace}.Refinement pairedBodies "
             f"(Before{pos}.fn_body, After{pos}.fn_body) {{ {', '.join(rules)} }} :=\n"
             f"  {proof} (by decide +kernel)\n")
@@ -473,10 +488,11 @@ def main(argv=None):
         report["obligations"].append("shared registration and synchronous drain")
     report.update(io_specs)
     if "reception" in io_specs:
+        report["reception_paths"] = "mixed-block-prefixes-and-returns"
         report["obligations"].extend(["coherent device completion and unique pinned transaction",
-                                      "fresh vector, single source and completion-to-request binding",
+                                      "fresh source, unique pending route at delivery and completion-to-request binding",
                                       "balanced handler and exact inbound barrier and load binding",
-                                      "drained byte, no competing write or intervening completion"])
+                                      "drained byte, no competing CPU or pinned DMA write"])
     if "publication" in io_specs:
         report["publication_paths"] = "mixed-block-prefixes-and-returns"
         report["obligations"].extend(["call lowering and physical descriptor and register binding",

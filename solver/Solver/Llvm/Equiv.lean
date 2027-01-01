@@ -906,6 +906,80 @@ theorem mixed_returns {old new : Cfg} {left right : Inv} {held : List String}
     · simpa [List.foldlM_cons, returns old left ho bs first] using rest
     · simpa [List.foldlM_cons, returns new right hn bs first] using rest
 
+namespace MixedIO
+
+/-- Both versions share the same finite block-entry invariant. The policy
+specifies the projected actions, entry state, bad state and normal exit. -/
+structure Policy (α σ : Type) where
+  effect : Stmt → Option α
+  advance : σ → α → σ
+  initial : σ
+  rejected : σ
+  final : σ
+
+abbrev Table (σ : Type) := List (String × σ)
+
+def successors : Term → List String
+  | .br dst => [dst]
+  | .cbr _ yes no => [yes, no]
+  | .switch _ fallback cases => fallback :: cases.map Case.target
+  | _ => []
+
+variable {α σ : Type}
+
+inductive Path (pair : Fn × Fn) (project : Stmt → Option α) : String → List α → Prop where
+  | entry : Path pair project "entry" []
+  | edge : Path pair project lbl xs → f ∈ [pair.1, pair.2] → blockAt f lbl = some b →
+      dst ∈ successors b.term → Path pair project dst (xs ++ b.body.filterMap project)
+
+variable [DecidableEq σ]
+
+def closeBlock (p : Policy α σ) (table : Table σ) (ph : σ) (b : Block) : Bool :=
+  let out := (b.body.filterMap p.effect).foldl p.advance ph
+  decide (out ≠ p.rejected) &&
+    match b.term with
+    | .ret _ => decide (out = p.final)
+    | .unreachable | .callbr .. => false
+    | term => (successors term).all fun dst => decide ((dst, out) ∈ table)
+
+def verify (pair : Fn × Fn) (p : Policy α σ) (table : Table σ) : Bool :=
+  decide (("entry", p.initial) ∈ table) && table.all fun point =>
+    [pair.1, pair.2].all fun fn =>
+      match blockAt fn point.1 with
+      | none => false
+      | some b => closeBlock p table point.2 b
+
+variable {pair : Fn × Fn} {p : Policy α σ} {table : Table σ} {lbl : String}
+  {xs : List α} {f : Fn} {b : Block}
+
+private theorem closed (ok : verify pair p table = true)
+    {ph : σ} (mem : (lbl, ph) ∈ table)
+    (side : f ∈ [pair.1, pair.2]) (atBlock : blockAt f lbl = some b) :
+    let out := (b.body.filterMap p.effect).foldl p.advance ph
+    out ≠ p.rejected ∧ (∀ v, b.term = .ret v → out = p.final) ∧
+      ∀ dst ∈ successors b.term, (dst, out) ∈ table := by
+  have h := List.all_eq_true.mp (List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 _ mem) f side
+  simp only [atBlock, closeBlock, Bool.and_eq_true, decide_eq_true_eq] at h
+  cases ht : b.term <;> simp [ht, List.all_eq_true, successors] at h ⊢ <;> grind
+
+theorem path_sound (ok : verify pair p table = true) (path : Path pair p.effect lbl xs) :
+    (lbl, xs.foldl p.advance p.initial) ∈ table := by
+  induction path with
+  | entry => exact of_decide_eq_true (Bool.and_eq_true_iff.mp ok).1
+  | edge _ side atBlock edge ih =>
+    rw [List.foldl_append]
+    exact (closed ok ih side atBlock).2.2 _ edge
+
+theorem block_sound (ok : verify pair p table = true) (path : Path pair p.effect lbl xs)
+    (side : f ∈ [pair.1, pair.2]) (atBlock : blockAt f lbl = some b) :
+    let out := (xs ++ b.body.filterMap p.effect).foldl p.advance p.initial
+    out ≠ p.rejected ∧ (∀ v, b.term = .ret v → out = p.final) := by
+  have h := closed ok (path_sound ok path) side atBlock
+  rw [List.foldl_append]
+  exact ⟨h.1, h.2.1⟩
+
+end MixedIO
+
 namespace Publication
 open Solver.Machine Memory.Publication
 
@@ -926,61 +1000,19 @@ def effect (r : Rules) (stmt : Stmt) : Option Memory.Publication.Action := do
   if [r.write.1, r.barrier.1, r.notify.1].contains name then return .conflict
   none
 
-/-- A finite invariant over block entries. The two versions share it, so
-every edge may resume in either version, even through a loop. -/
-abbrev Table := List (String × Phase)
+abbrev Table := MixedIO.Table Phase
+abbrev Path (pair : Fn × Fn) (r : Rules) := MixedIO.Path pair (effect r)
 
-def successors : Term → List String
-  | .br dst => [dst]
-  | .cbr _ yes no => [yes, no]
-  | .switch _ fallback cases => fallback :: cases.map Case.target
-  | _ => []
+def policy (r : Rules) : MixedIO.Policy Memory.Publication.Action Phase :=
+  ⟨effect r, advance, .initial, .rejected, .sent⟩
 
-private def ValidExit (table : Table) (term : Term) (ph : Phase) : Prop :=
-  ph ≠ .rejected ∧
-    (∀ v, term = .ret v → ph = .sent) ∧
-    ∀ dst ∈ successors term, (dst, ph) ∈ table
+abbrev verify (pair : Fn × Fn) (r : Rules) := MixedIO.verify pair (policy r)
 
-def closeBlock (r : Rules) (table : Table) (ph : Phase) (b : Block) : Bool :=
-  let out := (b.body.filterMap (effect r)).foldl advance ph
-  decide (out ≠ .rejected) &&
-    match b.term with
-    | .ret _ => decide (out = .sent)
-    | .unreachable | .callbr .. => false
-    | term => (successors term).all fun dst => decide ((dst, out) ∈ table)
+variable {pair : Fn × Fn} {r : Rules} {table : Table}
 
-def verify (pair : Fn × Fn) (r : Rules) (table : Table) : Bool :=
-  decide (("entry", Phase.initial) ∈ table) && table.all fun point =>
-    [pair.1, pair.2].all fun fn =>
-      match blockAt fn point.1 with
-      | none => false
-      | some b => closeBlock r table point.2 b
-
-/-- Paths overapproximate branch conditions. A step takes an actual
-typed block from either version and follows one of its successors. -/
-inductive Path (pair : Fn × Fn) (r : Rules) : String → List Memory.Publication.Action → Prop where
-  | entry : Path pair r "entry" []
-  | edge : Path pair r lbl xs → f ∈ [pair.1, pair.2] → blockAt f lbl = some b →
-      dst ∈ successors b.term → Path pair r dst (xs ++ b.body.filterMap (effect r))
-
-variable {pair : Fn × Fn} {r : Rules} {table : Table} {lbl : String}
-  {xs : List Memory.Publication.Action} {f : Fn} {b : Block}
-
-private theorem closed (ok : verify pair r table = true)
-    {ph : Phase} (mem : (lbl, ph) ∈ table)
-    (side : f ∈ [pair.1, pair.2]) (atBlock : blockAt f lbl = some b) :
-    ValidExit table b.term ((b.body.filterMap (effect r)).foldl advance ph) := by
-  have h := List.all_eq_true.mp (List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 _ mem) f side
-  simp only [atBlock, closeBlock, Bool.and_eq_true, decide_eq_true_eq] at h
-  cases ht : b.term <;> simp [ht, ValidExit, List.all_eq_true, successors] at h ⊢ <;> grind
-
-theorem path_sound (ok : verify pair r table = true) (path : Path pair r lbl xs) :
-    (lbl, xs.foldl advance .initial) ∈ table := by
-  induction path with
-  | entry => exact of_decide_eq_true (Bool.and_eq_true_iff.mp ok).1
-  | edge _ side atBlock edge ih =>
-    rw [List.foldl_append]
-    exact (closed ok ih side atBlock).2.2 _ edge
+theorem path_sound {lbl xs} (ok : verify pair r table = true) (path : Path pair r lbl xs) :
+    (lbl, xs.foldl advance .initial) ∈ table :=
+  MixedIO.path_sound ok path
 
 /-- A return must have published. A notification must be ordered even
 on a path that never returns. -/
@@ -992,9 +1024,8 @@ def Safe (pair : Fn × Fn) (r : Rules) : Prop :=
 
 theorem verify_sound (ok : verify pair r table = true) : Safe pair r := by
   intro lbl xs f b path side atBlock
-  have h := closed ok (path_sound ok path) side atBlock
-  rw [← List.foldl_append] at h
-  refine ⟨fun v ret => decide_eq_true (h.2.1 v ret), ?_⟩
+  have h := MixedIO.block_sound ok path side atBlock
+  refine ⟨fun v ret => decide_eq_true (h.2 v ret), ?_⟩
   intro pre rest eq
   exact notify_prefix h.1 eq
 
@@ -1041,17 +1072,90 @@ def effect (r : Rules) (stmt : Stmt) : Option Op := do
   if name == r.barrier.1 || name == r.read.1 then return .conflict
   none
 
-/-- Check every block independently so a branch or loop cannot bypass
-the barrier at a load site. A barrier in another block is insufficient. -/
-def scripts (r : Rules) (f : Fn) : List (List Op) :=
-  (f.blocks.map fun block => block.body.filterMap (effect r)).filter (!·.isEmpty)
+inductive Phase where
+  | initial | ready | rejected
+  deriving DecidableEq
 
-def check (r : Rules) (f : Fn) : Bool :=
-  let xs := scripts r f
-  !xs.isEmpty && xs.all fun ops => decide (ops = [.barrier, .read])
+/-- Each selected load consumes its barrier. A loop must reestablish it. -/
+def advance : Phase → Op → Phase
+  | .initial, .barrier => .ready
+  | .ready, .read => .initial
+  | _, _ => .rejected
+
+def policy (r : Rules) : MixedIO.Policy Op Phase :=
+  ⟨effect r, advance, .initial, .rejected, .initial⟩
+
+abbrev Path (pair : Fn × Fn) (r : Rules) := MixedIO.Path pair (effect r)
+
+/-- Replay one path to exclude a missing load or a disconnected witness.
+The universal safety proof checks all paths independently of this path. -/
+def hits (r : Rules) (fn : Fn) (label : String) : List String → Bool
+  | [] => match blockAt fn label with
+    | some b => decide (.read ∈ b.body.filterMap (effect r))
+    | none => false
+  | dst :: rest => match blockAt fn label with
+    | some b => decide (dst ∈ MixedIO.successors b.term) && hits r fn dst rest
+    | none => false
+
+variable {pair : Fn × Fn} {r : Rules} {table : MixedIO.Table Phase} {route : List String}
+
+def HasRead (r : Rules) (f : Fn) : Prop :=
+  ∃ lbl xs b, Path (f, f) r lbl xs ∧ blockAt f lbl = some b ∧ .read ∈ b.body.filterMap (effect r)
+
+theorem hits_sound {f : Fn} {lbl xs}
+    (path : Path (f, f) r lbl xs) (ok : hits r f lbl route = true) : HasRead r f := by
+  induction route generalizing lbl xs with
+  | nil =>
+    cases h : blockAt f lbl with
+    | none => simp [hits, h] at ok
+    | some b => exact ⟨_, _, b, path, h, by simpa [hits, h] using ok⟩
+  | cons dst rest ih =>
+    cases h : blockAt f lbl with
+    | none => simp [hits, h] at ok
+    | some b =>
+      simp [hits, h] at ok
+      exact ih (.edge path (List.mem_cons_self ..) h ok.1) ok.2
+
+def verify (pair : Fn × Fn) (r : Rules) (table : MixedIO.Table Phase) (route : List String) : Bool :=
+  MixedIO.verify pair (policy r) table && [pair.1, pair.2].all fun f => hits r f "entry" route
+
+theorem read_prefix {pre rest : List Op}
+    (safe : (pre ++ .read :: rest).foldl advance .initial ≠ .rejected) :
+    ∃ prior, pre = prior ++ [.barrier] := by
+  have sticky (ys : List Op) : ys.foldl advance .rejected = .rejected := by
+    induction ys with
+    | nil => rfl
+    | cons a _ ih => cases a <;> exact ih
+  rw [List.foldl_append, List.foldl_cons] at safe
+  have ready : pre.foldl advance .initial = .ready := by
+    cases h : pre.foldl advance .initial <;> simp [h, advance, sticky] at safe ⊢
+  cases rev : pre.reverse with
+  | nil => simp [List.reverse_eq_nil_iff.mp rev] at ready
+  | cons op tail =>
+    have eq : pre = tail.reverse ++ [op] := by simpa using congrArg List.reverse rev
+    rw [eq, List.foldl_append, List.foldl_cons, List.foldl_nil] at ready
+    cases h : tail.reverse.foldl advance .initial <;> cases op <;> simp [h, advance] at ready
+    exact ⟨_, eq⟩
+
+def Safe (pair : Fn × Fn) (r : Rules) : Prop :=
+  ∀ {lbl xs f b}, Path pair r lbl xs → f ∈ [pair.1, pair.2] → blockAt f lbl = some b →
+    let full := xs ++ b.body.filterMap (effect r)
+    (∀ v, b.term = .ret v → full.foldl advance .initial = .initial) ∧
+    ∀ pre rest, full = pre ++ .read :: rest → ∃ prior, pre = prior ++ [.barrier]
+
+theorem verify_sound (ok : verify pair r table route = true) : Safe pair r := by
+  intro lbl xs f b path side atBlock
+  have h := MixedIO.block_sound (Bool.and_eq_true_iff.mp ok).1 path side atBlock
+  refine ⟨h.2, ?_⟩
+  intro pre rest eq
+  apply read_prefix (rest := rest)
+  rw [← eq]
+  exact h.1
 
 def Refinement (pairs : List (Fn × Fn)) (pair : Fn × Fn) (r : Rules) : Prop :=
-  pair ∈ pairs ∧ check r pair.1 = true ∧ check r pair.2 = true ∧
+  pair ∈ pairs ∧ (∀ f ∈ [pair.1, pair.2], HasRead r f) ∧ Safe pair r ∧
+  ∀ {lbl xs f b pre rest}, Path pair r lbl xs → f ∈ [pair.1, pair.2] →
+    blockAt f lbl = some b → xs ++ b.body.filterMap (effect r) = pre ++ .read :: rest →
   ∀ {Q : Platform} {m : Memory.MemoryModel} {N : Nat}
     (ctx : InstructionContext (System Q m)) (ports : Interrupt.Ports (Memory.platform Q m))
     (a : Lifecycle.Accounting (System Q m) N) (pending : MachineState (System Q m) → List Transfer)
@@ -1060,19 +1164,19 @@ def Refinement (pairs : List (Fn × Fn)) (pair : Fn × Fn) (r : Rules) : Prop :=
     AllAssumptionsHold (spec.assumption actual :: residual) →
     (AllAssumptionsHold (spec.assumption actual :: residual) →
       Implementation (interleave ctx pairs false) ports a pending) →
-    ∀ (patched : Bool) ops, ops ∈ scripts r (if patched then pair.2 else pair.1) →
-      HandlerSafe (interleave ctx pairs true) ports a pending ops
+    HandlerSafe (interleave ctx pairs true) ports a pending (pre ++ [.read])
 
-theorem refinement {pairs : List (Fn × Fn)} {pair : Fn × Fn} {r : Rules}
+theorem refinement {pairs : List (Fn × Fn)}
     (h : InterleavedRefinement pairs) (member : pair ∈ pairs)
-    (left : check r pair.1 = true) (right : check r pair.2 = true) :
-    Refinement pairs pair r := by
-  refine ⟨member, left, right, ?_⟩
-  intro Q m N ctx ports a pending spec actual residual holds old patched ops site
-  have accepted : check r (if patched then pair.2 else pair.1) = true := by
-    cases patched <;> assumption
-  have checked := List.all_eq_true.mp (Bool.and_eq_true_iff.mp accepted).2 ops site
-  refine @handler_safe Q m N (interleave ctx pairs true) ports a pending ops _ holds ?_ (of_decide_eq_true checked)
+    (ok : verify pair r table route = true) : Refinement pairs pair r := by
+  have safe : Safe pair r := verify_sound ok
+  refine ⟨member, ?_, safe, ?_⟩
+  · intro f side
+    exact hits_sound .entry (List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 f side)
+  intro lbl xs f b pre rest path side atBlock eq Q m N ctx ports a pending spec actual residual holds old
+  obtain ⟨prior, rfl⟩ := (safe path side atBlock).2 pre rest eq
+  refine @handler_safe Q m N (interleave ctx pairs true) ports a pending _ _ holds ?_
+    ⟨prior, by simp⟩
   intro valid
   exact ⟨interleaved_link h ctx a _ valid (fun ok => (old ok).link),
     fun s l t step => (old valid).irq s l t (h ctx step),

@@ -13,6 +13,7 @@ import Solver.EndToEnd.Refinement
 import Solver.EndToEnd.CallFrame
 import Solver.EndToEnd.RelyGuarantee
 import Solver.EndToEnd.Boot
+import Solver.EndToEnd.CallResource
 import Solver.Flow
 import Solver.EndToEnd.Flow
 import Solver.EndToEnd.Dispatch
@@ -168,6 +169,10 @@ open Lean
     ``Solver.EndToEnd.Boot.reach_split,
     ``Solver.EndToEnd.Boot.boot_safety,
     ``Solver.EndToEnd.Boot.elf_boot_safety,
+    ``Solver.EndToEnd.CallResource.preserve,
+    ``Solver.EndToEnd.CallResource.valid_safe,
+    ``Solver.EndToEnd.CallResource.verified,
+    ``Solver.EndToEnd.CallResource.Verified.discharge,
     ``Solver.Core.CpuRule.view,
     ``Solver.Core.CpuRule.refine,
     ``Solver.Core.CpuRule.refine_steps,

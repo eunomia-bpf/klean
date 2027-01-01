@@ -22,7 +22,7 @@ def ordering(order, choices):
         raise ValueError(f"unsupported ordering {order!r}")
 
 
-def label(row, single, extended=False):
+def label(row, single, extended=False, io=False):
     """Keep the exact fields of the byte semantics. Never truncate a wider store."""
     if not isinstance(row, list) or len(row) < 2:
         raise ValueError("expected an event and CPU or device")
@@ -39,6 +39,18 @@ def label(row, single, extended=False):
     cpu = actor
     if single is not None and single != cpu:
         raise ValueError("event on another CPU under sequential ordering")
+    if io and kind in ("mmioWrite", "mmioRead", "portOut"):
+        if kind == "portOut":
+            port, width, value = fields
+            if natural(port) >= 2**16:
+                raise ValueError("port exceeds 16 bits")
+            address = str(port)
+        else:
+            device, register, width, value = fields
+            address = f"{natural(device)} {physical(register)}"
+        if not 1 <= natural(width) <= 8 or natural(value) >= 1 << (8 * width):
+            raise ValueError("invalid I/O width or value")
+        return f".vis (.{kind} {cpu} {address} {width} {value})"
     if kind in ("irqDeliver", "irqReturn"):
         vector, = fields
         return f".vis (.{kind} {cpu} {natural(vector)})"
@@ -85,6 +97,19 @@ def certificate(pack, simulation, index):
         vectors = [natural(v) for v in vectors]
         if len(set(vectors)) != len(vectors):
             raise ValueError("duplicate interrupt vector")
+    readbacks = spec.get("readbacks")
+    if "readbacks" in spec:
+        fields.add("readbacks")
+        if vectors is None or not isinstance(readbacks, list) or not readbacks:
+            raise ValueError("readbacks requires vectors and nonempty device/register pairs")
+        targets = {}
+        for pair in readbacks:
+            if not isinstance(pair, list) or len(pair) != 2:
+                raise ValueError("expected a device and readback address")
+            device, register = pair
+            if natural(device) in targets:
+                raise ValueError("duplicate readback device")
+            targets[device] = physical(register)
     if set(spec) != fields or not isinstance(spec["trace"], str) or not spec["trace"]:
         raise ValueError("expected profile, physical base, size and trace path")
     base, size = physical(spec["base"]), natural(spec["size"])
@@ -94,7 +119,8 @@ def certificate(pack, simulation, index):
     rows = json.loads(data)
     if not isinstance(rows, list):
         raise ValueError("expected a JSON array of projected events")
-    events = ",\n  ".join(label(row, single, vectors is not None) for row in rows)
+    events = ",\n  ".join(label(row, single, vectors is not None, readbacks is not None)
+                           for row in rows)
     target = f"pairedBodies {memory} ⟨{base}, {size}⟩"
     if vectors is None:
         claim = f"RegionRefinement (view := stmtView) {target}"
@@ -104,8 +130,17 @@ def certificate(pack, simulation, index):
         claim = f"ReclamationRefinement (view := stmtView) {target} {vectors}"
         proof = "reclamation_refinement"
         scope = "quiet-vectors-and-drained-unpinned-region"
-    code = (f"def retirementPrefix : Solver.Core.Trace := [\n  {events}]\n"
-            f"theorem cert_{index} : {claim} retirementPrefix :=\n"
-            f"  {proof} cert_{simulation} (by decide +kernel)\n")
-    return code, dict(spec, events=len(rows), trace_sha256=hashlib.sha256(data).hexdigest(),
-                      property=scope, coverage="LocallyCertified")
+    if readbacks is None:
+        code = f"def retirementPrefix : Solver.Core.Trace := [\n  {events}]\n"
+    else:
+        code = (f"def ioPrefix : Solver.Core.Trace := [\n  {events}]\n"
+                "def retirementPrefix := ioPrefix.filter Solver.Machine.Memory.Region.observed\n")
+    code += (f"theorem cert_{index} : {claim} retirementPrefix :=\n"
+             f"  {proof} cert_{simulation} (by decide +kernel)\n")
+    if readbacks is not None:
+        code += (f"theorem cert_{index+1} : ReadbackRefinement (view := stmtView) {target} {vectors} "
+                 f"{list(targets.items())} ioPrefix :=\n"
+                 f"  readback_refinement cert_{simulation} cert_{index} (by decide +kernel)\n")
+    report = dict(spec, events=len(rows), trace_sha256=hashlib.sha256(data).hexdigest(),
+                  property=scope, coverage="LocallyCertified")
+    return code, report, index + 1 + int(readbacks is not None)

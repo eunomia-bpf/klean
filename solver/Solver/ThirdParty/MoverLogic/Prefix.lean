@@ -4,7 +4,7 @@ SPDX-License-Identifier: MIT
 
 Vendored from https://github.com/stephenfreund/MoverLogicLeanProof (commit 316ecc9).
 Namespace relocated under `Solver.ThirdParty.MoverLogic` with Lean v4.35.0 compatibility fixes.
-See THIRD_PARTY_LICENSES.md for the full MIT license text.
+See THIRD_PARTY_NOTICES.md for the full MIT license text.
 -/
 
 /-

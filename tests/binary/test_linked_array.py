@@ -188,6 +188,45 @@ example (prior : X86.Mem) : mirror (afterWrites prior) 0 = mirror prior 0 :=
                 f"  (joint.imports.fetch row{i} (by simp [bindings]) Provider.seg{seg} match{i} prior\n"
                 f"    [row1, row0] (List.Perm.swap _ _ []) {off} {n} (by decide +kernel)).trans (by decide +kernel)\n")
 
+    # Install at both placements with opposite write orders and unrelated prior stores.
+    rebase = table["rebased_fetch"]
+    assert rebase["theorem"] == "Solver.Certificate.LinkedArray.rebased"
+    assert rebase["tiers"] == table["tiers"] and rebase["relocation_count"] == 2
+    first, second = rebase["provider_biases"]
+    assert first == fetch["provider_bias"]
+    assert second >= first + max(va + size for va, _, size, _ in library.values())
+    code += f"example : alternateBias = {second} := rfl\n"
+    swapped = "[row1, row0] bindings (List.Perm.swap _ _ []) (.refl _)"
+    for i, row in enumerate(imports["entries"]):
+        size = row["size"]
+        seg, pos, _ = arrays.pointers.locate(library, row["pc"], size)
+        code += (f"example (prior prior' : X86.Mem) :=\n"
+                 f"  show _ = {first + row['pc']} ∧ _ = {second + row['pc']} ∧ _ from\n"
+                 f"    relocated.pointers prior prior' {swapped} row{i} (by simp [bindings])\n")
+        code += (
+            "example (prior prior' : X86.Mem) :\n"
+            "    let m := placed image Provider.image alternateBias prior' bindings\n"
+            f"    Solver.Isa.Jit.Expansion.X64.fetch m (m.readSize .q {row['site']} + 0#64) {size} "
+            f"= {list(data[pos:pos + size])} :=\n"
+            f"  (relocated.imported row{i} (by simp [bindings]) Provider.seg{seg} match{i} prior prior' "
+            f"{swapped}\n    0 {size} (by decide +kernel)).symm.trans\n"
+            f"    ((relocated.base.imports.fetch row{i} (by simp [bindings]) Provider.seg{seg} match{i} prior\n"
+            f"      [row1, row0] (List.Perm.swap _ _ []) 0 {size} (by decide +kernel)).trans (by decide +kernel))\n")
+    for i, target in enumerate(targets):
+        code += (f"example (prior prior' : X86.Mem) :=\n"
+                 f"  (relocated.dispatched prior prior' {swapped} {i} (by decide +kernel)).2 0 "
+                 f"{target['size']} (by decide +kernel)\n")
+    # The first byte of the provider's first segment moves with the placement.
+    low = min(library, key=lambda i: library[i][0])
+    head = library[low][0]
+    code += (f"example (prior prior' : X86.Mem) :\n"
+             f"    Solver.EndToEnd.LinkedBlock.mirror (placed image Provider.image providerBias prior "
+             f"[row1, row0]) (UInt64.ofNat ({head} + providerBias)) =\n"
+             f"    Solver.EndToEnd.LinkedBlock.mirror (placed image Provider.image alternateBias prior' "
+             f"bindings) (UInt64.ofNat ({head} + alternateBias)) :=\n"
+             f"  relocated.providerBytes prior prior' {swapped} _ Provider.mem{low}\n"
+             f"    {head} (by decide +kernel)\n")
+
     # Cut the reversed order before either write, between them and after both.
     # At the middle cut the first slot is untouched and the second is usable.
     pending, bound = imports["entries"]
@@ -247,6 +286,7 @@ example (prior : X86.Mem) :
     assert "installed_fetch" not in fallback
     assert "partial_fetch" not in old
     assert "memory_preservation" not in old
+    assert "rebased_fetch" not in fallback
     assert fallback["code_fetch"] == table["code_fetch"]
     assert old["installation"] == imports["installation"] and "code_fetch" not in old
     assert old["replay_stability"] == stability
@@ -276,6 +316,7 @@ example (prior : X86.Mem) :
         assert btable["installed_fetch"]["theorem"] == "Solver.Certificate.LinkedArray.jointFetch"
         assert btable["installed_fetch"]["tiers"] == btable["tiers"]
         assert btable["tiers"] == table["tiers"]
+        assert btable["rebased_fetch"]["provider_biases"][0] == bias
 
 
 if __name__ == "__main__":

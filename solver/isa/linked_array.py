@@ -145,6 +145,9 @@ def replay_with_imports(image, ir, name, provider, work, expected):
     library = provider.read_bytes()
     mappings, _ = pointers.load_map(library, provider)
     bias = (load_end(elf.data, loads) + 4095) // 4096 * 4096
+    # A second placement just past the first provider copy, so the two never coincide.
+    alternate = (bias + load_end(library, mappings) + 4095) // 4096 * 4096
+    rebase = alternate + load_end(library, mappings) <= 2**64
     fetch = []
     if bias + load_end(library, mappings) <= 2**64:
         # The address is only a proposal. Recheck the entire shifted image in Lean.
@@ -175,6 +178,17 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             "  partialFetch joint slotCheck",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stages do "
             'throwError "partial installation audit failed"']
+    if rebase:
+        fetch += [
+            f"def alternateBias : Nat := {alternate}",
+            "theorem relocated : Rebased binary Provider.binary image Provider.image providerBias "
+            f"alternateBias seg{text} arrayObject destinations bindings :=",
+            "  rebased joint (by",
+            "    simp only [check, joined, image, Provider.image, segments, Provider.segments,",
+            "      List.map_cons, List.map_nil, List.cons_append, List.nil_append, List.all_cons,",
+            "      List.all_nil, Mapping.segment, File.segment_size] <;> decide +kernel)",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``relocated do "
+            'throwError "second placement audit failed"']
 
     def extend(client, rows):
         if client != elf.data:
@@ -182,7 +196,7 @@ def replay_with_imports(image, ir, name, provider, work, expected):
         indices = range(len(rows))
         row_list = ", ".join(f"row{i}" for i in indices)
         receipts = "".join(f".cons match{i} (" for i in indices) + ".nil" + ")" * len(rows)
-        preamble = "import Solver.Certificate.LinkedArrayPartial\nimport Solver.Certificate.LinkedArrayMemory\n"
+        preamble = "import Solver.Certificate.LinkedArrayPartial\nimport Solver.Certificate.LinkedArrayRebase\n"
         return preamble, "\n".join([
             "namespace Client", body,
             f"def bindings : List Row := [{row_list}]",
@@ -250,5 +264,11 @@ def replay_with_imports(image, ir, name, provider, work, expected):
         table["installed_fetch"] = dict(
             property="dispatch and installed import fetches agree with both files in the same memory",
             theorem="Solver.Certificate.LinkedArray.jointFetch", provider_bias=bias,
+            unit="array slot", relocation_count=len(relocations["entries"]), tiers=table["tiers"].copy())
+    if rebase:
+        table["rebased_fetch"] = dict(
+            property="complete installations at two provider placements, in any orders, agree on "
+                     "dispatch and import fetches, client bytes outside the slots and provider bytes",
+            theorem="Solver.Certificate.LinkedArray.rebased", provider_biases=[bias, alternate],
             unit="array slot", relocation_count=len(relocations["entries"]), tiers=table["tiers"].copy())
     return table, relocations

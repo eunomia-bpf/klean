@@ -9,15 +9,78 @@ namespace Solver.EndToEnd.LinkedWrites
 open Solver.Core Solver.Binary Solver.Binary.Artifact Solver.Machine.Image
 open Solver.Machine.Arch.X86 Solver.Certificate.LinkedFlow X86
 
+inductive Store where
+  | mov (src : Operand)
+  | binary (k : BinKind) (src : Operand)
+  | unary (k : UnKind)
+  | set (cc : Cc)
+
+def Store.op (z : Size) (ea : Ea) : Store → X86.Op
+  | .mov x => .mov z (.mem ea) x
+  | .binary k x => .bin k z (.mem ea) x
+  | .unary k => .un k z (.mem ea)
+  | .set cc => .setcc cc (.mem ea)
+
+def Store.valid (z : Size) : Store → Bool
+  | .mov x => !x.isMem
+  | .binary k x => !x.isMem && decide (k ≠ .cmp ∧ k ≠ .test)
+  | .unary _ => true
+  | .set _ => decide (z = .b)
+
+/-- Read both operands and the carry bit before updating memory. CMP and
+TEST discard the result and are excluded by Store.valid. -/
+def Store.value (w : Store) (z : Size) (ea : Ea) (next : Val) (c : Cpu) : Val :=
+  let a := c.readOperand z next (.mem ea)
+  match w with
+  | .mov x => c.readOperand z next x
+  | .binary k x =>
+    let b := c.readOperand z next x
+    match k with
+    | .add => Flags.addResult z a b
+    | .adc => Flags.adcResult z a b c.flags.cf
+    | .sub | .cmp => Flags.subResult z a b
+    | .sbb => Flags.sbbResult z a b c.flags.cf
+    | .and | .test => Value.trunc z (a &&& b)
+    | .or => Value.trunc z (a ||| b)
+    | .xor => Value.trunc z (a ^^^ b)
+  | .unary .inc => Flags.addResult z a 1
+  | .unary .dec => Flags.subResult z a 1
+  | .unary .neg => Flags.subResult z 0 a
+  | .unary .not => Value.trunc z (~~~a)
+  | .set cc => if cc.eval c.flags then 1 else 0
+
+theorem Store.step (w : Store) (z : Size) (ea : Ea) (n : Nat) (c : Cpu)
+    (live : c.stopped = false) (ok : w.valid z = true) (legal : (w.op z ea).lockIllegal = false) :
+    let next := c.rip + BitVec.ofNat 64 n
+    let b := X86.step ⟨w.op z ea, n⟩ c
+    b.mem = c.mem.writeSize z (ea.addr c next) (w.value z ea next c) ∧
+      b.rip = next ∧ b.stopped = false := by
+  simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+  cases w with
+  | mov x =>
+    have form : wellFormed2 (.mem ea) x = true := ok
+    simp only [op, form, Bool.not_true, Bool.false_eq_true, ite_false]
+    exact ⟨rfl, rfl, live⟩
+  | binary k x =>
+    have form : wellFormed2 (.mem ea) x = true :=
+      (Bool.and_eq_true_iff.mp ok).1
+    simp only [op, form, Bool.not_true, Bool.false_eq_true, ite_false]
+    cases k <;> first | exact ⟨rfl, rfl, live⟩ | simp [valid] at ok
+  | unary k => cases k <;> exact ⟨rfl, rfl, live⟩
+  | set cc =>
+    have hz : z = .b := of_decide_eq_true ok
+    subst z
+    exact ⟨rfl, rfl, live⟩
+
 inductive Action where
   | scalar (dst : GPR) (s : Scalar)
-  | store (z : Size) (ea : Ea) (src : Operand)
+  | store (z : Size) (ea : Ea) (w : Store)
   | ret
   | jump (d : Val)
 
 def Action.op : Action → X86.Op
   | .scalar d s => s.op d
-  | .store z ea src => .mov z (.mem ea) src
+  | .store z ea w => w.op z ea
   | .ret => .ret
   | .jump d => .jmp (.rel d)
 
@@ -27,15 +90,19 @@ def Action.last : Action → Bool
 
 def Action.valid : Action → Bool
   | .scalar _ s => s.valid
-  | .store _ _ x => !x.isMem
+  | .store z _ w => w.valid z
   | _ => true
 
-def classifyOp : X86.Op → Option Action
-  | .mov z (.mem ea) x => some (.store z ea x)
-  | .ret => some .ret
-  | .jmp (.rel d) => some (.jump d)
-  | op => match classify op with
-    | some (.plain d s) => some (.scalar d s)
+def classifyOp (op : X86.Op) : Option Action :=
+  match classify op with
+  | some (.plain d s) => some (.scalar d s)
+  | some .ret => some .ret
+  | some (.jump d) => some (.jump d)
+  | _ => match op with
+    | .mov z (.mem ea) x => some (.store z ea (.mov x))
+    | .bin k z (.mem ea) x => some (.store z ea (.binary k x))
+    | .un k z (.mem ea) => some (.store z ea (.unary k))
+    | .setcc cc (.mem ea) => some (.store .b ea (.set cc))
     | _ => none
 
 abbrev Plan := List (Action × Nat)
@@ -68,7 +135,7 @@ def Action.span (a : Action) (n : Nat) (c : Cpu) : List Val :=
 def Action.update (a : Action) (n : Nat) (c : Cpu) : Mem :=
   let next := c.rip + BitVec.ofNat 64 n
   match a with
-  | .store z ea x => c.mem.writeSize z (ea.addr c next) (c.readOperand z next x)
+  | .store z ea w => c.mem.writeSize z (ea.addr c next) (w.value z ea next c)
   | _ => c.mem
 
 def Action.run (a : Action) (n : Nat) (c : Cpu) : Cpu := X86.step ⟨a.op, n⟩ c
@@ -84,15 +151,13 @@ theorem Action.frame (a : Action) (n : Nat) (c : Cpu) (live : c.stopped = false)
   | scalar d s =>
     obtain ⟨same, rip, ok, _⟩ := scalar_frame d s n c live legal valid
     exact ⟨⟨same, fun _ _ => by rw [run, op, same]⟩, fun _ => ⟨rip, ok⟩⟩
-  | store z ea x =>
-    have form : wellFormed2 (.mem ea) x = true := valid
-    simp only [op] at legal
-    simp only [Frame, run, X86.step, live, legal, Bool.false_eq_true, ite_false, op, form,
-      Bool.not_true, Cpu.writeOperand]
-    refine ⟨⟨rfl, ?_⟩, fun _ => ⟨rfl, live⟩⟩
+  | store z ea w =>
+    obtain ⟨same, rip, ok⟩ := w.step z ea n c live valid legal
+    refine ⟨⟨same, ?_⟩, fun _ => ⟨rip, ok⟩⟩
     intro q outside
+    rw [run, op, same]
     let next := c.rip + BitVec.ofNat 64 n
-    let p : Transfer.Plan := ⟨.fill, z, false, ea.addr c next, 0, c.readOperand z next x⟩
+    let p : Transfer.Plan := ⟨.fill, z, false, ea.addr c next, 0, w.value z ea next c⟩
     apply Transfer.frame 1 p c.mem q
     simpa only [Transfer.writes, List.append_nil, p, next, span] using outside
   | ret =>

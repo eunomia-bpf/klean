@@ -36,6 +36,12 @@ def main():
             "mid_instruction": "je 1f+1; 1: movl $1,%eax; ret",
             "outside": "jne read; ret",
             "byte_store": "sete (%rdi); ret",
+            "arithmetic": ("cmpb $0, (%rdi); addq %rax, (%rdi); adcl $1, 2(%rdi); "
+                           "subw %cx, (%rdi); sbbb $1, (%rdi); testb %al, (%rdi); "
+                           "setnz 1(%rdi); ret"),
+            "logic": ("incq (%rsi); decl (%rsi); negw (%rsi); notb (%rsi); "
+                      "andb $3, (%rsi); orl %eax, (%rsi); xorq %rdx, (%rsi); jmp read"),
+            "locked": "movl %eax, (%rdi); lock incl (%rdi); ret",
             "shift_store": "shrl $1, (%rsi); ret",
             "write": "movq %rax, 8(%rdi); ret",
             "multi": ("movb $1, (%rsi); movw %ax, 2(%rsi,%rdi,2); "
@@ -104,11 +110,13 @@ def main():
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
         writes = report["writes"]
-        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=2,
-                                       ConditionallyMachineVerified=2, ClosedForProperty=2)
-        assert writes["store_widths"] == {"1": 1, "2": 1, "4": 1, "8": 1}
+        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=5,
+                                       ConditionallyMachineVerified=5, ClosedForProperty=5)
+        assert writes["store_widths"] == {"1": 6, "2": 3, "4": 4, "8": 4}
         stores = [json.loads(line) for line in (out / "writes.jsonl").read_text().splitlines()]
-        assert {r["symbols"][0]: r["stores"] for r in stores} == {"write": [8], "multi": [1, 2, 4]}
+        assert {r["symbols"][0]: r["stores"] for r in stores} == {
+            "write": [8], "multi": [1, 2, 4], "byte_store": [1],
+            "arithmetic": [8, 4, 2, 1, 1], "logic": [8, 4, 2, 1, 1, 4, 8]}
         # A same-size change to the store displacement invalidates the original proof.
         off = next(r["offset"] for r in stores if r["symbols"] == ["write"])
         modified = image.copy()
@@ -217,7 +225,7 @@ def main():
         elf.write_bytes(mutated.replace(load, bytes.fromhex("48894708")))
         changed = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "changed"],
                                           cwd=ROOT, text=True)
-        assert json.loads(changed)["writes"]["tiers"]["ClosedForProperty"] == 3
+        assert json.loads(changed)["writes"]["tiers"]["ClosedForProperty"] == 6
         assert json.loads(changed)["tiers"]["ClosedForProperty"] == 6
         assert json.loads(changed)["interleaved"]["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2

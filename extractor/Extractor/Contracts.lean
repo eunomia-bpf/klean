@@ -7,7 +7,9 @@ namespace Klean.Frontend.Contracts
 open EnvSpec
 
 /-- Select only the libraries named by the project. Resolve names before
-extraction so a misspelled pack cannot silently change the inventory. -/
+extraction so a misspelled pack cannot silently change the inventory.
+The default pack set is loaded from the declarative `EnvSpec` manifests
+(`Posix` and `LinuxKernel`), not from hardcoded contract tables. -/
 def select (names : List String)
     (available : List Library := [Posix.lib, LinuxKernel.lib]) : Except String (List Library) := do
   let mut packs := []

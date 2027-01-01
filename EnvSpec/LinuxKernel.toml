@@ -1,0 +1,36 @@
+name = "linux-kernel"
+
+[[contracts]]
+symbol = "kmalloc"
+summary = "returns NULL or a fresh block of at least `size` writable bytes, uninitialised"
+assumed = "kernel allocator reference semantics"
+
+[[contracts]]
+symbol = "kfree"
+summary = "releases a live allocation; double free is undefined"
+assumed = "kernel allocator reference semantics"
+
+[[contracts]]
+symbol = "refcount_t"
+summary = "saturating atomic counter: inc is monotone, dec to zero emits release fence"
+provenance = "verified"
+
+[[contracts]]
+symbol = "spin_lock"
+summary = "mutual exclusion: at most one holder; unlock restores the lock state"
+provenance = "verified"
+
+[[contracts]]
+symbol = "rcu_read_lock"
+summary = "nested read-side critical section; `rcu_read_unlock` pairs with it"
+provenance = "verified"
+
+[[contracts]]
+symbol = "copy_from_user"
+summary = "copies `n` bytes from user memory; returns bytes not copied (0 on success)"
+assumed = "user-memory faults are modelled as a partial copy"
+
+[[contracts]]
+symbol = "bpf_map_ops"
+summary = "operations table: every map type provides a consistent map_alloc/map_free pair"
+assumed = "operations-table convention"

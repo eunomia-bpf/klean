@@ -1,4 +1,4 @@
-import Solver.Certificate.LinkedArray
+import Solver.Certificate.LinkedArrayReloc
 import Solver.Certificate.LinkedOperand
 import Solver.AxiomGate
 import Solver.Core
@@ -1607,7 +1607,8 @@ run_meta do
   IO.println s!"AxiomGate ok ({cs.length} return summary statements)"
 
 run_meta do
-  let bad := Klean.badAxiomsOf (← getEnv) [``Solver.Certificate.LinkedArray.verified]
+  let bad := Klean.badAxiomsOf (← getEnv) [``Solver.Certificate.LinkedArray.verified,
+    ``Solver.Certificate.LinkedArray.preserved]
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println "AxiomGate ok (indexed ELF function array)"
 

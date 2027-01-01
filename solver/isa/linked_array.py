@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 
+import imports
 import pointers
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -71,12 +72,11 @@ def literal(symbol):
             f"{symbol['addr']}, {symbol['size']}⟩")
 
 
-def proposal(elf, name, names):
+def array_body(elf, loads, name, names):
     if elf.kind != 2:
         raise ValueError("expected a fixed-address ELF executable")
     syms = symbols(elf, {name: 1, **dict.fromkeys(names, 2)})
     obj, targets = syms[name], [syms[n] for n in names]
-    loads, lines = pointers.header(elf.data, elf.path)
 
     def segment(sym):
         info = pointers.locate(loads, sym["addr"], sym["size"])
@@ -89,15 +89,21 @@ def proposal(elf, name, names):
     if len(segments) != 1:
         raise ValueError("expected all destinations in one executable segment")
     text = segments.pop()
-    lines.insert(0, "import Solver.Certificate.LinkedArray")
-    lines.extend(["open Solver.Certificate.LinkedArray",
-                  f"def arrayObject : Symbol := {literal(obj)}",
-                  f"def destinations : List Symbol := [{', '.join(map(literal, targets))}]",
-                  "theorem indexedLoad : Verified binary image arrayObject destinations :=",
-                  f"  verified parsed ok{data} mem{data} ok{text} mem{text} (by decide +kernel)",
-                  "run_cmd unless Klean.constantOk (← Lean.getEnv) ``indexedLoad do "
-                  'throwError "indexed load audit failed"'])
+    lines = [
+        "open Solver.Certificate.LinkedArray",
+        f"def arrayObject : Symbol := {literal(obj)}",
+        f"def destinations : List Symbol := [{', '.join(map(literal, targets))}]",
+        "theorem indexedLoad : Verified binary image arrayObject destinations :=",
+        f"  verified parsed ok{data} mem{data} ok{text} mem{text} (by decide +kernel)",
+        "run_cmd unless Klean.constantOk (← Lean.getEnv) ``indexedLoad do "
+        'throwError "indexed load audit failed"']
     return obj, targets, "\n".join(lines) + "\n"
+
+
+def proposal(elf, name, names):
+    loads, lines = pointers.header(elf.data, elf.path)
+    obj, targets, body = array_body(elf, loads, name, names)
+    return obj, targets, "\n".join(["import Solver.Certificate.LinkedArray", *lines, body])
 
 
 def replay(image, ir, name):
@@ -106,9 +112,13 @@ def replay(image, ir, name):
     obj, targets, proof = proposal(elf, name, names)
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
                    input=proof, text=True, cwd=ROOT, check=True)
+    return report(image, elf, digest, obj, targets)
+
+
+def report(image, elf, digest, obj, targets):
     if image.read_bytes() != elf.data:
         raise ValueError("ELF changed during array replay")
-    n = len(names)
+    n = len(targets)
     return dict(property="ordered absolute function pointers in the initial ELF load",
                 theorem="Solver.Certificate.LinkedArray.verified",
                 unit="array slot", sha256=sha256(elf.data).hexdigest(),
@@ -116,3 +126,36 @@ def replay(image, ir, name):
                 array=obj, destinations=targets, distinct_addresses=len({t["addr"] for t in targets}),
                 tiers=dict(Extracted=n, LocallyCertified=n, ConditionallyMachineVerified=n,
                            ClosedForProperty=n))
+
+
+def replay_with_imports(image, ir, name, provider, work, expected):
+    """Reuse the client load map and the actual import receipts in one proof."""
+    elf = Elf(image.resolve())
+    digest, names = initializer(ir, name)
+    loads, _ = pointers.load_map(elf.data, elf.path)
+    obj, targets, body = array_body(elf, loads, name, names)
+
+    def extend(client, rows):
+        if client != elf.data:
+            raise ValueError("import replay used a different image")
+        indices = range(len(rows))
+        row_list = ", ".join(f"row{i}" for i in indices)
+        receipts = "".join(f".cons match{i} (" for i in indices) + ".nil" + ")" * len(rows)
+        return "import Solver.Certificate.LinkedArrayReloc\n", "\n".join([
+            "namespace Client", body,
+            f"def bindings : List Row := [{row_list}]",
+            "theorem checked : Imports binary Provider.binary bindings :=",
+            f"  {receipts}",
+            "theorem stableLoad : Preserved binary Provider.binary image arrayObject destinations bindings :=",
+            "  preserved indexedLoad checked (by decide +kernel)",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stableLoad do "
+            'throwError "relocated array audit failed"',
+            "end Client", ""])
+
+    relocations = imports.replay(image, provider, work, expected, extend=extend)
+    table = report(image, elf, digest, obj, targets)
+    table["preservation"] = dict(
+        property="indexed loads after arbitrary eight-byte writes at checked function relocation sites",
+        theorem="Solver.Certificate.LinkedArray.preserved",
+        unit="array slot", relocation_count=len(relocations["entries"]), tiers=table["tiers"].copy())
+    return table, relocations

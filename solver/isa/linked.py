@@ -1,10 +1,12 @@
-"""Replay write exclusion, store footprints and scalar port exchanges in linked ELF64 files."""
+"""Replay memory, stack and port properties in linked ELF64 files."""
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
 import json
 from pathlib import Path
+import re
 import subprocess
+import sys
 
 if __package__:
     from . import pointers, translated
@@ -33,8 +35,8 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
-    # The disassembler proposes widths, never operands or the semantics.
+def propose(elf, ranges, path, *, entries_only=False):
+    # Entry replay also takes operand hints. The shared Lean lift checks every proposal.
     insns = {}
     ports = {}
     with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
@@ -42,12 +44,18 @@ def propose(elf, ranges, path):
             cols = line.split("\t")
             if len(cols) >= 3 and cols[0].endswith(":"):
                 addr = int(cols[0][:-1], 16)
-                insns[addr] = bytes.fromhex(cols[1])
                 words = cols[2].split()
+                if entries_only:
+                    if words and words[0] in ("push", "sub", "endbr64"):
+                        insns[addr] = bytes.fromhex(cols[1]), words
+                    continue
+                insns[addr] = bytes.fromhex(cols[1])
                 if words and words[0] in ("in", "out", "inb", "inw", "inl", "outb", "outw", "outl"):
                     ports[addr] = insns[addr]
         if proc.wait():
             raise ValueError("disassembly failed")
+    if entries_only:
+        return insns
     proposals = {}
     with path.open("w") as out:
         for pc, size in sorted(ranges):
@@ -180,12 +188,104 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay_allocated(elf, work, ranges, insns):
+    """Propose entry operands from disassembly. Lean rechecks the entire byte lift."""
+    raw = elf.read_bytes()
+    loads, header = pointers.load_map(raw, elf)
+    _, symbols = pointers.inventory(raw, {})
+    groups = defaultdict(list)
+    missed = Counter()
+    for (pc, extent), names in sorted(ranges.items()):
+        addr = pc
+        chunks, saves = [], []
+        landing = insns.get(pc, (None, []))[1] == ["endbr64"]
+        if landing:
+            chunks.append(insns[pc][0])
+            addr += len(chunks[-1])
+        while addr in insns:
+            part, words = insns[addr]
+            if len(words) != 2 or words[0] != "push" or words[1] == "%rsp" or not re.fullmatch(
+                    r"%r(?:[abcd]x|[sb]p|[sd]i|[89]|1[0-5])", words[1]):
+                break
+            saves.append(words[1][1:])
+            chunks.append(part)
+            addr += len(part)
+        part, words = insns.get(addr, (None, []))
+        if not saves or len(words) != 2 or words[0] != "sub":
+            continue
+        match = re.fullmatch(r"\$(0x[0-9a-f]+|[0-9]+),%rsp", words[1])
+        if not match or not 0 < (amount := int(match[1], 0)) < 2**31:
+            continue
+        chunks.append(part)
+        data = b"".join(chunks)
+        text = pointers.locate(loads, pc, len(data))
+        if len(data) > extent or (pc, extent) not in symbols:
+            missed["symbol_extent"] += 1
+            continue
+        if not text or not text[2] & 1:
+            missed["no_executable_window"] += 1
+            continue
+        segment, off, _ = text
+        if raw[off:off + len(data)] != data:
+            raise ValueError("entry disassembly disagrees with executable bytes")
+        table, slot = symbols[pc, extent]
+        groups[segment].append(dict(pc=hex(pc), extent=extent, symbols=sorted(names),
+                                    table=table, symbol=slot, offset=off, bytes=data.hex(),
+                                    widths=list(map(len, chunks)), landing=landing, registers=saves,
+                                    reserved=amount, written=8 * len(saves), residual=[]))
+
+    def claim(row):
+        widths = row["widths"][int(row["landing"]):-1]
+        regs = ", ".join(f"(.{reg}, {w})" for reg, w in zip(row["registers"], widths, strict=True))
+        return (f"⟨{row['table']}, {row['symbol']}, {row['pc']}, {row['extent']}, "
+                f"{pointers.body(row)}, {str(row['landing']).lower()}, [{regs}], "
+                f"{row['reserved']}, {row['widths'][-1]}⟩")
+
+    lines = ["import Solver.EndToEnd.LinkedAllocation", "import Solver.AxiomGate",
+             "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedAllocation",
+             "noncomputable section", "set_option maxHeartbeats 0", "set_option maxRecDepth 8192",
+             *header]
+    rows = []
+    for seg, group in sorted(groups.items()):
+        for start in range(0, len(group), 32):
+            chunk = group[start:start+32]
+            name = f"allocated{len(rows)}"
+            lines.extend([f"def {name}Rows : List Row := [{', '.join(map(claim, chunk))}]",
+                          f"theorem {name} : ∀ r ∈ {name}Rows, Receipt binary image r :=",
+                          f"  batch parsed ok{seg} mem{seg} (by decide +kernel)",
+                          f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                          'throwError "allocation audit failed"'])
+            rows.extend(dict(r, theorem=name) for r in chunk)
+    proof = work / "Allocated.lean"
+    code = "\n".join(lines) + "\n"
+    proof.write_text(code)
+    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True, stdout=sys.stderr)
+    if proof.read_text() != code or elf.read_bytes() != raw:
+        raise ValueError("allocation replay input changed")
+    receipts = work / "allocated.jsonl"
+    receipts.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in rows))
+    missed["no_allocation_prefix"] = len(ranges) - len(rows) - sum(missed.values())
+    return dict(open_ranges=missed, property="Register recovery after entry saves and immediate stack reservation",
+                unit="entry prefix of distinct nonempty STT_FUNC range",
+                receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+                tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
+                           ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+
+
+def replay(elf, work, *, ports_only=False, saves_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
+    if saves_only:
+        entries = propose(elf, ranges, spans, entries_only=True)
+        report = dict(elf_sha256=original, allocated=replay_allocated(elf, work, ranges, entries))
+        if digest(elf) != original:
+            raise ValueError("ELF changed during allocation replay")
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     proposals, ports, gates = propose(elf, ranges, spans)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
@@ -330,6 +430,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--saves", action="store_true", help="replay entry saves through stack allocation")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports, saves_only=args.saves)))

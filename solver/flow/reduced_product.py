@@ -46,6 +46,10 @@ class Span:
         """All bits below the common prefix can vary inside the interval."""
         return (1 << (self.lo ^ self.hi).bit_length()) - 1
 
+    def magnitude(self):
+        """Absolute bounds of a signed interval with a uniform sign."""
+        return Span(-self.hi, -self.lo) if self.hi < 0 else self
+
     def signed(self, width):
         sign = 1 << (width - 1)
         if self.hi < sign:
@@ -125,7 +129,19 @@ def binary(op, flags, width, left, right):
         return a if a.hi < b.lo else Span(0, min(a.hi, b.hi - 1))
     if op in ("sdiv", "srem") and (op == "srem" or not flags.get("exact")):
         if (y.lo > 0 or y.hi < 0) and (y.hi < -1 or y.lo > -1 or x.lo > -sign):
-            return WORD
+            if op == "srem" or x.lo < 0 <= x.hi:
+                return WORD
+            u, v = x.magnitude(), y.magnitude()
+            if not v.lo or not v.hi:
+                return WORD
+            lo, hi = u.lo // v.hi, u.hi // v.lo
+            if hi >= 1 << width:
+                return WORD
+            if (x.lo < 0) == (y.lo < 0) or hi == 0:
+                return Span(lo, hi)
+            if lo == 0:
+                return WORD
+            return Span((1 << width) - hi, (1 << width) - lo)
     if op == "mul" or (op == "shl" and b.lo <= b.hi < width):
         upper = a.hi * (b.hi if op == "mul" else 1 << b.hi)
         if upper < 1 << width and (not flags.get("nsw") or

@@ -116,6 +116,7 @@ import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
 import Solver.EndToEnd.LinkedExit
+import Solver.EndToEnd.LinkedGuard
 import Solver.EndToEnd.SerialTrace
 import Solver.Machine.Device.PolledReplay
 import Solver.Machine.Device.PolledIsolation
@@ -345,6 +346,8 @@ open Lean
     ``Solver.EndToEnd.LinkedExit.taken,
     ``Solver.EndToEnd.LinkedExit.replay,
     ``Solver.EndToEnd.LinkedExit.batch,
+    ``Solver.EndToEnd.LinkedGuard.execute,
+    ``Solver.EndToEnd.LinkedGuard.replay,
     ``Solver.EndToEnd.LinkedGraph.boundary_iff,
     ``Solver.EndToEnd.LinkedGraph.Node.retire,
     ``Solver.EndToEnd.LinkedGraph.checked_step,

@@ -50,6 +50,19 @@ def main (args : List String) : IO Unit := do
   let input ← IO.FS.lines spans
   for line in input do
     let fields := line.splitOn " "
+    if fields.head? == some "guard" then
+      let some [pc, n, k] := fields.tail.mapM String.toNat?
+        | throw (IO.userError "invalid address guard")
+      let some [cmp, branch] := candidate img pc [n, k] | continue
+      let some (.user ⟨.bin .cmp .q x (.imm v), _⟩) := Solver.Binary.decode (cmp.map UInt8.ofBitVec)
+        | continue
+      let some (.user ⟨.jcc cc d, _⟩) := Solver.Binary.decode (branch.map UInt8.ofBitVec)
+        | continue
+      let taken := BitVec.ofNat 64 (pc + n + k) + d
+      unless (cc == .e || cc == .ne) && X86.canonical taken do continue
+      let data := (v.toNat, x.isMem, cc == .e, taken.toNat)
+      IO.println (Lean.toJson (pc, "guard", data, [cmp, branch].map (List.map BitVec.toNat))).compress
+      continue
     let source := fields.head? == some "source"
     let landing := fields.head? == some "landing"
     let whole := fields.head? == some "range"

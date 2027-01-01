@@ -33,8 +33,10 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, *, guards_only=False):
     # Disassembly only selects candidate spans. Lean recovers every operand.
+    entries = {pc for pc, _ in ranges}
+    comparisons, equality = {}, set()
     insns = {}
     ports = {}
     jumps = {}
@@ -46,10 +48,18 @@ def propose(elf, ranges, path):
                 addr = int(cols[0][:-1], 16)
                 insns[addr] = bytes.fromhex(cols[1])
                 words = cols[2].split()
+                if entries and len(words) > 1 and words[0] in ("cmp", "cmpq"):
+                    value, sep, _ = words[1].partition(",")
+                    if sep and value.startswith("$0x") and int(value[1:], 16) in entries:
+                        if addr in comparisons:
+                            raise ValueError("duplicate function comparison address")
+                        comparisons[addr] = int(value[1:], 16)
                 if len(words) > 1 and words[0].startswith("j"):
                     targets = jumps if words[0] == "jmp" else branches
                     try:
                         targets[addr] = int(words[1], 16)
+                        if words[0] in ("je", "jne"):
+                            equality.add(addr)
                     except ValueError:
                         pass  # Indirect operand.
                 if words and words[0] in ("in", "out", "inb", "inw", "inl", "outb", "outw", "outl"):
@@ -60,8 +70,16 @@ def propose(elf, ranges, path):
     whole = {}
     edges = {}
     sources = {}
-    entries = {pc for pc, _ in ranges}
+    guards = {}
     with path.open("w") as out:
+        for pc, entry in comparisons.items():
+            after = pc + len(insns[pc])
+            jump = insns[after] if after in equality else None
+            guards[pc] = entry, insns[pc], jump
+            if jump:
+                print("guard", pc, len(insns[pc]), len(jump), file=out)
+        if guards_only:
+            ranges = ()
         for pc, size in sorted(ranges):
             end = pc + size
             addr = pc
@@ -105,7 +123,7 @@ def propose(elf, ranges, path):
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, edges, sources, landings
+    return proposals, whole, ports, gates, edges, sources, landings, guards
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -210,13 +228,83 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay_guards(elf, work, ranges, guards, decoded, original):
+    """One guard per CMP address, including aliases of the compared entry."""
+    sizes = defaultdict(list)
+    for pc, size in ranges:
+        sizes[pc].append(size)
+    raw = elf.read_bytes()
+    if sha256(raw).hexdigest() != original:
+        raise ValueError("ELF changed before guard replay")
+    loads, header = pointers.load_map(raw, elf)
+    _, symbols = pointers.inventory(raw, {})
+    rows, missed = [], Counter()
+    proof = work / "AddressGuards.lean"
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedGuard", "import Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedGuard",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 8192", *header, sep="\n", file=out)
+        for pc, (entry, cmp, jump) in sorted(guards.items()):
+            if not jump:
+                missed["other_successor"] += 1
+                continue
+            if len(sizes[entry]) != 1:
+                missed["ambiguous_extent"] += 1
+                continue
+            size, = sizes[entry]
+            src = pointers.locate(loads, pc, len(cmp) + len(jump))
+            dst = pointers.locate(loads, entry, size)
+            if not src or not src[2] & 1 or not dst or not dst[2] & 1:
+                missed["executable_mapping"] += 1
+                continue
+            if (entry, size) not in symbols:
+                missed["missing_symbol"] += 1
+                continue
+            if pc not in decoded:
+                missed["unsupported_encoding"] += 1
+                continue
+            (value, (memory, (equal, taken))), chunks = decoded[pc]
+            if value != entry or list(map(bytes, chunks)) != [cmp, jump]:
+                raise ValueError("guard proposal disagrees with loaded instructions")
+            table, slot = symbols[entry, size]
+            name = f"guard{len(rows)}"
+            print(f"theorem {name} : Receipt binary image ⟨{pc}, {list(cmp)}, {list(jump)}, "
+                  f"⟨{table}, {slot}, {entry}, {size}⟩, {str(memory).lower()}, "
+                  f"{str(equal).lower()}, {taken}⟩ := replay parsed (by decide +kernel) "
+                  f"ok{src[0]} mem{src[0]} ok{dst[0]} mem{dst[0]} (by decide +kernel)",
+                  f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                  'throwError "address guard audit failed"', sep="\n", file=out)
+            rows.append(dict(pc=hex(pc), cmp=cmp.hex(), jump=jump.hex(), entry=hex(entry),
+                             size=size, table=table, slot=slot, symbols=sorted(ranges[entry, size]),
+                             operand="memory" if memory else "register", condition="je" if equal else "jne",
+                             taken=hex(taken), fallthrough=hex((pc + len(cmp) + len(jump)) % (1 << 64)),
+                             theorem=name, residual=[]))
+    proof_hash = digest(proof)
+    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    if digest(elf) != original or digest(proof) != proof_hash:
+        raise ValueError("guard replay input changed")
+    ledger = work / "address-guards.jsonl"
+    ledger.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    return dict(property="Branch outcome after comparison with a loaded function address",
+                unit="distinct immediate comparison address", proof_sha256=proof_hash,
+                receipts_sha256=digest(ledger), missed=missed,
+                operands=Counter(row["operand"] for row in rows),
+                conditions=Counter(row["condition"] for row in rows),
+                entries=len({row["entry"] for row in rows}),
+                tiers=dict(Extracted=len(guards), LocallyCertified=len(rows),
+                           ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+
+
+def replay(elf, work, *, ports_only=False, guards_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings, guards = propose(
+        elf, ranges, spans, guards_only=guards_only)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -227,9 +315,28 @@ def replay(elf, work, *, ports_only=False):
             raise ValueError("ELF changed during port replay")
         (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
         return report
-    pending = len(ranges) - len(proposals)
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
+    decoded = {}
+
+    def checked_ranges():
+        for line in result.splitlines():
+            pc, (kind, (detail, chunks)) = json.loads(line)
+            if kind == "guard":
+                if pc not in guards or pc in decoded:
+                    raise ValueError("unexpected decoded guard")
+                decoded[pc] = detail, chunks
+            else:
+                yield pc, kind, detail, chunks
+
+    if guards_only:
+        if any(checked_ranges()):
+            raise ValueError("unexpected range in guard replay")
+        report = dict(elf_sha256=original, address_guards=replay_guards(
+            elf, work, ranges, guards, decoded, original))
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
+    pending = len(ranges) - len(proposals)
     # Ranges sharing an address can share a checked prefix. Rows arrive in span order.
     checked = defaultdict(list)
     for (pc, size), parts in sorted(proposals.items()):
@@ -244,8 +351,7 @@ def replay(elf, work, *, ports_only=False):
         print("import Solver.EndToEnd.LinkedBound\nimport Solver.EndToEnd.LinkedGraph\n"
               "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
-        for line in result.splitlines():
-            pc, (kind, (detail, chunks)) = json.loads(line)
+        for pc, kind, detail, chunks in checked_ranges():
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
             if kind == "source":
@@ -324,6 +430,7 @@ def replay(elf, work, *, ports_only=False):
     port_report["trace"] = translated.port_trace(elf, work, port_report, digest)
     if digest(elf) != original:
         raise ValueError("ELF changed during trace replay")
+    report["address_guards"] = replay_guards(elf, work, ranges, guards, decoded, original)
     report["pointers"] = pointers.replay(elf, work, ranges, rows, original)
     report["ports"] = port_report
     steps = [row["steps"] for row in rows if "steps" in row]
@@ -488,6 +595,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--address-guards", action="store_true", help="only replay function address guards")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports, guards_only=args.address_guards)))

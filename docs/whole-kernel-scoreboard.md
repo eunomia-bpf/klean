@@ -34,6 +34,7 @@ inline assembly inventories.
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
+| [Equality branches comparing function addresses](#linked-function-address-comparisons), linked CMP sites | 103 | 70 | 70 | 70 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
@@ -134,6 +135,29 @@ traversal of LLVM disassembly found 125 internal jumps reachable from the
 entry across 77 ranges, including backward jumps in 22 ranges. The other
 three contain internal jumps only outside the entry path. This traversal
 counts graph paths without testing flag feasibility.
+
+### Linked function address comparisons
+
+The minimal executable contains 103 distinct immediate comparisons whose
+constant matches a nonempty function symbol. Of these, 29 lack an adjacent
+JE or JNE and four lack an executable mapping. The remaining **70** compare
+46 register and 24 memory operands against 43 distinct function entries.
+They include 47 JE and 23 JNE instructions. Independent LLVM disassembly
+agreed on the bytes, operand kinds, addresses and both successors for all
+70 sites, including 62 short and eight near jumps.
+
+[LinkedGuard.replay](../solver/Solver/EndToEnd/LinkedGuard.lean) checks the
+ELF64 function symbol, executable mappings and both instructions against
+the same fixed-address image. At any reachable state of this two-instruction
+machine, a live CPU at CMP can execute both steps on the loaded bytes and
+on the lifted graph. Its original 64-bit operand determines ZF and the
+resulting RIP. General registers and local data memory are unchanged.
+RIP-relative operands use the end of CMP as their base.
+
+The contract uses immutable instruction memory and total local ISA data.
+It gives no guarantee about reaching the comparison from boot, address
+translation, execution at either successor or a subsequent indirect call.
+These sites add no whole-function or inline assembly credit.
 
 ### External conditional destinations
 
@@ -795,6 +819,7 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked --address-guards "$BUILD/vmlinux" --work-dir "$WORK/guards"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
@@ -809,6 +834,12 @@ The shadow summary also records the digests of the input image,
 paths and theorem names. Its SHA-256 is
 `71c8289079aa43df1c36151198a7336e03d45f7b03bf0090486c08dcf8883401`.
 `summary.json` also records the digest of `LinkedReplay.lean`.
+
+The default sweep reports `linked.address_guards`. The focused command emits
+the same `address_guards` report and `AddressGuards.lean` proof. The SHA-256
+of `address-guards.jsonl` for this image is
+`d63c4c720fd32e8f3675d6662e6328e518947c899dab9c792c8d3151ce2816f2`.
+
 The sweep reports range-exit bounds under `linked.range_bound`. The standalone
 command emits `RangeBounds.lean` and `range-bounds.jsonl` with offsets,
 symbol slots, widths, bytes, per-instruction ranks and entry bounds. The

@@ -34,6 +34,14 @@ far_target: movl %eax,(%rsi); ret
 .type tiny,@function
 tiny: movl $1,%eax
 .size tiny,1
+cmpq $backward,%r11
+je 1f
+cmpl $backward,%eax
+jne 1f
+cmpq $backward,%rax
+setne %dl
+1: cmpq $far_target,datum(%rip)
+jne backward
 .data
 .type datum,@function
 datum: .byte 0xc3
@@ -48,6 +56,32 @@ zero_fill: .zero 1
     result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                      cwd=ROOT, text=True)
     summary = json.loads(result)
+    guards = summary["address_guards"]
+    assert guards["tiers"] == dict(Extracted=4, LocallyCertified=2,
+                                    ConditionallyMachineVerified=2, ClosedForProperty=2), guards
+    assert guards["missed"] == {"other_successor": 1, "unsupported_encoding": 1}
+    focused = work / "guards"
+    assert json.loads(subprocess.check_output(
+        [SOLVE, "linked", "--address-guards", elf, "--work-dir", focused],
+        cwd=ROOT, text=True))["address_guards"] == guards
+    reg, mem = map(json.loads, (out / "address-guards.jsonl").read_text().splitlines())
+    assert (reg["operand"], reg["condition"], len(reg["jump"])) == ("register", "je", 4)
+    assert (mem["operand"], mem["condition"], len(mem["jump"])) == ("memory", "jne", 12)
+    assert reg["symbols"] == ["backward", "backward_alias"]
+    assert mem["taken"] == reg["entry"] and mem["symbols"] == ["far_target"]
+
+    def entry(row):
+        return f"⟨{row['table']}, {row['slot']}, {int(row['entry'], 16)}, {row['size']}⟩"
+
+    proof = (out / "AddressGuards.lean").read_text()
+    for field, wrong in [(entry(reg), entry(mem)),
+                         (f"true, {int(reg['taken'], 16)}⟩", f"true, {int(reg['entry'], 16)}⟩")]:
+        assert proof.count(field) == 1
+        bad = work / "WrongGuard.lean"
+        bad.write_text(proof.replace(field, wrong))
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
     exits = summary["conditional_targets"]
     assert exits["tiers"] == dict(Extracted=6, LocallyCertified=2,
                                   ConditionallyMachineVerified=2, ClosedForProperty=2), exits

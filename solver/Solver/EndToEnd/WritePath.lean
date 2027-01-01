@@ -33,6 +33,43 @@ def buffer (space : Privilege.Space) (entries : Tlb) (m : PhysicalMemory) (a : S
   (List.range (count a)).mapM fun j =>
     userRead space entries m ⟨((a.isa.regs.get .rsi).toNat + j).toUInt64⟩
 
+private def translation (space : Privilege.Space) (entries : Tlb) (a : State) (j : Nat) :=
+  (MMU.translate space.user (space.restrict entries)
+    ⟨((a.isa.regs.get .rsi).toNat + j).toUInt64⟩).1
+
+/-- Compare effective user translations only on the caller's buffer.
+An entry can be filled or evicted if the walk gives the same address. -/
+def SameBufferMapping (space : Privilege.Space) (before after : Tlb) (a : State) : Prop :=
+  ∀ j < count a, translation space after a j = translation space before a j
+
+private theorem restricted (space : Privilege.Space) (entries : Tlb) (v : CpuVA) :
+    (MMU.translate space.user (space.restrict entries) v).1 =
+      if space.permitted v then (MMU.translate space.kernel entries v).1 else none := by
+  cases ok : space.permitted v <;> cases hit : entries v <;>
+    simp [MMU.translate, MMU.walk, Space.user, Space.restrict, ok, hit]
+
+/-- Any sequence of handler accesses through the shared root satisfies the
+mapping obligation when the only cache updates are translation fills. -/
+theorem SameBufferMapping.fills (space : Privilege.Space) (entries : Tlb) (a : State)
+    (accesses : List CpuVA) :
+    SameBufferMapping space entries
+      (accesses.foldl (fun c v => (MMU.translate space.kernel c v).2) entries) a := by
+  induction accesses generalizing entries with
+  | nil => exact fun _ _ => rfl
+  | cons v vs ih =>
+    intro j hj
+    refine (ih (MMU.translate space.kernel entries v).2 j hj).trans ?_
+    simp only [translation, restricted, TranslatedBlock.fill_stable]
+
+theorem SameBufferMapping.read {space : Privilege.Space} {before after : Tlb} {a : State}
+    (h : SameBufferMapping space before after a) (m : PhysicalMemory) :
+    buffer space after m a = buffer space before m a := by
+  have same := List.map_congr_left (l := List.range (count a))
+    (fun j hj => h j (List.mem_range.mp hj))
+  have bytes := congrArg (fun xs => xs.mapM (fun pa => pa.map m)) same
+  simp only [List.mapM_map] at bytes
+  exact bytes
+
 theorem source_eq (space : Privilege.Space) (entries : Tlb) (m : PhysicalMemory) (a : State)
     (dst : UserCopy.Window) :
     CopyOut.source (request space entries a dst) m (count a) = buffer space entries m a := by
@@ -186,10 +223,29 @@ theorem trapped (a : State) : count (syscall a) = count a ∧
 variable {p : Platform} {i : CpuId} {space : Privilege.Space} {priv : Region} {site : UserCopy.Site}
   {pc pa : Nat} {dst : UserCopy.Window}
 
+/-- SYSRET retains the handler's cache and restores the buffer registers.
+Read with the actual returned CPU state, even if the handler warmed the cache. -/
+theorem returned_buffer {cfg : Arch.X86.Config} {w u : LinkedBlock.State p}
+    {b : State} {entries : Tlb}
+    (step : (returnMachine p space cfg i).step w (.vis (.syscallReturn i)) u)
+    (saved : Saved b (w.cpus i).arch)
+    (mapping : SameBufferMapping space entries (tlb w i) b) :
+    buffer space (tlb u i) u.memory (u.cpus i).arch = buffer space entries w.memory b := by
+  obtain ⟨_, _, j, c, ⟨op, ⟨rfl, rfl⟩, _, exec⟩, rfl⟩ := step
+  have state := congrArg Prod.snd exec
+  change { w.cpus j with arch := sysret (w.cpus j).arch } = c at state
+  subst c
+  have regs := (resume saved).2.2.2.2.2
+  rw [← mapping.read w.memory]
+  unfold tlb
+  simp only [buffer, count, replaceCpu, ↓reduceIte, regs .rsi (by decide) (by decide) (by decide),
+    regs .rdx (by decide) (by decide) (by decide)]
+
 /-- Trap, copy, port output and return for one caller. `b` is the state at
 the SYSCALL instruction after the stub's register moves. The first conjunct
 runs the stub into the checked block at LSTAR. The last one applies to any
-handler exit over the copied memory which restores the trap frame. -/
+handler exit over the copied memory which restores the trap frame. Visibility to the resumed
+caller additionally requires stable effective translations on its buffer. -/
 theorem roundtrip (cfg : Arch.X86.Config) {s : LinkedBlock.State p}
     {chunks : Binary.Chunks} {ms : List Binary.Stub.Move} {a : State} {entry : Nat}
     (start : (s.cpus i).arch = a) (user : a.mode = .user) (live : a.isa.stopped = false)
@@ -231,7 +287,9 @@ theorem roundtrip (cfg : Arch.X86.Config) {s : LinkedBlock.State p}
         ∃ u, (returnMachine p space cfg i).step w (.vis (.syscallReturn i)) u ∧
           (u.cpus i).arch.mode = .user ∧ (cpu u i).rip = b.isa.rip + 2 ∧
           (cpu u i).regs.get .rax = (cpu w i).regs.get .rax ∧
-          buffer space (tlb s i) u.memory b = some bs := by
+          buffer space (tlb s i) u.memory b = some bs ∧
+          (SameBufferMapping space (tlb s i) (tlb w i) b →
+            buffer space (tlb u i) u.memory (u.cpus i).arch = some bs) := by
   intro b
   obtain ⟨t, steps, _, arch, _, rip, _, _, _, _, ram, cache, _⟩ :=
     SyscallEntry.enter start user live sce stub bound target block maps bytes
@@ -244,8 +302,10 @@ theorem roundtrip (cfg : Arch.X86.Config) {s : LinkedBlock.State p}
   obtain ⟨u, step, _, mode, ret, rax, _, same, _⟩ :=
     SyscallEntry.leave (space := space) (i := i) cfg saved running kernel enabled valid mapped
       leaving back separate
-  refine ⟨u, step, mode, ret, rax, ?_⟩
-  rw [same, mem]
-  exact done.2.2.1
+  have read : buffer space (tlb s i) w.memory b = some bs := by
+    rw [mem]
+    exact done.2.2.1
+  exact ⟨u, step, mode, ret, rax, by rw [same, read],
+    fun mapping => (returned_buffer step saved mapping).trans read⟩
 
 end Solver.EndToEnd.WritePath

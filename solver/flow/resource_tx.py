@@ -193,8 +193,34 @@ def scan(unit, path, rules, resource, flags=0):
         yield row
 
 
-def resolve(rows):
-    """Local linkage wins. Otherwise require a unique public definition."""
+ALIAS_RE = re.compile(rf"^@({extract.SYMBOL})\s*=\s*([^\n]*?)\b(alias|ifunc)\s+[^,]*\([^)]*\),\s*ptr\s+@({extract.SYMBOL})(?:\s*,.*)?$")
+
+
+def aliases_of(text):
+    """Function aliases in one translation unit: name to (aliasee, is_local).
+
+    Only a pointer to a function qualifies, so an alias to data leaves no
+    entry. An `external` alias is a declaration whose aliasee is bound in
+    another unit, so it is left out and calls to it stay assumed.
+    """
+    found = {}
+    for line in text.splitlines():
+        if (m := ALIAS_RE.match(line)) and m[3] == "alias":
+            tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", m[2]))
+            if tokens & {"external", "available_externally"}:
+                continue
+            found[m[1]] = (m[4], bool(tokens & {"internal", "private"}))
+    return found
+
+
+def resolve(rows, aliases=None):
+    """Local linkage wins. Otherwise require a unique public definition.
+
+    A call through a function alias carries the aliasee's summary. A local
+    alias binds in its own unit only; a public alias may bind to any public
+    definition of its final aliasee. A name with both public definitions and
+    public aliases allows every candidate, as for functions today.
+    """
     local, public = {}, defaultdict(list)
     for i, row in enumerate(rows):
         key = row["unit"], row["name"]
@@ -203,6 +229,31 @@ def resolve(rows):
         local[key] = i
         if not row["local"]:
             public[row["name"]].append(i)
+    aliases = aliases or {}
+
+    def resolve_alias(unit, name, seen=()):
+        """Rows an alias in one unit may bind to, or None if not an alias."""
+        if (unit, name) in seen or (unit, name) not in aliases:
+            return [] if (unit, name) in seen else None
+        target = aliases[(unit, name)][0]
+        if (unit, target) in aliases:
+            return resolve_alias(unit, target, seen + ((unit, name),))
+        if (unit, target) in local and rows[local[(unit, target)]]["local"]:
+            return [local[(unit, target)]]
+        return sorted(set(public.get(target, [])))
+
+    def resolve_call(unit, callee):
+        """Rows a call may reach, or an empty list if it is assumed."""
+        if (unit, callee) in aliases and aliases[(unit, callee)][1]:
+            return resolve_alias(unit, callee) or []
+        if (unit, callee) in local and rows[local[(unit, callee)]]["local"]:
+            return [local[(unit, callee)]]
+        found = set(public.get(callee, []))
+        for (u, name), (_, is_local) in aliases.items():
+            if name == callee and not is_local:
+                found.update(resolve_alias(u, name) or [])
+        return sorted(found)
+
     graph, choices = {}, {}
     for i, row in enumerate(rows[:]):
         edges = set()
@@ -212,21 +263,19 @@ def resolve(rows):
                 if kind != "call":
                     acts.append((kind, callee))
                     continue
-                j = local.get((row["unit"], callee))
-                if j is None:
-                    found = public.get(callee, [])
-                    if not found:
-                        row["assumptions"].add("undefined")
-                        row["open"] = True
-                        continue
-                    j = found[0]
-                    if len(found) > 1:
-                        # Which definition is linked is unknown. Allow each of them.
-                        if callee not in choices:
-                            choices[callee] = len(rows)
-                            rows.append(choice(callee, found))
-                            graph[choices[callee]] = sorted(found)
-                        j = choices[callee]
+                found = resolve_call(row["unit"], callee)
+                if not found:
+                    row["assumptions"].add("undefined")
+                    row["open"] = True
+                    continue
+                j = found[0]
+                if len(found) > 1:
+                    # Which definition is linked is unknown. Allow each of them.
+                    if callee not in choices:
+                        choices[callee] = len(rows)
+                        rows.append(choice(callee, found))
+                        graph[choices[callee]] = sorted(found)
+                    j = choices[callee]
                 acts.append(("call", j))
                 edges.add(j)
             block["acts"] = acts
@@ -347,6 +396,12 @@ def render_fn(row, keys):
     return f"⟨⟨{req}, {peak}, {ints(deltas)}⟩, [{blocks}]⟩"
 
 
+def handler(row):
+    """`Resource.Nested.balanced` on a summary with an entry block."""
+    req, _, deltas = row["summary"]
+    return bool(row["blocks"]) and req == 0 and all(d == 0 for d in deltas)
+
+
 def render(rows, keys):
     order = list(keys)
     parts, proofs = [], []
@@ -361,29 +416,52 @@ def render(rows, keys):
         if hi - lo <= 64:
             parts.append(f"def part{lo} : Tree := {tree(lo, hi)}")
             proofs.append(f"theorem pass{lo} : checkPart graph part{lo} = true := by decide +kernel")
-            return f"part{lo}", f"pass{lo}"
+            found = [k for k in range(lo, hi) if handler(rows[order[k]])]
+            parts.append(f"def handlers{lo} : List Nat := {found}")
+            proofs.append(f"theorem admit{lo} : handlers{lo}.all (Nested.admits graph) = true := "
+                          "by decide +kernel")
+            return f"part{lo}", f"pass{lo}", f"handlers{lo}", f"admit{lo}"
         mid = (lo + hi) // 2
-        a, ha = split(lo, mid)
-        b, hb = split(mid, hi)
-        return f"(.fork {mid} {a} {b})", f"(combine {mid} {ha} {hb})"
+        a, ha, x, hx = split(lo, mid)
+        b, hb, y, hy = split(mid, hi)
+        return (f"(.fork {mid} {a} {b})", f"(combine {mid} {ha} {hb})",
+                f"({x} ++ {y})", f"(Nested.admitsAppend {hx} {hy})")
 
-    graph, proof = split(0, len(order))
+    graph, proof, handlers, admitted = split(0, len(order))
     return "\n".join(["""import Solver.Resource.FlowLift
+import Solver.Resource.Nested
 import Solver.AxiomGate
 open Solver.Resource
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0""", *parts, f"def graph : Tree := {graph}", *proofs,
         f"theorem checked : check graph = true := {proof}",
-        "theorem replay (f : Nat) : Verified graph f := verified checked f", """
+        "theorem replay (f : Nat) : Verified graph f := verified checked f",
+        f"def handlers : List Nat := {handlers}",
+        f"theorem admitted : handlers.all (Nested.admits graph) = true := {admitted}", """
+theorem handlersStart (g : Nat) (m : g ∈ handlers) : ∃ G B, Nested.Handler graph g G B :=
+  Nested.admits_handler (List.all_eq_true.mp admitted g m)
+
+/- Which functions a machine starts as handlers is the premise `allowed`. -/
+theorem nestedReplay (allowed : Nat → Prop) (f c₀ : Nat) (F : Fn) (B : Block)
+    (found : graph.lookup f = some F) (first : F.blocks[0]? = some B) (req : F.sum.req ≤ c₀)
+    (k : List State) (run : Nested.Steps graph allowed [initial f B c₀] k) :
+    Nested.Safe graph f F B c₀ k :=
+  Nested.sound checked found first req run
+
 run_meta do
-  unless Klean.constantOk (← Lean.getEnv) ``replay do
-    throwError "resource summary audit failed"
+  for name in [``replay, ``handlersStart, ``nestedReplay] do
+    unless Klean.constantOk (← Lean.getEnv) name do
+      throwError "resource summary audit failed: {name}"
 """])
 
 
 def analyze(paths, rules, resource, limit, flags=0):
-    rows = [r for unit, path in paths for r in scan(unit, path, rules, resource, flags)]
-    graph = resolve(rows)
+    rows, aliases = [], {}
+    for unit, path in paths:
+        rows += list(scan(unit, path, rules, resource, flags))
+        aliases.update({(unit, name): value
+                        for name, value in aliases_of(path.read_text()).items()})
+    graph = resolve(rows, aliases)
     infer(rows, graph, limit)
     keys = {}
     for i, row in enumerate(rows):

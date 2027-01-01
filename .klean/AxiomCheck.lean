@@ -57,6 +57,7 @@ import Solver.EndToEnd.LinkedInline
 import Solver.Certificate.TestByte
 import Solver.Certificate.LockCmpxchg
 import Solver.EndToEnd.ReadOnly
+import Solver.EndToEnd.AsmReadOnly
 import Solver.EndToEnd.StepBound
 import Solver.EndToEnd.DefinedStores
 import Solver.EndToEnd.AccessOrder
@@ -580,6 +581,11 @@ open Lean
     ``Solver.Certificate.LockCmpxchg.sub_zero,
     ``Solver.Certificate.LockCmpxchg.result,
     ``Solver.Certificate.LockCmpxchg.replay,
+    ``Solver.Isa.ReadTemplate.frame,
+    ``Solver.EndToEnd.ReadOnly.binding_refines,
+    ``Solver.EndToEnd.ReadOnly.templated_binds,
+    ``Solver.EndToEnd.ReadOnly.Executes.preserves,
+    ``Solver.EndToEnd.ReadOnly.verifiedTemplates,
     ``Solver.EndToEnd.ReadOnly.verified,
     ``Solver.EndToEnd.ReadOnly.Verified.discharge,
     ``Solver.EndToEnd.ReadOnly.verifiedReturning,
@@ -611,9 +617,16 @@ open Lean
     ``Solver.Flow.Edge.verified,
     ``Solver.EndToEnd.Dispatch.scalarResult,
     ``Solver.EndToEnd.Dispatch.verified,
+    ``Solver.EndToEnd.Dispatch.verifiedJoins,
     ``Solver.EndToEnd.Dispatch.Verified.discharge,
     ``Solver.EndToEnd.Dispatch.verifiedReturning,
+    ``Solver.EndToEnd.Dispatch.verifiedReturningJoins,
     ``Solver.EndToEnd.Dispatch.VerifiedReturning.discharge,
+    ``Solver.EndToEnd.Dispatch.verifiedDefinedCalls,
+    ``Solver.EndToEnd.Dispatch.verifiedDefinedCallsJoins,
+    ``Solver.EndToEnd.Dispatch.VerifiedDefinedCalls.discharge,
+    ``Solver.EndToEnd.Dispatch.answering_answers,
+    ``Solver.EndToEnd.Dispatch.answering_returns,
     ``Solver.Core.View.product_sound,
     ``Solver.Core.dischargeAssumption,
     ``Solver.Core.contract_discharge_sound,
@@ -631,6 +644,8 @@ open Lean
     ``Klean.Llvm.Address.path_element,
     ``Klean.Llvm.Address.path_strided,
     ``Klean.Llvm.Address.elements_apart,
+    ``Klean.Llvm.Address.typeSize_le_allocSize,
+    ``Klean.Llvm.Address.integer_allocSize,
     ``Klean.Llvm.Address.fields_apart,
     ``Klean.Llvm.Address.apply_gep,
     ``Klean.Llvm.Symbolic.fold_eq,
@@ -1382,9 +1397,12 @@ open Lean
     ``Solver.CallGraph.ObjectFrame.separate,
     ``Solver.CallGraph.ObjectFrame.preserve,
     ``Solver.CallGraph.ObjectFrame.frameRule,
+    ``Solver.CallGraph.ObjectFrame.guarded,
     ``Solver.CallGraph.ObjectFrame.loaded,
     ``Solver.CallGraph.ObjectFrame.verified,
     ``Solver.CallGraph.ObjectFrame.discharge,
+    ``Solver.CallGraph.ObjectFrame.origin,
+    ``Solver.CallGraph.ObjectFrame.route,
     ``Solver.CallGraph.close,
     ``Solver.CallGraph.sound,
     ``Solver.CallGraph.verified,
@@ -1814,6 +1832,8 @@ run_meta do
     ``Solver.Resource.Nested.Activations.length,
     ``Solver.Resource.Nested.reachable,
     ``Solver.Resource.Nested.sound,
+    ``Solver.Resource.Nested.admits_handler,
+    ``Solver.Resource.Nested.admitsAppend,
     ``Solver.Resource.Nested.verified,
     ``Solver.Resource.counter_valid,
     ``Solver.Resource.Shared.Steps.trans,

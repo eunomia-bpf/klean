@@ -182,7 +182,8 @@ def call_info(fn, attrs):
     return calls
 
 
-def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=False, table_imports=()):
+def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=False,
+         table_imports=(), closed_dso=False):
     text = path.read_text() if text is None else text
     # The forward solver also uses the shared scanner through reduced_product.
     # Keep its raw call inventory intact and specialize only this replay.
@@ -200,7 +201,8 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
             row["direct"] = sorted(set(row["direct"]) | {"result"})
         body, lowered = ssa_body(fn, layout, forward.edges) or (None, None)
         row.update(sites=imports, scalar_sites=internal, body=body,
-                   callback_scope=bool(re.match(r"define (internal|private|hidden) ", fn["header"])))
+                   callback_scope=bool(re.match(r"define (internal|private|hidden) ", fn["header"])) or
+                   (closed_dso and fn["header"].startswith("define dso_local ")))
 
         if memory and body:
             # Imports use original instruction indices. A split table GEP
@@ -337,6 +339,7 @@ def resolve(rows, rules, frames, *, symbols=None):
                         row["direct"] = sorted(set(row["direct"]) | {"resource"})
                     continue
             site.pop("callback_inputs", None)
+            site.pop("callback_ports", None)
             site["targets"] = []
             # Narrowing creates an ExternalsBound premise at this exact
             # implementation and instruction. No contract is discharged here.
@@ -1276,6 +1279,8 @@ def main():
     ap.add_argument("--pack", type=Path)
     ap.add_argument("--dispatch", action="store_true",
                     help="replay scalar return summaries and selector proofs on emitted SSA")
+    ap.add_argument("--closed-dso", action="store_true",
+                    help="assume all incoming calls to dso_local definitions are in this SSA snapshot")
     ap.add_argument("--owned", action="append", default=[], help="mutable global with ownership obligation")
     ap.add_argument("--require-frame", action="append", default=[],
                     metavar="IMPLEMENTATION:BLOCK:INDEX:EFFECT",
@@ -1288,6 +1293,8 @@ def main():
     ap.add_argument("--out-lean", type=Path)
     ap.add_argument("--propose-only", action="store_true", help="skip replay and cache writes")
     args = ap.parse_args()
+    if args.closed_dso and (args.dispatch or args.linked):
+        ap.error("--closed-dso requires SSA summary replay")
     if args.max_sites is not None and (not args.linked or args.max_sites < 1):
         ap.error("--max-sites expects a positive count and --linked")
     if args.linked:
@@ -1301,7 +1308,7 @@ def main():
     ambiguous, imports, symbols = indirect.table_imports({unit: text for unit, _, text in loaded})
     rows = [r for unit, path, text in loaded
             for r in scan(unit, path, set(args.owned), rules, ambiguous, text, memory=args.memory,
-                          table_imports=imports[unit])]
+                          table_imports=imports[unit], closed_dso=args.closed_dso)]
     object_frame.propose(rows, {unit: text for unit, _, text in loaded})
     for row in rows:
         del row["callback_scope"]
@@ -1339,7 +1346,8 @@ def main():
         sources.append(reduced_product.__file__)
     if args.pack:
         sources.append(args.pack)
-    version = digest([VERSION, fingerprint(sources), args.memory, sorted(args.owned), sorted(args.require_frame)])
+    version = digest([VERSION, fingerprint(sources), args.memory, args.closed_dso,
+                      sorted(args.owned), sorted(args.require_frame)])
     if args.memory:
         # Keep the transient search facts out of cached effect summaries.
         facts = {i: row.pop("memory", None) for i, row in enumerate(rows)}
@@ -1375,6 +1383,8 @@ def main():
                  open_sites=sum(not s["targets"] for r in rows for s in r["sites"]),
                  frames={e: sum(e not in r["effects"] for r in rows) for e in ("resource", "write")},
                  replayed=not args.propose_only)
+    if args.closed_dso:
+        stats["assumes_closed_dso"] = True
     if args.memory and not args.propose_only:
         stats.update(memory_coverage(rows, memory, memory_sites))
     elif not args.propose_only:

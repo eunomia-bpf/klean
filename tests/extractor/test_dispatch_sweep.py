@@ -1,4 +1,5 @@
 """Selector proposals of the whole-build sweep, checked by the Lean kernel."""
+import json
 import sys
 import unittest
 from pathlib import Path
@@ -15,6 +16,7 @@ target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:
 
 declare void @external()
 declare i32 @status()
+declare i32 @llvm.read_register.i32(metadata)
 
 define void @guarded(i32 %mode) {
 entry:
@@ -35,6 +37,25 @@ out:
 define void @unguarded() {
 entry:
   %r = call i32 @status()
+  %c = icmp eq i32 %r, 0
+  br i1 %c, label %out, label %out
+out:
+  ret void
+}
+
+define void @indirect(ptr %f, ptr %p) {
+entry:
+  %g = load ptr, ptr %p
+  %r = call i32 %g()
+  %c = icmp eq i32 %r, 0
+  br i1 %c, label %out, label %out
+out:
+  ret void
+}
+
+define void @register() {
+entry:
+  %r = call i32 @llvm.read_register.i32(metadata !0)
   %c = icmp eq i32 %r, 0
   br i1 %c, label %out, label %out
 out:
@@ -83,6 +104,8 @@ out:
 }
 
 declare ptr @pointer()
+
+!0 = !{!"rsp"}
 """
 
 SCALARS = """
@@ -120,6 +143,75 @@ out:
 """
 
 
+PHIS = """
+declare i1 @flag()
+
+define void @join(i1 %c, i1 %d) {
+entry:
+  br i1 %c, label %a, label %b
+a:
+  br label %m
+b:
+  br label %m
+m:
+  %p = phi i1 [ true, %a ], [ %d, %b ]
+  br i1 %p, label %out, label %trap
+out:
+  ret void
+trap:
+  unreachable
+}
+
+define void @swap(i1 %c) {
+entry:
+  br label %loop
+loop:
+  %x = phi i1 [ %c, %entry ], [ %y, %loop ]
+  %y = phi i1 [ false, %entry ], [ %x, %loop ]
+  br i1 %x, label %loop, label %out
+out:
+  ret void
+}
+
+define void @count(i64 %n) {
+entry:
+  br label %loop
+loop:
+  %i = phi i64 [ 0, %0 ], [ %next, %loop ]
+  %next = add i64 %i, 1
+  %c = icmp ult i64 %next, %n
+  br i1 %c, label %loop, label %out
+out:
+  ret void
+}
+
+define void @partial(i1 %c) {
+entry:
+  br i1 %c, label %a, label %m
+a:
+  %r = call i1 @flag()
+  br label %m
+m:
+  %p = phi i1 [ false, %entry ], [ %r, %a ]
+  br i1 %p, label %out, label %out
+out:
+  ret void
+}
+
+define void @undefined(i1 %c) {
+entry:
+  br i1 %c, label %a, label %m
+a:
+  br label %m
+m:
+  %p = phi i1 [ false, %entry ], [ undef, %a ]
+  br i1 %p, label %out, label %out
+out:
+  ret void
+}
+"""
+
+
 class SweepProposals(unittest.TestCase):
     def setUp(self):
         self.functions = {fn["name"]: fn for fn in llvm.iter_functions(IR, asm_rules={})}
@@ -133,8 +225,21 @@ class SweepProposals(unittest.TestCase):
         dispatch.flow_cache.run_lean(dispatch.certificates(batch), len(batch),
                                      dispatch.flow_cache.MEMORY_MIB)
 
-    def test_rejects_a_selector_on_a_call_result(self):
-        self.assertIsNone(self.proposal("unguarded"))
+    def test_call_results_rest_on_a_contract(self):
+        batch = [self.proposal(name) for name in ("unguarded", "unguarded_base", "indirect")]
+        self.assertEqual([(row["call_results"], row["loads"]) for _, row in batch],
+                         [(True, False), (True, False), (True, False)])
+        self.assertTrue(all(row["residual"] == ["softwareContract"] for _, row in batch))
+        code = dispatch.certificates(batch)
+        self.assertEqual(code.count(": VerifiedDefinedCalls "), len(batch))
+        # The same facts must fail once the call premise is removed.
+        code += ('theorem cert_3 : check Dispatch0.fn_unguarded [] false = false := '
+                 'by decide +kernel\n')
+        dispatch.flow_cache.run_lean(code, len(batch) + 1, dispatch.flow_cache.MEMORY_MIB)
+
+    def test_rejects_a_selector_on_an_intrinsic_result(self):
+        self.assertIsNone(self.proposal("register"))
+        self.assertIsNone(self.proposal("unguarded", returns_twice=True))
 
     def test_scalar_calls_and_load_premise(self):
         mixed, loaded = llvm.parse_ll(SCALARS)
@@ -151,7 +256,7 @@ class SweepProposals(unittest.TestCase):
 
     def test_rejects_unsafe_scalar_calls_even_with_the_original_facts(self):
         good = "@llvm.fshl.i8(i8 %x, i8 %n, i8 3)"
-        bad = (good.replace("i8 3", "i8 poison"), good.replace("i8 %n", "i8 %r"),
+        bad = (good.replace("i8 3", "i8 poison"),
                "@llvm.ctlz.i8(i8 %x, i1 true)", "@llvm.abs.i8(i8 %x, i1 true)",
                "@llvm.bswap.i8(i8 %x)")  # Invalid byte-swap width.
         self.assertEqual(SCALARS.count(good), 1)
@@ -164,6 +269,15 @@ class SweepProposals(unittest.TestCase):
                          f'theorem cert_{i} : check Bad{i}.fn_mixed [("entry", ["x"])] false '
                          '= false := by decide +kernel\n')
         dispatch.flow_cache.run_lean(code, len(bad), dispatch.flow_cache.MEMORY_MIB)
+
+    def test_scalar_call_over_a_callee_result_is_conditional(self):
+        mixed, _ = llvm.parse_ll(SCALARS.replace("i8 %n, i8 3)", "i8 %r, i8 3)"))
+        batch = [dispatch.candidate("unit.c", mixed, False)]
+        self.assertTrue(batch[0][1]["call_results"])
+        code = dispatch.certificates(batch)
+        code += ('theorem cert_1 : check Dispatch0.fn_mixed [("entry", ["x"])] false '
+                 '= false := by decide +kernel\n')
+        dispatch.flow_cache.run_lean(code, 2, dispatch.flow_cache.MEMORY_MIB)
 
     @staticmethod
     def scalar_fn(call, decl="i8 @llvm.ctpop.i8(i8)", ty="i8"):
@@ -236,8 +350,37 @@ attributes #0 = {{ nounwind }}
         self.assertIsNone(self.proposal("overshift"))
         self.assertIsNone(self.proposal("exact"))
 
-    def test_rejects_an_address_over_an_untracked_base(self):
-        self.assertIsNone(self.proposal("unguarded_base"))
+    def test_phis_need_a_definite_input_on_every_edge(self):
+        join, swap, count, partial, undefined = llvm.parse_ll(
+            PHIS.replace("[ 0, %0 ]", "[ 0, %entry ]"))
+        batch = [dispatch.candidate("unit.c", fn, False) for fn in (join, swap, count, partial)]
+        self.assertEqual([row["residual"] for _, row in batch],
+                         [[], [], [], ["softwareContract"]])
+        self.assertEqual(batch[0][1]["joins"], [("m", ["p"])])
+        self.assertEqual(batch[1][1]["joins"], [("loop", ["x", "y"])])
+        self.assertIsNone(dispatch.candidate("unit.c", undefined, False))
+        code = dispatch.certificates(batch)
+        self.assertEqual(code.count("Joins (facts := "), len(batch))
+
+        def table(rows):
+            return ", ".join(f"({json.dumps(label)}, {json.dumps(xs)})" for label, xs in rows)
+
+        # Without the promised phis the same facts fail. One edge into the
+        # partial join carries a callee result, so it fails without that premise.
+        rejected = [(i, "false", []) for i in range(3)]
+        rejected.append((3, "false", batch[3][1]["joins"]))
+        for i, (n, results, joins) in enumerate(rejected):
+            row = batch[n][1]
+            name = f"Dispatch{n}.fn_{llvm.lean_symbol(row['name'])}"
+            code += (f"theorem cert_{len(batch) + i} : check {name} "
+                     f"[{table(row['incoming'])}] false {results} [{table(joins)}] = false := "
+                     "by decide +kernel\n")
+        # An undefined input cannot be promised.
+        code += (f"namespace Undefined\n{declaration(undefined)}end Undefined\n"
+                 f'theorem cert_{len(batch) + len(rejected)} : check Undefined.fn_undefined '
+                 '[("entry", ["c"])] false false [("m", ["p"])] = false := by decide +kernel\n')
+        dispatch.flow_cache.run_lean(code, len(batch) + len(rejected) + 1,
+                                     dispatch.flow_cache.MEMORY_MIB)
 
     def test_rejects_calls_beside_returns_twice(self):
         self.assertIsNone(self.proposal("guarded", returns_twice=True))

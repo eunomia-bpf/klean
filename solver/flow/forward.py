@@ -72,9 +72,12 @@ class State:
 
 
 def intrinsic(ins):
-    match = re.fullmatch(r"llvm\.(fshl|fshr|umin|umax|smin|smax|abs|ctlz|cttz|ctpop|bitreverse|bswap)\.i([1-9]\d*)",
+    """Propose only direct scalar calls handled internally by Klean.Llvm.scalarCall."""
+    if ins["op"] != "call" or ins.get("indirect") or "checked" in ins:
+        return False
+    match = re.fullmatch(r"llvm\.(fshl|fshr|umin|umax|smin|smax|abs|ctlz|cttz|ctpop|bitreverse|bswap)\.i([1-9][0-9]*)",
                          ins.get("callee") or "")
-    return match and (match[1] != "bswap" or int(match[2]) % 16 == 0)
+    return match is not None and (match[1] != "bswap" or int(match[2]) % 16 == 0)
 
 
 def solve(fn):
@@ -89,9 +92,13 @@ def solve(fn):
             return {}
         for ins in body[:-1]:
             op = ins["op"]
-            if (op in TERMS or op in {"invoke", "extram", "callbr", "call_asm"}
-                    or (op == "call" and "checked" not in ins and not intrinsic(ins))):
+            if op in TERMS or op in {"invoke", "extram", "callbr", "call_asm"}:
                 return {}
+            if op == "call":
+                if "checked" in ins:
+                    ops["checked"] += 1
+                elif not intrinsic(ins):
+                    return {}
             ops[op] += 1
             if op == "store":
                 match = re.match(r"store (?:volatile )?(?:i\d+|ptr) ([-%@\w.$]+), ptr ", ins["raw"])
@@ -138,7 +145,8 @@ def solve(fn):
                              for b in blocks if incoming[b].words]
     if not ops["call"] and stores and all(known(sources, v) for v in stores):
         plans["DefinedStores"] = sorted(v[1:] for v in sources)
-    if not ops["call"] and stores and ops["load"] and ordered:
+    # Scalar calls preserve the write phase. Keep checked arithmetic out of this search.
+    if not ops["checked"] and stores and ops["load"] and ordered:
         plans["AccessOrder"] = sorted(b for b in blocks if incoming[b].written)
 
     # Sink-first ranking. Never extrapolate a bound through an unranked cycle.

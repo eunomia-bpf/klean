@@ -79,8 +79,7 @@ python3 scripts/check_generic_only.py
 lake build
 lake build klean-extract klean-solve klean
 lake env lean .klean/AxiomCheck.lean
-lake env lean tests/flow/check.lean
-lake env lean -DwarningAsError=true tests/boot/check.lean
+python3 scripts/run_lean_tests.py
 ```
 
 ## 6. Commit & Pull Request Hygiene

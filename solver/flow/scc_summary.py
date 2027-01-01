@@ -142,12 +142,17 @@ def call_info(fn, attrs):
 
 def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None):
     text = path.read_text() if text is None else text
+    yield from scan_functions(unit, text, extract.iter_functions(text), owned, rules, ambiguous)
+
+
+def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset()):
+    """Share a single parsed snapshot with clients that also need SSA bodies."""
     module = digest(text)
     data_layout = extract.DataLayout(text, {})
     layout = re.findall(r"^target (?:datalayout|triple) = .+$", text, re.M)
     tables = indirect.initializers(text, owned, ambiguous=ambiguous)
     attrs = dict(re.findall(r"^attributes (#\d+) = \{ (.*) \}$", text, re.M))
-    for fn in extract.iter_functions(text):
+    for fn in functions:
         name = fn["name"]
         if not name:
             raise ValueError(f"unrecognized definition in {unit}")

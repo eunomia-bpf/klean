@@ -2,6 +2,7 @@ import Solver.AxiomGate
 import Solver.Core
 import Solver.Resource
 import Solver.CallGraph
+import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
 import Solver.Certificate.LinkedRead
 import Solver.Certificate.Precedence
@@ -1214,7 +1215,10 @@ open Lean
     ``Klean.Llvm.Reduced.test_sound,
     ``Klean.Llvm.Reduced.preserve,
     ``Klean.Llvm.Reduced.represented,
-    ``Klean.Llvm.Reduced.verified]
+    ``Klean.Llvm.Reduced.verified,
+    ``Klean.Llvm.Reduced.range_sound,
+    ``Klean.Llvm.Reduced.prefixes,
+    ``Klean.Llvm.Reduced.compose]
   let bad := bad ++ Klean.badAxiomsOf env reduced
   let cs := cs ++ reduced
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
@@ -1247,7 +1251,16 @@ open Lean
     ``Solver.Binary.Family.sound,
     ``Solver.Binary.realized,
     ``Solver.Binary.certify,
-    ``Solver.Binary.lifted]
+    ``Solver.Binary.lifted,
+    ``Solver.Binary.Control.successor,
+    ``Solver.Binary.Control.graph_verified,
+    ``Solver.Binary.Control.installed,
+    ``Solver.Binary.Control.closed,
+    ``Solver.Binary.Control.loaded,
+    ``Solver.Binary.Artifact.File.le_eq,
+    ``Solver.Binary.Artifact.File.parsed,
+    ``Solver.Binary.Artifact.fetch_slice,
+    ``Solver.Binary.Artifact.linked]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} binary statements)"
@@ -1261,6 +1274,18 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} interprocedural statements)"
+
+open Lean in
+run_cmd do
+  let env ← getEnv
+  let cs : List Name := [
+    ``Klean.Llvm.Symbolic.Closed.walk_sound,
+    ``Klean.Llvm.Symbolic.Closed.Ordered.discharges,
+    ``Klean.Llvm.Symbolic.Closed.Ordered.returns,
+    ``Klean.Llvm.Symbolic.Closed.verified]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} call closure statements)"
 
 run_meta do
   let env ← getEnv

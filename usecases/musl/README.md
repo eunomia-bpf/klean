@@ -16,7 +16,10 @@ target=$(mktemp -d)
 usecases/musl/scripts/fetch-and-verify.sh "$target"
 ```
 
-The offline smoke runs the same checkers on seven freestanding functions.
+The offline smoke runs the same checkers on ten freestanding functions.
+It checks write exclusion for a byte-swapping read, access ordering for
+a population count between a load and a store, and the rejection of a
+read after a write.
 It includes a missing release, a syscall interface and two byte buffers.
 A byte copy closes access ordering while retaining a load assumption for
 the defined-store property. The smoke also links a freestanding assembly
@@ -98,6 +101,11 @@ The 14 trailing bytes in each receipt are decoder lookahead. Regions
 without that executable lookahead stay open.
 
 ## Forward SSA replay
+
+The SSA and gap tables below record the reference run before support
+for direct scalar intrinsics in the read-only and access-order checkers
+and in the reference step-bound search. Forward ranking already handled
+these calls. Defined-store search still excludes them.
 
 ```sh
 .lake/build/bin/klean-solve flow --work-dir "$target/replay/ir" \

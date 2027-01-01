@@ -58,9 +58,20 @@ class RuntimeTest(unittest.TestCase):
         exit_ok = "exit_group(0) = ?"
         trace.write_text(f"{write}\n{exit_ok}\n")
         self.assertEqual(check_echo_trace(trace, b"a\n"), [write, exit_ok])
+        # A payload of non-printable bytes is still one fully escaped write.
+        binary = bytes([0x00, 0x1b, 0x7f, 0x80, 0xff])
+        escaped = r'write(1, "\x00\x1b\x7f\x80\xff", 5) = 5'
+        trace.write_text(f"{escaped}\n{exit_ok}\n")
+        self.assertEqual(check_echo_trace(trace, binary), [escaped, exit_ok])
+        extra = r'write(1, "\x62", 1) = 1'
+        writev = r'writev(1, [{"\x61\x0a", 2}], 1) = 2'
         for calls in ([write], [exit_ok, write], [write, "exit_group(1) = ?"],
                       [write.replace("= 2", "= 1"), exit_ok],
-                      [write.replace("61", "62"), exit_ok]):
+                      [write.replace("61", "62"), exit_ok],
+                      [write, extra, exit_ok],
+                      [write.replace("write(1,", "write(2,", 1), exit_ok],
+                      [writev, exit_ok],
+                      [write.replace(", 2) = 2", ", 3) = 2"), exit_ok]):
             with self.subTest(calls=calls):
                 trace.write_text("\n".join(calls) + "\n")
                 with self.assertRaisesRegex(ValueError, "unexpected echo syscall trace"):

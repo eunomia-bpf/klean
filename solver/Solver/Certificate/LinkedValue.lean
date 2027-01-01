@@ -394,11 +394,8 @@ theorem entry {s z : System} {pre : Trace} {n : Nat}
         | user => simp [Solver.Binary.effect, pure] at eq
         | trap =>
           have code := trap_bytes dec
-          have len (pc : Nat) (m : Nat) : (fetch s.memory pc m).length = m := by
-            induction m generalizing pc with
-            | zero => rfl
-            | succ m ih => simp [fetch, ih]
-          have two : k = 2 := by rw [← len (arch s).isa.rip.toNat k, code]; rfl
+          have two : k = 2 := (fetch_length s.memory (arch s).isa.rip.toNat k).symm.trans
+            (congrArg List.length code)
           subst k
           simp [Solver.Binary.effect, pure] at eq
           obtain ⟨rfl, rfl⟩ := eq

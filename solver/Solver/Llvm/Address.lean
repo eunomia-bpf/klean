@@ -195,6 +195,18 @@ theorem path_element (elem : Ty) (r : Rt) (s : GepStep) :
     path elem r 0 elem [s] = (idxVal r s).map fun v => v * (typeSize elem : Int) := by
   cases h : idxVal r s <;> simp [path, advance, h]
 
+/-- One register index inside a constant field path. A byte-array source
+element of length `stride` scales the first index, and a second index adds the
+constant displacement. The extractor emits this form. -/
+theorem path_strided (stride : Nat) (r : Rt) (s t : GepStep) {offset : Int}
+    (constant : idxVal r t = some offset) :
+    path (.arr stride (.i 8)) r 0 (.arr stride (.i 8)) [s, t] =
+      (idxVal r s).map fun v => v * (stride : Int) + offset := by
+  have byte : typeSize (.i 8) = 1 := by decide
+  have size : typeSize (.arr stride (.i 8)) = stride := by
+    simp [typeSize, layout, layoutAux, tyDepth, alignTo]
+  cases h : idxVal r s <;> simp [path, advance, h, constant, byte, size]
+
 private theorem strides {i j : Int} (size : Nat) (ne : i ≠ j) :
     i * size + size ≤ j * size ∨ j * size + size ≤ i * size := by
   have step : ∀ a b : Int, a < b → a * size + size ≤ b * size := fun a b lt => by

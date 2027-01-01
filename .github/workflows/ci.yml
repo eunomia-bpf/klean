@@ -3,18 +3,22 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened, closed]
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  # A merged close reports the base branch in github.ref, so key PR runs by number.
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   pick-runner:
+    if: github.event.action != 'closed'
     uses: ./.github/workflows/pick-runner.yml
     with:
       hosted: ubuntu-latest
       jobs: 1
 
   build:
+    if: github.event.action != 'closed'
     needs: pick-runner
     runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-latest"') }}
     steps:
@@ -57,8 +61,10 @@ jobs:
       - name: Build klean
         run: |
           N=$(nproc); W=4; M=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max); if [ "$M" != "max" ] && [ "$M" -le 6442450944 ] 2>/dev/null; then W=2; fi; if [ "$N" -gt "$W" ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / W)) * W )); LAKE_JOBS=$W taskset -c "$B-$((B+W-1))" lake build; else LAKE_JOBS=$W lake build; fi
+      # Only main publishes the cache; pull requests restore it through restore-keys.
+      # A save per pull request commit uploads about 1.1 GB and evicts main's entry.
       - name: Save elan toolchain, Lake packages, and build artifacts
-        if: steps.lean-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && steps.lean-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -68,7 +74,9 @@ jobs:
             .lake/build
           key: lean4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-${{ github.sha }}
       - name: Enforce generic-only architecture (DECISIONS.md)
-        run: python3 scripts/check_generic_only.py
+        run: |
+          python3 scripts/check_generic_only.py
+          python3 -m unittest tests.scripts.test_check_generic_only
       - name: Build extractor, solver, and umbrella CLIs
         run: |
           N=$(nproc); W=4; M=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max); if [ "$M" != "max" ] && [ "$M" -le 6442450944 ] 2>/dev/null; then W=2; fi; if [ "$N" -gt "$W" ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / W)) * W )); LAKE_JOBS=$W taskset -c "$B-$((B+W-1))" lake build klean-extract klean-solve klean; else LAKE_JOBS=$W lake build klean-extract klean-solve klean; fi
@@ -146,6 +154,11 @@ jobs:
         run: |
           python3 tests/summary/check.py
           python3 tests/extractor/test_dispatch_sweep.py
+          python3 tests/extractor/test_callees.py
+          python3 tests/extractor/test_indexed_gep.py
+          python3 tests/extractor/test_lowered_admission.py
+          python3 tests/extractor/test_barrier_admission.py
+          python3 tests/extractor/test_access_type.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks
@@ -168,6 +181,7 @@ jobs:
         run: |
           lake env lean -DwarningAsError=true tests/resource/check.lean
           python3 tests/resource/test_tx.py
+          python3 tests/resource/test_linked_counter.py
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean

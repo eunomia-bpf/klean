@@ -2,7 +2,6 @@
 from collections import Counter
 from contextlib import ExitStack
 import fcntl
-from graphlib import CycleError, TopologicalSorter
 from hashlib import sha1, sha256
 from io import StringIO
 import json
@@ -10,6 +9,8 @@ import re
 from urllib.parse import quote
 
 import cache
+import reduced_product as rp
+import scc_summary
 from forward import intrinsic
 from summary import extract
 
@@ -19,6 +20,15 @@ PROPERTIES = {
     "defined_stores": ("DefinedStores", "no poison shared stores by the executing LLVM CPU"),
     "access_order": ("AccessOrder", "no LLVM read by the issuing CPU after a RAM or MMIO write"),
 }
+# Reported inside the named property, with separate receipts: the machine differs.
+RETURNING = {"returning_" + k: k for k in ("read_only", "step_bounds", "access_order")}
+RETURNING_CLAIMS = {
+    "read_only": ("no RAM or MMIO writes by own steps; callee writes excluded", "ReadOnly"),
+    "step_bounds": ("upper bound on own steps; each returning call counts once, callee steps excluded",
+                    "StepBound"),
+    "access_order": ("no own read after an own RAM or MMIO write; callee accesses excluded",
+                     "AccessOrder"),
+}
 
 
 SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv",
@@ -26,54 +36,91 @@ SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv"
           "alloca", "phi", "freeze"}
 
 
-def read_only_candidate(fn):
+def lowered(fn):
+    """Accept pointer casts and checked arithmetic that the emitter models.
+
+    A cast can lose pointer provenance, so only properties that hold for every
+    register value may use this. A field read counts only on a checked pair.
+    """
+    pairs = {i["result"] for _, ins in fn["blocks"] for i in ins
+             if i["op"] == "call" and "checked" in i}
+
+    def accepts(ins):
+        if "pointer_bits" in ins:
+            return True
+        if ins["op"] == "call":
+            return "checked" in ins
+        return ins["op"] == "extractvalue" and "idx" in ins and ins["v"] in pairs
+
+    return accepts
+
+
+def read_only_candidate(fn, *, calls=False):
     """Restrict search to operations with an explicit SSA emitter."""
     terms = {"ret", "br", "cbr", "switch", "unreachable"}
     blocks = fn["blocks"]
+    modelled = lowered(fn)
     return (bool(blocks) and blocks[0][0] == "entry" and
             all(ins and ins[-1]["op"] in terms and
-                all(i["op"] in SCALAR or intrinsic(i) for i in ins[:-1])
+                all(i["op"] in SCALAR or intrinsic(i) or modelled(i) or calls and may_return(i)
+                    for i in ins[:-1])
                 for _, ins in blocks))
 
 
-def step_plan(fn):
-    """Propose longest-path budgets for scalar CFGs without external calls."""
-    body = SCALAR | {"store"}
-    graph, lengths = {}, {}
+def barrier(ins):
+    """Mirror SSA.external: a blank assembly template executes no instruction."""
+    return ins["op"] == "call_asm" and all(c in " \t\r\n" for c in ins["text"])
+
+
+def external_call(ins):
+    """A call with no scalar evaluator: only the returning-call machine resumes it."""
+    return barrier(ins) or ins["op"] == "call" and "checked" not in ins and not intrinsic(ins)
+
+
+# Mirror SSA.writeFree.
+WRITE_FREE = {"llvm.returnaddress", "llvm.frameaddress.p0", "llvm.prefetch.p0", "llvm.trap",
+              "llvm.debugtrap", "llvm.ubsantrap", "llvm.donothing"}
+
+
+def may_return(ins):
+    """Mirror SSA.external: inline assembly and other intrinsics act for the caller."""
+    name = ins.get("callee") or "llvm."
+    return barrier(ins) or (external_call(ins) and bool(
+        ins.get("indirect") or not name.startswith("llvm.") or name in WRITE_FREE))
+
+
+def calls_out(fn):
+    return any(external_call(i) for _, ins in fn["blocks"] for i in ins)
+
+
+def step_plan(fn, *, calls=False):
+    """Propose longest-path budgets for scalar CFGs, optionally with returning calls."""
+    body = SCALAR | {"store"} | ({"call"} if calls else set())
+    cfg = []
+    modelled = lowered(fn)
     for label, ins in fn["blocks"]:
-        if label in graph or not ins or any(i["op"] not in body and not intrinsic(i) for i in ins[:-1]):
+        if not ins or any(
+                i["op"] not in body and not intrinsic(i) and not modelled(i) for i in ins[:-1]):
             return None
         last = ins[-1]
         op = last["op"]
-        lengths[label] = len(ins)
-        if op == "br":
-            targets = [last["target"]]
-        elif op == "cbr":
-            targets = [last["t"], last["f"]]
-        elif op == "switch":
-            targets = [last["default"], *(t for _, t in last["cases"])]
-            # emit_block inserts a truncation before narrow register switches.
-            if int(last["ty"][1:]) < 64 and last["v"].startswith("%"):
-                lengths[label] += 1
-        elif op in ("ret", "unreachable"):
-            targets = []
-        else:
+        if op not in ("br", "cbr", "switch", "ret", "unreachable"):
             return None
-        graph[label] = [t.lstrip("%") for t in targets]
-    if "entry" not in graph:
+        # emit_block inserts a truncation before narrow register switches.
+        narrow = op == "switch" and int(last["ty"][1:]) < 64 and last["v"].startswith("%")
+        cfg.append((label, len(ins) + int(narrow), rp.successors(last)))
+    if not any(b == "entry" for b, _, _ in cfg):
         return None
-    ranks, costs = {}, {}
-    try:
-        for label in TopologicalSorter(graph).static_order():
-            if label not in graph:
-                return None
-            tail = max((costs[t] for t in graph[label]), default=0)
-            if tail:
-                ranks[label] = tail
-            costs[label] = lengths[label] + tail
-    except CycleError:
-        return None
-    return ranks, costs["entry"]
+    if bound := scc_summary.rank_blocks(cfg, [], {}):
+        return dict(bound[0]), bound[1]
+    return None
+
+
+def returning_step_plan(fn):
+    """Only functions outside the call-free search, so the two rows never overlap."""
+    if calls_out(fn):
+        return step_plan(fn, calls=True)
+    return None
 
 
 def store_sources(fn):
@@ -124,7 +171,7 @@ def store_sources(fn):
     return sorted(v[1:] for v in names), reads, counts
 
 
-def access_plan(fn):
+def access_plan(fn, *, calls=False):
     """Propagate the possibility of a prior store to a fixed point at joins and loops."""
     edges, loads, pending = {}, set(), []
     counts = Counter()
@@ -134,7 +181,8 @@ def access_plan(fn):
         stored = False
         for ins in body[:-1]:
             op = ins["op"]
-            if op in ("call", "call_asm", "extram", "invoke", "callbr") and not intrinsic(ins):
+            if (op in ("call", "call_asm", "extram", "invoke", "callbr") and not intrinsic(ins)
+                    and not (calls and may_return(ins))):
                 return None
             if op == "load":
                 if stored:
@@ -143,10 +191,7 @@ def access_plan(fn):
             elif op == "store":
                 stored = True
             counts[op] += 1
-        term = body[-1]
-        targets = [term[k] for k in ("target", "t", "f", "default") if k in term]
-        targets.extend(dst for _, dst in term.get("cases", []))
-        edges[label] = [t.lstrip("%") for t in targets]
+        edges[label] = rp.successors(body[-1])
         if stored:
             pending.extend(edges[label])
     if ("entry" not in edges or not loads or not counts["store"]
@@ -181,28 +226,53 @@ def plans(fn):
     return result
 
 
+def returning_plans(fn):
+    """Functions with an external call, so no row overlaps its call-free one."""
+    result = {}
+    if not calls_out(fn):
+        return result
+    if read_only_candidate(fn, calls=True):
+        result["returning_read_only"] = {}
+    if bound := returning_step_plan(fn):
+        result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1])
+    if order := access_plan(fn, calls=True):
+        marked, counts = order
+        result["returning_access_order"] = dict(marked=marked, loads=counts["load"],
+                                                stores=counts["store"])
+    return result
+
+
 def candidates(work, build, pack, inventory):
     data = extract.read_pack(pack)
     rules = extract.asm_global_rules(data["asm_globals"]) if "asm_globals" in data else {}
     pending = inventory.copy()
     for unit, path in cache.inputs(work / "ir", build):
-        for fn in extract.iter_functions(path.read_text(), asm_rules=rules):
+        source = path.read_text()
+        # The return model does not cover a call that returns more than once.
+        returns_twice = re.search(r"\breturns_twice\b", source) is not None
+        for fn in extract.iter_functions(source, asm_rules=rules):
             key = quote(fn["name"], safe="$") + "@" + unit
             ir_hash = sha1(extract.canon_fn(fn).encode()).hexdigest()[:16]
             if pending.pop(key, None) != ir_hash:
                 raise ValueError("SSA identity mismatch: " + key)
-            proposed = plans(fn)
+            proposed = plans(fn) | ({} if returns_twice else returning_plans(fn))
+            if not returns_twice and (plan := rp.store_plan(fn)):
+                proposed["reduced_stores"] = plan
             if not proposed:
                 continue
             out = StringIO()
             extract.emit_lean_fn(out, fn)
             definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-            if not marker or any(extract.asm_sites(fn)):
+            # Only the reduced store proof excludes effects inside arbitrary
+            # assembly calls. Every other proposal still requires a barrier.
+            if not marker or (proposed.keys() - {"reduced_stores"} and any(
+                    "site" in i and not barrier(i) for _, _, i in extract.instructions(fn))):
                 raise ValueError("unexpected assembly in SSA replay: " + key)
             if "Instr.extram " in definition:
                 continue
             if "Val.undef" in definition:
                 proposed.pop("access_order", None)
+                proposed.pop("returning_access_order", None)
             if proposed:
                 row = dict(unit=unit, name=fn["name"], blocks=len(fn["blocks"]), ir_hash=ir_hash,
                            definition_sha256=sha256(definition.encode()).hexdigest())
@@ -212,23 +282,28 @@ def candidates(work, build, pack, inventory):
 
 
 def certificate(i, name, key, plan):
-    module = "Solver.EndToEnd." + PROPERTIES[key][0]
+    if key == "reduced_stores":
+        return rp.store_theorem(i, name, plan)
+    base = RETURNING.get(key, key)
+    module = "Solver.EndToEnd." + PROPERTIES[base][0]
+    verified, theorem = (("VerifiedReturning", "verifiedReturning") if key in RETURNING
+                         else ("Verified", "verified"))
     args = proof = ""
-    if key == "step_bounds":
+    if base == "step_bounds":
         ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
         args = f' [{ranks}] {plan["limit"]}'
     elif key == "defined_stores":
         loads = "true" if plan["residual"] else "false"
         args = f' {{ keys := {json.dumps(plan["registers"])}, loads := {loads} }}'
-    elif key == "access_order":
+    elif base == "access_order":
         proof = f' (m := {json.dumps(plan["marked"])})'
-    return (f"theorem cert_{i} : {module}.Verified {name}{args} :=\n"
-            f"  {module}.verified{proof} (by decide +kernel)\n")
+    return (f"theorem cert_{i} : {module}.{verified} {name}{args} :=\n"
+            f"  {module}.{theorem}{proof} (by decide +kernel)\n")
 
 
 def check(batch, guard):
     code = [f"import Solver.EndToEnd.{m}\n" for m, _ in PROPERTIES.values()]
-    code.append("open Klean.Llvm\nset_option maxRecDepth 100000\n")
+    code.append(rp.HEADER)
     count = 0
     for i, (row, definition, proposed) in enumerate(batch):
         code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")
@@ -251,7 +326,7 @@ def tiers(total, counts):
 
 
 def replay(work, build, pack, lock, inventory, units):
-    paths = {k: work / (k.replace("_", "-") + ".jsonl") for k in PROPERTIES}
+    paths = {k: work / (k.replace("_", "-") + ".jsonl") for k in [*PROPERTIES, *RETURNING, "reduced_stores"]}
     totals = {k: Counter() for k in paths}
     with ExitStack() as stack, lock.open("a") as guard:
         streams = {k: stack.enter_context(p.open("w")) for k, p in paths.items()}
@@ -268,9 +343,21 @@ def replay(work, build, pack, lock, inventory, units):
                         if not receipt["residual"]:
                             counts["closed"] += 1
                     print(json.dumps(receipt, sort_keys=True), file=streams[key])
-    return {key: dict(property=title, unit="emitted SSA function",
+    result = {key: dict(property=title, unit="emitted SSA function",
                       theorem=f"Solver.EndToEnd.{module}.verified",
                       machine="Klean.Llvm.Effect.Hardware.machine",
                       tiers=tiers(inventory["functions_extracted"], totals[key]),
                       receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
             for key, (module, title) in PROPERTIES.items()}
+    result["defined_stores"]["reduced_product"] = rp.store_report(
+        inventory["functions_extracted"], totals["reduced_stores"]["closed"])
+    result["defined_stores"]["reduced_product"]["receipts_sha256"] = sha256(
+        paths["reduced_stores"].read_bytes()).hexdigest()
+    for key, base in RETURNING.items():
+        title, module = RETURNING_CLAIMS[base]
+        result[base]["returning_calls"] = dict(
+            property=title, theorem=f"Solver.EndToEnd.{module}.verifiedReturning",
+            machine="Solver.EndToEnd.Dispatch.returning",
+            tiers=tiers(inventory["functions_extracted"], totals[key]),
+            receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
+    return result

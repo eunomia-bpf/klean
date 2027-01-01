@@ -328,11 +328,6 @@ def read_val(s, i):
     return (s[i:].split(",")[0].split(")")[0].strip(), "raw"), i
 
 
-def parse_gep_extra(s, i):
-    """Parse an inline constant expression for a GEP index, e.g. `inttoptr (i8 0 to ptr)`."""
-    return read_val(s, i)
-
-
 INLINE_ASM = re.compile(
     rf'(?<!\S)asm\s+((?:(?:sideeffect|alignstack|inteldialect|unwind)\s+)*)'
     rf'({QUOTED})\s*,\s*({QUOTED})\s*\(')
@@ -426,16 +421,19 @@ def asm_kind(site):
     return "unknown"
 
 
+PARENS = re.compile(rf'{QUOTED}|[()]')
+
+
 def closing_paren(body, start):
     """Index of the matching ')' given the position just after '('."""
     depth = 1
-    for token in re.finditer(rf'{QUOTED}|[()]', body[start:]):
+    for token in PARENS.finditer(body, start):
         if token[0] == "(":
             depth += 1
         elif token[0] == ")":
             depth -= 1
             if not depth:
-                return start + token.start()
+                return token.start()
     return None
 
 
@@ -476,6 +474,39 @@ OVERFLOW = re.compile(r"@llvm\.([su])(add|sub|mul)\.with\.overflow\.i([1-9]\d*)"
 PAIR = re.compile(r"\{\s*i([1-9]\d*)\s*,\s*i1\s*\}")
 
 
+def decode_hex_escapes(text):
+    return re.sub(r"\\([0-9A-Fa-f]{2})", lambda m: chr(int(m[1], 16)), text)
+
+
+def call_ranges(text):
+    """Keep literal return intervals. An unknown entry marks a parameter
+    constraint, !range metadata or an unparsed interval."""
+    if "range" not in text and "\\" not in text:
+        return []
+    # Metadata names can contain escaped bytes.
+    plain = decode_hex_escapes(re.sub(QUOTED, '""', text))
+    ranges = re.findall(r"\brange\s*\(|!range\b", plain)
+    if not ranges:
+        return []
+    ret = re.search(r"\brange\s*\(\s*i(\d+)\s+(-?\d+)\s*,\s*(-?\d+)\s*\)",
+                    plain.partition("@")[0])
+    return [list(ret.groups()) if ret and len(ranges) == 1 else None]
+
+
+def intrinsic_ranges(text):
+    """An intrinsic declaration can follow the caller."""
+    ranges = {}
+    if "range" in text:
+        for m in re.finditer(rf'^[ \t]*declare\b[^@]*@({SYMBOL})\s*\(', text, re.M):
+            name = decode_hex_escapes(m[1].strip('"'))
+            if not name.startswith("llvm."):
+                continue
+            end = closing_paren(text, m.end())
+            if end is not None and (attrs := call_ranges(text[m.start():end + 1])):
+                ranges[name] = attrs
+    return ranges
+
+
 def parse_call(body, result, op):
     """Keep direct symbols distinct from SSA and constant pointer operands."""
     for match in CALL_TARGET.finditer(body):
@@ -502,7 +533,12 @@ def parse_call(body, result, op):
         inputs = [a.strip() for a in split_top(body[start:end]) if a.strip()]
         args = [read_val(a, 0)[0][0] for a in inputs]
         call = dict(result=result, op=op, callee=operand[1:] if direct else None,
-                    indirect=not direct, operand=operand, args=args)
+                    indirect=not direct, operand=operand, args=args,
+                    arg_tys=[read_ty(a, 0)[0] for a in inputs])
+        # A variadic call spells the function type after the return type.
+        prefix = re.sub(r"\s+\([^()]*\)$", "", body[:match.start()].strip())
+        if (ret := re.search(r"(?<!\S)i([1-9]\d*)$", prefix)) and int(ret[1]) <= 64:
+            call["ret_ty"] = ret[0]
         if op == "call" and result and (checked := OVERFLOW.fullmatch(operand)):
             sign, arithmetic, bits = checked.groups()
             ret = PAIR.fullmatch(body[:match.start()].strip())
@@ -658,7 +694,12 @@ def parse_one_insn(text, triple="", *, abi=None):
         return {**parse_call(s[len(kw):].strip(), result, kw), "raw": s}
     if kw == "call":
         body = s[len(kw):].strip()
-        return parse_inline_asm(body, result, triple) or parse_call(body, result, kw)
+        ins = parse_inline_asm(body, result, triple) or parse_call(body, result, kw)
+        # Inspect the original instruction before metadata and argument
+        # attributes disappear from the compact operand representation.
+        if (ins.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(text)):
+            ins["call_ranges"] = attrs
+        return ins
     if kw in ("load", "store"):
         return {"result": result, "op": kw, "raw": s}
     if kw == "alloca":
@@ -846,6 +887,11 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None):
 
     for raw in lines:
         st = raw.strip()
+        # A call's trailing group or metadata may start on the next line.
+        if buf is None and st.startswith((",", "#")) and blocks and blocks[-1][1]:
+            prev = blocks[-1][1][-1]
+            if (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
+                prev.setdefault("call_ranges", []).extend(attrs)
         if not st or st.startswith(";") or st.startswith("#"):
             continue
         if buf is None:
@@ -1300,45 +1346,79 @@ class DataLayout:
             self.cache[ty] = self.compute(self.types.get(ty, ty))
         return self.cache[ty]
 
-    def fixed_gep(self, ty, steps):
-        """Fold a constant aggregate path, including the outer allocation stride."""
+    def walk(self, ty, steps):
+        """Follow one type path. Return `(stride, outer, inner, root)` in bits:
+        the stride of the only register index, or None if all are constants;
+        the constant part of the first index; the constant displacement inside
+        the source element; and the size of that element. Struct members take
+        constant indices. A register index on an array is not bounded."""
         if (not steps or self.index_bits != 64 or self.pointers[0][0] != 64
                 or 0 in self.non_integral):
             return None
         root = self.layout(ty)
         if not root:
             return None
-        width, outer = steps[0]
-        if (not re.fullmatch(r"i[1-9]\d*", width) or not outer.isdigit()
-                or int(outer).bit_length() >= min(64, int(width[1:]))):
-            return None
-        offset = 0
-        for index_ty, index in steps[1:]:
-            if not re.fullmatch(r"i[1-9]\d*", index_ty) or not index.isdigit():
+        stride, outer, inner = None, 0, 0
+        for position, (index_ty, index) in enumerate(steps):
+            if not re.fullmatch(r"i[1-9]\d*", index_ty):
                 return None
-            idx = int(index)
-            if idx.bit_length() >= min(64, int(index_ty[1:])):
+            variable = index.startswith("%")
+            if variable:
+                if stride is not None or int(index_ty[1:]) > 64:
+                    return None
+                idx = None
+            elif index.isdigit() and int(index).bit_length() < min(64, int(index_ty[1:])):
+                idx = int(index)
+            else:
                 return None
+            if not position:
+                if variable:
+                    stride = root["size_bits"]
+                else:
+                    outer = idx * root["size_bits"]
+                continue
             layout = self.layout(ty)
             if not layout:
                 return None
             if "members" in layout:
-                if index_ty != "i32" or idx >= len(layout["members"]):
+                if variable or index_ty != "i32" or idx >= len(layout["members"]):
                     return None
                 field = layout["members"][idx]
-                offset += field["offset_bits"]
+                inner += field["offset_bits"]
                 ty = field["type_ref"]
             elif m := re.fullmatch(r"\[(\d+) x (.+)\]", self.types.get(ty, ty)):
-                if idx >= int(m[1]):
-                    return None
                 ty = m[2]
-                offset += idx * self.layout(ty)["size_bits"]
+                if variable:
+                    stride = self.layout(ty)["size_bits"]
+                elif idx < int(m[1]):
+                    inner += idx * self.layout(ty)["size_bits"]
+                else:
+                    return None
             else:
                 return None
-        total = int(outer) * root["size_bits"] + offset
-        if total % 8 == 0 and offset < root["size_bits"] and total // 8 < 2**63:
+        return stride, outer, inner, root["size_bits"]
+
+    def fixed_gep(self, ty, steps):
+        """Fold a constant aggregate path, including the outer allocation stride."""
+        if not (path := self.walk(ty, steps)):
+            return None
+        stride, outer, inner, size = path
+        total = outer + inner
+        if stride is None and total % 8 == 0 and inner < size and total // 8 < 2**63:
             return total // 8
         return None
+
+    def indexed_gep(self, ty, steps):
+        """Split a path with one register index into `(stride, offset)` bytes.
+        The address is `base + index * stride + offset`."""
+        if not (path := self.walk(ty, steps)):
+            return None
+        stride, outer, inner, _ = path
+        offset = outer + inner
+        if (stride is None or stride % 8 or offset % 8
+                or stride // 8 >= 2**63 or offset // 8 >= 2**63):
+            return None
+        return stride // 8, offset // 8
 
     def compute(self, ty):
         def aligned(n, align):
@@ -1456,6 +1536,7 @@ def iter_functions(text, *, asm_rules=None):
     n = len(lines)
     debug = DebugFields(lines) if "!DICompositeType(" in text else None
     callees = callee_sets(text)
+    ranges = intrinsic_ranges(text)
     tags = declaration_tags(text)
     abi = DataLayout(text, {"%" + name: body for name, body in parse_types(text)})
     widths = {space: size for space, (size, _) in abi.pointers.items()} if abi.available else {}
@@ -1482,18 +1563,19 @@ def iter_functions(text, *, asm_rules=None):
             blocks = parse_fn_body(body, triple, callees, abi=abi)
             for _, block in blocks:
                 for ins in block:
+                    if ranges and ins.get("callee") in ranges:
+                        ins.setdefault("call_ranges", []).extend(ranges[ins["callee"]])
                     if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
                         if ins.get("addrspace"):
                             ins["byte_offset"] = None
                             continue
                         ins["byte_offset"] = abi.fixed_gep(ins["elem"], ins["steps"])
-                        if (ins["byte_offset"] is None and len(ins["steps"]) == 1
-                                and ins["steps"][0][1].startswith("%") and abi.index_bits == 64
-                                and re.fullmatch(r"i[1-9]\d*", ins["steps"][0][0])
-                                and int(ins["steps"][0][0][1:]) <= 64
-                                and abi.pointers[0][0] == 64 and 0 not in abi.non_integral
-                                and (shape := abi.layout(ins["elem"])) and shape["size_bits"] % 8 == 0):
-                            ins["stride_bytes"] = shape["size_bits"] // 8
+                        if (ins["byte_offset"] is None
+                                and (path := abi.indexed_gep(ins["elem"], ins["steps"]))):
+                            if len(ins["steps"]) == 1:
+                                ins["stride_bytes"] = path[0]
+                            else:
+                                ins["indexed"] = list(path)
                     if ins["op"] == "icmp" and (ptr := PTR_TYPE.fullmatch(ins["ty"])):
                         space = int(ptr[1] or 0)
                         if not integral_pointer(abi, space):
@@ -1579,8 +1661,8 @@ def canon_fn(fn):
 
 def canon_insn(ins, norm):
     op = ins.get("op")
-    if ("pointer_bits" in ins or "stride_bytes" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
-            or (op == "extractvalue" and "idx" in ins)):
+    if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
+            or "call_ranges" in ins or (op == "extractvalue" and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)
@@ -1726,9 +1808,18 @@ def lean_site(site):
     return "{ " + ", ".join(fields) + " }"
 
 
+def lean_arg(value, ty):
+    """A call argument. The evaluator reads all 64 bits of a literal, so a
+    negative one is written as the word of its declared width."""
+    bits = int(iw(ty))
+    if bits <= 64 and re.fullmatch(r"-?\d+", value):
+        value = str(int(value) % (1 << bits))
+    return lean_val(value, bits)
+
+
 def lean_asm_call(ins):
     site = ins["site"]
-    args = [lean_val(value, iw(read_ty(operand, 0)[0]))
+    args = [lean_arg(value, read_ty(operand, 0)[0])
             for value, operand in zip(ins["args"], site["operands"])]
     ty = strip_attrs(site["signature"])
     if ty.startswith("{") and ty.endswith("}"):
@@ -1744,9 +1835,18 @@ def lean_call(ins):
         callee = f"Callee.indirect {lean_val(ins['operand'])}"
     else:
         callee = f"Callee.fn {json.dumps(ins['callee'])}"
-    args = lean_list(lean_val(a) for a in ins["args"])
-    ret = "none" if ins["op"] == "callbr" else "some (Ty.i 64)"
+    args = lean_list(map(lean_arg, ins["args"], ins["arg_tys"]))
+    # Void, pointer and aggregate returns keep the one-word default.
+    ret = "none" if ins["op"] == "callbr" else "some " + lean_ty(ins.get("ret_ty", "i64"))
     return f"{{ callee := {callee}, args := {args}, ret := {ret} }}"
+
+
+# `lean_ty` sizes only these. Every other type would become an 8-byte pointer.
+SIZED = r"(?:i[1-9]\d*|ptr)"
+SIZED_ACCESS = re.compile(
+    rf"(?:load|store)(?:\s+(?:atomic|volatile))*\s+{SIZED}(?![\w(]|\s+addrspace\b)")
+# No emitted instruction defines this register, so reading it has no result.
+UNSIZED = '(Val.reg "<unsized>")'
 
 
 def emit_insn(ins, entry_slot=None):
@@ -1781,6 +1881,12 @@ def emit_insn(ins, entry_slot=None):
         if op == "trunc" and ins.get("flags"):
             flags = ", ".join(f"{k} := true" for k in ("nsw", "nuw") if ins["flags"].get(k))
             body += f" {{ {flags} }}"
+    elif op in ("load", "store") and not SIZED_ACCESS.match(ins.get("raw", "")):
+        body = (f"Instr.load (Ty.i 8) {UNSIZED} 0" if op == "load"
+                else f"Instr.store (Ty.i 8) {UNSIZED} {UNSIZED} 0")
+    elif (op == "gep" and not {"byte_offset", "stride_bytes"} & ins.keys()
+          and not re.fullmatch(SIZED, ins.get("elem", ""))):
+        body = f"Instr.gep (Ty.i 8) {UNSIZED} []"
     elif "pointer_bits" in ins:
         # The scalar evaluator represents integral pointers as packed words.
         src, dst = (int(iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))
@@ -1793,7 +1899,15 @@ def emit_insn(ins, entry_slot=None):
     elif op == "gep" and "byte_offset" in ins:
         # An unresolved aggregate is not a pointer-sized stride.
         offset = ins["byte_offset"]
-        if offset is None:
+        if offset is None and "indexed" in ins:
+            # A byte-array source element scales the register index by the
+            # stride. The second index then adds the constant displacement.
+            stride, offset = ins["indexed"]
+            ty, idx = next(step for step in ins["steps"] if step[1].startswith("%"))
+            body = (f"Instr.gep (Ty.arr {stride} (Ty.i 8)) {lean_val(ins['base'])} "
+                    f"[{{ ty := {lean_ty(ty)}, value := {lean_val(idx, iw(ty))} }}, "
+                    f"{{ ty := Ty.i 64, value := Val.int 64 {offset} }}]")
+        elif offset is None:
             body = 'Instr.extram "unresolved aggregate" 0 Val.undef Val.undef'
         else:
             body = (f"Instr.gep (Ty.i 8) {lean_val(ins['base'])} "

@@ -3,13 +3,20 @@
 A declarative pack names the actions: `acquire` adds one to a counter,
 `release` subtracts one and `requires` needs it to be positive. Nesting is
 allowed. Other constant additions to a global counter declared by the pack
-are weighted actions; any other uncovered write to it leaves no summary. For every function the search proposes an entry requirement, a peak,
+are weighted actions; any other uncovered write to it leaves no summary. So does
+an LLVM instruction other than a load that names such a counter, since it may
+write it or let its address escape, and an assembly template that spells the
+counter's symbol. Writes through a pointer obtained elsewhere
+remain part of the premise below. For every function the search proposes an entry requirement, a peak,
 the alternative net changes and the net heights of each block. Lean checks
 all of them on the projected call graph (`Solver.Resource.check`).
 
 Indirect calls, unmatched assembly and functions without a definition in the
-snapshot are assumed not to change the counter. That assumption and the
-correspondence between IR and execution remain premises of the theorem.
+snapshot are assumed not to change the counter. The kinds are recorded
+separately (`indirect`, `assembly`, `undefined`) and propagated through the
+call graph, so the statistics can name the largest premise to discharge. That
+assumption and the correspondence between IR and execution remain premises
+of the theorem.
 Rules with exclusions, conditional acquisition or per-object names are not
 counters; functions using them, and their callers, receive no summary.
 
@@ -84,6 +91,31 @@ def update(site, selector, bound, flags):
     return None
 
 
+def exposes(line, names):
+    """A non-assembly instruction, other than a load, naming one of the globals."""
+    line = line.strip()
+    if line.startswith((";", "#")) or extract.INLINE_ASM.search(line):
+        return False
+    if re.match(rf"(?:%{extract.SYMBOL}\s*=\s*)?load\s", line):
+        return False
+    return any(names_global(line, n) for n in names)
+
+
+def names_global(text, name):
+    """LLVM spells one global as @g or @"g", with hex escapes inside quotes."""
+    return any(name == re.sub(r"\\(\\|[0-9a-fA-F]{2})",
+                              lambda m: "\\" if m[1] == "\\" else chr(int(m[1], 16)),
+                              symbol.strip('"'))
+               for symbol in re.findall(rf"@({extract.SYMBOL})", text))
+
+
+def template_names(site, names):
+    """The assembler text itself spells one of the symbols, so the instruction
+    may access it without any operand. `$` before a name is an operand prefix."""
+    text = extract.asm_text(site)
+    return any(re.search(rf"(?<![\w.]){re.escape(n)}(?![\w.$])", text) for n in names)
+
+
 def scan(unit, path, rules, resource, flags=0):
     """Keep the control flow, the ordered counter actions and the direct calls."""
     bound = counters(rules, resource)
@@ -92,11 +124,16 @@ def scan(unit, path, rules, resource, flags=0):
         if not name:
             raise ValueError(f"unrecognized definition in {unit}")
         row = dict(unit=unit, name=name, blocks=None, reason=None, open=False,
+                   assumptions=set(),
                    local=bool(re.match(r"define\s+(?:internal|private)\s", fn["header"])))
         labels = {label: i for i, (label, _) in enumerate(fn["blocks"])}
         cfg = flow.cfg_of_fn(fn)
         if not labels or len(labels) != cfg["n"]:
             row["reason"] = "unsupported control flow"
+            yield row
+            continue
+        if any(exposes(line, bound) for line in fn["body"]):
+            row["reason"] = "unmodeled counter update"
             yield row
             continue
         blocks = []
@@ -118,11 +155,15 @@ def scan(unit, path, rules, resource, flags=0):
                     selector = extract.asm_selector(ins["site"])
                 elif ins["op"] in ("call", "callbr"):
                     if ins["indirect"]:
+                        row["assumptions"].add("indirect")
                         row["open"] = True
                         continue
                     selector = ("calls", ins["callee"])
                 else:
                     continue
+                if "site" in ins and template_names(ins["site"], bound):
+                    row["reason"] = "unmodeled counter update"
+                    break
                 rule = summary.lookup(selector, rules)
                 if rule is not None:
                     found = effects_of(rule, resource)
@@ -131,13 +172,14 @@ def scan(unit, path, rules, resource, flags=0):
                         break
                     acts += [(a, 1) for a in found]
                 elif "site" in ins:
-                    if any(o.endswith(" @" + n) for o in ins["site"]["operands"] for n in bound):
+                    if any(names_global(o, n) for o in ins["site"]["operands"] for n in bound):
                         found = update(ins["site"], selector, bound, flags)
                         if found is None:
                             row["reason"] = "unmodeled counter update"
                             break
                         acts += found
                     else:
+                        row["assumptions"].add("assembly")
                         row["open"] = True
                 else:
                     acts.append(("call", ins["callee"]))
@@ -174,6 +216,7 @@ def resolve(rows):
                 if j is None:
                     found = public.get(callee, [])
                     if not found:
+                        row["assumptions"].add("undefined")
                         row["open"] = True
                         continue
                     j = found[0]
@@ -195,7 +238,8 @@ def choice(name, found):
     """A function which calls any one of several definitions and returns."""
     arms = [dict(acts=[("call", j)], succ=[], ret=True) for j in found]
     entry = dict(acts=[], succ=list(range(1, len(found) + 1)), ret=False)
-    return dict(unit="*", name=name, blocks=[entry, *arms], reason=None, open=False, local=False)
+    return dict(unit="*", name=name, blocks=[entry, *arms], reason=None, open=False,
+                assumptions=set(), local=False)
 
 
 def explore(blocks, summaries, limit):
@@ -258,16 +302,18 @@ def infer(rows, graph, limit):
                 summaries.pop(i, None)
             else:
                 rows[i]["summary"] = summaries[i]
-                rows[i]["open"] |= any(rows[j]["open"] for j in graph[i])
+                rows[i]["assumptions"] |= set().union(
+                    *(rows[j]["assumptions"] for j in graph[i]), set())
+                rows[i]["open"] = bool(rows[i]["assumptions"])
                 rows[i]["active"] = any(
                     kind != "call" or rows[j].get("active")
                     for block in rows[i]["blocks"] for kind, j in block["acts"])
         if not bad:
             # A member of a cycle is active when any member is.
             active = any(rows[i]["active"] for i in members)
-            opened = any(rows[i]["open"] for i in members)
+            assumed = set().union(*(rows[i]["assumptions"] for i in members), set())
             for i in members:
-                rows[i].update(active=active, open=opened)
+                rows[i].update(active=active, open=bool(assumed), assumptions=set(assumed))
 
 
 def category(row):
@@ -287,27 +333,33 @@ def ints(values):
     return "[" + ", ".join(map(integer, values)) + "]"
 
 
-def render(rows, keys):
+def render_fn(row, keys):
     def act(kind, callee):
         if kind == "need":
             return ".need"
         return f".{kind} {keys[callee] if kind == 'call' else callee}"
 
-    def body(i):
-        row = rows[i]
-        req, peak, deltas = row["summary"]
-        blocks = ", ".join(
-            f'⟨[{", ".join(act(*a) for a in b["acts"])}], {b["succ"]}, '
-            f'{str(b["ret"]).lower()}, {ints(h)}⟩'
-            for b, h in zip(row["blocks"], row["heights"]))
-        return f"⟨⟨{req}, {peak}, {ints(deltas)}⟩, [{blocks}]⟩"
+    req, peak, deltas = row["summary"]
+    blocks = ", ".join(
+        f'⟨[{", ".join(act(*a) for a in b["acts"])}], {b["succ"]}, '
+        f'{str(b["ret"]).lower()}, {ints(h)}⟩'
+        for b, h in zip(row["blocks"], row["heights"]))
+    return f"⟨⟨{req}, {peak}, {ints(deltas)}⟩, [{blocks}]⟩"
 
+
+def handler(row):
+    """`Resource.Nested.balanced` on a summary with an entry block."""
+    req, _, deltas = row["summary"]
+    return bool(row["blocks"]) and req == 0 and all(d == 0 for d in deltas)
+
+
+def render(rows, keys):
     order = list(keys)
     parts, proofs = [], []
 
     def tree(lo, hi):
         if hi - lo == 1:
-            return f"(.leaf {lo} {body(order[lo])})"
+            return f"(.leaf {lo} {render_fn(rows[order[lo]], keys)})"
         mid = (lo + hi) // 2
         return f"(.fork {mid} {tree(lo, mid)}\n{tree(mid, hi)})"
 
@@ -315,23 +367,42 @@ def render(rows, keys):
         if hi - lo <= 64:
             parts.append(f"def part{lo} : Tree := {tree(lo, hi)}")
             proofs.append(f"theorem pass{lo} : checkPart graph part{lo} = true := by decide +kernel")
-            return f"part{lo}", f"pass{lo}"
+            found = [k for k in range(lo, hi) if handler(rows[order[k]])]
+            parts.append(f"def handlers{lo} : List Nat := {found}")
+            proofs.append(f"theorem admit{lo} : handlers{lo}.all (Nested.admits graph) = true := "
+                          "by decide +kernel")
+            return f"part{lo}", f"pass{lo}", f"handlers{lo}", f"admit{lo}"
         mid = (lo + hi) // 2
-        a, ha = split(lo, mid)
-        b, hb = split(mid, hi)
-        return f"(.fork {mid} {a} {b})", f"(combine {mid} {ha} {hb})"
+        a, ha, x, hx = split(lo, mid)
+        b, hb, y, hy = split(mid, hi)
+        return (f"(.fork {mid} {a} {b})", f"(combine {mid} {ha} {hb})",
+                f"({x} ++ {y})", f"(Nested.admitsAppend {hx} {hy})")
 
-    graph, proof = split(0, len(order))
+    graph, proof, handlers, admitted = split(0, len(order))
     return "\n".join(["""import Solver.Resource.FlowLift
+import Solver.Resource.Nested
 import Solver.AxiomGate
 open Solver.Resource
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0""", *parts, f"def graph : Tree := {graph}", *proofs,
         f"theorem checked : check graph = true := {proof}",
-        "theorem replay (f : Nat) : Verified graph f := verified checked f", """
+        "theorem replay (f : Nat) : Verified graph f := verified checked f",
+        f"def handlers : List Nat := {handlers}",
+        f"theorem admitted : handlers.all (Nested.admits graph) = true := {admitted}", """
+theorem handlersStart (g : Nat) (m : g ∈ handlers) : ∃ G B, Nested.Handler graph g G B :=
+  Nested.admits_handler (List.all_eq_true.mp admitted g m)
+
+/- Which functions a machine starts as handlers is the premise `allowed`. -/
+theorem nestedReplay (allowed : Nat → Prop) (f c₀ : Nat) (F : Fn) (B : Block)
+    (found : graph.lookup f = some F) (first : F.blocks[0]? = some B) (req : F.sum.req ≤ c₀)
+    (k : List State) (run : Nested.Steps graph allowed [initial f B c₀] k) :
+    Nested.Safe graph f F B c₀ k :=
+  Nested.sound checked found first req run
+
 run_meta do
-  unless Klean.constantOk (← Lean.getEnv) ``replay do
-    throwError "resource summary audit failed"
+  for name in [``replay, ``handlersStart, ``nestedReplay] do
+    unless Klean.constantOk (← Lean.getEnv) name do
+      throwError "resource summary audit failed: {name}"
 """])
 
 
@@ -388,19 +459,27 @@ def main():
     roots = {name: [r.get("summary", [None])[0] for r in defined if r["name"] == name]
              for name in args.root}
     rejected = sorted(name for name, reqs in roots.items() if reqs != [0])
+    by_kind = Counter(kind for r in certified for kind in r["assumptions"])
+    active_by_kind = Counter(kind for r in active for kind in r["assumptions"])
     stats = dict(
         resource=resource, flag_mask=args.flag_mask, functions=len(defined), summarized=len(certified),
         active=len(active), preserving=len(certified) - len(active),
         active_categories=dict(Counter(map(category, active))),
         without_assumed_callees=sum(not r["open"] for r in certified),
         active_without_assumed_callees=sum(not r["open"] for r in active),
+        assumed_callees_by_kind=dict(sorted(by_kind.items())),
+        active_assumed_callees_by_kind=dict(sorted(active_by_kind.items())),
+        largest_assumed_premise=max(
+            ((kind, count) for kind, count in by_kind.items()), key=lambda kv: (kv[1], kv[0]),
+            default=None),
         unsummarized=dict(Counter(r["reason"] for r in defined if "summary" not in r)),
         rejected_roots=rejected, replayed=not args.propose_only)
     if args.json:
         listing = [dict(key=k, unit=rows[i]["unit"], name=rows[i]["name"],
                         req=rows[i]["summary"][0], peak=rows[i]["summary"][1],
-                        deltas=rows[i]["summary"][2], active=rows[i]["active"],
-                        assumed_callees=rows[i]["open"])
+                        deltas=rows[i]["summary"][2],                         active=rows[i]["active"],
+                        assumed_callees=rows[i]["open"],
+                        assumptions=sorted(rows[i]["assumptions"]))
                    for i, k in keys.items() if rows[i]["unit"] != "*"]
         args.json.write_text(json.dumps(dict(stats=stats, functions=listing), indent=1))
     print(json.dumps(stats))

@@ -8,6 +8,7 @@ import Solver.Machine.Memory.Progress
 import Solver.Machine.Memory.Lock
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
+import Solver.EndToEnd.PagedBlock
 import Solver.AxiomGate
 import Solver.Flow
 import Solver.Flow.Projection
@@ -36,6 +37,7 @@ import Solver.Lifecycle.Protocol
 import Solver.Lifecycle.Drain
 import Solver.Isa
 import Solver.Certificate.TestByte
+import Solver.Certificate.LockCmpxchg
 import Solver.Tactics.BitArith
 import Solver.Tactics.NonVacuity
 import Solver.Tactics.Steps

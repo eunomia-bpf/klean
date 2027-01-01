@@ -125,6 +125,94 @@ entry:
 }
 """
 
+    _borrow = """
+define hidden i32 @invoke(ptr %record) {
+entry:
+  %addr = getelementptr i8, ptr %record, i64 8
+  %fn = load ptr, ptr %addr
+  %result = call i32 %fn()
+  ret i32 %result
+}
+"""
+    _owner = """
+declare hidden i32 @invoke(ptr)
+declare void @other()
+define internal i32 @callback() {
+entry:
+  ret i32 7
+}
+define i32 @outer(i1 %choose) {
+entry:
+  %frame = alloca [16 x i8], align 8
+  %cell = getelementptr [16 x i8], ptr %frame, i64 0, i64 8
+  store ptr @callback, ptr %cell
+  call void @other()
+  store i64 0, ptr %frame
+  %value = call i32 @invoke(ptr %frame)
+  ret i32 %value
+}
+"""
+
+    def test_borrowed_field_across_call(self):
+        report, stats = self._run_scc({"a.ll": self._header + self._borrow,
+                                       "b.ll": self._header + self._owner}, replay=True)
+        self.assertEqual(stats["callback_sites"], 1)
+        rows = report["rows"]
+        site, = next(r["sites"] for r in rows if r["name"] == "invoke")
+        self.assertEqual([rows[i]["name"] for i in site["targets"]], ["callback"])
+        witness, = site["callback_inputs"]
+        self.assertEqual((witness["offset"], witness["extent"], witness["writes"]), (8, 16, [[0, 8]]))
+
+    def test_unknown_borrow_stays_open(self):
+        owner = self._owner
+        for change in [
+            owner.replace("store i64", "store i128"),
+            owner.replace("store i64 0", "store ptr %cell"),
+            owner.replace("call void @other()", "call void @other(ptr %frame)").replace(
+                "declare void @other()", "declare void @other(ptr)"),
+            owner.replace("  store ptr", "  br i1 %choose, label %init, label %join\ninit:\n  store ptr")
+                 .replace("  call void", "  br label %join\njoin:\n  call void"),
+            owner.replace("i64 8", "i64 7"),
+            owner.replace("i32 @callback()", "i64 @callback()").replace("ret i32 7", "ret i64 7"),
+            owner + "@escaped = global ptr @invoke\n",
+            owner.replace("store ptr @callback, ptr %cell", ""),
+        ]:
+            with self.subTest(ir=change):
+                _, stats = self._run_scc({"a.ll": self._header + self._borrow,
+                                          "b.ll": self._header + change})
+                self.assertEqual(stats["resolved_indirect"], 0)
+
+    def test_all_incoming_arguments_are_required(self):
+        ir = self._header + """
+define internal i32 @apply(ptr %fn) {
+entry:
+  %result = call i32 %fn()
+  ret i32 %result
+}
+define i32 @first() {
+entry:
+  ret i32 1
+}
+define i32 @second() {
+entry:
+  ret i32 2
+}
+define i32 @both(ptr %unknown) {
+entry:
+  %a = call i32 @apply(ptr @first)
+  %b = call i32 @apply(ptr @second)
+  ret i32 %b
+}
+"""
+        report, stats = self._run_scc({"args.ll": ir}, replay=True)
+        self.assertEqual(stats["callback_sites"], 1)
+        rows = report["rows"]
+        self.assertEqual([rows[i]["name"] for i in rows[0]["sites"][0]["initial"]], ["first", "second"])
+        for changed in [ir.replace("ptr @second", "ptr %unknown"), ir.replace("internal ", ""),
+                        ir.replace("ptr %fn)", "ptr inreg %fn)")]:
+            _, stats = self._run_scc({"args.ll": changed})
+            self.assertEqual(stats["resolved_indirect"], 0)
+
     def test_external_table_binds_in_the_defining_unit(self):
         units = {"a.ll": self._consumer, "b.ll": self._producer}
         for flags in [(), ("--memory",), ("--dispatch",)]:
@@ -137,6 +225,54 @@ entry:
                                  [("b.ll", "callback"), ("b.ll", "other")])
                 self.assertIn("write", caller["effects"])
                 self.assertEqual(site["imported_tables"][0]["table"], "@ops")
+
+    def test_gep_payload_after_table_call(self):
+        # Keep the computed slot across the call. The emitted SSA first
+        # scales the record index, then adds the nonzero field offset.
+        caller = self._consumer.replace("@caller(i64 %i)", "@caller(i64 %i, ptr %out, ptr %table.slot)")
+        caller = caller.replace("  ret i32 %r", """  store ptr %slot, ptr %out
+  store i32 %r, ptr %table.slot
+  ret i32 %r""")
+        for value in ("2", "poison"):
+            producer = self._producer.replace("ret i32 2", "ret i32 " + value)
+            report, _ = self._run_scc({"a.ll": caller, "b.ll": producer}, "--memory", replay=True)
+            row = next(r for r in report["rows"] if r["name"] == "caller")
+            site, = row["sites"]
+            self.assertEqual((site["index"], len(site["targets"])), (2, 2))
+            if value == "poison":
+                self.assertNotIn("return_stores", row)
+            else:
+                self.assertTrue(row["return_stores"]["relevant"])
+                self.assertTrue({"slot", "table.slot.", "r"} <= set(row["return_stores"]["sources"]))
+
+    def test_quoted_table_gep_keeps_existing_replay(self):
+        extra = '  %"aux slot" = getelementptr [2 x %record], ptr @ops, i64 0, i64 %i, i32 1\n'
+        caller = self._consumer.replace("  %slot =", extra + "  %slot =")
+        report, _ = self._run_scc({"a.ll": caller, "b.ll": self._producer}, "--memory", replay=True)
+        row = next(r for r in report["rows"] if r["name"] == "caller")
+        self.assertIn('"aux slot"', row["return_stores"]["sources"])
+
+    def test_gep_returned_to_store(self):
+        source = self._header + """
+define internal ptr @offset(ptr %p, i32 %i) {
+entry:
+  %q = getelementptr i8, ptr %p, i32 %i
+  ret ptr %q
+}
+define void @save(ptr %p, i32 %i, ptr %out) {
+entry:
+  %r = call ptr @offset(ptr %p, i32 %i)
+  store ptr %r, ptr %out
+  ret void
+}
+"""
+        for index in ("%i", "poison"):
+            unit = source.replace("ptr %p, i32 %i\n", "ptr %p, i32 " + index + "\n")
+            report, _ = self._run_scc({"offset.ll": unit}, "--memory", replay=True)
+            rows = {r["name"]: r for r in report["rows"]}
+            self.assertIn("definition_sha256", rows["offset"])
+            self.assertEqual("return_stores" in rows["save"], index == "%i")
+            self.assertNotIn("defined_stores", rows["save"])
 
     def test_external_table_preserves_distinct_targets_through_select(self):
         consumer = self._consumer.replace("%r = call i32 %fn()", """%c = icmp eq i64 %i, 0

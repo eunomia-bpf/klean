@@ -22,13 +22,20 @@ class ImportedTarget:
 
 
 @dataclass(frozen=True)
+class CallbackTarget:
+    """A function address interpreted in the unit supplying the argument."""
+    unit: str
+    name: str
+
+
+@dataclass(frozen=True)
 class Targets:
     """Keep distinct initializer paths even when they name the same function.
 
     A path is (global, index, ...), or () for a bare function reference.
     Set union makes a repeated load of the same slot idempotent at CFG joins.
     """
-    entries: frozenset[tuple[tuple, str | ImportedTarget]]
+    entries: frozenset[tuple[tuple, str | ImportedTarget | CallbackTarget]]
     updates: frozenset = frozenset()
     needs_ownership: bool = False
 
@@ -93,11 +100,6 @@ def _globals(text):
     for line in text.splitlines():
         if line.startswith("@") and (m := _GLOBAL_DEF_RE.match(line)):
             yield m, _prefix_tokens(m[2])
-
-
-def non_local_globals(text):
-    """Return global symbol names with non-local definitions in one LLVM IR unit."""
-    return {m[1] for m, tokens in _globals(text) if not tokens & (LOCAL_LINKAGES | {"external"})}
 
 
 @dataclass

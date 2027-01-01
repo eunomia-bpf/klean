@@ -1,0 +1,144 @@
+"""Call trees bound by the whole-build sweep, checked by the Lean kernel."""
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from hashlib import sha1
+from io import StringIO
+from pathlib import Path
+from urllib.parse import quote
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "usecases/linux/scripts"))
+import callees
+
+HEADER = """
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+"""
+
+CALLER = HEADER + """
+declare void @leaf()
+declare void @store(ptr)
+declare void @replaceable()
+declare void @outside()
+
+define void @chain() {
+entry:
+  call void @middle()
+  ret void
+}
+
+define internal void @middle() {
+entry:
+  call void @leaf()
+  ret void
+}
+
+define void @again() {
+entry:
+  call void @again()
+  ret void
+}
+
+define void @writes(ptr %p) {
+entry:
+  call void @store(ptr %p)
+  ret void
+}
+
+define void @weak_target() {
+entry:
+  call void @replaceable()
+  ret void
+}
+
+define void @unbound() {
+entry:
+  call void @outside()
+  ret void
+}
+"""
+
+CALLEE = HEADER + """
+define void @leaf() {
+entry:
+  ret void
+}
+
+define void @store(ptr %p) {
+entry:
+  store i32 0, ptr %p
+  ret void
+}
+
+define weak void @replaceable() {
+entry:
+  ret void
+}
+"""
+
+
+def build(root, linked):
+    """Two units. Only the members of vmlinux.a can bind across units."""
+    entries, inventory = [], {}
+    (root / "ir").mkdir()
+    for name, source in (("a", CALLER), ("b", CALLEE)):
+        unit = str(root / f"{name}.c")
+        entry = dict(directory=str(root), file=unit, command=f"cc -c -o {name}.o {name}.c")
+        entries.append(entry)
+        (root / f"{name}.o").write_bytes(b"")
+        Path(callees.extract.ll_path(root / "ir", entry)).write_text(source)
+        for fn in callees.extract.iter_functions(source):
+            digest = sha1(callees.extract.canon_fn(fn).encode()).hexdigest()[:16]
+            inventory[quote(fn["name"], safe="$") + "@" + unit] = digest
+    (root / "compile_commands.json").write_text(json.dumps(entries))
+    if linked:
+        subprocess.run(["ar", "rcST", "vmlinux.a", *linked], cwd=root, check=True)
+    return dict(function_hashes=inventory, functions_extracted=len(inventory))
+
+
+class Callees(unittest.TestCase):
+    def run_replay(self, linked):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inventory = build(root, linked)
+            report = callees.replay(root, root, ROOT / "tests/extractor/preempt.toml",
+                                    root / "lock", inventory)
+            rows = (root / "read-only-callees.jsonl").read_text().splitlines()
+            return report, {row["name"]: len(row["callees"]) for row in map(json.loads, rows)}
+
+    def test_closed_trees(self):
+        report, rows = self.run_replay(["a.o", "b.o"])
+        self.assertEqual(rows, {"again": 0, "chain": 2, "middle": 1})
+        self.assertEqual(report["tiers"]["ClosedForProperty"], 3)
+
+    def test_unlinked_units_do_not_bind(self):
+        _, rows = self.run_replay(None)
+        self.assertEqual(rows, {"again": 0})
+        _, rows = self.run_replay(["a.o"])
+        self.assertEqual(rows, {"again": 0})
+
+    def test_kernel_rejects_a_storing_callee(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            inventory = build(root, ["a.o", "b.o"])
+            functions = callees.collect(root, root, ROOT / "tests/extractor/preempt.toml",
+                                        inventory["function_hashes"])
+            a, b = str(root / "a.c"), str(root / "b.c")
+            keys = {(a, "writes"), (b, "store")}
+            # The search emits no definition for a storing body. Supply it.
+            store = next(fn for fn in callees.extract.iter_functions(CALLEE)
+                         if fn["name"] == "store")
+            out = StringIO()
+            callees.extract.emit_lean_fn(out, store)
+            functions[b, "store"].update(definition=out.getvalue().partition("\ndef asmSites_")[0],
+                                         symbol=callees.extract.lean_symbol("store"))
+            forged = {(a, "writes"): {"store": (b, "store")}, (b, "store"): {}}
+            with (root / "lock").open("a") as guard:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    callees.check(callees.render(0, keys, functions, forged), 1, guard)
+
+
+if __name__ == "__main__":
+    unittest.main()

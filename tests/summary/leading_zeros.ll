@@ -1,6 +1,7 @@
 target datalayout = "e-p:64:64"
 
 declare i8 @llvm.ctlz.i8(i8, i1 immarg)
+declare i16 @llvm.ctlz.i16(i16, i1 immarg)
 
 define internal i8 @leading_count(i8 %x) {
 entry:
@@ -30,4 +31,11 @@ entry:
   %small = and i8 %x, 15
   %count = call i8 @llvm.ctlz.i8(i8 %small, i1 false)
   ret i8 %count
+}
+
+define internal i16 @leading_count_i16(i1 %at256) {
+entry:
+  %value = select i1 %at256, i16 256, i16 255
+  %count = call i16 @llvm.ctlz.i16(i16 %value, i1 true)
+  ret i16 %count
 }

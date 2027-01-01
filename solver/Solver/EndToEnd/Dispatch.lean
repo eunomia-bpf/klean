@@ -4,8 +4,8 @@ import Solver.Llvm.Summary
 
 /-! Definite scalar registers at branch and switch dispatch. A certificate
 supplies sparse block entry sets. Every edge must establish the destination
-set, including back edges. Untracked results, including those of calls, kill
-any older binding. -/
+set, including back edges. Untracked results, including those of external
+calls, kill any older binding. -/
 namespace Solver.EndToEnd.Dispatch
 open Solver.Core Solver.Machine Klean.Llvm Klean.Llvm.Effect
 
@@ -20,15 +20,50 @@ def known (xs : Names) : Val → Bool
   | .int .. | .null | .glob _ => true
   | _ => false
 
+/-- A shift by a literal below the width, without wrap or exact flags, yields
+a word for every left operand. -/
+def shiftInRange (op : BinOp) (fl : Flags) (m : Nat) (b : Val) : Bool :=
+  (op == .shl || op == .lshr || op == .ashr) && !fl.nsw && !fl.nuw && !fl.exact &&
+    match cval [] m b with
+    | some y => decide (y < m)
+    | none => false
+
+private theorem shift_total {op : BinOp} {fl : Flags} {m x y : Nat} {b : Val} {r : Rt}
+    (ok : shiftInRange op fl m b = true) (read : evalVal r m b = some y) :
+    evalBinop op fl m x y ≠ none := by
+  simp only [shiftInRange, Bool.and_eq_true, Bool.not_eq_true'] at ok
+  obtain ⟨⟨⟨⟨kind, nsw⟩, nuw⟩, exact⟩, amount⟩ := ok
+  split at amount
+  · rename_i c literal
+    have same := evalVal_of_cval [] r m (by simp [AgreeAt]) b c literal
+    rw [read] at same
+    cases same
+    have below : y < m := of_decide_eq_true amount
+    have low : y % 2 ^ m = y :=
+      Nat.mod_eq_of_lt (Nat.lt_trans below Nat.lt_two_pow_self)
+    have inRange : ¬ m ≤ y := Nat.not_le.mpr below
+    cases op <;> first
+      | (exfalso; revert kind; decide)
+      | simp [evalBinop, low, inRange, nsw, nuw, exact]
+  · cases amount
+
 def produces (xs : Names) (reads : Bool) : Instr → Bool
   | .icmp _ _ a b => known xs a && known xs b
-  | i@(.binop _ _ _ a b) => instrSafe [] i && known xs a && known xs b
+  | i@(.binop op fl w a b) =>
+    (instrSafe [] i || shiftInRange op fl (if w == 0 then 32 else w) b) &&
+      known xs a && known xs b
   | .select c _ a b => known xs c && known xs a && known xs b
   | .zext _ _ a nneg => !nneg && known xs a
   | .sext _ _ a => known xs a
   | .trunc _ _ a fl => !fl.nsw && !fl.nuw && known xs a
   | .freeze .. => true
+  | .gep _ base steps => known xs base && steps.all fun s => known xs s.value
+  | .alloca .. => true
   | .load .. => reads
+  | .call a =>
+    match scalarCall a with
+    | some (op, _) => op.preservesWords && a.args.all (known xs)
+    | none => false
   | _ => false
 
 def advance (reads : Bool) (xs : Names) (st : Stmt) : Names :=
@@ -78,6 +113,36 @@ private theorem keep {name : Option String} {i : Instr} {m : String}
       | simp only [Option.some.injEq, Option.bind_eq_some_iff] at step
     all_goals first | rfl | exact bind _
 
+private theorem words {α : Type} {f : α → Option Scalar} {l : List α} {out : List Scalar}
+    (all : ∀ a ∈ l, ∃ v, f a = some (.word v)) (h : l.mapM f = some out) :
+    ∃ ws : List Word, out = ws.map Scalar.word := by
+  induction l generalizing out with
+  | nil => exact ⟨[], by simpa using h.symm⟩
+  | cons a l ih =>
+    obtain ⟨v, hv⟩ := all a List.mem_cons_self
+    simp only [List.mapM_cons, hv, Option.bind_eq_bind, Option.bind_some,
+      Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at h
+    obtain ⟨rest, hr, rfl⟩ := h
+    obtain ⟨ws, rfl⟩ := ih (fun b mem => all b (List.mem_cons_of_mem _ mem)) hr
+    exact ⟨v :: ws, rfl⟩
+
+/-- A tracked scalar call binds a word on success. Its value comes from the
+internal evaluator, so this needs no assumption about external returns. -/
+theorem scalarResult {a : Call} {n : String}
+    (h : holds r xs) (ok : produces xs reads (.call a) = true)
+    (step : applyInstr r (some n) (.call a) = some t) : ∃ v, t.get n = some (.word v) := by
+  cases sc : scalarCall a with
+  | none => simp [produces, sc] at ok
+  | some pair =>
+    obtain ⟨op, w⟩ := pair
+    simp only [produces, sc, Bool.and_eq_true] at ok
+    simp only [applyInstr, sc, Option.bind_eq_bind, Option.bind_eq_some_iff,
+      Option.pure_def, Option.some.injEq] at step
+    obtain ⟨args, inputs, v, run, rfl⟩ := step
+    obtain ⟨ws, rfl⟩ := words (fun a mem => value h (List.all_eq_true.mp ok.2 a mem) w) inputs
+    obtain ⟨x, rfl⟩ := ScalarOp.word_of_eval ok.1 run
+    exact ⟨x, by simp [Rt.bindResult, Rt.set, Rt.get]⟩
+
 private theorem result {i : Instr} {n : String}
     (h : holds r xs) (ok : produces xs reads i = true)
     (load : ∀ ty p a, i = .load ty p a → ∃ v, t.get n = some (.word v))
@@ -87,14 +152,17 @@ private theorem result {i : Instr} {n : String}
   cases i <;> simp only [produces, Bool.and_eq_true, Bool.not_eq_true',
     Bool.false_eq_true] at ok
   case load => exact load _ _ _ rfl
+  case call => exact scalarResult (reads := reads) h ok step
   case binop op fl w a b =>
     let m := if w == 0 then 32 else w
     obtain ⟨x, hx⟩ := value h ok.1.2 m
     obtain ⟨y, hy⟩ := value h ok.2 m
     have vx : evalVal r m a = some x := by simp [evalVal, hx, Scalar.concrete]
     have vy : evalVal r m b = some y := by simp [evalVal, hy, Scalar.concrete]
-    have safe : evalBinop op fl m x y ≠ none :=
-      evalBinop_of_instrSafe [] r op fl w a b x y ok.1.1 (by simp [AgreeAt]) vx vy
+    have safe : evalBinop op fl m x y ≠ none := by
+      rcases (Bool.or_eq_true _ _).mp ok.1.1 with pure | shift
+      · exact evalBinop_of_instrSafe [] r op fl w a b x y pure (by simp [AgreeAt]) vx vy
+      · exact shift_total shift vy
     obtain ⟨v, hv⟩ := Option.ne_none_iff_exists'.mp safe
     have total : evalBinary op fl m (.word x) (.word y) = some (.word v) := by
       cases op <;> simp [evalBinary, deferred, hv]
@@ -117,6 +185,36 @@ private theorem result {i : Instr} {n : String}
       Option.pure_def, Option.some.injEq] at step
     subst t
     exact bind _
+  case gep elem base steps =>
+    obtain ⟨x, hx⟩ := value h ok.1 64
+    simp only [applyInstr, hx, Option.bind_eq_bind, Option.bind_some,
+      Option.bind_eq_some_iff] at step
+    obtain ⟨indices, read, step⟩ := step
+    obtain ⟨ws, rfl⟩ :=
+      words (fun s mem => value h (List.all_eq_true.mp ok.2 s mem) s.ty.bits) read
+    split at step
+    · rename_i poisoned
+      rcases (Bool.or_eq_true _ _).mp poisoned with poisonedBase | index
+      · cases poisonedBase
+      · obtain ⟨a, mem, eq⟩ := List.contains_iff_exists_mem_beq.mp index
+        cases a
+        · cases eq
+        · simp at mem
+    · simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at step
+      obtain ⟨_, _, _, _, rfl⟩ := step
+      exact bind _
+  case alloca elem count =>
+    cases count with
+    | none =>
+      simp only [applyInstr, Option.bind_eq_bind, Option.bind_some, Option.pure_def,
+        Option.some.injEq] at step
+      subst t
+      exact bind _
+    | some c =>
+      simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
+        Option.some.injEq] at step
+      obtain ⟨_, _, rfl⟩ := step
+      exact bind _
   case trunc fw tw a fl =>
     obtain ⟨x, hx⟩ := value h ok.2 fw
     simp [applyInstr, hx, evalTrunc, ok.1.1, ok.1.2] at step
@@ -211,16 +309,17 @@ private theorem continueBlock {f : Frame} {rest : List Stmt}
   · simp only [blockOK, body, List.all_cons, List.foldl_cons, Bool.and_eq_true] at ok
     exact Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr ⟨ok.1.1.2, ok.1.2⟩, ok.2⟩
 
-/-- A call writes at most its own result register. Nothing is assumed about
+/-- An external call writes at most its own result register. Nothing is assumed about
 the returned value or about memory, so the result stays untracked. -/
 private theorem returned {f : Frame} {name : Option String} {a : Call} {rest : List Stmt}
     (same : f.fn = fn) (h : holds f.rt xs) (ok : blockOK facts reads xs f.block = true)
     (body : f.block.body = ⟨name, .call a⟩ :: rest)
+    (external : (scalarCall a).isSome = false)
     (keeps : ∀ m, name ≠ some m → t.get m = f.rt.get m) :
     inv fn facts reads (resume f rest t) := by
   apply continueBlock same h ok body keeps
   · intro n _ good
-    simp [produces] at good
+    cases sc : scalarCall a <;> simp [produces, sc] at external good
   · intro _ _ f' g n ty ptr a' rest' hx _ hb
     cases hx
     rw [body] at hb
@@ -332,7 +431,8 @@ private theorem next_ok {f : Frame} (resolve : Resolve) (checked : check fn fact
         cases x <;> intro res <;> cases res <;> first | exact resumed | exact fun _ => trivial
       case call a =>
         have resumed (t : Rt) (keeps : ∀ m, name ≠ some m → t.get m = f.rt.get m) :
-            inv fn facts reads (resume f rest t) := returned same h ok body keeps
+            inv fn facts reads (resume f rest t) :=
+          returned same h ok body (Bool.eq_false_iff.mpr inside) keeps
         have bound (v : Scalar) : ∀ m, name ≠ some m →
             (f.rt.bindResult name v).get m = f.rt.get m := by
           intro m ne
@@ -505,9 +605,9 @@ theorem Verified.discharge {name : String} {rest : List Assumption} {goal : Prop
 /-! ### Calls that return
 
 The hardware machine has no response for an external call, so execution stops
-there. The machine below adds a return from any direct or indirect call. The
-callee may leave memory, devices and other processors in any state and may
-return any value. It cannot rebind the SSA registers of its caller. -/
+there. The machine below adds a return from any direct or indirect external
+call. The callee may leave memory, devices and other processors in any state
+and may return any value. It cannot rebind the SSA registers of its caller. -/
 
 /-- The selected CPU resumes after a call. `u` is the unconstrained state left
 by the callee, and `t` agrees with the caller away from the result register. -/
@@ -570,7 +670,7 @@ theorem verifiedReturning (checked : check fn facts reads = true) :
       change inv fn facts reads (proj _) at h
       simp only [proj, pc] at h
       obtain ⟨same, xs, regs, ok⟩ := h
-      simpa [proj, setControl] using returned same regs ok body keeps
+      simpa [proj, setControl] using returned same regs ok body external keeps
 
 theorem VerifiedReturning.discharge {name : String} {rest : List Assumption} {goal : Prop}
     {init : Hardware.System p d} (proof : VerifiedReturning fn reads)

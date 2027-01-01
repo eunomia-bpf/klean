@@ -22,7 +22,7 @@ Run after lake build, for example
 """
 import argparse
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 from itertools import zip_longest
 import json
@@ -58,6 +58,7 @@ class Case:
     lengths: tuple[int, ...] = ()
     exact_decode: bool = False
     test_byte: tuple[int, str] | None = None  # mask and flag output (same bytes for Z and NZ)
+    cmpxchg_size: str | None = None
 
 
 class Unsupported(ValueError):
@@ -495,6 +496,10 @@ REGISTER_OPS = {
        for op in ("rdfsbase", "rdgsbase", "str")},
     **{f"{op} $0": (op, f"{op}q %rcx", ["r"], "void", ["i64"])
        for op in ("wrfsbase", "wrgsbase")},
+    # MOV r32, Sreg zero-extends the selector. Loads of a segment stay open.
+    **{f"movl %{seg},${{0:k}}": (f"readSegment .{seg}", f"movl %{seg}, %ecx",
+                                ["=r"], "i64", [])
+       for seg in ("es", "ds", "fs", "gs")},
 }
 
 
@@ -749,6 +754,29 @@ def test_byte(site):
                 exact_decode=True, test_byte=(mask, cc))
 
 
+def implicit_cmpxchg(site):
+    """The result, indirect destination, accumulator and source must agree."""
+    require(site.get("kind") == "x86LockCmpxchg" and site.get("result"))
+    require(not re.search("x32|ilp32", site["triple"], re.I))
+    flags, clobbers = site["flags"], site["clobbers"]
+    require(len(set(flags)) == len(flags) and set(flags) <= {"sideeffect", "alignstack"})
+    require(len(set(clobbers)) == len(clobbers))
+    require("memory" in clobbers and set(clobbers) <= {"memory", "dirflag", "fpsr", "flags", "cc"})
+    require(site["constraints"].split(",") ==
+            ["={ax}", "=*m", "{ax}", "r"] + ["~{" + c + "}" for c in clobbers])
+    ty = site["signature"]
+    suffix = {"i8": "b", "i16": "w", "i32": "l", "i64": "q"}.get(ty)
+    require(suffix and len(site["operands"]) == 3)
+    address, old, new = site["operands"]
+    require(re.fullmatch(rf"ptr (?:nonnull )?elementtype\({ty}\) [%@][-a-zA-Z$._0-9]+", address))
+    bits = SIZES[suffix]
+    for value in (old, new):
+        m = re.fullmatch(ty + r" (?:%[-a-zA-Z$._0-9]+|(-?[0-9]{1,20}))", value)
+        require(m and (m[1] is None or -(1 << (bits - 1)) <= int(m[1]) < 1 << bits))
+    case = x86(site, f"lock cmpxchg{suffix} $3, $1")
+    return replace(case, cmpxchg_size="d" if suffix == "l" else suffix)
+
+
 def lower(site):
     """Return a canonical instruction or a reason for leaving the site open."""
     if site["callbr"] or site.get("successors"):
@@ -789,6 +817,12 @@ def lower(site):
             return Case(arch, text, ".nop none")
         if re.fullmatch(r"(?i:testb)[ \t]+\$2[ \t]*,[ \t]*\$1", raw.strip(" \t")):
             return test_byte(site)
+        if re.fullmatch(r"lock(?:[ \t]*;[ \t]*|[ \t]+)cmpxchg[ \t]+\$3[ \t]*,[ \t]*\$1",
+                        raw.strip(" \t"), re.I | re.ASCII):
+            try:
+                return implicit_cmpxchg(site)
+            except Unsupported:
+                return "implicit-width"
         if re.match(r"lock\s+cmpxchg16b\s", text):
             return "cmpxchg16b"
         return x86(site, text)
@@ -857,6 +891,25 @@ def alternative(site, text):
     raise Unsupported("alternative")
 
 
+def divider_clear(site, text):
+    """An input-only 32-bit DIV of 0:0 by 1, used to overwrite divider state.
+
+    The constraints declare no output. The literal operands make the quotient
+    and remainder equal the EAX and EDX inputs. Other operands are rejected.
+    """
+    require(re.fullmatch(r"div\s+\$2", text))
+    require(site["flags"] == ["sideeffect"] and site["signature"] == "void")
+    require(site["result"] is None)
+    clobbers = site["clobbers"]
+    require(set(clobbers) <= {"flags", "cc", "dirflag", "fpsr", "memory"})
+    require({"flags", "cc"} & set(clobbers))
+    require(site["constraints"].split(",") ==
+            ["{ax}", "{dx}", "r"] + ["~{" + c + "}" for c in clobbers])
+    require(templates.inputs(site) == {0: "i32 0", 1: "i32 0", 2: "i32 1"})
+    code = "⟨.div, false, .rcx⟩"
+    return Case("x86_64", "divl %ecx", code, kind="wide")
+
+
 def access_paths(site, text):
     """One flag operation, optionally replaced by an empty executable path."""
     sections = [templates.operations(s) for s in templates.split_sections(text)]
@@ -904,6 +957,29 @@ def repeat_store(site, suffix):
     return [([case], dict(operand_bytes=SIZES[suffix] // 8, compiler_barrier=True,
                           memory_view="virtual", access="external", address_binding="external",
                           fault_gate="external", interrupt_interleaving="external"))]
+
+
+def string_move(site, suffix):
+    """One MOVS element with RDI and RSI tied to early-clobber outputs."""
+    require(site["flags"] == ["sideeffect"] and site.get("result"))
+    require(site["signature"] == "{ ptr, ptr }")
+    clobbers = site["clobbers"]
+    require("memory" in clobbers and len(clobbers) == len(set(clobbers)))
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
+    require(site["constraints"].split(",") == ["=&{di}", "=&{si}", "0", "1"] +
+            ["~{" + c + "}" for c in clobbers])
+    require(len(site["operands"]) == 2 and all(
+        re.fullmatch(r"ptr %[-a-zA-Z$._0-9]+", arg) for arg in site["operands"]))
+    size = "." + ("d" if suffix == "l" else suffix)
+    width = SIZES[suffix] // 8
+    # DF stays a premise of the state. The theorem covers both directions.
+    law = f"X86.step INSTR u = (X86.stringIter .movs {size} u).setRip nr := rfl"
+    case = Case("x86_64", f"movs{suffix} (%rsi), %es:(%rdi)", f".strop .movs {size}",
+                f"t.readMem {size} 6 = 86 ∧ t.regs.get .rsi = {width} ∧ "
+                f"t.regs.get .rdi = {6 + width}", law=law)
+    return [([case], dict(fallthrough=True, operand_bytes=width, compiler_barrier=True,
+                          memory_view="virtual", access="external", address_binding="external",
+                          fault_gate="external"))]
 
 
 def arithmetic_case(site, text):
@@ -1126,7 +1202,8 @@ def project(site, reason):
         if special.kind == "platformRegister":
             edge.update(operation=special.op[1:], feature="external",
                         register_binding="external")
-            if special.op in (".rdrand", ".rdseed", ".xgetbv", ".str"):
+            if special.op.startswith(".readSegment") or special.op in (
+                    ".rdrand", ".rdseed", ".xgetbv", ".str"):
                 edge["response"] = "external"
             if special.op == ".serialize":
                 edge["order"] = "hwFence"
@@ -1143,6 +1220,8 @@ def project(site, reason):
     if pair := compare_case(site, text) or arithmetic_case(site, text) or literal_case(site, text):
         return [([pair], dict(fallthrough=True, compiler_barrier="memory" in site["clobbers"],
                               register_binding="external"))]
+    if move := re.fullmatch(r"movs([bwlq])", text):
+        return string_move(site, move[1])
     if repeat := re.fullmatch(r"rep\s+stos([bwlq])", text):
         return repeat_store(site, repeat[1])
     if re.search(r"\b(?:stac|clac)\b", re.sub(r"#[^\n]*", "", text)):
@@ -1198,7 +1277,11 @@ def project(site, reason):
                 paths.append(([], dict(fallthrough=True)))
                 continue
             op, = ops
-            if target := templates.direct_call(site, op):
+            if re.match(r"div\s", op):
+                paths.append(([divider_clear(site, op)],
+                              dict(fallthrough=True, fault="DE", exception_delivery="external",
+                                   register_binding="external")))
+            elif target := templates.direct_call(site, op):
                 paths.append(([transfer("callq")], dict(callee=target, continuation=site["index"] + 1)))
             else:
                 paths.append(([alternative(site, op)], dict(fallthrough=True)))
@@ -1267,6 +1350,7 @@ import Klean.Isa
 import Klean.AxiomGate
 import Solver.Certificate.RipLea
 import Solver.Certificate.TestByte
+import Solver.Certificate.LockCmpxchg
 
 open X86
 def dataOf (s : Cpu) := (s.regs, s.mem, s.rip, s.stopped)
@@ -1658,6 +1742,14 @@ def system_transfer(case):
 
 def machine_certificate(case, data, name, theorem):
     """Reuse the local equation, including data-dependent results, at every selected key."""
+    if case.cmpxchg_size:
+        args = f".{case.cmpxchg_size} .rsi .rdi {name}Bytes.length"
+        return f"""
+open Solver.Certificate.LockCmpxchg in
+theorem {theorem} (selectKey : EnvSpec.Asm.Key → Bool) :
+    {name}Instr = instr {args} ∧ Receipt {args} selectKey :=
+  ⟨rfl, replay _ _ _ _ selectKey⟩
+"""
     if case.test_byte:
         mask, cc = case.test_byte
         return f"""
@@ -1924,6 +2016,8 @@ def discharge(sites, work, mc, mapping=None):
         else:
             if case.test_byte:
                 record.update(condition=case.test_byte[1], machine_lemma="Solver.Certificate.TestByte.replay")
+            if case.cmpxchg_size:
+                record["machine_lemma"] = "Solver.Certificate.LockCmpxchg.replay"
             record["effect"] = name + "Effect"
             record["theorem"] = name
             checks.append((name, case, data))

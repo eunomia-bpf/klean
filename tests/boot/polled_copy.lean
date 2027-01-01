@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PolledCopy
+import Solver.EndToEnd.CopyReplay
 
 namespace PolledCopyTest
 open Solver.Core Solver.Machine Solver.EndToEnd
@@ -31,6 +31,59 @@ example : PolledCopy.replay ports 1 0 { sender with permit := fun _ b => b < 62 
     short capture = some [1, 2, 2] ∧
     PolledCopy.replay ports 1 0 { sender with permit := fun _ b => b < 61 }
       short capture = none := by decide +kernel
+
+-- The destination mapping stops after byte 0: byte 0 lands at 60, byte 1 at
+-- 61 is denied, so the copy completes one byte and faults at virtual 61.
+def stopDst : UserCopy.Window := { window 60 with permit := fun v _ => v == 60 }
+def stopped : UserCopy.Request := ⟨q.src, stopDst⟩
+def stopRun : UserCopy.Result := UserCopy.run stopped ram 2
+
+example : stopRun.done = 1 ∧ stopRun.fault = some 61 ∧ stopRun.ram 60 = 7 ∧
+    stopRun.ram 61 = 61 := by decide +kernel
+
+-- A cold sender walks its page table from virtual 160 to the copied byte 60.
+-- The stale entry for that same virtual address is 61, the untouched denied
+-- destination byte, so the sender sees a different first byte.
+def coldSender : UserCopy.Window :=
+  { window 160 with table := fun v => some (v.addr - 100) }
+def staleFirst : UserCopy.Window :=
+  { coldSender with cache := fun v => if v.addr = 160 then some 61 else none }
+-- A stale entry only for the second sender byte is never consulted: the
+-- sender buffer stops at the copy's completed count.
+def staleSecond : UserCopy.Window :=
+  { coldSender with cache := fun v => if v.addr = 161 then some 60 else none }
+
+-- The capture matching the copied byte succeeds on the cold cache.
+example : PolledCopy.replay ports 1 0 coldSender stopRun [ready, send 7] = some [2] ∧
+    -- The stale hit resolves byte 0 to 61, so the matching capture fails.
+    PolledCopy.replay ports 1 0 staleFirst stopRun [ready, send 7] = none ∧
+    -- The stale sender accepts its own view of the byte, the cold one does not.
+    PolledCopy.replay ports 1 0 staleFirst stopRun [ready, send 61] = some [2] ∧
+    PolledCopy.replay ports 1 0 coldSender stopRun [ready, send 61] = none ∧
+    -- Busy polls change neither the copied bytes nor the stale decision.
+    PolledCopy.replay ports 1 0 coldSender stopRun [busy, ready, send 7] = some [1, 2] ∧
+    PolledCopy.replay ports 1 0 staleFirst stopRun [busy, ready, send 7] = none ∧
+    -- Stale entries beyond the completed count are irrelevant.
+    PolledCopy.replay ports 1 0 staleSecond stopRun [ready, send 7] = some [2] := by decide +kernel
+
+-- Captures that try to send the stale second byte after the fault are rejected:
+-- the sender exposes only the single completed byte of the copy.
+example : PolledCopy.replay ports 1 0 coldSender stopRun [ready, send 7, ready, send 61] = none ∧
+    PolledCopy.replay ports 1 0 staleFirst stopRun [ready, send 61, ready, send 61] = none ∧
+    PolledCopy.replay ports 1 0 coldSender stopRun [ready, send 7, ready, send 8] = none ∧
+    PolledCopy.replay ports 1 0 staleSecond stopRun [ready, send 7, ready, send 8] = none ∧
+    PolledCopy.replay ports 1 0 staleSecond stopRun [ready, send 8] = none := by decide +kernel
+
+-- The restricted request still satisfies the copy non-overlap invariant:
+-- byte 0 lands at 60, byte 1 is denied, and the source bytes stay at 7 and 8.
+example : UserCopy.Safe stopped 2 := by
+  refine ⟨by decide, by decide, fun i j d lt hj h => ?_⟩
+  have ci : i = 0 := by omega
+  have cj : j = 1 := by omega
+  subst ci; subst cj
+  simp [stopped, q, stopDst, window, UserCopy.Window.resolve, UserCopy.Window.va] at h
+  obtain rfl := Option.some.inj h
+  decide
 
 def denied := UserCopy.run ⟨q.src, { q.dst with permit := fun _ _ => false }⟩ ram 2
 example : denied.done = 0 ∧ denied.fault = some 60 ∧

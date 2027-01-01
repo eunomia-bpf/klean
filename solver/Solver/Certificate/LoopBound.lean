@@ -1,4 +1,5 @@
 import Solver.Certificate.Cutpoint
+import Solver.Llvm.Loop
 import Solver.Llvm.ReducedProduct
 
 /-! Path-sensitive step bounds for cyclic SSA. Replay follows a worklist of
@@ -15,7 +16,7 @@ def constant (e : Env) (w : Nat) (v : Val) : Option Word := do
   guard (s.lo == s.hi)
   return s.lo
 
-private theorem constant_sound {r : Rt} {e : Env} {w x : Nat} {v : Val}
+theorem constant_sound {r : Rt} {e : Env} {w x : Nat} {v : Val}
     (h : Holds r e) (ok : constant e w v = some x) :
     evalScalar r w v = some (.word x) := by
   unfold constant at ok
@@ -127,7 +128,7 @@ def initial : Visit := ⟨"", "entry", [], 0⟩
 def cost (v : Visit) (b : Block) := v.spent + b.body.length + 1
 
 def expand (v : Visit) (b : Block) : List Visit :=
-  let out := b.body.foldl advance ⟨v.regs, some (v.pred, v.regs)⟩
+  let out := b.body.foldl advance ⟨v.regs, some (.phi v.pred v.regs)⟩
   (successors out.regs b.term).map fun dst => ⟨b.label, dst, out.regs, cost v b⟩
 
 def explore (fn : Fn) : Nat → Nat → List Visit → Option Nat
@@ -152,19 +153,40 @@ def Within : Nat → Control → Prop
   | n+1, .running f => ∀ resolve, after (Within n) (next resolve f)
   | _, _ => True
 
-private theorem stopped (n : Nat) (why : String) : Within n (.faulted why) := by
+theorem Within.mono {n m : Nat} {u : Control} (h : Within n u) (le : n ≤ m) :
+    Within m u := by
+  induction n generalizing m u with
+  | zero => cases u <;> cases m <;> first | trivial | contradiction
+  | succ n ih =>
+    cases m with
+    | zero => omega
+    | succ m =>
+      cases u <;> try trivial
+      intro resolve
+      have step := h resolve
+      cases out : next resolve _ <;> rw [out] at step
+      · exact ih step (by omega)
+      · exact ih step (by omega)
+      · exact fun res => ih (step res) (by omega)
+
+theorem stopped (n : Nat) (why : String) : Within n (.faulted why) := by
   cases n <;> trivial
 
-private theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List Stmt}
-    {r : Rt} {a : Reduced.State} {n : Nat}
-    (h : Valid r a)
+/-- Track the last comparison without changing exact path replay. -/
+def lastTest (a : Reduced.State) (g : Option Reduced.Test) : List Stmt → Option Reduced.Test
+  | [] => g
+  | st :: rest => lastTest (advance a st) (Reduced.testOf a st) rest
+
+theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List Stmt}
+    {r : Rt} {a : Reduced.State} {n : Nat} {g : Option Reduced.Test}
+    (h : Valid r a) (hg : Reduced.Implies r g)
     (localCalls : ∀ st ∈ body, ∀ c, st.body = .call c → (scalarCall c).isSome = true)
-    (go : ∀ l ∈ successors (body.foldl advance a).regs term, ∀ b,
+    (go : ∀ t, Holds t (body.foldl advance a).regs → Reduced.Implies t (lastTest a g body) →
+      ∀ l, finish t fn.ret term = some (.jump l) → ∀ b,
       fn.blocks.find? (·.label == l) = some b →
-      ∀ t, Holds t (body.foldl advance a).regs →
         Within n (.running ⟨fn, b, t.arrive p⟩)) :
     Within (n + body.length + 1) (.running ⟨fn, ⟨p, body, term⟩, r⟩) := by
-  induction body generalizing r a with
+  induction body generalizing r a g with
   | nil =>
     intro resolve
     simp only [next, List.length_nil, Nat.add_zero]
@@ -176,17 +198,18 @@ private theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List St
     · rename_i dest run
       split
       · exact fun _ => stopped ..
-      · exact go dest (successors_sound h.1 run) _ (by assumption) r h.1
+      · exact go r h.1 hg dest run _ (by assumption)
   | cons st rest ih =>
-    have tail (t : Rt) (ht : Valid t (advance a st)) :
+    have tail (t : Rt) (ht : Valid t (advance a st))
+        (test : Reduced.Implies t (Reduced.testOf a st)) :
         Within (n + rest.length + 1) (.running ⟨fn, ⟨p, rest, term⟩, t⟩) :=
-      ih ht (fun s mem => localCalls s (List.mem_cons_of_mem st mem)) go
+      ih ht test (fun s mem => localCalls s (List.mem_cons_of_mem st mem)) go
     intro resolve
     simp only [next, List.length_cons, ← Nat.add_assoc]
     split
     · rename_i inside
       split
-      · exact tail _ (advance_sound h inside (by assumption))
+      · exact tail _ (advance_sound h inside (by assumption)) (Reduced.test_sound h (by assumption))
       · exact fun _ => stopped ..
     · rename_i outside
       have calls := localCalls st List.mem_cons_self
@@ -203,11 +226,11 @@ private theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List St
           intro m ne
           cases name with
           | none => rfl
-          | some k => exact Reduced.other _ (fun eq => ne (congrArg some eq.symm))
+          | some k => exact Loop.get_set_ne _ _ (fun eq => ne (congrArg some eq.symm))
         dsimp only
         split
         · intro res
-          cases res <;> first | exact tail _ (loaded _) | exact stopped ..
+          cases res <;> first | exact tail _ (loaded _) trivial | exact stopped ..
         · exact fun _ => stopped ..
       case store ty ptr v al =>
         have stored : Valid r (advance a ⟨name, .store ty ptr v al⟩) := by
@@ -219,9 +242,9 @@ private theorem block_sound {fn : Fn} {p : String} {term : Term} {body : List St
         dsimp only
         split
         · intro res
-          cases res <;> first | exact tail r stored | exact stopped ..
+          cases res <;> first | exact tail r stored trivial | exact stopped ..
         · intro res
-          cases res <;> first | exact tail r stored | exact stopped ..
+          cases res <;> first | exact tail r stored trivial | exact stopped ..
         · exact fun _ => stopped ..
 
 private def Covered (fn : Fn) (limit : Nat) (v : Visit) :=
@@ -252,20 +275,72 @@ private theorem explore_sound {fn : Fn} {fuel peak limit : Nat} {pending : List 
         cases Option.some.inj (found.symm.trans hit)
         have body := (Bool.and_eq_true_iff.mp
           (List.all_eq_true.mp inside b (List.mem_of_find?_eq_some found))).2
-        have valid : Valid (r.arrive u.pred) ⟨u.regs, some (u.pred, u.regs)⟩ := ⟨hr, rfl, hr⟩
+        have valid : Valid (r.arrive u.pred) ⟨u.regs, some (.phi u.pred u.regs)⟩ := ⟨hr, rfl, hr⟩
         rw [show limit - u.spent = limit - cost u b + b.body.length + 1 by
           unfold cost at *; omega]
-        apply block_sound valid
+        apply block_sound (g := none) valid trivial
         · intro st mem c eq
           have hs := List.all_eq_true.mp body st mem
           rwa [eq] at hs
-        · intro l live
+        · intro t holds _ l run blk hit
+          have live := successors_sound holds run
           exact all ⟨b.label, l, _, cost u b⟩ (List.mem_append_left _
-            (List.mem_map.mpr ⟨l, live, rfl⟩))
+            (List.mem_map.mpr ⟨l, live, rfl⟩)) blk hit t holds
       · exact all u (List.mem_append_right _ old)
 
 variable {p : Platform} {d : DeviceSpec} {bind : Binding} {c : CpuId}
   {s t : System p d} {l : Label} {n limit : Nat}
+
+private theorem Within.internalBody {fn : Fn} {p : String} {term : Term}
+    {body : List Stmt} {r t : Rt} (h : Within n (.running ⟨fn, ⟨p, body, term⟩, r⟩))
+    (run : runInternal r body = some t) :
+    Within n (.running ⟨fn, ⟨p, [], term⟩, t⟩) := by
+  induction body generalizing r n with
+  | nil => cases run; exact h
+  | cons st rest ih =>
+    cases n with
+    | zero => contradiction
+    | succ n =>
+      cases ok : internal r st.body <;> cases step : applyInstr r st.result st.body <;>
+        simp [runInternal, ok, step, guard, failure] at run
+      have one := h (fun _ _ _ => none)
+      simp only [next, ok, ↓reduceIte, step, after, resume] at one
+      exact (ih one run).mono (Nat.le_succ _)
+
+/-- On the private fragment a certified step budget is also sufficient
+for any successful local replay. Faults need no successful replay. -/
+theorem Within.replay {fn : Fn} {b : Block} {r : Rt} {label : String} {fuel : Nat}
+    {res : Frame × Scalar} (h : Within n (.running ⟨fn, b, r⟩))
+    (found : fn.blocks.find? (·.label == label) = some b)
+    (run : runLocalFrame fn fuel r label = some res) :
+    runLocalFrame fn n r label = some res := by
+  induction fuel generalizing b r label n with
+  | zero => contradiction
+  | succ fuel ih =>
+    cases n with
+    | zero => contradiction
+    | succ n =>
+      rw [Loop.run_succ] at run ⊢
+      cases out : Loop.visit fn label r with
+      | none => simp [out] at run
+      | some v =>
+        rw [out] at run
+        cases v with
+        | exit => exact run
+        | goto dest nextRt =>
+          change runLocalFrame fn fuel nextRt dest = some res at run
+          cases destFound : fn.blocks.find? (·.label == dest) with
+          | none => cases fuel <;> simp [runLocalFrame, destFound] at run
+          | some dst =>
+            cases ok : localTerm b.term <;> cases body : runInternal r b.body <;>
+              simp [Loop.visit, found, ok, body, guard, failure, Option.bind_eq_some_iff] at out
+            obtain ⟨exit, term, eq⟩ := out
+            cases exit <;> simp at eq
+            obtain ⟨rfl, rfl⟩ := eq
+            have last := h.internalBody body (fun _ _ _ => none)
+            simp only [next, ok, Bool.not_true, Bool.false_eq_true, ↓reduceIte, term,
+              destFound, after] at last
+            exact ih last destFound run
 
 theorem decrease (run : SSA.selected bind c s l t) (h : Within n (s.cpus c).control) :
     ∃ m < n, Within m (t.cpus c).control := by
@@ -318,42 +393,47 @@ def Verified (fn : Fn) (limit : Nat) : Prop :=
       (s.cpus c).control = u →
       ContractSatisfied (Hardware.machine p d bind) s (contract p d bind c limit)
 
+theorem verified_of_within {fn : Fn} (inside : Cutpoint.internalBody fn = true)
+    {b : Block} (found : fn.blocks.find? (·.label == "entry") = some b)
+    (within : ∀ args rt, Within limit (.running ⟨fn, b, entryState fn args rt⟩)) :
+    Verified fn limit := by
+  refine ⟨inside, ?_⟩
+  intro args rt
+  let u := Control.running ⟨fn, b, entryState fn args rt⟩
+  refine ⟨u, by simp [u, enter, found], ?_⟩
+  intro p d bind c init pc
+  have start : Within limit (init.cpus c).control := pc.symm ▸ within args rt
+  have noninc : ∀ (s : System p d) l t, (Hardware.machine p d bind).step s l t →
+      ∀ n, Within n (s.cpus c).control → ∃ m ≤ n, Within m (t.cpus c).control := by
+    intro s l t step n h
+    rcases SSA.frame step c with same | run
+    · exact ⟨n, Nat.le_refl _, by rwa [same]⟩
+    obtain ⟨m, lt, left⟩ := decrease run h
+    exact ⟨m, Nat.le_of_lt lt, left⟩
+  refine ⟨start, fun s l t _ step => noninc s l t step, ?_, fun _ _ _ => trivial⟩
+  intro s reach
+  have inv : ∃ n ≤ limit, Within n (s.cpus c).control := by
+    refine Reachable.invariant_induction (Inv := fun s => ∃ n ≤ limit, Within n (s.cpus c).control)
+      ⟨limit, Nat.le_refl _, start⟩ ?_ s reach
+    rintro _ _ _ ⟨n, le, left⟩ run
+    obtain ⟨m, drop, after⟩ := noninc _ _ _ run n left
+    exact ⟨m, Nat.le_trans drop le, after⟩
+  obtain ⟨n, le, left⟩ := inv
+  refine ⟨n, le, left, fun tr t k path => ?_⟩
+  simpa using budget path left
+
 theorem verified {fn : Fn} {fuel : Nat} (ok : bound fn fuel = some limit) :
     Verified fn limit := by
   unfold bound at ok
   split at ok <;> try contradiction
   rename_i inside
-  refine ⟨inside, ?_⟩
-  intro args rt
   cases found : fn.blocks.find? (·.label == "entry") with
-  | none =>
-    cases fuel <;> simp [explore, initial, found] at ok
+  | none => cases fuel <;> simp [explore, initial, found] at ok
   | some b =>
-    let u := Control.running ⟨fn, b, entryState fn args rt⟩
-    refine ⟨u, by simp [u, enter, found], ?_⟩
-    intro p d bind c init pc
-    have start : Within limit (init.cpus c).control := by
-      rw [pc]
-      exact (explore_sound inside ok).2 initial List.mem_cons_self b found
-        (entryState fn args rt) (fun _ => trivial)
-    have noninc : ∀ (s : System p d) l t, (Hardware.machine p d bind).step s l t →
-        ∀ n, Within n (s.cpus c).control → ∃ m ≤ n, Within m (t.cpus c).control := by
-      intro s l t step n h
-      rcases SSA.frame step c with same | run
-      · exact ⟨n, Nat.le_refl _, by rwa [same]⟩
-      obtain ⟨m, lt, left⟩ := decrease run h
-      exact ⟨m, Nat.le_of_lt lt, left⟩
-    refine ⟨start, fun s l t _ step => noninc s l t step, ?_, fun _ _ _ => trivial⟩
-    intro s reach
-    have inv : ∃ n ≤ limit, Within n (s.cpus c).control := by
-      refine Reachable.invariant_induction (Inv := fun s => ∃ n ≤ limit, Within n (s.cpus c).control)
-        ⟨limit, Nat.le_refl _, start⟩ ?_ s reach
-      rintro _ _ _ ⟨n, le, left⟩ run
-      obtain ⟨m, drop, after⟩ := noninc _ _ _ run n left
-      exact ⟨m, Nat.le_trans drop le, after⟩
-    obtain ⟨n, le, left⟩ := inv
-    refine ⟨n, le, left, fun tr t k path => ?_⟩
-    simpa using budget path left
+    apply verified_of_within inside found
+    intro args rt
+    exact (explore_sound inside ok).2 initial List.mem_cons_self b found
+      (entryState fn args rt) (fun _ => trivial)
 
 /-- A control-preserving interleaving cannot hide a selected step. -/
 theorem counted_iff {init : System p d} {m : Nat}

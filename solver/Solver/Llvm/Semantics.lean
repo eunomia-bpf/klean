@@ -759,6 +759,17 @@ supplies its bytes, so the word evaluator gives no result for them. -/
 def writesVarList (callee : String) : Bool :=
   callee.startsWith "llvm.va_start" || callee.startsWith "llvm.va_copy"
 
+/-- The object named by an `llvm.lifetime.start` or `llvm.lifetime.end` marker.
+The pointer is the last argument, with or without the older size argument. The
+declared return type is ignored: extraction records one for void calls too. -/
+def lifetimeMarker (c : Call) : Option Val :=
+  match c.callee with
+  | .fn n =>
+    if "llvm.lifetime.start".toList.isPrefixOf n.toList ||
+      "llvm.lifetime.end".toList.isPrefixOf n.toList
+    then c.args.getLast? else none
+  | _ => none
+
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name
@@ -822,6 +833,10 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         return bind (← op.eval w args)
       if let .fn n := c.callee then
         guard (!writesVarList n)
+      if let some ptr := lifetimeMarker c then
+        -- LLVM leaves the object's contents undefined at either marker.
+        let p ← evalVal r 64 ptr
+        return { r with mem := r.mem.forget (blockOf p) }
       let args ← c.args.mapM (evalScalar r 64)
       if args.contains .poison then
         match c.callee with

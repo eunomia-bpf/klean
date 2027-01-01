@@ -22,6 +22,7 @@ import summary as flow_summary
 import dispatch
 import frames
 import instructions
+import linked
 import ssa
 
 
@@ -366,6 +367,8 @@ def main():
     ap.add_argument("--work-dir", required=True, type=Path)
     ap.add_argument("--pack", type=Path, default=ROOT / "tests/extractor/preempt.toml")
     ap.add_argument("--lock", required=True, type=Path)
+    ap.add_argument("--linked-only", action="store_true",
+                    help="replay only the linked executable in the build directory")
     args = ap.parse_args()
     src, build, work, pack = (p.resolve() for p in
                               (args.source_dir, args.build_dir, args.work_dir, args.pack))
@@ -373,8 +376,16 @@ def main():
         ap.error("use a new external scratch directory")
     work.mkdir(parents=True, exist_ok=False)
     started = time.monotonic()
+    image = build / "vmlinux"
+    if args.linked_only:
+        report = dict(linked=linked.replay(image, work, flow_cache))
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report["linked"]["tiers"]))
+        return
     manifest = ROOT / "usecases/linux/packs/sweep.toml"
     inputs = [build / "compile_commands.json", build / ".config", pack, manifest]
+    if image.is_file():
+        inputs.append(image)
     before = {str(p): digest(p) for p in inputs}
     groups, units = partition(src, build, manifest)
     revision = subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip()
@@ -443,6 +454,10 @@ def main():
     report["ir"] = check_snapshot(work, original, extract)
     check_partitions(report)
     check_locked(report, extract)
+    if image in inputs:
+        report["linked"] = linked.replay(image, work, flow_cache)
+        if report["linked"]["elf_sha256"] != before[str(image)]:
+            raise ValueError("linked executable changed during sweep")
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report["tiers"]))
 

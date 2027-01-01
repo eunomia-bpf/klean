@@ -7,8 +7,9 @@ the minimal bootable build below. The function checks use `1327b9f`.
 The assembly replay uses this change on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`. **No property has
-a closed proof for the linked kernel.**
+function on `Klean.Llvm.Effect.Hardware.machine`. The linked row counts distinct
+function addresses in the executable. No correspondence to the SSA
+or inline assembly inventories is inferred.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
@@ -19,6 +20,7 @@ a closed proof for the linked kernel.**
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
+| [Read-only transfer](../solver/Solver/EndToEnd/LinkedLeaf.lean), linked function addresses | 16,435 | 1,477 | 1,477 | 1,477 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -33,6 +35,50 @@ a closed proof for the linked kernel.**
   of one machine, with residual assumptions in its premises.
 - **ClosedForProperty** requires transitive implementation, hardware and
   artifact obligations to be settled for the named property.
+
+### Read-only transfers in the linked executable
+
+The [linked sweep](../usecases/linux/scripts/linked.py) enumerated 16,435
+distinct addresses of defined ELF function symbols in the minimal build.
+The SHA-256 of `vmlinux` is
+`b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`.
+The symbol table supplies names and proposed extents. The theorem concerns
+the exact address and byte range, independently of source provenance.
+
+[LinkedLeaf.verified](../solver/Solver/EndToEnd/LinkedLeaf.lean) proves a
+complete single-block transfer for 1,477 entries. Each body has at least
+one register destination. Across 5,289 instructions the final transfers are
+
+| Final instruction | Entries | Verified effect |
+| --- | ---: | --- |
+| Near return | 603 | RIP takes the canonical address saved at entry RSP and RSP advances by eight |
+| Direct relative jump, 8-bit displacement | 173 | RIP takes the checked relative target and RSP is unchanged |
+| Direct relative jump, 32-bit displacement | 701 | RIP takes the checked relative target and RSP is unchanged |
+
+Search uses `Machine.Image.parse` and `Isa.Jit.Elf.backed`. During replay
+Lean reads the entire file as a [chunked literal](../solver/Solver/Certificate/Linked.lean).
+Kernel reduction checks the selected executable ELF64 program header and
+file bounds, then decodes the complete proposed range. The executable
+segment's file bytes are installed at link-time virtual addresses in the
+same x86 byte store used for data and instruction fetch. Other bytes are
+arbitrary. Each successive fetch uses the updated RIP. The concrete run
+exists, agrees with the register effects by forward simulation and satisfies
+a `Solver.Core` contract preserving memory. The return case requires a
+canonical saved address. The jump cases check canonicality directly.
+No software contract or instruction binding remains as a premise.
+
+The boundary is one sequential invocation through its final transfer,
+using the decoder and x86lean with total memory. The proof stops before
+the target executes. It excludes boot reachability, address translation,
+faults, concurrent execution, relocated or patched text, and device effects.
+It gives no credit for source-level preemption or individual inline sites.
+
+The remaining 14,958 entries comprise 1,319 outside a file-backed
+executable extent, 490 without a candidate terminal encoding, 355 without
+a register destination and 12,794 with unsupported bodies. The last group
+includes apparent terminal bytes inside other instructions. No partial
+function earns credit. The 47 audited batches produced `linked.jsonl` with
+SHA-256 `1c846dbbea2b3520012aa86244f007626d105eb5bc8d9f21c995a550df7fe5e6`.
 
 ### Defined branch and switch selectors
 
@@ -181,7 +227,7 @@ observation must match entry and control transfers. The invocation
 stack and resource observation must match entry and every machine step,
 including interference, by stuttering or following a projected move.
 Neither call resolution nor the local instruction receipts prove these
-bindings. No function is closed for the linked kernel.
+bindings. Preemption balance remains open on the linked kernel.
 
 ### Subsystem totals
 
@@ -338,6 +384,15 @@ lake env lean .klean/AxiomCheck.lean
 python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUILD" \
   --work-dir "$WORK/sweep" --lock "$LOCK"
 ```
+
+The sweep includes the linked check when the build contains `vmlinux`.
+For an independent replay on a fixed-address x86-64 ELF, run the same
+command with `--linked-only` and a fresh work directory. Read
+`linked.tiers`, `linked.exits` and `linked.missed` in `summary.json`.
+The ledger records each entry's address, file offset, bytes, symbol names,
+exit and batch theorem. Recheck the generated proof with
+`lake env lean -DwarningAsError=true "$WORK/sweep/Linked.lean"` against
+the same executable.
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass
 `--pack usecases/linux/packs/resources.toml` for a separate resource

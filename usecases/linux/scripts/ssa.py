@@ -76,10 +76,16 @@ def external_call(ins):
     return barrier(ins) or ins["op"] == "call" and "checked" not in ins and not intrinsic(ins)
 
 
+# Mirror SSA.writeFree.
+WRITE_FREE = {"llvm.returnaddress", "llvm.frameaddress.p0", "llvm.prefetch.p0", "llvm.trap",
+              "llvm.debugtrap", "llvm.ubsantrap", "llvm.donothing"}
+
+
 def may_return(ins):
-    """Mirror SSA.external: inline assembly and intrinsics act for the caller."""
-    return barrier(ins) or (external_call(ins) and
-            bool(ins.get("indirect") or not (ins.get("callee") or "llvm.").startswith("llvm.")))
+    """Mirror SSA.external: inline assembly and other intrinsics act for the caller."""
+    name = ins.get("callee") or "llvm."
+    return barrier(ins) or (external_call(ins) and bool(
+        ins.get("indirect") or not name.startswith("llvm.") or name in WRITE_FREE))
 
 
 def calls_out(fn):

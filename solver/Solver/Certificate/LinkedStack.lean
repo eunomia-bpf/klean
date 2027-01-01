@@ -66,6 +66,7 @@ def classify (op : Op) : Option Action := do
     match action with
     | .plain d i => return .simple d i
     | .branch c k => return .branch c k
+    | .counted .. => none
     | .jump k => return .jump k
     | .call k => return .call k
     | .push x => return .push x

@@ -265,6 +265,15 @@ private def parse (xs : List Nat) : Option Op := do
   | 0xe9 :: ys => return .jmp (.rel (← field 4 ys))
   | 0xeb :: ys => return .jmp (.rel (← field 1 ys))
   | 0xe8 :: ys => return .call (.rel (← field 4 ys))
+  -- The address-size prefix selects ECX instead of RCX as the counter.
+  | [0xe0, k] => return .loop .loopne false (← field 1 [k])
+  | [0xe1, k] => return .loop .loope false (← field 1 [k])
+  | [0xe2, k] => return .loop .loop false (← field 1 [k])
+  | [0xe3, k] => return .jcxz false (← field 1 [k])
+  | [0x67, 0xe0, k] => return .loop .loopne true (← field 1 [k])
+  | [0x67, 0xe1, k] => return .loop .loope true (← field 1 [k])
+  | [0x67, 0xe2, k] => return .loop .loop true (← field 1 [k])
+  | [0x67, 0xe3, k] => return .jcxz true (← field 1 [k])
   | _ => pure ()
   -- Alignment padding may repeat the operand-size prefix before a CS override.
   let padding := xs.dropWhile (· == 0x66)

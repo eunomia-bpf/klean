@@ -69,6 +69,8 @@ theorem scalar_frame (d : GPR) (i : Scalar) (n : Nat) (a : Cpu) (live : a.stoppe
 inductive Action where
   | plain (d : GPR) (i : Scalar)
   | branch (c : Cc) (offset : Val)
+  /-- JRCXZ/JECXZ when `kind` is absent, otherwise LOOP, LOOPE or LOOPNE. -/
+  | counted (kind : Option LoopKind) (addr32 : Bool) (offset : Val)
   | jump (offset : Val)
   | call (offset : Val)
   | push (x : Operand)
@@ -78,6 +80,8 @@ inductive Action where
 def Action.op : Action → Op
   | .plain d i => i.op d
   | .branch c k => .jcc c k
+  | .counted none a k => .jcxz a k
+  | .counted (some l) a k => .loop l a k
   | .jump k => .jmp (.rel k)
   | .call k => .call (.rel k)
   | .push x => .push .q x
@@ -103,6 +107,8 @@ def classify : Op → Option Action
   | .nop x => some (.plain .rax (.nop x))
   | .endbr64 => some (.plain .rax .landing)
   | .jcc c k => some (.branch c k)
+  | .jcxz a k => some (.counted none a k)
+  | .loop l a k => some (.counted (some l) a k)
   | .jmp (.rel k) => some (.jump k)
   | .call (.rel k) => some (.call k)
   | .push .q x => some (.push x)
@@ -120,7 +126,8 @@ def decode := Solver.Binary.decodeAs classify Action.op
 def edges (g : Code) (stack nested : Bool) (next : Val) : Action → Bool
   | .plain d i => i.valid && (!nested || decide (d ≠ .rsp)) && atKey g next nested
   | .jump k => canonical (next+k) && atKey g (next+k) nested
-  | .branch _ k => canonical (next+k) && atKey g (next+k) nested && atKey g next nested
+  | .branch _ k | .counted _ _ k =>
+      canonical (next+k) && atKey g (next+k) nested && atKey g next nested
   | .call k => stack && !nested && canonical (next+k) && atKey g (next+k) true &&
       canonical next && atKey g next false
   | .push _ => stack && !nested && atKey g next false
@@ -181,6 +188,16 @@ theorem advance {g : Code} {stack nested : Bool} (a : Cpu) (i : Action) (n : Nat
     split
     · exact ⟨.inl rfl, live, taken, keep⟩
     · exact ⟨.inl rfl, live, skip, keep⟩
+  | counted kind a32 k =>
+    simp only [edges, Bool.and_eq_true] at ok
+    obtain ⟨⟨canon, taken⟩, skip⟩ := ok
+    cases kind <;> simp only [Action.op] at legal <;>
+      simp only [Action.op, X86.step, live, legal, Bool.false_eq_true,
+        Cpu.setRipChecked, canon, ↓reduceIte] <;> repeat' split
+    -- The counter write leaves memory and RSP, hence the saved word, intact.
+    all_goals
+      refine ⟨.inl rfl, live, by first | exact taken | exact skip, fun inside => ?_⟩
+      simpa [saved, Cpu.readMem, Cpu.setReg, Cpu.setRip] using keep inside
   | jump k =>
     simp only [edges, Bool.and_eq_true] at ok
     simp only [Action.op, X86.step, live, Cpu.setRipChecked, ok.1, ↓reduceIte]

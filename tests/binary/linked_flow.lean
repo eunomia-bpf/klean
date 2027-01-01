@@ -36,3 +36,43 @@ example : Verified 100 0 (caller ++ resumeAt ++ callee) true :=
 #guard !check [((0, false), [0x75, 1]), ((2, false), [0xc3])] false 0
 
 end FlowTest
+
+namespace CountedBranchTest
+open Solver.Certificate.LinkedFlow
+
+private def opOf (bs : List UInt8) : Option Op :=
+  (Solver.Certificate.LinkedFlow.decode bs).map Action.op
+
+example : opOf [0xe0, 0xfe] = some (.loop .loopne false (-2)) := by decide +kernel
+example : opOf [0xe1, 1] = some (.loop .loope false 1) := by decide +kernel
+example : opOf [0xe2, 1] = some (.loop .loop false 1) := by decide +kernel
+example : opOf [0xe3, 1] = some (.jcxz false 1) := by decide +kernel
+example : opOf [0x67, 0xe0, 1] = some (.loop .loopne true 1) := by decide +kernel
+example : opOf [0x67, 0xe1, 1] = some (.loop .loope true 1) := by decide +kernel
+example : opOf [0x67, 0xe2, 1] = some (.loop .loop true 1) := by decide +kernel
+example : opOf [0x67, 0xe3, 0x80] = some (.jcxz true (-128)) := by decide +kernel
+#guard (Solver.Certificate.LinkedFlow.decode [0xe2]).isNone
+#guard (Solver.Certificate.LinkedFlow.decode [0xe3, 1, 0x90]).isNone
+#guard (Solver.Certificate.LinkedFlow.decode [0x67, 0xe3]).isNone
+#guard (Solver.Certificate.LinkedFlow.decode [0x66, 0xe2, 1]).isNone
+#guard (Solver.Certificate.LinkedFlow.decode [0x67, 0xc3]).isNone
+
+-- Each form needs both the fall-through row (2) and the target row (3).
+private def graph (op : UInt8) : Code :=
+  [((0, false), [op, 1]), ((2, false), [0xc3]), ((3, false), [0xc3])]
+
+#guard [0xe0, 0xe1, 0xe2, 0xe3].all fun op =>
+  check (graph op) false 0 &&
+  !check [((0, false), [op, 1]), ((2, false), [0xc3])] false 0 &&
+  !check [((0, false), [op, 1]), ((3, false), [0xc3])] false 0
+
+example : Verified 0 0 (graph 0xe2) false := verified (by decide +kernel)
+example : Verified 0 0 (graph 0xe3) false := verified (by decide +kernel)
+
+-- Inside a callee the counter write keeps the saved return word.
+example : Verified 0 0
+    [((0, false), [0xe8, 1, 0, 0, 0]), ((5, false), [0xc3]),
+      ((6, true), [0x67, 0xe2, 0xfd]), ((9, true), [0xc3])] true :=
+  verified (by decide +kernel)
+
+end CountedBranchTest

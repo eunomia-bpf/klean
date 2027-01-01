@@ -6,11 +6,11 @@ why requirements add up across threads instead of sharing one unit. -/
 
 open Solver.Core Solver.Resource Solver.Resource.Shared Iris
 
-def entry (acts : List Act) : Block := ⟨acts, [], true, [0], []⟩
+def entry (acts : List Act) : Block := ⟨acts, [], true, [0], [], []⟩
 /-- Takes a unit and gives it back. -/
-def pin : Fn := ⟨⟨0, 1, [0]⟩, [entry [.acq 1, .need, .rel 1]]⟩
+def pin : Fn := ⟨⟨0, 1, [0], []⟩, [entry [.acq 1, .need, .rel 1]]⟩
 /-- Releases a unit that its caller owns. -/
-def put : Fn := ⟨⟨1, 0, [-1]⟩, [entry [.rel 1]]⟩
+def put : Fn := ⟨⟨1, 0, [-1], []⟩, [entry [.rel 1]]⟩
 def tree : Tree := .fork 1 (.leaf 0 pin) (.leaf 1 put)
 
 theorem tree_checked : check tree = true := by decide

@@ -16,8 +16,9 @@ The shared step reads the shared value alone. Shares are proof state. Each
 counter action is a single step, so the atomicity of the real operation is a
 premise of any use on a machine.
 
-A restore writes an absolute value, which would discard the shares of other
-threads. Graphs used here therefore neither save nor restore.
+A restore or a constant write stores an absolute value, which would discard the
+shares of other threads. Graphs used here therefore neither save, restore nor
+set, and claim no constant outcome.
 -/
 
 namespace Solver.Resource.Shared
@@ -47,17 +48,27 @@ theorem Steps.trans {t : Tree} {w u v : World} (a : Steps t w u) (b : Steps t u 
 
 /-- Actions whose effect does not depend on the whole counter value. -/
 def local_ : Act → Bool
-  | .save | .restore => false
+  | .save | .restore | .set _ => false
   | _ => true
 
 def localGraph (t : Tree) : Bool :=
-  t.toList.all fun F => F.blocks.all fun B => B.acts.all local_
+  t.toList.all fun F => F.sum.consts.isEmpty && F.blocks.all fun B => B.acts.all local_
 
 private def LocalStack (k : List Frame) : Prop := ∀ fr ∈ k, fr.rest.all local_ = true
 
 private theorem localBlock {t : Tree} (ok : localGraph t = true) {f b : Nat} {F : Fn} {B : Block}
     (hf : t.lookup f = some F) (hb : F.blocks[b]? = some B) : B.acts.all local_ = true :=
-  List.all_eq_true.mp (List.all_eq_true.mp ok F (Tree.member hf)) B (List.mem_of_getElem? hb)
+  List.all_eq_true.mp (Bool.and_eq_true_iff.mp (List.all_eq_true.mp ok F (Tree.member hf))).2 B
+    (List.mem_of_getElem? hb)
+
+private theorem localOutcome {t : Tree} (ok : localGraph t = true) {f : Nat} {F : Fn}
+    (hf : t.lookup f = some F) {n c : Nat} (out : F.sum.Outcome n c) :
+    ∃ d ∈ F.sum.deltas, (c : Int) = n + d := by
+  have none := (Bool.and_eq_true_iff.mp (List.all_eq_true.mp ok F (Tree.member hf))).1
+  rcases out with moved | fixed
+  · exact moved
+  · rw [List.isEmpty_iff.mp none] at fixed
+    simp at fixed
 
 private theorem localStep {t : Tree} (ok : localGraph t = true) {s u : Resource.State}
     (step : Resource.Step t s u) (h : LocalStack s.stack) : LocalStack u.stack := by
@@ -142,6 +153,7 @@ private theorem onShare {t : Tree} {h other c' : Nat} {f' : Bool} {k k' : List F
   case save => exact absurd (loc _ (List.mem_cons_self ..)) (by simp [local_])
   case restore => exact absurd (loc _ (List.mem_cons_self ..)) (by simp [local_])
   case restoreUnset => exact absurd (loc _ (List.mem_cons_self ..)) (by simp [local_])
+  case set => exact absurd (loc _ (List.mem_cons_self ..)) (by simp [local_])
   case needZero f b r v k =>
     obtain rfl : h = 0 := by omega
     exact absurd (safe _ .needZero) (by simp)
@@ -265,8 +277,9 @@ theorem sound_shared (ok : check t = true) (valid : ∀ th ∈ threads, th.Check
     · simpa [Function.comp_def] using count
     · intro p mem
       obtain ⟨q, member, rfl⟩ := List.mem_map.mp mem
-      exact (split.safe ok valid member).returned
-        (done _ (split.stacks ▸ List.mem_map_of_mem (f := fun p => p.2.stack) member))
+      have who := valid q.1 (split.threads ▸ List.mem_map_of_mem member)
+      exact localOutcome who.loc who.found ((split.safe ok valid member).returned
+        (done _ (split.stacks ▸ List.mem_map_of_mem (f := fun p => p.2.stack) member)))
 
 section Ownership
 open _root_.Iris _root_.Iris.OFE _root_.Iris.ORA _root_.CommMonoidLike

@@ -56,6 +56,25 @@ out:
 """)
 
 
+def reset(name, new, done="%ok, label %out, label %retry", before=""):
+    """Replace the counter bits of whatever value the exchange finds."""
+    ptr = "ptr elementtype(i64) @__preempt_count"
+    return define(name, f"""{before}  %first = {READ}
+  br label %retry
+retry:
+  %old = phi i64 [ %first, %0 ], [ %seen, %retry ]
+  %flags = and i64 %old, {FLAG}
+  %other = or disjoint i64 %flags, 2
+  %pair = call {{ i8, i64 }} asm "cmpxchgq $3, %gs:$2", "={{@ccz}},={{ax}},=*m,r,1,*m,~{{memory}}"({ptr}, i64 {new}, i64 %old, {ptr})
+  %seen = extractvalue {{ i8, i64 }} %pair, 1
+  %zf = extractvalue {{ i8, i64 }} %pair, 0
+  %ok = trunc nuw i8 %zf to i1
+  br i1 {done}
+out:
+  ret void
+""")
+
+
 def call(name):
     return f"  call void @{name}(i1 true, i64 0)\n"
 
@@ -109,6 +128,15 @@ UNITS = {
             + write_back("on_failure", done="%ok, label %retry, label %out")
             + write_back("later", after="  call void @lock(i1 true, i64 0)\n")
             + write_back("unchecked", done="%c, label %out, label %retry"),
+    # An exchange may write a constant next to the flag bits.
+    "f.ll": reset("to_two", "%other") + reset("to_zero", "%flags")
+            + straight("after_reset", call("to_two"), DEC)
+            + straight("too_far", call("to_zero"), DEC)
+            + reset("kept", "%other", before=INC)
+            + reset("unknown", "%v")
+            # The failure edge writes nothing.
+            + reset("one_try", "%other", done="%ok, label %out, label %quit\nquit:\n  ret void\n"
+                    "dead:\n  br i1 %c, label %out, label %retry"),
 }
 
 
@@ -129,7 +157,14 @@ class ResourceTest(unittest.TestCase):
         code, report = self.run_tool("--root", "nested", "--flag-mask", "0x8000000000000000")
         self.assertEqual(code, 0)
         self.assertTrue(report["stats"]["replayed"])
-        found = {f["name"]: (f["req"], f["peak"], f["deltas"]) for f in report["functions"]}
+        found = {f["name"]: (f["req"], f["peak"], f["deltas"]) for f in report["functions"]
+                 if f["unit"] != "f.ll"}
+        fixed = {f["name"]: (f["req"], f["peak"], f["deltas"], f["consts"])
+                 for f in report["functions"] if f["unit"] == "f.ll"}
+        self.assertEqual(fixed, {
+            "to_two": (0, 2, [], [2]), "to_zero": (0, 0, [], [0]),
+            "after_reset": (0, 2, [], [1]), "kept": (0, 2, [], [2]),
+            "one_try": (0, 2, [0], [2])})
         # Both linked candidates keep their own summary.
         self.assertEqual(sorted(f["peak"] for f in report["functions"] if f["name"] == "either"), [0, 1])
         del found["either"]
@@ -140,8 +175,8 @@ class ResourceTest(unittest.TestCase):
             # The unit kept by `lock` is gone again.
             "restores": (0, 1, [0]), "restoring": (1, 1, [-1]), "on_failure": (0, 1, [0, 1])})
         self.assertEqual(report["stats"]["unsummarized"], {
-            "unmodeled counter update": 16, "callee without summary": 2, "unbounded height": 1,
-            "no fixed point": 1})
+            "unmodeled counter update": 17, "callee without summary": 2, "unbounded height": 1,
+            "no fixed point": 1, "release below a constant": 1})
 
     def test_root_underflow(self):
         code, report = self.run_tool("--root", "unlock", "--propose-only")

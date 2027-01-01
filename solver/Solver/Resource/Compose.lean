@@ -1,14 +1,18 @@
 /-!
 # Interprocedural counter summaries
 
-Each function proposes an entry requirement, a peak and a set of net changes.
-Each block lists the net heights, relative to function entry, at which control
-can arrive. The checker replays every block at every listed height and consumes
+Each function proposes an entry requirement, a peak, a set of net changes and a
+set of constants the counter may be fixed to.
+Each block lists the heights at which control can arrive, each either relative
+to function entry or a constant. The checker replays every block at every listed height and consumes
 callee summaries at calls. Soundness is an invariant over an explicit call
 stack, so recursive summaries need no ranking and are not assumed.
 
 A frame can save the counter and later restore it. The saved value is private
 to its invocation, and a restore without an earlier save is a failure.
+
+A frame can also set the counter to a constant. Later changes are then relative
+to that constant, which the caller sees as an absolute outcome.
 -/
 
 namespace Solver.Resource
@@ -16,8 +20,11 @@ namespace Solver.Resource
 structure Summary where
   req : Nat
   peak : Nat
-  /-- Alternative net changes. Empty means that no path returns. -/
+  /-- Alternative net changes. -/
   deltas : List Int
+  /-- Alternative final values which do not depend on the entry value. No path
+  returns if this and `deltas` are both empty. -/
+  consts : List Nat
   deriving Repr, DecidableEq
 
 inductive Act where
@@ -30,7 +37,32 @@ inductive Act where
   | save
   /-- Set the counter to the value this frame saved. -/
   | restore
+  /-- Set the counter to a constant. -/
+  | set (value : Nat)
   deriving Repr, DecidableEq
+
+/-- A counter value as seen by one invocation. -/
+inductive Height where
+  /-- A net change since entry. -/
+  | rel (offset : Int)
+  /-- A value fixed since entry. -/
+  | abs (value : Nat)
+  deriving Repr, DecidableEq
+
+/-- The height after a net change. Executions keep the constant nonnegative. -/
+def Height.shift : Height → Int → Height
+  | .rel h, d => .rel (h + d)
+  | .abs v, d => .abs (v + d).toNat
+
+/-- A constant height is bounded by what every permitted entry value allows. -/
+def Height.fits (s : Summary) : Height → Bool
+  | .rel h => decide (h ≤ s.peak)
+  | .abs v => decide (v ≤ s.req + s.peak)
+
+/-- A callee with summary `c` may run at this height. -/
+def Height.admits (s c : Summary) : Height → Bool
+  | .rel h => decide ((c.req : Int) ≤ h + s.req) && decide (h + c.peak ≤ s.peak)
+  | .abs v => decide (c.req ≤ v) && decide (v + c.peak ≤ s.req + s.peak)
 
 structure Block where
   acts : List Act
@@ -40,10 +72,13 @@ structure Block where
   heights : List Int
   /-- Arrivals after a save, as present height and saved height. -/
   marked : List (Int × Int)
+  /-- Arrivals where the present or the saved height is a constant. -/
+  fixed : List (Height × Option Height) := []
 
-def Block.has (b : Block) (h : Int) : Option Int → Bool
-  | none => b.heights.contains h
-  | some v => b.marked.contains (h, v)
+def Block.has (b : Block) : Height → Option Height → Bool
+  | .rel h, none => b.heights.contains h
+  | .rel h, some (.rel v) => b.marked.contains (h, v)
+  | h, m => b.fixed.contains (h, m)
 
 structure Fn where
   sum : Summary
@@ -73,36 +108,44 @@ theorem Tree.member {t : Tree} {i : Nat} {f : Fn} (h : t.lookup i = some f) : f 
     · exact .inr (right h)
 
 def summaryOf (t : Tree) : Act → Option Summary
-  | .acq n => some ⟨0, n, [(n : Int)]⟩
-  | .rel n => some ⟨n, 0, [-(n : Int)]⟩
-  | .need => some ⟨1, 0, [0]⟩
+  | .acq n => some ⟨0, n, [(n : Int)], []⟩
+  | .rel n => some ⟨n, 0, [-(n : Int)], []⟩
+  | .need => some ⟨1, 0, [0], []⟩
   | .call g => (t.lookup g).map Fn.sum
   | .save => none
   | .restore => none
+  | .set _ => none
 
 /-- `m` is the saved height, if this invocation has saved one. -/
-def walk (t : Tree) (s : Summary) (done : Int → Option Int → Bool) :
-    List Act → Int → Option Int → Bool
-  | [], h, m => decide (h ≤ s.peak) && done h m
+def walk (t : Tree) (s : Summary) (done : Height → Option Height → Bool) :
+    List Act → Height → Option Height → Bool
+  | [], h, m => h.fits s && done h m
   | .save :: rest, h, _ => walk t s done rest h (some h)
   | .restore :: rest, h, m =>
     match m with
     | none => false
-    | some v => decide (h ≤ s.peak) && walk t s done rest v (some v)
+    | some v => h.fits s && walk t s done rest v (some v)
+  | .set n :: rest, h, m => h.fits s && walk t s done rest (.abs n) m
   | a :: rest, h, m =>
     match summaryOf t a with
     | none => false
     | some c =>
-      decide ((c.req : Int) ≤ h + s.req) && decide (h + c.peak ≤ s.peak) &&
-        c.deltas.all fun d => walk t s done rest (h + d) m
+      h.admits s c && (c.deltas.all fun d => walk t s done rest (h.shift d) m) &&
+        c.consts.all fun n => walk t s done rest (.abs n) m
 
-def done (f : Fn) (b : Block) (h : Int) (m : Option Int) : Bool :=
-  (!b.ret || f.sum.deltas.contains h) &&
+/-- The summary lists this height among its outcomes. -/
+def Summary.returns (s : Summary) : Height → Bool
+  | .rel h => s.deltas.contains h
+  | .abs v => s.consts.contains v
+
+def done (f : Fn) (b : Block) (h : Height) (m : Option Height) : Bool :=
+  (!b.ret || f.sum.returns h) &&
     b.succ.all fun j => (f.blocks[j]?).any fun n => n.has h m
 
 def checkBlock (t : Tree) (f : Fn) (b : Block) : Bool :=
-  (b.heights.all fun h => walk t f.sum (done f b) b.acts h none) &&
-    b.marked.all fun p => walk t f.sum (done f b) b.acts p.1 (some p.2)
+  (b.heights.all fun h => walk t f.sum (done f b) b.acts (.rel h) none) &&
+    (b.marked.all fun p => walk t f.sum (done f b) b.acts (.rel p.1) (some (.rel p.2))) &&
+    b.fixed.all fun p => walk t f.sum (done f b) b.acts p.1 p.2
 
 def checkFn (t : Tree) (f : Fn) : Bool :=
   (f.blocks[0]?).any (fun b => b.heights.contains 0) && f.blocks.all (checkBlock t f)
@@ -146,6 +189,8 @@ inductive Step (t : Tree) : State → State → Prop where
       Step t ⟨c, false, ⟨f, b, .restore :: r, some v⟩ :: k⟩ ⟨v, false, ⟨f, b, r, some v⟩ :: k⟩
   | restoreUnset {c f b r k} :
       Step t ⟨c, false, ⟨f, b, .restore :: r, none⟩ :: k⟩ ⟨c, true, ⟨f, b, r, none⟩ :: k⟩
+  | set {c f b n r v k} :
+      Step t ⟨c, false, ⟨f, b, .set n :: r, v⟩ :: k⟩ ⟨n, false, ⟨f, b, r, v⟩ :: k⟩
   | call {c f b r v k g G B} : t.lookup g = some G → G.blocks[0]? = some B →
       Step t ⟨c, false, ⟨f, b, .call g :: r, v⟩ :: k⟩
         ⟨c, false, ⟨g, 0, B.acts, none⟩ :: ⟨f, b, r, v⟩ :: k⟩
@@ -165,24 +210,30 @@ theorem Steps.trans {t : Tree} {s u v : State} (a : Steps t s u) (b : Steps t u 
   | refl => exact a
   | tail _ step ih => exact .tail ih step
 
-/-- A saved height describes the frame's saved counter, relative to its entry
-value `n`. -/
-private def Saved (n : Nat) (m : Option Int) (v : Option Nat) : Prop :=
-  ∀ x, m = some x → ∃ a : Nat, v = some a ∧ (a : Int) = n + x
+/-- The counter value `c` is at height `h` in a frame entered at value `n`. -/
+private def Holds (n : Nat) : Height → Nat → Prop
+  | .rel h, c => (c : Int) = n + h
+  | .abs v, c => c = v
+
+/-- The value `c` is an outcome of a call entered at value `n`. -/
+def Summary.Outcome (s : Summary) (n c : Nat) : Prop :=
+  (∃ d ∈ s.deltas, (c : Int) = n + d) ∨ c ∈ s.consts
+
+/-- A saved height describes the frame's saved counter. -/
+private def Saved (n : Nat) (m : Option Height) (v : Option Nat) : Prop :=
+  ∀ x, m = some x → ∃ a : Nat, v = some a ∧ Holds n x a
 
 /-- `c₀` is the counter on entry to the outermost function `top`. -/
 private inductive Wf (t : Tree) (c₀ : Nat) (top : Summary) : Nat → List Frame → Prop where
-  | done {c : Nat} : (∃ d ∈ top.deltas, (c : Int) = c₀ + d) → c ≤ c₀ + top.peak → Wf t c₀ top c []
-  | frame {c : Nat} {f b r v k F B} (n : Nat) (h : Int) (m : Option Int) :
-      t.lookup f = some F → F.blocks[b]? = some B → F.sum.req ≤ n → (c : Int) = n + h →
+  | done {c : Nat} : top.Outcome c₀ c → c ≤ c₀ + top.peak → Wf t c₀ top c []
+  | frame {c : Nat} {f b r v k F B} (n : Nat) (h : Height) (m : Option Height) :
+      t.lookup f = some F → F.blocks[b]? = some B → F.sum.req ≤ n → Holds n h c →
       Saved n m v → walk t F.sum (done F B) r h m = true → n + F.sum.peak ≤ c₀ + top.peak →
-      (∀ c' : Nat, (∃ d ∈ F.sum.deltas, (c' : Int) = n + d) → c' ≤ n + F.sum.peak →
-        Wf t c₀ top c' k) →
+      (∀ c' : Nat, F.sum.Outcome n c' → c' ≤ n + F.sum.peak → Wf t c₀ top c' k) →
       Wf t c₀ top c (⟨f, b, r, v⟩ :: k)
 
-private theorem walk_le {t s done'} {r : List Act} {h : Int} {m : Option Int}
-    (w : walk t s done' r h m = true) :
-    h ≤ s.peak := by
+private theorem walk_fits {t s done'} {r : List Act} {h : Height} {m : Option Height}
+    (w : walk t s done' r h m = true) : h.fits s = true := by
   induction r generalizing h m with
   | nil => simp [walk] at w; exact w.1
   | cons a rest ih =>
@@ -192,28 +243,46 @@ private theorem walk_le {t s done'} {r : List Act} {h : Int} {m : Option Int}
       cases m with
       | none => simp [walk] at w
       | some v =>
-        simp only [walk, Bool.and_eq_true, decide_eq_true_eq] at w
+        simp only [walk, Bool.and_eq_true] at w
         exact w.1
+    | set =>
+      simp only [walk, Bool.and_eq_true] at w
+      exact w.1
     | acq | rel | need =>
-      simp only [walk, summaryOf, Bool.and_eq_true, decide_eq_true_eq] at w
-      omega
+      simp only [walk, summaryOf, Bool.and_eq_true] at w
+      cases h <;> simp [Height.admits, Height.fits] at w ⊢ <;> omega
     | call g =>
       simp only [walk] at w
       split at w
       · simp at w
-      · simp only [Bool.and_eq_true, decide_eq_true_eq] at w
-        omega
+      · simp only [Bool.and_eq_true] at w
+        cases h <;> simp [Height.admits, Height.fits] at w ⊢ <;> omega
 
-private theorem walk_cons {t s done'} {a : Act} {r : List Act} {h : Int} {m : Option Int}
-    {c : Summary} (w : walk t s done' (a :: r) h m = true) (sum : summaryOf t a = some c) :
-    (c.req : Int) ≤ h + s.req ∧ h + c.peak ≤ s.peak ∧
-      ∀ d ∈ c.deltas, walk t s done' r (h + d) m = true := by
-  cases a with
-  | save => simp [summaryOf] at sum
-  | restore => simp [summaryOf] at sum
-  | acq | rel | need | call =>
-    simp only [walk, sum, Bool.and_eq_true, decide_eq_true_eq, List.all_eq_true] at w
-    exact ⟨w.1.1, w.1.2, w.2⟩
+private theorem fits_bound {s : Summary} {h : Height} {n c : Nat} (fits : h.fits s = true)
+    (at_ : Holds n h c) (req : s.req ≤ n) : c ≤ n + s.peak := by
+  cases h <;> simp [Height.fits, Holds] at fits at_ <;> omega
+
+private theorem walk_cons {t s done'} {a : Act} {r : List Act} {h : Height} {m : Option Height}
+    {g : Summary} (w : walk t s done' (a :: r) h m = true) (sum : summaryOf t a = some g)
+    {n c : Nat} (at_ : Holds n h c) (req : s.req ≤ n) :
+    g.req ≤ c ∧ c + g.peak ≤ n + s.peak ∧
+      (∀ d ∈ g.deltas, ∀ c' : Nat, (c' : Int) = c + d → ∃ h', Holds n h' c' ∧
+        walk t s done' r h' m = true) ∧
+      ∀ c' ∈ g.consts, walk t s done' r (.abs c') m = true := by
+  have parts : h.admits s g = true ∧ (∀ d ∈ g.deltas, walk t s done' r (h.shift d) m = true) ∧
+      ∀ v ∈ g.consts, walk t s done' r (.abs v) m = true := by
+    cases a with
+    | save => simp [summaryOf] at sum
+    | restore => simp [summaryOf] at sum
+    | set => simp [summaryOf] at sum
+    | acq | rel | need | call =>
+      simp only [walk, sum, Bool.and_eq_true, List.all_eq_true] at w
+      exact ⟨w.1.1, w.1.2, w.2⟩
+  obtain ⟨fits, moved, consts⟩ := parts
+  have room : g.req ≤ c ∧ c + g.peak ≤ n + s.peak := by
+    cases h <;> simp [Height.admits, Holds] at fits at_ <;> omega
+  refine ⟨room.1, room.2, fun d hd c' eq => ⟨h.shift d, ?_, moved d hd⟩, consts⟩
+  cases h <;> simp [Height.shift, Holds] at at_ ⊢ <;> omega
 
 variable {t : Tree}
 
@@ -221,17 +290,21 @@ private theorem checked (ok : check t = true) {f : Nat} {F : Fn} (h : t.lookup f
     checkFn t F = true :=
   List.all_eq_true.mp ok F (Tree.member h)
 
-private theorem enter (ok : check t = true) {f b : Nat} {F : Fn} {B : Block} {h : Int}
-    {m : Option Int} (hf : t.lookup f = some F) (hb : F.blocks[b]? = some B)
+private theorem enter (ok : check t = true) {f b : Nat} {F : Fn} {B : Block} {h : Height}
+    {m : Option Height} (hf : t.lookup f = some F) (hb : F.blocks[b]? = some B)
     (mem : B.has h m = true) : walk t F.sum (done F B) B.acts h m = true := by
   have all := (Bool.and_eq_true_iff.mp (checked ok hf)).2
-  have one := Bool.and_eq_true_iff.mp (List.all_eq_true.mp all B (List.mem_of_getElem? hb))
-  cases m with
-  | none => exact List.all_eq_true.mp one.1 h (List.contains_iff_mem.mp mem)
-  | some v => exact List.all_eq_true.mp one.2 (h, v) (List.contains_iff_mem.mp mem)
+  have one := List.all_eq_true.mp all B (List.mem_of_getElem? hb)
+  simp only [checkBlock, Bool.and_eq_true, List.all_eq_true] at one
+  obtain ⟨⟨plain, marked⟩, fixed⟩ := one
+  unfold Block.has at mem
+  split at mem
+  · exact plain _ (List.contains_iff_mem.mp mem)
+  · exact marked (_, _) (List.contains_iff_mem.mp mem)
+  · exact fixed (h, m) (List.contains_iff_mem.mp mem)
 
 private theorem entry (ok : check t = true) {f : Nat} {F : Fn} {B : Block} (hf : t.lookup f = some F)
-    (hb : F.blocks[0]? = some B) : walk t F.sum (done F B) B.acts 0 none = true := by
+    (hb : F.blocks[0]? = some B) : walk t F.sum (done F B) B.acts (.rel 0) none = true := by
   have first := (Bool.and_eq_true_iff.mp (checked ok hf)).1
   rw [hb] at first
   exact enter ok hf hb (by simpa [Block.has] using first)
@@ -246,33 +319,32 @@ private theorem preserve (ok : check t = true) {c₀ top s u} (good : Good t c�
   | @acq c f b a r v k =>
     cases wf with
     | frame n h m hf hb req eq saved w bound rest =>
-      obtain ⟨_, _, next⟩ := walk_cons w (c := ⟨0, a, [(a : Int)]⟩) rfl
-      exact ⟨rfl, .frame n (h + a) m hf hb req (by (try simp only at *); omega) saved
-        (next a (by simp)) bound rest⟩
+      obtain ⟨_, _, next, _⟩ := walk_cons w (g := ⟨0, a, [(a : Int)], []⟩) rfl eq req
+      obtain ⟨h', eq', w'⟩ := next a (by simp) (c + a) (by (try simp only at *); omega)
+      exact ⟨rfl, .frame n h' m hf hb req eq' saved w' bound rest⟩
   | @rel c f b a r v k le =>
     cases wf with
     | frame n h m hf hb req eq saved w bound rest =>
-      obtain ⟨_, _, next⟩ := walk_cons w (c := ⟨a, 0, [-(a : Int)]⟩) rfl
-      exact ⟨rfl, .frame n (h + -a) m hf hb req (by (try simp only at *); omega) saved
-        (next (-a) (by simp)) bound rest⟩
+      obtain ⟨_, _, next, _⟩ := walk_cons w (g := ⟨a, 0, [-(a : Int)], []⟩) rfl eq req
+      obtain ⟨h', eq', w'⟩ := next (-a) (by simp) (c - a) (by (try simp only at *); omega)
+      exact ⟨rfl, .frame n h' m hf hb req eq' saved w' bound rest⟩
   | @relShort c f b a r v k short =>
     cases wf with
     | frame n h m hf hb req eq saved w bound rest =>
-      obtain ⟨enough, _, _⟩ := walk_cons w (c := ⟨a, 0, [-(a : Int)]⟩) rfl
-      simp only at enough eq
+      obtain ⟨enough, _⟩ := walk_cons w (g := ⟨a, 0, [-(a : Int)], []⟩) rfl eq req
+      simp only at enough
       omega
-  | need =>
+  | @need c f b r v k =>
     cases wf with
     | frame n h m hf hb req eq saved w bound rest =>
-      obtain ⟨_, _, next⟩ := walk_cons w (c := ⟨1, 0, [0]⟩) rfl
-      exact ⟨rfl, .frame n (h + 0) m hf hb req (by (try simp only at *); omega) saved
-        (next 0 (by simp)) bound rest⟩
+      obtain ⟨_, _, next, _⟩ := walk_cons w (g := ⟨1, 0, [0], []⟩) rfl eq req
+      obtain ⟨h', eq', w'⟩ := next 0 (by simp) (c + 1) (by (try simp only at *); omega)
+      exact ⟨rfl, .frame n h' m hf hb req eq' saved w' bound rest⟩
   | needZero =>
     cases wf with
     | frame n h m hf hb req eq saved w bound rest =>
-      obtain ⟨enough, _, _⟩ := walk_cons w (c := ⟨1, 0, [0]⟩) rfl
-      simp only at enough eq
-      omega
+      obtain ⟨enough, _⟩ := walk_cons w (g := ⟨1, 0, [0], []⟩) (by simp [summaryOf]) eq req
+      simp at enough
   | save =>
     cases wf with
     | frame n h m hf hb req eq saved w bound rest =>
@@ -298,16 +370,23 @@ private theorem preserve (ok : check t = true) {c₀ top s u} (good : Good t c�
       | some x =>
         obtain ⟨a, ha, _⟩ := saved x rfl
         cases ha
+  | @set c f b a r v k =>
+    cases wf with
+    | frame n h m hf hb req eq saved w bound rest =>
+      simp only [walk, Bool.and_eq_true] at w
+      exact ⟨rfl, .frame n (.abs a) m hf hb req rfl saved w.2 bound rest⟩
   | @call c f b r v k g G B hg hB =>
     cases wf with
     | @frame _ _ _ _ _ _ F B' n h m hf hb req eq saved w bound rest =>
-      obtain ⟨enough, fits, next⟩ := walk_cons w (c := G.sum) (by simp [summaryOf, hg])
-      refine ⟨rfl, .frame c 0 none hg hB (by (try simp only at *); omega)
-        (by (try simp only at *); omega) (fun _ h => by cases h) (entry ok hg hB)
-        (by (try simp only at *); omega) ?_⟩
-      rintro c' ⟨d, hd, hm⟩ _
-      exact .frame n (h + d) m hf hb req (by (try simp only at *); omega) saved (next d hd)
-        bound rest
+      obtain ⟨enough, fits, moved, consts⟩ :=
+        walk_cons w (g := G.sum) (by simp [summaryOf, hg]) eq req
+      refine ⟨rfl, .frame c (.rel 0) none hg hB enough (by simp [Holds])
+        (fun _ h => by cases h) (entry ok hg hB) (by (try simp only at *); omega) ?_⟩
+      intro c' out _
+      rcases out with ⟨d, hd, value⟩ | member
+      · obtain ⟨h', eq', w'⟩ := moved d hd c' value
+        exact .frame n h' m hf hb req eq' saved w' bound rest
+      · exact .frame n (.abs c') m hf hb req rfl saved (consts c' member) bound rest
   | @jump c f b v k j F B N hf hB hj hN =>
     cases wf with
     | @frame _ _ _ _ _ _ F' B' n h m hf' hb' req eq saved w bound rest =>
@@ -323,15 +402,21 @@ private theorem preserve (ok : check t = true) {c₀ top s u} (good : Good t c�
     | @frame _ _ _ _ _ _ F' B' n h m hf' hb' req eq saved w bound rest =>
       rw [hf] at hf'; cases hf'
       rw [hB] at hb'; cases hb'
-      simp only [walk, done, hr, Bool.not_true, Bool.false_or, Bool.and_eq_true,
-        decide_eq_true_eq] at w
-      exact ⟨rfl, rest c ⟨h, List.contains_iff_mem.mp w.2.1, eq⟩ (by (try simp only at *); omega)⟩
+      have fits := walk_fits w
+      simp only [walk, done, hr, Bool.not_true, Bool.false_or, Bool.and_eq_true] at w
+      refine ⟨rfl, rest c ?_ (fits_bound fits eq req)⟩
+      have out := w.2.1
+      cases h with
+      | rel d => exact .inl ⟨d, List.contains_iff_mem.mp out, eq⟩
+      | abs x =>
+        obtain rfl : c = x := eq
+        exact .inr (List.contains_iff_mem.mp out)
 
 /-- Safety of every execution from the entry of a checked function. -/
 structure Safe (s : Summary) (c₀ : Nat) (u : State) : Prop where
   noUnderflow : u.failed = false
   bounded : u.count ≤ c₀ + s.peak
-  returned : u.stack = [] → ∃ d ∈ s.deltas, (u.count : Int) = c₀ + d
+  returned : u.stack = [] → s.Outcome c₀ u.count
 
 private theorem Good.safe {c₀ top u} (good : Good t c₀ top u) :
     Safe top c₀ u := by
@@ -341,7 +426,7 @@ private theorem Good.safe {c₀ top u} (good : Good t c₀ top u) :
   cases wf with
   | done ret le => exact ⟨live, by omega, fun _ => by rw [hc]; exact ret⟩
   | frame n h m hf hb req eq saved w bound rest =>
-    have := walk_le w
+    have := fits_bound (walk_fits w) eq req
     exact ⟨live, by omega, fun e => by rw [hk] at e; simp at e⟩
 
 def initial (f : Nat) (B : Block) (c₀ : Nat) : State := ⟨c₀, false, [⟨f, 0, B.acts, none⟩]⟩
@@ -352,7 +437,7 @@ theorem sound (ok : check t = true) {f : Nat} {F : Fn} {B : Block} (hf : t.looku
   refine Good.safe (?_ : Good t c₀ F.sum u)
   induction run with
   | refl =>
-    refine ⟨rfl, .frame c₀ 0 none hf hb req (by simp [initial]) (fun _ h => by cases h)
+    refine ⟨rfl, .frame c₀ (.rel 0) none hf hb req (by simp [initial, Holds]) (fun _ h => by cases h)
       (entry ok hf hb) (Nat.le_refl _) ?_⟩
     intro c' ret le
     exact .done ret le

@@ -126,6 +126,27 @@ earn dispatch credit. The recursive rule uses `Solver.CallGraph.bottomUp`.
 A lower rank supplies a complete proof. At the same rank only a strictly
 shorter execution can supply a result. A higher rank gives no value fact.
 
+## Callback arguments and borrowed fields
+
+The default `klean-solve flow scc --work-dir IR --json graph.json --out-lean replay.lean`
+and its `--memory` variant join the direct callers of local and hidden definitions.
+A callback can arrive in a parameter or in a fixed field of an entry allocation.
+The field needs a dominating initializer. Publishing the pointer, missing a caller,
+or writing even one overlapping byte leaves the site open.
+
+`stats.callback_sites` is a subset of `resolved_indirect`. Each such site lists
+`callback_inputs` in table order, with the supplying implementation, call position
+and argument index. For fields the report also gives the allocation, byte offset,
+extent, initializer and separate writes. The table enumerates alternatives across
+invocations. Its indices have no physical address interpretation.
+
+`ObjectFrame.discharge` checks these alternatives against the same table used by
+the SCC graph. Given an initializing store and a projection of intervening steps
+to the write footprint, the proof preserves both the bytes and poison status.
+Binding actual invocations to the incoming edges, mapping addresses to
+implementations and justifying that projection (including interference) remain
+obligations. These counts give no linked execution or return-range credit.
+
 ## Indirect return ranges
 
 `klean-solve flow scc --dispatch` also checks callers that need results

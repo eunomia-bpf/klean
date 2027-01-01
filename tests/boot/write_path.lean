@@ -1,6 +1,6 @@
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.PostedRoundtrip
-import Solver.EndToEnd.PolledRoundtrip
+import Solver.EndToEnd.FullWrite
 
 namespace WritePathCheck
 open Solver.Core Solver.Machine Solver.Machine.Privilege Solver.EndToEnd Solver.EndToEnd.WritePath
@@ -242,14 +242,19 @@ private def before : Arch.X86.State :=
 private def entry : LinkedBlock.State base :=
   { handler with cpus := fun _ => ⟨before, [[0xeb, 0]], fun _ => none, ()⟩ }
 
-private theorem bound : SyscallEntry.BoundText hole (TranslatedBlock.tlb entry 0)
+private theorem boundFor (view : Privilege.Space) (which : view = hole ∨ view = space) :
+    SyscallEntry.BoundText view (TranslatedBlock.tlb entry 0)
     entry.memory (Solver.Binary.layout 0xff3 stub) := by
   intro x hx
   change x ∈ [⟨0xff3, [0xba, 12, 0, 0, 0]⟩, ⟨0xff8, [0x0f, 5]⟩] at hx
   simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
-  rcases hx with rfl | rfl
-  · exact ⟨0x8f3, by unfold TranslatedBlock.Maps; decide +kernel, by decide +kernel⟩
-  · exact ⟨0x8f8, by unfold TranslatedBlock.Maps; decide +kernel, by decide +kernel⟩
+  rcases which with rfl | rfl <;> rcases hx with rfl | rfl
+  all_goals first
+    | exact ⟨0x8f3, by unfold TranslatedBlock.Maps; decide +kernel, by decide +kernel⟩
+    | exact ⟨0x8f8, by unfold TranslatedBlock.Maps; decide +kernel, by decide +kernel⟩
+
+private theorem bound : SyscallEntry.BoundText hole (TranslatedBlock.tlb entry 0)
+    entry.memory (Solver.Binary.layout 0xff3 stub) := boundFor hole (.inl rfl)
 
 private theorem decoded : Solver.Binary.summarize 0xff3 stub = some (.entry moves) := by
   have lifted : Solver.Binary.lift (Solver.Binary.layout 0xff3 stub) =
@@ -343,5 +348,43 @@ example (cfg : Arch.X86.Config) (z : DMA.State base ports.bank.spec)
       (by unfold SamePrefixMapping; decide +kernel)
   exact ⟨entered, recover _ (by decide +kernel), ⟨f, dma, drained, ram, bank⟩,
     u, step, resumed.trans ram, pc, result, full.trans (read.symm.trans (by decide +kernel)), visible⟩
+
+-- A full write crosses both frames. Extra busy samples and unused ready
+-- samples cannot add bytes. Omitting the last ready sample loses the newline.
+private def full := UserCopy.run (request space (fun _ => none) caller dst) initial.memory 12
+private def schedule : List UInt8 := [0, 2, 0] ++ List.replicate 12 2
+
+example : PolledOutput.observe ports 0 0
+    (PolledOutput.trace ports 0 0 (List.replicate 11 2) data) ≠ data := by decide +kernel
+
+private def completeExit : LinkedBlock.State base :=
+  { handler with memory := full.ram, cpus := fun i =>
+    let c := handler.cpus i
+    { c with tlb := fun _ => none
+             arch := { c.arch with isa := { c.arch.isa with regs := c.arch.isa.regs.set .rax 12 } } } }
+
+example (cfg : Arch.X86.Config) (z : DMA.State base ports.bank.spec)
+    (same : z.memory = full.ram) (empty : z.bus 0 = []) :
+    let x : FullWrite.Context base ports :=
+      ⟨0, 0, space, priv, entry, initial, dst, dst, z, completeExit, cfg⟩
+    ∃ u, FullWrite.Completed x stub moves 0 0 data schedule u := by
+  intro x
+  have allBytes : CopyOut.Alias dst.table dst.permit dst.cache dst.base dst full.done := by
+    refine ⟨by decide +kernel, fun j _ b hit => ⟨?_, rfl⟩⟩
+    simpa [UserCopy.Window.resolve, UserCopy.Window.va, dst, guard] using hit
+  have call : FullWrite.Call space (fun _ => none) entry.memory
+      (Solver.Binary.Stub.shuffle moves before) 0 0 data :=
+    ⟨rfl, rfl, by decide +kernel, by decide +kernel⟩
+  refine FullWrite.execute x (by decide +kernel) (by decide +kernel) decoded shortVerified call ?_
+  dsimp only [FullWrite.Ready, FullWrite.Context.arch, FullWrite.Context.copied, x]
+  refine ⟨rfl, rfl, rfl, boundFor space (.inr rfl), rfl, ?_, ⟨0x7fe, ?_, ?_⟩, rfl,
+    separate, ⟨⟨buffers.srcFit, buffers.dstFit, buffers.owned, buffers.distinct⟩, buffers.mapped⟩,
+    ?_, ?_, allBytes, same, empty, rfl, ?_, ?_, rfl, rfl, ?_, ?_, ⟨0x800, ?_, ?_⟩,
+    ⟨0x8fa, ?_⟩, separate, fun _ _ => rfl⟩
+  all_goals first
+    | intro r h; cases r <;> first | rfl | contradiction
+    | unfold TranslatedBlock.Maps; decide +kernel
+    | unfold UserCopy.Protected; decide +kernel
+    | decide +kernel
 
 end WritePathCheck

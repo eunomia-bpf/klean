@@ -891,6 +891,25 @@ def alternative(site, text):
     raise Unsupported("alternative")
 
 
+def divider_clear(site, text):
+    """An input-only 32-bit DIV of 0:0 by 1, used to overwrite divider state.
+
+    The constraints declare no output. The literal operands make the quotient
+    and remainder equal the EAX and EDX inputs. Other operands are rejected.
+    """
+    require(re.fullmatch(r"div\s+\$2", text))
+    require(site["flags"] == ["sideeffect"] and site["signature"] == "void")
+    require(site["result"] is None)
+    clobbers = site["clobbers"]
+    require(set(clobbers) <= {"flags", "cc", "dirflag", "fpsr", "memory"})
+    require({"flags", "cc"} & set(clobbers))
+    require(site["constraints"].split(",") ==
+            ["{ax}", "{dx}", "r"] + ["~{" + c + "}" for c in clobbers])
+    require(templates.inputs(site) == {0: "i32 0", 1: "i32 0", 2: "i32 1"})
+    code = "⟨.div, false, .rcx⟩"
+    return Case("x86_64", "divl %ecx", code, kind="wide")
+
+
 def access_paths(site, text):
     """One flag operation, optionally replaced by an empty executable path."""
     sections = [templates.operations(s) for s in templates.split_sections(text)]
@@ -1258,7 +1277,11 @@ def project(site, reason):
                 paths.append(([], dict(fallthrough=True)))
                 continue
             op, = ops
-            if target := templates.direct_call(site, op):
+            if re.match(r"div\s", op):
+                paths.append(([divider_clear(site, op)],
+                              dict(fallthrough=True, fault="DE", exception_delivery="external",
+                                   register_binding="external")))
+            elif target := templates.direct_call(site, op):
                 paths.append(([transfer("callq")], dict(callee=target, continuation=site["index"] + 1)))
             else:
                 paths.append(([alternative(site, op)], dict(fallthrough=True)))

@@ -54,14 +54,22 @@ def ssa_body(fn, layout, edges):
             return [ins]
         array = re.fullmatch(r"\[\d+ x (.+)\]", ins["elem"])
         steps = ins["steps"]
-        if (not array or len(steps) < 2 or steps[0][1] != "0"
-                or not steps[1][1].startswith("%") or not ins.get("result")):
+        if len(steps) < 2 or not ins.get("result"):
             return [ins]
-        offset = layout.fixed_gep(ins["elem"], [steps[0], (steps[1][0], "0"), *steps[2:]])
-        shape = layout.layout(array[1])
+        # A pointer to the first record uses the outer allocation stride.
+        # A pointer to the array uses a leading zero and the element stride.
+        index = 1 if array and steps[0][1] == "0" else 0
+        width, operand = steps[index]
+        if (not operand.startswith("%") or not re.fullmatch(r"i[1-9]\d*", width)
+                or int(width[1:]) > 64):
+            return [ins]
+        fixed = steps.copy()
+        fixed[index] = (width, "0")
+        offset = layout.fixed_gep(ins["elem"], fixed)
+        shape = layout.layout(array[1] if index else ins["elem"])
         if offset is None or not shape or shape["size_bits"] % 8:
             return [ins]
-        scaled = dict(ins, steps=[steps[1]], stride_bytes=shape["size_bits"] // 8)
+        scaled = dict(ins, steps=[steps[index]], stride_bytes=shape["size_bits"] // 8)
         if not offset:
             return [scaled]
         tmp = "%table." + ins["result"][1:]

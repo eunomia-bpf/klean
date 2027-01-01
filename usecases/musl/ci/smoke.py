@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Run the whole pipeline on a freestanding C fixture without fetching musl."""
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+HERE = Path(__file__).resolve().parent
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(HERE.parents[2]))
+from usecases.musl.scripts.build import database
+from usecases.musl.scripts.sweep import rows, run
+
+
+def check_build_paths(root):
+    build = root / "build"
+    (build / "obj").mkdir(parents=True)
+    (root / "src").mkdir()
+    (root / "src/unit.c").touch()
+    (build / "make.log").write_text("clang -o lib/libc.so obj/unit.lo\n")
+    fragment = build / "obj/unit.lo.json"
+    entry = dict(directory=str(build), file="../src/unit.c", output="obj/unit.lo")
+    fragment.write_text(json.dumps(entry) + ",\n")
+    assert database(build) == [entry]
+    for change in (dict(directory=str(root / "old")), dict(file="make.log")):
+        fragment.write_text(json.dumps(entry | change) + ",\n")
+        try:
+            database(build)
+        except ValueError as err:
+            assert "outside the pinned build" in str(err)
+        else:
+            raise AssertionError("accepted mismatched compilation paths")
+
+
+def check_linked(root):
+    src = root / "leaf.s"
+    src.write_text("""
+.text
+.globl read_slot, alias_slot
+.type read_slot,@function
+.type alias_slot,@function
+read_slot:
+alias_slot:
+    mov 8(%rdi), %rax
+    ret
+.size read_slot, .-read_slot
+.fill 16,1,0x90
+.data
+.quad read_slot
+""")
+    image, report = root / "leaf", root / "linked.json"
+    solve = HERE.parents[2] / ".lake/build/bin/klean-solve"
+    snapshot = root / "ir"
+    snapshot.mkdir()
+    source = root / "read.c"
+    source.write_text("long read_slot(long *p) { return p[1]; }\n")
+    subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2",
+                    "-S", "-emit-llvm", source, "-o", snapshot / "read.ll"], check=True)
+
+    def command(bias):
+        return [solve, "asm", "--linked", image, "--load-bias", str(bias),
+                "--ssa-dir", snapshot, "--json", report]
+
+    def replay(bias):
+        subprocess.run(command(bias), check=True)
+        return json.loads(report.read_text())
+
+    for mode, bias in [("-no-pie", 0), ("-shared", 0x400000)]:
+        subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", mode,
+                        "-Wl,-Bsymbolic,-e,read_slot", src, "-o", image], check=True)
+        result = replay(bias)
+        assert result["LinkedBinaryClosed"] == 1
+        leaf, = result["entries"]
+        assert leaf["runtime_pc"] == leaf["address"] + bias and leaf["rank"] == 2
+        assert leaf["symbols"] == ["alias_slot", "read_slot"]
+        if not bias:
+            assert result["paired_read_only"] == 1 and leaf["ssa"]["unit"] == "read.ll"
+            # A second source definition makes name-based attribution ambiguous.
+            (snapshot / "other.ll").write_text("define void @read_slot() {\nentry:\n  ret void\n}\n")
+        else:
+            assert result["paired_read_only"] == 0 and "ssa" not in leaf
+        raw = image.read_bytes()
+        if bias:
+            assert result["relocations"]["relative"] == 1
+            # Move the dynamic write into the certified instruction window.
+            sections = subprocess.check_output(["readelf", "-WS", image], text=True)
+            rela, = [line.split(".rela.dyn ")[1] for line in sections.splitlines()
+                     if ".rela.dyn " in line]
+            offset = int(rela.split()[2], 16)
+            image.write_bytes(raw[:offset] + leaf["address"].to_bytes(8, "little") + raw[offset+8:])
+            bad = subprocess.run(command(bias), capture_output=True, text=True)
+            assert bad.returncode and "invalid relocation footprint" in bad.stderr + bad.stdout
+        body = bytes.fromhex(leaf["text"])
+        assert raw.count(body) == 1
+        # Reverse the MOV direction, preserving the symbol and extent.
+        image.write_bytes(raw.replace(body, body.replace(b"\x8b", b"\x89")))
+        assert replay(bias)["LinkedBinaryClosed"] == 0
+
+
+def main():
+    with tempfile.TemporaryDirectory() as tmp:
+        build = Path(tmp).resolve()
+        check_build_paths(build)
+        check_linked(build)
+        work = build / "run"
+        src = HERE / "fixture.c"
+        args = ["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2", "-g",
+                "-fno-discard-value-names", "-c", str(src), "-o", "fixture.o"]
+        (build / "compile_commands.json").write_text(json.dumps([
+            dict(directory=str(build), file=str(src), arguments=args)]))
+        pack = build / "fixture.toml"
+        pack.write_text('''ssa = ["read_only", "step_bounds", "defined_stores", "access_order"]
+[buffers.read_byte]
+"arg:0" = [1, 1, 0]
+[buffers.clear_byte]
+"arg:0" = [1, 0, 1]
+''')
+        result = run(build, work, build / "lock", pack)
+        assert result["functions"] == 7
+        assert result["cutpoints"]["StepBound"]["ClosedForProperty"] == 3
+        assert result["cutpoints"]["AccessOrder"]["ClosedForProperty"] == 1
+        statuses = {row["name"]: row["status"] for row in rows(work / "graph.jsonl")}
+        assert statuses["paired"] == "candidate"
+        assert statuses["missing_release"] == "exit-conflict"
+        assert result["flow"]["active"]["functions"] == 1
+        assert result["flow"]["tiers"]["ClosedForProperty"] == 0
+        assert result["bounds"]["tiers"]["LocallyCertified"] == 2
+        assert result["ssa"]["read_only"]["tiers"]["ClosedForProperty"] == 1
+        assert result["ssa"]["defined_stores"]["tiers"]["ClosedForProperty"] == 1
+        assert result["ssa"]["defined_stores"]["gaps"]["residual softwareContract"] == 1
+        assert result["ssa"]["access_order"]["tiers"]["ClosedForProperty"] == 1
+        for key, prop in result["ssa"].items():
+            stem = key.replace("_", "-")
+            gaps = {r["name"] for r in rows(work / f"{stem}-gaps.jsonl")}
+            closed = {r["name"] for r in rows(work / f"{stem}.jsonl") if not r["residual"]}
+            assert gaps == statuses.keys() - closed
+            assert sum(prop["gaps"].values()) == len(gaps)
+        asm = result["assembly"]
+        assert asm["sites"] == asm["MissingBinaryBinding"] == 2
+        assert asm["contracts"]["syscall"].total() == 1
+        assert not asm["contracts"]["syscall"]["interface_mismatch"]
+        assert asm["tiers"]["LocallyCertified"] >= 1
+        assert asm["tiers"]["ClosedForProperty"] == 0
+        print("musl smoke passed")
+
+
+if __name__ == "__main__":
+    main()

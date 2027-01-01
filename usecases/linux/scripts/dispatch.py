@@ -69,9 +69,17 @@ def entry_facts(fn):
                 continue
             if op == "freeze":
                 continue
-            if any(ins.get("flags", {}).get(flag) for flag in ("nsw", "nuw")):
+            if any(ins.get("flags", {}).get(flag) for flag in ("nsw", "nuw", "nneg", "disjoint")):
                 return None
             if op in scalar:
+                fields = ("lhs", "rhs")
+            elif op in ("udiv", "urem"):
+                # Match the emitted width. A nonzero literal can truncate to zero.
+                rhs = "1" if ins["rhs"] == "true" else ins["rhs"]
+                width = int(flow_summary.extract.iw(ins.get("ty"), 32)) or 32
+                if (ins.get("flags", {}).get("exact") or
+                        not re.fullmatch(r"-?\d+", rhs) or int(rhs) % (1 << width) == 0):
+                    return None
                 fields = ("lhs", "rhs")
             elif op in ("zext", "sext", "trunc"):
                 fields = ("v",)

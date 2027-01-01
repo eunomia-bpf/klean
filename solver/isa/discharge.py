@@ -10,6 +10,9 @@ AArch64 Lean decodes the little-endian word. Certificates check effects on
 running x86 states or ARM progress for any error-free state fetching the
 word. Platform transfers can require
 additional readiness, response and fault premises.
+Direct instructions and zero-instruction barriers also replay against
+machine traces under an explicit site and binary binding premise. A path
+through a larger template cannot inherit a constituent's machine proof.
 Neither compiler allocation, relocations, concurrent atomicity nor a C-level
 contract follows from these checks. Unsupported sites stay in PrivAsmTCB.
 
@@ -509,10 +512,65 @@ def debug_case(site, body):
     return Case("x86_64", f"movq %rcx, %dr{write[1]}", f"(.write .dr{write[1]})", kind="writeDR")
 
 
+def syscall_case(site):
+    """One tied accumulator, distinct fixed-register arguments and explicit clobbers."""
+    clobbers = site["clobbers"]
+    require({"rcx", "r11"} <= set(clobbers) <=
+            {"rcx", "r11", "memory", "cc", "dirflag", "fpsr", "flags"})
+    require(len(set(clobbers)) == len(clobbers))
+    require(site["signature"] == "i64" and site.get("result"))
+    args = site["operands"]
+    fields = site["constraints"].split(",")
+    inputs = fields[1:1 + len(args)]
+    require(fields[0] in ("={ax}", "={rax}") and inputs.count("0") == 1)
+    require(fields[1 + len(args):] == ["~{" + c + "}" for c in clobbers])
+    regs = set()
+    for constraint, value in zip(inputs, args, strict=True):
+        if constraint == "0":
+            require(value.startswith("i64 "))
+        else:
+            reg = re.fullmatch(r"\{(?:r?(bx|dx|si|di|bp)|(r(?:8|9|10|1[2-5])))\}", constraint)
+            require(reg and re.fullmatch(r"(?:i(?:8|16|32|64)|ptr) .+", value))
+            name = reg[1] or reg[2]
+            require(name not in regs)
+            regs.add(name)
+    return Case("x86_64", "syscall", ".enter", kind="syscall")
+
+
+def broadcast_op(body):
+    if body in ("invlpgb", "tlbsync"):
+        return body
+    raw = re.fullmatch(r"\.byte\s+0[xX]0?[fF]\s*,\s*0[xX]0?1\s*,\s*0[xX][fF]([eEfF])", body)
+    if raw:
+        return "invlpgb" if raw[1].lower() == "e" else "tlbsync"
+
+
+def broadcast_case(site, op):
+    """Implicit long-mode descriptor registers, with no invented memory clobber."""
+    clobbers = site["clobbers"]
+    args = site["operands"]
+    inputs = ["{ax}", "{cx}", "{dx}"] if op == "invlpgb" else []
+    if (site["flags"] != ["sideeffect"] or site["signature"] != "void"
+            or site["result"] is not None or len(args) != len(inputs)
+            or len(set(clobbers)) != len(clobbers)
+            or set(clobbers) - {"cc", "dirflag", "fpsr", "flags", "memory"}
+            or site["constraints"] != ",".join(inputs + ["~{" + c + "}" for c in clobbers])):
+        return None
+    for arg, width in zip(args, (64, 32, 32)):
+        m = re.fullmatch(rf"i{width} (?:%[-a-zA-Z$._0-9]+|(-?[0-9]+))", arg)
+        if not m or (m[1] and not -(1 << (width - 1)) <= int(m[1]) < 1 << width):
+            return None
+    return Case("x86_64", op, "." + op, kind=op)
+
+
 def privilege_case(site, text):
     """Successful long-mode paths, with explicit register and clobber checks."""
     # An AT&T comment consumes the rest of its line. Never discard directives.
     body = re.sub(r"#[^\n]*", "", text).strip()
+    if body == "syscall":
+        return syscall_case(site)
+    if op := broadcast_op(body):
+        return broadcast_case(site, op)
     if status := msr_status_case(site, body):
         return status
     if debug := debug_case(site, body):
@@ -582,6 +640,7 @@ def lower(site):
     if asm_kind(site) == BARRIER:
         clobbers = ",".join("~{" + c + "}" for c in site["clobbers"])
         if (site["signature"] == "void" and site.get("result") is None and not site["operands"]
+                and not site["text"].strip(" \t\r\n")
                 and site["constraints"] == clobbers and site.get("kind") == BARRIER):
             return BARRIER
         return "empty-with-operands"
@@ -913,6 +972,17 @@ def project(site, reason):
     if not (site["callbr"] or site.get("successors")) and (special := privilege_case(site, text)):
         edge = dict(platform=special.kind, exception_delivery="external",
                     compiler_barrier="memory" in site["clobbers"])
+        if special.kind == "syscall":
+            edge.update(requires="EFER.SCE", register_binding="external", handler="external",
+                        return_path="external", continuation=site["index"] + 1,
+                        number_operand=site["constraints"].split(",").index("0") - 1)
+        if special.kind in ("invlpgb", "tlbsync"):
+            edge.update(privilege="ring0", feature="INVLPGB", access="external")
+            if special.kind == "invlpgb":
+                edge.update(register_binding="external", translation_selection="external",
+                            completion="asynchronous")
+            else:
+                edge.update(completion="issuer", access_drain="external")
         if special.kind in ("hlt", "stiHlt"):
             edge["wake"] = "external"
         if special.kind in ("rdpkru", "wrpkru"):
@@ -1153,6 +1223,9 @@ theorem {name} : let t := X86.step {name}Instr (initial 0)
 # Namespace and operation type for effects parameterized by a canonical
 # encoding. The kernel checks the bytes before instantiating each theorem.
 ENCODED_EFFECTS = {
+    "syscall": ("Solver.Isa.Syscall", "Direction"),
+    **{op: ("Solver.Isa.Broadcast", "Solver.Machine.Arch.X86.Broadcast.Code")
+       for op in ("invlpgb", "tlbsync")},
     "counter": ("Solver.Isa.Counter", "Code"),
     "msrStatus": ("Solver.Isa.MsrStatus", "Direction"),
     "readDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
@@ -1430,11 +1503,67 @@ def system_transfer(case):
     return case.kind == "system" and not case.op.endswith(" .cr8")
 
 
-def check_shard(entries, path):
+def machine_certificate(case, data, name, theorem):
+    """Reuse the local equation, including data-dependent results, at every selected key."""
+    if case.arch == "aarch64":
+        return f"""
+open Solver.Isa.Dispatch.Occurrence in
+theorem {theorem} (p : Solver.Core.Platform) (selectKey : EnvSpec.Asm.Key → Bool) :
+    Verified selectKey (fetched (p := p) {name}Raw) progress :=
+  armReplay _ {name}Effect selectKey
+"""
+    law = case.law or "dataOf (X86.step INSTR u) = dataOf (u.setRip nr) := rfl"
+    bindings, eq, result = law.partition("dataOf (X86.step INSTR u) = ")
+    rhs, proof, _ = result.partition(" := ")
+    if not eq or not proof:
+        raise ValueError("unrecognized sequential instruction equation")
+    return f"""
+open Solver.EndToEnd.Instruction in
+def {name}Entry : Entry where
+  op := {name}Instr
+  effect u :=
+    let nr := u.rip + {len(data)}
+    {bindings}{rhs}
+open Solver.EndToEnd.Instruction in
+theorem {theorem} (selectKey : EnvSpec.Asm.Key → Bool) :
+    Verified (occurrences selectKey {name}Entry) :=
+  replay (e := {name}Entry) {name}Effect selectKey
+"""
+
+
+def barrier_shape(site):
+    """Only location and target are irrelevant to the checked barrier predicate."""
+    if lower(site) != BARRIER:
+        raise ValueError("invalid compiler barrier")
+    return site["text"], tuple(site["flags"]), site["constraints"], tuple(site["clobbers"])
+
+
+def barrier_certificate(shape, name):
+    text, flags, constraints, clobbers = (json.dumps(x, ensure_ascii=False) for x in shape)
+    return f"""
+def {name}Site (block : String) (index : Nat) (triple : String) : EnvSpec.Asm.Site :=
+  ⟨block, index, none, false, [], triple, .emptyMemoryClobber,
+    {text}, {flags}, {constraints}, {clobbers}, "void", []⟩
+open Solver.Isa.Dispatch.Occurrence in
+theorem {name} (source function block : String) (index : Nat) (triple : String)
+    (p : Solver.Core.Platform) (hardware : Solver.Core.MachineSemantics p) :
+    BarrierCertificate ⟨source, function, {name}Site block index triple⟩ hardware :=
+  barrierReplay _ rfl hardware
+"""
+
+
+def check_shard(entries, path, direct=(), barriers=()):
     names = [name for name, _, _ in entries]
     names += [name + "Effect" for name, _, _ in entries]
-    source = PRELUDE + "".join(certificate(case, data, name) for name, case, data in entries)
+    source = "import Solver.EndToEnd.Instruction\n" + PRELUDE
+    for shape, name in barriers:
+        names.append(name)
+        source += barrier_certificate(shape, name)
     for name, case, data in entries:
+        source += certificate(case, data, name)
+        if name in direct:
+            names.append(name + "Machine")
+            source += machine_certificate(case, data, name, name + "Machine")
         if system_transfer(case):
             names.append(name + "Machine")
             encoded = ", ".join(f"0x{b:02x}" for b in data)
@@ -1451,12 +1580,14 @@ run_cmd do
     unless Klean.constantOk env n do throwError "unexpected axioms in {n}"
 """
     path.write_text(source)
-    subprocess.run(["lake", "env", "lean", "-j2", str(path.resolve())], cwd=ROOT, check=True)
+    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", str(path.resolve())],
+                   cwd=ROOT, check=True)
 
 
 def discharge(sites, work, mc, mapping=None):
     counts, prefix = Counter(), Counter()
     reasons, cases, uses = Counter(), {}, Counter()
+    direct, barriers, barrier_uses = Counter(), {}, Counter()
     targets, x86_groups = Counter(), Counter()
     functions, residual = set(), set()
     callees, hardware, debt = Counter(), Counter(), Counter()
@@ -1524,6 +1655,14 @@ def discharge(sites, work, mc, mapping=None):
         else:
             category = BARRIER if case == BARRIER else TCB
             reason = case
+        machine = None
+        if category == BARRIER:
+            machine = barriers.setdefault(barrier_shape(site), f"barrier{len(barriers)}")
+            barrier_uses[machine] += 1
+        elif isinstance(case, Case) and not case.reason and not case.kind:
+            # A canonical instruction can occur on a CFG edge as well as alone.
+            direct[name] += 1
+            machine = name + "Machine"
         if category == TCB:
             residual.add(fn)
             debt[debt_kind(site, reason)] += 1
@@ -1542,6 +1681,8 @@ def discharge(sites, work, mc, mapping=None):
             row.update(site_sha256=hashlib.sha256(key).hexdigest(), category=category, instruction=name)
             row["binary_binding"] = "MissingBinaryBinding"
             row["compiler_barrier"] = "memory" in site["clobbers"]
+            if machine:
+                row["machine_effect"] = machine
             if cfg:
                 row["cfg"] = cfg
                 if site["callbr"]:
@@ -1581,6 +1722,10 @@ def discharge(sites, work, mc, mapping=None):
             record["fault_lemma"] = "Solver.Isa.RepeatStore.fault"
         if case.asm == "mfence":
             record["machine_lemma"] = "Solver.Isa.Serialization.mfenceSim"
+        if name in direct:
+            record.update(machine_effect=name + "Machine", direct_sites=direct[name],
+                          machine_lemma=("Solver.EndToEnd.Instruction.replay" if case.arch == "x86_64"
+                                         else "Solver.Isa.Dispatch.Occurrence.armReplay"))
         if case.reason:
             record["reason"] = case.reason
         else:
@@ -1589,7 +1734,10 @@ def discharge(sites, work, mc, mapping=None):
             checks.append((name, case, data))
         evidence[name] = record
     for i in range(0, len(checks), 32):
-        check_shard(checks[i:i+32], work / f"Asm{i//32}.lean")
+        check_shard(checks[i:i+32], work / f"Asm{i//32}.lean", direct)
+    shapes = list(barriers.items())
+    for i in range(0, len(shapes), 32):
+        check_shard([], work / f"Barrier{i//32}.lean", barriers=shapes[i:i+32])
 
     def totals(c):
         return {"sites": sum(c.values()), **{k: c[k] for k in COUNTS}}
@@ -1603,7 +1751,14 @@ def discharge(sites, work, mc, mapping=None):
             "coverage": {"property": "canonical sequential instruction effect",
                          "Extracted": sum(counts.values()),
                          "LocallyCertified": sum(counts.values()) - counts[TCB],
-                         "ConditionallyMachineVerified": 0, "ClosedForProperty": 0},
+                         "ConditionallyMachineVerified": direct.total() + barrier_uses.total(),
+                         "ClosedForProperty": 0},
+            "machine": {"residual": ["binaryBinding"], "by_instruction": dict(direct),
+                        "barriers": dict(barrier_uses),
+                        "barrier_lemma": "Solver.Isa.Dispatch.Occurrence.barrierReplay",
+                        "properties": {"x86lean": "registers, memory, PC, stop, shadow and marker",
+                                       "LNSym": "fetched PC progress, error freedom and marker",
+                                       BARRIER: "compiler marker with unchanged machine state"}},
             "residual_debt": dict(debt),
             "MissingBinaryBinding": sum(counts.values()),
             "callee_obligations": dict(callees), "platform_obligations": dict(hardware),
@@ -1642,6 +1797,8 @@ def debt_kind(site, reason):
         return "MissingDeviceSemantics"
     if re.search(r"\b(?:cli|sti|iretq?|pushfq?|popfq?|hlt|int3?|daifset|daifclr)\b", text):
         return "MissingInterruptSemantics"
+    if broadcast_op(text.strip()):
+        return "MissingPrivilegeSemantics"
     if reason in ("rdmsr", "wrmsr", "control-register") or re.search(
             r"\b(?:stac|clac|invlpg|invpcid|swapgs|syscall|sysretq?|[ls][ig]dtq?|wbinvd|"
             r"mrs|msr|eret)\b|%(?:cr|db|dr)\d+", text):
@@ -1680,7 +1837,12 @@ def compare_mapping(previous, current, words=None):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("sites", type=Path)
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("sites", type=Path, nargs="?")
+    source.add_argument("--linked", type=Path, help="check .text function entries in an x86-64 ELF")
+    ap.add_argument("--ssa-dir", type=Path, help="pair linked reads with SSA from a complete IR snapshot")
+    ap.add_argument("--snapshot-build", type=Path, help="identify SSA by compilation database")
+    ap.add_argument("--load-bias", type=lambda x: int(x, 0), default=0, help="ET_DYN load bias")
     ap.add_argument("--json", type=Path, required=True)
     ap.add_argument("--mapping", type=Path, help="optional JSONL index by site")
     ap.add_argument("--previous-mapping", type=Path,
@@ -1688,6 +1850,20 @@ def main():
     ap.add_argument("--llvm-mc", default="llvm-mc")
     ap.add_argument("--lean-dir", type=Path, help="retain the generated certificate shards")
     args = ap.parse_args()
+    if args.snapshot_build and not args.ssa_dir:
+        ap.error("--snapshot-build requires --ssa-dir")
+    if args.linked:
+        import elf_projection
+        if args.mapping or args.previous_mapping or args.lean_dir or args.load_bias < 0:
+            ap.error("linked replay needs a nonnegative load bias and no inline site options")
+        report = elf_projection.replay(args.linked, args.load_bias)
+        if args.ssa_dir:
+            elf_projection.pair(report, args.ssa_dir, args.snapshot_build)
+        args.json.write_text(json.dumps(report, indent=2) + "\n")
+        print(json.dumps(report["tiers"]))
+        return
+    if args.load_bias or args.ssa_dir:
+        ap.error("--load-bias and --ssa-dir require --linked")
     with tempfile.TemporaryDirectory() as tmp, args.sites.open() as sites:
         work = args.lean_dir or Path(tmp)
         work.mkdir(parents=True, exist_ok=True)

@@ -1,0 +1,284 @@
+#!/usr/bin/env python3
+"""Replay the shared whole-build checkers on one musl compilation database."""
+import argparse
+from collections import Counter, defaultdict
+from contextlib import ExitStack
+import fcntl
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tomllib
+
+HERE = Path(__file__).resolve().parents[1]
+ROOT = HERE.parents[1]
+BIN = ROOT / ".lake/build/bin"
+# Reuse the existing audited replay drivers, including their identity checks.
+sys.path[:0] = [str(ROOT), str(ROOT / "solver/flow"), str(ROOT / "usecases/linux/scripts")]
+from usecases.linux.scripts import sweep as whole
+from usecases.musl.scripts.build import PIN, check_source, database
+import buffer
+import cache
+import extract
+import frames
+import ssa
+
+
+def load(path):
+    return json.loads(path.read_text())
+
+
+def rows(path):
+    with path.open() as stream:
+        yield from map(json.loads, stream)
+
+
+def flow(work, build, pack, lock, inventory, units):
+    ir = work / "ir"
+    subprocess.run([BIN / "klean-solve", "flow", "--work-dir", ir, "--pack", pack,
+                    "--json", work / "flow.json"], cwd=ROOT, check=True)
+    graph = work / "graph.jsonl"
+    runs = []
+    for phase in ("cold", "warm"):
+        log = work / f"flow-{phase}.log"
+        with log.open("w") as out:
+            subprocess.run(["flock", lock, BIN / "klean-solve", "cache", "--work-dir", ir,
+                            "--build-dir", build, "--pack", pack, "--cache", work / "flow.sqlite",
+                            "--jobs", "2", "--graph-jsonl", graph], stdout=out, cwd=ROOT, check=True)
+        runs.append(json.loads(log.read_text().splitlines()[-1]))
+        if phase == "cold":
+            digest = whole.digest(graph)
+        elif whole.digest(graph) != digest:
+            raise ValueError("Flow graph changed on warm replay")
+
+    files = dict(cache.inputs(ir, build))
+    active = Counter((str(files[r["unit"]]), r["name"], r["status"])
+                     for r in rows(graph) if r["status"] != "inactive")
+    if active != Counter((r["file"], r["fn"], r["verdict"])
+                         for r in load(work / "flow.json")["verdicts"]):
+        raise ValueError("Flow and cache disagree")
+    verified = whole.machine_replay(work, build, pack, lock)
+    framed, frame_report = frames.replay(work, build, pack, inventory, lock)
+    tiers = whole.coverage(work, inventory, *runs, units, verified, framed)
+    return dict(property="resource balance", tiers=tiers, frames=frame_report,
+                statuses=Counter(r["status"] for r in rows(graph)),
+                active=dict(functions=len(verified), theorem="Solver.EndToEnd.Flow.verified",
+                            residual=["binaryBinding", "softwareContract"]),
+                graph_sha256=digest)
+
+
+def assembly(work, lock, inventory, units, contracts):
+    sites = work / "sites.jsonl"
+    index = work / "asm-index.jsonl"
+    subprocess.run(["flock", lock, BIN / "klean-solve", "asm", sites, "--json", work / "asm.json",
+                    "--mapping", index], cwd=ROOT, check=True)
+    asm = load(work / "asm.json")
+    result = whole.ledger(work, inventory, asm, units, lock)
+    result["reasons"] = asm["tcb_reasons"]
+    unresolved = Counter()
+    result["contracts"] = {name: Counter() for name in contracts}
+    for site, row in zip(rows(sites), rows(index), strict=True):
+        name = extract.asm_text(site).strip()
+        if row["category"] == "PrivAsmTCB":
+            unresolved[name] += 1
+        if name not in contracts:
+            continue
+        rule = contracts[name]
+        n = len(site["operands"])
+        expected = [rule["output"], *rule["inputs"][:n]]
+        expected.extend("~{" + c + "}" for c in site["clobbers"])
+        matches = (1 <= n <= len(rule["inputs"]) and site["signature"] == rule["result"]
+                   and set(rule["clobbers"]) <= set(site["clobbers"])
+                   and site["constraints"].split(",") == expected)
+        result["contracts"][name][row["category"] if matches else "interface_mismatch"] += 1
+    result["unresolved_templates"] = dict(unresolved.most_common())
+    return result
+
+
+def blocker(fn, key, plans):
+    """Diagnose absent receipts without promoting a search result to a proof."""
+    if key in plans:
+        return "SSA emission"
+    if key in ("defined_stores", "access_order"):
+        ops = {ins["op"] for _, _, ins in extract.instructions(fn)}
+        if ops & {"call", "call_asm", "callbr", "invoke", "extram"}:
+            return "call or external effect"
+        if "store" not in ops:
+            return "no store"
+        if key == "defined_stores":
+            return "store source or shape"
+        return "no load" if "load" not in ops else "access order or control flow"
+
+    # The step-bound search also accepts scalar stores.
+    allowed = ssa.SCALAR | {"ret", "br", "cbr", "switch", "unreachable"}
+    if key == "step_bounds":
+        allowed.add("store")
+    for _, _, ins in extract.instructions(fn):
+        op = ins["op"]
+        if op == "call":
+            return "call " + (ins["callee"] or "<indirect>")
+        if op == "call_asm":
+            return "asm " + extract.asm_text(ins["site"])
+        if op not in allowed:
+            return op
+    return "control flow"
+
+
+def projections(work, build, lock, contracts, properties):
+    pending, failures, streams = {}, {}, {}
+    accesses, proofs = {}, []
+    with ExitStack() as stack:
+        for key, prop in properties.items():
+            stem = key.replace("_", "-")
+            receipts = rows(work / f"{stem}.jsonl")
+            pending[key] = {(r["unit"], r["name"]): r["residual"] for r in receipts}
+            if len(pending[key]) != prop["tiers"]["LocallyCertified"]:
+                raise ValueError(f"inconsistent {key} receipts")
+            failures[key] = Counter()
+            streams[key] = stack.enter_context((work / f"{stem}-gaps.jsonl").open("w"))
+        for unit, path in cache.inputs(work / "ir", build):
+            for fn in extract.iter_functions(path.read_text()):
+                name = fn["name"]
+                plans = ssa.plans(fn)
+                for key, receipts in pending.items():
+                    residual = receipts.pop((unit, name), None)
+                    if residual == []:
+                        continue
+                    reason = ("residual " + ", ".join(residual) if residual
+                              else blocker(fn, key, plans))
+                    failures[key][reason] += 1
+                    print(json.dumps(dict(unit=unit, name=name, reason=reason)), file=streams[key])
+                if name in contracts:
+                    if name in accesses:
+                        raise ValueError(f"ambiguous buffer contract for {name}")
+                    parts, uses = buffer.certificates(fn, contracts[name], len(proofs))
+                    proofs.extend(parts)
+                    accesses[name] = dict(unit=unit, accesses=uses)
+    for key, prop in properties.items():
+        tiers = prop["tiers"]
+        if pending[key] or failures[key].total() + tiers["ClosedForProperty"] != tiers["Extracted"]:
+            raise ValueError(f"{key} receipts and gaps do not partition the inventory")
+        prop["gaps"] = dict(sorted(failures[key].items(), key=lambda kv: (-kv[1], kv[0])))
+    if accesses.keys() != contracts.keys():
+        raise ValueError("missing buffer contract targets")
+    with lock.open("a") as guard:
+        fcntl.flock(guard, fcntl.LOCK_EX)
+        cache.run_lean("import Solver.Llvm.Buffer\n" + "".join(proofs), len(proofs), cache.MEMORY_MIB)
+    bounds = dict(property="fixed buffer access bounds and initialization",
+                  tiers=whole.local_tiers(len(accesses), len(accesses)), functions=accesses,
+                  theorem="Klean.Llvm.Buffer.check_sound")
+    return bounds
+
+
+def linked(work, build, lock, artifact, commands):
+    path = work / "linked.json"
+    subprocess.run(["flock", lock, BIN / "klean-solve", "asm", "--linked", artifact,
+                    "--load-bias", "0x400000", "--ssa-dir", work / "ir",
+                    "--snapshot-build", build, "--json", path], cwd=ROOT, check=True)
+    report = load(path)
+    entries = report.pop("entries")
+    if (report["sha256"] != whole.digest(artifact)
+            or len({r["address"] for r in entries}) != report["tiers"]["Extracted"]
+            or sum("ssa" in r and r.get("residual") == [] for r in entries) != report["paired_read_only"]
+            or sum(r.get("residual") == [] for r in entries) != report["LinkedBinaryClosed"]):
+        raise ValueError("inconsistent linked receipts")
+    # Object symbols provide provenance only. The proof starts at the
+    # linked PC and never assumes a source-to-instruction correspondence.
+    symbols = defaultdict(list)
+    for row in entries:
+        for name in row["symbols"]:
+            symbols[name].append(row)
+    units = {}
+    for command in commands:
+        if not command["file"].endswith((".s", ".S")):
+            continue
+        lines = subprocess.check_output(["readelf", "-Ws", build / command["output"]], text=True)
+        names = {x[7] for line in lines.splitlines() if len(x := line.split()) >= 8
+                 and x[3] == "FUNC" and x[6].isdigit()}
+        units[command["file"]] = {
+            name: [dict(address=r["address"], closed=r.get("residual") == []) for r in symbols[name]]
+            for name in sorted(names)}
+    report["assembly_symbols"] = units
+    report["receipts_sha256"] = whole.digest(path)
+    return report
+
+
+def run(build, work, lock, properties, artifact=None):
+    # Re-emission may replace intermediate IR. Never reuse proof receipts.
+    work.mkdir(parents=True, exist_ok=True)
+    if any(p.name != "ir" for p in work.iterdir()):
+        raise ValueError("expected a fresh report directory")
+    config = tomllib.loads((HERE / "klean.toml").read_text())
+    db, pack = build / config["compile_commands"], HERE / config["flow_pack"]
+    syscall = HERE / "packs/syscall.toml"
+    spec = tomllib.loads(properties.read_text())
+    contracts = tomllib.loads(syscall.read_text())["asm"]
+    if set(spec["ssa"]) != ssa.PROPERTIES.keys() or config["targets"]:
+        raise ValueError("expected whole-build SSA replay")
+    paths = [db, pack, syscall, properties, HERE / "klean.toml"]
+    if artifact:
+        paths.extend([artifact, build / "config.mak", HERE / "musl-pin.json"])
+    before = {p.name: whole.digest(p) for p in paths}
+    commands = load(db)
+    if artifact:
+        check_source(build.parent)
+        if commands != database(build):
+            raise ValueError("database differs from the linked build")
+    standalone = [e["file"] for e in commands if e["file"].endswith((".s", ".S"))]
+    scope = defaultdict(Counter, locked_kinds={}, issued=Counter())
+    units = {e["file"]: scope for e in commands if e["file"].endswith(".c")}
+    if not units or len(units) + len(standalone) != len(commands):
+        raise ValueError("unexpected compilation database")
+    subprocess.run([BIN / "klean-extract", "llvm", "--build-dir", build, "--work-dir", work / "ir",
+                    "--pack", pack, "--jobs", "4", "--json", work / "extract.json",
+                    "--layout-jsonl", work / "layouts.jsonl", "--asm-jsonl", work / "sites.jsonl"],
+                   cwd=ROOT, check=True)
+    inventory = load(work / "extract.json")
+    snapshot = whole.snapshot(work)
+    definitions = sum(line.startswith("define ") for _, p in cache.inputs(work / "ir", build)
+                      for line in p.read_text().splitlines())
+    if inventory["tus_parsed"] != len(units) or definitions != inventory["functions_total"]:
+        raise ValueError("incomplete C inventory")
+    report = dict(inputs=before, c_units=len(units), standalone_assembly=standalone,
+                  functions=definitions, unknown_ops=inventory["ops_unknown"])
+    if artifact:
+        report["linked"] = linked(work, build, lock, artifact, commands)
+        report["LinkedBinaryClosed"] = report["linked"]["LinkedBinaryClosed"]
+    forward = work / "cutpoints.json"
+    subprocess.run(["flock", lock, BIN / "klean-solve", "flow", "--work-dir", work / "ir",
+                    "--snapshot-build", build, "--cutpoints", forward], cwd=ROOT, check=True)
+    report["cutpoints"] = load(forward)
+    if any(t["Extracted"] != definitions for t in report["cutpoints"].values()):
+        raise ValueError("incomplete cutpoint replay")
+    report["flow"] = flow(work, build, pack, lock, inventory, units)
+    report["assembly"] = assembly(work, lock, inventory, units, contracts)
+    report["ssa"] = ssa.replay(work, build, pack, lock, inventory, units)
+    report["bounds"] = projections(work, build, lock, spec["buffers"], report["ssa"])
+    report["ir"] = whole.check_snapshot(work, snapshot, inventory)
+    if before != {p.name: whole.digest(p) for p in paths}:
+        raise ValueError("build or packs changed during replay")
+    (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--build-dir", required=True, type=Path)
+    ap.add_argument("--work-dir", required=True, type=Path)
+    ap.add_argument("--lock", type=Path)
+    args = ap.parse_args()
+    build, work = args.build_dir.resolve(), args.work_dir.resolve()
+    if (work.is_relative_to(ROOT) and not work.is_relative_to(ROOT / ".klean/work")) or work.is_relative_to(build):
+        ap.error("use a fresh report directory outside the build, external or under .klean/work")
+    lock = args.lock.resolve() if args.lock else work / "replay.lock"
+    report = run(build, work, lock, HERE / "packs/properties.toml", build / PIN["artifact"])
+    print("LinkedBinaryClosed", report["LinkedBinaryClosed"])
+    for name in ("flow", "assembly", "bounds"):
+        print(name, report[name]["tiers"])
+    for name, prop in report["ssa"].items():
+        print(name, prop["tiers"])
+    print("Top ten read-only gaps", list(report["ssa"]["read_only"]["gaps"].items())[:10])
+
+
+if __name__ == "__main__":
+    main()

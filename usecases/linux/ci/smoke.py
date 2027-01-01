@@ -1,6 +1,7 @@
 """Exercise declarative Linux fixtures using the generic extractor and solver."""
 
 import argparse
+from hashlib import sha1
 import itertools
 import json
 import re
@@ -21,6 +22,7 @@ sys.path.insert(0, str(ROOT / "extractor" / "llvm"))
 sys.path.insert(0, str(ROOT / "solver" / "flow"))
 
 import compare
+import dispatch
 import verify
 from cross_config import profiles
 import extract as llvm_extract
@@ -165,12 +167,20 @@ def check_handoff(directory, old, new, extensive):
                         .replace("[equiv]", "[equiv]\nsnapshot_vectors = [2]"))
     # A raise may precede publication. The matching delivery may not.
     overlap = [request, ["irqDeliver", 1, 2], *leave, ["irqReturn", 1, 2]]
-    result = replay_region([submission, complete, store, request, publish, *enter,
-                            outside, complete, *overlap], snapshot)
+    original = region.read_text()
+    region.write_text(original + "readbacks = [[7, 48], [8, 56]]\n")
+    post = ["mmioWrite", 1, 7, 40, 4, 1]
+    flush = ["mmioRead", 0, 7, 48, 4, 0]
+    other = ["mmioRead", 1, 8, 56, 4, 0]
+    output = ["portOut", 1, 9, 1, 2]
+    # Posting after the raise is allowed if the queue drains before delivery.
+    result = replay_region([submission, complete, store, request, publish, output, post,
+                            other, flush, *enter, outside, complete, *overlap, post, flush], snapshot)
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
     retired = report["region_retirement"]
     assert retired["property"] == "quiet-vectors-and-drained-unpinned-region"
+    assert retired["posted_queues"] == "drained-before-selected-deliveries-and-at-free"
     assert retired["snapshot_vectors"] == [2]
     assert retired["snapshot_property"] == "stable-from-delivery-until-matching-return"
     assert retired["vectors"] == [2, 3] and retired["coverage"] == "LocallyCertified"
@@ -189,6 +199,15 @@ def check_handoff(directory, old, new, extensive):
         failed = replay_pair(changed, changed, pack)
         assert failed.returncode and "is false" in failed.stderr, failed.stderr
     if extensive:
+        # Final drains cannot justify an earlier entry, including a nested one.
+        for rows in ([post, other, *enter, *leave, flush],
+                     [other, flush, *enter[:-1], post, enter[-1], flush, *leave],
+                     [other, flush, *enter, *leave, post, publish],
+                     [other, flush, output, flush],
+                     [other, ["mmioRead", 0, 7, 49, 4, 0]]):
+            failed = replay_region(rows)
+            assert failed.returncode and "is false" in failed.stderr, (rows, failed.stderr)
+        region.write_text(original)
         # All these executions are drained at free. The same projections
         # violate stability during service, including after a remote return.
         for rows in ([store, *enter, publish, *leave], [submission, *enter, complete, *leave],
@@ -273,7 +292,11 @@ def check_safety(directory, extensive):
     assert report["coverage"] == dict(Extracted=3, LocallyCertified=3,
                                       ConditionallyMachineVerified=0, ClosedForProperty=0)
     manifest_data = tomllib.loads((HERE / spec["relational_pack"]).read_text())
+    assert report["cutover"] == dict(manifest_data["cutover"],
+                                      property="conditional-replacement-only-suffix")
+    assert "all dispatch CPUs covered and acknowledgements persistent" in report["obligations"]
     assert report["publication"] == manifest_data["publication"]
+    assert report["publication_fields"] == len(manifest_data["publication"]["writes"])
     assert report["quiescence_script"] == manifest_data["equiv"]["quiescence"]
     assert "same execution prefix through free for all three projections" in report["obligations"]
     assert "device frame and unchanged descriptor until DMA read" in report["obligations"]
@@ -309,6 +332,7 @@ def check_safety(directory, extensive):
         # Equal versions can both be unsafe. Keep the two bodies identical
         # so structural equivalence cannot account for a rejection.
         for mutation in ("BROKEN_PUBLICATION", "BROKEN_REWRITE", "BROKEN_DOORBELL",
+                         "BROKEN_FIELD", "BROKEN_SECOND_BARRIER",
                          "BROKEN_DIRECTION", "BROKEN_RESPONSE", "BROKEN_LATE_BARRIER"):
             changed, _ = compile_fixture(directory / mutation, HERE / spec["source"],
                                          ["-D" + mutation])
@@ -343,6 +367,29 @@ def check_safety(directory, extensive):
         check_layout(directory, command[:2], pair)
         check_reception(directory, command[:2], manifest_data["reception"])
         check_operands(directory, command)
+        check_cutover(directory, command, manifest_data["cutover"])
+
+
+def check_cutover(directory, command, spec):
+    manifest = directory / "cutover.toml"
+    flow = PACKAGE / "module/safety.toml"
+    events = spec["events"]
+    # An acknowledgement inside a handler, even after a drain, cannot
+    # stand for the interrupted normal path. A later valid one cannot fix it.
+    fence, ack = events[-2:]
+    assert fence[0] == "fence" and ack[0] == "ack"
+    resume = next(i for i, row in enumerate(events) if row[:2] == ["irqReturn", ack[1]])
+    nested = events[:resume] + [fence, ack] + events[resume:]
+    inbound = events[:-2] + [["fence", fence[1], "dmaRmb"], ack]
+    for rows in (nested, inbound, events[:-1]):
+        manifest.write_text('[equiv]\npairs = [["configuration", "configuration"]]\n'
+                            f'flow_pack = "{flow}"\n[cutover]\n'
+                            f'profile = "{spec["profile"]}"\ncpus = {spec["cpus"]}\n'
+                            f'ack = "{spec["ack"]}"\nevents = {json.dumps(rows)}\n')
+        failed = subprocess.run([*command[:-1], str(manifest)], text=True, capture_output=True)
+        assert failed.returncode and "is false" in failed.stderr, failed.stderr
+
+
 
 
 def check_operands(directory, command):
@@ -419,6 +466,40 @@ def check_layout(directory, command, pack):
     assert missing.returncode != 0 and "first block" in missing.stderr
 
 
+def check_dispatch(directory):
+    def selector(name, expr, ty="i8"):
+        return f"""define i32 @{name}({ty} %x, {ty} %y, ptr %p) {{
+entry:
+  %v = load {ty}, ptr %p
+  %key = {expr}
+  switch {ty} %key, label %other [{ty} 0, label %zero]
+zero:
+  ret i32 1
+other:
+  ret i32 0
+}}
+"""
+
+    # Only the selector that depends on the load needs a load contract.
+    ir = (selector("quot", "udiv i8 %x, 8") + selector("rem", "urem i8 %x, -1") +
+          selector("bit", "udiv i1 %x, true", "i1") + selector("loaded", "urem i8 %v, 8"))
+    rejected = ("udiv i8 %x, 0", "urem i8 %x, 256", "udiv i8 %x, %y",
+                "udiv exact i8 %x, 8", "urem i8 %x, undef", "udiv i8 poison, 8")
+    ir += "".join(selector(f"reject{i}", expr) for i, expr in enumerate(rejected))
+    hashes = {fn["name"] + "@selectors.ll": sha1(llvm_extract.canon_fn(fn).encode()).hexdigest()[:16]
+              for fn in llvm_extract.iter_functions(ir)}
+    (directory / "ir").mkdir(parents=True)
+    (directory / "ir" / "selectors.ll").write_text(ir)
+    pack = directory / "rules.toml"
+    pack.touch()
+    report = dispatch.replay(directory, None, pack, directory / "lock", {"function_hashes": hashes},
+                             {"selectors.ll": {}})
+    assert report["with_dispatch"] == 4 + len(rejected)
+    rows = (directory / "dispatch.jsonl").read_text().splitlines()
+    assert {r["name"]: r["residual"] for r in map(json.loads, rows)} == {
+        "quot": [], "rem": [], "bit": [], "loaded": ["softwareContract"]}
+
+
 def check_flow_matrix(directory):
     spec = tomllib.loads((HERE / "pillars.toml").read_text())["cross_config"]
     rules = flow_summary.load_pack(HERE / spec["flow_pack"])
@@ -452,6 +533,7 @@ def main(argv=None):
         check_profiles(root / "prof")
         check_pillars(root / "pillars")
         check_safety(root / "safety", args.lean)
+        check_dispatch(root / "dispatch")
         check_flow_matrix(root / "matrix")
     print("linux declarative smoke ok")
 

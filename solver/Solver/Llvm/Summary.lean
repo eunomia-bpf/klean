@@ -3,11 +3,12 @@ import Solver.Llvm.Semantics
 /-!
 # UB-freedom summaries for LLVM SSA functions
 
-A function is *arithmetically UB-free* when every binary operation in it is
-safe for all operand words (`opSafeWide`: no `nsw`/`nuw`/`exact`/`disjoint` flag on
-`add`/`sub`/`mul` and bitwise ops) or, when its operands are known
-constants, `evalBinop` itself succeeds. Flagged casts additionally
-require a known operand that converts without producing poison.
+The arithmetic check accepts binary operations safe for all operand words,
+safe for every left operand given a known right operand, or successful
+under `evalBinop` on two known constants. Flagged casts additionally require
+a known operand that converts without producing poison. The safety flag
+is local to the instructions. Their proofs require concrete operands and
+agreement with the propagated constants at the point of use.
 
 `Summary.lean` builds a bottom-up summary table ordered by call rank: a
 function receives rank `1 + max rank of its defined callees`, so ranks
@@ -28,17 +29,31 @@ def opSafeWide (op : BinOp) (fl : Flags) (_m : Nat) : Bool :=
   | .xor => true
   | _ => false
 
-/-- Safety of a width-`m` binop with operands known only to be in `[0, 2^m)`:
-either both constants make `evalBinop` succeed, or the op is wide-safe. -/
+/-- Safety for any dividend requires a nonzero divisor at the operation's
+width. An exact quotient can additionally depend on the dividend. -/
+def opSafeRight (op : BinOp) (fl : Flags) (m : Nat) (y : Word) : Bool :=
+  match op with
+  | .udiv => !fl.exact && maskU m y != 0
+  | .urem => maskU m y != 0
+  | _ => opSafeWide op fl m
+
+/-- Use the concrete evaluator when both operands are known. -/
 def binopSafe (op : BinOp) (fl : Flags) (m : Nat) (xl yl : Option Word) : Bool :=
-  match xl, yl with
-  | some x, some y => (evalBinop op fl m x y).isSome
-  | _, _ => opSafeWide op fl m
+  match yl, xl with
+  | none, _ => opSafeWide op fl m
+  | some y, none => opSafeRight op fl m y
+  | some y, some x => (evalBinop op fl m x y).isSome
 
 /-- A wide-safe op never traps, for any operands. -/
 theorem evalBinop_ne_none_of_opSafeWide (op : BinOp) (fl : Flags) (m x y : Word)
     (h : opSafeWide op fl m = true) : evalBinop op fl m x y ≠ none := by
   cases op <;> simp [opSafeWide] at h <;> simp [evalBinop] <;> simp_all
+
+/-- No range or divisibility premise on the left operand is needed. -/
+theorem evalBinop_ne_none_of_opSafeRight (op : BinOp) (fl : Flags) (m x y : Word)
+    (h : opSafeRight op fl m y = true) : evalBinop op fl m x y ≠ none := by
+  cases op <;> try exact evalBinop_ne_none_of_opSafeWide _ fl m x y h
+  all_goals simp [opSafeRight, maskU] at h; simp_all [evalBinop]
 
 /-- A constant-safe op never traps on its concrete operands. -/
 theorem evalBinop_ne_none_of_binopSafe (op : BinOp) (fl : Flags) (m : Nat)
@@ -221,37 +236,22 @@ theorem evalBinop_of_instrSafe (e : CEnv) (r : Rt) (op : BinOp) (fl : Flags) (w 
     (hx : evalVal r (if w == 0 then 32 else w) a = some x)
     (hy : evalVal r (if w == 0 then 32 else w) b = some y) :
     evalBinop op fl (if w == 0 then 32 else w) x y ≠ none := by
-  simp only [instrSafe, binopSafe] at hsafe
-  cases hca : cval e (if w == 0 then 32 else w) a with
+  simp only [instrSafe] at hsafe
+  cases hb : cval e (if w == 0 then 32 else w) b with
   | none =>
-      cases hcb : cval e (if w == 0 then 32 else w) b with
-      | none =>
-          have h := hsafe
-          simp only [hca, hcb] at h
-          exact evalBinop_ne_none_of_opSafeWide op fl _ x y h
-      | some cb =>
-          have h := hsafe
-          simp only [hca, hcb] at h
-          exact evalBinop_ne_none_of_opSafeWide op fl _ x y h
-  | some ca =>
-      have hxa : x = ca := by
-        have h := evalVal_of_cval e r _ hagree a ca hca
-        rw [hx] at h; exact Option.some.inj h
-      cases hcb : cval e (if w == 0 then 32 else w) b with
-      | none =>
-          have h := hsafe
-          simp only [hca, hcb] at h
-          exact evalBinop_ne_none_of_opSafeWide op fl _ x y h
-      | some cb =>
-          have hyb : y = cb := by
-            have h := evalVal_of_cval e r _ hagree b cb hcb
-            rw [hy] at h; exact Option.some.inj h
-          rw [hxa, hyb]
-          have h := hsafe
-          simp only [hca, hcb] at h
-          cases hb : evalBinop op fl (if w == 0 then 32 else w) ca cb with
-          | none => rw [hb] at h; simp at h
-          | some v => simp
+    rw [hb] at hsafe
+    exact evalBinop_ne_none_of_opSafeWide op fl _ x y hsafe
+  | some cb =>
+    have eq := Option.some.inj (hy.symm.trans (evalVal_of_cval e r _ hagree b cb hb))
+    subst cb
+    cases ha : cval e (if w == 0 then 32 else w) a with
+    | none =>
+      rw [ha, hb] at hsafe
+      exact evalBinop_ne_none_of_opSafeRight op fl _ x y hsafe
+    | some ca =>
+      have eq := Option.some.inj (hx.symm.trans (evalVal_of_cval e r _ hagree a ca ha))
+      subst ca
+      exact evalBinop_ne_none_of_binopSafe op fl _ _ _ x y hsafe ha hb
 
 /-- A safe binop instruction applied to a state that agrees with the
 propagated constants and binds both operands yields a state. -/

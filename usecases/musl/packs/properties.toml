@@ -1,0 +1,13 @@
+# Replay each property independently for all emitted SSA functions.
+ssa = ["read_only", "defined_stores", "step_bounds", "access_order"]
+
+# Caller supplies a live object. Lengths in bytes are size, initialized
+# prefix on entry and required initialized prefix at return.
+[buffers.ns_get16]
+"arg:0" = [2, 2, 0]
+[buffers.ns_get32]
+"arg:0" = [4, 4, 0]
+[buffers.ns_put16]
+"arg:1" = [2, 0, 2]
+[buffers.ns_put32]
+"arg:1" = [4, 0, 4]

@@ -103,6 +103,29 @@ example {p : Platform} (s : DMA.State p (mapped.registerBank true).spec)
   rw [bank, bytes]
   rfl
 
+-- A two-byte MMIO poll or write leaves the byte-wide register transaction
+-- incomplete. Every rejected case changes only that access width, keeping
+-- CPU, device, addresses, values, completion and chunk pieces fixed.
+def rd2 : Label := .vis (.mmioRead 1 2 0x200000010 2 5)
+def wr2 (b : UInt64) : Label := .vis (.mmioWrite 1 2 0x10000000f 2 b)
+
+example : checkChunks mapped 1 2 [255] [[rd], [wr 255], [.tau]] = some [] ∧
+    checkChunks mapped 1 2 [255] [[rd2], [wr 255], [.tau]] = none ∧
+    checkChunks mapped 1 2 [255] [[rd2], [], [wr 255], [.tau]] = none ∧
+    checkChunks mapped 1 2 [255] [[rd], [wr2 255], [.tau]] = none ∧
+    checkChunks mapped 1 2 [255] [[rd], [], [wr2 255], [.tau]] = none ∧
+    checkChunks mapped 1 2 [255] [[rd2], [wr2 255], [.tau]] = none := by
+  decide +kernel
+
+-- The same three split points for a two-byte access landing inside a chunk.
+example : checkChunks mapped 1 2 [255] [[rd, wr 255, .tau]] = some [] ∧
+    checkChunks mapped 1 2 [255] [[rd2, wr 255, .tau]] = none ∧
+    checkChunks mapped 1 2 [255] [[rd, wr2 255, .tau]] = none ∧
+    checkChunks mapped 1 2 [255] [[rd, wr 255], [rd2, wr 255], [.tau]] = none ∧
+    checkChunks mapped 1 2 [255] [[rd2, wr 255], [.tau, rd, wr 255, .tau]] = none ∧
+    checkChunks mapped 1 2 [255] [[rd, wr2 255], [.tau, rd, wr 255, .tau]] = none := by
+  decide +kernel
+
 -- The final completion updates the actual register despite the unsent suffix.
 example {p : Platform} (s : DMA.State p (mapped.registerBank true).spec) (empty : s.bus 2 = []) :
     observe mapped 1 2 chunks.flatten = [255, 0] ∧

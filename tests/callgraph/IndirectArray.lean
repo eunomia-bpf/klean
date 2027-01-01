@@ -1,6 +1,4 @@
-import Solver.CallGraph.IndirectTarget
-import Solver.CallGraph.ReadOnly
-import Solver.EndToEnd.LinkedPointer
+import Solver.CallGraph.LinkedDispatch
 
 /-! Three immutable slots, two distinct implementations. Use the linked entry
 addresses as graph keys so the symbolic call and the physical load can share
@@ -23,16 +21,19 @@ private def graph : Graph := .fork leftPC
 private def handler (name : String) : Fn :=
   { name, params := [], ret := .void, blocks := [⟨"entry", [], .ret none⟩] }
 
+private def call : Call := { callee := .indirect (.reg "fp"), args := [], ret := none }
+
+private def entryBlock : Klean.Llvm.Block := ⟨"entry", [⟨none, .call call⟩], .ret none⟩
+
 private def caller : Fn :=
-  let call : Call := { callee := .indirect (.reg "fp"), args := [], ret := none }
   { name := "dispatch", params := [("fp", .ptr)], ret := .void,
-    blocks := [⟨"entry", [⟨none, .call call⟩], .ret none⟩] }
+    blocks := [entryBlock] }
 
 private def program (slots : List Nat) : ReadOnly.Image := .fork leftPC
   (.leaf 0 ⟨0, caller, [("%fp", slots)]⟩)
   (.fork rightPC (.leaf leftPC ⟨1, handler "left", []⟩) (.leaf rightPC ⟨2, handler "right", []⟩))
 
-example : ReadOnly.Verified (program table.initial) :=
+private theorem programVerified : ReadOnly.Verified (program table.initial) :=
   ReadOnly.verified (g := graph) (by decide +kernel) (by decide +kernel) (by decide +kernel)
 
 -- Dropping a destination fails coverage. Deduplicating the ordered import
@@ -70,11 +71,17 @@ private theorem parsed : parse file.bytes false = some img := by
 private def slot (k : Nat) := data.base + 8 * k
 private def row (k pc : Nat) : Solver.EndToEnd.LinkedPointer.Row := ⟨slot k, pc, [], 0, 0⟩
 
-private theorem receipt {k pc : Nat} (hit : table.initial[k]? = some pc) :
-    Receipt file img (row k pc) := by
-  apply batch (data := data) (text := text) (exec := false) (rows := table.initial.mapIdx row)
+private def rows := table.initial.mapIdx row
+
+private theorem receipts : ∀ r ∈ rows, Receipt file img r :=
+  batch (data := data) (text := text) (exec := false)
     parsed (by decide +kernel) (.tail _ (.head _)) (by decide +kernel) (.head _)
     (by decide +kernel)
+
+private theorem receipt {k pc : Nat} (hit : table.initial[k]? = some pc) :
+    Receipt file img (row k pc) := by
+  apply receipts
+  unfold rows
   apply List.mem_of_getElem? (i := k)
   rw [List.getElem?_mapIdx, hit]
   rfl
@@ -82,6 +89,13 @@ private theorem receipt {k pc : Nat} (hit : table.initial[k]? = some pc) :
 -- Slot 1 cannot select the other valid handler. Slot 3 is past the array.
 example : inspect file data text (row 1 leftPC) = false := by decide +kernel
 example : inspect file data text (row 3 leftPC) = false := by decide +kernel
+
+-- Permuting imports preserves the target set. Swapping the two physical
+-- slots for the repeated destination even preserves the sequence of PCs.
+example : LinkedDispatch.matchesImport (program [rightPC, leftPC, leftPC]) 0 call
+    slot rows = false := by decide +kernel
+example : LinkedDispatch.matchesImport (program table.initial) 0 call
+    slot rows.reverse = false := by decide +kernel
 
 private def read {p : Platform} (s : State p) (k : Nat) : Nat :=
   (pointer (slot k)).load s.memory 0
@@ -106,5 +120,34 @@ example {p : Platform} (s : State p) (i : CpuId) (prior : X86.Mem)
   refine ⟨land, fun u reach j lt => ?_⟩
   apply included (actual := fun v => some (read v j)) (by decide +kernel) bound _ u _ reach rfl
   exact fun _ _ _ eq => ⟨j, lt, Option.some.inj eq⟩
+
+-- Start at any landing and independently reselect any of the three slots.
+private theorem resolvedAt {p : Platform} (s : State p) (i : CpuId) (prior : X86.Mem)
+    {k pc : Nat} (hit : table.initial[k]? = some pc) {u : State p}
+    (reach : Reachable (machine p i true) (start (store img prior) (slot k) s i [landing]) u)
+    {j : Nat} (lt : j < rows.length) :
+    LinkedDispatch.Resolved (program table.initial) graph 0 call j (read u j) := by
+  have land := (((receipt hit).2 prior).2.2 p s i).1
+  exact LinkedDispatch.resolve (slot := slot) (prior := prior) (name := none)
+    (r := ⟨0, 1, 0, [], [.known 0 table], []⟩) (by decide +kernel) rfl (by decide)
+    rfl (by decide +kernel) receipts (by decide +kernel) rfl land.1 reach lt
+
+-- The loaded address becomes the active SSA callee, with a separate
+-- fresh-stack contract for that same entry and control state.
+example {p : Platform} (s : State p) (i : CpuId) (prior : X86.Mem)
+    {k pc : Nat} (hit : table.initial[k]? = some pc) {u : State p}
+    (reach : Reachable (machine p i true) (start (store img prior) (slot k) s i [landing]) u)
+    {j : Nat} (lt : j < rows.length)
+    {d : Solver.Machine.DeviceSpec} (t : ReadOnly.State p d)
+    (bind : Klean.Llvm.Effect.Hardware.Binding) (rt after : Rt)
+    (current : (t.cpus i).arch.2.current = 0)
+    (here : (t.cpus i).control = .running ⟨caller, entryBlock, rt⟩) :
+    ∃ x, ReadOnly.Transfer (program table.initial) i t .tau (ReadOnly.switch t i
+      ⟨read u j, (0, Klean.Llvm.Effect.resume ⟨caller, entryBlock, rt⟩ [] after) ::
+        (t.cpus i).arch.2.saved⟩ x) ∧
+      ContractSatisfied (ReadOnly.machine (program table.initial) p d bind i)
+        (ReadOnly.switch t i ⟨read u j, []⟩ x)
+        (ReadOnly.contract (program table.initial) p d bind i) :=
+  (resolvedAt s i prior hit reach lt).invoke (name := none) programVerified current here rfl bind [] rt after
 
 end IndirectArray

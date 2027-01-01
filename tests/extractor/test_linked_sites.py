@@ -47,13 +47,13 @@ class LinkedSites(unittest.TestCase):
         (self.work / "sites.jsonl").write_text(json.dumps(self.site))
         self.assertEqual(len(dict(linked.candidates(self.work))), 1)
 
-    def executable(self, count):
+    def executable(self, count, body=None):
         path = self.work / "sample"
         asm = """.text
 .globl example
 .type example,@function
 example:
-""" + "  movq %fs:cell, %r9\n" * count + """  ret
+""" + (body or "  movq %fs:cell, %r9\n" * count) + """  ret
 .size example, .-example
 .data
 .type cell,@object
@@ -63,6 +63,34 @@ cell: .quad 0
         subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,example", "-x", "assembler",
                         "-", "-o", path], cwd=self.work, input=asm, text=True, check=True)
         return path
+
+    def test_repeated_family_and_distinct_effects(self):
+        ptr = "ptr nonnull elementtype(i64) @cell"
+        inc = dict(self.site, result=None, text="incq %gs:$0", signature="void", operands=[ptr, ptr],
+                   constraints="=*m,*m,~{dirflag},~{fpsr},~{flags}")
+        dec = dict(inc, index=1, text="decq %gs:$0", result="%2", signature="i8", flags=["sideeffect"],
+                   constraints="=*m,={@cce},*m,~{memory},~{dirflag},~{fpsr},~{flags}",
+                   clobbers=["memory", *inc["clobbers"]])
+        mov = dict(self.site, index=2, text="movq %gs:$1, $0", operands=[ptr],
+                   constraints="=r,*m,~{dirflag},~{fpsr},~{flags}")
+        sites = [inc, dec, mov, dict(mov, index=3, result="%4")]
+        self.inventory(sites)
+        body = "  movq %gs:cell(%rip), %r10\n  decq %gs:cell(%rip)\n  incq %gs:cell(%rip)\n"
+        short = linked.linked_array.Elf(self.executable(0, body))
+        selected = dict(linked.candidates(self.work))
+        self.assertEqual(len(list(linked.proposals(short, selected))), 2)
+        binary = self.executable(0, body + "  movq %gs:cell(%rip), %rax\n")
+        summary, closed = linked.replay(self.work, binary)
+        self.assertEqual(summary["sites"], 4)
+        self.assertEqual(closed, {json.dumps(s, sort_keys=True) for s in sites})
+        rows = list(map(json.loads, (self.work / "inline-linked.jsonl").read_text().splitlines()))
+        self.assertEqual(len({r["pc"] for r in rows}), 4)
+        self.assertTrue(all(r["relative"] for r in rows))
+        self.assertEqual({r["register"] for r in rows if r["multiplicity"] == 2}, {"r10", "rax"})
+        for bad in (dict(dec, operands=[ptr, ptr + "2"]), dict(dec, result=None),
+                    dict(dec, constraints=dec["constraints"].replace("cce", "ccne")),
+                    dict(mov, signature="i32"), dict(mov, text="movq %gs:$2, $0")):
+            self.assertIsNone(linked.discharge.segment_family(bad))
 
     def test_unique_fetch_and_exact_operands(self):
         elf = linked.linked_array.Elf(self.executable(2))
@@ -78,8 +106,8 @@ cell: .quad 0
         j = linked.translated.executable(segments, receipt["pc"], len(receipt["bytes"]))
         proof = self.work / "InlineReplay.lean"
         with proof.open("a") as out:
-            for change in ("dst := .rax", 'operand := "other"', "code.bytes := [144]"):
-                print(f"example : inspect binary virt{j} {{ load0 with {change} }} = false "
+            for change in ("family := .mov .rax", "relative := true", 'operand := "other"', "code.bytes := [144]"):
+                print(f"example : inspect binary virt{j} {{ binding0 with {change} }} = false "
                       ":= by decide +kernel", file=out)
         linked.translated.check_proof(self.work, proof)
 

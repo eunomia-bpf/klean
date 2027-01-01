@@ -397,3 +397,21 @@ Leancc
 ```text
 ubpf 也减少手动 adhoc 写？leancc 也是禁止 adhoc
 ```
+
+### K-114 — Direct Generic Proof of uBPF via Leancc + bpflean + x86lean (2027-01-01T02:42:12Z)
+
+`	ext
+lean cc 加上bpflean 加上x86lean 以外能不能非常简单就能直接证明ubpf 的正确性
+`
+
+### K-115 — Delete Manual Proofs in uBPF & Build Generic Capabilities in Leancc (2027-01-01T02:47:26Z)
+
+`	ext
+对，删掉 ubpf 手写，去补充通用能力
+`
+
+### K-116 — CI-First Resilience Across Code Changes Without Rewriting Proofs (2027-01-01T02:47:56Z)
+
+`	ext
+搭好 ci，尽可能之后变更代码也不需要重写证明
+`

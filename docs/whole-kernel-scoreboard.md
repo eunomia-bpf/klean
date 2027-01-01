@@ -206,6 +206,17 @@ establish instruction reachability from boot, data coherence, successful
 retirement on hardware, fault handling, runtime text patching, eventual
 delivery or software preemption balance. It gives no source-site credit.
 
+[Receipt.interleaved](../solver/Solver/EndToEnd/LinkedInterleave.lean)
+extends each of these receipts to interleaved execution. Between any two
+instructions, other steps may change data memory and registers arbitrarily
+if they keep the instruction pointer, liveness and the unexecuted bytes,
+and keep shared memory coherent with the ISA view. The remaining
+instructions can then still step without writing memory. These four
+conditions are premises. Nothing here proves them for Linux interrupt
+handlers, other processors, devices or text patching. Store buffers,
+translation and the jump destination remain outside the statement. The
+counts above are unchanged.
+
 ### Defined branch and switch selectors
 
 [Dispatch.verified](../solver/Solver/EndToEnd/Dispatch.lean) proves that

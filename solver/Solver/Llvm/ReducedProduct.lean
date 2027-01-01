@@ -1129,42 +1129,82 @@ private theorem funnel_and (left : Bool) (a b c d : Nat) (n : BitVec w) :
   rw [BitVec.getLsbD_and, funnel_bit _ _ _ _ i hi, funnel_bit _ _ _ _ i hi,
     funnel_bit _ _ _ _ i hi, ← BitVec.and_append, BitVec.getLsbD_and]
 
+private def Span.funnelAt (left : Bool) (a b : Span) (n : BitVec w) : Span :=
+  -- Zero selects a whole operand. Keep even a non-aligned interval intact.
+  if n.toNat % w = 0 then (if left then a else b)
+  else
+    let shift := fun x y => (funnel left (.ofNat w x) (.ofNat w y) n).toNat
+    ⟨shift a.mustOnes b.mustOnes, shift a.mayOnes b.mayOnes⟩
+
+private theorem Span.funnelAt_sound {a b : Span} (left : Bool) (n : BitVec w)
+    (hx : a.has (maskU w x)) (hy : b.has (maskU w y)) :
+    (funnelAt left a b n).has (funnel left (.ofNat w x) (.ofNat w y) n).toNat := by
+  unfold funnelAt
+  split
+  · rename_i zero
+    simp only [funnel, zero, Nat.sub_zero, BitVec.ushiftRight_eq_zero (Nat.le_refl w),
+      BitVec.shiftLeft_eq_zero (Nat.le_refl w)]
+    cases left <;> simp <;> assumption
+  have masked (v : Nat) : BitVec.ofNat w (maskU w v) = BitVec.ofNat w v := by
+    change BitVec.ofNat w (BitVec.ofNat w v).toNat = _
+    rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
+  rw [← masked x, ← masked y]
+  apply Constraint.bounds_sound (c := .bits _ _)
+  constructor
+  · rw [funnel_and, mustOnes_sound hx, mustOnes_sound hy]
+  · rw [funnel_and, mayOnes_sound hx, mayOnes_sound hy]
+
+private def Span.hullThrough (f : Nat → Span) : Nat → Span
+  | 0 => f 0
+  | i + 1 =>
+    let prev := hullThrough f i
+    let next := f (i + 1)
+    ⟨min prev.lo next.lo, max prev.hi next.hi⟩
+
+private theorem Span.hullThrough_sound {f : Nat → Span} {i k : Nat}
+    (le : i ≤ k) (hx : (f i).has x) : (hullThrough f k).has x := by
+  induction k with
+  | zero => simpa [hullThrough, Nat.eq_zero_of_le_zero le] using hx
+  | succ k ih =>
+    rw [hullThrough]
+    rcases Nat.eq_or_lt_of_le le with eq | lt
+    · subst i
+      exact ⟨Nat.le_trans (Nat.min_le_right ..) hx.1, Nat.le_trans hx.2 (Nat.le_max_right ..)⟩
+    · have prev := ih (Nat.le_of_lt_succ lt)
+      exact ⟨Nat.le_trans (Nat.min_le_left ..) prev.1, Nat.le_trans prev.2 (Nat.le_max_left ..)⟩
+
+/-- The first width consecutive counts cover every residue. Reducing the
+offset from the lower bound keeps the representative inside the span. -/
+theorem Span.funnelOffset {count : Span} {n : BitVec w} (h : count.has n.toNat) :
+    ∃ i ≤ min (count.hi - count.lo) (w - 1),
+      (BitVec.ofNat w (count.lo + i)).toNat % w = n.toNat % w := by
+  let i := (n.toNat - count.lo) % w
+  have le : i ≤ n.toNat - count.lo := Nat.mod_le ..
+  have lt := n.isLt
+  obtain ⟨lo, hi⟩ := h
+  refine ⟨i, Nat.le_min.mpr ⟨Nat.le_trans le (Nat.sub_le_sub_right hi _), ?_⟩, ?_⟩
+  · by_cases hw : w = 0
+    · subst w
+      simp only [Nat.pow_zero] at lt
+      omega
+    exact Nat.le_sub_one_of_lt (Nat.mod_lt _ (by omega))
+  · rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show count.lo + i < 2^w by omega)]
+    unfold i
+    rw [Nat.add_mod_mod, Nat.add_sub_of_le lo]
+
 def Span.funnelBounds (left : Bool) (w : Nat) (a b count : Span) : Bound :=
-  if count.lo = count.hi then
-    -- Zero selects a whole operand. Keep even a non-aligned interval intact.
-    if count.lo % w = 0 then some (if left then a else b)
-    else
-      let shift := fun x y => (funnel left (.ofNat w x) (.ofNat w y) (.ofNat w count.lo)).toNat
-      some ⟨shift a.mustOnes b.mustOnes, shift a.mayOnes b.mayOnes⟩
-  else none
+  some (hullThrough (fun i => funnelAt left a b (.ofNat w (count.lo + i)))
+    (min (count.hi - count.lo) (w - 1)))
 
 theorem Span.funnelBounds_sound {a b c : Bound} {z : Nat} (left : Bool) (w : Nat)
     (hx : fit x a) (hy : fit y b) (hz : fit z c) :
     fit (funnel left (.ofNat w x) (.ofNat w y) (.ofNat w z)).toNat
       (funnelBounds left w (clip w a) (clip w b) (clip w c)) := by
-  unfold funnelBounds
-  split
-  · rename_i eq
-    have count := clip_sound hz w
-    have fixed := Nat.le_antisymm count.2 (Nat.le_trans (Nat.le_of_eq eq.symm) count.1)
-    have masked (v : Nat) : BitVec.ofNat w (maskU w v) = BitVec.ofNat w v := by
-      change BitVec.ofNat w (BitVec.ofNat w v).toNat = _
-      rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
-    have ax := clip_sound hx w
-    have ay := clip_sound hy w
-    rw [eq, ← fixed]
-    split
-    · rename_i zero
-      change (BitVec.ofNat w z).toNat % w = 0 at zero
-      simp only [funnel, zero, Nat.sub_zero, BitVec.ushiftRight_eq_zero (Nat.le_refl w),
-        BitVec.shiftLeft_eq_zero (Nat.le_refl w)]
-      cases left <;> simp <;> assumption
-    rw [masked z, ← masked x, ← masked y]
-    apply Constraint.bounds_sound (c := .bits _ _)
-    constructor
-    · rw [funnel_and, mustOnes_sound ax, mustOnes_sound ay]
-    · rw [funnel_and, mayOnes_sound ax, mayOnes_sound ay]
-  · trivial
+  obtain ⟨i, le, eq⟩ := funnelOffset (n := BitVec.ofNat w z) (clip_sound hz w)
+  apply hullThrough_sound le
+  have h := funnelAt_sound left (BitVec.ofNat w ((clip w c).lo + i)) (clip_sound hx w)
+    (clip_sound hy w)
+  simpa only [funnel, eq] using h
 
 /-- Unsigned minimum and maximum are monotone in both masked operands. -/
 def Span.limit (high : Bool) (a b : Span) : Span :=

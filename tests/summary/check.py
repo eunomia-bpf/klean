@@ -15,6 +15,7 @@ import equality_guard
 import exact_division
 import funnel
 import funnel_multiple
+import variable_funnel
 import leading_zeros
 import modular_product
 import guard_bounds
@@ -423,6 +424,7 @@ if __name__ == "__main__":
     exact_division.main()
     funnel.main()
     funnel_multiple.main()
+    variable_funnel.main()
     leading_zeros.main()
     modular_product.main()
     guard_bounds.main()

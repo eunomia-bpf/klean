@@ -294,21 +294,25 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                 hi, lo, count = (read(env, arg, width) for arg in ins["args"])
                 if hi is None or lo is None or count is None:
                     return None
-                count = count.clip(width)
-                if count.lo != count.hi:
-                    return WORD
-                hi, lo = hi.clip(width), lo.clip(width)
-                n = count.lo % width
-                if not n:
-                    return hi if intrinsic[1] == "fshl" else lo
-                offset = width - n if intrinsic[1] == "fshl" else n
-
-                def window(a, b):
-                    return ((a << width | b) >> offset) & ((1 << width) - 1)
-
+                hi, lo, count = hi.clip(width), lo.clip(width), count.clip(width)
+                left = intrinsic[1] == "fshl"
                 va, vb = hi.varying_bits(), lo.varying_bits()
-                return Span(window(hi.lo & ~va, lo.lo & ~vb),
-                            window(hi.lo | va, lo.lo | vb))
+                must = ((hi.lo & ~va) << width) | (lo.lo & ~vb)
+                may = ((hi.lo | va) << width) | (lo.lo | vb)
+                mask = (1 << width) - 1
+
+                def window(amount):
+                    n = amount % width
+                    if not n:
+                        return hi if left else lo
+                    offset = width - n if left else n
+                    return Span((must >> offset) & mask, (may >> offset) & mask)
+
+                # Every further count repeats a window from the first period.
+                result = window(count.lo)
+                for amount in range(count.lo + 1, min(count.hi + 1, count.lo + width)):
+                    result = hull(result, window(amount))
+                return result
             if intrinsic[1] in ("ctpop", "bitreverse", "bswap"):
                 if len(ins["args"]) != 1:
                     return None

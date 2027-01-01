@@ -1,3 +1,4 @@
+import Solver.Llvm.Effect
 import Solver.Llvm.Private
 
 /-! Private array updates whose length, indices and stored values are inputs. -/
@@ -59,3 +60,46 @@ theorem through_pointers {r s t : Rt} {p q x : Nat} (wf : r.mem.Wf)
       from apart) two, first]
   obtain ⟨_, _, mem', -, rfl⟩ := store_writes addr' two
   rfl
+
+/-! Memory intrinsics in the effect semantics. Blocks 1 and 2 are private and
+block 3 is shared. -/
+section Intrinsics
+open Klean.Llvm.Effect
+
+private def three : Mem := (((Mem.empty.alloc 4).1.alloc 4).1.alloc 4).1
+
+private def owner : Rt :=
+  { mem := three, privateBlocks := [1, 2]
+    regs := [("a", .word (ptrOf 1 0)), ("b", .word (ptrOf 2 0)), ("s", .word (ptrOf 3 0))] }
+
+private def fill (dst : String) (n : Int) : Call :=
+  ⟨.fn "llvm.memset.p0.i64", [.reg dst, .int 8 7, .int 64 n, .int 1 0], none, false⟩
+
+private def copy (dst src : String) : Call :=
+  ⟨.fn "llvm.memcpy.p0.p0.i64", [.reg dst, .reg src, .int 64 4, .int 1 0], none, false⟩
+
+#guard internal owner (.call (fill "a" 4))
+#guard internal owner (.call (copy "b" "a"))
+-- Any shared range keeps the call external.
+#guard !internal owner (.call (fill "s" 4))
+#guard !internal owner (.call (copy "s" "a"))
+#guard !internal owner (.call (copy "a" "s"))
+
+/-- A fill followed by a copy runs locally, with no response from outside. -/
+example : (runInternal owner [⟨none, .call (fill "a" 4)⟩, ⟨none, .call (copy "b" "a")⟩]).map
+    (fun t => (t.mem.loadLE 2 0 4, t.mem.loadLE 3 0 4)) =
+    some (some 0x07070707, three.loadLE 3 0 4) := rfl
+
+private def at_ (c : Call) : Frame :=
+  ⟨{ name := "f", params := [], ret := .void, blocks := [] },
+    ⟨"entry", [⟨none, .call c⟩], .ret none⟩, owner⟩
+
+/-- Past the end of a private block the step faults. -/
+example (resolve : Resolve) : next resolve (at_ (fill "a" 5)) = fault "invalid instruction" := rfl
+
+/-- On a shared block the intrinsic stays an external call. -/
+example (resolve : Resolve) :
+    ∃ reply, next resolve (at_ (fill "s" 4)) = .vis (.call "llvm.memset.p0.i64") reply :=
+  ⟨_, rfl⟩
+
+end Intrinsics

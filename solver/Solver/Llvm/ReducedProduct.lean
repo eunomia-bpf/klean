@@ -1982,33 +1982,30 @@ theorem update (h : Valid r a)
     · rw [same m (by simp_all only [ne_eq, Option.some.injEq]; grind)]
       exact h.1 m
 
-/-- Scalar instructions, including internal calls, preserve other registers. -/
-theorem frame (localStep : internal r st.body = true)
-    (run : applyInstr r st.result st.body = some t)
-    (m : String) (ne : st.result ≠ some m) : t.get m = r.get m := by
-  by_cases known : ∀ c, st.body ≠ .call c
-  · exact keep known run ne
-  · obtain ⟨c, eq⟩ := Classical.not_forall.mp known
-    have eq := Classical.not_not.mp eq
-    rw [eq] at run localStep
-    cases parse : scalarCall c with
-    | some p =>
-      simp [applyInstr, parse, Option.bind_eq_some_iff] at run
-      obtain ⟨_, _, _, _, rfl⟩ := run
-      cases name : st.result with
-      | none => rfl
-      | some n => exact other _ (by grind)
-    | none =>
-      have marker : (lifetimeMarker c).isSome = true := by
-        simpa [internal, localCall, parse] using localStep
-      obtain ⟨ptr, found⟩ := Option.isSome_iff_exists.mp marker
-      obtain ⟨_, -, rfl⟩ := applyInstr_lifetime found parse run
-      rfl
-
 theorem advance_sound (h : Valid r a)
     (localStep : internal r st.body = true)
     (run : applyInstr r st.result st.body = some t) : Valid t (advance a st) := by
-  refine ⟨update h (frame localStep run) ?_, ?_⟩
+  have unchanged (m : String) (ne : st.result ≠ some m) : t.get m = r.get m := by
+    by_cases known : ∀ c, st.body ≠ .call c
+    · exact keep known run ne
+    · obtain ⟨c, eq⟩ := Classical.not_forall.mp known
+      have eq := Classical.not_not.mp eq
+      rw [eq] at run localStep
+      cases parse : scalarCall c with
+      | some _ =>
+        simp [applyInstr, parse, Option.bind_eq_some_iff] at run
+        obtain ⟨_, _, _, _, rfl⟩ := run
+        cases name : st.result with
+        | none => rfl
+        | some n => exact other _ (by grind)
+      | none =>
+        cases bytes : memCall c with
+        | none => simp [internal, privateMem, parse, bytes] at localStep
+        | some _ =>
+          simp [applyInstr, parse, bytes, Option.bind_eq_some_iff] at run
+          obtain ⟨_, _, _, rfl⟩ := run
+          rfl
+  refine ⟨update h unchanged ?_, ?_⟩
   · intro m hm
     rw [hm] at run
     exact result h run
@@ -2653,9 +2650,23 @@ private theorem next_sound (resolve : Resolve) (ok : checkPlan fn cs = true)
         have agree : transfer cs a st = advance a st := by
           unfold transfer
           split
-          · rename_i c n eq _
-            rw [eq] at inside
-            exact ite_eq_left inside
+          · rename_i c n eq named
+            rw [eq] at inside step
+            by_cases plain : (scalarCall c).isSome = true
+            · exact ite_eq_left plain
+            have none : scalarCall c = .none := by simpa using plain
+            cases bytes : memCall c with
+            | none => simp [internal, privateMem, none, bytes] at inside
+            | some _ =>
+              simp [applyInstr, none, bytes, Option.bind_eq_some_iff] at step
+              obtain ⟨⟨_, guarded⟩, _⟩ := step
+              have noRet : c.ret = .none := by
+                cases e : c.ret <;> simp [guard, e, failure] at guarded ⊢
+              rw [ite_eq_right plain]
+              have value : callValue cs c = .none := by
+                unfold callValue
+                cases c.callee <;> simp [noRet]
+              simp [advance, eq, named, value, inferValue, scalarValue, none, nextSource]
           · rfl
         rw [agree] at tail
         exact ⟨same, advance a st, testOf a st, advance_sound h inside step,
@@ -2664,6 +2675,7 @@ private theorem next_sound (resolve : Resolve) (ok : checkPlan fn cs = true)
       obtain ⟨name, i⟩ := st
       cases i <;> simp only [internal, not_true_eq_false] at outside
       case call c =>
+        replace outside : ¬(scalarCall c).isSome = true := fun h => outside (by simp [h])
         dsimp only
         have anyResult (v : Scalar) (hv : satisfies (some v) (callValue cs c)) :
             Inv fn cs (resume f rest (f.rt.bindResult name v)) := by

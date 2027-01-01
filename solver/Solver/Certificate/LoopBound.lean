@@ -252,20 +252,7 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     · rename_i outside
       obtain ⟨name, i⟩ := st
       cases i <;> simp only [internal, not_true_eq_false] at outside
-      case call c =>
-        have ext : scalarCall c = none := by
-          cases h : scalarCall c <;> simp_all [Effect.localCall]
-        have reply := back name c rfl (Bool.eq_false_iff.mpr outside)
-        have bind (v : Scalar) := reply (r.bindResult name v) (by
-          intro m ne
-          cases name with
-          | none => rfl
-          | some k => exact Loop.get_set_ne _ _ (fun eq => ne (congrArg some eq.symm)))
-        dsimp only
-        split
-        · intro res
-          cases res <;> cases c.ret <;> first | exact bind _ | exact reply r (fun _ _ => rfl) | exact stopped ..
-        · exact fun _ => stopped ..
+      case call c => exact (outside (by simp [calls c rfl])).elim
       case load ty ptr al =>
         have read (v : Scalar) : Transfer ⟨name, .load ty ptr al⟩ r (r.bindResult name v) := by
           refine ⟨?_, fun h => (outside h).elim⟩

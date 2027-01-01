@@ -119,7 +119,7 @@ done:
             result.replace(call, "load i8, ptr %p"),
             text.replace("[ %next, %body ]", "[ poison, %body ]"),
             # Starting at one makes this step wrap; from zero it does not.
-            text.replace("[ 0, %entry ]", "[ 1, %entry ]").replace("%i, 1", "%i, 255")], 1):
+            text.replace("[ 0, %entry ]", "[ 1, %entry ]").replace("%i, 1", "%i, 255")], len(replies)):
         bad, = rp.extract.iter_functions(changed)
         assert rp.store_plan(bad) is None
         chunks.append(f"namespace Bad{i}\n{rp.declaration(bad)}end Bad{i}\n"

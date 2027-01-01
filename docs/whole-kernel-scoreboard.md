@@ -20,7 +20,7 @@ SSA and inline assembly inventories.
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
-| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,774 | 2,774 | 2,774 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -42,23 +42,33 @@ The minimal `vmlinux` has SHA-256
 `b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`.
 Its 16,490 nonempty function symbols describe 16,435 distinct pairs of
 virtual address and size. Aliases at the same range count once. The
-[sweep](../solver/isa/linked.py) closed **1,833** complete straight-line
-ranges for sequential memory preservation.
-The disassembler supplied no complete candidate ending in a supported
-transfer for 9,154 ranges. Lean rejected another 5,448 candidates, including
-unsupported instructions and windows outside executable segments.
+[sweep](../solver/isa/linked.py) closed **2,774** ranges for sequential
+memory preservation through the first RET or unconditional direct JMP.
+This retains all 1,833 ranges from `a871cf8` and adds 364 straight-line
+ranges and 577 with conditional branches. Of the remaining 13,661 ranges,
+701 lacked a complete proposal ending in a supported transfer. Lean
+rejected 12,960 proposals, including unsupported instructions, unresolved
+conditional edges and windows outside executable segments.
 
-| Last instruction | Closed ranges | With work before the transfer, excluding ENDBR64 |
-| --- | ---: | ---: |
-| Near return | 747 | 607 |
-| Direct jump | 1,086 | 871 |
+| Replay path | Closed ranges |
+| --- | ---: |
+| Straight line ending in a near return | 1,021 |
+| Straight line ending in a direct jump | 1,176 |
+| Conditional control flow | 577 |
+
+Of the straight-line ranges, 881 returning and 961 jumping ranges contain
+work before the transfer beyond ENDBR64. The conditional ranges contain
+1,879 conditional jumps. Of these ranges, 178 contain a backward or
+self edge and 488 contain multiple RET or JMP instructions. These counts
+describe the decoded graph. A particular execution may visit only part of it.
 
 GNU `readelf` supplies the inventory and `objdump` proposes instruction
 lengths. Lean parses the ELF64 program headers with `Machine.Image`,
 requires one executable file-backed segment via `Jit.Elf.backed` and
 checks each window against loaded memory. The driver compares those bytes
-with the disassembly. The kernel
-checks each literal address, byte list and partition with `LinkedBlock.replay`.
+with the disassembly. The kernel checks each literal address, byte list
+and partition with `LinkedBlock.replay` or
+[`LinkedGraph.replay`](../solver/Solver/EndToEnd/LinkedGraph.lean).
 The file digest and symbol inventory are external provenance. The loader
 theorem applies to any parsed image with the recorded window.
 
@@ -66,16 +76,19 @@ Each proof starts a live CPU at that address with the window copied over
 arbitrary x86 memory. Data, stack and instruction fetches use that same
 store. A failed decode would allow arbitrary changes. The invariant
 excludes that case, and `ContractSatisfied` proves every step preserves
-the store and its flat byte projection. `ForwardSim` relates fetch to
-the fixed instruction sequence. Both reach the same final state after
-the recorded number of steps, including a possible terminal fault.
+the store and its flat byte projection. `ForwardSim` relates concrete
+fetches to the fixed instructions. Straight-line execution takes the
+recorded number of steps. For short and near Jcc, both the fall-through
+and the taken target must be instruction boundaries inside the range.
+Every finite execution has a matching graph trace. Every reachable
+nonterminal state can step, even on a cycle. Termination remains open.
 Each receipt has an empty residual list and passes the axiom audit.
 
-The scope ends at the transfer. In particular, the jump destination has
-no implied contract. This sequential result covers neither concurrent
-interference nor translation, runtime patching, boot reachability,
-successful return or source correspondence. No SSA or inline site
-receives credit from a matching name.
+The scope ends at the first RET or unconditional direct JMP, including
+a possible terminal fault. The destination has no implied contract.
+This sequential result excludes concurrent interference, translation,
+runtime patching, boot reachability, successful return and source
+correspondence. No SSA or inline site receives credit from a matching name.
 
 ### Defined branch and switch selectors
 
@@ -389,9 +402,9 @@ To replay just the linked property after building, use a fresh directory.
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
 ```
 
-`linked.jsonl` records addresses, symbol aliases, widths, bytes, exit
-kinds and theorem names. Its SHA-256 is
-`9097df63b31d5016536946c1181b03e9a74365056f53cdd1383ff75ba6464fda`.
+`linked.jsonl` records addresses, symbol aliases, widths, bytes, replay
+paths and theorem names. Its SHA-256 is
+`559031fbbdaf94d511248e0c8ff3f8df31bae22cda044a3515f7328aa3512b60`.
 `summary.json` also records the digest of `LinkedReplay.lean`.
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass

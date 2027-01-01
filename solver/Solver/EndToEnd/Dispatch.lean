@@ -21,7 +21,7 @@ def known (xs : Names) : Val → Bool
 
 def produces (xs : Names) (reads : Bool) : Instr → Bool
   | .icmp _ _ a b => known xs a && known xs b
-  | .binop op fl w a b => opSafeWide op fl w && known xs a && known xs b
+  | i@(.binop _ _ _ a b) => instrSafe [] i && known xs a && known xs b
   | .select c _ a b => known xs c && known xs a && known xs b
   | .zext _ _ a nneg => !nneg && known xs a
   | .sext _ _ a => known xs a
@@ -90,8 +90,11 @@ private theorem result {i : Instr} {n : String}
     let m := if w == 0 then 32 else w
     obtain ⟨x, hx⟩ := value h ok.1.2 m
     obtain ⟨y, hy⟩ := value h ok.2 m
-    obtain ⟨v, hv⟩ := Option.ne_none_iff_exists'.mp
-      (evalBinop_ne_none_of_opSafeWide op fl m x y ok.1.1)
+    have vx : evalVal r m a = some x := by simp [evalVal, hx, Scalar.concrete]
+    have vy : evalVal r m b = some y := by simp [evalVal, hy, Scalar.concrete]
+    have safe : evalBinop op fl m x y ≠ none :=
+      evalBinop_of_instrSafe [] r op fl w a b x y ok.1.1 (by simp [AgreeAt]) vx vy
+    obtain ⟨v, hv⟩ := Option.ne_none_iff_exists'.mp safe
     have total : evalBinary op fl m (.word x) (.word y) = some (.word v) := by
       cases op <;> simp [evalBinary, deferred, hv]
     dsimp only [m] at hx hy total

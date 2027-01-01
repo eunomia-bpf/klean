@@ -2,6 +2,7 @@
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
+from io import StringIO
 import json
 from pathlib import Path
 import subprocess
@@ -33,7 +34,7 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, *, backedges_only=False):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
@@ -59,6 +60,7 @@ def propose(elf, ranges, path):
     proposals = {}
     whole = {}
     edges = {}
+    backedges = defaultdict(list)
     sources = {}
     entries = {pc for pc, _ in ranges}
     with path.open("w") as out:
@@ -72,6 +74,8 @@ def propose(elf, ranges, path):
                 internal |= addr in jumps and pc <= jumps[addr] < end
                 conditional = (0x70 <= part[0] <= 0x7f or
                                (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
+                if conditional and addr in branches and pc <= branches[addr] < addr:
+                    backedges[addr, branches[addr], addr + len(part)].append((pc, size))
                 if conditional and addr in branches and not pc <= branches[addr] < end:
                     external = True
                     target = branches[addr]
@@ -83,6 +87,8 @@ def propose(elf, ranges, path):
                 if (prefix is None and part[0] in (0xc3, 0xe9, 0xeb)
                         and (addr == end or not branched and addr < end)):
                     prefix = len(parts)
+            if backedges_only:
+                continue
             # Preserve the first-transfer prefix for existing properties.
             # Range bounds always use the entire symbol.
             if external and addr == end:
@@ -95,8 +101,12 @@ def propose(elf, ranges, path):
                 print(pc, *map(len, parts[:prefix]), file=out)
                 proposals[pc, size] = parts[:prefix]
         landings = {}
-        for target in sorted({target for _, target in edges}):
-            if target in entries and target in insns:
+        # Reuse the exact single-instruction search for all three cuts.
+        cuts = {addr for site in backedges for addr in site}
+        if not backedges_only:
+            cuts.update(target for _, target in edges if target in entries)
+        for target in sorted(cuts):
+            if target in insns:
                 landings[target] = insns[target]
                 print("landing", target, len(insns[target]), file=out)
     # TEST AL, imm8 followed by a short backward JE. Lean recovers both
@@ -105,7 +115,7 @@ def propose(elf, ranges, path):
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, edges, sources, landings
+    return proposals, whole, ports, gates, edges, sources, landings, backedges
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -210,13 +220,14 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay(elf, work, *, ports_only=False, backedges_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings, backedges = propose(
+        elf, ranges, spans, backedges_only=backedges_only)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -240,7 +251,7 @@ def replay(elf, work, *, ports_only=False):
     checked_sources, checked_landings = {}, {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
-    with proof.open("w") as out:
+    with (StringIO() if backedges_only else proof.open("w")) as out:
         print("import Solver.EndToEnd.LinkedBound\nimport Solver.EndToEnd.LinkedGraph\n"
               "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
@@ -302,6 +313,13 @@ def replay(elf, work, *, ports_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
+    loops = replay_backedges(elf, work, ranges, backedges, checked_landings)
+    if backedges_only:
+        if digest(elf) != original:
+            raise ValueError("ELF changed during back edge replay")
+        report = dict(elf_sha256=original, backedges=loops)
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
@@ -315,7 +333,7 @@ def replay(elf, work, *, ports_only=False):
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
-                  range_bound=range_report, conditional_targets=conditional,
+                  range_bound=range_report, conditional_targets=conditional, backedges=loops,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -334,6 +352,73 @@ def replay(elf, work, *, ports_only=False):
                    ConditionallyMachineVerified=len(steps), ClosedForProperty=len(steps)))
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
+
+
+def replay_backedges(elf, work, ranges, sites, decoded):
+    """Check local transfers independently of whole-function graph acceptance."""
+    raw = elf.read_bytes()
+    loads, header = pointers.load_map(raw, elf)
+    _, symbols = pointers.inventory(raw, {})
+    groups, missed = defaultdict(list), Counter()
+    for site, origins in sorted(sites.items()):
+        if len(origins) != 1:
+            missed["ambiguous_extent"] += 1
+            continue
+        key = origins[0]
+        base, size = key
+        src = pointers.locate(loads, base, size)
+        if not src or key not in symbols:
+            missed["unbound_range"] += 1
+            continue
+        if not src[2] & 1:
+            missed["non_executable"] += 1
+            continue
+        if any(addr >= base + size or (addr in decoded and addr + len(decoded[addr]) > base + size)
+               for addr in site):
+            missed["outside_symbol"] += 1
+            continue
+        missing = [role for addr, role in zip(site, ("branch", "target", "fallthrough"))
+                   if addr not in decoded]
+        if missing:
+            missed["unchecked_" + "_and_".join(missing)] += 1
+            continue
+        groups[key, src[0]].append(site)
+
+    proof = work / "Backedges.lean"
+    rows = []
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedBackedge", "import Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedBackedge",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 8192", *header, sep="\n", file=out)
+        for j, ((key, seg), group) in enumerate(groups.items()):
+            table, slot = symbols[key]
+            entry = f"⟨{table}, {slot}, {key[0]}, {key[1]}⟩"
+            vals = []
+            for k, site in enumerate(group):
+                vals.append("⟨" + ", ".join(f"⟨{a}, {decoded[a]}⟩" for a in site) + "⟩")
+                pc, target, fall = site
+                rows.append(dict(pc=hex(pc), branch=bytes(decoded[pc]).hex(),
+                                 target=hex(target), taken=bytes(decoded[target]).hex(),
+                                 fall=hex(fall), fallthrough=bytes(decoded[fall]).hex(),
+                                 source=hex(key[0]), extent=key[1], symbols=sorted(ranges[key]),
+                                 table=table, slot=slot, theorem=f"back{j}", index=k, residual=[]))
+            print(f"def sites{j} : List Site := [{', '.join(vals)}]",
+                  f"theorem back{j} : ∀ x ∈ sites{j}, Receipt binary image {entry} x :=",
+                  f"  batch parsed ok{seg} mem{seg} (by decide +kernel) (by decide +kernel)",
+                  f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``back{j} do "
+                  'throwError "back edge audit failed"', sep="\n", file=out)
+    subprocess.run(["lake", "env", "lean", "-j2", "-s65536", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    receipts = work / "backedges.jsonl"
+    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    count = len(rows)
+    return dict(property="Flag-selected RIP and decoded successor fetch at a backward conditional branch",
+                unit="distinct internal backward conditional branch site",
+                ranges=len(groups), missed=missed,
+                receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+                tiers=dict(Extracted=len(sites), LocallyCertified=count,
+                           ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
 def replay_exits(elf, work, ranges, edges, sources, landings):
@@ -488,6 +573,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--backedges", action="store_true", help="only replay backward conditional sites")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            backedges_only=args.backedges)))

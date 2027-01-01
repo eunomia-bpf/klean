@@ -21,10 +21,14 @@ def check_range_bounds(work):
         "unaligned": "jmp 1f+1; 1: movl $1,%eax; ret",
         "outward": ("je .Lnear; jne far_target; jb backward+1; ja datum; "
                     "js zero_fill; jp tiny; ret"),
+        "short_loop": "1: dec %ecx; jne 1b; ret",
+        "near_loop": "1: xor %eax,%eax; .space 160,0x90; je 1b; inc %eax; ud2",
+        "no_fall": "1: dec %edx; jne 1b",
     }
     source.write_text(".text\n.globl backward\n" + "".join(
         f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
         for name, body in cases.items()) + """
+.set loop_alias,short_loop
 .set outward_alias,outward
 .set backward_alias,backward
 .space 160,0x90
@@ -48,6 +52,26 @@ zero_fill: .zero 1
     result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                      cwd=ROOT, text=True)
     summary = json.loads(result)
+    loops = summary["backedges"]
+    assert loops["tiers"] == dict(Extracted=3, LocallyCertified=2,
+                                  ConditionallyMachineVerified=2, ClosedForProperty=2), loops
+    assert loops["ranges"] == 2 and loops["missed"] == {"outside_symbol": 1}
+    short, near = map(json.loads, (out / "backedges.jsonl").read_text().splitlines())
+    assert short["symbols"] == ["loop_alias", "short_loop"] and len(short["branch"]) == 4
+    assert near["symbols"] == ["near_loop"] and len(near["branch"]) == 12
+    assert near["taken"] == "31c0" and near["fallthrough"] == "ffc0"
+    # Move the proposed target to another valid instruction within the same
+    # symbol, then independently change the fall-through to a valid wrong opcode.
+    proof = (out / "Backedges.lean").read_text()
+    target, fall = int(near["target"], 16), int(near["fall"], 16)
+    for original, forged in [(f"⟨{target}, [49, 192]⟩", f"⟨{target + 2}, [144]⟩"),
+                             (f"⟨{fall}, [255, 192]⟩", f"⟨{fall}, [255, 193]⟩")]:
+        assert proof.count(original) == 1
+        bad = work / "WrongSuccessor.lean"
+        bad.write_text(proof.replace(original, forged))
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
     exits = summary["conditional_targets"]
     assert exits["tiers"] == dict(Extracted=6, LocallyCertified=2,
                                   ConditionallyMachineVerified=2, ClosedForProperty=2), exits
@@ -71,7 +95,7 @@ zero_fill: .zero 1
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
     report = summary["range_bound"]
-    assert report["tiers"] == dict(Extracted=11, LocallyCertified=3,
+    assert report["tiers"] == dict(Extracted=14, LocallyCertified=3,
                                    ConditionallyMachineVerified=3, ClosedForProperty=3)
     rows = [json.loads(line) for line in (out / "range-bounds.jsonl").read_text().splitlines()]
     assert {row["symbols"][0]: row["ranks"] for row in rows} == {

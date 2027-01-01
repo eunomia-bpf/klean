@@ -35,6 +35,7 @@ inline assembly inventories.
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
+| [Both successor fetches at backward conditional branches](#backward-conditional-branches), linked x86-64 sites | 13,171 | 12,101 | 12,101 | 12,101 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -162,6 +163,38 @@ executable load segment. Its bytes are fetched from the resulting state.
 The property stops before executing the destination. It gives no credit
 for source write exclusion, reachability of the branch, address translation
 or destination behavior.
+
+### Backward conditional branches
+
+The minimal image has 13,171 proposed conditional branches to lower
+addresses within the same sized function. Lean checked **12,101 sites**
+across 4,438 ranges, including 7,810 short and 4,291 near branches.
+Of these sites, 11,714 belong to 4,190 ranges whose entry addresses are
+absent from the 3,053 first-transfer results. Aliases count once.
+
+[LinkedBackedge](../solver/Solver/EndToEnd/LinkedBackedge.lean) checks
+the symbol and three complete instructions in a file-backed executable
+segment. From a live CPU at the branch, the byte machine and lifted graph
+take the same step. Flags select the fall-through or the sign-extended
+relative target. Only RIP changes in the ISA state. The selected instruction
+decodes from the resulting fetch and belongs to the graph. This local
+result leaves entry reachability, successor execution, loop termination
+and address translation open.
+
+Of the 1,070 open sites, 733 lie in a load segment without execute
+permission. The decoder could not check the target alone at 140 sites,
+the fall-through alone at 188 and both successors at nine.
+
+The sweep reports `linked.backedges`. To replay this property alone, run
+
+```sh
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --backedges --work-dir "$WORK/backedges"
+```
+
+Each row of `backedges.jsonl` records the three addresses and byte strings,
+the symbol slot, the audited theorem in `Backedges.lean` and its row index.
+The receipt SHA-256 is
+`8490ffeb89fa5b936b721ceb0e7cc449b8c2eb6daa889f84853880b2ce529375`.
 
 ### Linked scalar store footprints
 

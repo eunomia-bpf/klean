@@ -110,6 +110,7 @@ import Solver.EndToEnd.SerialTrace
 import Solver.EndToEnd.TranslatedBlock
 import Solver.EndToEnd.SyscallEntry
 import Solver.EndToEnd.UserCopy
+import Solver.EndToEnd.CopyOut
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
@@ -1593,3 +1594,11 @@ run_meta do
   let bad := Klean.badAxiomsOf (← getEnv) [``Solver.Certificate.LinkedArray.verified]
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println "AxiomGate ok (indexed ELF function array)"
+
+run_meta do
+  let cs := [``Solver.EndToEnd.CopyOut.buffered,
+    ``Solver.EndToEnd.CopyOut.certified,
+    ``Solver.EndToEnd.CopyOut.replay]
+  let bad := Klean.badAxiomsOf (← getEnv) cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} copy to port statements)"

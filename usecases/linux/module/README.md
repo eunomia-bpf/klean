@@ -22,17 +22,24 @@ satisfy this relational property; it does not claim absolute UB freedom.
 ## Descriptor publication during a live update
 
 The optional `[publication]` table in `livepatch.toml` selects one pair of
-straight-line callbacks. Each pattern lists the direct callee followed by
-its operands in extracted order. Lean projects both bodies and checks the
-same sequence of writes, outbound barriers and a final notification.
-A different operand on a named primitive fails the check. The Flow pack
-also requires the lock around all three calls. Extended smoke changes
-both inputs together to test a missing barrier, a second write after the
-barrier and a notification to the wrong register.
+callbacks. Each pattern lists the direct callee followed by its operands in
+extracted order. The solver proposes the possible publication phases at
+each block entry. Lean checks the entry, every successor and every return
+against both typed bodies. Paths can switch versions at any block. Each
+notification requires a write and an outbound barrier, even on a path
+that never returns. Each normal return requires a completed notification.
+Loops use the same finite invariant. Termination is a separate obligation
+and the optional protocol pack still requires acyclic callbacks.
+
+The Flow pack requires the lock around all three calls. The fixture joins
+a path with an extra barrier and one without it. Extended smoke removes
+the common barrier, rewrites the byte on one branch after the barrier,
+or changes the notification register in both versions.
 
 For a matching device trace, the byte has the requested value in RAM and
 in the DMA view at the doorbell. The issuing CPU may service nested
-interrupts and must return to its original service stack. A matching
+interrupts and must return to its original service stack. At every prefix
+the entry stack remains below the handlers tracked on that CPU. A matching
 rewrite needs a fresh barrier. Conflicting stores, atomic updates and
 early notifications invalidate the projection. Other CPUs' fences,
 compiler barriers, CPU fences and register reads cannot publish the byte.

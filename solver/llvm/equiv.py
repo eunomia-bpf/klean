@@ -18,7 +18,7 @@ The implementation and binding of the projection remain explicit premises.
 An optional [equiv.quiescence] table checks controller, transfer and posted
 I/O projections through the same free under an explicit trace binding.
 An optional [publication] section binds exact call operands in a paired
-straight-line callback to descriptor, outbound barrier and doorbell effects.
+callback across branches and loops to descriptor, outbound barrier and doorbell effects.
 An optional [handoff] table checks the ordering of writes and barriers
 on every returning path of each paired callback, including loops.
 An optional [reception] section checks inbound ordering at every selected
@@ -48,7 +48,32 @@ OPS = frozenset(("add sub mul and or xor shl lshr ashr udiv sdiv urem srem "
                  "icmp select zext sext trunc phi call br cbr switch ret unreachable").split())
 
 
-def io_certificate(section, spec, pairs, index, simulation):
+def publication_table(fn, spec):
+    """Propose block entry phases. Lean checks edge closure in both bodies."""
+    cfg = summary.flow.cfg_of_fn(fn)
+    outgoing = [[] for _ in fn["blocks"]]
+    for src, dst in cfg["edges"]:
+        outgoing[src].append(dst)
+    patterns = {tuple(spec["write"]): "pending", tuple(spec["barrier"]): "ready",
+                tuple(spec["notify"]): "sent"}
+    pending = [(cfg["entry"], "initial")]
+    seen = set()
+    points = []
+    while pending:
+        block, phase = pending.pop()
+        if (block, phase) in seen:
+            continue
+        seen.add((block, phase))
+        label, body = fn["blocks"][block]
+        points.append(f"({json.dumps(label)}, .{phase})")
+        for ins in body:
+            if ins["op"] == "call":
+                phase = patterns.get((ins["callee"], *ins["args"]), phase)
+        pending.extend((dst, phase) for dst in outgoing[block])
+    return "[" + ", ".join(points) + "]"
+
+
+def io_certificate(section, spec, pairs, functions, index, simulation):
     """Bind direct call operands in both typed bodies to one instruction simulation."""
     publication = section == "publication"
     keys = ("write", "barrier", "notify") if publication else ("barrier", "read")
@@ -73,10 +98,15 @@ def io_certificate(section, spec, pairs, index, simulation):
     pos = pairs.index(spec["pair"])
     member = "List.mem_cons_of_mem _ <| " * pos + "List.mem_cons_self .."
     namespace = section.capitalize()
-    first = "rfl" if publication else "(by decide +kernel)"
+    if publication:
+        # SameCode establishes identical lookup by label, even after layout changes.
+        table = publication_table(functions[pos][0], spec)
+        proof = f"Publication.refinement (table := {table}) cert_{simulation} ({member})"
+    else:
+        proof = f"Reception.refinement cert_{simulation} ({member}) (by decide +kernel)"
     return (f"theorem cert_{index} : {namespace}.Refinement pairedBodies "
             f"(Before{pos}.fn_body, After{pos}.fn_body) {{ {', '.join(rules)} }} :=\n"
-            f"  {namespace}.refinement cert_{simulation} ({member}) {first} (by decide +kernel)\n")
+            f"  {proof} (by decide +kernel)\n")
 
 
 def quiescence_certificate(spec, index, simulation):
@@ -384,7 +414,7 @@ def main(argv=None):
             count += 3
         worlds = {}
         for section, patterns in io_specs.items():
-            code += io_certificate(section, patterns, pairs, count, simulation)
+            code += io_certificate(section, patterns, pairs, functions, count, simulation)
             count += 1
         if contracts:
             code = "import Solver.Lifecycle.Machine\n" + protocol.IMPORTS + code
@@ -459,6 +489,7 @@ def main(argv=None):
                                       "balanced handler and exact inbound barrier and load binding",
                                       "drained byte, no competing write or intervening completion"])
     if "publication" in io_specs:
+        report["publication_paths"] = "mixed-block-prefixes-and-returns"
         report["obligations"].extend(["call lowering and physical descriptor and register binding",
                                       "balanced local interrupts and projected trace through doorbell",
                                       "device frame and unchanged descriptor until DMA read"])

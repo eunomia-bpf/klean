@@ -182,11 +182,12 @@ theorem track_step {l : Label} (hs : Step p s l t) (cpu : CpuId)
 private theorem balanced_projection {M : MachineSemantics (platform P)} (ports : Ports P)
     (frame : ∀ u l w, M.step u l w → (∃ z, Step ports u l z ∧ w.irq = z.irq) ∨
       (w.irq.inService = u.irq.inService ∧ ∀ cpu stack, track cpu stack l = some stack))
+    {ending : List Nat}
     {tr : Trace} (run : Steps M s tr t) (cpu : CpuId)
-    (ok : tr.foldlM (track cpu) [] = some []) :
-    t.irq.inService cpu = s.irq.inService cpu := by
+    (ok : tr.foldlM (track cpu) [] = some ending) :
+    t.irq.inService cpu = ending ++ s.irq.inService cpu := by
   suffices aux : ∀ stack base, s.irq.inService cpu = stack ++ base →
-      tr.foldlM (track cpu) stack = some [] → t.irq.inService cpu = base from
+      tr.foldlM (track cpu) stack = some ending → t.irq.inService cpu = ending ++ base from
     aux [] _ rfl ok
   clear ok
   induction run with
@@ -203,15 +204,43 @@ private theorem balanced_projection {M : MachineSemantics (platform P)} (ports :
       · rw [skip] at he
         rw [same, start, Option.some.inj he]
 
-theorem balanced_interval {M : MachineSemantics (platform P)} (ports : Ports P)
-    (frame : ∀ u l w, M.step u l w → Step ports u l w ∨
-      (w.irq.inService = u.irq.inService ∧ ∀ cpu stack, track cpu stack l = some stack))
+def StackFrame (ports : Ports P) (M : MachineSemantics (platform P)) : Prop :=
+  ∀ u l w, M.step u l w → Step ports u l w ∨
+    (w.irq.inService = u.irq.inService ∧ ∀ cpu stack, track cpu stack l = some stack)
+
+theorem tracked_interval {M : MachineSemantics (platform P)} (ports : Ports P)
+    (frame : StackFrame ports M) {ending : List Nat}
     {tr : Trace} (run : Steps M s tr t) (cpu : CpuId)
-    (ok : tr.foldlM (track cpu) [] = some []) :
-    t.irq.inService cpu = s.irq.inService cpu := by
+    (ok : tr.foldlM (track cpu) [] = some ending) :
+    t.irq.inService cpu = ending ++ s.irq.inService cpu := by
   refine balanced_projection ports ?_ run cpu ok
   intro u l w h
   exact (frame u l w h).imp_left fun irq => ⟨w, irq, rfl⟩
+
+theorem balanced_interval {M : MachineSemantics (platform P)} (ports : Ports P)
+    (frame : StackFrame ports M) {tr : Trace} (run : Steps M s tr t) (cpu : CpuId)
+    (ok : tr.foldlM (track cpu) [] = some []) :
+    t.irq.inService cpu = s.irq.inService cpu :=
+  tracked_interval ports frame run cpu ok
+
+/-- During a balanced interval the entry stack is a suffix at every
+suspension point. The trace determines the exact intervening handlers. -/
+def Suspensions (M : MachineSemantics (platform P)) (s : MachineState (platform P))
+    (cpu : CpuId) (tr : Trace) : Prop :=
+  ∀ pre post mid, tr = pre ++ post → Steps M s pre mid →
+    ∃ stack, pre.foldlM (track cpu) [] = some stack ∧
+      mid.irq.inService cpu = stack ++ s.irq.inService cpu ∧
+      post.foldlM (track cpu) stack = some []
+
+theorem balanced_prefix {M : MachineSemantics (platform P)} (ports : Ports P)
+    (frame : StackFrame ports M) {tr : Trace} {cpu : CpuId}
+    (ok : tr.foldlM (track cpu) [] = some []) : Suspensions M s cpu tr := by
+  rintro pre post mid rfl run
+  rw [List.foldlM_append] at ok
+  cases h : pre.foldlM (track cpu) [] with
+  | none => simp [h] at ok
+  | some stack =>
+    exact ⟨stack, rfl, tracked_interval ports frame run cpu h, by simpa [h] using ok⟩
 
 /-- Each CPU's active handlers are strictly ordered, innermost first.
 A pending bit is not a frame, including when a vector is raised again. -/

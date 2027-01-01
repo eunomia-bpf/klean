@@ -929,30 +929,99 @@ def effect (r : Rules) (stmt : Stmt) : Option Memory.Publication.Action := do
   if [r.write.1, r.barrier.1, r.notify.1].contains name then return .conflict
   none
 
-/-- Reject branching callbacks until all paths can be projected. -/
-def script (r : Rules) (f : Fn) : List Memory.Publication.Action :=
-  match f.blocks with
-  | [⟨_, body, .ret _⟩] => body.filterMap (effect r)
-  | _ => [.conflict]
+/-- A finite invariant over block entries. The two versions share it, so
+every edge may resume in either version, even through a loop. -/
+abbrev Table := List (String × Phase)
+
+def successors : Term → List String
+  | .br dst => [dst]
+  | .cbr _ yes no => [yes, no]
+  | .switch _ fallback cases => fallback :: cases.map Case.target
+  | _ => []
+
+private def ValidExit (table : Table) (term : Term) (ph : Phase) : Prop :=
+  ph ≠ .rejected ∧
+    (∀ v, term = .ret v → ph = .sent) ∧
+    ∀ dst ∈ successors term, (dst, ph) ∈ table
+
+def closeBlock (r : Rules) (table : Table) (ph : Phase) (b : Block) : Bool :=
+  let out := (b.body.filterMap (effect r)).foldl advance ph
+  decide (out ≠ .rejected) &&
+    match b.term with
+    | .ret _ => decide (out = .sent)
+    | .unreachable | .callbr .. => false
+    | term => (successors term).all fun dst => decide ((dst, out) ∈ table)
+
+def verify (pair : Fn × Fn) (r : Rules) (table : Table) : Bool :=
+  decide (("entry", Phase.initial) ∈ table) && table.all fun point =>
+    [pair.1, pair.2].all fun fn =>
+      match blockAt fn point.1 with
+      | none => false
+      | some b => closeBlock r table point.2 b
+
+/-- Paths overapproximate branch conditions. A step takes an actual
+typed block from either version and follows one of its successors. -/
+inductive Path (pair : Fn × Fn) (r : Rules) : String → List Memory.Publication.Action → Prop where
+  | entry : Path pair r "entry" []
+  | edge : Path pair r lbl xs → f ∈ [pair.1, pair.2] → blockAt f lbl = some b →
+      dst ∈ successors b.term → Path pair r dst (xs ++ b.body.filterMap (effect r))
+
+variable {pair : Fn × Fn} {r : Rules} {table : Table} {lbl : String}
+  {xs : List Memory.Publication.Action} {f : Fn} {b : Block}
+
+private theorem closed (ok : verify pair r table = true)
+    {ph : Phase} (mem : (lbl, ph) ∈ table)
+    (side : f ∈ [pair.1, pair.2]) (atBlock : blockAt f lbl = some b) :
+    ValidExit table b.term ((b.body.filterMap (effect r)).foldl advance ph) := by
+  have h := List.all_eq_true.mp (List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 _ mem) f side
+  simp only [atBlock, closeBlock, Bool.and_eq_true, decide_eq_true_eq] at h
+  cases ht : b.term <;> simp [ht, ValidExit, List.all_eq_true, successors] at h ⊢ <;> grind
+
+theorem path_sound (ok : verify pair r table = true) (path : Path pair r lbl xs) :
+    (lbl, xs.foldl advance .initial) ∈ table := by
+  induction path with
+  | entry => exact of_decide_eq_true (Bool.and_eq_true_iff.mp ok).1
+  | edge _ side atBlock edge ih =>
+    rw [List.foldl_append]
+    exact (closed ok ih side atBlock).2.2 _ edge
+
+/-- A return must have published. A notification must be ordered even
+on a path that never returns. -/
+def Safe (pair : Fn × Fn) (r : Rules) : Prop :=
+  ∀ {lbl xs f b}, Path pair r lbl xs → f ∈ [pair.1, pair.2] → blockAt f lbl = some b →
+    let full := xs ++ b.body.filterMap (effect r)
+    (∀ v, b.term = .ret v → check full = true) ∧
+    ∀ pre rest, full = pre ++ .notify :: rest → check (pre ++ [.notify]) = true
+
+theorem verify_sound (ok : verify pair r table = true) : Safe pair r := by
+  intro lbl xs f b path side atBlock
+  have h := closed ok (path_sound ok path) side atBlock
+  rw [← List.foldl_append] at h
+  refine ⟨fun v ret => decide_eq_true (h.2.1 v ret), ?_⟩
+  intro pre rest eq
+  exact notify_prefix h.1 eq
 
 def Refinement (pairs : List (Fn × Fn)) (pair : Fn × Fn) (r : Rules) : Prop :=
-  pair ∈ pairs ∧ script r pair.1 = script r pair.2 ∧ check (script r pair.1) = true ∧
-  ∀ {Q : Platform} {N : Nat}
-    (ctx : InstructionContext (Memory.platform (Interrupt.platform Q) .device))
-    (ports : Interrupt.Ports (Memory.platform Q .device))
-    (a : Lifecycle.Accounting (Memory.platform (Interrupt.platform Q) .device) N)
-    (k : Target) (residual : List Assumption), AllAssumptionsHold residual →
-    (AllAssumptionsHold residual → Lifecycle.Link (interleave ctx pairs false) a ∧
-      Frame ports (interleave ctx pairs false) k) →
-    Lifecycle.PublishedRead (interleave ctx pairs true) a k (script r pair.1)
+  pair ∈ pairs ∧ Safe pair r ∧
+  ∀ {lbl xs f b pre rest}, Path pair r lbl xs → f ∈ [pair.1, pair.2] →
+    blockAt f lbl = some b → xs ++ b.body.filterMap (effect r) = pre ++ .notify :: rest →
+    ∀ {Q : Platform} {N : Nat}
+      (ctx : InstructionContext (Memory.platform (Interrupt.platform Q) .device))
+      (ports : Interrupt.Ports (Memory.platform Q .device))
+      (a : Lifecycle.Accounting (Memory.platform (Interrupt.platform Q) .device) N)
+      (k : Target) (residual : List Assumption), AllAssumptionsHold residual →
+      (AllAssumptionsHold residual → Lifecycle.Link (interleave ctx pairs false) a ∧
+        Frame ports (interleave ctx pairs false) k) →
+      Lifecycle.PublishedRead (interleave ctx pairs true) a k (pre ++ [.notify])
 
-theorem refinement {pairs : List (Fn × Fn)} {pair : Fn × Fn} {r : Rules}
+theorem refinement {pairs : List (Fn × Fn)}
     (h : InterleavedRefinement pairs) (member : pair ∈ pairs)
-    (same : script r pair.1 = script r pair.2) (ok : check (script r pair.1) = true) :
-    Refinement pairs pair r := by
-  refine ⟨member, same, ok, ?_⟩
-  intro Q N ctx ports a k residual holds old
-  refine Lifecycle.published_read ports a k residual holds ?_ ok
+    (ok : verify pair r table = true) : Refinement pairs pair r := by
+  have safe : Safe pair r := verify_sound ok
+  refine ⟨member, safe, ?_⟩
+  intro lbl xs f b pre rest path side atBlock eq Q N ctx ports a k residual holds old
+  refine Lifecycle.published_read ports a k residual holds ?_
+    ((safe path side atBlock).2 pre rest eq)
   intro valid
   exact ⟨interleaved_link h ctx a residual valid (fun hs => (old hs).1),
     fun s l t step => (old valid).2 s l t (h ctx step)⟩

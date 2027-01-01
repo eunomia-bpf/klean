@@ -214,11 +214,13 @@ def check_safety(directory, extensive):
     assert report["quiescence_script"] == manifest_data["equiv"]["quiescence"]
     assert "same execution prefix through free for all three projections" in report["obligations"]
     assert "device frame and unchanged descriptor until DMA read" in report["obligations"]
+    assert report["publication_paths"] == "mixed-block-prefixes-and-returns"
     for world in ("old", "new"):
         result = report["protocol"][world]
         assert set(result["readers"]) == {"proc", "timer"}
         assert result["binary_operations"]["replacement_locked"] == 1
         assert result["block_bounds"]["callback"] == 1
+        assert result["block_bounds"]["replacement_locked"] > 1
         assert result["effects"]["teardown"][-1] == "rel:allocation"
     changes = ["BROKEN_RESULT", "BROKEN_PATCH_LEAK", "BROKEN_DRAIN"]
     if extensive:

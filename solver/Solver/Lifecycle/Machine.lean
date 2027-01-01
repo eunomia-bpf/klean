@@ -193,6 +193,7 @@ def PublishedRead
     machine.step fetch (.vis (.dmaRead k.dev va k.byte 1)) done →
     ∀ i, a.overlaps i k.byte 1 →
     Visible k bell ∧ bell.irq.inService k.cpu = entry.irq.inService k.cpu ∧
+    Interrupt.Suspensions (P := Memory.platform P .device) machine entry k.cpu before ∧
     Visible k fetch ∧ a.slot bell i ≠ .freed ∧ a.slot fetch i ≠ .freed ∧
     ∀ stop, Reachable machine done stop → a.slot stop i = .freed →
       a.cpu stop i = 0 ∧ a.irq stop i = 0 ∧ a.dma stop i = 0 ∧
@@ -215,7 +216,8 @@ theorem published_read
   have reached := (prior.trans run).trans toFetch
   have live := no_uaf (protocol_reachable a link initial fetch ⟨_, reached⟩)
     (link.covered _ _ _ read i inside)
-  refine ⟨visible, stack, until_fetch frame ring wait quiet visible,
+  refine ⟨visible, stack, Interrupt.balanced_prefix ports frame.stacks balanced,
+    until_fetch frame ring wait quiet visible,
     fun h => live (retired_suffix a link toFetch i h), live, ?_⟩
   rintro stop ⟨_, rest⟩ dead
   exact driver_no_access_after_free a residual (fun _ => link) holds initial

@@ -136,10 +136,27 @@ source byte, and all other data bytes are unchanged. RCX is zero, DF
 is clear, RDI and RSI are one byte below their bases modulo 2⁶⁴, and
 all other general-purpose registers are unchanged.
 
-The proof starts after the branch and pointer setup and ends before
-the return-value calculation. It uses immutable instruction bytes and
-local ISA data memory. It does not cover address translation, faults,
-concurrent interference or the forward path.
+The same command also checks the 37-byte path from the entry of
+`memmove` at `0x79320` through the near return at `0x79344`. On entry
+RDI is the destination, RSI the source and RDX the byte count `n`.
+The theorem requires a running CPU and
+
+- `source ≤ destination < source + n` and `destination + n ≤ 2⁶⁴`,
+- all eight bytes of the saved return address outside the destination,
+- a canonical saved return address.
+
+The unsigned distance is then less than `n`, so JAE falls through.
+The instructions set RCX and both last-byte pointers, execute the
+descending copy above, recover the original destination in RAX and
+return to the address read from the **entry** stack. RSP advances by
+eight. The byte result, cleared DF, empty RCX and final pointers hold
+after all `n + 12` steps. All other general-purpose registers are
+unchanged.
+
+The two proofs overlap. The entry proof excludes zero length and the
+taken branch, so whole-function counts stay unchanged. Both proofs use
+immutable instruction bytes and local ISA data memory. Address
+translation, faults and concurrent interference remain open.
 
 ```sh
 image="$target/build/lib/libc.so"

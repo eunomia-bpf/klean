@@ -162,6 +162,55 @@ example : backward? 16 [[0xfd], [0xf3, 0x40, 0xa4], [0xfc]] = some 3 := by decid
 #guard (backward? 16 [[0xfd, 0xf3], [0xa4], [0xfc]]).isNone
 #guard (backward? (2^64 - 3) [[0xfd], [0xf3, 0xa4], [0xfc]]).isNone
 
+open Transfer.GuardedCopy in
+private def guardedCopy? (pc : Nat) (xs : Chunks) : Option (Val × Nat × Nat) := do
+  let some (.user ⟨.jcc .ae disp, jumpLen⟩) := xs[3]?.bind decode | none
+  let rep ← xs[8]?
+  let expected := chain (BitVec.ofNat 64 pc) (ops disp jumpLen rep.length)
+  guard (decide (lift (layout pc xs) = some expected))
+  return (disp, jumpLen, rep.length)
+
+-- The branch may use either displacement width. The backward path must
+-- derive the pointers from the right inputs and return the original RDI.
+private def guardedCode : Chunks :=
+  [[0x48, 0x89, 0xf8], [0x48, 0x29, 0xf0], [0x48, 0x39, 0xd0], [0x73, 0x20],
+   [0x48, 0x89, 0xd1], [0x48, 0x8d, 0x7c, 0x17, 0xff], [0x48, 0x8d, 0x74, 0x16, 0xff],
+   [0xfd], [0xf3, 0xa4], [0xfc], [0x48, 0x8d, 0x47, 1], [0xc3]]
+
+example : guardedCopy? 16 guardedCode = some (32, 2, 2) := by decide +kernel
+example : guardedCopy? 16 (guardedCode.set 3 [15, 0x83, 0xff, 0xff, 0xff, 0xff]) =
+    some (-1, 6, 2) := by decide +kernel
+#guard (guardedCopy? 16 (guardedCode.set 2 [0x48, 0x39, 0xc2])).isNone
+#guard (guardedCopy? 16 (guardedCode.set 3 [0x77, 0x20])).isNone
+#guard (guardedCopy? 16 (guardedCode.set 4 [0x48, 0x89, 0xc1])).isNone
+#guard (guardedCopy? 16 (guardedCode.set 5 [0x48, 0x8d, 0x7c, 0x17, 0])).isNone
+#guard (guardedCopy? 16 (guardedCode.set 9 [0x90])).isNone
+#guard (guardedCopy? 16 (guardedCode.set 10 [0x48, 0x8d, 0x46, 1])).isNone
+#guard (guardedCopy? 16 (guardedCode.take 11)).isNone
+#guard (guardedCopy? (2^64 - 32) guardedCode).isNone
+
+namespace GuardedExample
+open Solver.Machine.Arch.X86 Transfer.GuardedCopy
+
+-- The destination starts one byte into the source. The return slot can
+-- abut the destination, but even its last byte must stay outside it.
+private def start (sp : Val) : State :=
+  ⟨{ regs := {rdi := 10, rsi := 9, rdx := 2, rsp := sp} },
+    .user, fun _ => 0, fun _ => 0, 0, false, []⟩
+
+example : Inputs (start 2) := by
+  refine ⟨by decide +kernel, by decide +kernel, by decide +kernel, ?_, by decide +kernel⟩
+  intro j hj
+  left
+  change ((2 : Val) + BitVec.ofNat 64 j).toNat < 10
+  simp [BitVec.toNat_add, BitVec.toNat_ofNat]
+  omega
+
+example : ¬ Inputs (start 3) := by
+  intro h
+  exact (by decide +kernel : ¬ ((10 : Nat) < 10 ∨ 10 + 2 ≤ 10)) (h.slot 7 (by decide))
+end GuardedExample
+
 namespace Fixture
 open Solver.Machine.Image Solver.Binary.Artifact
 
@@ -206,9 +255,9 @@ end Fixture
 numeric literals for kernel replay. --whole checks control flow and --direction
 checks the direction flag. Both modes include the complete
 file, program headers, exact instruction windows and optional symbol slots.
---backward binds descending copy fragments within the supplied regions to
-the complete file. --forward checks REP and counted transfers under a clear
-DF premise. The default checks fragments with file binding at runtime. -/
+--backward checks descending copy fragments and guarded paths through RET
+against the complete file. --forward checks REP and counted transfers under
+a clear DF premise. The default checks fragments with file binding at runtime. -/
 
 private structure Region where
   name : String
@@ -338,6 +387,17 @@ private def forward (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
     sites := sites.insert s.pc
   return sites
 
+private def emitCopy (exec : Array (Nat × Nat)) (r : Region) (pc : Nat) (xs : Chunks)
+    (label name family args : String) : IO Unit := do
+  let size := xs.flatten.length
+  let some (base, _) := exec.find? (fun (a,b) => a ≤ pc && pc + size ≤ b)
+    | throw (IO.userError "missing executable segment")
+  IO.eprintln s!"{label} {address pc} {size} bytes {r.name}"
+  IO.println s!"theorem {name}{pc} : Transfer.{family}.Linked binary {pc} {args} :="
+  IO.println s!"  Transfer.{family}.linked parsed valid{base} mem{base}"
+  IO.println "    (by decide +kernel) (by decide +kernel) (by decide +kernel)"
+  IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name}{pc} do throwError \"axiom audit failed\""
+
 def main (args : List String) : IO Unit := do
   let direction := args.head? == some "--direction"
   let backward := args.head? == some "--backward"
@@ -355,6 +415,7 @@ def main (args : List String) : IO Unit := do
   let img := parse file false
   let mut seen : Std.HashSet (Nat × Nat) := {}
   let mut copies : Std.HashSet Nat := {}
+  let mut returns : Std.HashSet Nat := {}
   let mut count := 0
   if bindFile then IO.println "import Solver.AxiomGate"
   IO.println (if transfers then "import Solver.Binary.Forward" else "import Solver.Binary")
@@ -392,18 +453,21 @@ def main (args : List String) : IO Unit := do
         let rest := tail
         tail := tail.drop 1
         pos := pos + chunk.length
-        let some (.user ⟨.flagop .std, _⟩) := decode chunk | continue
-        let xs := rest.take 3
-        let some len := backward? pc xs | continue
-        if copies.contains pc then continue
-        let some (base, _) := exec.find? (fun (a,b) => a ≤ pc && pc + xs.flatten.length ≤ b)
-          | throw (IO.userError "missing executable segment")
-        copies := copies.insert pc
-        IO.eprintln s!"backward copy {address pc} {xs.flatten.length} bytes {r.name}"
-        IO.println s!"theorem copy{pc} : Transfer.Backward.Linked binary {pc} {len} {xs} :="
-        IO.println s!"  Transfer.Backward.linked parsed valid{base} mem{base}"
-        IO.println "    (by decide +kernel) (by decide +kernel) (by decide +kernel)"
-        IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``copy{pc} do throwError \"axiom audit failed\""
+        match decode chunk with
+        | some (.user ⟨.mov .q (.reg .rax false) (.reg .rdi false), _⟩) =>
+          let xs := rest.take 12
+          let some (disp, jumpLen, repLen) := guardedCopy? pc xs | continue
+          if returns.contains pc then continue
+          returns := returns.insert pc
+          emitCopy exec r pc xs "guarded copy through return" "guarded" "GuardedCopy"
+            s!"{xs} {disp.toNat} {jumpLen} {repLen}"
+        | some (.user ⟨.flagop .std, _⟩) =>
+          let xs := rest.take 3
+          let some len := backward? pc xs | continue
+          if copies.contains pc then continue
+          copies := copies.insert pc
+          emitCopy exec r pc xs "backward copy" "copy" "Backward" s!"{len} {xs}"
+        | _ => continue
     else if bindFile then
       if accept r.pc size bs then
         IO.eprintln s!"candidate {address r.pc} {size} {r.name}"
@@ -427,6 +491,6 @@ def main (args : List String) : IO Unit := do
   if transfers then
     IO.eprintln s!"regions={seen.size} proposedForward={copies.size}"
   else if backward then
-    IO.eprintln s!"regions={seen.size} proposedCopies={copies.size}"
+    IO.eprintln s!"regions={seen.size} proposedCopies={copies.size} proposedReturns={returns.size}"
   else if bindFile then
     IO.eprintln s!"ranges={seen.size} proposed={count} open={seen.size - count}"

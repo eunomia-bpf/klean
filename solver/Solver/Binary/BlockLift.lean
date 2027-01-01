@@ -126,6 +126,12 @@ inductive Path (g : Graph) (i : CpuId) : State → Trace → State → Prop
       (a.isa.rip.toNat, op) ∈ g → ready op a → effect op i a = (l, b) →
       Path g i b tr z → Path g i a (l :: tr) z
 
+theorem Path.append {g : Graph} {i : CpuId} {a b c : State} {tr tr' : Trace}
+    (h : Path g i a tr b) (tail : Path g i b tr' c) : Path g i a (tr ++ tr') c := by
+  induction h with
+  | done => exact tail
+  | next hit live eq _ ih => exact .next hit live eq (ih tail)
+
 theorem Path.steps {code : List Slice} {g : Graph} {i : CpuId} {a z tr}
     (h : Path g i a tr z) (ok : lift code = some g)
     (s : MachineState (platform p)) (bound : Bound code s.memory) (start : (s.cpus i).arch = a) :

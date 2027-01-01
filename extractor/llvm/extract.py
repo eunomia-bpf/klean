@@ -328,11 +328,6 @@ def read_val(s, i):
     return (s[i:].split(",")[0].split(")")[0].strip(), "raw"), i
 
 
-def parse_gep_extra(s, i):
-    """Parse an inline constant expression for a GEP index, e.g. `inttoptr (i8 0 to ptr)`."""
-    return read_val(s, i)
-
-
 INLINE_ASM = re.compile(
     rf'(?<!\S)asm\s+((?:(?:sideeffect|alignstack|inteldialect|unwind)\s+)*)'
     rf'({QUOTED})\s*,\s*({QUOTED})\s*\(')
@@ -538,7 +533,22 @@ def parse_call(body, result, op):
         inputs = [a.strip() for a in split_top(body[start:end]) if a.strip()]
         args = [read_val(a, 0)[0][0] for a in inputs]
         call = dict(result=result, op=op, callee=operand[1:] if direct else None,
-                    indirect=not direct, operand=operand, args=args)
+                    indirect=not direct, operand=operand, args=args,
+                    arg_tys=[read_ty(a, 0)[0] for a in inputs])
+        # The return type is the first type after tail markers, calling
+        # conventions and result attributes (e.g. `call i8 noundef @f`).
+        prefix = body[:match.start()].strip()
+        for _ in range(8):
+            before = prefix
+            prefix = re.sub(r"^(?:tail|musttail|notail|fastcc|ccc|coldcc|fastcallcc|"
+                            r"x86_fastcallcc|x86_64_sysvcc|win64|aarch64_aapcscc|swiftcc|"
+                            r"ptx_device|amdgpu_\w+|hipcc|cc\d+)\s+", "", prefix)
+            prefix = strip_attrs(prefix)
+            if prefix == before:
+                break
+        ret, _ = read_ty(prefix, 0)
+        if re.fullmatch(r"i([1-9]\d*)", ret or "") and int(ret[1:]) <= 64:
+            call["ret_ty"] = ret
         if op == "call" and result and (checked := OVERFLOW.fullmatch(operand)):
             sign, arithmetic, bits = checked.groups()
             ret = PAIR.fullmatch(body[:match.start()].strip())
@@ -1808,9 +1818,18 @@ def lean_site(site):
     return "{ " + ", ".join(fields) + " }"
 
 
+def lean_arg(value, ty):
+    """A call argument. The evaluator reads all 64 bits of a literal, so a
+    negative one is written as the word of its declared width."""
+    bits = int(iw(ty))
+    if bits <= 64 and re.fullmatch(r"-?\d+", value):
+        value = str(int(value) % (1 << bits))
+    return lean_val(value, bits)
+
+
 def lean_asm_call(ins):
     site = ins["site"]
-    args = [lean_val(value, iw(read_ty(operand, 0)[0]))
+    args = [lean_arg(value, read_ty(operand, 0)[0])
             for value, operand in zip(ins["args"], site["operands"])]
     ty = strip_attrs(site["signature"])
     if ty.startswith("{") and ty.endswith("}"):
@@ -1826,8 +1845,9 @@ def lean_call(ins):
         callee = f"Callee.indirect {lean_val(ins['operand'])}"
     else:
         callee = f"Callee.fn {json.dumps(ins['callee'])}"
-    args = lean_list(lean_val(a) for a in ins["args"])
-    ret = "none" if ins["op"] == "callbr" else "some (Ty.i 64)"
+    args = lean_list(map(lean_arg, ins["args"], ins["arg_tys"]))
+    # Void, pointer and aggregate returns keep the one-word default.
+    ret = "none" if ins["op"] == "callbr" else "some " + lean_ty(ins.get("ret_ty", "i64"))
     return f"{{ callee := {callee}, args := {args}, ret := {ret} }}"
 
 

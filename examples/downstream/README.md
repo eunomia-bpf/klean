@@ -21,4 +21,6 @@ The CPUID trace requires a platform response refinement and proves that
 every completed repetition carries the hardware fence followed by the
 declared compiler barrier. The WRMSR trace checks the canonical bytes and
 the update to GS_BASE, including the segment base used by the instruction
-interpreter. AxiomGate audits all thirteen results.
+interpreter. The two-instruction AArch64 example uses PC selection and checked fetch.
+The x86 example checks a 32-bit comparison producing a 64-bit borrow mask.
+AxiomGate audits all fifteen results.

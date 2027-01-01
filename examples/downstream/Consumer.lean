@@ -31,6 +31,24 @@ theorem bpfAdd (o : Bpf.Oracle) (bytes : ByteArray) (n m : Nat) (s : Bpf.State) 
       Bpf.Semantics.run o bytes m (Bpf.Semantics.run o bytes n s) :=
   Klean.BpfLeanReal.run_add o bytes n m s
 
+open Solver.Core Solver.Isa Solver.Isa.Dispatch Klean.Isa.IsaDischarge in
+theorem armPair {p : Platform} (site : EnvSpec.Asm.Site) (i : CpuId) (pc : BitVec 64)
+    (s t : MachineState (Solver.Machine.Arch.Arm.platform p)) (tr : Trace) :
+    let lookup : Lookup (Solver.Machine.Arch.Arm.platform p) :=
+      pair (fun c => read_pc (c.arch : Solver.Machine.Arch.Arm.State).isa) i pc (pc + 4)
+        (armEntry (interior site) Klean.Isa.IsaDischarge.armAdd) (armEntry site armEor)
+    Steps (CpuRule.machine (issue lookup Entry.actual)) s tr t →
+    Steps (CpuRule.machine (issue lookup Entry.effect)) s tr t := by
+  intro lookup
+  exact CpuRule.refine_steps (Dispatch.refine lookup)
+
+open Solver.Isa.Compare in
+theorem borrowMask :
+    let k : Code := ⟨.d, .rbx, .rdx, .rcx, .mask, 2, 3⟩
+    k.Effect ∧ k.result ((({} : X86.Cpu).setReg .q .rbx 0x100000000).setReg .q .rdx 1) =
+      0xffffffffffffffff :=
+  ⟨Code.effect _ (by decide +kernel), by decide +kernel⟩
+
 open Klean.BpfLean in
 theorem reserveResult (cons prod : Nat) (h : cons ≤ prod) (s : State) :
     ({ s with regs := fun i => if i = 0 then ringHelperAvail cons prod else s.regs i } : State).regs 0
@@ -105,7 +123,7 @@ theorem writeBaseTrace {p : Platform} (cfg : Config) (site : EnvSpec.Asm.Site) (
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
+  for n in [``armPair, ``borrowMask, ``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
       ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"

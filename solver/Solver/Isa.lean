@@ -1,4 +1,5 @@
 import Solver.Isa.Bytes
+import Solver.Isa.Compare
 import Solver.Isa.AsmContract
 import Solver.Isa.JitRefinement
 import Solver.Isa.X86

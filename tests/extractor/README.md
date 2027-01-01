@@ -78,8 +78,8 @@ the general effect theorem and a concrete execution. Omit `--lean-dir`
 to discard the shards.
 
 The aggregate compares the same ordered 22,069 sites with `7f9b649`.
-The 168 distinct certificates cover 21,162 local sites (95.89%).
-The remaining 907 sites include control-flow, ISA, privilege,
+The 169 distinct certificates cover 21,268 local sites (96.37%).
+The remaining 801 sites include control-flow, ISA, privilege,
 interrupt and device gaps. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
@@ -93,6 +93,14 @@ from an existing proof requires separate evidence.
 
 ### Control transfers and platform interfaces
 
+- The 106 register comparison pairs include 42 CMOVE, 34 CMOVA and
+  30 SBB sites. Each certificate records both instruction lengths.
+  CMP retires separately, consuming any STI shadow. The second instruction
+  uses the resulting flags and emits the compiler marker for a memory
+  clobber. A controller-selected interrupt can enter and immediately return
+  between these instructions with the flags intact. Other handlers need
+  preservation proofs. Register allocation, immediate materialization and
+  relocations remain external, as recorded by `register_binding`.
 - A mapping entry's `cfg` lists paths with instruction IDs. A direct call
   carries its case-sensitive callee and continuation index in the same
   block. The CALL theorem checks the push and transfer, including rejection

@@ -49,6 +49,7 @@ class Case:
     law: str = ""
     reason: str = ""     # encoded but outside the ISA semantics
     kind: str = ""
+    lengths: tuple[int, ...] = ()
 
 
 class Unsupported(ValueError):
@@ -587,6 +588,53 @@ def access_paths(site, text):
     return paths
 
 
+def compare_case(site, text):
+    """Two register instructions with explicit ties and independent widths."""
+    match = re.fullmatch(
+        r"cmp\s+\$(\d+),\s*\$(\d+)\s*(?:;|\n)\s*(cmove|cmova|sbb)\s+\$(\d+),\s*\$0", text)
+    if not match:
+        return None
+    right, left, op, src = match.groups()
+    right, left, src = int(right), int(left), int(src)
+    clobbers = site["clobbers"]
+    require(set(clobbers) <= {"cc", "flags", "dirflag", "fpsr", "memory"})
+    require("cc" in clobbers or "flags" in clobbers)
+    require(site["result"] and site["signature"] in ("ptr", "i64"))
+    args = templates.inputs(site)
+    constraints = site["constraints"].split(",")
+    cs = constraints[:1 + len(args)]
+    require(cs[0] == "=r" and constraints[len(cs):] == ["~{" + c + "}" for c in clobbers])
+    require(all(re.fullmatch(r"(?:i32|i64|ptr)\s+.+", a) for a in args.values()))
+    types = {i: a.split()[0] for i, a in args.items()}
+    # Materialize register-or-immediate inputs in distinct canonical GPRs.
+    # A tied input supplies the previous destination value to CMOV.
+    if op == "sbb":
+        require(src == 0 and left != 0 and cs[-1] != "0" and site["signature"] == "i64")
+        require(set(args) == {left, right})
+    else:
+        require(src != 0 and cs[-1] == "0" and types[len(cs)-1] == site["signature"])
+        require(set(args) == {left, right, src, len(cs)-1} - {0})
+        require(types[src] in ("i64", "ptr") and cs[src] == "r")
+    require(left != right and 0 < right < len(REGS) and left < len(REGS) and src < len(REGS))
+    require(cs[right] in ("r", "ir", "re") and (left == 0 or cs[left] == "r"))
+    narrow = types[right] == "i32"
+    require((types.get(left, site["signature"]) == "i32") == narrow)
+    suffix, size = ("l", ".d") if narrow else ("q", ".q")
+    lhs, rhs = (register(REGS[i], suffix, i + 3) for i in (left, right))
+    source = register(REGS[src], "q", src + 3)
+    if op == "sbb":
+        consumer = ".mask"
+        value = (1 << 64) - 1 if lhs.value < rhs.value else 0
+    else:
+        consumer = f"(.move .{op[4:]} .{source.reg})"
+        take = lhs.value == rhs.value if op == "cmove" else lhs.value > rhs.value
+        value = source.value if take else 3
+    lengths = (2 if narrow else 3, 3 if op == "sbb" else 4)
+    asm = f"cmp{suffix} {rhs.text}, {lhs.text}\n{op}q {source.text}, %rcx"
+    code = f"⟨{size}, .{lhs.reg}, .{rhs.reg}, .rcx, {consumer}, {lengths[0]}, {lengths[1]}⟩"
+    return Case("x86_64", asm, code, f"t.regs.get .rcx = {value}", kind="compare", lengths=lengths)
+
+
 def project(site, reason):
     """Return complete instruction paths and outstanding control obligations."""
     if (site["triple"].partition("-")[0] != "x86_64"
@@ -609,6 +657,9 @@ def project(site, reason):
                 for ops, targets in paths]
     if re.search(r"\b(?:stac|clac)\b", re.sub(r"#[^\n]*", "", text)):
         return access_paths(site, text)
+    if pair := compare_case(site, text):
+        return [([pair], dict(fallthrough=True, compiler_barrier="memory" in site["clobbers"],
+                              register_binding="external"))]
     if text in ("mfence", "sfence", "lfence", "pause"):
         return [([Case("x86_64", text, f".hintop .{text}", kind="hint")], dict(fallthrough=True))]
     if reason == "implicit-width" and (m := re.fullmatch(r"([a-z]+)\s+(.+)", text)):
@@ -668,6 +719,10 @@ def project(site, reason):
 
 def encode(case, mc):
     """Round-trip each instruction separately. Reject fixups and extra rows."""
+    if case.kind == "compare":
+        parts = [encode(Case(case.arch, op), mc) for op in case.asm.splitlines()]
+        require(tuple(map(len, parts)) == case.lengths, "unexpected instruction boundaries")
+        return b"".join(parts)
     if case.kind == "saveFlags":
         require(case.asm == "pushfq\npopq %rcx")
         return b"".join(encode(Case(case.arch, op), mc) for op in case.asm.splitlines())
@@ -709,6 +764,8 @@ def encode(case, mc):
 
 
 PRELUDE = """import Solver.Isa.Serialization
+import Solver.Isa.Compare
+import Solver.Isa.Refinement
 import Klean.Isa.X86
 import Klean.Isa.Arm
 import Solver.Isa.Transfer
@@ -900,6 +957,15 @@ MACHINE_LEMMAS = {"accessFlag": "Solver.Isa.access_effect",
 
 
 def certificate(case, data, name):
+    if case.kind == "compare":
+        return f"""
+def {name}Code : Solver.Isa.Compare.Code := {case.op}
+theorem {name}Effect : {name}Code.Effect :=
+  {name}Code.effect (by decide +kernel)
+theorem {name} :
+    let t := X86.run [{name}Code.first, {name}Code.last] (initial 0)
+    t.stopped = false ∧ t.rip = {len(data)} ∧ {case.post} := by decide +kernel
+"""
     if case.kind in MACHINE_LEMMAS:
         return privilege_certificate(case, data, name)
     if case.arch == "x86_64":
@@ -1028,7 +1094,7 @@ def discharge(sites, work, mc, mapping=None):
                 category = "emptyRegister"
             else:
                 category = "x86lean"
-                group = "trap" if "trap" in kinds else case
+                group = "compare" if "compare" in kinds else "trap" if "trap" in kinds else case
                 x86_groups["hint" if "hint" in kinds else group] += 1
         elif isinstance(case, Case):
             name = cases.setdefault(case, f"insn{len(cases)}")
@@ -1077,6 +1143,9 @@ def discharge(sites, work, mc, mapping=None):
         record = {"sites": uses[name], "asm": case.asm, "arch": case.arch, "bytes": data.hex()}
         if case.arch == "aarch64":
             record["word"] = f"0x{int.from_bytes(data, 'little'):08x}"
+        elif case.kind == "compare":
+            record.update(interface=case.op, lengths=case.lengths,
+                          machine_lemma="Solver.Isa.Compare.Code.effect")
         elif case.kind in MACHINE_LEMMAS:
             record["interface"] = case.kind
             record["machine_lemma"] = MACHINE_LEMMAS[case.kind]

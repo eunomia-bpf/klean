@@ -22,6 +22,7 @@ import Solver.BpfLean
 import Solver.BpfLeanReal
 import Solver.BPF
 import Solver.Isa.Bytes
+import Solver.Isa.Compare
 import Solver.Isa.AsmContract
 import Solver.Isa.JitRefinement
 import Solver.Isa.X86
@@ -54,6 +55,21 @@ open Lean
     ``Solver.Machine.Arch.X86.shadow_safe,
     ``Solver.Machine.Arch.X86.readBack,
     ``Solver.Machine.Arch.X86.pushfq_popfq_if,
+    ``Solver.Isa.Dispatch.refine,
+    ``Solver.Isa.Dispatch.simulation,
+    ``Solver.Isa.Dispatch.x86Entry,
+    ``Solver.Isa.Dispatch.armEntry,
+    ``Solver.Machine.Arch.X86.iretq_enter_isa,
+    ``Solver.Isa.Compare.Code.cmp_checked,
+    ``Solver.Isa.Compare.Code.consumer_checked,
+    ``Solver.Isa.Compare.Code.checked,
+    ``Solver.Isa.Compare.Code.output,
+    ``Solver.Isa.Compare.Code.move_result,
+    ``Solver.Isa.Compare.Code.first_step,
+    ``Solver.Isa.Compare.Code.last_step,
+    ``Solver.Isa.Compare.Code.unique,
+    ``Solver.Isa.Compare.Code.effect,
+    ``Solver.Isa.Compare.Code.interrupted,
     ``Solver.Machine.Arch.X86.saveFlags,
     ``Solver.Machine.Arch.X86.fault_frame,
     ``Solver.Machine.Arch.X86.syscall_return,

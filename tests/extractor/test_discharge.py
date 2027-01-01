@@ -141,6 +141,30 @@ class DischargeTest(unittest.TestCase):
         (ops, _), = D.project(fence, D.lower(fence))
         with self.assertRaises(ValueError):
             D.certificate(ops[0], bytes.fromhex("0faee8"), "wrongFence")
+    def test_compare_pairs(self):
+        rows = extract(r"""%a = call i64 asm "cmp $2,$1; cmove $3,$0", "=r,r,re,r,0,~{cc}"(i64 8, i64 8, i64 3, i64 9)
+  %b = call ptr asm "cmp $1,$0; cmova $1,$0", "=r,r,0,~{flags}"(i64 4, ptr %p)
+  %c = call i64 asm sideeffect "cmp $1,$2; sbb $0,$0", "=r,ir,r,~{cc},~{memory}"(i32 1, i32 %v)
+  %d = call i64 asm "cmp $1,$2; sbb $0,$0", "=r,ir,r,~{cc}"(i64 %a, i64 %c)""")
+        eq, above, mask, wide = rows
+        bad = [dict(eq, constraints=eq["constraints"].replace(",0,", ",r,")),
+               dict(above, operands=["i32 4", "ptr %p"]),
+               dict(mask, operands=["i32 1", "i64 2"]),
+               dict(mask, clobbers=["cc"]),
+               dict(mask, text=mask["text"].replace("sbb $0", "sbb $1")),
+               dict(wide, signature="i32"),
+               dict(wide, text=wide["text"] + "; nop")]
+        with tempfile.TemporaryDirectory() as tmp:
+            report = D.discharge(map(json.dumps, rows + bad), Path(tmp), "llvm-mc")
+        self.assertEqual(report["x86_groups"], {"compare": 4})
+        self.assertEqual(report["residual_debt"], {"IsaContractDebt": len(bad)})
+        self.assertEqual(report["MissingBinaryBinding"], len(rows + bad))
+        self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+        self.assertEqual([e["bytes"] for e in report["instructions"].values()],
+                         ["4839da480f44cf", "4839d1480f47ca", "39d34819c9", "4839d34819c9"])
+        (_, edge), = D.project(mask, D.lower(mask))
+        self.assertTrue(edge["compiler_barrier"])
+        self.assertEqual(edge["register_binding"], "external")
 
     def test_privilege_paths(self):
         save, invalidate = extract(r"""%f = call i64 asm sideeffect "# flags\0Apushf ; pop $0", "=r,~{memory}"()

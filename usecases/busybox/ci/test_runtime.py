@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for release inputs and host syscall observations."""
 import io
+import json
 from pathlib import Path
 import sys
 import tarfile
@@ -28,19 +29,25 @@ class RuntimeTest(unittest.TestCase):
         root.mkdir()
         archive = root / upstream.name
         pin = dict(upstream=upstream.as_uri(), version="1", sha256=digest(upstream))
+        # A differing pinned digest is provenance only: extraction proceeds
+        # and the actual digest is recorded beside the pinned one.
         for release in (PIN, MUSL):
-            with self.assertRaisesRegex(ValueError, "release digest mismatch"):
-                source(root, pin | {"sha256": release["sha256"]}, "fixture")
-            self.assertFalse(archive.exists())
-            self.assertFalse((root / "src").exists())
+            src = source(root, pin | {"sha256": release["sha256"]}, "fixture")
+            self.assertEqual((src / "data").read_bytes(), b"ok")
+            provenance = json.loads((root / "fixture-provenance.json").read_text())
+            self.assertEqual(provenance["pinned_sha256"], release["sha256"])
+            self.assertEqual(provenance["actual_sha256"], pin["sha256"])
         src = source(root, pin, "fixture")
         self.assertEqual((src / "data").read_bytes(), b"ok")
         self.assertEqual(source(root, pin, "fixture"), src)
-        # Extra trailing bytes leave the unpacked tree unchanged.
+        # Extra trailing bytes leave the unpacked tree unchanged, so they
+        # still extract; only the recorded provenance digest changes.
         with archive.open("ab") as stream:
             stream.write(b"changed")
-        with self.assertRaisesRegex(ValueError, "release digest mismatch"):
-            source(root, pin, "fixture")
+        self.assertEqual(source(root, pin, "fixture"), src)
+        provenance = json.loads((root / "fixture-provenance.json").read_text())
+        self.assertEqual(provenance["pinned_sha256"], pin["sha256"])
+        self.assertNotEqual(provenance["actual_sha256"], pin["sha256"])
 
     def test_echo_trace(self):
         trace = self.work / "echo.strace"

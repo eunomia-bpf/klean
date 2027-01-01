@@ -22,6 +22,7 @@ import Solver.EndToEnd.Stages
 import Solver.EndToEnd.BootPatch
 import Solver.EndToEnd.CallResource
 import Solver.EndToEnd.BootRelocation
+import Solver.EndToEnd.Deadlock
 import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
@@ -200,6 +201,15 @@ open Lean
     ``Solver.EndToEnd.boundaryMask_known,
     ``Solver.EndToEnd.establish_known,
     ``Solver.EndToEnd.checkClosed_sound,
+    ``Solver.EndToEnd.Deadlock.Ordered.not_deadlocked,
+    ``Solver.EndToEnd.Deadlock.Ordered.exists_runnable,
+    ``Solver.EndToEnd.Deadlock.check_sound,
+    ``Solver.EndToEnd.Deadlock.satisfied,
+    ``Solver.EndToEnd.Deadlock.progress,
+    ``Solver.EndToEnd.Deadlock.Nesting.ordered,
+    ``Solver.EndToEnd.Deadlock.inversion_deadlocked,
+    ``Solver.EndToEnd.Deadlock.Nesting.no_inversion,
+    ``Solver.EndToEnd.Deadlock.service_satisfied,
     ``Solver.EndToEnd.RelyGuarantee.Component.reachable,
     ``Solver.EndToEnd.RelyGuarantee.Component.satisfied,
     ``Solver.EndToEnd.RelyGuarantee.par,

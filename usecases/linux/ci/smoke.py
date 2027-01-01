@@ -273,6 +273,9 @@ def check_safety(directory, extensive):
     assert report["coverage"] == dict(Extracted=3, LocallyCertified=3,
                                       ConditionallyMachineVerified=0, ClosedForProperty=0)
     manifest_data = tomllib.loads((HERE / spec["relational_pack"]).read_text())
+    assert report["cutover"] == dict(manifest_data["cutover"],
+                                      property="conditional-replacement-only-suffix")
+    assert "all dispatch CPUs covered and acknowledgements persistent" in report["obligations"]
     assert report["publication"] == manifest_data["publication"]
     assert report["publication_fields"] == len(manifest_data["publication"]["writes"])
     assert report["quiescence_script"] == manifest_data["equiv"]["quiescence"]
@@ -345,6 +348,29 @@ def check_safety(directory, extensive):
         check_layout(directory, command[:2], pair)
         check_reception(directory, command[:2], manifest_data["reception"])
         check_operands(directory, command)
+        check_cutover(directory, command, manifest_data["cutover"])
+
+
+def check_cutover(directory, command, spec):
+    manifest = directory / "cutover.toml"
+    flow = PACKAGE / "module/safety.toml"
+    events = spec["events"]
+    # An acknowledgement inside a handler, even after a drain, cannot
+    # stand for the interrupted normal path. A later valid one cannot fix it.
+    fence, ack = events[-2:]
+    assert fence[0] == "fence" and ack[0] == "ack"
+    resume = next(i for i, row in enumerate(events) if row[:2] == ["irqReturn", ack[1]])
+    nested = events[:resume] + [fence, ack] + events[resume:]
+    inbound = events[:-2] + [["fence", fence[1], "dmaRmb"], ack]
+    for rows in (nested, inbound, events[:-1]):
+        manifest.write_text('[equiv]\npairs = [["configuration", "configuration"]]\n'
+                            f'flow_pack = "{flow}"\n[cutover]\n'
+                            f'profile = "{spec["profile"]}"\ncpus = {spec["cpus"]}\n'
+                            f'ack = "{spec["ack"]}"\nevents = {json.dumps(rows)}\n')
+        failed = subprocess.run([*command[:-1], str(manifest)], text=True, capture_output=True)
+        assert failed.returncode and "is false" in failed.stderr, failed.stderr
+
+
 
 
 def check_operands(directory, command):

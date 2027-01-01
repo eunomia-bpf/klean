@@ -216,3 +216,16 @@ the existing checks for `nuw` and `nsw` must succeed.
 The summary checks include `subtraction.ll`. Run
 `python3 tests/summary/subtraction.py` to isolate the shift, division and
 mixed-borrow callers and the rejected return promises and body mutations.
+
+## Integer minimum and maximum
+
+Replay masks both operands at the intrinsic width. For `llvm.smin` and
+`llvm.smax` it takes the minimum or maximum of the signed endpoints and
+intersects the result with the signed range of that width. A negative
+interval maps back to the upper half of the word range. An interval
+covering negative values and zero needs the full unsigned range.
+
+Run `python3 tests/summary/extrema.py` to check both signed and unsigned
+clamps. The signed byte caller needs a lower bound of 1 for division and
+an upper bound of 7 for shifting. The negative clamp returns words in
+[240, 252], representing signed values from -16 through -4.

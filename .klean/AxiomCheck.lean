@@ -1462,6 +1462,7 @@ open Lean
     ``Klean.Llvm.Reduced.address_sound,
     ``Klean.Llvm.Reduced.signExtend_sound,
     ``Klean.Llvm.Reduced.Span.limit_sound,
+    ``Klean.Llvm.Reduced.Span.signedLimit_sound,
     ``Klean.Llvm.Reduced.scalarTransfer_sound,
     ``Klean.Llvm.Reduced.compareSpan_sound,
     ``Klean.Llvm.Reduced.truncateValue_sound,

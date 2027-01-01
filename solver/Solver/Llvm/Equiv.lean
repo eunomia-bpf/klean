@@ -498,6 +498,179 @@ theorem interleaved_trace {pairs : List (Fn × Fn)} (h : InterleavedRefinement p
   | refl => exact .refl _
   | step head _ ih => exact .step (h ctx head) ih
 
+namespace Handoff
+open Solver.Machine hiding Action
+open Memory.Handoff
+
+structure Policy where
+  profile : Memory.MemoryModel
+  fences : List (String × MemOrder)
+
+/-- Only direct zero-argument calls can implement declared barriers.
+Any other call may write, including calls outside the Flow projection. -/
+def effect (policy : Policy) (stmt : Stmt) : Option Action :=
+  match stmt.body with
+  | .call { callee := .fn sym, args := [], .. } =>
+    some (((policy.fences.lookup sym).map Action.fence).getD .write)
+  | .call _ | .store .. => some .write
+  | _ => none
+
+def successors : Term → List String
+  | .br dst => [dst]
+  | .cbr _ t f => [t, f]
+  | .switch _ d cs => d :: cs.map Case.target
+  | _ => []
+
+/-- The certificate marks block entries which may inherit a dirty queue.
+Every edge is checked, including back edges. A return must clear the queue. -/
+def check (p : Policy) (f : Fn) (dirty : List String) : Bool :=
+  dirty.contains "entry" && f.blocks.all fun b =>
+    let out := (b.body.filterMap (effect p)).foldl (update p.profile) (dirty.contains b.label)
+    match b.term with
+    | .ret _ => !out
+    | .callbr .. => false
+    | term => !out || (successors term).all dirty.contains
+
+inductive Walk (p : Policy) (f : Fn) : String → List Action → Prop where
+  | done (b : Block) (mem : b ∈ f.blocks) (ret : b.term = .ret val) :
+      Walk p f b.label (b.body.filterMap (effect p))
+  | next (b : Block) (mem : b ∈ f.blocks) (edge : dst ∈ successors b.term)
+      (rest : Walk p f dst xs) :
+      Walk p f b.label (b.body.filterMap (effect p) ++ xs)
+
+private theorem monotone (p : Policy) (xs : List Action) {a b : Bool} (h : a ≤ b) :
+    xs.foldl (update p.profile) a ≤ xs.foldl (update p.profile) b := by
+  induction xs generalizing a b with
+  | nil => exact h
+  | cons x xs ih =>
+    apply ih
+    cases x with
+    | write => exact Bool.le_refl _
+    | fence o => by_cases dev : p.profile = .device <;> cases o <;> simp [update, dev, h]
+
+def Safe (p : Policy) (f : Fn) : Prop :=
+  ∀ xs, Walk p f "entry" xs → xs.foldl (update p.profile) true = false
+
+theorem check_sound {p f dirty} (ok : check p f dirty = true) : Safe p f := by
+  obtain ⟨entry, blocks⟩ := Bool.and_eq_true_iff.mp ok
+  have aux {label xs} (walk : Walk p f label xs) :
+      xs.foldl (update p.profile) (dirty.contains label) = false := by
+    induction walk with
+    | done b mem ret =>
+      have h := List.all_eq_true.mp blocks b mem
+      simpa [ret] using h
+    | @next dst xs b mem edge _ ih =>
+      have h := List.all_eq_true.mp blocks b mem
+      rw [List.foldl_append]
+      have le : (b.body.filterMap (effect p)).foldl (update p.profile)
+          (dirty.contains b.label) ≤ dirty.contains dst := by
+        cases out : (b.body.filterMap (effect p)).foldl (update p.profile) (dirty.contains b.label)
+        · exact Bool.false_le _
+        have all : (successors b.term).all dirty.contains = true := by
+          simp only [List.contains_eq_mem] at out
+          cases term : b.term <;> simp [term, out, successors] at h ⊢ <;> assumption
+        rw [List.all_eq_true.mp all dst edge]
+        exact Bool.le_refl _
+      have hm := monotone p xs le
+      rw [ih] at hm
+      exact Bool.eq_false_of_le_false hm
+  intro xs walk
+  simpa only [entry] using aux walk
+
+def Checked (p : Policy) (pairs : List (Fn × Fn)) : Prop :=
+  ∀ pair ∈ pairs, Safe p pair.1 ∧ Safe p pair.2
+
+theorem Checked.safe {p pairs} (ok : Checked p pairs) {pair}
+    (mem : pair ∈ pairs) (version : Bool) :
+    Safe p (if version then pair.2 else pair.1) := by
+  cases version
+  · exact (ok pair mem).1
+  · exact (ok pair mem).2
+
+theorem checked_cons {p a b pairs left right}
+    (ha : check p a left = true) (hb : check p b right = true)
+    (tail : Checked p pairs) : Checked p ((a,b) :: pairs) := by
+  intro pair mem
+  rcases List.mem_cons.mp mem with rfl | rest
+  · exact ⟨check_sound ha, check_sound hb⟩
+  · exact tail pair rest
+
+/-- Relate one projected path to its actual CPU-local effects. Calls may
+expand arbitrarily. An interrupt may interpose a complete invocation of
+either version at any cut, including after the final barrier. -/
+inductive Covers (p : Policy) (pairs : List (Fn × Fn)) :
+    List Action → List Action → Prop where
+  | nil : Covers p pairs [] []
+  | write (chunk : List Action) (tail : Covers p pairs xs ys) :
+      Covers p pairs (.write :: xs) (chunk ++ ys)
+  | fence (o : MemOrder) (tail : Covers p pairs xs ys) :
+      Covers p pairs (.fence o :: xs) (.fence o :: ys)
+  | interrupt {pair : Fn × Fn} (member : pair ∈ pairs) (version : Bool)
+      (walk : Walk p (if version then pair.2 else pair.1) "entry" body)
+      (inner : Covers p pairs body actual) (tail : Covers p pairs xs ys) :
+      Covers p pairs xs (actual ++ ys)
+
+theorem covers_sound {p pairs xs ys} (ok : Checked p pairs) (h : Covers p pairs xs ys)
+    {a b : Bool} (bound : a ≤ b) :
+    ys.foldl (update p.profile) a ≤ xs.foldl (update p.profile) b := by
+  induction h generalizing a b with
+  | nil => exact bound
+  | write _ _ ih =>
+    rw [List.foldl_append]
+    exact ih (Bool.le_true _)
+  | fence o _ ih =>
+    apply ih
+    exact monotone p [.fence o] bound
+  | @interrupt body actual xs ys pair mem version walk _ _ inner tail =>
+    rw [List.foldl_append]
+    apply tail
+    have clean := inner (Bool.le_true a)
+    rw [ok.safe mem version body walk] at clean
+    exact Bool.le_trans clean (Bool.false_le _)
+
+/-- Both ends of the interval belong to the same mixed execution.
+The old context supplies the controller and memory projections. Binding
+the path to actual calls and implementing fences remain obligations. -/
+def Returns (p : Policy) (pairs : List (Fn × Fn)) : Prop :=
+  ∀ {Q : Platform} (ctx : InstructionContext (Memory.platform (Interrupt.platform Q) p.profile))
+    (ports : Interrupt.Ports (Memory.platform Q p.profile))
+    (residual : List Assumption), AllAssumptionsHold residual →
+    (AllAssumptionsHold residual →
+      Interrupt.Frame ports (interleave ctx pairs false) ∧
+      Memory.QueueFrame (P := Interrupt.platform Q) (m := p.profile) (interleave ctx pairs false)) →
+    ∀ {before start s t tr c v pair} {version : Bool} {body},
+      (interleave ctx pairs true).step before (.vis (.irqDeliver c v)) start →
+      Steps (interleave ctx pairs true) start tr s →
+      tr.foldlM (Interrupt.track c) [] = some [] →
+      (interleave ctx pairs true).step s (.vis (.irqReturn c v)) t →
+      pair ∈ pairs → Walk p (if version then pair.2 else pair.1) "entry" body →
+      Covers p pairs body (tr.filterMap (project c)) →
+      ∀ x : PhysAddr, (p.profile ≠ .device → x ∉ start.memorySys.dirty c) →
+        Lifecycle.Resumed (P := Q) (m := p.profile) before s t c v x
+
+theorem returns {p pairs} (ok : Checked p pairs) (refine : InterleavedRefinement pairs) :
+    Returns p pairs := by
+  intro Q ctx ports residual holds old before start s t tr c v pair version body
+    enter run balanced leave mem walk covers
+  obtain ⟨controller, queues⟩ := old holds
+  have bound := covers_sound ok covers (Bool.le_refl true)
+  rw [ok.safe mem version body walk] at bound
+  exact Lifecycle.handler_return ports controller queues (refine ctx enter)
+    (interleaved_trace refine ctx run) balanced (refine ctx leave) (Bool.eq_false_of_le_false bound)
+
+/-- A CPU can run zero or more complete callbacks. A prefix that ends
+inside one must supply separate evidence. This discharges the trace
+check in RetirementRefinement for every byte simultaneously. -/
+theorem retirement_drain {p pairs} (ok : Checked p pairs) {tr : Trace}
+    (binding : ∀ c, Covers p pairs [] (tr.filterMap (project c))) (x : PhysAddr) :
+    Memory.checkDrained p.profile x tr = true := by
+  unfold Memory.checkDrained
+  rw [all_drained (fun c => Bool.eq_false_of_le_false
+    (covers_sound ok (binding c) (Bool.le_refl false)))]
+  rfl
+
+end Handoff
+
 /-- Transfer both the lifecycle projection and access coverage. The old
 implementation proof must account for background IRQ and DMA actions. -/
 theorem interleaved_link {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs)
@@ -543,7 +716,8 @@ open Solver.Machine in
 /-- The old implementation supplies the protocol and hardware proofs.
 A mixed prefix may change versions on any CPU. The suffix can include
 resumptions of earlier calls as well as independent device actions. -/
-def RetirementRefinement (pairs : List (Fn × Fn)) : Prop :=
+def RetirementWith (pairs : List (Fn × Fn))
+    (drain : Memory.MemoryModel → PhysAddr → Trace → Prop) : Prop :=
   ∀ {Q : Platform} {m : Memory.MemoryModel} {N : Nat}
     (ctx : InstructionContext (Memory.platform (Interrupt.platform Q) m))
     (ports : Interrupt.Ports (Memory.platform Q m))
@@ -559,9 +733,32 @@ def RetirementRefinement (pairs : List (Fn × Fn)) : Prop :=
       Steps (interleave ctx pairs true) s after t →
       ∀ (i : Fin N), a.slot s i = .freed →
       ∀ (x : PhysAddr), a.overlaps i x 1 → Memory.DrainedAt start.memorySys x →
-      Memory.checkDrained m x before = true →
+      drain m x before →
       Interrupt.Nested t.irq ∧ (∀ l ∈ after, ¬ a.access i l) ∧
         Memory.Stable t x (s.memory x) (Memory.dmaView s x)
+
+def RetirementRefinement (pairs : List (Fn × Fn)) : Prop :=
+  RetirementWith pairs (fun m x tr => Solver.Machine.Memory.checkDrained m x tr = true)
+
+namespace Handoff
+open Solver.Machine hiding Action
+open Memory.Handoff
+
+def Retires (p : Policy) (pairs : List (Fn × Fn)) : Prop :=
+  RetirementWith pairs fun m _ tr =>
+    m = p.profile ∧ ∀ c, Covers p pairs [] (tr.filterMap (project c))
+
+/-- Replace the whole-prefix queue check with per-CPU callback coverage.
+The original implementation, access and hardware premises still apply. -/
+theorem retires {p pairs} (ok : Checked p pairs) (base : RetirementRefinement pairs) :
+    Retires p pairs := by
+  intro Q m N ctx ports a residual holds old start s t before after initial nested prior later
+    i dead x inside clean binding
+  apply base ctx ports a residual holds old initial nested prior later i dead x inside clean
+  rw [binding.1]
+  exact retirement_drain ok binding.2 x
+
+end Handoff
 
 theorem retirement_refinement {pairs : List (Fn × Fn)} (h : InterleavedRefinement pairs) :
     RetirementRefinement pairs := by
@@ -660,7 +857,7 @@ structure Rules where
   barrier : String × List Val
   notify : String × List Val
 
-def effect (r : Rules) (stmt : Stmt) : Option Action := do
+def effect (r : Rules) (stmt : Stmt) : Option Memory.Publication.Action := do
   let .call call := stmt.body | none
   let .fn name := call.callee | return .conflict
   let actual := (name, call.args)
@@ -671,7 +868,7 @@ def effect (r : Rules) (stmt : Stmt) : Option Action := do
   none
 
 /-- Reject branching callbacks until all paths can be projected. -/
-def script (r : Rules) (f : Fn) : List Action :=
+def script (r : Rules) (f : Fn) : List Memory.Publication.Action :=
   match f.blocks with
   | [⟨_, body, .ret _⟩] => body.filterMap (effect r)
   | _ => [.conflict]

@@ -679,6 +679,72 @@ def outstanding (m : MemoryModel) (x : PhysAddr) (pending : List CpuId) :
     | _ => pending
   | _ => pending
 
+namespace Handoff
+
+/-- A call with no fence contract may issue arbitrary writes. A fence
+retains its original ordering tag even if it has no draining effect. -/
+inductive Action where
+  | write
+  | fence (order : MemOrder)
+  deriving DecidableEq
+
+def update (m : MemoryModel) (dirty : Bool) : Action → Bool
+  | .write => true
+  | .fence .dmaWmb => false
+  | .fence .smpMb | .fence .hwFence | .fence .mfence | .fence .seqCst =>
+    if m = .device then dirty else false
+  | .fence _ => dirty
+
+/-- Keep all stores and RMWs conservatively, including strong updates.
+The same FIFO serves normal execution and every level of preemption. -/
+def project (c : CpuId) : Label → Option Action
+  | .vis (.memWrite j ..) | .vis (.atomicRMW j ..) =>
+    if j = c then some .write else none
+  | .vis (.fence j o) => if j = c then some (.fence o) else none
+  | _ => none
+
+private theorem update_sound {c : CpuId} {p : List CpuId} {dirty : Bool} {l : Label}
+    (h : c ∈ p → dirty = true) :
+    c ∈ outstanding m a p l →
+      ((project c l).map (update m dirty)).getD dirty = true := by
+  cases l with
+  | tau => exact h
+  | vis e =>
+    cases e <;> try exact h
+    case fence j o =>
+      cases o <;> by_cases eq : j = c <;> by_cases dev : m = .device <;>
+        simp [outstanding, project, eq, dev, update] <;> grind
+    case memWrite j _ _ w _ _ =>
+      by_cases eq : j = c
+      · simp [project, eq, update]
+      simp [project, eq]
+      unfold outstanding
+      split <;> grind
+    case atomicRMW j _ w _ _ _ =>
+      by_cases eq : j = c
+      · simp [project, eq, update]
+      simp [project, eq]
+      unfold outstanding
+      split <;> grind
+
+theorem local_drain {tr : Trace} {c : CpuId} {p : List CpuId} {dirty : Bool}
+    (initial : c ∈ p → dirty = true)
+    (clean : (tr.filterMap (project c)).foldl (update m) dirty = false) :
+    c ∉ tr.foldl (outstanding m a) p := by
+  induction tr generalizing dirty p with
+  | nil => simp_all
+  | cons l tr ih =>
+    apply ih (update_sound (l := l) initial)
+    cases he : project c l <;> simpa [he] using clean
+
+/-- Handoffs on different CPUs may interleave arbitrarily. -/
+theorem all_drained {tr : Trace}
+    (clean : ∀ c, (tr.filterMap (project c)).foldl (update m) false = false) :
+    tr.foldl (outstanding m a) [] = [] :=
+  List.eq_nil_iff_forall_not_mem.mpr fun c => local_drain (by simp) (clean c)
+
+end Handoff
+
 /-- Only meaningful for a trace of the byte semantics. Silent propagation
 can empty a queue before the next fence, so failure is inconclusive. -/
 def checkDrained (m : MemoryModel) (x : PhysAddr) (tr : Trace) : Bool :=
@@ -773,30 +839,46 @@ def QueueFrame (M : MachineSemantics (platform P m)) : Prop :=
     (t.memorySys.stores = s.memorySys.stores ∧ t.memorySys.dirty = s.memorySys.dirty ∧
       ∀ e, l = .vis e → e.category ≠ .cpuMem)
 
+theorem queue_bound {M : MachineSemantics (platform P m)}
+    (frame : QueueFrame (P := P) (m := m) M) {tr : Trace} (steps : Steps M s tr t)
+    {j : CpuId} {p : List CpuId} (h : QueueBound m s.memorySys j a p) :
+    QueueBound m t.memorySys j a (tr.foldl (outstanding m a) p) := by
+  induction steps generalizing p with
+  | refl => exact h
+  | @step u v _ l _ hs _ ih =>
+    apply ih
+    rcases frame u l v hs with mem | ⟨stores, dirty, other⟩
+    · exact outstanding_step mem h
+    have keep : j ∉ outstanding m a p l → j ∉ p := by
+      cases l with
+      | tau => exact id
+      | vis e =>
+        have ne := other e rfl
+        cases e <;> first | exact id | exact (ne rfl).elim
+    exact ⟨fun hp => stores.symm ▸ h.1 (keep hp),
+      fun hp => dirty.symm ▸ h.2 (hp.imp_left keep)⟩
+
+/-- A completed handoff clears even preexisting stores on this CPU.
+Other CPUs need independent evidence. Inactive device queues must start clear. -/
+theorem Handoff.return_drained {M : MachineSemantics (platform P m)}
+    (frame : QueueFrame (P := P) (m := m) M) {tr : Trace} (steps : Steps M s tr t)
+    {c : CpuId} (clean : (tr.filterMap (project c)).foldl (update m) true = false)
+    (inactive : m ≠ .device → a ∉ s.memorySys.dirty c) :
+    (∀ b, (a,b) ∉ t.memorySys.stores c) ∧ a ∉ t.memorySys.dirty c := by
+  have h : QueueBound m s.memorySys c a [c] :=
+    ⟨by simp, by simpa using inactive⟩
+  have bound := queue_bound frame steps h
+  have done := local_drain (a := a) (p := [c]) (fun _ => rfl) clean
+  exact ⟨bound.1 done, bound.2 (.inl done)⟩
+
 theorem outstanding_sound {M : MachineSemantics (platform P m)}
     (frame : QueueFrame (P := P) (m := m) M) {tr : Trace} (steps : Steps M s tr t)
     (clean : DrainedAt s.memorySys a)
     (checked : checkDrained m a tr = true) :
     DrainedAt t.memorySys a := by
   intro j
-  have aux (p : List CpuId) (h : QueueBound m s.memorySys j a p) :
-      QueueBound m t.memorySys j a (tr.foldl (outstanding m a) p) := by
-    clear checked clean
-    induction steps generalizing p with
-    | refl => exact h
-    | @step u v _ l _ hs _ ih =>
-      apply ih
-      rcases frame u l v hs with mem | ⟨stores, dirty, other⟩
-      · exact outstanding_step mem h
-      have keep : j ∉ outstanding m a p l → j ∉ p := by
-        cases l with
-        | tau => exact id
-        | vis e =>
-          have ne := other e rfl
-          cases e <;> first | exact id | exact (ne rfl).elim
-      exact ⟨fun hp => stores.symm ▸ h.1 (keep hp),
-        fun hp => dirty.symm ▸ h.2 (hp.imp_left keep)⟩
-  have bound := aux [] ⟨fun _ => (clean j).1, fun _ => (clean j).2⟩
+  have bound := queue_bound frame steps (j := j) (a := a) (p := [])
+    ⟨fun _ => (clean j).1, fun _ => (clean j).2⟩
   simp [checkDrained] at checked
   rw [checked] at bound
   exact ⟨bound.1 (by simp), bound.2 (.inl (by simp))⟩

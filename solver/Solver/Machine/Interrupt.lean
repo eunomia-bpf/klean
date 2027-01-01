@@ -179,8 +179,8 @@ theorem track_step {l : Label} (hs : Step p s l t) (cpu : CpuId)
     · simp [track, eq] at ok
       simp [switch, Ne.symm eq, start, ok]
 
-theorem balanced_interval {M : MachineSemantics (platform P)} (ports : Ports P)
-    (frame : ∀ u l w, M.step u l w → Step ports u l w ∨
+private theorem balanced_projection {M : MachineSemantics (platform P)} (ports : Ports P)
+    (frame : ∀ u l w, M.step u l w → (∃ z, Step ports u l z ∧ w.irq = z.irq) ∨
       (w.irq.inService = u.irq.inService ∧ ∀ cpu stack, track cpu stack l = some stack))
     {tr : Trace} (run : Steps M s tr t) (cpu : CpuId)
     (ok : tr.foldlM (track cpu) [] = some []) :
@@ -197,10 +197,21 @@ theorem balanced_interval {M : MachineSemantics (platform P)} (ports : Ports P)
     | none => simp [List.foldlM_cons, he] at h
     | some next =>
       apply ih next base _ (by simpa [List.foldlM_cons, he] using h)
-      rcases frame u l w hs with irq | ⟨same, skip⟩
-      · exact track_step irq cpu start he
+      rcases frame u l w hs with ⟨z, irq, eq⟩ | ⟨same, skip⟩
+      · rw [eq]
+        exact track_step irq cpu start he
       · rw [skip] at he
         rw [same, start, Option.some.inj he]
+
+theorem balanced_interval {M : MachineSemantics (platform P)} (ports : Ports P)
+    (frame : ∀ u l w, M.step u l w → Step ports u l w ∨
+      (w.irq.inService = u.irq.inService ∧ ∀ cpu stack, track cpu stack l = some stack))
+    {tr : Trace} (run : Steps M s tr t) (cpu : CpuId)
+    (ok : tr.foldlM (track cpu) [] = some []) :
+    t.irq.inService cpu = s.irq.inService cpu := by
+  refine balanced_projection ports ?_ run cpu ok
+  intro u l w h
+  exact (frame u l w h).imp_left fun irq => ⟨w, irq, rfl⟩
 
 /-- Each CPU's active handlers are strictly ordered, innermost first.
 A pending bit is not a frame, including when a vector is raised again. -/
@@ -326,6 +337,43 @@ def Frame (ports : Ports P) (M : MachineSemantics (platform P)) : Prop :=
   ∀ s l t, M.step s l t → (∃ u, Step ports s l u ∧ t.irq = u.irq) ∨
     (t.irq.pending = s.irq.pending ∧ t.irq.inService = s.irq.inService ∧
       t.irq.priority = s.irq.priority ∧ ∀ e, l = .vis e → e.category ≠ .interrupt)
+
+/-- Match delivery and return on the same CPU across nested service and
+remote execution. The local trace may never pop the original frame.
+A newly pending request survives return, including a repeated vector. -/
+theorem matched_return {M : MachineSemantics (platform P)} (frame : Frame p M)
+    {before after tr} (enter : M.step before (.vis (.irqDeliver c v)) s)
+    (run : Steps M s tr t) (balanced : tr.foldlM (track c) [] = some [])
+    (leave : M.step t (.vis (.irqReturn c v)) after) :
+    after.irq.inService c = before.irq.inService c ∧
+    (∀ w ∈ after.irq.inService c, before.irq.priority w < before.irq.priority v) ∧
+    after.irq.pending = t.irq.pending ∧
+    ∀ j, j ≠ c → after.irq.inService j = t.irq.inService j := by
+  rcases frame _ _ _ enter with ⟨u, entry, first⟩ | other
+  · obtain ⟨_, ⟨_, _, _, ⟨_, _, _, higher⟩, _⟩, _, push⟩ := delivery_requires entry
+    have stack := balanced_projection p (M := M) (by
+      intro x l y step
+      rcases frame x l y step with irq | ⟨_, same, _, skip⟩
+      · exact .inl irq
+      right
+      refine ⟨same, ?_⟩
+      intro cpu stack
+      cases l with
+      | tau => rfl
+      | vis e =>
+        have ne := skip e rfl
+        cases e <;> first | rfl | exact (ne rfl).elim) run c balanced
+    rcases frame _ _ _ leave with ⟨z, exit, last⟩ | other
+    · have pop := return_restores_stack exit
+      rw [stack, first, push] at pop
+      rw [last]
+      refine ⟨(List.cons.inj pop).2.symm, ?_, ?_⟩
+      · rw [← (List.cons.inj pop).2]
+        exact higher
+      · cases exit
+        exact ⟨rfl, fun j ne => by simp [switch, ne]⟩
+    · exact (other.2.2.2 _ rfl rfl).elim
+  · exact (other.2.2.2 _ rfl rfl).elim
 
 theorem checkQuiet_sound {M : MachineSemantics (platform P)} (frame : Frame p M)
     {tr : Trace} (run : Steps M s tr t) (ordered : Nested s.irq)

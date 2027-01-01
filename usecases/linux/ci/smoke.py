@@ -133,6 +133,37 @@ def replay(proofs, expected=True):
         assert result.returncode != 0 and "is false" in result.stdout, result.stdout + result.stderr
 
 
+def check_handoff(directory, old, new, extensive):
+    pack = PACKAGE / "module/interrupt.toml"
+
+    def replay_pair(a, b, manifest):
+        return subprocess.run([str(ROOT / ".lake/build/bin/klean-solve"), "equiv",
+                               str(a), str(b), "--pack", str(manifest)],
+                              text=True, capture_output=True)
+
+    result = replay_pair(old, new, pack)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["handoff"]["property"] == "drained-on-every-return"
+    assert report["coverage"] == dict(Extracted=1, LocallyCertified=1,
+                                      ConditionallyMachineVerified=0, ClosedForProperty=0)
+    # Both versions can be equally unsafe. Require rejection by Lean.
+    for mutation in ("BROKEN_HANDOFF", "BROKEN_LATE_WRITE"):
+        changed, _ = compile_fixture(directory / mutation, HERE / "safety.c", ["-D" + mutation])
+        failed = replay_pair(changed, changed, pack)
+        assert failed.returncode and "is false" in failed.stderr, failed.stderr
+    if extensive:
+        manifest = directory / "fence.toml"
+        text = pack.read_text().replace('"safety.toml"', f'"{pack.parent / "safety.toml"}"')
+        for tag in ("compilerBarrier", "mfence"):
+            manifest.write_text(text.replace("dmaWmb", tag))
+            failed = replay_pair(old, new, manifest)
+            assert failed.returncode and "is false" in failed.stderr, failed.stderr
+        manifest.write_text(text.replace("device", "x86Tso").replace("dmaWmb", "mfence"))
+        result = replay_pair(old, new, manifest)
+        assert result.returncode == 0, result.stderr
+
+
 def check_safety(directory, extensive):
     spec = tomllib.loads((HERE / "pillars.toml").read_text())["safety"]
     rules = flow_summary.load_pack(HERE / spec["flow_pack"])
@@ -154,6 +185,7 @@ def check_safety(directory, extensive):
 
     # Replay independently extracted worlds, including their teardown protocols.
     new, _ = compile_fixture(directory / "replacement", HERE / spec["source"], ["-fno-ident"])
+    check_handoff(directory, path, new, extensive)
     command = [str(ROOT / ".lake/build/bin/klean-solve"), "equiv", str(path), str(new),
                "--pack", str(HERE / spec["relational_pack"])]
     result = subprocess.run(command, check=True, text=True, capture_output=True)

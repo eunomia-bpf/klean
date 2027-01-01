@@ -144,6 +144,8 @@ jobs:
         run: lake env lean -DwarningAsError=true tests/compose/Layers.lean
       - name: Replay linked x86-64 function ranges
         run: python3 tests/boot/linked.py
+      - name: Linked ranges under interference
+        run: lake env lean -DwarningAsError=true tests/boot/interleave.lean
       - name: Linked image entry composition
         run: lake env lean -DwarningAsError=true tests/boot/check.lean
       - name: Entry code write protection

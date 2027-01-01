@@ -71,6 +71,20 @@ theorem contract_discharge_sound {P : Platform}
     (hsat : ContractSatisfied M init c) :
     AllAssumptionsHold rest → Goal :=
   dischargeAssumption hwith hsat
+/-- Weaken a satisfied contract without rebuilding its implementation proof.
+The postcondition, guarantee and trace implications are needed only on
+executions reachable from the same initial state. -/
+theorem ContractSatisfied.weaken {P : Platform} {M : MachineSemantics P}
+    {init : MachineState P} {strong weak : Contract P}
+    (pre : strong.pre init → weak.pre init)
+    (post : ∀ s, Reachable M init s → strong.post s → weak.post s)
+    (guarantee : ∀ s t, Reachable M init s → strong.guarantee s t → weak.guarantee s t)
+    (traceSafe : ∀ tr s, Steps M init tr s → strong.traceSafe tr → weak.traceSafe tr)
+    (h : ContractSatisfied M init strong) : ContractSatisfied M init weak where
+  initPre := pre h.initPre
+  stepGuar s l s' hs step := guarantee s s' hs (h.stepGuar s l s' hs step)
+  reachPost s hs := post s hs (h.reachPost s hs)
+  traceOk tr s steps := traceSafe tr s steps (h.traceOk tr s steps)
 
 /-- ADR-009: Semantic composition of two conditionally certified views over the SAME
     machine semantics `M` into one combined machine-safety theorem carrying the union

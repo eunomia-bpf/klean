@@ -110,11 +110,11 @@ def Receipt (file : File) (table slot pc n : Nat) (xs : LinkedBlock.Block)
 
 theorem replay {file : File} {table slot pc n : Nat} {xs : LinkedBlock.Block}
     {f : Fn} {b : Resource.Block}
-    (linked : LinkedGraph.InterleavedReceipt file table slot pc n xs)
+    (linked : LinkedGraph.InterleavedReceipt file table slot pc n n xs)
     (ret : returnsOnly (LinkedGraph.layout (BitVec.ofNat 64 pc) xs) = true)
     (first : f.blocks[0]? = some b) (ok : accepts f b = true) :
     Receipt file table slot pc n xs f b := by
-  obtain ⟨sym, len, ne, img, parsed, loaded⟩ := linked
+  obtain ⟨sym, _, len, ne, img, parsed, loaded⟩ := linked
   refine ⟨sym, len, ne, img, parsed, fun prior => ⟨(loaded prior).1, ?_⟩⟩
   intro p s i g entry
   have mixed := (loaded prior).2 p s i

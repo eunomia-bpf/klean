@@ -78,7 +78,7 @@ def replay(elf, ir, pack, resource, ledger, work):
                   f"{name}Fn ({name}Fn.blocks[0]'(by decide)) :=", file=out)
             print(f"  replay (LinkedGraph.replayInterleaved virtParsed virt{j}Valid virt{j}Mem",
                   file=out)
-            print("    " + " ".join(["(by decide +kernel)"] * 4) + ")", file=out)
+            print("    " + " ".join(["(by decide +kernel)"] * 5) + ")", file=out)
             print("    (by decide +kernel) rfl (by decide +kernel)", file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "counter audit failed"', file=out)

@@ -588,6 +588,7 @@ open Lean
     ``Solver.EndToEnd.Flow.verified,
     ``Solver.EndToEnd.Flow.Verified.discharge,
     ``Solver.Flow.Edge.verified,
+    ``Solver.EndToEnd.Dispatch.scalarResult,
     ``Solver.EndToEnd.Dispatch.verified,
     ``Solver.EndToEnd.Dispatch.Verified.discharge,
     ``Solver.EndToEnd.Dispatch.verifiedReturning,

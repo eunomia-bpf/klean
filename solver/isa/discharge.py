@@ -599,6 +599,29 @@ def access_paths(site, text):
     return paths
 
 
+def repeat_store(site, suffix):
+    """Long-mode implicit RAX, tied RDI and RCX, with a memory clobber."""
+    require(site["flags"] == ["sideeffect"] and site.get("result"))
+    require(site["signature"] == "{ ptr, i64 }")
+    clobbers = site["clobbers"]
+    require("memory" in clobbers and len(clobbers) == len(set(clobbers)))
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
+    require(site["constraints"].split(",") == ["={di}", "={cx}", "{ax}", "0", "1"] +
+            ["~{" + c + "}" for c in clobbers])
+    value, dest, count = site["operands"]
+    require(re.fullmatch(r"ptr %[-a-zA-Z$._0-9]+", dest))
+    for arg, bits in ((value, SIZES[suffix]), (count, 64)):
+        m = re.fullmatch(f"i{bits} " + r"(?:%[-a-zA-Z$._0-9]+|(-?[0-9]+))", arg)
+        require(m and (m[1] is None or -(1 << (bits - 1)) <= int(m[1]) < (1 << bits)))
+    acc = {"b": "al", "w": "ax", "l": "eax", "q": "rax"}[suffix]
+    size = "d" if suffix == "l" else suffix
+    asm = f"rep stos{suffix} %{acc}, %es:(%rdi)"
+    case = Case("x86_64", asm, f".repstrop .rep .stos .{size}", kind="repeatStore")
+    return [([case], dict(operand_bytes=SIZES[suffix] // 8, compiler_barrier=True,
+                          memory_view="virtual", access="external", address_binding="external",
+                          fault_gate="external", interrupt_interleaving="external"))]
+
+
 def project(site, reason):
     """Return complete instruction paths and outstanding control obligations."""
     if (site["triple"].partition("-")[0] != "x86_64"
@@ -622,6 +645,8 @@ def project(site, reason):
         return [([transfer(op) for op in ops], dict(local_target=targets[0])
                  if isinstance(targets[0], int) else dict(successors=targets))
                 for ops, targets in paths]
+    if repeat := re.fullmatch(r"rep\s+stos([bwlq])", text):
+        return repeat_store(site, repeat[1])
     if re.search(r"\b(?:stac|clac)\b", re.sub(r"#[^\n]*", "", text)):
         return access_paths(site, text)
     if text in ("mfence", "sfence", "lfence", "pause"):
@@ -725,6 +750,7 @@ def encode(case, mc):
 
 PRELUDE = """import Solver.Isa.Serialization
 import Solver.Isa.Descriptor
+import Solver.Isa.RepeatStore
 import Klean.Isa.X86
 import Klean.Isa.Arm
 import Solver.Isa.Transfer
@@ -957,6 +983,23 @@ def certificate(case, data, name):
         return privilege_certificate(case, data, name)
     if case.arch == "x86_64":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
+        if case.kind == "repeatStore":
+            size = case.op.split()[-1]
+            width = SIZES[case.asm.split()[1][-1]] // 8
+            return f"""
+open Solver.Isa.RepeatStore in
+theorem {name}Effect : Effect {size} [{encoded}] :=
+  effect _ (by decide +kernel)
+open Solver.Isa.RepeatStore in
+theorem {name} :
+    let c := initial 0
+    let u := X86.run (List.replicate 3 (instr {size})) c
+    let t := X86.step (instr {size}) u
+    u.rip = 0 ∧ u.regs.get .rcx = 0 ∧ u.regs.get .rdi = {6 + 3 * width} ∧
+    t.rip = {len(data)} ∧ t.stopped = false ∧ t.readMem {size} 6 = 86 ∧
+    t.readMem {size} {6 + width} = 86 ∧ t.readMem {size} {6 + 2 * width} = 86 :=
+  by decide +kernel
+"""
         if case.kind and case.kind != "hint":
             return transfer_certificate(case, data, name, encoded)
         if case.asm == "mfence":
@@ -1081,8 +1124,8 @@ def discharge(sites, work, mc, mapping=None):
                 category = "emptyRegister"
             else:
                 category = "x86lean"
-                group = "trap" if "trap" in kinds else case
-                x86_groups["hint" if "hint" in kinds else group] += 1
+                group = next((k for k in ("hint", "trap", "repeatStore") if k in kinds), case)
+                x86_groups[group] += 1
         elif isinstance(case, Case):
             name = cases.setdefault(case, f"insn{len(cases)}")
             uses[name] += 1
@@ -1140,6 +1183,9 @@ def discharge(sites, work, mc, mapping=None):
                 record["machine_effect"] = name + "Machine"
         else:
             record["instr"] = f"X86.Instr.mk ({case.op}) {len(data)}"
+        if case.kind == "repeatStore":
+            record["machine_lemma"] = "Solver.Isa.RepeatStore.simulation"
+            record["fault_lemma"] = "Solver.Isa.RepeatStore.fault"
         if case.asm == "mfence":
             record["machine_lemma"] = "Solver.Isa.Serialization.mfenceSim"
         if case.reason:

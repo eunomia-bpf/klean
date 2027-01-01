@@ -8,6 +8,7 @@ import Solver.Isa.System
 import Solver.Isa.Refinement
 import Solver.Isa.Serialization
 import Solver.Isa.Descriptor
+import Solver.Isa.RepeatStore
 
 /-!
 ISA bridge for `klean`: byte views (`Bytes`), `EF_inline_asm` contract

@@ -9,6 +9,17 @@ A generic, zero-intrusion **C / C++ / LLVM IR / Assembly -> Lean 4** formal veri
 
 > **Frozen Project Docs**: Read [**STORY.md**](STORY.md) (vision & positioning), [**DESIGN.md**](DESIGN.md) (frozen architecture & schemas), and [**DECISIONS.md**](DECISIONS.md) (mandatory rules). `klean` strictly enforces **generic modeling and automatic solvers only** — hand-written per-target Lean models under `usecases/`, hand-copied CFG graphs, checked-in generated AST dumps, and manual per-function WP proof walls are prohibited and rejected by CI (`scripts/check_generic_only.py`).
 
+## Documentation
+
+| Document | What it covers |
+| --- | --- |
+| [`STORY.md`](STORY.md) | Vision and positioning: the complete bootable Linux target and the scalable core verification kernel. |
+| [`DESIGN.md`](DESIGN.md) | Frozen architecture and schemas: the two-directory separation, unified `Solver.Core` semantics, and CLI/data contracts. |
+| [`DECISIONS.md`](DECISIONS.md) | Mandatory rules and architecture decision records (ADRs). |
+| [`docs/architecture.md`](docs/architecture.md) | Repository layout and module layering: top-level directory map, `solver/Solver/` layering, and the verification pipeline. |
+| [`docs/whole-kernel-scoreboard.md`](docs/whole-kernel-scoreboard.md) | Property-relative coverage ledger: `Extracted` / `LocallyCertified` / `ConditionallyMachineVerified` / `ClosedForProperty` counts per property. |
+| [`docs/ssa-counter-return.md`](docs/ssa-counter-return.md) | Case study: preemption-counter balance on a guarded SSA return. |
+
 ## M1 components
 
 - `Klean/AxiomGate.lean` + `Klean/AxiomSelftest.lean`: only `propext`,

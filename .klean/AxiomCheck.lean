@@ -10,6 +10,7 @@ import Solver.Machine.Memory
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
+import Solver.EndToEnd.Instruction
 import Solver.Flow
 import Solver.EndToEnd.Flow
 import Solver.FlowCheck
@@ -327,6 +328,8 @@ open Lean
     ``Solver.Machine.Transaction.Extent.projected,
     ``Solver.Machine.Transaction.Extent.release,
     ``Solver.EndToEnd.Order.satisfied,
+    ``Solver.EndToEnd.Instruction.verified,
+    ``Solver.EndToEnd.Instruction.replay,
     ``Solver.EndToEnd.joint_satisfied,
     ``Solver.EndToEnd.dischargeJoint,
     ``Solver.Machine.Transaction.choices_cover,

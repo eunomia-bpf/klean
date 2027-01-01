@@ -183,7 +183,12 @@ def Closed (img : Image) (pc slot : Val) (xs : Control.Body)
         (tr.length = 2 → z = (h.cpus i).arch) ∧ (tr.length = 4 → z = (u.cpus i).arch) ∧
         (tr.length = 5 → z = (t.cpus i).arch)) ∧
       Transfer cfg key i s h u t (fun y => location cfg.entry dst x.isa (y.cpus i).arch.isa)
-        (fun y => (word a (y.cpus i).arch.isa).toNat)
+        (fun y => (word a (y.cpus i).arch.isa).toNat) ∧
+      ∀ frame held, v.toNat = frame + held →
+        Solver.Resource.Shared.Adequate (invocation s h u t) s
+          (readout cfg.entry (fun y => location cfg.entry dst x.isa (y.cpus i).arch.isa)
+            (fun y => (word a (y.cpus i).arch.isa).toNat) v.toNat) frame
+          ⟨0, pairFn, pairBlock, held⟩
 
 theorem closed {img : Image} {slot : Val} {cfg : Cfg} {dst : Nat} {key : String} {inv : Inv}
     (inc dec jump : Val)
@@ -209,25 +214,47 @@ theorem closed {img : Image} {slot : Val} {cfg : Cfg} {dst : Nat} {key : String}
     rw [peak, branch, after]
     exact ⟨deterministic nd other first, deterministic nd other (first.append second),
       deterministic nd other ((first.append second).append last)⟩
-  apply transfer checked ok
-  · simp [cpu, location, live]
-  · rw [branch]
-    have diff : (fall a x.isa).rip ≠ x.isa.rip := by
-      change x.isa.rip + 4 + 8 + 8 + 2 ≠ x.isa.rip
-      rw [BitVec.add_assoc, BitVec.add_assoc, BitVec.add_assoc]
-      simp
-    change location _ _ _ (fall a x.isa) = _
-    simp [location, diff, show (fall a x.isa).stopped = false from live,
-      show (fall a x.isa).regs.get .rsp = x.isa.regs.get .rsp from rfl]
-  · rw [after]; exact returned _ _ _ _ live
-  · rw [peak, cpu]
+  have ne : dst ≠ cfg.entry := by
+    intro same
+    simp only [accepts, Bool.and_eq_true, beq_iff_eq] at ok
+    obtain ⟨⟨⟨⟨⟨⟨⟨⟨_, _⟩, _⟩, acts⟩, ret⟩, _⟩, _⟩, _⟩, _⟩ := ok
+    rw [same, acts] at ret
+    simp at ret
+  have moved (b : Cpu) (ok : b.stopped = false) (sp : b.regs.get .rsp = x.isa.regs.get .rsp)
+      (diff : b.rip ≠ x.isa.rip) : location cfg.entry dst x.isa b = some dst := by
+    simp [location, ok, sp, diff]
+  have atEntry : location cfg.entry dst x.isa (s.cpus i).arch.isa = some cfg.entry := by
+    simp [cpu, location, live]
+  have atPeak : location cfg.entry dst x.isa (h.cpus i).arch.isa = some dst := by
+    rw [peak]
+    refine moved (high a x.isa) live rfl ?_
+    change x.isa.rip + 4 + 8 ≠ x.isa.rip
+    rw [BitVec.add_assoc]
+    simp
+  have atBranch : location cfg.entry dst x.isa (u.cpus i).arch.isa = some dst := by
+    rw [branch]
+    refine moved (fall a x.isa) live rfl ?_
+    change x.isa.rip + 4 + 8 + 8 + 2 ≠ x.isa.rip
+    rw [BitVec.add_assoc, BitVec.add_assoc, BitVec.add_assoc]
+    simp
+  have atExit : location cfg.entry dst x.isa (t.cpus i).arch.isa = none := by
+    rw [after]; exact returned _ _ _ _ live
+  have up : (word a (h.cpus i).arch.isa).toNat = (word a (s.cpus i).arch.isa).toNat + 1 := by
+    rw [peak, cpu]
     change (word a (high a x.isa)).toNat = v.toNat + 1
     rw [(values a x.isa).1, BitVec.toNat_add]
     exact Nat.mod_eq_of_lt room
-  · rw [branch, cpu]
+  have down : (word a (u.cpus i).arch.isa).toNat = (word a (s.cpus i).arch.isa).toNat := by
+    rw [branch, cpu]
     exact congrArg BitVec.toNat (values a x.isa).2
-  · rw [after, branch]
+  have kept : (word a (t.cpus i).arch.isa).toNat = (word a (u.cpus i).arch.isa).toNat := by
+    rw [after, branch]
     exact congrArg BitVec.toNat ((return_word a x.isa live).trans (values a x.isa).2.symm)
+  have entryWord : (word a (s.cpus i).arch.isa).toNat = v.toNat := by rw [cpu]
+  refine ⟨transfer checked ok atEntry atBranch atExit up down kept, fun frame held split => ?_⟩
+  rw [← entryWord] at split ⊢
+  exact Solver.Certificate.CounterTransfer.adequate ne atEntry atPeak atBranch atExit
+    up down kept split
 
 /-- Both named symbols, the executable mapping and the Flow certificate
 belong to the same receipt. Only the entry prefix through RET is executed. -/

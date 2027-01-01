@@ -1791,6 +1791,7 @@ run_meta do
     ``Solver.Resource.Shared.adequate,
     ``Solver.Certificate.CounterTransfer.moves,
     ``Solver.Certificate.CounterTransfer.transfer,
+    ``Solver.Certificate.CounterTransfer.adequate,
     ``Solver.EndToEnd.LinkedCounter.inc_step,
     ``Solver.EndToEnd.LinkedCounter.dec_step,
     ``Solver.EndToEnd.LinkedCounter.read_inc,

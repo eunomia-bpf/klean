@@ -51,6 +51,25 @@ The generated theorem audits its proof terms as well as its axioms.
 `MoverLogic.right_commute_state` to give both orders of execution with
 an enabled operation on another thread's distinct cell.
 
+## Iris adequacy
+
+The same receipt carries `Shared.Adequate` for the resource function
+`acq 1; rel 1; ret`. It holds for every split of the entry word `n` into the
+invocation's share and a frame owned elsewhere. The observation has four
+points: entry, the raised word, the released word and the return. The
+resource stack and the counter are read from the CPU at each point.
+
+| Linked functions with counter actions in the adequacy bridge | Count |
+| --- | ---: |
+| Before | 0 |
+| After (`strict_work_handler`) | 1 |
+
+This is reported apart from the action-free leaf ranges closed by
+[`PreemptionClosure`](../solver/Solver/EndToEnd/PreemptionClosure.lean).
+The observed semantics has one invocation and no interfering writer.
+Concurrent atomicity, including that of `LOCK`-prefixed forms, is not
+claimed.
+
 This is a sequential byte execution with immutable loaded text and local
 virtual data. The commutation result concerns the projected operations
 on distinct cells. It does not cover concurrent writes to the same word,

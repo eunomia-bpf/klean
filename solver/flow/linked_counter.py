@@ -122,6 +122,8 @@ run_cmd do
       (``counter{i}, ``LinkedCounter.replay),
       (``counter{i}, ``LinkedCounter.closed),
       (``LinkedCounter.closed, ``CounterTransfer.transfer),
+      (``LinkedCounter.closed, ``CounterTransfer.adequate),
+      (``CounterTransfer.adequate, ``Solver.Resource.Shared.adequate),
       (``CounterTransfer.transfer, ``FlowOwnership.verified),
       (``FlowOwnership.verified, ``UPred.ownM_update_frame),
       (``CounterTransfer.transfer, ``Solver.Resource.Shared.stateInterp_update),

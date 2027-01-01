@@ -113,4 +113,57 @@ theorem transfer {cfg : Cfg} {inv : Inv} {dst : Nat} {key : String} {i : Tid}
   · intro cell σ val
     simp [drop, val, down, up]
 
+/-- The resource row of the checked pair: one acquire, one release, return. -/
+def pairBlock : Resource.Block := ⟨[.acq 1, .rel 1], [], true, [0]⟩
+def pairFn : Resource.Fn := ⟨⟨0, 1, [0]⟩, [pairBlock]⟩
+
+/-- One invocation observed at all three block boundaries, including the
+interior one where the counter is raised. -/
+def invocation (s h u v : MachineState P) : MachineSemantics P where
+  step x l y := l = .tau ∧ ((x = s ∧ y = h) ∨ (x = h ∧ y = u) ∨ (x = u ∧ y = v))
+
+/-- Counter and resource stack, both read from the state. A raised word means
+the release is still pending. A state without a location has returned. -/
+def readout (entry : Nat) (pc : MachineState P → Option Nat) (count : MachineState P → Nat)
+    (before : Nat) (x : MachineState P) : World :=
+  ⟨count x, false, [match pc x with
+    | none => []
+    | some l =>
+      if count x = before + 1 then [⟨0, 0, [.rel 1]⟩]
+      else if l = entry then [⟨0, 0, pairBlock.acts⟩] else [⟨0, 0, []⟩]]⟩
+
+/-- The acquiring function is adequate for every split of the entry word into
+the invocation's share and a frame owned elsewhere. -/
+theorem adequate {s h u v : MachineState P} {pc : MachineState P → Option Nat}
+    {count : MachineState P → Nat} {entry dst : Nat} (ne : dst ≠ entry)
+    (first : pc s = some entry) (inner : pc h = some dst) (branch : pc u = some dst)
+    (ret : pc v = none) (up : count h = count s + 1) (down : count u = count s)
+    (kept : count v = count u) {frame held : Nat} (split : count s = frame + held) :
+    Adequate (invocation s h u v) s (readout entry pc count (count s)) frame
+      ⟨0, pairFn, pairBlock, held⟩ := by
+  refine Shared.adequate (t := .leaf 0 pairFn) (by decide)
+    ⟨rfl, rfl, Nat.zero_le _⟩ rfl ?_
+  have a : readout entry pc count (count s) s =
+      ⟨count s, false, [[⟨0, 0, [.acq 1, .rel 1]⟩]]⟩ := by
+    simp [readout, first, pairBlock]
+  have b : readout entry pc count (count s) h =
+      ⟨count s + 1, false, [[⟨0, 0, [.rel 1]⟩]]⟩ := by
+    simp [readout, inner, up]
+  have c : readout entry pc count (count s) u =
+      ⟨count s, false, [[⟨0, 0, []⟩]]⟩ := by
+    simp [readout, branch, down, ne]
+  have d : readout entry pc count (count s) v = ⟨count s, false, [[]]⟩ := by
+    simp [readout, ret, kept, down]
+  refine ⟨?_, ?_, trivial⟩
+  · rw [a]
+    simp [start, Thread.start, initial, pairBlock, split]
+  · rintro _ _ _ _ ⟨_, ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩ | ⟨rfl, rfl⟩⟩
+    · rw [a, b]
+      exact .tail (.refl _) (.thread [] [] .acq)
+    · rw [b, c]
+      exact .tail (.refl _) (.thread [] [] (.rel (Nat.le_add_left 1 _)))
+    · rw [c, d]
+      exact .tail (.refl _)
+        (.thread [] [] (.ret (F := pairFn) (B := pairBlock) rfl rfl rfl))
+
 end Solver.Certificate.CounterTransfer

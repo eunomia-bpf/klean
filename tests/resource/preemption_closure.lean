@@ -1,4 +1,5 @@
 import Solver.EndToEnd.PreemptionClosure
+import Solver.Certificate.CounterTransfer
 
 open Solver Solver.Core Solver.EndToEnd Solver.EndToEnd.PreemptionClosure
 open Solver.Resource.Shared Iris Iris.ORA
@@ -52,3 +53,15 @@ example {p : Platform} (s : LinkedBlock.State p) (i : CpuId) (addr : X86.Val) :
   exact ⟨u, step, done, cert.balance ⟨_, Steps.single step⟩ done addr⟩
 
 end CounterTest
+
+namespace CounterTest.Acquiring
+open Solver.Certificate.CounterTransfer
+
+-- The linked pair has actions, so the preserving-leaf route rejects it.
+example : Resource.check (.leaf 0 pairFn) = true ∧ accepts pairFn pairBlock = false := by decide
+-- An understated peak, or a missing release, cannot enter the same bridge.
+example : Resource.check (.leaf 0 ⟨⟨0, 0, [0]⟩, [pairBlock]⟩) = false := by decide
+example : Resource.check (.leaf 0 ⟨⟨0, 1, [0]⟩, [{ pairBlock with acts := [.acq 1] }]⟩) = false :=
+  by decide
+
+end CounterTest.Acquiring

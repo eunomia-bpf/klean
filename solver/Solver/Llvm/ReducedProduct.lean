@@ -910,6 +910,25 @@ theorem Span.signedLimit_sound {a b : Bound} (high : Bool) (w : Nat)
     have eq := extremum_value true high (BitVec.ofNat w x) (.ofNat w y)
     cases high <;> simp only [Bool.false_eq_true, ↓reduceIte] at eq ⊢ <;> omega
 
+/-- Unsigned addition clamps both endpoints to the largest word. For
+subtraction the second interval reverses and Nat subtraction clamps at zero. -/
+def Span.unsignedSat (minus : Bool) (w : Nat) (a b : Span) : Span :=
+  if minus then ⟨a.lo - b.hi, a.hi - b.lo⟩
+  else ⟨min (2^w - 1) (a.lo + b.lo), min (2^w - 1) (a.hi + b.hi)⟩
+
+theorem Span.unsignedSat_sound {a b : Bound} (minus : Bool) (w : Nat)
+    (hx : fit x a) (hy : fit y b) :
+    (Span.unsignedSat minus w (clip w a) (clip w b)).has
+      (saturate false minus (BitVec.ofNat w x) (.ofNat w y)).toNat := by
+  have ax := clip_sound hx w
+  have ay := clip_sound hy w
+  simp only [Span.has, maskU, Word, ← BitVec.toNat_ofNat] at ax ay
+  have eq := saturate_unsigned minus (BitVec.ofNat w x) (.ofNat w y)
+  have lt := (BitVec.ofNat w x).isLt
+  rw [show (2^w : Int) = ↑(2^w : Nat) by simp] at eq
+  cases minus <;> simp only [Span.unsignedSat, Span.has, Word, Bool.false_eq_true,
+    ↓reduceIte] at eq ⊢ <;> omega
+
 /-- Count required and possible ones only within the intrinsic's width.
 The population count need not be monotone between numeric endpoints. -/
 def Span.population (s : Span) (w : Nat) : Span :=
@@ -942,6 +961,11 @@ def scalarTransfer (e : Env) (w : Nat) (op : ScalarOp) (args : List Val) : Value
     return some (if signed then Span.signedLimit high w (clip w a) (clip w b)
                  else Span.limit high (clip w a) (clip w b))
   | .limit .., _ => none
+  | .saturate false minus, [u, v] => do
+    let a ← read e w u
+    let b ← read e w v
+    return some (Span.unsignedSat minus w (clip w a) (clip w b))
+  | .saturate false _, _ => none
   | .count .population, [u] => do
     let a ← read e w u
     return some ((clip w a).population w)
@@ -1156,6 +1180,15 @@ theorem scalarTransfer_sound {op : ScalarOp} {args : List Val} {xs : List Scalar
     cases signed
     · exact ⟨_, rfl, Span.limit_sound _ _ fu fv⟩
     · exact ⟨_, rfl, Span.signedLimit_sound _ _ fu fv⟩
+  · contradiction
+  · simp [Option.bind_eq_some_iff] at fact
+    obtain ⟨_, hu, _, hv, rfl⟩ := fact
+    obtain ⟨_, eu, fu⟩ := operand h hu
+    obtain ⟨_, ev, fv⟩ := operand h hv
+    simp [List.mapM_cons, eu, ev] at inputs
+    subst xs
+    cases run
+    exact ⟨_, rfl, Span.unsignedSat_sound _ _ fu fv⟩
   · contradiction
   · simp [Option.bind_eq_some_iff] at fact
     obtain ⟨_, hu, rfl⟩ := fact

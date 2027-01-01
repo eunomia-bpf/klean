@@ -90,11 +90,23 @@ theorem cpuidTrace {p : Platform} (site : EnvSpec.Asm.Site) (i : CpuId)
   obtain ⟨n, eq⟩ := trace_shape site i _ h done
   exact ⟨path, n, by simpa [start, Solver.Isa.siteTrace, Solver.Isa.marker, mem, cpuid, fence] using eq⟩
 
+open Solver.Core Solver.Isa Solver.Machine.Arch.X86 in
+theorem writeBaseTrace {p : Platform} (cfg : Config) (site : EnvSpec.Asm.Site) (i : CpuId)
+    {s t : MachineState (platform p)} {tr : Trace}
+    (h : Steps (marked (CpuRule.machine (SystemTransfer.wrmsr.actual cfg .gsBase)) site i) s tr t) :
+    Steps (marked (CpuRule.machine (SystemTransfer.wrmsr.spec cfg .gsBase [0x0f, 0x30])) site i)
+      s (mapTrace some tr) t := by
+  have checked : SystemTransfer.wrmsr.Effect [0x0f, 0x30] :=
+    SystemTransfer.effect _ (by decide +kernel) rfl
+  obtain ⟨_, path, rfl⟩ :=
+    (SystemTransfer.wrmsr.simulation checked cfg .gsBase site i).sound_steps h (s₂ := s) rfl
+  exact path
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
-      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace] do
+      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

@@ -164,6 +164,38 @@ class DischargeTest(unittest.TestCase):
             self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
             self.assertEqual(report["MissingBinaryBinding"], 2)
 
+    def test_access_flag_alternatives(self):
+        empty, = extract('call void asm sideeffect "", "~{memory}"()')
+        body = r'.pushsection .variant, \22ax\22; stac; .popsection'
+        rows = [dict(empty, text=body), dict(empty, text=body.replace("stac", "clac"))]
+        for text in ("stac; clac", "stac; stac", "stac; nop", "stac; .byte 0"):
+            with self.assertRaises(ValueError):
+                D.project(dict(empty, text=body.replace("stac", text)), "alternatives")
+        for change in (dict(flags=[]), dict(signature="i64"), dict(operands=["i32 %v"]),
+                       dict(constraints="r,~{memory}"), dict(clobbers=[], constraints="")):
+            with self.assertRaises(ValueError):
+                D.project(dict(rows[0], **change), "alternatives")
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["platform_obligations"], {"stac": 1, "clac": 1})
+            for row, encoding in zip(index, ("0f01cb", "0f01ca"), strict=True):
+                skipped, active = row["cfg"]
+                self.assertEqual(skipped["instructions"], [])
+                self.assertTrue(skipped["compiler_barrier"] and active["compiler_barrier"])
+                self.assertEqual(active["patch_selection"], "external")
+                self.assertEqual(active["feature"], "SMAP")
+                self.assertEqual(report["instructions"][active["instructions"][0]]["bytes"], encoding)
+            case = D.Case("x86_64", "stac", kind="accessFlag")
+            bad = work / "WrongFlag.lean"
+            bad.write_text(D.PRELUDE + D.certificate(case, bytes.fromhex("0f01ca"), "wrongFlag"))
+            result = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("decide", result.stdout)
+
     def test_scalar_ports_and_swapgs(self):
         rows = extract(r"""%a = call i8 asm sideeffect "inb ${1:w}, ${0:b}", "={ax},N{dx}"(i16 255)
   %b = call i16 asm sideeffect "inw ${1:w}, ${0:w}", "={ax},N{dx}"(i16 256)
@@ -301,6 +333,8 @@ class DischargeTest(unittest.TestCase):
             self.assertEqual(len(index[0]["cfg"]), 2)
             self.assertTrue(index[1]["cfg"][0]["tied_output"])
             self.assertEqual(index[2]["cfg"][0]["exception_delivery"], "external")
+            name = index[2]["instruction"]
+            self.assertEqual(report["instructions"][name]["machine_effect"], name + "Machine")
             self.assertEqual(index[3]["cfg"][0]["trap"], "UD")
             prior = [json.dumps(dict(r, category=D.TCB)) for r in index] * 17
             words = []

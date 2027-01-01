@@ -214,6 +214,13 @@ theorem marked_steps {M : MachineSemantics p} {s t : MachineState p} {l : Label}
         ⟨by simpa using h, by simp only [marker, h, ite_true], rfl⟩))
   · exact Steps.single (Or.inl step)
 
+/-- An empty executable alternative has no retirement. Padding, if executed,
+requires separate instruction steps after binding the patched bytes. -/
+theorem marked_empty (M : MachineSemantics p) (site : Asm.Site) (i : CpuId) (s : MachineState p)
+    (mem : "memory" ∈ site.clobbers) :
+    Steps (marked M site i) s [.vis (.fence i .compilerBarrier)] s :=
+  Steps.single (Or.inr ⟨mem, rfl, rfl⟩)
+
 /-- Shared compiler markers survive simulation without hiding hardware events. -/
 def markedSim {M N : MachineSemantics p} (S : ForwardSim M N some)
     (site : Asm.Site) (i : CpuId) : ForwardSim (marked M site i) (marked N site i) some where
@@ -229,6 +236,170 @@ def markedSim {M N : MachineSemantics p} (S : ForwardSim M N some)
 
 section
 open Machine.Arch.X86
+
+/-- The common subset of the byte decoder and the privileged CPU.
+CR8 has a local decoder only. MSR names come from the platform. -/
+inductive SystemTransfer where
+  | cli | sti | rdmsr | wrmsr | readCR (r : CR) | writeCR (r : CR)
+
+namespace SystemTransfer
+open Klean.Isa
+
+def control : CR → System.Control
+  | .cr0 => .cr0
+  | .cr2 => .cr2
+  | .cr3 => .cr3
+  | .cr4 => .cr4
+
+def decoded : SystemTransfer → System.Op
+  | .cli => .cli
+  | .sti => .sti
+  | .rdmsr => .rdmsr
+  | .wrmsr => .wrmsr
+  | .readCR r => .readCR (control r)
+  | .writeCR r => .writeCR (control r)
+
+def operation (msr : MSR) : SystemTransfer → Op
+  | .cli => .cli
+  | .sti => .sti
+  | .rdmsr => .rdmsr msr
+  | .wrmsr => .wrmsr msr
+  | .readCR r => .readCR r .rcx 3
+  | .writeCR r => .writeCR r .rcx 3
+
+def size : SystemTransfer → Nat
+  | .cli | .sti => 1
+  | .rdmsr | .wrmsr => 2
+  | .readCR _ | .writeCR _ => 3
+
+def project (a : State) : System.State := ⟨a.isa, irqEnabled a, a.shadow⟩
+
+/-- Response for this successful request only. Access authorization and
+fault paths are external. A write must also update the actual register. -/
+def response (op : SystemTransfer) (a : State) (msr : MSR) : System.Platform where
+  read reg :=
+    match op with
+    | .readCR r => if reg = .control (control r) then some (a.cr r) else none
+    | .rdmsr => if reg = System.index (project a) then some (a.read msr) else none
+    | _ => none
+  write reg v := decide (System.request (project a) op.decoded = some (.write reg v))
+
+def actual (op : SystemTransfer) (cfg : Config) (msr : MSR) : CpuRule (platform p) :=
+  rule cfg fun _ c o => (c.arch : State).isa.stopped = false ∧ o = operation msr op
+
+/-- The local interface acknowledges WRMSR without changing the byte
+interpreter's segment bases. Apply the two architectural aliases here. -/
+def commit (op : SystemTransfer) (msr : MSR) (x y : System.State) : System.State :=
+  match op, msr with
+  | .wrmsr, .gsBase => { y with cpu := { y.cpu with gsBase := System.pair x } }
+  | .wrmsr, .fsBase => { y with cpu := { y.cpu with fsBase := System.pair x } }
+  | _, _ => y
+
+/-- The decoder must reproduce the full projected CPU, including IF and
+the shadow. A visible register transaction retains its tag and value. -/
+def spec (op : SystemTransfer) (cfg : Config) (msr : MSR) (bytes : List (BitVec 8)) :
+    CpuRule (platform p) :=
+  fun i c l d =>
+    let a : State := c.arch
+    let b : State := d.arch
+    let x := project a
+    (System.execute (op.response a msr) x bytes).map
+        (fun (req, y) => (req, y.map (op.commit msr x))) =
+      some (System.request x op.decoded, some (project b)) ∧
+    d.control = c.control ∧ d.pending = c.pending ∧
+    match op with
+    | .cli | .sti => l = .tau
+    | .readCR r => l = .vis (.readSysReg i (cfg.crTag r) (a.cr r).toNat.toUInt64)
+    | .writeCR r =>
+      let v := a.isa.regs.get .rcx
+      l = .vis (.writeSysReg i (cfg.crTag r) v.toNat.toUInt64) ∧ b.cr r = v ∧
+        d.tlb = cfg.afterCR r v c.tlb
+    | .rdmsr => (a.isa.getReg .d .rcx).toNat = cfg.msrTag msr ∧
+        l = .vis (.readSysReg i (cfg.msrTag msr) (a.read msr).toNat.toUInt64)
+    | .wrmsr => (a.isa.getReg .d .rcx).toNat = cfg.msrTag msr ∧
+        l = .vis (.writeSysReg i (cfg.msrTag msr) (System.pair x).toNat.toUInt64) ∧
+        b.read msr = System.pair x
+
+def Effect (op : SystemTransfer) (bytes : List (BitVec 8)) : Prop :=
+  System.decode bytes = some op.decoded ∧ bytes.length = op.size ∧
+  ∀ {base : Platform} (cfg : Config) (msr : MSR) i (c : CpuState (platform base)) l d,
+    op.actual cfg msr i c l d → op.spec cfg msr bytes i c l d
+
+theorem effect (op : SystemTransfer) {bytes : List (BitVec 8)}
+    (dec : System.decode bytes = some op.decoded) (len : bytes.length = op.size) :
+    op.Effect bytes := by
+  refine ⟨dec, len, ?_⟩
+  rintro base cfg msr i c l d ⟨o, ⟨_, rfl⟩, ok, eq⟩
+  have hl : (execute cfg i c (operation msr op)).1 = l := congrArg Prod.fst eq
+  have hd : (execute cfg i c (operation msr op)).2 = d := congrArg Prod.snd eq
+  subst l d
+  unfold spec
+  simp only [System.decoded _ _ dec, len]
+  cases op <;> simp only [decoded, System.retire, System.request, response, Option.bind,
+    bind, guard, ite_true, decide_true, pure, Option.map, eq_self]
+  · simp [operation, execute, size, commit, project, Machine.Arch.X86.cli,
+      irqEnabled]
+  · simp [operation, execute, size, commit, project, Machine.Arch.X86.sti,
+      irqEnabled]
+  · exact ⟨rfl, rfl, rfl, ok.2, rfl⟩
+  · refine ⟨?_, rfl, rfl, ok.2, rfl, ?_⟩
+    · cases msr <;> rfl
+    · cases msr <;> first | rfl | simp [operation, execute, State.write, State.read, System.pair, project]
+  · exact ⟨rfl, rfl, rfl, rfl⟩
+  · exact ⟨rfl, rfl, rfl, rfl, by simp [execute, operation], rfl⟩
+
+def simulation (op : SystemTransfer) {bytes : List (BitVec 8)} (h : op.Effect bytes)
+    (cfg : Config) (msr : MSR) (site : Asm.Site) (i : CpuId) :
+    ForwardSim (marked (CpuRule.machine (op.actual (p := p) cfg msr)) site i)
+      (marked (CpuRule.machine (op.spec (p := p) cfg msr bytes)) site i) some :=
+  markedSim (CpuRule.refine (h.2.2 cfg msr)) site i
+
+/-- Bind the issuer of a completed transfer to the issuer of its compiler
+marker. The same state and trace witness both executions. -/
+theorem site_steps (op : SystemTransfer) {bytes : List (BitVec 8)} (h : op.Effect bytes)
+    (cfg : Config) (msr : MSR) (site : Asm.Site) (i : CpuId) (s : MachineState (platform p))
+    (live : ((s.cpus i).arch : State).isa.stopped = false)
+    (ok : enabled cfg (s.cpus i).arch (operation msr op)) :
+    let out := execute cfg i (s.cpus i) (operation msr op)
+    let t := replaceCpu s i out.2
+    let tr := siteTrace site i out.1
+    Steps (marked (CpuRule.machine (op.actual cfg msr)) site i) s tr t ∧
+    Steps (marked (CpuRule.machine (op.spec cfg msr bytes)) site i) s tr t := by
+  intro out t tr
+  have edge : op.actual cfg msr i (s.cpus i) out.1 out.2 :=
+    ⟨operation msr op, ⟨live, rfl⟩, ok, rfl⟩
+  exact ⟨marked_steps site i ⟨i, out.2, edge, rfl⟩,
+    marked_steps site i ⟨i, out.2, h.2.2 cfg msr i _ _ _ edge, rfl⟩⟩
+
+end SystemTransfer
+
+/-- An enabled STAC or CLAC consumes the shadow. The feature input describes
+CPUID support, independently of whether CR4 currently enables protection. -/
+def AccessEffect (value : Bool) (bytes : List (BitVec 8)) : Prop :=
+  bytes = [0x0f, 0x01, if value then 0xcb else 0xca] ∧
+  ∀ {base : Platform} (cfg : Config) (site : Asm.Site) (i : CpuId)
+    (s : MachineState (platform base)) (supported : Bool),
+    let a : State := (s.cpus i).arch
+    let R : CpuRule (platform base) := rule cfg (fun j c op =>
+      j = i ∧ (c.arch : State).isa.stopped = false ∧ op = .setAC value supported)
+    a.mode = .kernel → a.isa.stopped = false → supported = true →
+    ∃ t, Steps (marked (CpuRule.machine R) site i) s (siteTrace site i .tau) t ∧
+      let b : State := (t.cpus i).arch
+      b.isa = a.isa.advance 3 ∧ b.shadow = false ∧
+      (flags b)[18] = value ∧ irqEnabled b = irqEnabled a ∧
+      (∀ j (h : j < 64), j ≠ 18 → (flags b)[j] = (flags a)[j]) ∧
+      (t.cpus i).control = (s.cpus i).control
+
+theorem access_effect (value : Bool) {bytes : List (BitVec 8)}
+    (enc : bytes = [0x0f, 0x01, if value then 0xcb else 0xca]) : AccessEffect value bytes := by
+  refine ⟨enc, ?_⟩
+  intro base cfg site i s supported a R k live feature
+  let c := (execute cfg i (s.cpus i) (.setAC value supported)).2
+  refine ⟨replaceCpu s i c, marked_steps site i ?_, ?_⟩
+  · exact ⟨i, c, ⟨.setAC value supported, ⟨rfl, live, rfl⟩, ⟨k, feature⟩, rfl⟩, rfl⟩
+  · simp only [replaceCpu, ite_true]
+    obtain ⟨ac, mask, other⟩ := setAC_flags a value
+    exact ⟨rfl, rfl, ac, mask, other, rfl⟩
 
 /-- Bind an exact canonical encoding to a successful device exchange and
 the complete register effect. The caller must supply a matching bus step. -/

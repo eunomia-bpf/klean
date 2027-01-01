@@ -561,6 +561,32 @@ def alternative(site, text):
     raise Unsupported("alternative")
 
 
+def access_paths(site, text):
+    """One flag operation, optionally replaced by an empty executable path."""
+    sections = [templates.operations(s) for s in templates.split_sections(text)]
+    op, = {instruction for ops in sections for instruction in ops}
+    require(op in ("stac", "clac") and all(len(ops) <= 1 for ops in sections))
+    require(site["flags"] == ["sideeffect"] and site["signature"] == "void")
+    require(site["result"] is None and not site["operands"])
+    clobbers = site["clobbers"]
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
+    require(site["constraints"] == ",".join("~{" + c + "}" for c in clobbers))
+    memory = "memory" in clobbers
+    require(memory or all(sections))
+    case = Case("x86_64", op, kind="accessFlag")
+    paths = []
+    for ops in sections:
+        edge = dict(fallthrough=True, compiler_barrier=memory)
+        if len(sections) > 1:
+            edge.update(patch_selection="external", padding="external")
+        if ops:
+            edge.update(platform=op, feature="SMAP", exception_delivery="external")
+        else:
+            edge["machine_lemma"] = "Solver.Isa.marked_empty"
+        paths.append(([case] if ops else [], edge))
+    return paths
+
+
 def project(site, reason):
     """Return complete instruction paths and outstanding control obligations."""
     if (site["triple"].partition("-")[0] != "x86_64"
@@ -581,6 +607,8 @@ def project(site, reason):
         return [([transfer(op) for op in ops], dict(local_target=targets[0])
                  if isinstance(targets[0], int) else dict(successors=targets))
                 for ops, targets in paths]
+    if re.search(r"\b(?:stac|clac)\b", re.sub(r"#[^\n]*", "", text)):
+        return access_paths(site, text)
     if text in ("mfence", "sfence", "lfence", "pause"):
         return [([Case("x86_64", text, f".hintop .{text}", kind="hint")], dict(fallthrough=True))]
     if reason == "implicit-width" and (m := re.fullmatch(r"([a-z]+)\s+(.+)", text)):
@@ -775,22 +803,19 @@ theorem {name} : let t := X86.step {name}Instr (initial 0)
 
 
 def privilege_certificate(case, data, name):
-    if case.kind == "cpuid":
+    if case.kind == "accessFlag":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
+        value = {"stac": "true", "clac": "false"}[case.asm]
+        before = 512 if value == "true" else 512 | (1 << 18)
         return f"""
-open Solver.Isa.Serialization in
-theorem {name}Effect : CpuidEffect [{encoded}] :=
-  cpuid_effect (by decide +kernel)
-open Solver.Machine.Arch.X86 Solver.Machine.Arch.X86.Cpuid in
+open Solver.Isa in
+theorem {name}Effect : AccessEffect {value} [{encoded}] :=
+  access_effect _ (by decide +kernel)
+open Solver.Machine.Arch.X86 in
 theorem {name} :
-    let cpu := ((initial 0).setReg .q .rax 0x100000001).setReg .q .rcx 0x200000003
-    let a : State := ⟨cpu, .kernel, fun _ => 0, fun _ => 0, 512, true, []⟩
-    let r : Reply := ⟨0xffffffff, 2, 3, 4⟩
-    let b := finish a r
-    request a = (1, 3) ∧
-    b.isa.regs.get .rax = 0xffffffff ∧ b.isa.regs.get .rbx = 2 ∧
-    b.isa.regs.get .rcx = 3 ∧ b.isa.regs.get .rdx = 4 ∧
-    b.isa.rip = 2 ∧ b.shadow = false ∧ irqEnabled b = true := by decide +kernel
+    let a : State := ⟨initial 0, .kernel, fun _ => 0, fun _ => 0, {before}, true, []⟩
+    let b := setAC a {value}
+    (flags b)[18] = {value} ∧ b.isa.rip = 3 ∧ deliverable b = true := by decide +kernel
 """
     if case.kind == "portIO":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
@@ -869,8 +894,8 @@ theorem {name} :
 """
 
 
-MACHINE_LEMMAS = {"cpuid": "Solver.Isa.Serialization.cpuid_effect",
-                  "saveFlags": "Solver.Isa.saveFlags_steps", "invlpg": "Solver.Isa.invalidate_step",
+MACHINE_LEMMAS = {"accessFlag": "Solver.Isa.access_effect",
+                  "cpuid": "Solver.Isa.Serialization.cpuid_effect",                  "saveFlags": "Solver.Isa.saveFlags_steps", "invlpg": "Solver.Isa.invalidate_step",
                   "swapgs": "Solver.Isa.swapgs_steps", "portIO": "Solver.Isa.port_effect"}
 
 
@@ -922,10 +947,24 @@ theorem {name} : let t := stepi ({start})
 """
 
 
+def system_transfer(case):
+    # The machine has CR0/2/3/4. CR8 remains a local interface check.
+    return case.kind == "system" and not case.op.endswith(" .cr8")
+
+
 def check_shard(entries, path):
     names = [name for name, _, _ in entries]
     names += [name + "Effect" for name, _, _ in entries]
     source = PRELUDE + "".join(certificate(case, data, name) for name, case, data in entries)
+    for name, case, data in entries:
+        if system_transfer(case):
+            names.append(name + "Machine")
+            encoded = ", ".join(f"0x{b:02x}" for b in data)
+            source += f"""
+open Solver.Isa in
+theorem {name}Machine : SystemTransfer.Effect ({case.op}) [{encoded}] :=
+  SystemTransfer.effect _ (by decide +kernel) rfl
+"""
     source += """
 open Lean in
 run_cmd do
@@ -981,7 +1020,7 @@ def discharge(sites, work, mc, mapping=None):
             kinds = {op.kind for ops, _ in paths for op in ops}
             if kinds & MACHINE_LEMMAS.keys():
                 category = "x86System"
-                hardware[cfg[0]["platform"]] += 1
+                hardware[next(edge["platform"] for edge in cfg if "platform" in edge)] += 1
             elif kinds & {"system", "compareExchange"}:
                 category = "x86System"
                 hardware[case] += 1
@@ -1043,6 +1082,9 @@ def discharge(sites, work, mc, mapping=None):
             record["machine_lemma"] = MACHINE_LEMMAS[case.kind]
         elif case.kind in ("system", "compareExchange", "emptyRegister"):
             record["interface"] = case.op or case.kind
+            if system_transfer(case):
+                record["machine_lemma"] = "Solver.Isa.SystemTransfer.simulation"
+                record["machine_effect"] = name + "Machine"
         else:
             record["instr"] = f"X86.Instr.mk ({case.op}) {len(data)}"
         if case.asm == "mfence":
@@ -1109,7 +1151,7 @@ def debt_kind(site, reason):
     if re.search(r"\b(?:cli|sti|iretq?|pushfq?|popfq?|hlt|int3?|daifset|daifclr)\b", text):
         return "MissingInterruptSemantics"
     if reason in ("rdmsr", "wrmsr", "control-register") or re.search(
-            r"\b(?:invlpg|invpcid|swapgs|syscall|sysretq?|lidt|lgdt|wbinvd|"
+            r"\b(?:stac|clac|invlpg|invpcid|swapgs|syscall|sysretq?|lidt|lgdt|wbinvd|"
             r"mrs|msr|eret)\b|%(?:cr|db|dr)\d+", text):
         return "MissingPrivilegeSemantics"
     return "IsaContractDebt"

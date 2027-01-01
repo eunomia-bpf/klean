@@ -121,6 +121,7 @@ import Solver.EndToEnd.SyscallEntry
 import Solver.EndToEnd.UserCopy
 import Solver.EndToEnd.CopyOut
 import Solver.EndToEnd.PolledCopy
+import Solver.EndToEnd.PostedCopy
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
@@ -1726,6 +1727,8 @@ run_meta do
     ``Solver.EndToEnd.PolledCopy.payload,
     ``Solver.EndToEnd.PolledCopy.replay_iff,
     ``Solver.EndToEnd.PolledCopy.execute,
+    ``Solver.EndToEnd.PostedCopy.check_iff,
+    ``Solver.EndToEnd.PostedCopy.execute,
     ``Solver.EndToEnd.CopyOut.buffered,
     ``Solver.EndToEnd.CopyOut.certified,
     ``Solver.EndToEnd.CopyOut.replay]

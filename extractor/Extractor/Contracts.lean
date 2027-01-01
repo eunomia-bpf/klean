@@ -1,15 +1,57 @@
 import EnvSpec.Posix
-import EnvSpec.LinuxKernel
 
 /-! Report contract provenance for the external declarations of C translation units. -/
 namespace Klean.Frontend.Contracts
 
 open EnvSpec
 
+private def trim (s : String) : String := s.trimAscii.toString
+
+/-- Parse one contract line's provenance field. -/
+private def parseProvenance (field : String) : Except String Provenance :=
+  match trim field with
+  | "verified" => .ok .verified
+  | other =>
+    match (other.splitOn "assumed:")[1]? with
+    | some reason => .ok (.assumed (trim reason))
+    | none => .error s!"malformed provenance: {field}"
+
+/-- Parse a declarative env-spec manifest: `pack = <name>` lines and
+`contract = <symbol> | <summary> | verified` or `| assumed:<reason>` lines.
+Generic over pack/symbol names: no target-specific names appear here. -/
+def parseManifest (text : String) : Except String Library := do
+  let mut pack : Option String := none
+  let mut contracts : List Contract := []
+  for line in text.splitOn "\n" do
+    let line := trim line
+    if line.isEmpty || line.startsWith "#" then continue
+    match (line.splitOn " = ")[1]? with
+    | none => throw s!"malformed manifest line: {line}"
+    | some rest =>
+      if line.startsWith "pack" then
+        if pack.isSome then throw "duplicate pack line in manifest"
+        pack := some (trim rest)
+      else if line.startsWith "contract" then
+        let fields := rest.splitOn " | "
+        if fields.length != 3 then throw s!"malformed contract line: {line}"
+        let prov ← parseProvenance fields[2]!
+        contracts := contracts ++ [⟨trim fields[0]!, trim fields[1]!, prov⟩]
+      else throw s!"unknown manifest line: {line}"
+  match pack with
+  | some name => pure ⟨name, contracts⟩
+  | none => throw "manifest has no pack line"
+
+/-- Load a manifest file into a `Library`. -/
+def loadLibrary (path : String) : IO (Except String Library) := do
+  try
+    pure (parseManifest (← IO.FS.readFile path))
+  catch _ =>
+    pure (.error s!"cannot read env-spec manifest '{path}'")
+
 /-- Select only the libraries named by the project. Resolve names before
 extraction so a misspelled pack cannot silently change the inventory. -/
 def select (names : List String)
-    (available : List Library := [Posix.lib, LinuxKernel.lib]) : Except String (List Library) := do
+    (available : List Library := [Posix.lib]) : Except String (List Library) := do
   let mut packs := []
   for name in names do
     let some lib := available.find? (·.name == name)

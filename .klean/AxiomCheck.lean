@@ -1804,6 +1804,7 @@ run_meta do
     ``Solver.EndToEnd.LinkedCounter.returned,
     ``Solver.EndToEnd.LinkedCounter.bound_after,
     ``Solver.EndToEnd.LinkedCounter.closed,
+    ``Solver.EndToEnd.LinkedCounter.preempt,
     ``Solver.EndToEnd.LinkedCounter.replay,
     ``Solver.EndToEnd.PreemptionClosure.binding,
     ``Solver.EndToEnd.PreemptionClosure.closed,

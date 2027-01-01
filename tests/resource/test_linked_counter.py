@@ -60,6 +60,8 @@ class CounterTest(unittest.TestCase):
             receipt, = report["receipts"]
             self.assertEqual(receipt["symbol"], "invoke_pair")
             self.assertEqual(receipt["counter"], "depth")
+            # The checked proof also carries the two counter actions under preemption.
+            self.assertIn("LinkedCounter.preempt ", (work / "Counter.lean").read_text())
 
             # A same-shaped CFG with the cold and fast successors reversed.
             src.write_text(IR.replace("label %cold, label %done", "label %done, label %cold"))

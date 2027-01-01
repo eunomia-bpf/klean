@@ -115,12 +115,16 @@ theorem counter{i} : LinkedCounter.Receipt binary {linked_array.literal(fn)}
     (LinkedCounter.closed {inc} {dec} {jump} (by decide +kernel) (by decide +kernel)
       (by decide +kernel) (by decide +kernel) (EnvSpec.Flow.check_sound cert_{i}).1
       (key := {json.dumps(key)}) (by decide +kernel))
+    (LinkedCounter.preempt {inc} {dec} {jump} (by decide +kernel) (by decide +kernel)
+      (by decide +kernel) (by decide +kernel))
 run_cmd do
   let env ← Lean.getEnv
   unless Klean.constantOk env ``counter{i} do throwError "counter audit failed"
   for (src, target) in [
       (``counter{i}, ``LinkedCounter.replay),
       (``counter{i}, ``LinkedCounter.closed),
+      (``counter{i}, ``LinkedCounter.preempt),
+      (``LinkedCounter.preempt, ``Solver.Resource.Shared.adequate),
       (``LinkedCounter.closed, ``CounterTransfer.transfer),
       (``CounterTransfer.transfer, ``FlowOwnership.verified),
       (``FlowOwnership.verified, ``UPred.ownM_update_frame),
@@ -170,6 +174,8 @@ def replay(elf, ir, pack, work):
                   unit="distinct SSA function", elf_sha256=sha256(image.data).hexdigest(),
                   pack_sha256=sha256(pack_data).hexdigest(), proof_sha256=sha256(proof.read_bytes()).hexdigest(),
                   preconditions=["live CPU at entry", "0 < GS word < 2^64 - 1"],
+                  preemption="acquire/release adequacy between selected instructions; outside "
+                             "steps are assumed to keep this CPU's registers, the text and the word",
                   tiers=dict(Extracted=total, LocallyCertified=len(receipts),
                              ConditionallyMachineVerified=len(receipts),
                              ClosedForProperty=len(receipts)), receipts=receipts)

@@ -127,3 +127,24 @@ Every use case (whole-kernel Linux subsystems/drivers/`.ko`/livepatches/`kfunc`,
   2. **Massively Scalable Core Verification Kernel**: an automated modeling and proving engine for OS behavior, hardware behavior, C/C++, and LLVM-compiled code, capable of scaling broadly across codebases and future self-bootstrapping.
 - **Patches (`patches/`)**: Multiple confirmed upstream bug fixes are maintained as independent standard unified diffs under `patches/<target>/<NNN>-<slug>.patch` without modifying read-only upstream checkouts.
 - **CI-First Code-Change Resilience (Zero Proof Rewrites)**: Downstream repositories (including ubpf and usecases/linux) MUST delete manual per-function/per-opcode proof walls and rely on automated CI replay over Leancc's generic extractor and solvers (Solver.Llvm symbolic evaluation + parametric Solver.Isa.JitRefinement), so subsequent C/C++ code changes re-verify automatically without rewriting proofs.
+
+---
+
+## ADR-012: Permissive-License Proof Library Reuse & Open-Source Governance
+
+**Status:** Mandatory (2027-01-01)
+
+- **Direct Vendoring Allowed for Compatible Permissive Licenses**: Audited, zero-Mathlib, Lean `v4.35.0`-clean proof foundations licensed under **Apache-2.0, MIT, BSD-2-Clause, BSD-3-Clause, or ISC** may be vendored directly under `solver/Solver/ThirdParty/<Name>/` to avoid reinventing settled formalization work.
+- **License Hygiene Is Mandatory**: Every vendored file MUST preserve the upstream copyright notice and `SPDX-License-Identifier` header plus upstream repository URL and commit SHA, and MUST be documented in `NOTICE` and `THIRD_PARTY_NOTICES.md`. Copyleft (GPL/AGPL) and non-commercial proof libraries MUST NOT be copied into `solver/`.
+- **Soundness Gate Applies Equally**: Vendored modules MUST pass `scripts/check_generic_only.py` and `.klean/AxiomCheck.lean` (zero `sorry`, zero `admit`, zero `bv_decide`, zero `partial def`, standard axioms `{propext, Classical.choice, Quot.sound}` only).
+- **Community Contribution Terms**: Contributions to `eunomia-bpf/leancc` follow Apache-2.0 Section 5 inbound=outbound licensing (`CONTRIBUTING.md`), backed by clear repository engineering rules (`AGENTS.md`) and accurate READMEs.
+
+---
+
+## ADR-013: Parameterized Execution Environment, Pre-Compiled Primitives & Layered Trust Stack
+
+**Status:** Mandatory (2027-01-01)
+
+- **Execution Environment Modeling**: End-to-end verification MUST explicitly model the target's execution environment—for bare-metal/Linux kernels, the hardware platform (ISA, weak memory ordering, MMU/TLB, interrupt controllers & timers, MMIO/PIO, DMA/IOMMU, boot/reset hand-off, standard device classes) parameterized declaratively via `EnvSpec/Hardware.lean` without board/driver hardcoding in `solver/`; for user-space tools, OS syscall/POSIX/ELF contracts.
+- **Pre-Compiled Verified Primitives & Compositional Reduction**: Reusable semantics, logics, ISA instruction families, concurrency/data-structure building blocks, and lower-layer library contracts MUST be proved once and pre-compiled into `.olean` libraries and content-addressed summaries, so upper-layer targets reduce automatically to compositions of already-verified primitives and modules.
+- **Four-Layer Verified Trust Stack**: `Hardware Execution Environment (Layer 0)` → `Complete Bootable Linux Kernel (Layer 1)` → `Verified Standard libc such as musl (Layer 2)` → `Arbitrarily Many End-to-End Verified User-Space C/C++/JIT Tools & Self-Bootstrapping Systems (Layer 3)`.

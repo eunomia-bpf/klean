@@ -400,21 +400,21 @@ ubpf 也减少手动 adhoc 写？leancc 也是禁止 adhoc
 
 ### K-114 — Direct Generic Proof of uBPF via Leancc + bpflean + x86lean (2027-01-01T02:42:12Z)
 
-`	ext
+```text
 lean cc 加上bpflean 加上x86lean 以外能不能非常简单就能直接证明ubpf 的正确性
-`
+```
 
 ### K-115 — Delete Manual Proofs in uBPF & Build Generic Capabilities in Leancc (2027-01-01T02:47:26Z)
 
-`	ext
+```text
 对，删掉 ubpf 手写，去补充通用能力
-`
+```
 
 ### K-116 — CI-First Resilience Across Code Changes Without Rewriting Proofs (2027-01-01T02:47:56Z)
 
-`	ext
+```text
 搭好 ci，尽可能之后变更代码也不需要重写证明
-`
+```
 
 ### `K-117` — Minimal Generic Architecture Equation (`2027-01-01T03:14:13Z`)
 
@@ -426,4 +426,46 @@ lean cc 加上bpflean 加上x86lean 以外能不能非常简单就能直接证�
 
 ```text
 半小时看一次，不是为什么两小时都没有任何进度汇报。现在进展怎么样了？我们这个目标是什么？如何构建起端到端的这个 Linux 的证明？我不是说只要一条路径，我要所有东西，而且绝对不能写任何额外的 hack 的东西，去检查一下。
+```
+
+### `K-119` — Reuse Compatible Permissive-License Proof Libraries with License Headers (`2027-01-01T05:38:30Z`)
+
+```text
+你也可以看看有什么能复用的代码，就是别人已经做过的一部分证明代码，可以进一步搜索一下。只要 license 不冲突，可以把它的代码直接复制进来，当然 license 头要加上，就是我们直接开始继续，就是可以节省一些我们的精力。可以找找。
+```
+
+### `K-120` — Copy Compatible Proofs Directly Without Delay (`2027-01-01T05:39:25Z`)
+
+```text
+不需要 search patch，直接复制进来就好了。
+```
+
+### `K-121` — Complete Open-Source Licenses, `AGENTS.md`, and READMEs for Community Contributions (`2027-01-01T05:51:22Z`)
+
+```text
+包括让社区贡献的主管的 LICENSE 也要写好，包括 AGENT.md，包括各种 LICENSE，各种 README 什么的都要写好。
+```
+
+### `K-122` — Model the Hardware Execution Environment (`2027-01-01T06:16:44Z`)
+
+```text
+所以你硬件是不是也要建模关于你的执行环境？
+```
+
+### `K-123` — Pre-Compiled Primitives and Compositional Reduction (`2027-01-01T06:17:04Z`)
+
+```text
+感觉最好能抽出来一些pre-compiled了的原语或者模块什么的，这样的话你把用户程序只要规约成一些已被证明的模块或原语的组合就好了？现在是这样的吗
+```
+
+### `K-124` — Layered Verified Trust Stack: Linux Kernel + `libc` -> Verified Ecosystem Tools (`2027-01-01T06:17:40Z`)
+
+```text
+我们验证了 Linux 内核，然后我们再验证 libc，是不是在下面就可以构建出很多很多被完整形式化验证的工具？
+```
+
+### `K-125` — Keep `DESIGN.md` and `STORY.md` Synchronized (`2027-01-01T06:19:35Z`)
+
+```text
+我们的设计文档啥的，和 storage 是不是也要更新？
 ```

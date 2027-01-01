@@ -1,71 +1,98 @@
 # Story & Vision (`STORY.md`)
 
-**Status:** Frozen v2.0 (2026-12-31)
-**Companion Documents:** [DESIGN.md](DESIGN.md) (frozen v2.0 technical specification) · [DECISIONS.md](DECISIONS.md) (ADR-001..011)
+**Status:** Frozen v2.1 (2027-01-01)
+**Companion Documents:** [DESIGN.md](DESIGN.md) (frozen v2.1 technical specification) · [DECISIONS.md](DECISIONS.md) (ADR-001..013) · [AGENTS.md](AGENTS.md) · [CONTRIBUTING.md](CONTRIBUTING.md)
 
 ---
 
-## 1. Primary Thesis: Formally Modeling and Verifying the Entire Unmodified Linux Kernel
+## 1. Primary Thesis: Complete Bootable Linux, Verified Execution Environments, and a Scalable Core Verification Kernel
 
-The north-star mission of **Leancc** (formerly `klean`) is **formally modeling and verifying the entire bootable unmodified Linux kernel** while building a **massively scalable, domain-agnostic core verification kernel** for OS behavior, hardware interaction, C/C++, and LLVM-compiled code (including future self-bootstrapping)—across real mainline builds (`LLVM=1`), concrete `.config` profiles (`minimal-boot`, `UP`, `SMP`, `PREEMPT_RT`, `BPF`, `fs/mm/sched/locking`), real inline assembly, and **first-class hardware interaction mechanisms** (interrupts/IRQ, MMIO/PIO, DMA/IOMMU, MMU/page tables/TLB, privileged CPU registers, and concurrent memory ordering)—with every machine-checked proof verified inside the **Lean 4 kernel** under three standard axioms only (`propext`, `Classical.choice`, `Quot.sound`).
+The north-star mission of **Leancc** (`eunomia-bpf/leancc`, formerly `klean`) is twofold and mutually reinforcing:
 
-Traditional verification paths break down at Linux scale for three distinct reasons:
+1. **Formally modeling and verifying the entire bootable unmodified Linux kernel** under `usecases/linux/`—every function, inline assembly site, startup/entry `.S` assembly, linked ELF/`bzImage` artifact, concrete `.config` profile (`minimal-boot`, `UP`, `SMP`, `PREEMPT_RT`, `BPF`, `fs/mm/sched/locking`), and **first-class hardware execution environment** (CPU architectural/privileged state, weak memory ordering, MMU/TLB, interrupt controllers & timers, MMIO/PIO, DMA/IOMMU, boot/reset hand-off, and standard device classes)—with zero single-driver or single-path hacks.
+2. **Building a massively scalable, domain-agnostic core verification kernel** (`extractor/` + `solver/`) and **layered Verified Trust Stack** so that once the hardware execution environment, Linux kernel, and standard `libc` (such as `musl`) are verified as pre-compiled modules and primitives, arbitrarily many downstream C/C++/JIT/system tools can be formally verified end-to-end by automatically reducing them to compositions of already-verified primitives and modules—with every proof checked inside the **Lean 4 (`v4.35.0`) kernel** under three standard axioms only (`propext`, `Classical.choice`, `Quot.sound`).
 
-1. **The Rewrite & Annotation Tax**: Rewriting the kernel in a proof-oriented language or annotating every header in-place cannot cover tens of millions of lines of living C and assembly.
-2. **The Hand-Written Proof Collapse**: Authoring per-module state machines, hand-copying CFG block indices, or unfolding 200-line manual WP scripts per function cannot scale to tens of thousands of kernel functions and breaks on every kernel release or `.config` rebuild.
-3. **The Fragmented-Engine / Unverified-Scanner Illusion**: Heuristic static analyzers (Smatch, Coccinelle, Coverity) scale to Linux without kernel-checked proofs, while assembling multiple disconnected formal checkers (a CFG resource checker, a single-threaded IR interpreter, an isolated protocol automaton, and single-instruction ISA replay) without a shared machine semantics still permits real kernel-hardware bugs such as DMA-after-free across CPU, IRQ, and device boundaries.
+Traditional verification paths break down at OS and ecosystem scale for three distinct reasons:
+
+1. **The Rewrite & Annotation Tax**: Rewriting Linux, `libc`, and user-space ecosystems in a proof-oriented language or annotating every header in-place cannot keep pace with living C/C++ and assembly codebases.
+2. **The Hand-Written Proof Collapse**: Authoring per-module state machines, hand-copying CFG block indices, or unfolding hundreds of lines of manual WP scripts per function cannot scale to tens of thousands of functions and breaks on every upstream commit or `.config` rebuild.
+3. **The Black-Box Environment & Fragmented-Engine Illusion**: Proving a single library while assuming the OS kernel, `libc`, and hardware as opaque axioms leaves real cross-boundary bugs (such as DMA-after-free, weak-memory reordering, or stale TLB entries) outside the proof, while disconnected checkers without a shared execution semantics fail to compose end-to-end.
 
 ---
 
-## 2. How `klean` Achieves Both Mathematical Unity and Whole-Kernel Scale
+## 2. Pre-Compiled Primitives, Compositional Reduction, and the Verified Trust Stack
 
-`klean` combines **one authoritative kernel-hardware execution semantics**, **multiple proven sound projections (views)**, **external native solving**, and **Lean 4 reflective certificate composition**:
+Leancc achieves both mathematical unity and ecosystem scale by combining **one parameterized machine-and-environment semantics**, **pre-compiled verified primitives (`.olean`)**, **external search + Lean reflective certificate replay**, and a **four-layer Verified Trust Stack**:
 
-> **Build a strictly domain-agnostic `extractor/` (`klean-extract`) and `solver/` (`klean-solve`) centered on one parameterized `Solver.Core` kernel-hardware execution semantics (`MachineState × Event × MachineState`), where every specialized analysis (Flow, Value/Memory, Protocol/Ownership, Progress, Relational, ISA) connects via a kernel-checked projection, simulation, or refinement theorem, driven purely by declarative `.toml` packs—with ZERO hand-written per-target `.lean` under `usecases/` or `patches/` and ZERO target-specific struct/symbol hardcoding in `extractor/` or `solver/`.**
+```text
+Layer 0 — Hardware Execution Environment & Core Primitives (verified once, pre-compiled .olean)
+          Public ISA semantics (x86lean, LNSym, bpflean) + Solver.Machine (MMU/TLB, TSO/C23 weak memory,
+          interrupt controllers/timers, MMIO/PIO, DMA/IOMMU, boot/reset, standard device classes)
+          + Solver.ThirdParty (MIT MoverLogic rely-guarantee/reduction; Apache-2.0 EDSL C23 atomic,
+          TSO, linearizability, ELF64 loader, word math, C23/C++26 source semantics & VCG; Iris CSL)
+            │
+            ▼  Compositional reduction + content-addressed module summaries
+Layer 1 — Complete Bootable Unmodified Linux Kernel (`usecases/linux/`)
+          Exports verified syscall, virtual-memory, process, file, network, and eBPF ABI contracts
+            │
+            ▼  Contracts discharged by kernel proofs (not opaque axioms)
+Layer 2 — Verified Standard `libc` (e.g. `musl`: allocator, string/memory, stdio, pthread/atomic, sockets)
+          Pre-compiled as a shared, verified primitive & summary library for the entire ecosystem
+            │
+            ▼  User programs reduce automatically to compositions of verified primitives & modules
+Layer 3 — Arbitrarily Many End-to-End Verified Tools (`ubpf`, C/C++ libraries, coreutils, TLS/crypto,
+          databases, proxies, container runtimes, and future compiler/verifier self-bootstrapping)
+          CI automatically re-verifies code changes incrementally without rewriting proofs.
+```
 
-1. **Zero-Intrusion Extraction (`extractor/` · `klean-extract`)**: Streams unmodified C directly from `compile_commands.json` / Kbuild `LLVM=1` (Clang LLVM IR SSA/CFG/DWARF/inline-assembly and ProofCert `Csyntax`), binding extracted artifacts to exact build flags and type layouts (already extracting **100.0% / 16,979 of 16,979 functions** across 818 TUs of bootable mainline Linux 7.4.0+ `f69035c81`).
-2. **One Authoritative Machine Semantics + First-Class Hardware Interaction (`solver/Solver/Core/` & `solver/Solver/Machine/`)**: Models CPU architectural/privileged state (`CR*`/`MSR`/`GS_BASE`/`RFLAGS.IF`/`sti` interrupt shadow), interrupt controller delivery (`irqRaise` separated from `irqDeliver`), autonomous device transitions (MMIO/PIO/posted writes), DMA & IOMMU (`VA -> PA <- IOVA` and device ownership), MMU/TLB shootdown, and parameterized memory ordering (`Sequential -> SC -> x86-TSO -> Arch -> Device`) under a single `Step` relation and erasable `GhostState`.
-3. **Sound Views + Semantic Composition (`solver/Solver/Analysis/` & `solver/Solver/Certificate/`)**: Heavy fixpoint, alias, summary, invariant, and protocol search runs outside Lean; Lean replays compact certificates through sound-once reflective checkers, lifts local proofs into full `MachineState` safety via one-time frame/localization theorems (so pure arithmetic functions never unfold APIC/MMU/DMA), and discharges external contract assumptions **only** via `implementation_refines_contract`.
-4. **Closed-Loop Bug Fixes (`patches/`)**: Confirmed upstream defects stay outside the read-only source checkout as clean unified diffs under `patches/<target>/` paired with reproducible before/after `klean-extract` + `klean-solve` verification commands.
+> **Architectural Core**: Maintain a strictly domain-agnostic `extractor/` (`klean-extract`) and `solver/` (`klean-solve`) centered on one parameterized `Solver.Core` execution semantics (`MachineState × Event × MachineState`), where every specialized analysis (Flow, Value/Memory, Concurrency/Protocol, Progress, Relational, ISA) connects via a kernel-checked projection, simulation, or refinement theorem, driven purely by declarative `.toml` packs—with **ZERO** hand-written `.lean` under `usecases/` or `patches/` and **ZERO** target-specific struct/symbol/driver hardcoding in `extractor/` or `solver/`.
+
+1. **Zero-Intrusion Extraction (`extractor/` · `klean-extract`)**: Streams unmodified C/C++ directly from `compile_commands.json` / Kbuild `LLVM=1` (Clang LLVM IR SSA/CFG/DWARF/inline-assembly and ProofCert `Csyntax`), binding extracted artifacts to exact build flags and type layouts (already extracting **100.0% / 16,979 of 16,979 functions** across 818 TUs of bootable mainline Linux 7.4.0+ `f69035c81`).
+2. **Parameterized Execution Environment (`solver/Solver/Core/`, `solver/Solver/Machine/`, `EnvSpec/Hardware.lean`)**: Keeps generic hardware/OS mechanisms inside `solver/` and platform/board/device specifics in declarative `EnvSpec` `.toml` packs (CPU privileged state, `sti` shadow, interrupt controllers & timers, MMIO/PIO/posted writes, DMA/IOMMU, MMU/TLB shootdown, boot/reset hand-off, and weak memory ordering `Sequential -> SC -> x86-TSO -> C23/Arch -> Device`), cross-checked via QEMU/hardware conformance testing.
+3. **Pre-Compiled Verified Primitives & Automated Reduction (`solver/Solver/`)**: Proves reusable building blocks once into pre-compiled `.olean` libraries (ISA instruction families, symbolic LLVM & loop rules, resource flow, rely-guarantee & Mover Logic reduction, C23 weak memory, ELF64 loading, C23/C++26 VCG), discovers invariants/summaries externally, and replays compact certificates inside Lean with content-addressed incremental caching (`solver/flow/cache.py`).
+4. **Permissive-License Reuse & Open-Source Governance**: Directly vendors compatible permissive-license Lean 4 proof foundations (Apache-2.0 / MIT / BSD / ISC) under `solver/Solver/ThirdParty/` with full copyright/SPDX headers (`NOTICE`, `THIRD_PARTY_NOTICES.md`) rather than reinventing settled theory.
+5. **Closed-Loop Bug Fixes (`patches/`)**: Confirmed upstream defects stay outside read-only source checkouts as clean unified diffs under `patches/<target>/<NNN>-<slug>.patch` paired with reproducible before/after verification commands.
 
 ---
 
 ## 3. Property-Relative Verification Scope & Honest Trust Boundaries
 
-Following **ADR-010**, `klean` never conflates parsing, local checking, and whole-machine proof. Every verification report separates four explicit levels relative to a named property and concrete build artifact:
+Following **ADR-010**, every verification report separates four evidence tiers for a named property and concrete build artifact:
 
-1. **`Extracted`**: Artifact parsed and bound to build flags, target ABI, and DWARF/IR layout metadata (syntax coverage, not semantic proof).
-2. **`LocallyCertified`**: Function or slice passed a reflective local view certificate (`Flow`, `Value/Memory`, `Protocol`, `Progress`, `Relational`, `ISA`) replayed in Lean and audited by `AxiomGate`.
+1. **`Extracted`**: Syntax, CFG/SSA, DWARF layout, and inline-assembly sites extracted from the exact build database.
+2. **`LocallyCertified`**: Isolated local certificate (`Flow`, `Value/Memory`, `Dispatch`, `Protocol`, `Progress`, `Relational`, `ISA`) replayed in Lean and audited by `AxiomGate`.
 3. **`ConditionallyMachineVerified`**: Connected to `Solver.Core.MachineSemantics` via a checked projection/simulation/refinement theorem under an explicit, finite residual assumption list `H` appearing directly in the Lean theorem premises.
-4. **`ClosedForProperty`**: Transitive callee contracts and relevant hardware/ISA obligations discharged by concrete refinement proofs, shrinking `H` monotonically to the irreducible platform/device/compiler assumptions.
+4. **`ClosedForProperty`**: Transitive callee contracts and relevant hardware/ISA obligations discharged by concrete refinement proofs, shrinking `H` monotonically to the irreducible hardware/platform/compiler assumptions.
 
 ### Property Classes Targeted Through Unified Sound Views
-- **Resource, Execution-Context & Concurrency Safety**: Object-aware lock/RCU/refcount/IRQ balance, sleep-in-atomic absence, lock-order acyclicity (within covered wait/IRQ scope), and rely-guarantee interference preservation.
-- **Value, Memory & Initialization Safety**: LLVM `poison`/`freeze`-accurate arithmetic/shift UB-freedom, pointer bounds/null/`ERR_PTR` safety, uninitialized stack/padding read prevention, and explicit address-space/taint boundary checks (when preserved by the concrete build).
-- **Hardware-Software & DMA Lifecycle Safety**: Interrupt masking vs software preemption refinement, MMIO/PIO protocol compliance, DMA/IOMMU ownership and drain before free (`driver_no_access_after_free` across CPU, IRQ handler, and autonomous device DMA), and TLB invalidation before page reclaim.
-- **Progress, Relational Livepatch & ISA Refinement**: Well-founded bounded termination under explicit fairness/environment assumptions; contextual refinement for C refactors and Livepatch transitions; real `x86lean`/`LNSym` instruction-effect refinement plus explicit privileged/control-flow debt tracking.
+- **Resource, Execution-Context & Concurrency Safety**: Object-aware lock/RCU/refcount/IRQ balance, sleep-in-atomic absence, lock-order acyclicity, rely-guarantee interference preservation, and Mover Logic reduction.
+- **Value, Memory & Initialization Safety**: LLVM `poison`/`freeze`-accurate arithmetic/shift UB-freedom, defined branch/switch selectors, pointer bounds/null/`ERR_PTR` safety, uninitialized stack/padding read prevention, and explicit address-space/taint boundary checks.
+- **Hardware-Software, Boot & DMA Lifecycle Safety**: Boot/reset-to-ELF entry soundness, interrupt masking vs software preemption refinement, MMIO/PIO protocol compliance, DMA/IOMMU ownership and drain before free across CPU, IRQ, and device boundaries, and TLB invalidation before page reclaim.
+- **Progress, Relational Livepatch & ISA Refinement**: Well-founded bounded termination under explicit fairness/environment assumptions; contextual refinement for C/C++ refactors and Livepatch transitions; real `x86lean`/`LNSym` instruction-effect refinement plus an explicit, monotonically shrinking `PrivAsmTCB` ledger.
 
 ### Explicit Trust-Base Boundaries (Always Inside Theorem Premises)
-- Any undischarged software contract, external device behavioral spec (`DeviceSpec`), compiler/linker/runtime-patching (`alternatives`/`static_keys`) translation gap, or unmodeled weak-memory/hardware layer remains an explicit, auditable premise in the theorem—never hidden inside CI JSON summaries or silenced by `AxiomGate`.
+- Any undischarged software contract, external hardware/device behavioral assumption (`EnvSpec.Hardware`), compiler/linker/runtime-patching (`alternatives`/`static_keys`) translation gap, or unmodeled weak-memory/silicon assumption remains an explicit, auditable premise in the Lean theorem—never hidden inside CI logs.
 
 ---
 
 ## 4. Positioning Against Existing Systems
 
-| System | Strengths | Key Boundary vs `klean` |
+| System | Strengths | Key Boundary vs Leancc |
 | --- | --- | --- |
-| **seL4 / CertiKOS / MIT `xv6iris` (`MachCSL`)** | End-to-end implementation-to-machine refinement (including hardware/interrupts/DMA in `MachCSL`) | Requires dedicated kernels or months of bespoke proof engineering; `klean` imports the same refinement discipline while targeting **unmodified Linux builds** through generic sound views and external-search + reflective certificates. |
-| **CompCert / CompCert4Lean / ProofCert** | Verified compilation and source-level C semantics | `klean` reuses ProofCert `CsemDirect` for source-C proofs and connects extracted LLVM/ISA artifacts into one parameterized machine semantics instead of treating compiler verification as automatic source UB-freedom. |
-| **Verus / Aeneas / RefinedC / CN** | Expressive ownership/separation specs and strong automation | Requires Rust rewrites or invasive C annotations; `klean` keeps upstream C untouched via external typed contracts while explicitly accounting for specification effort and trust boundaries. |
-| **Kani / CBMC / Smatch / Coccinelle** | Fast bug finding and Linux-scale engineering applicability | `klean` turns Linux-scale external search into independently replayable, artifact-bound Lean 4 certificates with explicit assumption ledgers and progressive implementation discharge. |
+| **seL4 / CertiKOS / MIT `xv6iris` (`MachCSL`)** | End-to-end implementation-to-machine refinement (including hardware/interrupts/DMA in `MachCSL`) | Requires dedicated small kernels or months of bespoke proof engineering; Leancc imports the same machine-refinement discipline while targeting **complete unmodified Linux builds** and a reusable multi-layer trust stack via pre-compiled primitives and reflective certificates. |
+| **CompCert / CompCert4Lean / ProofCert** | Verified compilation and source-level C semantics | Leancc links ProofCert `CsemDirect` for source-C proofs and connects extracted LLVM/ELF/ISA artifacts into one parameterized machine semantics alongside zero-dependency C23/C++26 source VCG (`EDSL.Source`). |
+| **Verus / Aeneas / RefinedC / CN** | Expressive ownership/separation specs and strong automation | Requires Rust rewrites or invasive C annotations; Leancc keeps upstream C/C++ untouched via external declarative contracts and pre-compiled verified primitives so code changes re-verify automatically in CI. |
+| **Kani / CBMC / Smatch / Coccinelle** | Fast bug finding and Linux-scale engineering applicability | Leancc turns Linux-scale external search into independently replayable, artifact-bound Lean 4 certificates with explicit assumption ledgers and progressive implementation discharge. |
 
 ---
 
-## 5. Declarative Use Cases (Zero `.lean` Under `usecases/`)
+## 5. Declarative Use Cases & Roadmap (Zero `.lean` Under `usecases/`)
 
-1. **Whole-Kernel Linux 7.4+ Subsystems, Hardware Drivers & Cross-`.config` (`usecases/linux/`)**:
-   - Vertical architecture benchmark: a real Linux driver slice uniting C/LLVM, inline ASM/IRQ masking, lock, descriptor publication, memory barrier, MMIO doorbell, autonomous Device DMA, completion IRQ, and teardown/reclamation (`driver_no_access_after_free`).
-   - Whole-kernel sweeps across concrete `.config` builds (`minimal-boot`, `UP`, `SMP`, `PREEMPT_RT`, `BPF`, `kfunc`/`BTF_ID_FLAGS`).
-2. **Proof-Carrying `.ko` Kernel Modules**: Declarative safety contracts for unmodified C `.ko` modules without eBPF's language/512B-stack limits, without static `allowed_calls` allowlists, and without an unverified in-kernel verifier.
-3. **Proof-Carrying Livepatch (`old.ll` vs `new.ll`)**: Contextual refinement and transition-safety contracts across dual-world livepatch updates.
-4. **General C & Hardware-ISA Validation (`iovisor/ubpf` + POSIX C Libraries)**: Proves `extractor/` + `solver/` carry zero kernel lock-in by discharging `ubpf` x86-64/ARM64 JIT encodings (`x86lean`/`LNSym` <-> `bpflean`) and standalone C libraries (`examples/`).
+1. **Complete Bootable Unmodified Linux 7.4+ Kernel (`usecases/linux/`)**:
+   - Whole-kernel sweeps across ALL functions, inline-assembly sites, `.S` entry code, linked ELF/`bzImage` artifacts, and concrete `.config` profiles (`minimal-boot`, `UP`, `SMP`, `PREEMPT_RT`, `BPF`, `kfunc`/`BTF_ID_FLAGS`)—zero single-driver shortcuts.
+2. **Proof-Carrying `.ko` Kernel Modules & Livepatch (`old.ll` vs `new.ll`)**:
+   - Declarative safety contracts for unmodified C `.ko` modules without eBPF's language/stack limits, without static `allowed_calls` allowlists, and without an unverified in-kernel verifier; contextual refinement and transition safety for livepatches.
+3. **Standard `libc` Layer (Planned `usecases/musl/`)**:
+   - Verifying a clean, unmodified standard `libc` (`musl`) on top of Linux's verified syscall ABI so allocator, string/memory, stdio, threading, and socket routines become pre-compiled verified modules reusable by all user-space tools.
+4. **General C/C++ & JIT Verification (`iovisor/ubpf` + Ecosystem Tools)**:
+   - Zero-manual-proof CI verification of `ubpf` x86-64/ARM64 JITs (`x86lean`/`LNSym` <-> `bpflean` + `Solver.Llvm` symbolic execution) and standalone C/C++ libraries, scaling toward verified user-space toolchains and compiler self-bootstrapping.

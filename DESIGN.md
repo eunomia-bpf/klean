@@ -1,6 +1,6 @@
 # Technical Design (`DESIGN.md`)
 
-**Status:** Frozen v2.0 (2026-12-31)
+**Status:** Frozen v2.1 (2027-01-01)
 **Supersedes:** `DESIGN.md` v1.3 (five-engine batch architecture)
 **Companion Documents:** [STORY.md](STORY.md) · [DECISIONS.md](DECISIONS.md) · [TRUSTBASE.md](TRUSTBASE.md)
 
@@ -76,6 +76,18 @@ compcertlean / compcertlean-verifier / bpflean / x86lean / lnsym
 
 ---
 
+### Strict One-Way Layering & Vendored Third-Party Foundations (`solver/Solver/ThirdParty/`)
+
+- **One-Way Layering Invariant**:
+  - `Solver/Core`, `Solver/Machine`, and `Solver/Isa` MUST NOT import `Solver/Llvm` or `Extractor`.
+  - `Solver/Llvm` MUST NOT import `Solver/Isa`, `X86`, or `Arm`.
+- **Vendored Permissive-License Foundations (`solver/Solver/ThirdParty/`)**:
+  - `Solver/ThirdParty/MoverLogic/`: MIT-licensed ECOOP 2024 Mover Logic (concurrency reduction + Rely-Guarantee soundness, `stephenfreund/MoverLogicLeanProof`).
+  - `Solver/ThirdParty/EDSL/`: Apache-2.0 foundations (`Irvinwop/eDieSeL`) covering C23 atomic weak-memory semantics (`HappensBefore`, `ReleaseSequence`, `OrderCoherence`, proved sound reflection checker), x86-TSO (`TSOWord`), linearizability, kernel-checked ELF64 format & loader (`ELF.Format`, `ELF.Loader`, `OS.AddressSpace`), 64-bit word math, and GNU C23/C++26 executable source semantics & VCG (`EDSL.Source`).
+  - Planned Lake dependency: Apache-2.0 `iris-lean` (`v4.35.0`, zero Mathlib) for higher-order concurrent separation logic (`Iris.BI`, `Iris.Algebra`, `Iris.ProofMode`) and MIT-licensed hardware CSL building blocks (`MachCSL`).
+
+---
+
 ## 2. Core Mathematical Center (`solver/Solver/Core/`)
 
 Every proof module and specialized solver connects to one shared execution model:
@@ -130,7 +142,10 @@ Hardware interaction is a core, zero-kernel-coupling subsystem parameterized by 
    - Models TLB caching, `invlpg`, and cross-CPU shootdown so stale-translation bugs remain detectable.
    - Unifies reclamation safety across CPU, IRQ, and DMA:
      `Free(region) ⇒ NoLiveCPU ∧ NoDeviceRights ∧ NoOutstandingDMA ∧ NoStaleTranslations`.
-5. **Parameterized Memory Model (`Machine/Memory/`)**:
+5. **Boot, Reset, Firmware Hand-off & Standard Platform Classes (`Machine/Image.lean`, `EndToEnd/Boot.lean`, `EnvSpec/Hardware.lean`)**:
+   - Models ELF/`bzImage` loading into physical/virtual address spaces (`Solver.Machine.Image` + `Solver.ThirdParty.EDSL.ELF.Loader`), reset-to-entry transitions (memory map `e820`/DTB/ACPI hand-off, early `.S` startup and page-table activation into kernel entry), standard interrupt controllers & timers (LAPIC/IOAPIC/GIC, IPI, EOI, timer ticks), and generic standard device classes (e.g., UART, VirtIO block/net) via declarative `EnvSpec.Hardware` specs rather than vendor/driver hardcoding.
+   - Cross-checks executable hardware/ISA models against real QEMU/hardware traces (`klean-solve conformance`) while keeping physical silicon adherence as an explicit theorem premise.
+6. **Parameterized Memory Model (`Machine/Memory/`, `ThirdParty/EDSL/Concurrency/`)**:
    - Instantiates `Sequential`, `SC`, `x86-TSO`, `Arch` (ARM/RISC-V), and `Device` ordering profiles without conflating compiler barriers, LLVM atomic orderings, `smp_mb`, `mfence`, `LOCK`, `dma_wmb`, and MMIO readbacks.
 
 ---
@@ -153,7 +168,17 @@ Packs strictly distinguish three typed sections (validated with zero silent plat
 
 ---
 
-## 5. Scaling to 16,979+ Functions Without Losing End-to-End Soundness
+## 5. Pre-Compiled Verified Primitives, Compositional Reduction & Layered Trust Stack
+
+Leancc scales to tens of thousands of kernel functions—and from Linux upward through `libc` to arbitrary user-space tools—by reducing target programs to compositions of **pre-compiled (`.olean`) verified primitives and cached module summaries** rather than re-proving low-level behavior per target:
+
+0. **Pre-Compiled Verified Primitives & Trust-Stack Composition**:
+   - **Layer 0 (Hardware & Logic Primitives)**: ISA instruction families (`Solver.Isa.*`), symbolic LLVM & loop rules (`Solver.Llvm.*`), resource flow (`Solver.Flow`), concurrency/weak-memory logics (`Solver.EndToEnd.RelyGuarantee`, `Solver.ThirdParty.MoverLogic`, `Solver.ThirdParty.EDSL.Concurrency`), and hardware/ELF models (`Solver.Machine.*`, `EDSL.ELF`) are proved once and pre-compiled into `.olean` libraries.
+   - **Layer 1 (Complete Bootable Linux Kernel)**: Discharges kernel functions, inline assembly, `.S` entry code, and hardware protocols into verified syscall/ABI/memory contracts.
+   - **Layer 2 (Verified Standard `libc`, e.g. `musl`)**: Verifies allocator, string/memory, stdio, synchronization, and socket primitives against Layer 1's kernel contracts and exports them as pre-compiled verified module summaries.
+   - **Layer 3 (Downstream C/C++/JIT Tools)**: Reduces each user program automatically to combinations of verified Layer 0–2 primitives plus local reflective certificates, delivering full-stack hardware-to-application proofs with incremental CI re-verification on code edits.
+
+### Scaling Mechanisms Within Each Layer
 
 1. **One-Time Frame Localization (`Solver.Core.View.frame_lift`)**: Local arithmetic/bounds/resource proofs never unfold unrelated hardware subsystems; frame theorems lift them to full `MachineState` safety in O(1) proof overhead.
 2. **Sparse On-Demand View Composition**: Functions activate only the views matching their observed effects (bitvector/value -> bounds/init -> resource flow -> lock/ownership -> IRQ -> device/DMA -> MMU) rather than forming a global Cartesian product.
@@ -176,5 +201,6 @@ Packs strictly distinguish three typed sections (validated with zero silent plat
 | **M-Core (v2.0 Base)** | `Solver.Core` unified semantics & ADRs | `Solver/Core/{Platform,Event,State,Effect,Step,Refinement,View,Contract}.lean` compiled, zero `sorry`/`partial def`, audited in `AxiomCheck`; `DESIGN.md` v2.0 & `DECISIONS.md` ADR-006..010 frozen. |
 | **M-Lang-Machine** | Effectful LLVM (`poison`/`freeze`) + Hardware Interaction | LLVM `poison`/`freeze` semantics connected to `Solver.Core`; `Solver/Machine/{Arch,Interrupt,Device,DMA,IOMMU,MMU,Memory}` modeling `sti` shadow, `irqRaise`/`irqDeliver`, `DeviceSpec`, `VA/PA/IOVA`, TLB invalidation, and parameterized `x86-TSO`/device barriers; split `PrivAsmTCB` ledger. |
 | **M-Views** | Sound Projections & Implementation Refinement | `Flow`, `Abstract`, `Lifecycle`, `Progress`, and `Equiv` connected to `Solver.Core.Step` via checked `View` / `ForwardSim` / `ContractSatisfied` theorems; object-aware resources and `spin_lock_irqsave` flag tracking; zero unverified assumption promotion. |
-| **M-Vertical-Slice** | End-to-End Driver Hardware-Software Benchmark | One real Linux driver path (`C/LLVM -> inline asm/IRQ masking -> lock -> descriptor publish -> barrier -> MMIO doorbell -> autonomous Device DMA -> completion IRQ -> teardown -> reclaim`) verified for `driver_no_access_after_free`, with negative mutation checks proving deletion of barrier or device quiesce fails verification. |
+| **M-Boot-HW-Closure** | Whole-Build Boot, ELF, Hardware & Weak-Memory Closure | End-to-end composition across ALL functions, inline assembly, `.S` startup/entry code, linked ELF/`bzImage` loading, LAPIC/timer/standard device classes, multi-core TSO/C23 + TLB/DMA coherence, and QEMU/hardware conformance—strictly zero single-driver shortcuts. |
+| **M-Trust-Stack** | Pre-Compiled Primitives + Verified `libc` (`musl`) + Downstream Tools | Standard pre-proved concurrency/data-structure/allocator/ABI building blocks exported as pre-compiled `.olean` summaries; unmodified `musl libc` verified over Linux syscall contracts; downstream tools (`ubpf`, C/C++ libraries, self-bootstrapping targets) automatically reduced and CI-verified with zero manual proof rewrites. |
 | **M-Whole-Kernel** | Scaled 4-Tier Whole-Linux Closure | Reproducible 4-tier coverage (`Extracted` / `LocallyCertified` / `ConditionallyMachineVerified` / `ClosedForProperty`) across Linux 7.4+ concrete `.config` builds (`minimal-boot`, `UP`, `SMP`, `PREEMPT_RT`, `BPF`), `.ko` modules, livepatches, and `ubpf`. |

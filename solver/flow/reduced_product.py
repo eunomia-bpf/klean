@@ -173,14 +173,20 @@ def binary(op, flags, width, left, right):
             if magnitude.lo == 0:
                 return WORD
             return Span((1 << width) - magnitude.hi, (1 << width) - magnitude.lo)
-    if op == "mul":
+    if op in ("mul", "shl"):
+        # Use a positive scale, even for a shift into the sign bit.
+        if op == "shl":
+            if not b.lo <= b.hi < width:
+                return None
+            b = y = Span(1 << b.lo, 1 << b.hi)
+        else:
+            y = Span(max(-sign, y.lo), min(sign - 1, y.hi))
         upper = a.hi * b.hi
         if flags.get("nuw") and upper >= 2 * sign:
             return None
-        # Clip the signed hull of a sign-crossing operand before taking
-        # the four products. The extrema need not be on the diagonal.
+        # Clip sign-crossing words before taking the four products.
         products = [i * j for i in (max(-sign, x.lo), min(sign - 1, x.hi))
-                    for j in (max(-sign, y.lo), min(sign - 1, y.hi))]
+                    for j in (y.lo, y.hi)]
         lo, hi = min(products), max(products)
         fits = -sign <= lo and hi < sign
         if flags.get("nsw") and not fits:
@@ -190,13 +196,10 @@ def binary(op, flags, width, left, right):
         if not fits:
             return WORD
         return Span.from_signed(lo, hi, width)
-    if op == "shl" and b.lo <= b.hi < width:
-        upper = a.hi << b.hi
-        if upper < 1 << width and (not flags.get("nsw") or max(a.hi, upper) < sign):
-            return Span(a.lo << b.lo, upper)
-    if op == "shl" and b.hi < width and not (flags.get("nsw") or flags.get("nuw")):
-        return WORD
-    if op in ("ashr", "lshr") and b.hi < width and not flags.get("exact"):
+    if op in ("ashr", "lshr") and b.hi < width:
+        # Alignment for the largest shift implies alignment for every smaller one.
+        if flags.get("exact") and b.hi and (a.lo != a.hi or a.lo % (1 << b.hi)):
+            return None
         if b.lo > b.hi:
             return WORD
         if op == "lshr":

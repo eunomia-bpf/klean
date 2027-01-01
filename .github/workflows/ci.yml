@@ -26,10 +26,10 @@ jobs:
             ~/.elan
             .lake/packages
             .lake/build
-          key: lean4-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-${{ github.sha }}
+          key: lean4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-${{ github.sha }}
           restore-keys: |
-            lean4-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-
-            lean4-${{ runner.os }}-${{ hashFiles('lean-toolchain') }}-
+            lean4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-
+            lean4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
       - name: Ensure build tools (self-hosted VM runners)
         if: runner.environment == 'self-hosted'
         run: |

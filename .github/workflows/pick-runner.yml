@@ -12,9 +12,13 @@ on:
         type: number
         default: 1
       local:
-        description: JSON list of organization VM runner labels
+        description: JSON list of organization x64 VM runner labels
         type: string
         default: '["self-hosted","linux","x64","vm"]'
+      local_arm64:
+        description: JSON list of organization arm64 runner labels
+        type: string
+        default: '["self-hosted","linux","arm64","os-ubuntu-24.04"]'
     outputs:
       runner:
         description: JSON value for runs-on
@@ -22,7 +26,7 @@ on:
 
 jobs:
   pick:
-    runs-on: ${{ github.repository == 'eunomia-bpf/leancc' && fromJSON('["self-hosted","linux","x64","vm"]') || 'ubuntu-latest' }}
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: read
@@ -33,17 +37,29 @@ jobs:
         env:
           HOSTED: ${{ inputs.hosted }}
           LOCAL: ${{ inputs.local }}
+          LOCAL_ARM64: ${{ inputs.local_arm64 }}
           FORCED: ${{ vars.LEANCC_LINUX_RUNNER }}
           SLOTS_URL: ${{ vars.LEANCC_ARC_SLOTS_URL }}
         run: |
           set -u
           hosted=$(jq -cn --arg l "$HOSTED" '$l')
-          local_labels=$(jq -c . <<<"$LOCAL")
+          local_x64=$(jq -c . <<<"$LOCAL")
+          local_arm64=$(jq -c . <<<"$LOCAL_ARM64")
           pick() { echo "runner=$1" >> "$GITHUB_OUTPUT"; echo "::notice title=Runner::$2"; exit 0; }
           [ -n "$FORCED" ] && pick "$FORCED" "LEANCC_LINUX_RUNNER picks $FORCED"
           [ "$GITHUB_REPOSITORY" = eunomia-bpf/leancc ] || pick "$hosted" "Fork/external repo uses GitHub-hosted runner"
-          if [ -n "$SLOTS_URL" ] && free=$(curl -fsS --max-time 5 "$SLOTS_URL" | jq -er .free); then
-            [ "$free" -gt 0 ] && pick "$local_labels" "Organization VM pool: $free free slots"
-            pick "$hosted" "Organization VM pool full ($free free); overflowing to GitHub-hosted runner"
+          if [ -n "$SLOTS_URL" ] && payload=$(curl -fsS --max-time 5 "$SLOTS_URL"); then
+            arm64_free=$(jq -er '.arm64_free // 0' <<<"$payload" 2>/dev/null || echo 0)
+            x64_free=$(jq -er '.free // 0' <<<"$payload" 2>/dev/null || echo 0)
+            if [ "$arm64_free" -gt 0 ] && [ "$arm64_free" -ge "$x64_free" ]; then
+              pick "$local_arm64" "Organization arm64 pool: $arm64_free free slots (x64: $x64_free)"
+            fi
+            if [ "$x64_free" -gt 0 ]; then
+              pick "$local_x64" "Organization x64 pool: $x64_free free slots (arm64: $arm64_free)"
+            fi
+            if [ "$arm64_free" -gt 0 ]; then
+              pick "$local_arm64" "Organization arm64 pool: $arm64_free free slots"
+            fi
+            pick "$hosted" "Organization pools full (x64=$x64_free, arm64=$arm64_free); overflowing to GitHub-hosted runner"
           fi
           pick "$hosted" "Slot service unavailable; using GitHub-hosted runner"

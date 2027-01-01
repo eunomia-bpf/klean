@@ -165,12 +165,20 @@ def check_handoff(directory, old, new, extensive):
                         .replace("[equiv]", "[equiv]\nsnapshot_vectors = [2]"))
     # A raise may precede publication. The matching delivery may not.
     overlap = [request, ["irqDeliver", 1, 2], *leave, ["irqReturn", 1, 2]]
-    result = replay_region([submission, complete, store, request, publish, *enter,
-                            outside, complete, *overlap], snapshot)
+    original = region.read_text()
+    region.write_text(original + "readbacks = [[7, 48], [8, 56]]\n")
+    post = ["mmioWrite", 1, 7, 40, 4, 1]
+    flush = ["mmioRead", 0, 7, 48, 4, 0]
+    other = ["mmioRead", 1, 8, 56, 4, 0]
+    output = ["portOut", 1, 9, 1, 2]
+    # Posting after the raise is allowed if the queue drains before delivery.
+    result = replay_region([submission, complete, store, request, publish, output, post,
+                            other, flush, *enter, outside, complete, *overlap, post, flush], snapshot)
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
     retired = report["region_retirement"]
     assert retired["property"] == "quiet-vectors-and-drained-unpinned-region"
+    assert retired["posted_queues"] == "drained-before-selected-deliveries-and-at-free"
     assert retired["snapshot_vectors"] == [2]
     assert retired["snapshot_property"] == "stable-from-delivery-until-matching-return"
     assert retired["vectors"] == [2, 3] and retired["coverage"] == "LocallyCertified"
@@ -189,6 +197,15 @@ def check_handoff(directory, old, new, extensive):
         failed = replay_pair(changed, changed, pack)
         assert failed.returncode and "is false" in failed.stderr, failed.stderr
     if extensive:
+        # Final drains cannot justify an earlier entry, including a nested one.
+        for rows in ([post, other, *enter, *leave, flush],
+                     [other, flush, *enter[:-1], post, enter[-1], flush, *leave],
+                     [other, flush, *enter, *leave, post, publish],
+                     [other, flush, output, flush],
+                     [other, ["mmioRead", 0, 7, 49, 4, 0]]):
+            failed = replay_region(rows)
+            assert failed.returncode and "is false" in failed.stderr, (rows, failed.stderr)
+        region.write_text(original)
         # All these executions are drained at free. The same projections
         # violate stability during service, including after a remote return.
         for rows in ([store, *enter, publish, *leave], [submission, *enter, complete, *leave],

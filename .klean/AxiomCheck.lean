@@ -1347,6 +1347,7 @@ open Lean
     ``Solver.Machine.PostedOutput.Stream.feed_append,
     ``Solver.Machine.PostedOutput.Stream.checkChunks_eq,
     ``Solver.Machine.PostedOutput.Stream.check_iff,
+    ``Solver.Machine.PostedOutput.Stream.checkChunks_iff,
     ``Solver.Machine.PostedOutput.Stream.check_execute,
     ``Solver.Machine.PolledOutput.valid_bank,
     ``Solver.Machine.PolledOutput.read,

@@ -94,6 +94,29 @@ theorem check_iff (bs rest : List UInt8) (tr : Trace) :
   · simp_all [PolledOutput.Stream.check_iff]
   · simp_all
 
+/-- Full replay recovers exactly the samples projected independently from
+each chunk. The streaming checker only needs to retain the unsent suffix
+and the phase, even if a chunk ends in the middle of an iteration. -/
+theorem checkChunks_iff (bs rest : List UInt8) (chunks : List Trace) :
+    checkChunks c i d bs chunks = some rest ↔
+      let vs := chunks.flatMap (List.filterMap sample)
+      PostedOutput.replay c i d bs chunks.flatten = some vs ∧
+        bs.drop (vs.countP c.ready) = rest := by
+  rw [checkChunks_eq, check_iff]
+  constructor
+  · rintro ⟨vs, accepted, dropped⟩
+    have samples : chunks.flatMap (List.filterMap sample) = vs := by
+      have erase : (fun l : Label => if l != .tau then sample l else none) = sample := by
+        funext l
+        cases l <;> rfl
+      simp only [PostedOutput.replay, PolledOutput.replay, List.filterMap_filter,
+        erase, List.filterMap_flatten] at accepted
+      split at accepted <;> try contradiction
+      split at accepted <;> cases accepted
+      rfl
+    exact samples.symm ▸ And.intro accepted dropped
+  · exact fun h => ⟨_, h⟩
+
 /-- The exact captured labels execute on the posted bank. Even the last
 observed byte has reached the bank, and the unsent payload is returned. -/
 theorem check_execute {p : Platform} (ok : c.valid = true)

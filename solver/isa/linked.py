@@ -3,6 +3,7 @@ import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
 import json
+from os import devnull
 from pathlib import Path
 import subprocess
 
@@ -33,7 +34,7 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, *, ranges_only=False):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
@@ -72,7 +73,8 @@ def propose(elf, ranges, path):
                 internal |= addr in jumps and pc <= jumps[addr] < end
                 conditional = (0x70 <= part[0] <= 0x7f or
                                (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
-                if conditional and addr in branches and not pc <= branches[addr] < end:
+                if (not ranges_only and conditional and addr in branches
+                        and not pc <= branches[addr] < end):
                     external = True
                     target = branches[addr]
                     edges.setdefault((addr, target), []).append((pc, size))
@@ -91,7 +93,7 @@ def propose(elf, ranges, path):
             if internal and addr == end:
                 print("range", pc, *map(len, parts), file=out)
                 whole[pc, size] = parts
-            if prefix is not None:
+            if not ranges_only and prefix is not None:
                 print(pc, *map(len, parts[:prefix]), file=out)
                 proposals[pc, size] = parts[:prefix]
         landings = {}
@@ -210,13 +212,14 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay(elf, work, *, ports_only=False, ranges_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings = propose(
+        elf, ranges, spans, ranges_only=ranges_only)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -239,7 +242,7 @@ def replay(elf, work, *, ports_only=False):
     ranked = {}
     checked_sources, checked_landings = {}, {}
     counts = Counter()
-    proof = work / "LinkedReplay.lean"
+    proof = Path(devnull) if ranges_only else work / "LinkedReplay.lean"
     with proof.open("w") as out:
         print("import Solver.EndToEnd.LinkedBound\nimport Solver.EndToEnd.LinkedGraph\n"
               "import Solver.AxiomGate", file=out)
@@ -302,9 +305,15 @@ def replay(elf, work, *, ports_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
+    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
+    if ranges_only:
+        report = dict(elf_sha256=original, range_bound=range_report)
+        if digest(elf) != original:
+            raise ValueError("ELF changed during range replay")
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
-    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     port_report, exchanges = replay_ports(elf, work, ports, gates)
     instruction_fetch, port_report["translated"], interleaved = translated.replay(
@@ -479,6 +488,11 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
     if bounds:
         report["unit"] += " containing an internal direct jump"
         report["largest"] = max((r["steps"] for r in rows), default=0)
+        # Each audited Receipt proves both bounds from the same loaded entry.
+        report["interleaved"] = dict(
+            property="Selected CPU step bound through internal direct jumps under interference "
+                     "preserving graph text, RIP, control, liveness and memory coherence",
+            unit=report["unit"], largest=report["largest"], tiers=dict(report["tiers"]))
     else:
         report["store_widths"] = Counter(w for r in rows for w in r["stores"])
     return report
@@ -488,6 +502,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--range-bounds", action="store_true",
+                      help="only check sequential and interleaved bounds through internal jumps")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            ranges_only=args.range_bounds)))

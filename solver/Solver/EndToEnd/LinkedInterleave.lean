@@ -113,9 +113,9 @@ theorem Good.keeps {s t : State p} (ok : Good g s i) (k : Keeps g i s t) : Good 
   rw [k.control] at more
   exact ⟨k.live (ready more).1, by rw [k.pc]; exact (ready more).2⟩
 
-def shared (p : Platform) (i : CpuId) (g : Table) (concrete : Bool) :
-    MachineSemantics (platform p) where
-  step s l t := (machine p i g concrete).step s l t ∨ Keeps g i s t
+def shared (p : Platform) (i : CpuId) (g : Table) (concrete : Bool)
+    (finish : Val → Node → Bool := fun _ => Node.done) : MachineSemantics (platform p) where
+  step s l t := (machine p i g concrete finish).step s l t ∨ Keeps g i s t
 
 def sharedSimulation (p : Platform) (i : CpuId) (g : Table) :
     ForwardSim (shared p i g true) (shared p i g false) some where

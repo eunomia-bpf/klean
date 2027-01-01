@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedPointer
+import Solver.EndToEnd.LinkedInterleave
 
 /-! Bounds through internal direct jumps, on the original executable store. -/
 namespace Solver.EndToEnd.LinkedRange
@@ -125,6 +125,59 @@ theorem verified {s : State p} (ck : checkRanks e g r = true) (ok : Ready g r s 
       obtain ⟨next, less, _⟩ := advance ck ok step
       exact Nat.succ_le_of_lt (Nat.lt_of_le_of_lt (ih next) less)
 
+/-- The label alone does not identify a selected step. Track its origin
+while following internal jumps on the same machine as sequential replay. -/
+def counted (i : CpuId) (g : Table) (e : Extent) (concrete : Bool)
+    (s : State p × Nat) (l : Label) (t : State p × Nat) : Prop :=
+  ((LinkedGraph.machine p i g concrete (finish e)).step s.1 l t.1 ∧ t.2 = s.2 + 1) ∨
+    (LinkedGraph.Keeps g i s.1 t.1 ∧ t.2 = s.2)
+
+theorem erasure {concrete : Bool} :
+    GhostErasure (LinkedGraph.shared p i g concrete (finish e)).step (counted i g e concrete) where
+  sound := by
+    rintro s n l t m (⟨run, _⟩ | ⟨env, _⟩)
+    · exact .inl run
+    · exact .inr env
+  complete := by
+    rintro s n l t (run | env)
+    · exact ⟨n + 1, .inl ⟨run, rfl⟩⟩
+    · exact ⟨n, .inr ⟨env, rfl⟩⟩
+
+/-- The lifted trace preserves the scheduling choices and the selected count.
+Outside steps preserve the remaining budget even if branch flags change. -/
+theorem lift_counted {s t : State p × Nat} {tr : Trace} (ck : checkRanks e g r = true)
+    (path : InstSteps (counted i g e true) s tr t) (ok : Ready g r s.1 i) :
+    InstSteps (counted i g e false) s tr t ∧ Ready g r t.1 i ∧
+      t.2 + budget r t.1 i ≤ s.2 + budget r s.1 i := by
+  induction path with
+  | refl => exact ⟨.refl _, ok, Nat.le_refl _⟩
+  | @step s u t l tr step _ ih =>
+    rcases step with ⟨run, inc⟩ | ⟨env, same⟩
+    · obtain ⟨next, less, _, _, lifted⟩ := advance ck ok run
+      obtain ⟨graph, ready, bound⟩ := ih next
+      exact ⟨.step (.inl ⟨lifted, inc⟩) graph, ready, by omega⟩
+    · have next : Ready g r u.1 i := by
+        refine ⟨ok.1.keeps env, ?_⟩
+        rw [env.control, env.pc]
+        exact ok.2
+      obtain ⟨graph, ready, bound⟩ := ih next
+      refine ⟨.step (.inr ⟨env, same⟩) graph, ready, ?_⟩
+      simpa only [budget, same, env.control, env.pc] using bound
+
+def Interleaved (e : Extent) (g : Table) (r : Rank) (s : State p) (i : CpuId) (n : Nat) : Prop :=
+  GhostErasure (LinkedGraph.shared p i g true (finish e)).step (counted i g e true) ∧
+  ∀ tr t k, InstSteps (counted i g e true) (s, 0) tr (t, k) →
+    InstSteps (counted i g e false) (s, 0) tr (t, k) ∧ k + budget r t i ≤ n ∧
+    ContractSatisfied (LinkedGraph.machine p i g true (finish e)) t
+      (contract p i e g r (budget r t i))
+
+theorem interleaved {s : State p} (ck : checkRanks e g r = true) (ok : Ready g r s i) :
+    Interleaved e g r s i (budget r s i) := by
+  refine ⟨erasure, ?_⟩
+  intro tr t k path
+  obtain ⟨graph, ready, bound⟩ := lift_counted ck path ok
+  exact ⟨graph, by simpa only [Nat.zero_add] using bound, verified ck ready⟩
+
 def ranks (g : Table) (ns : List Nat) : Rank :=
   fun pc => (((g.map Prod.fst).zip ns).lookup pc).getD 0
 
@@ -163,6 +216,7 @@ def Receipt (f : File) (img : Image) (x : Row) : Prop :=
       let start := install s i { cpu s i with mem := m, rip := BitVec.ofNat 64 x.pc, ms := none } x.body
       let exec := LinkedGraph.machine p i x.graph true (finish x.extent)
       ContractSatisfied exec start (contract p i x.extent x.graph x.rank x.steps) ∧
+      Interleaved x.extent x.graph x.rank start i x.steps ∧
       ∀ tr t, Steps exec start tr t →
         Steps (LinkedGraph.machine p i x.graph false (finish x.extent)) start (mapTrace some tr) t
 
@@ -184,7 +238,7 @@ theorem replay {f : File} {img : Image} {text : Mapping} {x : Row}
   have cost : budget x.rank start i = x.steps := by
     have ne : x.body ≠ [] := by intro h; simp [LinkedGraph.accept, h] at accepted
     simp [budget, start, ne, rank]
-  refine ⟨cost ▸ verified ck ready, ?_⟩
+  refine ⟨cost ▸ verified ck ready, cost ▸ interleaved ck ready, ?_⟩
   intro tr t path
   obtain ⟨_, graph, _, rfl⟩ := (simulation p i ck).sound_steps path (s₂ := start) ⟨ready, rfl⟩
   exact graph

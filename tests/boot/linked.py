@@ -77,6 +77,13 @@ zero_fill: .zero 1
     assert {row["symbols"][0]: row["ranks"] for row in rows} == {
         "backward": [4, 1, 3, 2], "split": [4, 3, 2, 2, 1], "skip_cycle": [2, 0, 1]}
     assert all(row["steps"] == row["ranks"][0] for row in rows)
+    mixed = report["interleaved"]
+    assert mixed["tiers"] == report["tiers"] and mixed["largest"] == 4
+    focused = work / "focused"
+    result = subprocess.check_output(
+        [SOLVE, "linked", elf, "--range-bounds", "--work-dir", focused], cwd=ROOT, text=True)
+    assert json.loads(result)["range_bound"] == report
+    assert (focused / "range-bounds.jsonl").read_bytes() == (out / "range-bounds.jsonl").read_bytes()
     # Forge a rank that fails to decrease on the first jump.
     bad = work / "BadRank.lean"
     proof = (out / "RangeBounds.lean").read_text()

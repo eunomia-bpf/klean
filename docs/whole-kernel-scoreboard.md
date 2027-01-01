@@ -25,7 +25,9 @@ inline assembly inventories.
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | [21,748](#faultable-accesses-that-resume-in-line) | 15,818 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
+| [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
+| [Linked preemption counter preservation](#linked-preemption-counter-preservation), x86-64 ranges | 16,435 | 982 | 982 | 982 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
@@ -34,6 +36,7 @@ inline assembly inventories.
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
+| [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
@@ -135,6 +138,18 @@ entry across 77 ranges, including backward jumps in 22 ranges. The other
 three contain internal jumps only outside the entry path. This traversal
 counts graph paths without testing flag feasibility.
 
+### Store range execution
+
+Every range with a [scalar store footprint](../solver/Solver/EndToEnd/LinkedWrites.lean)
+also has a [`LinkedWrites.Bounded`](../solver/Solver/EndToEnd/LinkedWritesBound.lean)
+theorem, **414** on the minimal image. The longest has 66 instructions. From a
+live entry and for each `k` up to the recorded count, the selected processor
+has exactly one execution of `k` steps. It preserves bytes outside the spans of
+those `k` instructions and, below the count, stops on the `k`-th recorded
+boundary. Fetch reads the loaded ELF bytes. The count ends at the first RET or
+unconditional direct JMP. Execution after that transfer, terminal faults,
+interference and the other processors remain open.
+
 ### External conditional destinations
 
 The minimal image has **544** proposed external conditional edges.
@@ -215,8 +230,55 @@ preserve RIP, control, liveness and every graph instruction window, and
 keep shared memory coherent with the ISA store. A back edge can revisit
 earlier bytes. `LinkedGraph.keeps_poke` proves that a byte store outside
 all windows is permitted. The result closes this restricted property only.
-It gives no bound on interleaved execution and leaves actual handler
+It leaves actual handler
 behavior, runtime patching, address translation and boot reachability open.
+
+For straight-line ranges, `LinkedBlock.Mixed` also records whether each
+transition belongs to the selected CPU, since both kinds carry the same
+label. `LinkedBlock.SelectedBounded` bounds the selected steps by the
+instruction count of the recorded partition for any number of outside steps.
+Below that count the selected CPU can still step; at that count it cannot.
+Lean checked **2,356** such bounds on the same executable, up to 219
+instructions, including 101 prefixes that end before their symbol does.
+Conditional graphs have no such bound. The theorem does not say that the
+selected CPU is ever scheduled and bounds neither outside steps nor elapsed
+time.
+
+### Linked preemption counter preservation
+
+The [counter replay](../solver/flow/linked_resource.py) closed **982** distinct
+ranges in the minimal executable, covering 3,900 instruction spans and
+13,223 bytes. Two ranges contain conditional branches. The replay selects
+unambiguous names shared by the ELF inventory and the
+[counter pack](../tests/resource/preempt.toml) analysis of the 16,979 emitted
+functions. Each candidate has a single
+returning resource block, no actions or assumed callees, and zero entry
+requirement, peak and net change. Aliases count once. These results use a
+different property and unit from the source Flow row.
+
+Lean checks the complete function symbol and executable load window again.
+The [binding proof](../solver/Solver/EndToEnd/PreemptionClosure.lean)
+projects each selected instruction onto the checked resource stack.
+Intermediate steps leave it unchanged and RET pops it. Every 32-bit word
+in the entry store is covered, including a counter at any fixed per-CPU
+address. The [Iris proof](../solver/Solver/Iris/Adequacy.lean) derives
+valid ownership for every split of that word and restores the caller's
+share and the original word on return. After interference the guarantee
+restarts from the current word. Other CPUs may have changed it.
+
+The proof covers sequential execution at link addresses. It provides no
+termination or compiler correspondence guarantee. Functions with counter
+updates, calls or tail jumps receive no credit here. The replay proof
+SHA-256 is `c54a93eae95079d92eb15e475ac8aa5e481eba06e212d81df5f134e75f2f3f79`.
+
+To reproduce with the sweep's emitted IR and the linked replay's proposals,
+run the following after building the libraries.
+
+```sh
+python3 solver/flow/linked_resource.py "$BUILD/vmlinux" \
+  --ir "$WORK/sweep/ir" --pack tests/resource/preempt.toml --resource pinned \
+  --ledger "$WORK/binary/interleaved.jsonl" --work "$WORK/counter"
+```
 
 ### Linked scalar port exchanges
 
@@ -402,8 +464,8 @@ each instruction and every outgoing edge, including back edges, against
 the emitted function. An overwrite drops the old fact unless the new
 value is proved concrete. The sweep skips bodies with inline assembly,
 unsupported transfers or unresolved aggregate offsets. It gives no credit for
-branches whose selectors depend on unproved results such as a call result or
-a loop-carried phi.
+branches whose selectors depend on unproved results such as an external
+return value or a loop-carried phi.
 
 `View.frameLift_sound` lifts the register invariant to the selected CPU.
 For 1,676 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
@@ -446,11 +508,30 @@ all 1,973 proposals, 243 more than the 1,730 of the previous search, with
 29 more closed. The replay skipped the inventory identity check of the full
 sweep. The tables here use its counts.
 
+#### Scalar intrinsics
+
+`Dispatch.scalarResult` tracks a direct scalar intrinsic when its arguments
+are known words and `ScalarOp.preservesWords` holds. On successful evaluation
+the destination contains a word. This covers population counts, bit and byte
+reversals, funnel shifts, integer minima and maxima, and saturating arithmetic.
+The rule excludes `abs`, `ctlz` and `cttz`, which can produce poison.
+
+A separate Linux 7.4 `minimal-boot` replay with Clang 19.1.7 used 773 IR
+files and 16,979 functions. With the inventory checks enabled, Lean accepted
+all 1,973 previous certificates and 16 more. The closed count rose from
+297 to 298. The other 15 additions still require defined load results.
+
+This replay used a different configuration from the reference build, so the
+tables retain their earlier counts. Its configuration SHA-256 was
+`c474203f1453ca8ce1ccafae3e72f66052110172be3afcf7b6576a77b3ae17bb`
+and its IR map SHA-256 was
+`7d699d2d96db3d3b1030eab7fcaf980ed0469a04e9836130bd973604e70c7f65`.
+
 #### Functions that make calls
 
 The hardware machine has no response for an external call.
 [Dispatch.verifiedReturning](../solver/Solver/EndToEnd/Dispatch.lean) proves
-the same property with a return step added for every direct or indirect call.
+the same property with a return step for every direct or indirect external call.
 The callee may leave shared state arbitrary and return any value. It cannot
 rebind its caller's SSA registers. A call that returns more than once, as
 `setjmp` does, is outside this model, so the sweep skips every function with
@@ -498,6 +579,12 @@ write anything. Inline assembly and `llvm.*` intrinsics without a scalar
 evaluator are effects of the caller, so functions containing them are not
 proposed. The sweep reports these rows as `returning_calls`, apart from the
 call-free rows, and skips modules that mention `returns_twice`.
+
+A blank assembly template is the exception: it executes no instruction, so
+the search proposes functions whose only assembly is such a barrier. Over the
+emitted functions of the minimal build this adds 28 write exclusion and 61
+access order certificates, all accepted by the kernel. This replay also skipped
+the inventory identity check.
 
 A replay over the emitted functions of the minimal build had the kernel
 accept 4,315 write exclusion and 484 access order certificates. No batch
@@ -599,7 +686,8 @@ observation must match entry and control transfers. The invocation
 stack and resource observation must match entry and every machine step,
 including interference, by stuttering or following a projected move.
 Neither call resolution nor the local instruction receipts prove these
-bindings. Preemption balance remains open on the linked kernel.
+bindings for the Flow row. The [linked counter proof](#linked-preemption-counter-preservation)
+discharges a separate preserving case directly from executable bytes.
 
 ### Subsystem totals
 

@@ -7,9 +7,10 @@ the minimal bootable build below. The function checks use `1327b9f`.
 The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`. The linked row counts distinct
-address ranges in the final executable. Its denominator differs from the
-SSA and inline assembly inventories.
+function on `Klean.Llvm.Effect.Hardware.machine`. The linked rows count distinct
+function ranges, instruction addresses, interrupt flag updates or data slots in
+the final executable. These populations overlap and differ from the SSA and
+inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
@@ -20,7 +21,12 @@ SSA and inline assembly inventories.
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
-| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,774 | 2,774 | 2,774 |
+| [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
+| [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
+| [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
+| [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 912 | 912 | 912 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -42,23 +48,33 @@ The minimal `vmlinux` has SHA-256
 `b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`.
 Its 16,490 nonempty function symbols describe 16,435 distinct pairs of
 virtual address and size. Aliases at the same range count once. The
-[sweep](../solver/isa/linked.py) closed **1,833** complete straight-line
-ranges for sequential memory preservation.
-The disassembler supplied no complete candidate ending in a supported
-transfer for 9,154 ranges. Lean rejected another 5,448 candidates, including
-unsupported instructions and windows outside executable segments.
+[sweep](../solver/isa/linked.py) closed **2,774** ranges for sequential
+memory preservation through the first RET or unconditional direct JMP.
+This retains all 1,833 ranges from `a871cf8` and adds 364 straight-line
+ranges and 577 with conditional branches. Of the remaining 13,661 ranges,
+701 lacked a complete proposal ending in a supported transfer. Lean
+rejected 12,960 proposals, including unsupported instructions, unresolved
+conditional edges and windows outside executable segments.
 
-| Last instruction | Closed ranges | With work before the transfer, excluding ENDBR64 |
-| --- | ---: | ---: |
-| Near return | 747 | 607 |
-| Direct jump | 1,086 | 871 |
+| Replay path | Closed ranges |
+| --- | ---: |
+| Straight line ending in a near return | 1,021 |
+| Straight line ending in a direct jump | 1,176 |
+| Conditional control flow | 577 |
+
+Of the straight-line ranges, 881 returning and 961 jumping ranges contain
+work before the transfer beyond ENDBR64. The conditional ranges contain
+1,879 conditional jumps. Of these ranges, 178 contain a backward or
+self edge and 488 contain multiple RET or JMP instructions. These counts
+describe the decoded graph. A particular execution may visit only part of it.
 
 GNU `readelf` supplies the inventory and `objdump` proposes instruction
 lengths. Lean parses the ELF64 program headers with `Machine.Image`,
 requires one executable file-backed segment via `Jit.Elf.backed` and
 checks each window against loaded memory. The driver compares those bytes
-with the disassembly. The kernel
-checks each literal address, byte list and partition with `LinkedBlock.replay`.
+with the disassembly. The kernel checks each literal address, byte list
+and partition with `LinkedBlock.replay` or
+[`LinkedGraph.replay`](../solver/Solver/EndToEnd/LinkedGraph.lean).
 The file digest and symbol inventory are external provenance. The loader
 theorem applies to any parsed image with the recorded window.
 
@@ -66,16 +82,129 @@ Each proof starts a live CPU at that address with the window copied over
 arbitrary x86 memory. Data, stack and instruction fetches use that same
 store. A failed decode would allow arbitrary changes. The invariant
 excludes that case, and `ContractSatisfied` proves every step preserves
-the store and its flat byte projection. `ForwardSim` relates fetch to
-the fixed instruction sequence. Both reach the same final state after
-the recorded number of steps, including a possible terminal fault.
+the store and its flat byte projection. `ForwardSim` relates concrete
+fetches to the fixed instructions. Straight-line execution takes the
+recorded number of steps. For short and near Jcc, both the fall-through
+and the taken target must be instruction boundaries inside the range.
+Every finite execution has a matching graph trace. Every reachable
+nonterminal state can step, even on a cycle. Termination remains open.
 Each receipt has an empty residual list and passes the axiom audit.
 
-The scope ends at the transfer. In particular, the jump destination has
-no implied contract. This sequential result covers neither concurrent
-interference nor translation, runtime patching, boot reachability,
-successful return or source correspondence. No SSA or inline site
-receives credit from a matching name.
+The scope ends at the first RET or unconditional direct JMP, including
+a possible terminal fault. The destination has no implied contract.
+This sequential result excludes concurrent interference, translation,
+runtime patching, boot reachability, successful return and source
+correspondence. No SSA or inline site receives credit from a matching name.
+
+### Linked scalar port exchanges
+
+The same image has 337 distinct scalar IN or OUT addresses proposed by
+GNU objdump. Lean checked 319 executable windows, covering 88 inputs
+and 231 outputs. Of these, 202 use DX and 117 use an immediate port.
+The other 18 lie in a writable PT_LOAD without execute permission.
+They remain open pending evidence of the runtime mapping.
+
+[LinkedPort.replay](../solver/Solver/Certificate/LinkedPort.lean) checks
+the literal bytes at each address and their encoding. Its loader theorem
+applies to every matching ELF projection with relocations disjoint from
+executable text. Starting with a live kernel CPU at that address, a
+retirement is possible exactly when the selected register bank accepts
+the request through `Bus.issue`. The proof covers the visible event,
+accumulator update, instruction pointer, flags, memory preservation and
+validity of the bank and posted queue. It quantifies over register banks.
+A blocked request cannot retire. The result gives no device progress,
+physical output, fault handling, boot reachability or source binding
+guarantee. External device conformance remains a `deviceSpec` obligation.
+
+### Linked data slots and target execution
+
+The [pointer sweep](../solver/isa/pointers.py) scans every eight-byte aligned
+word in allocated, non-executable PROGBITS sections of the same fixed-address
+ELF. It proposes each distinct slot whose little-endian value matches a
+sized function entry. This finds 4,193 slots. Of these, 247 lack an
+executable file-backed destination window and two lack ENDBR64.
+
+For **3,944 slots at 2,953 distinct targets**, Lean checks the load map and
+bytes against a literal of the entire file. The [file reader](../solver/Solver/Certificate/LoadMap.lean)
+supplies a tree of numeric literals. Lean reduces individual reads through
+[Artifact](../solver/Solver/Binary/Artifact.lean) and checks the shared
+virtual-address loader. The slot load selects RIP in the same
+store that serves data, instruction fetch and stack reads. The first step
+must advance RIP by four and preserve the rest of the CPU and memory.
+A frame proof keeps the slot value fixed in every reachable state.
+
+For **912 of those slots at 651 targets**, Lean checks a defined function
+symbol, its executable section, entry address and exact extent in the file.
+A second proof runs the complete straight-line partition from the loaded
+target. The memory and slot contracts hold through 544 near returns and
+368 direct jumps. Of these,
+779 slots lead to work between ENDBR64 and the transfer. The remaining
+3,032 landing proofs give no credit for a complete body. The 651 targets
+already occur among the 1,833 ranges above.
+
+Candidate enumeration and alias names are external. A matching word may be data
+that no caller uses. The proof starts at the selected entry and covers
+sequential execution at link-time addresses. It establishes neither the
+dispatching call site nor runtime relocation, patching, hardware branch
+tracking, successful return or boot reachability.
+
+### Instruction fetch from physical memory
+
+The [translated replay](../solver/Solver/EndToEnd/TranslatedBlock.lean)
+closed all **1,833** ranges from the flat replay, covering 6,010 instruction
+spans and 23,283 bytes. Every range has distinct physical and virtual
+addresses. Two cross a 4 KiB boundary. The remaining 14,602 ranges lack a
+flat proof. The SHA-256 of `translated.jsonl` is
+`7b0f57abafea0234710c817980fb8a8f32cbaddcaeecbcd5d78260ae08529f9e`.
+
+Lean embeds the ELF file once as a balanced tree of natural number literals
+and checks the virtual and physical load maps. For each range it checks a function
+symbol in an allocated executable section, the exact extent, and the common
+file offset of the executable windows in both load maps.
+The disassembler supplies only proposed instruction boundaries.
+The external SHA-256 identifies the input file. Symbol names are labels.
+
+Each receipt constructs a byte-granular page table for that range and an
+empty TLB. It also covers every fixed page table and initial TLB whose
+effective translations reach the same physical bytes. Fetches use cached
+hits first, walk on misses and retain fills across instructions. A stale
+hit can change the fetched bytes. The contract excludes failed fetches,
+decode failures and writes through the terminal instruction. A forward
+simulation gives the same final ISA state as the lifted sequence. Admissible
+physical relocation writes outside the window preserve this result.
+
+Data and stack operands still use the total virtual ISA store. The result
+does not establish the boot-time page tables, execute permissions, data
+translation, successful return, concurrent safety or source correspondence.
+The two linked counts overlap and must not be added.
+
+### Interrupt admission across a linked flag update
+
+The [sweep](../solver/isa/shadow.py) found 301 CLI and 375 STI addresses
+in this image. Lean closed 277 CLI and 339 STI windows. Each window
+includes the next instruction. Of the 60 open proposals, 39 lacked a
+single executable file-backed segment and 21 needed other successor
+semantics, including locked operations and halt.
+
+GNU objdump proposes boundaries. The kernel checks the full ELF literal
+with `Binary.Artifact`, checks the executable mapping and both fetches,
+and lifts the successor with `Binary.BlockLift`. LLVM disassembly agreed
+on both instructions for every receipt. Each theorem starts a live CPU
+in kernel mode at the proposed address with an empty local service stack.
+
+CLI blocks maskable delivery. STI creates a one-instruction shadow only
+when IF was clear. If IF was already set, the controller may immediately
+deliver a selected request. During a blocked interval, every finite
+interleaving of controller steps and memory events preserving the next
+instruction leaves that CPU unchanged. Requests can still arrive. A
+pending request routed only to that CPU stays pending. After the next
+ordinary ISA step, the admission test again uses IF, routing, masks and
+priority without a shadow.
+
+This property uses link-time addresses and local ISA data. It does not
+establish instruction reachability from boot, data coherence, successful
+retirement on hardware, fault handling, runtime text patching, eventual
+delivery or software preemption balance. It gives no source-site credit.
 
 [Receipt.interleaved](../solver/Solver/EndToEnd/LinkedInterleave.lean)
 extends each of these receipts to interleaved execution. Between any two
@@ -393,17 +522,42 @@ python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUI
   --work-dir "$WORK/sweep" --lock "$LOCK"
 ```
 
-When `$BUILD/vmlinux` exists the sweep includes `linked` in its report.
-To replay just the linked property after building, use a fresh directory.
+When `$BUILD/vmlinux` exists the sweep includes `linked` and `linked_shadow`.
+To replay either property after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
 
-`linked.jsonl` records addresses, symbol aliases, widths, bytes, exit
-kinds and theorem names. Its SHA-256 is
-`9097df63b31d5016536946c1181b03e9a74365056f53cdd1383ff75ba6464fda`.
+`shadow.jsonl` records each checked address, operation and byte sequence.
+Its SHA-256 is
+`e61d1001e9ef960cc263cb6745f9823d4e9b0ee427fd256f1419abd780bc412f`.
+The shadow summary also records the digests of the input image,
+`spans.txt` and `ShadowReplay.lean`.
+
+`linked.jsonl` records addresses, symbol aliases, widths, bytes, replay
+paths and theorem names. Its SHA-256 is
+`559031fbbdaf94d511248e0c8ff3f8df31bae22cda044a3515f7328aa3512b60`.
 `summary.json` also records the digest of `LinkedReplay.lean`.
+The port results are in `ports.tiers` and `ports.rejected` under `linked`
+in the sweep. The standalone command writes these fields at the report
+root alongside the range results. It emits `PortReplay.lean` and
+`ports.jsonl` with receipt SHA-256
+`447830e43b5bd478c3bdb9f8d971de022df6357fb76059d5a71309a5e151b19f`.
+`pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `1b6e9bd4ce6dbb3dfde5fb4c54d6c6ffbf534a237d987c63606d9be11688c131`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
+
+The translated result is under `linked.translated` in the Linux sweep and
+`translated` in the standalone report. `translated.jsonl` adds physical
+addresses, file offsets and checked symbol slots. To repeat only the Lean
+checks with the original executable and generated files, run
+
+```sh
+DIR="$WORK/binary"
+LEANCC_ELF="$BUILD/vmlinux" lake env lean -DwarningAsError=true --root="$DIR" \
+  -o "$DIR/ElfData.olean" "$DIR/ElfData.lean"
+LEAN_PATH="$DIR" lake env lean -DwarningAsError=true "$DIR/TranslatedReplay.lean"
+```
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass
 `--pack usecases/linux/packs/resources.toml` for a separate resource

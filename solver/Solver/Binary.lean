@@ -1,3 +1,4 @@
+import Solver.Binary.Artifact
 import Solver.Binary.MemLoop
 import Solver.Binary.SyscallStub
 

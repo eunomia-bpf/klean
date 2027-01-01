@@ -46,6 +46,29 @@ inductive IcmpPred where
   | eq | ne | ult | ule | ugt | uge | slt | sle | sgt | sge
   deriving Repr, Inhabited, BEq
 
+/-- A comparison of pointers retains the allocation identity even though
+the byte offset has the same width as an i64. -/
+inductive IcmpType where
+  | int (bits : Bits)
+  | ptr
+  deriving Repr, Inhabited, BEq
+
+/-- Preserve integer-width syntax for existing SSA terms. -/
+instance (w : Nat) : OfNat IcmpType w := ⟨.int w⟩
+instance : Coe Nat IcmpType := ⟨.int⟩
+
+/-- Width used to read scalar literals. Registers retain their full words. -/
+@[simp] def IcmpType.bits : IcmpType → Nat
+  | .int w => w
+  | .ptr => 64
+
+instance : Coe IcmpType Nat := ⟨IcmpType.bits⟩
+
+/-- Normalize the zero-width fallback without rewriting integer literals
+inside SSA terms used by existing loop invariants. -/
+@[simp] theorem IcmpType.beq_zero (ty : IcmpType) :
+    (ty == 0) = (ty.bits == 0) := by cases ty <;> rfl
+
 /-- Integer binary operations with their optional flags. -/
 inductive BinOp where
   | add | sub | mul | and | or | xor | shl | lshr | ashr | udiv | sdiv | urem | srem
@@ -98,7 +121,7 @@ inductive Instr where
   | zext (fromBits toBits : Bits) (v : Val) (nneg : Bool := false)
   | sext (fromBits toBits : Bits) (v : Val)
   | trunc (fromBits toBits : Bits) (v : Val) (flags : Flags := {})
-  | icmp (pred : IcmpPred) (bits : Bits) (lhs rhs : Val)
+  | icmp (pred : IcmpPred) (ty : IcmpType) (lhs rhs : Val)
   | select (cond : Val) (ty : Ty) (t f : Val)
   | gep (elem : Ty) (base : Val) (steps : List GepStep)
   | load (elem : Ty) (ptr : Val) (align : Nat)

@@ -15,7 +15,8 @@ def scan (marked : List String) (term : Term) : Bool → List Stmt → Bool
     match st.body with
     | .load .. => !late && scan marked term late rest
     | .store .. => scan marked term true rest
-    | .call .. | .extram .. => false
+    | .call c => (scalarCall c).isSome && scan marked term late rest
+    | .extram .. => false
     | _ => scan marked term late rest
 
 def check (fn : Fn) (marked : List String) : Bool :=
@@ -90,8 +91,11 @@ private theorem progress {f : Frame} (addr : Resolve) (ok : Inv m late (.running
           | exact cont suffix.2 after _
           | exact cont suffix (fun _ => rfl) _
       · exact faultSafe _
+    rename_i external
     cases i <;> try exact faultSafe _
-    case call => simp [scan] at suffix
+    case call =>
+      simp only [scan, Bool.and_eq_true] at suffix
+      exact (external suffix.1).elim
     case load =>
       simp only [scan, Bool.and_eq_true, Bool.not_eq_true'] at suffix
       simp only

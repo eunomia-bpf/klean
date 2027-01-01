@@ -4,38 +4,84 @@ After building the project, run from the repository root.
 
 ```sh
 .lake/build/bin/klean-solve flow --reduced-product --work-dir tests/summary \
-    --json .lake/forward.json --emit-lean .lake/cutpoints
+    --shard-size 16 --json .lake/forward.json --emit-lean .lake/cutpoints
 python3 tests/summary/compare.py tests/summary .lake/forward.json
 python3 tests/summary/check.py
 ```
 
-Use a directory of extracted `.ll` files in place of `tests/summary` for
-both commands that take a directory. The input directory is the inventory.
-The comparison checks its file hashes and the hashes of closed SSA
-definitions, then replays the checkout's existing dispatch search for the
-same property with an empty residual list. The negative tests also check
-that a poisoned parallel copy cannot use a newly written register and that
-narrowing recovers a shift bound after widening.
+Use a directory of extracted `.ll` files in place of `tests/summary` to
+measure another inventory. By default the comparison replays the backward
+dispatch search. To compare two audited forward runs, save the earlier
+report and pass `--before earlier.json` to the comparison. Both reports
+must refer to the same files. The comparison checks input hashes, function
+identities and the emitted SSA hashes of closed functions.
 
-## Certificate and scope
+## Invariants and returns
 
-Each reachable incoming edge has a sparse map of defined registers, with
-optional inclusive word intervals. Unlisted registers may be poison.
-A missing edge represents bottom. The initial edge has an empty predecessor.
-Search widens on non-increasing edges in block order, then recomputes the
-image without widening. Lean needs only the resulting maps.
+Each incoming edge carries a sparse map of defined registers with optional
+inclusive word intervals. Unlisted registers may be poison. A missing edge
+represents bottom. The initial edge has an empty predecessor. Search widens
+on non-increasing edges in block order and then narrows. Lean checks the
+resulting maps. An empty cut list in a summary row instead asks Lean to
+check the parameter invariant at every block without a phi snapshot. This
+saves repeated edge lookups on large switches.
 
-Replay reads all leading phi operands from one predecessor snapshot. It
-reduces masks, signed ranges and packed pointer base plus displacement
-to unsigned bounds for subsequent transfers. A final unsigned less-than
-test against a literal can refine the taken edge. A load provides no
-definedness fact. Calls, unresolved layouts and unsupported terminators
-remain inconclusive.
+Leading phi operands read one predecessor snapshot. Replay reduces masks,
+signed ranges and packed pointer displacements to unsigned bounds and can
+refine the taken edge of an unsigned comparison. Arithmetic checks include
+shift counts, wrap flags, nonzero divisors and signed division overflow.
+An exact division needs more than a nonzero divisor and stays unsupported.
 
-Only audited proofs of `Dispatch.Verified fn false` count toward
-`ClosedForProperty`. They cover defined conditional branch and switch
-selectors on the emitted SSA hardware machine, for every reachable
-selected CPU state starting with one word per parameter. Functions
-without selectors receive no credit. Earlier faults, termination,
-memory safety and correspondence to linked bytes remain outside this
-property.
+Search first tries arbitrary external replies. When a selector needs a call
+result, the solver checks the scalar ABI, layout and linkage, then includes
+the actual definitions used by the proof. A flat effect name must resolve
+consistently across the included bodies. The report's `dependencies` are
+zero-based indices into `functions`. Each certificate digest covers the
+generated declaration and proof text, including the transitive table.
+
+A callee can establish a bound on every successful return even when one of
+its own selectors is unproved. Only a row checking its own selectors can
+earn dispatch credit. The recursive rule uses `Solver.CallGraph.bottomUp`.
+A lower rank supplies a complete proof. At the same rank only a strictly
+shorter execution can supply a result. A higher rank gives no value fact.
+
+## Scope of the count
+
+Each counted function contains a conditional branch or switch. An audited
+`Reduced.Certified` proof supplies both of the following results.
+
+* `Dispatch.Verified fn false` proves selector definedness on the emitted
+  SSA hardware machine for a selected CPU entering with word parameters.
+  This machine has no external call handler.
+* `Reduced.Prefix` additionally covers returning calls on the supplied
+  SSA table. A callee starts with arbitrary word arguments. Its actual
+  result crosses the 64-bit effect interface. Unknown calls admit any
+  reply, including poison. The `arbitrary_results` flag identifies proofs
+  containing scalar placeholders, inline assembly or indirect calls.
+  The prefix proof also permits these instructions to resume with an
+  arbitrary scalar result. It makes no claim about their implementation.
+
+Loads supply no definedness fact. A syntactic stack slot does not establish
+private block ownership, and a constant declaration does not constrain
+physical memory under arbitrary address bindings. The proofs allow earlier
+faults and do not establish termination, memory safety, link resolution,
+source correspondence or execution of linked bytes.
+
+The tests include a simultaneous phi swap, widening and narrowing, a
+three-body call chain, nonzero pointer returns, mutually recursive calls
+and stale certificates replayed against altered definitions.
+
+## Pointer comparisons
+
+The scalar evaluator compares packed block and byte offset for pointer
+equality. Within one block it uses the signed or unsigned 64-bit offset
+order. Across blocks the embedding supplies `Rt.ptrOrder`. The default
+`false` is one replay choice and gives no evidence about address order.
+The selector proof covers both outcomes. Only integer comparisons against
+a literal can tighten the taken edge's unsigned bound.
+
+Standalone replay assigns each global name a symbolic nonzero pointer.
+`Rt.globalAddr` can supply actual bindings, including aliases or a null
+weak reference. The forward checker treats a global as an arbitrary
+defined word. Unsupported pointer expressions, non-integral address
+spaces and explicitly non-64-bit pointer layouts remain open.

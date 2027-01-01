@@ -5,13 +5,15 @@ unreachable, absence from the register map means possibly poison. The
 checker independently evaluates every instruction, guard, and successor.
 """
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from io import StringIO
 import json
+import re
 from pathlib import Path
 
 import cache
+import scc_summary
 from summary import extract
 
 
@@ -33,16 +35,22 @@ class Span:
 
 
 WORD = Span()
+TOTAL_INTRINSIC = re.compile(r"llvm\.(fsh[lr]|[us]m(?:in|ax)|ctpop|bitreverse|bswap)\.i([1-9]\d*)")
 SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "ashr", "lshr",
           "udiv", "sdiv", "urem", "srem"}
 SUPPORTED = SCALAR | {"phi", "icmp", "zext", "sext", "trunc", "freeze",
-                      "select", "gep", "alloca", "load", "store"}
+                      "select", "gep", "alloca", "load", "store", "call",
+                      "call_asm", "extractvalue", "ptrtoint", "inttoptr",
+                      "insertvalue", "extractelement", "insertelement",
+                      "shufflevector", "bitcast", "fneg"}
 
 
 def read(env, value, width):
     if value.startswith("%"):
         return env.get(value)
-    if value.startswith("@") or value in ("false", "null", "zeroinitializer"):
+    if value.startswith("@"):
+        return WORD
+    if value in ("false", "null", "zeroinitializer"):
         return Span(0, 0)
     if value == "true":
         return Span(1, 1)
@@ -57,12 +65,27 @@ def binary(op, flags, width, left, right):
     if op == "and" and b.lo == b.hi:
         # Bits outside the possible-one mask vanish.
         return Span(0, min(a.hi, b.hi))
+    sign = 1 << (width - 1)
+    x, y = a.signed(width), b.signed(width)
     if op == "add" and a.hi + b.hi < 1 << width:
-        x, y = a.signed(width), b.signed(width)
-        sign = 1 << (width - 1)
         if not flags.get("nsw") or (-sign <= x.lo + y.lo and x.hi + y.hi < sign):
             return Span(a.lo + b.lo, a.hi + b.hi)
     wrap = flags.get("nsw") or flags.get("nuw")
+    if op == "sub" and (not flags.get("nuw") or b.hi <= a.lo):
+        if not flags.get("nsw") or (-sign <= x.lo - y.hi and x.hi - y.lo < sign):
+            return WORD
+    if op == "add" and not flags.get("nuw") and -sign <= x.lo + y.lo and x.hi + y.hi < sign:
+        return WORD
+    if op in ("udiv", "urem") and b.lo > 0 and (op == "urem" or not flags.get("exact")):
+        return WORD
+    if op in ("sdiv", "srem") and (op == "srem" or not flags.get("exact")):
+        if (y.lo > 0 or y.hi < 0) and (y.hi < -1 or y.lo > -1 or x.lo > -sign):
+            return WORD
+    if op == "mul" or (op == "shl" and b.hi < width):
+        upper = a.hi * (b.hi if op == "mul" else 1 << b.hi)
+        if upper < 1 << width and (not flags.get("nsw") or
+                (max(a.hi, upper) < sign and (op == "shl" or b.hi < sign))):
+            return WORD
     if op in ("add", "sub", "mul") and not wrap:
         return WORD
     if op in ("and", "xor") or (op == "or" and not flags.get("disjoint")):
@@ -80,20 +103,40 @@ def incoming(ins, pred, slot):
     return "poison"
 
 
-def evaluate(ins, env, snapshot, pred, slot):
+def evaluate(ins, env, snapshot, pred, slot, calls):
     op = ins["op"]
     flags = ins.get("flags", {})
+    if op == "icmp":
+        operands = extract.icmp_operands(ins)
+        width = int(extract.iw(ins["ty"]))
+        if operands and all(read(env, v, width) for v in operands):
+            return Span(0, 1)
+        return None
     w = int(extract.iw(ins.get("ty"), 32)) or 32
+    if op == "call" and "checked" not in ins:
+        name = ins["callee"]
+        if name in calls:
+            return calls[name].clip(64)
+        intrinsic = TOTAL_INTRINSIC.fullmatch(name or "")
+        if intrinsic:
+            width = int(intrinsic[2])
+            if (intrinsic[1] != "bswap" or width % 16 == 0) and all(
+                    read(env, arg, width) for arg in ins["args"]):
+                return WORD
+    if "pointer_bits" in ins:
+        src, dst = (int(extract.iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))
+        value = read(env, ins["v"], src)
+        return value and value.clip(src).clip(dst)
     if op == "phi":
         return read(snapshot, incoming(ins, pred, slot), int(extract.iw(ins["ty"])))
-    if op in SCALAR or op == "icmp":
+    if op in SCALAR:
         a, b = read(env, ins["lhs"], w), read(env, ins["rhs"], w)
         if a is None or b is None:
             return None
-        return Span(0, 1) if op == "icmp" else binary(op, flags, w, a, b)
+        return binary(op, flags, w, a, b)
     if op in ("alloca", "freeze"):
         return WORD
-    if op == "gep":
+    if op == "gep" and (ins.get("byte_offset", 0) is not None or "stride_bytes" in ins):
         base = read(env, ins["base"], 64)
         if base and all(read(env, v, 64) for _, v in ins["steps"]):
             if base.hi is not None and base.lo >> 64 == base.hi >> 64:
@@ -122,12 +165,12 @@ def successors(term):
     return [l.lstrip("%") for l in names + [l for _, l in term.get("cases", [])]]
 
 
-def transfer(body, pred, slot, snapshot, *, check=False):
+def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
     env = snapshot.copy()
     for ins in body[:-1]:
         name = ins.get("result")
         if name:
-            value = evaluate(ins, env, snapshot, pred, slot)
+            value = evaluate(ins, env, snapshot, pred, slot, calls)
             if value is None:
                 env.pop(name, None)
             else:
@@ -137,10 +180,14 @@ def transfer(body, pred, slot, snapshot, *, check=False):
     if check and term["op"] in ("cbr", "switch"):
         if not read(env, selector, 1 if term["op"] == "cbr" else 64):
             return None
+    if returns is not None and term["op"] == "ret":
+        width, values = returns
+        values.append(read(env, term["v"], width) if term["v"] else Span(0, 0))
     edges = [(l, env) for l in successors(term)]
     if term["op"] == "cbr" and len(body) > 1:
         test = body[-2]
-        if (test.get("pred") == "ult" and test["result"] == selector and
+        if (test.get("pred") == "ult" and test["ty"].startswith("i") and
+                test["result"] == selector and
                 test["lhs"] != selector and test["lhs"] in env and
                 test["rhs"].lstrip("-").isdigit()):
             w = int(extract.iw(test["ty"], 32)) or 32
@@ -161,6 +208,8 @@ def live_inputs(blocks):
     for label, body in blocks.items():
         for ins in body:
             uses = [ins.get(k) for k in ("lhs", "rhs", "v", "base", "cond")]
+            if ins["op"] == "call" and TOTAL_INTRINSIC.fullmatch(ins["callee"] or ""):
+                uses.extend(ins["args"])
             if ins["op"] == "select":
                 uses.extend((ins["t"], ins["f"]))
             uses.extend(v for _, v in ins.get("steps", []))
@@ -196,20 +245,20 @@ def join(a, b, thresholds=()):
     return merged
 
 
-def infer(fn):
+def infer(fn, calls=None, results=None, *, selectors=True):
+    calls = calls or {}
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
         return None
     thresholds = {0, 1}
     for body in blocks.values():
-        if not body or body[-1]["op"] not in ("ret", "br", "cbr", "switch"):
+        if not body or body[-1]["op"] not in ("ret", "br", "cbr", "switch", "unreachable"):
             return None
         if any(dst not in blocks for dst in successors(body[-1])):
             return None
         past_phi = False
         for ins in body[:-1]:
-            if (ins["op"] not in SUPPORTED or ins.get("byte_offset", 0) is None or
-                    (past_phi and ins["op"] == "phi")):
+            if ins["op"] not in SUPPORTED or (past_phi and ins["op"] == "phi"):
                 return None
             past_phi |= ins["op"] != "phi"
             width = int(extract.iw(ins.get("ty"), 32)) or 32
@@ -231,7 +280,7 @@ def infer(fn):
 
     def visit(key):
         pred, label = key
-        edges = transfer(blocks[label], pred, fn.get("entry_slot"), cuts[key])
+        edges = transfer(blocks[label], pred, fn.get("entry_slot"), cuts[key], calls)
         return [((label, dst), {k: env[k] for k in live[dst] if k in env})
                 for dst, env in edges]
 
@@ -263,16 +312,21 @@ def infer(fn):
         if image == cuts or iteration == len(blocks):
             break
         cuts = image
+    returns = (int(extract.iw(fn["ret"])), results) if results is not None else None
     for (pred, label), env in cuts.items():
-        if transfer(blocks[label], pred, fn.get("entry_slot"), env, check=True) is None:
+        if transfer(blocks[label], pred, fn.get("entry_slot"), env, calls,
+                    check=selectors, returns=returns) is None:
             return None
     return cuts
 
 
+def bound(s):
+    return "none" if s.hi is None else f"some ⟨{s.lo}, {s.hi}⟩"
+
+
 def certificate(cuts):
     def binding(name, s):
-        bound = "none" if s.hi is None else f"some ⟨{s.lo}, {s.hi}⟩"
-        return f"({json.dumps(name[1:])}, {bound})"
+        return f"({json.dumps(name[1:])}, {bound(s)})"
 
     rows = []
     for (p, l), env in sorted(cuts.items()):
@@ -284,6 +338,7 @@ def certificate(cuts):
 HEADER = """import Solver.Llvm.ReducedProduct
 open Klean.Llvm Solver.EndToEnd
 set_option maxRecDepth 100000
+set_option maxHeartbeats 0
 """
 
 
@@ -296,11 +351,182 @@ def declaration(fn):
     return code + "\n"
 
 
-def theorem(index, fn, code, proof):
-    name = f"Cut{index}.fn_{extract.lean_symbol(fn['name'])}"
-    return (f"namespace Cut{index}\n{code}end Cut{index}\n"
-            f"theorem cert_{index} : Dispatch.Verified {name} false :=\n"
-            f"  Reduced.verified (cs := {proof}) (by decide +kernel)\n")
+@dataclass(frozen=True)
+class Proposal:
+    cuts: dict
+    post: Span | None
+    dependencies: tuple
+
+
+def propose(fn, bindings, posts, *, selectors=True):
+    """A result bound must cover every reachable return, including phi alternatives."""
+    deps = {name: i for name, i in bindings.items() if posts.get(i) is not None}
+    if deps:
+        used = {ins["callee"] for _, _, ins in extract.instructions(fn)
+                if ins["op"] == "call" and ins.get("result")}
+        deps = {name: i for name, i in deps.items() if name in used}
+    results = []
+    cuts = infer(fn, {name: posts[i] for name, i in deps.items()}, results, selectors=selectors)
+    if cuts is None:
+        return None
+    post = None
+    if results and None not in results:
+        post = (WORD if any(s.hi is None for s in results) else
+                Span(min(s.lo for s in results), max(s.hi for s in results)))
+    return Proposal(cuts, post, tuple(sorted(deps.values())))
+
+
+def inventory(files):
+    units, functions, rows = {}, [], []
+    for path in files:
+        data = Path(path).read_bytes()
+        units[str(path)] = sha256(data).hexdigest()
+        text = data.decode()
+        parsed = list(extract.iter_functions(text))
+        rows.extend(scc_summary.scan_functions(str(path), text, parsed, set(), {}))
+        for fn in parsed:
+            fn["file"] = str(path)
+            del fn["body"], fn["header"]
+        functions.extend(parsed)
+    scc_summary.resolve(rows, {}, set())
+    bindings, graph = [], {}
+    for i, row in enumerate(rows):
+        names = {}
+        for site in row["sites"]:
+            if site["indirect"]:
+                continue
+            name = site["operand"][1:]
+            targets = site["targets"]
+            dst = targets[0] if len(targets) == 1 else None
+            # A name in an effect request carries no site index. Every
+            # occurrence must agree on the definition and scalar ABI.
+            names[name] = dst if names.get(name, dst) == dst else None
+        bindings.append(names)
+        graph[i] = sorted({j for j in names.values() if j is not None})
+    return units, functions, bindings, graph
+
+
+def analyze(functions, bindings, graph):
+    """Callee-first proposals. Start each recursive group at defined words.
+    Drop any member whose returns cannot establish its own hypothesis and
+    re-evaluate the other members without that result. Lean checks the final
+    simultaneous post-fixpoint on the supplied bodies."""
+    posts, plans, ranks = {}, {}, {}
+    for rank, group in enumerate(scc_summary.tarjan(graph)):
+        local = {}
+        for i in group:
+            ranks[i] = rank
+            local[i] = propose(functions[i], {}, {}, selectors=False)
+            posts[i] = WORD
+        while True:
+            removed = False
+            for i in group:
+                if posts[i] is None:
+                    continue
+                plan = local[i]
+                if plan and plan.post is None and graph[i]:
+                    plan = propose(functions[i], bindings[i], posts, selectors=False)
+                if not plan or plan.post is None:
+                    posts[i] = None
+                    removed = True
+                plans[i] = plan
+            if not removed:
+                break
+        for i in group:
+            if posts[i] is not None:
+                posts[i] = plans[i].post
+    return posts, plans, ranks
+
+
+def dispatch(i, functions, bindings, posts, plans):
+    """Prefer a proof robust to every external reply. Otherwise include
+    just the transitive definitions used for this invocation."""
+    fn = functions[i]
+    root = propose(fn, {}, {})
+    if root:
+        # No result summary is needed for the root. A shared parameter
+        # invariant handles switches with many destinations in linear space.
+        return compact(functions, {i: replace(root, post=None)})
+    if not any(posts.get(j) is not None for j in bindings[i].values()):
+        return None
+    root = propose(fn, bindings[i], posts)
+    if not root:
+        return None
+    # Recursive users of the root need the same return guarantee that
+    # was used during the simultaneous check.
+    selected = closure(i, replace(root, post=posts[i]), functions, bindings, plans)
+    return compact(functions, selected) if selected else None
+
+
+def closure(root, proposal, functions, bindings, plans):
+    """The emitted effect interface has a flat namespace. Never conflate
+    two translation-unit-local definitions in a transitive proof."""
+    names, todo, selected = {}, [root], {}
+    while todo:
+        i = todo.pop()
+        name = functions[i]["name"]
+        if name in names:
+            if names[name] != i:
+                return None
+            continue
+        names[name] = i
+        selected[i] = proposal if i == root else plans[i]
+        todo.extend(selected[i].dependencies)
+    for i in names.values():
+        for name, j in bindings[i].items():
+            if name in names and names[name] != j:
+                return None
+    return selected
+
+
+def uniform(fn, plan, calls, selectors):
+    """Try the same parameter invariant at every block, including dead ones.
+    A missing phi snapshot yields no facts. A shared proof must establish
+    the same result bound as the sparse proposal."""
+    params = dict.fromkeys(fn["pnames"], WORD)
+    values = []
+    returns = int(extract.iw(fn["ret"])), values
+    for _, body in fn["blocks"]:
+        edges = transfer(body, None, fn.get("entry_slot"), params, calls,
+                         check=selectors, returns=returns)
+        if edges is None or any(not params.keys() <= env.keys() for _, env in edges):
+            return False
+    post = plan.post
+    if post is None:
+        return True
+    return all(s and (post.hi is None or
+                      (s.hi is not None and post.lo <= s.lo and s.hi <= post.hi))
+               for s in values)
+
+
+def compact(functions, proposals):
+    result = {}
+    for pos, (i, plan) in enumerate(proposals.items()):
+        calls = {functions[j]["name"]: proposals[j].post for j in plan.dependencies}
+        shared = uniform(functions[i], plan, calls, pos == 0)
+        result[i] = replace(plan, cuts={}) if shared else plan
+    return result
+
+
+def table(index, functions, proposals, ranks):
+    chunks, rows = [], []
+    for pos, (i, plan) in enumerate(proposals.items()):
+        fn = functions[i]
+        ns = f"Cut{index}_{pos}"
+        name = f"{ns}.fn_{extract.lean_symbol(fn['name'])}"
+        post = f"some ({bound(plan.post)})" if plan.post else "none"
+        chunks.append(f"namespace {ns}\n{declaration(fn)}end {ns}\n"
+                      f"def {ns}.row : Reduced.Row := "
+                      f"⟨{name}, {certificate(plan.cuts)}, {ranks[i]}, {post}, {str(pos == 0).lower()}⟩\n")
+        rows.append(f"{ns}.row")
+    return "".join(chunks), rows
+
+
+def theorem(index, functions, proposals, ranks):
+    declarations, rows = table(index, functions, proposals, ranks)
+    return (declarations +
+            f"theorem cert_{index} : Reduced.Certified {rows[0]}.fn [{', '.join(rows)}] :=\n"
+            f"  Reduced.compose (by decide +kernel)\n")
 
 
 def solve(files, shard_size, report_path, output):
@@ -318,31 +544,32 @@ def solve(files, shard_size, report_path, output):
                 cache.AUDIT_IMPORT + code + cache.AUDIT.format(len(pending)))
         pending.clear()
 
-    units = {}
-    for path in files:
-        data = Path(path).read_bytes()
-        units[str(path)] = sha256(data).hexdigest()
-        for fn in extract.iter_functions(data.decode()):
-            row = dict(file=str(path), name=fn["name"], status="no selector")
-            rows.append(row)
-            if not any(i["op"] in ("cbr", "switch") for _, _, i in extract.instructions(fn)):
-                continue
-            cuts = infer(fn)
-            if cuts is None:
-                row.update(status="inconclusive")
-                continue
-            code, proof = declaration(fn), certificate(cuts)
-            pending.append(theorem(len(pending), fn, code, proof))
-            row.update(status="closed", ssa_sha256=sha256(code.encode()).hexdigest(),
-                       certificate_sha256=sha256(proof.encode()).hexdigest(), cuts=len(cuts))
-            if len(pending) == shard_size:
-                flush()
+    units, functions, bindings, graph = inventory(files)
+    posts, plans, ranks = analyze(functions, bindings, graph)
+    for i, fn in enumerate(functions):
+        row = dict(file=fn["file"], name=fn["name"], status="no selector")
+        rows.append(row)
+        if not any(ins["op"] in ("cbr", "switch") for _, _, ins in extract.instructions(fn)):
+            continue
+        selected = dispatch(i, functions, bindings, posts, plans)
+        if not selected:
+            row.update(status="inconclusive")
+            continue
+        code = theorem(len(pending), functions, selected, ranks)
+        pending.append(code)
+        row.update(status="closed", ssa_sha256=sha256(declaration(fn).encode()).hexdigest(),
+                   certificate_sha256=sha256(code.encode()).hexdigest(), cuts=len(selected[i].cuts),
+                   uses_summary=bool(selected[i].dependencies), dependencies=list(selected)[1:],
+                   arbitrary_results="Instr.extram" in code or "Callee.asm" in code or
+                                     "Callee.indirect" in code)
+        if len(pending) == shard_size:
+            flush()
     flush()
     count = sum(r["status"] == "closed" for r in rows)
     tiers = dict(Extracted=len(rows), LocallyCertified=count,
                  ConditionallyMachineVerified=count, ClosedForProperty=count)
     report = dict(property="defined branch and switch selectors", unit="emitted SSA function",
-                  theorem="Klean.Llvm.Reduced.verified", tiers=tiers, ir_sha256=units, functions=rows)
+                  theorem="Klean.Llvm.Reduced.compose", tiers=tiers, ir_sha256=units, functions=rows)
     if report_path:
         Path(report_path).write_text(json.dumps(report, indent=1))
     print(json.dumps(tiers))

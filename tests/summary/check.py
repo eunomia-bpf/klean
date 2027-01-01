@@ -59,5 +59,141 @@ def main():
     print(f"Rejected {len(chunks)-1} invalid certificates")
 
 
+def pointers():
+    """Replay the extracted comparisons, including the branches that consume them."""
+    chunks = [rp.HEADER]
+    checks = []
+
+    def branch(name, params, comparison, layout=""):
+        fn, = rp.extract.iter_functions(f"""{layout}
+@g = global i8 0
+@h = global i8 0
+define i32 @{name}({params}) {{
+entry:
+  %c = icmp {comparison}
+  br i1 %c, label %t, label %f
+t:
+  ret i32 1
+f:
+  ret i32 0
+}}
+""")
+        return fn
+
+    def compare(name, params, comparison):
+        fn = branch(name, params, comparison)
+        chunks.append(rp.declaration(fn))
+        cuts = rp.infer(fn)
+        assert cuts is not None
+        checks.append(f"Reduced.check fn_{name} {rp.certificate(cuts)} = true")
+        return rp.certificate(cuts)
+
+    null_cuts = compare("isnull", "ptr %p", "eq ptr %p, null")
+    compare("equal", "ptr %p, ptr %q", "eq ptr %p, %q")
+    compare("different", "ptr %p, ptr %q", "ne ptr %p, %q")
+    compare("global", "", "eq ptr @g, null")
+    compare("globals", "", "eq ptr @g, @h")
+    compare("less", "ptr %p, ptr %q", "ult ptr %p, %q")
+    compare("signedLess", "ptr %p", "slt ptr %p, null")
+    compare("literal", "ptr %p", "eq ptr %p, inttoptr (i32 -1 to ptr)")
+    compare("space", "ptr addrspace(3) %p", "eq ptr addrspace(3) %p, null")
+    compare("narrow", "i32 %x", "eq i32 %x, 0")
+    compare("wide", "i64 %x", "eq i64 %x, 0")
+    checks.extend([
+        'Dispatch.check fn_isnull [("entry", ["p"])] false = true',
+        'Dispatch.check fn_global [] false = true',
+        'runEntry fn_isnull 4 [0] = some 1',
+        'runEntry fn_isnull 4 [0xffff888100000000] = some 0',
+        'runEntry fn_isnull 4 [ptrOf 7 0] = some 0',
+        'runEntry fn_isnull 4 [ptrOf 7 0x100000000] = some 0',
+        'runEntry fn_equal 4 [ptrOf 7 16, ptrOf 9 16] = some 0',
+        'runEntry fn_equal 4 [ptrOf 7 16, ptrOf 7 16] = some 1',
+        'runEntry fn_different 4 [ptrOf 7 0, ptrOf 9 0] = some 1',
+        'runEntry fn_different 4 [ptrOf 7 0, ptrOf 7 0] = some 0',
+        'runEntry fn_global 4 [] = some 0',
+        'runEntry fn_global 4 [] {mem := Mem.empty, globalAddr := fun _ => 0} = some 1',
+        'runEntry fn_globals 4 [] = some 0',
+        'runEntry fn_globals 4 [] {mem := Mem.empty, globalAddr := fun _ => ptrOf 8 0} = some 1',
+        'runEntry fn_less 4 [ptrOf 7 0, ptrOf 7 0x100000000] = some 1',
+        'runEntry fn_signedLess 4 [0xffff888100000000] = some 1',
+        'runEntry fn_literal 4 [0xffffffff] = some 1',
+        'runEntry fn_space 4 [ptrOf 5 0] = some 0',
+        'runEntry fn_narrow 4 [0x100000000] = some 1',
+        'runEntry fn_wide 4 [ptrOf 7 0] = some 1',
+    ])
+    for bit in (0, 1):
+        checks.append('runEntry fn_less 4 [ptrOf 7 16, ptrOf 9 16] '
+                      f'{{mem := Mem.empty, ptrOrder := fun _ _ _ => {str(bool(bit)).lower()}}} = some {bit}')
+    for name, expression in (("badLeft", "eq ptr poison, null"), ("badRight", "ne ptr null, poison")):
+        fn = branch(name, "", expression)
+        assert rp.infer(fn) is None
+        chunks.append(rp.declaration(fn))
+        checks.append(f"runEntry fn_{name} 4 [] = none")
+    assert rp.read({}, "@g", 64) == rp.WORD
+    for fn in (branch("unsupported", "ptr %p", "eq ptr %p, getelementptr (i8, ptr @g, i64 8)"),
+               branch("layout", "ptr %p", "eq ptr %p, null", 'target datalayout = "e-p:32:32"'),
+               branch("nonintegral", "ptr addrspace(3) %p", "eq ptr addrspace(3) %p, null",
+                      'target datalayout = "e-p:64:64-ni:3"')):
+        assert rp.infer(fn) is None and "Instr.extram" in rp.declaration(fn)
+        chunks.append(rp.declaration(fn))
+        checks.append(f"Reduced.check fn_{fn['name']} {null_cuts} = false")
+        checks.append(f"runEntry fn_{fn['name']} 4 [0] = none")
+    for i, test in enumerate(checks):
+        chunks.append(f"theorem cert_{i} : {test} := by decide +kernel\n")
+    rp.cache.run_lean("".join(chunks), len(checks), rp.cache.MEMORY_MIB)
+    print(f"Checked {len(checks)} comparison regressions")
+
+
+def calls():
+    path = HERE / "calls.ll"
+    source = path.read_text()
+    _, functions, bindings, graph = rp.inventory([path])
+    posts, plans, ranks = rp.analyze(functions, bindings, graph)
+    names = {fn["name"]: i for i, fn in enumerate(functions)}
+    assert posts[names["choose_count"]] == rp.Span(0, 15)
+    assert posts[names["divisor"]] == rp.Span(2, 9)
+    assert ranks[names["even_step"]] == ranks[names["odd_step"]]
+    assert ranks[names["bounded"]] < ranks[names["choose_count"]]
+    assert posts[names["nonzero_address"]] == rp.Span(1, 32)
+    for name in ("divisor", "untrusted_response", "stack_read", "constant_read"):
+        assert rp.dispatch(names[name], functions, bindings, posts, plans) is None
+    chunks = [rp.HEADER]
+    rejected = 0
+
+    def replay(name, *mutations):
+        nonlocal rejected
+        index = len(chunks) - 1
+        root = names[name]
+        selected = rp.dispatch(root, functions, bindings, posts, plans)
+        assert selected
+        original = rp.theorem(index, functions, selected, ranks)
+        chunks.append(original)
+        for old, new in mutations:
+            changed = list(rp.extract.iter_functions(source.replace(old, new)))
+            # Replay exactly the old proposals against the changed bodies.
+            # Recomputing the cutpoints could hide a stale summary.
+            j = len(chunks) - 1
+            defs, refs = rp.table(j, changed, selected, ranks)
+            assert any(rp.declaration(functions[i]) != rp.declaration(changed[i]) for i in selected)
+            rows = ", ".join(refs)
+            chunks.append(defs + f"theorem cert_{j} : Reduced.checkTable [{rows}] = false "
+                          ":= by decide +kernel\n")
+            rejected += 1
+
+    replay("use_count", ("and i32 %x, 15", "and i32 %x, 31"),
+           ("i32 1, %k", "i32 65536, %k"),
+           ("sdiv i32 %shift, -3", "sdiv i32 %shift, -1"))
+    replay("recursive_client", ("ret i32 0", "ret i32 poison"))
+    replay("use_divisor", ("ret i32 9", "ret i32 0"),
+           ("udiv i32", "udiv exact i32"))
+    replay("use_address", ("i64 %base, 1", "i64 %base, 0"), ("i64 64, %offset", "i64 62, %offset"))
+    replay("unused_response", ("i32 %v, 2", "i32 %v, 1073741824"),
+           ("@llvm.umin.i32(i32 %x", "@llvm.umin.i32(i32 poison"))
+    rp.cache.run_lean("".join(chunks), len(chunks)-1, rp.cache.MEMORY_MIB)
+    print(f"Checked five call certificates and rejected {rejected} mutations")
+
+
 if __name__ == "__main__":
     main()
+    pointers()
+    calls()

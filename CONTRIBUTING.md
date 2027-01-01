@@ -62,8 +62,7 @@ When vendoring permissive-license code into `solver/Solver/ThirdParty/<Name>/`:
    lake build
    lake build klean-extract klean-solve klean
    lake env lean .klean/AxiomCheck.lean
-   lake env lean tests/flow/check.lean
-   lake env lean -DwarningAsError=true tests/boot/check.lean
+   python3 scripts/run_lean_tests.py
    ```
 
 ## Pull Request & Review Process

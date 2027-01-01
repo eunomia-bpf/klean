@@ -5,6 +5,15 @@ Usage: extract_asm_regions.py IMAGE [OBJECT ...] > regions.jsonl
        lake env lean --run tests/binary/check.lean IMAGE regions.jsonl > replay.lean
        lake env lean replay.lean
 
+For complete functions, add --functions to extraction. This inventories
+nonempty STT_FUNC ranges in linked .text, counting aliases once. Before
+IMAGE on the Lean command line, use --whole for local control flow or
+--direction for the direction flag. With DF clear on entry, the latter
+checks that DF stays clear except at a repeat followed by CLD or at CLD
+itself. It places no restriction on the destination of an indirect call.
+Run either mode separately on the object manifest to include unsized code.
+Only count receipts after the emitted file passes Lean.
+
 With ET_REL inputs after IMAGE, map each object's text section through its
 defined symbols, including zero-size aliases. Check non-relocated bytes and
 always use the linked bytes for replay. Without objects, scan .text directly.
@@ -44,6 +53,7 @@ class Elf:
             raise ValueError(f"{path}: .text is not allocated executable data")
         self.text = self.section(self.index)
         self.symbols = defaultdict(set)
+        self.functions = defaultdict(set)
         for i, s in enumerate(self.sections):
             if s[1] not in (2, 11):
                 continue
@@ -52,7 +62,10 @@ class Elf:
             if s[9] != 24 or len(table) % 24:
                 raise ValueError(f"{path}: invalid symbol table")
             for pos in range(0, len(table), 24):
-                name, info, _, idx, value, _ = unpack_from("<IBBHQQ", table, pos)
+                name, info, _, idx, value, size = unpack_from("<IBBHQQ", table, pos)
+                if idx == self.index and info & 15 == 2 and size and self.kind != 1:
+                    label = strings[name:strings.index(0, name)]
+                    self.functions[value, size].add((label, i, pos // 24))
                 # A linker can give hidden definitions local binding.
                 if idx == self.index and name and (self.kind != 1 or info >> 4 in (1, 2)):
                     self.symbols[strings[name:strings.index(0, name)]].add(value)
@@ -110,15 +123,35 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
     parser.add_argument("objects", type=Path, nargs="*")
+    parser.add_argument("--functions", action="store_true",
+                        help="emit distinct sized function ranges in linked .text")
     args = parser.parse_args()
     image = Elf(args.image)
+    if args.functions and (args.objects or not image.functions):
+        parser.error("--functions requires one linked image with sized functions")
     cuts = image.boundaries()
     digest = sha256(image.data).hexdigest()
     print(f"image sha256 {digest}", file=sys.stderr)
     failures = 0
-    for path in args.objects or [args.image]:
+    if args.functions:
+        print(f"Extracted={len(image.functions)} distinct function ranges", file=sys.stderr)
+    items = sorted(image.functions) if args.functions else args.objects or [args.image]
+    for item in items:
+        symbol = None
+        name = args.image.name
         try:
-            if args.objects:
+            if args.functions:
+                pc, size = item
+                label, table, slot = min(image.functions[item])
+                name = label.decode(errors="replace")
+                symbol = [table, slot]
+                start = pc - image.base
+                if start < 0 or start + size > len(image.text):
+                    raise ValueError("function outside linked text")
+                data = image.text[start:start + size]
+            elif args.objects:
+                path = item
+                name = path.name
                 obj = Elf(path)
                 if not obj.text:
                     print(f"{path.name}: empty text", file=sys.stderr)
@@ -134,11 +167,11 @@ def main():
                     raise ValueError(f"missing or invalid cut at {pc + off:#x}")
                 chunks.append(list(data[off:off + length]))
                 off += length
-            print(json.dumps(dict(name=path.name, pc=pc, chunks=chunks,
+            print(json.dumps(dict(name=name, pc=pc, size=len(data), symbol=symbol, chunks=chunks,
                                   offset=image.sections[image.index][4] + pc - image.base,
                                   linked=image.kind != 1, sha256=digest)))
         except ValueError as error:
-            print(f"{path.name}: {error}", file=sys.stderr)
+            print(f"{name}: {error}", file=sys.stderr)
             failures += 1
     return int(bool(failures))
 

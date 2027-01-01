@@ -10,6 +10,7 @@ import re
 from urllib.parse import quote
 
 import cache
+from forward import intrinsic
 from summary import extract
 
 PROPERTIES = {
@@ -30,16 +31,17 @@ def read_only_candidate(fn):
     terms = {"ret", "br", "cbr", "switch", "unreachable"}
     blocks = fn["blocks"]
     return (bool(blocks) and blocks[0][0] == "entry" and
-            all(ins and ins[-1]["op"] in terms and all(i["op"] in SCALAR for i in ins[:-1])
+            all(ins and ins[-1]["op"] in terms and
+                all(i["op"] in SCALAR or intrinsic(i) for i in ins[:-1])
                 for _, ins in blocks))
 
 
 def step_plan(fn):
-    """Propose longest-path budgets for complete, call-free scalar CFGs."""
+    """Propose longest-path budgets for scalar CFGs without external calls."""
     body = SCALAR | {"store"}
     graph, lengths = {}, {}
     for label, ins in fn["blocks"]:
-        if label in graph or not ins or any(i["op"] not in body for i in ins[:-1]):
+        if label in graph or not ins or any(i["op"] not in body and not intrinsic(i) for i in ins[:-1]):
             return None
         last = ins[-1]
         op = last["op"]
@@ -132,7 +134,7 @@ def access_plan(fn):
         stored = False
         for ins in body[:-1]:
             op = ins["op"]
-            if op in ("call", "call_asm", "extram", "invoke", "callbr"):
+            if op in ("call", "call_asm", "extram", "invoke", "callbr") and not intrinsic(ins):
                 return None
             if op == "load":
                 if stored:

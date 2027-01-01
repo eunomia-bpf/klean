@@ -621,6 +621,59 @@ record reg=$0, kind=3
             self.assertEqual(edge["return_path"], "external")
             self.assertEqual(edge["handler"], "external")
 
+    def test_syscall_number(self):
+        a, b = extract("""%a = call i64 asm sideeffect "syscall", "={ax},{ax},{di},~{rcx},~{r11}"(i64 1, ptr %p)
+  %b = call i64 asm "syscall", "={rax},{si},{rax},~{rcx},~{r11}"(i32 %v, i64 %a)""")
+        good = [a, b, dict(a, operands=["i64 2", "ptr %p"])]
+        bad = [dict(a, operands=[value, "ptr %p"]) for value in
+               ("ptr %p", "i32 %v", "i64 undef", "i64 poison", "i64 noundef poison", "i64 ")]
+        for before, after in (("={ax}", "=&{ax}"), ("={ax}", "=r"), ("{di}", "0"),
+                              ("{di}", "{rax}"), ("{di}", "{r11}"), ("{di}", "{rcx}"),
+                              (",{ax},", ",r,"), (",{ax},", ",{eax},")):
+            bad.append(dict(a, constraints=a["constraints"].replace(before, after)))
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, good + bad), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["platform_obligations"], {"syscall": len(good)})
+            self.assertEqual(report["residual_debt"], {"MissingPrivilegeSemantics": len(bad)})
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            self.assertEqual(report["MissingBinaryBinding"], len(index))
+            self.assertEqual(len(report["instructions"]), 1)
+            proofs = []
+            for row, slot in zip(index[:3], [0, 1, 0], strict=True):
+                self.assertEqual(row["category"], "x86System")
+                self.assertNotIn("machine_effect", row)
+                edge, = row["cfg"]
+                self.assertEqual(edge["number_operand"], slot)
+                for key in ("register_binding", "exception_delivery", "handler", "return_path"):
+                    self.assertEqual(edge[key], "external")
+                proofs.append(edge["number_certificate"])
+            self.assertEqual(proofs[0], proofs[2])
+            self.assertNotEqual(proofs[0], proofs[1])
+
+            # Replay the same instruction with a wrong number slot.
+            (ops, _), = D.project(b, D.lower(b))
+            wrong = work / "WrongSlot.lean"
+            wrong.write_text(D.PRELUDE + D.certificate(ops[0], bytes.fromhex("0f05"), "entry") +
+                             D.syscall_certificate(D.syscall_shape(b), 0, "entry", "wrong"))
+            run = subprocess.run(["lake", "env", "lean", wrong], cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(run.returncode, 0)
+            self.assertIn("decide", run.stdout)
+
+            # The public result pins the encoding even without the generating proof.
+            check = work / "Encoding.lean"
+            check.write_text(D.PRELUDE + """
+open Solver.Isa.Syscall in
+example (l : Layout) (n : Nat) : ¬ Numbered l n [0x90] := by
+  intro h
+  have impossible : Direction.enter.bytes ≠ [0x90] := by decide +kernel
+  exact impossible h.1
+""")
+            subprocess.run(["lake", "env", "lean", check], cwd=ROOT, check=True)
+
     def test_privilege_paths(self):
         save, invalidate = extract(r"""%f = call i64 asm sideeffect "# flags\0Apushf ; pop $0", "=r,~{memory}"()
   call void asm sideeffect "invlpg ($0)", "r,~{memory}"(ptr %p)""")

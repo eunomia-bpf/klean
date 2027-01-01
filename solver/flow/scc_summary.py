@@ -383,6 +383,7 @@ class MemoryInput:
 def memory_input(fn, row):
     """Retain the order of accesses and imports, including across joins."""
     import forward
+    from reduced_product import TOTAL_INTRINSIC
 
     if "Val.undef" in row["body"][0]:
         return None
@@ -405,7 +406,8 @@ def memory_input(fn, row):
                     results[sites[b, i]] = ins["result"]
             elif ins["op"] == "ret" and ins["v"] is not None:
                 returns.append(ins["v"])
-            elif ins.get("result") and ins["op"] in scalar_ops:
+            elif ins.get("result") and (ins["op"] in scalar_ops or
+                    (forward.intrinsic(ins) and TOTAL_INTRINSIC.fullmatch(ins["callee"]))):
                 definitions.append(ins)
     leaves = forward.solve(fn) if not sites and "store" in direct else {}
     params = {v for v in fn["pnames"] if v.startswith("%")}
@@ -434,7 +436,14 @@ def payload_group(rows, members, inputs, checked, footprint):
             while True:
                 size = len(keys)
                 for ins in facts.definitions:
-                    if ins["result"] not in keys and forward.produces(keys, ins):
+                    if ins["result"] in keys:
+                        continue
+                    if ins["op"] == "call":
+                        # Only word-preserving internal calls enter definitions.
+                        defined = all(forward.known(keys, arg) for arg in ins["args"])
+                    else:
+                        defined = forward.produces(keys, ins)
+                    if defined:
                         keys.add(ins["result"])
                 if len(keys) == size:
                     break
@@ -1155,6 +1164,9 @@ def main():
                ROOT / "solver/Solver/Llvm/Semantics.lean",
                *sorted((ROOT / "solver/Solver/Core").glob("*.lean")),
                *sorted((ROOT / "solver/Solver/CallGraph").glob("*.lean"))]
+    if args.memory:
+        import reduced_product
+        sources.append(reduced_product.__file__)
     if args.pack:
         sources.append(args.pack)
     version = digest([VERSION, fingerprint(sources), args.memory, sorted(args.owned), sorted(args.require_frame)])

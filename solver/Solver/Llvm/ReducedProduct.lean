@@ -696,9 +696,7 @@ theorem signExtend_sound {b : Bound} (h : fit x b) (fw tw : Nat) :
     refine ⟨⟨Nat.zero_le _, Nat.le_sub_one_of_lt lt⟩, ?_⟩
     simp [Constraint.has, lt, signedOf, dst, h.1, h.2]
 
-def totalScalar : ScalarOp → Bool
-  | .count .population | .reverse _ | .limit .. | .funnelShift _ | .saturate .. => true
-  | _ => false
+abbrev totalScalar := ScalarOp.preservesWords
 
 /-- Unsigned minimum and maximum are monotone in both masked operands. -/
 def Span.limit (high : Bool) (a b : Span) : Span :=
@@ -902,33 +900,6 @@ private theorem scalarArgs (h : Holds r e) (vs : List Val)
     obtain ⟨xs, hs⟩ := ih rest
     exact ⟨x :: xs, by simp [List.mapM_cons, hx, hs]⟩
 
-private theorem scalarResult {op : ScalarOp} {xs : List Word} {v : Scalar}
-    (known : totalScalar op = true) (run : op.eval w (xs.map Scalar.word) = some v) :
-    ∃ x, v = .word x := by
-  cases op with
-  | count k =>
-    cases k <;> try contradiction
-    match xs with
-    | [x] => cases run; exact ⟨_, rfl⟩
-    | [] | _ :: _ :: _ => contradiction
-  | reverse k =>
-    match xs with
-    | [x] => cases run; exact ⟨_, rfl⟩
-    | [] | _ :: _ :: _ => contradiction
-  | limit =>
-    match xs with
-    | [x,y] => cases run; exact ⟨_, rfl⟩
-    | [] | [_] | _ :: _ :: _ :: _ => contradiction
-  | funnelShift =>
-    match xs with
-    | [x,y,z] => cases run; exact ⟨_, rfl⟩
-    | [] | [_] | [_,_] | _ :: _ :: _ :: _ :: _ => contradiction
-  | abs => contradiction
-  | saturate =>
-    match xs with
-    | [x,y] => cases run; exact ⟨_, rfl⟩
-    | [] | [_] | _ :: _ :: _ :: _ => contradiction
-
 theorem scalarTransfer_sound {op : ScalarOp} {args : List Val} {xs : List Scalar}
     {v : Scalar} {b : Bound} (h : Holds r e) (fact : scalarTransfer e w op args = some b)
     (inputs : args.mapM (evalScalar r w) = some xs) (run : op.eval w xs = some v) :
@@ -949,7 +920,7 @@ theorem scalarTransfer_sound {op : ScalarOp} {args : List Val} {xs : List Scalar
     obtain ⟨ys, hy⟩ := scalarArgs (w := w) h args (by simpa [Option.isSome_iff_ne_none] using reads)
     rw [hy] at inputs
     cases inputs
-    obtain ⟨x, rfl⟩ := scalarResult known run
+    obtain ⟨x, rfl⟩ := ScalarOp.word_of_eval known run
     exact ⟨x, rfl, trivial⟩
 
 private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) :

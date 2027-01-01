@@ -689,6 +689,7 @@ open Lean
     ``Klean.Llvm.OverflowOp.recover,
     ``Klean.Llvm.Effect.next_checked,
     ``Klean.Llvm.ScalarOp.propagate,
+    ``Klean.Llvm.ScalarOp.word_of_eval,
     ``Klean.Llvm.ScalarOp.abs_poison,
     ``Klean.Llvm.Effect.next_scalar,
     ``Solver.Machine.Bus.read_iff,
@@ -1548,6 +1549,7 @@ run_meta do
     ``Solver.CallGraph.Memory.verified,
     ``Solver.CallGraph.Memory.discharge,
     ``Solver.CallGraph.Payload.combine,
+    ``Solver.CallGraph.Payload.scalarDefined,
     ``Solver.CallGraph.Payload.verified,
     ``Solver.CallGraph.Payload.discharge]
   let bad := Klean.badAxiomsOf env cs

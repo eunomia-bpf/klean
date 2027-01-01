@@ -32,9 +32,14 @@ klean-solve flow calls --work-dir <ir> --json calls.json
 
 Each closed function reaches a return for all arguments of its declared
 widths, and every direct call runs the body of another closed function of the
-same translation unit (`Solver.Llvm.Symbolic.Closed`). No contract or pack is
-read. Loops, `switch`, recursion, indirect or external calls, memory access,
-assembly and operations which can trap or produce poison stay open. The result
+same program (`Solver.Llvm.Symbolic.Closed`). No contract or pack is
+read. Loops, recursion, indirect or undefined calls, memory access,
+assembly and operations which can trap or produce poison stay open. 
+A program is one translation unit. `--link` also treats the snapshot as one
+link image and imports the only non-local, non-replaceable definition of a
+called name. A caller which would need two definitions of one name stays open.
+The kernel does not check this binding, so functions which rely on it count as
+`ConditionallyMachineVerified`, not `ClosedForProperty`. The result
 is about emitted SSA, not linked bytes, and a call is one atomic step of the
 SSA machine.
 

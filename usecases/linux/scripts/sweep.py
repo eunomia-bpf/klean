@@ -4,7 +4,9 @@ import argparse
 import fcntl
 import sys
 from collections import Counter
-from hashlib import sha256
+from graphlib import CycleError, TopologicalSorter
+from hashlib import sha1, sha256
+from io import StringIO
 import json
 from pathlib import Path
 from sys import executable
@@ -276,6 +278,7 @@ def scoped_tiers(groups, extract):
                              memory_clobbers_by_category=data["clobbers"],
                              locked_by_category=data["locked"],
                              locked_kinds=data["locked_kinds"],
+                             step_bounds=step_tiers(funcs.total(), data.get("bounded", 0)),
                              functions=local_tiers(funcs.total(), funcs["candidate"]),
                              assembly=local_tiers(sites.total(), sites.total() - sites["PrivAsmTCB"]
                                                  - sites["emptyMemoryClobber"]))
@@ -284,6 +287,109 @@ def scoped_tiers(groups, extract):
     if sum(g["units"] for g in results.values()) != extract["tus_parsed"]:
         raise ValueError("incomplete compilation unit partition")
     return results
+
+
+def step_plan(fn):
+    """Propose longest-path budgets for complete, call-free scalar CFGs."""
+    body = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv",
+            "urem", "srem", "icmp", "select", "zext", "sext", "trunc", "gep", "load", "store",
+            "alloca", "phi", "freeze"}
+    graph, lengths = {}, {}
+    for label, ins in fn["blocks"]:
+        if label in graph or not ins or any(i["op"] not in body for i in ins[:-1]):
+            return None
+        last = ins[-1]
+        op = last["op"]
+        lengths[label] = len(ins)
+        if op == "br":
+            targets = [last["target"]]
+        elif op == "cbr":
+            targets = [last["t"], last["f"]]
+        elif op == "switch":
+            targets = [last["default"], *(t for _, t in last["cases"])]
+            # emit_block inserts a truncation before narrow register switches.
+            if int(last["ty"][1:]) < 64 and last["v"].startswith("%"):
+                lengths[label] += 1
+        elif op in ("ret", "unreachable"):
+            targets = []
+        else:
+            return None
+        graph[label] = [t.lstrip("%") for t in targets]
+    if "entry" not in graph:
+        return None
+    ranks, costs = {}, {}
+    try:
+        for label in TopologicalSorter(graph).static_order():
+            if label not in graph:
+                return None
+            tail = max((costs[t] for t in graph[label]), default=0)
+            if tail:
+                ranks[label] = tail
+            costs[label] = lengths[label] + tail
+    except CycleError:
+        return None
+    return ranks, costs["entry"]
+
+
+def step_tiers(total, closed):
+    return dict(Extracted=total, LocallyCertified=closed,
+                ConditionallyMachineVerified=closed, ClosedForProperty=closed)
+
+
+def step_replay(work, build, pack, lock, extract, units):
+    """Only audited theorems about emitted SSA definitions earn a step bound."""
+    llvm = flow_summary.extract
+    pending = extract["function_hashes"].copy()
+    rules = flow_summary.load_pack(pack)
+    receipts = work / "step-bounds.jsonl"
+
+    def candidates():
+        for unit, path in flow_cache.inputs(work / "ir", build):
+            for fn in llvm.iter_functions(path.read_text(), asm_rules=rules):
+                key = quote(fn["name"], safe="$") + "@" + unit
+                if pending.pop(key, None) != sha1(llvm.canon_fn(fn).encode()).hexdigest()[:16]:
+                    raise ValueError("step bound input mismatch: " + key)
+                plan = step_plan(fn)
+                if plan is None:
+                    continue
+                out = StringIO()
+                llvm.emit_lean_fn(out, fn)
+                definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
+                if not marker or any(llvm.asm_sites(fn)):
+                    raise ValueError("unexpected assembly in step bound: " + key)
+                ranks, limit = plan
+                yield unit, fn["name"], definition, ranks, limit
+
+    header = ("import Solver.EndToEnd.StepBound\nopen Klean.Llvm Solver.EndToEnd.StepBound\n"
+              "set_option maxRecDepth 100000\n")
+    closed = 0
+    with lock.open("a") as guard, receipts.open("w") as stream:
+        for batch in flow_cache.shards(candidates(), 64):
+            code = [header]
+            for i, (_, name, definition, ranks, limit) in enumerate(batch):
+                table = ", ".join(f"({json.dumps(k)}, {v})" for k, v in ranks.items())
+                code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n"
+                            f"theorem cert_{i} : Verified Input{i}.fn_{llvm.lean_symbol(name)} "
+                            f"[{table}] {limit} := verified (by decide +kernel)\n")
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            try:
+                flow_cache.run_lean("".join(code), len(batch), flow_cache.MEMORY_MIB)
+            finally:
+                fcntl.flock(guard, fcntl.LOCK_UN)
+            for unit, name, definition, ranks, limit in batch:
+                group = units[unit]
+                group["bounded"] = group.get("bounded", 0) + 1
+                closed += 1
+                print(json.dumps(dict(unit=unit, name=name, ranks=ranks, limit=limit,
+                                      definition_sha256=sha256(definition.encode()).hexdigest())),
+                      file=stream)
+    if pending:
+        raise ValueError("incomplete step bound replay")
+    return dict(property="upper bound on steps by the executing LLVM CPU",
+                unit="emitted SSA function", theorem="Solver.EndToEnd.StepBound.verified",
+                machine="Klean.Llvm.Effect.Hardware.machine", residual=[],
+                tiers=step_tiers(extract["functions_extracted"], closed),
+                receipts_sha256=digest(receipts))
 
 
 def atomic_counts(extract):
@@ -379,6 +485,7 @@ def main():
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")
     extract = json.loads((work / "extract.json").read_text())
+    bounds = step_replay(work, build, pack, args.lock, extract, units)
     driver = transaction(src, build, work, args.driver_pack.resolve()) if args.driver_pack else None
     asm = json.loads((work / "asm.json").read_text())
     if revision != subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip():
@@ -386,7 +493,7 @@ def main():
     if before != {str(p): digest(p) for p in inputs}:
         raise ValueError("build or rules changed during replay")
     report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
-                  graph_sha256=graph_digest,
+                  graph_sha256=graph_digest, step_bounds=bounds,
                   tiers=coverage(work, extract, *runs, units, verified),
                   flow_machine=dict(theorem="Solver.EndToEnd.Flow.verified",
                                     property="block resource balance and exclusions",
@@ -404,6 +511,9 @@ def main():
     for tier, total in report["tiers"].items():
         if sum(scope["functions"][tier] for scope in report["scopes"].values()) != total:
             raise ValueError(f"subsystem function totals disagree for {tier}")
+    for tier, total in bounds["tiers"].items():
+        if sum(scope["step_bounds"][tier] for scope in report["scopes"].values()) != total:
+            raise ValueError(f"subsystem step bound totals disagree for {tier}")
     report["ir"] = check_snapshot(work, original, extract)
     check_partitions(report)
     check_locked(report, extract)

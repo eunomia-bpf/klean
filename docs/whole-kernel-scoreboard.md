@@ -27,7 +27,7 @@ inline assembly inventories.
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](#linked-inline-segment-loads), inline assembly sites | 22,069 | 21,730 | 15,818 | 428 |
-| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
+| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,175 | 3,175 | 3,175 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes | 16,435 | 1,853 | 1,853 | 1,853 |
@@ -77,6 +77,14 @@ Of the remaining 13,382 ranges, 512 lacked a complete proposal ending in a
 supported transfer. Lean rejected 12,870 proposals, including unsupported
 instructions, unresolved conditional edges and windows outside executable
 segments.
+
+Admitting near indirect JMP and immediate-number memory BT raises the
+sequential count to **3,175** of 16,435: 122 ranges are added and none is
+lost, against 3,053 from the previous decoder on the same image. Of the 122,
+38 are straight-line. The indirect jump's destination has no contract. In the
+new total, 406 ranges lack a complete proposal and Lean rejects 12,854
+proposals. The paragraph above and the other linked rows record earlier runs
+and were not re-measured.
 
 | Replay path | Closed ranges |
 | --- | ---: |

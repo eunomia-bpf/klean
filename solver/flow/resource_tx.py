@@ -5,7 +5,9 @@ A declarative pack names the actions: `acquire` adds one to a counter,
 allowed. Other constant additions to a global counter declared by the pack
 are weighted actions; any other uncovered write to it leaves no summary. For every function the search proposes an entry requirement, a peak,
 the alternative net changes and the net heights of each block. Lean checks
-all of them on the projected call graph (`Solver.Resource.check`).
+all of them on the projected call graph (`Solver.Resource.check`). Where the
+control-flow graph alone gives no bounded height, or several net changes,
+blocks are first split on zero/nonzero values (`path_facts`).
 
 Indirect calls, unmatched assembly and functions without a definition in the
 snapshot are assumed not to change the counter. That assumption and the
@@ -24,6 +26,7 @@ import re
 import subprocess
 import sys
 
+import path_facts
 import summary
 from summary import extract, flow
 from scc_summary import tarjan
@@ -99,7 +102,8 @@ def scan(unit, path, rules, resource, flags=0):
             row["reason"] = "unsupported control flow"
             yield row
             continue
-        blocks = []
+        blocks, code = [], []
+        facts = path_facts.Function(fn)
         for _, block in fn["blocks"]:
             term = block[-1] if block else {}
             op = term.get("op")
@@ -112,13 +116,22 @@ def scan(unit, path, rules, resource, flags=0):
                     or any(i["op"] in ("extram", "invoke") for i in block)):
                 row["reason"] = "unsupported control flow"
                 break
-            acts = []
+            acts, steps = [], []
             for ins in block:
+                if ins["op"] in path_facts.EVALUATED or path_facts.is_expect(ins):
+                    if ins.get("result"):
+                        steps.append(("def", ins))
+                    continue
+                # Any other result is unknown, including on a repeated visit.
+                if ins["op"] != "phi" and ins.get("result") and ins["op"] not in ("call", "callbr"):
+                    steps.append(("value", ins["result"]))
+                before = len(acts)
                 if "site" in ins:
                     selector = extract.asm_selector(ins["site"])
                 elif ins["op"] in ("call", "callbr"):
                     if ins["indirect"]:
                         row["open"] = True
+                        steps.append(("value", ins.get("result")))
                         continue
                     selector = ("calls", ins["callee"])
                 else:
@@ -141,13 +154,20 @@ def scan(unit, path, rules, resource, flags=0):
                         row["open"] = True
                 else:
                     acts.append(("call", ins["callee"]))
+                # Keep each action in order with the value it defines.
+                if ins["op"] in ("call", "callbr"):
+                    steps.append(("value", ins.get("result")))
+                for act in acts[before:]:
+                    result = ins.get("result") if act[0] == "call" else None
+                    steps.append(("act", (act, result)))
             if row["reason"]:
                 break
             blocks.append(dict(acts=acts, succ=[], ret=op == "ret"))
+            code.append(steps)
         if not row["reason"]:
             for src, dst in cfg["edges"]:
                 blocks[src]["succ"].append(dst)
-            row["blocks"] = blocks
+            row["blocks"], row["code"], row["facts"] = blocks, code, facts
         yield row
 
 
@@ -164,17 +184,19 @@ def resolve(rows):
     graph, choices = {}, {}
     for i, row in enumerate(rows[:]):
         edges = set()
-        for block in row["blocks"] or []:
-            acts = []
+        for b, block in enumerate(row["blocks"] or []):
+            acts, targets = [], []
             for kind, callee in block["acts"]:
                 if kind != "call":
                     acts.append((kind, callee))
+                    targets.append((kind, callee))
                     continue
                 j = local.get((row["unit"], callee))
                 if j is None:
                     found = public.get(callee, [])
                     if not found:
                         row["open"] = True
+                        targets.append(None)
                         continue
                     j = found[0]
                     if len(found) > 1:
@@ -185,8 +207,21 @@ def resolve(rows):
                             graph[choices[callee]] = sorted(found)
                         j = choices[callee]
                 acts.append(("call", j))
+                targets.append(("call", j))
                 edges.add(j)
             block["acts"] = acts
+            if "code" in row:
+                # Point each ordered action at its resolved callee.
+                resolved = iter(targets)
+                steps = []
+                for kind, item in row["code"][b]:
+                    if kind == "act":
+                        act, result = next(resolved), item[1]
+                        if act is None:
+                            continue
+                        item = act, result
+                    steps.append((kind, item))
+                row["code"][b] = steps
         graph[i] = sorted(edges)
     return graph
 
@@ -229,29 +264,74 @@ def explore(blocks, summaries, limit):
     return (-low, high, tuple(sorted(deltas))), [sorted(s) for s in heights]
 
 
-def infer(rows, graph, limit):
+def fixed_point(rows, members, summaries, limit):
+    """Iterate one component from the empty summary. Return why it failed."""
+    summaries.update((i, (0, 0, ())) for i in members)
+    for _ in range(limit + 2):
+        changed = False
+        for i in members:
+            found = explore(rows[i]["blocks"], summaries, limit)
+            if found is None:
+                return "unbounded height"
+            changed |= found[0] != summaries[i]
+            summaries[i], rows[i]["heights"] = found
+        if not changed:
+            return None
+    return "no fixed point"
+
+
+def refine(rows, members, summaries, variants, bad, limit, nodes):
+    """Split the component on values where that can sharpen its summaries."""
+    calls = (j for i in members for block in rows[i]["blocks"]
+             for kind, j in block["acts"] if kind == "call")
+    if not (bad or any(len(summaries[i][2]) > 1 for i in members)
+            or any(j in variants for j in calls)):
+        return bad
+    saved = {i: (rows[i]["blocks"], rows[i].get("heights"), summaries[i]) for i in members}
+    for i in members:
+        split = rows[i]["facts"].split(rows[i]["code"], variants, nodes) if "code" in rows[i] else None
+        if split:
+            rows[i]["blocks"] = split
+    failed = fixed_point(rows, members, summaries, limit)
+    if not failed:
+        return None
+    for i, (blocks, heights, found) in saved.items():
+        rows[i]["blocks"], rows[i]["heights"], summaries[i] = blocks, heights, found
+    return bad
+
+
+def add_variants(rows, i, summaries, variants, limit):
+    """Give a function with several net changes one variant per kind of result."""
+    row = rows[i]
+    if len(summaries[i][2]) < 2 or not any(b.get("result") for b in row["blocks"]):
+        return
+    found = []
+    for fact in (path_facts.NONZERO, path_facts.ZERO):
+        blocks = path_facts.restrict(row["blocks"], fact)
+        found.append((fact, blocks, explore(blocks, summaries, limit)))
+    if any(f is None for *_, f in found) or all(f[0][2] == summaries[i][2] for *_, f in found):
+        return
+    keys = []
+    for fact, blocks, (total, heights) in found:
+        keys.append(len(rows))
+        summaries[len(rows)] = total
+        rows.append(dict(unit="*", name=f'{row["name"]}|{fact}', local=True, reason=None,
+                         blocks=blocks, heights=heights, summary=total, open=row["open"],
+                         active=row["active"]))
+    variants[i] = tuple(keys)
+
+
+def infer(rows, graph, limit, nodes=1024):
     """Callee components first. Recursion iterates from the empty summary."""
-    summaries = {}
+    summaries, variants = {}, {}
     for members in tarjan(graph):
         inside = set(members)
         bad = next((rows[i]["reason"] for i in members if rows[i]["reason"]), None)
         if not bad and any(j not in inside and rows[j]["reason"] for i in members for j in graph[i]):
             bad = "callee without summary"
         if not bad:
-            summaries.update((i, (0, 0, ())) for i in members)
-            for _ in range(limit + 2):
-                changed = False
-                for i in members:
-                    found = explore(rows[i]["blocks"], summaries, limit)
-                    if found is None:
-                        bad = "unbounded height"
-                        break
-                    changed |= found[0] != summaries[i]
-                    summaries[i], rows[i]["heights"] = found
-                if bad or not changed:
-                    break
-            else:
-                bad = "no fixed point"
+            bad = fixed_point(rows, members, summaries, limit)
+            bad = refine(rows, members, summaries, variants, bad, limit, nodes)
         for i in members:
             if bad:
                 rows[i]["reason"] = rows[i]["reason"] or bad
@@ -268,6 +348,8 @@ def infer(rows, graph, limit):
             opened = any(rows[i]["open"] for i in members)
             for i in members:
                 rows[i].update(active=active, open=opened)
+            for i in members:
+                add_variants(rows, i, summaries, variants, limit)
 
 
 def category(row):

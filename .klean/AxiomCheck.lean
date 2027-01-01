@@ -46,6 +46,7 @@ import Solver.EndToEnd.BootRelocation
 import Solver.EndToEnd.Deadlock
 import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
+import Solver.EndToEnd.LinkedAllocation
 import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
 import Solver.EndToEnd.LinkedWritesBound
@@ -355,6 +356,7 @@ open Lean
     ``Solver.EndToEnd.LinkedExit.taken,
     ``Solver.EndToEnd.LinkedExit.replay,
     ``Solver.EndToEnd.LinkedExit.batch,
+    ``Solver.EndToEnd.LinkedExit.exclusion,
     ``Solver.EndToEnd.LinkedGraph.boundary_iff,
     ``Solver.EndToEnd.LinkedGraph.Node.retire,
     ``Solver.EndToEnd.LinkedGraph.checked_step,
@@ -1534,6 +1536,12 @@ open Lean
     ``Solver.EndToEnd.LinkedPointer.batch,
     ``Solver.EndToEnd.LinkedPointer.Receipt.bounded,
     ``Solver.EndToEnd.LinkedPointer.batchBounds,
+    ``Solver.EndToEnd.LinkedAllocation.reserve_step,
+    ``Solver.EndToEnd.LinkedAllocation.extend_frame,
+    ``Solver.EndToEnd.LinkedAllocation.execution,
+    ``Solver.EndToEnd.LinkedAllocation.entry,
+    ``Solver.EndToEnd.LinkedAllocation.verified,
+    ``Solver.EndToEnd.LinkedAllocation.batch,
     ``Solver.EndToEnd.LinkedWrites.Store.step,
     ``Solver.EndToEnd.LinkedWrites.write_frame,
     ``Solver.EndToEnd.LinkedWrites.Action.frame,
@@ -1816,6 +1824,8 @@ run_meta do
     ``Solver.Resource.Shared.adequate,
     ``Solver.Certificate.CounterTransfer.moves,
     ``Solver.Certificate.CounterTransfer.transfer,
+    ``Solver.Certificate.CounterTransfer.connects_walk,
+    ``Solver.Certificate.CounterTransfer.routed,
     ``Solver.EndToEnd.LinkedCounter.inc_step,
     ``Solver.EndToEnd.LinkedCounter.dec_step,
     ``Solver.EndToEnd.LinkedCounter.read_inc,
@@ -1830,6 +1840,17 @@ run_meta do
     ``Solver.EndToEnd.LinkedCounter.bound_after,
     ``Solver.EndToEnd.LinkedCounter.closed,
     ``Solver.EndToEnd.LinkedCounter.replay,
+    ``Solver.EndToEnd.LinkedCounter.Fast.scalar_mem,
+    ``Solver.EndToEnd.LinkedCounter.Fast.single,
+    ``Solver.EndToEnd.LinkedCounter.Fast.guarded,
+    ``Solver.EndToEnd.LinkedCounter.Fast.through_path,
+    ``Solver.EndToEnd.LinkedCounter.Fast.write_path,
+    ``Solver.EndToEnd.LinkedCounter.Fast.branch_flags,
+    ``Solver.EndToEnd.LinkedCounter.Fast.test_flags,
+    ``Solver.EndToEnd.LinkedCounter.Fast.finish,
+    ``Solver.EndToEnd.LinkedCounter.Fast.path,
+    ``Solver.EndToEnd.LinkedCounter.Fast.closed,
+    ``Solver.EndToEnd.LinkedCounter.Fast.replay,
     ``Solver.EndToEnd.PreemptionClosure.binding,
     ``Solver.EndToEnd.PreemptionClosure.closed,
     ``Solver.EndToEnd.PreemptionClosure.Closed.balance,

@@ -140,6 +140,7 @@ import Solver.EndToEnd.PostedBudget
 import Solver.EndToEnd.PostedRoundtrip
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
+import Solver.EndToEnd.LinkedBackedge
 import Solver.EndToEnd.PreemptionClosure
 import Solver.EndToEnd.LinkedCounter
 import Solver.Tactics.BitArith
@@ -322,6 +323,8 @@ run_meta do
     ``Solver.Machine.PageWalk.unmap_shootdown,
     ``Solver.Machine.PageWalk.space_user,
     ``Solver.Machine.PageWalk.walk_page,
+    ``Solver.EndToEnd.LinkedBackedge.backedge_header,
+    ``Solver.EndToEnd.LinkedBackedge.backedge_header_step,
     ``Solver.Core.Chain.tail,
     ``Solver.Core.Movers.reduced_reachable,
     ``Solver.Core.Movers.reduction,

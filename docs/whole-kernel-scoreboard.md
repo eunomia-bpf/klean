@@ -776,6 +776,17 @@ The certificate covers either direction flag on the virtual byte view. Device be
 and binary binding remain premises. The sweep tables above were not
 re-measured for this change.
 
+### Divider-clearing alternative
+
+The assembly command accepts an alternative whose original path is empty and
+whose replacement is an input-only `div $2` on the literal 32-bit values 0, 0
+and 1. Both paths are recorded, and the replacement uses the checked register
+divide certificate. The literal inputs leave EAX and EDX unchanged, which the
+constraint list assumes. On a separate run, five sites move from
+`ControlFlowLiftingDebt` to `x86lean`, taking the full-stream `PrivAsmTCB` from
+339 to 334. Path selection, patching, operand allocation and binary binding
+remain premises. The sweep tables above were not re-measured for this change.
+
 ## Reproduce
 
 Set SOURCE and BUILD to the existing Linux source and build directories.

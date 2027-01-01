@@ -173,3 +173,20 @@ a:
 b:
   ret void
 }
+
+; Only the callee summary bounds %field by [1,16]. The OR result
+; interval [33,48] then puts the shift count below 64.
+define i1 @packed_count(i32 %x) {
+entry:
+  %k = call i32 @bounded(i32 %x)
+  %field = add nuw i32 %k, 1
+  %packed = or disjoint i32 %field, 32
+  %wide = zext i32 %packed to i64
+  %bit = shl i64 1, %wide
+  %test = icmp eq i64 %bit, 8589934592
+  br i1 %test, label %yes, label %no
+yes:
+  ret i1 true
+no:
+  ret i1 false
+}

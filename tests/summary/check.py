@@ -14,13 +14,16 @@ def main():
     assert {n for n, p in proofs.items() if p is None} == {"unknown_shift", "poison_backedge"}
     chunks = [rp.HEADER]
 
-    def reject(fn, cuts):
+    def replay(fn, cuts, expected):
         index = len(chunks) - 1
         code = rp.declaration(fn)
-        name = f"Negative{index}.fn_{rp.extract.lean_symbol(fn['name'])}"
-        chunks.append(f"namespace Negative{index}\n{code}end Negative{index}\n"
+        name = f"Replay{index}.fn_{rp.extract.lean_symbol(fn['name'])}"
+        chunks.append(f"namespace Replay{index}\n{code}end Replay{index}\n"
                       f"theorem cert_{index} : Reduced.check {name} "
-                      f"{rp.certificate(cuts)} = false := by decide +kernel\n")
+                      f"{rp.certificate(cuts)} = {str(expected).lower()} := by decide +kernel\n")
+
+    def reject(fn, cuts):
+        replay(fn, cuts, False)
 
     def mutated(old, new, name):
         fn = next(f for f in rp.extract.iter_functions(text.replace(old, new)) if f["name"] == name)
@@ -44,6 +47,8 @@ def main():
     mutated("ult i8 %i, 127", "ult i8 %i, 128", "guarded_count")
     mutated("and i32 %n, 31", "and i32 %n, 63", "masked_shift")
     mutated("and i8 %n, 15", "and i8 %n, 255", "extended_count")
+    mutated("or disjoint i8 4, %field", "or disjoint i8 8, %field", "packed_divisor")
+    mutated("or disjoint i8 4, %field", "or disjoint i8 4, poison", "packed_divisor")
     mutated("[ %a, %loop ]", "[ poison, %loop ]", "swap")
     mutated("br i1 %t,", "br i1 poison,", "baseline")
     reject(functions["unknown_shift"], proofs["masked_shift"])
@@ -55,8 +60,18 @@ def main():
     swap = next(f for f in rp.extract.iter_functions(bad) if f["name"] == "swap")
     assert rp.infer(swap) is None
     reject(swap, proofs["swap"])
+    rejected = len(chunks) - 1
+    # With overlap, plain OR still supplies a defined word.
+    assert rp.binary("or", {}, 8, rp.Span(8, 11), rp.Span(8, 8)) == rp.WORD
+    plain = text.replace("or disjoint i8 4, %field", "or i8 4, %field")
+    assert plain != text
+    for source in (text, plain):
+        fn = next(f for f in rp.extract.iter_functions(source) if f["name"] == "packed_divisor")
+        cuts = rp.infer(fn)
+        assert cuts is not None
+        replay(fn, cuts, True)
     rp.cache.run_lean("".join(chunks), len(chunks) - 1, rp.cache.MEMORY_MIB)
-    print(f"Rejected {len(chunks)-1} invalid certificates")
+    print(f"Checked both OR forms and rejected {rejected} invalid certificates")
 
 
 def pointers():
@@ -189,8 +204,17 @@ def calls():
     replay("use_address", ("i64 %base, 1", "i64 %base, 0"), ("i64 64, %offset", "i64 62, %offset"))
     replay("unused_response", ("i32 %v, 2", "i32 %v, 1073741824"),
            ("@llvm.umin.i32(i32 %x", "@llvm.umin.i32(i32 poison"))
+    root = names["packed_count"]
+    assert rp.infer(functions[root]) is None
+    selected = rp.dispatch(root, functions, bindings, posts, plans)
+    assert selected and selected[root].dependencies == (names["bounded"],)
+    # Both endpoints 1 and 16 miss bit 3, but the interior value 8 sets it.
+    # Bit 6 is disjoint, but the resulting shift always exceeds the width.
+    replay("packed_count", ("or disjoint i32 %field, 32", "or disjoint i32 %field, 8"),
+           ("or disjoint i32 %field, 32", "or disjoint i32 %field, 64"),
+           ("and i32 %x, 15", "and i32 %x, 31"))
     rp.cache.run_lean("".join(chunks), len(chunks)-1, rp.cache.MEMORY_MIB)
-    print(f"Checked five call certificates and rejected {rejected} mutations")
+    print(f"Checked six call certificates and rejected {rejected} mutations")
 
 
 if __name__ == "__main__":

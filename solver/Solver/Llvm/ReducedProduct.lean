@@ -234,10 +234,49 @@ theorem range_sound {op : BinOp} {fl : Flags} {a b : Span}
     simp [evalBinop, sw, Nat.not_le_of_lt fit, Nat.not_le_of_lt small, signedOf, ax]
     omega
 
+/-- Above the highest differing bit the whole interval shares a prefix.
+Below it an interior value can set bits absent from both endpoints. -/
+def Span.mayOnes (s : Span) : Nat :=
+  if s.lo = s.hi then s.lo
+  else s.lo ||| (2 ^ ((s.lo ^^^ s.hi).log2 + 1) - 1)
+
+theorem Span.mayOnes_sound {s : Span} (hx : s.has x) : x &&& s.mayOnes = x := by
+  unfold mayOnes
+  split
+  · rename_i eq
+    have same : x = s.lo := Nat.le_antisymm (Nat.le_trans hx.2 (Nat.le_of_eq eq.symm)) hx.1
+    simp [same]
+  let k := (s.lo ^^^ s.hi).log2 + 1
+  change x &&& (s.lo ||| (2^k - 1)) = x
+  have ends : s.hi >>> k = s.lo >>> k := by
+    have h := Nat.shiftRight_eq_zero (s.lo ^^^ s.hi) k Nat.lt_log2_self
+    rw [Nat.shiftRight_xor_distrib] at h
+    simpa only [← Nat.xor_assoc, Nat.xor_self, Nat.zero_xor, Nat.xor_zero] using
+      congrArg (fun z => s.lo >>> k ^^^ z) h
+  have shared : x >>> k = s.lo >>> k := by
+    simp only [Nat.shiftRight_eq_div_pow] at ends ⊢
+    exact Nat.le_antisymm (Nat.le_trans (Nat.div_le_div_right hx.2) (Nat.le_of_eq ends))
+      (Nat.div_le_div_right hx.1)
+  apply Nat.eq_of_testBit_eq
+  intro i
+  by_cases low : i < k
+  · simp [low]
+  · have bit := congrArg (fun n : Nat => n.testBit (i - k)) shared
+    simp only [Nat.testBit_shiftRight, Nat.add_sub_of_le (Nat.le_of_not_lt low)] at bit
+    simp [bit, low]
+
+theorem Span.disjoint {a b : Span} (hx : a.has x) (hy : b.has y)
+    (h : a.mayOnes &&& b.mayOnes = 0) : x &&& y = 0 := by
+  rw [← mayOnes_sound hx, ← mayOnes_sound hy, Nat.and_comm y, Nat.and_assoc,
+    ← Nat.and_assoc a.mayOnes, h]
+  simp
+
 def binary (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Value :=
   if op == .and && b.lo == b.hi then
     some (some (reduce ⟨⟨0, a.hi⟩, [.bits 0 b.hi]⟩).unsigned)
   else if op == .add && checkedAdd fl m a b then
+    some (some ⟨a.lo + b.lo, a.hi + b.hi⟩)
+  else if op == .or && decide (a.mayOnes &&& b.mayOnes = 0 ∧ a.hi + b.hi < 2^m) then
     some (some ⟨a.lo + b.lo, a.hi + b.hi⟩)
   else if opSafeWide op fl m || shiftOK op fl m b || rangeOK op fl m a b then some none
   else none
@@ -288,6 +327,20 @@ theorem binary_sound (op : BinOp) (fl : Flags) (w x y : Nat) {a b : Span}
     unfold maskU at lt safe ⊢
     cases hs : fl.nsw <;> simp [evalBinary, deferred, evalBinop, lt, hs, maskU,
       Nat.mod_eq_of_lt lt, safe]
+  split
+  · rename_i ok
+    have eq : op = .or := by
+      have h := (Bool.and_eq_true_iff.mp ok).1
+      cases op <;> first | rfl | contradiction
+    subst op
+    have chk := of_decide_eq_true (Bool.and_eq_true_iff.mp ok).2
+    have disj := Span.disjoint hx hy chk.1
+    have lt := Nat.lt_of_le_of_lt (Nat.add_le_add hx.2 hy.2) chk.2
+    have sum := BitVec.add_eq_or_of_and_eq_zero (BitVec.ofNat w x) (BitVec.ofNat w y)
+      (BitVec.eq_of_toNat_eq (by simpa [maskU] using disj))
+    refine ⟨maskU w x + maskU w y, ?_, Nat.add_le_add hx.1 hy.1, Nat.add_le_add hx.2 hy.2⟩
+    unfold maskU at disj lt ⊢
+    simp [evalBinary, deferred, evalBinop, disj, ← sum, Nat.mod_eq_of_lt lt]
   split
   · rename_i ok
     have good : evalBinop op fl w x y ≠ none := by

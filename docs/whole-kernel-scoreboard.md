@@ -22,6 +22,7 @@ inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
+| [Write exclusion across a jump to a conditional graph](../solver/Solver/EndToEnd/LinkedGraphTail.lean), direct-jump source ranges | 1,176 | 23 | 23 | 23 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
@@ -105,6 +106,28 @@ a possible terminal fault. The destination has no implied contract.
 This sequential result excludes concurrent interference, translation,
 runtime patching, boot reachability, successful return and source
 correspondence. No SSA or inline site receives credit from a matching name.
+
+### Direct jumps into conditional graphs
+
+Of the 1,176 straight-line ranges ending in a direct JMP, **23** jump
+to **18** distinct checked conditional graphs. Five use short jumps and
+18 use near jumps. An independent traversal of LLVM disassembly found
+reachable cycles in three destinations reached by five jumps. These
+counts overlap the 2,842 checked source ranges.
+
+[LinkedGraphTail.batch](../solver/Solver/EndToEnd/LinkedGraphTail.lean)
+checks both function extents and executable windows in one ELF64 load.
+For every completed source execution, the final RIP equals the target
+entry. Only the control annotation changes there. The graph consumes
+the resulting registers, flags and store. Both arms of each conditional
+must reach checked boundaries. Every finite prefix through the next RET
+or direct JMP preserves the original loaded memory, including on back
+edges. This proof gives no combined step bound or termination guarantee.
+
+The linked report records this property in `tail_graphs`. Each row in
+`tail-graphs.jsonl` identifies the source, destination and audited theorem
+in `TailGraphs.lean`. The remaining jumps have no conditional continuation
+receipt. Straight-line destinations are outside this count.
 
 ### Linked scalar port exchanges
 

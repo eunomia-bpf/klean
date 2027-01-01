@@ -52,10 +52,10 @@ def lean_code_lines(lines, *, keep_strings=False):
     """Yield `(lineno, code)` for Lean source outside comments and strings.
 
     Block comments nest in Lean 4, and comment delimiters inside string
-    literals or line comments must not change the comment state.  Only the
-    code fragments of a line are returned, so a forbidden construct is
-    reported exactly where it appears in real code.  By default string
-    literals are blanked to `""`; with `keep_strings` they are returned
+    literals, char literals, or line comments must not change the comment
+    state.  Only the code fragments of a line are returned, so a forbidden
+    construct is reported exactly where it appears in real code.  By default
+    string literals are blanked to `""`; with `keep_strings` they are returned
     verbatim, for checks where a name inside a string is still a reference.
     """
     depth = 0
@@ -77,6 +77,22 @@ def lean_code_lines(lines, *, keep_strings=False):
                 i += 2
             elif line.startswith("--", i):
                 break
+            elif line[i] == "'":
+                # Char literal: 'x', '\n' or a unicode escape. Consume the
+                # closing quote so a '"' inside it (e.g. '"') is not taken
+                # for a string opener that would swallow the rest of the line.
+                code_parts.append(line[i])
+                i += 1
+                while i < len(line) and line[i] != "'":
+                    if line[i] == "\\" and i + 1 < len(line):
+                        code_parts.append(line[i:i + 2])
+                        i += 2
+                    else:
+                        code_parts.append(line[i])
+                        i += 1
+                if i < len(line):
+                    code_parts.append(line[i])
+                    i += 1
             elif line[i] == '"':
                 if keep_strings:
                     code_parts.append(line[i])

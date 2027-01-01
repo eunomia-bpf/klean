@@ -65,6 +65,16 @@ class LeanCodeLinesTest(unittest.TestCase):
         self.assertEqual(flagged(['def s := "sorry"', "def ok := 1"]), [])
         self.assertEqual(flagged(["partial def f := 1"]), [1])
 
+    def test_char_literal_quote_does_not_open_string(self):
+        # A `"` inside a char literal is not a string opener: the rest of
+        # the line is still code and must be scanned.
+        self.assertEqual(flagged(["def c : Char := '\"' def x := sorry"]), [1])
+        self.assertEqual(flagged(["def c : Char := '\"'", "def x := sorry"]), [2])
+        self.assertEqual(flagged([r"def c : Char := '\'' def x := sorry"]), [1])
+        self.assertEqual(flagged([r"def c : Char := '\\' def x := sorry"]), [1])
+        self.assertEqual(flagged(["def c : Char := 'a' def x := sorry"]), [1])
+        self.assertEqual(flagged(["def c : Char := '\"' def ok := 1"]), [])
+
 
 class KeepStringsTest(unittest.TestCase):
     """The kernel-hardcoding scan keeps string contents: a target-specific
@@ -91,6 +101,13 @@ class KeepStringsTest(unittest.TestCase):
     def test_delimiter_in_string_does_not_open_comment(self):
         self.assertEqual(self.hardcode(['def s := "/-"', 'def x := "vmlinux"']), [2])
         self.assertEqual(self.hardcode(['def s := "--"', 'def x := "printk"']), [2])
+
+    def test_char_literal_quote_does_not_open_string(self):
+        self.assertEqual(
+            self.hardcode(["def c : Char := '\"' def s := \"vmlinux\""]), [1])
+        self.assertEqual(
+            self.hardcode(["def c : Char := '\"'", 'def s := "vmlinux"']), [2])
+        self.assertEqual(self.hardcode([r"def c : Char := '\'' def s := \"ok\""]), [])
 
 
 if __name__ == "__main__":

@@ -6,7 +6,7 @@ on:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 jobs:
   pick-runner:
     uses: ./.github/workflows/pick-runner.yml
@@ -19,17 +19,18 @@ jobs:
     runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v4
-      - name: Cache elan toolchain, Lake packages, and build artifacts
-        uses: actions/cache@v4
+      - name: Restore elan toolchain, Lake packages, and build artifacts
+        id: lean-cache
+        uses: actions/cache/restore@v4
         with:
           path: |
             ~/.elan
             .lake/packages
             .lake/build
-          key: lean4-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-${{ github.sha }}
+          key: lean4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-${{ github.sha }}
           restore-keys: |
-            lean4-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-
-            lean4-${{ runner.os }}-${{ hashFiles('lean-toolchain') }}-
+            lean4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-
+            lean4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain') }}-
       - name: Ensure build tools (self-hosted VM runners)
         if: runner.environment == 'self-hosted'
         run: |
@@ -54,18 +55,30 @@ jobs:
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build klean
-        run: lake build
+        run: |
+          if [ "$(nproc)" -gt 4 ] && command -v taskset >/dev/null 2>&1; then taskset -c 0-3 lake build; else lake build; fi
+      - name: Save elan toolchain, Lake packages, and build artifacts
+        if: steps.lean-cache.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.elan
+            .lake/packages
+            .lake/build
+          key: lean4-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-${{ github.sha }}
       - name: Enforce generic-only architecture (DECISIONS.md)
         run: python3 scripts/check_generic_only.py
       - name: Build extractor, solver, and umbrella CLIs
         run: |
-          lake build klean-extract klean-solve klean
+          if [ "$(nproc)" -gt 4 ] && command -v taskset >/dev/null 2>&1; then taskset -c 0-3 lake build klean-extract klean-solve klean; else lake build klean-extract klean-solve klean; fi
           .lake/build/bin/klean-extract --help
           .lake/build/bin/klean-solve --help
           .lake/build/bin/klean extract --help
           .lake/build/bin/klean solve --help
       - name: Axiom selftest
-        run: lake build Klean.AxiomSelftest
+        run: |
+          if [ "$(nproc)" -gt 4 ] && command -v taskset >/dev/null 2>&1; then taskset -c 0-3 lake build Klean.AxiomSelftest; else lake build Klean.AxiomSelftest; fi
       - name: Bundle checks
         run: |
           lake env lean .klean/AxiomCheck.lean
@@ -121,7 +134,10 @@ jobs:
       - name: Private memory separation
         run: lake env lean -DwarningAsError=true tests/llvm/Private.lean
       - name: Flow CFG checks
-        run: lake env lean tests/flow/check.lean
+        run: |
+          lake env lean tests/flow/check.lean
+          lake env lean tests/callgraph/check.lean
+          python3 -m unittest tests/callgraph/test_indirect_targets.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks
@@ -136,6 +152,8 @@ jobs:
         run: lake env lean -DwarningAsError=true tests/boot/writes.lean
       - name: Call-graph resource certificates
         run: lake env lean -DwarningAsError=true tests/calls/Resource.lean
+      - name: Direct call chain closure
+        run: python3 tests/calls/closure_check.py
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean

@@ -140,14 +140,19 @@ def call_info(fn, attrs):
     return calls
 
 
-def scan(unit, path, owned, rules):
-    text = path.read_text()
+def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None):
+    text = path.read_text() if text is None else text
+    yield from scan_functions(unit, text, extract.iter_functions(text), owned, rules, ambiguous)
+
+
+def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset()):
+    """Share a single parsed snapshot with clients that also need SSA bodies."""
     module = digest(text)
     data_layout = extract.DataLayout(text, {})
     layout = re.findall(r"^target (?:datalayout|triple) = .+$", text, re.M)
-    tables = indirect.initializers(text, owned)
+    tables = indirect.initializers(text, owned, ambiguous=ambiguous)
     attrs = dict(re.findall(r"^attributes (#\d+) = \{ (.*) \}$", text, re.M))
-    for fn in extract.iter_functions(text):
+    for fn in functions:
         name = fn["name"]
         if not name:
             raise ValueError(f"unrecognized definition in {unit}")
@@ -456,7 +461,10 @@ def main():
     paths = ([(args.ir.name, args.ir)] if args.ir else
              [(p.relative_to(args.work_dir).as_posix(), p) for p in sorted(args.work_dir.rglob("*.ll"))])
     rules = summary.load_pack(args.pack) if args.pack else {}
-    rows = [r for unit, path in paths for r in scan(unit, path, set(args.owned), rules)]
+    loaded = [(unit, path, path.read_text()) for unit, path in paths]
+    ambiguous = indirect.ambiguous_globals(text for _, _, text in loaded)
+    rows = [r for unit, path, text in loaded
+            for r in scan(unit, path, set(args.owned), rules, ambiguous=ambiguous, text=text)]
     if not rows:
         ap.error("no definitions in input")
     definitions = {}

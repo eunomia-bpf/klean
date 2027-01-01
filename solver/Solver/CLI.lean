@@ -9,6 +9,7 @@ def usage : String :=
     "  flow [args...]         Run the generic Flow invariant solver (solver/flow/solve.py)",
     "  flow --work-dir IR --cutpoints FILE [--snapshot-build DIR]   Check SSA invariants and budgets",
     "  flow scc [args...]     Infer and replay call graph summaries over LLVM IR",
+    "  flow calls [args...]   Close direct call chains against linked SSA execution",
     "  cache [args...]        Run incremental cached Flow replay (solver/flow/cache.py)",
     "  protocol PACK --ir FILE   Check callback bounds, Flow and reader drain",
     "  asm [args...]          Replay inline assembly and report remaining obligations (solver/isa/discharge.py)",
@@ -41,6 +42,8 @@ def run (cwd : System.FilePath) (args : List String) : IO UInt32 := do
   | [] | ["-h"] | ["--help"] | ["help"] =>
       IO.println usage
       return 0
+  | "flow" :: "calls" :: rest =>
+      runPython root ("solver" / "flow" / "call_closure.py") rest
   | "flow" :: "scc" :: rest =>
       runPython root ("solver" / "flow" / "scc_summary.py") rest
   | "flow" :: rest =>

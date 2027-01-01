@@ -100,16 +100,17 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     | 0xaf => return .imulr sz (reg a.r) a.rm none
     | 0x1f => guard (a.digit == 0); return .nop (some a.rm)
     | _ => none
-  if opcode < 0x40 && (opcode % 8 == 4 || opcode % 8 == 5) then
-    let z := if opcode % 8 == 4 then Size.b else sz
-    return .bin (← binary (opcode / 8)) z (.reg .rax) (.imm (← field (min z.bytes 4) xs))
-  let byteAlu := opcode < 0x40 && (opcode % 8 == 0 || opcode % 8 == 2)
-  let width := if byteAlu || [0x80, 0x88, 0x8a, 0x84, 0xf6].contains opcode then Size.b else sz
+  let arith := opcode < 0x40
+  let byte := (arith && opcode % 2 == 0) ||
+    [0x80, 0x88, 0x8a, 0x84, 0xc6, 0xf6].contains opcode
+  let width := if byte then Size.b else sz
+  if arith && (opcode % 8 == 4 || opcode % 8 == 5) then
+    return .bin (← binary (opcode / 8)) width (.reg .rax) (.imm (← field (min width.bytes 4) xs))
   let a ← modRM seg rex width xs
   let r := operand rex a.r width
   let n := min width.bytes 4
   match opcode with
-  | 0xc7 => guard (a.digit == 0); return .mov width a.rm (.imm (← field n a.rest))
+  | 0xc6 | 0xc7 => guard (a.digit == 0); return .mov width a.rm (.imm (← field n a.rest))
   | 0x80 | 0x81 | 0x83 =>
     return .bin (← binary a.digit) width a.rm (.imm (← field (if opcode == 0x83 then 1 else n) a.rest))
   | 0xf6 | 0xf7 =>
@@ -130,7 +131,9 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
   | _ =>
     guard a.rest.isEmpty
     match opcode with
-    | 0x63 => guard (width == .q); return .movx .sign .q .d (reg a.r) a.rm
+    | 0x63 =>
+      guard (sz == .q)
+      return .movx .sign .q .d (reg a.r) a.rm
     | 0x88 | 0x89 => return .mov width a.rm r
     | 0x8a | 0x8b => return .mov width r a.rm
     | 0x8d =>
@@ -149,7 +152,7 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
       | 6 => return .push (if sz == .w then .w else .q) a.rm
       | _ => none
     | _ =>
-      guard (opcode < 0x40 && opcode % 8 < 4)
+      guard (arith && opcode % 8 < 4)
       let k ← binary (opcode / 8)
       return if opcode % 8 < 2 then .bin k width a.rm r else .bin k width r a.rm
 

@@ -34,8 +34,62 @@ def join(values):
     return result if result.initial else None
 
 
-def initializers(text, owned):
-    """Index nested aggregates by typed field path, retaining unknown leaves."""
+# Linkages whose definition may be replaced, merged or overridden at link time.
+# Both plain and _odr forms are excluded conservatively so no interposable
+# table is treated as final without whole-link verification.
+INTERPOSABLE_LINKAGES = frozenset({
+    "weak",
+    "weak_odr",
+    "linkonce",
+    "linkonce_odr",
+    "common",
+    "extern_weak",
+    "available_externally",
+    "appending",
+    "external",
+})
+
+LOCAL_LINKAGES = frozenset({"internal", "private"})
+
+_GLOBAL_DEF_RE = re.compile(rf"(@{extract.SYMBOL}) = ([^=]*?)\b(constant|global) (.*)")
+
+
+def _prefix_tokens(prefix):
+    return set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", prefix))
+
+
+def non_local_globals(text):
+    """Return global symbol names with non-local definitions in one LLVM IR unit."""
+    defined = set()
+    for line in text.splitlines():
+        if not line.startswith("@"):
+            continue
+        m = _GLOBAL_DEF_RE.match(line)
+        if not m:
+            continue
+        tokens = _prefix_tokens(m[2])
+        if tokens & LOCAL_LINKAGES or "external" in tokens:
+            continue
+        defined.add(m[1])
+    return defined
+
+
+def ambiguous_globals(texts):
+    """Return non-local global names defined in more than one translation unit."""
+    counts = {}
+    for text in texts:
+        for sym in non_local_globals(text):
+            counts[sym] = counts.get(sym, 0) + 1
+    return frozenset(sym for sym, n in counts.items() if n > 1)
+
+
+def initializers(text, owned, ambiguous=frozenset()):
+    """Index nested aggregates by typed field path, retaining unknown leaves.
+
+    Rejects interposable linkages (weak, linkonce, common, extern_weak,
+    available_externally, appending and _odr forms) and non-local tables whose
+    symbol has multiple non-local definitions across translation units.
+    """
     roots, slots, mutable = {}, {}, set()
 
     def visit(item, key, protected):
@@ -54,12 +108,20 @@ def initializers(text, owned):
     for line in text.splitlines():
         if not line.startswith("@") or "ptr @" not in line:
             continue
-        m = re.match(rf"(@{extract.SYMBOL}) = [\w ]*?\b(constant|global) (.*)", line)
-        if not m or (m[2] == "global" and m[1][1:] not in owned):
+        m = _GLOBAL_DEF_RE.match(line)
+        if not m:
             continue
-        item = extract.split_top(m[3])[0].strip()
+        tokens = _prefix_tokens(m[2])
+        if tokens & INTERPOSABLE_LINKAGES:
+            continue
+        is_local = bool(tokens & LOCAL_LINKAGES)
+        if not is_local and m[1] in ambiguous:
+            continue
+        if m[3] == "global" and m[1][1:] not in owned:
+            continue
+        item = extract.split_top(m[4])[0].strip()
         roots[m[1]] = extract.read_ty(item, 0)[0]
-        visit(item, (m[1],), m[2] == "global")
+        visit(item, (m[1],), m[3] == "global")
     return roots, slots, mutable
 
 

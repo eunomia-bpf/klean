@@ -10,7 +10,8 @@ open Klean.Llvm.Effect.Hardware
 
 def accepts (st : Stmt) : Bool :=
   match st.body with
-  | .store .. | .call .. | .extram .. => false
+  | .call c => (scalarCall c).isSome
+  | .store .. | .extram .. => false
   | _ => true
 
 def blockOK (b : Block) : Bool := localTerm b.term && b.body.all accepts
@@ -56,6 +57,7 @@ private theorem safe_next {f : Frame} (r : Resolve) (ok : valid (.running f)) :
       · exact ⟨trivial, fun _ => trivial⟩
     · rename_i ext
       cases ins : st.body <;> simp [accepts, internal, ins] at body ext
+      case call => simp [ext] at body
       dsimp only
       split
       · refine ⟨trivial, ?_⟩

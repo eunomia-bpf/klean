@@ -186,25 +186,37 @@ def main():
 "arg:0" = [1, 0, 1]
 ''')
         result = run(build, work, build / "lock", pack)
-        assert result["functions"] == 7
-        assert result["cutpoints"]["StepBound"]["ClosedForProperty"] == 3
-        assert result["cutpoints"]["AccessOrder"]["ClosedForProperty"] == 1
+        assert result["functions"] == 10
+        assert result["cutpoints"]["StepBound"]["ClosedForProperty"] == 6
+        assert result["cutpoints"]["AccessOrder"]["ClosedForProperty"] == 2
+        ordered = {r["name"] for r in rows(work / "cutpoints.jsonl") if "AccessOrder" in r["plans"]}
+        assert ordered == {"copy_byte", "store_count"}
         statuses = {row["name"]: row["status"] for row in rows(work / "graph.jsonl")}
         assert statuses["paired"] == "candidate"
         assert statuses["missing_release"] == "exit-conflict"
         assert result["flow"]["active"]["functions"] == 1
         assert result["flow"]["tiers"]["ClosedForProperty"] == 0
         assert result["bounds"]["tiers"]["LocallyCertified"] == 2
-        assert result["ssa"]["read_only"]["tiers"]["ClosedForProperty"] == 1
+        assert result["ssa"]["read_only"]["tiers"]["ClosedForProperty"] == 2
         assert result["ssa"]["defined_stores"]["tiers"]["ClosedForProperty"] == 1
         assert result["ssa"]["defined_stores"]["gaps"]["residual softwareContract"] == 1
-        assert result["ssa"]["access_order"]["tiers"]["ClosedForProperty"] == 1
+        assert result["ssa"]["access_order"]["tiers"]["ClosedForProperty"] == 2
+        limits = {r["name"]: r["limit"] for r in rows(work / "step-bounds.jsonl")}
+        assert limits["read_swapped"] == 3 and limits["store_count"] == 4
+        assert "paired" not in limits
         for key, prop in result["ssa"].items():
             stem = key.replace("_", "-")
-            gaps = {r["name"] for r in rows(work / f"{stem}-gaps.jsonl")}
+            gaps = {r["name"]: r["reason"] for r in rows(work / f"{stem}-gaps.jsonl")}
             closed = {r["name"] for r in rows(work / f"{stem}.jsonl") if not r["residual"]}
-            assert gaps == statuses.keys() - closed
+            assert gaps.keys() == statuses.keys() - closed
             assert sum(prop["gaps"].values()) == len(gaps)
+            if key == "read_only":
+                assert closed == {"read_byte", "read_swapped"}
+            if key == "access_order":
+                assert closed == {"copy_byte", "store_count"}
+                assert gaps["read_after_write"] == "access order or control flow"
+            if key == "defined_stores":
+                assert gaps["store_count"] == "call or external effect"
         asm = result["assembly"]
         assert asm["sites"] == asm["MissingBinaryBinding"] == 2
         assert asm["contracts"]["syscall"].total() == 1

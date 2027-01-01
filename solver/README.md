@@ -24,6 +24,20 @@ lake build klean-solve
 .lake/build/bin/klean-solve asm <sites.jsonl> --json <report.json>
 ```
 
+## Direct call chain closure
+
+```bash
+klean-solve flow calls --work-dir <ir> --json calls.json
+```
+
+Each closed function reaches a return for all arguments of its declared
+widths, and every direct call runs the body of another closed function of the
+same translation unit (`Solver.Llvm.Symbolic.Closed`). No contract or pack is
+read. Loops, `switch`, recursion, indirect or external calls, memory access,
+assembly and operations which can trap or produce poison stay open. The result
+is about emitted SSA, not linked bytes, and a call is one atomic step of the
+SSA machine.
+
 ## Structural relational replay
 
 ```bash

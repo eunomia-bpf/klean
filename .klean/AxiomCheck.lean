@@ -128,6 +128,7 @@ import Solver.EndToEnd.PolledCopy
 import Solver.EndToEnd.PolledReturn
 import Solver.EndToEnd.PostedCopy
 import Solver.EndToEnd.PostedSplit
+import Solver.EndToEnd.PostedRetry
 import Solver.EndToEnd.PostedReturn
 import Solver.EndToEnd.PostedRoundtrip
 import Solver.EndToEnd.WritePath
@@ -1767,6 +1768,8 @@ run_meta do
     ``Solver.EndToEnd.PostedCopy.execute,
     ``Solver.EndToEnd.PostedSplit.split_feed,
     ``Solver.EndToEnd.PostedSplit.execute,
+    ``Solver.EndToEnd.PostedRetry.flatten,
+    ``Solver.EndToEnd.PostedRetry.execute,
     ``Solver.EndToEnd.CopyOut.buffered,
     ``Solver.EndToEnd.CopyOut.certified,
     ``Solver.EndToEnd.CopyOut.replay]

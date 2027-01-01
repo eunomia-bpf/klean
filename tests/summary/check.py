@@ -17,6 +17,7 @@ import population
 import subtraction
 import truncation
 import trailing_zeros
+import unsigned_saturation
 import scaling
 
 
@@ -411,6 +412,7 @@ if __name__ == "__main__":
     subtraction.main()
     truncation.main()
     trailing_zeros.main()
+    unsigned_saturation.main()
     main()
     scaling.main()
     pointers()

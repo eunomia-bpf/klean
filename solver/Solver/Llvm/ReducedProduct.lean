@@ -369,6 +369,83 @@ theorem Span.quotient_sound {a b : Span} (hx : a.has x) (hy : b.has y)
   ⟨Nat.div_le_div hx.1 hy.2 (Nat.ne_of_gt (Nat.lt_of_lt_of_le pos hy.1)),
    Nat.div_le_div hx.2 hy.1 (Nat.ne_of_gt pos)⟩
 
+/-- A sign and an unsigned magnitude interval, when the sign is uniform. -/
+private def magnitude (p : Int × Int) : Option (Bool × Span) :=
+  if 0 ≤ p.1 then some (false, ⟨p.1.toNat, p.2.toNat⟩)
+  else if p.2 < 0 then some (true, ⟨p.2.natAbs, p.1.natAbs⟩)
+  else none
+
+private theorem magnitude_sound {p : Int × Int} {v : Int} {neg : Bool} {s : Span}
+    (hv : p.1 ≤ v ∧ v ≤ p.2) (h : magnitude p = some (neg, s)) :
+    s.has v.natAbs ∧ v = (if neg then -(v.natAbs : Int) else v.natAbs) := by
+  unfold magnitude at h
+  split at h
+  · cases h
+    simp only [Span.has, Word, Bool.false_eq_true, ↓reduceIte]
+    omega
+  · split at h
+    · cases h
+      simp only [Span.has, Word, ↓reduceIte]
+      omega
+    · contradiction
+
+/-- Truncation toward zero divides magnitudes. Opposite signs reverse
+the endpoints, unless the interval crosses the encoding gap at zero. -/
+def Span.signedQuotient (a b : Span) (w : Nat) : Bound := do
+  let (na, u) ← magnitude (signedSpan w a)
+  let (nb, v) ← magnitude (signedSpan w b)
+  let q := u.quotient v
+  if v.lo = 0 ∨ v.hi = 0 ∨ 2^w ≤ q.hi then none
+  else if na = nb ∨ q.hi = 0 then some q
+  else if q.lo = 0 then none
+  else some ⟨2^w - q.hi, 2^w - q.lo⟩
+
+theorem Span.signedQuotient_sound {a b : Span} (hx : a.has x) (hy : b.has y)
+    (lx : x < 2^w) (ly : y < 2^w) :
+    fit (mask w ((signedOf w x).tdiv (signedOf w y))) (a.signedQuotient b w) := by
+  unfold signedQuotient
+  cases ha : magnitude (signedSpan w a) with
+  | none => trivial
+  | some pa =>
+    obtain ⟨na, u⟩ := pa
+    cases hb : magnitude (signedSpan w b) with
+    | none => trivial
+    | some pb =>
+      obtain ⟨nb, v⟩ := pb
+      obtain ⟨hu, ex⟩ := magnitude_sound (signedSpan_sound hx lx) ha
+      obtain ⟨hv, ey⟩ := magnitude_sound (signedSpan_sound hy ly) hb
+      let n := (signedOf w x).natAbs / (signedOf w y).natAbs
+      have eq : (signedOf w x).tdiv (signedOf w y) =
+          (if na = nb then (n : Int) else -(n : Int)) := by
+        conv => lhs; rw [ex, ey]
+        cases na <;> cases nb <;> simp [n]
+      simp only [Option.bind_eq_bind, Option.bind]
+      split
+      · trivial
+      rename_i ok
+      have hq : (u.quotient v).has n := quotient_sound hu hv (by omega)
+      have lt : n < 2^w := Nat.lt_of_le_of_lt hq.2 (by omega)
+      split
+      · rename_i same
+        have e : (if na = nb then (n : Int) else -(n : Int)) = n := by
+          split
+          · rfl
+          · rename_i ne
+            have zero := Nat.eq_zero_of_le_zero (Nat.le_trans hq.2 (Nat.le_of_eq (same.resolve_left ne)))
+            simp [zero]
+        rw [eq, e, Address.mask_of_lt lt]
+        exact hq
+      rename_i diff
+      split
+      · trivial
+      rename_i pos
+      have hn := hq.1
+      rw [eq, ite_eq_right (show na ≠ nb from fun he => diff (.inl he)), mask,
+          show (2^w : Int) = ↑(2^w : Nat) by simp, Int.emod_eq_add_self_emod,
+          Int.emod_eq_of_lt (by omega) (by omega)]
+      simp only [fit, has, Word] at hq ⊢
+      omega
+
 /-- Keep the dividend's lower bound when no possible divisor can wrap it. -/
 def Span.remainder (a b : Span) : Span :=
   if a.hi < b.lo then a else ⟨0, min a.hi (b.hi - 1)⟩
@@ -454,6 +531,7 @@ private theorem Span.ashr_sound {a b : Span} (hx : a.has x) (hy : b.has y) (lt :
 powers, and reverse the count endpoints for unsigned right shifts. -/
 def scaleBound (op : BinOp) (w : Nat) (a b : Span) : Bound :=
   match op with
+  | .sdiv => a.signedQuotient b w
   | .mul => a.productWithin b w
   | .shl => if b.lo ≤ b.hi ∧ b.hi < w then a.productWithin ⟨2^b.lo, 2^b.hi⟩ w else none
   | .ashr => if b.lo ≤ b.hi ∧ b.hi < w then some (a.ashr b w) else none
@@ -467,6 +545,9 @@ theorem scaleBound_sound {op : BinOp} {fl : Flags} {a b : Span} {z : Word}
   all_goals
     simp [evalBinop, ← and_assoc] at run
     obtain ⟨_, rfl⟩ := run
+  case sdiv =>
+    exact Span.signedQuotient_sound hx hy
+      (Nat.mod_lt _ (Nat.pow_pos (by decide))) (Nat.mod_lt _ (Nat.pow_pos (by decide)))
   case mul => exact Span.productWithin_sound hx hy w
   case shl =>
     simp only [scaleBound]

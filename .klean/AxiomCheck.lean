@@ -10,6 +10,7 @@ import Solver.Machine.Memory
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
+import Solver.EndToEnd.CallFrame
 import Solver.Flow
 import Solver.EndToEnd.Flow
 import Solver.FlowCheck
@@ -128,6 +129,11 @@ open Lean
     ``Solver.Certificate.Path.Realizes.unique,
     ``Solver.EndToEnd.TransactionRefinement.satisfied,
     ``Solver.EndToEnd.linked_transaction,
+    ``Solver.EndToEnd.CallFrame.preserve,
+    ``Solver.EndToEnd.CallFrame.verified,
+    ``Solver.EndToEnd.CallFrame.effects,
+    ``Solver.EndToEnd.CallFrame.silent_verified,
+    ``Solver.EndToEnd.CallFrame.balanced,
     ``Solver.Core.CpuRule.view,
     ``Solver.Core.CpuRule.refine,
     ``Solver.Core.CpuRule.refine_steps,

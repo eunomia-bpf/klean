@@ -22,9 +22,10 @@ make -C "$targets/musl-1.2.5/build" lib/crt1.o lib/crti.o lib/crtn.o
 python3 usecases/busybox/scripts/sweep.py --target-dir "$targets/busybox"
 ```
 
-Use `--musl-dir DIR` if musl is elsewhere. The sweep checks the SHA-256 of
-each downloaded or cached release before unpacking it or comparing it to
-an existing source tree. The [BusyBox pin](busybox-pin.json) uses the
+Use `--musl-dir DIR` if musl is elsewhere. The sweep records the SHA-256 of
+each downloaded or cached release as provenance metadata only, alongside
+the pinned value, without blocking download, unpacking, or comparison
+against an existing source tree on a mismatch. The [BusyBox pin](busybox-pin.json) uses the
 [upstream checksum](https://busybox.net/downloads/busybox-1.37.0.tar.bz2.sha256).
 The [musl pin](../musl/musl-pin.json) also applies to the headers used here.
 The build starts with `allnoconfig`, enables the multi-call

@@ -17,6 +17,7 @@ import guard_bounds
 import signed_guard
 import population
 import signed_remainder
+import signed_product
 import reversal
 import subtraction
 import truncation
@@ -417,6 +418,7 @@ if __name__ == "__main__":
     signed_guard.main()
     population.main()
     signed_remainder.main()
+    signed_product.main()
     reversal.main()
     subtraction.main()
     truncation.main()

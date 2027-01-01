@@ -21,6 +21,7 @@ import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
 import Solver.Llvm.Symbolic.Ram
 import Solver.Llvm.Equiv
+import Solver.Llvm.Symbolic.Store
 import Solver.Lifecycle
 import Solver.Lifecycle.Protocol
 import Solver.Lifecycle.Drain
@@ -649,6 +650,20 @@ open Lean
     ``Klean.Llvm.summarize_ranked,
     ``Klean.Llvm.Buffer.check_sound,
     ``Klean.Llvm.Buffer.validGuard_sound,
+    ``Klean.Llvm.masked_store_fits,
+    ``Klean.Llvm.disjoint_result,
+    ``Klean.Llvm.nneg_result,
+    ``Klean.Llvm.applyInstr_zext_safe,
+    ``Klean.Llvm.Effect.Hardware.poison_mmio,
+    ``Klean.Llvm.Symbolic.Store.check_sound,
+    ``Klean.Llvm.Symbolic.Store.done,
+    ``Klean.Llvm.Symbolic.Store.advance,
+    ``Klean.Llvm.Symbolic.Store.splitValue,
+    ``Klean.Llvm.Symbolic.Store.binary,
+    ``Klean.Llvm.Symbolic.Store.signed_operand,
+    ``Klean.Llvm.Symbolic.Store.masked_disjoint,
+    ``Klean.Llvm.Symbolic.Store.masked_lt,
+    ``Klean.Llvm.Symbolic.Store.publish,
     ``Klean.Llvm.evalVal_of_cval,
     ``Klean.Llvm.evalBinop_of_instrSafe,
     ``Klean.Llvm.applyInstr_binop_safe,

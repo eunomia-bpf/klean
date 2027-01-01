@@ -67,6 +67,7 @@ jobs:
           python3 tests/llvm/diff_check.py /tmp/klean-llvm-diff
           python3 tests/llvm/symbolic_check.py /tmp/klean-llvm-symbolic
           python3 tests/llvm/ub_check.py /tmp/klean-llvm-ub
+          python3 tests/llvm/flags_check.py /tmp/klean-llvm-flags
           python3 tests/llvm/equiv_check.py /tmp/klean-llvm-equiv
           python3 tests/llvm/protocol_check.py
           python3 tests/llvm/ram_check.py /tmp/klean-llvm-ram

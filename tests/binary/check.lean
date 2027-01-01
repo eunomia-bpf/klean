@@ -141,7 +141,8 @@ end Fixture
 
 /- Optional artifact replay. The command in extract_asm_regions.py emits
 numeric literals for kernel replay. --whole checks control flow and --direction
-checks the direction flag. Both modes include the complete
+checks the direction flag. --tables checks guarded dispatch fragments.
+All three modes include the complete
 file, program headers, exact instruction windows and optional symbol slots.
 The default mode only checks fragments, with file binding at runtime. -/
 
@@ -212,7 +213,8 @@ private def tree (file : ByteArray) (start len : Nat) : String :=
     s!"(.node {n} {tree file start n} {tree file (start+n) (len-n)})"
 termination_by len
 
-private def emitFile (file : ByteArray) (img : Image) : IO (Array (Nat × Nat)) := do
+private def emitFile (file : ByteArray) (img : Image) (tables : Bool) :
+    IO (Array (Nat × Nat) × Array Artifact.Mapping) := do
   let some off := le file 32 8 | throw (IO.userError "missing program table")
   let some stride := le file 54 2 | throw (IO.userError "missing program stride")
   let some count := le file 56 2 | throw (IO.userError "missing program count")
@@ -222,6 +224,7 @@ private def emitFile (file : ByteArray) (img : Image) : IO (Array (Nat × Nat)) 
   IO.println s!"def binary : File := ⟨{file.size}, {tree file 0 file.size}⟩"
   let mut segments := #[]
   let mut exec := #[]
+  let mut maps := #[]
   for i in [:count] do
     let pos := off + i * stride
     let some (some seg) := header file false pos | continue
@@ -229,6 +232,8 @@ private def emitFile (file : ByteArray) (img : Image) : IO (Array (Nat × Nat)) 
     let fields := s!"{start} {seg.data.size} {seg.base} {seg.size} {seg.write}"
     segments := segments.push s!"binary.segment {fields} {seg.exec}"
     if seg.exec then exec := exec.push (seg.base, seg.base + seg.data.size, fields)
+    if tables && !seg.write then
+      maps := maps.push (Artifact.Mapping.mk start seg.data.size seg.base seg.size seg.write, seg.exec, fields)
   IO.println s!"def segments : List Segment := [{String.intercalate ", " segments.toList}]"
   IO.println s!"theorem parsed : parse binary.bytes false = some ⟨{img.entry}, segments⟩ := by"
   IO.println s!"  apply File.parsed (off := {off}) (stride := {stride}) (count := {count})"
@@ -240,14 +245,55 @@ private def emitFile (file : ByteArray) (img : Image) : IO (Array (Nat × Nat)) 
     IO.println s!"theorem valid{base} : (text{base}).ok binary := by decide +kernel"
     IO.println s!"theorem mem{base} : (text{base}).segment binary ∈ segments := by"
     IO.println s!"  simp [segments, text{base}, Mapping.segment]"
-  return exec.map fun (base, last, _) => (base, last)
+  for (r, x, fields) in maps do
+    IO.println s!"def ro{r.base} : Mapping := ⟨{fields.replace " " ", "}⟩"
+    IO.println s!"theorem validRo{r.base} : (ro{r.base}).ok binary := by decide +kernel"
+    IO.println s!"theorem memRo{r.base} : (ro{r.base}).segment binary {x} ∈ segments := by"
+    IO.println s!"  simp [segments, ro{r.base}, Mapping.segment]"
+  return (exec.map fun (base, last, _) => (base, last), maps.map Prod.fst)
+
+-- Propose only landings at cuts in the input range. Kernel replay checks
+-- the six source instructions and every landing separately. Intervening
+-- instructions are outside this property.
+private def scanTables (file : ByteArray) (maps : Array Artifact.Mapping) (r : Region)
+    (bs : Chunks) (textBase count : Nat) : IO Nat := do
+  let code := layout r.pc bs
+  let mut cuts : Std.HashMap Nat (List UInt8) := {}
+  for s in code do cuts := cuts.insert s.pc s.bytes
+  let landing (pc : Val) : Option JumpTable.Landing := do
+    let chunk ← cuts[pc.toNat]?
+    guard (canonical pc && (decode chunk).isSome)
+    return (pc.toNat, chunk)
+  let mut tail := bs
+  let mut n := count
+  for s in code do
+    let xs := tail.take 6
+    tail := tail.drop 1
+    let some (.user ⟨.bin .cmp _ (.reg ..) (.imm _), _⟩) := decode s.bytes | continue
+    let some d := JumpTable.recognize s.pc xs | continue
+    let pc := BitVec.ofNat 64 s.pc
+    unless decide (d.valid ∧ lift (layout s.pc xs) = some (chain pc d.ops)) do continue
+    let base := d.table pc
+    let some data := maps.find? (fun m => m.base ≤ base.toNat &&
+        JumpTable.slot base d.count ≤ m.base + m.len) | continue
+    let some other := landing (d.next pc + d.fallback) | continue
+    let some targets := (List.range d.count).mapM (fun j =>
+        let off := data.off + (JumpTable.slot base j - data.base)
+        landing (JumpTable.relative base (file.extract off (off + 4)).data.toList)) | continue
+    IO.eprintln s!"candidate {address s.pc} table={address base.toNat} slots={d.count} {r.name}"
+    IO.println s!"theorem dispatch{n} : JumpTable.Linked binary {s.pc} {xs} {other} {targets} :="
+    IO.println s!"  JumpTable.linked parsed valid{textBase} mem{textBase} validRo{data.base} memRo{data.base} (by decide +kernel)"
+    IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``dispatch{n} do throwError \"axiom audit failed\""
+    n := n + 1
+  return n
 
 def main (args : List String) : IO Unit := do
   let direction := args.head? == some "--direction"
-  let whole := direction || args.head? == some "--whole"
+  let tables := args.head? == some "--tables"
+  let whole := tables || direction || args.head? == some "--whole"
   let accept := if direction then Direction.accept else Control.accept
   let [image, manifest] := (if whole then args.drop 1 else args)
-    | throw (IO.userError "expected [--whole | --direction] IMAGE REGIONS.jsonl")
+    | throw (IO.userError "expected [--whole | --direction | --tables] IMAGE REGIONS.jsonl")
   let file ← IO.FS.readBinFile image
   unless le file 18 2 == some 62 do throw (IO.userError "expected x86-64")
   let linked := le file 16 2 != some 1
@@ -259,10 +305,10 @@ def main (args : List String) : IO Unit := do
   let mut count := 0
   if whole then IO.println "import Solver.AxiomGate"
   IO.println "import Solver.Binary\nopen Solver.Binary\nset_option maxRecDepth 8192"
-  let exec ← if whole then do
+  let (exec, maps) ← if whole then do
                let some im := img | throw (IO.userError "invalid load map")
-               emitFile file im
-             else pure #[]
+               emitFile file im tables
+             else pure (#[], #[])
   for line in ← IO.FS.lines manifest do
     let r : Region ← IO.ofExcept (Lean.Json.parse line >>= Lean.fromJson?)
     let bs := r.chunks.map (·.map UInt8.ofNat)
@@ -282,7 +328,11 @@ def main (args : List String) : IO Unit := do
       for s in layout r.pc bs do
         unless window im (fun addr => (find im addr).any (·.exec)) s.pc s.bytes.length == some s.bytes do
           throw (IO.userError s!"invalid executable window at {address s.pc}")
-    if whole then
+    if tables then
+      let some (base, _) := exec.find? (fun (a,b) => a ≤ r.pc && r.pc + size ≤ b)
+        | throw (IO.userError "missing executable segment")
+      count ← scanTables file maps r bs base count
+    else if whole then
       if accept r.pc size bs then
         IO.eprintln s!"candidate {address r.pc} {size} {r.name}"
         let some (base, _) := exec.find? (fun (a,b) => a ≤ r.pc && r.pc + size ≤ b)
@@ -302,5 +352,7 @@ def main (args : List String) : IO Unit := do
         count := count + 1
     else
       scan r bs
-  if whole then
+  if tables then
+    IO.eprintln s!"ranges={seen.size} proposed_dispatches={count}"
+  else if whole then
     IO.eprintln s!"ranges={seen.size} proposed={count} open={seen.size - count}"

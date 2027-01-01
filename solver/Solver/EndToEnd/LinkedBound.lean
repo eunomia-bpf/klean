@@ -28,26 +28,32 @@ theorem Good.steps {s t : State p} {i : CpuId} {tr : Trace} (ok : Good s i)
     rw [List.length_cons]
     omega
 
-/-- Every execution from the entry retires at most `xs.length` instructions
-and preserves memory. It has stopped exactly when it reaches that length. -/
-def Bounded (pc : Nat) (xs : Block) : Prop :=
-  ∀ (p : Platform) (s : State p) (i : CpuId) (tr : Trace) (t : State p),
-    Steps (machine p i true) (entry s i pc xs) tr t →
-    tr.length ≤ xs.length ∧ t.memory = (entry s i pc xs).memory ∧
-    (tr.length < xs.length → ∃ l u, (machine p i true).step t l u) ∧
-    (tr.length = xs.length → ∀ l u, ¬ (machine p i true).step t l u)
+/-- Bound the concrete execution from the supplied state, keeping its memory intact. -/
+def BoundedFrom (s : State p) (i : CpuId) (n : Nat) : Prop :=
+  ∀ (tr : Trace) (t : State p), Steps (machine p i true) s tr t →
+    tr.length ≤ n ∧ t.memory = s.memory ∧
+    (tr.length < n → ∃ l u, (machine p i true).step t l u) ∧
+    (tr.length = n → ∀ l u, ¬ (machine p i true).step t l u)
 
-theorem Closed.bounded {pc : Nat} {xs : Block} (closed : Closed pc xs) : Bounded pc xs := by
-  intro p s i tr t path
-  have ok : Good (entry s i pc xs) i := (closed p s i).1.initPre
+theorem Good.bounded {s : State p} {i : CpuId} (ok : Good s i) :
+    BoundedFrom s i (code s i).length := by
+  intro tr t path
   obtain ⟨good, count, _, ram⟩ := ok.steps path
-  rw [show code (entry s i pc xs) i = xs from code_install ..] at count
   refine ⟨by omega, ram, fun short => ?_, fun full l u step => ?_⟩
   · have more : code t i ≠ [] := fun h => by simp [h] at count; omega
     obtain ⟨u, det, _⟩ := advance good more
     exact ⟨.tau, u, (det _ _).mpr ⟨rfl, rfl⟩⟩
   · have done : code t i = [] := List.length_eq_zero_iff.mp (by omega)
     simp [machine, done] at step
+
+/-- Every execution from the entry stops after exactly the recorded instruction count. -/
+def Bounded (pc : Nat) (xs : Block) : Prop :=
+  ∀ (p : Platform) (s : State p) (i : CpuId), BoundedFrom (entry s i pc xs) i xs.length
+
+theorem Closed.bounded {pc : Nat} {xs : Block} (closed : Closed pc xs) : Bounded pc xs := by
+  intro p s i
+  have ok : Good (entry s i pc xs) i := (closed p s i).1.initPre
+  simpa only [entry, code_install] using ok.bounded
 
 theorem Receipt.bounded {pc : Nat} {raw : List UInt8} {xs : Block}
     (receipt : Receipt pc raw xs) : Bounded pc xs :=
@@ -148,6 +154,25 @@ theorem Good.forward_steps {s t : State p} {tr : Trace} (ok : Good g s i)
     rw [List.length_cons]
     omega
 
+/-- Upper bound and progress from any state with the checked instruction windows. -/
+def BoundedFrom (g : Table) (s : State p) (i : CpuId) : Prop :=
+  ∀ (tr : Trace) (t : State p), Steps (machine p i g true) s tr t →
+    tr.length ≤ g.length ∧ t.memory = s.memory ∧
+    (code t i ≠ [] → ∃ l u, (machine p i g true).step t l u)
+
+theorem Good.bounded {s : State p} (ok : Good g s i) (up : forwardTable g = true) :
+    BoundedFrom g s i := by
+  intro tr t path
+  obtain ⟨good, count, ram⟩ := ok.forward_steps up path
+  have start : remaining g s i ≤ g.length := by
+    unfold remaining
+    split
+    · exact Nat.zero_le _
+    · exact List.countP_le_length
+  refine ⟨by omega, ram, fun more => ?_⟩
+  obtain ⟨u, step⟩ := progress good more
+  exact ⟨.tau, u, step⟩
+
 /-- Every execution from the entry retires at most `xs.length` instructions,
 preserves memory, and can step while the range has not exited. -/
 def Bounded (pc : Nat) (xs : Block) : Prop :=
@@ -167,14 +192,7 @@ theorem Receipt.bounded {pc : Nat} {raw : List UInt8} {xs : Block}
     (up : forwardTable (layout (BitVec.ofNat 64 pc) xs) = true) : Bounded pc xs := by
   intro p s i tr t g path
   have ok : Good g (entry s i pc xs) i := (receipt.2.2 p s i).1.initPre
-  obtain ⟨good, count, ram⟩ := Good.forward_steps ok up path
-  have start : remaining g (entry s i pc xs) i ≤ xs.length := by
-    unfold remaining
-    split
-    · exact Nat.zero_le _
-    · exact Nat.le_trans List.countP_le_length (Nat.le_of_eq (layout_length ..))
-  refine ⟨by omega, ram, fun more => ?_⟩
-  obtain ⟨u, step⟩ := progress good more
-  exact ⟨.tau, u, step⟩
+  obtain ⟨count, rest⟩ := ok.bounded up tr t path
+  exact ⟨Nat.le_trans count (Nat.le_of_eq (layout_length ..)), rest⟩
 
 end Solver.EndToEnd.LinkedGraph

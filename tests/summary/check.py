@@ -6,6 +6,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "solver/flow"))
 import reduced_product as rp
 import bitwise
+import extrema
 import guard_bounds
 import subtraction
 import truncation
@@ -348,6 +349,7 @@ def calls():
 
 if __name__ == "__main__":
     bitwise.main()
+    extrema.main()
     guard_bounds.main()
     subtraction.main()
     truncation.main()

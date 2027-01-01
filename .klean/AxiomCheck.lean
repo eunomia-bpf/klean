@@ -1,10 +1,10 @@
-import Solver.EndToEnd.LinkedCounter
-import Solver.Certificate.LinkedArray
+import Solver.Certificate.LinkedArrayReloc
 import Solver.Certificate.LinkedOperand
 import Solver.AxiomGate
 import Solver.Core
 import Solver.Core.Submachine
 import Solver.Resource
+import Solver.EndToEnd.LinkedCounter
 import Solver.CallGraph
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
@@ -12,6 +12,7 @@ import Solver.Certificate.LinkedPort
 import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
 import Solver.Certificate.LinkedFrame
+import Solver.Certificate.LinkedCopy
 import Solver.Certificate.LinkedStackPair
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
@@ -124,6 +125,7 @@ import Solver.Binary.Import
 import Solver.Binary.Move
 import Solver.Binary.Restore
 import Solver.Binary.Save
+import Solver.Binary.Resume
 import Solver.Certificate.FlowOwnership
 import Solver.Certificate.RipLea
 import Solver.Llvm.Symbolic.Call
@@ -290,11 +292,13 @@ open Lean
     ``Solver.EndToEnd.LinkedBlock.closed,
     ``Solver.EndToEnd.LinkedBlock.replay,
     ``Solver.EndToEnd.LinkedBlock.Good.steps,
+    ``Solver.EndToEnd.LinkedBlock.Good.bounded,
     ``Solver.EndToEnd.LinkedBlock.Closed.bounded,
     ``Solver.EndToEnd.LinkedBlock.Receipt.bounded,
     ``Solver.EndToEnd.LinkedGraph.Node.ascends,
     ``Solver.EndToEnd.LinkedGraph.remaining_step,
     ``Solver.EndToEnd.LinkedGraph.Good.forward_steps,
+    ``Solver.EndToEnd.LinkedGraph.Good.bounded,
     ``Solver.EndToEnd.LinkedGraph.Receipt.bounded,
     ``Solver.EndToEnd.LinkedGraph.boundary_iff,
     ``Solver.EndToEnd.LinkedGraph.Node.frame,
@@ -1300,6 +1304,14 @@ open Lean
     ``Solver.Certificate.LinkedLeaf.Verified.loaded,
     ``Solver.Certificate.LinkedLeaf.closed,
     ``Solver.Certificate.LinkedLeaf.fetch_loaded,
+    ``Solver.Machine.PolledOutput.observed,
+    ``Solver.Machine.PolledOutput.complete,
+    ``Solver.Machine.PolledOutput.valid_bank,
+    ``Solver.Machine.PolledOutput.read,
+    ``Solver.Machine.PolledOutput.write,
+    ``Solver.Machine.PolledOutput.execute,
+    ``Solver.Machine.SerialPort.valid_polled,
+    ``Solver.Machine.SerialPort.trace_cons,
     ``Solver.Machine.SerialPort.observed,
     ``Solver.Machine.SerialPort.complete,
     ``Solver.Machine.SerialPort.read,
@@ -1341,6 +1353,8 @@ open Lean
     ``Solver.Certificate.LinkedImage.valid_values,
     ``Solver.Certificate.LinkedImage.loaded,
     ``Solver.Certificate.LinkedImage.verified,
+    ``Solver.Certificate.LinkedCopy.forward,
+    ``Solver.Certificate.LinkedCopy.move,
     ``Solver.Certificate.LinkedRead.paired,
     ``Solver.Machine.Memory.Lock.Inv.initial,
     ``Solver.Machine.Memory.Lock.Inv.holder_reads,
@@ -1350,7 +1364,10 @@ open Lean
     ``Solver.Machine.Memory.Lock.satisfied,
     ``Solver.EndToEnd.LinkedPointer.store_loaded,
     ``Solver.EndToEnd.LinkedPointer.stable_of_frame,
+    ``Solver.EndToEnd.LinkedPointer.graphRuns,
     ``Solver.EndToEnd.LinkedPointer.batch,
+    ``Solver.EndToEnd.LinkedPointer.Receipt.bounded,
+    ``Solver.EndToEnd.LinkedPointer.batchBounds,
     ``Solver.EndToEnd.LinkedWrites.Action.frame,
     ``Solver.EndToEnd.LinkedWrites.footprint_length,
     ``Solver.EndToEnd.LinkedWrites.execution,
@@ -1376,6 +1393,8 @@ open Lean
     ``Klean.Llvm.Reduced.binary_sound,
     ``Klean.Llvm.Reduced.address_sound,
     ``Klean.Llvm.Reduced.signExtend_sound,
+    ``Klean.Llvm.Reduced.Span.limit_sound,
+    ``Klean.Llvm.Reduced.scalarTransfer_sound,
     ``Klean.Llvm.Reduced.compareSpan_sound,
     ``Klean.Llvm.Reduced.truncateValue_sound,
     ``Klean.Llvm.Reduced.test_sound,
@@ -1446,6 +1465,8 @@ open Lean
     ``Solver.Binary.Save.readWord,
     ``Solver.Binary.Save.execute,
     ``Solver.Binary.Save.linked,
+    ``Solver.Binary.Resume.resume,
+    ``Solver.Binary.Resume.linked,
     ``Solver.Binary.Stub.Move.correct,
     ``Solver.Binary.Stub.enters,
     ``Solver.Binary.Stub.trap_frame,
@@ -1603,7 +1624,8 @@ run_meta do
   IO.println s!"AxiomGate ok ({cs.length} return summary statements)"
 
 run_meta do
-  let bad := Klean.badAxiomsOf (← getEnv) [``Solver.Certificate.LinkedArray.verified]
+  let bad := Klean.badAxiomsOf (← getEnv) [``Solver.Certificate.LinkedArray.verified,
+    ``Solver.Certificate.LinkedArray.preserved]
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println "AxiomGate ok (indexed ELF function array)"
 

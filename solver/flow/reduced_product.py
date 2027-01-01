@@ -189,6 +189,15 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
         intrinsic = TOTAL_INTRINSIC.fullmatch(name or "")
         if intrinsic:
             width = int(intrinsic[2])
+            if intrinsic[1] in ("umin", "umax"):
+                if len(ins["args"]) != 2:
+                    return None
+                a, b = (read(env, arg, width) for arg in ins["args"])
+                if a is None or b is None:
+                    return None
+                a, b = a.clip(width), b.clip(width)
+                limit = max if intrinsic[1] == "umax" else min
+                return Span(limit(a.lo, b.lo), limit(a.hi, b.hi))
             if (intrinsic[1] != "bswap" or width % 16 == 0) and all(
                     read(env, arg, width) for arg in ins["args"]):
                 return WORD

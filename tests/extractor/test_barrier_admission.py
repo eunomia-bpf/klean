@@ -28,7 +28,7 @@ class BarrierAdmission(unittest.TestCase):
         fn = parse("")
         self.assertNotIn("read_only", ssa.plans(fn))
         plans = ssa.returning_plans(fn)
-        self.assertEqual(sorted(plans), ["returning_access_order"])
+        self.assertEqual(sorted(plans), ["returning_access_order", "returning_defined_stores"])
         out = StringIO()
         K.emit_lean_fn(out, fn)
         definition = out.getvalue().partition("\ndef asmSites_")[0]

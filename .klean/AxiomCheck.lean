@@ -18,6 +18,7 @@ import Solver.EndToEnd.RelyGuarantee
 import Solver.EndToEnd.Layers
 import Solver.EndToEnd.Boot
 import Solver.EndToEnd.BootWrites
+import Solver.EndToEnd.Stages
 import Solver.EndToEnd.CallResource
 import Solver.EndToEnd.BootRelocation
 import Solver.Flow
@@ -232,6 +233,15 @@ open Lean
     ``Solver.Core.private_commutes,
     ``Solver.Core.private_frames,
     ``Solver.Core.Movers.ofPrivate,
+    ``Solver.EndToEnd.Stages.Visible.fetch_eq,
+    ``Solver.EndToEnd.Stages.visible_identity,
+    ``Solver.EndToEnd.Stages.fetchVia_identity,
+    ``Solver.EndToEnd.Stages.visible_of_mapped,
+    ``Solver.EndToEnd.Stages.checkFrom_entry,
+    ``Solver.EndToEnd.Stages.Runs.physical,
+    ``Solver.EndToEnd.Stages.reach_split,
+    ``Solver.EndToEnd.Stages.stage_safety,
+    ``Solver.EndToEnd.Stages.handover,
     ``Solver.EndToEnd.CallResource.preserve,
     ``Solver.EndToEnd.CallResource.valid_safe,
     ``Solver.EndToEnd.CallResource.verified,

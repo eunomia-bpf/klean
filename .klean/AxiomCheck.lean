@@ -72,6 +72,7 @@ import Solver.Llvm.Equiv
 import Solver.Llvm.Symbolic.Store
 import Solver.Llvm.Symbolic.Receive
 import Solver.Llvm.Address
+import Solver.Llvm.PointerCast
 import Solver.Lifecycle
 import Solver.Lifecycle.Protocol
 import Solver.Lifecycle.Drain
@@ -522,6 +523,20 @@ open Lean
     ``Klean.Llvm.Address.elements_apart,
     ``Klean.Llvm.Address.fields_apart,
     ``Klean.Llvm.Address.apply_gep,
+    ``Klean.Llvm.PointerCast.ptrtoint_64,
+    ``Klean.Llvm.PointerCast.inttoptr_64,
+    ``Klean.Llvm.PointerCast.inttoptr_ptrtoint_64,
+    ``Klean.Llvm.PointerCast.ptrtoint_inttoptr_64,
+    ``Klean.Llvm.PointerCast.blockOf_ptrtoint_64,
+    ``Klean.Llvm.PointerCast.ofsOf_ptrtoint_64,
+    ``Klean.Llvm.PointerCast.blockOf_inttoptr_64,
+    ``Klean.Llvm.PointerCast.ofsOf_inttoptr_64,
+    ``Klean.Llvm.PointerCast.bitcast_word,
+    ``Klean.Llvm.PointerCast.bitcast_poison,
+    ``Klean.Llvm.PointerCast.ptrtoint_null,
+    ``Klean.Llvm.PointerCast.inttoptr_null,
+    ``Klean.Llvm.PointerCast.ptrtoint_64_injective,
+    ``Klean.Llvm.PointerCast.inttoptr_64_injective,
     ``Klean.Llvm.Symbolic.fold_eq,
     ``Klean.Llvm.Symbolic.register_eq,
     ``Klean.Llvm.Symbolic.dispatch_eq,

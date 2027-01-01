@@ -9,6 +9,7 @@ import Solver.Certificate.Cutpoint
 import Solver.Certificate.LinkedPort
 import Solver.Certificate.LinkedRead
 import Solver.Certificate.LinkedStackPair
+import Solver.Certificate.LinkedFrame
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
@@ -1344,6 +1345,10 @@ open Lean
     ``Solver.Certificate.LinkedValue.pairedEntry,
     ``Solver.Certificate.LinkedValue.pairedReturn,
     ``Solver.Certificate.LinkedValue.pairedTail,
+    ``Solver.Certificate.LinkedFrame.advance,
+    ``Solver.Certificate.LinkedFrame.progress,
+    ``Solver.Certificate.LinkedFrame.sound,
+    ``Solver.Certificate.LinkedFrame.verified,
     ``Solver.Certificate.LinkedStack.spill,
     ``Solver.Certificate.LinkedStack.indexed_sound,
     ``Solver.Certificate.LinkedStack.advance,

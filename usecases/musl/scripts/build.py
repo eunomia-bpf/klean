@@ -63,8 +63,9 @@ def main():
     ap.add_argument("directory", type=Path)
     args = ap.parse_args()
     root = args.directory.resolve()
-    if root.is_relative_to(HERE.parents[1]):
-        ap.error("choose a directory outside the checkout")
+    repo = HERE.parents[1]
+    if root.is_relative_to(repo) and not root.is_relative_to(repo / ".klean/work"):
+        ap.error("choose a directory outside the checkout or under .klean/work")
     root.mkdir(parents=True, exist_ok=True)
     archive = root / Path(PIN["upstream"]).name
     if not archive.exists():

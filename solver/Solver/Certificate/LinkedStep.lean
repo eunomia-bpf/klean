@@ -52,7 +52,7 @@ theorem scalar_frame (d : GPR) (i : Scalar) (n : Nat) (a : Cpu) (live : a.stoppe
     (legal : (i.op d).lockIllegal = false) (valid : i.valid = true) :
     let b := X86.step ⟨i.op d, n⟩ a
     b.mem = a.mem ∧ b.rip = a.rip + BitVec.ofNat 64 n ∧ b.stopped = false ∧
-      (d ≠ .rsp → b.regs.get .rsp = a.regs.get .rsp) := by
+      (∀ r, d ≠ r → b.regs.get r = a.regs.get r) := by
   simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
   cases i
   case' alu k _ _ _ => cases k
@@ -63,7 +63,7 @@ theorem scalar_frame (d : GPR) (i : Scalar) (n : Nat) (a : Cpu) (live : a.stoppe
   case' rotate k z v => simp only [Scalar.op]; split
   case' shift k z amt => cases amt <;> cases k <;> simp only [Scalar.op] <;> split
   all_goals
-    refine ⟨rfl, rfl, live, fun h => ?_⟩
+    refine ⟨rfl, rfl, live, fun _ h => ?_⟩
     first | exact Regs.get_set_ne _ _ _ _ h | rfl
 
 inductive Action where
@@ -184,7 +184,7 @@ theorem advance {g : Code} {stack nested : Bool} (a : Cpu) (i : Action) (n : Nat
     refine ⟨.inl mem, alive, ?_, fun inside => ?_⟩
     · simpa only [Action.op, rip] using next
     · have ne := safe.resolve_left (by simp [inside])
-      simpa only [saved, Cpu.readMem, Action.op, sp (of_decide_eq_true ne), mem] using keep inside
+      simpa only [saved, Cpu.readMem, Action.op, sp .rsp (of_decide_eq_true ne), mem] using keep inside
   | branch c k =>
     simp only [edges, Bool.and_eq_true] at ok
     obtain ⟨⟨canon, taken⟩, skip⟩ := ok

@@ -39,7 +39,7 @@ def entries(path):
 # File paths and symbol strings do not enter the generated declarations.
 # Search only selects which concrete byte lists to send to the kernel.
 DRIVER = r"""
-import Solver.Certificate.LinkedStack
+import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedValue
 import Solver.AxiomGate
 open Lean Elab Command Solver.Certificate.LinkedImage Solver.Certificate.LinkedLeaf
@@ -83,8 +83,21 @@ run_cmd do
   let starts := entries.foldl (fun set pair => set.insert (pair.1 + bias)) (∅ : Std.HashSet Nat)
   let mut values := 0
   let mut frames := 0
+  let mut abi := 0
   for (addr, extent) in entries do
     let pc := addr + bias
+    if let some (peak, g) := Solver.Certificate.LinkedFrame.discover l width pc extent widths.size then
+      let rows := Solver.Certificate.LinkedFrame.rowsOf g
+      let name := Name.mkSimple s!"abi_{abi}"
+      let id := mkIdent name
+      elabCommand (← `(theorem $id : Solver.Certificate.LinkedFrame.Verified $(quote addr) $(quote bias)
+        (Solver.Certificate.LinkedFrame.graphOf $(quote rows)) $(quote peak) :=
+        Solver.Certificate.LinkedFrame.verified (by decide +kernel)))
+      unless Klean.constantOk (← getEnv) name do throwError "register frame audit failed"
+      let data := rows.map fun ((a, sp, saves, bs) : Solver.Certificate.LinkedFrame.Row) =>
+        [a, sp, saves.length] ++ saves.flatMap (fun (kv : Nat × Nat) => [kv.1, kv.2]) ++ bs
+      IO.println s!"abi {addr} {peak} {data}"
+      abi := abi + 1
     if let some (peak, trap, g) := Solver.Certificate.LinkedStack.discover l width pc extent widths.size then
       let rows := Solver.Certificate.LinkedStack.rowsOf g
       let name := Name.mkSimple s!"frame_{frames}"
@@ -129,7 +142,7 @@ run_cmd do
       IO.println s!"graph {addr} {stack} {data}"
     unless Klean.constantOk (← getEnv) name do throwError "certificate audit failed"
     count := count + 1
-  IO.println s!"checked {count} {values} {frames}"
+  IO.println s!"checked {count} {values} {frames} {abi}"
 """
 
 
@@ -168,7 +181,8 @@ def replay(path, bias=0):
                          text=True, stdout=subprocess.PIPE, env=dict(os.environ, KLEAN_ELF=str(path)))
     if run.returncode:
         raise ValueError(run.stdout[-3000:])
-    slots = count = values = frames = None
+    slots = count = values = frames = abi = None
+    recovered = set()
     framed = set()
     observed = set()
     closed = set()
@@ -212,6 +226,27 @@ def replay(path, bias=0):
             rows[pc].update(runtime_pc=pc + bias, boundary=dict(
                 kind=kind, value=int(number), residual=[], chunks=[bs.hex() for bs in chunks]))
             observed.add(pc)
+        elif tag == "abi":
+            addr, peak, data = value.split(" ", 2)
+            pc = int(addr)
+            graph = []
+            for a, sp, depth, *tail in json.loads(data):
+                saves = list(zip(tail[:2*depth:2], tail[1:2*depth:2]))
+                body = bytes(tail[2*depth:])
+                if (len(saves) != depth or not 0 < len(body) <= 15
+                        or any(r not in (3, 5, 12, 13, 14, 15) for r, _ in saves)):
+                    raise ValueError("invalid register save")
+                graph.append(dict(pc=a, offset=sp, saves=saves, text=body.hex()))
+            if (pc in recovered or len({r["pc"] for r in graph}) != len(graph)
+                    or not any(r["pc"] == pc + bias and not r["offset"] and not r["saves"]
+                               for r in graph)):
+                raise ValueError("inconsistent register frame")
+            # The shared decoder accepts E8 rel32 and C3 as the only exits.
+            calls = [r["pc"] for r in graph if r["text"].startswith("e8")]
+            returns = [r["pc"] for r in graph if r["text"] == "c3"]
+            rows[pc].update(runtime_pc=pc + bias, abi=dict(
+                peak=int(peak), graph=graph, calls=calls, returns=returns, residual=[]))
+            recovered.add(pc)
         elif tag == "frame":
             addr, peak, trap, data = value.split(" ", 3)
             pc = int(addr)
@@ -232,9 +267,9 @@ def replay(path, bias=0):
                 call_depth=max(len(r["saved"]) for r in graph)))
             framed.add(pc)
         elif tag == "checked":
-            count, values, frames = map(int, value.split())
-    if (count != len(closed) or values != len(observed) or frames != len(framed) or slots is None
-            or sha256(path.read_bytes()).hexdigest() != digest):
+            count, values, frames, abi = map(int, value.split())
+    if (abi != len(recovered) or count != len(closed) or values != len(observed) or frames != len(framed)
+            or slots is None or sha256(path.read_bytes()).hexdigest() != digest):
         raise ValueError("incomplete replay or changed ELF")
 
     def tiers(n):
@@ -245,6 +280,13 @@ def replay(path, bias=0):
                     property="exact trace and unchanged memory with constant RAX at SYSCALL or RET, or fixed tail RIP")
     for kind in ("syscall", "ret", "tail"):
         boundary[kind] = tiers(sum(rows[pc]["boundary"]["kind"] == kind for pc in observed))
+    registers = [rows[pc]["abi"] for pc in recovered]
+    abi_report = dict(theorem="Solver.Certificate.LinkedFrame.verified",
+                      property="recover nonvolatile GPRs through first direct call or near return",
+                      tiers=tiers(len(registers)),
+                      with_call=sum(bool(r["calls"]) for r in registers),
+                      with_return=sum(bool(r["returns"]) for r in registers),
+                      with_saves=sum(any(n["saves"] for n in r["graph"]) for r in registers))
     proofs = [rows[pc]["frame"] for pc in framed]
     frame = dict(theorem="Solver.Certificate.LinkedStack.verified",
                  property="data unchanged outside the reported window below entry RSP",
@@ -259,8 +301,8 @@ def replay(path, bias=0):
                 bounded_leaves=leaves, read_only=count - stack_graphs, stack_graphs=stack_graphs,
                 direct_callers=callers,
                 relocations=dict(relative=slots.count(8), glob_dat=slots.count(6), jump_slot=slots.count(7)),
-                tiers=tiers(count), boundary=boundary, frame=frame,
-                LinkedBinaryClosed=len(closed | observed | framed),
+                tiers=tiers(count), boundary=boundary, frame=frame, abi=abi_report,
+                LinkedBinaryClosed=len(closed | observed | framed | recovered),
                 entries=list(rows.values()))
 
 

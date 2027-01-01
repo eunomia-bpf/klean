@@ -98,7 +98,7 @@ def linked(build, image, work):
     report = load(work / "linked.json")
     entries = report.pop("entries")
     closed = {r["address"] for r in entries if r.get("residual") == []
-              or r.get("boundary", {}).get("residual") == []}
+              or any(r.get(k, {}).get("residual") == [] for k in ("boundary", "frame", "abi"))}
     if (report["sha256"] != digest(image) or report["LinkedBinaryClosed"] != len(closed)
             or len(entries) != report["tiers"]["Extracted"]):
         raise ValueError("inconsistent linked receipts")

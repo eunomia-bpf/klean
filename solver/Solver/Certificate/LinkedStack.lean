@@ -230,7 +230,7 @@ theorem advance {g : Graph} {peak : Nat} {base : Val} {trap : Bool} {c : Ctx}
     obtain ⟨valid, ne⟩ := Bool.and_eq_true_iff.mp ok
     obtain ⟨mem, rip, alive, rsp⟩ := LinkedFlow.scalar_frame d i n a live legal valid
     simp only [linked, targets, update, List.all_cons, List.all_nil, Bool.and_true] at edges
-    simp only [Action.op, update, ready, mem, rip, rsp (of_decide_eq_true ne)]
+    simp only [Action.op, update, ready, mem, rip, rsp .rsp (of_decide_eq_true ne)]
     exact ⟨refl, alive, edges, sp, keep⟩
   | adjust sub v =>
     cases sub <;>

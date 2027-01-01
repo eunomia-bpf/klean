@@ -137,8 +137,15 @@ unknown_target:
         subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", mode,
                         "-Wl,-Bsymbolic,-e,read_slot", src, "-o", image], check=True)
         result = replay(bias)
-        assert result["LinkedBinaryClosed"] == 5
-        assert summarize_linked(report, root, image, [])["LinkedBinaryClosed"] == 5
+        assert result["LinkedBinaryClosed"] == 7
+        assert summarize_linked(report, root, image, [])["LinkedBinaryClosed"] == 7
+        # A first-call proof is independent of the callee and continuation.
+        for row in result["entries"]:
+            if row["symbols"][0] in {"bad_return", "bad_continuation"}:
+                assert row["abi"]["calls"] and not row["abi"]["returns"]
+                assert "frame" not in row and "residual" not in row
+        assert result["abi"]["with_call"] == 4
+        assert result["abi"]["with_return"] == 3
         outer, = [r for r in result["entries"] if "outer_scan" in r["symbols"]]
         assert outer["frame"]["call_depth"] == 2 and outer["frame"]["peak"] == 48
         assert result["frame"]["nested_callers"] == 1 and not outer["frame"]["syscall_cut"]
@@ -181,12 +188,12 @@ unknown_target:
         assert raw.count(body) == 1
         # Reverse the MOV direction, preserving the symbol and extent.
         image.write_bytes(raw.replace(body, body.replace(b"\x8b", b"\x89")))
-        assert replay(bias)["LinkedBinaryClosed"] == 4
+        assert replay(bias)["LinkedBinaryClosed"] == 6
         spill = bytes.fromhex("4889742408")
         assert raw.count(spill) == 1
         # The last byte now overlaps the incoming return address.
         image.write_bytes(raw.replace(spill, bytes.fromhex("4889742411")))
-        assert replay(bias)["LinkedBinaryClosed"] == 4
+        assert replay(bias)["LinkedBinaryClosed"] == 6
         # Changing the loop load to a store invalidates all dependent graphs,
         # even when the transfer and caller instructions stay unchanged.
         load = bytes.fromhex("0fb607")
@@ -195,7 +202,9 @@ unknown_target:
         changed = replay(bias)
         assert changed["tiers"]["ClosedForProperty"] == 1
         # A transfer to the callee entry still holds independently of its body.
-        assert changed["LinkedBinaryClosed"] == 2 and changed["boundary"]["tail"]["ClosedForProperty"] == 1
+        assert changed["LinkedBinaryClosed"] == 6 and changed["boundary"]["tail"]["ClosedForProperty"] == 1
+        assert changed["abi"]["with_call"] == 4
+        assert changed["frame"]["through_return"]["ClosedForProperty"] == 1
 
     # Keep all linked bytes intact. A store in the innermost SSA body
     # invalidates both callers' joint memory proofs.
@@ -205,6 +214,59 @@ unknown_target:
     changed = replay(bias)
     assert changed["frame"]["paired"] == 0
     assert changed["frame"]["through_return"]["ClosedForProperty"] == 5
+
+
+def check_registers(root):
+    """The same stack height can mask a corrupted save or a wrong restore."""
+    src, image, report = root / "registers.s", root / "registers", root / "abi.json"
+    src.write_text("""
+.text
+.globl routine
+.type routine,@function
+routine:
+    push %rbx
+    xor %ebx, %ebx
+    sub $8, %rsp
+    mov %edi, 4(%rsp)
+    test %esi, %esi
+    je .Lcall
+    add $8, %rsp
+    pop %rbx
+    ret
+.Lcall:
+    call .Lcallee
+    add $8, %rsp
+    pop %rbx
+    ret
+.Lcallee:
+    ret
+.size routine, .-routine
+.fill 16,1,0x90
+""")
+    solve = HERE.parents[2] / ".lake/build/bin/klean-solve"
+
+    def replay():
+        subprocess.run([solve, "asm", "--linked", image, "--load-bias", str(bias),
+                        "--json", report], check=True)
+        result = json.loads(report.read_text())
+        row, = result["entries"]
+        assert row["frame"]["residual"] == []  # Independent stack window property.
+        return row.get("abi")
+
+    for mode, bias in [("-no-pie", 0), ("-shared", 0x400000)]:
+        subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", mode,
+                        "-Wl,-e,routine", src, "-o", image], check=True)
+        abi = replay()
+        assert abi["peak"] == 24 and len(abi["returns"]) == len(abi["calls"]) == 1
+        call, = [n for n in abi["graph"] if n["pc"] in abi["calls"]]
+        assert call["saves"] == [[3, 2**64 - 8]] and call["offset"] == 2**64 - 16
+        original = report.read_bytes()
+        assert replay() == abi and original == report.read_bytes()
+        raw = image.read_bytes()
+        for old, new in [("5bc3e8", "5dc3e8"), ("897c2404", "897c2405")]:
+            assert raw.count(bytes.fromhex(old)) == 1
+            image.write_bytes(raw.replace(bytes.fromhex(old), bytes.fromhex(new)))
+            assert replay() is None
 
 
 def check_values(root):
@@ -291,6 +353,7 @@ def main():
         build = Path(tmp).resolve()
         check_build_paths(build)
         check_linked(build)
+        check_registers(build)
         check_values(build)
         work = build / "run"
         src = HERE / "fixture.c"

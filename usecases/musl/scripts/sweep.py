@@ -186,8 +186,21 @@ def summarize_linked(path, build, artifact, commands):
     entries = report.pop("entries")
 
     def closed(row):
-        return (row.get("residual") == [] or row.get("boundary", {}).get("residual") == []
-                or row.get("frame", {}).get("residual") == [])
+        return row.get("residual") == [] or any(
+            row.get(k, {}).get("residual") == [] for k in ("boundary", "frame", "abi"))
+
+    abi = [r["abi"] for r in entries if "abi" in r]
+    for proof in abi:
+        graph = proof["graph"]
+        if (proof["residual"] != []
+                or proof["calls"] != [n["pc"] for n in graph if n["text"].startswith("e8")]
+                or proof["returns"] != [n["pc"] for n in graph if n["text"] == "c3"]):
+            raise ValueError("inconsistent register frame exits")
+    if (len(abi) != report["abi"]["tiers"]["ClosedForProperty"]
+            or sum(bool(p["calls"]) for p in abi) != report["abi"]["with_call"]
+            or sum(bool(p["returns"]) for p in abi) != report["abi"]["with_return"]
+            or sum(any(n["saves"] for n in p["graph"]) for p in abi) != report["abi"]["with_saves"]):
+        raise ValueError("inconsistent register frame summary")
 
     frames = [r["frame"] for r in entries if "frame" in r]
     for cut, label in [(False, "through_return"), (True, "syscall_cut")]:

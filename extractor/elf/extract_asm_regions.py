@@ -11,7 +11,11 @@ IMAGE on the Lean command line, use --whole for local control flow or
 --direction for the direction flag. With DF clear on entry, the latter
 checks that DF stays clear except at a repeat followed by CLD or at CLD
 itself. It places no restriction on the destination of an indirect call.
-Run either mode separately on the object manifest to include unsized code.
+Use --indirect to prove target operands at individual near calls and jumps.
+It reports the start of each checked fragment and its setup length. The
+target value depends on the fragment's entry state. Destination validity
+and reachability from a function entry remain open.
+Run each mode separately on the object manifest to include unsized code.
 Only count receipts after the emitted file passes Lean.
 
 With ET_REL inputs after IMAGE, map each object's text section through its

@@ -200,6 +200,56 @@ for a tail jump and the accumulator value otherwise. `LinkedBinaryClosed`
 counts distinct addresses with any of these proofs. `paired_entries`
 counts addresses with at least one corresponding SSA observation.
 
+### Indirect call and jump operands
+
+The [indirect transfer checker](../../solver/Solver/Binary/Indirect.lean)
+verified **172 distinct transfer addresses** in 116 of the 1,805 sized
+`.text` function ranges of the shared object above. The other ranges
+contained no indirect near calls or jumps in the proposed disassembly.
+
+| Target source | Calls | Jumps |
+|---|---:|---:|
+| Register | 41 | 77 |
+| Memory word | 51 | 3 |
+
+The checker walks back from each transfer over contiguous scalar
+instructions and register pops that preserve data memory and the target
+register or address inputs. A store, an unsupported instruction or a
+possible clobber ends the search. The 172 fragments cover 1,595 bytes
+and 504 instructions. Of these fragments, 100 include setup instructions
+and 72 begin at the transfer itself.
+
+A separate replay of the 26 nonempty standalone assembly regions found
+two sites. The 37-byte fragment in `longjmp` restores registers and jumps
+through the word at entry RDI + 56. The six-byte fragment in `clone`
+clears EBP and pops RDI before calling through entry R9. Its proof starts
+after the conditional branch. It assumes no particular syscall result.
+
+For each fragment Lean checks a sequential execution on the loaded
+bytes. It reads the target from the fragment's initial registers and ISA
+data memory, using the following PC for RIP-relative addressing. A call
+to a canonical target pushes that PC and the saved word reads back
+correctly, even if the push overwrites the target slot. A noncanonical
+target stops the model before a push. The proof leaves entry reachability,
+the set of allowed destinations, execution at the destination, runtime
+relocations and exception delivery open. These site counts add no
+whole-function control-flow or SSA pairing credit.
+
+To replay the sized ranges, run the following from the repository root.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py --functions "$image" > "$target/functions.jsonl"
+lake env lean --run tests/binary/check.lean --indirect "$image" "$target/functions.jsonl" \
+  > "$target/indirect.lean"
+lake env lean "$target/indirect.lean"
+```
+
+For the standalone replay, replace `--functions "$image"` with
+`"$image"` followed by the assembly object paths from the build.
+Count the proposed sites only after the final command checks the file
+and audits each generated theorem.
+
 ### Replaying the linked image
 
 To run linked replay with the existing SSA snapshot, use GNU readelf,

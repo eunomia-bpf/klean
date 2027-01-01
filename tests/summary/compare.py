@@ -32,7 +32,7 @@ def baseline(files):
                 continue
             code = rp.declaration(fn)
             result = search(fn)
-            closed = result is not None and not result[1]
+            closed = result is not None and not any(result[1:])
             if closed:
                 i = len(pending)
                 name = f"Before{i}.fn_{rp.extract.lean_symbol(fn['name'])}"

@@ -15,6 +15,7 @@ target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:
 
 declare void @external()
 declare i32 @status()
+declare i32 @llvm.read_register.i32(metadata)
 
 define void @guarded(i32 %mode) {
 entry:
@@ -35,6 +36,25 @@ out:
 define void @unguarded() {
 entry:
   %r = call i32 @status()
+  %c = icmp eq i32 %r, 0
+  br i1 %c, label %out, label %out
+out:
+  ret void
+}
+
+define void @indirect(ptr %f, ptr %p) {
+entry:
+  %g = load ptr, ptr %p
+  %r = call i32 %g()
+  %c = icmp eq i32 %r, 0
+  br i1 %c, label %out, label %out
+out:
+  ret void
+}
+
+define void @register() {
+entry:
+  %r = call i32 @llvm.read_register.i32(metadata !0)
   %c = icmp eq i32 %r, 0
   br i1 %c, label %out, label %out
 out:
@@ -83,6 +103,8 @@ out:
 }
 
 declare ptr @pointer()
+
+!0 = !{!"rsp"}
 """
 
 SCALARS = """
@@ -133,8 +155,21 @@ class SweepProposals(unittest.TestCase):
         dispatch.flow_cache.run_lean(dispatch.certificates(batch), len(batch),
                                      dispatch.flow_cache.MEMORY_MIB)
 
-    def test_rejects_a_selector_on_a_call_result(self):
-        self.assertIsNone(self.proposal("unguarded"))
+    def test_call_results_rest_on_a_contract(self):
+        batch = [self.proposal(name) for name in ("unguarded", "unguarded_base", "indirect")]
+        self.assertEqual([(row["call_results"], row["loads"]) for _, row in batch],
+                         [(True, False), (True, False), (True, False)])
+        self.assertTrue(all(row["residual"] == ["softwareContract"] for _, row in batch))
+        code = dispatch.certificates(batch)
+        self.assertEqual(code.count(": VerifiedDefinedCalls "), len(batch))
+        # The same facts must fail once the call premise is removed.
+        code += ('theorem cert_3 : check Dispatch0.fn_unguarded [] false = false := '
+                 'by decide +kernel\n')
+        dispatch.flow_cache.run_lean(code, len(batch) + 1, dispatch.flow_cache.MEMORY_MIB)
+
+    def test_rejects_a_selector_on_an_intrinsic_result(self):
+        self.assertIsNone(self.proposal("register"))
+        self.assertIsNone(self.proposal("unguarded", returns_twice=True))
 
     def test_scalar_calls_and_load_premise(self):
         mixed, loaded = llvm.parse_ll(SCALARS)
@@ -151,7 +186,7 @@ class SweepProposals(unittest.TestCase):
 
     def test_rejects_unsafe_scalar_calls_even_with_the_original_facts(self):
         good = "@llvm.fshl.i8(i8 %x, i8 %n, i8 3)"
-        bad = (good.replace("i8 3", "i8 poison"), good.replace("i8 %n", "i8 %r"),
+        bad = (good.replace("i8 3", "i8 poison"),
                "@llvm.ctlz.i8(i8 %x, i1 true)", "@llvm.abs.i8(i8 %x, i1 true)",
                "@llvm.bswap.i8(i8 %x)")  # Invalid byte-swap width.
         self.assertEqual(SCALARS.count(good), 1)
@@ -164,6 +199,15 @@ class SweepProposals(unittest.TestCase):
                          f'theorem cert_{i} : check Bad{i}.fn_mixed [("entry", ["x"])] false '
                          '= false := by decide +kernel\n')
         dispatch.flow_cache.run_lean(code, len(bad), dispatch.flow_cache.MEMORY_MIB)
+
+    def test_scalar_call_over_a_callee_result_is_conditional(self):
+        mixed, _ = llvm.parse_ll(SCALARS.replace("i8 %n, i8 3)", "i8 %r, i8 3)"))
+        batch = [dispatch.candidate("unit.c", mixed, False)]
+        self.assertTrue(batch[0][1]["call_results"])
+        code = dispatch.certificates(batch)
+        code += ('theorem cert_1 : check Dispatch0.fn_mixed [("entry", ["x"])] false '
+                 '= false := by decide +kernel\n')
+        dispatch.flow_cache.run_lean(code, 2, dispatch.flow_cache.MEMORY_MIB)
 
     @staticmethod
     def scalar_fn(call, decl="i8 @llvm.ctpop.i8(i8)", ty="i8"):
@@ -235,9 +279,6 @@ attributes #0 = {{ nounwind }}
     def test_rejects_shifts_that_can_produce_poison(self):
         self.assertIsNone(self.proposal("overshift"))
         self.assertIsNone(self.proposal("exact"))
-
-    def test_rejects_an_address_over_an_untracked_base(self):
-        self.assertIsNone(self.proposal("unguarded_base"))
 
     def test_rejects_calls_beside_returns_twice(self):
         self.assertIsNone(self.proposal("guarded", returns_twice=True))

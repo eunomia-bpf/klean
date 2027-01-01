@@ -91,3 +91,12 @@ python3 scripts/run_lean_tests.py
   reproducible command output.
 - Never commit secrets, credentials, local paths, or private infrastructure
   details.
+
+## 7. Task Granularity
+
+Prefer cohesive vertical slices: when an issue specifies a feature, its
+proofs and its tests belong together in one pull request. Keep pull requests
+small enough to review cleanly, but avoid over-splitting a substantial task
+into micro-PRs or single-edge-case regressions unless the sub-issue is itself
+a substantial, self-contained unit of work. This is a reminder, not a rigid
+gate.

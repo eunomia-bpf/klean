@@ -1831,6 +1831,14 @@ def lean_call(ins):
     return f"{{ callee := {callee}, args := {args}, ret := {ret} }}"
 
 
+# `lean_ty` sizes only these. Every other type would become an 8-byte pointer.
+SIZED = r"(?:i[1-9]\d*|ptr)"
+SIZED_ACCESS = re.compile(
+    rf"(?:load|store)(?:\s+(?:atomic|volatile))*\s+{SIZED}(?![\w(]|\s+addrspace\b)")
+# No emitted instruction defines this register, so reading it has no result.
+UNSIZED = '(Val.reg "<unsized>")'
+
+
 def emit_insn(ins, entry_slot=None):
     r = ins.get("result")
     res = "some " + json.dumps(r[1:]) if r and r.startswith("%") else "none"
@@ -1863,6 +1871,12 @@ def emit_insn(ins, entry_slot=None):
         if op == "trunc" and ins.get("flags"):
             flags = ", ".join(f"{k} := true" for k in ("nsw", "nuw") if ins["flags"].get(k))
             body += f" {{ {flags} }}"
+    elif op in ("load", "store") and not SIZED_ACCESS.match(ins.get("raw", "")):
+        body = (f"Instr.load (Ty.i 8) {UNSIZED} 0" if op == "load"
+                else f"Instr.store (Ty.i 8) {UNSIZED} {UNSIZED} 0")
+    elif (op == "gep" and not {"byte_offset", "stride_bytes"} & ins.keys()
+          and not re.fullmatch(SIZED, ins.get("elem", ""))):
+        body = f"Instr.gep (Ty.i 8) {UNSIZED} []"
     elif "pointer_bits" in ins:
         # The scalar evaluator represents integral pointers as packed words.
         src, dst = (int(iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))

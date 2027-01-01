@@ -86,8 +86,8 @@ def step (a : Abs) (s : Stmt) : Option Abs :=
   | .binop op fl w x y =>
     if plain fl && decide (0 < w) && total op w y && operand a.regs w x && operand a.regs w y then
       some (bind a s.result w) else none
-  | .icmp _ w x y =>
-    if decide (0 < w) && operand a.regs w x && operand a.regs w y then
+  | .icmp _ ty x y =>
+    if decide (0 < ty.bits) && operand a.regs ty.bits x && operand a.regs ty.bits y then
       some (bind a s.result 1) else none
   | .select c ty t f =>
     if operand a.regs 1 c && operand a.regs ty.bits t && operand a.regs ty.bits f then
@@ -349,10 +349,14 @@ theorem step_sound (provides : Provides env prog calls) {a out : Abs} {s : Stmt}
       obtain ⟨⟨positive, left⟩, right⟩ := h
       obtain ⟨u, gotU, _⟩ := operand_sound holds.regs left
       obtain ⟨v, gotV, _⟩ := operand_sound holds.regs right
-      have width : (w == 0) = false := beq_false_of_ne (Nat.ne_of_gt positive)
+      have width : (w == 0) = false := by
+        cases w with
+        | int bits => exact show (bits == 0) = false from beq_false_of_ne (Nat.ne_of_gt positive)
+        | ptr => rfl
       have bit : ∀ b : Bool, (if b = true then 1 else 0) < 2 ^ 1 := by decide
       exact local_ _ (by simp [site, kind]) (by simp [internal, kind])
-        (by simp [applyInstr, kind, width, gotU, gotV]; rfl) (holds.bind _ (bit _))
+        (by simp only [applyInstr, kind, width, Bool.false_eq_true, ↓reduceIte, gotU, gotV,
+          Option.bind_eq_bind, Option.bind_some, Option.pure_def]; rfl) (holds.bind _ (bit _))
   | select c ty t f =>
     simp only [step, kind] at ok
     split at ok <;> try contradiction

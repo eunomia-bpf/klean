@@ -37,12 +37,16 @@ CHECKED = """  %s = call { i32, i1 } @llvm.uadd.with.overflow.i32(i32 %x, i32 1)
 class LoweredAdmission(unittest.TestCase):
     def test_certificates_check(self):
         batch = []
-        for body in (CASTS, CHECKED, "  call void @out()\n" + CASTS):
+        ordered = """  %v = load i32, ptr %p, align 4
+  call void @out()
+  store i32 %v, ptr %p, align 4
+  ret i64 0
+"""
+        for body in (CASTS, CHECKED, "  call void @out()\n" + CASTS, ordered):
             fn = parse(body)
             plans = {k: v for k, v in ssa.plans(fn).items()
                      if k in ("read_only", "step_bounds")}
-            if bound := ssa.returning_step_plan(fn):
-                plans[ssa.RETURNING] = dict(ranks=bound[0], limit=bound[1])
+            plans.update(ssa.returning_plans(fn))
             out = StringIO()
             K.emit_lean_fn(out, fn)
             definition = out.getvalue().partition("\ndef asmSites_")[0]
@@ -50,7 +54,8 @@ class LoweredAdmission(unittest.TestCase):
             batch.append((dict(name=fn["name"]), definition, plans))
         self.assertEqual([sorted(plans) for _, _, plans in batch],
                          [["read_only", "step_bounds"], ["read_only", "step_bounds"],
-                          [ssa.RETURNING]])
+                          ["returning_read_only", "returning_step_bounds"],
+                          ["returning_access_order", "returning_step_bounds"]])
         with tempfile.NamedTemporaryFile() as guard:
             ssa.check(batch, guard)
 

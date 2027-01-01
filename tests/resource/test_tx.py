@@ -100,6 +100,23 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(report["stats"]["unsummarized"], {
             "unmodeled counter update": 11, "callee without summary": 2, "unbounded height": 1,
             "no fixed point": 1})
+        # The two "callee without summary" functions are blocked by their
+        # own callees: above by opaque, indirectly by quoted. Counts are
+        # largest first; each blocker entry counts every unsummarized
+        # function reaching it, including the blocker itself.
+        by_name = {b["name"]: b for b in report["stats"]["blockers"]}
+        self.assertEqual(by_name["opaque"]["blocked"], 2)
+        self.assertEqual(by_name["opaque"]["reason"], "unmodeled counter update")
+        self.assertEqual(by_name["quoted"]["blocked"], 2)
+        self.assertEqual(by_name["stores"]["blocked"], 1)
+        self.assertEqual(by_name["deeper"]["blocked"], 1)
+        self.assertEqual(by_name["deeper"]["reason"], "no fixed point")
+        self.assertEqual(by_name["grows"]["blocked"], 1)
+        self.assertEqual(by_name["grows"]["reason"], "unbounded height")
+        self.assertEqual(report["stats"]["blockers"],
+                         sorted(report["stats"]["blockers"],
+                                key=lambda b: (-b["blocked"], b["unit"], b["name"])))
+        self.assertEqual(report["blockers"], report["stats"]["blockers"])
 
     def test_root_underflow(self):
         code, report = self.run_tool("--root", "unlock", "--propose-only")

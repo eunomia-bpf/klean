@@ -254,14 +254,45 @@ def explore(blocks, summaries, limit):
     return (-low, high, tuple(sorted(deltas))), [sorted(s) for s in heights]
 
 
+def blockers(rows, graph):
+    """Root-cause blockers of unsummarized functions, largest reach first.
+
+    Each unsummarized function names the blocker it reaches: its own
+    scan or fixed-point failure, or the blocker of the first unsummarized
+    callee in its call graph. Returns one entry per blocker, with the
+    number of defined unsummarized functions blocked by it.
+    """
+    blocked = {}
+    for i, row in enumerate(rows):
+        if "summary" in row or row.get("unit") == "*":
+            continue
+        cause = row.get("blocker")
+        if cause is not None:
+            blocked.setdefault(cause, []).append(i)
+    out = []
+    for cause, victims in blocked.items():
+        out.append(dict(unit=rows[cause]["unit"], name=rows[cause]["name"],
+                        reason=rows[cause]["reason"], blocked=len(victims)))
+    out.sort(key=lambda e: (-e["blocked"], e["unit"], e["name"]))
+    return out
+
+
 def infer(rows, graph, limit):
     """Callee components first. Recursion iterates from the empty summary."""
     summaries = {}
     for members in tarjan(graph):
         inside = set(members)
         bad = next((rows[i]["reason"] for i in members if rows[i]["reason"]), None)
-        if not bad and any(j not in inside and rows[j]["reason"] for i in members for j in graph[i]):
-            bad = "callee without summary"
+        cause = next((i for i in members if rows[i]["reason"]), None)
+        if not bad:
+            bad = "callee without summary" if any(
+                j not in inside and rows[j]["reason"]
+                for i in members for j in graph[i]) else None
+            if bad:
+                # Callee components are already processed: inherit their cause.
+                cause = next((rows[j]["blocker"] for i in members for j in graph[i]
+                              if j not in inside and rows[j]["reason"]
+                              and rows[j].get("blocker") is not None), None)
         if not bad:
             summaries.update((i, (0, 0, ())) for i in members)
             for _ in range(limit + 2):
@@ -269,16 +300,18 @@ def infer(rows, graph, limit):
                 for i in members:
                     found = explore(rows[i]["blocks"], summaries, limit)
                     if found is None:
-                        bad = "unbounded height"
+                        bad, cause = "unbounded height", i
                         break
                     changed |= found[0] != summaries[i]
                     summaries[i], rows[i]["heights"] = found
                 if bad or not changed:
                     break
             else:
-                bad = "no fixed point"
+                bad, cause = "no fixed point", members[0]
+        own = {i for i in members if rows[i]["reason"]}
         for i in members:
             if bad:
+                rows[i]["blocker"] = i if i in own else cause
                 rows[i]["reason"] = rows[i]["reason"] or bad
                 summaries.pop(i, None)
             else:
@@ -368,7 +401,7 @@ def analyze(paths, rules, resource, limit, flags=0):
     for i, row in enumerate(rows):
         if "summary" in row:
             keys[i] = len(keys)
-    return rows, keys
+    return rows, keys, graph
 
 
 def main():
@@ -398,7 +431,7 @@ def main():
     paths = ([(args.ir.name, args.ir)] if args.ir else
              [(p.relative_to(args.work_dir).as_posix(), p)
               for p in sorted(args.work_dir.rglob("*.ll"))])
-    rows, keys = analyze(paths, rules, resource, args.limit, args.flag_mask)
+    rows, keys, graph = analyze(paths, rules, resource, args.limit, args.flag_mask)
     if not keys:
         ap.error("no function has a summary")
     args.out_dir.mkdir(parents=True, exist_ok=True)
@@ -413,6 +446,7 @@ def main():
     roots = {name: [r.get("summary", [None])[0] for r in defined if r["name"] == name]
              for name in args.root}
     rejected = sorted(name for name, reqs in roots.items() if reqs != [0])
+    report_blockers = blockers(rows, graph)
     stats = dict(
         resource=resource, flag_mask=args.flag_mask, functions=len(defined), summarized=len(certified),
         active=len(active), preserving=len(certified) - len(active),
@@ -420,6 +454,7 @@ def main():
         without_assumed_callees=sum(not r["open"] for r in certified),
         active_without_assumed_callees=sum(not r["open"] for r in active),
         unsummarized=dict(Counter(r["reason"] for r in defined if "summary" not in r)),
+        blockers=report_blockers,
         rejected_roots=rejected, replayed=not args.propose_only)
     if args.json:
         listing = [dict(key=k, unit=rows[i]["unit"], name=rows[i]["name"],
@@ -427,7 +462,8 @@ def main():
                         deltas=rows[i]["summary"][2], active=rows[i]["active"],
                         assumed_callees=rows[i]["open"])
                    for i, k in keys.items() if rows[i]["unit"] != "*"]
-        args.json.write_text(json.dumps(dict(stats=stats, functions=listing), indent=1))
+        args.json.write_text(json.dumps(
+            dict(stats=stats, functions=listing, blockers=report_blockers), indent=1))
     print(json.dumps(stats))
     return 1 if rejected else 0
 

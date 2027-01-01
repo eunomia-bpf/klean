@@ -49,6 +49,7 @@ import Solver.EndToEnd.LinkedPointer
 import Solver.EndToEnd.LinkedAllocation
 import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
+import Solver.EndToEnd.LinkedPrefix
 import Solver.EndToEnd.LinkedWritesBound
 import Solver.Flow
 import Solver.EndToEnd.SSA

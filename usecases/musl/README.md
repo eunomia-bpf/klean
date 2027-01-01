@@ -331,6 +331,44 @@ lake env lean --run tests/binary/check.lean --save "$image" \
 lake env lean "$target/Save.lean"
 ```
 
+### Resuming a saved continuation
+
+The [paired replay](../../solver/Solver/Binary/Resume.lean) found one
+matching pair in the reference ELF. Scanning all of `.text` and scanning
+the 26 nonempty assembly regions separately gave the same pair. The
+two unsized entries still count separately from the frame and SSA totals.
+
+| Property | Extracted pairs | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+|---|---:|---:|---:|---:|
+| Restore the saved continuation across a caller trace | 1 | 1 | 1 | 0 |
+
+Under the save premises above, 12 steps from `0x79288` return zero.
+Suppose a subsequent trace on the same byte machine reaches `0x79260`
+on the same running CPU. At that point RDI must point to the original
+record and its eight quadwords must equal their values just after the
+save returned. The trace may change the original return slot, stack
+pointer and saved registers.
+
+Lean then constructs 11 more steps through the indirect jump. RIP and
+RSP equal their values just after the first return. RBX, RBP and R12–R15
+equal their values at save entry. RAX holds the low 32 bits of RSI at
+restore entry, zero-extended and with zero replaced by one. The restore
+leaves local data memory unchanged. The proof joins all three traces and
+checks both instruction sequences against the same loaded ELF.
+
+The caller still owes reachability of the restore and preservation of
+the record. The proof assumes immutable text and local ISA data memory.
+Stack lifetime, address translation, interference and C semantics remain
+open.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py "$image" > "$target/text.jsonl"
+lake env lean --run tests/binary/check.lean --resume "$image" \
+  "$target/text.jsonl" > "$target/Resume.lean"
+lake env lean "$target/Resume.lean"
+```
+
 ### Stack windows and nested calls
 
 | Stack-window property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |

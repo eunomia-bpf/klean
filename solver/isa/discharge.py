@@ -724,6 +724,72 @@ def repeat_store(site, suffix):
                           fault_gate="external", interrupt_interleaving="external"))]
 
 
+def arithmetic_case(site, text):
+    """Tied integer accumulators with register and nonnegative immediate sources."""
+    ty = site["signature"]
+    if ty not in ("i32", "i64") or not site.get("result"):
+        return None
+    suffix = "q" if ty == "i64" else "l"
+    parts = re.split(r"[;\n]", text)
+    if not re.match(r"(?:add|adc|sub|and|or|xor)[lq]\s", parts[0]):
+        return None
+    clobbers = site["clobbers"]
+    require(len(set(clobbers)) == len(clobbers))
+    require(set(clobbers) <= {"memory", "cc", "flags", "fpsr", "dirflag"})
+    require(site["constraints"].split(",") ==
+            ["=r", "r", "0"] + ["~{" + c + "}" for c in clobbers])
+    args = templates.inputs(site)
+    require(all(re.fullmatch(ty + r" (?:%[-\w.$]+|-?\d+)", arg) for arg in args.values()))
+    dst, src = (register(r, suffix, 0) for r in REGS[:2])
+    asm, rows = [], []
+    uses_input = False
+    for part in parts:
+        op = re.fullmatch(r"(add|adc|sub|and|or|xor)([lq])\s+(\$1|\$\$(?:0x[\da-fA-F]+|0|[1-9]\d*))\s*,\s*\$0",
+                          part.strip())
+        require(op and op[2] == suffix)
+        if op[3] == "$1":
+            value, term = src.text, f".reg .{src.reg}"
+            uses_input = True
+        else:
+            n = int(op[3][2:], 0)
+            require(n < 2**31)
+            value, term = f"${n}", f".{'short' if n < 128 else 'imm'} {n}"
+        asm.append(f"{op[1]}{suffix} {value}, {dst.text}")
+        rows.append(f"⟨{str(suffix == 'q').lower()}, .{op[1]}, .{dst.reg}, {term}⟩")
+    require(uses_input)
+    return Case("x86_64", "\n".join(asm), "[" + ", ".join(rows) + "]", kind="arithmetic")
+
+
+def literal_case(site, text):
+    """Register immediate followed by a unary operation on the same output."""
+    m = re.fullmatch(
+        r"(movl?|movabsq)\s+\$\$(~?)(0[xX][0-9A-Fa-f]+|0|[1-9][0-9]*),\s*\$0"
+        r"\s*(?:;|\n)\s*(not|inc|dec|neg)([lq]?)\s+\$0", text)
+    if not m:
+        return None
+    mov, invert, token, op, suffix = m.groups()
+    require(site["result"] and not site["operands"] and site["signature"] in ("i32", "i64"))
+    clobbers = site["clobbers"]
+    require(set(clobbers) <= {"cc", "flags", "dirflag", "fpsr", "memory"})
+    require(op == "not" or {"cc", "flags"}.intersection(clobbers))
+    output, *rest = site["constraints"].split(",")
+    require(output in ("=r", "=&r") and rest == ["~{" + c + "}" for c in clobbers])
+    wide = site["signature"] == "i64"
+    size, reg, tag = (64, "%rcx", "q") if wide else (32, "%ecx", "l")
+    # For 64 bits require the explicit immediate form. The short MOV
+    # sign-extends imm32 and must not be assigned a ten-byte instruction.
+    require((mov == "movabsq") == wide and suffix in ("", tag))
+    value = int(token, 0)
+    require(value < 1 << size)
+    if invert:
+        value = (1 << size) - 1 - value
+    printed = value - (1 << 64) if wide and value >= 1 << 63 else value
+    mnemonic = "movabsq" if wide else "movl"
+    asm = f"{mnemonic} ${printed}, {reg}\n{op}{tag} {reg}"
+    return Case("x86_64", asm, f"{str(wide).lower()} .rcx {value} .{op}",
+                kind="literal", lengths=(10, 3) if wide else (5, 2))
+
+
 def compare_case(site, text):
     """Two register instructions with explicit ties and independent widths."""
     match = re.fullmatch(
@@ -846,7 +912,7 @@ def project(site, reason):
         return [([transfer(op) for op in ops], dict(local_target=targets[0])
                  if isinstance(targets[0], int) else dict(successors=targets))
                 for ops, targets in paths]
-    if pair := compare_case(site, text):
+    if pair := compare_case(site, text) or arithmetic_case(site, text) or literal_case(site, text):
         return [([pair], dict(fallthrough=True, compiler_barrier="memory" in site["clobbers"],
                               register_binding="external"))]
     if repeat := re.fullmatch(r"rep\s+stos([bwlq])", text):
@@ -912,10 +978,12 @@ def project(site, reason):
 
 def encode(case, mc):
     """Round-trip each instruction separately. Reject fixups and extra rows."""
-    if case.kind == "compare":
+    if case.kind in ("compare", "literal"):
         parts = [encode(Case(case.arch, op), mc) for op in case.asm.splitlines()]
         require(tuple(map(len, parts)) == case.lengths, "unexpected instruction boundaries")
         return b"".join(parts)
+    if case.kind == "arithmetic":
+        return b"".join(encode(Case(case.arch, op), mc) for op in case.asm.splitlines())
     if case.kind in ("saveFlags", "stiHlt", "counter", "msrStatus"):
         if case.kind == "counter":
             require(case.op in ("rdtsc", "rdtscp", "rdpmc"))
@@ -1226,6 +1294,19 @@ MACHINE_LEMMAS = {"descriptor": "Solver.Isa.Descriptor.effect",
 
 
 def certificate(case, data, name):
+    if case.kind == "arithmetic":
+        encoded = ", ".join(f"0x{b:02x}" for b in data)
+        return f"""
+open Solver.Isa.Jit.X64
+def {name}Ops : List Arithmetic := {case.op}
+theorem {name}Effect :
+    Arithmetic.bytes {name}Ops = [{encoded}] ∧
+    Klean.Isa.IsaDischarge.x86 ({name}Ops.map fun a => instr a.code) (Arithmetic.run {name}Ops) :=
+  Arithmetic.sequence _ _ (by decide +kernel)
+theorem {name} :
+    let t := X86.run ({name}Ops.map fun a => instr a.code) (initial 0)
+    t.stopped = false ∧ t.rip = {len(data)} := by decide +kernel
+"""
     if case.kind == "compare":
         return f"""
 def {name}Code : Solver.Isa.Compare.Code := {case.op}
@@ -1239,6 +1320,13 @@ theorem {name} :
         return privilege_certificate(case, data, name)
     if case.arch == "x86_64":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
+        if case.kind == "literal":
+            return f"""
+open Solver.Isa.Jit.Expansion.X64 in
+theorem {name} : [{encoded}] = encoding {case.op} := by decide +kernel
+open Solver.Isa.Jit.Expansion.X64 in
+theorem {name}Effect : Effect {case.op} [{encoded}] := effect _ _ _ _ {name}
+"""
         if case.kind == "repeatStore":
             size = case.op.split()[-1]
             width = SIZES[case.asm.split()[1][-1]] // 8
@@ -1380,7 +1468,8 @@ def discharge(sites, work, mc, mapping=None):
                 category = "emptyRegister"
             else:
                 category = "x86lean"
-                group = next((k for k in ("hint", "trap", "repeatStore", "compare") if k in kinds), case)
+                groups = ("hint", "trap", "repeatStore", "compare", "arithmetic", "literal")
+                group = next((k for k in groups if k in kinds), case)
                 x86_groups[group] += 1
         elif isinstance(case, Case):
             name = cases.setdefault(case, f"insn{len(cases)}")
@@ -1429,6 +1518,11 @@ def discharge(sites, work, mc, mapping=None):
         record = {"sites": uses[name], "asm": case.asm, "arch": case.arch, "bytes": data.hex()}
         if case.arch == "aarch64":
             record["word"] = f"0x{int.from_bytes(data, 'little'):08x}"
+        elif case.kind == "arithmetic":
+            record.update(interface=case.op, machine_lemma="Solver.Isa.Jit.X64.Arithmetic.block")
+        elif case.kind == "literal":
+            record.update(interface=case.op, lengths=case.lengths,
+                          machine_lemma="Solver.Isa.Jit.Expansion.X64.effect")
         elif case.kind == "compare":
             record.update(interface=case.op, lengths=case.lengths,
                           machine_lemma="Solver.Isa.Compare.Code.effect")

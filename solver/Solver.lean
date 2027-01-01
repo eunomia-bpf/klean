@@ -11,10 +11,13 @@ import Solver.Llvm.Syntax
 import Solver.Llvm.Memory
 import Solver.Llvm.Semantics
 import Solver.Llvm.Effect
+import Solver.Llvm.Symbolic
 import Solver.Machine.DMA
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
+import Solver.Llvm.Symbolic.Ram
 import Solver.Llvm.Equiv
+import Solver.Llvm.Symbolic.Store
 import Solver.Lifecycle
 import Solver.Lifecycle.Protocol
 import Solver.Lifecycle.Drain

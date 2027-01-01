@@ -14,15 +14,19 @@ resource contracts also support repeated callback handoffs across versions.
 The retirement certificate transfers a checked drain and an old implementation
 proof to mixed traces. With --retirement-pack, replay the supplied projection
 for every byte in a physical region and check handler exit across CPUs.
-The implementation and binding of the projection remain explicit premises.
+With vectors in that pack, also check pending interrupts and physical
+DMA pins across devices at the same cut. Implementation and trace binding
+remain explicit premises. Set snapshot_vectors in [equiv] to check that
+the region stays stable from each selected delivery until its matching return.
 An optional [equiv.quiescence] table checks controller, transfer and posted
 I/O projections through the same free under an explicit trace binding.
 An optional [publication] section binds exact call operands in a paired
 callback across branches and loops to descriptor, outbound barrier and doorbell effects.
 An optional [handoff] table checks the ordering of writes and barriers
-on every returning path of each paired callback, including loops.
+on every returning path of each paired callback, including loops. An exact
+readback pattern additionally requires a drain of the shared posted queue.
 An optional [reception] section checks inbound ordering at every selected
-load site in both versions of an interrupt handler.
+load across mixed-version branches and loops in an interrupt handler.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
 """
 
@@ -48,14 +52,19 @@ OPS = frozenset(("add sub mul and or xor shl lshr ashr udiv sdiv urem srem "
                  "icmp select zext sext trunc phi call br cbr switch ret unreachable").split())
 
 
-def publication_table(fn, spec):
+def io_table(fn, spec):
     """Propose block entry phases. Lean checks edge closure in both bodies."""
     cfg = summary.flow.cfg_of_fn(fn)
     outgoing = [[] for _ in fn["blocks"]]
     for src, dst in cfg["edges"]:
         outgoing[src].append(dst)
-    patterns = {tuple(spec["write"]): "pending", tuple(spec["barrier"]): "ready",
-                tuple(spec["notify"]): "sent"}
+    patterns = {tuple(spec[key]): phase for key, phase in
+                (("write", "pending"), ("barrier", "ready"), ("notify", "sent"), ("read", "initial"))
+                if key in spec}
+    # Only one structural route to a read is needed. The phase table
+    # separately checks all paths, including back edges and joins.
+    parent = {cfg["entry"]: None}
+    witness = None
     pending = [(cfg["entry"], "initial")]
     seen = set()
     points = []
@@ -68,9 +77,33 @@ def publication_table(fn, spec):
         points.append(f"({json.dumps(label)}, .{phase})")
         for ins in body:
             if ins["op"] == "call":
-                phase = patterns.get((ins["callee"], *ins["args"]), phase)
-        pending.extend((dst, phase) for dst in outgoing[block])
-    return "[" + ", ".join(points) + "]"
+                tag = patterns.get((ins["callee"], *ins["args"]))
+                if tag == "initial" and witness is None:
+                    witness = block
+                if tag is not None:
+                    phase = tag
+        for dst in outgoing[block]:
+            parent.setdefault(dst, block)
+            pending.append((dst, phase))
+    route = []
+    while witness is not None and witness != cfg["entry"]:
+        route.append(fn["blocks"][witness][0])
+        witness = parent[witness]
+    return "[" + ", ".join(points) + "]", route[::-1]
+
+
+def call_pattern(pattern, section):
+    """Render the exact direct callee and every operand for Lean replay."""
+    if (not isinstance(pattern, list) or not pattern or
+            not all(isinstance(x, str) and x for x in pattern) or
+            not re.fullmatch(extract.SYMBOL, pattern[0])):
+        raise ValueError(f"invalid {section} pattern")
+    args = []
+    for arg in pattern[1:]:
+        if not re.fullmatch(rf"[@%]{extract.SYMBOL}|0|-?[1-9][0-9]*|null", arg):
+            raise ValueError(f"unsupported {section} operand {arg}")
+        args.append(extract.lean_val(arg))
+    return f"({json.dumps(pattern[0])}, [{', '.join(args)}])"
 
 
 def io_certificate(section, spec, pairs, functions, index, simulation):
@@ -84,26 +117,20 @@ def io_certificate(section, spec, pairs, functions, index, simulation):
     seen = set()
     for key in keys:
         pattern = spec[key]
-        if (not isinstance(pattern, list) or not pattern or
-                not all(isinstance(x, str) and x for x in pattern) or
-                not re.fullmatch(extract.SYMBOL, pattern[0]) or tuple(pattern) in seen):
-            raise ValueError(f"invalid or ambiguous {section} {key} pattern")
+        rendered = call_pattern(pattern, section)
+        if tuple(pattern) in seen:
+            raise ValueError(f"ambiguous {section} {key} pattern")
         seen.add(tuple(pattern))
-        args = []
-        for arg in pattern[1:]:
-            if not re.fullmatch(rf"[@%]{extract.SYMBOL}|0|-?[1-9][0-9]*|null", arg):
-                raise ValueError(f"unsupported {section} operand {arg}")
-            args.append(extract.lean_val(arg))
-        rules.append(f"{key} := ({json.dumps(pattern[0])}, [{', '.join(args)}])")
+        rules.append(f"{key} := {rendered}")
     pos = pairs.index(spec["pair"])
     member = "List.mem_cons_of_mem _ <| " * pos + "List.mem_cons_self .."
     namespace = section.capitalize()
-    if publication:
-        # SameCode establishes identical lookup by label, even after layout changes.
-        table = publication_table(functions[pos][0], spec)
-        proof = f"Publication.refinement (table := {table}) cert_{simulation} ({member})"
-    else:
-        proof = f"Reception.refinement cert_{simulation} ({member}) (by decide +kernel)"
+    # SameCode establishes identical lookup by label, even after layout changes.
+    table, route = io_table(functions[pos][0], spec)
+    evidence = f"(table := {table})"
+    if not publication:
+        evidence += f" (route := {json.dumps(route)})"
+    proof = f"{namespace}.refinement {evidence} cert_{simulation} ({member})"
     return (f"theorem cert_{index} : {namespace}.Refinement pairedBodies "
             f"(Before{pos}.fn_body, After{pos}.fn_body) {{ {', '.join(rules)} }} :=\n"
             f"  {proof} (by decide +kernel)\n")
@@ -285,7 +312,7 @@ def certificate(pairs, functions, rules, contracts=None):
     return "".join(pieces), verdicts, base + 5, base + 2
 
 
-def handoff_table(fn, profile, fences):
+def handoff_table(fn, profile, fences, readback, channel):
     """Propose reachable queue states. Lean checks both bodies by label."""
     blocks = fn["blocks"]
     cfg = summary.flow.cfg_of_fn(fn)
@@ -311,12 +338,16 @@ def handoff_table(fn, profile, fences):
                 returning = True
             if ins["op"] != "call":
                 continue
+            if [ins["callee"], *ins["args"]] == readback:
+                if channel == "posted":
+                    dirty = False
+                continue
             tag = fences.get(ins["callee"])
             if tag is None:
                 dirty = True
             elif ins["args"]:
                 raise ValueError(f"{fn['name']}: handoff fence requires zero arguments")
-            elif tag in drains:
+            elif channel == "cpu" and tag in drains:
                 dirty = False
         pending.extend((dst, dirty) for dst in outgoing[block])
     if not returning:
@@ -325,7 +356,7 @@ def handoff_table(fn, profile, fences):
 
 
 def handoff_certificate(spec, pairs, before, index):
-    if not isinstance(spec, dict) or set(spec) - {"profile", "cpu", "fences"}:
+    if not isinstance(spec, dict) or set(spec) - {"profile", "cpu", "fences", "readback"}:
         raise ValueError("invalid handoff table")
     profile, fences = spec.get("profile"), spec.get("fences")
     if profile not in ("device", "x86Tso", "sc", "sequential"):
@@ -339,24 +370,58 @@ def handoff_certificate(spec, pairs, before, index):
     elif "cpu" in spec:
         raise ValueError("only sequential handoff selects a CPU")
     tags = {"compilerBarrier", "acquire", "release", "acqRel", "seqCst",
-            "smpMb", "hwFence", "mfence", "dmaWmb"}
+            "smpMb", "hwFence", "mfence", "dmaWmb", "dmaRmb"}
     if not isinstance(fences, dict) or not fences or any(
             not re.fullmatch(extract.SYMBOL, sym) or not isinstance(tag, str) or tag not in tags
             for sym, tag in fences.items()):
         raise ValueError("expected direct handoff fence symbols with valid orders")
     rules = ", ".join(f"({json.dumps(sym)}, .{tag})" for sym, tag in sorted(fences.items()))
-    chain = []
-    for left, _ in pairs:
-        table = handoff_table(before[left], profile, fences)
-        chain.append(f"Handoff.checked_cons (table := {table}) (by decide +kernel) <| ")
+    readback = spec.get("readback")
+    pattern = "none"
+    if "readback" in spec:
+        pattern = "some " + call_pattern(readback, "handoff readback")
+        if readback[0] in fences:
+            raise ValueError("handoff readback cannot also be a fence")
+
+    def checked(channel, number):
+        chain = []
+        for left, _ in pairs:
+            table = handoff_table(before[left], profile, fences, readback, channel)
+            chain.append(f"Handoff.checked_cons (table := {table}) (by decide +kernel) <| ")
+        return (f"theorem cert_{number} : Handoff.Checked policy .{channel} pairedBodies :=\n"
+                f"  {''.join(chain)}(by simp [Handoff.Checked])\n")
+
     proofs = ", ".join(f"cert_{i}" for i in range(4 * len(pairs), index))
-    return (f"def policy : Handoff.Policy := {{ profile := {selected}, fences := [{rules}] }}\n"
-            f"theorem cert_{index} : Handoff.Checked policy pairedBodies :=\n"
-            f"  {''.join(chain)}(by simp [Handoff.Checked])\n"
+    code = (f"def policy : Handoff.Policy := {{ profile := {selected}, fences := [{rules}], "
+            f"readback := {pattern} }}\n" + checked("cpu", index) +
             f"theorem cert_{index+1} : Handoff.Returns policy pairedBodies :=\n"
             f"  Handoff.returns cert_{index} (by solve_by_elim only [{proofs}])\n"
             f"theorem cert_{index+2} : Handoff.Retires policy pairedBodies :=\n"
             f"  Handoff.retires cert_{index} (by solve_by_elim only [{proofs}])\n")
+    if readback is None:
+        return code, 3
+    code += checked("posted", index+3)
+    code += (f"theorem cert_{index+4} : Handoff.PostedReturns policy pairedBodies :=\n"
+             f"  Handoff.posted_returns cert_{index} cert_{index+3} (by solve_by_elim only [{proofs}])\n")
+    return code, 5
+
+
+def snapshot_certificate(selected, region, simulation, retirement_index):
+    """Reuse the exact projected trace and reclamation proof from this replay."""
+    if "vectors" not in region:
+        raise ValueError("snapshot_vectors requires vectors in the retirement pack")
+    if not isinstance(selected, list) or not selected:
+        raise ValueError("snapshot_vectors must be a nonempty list")
+    selected = [retirement.natural(v) for v in selected]
+    if len(set(selected)) != len(selected):
+        raise ValueError("duplicate snapshot vector")
+    profile = "." + region["profile"]
+    if "cpu" in region:
+        profile = f"({profile} {region['cpu']})"
+    return (f"theorem cert_{retirement_index + 1} : SnapshotRefinement pairedBodies {profile} "
+            f"⟨{region['base']}, {region['size']}⟩ {region['vectors']} {selected} retirementPrefix :=\n"
+            f"  snapshot_refinement cert_{simulation} cert_{retirement_index} "
+            "(by decide +kernel) (by decide +kernel) (by decide +kernel)\n")
 
 
 def main(argv=None):
@@ -376,9 +441,12 @@ def main(argv=None):
         io_specs = {key: spec.pop(key) for key in ("publication", "reception") if key in spec}
         config = spec.get("equiv")
         if (set(spec) != {"equiv"} or not isinstance(config, dict) or
-                set(config) - {"pairs", "flow_pack", "protocol_pack", "posted_io", "quiescence"} or
+                set(config) - {"pairs", "flow_pack", "protocol_pack", "posted_io", "quiescence",
+                               "snapshot_vectors"} or
                 not isinstance(config.get("flow_pack"), str) or not config["flow_pack"]):
             raise ValueError("expected [equiv] with pairs and a flow_pack path")
+        if "snapshot_vectors" in config and not args.retirement_pack:
+            raise ValueError("snapshot_vectors requires --retirement-pack")
         pairs = [[args.fn, args.fn]] if args.fn else config.get("pairs")
         if not isinstance(pairs, list) or not pairs or any(
                 not isinstance(p, list) or len(p) != 2 or
@@ -399,8 +467,9 @@ def main(argv=None):
         functions = [(before[a], after[b]) for a, b in pairs]
         code, verdicts, count, simulation = certificate(pairs, functions, rules, contracts)
         if handoff is not None:
-            code += handoff_certificate(handoff, pairs, before, count)
-            count += 3
+            extra, added = handoff_certificate(handoff, pairs, before, count)
+            code += extra
+            count += added
         worlds = {}
         for section, patterns in io_specs.items():
             code += io_certificate(section, patterns, pairs, functions, count, simulation)
@@ -431,6 +500,11 @@ def main(argv=None):
         if args.retirement_pack:
             extra, region = retirement.certificate(args.retirement_pack, simulation, count)
             code += extra
+            if "snapshot_vectors" in config:
+                code += snapshot_certificate(config["snapshot_vectors"], region, simulation, count)
+                region["snapshot_vectors"] = config["snapshot_vectors"]
+                region["snapshot_property"] = "stable-from-delivery-until-matching-return"
+                count += 1
             count += 1
         if "quiescence" in config:
             code += quiescence_certificate(config["quiescence"], count, simulation)
@@ -458,6 +532,12 @@ def main(argv=None):
         report["obligations"].extend(["initially empty handler stacks and region queues",
                                       "projected prefix binding through free and controller steps",
                                       "physical range bound to the same allocation generation"])
+        if "snapshot_vectors" in region:
+            report["obligations"].append("device contract and matching handler loads in the same execution")
+        if "vectors" in region:
+            report["obligations"].extend(["initially clear selected vectors and empty DMA ledger",
+                                          "all raises, submissions and completions in the same prefix",
+                                          "pinned transfer projection and coherent completion semantics"])
     if "quiescence" in config:
         report["quiescence_script"] = config["quiescence"]
         report["obligations"].extend(["same execution prefix through free for all three projections",
@@ -473,10 +553,11 @@ def main(argv=None):
         report["obligations"].append("shared registration and synchronous drain")
     report.update(io_specs)
     if "reception" in io_specs:
+        report["reception_paths"] = "mixed-block-prefixes-and-returns"
         report["obligations"].extend(["coherent device completion and unique pinned transaction",
-                                      "fresh vector, single source and completion-to-request binding",
+                                      "fresh source, unique pending route at delivery and completion-to-request binding",
                                       "balanced handler and exact inbound barrier and load binding",
-                                      "drained byte, no competing write or intervening completion"])
+                                      "drained byte, no competing CPU or pinned DMA write"])
     if "publication" in io_specs:
         report["publication_paths"] = "mixed-block-prefixes-and-returns"
         report["obligations"].extend(["call lowering and physical descriptor and register binding",
@@ -487,6 +568,10 @@ def main(argv=None):
                                  dispatch="per-block-including-nested-handlers")
         report["obligations"].extend(["fence implementations and per-CPU trace projection",
                                       "matched delivery, balanced nested callbacks and return"])
+        if "readback" in handoff:
+            report["handoff"]["posted"] = "drained-on-every-return"
+            report["obligations"].extend(["device and register readback contract",
+                                          "same handler path and all CPUs' posted I/O through return"])
         if handoff["profile"] != "device":
             report["obligations"].append("inactive device queues start clear")
     if args.json:

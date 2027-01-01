@@ -1,4 +1,5 @@
 import Solver.Llvm.Memory
+import Lean.Meta.Tactic.Simp.Simproc
 
 /-!
 # Executable LLVM SSA semantics over the block memory
@@ -24,6 +25,13 @@ def mask (w : Nat) (v : Int) : Word :=
   (v % (2 ^ w : Int)).toNat
 
 def maskU (w : Nat) (v : Word) : Word := v % 2 ^ w
+
+theorem masked_store_fits (w : Nat) (x : Word) :
+    (maskU w x).toUInt64.toNat < 2 ^ (8 * typeSize (.i w)) := by
+  have le : w ≤ 8 * typeSize (.i w) := by
+    cases w <;> simp [typeSize, layout, layoutAux, tyDepth] <;> omega
+  have lt := Nat.mod_lt x (Nat.pow_pos (n := w) (by decide : 0 < 2))
+  exact Nat.lt_of_le_of_lt (Nat.mod_le _ _) (Nat.lt_of_lt_of_le lt (Nat.pow_le_pow_right (by decide) le))
 
 /-- Pack a pointer (block, byte offset) into a word. -/
 def ptrOf (b ofs : Nat) : Word := b * 2 ^ 64 + ofs
@@ -51,9 +59,8 @@ def Scalar.map (f : Word → Word) : Scalar → Scalar
   | .word x => .word (f x)
   | .poison => .poison
 
-def Scalar.freeze (bits choice : Nat) : Scalar → Scalar
-  | .word x => .word x
-  | .poison => .word (maskU bits choice)
+def Scalar.freeze (bits choice : Nat) (x : Scalar) : Scalar :=
+  .word (x.concrete.getD (maskU bits choice))
 
 theorem freeze_defined (w k : Nat) (x : Scalar) :
     ((x.freeze w k).concrete).isSome := by cases x <;> rfl
@@ -114,7 +121,7 @@ register is read from the state at the index type's width. -/
 def idxVal (r : Rt) (s : GepStep) : Option Int :=
   match s.value with
   | .int _ k => some k
-  | .reg n => match evalVal r s.ty.bits (.reg n) with
+  | .reg _ | .arg _ => match evalVal r s.ty.bits s.value with
       | some v => some (signedOf s.ty.bits v)
       | none => none
   | .null => some 0
@@ -138,16 +145,20 @@ def gepOf (m : Mem) (elem : Ty) (base : Word) (r : Rt) (steps : List GepStep) : 
         match idxVal r s with
         | none => none
         | some vi =>
-            let (stepSize, nextObj) : Nat × Ty :=
-              if i == 0 then (typeSize elem, elem)
-              else match curObj with
-                | .agg fields =>
-                    (fieldOffset curObj vi.toNat, (fields[vi.toNat]?).getD elem)
-                | .arr _ e => (typeSize e, e)
-                | _ => (typeSize curObj, curObj)
-            let delta : Int := vi * (stepSize : Int)
-            let acc' : Word := ptrOf (blockOf acc) (mask 64 ((ofsOf acc : Int) + delta))
-            loop (i + 1) nextObj acc' rest
+            -- A field offset is already a displacement, not an element stride.
+            let step : Option (Int × Ty) := do
+              if i == 0 then return (vi * typeSize elem, elem)
+              match curObj with
+              | .agg fields =>
+                guard (vi ≥ 0)
+                return (fieldOffset curObj vi.toNat, ← fields[vi.toNat]?)
+              | .arr _ e => return (vi * typeSize e, e)
+              | _ => failure
+            match step with
+            | none => none
+            | some (delta, nextObj) =>
+              let acc' : Word := ptrOf (blockOf acc) (mask 64 ((ofsOf acc : Int) + delta))
+              loop (i + 1) nextObj acc' rest
   loop 0 elem base steps
 
 /-- Scalar bit counts use the overloaded operand width. Vector and
@@ -155,21 +166,34 @@ unrecognized calls remain outside this fragment. -/
 inductive BitCount where
   | leading | trailing | population
 
+private def scalarWidth (name : String) : Nat :=
+  let suffix := name.toList.reverse.takeWhile Char.isDigit
+  suffix.reverse.foldl (fun n c => 10 * n + (c.toNat - '0'.toNat)) 0
+
+-- Normalize the closed overload width before simplification expands
+-- string decoding inside every symbolic bitvector argument.
+open Lean Meta in
+dsimproc ↓ reduceScalarWidth (scalarWidth _) := fun e => do
+  let .lit (.strVal name) := e.appArg! | return .continue
+  return .done (mkNatLit (scalarWidth name))
+
 private def scalarName (name : String) : Option (String × Nat) := do
   -- Character lists keep literal call sites reducible in kernel replay.
   let ["llvm", op, ty] := (name.toList.splitOn '.').map String.ofList | none
-  let w := (ty.toList.drop 1).foldl (fun n c => 10 * n + (c.toNat - '0'.toNat)) 0
+  let w := scalarWidth name
   guard (w > 0 && ty == "i" ++ toString w)
   return (op, w)
 
-def BitCount.parse (name : String) : Option (BitCount × Nat) := do
-  let (op, w) ← scalarName name
-  let kind ← match op with
+def BitCount.decode (op : String) : Option BitCount :=
+  match op with
     | "ctlz" => some BitCount.leading
     | "cttz" => some BitCount.trailing
     | "ctpop" => some BitCount.population
     | _ => none
-  return (kind, w)
+
+def BitCount.parse (name : String) : Option (BitCount × Nat) := do
+  let (op, w) ← scalarName name
+  return (← decode op, w)
 
 def BitCount.eval (op : BitCount) (w : Nat) (args : List Scalar) : Option Scalar :=
   match op, args with
@@ -235,12 +259,15 @@ theorem reverseGroups_twice (k x n : Nat) (hk : 0 < k) :
 inductive Reversal where
   | bits | bytes
 
+def Reversal.decode (op : String) (w : Nat) : Option Reversal := do
+  match op with
+  | "bitreverse" => return .bits
+  | "bswap" => guard (w % 16 == 0); return .bytes
+  | _ => none
+
 def Reversal.parse (name : String) : Option (Reversal × Nat) := do
   let (op, w) ← scalarName name
-  match op with
-  | "bitreverse" => return (.bits, w)
-  | "bswap" => guard (w % 16 == 0); return (.bytes, w)
-  | _ => none
+  return (← decode op w, w)
 
 def Reversal.eval (op : Reversal) (w : Nat) (args : List Scalar) : Option Scalar := do
   let [x] := args | none
@@ -251,47 +278,138 @@ def Reversal.eval (op : Reversal) (w : Nat) (args : List Scalar) : Option Scalar
 theorem Reversal.propagate (op : Reversal) (w : Nat) :
     op.eval w [.poison] = some .poison := rfl
 
-/-- Simple LLVM intrinsics used by clang lowering of C helpers. -/
-private def wordIntrinsic (name : String) (args : List Word) : Option Word :=
-  match name, args with
-  | "llvm.umin.i8", [a, b] => some (maskU 8 (min a b))
-  | "llvm.umin.i16", [a, b] => some (maskU 16 (min a b))
-  | "llvm.umin.i32", [a, b] => some (maskU 32 (min a b))
-  | "llvm.umin.i64", [a, b] => some (maskU 64 (min a b))
-  | "llvm.umax.i32", [a, b] => some (maskU 32 (max a b))
-  | "llvm.umax.i64", [a, b] => some (maskU 64 (max a b))
-  | "llvm.smin.i32", [a, b] => some (mask 32 (min (signedOf 32 a) (signedOf 32 b)))
-  | "llvm.smin.i64", [a, b] => some (mask 64 (min (signedOf 64 a) (signedOf 64 b)))
-  | "llvm.smax.i32", [a, b] => some (mask 32 (max (signedOf 32 a) (signedOf 32 b)))
-  | "llvm.smax.i64", [a, b] => some (mask 64 (max (signedOf 64 a) (signedOf 64 b)))
-  | "llvm.fshl.i32", [a, b, c] =>
-      let r := c % 32
-      if r == 0 then some (maskU 32 a)
-      else some (maskU 32 (a * 2^r + b / 2^(32 - r)))
+/-- Shift the concatenated operands and retain the high (left) or low
+(right) half. The count is an unsigned word reduced modulo the width. -/
+def funnel {w : Nat} (left : Bool) (hi lo count : BitVec w) : BitVec w :=
+  let n := count.toNat % w
+  if left then (hi <<< n) ||| (lo >>> (w - n))
+  else (lo >>> n) ||| (hi <<< (w - n))
+
+theorem funnel_bit {w : Nat} (left : Bool) (hi lo count : BitVec w)
+    (i : Nat) (valid : i < w) :
+    let n := count.toNat % w
+    (funnel left hi lo count).getLsbD i =
+      (hi ++ lo).getLsbD (if left then w - n + i else n + i) := by
+  have lt := Nat.mod_lt count.toNat (show 0 < w by omega)
+  -- The two shifted halves are disjoint, including at a zero shift.
+  unfold funnel
+  generalize count.toNat % w = k at lt ⊢
+  simp only [BitVec.getLsbD_append]
+  cases left <;> simp only [Bool.false_eq_true, ↓reduceIte, BitVec.getLsbD_or,
+    BitVec.getLsbD_shiftLeft, BitVec.getLsbD_ushiftRight, valid, decide_true, Bool.true_and]
+  · split
+    · simp [show i < w - k by omega]
+    · simp [show ¬i < w - k by omega, BitVec.getLsbD_of_ge lo (k+i) (by omega),
+        show k + i - w = i - (w - k) by omega]
+  · split
+    · simp [show i < k by omega]
+    · simp [show ¬i < k by omega, BitVec.getLsbD_of_ge lo (w-k+i) (by omega),
+        show w - k + i - w = i - k by omega]
+
+@[simp] theorem funnel_rotate {w : Nat} (left : Bool) (x count : BitVec w) :
+    funnel left x x count =
+      if left then x.rotateLeft count.toNat else x.rotateRight count.toNat := by
+  cases left <;> rfl
+
+/-- Compare operands at their declared width before selecting an extremum. -/
+def extremum {w : Nat} (signed high : Bool) (x y : BitVec w) : BitVec w :=
+  let less := if signed then x.slt y else decide (x.toNat < y.toNat)
+  if less == high then y else x
+
+theorem extremum_value {w : Nat} (signed high : Bool) (x y : BitVec w) :
+    let value := fun a : BitVec w => if signed then a.toInt else (a.toNat : Int)
+    value (extremum signed high x y) =
+      if high then max (value x) (value y) else min (value x) (value y) := by
+  cases signed <;> cases high <;>
+    simp [extremum, Bool.eq_false_iff, BitVec.slt_iff_toInt_lt] <;>
+    split <;> omega
+
+@[simp] theorem extremum_toNat {w : Nat} (signed high : Bool) (x y : BitVec w) :
+    let value := fun a : BitVec w => if signed then a.toInt else (a.toNat : Int)
+    (extremum signed high x y).toNat =
+      if (if high then value y < value x else value x < value y) then x.toNat else y.toNat := by
+  cases signed <;> cases high <;> simp [extremum, Bool.eq_false_iff, BitVec.slt_iff_toInt_lt]
+  all_goals split <;> split <;> try rfl
+  all_goals first | omega | (congr 1; exact BitVec.eq_of_toInt_eq (by omega))
+
+/-- One decoder for concrete evaluation, private replay and effect dispatch.
+Only exact scalar overloads can avoid an external response. -/
+inductive ScalarOp where
+  | count (kind : BitCount)
+  | reverse (kind : Reversal)
+  | funnelShift (left : Bool)
+  | limit (signed high : Bool)
+  | abs
+
+def ScalarOp.parse (name : String) : Option (ScalarOp × Nat) := do
+  let (op, w) ← scalarName name
+  let kind ← match op with
+    | "fshl" => some (.funnelShift true)
+    | "fshr" => some (.funnelShift false)
+    | "umin" => some (.limit false false)
+    | "umax" => some (.limit false true)
+    | "smin" => some (.limit true false)
+    | "smax" => some (.limit true true)
+    | "abs" => some .abs
+    | _ => (BitCount.decode op).map ScalarOp.count <|>
+        (Reversal.decode op w).map ScalarOp.reverse
+  return (kind, w)
+
+def ScalarOp.eval (op : ScalarOp) (w : Nat) (args : List Scalar) : Option Scalar :=
+  match op, args with
+  | .count k, xs => k.eval w xs
+  | .reverse k, xs => k.eval w xs
+  | .funnelShift left, [.word a, .word b, .word n] =>
+    some (.word (funnel left (BitVec.ofNat w a) (.ofNat w b) (.ofNat w n)).toNat)
+  | .funnelShift _, [_, _, _] => some .poison
+  | .limit signed high, [.word a, .word b] =>
+    some (.word (extremum signed high (BitVec.ofNat w a) (.ofNat w b)).toNat)
+  | .limit .., [_, _] => some .poison
+  | .abs, [a, .word flag] => do
+    guard (flag ≤ 1)
+    let .word x := a | return .poison
+    let v := BitVec.ofNat w x
+    return if flag == 1 && v == BitVec.intMin w then .poison else .word v.abs.toNat
   | _, _ => none
 
-def intrinsic (name : String) (args : List Word) : Option Word :=
-  match BitCount.parse name with
-  | some (op, w) => (op.eval w (args.map Scalar.word)).bind Scalar.concrete
-  | none => match Reversal.parse name with
-    | some (op, w) => (op.eval w (args.map Scalar.word)).bind Scalar.concrete
-    | none => wordIntrinsic name args
+theorem ScalarOp.propagate (w : Nat) (a b : Scalar) (dir high : Bool) :
+    (funnelShift dir).eval w [.poison, a, b] = some .poison ∧
+    (funnelShift dir).eval w [a, .poison, b] = some .poison ∧
+    (funnelShift dir).eval w [a, b, .poison] = some .poison ∧
+    (limit dir high).eval w [.poison, a] = some .poison ∧
+    (limit dir high).eval w [a, .poison] = some .poison ∧
+    abs.eval w [.poison, .word high.toNat] = some .poison := by
+  cases a <;> cases b <;> cases high <;> exact ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
 
-def countCall (c : Call) : Option (BitCount × Nat) :=
+theorem ScalarOp.abs_poison {w : Nat} (x : BitVec w) (flag : Bool) :
+    abs.eval w [.word x.toNat, .word flag.toNat] = some .poison ↔
+      flag = true ∧ x = BitVec.intMin w := by
+  cases flag <;> simp [eval, guard]
+
+def intrinsic (name : String) (args : List Word) : Option Word := do
+  let (op, w) ← ScalarOp.parse name
+  (← op.eval w (args.map Scalar.word)).concrete
+
+def scalarCall (c : Call) : Option (ScalarOp × Nat) :=
   match c.callee with
-  | .fn n => BitCount.parse n
+  | .fn n => ScalarOp.parse n
   | _ => none
 
-def reversalCall (c : Call) : Option (Reversal × Nat) :=
-  match c.callee with
-  | .fn n => Reversal.parse n
-  | _ => none
+def countCall (c : Call) : Option (BitCount × Nat) := do
+  let (.count op, w) ← scalarCall c | none
+  return (op, w)
+
+def reversalCall (c : Call) : Option (Reversal × Nat) := do
+  let (.reverse op, w) ← scalarCall c | none
+  return (op, w)
 
 /-- Concrete projection for arithmetic certificates. Both poison and immediate
 failure lack a word. Execution distinguishes them in evalBinary. -/
 def evalBinop (op : BinOp) (fl : Flags) (m : Nat) (x y : Word) : Option Word :=
-  let x := maskU m x
-  let y := maskU m y
+  let lhs := BitVec.ofNat m x
+  let rhs := BitVec.ofNat m y
+  let x := lhs.toNat
+  let y := rhs.toNat
   let sx := signedOf m x
   let sy := signedOf m y
   let smin : Int := -(2 ^ (m - 1) : Int)
@@ -309,9 +427,9 @@ def evalBinop (op : BinOp) (fl : Flags) (m : Nat) (x y : Word) : Option Word :=
       if fl.nuw && ¬(x * y < 2 ^ m) then none
       else if fl.nsw && ¬(smin ≤ sx * sy ∧ sx * sy ≤ smax) then none
       else some (maskU m (x * y))
-  | .and => some (x &&& y)
-  | .or => some (x ||| y)
-  | .xor => some (x ^^^ y)
+  | .and => some (lhs &&& rhs).toNat
+  | .or => if fl.disjoint && (x &&& y) != 0 then none else some (lhs ||| rhs).toNat
+  | .xor => some (lhs ^^^ rhs).toNat
   | .shl =>
       if y ≥ m then none
       else if fl.nuw && x * 2 ^ y ≥ 2 ^ m then none
@@ -339,30 +457,53 @@ def evalBinop (op : BinOp) (fl : Flags) (m : Nat) (x y : Word) : Option Word :=
       else if sx = smin ∧ sy = -1 then none
       else some (mask m (sx - Int.tdiv sx sy * sy))
 
+/-- Keep deferred failures inside the scalar even for symbolic operands.
+Use only for operations without immediate undefined behavior. -/
+def deferred (op : BinOp) (fl : Flags) (m : Nat) : Scalar → Scalar → Scalar
+  | .word x, .word y => ((evalBinop op fl m x y).map Scalar.word).getD .poison
+  | _, _ => .poison
+
 /-- A poisoned divisor is immediate UB. An inexact division with a valid
 divisor produces poison, as do invalid shifts and wrap flag violations. -/
 def evalBinary (op : BinOp) (fl : Flags) (m : Nat) (a b : Scalar) : Option Scalar :=
-  match a, b with
-  | .word x, .word y =>
-    match evalBinop op fl m x y with
-    | some v => some (.word v)
-    | none =>
-      match op with
-      | .udiv | .sdiv | .urem | .srem =>
-        if (evalBinop op {} m x y).isSome then some .poison else none
-      | _ => some .poison
-  | _, _ =>
-    match op with
-    | .udiv | .sdiv | .urem | .srem =>
-      if (b.concrete.map (maskU m)).getD 0 == 0 then none else some .poison
-    | _ => some .poison
+  match op with
+  | .udiv | .sdiv | .urem | .srem =>
+    match a, b with
+    | .word x, .word y =>
+      match evalBinop op fl m x y with
+      | some v => some (.word v)
+      | none => if (evalBinop op {} m x y).isSome then some .poison else none
+    | _, _ => if (b.concrete.map (maskU m)).getD 0 == 0 then none else some .poison
+  | _ => some (deferred op fl m a b)
 
 theorem overflow_is_poison (op : BinOp) (fl : Flags) (w x y : Nat)
     (arith : op = .add ∨ op = .sub ∨ op = .mul ∨ op = .shl)
     (h : evalBinop op fl w x y = none) :
     evalBinary op fl w (.word x) (.word y) = some .poison := by
-  simp only [evalBinary, h]
+  simp only [evalBinary, deferred, h]
   rcases arith with rfl | rfl | rfl | rfl <;> rfl
+
+/-- The overlap test is on the instruction width, even for wider host words. -/
+theorem disjoint_result (m x y : Nat) :
+    evalBinary .or { disjoint := true } m (.word x) (.word y) =
+      some (if (maskU m x &&& maskU m y) = 0 then .word (maskU m x ||| maskU m y)
+            else .poison) := by
+  simp [evalBinary, deferred, evalBinop, maskU, BitVec.toNat_or]
+  split <;> simp_all
+
+/-- The sign promise applies to the source width before extension. -/
+def evalZext (fw tw : Bits) (nneg : Bool) (v : Scalar) : Scalar :=
+  if nneg then
+    match v with
+    | .poison => .poison
+    | .word x =>
+      if maskU fw x < 2^(fw - 1) then .word (maskU tw (maskU fw x)) else .poison
+  else v.map (maskU tw ∘ maskU fw)
+
+theorem nneg_result {w : Nat} (x : BitVec w) (tw : Bits) :
+    evalZext w tw true (.word x.toNat) =
+      if x.msb then .poison else .word (x.setWidth tw).toNat := by
+  simp [evalZext, maskU, BitVec.msb_eq_decide, ← Nat.not_lt, BitVec.toNat_setWidth]
 
 /-- Unsigned truncation may discard only zeros. Signed truncation must
 preserve the signed value, including the sign bit of the narrow result. -/
@@ -418,8 +559,13 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   | .select c ty t f =>
       match ← evalScalar r 1 c with
       | .poison => return bind .poison
-      | .word cv => return bind (← evalScalar r ty.bits (if cv != 0 then t else f))
-  | .zext fw tw v => return bind ((← evalScalar r fw v).map (maskU tw ∘ maskU fw))
+      | .word cv =>
+        -- Keep the choice inside the word for symbolic conditions. A missing
+        -- or poisoned unchosen operand must not affect the selected value.
+        match evalScalar r ty.bits t, evalScalar r ty.bits f with
+        | some (.word a), some (.word b) => return bind (.word (if cv != 0 then a else b))
+        | a, b => return bind (← if cv != 0 then a else b)
+  | .zext fw tw v nneg => return bind (evalZext fw tw nneg (← evalScalar r fw v))
   | .sext fw tw v => return bind ((← evalScalar r fw v).map (mask tw ∘ signedOf fw))
   | .trunc fw tw v fl => return bind (evalTrunc fw tw fl (← evalScalar r fw v))
   | .gep elem base steps =>
@@ -436,8 +582,9 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   | .store elem ptr value _ =>
       let p ← evalVal r 64 ptr
       let v ← evalScalar r elem.bits value
-      let mem ← r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem)
-        (v.concrete.getD 0) (v == .poison)
+      let mem ← match v with
+        | .word x => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) x
+        | .poison => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) 0 true
       return { r with mem }
   | .alloca elem count =>
       let n ← match count with
@@ -446,10 +593,7 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       let (mem, b) := r.mem.alloc (typeSize elem * n)
       return { bind (.word (ptrOf b 0)) with mem }
   | .call c =>
-      if let some (op, w) := countCall c then
-        let args ← c.args.mapM (evalScalar r w)
-        return bind (← op.eval w args)
-      if let some (op, w) := reversalCall c then
+      if let some (op, w) := scalarCall c then
         let args ← c.args.mapM (evalScalar r w)
         return bind (← op.eval w args)
       let args ← c.args.mapM (evalScalar r 64)
@@ -463,7 +607,7 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       if c.ret.isNone then return r
       let ws ← args.mapM Scalar.concrete
       let out ← match c.callee with
-        | .fn n => wordIntrinsic n ws <|> r.callRet n ws
+        | .fn n => r.callRet n ws
         | .asm t _ => r.asmRet t ws
         | .indirect _ => none
       return bind (.word out)

@@ -59,7 +59,9 @@ Run `klean-solve equiv old.ll new.ll --pack usecases/linux/module/interrupt.toml
 on the two extractions of `../ci/safety.c`. The optional `[handoff]` table
 applies to every selected pair. Its `profile` is `device`, `x86Tso`, `sc` or
 `sequential` (with an explicit `cpu`). The `fences` table binds direct
-zero-argument calls to ordering tags. Every other call may write.
+zero-argument calls to ordering tags. The optional `readback` pattern
+matches a direct callee and all operands in order. Unclassified calls
+can write to either queue.
 
 Each invocation starts with a potentially dirty queue. The solver proposes
 reachable pairs of block labels and queue states. Lean checks each pair
@@ -77,6 +79,24 @@ no buffered write to the selected byte on this CPU. Other CPUs can still
 have active handlers. CPU-only profiles require the inactive device queue
 to start clear for this byte.
 
+With `readback`, Lean checks a second table for the shared posted queue.
+Both tables start dirty and use the same mixed path. A matching register
+read clears only the posted obligation. A fence clears only the applicable
+CPU obligation. The fixture reads the status register and publishes the
+completion before returning. Extended smoke skips the read on one branch,
+changes its operand, or posts a write between the read and the barrier.
+
+The joint theorem requires the old context's lifecycle and hardware proofs
+and a binding of both projections to one execution. The bus projection
+includes writes from every CPU to the device and all port outputs. A remote
+write can precede a matching readback. A later write needs another readback
+before return, including inside nested handlers. The implementation must
+establish the device and register contract. The checker preserves the
+interrupted stack at every suspension and proves queue emptiness at return.
+For each subsequently reachable state, the lifecycle projection excludes
+CPU, handler and DMA accesses to freed generations. A new posted write can
+still occur after return. The command reports local coverage only.
+
 Covering every CPU's writes and fences by completed invocations supplies
 the queue check for retirement. These local certificates leave the trace
 binding, fence implementations, active users, the old implementation's
@@ -86,23 +106,29 @@ lifecycle proof and binary binding open.
 
 The optional `[reception]` table in `livepatch.toml` selects a handler pair,
 an inbound barrier and a byte load by direct callee and exact operands.
-Lean checks both extracted bodies. Each block with selected effects must
-contain one barrier followed by one load, and at least one such block
-must exist. Branches that skip both operations are permitted. A barrier
-in a predecessor block cannot justify the load. Extended smoke changes
-both versions together to test an outbound barrier, a late barrier and
-a read from a different object.
+Lean checks one table of block labels and ordering states against both
+typed bodies. A barrier can precede a branch or a version change. Each
+load consumes its barrier, so every loop iteration must order its own
+load. A path may skip both operations. Returning with an unused barrier,
+reusing a barrier, or reaching a conflicting operand fails replay.
+Both bodies must also have a path from entry to a selected read. This
+checks graph reachability only. Branch feasibility remains open.
 
 The conditional theorem follows a coherent DMA write by device and
 transaction ID to the physical byte pinned at submission. The byte must
 start drained and pass the per-CPU drain check up to completion. The
 inbound barrier orders the handler read without draining buffered stores
-or publishing outbound writes. A conflicting CPU write or any additional
-DMA completion before the load falls outside the proof.
+or publishing outbound writes. No CPU may write the byte before the
+load. Intervening DMA completions can read the same byte or write other
+bytes. For every matching device and transaction ID, the proof uses the
+outstanding transfer immediately before that completion, including
+transfers submitted during the wait.
 
-The vector must have no pending sources at completion. When only the
-selected device raises it during the wait, delivery implies a fresh
-request from that device. The handler can be interrupted again. Neither
+The selected source must have no pending request on this vector at
+completion. At delivery it must be the only pending source routed to
+this CPU for the vector. Other devices can share the vector on other
+CPUs. Delivery then implies a fresh raise by the selected device.
+The handler can be interrupted again. Neither
 a nested handler nor another CPU can supply its barrier. At the load,
 the delivered frame is on top and the byte equals the completed payload.
 The lifecycle projection excludes prior free of this generation and
@@ -289,3 +315,58 @@ stacks and queues for the range, and a binding to one allocation generation.
 It preserves the separate RAM and DMA observations for every byte across
 later interleavings. A successful replay leaves pending requests, device
 completion, posted writes, and binary binding as separate obligations.
+
+### Pending interrupts and DMA at the same free
+
+Add `vectors = [2, 3]` to the retirement pack to check pending requests
+on those vectors and outstanding DMA across **all** devices. Supply the
+following additional rows in the same JSON array, including traffic
+outside the range and on other vectors.
+
+| Event | Row |
+| --- | --- |
+| Request | `["irqRaise", device, vector]` |
+| DMA read submission | `["dmaRead", device, iova, physical, 1]` |
+| DMA write submission | `["dmaWrite", device, iova, physical, 1]` |
+| Completion | `["dmaCompletion", device, transaction]` |
+
+A repeated request can coalesce before delivery. A new raise during
+service can leave a pending bit even after every handler returns. The
+checker tracks each selected vector and also checks the nesting order
+across vectors on each CPU.
+
+Submissions pin their translated physical byte. They omit the transaction
+ID, so a completion on a busy device may belong to a different transfer.
+After an in-range submission, that device must drain at least once before
+free. Later disjoint transfers can remain outstanding. An inbound
+`dmaRmb` cannot satisfy an outbound publication obligation.
+
+The theorem requires initially clear pending bits on the selected vectors,
+an empty transfer ledger, coherent completion semantics and the exact
+projection through free. Under the old implementation and lifecycle
+premises, every later reachable state has no pins in the region and
+preserves both byte observations. Fresh interrupts are possible.
+The CLI checks local evidence only. It does not establish that the trace
+can execute, discharge posted writes or bind a binary to the projection.
+
+### Read-only interrupt snapshots
+
+Set `snapshot_vectors = [2]` in the **livepatch** pack's `[equiv]` table
+and supply the extended retirement pack above. Each selected vector must
+occur in a delivery and belong to the retirement pack's `vectors`. The same
+trace covers every invocation and the eventual free.
+
+A request may arrive while a CPU still has buffered stores. At delivery
+all CPUs must have drained the range and no device may still pin it.
+Until the matching return on that CPU the range must remain free of
+stores, atomic updates and DMA pins, including read-only pins. Disjoint
+transfers may complete. Nested interrupts and a second CPU servicing the
+same vector keep the original snapshot in force. A later fence or drain
+at free cannot repair an earlier violation.
+
+For a matching execution, each byte load in that interval sees the RAM
+value at delivery. The device observation remains stable separately.
+A load covered by the allocation cannot occur after free. The theorem
+also gives the retirement guarantees above. The fixture supplies local
+evidence only. It leaves the old implementation, controller and memory
+projections, device contract, physical trace and binary binding open.

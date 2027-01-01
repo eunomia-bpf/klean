@@ -136,33 +136,90 @@ def replay(proofs, expected=True):
 def check_handoff(directory, old, new, extensive):
     pack = PACKAGE / "module/interrupt.toml"
 
-    def replay_pair(a, b, manifest):
+    def replay_pair(a, b, manifest, *options):
         return subprocess.run([str(ROOT / ".lake/build/bin/klean-solve"), "equiv",
-                               str(a), str(b), "--pack", str(manifest)],
+                               str(a), str(b), "--pack", str(manifest), *options],
                               text=True, capture_output=True)
 
-    result = replay_pair(old, new, pack)
+    # The last byte is pinned by a device write. A later read by the
+    # same device aliases its IOVA but points beyond the retired range.
+    region = directory / "region.toml"
+    region.write_text('profile = "device"\nbase = 64\nsize = 8\nvectors = [2, 3]\n'
+                      'trace = "events.json"\n')
+    request = ["irqRaise", 7, 2]
+    complete = ["dmaCompletion", 7, 9]
+    outside = ["dmaRead", 7, 64, 72, 1]
+    submission = ["dmaWrite", 7, 64, 71, 1]
+    enter = [request, request, ["irqDeliver", 0, 2], ["irqRaise", 8, 3], ["irqDeliver", 0, 3]]
+    leave = [["irqReturn", 0, 3], ["irqReturn", 0, 2]]
+    store = ["memWrite", 0, "normal", 64, 1, 5, "none"]
+    publish = ["fence", 0, "dmaWmb"]
+
+    def replay_region(rows, manifest=pack):
+        (directory / "events.json").write_text(json.dumps(rows))
+        return replay_pair(old, new, manifest, "--retirement-pack", region)
+
+    snapshot = directory / "snapshot.toml"
+    snapshot.write_text(pack.read_text().replace('"safety.toml"', f'"{pack.parent / "safety.toml"}"')
+                        .replace("[equiv]", "[equiv]\nsnapshot_vectors = [2]"))
+    # A raise may precede publication. The matching delivery may not.
+    overlap = [request, ["irqDeliver", 1, 2], *leave, ["irqReturn", 1, 2]]
+    result = replay_region([submission, complete, store, request, publish, *enter,
+                            outside, complete, *overlap], snapshot)
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
+    retired = report["region_retirement"]
+    assert retired["property"] == "quiet-vectors-and-drained-unpinned-region"
+    assert retired["snapshot_vectors"] == [2]
+    assert retired["snapshot_property"] == "stable-from-delivery-until-matching-return"
+    assert retired["vectors"] == [2, 3] and retired["coverage"] == "LocallyCertified"
     assert report["handoff"]["property"] == "drained-on-every-return"
+    assert report["handoff"]["posted"] == "drained-on-every-return"
+    assert report["handoff"]["readback"] == tomllib.loads(pack.read_text())["handoff"]["readback"]
     assert report["handoff"]["dispatch"] == "per-block-including-nested-handlers"
     assert report["coverage"] == dict(Extracted=1, LocallyCertified=1,
                                       ConditionallyMachineVerified=0, ClosedForProperty=0)
     # Both versions can be equally unsafe. Require rejection by Lean.
-    for mutation in ("BROKEN_HANDOFF", "BROKEN_LATE_WRITE"):
+    mutations = ["BROKEN_HANDOFF", "BROKEN_LATE_WRITE"]
+    if extensive:
+        mutations.extend(["BROKEN_IRQ_BYPASS", "BROKEN_IRQ_REGISTER", "BROKEN_IRQ_REPOST"])
+    for mutation in mutations:
         changed, _ = compile_fixture(directory / mutation, HERE / "safety.c", ["-D" + mutation])
         failed = replay_pair(changed, changed, pack)
         assert failed.returncode and "is false" in failed.stderr, failed.stderr
     if extensive:
+        # All these executions are drained at free. The same projections
+        # violate stability during service, including after a remote return.
+        for rows in ([store, *enter, publish, *leave], [submission, *enter, complete, *leave],
+                     [*enter, store, publish, *leave], [*enter, submission, complete, *leave],
+                     [*enter, *overlap[:-1], store, publish, overlap[-1]]):
+            failed = replay_region(rows, snapshot)
+            assert failed.returncode and "is false" in failed.stderr, (rows, failed.stderr)
+        legacy_region = replay_region([submission, complete, *enter, store, publish, *leave, outside])
+        assert legacy_region.returncode == 0, legacy_region.stderr
+        assert "snapshot_vectors" not in json.loads(legacy_region.stdout)["region_retirement"]
+        # Each vector balances independently even when the stack order is wrong.
+        for rows in ([*enter, request, *leave], [*enter, *reversed(leave)],
+                     [submission, outside, complete], [submission, ["dmaCompletion", 8, 9]],
+                     [*enter, store, ["fence", 0, "dmaRmb"], *leave]):
+            failed = replay_region(rows)
+            assert failed.returncode and "is false" in failed.stderr, (rows, failed.stderr)
         manifest = directory / "fence.toml"
         text = pack.read_text().replace('"safety.toml"', f'"{pack.parent / "safety.toml"}"')
-        for tag in ("compilerBarrier", "mfence"):
+        for tag in ("compilerBarrier", "mfence", "dmaRmb"):
             manifest.write_text(text.replace("dmaWmb", tag))
             failed = replay_pair(old, new, manifest)
             assert failed.returncode and "is false" in failed.stderr, failed.stderr
         manifest.write_text(text.replace("device", "x86Tso").replace("dmaWmb", "mfence"))
         result = replay_pair(old, new, manifest)
         assert result.returncode == 0, result.stderr
+        manifest.write_text(text.replace('["readl", "@status"]', '["publish_completion"]'))
+        conflict = replay_pair(old, new, manifest)
+        assert conflict.returncode and "cannot also be a fence" in conflict.stderr
+        manifest.write_text(text.split("readback =")[0])
+        legacy = replay_pair(old, new, manifest)
+        assert legacy.returncode == 0, legacy.stderr
+        assert "posted" not in json.loads(legacy.stdout)["handoff"]
 
 
 def check_safety(directory, extensive):
@@ -205,7 +262,9 @@ def check_safety(directory, extensive):
     assert handler["repeatable"] and not handler["unprojected_calls"]
     assert report["reception"] == tomllib.loads(
         (HERE / spec["relational_pack"]).read_text())["reception"]
-    assert "fresh vector, single source and completion-to-request binding" in report["obligations"]
+    assert report["reception_paths"] == "mixed-block-prefixes-and-returns"
+    assert "fresh source, unique pending route at delivery and completion-to-request binding" in report["obligations"]
+    assert "drained byte, no competing CPU or pinned DMA write" in report["obligations"]
     assert selector["old"] == selector["new"] == "configuration"
     assert pair["repeatable"] and not pair["unprojected_calls"]
     assert report["coverage"] == dict(Extracted=3, LocallyCertified=3,
@@ -279,6 +338,37 @@ def check_safety(directory, extensive):
 
     if extensive:
         check_layout(directory, command[:2], pair)
+        check_reception(directory, command[:2], manifest_data["reception"])
+
+
+def check_reception(directory, command, rules):
+    pack = directory / "receive.toml"
+    flow = PACKAGE / "module/safety.toml"
+    pack.write_text(f'[equiv]\nflow_pack = "{flow}"\n[reception]\n' +
+                    "".join(f"{k} = {json.dumps(v)}\n" for k, v in rules.items()))
+    before, after = directory / "rx-old.ll", directory / "rx-new.ll"
+    args = [*command, before, after, "--pack", pack, "--fn", "receive"]
+    entry = ("@response = external global i8\n@lock = external global i32\n"
+             "declare void @_raw_spin_lock(ptr)\ndeclare void @_raw_spin_unlock(ptr)\n"
+             "declare void @dma_rmb()\ndeclare i8 @load_byte(ptr)\n"
+             "define i32 @receive(i1 %again) {\nentry:\n"
+             "  call void @_raw_spin_lock(ptr @lock)\n  br label %order\n")
+    order = "order:\n  call void @dma_rmb()\n  br label %consume\n"
+    load = ("consume:\n  %v = call i8 @load_byte(ptr @response)\n"
+            "  br i1 %again, label %order, label %done\n")
+    done = "done:\n  call void @_raw_spin_unlock(ptr @lock)\n  ret i32 0\n}\n"
+    before.write_text(entry + order + load + done)
+    after.write_text(entry + load + order + done)
+    result = subprocess.run(args, text=True, capture_output=True)
+    assert not result.returncode, result.stderr
+    # A back edge cannot reuse a barrier. A disconnected read cannot
+    # witness a handler that returns immediately in both versions.
+    for body in (entry + order + load.replace("%order", "%consume") + done,
+                 entry.replace("%order", "%done") + order + load + done):
+        before.write_text(body)
+        after.write_text(body)
+        failed = subprocess.run(args, text=True, capture_output=True)
+        assert failed.returncode and "is false" in failed.stderr, failed.stderr
 
 
 def check_layout(directory, command, pack):

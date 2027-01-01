@@ -40,7 +40,7 @@ def privatePtr (r : Rt) (ptr : Val) : Bool :=
 def internal (r : Rt) : Instr → Bool
   | .load (.i _) ptr _ | .store (.i _) ptr _ _ => privatePtr r ptr
   | .load .. | .store .. => false
-  | .call c => (countCall c).isSome || (reversalCall c).isSome
+  | .call c => (scalarCall c).isSome
   | _ => true
 
 def access {α : Type} (resolve : Rt → Word → Nat → Option α) (r : Rt) (ty : Ty) (ptr : Val) :
@@ -116,7 +116,8 @@ def runInternal (r : Rt) : List Stmt → Option Rt
 successors, preserving the dynamic freeze cursor across back edges.
 Failure includes unsupported effects, immediate faults and exhausted fuel.
 A successful path can still return poison. -/
-def runLocal (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") : Option Scalar :=
+def runLocalFrame (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") :
+    Option (Frame × Scalar) :=
   match fuel with
   | 0 => none
   | fuel' + 1 => do
@@ -124,8 +125,12 @@ def runLocal (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") : Option
     guard (localTerm blk.term)
     let t ← runInternal r blk.body
     match ← finish t f.ret blk.term with
-    | .done x => return x
-    | .jump dest => runLocal f fuel' (t.arrive blk.label) dest
+    | .done x => return (⟨f, { blk with body := [] }, t⟩, x)
+    | .jump dest => runLocalFrame f fuel' (t.arrive blk.label) dest
+
+/-- Scalar projection of the private frame immediately before return. -/
+def runLocal (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") : Option Scalar :=
+  (runLocalFrame f fuel r label).map Prod.snd
 
 theorem runInternal_block {r t : Rt} {body : List Stmt}
     (h : runInternal r body = some t) (label : String) (term : Term) :
@@ -137,6 +142,21 @@ theorem runInternal_block {r t : Rt} {body : List Stmt}
       simp [runInternal, ok, step, guard, failure] at h
     simpa only [runBlock, List.foldl_cons, step] using ih h
 
+theorem runFn_of_frame {f : Fn} {fuel : Nat} {r : Rt} {label : String} {frame : Frame} {v : Scalar}
+    (run : runLocalFrame f fuel r label = some (frame, v)) :
+    runFn f fuel r label = some v := by
+  induction fuel generalizing label r with
+  | zero => contradiction
+  | succ fuel ih =>
+    simp only [runLocalFrame, Option.bind_eq_bind, Option.bind_eq_some_iff] at run
+    obtain ⟨blk, found, _, _, t, body, out, term, tail⟩ := run
+    have block : runBlock r blk = some (t, blk.term) :=
+      runInternal_block body blk.label blk.term
+    simp only [runFn, found, Option.bind_eq_bind, Option.bind_some, block, term]
+    cases out with
+    | done => cases tail; rfl
+    | jump => exact ih tail
+
 /-- A successful count never waits for an external word response, even
 when the bound value is poison and the next instruction freezes it. -/
 theorem next_count {f : Frame} {name : Option String} {c : Call} {rest : List Stmt}
@@ -144,7 +164,20 @@ theorem next_count {f : Frame} {name : Option String} {c : Call} {rest : List St
     (known : (countCall c).isSome = true)
     (step : applyInstr f.rt name (.call c) = some t) :
     next resolve f = .tau (resume f rest t) := by
-  simp [next, internal, body, known, step]
+  cases h : scalarCall c with
+  | none => simp [countCall, h] at known
+  | some _ => simp [next, internal, body, h, step]
+
+/-- A recognized overload consumes just the SSA operands. A deferred
+poison result binds normally, without an external call or a memory effect. -/
+theorem next_scalar {f : Frame} {name : Option String} {c : Call} {rest : List Stmt}
+    {op : ScalarOp} {w args v} (resolve : Resolve)
+    (body : f.block.body = ⟨name, .call c⟩ :: rest)
+    (known : scalarCall c = some (op, w))
+    (inputs : c.args.mapM (evalScalar f.rt w) = some args)
+    (result : op.eval w args = some v) :
+    next resolve f = .tau (resume f rest (f.rt.bindResult name v)) := by
+  simp [next, internal, body, known, applyInstr, inputs, result]
 
 abbrev platform (p : Platform) : Platform := { p with ControlState := Control }
 abbrev State (p : Platform) := MachineState (platform p)
@@ -457,6 +490,27 @@ theorem posted_store {b : Binding} {s : System p d} {c dev pa} {f : Frame}
     by_cases h : i = dev <;> simp [setControl, DMA.update, h]
   · simp [setControl, a, cont]
 
+/-- A routed poison payload faults at the MMIO boundary. No write is
+queued and no outstanding transfer or physical byte is changed. -/
+theorem poison_mmio {b : Binding} {s : System p d} {c dev pa} {f : Frame}
+    {bits align : Nat} {ptr value : Val} {rest : List Stmt}
+    (pc : (s.cpus c).control = .running f)
+    (body : f.block.body = ⟨none, .store (.i bits) ptr value align⟩ :: rest)
+    (poison : evalScalar f.rt bits value = some .poison)
+    (route : routed (p := p) (d := d) b s c pa (typeSize (.i bits)) (some dev) = true) :
+    Interleave p d b s (.vis (.fault c "unsupported poison MMIO"))
+      (setControl (p := DMA.platform p d) s c (.faulted "unsupported poison MMIO")) := by
+  obtain ⟨v, addr, hit, _⟩ := routed_hit route
+  simp only [pc, operand, body] at addr
+  obtain ⟨shared, resolved⟩ := resolve_hit (p := p) (d := d) (s := s) (c := c) addr hit
+  have req : ∃ k, next (resolve (p := p) (d := d) b s c) f =
+      .vis (.storePoison pa (typeSize (.i bits))) k ∧
+      k (.faulted "unsupported poison MMIO") = .faulted "unsupported poison MMIO" := by
+    simp [next, body, internal, shared, resolved, Ty.bits, poison]
+  obtain ⟨k, step, cont⟩ := req
+  rw [← cont]
+  exact .cpu c (routed_ready route) (.vis _ _ f _ k _ _ pc step (.ioPoison _ c dev _ _ route))
+
 private theorem no_operand (b : Binding) (f : Frame) (st : Stmt) (rest : List Stmt)
     (ok : internal f.rt st.body = true) :
     operand b (resume f (st :: rest) f.rt) = none := by
@@ -603,7 +657,7 @@ theorem mmio_readback {cfg : DeviceConfig} {b : Binding} {s : System p cfg.spec}
       (List.replicate (s.bus dev).length .tau ++ [.vis (.mmioRead c dev r.address r.width v)]) t ∧
       (t.cpus c).control = resume f rest (f.rt.bindResult name (.word (maskU bits v.toNat))) ∧
       t.bus dev = [] ∧ t.devices dev = (if r.r2c then DeviceConfig.put bank r 0 else bank) ∧
-      t.iommu = s.iommu ∧ t.memory = s.memory := by
+      t.iommu = s.iommu ∧ t.memory = s.memory ∧ (t.cpus c).tlb = (s.cpus c).tlb := by
   intro bank v
   let u : System p cfg.spec := { s with devices := DMA.update s.devices dev bank
                                         bus := DMA.update s.bus dev [] }
@@ -624,8 +678,68 @@ theorem mmio_readback {cfg : DeviceConfig} {b : Binding} {s : System p cfg.spec}
     (.io u c dev ⟨r.space, r.address, r.width, v, false⟩ t [] mmio route issue)
   rw [show Bus.Access.event ⟨r.space, r.address, r.width, v, false⟩ c dev =
     .mmioRead c dev r.address r.width v by simp [Bus.Access.event, mmio]] at step
-  refine ⟨_, path.trans (.single (.cpu c ready step)), ?_, ?_, ?_, rfl, rfl⟩
+  refine ⟨_, path.trans (.single (.cpu c ready step)), ?_, ?_, ?_, rfl, rfl, ?_⟩
   all_goals simp [setControl, DMA.update, reply, t] <;> rfl
+
+/-- Compose a translated register read, an arbitrary private computation
+and a posted write. The address is checked again after the computation.
+This constructs one uninterrupted trace. It gives no atomicity guarantee.
+The register reflects read-to-clear until the new write is flushed. -/
+theorem mmio_transform {cfg : DeviceConfig} {b : Binding} {s : System p cfg.spec}
+    {c dev : Nat} {f : Frame} {name bits src dst value ra wa body rest}
+    {r : Register} {out : Rt} {x : Word}
+    (pc : (s.cpus c).control = .running f)
+    (code : f.block.body = ⟨name, .load (.i bits) src ra⟩ ::
+      (body ++ ⟨none, .store (.i bits) dst value wa⟩ :: rest))
+    (route : routed (p := p) (d := cfg.spec) b s c r.address r.width (some dev) = true)
+    (mmio : r.space = .mmio) (det : r.nondeterministic = false) (posted : r.posted = true)
+    (found : cfg.registers.find? (fun a =>
+      a.address == r.address && a.space == r.space && a.width == r.width) = some r)
+    (ok : cfg.validBank = true)
+    (valid : Bus.Valid cfg (s.devices dev) (s.bus dev))
+    (same : access b.locate out (.i bits) dst = access b.locate f.rt (.i bits) src)
+    (word : evalScalar out bits value = some (.word x))
+    (fits : r.fits (maskU bits x).toUInt64 = true) :
+    let bank : Bank := Bus.drain cfg.spec (s.devices dev) (s.bus dev)
+    let v := bank.value r.space r.address
+    let loaded := f.rt.bindResult name (.word (maskU bits v.toNat))
+    let y := (maskU bits x).toUInt64
+    runInternal loaded body = some out →
+    ∃ t, Steps (machine p cfg.spec b) s
+      ((List.replicate (s.bus dev).length .tau ++ [.vis (.mmioRead c dev r.address r.width v)]) ++
+       List.replicate body.length .tau ++ [.vis (.mmioWrite c dev r.address r.width y)]) t ∧
+      (t.cpus c).control = resume f rest out ∧ t.bus dev = [(r, y)] ∧
+      t.devices dev = (if r.r2c then DeviceConfig.put bank r 0 else bank) ∧
+      t.iommu = s.iommu ∧ t.memory = s.memory := by
+  intro bank v loaded y checked
+  let tail : List Stmt := ⟨none, .store (.i bits) dst value wa⟩ :: rest
+  obtain ⟨t, read, atLoad, empty, state, io, mem, tlb⟩ :=
+    mmio_readback pc code route mmio det found ok valid
+  let g : Frame := { f with rt := out, block := { f.block with body := tail } }
+  let u := setControl (p := DMA.platform p cfg.spec) t c (.running g)
+  have middle : Steps (machine p cfg.spec b) t (List.replicate body.length .tau) u :=
+    internal_steps (p := p) (d := cfg.spec) b t c { f with rt := loaded } body tail atLoad checked
+  have atStore : (u.cpus c).control = .running g := by simp [u, setControl]
+  have route' : routed (p := p) (d := cfg.spec) b u c r.address r.width (some dev) = true := by
+    have cache : (u.cpus c).tlb = (s.cpus c).tlb := by simpa [u, setControl] using tlb
+    simp only [routed, atStore, pc, cache, g, tail, operand, code, same] at route ⊢
+    exact route
+  obtain ⟨_, op, _⟩ := routed_hit route
+  simp only [pc, operand, code, access, Option.bind_eq_bind, Option.bind_eq_some_iff,
+    Option.pure_def, Option.some.injEq, Prod.mk.injEq] at op
+  obtain ⟨_, _, _, _, _, _, _, _, _, width⟩ := op
+  rw [← width] at route'
+  have lookup : cfg.spec.addressMap.find? (fun a =>
+      a.address == r.address && a.space == .mmio && a.width == typeSize (.i bits)) = some r := by
+    rw [width, ← mmio]
+    exact found
+  obtain ⟨z, write, queue, banks, dma, ram, done⟩ :=
+    posted_store (p := p) (d := cfg.spec) (f := g) (bits := bits) (align := wa)
+      (ptr := dst) (value := value) (rest := rest) atStore rfl word route' lookup fits posted
+  rw [width] at write
+  exact ⟨z, (read.trans middle).trans (.single write), done,
+    queue.trans (by change t.bus dev ++ _ = _; rw [empty]; rfl),
+    (congrFun banks dev).trans state, dma.trans io, ram.trans mem⟩
 
 /-- The same private computation can run before or after any finite raw
 hardware trace, with identical final state. This does not move a shared
@@ -645,27 +759,26 @@ theorem internal_commutes (b : Binding) (c : CpuId) (f : Frame)
   exact ⟨(internal_steps b s c f body rest pc checked).trans path,
     (hardware_steps b run).trans (internal_steps b u c f body rest final checked)⟩
 
-/-- A checked path gives both the scalar result and a silent execution.
+/-- Expose private bytes in the last running frame before the return step.
 The tick count is independent of the surrounding device and memory state. -/
-theorem local_path (b : Binding) (c : CpuId) (f : Fn) {fuel : Nat} {r : Rt}
-    {label : String} {v : Scalar} (checked : runLocal f fuel r label = some v) :
-    runFn f fuel r label = some v ∧
+theorem frame_path (b : Binding) (c : CpuId) (f : Fn) {fuel : Nat} {r : Rt}
+    {label : String} {v : Scalar} {final : Frame}
+    (checked : runLocalFrame f fuel r label = some (final, v)) :
     ∃ blk n, f.blocks.find? (fun k => k.label == label) = some blk ∧
       ∀ s : System p d, (s.cpus c).control = .running ⟨f, blk, r⟩ →
         Steps (machine p d b) s (List.replicate n .tau)
+          (setControl (p := DMA.platform p d) s c (.running final)) ∧
+        (machine p d b).step (setControl (p := DMA.platform p d) s c (.running final)) .tau
           (setControl (p := DMA.platform p d) s c (.halted v)) := by
   induction fuel generalizing r label with
   | zero => contradiction
   | succ fuel ih =>
-    simp only [runLocal, Option.bind_eq_bind, Option.bind_eq_some_iff] at checked
+    simp only [runLocalFrame, Option.bind_eq_bind, Option.bind_eq_some_iff] at checked
     obtain ⟨blk, found, _, supported, t, body, out, term, rest⟩ := checked
     have ok : localTerm blk.term = true := by
       cases h : localTerm blk.term
       · simp [guard, h, failure] at supported
       · rfl
-    have scalar : runBlock r blk = some (t, blk.term) :=
-      runInternal_block body blk.label blk.term
-    simp only [runFn, found, Option.bind_eq_bind, Option.bind_some, scalar, term]
     let last : Frame := ⟨f, { blk with body := [] }, t⟩
     let stop (s : System p d) := setControl (p := DMA.platform p d) s c (.running last)
     have path (s : System p d) (pc : (s.cpus c).control = .running ⟨f, blk, r⟩) :
@@ -678,25 +791,44 @@ theorem local_path (b : Binding) (c : CpuId) (f : Fn) {fuel : Nat} {r : Rt}
     cases out with
     | done x =>
       cases rest
-      refine ⟨rfl, blk, blk.body.length + 1, rfl, ?_⟩
+      refine ⟨blk, blk.body.length, found, ?_⟩
       intro s pc
       have ret : Interleave p d b (stop s) .tau
           (setControl (p := DMA.platform p d) (stop s) c (.halted v)) :=
         .cpu c (ready s) (.ret _ last v (stopped s) (by simp [next, last, ok, term]))
-      rw [List.replicate_succ']
-      simpa only [stop, overwrite] using (path s pc).trans (Steps.single ret)
+      refine ⟨path s pc, ?_⟩
+      simpa only [stop, overwrite, last, machine] using ret
     | jump dest =>
-      obtain ⟨result, target, n, lookup, tail⟩ := ih rest
-      refine ⟨result, blk, blk.body.length + (n + 1), rfl, ?_⟩
+      obtain ⟨target, n, lookup, tail⟩ := ih rest
+      refine ⟨blk, blk.body.length + (n + 1), found, ?_⟩
       intro s pc
       let nextPC := Control.running ⟨f, target, t.arrive blk.label⟩
       let u := setControl (p := DMA.platform p d) (stop s) c nextPC
       have jump : Interleave p d b (stop s) .tau u :=
         .cpu c (ready s) (.tau _ last nextPC (stopped s)
           (by simp [next, last, ok, term, lookup, nextPC]))
-      have run := tail u (by simp [u, nextPC, setControl])
+      obtain ⟨run, ret⟩ := tail u (by simp [u, nextPC, setControl])
       rw [← List.replicate_append_replicate, List.replicate_succ]
-      simpa only [u, stop, overwrite] using (path s pc).trans (.step jump run)
+      constructor
+      · simpa only [u, stop, overwrite] using (path s pc).trans (.step jump run)
+      · simpa only [u, stop, overwrite] using ret
+
+theorem local_path (b : Binding) (c : CpuId) (f : Fn) {fuel : Nat} {r : Rt}
+    {label : String} {v : Scalar} (checked : runLocal f fuel r label = some v) :
+    runFn f fuel r label = some v ∧
+    ∃ blk n, f.blocks.find? (fun k => k.label == label) = some blk ∧
+      ∀ s : System p d, (s.cpus c).control = .running ⟨f, blk, r⟩ →
+        Steps (machine p d b) s (List.replicate n .tau)
+          (setControl (p := DMA.platform p d) s c (.halted v)) := by
+  obtain ⟨⟨final, x⟩, run, eq⟩ := Option.map_eq_some_iff.mp checked
+  change x = v at eq
+  subst x
+  obtain ⟨blk, n, found, path⟩ := frame_path (p := p) (d := d) b c f run
+  refine ⟨runFn_of_frame run, blk, n + 1, found, ?_⟩
+  intro s pc
+  obtain ⟨steps, ret⟩ := path s pc
+  rw [List.replicate_succ']
+  exact steps.trans (Steps.single ret)
 
 /-- A private invocation from entry through return can run on either side
 of a hardware trace. Both orders preserve every hardware label and reach

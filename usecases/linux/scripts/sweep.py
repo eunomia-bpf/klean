@@ -19,6 +19,7 @@ BIN = ROOT / ".lake/build/bin"
 sys.path.insert(0, str(ROOT / "solver/flow"))
 import cache as flow_cache
 import summary as flow_summary
+import frames
 
 
 def digest(path):
@@ -154,7 +155,7 @@ def machine_replay(work, build, pack, lock):
             for line, (unit, row) in zip(stream, records(), strict=True):
                 saved = json.loads(line)
                 if unit != saved["unit"] or any(saved[k] != row[k] for k in
-                                                ("name", "ir_hash", "status", "spec_hash")):
+                                                ("name", "ir_hash", "status", "spec_hash", "local")):
                     raise ValueError("machine replay does not match the Flow graph")
                 if row["status"] == "candidate":
                     yield unit, row["name"], row["proof"]
@@ -174,8 +175,9 @@ def machine_replay(work, build, pack, lock):
     return verified
 
 
-def coverage(work, extract, cold, warm, units, verified):
+def coverage(work, extract, cold, warm, units, verified, framed):
     pending = verified.copy()
+    remaining = framed.copy()
     ids, statuses = set(), Counter()
     with (work / "graph.jsonl").open() as rows:
         for line in rows:
@@ -190,6 +192,13 @@ def coverage(work, extract, cold, warm, units, verified):
                 pending.remove((row["unit"], row["name"]))
                 group = units[row["unit"]]
                 group["verified"] = group.get("verified", 0) + 1
+            identity = row["unit"], row["name"]
+            if identity in remaining:
+                if row["status"] != "inactive":
+                    raise ValueError("overlapping Flow certificates: " + key)
+                remaining.remove(identity)
+                group = units[row["unit"]]
+                group["framed"] = group.get("framed", 0) + 1
             statuses[row["status"]] += 1
             units[row["unit"]]["functions"][row["status"]] += 1
     if (ids != extract["function_hashes"].keys() or len(ids) != extract["functions_total"]
@@ -203,10 +212,10 @@ def coverage(work, extract, cold, warm, units, verified):
                 or any(run.get(k, 0) != v for k, v in statuses.items())
                 or run["candidate"] != run["checked"] + run["hits"]):
             raise ValueError("incomplete Flow replay")
-    if pending:
+    if pending or remaining:
         raise ValueError("unexpected machine certificates")
-    return dict(local_tiers(len(ids), statuses["candidate"]),
-                ConditionallyMachineVerified=len(verified))
+    return dict(local_tiers(len(ids), statuses["candidate"] + len(framed)),
+                ConditionallyMachineVerified=len(verified) + len(framed))
 
 
 def callbr_partition(sites, later, debt):
@@ -276,10 +285,11 @@ def scoped_tiers(groups, extract):
                              memory_clobbers_by_category=data["clobbers"],
                              locked_by_category=data["locked"],
                              locked_kinds=data["locked_kinds"],
-                             functions=local_tiers(funcs.total(), funcs["candidate"]),
+                             framed=data.get("framed", 0),
+                             functions=local_tiers(funcs.total(), funcs["candidate"] + data.get("framed", 0)),
                              assembly=local_tiers(sites.total(), sites.total() - sites["PrivAsmTCB"]
                                                  - sites["emptyMemoryClobber"]))
-        results[name]["functions"]["ConditionallyMachineVerified"] = data.get("verified", 0)
+        results[name]["functions"]["ConditionallyMachineVerified"] = data.get("verified", 0) + data.get("framed", 0)
         results[name]["callbr_partition"] = callbr_partition(sites, data["later"], data["later_debt"])
     if sum(g["units"] for g in results.values()) != extract["tus_parsed"]:
         raise ValueError("incomplete compilation unit partition")
@@ -321,25 +331,8 @@ def check_snapshot(work, original, extract):
                 atomic_loads=counts["load atomic"], atomic_stores=counts["store atomic"])
 
 
-def transaction(src, build, work, pack):
-    """Only include a fresh replay. The extra unit is outside the build counts."""
-    out = work / "driver"
-    subprocess.run([executable, Path(__file__).with_name("driver.py"),
-                    "--source-dir", src, "--build-dir", build, "--work-dir", out,
-                    "--pack", pack], check=True)
-    record = json.loads((out / "paths.json").read_text())
-    if (any(digest(Path(path)) != value for path, value in record["inputs"].items())
-            or record["replay_sha256"] != digest(out / "Replay.lean")
-            or record["lock_ir_sha256"] != digest(out / "lock.ll")
-            or any(digest(out / f"{key}.ll") != run["ir_sha256"]
-                   for key, run in record["runs"].items())):
-        raise ValueError("transaction artifacts changed during replay")
-    return record
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--driver-pack", type=Path, help="also replay a separate driver transaction")
     ap.add_argument("--build-dir", required=True, type=Path)
     ap.add_argument("--source-dir", required=True, type=Path)
     ap.add_argument("--work-dir", required=True, type=Path)
@@ -376,10 +369,10 @@ def main():
     subprocess.run([*solve, "asm", work / "sites.jsonl", "--json", work / "asm.json",
                     "--mapping", work / "asm-index.jsonl"], cwd=ROOT, check=True)
     verified = machine_replay(work, build, pack, args.lock)
+    extract = json.loads((work / "extract.json").read_text())
+    framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")
-    extract = json.loads((work / "extract.json").read_text())
-    driver = transaction(src, build, work, args.driver_pack.resolve()) if args.driver_pack else None
     asm = json.loads((work / "asm.json").read_text())
     if revision != subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip():
         raise ValueError("source revision changed during replay")
@@ -387,8 +380,9 @@ def main():
         raise ValueError("build or rules changed during replay")
     report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
                   graph_sha256=graph_digest,
-                  tiers=coverage(work, extract, *runs, units, verified),
-                  flow_machine=dict(theorem="Solver.EndToEnd.Flow.verified",
+                  tiers=coverage(work, extract, *runs, units, verified, framed),
+                  call_frames=frame_report,
+                  flow_machine=dict(functions=len(verified), theorem="Solver.EndToEnd.Flow.verified",
                                     property="block resource balance and exclusions",
                                     residual=["binaryBinding", "softwareContract"]),
                   flow_cold=runs[0], flow_warm=runs[1],
@@ -407,8 +401,6 @@ def main():
     report["ir"] = check_snapshot(work, original, extract)
     check_partitions(report)
     check_locked(report, extract)
-    if driver is not None:
-        report["transaction"] = driver
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report["tiers"]))
 

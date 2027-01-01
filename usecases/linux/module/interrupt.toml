@@ -5,3 +5,4 @@ flow_pack = "safety.toml"
 [handoff]
 profile = "device"
 fences = { publish_completion = "dmaWmb" }
+readback = ["readl", "@status"]

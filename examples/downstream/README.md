@@ -27,4 +27,23 @@ a compiler fence while RCX is nonzero.
 The interrupt and instruction sequence proofs cover AArch64 fetch,
 masked HLT, protection keys, counter reads, refused MSR transfers and
 debug register writes. A denied byte prevents a partial scalar store.
-AxiomGate audits all 24 results.
+AxiomGate audits all 27 results.
+
+`jitTrace` takes a checked PC index, a finite list of rows, register and
+byte address maps, and a guest transition rule. Use `Solver.Isa.Jit.X64.backend`
+or `Solver.Isa.Jit.A64.backend` to supply the instruction semantics.
+The index rejects duplicate addresses and mismatched bytes. Only the
+final row of an inline site carries its clobbers. The trace
+theorem requires the projected writes and successor PC to implement
+each selected guest family. Fetch, defined execution and table coverage
+are explicit boundaries. Linking an emitted image and establishing
+progress or guest equivalence require separate evidence.
+
+For guest operations that span several retirements, use
+`Solver.Isa.Jit.Expansion.X64.mixed` or `Solver.Isa.Jit.Expansion.A64.mixed`.
+Rows use `Sum.inl` for existing scalar operations and `Sum.inr` for literal
+operations. Mark only the final row of each expansion. The `groupedTrace`
+theorem checks guest steps against the ordered writes and yields an
+uninterrupted host trace with the same visible events. The `literalTrace`
+example starts from a single x86 byte interval and two PC bindings.
+Arbitrary interrupt interleavings still require a separate grouping proof.

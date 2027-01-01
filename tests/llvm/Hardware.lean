@@ -79,6 +79,18 @@ private def replay : Option Scalar := do
 #guard intrinsic "llvm.bswap.i16" [0x123456] == some 0x5634
 #guard intrinsic "llvm.bitreverse.i32" [1] == some 2147483648
 
+#guard (ScalarOp.parse "llvm.fshl.v4i32").isNone
+#guard (ScalarOp.parse "llvm.umin.i08").isNone
+#guard (ScalarOp.parse "llvm.smax.i0").isNone
+#guard (ScalarOp.parse "llvm.abs.i16.extra").isNone
+#guard (ScalarOp.parse "llvm.fshr.i128").isSome
+#guard intrinsic "llvm.fshr.i128" [1, 0, 1] == some (2^127)
+#guard intrinsic "llvm.umin.i8" [256, 1] == some 0
+#guard intrinsic "llvm.abs.i8" [128, 2] == none
+#guard intrinsic "llvm.fshl.i32" [1, 2] == none
+#guard !Effect.internal { mem := Mem.empty }
+  (.call ⟨.fn "external", [], some (.i 32), false⟩)
+
 -- Distinguish deferred poison from a defined zero before freeze.
 private def reversePoison : Option Scalar := do
   let r : Rt := { mem := Mem.empty, choices := fun _ => 0x12345 }

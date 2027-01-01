@@ -252,9 +252,17 @@ def strip_attrs(p):
     """Drop leading parameter attributes from an operand piece."""
     out = p.strip()
     while True:
-        m = re.match(r"^([a-z_]+)\b\s*(\([^)]*\)|[0-9]+)?\s*", out)
+        m = re.match(r"^([a-z_]+)\b\s*(?:[0-9]+)?\s*", out)
         if m and (m.group(1) in SKIP_PARAM_ATTRS or m.group(1).startswith("range")):
-            out = out[m.end():]
+            end = m.end()
+            # Attributes may contain a list of ranges. Stopping at the first
+            # closing parenthesis loses the SSA name and shifts the entry slot.
+            if out.startswith("(", end):
+                close = closing_paren(out, end + 1)
+                if close is None:
+                    break
+                end = close + 1
+            out = out[end:].lstrip()
             continue
         break
     return out
@@ -624,8 +632,7 @@ def parse_one_insn(text, triple=""):
         while True:
             m = re.match(r"^(nsw|nuw|exact|disjoint)\s+", rest)
             if m:
-                if m.group(1) != "disjoint":
-                    fl[m.group(1)] = True
+                fl[m.group(1)] = True
                 rest = rest[m.end():]
             else:
                 break
@@ -641,6 +648,9 @@ def parse_one_insn(text, triple=""):
     if kw in ("zext", "sext", "trunc", "bitcast", "inttoptr", "ptrtoint", "addrspacecast", "sitofp", "uitofp", "fptosi", "fptoui"):
         rest = s[len(kw):].strip()
         flags = {}
+        if kw == "zext" and (mf := re.match(r"^nneg\s+", rest)):
+            flags["nneg"] = True
+            rest = rest[mf.end():]
         if kw == "trunc":
             while mf := re.match(r"^(nsw|nuw)\s+", rest):
                 flags[mf.group(1)] = True
@@ -1225,6 +1235,41 @@ class DataLayout:
             self.cache[ty] = self.compute(self.types.get(ty, ty))
         return self.cache[ty]
 
+    def fixed_gep(self, ty, steps):
+        """Fold a constant in-object aggregate path using this module's ABI."""
+        if (not steps or steps[0][1] != "0" or self.pointers[0][0] != 64
+                or 0 in self.non_integral):
+            return None
+        root = self.layout(ty)
+        if not root:
+            return None
+        offset = 0
+        for index_ty, index in steps[1:]:
+            if not re.fullmatch(r"i[1-9]\d*", index_ty) or not index.isdigit():
+                return None
+            idx = int(index)
+            if idx.bit_length() >= min(64, int(index_ty[1:])):
+                return None
+            layout = self.layout(ty)
+            if not layout:
+                return None
+            if "members" in layout:
+                if index_ty != "i32" or idx >= len(layout["members"]):
+                    return None
+                field = layout["members"][idx]
+                offset += field["offset_bits"]
+                ty = field["type_ref"]
+            elif m := re.fullmatch(r"\[(\d+) x (.+)\]", self.types.get(ty, ty)):
+                if idx >= int(m[1]):
+                    return None
+                ty = m[2]
+                offset += idx * self.layout(ty)["size_bits"]
+            else:
+                return None
+        if offset % 8 == 0 and offset < root["size_bits"] and offset // 8 < 2**63:
+            return offset // 8
+        return None
+
     def compute(self, ty):
         def aligned(n, align):
             return (n + align - 1) // align * align
@@ -1342,7 +1387,7 @@ def iter_functions(text, *, asm_rules=None):
     debug = DebugFields(lines) if "!DICompositeType(" in text else None
     callees = callee_sets(text)
     tags = declaration_tags(text)
-    abi = DataLayout(text, {})
+    abi = DataLayout(text, {"%" + name: body for name, body in parse_types(text)})
     widths = {space: size for space, (size, _) in abi.pointers.items()} if abi.available else {}
     widths.update(dict.fromkeys(abi.non_integral))
     while i < n:
@@ -1365,6 +1410,10 @@ def iter_functions(text, *, asm_rules=None):
             if j == n:
                 raise ValueError(f"unterminated LLVM function: {name}")
             blocks = parse_fn_body(body, triple, callees)
+            for _, block in blocks:
+                for ins in block:
+                    if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
+                        ins["byte_offset"] = abi.fixed_gep(ins["elem"], ins["steps"])
             # parameters: name list and types
             ptypes = []
             pnames = []
@@ -1461,7 +1510,7 @@ def canon_insn(ins, norm):
         return f"switch {ins['ty']} {ins['v']} {ins['default']} [{cs}]"
     if op in ("binop", "add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
         fl = ins.get("flags", {})
-        fs = "".join(k for k in ("nsw", "nuw", "exact") if fl.get(k))
+        fs = "".join(k for k in ("nsw", "nuw", "exact", "disjoint") if fl.get(k))
         return f"{ins['result']} = {op} {fs} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
     if op == "icmp":
         return f"{ins['result']} = icmp {ins['pred']} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
@@ -1469,6 +1518,8 @@ def canon_insn(ins, norm):
         return f"{ins['result']} = select {ins.get('ty')} {norm(ins['cond'])} {norm(ins['t'])} {norm(ins['f'])}"
     if op == "gep":
         st = ",".join(f"{ty}:{norm(v)}" for ty, v in ins.get('steps', []))
+        if "byte_offset" in ins:
+            st += f" byte_offset={ins['byte_offset']}"
         return f"{ins['result']} = gep {ins.get('elem')} {norm(ins['base'])} {st}"
     if op == "phi":
         inc = ",".join(f"{norm(v)}:{l}" for v, l in ins.get("incoming", []))
@@ -1478,7 +1529,7 @@ def canon_insn(ins, norm):
     if op == "callbr":
         return f"{ins['result']} = callbr {ins.get('callee')} -> {ins['t']} {ins.get('other')}"
     if op in ("zext", "sext", "trunc", "bitcast", "inttoptr", "ptrtoint", "addrspacecast"):
-        fs = "".join(k + " " for k in ("nsw", "nuw") if ins.get("flags", {}).get(k))
+        fs = "".join(k + " " for k in ("nsw", "nuw", "nneg") if ins.get("flags", {}).get(k))
         return f"{ins['result']} = {op} {fs}{ins.get('from')}->{ins.get('to')} {norm(ins.get('v'))}"
     if op == "freeze":
         return f"{ins['result']} = freeze {ins['ty']} {norm(ins.get('v'))}"
@@ -1605,7 +1656,8 @@ def emit_insn(ins, entry_slot=None):
         w = iw(ins.get("ty"), 32)
         f = (f"{{ nsw := {str(fl.get('nsw', False)).lower()}, "
              f"nuw := {str(fl.get('nuw', False)).lower()}, "
-             f"exact := {str(fl.get('exact', False)).lower()} }}")
+             f"exact := {str(fl.get('exact', False)).lower()}"
+             + (", disjoint := true" if fl.get("disjoint") else "") + " }")
         body = f"Instr.binop (BinOp.{op}) {f} {w} {lean_val(ins.get('lhs'), w)} {lean_val(ins.get('rhs'), w)}"
     elif op == "icmp":
         w = iw(ins.get("ty"), 32)
@@ -1616,9 +1668,19 @@ def emit_insn(ins, entry_slot=None):
     elif op in ("zext", "sext", "trunc"):
         body = (f"Instr.{op} {iw(ins.get('from'), 32)} {iw(ins.get('to'), 32)} "
                 f"{lean_val(ins.get('v'), iw(ins.get('from'), 32))}")
+        if op == "zext" and ins.get("flags", {}).get("nneg"):
+            body += " true"
         if op == "trunc" and ins.get("flags"):
             flags = ", ".join(f"{k} := true" for k in ("nsw", "nuw") if ins["flags"].get(k))
             body += f" {{ {flags} }}"
+    elif op == "gep" and "byte_offset" in ins:
+        # An unresolved aggregate is not a pointer-sized stride.
+        offset = ins["byte_offset"]
+        if offset is None:
+            body = 'Instr.extram "unresolved aggregate" 0 Val.undef Val.undef'
+        else:
+            body = (f"Instr.gep (Ty.i 8) {lean_val(ins['base'])} "
+                    f"[{{ ty := Ty.i 64, value := Val.int 64 {offset} }}]")
     elif op == "gep":
         steps = []
         for ty, v in ins.get("steps", []):

@@ -16,6 +16,7 @@ import Solver.EndToEnd.Flow
 import Solver.FlowCheck
 import Solver.Machine.DMA
 import Solver.Llvm.Effect
+import Solver.Llvm.Symbolic
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
 import Solver.Llvm.Equiv
@@ -224,6 +225,20 @@ open Lean
     ``Solver.Core.contract_discharge_sound,
     ``Solver.Core.semantic_certificate_compose,
     ``Solver.Machine.DMA.control_frame,
+    ``Klean.Llvm.Effect.runFn_of_frame,
+    ``Klean.Llvm.Effect.Hardware.frame_path,
+    ``Klean.Llvm.Symbolic.fold_eq,
+    ``Klean.Llvm.Symbolic.register_eq,
+    ``Klean.Llvm.Symbolic.dispatch_eq,
+    ``Klean.Llvm.Symbolic.compile_sound,
+    ``Klean.Llvm.Symbolic.scalar,
+    ``Klean.Llvm.Symbolic.machine_path,
+    ``Klean.Llvm.Symbolic.branch,
+    ``Klean.Llvm.Symbolic.leaf,
+    ``Klean.Llvm.Symbolic.all_paths,
+    ``Klean.Llvm.Symbolic.signed_cast,
+    ``Klean.Llvm.Symbolic.unsigned_cast,
+    ``Klean.Llvm.Symbolic.byte,
     ``Klean.Llvm.phi_preserves_source,
     ``Klean.Llvm.Effect.Hardware.local_path,
     ``Klean.Llvm.Effect.Hardware.local_commutes,

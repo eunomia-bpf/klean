@@ -61,7 +61,7 @@ class IndirectTargetsLinkageTest(unittest.TestCase):
         self.assertNotIn(("@ops", 0), slots_a)
         self.assertEqual(slots_a[("@priv", 0)].initial, frozenset(["quiet"]))
 
-    def _run_scc(self, units):
+    def _run_scc(self, units, options=("--propose-only",)):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             for name, content in units.items():
@@ -73,7 +73,7 @@ class IndirectTargetsLinkageTest(unittest.TestCase):
                     str(ROOT / "solver/flow/scc_summary.py"),
                     "--work-dir",
                     str(work),
-                    "--propose-only",
+                    *options,
                     "--json",
                     str(out_json),
                 ],
@@ -83,6 +83,64 @@ class IndirectTargetsLinkageTest(unittest.TestCase):
                 check=True,
             )
             return json.loads(out_json.read_text(encoding="utf-8")), json.loads(proc.stdout)
+
+    def test_dispatch_replays_independent_ranges_for_each_register(self):
+        # Joining the two registers together would allow both a zero divisor
+        # and a shift by 32. Either endpoint is legal in the other register.
+        ir = """@divisors = internal constant [2 x ptr] [ptr @one, ptr @wide]
+@shifts = internal constant [2 x ptr] [ptr @zero, ptr @high]
+
+define internal i32 @one() {
+entry:
+  ret i32 1
+}
+define internal i32 @wide() {
+entry:
+  ret i32 32
+}
+define internal i32 @zero() {
+entry:
+  ret i32 0
+}
+define internal i32 @high() {
+entry:
+  ret i32 31
+}
+define internal i32 @choose(i64 %i, i32 %x) {
+entry:
+  %p = getelementptr [2 x ptr], ptr @divisors, i64 0, i64 %i
+  %q = getelementptr [2 x ptr], ptr @shifts, i64 0, i64 %i
+  %divisor = load ptr, ptr %p
+  %shift = load ptr, ptr %q
+  %d = call i32 %divisor()
+  %n = call i32 %shift()
+  %a = udiv i32 %x, %d
+  %b = shl i32 %a, %n
+  %c = icmp eq i32 %b, 0
+  br i1 %c, label %yes, label %no
+yes:
+  ret i32 1
+no:
+  ret i32 0
+}
+"""
+        report, stats = self._run_scc({
+            "valid.ll": ir,
+            "zero.ll": ir.replace("ptr @one,", "ptr @zero,"),
+            "wide.ll": ir.replace("ptr @high]", "ptr @wide]"),
+            "poison.ll": ir.replace("ret i32 31", "ret i32 poison"),
+            "mutable.ll": ir.replace("@divisors = internal constant", "@divisors = internal global"),
+        }, ("--dispatch", "--owned", "divisors"))
+        self.assertTrue(stats["replayed"])
+        self.assertEqual(stats["symbolic_dispatch"]["additional_callers"], 1)
+        callers = {r["unit"]: r for r in report["rows"] if r["name"] == "choose"}
+        valid = callers.pop("valid.ll")
+        self.assertEqual(valid["symbolic_dispatch"]["return_ranges"], {
+            "%divisor": {"lower": 1, "upper": 32},
+            "%shift": {"lower": 0, "upper": 31},
+        })
+        for name, row in callers.items():
+            self.assertNotIn("symbolic_dispatch", row, name)
 
     def test_two_unit_weak_table_overridden_by_strong_writer_stays_open(self):
         unit_caller = """target datalayout = "e-m:e-i64:64-f80:128-n8:16:32:64-S128"

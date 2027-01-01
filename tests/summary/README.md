@@ -53,6 +53,24 @@ earn dispatch credit. The recursive rule uses `Solver.CallGraph.bottomUp`.
 A lower rank supplies a complete proof. At the same rank only a strictly
 shorter execution can supply a result. A higher rank gives no value fact.
 
+## Indirect return ranges
+
+`klean-solve flow scc --dispatch` also checks callers that need results
+from immutable callback tables. Each indirect SSA register gets a separate
+interval spanning every candidate's successful returns. Lean checks that
+the interface covers every target and that the caller's cutpoints hold
+after the response crosses the 64-bit effect interface. Each invocation
+can select a different target.
+
+The JSON field `symbolic_dispatch.return_ranges` records the bounds before
+conversion, keyed by register. A null upper bound means any defined word.
+These callers count separately from `dispatch.ClosedForProperty`. The proof
+uses symbolic imports and leaves physical table binding open.
+
+Run `python3 -m unittest tests/callgraph/test_indirect_targets.py` to replay
+a divisor in [1, 32] and a shift count in [0, 31] in the same caller. The
+test also checks zero, excessive shifts, poison and mutable alternatives.
+
 ## Scope of the count
 
 Each counted function contains a conditional branch or switch. An audited

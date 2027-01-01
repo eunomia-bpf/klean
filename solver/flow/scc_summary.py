@@ -12,6 +12,7 @@ pointer binding. Cached proposals are checked again on every hit.
 import argparse
 from collections import defaultdict, deque
 from contextlib import closing
+from functools import reduce
 from hashlib import sha256
 from io import StringIO
 import json
@@ -729,15 +730,24 @@ def result_plan(functions, rows):
                for s in rows[i]["sites"] if s["operand"] in imports):
             continue
 
+        # Keep the full-word hull separate for each register. The reduced
+        # product applies the effect response width after joining the slots.
+        ports = {operand: "#indirect.result." + operand[1:] for operand in imports}
+        reserved = {"#indirect.result", *ports.values()}
+        if fn["name"] in reserved or not reserved.isdisjoint(bindings[i]):
+            continue
+        bounds = {operand: reduce(rp.hull, (returns[j][j].post for j in site["targets"]))
+                  for operand, site in imports.items()}
+
         def substitute(ins):
             if ins["op"] == "call" and ins["operand"] in imports:
-                return dict(ins, callee="#indirect.result", indirect=False)
+                return dict(ins, callee=ports[ins["operand"]], indirect=False)
             return ins
 
         linked_fn = dict(fn, blocks=[(label, list(map(substitute, block))) for label, block in fn["blocks"]])
-        cuts = rp.infer(linked_fn, {"#indirect.result": rp.WORD})
+        cuts = rp.infer(linked_fn, {ports[k]: v for k, v in bounds.items()})
         if cuts is not None:
-            linked[i] = (imports, cuts)
+            linked[i] = (imports, cuts, bounds)
     for i in selectors.keys() | returns.keys() | linked.keys():
         rows[i]["definition_sha256"] = sha256(rp.declaration(functions[i]).encode()).hexdigest()
     return ranks, selectors, returns, uses, linked
@@ -795,7 +805,7 @@ def render_results(functions, rows, ranks, selectors, returns, uses, linked):
                      f"theorem supplies{k} : Returns.Supplies group{k} :=\n"
                      "  Returns.supplies (by decide +kernel)")
         audits.append(f"``supplies{k}")
-    for i, (imports, cuts) in linked.items():
+    for i, (imports, cuts, _) in linked.items():
         routes = []
         for operand, site in imports.items():
             slots = f'⟨{site["initial"]}, {site["updates"]}, {site["targets"]}⟩'
@@ -841,8 +851,10 @@ def replay_results(header, chunks, results):
 
 
 def result_coverage(rows, ranks, selectors, returns, uses, linked):
-    for i, (imports, _) in linked.items():
-        rows[i]["symbolic_dispatch"] = dict(imports=list(imports), residual=[])
+    for i, (imports, _, bounds) in linked.items():
+        rows[i]["symbolic_dispatch"] = dict(
+            imports=list(imports), residual=[],
+            return_ranges={k: dict(lower=v.lo, upper=v.hi) for k, v in bounds.items()})
     for i, plan in selectors.items():
         rows[i]["dispatch"] = dict(dependencies=list(plan)[1:], residual=[])
     for i, plan in returns.items():

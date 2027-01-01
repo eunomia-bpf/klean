@@ -328,11 +328,6 @@ def read_val(s, i):
     return (s[i:].split(",")[0].split(")")[0].strip(), "raw"), i
 
 
-def parse_gep_extra(s, i):
-    """Parse an inline constant expression for a GEP index, e.g. `inttoptr (i8 0 to ptr)`."""
-    return read_val(s, i)
-
-
 INLINE_ASM = re.compile(
     rf'(?<!\S)asm\s+((?:(?:sideeffect|alignstack|inteldialect|unwind)\s+)*)'
     rf'({QUOTED})\s*,\s*({QUOTED})\s*\(')

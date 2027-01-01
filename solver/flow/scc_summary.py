@@ -5,6 +5,8 @@
 
 Across a --work-dir snapshot, external constant tables can import symbolic
 targets from a unique matching definition, including its private callbacks.
+Indirect sites may follow internal or private function aliases within that
+definition's unit. Direct imports still require the original function name.
 Use --memory to replay read-before-write and defined shared store contracts.
 The projected graph retains binding premises. The read_only and step_bound replays
 check emitted SSA bodies with symbolic imports, including every member
@@ -243,7 +245,7 @@ def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *
         yield row
 
 
-def resolve(rows, rules, frames):
+def resolve(rows, rules, frames, *, symbols=None):
     """Local linkage wins. A unique definition and matching ABI are necessary
     even for direct calls. Actual linkage remains in the binding premise."""
     public, local, abis = defaultdict(list), {}, {}
@@ -266,14 +268,28 @@ def resolve(rows, rules, frames):
             resolved = {}
             if proposal and sig:
                 sources = set()
+                aliases = set()
                 for ref in proposal.initial | proposal.updates:
                     if isinstance(ref, indirect.ImportedTarget):
                         unit, name = ref.unit, ref.name
                         sources.add((unit, ref.table, ref.module))
                     else:
                         unit, name = row["unit"], ref
+                    if symbols and site["indirect"] and (unit, name) in symbols.aliases:
+                        _, (ret, _), *args = sig[1]
+                        types = f"{ret} ({', '.join(ty for ty, _ in args)})"
+                        binding = symbols.alias_chain(unit, name, types)
+                        if not binding or (unit, binding[0]) not in local:
+                            break
+                        name, chain = binding
+                        aliases.update((unit, n, t) for n, t in chain.items())
                     idx = local.get((unit, name))
                     if idx is None or not rows[idx]["local"]:
+                        # A ptr relocation can name data, an ifunc or an
+                        # unsupported alias. Only import declared functions.
+                        if symbols and (name in symbols.conflicts or
+                                        (idx is None and (unit, name) not in symbols.declarations)):
+                            break
                         if len(public[name]) != 1:
                             break
                         idx = public[name][0]
@@ -288,8 +304,11 @@ def resolve(rows, rules, frames):
                     if sources:
                         site["imported_tables"] = [dict(unit=u, table=t, module=m)
                                                    for u, t, m in sorted(sources)]
+                    if aliases:
+                        site["aliases"] = [dict(unit=u, name=n, target=t) for u, n, t in sorted(aliases)]
                     edges.update(ids)
-                    if any(("calls", rows[j]["name"]) in rules for j in ids):
+                    if (any(("calls", rows[j]["name"]) in rules for j in ids) or
+                            any(("calls", n) in rules for _, n, _ in aliases)):
                         row["direct"] = sorted(set(row["direct"]) | {"resource"})
                     continue
             site["targets"] = []
@@ -670,14 +689,14 @@ def render_property(rows, indices, uses, plans=None, *, memory=None):
 def result_scan(loaded, owned, rules):
     """Keep the exact same parsed SSA snapshot for linkage and return proofs."""
     functions, rows = [], []
-    ambiguous, imports = indirect.table_imports({unit: text for unit, _, text in loaded})
+    ambiguous, imports, symbols = indirect.table_imports({unit: text for unit, _, text in loaded})
     for unit, _, text in loaded:
         parsed = list(extract.iter_functions(text))
         rows.extend(scan_functions(unit, text, parsed, owned, rules, ambiguous, table_imports=imports[unit]))
         for fn in parsed:
             del fn["header"], fn["body"]
         functions.extend(parsed)
-    return functions, rows
+    return functions, rows, symbols
 
 
 def result_bindings(rows):
@@ -902,14 +921,14 @@ def dispatch_main(ap, args, paths, rules):
     import reduced_product as rp
 
     loaded = [(unit, path, path.read_text()) for unit, path in paths]
-    functions, rows = result_scan(loaded, set(args.owned), rules)
+    functions, rows, symbols = result_scan(loaded, set(args.owned), rules)
     del loaded
     if not rows:
         ap.error("no definitions in input")
     for row in rows:
         row.pop("definition", None)
     try:
-        graph = resolve(rows, rules, set(args.require_frame))
+        graph = resolve(rows, rules, set(args.require_frame), symbols=symbols)
     except ValueError as err:
         ap.error(str(err))
     sources = [__file__, rp.__file__, indirect.__file__, summary.__file__, extract.__file__,
@@ -1024,7 +1043,7 @@ def main():
     if args.dispatch:
         return dispatch_main(ap, args, paths, rules)
     loaded = [(unit, path, path.read_text()) for unit, path in paths]
-    ambiguous, imports = indirect.table_imports({unit: text for unit, _, text in loaded})
+    ambiguous, imports, symbols = indirect.table_imports({unit: text for unit, _, text in loaded})
     rows = [r for unit, path, text in loaded
             for r in scan(unit, path, set(args.owned), rules, ambiguous, text, memory=args.memory,
                           table_imports=imports[unit])]
@@ -1038,7 +1057,7 @@ def main():
             definitions[i] = definition
             r["definition_sha256"] = sha256(definition.encode()).hexdigest()
     try:
-        graph = resolve(rows, rules, set(args.require_frame))
+        graph = resolve(rows, rules, set(args.require_frame), symbols=symbols)
     except ValueError as err:
         ap.error(str(err))
     sources = [__file__, forward.__file__, indirect.__file__, summary.__file__, extract.__file__, summary.flow.__file__,

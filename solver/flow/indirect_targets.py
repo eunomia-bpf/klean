@@ -6,7 +6,7 @@ Untracked values mean top, never the empty set. Mutable globals require an
 explicit ownership projection, including entry contents and interference.
 """
 from collections import defaultdict, deque
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import re
 
 from summary import digest, extract, flow
@@ -67,28 +67,56 @@ def _prefix_tokens(prefix):
     return set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", prefix))
 
 
-def _public_globals(text):
+def _globals(text):
     for line in text.splitlines():
         if line.startswith("@") and (m := _GLOBAL_DEF_RE.match(line)):
-            tokens = _prefix_tokens(m[2])
-            if not tokens & LOCAL_LINKAGES:
-                yield m, tokens
+            yield m, _prefix_tokens(m[2])
 
 
 def non_local_globals(text):
     """Return global symbol names with non-local definitions in one LLVM IR unit."""
-    return {m[1] for m, tokens in _public_globals(text) if "external" not in tokens}
+    return {m[1] for m, tokens in _globals(text) if not tokens & (LOCAL_LINKAGES | {"external"})}
 
 
-def _global_index(units):
+@dataclass
+class FunctionSymbols:
+    """Function imports, competing non-function exports and local alias edges."""
+    declarations: set[tuple[str, str]] = field(default_factory=set)
+    conflicts: set[str] = field(default_factory=set)
+    aliases: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+
+    def alias_chain(self, unit, name, types):
+        """Follow only exact, local pointer aliases of the requested scalar type."""
+        chain = {}
+        while (unit, name) in self.aliases:
+            ty, target = self.aliases[unit, name]
+            if name in chain or ty != types:
+                return None
+            chain[name] = target
+            name = target
+        return name, chain
+
+
+def _global_index(units, symbols=None):
     """Collect imports and definitions in one pass, including conflicts with
     aliases, mutable storage and interposable definitions of any type."""
     seen, ambiguous = set(), set()
     declarations, definitions = defaultdict(list), {}
     for unit, text in units:
-        for m, tokens in _public_globals(text):
+        if symbols is not None:
+            for name in re.findall(rf"^declare [^@\n]*@({extract.SYMBOL})\(", text, re.M):
+                symbols.declarations.add((unit, name))
+        for m, tokens in _globals(text):
             name, _, kind, item = m.groups()
+            if tokens & LOCAL_LINKAGES:
+                if symbols is not None and kind == "alias" and tokens <= LOCAL_LINKAGES:
+                    alias = re.fullmatch(rf"(.+ \(.*\)), ptr @({extract.SYMBOL})", item)
+                    if alias:
+                        symbols.aliases[unit, name[1:]] = alias.groups()
+                continue
             if "external" not in tokens:
+                if symbols is not None:
+                    symbols.conflicts.add(name[1:])
                 if name in seen:
                     ambiguous.add(name)
                 seen.add(name)
@@ -134,7 +162,8 @@ def table_imports(units):
     Keep the defining module digest even for a unit containing only data.
     This makes the imported initializer part of the caller's summary cache key.
     """
-    ambiguous, declarations, definitions = _global_index(units.items())
+    symbols = FunctionSymbols()
+    ambiguous, declarations, definitions = _global_index(units.items(), symbols)
     schemas, sources = {}, {}
     imports = defaultdict(list)
 
@@ -149,23 +178,18 @@ def table_imports(units):
         roots, slots, _ = initializers(line, set())
         layout, types = schema(source)
         if source not in sources:
-            # An opaque pointer can also name data. A local data symbol must
-            # never resolve to a public function in a different module.
-            functions = re.findall(rf"^(?:define|declare) [^@\n]*@({extract.SYMBOL})\(",
-                                   units[source], re.M)
-            sources[source] = digest(units[source]), set(functions)
-        module, functions = sources[source]
+            sources[source] = digest(units[source])
+        module = sources[source]
         qualified = {}
         for key, value in slots.items():
-            if value.initial <= functions:
-                refs = (ImportedTarget(source, name, module, n) for n in value.initial)
-                qualified[key] = Targets(frozenset(refs))
+            refs = (ImportedTarget(source, name, module, n) for n in value.initial)
+            qualified[key] = Targets(frozenset(refs))
         for unit, ty in declarations[name]:
             other_layout, other_types = schema(unit)
             if (roots.get(name) == ty and layout == other_layout and
                     _same_types(ty, types, other_types)):
                 imports[unit].append((name, ty, qualified))
-    return ambiguous, imports
+    return ambiguous, imports, symbols
 
 
 def initializers(text, owned, ambiguous=frozenset(), imports=()):

@@ -148,9 +148,7 @@ def replay_ports(elf, work, candidates, gates):
             raw, direction, width, port = fields
             if candidates[pc] != bytes(raw):
                 raise ValueError("inconsistent port window")
-            size = {1: "byte", 2: "word", 4: "dword"}[width]
-            imm = "none" if port is None else f"some {port}"
-            op = f"\u27e8.{direction}, .{size}, {imm}\u27e9"
+            op = translated.port_instruction(direction, width, "dx" if port is None else port)
             name = f"port{len(rows)}"
             print(f"theorem {name} : Receipt {pc} {raw} {op} := "
                   "replay (by rfl) (by decide +kernel) (by decide +kernel)", file=out)
@@ -167,15 +165,16 @@ def replay_ports(elf, work, candidates, gates):
     receipts = work / "ports.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows.values()))
     count = len(rows)
-    return dict(property="Scalar port retirement iff the register bank accepts the exact request",
-                unit="distinct disassembled scalar IN or OUT address", layout_checked=bool(lines),
-                receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-                serial=replay_serial(elf, work, candidates, gates, rows),
-                directions=Counter(row["direction"] for row in rows.values()),
-                widths=Counter(row["width"] for row in rows.values()),
-                rejected=rejected,
-                tiers=dict(Extracted=len(candidates), LocallyCertified=count,
-                           ConditionallyMachineVerified=count, ClosedForProperty=count))
+    report = dict(property="Scalar port retirement iff the register bank accepts the exact request",
+                  unit="distinct disassembled scalar IN or OUT address", layout_checked=bool(lines),
+                  receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+                  serial=replay_serial(elf, work, candidates, gates, rows),
+                  directions=Counter(row["direction"] for row in rows.values()),
+                  widths=Counter(row["width"] for row in rows.values()),
+                  rejected=rejected,
+                  tiers=dict(Extracted=len(candidates), LocallyCertified=count,
+                             ConditionallyMachineVerified=count, ClosedForProperty=count))
+    return report, rows.values()
 
 
 def replay(elf, work, *, ports_only=False):
@@ -186,7 +185,10 @@ def replay(elf, work, *, ports_only=False):
     spans = work / "spans.txt"
     proposals, ports, gates = propose(elf, ranges, spans)
     if ports_only:
-        report = dict(elf_sha256=original, ports=replay_ports(elf, work, ports, gates))
+        port_report, exchanges = replay_ports(elf, work, ports, gates)
+        _, port_report["translated"] = translated.replay(
+            elf, work, ranges, [], digest, exchanges, len(ports))
+        report = dict(elf_sha256=original, ports=port_report)
         report["ports"]["trace"] = translated.port_trace(elf, work, report["ports"], digest)
         if digest(elf) != original:
             raise ValueError("ELF changed during port replay")
@@ -235,8 +237,9 @@ def replay(elf, work, *, ports_only=False):
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
-    instruction_fetch = translated.replay(elf, work, ranges, rows, digest)
-    port_report = replay_ports(elf, work, ports, gates)
+    port_report, exchanges = replay_ports(elf, work, ports, gates)
+    instruction_fetch, port_report["translated"] = translated.replay(
+        elf, work, ranges, rows, digest, exchanges, len(ports))
     if digest(elf) != original:
         raise ValueError("ELF changed during replay")
     receipts = work / "linked.jsonl"

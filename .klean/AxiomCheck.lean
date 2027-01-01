@@ -8,7 +8,7 @@ import Solver.Resource
 import Solver.CallGraph
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
-import Solver.Certificate.LoopBound
+import Solver.Certificate.InductiveBound
 import Solver.Certificate.LinkedPort
 import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
@@ -1400,6 +1400,18 @@ open Lean
     ``Solver.Certificate.Cutpoint.ranked,
     ``Solver.Certificate.LinkedLeaf.decode_exact,
     ``Solver.Certificate.LinkedLeaf.issue_exact,
+    ``Klean.Llvm.Reduced.edge_sound,
+    ``Solver.Certificate.LoopBound.constant_sound,
+    ``Solver.Certificate.LoopBound.Within.mono,
+    ``Solver.Certificate.LoopBound.stopped,
+    ``Solver.Certificate.LoopBound.block_sound,
+    ``Solver.Certificate.LoopBound.verified_of_within,
+    ``Solver.Certificate.InductiveBound.descent,
+    ``Solver.Certificate.InductiveBound.rows_sound,
+    ``Solver.Certificate.LoopBound.Within.replay,
+    ``Solver.Certificate.InductiveBound.entryWithin,
+    ``Solver.Certificate.InductiveBound.defined_iff,
+    ``Solver.Certificate.InductiveBound.verified,
     ``Solver.Certificate.LoopBound.successors_sound,
     ``Solver.Certificate.LoopBound.decrease,
     ``Solver.Certificate.LoopBound.verified,

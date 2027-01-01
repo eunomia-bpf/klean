@@ -70,3 +70,18 @@ source correspondence or execution of linked bytes.
 The tests include a simultaneous phi swap, widening and narrowing, a
 three-body call chain, nonzero pointer returns, mutually recursive calls
 and stale certificates replayed against altered definitions.
+
+## Pointer comparisons
+
+The scalar evaluator compares packed block and byte offset for pointer
+equality. Within one block it uses the signed or unsigned 64-bit offset
+order. Across blocks the embedding supplies `Rt.ptrOrder`. The default
+`false` is one replay choice and gives no evidence about address order.
+The selector proof covers both outcomes. Only integer comparisons against
+a literal can tighten the taken edge's unsigned bound.
+
+Standalone replay assigns each global name a symbolic nonzero pointer.
+`Rt.globalAddr` can supply actual bindings, including aliases or a null
+weak reference. The forward checker treats a global as an arbitrary
+defined word. Unsupported pointer expressions, non-integral address
+spaces and explicitly non-64-bit pointer layouts remain open.

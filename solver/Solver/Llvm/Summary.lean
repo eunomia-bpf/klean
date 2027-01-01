@@ -187,6 +187,37 @@ theorem evalVal_of_cval (e : CEnv) (r : Rt) (m : Nat) (h : AgreeAt e r m) :
   | poison => simp [cval] at hc
   | unit => simp [cval, evalVal, evalScalar, Scalar.concrete] at hc ⊢; exact hc
 
+/-- Equality and inequality agree on the complete pointer identity,
+independently of any information about allocation order. -/
+theorem comparePtr_identity (order : IcmpPred → Word → Word → Bool) (x y : Word) :
+    (comparePtr order .eq x y = true ↔ blockOf x = blockOf y ∧ ofsOf x = ofsOf y) ∧
+    (comparePtr order .ne x y = true ↔ blockOf x ≠ blockOf y ∨ ofsOf x ≠ ofsOf y) := by
+  have same : x = y ↔ blockOf x = blockOf y ∧ ofsOf x = ofsOf y := by
+    constructor
+    · rintro rfl
+      exact ⟨rfl, rfl⟩
+    · rintro ⟨hb, ho⟩
+      have rep (p : Word) : ptrOf (blockOf p) (ofsOf p) = p := Nat.div_add_mod' p _
+      exact (rep x).symm.trans (by rw [hb, ho, rep])
+  simp only [comparePtr, beq_iff_eq, bne_iff_ne, ne_eq, same]
+  grind
+
+/-- The abstract block numbers imply no ordering between allocations. -/
+theorem comparePtr_cross (order : IcmpPred → Word → Word → Bool) (pred : IcmpPred)
+    (lt : pred ≠ .eq) (gt : pred ≠ .ne) {x y : Word} (diff : blockOf x ≠ blockOf y) :
+    comparePtr order pred x y = order pred x y := by
+  cases pred <;> simp_all [comparePtr]
+
+/-- Defined operands always give an i1, for every replay order. -/
+theorem applyInstr_icmp_defined {r : Rt} (name : Option String) (pred : IcmpPred)
+    (ty : IcmpType) {a b : Val} {x y : Word}
+    (left : evalScalar r (if ty == 0 then 32 else ty) a = some (.word x))
+    (right : evalScalar r (if ty == 0 then 32 else ty) b = some (.word y)) :
+    ∃ z, applyInstr r name (.icmp pred ty a b) = some (r.bindResult name (.word z)) ∧ z ≤ 1 := by
+  refine ⟨if compareWords r.ptrOrder pred ty x y then 1 else 0, ?_, ?_⟩
+  · simp only [applyInstr, left, right, Option.bind_eq_bind, Option.bind_some, Option.pure_def]
+  · split <;> decide
+
 theorem applyInstr_zext_safe {e : CEnv} {r : Rt} {fw tw : Bits} {v : Val} {nneg : Bool}
     {x : Word} (name : Option String) (safe : instrSafe e (.zext fw tw v nneg) = true)
     (agree : AgreeAt e r fw) (value : evalScalar r fw v = some (.word x)) :

@@ -7,9 +7,9 @@ the minimal bootable build below. The function checks use `1327b9f`.
 The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`. The linked row counts distinct
-address ranges in the final executable. Its denominator differs from the
-SSA and inline assembly inventories.
+function on `Klean.Llvm.Effect.Hardware.machine`. The linked rows count
+distinct ranges, function addresses or call sites as indicated. These
+inventories are independent of the SSA and inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
@@ -21,6 +21,9 @@ SSA and inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Read-only transfer](../solver/Solver/EndToEnd/LinkedLeaf.lean), linked function addresses | 16,435 | 1,477 | 1,477 | 1,477 |
+| [Direct call and saved return address](../solver/Solver/EndToEnd/LinkedCall.lean), linked E8 sites | 48,056 | 43,998 | 43,998 | 43,998 |
+| [Call through callee return](../solver/Solver/EndToEnd/LinkedCall.lean), linked E8 sites | 48,056 | 532 | 532 | 532 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -76,6 +79,52 @@ no implied contract. This sequential result covers neither concurrent
 interference nor translation, runtime patching, boot reachability,
 successful return or source correspondence. No SSA or inline site
 receives credit from a matching name.
+
+### Direct calls through return in the same linked image
+
+The [transfer sweep](../usecases/linux/scripts/transfers.py) reads the
+entire ELF64 file as a [chunked literal](../solver/Solver/Certificate/Linked.lean).
+Lean kernel reduction checks the executable program header, virtual and
+file bounds, and instruction encodings. The selected segment's file bytes
+are installed in the same flat store used for instruction fetch, stack and
+data. Other bytes are arbitrary. The file digest, symbol names, proposed
+extents and disassembly cutpoints are external provenance.
+
+**Function transfers.** Of 16,435 distinct defined function addresses,
+1,477 decode completely with at least one register destination. The
+5,289 instructions include 603 final near returns, 173 short jumps and
+701 near jumps. [LinkedLeaf.verified](../solver/Solver/EndToEnd/LinkedLeaf.lean)
+establishes memory preservation, the exact final RIP and stack adjustment.
+The standalone return requires a canonical saved address. Coverage stops
+before executing a jump destination. Of the rest, 1,319 lack a backed
+executable window, 490 lack a candidate final transfer, 355 have no
+register destination and 12,794 have unsupported bodies. This property
+overlaps the sequential write exclusion row above.
+
+**Direct calls.** GNU `objdump -dw` proposed 48,056 distinct unprefixed
+`E8 rel32` addresses. The checker re-fetches the five bytes and checks
+the signed displacement, target and continuation. For 43,998 sites
+reaching 8,138 distinct target addresses, the CPU arrives live with RSP
+decreased by eight and the exact continuation saved in that slot. Every
+other byte is preserved. At 4,043 sites the call and continuation lack a
+unique executable file window. Another 15 targets lie outside the segment.
+
+**Through return.** At 532 of those sites the target matches one of 125
+complete read-only returning functions. [LinkedCall.roundTrip](../solver/Solver/EndToEnd/LinkedCall.lean)
+re-fetches the callee after the push. The eight saved bytes must be
+disjoint from the callee instructions. Data loads may alias the slot.
+The call supplies the canonical return address. RET restores the initial
+RSP and resumes at the instruction following the call. Memory retains
+exactly the push, including after the return. The other 43,466 checked
+calls receive transfer credit only.
+
+Each result includes an execution witness, a forward simulation to the
+decoded effects and a `ContractSatisfied` proof on the sequential
+`Solver.Core` machine with no residual software contracts. Each invocation
+is one machine transition with internal x86lean steps and total memory.
+Results start at the recorded PC. They exclude boot reachability, faults,
+translation, concurrent interference, runtime patching, execution past
+the stated boundary and correspondence to source or inline assembly sites.
 
 ### Defined branch and switch selectors
 
@@ -382,8 +431,9 @@ python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUI
   --work-dir "$WORK/sweep" --lock "$LOCK"
 ```
 
-When `$BUILD/vmlinux` exists the sweep includes `linked` in its report.
-To replay just the linked property after building, use a fresh directory.
+When `$BUILD/vmlinux` exists the sweep includes `linked` for write
+exclusion and `transfers` for function and call transfers. To replay
+write exclusion separately after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
@@ -393,6 +443,23 @@ flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$W
 kinds and theorem names. Its SHA-256 is
 `9097df63b31d5016536946c1181b03e9a74365056f53cdd1383ff75ba6464fda`.
 `summary.json` also records the digest of `LinkedReplay.lean`.
+
+To replay just the transfer properties, use
+
+```sh
+python3 usecases/linux/scripts/sweep.py --transfers-only --source-dir "$SOURCE" \
+  --build-dir "$BUILD" --work-dir "$WORK/transfers" --lock "$LOCK"
+```
+
+Read `transfers.tiers`, `transfers.calls.transfer` and
+`transfers.calls.round_trip` in `summary.json`. The 47 function batches,
+344 call batches and 17 return batches in `Linked.lean` passed the axiom
+audit. Replaying that file requires the original executable at the same
+path. The SHA-256 digests for `transfers.jsonl` and `linked-calls.jsonl`
+are `1c846dbbea2b3520012aa86244f007626d105eb5bc8d9f21c995a550df7fe5e6`
+and `66ac099978a3f0b6f0763fa17e008e7365badfc86ed2c294fa4b8b158a5b2ad9`
+respectively. Each returning site references both the callee certificate
+and the theorem for the complete call.
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass
 `--pack usecases/linux/packs/resources.toml` for a separate resource

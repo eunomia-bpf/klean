@@ -28,6 +28,7 @@ import Solver.EndToEnd.Deadlock
 import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
+import Solver.EndToEnd.LinkedCall
 import Solver.EndToEnd.ReadOnly
 import Solver.EndToEnd.StepBound
 import Solver.EndToEnd.DefinedStores
@@ -390,6 +391,23 @@ open Lean
     ``Solver.Core.View.frameLift_sound,
     ``Solver.EndToEnd.SSA.frame,
     ``Solver.EndToEnd.SSA.jump,
+    ``Solver.EndToEnd.LinkedLeaf.Node.sound,
+    ``Solver.EndToEnd.LinkedLeaf.lift_safe,
+    ``Solver.EndToEnd.LinkedLeaf.lift_extent,
+    ``Solver.EndToEnd.LinkedLeaf.block_sound,
+    ``Solver.EndToEnd.LinkedLeaf.install_read,
+    ``Solver.EndToEnd.LinkedLeaf.install_fetch,
+    ``Solver.EndToEnd.LinkedLeaf.refetch,
+    ``Solver.EndToEnd.LinkedLeaf.simulation,
+    ``Solver.EndToEnd.LinkedLeaf.verified,
+    ``Solver.EndToEnd.LinkedLeaf.batch,
+    ``Solver.EndToEnd.LinkedLeaf.single,
+    ``Solver.EndToEnd.LinkedCall.arrives,
+    ``Solver.EndToEnd.LinkedCall.frame_fetch,
+    ``Solver.EndToEnd.LinkedCall.realizes,
+    ``Solver.EndToEnd.LinkedCall.roundTrip,
+    ``Solver.EndToEnd.LinkedCall.batch,
+    ``Solver.EndToEnd.LinkedCall.returnsBatch,
     ``Solver.EndToEnd.Instruction.verified,
     ``Solver.EndToEnd.Instruction.replay,
     ``Solver.EndToEnd.Instruction.Verified.discharge,

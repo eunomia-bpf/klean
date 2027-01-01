@@ -23,6 +23,7 @@ import dispatch
 import frames
 import instructions
 import ssa
+import transfers
 
 
 def digest(path):
@@ -366,6 +367,8 @@ def main():
     ap.add_argument("--work-dir", required=True, type=Path)
     ap.add_argument("--pack", type=Path, default=ROOT / "tests/extractor/preempt.toml")
     ap.add_argument("--lock", required=True, type=Path)
+    ap.add_argument("--transfers-only", action="store_true",
+                    help="replay linked transfers and direct calls only")
     args = ap.parse_args()
     src, build, work, pack = (p.resolve() for p in
                               (args.source_dir, args.build_dir, args.work_dir, args.pack))
@@ -373,9 +376,14 @@ def main():
         ap.error("use a new external scratch directory")
     work.mkdir(parents=True, exist_ok=False)
     started = time.monotonic()
+    binary = build / "vmlinux"
+    if args.transfers_only:
+        result = transfers.replay(binary, work, flow_cache)
+        (work / "summary.json").write_text(json.dumps(dict(transfers=result), indent=2) + "\n")
+        print(json.dumps(result))
+        return
     manifest = ROOT / "usecases/linux/packs/sweep.toml"
     inputs = [build / "compile_commands.json", build / ".config", pack, manifest]
-    binary = build / "vmlinux"
     if binary.is_file():
         inputs.append(binary)
     before = {str(p): digest(p) for p in inputs}
@@ -453,6 +461,10 @@ def main():
     report["ir"] = check_snapshot(work, original, extract)
     check_partitions(report)
     check_locked(report, extract)
+    if binary in inputs:
+        report["transfers"] = transfers.replay(binary, work, flow_cache)
+        if report["transfers"]["elf_sha256"] != before[str(binary)]:
+            raise ValueError("linked executable changed during replay")
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report["tiers"]))
 

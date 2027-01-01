@@ -118,6 +118,7 @@ import Solver.EndToEnd.TranslatedBlock
 import Solver.EndToEnd.SyscallEntry
 import Solver.EndToEnd.UserCopy
 import Solver.EndToEnd.CopyOut
+import Solver.EndToEnd.PolledCopy
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
@@ -1693,12 +1694,16 @@ run_meta do
   IO.println "AxiomGate ok (indexed ELF function array)"
 
 run_meta do
-  let cs := [``Solver.EndToEnd.CopyOut.buffered,
+  let cs := [``Solver.EndToEnd.CopyOut.buffered_prefix,
+    ``Solver.EndToEnd.PolledCopy.payload,
+    ``Solver.EndToEnd.PolledCopy.replay_iff,
+    ``Solver.EndToEnd.PolledCopy.execute,
+    ``Solver.EndToEnd.CopyOut.buffered,
     ``Solver.EndToEnd.CopyOut.certified,
     ``Solver.EndToEnd.CopyOut.replay]
   let bad := Klean.badAxiomsOf (← getEnv) cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
-  IO.println s!"AxiomGate ok ({cs.length} copy to port statements)"
+  IO.println s!"AxiomGate ok ({cs.length} copy to device statements)"
 
 run_meta do
   let cs := [``Solver.EndToEnd.WritePath.source_eq,

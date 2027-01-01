@@ -140,6 +140,7 @@ import Solver.EndToEnd.PostedBudget
 import Solver.EndToEnd.PostedRoundtrip
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
+import Solver.EndToEnd.LinkedBackedge
 import Solver.EndToEnd.PreemptionClosure
 import Solver.EndToEnd.LinkedCounter
 import Solver.Tactics.BitArith
@@ -419,6 +420,8 @@ open Lean
     ``Solver.EndToEnd.LinkedGraph.sharedSimulation,
     ``Solver.EndToEnd.LinkedGraph.Good.interleaved,
     ``Solver.EndToEnd.LinkedGraph.replayInterleaved,
+    ``Solver.EndToEnd.LinkedBackedge.backedge_header,
+    ``Solver.EndToEnd.LinkedBackedge.backedge_header_step,
     ``Solver.EndToEnd.Boot.reach_split,
     ``Solver.EndToEnd.Boot.boot_safety,
     ``Solver.EndToEnd.Boot.elf_boot_safety,

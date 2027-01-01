@@ -1,0 +1,106 @@
+"""Replay register observations at system entry, return or direct tail transfer."""
+from hashlib import sha256
+from io import StringIO
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def proposal(fn, value, extract, addresses, bias):
+    """Select an unambiguous entry statement. Lean checks its position and input."""
+    number = value["value"]
+    if value["kind"] == "tail":
+        for block, index, ins in extract.instructions(fn):
+            if block != "entry" or ins["op"] in ("call_asm", "extram"):
+                return
+            if ins["op"] == "call":
+                callee = ins.get("callee")
+                targets = addresses.get(callee, [])
+                if (ins.get("indirect") or not callee or callee.startswith("llvm.")
+                        or len(targets) != 1 or targets[0]["address"] + bias != number):
+                    return
+                return dict(index=index, callee=callee)
+        return
+    if value["kind"] == "syscall":
+        sites = [s for s in extract.asm_sites(fn)
+                 if s["block"] == "entry" and s["text"] == "syscall"]
+        if len(sites) != 1:
+            return
+        site, = sites
+        if (site["callbr"] or not site["triple"].startswith("x86_64-")
+                or "sideeffect" not in site["flags"] or site["signature"] != "i64"
+                or not site["constraints"].startswith(("={ax},{ax},", "={ax},0,"))
+                or site["operands"][:1] != [f"i64 {number}"]):
+            return
+        return site
+    if len(fn["blocks"]) != 1 or not fn["ret"].startswith("i") or not fn["ret"][1:].isdigit():
+        return
+    width = int(fn["ret"][1:])
+    label, stmts = fn["blocks"][0]
+    if label != "entry" or len(stmts) != 1 or stmts[0]["op"] != "ret" or not 0 < width <= 64:
+        return
+    literal = stmts[0].get("v") or ""
+    if literal.removeprefix("-").isdecimal() and (int(literal) - number) % (1 << width) == 0:
+        return {}
+
+
+def pair(report, addresses, sources):
+    import cache
+    from summary import extract
+
+    def candidates():
+        for row in report["entries"]:
+            value = row.get("boundary")
+            if not value:
+                continue
+            names = [name for name in row["symbols"] if name in sources]
+            if len(names) != 1 or len(addresses[names[0]]) != 1 or len(sources[names[0]]) != 1:
+                continue
+            name, = names
+            (unit, fn), = sources[name]
+            site = proposal(fn, value, extract, addresses, report["load_bias"])
+            if site is None:
+                continue
+            stream = StringIO()
+            extract.emit_lean_fn(stream, fn)
+            definition = stream.getvalue().partition("\ndef asmSites_")[0]
+            yield row, unit, name, definition, site
+
+    kinds = {"syscall": "Entry", "ret": "Return", "tail": "Tail"}
+    counts = dict.fromkeys(kinds, 0)
+    for batch in cache.shards(candidates(), 48):
+        code = ["import Solver.Certificate.LinkedOperand\nopen Klean.Llvm Solver.Certificate.LinkedValue\n"
+                "set_option maxRecDepth 100000\nset_option maxHeartbeats 0\n"]
+        for i, (row, _, name, definition, site) in enumerate(batch):
+            code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")
+            obs = row["boundary"]
+            chunks = [list(bytes.fromhex(bs)) for bs in obs["chunks"]]
+            pc, bias = row["address"], report["load_bias"]
+            args = f"Input{i}.fn_{extract.lean_symbol(name)} {json.dumps(name)} "
+            kind = kinds[obs["kind"]]
+            if kind == "Tail":
+                args += f"{json.dumps(site['callee'])} {site['index']} {pc} {bias} {chunks} {obs['value'] - bias}"
+            else:
+                if kind == "Entry":
+                    args += extract.lean_site(site) + " "
+                args += f"{pc} {bias} {chunks} {obs['value']}"
+                if kind == "Entry":
+                    args += f" {pc + bias + sum(map(len, chunks))}"
+            code.append(f"theorem cert_{i} : Paired{kind} {args} := paired{kind} (by decide +kernel)\n")
+        audited = cache.AUDIT_IMPORT + "".join(code) + cache.AUDIT.format(len(batch))
+        subprocess.run(["lake", "env", "lean", "-j1", f"-M{cache.MEMORY_MIB}", "--stdin"],
+                       cwd=ROOT, text=True, input=audited, check=True, stdout=sys.stderr)
+        for row, unit, name, definition, site in batch:
+            value = row["boundary"]
+            receipt = dict(unit=unit, name=name, sha256=sha256(definition.encode()).hexdigest(),
+                           theorem="Solver.Certificate.LinkedValue.paired" + kinds[value["kind"]])
+            if site:
+                receipt["site"] = site
+            value["ssa"] = receipt
+            counts[value["kind"]] += 1
+    report["boundary"]["paired"] = counts
+    report["paired_entries"] = sum("ssa" in row or "ssa" in row.get("boundary", {})
+                                   for row in report["entries"])

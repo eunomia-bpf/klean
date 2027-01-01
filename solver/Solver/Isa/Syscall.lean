@@ -97,4 +97,69 @@ theorem effect (dir : Direction) {bs : X64.Bytes} (h : dir.bytes = bs) : Effect 
   refine ⟨⟨i, _, refine cfg dir i _ _ _ ⟨⟨live, fetch, ok⟩, rfl, rfl⟩, rfl⟩, ?_⟩
   simp [t, Link.put, replaceCpu, row, a]; rfl
 
+/-- A template shared by sites with the same output constraint and ordered
+input constraints and types. Operand values vary between occurrences. -/
+structure Layout where
+  output : String
+  inputs : List (String × String)
+
+private def inputReg : String → Option GPR
+  | "0" | "{ax}" | "{rax}" => some .rax
+  | "{bx}" | "{rbx}" => some .rbx
+  | "{dx}" | "{rdx}" => some .rdx
+  | "{si}" | "{rsi}" => some .rsi
+  | "{di}" | "{rdi}" => some .rdi
+  | "{bp}" | "{rbp}" => some .rbp
+  | "{r8}" => some .r8
+  | "{r9}" => some .r9
+  | "{r10}" => some .r10
+  | "{r12}" => some .r12
+  | "{r13}" => some .r13
+  | "{r14}" => some .r14
+  | "{r15}" => some .r15
+  | _ => none
+
+private def Layout.slots (l : Layout) := l.inputs.map fun (c, ty) => (inputReg c, ty)
+
+/-- The only output is RAX, so tying an input to output zero selects
+the same register as a fixed accumulator constraint. Reject aliases. -/
+def Layout.check (l : Layout) (n : Nat) : Bool :=
+  let regs := l.slots.map Prod.fst
+  (l.output == "={ax}" || l.output == "={rax}") &&
+    regs.all (fun r => r.isSome && regs.count r == 1) &&
+    decide (l.slots[n]? = some (some .rax, "i64"))
+
+/-- External register allocation for all inputs. Values are the full
+register words at entry, including the high bits of narrow arguments. -/
+def Layout.Bound (l : Layout) (a : State) (values : Nat → Val) : Prop :=
+  ∀ j r ty, l.slots[j]? = some (some r, ty) → a.isa.regs.get r = values j
+
+/-- A successful entry carries the selected input as its observable number.
+The handler and the return to the calling instruction stream are separate. -/
+def Numbered (l : Layout) (n : Nat) (bs : X64.Bytes) : Prop :=
+  Direction.enter.bytes = bs ∧ l.check n = true ∧
+  ∀ {P : Platform} (cfg : Config) (i : CpuId) (s : MachineState (platform P)) (values : Nat → Val),
+    let a : State := (s.cpus i).arch
+    l.Bound a values → a.isa.stopped = false → X64.fetch a bs → enabled cfg a .syscall →
+    let t := Link.put (row P cfg .enter) i s
+    (CpuRule.machine (rule cfg (fun _ _ op => op = .syscall))).step s
+      (.vis (.syscallEnter i (values n).toNat)) t ∧
+    (t.cpus i).arch.isa.regs.get .rax = values n ∧
+    (t.cpus i).arch.isa.regs.get .rcx = a.isa.rip + 2
+
+theorem numbered {l : Layout} {n : Nat} {bs : X64.Bytes}
+    (bytes : Effect .enter bs) (checked : l.check n = true) : Numbered l n bs := by
+  refine ⟨bytes.1, checked, ?_⟩
+  intro P cfg i s values a bound live fetch ok t
+  have slot : l.slots[n]? = some (some .rax, "i64") :=
+    of_decide_eq_true (Bool.and_eq_true_iff.mp checked).2
+  have number := bound n .rax "i64" slot
+  obtain ⟨step, arch, _⟩ := bytes.2 cfg i s live fetch ok
+  have label : Direction.enter.label i a = .vis (.syscallEnter i (values n).toNat) := by
+    simp only [Direction.label, number]
+  refine ⟨label ▸ step, ?_⟩
+  obtain ⟨_, _, _, _, saved, _, _, _, _, _, frame⟩ := entry_frame a
+  rw [show (t.cpus i).arch = syscall a from arch]
+  exact ⟨(frame .rax (by decide) (by decide)).trans number, saved⟩
+
 end Solver.Isa.Syscall

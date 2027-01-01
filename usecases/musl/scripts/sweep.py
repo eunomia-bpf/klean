@@ -180,14 +180,26 @@ def linked(work, build, lock, artifact, commands):
                     "--snapshot-build", build, "--json", path], cwd=ROOT, check=True)
     report = load(path)
     entries = report.pop("entries")
+
+    def closed(row):
+        return row.get("residual") == [] or row.get("boundary", {}).get("residual") == []
+
+    observations = [r["boundary"] for r in entries if "boundary" in r]
+    for kind in ("syscall", "ret", "tail"):
+        receipts = [r for r in observations if r["kind"] == kind and r["residual"] == []]
+        if (len(receipts) != report["boundary"][kind]["ClosedForProperty"]
+                or sum("ssa" in r for r in receipts) != report["boundary"]["paired"][kind]):
+            raise ValueError("inconsistent boundary receipts")
     if (report["sha256"] != whole.digest(artifact)
             or len({r["address"] for r in entries}) != report["tiers"]["Extracted"]
             or sum("ssa" in r and r.get("residual") == [] and not r.get("stack_pushes")
                    for r in entries) != report["paired_read_only"]
             or sum("rank" in r for r in entries) != report["bounded_leaves"]
             or sum(bool(r.get("stack_pushes")) for r in entries) != report["stack_graphs"]
-            or report["read_only"] + report["stack_graphs"] != report["LinkedBinaryClosed"]
-            or sum(r.get("residual") == [] for r in entries) != report["LinkedBinaryClosed"]):
+            or report["read_only"] + report["stack_graphs"] != report["tiers"]["ClosedForProperty"]
+            or sum(r.get("residual") == [] for r in entries) != report["tiers"]["ClosedForProperty"]
+            or sum("ssa" in r or "ssa" in r.get("boundary", {}) for r in entries) != report["paired_entries"]
+            or sum(map(closed, entries)) != report["LinkedBinaryClosed"]):
         raise ValueError("inconsistent linked receipts")
     # Object symbols provide provenance only. The proof starts at the
     # linked PC and never assumes a source-to-instruction correspondence.
@@ -203,7 +215,7 @@ def linked(work, build, lock, artifact, commands):
         names = {x[7] for line in lines.splitlines() if len(x := line.split()) >= 8
                  and x[3] == "FUNC" and x[6].isdigit()}
         units[command["file"]] = {
-            name: [dict(address=r["address"], closed=r.get("residual") == []) for r in symbols[name]]
+            name: [dict(address=r["address"], closed=closed(r)) for r in symbols[name]]
             for name in sorted(names)}
     report["assembly_symbols"] = units
     report["receipts_sha256"] = whole.digest(path)

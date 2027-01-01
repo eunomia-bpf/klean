@@ -96,4 +96,60 @@ example : ReadOnly.checkPart calls (code [0, 1])
 example : ReadOnly.checkPart calls (code [0, 1])
     (.leaf 0 ⟨10, function "a" [invocation (.fn "unbound")], []⟩) = false := by decide +kernel
 
+-- The second target enters the first. The caller must pay for both,
+-- for each entry and return, and for both uses of the table.
+private def dag : Graph := .fork 2
+  (pair ⟨10, 0, 0, [], [], []⟩ ⟨11, 1, 0, [], [target 0], []⟩)
+  (.leaf 2 ⟨12, 2, 0, [], [.known 0 ⟨[0, 1], [], [0, 1]⟩], []⟩)
+
+private def bounded (n : Nat) (js : List Nat := [0, 1]) : Budget.Code := .fork 2
+  (.fork 1
+    (.leaf 0 ⟨⟨10, function "a" [], []⟩, [], 1⟩)
+    (.leaf 1 ⟨⟨11, function "b" [invocation (.fn "a")], [("@a", [0])]⟩, [], 4⟩))
+  (.leaf 2 ⟨⟨12, function "dispatch" [invocation (.indirect (.reg "fp")),
+    invocation (.indirect (.reg "fp"))], [("%fp", js)]⟩, [], n⟩)
+
+private theorem withinBudget : Budget.Verified (bounded 13) :=
+  Budget.verified (g := dag) (by decide +kernel)
+
+example : Budget.Discharged (bounded 13) [⟨2, [0, 1]⟩, ⟨1, [0]⟩] :=
+  Budget.discharge (g := dag) withinBudget (by decide +kernel)
+
+example : Budget.checkPart dag (bounded 12) (bounded 12) = false := by decide +kernel
+example : Budget.checkPart dag (bounded 7 [0]) (bounded 7 [0]) = false := by decide +kernel
+example : Budget.checkPart dag (bounded 5 []) (bounded 5 []) = false := by decide +kernel
+
+-- A local branch cannot borrow less than the full cost of its successor.
+private def branch (n : Nat) : Budget.Code := .leaf 0
+  ⟨⟨10, { function "a" [] with blocks := [⟨"entry", [], .br "end"⟩,
+    ⟨"end", [], .ret none⟩] }, []⟩, [("entry", n)], n + 1⟩
+
+example : Budget.Verified (branch 1) := Budget.verified (g := dag) (by decide +kernel)
+example : Budget.checkPart dag (branch 0) (branch 0) = false := by decide +kernel
+
+-- Only calls decoded by the scalar semantics can omit the import.
+private def scalar (name : String) : Budget.Code :=
+  .leaf 0 ⟨⟨10, function "a" [⟨some "y", .call
+    ⟨.fn name, [.int 32 42, .int 32 7], some (.i 32), false⟩⟩], []⟩, [], 2⟩
+
+example : Budget.Verified (scalar "llvm.umin.i32") :=
+  Budget.verified (g := dag) (by decide +kernel)
+example : Budget.checkPart dag (scalar "llvm.umin.i32x") (scalar "llvm.umin.i32x") = false :=
+  by decide +kernel
+
+-- A syntactically present call may have no realizable body at this ABI.
+private def mismatch : Graph := .fork 2
+  (pair ⟨10, 0, 0, [], [], []⟩ ⟨11, 1, 1, [], [target 0], []⟩)
+  (.leaf 2 ⟨12, 2, 0, [], [.known 0 ⟨[0, 1], [], [0, 1]⟩], []⟩)
+
+example : Budget.checkPart mismatch (bounded 13) (bounded 13) = false := by decide +kernel
+
+-- Even an unreachable recursive call cannot assume its own cost.
+private def selfCall : Budget.Code := .leaf 0
+  ⟨⟨10, { function "a" [] with blocks := [⟨"entry", [], .ret none⟩,
+    ⟨"back", [invocation (.fn "a")], .ret none⟩] }, [("@a", [0])]⟩, [], 1⟩
+
+example : Budget.checkPart (.leaf 0 ⟨10, 0, 0, [], [target 0], []⟩) selfCall selfCall = false :=
+  by decide +kernel
+
 end CallGraphTests

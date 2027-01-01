@@ -10,7 +10,7 @@ has no contract premise: every answered call is the execution of a selected
 body (`Solver.Llvm.Symbolic.Call`).
 
 The walk tracks which registers hold a defined word and its width. It follows
-every branch, so it covers acyclic control flow over integers, and pointers
+every branch and switch case, so it covers acyclic control flow over integers, and pointers
 which are only passed on. Memory, assembly, indirect calls, recursion and
 operations which can trap or produce poison are rejected.
 
@@ -86,8 +86,8 @@ def step (a : Abs) (s : Stmt) : Option Abs :=
   | .binop op fl w x y =>
     if plain fl && decide (0 < w) && total op w y && operand a.regs w x && operand a.regs w y then
       some (bind a s.result w) else none
-  | .icmp _ w x y =>
-    if decide (0 < w) && operand a.regs w x && operand a.regs w y then
+  | .icmp _ ty x y =>
+    if decide (0 < ty.bits) && operand a.regs ty.bits x && operand a.regs ty.bits y then
       some (bind a s.result 1) else none
   | .select c ty t f =>
     if operand a.regs 1 c && operand a.regs ty.bits t && operand a.regs ty.bits f then
@@ -139,6 +139,8 @@ def walk (f : Fn) : Nat → Abs → String → Bool
         | .ret none => true
         | .br t => next t
         | .cbr c t e => operand out.regs 1 c && next t && next e
+        | .switch v d cases =>
+          operand out.regs 64 v && next d && cases.all fun c => next c.target
         | _ => false
 
 def entryRegs (f : Fn) : Regs := f.params.map fun p => (p.1, p.2.bits)
@@ -349,10 +351,14 @@ theorem step_sound (provides : Provides env prog calls) {a out : Abs} {s : Stmt}
       obtain ⟨⟨positive, left⟩, right⟩ := h
       obtain ⟨u, gotU, _⟩ := operand_sound holds.regs left
       obtain ⟨v, gotV, _⟩ := operand_sound holds.regs right
-      have width : (w == 0) = false := beq_false_of_ne (Nat.ne_of_gt positive)
+      have width : (w == 0) = false := by
+        cases w with
+        | int bits => exact show (bits == 0) = false from beq_false_of_ne (Nat.ne_of_gt positive)
+        | ptr => rfl
       have bit : ∀ b : Bool, (if b = true then 1 else 0) < 2 ^ 1 := by decide
       exact local_ _ (by simp [site, kind]) (by simp [internal, kind])
-        (by simp [applyInstr, kind, width, gotU, gotV]; rfl) (holds.bind _ (bit _))
+        (by simp only [applyInstr, kind, width, Bool.false_eq_true, ↓reduceIte, gotU, gotV,
+          Option.bind_eq_bind, Option.bind_some, Option.pure_def]; rfl) (holds.bind _ (bit _))
   | select c ty t f =>
     simp only [step, kind] at ok
     split at ok <;> try contradiction
@@ -511,6 +517,17 @@ theorem walk_sound (provides : Provides env prog calls) {f : Fn} :
             simp [finish, word, show b ≠ 0 by simpa using taken]
           · refine ⟨.jump no, ?_, goto _ right⟩
             simp [finish, word, show b = 0 by simpa using taken]
+        | switch v d cases =>
+          rw [h] at ok
+          simp only [Bool.and_eq_true, List.all_eq_true] at ok
+          obtain ⟨⟨selector, fallback⟩, every⟩ := ok
+          obtain ⟨x, got, _⟩ := operand_sound typed.regs selector
+          have word : evalVal t 64 v = some x := by simp [evalVal, got, Scalar.concrete]
+          cases taken : cases.find? fun c => mask 64 c.value == x with
+          | none => exact ⟨.jump d, by simp [finish, word, taken], goto _ fallback⟩
+          | some case =>
+            exact ⟨.jump case.target, by simp [finish, word, taken],
+              goto _ (every case (List.mem_of_find?_eq_some taken))⟩
         | _ => rw [h] at ok; simp at ok
 
 theorem entry_holds {f : Fn} {args : List Word} (fits : Fits f.params args) (r : Rt) :

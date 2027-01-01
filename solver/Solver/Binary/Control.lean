@@ -1,4 +1,4 @@
-import Solver.Binary.BlockLift
+import Solver.Binary.Direction
 import Solver.EndToEnd.LinkedBlock
 
 /-! Intraprocedural control flow over a complete linked range. All instructions
@@ -72,7 +72,8 @@ def route (op : X86.Op) : Option { r : Route // Sound op r } :=
     · split; exact .inr (.inr rfl); exact .inl (halted ..)
     · exact .inr (.inl rfl)⟩
   | .ret => some ⟨.ret, by retire_pc; split; exact .inr rfl; exact .inl (halted ..)⟩
-  | _ => none
+  | op => (Direction.vector op).map fun h =>
+    ⟨.fall, fun n c live legal => (h.down n c live legal).2⟩
 
 structure Range where
   start : Nat

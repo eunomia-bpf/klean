@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedBlock
+import Solver.EndToEnd.LinkedGraph
 import Lean
 
 /-! Search over proposed instruction boundaries in fixed-address executables.
@@ -16,7 +16,7 @@ private def candidate (img : Image) (pc : Nat) (widths : List Nat) : Option Bloc
     chunks := ((rest.take w).map UInt8.toBitVec) :: chunks
     rest := rest.drop w
   let xs := chunks.reverse
-  guard (rest.isEmpty && accept pc xs)
+  guard rest.isEmpty
   return xs
 
 def main (args : List String) : IO Unit := do
@@ -30,4 +30,6 @@ def main (args : List String) : IO Unit := do
     let some (pc :: widths) := (line.splitOn " ").mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
-      IO.println (Lean.toJson (pc, xs.map (List.map BitVec.toNat))).compress
+      let linear := accept pc xs
+      if linear || Solver.EndToEnd.LinkedGraph.accept pc xs then
+        IO.println (Lean.toJson (pc, linear, xs.map (List.map BitVec.toNat))).compress

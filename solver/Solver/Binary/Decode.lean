@@ -69,8 +69,12 @@ private def vector (xs : List Nat) : Option Op := do
   let h :: tail := (if p == 0 then xs else tail) | none
   let rex := if h / 16 == 4 then h else 0
   let 0x0f :: op :: rest := (if rex == 0 then h :: tail else tail) | none
+  let rest ← if op == 0x38 then do
+      guard (p == 0x66)
+      let 0x00 :: fields := rest | none
+      pure fields
+    else pure rest
   let a ← modRM none rex .d rest
-  guard a.rest.isEmpty
   let r ← xmm a.r
   let source (rr : XmmReg → Op) (mem : Ea → Op) : Option Op := do
     match a.rm with
@@ -81,6 +85,21 @@ private def vector (xs : List Nat) : Option Op := do
   let scalar := p == 0xf2 || p == 0xf3
   let dbl := p == 0xf2 || p == 0x66
   let sz := if dbl then Size.q else Size.d
+  -- The selector follows the complete addressing field, including disp32.
+  -- With no mandatory prefix, 0F 70 addresses the MMX register file.
+  if op == 0x70 || op == 0xc6 then
+    let [v] := a.rest | none
+    let sel := BitVec.ofNat 8 v
+    if op == 0x70 then
+      let k ← match p with
+        | 0x66 => some VShufKind.d | 0xf2 => some .lw | 0xf3 => some .hw
+        | _ => none
+      return ← source (fun b => .vshuf k r b sel) (fun ea => .vshufm k r ea sel)
+    guard (!scalar)
+    let k := if dbl then VShufpKind.pd else .ps
+    return ← source (fun b => .vshufp k r b sel) (fun ea => .vshufpm k r ea sel)
+  guard a.rest.isEmpty
+  if op == 0x38 then return ← source (.vshufb r) (.vshufbm r)
   if p == 0x66 && (op == 0x6e || op == 0x7e) then
     let z := if wide then Size.q else Size.d
     let load := op == 0x6e
@@ -125,6 +144,16 @@ private def vector (xs : List Nat) : Option Op := do
     if op == 0x2e || op == 0x2f then
       return ← source (.vcomis (op == 0x2f) sz r) (.vcomism (op == 0x2f) sz r)
     let k ← match op with
+      | 0x14 => some (if dbl then VBinKind.unpcklpd else .unpcklps)
+      | 0x15 => some (if dbl then .unpckhpd else .unpckhps)
+      | 0x60 => if dbl then some .unpcklb else none
+      | 0x61 => if dbl then some .unpcklw else none
+      | 0x62 => if dbl then some .unpckld else none
+      | 0x6c => if dbl then some .unpcklq else none
+      | 0x68 => if dbl then some .unpckhb else none
+      | 0x69 => if dbl then some .unpckhw else none
+      | 0x6a => if dbl then some .unpckhd else none
+      | 0x6d => if dbl then some .unpckhq else none
       | 0x54 => some (if dbl then VBinKind.andpd else .andps)
       | 0x55 => some (if dbl then .andnpd else .andnps)
       | 0x56 => some (if dbl then .orpd else .orps)

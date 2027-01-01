@@ -1369,6 +1369,20 @@ run_meta do
 
 run_meta do
   let env ← getEnv
+  let cs := [``Solver.Binary.Control.Range.cut_eq,
+    ``Solver.Binary.Refinement.user_length,
+    ``Solver.Binary.Refinement.flow_decode,
+    ``Solver.Binary.Refinement.flow_step,
+    ``Solver.Binary.Refinement.stack_step,
+    ``Solver.Binary.Refinement.value_step,
+    ``Solver.Binary.Refinement.aligned,
+    ``Solver.Binary.Refinement.leaf]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} binary refinement statements)"
+
+run_meta do
+  let env ← getEnv
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
     ``Solver.CallGraph.ReadOnly.discharge,

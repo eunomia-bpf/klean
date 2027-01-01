@@ -80,7 +80,38 @@ structure Range where
   stop : Nat
   graph : Graph
 
-def Range.cut (f : Range) (v : Val) := f.graph.any (fun x => x.1 == v.toNat)
+-- A contiguous graph spans at most fifteen bytes per node. Bound the
+-- bitmap by the number of nodes even for a sparse or malformed graph.
+private def marks (base span : Nat) (g : Graph) : Nat :=
+  g.foldr (fun x acc =>
+    if base ≤ x.1 ∧ x.1 < base + span then (1 <<< (x.1 - base)) ||| acc else acc) 0
+
+def Range.cut (f : Range) (v : Val) : Bool :=
+  let span := 15 * f.graph.length
+  if f.start ≤ v.toNat ∧ v.toNat < f.start + span then
+    (marks f.start span f.graph).testBit (v.toNat - f.start)
+  else f.graph.any (fun x => x.1 == v.toNat)
+
+/-- The index uses only lifted PCs, never external boundary hints. -/
+theorem Range.cut_eq (f : Range) (v : Val) :
+    f.cut v = f.graph.any (fun x => x.1 == v.toNat) := by
+  unfold Range.cut
+  dsimp only
+  split <;> try rfl
+  next inside =>
+    generalize 15 * f.graph.length = span at *
+    generalize f.graph = g
+    induction g with
+    | nil => simp [marks]
+    | cons x xs ih =>
+      simp only [marks, List.foldr_cons, List.any_cons] at *
+      split
+      · rw [Nat.testBit_or, Nat.shiftLeft_eq, Nat.one_mul, Nat.testBit_two_pow, ih]
+        congr 1
+        apply Bool.eq_iff_iff.mpr
+        simp only [decide_eq_true_eq, beq_iff_eq]
+        omega
+      · rw [ih, show (x.1 == v.toNat) = false by simp; omega, Bool.false_or]
 
 def Range.outside (f : Range) (v : Val) :=
   decide (v.toNat < f.start ∨ f.stop ≤ v.toNat)

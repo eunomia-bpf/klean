@@ -5,6 +5,13 @@ Usage: extract_asm_regions.py IMAGE [OBJECT ...] > regions.jsonl
        lake env lean --run tests/binary/check.lean IMAGE regions.jsonl > replay.lean
        lake env lean replay.lean
 
+In --whole mode the replay generator reports unsupported cuts, indirect
+targets and system entry obligations on stderr by range PC and instruction
+PC. These categories can overlap. A separate leaf theorem checks agreement
+with the sequential memory-frame certificate when its entire path matches
+the range and fourteen bytes of lookahead fit in the executable segment.
+Leaf theorems cover a subset of ranges and do not increase the range count.
+
 For complete functions, add --functions to extraction. This inventories
 nonempty STT_FUNC ranges in linked .text, counting aliases once. Before
 IMAGE on the Lean command line, use --whole for local control flow or

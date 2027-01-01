@@ -21,6 +21,53 @@ example : decode [0xf2, 0xf3, 0x0f, 0x10, 0xc0] = none := by decide +kernel
 example : decode [0xf2, 0x0f, 0x59, 0x44, 0x88] = none := by decide +kernel
 example : decode [0x0f, 0x57, 0xc0, 0xc3] = none := by decide +kernel
 
+-- One-source and two-source shuffles use the same addressing fields.
+example : decode [0x66, 0x45, 0x0f, 0x70, 0xca, 0x93] = some (.user
+    ⟨.vshuf .d .x9 .x10 0x93, 6⟩) := by decide +kernel
+example : decode [0xf2, 0x0f, 0x70, 0xc1, 0x1b] = some (.user
+    ⟨.vshuf .lw .x0 .x1 0x1b, 5⟩) := by decide +kernel
+example : decode [0xf3, 0x0f, 0x70, 0x44, 0x88, 0xfc, 0x1b] = some (.user
+    ⟨.vshufm .hw .x0 {base := some .rax, index := some .rcx, scale := .s4, disp := -4} 0x1b, 7⟩) :=
+  by decide +kernel
+example : decode [0x0f, 0xc6, 0xca, 0x41] = some (.user
+    ⟨.vshufp .ps .x1 .x2 0x41, 4⟩) := by decide +kernel
+example : decode [0x66, 0x0f, 0xc6, 0x05, 0xfc, 0xff, 0xff, 0xff, 0xfe] = some (.user
+    ⟨.vshufpm .pd .x0 {ripRel := true, disp := -4} 0xfe, 9⟩) := by decide +kernel
+example : decode [0x66, 0x0f, 0x6d, 0xd1] = some (.user
+    ⟨.vbin .unpckhq .x2 .x1, 4⟩) := by decide +kernel
+example : decode [0x0f, 0x14, 0x18] = some (.user
+    ⟨.vbinm .unpcklps .x3 {base := some .rax}, 3⟩) := by decide +kernel
+example : decode [0x66, 0x0f, 0x38, 0, 0xc1] = some (.user
+    ⟨.vshufb .x0 .x1, 5⟩) := by decide +kernel
+example : decode [0x66, 0x41, 0x0f, 0x38, 0, 0x11] = some (.user
+    ⟨.vshufbm .x2 {base := some .r9}, 6⟩) := by decide +kernel
+example : decode [0x0f, 0x38, 0, 0xc1] = none := by decide +kernel
+example : decode [0x66, 0x0f, 0x38, 1, 0xc1] = none := by decide +kernel
+example : decode [0x66, 0x0f, 0x38, 0, 0xc1, 0] = none := by decide +kernel
+example : decode [0x0f, 0x70, 0xc0, 0x01] = none := by decide +kernel
+example : decode [0x0f, 0x62, 0xc0] = none := by decide +kernel
+example : decode [0xf2, 0x0f, 0xc6, 0xc0, 0x01] = none := by decide +kernel
+example : decode [0xf3, 0x0f, 0x14, 0xc0] = none := by decide +kernel
+example : decode [0x66, 0x0f, 0x70, 0x44, 0x88, 0xfc] = none := by decide +kernel
+example : decode [0x0f, 0xc6, 0xc0, 0x01, 0xc3] = none := by decide +kernel
+
+private def permute : Chunks :=
+  [[0x0f, 0xc6, 0xc1, 0x13], [0x66, 0x0f, 0x70, 0x04, 0x24, 0xe4], [0x0f, 0x14, 0xd1], [0xc3]]
+example : Control.Closed 16 14 permute := Control.closed (by decide +kernel)
+example : Direction.Closed 16 14 permute := Direction.closed (by decide +kernel)
+example : Control.accept 16 16 ([0x74, 3] :: permute) = false := by decide +kernel
+example : Control.Closed (2^64 - 14) 14 permute := Control.closed (by decide +kernel)
+example : Control.Range.cut ⟨0, 2^64, [(2^64-1, .trap)]⟩ (-1) = true := by decide +kernel
+
+-- RET ends the leaf. The following bytes only supply fetch lookahead.
+private def lookahead : List UInt8 := List.replicate 14 0xcc
+example : Refinement.Aligned [[0x48, 0x83, 0xc0, 0xff], [0xc3]] lookahead :=
+  Refinement.aligned (by decide +kernel)
+example : Refinement.agrees lookahead [[0x48, 0x83, 0xc0], [0xff, 0xc3]] = false :=
+  by decide +kernel
+example : Refinement.agrees lookahead [[0xc3], [0xc3]] = false := by decide +kernel
+example : Refinement.agrees [] [[0xc3]] = false := by decide +kernel
+
 -- DF can be set across REP restarts, never across an exit or system entry.
 example : Direction.Closed 16 5
     [[0xfd], [0xf3, 0xa4], [0xfc], [0xc3]] :=
@@ -157,6 +204,19 @@ private structure Region where
 
 private def address (pc : Nat) := "0x" ++ String.ofList (Nat.toDigits 16 pc)
 
+-- Report obligations independently. A fully decoded range can still need
+-- indirect targets, and a local control receipt does not execute a handler.
+private def inventory (pc : Nat) (bs : Chunks) : IO Unit := do
+  for s in layout pc bs do
+    let kind := match lift [s] with
+      | none => some "unsupported"
+      | some [(_, .trap)] => some "syscall-enablement-and-handler"
+      | some [(_, .user ⟨.call (.indirect _), _⟩)]
+      | some [(_, .user ⟨.jmp (.indirect _), _⟩)] => some "indirect-target"
+      | _ => none
+    if let some debt := kind then
+      IO.eprintln s!"obligation {address pc} {address s.pc} {debt} {s.bytes}"
+
 private def emit (pc : Nat) (bs : Chunks) : IO Unit := do
   let some f := summarize pc bs | return
   let operation : Transfer.Kind → String := fun k => if k == .copy then "copy" else "fill"
@@ -283,9 +343,10 @@ def main (args : List String) : IO Unit := do
         unless window im (fun addr => (find im addr).any (·.exec)) s.pc s.bytes.length == some s.bytes do
           throw (IO.userError s!"invalid executable window at {address s.pc}")
     if whole then
+      if !direction then inventory r.pc bs
       if accept r.pc size bs then
         IO.eprintln s!"candidate {address r.pc} {size} {r.name}"
-        let some (base, _) := exec.find? (fun (a,b) => a ≤ r.pc && r.pc + size ≤ b)
+        let some (base, stop) := exec.find? (fun (a,b) => a ≤ r.pc && r.pc + size ≤ b)
           | throw (IO.userError "missing executable segment")
         let (property, proof, close) := if direction then
           ("LinkedDirection", "linkedDirection", "Direction.closed")
@@ -299,6 +360,16 @@ def main (args : List String) : IO Unit := do
         IO.println s!"    {proof} parsed valid{base} mem{base} (by decide +kernel) (by decide +kernel)"
         IO.println s!"      ({close} (by decide +kernel))"
         IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``range{count} do throwError \"axiom audit failed\""
+        if !direction && r.pc + size + 14 ≤ stop then
+          let extra := (file.extract (r.offset + size) (r.offset + size + 14)).data.toList
+          if Solver.Certificate.LinkedLeaf.check r.pc (raw ++ extra) bs.length then
+            unless Refinement.agrees extra bs do
+              throw (IO.userError s!"inconsistent leaf partition at {address r.pc}")
+            let ref := if r.symbol.isSome then s!"range{count}.2" else s!"range{count}"
+            IO.println s!"theorem leaf{count} : Refinement.Leaf binary {r.pc} {size} {bs} {extra} :="
+            IO.println s!"  Refinement.leaf {ref} parsed valid{base} mem{base} (by decide +kernel)"
+            IO.println "    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"
+            IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``leaf{count} do throwError \"axiom audit failed\""
         count := count + 1
     else
       scan r bs

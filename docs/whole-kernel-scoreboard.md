@@ -30,6 +30,7 @@ inline assembly inventories.
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
+| [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes | 16,435 | 1,853 | 1,853 | 1,853 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Linked preemption counter preservation](#linked-preemption-counter-preservation), x86-64 ranges | 16,435 | 982 | 982 | 982 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
@@ -41,6 +42,7 @@ inline assembly inventories.
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
+| [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
@@ -154,6 +156,25 @@ boundary. Fetch reads the loaded ELF bytes. The count ends at the first RET or
 unconditional direct JMP. Execution after that transfer, terminal faults,
 interference and the other processors remain open.
 
+### Write exclusion through external conditional transfers
+
+On the same minimal image, 249 distinct source ranges contain a proposed
+external Jcc. The `conditional_write_exclusion` sweep closed **107 additional
+ranges** from symbol entry through RET, direct JMP or a taken external Jcc.
+Their 884 instructions include 16 short and 113 near external branches.
+The ranges in `conditional-write-exclusion.jsonl` share no entry addresses
+with the 3,053 first-transfer receipts above.
+
+[`LinkedExit.exclusion`](../solver/Solver/EndToEnd/LinkedExit.lean) checks
+the full function extent and bytes against an executable ELF mapping.
+The [graph](../solver/Solver/EndToEnd/LinkedGraph.lean) requires a decoded
+boundary for fall-through and every in-range target. It checks that the
+taken target is canonical and uses the retired RIP to decide whether the
+branch left the symbol. Every live state can step and every step preserves
+memory. This does not establish termination, branch reachability or any
+behavior after the transfer. The separate edge check below starts at the
+branch and requires a destination fetch.
+
 ### External conditional destinations
 
 The minimal image has **544** proposed external conditional edges.
@@ -212,6 +233,31 @@ Instruction fetch uses the immutable load image at link addresses. Data
 and return-stack operands use the CPU's total virtual store. The property
 does not establish permissions, text and data coherence, stack balance,
 successful return, destination behavior, boot reachability or source equivalence.
+
+### Linked entry stack allocation
+
+The `--saves` replay found 1,965 entry prefixes with optional ENDBR64,
+one or more non-RSP register pushes and an immediate positive subtraction
+from RSP. Of these, 112 lacked a file-backed executable load window.
+The other **1,853** entries cover **9,323** saved words. They include
+1,623 short and 230 long immediate encodings. These entries overlap other
+properties and do not increase the counts through a transfer.
+
+[LinkedAllocation.batch](../solver/Solver/EndToEnd/LinkedAllocation.lean)
+checks the exact ELF64 function extent, loaded prefix bytes and decoded
+instructions. From a live entry CPU, the sequential machine executes the
+prefix to a live endpoint. With `n` pushes and reservation `a`, RSP falls
+by `8*n + a` modulo 2^64. The last pushed value is readable at final RSP
+plus `a`, with earlier entry values at successive eight-byte offsets.
+All bytes outside those slots retain their entry values, including the
+reserved space. The step contract permits at most a quadword push below
+the current RSP. Instruction fetch uses immutable physical text and the
+stack uses local ISA memory. The proof ends immediately after SUB and
+does not establish stack mapping, interference safety or a return.
+
+`allocated.jsonl` records register order, written and reserved byte counts
+and the theorem in `Allocated.lean`. Its SHA-256 is
+`c0a06423218606410c1f1906d7c9b2fe5cf73d07edcaaa2f1460bee0d5c1a524`.
 
 ### Selected CPU write exclusion under interference
 
@@ -957,6 +1003,17 @@ outputs. The counts include four `movsb` and `movsw` sites in
 direction flag on the virtual byte view. Device behaviour, fault delivery
 and binary binding remain premises.
 
+### Divider-clearing alternative
+
+The assembly command accepts an alternative whose original path is empty and
+whose replacement is an input-only `div $2` on the literal 32-bit values 0, 0
+and 1. Both paths are recorded, and the replacement uses the checked register
+divide certificate. The literal inputs leave EAX and EDX unchanged, which the
+constraint list assumes. On a separate run, five sites move from
+`ControlFlowLiftingDebt` to `x86lean`, taking the full-stream `PrivAsmTCB` from
+339 to 334. Path selection, patching, operand allocation and binary binding
+remain premises. The sweep tables above were not re-measured for this change.
+
 ## Reproduce
 
 Set SOURCE and BUILD to the existing Linux source and build directories.
@@ -995,6 +1052,7 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --saves --work-dir "$WORK/allocated"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```

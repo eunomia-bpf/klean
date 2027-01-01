@@ -1111,6 +1111,24 @@ example (l : Layout) (n : Nat) : ¬ Numbered l n [0x90] := by
             with self.assertRaises(ValueError):
                 D.project(dict(extract(X86)[10], text=text), "cli")
 
+    def test_divider_clear_alternative(self):
+        row, = extract('call void asm sideeffect "div $2", "{ax},{dx},r,~{flags}"(i32 0,i32 0,i32 1)')
+        row = dict(row, text='; .pushsection .variant,"ax"; div $2; .popsection')
+        paths = D.project(row, "alternatives")
+        self.assertEqual([[c.op for c in ops] for ops, _ in paths], [[], ["⟨.div, false, .rcx⟩"]])
+        self.assertEqual(paths[1][1]["fault"], "DE")
+        changes = (dict(operands=["i32 1", "i32 0", "i32 1"]),
+                   dict(operands=["i32 0", "i32 0", "i32 0"]),
+                   dict(constraints="{ax},{cx},r,~{flags}"),
+                   dict(clobbers=[], constraints="{ax},{dx},r"),
+                   dict(text=row["text"].replace("div", "idiv")))
+        for change in changes:
+            with self.assertRaises(ValueError):
+                D.project(dict(row, **change), "alternatives")
+        with tempfile.TemporaryDirectory() as tmp:
+            report = D.discharge([json.dumps(row) + "\n"], Path(tmp), "llvm-mc")
+        self.assertEqual(report["counts"][D.TCB], 0)
+
     def test_all_paths_and_ledger(self):
         row, = extract('call void asm sideeffect "call Label", ""()')
         text = 'call Label; .pushsection .variant,"ax"; lfence; .popsection'

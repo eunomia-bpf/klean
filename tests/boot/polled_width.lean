@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PolledCopy
+import Solver.EndToEnd.CopyReplay
 
 namespace PolledWidthTest
 open Solver.Core Solver.Machine Solver.EndToEnd
@@ -70,6 +70,51 @@ example : PolledCopy.replay mapped 1 3 sender stopRun
       [mmioReady, .vis (.mmioWrite 1 3 10 1 263)] = none ∧
     PolledCopy.replay mapped 1 3 sender stopRun
       [.vis (.mmioRead 1 3 11 1 260), .vis (.mmioWrite 1 3 10 1 263)] = none := by
+  decide +kernel
+
+-- Destination faults leave the next byte untouched.
+example : stopRun.fault = some 61 ∧ stopRun.ram 61 = 61 := by decide +kernel
+
+-- Wider accesses also fail when the other event is an exact match.
+example : PolledCopy.replay ports 1 0 sender stopRun
+      [.vis (.portIn 1 6 3 2), send 7] = none ∧
+    PolledCopy.replay ports 1 0 sender stopRun
+      [.vis (.portIn 1 6 4 2), send 7] = none ∧
+    PolledCopy.replay ports 1 0 sender stopRun
+      [ready, .vis (.portOut 1 5 4 7)] = none ∧
+    PolledCopy.replay mapped 1 3 sender stopRun
+      [.vis (.mmioRead 1 3 11 4 4), mmioSend 7] = none ∧
+    PolledCopy.replay mapped 1 3 sender stopRun
+      [mmioReady, .vis (.mmioWrite 1 3 10 4 7)] = none := by decide +kernel
+
+-- A three-byte source with two permitted destinations completes two bytes.
+def wide : UserCopy.Request :=
+  ⟨{ window 7 with permit := fun v _ => v < 10 },
+   { window 60 with permit := fun v _ => v < 62 }⟩
+
+def pair : UserCopy.Result := UserCopy.run wide ram 3
+
+example : pair.done = 2 ∧ pair.fault = some 62 ∧ pair.ram 60 = 7 ∧ pair.ram 61 = 8 := by
+  decide +kernel
+
+-- Two-byte captures accept both bytes at the right width and reject the
+-- same events at another width or with a high bit in the data value.
+example : PolledCopy.replay ports 1 0 sender pair
+      [ready, send 7, ready, .vis (.portOut 1 5 1 8)] = some [2, 2] ∧
+    PolledCopy.replay mapped 1 3 sender pair
+      [mmioReady, mmioSend 7, mmioReady, .vis (.mmioWrite 1 3 10 1 8)] = some [4, 4] := by
+  decide +kernel
+
+example : PolledCopy.replay ports 1 0 sender pair
+      [ready, send 7, .vis (.portIn 1 6 1 0x102), .vis (.portOut 1 5 1 8)] = none ∧
+    PolledCopy.replay ports 1 0 sender pair
+      [ready, send 7, ready, .vis (.portOut 1 5 2 8)] = none ∧
+    PolledCopy.replay ports 1 0 sender pair
+      [ready, send 7, ready, .vis (.portOut 1 5 1 0x108)] = none ∧
+    PolledCopy.replay mapped 1 3 sender pair
+      [mmioReady, .vis (.mmioWrite 1 3 10 2 7), mmioReady, .vis (.mmioWrite 1 3 10 1 8)] = none ∧
+    PolledCopy.replay mapped 1 3 sender pair
+      [mmioReady, .vis (.mmioWrite 1 3 10 1 0x107), mmioReady, .vis (.mmioWrite 1 3 10 1 8)] = none := by
   decide +kernel
 
 end PolledWidthTest

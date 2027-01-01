@@ -102,7 +102,8 @@ def remaining (code : Code) (i : Nat) : Control → Nat
 
 private theorem start (ok : checkPart g code part = true) (found : part.lookup i = some b)
     (same : code.lookup i = some b) (args : List Word) (rt : Rt) :
-    ∃ x, enter b.fn args rt = some x ∧ valid g code i x ∧ remaining code i x = b.limit := by
+    ∃ x r, enter b.fn args rt = some x ∧ g.lookup i = some r ∧
+      valid g code i x ∧ remaining code i x = b.limit := by
   induction part with
   | fork k a b left right =>
     obtain ⟨ha, hb⟩ := Bool.and_eq_true_iff.mp ok
@@ -115,7 +116,7 @@ private theorem start (ok : checkPart g code part = true) (found : part.lookup i
     obtain ⟨rfl, rfl⟩ := found
     simp only [checkPart, Option.any_eq_true, Bool.and_eq_true, beq_iff_eq] at ok
     obtain ⟨r, row, ⟨_, blk, entry, eq⟩, all⟩ := ok
-    exact ⟨.running ⟨_, blk, entryState e.fn args rt⟩, by simp [enter, entry],
+    exact ⟨.running ⟨_, blk, entryState e.fn args rt⟩, r, by simp [enter, entry], row,
       ⟨_, r, same, row, rfl, all, List.all_eq_true.mp all _ (List.mem_of_find?_eq_some entry)⟩,
       by simp [remaining, same, eq]⟩
 
@@ -192,12 +193,38 @@ private def inv (g : Graph) (code : Code) (stk : Stack) (x : Control) : Prop :=
 variable {p : Platform} {d : DeviceSpec} {bind : Hardware.Binding} {c : CpuId}
   {s t : State p d} {l : Label}
 
+/-- A push consumes at least one rank. Keeping the entire chain lets a
+pop restore the caller's rank even when the callee skipped several ranks. -/
+private inductive Fits (g : Graph) : Nat → Stack → Prop where
+  | root {i r} : g.lookup i = some r → Fits g r.rank ⟨i, []⟩
+  | push {limit} {stk : Stack} {j x r dest} : Fits g limit stk →
+      g.lookup stk.current = some r → g.lookup j = some dest → dest.rank < r.rank →
+      Fits g limit ⟨j, (stk.current, x) :: stk.saved⟩
+
+private theorem Fits.bound {limit : Nat} {stk : Stack} (h : Fits g limit stk) :
+    ∃ r, g.lookup stk.current = some r ∧ r.rank + stk.saved.length ≤ limit := by
+  induction h with
+  | root row => exact ⟨_, row, Nat.le_refl _⟩
+  | push _ row target lt ih =>
+    obtain ⟨r, lookup, le⟩ := ih
+    cases Option.some.inj (lookup.symm.trans row)
+    exact ⟨_, target, by simp only [List.length_cons]; omega⟩
+
+private theorem Fits.pop {limit i x tail} {stk : Stack} (h : Fits g limit stk)
+    (top : stk.saved = (i, x) :: tail) : Fits g limit ⟨i, tail⟩ := by
+  cases h with
+  | root => contradiction
+  | push prev _ _ _ =>
+    cases top
+    exact prev
+
 private theorem transfer (ok : checkPart g code code = true)
     (h : inv g code (s.cpus c).arch.2 (s.cpus c).control)
     (step : Transfer code.image c s l t) :
     inv g code (t.cpus c).arch.2 (t.cpus c).control ∧
     fuel code (t.cpus c).arch.2 (t.cpus c).control <
-      fuel code (s.cpus c).arch.2 (s.cpus c).control := by
+      fuel code (s.cpus c).arch.2 (s.cpus c).control ∧
+    ∀ limit, Fits g limit (s.cpus c).arch.2 → Fits g limit (t.cpus c).arch.2 := by
   obtain ⟨cur, saved⟩ := h
   cases step with
   | pop pc top =>
@@ -205,8 +232,8 @@ private theorem transfer (ok : checkPart g code code = true)
     simp only [inv, switch, DMA.update, ↓reduceIte, fuel, pc, top, remaining,
       List.map_cons, List.sum_cons]
     refine ⟨⟨saved _ _ List.mem_cons_self, fun i u mem =>
-      saved i u (List.mem_cons_of_mem _ mem)⟩, ?_⟩
-    omega
+      saved i u (List.mem_cons_of_mem _ mem)⟩, by omega, ?_⟩
+    exact fun _ fit => fit.pop top
   | external pc call ext missing =>
     rw [pc] at cur
     obtain ⟨b, r, found, _, _, _, here⟩ := cur
@@ -220,10 +247,10 @@ private theorem transfer (ok : checkPart g code code = true)
     obtain ⟨dest, hit, rfl⟩ := callee
     have le := reserve_le target hit
     simp only [blockOK, call, List.all_cons, Bool.and_eq_true] at here
-    obtain ⟨u, entered, initial, limit⟩ := start ok hit hit _ _
+    obtain ⟨u, _, entered, _, initial, limit⟩ := start ok hit hit _ _
     cases Option.some.inj (entry.symm.trans entered)
     simp only [inv, switch, DMA.update, ↓reduceIte, fuel, pc, limit]
-    refine ⟨⟨initial, ?_⟩, ?_⟩
+    refine ⟨⟨initial, ?_⟩, ?_, ?_⟩
     · intro k z mem
       rcases List.mem_cons.mp mem with eq | tail
       · cases eq
@@ -232,6 +259,12 @@ private theorem transfer (ok : checkPart g code code = true)
       exact saved k z tail
     · simp [remaining, resume, found, cost, call, charge, ext]
       <;> omega
+    · have checked := here.2.1
+      simp only [stmtOK, ext, Bool.false_or, Bool.and_eq_true] at checked
+      have edge := List.all_eq_true.mp checked.2 _ target
+      simp only [Option.any_eq_true, Bool.and_eq_true, decide_eq_true_eq] at edge
+      obtain ⟨_, lookup, lt, _⟩ := edge
+      exact fun _ fit => .push fit row lookup lt
 
 private theorem cpu {s t : System p d} (run : selected bind c s l t)
     (v : valid g code i (s.cpus c).control) :
@@ -269,7 +302,7 @@ private theorem advance (ok : checkPart g code code = true)
     obtain ⟨v, lt⟩ := cpu run h.1
     simp only [holdsAt, total, inv, fuel, same]
     exact ⟨⟨v, h.2⟩, Nat.add_lt_add_right lt _⟩
-  exact transfer ok h run
+  exact (transfer ok h run).imp_right And.left
 
 def counted (code : Code) (bind : Hardware.Binding) (c : CpuId)
     (a : State p d × Nat) (l : Label) (z : State p d × Nat) : Prop :=
@@ -329,7 +362,7 @@ private theorem dispatch (ok : checkPart g code code = true)
   simp only [Option.any_eq_true, Bool.and_eq_true] at hit
   obtain ⟨_, _, _, dest, lookup, _⟩ := hit
   refine ⟨dest, lookup, reserve_le target lookup, fun args rt after => ?_⟩
-  obtain ⟨x, entry, _⟩ := start ok lookup lookup args rt
+  obtain ⟨x, _, entry, _⟩ := start ok lookup lookup args rt
   exact ⟨x, entry, .invoke (b := dest.toBody) after pc call ext target
     (by simp [Code.lookup_image, lookup]) entry⟩
 
@@ -351,30 +384,60 @@ def Verified (code : Code) : Prop :=
       ContractSatisfied (machine code.image p d bind c) (switch s c ⟨i, []⟩ x)
         (contract code p d bind c b.limit)
 
+private theorem preserve (ok : checkPart g code code = true) (good : holdsAt g code c s)
+    (step : (machine code.image p d bind c).step s l t) :
+    holdsAt g code c t ∧ total code c t ≤ total code c s ∧
+      ∀ limit, Fits g limit (s.cpus c).arch.2 → Fits g limit (t.cpus c).arch.2 := by
+  rcases step with hw | call
+  · rcases Solver.EndToEnd.SSA.frame hw c with same | run
+    · simp only [holdsAt, total, same, ReadOnly.arch hw c]
+      exact ⟨good, Nat.le_refl _, fun _ h => h⟩
+    obtain ⟨next, lt⟩ := advance ok good (bind := bind) (.inl ⟨hw, run⟩)
+    exact ⟨next, Nat.le_of_lt lt, fun _ h => by rwa [ReadOnly.arch hw c]⟩
+  obtain ⟨next, lt, keep⟩ := transfer ok good call
+  exact ⟨next, Nat.le_of_lt lt, keep⟩
+
 theorem verified (ok : checkPart g code code = true) : Verified code := by
   intro i b found args rt
-  obtain ⟨x, entry, v, eq⟩ := start ok found found args rt
+  obtain ⟨x, _, entry, _, v, eq⟩ := start ok found found args rt
   refine ⟨x, entry, ?_⟩
   intro p d bind c s
   let init := switch s c ⟨i, []⟩ x
   have initOK : holdsAt g code c init := by
     simpa [init, switch, DMA.update, holdsAt, inv] using v
-  have step : ∀ (u : State p d) l t, holdsAt g code c u →
-      (machine code.image p d bind c).step u l t →
-      holdsAt g code c t ∧ total code c t ≤ total code c u := by
-    rintro u l t good (hw | run)
-    · rcases Solver.EndToEnd.SSA.frame hw c with same | cpuStep
-      · simp only [holdsAt, total, same, ReadOnly.arch hw c]
-        exact ⟨good, Nat.le_refl _⟩
-      exact (advance ok good (bind := bind) (.inl ⟨hw, cpuStep⟩)).imp_right Nat.le_of_lt
-    exact (advance ok good (bind := bind) (.inr run)).imp_right Nat.le_of_lt
   have holds := Reachable.invariant_induction (M := machine code.image p d bind c) initOK
-    (fun _ _ _ h run => (step _ _ _ h run).1)
+    (fun _ _ _ h run => (preserve ok h run).1)
   refine ⟨by simp [contract, switch, DMA.update, total, fuel, eq],
-    fun u l t reach run => (step u l t (holds u reach) run).2, ?_, fun _ _ _ => trivial⟩
+    fun u l t reach run => (preserve ok (holds u reach) run).2.1, ?_, fun _ _ _ => trivial⟩
   intro u reach
   exact ⟨fun _ _ run => (advance ok (holds u reach) run).2, dispatch ok (holds u reach),
     fun _ _ _ path => by simpa using budget ok path (holds u reach)⟩
+
+/-- Number of suspended continuations, excluding the currently executing
+body. This concerns symbolic SSA imports, independent of stack byte layout. -/
+def DepthVerified (g : Graph) (code : Code) : Prop :=
+  ∀ i b, code.lookup i = some b → ∀ (args : List Word) (rt : Rt),
+    ∃ r x, g.lookup i = some r ∧ enter b.fn args rt = some x ∧
+      ∀ (p : Platform) (d : DeviceSpec) (bind : Hardware.Binding) (c : CpuId) (s u : State p d),
+      Reachable (machine code.image p d bind c) (switch s c ⟨i, []⟩ x) u →
+        (u.cpus c).arch.2.saved.length ≤ r.rank
+
+theorem depthVerified (ok : checkPart g code code = true) : DepthVerified g code := by
+  intro i b found args rt
+  obtain ⟨x, r, entry, row, v, _⟩ := start ok found found args rt
+  refine ⟨r, x, row, entry, ?_⟩
+  intro p d bind c s u reach
+  let init := switch s c ⟨i, []⟩ x
+  have initial : holdsAt g code c init ∧ Fits g r.rank (init.cpus c).arch.2 := by
+    simp [init, switch, DMA.update, holdsAt, inv]
+    exact ⟨v, .root row⟩
+  have invStep := Reachable.invariant_induction (M := machine code.image p d bind c)
+    (Inv := fun t => holdsAt g code c t ∧ Fits g r.rank (t.cpus c).arch.2) initial (by
+      rintro a l z ⟨good, fit⟩ step
+      obtain ⟨next, _, keep⟩ := preserve ok good step
+      exact ⟨next, keep _ fit⟩)
+  obtain ⟨_, _, le⟩ := (invStep u reach).2.bound
+  omega
 
 /-- The counter cannot silently skip an invocation or an ordinary
 selected CPU step, even if the transition label is silent. -/

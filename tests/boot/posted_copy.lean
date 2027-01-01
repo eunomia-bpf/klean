@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PostedCopy
+import Solver.EndToEnd.CopyReplay
 
 namespace PostedCopyTest
 open Solver.Core Solver.Machine Solver.EndToEnd
@@ -83,6 +83,43 @@ example : PostedCopy.check ports 1 0 staleSender stale
       [[busy, ready, send 190, .tau]] = some [] ∧
     PostedCopy.check ports 1 0 staleSender walked
       [[busy, ready, send 91, .tau]] = none := by decide +kernel
+
+-- The sender cache resolves the second completed byte at physical 41 while a
+-- walk of its table would pick physical 99. A permission denial on only the
+-- cached byte makes the sender prefix unreadable, even for a capture that
+-- emits just the first byte. Restoring that permission accepts the capture.
+-- A denial on an uncopied byte keeps the capture accepted.
+def cachedSender : UserCopy.Window :=
+  { window 140 with
+    table := fun v => if v.addr == 140 then some 40 else some 99,
+    cache := fun v => if v.addr == 141 then some 41 else none,
+    permit := fun _ a => a != 41 }
+def walkedSender : UserCopy.Window := { cachedSender with cache := fun _ => none }
+def restoredSender : UserCopy.Window := { cachedSender with permit := fun _ _ => true }
+def outsideSender : UserCopy.Window := { cachedSender with permit := fun _ a => a < 50 }
+def resend (tr : Trace) : Trace :=
+  tr.map fun l => match l with
+    | .vis (.portOut i p w b) => .vis (.portOut i p w (if b == 17 then 17 else 99))
+    | l => l
+
+example : short.ram 40 = 17 ∧ short.ram 41 = 18 ∧
+    (MMU.translate cachedSender.table cachedSender.cache ⟨141⟩).1 = some 41 ∧
+    MMU.walk cachedSender.table ⟨141⟩ = some 99 ∧
+    (MMU.translate cachedSender.table (fun _ => none) ⟨141⟩).1 = some 99 ∧
+    cachedSender.resolve 0 = some 40 ∧ cachedSender.resolve 1 = none ∧
+    cachedSender.resolve 2 = some 99 ∧
+    walkedSender.resolve 0 = some 40 ∧ walkedSender.resolve 1 = some 99 ∧
+    restoredSender.resolve 0 = some 40 ∧ restoredSender.resolve 1 = some 41 ∧
+    outsideSender.resolve 0 = some 40 ∧ outsideSender.resolve 1 = some 41 ∧
+    outsideSender.resolve 2 = none ∧
+    PostedCopy.check ports 1 0 walkedSender short (both.map resend) = some [] ∧
+    PostedCopy.check ports 1 0 cachedSender short chunks = none ∧
+    PostedCopy.check ports 1 0 cachedSender short both = none ∧
+    PostedCopy.check ports 1 0 cachedSender short [] = none ∧
+    PostedCopy.check ports 1 0 restoredSender short chunks = some [18] ∧
+    PostedCopy.check ports 1 0 restoredSender short both = some [] ∧
+    PostedCopy.check ports 1 0 outsideSender short chunks = some [18] ∧
+    PostedCopy.check ports 1 0 outsideSender short both = some [] := by decide +kernel
 
 theorem safe : UserCopy.Safe q 3 := by
   have distinct : ∀ j < 3, ∀ i < j,

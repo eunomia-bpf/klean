@@ -783,6 +783,27 @@ record reg=$0, kind=3
                           "8cc1", "8cd9", "8ce1", "8ce9"])
         self.assertEqual(index[0]["cfg"][0]["order"], "hwFence")
 
+    def test_string_moves(self):
+        rows = extract("\n".join(
+            f"""  %{s} = call {{ ptr, ptr }} asm sideeffect "movs{s}", "=&{{di}},=&{{si}},0,1,~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}"(ptr %p, ptr %p)"""
+            for s in "bwlq"))
+        byte = rows[0]
+        bad = [dict(byte, text="movsb; movsb"), dict(byte, flags=[]),
+               dict(byte, constraints=byte["constraints"].replace("=&{di}", "=&r")),
+               dict(byte, constraints=byte["constraints"].replace(",~{memory}", ""),
+                    clobbers=["dirflag", "fpsr", "flags"]),
+               dict(byte, operands=["ptr %p", "i64 0"])]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows + bad), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+        self.assertEqual(report["counts"]["x86lean"], len(rows))
+        self.assertEqual(report["counts"]["PrivAsmTCB"], len(bad))
+        self.assertEqual([report["instructions"][row["instruction"]]["bytes"]
+                          for row in index[:len(rows)]], ["a4", "66a5", "a5", "48a5"])
+
     def test_syscall_number(self):
         a, b = extract("""%a = call i64 asm sideeffect "syscall", "={ax},{ax},{di},~{rcx},~{r11}"(i64 1, ptr %p)
   %b = call i64 asm "syscall", "={rax},{si},{rax},~{rcx},~{r11}"(i32 %v, i64 %a)""")

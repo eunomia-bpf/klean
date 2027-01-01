@@ -404,7 +404,7 @@ def main():
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
     dispatch_report = dispatch.replay(work, build, pack, args.lock, extract, units)
     properties = ssa.replay(work, build, pack, args.lock, extract, units)
-    linked = shadow = None
+    linked = shadow = linked_save = None
     if binary in inputs:
         output = subprocess.check_output([*solve, "linked", binary,
                                           "--work-dir", work / "linked"], cwd=ROOT, text=True)
@@ -412,7 +412,10 @@ def main():
         shadow = json.loads(subprocess.check_output(
             [*solve, "linked", "--shadow", binary, "--work-dir", work / "linked-shadow"],
             cwd=ROOT, text=True))
-        if not linked["elf_sha256"] == shadow["elf_sha256"] == before[str(binary)]:
+        linked_save = json.loads(subprocess.check_output(
+            [*solve, "linked", "--save-flags", binary, "--work-dir", work / "linked-save"],
+            cwd=ROOT, text=True))
+        if any(row["elf_sha256"] != before[str(binary)] for row in (linked, shadow, linked_save)):
             raise ValueError("linked image differs from the input inventory")
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")
@@ -424,6 +427,7 @@ def main():
     report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
                   graph_sha256=graph_digest, dispatch=dispatch_report, linked=linked,
                   linked_shadow=shadow,
+                  linked_save=linked_save,
                   tiers=coverage(work, extract, *runs, units, verified, framed),
                   call_frames=frame_report,
                   flow_machine=dict(functions=len(verified), theorem="Solver.EndToEnd.Flow.verified",

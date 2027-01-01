@@ -28,6 +28,7 @@ inline assembly inventories.
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
+| [Interruptible flag capture](../solver/Solver/EndToEnd/LinkedFlags.lean), linked PUSHFQ addresses | 283 | 264 | 264 | 264 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
@@ -352,6 +353,30 @@ admissible relocation writes preserve the result.
 These ranges overlap the flat and translated write-exclusion counts.
 The prefix result excludes conditional graphs, interference, data translation
 and execution at the transfer destination.
+
+### Linked flag capture across nested interrupt gates
+
+The minimal image contains 283 proposed one-byte PUSHFQ instructions.
+[LinkedFlags.verified](../solver/Solver/EndToEnd/LinkedFlags.lean) closed
+264 adjacent PUSHFQ and register POP pairs across 11 destination registers.
+Fourteen proposals lacked a complete file-backed executable window.
+Five had a different successor. LLVM disassembly independently matched
+the addresses, bytes and registers. The 264 addresses lie in 233 distinct
+function ranges. This row counts only instruction sites.
+
+Lean checks the ELF64 load map and both instructions against the file.
+A live CPU starts with an empty local interrupt service stack. After
+PUSHFQ, the controller can raise, deliver, nest and return from interrupts.
+Memory steps must preserve the POP bytes. Whenever the service stack
+returns to depth zero, the decoded POP can execute. It captures the
+original saved flags including IF, restores RSP and leaves the pushed
+bytes in local stack memory. The proof also covers admissible relocations
+outside the pair.
+
+Gate entry and return use abstract frames. The ISA stack is separate
+from physical memory. The result excludes handler instructions, stack
+faults, translation, boot reachability and software preemption balance.
+It gives no credit to an inline assembly site based on matching bytes.
 
 ### Interrupt admission across a linked flag update
 
@@ -790,14 +815,19 @@ python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUI
   --work-dir "$WORK/sweep" --lock "$LOCK"
 ```
 
-When `$BUILD/vmlinux` exists the sweep includes `linked` and `linked_shadow`.
+When `$BUILD/vmlinux` exists the sweep includes `linked`, `linked_shadow` and `linked_save`.
 To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
+.lake/build/bin/klean-solve linked --save-flags "$BUILD/vmlinux" --work-dir "$WORK/flags"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
+
+`save.jsonl` records each checked PUSHFQ address, register index and byte
+sequence. Its SHA-256 is
+`e19bcd493f20f59c491441fb740b1adeb5f857dce5c418a90fdd6d618c9e5bc5`.
 
 `shadow.jsonl` records each checked address, operation and byte sequence.
 Its SHA-256 is

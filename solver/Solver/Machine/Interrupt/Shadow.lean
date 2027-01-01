@@ -41,7 +41,7 @@ def retained (i : CpuId) (s t : System p k) : Prop :=
 def Waiting (x : Slice) (i : CpuId) (c : CpuState (world p k)) (s : System p k) : Prop :=
   s.cpus i = c ∧ s.irq.inService i = [] ∧ Bound [x] s.memory
 
-private theorem memory_frame {q : Platform} {m : Memory.MemoryModel}
+theorem memory_frame {q : Platform} {m : Memory.MemoryModel}
     {a b : Memory.State q m} {l : Label} (h : Memory.Step q m a l b) (i : CpuId) :
     b.cpus = a.cpus ∧ excluded i l := by
   constructor

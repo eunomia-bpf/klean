@@ -132,6 +132,8 @@ def main():
             "nested": "call read; ret",
             "flags": "cli; incq %gs:8(%rip); sti; popq %rax; sti; jmp read",
             "special": "cli; hlt; sti; rep movsb; cli; syscall",
+            "capture": "pushfq; popq %rax; pushfq; popq %r13; ret",
+            "invalid_capture": "pushfq; popq %rsp; pushfq; popw %ax; pushfq; popq (%rdi); ret",
             "unfinished": "xorl %eax, %eax",
         }
         source.write_text(".text\n.globl read\n" + "".join(
@@ -332,6 +334,23 @@ def main():
                                env=dict(os.environ, LEAN_PATH=str(out)),
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert stale.returncode and "false" in stale.stdout, stale.stdout
+        flags = work / "flags"
+        summary = json.loads(subprocess.check_output(
+            [SOLVE, "linked", "--save-flags", elf, "--work-dir", flags], cwd=ROOT, text=True))
+        assert summary["tiers"] == dict(Extracted=5, LocallyCertified=2,
+                                        ConditionallyMachineVerified=2, ClosedForProperty=2)
+        assert summary["open_windows"] == {"successor": 3}
+        captures = [json.loads(line) for line in (flags / "save.jsonl").read_text().splitlines()]
+        assert [(r["bytes"], r["register_index"]) for r in captures] == [("9c58", 0), ("9c415d", 13)]
+        # Substitute a different valid register without changing the loaded bytes.
+        forged = work / "WrongDestination.lean"
+        proof = (flags / "SaveReplay.lean").read_text()
+        forged.write_text(proof.replace("ws.push (pc, key, bs)", "ws.push (pc, key + 1, bs)"))
+        rejected_flags = subprocess.run(
+            ["lake", "env", "lean", forged], cwd=ROOT, text=True,
+            env=dict(os.environ, KLEAN_ELF=str(elf), KLEAN_SPANS=str(flags / "spans.txt")),
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        assert rejected_flags.returncode and "false" in rejected_flags.stdout, rejected_flags.stdout
         shadow = work / "shadow"
         checked = json.loads(subprocess.check_output(
             [SOLVE, "linked", "--shadow", elf, "--work-dir", shadow], cwd=ROOT, text=True))

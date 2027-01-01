@@ -217,6 +217,12 @@ long transfer(int x) {
                       : "rcx", "r11", "memory");
     return result;
 }
+long reordered(void) {
+    long result;
+    __asm__ volatile ("syscall" : "=a"(result) : "D"(24679L), "0"(24680L)
+                      : "rcx", "r11", "memory");
+    return result;
+}
 int answer(void) { return -7; }
 extern long destination(long);
 long forward(int x) { return destination(x); }
@@ -257,32 +263,41 @@ cleared:
                         "--load-bias", str(bias), "--ssa-dir", ir, "--json", report], check=True)
         result = json.loads(report.read_text())
         by_name = {r["symbols"][0]: r for r in result["entries"]}
-        assert result["LinkedBinaryClosed"] == 5 and len(by_name) == 7
+        assert result["LinkedBinaryClosed"] == 6 and len(by_name) == 8
         assert by_name["unfixed"]["frame"]["syscall_cut"]
         assert "frame" not in by_name["spill"]
         forward = by_name["forward"]["boundary"]
         assert forward["kind"] == "tail" and forward["ssa"]["site"]["callee"] == "destination"
         assert forward["value"] == by_name["destination"]["address"] + bias
-        assert result["boundary"]["syscall"]["ClosedForProperty"] == 2
+        assert result["boundary"]["syscall"]["ClosedForProperty"] == 3
         assert result["boundary"]["ret"]["ClosedForProperty"] == 1
         assert by_name["answer"]["boundary"]["value"] == 2**32 - 7
         assert "ssa" in by_name["answer"]["boundary"]
         assert by_name["cleared"]["boundary"]["value"] == 0
         assert "boundary" not in by_name["unfixed"] and "boundary" not in by_name["spill"]
-        return result, by_name["transfer"]["boundary"]
+        return result, by_name["transfer"]["boundary"], by_name["reordered"]["boundary"]
 
     for mode, bias in [("-no-pie", 0), ("-shared", 0x400000)]:
         subprocess.run([*cc, "-nostdlib", mode, "-Wl,-e,transfer", source, asm, "-o", image], check=True)
-        result, entry = replay(bias)
+        result, entry, other = replay(bias)
         assert entry["value"] == 12345 and entry["ssa"]["site"]["text"] == "syscall"
-        assert result["paired_entries"] == 3
-        # A changed immediate still proves the binary property but loses SSA agreement.
+        assert other["value"] == 24680 and other["ssa"]["site"]["operands"] == ["i64 24679", "i64 24680"]
+        for slot, obs in enumerate([entry, other]):
+            assert obs["ssa"]["number_operand"] == slot
+            assert obs["ssa"]["theorem"] == "Solver.Certificate.LinkedValue.pairedNumber"
+        assert result["paired_entries"] == 4
+        # Both binary observations survive the mutation. Matching the first
+        # argument is insufficient when output zero is tied to input one.
         raw = image.read_bytes()
-        body = bytes.fromhex("".join(entry["chunks"]))
-        assert raw.count(body) == 1 and body.count(b"\x39\x30\x00\x00") == 1
-        image.write_bytes(raw.replace(body, body.replace(b"\x39\x30", b"\x38\x30")))
-        result, entry = replay(bias)
+        for obs in [entry, other]:
+            body = bytes.fromhex("".join(obs["chunks"]))
+            imm = obs["value"].to_bytes(4, "little")
+            assert raw.count(body) == 1 and body.count(imm) == 1
+            raw = raw.replace(body, body.replace(imm, (obs["value"] - 1).to_bytes(4, "little")))
+        image.write_bytes(raw)
+        result, entry, other = replay(bias)
         assert entry["value"] == 12344 and "ssa" not in entry
+        assert other["value"] == 24679 and "ssa" not in other
         assert result["paired_entries"] == 2
 
 

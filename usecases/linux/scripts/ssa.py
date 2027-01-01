@@ -1,0 +1,274 @@
+"""Share one identity check, SSA emission and audited replay across properties."""
+from collections import Counter
+from contextlib import ExitStack
+import fcntl
+from graphlib import CycleError, TopologicalSorter
+from hashlib import sha1, sha256
+from io import StringIO
+import json
+import re
+from urllib.parse import quote
+
+import cache
+from summary import extract
+
+PROPERTIES = {
+    "read_only": ("ReadOnly", "no RAM or MMIO writes by the executing LLVM CPU"),
+    "step_bounds": ("StepBound", "upper bound on steps by the executing LLVM CPU"),
+    "defined_stores": ("DefinedStores", "no poison shared stores by the executing LLVM CPU"),
+    "access_order": ("AccessOrder", "no LLVM read by the issuing CPU after a RAM or MMIO write"),
+}
+
+
+SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv",
+          "urem", "srem", "icmp", "select", "zext", "sext", "trunc", "gep", "load",
+          "alloca", "phi", "freeze"}
+
+
+def read_only_candidate(fn):
+    """Restrict search to operations with an explicit SSA emitter."""
+    terms = {"ret", "br", "cbr", "switch", "unreachable"}
+    blocks = fn["blocks"]
+    return (bool(blocks) and blocks[0][0] == "entry" and
+            all(ins and ins[-1]["op"] in terms and all(i["op"] in SCALAR for i in ins[:-1])
+                for _, ins in blocks))
+
+
+def step_plan(fn):
+    """Propose longest-path budgets for complete, call-free scalar CFGs."""
+    body = SCALAR | {"store"}
+    graph, lengths = {}, {}
+    for label, ins in fn["blocks"]:
+        if label in graph or not ins or any(i["op"] not in body for i in ins[:-1]):
+            return None
+        last = ins[-1]
+        op = last["op"]
+        lengths[label] = len(ins)
+        if op == "br":
+            targets = [last["target"]]
+        elif op == "cbr":
+            targets = [last["t"], last["f"]]
+        elif op == "switch":
+            targets = [last["default"], *(t for _, t in last["cases"])]
+            # emit_block inserts a truncation before narrow register switches.
+            if int(last["ty"][1:]) < 64 and last["v"].startswith("%"):
+                lengths[label] += 1
+        elif op in ("ret", "unreachable"):
+            targets = []
+        else:
+            return None
+        graph[label] = [t.lstrip("%") for t in targets]
+    if "entry" not in graph:
+        return None
+    ranks, costs = {}, {}
+    try:
+        for label in TopologicalSorter(graph).static_order():
+            if label not in graph:
+                return None
+            tail = max((costs[t] for t in graph[label]), default=0)
+            if tail:
+                ranks[label] = tail
+            costs[label] = lengths[label] + tail
+    except CycleError:
+        return None
+    return ranks, costs["entry"]
+
+
+def store_sources(fn):
+    """Infer a register invariant backwards from every store, including loop bodies."""
+    if not fn["blocks"] or fn["blocks"][0][0] != "entry":
+        return None
+    definitions, work = {}, []
+    counts = Counter()
+    for _, _, ins in extract.instructions(fn):
+        op = ins["op"]
+        counts[op] += 1
+        if op in ("call", "callbr", "call_asm", "invoke", "extram"):
+            return None
+        if ins.get("result"):
+            definitions[ins["result"]] = ins
+        if op == "store":
+            match = re.match(r"store (?:volatile )?(?:i\d+|ptr) ([%@\w.$-]+), ptr ", ins["raw"])
+            if not match or "Val.undef" in extract.emit_insn(ins):
+                return None
+            work.append(match[1])
+    if not work:
+        return None
+    names = set()
+    reads = False
+    while work:
+        v = work.pop()
+        if not v or extract.lean_val(v) in ("Val.undef", "Val.poison"):
+            return None
+        if not v.startswith("%") or v in names:
+            continue
+        names.add(v)
+        ins = definitions.get(v)
+        if ins is None:
+            if v not in fn["pnames"]:
+                return None
+        elif ins["op"] == "load":
+            reads = True
+        elif any(ins.get("flags", {}).values()):
+            return None
+        elif ins["op"] in ("icmp", "and", "or", "xor", "add", "sub", "mul"):
+            work.extend([ins["lhs"], ins["rhs"]])
+        elif ins["op"] == "select":
+            work.extend([ins["cond"], ins["t"], ins["f"]])
+        elif ins["op"] in ("zext", "sext", "trunc"):
+            work.append(ins["v"])
+        elif ins["op"] != "freeze":
+            return None
+    return sorted(v[1:] for v in names), reads, counts
+
+
+def access_plan(fn):
+    """Propagate the possibility of a prior store to a fixed point at joins and loops."""
+    edges, loads, pending = {}, set(), []
+    counts = Counter()
+    for label, body in fn["blocks"]:
+        if label in edges or not body or body[-1]["op"] not in ("br", "cbr", "switch", "ret", "unreachable"):
+            return None
+        stored = False
+        for ins in body[:-1]:
+            op = ins["op"]
+            if op in ("call", "call_asm", "extram", "invoke", "callbr"):
+                return None
+            if op == "load":
+                if stored:
+                    return None
+                loads.add(label)
+            elif op == "store":
+                stored = True
+            counts[op] += 1
+        term = body[-1]
+        targets = [term[k] for k in ("target", "t", "f", "default") if k in term]
+        targets.extend(dst for _, dst in term.get("cases", []))
+        edges[label] = [t.lstrip("%") for t in targets]
+        if stored:
+            pending.extend(edges[label])
+    if ("entry" not in edges or not loads or not counts["store"]
+            or any(t not in edges for row in edges.values() for t in row)):
+        return None
+    marked = set()
+    while pending:
+        label = pending.pop()
+        if label in loads:
+            return None
+        if label not in marked:
+            marked.add(label)
+            pending.extend(edges[label])
+    return sorted(marked), counts
+
+
+def plans(fn):
+    """Search independently. A failed proposal gives no evidence for another property."""
+    result = {}
+    if read_only_candidate(fn):
+        result["read_only"] = {}
+    if bound := step_plan(fn):
+        ranks, limit = bound
+        result["step_bounds"] = dict(ranks=ranks, limit=limit)
+    if sources := store_sources(fn):
+        keys, reads, counts = sources
+        result["defined_stores"] = dict(registers=keys, loads=counts["load"], stores=counts["store"],
+                                        residual=["softwareContract"] if reads else [])
+    if order := access_plan(fn):
+        marked, counts = order
+        result["access_order"] = dict(marked=marked, loads=counts["load"], stores=counts["store"])
+    return result
+
+
+def candidates(work, build, pack, inventory):
+    data = extract.read_pack(pack)
+    rules = extract.asm_global_rules(data["asm_globals"]) if "asm_globals" in data else {}
+    pending = inventory.copy()
+    for unit, path in cache.inputs(work / "ir", build):
+        for fn in extract.iter_functions(path.read_text(), asm_rules=rules):
+            key = quote(fn["name"], safe="$") + "@" + unit
+            ir_hash = sha1(extract.canon_fn(fn).encode()).hexdigest()[:16]
+            if pending.pop(key, None) != ir_hash:
+                raise ValueError("SSA identity mismatch: " + key)
+            proposed = plans(fn)
+            if not proposed:
+                continue
+            out = StringIO()
+            extract.emit_lean_fn(out, fn)
+            definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
+            if not marker or any(extract.asm_sites(fn)):
+                raise ValueError("unexpected assembly in SSA replay: " + key)
+            if "Instr.extram " in definition:
+                continue
+            if "Val.undef" in definition:
+                proposed.pop("access_order", None)
+            if proposed:
+                row = dict(unit=unit, name=fn["name"], blocks=len(fn["blocks"]), ir_hash=ir_hash,
+                           definition_sha256=sha256(definition.encode()).hexdigest())
+                yield row, definition, proposed
+    if pending:
+        raise ValueError("incomplete SSA replay")
+
+
+def certificate(i, name, key, plan):
+    module = "Solver.EndToEnd." + PROPERTIES[key][0]
+    args = proof = ""
+    if key == "step_bounds":
+        ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
+        args = f' [{ranks}] {plan["limit"]}'
+    elif key == "defined_stores":
+        loads = "true" if plan["residual"] else "false"
+        args = f' {{ keys := {json.dumps(plan["registers"])}, loads := {loads} }}'
+    elif key == "access_order":
+        proof = f' (m := {json.dumps(plan["marked"])})'
+    return (f"theorem cert_{i} : {module}.Verified {name}{args} :=\n"
+            f"  {module}.verified{proof} (by decide +kernel)\n")
+
+
+def check(batch, guard):
+    code = [f"import Solver.EndToEnd.{m}\n" for m, _ in PROPERTIES.values()]
+    code.append("open Klean.Llvm\nset_option maxRecDepth 100000\n")
+    count = 0
+    for i, (row, definition, proposed) in enumerate(batch):
+        code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")
+        name = f'Input{i}.fn_{extract.lean_symbol(row["name"])}'
+        for key, plan in proposed.items():
+            code.append(certificate(count, name, key, plan))
+            count += 1
+    fcntl.flock(guard, fcntl.LOCK_EX)
+    try:
+        cache.run_lean("".join(code), count, cache.MEMORY_MIB)
+    finally:
+        fcntl.flock(guard, fcntl.LOCK_UN)
+
+
+def tiers(total, counts):
+    if not 0 <= counts["closed"] <= counts["checked"] <= total:
+        raise ValueError("inconsistent SSA counts")
+    return dict(Extracted=total, LocallyCertified=counts["checked"],
+                ConditionallyMachineVerified=counts["checked"], ClosedForProperty=counts["closed"])
+
+
+def replay(work, build, pack, lock, inventory, units):
+    paths = {k: work / (k.replace("_", "-") + ".jsonl") for k in PROPERTIES}
+    totals = {k: Counter() for k in paths}
+    with ExitStack() as stack, lock.open("a") as guard:
+        streams = {k: stack.enter_context(p.open("w")) for k, p in paths.items()}
+        inputs = candidates(work, build, pack, inventory["function_hashes"])
+        for batch in cache.shards(inputs, 32):
+            check(batch, guard)
+            for row, _, proposed in batch:
+                for key, plan in proposed.items():
+                    receipt = dict(row, residual=[])
+                    receipt.update(plan)
+                    scope = units[row["unit"]].setdefault(key, Counter())
+                    for counts in (totals[key], scope):
+                        counts["checked"] += 1
+                        if not receipt["residual"]:
+                            counts["closed"] += 1
+                    print(json.dumps(receipt, sort_keys=True), file=streams[key])
+    return {key: dict(property=title, unit="emitted SSA function",
+                      theorem=f"Solver.EndToEnd.{module}.verified",
+                      machine="Klean.Llvm.Effect.Hardware.machine",
+                      tiers=tiers(inventory["functions_extracted"], totals[key]),
+                      receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
+            for key, (module, title) in PROPERTIES.items()}

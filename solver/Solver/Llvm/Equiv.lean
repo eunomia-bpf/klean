@@ -1,7 +1,9 @@
 import Solver.Lifecycle.Reception
 import Solver.Llvm.Semantics
 import Solver.Core
+import Solver.Lifecycle.Readback
 import Solver.Lifecycle.Snapshot
+import Solver.Lifecycle.Cutover
 import Solver.Flow
 
 /-!
@@ -1170,6 +1172,36 @@ theorem reclamation_refinement {pairs : List (Fn × Fn)} {m r vectors script}
   intro facts
   exact interleaved_hardware h ctx facts old
 
+open Solver.Machine Lifecycle.Reception Lifecycle.Readback in
+def ReadbackRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
+    (r : Memory.Region) (vs : List Nat) (targets : Targets) (script : Trace)
+    (view : Stmt → Stmt := id) : Prop :=
+  ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext (System Q m))
+    (ports : Interrupt.Ports (Memory.platform Q m)) (a : Lifecycle.Accounting (System Q m) N)
+    (pending : MachineState (System Q m) → List Transfer)
+    (empty : DeviceId → MachineState (System Q m) → Prop)
+    (spec : DeviceId → DeviceSpec)
+    (actual : ∀ d, (spec d).State → DeviceEvent → (spec d).State → Prop)
+    (residual : List Assumption),
+    let debt := targets.map (fun t => (spec t.1).assumption (actual t.1)) ++ residual
+    AllAssumptionsHold debt →
+    (AllAssumptionsHold debt → Implementation (interleaveWith view ctx pairs false) ports a pending ∧
+      Memory.TransferFrame (interleaveWith view ctx pairs false) pending ∧
+      Frames (interleaveWith view ctx pairs false) empty targets) →
+    Verified (interleaveWith view ctx pairs true) a pending empty r vs targets script
+
+theorem readback_refinement {pairs : List (Fn × Fn)} {m r vs targets script}
+    (h : StepRefinement view pairs)
+    (retire : ReclamationRefinement pairs m r vs
+      (script.filter Solver.Machine.Memory.Region.observed) view)
+    (ok : Lifecycle.Readback.check targets vs script = true) :
+    ReadbackRefinement pairs m r vs targets script view := by
+  intro Q N ctx ports a pending empty spec actual residual debt holds old
+  refine Lifecycle.Readback.sound (empty := empty) ok ?_
+    (retire ctx ports a pending debt holds fun facts => ⟨(old facts).1, (old facts).2.1⟩)
+  intro d reg mem s l t step
+  exact (old holds).2.2 d reg mem s l t (h ctx step)
+
 open Solver.Machine Lifecycle.Reception in
 def SnapshotRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
     (r : Memory.Region) (vectors vs : List Nat) (script : Trace)
@@ -1194,6 +1226,98 @@ theorem snapshot_refinement {pairs : List (Fn × Fn)} {m r vectors vs script}
   · exact fun facts => interleaved_hardware h ctx facts old
   · intro v selected
     simpa using List.all_eq_true.mp subset v selected
+
+namespace Cutover
+open Solver.Machine Lifecycle.Cutover
+
+/-- Keep scheduling, continuations and background effects intact, but
+dispatch every selected instruction to the replacement body. -/
+def replacement (view : Stmt → Stmt) (ctx : InstructionContext P) (pairs : List (Fn × Fn)) : MachineSemantics P :=
+  interleaveWith view { ctx with patched := fun _ _ => true } pairs true
+
+def Covers (ctx : InstructionContext P) (cpus : List CpuId) : Prop :=
+  ∀ s c pair block pc r, ctx.current s c pair block pc r → c ∈ cpus
+
+variable {ctx : InstructionContext P} {cpus : List CpuId} {pairs : List (Fn × Fn)}
+
+def Switched (ctx : InstructionContext P) (cpus : List CpuId) (s : MachineState P) : Prop :=
+  ∀ c ∈ cpus, ctx.patched s c = true
+
+theorem step_iff (covered : Covers ctx cpus) {s l t} (ready : Switched ctx cpus s) :
+    (interleaveWith view ctx pairs true).step s l t ↔ (replacement view ctx pairs).step s l t := by
+  constructor <;> intro step <;>
+    rcases step with bg | ⟨c, p, block, pc, r, member, current, effect⟩
+  all_goals first | exact .inl bg | refine .inr ⟨c, p, block, pc, r, member, current, ?_⟩
+  all_goals simpa only [ready c (covered _ _ _ _ _ _ current)] using effect
+
+/-- Both directions preserve the exact intermediate machine states. A CPU
+may be resuming a suspended instruction at the time of dispatch. -/
+theorem suffix_iff (covered : Covers ctx cpus)
+    (sticky : ∀ s l t, (interleaveWith view ctx pairs true).step s l t →
+      Switched ctx cpus s → Switched ctx cpus t)
+    {s tr t} (ready : Switched ctx cpus s) :
+    Steps (interleaveWith view ctx pairs true) s tr t ↔ Steps (replacement view ctx pairs) s tr t := by
+  constructor
+  · intro run
+    induction run with
+    | refl => exact .refl _
+    | step first _ ih =>
+      exact .step ((step_iff (view := view) covered ready).mp first) (ih (sticky _ _ _ first ready))
+  · intro run
+    induction run with
+    | refl => exact .refl _
+    | step first _ ih =>
+      have mixed := (step_iff (view := view) covered ready).mpr first
+      exact .step mixed (ih (sticky _ _ _ mixed ready))
+
+/-- A single mixed prefix covers every participating CPU. The old
+implementation discharges neither dispatch coverage nor the meaning
+of a checkpoint by structural equality alone. -/
+def Refinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
+    (name : String) (cpus : List CpuId) (script : Trace)
+    (view : Stmt → Stmt := id) : Prop :=
+  ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext (System Q m))
+    (ports : Interrupt.Ports (Memory.platform Q m)) (a : Lifecycle.Accounting (System Q m) N)
+    (residual : List Assumption), AllAssumptionsHold residual →
+    (AllAssumptionsHold residual → Covers ctx cpus ∧
+      Implementation (interleaveWith view ctx pairs false) ports a ctx.patched name) →
+    ∀ {start cut before}, a.project start = Lifecycle.init N →
+    (∀ c ∈ cpus, start.irq.inService c = []) →
+    (m ≠ .device → ∀ c ∈ cpus, start.memorySys.dirty c = []) →
+    Steps (interleaveWith view ctx pairs true) start before cut →
+    before.filter (relevant name) = script →
+    ∀ after t, (Steps (interleaveWith view ctx pairs true) cut after t ↔
+      Steps (replacement view ctx pairs) cut after t) ∧
+    (Steps (replacement view ctx pairs) cut after t →
+      Switched ctx cpus t ∧ ∀ i : Fin N, a.slot t i = .freed →
+      a.cpu t i = 0 ∧ a.irq t i = 0 ∧ a.dma t i = 0 ∧
+        ∀ l u, (replacement view ctx pairs).step t l u → ¬ a.access i l)
+
+theorem refinement {m : Memory.MemoryModel} {name : String} {script : Trace}
+    (sim : StepRefinement view pairs) (ok : check m name cpus script = true) :
+    Refinement pairs m name cpus script view := by
+  intro Q N context ports a residual holds old start cut before initial idle off run binding after t
+  obtain ⟨covered, impl⟩ := old holds
+  have prior := interleaved_trace sim context run
+  have ready := check_sound impl ok prior binding idle off
+  have sticky : ∀ s l u, (interleaveWith view context pairs true).step s l u →
+      Switched context cpus s → Switched context cpus u :=
+    fun s l u step active c hc => impl.persist s l u (sim context step) c (active c hc)
+  have eq := suffix_iff (tr := after) (t := t) covered sticky ready
+  refine ⟨eq, ?_⟩
+  intro replacementRun
+  have mixed := eq.mpr replacementRun
+  have active := Steps.invariant_induction (Inv := Switched context cpus)
+    (fun s l u h step => sticky s l u step h) mixed ready
+  refine ⟨active, ?_⟩
+  intro i dead
+  have safe := Lifecycle.driver_no_access_after_free a residual
+    (fun h => (old h).2.protocol) holds initial
+    ⟨_, prior.trans (interleaved_trace sim context mixed)⟩ i dead
+  exact ⟨safe.1, safe.2.1, safe.2.2.1, fun l u step =>
+    safe.2.2.2 l u (sim context ((step_iff (view := view) covered active).mpr step))⟩
+
+end Cutover
 
 open Klean.Flow
 
@@ -1305,20 +1429,24 @@ end MixedIO
 namespace Publication
 open Solver.Machine Memory.Publication
 
+abbrev Pattern := String × List Val
+
 /-- External effects are conditional on lowering the declared direct calls.
 Unrelated calls still require their own contracts and frame proofs. -/
 structure Rules where
-  write : String × List Val
-  barrier : String × List Val
-  notify : String × List Val
+  write : Pattern
+  barrier : Pattern
+  notify : Pattern
+  siblings : List Pattern := []
 
 def effect (r : Rules) (stmt : Stmt) : Option Memory.Publication.Action := do
   let .call call := stmt.body | none
   let .fn name := call.callee | return .conflict
   let actual := (name, call.args)
+  if actual == r.notify then return .notify
   if actual == r.write then return .write
   if actual == r.barrier then return .barrier
-  if actual == r.notify then return .notify
+  if r.siblings.contains actual then none
   if [r.write.1, r.barrier.1, r.notify.1].contains name then return .conflict
   none
 
@@ -1376,6 +1504,89 @@ theorem refinement {pairs : List (Fn × Fn)}
   intro valid
   exact ⟨interleaved_link h ctx a residual valid (fun hs => (old hs).1),
     fun s l t step => (old valid).2 s l t (h ctx step)⟩
+
+/-- One constant-size phase per field avoids enumerating combinations
+of ready and pending fields at joins. Only exact sibling calls are skipped. -/
+structure Descriptor where
+  writes : List Pattern
+  barrier : Pattern
+  notify : Pattern
+
+def Descriptor.focus (d : Descriptor) (x : Pattern) : Rules :=
+  ⟨x, d.barrier, d.notify, d.writes⟩
+
+def verifyDescriptor (pair : Fn × Fn) (d : Descriptor) (tables : List Table) : Bool :=
+  !d.writes.isEmpty && d.writes.length == tables.length &&
+    (d.writes.zip tables).all fun (x, t) => verify pair (d.focus x) t
+
+/-- Keep the actual mixed walk until the notification site is fixed.
+Different fields cannot use different predecessors to justify a doorbell. -/
+inductive Walk (pair : Fn × Fn) : String → List Stmt → Prop where
+  | entry : Walk pair "entry" []
+  | edge {lbl : String} {f : Fn} {b : Block} :
+      Walk pair lbl body → f ∈ [pair.1, pair.2] → blockAt f lbl = some b →
+      dst ∈ MixedIO.successors b.term → Walk pair dst (body ++ b.body)
+
+theorem Walk.project {body : List Stmt} (walk : Walk pair lbl body) (r : Rules) :
+    Path pair r lbl (body.filterMap (effect r)) := by
+  induction walk with
+  | entry => exact .entry
+  | edge _ side atBlock edge ih =>
+    rw [List.filterMap_append]
+    exact .edge ih side atBlock edge
+
+def Descriptor.script (d : Descriptor) (prefixBody : List Stmt) (x : Pattern) :=
+  prefixBody.filterMap (effect (d.focus x)) ++ [.notify]
+
+def Descriptor.isNotify (d : Descriptor) (stmt : Stmt) : Bool :=
+  match stmt.body with
+  | .call call => match call.callee with
+    | .fn name => (name, call.args) == d.notify
+    | _ => false
+  | _ => false
+
+private theorem Descriptor.notify_effect {d : Descriptor} {stmt : Stmt}
+    (hit : d.isNotify stmt = true) (x : Pattern) : effect (d.focus x) stmt = some .notify := by
+  unfold isNotify at hit
+  split at hit <;> try contradiction
+  split at hit <;> try contradiction
+  simp_all [effect, focus]
+
+def DescriptorRefinement (pairs : List (Fn × Fn)) (pair : Fn × Fn) (d : Descriptor)
+    (view : Stmt → Stmt := id) : Prop :=
+  d.writes ≠ [] ∧ pair ∈ pairs ∧ (∀ x ∈ d.writes, Safe pair (d.focus x)) ∧
+  ∀ {lbl body f b pre bell rest}, Walk pair lbl body → f ∈ [pair.1, pair.2] →
+    blockAt f lbl = some b → b.body = pre ++ bell :: rest →
+    d.isNotify bell = true →
+    ∀ {Q : Platform} {N : Nat}
+      (ctx : InstructionContext (Memory.platform (Interrupt.platform Q) .device))
+      (ports : Interrupt.Ports (Memory.platform Q .device))
+      (a : Lifecycle.Accounting (Memory.platform (Interrupt.platform Q) .device) N)
+      (target : Pattern → Target) (residual : List Assumption), AllAssumptionsHold residual →
+      (AllAssumptionsHold residual → Lifecycle.Link (interleaveWith view ctx pairs false) a ∧
+        ∀ x ∈ d.writes, Frame ports (interleaveWith view ctx pairs false) (target x)) →
+      Lifecycle.DescriptorSafe (interleaveWith view ctx pairs true) a d.writes target (d.script (body ++ pre))
+
+theorem descriptor_refinement {pairs : List (Fn × Fn)} {d : Descriptor} {tables : List Table}
+    (h : StepRefinement view pairs) (member : pair ∈ pairs)
+    (ok : verifyDescriptor pair d tables = true) : DescriptorRefinement pairs pair d view := by
+  simp only [verifyDescriptor, Bool.and_eq_true, Bool.not_eq_true',
+    beq_iff_eq, List.all_eq_true] at ok
+  have safe : ∀ x ∈ d.writes, Safe pair (d.focus x) := by
+    intro x hx
+    rw [← List.map_fst_zip (Nat.le_of_eq ok.1.2)] at hx
+    obtain ⟨⟨y, t⟩, mem, rfl⟩ := List.mem_map.mp hx
+    exact verify_sound (ok.2 _ mem)
+  refine ⟨by simpa using ok.1.1, member, safe, ?_⟩
+  intro lbl body f b pre bell rest walk side atBlock splitAt hit Q N ctx ports a target residual holds old
+  refine Lifecycle.descriptor_safe ports a residual holds ?_ ?_
+  · intro valid
+    exact ⟨interleaved_link h ctx a residual valid (fun hs => (old hs).1),
+      fun x hx s l t step => (old valid).2 x hx s l t (h ctx step)⟩
+  intro x hx
+  apply (safe x hx (walk.project _) side atBlock).2
+    ((body ++ pre).filterMap (effect (d.focus x))) (rest.filterMap (effect (d.focus x)))
+  simp [splitAt, List.filterMap_append, Descriptor.notify_effect hit x]
 
 end Publication
 

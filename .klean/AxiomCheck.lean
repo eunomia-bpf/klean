@@ -8,6 +8,7 @@ import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
+import Solver.Machine.Memory.Ownership
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
@@ -17,6 +18,7 @@ import Solver.EndToEnd.RelyGuarantee
 import Solver.EndToEnd.Layers
 import Solver.EndToEnd.Boot
 import Solver.EndToEnd.BootWrites
+import Solver.EndToEnd.Stages
 import Solver.EndToEnd.BootPatch
 import Solver.EndToEnd.CallResource
 import Solver.EndToEnd.BootRelocation
@@ -28,6 +30,7 @@ import Solver.EndToEnd.StepBound
 import Solver.EndToEnd.DefinedStores
 import Solver.EndToEnd.AccessOrder
 import Solver.EndToEnd.Flow
+import Solver.Flow.Edge
 import Solver.EndToEnd.Dispatch
 import Solver.Flow.Projection
 import Solver.FlowCheck
@@ -36,10 +39,12 @@ import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Llvm.Loop
 import Solver.Llvm.Private
+import Solver.Llvm.LoopRefinement
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
 import Solver.Llvm.Symbolic.Ram
 import Solver.Llvm.Symbolic.Transmit
+import Solver.Llvm.Symbolic.Separation
 import Solver.Llvm.Symbolic.RamLoop
 import Solver.Llvm.Equiv
 import Solver.Llvm.Symbolic.Store
@@ -79,6 +84,7 @@ import EnvSpec.Flow
 import EnvSpec.FlowScan
 import Solver.ThirdParty
 import Solver.Certificate.FlowOwnership
+import Solver.Llvm.Symbolic.Call
 open Lean
 
 #eval show CoreM Unit from do
@@ -111,6 +117,9 @@ open Lean
     ``Solver.Isa.Dispatch.simulation,
     ``Solver.Isa.Dispatch.x86Entry,
     ``Solver.Isa.Dispatch.armEntry,
+    ``Solver.Isa.Dispatch.Occurrence.replay,
+    ``Solver.Isa.Dispatch.Occurrence.barrierReplay,
+    ``Solver.Isa.Dispatch.Occurrence.armReplay,
     ``Solver.Machine.Arch.X86.iretq_enter_isa,
     ``Solver.Isa.Wide.Code.roundtrip,
     ``Solver.Isa.Wide.Code.decode_exact,
@@ -188,6 +197,9 @@ open Lean
     ``Solver.Certificate.Path.Realizes.unique,
     ``Solver.EndToEnd.TransactionRefinement.satisfied,
     ``Solver.EndToEnd.linked_transaction,
+    ``Solver.EndToEnd.boundaryMask_known,
+    ``Solver.EndToEnd.establish_known,
+    ``Solver.EndToEnd.checkClosed_sound,
     ``Solver.EndToEnd.RelyGuarantee.Component.reachable,
     ``Solver.EndToEnd.RelyGuarantee.Component.satisfied,
     ``Solver.EndToEnd.RelyGuarantee.par,
@@ -216,6 +228,22 @@ open Lean
     ``Solver.EndToEnd.Boot.Guarded.of_protects,
     ``Solver.EndToEnd.Boot.protected_split,
     ``Solver.EndToEnd.Boot.elf_protected_safety,
+    ``Solver.Core.Chain.tail,
+    ``Solver.Core.Movers.reduced_reachable,
+    ``Solver.Core.Movers.reduction,
+    ``Solver.Core.Movers.reduced_safety,
+    ``Solver.Core.private_commutes,
+    ``Solver.Core.private_frames,
+    ``Solver.Core.Movers.ofPrivate,
+    ``Solver.EndToEnd.Stages.Visible.fetch_eq,
+    ``Solver.EndToEnd.Stages.visible_identity,
+    ``Solver.EndToEnd.Stages.fetchVia_identity,
+    ``Solver.EndToEnd.Stages.visible_of_mapped,
+    ``Solver.EndToEnd.Stages.checkFrom_entry,
+    ``Solver.EndToEnd.Stages.Runs.physical,
+    ``Solver.EndToEnd.Stages.reach_split,
+    ``Solver.EndToEnd.Stages.stage_safety,
+    ``Solver.EndToEnd.Stages.handover,
     ``Solver.EndToEnd.Boot.Loaded.variant,
     ``Solver.EndToEnd.Boot.Patching.reachable,
     ``Solver.EndToEnd.Boot.Keeps.poke,
@@ -355,6 +383,7 @@ open Lean
     ``Solver.EndToEnd.AccessOrder.Verified.discharge,
     ``Solver.EndToEnd.Flow.verified,
     ``Solver.EndToEnd.Flow.Verified.discharge,
+    ``Solver.Flow.Edge.verified,
     ``Solver.EndToEnd.Dispatch.verified,
     ``Solver.EndToEnd.Dispatch.Verified.discharge,
     ``Solver.Core.View.product_sound,
@@ -412,6 +441,16 @@ open Lean
     ``Klean.Llvm.Loop.Returns.machine_path,
     ``Klean.Llvm.Loop.get_set_self,
     ``Klean.Llvm.Loop.get_set_ne,
+    ``Klean.Llvm.Loop.Defined.of_run,
+    ``Klean.Llvm.Loop.Reaches.run_lt,
+    ``Klean.Llvm.Loop.Returns.follows,
+    ``Klean.Llvm.Loop.Returns.simulation,
+    ``Klean.Llvm.Loop.Covers.refl,
+    ``Klean.Llvm.Loop.Covers.trans,
+    ``Klean.Llvm.Loop.LocallyRefines.refl,
+    ``Klean.Llvm.Loop.LocallyRefines.trans,
+    ``Klean.Llvm.Loop.LocallyRefines.simulation,
+    ``Klean.Llvm.Loop.LocallyRefines.entry_value,
     ``Klean.Llvm.phi_preserves_source,
     ``Klean.Llvm.Effect.Hardware.local_path,
     ``Klean.Llvm.Effect.Hardware.local_commutes,
@@ -701,6 +740,11 @@ open Lean
     ``Solver.Machine.Interrupt.nested_step,
     ``Solver.Machine.Interrupt.nested_reachable,
     ``Solver.Machine.Interrupt.checkQuiet_sound,
+    ``Solver.Machine.Memory.Coherent.empty,
+    ``Solver.Machine.Memory.Coherent.memory_eq,
+    ``Solver.Machine.Memory.step_simulation,
+    ``Solver.Machine.Memory.tso_simulation,
+    ``Solver.Machine.Memory.tso_sequential,
     ``Solver.Machine.Memory.tso_forward,
     ``Solver.Machine.Memory.sc_visible,
     ``Solver.Machine.Memory.controller_frame,
@@ -989,6 +1033,17 @@ open Lean
     ``Klean.Llvm.evalVal_of_cval,
     ``Klean.Llvm.evalBinop_of_instrSafe,
     ``Klean.Llvm.applyInstr_binop_safe,
+    ``Klean.Llvm.Symbolic.Separation.writeLE_outside,
+    ``Klean.Llvm.Symbolic.Separation.mark_outside,
+    ``Klean.Llvm.Symbolic.Separation.readResponse_congr,
+    ``Klean.Llvm.Symbolic.Separation.readResponse_write,
+    ``Klean.Llvm.Symbolic.Separation.readResponse_write_self,
+    ``Klean.Llvm.Symbolic.Separation.readResponse_storeAll,
+    ``Klean.Llvm.Symbolic.Separation.readResponse_storeAll_last,
+    ``Klean.Llvm.Symbolic.Separation.store_comm,
+    ``Klean.Llvm.Symbolic.Separation.element_separated,
+    ``Klean.Llvm.Symbolic.Separation.load_response,
+    ``Klean.Llvm.Symbolic.Separation.readResponse_stable,
     ``Klean.Llvm.evalBinop_ne_none_of_opSafeWide,
     ``Klean.Llvm.evalBinop_ne_none_of_binopSafe,
     ``Klean.Llvm.trap_sdiv_intmin,
@@ -1052,7 +1107,15 @@ open Lean
     ``Solver.Certificate.FlowOwnership.snapshot_updates,
     ``Solver.Certificate.FlowOwnership.snapshot_exclusive,
     ``Solver.Certificate.FlowOwnership.verified,
-    ``Solver.Certificate.FlowOwnership.refined]
+    ``Solver.Certificate.FlowOwnership.refined,
+    ``Klean.Llvm.Symbolic.Call.Wp.of_run,
+    ``Klean.Llvm.Symbolic.Call.Wp.bounded,
+    ``Klean.Llvm.Symbolic.Call.Wp.result,
+    ``Klean.Llvm.Symbolic.Call.linked_exact,
+    ``Klean.Llvm.Symbolic.Call.Discharges.result,
+    ``Klean.Llvm.Symbolic.Call.composition,
+    ``Klean.Llvm.Symbolic.Call.Wp.machine,
+    ``Klean.Llvm.Symbolic.Call.composition_machine]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} generic solver statements)"

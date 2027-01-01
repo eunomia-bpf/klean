@@ -4,26 +4,24 @@ SPDX-License-Identifier: Apache-2.0
 -/
 module
 
-public import Solver.ThirdParty.Iris.Algebra.Excl
-public import Solver.ThirdParty.Iris.Algebra.LocalUpdates
-public import Solver.ThirdParty.Iris.BI.Instances
-public import Solver.ThirdParty.Iris.Instances.UPred.Instance
+public import Iris.Algebra.Excl
+public import Iris.Algebra.LocalUpdates
+public import Iris.Instances.UPred.Instance
 
-/-!
-# Iris separation logic
-
-The BI laws, ordered resource algebras and their step-indexed predicates
-support framing and resource updates. A machine-level application still
-needs an interpretation of resources and a proof that steps preserve it.
-See THIRD_PARTY_NOTICES.md for the scope of this subset.
--/
-
-namespace Iris.UPred
-open BI
+namespace UPred
+open Iris Iris.BI
 
 /-- A frame-preserving resource update leaves any separate assertion available. -/
 public theorem ownM_update_frame [UORA M] {x y : M} (h : x ~~> y) (R : UPred M) :
     ownM x ∗ R ⊢ |==> (ownM y ∗ R) :=
   (BI.sep_mono_left (bupd_ownM_update h)).trans bupd_frame_right
 
+end UPred
+
+-- Keep the ownership names exposed by the original umbrella. Upstream
+-- places these laws in the root UPred namespace.
+public section
+namespace Iris.UPred
+export _root_.UPred (ownM ownM_valid ownM_op ownM_unit ownM_update_frame
+  pure_soundness later_soundness bupd_ownM_update bupd_ownM_updateP)
 end Iris.UPred

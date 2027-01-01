@@ -139,7 +139,7 @@ def select(blocks, effects, required):
 def allocation_fields(ir, spec):
     """Resolve only the selected DWARF members. Ambiguous layouts fail closed."""
     names = [spec[k] for k in ("embedded", "storage", "handle", "bar", "descriptors",
-                               "write", "publish", "consume")] + spec["read"]
+                               "write", "publish", "consume", "capacity_shift", "consumer")] + spec["read"]
     fields = {}
     for layout in extract.iter_layouts(ir):
         if layout["format"] != "dwarf":
@@ -152,6 +152,11 @@ def allocation_fields(ir, spec):
             if key in fields or offset % 8 or "DIFlagBitField" in (member["flags"] or ""):
                 raise ValueError(f"ambiguous allocation field: {key}")
             fields[key] = dict(offset=offset // 8, bits=member.get("size_bits"))
+            if key == spec["write"]:
+                size, remainder = divmod(layout["size_bits"], 8)
+                if remainder or size <= 0:
+                    raise ValueError("invalid descriptor size")
+                fields[key]["stride"] = size
     if missing := set(names) - fields.keys():
         raise ValueError(f"missing allocation fields: {missing}")
     return fields
@@ -210,13 +215,100 @@ def check_accesses(raw, blocks, debug, spec, fields, accesses):
             else:
                 owned(loaded(value, "ptr"), "storage")
             choices = spec[op] if op == "read" else [spec[op]]
-            matches = [key for key in choices if fields[key] == dict(offset=offset, bits=int(bits))]
+            matches = [key for key in choices if fields[key]["offset"] == offset
+                       and fields[key]["bits"] == int(bits)]
             if len(matches) != 1:
                 raise ValueError(f"wrong field or access width for {op}")
             if op == "read":
                 seen.update(matches)
     if len(roots) > 1 or (seen and seen != set(spec["read"])):
         raise ValueError("inconsistent allocation owner or incomplete index reads")
+
+
+def check_submission(blocks, walk, accesses, spec, fields):
+    """Follow the taken capacity guard, masked GEP and wrapped publication."""
+    graph = dict(blocks)
+    path = [ins for label in walk for ins in graph[label]]
+    defs = {ins["result"]: ins for ins in path if ins.get("result")}
+    bits = fields[spec["publish"]]["bits"]
+    ty = f"i{bits}"
+    if any(fields[spec[k]]["bits"] != bits for k in ("capacity_shift", "consumer")):
+        raise ValueError("counter widths disagree")
+
+    def store(key):
+        line, = (line for label in walk for op, line in accesses[label] if op == key)
+        ins = extract.parse_one_insn(line.strip())
+        value, ptr = re.fullmatch(r"store i\d+ (%[\w.]+), ptr (%[\w.]+),.*", ins["raw"]).groups()
+        return value, ptr, path.index(ins)
+
+    def operation(value, op, **args):
+        ins = defs[value]
+        if (ins["op"] != op or any(ins.get(k) != v for k, v in args.items())
+                or any(flag for k, flag in ins.get("flags", {}).items()
+                       if not (op == "shl" and k == "nuw"))):
+            raise ValueError(f"unexpected {op} operands or overflow flags")
+        return ins
+
+    def address(ptr):
+        node = defs[ptr]
+        if node["op"] == "gep" and node["elem"] == "i8":
+            (_, offset), = node["steps"]
+            return node["base"], int(offset)
+        return ptr, 0
+
+    def load(value):
+        ins = operation(value, "load")
+        return re.match(rf"load {ty}, ptr (%[\w.]+),", ins["raw"])[1]
+
+    _, field, write = store("write")
+    total, destination, publish = store("publish")
+    desc = fields[spec["write"]]
+    if desc["offset"]:
+        field, offset = address(field)
+        if offset != desc["offset"]:
+            raise ValueError("wrong descriptor offset")
+    (wide, extended), = operation(field, "gep", elem="%struct." + spec["write"].split(".")[0])["steps"]
+    if int(wide[1:]) <= bits:
+        raise ValueError("descriptor index must zero-extend to a wider type")
+    masked = operation(extended, "zext", **{"from": ty, "to": wide})["v"]
+    slot = operation(masked, "and", ty=ty)
+    producer = slot["rhs"]
+    capacity = operation(slot["lhs"], "add", ty=ty, rhs="-1")["lhs"]
+    shift = operation(capacity, "shl", ty=ty, lhs="1")["rhs"]
+    reload = operation(total, "add", ty=ty, rhs="1")["lhs"]
+    if (load(producer) != destination or load(reload) != destination
+            or not path.index(defs[field]) < write < path.index(defs[reload]) < publish):
+        raise ValueError("mismatched producer pointer or publication order")
+    for label in walk:
+        for op, line in accesses[label]:
+            if op == "release":
+                fence = extract.parse_one_insn(line.strip())
+                if not write < path.index(fence) < path.index(defs[reload]):
+                    raise ValueError("expected release before the producer reload")
+    root, offset = address(destination)
+    if offset != fields[spec["publish"]]["offset"]:
+        raise ValueError("wrong producer field")
+    guards = []
+    for label, successor in zip(walk, walk[1:]):
+        branch = graph[label][-1]
+        if branch["op"] != "cbr" or branch["t"] != "%" + successor or branch["t"] == branch["f"]:
+            continue
+        test = defs.get(branch["cond"], {})
+        if test.get("pred") != "ult" or test.get("rhs") != capacity:
+            continue
+        operation(branch["cond"], "icmp", pred="ult", ty=ty)
+        consumer = operation(test["lhs"], "sub", ty=ty, lhs=producer)["rhs"]
+        if path.index(branch) >= path.index(defs[field]):
+            raise ValueError("capacity guard must precede indexing")
+        guards.append(consumer)
+    if len(guards) != 1:
+        raise ValueError("expected one taken unsigned capacity guard")
+    consumer, = guards
+    for key, value in (("consumer", consumer), ("capacity_shift", shift)):
+        if address(load(value)) != (root, fields[spec[key]]["offset"]):
+            raise ValueError(f"wrong ring field for {key}")
+    return dict(counter_bits=bits, stride=desc["stride"], offset=desc["offset"],
+                producer=producer, reload=reload, consumer=consumer, shift=shift, index=masked)
 
 
 def project(ir, source, unit, pack):
@@ -252,6 +344,7 @@ def project(ir, source, unit, pack):
             if 0 < n <= len(lines):
                 yield lines[n - 1].strip()
 
+    slots = []
     lock = pack["locking"]
     walks = {}
 
@@ -292,6 +385,8 @@ def project(ir, source, unit, pack):
         check_accesses(raw, blocks, debug, spec, fields,
                        (item for block in walk for item in accesses[block]))
         walks[("irq." if irq else "") + name] = walk
+        if any(op == "write" for label in walk for op, _ in accesses[label]):
+            slots.append(check_submission(blocks, walk, accesses, spec, fields))
         stack = []
         for block in walk:
             for op, ins in effects[block]:
@@ -311,7 +406,8 @@ def project(ir, source, unit, pack):
 
     fg = [op for name in pack["foreground"] for op in expand(name)]
     irq = list(expand(pack["handler"], irq=True))
-    return dict(foreground=fg, handler=irq, walks=walks, fields=fields)
+    slot, = slots
+    return dict(foreground=fg, handler=irq, walks=walks, fields=fields, slot=slot)
 
 
 def replay(out, runs, pack):
@@ -324,7 +420,7 @@ def replay(out, runs, pack):
     source = """import Solver.Certificate.Reclamation
 import Solver.Certificate.Publication
 import Solver.AxiomGate
-import Solver.Certificate.Precedence
+import Solver.Certificate.Slot
 open Solver.Core Solver.Machine.Transaction
 set_option maxRecDepth 8192
 set_option maxHeartbeats 4000000
@@ -350,6 +446,13 @@ set_option maxHeartbeats 4000000
 def descriptorBytes : Nat := {bits // 8}
 def registers : Registers :=
   ⟨{register("ring")}, {register("mute")}, {register("reset")}⟩
+"""
+    slot = runs["base"]["slot"]
+    source += f"""
+def ringLayout : Slot.Layout :=
+  ⟨{slot["counter_bits"]}, {slot["stride"]}, {slot["offset"]}, descriptorBytes⟩
+
+theorem ringChecked : ringLayout.check = true := by decide +kernel
 """
     order = pack["order"]
     source += f"""
@@ -395,12 +498,24 @@ theorem noDrainWrite (b : Binding) :
     names.extend(["noDrainCheck", "noDrainWitness", "noDrainWrite",
                   "projectedSafety", "orderedRead", "successfulCompletion",
                   "staleRead", "lateWrite", "sliceSafety", "physicalSafety"])
+    names.extend(["ringChecked", "indexedCycle", "wrongSlot"])
     names.extend(["fieldSafe", "fieldFetch", "fieldCompletion", "staleField",
                   "resetField", "noDrainField"])
     source += """
 section
 open Solver.Machine.Transaction.Publication
 variable (b : Binding) (payload ram : PhysicalMemory)
+
+theorem indexedCycle (x : Slot.Samples) (bound : Slot.Bound ringLayout x b)
+    (h : AllAssumptionsHold (Slot.observations x b registers basePath payload ram)) :
+    Slot.cycle ringLayout x b registers basePath payload ram policy :=
+  Slot.verified ringLayout x b registers basePath payload ram policy ringChecked bound
+    basePathCheck basePathOrder h
+
+theorem wrongSlot (x : Slot.Samples)
+    (wrong : (Slot.published ringLayout x + Slot.capacity x - 1) % Slot.capacity x ≠ Slot.index x) :
+    ¬ Slot.cycle ringLayout x b registers basePath payload ram policy :=
+  Slot.wrong_slot ringLayout x b registers basePath payload ram policy basePathWitness wrong
 
 theorem fieldSafe :
     noAccessAfterFree (machine b registers basePath payload) (start basePath ram) (allocation b) :=
@@ -599,6 +714,9 @@ def main():
                              ClosedForProperty=0),
                   residual=dict(softwareContract=["projected software effects", "allocation accounting"],
                                 deviceSpec=["coherent allocation, posted writes, reset acknowledgement and interrupt routing"]),
+                  indexed_publication=dict(theorem="indexedCycle", layout="ringChecked",
+                                           mismatch="wrongSlot",
+                                           softwareContract=["producer stability"]),
                   descriptor_field=pack["allocation"]["write"],
                   descriptor_bytes=runs["base"]["fields"][pack["allocation"]["write"]]["bits"] // 8,
                   helper_walks=helpers, inputs=before, runs=runs,

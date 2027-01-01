@@ -1,4 +1,4 @@
-import Solver.EndToEnd.Projection
+import Solver.EndToEnd.Order
 
 /-! A label-preserving projection transports the entire contract, including
 trace obligations. All implementation dependencies stay in the ledger. -/
@@ -43,5 +43,22 @@ theorem PreservesSteps.discharge {name : String} {goal : Prop} {c : Contract Q}
     (callee : AllAssumptionsHold deps → ContractSatisfied N (f init) c)
     (ledger : AllAssumptionsHold (deps ++ rest)) : goal :=
   dischargeWith caller (fun a => h.satisfied (callee a)) ledger
+
+/-- Discharge an intersection across a projection. The local implementation
+can observe information erased by the projection. Neither dependency list
+is allowed to justify the other implementation. -/
+theorem PreservesSteps.dischargeJoint {name : String} {goal : Prop}
+    {outer : Contract Q} {inner : Contract P} {left right rest : List Assumption}
+    (h : PreservesSteps f M N)
+    (caller : AllAssumptionsHold
+      (requiresContract M init name (joint (pullback f outer) inner) :: rest) → goal)
+    (projected : AllAssumptionsHold left → ContractSatisfied N (f init) outer)
+    (concrete : AllAssumptionsHold right → ContractSatisfied M init inner)
+    (ledger : AllAssumptionsHold (left ++ (right ++ rest))) : goal := by
+  refine h.discharge (name := name) (rest := right ++ rest) ?_ projected ledger
+  intro a
+  refine dischargeWith (name := name) (rest := rest) ?_ concrete a.2
+  intro b
+  exact caller ⟨joint_satisfied.mpr ⟨a.1, b.1⟩, b.2⟩
 
 end Solver.EndToEnd

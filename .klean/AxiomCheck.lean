@@ -1533,6 +1533,7 @@ open Lean
     ``Klean.Llvm.Reduced.Span.productWithin_sound,
     ``Klean.Llvm.Reduced.Span.signedProduct_sound,
     ``Klean.Llvm.Reduced.Span.productBound_sound,
+    ``Klean.Llvm.Reduced.Span.exactShift_sound,
     ``Klean.Llvm.Reduced.scaleBound_sound,
     ``Klean.Llvm.Reduced.covers_sound,
     ``Klean.Llvm.Reduced.executions,

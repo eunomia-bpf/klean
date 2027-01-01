@@ -96,3 +96,12 @@ Following **ADR-010**, every verification report separates four evidence tiers f
    - Verifying a clean, unmodified standard `libc` (`musl`) on top of Linux's verified syscall ABI so allocator, string/memory, stdio, threading, and socket routines become pre-compiled verified modules reusable by all user-space tools.
 4. **General C/C++ & JIT Verification (`iovisor/ubpf` + Ecosystem Tools)**:
    - Zero-manual-proof CI verification of `ubpf` x86-64/ARM64 JITs (`x86lean`/`LNSym` <-> `bpflean` + `Solver.Llvm` symbolic execution) and standalone C/C++ libraries, scaling toward verified user-space toolchains and compiler self-bootstrapping.
+
+---
+
+## 6. Flagship Demonstrations (Primary Focus)
+
+Leancc focuses its public flagship milestones strictly on two end-to-end demonstrations (other use cases such as `.ko` modules, livepatch, and `ubpf` serve as general engine validation, not the headline focus):
+
+1. **Bootable Unmodified Linux + End-to-End Verified Stack**: Boot an unmodified mainline Linux kernel (`bzImage`/`vmlinux`) together with a verified `libc` (`musl`) and real user-space execution from hardware reset through kernel syscalls and I/O—backed by a live, machine-checked Lean 4 coverage map, explicit hardware/TCB premises (`0 sorry`, standard axioms only), and reproducible QEMU/hardware execution.
+2. **Self-Bootstrapping & Mathematically-Gated Autonomy**: Close the full trust loop by running Leancc on top of the verified Linux + `libc` stack to verify itself, and enabling autonomous self-evolving OS/software workflows where every automatically proposed fix or optimization must earn a kernel-checked Lean 4 certificate before live deployment or merge.

@@ -469,3 +469,9 @@ lean cc 加上bpflean 加上x86lean 以外能不能非常简单就能直接证�
 ```text
 我们的设计文档啥的，和 storage 是不是也要更新？
 ```
+
+### `K-126` — Headline Focus: Bootable Linux + End-to-End + Autonomy (`2027-01-01T06:26:25Z`)
+
+```text
+我觉得重点不是这个，就是我们重点只有三和四，就是可启动 Linux + 端到端 + 自治。
+```

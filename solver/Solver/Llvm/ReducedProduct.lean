@@ -1679,10 +1679,52 @@ theorem Span.equalGuard_sound {s : Span} (hx : s.has x) (k : Nat) :
   repeat' split
   all_goals simp only [Span.has, Word] at * <;> omega
 
-/-- Partition at the first value of the upper interval. Keep the cut in
-natural numbers so that the successor of the largest literal cannot wrap.
-Clamp an infeasible edge to an endpoint of the original span. -/
-private def guardSpan (s : Span) (pred : IcmpPred) (rev : Bool) (k : Nat) (taken : Bool) : Span :=
+/-- In one sign half, signed order agrees with unsigned order. Work with
+a half-open interval so an empty side at zero stays empty. -/
+private def guardPiece (lo stop : Nat) (cut : Int) (below : Bool) : Bound :=
+  let l := if below then lo else max lo cut.toNat
+  let r := if below then min stop cut.toNat else stop
+  if l < r then some ⟨l, r - 1⟩ else none
+
+private theorem guardPiece_sound {lo stop : Nat} {cut : Int} {below : Bool}
+    (hl : lo ≤ x) (hr : x < stop) (side : below = decide ((x : Int) < cut)) :
+    ∃ a, guardPiece lo stop cut below = some a ∧ a.has x := by
+  cases below <;> simp [guardPiece] at * <;> refine ⟨_, ⟨?_, rfl⟩, ?_⟩
+  all_goals first | omega | simp only [Span.has, Word]; omega
+
+/-- Intersect each sign half before taking the unsigned hull. An impossible
+edge keeps its old span because register bounds cannot encode bottom. -/
+def Span.signedGuard (s : Span) (m : Nat) (cut : Int) (below : Bool) : Span :=
+  let sign := 2^(m-1)
+  let pos := guardPiece s.lo (min sign (s.hi + 1)) cut below
+  let neg := guardPiece (max s.lo sign) (s.hi + 1) (cut + 2^m) below
+  match pos, neg with
+  | some a, some b => ⟨min a.lo b.lo, max a.hi b.hi⟩
+  | some a, none | none, some a => a
+  | none, none => s
+
+theorem Span.signedGuard_sound {s : Span} {m : Nat} {cut : Int} {below : Bool}
+    (hx : s.has x) (side : below = decide (signedOf m x < cut)) :
+    (s.signedGuard m cut below).has x := by
+  unfold Span.signedGuard
+  simp only [Span.has, signedOf, Word] at hx side
+  split at side
+  · obtain ⟨a, ha, ax⟩ := guardPiece_sound hx.1
+      (show x < min (2^(m-1)) (s.hi + 1) by omega) side
+    simp only [ha]
+    split <;> simp only [Span.has, Word, Option.some.injEq] at * <;> grind
+  · have h : below = decide ((x : Int) < cut + 2^m) := by
+      rw [side, decide_eq_decide]
+      omega
+    obtain ⟨b, hb, bx⟩ := guardPiece_sound
+      (show max s.lo (2^(m-1)) ≤ x by omega) (show x < s.hi + 1 by omega) h
+    simp only [hb]
+    split <;> simp only [Span.has, Word, Option.some.injEq] at * <;> grind
+
+/-- Partition at the first value of the upper interval. Compute the cut
+in unbounded arithmetic so the successor of the largest literal cannot wrap.
+Unsigned inequalities clamp infeasible edges to an original endpoint. -/
+private def guardSpan (s : Span) (m : Nat) (pred : IcmpPred) (rev : Bool) (k : Nat) (taken : Bool) : Span :=
   let side (cut : Nat) (below : Bool) : Span :=
     if below then ⟨s.lo, max s.lo (min s.hi (cut - 1))⟩
     else ⟨min s.hi (max s.lo cut), s.hi⟩
@@ -1693,17 +1735,23 @@ private def guardSpan (s : Span) (pred : IcmpPred) (rev : Bool) (k : Nat) (taken
   | .ule, false | .uge, true => side (k + 1) taken
   | .ugt, false | .ult, true => side (k + 1) (!taken)
   | .uge, false | .ule, true => side k (!taken)
-  | _, _ => s
+  | .slt, false | .sgt, true => s.signedGuard m (signedOf m k) taken
+  | .sle, false | .sge, true => s.signedGuard m (signedOf m k + 1) taken
+  | .sgt, false | .slt, true => s.signedGuard m (signedOf m k + 1) (!taken)
+  | .sge, false | .sle, true => s.signedGuard m (signedOf m k) (!taken)
 
 private theorem guardSpan_sound {s : Span} {m k : Nat} (hx : s.has x)
     (ex : maskU m x = x) (ek : maskU m k = k) (pred : IcmpPred) (rev : Bool) :
-    (guardSpan s pred rev k (compareInt pred m (if rev then k else x)
+    (guardSpan s m pred rev k (compareInt pred m (if rev then k else x)
       (if rev then x else k))).has x := by
-  cases pred <;> cases rev <;> try exact hx
+  cases pred <;> cases rev
   all_goals
     simp [guardSpan, compareInt, ex, ek]
     first
     | simpa only [bne, Bool.not_not, BEq.comm] using Span.equalGuard_sound hx k
+    | apply Span.signedGuard_sound hx
+      apply Bool.eq_iff_iff.mpr
+      simp <;> omega
     | split <;> simp only [Span.has, Word] at * <;> omega
 
 private def guardTest (a : State) (flag : String) (pred : IcmpPred) (w : Nat)
@@ -1711,7 +1759,7 @@ private def guardTest (a : State) (flag : String) (pred : IcmpPred) (w : Nat)
   let some (some s) := lookup a.regs n | none
   let m := width w
   guard (flag != n && s.hi < 2^m)
-  let bound := guardSpan s pred rev (mask m k)
+  let bound := guardSpan s m pred rev (mask m k)
   return ⟨flag, n, bound true, bound false⟩
 
 def testOf (a : State) (st : Stmt) : Option Test :=
@@ -1753,7 +1801,7 @@ private theorem guardTest_sound (h : Valid r a) (flag : String) (pred : IcmpPred
     have ex : maskU m x = x := Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt fx.2 ok.2)
     have ek : maskU m limit = limit := Nat.mod_eq_of_lt (Address.mask_lt _ _)
     have bound := guardSpan_sound (show s.has x from fx) ex ek pred rev
-    change (guardSpan s pred rev limit cmp).has x at bound
+    change (guardSpan s m pred rev limit cmp).has x at bound
     cases hc : cmp <;> rw [hc] at bound <;>
       simp [evalVal, evalScalar, Rt.get, Rt.set, hc, Scalar.concrete] at hz <;>
       subst z <;> exact ⟨x, hx, bound⟩

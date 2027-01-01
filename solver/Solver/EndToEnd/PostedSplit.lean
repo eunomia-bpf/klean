@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PostedCopy
+import Solver.EndToEnd.CopyReplay
 import Solver.Machine.Device.PostedPrefix
 
 /-! Replay a posted capture in two pieces, sharing the intermediate device
@@ -52,11 +52,9 @@ theorem execute {p : Platform} (valid : c.valid = true) (s : Memory.State p .sc)
       Steps (DMA.machine p (c.registerBank true).spec) u ys t ∧ t.memory = r.ram ∧
       t.bus d = [] ∧ t.devices d = (first ++ last).foldl (applyByte c) (z.devices d) := by
   have ok := UserCopy.exact_copy q s.memory n safe
-  obtain ⟨bs, src, len, replayed, dropped⟩ :=
-    (PostedCopy.check_iff c i d sender ok alias chunks rest).mp accepted
-  have checked := (check_iff c i d bs rest chunks.flatten).mpr ⟨_, replayed, dropped⟩
-  rw [cut] at checked
-  obtain ⟨mid, left, right⟩ := split_feed c i d checked
+  obtain ⟨bs, src, len, eq⟩ := CopyOut.payload sender (checkChunks c i d) ok alias
+  rw [PostedCopy.check, eq, checkChunks_eq, cut] at accepted
+  obtain ⟨mid, left, right⟩ := split_feed c i d accepted
   obtain ⟨before, u, prefixRun, mem, state⟩ := feed_execute c i d valid left z empty
   obtain ⟨after, t, suffixRun, keep, drained⟩ := resume c i d valid right u state
   exact ⟨ok, UserCopy.physical s i q n safe, bs, mid, u, t, src, len, left, before, after,

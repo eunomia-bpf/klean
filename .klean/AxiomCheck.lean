@@ -124,14 +124,12 @@ import Solver.EndToEnd.SyscallEntry
 import Solver.EndToEnd.UserCopy
 import Solver.EndToEnd.CopyOut
 import Solver.EndToEnd.CopyReplay
-import Solver.EndToEnd.PolledCopy
 import Solver.EndToEnd.PolledReturn
 import Solver.EndToEnd.PolledRoundtrip
-import Solver.EndToEnd.PostedCopy
 import Solver.EndToEnd.PostedSplit
 import Solver.EndToEnd.PostedBudget
 import Solver.EndToEnd.PostedRetry
-import Solver.EndToEnd.PostedReturn
+import Solver.EndToEnd.PostedRetryReturn
 import Solver.EndToEnd.PostedRoundtrip
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
@@ -301,6 +299,12 @@ open Lean
     ``Solver.EndToEnd.CallFrame.balanced,
     ``Solver.Machine.Image.load_loaded,
     ``Solver.Machine.Image.Loaded.sealed,
+    ``Solver.Machine.Image.fetch_range,
+    ``Solver.Machine.Image.fetch_length,
+    ``Solver.Machine.Image.fetch_take,
+    ``Solver.Machine.Image.fetch_drop,
+    ``Solver.Machine.Image.fetch_congr,
+    ``Solver.Machine.Image.fetch_of_bytes,
     ``Solver.Machine.Image.Sealed.fetch_eq,
     ``Solver.Machine.Image.Protects.reachable,
     ``Solver.Machine.Image.parse_check,
@@ -1373,6 +1377,7 @@ open Lean
     ``Solver.Machine.PolledOutput.issue_data,
     ``Solver.Machine.PolledOutput.execute_schedule,
     ``Solver.Machine.PostedOutput.visible,
+    ``Solver.Machine.PostedOutput.observe_filter,
     ``Solver.Machine.PostedOutput.observed_schedule,
     ``Solver.Machine.PostedOutput.execute,
     ``Solver.Machine.PostedOutput.replay_sound,
@@ -1394,6 +1399,7 @@ open Lean
     ``Solver.Machine.PolledOutput.replay_sound,
     ``Solver.Machine.PolledOutput.replay_generated,
     ``Solver.Machine.PolledOutput.replay_iff,
+    ``Solver.Machine.PolledOutput.replay_schedule,
     ``Solver.Machine.PolledOutput.replay_execute,
     ``Solver.Machine.PolledOutput.data_ne_status,
     ``Solver.Machine.PolledOutput.observe_eq_nil,
@@ -1516,6 +1522,7 @@ open Lean
     ``Klean.Llvm.Reduced.compareSpan_sound,
     ``Klean.Llvm.Reduced.truncateValue_sound,
     ``Klean.Llvm.Reduced.Span.equalGuard_sound,
+    ``Klean.Llvm.Reduced.Span.signedGuard_sound,
     ``Klean.Llvm.Reduced.test_sound,
     ``Klean.Llvm.Reduced.preserve,
     ``Klean.Llvm.Reduced.represented,
@@ -1764,6 +1771,8 @@ run_meta do
 
 run_meta do
   let cs := [``Solver.EndToEnd.CopyOut.buffered_prefix,
+    ``Solver.EndToEnd.CopyOut.completed_prefix,
+    ``Solver.EndToEnd.CopyOut.payload,
     ``Solver.EndToEnd.CopyReplay.check_iff,
     ``Solver.EndToEnd.CopyReplay.execute,
     ``Solver.EndToEnd.PolledCopy.payload,
@@ -1779,6 +1788,9 @@ run_meta do
     ``Solver.EndToEnd.PostedBudget.execute,
     ``Solver.EndToEnd.PostedRetry.flatten,
     ``Solver.EndToEnd.PostedRetry.execute,
+    ``Solver.EndToEnd.PostedRetryReturn.sent_append,
+    ``Solver.EndToEnd.PostedRetryReturn.split,
+    ``Solver.EndToEnd.PostedRetryReturn.execute,
     ``Solver.EndToEnd.CopyOut.buffered,
     ``Solver.EndToEnd.CopyOut.certified,
     ``Solver.EndToEnd.CopyOut.replay]

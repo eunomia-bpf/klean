@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PolledCopy
+import Solver.EndToEnd.CopyReplay
 import Solver.EndToEnd.PostedRetry
 
 /-! Finite polling schedules for independently drained retries. A batch
@@ -84,10 +84,10 @@ theorem execute {p : Platform} (valid : c.valid = true) (s : Memory.State p .sc)
         t.devices d = seen.foldl (applyByte c) (z.devices d) := by
   intro r budget
   have ok := UserCopy.exact_copy q s.memory n safe
-  obtain ⟨bs, src, len, _⟩ := PolledCopy.payload c i d sender ok alias
+  obtain ⟨bs, src, len, eq⟩ := CopyOut.payload sender (PostedRetry.retry c i d) ok alias
   have checked : PostedRetry.check c i d sender r (attempts c i d bs batches) =
       some (bs.drop budget) := by
-    rw [PostedRetry.check, CopyOut.buffered_prefix ok alias, src]
+    rw [PostedRetry.check, eq]
     exact retry c i d bs batches
   obtain ⟨_, path, _, _, run⟩ := PostedRetry.execute c i d valid s safe sender alias checked z same empty
   exact ⟨ok, path, bs, src, len, checked, by rw [flatten, PostedOutput.observed_schedule],

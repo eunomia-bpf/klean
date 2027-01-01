@@ -116,6 +116,36 @@ def fetch (m : PhysicalMemory) : Nat → Nat → List UInt8
   | _, 0 => []
   | a, n + 1 => m (UInt64.ofNat a) :: fetch m (a + 1) n
 
+/-- A fetch enumerates consecutive natural addresses and converts each
+address separately, including for a window that crosses the word boundary. -/
+theorem fetch_range (m : PhysicalMemory) (a n : Nat) :
+    fetch m a n = (List.range' a n).map (fun x => m (UInt64.ofNat x)) := by
+  induction n generalizing a <;> simp [fetch, List.range', *]
+
+theorem fetch_length (m : PhysicalMemory) (a n : Nat) : (fetch m a n).length = n := by
+  simp [fetch_range]
+
+theorem fetch_take (m : PhysicalMemory) (a k n : Nat) (h : k ≤ n) :
+    (fetch m a n).take k = fetch m a k := by
+  rw [fetch_range, ← List.map_take, List.take_range'_of_length_ge h, fetch_range]
+
+theorem fetch_drop (m : PhysicalMemory) (a n k : Nat) :
+    (fetch m a n).drop k = fetch m (a + k) (n - k) := by
+  rw [fetch_range, ← List.map_drop, List.drop_range', Nat.mul_one, fetch_range]
+
+theorem fetch_congr {m m' : PhysicalMemory} {a n : Nat}
+    (h : ∀ i < n, m' (UInt64.ofNat (a + i)) = m (UInt64.ofNat (a + i))) :
+    fetch m' a n = fetch m a n := by
+  simp only [fetch_range, List.range'_eq_map_range, List.map_map]
+  exact List.map_congr_left fun i hi => h i (List.mem_range.mp hi)
+
+theorem fetch_of_bytes {m : PhysicalMemory} {a : Nat} {bytes : List UInt8}
+    (h : ∀ i (lt : i < bytes.length), m (UInt64.ofNat (a + i)) = bytes[i]) :
+    fetch m a bytes.length = bytes := by
+  apply List.ext_getElem (fetch_length ..)
+  intro i _ hi
+  simpa [fetch_range] using h i hi
+
 theorem Sealed.fetch_eq {img : Image} {keep : Nat → Bool} {m : PhysicalMemory}
     (h : Sealed img keep m) {a n : Nat} {bytes : List UInt8}
     (w : window img keep a n = some bytes) : fetch m a n = bytes := by

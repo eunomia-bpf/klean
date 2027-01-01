@@ -100,8 +100,9 @@ The 30 standalone assembly inputs are listed with their object symbols
 in `linked.assembly_symbols`. The same checker closes `__tlsdesc_static`
 as a bounded leaf and `__tlsdesc_dynamic` with pushes. The transfer
 proofs below cover system entry for `__restore_rt`, `__set_thread_area`
-and `__unmapself`, plus the jump in `dlsym`. Copy, fill and execution
-through a syscall handler remain open. Aliases at one address count once.
+and `__unmapself`, plus the jump in `dlsym`. Whole-function copy and fill
+proofs and execution through a syscall handler remain open. Aliases at
+one address count once.
 
 The sweep pairs **147** read-only entries with unambiguous emitted SSA
 definitions, including 69 leaves and 78 graphs. Examples include
@@ -112,6 +113,36 @@ linked instruction prefix preserve any relation on SSA physical
 memory and ISA data memory. This compares memory
 effects only. Other CPUs and devices can still change memory. Entries
 allowing pushes receive no read-only pairing credit.
+
+### Backward byte copy
+
+In the reference ELF, the `.text` scan finds one `STD`, `REP MOVSB`,
+`CLD` sequence at `0x7933c` inside `memmove`. Replay checks
+the executable mapping and all four bytes against the complete file.
+This fragment does not add a whole-function proof to the counts above.
+
+At `STD`, the selected CPU must be running with RCX equal to the byte
+count `n`. RDI and RSI must equal `base + n - 1` modulo 2⁶⁴ for the
+destination and source respectively. The destination must start at or above the source
+and its exclusive end must be at most 2⁶⁴. Overlap and equal addresses
+are allowed. The proof constructs `n + 3` sequential steps, including
+the zero-count REP exit. Each destination byte then equals its original
+source byte, and all other data bytes are unchanged. RCX is zero, DF
+is clear, RDI and RSI are one byte below their bases modulo 2⁶⁴, and
+all other general-purpose registers are unchanged.
+
+The proof starts after the branch and pointer setup and ends before
+the return-value calculation. It uses immutable instruction bytes and
+local ISA data memory. It does not cover address translation, faults,
+concurrent interference or the forward path.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py "$image" > "$target/text.jsonl"
+lake env lean --run tests/binary/check.lean --backward "$image" \
+  "$target/text.jsonl" > "$target/Backward.lean"
+lake env lean "$target/Backward.lean"
+```
 
 ### Stack windows and nested calls
 

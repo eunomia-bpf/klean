@@ -1,4 +1,4 @@
-import Solver.EndToEnd.RetryBoundary
+import Solver.EndToEnd.PostedSplit
 
 namespace RetryBoundaryTest
 open Solver.Core Solver.Machine Solver.Machine.PolledOutput Solver.EndToEnd

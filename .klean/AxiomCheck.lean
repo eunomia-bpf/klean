@@ -398,6 +398,7 @@ open Lean
     ``Solver.EndToEnd.TranslatedBlock.runs,
     ``Solver.EndToEnd.TranslatedBlock.relocated,
     ``Solver.EndToEnd.TranslatedBlock.replay,
+    ``Solver.EndToEnd.TranslatedBlock.next_replay,
     ``Solver.EndToEnd.UserCopy.filled,
     ``Solver.EndToEnd.UserCopy.Safe.init,
     ``Solver.EndToEnd.UserCopy.Exact.bound,

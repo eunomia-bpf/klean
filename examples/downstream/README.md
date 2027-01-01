@@ -29,7 +29,10 @@ masked HLT, protection keys, counter reads, refused MSR transfers and
 debug register writes. A denied byte prevents a partial scalar store.
 A failed division retains the exception event across silent steps without
 retiring a compiler barrier or changing software control.
-AxiomGate audits all 28 results.
+The system call trace allows arbitrary intervening handler steps. Restoring
+RCX and R11 recovers the continuation and interrupt enable bit, while RAX
+comes from the handler. A noncanonical RCX blocks successful SYSRETQ.
+AxiomGate audits all 30 results.
 
 `jitTrace` takes a checked PC index, a finite list of rows, register and
 byte address maps, and a guest transition rule. Use `Solver.Isa.Jit.X64.backend`

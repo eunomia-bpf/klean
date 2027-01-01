@@ -77,14 +77,21 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks the
 general effect theorem together with its encoding proof or concrete replay. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `90d1c67`.
-The 215 distinct certificates cover 21,653 local sites (98.12%).
-Of the 416 remaining sites, 274 lack ISA contracts, 108 need control-flow
-lifting, 15 need privilege semantics, eight need interrupt semantics and
+The aggregate compares the same ordered 22,069 sites with `f3fcd20`.
+The 216 distinct certificates cover 21,658 local sites (98.14%).
+Of the 411 remaining sites, 274 lack ISA contracts, 108 need control-flow
+lifting, 10 need privilege semantics, eight need interrupt semantics and
 11 need device semantics. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
-The 21 additional sites use double-width arithmetic (10 MUL and 11 DIV).
+Five additional SYSCALL sites check the tied accumulator, fixed arguments,
+RCX/R11 clobbers and the exact instruction bytes. The entry event uses
+incoming RAX. Handler execution, exceptions, register binding and return
+remain external. A completed trace requires a fetched SYSRETQ, enabled
+EFER.SCE, kernel mode and a canonical restored RCX. Only this trace
+includes the requested compiler marker after the return event.
+
+The 21 previously covered sites use double-width arithmetic (10 MUL and 11 DIV).
 The register form checks the fetched bytes and both outputs. A divide
 error enters the supplied gate at vector zero with the original return PC.
 Only successful retirement emits the requested compiler marker.

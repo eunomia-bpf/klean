@@ -102,6 +102,8 @@ jobs:
           test -f KleanBundle/Hex/HexProg.lean
           grep -q 'add_u32' .klean/Specs.lean
           python3 -c 'import json; m=json.load(open(".klean/manifest.json")); assert any(d["path"]=="fn:add_u32" for d in m["deps"]); assert "add_one" in m["assumed"]'
+      - name: Simulation contract transfer checks
+        run: lake env lean -DwarningAsError=true tests/refinement/Simulation.lean
       - name: LLVM SSA backend (extract + differential)
         run: |
           python3 extractor/llvm/extract.py --help >/dev/null

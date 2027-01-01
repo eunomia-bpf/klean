@@ -12,6 +12,7 @@ import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
 import Solver.EndToEnd.CallFrame
+import Solver.EndToEnd.Simulation
 import Solver.EndToEnd.RelyGuarantee
 import Solver.EndToEnd.Boot
 import Solver.EndToEnd.BootWrites
@@ -586,6 +587,12 @@ open Lean
     ``Solver.EndToEnd.PreservesSteps.reaches,
     ``Solver.EndToEnd.PreservesSteps.satisfied,
     ``Solver.EndToEnd.PreservesSteps.discharge,
+    ``Solver.EndToEnd.Simulation.reachable_image,
+    ``Solver.EndToEnd.Simulation.satisfied,
+    ``Solver.EndToEnd.Simulation.satisfied_observed,
+    ``Solver.EndToEnd.Simulation.ofReachable,
+    ``Solver.EndToEnd.Simulation.ofReachable_start,
+    ``Solver.EndToEnd.Simulation.discharge_refinement,
     ``Solver.Machine.Transaction.choice_step,
     ``Solver.Machine.Transaction.Publication.stores_trace,
     ``Solver.Machine.Transaction.Publication.projection,

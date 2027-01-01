@@ -117,7 +117,7 @@ import EnvSpec.FlowScan
 import Solver.ThirdParty
 import Solver.Binary
 import Solver.Binary.Import
-import Solver.Binary.Forward
+import Solver.Binary.Move
 import Solver.Certificate.FlowOwnership
 import Solver.Certificate.RipLea
 import Solver.Llvm.Symbolic.Call
@@ -1396,9 +1396,19 @@ open Lean
     ``Solver.Binary.Transfer.Overlap.linked,
     ``Solver.Binary.Transfer.Loop.rank,
     ``Solver.Binary.Transfer.Loop.counted,
+    ``Solver.Binary.Transfer.Loop.counted_state,
     ``Solver.Binary.Transfer.Forward.bytes,
     ``Solver.Binary.Transfer.Forward.verified,
     ``Solver.Binary.Transfer.Forward.linked,
+    ``Solver.Binary.Transfer.Forward.Copied.append,
+    ``Solver.Binary.Transfer.Forward.align,
+    ``Solver.Binary.Transfer.Forward.entry,
+    ``Solver.Binary.Transfer.Forward.bulk,
+    ``Solver.Binary.Transfer.Forward.remainder,
+    ``Solver.Binary.Transfer.Forward.execute,
+    ``Solver.Binary.Transfer.Forward.linkedCopy,
+    ``Solver.Binary.Transfer.Move.execute,
+    ``Solver.Binary.Transfer.Move.linked,
     ``Solver.Binary.Stub.Move.correct,
     ``Solver.Binary.Stub.enters,
     ``Solver.Binary.Stub.trap_frame,

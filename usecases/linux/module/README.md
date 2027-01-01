@@ -12,8 +12,8 @@ are assumptions. These are resource-kind checks, not pointer-identity checks
 or an arbitrary-concurrency proof of teardown UAF freedom. They do not yet
 certify the complete `snapshot.c` module.
 
-`livepatch.toml` selects the locked functions and the configuration selector
-in that fixture.
+`livepatch.toml` selects the locked functions, the configuration selector
+and the receive handler in that fixture.
 `klean-solve equiv old.ll new.ll --pack usecases/linux/module/livepatch.toml`
 replays structural return-or-trap equivalence and both Flow boundary contracts.
 An arithmetic-result mutation and a lost unlock must fail. Identical traps
@@ -73,6 +73,38 @@ the queue check for retirement. These local certificates leave the trace
 binding, fence implementations, active users, the old implementation's
 lifecycle proof and binary binding open.
 
+## Receiving a DMA byte in an interrupt handler
+
+The optional `[reception]` table in `livepatch.toml` selects a handler pair,
+an inbound barrier and a byte load by direct callee and exact operands.
+Lean checks both extracted bodies. Each block with selected effects must
+contain one barrier followed by one load, and at least one such block
+must exist. Branches that skip both operations are permitted. A barrier
+in a predecessor block cannot justify the load. Extended smoke changes
+both versions together to test an outbound barrier, a late barrier and
+a read from a different object.
+
+The conditional theorem follows a coherent DMA write by device and
+transaction ID to the physical byte pinned at submission. The byte must
+start drained and pass the per-CPU drain check up to completion. The
+inbound barrier orders the handler read without draining buffered stores
+or publishing outbound writes. A conflicting CPU write or any additional
+DMA completion before the load falls outside the proof.
+
+The vector must have no pending sources at completion. When only the
+selected device raises it during the wait, delivery implies a fresh
+request from that device. The handler can be interrupted again. Neither
+a nested handler nor another CPU can supply its barrier. At the load,
+the delivered frame is on top and the byte equals the completed payload.
+The lifecycle projection excludes prior free of this generation and
+overlapping access after retirement.
+
+These conclusions require the old implementation, hardware projections,
+device contract and a matching mixed execution. The device must establish
+the relationship between completion and request. A shared source alone
+cannot prove that relationship. The fixture certifies local call order
+and leaves instruction lowering, physical binding and binary execution open.
+
 ## Resolved configuration replay
 
 After building the executables, run from the package root with an existing
@@ -131,7 +163,7 @@ preserves every instruction, terminator and intermediate state. A lifecycle
 projection proved for the old execution then transfers to mixed execution,
 including its access coverage obligations.
 
-The fixture reports two extracted and locally certified pairs. Both higher
+The fixture reports three extracted and locally certified pairs. Both higher
 tiers remain at zero. The real scheduler, saved continuations, effect handler,
 shared registration, synchronous drain and binary binding need separate
 proofs.

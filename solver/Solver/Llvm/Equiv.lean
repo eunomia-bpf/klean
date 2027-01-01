@@ -1,3 +1,4 @@
+import Solver.Lifecycle.Reception
 import Solver.Llvm.Semantics
 import Solver.Core
 import Solver.Lifecycle.Region
@@ -927,4 +928,58 @@ theorem refinement {pairs : List (Fn × Fn)} {pair : Fn × Fn} {r : Rules}
 
 end Publication
 
+namespace Reception
+open Solver.Machine Lifecycle.Reception
+
+structure Rules where
+  barrier : String × List Val
+  read : String × List Val
+
+def effect (r : Rules) (stmt : Stmt) : Option Op := do
+  let .call call := stmt.body | none
+  let .fn name := call.callee | return .conflict
+  let actual := (name, call.args)
+  if actual == r.barrier then return .barrier
+  if actual == r.read then return .read
+  if name == r.barrier.1 || name == r.read.1 then return .conflict
+  none
+
+/-- Check every block independently so a branch or loop cannot bypass
+the barrier at a load site. A barrier in another block is insufficient. -/
+def scripts (r : Rules) (f : Fn) : List (List Op) :=
+  (f.blocks.map fun block => block.body.filterMap (effect r)).filter (!·.isEmpty)
+
+def check (r : Rules) (f : Fn) : Bool :=
+  let xs := scripts r f
+  !xs.isEmpty && xs.all fun ops => decide (ops = [.barrier, .read])
+
+def Refinement (pairs : List (Fn × Fn)) (pair : Fn × Fn) (r : Rules) : Prop :=
+  pair ∈ pairs ∧ check r pair.1 = true ∧ check r pair.2 = true ∧
+  ∀ {Q : Platform} {m : Memory.MemoryModel} {N : Nat}
+    (ctx : InstructionContext (System Q m)) (ports : Interrupt.Ports (Memory.platform Q m))
+    (a : Lifecycle.Accounting (System Q m) N) (pending : MachineState (System Q m) → List Transfer)
+    (spec : DeviceSpec) (actual : spec.State → DeviceEvent → spec.State → Prop)
+    (residual : List Assumption),
+    AllAssumptionsHold (spec.assumption actual :: residual) →
+    (AllAssumptionsHold (spec.assumption actual :: residual) →
+      Implementation (interleave ctx pairs false) ports a pending) →
+    ∀ (patched : Bool) ops, ops ∈ scripts r (if patched then pair.2 else pair.1) →
+      HandlerSafe (interleave ctx pairs true) ports a pending ops
+
+theorem refinement {pairs : List (Fn × Fn)} {pair : Fn × Fn} {r : Rules}
+    (h : InterleavedRefinement pairs) (member : pair ∈ pairs)
+    (left : check r pair.1 = true) (right : check r pair.2 = true) :
+    Refinement pairs pair r := by
+  refine ⟨member, left, right, ?_⟩
+  intro Q m N ctx ports a pending spec actual residual holds old patched ops site
+  have accepted : check r (if patched then pair.2 else pair.1) = true := by
+    cases patched <;> assumption
+  have checked := List.all_eq_true.mp (Bool.and_eq_true_iff.mp accepted).2 ops site
+  refine @handler_safe Q m N (interleave ctx pairs true) ports a pending ops _ holds ?_ (of_decide_eq_true checked)
+  intro valid
+  exact ⟨interleaved_link h ctx a _ valid (fun ok => (old ok).link),
+    fun s l t step => (old valid).irq s l t (h ctx step),
+    fun s l t step => (old valid).memory s l t (h ctx step)⟩
+
+end Reception
 end Klean.Llvm

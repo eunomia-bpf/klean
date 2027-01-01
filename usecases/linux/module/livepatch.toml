@@ -4,8 +4,13 @@ write = ["store_byte", "@descriptor", "1"]
 barrier = ["dma_wmb"]
 notify = ["writeb", "1", "@doorbell"]
 
+[reception]
+pair = ["receive", "receive"]
+barrier = ["dma_rmb"]
+read = ["load_byte", "@response"]
+
 [equiv]
-pairs = [["previous_locked", "replacement_locked"], ["configuration", "configuration"]]
+pairs = [["previous_locked", "replacement_locked"], ["configuration", "configuration"], ["receive", "receive"]]
 flow_pack = "safety.toml"
 protocol_pack = "transition.toml"
 

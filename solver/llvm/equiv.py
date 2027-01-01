@@ -19,6 +19,8 @@ An optional [publication] section binds exact call operands in a paired
 straight-line callback to descriptor, outbound barrier and doorbell effects.
 An optional [handoff] table checks the ordering of writes and barriers
 on every returning path of each paired callback, including loops.
+An optional [reception] section checks inbound ordering at every selected
+load site in both versions of an interrupt handler.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
 """
 
@@ -44,33 +46,35 @@ OPS = frozenset(("add sub mul and or xor shl lshr ashr udiv sdiv urem srem "
                  "icmp select zext sext trunc phi call br cbr switch ret unreachable").split())
 
 
-def publication_certificate(spec, pairs, index):
-    """Lean projects both extracted callbacks and checks the publication order."""
-    if (not isinstance(spec, dict) or set(spec) != {"pair", "write", "barrier", "notify"}
+def io_certificate(section, spec, pairs, index, simulation):
+    """Bind direct call operands in both typed bodies to one instruction simulation."""
+    publication = section == "publication"
+    keys = ("write", "barrier", "notify") if publication else ("barrier", "read")
+    if (not isinstance(spec, dict) or set(spec) != {"pair", *keys}
             or spec["pair"] not in pairs):
-        raise ValueError("publication requires a selected pair and write, barrier, notify patterns")
+        raise ValueError(f"{section} requires a selected pair and {', '.join(keys)} patterns")
     rules = []
     seen = set()
-    for key in ("write", "barrier", "notify"):
+    for key in keys:
         pattern = spec[key]
         if (not isinstance(pattern, list) or not pattern or
                 not all(isinstance(x, str) and x for x in pattern) or
                 not re.fullmatch(extract.SYMBOL, pattern[0]) or tuple(pattern) in seen):
-            raise ValueError(f"invalid or ambiguous publication {key} pattern")
+            raise ValueError(f"invalid or ambiguous {section} {key} pattern")
         seen.add(tuple(pattern))
         args = []
         for arg in pattern[1:]:
             if not re.fullmatch(rf"[@%]{extract.SYMBOL}|0|-?[1-9][0-9]*|null", arg):
-                raise ValueError(f"unsupported publication operand {arg}")
+                raise ValueError(f"unsupported {section} operand {arg}")
             args.append(extract.lean_val(arg))
         rules.append(f"{key} := ({json.dumps(pattern[0])}, [{', '.join(args)}])")
-    bodies = [f"(Before{i}.fn_body, After{i}.fn_body)" for i in range(len(pairs))]
-    proofs = ", ".join(f"cert_{i}" for i in range(4 * len(pairs), index))
     pos = pairs.index(spec["pair"])
     member = "List.mem_cons_of_mem _ <| " * pos + "List.mem_cons_self .."
-    return (f"theorem cert_{index} : Publication.Refinement [{', '.join(bodies)}] "
-            f"{bodies[pos]} {{ {', '.join(rules)} }} :=\n"
-            f"  Publication.refinement (by solve_by_elim only [{proofs}]) ({member}) rfl (by decide +kernel)\n")
+    namespace = section.capitalize()
+    first = "rfl" if publication else "(by decide +kernel)"
+    return (f"theorem cert_{index} : {namespace}.Refinement pairedBodies "
+            f"(Before{pos}.fn_body, After{pos}.fn_body) {{ {', '.join(rules)} }} :=\n"
+            f"  {namespace}.refinement cert_{simulation} ({member}) {first} (by decide +kernel)\n")
 
 
 def scalar(ty):
@@ -313,7 +317,7 @@ def main(argv=None):
     try:
         spec = tomllib.loads(args.pack.read_text())
         handoff = spec.pop("handoff", None)
-        publication = spec.pop("publication", None)
+        io_specs = {key: spec.pop(key) for key in ("publication", "reception") if key in spec}
         config = spec.get("equiv")
         if (set(spec) != {"equiv"} or not isinstance(config, dict) or
                 set(config) - {"pairs", "flow_pack", "protocol_pack", "posted_io"} or
@@ -342,8 +346,8 @@ def main(argv=None):
             code += handoff_certificate(handoff, pairs, before, after, count)
             count += 3
         worlds = {}
-        if publication is not None:
-            code += publication_certificate(publication, pairs, count)
+        for section, patterns in io_specs.items():
+            code += io_certificate(section, patterns, pairs, count, simulation)
             count += 1
         if contracts:
             code = "import Solver.Lifecycle.Machine\n" + protocol.IMPORTS + code
@@ -404,8 +408,13 @@ def main(argv=None):
         report["mixed_reader_sources"] = sorted(drains["old"])
         report["reader_refinement"] = "conditional-on-old-shared-gate"
         report["obligations"].append("shared registration and synchronous drain")
-    if publication is not None:
-        report["publication"] = publication
+    report.update(io_specs)
+    if "reception" in io_specs:
+        report["obligations"].extend(["coherent device completion and unique pinned transaction",
+                                      "fresh vector, single source and completion-to-request binding",
+                                      "balanced handler and exact inbound barrier and load binding",
+                                      "drained byte, no competing write or intervening completion"])
+    if "publication" in io_specs:
         report["obligations"].extend(["call lowering and physical descriptor and register binding",
                                       "balanced local interrupts and projected trace through doorbell",
                                       "device frame and unchanged descriptor until DMA read"])

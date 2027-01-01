@@ -190,7 +190,7 @@ def check_safety(directory, extensive):
                "--pack", str(HERE / spec["relational_pack"])]
     result = subprocess.run(command, check=True, text=True, capture_output=True)
     report = json.loads(result.stdout)
-    assert report["status"] == "proved" and report["flow_certificates"] == 4
+    assert report["status"] == "proved" and report["flow_certificates"] == 6
     assert report["transition"] == "mixed-version-call-boundary"
     assert report["quiescence"] == "conditional-per-vector-and-device"
     assert report["reader_refinement"] == "conditional-on-old-shared-gate"
@@ -200,10 +200,14 @@ def check_safety(directory, extensive):
     assert "initial queues and checked drain trace" in report["obligations"]
     assert report["posted_io"] == {side: ["write", "readback"] for side in ("old", "new")}
     assert "interleaved I/O binding through free" in report["obligations"]
-    pair, selector = report["pairs"]
+    pair, selector, handler = report["pairs"]
+    assert handler["repeatable"] and not handler["unprojected_calls"]
+    assert report["reception"] == tomllib.loads(
+        (HERE / spec["relational_pack"]).read_text())["reception"]
+    assert "fresh vector, single source and completion-to-request binding" in report["obligations"]
     assert selector["old"] == selector["new"] == "configuration"
     assert pair["repeatable"] and not pair["unprojected_calls"]
-    assert report["coverage"] == dict(Extracted=2, LocallyCertified=2,
+    assert report["coverage"] == dict(Extracted=3, LocallyCertified=3,
                                       ConditionallyMachineVerified=0, ClosedForProperty=0)
     assert report["publication"] == tomllib.loads(
         (HERE / spec["relational_pack"]).read_text())["publication"]
@@ -237,7 +241,8 @@ def check_safety(directory, extensive):
     if extensive:
         # Equal versions can both be unsafe. Keep the two bodies identical
         # so structural equivalence cannot account for a rejection.
-        for mutation in ("BROKEN_PUBLICATION", "BROKEN_REWRITE", "BROKEN_DOORBELL"):
+        for mutation in ("BROKEN_PUBLICATION", "BROKEN_REWRITE", "BROKEN_DOORBELL",
+                         "BROKEN_DIRECTION", "BROKEN_RESPONSE", "BROKEN_LATE_BARRIER"):
             changed, _ = compile_fixture(directory / mutation, HERE / spec["source"],
                                          ["-D" + mutation])
             failed = subprocess.run([*command[:2], str(changed), str(changed), *command[4:]],

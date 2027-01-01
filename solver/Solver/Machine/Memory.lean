@@ -79,7 +79,9 @@ def storeOrder : AccessDomain → MemOrder → Prop
 /-- Full CPU fences wait for this CPU's FIFO. Outbound DMA publication
 waits for dirty bytes. Readback is addressed and cannot be a bare fence. -/
 def fenceReady (q : Queues) (c : CpuId) : MemOrder → Prop
-  | .compilerBarrier | .acquire | .release | .acqRel => True
+  -- Coherent inbound writes commit to RAM at completion. Read ordering
+  -- imposes no outbound drain and cannot flush a CPU store buffer.
+  | .dmaRmb | .compilerBarrier | .acquire | .release | .acqRel => True
   | .seqCst | .smpMb | .hwFence | .mfence => q.stores c = []
   | .dmaWmb => q.stores c = [] ∧ q.dirty c = []
   | _ => False
@@ -839,16 +841,24 @@ def QueueFrame (M : MachineSemantics (platform P m)) : Prop :=
     (t.memorySys.stores = s.memorySys.stores ∧ t.memorySys.dirty = s.memorySys.dirty ∧
       ∀ e, l = .vis e → e.category ≠ .cpuMem)
 
-theorem queue_bound {M : MachineSemantics (platform P m)}
-    (frame : QueueFrame (P := P) (m := m) M) {tr : Trace} (steps : Steps M s tr t)
+/-- The instruction may also advance its language continuation. -/
+def QueueProjection (M : MachineSemantics (platform P m)) : Prop :=
+  ∀ s l t, M.step s l t →
+    (∃ u, Step P m s l u ∧ t.memorySys = u.memorySys) ∨
+    (t.memorySys.stores = s.memorySys.stores ∧ t.memorySys.dirty = s.memorySys.dirty ∧
+      ∀ e, l = .vis e → e.category ≠ .cpuMem)
+
+theorem projected_bound {M : MachineSemantics (platform P m)}
+    (frame : QueueProjection (P := P) (m := m) M) {tr : Trace} (steps : Steps M s tr t)
     {j : CpuId} {p : List CpuId} (h : QueueBound m s.memorySys j a p) :
     QueueBound m t.memorySys j a (tr.foldl (outstanding m a) p) := by
   induction steps generalizing p with
   | refl => exact h
   | @step u v _ l _ hs _ ih =>
     apply ih
-    rcases frame u l v hs with mem | ⟨stores, dirty, other⟩
-    · exact outstanding_step mem h
+    rcases frame u l v hs with ⟨_, mem, same⟩ | ⟨stores, dirty, other⟩
+    · rw [same]
+      exact outstanding_step mem h
     have keep : j ∉ outstanding m a p l → j ∉ p := by
       cases l with
       | tau => exact id
@@ -857,6 +867,14 @@ theorem queue_bound {M : MachineSemantics (platform P m)}
         cases e <;> first | exact id | exact (ne rfl).elim
     exact ⟨fun hp => stores.symm ▸ h.1 (keep hp),
       fun hp => dirty.symm ▸ h.2 (hp.imp_left keep)⟩
+
+theorem queue_bound {M : MachineSemantics (platform P m)}
+    (frame : QueueFrame (P := P) (m := m) M) {tr : Trace} (steps : Steps M s tr t)
+    {j : CpuId} {p : List CpuId} (h : QueueBound m s.memorySys j a p) :
+    QueueBound m t.memorySys j a (tr.foldl (outstanding m a) p) := by
+  apply projected_bound _ steps h
+  intro x l y hs
+  exact (frame x l y hs).imp_left fun step => ⟨y, step, rfl⟩
 
 /-- A completed handoff clears even preexisting stores on this CPU.
 Other CPUs need independent evidence. Inactive device queues must start clear. -/
@@ -871,17 +889,26 @@ theorem Handoff.return_drained {M : MachineSemantics (platform P m)}
   have done := local_drain (a := a) (p := [c]) (fun _ => rfl) clean
   exact ⟨bound.1 done, bound.2 (.inl done)⟩
 
+theorem projected_drain {M : MachineSemantics (platform P m)}
+    (frame : QueueProjection (P := P) (m := m) M) {tr : Trace} (steps : Steps M s tr t)
+    (clean : DrainedAt s.memorySys a)
+    (checked : checkDrained m a tr = true) :
+    DrainedAt t.memorySys a := by
+  intro j
+  have bound := projected_bound frame steps (j := j) (a := a) (p := [])
+    ⟨fun _ => (clean j).1, fun _ => (clean j).2⟩
+  simp [checkDrained] at checked
+  rw [checked] at bound
+  exact ⟨bound.1 (by simp), bound.2 (.inl (by simp))⟩
+
 theorem outstanding_sound {M : MachineSemantics (platform P m)}
     (frame : QueueFrame (P := P) (m := m) M) {tr : Trace} (steps : Steps M s tr t)
     (clean : DrainedAt s.memorySys a)
     (checked : checkDrained m a tr = true) :
     DrainedAt t.memorySys a := by
-  intro j
-  have bound := queue_bound frame steps (j := j) (a := a) (p := [])
-    ⟨fun _ => (clean j).1, fun _ => (clean j).2⟩
-  simp [checkDrained] at checked
-  rw [checked] at bound
-  exact ⟨bound.1 (by simp), bound.2 (.inl (by simp))⟩
+  apply projected_drain _ steps clean checked
+  intro a l b hs
+  exact (frame a l b hs).imp_left fun step => ⟨b, step, rfl⟩
 
 theorem irq_frame {l : Label} (hs : Step P m s l t) : t.irq = s.irq :=
   (controller_frame hs).1

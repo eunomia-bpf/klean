@@ -338,6 +338,21 @@ def Frame (ports : Ports P) (M : MachineSemantics (platform P)) : Prop :=
     (t.irq.pending = s.irq.pending ∧ t.irq.inService = s.irq.inService ∧
       t.irq.priority = s.irq.priority ∧ ∀ e, l = .vis e → e.category ≠ .interrupt)
 
+theorem Frame.balanced {M : MachineSemantics (platform P)} (frame : Frame p M)
+    {tr : Trace} (run : Steps M s tr t) (balanced : tr.foldlM (track c) [] = some []) :
+    t.irq.inService c = s.irq.inService c := by
+  refine balanced_projection p ?_ run c balanced
+  intro x l y step
+  rcases frame x l y step with irq | ⟨_, same, _, skip⟩
+  · exact .inl irq
+  refine .inr ⟨same, ?_⟩
+  intro cpu stack
+  cases l with
+  | tau => rfl
+  | vis e =>
+    have ne := skip e rfl
+    cases e <;> first | rfl | exact (ne rfl).elim
+
 /-- Match delivery and return on the same CPU across nested service and
 remote execution. The local trace may never pop the original frame.
 A newly pending request survives return, including a repeated vector. -/
@@ -351,18 +366,7 @@ theorem matched_return {M : MachineSemantics (platform P)} (frame : Frame p M)
     ∀ j, j ≠ c → after.irq.inService j = t.irq.inService j := by
   rcases frame _ _ _ enter with ⟨u, entry, first⟩ | other
   · obtain ⟨_, ⟨_, _, _, ⟨_, _, _, higher⟩, _⟩, _, push⟩ := delivery_requires entry
-    have stack := balanced_projection p (M := M) (by
-      intro x l y step
-      rcases frame x l y step with irq | ⟨_, same, _, skip⟩
-      · exact .inl irq
-      right
-      refine ⟨same, ?_⟩
-      intro cpu stack
-      cases l with
-      | tau => rfl
-      | vis e =>
-        have ne := skip e rfl
-        cases e <;> first | rfl | exact (ne rfl).elim) run c balanced
+    have stack := frame.balanced run balanced
     rcases frame _ _ _ leave with ⟨z, exit, last⟩ | other
     · have pop := return_restores_stack exit
       rw [stack, first, push] at pop

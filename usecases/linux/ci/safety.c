@@ -167,3 +167,30 @@ unsigned configuration(void)
 {
     return RT_BIT + SMP_BIT + BPF_BIT;
 }
+
+extern unsigned char response;
+extern void dma_rmb(void);
+extern unsigned char load_byte(const unsigned char *);
+
+unsigned receive(unsigned ready)
+{
+    unsigned value = 0;
+    _raw_spin_lock(&lock);
+    if (ready) {
+#ifdef BROKEN_DIRECTION
+        dma_wmb();
+#elif !defined(BROKEN_LATE_BARRIER)
+        dma_rmb();
+#endif
+#ifdef BROKEN_RESPONSE
+        value = load_byte(&descriptor);
+#else
+        value = load_byte(&response);
+#endif
+#ifdef BROKEN_LATE_BARRIER
+        dma_rmb();
+#endif
+    }
+    _raw_spin_unlock(&lock);
+    return value;
+}

@@ -255,20 +255,23 @@ private theorem Span.difference_sound {a b : Span} (hx : a.has x) (hy : b.has y)
     simp only [fit, Span.has, Word]; omega
   · trivial
 
-/-- Above the highest differing bit the whole interval shares a prefix.
-Below it an interior value can set bits absent from both endpoints. -/
-def Span.mayOnes (s : Span) : Nat :=
-  if s.lo = s.hi then s.lo
-  else s.lo ||| (2 ^ ((s.lo ^^^ s.hi).log2 + 1) - 1)
+/-- The highest differing bit and everything below it may vary, even
+when both endpoints happen to have a zero at some lower position. -/
+def Span.vary (s : Span) : Nat :=
+  if s.lo = s.hi then 0 else 2 ^ ((s.lo ^^^ s.hi).log2 + 1) - 1
 
-theorem Span.mayOnes_sound {s : Span} (hx : s.has x) : x &&& s.mayOnes = x := by
-  unfold mayOnes
-  split
-  · rename_i eq
-    have same : x = s.lo := Nat.le_antisymm (Nat.le_trans hx.2 (Nat.le_of_eq eq.symm)) hx.1
-    simp [same]
+def Span.mayOnes (s : Span) : Nat := s.lo ||| s.vary
+
+private def clearBits (n mask : Nat) := n ^^^ (n &&& mask)
+
+def Span.mustOnes (s : Span) : Nat := clearBits s.lo s.vary
+
+private theorem Span.fixedBit {s : Span} (hx : s.has x) (i : Nat)
+    (fixed : s.vary.testBit i = false) : x.testBit i = s.lo.testBit i := by
+  by_cases eq : s.lo = s.hi
+  · rw [Nat.le_antisymm (Nat.le_trans hx.2 (Nat.le_of_eq eq.symm)) hx.1]
   let k := (s.lo ^^^ s.hi).log2 + 1
-  change x &&& (s.lo ||| (2^k - 1)) = x
+  have high : k ≤ i := by simpa [vary, eq, k] using fixed
   have ends : s.hi >>> k = s.lo >>> k := by
     have h := Nat.shiftRight_eq_zero (s.lo ^^^ s.hi) k Nat.lt_log2_self
     rw [Nat.shiftRight_xor_distrib] at h
@@ -278,13 +281,78 @@ theorem Span.mayOnes_sound {s : Span} (hx : s.has x) : x &&& s.mayOnes = x := by
     simp only [Nat.shiftRight_eq_div_pow] at ends ⊢
     exact Nat.le_antisymm (Nat.le_trans (Nat.div_le_div_right hx.2) (Nat.le_of_eq ends))
       (Nat.div_le_div_right hx.1)
+  have bit := congrArg (fun n : Nat => n.testBit (i - k)) shared
+  simpa only [Nat.testBit_shiftRight, Nat.add_sub_of_le high] using bit
+
+theorem Span.mayOnes_sound {s : Span} (hx : s.has x) : x &&& s.mayOnes = x := by
   apply Nat.eq_of_testBit_eq
   intro i
-  by_cases low : i < k
-  · simp [low]
-  · have bit := congrArg (fun n : Nat => n.testBit (i - k)) shared
-    simp only [Nat.testBit_shiftRight, Nat.add_sub_of_le (Nat.le_of_not_lt low)] at bit
-    simp [bit, low]
+  cases h : s.vary.testBit i with
+  | true => simp [mayOnes, h]
+  | false => simp [mayOnes, h, fixedBit hx i h]
+
+/-- Keep numeric bounds as well as the result masks. For example, a
+non-power-of-two upper bound can be tighter than the possible-one mask. -/
+def Span.bitAnd (a b : Span) : Span :=
+  ⟨a.mustOnes &&& b.mustOnes, min (min a.hi b.hi) (a.mayOnes &&& b.mayOnes)⟩
+
+def Span.bitOr (a b : Span) : Span :=
+  ⟨max (max a.lo b.lo) (a.mustOnes ||| b.mustOnes), a.mayOnes ||| b.mayOnes⟩
+
+def Span.bitXor (a b : Span) : Span :=
+  let base := a.lo ^^^ b.lo
+  let varying := a.vary ||| b.vary
+  ⟨clearBits base varying, base ||| varying⟩
+
+private theorem Span.mustOnes_sound {s : Span} (hx : s.has x) : x &&& s.mustOnes = s.mustOnes := by
+  apply Nat.eq_of_testBit_eq
+  intro i
+  cases h : s.vary.testBit i with
+  | true => simp [mustOnes, clearBits, h]
+  | false => simp [mustOnes, clearBits, h, fixedBit hx i h]
+
+private theorem Span.bitAnd_sound {a b : Span} (hx : a.has x) (hy : b.has y) :
+    (a.bitAnd b).has (x &&& y) := by
+  have masks : (Constraint.bits (a.mustOnes &&& b.mustOnes) (a.mayOnes &&& b.mayOnes)).has
+      (x &&& y) := by
+    have regroup (u v : Nat) : (x &&& y) &&& (u &&& v) = (x &&& u) &&& (y &&& v) := by
+      ac_rfl
+    constructor
+    · rw [regroup, mustOnes_sound hx, mustOnes_sound hy]
+    · rw [regroup, mayOnes_sound hx, mayOnes_sound hy]
+  have h := Constraint.bounds_sound masks
+  exact ⟨h.1, Nat.le_min.mpr ⟨Nat.le_min.mpr ⟨Nat.le_trans Nat.and_le_left hx.2,
+    Nat.le_trans Nat.and_le_right hy.2⟩, h.2⟩⟩
+
+private theorem Span.bitOr_sound {a b : Span} (hx : a.has x) (hy : b.has y) :
+    (a.bitOr b).has (x ||| y) := by
+  have masks : (Constraint.bits (a.mustOnes ||| b.mustOnes) (a.mayOnes ||| b.mayOnes)).has
+      (x ||| y) := by
+    have combine {u v r t : Nat} (hu : u &&& r = u) (hv : v &&& t = v) :
+        (u ||| v) &&& (r ||| t) = (u ||| v) := by
+      apply Nat.eq_of_testBit_eq
+      intro i
+      have h₁ := congrArg (fun n : Nat => n.testBit i) hu
+      have h₂ := congrArg (fun n : Nat => n.testBit i) hv
+      simp only [Nat.testBit_and, Nat.testBit_or] at h₁ h₂ ⊢
+      grind
+    constructor
+    · rw [Nat.and_comm]
+      exact combine ((Nat.and_comm _ _).trans (mustOnes_sound hx))
+        ((Nat.and_comm _ _).trans (mustOnes_sound hy))
+    · exact combine (mayOnes_sound hx) (mayOnes_sound hy)
+  have h := Constraint.bounds_sound masks
+  exact ⟨Nat.max_le.mpr ⟨Nat.max_le.mpr ⟨Nat.le_trans hx.1 Nat.left_le_or,
+    Nat.le_trans hy.1 Nat.right_le_or⟩, h.1⟩, h.2⟩
+
+private theorem Span.bitXor_sound {a b : Span} (hx : a.has x) (hy : b.has y) :
+    (a.bitXor b).has (x ^^^ y) := by
+  apply Constraint.bounds_sound (c := .bits (a.bitXor b).lo (a.bitXor b).hi)
+  constructor <;> apply Nat.eq_of_testBit_eq <;> intro i
+  all_goals
+    cases ha : a.vary.testBit i <;> cases hb : b.vary.testBit i <;>
+      simp [bitXor, clearBits, ha, hb]
+    simp [fixedBit hx i ha, fixedBit hy i hb]
 
 theorem Span.disjoint {a b : Span} (hx : a.has x) (hy : b.has y)
     (h : a.mayOnes &&& b.mayOnes = 0) : x &&& y = 0 := by
@@ -317,14 +385,15 @@ theorem Span.remainder_sound {a b : Span} (hx : a.has x) (hy : b.has y)
       Nat.le_sub_one_of_lt (Nat.lt_of_lt_of_le lt hy.2)⟩⟩
 
 def binary (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Value :=
-  if op == .and && b.lo == b.hi then
-    some (some (reduce ⟨⟨0, a.hi⟩, [.bits 0 b.hi]⟩).unsigned)
+  if op == .and then some (some (a.bitAnd b))
+  else if op == .xor then some (some (a.bitXor b))
   else if op == .sub && rangeOK .sub fl m a b then
     some (a.difference b m)
   else if op == .add && checkedAdd fl m a b then
     some (some ⟨a.lo + b.lo, a.hi + b.hi⟩)
   else if op == .or && decide (a.mayOnes &&& b.mayOnes = 0 ∧ a.hi + b.hi < 2^m) then
     some (some ⟨a.lo + b.lo, a.hi + b.hi⟩)
+  else if op == .or && !fl.disjoint then some (some (a.bitOr b))
   else if opSafeWide op fl m || shiftOK op fl m b || rangeOK op fl m a b then
     match op with
     | .udiv => some (some (a.quotient b))
@@ -346,16 +415,14 @@ theorem binary_sound (op : BinOp) (fl : Flags) (w x y : Nat) {a b : Span}
   unfold binary
   split
   · rename_i ok
-    have eq : op = .and := by
-      have h := (Bool.and_eq_true_iff.mp ok).1
-      cases op <;> first | rfl | contradiction
+    have eq : op = .and := by cases op <;> first | rfl | contradiction
     subst op
-    have same : b.lo = b.hi := beq_iff_eq.mp (Bool.and_eq_true_iff.mp ok).2
-    have ey : maskU w y = b.hi := Nat.le_antisymm hy.2 (same ▸ hy.1)
-    refine ⟨maskU w x &&& maskU w y, by simp [evalBinary, deferred, evalBinop, maskU], ?_⟩
-    apply ((reduce_exact _ _).mpr ?_).1
-    refine ⟨⟨Nat.zero_le _, Nat.le_trans Nat.and_le_left hx.2⟩, ?_⟩
-    simp [Constraint.has, ey, Nat.and_assoc]
+    exact ⟨_, by simp [evalBinary, deferred, evalBinop, maskU], Span.bitAnd_sound hx hy⟩
+  split
+  · rename_i ok
+    have eq : op = .xor := by cases op <;> first | rfl | contradiction
+    subst op
+    exact ⟨_, by simp [evalBinary, deferred, evalBinop, maskU], Span.bitXor_sound hx hy⟩
   split
   · rename_i ok
     have eq : op = .sub := by
@@ -406,6 +473,14 @@ theorem binary_sound (op : BinOp) (fl : Flags) (w x y : Nat) {a b : Span}
     refine ⟨maskU w x + maskU w y, ?_, Nat.add_le_add hx.1 hy.1, Nat.add_le_add hx.2 hy.2⟩
     unfold maskU at disj lt ⊢
     simp [evalBinary, deferred, evalBinop, disj, ← sum, Nat.mod_eq_of_lt lt]
+  split
+  · rename_i ok
+    have eq : op = .or := by
+      have h := (Bool.and_eq_true_iff.mp ok).1
+      cases op <;> first | rfl | contradiction
+    subst op
+    have plain : fl.disjoint = false := by simpa using (Bool.and_eq_true_iff.mp ok).2
+    exact ⟨_, by simp [evalBinary, deferred, evalBinop, plain, maskU], Span.bitOr_sound hx hy⟩
   split
   · rename_i ok
     have good : evalBinop op fl w x y ≠ none := by

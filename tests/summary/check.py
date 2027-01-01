@@ -5,6 +5,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "solver/flow"))
 import reduced_product as rp
+import bitwise
 import guard_bounds
 import subtraction
 import truncation
@@ -64,8 +65,8 @@ def main():
     assert rp.infer(swap) is None
     reject(swap, proofs["swap"])
     rejected = len(chunks) - 1
-    # With overlap, plain OR still supplies a defined word.
-    assert rp.binary("or", {}, 8, rp.Span(8, 11), rp.Span(8, 8)) == rp.WORD
+    # The shared high bit survives an overlapping plain OR.
+    assert rp.binary("or", {}, 8, rp.Span(8, 11), rp.Span(8, 8)) == rp.Span(8, 11)
     plain = text.replace("or disjoint i8 4, %field", "or i8 4, %field")
     assert plain != text
     for source in (text, plain):
@@ -326,6 +327,7 @@ def calls():
 
 
 if __name__ == "__main__":
+    bitwise.main()
     guard_bounds.main()
     subtraction.main()
     truncation.main()

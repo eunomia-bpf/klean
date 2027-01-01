@@ -78,9 +78,10 @@ assembly records, per-property receipts and the full gap inventory.
 ## Linked bytes
 
 Binary-only replay at bias `0x400000` closed at least one property
-for **626 of 1,840 distinct entries** in a fresh Clang 19.1.7 build.
-The [copy receipts](#copy-receipts-at-runtime-addresses) add two
-entries to the 624 verified on the same file before this change.
+for **748 of 1,840 distinct entries** in a fresh Clang 19.1.7 build.
+The [SIMD stack graphs](#simd-instructions-in-stack-graphs) add 122
+entries to the previous 626, which include the two
+[copy receipts](#copy-receipts-at-runtime-addresses).
 
 The earlier paired sweep measured **624 LinkedBinaryClosed** among 1,840 distinct
 function entry addresses in `.text`, with **501 SSA pairs**. These are
@@ -466,8 +467,19 @@ SIMD support added **128 stack graphs**. Of these, 107 check through
 the outer return and prove callee-saved register restoration. The other
 21 include a syscall cut. Of the new graphs, 37 contain a direct call.
 The largest, `tanh`, has 558 instruction and context pairs.
+Six entries already had a first-transfer proof, so the union gained
+122 distinct addresses.
 
-Replaying these 128 graphs using instruction lengths from LLVM objdump
+The binary-only replay retained all 507 earlier stack graphs. All
+25,281 instruction and context pairs matched LLVM disassembly.
+
+| Property | Earlier graphs | Added with SIMD | Total |
+|---|---:|---:|---:|
+| Stack window through return | 254 | 107 | 361 |
+| Stack window with a syscall cut | 253 | 21 | 274 |
+| Callee-saved registers at outer return | 254 | 107 | 361 |
+
+Replaying the 128 new graphs using instruction lengths from LLVM objdump
 checked all 9,799 instruction and context pairs against the same ELF.
 Its SHA-256 was
 `14c44f8d1245e9b8c857e71de4a00e868e4765f6ab3e3c2cc81b43e7a4ea0a17`.

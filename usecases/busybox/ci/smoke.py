@@ -8,7 +8,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "scripts"))
-from sweep import digest, extract, flow, linked, run, selectors
+from sweep import digest, extract, flow, linked, linked_array, match_dispatch, run, selectors
 
 
 def check(build):
@@ -25,10 +25,16 @@ def check(build):
     assert inventory["functions"] == 4 and inventory["inline_asm"] == 1
     # These replays share only the immutable IR snapshot and executable.
     with ThreadPoolExecutor(2) as pool:
-        graph_job = pool.submit(flow, build, inventory["functions"])
-        selector_job = pool.submit(selectors, build, build)
-        result = linked(build, image, build)
-        graph, selection = graph_job.result(), selector_job.result()
+        # The release sweep additionally pairs every eligible SSA and ELF entry.
+        linked_job = pool.submit(linked, image, build)
+        table_job = pool.submit(linked_array.replay, image, build / "ir", "commands")
+        graph = flow(build, inventory["functions"])
+        selection = selectors(build, build)
+        table = match_dispatch(table_job.result(), graph)
+        result = linked_job.result()
+    assert table["sha256"] == digest(image)
+    assert [t["name"] for t in table["destinations"]] == ["send_byte", "skip_byte"]
+    assert table["tiers"]["ClosedForProperty"] == 2
     site, = graph["indirect_sites"]
     assert site["caller"] == "dispatch" and set(site["targets"]) == {"send_byte", "skip_byte"}
     assert graph["scc"]["read_only"]["after"]["ClosedForProperty"] > 0

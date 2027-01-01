@@ -44,8 +44,10 @@ solver reports, region manifest and range proofs alongside the summary.
 
 For the offline CI check, run `python3 usecases/busybox/ci/smoke.py`.
 It compiles and links a freestanding command table, a syscall wrapper and
-two handlers, then checks the resolved targets, SSA certificates and linked
-system entry. It needs neither release archive.
+two handlers, then checks the resolved targets, SSA certificates, ordered
+ELF slots and linked system entry. It needs neither release archive.
+Run `python3 tests/binary/test_linked_array.py` to check a repeated target
+and rejection of reordered, shortened and misnamed proposals.
 
 ## Measured build
 
@@ -74,7 +76,7 @@ records outside the 148 C translation units. Extraction recovered all
 | Cutpoint StepBound | 676 | 23 | 23 | 23 |
 | Cutpoint Dispatch | 676 | 20 | 20 | 20 |
 | Cutpoint DefinedStores | 676 | 3 | 3 | 3 |
-| Cutpoint AccessOrder | 676 | 4 | 4 | 4 |
+| Cutpoint AccessOrder | 676 | 6 | 6 | 6 |
 | Reduced product, defined selectors | 676 | 28 | 28 | 28 |
 
 `flow scc` found 646 strongly connected components, including 10 recursive
@@ -84,25 +86,52 @@ the eight slots of `applet_main` gave seven distinct targets at
 1,591 call sites across the full graph remained unresolved. The SCC
 properties refer to emitted SSA with symbolic imports. Dispatch and
 the reduced product concern defined branch and switch selectors.
-Physical table binding and the behavior of the selected handler remain open.
+The SSA checks alone leave the pointer values and handler behavior open.
+
+### Initial dispatch table
+
+The sweep reads the ordered LLVM initializer and proposes ELF symbols for
+each slot. `Solver.Certificate.LinkedArray.verified` checks the ELF load map,
+the 64-byte object and the exact names, extents and executable mappings of
+its destinations. For any prior x86 memory, loading an in-bounds slot from
+the initial store gives the corresponding function address.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Initial absolute function slots | 8 | 8 | 8 | 8 |
+
+The `dispatch_table` record in `coverage.json` keeps the ordered destinations
+and matching SCC sites. Slot 2 (zero-based) held `echo_main`. Slots 0 and 6
+both held `ash_main`, giving seven distinct addresses. Matching the SCC
+target set is a separate consistency check. These eight slots do not add
+to `LinkedBinaryClosed`, which counts entry addresses.
+
+The theorem concerns the fixed-address ELF before runtime fixups. The
+table lies in an initially writable load segment. Open obligations include
+pointer preservation across loading and later writes, selection of the
+correct index for a command, and the selected handler's output.
 
 ### Linked ELF
 
 | Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Writes confined to stack pushes through return | 321 | 14 | 14 | 14 |
+| Writes confined below entry RSP through return | 321 | 14 | 14 | 14 |
+| Writes confined below entry RSP up to syscall | 321 | 0 | 0 | 0 |
 | Constant return register | 321 | 2 | 2 | 2 |
 | Fixed direct tail destination | 321 | 11 | 11 | 11 |
 | Constant syscall number at entry | 321 | 0 | 0 | 0 |
-| Direction flag discipline | 321 | 167 | 167 | 167 |
-| Local control flow | 321 | 161 | 161 | 161 |
+| Direction flag discipline | 321 | 168 | 168 | 168 |
+| Local control flow | 321 | 162 | 162 | 162 |
 
 `asm --linked` reported **LinkedBinaryClosed = 24** distinct entry
-addresses across the first four overlapping rows, including 21 entries
-paired with SSA. Eleven of the 14 frame proofs exclude all writes.
-The last two rows independently count sized function ranges. The generic
-`Solver.Binary` replay checks the ELF load map, symbol extent and instruction
-bytes in Lean. The direction property starts with DF clear. Local control
+addresses across the first six overlapping rows. All 24 entries have at
+least one SSA pairing. Eleven of the 14 push-only proofs exclude all writes.
+The stack window checks bound writes below the entry stack pointer and
+include three direct callers. The last two rows independently count sized
+function ranges. The generic `Solver.Binary` replay checks the ELF load map,
+symbol extent and instruction bytes in Lean. The direction property starts
+with DF clear. Local control
 flow checks instruction successors within the range and allowed exits.
 Neither range count contributes to the entry union.
 

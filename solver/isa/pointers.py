@@ -184,7 +184,7 @@ def replay(elf, work, ranges, blocks, digest):
 
     full = [r for r in receipts if "widths" in r]
     bounded = [r for r in receipts if "steps" in r]
-    step_bound = dict(property="At most the recorded instructions to a return or direct jump, "
+    step_bound = dict(property="At most the recorded instructions to a return, direct jump or fault, "
                                "without interference",
                       tiers=tiers(bounded), largest=max((r["steps"] for r in bounded), default=0),
                       targets=len({r["pc"] for r in bounded}))

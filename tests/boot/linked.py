@@ -16,6 +16,12 @@ def check_range_bounds(work):
         "backward": ".Lnear: jmp 2f; 1: ret; 2: xor %eax,%eax; jmp 1b",
         "split": "test %edi,%edi; je 1f; jmp 2f; 1: inc %eax; 2: jmp backward",
         "skip_cycle": "jmp 2f; 1: jmp 1b; 2: ret",
+        "bit_read": "nop; btq %rcx,(%rdi); ret",
+        "bit_branch": "btl %ecx,(%rdi); jc 1f; jmp 2f; 1: ret; 2: ret",
+        "bit_set": "btsq %rcx,(%rdi); ret",
+        "bit_reset": "btrq %rcx,(%rdi); ret",
+        "bit_toggle": "btcq %rcx,(%rdi); ret",
+        "bit_then_store": "btq %rcx,(%rdi); mov %rcx,(%rdi); ret",
         "self_loop": "1: jmp 1b",
         "cycle": "1: test %eax,%eax; je 2f; jmp 1b; 2: ret",
         "unaligned": "jmp 1f+1; 1: movl $1,%eax; ret",
@@ -70,12 +76,44 @@ zero_fill: .zero 1
     rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+    def bit_rows(name):
+        rows = map(json.loads, (out / name).read_text().splitlines())
+        return {r["symbols"][0]: r for r in rows if r["symbols"][0].startswith("bit_")}
+
+    bits = bit_rows("linked.jsonl")
+    assert set(bits) == set(bit_rows("interleaved.jsonl")) == {"bit_read", "bit_branch"}
+    assert not bit_rows("translated.jsonl")
+    for row in bits.values():
+        assert row["steps"] == len(row["widths"]) and "selected_steps" not in row
+    # The last low canonical byte is valid. An index of 8 crosses the boundary.
+    # An index of -1 reads the high bit of the preceding byte.
+    read = bits["bit_read"]
+    prefix, width, _ = read["widths"]
+    insn = list(bytes.fromhex(read["bytes"])[prefix:prefix + width])
+    probe = work / "BitAddress.lean"
+    probe.write_text(f"""import Solver.EndToEnd.LinkedGraph
+open Solver.EndToEnd.LinkedGraph X86
+def probe (offset : Val) : Option (Bool × Val × Bool) := do
+  let bytes : Solver.Isa.Jit.Bytes := {insn}
+  let node ← decodeNode bytes
+  let base : Val := 2^47 - 1
+  let c : Cpu := {{}}
+  let c := (c.setReg .q .rdi base).setReg .q .rcx offset
+  let t := node.run bytes.length {{ c with mem := c.mem.write (base-1) 128 }}
+  return (t.stopped, t.rip, t.flags.cf)
+#guard probe 8 == some (true, 0, false)
+#guard probe 7 == some (false, {width}, false)
+#guard probe (-1) == some (false, {width}, true)
+""")
+    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", probe], cwd=ROOT, check=True)
     report = summary["range_bound"]
-    assert report["tiers"] == dict(Extracted=11, LocallyCertified=3,
-                                   ConditionallyMachineVerified=3, ClosedForProperty=3)
+    assert report["tiers"] == dict(Extracted=17, LocallyCertified=4,
+                                   ConditionallyMachineVerified=4, ClosedForProperty=4)
     rows = [json.loads(line) for line in (out / "range-bounds.jsonl").read_text().splitlines()]
     assert {row["symbols"][0]: row["ranks"] for row in rows} == {
-        "backward": [4, 1, 3, 2], "split": [4, 3, 2, 2, 1], "skip_cycle": [2, 0, 1]}
+        "backward": [4, 1, 3, 2], "split": [4, 3, 2, 2, 1], "skip_cycle": [2, 0, 1],
+        "bit_branch": [4, 3, 2, 1, 1]}
     assert all(row["steps"] == row["ranks"][0] for row in rows)
     # Forge a rank that fails to decrease on the first jump.
     bad = work / "BadRank.lean"

@@ -299,6 +299,7 @@ def replay(elf, work, *, ports_only=False):
             end = "return" if parts[-1] == b"\xc3" else "direct_jump"
             payload = len(parts) - 1 - int(parts[0] == bytes.fromhex("f30f1efa"))
             if not linear:
+                # A memory bit test can stop early even without a conditional jump.
                 end = "conditional_graph"
             counts[end] += 1
             if payload:
@@ -324,7 +325,7 @@ def replay(elf, work, *, ports_only=False):
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
                   range_bound=range_report, conditional_targets=conditional,
-                  property="Sequential memory preservation through first return or direct jump",
+                  property="Sequential memory preservation through first return, direct jump or fault",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
                   tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
@@ -442,7 +443,7 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
     """Bind symbol claims to their executable mapping and symbol-table entry."""
     if bounds:
         module, stem, label = "LinkedRange", "RangeBounds", "rangeBound"
-        prop = "Sequential step bound through internal direct jumps to RET or external JMP"
+        prop = "Sequential step bound through internal direct jumps to RET, external JMP or fault"
     else:
         module, stem, label = "LinkedWritesBound", "Writes", "writes"
         prop = "Sequential data write footprints through return or direct jump"

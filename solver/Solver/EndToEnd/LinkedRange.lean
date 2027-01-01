@@ -27,12 +27,13 @@ def successors (e : Extent) (P : Val → Bool) (next : Val) (a : Node) : Bool :=
 theorem retire {e : Extent} {g : Table} {a : Node} {n : Nat} {c : Cpu}
     (live : c.stopped = false) (ok : a.checkAt g (c.rip + BitVec.ofNat 64 n) = true)
     (P : Val → Bool) (all : successors e P (c.rip + BitVec.ofNat 64 n) a = true)
-    (more : finish e (c.rip + BitVec.ofNat 64 n) a = false) :
+    (more : (finish e (c.rip + BitVec.ofNat 64 n) a || (a.run n c).stopped) = false) :
     (a.run n c).stopped = false ∧ P (a.run n c).rip = true := by
+  obtain ⟨cont, running⟩ := Bool.or_eq_false_iff.mp more
   obtain ⟨ordinary, jump⟩ := Bool.and_eq_true_iff.mp all
   cases h : internal e (c.rip + BitVec.ofNat 64 n) a with
   | none =>
-    exact (Node.retire live ok P ordinary).2 (by simpa [finish, h] using more)
+    exact ⟨running, (Node.retire live ok P ordinary).2 (by simpa [finish, h] using cont) running⟩
   | some dst =>
     rw [h] at jump
     obtain ⟨canon, hit⟩ := Bool.and_eq_true_iff.mp jump
@@ -74,12 +75,14 @@ theorem advance {s t : State p} {l : Label} (ck : checkRanks e g r = true)
   have live := (ready more).1
   have same := (Node.frame live here).1
   have ram' : mirror (a.run b.length (cpu s i)).mem = s.memory := by rw [same, ram]
-  have next (hd : finish e ((cpu s i).rip + BitVec.ofNat 64 b.length) a = false) :=
+  have next (hd : (finish e ((cpu s i).rip + BitVec.ofNat 64 b.length) a ||
+      (a.run b.length (cpu s i)).stopped) = false) :=
     retire live here (lower g r _) (ranks.resolve_left (Nat.ne_of_gt pos)) hd
   simp only [lower, Bool.and_eq_true, decide_eq_true_eq] at next
   refine ⟨?_, ?_, by rw [cpu_install, same], ram', lifted⟩ <;>
     simp only [Ready, LinkedGraph.Good, budget, code_install, cpu_install, ite_eq_right more] <;>
-    cases hd : finish e ((cpu s i).rip + BitVec.ofNat 64 b.length) a
+    cases hd : (finish e ((cpu s i).rip + BitVec.ofNat 64 b.length) a ||
+      (a.run b.length (cpu s i)).stopped)
   · specialize next hd
     exact ⟨⟨rfl, table, by rw [same]; exact windows, fun _ => ⟨next.1, next.2.1⟩⟩,
       fun _ => next.2.2.1⟩

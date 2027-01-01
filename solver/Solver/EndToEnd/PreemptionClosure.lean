@@ -3,9 +3,10 @@ import Solver.EndToEnd.LinkedInterleave
 
 /-! Close a preserving counter summary against a whole loaded function.
 The selected CPU can read any data, including the counter. Graph steps
-stutter on the resource stack until RET. A tail transfer cannot discharge
-the return obligation. Interference can change the word, so at each mixed
-cut the guarantee is relative to the word at that cut. -/
+stutter on the resource stack until a successful RET. A fault leaves the
+stack outstanding. A tail transfer cannot discharge the return obligation.
+Interference can change the word, so at each mixed cut the guarantee
+is relative to the word at that cut. -/
 
 namespace Solver.EndToEnd.PreemptionClosure
 open Solver.Core Solver.Resource Solver.Resource.Shared
@@ -22,7 +23,8 @@ def counter (i : CpuId) (addr : Val) (s : LinkedBlock.State p) : Nat :=
   ((cpu s i).readMem .d addr).toNat
 
 def observe (i : CpuId) (addr : Val) (th : Thread) (s : LinkedBlock.State p) : World :=
-  ⟨counter i addr s, false, [if code s i = [] then [] else th.start.stack]⟩
+  ⟨counter i addr s, false,
+    [if code s i = [] ∧ (cpu s i).stopped = false then [] else th.start.stack]⟩
 
 def returnsOnly (g : Table) : Bool :=
   LinkedGraph.allNodes g fun _ _ a =>
@@ -46,23 +48,33 @@ theorem binding {t : Tree} {th : Thread} {s : LinkedBlock.State p}
     simp only [counter, Cpu.readMem, (LinkedGraph.advance ok step).2.1]
   have control := congrArg (fun x => code x i) run
   simp only [LinkedBlock.code_install] at control
-  cases done : a.done with
-  | false =>
+  have stopped : (cpu v i).stopped = (a.run b.length (cpu u i)).stopped := by
+    rw [run, LinkedBlock.cpu_install]
+  cases halt : (a.run b.length (cpu u i)).stopped with
+  | true =>
     have eq : observe i addr th v = observe i addr th u := by
-      simp [observe, same, control, done]
+      simp [observe, same, stopped, halt, more]
     rw [eq]
     exact .refl _
-  | true =>
-    have only := List.all_eq_true.mp ret _ mem
-    simp only [dec] at only
-    have isRet : a = .scalar .exit := by
-      split at only
-      · rfl
-      · simp [done] at only
-    subst a
-    simp only [observe, same, control, done, ite_true, more, ite_false, Thread.start,
-      initial, silent]
-    exact .tail (.refl _) (.thread [] [] (.ret valid.found valid.first exit))
+  | false =>
+    rw [halt, Bool.or_false] at control
+    have running := stopped.trans halt
+    cases done : a.done with
+    | false =>
+      have eq : observe i addr th v = observe i addr th u := by
+        simp [observe, same, control, done, more]
+      rw [eq]
+      exact .refl _
+    | true =>
+      have only := List.all_eq_true.mp ret _ mem
+      simp only [dec] at only
+      have isRet : a = .scalar .exit := by
+        split at only
+        · rfl
+        · simp [done] at only
+      subst a
+      simp [observe, same, control, done, running, more, Thread.start, initial, silent]
+      exact .tail (.refl _) (.thread [] [] (.ret valid.found valid.first exit))
 
 /-- A checked function whose entry block returns without a resource action. -/
 def accepts (f : Fn) (b : Resource.Block) : Bool :=
@@ -73,7 +85,7 @@ def accepts (f : Fn) (b : Resource.Block) : Bool :=
 contract. Taking the whole word as the frame is always possible. -/
 def Closed (g : Table) (i : CpuId) (s : LinkedBlock.State p) (f : Fn)
     (b : Resource.Block) : Prop :=
-  ∀ (addr : Val) (frame held : Nat), counter i addr s = frame + held →
+  Good g s i ∧ ∀ (addr : Val) (frame held : Nat), counter i addr s = frame + held →
     let th : Thread := ⟨0, f, b, held⟩
     Adequate (machine p i g true) s (observe i addr th) frame th
 
@@ -82,6 +94,7 @@ theorem closed {s : LinkedBlock.State p} {f : Fn} {b : Resource.Block}
     (first : f.blocks[0]? = some b) (ok : accepts f b = true) : Closed g i s f b := by
   simp only [accepts, Bool.and_eq_true, decide_eq_true_eq, List.isEmpty_iff] at ok
   obtain ⟨⟨⟨⟨checked, req⟩, net⟩, silent⟩, exit⟩ := ok
+  refine ⟨good, ?_⟩
   intro addr frame held split th
   have valid : th.Checked (.leaf 0 f) := ⟨rfl, first, by simp [th, req]⟩
   exact adequate checked valid net (binding good live ret valid silent exit addr split)
@@ -91,8 +104,19 @@ or nonzero precondition on the caller. -/
 theorem Closed.balance {s u : LinkedBlock.State p} {f : Fn} {b : Resource.Block}
     (cert : Closed g i s f b) (reach : Reachable (machine p i g true) s u)
     (done : code u i = []) (addr : Val) : counter i addr u = counter i addr s := by
-  obtain ⟨_, _, _, _, returned⟩ := (cert addr (counter i addr s) 0 rfl).owned u reach
-  exact (returned (by simp [observe, done])).2
+  cases halt : (cpu u i).stopped with
+  | false =>
+    obtain ⟨_, _, _, _, returned⟩ := (cert.2 addr (counter i addr s) 0 rfl).owned u reach
+    exact (returned (by simp [observe, done, halt])).2
+  | true =>
+    -- A fault preserves the word by the graph frame, without simulating a return.
+    suffices Good g u i ∧ (cpu u i).mem = (cpu s i).mem by
+      simp only [counter, Cpu.readMem, this.2]
+    refine Reachable.invariant_induction
+      (Inv := fun v => Good g v i ∧ (cpu v i).mem = (cpu s i).mem) ⟨cert.1, rfl⟩ ?_ u reach
+    intro v l w inv step
+    obtain ⟨good, same, _⟩ := LinkedGraph.advance inv.1 step
+    exact ⟨good, same.trans inv.2⟩
 
 /-- The counter guarantee starts at the loaded entry and can also be
 re-established after arbitrary graph-preserving interference. -/

@@ -72,10 +72,12 @@ def forwardTable (g : Table) : Bool := allNodes g Node.forward
 
 theorem Node.ascends {g : Table} {a : Node} {n : Nat} {c : Cpu} {pc : Val}
     (live : c.stopped = false) (ok : a.checkAt g (c.rip + BitVec.ofNat 64 n) = true)
-    (up : a.forward pc (c.rip + BitVec.ofNat 64 n) = true) (more : a.done = false) :
+    (up : a.forward pc (c.rip + BitVec.ofNat 64 n) = true)
+    (more : (a.done || (a.run n c).stopped) = false) :
     pc.toNat < (a.run n c).rip.toNat := by
-  exact of_decide_eq_true (((Node.retire live ok (fun dst => decide (pc.toNat < dst.toNat))
-    up).2 more).2)
+  obtain ⟨cont, running⟩ := Bool.or_eq_false_iff.mp more
+  exact of_decide_eq_true ((Node.retire live ok (fun dst => decide (pc.toNat < dst.toNat))
+    up).2 cont running)
 
 private theorem countP_lt {α : Type} {P Q : α → Bool} {xs : List α} {x : α} (mem : x ∈ xs)
     (imp : ∀ y, Q y = true → P y = true) (hit : P x = true) (miss : Q x = false) :
@@ -107,7 +109,7 @@ theorem remaining_step {s t : State p} {l : Label} (ok : Good g s i)
   have positive : 0 < g.countP fun node => (cpu s i).rip.toNat ≤ node.1.toNat :=
     List.countP_pos_iff.mpr ⟨_, mem, by simp⟩
   simp only [remaining, code_install, cpu_install, ite_eq_right more]
-  cases hd : a.done
+  cases hd : (a.done || (a.run b.length (cpu s i)).stopped)
   · simp only [Bool.false_eq_true, ite_false, ite_eq_right more]
     have above := Node.ascends (ok.2.2.2 more).1 here rises hd
     refine countP_lt mem (fun node le => ?_) (by simp) (by simpa using above)

@@ -2,7 +2,7 @@ import Solver.EndToEnd.LinkedBlock
 
 /-! Sequential write exclusion over linked x86-64 control flow. Both arms
 of each conditional branch must land at checked instruction boundaries.
-Back edges need no unrolling. The invocation ends on RET or direct JMP. -/
+Back edges need no unrolling. The invocation ends on RET, direct JMP or a stopped CPU. -/
 namespace Solver.EndToEnd.LinkedGraph
 open Solver.Core Solver.Isa.Jit X86 Solver.EndToEnd.LinkedBlock
 open Solver.Isa.Jit.Expansion.X64 (fetch)
@@ -27,25 +27,31 @@ theorem boundary_iff {g : Table} {pc : Val} :
 
 inductive Node where
   | scalar (a : Action)
+  /-- A signed bit index can take the byte address outside canonical space.
+  Keep this in the graph even without Jcc: exact-length blocks cannot stop early. -/
+  | bitTest (z : Size) (ea : Ea) (r : GPR)
   | branch (cc : Cc) (disp : Val)
 
 def Node.op : Node → Op
   | .scalar a => a.op
+  | .bitTest z ea r => .bit .bt z (.mem ea) (.reg r)
   | .branch cc d => .jcc cc d
 
 def decodeNode := decodeWith (fun
+  | .bit .bt z (.mem ea) (.reg r false) => some (.bitTest z ea r)
   | .jcc cc d => some (.branch cc d)
   | op => (LinkedBlock.classify op).map Node.scalar) Node.op
 
 /-- Quantify over exactly the continuations inside this invocation. -/
 def Node.successors (P : Val → Bool) (next : Val) : Node → Bool
   | .scalar a => a.terminal || P next
+  | .bitTest .. => P next
   | .branch _ d => P next && P (next + d)
 
 def Node.checkAt (g : Table) (next : Val) (a : Node) : Bool :=
   a.successors (boundary g) next && match a with
-  | .scalar x => !x.op.lockIllegal
   | .branch _ d => canonical (next + d)
+  | x => !x.op.lockIllegal
 
 def allNodes (g : Table) (P : Val → Val → Node → Bool) : Bool :=
   g.all fun (pc, b) => match decodeNode b with
@@ -56,25 +62,47 @@ def checkTable (g : Table) : Bool := allNodes g fun _ => Node.checkAt g
 
 def Node.run (n : Nat) (c : Cpu) : Node → Cpu
   | .scalar a => a.run n c
+  | .bitTest z ea r => X86.step ⟨.bit .bt z (.mem ea) (.reg r), n⟩ c
   | .branch cc d => X86.step ⟨.jcc cc d, n⟩ c
 
 def Node.done : Node → Bool
   | .scalar a => a.terminal
-  | .branch .. => false
+  | _ => false
+
+/-- The shared ISA checks the addressed byte, including the signed offset.
+On a noncanonical address it stops at the faulting instruction. -/
+theorem Node.bitTest_frame (z : Size) (ea : Ea) (r : GPR) (n : Nat) (c : Cpu)
+    (live : c.stopped = false) (legal : (bitTest z ea r).op.lockIllegal = false) :
+    let next := c.rip + BitVec.ofNat 64 n
+    let valid := canonical (bitStringByte c z ea r false next)
+    let t := (bitTest z ea r).run n c
+    t.mem = c.mem ∧ t.stopped = !valid ∧ t.rip = if valid then next else c.rip := by
+  simp only [op] at legal
+  simp only [run, X86.step, live, legal, Bool.false_eq_true, ite_false]
+  cases h : canonical (bitStringByte c z ea r false (c.rip + BitVec.ofNat 64 n))
+  · cases hm : c.ms <;> simp [Cpu.halt, Cpu.stopped, hm]
+  · exact ⟨rfl, live, rfl⟩
 
 theorem Node.retire {g : Table} {a : Node} {n : Nat} {c : Cpu} (live : c.stopped = false)
     (ok : a.checkAt g (c.rip + BitVec.ofNat 64 n) = true) (P : Val → Bool)
     (all : a.successors P (c.rip + BitVec.ofNat 64 n) = true) :
     (a.run n c).mem = c.mem ∧ (a.done = false →
-      (a.run n c).stopped = false ∧ P (a.run n c).rip = true) := by
+      (a.run n c).stopped = false → P (a.run n c).rip = true) := by
   have legal := (Bool.and_eq_true_iff.mp ok).2
   cases a with
   | scalar a =>
-    obtain ⟨same, next⟩ := a.frame n c live (by simpa only [Bool.not_eq_true'] using legal)
-    refine ⟨same, fun more => ?_⟩
+    obtain ⟨same, next⟩ := a.frame n c live (by simpa only [op, Bool.not_eq_true'] using legal)
+    refine ⟨same, fun more _ => ?_⟩
     change a.terminal = false at more
-    obtain ⟨rip, alive⟩ := next more
-    exact ⟨alive, by simpa [successors, run, rip, more] using all⟩
+    obtain ⟨rip, _⟩ := next more
+    simpa [successors, run, rip, more] using all
+  | bitTest z ea r =>
+    obtain ⟨mem, stop, pc⟩ := Node.bitTest_frame z ea r n c live
+      (by simpa only [Bool.not_eq_true'] using legal)
+    refine ⟨mem, fun _ running => ?_⟩
+    rw [stop, Bool.not_eq_false'] at running
+    rw [pc, ite_eq_left running]
+    exact all
   | branch cc d =>
     obtain ⟨fall, taken⟩ := Bool.and_eq_true_iff.mp all
     have canon : canonical (c.rip + BitVec.ofNat 64 n + d) = true := legal
@@ -82,13 +110,13 @@ theorem Node.retire {g : Table} {a : Node} {n : Nat} {c : Cpu} (live : c.stopped
     simp only [run, X86.step, live, lock, Bool.false_eq_true, ite_false]
     split
     · simp only [Cpu.setRipChecked, canon, ite_true]
-      exact ⟨trivial, fun _ => ⟨live, taken⟩⟩
-    · exact ⟨rfl, fun _ => ⟨live, fall⟩⟩
+      exact ⟨trivial, fun _ _ => taken⟩
+    · exact ⟨rfl, fun _ _ => fall⟩
 
 theorem Node.frame {g : Table} {a : Node} {n : Nat} {c : Cpu} (live : c.stopped = false)
     (ok : a.checkAt g (c.rip + BitVec.ofNat 64 n) = true) :
     (a.run n c).mem = c.mem ∧ (a.done = false →
-      (a.run n c).stopped = false ∧ boundary g (a.run n c).rip = true) := by
+      (a.run n c).stopped = false → boundary g (a.run n c).rip = true) := by
   exact Node.retire live ok (boundary g) (Bool.and_eq_true_iff.mp ok).1
 
 variable {p : Platform} {i : CpuId} {g : Table}
@@ -110,7 +138,8 @@ def machine (p : Platform) (i : CpuId) (g : Table) (concrete : Bool)
       match decodeNode (if concrete then fetch (cpu s i).mem (cpu s i).rip b.length else b) with
       | none => True
       | some a => t = install s i (a.run b.length (cpu s i))
-        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a then [] else code s i)
+        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a ||
+          (a.run b.length (cpu s i)).stopped then [] else code s i)
 
 /-- The concrete step selects a checked node at the current RIP. The
 same witness drives the lifted step, memory frame, and progress bound. -/
@@ -120,7 +149,8 @@ theorem checked_step {finish : Val → Node → Bool} {s t : State p} {l : Label
     ∃ b a, ((cpu s i).rip, b) ∈ g ∧ decodeNode b = some a ∧
       a.checkAt g ((cpu s i).rip + BitVec.ofNat 64 b.length) = true ∧
       t = install s i (a.run b.length (cpu s i))
-        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a then [] else code s i) := by
+        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a ||
+          (a.run b.length (cpu s i)).stopped then [] else code s i) := by
   obtain ⟨rfl, more, b, mem, run⟩ := step
   simp only [ite_true, ok.2.2.1 _ _ mem] at run
   refine ⟨⟨rfl, more, b, mem, run⟩, more, ?_⟩
@@ -140,12 +170,21 @@ theorem advance {s t : State p} {l : Label} (ok : Good g s i)
   obtain ⟨same, next⟩ := Node.frame (ready more).1 here
   refine ⟨?_, by rw [cpu_install, same], ?_, lifted⟩
   · simp only [Good, cpu_install, code_install]
-    refine ⟨rfl, ck, by rw [same]; exact bytes, fun ne => next ?_⟩
-    cases hd : a.done
-    · rfl
-    · simp [hd] at ne
+    refine ⟨rfl, ck, by rw [same]; exact bytes, fun ne => ?_⟩
+    split at ne
+    · contradiction
+    next h =>
+      obtain ⟨more, live⟩ := Bool.or_eq_false_iff.mp (Bool.eq_false_iff.mpr h)
+      exact ⟨live, next more live⟩
   · change mirror (a.run b.length (cpu s i)).mem = s.memory
     rw [same, mirrorEq]
+
+/-- A fault closes the invocation even if the faulting RIP is still a boundary. -/
+theorem stopped_no_step {s : State p} (ok : Good g s i) (halt : (cpu s i).stopped = true)
+    (concrete : Bool) (finish : Val → Node → Bool) (l : Label) (t : State p) :
+    ¬ (machine p i g concrete finish).step s l t := by
+  intro step
+  exact Bool.noConfusion (halt.symm.trans (ok.2.2.2 step.2.1).1)
 
 theorem progressWith (finish : Val → Node → Bool) {s : State p} (ok : Good g s i)
     (more : code s i ≠ []) :
@@ -156,7 +195,8 @@ theorem progressWith (finish : Val → Node → Bool) {s : State p} (ok : Good g
   | none => simp [dec] at checked
   | some a =>
     refine ⟨install s i (a.run b.length (cpu s i))
-        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a then [] else code s i),
+        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a ||
+          (a.run b.length (cpu s i)).stopped then [] else code s i),
       rfl, more, b, mem, ?_⟩
     simp only [ite_true, ok.2.2.1 _ _ mem, dec]
 

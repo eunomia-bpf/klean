@@ -399,12 +399,64 @@ theorem Span.productWithin_sound {a b : Span} (hx : a.has x) (hy : b.has y) (w :
     exact ⟨Nat.mul_le_mul hx.1 hy.1, upper⟩
   · trivial
 
+/-- The unsigned endpoints can have different signs. For a negative
+word, shift its complement as an unsigned number and complement back.
+This reverses the choice of count for each negative endpoint. -/
+def Span.ashr (a counts : Span) (w : Nat) : Span :=
+  let top := 2^w - 1
+  let sign := 2^(w-1)
+  ⟨if a.lo < sign then a.lo / 2^counts.hi else top - (top - a.lo) / 2^counts.lo,
+   if a.hi < sign then a.hi / 2^counts.lo else top - (top - a.hi) / 2^counts.hi⟩
+
+private theorem mask_fdiv_neg {d : Nat} (lt : x < 2^w) (pos : 0 < d) :
+    mask w (Int.fdiv ((x : Int) - 2^w) d) = 2^w - 1 - (2^w - 1 - x) / d := by
+  let n := 2^w - 1 - x
+  have p : 0 < (2^w : Nat) := Nat.pow_pos (by decide)
+  have small : n / d < 2^w := Nat.lt_of_le_of_lt (Nat.div_le_self _ _) (by unfold n; omega)
+  have eq : (x : Int) - 2^w = Int.negSucc n := by
+    rw [Int.negSucc_eq, show (2^w : Int) = ↑(2^w : Nat) by simp]
+    unfold n
+    omega
+  have dp := Int.ofNat_lt.mpr pos
+  rw [eq, Int.fdiv_eq_ediv_of_nonneg _ (Int.le_of_lt dp), Int.negSucc_ediv _ dp]
+  change mask w (-((↑n : Int) / ↑d + 1)) = _
+  rw [Int.ofNat_ediv_ofNat, ← Int.negSucc_eq, mask,
+      show (2^w : Int) = ↑(2^w : Nat) by simp, Int.negSucc_emod _ (Int.ofNat_lt.mpr p),
+      Int.emod_eq_of_lt (Int.natCast_nonneg _) (Int.ofNat_lt.mpr small)]
+  change _ = 2^w - 1 - n / d
+  omega
+
+private theorem Span.ashr_sound {a b : Span} (hx : a.has x) (hy : b.has y) (lt : x < 2^w) :
+    (a.ashr b w).has (mask w (Int.fdiv (signedOf w x) (2^y))) := by
+  have pow : (Span.mk (2^b.lo) (2^b.hi)).has (2^y) :=
+    ⟨Nat.pow_le_pow_right (by decide) hy.1, Nat.pow_le_pow_right (by decide) hy.2⟩
+  have pos : 0 < 2^b.lo := Nat.pow_pos (by decide)
+  rw [signedOf, show (2^y : Int) = ↑(2^y : Nat) by simp]
+  split
+  · have small := Nat.lt_of_le_of_lt (Nat.div_le_self x (2^y)) lt
+    rw [Int.fdiv_eq_ediv_of_nonneg _ (Int.natCast_nonneg _), Int.ofNat_ediv_ofNat,
+        Address.mask_of_lt small]
+    have h := quotient_sound hx pow pos
+    have down := Nat.div_le_self x (2^y)
+    have := Nat.div_le_self (2^w - 1 - a.hi) (2^b.hi)
+    simp only [has, quotient, ashr, Word] at *
+    split <;> split <;> omega
+  · rw [mask_fdiv_neg lt (Nat.pow_pos (by decide))]
+    have inv : (Span.mk (2^w - 1 - a.hi) (2^w - 1 - a.lo)).has (2^w - 1 - x) :=
+      ⟨Nat.sub_le_sub_left hx.2 _, Nat.sub_le_sub_left hx.1 _⟩
+    have h := quotient_sound inv pow pos
+    have down := Nat.div_le_self (2^w - 1 - x) (2^y)
+    have := Nat.div_le_self a.lo (2^b.hi)
+    simp only [has, quotient, ashr, Word] at *
+    split <;> split <;> omega
+
 /-- Refine an already defined result. Guard shift counts before computing
 powers, and reverse the count endpoints for unsigned right shifts. -/
 def scaleBound (op : BinOp) (w : Nat) (a b : Span) : Bound :=
   match op with
   | .mul => a.productWithin b w
   | .shl => if b.lo ≤ b.hi ∧ b.hi < w then a.productWithin ⟨2^b.lo, 2^b.hi⟩ w else none
+  | .ashr => if b.lo ≤ b.hi ∧ b.hi < w then some (a.ashr b w) else none
   | .lshr => if b.lo ≤ b.hi ∧ b.hi < w then some ⟨a.lo / 2^b.hi, a.hi / 2^b.lo⟩ else none
   | _ => none
 
@@ -422,6 +474,11 @@ theorem scaleBound_sound {op : BinOp} {fl : Flags} {a b : Span} {z : Word}
     · exact Span.productWithin_sound hx
         ⟨Nat.pow_le_pow_right (by decide : 0 < 2) hy.1,
          Nat.pow_le_pow_right (by decide : 0 < 2) hy.2⟩ w
+    · trivial
+  case ashr =>
+    simp only [scaleBound]
+    split
+    · exact Span.ashr_sound hx hy (Nat.mod_lt _ (Nat.pow_pos (by decide)))
     · trivial
   case lshr =>
     simp only [scaleBound]

@@ -164,7 +164,8 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
       return .bswap sz (reg (op % 8 + b))
     let set := 0x90 ≤ op && op ≤ 0x9f
     let src := if set || op == 0xb6 || op == 0xbe then Size.b
-               else if op == 0xb7 || op == 0xbf then .w else sz
+               else if op == 0xb7 || op == 0xbf then .w
+               else if op == 0xb0 || op == 0xc0 then .b else sz
     let a ← modRM seg rex src ys
     if op == 0xba then
       let kind ← [BitKind.bt, .bts, .btr, .btc][a.digit - 4]?
@@ -186,11 +187,15 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
       guard (sz != .w)
       return .bitcnt (if op == 0xbd then .bsr else .bsf) sz (reg a.r) a.rm
     | 0xaf => return .imulr sz (reg a.r) a.rm none
+    | 0xb0 | 0xb1 | 0xc0 | 0xc1 =>
+      -- The source operand is a `GPR`, which cannot name AH, CH, DH or BH.
+      guard (src != .b || rex != 0 || a.r < 4)
+      return if op < 0xc0 then .cmpxchg src a.rm (reg a.r) else .xadd src a.rm (reg a.r)
     | 0x1f => guard (a.digit == 0); return .nop (some a.rm)
     | _ => none
   let arith := opcode < 0x40
   let byte := (arith && opcode % 2 == 0) ||
-    [0x80, 0x88, 0x8a, 0x84, 0xc6, 0xf6].contains opcode
+    [0x80, 0x86, 0x88, 0x8a, 0x84, 0xc6, 0xf6].contains opcode
   let width := if byte then Size.b else sz
   if arith && (opcode % 8 == 4 || opcode % 8 == 5) then
     return .bin (← binary (opcode / 8)) width (.reg .rax) (.imm (← field (min width.bytes 4) xs))
@@ -228,6 +233,7 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     | 0x63 =>
       guard (sz == .q)
       return .movx .sign .q .d (reg a.r) a.rm
+    | 0x86 | 0x87 => return .xchg width a.rm r
     | 0x88 | 0x89 => return .mov width a.rm r
     | 0x8a | 0x8b => return .mov width r a.rm
     | 0x8d =>
@@ -250,7 +256,19 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
       let k ← binary (opcode / 8)
       return if opcode % 8 < 2 then .bin k width a.rm r else .bin k width r a.rm
 
-private def parse (xs : List Nat) : Option Op := do
+/-- LOCK is kept only on the SDM's lockable forms with a memory destination;
+every other use is #UD and does not decode. -/
+private def locked : Op → Option Op
+  | .bin k z (.mem ea) x => do
+    guard (k != .cmp && k != .test)
+    return .bin k z (.mem {ea with lock := true}) x
+  | .un k z (.mem ea) => some (.un k z (.mem {ea with lock := true}))
+  | .xchg z (.mem ea) x => some (.xchg z (.mem {ea with lock := true}) x)
+  | .xadd z (.mem ea) r => some (.xadd z (.mem {ea with lock := true}) r)
+  | .cmpxchg z (.mem ea) r => some (.cmpxchg z (.mem {ea with lock := true}) r)
+  | _ => none
+
+private def unlocked (xs : List Nat) : Option Op := do
   match xs with
   | [0xf3, 0x0f, 0x1e, 0xfa] => return .endbr64
   | [0x98] => return .cext .cwde
@@ -295,6 +313,14 @@ private def parse (xs : List Nat) : Option Op := do
     return if rep then .repstrop .rep k width else .strop k width
   guard (!rep && !(word && rex ≥ 0x48))
   scalar seg rex op sz args
+
+/-- LOCK may precede or follow the one operand-size or segment prefix. -/
+private def parse : List Nat → Option Op
+  | 0xf0 :: ys => unlocked ys >>= locked
+  | p :: 0xf0 :: ys =>
+    if p == 0x64 || p == 0x65 || p == 0x66 then unlocked (p :: ys) >>= locked
+    else unlocked (p :: 0xf0 :: ys)
+  | xs => unlocked xs
 
 end Decode
 

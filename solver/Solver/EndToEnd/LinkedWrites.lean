@@ -14,14 +14,24 @@ inductive Store where
   | binary (k : BinKind) (src : Operand)
   | unary (k : UnKind)
   | set (cc : Cc)
+  | exchange (r : GPR) (high : Bool)
+  | exchangeAdd (r : GPR)
+  | compareExchange (r : GPR)
 
 def Store.op (z : Size) (ea : Ea) : Store → X86.Op
   | .mov x => .mov z (.mem ea) x
   | .binary k x => .bin k z (.mem ea) x
   | .unary k => .un k z (.mem ea)
   | .set cc => .setcc cc (.mem ea)
+  | .exchange r h => .xchg z (.mem ea) (.reg r h)
+  | .exchangeAdd r => .xadd z (.mem ea) r
+  | .compareExchange r => .cmpxchg z (.mem ea) r
 
-def Store.valid (z : Size) : Store → Bool
+/-- XADD in the ISA model writes its source register before it forms the store
+address, so a source that also addresses the destination is rejected. -/
+def Store.valid (z : Size) (ea : Ea) : Store → Bool
+  | .exchange .. | .compareExchange _ => true
+  | .exchangeAdd r => decide (ea.base ≠ some r ∧ ea.index ≠ some r)
   | .mov x => !x.isMem
   | .binary k x => !x.isMem && decide (k ≠ .cmp ∧ k ≠ .test)
   | .unary _ => true
@@ -48,12 +58,50 @@ def Store.value (w : Store) (z : Size) (ea : Ea) (next : Val) (c : Cpu) : Val :=
   | .unary .neg => Flags.subResult z 0 a
   | .unary .not => Value.trunc z (~~~a)
   | .set cc => if cc.eval c.flags then 1 else 0
+  | .exchange r h => c.getReg z r h
+  | .exchangeAdd r => Flags.addResult z a (c.getReg z r)
+  | .compareExchange r => c.getReg z r
+
+/-- A failed compare leaves the destination unchanged in the ISA model. Its
+address stays in the footprint, which therefore covers a hardware write-back. -/
+def Store.memory (w : Store) (z : Size) (ea : Ea) (next : Val) (c : Cpu) : Mem :=
+  let written := c.mem.writeSize z (ea.addr c next) (w.value z ea next c)
+  match w with
+  | .compareExchange _ =>
+    if Value.trunc z (c.getReg z .rax) == Value.trunc z (c.readOperand z next (.mem ea))
+    then written else c.mem
+  | _ => written
+
+private theorem addr_setReg {ea : Ea} {r : GPR} (base : ea.base ≠ some r)
+    (index : ea.index ≠ some r) (c : Cpu) (z : Size) (v next : Val) :
+    ea.addr (c.setReg z r v) next = ea.addr c next := by
+  have keep (g : GPR) (ne : g ≠ r) : (c.setReg z r v).regs.get g = c.regs.get g :=
+    Regs.get_set_ne _ _ _ _ (Ne.symm ne)
+  have same : ea.offset (c.setReg z r v) next = ea.offset c next := by
+    unfold Ea.offset
+    split
+    · rfl
+    · cases hb : ea.base with
+      | none =>
+        cases hi : ea.index with
+        | none => rfl
+        | some j => simp only [keep j (fun e => index (e ▸ hi))]
+      | some g =>
+        cases hi : ea.index with
+        | none => simp only [keep g (fun e => base (e ▸ hb))]
+        | some j =>
+          simp only [keep g (fun e => base (e ▸ hb)), keep j (fun e => index (e ▸ hi))]
+  unfold Ea.addr
+  rw [same]
+  cases ea.seg with
+  | none => rfl
+  | some g => cases g <;> rfl
 
 theorem Store.step (w : Store) (z : Size) (ea : Ea) (n : Nat) (c : Cpu)
-    (live : c.stopped = false) (ok : w.valid z = true) (legal : (w.op z ea).lockIllegal = false) :
+    (live : c.stopped = false) (ok : w.valid z ea = true) (legal : (w.op z ea).lockIllegal = false) :
     let next := c.rip + BitVec.ofNat 64 n
     let b := X86.step ⟨w.op z ea, n⟩ c
-    b.mem = c.mem.writeSize z (ea.addr c next) (w.value z ea next c) ∧
+    b.mem = w.memory z ea next c ∧
       b.rip = next ∧ b.stopped = false := by
   simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
   cases w with
@@ -71,6 +119,17 @@ theorem Store.step (w : Store) (z : Size) (ea : Ea) (n : Nat) (c : Cpu)
     have hz : z = .b := of_decide_eq_true ok
     subst z
     exact ⟨rfl, rfl, live⟩
+  | exchange r h => exact ⟨rfl, rfl, live⟩
+  | exchangeAdd r =>
+    obtain ⟨base, index⟩ := of_decide_eq_true ok
+    simp only [op, Operand.isImm, Bool.false_eq_true, ite_false]
+    refine ⟨?_, rfl, live⟩
+    show Mem.writeSize c.mem z (ea.addr _ _) _ = _
+    rw [addr_setReg base index]
+    rfl
+  | compareExchange r =>
+    simp only [op, Operand.isImm, Bool.false_eq_true, ite_false, memory]
+    split <;> exact ⟨rfl, rfl, live⟩
 
 inductive Action where
   | scalar (dst : GPR) (s : Scalar)
@@ -94,7 +153,7 @@ def Action.last : Action → Bool
 
 def Action.valid : Action → Bool
   | .scalar _ s => s.valid
-  | .store z _ w => w.valid z
+  | .store z ea w => w.valid z ea
   | _ => true
 
 def classifyOp (op : X86.Op) : Option Action :=
@@ -109,6 +168,9 @@ def classifyOp (op : X86.Op) : Option Action :=
     | .bin k z (.mem ea) x => some (.store z ea (.binary k x))
     | .un k z (.mem ea) => some (.store z ea (.unary k))
     | .setcc cc (.mem ea) => some (.store .b ea (.set cc))
+    | .xchg z (.mem ea) (.reg r h) => some (.store z ea (.exchange r h))
+    | .xadd z (.mem ea) r => some (.store z ea (.exchangeAdd r))
+    | .cmpxchg z (.mem ea) r => some (.store z ea (.compareExchange r))
     | _ => none
 
 abbrev Plan := List (Action × Nat)
@@ -147,7 +209,7 @@ def Action.update (a : Action) (n : Nat) (c : Cpu) : Mem :=
   let next := c.rip + BitVec.ofNat 64 n
   match a with
   | .push z x => c.mem.writeSize z (pushAddress c z) (c.readOperand z next x)
-  | .store z ea w => c.mem.writeSize z (ea.addr c next) (w.value z ea next c)
+  | .store z ea w => w.memory z ea next c
   | _ => c.mem
 
 def Action.run (a : Action) (n : Nat) (c : Cpu) : Cpu := X86.step ⟨a.op, n⟩ c
@@ -173,7 +235,12 @@ theorem Action.frame (a : Action) (n : Nat) (c : Cpu) (live : c.stopped = false)
     refine ⟨⟨same, ?_⟩, fun _ => ⟨rip, ok⟩⟩
     intro q outside
     rw [run, op, same]
-    exact write_frame _ _ _ _ q outside
+    cases w <;> first
+      | exact write_frame _ _ _ _ q outside
+      | (simp only [Store.memory]
+         split
+         · exact write_frame _ _ _ _ q outside
+         · rfl)
   | push z x =>
     simp only [op] at legal
     simp only [Frame, run, X86.step, live, legal, Bool.false_eq_true, ite_false, op]

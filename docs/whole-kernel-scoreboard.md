@@ -24,7 +24,7 @@ inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
-| [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
+| [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 480 | 480 | 480 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
@@ -165,20 +165,25 @@ or destination behavior.
 
 ### Linked scalar store footprints
 
-The same executable yielded **414** straight-line ranges with scalar or
-stack writes through the first RET or direct JMP, 316 ending in RET and 98 in
-a direct JMP. Of these, 381 cover the whole symbol and 33 stop before it ends.
+The same executable yielded **480** straight-line ranges with scalar or
+stack writes through the first RET or direct JMP, 363 ending in RET and 117 in
+a direct JMP. Of these, 446 cover the whole symbol and 34 stop before it ends.
 A shorter receipt records the symbol size as `extent`, and its theorem says
 nothing about the bytes after the transfer.
 
-The 3,177 instructions include 1,012 stores (57 byte, 30 word, 216 doubleword
-and 709 quadword). There are 219 ranges with multiple stores. PUSH reads
+The 3,613 instructions include 1,153 stores (68 byte, 31 word, 273 doubleword
+and 781 quadword). There are 245 ranges with multiple stores. PUSH reads
 its operand before decrementing the stack pointer and writes at the new
 address. A register POP reads the current store without writing memory.
 Arithmetic and logic updates read the destination from the current store.
 ADC and SBB use the incoming carry, and SETcc writes one byte. CMP and TEST
-contribute no writes. Memory-destination POP and LOCK-prefixed updates
-remain outside this check.
+contribute no writes. XCHG, XADD and CMPXCHG with a memory destination are
+included, with or without LOCK where the encoding permits it. A failed compare
+leaves the byte machine's memory unchanged, and its address stays in the
+footprint. XADD is rejected when its source register also forms the address,
+because the ISA model updates that register first. The claim is sequential and
+says nothing about atomicity under interference. Memory-destination POP remains
+outside this check.
 
 [LinkedWrites.replay](../solver/Solver/EndToEnd/LinkedWrites.lean) checks
 the symbol size, executable mapping and every checked byte against the ELF
@@ -818,7 +823,7 @@ receipt SHA-256 is
 The sweep exposes scalar store footprints under `linked.writes`. The
 standalone report uses `writes`. The ordered store widths in `writes.jsonl`
 are checked in `Writes.lean`. The receipt SHA-256 is
-`7632023b9619cf9e1fc42324fe8cb6f04afa77cc0b0f33f494653788c606ab4c`.
+`5f9b3d9644b5f95ad98f081ddbb217a73b1babeb64900fec5f781a4befcdcf9f`.
 
 The port results are in `ports.tiers` and `ports.rejected` under `linked`
 in the sweep. The standalone command writes these fields at the report

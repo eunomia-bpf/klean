@@ -191,14 +191,14 @@ def main():
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
         writes = report["writes"]
-        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=8,
-                                       ConditionallyMachineVerified=8, ClosedForProperty=8)
-        assert writes["store_widths"] == {"1": 7, "2": 4, "4": 5, "8": 7}
+        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=9,
+                                       ConditionallyMachineVerified=9, ClosedForProperty=9)
+        assert writes["store_widths"] == {"1": 7, "2": 4, "4": 7, "8": 7}
         stores = [json.loads(line) for line in (out / "writes.jsonl").read_text().splitlines()]
         assert {r["symbols"][0]: r["stores"] for r in stores} == {
             "write": [8], "multi": [1, 2, 4], "byte_store": [1],
             "arithmetic": [8, 4, 2, 1, 1], "logic": [8, 4, 2, 1, 1, 4, 8],
-            "stack": [8, 1, 2], "stack_mem": [8, 4], "trailing": [8]}
+            "stack": [8, 1, 2], "stack_mem": [8, 4], "trailing": [8], "locked": [4, 4]}
         # Only the prefix through the first return is covered, under the real symbol size.
         tail, = (r for r in stores if "extent" in r)
         assert tail["symbols"] == ["trailing"] and tail["extent"] == tail["size"] + 1

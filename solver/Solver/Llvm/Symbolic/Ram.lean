@@ -446,7 +446,7 @@ theorem target {f : Frame} {dest blk} (found : f.fn.blocks.find? (fun a => a.lab
       (.running ⟨f.fn, blk, f.rt.arrive f.block.label⟩)) (fun tr => post (.tau :: tr)) io) :
     Follow p d io b c fuel s post f dest := ⟨blk, found, tail⟩
 
-private theorem decodeBytes (mem : PhysicalMemory) (pa : PhysAddr) (w : Nat) (x : Nat)
+theorem decodeBytes (mem : PhysicalMemory) (pa : PhysAddr) (w : Nat) (x : Nat)
     (bytes : ∀ i, i < w → (mem (pa.toNat + i).toUInt64).toNat = x / 2^(8*i) % 256) :
     (List.range w).foldl (fun acc i =>
       acc + (mem (pa.toNat + i).toUInt64).toNat * 2^(8*i)) 0 = x % 2^(8*w) := by

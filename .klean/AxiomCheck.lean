@@ -39,6 +39,7 @@ import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
 import Solver.Llvm.Symbolic.Ram
 import Solver.Llvm.Symbolic.Transmit
+import Solver.Llvm.Symbolic.Separation
 import Solver.Llvm.Symbolic.RamLoop
 import Solver.Llvm.Equiv
 import Solver.Llvm.Symbolic.Store
@@ -985,6 +986,17 @@ open Lean
     ``Klean.Llvm.evalVal_of_cval,
     ``Klean.Llvm.evalBinop_of_instrSafe,
     ``Klean.Llvm.applyInstr_binop_safe,
+    ``Klean.Llvm.Symbolic.Separation.writeLE_outside,
+    ``Klean.Llvm.Symbolic.Separation.mark_outside,
+    ``Klean.Llvm.Symbolic.Separation.readResponse_congr,
+    ``Klean.Llvm.Symbolic.Separation.readResponse_write,
+    ``Klean.Llvm.Symbolic.Separation.readResponse_write_self,
+    ``Klean.Llvm.Symbolic.Separation.readResponse_storeAll,
+    ``Klean.Llvm.Symbolic.Separation.readResponse_storeAll_last,
+    ``Klean.Llvm.Symbolic.Separation.store_comm,
+    ``Klean.Llvm.Symbolic.Separation.element_separated,
+    ``Klean.Llvm.Symbolic.Separation.load_response,
+    ``Klean.Llvm.Symbolic.Separation.readResponse_stable,
     ``Klean.Llvm.evalBinop_ne_none_of_opSafeWide,
     ``Klean.Llvm.evalBinop_ne_none_of_binopSafe,
     ``Klean.Llvm.trap_sdiv_intmin,

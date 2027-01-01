@@ -18,6 +18,7 @@ import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
 import Solver.Llvm.Symbolic.Ram
 import Solver.Llvm.Symbolic.Transmit
+import Solver.Llvm.Symbolic.Separation
 import Solver.Llvm.Equiv
 import Solver.Llvm.Symbolic.Store
 import Solver.Llvm.Symbolic.Receive

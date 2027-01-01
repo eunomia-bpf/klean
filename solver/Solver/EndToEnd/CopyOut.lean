@@ -29,7 +29,7 @@ private theorem mapM_congr {α β : Type} {f g : α → Option β} {l : List α}
   | cons x xs ih =>
     simp only [List.mapM_cons, h x (by simp), ih fun y hy => h y (by simp [hy])]
 
-private theorem mapM_total {α β : Type} {f : α → Option β} {l : List α}
+theorem mapM_total {α β : Type} {f : α → Option β} {l : List α}
     (h : ∀ x ∈ l, (f x).isSome) : ∃ ys, l.mapM f = some ys ∧ ys.length = l.length := by
   induction l with
   | nil => exact ⟨[], rfl, rfl⟩

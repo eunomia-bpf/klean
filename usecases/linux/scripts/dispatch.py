@@ -18,12 +18,16 @@ import summary as flow_summary
 
 # Compute only the entry facts needed by selectors or a successor.
 # Lean rechecks each edge and each instruction on the emitted function.
-# External return values stay untracked even when the caller may resume.
+# A selector that needs the result of a non-intrinsic call sets `answered`,
+# which makes the certificate rest on a contract for call results.
+# A needed phi asks each predecessor for its incoming value and is listed in
+# `joins`, which Lean checks on every edge into the block.
 def entry_facts(fn):
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
         return None
     terms = {"br", "cbr", "switch", "ret", "unreachable"}
+    entry = fn.get("entry_slot")
     scalar = {"add", "sub", "mul", "and", "or", "xor", "icmp"}
     shifts = {"shl", "lshr", "ashr"}
     casts = {"ptrtoint", "inttoptr"}
@@ -58,8 +62,9 @@ def entry_facts(fn):
                 or re.fullmatch(r"-?\d+", val) is not None)
 
     blocks_in = {}
+    joins = {label: set() for label in blocks}
     pending = set(blocks)
-    reads = set()
+    reads, answered = set(), False
     while pending:
         label = pending.pop()
         body = blocks[label]
@@ -74,11 +79,29 @@ def entry_facts(fn):
                 continue
             regs.remove(name)
             op = ins["op"]
+            if op == "phi":
+                # The entry block has no incoming edge to establish a value.
+                if label == "entry":
+                    return None
+                joins[label].add(name)
+                for value, source in ins["incoming"]:
+                    # Name the predecessor as the emitter does.
+                    source = "entry" if source == entry else source.removeprefix("%")
+                    wanted = set()
+                    if source not in blocks or not require(wanted, value):
+                        return None
+                    if not wanted.issubset(needed[source]):
+                        needed[source].update(wanted)
+                        pending.add(source)
+                continue
             if op == "load":
                 reads.add(name[1:])
                 continue
-            if op == "phi" and all(not v.startswith("%") and require(regs, v)
-                                   for v, _ in ins["incoming"]):
+            # Mirror Dispatch.answered: intrinsics are effects of the caller.
+            if op == "call" and "checked" not in ins and (
+                    ins.get("indirect") or
+                    not (ins.get("callee") or "llvm.").startswith("llvm.")):
+                answered = True
                 continue
             if op in ("freeze", "alloca"):
                 continue
@@ -134,7 +157,8 @@ def entry_facts(fn):
                 pending.add(pred)
         blocks_in[label] = regs
     return [(label, sorted(n[1:] for n in blocks_in[label]))
-            for label in blocks if blocks_in[label]], sorted(reads)
+            for label in blocks if blocks_in[label]], sorted(reads), answered, [
+                (label, sorted(n[1:] for n in joins[label])) for label in blocks if joins[label]]
 
 
 # Return the emitted definition and its receipt for one proposed function.
@@ -148,7 +172,7 @@ def candidate(unit, fn, returns_twice):
     proof = entry_facts(fn)
     if proof is None:
         return None
-    facts, reads = proof
+    facts, reads, answered, joins = proof
     out = StringIO()
     llvm.emit_lean_fn(out, fn)
     # Keep the complete emitted body, including assembly calls. Only the
@@ -161,31 +185,38 @@ def candidate(unit, fn, returns_twice):
     # Arbitrary returns cover assembly too. Its result is never a word fact.
     returning = any(i["op"] in ("call", "call_asm") and "checked" not in i
                     for _, _, i in llvm.instructions(fn))
+    residual = ["softwareContract"] if reads or answered else []
     return code, dict(unit=unit, name=fn["name"],
                       ssa_sha256=sha256(code.encode()).hexdigest(),
                       blocks=len(fn["blocks"]), branches=counts["cbr"],
                       switches=counts["switch"], incoming=facts, returning=returning,
                       required_loads=reads, assembly_calls=counts["call_asm"],
-                      residual=["softwareContract"] if reads else [])
+                      loads=bool(reads), call_results=answered, joins=joins, residual=residual)
 
 
 def certificates(batch):
     llvm = flow_summary.extract
     chunks = ["import Solver.EndToEnd.Dispatch\n"
               "open Klean.Llvm Solver.EndToEnd.Dispatch\nset_option maxRecDepth 100000\n"]
+    def table(rows):
+        return ", ".join(f"({json.dumps(label)}, {json.dumps(xs)})" for label, xs in rows)
+
     for i, (code, row) in enumerate(batch):
-        facts = ", ".join(f"({json.dumps(label)}, {json.dumps(xs)})"
-                          for label, xs in row["incoming"])
-        reads = "true" if row["residual"] else "false"
+        facts = table(row["incoming"])
+        suffix, joins = (("Joins", f" (joins := [{table(row['joins'])}])") if row["joins"]
+                         else ("", ""))
+        reads = "true" if row["loads"] else "false"
         name = f"Dispatch{i}.fn_{llvm.lean_symbol(row['name'])}"
-        goal, rule = (("VerifiedReturning", "verifiedReturning") if row["returning"]
+        goal, rule = (("VerifiedDefinedCalls", "verifiedDefinedCalls") if row["call_results"]
+                      else ("VerifiedReturning", "verifiedReturning") if row["returning"]
                       else ("Verified", "verified"))
         if row["required_loads"]:
             reads += f' (some {json.dumps(row["required_loads"])})'
-            rule += "Slice"
+            if not suffix:
+                rule += "Slice"
         chunks.append(f"namespace Dispatch{i}\n{code}end Dispatch{i}\n"
                       f"theorem cert_{i} : {goal} {name} {reads} :=\n"
-                      f"  {rule} (facts := [{facts}]) (by decide +kernel)\n")
+                      f"  {rule}{suffix} (facts := [{facts}]){joins} (by decide +kernel)\n")
     return "".join(chunks)
 
 
@@ -230,6 +261,7 @@ def replay(work, build, pack, lock, extract, units):
                 if row["returning"]:
                     totals["returning_proved"] += 1
                     totals["returning_closed"] += not row["residual"]
+                totals["call_results"] += row["call_results"]
                 print(json.dumps(row), file=receipts)
     if pending:
         raise ValueError("incomplete dispatch replay")
@@ -238,6 +270,8 @@ def replay(work, build, pack, lock, extract, units):
                 conditional_theorem="Solver.EndToEnd.Dispatch.verifiedSlice",
                 returning_conditional_theorem="Solver.EndToEnd.Dispatch.verifiedReturningSlice",
                 returning_theorem="Solver.EndToEnd.Dispatch.verifiedReturning",
+                call_results_theorem="Solver.EndToEnd.Dispatch.verifiedDefinedCalls",
+                call_results=totals["call_results"],
                 returning=dict(LocallyCertified=totals["returning_proved"],
                                ClosedForProperty=totals["returning_closed"]),
                 receipts_sha256=sha256(path.read_bytes()).hexdigest(),

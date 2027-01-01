@@ -1963,22 +1963,26 @@ theorem update (h : Valid r a)
     · rw [same m (by simp_all only [ne_eq, Option.some.injEq]; grind)]
       exact h.1 m
 
+/-- Scalar instructions, including internal calls, preserve other registers. -/
+theorem frame (localStep : internal r st.body = true)
+    (run : applyInstr r st.result st.body = some t)
+    (m : String) (ne : st.result ≠ some m) : t.get m = r.get m := by
+  by_cases known : ∀ c, st.body ≠ .call c
+  · exact keep known run ne
+  · obtain ⟨c, eq⟩ := Classical.not_forall.mp known
+    have eq := Classical.not_not.mp eq
+    rw [eq] at run localStep
+    obtain ⟨⟨op, w⟩, parse⟩ := Option.isSome_iff_exists.mp localStep
+    simp [applyInstr, parse, Option.bind_eq_some_iff] at run
+    obtain ⟨_, _, _, _, rfl⟩ := run
+    cases name : st.result with
+    | none => rfl
+    | some n => exact other _ (by grind)
+
 theorem advance_sound (h : Valid r a)
     (localStep : internal r st.body = true)
     (run : applyInstr r st.result st.body = some t) : Valid t (advance a st) := by
-  have unchanged (m : String) (ne : st.result ≠ some m) : t.get m = r.get m := by
-    by_cases known : ∀ c, st.body ≠ .call c
-    · exact keep known run ne
-    · obtain ⟨c, eq⟩ := Classical.not_forall.mp known
-      have eq := Classical.not_not.mp eq
-      rw [eq] at run localStep
-      obtain ⟨⟨op, w⟩, parse⟩ := Option.isSome_iff_exists.mp localStep
-      simp [applyInstr, parse, Option.bind_eq_some_iff] at run
-      obtain ⟨_, _, _, _, rfl⟩ := run
-      cases name : st.result with
-      | none => rfl
-      | some n => exact other _ (by grind)
-  refine ⟨update h unchanged ?_, ?_⟩
+  refine ⟨update h (frame localStep run) ?_, ?_⟩
   · intro m hm
     rw [hm] at run
     exact result h run
@@ -2231,8 +2235,41 @@ structure Cut where
 
 abbrev Cert := List Cut
 
-def edge (cs : Cert) (p l : String) (e : Env) : Bool :=
-  cs.any fun d => d.pred == p && d.label == l && subset e d.regs
+def Cut.accepts (d : Cut) (p l : String) (e : Env) : Bool :=
+  d.pred == p && d.label == l && subset e d.regs
+
+/-- The emitter orders cuts by predecessor and destination. Probe a
+half-open interval, halving it on every miss. Never trust the order or
+the index for soundness: validate the actual row before use. -/
+private def probe (a : Array Cut) (p l : String) : Nat → Nat → Nat → Option Nat
+  | 0, _, _ => none
+  | fuel+1, lo, hi => do
+    guard (lo < hi)
+    let mid := (lo + hi) / 2
+    let d ← a[mid]?
+    match (if d.pred == p then compare d.label l else compare d.pred p) with
+    | .eq => some mid
+    | .lt => probe a p l fuel (mid + 1) hi
+    | .gt => probe a p l fuel lo mid
+
+def edge (a : Array Cut) (p l : String) (e : Env) : Bool :=
+  let hit := (probe a p l a.size 0 a.size).bind (a[·]?)
+  -- Preserve the existential semantics for unordered or duplicate cuts.
+  hit.any (·.accepts p l e) || a.any (·.accepts p l e)
+
+theorem edge_sound {a : Array Cut} {p l : String} (ok : edge a p l e = true) :
+    ∃ d ∈ a, d.accepts p l e = true := by
+  rcases Bool.or_eq_true_iff.mp ok with hit | scan
+  · cases idx : probe a p l a.size 0 a.size with
+    | none => rw [idx] at hit; contradiction
+    | some i =>
+      cases row : a[i]? with
+      | none => simp only [idx, Option.bind_some, row, Option.any_none] at hit; contradiction
+      | some d =>
+        exact ⟨d, Array.mem_of_getElem? row,
+          by simpa only [idx, Option.bind_some, row, Option.any_some] using hit⟩
+  · obtain ⟨i, hi, yes⟩ := Array.any_eq_true.mp scan
+    exact ⟨a[i], Array.mem_iff_getElem.mpr ⟨i, hi, rfl⟩, yes⟩
 
 /-- The proof carries every body it uses. Names only index this table. -/
 structure Row where
@@ -2250,7 +2287,7 @@ def target (table : Table) (name : String) : Option Row :=
 /-- A missing result fact imposes no requirement, even on poison.
 A call crosses two widths: the response word and the destination type. -/
 structure Plan where
-  cuts : Cert
+  cuts : Array Cut
   table : Table := []
   rank : Nat := 0
   post : Value := none
@@ -2262,7 +2299,7 @@ structure Plan where
 def Row.plan (row : Row) (table : Table) : Plan :=
   -- An empty list requests the parameter invariant at every block.
   let shared := if row.cuts.isEmpty then some (row.fn.params.map fun p => (p.1, none)) else none
-  ⟨row.cuts, table, row.rank, row.post, row.fn.ret.bits, shared, row.selectors, false⟩
+  ⟨row.cuts.toArray, table, row.rank, row.post, row.fn.ret.bits, shared, row.selectors, false⟩
 
 def summary (cs : Plan) (name : String) : Value := do
   let row ← target cs.table name
@@ -2332,7 +2369,7 @@ def checkPlan (fn : Fn) (cs : Plan) : Bool :=
 
 variable {fn : Fn} {cs : Plan} {f : Frame} {g : Option Test}
 
-def check (fn : Fn) (cs : Cert) := checkPlan fn { cuts := cs }
+def check (fn : Fn) (cs : Cert) := checkPlan fn { cuts := cs.toArray }
 
 def Inv (fn : Fn) (cs : Plan) : Control → Prop
   | .running f => f.fn = fn ∧ ∃ a g, Valid f.rt a ∧ Implies f.rt g ∧
@@ -2351,11 +2388,15 @@ private theorem enterCut {p l : String} {b : Block}
   case some shared =>
     exact ⟨rfl, ⟨shared, none⟩, none, ⟨subset_sound h go, trivial⟩, trivial,
       List.all_eq_true.mp blocks b (List.mem_of_find?_eq_some found)⟩
-  obtain ⟨d, mem, hit⟩ := List.any_eq_true.mp go
-  simp only [Bool.and_eq_true, beq_iff_eq] at hit
+  obtain ⟨d, mem, hit⟩ := edge_sound go
+  simp only [Cut.accepts, Bool.and_eq_true, beq_iff_eq] at hit
   have regs := subset_sound h hit.2
   have prev : r.phiSource = r := by cases r; simp_all [Rt.phiSource]
-  have body := List.all_eq_true.mp blocks d mem
+  have body : (match fn.blocks.find? (·.label == d.label) with
+      | none => false
+      | some blk => replay cs blk.label blk.term (start d) none blk.body) = true := by
+    obtain ⟨i, hi, rfl⟩ := Array.mem_iff_getElem.mp mem
+    exact Array.all_eq_true.mp blocks i hi
   rw [hit.1.2, found] at body
   exact ⟨rfl, start d, none, ⟨regs, hp.trans hit.1.1.symm, prev.symm ▸ regs⟩, trivial, body⟩
 
@@ -2683,12 +2724,12 @@ private theorem verifiedPlan (ok : checkPlan fn cs = true)
   exact safe required ((represented (fn := fn) (cs := cs) (b := b) (c := c) s).mpr ⟨w, hs⟩)
 
 theorem verified {cs : Cert} (ok : check fn cs = true) : Dispatch.Verified fn false :=
-  verifiedPlan (cs := { cuts := cs }) ok (.inr rfl) rfl
+  verifiedPlan (cs := { cuts := cs.toArray }) ok (.inr rfl) rfl
 
 /-- Caller stores are checked independently of selectors. Calls may return
 poison and change all memory, so no return summary or load premise is used. -/
 def storePlan (cuts : Cert) : Plan :=
-  { cuts, selectors := false, stores := true }
+  { cuts := cuts.toArray, selectors := false, stores := true }
 
 private theorem storeSafe {u : Control} (required : cs.stores = true)
     (h : Inv fn cs u) : DefinedStores.NoPoison u := by

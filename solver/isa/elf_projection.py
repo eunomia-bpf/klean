@@ -400,7 +400,8 @@ def pair(report, work, build):
             stream = StringIO()
             extract.emit_lean_fn(stream, fn)
             definition = stream.getvalue().partition("\ndef asmSites_")[0]
-            if any(op in definition for op in ("Instr.store", "Instr.call", "Instr.extram", "Term.callbr")):
+            if any(op in definition for op in ("Instr.store", "Instr.call", "Instr.extram", "Term.callbr",
+                                                   extract.UNSUPPORTED)):
                 continue
             yield row, unit, name, definition
 

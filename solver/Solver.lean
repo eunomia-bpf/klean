@@ -16,6 +16,7 @@ import Solver.Llvm.Memory
 import Solver.Llvm.Private
 import Solver.Llvm.Semantics
 import Solver.Llvm.Effect
+import Solver.Llvm.Poison
 import Solver.Llvm.Symbolic
 import Solver.Llvm.LoopRefinement
 import Solver.Machine.DMA

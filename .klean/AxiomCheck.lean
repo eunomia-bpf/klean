@@ -129,6 +129,7 @@ import Solver.EndToEnd.PolledRoundtrip
 import Solver.EndToEnd.PostedSplit
 import Solver.EndToEnd.PostedBudget
 import Solver.EndToEnd.PostedBudgetResume
+import Solver.EndToEnd.PostedBudgetCost
 import Solver.EndToEnd.PostedRetry
 import Solver.EndToEnd.PostedRetryReturn
 import Solver.EndToEnd.PostedRoundtrip
@@ -1805,6 +1806,11 @@ run_meta do
     ``Solver.EndToEnd.PostedBudget.attempts_append,
     ``Solver.EndToEnd.PostedBudget.resume,
     ``Solver.EndToEnd.PostedBudget.execute_resume,
+    ``Solver.EndToEnd.PostedBudget.polls_le_iff,
+    ``Solver.EndToEnd.PostedBudget.polls_minimal,
+    ``Solver.EndToEnd.PostedBudget.polls_exhausted,
+    ``Solver.EndToEnd.PostedBudget.replay_cost,
+    ``Solver.EndToEnd.PostedBudget.execute_cost,
     ``Solver.EndToEnd.PostedRetry.flatten,
     ``Solver.EndToEnd.PostedRetry.execute,
     ``Solver.EndToEnd.PostedRetryReturn.sent_append,

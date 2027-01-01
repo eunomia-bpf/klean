@@ -463,8 +463,14 @@ def deferred (op : BinOp) (fl : Flags) (m : Nat) : Scalar → Scalar → Scalar
   | .word x, .word y => ((evalBinop op fl m x y).map Scalar.word).getD .poison
   | _, _ => .poison
 
-/-- A poisoned divisor is immediate UB. An inexact division with a valid
-divisor produces poison, as do invalid shifts and wrap flag violations. -/
+def signedDivision : BinOp → Bool
+  | .sdiv | .srem => true
+  | _ => false
+
+/-- A poisoned divisor is immediate UB, and so is a signed division of a
+poisoned dividend by minus one, since the dividend may stand for the minimum
+signed value. An inexact division with a valid divisor produces poison, as do
+invalid shifts and wrap flag violations. -/
 def evalBinary (op : BinOp) (fl : Flags) (m : Nat) (a b : Scalar) : Option Scalar :=
   match op with
   | .udiv | .sdiv | .urem | .srem =>
@@ -473,7 +479,10 @@ def evalBinary (op : BinOp) (fl : Flags) (m : Nat) (a b : Scalar) : Option Scala
       match evalBinop op fl m x y with
       | some v => some (.word v)
       | none => if (evalBinop op {} m x y).isSome then some .poison else none
-    | _, _ => if (b.concrete.map (maskU m)).getD 0 == 0 then none else some .poison
+    | _, .poison => none
+    | .poison, .word y =>
+      if maskU m y == 0 || (signedDivision op && signedOf m (maskU m y) == -1) then none
+      else some .poison
   | _ => some (deferred op fl m a b)
 
 theorem overflow_is_poison (op : BinOp) (fl : Flags) (w x y : Nat)
@@ -558,7 +567,11 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       | _, _ => return bind .poison
   | .select c ty t f =>
       match ← evalScalar r 1 c with
-      | .poison => return bind .poison
+      | .poison =>
+        -- SSA operands must exist even when the choice between them is poison.
+        let _ ← evalScalar r ty.bits t
+        let _ ← evalScalar r ty.bits f
+        return bind .poison
       | .word cv =>
         -- Keep the choice inside the word for symbolic conditions. A missing
         -- or poisoned unchosen operand must not affect the selected value.

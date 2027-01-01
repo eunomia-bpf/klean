@@ -19,6 +19,7 @@ import Solver.EndToEnd.Flow
 import Solver.EndToEnd.Dispatch
 import Solver.FlowCheck
 import Solver.Machine.DMA
+import Solver.Llvm.Poison
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Llvm.Loop
@@ -827,7 +828,13 @@ open Lean
     ``EDSL.ELF.segment_inside_pages,
     ``EDSL.ELF.install_preserves_existing,
     ``EDSL.WordMath.countInvariant_increment32,
-    ``Klean.Llvm.refines_addFn_drop_nsw]
+    ``Klean.Llvm.refines_addFn_drop_nsw,
+    ``Klean.Llvm.Poison.binary,
+    ``Klean.Llvm.Poison.scalarOp,
+    ``Klean.Llvm.Poison.apply_below,
+    ``Klean.Llvm.Poison.run_below,
+    ``Klean.Llvm.Poison.result_independent,
+    ``Klean.Llvm.Poison.StateBelow.concretize]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} generic solver statements)"

@@ -63,8 +63,11 @@ and rejects changes to the proposed name, symbol indices, relocation site,
 kind, address and size. The fixtures need neither release archive.
 Run `python3 tests/binary/test_linked_array.py` to check a repeated target,
 two imported functions and rejection of reordered, shortened and misnamed
-proposals. The test also checks writes adjacent to either table boundary,
-one-byte overlaps and address wraparound.
+proposals. The test checks adjacent writes and one-byte overlaps at both ends of
+the table and a destination function. It also covers address wraparound
+and a code mapping truncated by one byte. It installs the two imports in
+reverse order with a nonzero load bias, checks both resulting pointers,
+and rejects duplicate, partially overlapping or wrapping slots.
 
 ## Measured build
 
@@ -135,6 +138,7 @@ function relocation sites** against the same 64-byte table. These include
 | Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Dispatch slots preserved across function relocation writes | 8 | 8 | 8 | 8 |
+| Slots fetching the original function bytes after those writes | 8 | 8 | 8 | 8 |
 
 `Solver.Certificate.LinkedArray.preserved` uses the initial array proof
 and the import receipts for the same executable. Lean checks that each
@@ -144,9 +148,19 @@ in-bounds index still loads its original named destination. The sweep saves
 the proof in `imports.proof` and reports the slot count separately under
 `dispatch_table.preservation`. These slots add no linked entry addresses.
 
+The same replay verifies that each function fits inside the executable
+load segment and that all 119 write sites miss its entire extent.
+`Solver.Certificate.LinkedArray.preservedCode` loads the pointer and
+fetches from that address in the same post-write x86 memory. For any
+in-bounds byte range within the selected function, the fetch equals the
+corresponding bytes in the executable. For slot 2 this covers all 184
+bytes of `echo_main`. The `dispatch_table.code_fetch` row counts slots,
+so the two slots sharing a handler count separately.
+
 The proof leaves open whether the loader makes only these writes, how it
 handles the seven imported objects, and whether later execution changes the
-table. Command selection and the selected handler's output also remain open.
+table or code. Command selection and the selected handler's output also
+remain open.
 
 ### Function imports
 
@@ -175,10 +189,26 @@ The definition's section and executable load segment must agree on the
 file offset. The proof relates the declared bytes to initial memory at
 the link address. For six zero-sized symbols it covers only the entry byte.
 
-This checks the two files' section tables and initial load maps. Runtime
-symbol lookup, versioning, interposition, relocation writes, persistence
-of the installed pointers and callee behavior remain open. These rows
-do not contribute to `LinkedBinaryClosed`.
+### Function slots after installation
+
+The combined dispatch replay uses the BusyBox and musl digests in
+[Measured build](#measured-build). It checks the full list of function
+relocations for duplicate sites, partial overlap and address wraparound.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Function slots reading the provider address plus bias after installation | 119 | 119 | 119 | 119 |
+
+`Solver.Certificate.LinkedArray.installed` starts with arbitrary x86 memory
+and a common provider load bias. It writes each listed slot once, in any
+order. In the resulting memory, an eight-byte read at every listed site
+returns that symbol's checked link address plus the bias modulo 2⁶⁴.
+The sweep reports this under `function_relocations.installation` separately
+from the eight dispatch slots and the `LinkedBinaryClosed` entry count.
+
+The theorem describes the specified writes. Runtime symbol lookup,
+versioning, interposition, valid placement of the provider, the loader's
+actual writes, later pointer stability and callee behavior remain open.
 
 ### Linked ELF
 

@@ -224,6 +224,7 @@ def summary(report):
         **{f"Linked {k}": elf["boundary"][k] for k in ("ret", "tail", "syscall")},
         "Initial dispatch slots": report["dispatch_table"]["tiers"],
         "Dispatch slots after function relocations": report["dispatch_table"]["preservation"]["tiers"],
+        "Dispatch code fetch after function relocations": report["dispatch_table"]["code_fetch"]["tiers"],
         **report["sized_ranges"],
     }
     tiers = ("Extracted", "LocallyCertified", "ConditionallyMachineVerified", "ClosedForProperty")

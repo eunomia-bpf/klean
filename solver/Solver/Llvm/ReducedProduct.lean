@@ -452,6 +452,52 @@ def scalarValue (e : Env) (c : Call) : Value := do
   guard (totalScalar op && c.args.all fun v => (read e w v).isSome)
   some none
 
+/-- Join alternatives as full words. In particular, a pointer in a register
+can carry a block above the low 64 bits. -/
+def joinValues : Value → Value → Value
+  | some (some a), some (some b) => some (some ⟨min a.lo b.lo, max a.hi b.hi⟩)
+  | some _, some _ => some none
+  | _, _ => none
+
+private theorem joinValues_sound {x y : Option Scalar} {a b : Value}
+    (hx : satisfies x a) (hy : satisfies y b) :
+    satisfies x (joinValues a b) ∧ satisfies y (joinValues a b) := by
+  match a, b with
+  | none, _ | some none, none | some (some _), none => exact ⟨trivial, trivial⟩
+  | some a, some b =>
+    obtain ⟨u, rfl, hu⟩ := hx
+    obtain ⟨v, rfl, hv⟩ := hy
+    cases a <;> cases b <;> try exact ⟨⟨u, rfl, trivial⟩, ⟨v, rfl, trivial⟩⟩
+    exact ⟨⟨u, rfl, Nat.le_trans (Nat.min_le_left ..) hu.1,
+                    Nat.le_trans hu.2 (Nat.le_max_left ..)⟩,
+           ⟨v, rfl, Nat.le_trans (Nat.min_le_right ..) hv.1,
+                    Nat.le_trans hv.2 (Nat.le_max_right ..)⟩⟩
+
+/-- A proven choice only requires its selected operand to be defined.
+An unknown *defined* condition must cover both alternatives. -/
+def selectValue (cond : Bound) (a b : Value) : Value :=
+  match cond with
+  | some s => if s.hi = 0 then b else if 0 < s.lo then a else joinValues a b
+  | none => joinValues a b
+
+theorem selectValue_sound {cond : Bound} {z : Word} {x y : Option Scalar} {a b : Value}
+    (hc : fit z cond) (hx : satisfies x a) (hy : satisfies y b) :
+    satisfies (if z != 0 then x else y) (selectValue cond a b) := by
+  have both : satisfies (if z != 0 then x else y) (joinValues a b) := by
+    split
+    · exact (joinValues_sound hx hy).1
+    · exact (joinValues_sound hx hy).2
+  cases cond with
+  | none => exact both
+  | some s =>
+    simp only [fit, Span.has, Word] at hc
+    simp only [selectValue]
+    by_cases zero : s.hi = 0
+    · simpa [zero, show z = 0 from Nat.eq_zero_of_le_zero (zero ▸ hc.2)] using hy
+    by_cases pos : 0 < s.lo
+    · simpa [zero, pos, show z ≠ 0 from Nat.ne_of_gt (Nat.lt_of_lt_of_le pos hc.1)] using hx
+    simpa [zero, pos] using both
+
 def inferValue (a : State) : Instr → Value
   | .call c => scalarValue a.regs c
   | .phi ty inc => do
@@ -469,10 +515,8 @@ def inferValue (a : State) : Instr → Value
     let _ ← read a.regs m y
     some (some ⟨0, 1⟩)
   | .select c ty x y => do
-    let _ ← read a.regs 1 c
-    let _ ← read a.regs ty.bits x
-    let _ ← read a.regs ty.bits y
-    some none
+    let cond ← read a.regs 1 c
+    selectValue cond (read a.regs ty.bits x) (read a.regs ty.bits y)
   | .zext fw tw v nneg => do
     let b ← read a.regs fw v
     let s := clip fw b
@@ -483,7 +527,8 @@ def inferValue (a : State) : Instr → Value
     let b ← read a.regs fw v
     some (some (clip tw (some (clip fw b))))
   | .sext fw tw v => (read a.regs fw v).map (signExtend fw tw)
-  | .freeze .. | .alloca .. => some none
+  | .freeze ty v => some ((read a.regs ty.bits v).getD none)
+  | .alloca .. => some none
   | .gep _ base steps =>
     if (read a.regs 64 base).isSome &&
         steps.all (fun s => (read a.regs s.ty.bits s.value).isSome)
@@ -599,14 +644,24 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
       rw [eq] at run
       cases run
       exact bind z ⟨Nat.zero_le _, hz⟩
-    case select =>
-      obtain ⟨_, hc, _, hu, _, hv, rfl⟩ := fact
-      obtain ⟨_, hx, _⟩ := operand h.1 hu
-      obtain ⟨_, hy, _⟩ := operand h.1 hv
-      obtain ⟨_, he, _⟩ := operand h.1 hc
-      simp [applyInstr, hx, hy, he] at run
-      subst t
-      exact bind _ trivial
+    case select c ty x y =>
+      obtain ⟨_, hc, eq⟩ := fact
+      obtain ⟨z, he, hz⟩ := operand h.1 hc
+      have ok := selectValue_sound hz (read_sound h.1 ty.bits x) (read_sound h.1 ty.bits y)
+      rw [eq] at ok
+      obtain ⟨u, chosen, hu⟩ := ok
+      suffices t = r.bindResult (some n) (.word u) by rw [this]; exact bind u hu
+      split at chosen
+      · rename_i nonzero
+        simp at nonzero
+        match hy : evalScalar r ty.bits y with
+        | none | some .poison | some (.word _) =>
+          simpa [applyInstr, he, chosen, hy, nonzero] using run.symm
+      · rename_i zero
+        simp at zero
+        match hx : evalScalar r ty.bits x with
+        | none | some .poison | some (.word _) =>
+          simpa [applyInstr, he, chosen, hx, zero] using run.symm
     case sext =>
       simp only [Option.map_eq_some_iff] at fact
       obtain ⟨_, hu, rfl⟩ := fact
@@ -632,12 +687,21 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
     case freeze ty v =>
       subst b
       by_cases eq : (v == Val.undef) = true
-      · simp [applyInstr, eq] at run
+      · have uv : v = .undef := by cases v <;> first | rfl | contradiction
+        subst v
+        simp [applyInstr, eq] at run
         subst t
         exact bind _ trivial
       · simp [applyInstr, eq, Option.bind_eq_some_iff] at run
-        obtain ⟨x, _, rfl⟩ := run
-        exact bind _ trivial
+        obtain ⟨x, hx, rfl⟩ := run
+        apply bind
+        cases known : read a.regs ty.bits v with
+        | none => trivial
+        | some b =>
+          obtain ⟨u, hu, fitu⟩ := operand h.1 known
+          rw [hx] at hu
+          cases hu
+          exact fitu
     case alloca ty count =>
       subst b
       cases count <;> simp [applyInstr, Option.bind_eq_some_iff] at run

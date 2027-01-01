@@ -23,6 +23,7 @@ import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
 import Solver.Machine.Interrupt.Shadow
+import Solver.Machine.Interrupt.Guard
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
 import Solver.Machine.Memory.Progress
@@ -949,6 +950,9 @@ open Lean
     ``Solver.Machine.Interrupt.Shadow.satisfied,
     ``Solver.Machine.Interrupt.Shadow.transition,
     ``Solver.Machine.Interrupt.Shadow.verified,
+    ``Solver.Machine.Interrupt.Guard.branch_result,
+    ``Solver.Machine.Interrupt.Guard.execute,
+    ``Solver.Machine.Interrupt.Guard.verified,
     ``Solver.Machine.Interrupt.raise_pending,
     ``Solver.Machine.Interrupt.delivery_requires,
     ``Solver.Machine.Interrupt.blocked_raise,

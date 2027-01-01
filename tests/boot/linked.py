@@ -130,7 +130,8 @@ def main():
             "trailing": "movq %rdx, (%rdi); ret; ret",
             "early": "ret; ret",
             "nested": "call read; ret",
-            "flags": "cli; incq %gs:8(%rip); sti; popq %rax; sti; jmp read",
+            "flags": ("cli; incq %gs:8(%rip); bt $3,%rax; jae 1f; sti; popq %rax; "
+                      "1: bt $21,%r13d; jae 2f; sti; 2: jmp read"),
             "special": "cli; hlt; sti; rep movsb; cli; syscall",
             "unfinished": "xorl %eax, %eax",
         }
@@ -341,6 +342,15 @@ def main():
         spans = [json.loads(line) for line in (shadow / "shadow.jsonl").read_text().splitlines()]
         assert [row["op"] for row in spans] == ["cli", "sti", "sti"]
         assert spans[0]["bytes"] == "fa6548ff0508000000" and spans[1]["bytes"] == "fb58"
+        # Both STI sites have ordinary successors. Only the second JAE skips exactly STI.
+        guards = checked["guards"]
+        assert guards["tiers"] == dict(Extracted=2, LocallyCertified=1,
+                                      ConditionallyMachineVerified=1, ClosedForProperty=1)
+        assert guards["open_windows"] == {"branch": 1}
+        guard = json.loads((shadow / "guards.jsonl").read_text())
+        assert (guard["register"], guard["immediate"]) == ("r13d", 21)
+        assert guard["bytes"] == "410fbae5157301" + spans[2]["bytes"]
+        assert int(guard["pc"], 16) + sum(guard["widths"][:2]) == int(spans[2]["pc"], 16)
         bound = json.loads(result)["step_bound"]
         assert bound["tiers"]["Extracted"] == range_count
         assert bound["tiers"]["ClosedForProperty"] == 6 and bound["largest"] == 7

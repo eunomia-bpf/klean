@@ -294,6 +294,15 @@ def main():
         # A prefix has no symbol-bound receipt.
         assert mixed["tiers"] == dict(totals, LocallyCertified=5, ConditionallyMachineVerified=5,
                                       ClosedForProperty=5) and mixed["exits"]["conditional_graph"] == 2
+        # Only straight-line receipts carry a selected-step count.
+        selected = {row["symbols"][0]: row["selected_steps"]
+                    for row in rows if "selected_steps" in row}
+        assert set(selected) == {"alias_read", "early", "transfer", "long_transfer", "select_value"}
+        assert selected["alias_read"] == 4 and selected["transfer"] == 2
+        assert report["selected_step_bound"]["tiers"]["ClosedForProperty"] == 5
+        assert all(f"theorem {row['selected_theorem']} : LinkedBlock.SelectedBounded"
+                   in (out / "LinkedReplay.lean").read_text()
+                   for row in rows if "selected_theorem" in row)
         shared = [json.loads(line) for line in (out / "interleaved.jsonl").read_text().splitlines()]
         assert [r["pc"] for r in shared] == [r["pc"] for r in rows if "extent" not in r]
         for row in shared:

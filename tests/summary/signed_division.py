@@ -8,7 +8,10 @@ unsigned spans at width 32, as in the Lean `Span` representation.
 Covered: masked -1, zero and minimum-signed dividends; zero divisors;
 non-overflowing negative divisors; divisors straddling zero; exact
 division (accepted only through `srem`, since a range guard cannot prove
-divisibility for `sdiv`); and the minimum-by-minus-one overflow.
+divisibility for `sdiv`); the minimum-by-minus-one overflow; and a
+divisor spanning [-2, -1]
+that rejects any dividend interval including INT_MIN but accepts the
+same interval with its lower endpoint raised by one.
 """
 from pathlib import Path
 import sys
@@ -49,6 +52,12 @@ CASES = [
     ("minimum srem -2", "srem", {}, span(SIGN, SIGN), span(u(-2), u(-2)), True),
     ("minimum sdiv 1", "sdiv", {}, span(SIGN, SIGN), span(1, 1), True),
     ("minimum sdiv 0", "sdiv", {}, span(SIGN, SIGN), span(0, 0), False),
+    # Divisor spanning [-2, -1]: INT_MIN in the dividend interval traps
+    # on the -1 endpoint; raising the lower endpoint by one accepts.
+    ("INT_MIN..-100 sdiv -2..-1", "sdiv", {}, span(SIGN, u(-100)), span(u(-2), u(-1)), False),
+    ("INT_MIN..-100 srem -2..-1", "srem", {}, span(SIGN, u(-100)), span(u(-2), u(-1)), False),
+    ("INT_MIN+1..-100 sdiv -2..-1", "sdiv", {}, span(SIGN + 1, u(-100)), span(u(-2), u(-1)), True),
+    ("INT_MIN+1..-100 srem -2..-1", "srem", {}, span(SIGN + 1, u(-100)), span(u(-2), u(-1)), True),
     # Non-overflowing negative divisors over a small positive dividend.
     ("small sdiv -3..-2", "sdiv", {}, span(0, 100), span(u(-3), u(-2)), True),
     ("small srem -3..-2", "srem", {}, span(0, 100), span(u(-3), u(-2)), True),

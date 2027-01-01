@@ -173,14 +173,13 @@ def sweep(root, musl, work, *, trace_echo=False):
     report = dict(release=PIN, musl_release=MUSL, sha256=before, runtime=runtime(image, loader, trace),
                   config=[s for s in (build / ".config").read_text().splitlines() if s.startswith("CONFIG_")],
                   clang=run("clang", "--version", capture_output=True, text=True).stdout.splitlines()[0])
-    report["function_relocations"] = replay_imports(
-        image, loader, work, report["runtime"]["imported_functions"])
     inventory = extract(build, work)
     snapshot = {p: digest(p) for p in (work / "ir").rglob("*.ll")}
     report["llvm"] = inventory | flow(work, inventory["functions"]) | selectors(build, work)
     report["linked"] = linked(image, work, pair_build=build)
     report["LinkedBinaryClosed"] = report["linked"]["LinkedBinaryClosed"]
-    table = linked_array.replay(image, work / "ir", "applet_main")
+    table, report["function_relocations"] = linked_array.replay_with_imports(
+        image, work / "ir", "applet_main", loader, work, report["runtime"]["imported_functions"])
     if (table["sha256"] != before["busybox"] or table["ir_sha256"] not in snapshot.values()
             or len(table["destinations"]) != len(report["runtime"]["applets"])):
         raise ValueError("dispatch inventory disagrees with the build")
@@ -222,6 +221,7 @@ def summary(report):
         "Linked stack to syscall": elf["frame"]["syscall_cut"],
         **{f"Linked {k}": elf["boundary"][k] for k in ("ret", "tail", "syscall")},
         "Initial dispatch slots": report["dispatch_table"]["tiers"],
+        "Dispatch slots after function relocations": report["dispatch_table"]["preservation"]["tiers"],
         **report["sized_ranges"],
     }
     tiers = ("Extracted", "LocallyCertified", "ConditionallyMachineVerified", "ClosedForProperty")

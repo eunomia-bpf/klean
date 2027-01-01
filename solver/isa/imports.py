@@ -97,13 +97,16 @@ def certificate(client, provider, rows):
     return "\n".join(lines) + "\n"
 
 
-def replay(client: Path, provider: Path, work: Path, expected):
+def replay(client: Path, provider: Path, work: Path, expected, *, extend=None):
     before = [p.read_bytes() for p in (client, provider)]
     rows = list(proposals(*before))
     if not rows or {r["name"] for r in rows} != set(expected):
         raise ValueError("relocations do not cover the function import inventory")
     proof = work / "imports.proof"
     code = certificate(client, provider, rows)
+    if extend is not None:
+        preamble, extra = extend(before[0], rows)
+        code = preamble + code + extra
     proof.write_text(code)
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
                    input=code, cwd=ROOT, check=True, text=True)

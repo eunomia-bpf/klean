@@ -60,8 +60,10 @@ ELF slots and linked system entry. A second fixture links a caller
 against a small shared object. It exercises both function relocation kinds
 and rejects changes to the proposed name, symbol indices, relocation site,
 kind, address and size. The fixtures need neither release archive.
-Run `python3 tests/binary/test_linked_array.py` to check a repeated target
-and rejection of reordered, shortened and misnamed proposals.
+Run `python3 tests/binary/test_linked_array.py` to check a repeated target,
+two imported functions and rejection of reordered, shortened and misnamed
+proposals. The test also checks writes adjacent to either table boundary,
+one-byte overlaps and address wraparound.
 
 ## Measured build
 
@@ -120,10 +122,30 @@ both held `ash_main`, giving seven distinct addresses. Matching the SCC
 target set is a separate consistency check. These eight slots do not add
 to `LinkedBinaryClosed`, which counts entry addresses.
 
-The theorem concerns the fixed-address ELF before runtime fixups. The
-table lies in an initially writable load segment. Open obligations include
-pointer preservation across loading and later writes, selection of the
-correct index for a command, and the selected handler's output.
+The table lies in an initially writable load segment. The initial load
+theorem concerns the fixed-address ELF before runtime fixups.
+
+### Dispatch after function relocations
+
+The combined replay on the measured build above checked **119 distinct
+function relocation sites** against the same 64-byte table. These include
+117 `JUMP_SLOT` and two `GLOB_DAT` sites.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Dispatch slots preserved across function relocation writes | 8 | 8 | 8 | 8 |
+
+`Solver.Certificate.LinkedArray.preserved` uses the initial array proof
+and the import receipts for the same executable. Lean checks that each
+eight-byte write fits in the address space and misses the entire table.
+For any sequence of such writes, in any order and with any values, every
+in-bounds index still loads its original named destination. The sweep saves
+the proof in `imports.proof` and reports the slot count separately under
+`dispatch_table.preservation`. These slots add no linked entry addresses.
+
+The proof leaves open whether the loader makes only these writes, how it
+handles the seven imported objects, and whether later execution changes the
+table. Command selection and the selected handler's output also remain open.
 
 ### Function imports
 

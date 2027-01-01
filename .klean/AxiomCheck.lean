@@ -716,6 +716,8 @@ open Lean
     ``Solver.Machine.Bus.read_iff_nondeterministic,
     ``Solver.Machine.Bus.read_iff,
     ``Solver.Machine.Bus.drain_valid,
+    ``Solver.Machine.Bus.drain_append,
+    ``Solver.Machine.Bus.drain_of_flush,
     ``Solver.Machine.DMA.flush_queue,
     ``Klean.Llvm.Effect.Hardware.routed_load,
     ``Klean.Llvm.Effect.Hardware.mmio_read_observed,

@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Replay a whole-build Flow property and account for separate assembly debt."""
+"""Replay whole-build Flow and SSA store properties and account for assembly debt."""
 import argparse
 import fcntl
 import sys
 from collections import Counter
-from hashlib import sha256
+from hashlib import sha1, sha256
+from io import StringIO
 import json
 from pathlib import Path
 from sys import executable
@@ -174,6 +175,123 @@ def machine_replay(work, build, pack, lock):
     return verified
 
 
+def store_sources(fn):
+    """Infer a register invariant backwards from every store, including loop bodies."""
+    extract = flow_summary.extract
+    if not fn["blocks"] or fn["blocks"][0][0] != "entry":
+        return None
+    definitions, work = {}, []
+    counts = Counter()
+    for _, _, ins in extract.instructions(fn):
+        op = ins["op"]
+        counts[op] += 1
+        if op in ("call", "callbr", "call_asm", "invoke", "extram"):
+            return None
+        if ins.get("result"):
+            definitions[ins["result"]] = ins
+        if op == "store":
+            match = re.match(r"store (?:volatile )?(?:i\d+|ptr) ([%@\w.$-]+), ptr ", ins["raw"])
+            if not match or "Val.undef" in extract.emit_insn(ins):
+                return None
+            work.append(match[1])
+    if not work:
+        return None
+    names = set()
+    reads = False
+    while work:
+        v = work.pop()
+        if not v or extract.lean_val(v) in ("Val.undef", "Val.poison"):
+            return None
+        if not v.startswith("%") or v in names:
+            continue
+        names.add(v)
+        ins = definitions.get(v)
+        if ins is None:
+            if v not in fn["pnames"]:
+                return None
+        elif ins["op"] == "load":
+            reads = True
+        elif any(ins.get("flags", {}).values()):
+            return None
+        elif ins["op"] in ("icmp", "and", "or", "xor", "add", "sub", "mul"):
+            work.extend([ins["lhs"], ins["rhs"]])
+        elif ins["op"] == "select":
+            work.extend([ins["cond"], ins["t"], ins["f"]])
+        elif ins["op"] in ("zext", "sext", "trunc"):
+            work.append(ins["v"])
+        elif ins["op"] != "freeze":
+            return None
+    return sorted(v[1:] for v in names), reads, counts
+
+
+def store_replay(work, build, pack, extract, units, lock):
+    """Check exact emitted SSA definitions. Exclude functions without stores."""
+    emitter = flow_summary.extract
+    data = emitter.read_pack(pack)
+    rules = emitter.asm_global_rules(data["asm_globals"]) if "asm_globals" in data else {}
+    pending = extract["function_hashes"].copy()
+    receipts = work / "defined-stores.jsonl"
+
+    def candidates():
+        for unit, path in flow_cache.inputs(work / "ir", build):
+            for fn in emitter.iter_functions(path.read_text(), asm_rules=rules):
+                key = quote(fn["name"], safe="$") + "@" + unit
+                if pending.pop(key, None) != sha1(emitter.canon_fn(fn).encode()).hexdigest()[:16]:
+                    raise ValueError("store replay identity mismatch: " + key)
+                candidate = store_sources(fn)
+                if candidate is None:
+                    continue
+                names, reads, counts = candidate
+                out = StringIO()
+                emitter.emit_lean_fn(out, fn)
+                definition = out.getvalue().partition("\ndef asmSites_")[0]
+                if "Instr.extram " in definition:
+                    continue
+                row = dict(unit=unit, name=fn["name"], blocks=len(fn["blocks"]),
+                           stores=counts["store"], loads=counts["load"], registers=names,
+                           residual=["softwareContract"] if reads else [],
+                           definition_sha256=sha256(definition.encode()).hexdigest())
+                yield row, definition
+
+    header = ("import Solver.EndToEnd.DefinedStores\nopen Klean.Llvm "
+              "Solver.EndToEnd.DefinedStores\n")
+    total = closed = 0
+    with receipts.open("w") as stream, lock.open("a") as guard:
+        for batch in flow_cache.shards(candidates(), 32):
+            code = header
+            for i, (row, definition) in enumerate(batch):
+                name = f'Unit{i}.fn_{emitter.lean_symbol(row["name"])}'
+                reads = "true" if row["residual"] else "false"
+                sources = f'{{ keys := {json.dumps(row["registers"])}, loads := {reads} }}'
+                code += (f"namespace Unit{i}\n{definition}\nend Unit{i}\n"
+                         f"theorem cert_{i} : Verified {name} {sources} :=\n"
+                         "  verified (by decide +kernel)\n")
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            try:
+                flow_cache.run_lean(code, len(batch), flow_cache.MEMORY_MIB)
+            finally:
+                fcntl.flock(guard, fcntl.LOCK_UN)
+            for row, _ in batch:
+                scope = units[row["unit"]]
+                scope["defined"] = scope.get("defined", 0) + 1
+                total += 1
+                if not row["residual"]:
+                    scope["closed"] = scope.get("closed", 0) + 1
+                    closed += 1
+                print(json.dumps(row, sort_keys=True), file=stream)
+    if pending:
+        raise ValueError("missing functions in store replay")
+    return dict(property="no poison shared store by the selected CPU on emitted SSA",
+                unit="function", theorem="Solver.EndToEnd.DefinedStores.verified",
+                tiers=store_tiers(extract["functions_total"], total, closed),
+                defined_load_obligations=total - closed, receipts_sha256=digest(receipts))
+
+
+def store_tiers(total, checked, closed):
+    return dict(local_tiers(total, checked), ConditionallyMachineVerified=checked,
+                ClosedForProperty=closed)
+
+
 def coverage(work, extract, cold, warm, units, verified):
     pending = verified.copy()
     ids, statuses = set(), Counter()
@@ -280,6 +398,8 @@ def scoped_tiers(groups, extract):
                              assembly=local_tiers(sites.total(), sites.total() - sites["PrivAsmTCB"]
                                                  - sites["emptyMemoryClobber"]))
         results[name]["functions"]["ConditionallyMachineVerified"] = data.get("verified", 0)
+        results[name]["defined_stores"] = store_tiers(
+            funcs.total(), data.get("defined", 0), data.get("closed", 0))
         results[name]["callbr_partition"] = callbr_partition(sites, data["later"], data["later_debt"])
     if sum(g["units"] for g in results.values()) != extract["tus_parsed"]:
         raise ValueError("incomplete compilation unit partition")
@@ -379,6 +499,7 @@ def main():
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")
     extract = json.loads((work / "extract.json").read_text())
+    stores = store_replay(work, build, pack, extract, units, args.lock)
     driver = transaction(src, build, work, args.driver_pack.resolve()) if args.driver_pack else None
     asm = json.loads((work / "asm.json").read_text())
     if revision != subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip():
@@ -386,7 +507,7 @@ def main():
     if before != {str(p): digest(p) for p in inputs}:
         raise ValueError("build or rules changed during replay")
     report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
-                  graph_sha256=graph_digest,
+                  graph_sha256=graph_digest, defined_stores=stores,
                   tiers=coverage(work, extract, *runs, units, verified),
                   flow_machine=dict(theorem="Solver.EndToEnd.Flow.verified",
                                     property="block resource balance and exclusions",
@@ -404,6 +525,9 @@ def main():
     for tier, total in report["tiers"].items():
         if sum(scope["functions"][tier] for scope in report["scopes"].values()) != total:
             raise ValueError(f"subsystem function totals disagree for {tier}")
+    for tier, total in stores["tiers"].items():
+        if sum(scope["defined_stores"][tier] for scope in report["scopes"].values()) != total:
+            raise ValueError(f"subsystem store totals disagree for {tier}")
     report["ir"] = check_snapshot(work, original, extract)
     check_partitions(report)
     check_locked(report, extract)

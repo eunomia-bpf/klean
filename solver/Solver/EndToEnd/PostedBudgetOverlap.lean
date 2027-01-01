@@ -1,5 +1,5 @@
 import Solver.Machine.Device.PostedPrefix
-import Solver.EndToEnd.PostedBudgetPair
+import Solver.EndToEnd.PostedBudget
 
 /-! Interleavings of individual posted polls, writes and completions on two devices. -/
 namespace Solver.EndToEnd.PostedBudget

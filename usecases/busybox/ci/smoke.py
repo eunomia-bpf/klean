@@ -42,5 +42,6 @@ def check(build):
 
 
 if __name__ == "__main__":
+    run(sys.executable, HERE / "test_runtime.py")
     with tempfile.TemporaryDirectory() as tmp:
         check(Path(tmp).resolve())

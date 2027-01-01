@@ -22,9 +22,12 @@ make -C "$targets/musl-1.2.5/build" lib/crt1.o lib/crti.o lib/crtn.o
 python3 usecases/busybox/scripts/sweep.py --target-dir "$targets/busybox"
 ```
 
-Use `--musl-dir DIR` if musl is elsewhere. The sweep fetches the archive
-in [busybox-pin.json](busybox-pin.json) if absent and compares both source
-trees to their archives. It starts with `allnoconfig`, enables the multi-call
+Use `--musl-dir DIR` if musl is elsewhere. The sweep checks the SHA-256 of
+each downloaded or cached release before unpacking it or comparing it to
+an existing source tree. The [BusyBox pin](busybox-pin.json) uses the
+[upstream checksum](https://busybox.net/downloads/busybox-1.37.0.tar.bz2.sha256).
+The [musl pin](../musl/musl-pin.json) also applies to the headers used here.
+The build starts with `allnoconfig`, enables the multi-call
 executable and applets, and runs `oldconfig`. Clang uses musl headers and
 startup objects. The sole shared dependency is `libc.so`. To run the
 executable independently, use the same loader explicitly.
@@ -33,6 +36,14 @@ executable independently, use the same loader explicitly.
 "$targets/musl-1.2.5/build/lib/libc.so" "$targets/busybox/build/busybox" --list
 "$targets/musl-1.2.5/build/lib/libc.so" "$targets/busybox/build/busybox" echo hello world
 ```
+
+On hosts that allow tracing, add `--trace-echo` to the sweep command.
+This runs the same echo invocation under `strace` and saves `echo.strace`.
+Among `write`, `writev`, `exit` and `exit_group`, the smoke expects one
+successful 12-byte write to fd 1 matching the captured stdout, followed
+by `exit_group(0)`. It also checks the process status and empty stderr.
+The report records those two lines in `runtime.echo_syscalls` or `null`
+when tracing is off. These host observations add no proof coverage.
 
 `build/busybox` points to the unstripped ELF64 executable. The compilation
 database in `build/` comes from Kbuild's recorded target commands. The

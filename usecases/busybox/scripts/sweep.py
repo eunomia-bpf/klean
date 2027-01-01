@@ -30,7 +30,17 @@ def dynamic_symbols(path, imported):
             and (cols[6] == "UND") == imported}
 
 
-def runtime(image, loader):
+def check_echo_trace(trace, stdout):
+    # With -xx every byte is hex escaped and -a 0 disables column padding.
+    payload = "".join(f"\\x{byte:02x}" for byte in stdout)
+    write = f'write(1, "{payload}", {len(stdout)}) = {len(stdout)}'
+    calls = trace.read_text().splitlines()
+    if calls != [write, "exit_group(0) = ?"]:
+        raise ValueError(f"unexpected echo syscall trace in {trace}")
+    return calls
+
+
+def runtime(image, loader, trace=None):
     dynamic = run("readelf", "-Wd", image, capture_output=True, text=True).stdout
     needed = [line.split("[")[1].split("]")[0] for line in dynamic.splitlines() if "(NEEDED)" in line]
     imports = dynamic_symbols(image, True)
@@ -40,10 +50,15 @@ def runtime(image, loader):
     # Invoke this precise loader even on hosts without a system musl install.
     env = {k: v for k, v in os.environ.items() if not k.startswith("LD_")}
     applets = run(loader, image, "--list", env=env, capture_output=True, text=True).stdout.splitlines()
-    echo = run(loader, image, "echo", "hello", "world", env=env, capture_output=True)
+    prefix = []
+    if trace is not None:
+        prefix = ["strace", "-qq", "-a", "0", "-xx", "-s", "64",
+                  "-e", "trace=write,writev,exit,exit_group", "-o", trace, "--"]
+    echo = run(*prefix, loader, image, "echo", "hello", "world", env=env, capture_output=True)
     if echo.stdout != b"hello world\n" or echo.stderr:
         raise ValueError("unexpected echo output")
     return dict(applets=applets, echo_stdout=echo.stdout.decode(),
+                echo_syscalls=check_echo_trace(trace, echo.stdout) if trace is not None else None,
                 musl_version=MUSL["version"], needed=needed,
                 imported_functions=sorted(k for k, v in imports.items() if v == "FUNC"),
                 other_imports={k: v for k, v in imports.items() if v != "FUNC"})
@@ -131,12 +146,13 @@ def ranges(image, work):
     return result
 
 
-def sweep(root, musl, work):
+def sweep(root, musl, work, *, trace_echo=False):
     build, image, loader = build_target(root, musl, work)
     inputs = [image, loader, build / ".config", build / "compile_commands.json",
               build / "busybox_unstripped.map"]
     before = {p.name: digest(p) for p in inputs}
-    report = dict(release=PIN, sha256=before, runtime=runtime(image, loader),
+    trace = work / "echo.strace" if trace_echo else None
+    report = dict(release=PIN, musl_release=MUSL, sha256=before, runtime=runtime(image, loader, trace),
                   config=[s for s in (build / ".config").read_text().splitlines() if s.startswith("CONFIG_")],
                   clang=run("clang", "--version", capture_output=True, text=True).stdout.splitlines()[0])
     inventory = extract(build, work)
@@ -168,6 +184,8 @@ def summary(report):
     print("Imported musl functions", len(report["runtime"]["imported_functions"]))
     print("Applets", *report["runtime"]["applets"])
     print("Echo stdout", repr(report["runtime"]["echo_stdout"]))
+    for call in report["runtime"]["echo_syscalls"] or []:
+        print("Observed on host", call)
     properties = {
         "SCC ReadOnly": llvm["scc"]["read_only"]["after"],
         "SCC StepBound": llvm["scc"]["step_bound"]["after"],
@@ -190,6 +208,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--target-dir", type=Path, required=True)
     ap.add_argument("--musl-dir", type=Path, help="defaults to the sibling musl-1.2.5 directory")
+    ap.add_argument("--trace-echo", action="store_true",
+                    help="check the host echo write and exit_group calls with strace")
     args = ap.parse_args()
     root = args.target_dir.resolve()
     musl = (args.musl_dir or root.parent / ("musl-" + MUSL["version"])).resolve()
@@ -198,7 +218,7 @@ def main():
     root.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(prefix="run-", dir=root))
     print("Report directory", work, flush=True)
-    summary(sweep(root, musl, work))
+    summary(sweep(root, musl, work, trace_echo=args.trace_echo))
 
 
 if __name__ == "__main__":

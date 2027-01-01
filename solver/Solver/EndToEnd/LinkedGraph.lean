@@ -100,23 +100,27 @@ def Good (g : Table) (s : State p) (i : CpuId) : Prop :=
   (code s i ≠ [] → c.stopped = false ∧ boundary g c.rip = true)
 
 /-- Concrete execution gets only the span width at RIP. Decode failure
-permits arbitrary changes. The graph uses the fixed bytes at that node. -/
-def machine (p : Platform) (i : CpuId) (g : Table) (concrete : Bool) :
+permits arbitrary changes. The graph uses the fixed bytes at that node.
+The exit policy sees the sequential next address and the decoded node. -/
+def machine (p : Platform) (i : CpuId) (g : Table) (concrete : Bool)
+    (finish : Val → Node → Bool := fun _ => Node.done) :
     MachineSemantics (platform p) where
   step s l t := l = .tau ∧ code s i ≠ [] ∧
     ∃ b, ((cpu s i).rip, b) ∈ g ∧
       match decodeNode (if concrete then fetch (cpu s i).mem (cpu s i).rip b.length else b) with
       | none => True
-      | some a => t = install s i (a.run b.length (cpu s i)) (if a.done then [] else code s i)
+      | some a => t = install s i (a.run b.length (cpu s i))
+        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a then [] else code s i)
 
 /-- The concrete step selects a checked node at the current RIP. The
 same witness drives the lifted step, memory frame, and progress bound. -/
-theorem checked_step {s t : State p} {l : Label} (ok : Good g s i)
-    (step : (machine p i g true).step s l t) :
-    (machine p i g false).step s l t ∧ code s i ≠ [] ∧
+theorem checked_step {finish : Val → Node → Bool} {s t : State p} {l : Label} (ok : Good g s i)
+    (step : (machine p i g true finish).step s l t) :
+    (machine p i g false finish).step s l t ∧ code s i ≠ [] ∧
     ∃ b a, ((cpu s i).rip, b) ∈ g ∧ decodeNode b = some a ∧
       a.checkAt g ((cpu s i).rip + BitVec.ofNat 64 b.length) = true ∧
-      t = install s i (a.run b.length (cpu s i)) (if a.done then [] else code s i) := by
+      t = install s i (a.run b.length (cpu s i))
+        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a then [] else code s i) := by
   obtain ⟨rfl, more, b, mem, run⟩ := step
   simp only [ite_true, ok.2.2.1 _ _ mem] at run
   refine ⟨⟨rfl, more, b, mem, run⟩, more, ?_⟩
@@ -143,16 +147,22 @@ theorem advance {s t : State p} {l : Label} (ok : Good g s i)
   · change mirror (a.run b.length (cpu s i)).mem = s.memory
     rw [same, mirrorEq]
 
-theorem progress {s : State p} (ok : Good g s i) (more : code s i ≠ []) :
-    ∃ t, (machine p i g true).step s .tau t := by
+theorem progressWith (finish : Val → Node → Bool) {s : State p} (ok : Good g s i)
+    (more : code s i ≠ []) :
+    ∃ t, (machine p i g true finish).step s .tau t := by
   obtain ⟨b, mem⟩ := boundary_iff.mp (ok.2.2.2 more).2
   have checked := List.all_eq_true.mp ok.2.1 _ mem
   cases dec : decodeNode b with
   | none => simp [dec] at checked
   | some a =>
-    refine ⟨install s i (a.run b.length (cpu s i)) (if a.done then [] else code s i),
+    refine ⟨install s i (a.run b.length (cpu s i))
+        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a then [] else code s i),
       rfl, more, b, mem, ?_⟩
     simp only [ite_true, ok.2.2.1 _ _ mem, dec]
+
+theorem progress {s : State p} (ok : Good g s i) (more : code s i ≠ []) :
+    ∃ t, (machine p i g true).step s .tau t :=
+  progressWith (fun _ => Node.done) ok more
 
 def simulation (p : Platform) (i : CpuId) (g : Table) :
     ForwardSim (machine p i g true) (machine p i g false) some where

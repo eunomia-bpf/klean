@@ -52,6 +52,8 @@ def replay(cases, counts, asm, lock, cache):
                     raise ValueError("instruction mismatch")
                 if case.test_byte and record.get("condition") != case.test_byte[1]:
                     raise ValueError("TEST condition mismatch")
+                if case.cmpxchg_size and record.get("machine_lemma") != "Solver.Certificate.LockCmpxchg.replay":
+                    raise ValueError("CMPXCHG receipt mismatch")
             elif record["word"] != f"0x{int.from_bytes(data, 'little'):08x}":
                 raise ValueError("instruction word mismatch")
             direct[name] = counts[name]

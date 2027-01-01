@@ -10,9 +10,43 @@ ROOT = Path(__file__).resolve().parents[2]
 SOLVE = ROOT / ".lake/build/bin/klean-solve"
 
 
+def check_range_bounds(work):
+    source, elf, out = work / "jumps.S", work / "jumps", work / "bounds"
+    cases = {
+        "backward": "jmp 2f; 1: ret; 2: xor %eax,%eax; jmp 1b",
+        "split": "test %edi,%edi; je 1f; jmp 2f; 1: inc %eax; 2: jmp backward",
+        "skip_cycle": "jmp 2f; 1: jmp 1b; 2: ret",
+        "self_loop": "1: jmp 1b",
+        "cycle": "1: test %eax,%eax; je 2f; jmp 1b; 2: ret",
+        "unaligned": "jmp 1f+1; 1: movl $1,%eax; ret",
+    }
+    source.write_text(".text\n.globl backward\n" + "".join(
+        f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
+        for name, body in cases.items()))
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,backward", source, "-o", elf],
+                   check=True)
+    result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
+                                     cwd=ROOT, text=True)
+    report = json.loads(result)["range_bound"]
+    assert report["tiers"] == dict(Extracted=6, LocallyCertified=3,
+                                   ConditionallyMachineVerified=3, ClosedForProperty=3)
+    rows = [json.loads(line) for line in (out / "range-bounds.jsonl").read_text().splitlines()]
+    assert {row["symbols"][0]: row["ranks"] for row in rows} == {
+        "backward": [4, 1, 3, 2], "split": [4, 3, 2, 2, 1], "skip_cycle": [2, 0, 1]}
+    assert all(row["steps"] == row["ranks"][0] for row in rows)
+    # Forge a rank that fails to decrease on the first jump.
+    bad = work / "BadRank.lean"
+    proof = (out / "RangeBounds.lean").read_text()
+    bad.write_text(proof.replace("[4, 1, 3, 2], 4", "[4, 1, 4, 2], 4"))
+    rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        check_range_bounds(work)
         elf = work / "image"
         source = work / "ranges.S"
         transfers = []
@@ -46,6 +80,9 @@ def main():
             "write": "movq %rax, 8(%rdi); ret",
             "multi": ("movb $1, (%rsi); movw %ax, 2(%rsi,%rdi,2); "
                       "movl %eax, (%rsi); jmp read"),
+            "stack": "pushq %rsp; movb $1, (%rsp); pushw %ax; popw %dx; popq %rsp; ret",
+            "stack_mem": "pushq (%rsp); popq %r9; movl %r9d, (%rdi); jmp read",
+            "pop_mem": "pushq %rax; popq (%rsp); ret",
             "truncated": "movq %rdx, (%rdi)",
             "trailing": "movq %rdx, (%rdi); ret; ret",
             "early": "ret; ret",
@@ -110,13 +147,17 @@ def main():
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
         writes = report["writes"]
-        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=5,
-                                       ConditionallyMachineVerified=5, ClosedForProperty=5)
-        assert writes["store_widths"] == {"1": 6, "2": 3, "4": 4, "8": 4}
+        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=8,
+                                       ConditionallyMachineVerified=8, ClosedForProperty=8)
+        assert writes["store_widths"] == {"1": 7, "2": 4, "4": 5, "8": 7}
         stores = [json.loads(line) for line in (out / "writes.jsonl").read_text().splitlines()]
         assert {r["symbols"][0]: r["stores"] for r in stores} == {
             "write": [8], "multi": [1, 2, 4], "byte_store": [1],
-            "arithmetic": [8, 4, 2, 1, 1], "logic": [8, 4, 2, 1, 1, 4, 8]}
+            "arithmetic": [8, 4, 2, 1, 1], "logic": [8, 4, 2, 1, 1, 4, 8],
+            "stack": [8, 1, 2], "stack_mem": [8, 4], "trailing": [8]}
+        # Only the prefix through the first return is covered, under the real symbol size.
+        tail, = (r for r in stores if "extent" in r)
+        assert tail["symbols"] == ["trailing"] and tail["extent"] == tail["size"] + 1
         # A same-size change to the store displacement invalidates the original proof.
         off = next(r["offset"] for r in stores if r["symbols"] == ["write"])
         modified = image.copy()
@@ -134,7 +175,7 @@ def main():
         other = next(r for r in stores if r["symbols"] == ["multi"])
         assert marked["symbol"] != other["symbol"] and marked["stores"] == [8]
 
-        def row_claim(row, *, stores=None, symbol=None):
+        def row_claim(row, *, stores=None, symbol=None, extent=None):
             raw = bytes.fromhex(row["bytes"])
             body, pos = [], 0
             for width in row["widths"]:
@@ -142,17 +183,20 @@ def main():
                 pos += width
             assert pos == len(raw)
             claim = dict(table=row["table"], symbol=row["symbol"],
-                         pc=int(row["pc"], 16), body=body, stores=row["stores"])
+                         pc=int(row["pc"], 16), body=body, stores=row["stores"],
+                         extent=row.get("extent", row["size"]))
             if stores is not None:
                 claim["stores"] = stores
             if symbol is not None:
                 claim["symbol"] = symbol
+            if extent is not None:
+                claim["extent"] = extent
             return (f"\u27e8{claim['table']}, {claim['symbol']}, {claim['pc']}, "
-                    f"{claim['body']}, {claim['stores']}\u27e9")
+                    f"{claim['body']}, {claim['stores']}, {claim['extent']}\u27e9")
 
-        def stale_claim(name, claim, proposition):
+        def stale_claim(name, row, claim, proposition):
             path = work / f"{name}.lean"
-            source = proof.replace(row_claim(marked), claim)
+            source = proof.replace(row_claim(row), claim)
             assert source != proof and claim in source
             path.write_text(source)
             result = subprocess.run(["lake", "env", "lean", path], cwd=ROOT,
@@ -161,9 +205,14 @@ def main():
             assert result.returncode and "decide" in result.stdout, result.stdout
             assert proposition in result.stdout and "is false" in result.stdout, result.stdout
 
-        stale_claim("StaleWidth", row_claim(marked, stores=[4]), "stores := [4]")
-        stale_claim("StaleSymbol", row_claim(marked, symbol=other["symbol"]),
+        stale_claim("StaleWidth", marked, row_claim(marked, stores=[4]), "stores := [4]")
+        stale_claim("StaleSymbol", marked, row_claim(marked, symbol=other["symbol"]),
                     f"symbol := {other['symbol']}")
+        stale_claim("StaleExtent", tail, row_claim(tail, extent=tail["size"]),
+                    f"extent := {tail['size']}")
+        stack = next(r for r in stores if r["symbols"] == ["stack"])
+        stale_claim("ReorderedPush", stack, row_claim(stack, stores=[2, 1, 8]),
+                    "stores := [2, 1, 8]")
         intact = subprocess.run(["lake", "env", "lean", out / "Writes.lean"], cwd=ROOT,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert intact.returncode == 0, intact.stdout
@@ -266,7 +315,8 @@ def main():
         elf.write_bytes(mutated.replace(load, bytes.fromhex("48894708")))
         changed = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "changed"],
                                           cwd=ROOT, text=True)
-        assert json.loads(changed)["writes"]["tiers"]["ClosedForProperty"] == 6
+        changed_writes = json.loads(changed)["writes"]["tiers"]["ClosedForProperty"]
+        assert changed_writes == writes["tiers"]["ClosedForProperty"] + 1
         assert json.loads(changed)["tiers"]["ClosedForProperty"] == 6
         assert json.loads(changed)["interleaved"]["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2

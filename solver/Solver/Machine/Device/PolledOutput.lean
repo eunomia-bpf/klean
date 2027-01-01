@@ -142,7 +142,7 @@ theorem valid_registerBank (posted : Bool) (ok : c.valid = true) :
 theorem valid_bank (ok : c.valid = true) : c.bank.validBank = true :=
   valid_registerBank c false ok
 
-private theorem sample (posted : Bool) (s : Bank) (v : UInt8) :
+theorem issue_poll (posted : Bool) (s : Bank) (v : UInt8) :
     Bus.issue (c.registerBank posted).spec s [] (poll c v) = some (s, []) := by
   have fit : v.toNat < 256 := v.toBitVec.isLt
   simp [Bus.issue, Config.registerBank, DeviceConfig.spec, Register.fits, DeviceConfig.read,
@@ -150,7 +150,7 @@ private theorem sample (posted : Bool) (s : Bank) (v : UInt8) :
 
 theorem read (s : Bank) (v : UInt8) :
     Bus.issue c.bank.spec s [] (poll c v) = some (s, []) :=
-  sample c false s v
+  issue_poll c false s v
 
 /-- A posted request leaves the bank untouched until the queued write completes. -/
 theorem issue_data (posted : Bool) (ok : c.valid = true) (s : Bank) (b : UInt8) :
@@ -223,7 +223,7 @@ theorem execute_schedule (posted : Bool) (ok : c.valid = true) (vs bs : List UIn
       exact ⟨s, .refl _, empty, rfl, rfl⟩
     | cons b bs =>
       obtain ⟨u, rd, drained, mem, bank⟩ := issue i d s (poll c v) (s.devices d) []
-        (by rw [empty]; exact sample c posted _ v)
+        (by rw [empty]; exact issue_poll c posted _ v)
       change u.devices d = s.devices d at bank
       rw [trace]
       cases h : c.ready v with

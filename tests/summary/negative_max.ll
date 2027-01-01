@@ -28,11 +28,11 @@ no:
   ret i1 false
 }
 
-; A full-width span crosses the sign bit. Signed max against minus four
-; keeps the whole word, while unsigned max keeps the high bytes.
+; With a floor of four, the signed maximum fits in [4,127]. Switching
+; to unsigned maximum leaves inputs in [128,255] unchanged.
 define internal i8 @crossing_max(i8 %x) {
 entry:
   %span = and i8 %x, 255
-  %m = call i8 @llvm.smax.i8(i8 %span, i8 -4)
+  %m = call i8 @llvm.smax.i8(i8 %span, i8 4)
   ret i8 %m
 }

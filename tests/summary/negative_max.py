@@ -110,24 +110,21 @@ def main():
     assert rp.propose(poisoned[callee], {}, {}).post is None
     reject(poisoned, {**selected, callee: replace(selected[callee], post=rp.WORD)})
 
-    # A crossing operand keeps the whole word for signed max against a
-    # negative floor, since half its words exceed the floor.
+    # The signed floor maps every negative input to four. Unsigned
+    # maximum retains the high half, invalidating the signed table.
     crossing = names["crossing_max"]
-    assert posts[crossing] == rp.Span(0, 255), posts[crossing]
+    assert posts[crossing] == rp.Span(4, 127), posts[crossing]
     single = {crossing: plans[crossing]}
     chunks.append(rp.theorem(len(chunks) - 1, functions, single, ranks))
-    onepost = {crossing: replace(plans[crossing], post=rp.Span(252, 254))}
-    reject(functions, onepost)
-    # Swapping to unsigned max drops the negative words, so the signed
-    # table no longer covers, while the unsigned post is accepted.
+    reject(functions, {crossing: replace(plans[crossing], post=rp.Span(4, 126))})
     changed = list(rp.extract.iter_functions(
         source.replace("@llvm.smax.i8(i8 %span", "@llvm.umax.i8(i8 %span")))
     assert rp.declaration(changed[crossing]) != rp.declaration(functions[crossing])
-    assert rp.propose(changed[crossing], {}, {}).post == rp.Span(252, 255)
-    reject(changed, onepost)
-    chunks.append(rp.theorem(len(chunks) - 1, changed,
-                             {crossing: replace(plans[crossing], post=rp.Span(252, 255))}, ranks))
-    reject(changed, {crossing: replace(plans[crossing], post=rp.Span(253, 255))})
+    unsigned = rp.propose(changed[crossing], {}, {})
+    assert unsigned.post == rp.Span(4, 255)
+    reject(changed, single)
+    chunks.append(rp.theorem(len(chunks) - 1, changed, {crossing: unsigned}, ranks))
+    reject(changed, {crossing: replace(unsigned, post=rp.Span(4, 254))})
 
     rp.cache.run_lean("".join(chunks), len(chunks) - 1, rp.cache.MEMORY_MIB)
     print(f"Checked negative signed max and crossing tables, {len(chunks) - 1} certificates")

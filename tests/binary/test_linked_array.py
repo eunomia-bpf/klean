@@ -1,5 +1,6 @@
 """Exercise ordered pointer replay and rejection on a freestanding x86-64 ELF."""
 from pathlib import Path
+import struct
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,7 @@ import linked_array as arrays
 
 SOURCE = """
 extern int left(void), right(void);
+unsigned char padding[32768];
 int first(void) { return left(); }
 int second(void) { return right(); }
 int (*const choices[])(void) = {first, first, second};
@@ -62,8 +64,18 @@ def check(work):
     assert imports["installation"]["tiers"] == imports["tiers"]
     assert imports["installation"]["tiers"]["ClosedForProperty"] == 2
     assert imports["installation"]["theorem"] == "Solver.Certificate.LinkedArray.installed"
+    fetch = imports["code_fetch"]
+    assert fetch["tiers"] == imports["tiers"]
+    assert fetch["theorem"] == "Solver.Certificate.LinkedArray.fetched"
+    assert fetch["provider_bias"] >= max(va + size for va, _, size, _ in loads.values()) + 32768
 
     code = (work / "imports.proof").read_text() + "\nopen Client Solver.Certificate.LinkedArray\n"
+    code += f"example : providerBias = {fetch['provider_bias']} := rfl\n"
+    # A one-byte overlap or wrap must fail, but touching ends are allowed.
+    code += "def spanAt (a : Nat) : Image := ⟨0, [⟨a, ByteArray.empty, 8, false, true⟩]⟩\n"
+    for bias, ok in [(15, False), (16, True), (2**64 - 8, True), (2**64 - 7, False)]:
+        code += (f"example : check (joined (spanAt 8) (spanAt 0) {bias}) "
+                 f"= {str(ok).lower()} := by decide +kernel\n")
     # Admission checks are independent of the data and code footprint tests.
     for a, b, ok in [(0, 8, True), (8, 0, True), (0, 0, False), (0, 7, False),
                      (7, 0, False), (0, 2**64 - 8, True), (0, 2**64 - 7, False)]:
@@ -72,12 +84,26 @@ def check(work):
     code += "example : checkSlots [{ row0 with site := 2^64 - 7 }] = false := by decide +kernel\n"
     # Check the actual qword values independently, with the first site written last.
     bias = 0x100000
+    data = provider.read_bytes()
+    library, _ = arrays.pointers.load_map(data, provider)
     for i, row in enumerate(imports["entries"]):
         code += (f"example : (install {{}} {bias} [row1, row0]).readSize .q {row['site']} "
                  f"= {bias + row['pc']} := by decide +kernel\n")
         code += (f"example (m : X86.Mem) : (install m {bias} [row1, row0]).readSize .q {row['site']} "
                  f"= {bias + row['pc']} := (installedSlots.2 m {bias} [row1, row0] "
                  f"(List.Perm.swap _ _ []) row{i} (by simp [bindings])).2\n")
+        # Read the pointer back and check the endpoints and the distinct function bodies.
+        size = row["size"]
+        seg, pos, _ = arrays.pointers.locate(library, row["pc"], size)
+        for off, n in [(0, 1), (size - 1, 1), (0, size)]:
+            code += (
+                "example (prior : X86.Mem) :\n"
+                "    let m := install (Solver.EndToEnd.LinkedPointer.store\n"
+                "      (joined image Provider.image providerBias) prior) (BitVec.ofNat 64 providerBias) [row1, row0]\n"
+                f"    Solver.Isa.Jit.Expansion.X64.fetch m (m.readSize .q {row['site']} + {off}) {n} "
+                f"= {list(data[pos + off:pos + off + n])} :=\n"
+                f"  (installedFetch.fetch row{i} (by simp [bindings]) Provider.seg{seg} match{i} prior\n"
+                f"    [row1, row0] (List.Perm.swap _ _ []) {off} {n} (by decide +kernel)).trans (by decide +kernel)\n")
 
     # Modify the last write to touch only the final, distinct destination.
     # The table itself is still separate, so the load check alone would pass.
@@ -95,6 +121,16 @@ def check(work):
              f"[{dst}] bindings = false := by decide +kernel\n")
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
                    input=code, text=True, cwd=ROOT, check=True)
+
+    # Leave no room above the client. The original installation proof still applies.
+    full = bytearray(elf.data)
+    phoff, = struct.unpack_from("<Q", full, 32)
+    stride, = struct.unpack_from("<H", full, 54)
+    last = max(loads, key=lambda i: loads[i][0])
+    struct.pack_into("<Q", full, phoff + stride * last + 40, 2**64 - loads[last][0])
+    image.write_bytes(full)
+    _, old = arrays.replay_with_imports(image, work, "choices", provider, work, ["left", "right"])
+    assert old["installation"] == imports["installation"] and "code_fetch" not in old
 
 
 if __name__ == "__main__":

@@ -1300,45 +1300,79 @@ class DataLayout:
             self.cache[ty] = self.compute(self.types.get(ty, ty))
         return self.cache[ty]
 
-    def fixed_gep(self, ty, steps):
-        """Fold a constant aggregate path, including the outer allocation stride."""
+    def walk(self, ty, steps):
+        """Follow one type path. Return `(stride, outer, inner, root)` in bits:
+        the stride of the only register index, or None if all are constants;
+        the constant part of the first index; the constant displacement inside
+        the source element; and the size of that element. Struct members take
+        constant indices. A register index on an array is not bounded."""
         if (not steps or self.index_bits != 64 or self.pointers[0][0] != 64
                 or 0 in self.non_integral):
             return None
         root = self.layout(ty)
         if not root:
             return None
-        width, outer = steps[0]
-        if (not re.fullmatch(r"i[1-9]\d*", width) or not outer.isdigit()
-                or int(outer).bit_length() >= min(64, int(width[1:]))):
-            return None
-        offset = 0
-        for index_ty, index in steps[1:]:
-            if not re.fullmatch(r"i[1-9]\d*", index_ty) or not index.isdigit():
+        stride, outer, inner = None, 0, 0
+        for position, (index_ty, index) in enumerate(steps):
+            if not re.fullmatch(r"i[1-9]\d*", index_ty):
                 return None
-            idx = int(index)
-            if idx.bit_length() >= min(64, int(index_ty[1:])):
+            variable = index.startswith("%")
+            if variable:
+                if stride is not None or int(index_ty[1:]) > 64:
+                    return None
+                idx = None
+            elif index.isdigit() and int(index).bit_length() < min(64, int(index_ty[1:])):
+                idx = int(index)
+            else:
                 return None
+            if not position:
+                if variable:
+                    stride = root["size_bits"]
+                else:
+                    outer = idx * root["size_bits"]
+                continue
             layout = self.layout(ty)
             if not layout:
                 return None
             if "members" in layout:
-                if index_ty != "i32" or idx >= len(layout["members"]):
+                if variable or index_ty != "i32" or idx >= len(layout["members"]):
                     return None
                 field = layout["members"][idx]
-                offset += field["offset_bits"]
+                inner += field["offset_bits"]
                 ty = field["type_ref"]
             elif m := re.fullmatch(r"\[(\d+) x (.+)\]", self.types.get(ty, ty)):
-                if idx >= int(m[1]):
-                    return None
                 ty = m[2]
-                offset += idx * self.layout(ty)["size_bits"]
+                if variable:
+                    stride = self.layout(ty)["size_bits"]
+                elif idx < int(m[1]):
+                    inner += idx * self.layout(ty)["size_bits"]
+                else:
+                    return None
             else:
                 return None
-        total = int(outer) * root["size_bits"] + offset
-        if total % 8 == 0 and offset < root["size_bits"] and total // 8 < 2**63:
+        return stride, outer, inner, root["size_bits"]
+
+    def fixed_gep(self, ty, steps):
+        """Fold a constant aggregate path, including the outer allocation stride."""
+        if not (path := self.walk(ty, steps)):
+            return None
+        stride, outer, inner, size = path
+        total = outer + inner
+        if stride is None and total % 8 == 0 and inner < size and total // 8 < 2**63:
             return total // 8
         return None
+
+    def indexed_gep(self, ty, steps):
+        """Split a path with one register index into `(stride, offset)` bytes.
+        The address is `base + index * stride + offset`."""
+        if not (path := self.walk(ty, steps)):
+            return None
+        stride, outer, inner, _ = path
+        offset = outer + inner
+        if (stride is None or stride % 8 or offset % 8
+                or stride // 8 >= 2**63 or offset // 8 >= 2**63):
+            return None
+        return stride // 8, offset // 8
 
     def compute(self, ty):
         def aligned(n, align):
@@ -1487,13 +1521,12 @@ def iter_functions(text, *, asm_rules=None):
                             ins["byte_offset"] = None
                             continue
                         ins["byte_offset"] = abi.fixed_gep(ins["elem"], ins["steps"])
-                        if (ins["byte_offset"] is None and len(ins["steps"]) == 1
-                                and ins["steps"][0][1].startswith("%") and abi.index_bits == 64
-                                and re.fullmatch(r"i[1-9]\d*", ins["steps"][0][0])
-                                and int(ins["steps"][0][0][1:]) <= 64
-                                and abi.pointers[0][0] == 64 and 0 not in abi.non_integral
-                                and (shape := abi.layout(ins["elem"])) and shape["size_bits"] % 8 == 0):
-                            ins["stride_bytes"] = shape["size_bits"] // 8
+                        if (ins["byte_offset"] is None
+                                and (path := abi.indexed_gep(ins["elem"], ins["steps"]))):
+                            if len(ins["steps"]) == 1:
+                                ins["stride_bytes"] = path[0]
+                            else:
+                                ins["indexed"] = list(path)
                     if ins["op"] == "icmp" and (ptr := PTR_TYPE.fullmatch(ins["ty"])):
                         space = int(ptr[1] or 0)
                         if not integral_pointer(abi, space):
@@ -1579,7 +1612,7 @@ def canon_fn(fn):
 
 def canon_insn(ins, norm):
     op = ins.get("op")
-    if ("pointer_bits" in ins or "stride_bytes" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
+    if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
             or (op == "extractvalue" and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
@@ -1793,7 +1826,15 @@ def emit_insn(ins, entry_slot=None):
     elif op == "gep" and "byte_offset" in ins:
         # An unresolved aggregate is not a pointer-sized stride.
         offset = ins["byte_offset"]
-        if offset is None:
+        if offset is None and "indexed" in ins:
+            # A byte-array source element scales the register index by the
+            # stride. The second index then adds the constant displacement.
+            stride, offset = ins["indexed"]
+            ty, idx = next(step for step in ins["steps"] if step[1].startswith("%"))
+            body = (f"Instr.gep (Ty.arr {stride} (Ty.i 8)) {lean_val(ins['base'])} "
+                    f"[{{ ty := {lean_ty(ty)}, value := {lean_val(idx, iw(ty))} }}, "
+                    f"{{ ty := Ty.i 64, value := Val.int 64 {offset} }}]")
+        elif offset is None:
             body = 'Instr.extram "unresolved aggregate" 0 Val.undef Val.undef'
         else:
             body = (f"Instr.gep (Ty.i 8) {lean_val(ins['base'])} "

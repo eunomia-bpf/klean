@@ -155,4 +155,91 @@ theorem installed {client provider : File} {rows : List Row}
   simpa only [word, BitVec.zero_add] using
     Save.readWord 0#64 m (order.map word) apart (word r) (List.mem_map_of_mem (perm.mem_iff.mp hr))
 
+/-- Keep the client at its link addresses and shift all provider segments
+by one common bias. File data, sizes and permissions stay unchanged. -/
+def joined (c p : Image) (bias : Nat) : Image :=
+  ⟨c.entry, c.segments ++ p.segments.map fun g => { g with base := g.base + bias }⟩
+
+private theorem lookup {client provider : File} {rows : List Row}
+    (imports : Imports client provider rows) {r : Row} (hr : r ∈ rows) :
+    ∃ text, Receipt client provider text r := by
+  induction imports with
+  | nil => contradiction
+  | cons proof _ ih =>
+    rcases List.mem_cons.mp hr with rfl | tail
+    · exact ⟨_, proof⟩
+    · exact ih tail
+
+private theorem apart {xs ys : List Segment} {x y : Segment}
+    (ok : separated (xs ++ ys) = true) (hx : x ∈ xs) (hy : y ∈ ys) :
+    disjoint x y = true := by
+  induction xs with
+  | nil => contradiction
+  | cons g gs ih =>
+    obtain ⟨head, tail⟩ := Bool.and_eq_true_iff.mp ok
+    rcases List.mem_cons.mp hx with rfl | later
+    · exact List.all_eq_true.mp head _ (List.mem_append_right _ hy)
+    · exact ih tail later
+
+/-- Read each installed import pointer and fetch through it in the same
+memory. Unsized symbols contribute just the entry byte. This describes a
+checked layout and batch of writes, independent of runtime resolution. -/
+structure Fetched (client provider : File) (c p : Image) (bias : Nat) (rows : List Row) : Prop where
+  consumer : parse client.bytes false = some c
+  library : parse provider.bytes false = some p
+  layout : Solver.Machine.Image.check (joined c p bias) = true
+  slots : Installed client provider rows
+  witness : ∀ r ∈ rows, ∃ text, Receipt client provider text r
+  fetch : ∀ r ∈ rows, ∀ text, Receipt client provider text r →
+    ∀ (prior : Mem) (order : List Row), rows.Perm order →
+    ∀ off n : Nat, off + n ≤ max 1 r.size →
+      let m := install (LinkedPointer.store (joined c p bias) prior) (BitVec.ofNat 64 bias) order
+      let pc := m.readSize .q (BitVec.ofNat 64 r.site)
+      Solver.Isa.Jit.Expansion.X64.fetch m (pc + BitVec.ofNat 64 off) n =
+        (provider.slice (text.off + (r.pc - text.base) + off) n).map UInt8.toBitVec
+
+theorem fetched {client provider : File} {c p : Image} {bias : Nat} {rows : List Row}
+    (consumer : parse client.bytes false = some c) (library : parse provider.bytes false = some p)
+    (ok : Solver.Machine.Image.check (joined c p bias) = true)
+    (bindings : Installed client provider rows) :
+    Fetched client provider c p bias rows := by
+  refine ⟨consumer, library, ok, bindings, fun _ hr => lookup bindings.1 hr, ?_⟩
+  intro r hr text proof
+  obtain ⟨img, parsed, valid, member, lo, hi, _⟩ := proof.2.2
+  have : img = p := Option.some.inj (parsed.symm.trans library)
+  subst img
+  let shifted := { text with base := text.base + bias }
+  have target : shifted.segment provider ∈ (joined c p bias).segments := by
+    exact List.mem_append_right _ (List.mem_map_of_mem member)
+  obtain ⟨bounds, sep⟩ := Bool.and_eq_true_iff.mp ok
+  have limit := of_decide_eq_true (Bool.and_eq_true_iff.mp (List.all_eq_true.mp bounds _ target)).2
+  change text.base + bias + text.size ≤ 2^64 at limit
+  let dst : Symbol := ⟨r.name, r.providerTable, r.target, r.pc + bias, max 1 r.size⟩
+  intro prior order perm off n range
+  have frame : ∀ w ∈ order.map (fun s => (s.site, BitVec.ofNat 64 bias + BitVec.ofNat 64 s.pc)),
+      separate dst w.1 = true := by
+    intro w hw
+    obtain ⟨s, hs, rfl⟩ := List.mem_map.mp hw
+    obtain ⟨_, slot⟩ := lookup bindings.1 (perm.mem_iff.mpr hs)
+    obtain ⟨clientImg, parsedClient, g, mem, _, start, stop⟩ := slot.2.1
+    have : clientImg = c := Option.some.inj (parsedClient.symm.trans consumer)
+    subst clientImg
+    have d := apart sep mem (show shifted.segment provider ∈
+      p.segments.map (fun g => { g with base := g.base + bias }) from List.mem_map_of_mem member)
+    simp only [disjoint, Bool.or_eq_true, decide_eq_true_eq] at d
+    change g.base + g.size ≤ text.base + bias ∨ text.base + bias + text.size ≤ g.base at d
+    have size := valid.2
+    have slotBound := (bindings.2 prior (BitVec.ofNat 64 bias) order perm s (perm.mem_iff.mpr hs)).1
+    simp only [separate, dst, decide_eq_true_eq]
+    omega
+  have loaded := LinkedPointer.store_loaded ok prior
+  have valid' : shifted.ok provider := valid
+  dsimp only
+  rw [(bindings.2 _ _ order perm r hr).2, ← BitVec.ofNat_add, ← BitVec.ofNat_add,
+    LinkedPointer.fetch_mirror, install, fetch_relocate frame _ _ _ (by dsimp [dst]; omega)
+      (by dsimp [dst]; omega), fetch_slice valid' target loaded (by dsimp [shifted]; omega)
+      (by dsimp [shifted]; omega)]
+  rw [show shifted.off + (bias + r.pc + off - shifted.base) =
+    text.off + (r.pc - text.base) + off by dsimp [shifted]; omega]
+
 end Solver.Certificate.LinkedArray

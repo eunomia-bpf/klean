@@ -150,6 +150,7 @@ unknown_target:
         assert outer["frame"]["ssa"]["name"] == "outer_scan"
         assert result["frame"]["paired"] == 2
         assert result["frame"]["through_return"]["ClosedForProperty"] == 5
+        assert result["frame"]["through_return_theorem"] == "Solver.Certificate.LinkedStack.Verified.terminal"
         assert result["frame"]["callee_saved"]["ClosedForProperty"] == 5
         assert outer["frame"]["callee_saved"]
         assert result["frame"]["simd_graphs"] == 1 and outer["frame"]["has_simd"]
@@ -221,6 +222,14 @@ unknown_target:
         changed = replay(bias)
         assert changed["frame"]["through_return"]["ClosedForProperty"] == 5
         assert changed["frame"]["callee_saved"]["ClosedForProperty"] == 4
+        # Leave eight bytes allocated on the outer RET. The saved caller
+        # word is intact but the instruction would pop the wrong slot.
+        cleanup = bytes.fromhex("4883c418")
+        assert raw.count(cleanup) == 1
+        image.write_bytes(raw.replace(cleanup, bytes.fromhex("4883c410")))
+        unbalanced = replay(bias)
+        assert unbalanced["frame"]["through_return"]["ClosedForProperty"] == 4
+        assert "frame" not in next(r for r in unbalanced["entries"] if "outer_scan" in r["symbols"])
         # Changing the loop load to a store invalidates all dependent graphs,
         # even when the transfer and caller instructions stay unchanged.
         load = bytes.fromhex("0fb607")
@@ -520,7 +529,12 @@ def main():
         assert result["ssa"]["defined_stores"]["tiers"]["ClosedForProperty"] == 1
         assert result["ssa"]["defined_stores"]["gaps"]["residual softwareContract"] == 1
         assert result["ssa"]["access_order"]["tiers"]["ClosedForProperty"] == 2
+        returning = result["ssa"]["step_bounds"]["returning_calls"]["tiers"]
+        resumed = {r["name"] for r in rows(work / "returning-step-bounds.jsonl")}
+        print("returning-call step bounds", sorted(resumed))
+        assert returning["ClosedForProperty"] == len(resumed) > 0
         limits = {r["name"]: r["limit"] for r in rows(work / "step-bounds.jsonl")}
+        assert not resumed & limits.keys()
         assert limits["read_swapped"] == 3 and limits["store_count"] == 4
         assert "paired" not in limits
         for key, prop in result["ssa"].items():

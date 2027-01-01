@@ -50,6 +50,25 @@ UNITS = {
             + straight("twice", call("either")),
     "b.ll": straight("either", INC),
     "c.ll": straight("either"),
+    # LLVM instructions which write the counter or expose its address.
+    "d.ll": straight("stores", "  store i64 5, ptr @__preempt_count\n")
+            + straight("segment", "  store volatile i64 %v, ptr addrspace(256) @__preempt_count\n")
+            + straight("rmw", "  %o = atomicrmw add ptr @__preempt_count, i64 1 seq_cst\n")
+            + straight("swaps", "  %o = cmpxchg ptr @__preempt_count, i64 0, i64 1 seq_cst seq_cst\n")
+            + straight("fills", "  call void @llvm.memset.p0.i64(ptr @__preempt_count, i8 0, i64 8, i1 false)\n")
+            + straight("offset", "  store i8 0, ptr getelementptr (i8, ptr @__preempt_count, i64 1)\n")
+            + straight("escapes", "  call void @opaque_sink(ptr @__preempt_count)\n")
+            + straight("shifted", '  call void asm sideeffect "incq %gs:$0", "=*m,*m"('
+                       + ", ".join(["ptr elementtype(i64) getelementptr (i8, ptr @__preempt_count, i64 8)"] * 2)
+                       + ")\n")
+            + straight("quoted", '  store i64 5, ptr @"__preempt_count"\n')
+            + straight("escaped", '  store i64 5, ptr @"__preempt\\5Fcount"\n')
+            + straight("indirectly", call("quoted"))
+            # Reads and a global whose name only starts alike change nothing.
+            + straight("reads", "  %a = load i64, ptr @__preempt_count\n",
+                       "  %b = load volatile i64, ptr addrspace(256) @__preempt_count\n")
+            + straight("other", "  store i64 0, ptr @__preempt_count.copy\n",
+                       '  store i64 0, ptr @"__preempt_count copy"\n'),
 }
 
 
@@ -77,9 +96,9 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(found, {
             "unlock": (1, 0, [-1]), "lock": (0, 1, [1]), "nested": (0, 2, [0]),
             "weighted": (0, 512, [0]), "again": (0, 1, [0]),
-            "twice": (0, 1, [0, 1])})
+            "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0])})
         self.assertEqual(report["stats"]["unsummarized"], {
-            "unmodeled counter update": 1, "callee without summary": 1, "unbounded height": 1,
+            "unmodeled counter update": 11, "callee without summary": 2, "unbounded height": 1,
             "no fixed point": 1})
 
     def test_root_underflow(self):

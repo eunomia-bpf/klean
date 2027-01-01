@@ -75,12 +75,16 @@ theorem Store.step (w : Store) (z : Size) (ea : Ea) (n : Nat) (c : Cpu)
 inductive Action where
   | scalar (dst : GPR) (s : Scalar)
   | store (z : Size) (ea : Ea) (w : Store)
+  | push (z : Size) (src : Operand)
+  | pop (z : Size) (dst : GPR)
   | ret
   | jump (d : Val)
 
 def Action.op : Action → X86.Op
   | .scalar d s => s.op d
   | .store z ea w => w.op z ea
+  | .push z x => .push z x
+  | .pop z d => .pop z (.reg d)
   | .ret => .ret
   | .jump d => .jmp (.rel d)
 
@@ -99,6 +103,8 @@ def classifyOp (op : X86.Op) : Option Action :=
   | some .ret => some .ret
   | some (.jump d) => some (.jump d)
   | _ => match op with
+    | .push z x => some (.push z x)
+    | .pop z (.reg d false) => some (.pop z d)
     | .mov z (.mem ea) x => some (.store z ea (.mov x))
     | .bin k z (.mem ea) x => some (.store z ea (.binary k x))
     | .un k z (.mem ea) => some (.store z ea (.unary k))
@@ -112,7 +118,7 @@ def instructions (xs : Plan) : List Insn :=
 
 def widths (xs : Plan) : List Nat :=
   xs.filterMap fun (a, _) => match a with
-    | .store z .. => some z.bytes
+    | .store z .. | .push z _ => some z.bytes
     | _ => none
 
 def checkPlan : Plan → Bool
@@ -127,14 +133,20 @@ def propose (pc : Nat) (body : Control.Body) : Option Plan := do
   guard (checkPlan xs && !(widths xs).isEmpty)
   return xs
 
+/-- PUSH reads the source with the old stack pointer, then writes below it. -/
+def pushAddress (c : Cpu) (z : Size) : Val :=
+  c.regs.get .rsp - BitVec.ofNat 64 z.bytes
+
 def Action.span (a : Action) (n : Nat) (c : Cpu) : List Val :=
   match a with
+  | .push z _ => Mem.span z (pushAddress c z)
   | .store z ea _ => Mem.span z (ea.addr c (c.rip + BitVec.ofNat 64 n))
   | _ => []
 
 def Action.update (a : Action) (n : Nat) (c : Cpu) : Mem :=
   let next := c.rip + BitVec.ofNat 64 n
   match a with
+  | .push z x => c.mem.writeSize z (pushAddress c z) (c.readOperand z next x)
   | .store z ea w => c.mem.writeSize z (ea.addr c next) (w.value z ea next c)
   | _ => c.mem
 
@@ -142,6 +154,11 @@ def Action.run (a : Action) (n : Nat) (c : Cpu) : Cpu := X86.step ⟨a.op, n⟩ 
 
 def Action.Frame (a : Action) (n : Nat) (c b : Cpu) : Prop :=
   b.mem = a.update n c ∧ ∀ q, q ∉ a.span n c → b.mem.read q = c.mem.read q
+
+theorem write_frame (m : Mem) (z : Size) (addr v q : Val) (outside : q ∉ Mem.span z addr) :
+    (m.writeSize z addr v).read q = m.read q := by
+  apply Transfer.frame 1 ⟨.fill, z, false, addr, 0, v⟩ m q
+  simpa only [Transfer.writes, List.append_nil] using outside
 
 theorem Action.frame (a : Action) (n : Nat) (c : Cpu) (live : c.stopped = false)
     (valid : a.valid = true) (legal : a.op.lockIllegal = false) :
@@ -156,10 +173,15 @@ theorem Action.frame (a : Action) (n : Nat) (c : Cpu) (live : c.stopped = false)
     refine ⟨⟨same, ?_⟩, fun _ => ⟨rip, ok⟩⟩
     intro q outside
     rw [run, op, same]
-    let next := c.rip + BitVec.ofNat 64 n
-    let p : Transfer.Plan := ⟨.fill, z, false, ea.addr c next, 0, w.value z ea next c⟩
-    apply Transfer.frame 1 p c.mem q
-    simpa only [Transfer.writes, List.append_nil, p, next, span] using outside
+    exact write_frame _ _ _ _ q outside
+  | push z x =>
+    simp only [op] at legal
+    simp only [Frame, run, X86.step, live, legal, Bool.false_eq_true, ite_false, op]
+    exact ⟨⟨rfl, write_frame c.mem z (pushAddress c z)
+      (c.readOperand z (c.rip + BitVec.ofNat 64 n) x)⟩, fun _ => ⟨rfl, live⟩⟩
+  | pop z d =>
+    simp only [Frame, run, X86.step, live, Bool.false_eq_true, ite_false, op]
+    exact ⟨⟨rfl, fun _ _ => rfl⟩, fun _ => ⟨rfl, live⟩⟩
   | ret =>
     have same := ((LinkedBlock.Action.exit).frame n c live legal).1
     exact ⟨⟨same, fun q _ => congrArg (fun m : Mem => m.read q) same⟩, by simp [last]⟩
@@ -255,11 +277,13 @@ structure Row where
   pc : Nat
   body : Control.Body
   stores : List Nat
+  /-- Size of the function symbol. The checked body is a prefix of it. -/
+  extent : Nat
 
 def inspect (f : File) (text : Mapping) (r : Row) : Bool :=
   let n := r.body.flatten.length
-  decide (text.base ≤ r.pc ∧ r.pc + n ≤ text.base + text.len) &&
-    f.function r.table r.symbol r.pc n &&
+  decide (text.base ≤ r.pc ∧ r.pc + n ≤ text.base + text.len) && decide (n ≤ r.extent) &&
+    f.function r.table r.symbol r.pc r.extent &&
     f.slice (text.off + (r.pc - text.base)) n == r.body.flatten &&
     (propose r.pc r.body).any fun xs =>
       checkPlan xs && !(widths xs).isEmpty && widths xs == r.stores &&
@@ -268,7 +292,8 @@ def inspect (f : File) (text : Mapping) (r : Row) : Bool :=
 def Receipt (f : File) (img : Image) (r : Row) : Prop :=
   let code := layout r.pc r.body
   let pc := BitVec.ofNat 64 r.pc
-  parse f.bytes false = some img ∧ f.function r.table r.symbol r.pc r.body.flatten.length = true ∧
+  parse f.bytes false = some img ∧ f.function r.table r.symbol r.pc r.extent = true ∧
+  r.body.flatten.length ≤ r.extent ∧
   ∃ xs, checkPlan xs = true ∧ widths xs = r.stores ∧ widths xs ≠ [] ∧ lift code = some (graph pc xs) ∧
     ∀ (before : PhysicalMemory) (p : Platform) (s : MachineState (platform p)),
       s.memory = load img before →
@@ -285,8 +310,8 @@ theorem replay {f : File} {img : Image} {text : Mapping} {r : Row}
     Receipt f img r := by
   simp only [inspect, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Option.any_eq_true,
     Bool.not_eq_true', List.isEmpty_eq_false_iff] at ok
-  obtain ⟨⟨⟨extent, sym⟩, bytes⟩, xs, _, ⟨⟨⟨ck, writes⟩, eq⟩, lifted⟩⟩ := ok
-  refine ⟨parsed, sym, xs, ck, eq, writes, lifted, ?_⟩
+  obtain ⟨⟨⟨⟨extent, prefixed⟩, sym⟩, bytes⟩, xs, _, ⟨⟨⟨ck, writes⟩, eq⟩, lifted⟩⟩ := ok
+  refine ⟨parsed, sym, prefixed, xs, ck, eq, writes, lifted, ?_⟩
   intro before p s loaded
   have bound : Bound (layout r.pc r.body) s.memory := by
     rw [loaded]

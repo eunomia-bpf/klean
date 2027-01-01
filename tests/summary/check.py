@@ -7,13 +7,27 @@ sys.path.insert(0, str(HERE.parents[1] / "solver/flow"))
 import forward
 import reduced_product as rp
 import ashr
+import exact_shifts
 import addition
 import bitwise
 import extrema
 import equality_guard
+import exact_division
+import funnel
+import funnel_multiple
+import leading_zeros
 import guard_bounds
+import signed_guard
+import population
+import signed_remainder
+import signed_product
+import signed_shift
+import reversal
 import subtraction
 import truncation
+import trailing_zeros
+import unsigned_saturation
+import signed_saturation
 import scaling
 
 
@@ -398,13 +412,27 @@ def calls():
 
 if __name__ == "__main__":
     ashr.main()
+    exact_shifts.main()
     addition.main()
     bitwise.main()
     extrema.main()
     equality_guard.main()
+    exact_division.main()
+    funnel.main()
+    funnel_multiple.main()
+    leading_zeros.main()
     guard_bounds.main()
+    signed_guard.main()
+    population.main()
+    signed_remainder.main()
+    signed_product.main()
+    signed_shift.main()
+    reversal.main()
     subtraction.main()
     truncation.main()
+    trailing_zeros.main()
+    unsigned_saturation.main()
+    signed_saturation.main()
     main()
     scaling.main()
     pointers()

@@ -27,6 +27,7 @@ inline assembly inventories.
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 295 | 295 | 295 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
@@ -229,12 +230,17 @@ tracking, successful return or boot reachability.
 
 ### Instruction fetch from physical memory
 
+The 1,833 translated ranges in the table record the earlier measurement
+of fetch and write exclusion. The stronger prefix row supersedes that
+measurement on the same executable.
+
 The [translated replay](../solver/Solver/EndToEnd/TranslatedBlock.lean)
-closed all **1,833** ranges from the flat replay, covering 6,010 instruction
-spans and 23,283 bytes. Every range has distinct physical and virtual
-addresses. Two cross a 4 KiB boundary. The remaining 14,602 ranges lack a
-flat proof. The SHA-256 of `translated.jsonl` is
-`7b0f57abafea0234710c817980fb8a8f32cbaddcaeecbcd5d78260ae08529f9e`.
+closed all **2,206** straight-line ranges from the flat replay, covering
+8,542 instruction spans and 32,370 bytes. Every range has distinct physical
+and virtual addresses. Three cross a 4 KiB boundary. The replay excludes
+636 conditional graphs and 13,593 ranges without a flat proof.
+The SHA-256 of `translated.jsonl` is
+`4c01f598f91cc73fa94fa01740f8d4f79484e016229fcd8a0ec6bc93387b888c`.
 
 Lean embeds the ELF file once as a balanced tree of natural number literals
 and checks the virtual and physical load maps. For each range it checks a function
@@ -255,7 +261,29 @@ physical relocation writes outside the window preserve this result.
 Data and stack operands still use the total virtual ISA store. The result
 does not establish the boot-time page tables, execute permissions, data
 translation, successful return, concurrent safety or source correspondence.
-The two linked counts overlap and must not be added.
+
+### Translated execution prefixes
+
+The same **2,206** ranges closed for prefix progress and TLB contents.
+The longest has 21 instructions. Of these ranges, 1,851 contain work
+before the final transfer beyond an optional ENDBR64.
+
+Each straight-line [translated receipt](../solver/Solver/EndToEnd/TranslatedBlock.lean)
+proves `Prefixes` for **every** finite path from entry. After `k` steps the
+remaining instructions are the checked partition with its first `k` spans
+removed. The invocation can step exactly while `k` is less than the span
+count. This includes the last RET or direct JMP even if it faults.
+
+The selected CPU's byte-granular TLB maps each byte of those first `k`
+spans to its corresponding physical load address. Every other entry keeps
+its initial value, including entries for instructions yet to execute.
+A warm hit can override a page-table walk. The initial effective translations
+must cover the window, and the proof also constructs a cold start. Disjoint
+admissible relocation writes preserve the result.
+
+These ranges overlap the flat and translated write-exclusion counts.
+The prefix result excludes conditional graphs, interference, data translation
+and execution at the transfer destination.
 
 ### Interrupt admission across a linked flag update
 
@@ -669,7 +697,10 @@ file offset, partition and audited theorem. Its SHA-256 is
 
 The translated result is under `linked.translated` in the Linux sweep and
 `translated` in the standalone report. `translated.jsonl` adds physical
-addresses, file offsets and checked symbol slots. To repeat only the Lean
+addresses, file offsets and checked symbol slots. The `prefixes` field
+under `translated` reports the four tiers and the largest straight-line
+bound. Each `prefix_steps` is the number of spans in the same checked
+partition used by the named translated theorem. To repeat only the Lean
 checks with the original executable and generated files, run
 
 ```sh

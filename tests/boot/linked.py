@@ -75,6 +75,13 @@ def main():
         assert report["translated"]["tiers"]["ClosedForProperty"] == 3
         physical = [json.loads(line) for line in (out / "translated.jsonl").read_text().splitlines()]
         assert len(physical) == 3
+        prefixes = report["translated"]["prefixes"]
+        assert prefixes["tiers"] == dict(Extracted=len(cases), LocallyCertified=3,
+                                        ConditionallyMachineVerified=3, ClosedForProperty=3)
+        assert prefixes["largest"] == 6
+        assert {tuple(r["symbols"]): r["prefix_steps"] for r in physical} == {
+            ("alias_read", "read"): 4, ("transfer",): 2, ("select_value",): 6}
+        assert all(r["prefix_steps"] == len(r["widths"]) for r in physical)
         for row in physical:
             assert int(row["physical"], 16) == int(row["pc"], 16) + delta
             assert image[row["offset"]:row["offset"] + row["size"]].hex() == row["bytes"]
@@ -185,6 +192,7 @@ def main():
         assert json.loads(changed)["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["interleaved"]["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2
+        assert json.loads(changed)["translated"]["prefixes"]["tiers"]["ClosedForProperty"] == 2
         assert json.loads(changed)["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
         assert json.loads(changed)["ports"]["serial"]["tiers"]["ClosedForProperty"] == 0
         after = json.loads(changed)["pointers"]

@@ -1,5 +1,6 @@
 """Infer property-relative SCC summaries from a snapshot of Clang LLVM IR.
 
+  klean-solve flow scc --linked executable --out-lean calls.lean --json calls.json
   klean-solve flow scc --work-dir ir --json graph.json --out-lean graph.lean
   klean-solve flow scc --dispatch --work-dir ir --json results.json --out-lean results.lean
 
@@ -13,8 +14,9 @@ that restores the caller's registers and binds the actual scalar result.
 It overlaps defined_stores, which permits an arbitrary resumed register file.
 The projected graph retains binding premises. The read_only and step_bound replays
 check emitted SSA bodies with symbolic imports, including every member
-of each immutable dispatch table. No credit for linked bytes or physical
-pointer binding. Cached proposals are checked again on every hit.
+of each immutable dispatch table. The separate --linked mode checks call
+sites in the loaded ELF at link addresses, without any SSA assumptions.
+Cached proposals are checked again on every hit.
 """
 import argparse
 from collections import defaultdict, deque
@@ -28,6 +30,7 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 import tempfile
 
 import indirect_targets as indirect
@@ -1097,11 +1100,148 @@ run_meta do
 """])
 
 
+def linked_plan(calls, edges, decoded, indexed):
+    """Compute ranks and stack peaks on the reachable instruction graph.
+    A call needs a summary for both its target and the resumed caller.
+    A cycle with positive stack growth has no finite peak in this domain.
+    """
+    graph = {}
+    todo = [c[1] for c in calls.values() if c]
+    todo.extend(dst for _, slots, _ in indexed.values() for _, dst in slots)
+    while todo:
+        pc = todo.pop()
+        if pc not in graph:
+            graph[pc] = edges.get(pc, ())
+            todo.extend(graph[pc])
+    marks, cycles = {}, set()
+    for rank, component in enumerate(tarjan(graph)):
+        group = set(component)
+        if any(pc not in edges or (pc in calls and edges[pc][1] in group) for pc in group):
+            continue
+        deps = [(dst, 8 if pc in calls and i == 1 else 0)
+                for pc in group for i, dst in enumerate(edges[pc]) if dst not in group]
+        if any(dst not in marks for dst, _ in deps):
+            continue
+        depth = max((marks[dst][1] + push for dst, push in deps), default=0)
+        if len(group) > 1 or component[0] in graph[component[0]]:
+            cycles.update(group)
+        for pc in component:
+            marks[pc] = rank, depth
+    plans = {}
+    for site, call in calls.items():
+        if site in indexed:
+            after, slots, data = indexed[site]
+            targets = sorted({dst for _, dst in slots})
+        elif call:
+            after, dst, slot, data = call
+            slots = [] if slot is None else [(slot, dst)]
+            targets = [dst]
+        else:
+            continue
+        if after not in decoded:
+            continue
+        nodes = set()
+        if all(dst in marks for dst in targets):
+            for dst in targets:
+                if dst not in plans:
+                    seen, todo = set(), [dst]
+                    while todo:
+                        pc = todo.pop()
+                        if pc not in seen:
+                            seen.add(pc)
+                            todo.extend(edges[pc])
+                    plans[dst] = seen
+                nodes.update(plans[dst])
+        complete = bool(nodes) and site not in nodes and after not in nodes
+        if not complete:
+            # Keep the entry proof for a checked table. Do not use it to
+            # discharge a return path or silently drop a difficult target.
+            if not slots or after in targets or site in targets:
+                continue
+            nodes = set()
+        depth = max(marks[dst][1] for dst in targets) if complete else 0
+        yield dict(site=site, continuation=after, targets=targets, slots=slots, data=data,
+                   stack_bytes=8+depth, cyclic=complete and bool(cycles & nodes),
+                   through_return=complete, requires_selector=site in indexed,
+                   nodes=[(pc, *marks[pc]) for pc in sorted(nodes)])
+
+
+def linked_replay(lines, text, plans, chunk):
+    def render(plan):
+        pc = plan["site"]
+        rows = ", ".join(f"({a}, {rank}, {depth}, {chunk(a)})" for a, rank, depth in plan["nodes"])
+        selector = str(plan["requires_selector"]).lower()
+        return (f"⟨{pc}, {chunk(pc)}, {chunk(plan['continuation'])}, {plan['slots']}, {plan['targets']}, "
+                f"{plan['stack_bytes']}, [{rows}], {selector}⟩")
+
+    lines.insert(0, "import Solver.CallGraph.Linked")
+    lines.append("open Solver.CallGraph.Linked")
+    groups = defaultdict(list)
+    for plan in plans:
+        groups[plan["data"], str(plan["through_return"]).lower()].append(plan)
+    batch = 0
+    for (data, mode), rows in groups.items():
+        for start in range(0, len(rows), 16):
+            part = rows[start:start+16]
+            cert = f"calls{batch}"
+            for plan in part:
+                plan["theorem"] = cert
+            vals = ",\n  ".join(map(render, part))
+            lines += [f"def cuts{batch} : List Call := [\n  {vals}]",
+                      f"theorem {cert} : ∀ r ∈ cuts{batch}, Solver.CallGraph.Linked.Receipt binary image r {mode} :=",
+                      f"  Solver.CallGraph.Linked.batch {mode} parsed ok{text} mem{text} ok{data} mem{data} (by decide +kernel)",
+                      f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{cert} do "
+                      'throwError "linked call audit failed"']
+            batch += 1
+    return "\n".join(lines) + "\n"
+
+
+def linked_main(ap, args):
+    if args.pack or args.dispatch or args.owned or args.require_frame or args.cache or getattr(args, "memory", False):
+        ap.error("--linked consumes ELF bytes only")
+    sys.path.insert(0, str(ROOT))
+    from solver.isa import pointers
+
+    path = args.linked.resolve()
+    raw = path.read_bytes()
+    loads, lines = pointers.header(raw, path)
+    text, decoded, calls, edges, chunk, indexed = indirect.linked_graph(path, raw, loads, ROOT)
+    base, _, length, _ = loads[text]
+    proposals = [r for r in linked_plan(calls, edges, decoded, indexed)
+                 if all(base <= pc < base + length for pc in r["targets"])]
+    proposals.sort(key=lambda r: (not r["slots"], not r["through_return"], -r["stack_bytes"], not r["cyclic"], r["site"]))
+    plans = proposals[:args.max_sites]
+    code = linked_replay(lines, text, plans, chunk)
+    if args.out_lean:
+        args.out_lean.write_text(code)
+    if not args.propose_only:
+        subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
+                       input=code, text=True, cwd=ROOT, check=True)
+    if raw != path.read_bytes():
+        raise ValueError("ELF changed during replay")
+    stats = dict(property="sequential call prefixes through the saved continuation at link addresses",
+                 sha256=sha256(raw).hexdigest(), Extracted=len(calls), proposed=len(proposals),
+                 selected=len(plans), replayed=not args.propose_only)
+    if not args.propose_only:
+        verified = [r for r in plans if r["through_return"]]
+        closed = [r for r in verified if not r["requires_selector"]]
+        stats.update(LocallyCertified=len(verified), ConditionallyMachineVerified=len(verified),
+                     ClosedForProperty=len(closed), indirect=sum(bool(r["slots"]) for r in closed),
+                     nested=sum(r["stack_bytes"] > 8 for r in closed), cyclic=sum(r["cyclic"] for r in closed),
+                     entry_only=len(plans)-len(verified),
+                     indexed_with_selector_premise=sum(r["requires_selector"] for r in plans))
+    if args.json:
+        args.json.write_text(json.dumps(dict(stats=stats, calls=plans), indent=1))
+    print(json.dumps(stats))
+
+
 def main():
     import forward
 
     ap = argparse.ArgumentParser(description=__doc__)
     inputs = ap.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--linked", type=Path, help="replay linked x86-64 call sites in .text")
+    ap.add_argument("--max-sites", type=int, help="limit linked replay, prioritizing indirect and nested calls")
     inputs.add_argument("--work-dir", type=Path, help="snapshot of .ll translation units")
     inputs.add_argument("--ir", type=Path, help="one .ll translation unit")
     ap.add_argument("--pack", type=Path)
@@ -1119,6 +1259,10 @@ def main():
     ap.add_argument("--out-lean", type=Path)
     ap.add_argument("--propose-only", action="store_true", help="skip replay and cache writes")
     args = ap.parse_args()
+    if args.max_sites is not None and (not args.linked or args.max_sites < 1):
+        ap.error("--max-sites expects a positive count and --linked")
+    if args.linked:
+        return linked_main(ap, args)
     paths = ([(args.ir.name, args.ir)] if args.ir else
              [(p.relative_to(args.work_dir).as_posix(), p) for p in sorted(args.work_dir.rglob("*.ll"))])
     rules = summary.load_pack(args.pack) if args.pack else {}

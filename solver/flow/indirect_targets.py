@@ -406,3 +406,131 @@ def points_to(fn, tables):
             incoming[dst] = edge
             pending.append(dst)
     return result
+
+
+# Search reads the proposed widths once. The final declarations independently
+# reduce the file literal, decode every accepted edge and bind all data reads.
+LINKED_SCAN = r"""
+import Solver.Certificate.LinkedFlow
+open Solver.Binary Solver.Certificate.LinkedFlow
+def main (args : List String) : IO Unit := do
+  let [file, lengths] := args | throw (IO.userError "expected ELF and widths")
+  let raw ← IO.FS.readBinFile file
+  let widths ← IO.FS.readBinFile lengths
+  let mut output := ""
+  for i in [:widths.size] do
+    let n := widths[i]!.toNat - 65
+    if n == 0 then continue
+    let pc := BASE + i
+    let bs := (raw.extract (OFFSET+i) (OFFSET+i+n)).data.toList
+    let some ins := Solver.Binary.decode bs | continue
+    let nr := BitVec.ofNat 64 (pc+n)
+    let target := fun k : X86.Val => (nr+k).toNat
+    let kind := match ins with
+      | .trap => "end"
+      | .user u => match u.op with
+        | .call (.indirect (.mem ea)) =>
+          if ea.ripRel && ea.seg.isNone then s!"slot {target ea.disp}"
+          else match ea.base, ea.index, ea.scale with
+            | some b, some _, .s8 => s!"indexed {b.index.val} {ea.disp.toNat}"
+            | _, _, _ => "unknown"
+        | .lea .q d ea =>
+          if d == X86.GPR.rsp then "end"
+          else if ea.ripRel then s!"base {d.index.val} {target ea.disp}" else "next"
+        | .call (.indirect _) => "unknown"
+        | _ => match classify u.op with
+          | some (.call d) => s!"call {target d}"
+          | some (.branch _ d) => s!"branch {target d}"
+          | some (.jump d) => s!"jump {target d}"
+          | some .ret => "ret"
+          | some (.plain d a) => if decide (d ≠ X86.GPR.rsp) && a.valid then "next" else "end"
+          | _ => "end"
+    output := output ++ s!"{pc} {kind}\n"
+    if output.utf8ByteSize > 8192 then
+      IO.print output
+      output := ""
+  IO.print output
+"""
+
+
+def linked_graph(path, raw, loads, root):
+    """Propose edges and table reads at link addresses."""
+    import subprocess
+    import tempfile
+    from pathlib import Path
+    from solver.isa import elf_projection, pointers
+
+    base, widths = elf_projection.boundaries(path)
+    text = pointers.locate(loads, base, len(widths))
+    if not widths or not text or not text[2] & 1:
+        raise ValueError("expected .text in a file-backed executable segment")
+    segment, offset, _ = text
+    # Stream from an IO entry point. Embedding a multi-megabyte width
+    # string in a metaprogram makes repeated indexing prohibitively slow.
+    with tempfile.TemporaryDirectory(dir=root / ".lake") as tmp:
+        driver, lengths = Path(tmp) / "Scan.lean", Path(tmp) / "widths"
+        driver.write_text(LINKED_SCAN.replace("BASE", str(base)).replace("OFFSET", str(offset)))
+        lengths.write_bytes(widths.encode("ascii"))
+        scan = subprocess.run(["lake", "env", "lean", "-j2", "--run", driver, path, lengths],
+                              text=True, cwd=root, stdout=subprocess.PIPE)
+    if scan.returncode:
+        raise ValueError(scan.stdout[-2048:])
+    edges, calls, decoded, bases, indexed = {}, {}, set(), {}, {}
+    # Object extents and register provenance are search hints only. The
+    # effective address bound remains explicit in every indexed theorem.
+    symbols = subprocess.check_output(["readelf", "-Ws", path], text=True)
+    sizes = {}
+    for line in symbols.splitlines():
+        fields = line.split()
+        if len(fields) >= 7 and fields[3] == "OBJECT" and fields[6].isdigit():
+            sizes.setdefault(int(fields[1], 16), set()).add(int(fields[2], 0))
+    for line in scan.stdout.splitlines():
+        address, kind, *operand = line.split()
+        pc = int(address)
+        decoded.add(pc)
+        after = pc + ord(widths[pc - base]) - 65
+        if kind == "base":
+            bases[operand[0]] = int(operand[1])
+            edges[pc] = (after,)
+        elif kind == "next":
+            edges[pc] = (after,)
+        elif kind == "ret":
+            edges[pc] = ()
+        elif kind == "jump":
+            edges[pc] = (int(operand[0]),)
+        elif kind == "branch":
+            edges[pc] = (after, int(operand[0]))
+        elif kind == "call":
+            target = int(operand[0])
+            edges[pc] = (after, target)
+            calls[pc] = (after, target, None, segment)
+        elif kind == "slot":
+            slot = int(operand[0])
+            data = pointers.locate(loads, slot, 8)
+            if data:
+                idx, pos, _ = data
+                calls[pc] = (after, int.from_bytes(raw[pos:pos+8], "little"), slot, idx)
+            else:
+                calls[pc] = None
+        elif kind == "indexed":
+            calls[pc] = None
+            if operand[0] in bases:
+                addr = (bases[operand[0]] + int(operand[1])) % (1 << 64)
+                extents = sizes.get(addr, set())
+                if len(extents) == 1 and (size := next(iter(extents))) and size % 8 == 0:
+                    data = pointers.locate(loads, addr, size)
+                    if data:
+                        idx, pos, _ = data
+                        slots = [(addr+j, int.from_bytes(raw[pos+j:pos+j+8], "little"))
+                                 for j in range(0, size, 8)]
+                        indexed[pc] = after, slots, idx
+        elif kind == "unknown":
+            calls[pc] = None
+        if kind not in ("next", "base"):
+            bases.clear()
+
+    def chunk(pc):
+        i = pc - base
+        return list(raw[offset+i:offset+i+ord(widths[i])-65])
+
+    return segment, decoded, calls, edges, chunk, indexed

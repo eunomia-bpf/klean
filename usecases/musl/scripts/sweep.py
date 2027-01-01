@@ -4,6 +4,7 @@ import argparse
 from collections import Counter, defaultdict
 from contextlib import ExitStack
 import fcntl
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -22,6 +23,7 @@ import buffer
 import cache
 import extract
 import frames
+import reduced_product
 import scc_summary
 import ssa
 
@@ -185,15 +187,20 @@ def projections(work, build, lock, contracts, properties):
     return bounds, inventory, local
 
 
-def summarize_scc(graph, inventory, local, keys):
-    """Compare roots on the same source inventory, keeping the two machines separate."""
+def scc_sources(graph, inventory):
     stats, bodies = graph["stats"], graph["rows"]
     identities = [(r["unit"], r["name"], r["implementation"]) for r in bodies]
     if (not stats["replayed"] or graph["required_frames"] or graph["owned"]
             or stats["functions"] != len(inventory) or len(bodies) != len(inventory)
             or set(identities) != inventory.keys()):
         raise ValueError("incomplete or mismatched SCC replay")
-    sources = [inventory[i] for i in identities]
+    return [inventory[i] for i in identities]
+
+
+def summarize_scc(graph, inventory, local, keys):
+    """Compare roots on the same source inventory, keeping the two machines separate."""
+    sources = scc_sources(graph, inventory)
+    stats, bodies = graph["stats"], graph["rows"]
     result = {}
     for key in keys:
         field = "step_bound" if key == "step_bounds" else key
@@ -226,16 +233,70 @@ def summarize_scc(graph, inventory, local, keys):
     return result
 
 
-def scc(work, lock, inventory, local):
+def summarize_dispatch(work, graph, inventory, forward):
+    """Reconcile replayed result tables and selector proofs with the same IR."""
+    sources = scc_sources(graph, inventory)
+    ir = work / "ir"
+    loaded = [(p.relative_to(ir).as_posix(), p, p.read_text()) for p in sorted(ir.rglob("*.ll"))]
+    functions, expected, symbols = scc_summary.result_scan(loaded, set(), {})
+    del loaded
+    scc_summary.resolve(expected, {}, set(), symbols=symbols)
+    # Only the replayed graph supplies evidence. Regenerate its proposals to
+    # detect stale indices, changed table slots and even plausible stale bounds.
+    plans = scc_summary.result_plan(functions, expected)
+    counts = scc_summary.result_coverage(expected, *plans)
+    if any(graph["stats"][k] != v for k, v in counts.items()):
+        raise ValueError("inconsistent SCC dispatch totals")
+    fields = ("implementation", "sites", "definition_sha256", *counts)
+    for row, proposal in zip(graph["rows"], expected, strict=True):
+        if any(row.get(k) != proposal.get(k) for k in fields):
+            raise ValueError(f"mismatched SCC dispatch receipt for {row['name']}")
+
+    local = {}
+    for receipt in rows(work / "cutpoints.jsonl"):
+        if "Dispatch" in receipt["plans"]:
+            key = receipt["unit"], receipt["name"]
+            if key in local:
+                raise ValueError("duplicate forward selector receipt")
+            local[key] = receipt["ssa_sha256"]
+    if len(local) != forward["ClosedForProperty"] or not local.keys() <= set(sources):
+        raise ValueError("incomplete forward selector inventory")
+
+    # Direct proofs, symbolic table imports and successful callee returns
+    # have different premises. Compare each selector set to forward replay
+    # without summing their tiers or giving supporting bodies caller credit.
+    groups = {k: [] for k in counts}
+    for source, fn, row in zip(sources, functions, graph["rows"], strict=True):
+        if source in local:
+            # Forward hashes the declaration without its final newline.
+            code = reduced_product.declaration(fn).removesuffix("\n")
+            if local[source] != sha256(code.encode()).hexdigest():
+                raise ValueError("forward selector differs from its SSA definition")
+        for k in groups:
+            if k in row:
+                item = dict(unit=source[0], name=source[1])
+                if k == "defined_return":
+                    item.update(lower=row[k]["lower"], upper=row[k]["upper"])
+                else:
+                    item["also_forward"] = source in local
+                groups[k].append(item)
+    return {k: dict(graph["stats"][k], functions=items) for k, items in groups.items()}
+
+
+def scc(work, lock, inventory, local, forward):
     result = dict(properties={}, receipts_sha256={})
     for filename, flags, keys in [("scc.json", [], ("read_only", "step_bounds")),
-                                  ("scc-memory.json", ["--memory"], ("defined_stores", "access_order"))]:
+                                  ("scc-memory.json", ["--memory"], ("defined_stores", "access_order")),
+                                  ("scc-dispatch.json", ["--dispatch"], ())]:
         path = work / filename
         subprocess.run(["flock", lock, BIN / "klean-solve", "flow", "scc", *flags,
                         "--work-dir", work / "ir", "--json", path], cwd=ROOT, check=True)
         graph = load(path)
-        result["properties"].update(summarize_scc(graph, inventory, local, keys))
         result["receipts_sha256"][filename] = whole.digest(path)
+        if not keys:
+            result.update(summarize_dispatch(work, graph, inventory, forward))
+            continue
+        result["properties"].update(summarize_scc(graph, inventory, local, keys))
         for key in ("functions", "components", "recursive", "open_sites", "resolved_indirect"):
             if result.setdefault(key, graph["stats"][key]) != graph["stats"][key]:
                 raise ValueError("inconsistent SCC graphs")
@@ -374,7 +435,7 @@ def run(build, work, lock, properties, artifact=None):
     report["assembly"] = assembly(work, lock, inventory, units, contracts)
     report["ssa"] = ssa.replay(work, build, pack, lock, inventory, units)
     report["bounds"], identities, local = projections(work, build, lock, spec["buffers"], report["ssa"])
-    report["scc"] = scc(work, lock, identities, local)
+    report["scc"] = scc(work, lock, identities, local, report["cutpoints"]["Dispatch"])
     report["ir"] = whole.check_snapshot(work, snapshot, inventory)
     if before != {p.name: whole.digest(p) for p in paths}:
         raise ValueError("build or packs changed during replay")
@@ -400,6 +461,8 @@ def main():
         print(name, prop["tiers"])
     for name, prop in report["scc"]["properties"].items():
         print("SCC", name, prop["tiers"], "SCC only", len(prop["scc_only"]))
+    for name in ("dispatch", "symbolic_dispatch", "defined_return"):
+        print("SCC", name, len(report["scc"][name]["functions"]))
     print("Top ten read-only gaps", list(report["ssa"]["read_only"]["gaps"].items())[:10])
 
 

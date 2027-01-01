@@ -91,6 +91,7 @@ def check(work):
 
     code = (work / "imports.proof").read_text() + "\nopen Client Solver.Certificate.LinkedArray\n"
     code += f"example : providerBias = {fetch['provider_bias']} := rfl\n"
+    code = "import Solver.Certificate.LinkedArrayRetry\n" + code
     # A one-byte overlap or wrap must fail, but touching ends are allowed.
     code += "def spanAt (a : Nat) : Image := ⟨0, [⟨a, ByteArray.empty, 8, false, true⟩]⟩\n"
     for bias, ok in [(15, False), (16, True), (2**64 - 8, True), (2**64 - 7, False)]:
@@ -249,6 +250,23 @@ example (prior : X86.Mem) :
       (Solver.EndToEnd.LinkedBlock.mirror (midway prior)) 2 = {targets[2]['addr']} :=
   ((stages [row1] [row0] (.swap _ _ [])).1.dispatch prior [row1] (.refl _) 2
     (by decide +kernel)).1.trans (by decide +kernel)
+"""
+
+    # Retry the bound slot before the other import is installed.
+    code += f"""
+def retried (prior : X86.Mem) :=
+  install (initialStore prior) (BitVec.ofNat 64 providerBias) [row1, row1]
+
+example (prior : X86.Mem) :
+    (retried prior).readSize .q {pending['site']} = (initialStore prior).readSize .q {pending['site']} ∧
+    Solver.Isa.Jit.Expansion.X64.fetch (retried prior)
+      ((retried prior).readSize .q {bound['site']} + 0#64) {bound['size']} =
+        {list(data[pos:pos + bound['size']])} := by
+  have retry := retryFetch stages (done := [row1]) (todo := [row0]) (.swap _ _ [])
+    (schedule := [row1, row1]) (by simp [Covers, List.subset_def])
+  exact ⟨retry.pending (initialStore prior) _ row0 (by simp),
+    (retry.fetch.imports.fetch row1 (by simp) Provider.seg{seg} match1 prior
+      [row1, row1] (.refl _) 0 {bound['size']} (by decide +kernel)).trans (by decide +kernel)⟩
 """
 
     # Modify the last write to touch only the final, distinct destination.

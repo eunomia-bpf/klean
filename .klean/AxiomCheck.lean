@@ -12,6 +12,7 @@ import Solver.Certificate.LoopBound
 import Solver.Certificate.LinkedPort
 import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
+import Solver.Certificate.LinkedArrayRetry
 import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedCopy
 import Solver.Certificate.LinkedStackPair
@@ -1814,6 +1815,9 @@ run_meta do
     ``Solver.Certificate.LinkedArray.memoryPreserved,
     ``Solver.Certificate.LinkedArray.preserved,
     ``Solver.Certificate.LinkedArray.preservedCode,
+    ``Solver.Certificate.LinkedArray.install_read,
+    ``Solver.Certificate.LinkedArray.coveringReads,
+    ``Solver.Certificate.LinkedArray.retryFetch,
     ``Solver.Certificate.LinkedArray.installed,
     ``Solver.Certificate.LinkedArray.install_frame,
     ``Solver.Certificate.LinkedArray.stableInstallation,

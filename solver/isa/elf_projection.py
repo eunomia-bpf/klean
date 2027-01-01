@@ -39,10 +39,10 @@ def entries(path):
 # File paths and symbol strings do not enter the generated declarations.
 # Search only selects which concrete byte lists to send to the kernel.
 DRIVER = r"""
-import Solver.Certificate.LinkedStack
+import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedValue
 import Solver.AxiomGate
-open Lean Elab Command Solver.Certificate.LinkedImage Solver.Certificate.LinkedLeaf
+open Lean Elab Command Solver.Certificate Solver.Certificate.LinkedImage Solver.Certificate.LinkedLeaf
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0
 namespace Values
@@ -89,13 +89,21 @@ run_cmd do
       let rows := Solver.Certificate.LinkedStack.rowsOf g
       let name := Name.mkSimple s!"frame_{frames}"
       let id := mkIdent name
-      elabCommand (← `(theorem $id : Solver.Certificate.LinkedStack.Verified $(quote addr) $(quote bias)
-        (Solver.Certificate.LinkedStack.graphOf $(quote rows)) $(quote peak) $(quote trap) :=
-        Solver.Certificate.LinkedStack.verified (by decide +kernel)))
+      let hints := if trap then [] else LinkedFrame.propose g pc
+      let restored := !trap && LinkedFrame.check g peak pc (LinkedFrame.plan g hints)
+      if restored then
+        elabCommand (← `(theorem $id : LinkedFrame.Verified $(quote addr) $(quote bias)
+          (LinkedStack.graphOf $(quote rows)) $(quote peak) :=
+          LinkedFrame.verified (LinkedFrame.plan (LinkedStack.graphOf $(quote rows)) $(quote hints))
+            (by decide +kernel) (by decide +kernel)))
+      else
+        elabCommand (← `(theorem $id : LinkedStack.Verified $(quote addr) $(quote bias)
+          (LinkedStack.graphOf $(quote rows)) $(quote peak) $(quote trap) :=
+          LinkedStack.verified (by decide +kernel)))
       unless Klean.constantOk (← getEnv) name do throwError "frame certificate audit failed"
       let data := rows.map fun ((a, sp, slots, bs) : Solver.Certificate.LinkedStack.Row) =>
         [a, sp, slots.length] ++ slots.flatMap (fun (kv : Nat × Nat) => [kv.1, kv.2]) ++ bs
-      IO.println s!"frame {addr} {peak} {trap} {data}"
+      IO.println s!"frame {addr} {peak} {trap} {restored} {data}"
       frames := frames + 1
     if let some (result, chunks) := Values.discover l width pc extent then
       if (match result with | .tail dst => starts.contains dst | _ => true) then
@@ -213,7 +221,7 @@ def replay(path, bias=0):
                 kind=kind, value=int(number), residual=[], chunks=[bs.hex() for bs in chunks]))
             observed.add(pc)
         elif tag == "frame":
-            addr, peak, trap, data = value.split(" ", 3)
+            addr, peak, trap, restored, data = value.split(" ", 4)
             pc = int(addr)
             graph, keys = [], set()
             for a, sp, depth, *tail in json.loads(data):
@@ -224,11 +232,13 @@ def replay(path, bias=0):
                 keys.add((a, sp, tuple(saved)))
                 graph.append(dict(pc=a, offset=sp, saved=saved, text=body.hex()))
             if (pc in framed or trap not in {"true", "false"} or len(keys) != len(graph)
+                    or restored not in {"true", "false"} or trap == restored == "true"
                     or (pc + bias, 0, ()) not in keys
                     or (trap == "true") != any(r["text"] == "0f05" for r in graph)):
                 raise ValueError("inconsistent stack receipt")
             rows[pc].update(runtime_pc=pc + bias, frame=dict(
                 peak=int(peak), syscall_cut=trap == "true", graph=graph, residual=[],
+                callee_saved=restored == "true",
                 call_depth=max(len(r["saved"]) for r in graph)))
             framed.add(pc)
         elif tag == "checked":
@@ -248,6 +258,8 @@ def replay(path, bias=0):
     proofs = [rows[pc]["frame"] for pc in framed]
     frame = dict(theorem="Solver.Certificate.LinkedStack.verified",
                  property="data unchanged outside the reported window below entry RSP",
+                 callee_saved_theorem="Solver.Certificate.LinkedFrame.verified",
+                 callee_saved=tiers(sum(r["callee_saved"] for r in proofs)),
                  through_return=tiers(sum(not r["syscall_cut"] for r in proofs)),
                  syscall_cut=tiers(sum(r["syscall_cut"] for r in proofs)),
                  direct_callers=sum(r["call_depth"] > 0 for r in proofs),

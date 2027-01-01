@@ -621,6 +621,38 @@ record reg=$0, kind=3
             self.assertEqual(edge["return_path"], "external")
             self.assertEqual(edge["handler"], "external")
 
+    def test_register_instructions(self):
+        rows = extract(r"""call void asm sideeffect ".byte 0xf, 0x1, 0xe8", "~{memory}"()
+  %a = call { i32, i32 } asm sideeffect "xgetbv", "={ax},={dx},{cx}"(i32 1)
+  %b = call { i8, i64 } asm sideeffect "rdrand $1", "={@ccc},=r"()
+  %c = call { i8, i64 } asm sideeffect "rdseed $1", "={@ccc},=r"()
+  %d = call i64 asm sideeffect "rdfsbase $0", "=r"()
+  %e = call i64 asm sideeffect "rdgsbase $0", "=r"()
+  call void asm sideeffect "wrfsbase $0", "r,~{memory}"(i64 %d)
+  call void asm sideeffect "wrgsbase $0", "r,~{memory}"(i64 %e)
+  %f = call i64 asm sideeffect "str $0", "=r"()""")
+        sync, xcr, random, _, base, _, write, _, task = rows
+        bad = [dict(sync, text=".byte 0xf, 0x1, 0xe9"), dict(sync, flags=[]),
+               dict(xcr, constraints="={ax},={dx},{si}"), dict(xcr, operands=["ptr %p"]),
+               dict(random, constraints="=r,={@ccc}"), dict(random, signature="{ i8, i32 }"),
+               dict(base, text="rdfsbase $0; nop"), dict(base, signature="i32"),
+               dict(write, operands=["i32 %v"]), dict(task, constraints="=m"),
+               dict(task, triple="i386-unknown-linux-code16")]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows + bad), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+        self.assertEqual(report["platform_obligations"], {"platformRegister": len(rows)})
+        self.assertEqual(report["counts"]["PrivAsmTCB"], len(bad))
+        self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+        self.assertEqual([report["instructions"][row["instruction"]]["bytes"]
+                          for row in index[:len(rows)]],
+                         ["0f01e8", "0f01d0", "480fc7f1", "480fc7f9", "f3480faec1",
+                          "f3480faec9", "f3480faed1", "f3480faed9", "480f00c9"])
+        self.assertEqual(index[0]["cfg"][0]["order"], "hwFence")
+
     def test_syscall_number(self):
         a, b = extract("""%a = call i64 asm sideeffect "syscall", "={ax},{ax},{di},~{rcx},~{r11}"(i64 1, ptr %p)
   %b = call i64 asm "syscall", "={rax},{si},{rax},~{rcx},~{r11}"(i32 %v, i64 %a)""")

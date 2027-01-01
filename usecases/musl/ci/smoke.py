@@ -42,7 +42,7 @@ def check_linked(root):
 .type alias_slot,@function
 read_slot:
 alias_slot:
-    mov 8(%rdi), %rax
+    mov 8(%rdi,%rsi,8), %rax
     ret
 .size read_slot, .-read_slot
 
@@ -65,6 +65,7 @@ tail_scan:
 .type call_scan,@function
 call_scan:
     push %rbx
+    xor %ebx, %ebx
     call scan
     pop %rbx
     ret
@@ -114,7 +115,7 @@ unknown_target:
     snapshot = root / "ir"
     snapshot.mkdir()
     source = root / "read.c"
-    source.write_text("long read_slot(long *p) { return p[1]; }\n"
+    source.write_text("long read_slot(long *p, long i) { return p[i + 1]; }\n"
                       "__attribute__((noinline)) unsigned scan(unsigned char *p, unsigned n) {\n"
                       "  unsigned x = 0; while (n--) x = *p++; return x; }\n"
                       "__attribute__((noinline)) unsigned call_scan(unsigned char *p, unsigned n) { return scan(p, n); }\n"
@@ -145,6 +146,11 @@ unknown_target:
         assert outer["frame"]["ssa"]["name"] == "outer_scan"
         assert result["frame"]["paired"] == 2
         assert result["frame"]["through_return"]["ClosedForProperty"] == 5
+        assert result["frame"]["callee_saved"]["ClosedForProperty"] == 5
+        assert outer["frame"]["callee_saved"]
+        if not bias:
+            original = report.read_bytes()
+            assert replay(bias) == result and report.read_bytes() == original
         assert result["bounded_leaves"] == 1 and result["read_only"] == 3
         assert result["stack_graphs"] == 1
         closed = {r["symbols"][0]: r for r in result["entries"] if r.get("residual") == []}
@@ -177,6 +183,16 @@ unknown_target:
             image.write_bytes(raw[:offset] + leaf["address"].to_bytes(8, "little") + raw[offset+8:])
             bad = subprocess.run(command(bias), capture_output=True, text=True)
             assert bad.returncode and "invalid relocation footprint" in bad.stderr + bad.stdout
+        # POP RCX instead of RBX balances the stack but loses the saved
+        # value in this function and in its caller.
+        assert raw.count(b"\x5b\xc3") == 1
+        image.write_bytes(raw.replace(b"\x5b\xc3", b"\x59\xc3"))
+        changed = replay(bias)
+        assert changed["frame"]["through_return"]["ClosedForProperty"] == 5
+        assert changed["frame"]["callee_saved"]["ClosedForProperty"] == 3
+        assert {r["symbols"][0] for r in changed["entries"]
+                if "frame" in r and not r["frame"]["callee_saved"]} == {"call_scan", "outer_scan"}
+        assert summarize_linked(report, root, image, [])["LinkedBinaryClosed"] == 5
         body = bytes.fromhex(leaf["text"])
         assert raw.count(body) == 1
         # Reverse the MOV direction, preserving the symbol and extent.
@@ -265,6 +281,7 @@ cleared:
         by_name = {r["symbols"][0]: r for r in result["entries"]}
         assert result["LinkedBinaryClosed"] == 6 and len(by_name) == 8
         assert by_name["unfixed"]["frame"]["syscall_cut"]
+        assert not by_name["unfixed"]["frame"]["callee_saved"]
         assert "frame" not in by_name["spill"]
         forward = by_name["forward"]["boundary"]
         assert forward["kind"] == "tail" and forward["ssa"]["site"]["callee"] == "destination"

@@ -5,7 +5,9 @@ import sys
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "solver/flow"))
 import reduced_product as rp
+import guard_bounds
 import subtraction
+import truncation
 
 
 def main():
@@ -237,9 +239,9 @@ entry:
 
 
 def calls():
-    path = HERE / "calls.ll"
-    source = path.read_text()
-    _, functions, bindings, graph = rp.inventory([path])
+    paths = [HERE / "calls.ll", HERE / "comparisons.ll"]
+    sources = [path.read_text() for path in paths]
+    _, functions, bindings, graph = rp.inventory(paths)
     posts, plans, ranks = rp.analyze(functions, bindings, graph)
     names = {fn["name"]: i for i, fn in enumerate(functions)}
     assert posts[names["choose_count"]] == rp.Span(0, 15)
@@ -247,6 +249,8 @@ def calls():
     assert ranks[names["even_step"]] == ranks[names["odd_step"]]
     assert ranks[names["bounded"]] < ranks[names["choose_count"]]
     assert posts[names["nonzero_address"]] == rp.Span(1, 32)
+    assert posts[names["quotient"]] == rp.Span(1, 31)
+    assert posts[names["remainder"]] == rp.Span(0, 31)
     for name in ("divisor", "untrusted_response", "stack_read", "constant_read"):
         assert rp.dispatch(names[name], functions, bindings, posts, plans) is None
     chunks = [rp.HEADER]
@@ -261,7 +265,8 @@ def calls():
         original = rp.theorem(index, functions, selected, ranks)
         chunks.append(original)
         for old, new in mutations:
-            changed = list(rp.extract.iter_functions(source.replace(old, new)))
+            changed = [fn for source in sources
+                       for fn in rp.extract.iter_functions(source.replace(old, new))]
             # Replay exactly the old proposals against the changed bodies.
             # Recomputing the cutpoints could hide a stale summary.
             j = len(chunks) - 1
@@ -271,6 +276,19 @@ def calls():
             chunks.append(defs + f"theorem cert_{j} : Reduced.checkTable [{rows}] = false "
                           ":= by decide +kernel\n")
             rejected += 1
+
+    # The caller needs the callee's checked range. A single newly reachable
+    # poison alternative invalidates the old table.
+    assert posts[names["masked_count"]] == rp.Span(0, 15)
+    assert rp.infer(functions[names["shift_by_mask"]]) is None
+    assert rp.infer(functions[names["touching"]]) is None
+    replay("shift_by_mask", ("ult i32 %low, 16", "ult i32 %low, 15"),
+           ("and i32 %n, 15", "and i32 %n, 31"),
+           ("ult i32 %low, 16", "ult i32 poison, 16"))
+    replay("away_from_zero", ("eq i32 %d, 0", "eq i32 %d, 1"),
+           ("eq i32 %d, 0", "ne i32 %d, 0"))
+    replay("negative_byte", ("slt i8 %neg, 0", "ult i8 %neg, 0"),
+           ("or disjoint i8 %low, -128", "or disjoint i8 %low, 8"))
 
     replay("use_count", ("and i32 %x, 15", "and i32 %x, 31"),
            ("i32 1, %k", "i32 65536, %k"),
@@ -290,12 +308,27 @@ def calls():
     replay("packed_count", ("or disjoint i32 %field, 32", "or disjoint i32 %field, 8"),
            ("or disjoint i32 %field, 32", "or disjoint i32 %field, 64"),
            ("and i32 %x, 15", "and i32 %x, 31"))
+    for callee in ("quotient", "remainder"):
+        root = names["use_" + callee]
+        assert rp.infer(functions[root]) is None
+        selected = rp.dispatch(root, functions, bindings, posts, plans)
+        assert selected and selected[root].dependencies == (names[callee],)
+    replay("use_quotient", ("i32 63, i32 5", "i32 64, i32 5"),
+           ("i32 63, i32 5", "i32 63, i32 4"),
+           ("udiv i32 %n, %d", "udiv exact i32 %n, %d"),
+           ("i32 2, i32 5", "i32 0, i32 5"),
+           ("urem i32 %q, 32", "urem i32 %q, 31"))
+    replay("use_remainder", ("i32 7, i32 32", "i32 7, i32 33"),
+           ("i32 7, i32 32", "i32 0, i32 32"),
+           ("urem i32 %x, %d", "urem i32 poison, %d"))
     rp.cache.run_lean("".join(chunks), len(chunks)-1, rp.cache.MEMORY_MIB)
-    print(f"Checked six call certificates and rejected {rejected} mutations")
+    print(f"Checked {len(chunks)-1-rejected} call certificates and rejected {rejected} mutations")
 
 
 if __name__ == "__main__":
+    guard_bounds.main()
     subtraction.main()
+    truncation.main()
     main()
     pointers()
     choices()

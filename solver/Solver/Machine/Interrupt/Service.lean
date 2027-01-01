@@ -1,0 +1,88 @@
+import Solver.Machine.Interrupt
+
+namespace Solver.Machine.Interrupt.Service
+open Solver.Core
+
+/-- Interleaved stacks, newest delivery first. A pending request has no
+suspended continuation until the controller delivers it. -/
+abbrev Active := List (CpuId × Nat)
+
+def update (active : Active) : Label → Option Active
+  | .vis (.irqDeliver c v) => some ((c,v) :: active)
+  | .vis (.irqReturn c v) =>
+    if active.find? (fun x => x.1 == c) = some (c,v) then some (active.erase (c,v)) else none
+  | _ => some active
+
+def check (tr : Trace) : Bool := tr.foldlM update [] == some []
+
+def Covers (q : Controller) (active : Active) : Prop :=
+  ∀ c v, v ∈ q.inService c → (c,v) ∈ active
+
+variable {P : Platform} {ports : Ports P} {s t : MachineState (platform P)}
+
+theorem update_sound {l : Label} {a b : Active} (h : Step ports s l t)
+    (ordered : Nested s.irq) (before : Covers s.irq a) (ok : update a l = some b) :
+    Covers t.irq b := by
+  intro j w hw
+  cases h with
+  | raise =>
+    cases ok
+    exact before j w hw
+  | @deliverIRQ c d v hd =>
+    cases ok
+    by_cases eq : j = c
+    · subst j
+      simp only [deliver, switch, ↓reduceIte, List.mem_cons] at hw
+      rcases hw with rfl | prev
+      · exact .head ..
+      · exact .tail _ (before c w prev)
+    · exact .tail _ (before j w (by simpa [deliver, switch, eq] using hw))
+  | returnIRQ c v rest _ top =>
+    simp only [update] at ok
+    split at ok <;> cases ok
+    by_cases eq : j = c
+    · subst j
+      have mem : w ∈ rest := by simpa [switch] using hw
+      have ord := ordered c
+      rw [top] at ord
+      have ne : w ≠ v := fun e =>
+        Nat.ne_of_lt ((List.pairwise_cons.mp ord).1 w mem) (congrArg s.irq.priority e)
+      exact (List.mem_erase_of_ne (by simp [ne])).mpr (before c w (by simp [top, mem]))
+    · exact (List.mem_erase_of_ne (by simp [eq])).mpr
+        (before j w (by simpa [switch, eq] using hw))
+
+/-- All CPUs have left their handlers at the cut. This says nothing
+about pending requests, masking, or delivery after the cut. -/
+theorem check_sound {M : MachineSemantics (platform P)} {tr : Trace}
+    (proj : Frame ports M) (run : Steps M s tr t)
+    (initial : ∀ c, s.irq.inService c = []) (ok : check tr = true) :
+    ∀ c, t.irq.inService c = [] := by
+  have aux (a : Active) (ord : Nested s.irq) (cov : Covers s.irq a)
+      (done : tr.foldlM update a = some []) : Covers t.irq [] := by
+    clear initial ok
+    induction run generalizing a with
+    | refl => cases done; exact cov
+    | @step x y _ l _ first _ ih =>
+      rw [List.foldlM_cons] at done
+      cases he : update a l with
+      | none => simp [he] at done
+      | some b =>
+        rw [he] at done
+        rcases proj x l y first with ⟨u, h, same⟩ | ⟨_, st, pr, other⟩
+        · exact ih b (same.symm ▸ nested_step h ord)
+            (same.symm ▸ update_sound h ord cov he) done
+        · have skip : update a l = some a := by
+            cases l with
+            | tau => rfl
+            | vis e =>
+              have ne := other e rfl
+              cases e <;> first | rfl | exact (ne rfl).elim
+          rw [skip] at he
+          cases he
+          exact ih a (by unfold Nested; rw [st, pr]; exact ord)
+            (by unfold Covers; rw [st]; exact cov) done
+  have last := aux [] (by simp [Nested, initial]) (by simp [Covers, initial]) (beq_iff_eq.mp ok)
+  intro c
+  exact List.eq_nil_iff_forall_not_mem.mpr fun w hw => List.not_mem_nil (last c w hw)
+
+end Solver.Machine.Interrupt.Service

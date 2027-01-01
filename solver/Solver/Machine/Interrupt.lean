@@ -232,15 +232,20 @@ def Suspensions (M : MachineSemantics (platform P)) (s : MachineState (platform 
       mid.irq.inService cpu = stack ++ s.irq.inService cpu ∧
       post.foldlM (track cpu) stack = some []
 
-theorem balanced_prefix {M : MachineSemantics (platform P)} (ports : Ports P)
-    (frame : StackFrame ports M) {tr : Trace} {cpu : CpuId}
-    (ok : tr.foldlM (track cpu) [] = some []) : Suspensions M s cpu tr := by
+private theorem suspensions_of_tracked {M : MachineSemantics (platform P)} {tr : Trace}
+    (tracked : ∀ {pre mid stack}, Steps M s pre mid → pre.foldlM (track c) [] = some stack →
+      mid.irq.inService c = stack ++ s.irq.inService c)
+    (ok : tr.foldlM (track c) [] = some []) : Suspensions M s c tr := by
   rintro pre post mid rfl run
   rw [List.foldlM_append] at ok
-  cases h : pre.foldlM (track cpu) [] with
+  cases h : pre.foldlM (track c) [] with
   | none => simp [h] at ok
-  | some stack =>
-    exact ⟨stack, rfl, tracked_interval ports frame run cpu h, by simpa [h] using ok⟩
+  | some stack => exact ⟨stack, rfl, tracked run h, by simpa [h] using ok⟩
+
+theorem balanced_prefix {M : MachineSemantics (platform P)} (ports : Ports P)
+    (frame : StackFrame ports M) {tr : Trace} {cpu : CpuId}
+    (ok : tr.foldlM (track cpu) [] = some []) : Suspensions M s cpu tr :=
+  suspensions_of_tracked (fun run h => tracked_interval ports frame run cpu h) ok
 
 /-- Each CPU's active handlers are strictly ordered, innermost first.
 A pending bit is not a frame, including when a vector is raised again. -/
@@ -421,10 +426,11 @@ def Frame (ports : Ports P) (M : MachineSemantics (platform P)) : Prop :=
     (t.irq.pending = s.irq.pending ∧ t.irq.inService = s.irq.inService ∧
       t.irq.priority = s.irq.priority ∧ ∀ e, l = .vis e → e.category ≠ .interrupt)
 
-theorem Frame.balanced {M : MachineSemantics (platform P)} (frame : Frame p M)
-    {tr : Trace} (run : Steps M s tr t) (balanced : tr.foldlM (track c) [] = some []) :
-    t.irq.inService c = s.irq.inService c := by
-  refine balanced_projection p ?_ run c balanced
+theorem Frame.tracked {M : MachineSemantics (platform P)} (frame : Frame p M)
+    {tr : Trace} {stack : List Nat} (run : Steps M s tr t)
+    (tracked : tr.foldlM (track c) [] = some stack) :
+    t.irq.inService c = stack ++ s.irq.inService c := by
+  refine balanced_projection p ?_ run c tracked
   intro x l y step
   rcases frame x l y step with irq | ⟨_, same, _, skip⟩
   · exact .inl irq
@@ -436,6 +442,23 @@ theorem Frame.balanced {M : MachineSemantics (platform P)} (frame : Frame p M)
     have ne := skip e rfl
     cases e <;> first | rfl | exact (ne rfl).elim
 
+theorem Frame.balanced {M : MachineSemantics (platform P)} (frame : Frame p M)
+    {tr : Trace} (run : Steps M s tr t) (balanced : tr.foldlM (track c) [] = some []) :
+    t.irq.inService c = s.irq.inService c :=
+  frame.tracked run balanced
+
+/-- Even when a raising device changes state in the same step, no prefix
+of a balanced handler can unwind through the interrupted continuation. -/
+theorem Frame.suspensions {M : MachineSemantics (platform P)} (frame : Frame p M)
+    {tr : Trace} (ok : tr.foldlM (track c) [] = some []) : Suspensions M s c tr :=
+  suspensions_of_tracked (fun run h => frame.tracked run h) ok
+
+def Restored (before last after : Controller) (c : CpuId) (v : Nat) : Prop :=
+  after.inService c = before.inService c ∧
+  (∀ w ∈ after.inService c, before.priority w < before.priority v) ∧
+  after.pending = last.pending ∧
+  ∀ j, j ≠ c → after.inService j = last.inService j
+
 /-- Match delivery and return on the same CPU across nested service and
 remote execution. The local trace may never pop the original frame.
 A newly pending request survives return, including a repeated vector. -/
@@ -443,10 +466,7 @@ theorem matched_return {M : MachineSemantics (platform P)} (frame : Frame p M)
     {before after tr} (enter : M.step before (.vis (.irqDeliver c v)) s)
     (run : Steps M s tr t) (balanced : tr.foldlM (track c) [] = some [])
     (leave : M.step t (.vis (.irqReturn c v)) after) :
-    after.irq.inService c = before.irq.inService c ∧
-    (∀ w ∈ after.irq.inService c, before.irq.priority w < before.irq.priority v) ∧
-    after.irq.pending = t.irq.pending ∧
-    ∀ j, j ≠ c → after.irq.inService j = t.irq.inService j := by
+    Restored before.irq t.irq after.irq c v := by
   rcases frame _ _ _ enter with ⟨u, entry, first⟩ | other
   · obtain ⟨_, ⟨_, _, _, ⟨_, _, _, higher⟩, _⟩, _, push⟩ := delivery_requires entry
     have stack := frame.balanced run balanced

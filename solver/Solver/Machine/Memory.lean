@@ -704,6 +704,7 @@ retains its original ordering tag even if it has no draining effect. -/
 inductive Action where
   | write
   | fence (order : MemOrder)
+  | readback
   deriving DecidableEq
 
 def update (m : MemoryModel) (dirty : Bool) : Action → Bool
@@ -711,7 +712,31 @@ def update (m : MemoryModel) (dirty : Bool) : Action → Bool
   | .fence .dmaWmb => false
   | .fence .smpMb | .fence .hwFence | .fence .mfence | .fence .seqCst =>
     if m = .device then dirty else false
+  | .fence _ | .readback => dirty
+
+/-- The bus queue is shared across CPUs. Even a full CPU drain leaves
+this obligation unchanged. Only an addressed readback discharges it. -/
+def postedUpdate (dirty : Bool) : Action → Bool
+  | .write => true
   | .fence _ => dirty
+  | .readback => false
+
+def busAction : Posted.Effect → Action
+  | .write => .write
+  | .readback => .readback
+
+theorem posted_check {xs : List Posted.Effect}
+    (clean : (xs.map busAction).foldl postedUpdate true = false) :
+    Posted.check xs = true := by
+  have aux {ys : List Posted.Effect} (dirty : Bool) (ne : ys ≠ [])
+      (h : (ys.map busAction).foldl postedUpdate dirty = false) : Posted.check ys = true := by
+    induction ys generalizing dirty with
+    | nil => contradiction
+    | cons y ys ih =>
+      cases ys with
+      | nil => cases y <;> simp [Posted.check, busAction, postedUpdate] at h ⊢
+      | cons z zs => exact ih _ (by simp) h
+  exact aux true (by rintro rfl; contradiction) clean
 
 /-- Keep all stores and RMWs conservatively, including strong updates.
 The same FIFO serves normal execution and every level of preemption. -/

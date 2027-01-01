@@ -22,7 +22,8 @@ I/O projections through the same free under an explicit trace binding.
 An optional [publication] section binds exact call operands in a paired
 callback across branches and loops to descriptor, outbound barrier and doorbell effects.
 An optional [handoff] table checks the ordering of writes and barriers
-on every returning path of each paired callback, including loops.
+on every returning path of each paired callback, including loops. An exact
+readback pattern additionally requires a drain of the shared posted queue.
 An optional [reception] section checks inbound ordering at every selected
 load across mixed-version branches and loops in an interrupt handler.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
@@ -90,6 +91,20 @@ def io_table(fn, spec):
     return "[" + ", ".join(points) + "]", route[::-1]
 
 
+def call_pattern(pattern, section):
+    """Render the exact direct callee and every operand for Lean replay."""
+    if (not isinstance(pattern, list) or not pattern or
+            not all(isinstance(x, str) and x for x in pattern) or
+            not re.fullmatch(extract.SYMBOL, pattern[0])):
+        raise ValueError(f"invalid {section} pattern")
+    args = []
+    for arg in pattern[1:]:
+        if not re.fullmatch(rf"[@%]{extract.SYMBOL}|0|-?[1-9][0-9]*|null", arg):
+            raise ValueError(f"unsupported {section} operand {arg}")
+        args.append(extract.lean_val(arg))
+    return f"({json.dumps(pattern[0])}, [{', '.join(args)}])"
+
+
 def io_certificate(section, spec, pairs, functions, index, simulation):
     """Bind direct call operands in both typed bodies to one instruction simulation."""
     publication = section == "publication"
@@ -101,17 +116,11 @@ def io_certificate(section, spec, pairs, functions, index, simulation):
     seen = set()
     for key in keys:
         pattern = spec[key]
-        if (not isinstance(pattern, list) or not pattern or
-                not all(isinstance(x, str) and x for x in pattern) or
-                not re.fullmatch(extract.SYMBOL, pattern[0]) or tuple(pattern) in seen):
-            raise ValueError(f"invalid or ambiguous {section} {key} pattern")
+        rendered = call_pattern(pattern, section)
+        if tuple(pattern) in seen:
+            raise ValueError(f"ambiguous {section} {key} pattern")
         seen.add(tuple(pattern))
-        args = []
-        for arg in pattern[1:]:
-            if not re.fullmatch(rf"[@%]{extract.SYMBOL}|0|-?[1-9][0-9]*|null", arg):
-                raise ValueError(f"unsupported {section} operand {arg}")
-            args.append(extract.lean_val(arg))
-        rules.append(f"{key} := ({json.dumps(pattern[0])}, [{', '.join(args)}])")
+        rules.append(f"{key} := {rendered}")
     pos = pairs.index(spec["pair"])
     member = "List.mem_cons_of_mem _ <| " * pos + "List.mem_cons_self .."
     namespace = section.capitalize()
@@ -302,7 +311,7 @@ def certificate(pairs, functions, rules, contracts=None):
     return "".join(pieces), verdicts, base + 5, base + 2
 
 
-def handoff_table(fn, profile, fences):
+def handoff_table(fn, profile, fences, readback, channel):
     """Propose reachable queue states. Lean checks both bodies by label."""
     blocks = fn["blocks"]
     cfg = summary.flow.cfg_of_fn(fn)
@@ -328,12 +337,16 @@ def handoff_table(fn, profile, fences):
                 returning = True
             if ins["op"] != "call":
                 continue
+            if [ins["callee"], *ins["args"]] == readback:
+                if channel == "posted":
+                    dirty = False
+                continue
             tag = fences.get(ins["callee"])
             if tag is None:
                 dirty = True
             elif ins["args"]:
                 raise ValueError(f"{fn['name']}: handoff fence requires zero arguments")
-            elif tag in drains:
+            elif channel == "cpu" and tag in drains:
                 dirty = False
         pending.extend((dst, dirty) for dst in outgoing[block])
     if not returning:
@@ -342,7 +355,7 @@ def handoff_table(fn, profile, fences):
 
 
 def handoff_certificate(spec, pairs, before, index):
-    if not isinstance(spec, dict) or set(spec) - {"profile", "cpu", "fences"}:
+    if not isinstance(spec, dict) or set(spec) - {"profile", "cpu", "fences", "readback"}:
         raise ValueError("invalid handoff table")
     profile, fences = spec.get("profile"), spec.get("fences")
     if profile not in ("device", "x86Tso", "sc", "sequential"):
@@ -356,24 +369,40 @@ def handoff_certificate(spec, pairs, before, index):
     elif "cpu" in spec:
         raise ValueError("only sequential handoff selects a CPU")
     tags = {"compilerBarrier", "acquire", "release", "acqRel", "seqCst",
-            "smpMb", "hwFence", "mfence", "dmaWmb"}
+            "smpMb", "hwFence", "mfence", "dmaWmb", "dmaRmb"}
     if not isinstance(fences, dict) or not fences or any(
             not re.fullmatch(extract.SYMBOL, sym) or not isinstance(tag, str) or tag not in tags
             for sym, tag in fences.items()):
         raise ValueError("expected direct handoff fence symbols with valid orders")
     rules = ", ".join(f"({json.dumps(sym)}, .{tag})" for sym, tag in sorted(fences.items()))
-    chain = []
-    for left, _ in pairs:
-        table = handoff_table(before[left], profile, fences)
-        chain.append(f"Handoff.checked_cons (table := {table}) (by decide +kernel) <| ")
+    readback = spec.get("readback")
+    pattern = "none"
+    if "readback" in spec:
+        pattern = "some " + call_pattern(readback, "handoff readback")
+        if readback[0] in fences:
+            raise ValueError("handoff readback cannot also be a fence")
+
+    def checked(channel, number):
+        chain = []
+        for left, _ in pairs:
+            table = handoff_table(before[left], profile, fences, readback, channel)
+            chain.append(f"Handoff.checked_cons (table := {table}) (by decide +kernel) <| ")
+        return (f"theorem cert_{number} : Handoff.Checked policy .{channel} pairedBodies :=\n"
+                f"  {''.join(chain)}(by simp [Handoff.Checked])\n")
+
     proofs = ", ".join(f"cert_{i}" for i in range(4 * len(pairs), index))
-    return (f"def policy : Handoff.Policy := {{ profile := {selected}, fences := [{rules}] }}\n"
-            f"theorem cert_{index} : Handoff.Checked policy pairedBodies :=\n"
-            f"  {''.join(chain)}(by simp [Handoff.Checked])\n"
+    code = (f"def policy : Handoff.Policy := {{ profile := {selected}, fences := [{rules}], "
+            f"readback := {pattern} }}\n" + checked("cpu", index) +
             f"theorem cert_{index+1} : Handoff.Returns policy pairedBodies :=\n"
             f"  Handoff.returns cert_{index} (by solve_by_elim only [{proofs}])\n"
             f"theorem cert_{index+2} : Handoff.Retires policy pairedBodies :=\n"
             f"  Handoff.retires cert_{index} (by solve_by_elim only [{proofs}])\n")
+    if readback is None:
+        return code, 3
+    code += checked("posted", index+3)
+    code += (f"theorem cert_{index+4} : Handoff.PostedReturns policy pairedBodies :=\n"
+             f"  Handoff.posted_returns cert_{index} cert_{index+3} (by solve_by_elim only [{proofs}])\n")
+    return code, 5
 
 
 def main(argv=None):
@@ -416,8 +445,9 @@ def main(argv=None):
         functions = [(before[a], after[b]) for a, b in pairs]
         code, verdicts, count, simulation = certificate(pairs, functions, rules, contracts)
         if handoff is not None:
-            code += handoff_certificate(handoff, pairs, before, count)
-            count += 3
+            extra, added = handoff_certificate(handoff, pairs, before, count)
+            code += extra
+            count += added
         worlds = {}
         for section, patterns in io_specs.items():
             code += io_certificate(section, patterns, pairs, functions, count, simulation)
@@ -509,6 +539,10 @@ def main(argv=None):
                                  dispatch="per-block-including-nested-handlers")
         report["obligations"].extend(["fence implementations and per-CPU trace projection",
                                       "matched delivery, balanced nested callbacks and return"])
+        if "readback" in handoff:
+            report["handoff"]["posted"] = "drained-on-every-return"
+            report["obligations"].extend(["device and register readback contract",
+                                          "same handler path and all CPUs' posted I/O through return"])
         if handoff["profile"] != "device":
             report["obligations"].append("inactive device queues start clear")
     if args.json:

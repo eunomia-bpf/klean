@@ -166,11 +166,16 @@ def check_handoff(directory, old, new, extensive):
     assert retired["property"] == "quiet-vectors-and-drained-unpinned-region"
     assert retired["vectors"] == [2, 3] and retired["coverage"] == "LocallyCertified"
     assert report["handoff"]["property"] == "drained-on-every-return"
+    assert report["handoff"]["posted"] == "drained-on-every-return"
+    assert report["handoff"]["readback"] == tomllib.loads(pack.read_text())["handoff"]["readback"]
     assert report["handoff"]["dispatch"] == "per-block-including-nested-handlers"
     assert report["coverage"] == dict(Extracted=1, LocallyCertified=1,
                                       ConditionallyMachineVerified=0, ClosedForProperty=0)
     # Both versions can be equally unsafe. Require rejection by Lean.
-    for mutation in ("BROKEN_HANDOFF", "BROKEN_LATE_WRITE"):
+    mutations = ["BROKEN_HANDOFF", "BROKEN_LATE_WRITE"]
+    if extensive:
+        mutations.extend(["BROKEN_IRQ_BYPASS", "BROKEN_IRQ_REGISTER", "BROKEN_IRQ_REPOST"])
+    for mutation in mutations:
         changed, _ = compile_fixture(directory / mutation, HERE / "safety.c", ["-D" + mutation])
         failed = replay_pair(changed, changed, pack)
         assert failed.returncode and "is false" in failed.stderr, failed.stderr
@@ -183,13 +188,20 @@ def check_handoff(directory, old, new, extensive):
             assert failed.returncode and "is false" in failed.stderr, (rows, failed.stderr)
         manifest = directory / "fence.toml"
         text = pack.read_text().replace('"safety.toml"', f'"{pack.parent / "safety.toml"}"')
-        for tag in ("compilerBarrier", "mfence"):
+        for tag in ("compilerBarrier", "mfence", "dmaRmb"):
             manifest.write_text(text.replace("dmaWmb", tag))
             failed = replay_pair(old, new, manifest)
             assert failed.returncode and "is false" in failed.stderr, failed.stderr
         manifest.write_text(text.replace("device", "x86Tso").replace("dmaWmb", "mfence"))
         result = replay_pair(old, new, manifest)
         assert result.returncode == 0, result.stderr
+        manifest.write_text(text.replace('["readl", "@status"]', '["publish_completion"]'))
+        conflict = replay_pair(old, new, manifest)
+        assert conflict.returncode and "cannot also be a fence" in conflict.stderr
+        manifest.write_text(text.split("readback =")[0])
+        legacy = replay_pair(old, new, manifest)
+        assert legacy.returncode == 0, legacy.stderr
+        assert "posted" not in json.loads(legacy.stdout)["handoff"]
 
 
 def check_safety(directory, extensive):

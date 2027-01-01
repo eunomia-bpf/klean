@@ -182,20 +182,12 @@ theorem advance {s t : State p} {l : Label} (ok : Good g s i cut)
   refine ⟨?_, by rw [cpu_install, same], ?_, lifted⟩
   · simp only [Good, cpu_install, code_install]
     refine ⟨rfl, ck, by rw [same]; exact bytes, fun ne => ?_⟩
-    cases hd : a.done
-    · have hfin : (finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a ||
-          (a.run b.length (cpu s i)).stopped) = false := by
-        by_contra h
-        rw [Bool.not_eq_false'] at h
-        simp [h] at ne
-      have running : (a.run b.length (cpu s i)).stopped = false :=
-        (Bool.or_eq_false_iff.mp hfin).2
-      have notcut : cut ((cpu s i).rip + BitVec.ofNat 64 b.length)
-          (a.run b.length (cpu s i)).rip = false := by
-        by_contra h
-        rw [Bool.not_eq_false'] at h
-        simp [hfin, h] at ne
-      exact ⟨running, by simpa [notcut] using next hd running⟩
+    cases hd : (a.done || (a.run b.length (cpu s i)).stopped)
+    · obtain ⟨hdone, running⟩ := Bool.or_eq_false_iff.mp hd
+      cases hc : cut ((cpu s i).rip + BitVec.ofNat 64 b.length)
+          (a.run b.length (cpu s i)).rip
+      · exact ⟨running, by simpa [hc] using next hdone running⟩
+      · simp [hd, hc] at ne
     · simp [hd] at ne
   · change mirror (a.run b.length (cpu s i)).mem = s.memory
     rw [same, mirrorEq]

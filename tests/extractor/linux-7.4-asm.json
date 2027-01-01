@@ -15,24 +15,24 @@
     "sites": 22069,
     "emptyMemoryClobber": 4427,
     "emptyRegister": 75,
-    "x86lean": 14687,
+    "x86lean": 14708,
     "LNSym": 0,
     "x86System": 2443,
-    "PrivAsmTCB": 437
+    "PrivAsmTCB": 416
   },
   "through_first_callbr": {
     "sites": 20436,
     "emptyMemoryClobber": 4194,
     "emptyRegister": 70,
-    "x86lean": 13755,
+    "x86lean": 13776,
     "LNSym": 0,
     "x86System": 2090,
-    "PrivAsmTCB": 327
+    "PrivAsmTCB": 306
   },
   "functions": {
     "with_sites": 5457,
-    "with_residual": 230,
-    "all_sites_discharged": 5227
+    "with_residual": 223,
+    "all_sites_discharged": 5234
   },
   "targets": {
     "i386-unknown-linux-code16": 66,
@@ -41,6 +41,7 @@
   "x86_groups": {
     "other": 2168,
     "hint": 264,
+    "wide": 21,
     "callbr": 563,
     "gs": 5766,
     "compare": 106,
@@ -56,12 +57,12 @@
   "coverage": {
     "property": "canonical sequential instruction effect",
     "Extracted": 22069,
-    "LocallyCertified": 21632,
+    "LocallyCertified": 21653,
     "ConditionallyMachineVerified": 0,
     "ClosedForProperty": 0
   },
   "residual_debt": {
-    "IsaContractDebt": 295,
+    "IsaContractDebt": 274,
     "MissingPrivilegeSemantics": 15,
     "MissingDeviceSemantics": 11,
     "MissingInterruptSemantics": 8,
@@ -99,7 +100,7 @@
   },
   "tcb_reasons": {
     "target": 66,
-    "unsupported": 211,
+    "unsupported": 190,
     "implicit-width": 9,
     "operands": 61,
     "alternatives": 78,
@@ -107,12 +108,12 @@
     "callbr": 9,
     "empty-other": 2
   },
-  "certificates": 212,
+  "certificates": 215,
   "residual_comparison": {
-    "previous": 444,
-    "current": 437,
-    "removed": 7,
-    "base": "eb818a2"
+    "previous": 437,
+    "current": 416,
+    "removed": 21,
+    "base": "90d1c67"
   },
   "callee_obligations": {
     "edges": 1631,

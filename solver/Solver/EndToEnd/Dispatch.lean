@@ -23,7 +23,7 @@ def produces (xs : Names) (reads : Bool) : Instr → Bool
   | .icmp _ _ a b => known xs a && known xs b
   | .binop op fl w a b => opSafeWide op fl w && known xs a && known xs b
   | .select c _ a b => known xs c && known xs a && known xs b
-  | .zext _ _ a | .sext _ _ a => known xs a
+  | .zext _ _ a false | .sext _ _ a => known xs a
   | .trunc _ _ a fl => !fl.nsw && !fl.nuw && known xs a
   | .freeze .. => true
   | .load .. => reads
@@ -125,8 +125,13 @@ private theorem result {i : Instr} {n : String}
     · simp [applyInstr, eq, Option.bind_eq_some_iff] at step
       obtain ⟨x, _, rfl⟩ := step
       cases x <;> exact bind _
-  all_goals
-    rename_i fw tw a
+  case zext fw tw a neg =>
+    cases neg <;> simp at ok
+    obtain ⟨x, hx⟩ := value h ok fw
+    simp [applyInstr, hx, evalZext, Scalar.map] at step
+    subst t
+    exact bind _
+  case sext fw tw a =>
     obtain ⟨x, hx⟩ := value h ok fw
     simp [applyInstr, hx, Scalar.map] at step
     subst t

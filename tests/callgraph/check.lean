@@ -260,4 +260,29 @@ example : Memory.checkPart .order recGraph (joinMemory [] [loadWord])
 example : Memory.checkPart .order recGraph (joinMemory ["join"] [loadWord])
     (joinMemory ["join"] [loadWord]) = false := by decide +kernel
 
+private def answer (name : String) (v : Val) : Fn :=
+  { name, params := [], ret := .i 32, blocks := [⟨"entry", [], .ret (some v)⟩] }
+
+private def dispatchStore (v : Val) (keys : List String) (slots := [0, 1])
+    (extra : List Stmt := []) : Memory.Code :=
+  let call : Call := { callee := .indirect (.reg "fp"), args := [], ret := some (.i 32) }
+  let caller := function "save" ([⟨some "x", .call call⟩] ++ extra ++ [saveWord (.reg "x")])
+  .fork 2
+    (.fork 1
+      (.leaf 0 ⟨⟨10, answer "a" (.int 32 1), []⟩, false, [], none⟩)
+      (.leaf 1 ⟨⟨11, answer "b" v, []⟩, false, [], none⟩))
+    (.leaf 2 ⟨⟨12, caller, [("%fp", slots)]⟩, true, [], some keys⟩)
+
+private def checkedPayload (code : Memory.Code) := Payload.checkPart memoryGraph code code
+
+example : Payload.Verified (dispatchStore (.int 32 2) ["x"]) :=
+  Payload.verified (g := memoryGraph) (by decide +kernel)
+
+-- A proposal cannot hide a poisoned slot, omit the result register or
+-- overwrite a tracked result with a potentially poisoned read.
+example : checkedPayload (dispatchStore .poison ["x"]) = false := by decide +kernel
+example : checkedPayload (dispatchStore .poison ["x"] [0]) = false := by decide +kernel
+example : checkedPayload (dispatchStore .null []) = false := by decide +kernel
+example : checkedPayload (dispatchStore .null ["x"] [0, 1] [loadWord]) = false := by decide +kernel
+
 end CallGraphTests

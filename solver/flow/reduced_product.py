@@ -104,8 +104,12 @@ def binary(op, flags, width, left, right):
             return WORD
     if op == "add" and not flags.get("nuw") and -sign <= x.lo + y.lo and x.hi + y.hi < sign:
         return WORD
-    if op in ("udiv", "urem") and b.lo > 0 and (op == "urem" or not flags.get("exact")):
-        return WORD
+    if op in ("udiv", "urem") and 0 < b.lo <= b.hi:
+        if op == "udiv":
+            if flags.get("exact"):
+                return None
+            return Span(a.lo // b.hi, a.hi // b.lo)
+        return a if a.hi < b.lo else Span(0, min(a.hi, b.hi - 1))
     if op in ("sdiv", "srem") and (op == "srem" or not flags.get("exact")):
         if (y.lo > 0 or y.hi < 0) and (y.hi < -1 or y.lo > -1 or x.lo > -sign):
             return WORD
@@ -124,6 +128,27 @@ def binary(op, flags, width, left, right):
     return None
 
 
+def comparison(pred, width, left, right):
+    """Only force an i1 when the whole product of masked ranges agrees."""
+    a, b = left.clip(width), right.clip(width)
+    if pred in ("eq", "ne"):
+        same = a.lo == a.hi == b.lo == b.hi
+        apart = a.hi < b.lo or b.hi < a.lo
+        yes, no = (same, apart) if pred == "eq" else (apart, same)
+    else:
+        if pred.startswith("s"):
+            a, b = a.signed(width), b.signed(width)
+        if pred in ("ugt", "uge", "sgt", "sge"):
+            a, b = b, a
+        if pred in ("ult", "ugt", "slt", "sgt"):
+            yes, no = a.hi < b.lo, b.hi <= a.lo
+        elif pred in ("ule", "uge", "sle", "sge"):
+            yes, no = a.hi <= b.lo, b.hi < a.lo
+        else:
+            return Span(0, 1)
+    return Span(1, 1) if yes else Span(0, 0) if no else Span(0, 1)
+
+
 def incoming(ins, pred, slot):
     for value, label in ins["incoming"]:
         if ("entry" if label == slot else label.lstrip("%")) == pred:
@@ -137,9 +162,14 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
     if op == "icmp":
         operands = extract.icmp_operands(ins)
         width = int(extract.iw(ins["ty"]))
-        if operands and all(read(env, v, width) for v in operands):
+        if not operands:
+            return None
+        a, b = (read(env, v, width) for v in operands)
+        if a is None or b is None:
+            return None
+        if not ins["ty"].startswith("i"):
             return Span(0, 1)
-        return None
+        return comparison(ins["pred"], width, a, b)
     w = int(extract.iw(ins.get("ty"), 32)) or 32
     if op == "call" and "checked" not in ins:
         name = ins["callee"]
@@ -234,10 +264,12 @@ def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
             w = int(extract.iw(test["ty"], 32)) or 32
             s = env[test["lhs"]]
             if s.hi is not None and s.hi < 1 << w:
-                limit = max(0, int(test["rhs"]) % (1 << w) - 1)
-                yes = env.copy()
-                yes[test["lhs"]] = Span(s.lo, min(s.hi, limit))
+                limit = int(test["rhs"]) % (1 << w)
+                yes, no = env.copy(), env.copy()
+                yes[test["lhs"]] = Span(s.lo, max(s.lo, min(s.hi, limit - 1)))
+                no[test["lhs"]] = Span(min(s.hi, max(s.lo, limit)), s.hi)
                 edges[0] = (edges[0][0], yes)
+                edges[1] = (edges[1][0], no)
     return edges
 
 

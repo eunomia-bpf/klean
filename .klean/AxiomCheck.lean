@@ -46,6 +46,7 @@ import Solver.EndToEnd.BootRelocation
 import Solver.EndToEnd.Deadlock
 import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
+import Solver.EndToEnd.LinkedAllocation
 import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
 import Solver.EndToEnd.LinkedWritesBound
@@ -348,6 +349,7 @@ open Lean
     ``Solver.EndToEnd.LinkedExit.taken,
     ``Solver.EndToEnd.LinkedExit.replay,
     ``Solver.EndToEnd.LinkedExit.batch,
+    ``Solver.EndToEnd.LinkedExit.exclusion,
     ``Solver.EndToEnd.LinkedGraph.boundary_iff,
     ``Solver.EndToEnd.LinkedGraph.Node.retire,
     ``Solver.EndToEnd.LinkedGraph.checked_step,
@@ -1530,6 +1532,12 @@ open Lean
     ``Solver.EndToEnd.LinkedPointer.batch,
     ``Solver.EndToEnd.LinkedPointer.Receipt.bounded,
     ``Solver.EndToEnd.LinkedPointer.batchBounds,
+    ``Solver.EndToEnd.LinkedAllocation.reserve_step,
+    ``Solver.EndToEnd.LinkedAllocation.extend_frame,
+    ``Solver.EndToEnd.LinkedAllocation.execution,
+    ``Solver.EndToEnd.LinkedAllocation.entry,
+    ``Solver.EndToEnd.LinkedAllocation.verified,
+    ``Solver.EndToEnd.LinkedAllocation.batch,
     ``Solver.EndToEnd.LinkedWrites.Store.step,
     ``Solver.EndToEnd.LinkedWrites.write_frame,
     ``Solver.EndToEnd.LinkedWrites.Action.frame,

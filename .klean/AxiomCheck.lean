@@ -1710,6 +1710,7 @@ run_meta do
     ``Solver.CallGraph.LinkedDispatch.loadAt,
     ``Solver.CallGraph.LinkedDispatch.resolve,
     ``Solver.CallGraph.LinkedDispatch.Resolved.invoke,
+    ``Solver.CallGraph.LinkedDispatch.budgetAt,
     ``Solver.CallGraph.ownership,
     ``Solver.CallGraph.Budget.Code.lookup_image,
     ``Solver.CallGraph.Budget.erasure,

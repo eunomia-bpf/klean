@@ -983,6 +983,7 @@ open Lean
     ``Klean.Llvm.evalBinop_of_instrSafe,
     ``Klean.Llvm.applyInstr_binop_safe,
     ``Klean.Llvm.evalBinop_ne_none_of_opSafeWide,
+    ``Klean.Llvm.evalBinop_ne_none_of_opSafeRight,
     ``Klean.Llvm.evalBinop_ne_none_of_binopSafe,
     ``Klean.Llvm.trap_sdiv_intmin,
     ``Klean.Llvm.poison_shl_range,

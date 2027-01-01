@@ -55,7 +55,7 @@ jobs:
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build klean
-        run: lake build
+        run: lake build -j 4
       - name: Save elan toolchain, Lake packages, and build artifacts
         if: steps.lean-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -70,13 +70,13 @@ jobs:
         run: python3 scripts/check_generic_only.py
       - name: Build extractor, solver, and umbrella CLIs
         run: |
-          lake build klean-extract klean-solve klean
+          lake build -j 4 klean-extract klean-solve klean
           .lake/build/bin/klean-extract --help
           .lake/build/bin/klean-solve --help
           .lake/build/bin/klean extract --help
           .lake/build/bin/klean solve --help
       - name: Axiom selftest
-        run: lake build Klean.AxiomSelftest
+        run: lake build -j 4 Klean.AxiomSelftest
       - name: Bundle checks
         run: |
           lake env lean .klean/AxiomCheck.lean

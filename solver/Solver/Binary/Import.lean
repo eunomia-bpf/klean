@@ -81,7 +81,7 @@ def Receipt (client provider : File) (text : Mapping) (r : Row) : Prop :=
   matchesEntry client provider text r = true ∧
   (∃ img, parse client.bytes false = some img ∧
     ∃ g ∈ img.segments, g.write = true ∧ g.base ≤ r.site ∧ r.site + 8 ≤ g.base + g.size) ∧
-  ∃ img, parse provider.bytes false = some img ∧ text.segment provider ∈ img.segments ∧
+  ∃ img, parse provider.bytes false = some img ∧ text.ok provider ∧ text.segment provider ∈ img.segments ∧
     text.base ≤ r.pc ∧ r.pc + max 1 r.size ≤ text.base + text.len ∧
     ∀ before, fetch (load img before) r.pc (max 1 r.size) =
       provider.slice (text.off + (r.pc-text.base)) (max 1 r.size)
@@ -96,7 +96,7 @@ theorem receipt {client provider : File} {c p : Image} {text : Mapping} {r : Row
     (extent : text.base ≤ r.pc ∧ r.pc + max 1 r.size ≤ text.base + text.len)
     (checked : matchesEntry client provider text r = true) :
     Receipt client provider text r :=
-  ⟨checked, ⟨c, consumer, g, slot, writable⟩, p, parsed, mem, extent.1, extent.2, fun before =>
+  ⟨checked, ⟨c, consumer, g, slot, writable⟩, p, parsed, valid, mem, extent.1, extent.2, fun before =>
     fetch_slice valid mem (load_loaded (parse_check parsed) before) extent.1 extent.2⟩
 
 end Solver.Binary.Import

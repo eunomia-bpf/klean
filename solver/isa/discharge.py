@@ -496,6 +496,10 @@ REGISTER_OPS = {
        for op in ("rdfsbase", "rdgsbase", "str")},
     **{f"{op} $0": (op, f"{op}q %rcx", ["r"], "void", ["i64"])
        for op in ("wrfsbase", "wrgsbase")},
+    # MOV r32, Sreg zero-extends the selector. Loads of a segment stay open.
+    **{f"movl %{seg},${{0:k}}": (f"readSegment .{seg}", f"movl %{seg}, %ecx",
+                                ["=r"], "i64", [])
+       for seg in ("es", "ds", "fs", "gs")},
 }
 
 
@@ -1179,7 +1183,8 @@ def project(site, reason):
         if special.kind == "platformRegister":
             edge.update(operation=special.op[1:], feature="external",
                         register_binding="external")
-            if special.op in (".rdrand", ".rdseed", ".xgetbv", ".str"):
+            if special.op.startswith(".readSegment") or special.op in (
+                    ".rdrand", ".rdseed", ".xgetbv", ".str"):
                 edge["response"] = "external"
             if special.op == ".serialize":
                 edge["order"] = "hwFence"

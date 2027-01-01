@@ -255,6 +255,28 @@ theorem trapped (a : State) : count (syscall a) = count a ∧
 variable {p : Platform} {i : CpuId} {space : Privilege.Space} {priv : Region} {site : UserCopy.Site}
   {pc pa : Nat} {dst : UserCopy.Window}
 
+private theorem mapM_take {α β : Type} {f : α → Option β} {xs : List α} {ys : List β}
+    (read : xs.mapM f = some ys) (k : Nat) :
+    (xs.take k).mapM f = some (ys.take k) := by
+  induction xs generalizing ys k with
+  | nil => simp [List.mapM_nil] at read; subst ys; simp
+  | cons x xs ih =>
+    cases hx : f x <;> cases ht : xs.mapM f <;>
+      simp [List.mapM_cons, hx, ht] at read
+    subst ys
+    cases k with
+    | zero => rfl
+    | succ k => simp [List.mapM_cons, hx, ih ht k]
+
+/-- Reading fewer bytes through the returned translations gives the
+corresponding initial segment, even if the full request would fault. -/
+theorem prefix_take {space : Privilege.Space} {entries : Tlb} {m : PhysicalMemory}
+    {a : Arch.X86.State} {n k : Nat} {bs : List UInt8}
+    (read : prefixBytes space entries m a n = some bs) (le : k ≤ n) :
+    prefixBytes space entries m a k = some (bs.take k) := by
+  unfold prefixBytes at *
+  simpa only [List.take_range, Nat.min_eq_left le] using mapM_take read k
+
 /-- SYSRET retains the handler's cache and restores the buffer registers.
 Read with the actual returned CPU state, even if the handler warmed the cache. -/
 theorem returned_prefix {cfg : Arch.X86.Config} {w u : LinkedBlock.State p}
@@ -319,6 +341,52 @@ theorem copy_return (s : Memory.State p .sc) (i : CpuId) {b : State} {entries : 
   unfold prefixBytes
   change userRead space entries r.ram = _ at isolatedView
   rw [isolatedView]
+
+/-- The handler supplies the number of accepted bytes in RAX. After a
+translated SYSRET, both the completed copy and its sent prefix are readable
+in the caller's view. Only the completed range needs stable translations. -/
+def ReturnsPrefix (p : Platform) (i : CpuId) (space : Privilege.Space) (entries : Tlb)
+    (priv : Region) (b : State) (m : PhysicalMemory) (n : Nat) (seen rest : List UInt8) : Prop :=
+  ∀ (cfg : Arch.X86.Config) (w : LinkedBlock.State p),
+    w.memory = m → Saved b (w.cpus i).arch →
+    (cpu w i).regs.get .rax = BitVec.ofNat 64 seen.length →
+    (cpu w i).stopped = false → (w.cpus i).arch.mode = .kernel →
+    ((w.cpus i).arch.read .efer)[0] = true → _root_.X86.canonical (b.isa.rip + 2) = true →
+    ∀ pa next : Nat,
+    Maps space.kernel (tlb w i) (cpu w i).rip.toNat pa Isa.Syscall.Direction.leave.bytes.length →
+    (Image.fetch w.memory pa Isa.Syscall.Direction.leave.bytes.length).map UInt8.toBitVec =
+      Isa.Syscall.Direction.leave.bytes →
+    Maps space.user (space.restrict (tlb w i)) (b.isa.rip + 2).toNat next 1 →
+    Separate space (tlb w i) priv → SamePrefixMapping space entries (tlb w i) b n →
+    ∃ u, (SyscallEntry.returnMachine p space cfg i).step w (.vis (.syscallReturn i)) u ∧
+      (u.cpus i).arch.mode = .user ∧ (cpu u i).rip = b.isa.rip + 2 ∧
+      ((cpu u i).regs.get .rax).toNat = seen.length ∧
+      prefixBytes space (tlb u i) u.memory (u.cpus i).arch n = some (seen ++ rest) ∧
+      prefixBytes space (tlb u i) u.memory (u.cpus i).arch
+        ((cpu u i).regs.get .rax).toNat = some seen
+
+/-- Device execution preserves copy RAM. Transport the visibility guarantee
+from `copy_return` across that execution and narrow it to the reported count. -/
+theorem returns_prefix {entries : Tlb} {b : State} {m ram : PhysicalMemory}
+    {n : Nat} {seen rest : List UInt8} (same : m = ram)
+    (size : seen.length + rest.length = n) (limit : n ≤ count b)
+    (returned : ∀ {cfg : Arch.X86.Config} {w u : LinkedBlock.State p},
+      w.memory = ram → Saved b (w.cpus i).arch →
+      (returnMachine p space cfg i).step w (.vis (.syscallReturn i)) u →
+      SamePrefixMapping space entries (tlb w i) b n →
+      prefixBytes space (tlb u i) u.memory (u.cpus i).arch n = some (seen ++ rest)) :
+    ReturnsPrefix p i space entries priv b m n seen rest := by
+  have bound : seen.length ≤ n := size ▸ Nat.le_add_right _ _
+  have fit : seen.length < 2^64 :=
+    Nat.lt_of_le_of_lt (Nat.le_trans bound limit) (b.isa.regs.get .rdx).isLt
+  intro cfg w ram saved result live kernel sce validPC pa next maps bytes back separate mapping
+  obtain ⟨u, step, _, mode, pc, rax, _⟩ :=
+    SyscallEntry.leave (space := space) (i := i) cfg saved live kernel sce validPC maps bytes back separate
+  have amount : ((cpu u i).regs.get .rax).toNat = seen.length := by
+    rw [rax, result, BitVec.toNat_ofNat, Nat.mod_eq_of_lt fit]
+  have visible := returned (ram.trans same) saved step mapping
+  refine ⟨u, step, mode, pc, amount, visible, ?_⟩
+  rw [amount, prefix_take visible bound, List.take_left]
 
 /-- Trap, copy, port output and return for one caller. `b` is the state at
 the SYSCALL instruction after the stub's register moves. The first conjunct

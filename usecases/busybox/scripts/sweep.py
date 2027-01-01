@@ -227,6 +227,8 @@ def summary(report):
         "Dispatch code fetch after function relocations": report["dispatch_table"]["code_fetch"]["tiers"],
         **report["sized_ranges"],
     }
+    if fetch := report["function_relocations"].get("code_fetch"):
+        properties["Provider code fetch through installed function slots"] = fetch["tiers"]
     tiers = ("Extracted", "LocallyCertified", "ConditionallyMachineVerified", "ClosedForProperty")
     print("Property", *tiers, sep="\t")
     for prop, values in properties.items():

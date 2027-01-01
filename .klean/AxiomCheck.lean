@@ -44,6 +44,7 @@ import Solver.EndToEnd.BootRelocation
 import Solver.EndToEnd.Deadlock
 import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
+import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.EndToEnd.SSA
@@ -122,8 +123,11 @@ import Solver.EndToEnd.TranslatedBlock
 import Solver.EndToEnd.SyscallEntry
 import Solver.EndToEnd.UserCopy
 import Solver.EndToEnd.CopyOut
+import Solver.EndToEnd.CopyReplay
 import Solver.EndToEnd.PolledCopy
+import Solver.EndToEnd.PolledReturn
 import Solver.EndToEnd.PostedCopy
+import Solver.EndToEnd.PostedSplit
 import Solver.EndToEnd.PostedReturn
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
@@ -326,6 +330,12 @@ open Lean
     ``Solver.EndToEnd.LinkedGraph.good_install,
     ``Solver.EndToEnd.LinkedGraph.Node.frame,
     ``Solver.EndToEnd.LinkedGraph.advance,
+    ``Solver.EndToEnd.LinkedGraph.progressWith,
+    ``Solver.EndToEnd.LinkedRange.retire,
+    ``Solver.EndToEnd.LinkedRange.advance,
+    ``Solver.EndToEnd.LinkedRange.simulation,
+    ``Solver.EndToEnd.LinkedRange.verified,
+    ``Solver.EndToEnd.LinkedRange.replay,
     ``Solver.EndToEnd.LinkedGraph.progress,
     ``Solver.EndToEnd.LinkedGraph.simulation,
     ``Solver.EndToEnd.LinkedGraph.verified,
@@ -1738,17 +1748,22 @@ run_meta do
   let bad := Klean.badAxiomsOf (← getEnv) [``Solver.Certificate.LinkedArray.verified,
     ``Solver.Certificate.LinkedArray.preserved,
     ``Solver.Certificate.LinkedArray.preservedCode,
-    ``Solver.Certificate.LinkedArray.installed]
+    ``Solver.Certificate.LinkedArray.installed,
+    ``Solver.Certificate.LinkedArray.fetched]
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println "AxiomGate ok (indexed ELF function array)"
 
 run_meta do
   let cs := [``Solver.EndToEnd.CopyOut.buffered_prefix,
+    ``Solver.EndToEnd.CopyReplay.check_iff,
+    ``Solver.EndToEnd.CopyReplay.execute,
     ``Solver.EndToEnd.PolledCopy.payload,
     ``Solver.EndToEnd.PolledCopy.replay_iff,
     ``Solver.EndToEnd.PolledCopy.execute,
     ``Solver.EndToEnd.PostedCopy.check_iff,
     ``Solver.EndToEnd.PostedCopy.execute,
+    ``Solver.EndToEnd.PostedSplit.split_feed,
+    ``Solver.EndToEnd.PostedSplit.execute,
     ``Solver.EndToEnd.CopyOut.buffered,
     ``Solver.EndToEnd.CopyOut.certified,
     ``Solver.EndToEnd.CopyOut.replay]
@@ -1771,6 +1786,10 @@ run_meta do
     ``Solver.EndToEnd.WritePath.returned_prefix,
     ``Solver.EndToEnd.WritePath.returned_buffer,
     ``Solver.EndToEnd.WritePath.copy_return,
+    ``Solver.EndToEnd.WritePath.prefix_take,
+    ``Solver.EndToEnd.WritePath.returns_prefix,
+    ``Solver.EndToEnd.PolledReturn.ready_count,
+    ``Solver.EndToEnd.PolledReturn.execute,
     ``Solver.EndToEnd.PostedReturn.prefix_take,
     ``Solver.EndToEnd.PostedReturn.execute,
     ``Solver.EndToEnd.WritePath.roundtrip]

@@ -9,6 +9,7 @@ import Solver.Machine.Interrupt
 import Solver.Machine.Memory
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
+import Solver.EndToEnd.Refinement
 import Solver.Flow
 import Solver.FlowCheck
 import Solver.Machine.DMA
@@ -48,6 +49,14 @@ open Lean
     ``Klean.FlowCheck.nested_release_preserves_outer,
     ``Klean.FlowCheck.nested_release_balanced,
     ``Klean.FlowCheck.nested_overrelease_rejected,
+    ``Solver.Certificate.Path.follow_sound,
+    ``Solver.Certificate.Path.lower_sound,
+    ``Solver.Certificate.Path.linked_sound,
+    ``Solver.Certificate.Path.Returns.unique,
+    ``Solver.Certificate.Path.Emits.unique,
+    ``Solver.Certificate.Path.Realizes.unique,
+    ``Solver.EndToEnd.TransactionRefinement.satisfied,
+    ``Solver.EndToEnd.linked_transaction,
     ``Solver.Core.CpuRule.view,
     ``Solver.Core.CpuRule.refine,
     ``Solver.Core.CpuRule.refine_steps,

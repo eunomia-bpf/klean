@@ -14,6 +14,7 @@ import Solver.EndToEnd.CallFrame
 import Solver.EndToEnd.RelyGuarantee
 import Solver.EndToEnd.Boot
 import Solver.EndToEnd.CallResource
+import Solver.EndToEnd.Deadlock
 import Solver.Flow
 import Solver.EndToEnd.Flow
 import Solver.EndToEnd.Dispatch
@@ -151,6 +152,15 @@ open Lean
     ``Solver.Certificate.Path.Realizes.unique,
     ``Solver.EndToEnd.TransactionRefinement.satisfied,
     ``Solver.EndToEnd.linked_transaction,
+    ``Solver.EndToEnd.Deadlock.Ordered.not_deadlocked,
+    ``Solver.EndToEnd.Deadlock.Ordered.exists_runnable,
+    ``Solver.EndToEnd.Deadlock.check_sound,
+    ``Solver.EndToEnd.Deadlock.satisfied,
+    ``Solver.EndToEnd.Deadlock.progress,
+    ``Solver.EndToEnd.Deadlock.Nesting.ordered,
+    ``Solver.EndToEnd.Deadlock.inversion_deadlocked,
+    ``Solver.EndToEnd.Deadlock.Nesting.no_inversion,
+    ``Solver.EndToEnd.Deadlock.service_satisfied,
     ``Solver.EndToEnd.RelyGuarantee.Component.reachable,
     ``Solver.EndToEnd.RelyGuarantee.Component.satisfied,
     ``Solver.EndToEnd.RelyGuarantee.par,

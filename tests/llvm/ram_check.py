@@ -33,14 +33,16 @@ abbrev ioConfig (nd : Bool) : DeviceConfig :=
 def tables (v : CpuVA) : Option PhysAddr :=
   if 17 ≤ v.addr && v.addr < 25 || 32 ≤ v.addr && v.addr < 36 then some (v.addr + 48) else none
 
-abbrev beginRam (s : System p d) (f : Fn) (op arg : Word) (data : Word) : System p d :=
-  let args := [op, ptrOf 1 0, ptrOf 2 0, arg]
+abbrev beginArgs (s : System p d) (f : Fn) (args : List Word) (data : Word) : System p d :=
   { s with
     cpus := fun c => { s.cpus c with
       control := (Effect.enter f args {mem := Mem.empty, choices := fun _ => 123}).getD (.faulted "entry")
       tlb := fun _ => none }
     memory := fun a => if a < 65 then 0 else (data / 2 ^ (8 * (a.toNat - 65))).toUInt8
     memorySys := {s.memorySys with tables := fun _ => tables, poison := fun _ => false } }
+
+abbrev beginRam (s : System p d) (f : Fn) (op arg : Word) (data : Word) : System p d :=
+  beginArgs (p := p) (d := d) s f [op, ptrOf 1 0, ptrOf 2 0, arg] data
 
 def buffer : Region := fun a => 65 ≤ a && a < 73
 
@@ -147,6 +149,52 @@ example (s t : System p (ioConfig false).spec) (op : BitVec {w}) (x y : BitVec 8
                 observations.append(f"(fn_buffer{w}, {op}, {y}, {x}, {dst.value})")
                 result = mixed(op, (byte * 2)(0, x), ctypes.byref(dst), y)
                 readbacks.append(f"(fn_mixed{w}, {op}, {y}, {x}, {result})")
+
+# Check the return and the posted queue on both edges of a checked write.
+checked = []
+for sign, ty, ext in [("u", "unsigned char", "c"), ("s", "signed char", "cpp")]:
+    source = work / f"checked.{ext}"
+    linkage = 'extern "C"' if ext == "cpp" else ""
+    ops = [("add", "+"), ("sub", "-"), ("mul", "*")]
+    source.write_text("".join(f"""
+{linkage}
+int checked_{sign}{op}({ty} x, {ty} y, volatile {ty} *dst) {{
+    {ty} result;
+    if (__builtin_{op}_overflow(x, y, &result)) return 0;
+    *dst = result;
+    return 1;
+}}
+""" for op, _ in ops))
+    emit(subprocess.check_output(["clang", "-O1", "-S", "-emit-llvm", source, "-o", "-"], text=True))
+    for op, symbol in ops:
+        out.write(f"""example (s : System p (ioConfig false).spec) (x y : BitVec 8) :
+    Returns p (ioConfig false).spec ioRoutes 0 16
+      (beginArgs (p := p) (d := (ioConfig false).spec) {{s with bus := fun _ => []}}
+        fn_checked_{sign}{op} [x.toNat, y.toNat, ptrOf 2 0] 0)
+      (fun tr t v => if x.{sign}{op}Overflow y then
+        v = .word 0 ∧ t.bus 3 = [] ∧ tr.all (fun l => match l with
+          | .vis (.mmioWrite ..) => false
+          | _ => true) = true
+        else v = .word 1 ∧ (match t.bus 3 with
+          | [(_, a)] => a.toNat = (x {symbol} y).toNat
+          | _ => False))
+      (some (bankSamples (ioConfig false) (fun _ _ _ => none))) := by llvm_ram
+""")
+    for opt in ("-O0", "-O2"):
+        so = work / f"checked{sign}{opt}.so"
+        subprocess.run(["clang", opt, "-shared", "-fPIC", source, "-o", so], check=True)
+        for op, _ in ops:
+            name = f"checked_{sign}{op}"
+            call = getattr(ctypes.CDLL(str(so)), name)
+            byte = ctypes.c_uint8 if sign == "u" else ctypes.c_int8
+            call.argtypes = [byte, byte, ctypes.POINTER(byte)]
+            call.restype = ctypes.c_int
+            for x, y in [(0, 1), (127, 1), (128, 1), (128, 255), (255, 1), (17, 16), (3, 2)]:
+                dst = byte(42)
+                result = call(x, y, ctypes.byref(dst))
+                if not result and dst.value != 42:
+                    raise AssertionError("unexpected write on overflow")
+                checked.append(f"(fn_{name}, {x}, {y}, {result}, {dst.value % 256})")
 
 # Repeated reads must consume independent samples only after successful issue.
 emit("""define i8 @sample(i32 %op, ptr %src, ptr %dst, i8 %arg) {
@@ -319,6 +367,16 @@ def main : IO Unit := do
     unless t.memory 80 == expected && !t.memorySys.poison 80 do throw (IO.userError "byte mismatch")
   let cfg := ioConfig false
   let samples := some (bankSamples cfg (fun _ _ _ => none))
+  let checked : List (Fn × Word × Word × Word × Word) := [""" + ",\n    ".join(checked) + """]
+  for (f, x, y, result, expected) in checked do
+    let s := beginArgs (p := base) (d := cfg.spec) (initial cfg.spec) f [x, y, ptrOf 2 0] 0
+    let some (tr, t) := run base cfg.spec ioRoutes 0 16 s samples | throw (IO.userError "missing check")
+    let .halted (.word v) := (t.cpus 0).control | throw (IO.userError "missing status")
+    let writes := tr.filterMap fun l => match l with
+      | .vis (.mmioWrite _ _ _ _ a) => some a.toNat
+      | _ => none
+    unless v == result && writes == (if result == 0 then [] else [expected]) &&
+        writes == (t.bus 3).map (fun a => a.2.toNat) do throw (IO.userError "checked write")
   let mixed : List (Fn × Word × Word × UInt8 × UInt8) := [""" + ",\n    ".join(readbacks) + """]
   for (f, op, arg, byte, expected) in mixed do
     let s := beginRam (p := base) (d := cfg.spec) (initial cfg.spec) f op arg byte.toNat
@@ -379,5 +437,5 @@ proof.write_text(out.getvalue())
 subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", "--run", proof], cwd=ROOT, check=True)
 subprocess.run(["lake", "env", "lean", "-DwarningAsError=true",
                 "tests/llvm/RamLoop.lean"], cwd=ROOT, check=True)
-print(f"18 universal translated specifications, {len(observations)} byte, "
+print(f"24 universal translated specifications, {len(checked)} checked writes, {len(observations)} byte, "
       f"{len(observations)} inbound DMA, {len(readbacks)} readback and {len(returns)} spill observations passed")

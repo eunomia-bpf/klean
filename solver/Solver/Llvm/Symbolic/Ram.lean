@@ -17,7 +17,7 @@ def supported (f : Frame) : Bool :=
   match f.block.body with
   | [] => true
   | st :: _ => match st.body with
-    | .extram .. | .insertvalue .. | .extractvalue .. => false
+    | .extram .. | .insertvalue .. => false
     | .load (.i _) .. | .store (.i _) .. => true
     | .load .. | .store .. => false
     | _ => true
@@ -508,14 +508,14 @@ macro "llvm_ram" : tactic => `(tactic|
        dsimp +zetaDelta only [Effect.setControl, DMA.store]
        simp (disch := omega) [Nat.toUInt64, UInt64.lt_iff_toNat_lt, Nat.mod_eq_of_lt,
          ite_eq_left, ite_eq_right] <;> rfl
-   all_goals try simp [mask, maskU, evalZext] at *
+   all_goals try simp [mask, maskU, evalZext, OverflowOp.overflow, OverflowOp.wrapped] at *
    all_goals try simp_all only [Option.isNone_none, Option.isNone_some]
    all_goals try dsimp +zetaDelta only [Effect.setControl, DMA.store]
    all_goals try simp [DMA.update, DeviceConfig.spec, DeviceConfig.write, DeviceConfig.put,
      DMA.writeLE, DMA.readLE, DMA.mark, typeSize, layout, layoutAux, tyDepth, mask, maskU, Word, Bits, Ty.bits, List.range_succ] at *
    all_goals try simp (disch := omega) only [Nat.mod_eq_of_lt, ite_eq_left, ite_eq_right] at *
    all_goals try simp only [deferred.eq_1, evalBinop, Option.map_some, Option.getD_some,
-     BitVec.ofNat_toNat]
+     BitVec.ofNat_toNat, OverflowOp.wrapped]
    all_goals try simp (disch := omega) [UInt64.toNat_ofNat, Nat.mod_eq_of_lt]
    all_goals try simp only [ite_true, ite_false, ← BitVec.toNat_xor, ← BitVec.toNat_or, ← BitVec.toNat_and]
    all_goals try simp (disch := omega) only [Nat.mod_eq_of_lt]

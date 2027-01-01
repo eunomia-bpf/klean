@@ -30,6 +30,12 @@ name = "lnsym"
 git = "https://github.com/leanprover/LNSym.git"
 rev = "9dbef107d4ffc5d1e9b0816c5b3f70d97c4de57e"
 
+[[require]]
+name = "iris"
+git = "https://github.com/leanprover-community/iris-lean.git"
+rev = "v4.35.0"
+subDir = "Iris"
+
 [[lean_lib]]
 name = "Solver"
 srcDir = "solver"

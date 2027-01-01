@@ -119,21 +119,56 @@ def Implements (vm : CpuRule Q) (rel : Snapshot V → CpuState Q → Prop) (f : 
     ∃ q', vm i q (row.label i) q' ∧
       rel (((b.effect row.op s).apply (b.observe s)).project regs mem) q'
 
+theorem vmStep (checked : b.Checked table) (vm : CpuRule Q) (rel : Snapshot V → CpuState Q → Prop)
+    (matchesVM : ∀ f, b.Implements table regs mem vm rel f)
+    {s : MachineState P} {u : MachineState Q} {i : CpuId} {l : Label} {d : CpuState P}
+    (linked : ∀ j, rel (b.project regs mem (s.cpus j).arch) (u.cpus j))
+    (step : b.actual table i (s.cpus i) l d) :
+    ∃ q, vm i (u.cpus i) l q ∧
+      ∀ j, rel (b.project regs mem ((replaceCpu s i d).cpus j).arch) ((replaceCpu u i q).cpus j) := by
+  obtain ⟨row, h, rfl, _, _, _, _, eq⟩ := b.sound table checked i _ _ _ step
+  obtain ⟨q, hq, link⟩ := matchesVM _ i _ row _ rfl h (linked i)
+  refine ⟨q, hq, ?_⟩
+  intro j
+  by_cases hj : j = i
+  · subst j
+    simpa only [replaceCpu, ite_true, project, eq] using link
+  · simpa only [replaceCpu, ite_eq_right hj] using linked j
+
 def vmSim (checked : b.Checked table) (vm : CpuRule Q) (rel : Snapshot V → CpuState Q → Prop)
     (matchesVM : ∀ f, b.Implements table regs mem vm rel f) :
     ForwardSim (CpuRule.machine (b.actual table)) (CpuRule.machine vm) some where
   rel s t := ∀ i, rel (b.project regs mem (s.cpus i).arch) (t.cpus i)
   sim := by
     rintro s l _ t linked ⟨i, d, step, rfl⟩
-    obtain ⟨row, h, rfl, _, _, _, _, eq⟩ := b.sound table checked i _ _ _ step
-    obtain ⟨q, hq, link⟩ := matchesVM _ i _ row _ rfl h (linked i)
-    refine ⟨replaceCpu t i q, Steps.single (M := CpuRule.machine vm) (l := row.label i)
-      ⟨i, q, hq, rfl⟩, ?_⟩
-    intro j
-    by_cases hj : j = i
-    · subst j
-      simpa only [replaceCpu, ite_true, project, eq] using link
-    · simpa only [replaceCpu, ite_eq_right hj] using linked j
+    obtain ⟨q, hq, link⟩ := b.vmStep table regs mem checked vm rel matchesVM linked step
+    exact ⟨replaceCpu t i q, .single (M := CpuRule.machine vm) (l := l) ⟨i, q, hq, rfl⟩, link⟩
+
+/-- Relate mixed executions without hiding hardware events. A guest
+supplies one rule per scalar family and a separate transfer for the
+environment. The shared frame can relate queues and translations on
+platforms with different CPU state types. -/
+def interleavedVmSim (checked : b.Checked table) (vm : CpuRule Q)
+    (rel : Snapshot V → CpuState Q → Prop)
+    (matchesVM : ∀ f, b.Implements table regs mem vm rel f)
+    (host : MachineSemantics P) (guest : MachineSemantics Q)
+    (frame : MachineState P → MachineState Q → Prop)
+    (localFrame : ∀ s u i a d l, frame s u → vm i (u.cpus i) l d →
+      frame (replaceCpu s i { s.cpus i with arch := a }) (replaceCpu u i d))
+    (external : ∀ s l t u, frame s u →
+      (∀ i, rel (b.project regs mem (s.cpus i).arch) (u.cpus i)) → host.step s l t →
+      ∃ v, guest.step u l v ∧ frame t v ∧
+        ∀ i, rel (b.project regs mem (t.cpus i).arch) (v.cpus i)) :
+    ForwardSim (CpuRule.interleave (b.actual table) host) (CpuRule.interleave vm guest) some where
+  rel s u := frame s u ∧ ∀ i, rel (b.project regs mem (s.cpus i).arch) (u.cpus i)
+  sim := by
+    rintro s l t u ⟨fr, link⟩ (⟨i, d, step, rfl⟩ | env)
+    · obtain ⟨q, hq, next⟩ := b.vmStep table regs mem checked vm rel matchesVM link step
+      obtain ⟨_, _, _, rfl⟩ := step
+      exact ⟨replaceCpu u i q, .single (M := CpuRule.interleave vm guest) (l := l)
+        (Or.inl ⟨i, q, hq, rfl⟩), localFrame _ _ _ _ _ _ fr hq, next⟩
+    · obtain ⟨v, hv, next⟩ := external s l t u fr link env
+      exact ⟨v, .single (M := CpuRule.interleave vm guest) (l := l) (Or.inr hv), next⟩
 
 /-- A guest operation ends at the first marked row. Intermediate PCs,
 including taken branches, come from actual execution. A missing row or a

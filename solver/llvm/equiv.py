@@ -28,6 +28,8 @@ on every returning path of each paired callback, including loops. An exact
 readback pattern additionally requires a drain of the shared posted queue.
 An optional [reception] section checks inbound ordering at every selected
 load across mixed-version branches and loops in an interrupt handler.
+An optional [cutover] table checks a normal-path acknowledgement with
+drained local queues on each CPU before replacement-only dispatch.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
 """
 
@@ -182,6 +184,39 @@ def quiescence_certificate(spec, index, simulation):
             f"  interrupts := [{', '.join(irq)}], transfers := {transfers}, posted := {posted} }}\n"
             f"theorem cert_{index} : ProjectedQuiescence (view := stmtView) pairedBodies shutdown :=\n"
             f"  projected_quiescence cert_{simulation} (by decide +kernel)\n")
+
+
+def cutover_certificate(spec, index, simulation):
+    """Replay each CPU's first acknowledgement in one ordered projection."""
+    if not isinstance(spec, dict) or set(spec) != {"profile", "cpus", "ack", "events"}:
+        raise ValueError("cutover requires profile, cpus, ack and events")
+    cpus, name, profile = spec["cpus"], spec["ack"], spec["profile"]
+    if (not isinstance(cpus, list) or not cpus or
+            any(type(c) is not int or c < 0 for c in cpus) or len(set(cpus)) != len(cpus)):
+        raise ValueError("expected distinct nonnegative cutover CPUs")
+    if not isinstance(name, str) or not re.fullmatch(extract.SYMBOL, name):
+        raise ValueError("expected a cutover acknowledgement symbol")
+    if profile not in ("device", "x86Tso", "sc", "sequential"):
+        raise ValueError("invalid cutover profile")
+    if profile == "sequential" and len(cpus) != 1:
+        raise ValueError("sequential cutover requires one CPU")
+    single = cpus[0] if profile == "sequential" else None
+    memory = f"(.sequential {single})" if single is not None else f".{profile}"
+    if not isinstance(spec["events"], list):
+        raise ValueError("expected a list of cutover events")
+    events = []
+    for row in spec["events"]:
+        if isinstance(row, list) and row and row[0] == "ack":
+            _, cpu = row
+            if retirement.natural(cpu) not in cpus:
+                raise ValueError("acknowledgement from an unlisted CPU")
+            events.append(f".vis (.externalReturn {cpu} {json.dumps(name)})")
+        else:
+            events.append(retirement.label(row, single))
+    return (f"def cutoverTrace : Solver.Core.Trace := [{', '.join(events)}]\n"
+            f"theorem cert_{index} : Cutover.Refinement (view := stmtView) pairedBodies {memory} "
+            f"{json.dumps(name)} {cpus} cutoverTrace :=\n"
+            f"  Cutover.refinement cert_{simulation} (by decide +kernel)\n")
 
 
 def scalar(ty):
@@ -439,7 +474,7 @@ def handoff_certificate(spec, pairs, before, index):
     return code, 5
 
 
-def snapshot_certificate(selected, region, simulation, retirement_index):
+def snapshot_certificate(selected, region, simulation, retirement_index, index):
     """Reuse the exact projected trace and reclamation proof from this replay."""
     if "vectors" not in region:
         raise ValueError("snapshot_vectors requires vectors in the retirement pack")
@@ -451,7 +486,7 @@ def snapshot_certificate(selected, region, simulation, retirement_index):
     profile = "." + region["profile"]
     if "cpu" in region:
         profile = f"({profile} {region['cpu']})"
-    return (f"theorem cert_{retirement_index + 1} : SnapshotRefinement (view := stmtView) pairedBodies {profile} "
+    return (f"theorem cert_{index} : SnapshotRefinement (view := stmtView) pairedBodies {profile} "
             f"⟨{region['base']}, {region['size']}⟩ {region['vectors']} {selected} retirementPrefix :=\n"
             f"  snapshot_refinement cert_{simulation} cert_{retirement_index} "
             "(by decide +kernel) (by decide +kernel) (by decide +kernel)\n")
@@ -470,6 +505,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         spec = tomllib.loads(args.pack.read_text())
+        cutover = spec.pop("cutover", None)
         handoff = spec.pop("handoff", None)
         io_specs = {key: spec.pop(key) for key in ("publication", "reception") if key in spec}
         config = spec.get("equiv")
@@ -531,16 +567,20 @@ def main(argv=None):
                          f"  drain_refinement cert_{simulation} cert_{count}\n")
                 count += 2
         if args.retirement_pack:
-            extra, region = retirement.certificate(args.retirement_pack, simulation, count)
+            retirement_index = count
+            extra, region, count = retirement.certificate(args.retirement_pack, simulation, count)
             code += extra
             if "snapshot_vectors" in config:
-                code += snapshot_certificate(config["snapshot_vectors"], region, simulation, count)
+                code += snapshot_certificate(config["snapshot_vectors"], region, simulation,
+                                             retirement_index, count)
                 region["snapshot_vectors"] = config["snapshot_vectors"]
                 region["snapshot_property"] = "stable-from-delivery-until-matching-return"
                 count += 1
-            count += 1
         if "quiescence" in config:
             code += quiescence_certificate(config["quiescence"], count, simulation)
+            count += 1
+        if cutover is not None:
+            code += cutover_certificate(cutover, count, simulation)
             count += 1
         cache.run_lean(code, count, cache.MEMORY_MIB)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as err:
@@ -571,6 +611,10 @@ def main(argv=None):
         report["obligations"].extend(["initially empty handler stacks and region queues",
                                       "projected prefix binding through free and controller steps",
                                       "physical range bound to the same allocation generation"])
+        if "readbacks" in region:
+            region["posted_queues"] = "drained-before-selected-deliveries-and-at-free"
+            report["obligations"].extend(["all MMIO reads, writes and port outputs through free",
+                                          "device specifications and addressed queue drain frames"])
         if "snapshot_vectors" in region:
             report["obligations"].append("device contract and matching handler loads in the same execution")
         if "vectors" in region:
@@ -590,6 +634,13 @@ def main(argv=None):
         report["mixed_reader_sources"] = sorted(drains["old"])
         report["reader_refinement"] = "conditional-on-old-shared-gate"
         report["obligations"].append("shared registration and synchronous drain")
+    if cutover is not None:
+        report["cutover"] = dict(cutover, property="conditional-replacement-only-suffix")
+        report["obligations"].extend(["one cutover trace with initially empty service stacks",
+                                      "all dispatch CPUs covered and acknowledgements persistent",
+                                      "normal-path acknowledgement implementation and queue projection"])
+        if cutover["profile"] != "device":
+            report["obligations"].append("inactive device queues clear at cutover trace entry")
     report.update(io_specs)
     if "reception" in io_specs:
         report["reception_paths"] = "mixed-block-prefixes-and-returns"

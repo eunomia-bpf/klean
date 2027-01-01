@@ -51,6 +51,11 @@ inductive BinOp where
   | add | sub | mul | and | or | xor | shl | lshr | ashr | udiv | sdiv | urem | srem
   deriving Repr, Inhabited, BEq
 
+/-- Integer operations returning a modular result and an overflow bit. -/
+inductive OverflowOp where
+  | add | sub | mul
+  deriving Repr, Inhabited, BEq
+
 /-- Which arithmetic flags are attached to an operation. -/
 structure Flags where
   nsw : Bool := false
@@ -88,6 +93,7 @@ structure Call where
 
 /-- Core SSA instructions.  Every non-terminator writes its result register. -/
 inductive Instr where
+  | checked (op : OverflowOp) (signed : Bool) (bits : Bits) (lhs rhs : Val)
   | binop (op : BinOp) (flags : Flags) (bits : Bits) (lhs rhs : Val)
   | zext (fromBits toBits : Bits) (v : Val) (nneg : Bool := false)
   | sext (fromBits toBits : Bits) (v : Val)

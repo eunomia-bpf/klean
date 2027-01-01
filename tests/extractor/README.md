@@ -77,14 +77,24 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks the
 general effect theorem together with its encoding proof or concrete replay. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `f3fcd20`.
-The 216 distinct certificates cover 21,658 local sites (98.14%).
-Of the 411 remaining sites, 274 lack ISA contracts, 108 need control-flow
+The aggregate compares the same ordered 22,069 sites with `b5a99eb`.
+The 218 distinct certificates cover 21,677 local sites (98.22%).
+Of the 392 remaining sites, 255 lack ISA contracts, 108 need control-flow
 lifting, 10 need privilege semantics, eight need interrupt semantics and
 11 need device semantics. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
-Five additional SYSCALL sites check the tied accumulator, fixed arguments,
+Seven INVLPGB sites enqueue descriptors without a compiler barrier.
+Twelve TLBSYNC sites carry a memory clobber. The checker accepts exact
+encodings and fixed register constraints. The trace proof allows reordered
+responses and checks completion by the issuing CPU. It covers final
+translations with stable page sizes and tags and no refills. Feature
+support, descriptor legality, access drain, faults, higher-level caches,
+nested translation and binary correspondence remain external.
+See the [instruction reference](https://www.scs.stanford.edu/~zyedidia/docs/x86/amd-manual-v3.pdf#page=429)
+for descriptor fields and the [synchronization rule](https://www.scs.stanford.edu/~zyedidia/docs/x86/amd-manual-v3.pdf#page=527).
+
+Five previously covered SYSCALL sites check the tied accumulator, fixed arguments,
 RCX/R11 clobbers and the exact instruction bytes. The entry event uses
 incoming RAX. Handler execution, exceptions, register binding and return
 remain external. A completed trace requires a fetched SYSRETQ, enabled
@@ -289,6 +299,16 @@ exit = ["buffer"]
 - `functions` sets the ordered entry and return states for a definition.
   Each defaults to `[]`. An explicit contract also activates a definition
   without matched actions. Contracts do not insert effects at call sites.
+- A `calls` rule may instantiate object identities from the direct call site.
+  `{arg:N}` selects the zero-based printed operand and `{ret}` the call result.
+  `"lock:{arg:0}"` tracks a lock per object; `"flags:{arg:0}:{ret}"` on a
+  flag-saving call pairs with `requires`/`release` of
+  `"flags:{arg:0}:{arg:1}"` on the matching restore, so a restore against a
+  different object or a missing save fails. Unresolved placeholders report
+  `unresolved-identity` and produce no certificate.
+- Graph rows report `contract_origin`: `proved` only when the definition's
+  own checked certificate discharged exactly its declared interface, and
+  `assumed` for every unchecked or undeclared callee interface.
 - Graph rows include the ordered `flow_actions` as pairs of zero-based
   block number and action. A guard failure reports `missing-required` or
   `forbidden-held`. Inspect statuses as well as the exit code. Only candidates

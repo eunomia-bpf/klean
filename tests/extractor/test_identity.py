@@ -133,6 +133,52 @@ release = "flags:{arg:0}:{arg:1}"
         self.assertEqual(rows["voidsave"]["contract_origin"], "assumed")
         self.assertIsNone(rows["voidsave"]["proof"])
 
+    def test_conditional_identity(self):
+        pack = '''[target]
+err_ptr_range = [-31, -1]
+[calls.take]
+cond_acquire = { on = "zero", resource = "lock:{arg:0}" }
+[calls.drop]
+requires = ["lock:{arg:0}"]
+release = "lock:{arg:0}"
+'''
+        self.pack.write_text(pack)
+        rules = summary.load_pack(self.pack)
+        text = '''define void @ok(ptr %a, ptr %b) {
+  %r = call i32 @take(ptr %a)
+  %z = icmp eq i32 %r, 0
+  br i1 %z, label %second, label %no
+second:
+  %t = call i32 @take(ptr %b)
+  %w = icmp eq i32 %t, 0
+  br i1 %w, label %both, label %first
+both:
+  call void @drop(ptr %b)
+  call void @drop(ptr %a)
+  ret void
+first:
+  call void @drop(ptr %a)
+  ret void
+no:
+  ret void
+}
+define void @wrong(ptr %a, ptr %b) {
+  %r = call i32 @take(ptr %a)
+  %z = icmp eq i32 %r, 0
+  br i1 %z, label %yes, label %no
+yes:
+  call void @drop(ptr %b)
+  ret void
+no:
+  ret void
+}
+'''
+        rows = {r["name"]: r for r in summary.summarize(text, rules)}
+        self.assertEqual(rows["ok"]["status"], "candidate")
+        self.assertIn((6, "acq:lock:%b"), rows["ok"]["proof"][0]["actions"])
+        self.assertEqual(rows["wrong"]["status"], "missing-required")
+        self.assertEqual(rows["wrong"]["contract_origin"], "assumed")
+
     def test_pack_validation(self):
         bad = [
             '[asm.cli]\nacquire = "mask:{arg:0}"\n',

@@ -46,8 +46,8 @@ def succs (cfg : Cfg) (b : Nat) : List Nat :=
 /-- Kind-coded action: `acq:<k>` / `rel:<k>`; other strings are neutral. -/
 def actionKind (a : String) : Option (Bool × String) :=
   match a.toList with
-  | 'a' :: 'c' :: 'q' :: ':' :: rest => some (true, String.mk rest)
-  | 'r' :: 'e' :: 'l' :: ':' :: rest => some (false, String.mk rest)
+  | 'a' :: 'c' :: 'q' :: ':' :: rest => some (true, String.ofList rest)
+  | 'r' :: 'e' :: 'l' :: ':' :: rest => some (false, String.ofList rest)
   | _ => none
 
 /-- One step of the per-kind resource state. -/

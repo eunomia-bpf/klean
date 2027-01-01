@@ -70,6 +70,20 @@ only through each function's first multiline `callbr` reproduces the older
 20,436. The other 1,633 sites occur later in those same functions.
 Standalone assembly files are outside this count.
 
+The old cutoff omitted 1,098 instruction receipts, 233 empty compiler
+barriers and 302 unresolved sites. Those 302 comprise 153 control-flow,
+130 ISA contract, 14 privilege and 5 interrupt obligations. Every omitted
+site also needs binary binding. The sweep checks the two disjoint parts
+against the full stream at each tier and reconciles each part across
+subsystems. Read `callbr_partition` under `assembly` or an individual
+scope for both sets of tiers and the later sites' primary debt.
+
+| Inline assembly sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Through first `callbr` or end of function | 20,436 | 15,462 | 0 | 0 |
+| After first `callbr` | 1,633 | 1,098 | 0 | 0 |
+| Full stream | 22,069 | 16,560 | 0 | 0 |
+
 **Atomic ops = 0** counts the LLVM opcodes `atomicrmw`, `cmpxchg` and `fence`.
 The sweep cross-checks these counts against Clang IR. It separately
 finds zero `load atomic` and zero `store atomic` instructions in this build.
@@ -193,6 +207,40 @@ The two source mutations use scratch copies. The device variant tests a
 trust assumption. None of these checks establishes an upstream defect.
 The barrier deletion refutes ordered publication. Only the reset and
 drain variants exhibit access after free.
+
+### Ordering on every execution prefix
+
+The pack's `[order]` section lists required subsequences independently of
+path selection. The [ordering checker](../solver/Solver/EndToEnd/Order.lean)
+checks the history before each enabled action and at every reached state,
+including terminal states. `choices_cover` proves that every CPU or device
+step has a corresponding action with the same Core label. The proof keeps
+an action walk for each trace, so a silent action can still be identified
+in the projected execution. A fuel limit reached during replay fails the
+check.
+
+The [transaction proof](../solver/Solver/Certificate/Precedence.lean)
+requires masking, locking, descriptor write, release, publication and
+doorbell before a DMA fetch. A completion interrupt requires the fetch,
+write and raise in order. Handler consumption additionally requires
+delivery and the handler's own mask, lock and read. Reclamation requires
+stop, mute, IRQ detachment, reset and acknowledgement. Shutdown can cancel
+the request before completion.
+
+`orderedCycle` proves `ContractSatisfied` for the intersection of this
+order and the retirement contract on one execution. `dischargeJoint`
+uses two implementation proofs for the same machine and initial state,
+retaining their dependencies in `AllAssumptionsHold`. The retirement
+proof uses `semantic_certificate_compose` for CPU and DMA safety and
+`contract_discharge_sound` for the software implementation.
+
+The three negative theorems refute that same combined contract. In
+`releaseRejected` an enabled fetch has a prefix with no release fence.
+In `resetRejected` and `noDrainRejected` a late write contradicts
+retirement. The non-draining device **passes** the order check alone,
+showing why acknowledgement order cannot establish quiescence.
+The transaction records the checked policy and the four theorem names
+under `order` and `ordered_retirement`.
 
 ### From the doorbell to the last access
 

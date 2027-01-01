@@ -41,6 +41,8 @@ def partition(src, build, manifest):
         group = groups[hits[0] if hits else "other"]
         group["units"] += 1
         units[unit] = group
+    for group in groups.values():
+        group.update(later=Counter(), later_debt=Counter())
     return groups, units
 
 
@@ -50,7 +52,7 @@ def ledger(work, extract, asm, units):
         raise ValueError("assembly stream changed")
     totals, groups, kinds = Counter(), Counter(), Counter()
     prefix, after, locked = Counter(), set(), Counter()
-    receipts = Counter()
+    receipts, later_debt = Counter(), Counter()
     with sites.open() as raw, (work / "asm-index.jsonl").open() as index:
         for line, mapped in zip(raw, index, strict=True):
             site, row = json.loads(line), json.loads(mapped)
@@ -72,6 +74,12 @@ def ledger(work, extract, asm, units):
                 scope["clobbers"][category] += 1
             if fn not in after:
                 prefix[category] += 1
+            else:
+                owner = units[site["source"]]
+                owner["later"][category] += 1
+                if category == "PrivAsmTCB":
+                    later_debt[row["debt"]] += 1
+                    owner["later_debt"][row["debt"]] += 1
             if site["callbr"]:
                 after.add(fn)
             totals[category] += 1
@@ -109,6 +117,7 @@ def ledger(work, extract, asm, units):
                 after_first_callbr_counts=totals - prefix,
                 sites=total, through_first_callbr=prefix.total(), after_first_callbr=total-prefix.total(),
                 counts=asm["counts"], primary_debt=groups, MissingBinaryBinding=total,
+                callbr_partition=callbr_partition(totals, totals - prefix, later_debt),
                 locked_templates=locked.total(), locked_by_category=locked,
                 certificates=len(receipts))
 
@@ -138,6 +147,34 @@ def coverage(work, extract, cold, warm, units):
     return local_tiers(len(ids), statuses["candidate"])
 
 
+def callbr_partition(sites, later, debt):
+    """Account for the omitted suffix with the same receipt rule as the full stream."""
+    if not later <= sites or debt.total() != later["PrivAsmTCB"]:
+        raise ValueError("inconsistent post-callbr assembly counts")
+
+    def tiers(counts):
+        return local_tiers(counts.total(), counts.total() - counts["PrivAsmTCB"]
+                           - counts["emptyMemoryClobber"])
+
+    return dict(through_first=tiers(sites - later), after_first=tiers(later),
+                after_first_debt=debt)
+
+
+def check_partitions(report):
+    assembly = report["assembly"]
+    for key, expected in assembly["callbr_partition"].items():
+        combined = sum((Counter(g["callbr_partition"][key])
+                        for g in report["scopes"].values()), Counter())
+        if combined != Counter(expected):
+            raise ValueError(f"inconsistent callbr partition for {key}")
+    for entry in [assembly, *report["scopes"].values()]:
+        split = entry["callbr_partition"]
+        full = entry["tiers"] if entry is assembly else entry["assembly"]
+        if any(split["through_first"][key] + split["after_first"][key] != count
+               for key, count in full.items()):
+            raise ValueError("callbr tiers do not reconstruct the full stream")
+
+
 def scoped_tiers(groups, extract):
     results = {}
     for name, data in groups.items():
@@ -153,6 +190,7 @@ def scoped_tiers(groups, extract):
                              functions=local_tiers(funcs.total(), funcs["candidate"]),
                              assembly=local_tiers(sites.total(), sites.total() - sites["PrivAsmTCB"]
                                                  - sites["emptyMemoryClobber"]))
+        results[name]["callbr_partition"] = callbr_partition(sites, data["later"], data["later_debt"])
     if sum(g["units"] for g in results.values()) != extract["tus_parsed"]:
         raise ValueError("incomplete compilation unit partition")
     return results
@@ -267,6 +305,7 @@ def main():
             raise ValueError(f"subsystem totals disagree for {key}")
         report["assembly"][key] = combined
     report["ir"] = check_snapshot(work, original, extract)
+    check_partitions(report)
     if driver is not None:
         report["transaction"] = driver
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")

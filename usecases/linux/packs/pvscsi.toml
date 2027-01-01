@@ -10,6 +10,12 @@ expand = ["__pvscsi_shutdown", "pvscsi_release_resources", "pvscsi_process_compl
 release_orders = true
 reset_drains = true
 
+# Required subsequences of each prefix, independent of CFG selection.
+[order]
+before_fetch = ["mask", "lock", "write", "release", "publish", "ring"]
+before_consume = ["mask", "lock", "read"]
+before_reset = ["stop", "mute", "drainIrq"]
+
 [locking]
 source = "kernel/locking/spinlock.c"
 acquire = "_raw_spin_lock_irqsave"

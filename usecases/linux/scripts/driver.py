@@ -324,6 +324,7 @@ def replay(out, runs, pack):
     source = """import Solver.Certificate.Reclamation
 import Solver.Certificate.Publication
 import Solver.AxiomGate
+import Solver.Certificate.Precedence
 open Solver.Core Solver.Machine.Transaction
 set_option maxRecDepth 8192
 set_option maxHeartbeats 4000000
@@ -350,7 +351,13 @@ def descriptorBytes : Nat := {bits // 8}
 def registers : Registers :=
   ⟨{register("ring")}, {register("mute")}, {register("reset")}⟩
 """
-    names = ["retired", "conditionalRetirement"]
+    order = pack["order"]
+    source += f"""
+def policy : OrderPolicy :=
+  ⟨{ops(order['before_fetch'])}, {ops(order['before_consume'])}, {ops(order['before_reset'])}⟩
+"""
+    names = ["retired", "conditionalRetirement", "orderedCycle", "releaseRejected",
+             "resetRejected", "noDrainRejected", "noDrainOrder"]
     for key, run in runs.items():
         fg, irq = run["foreground"], run["handler"]
         # Fetch, completion write, raise, delivery, reset acknowledgement and terminal state.
@@ -366,14 +373,17 @@ def registers : Registers :=
 def {name} : Program :=
   ⟨{ops(fg)}, {ops(irq)}, {json.dumps(device['release_orders'])}, {json.dumps(device['reset_drains'])}⟩
 theorem {name}Check : check {name} {depth} = {str(key == 'base').lower()} := by decide +kernel
+theorem {name}Order : checkOrder policy {name} {depth} = {str(key == 'base').lower()} :=
+  by decide +kernel
 theorem {name}Witness :
     {witness} = true := by decide +kernel
 """
-        names.extend([name + "Check", name + "Witness"])
+        names.extend([name + "Check", name + "Order", name + "Witness"])
     # A reset command with a non-draining acknowledgement must also fail.
     depth = len(runs["base"]["foreground"]) + len(runs["base"]["handler"]) + 6
     source += f"""
 def noDrain : Program := {{ basePath with resetDrains := false }}
+theorem noDrainOrder : checkOrder policy noDrain {depth} = true := by decide +kernel
 theorem noDrainCheck : check noDrain {depth} = false := by decide +kernel
 theorem noDrainWitness :
     possible noDrain (fun s => s.freed && s.bus == .outstanding)
@@ -481,6 +491,28 @@ theorem lateWrite (b : Binding) :
     ¬ noAccessAfterFree (execution b registers resetPath) (encode (initial resetPath)) (region b) :=
   late_write b registers resetPath resetPathWitness
 
+theorem orderedCycle (b : Binding) :
+    ContractSatisfied (execution b registers basePath) (encode (initial basePath))
+      (orderedRetirement policy b registers basePath) :=
+  ordered_retirement policy b registers basePath basePathCheck basePathOrder
+
+theorem releaseRejected (b : Binding) :
+    ¬ ContractSatisfied (execution b registers releasePath) (encode (initial releasePath))
+      (orderedRetirement policy b registers releasePath) :=
+  missing_release policy b registers releasePath
+    (ops := releasePath.foreground.takeWhile (· != .ring) ++ [.ring])
+    (by decide +kernel) (by decide +kernel) (by decide +kernel)
+
+theorem resetRejected (b : Binding) :
+    ¬ ContractSatisfied (execution b registers resetPath) (encode (initial resetPath))
+      (orderedRetirement policy b registers resetPath) :=
+  late_access policy b registers resetPath (lateWrite b)
+
+theorem noDrainRejected (b : Binding) :
+    ¬ ContractSatisfied (execution b registers noDrain) (encode (initial noDrain))
+      (orderedRetirement policy b registers noDrain) :=
+  late_access policy b registers noDrain (noDrainWrite b)
+
 theorem sliceSafety {P : Platform} (M : MachineSemantics P) (init : MachineState P)
     (read : MachineState P → State) (a : Allocation P)
     (h : AllAssumptionsHold (residual M init read basePath a)) :
@@ -570,6 +602,9 @@ def main():
                   descriptor_field=pack["allocation"]["write"],
                   descriptor_bytes=runs["base"]["fields"][pack["allocation"]["write"]]["bits"] // 8,
                   helper_walks=helpers, inputs=before, runs=runs,
+                  order=pack["order"],
+                  ordered_retirement=dict(base="orderedCycle", release="releaseRejected",
+                                          reset="resetRejected", no_drain="noDrainRejected"),
                   lock_ir_sha256=sha256((out / "lock.ll").read_bytes()).hexdigest(),
                   replay_sha256=sha256((out / "Replay.lean").read_bytes()).hexdigest())
     (out / "paths.json").write_text(json.dumps(record, indent=2) + "\n")

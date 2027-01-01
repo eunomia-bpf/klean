@@ -229,6 +229,8 @@ def summary(report):
     }
     if fetch := report["function_relocations"].get("code_fetch"):
         properties["Provider code fetch through installed function slots"] = fetch["tiers"]
+    if memory := report["function_relocations"].get("memory_preservation"):
+        properties["Joint load layout preserved outside import slots"] = memory["tiers"]
     if joint := report["dispatch_table"].get("installed_fetch"):
         properties["Dispatch slots in the same memory as installed imports"] = joint["tiers"]
     if stages := report["function_relocations"].get("partial_fetch"):

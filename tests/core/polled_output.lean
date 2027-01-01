@@ -83,4 +83,3 @@ example {p : Platform} (s : DMA.State p mapped.bank.spec) (xs ys bs : List UInt8
   exact ⟨t, run, clear, mem, observe_split mapped 2 7 xs ys bs⟩
 
 end PolledOutputTest
-

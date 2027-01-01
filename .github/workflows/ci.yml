@@ -128,6 +128,8 @@ jobs:
         run: lake env lean -DwarningAsError=true tests/compose/RelyGuarantee.lean
       - name: Layered component refinement checks
         run: lake env lean -DwarningAsError=true tests/compose/Layers.lean
+      - name: Replay linked x86-64 function ranges
+        run: python3 tests/boot/linked.py
       - name: Linked image entry composition
         run: lake env lean -DwarningAsError=true tests/boot/check.lean
       - name: Entry code write protection

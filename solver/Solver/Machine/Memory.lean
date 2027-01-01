@@ -513,6 +513,19 @@ def advance : Phase → Action → Phase
 def check (script : List Action) : Bool :=
   decide (script.foldl advance .initial = .sent)
 
+/-- No later action can repair an out-of-order notification. This
+also checks notifications in prefixes of nonterminating executions. -/
+theorem notify_prefix {xs pre rest : List Action}
+    (safe : xs.foldl advance .initial ≠ .rejected)
+    (splitAt : xs = pre ++ .notify :: rest) : check (pre ++ [.notify]) = true := by
+  have sticky (ys : List Action) : ys.foldl advance .rejected = .rejected := by
+    induction ys with
+    | nil => rfl
+    | cons a _ ih => cases a <;> exact ih
+  rw [splitAt, List.foldl_append, List.foldl_cons] at safe
+  simp only [check, List.foldl_append, List.foldl_cons, List.foldl_nil, decide_eq_true_eq]
+  cases h : pre.foldl advance .initial <;> simp [h, advance, sticky] at safe ⊢
+
 /-- The byte semantics has unit-width CPU writes. Other transitions must
 frame the byte, including DMA completions with silent labels. -/
 def project (k : Target) : Label → Option Action
@@ -618,6 +631,16 @@ theorem replay (frame : Frame ports M k) (run : Steps M s₀ tr s₁) (h : Inv k
     specialize ih next
     cases eq : project k e <;> simpa [List.filterMap_cons, update, eq] using ih
 
+theorem Frame.stacks (frame : Frame ports M k) :
+    Interrupt.StackFrame ports M := by
+  intro s e t hs
+  rcases frame s e t hs with mem | irq | other
+  · obtain ⟨_, step, stacks, _⟩ := mem
+    obtain ⟨same, skip⟩ := controller_frame step
+    exact .inr ⟨by rw [stacks, same], skip⟩
+  · exact .inl irq
+  · exact .inr ⟨other.1, other.2.1⟩
+
 /-- Evaluate the prefix immediately before the matching doorbell. The
 notification is checked separately so no later fence can repair its order. -/
 theorem check_sound (frame : Frame ports M k) (run : Steps M s₀ tr s₁)
@@ -633,14 +656,7 @@ theorem check_sound (frame : Frame ports M k) (run : Steps M s₀ tr s₁)
     cases eq : (tr.filterMap (project k)).foldl advance .initial <;>
       simp [eq, advance] at checked h
     exact h
-  · refine Interrupt.balanced_interval (P := platform P .device) ports (M := M) ?_ run _ balanced
-    intro s e t hs
-    rcases frame s e t hs with mem | irq | other
-    · obtain ⟨_, step, stacks, _⟩ := mem
-      obtain ⟨same, skip⟩ := controller_frame step
-      exact .inr ⟨by rw [stacks, same], skip⟩
-    · exact .inl irq
-    · exact .inr ⟨other.1, other.2.1⟩
+  · exact Interrupt.balanced_interval ports frame.stacks run _ balanced
 
 /-- A posted doorbell leaves both observations intact. If no further
 projected effect intervenes, visibility still holds at the fetch. -/

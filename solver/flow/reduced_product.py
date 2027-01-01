@@ -99,9 +99,15 @@ def binary(op, flags, width, left, right):
         return Span(max(a.lo, b.lo, must_a | must_b), may_a | may_b)
     sign = 1 << (width - 1)
     x, y = a.signed(width), b.signed(width)
-    if op == "add" and a.hi + b.hi < 1 << width:
-        if not flags.get("nsw") or (-sign <= x.lo + y.lo and x.hi + y.hi < sign):
-            return Span(a.lo + b.lo, a.hi + b.hi)
+    if op == "add":
+        lo, hi, modulus = a.lo + b.lo, a.hi + b.hi, 1 << width
+        if flags.get("nsw") and not (-sign <= x.lo + y.lo and x.hi + y.hi < sign):
+            return None
+        if hi < modulus:
+            return Span(lo, hi)
+        if flags.get("nuw"):
+            return None
+        return Span(lo - modulus, hi - modulus) if lo >= modulus else WORD
     wrap = flags.get("nsw") or flags.get("nuw")
     if op == "sub" and (not flags.get("nuw") or b.hi <= a.lo):
         if not flags.get("nsw") or (-sign <= x.lo - y.hi and x.hi - y.lo < sign):
@@ -111,8 +117,6 @@ def binary(op, flags, width, left, right):
                 modulus = 1 << width
                 return Span(a.lo + modulus - b.hi, a.hi + modulus - b.lo)
             return WORD
-    if op == "add" and not flags.get("nuw") and -sign <= x.lo + y.lo and x.hi + y.hi < sign:
-        return WORD
     if op in ("udiv", "urem") and 0 < b.lo <= b.hi:
         if op == "udiv":
             if flags.get("exact"):
@@ -128,7 +132,7 @@ def binary(op, flags, width, left, right):
                 (max(a.hi, upper) < sign and (op == "shl" or b.hi < sign))):
             lower = a.lo * (b.lo if op == "mul" else 1 << b.lo)
             return Span(lower, upper)
-    if op in ("add", "sub", "mul") and not wrap:
+    if op in ("sub", "mul") and not wrap:
         return WORD
     if op == "shl" and b.hi < width and not wrap:
         return WORD

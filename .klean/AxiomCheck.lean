@@ -1456,6 +1456,7 @@ open Lean
     ``Klean.Llvm.Reduced.reduce_exact,
     ``Klean.Llvm.Reduced.Span.mayOnes_sound,
     ``Klean.Llvm.Reduced.Span.disjoint,
+    ``Klean.Llvm.Reduced.Span.sum_sound,
     ``Klean.Llvm.Reduced.Span.quotient_sound,
     ``Klean.Llvm.Reduced.Span.remainder_sound,
     ``Klean.Llvm.Reduced.binary_sound,

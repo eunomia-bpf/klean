@@ -81,6 +81,7 @@ import EnvSpec.Flow
 import EnvSpec.FlowScan
 import Solver.ThirdParty
 import Solver.Certificate.FlowOwnership
+import Solver.Llvm.Symbolic.Call
 open Lean
 
 #eval show CoreM Unit from do
@@ -1071,7 +1072,15 @@ open Lean
     ``Solver.Certificate.FlowOwnership.snapshot_updates,
     ``Solver.Certificate.FlowOwnership.snapshot_exclusive,
     ``Solver.Certificate.FlowOwnership.verified,
-    ``Solver.Certificate.FlowOwnership.refined]
+    ``Solver.Certificate.FlowOwnership.refined,
+    ``Klean.Llvm.Symbolic.Call.Wp.of_run,
+    ``Klean.Llvm.Symbolic.Call.Wp.bounded,
+    ``Klean.Llvm.Symbolic.Call.Wp.result,
+    ``Klean.Llvm.Symbolic.Call.linked_exact,
+    ``Klean.Llvm.Symbolic.Call.Discharges.result,
+    ``Klean.Llvm.Symbolic.Call.composition,
+    ``Klean.Llvm.Symbolic.Call.Wp.machine,
+    ``Klean.Llvm.Symbolic.Call.composition_machine]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} generic solver statements)"

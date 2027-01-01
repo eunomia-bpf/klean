@@ -18,6 +18,7 @@ import subtraction
 import truncation
 import trailing_zeros
 import unsigned_saturation
+import signed_saturation
 import scaling
 
 
@@ -413,6 +414,7 @@ if __name__ == "__main__":
     truncation.main()
     trailing_zeros.main()
     unsigned_saturation.main()
+    signed_saturation.main()
     main()
     scaling.main()
     pointers()

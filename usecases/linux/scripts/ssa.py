@@ -54,6 +54,11 @@ def lowered(fn):
     return accepts
 
 
+def local_call(ins):
+    """A call that both machines run without leaving the function."""
+    return intrinsic(ins) or extract.marker(ins)
+
+
 def read_only_candidate(fn, *, calls=False):
     """Restrict search to operations with an explicit SSA emitter."""
     terms = {"ret", "br", "cbr", "switch", "unreachable"}
@@ -61,14 +66,14 @@ def read_only_candidate(fn, *, calls=False):
     modelled = lowered(fn)
     return (bool(blocks) and blocks[0][0] == "entry" and
             all(ins and ins[-1]["op"] in terms and
-                all(i["op"] in SCALAR or intrinsic(i) or modelled(i) or calls and may_return(i)
+                all(i["op"] in SCALAR or local_call(i) or modelled(i) or calls and may_return(i)
                     for i in ins[:-1])
                 for _, ins in blocks))
 
 
 def external_call(ins):
     """A call with no scalar evaluator: only the returning-call machine resumes it."""
-    return ins["op"] == "call" and "checked" not in ins and not intrinsic(ins)
+    return ins["op"] == "call" and "checked" not in ins and not local_call(ins)
 
 
 def may_return(ins):
@@ -88,7 +93,7 @@ def step_plan(fn, *, calls=False):
     modelled = lowered(fn)
     for label, ins in fn["blocks"]:
         if label in graph or not ins or any(
-                i["op"] not in body and not intrinsic(i) and not modelled(i) for i in ins[:-1]):
+                i["op"] not in body and not local_call(i) and not modelled(i) for i in ins[:-1]):
             return None
         last = ins[-1]
         op = last["op"]
@@ -188,7 +193,7 @@ def access_plan(fn, *, calls=False):
         stored = False
         for ins in body[:-1]:
             op = ins["op"]
-            if (op in ("call", "call_asm", "extram", "invoke", "callbr") and not intrinsic(ins)
+            if (op in ("call", "call_asm", "extram", "invoke", "callbr") and not local_call(ins)
                     and not (calls and may_return(ins))):
                 return None
             if op == "load":

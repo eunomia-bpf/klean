@@ -42,6 +42,13 @@ def external (c : Call) : Bool :=
   | .indirect _ => true
   | .asm .. => false
 
+/-- A void lifetime or `assume` intrinsic. It performs no memory access.
+Memory intrinsics are excluded: they write, and `next` does not model that. -/
+def marker (c : Call) : Bool :=
+  c.ret.isNone && match c.callee with
+    | .fn n => "llvm.lifetime.".toList.isPrefixOf n.toList || n == "llvm.assume"
+    | _ => false
+
 variable {p : Platform} {d : DeviceSpec} {b : Binding} {c : CpuId}
   {s t : System p d} {l : Label}
 

@@ -11,7 +11,7 @@ open Klean.Llvm.Effect.Hardware
 
 def accepts (st : Stmt) : Bool :=
   match st.body with
-  | .call c => (scalarCall c).isSome
+  | .call c => (scalarCall c).isSome || marker c
   | .store .. | .extram .. => false
   | _ => true
 
@@ -23,7 +23,7 @@ def check (f : Fn) : Bool :=
 /-- `accepts` extended by calls that leave the function and may return. -/
 def acceptsReturning (st : Stmt) : Bool :=
   match st.body with
-  | .call c => (scalarCall c).isSome || external c
+  | .call c => (scalarCall c).isSome || marker c || external c
   | _ => accepts st
 
 def returningBlockOK (b : Block) : Bool := localTerm b.term && b.body.all acceptsReturning

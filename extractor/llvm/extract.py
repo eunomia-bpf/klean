@@ -1772,13 +1772,20 @@ def lean_asm_call(ins):
             f"{str(ins['sideeffect']).lower()}, args := {lean_list(args)}, ret := {ret} }}")
 
 
+def marker(ins):
+    """A void lifetime or `assume` intrinsic. It performs no memory access."""
+    callee = ins.get("callee") or ""
+    return (ins["op"] == "call" and not ins.get("indirect") and not ins.get("result") and
+            (callee.startswith("llvm.lifetime.") or callee == "llvm.assume"))
+
+
 def lean_call(ins):
     if ins["indirect"]:
         callee = f"Callee.indirect {lean_val(ins['operand'])}"
     else:
         callee = f"Callee.fn {json.dumps(ins['callee'])}"
     args = lean_list(lean_val(a) for a in ins["args"])
-    ret = "none" if ins["op"] == "callbr" else "some (Ty.i 64)"
+    ret = "none" if ins["op"] == "callbr" or marker(ins) else "some (Ty.i 64)"
     return f"{{ callee := {callee}, args := {args}, ret := {ret} }}"
 
 

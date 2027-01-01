@@ -17,7 +17,7 @@ def scan (returns : Bool) (marked : List String) (term : Term) : Bool → List S
     match st.body with
     | .load .. => !late && scan returns marked term late rest
     | .store .. => scan returns marked term true rest
-    | .call c => ((scalarCall c).isSome || returns && external c) &&
+    | .call c => ((scalarCall c).isSome || marker c || returns && external c) &&
         scan returns marked term late rest
     | .extram .. => false
     | _ => scan returns marked term late rest

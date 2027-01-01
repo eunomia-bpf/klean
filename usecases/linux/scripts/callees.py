@@ -5,6 +5,10 @@ The search binds direct calls to emitted definitions and keeps the functions
 whose whole call tree stores nothing. Each batch is checked by
 Solver.CallGraph.ReadOnly.verified, which executes the callee bodies. The
 binding of symbol names to definitions is an input, like extraction.
+
+A second search also admits blank assembly templates and the read templates of
+Solver.Isa.ReadTemplate. Its certificates keep the binaryBinding premise of
+Solver.CallGraph.ReadOnly.verifiedTemplates and have separate receipts.
 """
 import argparse
 import fcntl
@@ -26,6 +30,7 @@ import ssa
 
 THEOREM = "Solver.CallGraph.ReadOnly.verified"
 PROPERTY = "no RAM or MMIO writes by own steps or by the steps of any callee"
+TEMPLATES = "Solver.CallGraph.ReadOnly.verifiedTemplates"
 DEFINE = re.compile(r'^define\s([^@]*)@("[^"]*"|[\w.$-]+)\(', re.M)
 WEAK = {"weak", "weak_odr", "linkonce", "linkonce_odr", "available_externally", "common"}
 
@@ -57,11 +62,21 @@ def linked_units(build):
     return result
 
 
+def quiet_asm(ins):
+    """Mirror ReadOnly.quietAsm. Lean decides; this only selects proposals."""
+    return ssa.barrier(ins) or ssa.read_template(ins)
+
+
 def direct_calls(fn):
-    """Callee names, or None if the function is outside this search."""
-    if not ssa.read_only_candidate(fn, calls=True):
+    """Callee names, or None if the function is outside this search.
+
+    Quiet templates are not calls. The caller records their presence.
+    """
+    stripped = dict(fn, blocks=[(label, [i for i in ins if not quiet_asm(i)])
+                                for label, ins in fn["blocks"]])
+    if not ssa.read_only_candidate(stripped, calls=True):
         return None
-    calls = [i for _, ins in fn["blocks"] for i in ins if ssa.external_call(i)]
+    calls = [i for _, ins in stripped["blocks"] for i in ins if ssa.external_call(i)]
     if any(i["op"] != "call" or i.get("indirect") or not i.get("callee")
            or i["callee"].startswith("llvm.") for i in calls):
         return None
@@ -85,7 +100,8 @@ def collect(work, build, pack, inventory):
             if inventory.get(quote(fn["name"], safe="$") + "@" + unit) != ir_hash:
                 raise ValueError(f"SSA identity mismatch: {fn['name']}@{unit}")
             row = dict(unit=unit, name=fn["name"], ir_hash=ir_hash, linkage=kinds[fn["name"]],
-                       calls=calls)
+                       calls=calls,
+                       quiet=any(quiet_asm(i) for _, ins in fn["blocks"] for i in ins))
             if calls is not None:
                 out = StringIO()
                 extract.emit_lean_fn(out, fn)
@@ -149,7 +165,7 @@ def tree(leaves):
     return f"(.fork {leaves[mid][0]} {tree(leaves[:mid])} {tree(leaves[mid:])})"
 
 
-def render(index, keys, functions, targets):
+def render(index, keys, functions, targets, templates=False):
     """One image and summary graph for the bodies named by `keys`."""
     keys = sorted(keys)
     number = {key: i for i, key in enumerate(keys)}
@@ -165,46 +181,74 @@ def render(index, keys, functions, targets):
         code.append(f"namespace {space}\n{row['definition']}\nend {space}\n")
         bodies.append((i, f"⟨{implementation}, {space}.fn_{row['symbol']}, [{imports}]⟩"))
         rows.append((i, f"⟨{implementation}, 0, 0, [.result], [{sites}], [.result]⟩"))
+    theorem, claim = ((TEMPLATES, "VerifiedTemplates") if templates
+                      else (THEOREM, "Verified"))
     code.append(f"def image{index} : Solver.CallGraph.ReadOnly.Image :=\n  {tree(bodies)}\n"
                 f"def graph{index} : Solver.CallGraph.Graph :=\n  {tree(rows)}\n"
-                f"theorem cert_{index} : Solver.CallGraph.ReadOnly.Verified image{index} :=\n"
-                f"  {THEOREM} (g := graph{index}) (by decide +kernel) (by decide +kernel)\n"
+                f"theorem cert_{index} : Solver.CallGraph.ReadOnly.{claim} image{index} :=\n"
+                f"  {theorem} (g := graph{index}) (by decide +kernel) (by decide +kernel)\n"
                 f"    (by decide +kernel)\n")
     return "".join(code)
 
 
-def check(code, count, guard):
-    header = ("import Solver.CallGraph.ReadOnly\nopen Klean.Llvm Solver.CallGraph\n"
+def check(code, count, guard, templates=False):
+    module = "AsmReadOnly" if templates else "ReadOnly"
+    header = (f"import Solver.CallGraph.{module}\nopen Klean.Llvm Solver.CallGraph\n"
               "set_option maxRecDepth 100000\n")
     fcntl.flock(guard, fcntl.LOCK_EX)
     try:
-        cache.run_lean(header + code, count, cache.MEMORY_MIB)
+        cache.run_lean(header + code, count, cache.MEMORY_MIB, (ssa.X86_LIB,) if templates else ())
     finally:
         fcntl.flock(guard, fcntl.LOCK_UN)
 
 
-def replay(work, build, pack, lock, inventory, size=16):
-    """Count functions with calls, so no row overlaps the call-free one."""
-    functions = collect(work, build, pack, inventory["function_hashes"])
-    targets = closure(functions, linked_units(build))
-    roots = sorted(key for key, calls in targets.items() if calls)
-    path = work / "read-only-callees.jsonl"
+def certify(work, path, functions, targets, roots, lock, size, templates):
+    """Check each batch of roots and write one receipt per accepted root."""
+    residual = ["binaryBinding"] if templates else []
     with lock.open("a") as guard, path.open("w") as stream:
         for batch in cache.shards(roots, size):
             trees = [reachable(root, targets) for root in batch]
-            check(render(0, set().union(*trees), functions, targets), 1, guard)
+            check(render(0, set().union(*trees), functions, targets, templates), 1, guard,
+                  templates)
             for root, members in zip(batch, trees):
                 row = functions[root]
                 receipt = dict(unit=row["unit"], name=row["name"], ir_hash=row["ir_hash"],
-                               residual=[], callees=sorted(
+                               residual=residual, callees=sorted(
                                    f"{functions[k]['name']}@{k[0]}:{functions[k]['ir_hash']}"
                                    for k in members - {root}))
                 print(json.dumps(receipt, sort_keys=True), file=stream)
+    return sha256(path.read_bytes()).hexdigest()
+
+
+def replay(work, build, pack, lock, inventory, size=16):
+    """Count functions with calls, so no row overlaps the call-free one.
+
+    A tree that contains a quiet template is counted only in `templates`.
+    """
+    functions = collect(work, build, pack, inventory["function_hashes"])
+    linked = linked_units(build)
+    targets = closure(functions, linked)
+    quiet = {key for key, row in functions.items() if row["quiet"]}
+    # Trees without templates need no binding premise.
+    plain = closure({k: dict(v, calls=None) if k in quiet else v for k, v in functions.items()},
+                    linked)
+    roots = sorted(key for key, calls in plain.items() if calls)
+    bound = sorted(key for key, calls in targets.items()
+                   if calls and reachable(key, targets) & quiet)
+    receipts = certify(work, work / "read-only-callees.jsonl", functions, plain, roots, lock,
+                       size, False)
+    templated = certify(work, work / "read-only-callees-templates.jsonl", functions, targets,
+                        bound, lock, size, True)
+    total = inventory["functions_extracted"]
     return dict(property=PROPERTY, unit="emitted SSA function", theorem=THEOREM,
                 machine="Solver.CallGraph.ReadOnly.machine",
-                tiers=ssa.tiers(inventory["functions_extracted"],
-                                dict(checked=len(roots), closed=len(roots))),
-                receipts_sha256=sha256(path.read_bytes()).hexdigest())
+                tiers=ssa.tiers(total, dict(checked=len(roots), closed=len(roots))),
+                receipts_sha256=receipts,
+                templates=dict(theorem=TEMPLATES, machine="implementation bound by "
+                               "Solver.CallGraph.ReadOnly.templateBinding",
+                               residual=["binaryBinding"],
+                               tiers=ssa.tiers(total, dict(checked=len(bound), closed=0)),
+                               receipts_sha256=templated))
 
 
 def main():

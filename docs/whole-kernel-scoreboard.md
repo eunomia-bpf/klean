@@ -659,7 +659,18 @@ a direct call to a non-weak definition in the same unit, or else to the
 one strong definition among the objects in `vmlinux.a`. It keeps the
 functions whose whole call tree stores nothing. Indirect calls, inline
 assembly, LLVM intrinsics without a scalar evaluator and unbound symbols
-exclude a function.
+exclude a function from this count.
+
+[CallGraph.ReadOnly.verifiedTemplates](../solver/Solver/CallGraph/AsmReadOnly.lean)
+also admits blank templates and the read templates of
+[Isa.ReadTemplate](../solver/Solver/Isa/ReadTemplate.lean) anywhere in the
+tree. It keeps a `binaryBinding` premise: while such a statement is pending,
+the implementation takes a hardware interleaving step or returns from it. A
+blank template executes no instruction and a read template executes one of
+its encodings. On `3a2c62e9` with the same IR snapshot, 49 further functions
+with direct calls are `ConditionallyMachineVerified` under that premise. None
+is counted as `ClosedForProperty`. Their receipts are in
+`read-only-callees-templates.jsonl`.
 
 On `beeee83a` with the IR snapshot below, 241 functions with direct calls
 are closed, 180 of them through a callee in another unit. The 1,545

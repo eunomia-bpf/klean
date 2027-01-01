@@ -113,6 +113,7 @@ import Solver.ThirdParty
 import Solver.Binary
 import Solver.Binary.Import
 import Solver.Certificate.FlowOwnership
+import Solver.Certificate.RipLea
 import Solver.Llvm.Symbolic.Call
 open Lean
 
@@ -150,6 +151,10 @@ open Lean
     ``Solver.Isa.Dispatch.Occurrence.barrierReplay,
     ``Solver.Isa.Dispatch.Occurrence.armReplay,
     ``Solver.Machine.Arch.X86.iretq_enter_isa,
+    ``Klean.Isa.IsaDischarge.ripLea,
+    ``Solver.Certificate.RipLea.verified,
+    ``Solver.Certificate.RipLea.Verified.step,
+    ``Solver.Certificate.RipLea.relocated,
     ``Solver.Isa.Wide.Code.roundtrip,
     ``Solver.Isa.Wide.Code.decode_exact,
     ``Solver.Isa.Wide.Code.checked,

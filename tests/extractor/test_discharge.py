@@ -813,6 +813,52 @@ example (l : Layout) (n : Nat) : ¬ Numbered l n [0x90] := by
         for change in (dict(signature="i32"), dict(constraints="=m"), dict(operands=["i64 2"])):
             self.assertEqual(D.lower(dict(site, **change)), "operands")
 
+    def test_symbolic_rip_relative_lea(self):
+        site, = extract('%a = call ptr asm "leaq ${1:c}(%rip), $0", "=r,i,~{flags}"'
+                        '(ptr nonnull @MixedCase)')
+        other = dict(site, flags=["sideeffect"], operands=["ptr @second"],
+                     clobbers=["memory"], constraints="=r,i,~{memory}")
+        invalid = [dict(site, text=text) for text in (
+            "leaq ${1:C}(%rip), $0", "leaq ${0:c}(%rip), $0", "leaq ${1:c}(%rip), ${0:k}",
+            "leaq ${1:c}(%rip), $0; nop", "lea symbol(%rip), $0", "lea ${1:c}(%rip), $0",
+            r"leaq\0A${1:c}(%rip), $0")]
+        invalid += [dict(site, operands=[arg]) for arg in
+                    ("ptr %arg", "ptr @a+4", "ptr addrspace(1) @a", "i64 42")]
+        invalid += [dict(site, result=None), dict(site, signature="i32"),
+                    dict(site, flags=["inteldialect"]), dict(site, triple="i386-linux-gnu"),
+                    dict(site, triple="x86_64-linux-gnux32"),
+                    dict(site, constraints="=r,r,~{flags}"), dict(site, clobbers=[]),
+                    dict(site, operands=["ptr @a", "ptr @b"])]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, [site, other, *invalid]), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                a, b, *rest = map(json.loads, mapping)
+            self.assertTrue(all(row["category"] == D.TCB for row in rest))
+            self.assertEqual(report["coverage"]["LocallyCertified"], 2)
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            self.assertEqual(a["instruction"], b["instruction"])
+            record = report["instructions"][a["instruction"]]
+            self.assertEqual(record["bytes"], "488d0d00000000")
+            self.assertEqual(record["interface"], "symbolicLea")
+            for row, symbol, barrier in [(a, "MixedCase", False), (b, "second", True)]:
+                self.assertEqual(row["binary_binding"], "MissingBinaryBinding")
+                self.assertNotIn("machine_effect", row)
+                edge, = row["cfg"]
+                self.assertEqual(edge["symbol"], symbol)
+                self.assertEqual(edge["compiler_barrier"], barrier)
+                self.assertEqual(edge["register_binding"], "external")
+                self.assertEqual(edge["relocation"], "external")
+            (ops, _), = D.project(site, D.lower(site))
+            with self.assertRaises(D.Unsupported):
+                D.certificate(ops[0], bytes.fromhex("488d0d01000000"), "nonzero")
+            wrong = work / "WrongDestination.lean"
+            wrong.write_text(D.PRELUDE + D.certificate(ops[0], bytes.fromhex("488d0500000000"), "bad"))
+            result = subprocess.run(["lake", "env", "lean", wrong], cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("rfl", result.stdout)
+
     def test_site_monotonicity(self):
         def row(key, category, number=None):
             return json.dumps(dict(site_sha256=key, category=category, instruction=number))

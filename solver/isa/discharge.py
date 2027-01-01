@@ -187,6 +187,26 @@ def rip_lea(site, args):
     return Case("x86_64", asm, op, f"t.getReg .q .{dst.reg} = t.rip + {value}", law=law)
 
 
+def symbolic_lea(site, text):
+    """A single global immediate and an independently allocated pointer result."""
+    if not re.fullmatch(r"leaq[ \t]+\$\{1:c\}\(%rip\)[ \t]*,[ \t]*\$(?:0|\{0:q\})", text):
+        return None
+    require("x32" not in site["triple"] and "ilp32" not in site["triple"])
+    require(site["flags"] in ([], ["sideeffect"]))
+    require(site["signature"] == "ptr" and site.get("result"))
+    clobbers = site["clobbers"]
+    require(len(set(clobbers)) == len(clobbers))
+    require(set(clobbers) <= {"memory", "flags", "dirflag", "fpsr", "cc"})
+    require(site["constraints"] == "=r,i" + "".join(",~{" + c + "}" for c in clobbers))
+    require(len(site["operands"]) == 1)
+    symbol = re.fullmatch(r"ptr (?:nonnull )?@([A-Za-z_.$][A-Za-z_.$0-9]*)", site["operands"][0])
+    require(symbol)
+    # Only the header is fixed. Never substitute the zero field for a resolved address.
+    op = Case("x86_64", "leaq (%rip), %rcx", kind="symbolicLea")
+    return [([op], dict(fallthrough=True, compiler_barrier="memory" in clobbers,
+                        symbol=symbol[1], relocation="external", register_binding="external"))]
+
+
 def effect(op, size, dst, src):
     """Equation on all running CPUs, including both data-dependent outcomes."""
     indexed_bit = op in BIT and dst.address is not None and bool(src.reg)
@@ -1022,6 +1042,8 @@ def project(site, reason):
         return [([transfer(op) for op in ops], dict(local_target=targets[0])
                  if isinstance(targets[0], int) else dict(successors=targets))
                 for ops, targets in paths]
+    if paths := symbolic_lea(site, text):
+        return paths
     if pair := compare_case(site, text) or arithmetic_case(site, text) or literal_case(site, text):
         return [([pair], dict(fallthrough=True, compiler_barrier="memory" in site["clobbers"],
                               register_binding="external"))]
@@ -1144,6 +1166,7 @@ def encode(case, mc):
 
 PRELUDE = """import Klean.Isa
 import Klean.AxiomGate
+import Solver.Certificate.RipLea
 
 open X86
 def dataOf (s : Cpu) := (s.regs, s.mem, s.rip, s.stopped)
@@ -1409,6 +1432,20 @@ MACHINE_LEMMAS = {"descriptor": "Solver.Isa.Descriptor.effect",
 
 
 def certificate(case, data, name):
+    if case.kind == "symbolicLea":
+        require(len(data) == 7 and data[3:] == bytes(4), "expected an empty disp32 field")
+        header = ", ".join(f"0x{b:02x}" for b in data[:3])
+        return f"""
+open Solver.Certificate.RipLea in
+theorem {name} : Encodes [{header}] .rcx := by
+  intro a b c d
+  rfl
+open Solver.Certificate.RipLea in
+theorem {name}Effect (a b c d : UInt8) (pc symbol : Val)
+    (resolved : disp32 a b c d = symbol - (pc + 7)) :
+    Verified [{header}, a, b, c, d] .rcx pc symbol :=
+  relocated {name} a b c d pc symbol resolved
+"""
     if case.kind == "arithmetic":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
         return f"""
@@ -1677,7 +1714,8 @@ def discharge(sites, work, mc, mapping=None):
                 category = "emptyRegister"
             else:
                 category = "x86lean"
-                groups = ("hint", "trap", "repeatStore", "compare", "arithmetic", "literal", "wide")
+                groups = ("hint", "trap", "repeatStore", "compare", "arithmetic", "literal", "wide",
+                          "symbolicLea")
                 group = next((k for k in groups if k in kinds), case)
                 x86_groups[group] += 1
         elif isinstance(case, Case):
@@ -1737,6 +1775,9 @@ def discharge(sites, work, mc, mapping=None):
         record = {"sites": uses[name], "asm": case.asm, "arch": case.arch, "bytes": data.hex()}
         if case.arch == "aarch64":
             record["word"] = f"0x{int.from_bytes(data, 'little'):08x}"
+        elif case.kind == "symbolicLea":
+            record.update(interface="symbolicLea", relocation="signed disp32 at byte 3",
+                          machine_lemma="Solver.Certificate.RipLea.Verified.step")
         elif case.kind == "arithmetic":
             record.update(interface=case.op, machine_lemma="Solver.Isa.Jit.X64.Arithmetic.block")
         elif case.kind == "literal":

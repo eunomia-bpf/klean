@@ -289,3 +289,36 @@ stacks and queues for the range, and a binding to one allocation generation.
 It preserves the separate RAM and DMA observations for every byte across
 later interleavings. A successful replay leaves pending requests, device
 completion, posted writes, and binary binding as separate obligations.
+
+### Pending interrupts and DMA at the same free
+
+Add `vectors = [2, 3]` to the retirement pack to check pending requests
+on those vectors and outstanding DMA across **all** devices. Supply the
+following additional rows in the same JSON array, including traffic
+outside the range and on other vectors.
+
+| Event | Row |
+| --- | --- |
+| Request | `["irqRaise", device, vector]` |
+| DMA read submission | `["dmaRead", device, iova, physical, 1]` |
+| DMA write submission | `["dmaWrite", device, iova, physical, 1]` |
+| Completion | `["dmaCompletion", device, transaction]` |
+
+A repeated request can coalesce before delivery. A new raise during
+service can leave a pending bit even after every handler returns. The
+checker tracks each selected vector and also checks the nesting order
+across vectors on each CPU.
+
+Submissions pin their translated physical byte. They omit the transaction
+ID, so a completion on a busy device may belong to a different transfer.
+After an in-range submission, that device must drain at least once before
+free. Later disjoint transfers can remain outstanding. An inbound
+`dmaRmb` cannot satisfy an outbound publication obligation.
+
+The theorem requires initially clear pending bits on the selected vectors,
+an empty transfer ledger, coherent completion semantics and the exact
+projection through free. Under the old implementation and lifecycle
+premises, every later reachable state has no pins in the region and
+preserves both byte observations. Fresh interrupts are possible.
+The CLI checks local evidence only. It does not establish that the trace
+can execute, discharge posted writes or bind a binary to the projection.

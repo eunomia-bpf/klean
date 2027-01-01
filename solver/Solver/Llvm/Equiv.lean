@@ -873,6 +873,31 @@ theorem region_refinement {pairs : List (Fn × Fn)} {m : Solver.Machine.Memory.M
   exact Lifecycle.region_retirement checked residual holds old initial idle
     (interleaved_trace h ctx prior) binding (interleaved_trace h ctx later)
 
+open Solver.Machine Lifecycle.Reception in
+/-- Preserve one physical reclamation boundary across instruction-level
+version changes. Controller, DMA and CPU events share the same prefix. -/
+def ReclamationRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
+    (r : Memory.Region) (vectors : List Nat) (script : Trace) : Prop :=
+  ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext (System Q m))
+    (ports : Interrupt.Ports (Memory.platform Q m)) (a : Lifecycle.Accounting (System Q m) N)
+    (pending : MachineState (System Q m) → List Transfer)
+    (residual : List Assumption), AllAssumptionsHold residual →
+    (AllAssumptionsHold residual → Implementation (interleave ctx pairs false) ports a pending ∧
+      Memory.TransferFrame (interleave ctx pairs false) pending) →
+    Lifecycle.Reclamation.Verified (interleave ctx pairs true) a pending r vectors script
+
+theorem reclamation_refinement {pairs : List (Fn × Fn)} {m r vectors script}
+    (h : InterleavedRefinement pairs) (ok : Lifecycle.Reclamation.check m r vectors script = true) :
+    ReclamationRefinement pairs m r vectors script := by
+  intro Q N ctx ports a pending residual holds old
+  apply Lifecycle.Reclamation.sound (ports := ports) ok residual holds
+  intro facts
+  obtain ⟨impl, transfers⟩ := old facts
+  exact ⟨⟨interleaved_link h ctx a residual facts (fun _ => impl.link),
+    fun s l t step => impl.irq s l t (h ctx step),
+    fun s l t step => impl.memory s l t (h ctx step)⟩,
+    fun s l t step => transfers s l t (h ctx step)⟩
+
 open Klean.Flow
 
 /-- Resource handoff at callback boundaries. Each completed walk can use

@@ -14,7 +14,9 @@ resource contracts also support repeated callback handoffs across versions.
 The retirement certificate transfers a checked drain and an old implementation
 proof to mixed traces. With --retirement-pack, replay the supplied projection
 for every byte in a physical region and check handler exit across CPUs.
-The implementation and binding of the projection remain explicit premises.
+With vectors in that pack, also check pending interrupts and physical
+DMA pins across devices at the same cut. Implementation and trace binding
+remain explicit premises.
 An optional [equiv.quiescence] table checks controller, transfer and posted
 I/O projections through the same free under an explicit trace binding.
 An optional [publication] section binds exact call operands in a paired
@@ -458,6 +460,10 @@ def main(argv=None):
         report["obligations"].extend(["initially empty handler stacks and region queues",
                                       "projected prefix binding through free and controller steps",
                                       "physical range bound to the same allocation generation"])
+        if "vectors" in region:
+            report["obligations"].extend(["initially clear selected vectors and empty DMA ledger",
+                                          "all raises, submissions and completions in the same prefix",
+                                          "pinned transfer projection and coherent completion semantics"])
     if "quiescence" in config:
         report["quiescence_script"] = config["quiescence"]
         report["obligations"].extend(["same execution prefix through free for all three projections",

@@ -22,12 +22,21 @@ def ordering(order, choices):
         raise ValueError(f"unsupported ordering {order!r}")
 
 
-def label(row, single):
+def label(row, single, extended=False):
     """Keep the exact fields of the byte semantics. Never truncate a wider store."""
     if not isinstance(row, list) or len(row) < 2:
-        raise ValueError("expected an event and CPU")
-    kind, cpu, *fields = row
-    natural(cpu)
+        raise ValueError("expected an event and CPU or device")
+    kind, actor, *fields = row
+    natural(actor)
+    if extended and kind in ("irqRaise", "dmaCompletion"):
+        identifier, = fields
+        return f".vis (.{kind} {actor} {natural(identifier)})"
+    if extended and kind in ("dmaRead", "dmaWrite"):
+        iova, pa, width = fields
+        if natural(width) != 1:
+            raise ValueError("expected a byte transaction")
+        return f".vis (.{kind} {actor} {physical(iova)} {physical(pa)} 1)"
+    cpu = actor
     if single is not None and single != cpu:
         raise ValueError("event on another CPU under sequential ordering")
     if kind in ("irqDeliver", "irqReturn"):
@@ -36,7 +45,7 @@ def label(row, single):
     if kind == "fence":
         order, = fields
         ordering(order, ("compilerBarrier", "acquire", "release", "acqRel",
-                         "seqCst", "smpMb", "hwFence", "mfence", "dmaWmb"))
+                         "seqCst", "smpMb", "hwFence", "mfence", "dmaWmb", "dmaRmb"))
         return f".vis (.fence {cpu} .{order})"
     if kind == "memWrite":
         domain, addr, width, value, order = fields
@@ -68,6 +77,14 @@ def certificate(pack, simulation, index):
         memory = f".{profile}"
     else:
         raise ValueError("unknown memory profile")
+    vectors = spec.get("vectors")
+    if "vectors" in spec:
+        fields.add("vectors")
+        if not isinstance(vectors, list) or not vectors:
+            raise ValueError("expected a nonempty list of interrupt vectors")
+        vectors = [natural(v) for v in vectors]
+        if len(set(vectors)) != len(vectors):
+            raise ValueError("duplicate interrupt vector")
     if set(spec) != fields or not isinstance(spec["trace"], str) or not spec["trace"]:
         raise ValueError("expected profile, physical base, size and trace path")
     base, size = physical(spec["base"]), natural(spec["size"])
@@ -77,10 +94,18 @@ def certificate(pack, simulation, index):
     rows = json.loads(data)
     if not isinstance(rows, list):
         raise ValueError("expected a JSON array of projected events")
-    events = ",\n  ".join(label(row, single) for row in rows)
+    events = ",\n  ".join(label(row, single, vectors is not None) for row in rows)
+    target = f"pairedBodies {memory} ⟨{base}, {size}⟩"
+    if vectors is None:
+        claim = f"RegionRefinement {target}"
+        proof = "region_refinement"
+        scope = "empty-service-stacks-and-drained-region"
+    else:
+        claim = f"ReclamationRefinement {target} {vectors}"
+        proof = "reclamation_refinement"
+        scope = "quiet-vectors-and-drained-unpinned-region"
     code = (f"def retirementPrefix : Solver.Core.Trace := [\n  {events}]\n"
-            f"theorem cert_{index} : RegionRefinement pairedBodies {memory} "
-            f"⟨{base}, {size}⟩ retirementPrefix :=\n"
-            f"  region_refinement cert_{simulation} (by decide +kernel)\n")
+            f"theorem cert_{index} : {claim} retirementPrefix :=\n"
+            f"  {proof} cert_{simulation} (by decide +kernel)\n")
     return code, dict(spec, events=len(rows), trace_sha256=hashlib.sha256(data).hexdigest(),
-                      property="empty-service-stacks-and-drained-region", coverage="LocallyCertified")
+                      property=scope, coverage="LocallyCertified")

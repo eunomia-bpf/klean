@@ -85,5 +85,116 @@ theorem check_sound (ok : r.check m (tr.filter relevant) = true) :
     rw [ok.1.2] at bound
     exact List.isEmpty_iff.mpr (List.subset_nil.mp bound)
 
+/-- Submissions expose an address but no transaction ID. Completions
+expose an ID but no address. Retain a possible pin until the issuing
+device drains, even when a different transfer could have finished. -/
+structure Pins where
+  active : List DeviceId
+  marked : List DeviceId
+
+def Pins.submit (p : Pins) (r : Region) (d : DeviceId) (a : PhysAddr) : Pins :=
+  ⟨d :: p.active, if r.contains a then p.marked.insert d else p.marked⟩
+
+def Pins.update (r : Region) (p : Pins) : Label → Option Pins
+  | .vis (.dmaRead d _ a 1) | .vis (.dmaWrite d _ a 1) => some (p.submit r d a)
+  | .vis (.dmaRead ..) | .vis (.dmaWrite ..) => none
+  | .vis (.dmaCompletion d _) => do
+    guard (d ∈ p.active)
+    let rest := p.active.erase d
+    return ⟨rest, if d ∈ rest then p.marked else p.marked.filter (· != d)⟩
+  | _ => some p
+
+def Pins.Covers (p : Pins) (r : Region) (xs : List Transfer) : Prop :=
+  p.active.Perm (xs.map Transfer.dev) ∧
+    ∀ tx ∈ xs, r.contains tx.pa = true → tx.dev ∈ p.marked
+
+theorem Pins.update_sound {p q : Pins} {xs ys l} (step : TransferStep xs l ys)
+    (cov : p.Covers r xs) (ok : update r p l = some q) : q.Covers r ys := by
+  obtain ⟨perm, marked⟩ := cov
+  cases step with
+  | submit tx =>
+    have eq : p.submit r tx.dev tx.pa = q := by
+      unfold DMA.transferEvent at ok
+      split at ok <;> exact Option.some.inj ok
+    subst q
+    refine ⟨List.Perm.cons _ perm, ?_⟩
+    intro y mem hit
+    rcases List.mem_cons.mp mem with rfl | prev
+    · simp [submit, hit]
+    · have := marked y prev hit
+      unfold submit
+      split <;> simp_all
+  | complete tx mem =>
+    have present : tx.dev ∈ p.active := perm.mem_iff.mpr (List.mem_map_of_mem mem)
+    simp [update, guard, present] at ok
+    subst q
+    have remaining : (p.active.erase tx.dev).Perm ((xs.erase tx).map Transfer.dev) := by
+      have reorder := perm.trans ((List.perm_cons_erase mem).map Transfer.dev)
+      exact (List.perm_cons_erase present).symm.trans reorder |>.cons_inv
+    refine ⟨remaining, ?_⟩
+    intro y hy hit
+    have keep := marked y (List.mem_of_mem_erase hy) hit
+    have live := remaining.mem_iff.mpr (List.mem_map_of_mem hy)
+    by_cases eq : y.dev = tx.dev
+    · rw [eq] at live
+      simp [live, keep]
+    · split <;> simp [keep, eq]
+  | frame other =>
+    have same : update r p l = some p := by
+      cases l with
+      | tau => rfl
+      | vis e =>
+        cases e <;> try rfl
+        case dmaRead d _ _ _ | dmaWrite d _ _ _ | dmaCompletion d _ =>
+          specialize other d
+          simp [DMA.submitted, DMA.completed] at other
+    rw [same] at ok
+    cases ok
+    exact ⟨perm, marked⟩
+
+/-- One projected prefix includes every potential pin, delivery, return,
+raise and queue transition. Silent propagation need not be recorded. -/
+def observed (l : Label) : Bool :=
+  relevant l || match l with
+  | .vis (.irqRaise ..) | .vis (.dmaRead ..) | .vis (.dmaWrite ..)
+  | .vis (.dmaCompletion ..) => true
+  | _ => false
+
+def unpinned (r : Region) (script : Trace) : Bool :=
+  match script.foldlM (Pins.update r) ⟨[], []⟩ with
+  | some ⟨_, []⟩ => true
+  | _ => false
+
+theorem unpinned_sound {P : Platform} {M : MachineSemantics P}
+    {pending : MachineState P → List Transfer} {s t : MachineState P}
+    (frame : TransferFrame M pending) (run : Steps M s tr t)
+    (initial : pending s = []) (ok : unpinned r (tr.filter observed) = true) :
+    ∀ tx ∈ pending t, r.contains tx.pa = false := by
+  have aux (p q : Pins) (cov : p.Covers r (pending s))
+      (checked : (tr.filter observed).foldlM (Pins.update r) p = some q) :
+      q.Covers r (pending t) := by
+    clear initial ok
+    induction run generalizing p with
+    | refl => cases checked; exact cov
+    | @step x y _ l _ step _ ih =>
+      by_cases keep : observed l = true
+      · cases hu : Pins.update r p l with
+        | none => simp [keep, List.foldlM_cons, hu] at checked
+        | some b =>
+          exact ih b (Pins.update_sound (frame _ _ _ step) cov hu)
+            (by simpa [keep, List.foldlM_cons, hu] using checked)
+      · have skip : Pins.update r p l = some p := by
+          cases l with
+          | tau => rfl
+          | vis e => cases e <;> first | rfl | exact (keep rfl).elim
+        exact ih p (Pins.update_sound (frame _ _ _ step) cov skip)
+          (by simpa [keep] using checked)
+  unfold unpinned at ok
+  split at ok
+  · rename_i _ done
+    have pin := (aux ⟨[], []⟩ _ (by simp [Pins.Covers, initial]) done).2
+    simpa using pin
+  · contradiction
+
 end Region
 end Solver.Machine.Memory

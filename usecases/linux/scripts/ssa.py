@@ -1,7 +1,6 @@
 """Share one identity check, SSA emission and audited replay across properties."""
 from collections import Counter
 from contextlib import ExitStack
-import fcntl
 from graphlib import CycleError, TopologicalSorter
 from hashlib import sha1, sha256
 from io import StringIO
@@ -9,6 +8,7 @@ import json
 import re
 from urllib.parse import quote
 
+from replay_context import replay_context
 import cache
 from forward import intrinsic
 from summary import extract
@@ -226,7 +226,7 @@ def certificate(i, name, key, plan):
             f"  {module}.verified{proof} (by decide +kernel)\n")
 
 
-def check(batch, guard):
+def check(batch, lock):
     code = [f"import Solver.EndToEnd.{m}\n" for m, _ in PROPERTIES.values()]
     code.append("open Klean.Llvm\nset_option maxRecDepth 100000\n")
     count = 0
@@ -236,11 +236,8 @@ def check(batch, guard):
         for key, plan in proposed.items():
             code.append(certificate(count, name, key, plan))
             count += 1
-    fcntl.flock(guard, fcntl.LOCK_EX)
-    try:
+    with replay_context(lock):
         cache.run_lean("".join(code), count, cache.MEMORY_MIB)
-    finally:
-        fcntl.flock(guard, fcntl.LOCK_UN)
 
 
 def tiers(total, counts):
@@ -253,11 +250,11 @@ def tiers(total, counts):
 def replay(work, build, pack, lock, inventory, units):
     paths = {k: work / (k.replace("_", "-") + ".jsonl") for k in PROPERTIES}
     totals = {k: Counter() for k in paths}
-    with ExitStack() as stack, lock.open("a") as guard:
+    with ExitStack() as stack:
         streams = {k: stack.enter_context(p.open("w")) for k, p in paths.items()}
         inputs = candidates(work, build, pack, inventory["function_hashes"])
         for batch in cache.shards(inputs, 32):
-            check(batch, guard)
+            check(batch, lock)
             for row, _, proposed in batch:
                 for key, plan in proposed.items():
                     receipt = dict(row, residual=[])

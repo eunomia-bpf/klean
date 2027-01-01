@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Replay whole-build Flow, SSA and sequential assembly contracts."""
 import argparse
-import fcntl
 import sys
 from collections import Counter
 from hashlib import sha256
@@ -17,11 +16,13 @@ from urllib.parse import quote
 ROOT = Path(__file__).resolve().parents[3]
 BIN = ROOT / ".lake/build/bin"
 sys.path.insert(0, str(ROOT / "solver/flow"))
+from replay_context import replay_context
 import cache as flow_cache
 import summary as flow_summary
 import dispatch
 import frames
 import instructions
+import linked_sites
 import ssa
 
 
@@ -55,19 +56,21 @@ def partition(src, build, manifest):
     return groups, units
 
 
-def ledger(work, extract, asm, units, lock):
+def ledger(work, extract, asm, units, lock, closed=frozenset()):
     sites = work / "sites.jsonl"
     if digest(sites) != asm["input_sha256"]:
         raise ValueError("assembly stream changed")
     totals, groups, kinds = Counter(), Counter(), Counter()
     prefix, after, locked = Counter(), set(), Counter()
     receipts, later_debt = Counter(), Counter()
+    bound, promoted = Counter(), Counter()
+    pending = set(closed)
     cases, uses, issued = {}, Counter(), Counter()
     with sites.open() as raw, (work / "asm-index.jsonl").open() as index:
         for line, mapped in zip(raw, index, strict=True):
             site, row = json.loads(line), json.loads(mapped)
-            key = json.dumps(site, sort_keys=True, separators=(",", ":")).encode()
-            if sha256(key).hexdigest() != row["site_sha256"]:
+            key = linked_sites.site_key(site)
+            if key != row["site_sha256"]:
                 raise ValueError("assembly mapping mismatch")
             fn = site["source"], site["function"]
             if any(row[k] != site[k] for k in ("source", "function", "block", "index")):
@@ -82,12 +85,22 @@ def ledger(work, extract, asm, units, lock):
                 raise ValueError("compiler barrier mismatch")
             if clobber:
                 scope["clobbers"][category] += 1
-            if binding := instructions.direct(site, row):
+            part = "after_first" if fn in after else "through_first"
+            binding = instructions.direct(site, row)
+            if key in closed:
+                if key not in pending or category == "PrivAsmTCB":
+                    raise ValueError("duplicate or uncertified linked occurrence")
+                pending.remove(key)
+                bound[part] += 1
+                scope.setdefault("bound", Counter())[part] += 1
+                if not binding:
+                    promoted[part] += 1
+                    scope["issued"][part] += 1
+            if binding:
                 name, case = binding
                 if cases.setdefault(name, case) != case:
                     raise ValueError("distinct instructions share a receipt")
                 uses[name] += 1
-                part = "after_first" if fn in after else "through_first"
                 issued[part] += 1
                 scope["issued"][part] += 1
                 if site["kind"].startswith("x86Lock"):
@@ -138,13 +151,18 @@ def ledger(work, extract, asm, units, lock):
             or sum(machine["barriers"].values()) != totals["emptyMemoryClobber"]
             or any(asm["coverage"][k] != n for k, n in tiers.items())):
         raise ValueError("inconsistent instruction replay")
+    if pending:
+        raise ValueError("unmatched linked occurrences")
+    # Only the additional linked receipts change the canonical ledger.
+    issued.update(promoted)
+    tiers = assembly_tiers(totals, issued.total(), bound.total())
     return dict(property=asm["coverage"]["property"], unit="inline assembly site",
                 tiers=tiers, machine=machine,
                 through_first_callbr_counts=prefix,
                 after_first_callbr_counts=totals - prefix,
                 sites=total, through_first_callbr=prefix.total(), after_first_callbr=total-prefix.total(),
-                counts=asm["counts"], primary_debt=groups, MissingBinaryBinding=total,
-                callbr_partition=callbr_partition(totals, totals - prefix, later_debt, issued),
+                counts=asm["counts"], primary_debt=groups, MissingBinaryBinding=total - bound.total(),
+                callbr_partition=callbr_partition(totals, totals - prefix, later_debt, issued, bound),
                 locked_templates=locked.total(), locked_by_category=locked,
                 certificates=len(receipts))
 
@@ -182,16 +200,12 @@ def machine_replay(work, build, pack, lock):
 
     verified = set()
     header = "import Solver.EndToEnd.Flow\n" + flow_cache.SCAN_HEADER
-    with lock.open("a") as guard:
-        for batch in flow_cache.shards(candidates(), 64):
-            code = header + "".join(machine_certificate(i, proof)
-                                    for i, (_, _, proof) in enumerate(batch))
-            fcntl.flock(guard, fcntl.LOCK_EX)
-            try:
-                flow_cache.run_lean(code, len(batch), flow_cache.MEMORY_MIB)
-            finally:
-                fcntl.flock(guard, fcntl.LOCK_UN)
-            verified.update((unit, name) for unit, name, _ in batch)
+    for batch in flow_cache.shards(candidates(), 64):
+        code = header + "".join(machine_certificate(i, proof)
+                                for i, (_, _, proof) in enumerate(batch))
+        with replay_context(lock):
+            flow_cache.run_lean(code, len(batch), flow_cache.MEMORY_MIB)
+        verified.update((unit, name) for unit, name, _ in batch)
     return verified
 
 
@@ -238,21 +252,22 @@ def coverage(work, extract, cold, warm, units, verified, framed):
                 ConditionallyMachineVerified=len(verified) + len(framed))
 
 
-def callbr_partition(sites, later, debt, issued):
+def callbr_partition(sites, later, debt, issued, bound=None):
     """Account for the omitted suffix with the same receipt rule as the full stream."""
     if not later <= sites or debt.total() != later["PrivAsmTCB"]:
         raise ValueError("inconsistent post-callbr assembly counts")
 
-    return dict(through_first=assembly_tiers(sites - later, issued["through_first"]),
-                after_first=assembly_tiers(later, issued["after_first"]), after_first_debt=debt)
+    bound = bound or Counter()
+    return dict(through_first=assembly_tiers(sites - later, issued["through_first"], bound["through_first"]),
+                after_first=assembly_tiers(later, issued["after_first"], bound["after_first"]), after_first_debt=debt)
 
 
-def assembly_tiers(counts, conditional):
+def assembly_tiers(counts, conditional, closed=0):
     total = counts.total()
     local = total - counts["PrivAsmTCB"]
-    if not 0 <= conditional <= local <= total:
+    if not 0 <= closed <= conditional <= local <= total:
         raise ValueError("inconsistent assembly tiers")
-    return dict(local_tiers(total, local), ConditionallyMachineVerified=conditional)
+    return dict(local_tiers(total, local), ConditionallyMachineVerified=conditional, ClosedForProperty=closed)
 
 
 def locked_tiers(counts, conditional):
@@ -306,19 +321,21 @@ def scoped_tiers(groups, extract):
         # unresolved sites. Keep these overlapping counts out of the tiers.
         if data["debt"].total() != sites["PrivAsmTCB"]:
             raise ValueError(f"inconsistent assembly debt in {name}")
+        bound = data.get("bound", Counter())
         results[name] = dict(units=data["units"], statuses=funcs,
                              dispatch=dispatch.tiers(funcs.total(), data.get("dispatch", Counter())),
-                             primary_debt=data["debt"], MissingBinaryBinding=sites.total(),
+                             primary_debt=data["debt"], MissingBinaryBinding=sites.total() - bound.total(),
                              memory_clobbers_by_category=data["clobbers"],
                              locked_by_category=data["locked"],
                              locked_kinds=data["locked_kinds"],
                              locked_issued=data["locked_issued"],
                              framed=data.get("framed", 0),
                              functions=local_tiers(funcs.total(), funcs["candidate"] + data.get("framed", 0)),
-                             assembly=assembly_tiers(sites, data["issued"].total()))
+                             assembly=assembly_tiers(sites, data["issued"].total(), bound.total()))
+        results[name]["functions"]["ClosedForProperty"] = data.get("closed", 0)
         results[name]["functions"]["ConditionallyMachineVerified"] = data.get("verified", 0) + data.get("framed", 0)
         results[name]["callbr_partition"] = callbr_partition(
-            sites, data["later"], data["later_debt"], data["issued"])
+            sites, data["later"], data["later_debt"], data["issued"], bound)
     if sum(g["units"] for g in results.values()) != extract["tus_parsed"]:
         raise ValueError("incomplete compilation unit partition")
     return results
@@ -365,7 +382,7 @@ def main():
     ap.add_argument("--source-dir", required=True, type=Path)
     ap.add_argument("--work-dir", required=True, type=Path)
     ap.add_argument("--pack", type=Path, default=ROOT / "tests/extractor/preempt.toml")
-    ap.add_argument("--lock", required=True, type=Path)
+    ap.add_argument("--lock", type=Path, help="optional serialization for shared builds")
     args = ap.parse_args()
     src, build, work, pack = (p.resolve() for p in
                               (args.source_dir, args.build_dir, args.work_dir, args.pack))
@@ -386,7 +403,7 @@ def main():
                     "--asm-jsonl", work / "sites.jsonl", "--json", work / "extract.json"],
                    cwd=ROOT, check=True)
     original = snapshot(work)
-    solve = ["flock", args.lock.resolve(), BIN / "klean-solve"]
+    solve = (["flock", args.lock.resolve()] if args.lock else []) + [BIN / "klean-solve"]
     runs = []
     for name in ("cold", "warm"):
         with (work / f"flow-{name}.log").open("w") as log:
@@ -404,7 +421,8 @@ def main():
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
     dispatch_report = dispatch.replay(work, build, pack, args.lock, extract, units)
     properties = ssa.replay(work, build, pack, args.lock, extract, units)
-    linked = shadow = None
+    linked = shadow = linked_replay = None
+    closed_sites, closed_functions = set(), set()
     if binary in inputs:
         output = subprocess.check_output([*solve, "linked", binary,
                                           "--work-dir", work / "linked"], cwd=ROOT, text=True)
@@ -412,7 +430,9 @@ def main():
         shadow = json.loads(subprocess.check_output(
             [*solve, "linked", "--shadow", binary, "--work-dir", work / "linked-shadow"],
             cwd=ROOT, text=True))
-        if not linked["elf_sha256"] == shadow["elf_sha256"] == before[str(binary)]:
+        with replay_context(args.lock):
+            linked_replay, closed_sites, closed_functions = linked_sites.replay(work, binary, pack, verified)
+        if not linked["elf_sha256"] == shadow["elf_sha256"] == linked_replay["elf_sha256"] == before[str(binary)]:
             raise ValueError("linked image differs from the input inventory")
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")
@@ -421,17 +441,22 @@ def main():
         raise ValueError("source revision changed during replay")
     if before != {str(p): digest(p) for p in inputs}:
         raise ValueError("build or rules changed during replay")
+    tiers = coverage(work, extract, *runs, units, verified, framed)
+    for source, _ in closed_functions:
+        scope = units[source]
+        scope["closed"] = scope.get("closed", 0) + 1
+    tiers["ClosedForProperty"] = len(closed_functions)
     report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
                   graph_sha256=graph_digest, dispatch=dispatch_report, linked=linked,
                   linked_shadow=shadow,
-                  tiers=coverage(work, extract, *runs, units, verified, framed),
+                  tiers=tiers, linked_sites=linked_replay,
                   call_frames=frame_report,
                   flow_machine=dict(functions=len(verified), theorem="Solver.EndToEnd.Flow.verified",
                                     property="block resource balance and exclusions",
                                     residual=["binaryBinding", "softwareContract"]),
                   flow_cold=runs[0], flow_warm=runs[1],
                   atomic_ops=extract["atomic_ops"], atomic_opcodes=atomic_counts(extract),
-                  assembly=ledger(work, extract, asm, units, args.lock.resolve()),
+                  assembly=ledger(work, extract, asm, units, args.lock, closed_sites),
                   scopes=scoped_tiers(groups, extract),
                   elapsed_seconds=round(time.monotonic() - started, 2),
                   sites_sha256=asm["input_sha256"])

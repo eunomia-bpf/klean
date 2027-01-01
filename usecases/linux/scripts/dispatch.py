@@ -1,6 +1,5 @@
 """Replay branch and switch selector definedness over a complete build."""
 from collections import Counter
-import fcntl
 from hashlib import sha1, sha256
 from io import StringIO
 import json
@@ -10,6 +9,7 @@ import sys
 from urllib.parse import quote
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "solver/flow"))
+from replay_context import replay_context
 import cache as flow_cache
 import summary as flow_summary
 
@@ -174,14 +174,11 @@ def replay(work, build, pack, lock, extract, units):
                     item[1]["ir_hash"] = ir_hash
                     yield item
 
-    with lock.open("a") as guard, path.open("w") as receipts:
+    with path.open("w") as receipts:
         for batch in flow_cache.shards(candidates(), 32):
             code = certificates(batch)
-            fcntl.flock(guard, fcntl.LOCK_EX)
-            try:
+            with replay_context(lock):
                 flow_cache.run_lean(code, len(batch), flow_cache.MEMORY_MIB)
-            finally:
-                fcntl.flock(guard, fcntl.LOCK_UN)
             for _, row in batch:
                 for stats in (totals, units[row["unit"]].setdefault("dispatch", Counter())):
                     stats["proved"] += 1

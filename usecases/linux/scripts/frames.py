@@ -1,12 +1,12 @@
 """Replay resource preservation across a build's source-qualified call graph."""
 from collections import Counter, defaultdict
-import fcntl
 from hashlib import sha256
 import json
 from pathlib import Path
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / "solver/flow"))
+from replay_context import replay_context
 import cache as flow_cache
 import summary as flow_summary
 
@@ -100,8 +100,7 @@ def replay(work, build, pack, extract, lock):
             + "\n".join(definitions) + "\ndef bodies : Graph := [" + ",\n".join(bodies) + "]\n"
             f"theorem cert_0 : check bodies {len(ids)} = true := by decide +kernel\n"
             f"theorem cert_1 : Balanced bodies {len(ids)} := balanced cert_0\n")
-    with lock.open("a") as guard:
-        fcntl.flock(guard, fcntl.LOCK_EX)
+    with replay_context(lock):
         flow_cache.run_lean(code, 2, flow_cache.MEMORY_MIB)
     return set(ids), dict(functions=len(ids), callers=sum(bool(v) for v in selected.values()),
                           edges=sum(map(len, selected.values())),

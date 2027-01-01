@@ -58,7 +58,8 @@ def replay(cases, counts, asm, lock, cache):
             code += discharge.certificate(case, data, f"op_{i}")
             code += discharge.machine_certificate(case, data, f"op_{i}", f"cert_{i}")
         code += cache.AUDIT.format(len(batch))
-        subprocess.run(["flock", lock, "lake", "env", "lean", "-j2", "-DwarningAsError=true",
+        prefix = ["flock", lock] if lock else []
+        subprocess.run([*prefix, "lake", "env", "lean", "-j2", "-DwarningAsError=true",
                         "--stdin"], cwd=ROOT, input=code, text=True, check=True)
         hashes.append(sha256(code.encode()).hexdigest())
     machine = asm["machine"]

@@ -1380,3 +1380,14 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} counter summary statements)"
+
+run_meta do
+  let env ← getEnv
+  let cs := [``Solver.CallGraph.Returns.verified,
+    ``Solver.CallGraph.Returns.supplies,
+    ``Solver.CallGraph.Returns.selected,
+    ``Solver.CallGraph.Returns.stable,
+    ``Solver.CallGraph.Returns.linked]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} return summary statements)"

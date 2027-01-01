@@ -427,7 +427,7 @@ def handoff_certificate(spec, pairs, before, index):
     return code, 5
 
 
-def snapshot_certificate(selected, region, simulation, retirement_index):
+def snapshot_certificate(selected, region, simulation, retirement_index, index):
     """Reuse the exact projected trace and reclamation proof from this replay."""
     if "vectors" not in region:
         raise ValueError("snapshot_vectors requires vectors in the retirement pack")
@@ -439,7 +439,7 @@ def snapshot_certificate(selected, region, simulation, retirement_index):
     profile = "." + region["profile"]
     if "cpu" in region:
         profile = f"({profile} {region['cpu']})"
-    return (f"theorem cert_{retirement_index + 1} : SnapshotRefinement (view := stmtView) pairedBodies {profile} "
+    return (f"theorem cert_{index} : SnapshotRefinement (view := stmtView) pairedBodies {profile} "
             f"⟨{region['base']}, {region['size']}⟩ {region['vectors']} {selected} retirementPrefix :=\n"
             f"  snapshot_refinement cert_{simulation} cert_{retirement_index} "
             "(by decide +kernel) (by decide +kernel) (by decide +kernel)\n")
@@ -519,14 +519,15 @@ def main(argv=None):
                          f"  drain_refinement cert_{simulation} cert_{count}\n")
                 count += 2
         if args.retirement_pack:
-            extra, region = retirement.certificate(args.retirement_pack, simulation, count)
+            retirement_index = count
+            extra, region, count = retirement.certificate(args.retirement_pack, simulation, count)
             code += extra
             if "snapshot_vectors" in config:
-                code += snapshot_certificate(config["snapshot_vectors"], region, simulation, count)
+                code += snapshot_certificate(config["snapshot_vectors"], region, simulation,
+                                             retirement_index, count)
                 region["snapshot_vectors"] = config["snapshot_vectors"]
                 region["snapshot_property"] = "stable-from-delivery-until-matching-return"
                 count += 1
-            count += 1
         if "quiescence" in config:
             code += quiescence_certificate(config["quiescence"], count, simulation)
             count += 1
@@ -559,6 +560,10 @@ def main(argv=None):
         report["obligations"].extend(["initially empty handler stacks and region queues",
                                       "projected prefix binding through free and controller steps",
                                       "physical range bound to the same allocation generation"])
+        if "readbacks" in region:
+            region["posted_queues"] = "drained-before-selected-deliveries-and-at-free"
+            report["obligations"].extend(["all MMIO reads, writes and port outputs through free",
+                                          "device specifications and addressed queue drain frames"])
         if "snapshot_vectors" in region:
             report["obligations"].append("device contract and matching handler loads in the same execution")
         if "vectors" in region:

@@ -1,6 +1,7 @@
 import Solver.Lifecycle.Reception
 import Solver.Llvm.Semantics
 import Solver.Core
+import Solver.Lifecycle.Readback
 import Solver.Lifecycle.Snapshot
 import Solver.Flow
 
@@ -1169,6 +1170,36 @@ theorem reclamation_refinement {pairs : List (Fn × Fn)} {m r vectors script}
   apply Lifecycle.Reclamation.sound (ports := ports) ok residual holds
   intro facts
   exact interleaved_hardware h ctx facts old
+
+open Solver.Machine Lifecycle.Reception Lifecycle.Readback in
+def ReadbackRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
+    (r : Memory.Region) (vs : List Nat) (targets : Targets) (script : Trace)
+    (view : Stmt → Stmt := id) : Prop :=
+  ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext (System Q m))
+    (ports : Interrupt.Ports (Memory.platform Q m)) (a : Lifecycle.Accounting (System Q m) N)
+    (pending : MachineState (System Q m) → List Transfer)
+    (empty : DeviceId → MachineState (System Q m) → Prop)
+    (spec : DeviceId → DeviceSpec)
+    (actual : ∀ d, (spec d).State → DeviceEvent → (spec d).State → Prop)
+    (residual : List Assumption),
+    let debt := targets.map (fun t => (spec t.1).assumption (actual t.1)) ++ residual
+    AllAssumptionsHold debt →
+    (AllAssumptionsHold debt → Implementation (interleaveWith view ctx pairs false) ports a pending ∧
+      Memory.TransferFrame (interleaveWith view ctx pairs false) pending ∧
+      Frames (interleaveWith view ctx pairs false) empty targets) →
+    Verified (interleaveWith view ctx pairs true) a pending empty r vs targets script
+
+theorem readback_refinement {pairs : List (Fn × Fn)} {m r vs targets script}
+    (h : StepRefinement view pairs)
+    (retire : ReclamationRefinement pairs m r vs
+      (script.filter Solver.Machine.Memory.Region.observed) view)
+    (ok : Lifecycle.Readback.check targets vs script = true) :
+    ReadbackRefinement pairs m r vs targets script view := by
+  intro Q N ctx ports a pending empty spec actual residual debt holds old
+  refine Lifecycle.Readback.sound (empty := empty) ok ?_
+    (retire ctx ports a pending debt holds fun facts => ⟨(old facts).1, (old facts).2.1⟩)
+  intro d reg mem s l t step
+  exact (old holds).2.2 d reg mem s l t (h ctx step)
 
 open Solver.Machine Lifecycle.Reception in
 def SnapshotRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)

@@ -386,3 +386,35 @@ A load covered by the allocation cannot occur after free. The theorem
 also gives the retirement guarantees above. The fixture supplies local
 evidence only. It leaves the old implementation, controller and memory
 projections, device contract, physical trace and binary binding open.
+
+### Posted queues at delivery and release
+
+In a retirement pack with `vectors`, add `readbacks = [[7, 48], [8, 56]]`
+to select one flush register per device. Include all of the following
+events in the same JSON trace, including accesses by other CPUs.
+
+| Event | Row |
+| --- | --- |
+| MMIO write | `["mmioWrite", cpu, device, address, width, value]` |
+| MMIO read | `["mmioRead", cpu, device, address, width, value]` |
+| Port output | `["portOut", cpu, port, width, value]` |
+
+Widths are in bytes. The value must fit the width and the 64-bit event
+field. Each queue starts unknown. An output to a port invalidates all
+queue evidence because the label omits the destination device. An MMIO
+write invalidates the named device. Only a matching readback reestablishes
+that its queue is empty. Every declared queue must be empty immediately
+before each selected delivery and at release. A raise may precede the
+readback. A later readback cannot repair an early delivery.
+
+The reclamation and optional snapshot proofs use the CPU, interrupt and
+DMA events projected from that same trace. Each device specification and
+its queue semantics remain explicit obligations. The local certificate
+does not establish that the trace occurs in the linked image.
+
+`Klean.Lifecycle.Readback.contract_satisfied` lifts a family of such proofs
+to a machine contract for arbitrary allocation counts. It requires coverage
+of every actual transition into the freed state, including interference,
+as well as the implementation link, initial conditions and physical range
+bindings. The contract rules out later CPU, handler and DMA accesses.
+The queue checks apply at the specified boundaries only.

@@ -1,4 +1,4 @@
-"""Untrusted invariant search for defined branch and switch selectors.
+"""Untrusted invariant search for SSA selectors, return bounds and memory effects.
 
 Each cutpoint is an incoming CFG edge. Absence from the edge map means
 unreachable, absence from the register map means possibly poison. The
@@ -115,9 +115,18 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
     if op == "icmp":
         operands = extract.icmp_operands(ins)
         width = int(extract.iw(ins["ty"]))
-        if operands and all(read(env, v, width) for v in operands):
-            return Span(0, 1)
-        return None
+        if not operands:
+            return None
+        a, b = (read(env, v, width) for v in operands)
+        if a is None or b is None:
+            return None
+        if extract.PTR_TYPE.fullmatch(ins["ty"]) and ins["pred"] in ("eq", "ne"):
+            same = operands[0].startswith("%") and operands[0] == operands[1]
+            apart = (a.hi is not None and b.hi is not None and (a.hi < b.lo or b.hi < a.lo))
+            if same or apart:
+                bit = int(same == (ins["pred"] == "eq"))
+                return Span(bit, bit)
+        return Span(0, 1)
     w = int(extract.iw(ins.get("ty"), 32)) or 32
     if op == "call" and "checked" not in ins:
         name = ins["callee"]
@@ -182,9 +191,21 @@ def successors(term):
     return [l.lstrip("%") for l in names + [l for _, l in term.get("cases", [])]]
 
 
-def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
+def store_value(ins):
+    """Restrict payload search to scalar stores with a concrete SSA encoding."""
+    match = re.fullmatch(r"store (?:volatile )?(i[1-9]\d*|ptr) ([-%@\w.$]+), ptr [-%@\w.$]+(?:,.*)?",
+                         ins["raw"])
+    if match and "Val.undef" not in extract.emit_insn(ins):
+        return match[2], int(extract.iw(match[1]))
+    return None
+
+
+def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None, stores=None):
     env = snapshot.copy()
     for ins in body[:-1]:
+        if stores is not None and ins["op"] == "store":
+            operand = store_value(ins)
+            stores.append(operand is not None and read(env, *operand) is not None)
         name = ins.get("result")
         if name:
             value = evaluate(ins, env, snapshot, pred, slot, calls)
@@ -214,6 +235,13 @@ def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
                 yes = env.copy()
                 yes[test["lhs"]] = Span(s.lo, min(s.hi, limit))
                 edges[0] = (edges[0][0], yes)
+    if term["op"] == "cbr":
+        value = read(env, selector, 1)
+        if value is not None:
+            if value.hi == 0:
+                return edges[1:]
+            if value.lo > 0:
+                return edges[:1]
     return edges
 
 
@@ -227,6 +255,8 @@ def live_inputs(blocks):
             uses = [ins.get(k) for k in ("lhs", "rhs", "v", "base", "cond")]
             if ins["op"] == "call" and TOTAL_INTRINSIC.fullmatch(ins["callee"] or ""):
                 uses.extend(ins["args"])
+            if ins["op"] == "store" and (operand := store_value(ins)):
+                uses.append(operand[0])
             if ins["op"] == "select":
                 uses.extend((ins["t"], ins["f"]))
             uses.extend(v for _, v in ins.get("steps", []))
@@ -331,7 +361,7 @@ def infer(fn, calls=None, results=None, *, selectors=True):
         for key in cuts:
             for dest, env in visit(key):
                 image[dest] = join(image[dest], env) if dest in image else env
-        if any(join(cuts[k], v) != cuts[k] for k, v in image.items()):
+        if any(k not in cuts or join(cuts[k], v) != cuts[k] for k, v in image.items()):
             return None
         if image == cuts or iteration == len(blocks):
             break
@@ -536,7 +566,7 @@ def compact(functions, proposals):
     return result
 
 
-def table(index, functions, proposals, ranks):
+def table(index, functions, proposals, ranks, *, selectors=True):
     chunks, rows = [], []
     for pos, (i, plan) in enumerate(proposals.items()):
         fn = functions[i]
@@ -545,7 +575,7 @@ def table(index, functions, proposals, ranks):
         post = f"some ({bound(plan.post)})" if plan.post else "none"
         chunks.append(f"namespace {ns}\n{declaration(fn)}end {ns}\n"
                       f"def {ns}.row : Reduced.Row := "
-                      f"⟨{name}, {certificate(plan.cuts)}, {ranks[i]}, {post}, {str(pos == 0).lower()}⟩\n")
+                      f"⟨{name}, {certificate(plan.cuts)}, {ranks[i]}, {post}, {str(selectors and pos == 0).lower()}⟩\n")
         rows.append(f"{ns}.row")
     return "".join(chunks), rows
 
@@ -557,7 +587,98 @@ def theorem(index, functions, proposals, ranks):
             f"  Reduced.compose (by decide +kernel)\n")
 
 
-def solve(files, shard_size, report_path, output):
+@dataclass(frozen=True)
+class Effects:
+    defined: bool
+    readonly: bool
+    marked: tuple | None
+
+    def policy(self):
+        order = "none" if self.marked is None else f"some {json.dumps(self.marked)}"
+        return f"⟨{str(self.defined).lower()}, {str(self.readonly).lower()}, {order}⟩"
+
+    def properties(self):
+        return [key for key, ok in zip(MEMORY, (self.defined, self.readonly, self.marked is not None))
+                if ok]
+
+
+MEMORY = ("DefinedStores", "ReadOnly", "AccessOrder")
+
+
+def effects(fn, cuts, calls):
+    """Check every incoming snapshot separately. Propagate the write phase
+    over the union of live edges, including back edges."""
+    blocks = dict(fn["blocks"])
+    edges = {label: set() for label in blocks}
+    loads, writes, payloads = set(), set(), []
+    ordered = True
+    for (pred, label), env in cuts.items():
+        if pred:
+            edges[pred].add(label)
+        body = blocks[label]
+        transfer(body, pred, fn.get("entry_slot"), env, calls, stores=payloads)
+        written = False
+        for ins in body[:-1]:
+            if ins["op"] == "store":
+                written = True
+                writes.add(label)
+            if ins["op"] == "load":
+                ordered &= not written
+                loads.add(label)
+    marked, todo = set(), list(writes)
+    while todo:
+        for dst in edges[todo.pop()] - marked:
+            marked.add(dst)
+            todo.append(dst)
+    # Compare the same syntactic load/store population even when a
+    # selector proves one of the two operations unreachable.
+    mixed = {"load", "store"} <= {ins["op"] for _, _, ins in extract.instructions(fn)}
+    order = tuple(sorted(marked)) if mixed and ordered and not loads & marked else None
+    return Effects(bool(payloads) and all(payloads), not writes, order)
+
+
+def memory_plan(i, functions, bindings, posts, plans):
+    fn = functions[i]
+    instructions = [ins for _, _, ins in extract.instructions(fn)]
+    # Keep unsupported effects and unmapped instructions out of this inventory.
+    if any(ins["op"] == "call_asm" or ins.get("indirect") for ins in instructions):
+        return None
+    if "Instr.extram" in declaration(fn):
+        return None
+    has_store = any(ins["op"] == "store" for ins in instructions)
+    if not has_store:
+        from forward import intrinsic
+        if any(ins["op"] == "call" and "checked" not in ins and not intrinsic(ins)
+               for ins in instructions):
+            return None
+    local = propose(fn, {}, {}, selectors=False)
+    if local is None:
+        return None
+    selected = {i: local}
+    policy = effects(fn, local.cuts, {})
+    # Keep a proof independent of external results whenever it suffices.
+    needs_order = policy.marked is None and any(ins["op"] == "load" for ins in instructions)
+    if not policy.readonly and (not policy.defined or needs_order) and any(
+            posts.get(j) is not None for j in bindings[i].values()):
+        root = propose(fn, bindings[i], posts, selectors=False)
+        if root and (group := closure(i, replace(root, post=posts[i]), functions, bindings, plans)):
+            calls = {functions[j]["name"]: posts[j] for j in root.dependencies}
+            improved = effects(fn, root.cuts, calls)
+            if improved.readonly or set(improved.properties()) > set(policy.properties()):
+                policy, selected = improved, group
+    if not policy.properties():
+        return None
+    return selected, policy
+
+
+def memory_theorem(index, functions, proposals, ranks, policy):
+    declarations, rows = table(index, functions, proposals, ranks, selectors=False)
+    return (declarations +
+            f"theorem cert_{index} : Reduced.EffectsCertified {rows[0]} [{', '.join(rows[1:])}] "
+            f"{policy.policy()} :=\n  Reduced.certifyEffects (by decide +kernel)\n")
+
+
+def solve(files, shard_size, report_path, output, *, memory=False):
     pending, rows = [], []
 
     def flush():
@@ -577,13 +698,24 @@ def solve(files, shard_size, report_path, output):
     for i, fn in enumerate(functions):
         row = dict(file=fn["file"], name=fn["name"], status="no selector")
         rows.append(row)
-        if not any(ins["op"] in ("cbr", "switch") for _, _, ins in extract.instructions(fn)):
-            continue
-        selected = dispatch(i, functions, bindings, posts, plans)
-        if not selected:
-            row.update(status="inconclusive")
-            continue
-        code = theorem(len(pending), functions, selected, ranks)
+        if memory:
+            row.update(status="inconclusive", properties=[])
+            result = memory_plan(i, functions, bindings, posts, plans)
+            if not result:
+                continue
+            selected, policy = result
+            code = memory_theorem(len(pending), functions, selected, ranks, policy)
+            post = selected[i].post
+            row.update(properties=policy.properties(), marked=policy.marked,
+                       return_bound=dict(lo=post.lo, hi=post.hi) if post else None)
+        else:
+            if not any(ins["op"] in ("cbr", "switch") for _, _, ins in extract.instructions(fn)):
+                continue
+            selected = dispatch(i, functions, bindings, posts, plans)
+            if not selected:
+                row.update(status="inconclusive")
+                continue
+            code = theorem(len(pending), functions, selected, ranks)
         pending.append(code)
         row.update(status="closed", ssa_sha256=sha256(declaration(fn).encode()).hexdigest(),
                    certificate_sha256=sha256(code.encode()).hexdigest(), cuts=len(selected[i].cuts),
@@ -593,11 +725,19 @@ def solve(files, shard_size, report_path, output):
         if len(pending) == shard_size:
             flush()
     flush()
-    count = sum(r["status"] == "closed" for r in rows)
-    tiers = dict(Extracted=len(rows), LocallyCertified=count,
-                 ConditionallyMachineVerified=count, ClosedForProperty=count)
-    report = dict(property="defined branch and switch selectors", unit="emitted SSA function",
-                  theorem="Klean.Llvm.Reduced.compose", tiers=tiers, ir_sha256=units, functions=rows)
+
+    def counts(count):
+        return dict(Extracted=len(rows), LocallyCertified=count,
+                    ConditionallyMachineVerified=count, ClosedForProperty=count)
+
+    if memory:
+        tiers = {key: counts(sum(key in r["properties"] for r in rows)) for key in MEMORY}
+        title, proof = "memory effects of the issuing SSA invocation", "certifyEffects"
+    else:
+        tiers = counts(sum(r["status"] == "closed" for r in rows))
+        title, proof = "defined branch and switch selectors", "compose"
+    report = dict(property=title, unit="emitted SSA function",
+                  theorem="Klean.Llvm.Reduced." + proof, tiers=tiers, ir_sha256=units, functions=rows)
     if report_path:
         Path(report_path).write_text(json.dumps(report, indent=1))
     print(json.dumps(tiers))

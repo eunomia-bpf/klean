@@ -1,4 +1,5 @@
 """Adversarial replay on the same emitted SSA as the forward solver."""
+from dataclasses import replace
 from pathlib import Path
 import sys
 
@@ -293,8 +294,64 @@ def calls():
     print(f"Checked six call certificates and rejected {rejected} mutations")
 
 
+def effects():
+    fixture = HERE / "effects.ll"
+    source = fixture.read_text()
+    _, functions, bindings, graph = rp.inventory([fixture])
+    posts, plans, ranks = rp.analyze(functions, bindings, graph)
+    indices = {f["name"]: i for i, f in enumerate(functions)}
+    chunks = [rp.HEADER]
+
+    def plan(name, expected):
+        i = indices[name]
+        selected, policy = rp.memory_plan(i, functions, bindings, posts, plans)
+        assert policy == expected
+        chunks.append(rp.memory_theorem(len(chunks) - 1, functions, selected, ranks, policy))
+        return selected, policy
+
+    def reject(result, old=None, new=None, **changes):
+        selected, policy = result
+        changed = functions
+        if old:
+            assert source.count(old) == 1
+            changed = list(rp.extract.iter_functions(source.replace(old, new)))
+            assert any(rp.declaration(changed[i]) != rp.declaration(functions[i]) for i in selected)
+        i = len(chunks) - 1
+        defs, rows = rp.table(i, changed, selected, ranks, selectors=False)
+        policy = replace(policy, **changes)
+        chunks.append(defs + f"theorem cert_{i} : Reduced.checkEffects {rows[0]} "
+                      f"[{', '.join(rows[1:])}] {policy.policy()} = false := by decide +kernel\n")
+
+    publish = plan("publish", rp.Effects(True, False, ()))
+    assert indices["count_bits"] in publish[0]
+    reject(publish, "and i32 %n, 15", "and i32 %n, 63")
+    reject(publish, "ret i32 %k", "ret i32 poison")
+    reject(publish, "call i32 @count_bits", "call i32 @unknown_count")
+    reject(publish, "[ 7, %entry ]", "[ poison, %entry ]")
+    reject(publish, "store i32 %payload", "store i32 poison")
+    reject(publish, readonly=True)
+    identity = plan("identity_path", rp.Effects(False, True, ()))
+    reject(identity, "eq ptr %p, %p", "eq ptr %p, %q")
+    guarded = plan("guarded_store", rp.Effects(False, True, None))
+    assert guarded[0][indices["guarded_store"]].post == rp.Span(1, 8)
+    reject(guarded, "i64 %small, 1", "i64 %small, 0")
+    reject(guarded, "eq ptr %p, null", "ne ptr %p, null")
+    loop = plan("write_phase", rp.Effects(True, False, ("done", "loop")))
+    reject(loop, marked=("done",))
+    reject(loop, "store i32 %v, ptr %p", "store i32 %v, ptr %p\n  %late = load i32, ptr %p")
+    reject(loop, "[ %v, %loop ]", "[ poison, %loop ]")
+    reject(plan("relay", rp.Effects(False, False, ())), defined=True)
+    reject(plan("unordered", rp.Effects(True, False, None)), marked=())
+    dead = plan("dead_backedge", rp.Effects(True, False, ("exit",)))
+    reject(dead, "ne ptr %q, %q", "ne ptr %q, %p")
+    reject(dead, "ne ptr %q, %q", "eq ptr %q, %q")
+    rp.cache.run_lean("".join(chunks), len(chunks) - 1, rp.cache.MEMORY_MIB)
+    print("Checked seven effect certificates and rejected sixteen mutations")
+
+
 if __name__ == "__main__":
     main()
     pointers()
     choices()
     calls()
+    effects()

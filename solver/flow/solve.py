@@ -103,6 +103,8 @@ def main():
     ap.add_argument("--snapshot-build", type=Path, help="identify existing IR by compilation database")
     ap.add_argument("--reduced-product", action="store_true",
                     help="infer and replay defined selector certificates on emitted SSA")
+    ap.add_argument("--memory-effects", action="store_true",
+                    help="use --reduced-product for defined stores, write exclusion and access order")
     ap.add_argument("--out-lean", default=None)
     ap.add_argument("--json", default=None)
     ap.add_argument("--emit-lean", help="directory for certificate shards")
@@ -110,6 +112,8 @@ def main():
     ap.add_argument("--only", default=None, help="substring filter on .ll path")
     ap.add_argument("--limit", type=int, default=0)
     args = ap.parse_args()
+    if args.memory_effects and not args.reduced_product:
+        ap.error("--memory-effects requires --reduced-product")
     if args.snapshot_build and not args.cutpoints:
         ap.error("--snapshot-build requires --cutpoints")
     if args.cutpoints and args.reduced_product:
@@ -139,7 +143,8 @@ def main():
 
     if args.reduced_product:
         import reduced_product
-        return reduced_product.solve(files, args.shard_size, args.json, args.emit_lean)
+        return reduced_product.solve(files, args.shard_size, args.json, args.emit_lean,
+                                     memory=args.memory_effects)
 
     header = "import EnvSpec.FlowScan\nopen Klean.Flow\nset_option maxRecDepth 100000\n"
     verdicts, pending = [], []

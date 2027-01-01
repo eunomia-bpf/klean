@@ -1173,7 +1173,7 @@ theorem reclamation_refinement {pairs : List (Fn × Fn)} {m r vectors script}
 open Solver.Machine Lifecycle.Reception in
 def SnapshotRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
     (r : Memory.Region) (vectors vs : List Nat) (script : Trace)
-    (view : Stmt → Stmt := id) : Prop :=
+    (view : Stmt → Stmt := id) (fromRaise : Bool := false) : Prop :=
   ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext (System Q m))
     (ports : Interrupt.Ports (Memory.platform Q m)) (a : Lifecycle.Accounting (System Q m) N)
     (pending : MachineState (System Q m) → List Transfer)
@@ -1182,15 +1182,19 @@ def SnapshotRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
     (AllAssumptionsHold (spec.assumption actual :: residual) →
       Implementation (interleaveWith view ctx pairs false) ports a pending ∧
       Memory.TransferFrame (interleaveWith view ctx pairs false) pending) →
-    Lifecycle.Snapshot.Verified (interleaveWith view ctx pairs true) ports a pending r vectors vs script
+    Lifecycle.Snapshot.Verified (interleaveWith view ctx pairs true) ports a pending r vectors vs script fromRaise
 
 theorem snapshot_refinement {pairs : List (Fn × Fn)} {m r vectors vs script}
     (h : StepRefinement view pairs) (retire : ReclamationRefinement pairs m r vectors script view)
     (subset : vs.all (vectors.contains ·) = true) (hit : r.contains r.base = true)
-    (ok : Solver.Machine.Memory.Snapshot.check r m vs script = true) :
-    SnapshotRefinement pairs m r vectors vs script view := by
+    (ok : Solver.Machine.Memory.Snapshot.check r m vs script = true)
+    {fromRaise : Bool}
+    (requests : (!fromRaise || Solver.Machine.Memory.Snapshot.checkRequests r m vs script) = true) :
+    SnapshotRefinement pairs m r vectors vs script view fromRaise := by
   intro Q N ctx ports a pending spec actual residual holds old
-  apply Lifecycle.Snapshot.sound ok _ hit (retire ctx ports a pending _ holds old) _ holds
+  have checked : fromRaise = true → Solver.Machine.Memory.Snapshot.checkRequests r m vs script = true :=
+    fun h => by simpa [h] using requests
+  apply Lifecycle.Snapshot.sound checked ok _ hit (retire ctx ports a pending _ holds old) _ holds
   · exact fun facts => interleaved_hardware h ctx facts old
   · intro v selected
     simpa using List.all_eq_true.mp subset v selected

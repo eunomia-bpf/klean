@@ -19,6 +19,7 @@ With vectors in that pack, also check pending interrupts and physical
 DMA pins across devices at the same cut. Implementation and trace binding
 remain explicit premises. Set snapshot_vectors in [equiv] to check that
 the region stays stable from each selected delivery until its matching return.
+Set snapshot_start to "raise" to include the time the request was pending.
 An optional [equiv.quiescence] table checks controller, transfer and posted
 I/O projections through the same free under an explicit trace binding.
 An optional [publication] section binds exact call operands in a paired
@@ -427,7 +428,7 @@ def handoff_certificate(spec, pairs, before, index):
     return code, 5
 
 
-def snapshot_certificate(selected, region, simulation, retirement_index):
+def snapshot_certificate(selected, region, simulation, retirement_index, start="delivery"):
     """Reuse the exact projected trace and reclamation proof from this replay."""
     if "vectors" not in region:
         raise ValueError("snapshot_vectors requires vectors in the retirement pack")
@@ -439,10 +440,12 @@ def snapshot_certificate(selected, region, simulation, retirement_index):
     profile = "." + region["profile"]
     if "cpu" in region:
         profile = f"({profile} {region['cpu']})"
+    from_raise = json.dumps(start == "raise")
     return (f"theorem cert_{retirement_index + 1} : SnapshotRefinement (view := stmtView) pairedBodies {profile} "
-            f"⟨{region['base']}, {region['size']}⟩ {region['vectors']} {selected} retirementPrefix :=\n"
+            f"⟨{region['base']}, {region['size']}⟩ {region['vectors']} {selected} retirementPrefix "
+            f"(fromRaise := {from_raise}) :=\n"
             f"  snapshot_refinement cert_{simulation} cert_{retirement_index} "
-            "(by decide +kernel) (by decide +kernel) (by decide +kernel)\n")
+            "(by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)\n")
 
 
 def main(argv=None):
@@ -463,9 +466,14 @@ def main(argv=None):
         config = spec.get("equiv")
         if (set(spec) != {"equiv"} or not isinstance(config, dict) or
                 set(config) - {"pairs", "flow_pack", "protocol_pack", "posted_io", "quiescence",
-                               "snapshot_vectors"} or
+                               "snapshot_vectors", "snapshot_start"} or
                 not isinstance(config.get("flow_pack"), str) or not config["flow_pack"]):
             raise ValueError("expected [equiv] with pairs and a flow_pack path")
+        snapshot_start = config.get("snapshot_start", "delivery")
+        if "snapshot_start" in config and "snapshot_vectors" not in config:
+            raise ValueError("snapshot_start requires snapshot_vectors")
+        if snapshot_start not in ("delivery", "raise"):
+            raise ValueError("snapshot_start must be delivery or raise")
         if "snapshot_vectors" in config and not args.retirement_pack:
             raise ValueError("snapshot_vectors requires --retirement-pack")
         pairs = [[args.fn, args.fn]] if args.fn else config.get("pairs")
@@ -522,9 +530,9 @@ def main(argv=None):
             extra, region = retirement.certificate(args.retirement_pack, simulation, count)
             code += extra
             if "snapshot_vectors" in config:
-                code += snapshot_certificate(config["snapshot_vectors"], region, simulation, count)
+                code += snapshot_certificate(config["snapshot_vectors"], region, simulation, count, snapshot_start)
                 region["snapshot_vectors"] = config["snapshot_vectors"]
-                region["snapshot_property"] = "stable-from-delivery-until-matching-return"
+                region["snapshot_property"] = f"stable-from-{snapshot_start}-until-matching-return"
                 count += 1
             count += 1
         if "quiescence" in config:

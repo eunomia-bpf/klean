@@ -386,3 +386,22 @@ A load covered by the allocation cannot occur after free. The theorem
 also gives the retirement guarantees above. The fixture supplies local
 evidence only. It leaves the old implementation, controller and memory
 projections, device contract, physical trace and binary binding open.
+
+### Protecting the wait for delivery
+
+Set `snapshot_start = "raise"` alongside `snapshot_vectors` in the
+livepatch pack to protect the region while the interrupt is pending.
+The default is `"delivery"`. Both modes use the same retirement trace.
+
+With `"raise"`, each covered byte load in the handler observes the RAM
+value immediately after the request changed its source bit from clear
+to pending. The DMA observation is preserved separately. Repeated raises
+of a pending source cannot restart the interval. A store followed by a
+drain during the wait fails even if the region is clean at delivery.
+
+Delivery identifies the vector and CPU but hides the source. The check
+retains an upper bound on pending sources, so one delivery cannot release
+another source's protection. Ambiguous coalescing can conservatively reject
+a trace. The result remains conditional on the same implementation and
+trace bindings. It establishes neither eventual delivery nor a causal
+link between a DMA completion and the request.

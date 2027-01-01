@@ -482,48 +482,64 @@ theorem matched_return {M : MachineSemantics (platform P)} (frame : Frame p M)
     · exact (other.2.2.2 _ rfl rfl).elim
   · exact (other.2.2.2 _ rfl rfl).elim
 
+/-- A prefix certificate bounds both pending sources and active handlers,
+even when a delivery hides the source and discards the known set. -/
+def Census.Valid (b : Census) (q : Controller) (v : Nat) : Prop :=
+  Nested q ∧ Bound q v b
+
+theorem Census.initial_valid {q : Controller} (ordered : Nested q) (quiet : Quiescent q v) :
+    Census.Valid ⟨0, [], []⟩ q v :=
+  ⟨ordered, ⟨[], by simp [quiet.1]⟩, by simp, by simp [quiet.2]⟩
+
+theorem Census.Valid.pending_ne_zero {b : Census} {q : Controller}
+    (valid : b.Valid q v) (bit : q.pending d v = true) : b.pending ≠ 0 := by
+  obtain ⟨src, size, covers⟩ := valid.2.1
+  exact Nat.ne_of_gt (Nat.lt_of_lt_of_le (List.length_pos_of_mem (covers d bit)) size)
+
+def Census.tick (b : Census) (v : Nat) (l : Label) : Option Census :=
+  ((signal v l).map (advance b)).getD (some b)
+
+theorem Census.Valid.step {M : MachineSemantics (platform P)} (frame : Frame p M)
+    {b next : Census} {l : Label} (valid : b.Valid s.irq v)
+    (hs : M.step s l t) (ok : b.tick v l = some next) : next.Valid t.irq v := by
+  rcases frame _ _ _ hs with ⟨u, irq, same⟩ | ⟨hp, hs, ho, other⟩
+  · rw [same]
+    exact ⟨nested_step irq valid.1, bound_step irq valid.1 valid.2 ok⟩
+  · have eq : signal v l = none := by
+      cases l with
+      | tau => rfl
+      | vis e =>
+        have := other e rfl
+        cases e <;> first | rfl | exact (this rfl).elim
+    simp [tick, eq] at ok
+    subst next
+    unfold Valid Nested Bound
+    rw [hp, hs, ho]
+    exact valid
+
 theorem checkQuiet_sound {M : MachineSemantics (platform P)} (frame : Frame p M)
     {tr : Trace} (run : Steps M s tr t) (ordered : Nested s.irq)
     (initial : Quiescent s.irq v) (ok : checkQuiet v tr = true) : Quiescent t.irq v := by
-  have aux (b last : Census) (h : Bound s.irq v b)
+  have aux (b last : Census) (h : b.Valid s.irq v)
       (replay : (tr.filterMap (signal v)).foldlM advance b = some last) :
-      Bound t.irq v last := by
-    clear initial ok
+      last.Valid t.irq v := by
+    clear initial ok ordered
     induction run generalizing b with
     | refl => simp at replay; exact replay ▸ h
     | @step a u _ l _ first _ ih =>
-      rcases frame a l u first with ⟨w, irq, same⟩ | ⟨hp, hs, ho, other⟩
-      · have order : Nested u.irq := same.symm ▸ nested_step irq ordered
-        cases he : signal v l with
-        | none =>
-          apply ih order b _ (by simpa [he] using replay)
-          rw [same]
-          exact bound_step irq ordered h (by rw [he]; rfl)
-        | some e =>
-          cases ha : advance b e with
-          | none => simp [he, List.foldlM_cons, ha] at replay
-          | some next =>
-            apply ih order next _ (by simpa [he, List.foldlM_cons, ha] using replay)
-            rw [same]
-            exact bound_step irq ordered h (by rw [he]; exact ha)
-      · have eq : signal v l = none := by
-          cases l with
-          | tau => rfl
-          | vis e =>
-            have := other e rfl
-            cases e <;> first | rfl | exact (this rfl).elim
-        apply ih _ b _ (by simpa [eq] using replay)
-        · unfold Nested
-          rw [hs, ho]
-          exact ordered
-        · unfold Bound
-          rw [hp, hs]
-          exact h
+      cases he : signal v l with
+      | none =>
+        exact ih b (h.step frame first (by simp [Census.tick, he])) (by simpa [he] using replay)
+      | some e =>
+        cases ha : advance b e with
+        | none => simp [he, List.foldlM_cons, ha] at replay
+        | some next =>
+          exact ih next (h.step frame first (by simp [Census.tick, he, ha]))
+            (by simpa [he, List.foldlM_cons, ha] using replay)
   unfold checkQuiet checkSignals at ok
   split at ok
   · rename_i known replay
-    obtain ⟨⟨src, size, hp⟩, _, ha⟩ := aux _ _
-      ⟨⟨[], by simp [initial.1]⟩, by simp, by simp [initial.2]⟩ replay
+    obtain ⟨_, ⟨src, size, hp⟩, _, ha⟩ := aux _ _ (Census.initial_valid ordered initial) replay
     simp at size
     simp [Quiescent, size] at hp ha ⊢
     exact ⟨hp, ha⟩

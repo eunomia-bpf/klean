@@ -196,6 +196,24 @@ def check_handoff(directory, old, new, extensive):
                      [*enter, *overlap[:-1], store, publish, overlap[-1]]):
             failed = replay_region(rows, snapshot)
             assert failed.returncode and "is false" in failed.stderr, (rows, failed.stderr)
+        # Repeated raises coalesce. Delivery of one source on a shared
+        # vector must not end protection for the other pending source.
+        early = directory / "request.toml"
+        early.write_text(snapshot.read_text().replace("[equiv]", '[equiv]\nsnapshot_start = "raise"'))
+        shared = [request, request, ["irqRaise", 8, 2], *enter[2:], *leave]
+        second = [["irqDeliver", 1, 2], ["irqReturn", 1, 2]]
+        passed = replay_region([store, publish, *shared, outside, complete, *second,
+                                store, publish, *enter, *leave], early)
+        assert passed.returncode == 0, passed.stderr
+        checked = json.loads(passed.stdout)["region_retirement"]
+        assert checked["snapshot_property"] == "stable-from-raise-until-matching-return"
+        assert checked["coverage"] == "LocallyCertified"
+        for rows in ([store, request, publish, *enter, *leave],
+                     [request, store, publish, *enter, *leave],
+                     [request, submission, complete, *enter, *leave],
+                     [*shared, store, publish, *second]):
+            failed = replay_region(rows, early)
+            assert failed.returncode and "is false" in failed.stderr, (rows, failed.stderr)
         legacy_region = replay_region([submission, complete, *enter, store, publish, *leave, outside])
         assert legacy_region.returncode == 0, legacy_region.stderr
         assert "snapshot_vectors" not in json.loads(legacy_region.stdout)["region_retirement"]

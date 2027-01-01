@@ -665,6 +665,56 @@ record reg=$0, kind=3
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("decide", result.stdout)
 
+    def test_fault_access_local_fixup(self):
+        head = (r'\0A2:\0A .pushsection .fixups, \22aM\22, @progbits, 12\0A .balign 4'
+                r'\0A .long (1b) - .\0A .long (2b) - .\0A')
+        def error(slot):
+            return (r'.macro reg_tag type:req reg:req\0A.set .Lfound, 0\0A'
+                    r'.irp rs,eax,ecx\0A.ifc \5Creg, %\5Crs\0A.long \5Ctype\0A'
+                    r'.endif\0A.endr\0A.endm\0A'
+                    rf'reg_tag reg=${slot}, type=(17 $| ((-14) << 16)) \0A'
+                    r'.purgem reg_tag\0A .popsection\0A')
+        def row(insn, table, cs, ty, args):
+            site, = extract(f'%x = call {ty} asm sideeffect "1:\\09{insn}{head}{table}", '
+                            f'"{cs}"({args})')
+            return site
+        ptr = "ptr elementtype(i32) %p"
+        load = row("mov $1, $0", r".long 20\0A .popsection\0A", "=r,*m", "i64",
+                   "ptr elementtype(i64) %p")
+        swap = [row(f"{op} $0, $2", error(1), "=r,=r,=*m,0,1,*m", "{ i32, i32 }",
+                    f"{ptr}, i32 %v, i32 0, {ptr}") for op in ("xchgl", "lock xaddl")]
+        cas = row("lock cmpxchgl $3, $2", error(0), "=r,={ax},=*m,r,1,0,*m", "{ i32, i32 }",
+                  f"{ptr}, i32 %n, i32 %o, i32 0, {ptr}")
+        invalid = [
+            dict(load, text=load["text"].replace("(2b)", "(1b)")),
+            dict(load, text=load["text"].replace("2:", "nop\n2:")),
+            dict(load, text=load["text"] + "nop\n"),
+            dict(load, flags=[]),
+            dict(load, constraints="=r,m"),
+            dict(swap[0], text=swap[0]["text"].replace("reg=$1", "reg=$0")),
+            dict(swap[0], text=swap[0]["text"].replace("xchgl", "addl")),
+            dict(swap[1], text=swap[1]["text"].replace("lock ", "")),
+            dict(cas, text=cas["text"].replace("$3, $2", "$1, $2")),
+            dict(cas, operands=cas["operands"][:-1] + ["ptr elementtype(i32) %q"]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, [load, *swap, cas, *invalid]), work,
+                                     "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["platform_obligations"], {"faultMove": 1, "faultUpdate": 3})
+            self.assertTrue(all(row["category"] == D.TCB for row in index[4:]))
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            edges = [row["cfg"][0] for row in index[:4]]
+            self.assertEqual([e["access"] for e in edges], ["load", "update", "update", "update"])
+            self.assertEqual([e["tag"] for e in edges], [20] + ["17 | ((-14) << 16)"] * 3)
+            self.assertEqual([e.get("error_operand") for e in edges], [None, 1, 1, 0])
+            self.assertEqual([report["instructions"][row["instruction"]]["bytes"]
+                              for row in index[:4]],
+                             ["488b0e", "870e", "f00fc10e", "f00fb10e"])
+
     def test_fault_move_callbr(self):
         metadata = (r'\0A.pushsection .fixups, \22aM\22, @progbits, 12\0A.balign 4'
                     r'\0A.long (7b) - .\0A.long (${2:l}) - .\0A.long 17\0A.popsection')

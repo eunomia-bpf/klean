@@ -110,6 +110,7 @@ import Solver.Isa.Counter
 import Solver.Isa.MsrStatus
 import Solver.Isa.Debug
 import Solver.Isa.FaultMove
+import Solver.Isa.FaultUpdate
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
 import Solver.EndToEnd.LinkedBlock
@@ -262,6 +263,12 @@ open Lean
     ``Solver.Isa.FaultMove.success,
     ``Solver.Isa.FaultMove.denied,
     ``Solver.Isa.FaultMove.precise,
+    ``Solver.Isa.FaultMove.refused,
+    ``Solver.Isa.FaultUpdate.Update.checked,
+    ``Solver.Isa.FaultUpdate.simulation,
+    ``Solver.Isa.FaultUpdate.success,
+    ``Solver.Isa.FaultUpdate.precise,
+    ``Solver.Isa.FaultUpdate.effect,
     ``Solver.Isa.FaultMove.resume,
     ``Solver.Isa.FaultMove.effect,
     ``Klean.Flow.balanceStepK_release_sound,

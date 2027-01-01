@@ -22,7 +22,7 @@ inline assembly inventories.
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
-| [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
+| [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | [21,748](#faultable-accesses-that-resume-in-line) | 15,818 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
@@ -743,6 +743,60 @@ every category because canonical replay leaves final binary binding open.
 | MissingPrivilegeSemantics | 10 | Privileged register effects |
 | MissingDeviceSemantics | 11 | Remaining device interactions |
 | MissingBinaryBinding | 22,069 | Link final instruction bytes, operands and relocations |
+
+### Faultable accesses that resume in line
+
+Some sites pair one instruction with an exception table entry that resumes
+at the next instruction. The sweep now matches 18 of them that it left
+residual: 11 quadword loads, five `lock cmpxchg`, one `xchg` and one
+`lock xadd`. The loads use
+[FaultMove](../solver/Solver/Isa/FaultMove.lean). The other seven use
+[FaultUpdate](../solver/Solver/Isa/FaultUpdate.lean), which requires store
+permission for every byte before any effect and proves that a denied access
+leaves the store, RAX and RCX unchanged at the faulting instruction.
+
+On the ordered site stream above, the same driver before and after this
+change gives these totals. No earlier discharge is lost.
+
+| Assembly sites | Before | After |
+| --- | ---: | ---: |
+| LocallyCertified | 21,710 | 21,728 |
+| ConditionallyMachineVerified | 15,818 | 15,818 |
+| PrivAsmTCB | 359 | 341 |
+| IsaContractDebt | 222 | 204 |
+| Functions with every site discharged | 5,254 | 5,265 |
+
+The other tables in this section describe the earlier revision. The new
+sites receive no machine or closed result. The table tag, the handler's
+fixup, register allocation, atomicity under interference and binary binding
+remain open.
+
+### Faultable accesses that resume in line
+
+Some sites pair one instruction with an exception table entry that resumes
+at the next instruction. The sweep now matches 18 of them that it left
+residual: 11 quadword loads, five `lock cmpxchg`, one `xchg` and one
+`lock xadd`. The loads use
+[FaultMove](../solver/Solver/Isa/FaultMove.lean). The other seven use
+[FaultUpdate](../solver/Solver/Isa/FaultUpdate.lean), which requires store
+permission for every byte before any effect and proves that a denied access
+leaves the store, RAX and RCX unchanged at the faulting instruction.
+
+On the ordered site stream above, the same driver before and after this
+change gives these totals. No earlier discharge is lost.
+
+| Assembly sites | Before | After |
+| --- | ---: | ---: |
+| LocallyCertified | 21,730 | 21,748 |
+| ConditionallyMachineVerified | 15,818 | 15,818 |
+| PrivAsmTCB | 339 | 321 |
+| IsaContractDebt | 202 | 184 |
+| Functions with every site discharged | 5,258 | 5,269 |
+
+The other tables in this section describe the earlier revision. The new
+sites receive no machine or closed result. The table tag, the handler's
+fixup, register allocation, atomicity under interference and binary binding
+remain open.
 
 ### Register instructions
 

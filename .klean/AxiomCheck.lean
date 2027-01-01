@@ -1,4 +1,5 @@
 import Solver.Certificate.LinkedArrayPartial
+import Solver.Certificate.LinkedArrayMemory
 import Solver.Certificate.LinkedOperand
 import Solver.AxiomGate
 import Solver.Core
@@ -1492,6 +1493,7 @@ open Lean
     ``Solver.Machine.Memory.Lock.sound,
     ``Solver.Machine.Memory.Lock.satisfied,
     ``Solver.EndToEnd.LinkedPointer.store_loaded,
+    ``Solver.EndToEnd.LinkedPointer.store_outside,
     ``Solver.EndToEnd.LinkedPointer.stable_of_frame,
     ``Solver.EndToEnd.LinkedPointer.graphRuns,
     ``Solver.EndToEnd.LinkedPointer.batch,
@@ -1793,6 +1795,9 @@ run_meta do
 
 run_meta do
   let bad := Klean.badAxiomsOf (← getEnv) [``Solver.Certificate.LinkedArray.verified,
+    ``Solver.Certificate.LinkedArray.relocate_byte,
+    ``Solver.Certificate.LinkedArray.segments_apart,
+    ``Solver.Certificate.LinkedArray.memoryPreserved,
     ``Solver.Certificate.LinkedArray.preserved,
     ``Solver.Certificate.LinkedArray.preservedCode,
     ``Solver.Certificate.LinkedArray.installed,

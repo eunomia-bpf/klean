@@ -28,7 +28,9 @@ It includes a missing release, a syscall interface, an FS-relative load
 and two byte buffers.
 A byte copy closes access ordering while retaining a load assumption for
 the defined-store property. The smoke also links nine assembly entries
-as a freestanding executable and a shared object. Changing a loop load
+as a freestanding executable and a shared object. An indexed load
+followed by a return earns a two-step bound. Reversing that load into
+a store removes the proof. Changing a loop load
 to a store removes the loop and all three dependent return proofs.
 A caller spills a quadword and makes a call two levels deep. Moving
 its spill one byte across the return slot loses that frame proof.
@@ -96,11 +98,22 @@ checked step. The stronger rows below overlap.
 |---|---:|---:|---:|---:|
 | Writes confined to quadword pushes | 1,840 | 219 | 219 | 219 |
 | Data memory unchanged | 1,840 | 187 | 187 | 187 |
-| Data memory unchanged and bounded steps | 1,840 | 74 | 74 | 74 |
+| Data memory unchanged and bounded steps | 1,840 | 141 | 141 | 141 |
 
-The 74 bounded leaves retain the original proof. Of these, 21 take
-one step, 52 take two and one takes three. Graph replay adds 113
-read-only entries and 32 entries allowing pushes. Of those 32, 21
+Replaying the leaf checker on the same ELF retained all 74 earlier
+bounds and added 67, including `isalpha`, `htonl` and `ns_get32`.
+The 141 leaves cover 1,399 instruction bytes and 535 instructions,
+with bounds of 1 to 20 steps including the return. All 67 additions
+also passed read-only graph replay, so the union stays at 187
+read-only entries. Of these, 46 still need graph replay.
+
+The leaf checker tries prefixes of each 15-byte fetch in increasing
+length using the same exact-slice decoder as graph replay. It accepts
+the first decoded instruction only if it is a checked scalar operation
+or a near return. Lean proves that every issued step executes the
+instruction decoded from precisely the consumed bytes at RIP.
+
+Graph replay also covers 32 entries allowing pushes. Of those 32, 21
 have direct calls in the checked graph. Each caller includes its
 callee bytes and the continuation after the call. Both successors
 of a conditional transfer must close. A back edge reuses the invariant
@@ -110,12 +123,14 @@ The 30 standalone assembly inputs are listed with their object symbols
 in `linked.assembly_symbols`. The same checker closes `__tlsdesc_static`
 as a bounded leaf and `__tlsdesc_dynamic` with pushes. The transfer
 proofs below cover system entry for `__restore_rt`, `__set_thread_area`
-and `__unmapself`, plus the jump in `dlsym`. Whole-function copy and fill
-proofs and execution through a syscall handler remain open. Aliases at
-one address count once.
+and `__unmapself`, plus the jump in `dlsym`. The separate copy replay
+below checks two entries through return. The full fill routine and
+execution through a syscall handler remain open. Aliases at one address
+count once.
 
-The sweep pairs **147** read-only entries with unambiguous emitted SSA
-definitions, including 69 leaves and 78 graphs. Examples include
+The earlier SSA sweep paired **147** read-only entries with unambiguous
+emitted definitions. Its split of 69 leaves and 78 graphs predates the
+shared decoder. Examples include
 `memcmp`, `strcmp`, `strlen` and `wcslen`. Of these pairs, 135 match
 the exact definition digests of the earlier read-only snapshot.
 Each pair proves that a selected CPU step on the SSA side and any
@@ -123,6 +138,36 @@ linked instruction prefix preserve any relation on SSA physical
 memory and ISA data memory. This compares memory
 effects only. Other CPUs and devices can still change memory. Entries
 allowing pushes receive no read-only pairing credit.
+
+### Register restoration and indirect jump
+
+Scanning the complete linked `.text` finds one record restore at
+`0x79260`. The same receipt covers the entire 37-byte `longjmp`
+assembly region, one of 26 nonempty standalone regions. The symbol is
+unsized. This separate property leaves the entry and SSA counts above
+unchanged.
+
+From a running CPU at the first instruction, the proof constructs 11
+sequential steps through the indirect jump. RAX receives the low 32 bits
+of the incoming RSI, zero-extended, with zero replaced by one. RBX, RBP,
+R12 through R15 and RSP receive the seven successive quadwords starting
+at entry RDI. All other general-purpose registers and local data memory
+are unchanged. If the quadword at entry RDI + 56 is canonical, the CPU
+remains running with that RIP. Otherwise the model stops at the jump.
+
+The proof checks the executable mapping and bytes against the complete
+file. It assumes immutable text and uses local ISA data memory. It does
+not establish that a matching save produced the record, that the
+destination is executable, or that execution there resumes a valid C
+continuation. Translation, fault delivery and interference remain open.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py "$image" > "$target/text.jsonl"
+lake env lean --run tests/binary/check.lean --restore "$image" \
+  "$target/text.jsonl" > "$target/Restore.lean"
+lake env lean "$target/Restore.lean"
+```
 
 ### Backward byte copy
 
@@ -141,10 +186,33 @@ source byte, and all other data bytes are unchanged. RCX is zero, DF
 is clear, RDI and RSI are one byte below their bases modulo 2⁶⁴, and
 all other general-purpose registers are unchanged.
 
-The proof starts after the branch and pointer setup and ends before
-the return-value calculation. It uses immutable instruction bytes and
-local ISA data memory. It does not cover address translation, faults,
-concurrent interference or the forward path.
+### Overlap test through return
+
+The same `--backward` scan checks a second receipt for all 37 bytes from
+`0x79320` through `RET` at `0x79344`. This receipt starts with the destination
+in RDI, the source in RSI and the byte count `n` in RDX. The selected CPU
+must be running. The proof derives the branch from the carry flag after
+the unsigned comparison of `dst - src` with `n`.
+
+* When `src ≤ dst < src + n`, execution falls through. The destination
+  must end at or below 2⁶⁴ (exclusive end) and miss every byte of the
+  saved return address. That address must be canonical. The proof derives
+  RCX and both last-byte pointers, applies the descending copy proof,
+  then checks the result calculation and the stack pop. After `n + 12`
+  steps, every destination byte equals its original source byte. All
+  other bytes are unchanged. RAX holds the original destination, RIP
+  holds the original return address, RSP has advanced by eight and DF is
+  clear. RCX is zero. RDI and RSI are one byte below their original
+  values modulo 2⁶⁴. All remaining general-purpose registers are unchanged.
+* Otherwise, including `n = 0`, the source must end at or below 2⁶⁴ and
+  the jump target must be canonical. Four steps reach the decoded target
+  (`0x792ec` here) with data memory, DF and every general-purpose register
+  except RAX unchanged. This receipt stops at the target. The forward
+  replay below follows the jump through return.
+
+Both receipts use immutable instruction bytes and local ISA data memory.
+They exclude address translation, faults and concurrent interference.
+The two receipts overlap and leave the whole-function counts unchanged.
 
 ```sh
 image="$target/build/lib/libc.so"
@@ -179,8 +247,46 @@ places no condition on RSI. All bytes outside the destination are unchanged.
 The sequential machine takes `n + 1` steps for REP, including the
 zero-count exit, or `3 * n` for a counted loop with a canonical back
 edge. It reaches the next instruction with the counter zero. The proof
-uses fixed instruction bytes and local ISA data memory. Entry register
-setup, address translation, interference and the enclosing return remain open.
+uses fixed instruction bytes and local ISA data memory.
+
+### Forward copy and overlap dispatch through return
+
+The same `--forward` command also checks two entry points. The full
+`.text` scan and a scan of the three string objects in a fresh Clang
+19.1.7 build gave the same theorem statements. This build of musl 1.2.5
+had SHA-256 `c8331ac15f6e40f18312d21eb5edbbfb17eb007a090957a4b95ad0ef23c77e18`.
+The checker matches decoded instructions independently of names.
+
+* At `0x792ec` (`memcpy`), the 50-byte sequence saves the destination
+  in RAX. If the length is at least eight, it copies up to seven bytes
+  to align the destination. It then copies whole quadwords and uses
+  the low three bits of the remaining length to control the byte loop.
+  The destination may start at or below the source or entirely beyond
+  the source range.
+* At `0x79320` (`memmove`), the 37-byte dispatch sequence accepts
+  arbitrary overlap. Lean verifies the signed jump displacement against
+  the forward entry in the same loaded ELF. The descending path takes
+  `n + 12` steps. The other path takes four steps plus the forward copy.
+
+For length `n`, let `k` be the number of alignment bytes, zero for
+`n < 8`, and let `m = n - k`. The forward entry takes three setup steps
+for a short copy or `5 + 4*k` otherwise. The remaining instructions take
+`6 + floor(m/8) + 3*(m mod 8)` steps, including the REP exit and RET.
+A zero-length copy returns in nine steps without copying any bytes.
+
+Both proofs start with a running CPU, clear DF, RDI and RSI pointing
+to the destination and source, and RDX holding the length. Neither span
+may wrap. The destination must miss all eight saved return bytes and the
+saved PC must be canonical. At return, each destination byte equals its
+original source byte and all other bytes are unchanged. RAX holds the
+original destination, RIP holds the saved PC, RSP advances by eight,
+RCX is zero and DF is clear. Registers other than RAX, RCX, RDX, RDI,
+RSI and RSP are unchanged.
+
+These are sequential executions with immutable instruction bytes and
+local ISA data memory. Address translation, faults, concurrent interference
+and C equivalence remain open. The two entry proofs and four fragment
+proofs are separate from the linked sweep counts above.
 
 ```sh
 image="$target/build/lib/libc.so"
@@ -188,6 +294,39 @@ python3 extractor/elf/extract_asm_regions.py "$image" > "$target/text.jsonl"
 lake env lean --run tests/binary/check.lean --forward "$image" \
   "$target/text.jsonl" > "$target/Forward.lean"
 lake env lean "$target/Forward.lean"
+```
+
+### Saving a continuation through return
+
+The full linked `.text` scan and a separate scan of the 26 nonempty
+assembly regions produced the same receipt for the 43 bytes at
+`0x79288` in `setjmp`. This entry has no function size. It is counted
+separately from the linked frame and SSA totals above.
+
+The proof starts with a running CPU and a canonical return address
+at entry RSP. The 64 bytes at entry RDI must miss all eight bytes of
+that return slot. After 12 sequential steps, the record contains the
+following quadwords from the entry state.
+
+| Offset from RDI | Value |
+|---|---|
+| 0, 8, 16, 24, 32, 40 | RBX, RBP, R12, R13, R14, R15 respectively |
+| 48 | RSP + 8 |
+| 56 | Return address read at RSP |
+
+All other data bytes are unchanged. RET reaches that original address,
+RSP advances by eight and RAX is zero. All general-purpose registers
+except RAX, RDX and RSP retain their entry values. This uses immutable
+instruction bytes and local ISA data memory. Address translation,
+concurrent writes and the validity of a subsequent nonlocal jump
+remain open.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py "$image" > "$target/text.jsonl"
+lake env lean --run tests/binary/check.lean --save "$image" \
+  "$target/text.jsonl" > "$target/Save.lean"
+lake env lean "$target/Save.lean"
 ```
 
 ### Stack windows and nested calls

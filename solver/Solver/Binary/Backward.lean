@@ -92,12 +92,6 @@ structure Result (a z : State) (len : Nat) (dst src : Val) (n : Nat) : Prop wher
 private def setDF (a : State) (df : Bool) :=
   retire a ((a.isa.setFlags {a.isa.flags with df}).advance 1)
 
-private theorem append {g : Graph} {i : CpuId} {a b c : State} {tr tr' : Trace}
-    (h : Path g i a tr b) (tail : Path g i b tr' c) : Path g i a (tr ++ tr') c := by
-  induction h with
-  | done => exact tail
-  | next hit live eq _ ih => exact .next hit live eq (ih tail)
-
 /-- STD and CLD bracket all iterations including the zero-count REP exit.
 Both flag instructions execute on the same path as the data transfer. -/
 theorem execute {g : Graph} (len i : Nat) (a : State)
@@ -125,7 +119,7 @@ theorem execute {g : Graph} (len i : Nat) (a : State)
   rw [init] at mem
   refine ⟨setDF u false, ?_, ?_, active, ?_, rfl, empty, ?_, ?_, regs⟩
   · rw [List.replicate_succ, List.replicate_succ']
-    exact append start (append path finish)
+    exact start.append (path.append finish)
   · change Copied dst src n a.isa.mem u.isa.mem
     rw [mem]
     exact copy dst src v n _ input.order input.bound

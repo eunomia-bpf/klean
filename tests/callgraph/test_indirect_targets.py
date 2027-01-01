@@ -89,14 +89,7 @@ target triple = "x86_64-unknown-linux-gnu"
 %record = type { %tag, ptr }
 %tag = type { i32 }
 """
-    _consumer = _header + """
-@ops = external local_unnamed_addr constant [2 x %record], align 8
-
-define internal i32 @callback() {
-entry:
-  ret i32 0
-}
-
+    _caller = """
 define i32 @caller(i64 %i) {
 entry:
   %slot = getelementptr [2 x %record], ptr @ops, i64 0, i64 %i, i32 1
@@ -105,6 +98,14 @@ entry:
   ret i32 %r
 }
 """
+    _consumer = _header + """
+@ops = external local_unnamed_addr constant [2 x %record], align 8
+
+define internal i32 @callback() {
+entry:
+  ret i32 0
+}
+""" + _caller
     _table = ("@ops = dso_local constant [2 x %record] "
               "[%record { %tag zeroinitializer, ptr @callback }, "
               "%record { %tag zeroinitializer, ptr @other }]\n")
@@ -144,6 +145,92 @@ entry:
         report, _ = self._run_scc({"a.ll": consumer, "b.ll": self._producer})
         caller = next(r for r in report["rows"] if r["name"] == "caller")
         self.assertEqual(len(caller["sites"][0]["targets"]), 3)
+
+    _writer = _producer.replace("@callback()", "@writer()")
+    _alias = """@callback = internal alias i32 (), ptr @middle
+@middle = private alias i32 (), ptr @writer
+"""
+    _shadow = """define i32 @callback() {
+entry:
+  ret i32 0
+}
+"""
+
+    def test_local_alias_never_binds_to_a_public_namesake(self):
+        # Keep the table and caller in the same unit. Previously this
+        # resolved to the other unit's read-only function.
+        source = self._writer + self._alias + self._caller
+        report, _ = self._run_scc({"a.ll": source, "b.ll": self._header + self._shadow})
+        caller = next(r for r in report["rows"] if r["name"] == "caller")
+        site, = caller["sites"]
+        self.assertEqual([report["rows"][i]["name"] for i in site["targets"]], ["writer", "other"])
+        self.assertIn("write", caller["effects"])
+        self.assertEqual(site["aliases"], [
+            {"unit": "a.ll", "name": "callback", "target": "middle"},
+            {"unit": "a.ll", "name": "middle", "target": "writer"},
+        ])
+
+    def test_imported_alias_keeps_the_table_scope_across_replays(self):
+        source = self._writer + self._alias
+        for flags in [(), ("--memory",), ("--dispatch",)]:
+            with self.subTest(flags=flags):
+                report, _ = self._run_scc({"a.ll": self._consumer, "b.ll": source}, *flags)
+                caller = next(r for r in report["rows"] if r["name"] == "caller")
+                site, = caller["sites"]
+                targets = [report["rows"][j] for j in site["initial"]]
+                self.assertEqual([(t["unit"], t["name"]) for t in targets],
+                                 [("b.ll", "writer"), ("b.ll", "other")])
+                self.assertEqual(site["imported_tables"][0]["unit"], "b.ll")
+                self.assertIn("write", caller["effects"])
+
+    def test_resource_rule_on_intermediate_alias_is_retained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            pack = Path(tmp) / "rules.toml"
+            pack.write_text('[calls.middle]\nacquire = "token"\n')
+            units = {"a.ll": self._consumer, "b.ll": self._writer + self._alias}
+            report, stats = self._run_scc(units, "--pack", str(pack))
+        self.assertEqual(stats["resolved_indirect"], 1)
+        caller = next(r for r in report["rows"] if r["name"] == "caller")
+        self.assertIn("resource", caller["direct"])
+
+    def test_incomplete_alias_or_data_keeps_entire_site_open(self):
+        source = self._writer + self._caller
+        for binding in [
+            "@callback = private global i32 0",
+            "@callback = internal ifunc i32 (), ptr @resolve",
+            "@callback = weak alias i32 (), ptr @writer",
+            "@callback = internal alias i32 (), ptr @g",
+            "@callback = private alias i64 (), ptr @writer",
+            "@callback = internal alias i32 (), ptr @callback",
+            "@callback = private alias i32 (), ptr @missing",
+        ]:
+            with self.subTest(binding=binding):
+                report, stats = self._run_scc({"a.ll": source + binding, "b.ll": self._header + self._shadow})
+                caller = next(r for r in report["rows"] if r["name"] == "caller")
+                self.assertEqual(stats["open_sites"], 1)
+                self.assertEqual(caller["sites"][0]["targets"], [])
+                self.assertIn("write", caller["effects"])
+
+    def test_direct_alias_cannot_substitute_a_different_function_name(self):
+        source = self._writer + self._alias + """
+define i32 @caller() {
+entry:
+  %r = call i32 @callback()
+  ret i32 %r
+}
+"""
+        _, stats = self._run_scc({"a.ll": source, "b.ll": self._header + self._shadow})
+        self.assertEqual(stats["open_sites"], 1)
+
+    def test_competing_public_alias_blocks_a_function_import(self):
+        source = self._writer + "declare i32 @callback()\n" + self._caller
+        units = {"a.ll": source, "b.ll": self._header + self._shadow}
+        _, stats = self._run_scc(units)
+        self.assertEqual(stats["resolved_indirect"], 1)
+        units["c.ll"] = self._header + self._shadow.replace("@callback", "@impl") + (
+            "@callback = weak alias i32 (), ptr @impl\n")
+        _, stats = self._run_scc(units)
+        self.assertEqual(stats["open_sites"], 1)
 
     def test_projected_slots_keep_initializer_order_and_duplicates(self):
         consumer = self._consumer.replace("[2 x", "[3 x")
@@ -364,7 +451,7 @@ entry:
             ("%tag.2 = type { i32 }", ""), ("{ i32 }", "{ ptr addrspace(1) }"),
         ]:
             with self.subTest(change=new):
-                _, imports = indirect.table_imports({"a": self._consumer, "b": producer.replace(old, new)})
+                _, imports, _ = indirect.table_imports({"a": self._consumer, "b": producer.replace(old, new)})
                 self.assertFalse(imports["a"])
 
     def test_type_comparison_checks_each_pair_and_rejects_by_value_cycles(self):
@@ -387,6 +474,37 @@ entry:
         self.assertIn("@ops", amb)
         _, slots, _ = indirect.initializers(unit_a, set(), ambiguous=amb)
         self.assertEqual(slots, {})
+
+
+class ReturnStoresTest(unittest.TestCase):
+    def test_replay_and_withdraw_recursive_result(self):
+        source = Path(__file__).with_name("payload.ll").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            ir, report = work / "payload.ll", work / "report.json"
+
+            def replay(text):
+                ir.write_text(text)
+                subprocess.run([sys.executable, str(ROOT / "solver/flow/scc_summary.py"),
+                                "--memory", "--ir", str(ir), "--json", str(report),
+                                "--cache", str(work / "cache.db")],
+                               cwd=ROOT, stdout=subprocess.PIPE, check=True)
+                result = json.loads(report.read_text())
+                roots = {r["name"] for r in result["rows"] if r.get("return_stores", {}).get("relevant")}
+                self.assertEqual(result["stats"]["return_stores"]["after"]["ClosedForProperty"], len(roots))
+                return roots, result["stats"]
+
+            roots, stats = replay(source)
+            self.assertEqual(roots, {"save_table", "save_caller", "save_frozen", "save_recursive"})
+            self.assertEqual(stats["return_stores"]["after"]["indirect_in_closed_callers"], 1)
+            self.assertEqual(stats["defined_stores"]["after"]["ClosedForProperty"], 0)
+            cached, stats = replay(source)
+            self.assertEqual(cached, roots)
+            self.assertEqual(stats["cache_hits"], stats["components"])
+            # The poison base case propagates through both members of the cycle.
+            changed, _ = replay(source.replace("ret i32 7", "ret i32 poison"))
+            self.assertEqual(changed, roots - {"save_recursive"})
+
 
 if __name__ == "__main__":
     unittest.main()

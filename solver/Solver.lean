@@ -35,6 +35,7 @@ import Solver.Lifecycle
 import Solver.Lifecycle.Protocol
 import Solver.Lifecycle.Drain
 import Solver.Isa
+import Solver.Certificate.TestByte
 import Solver.Tactics.BitArith
 import Solver.Tactics.NonVacuity
 import Solver.Tactics.Steps

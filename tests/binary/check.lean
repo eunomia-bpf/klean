@@ -1,4 +1,6 @@
-import Solver.Binary.Forward
+import Solver.Binary.Move
+import Solver.Binary.Restore
+import Solver.Binary.Save
 import Solver.Certificate.RipLea
 import Lean.Data.Json
 
@@ -206,9 +208,12 @@ end Fixture
 numeric literals for kernel replay. --whole checks control flow and --direction
 checks the direction flag. Both modes include the complete
 file, program headers, exact instruction windows and optional symbol slots.
---backward binds descending copy fragments within the supplied regions to
-the complete file. --forward checks REP and counted transfers under a clear
-DF premise. The default checks fragments with file binding at runtime. -/
+--backward binds descending copies and their enclosing overlap tests and
+returns to the complete file. --forward checks REP and counted transfers,
+forward copies through RET and both paths of matching overlap tests.
+--restore checks record loads and the final indirect jump.
+--save checks register records through RET.
+The default checks fragments with file binding at runtime. -/
 
 private structure Region where
   name : String
@@ -221,6 +226,17 @@ private structure Region where
   deriving Lean.FromJson
 
 private def address (pc : Nat) := "0x" ++ String.ofList (Nat.toDigits 16 pc)
+
+private def descending? (pc : Nat) (rest : Chunks) : Option (String × String × Chunks) := do
+  match ← decode (← rest.head?) with
+  | .user ⟨.flagop .std, _⟩ =>
+    let xs := rest.take 3
+    return ("Backward", toString (← backward? pc xs), xs)
+  | .user ⟨.mov .q (.reg .rax false) (.reg .rdi false), _⟩ =>
+    let xs := rest.take 12
+    let l ← Transfer.Overlap.propose pc xs
+    return ("Overlap", s!"⟨{l.disp.toNat}, {l.jumpLen}, {l.repLen}⟩", xs)
+  | _ => none
 
 private def emit (pc : Nat) (bs : Chunks) : IO Unit := do
   let some f := summarize pc bs | return
@@ -307,17 +323,65 @@ private def emitFile (file : ByteArray) (img : Image) : IO (Array (Nat × Nat)) 
     IO.println s!"  simp [segments, text{base}, Mapping.segment]"
   return exec.map fun (base, last, _) => (base, last)
 
+private structure ForwardSites where
+  fragments : Std.HashSet Nat := {}
+  copies : Std.HashMap Nat Chunks := {}
+  dispatch : Std.HashMap Nat (Transfer.Overlap.Layout × Chunks × Nat) := {}
+
+private def segmentBase (exec : Array (Nat × Nat)) (pc : Nat) (xs : Chunks) : IO Nat := do
+  let some (base, _) := exec.find? (fun (a,b) => a ≤ pc && pc + xs.flatten.length ≤ b)
+    | throw (IO.userError "missing executable segment")
+  return base
+
+-- A jump may precede its target in the input, or lie in a separate region.
+-- Require a verified entry at the exact target before emitting a joint proof.
+private def moves (sites : ForwardSites) : IO Nat := do
+  let mut count := 0
+  for pc in sites.dispatch.keys.toArray.qsort (· < ·) do
+    let some (l, xs, base) := sites.dispatch[pc]? | continue
+    let dest := l.target (Transfer.Forward.addr pc)
+    unless canonical dest do continue
+    let some ys := sites.copies[dest.toNat]? | continue
+    let arg := s!"⟨{l.disp.toNat}, {l.jumpLen}, {l.repLen}⟩"
+    IO.eprintln s!"overlap copy {address pc} -> {address dest.toNat}"
+    IO.println s!"theorem dispatch{pc} : Transfer.Overlap.Linked binary {pc} {arg} {xs} :="
+    IO.println s!"  Transfer.Overlap.linked parsed valid{base} mem{base}"
+    IO.println "    (by decide +kernel) (by decide +kernel) (by decide +kernel)"
+    IO.println s!"theorem move{pc} : Transfer.Move.Linked binary {pc} {xs} {dest.toNat} {ys} :="
+    IO.println s!"  Transfer.Move.linked dispatch{pc} copy{dest.toNat} (by decide +kernel) (by decide +kernel)"
+    IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``move{pc} do throwError \"axiom audit failed\""
+    count := count + 1
+  return count
+
 -- Emit the operation and width as part of the proposition. The kernel
 -- rechecks the full slice sequence, including the counted back edge.
 private def forward (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
-    (seen : Std.HashSet Nat) : IO (Std.HashSet Nat) := do
+    (seen : ForwardSites) : IO ForwardSites := do
   let mut sites := seen
   let mut tail := bs
   for s in layout pc bs do
     let here := tail
     tail := tail.drop 1
-    if sites.contains s.pc then continue
+    if sites.fragments.contains s.pc || sites.copies.contains s.pc || sites.dispatch.contains s.pc then
+      continue
     let xs ← match decode s.bytes with
+      | some (.user ⟨.mov .q (.reg .rax false) (.reg .rdi false), _⟩) =>
+        let xs := here.take 18
+        if let some l := Transfer.Forward.propose s.pc xs then
+          let base ← segmentBase exec s.pc xs
+          let arg := s!"⟨{l.repLen}, {l.jumpLen}⟩"
+          IO.eprintln s!"forward copy {address s.pc} {xs.flatten.length} bytes"
+          IO.println s!"theorem copy{s.pc} : Transfer.Forward.LinkedCopy binary {s.pc} {arg} {xs} :="
+          IO.println s!"  Transfer.Forward.linkedCopy parsed valid{base} mem{base}"
+          IO.println "    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"
+          IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``copy{s.pc} do throwError \"axiom audit failed\""
+          sites := {sites with copies := sites.copies.insert s.pc xs}
+        else
+          let body := here.take 12
+          if let some l := Transfer.Overlap.propose s.pc body then
+            let base ← segmentBase exec s.pc body
+            sites := {sites with dispatch := sites.dispatch.insert s.pc (l, body, base)}
+        continue
       | some (.user ⟨.repstrop .., _⟩) => pure [s.bytes]
       | some (.user ⟨.strop .., _⟩) => pure (here.take 3)
       | _ => continue
@@ -328,24 +392,97 @@ private def forward (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
         pure (s!"(.counted ⟨{repr l.kind}, {repr l.size}, {repr l.counter}, " ++
           s!"{repr l.width}, {l.bodyLen}, {l.decLen}, {l.jumpLen}⟩)")
       | _ => continue
-    let some (base, _) := exec.find? (fun (a,b) => a ≤ s.pc && s.pc + xs.flatten.length ≤ b)
-      | throw (IO.userError "missing executable segment")
+    let base ← segmentBase exec s.pc xs
     IO.eprintln s!"candidate {address s.pc} {term}"
     IO.println s!"theorem site{s.pc} : Transfer.Forward.Linked binary {s.pc} {xs} {term} :="
     IO.println s!"  Transfer.Forward.linked parsed valid{base} mem{base} (by decide +kernel)"
     IO.println "    (by decide +kernel) (Transfer.Forward.verified (by rfl) rfl)"
     IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``site{s.pc} do throwError \"axiom audit failed\""
-    sites := sites.insert s.pc
+    sites := {sites with fragments := sites.fragments.insert s.pc}
+  return sites
+
+-- Work backwards from a jump through a record. Prefer the longer
+-- receipt when the preceding three instructions adjust a result.
+private def restores (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
+    (seen : Std.HashSet Nat) : IO (Std.HashSet Nat) := do
+  let mut sites := seen
+  let mut prev : List Slice := []
+  for s in layout pc bs do
+    let earlier := prev
+    prev := s :: prev
+    let some (.user ⟨.jmp (.indirect (.mem ea)), _⟩) := decode s.bytes | continue
+    let some baseReg := ea.base | continue
+    let loads := earlier.takeWhile fun t =>
+      match decode t.bytes with
+      | some (.user ⟨.mov .q (.reg ..) (.mem a), _⟩) => a.base == some baseReg
+      | _ => false
+    if loads.isEmpty then continue
+    for n in [loads.length + 3, loads.length] do
+      let start :: rest := (earlier.take n).reverse | continue
+      let xs := (start :: rest ++ [s]).map Slice.bytes
+      let some p := Restore.recognize start.pc xs | continue
+      if sites.contains start.pc then break
+      let some (base, _) := exec.find? (fun (a,b) => a ≤ start.pc && s.pc + s.bytes.length ≤ b)
+        | throw (IO.userError "missing executable segment")
+      let slots := p.record.slots.map fun t => s!"⟨{repr t.dst}, {t.disp.toNat}, {t.len}⟩"
+      let adj := match p.adjustment with
+        | none => "none"
+        | some x => s!"some ⟨{repr x.dst}, {repr x.src}, {x.clearLen}, {x.cmpLen}, {x.addLen}⟩"
+      let fields := s!"{repr baseReg}, [{String.intercalate ", " slots}], {p.record.target.toNat}"
+      let term := s!"⟨⟨{fields}, {p.record.jumpLen}⟩, {adj}⟩"
+      IO.eprintln s!"candidate {address start.pc} {xs.flatten.length} bytes {term}"
+      IO.println s!"theorem restore{start.pc} : Restore.Linked binary {start.pc} {xs} {term} :="
+      IO.println s!"  Restore.linked parsed valid{base} mem{base} (by decide +kernel)"
+      IO.println "    (by decide +kernel) (by decide +kernel)"
+      IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``restore{start.pc} do throwError \"axiom audit failed\""
+      sites := sites.insert start.pc
+      break
+  return sites
+
+-- Keep the maximal contiguous store prefix. A receipt always names its
+-- exact entry address, including for regions with no sized function symbol.
+private def saves (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
+    (seen : Std.HashSet Nat) : IO (Std.HashSet Nat) := do
+  let mut sites := seen
+  let mut stores : Chunks := []
+  let mut tail := bs
+  for s in layout pc bs do
+    let here := tail
+    tail := tail.drop 1
+    match decode s.bytes with
+    | some (.user ⟨.mov .q (.mem _) (.reg _ false), _⟩) =>
+      stores := s.bytes :: stores
+    | some (.user ⟨.lea .q _ _, _⟩) =>
+      let pre := stores.reverse
+      stores := []
+      let start := s.pc - pre.flatten.length
+      if sites.contains start then continue
+      let xs := pre ++ here.take 6
+      let some (l, fs) := Save.propose start xs | continue
+      let base ← segmentBase exec start xs
+      let slot := fun (v : Save.Slot) => s!"⟨{v.off.toNat}, {v.len}⟩"
+      let fields := fs.map fun (r, v) => s!"({repr r}, {slot v})"
+      let spec := s!"⟨{repr l.base}, {repr l.tmp}, {slot l.sp}, {slot l.pc}, " ++
+        s!"{l.leaLen}, {l.loadLen}, {l.xorLen}⟩ [{String.intercalate ", " fields}]"
+      IO.eprintln s!"save {address start} {xs.flatten.length} bytes {spec}"
+      IO.println s!"theorem save{start} : Save.Linked binary {start} {xs} {spec} :="
+      IO.println s!"  Save.linked parsed valid{base} mem{base}"
+      IO.println "    (by decide +kernel) (by decide +kernel) (by decide +kernel)"
+      IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``save{start} do throwError \"axiom audit failed\""
+      sites := sites.insert start
+    | _ => stores := []
   return sites
 
 def main (args : List String) : IO Unit := do
   let direction := args.head? == some "--direction"
   let backward := args.head? == some "--backward"
   let transfers := args.head? == some "--forward"
-  let bindFile := transfers || backward || direction || args.head? == some "--whole"
+  let records := args.head? == some "--restore"
+  let saving := args.head? == some "--save"
+  let bindFile := saving || records || transfers || backward || direction || args.head? == some "--whole"
   let accept := if direction then Direction.accept else Control.accept
   let [image, manifest] := (if bindFile then args.drop 1 else args)
-    | throw (IO.userError "expected [--whole | --direction | --backward | --forward] IMAGE REGIONS.jsonl")
+    | throw (IO.userError "expected [--whole | --direction | --backward | --forward | --restore | --save] IMAGE REGIONS.jsonl")
   let file ← IO.FS.readBinFile image
   unless le file 18 2 == some 62 do throw (IO.userError "expected x86-64")
   let linked := le file 16 2 != some 1
@@ -354,10 +491,16 @@ def main (args : List String) : IO Unit := do
       throw (IO.userError "expected linked ELF64 executable or shared object")
   let img := parse file false
   let mut seen : Std.HashSet (Nat × Nat) := {}
+  let mut saved : Std.HashSet Nat := {}
+  let mut restored : Std.HashSet Nat := {}
   let mut copies : Std.HashSet Nat := {}
+  let mut sites : ForwardSites := {}
+  let mut overlaps := 0
   let mut count := 0
   if bindFile then IO.println "import Solver.AxiomGate"
-  IO.println (if transfers then "import Solver.Binary.Forward" else "import Solver.Binary")
+  if saving then IO.println "import Solver.Binary.Save"
+  else if records then IO.println "import Solver.Binary.Restore"
+  else IO.println (if transfers then "import Solver.Binary.Move" else "import Solver.Binary")
   IO.println "open Solver.Binary\nset_option maxRecDepth 8192"
   let exec ← if bindFile then do
                let some im := img | throw (IO.userError "invalid load map")
@@ -382,8 +525,12 @@ def main (args : List String) : IO Unit := do
       for s in layout r.pc bs do
         unless window im (fun addr => (find im addr).any (·.exec)) s.pc s.bytes.length == some s.bytes do
           throw (IO.userError s!"invalid executable window at {address s.pc}")
-    if transfers then
-      copies ← forward r.pc bs exec copies
+    if saving then
+      saved ← saves r.pc bs exec saved
+    else if records then
+      restored ← restores r.pc bs exec restored
+    else if transfers then
+      sites ← forward r.pc bs exec sites
     else if backward then
       let mut tail := bs
       let mut pos := r.pc
@@ -392,16 +539,14 @@ def main (args : List String) : IO Unit := do
         let rest := tail
         tail := tail.drop 1
         pos := pos + chunk.length
-        let some (.user ⟨.flagop .std, _⟩) := decode chunk | continue
-        let xs := rest.take 3
-        let some len := backward? pc xs | continue
+        let some (kind, arg, xs) := descending? pc rest | continue
         if copies.contains pc then continue
-        let some (base, _) := exec.find? (fun (a,b) => a ≤ pc && pc + xs.flatten.length ≤ b)
-          | throw (IO.userError "missing executable segment")
+        let base ← segmentBase exec pc xs
         copies := copies.insert pc
-        IO.eprintln s!"backward copy {address pc} {xs.flatten.length} bytes {r.name}"
-        IO.println s!"theorem copy{pc} : Transfer.Backward.Linked binary {pc} {len} {xs} :="
-        IO.println s!"  Transfer.Backward.linked parsed valid{base} mem{base}"
+        if kind == "Overlap" then overlaps := overlaps + 1
+        IO.eprintln s!"{kind} copy {address pc} {xs.flatten.length} bytes {r.name}"
+        IO.println s!"theorem copy{pc} : Transfer.{kind}.Linked binary {pc} {arg} {xs} :="
+        IO.println s!"  Transfer.{kind}.linked parsed valid{base} mem{base}"
         IO.println "    (by decide +kernel) (by decide +kernel) (by decide +kernel)"
         IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``copy{pc} do throwError \"axiom audit failed\""
     else if bindFile then
@@ -424,9 +569,15 @@ def main (args : List String) : IO Unit := do
         count := count + 1
     else
       scan r bs
-  if transfers then
-    IO.eprintln s!"regions={seen.size} proposedForward={copies.size}"
+  if saving then
+    IO.eprintln s!"regions={seen.size} proposedSaves={saved.size}"
+  else if records then
+    IO.eprintln s!"regions={seen.size} proposedRestores={restored.size}"
+  else if transfers then
+    let paired ← moves sites
+    IO.eprintln (s!"regions={seen.size} proposedForward={sites.fragments.size} " ++
+      s!"proposedCopies={sites.copies.size} proposedMoves={paired}")
   else if backward then
-    IO.eprintln s!"regions={seen.size} proposedCopies={copies.size}"
+    IO.eprintln s!"regions={seen.size} proposedCopies={copies.size - overlaps} proposedOverlaps={overlaps}"
   else if bindFile then
     IO.eprintln s!"ranges={seen.size} proposed={count} open={seen.size - count}"

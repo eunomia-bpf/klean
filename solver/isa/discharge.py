@@ -57,6 +57,7 @@ class Case:
     kind: str = ""
     lengths: tuple[int, ...] = ()
     exact_decode: bool = False
+    test_byte: tuple[int, str] | None = None  # mask and flag output (same bytes for Z and NZ)
 
 
 class Unsupported(ValueError):
@@ -484,6 +485,34 @@ def cpuid_case(site):
     return Case("x86_64", "cpuid", kind="cpuid")
 
 
+# Text form, canonical operands, register constraints, result and input types.
+REGISTER_OPS = {
+    ".byte 0xf, 0x1, 0xe8": ("serialize", "serialize", [], "void", []),
+    "xgetbv": ("xgetbv", "xgetbv", ["={ax}", "={dx}", "{cx}"], "{ i32, i32 }", ["i32"]),
+    **{f"{op} $1": (op, f"{op}q %rcx", ["={@ccc}", "=r"], "{ i8, i64 }", [])
+       for op in ("rdrand", "rdseed")},
+    **{f"{op} $0": (op, f"{op}q %rcx", ["=r"], "i64", [])
+       for op in ("rdfsbase", "rdgsbase", "str")},
+    **{f"{op} $0": (op, f"{op}q %rcx", ["r"], "void", ["i64"])
+       for op in ("wrfsbase", "wrgsbase")},
+}
+
+
+def register_case(site, body):
+    """Instructions with register effects only and their exact LLVM interface."""
+    if body not in REGISTER_OPS:
+        return None
+    op, asm, constraints, signature, inputs = REGISTER_OPS[body]
+    clobbers = site["clobbers"]
+    require(site["flags"] == ["sideeffect"] and site["signature"] == signature)
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
+    require(site["constraints"] == ",".join(constraints + ["~{" + c + "}" for c in clobbers]))
+    require(bool(site.get("result")) == (signature != "void"))
+    for arg, ty in zip(site["operands"], inputs, strict=True):
+        require(re.fullmatch(ty + r" (?:%[-a-zA-Z$._0-9]+|-?[0-9]+)", arg))
+    return Case("x86_64", asm, "." + op, kind="platformRegister")
+
+
 def counter_paths(site, text):
     """Check complete counter paths and the shared fixed-register interface."""
     sections = [templates.operations(s) for s in templates.split_sections(text)]
@@ -641,6 +670,8 @@ def privilege_case(site, text):
         return debug
     if body == "cpuid":
         return cpuid_case(site)
+    if register_op := register_case(site, body):
+        return register_op
     if match := re.fullmatch(r"([ls])([gi]dt)q?\s+\$0", body):
         load = match[1] == "l"
         clobbers = site["clobbers"]
@@ -695,6 +726,29 @@ def privilege_case(site, text):
     return Case("x86_64", "invlpg (%rsi)", kind="invlpg")
 
 
+def test_byte(site):
+    """One indirect byte input and a direct condition-code result."""
+    require(not re.search("x32|ilp32", site["triple"], re.I))
+    require(set(site["flags"]) <= {"sideeffect", "alignstack"})
+    require(site["signature"] == "i8" and site.get("result"))
+    clobbers = site["clobbers"]
+    require(len(set(clobbers)) == len(clobbers))
+    require(set(clobbers) <= {"memory", "dirflag", "fpsr", "flags", "cc"})
+    cs = site["constraints"].split(",")
+    require(cs[0] in ("={@ccz}", "={@ccnz}"))
+    require(cs[1:] == ["*m", "i"] + ["~{" + c + "}" for c in clobbers])
+    require(len(site["operands"]) == 2)
+    address, value = site["operands"]
+    require(re.fullmatch(r"ptr (?:nonnull )?elementtype\(i8\) %[-a-zA-Z$._0-9]+", address))
+    m = re.fullmatch(r"i(?:8|16|32|64) ([0-9]{1,3})", value)
+    require(m and int(m[1]) < 256)
+    mask = int(m[1])
+    printed = mask if mask < 128 else mask - 256
+    cc = "nz" if cs[0] == "={@ccnz}" else "z"
+    return Case("x86_64", f"testb ${printed}, (%rsi)", f"Solver.Certificate.TestByte.op .rsi 0 {mask}",
+                exact_decode=True, test_byte=(mask, cc))
+
+
 def lower(site):
     """Return a canonical instruction or a reason for leaving the site open."""
     if site["callbr"] or site.get("successors"):
@@ -711,7 +765,8 @@ def lower(site):
     if "inteldialect" in site["flags"]:
         return "dialect"
     arch = site["triple"].partition("-")[0]
-    text = asm_text(site).strip().rstrip(";").strip()
+    raw = asm_text(site)
+    text = raw.strip().rstrip(";").strip()
     # Case matters for operand modifiers. Do not fold a distinct modifier
     # into the supported grammar while normalizing mnemonics.
     if re.search(r"\$\{\d+:[A-Z]\}", text):
@@ -732,6 +787,8 @@ def lower(site):
             return "call"
         if text == "nop":
             return Case(arch, text, ".nop none")
+        if re.fullmatch(r"(?i:testb)[ \t]+\$2[ \t]*,[ \t]*\$1", raw.strip(" \t")):
+            return test_byte(site)
         if re.match(r"lock\s+cmpxchg16b\s", text):
             return "cmpxchg16b"
         return x86(site, text)
@@ -1066,6 +1123,13 @@ def project(site, reason):
                         subleaf="operand" if len(site["operands"]) == 2 else "incoming_ecx")
         if special.kind == "portIO":
             edge["device_spec"] = "external"
+        if special.kind == "platformRegister":
+            edge.update(operation=special.op[1:], feature="external",
+                        register_binding="external")
+            if special.op in (".rdrand", ".rdseed", ".xgetbv", ".str"):
+                edge["response"] = "external"
+            if special.op == ".serialize":
+                edge["order"] = "hwFence"
         return [([special], edge)]
     if site["callbr"] or site.get("successors"):
         if record := templates.relative_fixup(text):
@@ -1160,6 +1224,8 @@ def encode(case, mc):
             require(case.asm == ("sti\nhlt" if case.kind == "stiHlt" else "pushfq\npopq %rcx"))
         return b"".join(encode(Case(case.arch, op), mc) for op in case.asm.splitlines())
     cmd = [mc, "-triple=" + case.arch]
+    if case.asm == "serialize":
+        cmd.append("-mattr=+serialize")
     if case.reason == "lse":
         cmd.append("-mattr=+lse")
     if case.kind == "emptyRegister":
@@ -1200,6 +1266,7 @@ PRELUDE = """import Solver.Binary.Decode
 import Klean.Isa
 import Klean.AxiomGate
 import Solver.Certificate.RipLea
+import Solver.Certificate.TestByte
 
 open X86
 def dataOf (s : Cpu) := (s.regs, s.mem, s.rip, s.stopped)
@@ -1299,6 +1366,8 @@ ENCODED_EFFECTS = {
     "readDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
     "writeDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
     "faultMove": ("Solver.Isa.FaultMove", "Move"),
+    "platformRegister": ("Solver.Isa.PlatformRegister",
+                         "Solver.Machine.Arch.X86.PlatformRegister.Op"),
     "rdpkru": ("Solver.Isa.ProtectionKey", "Solver.Machine.Arch.X86.ProtectionKey.Instruction"),
     "wrpkru": ("Solver.Isa.ProtectionKey", "Solver.Machine.Arch.X86.ProtectionKey.Instruction"),
 }
@@ -1589,6 +1658,14 @@ def system_transfer(case):
 
 def machine_certificate(case, data, name, theorem):
     """Reuse the local equation, including data-dependent results, at every selected key."""
+    if case.test_byte:
+        mask, cc = case.test_byte
+        return f"""
+open Solver.Certificate.TestByte in
+theorem {theorem} (selectKey : EnvSpec.Asm.Key → Bool) :
+    Receipt {name}Bytes .rsi 0 {mask} {str(cc == "nz").lower()} selectKey :=
+  replay {name}.1 _ selectKey
+"""
     if case.arch == "aarch64":
         return f"""
 open Solver.Isa.Dispatch.Occurrence in
@@ -1845,6 +1922,8 @@ def discharge(sites, work, mc, mapping=None):
         if case.reason:
             record["reason"] = case.reason
         else:
+            if case.test_byte:
+                record.update(condition=case.test_byte[1], machine_lemma="Solver.Certificate.TestByte.replay")
             record["effect"] = name + "Effect"
             record["theorem"] = name
             checks.append((name, case, data))

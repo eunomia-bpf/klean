@@ -59,6 +59,7 @@ import EnvSpec.Hardware
 import EnvSpec.Asm
 import EnvSpec.Flow
 import EnvSpec.FlowScan
+import Solver.ThirdParty
 open Lean
 
 #eval show CoreM Unit from do
@@ -811,6 +812,21 @@ open Lean
     ``Klean.Llvm.runEntry_add_const,
     ``Klean.Llvm.runEntry_udiv_zero,
     ``Klean.Llvm.runEntry_alloca_store_load,
+    ``MoverLogic.reduction_proved,
+    ``MoverLogic.soundness',
+    ``MoverLogic.verified_not_wrong,
+    ``MoverLogic.thread_effect_reducible,
+    ``EDSL.Concurrency.C23Atomic.CoherentAlong.happensBefore,
+    ``EDSL.Concurrency.C23Atomic.ReleaseMember.induction,
+    ``EDSL.Concurrency.C23Atomic.Check.check_sound,
+    ``EDSL.Concurrency.TSOWord.lockedWrite_path,
+    ``EDSL.Concurrency.Linearizability.linearize,
+    ``EDSL.Concurrency.Linearizability.check_sound,
+    ``EDSL.ELF.load_success,
+    ``EDSL.ELF.load_ok,
+    ``EDSL.ELF.segment_inside_pages,
+    ``EDSL.ELF.install_preserves_existing,
+    ``EDSL.WordMath.countInvariant_increment32,
     ``Klean.Llvm.refines_addFn_drop_nsw]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"

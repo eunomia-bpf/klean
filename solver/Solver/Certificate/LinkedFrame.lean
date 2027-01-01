@@ -27,6 +27,8 @@ def clear (peak : Nat) (z : Size) (off : Val) : Loc → Bool
   | some p => writable peak [(p, 0)] z off
 
 def safe (peak : Nat) (r : GPR) (sp : Val) (loc : Loc) : Action → Bool
+  | .spillXmm k disp _ => k.safe peak (loc.toList.map (·, 0)) (sp + disp)
+  | .vector v => loc.isSome || decide (v.dst ≠ some r)
   | .simple d _ | .pop d => loc.isSome || decide (d ≠ r)
   | .push _ | .call _ => clear peak .q (sp - 8) loc
   | .store z k _ => clear peak z (sp + k) loc
@@ -64,6 +66,22 @@ theorem step {peak : Nat} {base v : Val} {c : Ctx} {r : GPR} {loc : Loc}
     holds base r v (X86.step ⟨i.op, n⟩ a) (move r c.1 loc i) := by
   cases i with
   | syscall => contradiction
+  | spillXmm k disp x =>
+    obtain ⟨regs, _, writes⟩ := vectorSpill k disp x a n live sp legal
+    cases loc with
+    | none => simpa only [move, holds, Action.op, regs] using h
+    | some p =>
+      have good : k.safe peak [(p, v)] (c.1 + disp) = true := by
+        cases k <;> simpa [safe, VectorStore.safe, writable] using pass
+      have keep : intact base a.mem [(p, v)] := by simpa [intact, holds] using h
+      exact (writes peak _ good keep).2 (p, v) (by simp)
+  | vector vec =>
+    obtain ⟨mem, reg, _⟩ := vec.frame n a live legal
+    cases loc with
+    | none =>
+      have diff : vec.dst ≠ some r := by simpa [safe] using pass
+      exact (reg r diff).trans h
+    | some p => simpa only [move, holds, Action.op, mem] using h
   | simple d i =>
     obtain ⟨mem, _, _, reg⟩ := LinkedFlow.scalar_frame d i n a live legal
       (Bool.and_eq_true_iff.mp ok).1 r
@@ -205,7 +223,8 @@ private theorem destination {peak : Nat} {base : Val} {c d : Ctx}
     (run : i ≠ .syscall) (legal : i.op.lockIllegal = false)
     (ok : allowed peak false c (a.rip + BitVec.ofNat 64 n) i = true)
     (after : update c (a.rip + BitVec.ofNat 64 n) i = some d) :
-    ((X86.step ⟨i.op, n⟩ a).rip.toNat, d) ∈ targets c (a.rip + BitVec.ofNat 64 n) i := by
+    ((X86.step ⟨i.op, n⟩ a).rip.toNat, d) ∈ targets c (a.rip + BitVec.ofNat 64 n) i ∨
+    (i.simd = true ∧ (X86.step ⟨i.op, n⟩ a).rip = a.rip) := by
   let keys := targets c (a.rip + BitVec.ofNat 64 n) i
   let localGraph : Graph := keys.map (·, [])
   have edges : linked localGraph c (a.rip + BitVec.ofNat 64 n) i = true := by
@@ -214,6 +233,9 @@ private theorem destination {peak : Nat} {base : Val} {c d : Ctx}
     simp
     exact ⟨[], List.mem_map.mpr ⟨k, hk, rfl⟩⟩
   have h := (advanceFrom a i n live sp keep run legal ok edges).2
+  rcases h with h | stop
+  case inr => exact .inr ⟨stop.1, stop.2.2⟩
+  left
   rw [after] at h
   have hit := h.2.1
   simp at hit
@@ -231,6 +253,10 @@ theorem advance {p : Plan} {g : Graph} {peak entry : Nat} {base v : Val}
     (inv : invariant g base s) (h : tracked p base r v (cpu s) (context s))
     (edge : issue g s = some t) : tracked p base r v (cpu t) (context t) := by
   obtain ⟨bound, live⟩ := inv
+  rcases live with live | stop
+  case inr =>
+    rw [stop.no_issue] at edge
+    contradiction
   cases ctx : context s with
   | none => simp [issue, ctx] at edge
   | some c =>
@@ -270,9 +296,16 @@ theorem advance {p : Plan} {g : Graph} {peak entry : Nat} {base v : Val}
     | some d =>
       rw [after] at next
       have dest := destination (cpu s) i bs.length live.1 live.2.2.1 live.2.2.2 run legal permit after
-      have eq := beq_iff_eq.mp (List.all_eq_true.mp next _ dest)
-      rw [← eq] at result
-      exact result
+      rcases dest with dest | ⟨vec, rip⟩
+      · have eq := beq_iff_eq.mp (List.all_eq_true.mp next _ dest)
+        rw [← eq] at result
+        exact result
+      · cases i <;> simp only [Action.simd, Bool.false_eq_true] at vec
+        all_goals
+          simp only [update, Option.some.injEq] at after
+          subst d
+          simp only [tracked, Option.bind_some, rip]
+          exact result
 
 /-- The outer RET, including a faulting RET, preserves all six entry
 values. As with the underlying frame, no termination is assumed. -/

@@ -16,6 +16,41 @@ report and pass `--before earlier.json` to the comparison. Both reports
 must refer to the same files. The comparison checks input hashes, function
 identities and the emitted SSA hashes of closed functions.
 
+## Step bounds for cyclic control flow
+
+Run both searches on the same emitted functions to compare coverage.
+
+```sh
+.lake/build/bin/klean-solve flow --work-dir tests/summary --loop-visits 0 \
+    --cutpoints .lake/static.json
+.lake/build/bin/klean-solve flow --work-dir tests/summary \
+    --cutpoints .lake/paths.json
+```
+
+The fast path ranks acyclic graphs by block. When that fails on a cycle
+or disconnected block, the solver explores from entry. Each visit tracks
+the incoming label, register bounds and steps already spent on that path.
+All leading phi instructions read the same predecessor snapshot. Integer
+operations on known words use the scalar evaluator, including overflow
+flags. An exact selector determines one destination. Unknown selectors
+retain every successor, including a switch default.
+
+`--loop-visits` limits the total number of block visits explored per
+function (default 384). Zero disables the fallback. If any work remains,
+the fallback supplies no bound. The JSONL receipt for a successful walk
+records both `visits` (the search budget) and `limit` (the largest step
+count on any explored path). For example, `guarded_count` needs 257
+visits and has a bound of 640 steps. Each statement and terminator costs
+one step, including the truncation emitted before a narrow register switch.
+
+The evaluator proposes a number. Kernel replay of `LoopBound.verified`
+checks the emitted function and the number together. The contract bounds
+every finite prefix of the selected CPU's invocation for arbitrary argument
+lists and runtimes. Other CPUs and device steps do not consume this budget.
+External calls and unsupported operations are excluded by the same
+`internalBody` check as static ranking. The result allows faults and does
+not guarantee scheduling, successful return or a bound on linked code.
+
 ## Invariants and returns
 
 Each incoming edge carries a sparse map of defined registers with optional
@@ -40,6 +75,15 @@ the remainder keeps that interval. In `calls.ll`, `quotient` returns a value
 in [1, 31]. Its caller uses that value as a shift count and its remainder
 modulo 32 as a nonzero divisor. The separate `remainder` function returns
 a value in [0, 31], enough to justify a shift even for an arbitrary dividend.
+
+For arithmetic right shifts, replay chooses the shift count for each
+unsigned endpoint independently. Larger counts move nonnegative words
+toward zero and negative words toward minus one. For example, shifting
+the eight-bit interval `[124,131]` by one or two places gives unsigned
+bounds `[31,224]`. Both extremes use a shift of two. The checker still
+requires every count to be below the width and leaves `ashr exact`
+unproved. Run `python3 tests/summary/ashr.py` to check all legal interval
+pairs at widths one through five and replay the call certificates.
 
 For AND, OR and XOR, the bits above the highest difference between
 interval endpoints are fixed. Every lower bit may vary, even if the
@@ -68,6 +112,24 @@ its own selectors is unproved. Only a row checking its own selectors can
 earn dispatch credit. The recursive rule uses `Solver.CallGraph.bottomUp`.
 A lower rank supplies a complete proof. At the same rank only a strictly
 shorter execution can supply a result. A higher rank gives no value fact.
+
+## Indirect return ranges
+
+`klean-solve flow scc --dispatch` also checks callers that need results
+from immutable callback tables. Each indirect SSA register gets a separate
+interval spanning every candidate's successful returns. Lean checks that
+the interface covers every target and that the caller's cutpoints hold
+after the response crosses the 64-bit effect interface. Each invocation
+can select a different target.
+
+The JSON field `symbolic_dispatch.return_ranges` records the bounds before
+conversion, keyed by register. A null upper bound means any defined word.
+These callers count separately from `dispatch.ClosedForProperty`. The proof
+uses symbolic imports and leaves physical table binding open.
+
+Run `python3 -m unittest tests/callgraph/test_indirect_targets.py` to replay
+a divisor in [1, 32] and a shift count in [0, 31] in the same caller. The
+test also checks zero, excessive shifts, poison and mutable alternatives.
 
 ## Scope of the count
 
@@ -154,3 +216,16 @@ the existing checks for `nuw` and `nsw` must succeed.
 The summary checks include `subtraction.ll`. Run
 `python3 tests/summary/subtraction.py` to isolate the shift, division and
 mixed-borrow callers and the rejected return promises and body mutations.
+
+## Integer minimum and maximum
+
+Replay masks both operands at the intrinsic width. For `llvm.smin` and
+`llvm.smax` it takes the minimum or maximum of the signed endpoints and
+intersects the result with the signed range of that width. A negative
+interval maps back to the upper half of the word range. An interval
+covering negative values and zero needs the full unsigned range.
+
+Run `python3 tests/summary/extrema.py` to check both signed and unsigned
+clamps. The signed byte caller needs a lower bound of 1 for division and
+an upper bound of 7 for shifting. The negative clamp returns words in
+[240, 252], representing signed values from -16 through -4.

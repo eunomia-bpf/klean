@@ -115,18 +115,16 @@ theorem selected {P : Platform} {M : MachineSemantics P} {init : MachineState P}
 
 /-- Keep the hardware dispatch contract, and preserve each reached branch
 decision when unknown registers are refined at the selector. -/
-def Stable (fn : Fn) (rows : Reduced.Table) : Prop :=
-  Reduced.Certified fn rows ∧ ∀ n f, Reduced.Prefix rows fn n (.running f) →
+def Stable (fn : Fn) (rows : Reduced.Table) (imports : Reduced.Imports := Reduced.noImports) : Prop :=
+  Reduced.Certified fn rows imports ∧ ∀ n f, Reduced.Execution rows imports fn n (.running f) →
     f.block.body = [] → ∀ rt, Poison.StateBelow f.rt rt →
       match f.block.term with
       | .cbr v .. => ∃ x, evalVal f.rt 1 v = some x ∧ evalVal rt 1 v = some x
       | .switch v .. => ∃ x, evalVal f.rt 64 v = some x ∧ evalVal rt 64 v = some x
       | _ => True
 
-theorem stable {root : Reduced.Row} {rest : Reduced.Table}
-    (checked : (root.selectors && Reduced.checkTable (root :: rest)) = true) :
-    Stable root.fn (root :: rest) := by
-  have proof := Reduced.compose checked
+private theorem ofCertified {fn : Fn} {rows : Reduced.Table} {imports : Reduced.Imports}
+    (proof : Reduced.Certified fn rows imports) : Stable fn rows imports := by
   refine ⟨proof, ?_⟩
   intro n f run empty rt refinement
   have safe := proof.2 n _ run empty
@@ -136,8 +134,12 @@ theorem stable {root : Reduced.Row} {rest : Reduced.Table}
     obtain ⟨x, hx⟩ := safe
     exact ⟨x, hx, Poison.evalVal_below refinement hx⟩
 
-/-- Symbolic imports for indirect SSA registers. The common interface accepts
-every word. A concrete callee has to produce the very same response. -/
+theorem stable {root : Reduced.Row} {rest : Reduced.Table}
+    (checked : (root.selectors && Reduced.checkTable (root :: rest)) = true) :
+    Stable root.fn (root :: rest) :=
+  ofCertified (Reduced.compose checked)
+
+/-- Each indirect SSA register gets its own result interface. -/
 structure Route (g : Graph) where
   register : String
   group : Group g
@@ -145,13 +147,15 @@ structure Route (g : Graph) where
 
 def port := "#indirect.result"
 
+def portFor (register : String) := port ++ "." ++ register
+
 def linkStmt (routes : List (Route g)) (st : Stmt) : Stmt :=
   match st.body with
   | .call c =>
     match c.callee with
     | .indirect (.reg n) =>
       if routes.any (·.register == n) then
-        { st with body := .call { c with callee := .fn port } }
+        { st with body := .call { c with callee := .fn (portFor n) } }
       else st
     | _ => st
   | _ => st
@@ -159,59 +163,77 @@ def linkStmt (routes : List (Route g)) (st : Stmt) : Stmt :=
 def link (routes : List (Route g)) (fn : Fn) : Fn :=
   { fn with blocks := fn.blocks.map fun b => { b with body := b.body.map (linkStmt routes) } }
 
-def interface : Reduced.Row where
-  fn := { name := port, params := [("x", .i 64)], ret := .i 64,
-          blocks := [⟨"entry", [], .ret (some (.reg "x"))⟩] }
+/-- This row declares a result range for lookup. Only imported executions
+can supply a return, and each must come from a checked implementation. -/
+def interface (route : Route g) : Reduced.Row where
+  fn := { name := portFor route.register, params := [], ret := .i 64,
+          blocks := [⟨"entry", [], .unreachable⟩] }
   rank := 0
-  post := some none
+  post := match route.group.bodies with
+    | [] => none
+    | b :: bs => bs.foldl (fun acc a => Reduced.joinValues acc a.val.root.post) b.val.root.post
   cuts := []
   selectors := false
 
 def program (routes : List (Route g)) (fn : Fn) (cuts : Reduced.Cert) : Reduced.Table :=
-  [⟨link routes fn, cuts, 0, none, true⟩, interface]
+  ⟨link routes fn, cuts, 0, none, true⟩ :: routes.map interface
 
-private theorem anyWord (rows : Reduced.Table) (x : Word) :
-    Reduced.Prefix rows interface.fn 1 (.halted (.word x)) := by
-  let r : Rt := { mem := Mem.empty }
-  let f : Frame := ⟨interface.fn, ⟨"entry", [], .ret (some (.reg "x"))⟩,
-                    entryState interface.fn [x] r⟩
-  apply Reduced.Prefix.ret (f := f) (resolve := fun _ _ _ => none)
-  · exact .start ⟨[x], r, rfl, by simp [enter, f, interface]⟩
-  · rfl
+/-- Repeated calls can independently select any target and return the
+actual value from any successful execution of its emitted body. -/
+def replies (routes : List (Route g)) : Reduced.Imports := fun name v =>
+  ∃ route ∈ routes, name = portFor route.register ∧
+    ∃ j ∈ route.group.slots.targets, ∃ a, route.group.lookup j = some a ∧
+      ∃ m, Reduced.Prefix a.rows a.root.fn m (.halted v)
 
-/-- Prefix inclusion at a call boundary. The simulated step counts the
-interface return, not the time spent in the callee. No termination claim
-is needed. Repeated visits may independently choose different slots. -/
-def Accepts (fn : Fn) (rows : Reduced.Table) (q : Group g) : Prop :=
-  ∀ n f resolve k, Reduced.Prefix rows fn n (.running f) →
-    next resolve f = .vis (.call port) k →
-    ∀ j ∈ q.slots.targets, ∀ a, q.lookup j = some a →
-      ∀ m v, Reduced.Prefix a.rows a.root.fn m (.halted v) →
-        Reduced.Prefix rows fn (n + 1 + 1) (k (Reduced.response v))
+/-- Count a separately verified call as one transition at the interface.
+The callee's runtime and termination remain outside the selector claim. -/
+theorem accepts {routes : List (Route g)} {route : Route g} (mem : route ∈ routes)
+    {rows fn n f resolve k j a m v}
+    (run : Reduced.Execution rows (replies routes) fn n (.running f))
+    (step : next resolve f = .vis (.call (portFor route.register)) k)
+    (target : j ∈ route.group.slots.targets) (found : route.group.lookup j = some a)
+    (child : Reduced.Prefix a.rows a.root.fn m (.halted v)) :
+    Reduced.Execution rows (replies routes) fn (n + 1) (k (Reduced.response v)) :=
+  .imported run step ⟨route, mem, rfl, j, target, a, found, m, child⟩
+
+def Route.check (rows : Reduced.Table) (route : Route g) : Bool :=
+  (Reduced.target rows (portFor route.register)).any fun row =>
+    row.post.any fun bound => route.group.slots.targets.all fun j =>
+      (route.group.lookup j).any fun a => Reduced.covers a.root.post bound
+
+theorem implements {routes : List (Route g)} {rows : Reduced.Table}
+    (ok : routes.all (Route.check rows) = true) : Reduced.Implements rows (replies routes) := by
+  rintro _ v ⟨route, mem, rfl, j, target, a, found, m, child⟩
+  obtain ⟨row, lookup, check⟩ := (Option.any_eq_true _ _).mp (List.all_eq_true.mp ok route mem)
+  obtain ⟨bound, post, all⟩ := (Option.any_eq_true _ _).mp check
+  have cover := List.all_eq_true.mp all j target
+  rw [found] at cover
+  change Reduced.covers a.root.post bound = true at cover
+  obtain ⟨b, hit, _, _, _, result⟩ := route.proof.2.2 j target
+  obtain rfl := Option.some.inj (found.symm.trans hit)
+  obtain ⟨x, rfl, _, fits⟩ := result m v child v (.refl _)
+  refine ⟨row, lookup, ?_⟩
+  rw [post]
+  exact Reduced.covers_sound cover fits
 
 def Linked (routes : List (Route g)) (fn : Fn) (cuts : Reduced.Cert) : Prop :=
-  Stable (link routes fn) (program routes fn cuts) ∧
-    ∀ route ∈ routes, Accepts (link routes fn) (program routes fn cuts) route.group
+  Stable (link routes fn) (program routes fn cuts) (replies routes) ∧
+    Reduced.Implements (program routes fn cuts) (replies routes)
 
 def checkLinked (routes : List (Route g)) (fn : Fn) (cuts : Reduced.Cert) : Bool :=
-  fn.name != port && fn.blocks.all (fun b => b.body.all fun s =>
+  let fresh := fun name => name != port && !routes.any (fun r => portFor r.register == name)
+  let rows := program routes fn cuts
+  fresh fn.name && fn.blocks.all (fun b => b.body.all fun s =>
     match s.body with
-    | .call { callee := .fn name, .. } => name != port
-    | _ => true) && Reduced.checkTable (program routes fn cuts)
+    | .call { callee := .fn name, .. } => fresh name
+    | _ => true) && routes.all (Route.check rows) && Reduced.checkTable rows
 
 theorem linked {routes : List (Route g)} {fn : Fn} {cuts : Reduced.Cert}
     (ok : checkLinked routes fn cuts = true) : Linked routes fn cuts := by
-  obtain ⟨fresh, checked⟩ := Bool.and_eq_true_iff.mp ok
-  have ne := bne_iff_ne.mp (Bool.and_eq_true_iff.mp fresh).1
+  obtain ⟨valid, checked⟩ := Bool.and_eq_true_iff.mp ok
+  have impl := implements (Bool.and_eq_true_iff.mp valid).2
   let root : Reduced.Row := ⟨link routes fn, cuts, 0, none, true⟩
-  refine ⟨stable (root := root) (rest := [interface]) (Bool.and_eq_true_iff.mpr ⟨rfl, checked⟩), ?_⟩
-  intro route _ n f resolve k run step j mem a found m v child
-  obtain ⟨b, hit, _, _, _, result⟩ := route.proof.2.2 j mem
-  have same := Option.some.inj (found.symm.trans hit)
-  subst b
-  obtain ⟨x, rfl, _⟩ := result m v child v (.refl _)
-  have bound : Reduced.target (program routes fn cuts) port = some interface := by
-    simp [Reduced.target, program, link, ne, interface]
-  exact Reduced.Prefix.call run step bound (anyWord _ x)
+  exact ⟨ofCertified (Reduced.composeWith (root := root) (rest := routes.map interface)
+    (Bool.and_eq_true_iff.mpr ⟨rfl, checked⟩) impl), impl⟩
 
 end Solver.CallGraph.Returns

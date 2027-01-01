@@ -84,4 +84,59 @@ example : ¬ Buffers space (fun _ => none) priv trap { dst with base := 0xffa } 
 
 #guard buffer space (fun _ => none) memory trap == some data
 
+-- A return with a warm hit on each side of the page boundary and one
+-- unrelated supervisor fill. SYSRETQ is fetched at VA 0x2100, PA 0x800.
+private def warm : Tlb :=
+  ([⟨0xfff⟩, ⟨0x1000⟩, ⟨0x2000⟩] : List CpuVA).foldl
+    (fun c v => (MMU.translate space.kernel c v).2) (fun _ => none)
+
+private def caller : Arch.X86.State :=
+  { trap with isa := trap.isa.setRip 0xff8
+              msrFile := fun | .efer => 1 | .lstar => 0x2100 | _ => 0 }
+
+private def base : Platform :=
+  ⟨.x86_64, .sequential, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit⟩
+
+private def handler : LinkedBlock.State base where
+  cpus := fun _ => ⟨Arch.X86.syscall caller, [], fun a => warm ⟨a⟩, ()⟩
+  memory := fun a =>
+    if a = 0x800 then 0x48 else if a = 0x801 then 0x0f else if a = 0x802 then 7 else memory a
+  memorySys := ()
+  devices := fun _ => ()
+  irq := ()
+  iommu := ()
+  bus := ()
+
+example (cfg : Arch.X86.Config) :
+    ∃ u, (SyscallEntry.returnMachine base space cfg 0).step handler (.vis (.syscallReturn 0)) u ∧
+      buffer space (TranslatedBlock.tlb u 0) u.memory (u.cpus 0).arch = some data := by
+  have mapping : SameBufferMapping space (fun _ => none) (TranslatedBlock.tlb handler 0) caller :=
+    SameBufferMapping.fills space _ caller [⟨0xfff⟩, ⟨0x1000⟩, ⟨0x2000⟩]
+  have saved : Saved caller (handler.cpus 0).arch := fun _ _ => rfl
+  let u := replaceCpu handler 0 { handler.cpus 0 with arch := Arch.X86.sysret (handler.cpus 0).arch }
+  have step : (SyscallEntry.returnMachine base space cfg 0).step handler (.vis (.syscallReturn 0)) u :=
+    ⟨rfl, ⟨_, rfl⟩, 0, _, ⟨.sysret, ⟨rfl, rfl⟩, ⟨rfl, rfl, by decide +kernel⟩, rfl⟩, rfl⟩
+  refine ⟨u, step, (returned_buffer step saved mapping).trans ?_⟩
+  decide +kernel
+
+-- A stale hit can point to another public byte. Separation alone does
+-- not preserve the caller's buffer, even when RAM is unchanged.
+private def stale : Tlb := fun v => if v.addr = 0x1000 then some 0x501 else none
+
+example : Separate space stale priv := by
+  intro v pa ok hit
+  rcases hit with walk | cached
+  · exact separate v pa ok (.inl walk)
+  · unfold stale at cached
+    split at cached
+    · cases cached
+      decide +kernel
+    · cases cached
+
+example : ¬ SameBufferMapping space (fun _ => none) stale trap := by
+  intro mapping
+  have same := mapping.read memory
+  revert same
+  decide +kernel
+
 end WritePathCheck

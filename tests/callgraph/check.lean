@@ -117,16 +117,33 @@ private def graph : Graph := .fork 2
            (.leaf 1 ⟨12, 0, 4, [.result], [], [.result]⟩))
   (.leaf 2 ⟨13, 1, 5, [], [.known 4 ⟨[0, 1], [], [0, 1]⟩], [.result]⟩)
 
-private def result (i : Nat) (v : Val) : Body :=
+private def result (i : Nat) (v : Val) (lo := 0) (hi := 1) : Body :=
   let fn : Fn := { name := "value", params := [], ret := .i 8, blocks := [⟨"entry", [], .ret (some v)⟩] }
-  ⟨i, i + 11, ⟨fn, [], 0, some (some ⟨0, 1⟩), false⟩, []⟩
+  ⟨i, i + 11, ⟨fn, [], 0, some (some ⟨lo, hi⟩), false⟩, []⟩
 
 private def both : Group graph :=
   ⟨2, 4, ⟨[0, 1], [], [0, 1]⟩,
-   [⟨result 0 (.int 8 0), Returns.verified (by decide +kernel)⟩,
-    ⟨result 1 (.int 8 1), Returns.verified (by decide +kernel)⟩]⟩
+   [⟨result 0 (.int 8 0) 0 0, Returns.verified (by decide +kernel)⟩,
+    ⟨result 1 (.int 8 1) 1 1, Returns.verified (by decide +kernel)⟩]⟩
 
-private def imports : List (Route graph) := [⟨"fp", both, supplies (by decide +kernel)⟩]
+private def route : Route graph := ⟨"fp", both, supplies (by decide +kernel)⟩
+
+private def imports := [route]
+
+-- Both endpoints must be covered by the interface found under this register.
+example : (interface route).post = some (some ⟨0, 1⟩) := by decide +kernel
+example : route.check [{ interface route with post := Reduced.exactWord 0 }] = false := by decide +kernel
+example : route.check [{ interface route with post := Reduced.exactWord 1 }] = false := by decide +kernel
+example : route.check [interface { route with register := "other" }] = false := by decide +kernel
+
+-- A successful callee return really resumes the caller with that response.
+example {rows fn n f resolve k j a m v}
+    (run : Reduced.Execution rows (replies imports) fn n (.running f))
+    (step : Effect.next resolve f = .vis (.call (portFor "fp")) k)
+    (mem : j ∈ both.slots.targets) (found : both.lookup j = some a)
+    (child : Reduced.Prefix a.rows a.root.fn m (.halted v)) :
+    Reduced.Execution rows (replies imports) fn (n + 1) (k (Reduced.response v)) :=
+  accepts (route := route) List.mem_cons_self run step mem found child
 
 private def caller : Fn :=
   let call : Call := { callee := .indirect (.reg "fp"), args := [], ret := some (.i 8) }
@@ -137,6 +154,8 @@ private def caller : Fn :=
 example : Linked imports caller [] := linked (by decide +kernel)
 example : checkLinked (g := graph) [] caller [] = false := by decide +kernel
 example : checkLinked imports { caller with name := port } [] = false := by decide +kernel
+example : checkLinked imports { caller with name := portFor "fp" } [] = false := by decide +kernel
+example : checkLinked imports (link imports caller) [] = false := by decide +kernel
 example : (result 0 .poison).check graph = false := by decide +kernel
 example : (result 0 (.int 8 2)).check graph = false := by decide +kernel
 example : ({ result 0 (.int 8 1) with implementation := 12 }).check graph = false := by
@@ -323,7 +342,8 @@ private def answer (name : String) (v : Val) : Fn :=
 private def dispatchStore (v : Val) (keys : List String) (slots := [0, 1])
     (extra : List Stmt := []) : Memory.Code :=
   let call : Call := { callee := .indirect (.reg "fp"), args := [], ret := some (.i 32) }
-  let caller := function "save" ([⟨some "x", .call call⟩] ++ extra ++ [saveWord (.reg "x")])
+  let caller := { function "save" ([⟨some "x", .call call⟩] ++ extra ++ [saveWord (.reg "x")])
+    with params := [("p", .ptr), ("fp", .ptr)] }
   .fork 2
     (.fork 1
       (.leaf 0 ⟨⟨10, answer "a" (.int 32 1), []⟩, false, [], none⟩)
@@ -341,5 +361,36 @@ example : checkedPayload (dispatchStore .poison ["x"]) = false := by decide +ker
 example : checkedPayload (dispatchStore .poison ["x"] [0]) = false := by decide +kernel
 example : checkedPayload (dispatchStore .null []) = false := by decide +kernel
 example : checkedPayload (dispatchStore .null ["x"] [0, 1] [loadWord]) = false := by decide +kernel
+
+-- Keep the proposed source list fixed when overwriting the saved call result.
+private def transformResult (op : String) (args : List Val) (dst := "x") : Memory.Code :=
+  let call : Call := { callee := .fn op, args, ret := some (.i 32) }
+  dispatchStore .null ["x"] [0, 1] [⟨some dst, .call call⟩]
+
+-- Resume with the first slot's result and observe the next shared request.
+private def storeAfterReturn (code : Memory.Code) : Option EffectRequest := do
+  let caller ← code.lookup 2
+  let .running f ← Effect.enter caller.fn [32, 64] { mem := Mem.empty } | none
+  let ⟨name, .call c⟩ :: rest := f.block.body | none
+  let .running g := Payload.resumeCall f rest name c (.word 1) | none
+  let resolve : Effect.Resolve := fun _ p _ => some p.toUInt64
+  let .tau (.running h) := Effect.next resolve g | none
+  let .vis req _ := Effect.next resolve h | none
+  return req
+
+example : Payload.Verified (transformResult "llvm.bswap.i32" [.reg "x"]) :=
+  Payload.verified (g := memoryGraph) (by decide +kernel)
+example : storeAfterReturn (transformResult "llvm.bswap.i32" [.reg "x"]) =
+    some (.store .normal 32 4 0x01000000 .none) := rfl
+example : checkedPayload (transformResult "llvm.umin.i32" [.reg "x", .poison]) = false :=
+  by decide +kernel
+example : checkedPayload (transformResult "llvm.fshl.i32" [.reg "x", .reg "y", .reg "x"]) =
+    false := by decide +kernel
+example : checkedPayload (transformResult "llvm.ctlz.i32" [.int 32 0, .int 1 1]) = false :=
+  by decide +kernel
+example : storeAfterReturn (transformResult "llvm.ctlz.i32" [.int 32 0, .int 1 1]) =
+    some (.storePoison 32 4) := rfl
+example : checkedPayload (transformResult "llvm.ctlz.i32" [.int 32 0, .int 1 1] "unused") =
+    true := by decide +kernel
 
 end CallGraphTests

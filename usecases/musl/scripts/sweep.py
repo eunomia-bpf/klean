@@ -269,6 +269,7 @@ def summarize_linked(path, build, artifact, commands):
             or any(f["syscall_cut"] or f["residual"] for f in restored)):
         raise ValueError("inconsistent callee-saved receipts")
     if (sum("ssa" in f and not f["syscall_cut"] for f in frames) != report["frame"]["paired"]
+            or sum(f["has_simd"] for f in frames) != report["frame"]["simd_graphs"]
             or sum(f["call_depth"] > 0 for f in frames) != report["frame"]["direct_callers"]
             or sum(f["call_depth"] > 1 for f in frames) != report["frame"]["nested_callers"]):
         raise ValueError("inconsistent stack summaries")

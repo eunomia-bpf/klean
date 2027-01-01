@@ -36,6 +36,12 @@ def main():
             "mid_instruction": "je 1f+1; 1: movl $1,%eax; ret",
             "outside": "jne read; ret",
             "byte_store": "sete (%rdi); ret",
+            "arithmetic": ("cmpb $0, (%rdi); addq %rax, (%rdi); adcl $1, 2(%rdi); "
+                           "subw %cx, (%rdi); sbbb $1, (%rdi); testb %al, (%rdi); "
+                           "setnz 1(%rdi); ret"),
+            "logic": ("incq (%rsi); decl (%rsi); negw (%rsi); notb (%rsi); "
+                      "andb $3, (%rsi); orl %eax, (%rsi); xorq %rdx, (%rsi); jmp read"),
+            "locked": "movl %eax, (%rdi); lock incl (%rdi); ret",
             "shift_store": "shrl $1, (%rsi); ret",
             "write": "movq %rax, 8(%rdi); ret",
             "multi": ("movb $1, (%rsi); movw %ax, 2(%rsi,%rdi,2); "
@@ -104,11 +110,13 @@ def main():
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
         writes = report["writes"]
-        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=2,
-                                       ConditionallyMachineVerified=2, ClosedForProperty=2)
-        assert writes["store_widths"] == {"1": 1, "2": 1, "4": 1, "8": 1}
+        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=5,
+                                       ConditionallyMachineVerified=5, ClosedForProperty=5)
+        assert writes["store_widths"] == {"1": 6, "2": 3, "4": 4, "8": 4}
         stores = [json.loads(line) for line in (out / "writes.jsonl").read_text().splitlines()]
-        assert {r["symbols"][0]: r["stores"] for r in stores} == {"write": [8], "multi": [1, 2, 4]}
+        assert {r["symbols"][0]: r["stores"] for r in stores} == {
+            "write": [8], "multi": [1, 2, 4], "byte_store": [1],
+            "arithmetic": [8, 4, 2, 1, 1], "logic": [8, 4, 2, 1, 1, 4, 8]}
         # A same-size change to the store displacement invalidates the original proof.
         off = next(r["offset"] for r in stores if r["symbols"] == ["write"])
         modified = image.copy()
@@ -118,6 +126,47 @@ def main():
                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert stale.returncode and "decide" in stale.stdout, stale.stdout
         elf.write_bytes(image)
+        # Keep the executable unchanged and alter one claimed field of a
+        # generated receipt. A stale store width or symbol slot must fail the
+        # receipt proposition, while the original receipt still passes.
+        proof = (out / "Writes.lean").read_text()
+        marked = next(r for r in stores if r["symbols"] == ["write"])
+        other = next(r for r in stores if r["symbols"] == ["multi"])
+        assert marked["symbol"] != other["symbol"] and marked["stores"] == [8]
+
+        def row_claim(row, *, stores=None, symbol=None):
+            raw = bytes.fromhex(row["bytes"])
+            body, pos = [], 0
+            for width in row["widths"]:
+                body.append(list(raw[pos:pos + width]))
+                pos += width
+            assert pos == len(raw)
+            claim = dict(table=row["table"], symbol=row["symbol"],
+                         pc=int(row["pc"], 16), body=body, stores=row["stores"])
+            if stores is not None:
+                claim["stores"] = stores
+            if symbol is not None:
+                claim["symbol"] = symbol
+            return (f"\u27e8{claim['table']}, {claim['symbol']}, {claim['pc']}, "
+                    f"{claim['body']}, {claim['stores']}\u27e9")
+
+        def stale_claim(name, claim, proposition):
+            path = work / f"{name}.lean"
+            source = proof.replace(row_claim(marked), claim)
+            assert source != proof and claim in source
+            path.write_text(source)
+            result = subprocess.run(["lake", "env", "lean", path], cwd=ROOT,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                    text=True)
+            assert result.returncode and "decide" in result.stdout, result.stdout
+            assert proposition in result.stdout and "is false" in result.stdout, result.stdout
+
+        stale_claim("StaleWidth", row_claim(marked, stores=[4]), "stores := [4]")
+        stale_claim("StaleSymbol", row_claim(marked, symbol=other["symbol"]),
+                    f"symbol := {other['symbol']}")
+        intact = subprocess.run(["lake", "env", "lean", out / "Writes.lean"], cwd=ROOT,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert intact.returncode == 0, intact.stdout
         pointers = report["pointers"]
         assert pointers["landing"] == dict(Extracted=6, LocallyCertified=5,
                                            ConditionallyMachineVerified=5, ClosedForProperty=5)
@@ -217,7 +266,7 @@ def main():
         elf.write_bytes(mutated.replace(load, bytes.fromhex("48894708")))
         changed = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "changed"],
                                           cwd=ROOT, text=True)
-        assert json.loads(changed)["writes"]["tiers"]["ClosedForProperty"] == 3
+        assert json.loads(changed)["writes"]["tiers"]["ClosedForProperty"] == 6
         assert json.loads(changed)["tiers"]["ClosedForProperty"] == 6
         assert json.loads(changed)["interleaved"]["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2

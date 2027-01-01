@@ -74,6 +74,10 @@ call_scan:
 .type outer_scan,@function
 outer_scan:
     sub $24, %rsp
+    movsd (%rdi), %xmm0
+    addsd %xmm1, %xmm0
+    movups %xmm0, 8(%rsp)
+    cvttsd2si %xmm0, %rax
     mov %rsi, 8(%rsp)
     call call_scan
     add $24, %rsp
@@ -148,6 +152,7 @@ unknown_target:
         assert result["frame"]["through_return"]["ClosedForProperty"] == 5
         assert result["frame"]["callee_saved"]["ClosedForProperty"] == 5
         assert outer["frame"]["callee_saved"]
+        assert result["frame"]["simd_graphs"] == 1 and outer["frame"]["has_simd"]
         if not bias:
             original = report.read_bytes()
             assert replay(bias) == result and report.read_bytes() == original
@@ -203,6 +208,19 @@ unknown_target:
         # The last byte now overlaps the incoming return address.
         image.write_bytes(raw.replace(spill, bytes.fromhex("4889742411")))
         assert replay(bias)["LinkedBinaryClosed"] == 4
+        # The high half of a packed spill must miss the saved return word.
+        packed = bytes.fromhex("0f11442408")
+        assert raw.count(packed) == 1
+        image.write_bytes(raw.replace(packed, packed[:-1] + b"\x09"))
+        changed = replay(bias)
+        assert changed["LinkedBinaryClosed"] == 4 and changed["frame"]["simd_graphs"] == 0
+        # Converting to RBX instead of RAX preserves the stack window only.
+        convert = bytes.fromhex("f2480f2cc0")
+        assert raw.count(convert) == 1
+        image.write_bytes(raw.replace(convert, convert[:-1] + b"\xd8"))
+        changed = replay(bias)
+        assert changed["frame"]["through_return"]["ClosedForProperty"] == 5
+        assert changed["frame"]["callee_saved"]["ClosedForProperty"] == 4
         # Changing the loop load to a store invalidates all dependent graphs,
         # even when the transfer and caller instructions stay unchanged.
         load = bytes.fromhex("0fb607")

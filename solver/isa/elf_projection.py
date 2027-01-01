@@ -120,7 +120,8 @@ run_cmd do
       unless Klean.constantOk (← getEnv) name do throwError "frame certificate audit failed"
       let data := rows.map fun ((a, sp, slots, bs) : Solver.Certificate.LinkedStack.Row) =>
         [a, sp, slots.length] ++ slots.flatMap (fun (kv : Nat × Nat) => [kv.1, kv.2]) ++ bs
-      IO.println s!"frame {addr} {peak} {trap} {restored} {data}"
+      let simd := g.any fun (_, bs) => (LinkedStack.decode bs).any LinkedStack.Action.simd
+      IO.println s!"frame {addr} {peak} {trap} {restored} {simd} {data}"
       frames := frames + 1
     if let some (result, chunks) := Values.discover l width pc extent then
       if (match result with | .tail dst => starts.contains dst | _ => true) then
@@ -269,7 +270,7 @@ def replay(path, bias=0):
             rows[pc].update(runtime_pc=pc + bias, copy=receipt)
             copied.add(pc)
         elif tag == "frame":
-            addr, peak, trap, restored, data = value.split(" ", 4)
+            addr, peak, trap, restored, simd, data = value.split(" ", 5)
             pc = int(addr)
             graph, keys = [], set()
             for a, sp, depth, *tail in json.loads(data):
@@ -280,13 +281,14 @@ def replay(path, bias=0):
                 keys.add((a, sp, tuple(saved)))
                 graph.append(dict(pc=a, offset=sp, saved=saved, text=body.hex()))
             if (pc in framed or trap not in {"true", "false"} or len(keys) != len(graph)
+                    or simd not in {"true", "false"}
                     or restored not in {"true", "false"} or trap == restored == "true"
                     or (pc + bias, 0, ()) not in keys
                     or (trap == "true") != any(r["text"] == "0f05" for r in graph)):
                 raise ValueError("inconsistent stack receipt")
             rows[pc].update(runtime_pc=pc + bias, frame=dict(
                 peak=int(peak), syscall_cut=trap == "true", graph=graph, residual=[],
-                callee_saved=restored == "true",
+                callee_saved=restored == "true", has_simd=simd == "true",
                 call_depth=max(len(r["saved"]) for r in graph)))
             framed.add(pc)
         elif tag == "checked":
@@ -316,6 +318,7 @@ def replay(path, bias=0):
                  callee_saved=tiers(sum(r["callee_saved"] for r in proofs)),
                  through_return=tiers(sum(not r["syscall_cut"] for r in proofs)),
                  syscall_cut=tiers(sum(r["syscall_cut"] for r in proofs)),
+                 simd_graphs=sum(r["has_simd"] for r in proofs),
                  direct_callers=sum(r["call_depth"] > 0 for r in proofs),
                  nested_callers=sum(r["call_depth"] > 1 for r in proofs))
     return dict(sha256=digest, load_bias=bias, unit="distinct .text function entry",

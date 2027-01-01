@@ -11,6 +11,7 @@ import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
 import Solver.EndToEnd.CallFrame
+import Solver.EndToEnd.Boot
 import Solver.Flow
 import Solver.EndToEnd.Flow
 import Solver.FlowCheck
@@ -138,6 +139,14 @@ open Lean
     ``Solver.EndToEnd.CallFrame.effects,
     ``Solver.EndToEnd.CallFrame.silent_verified,
     ``Solver.EndToEnd.CallFrame.balanced,
+    ``Solver.Machine.Image.load_loaded,
+    ``Solver.Machine.Image.Loaded.sealed,
+    ``Solver.Machine.Image.Sealed.fetch_eq,
+    ``Solver.Machine.Image.Protects.reachable,
+    ``Solver.Machine.Image.parse_check,
+    ``Solver.EndToEnd.Boot.reach_split,
+    ``Solver.EndToEnd.Boot.boot_safety,
+    ``Solver.EndToEnd.Boot.elf_boot_safety,
     ``Solver.Core.CpuRule.view,
     ``Solver.Core.CpuRule.refine,
     ``Solver.Core.CpuRule.refine_steps,

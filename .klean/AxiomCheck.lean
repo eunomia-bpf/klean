@@ -30,6 +30,7 @@ import Solver.EndToEnd.Deadlock
 import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
+import Solver.EndToEnd.Locked
 import Solver.EndToEnd.ReadOnly
 import Solver.EndToEnd.StepBound
 import Solver.EndToEnd.DefinedStores
@@ -394,6 +395,11 @@ open Lean
     ``Solver.EndToEnd.SSA.jump,
     ``Solver.EndToEnd.Instruction.verified,
     ``Solver.EndToEnd.Instruction.replay,
+    ``Solver.EndToEnd.Locked.Code.effect,
+    ``Solver.EndToEnd.Locked.verified,
+    ``Solver.EndToEnd.Locked.represent,
+    ``Solver.EndToEnd.Locked.Effect.byte_rmw,
+    ``Solver.EndToEnd.Locked.replay,
     ``Solver.EndToEnd.Instruction.Verified.discharge,
     ``Solver.EndToEnd.ReadOnly.verified,
     ``Solver.EndToEnd.ReadOnly.Verified.discharge,

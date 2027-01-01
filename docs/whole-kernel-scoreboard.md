@@ -7,9 +7,9 @@ the minimal bootable build below. The function checks use `1327b9f`.
 The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`. The linked row counts distinct
-address ranges in the final executable. Its denominator differs from the
-SSA and inline assembly inventories.
+function on `Klean.Llvm.Effect.Hardware.machine`. The linked rows count function
+ranges and individual instruction addresses in the final executable.
+Each has its own denominator independent of the SSA and inline inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
@@ -21,6 +21,7 @@ SSA and inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Sequential locked memory updates](../solver/Solver/EndToEnd/Locked.lean), linked x86-64 addresses | 3,464 | 3,239 | 3,239 | 3,239 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -76,6 +77,31 @@ no implied contract. This sequential result covers neither concurrent
 interference nor translation, runtime patching, boot reachability,
 successful return or source correspondence. No SSA or inline site
 receives credit from a matching name.
+
+### Linked locked memory updates
+
+On the same image the linked sweep found 3,464 distinct addresses where
+GNU `objdump -dw` proposed a LOCK instruction or a leading F0 byte.
+The kernel checked **3,239** memory updates. Of the 225 addresses left
+open, 223 fell outside executable file-backed load windows and two used
+the unsupported double-width compare-exchange instruction CMPXCHG16B.
+
+[Locked.replay](../solver/Solver/EndToEnd/Locked.lean) checks each literal
+PC and byte sequence. The theorem gives an initial state for every parsed
+image with that window and every prior memory. For any live CPU at the
+recorded address with coherent flat memory, the fetched instruction takes
+one ISA step. A forward simulation relates this step to a fixed update.
+The contract specifies the little-endian bytes written and preserves every
+other byte. A failed comparison leaves memory unchanged. Register-indexed
+bit operations use the signed displacement and stop without writing on
+a noncanonical byte address.
+
+A separate theorem relates byte updates to the memory change of a locked
+RMW with an empty issuing FIFO. This proves no concurrent atomicity or
+ordering for the surrounding code. Translation, permissions, patching and
+reachability remain outside the sequential property. The file digest and
+proposed boundaries are external provenance. Mapping addresses back to
+the 3,455 inline LOCK sites remains open.
 
 ### Defined branch and switch selectors
 
@@ -383,7 +409,7 @@ python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUI
 ```
 
 When `$BUILD/vmlinux` exists the sweep includes `linked` in its report.
-To replay just the linked property after building, use a fresh directory.
+To replay both linked properties after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
@@ -392,7 +418,12 @@ flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$W
 `linked.jsonl` records addresses, symbol aliases, widths, bytes, exit
 kinds and theorem names. Its SHA-256 is
 `9097df63b31d5016536946c1181b03e9a74365056f53cdd1383ff75ba6464fda`.
-`summary.json` also records the digest of `LinkedReplay.lean`.
+`locked.jsonl` records accepted instruction addresses, bytes and theorem
+names. Its SHA-256 is
+`cbf3257eed9e34e311e839f2a20929b21767dcd3a184b6d188f0daa3492e04a3`.
+`locked-open.jsonl` records the remaining addresses and rejection reasons.
+`summary.json` also records the digest of `LinkedReplay.lean`. Read
+`locked.tiers` in the linked report or `linked.locked.tiers` in the full sweep.
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass
 `--pack usecases/linux/packs/resources.toml` for a separate resource

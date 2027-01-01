@@ -34,7 +34,7 @@ structure Args where
   rm : Operand
   rest : List Nat
 
-private def modRM (seg : Option Seg) (rex : Nat) (sz : Size) (xs : List Nat) : Option Args := do
+def modRM (seg : Option Seg) (rex : Nat) (sz : Size) (xs : List Nat) : Option Args := do
   let m :: xs := xs | none
   let md := m / 64
   let digit := m / 8 % 8

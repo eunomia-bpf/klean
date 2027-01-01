@@ -1,4 +1,4 @@
-"""Replay write exclusion over complete function ranges in linked ELF64 files."""
+"""Replay write exclusion on function ranges and locked updates at linked ELF64 addresses."""
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
@@ -30,11 +30,17 @@ def inventory(elf):
 def propose(elf, ranges, path):
     # The disassembler proposes widths, never operands or the semantics.
     insns = {}
+    locked = {}
     with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:
             cols = line.split("\t")
             if len(cols) >= 3 and cols[0].endswith(":"):
-                insns[int(cols[0][:-1], 16)] = bytes.fromhex(cols[1])
+                pc = int(cols[0][:-1], 16)
+                raw = bytes.fromhex(cols[1])
+                if insns.setdefault(pc, raw) != raw:
+                    raise ValueError("conflicting instruction spans")
+                if raw.startswith(b"\xf0") or "lock" in cols[2].split("#")[0].split():
+                    locked[pc] = raw
         if proc.wait():
             raise ValueError("disassembly failed")
     proposals = {}
@@ -51,7 +57,14 @@ def propose(elf, ranges, path):
             if addr == end and parts[-1][0] in (0xc3, 0xe9, 0xeb):
                 print(pc, *map(len, parts), file=out)
                 proposals[pc, size] = parts
-    return proposals
+        for pc, raw in sorted(locked.items()):
+            print("lock", pc, len(raw), file=out)
+    return proposals, locked
+
+
+def audit(out, name):
+    print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+          'throwError "axiom audit failed"', file=out)
 
 
 def replay(elf, work):
@@ -60,17 +73,33 @@ def replay(elf, work):
     original = digest(elf)
     ranges = inventory(elf)
     spans = work / "spans.txt"
-    proposals = propose(elf, ranges, spans)
+    proposals, locked = propose(elf, ranges, spans)
     pending = len(ranges) - len(proposals)
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
     rows = []
+    updates = []
+    rejected = {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
-        print("import Solver.EndToEnd.LinkedBlock\nimport Solver.AxiomGate", file=out)
+        print("import Solver.EndToEnd.LinkedBlock\nimport Solver.EndToEnd.Locked\nimport Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd.LinkedBlock", file=out)
         for line in result.splitlines():
+            if line.startswith("lock "):
+                pc, (ok, data) = json.loads(line[5:])
+                raw = locked.pop(pc)
+                if raw != bytes(data):
+                    raise ValueError("locked instruction disagrees with executable load bytes")
+                if not ok:
+                    rejected[pc] = raw
+                    continue
+                name = f"locked{pc:x}"
+                print(f"theorem {name} : Solver.EndToEnd.Locked.Receipt {pc} {data} := "
+                      "Solver.EndToEnd.Locked.replay (by decide +kernel)", file=out)
+                audit(out, name)
+                updates.append(dict(pc=hex(pc), bytes=raw.hex(), theorem=name, residual=[]))
+                continue
             pc, chunks = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
@@ -80,8 +109,7 @@ def replay(elf, work):
             name = f"block{len(rows)}"
             print(f"theorem {name} : Receipt {pc} {list(raw)} {chunks} := "
                   "replay (by decide +kernel) (by decide +kernel)", file=out)
-            print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
-                  'throwError "axiom audit failed"', file=out)
+            audit(out, name)
             end = "return" if parts[-1] == b"\xc3" else "direct_jump"
             payload = len(parts) - 1 - int(parts[0] == bytes.fromhex("f30f1efa"))
             counts[end] += 1
@@ -101,6 +129,19 @@ def replay(elf, work):
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
                   tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
                              ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+    accepted = work / "locked.jsonl"
+    accepted.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in updates))
+    with (work / "locked-open.jsonl").open("w") as out:
+        for reason, pending_rows in (("no_executable_window", locked), ("unsupported", rejected)):
+            for pc, raw in sorted(pending_rows.items()):
+                print(json.dumps(dict(pc=hex(pc), bytes=raw.hex(), reason=reason)), file=out)
+    n = len(updates)
+    report["locked"] = dict(
+        property="Sequential locked memory update and preservation outside its writes",
+        unit="distinct proposed linked LOCK address", receipts_sha256=digest(accepted),
+        open_addresses=dict(no_executable_window=len(locked), unsupported=len(rejected)),
+        tiers=dict(Extracted=n + len(locked) + len(rejected), LocallyCertified=n,
+                   ConditionallyMachineVerified=n, ClosedForProperty=n))
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

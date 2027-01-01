@@ -38,7 +38,7 @@ private theorem store_byte (m : Mem) (v : Val) (d n j : Nat) (endD : d+n ≤ 2^6
       rw [show d+j.succ = d+1+j by omega, ih _ _ _ j (by omega) (by omega),
         ← BitVec.shiftRight_add, show 8+8*j = 8*j.succ by omega]
 
-private theorem load_byte (m : Mem) (s n j : Nat) (hn : n ≤ 8) (hj : j < n) :
+theorem load_byte (m : Mem) (s n j : Nat) (hn : n ≤ 8) (hj : j < n) :
     ((m.readN (addr s) n) >>> (8*j)).setWidth 8 = m.read (addr (s+j)) := by
   induction n generalizing s j with
   | zero => omega

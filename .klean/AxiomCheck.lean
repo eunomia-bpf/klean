@@ -1594,6 +1594,7 @@ open Lean
     ``Solver.Binary.Transfer.Loop.rank,
     ``Solver.Binary.Transfer.Loop.counted,
     ``Solver.Binary.Transfer.Loop.counted_state,
+    ``Solver.Binary.Transfer.Forward.load_byte,
     ``Solver.Binary.Transfer.Forward.bytes,
     ``Solver.Binary.Transfer.Forward.verified,
     ``Solver.Binary.Transfer.Forward.linked,
@@ -1782,6 +1783,8 @@ run_meta do
     ``Solver.Certificate.LinkedArray.preserved,
     ``Solver.Certificate.LinkedArray.preservedCode,
     ``Solver.Certificate.LinkedArray.installed,
+    ``Solver.Certificate.LinkedArray.install_frame,
+    ``Solver.Certificate.LinkedArray.stableInstallation,
     ``Solver.Certificate.LinkedArray.fetched,
     ``Solver.Certificate.LinkedArray.jointFetch]
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"

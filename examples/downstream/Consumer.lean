@@ -251,10 +251,47 @@ theorem jitTrace {p q : Platform} {Op R V : Type} [DecidableEq R]
   (b.vmSim _ regs mem (b.checked_rows rows table checked) vm rel families).sound_steps
     path (s₂ := u) init
 
+open Solver.Core Solver.Isa.Jit in
+theorem groupedTrace {p q : Platform} {Op R V F : Type} [DecidableEq R]
+    (b : Backend p Op R) (regs : RegMap V R) (mem : MemRel)
+    (table : FamilyTable Op) (checked : b.Checked table)
+    (kind : Word → F) (vm : CpuRule q) (rel : Snapshot V → CpuState q → Prop)
+    (families : ∀ f, b.GroupImplements table regs mem kind vm rel f)
+    {s t : MachineState p} {u : MachineState q} {tr : Trace}
+    (init : ∀ i, rel (b.project regs mem (s.cpus i).arch) (u.cpus i))
+    (path : Steps (CpuRule.machine (b.grouped table)) s tr t) :
+    (∃ fine, Steps (CpuRule.machine (b.actual table)) s fine t ∧
+      mapTrace Backend.visible fine = mapTrace Backend.visible tr) ∧
+    ∃ v, Steps (CpuRule.machine vm) u (mapTrace some tr) v ∧
+      ∀ i, rel (b.project regs mem (t.cpus i).arch) (v.cpus i) :=
+  ⟨b.expand_trace table path,
+   (b.groupSim table regs mem kind checked vm rel families).sound_steps path (s₂ := u) init⟩
+
+open Solver.Core Solver.Isa.Jit.Expansion in
+theorem literalTrace (p : Platform) (site : EnvSpec.Asm.Site) (i : CpuId)
+    (s : MachineState (Solver.Machine.Arch.X86.platform p)) (table : X64.Table)
+    (w : Bool) (r : X86.GPR) (v : X86.Val) (u : X86.UnKind)
+    (mem : "memory" ∈ site.clobbers) :
+    let cpu := ((s.cpus i).arch : Solver.Machine.Arch.X86.State).isa
+    let bytes := X64.encoding w r v u
+    let a := X64.Code.mk w r (.literal v)
+    let b := X64.Code.mk w r (.unary u)
+    cpu.stopped = false → X64.fetch cpu.mem cpu.rip bytes.length = bytes →
+    table cpu.rip = some ⟨.inr a, a.bytes, none⟩ →
+    table (cpu.rip + BitVec.ofNat 64 a.bytes.length) = some ⟨.inr b, b.bytes, some site⟩ →
+    ∃ t, Steps (CpuRule.machine ((X64.mixed p).actual table)) s
+      [.tau, .vis (.fence i .compilerBarrier)] t ∧ (t.cpus i).control = (s.cpus i).control := by
+  intro cpu bytes a b live image first last
+  obtain ⟨z, _, steps, _⟩ := (X64.effect w r v u rfl).2.2 site s i table live image first last
+  refine ⟨replaceCpu s i { s.cpus i with arch := z }, ?_, ?_⟩
+  · simpa [Solver.Isa.marker, mem] using steps
+  · simp [replaceCpu]
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  for n in [``recover, ``jitProgress, ``jitTrace, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
+  for n in [``groupedTrace, ``literalTrace,
+      ``recover, ``jitProgress, ``jitTrace, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
       ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace,
       ``shortIdt, ``noEarlyFence, ``armInterruptTrace, ``maskedHalt, ``armPair, ``writeKey,
       ``counterTrace, ``refusedWrite, ``setGeneralDetect, ``armSequence, ``noPartialStore] do

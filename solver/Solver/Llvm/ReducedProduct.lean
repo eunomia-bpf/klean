@@ -444,7 +444,7 @@ theorem signExtend_sound {b : Bound} (h : fit x b) (fw tw : Nat) :
     simp [Constraint.has, lt, signedOf, dst, h.1, h.2]
 
 def totalScalar : ScalarOp → Bool
-  | .count .population | .reverse _ | .limit .. | .funnelShift _ => true
+  | .count .population | .reverse _ | .limit .. | .funnelShift _ | .saturate .. => true
   | _ => false
 
 def scalarValue (e : Env) (c : Call) : Value := do
@@ -598,6 +598,10 @@ private theorem scalarResult {op : ScalarOp} {xs : List Word} {v : Scalar}
     | [x,y,z] => cases run; exact ⟨_, rfl⟩
     | [] | [_] | [_,_] | _ :: _ :: _ :: _ :: _ => contradiction
   | abs => contradiction
+  | saturate =>
+    match xs with
+    | [x,y] => cases run; exact ⟨_, rfl⟩
+    | [] | [_] | _ :: _ :: _ :: _ => contradiction
 
 private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) :
     satisfies (t.get n) (inferValue a i) := by

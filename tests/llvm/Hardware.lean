@@ -88,6 +88,15 @@ private def replay : Option Scalar := do
 #guard intrinsic "llvm.umin.i8" [256, 1] == some 0
 #guard intrinsic "llvm.abs.i8" [128, 2] == none
 #guard intrinsic "llvm.fshl.i32" [1, 2] == none
+#guard intrinsic "llvm.uadd.sat.i8" [200, 100] == some 255
+#guard intrinsic "llvm.usub.sat.i8" [3, 4] == some 0
+#guard intrinsic "llvm.sadd.sat.i8" [127, 1] == some 127
+#guard intrinsic "llvm.sadd.sat.i8" [128, 255] == some 128
+#guard intrinsic "llvm.ssub.sat.i8" [0, 128] == some 127
+#guard intrinsic "llvm.uadd.sat.i8" [257, 256] == some 1
+#guard (ScalarOp.parse "llvm.uadd.sat.v4i32").isNone
+#guard (ScalarOp.parse "llvm.ushl.sat.i32").isNone
+#guard (ScalarOp.parse "llvm.umin.sat.i32").isNone
 #guard !Effect.internal { mem := Mem.empty }
   (.call ⟨.fn "external", [], some (.i 32), false⟩)
 

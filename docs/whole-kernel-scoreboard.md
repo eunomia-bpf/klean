@@ -28,6 +28,7 @@ inline assembly inventories.
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
+| [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes | 16,435 | 1,853 | 1,853 | 1,853 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Linked preemption counter preservation](#linked-preemption-counter-preservation), x86-64 ranges | 16,435 | 982 | 982 | 982 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
@@ -210,6 +211,31 @@ Instruction fetch uses the immutable load image at link addresses. Data
 and return-stack operands use the CPU's total virtual store. The property
 does not establish permissions, text and data coherence, stack balance,
 successful return, destination behavior, boot reachability or source equivalence.
+
+### Linked entry stack allocation
+
+The `--saves` replay found 1,965 entry prefixes with optional ENDBR64,
+one or more non-RSP register pushes and an immediate positive subtraction
+from RSP. Of these, 112 lacked a file-backed executable load window.
+The other **1,853** entries cover **9,323** saved words. They include
+1,623 short and 230 long immediate encodings. These entries overlap other
+properties and do not increase the counts through a transfer.
+
+[LinkedAllocation.batch](../solver/Solver/EndToEnd/LinkedAllocation.lean)
+checks the exact ELF64 function extent, loaded prefix bytes and decoded
+instructions. From a live entry CPU, the sequential machine executes the
+prefix to a live endpoint. With `n` pushes and reservation `a`, RSP falls
+by `8*n + a` modulo 2^64. The last pushed value is readable at final RSP
+plus `a`, with earlier entry values at successive eight-byte offsets.
+All bytes outside those slots retain their entry values, including the
+reserved space. The step contract permits at most a quadword push below
+the current RSP. Instruction fetch uses immutable physical text and the
+stack uses local ISA memory. The proof ends immediately after SUB and
+does not establish stack mapping, interference safety or a return.
+
+`allocated.jsonl` records register order, written and reserved byte counts
+and the theorem in `Allocated.lean`. Its SHA-256 is
+`c0a06423218606410c1f1906d7c9b2fe5cf73d07edcaaa2f1460bee0d5c1a524`.
 
 ### Selected CPU write exclusion under interference
 
@@ -922,6 +948,7 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --saves --work-dir "$WORK/allocated"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```

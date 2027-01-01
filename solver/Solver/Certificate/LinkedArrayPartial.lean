@@ -31,7 +31,7 @@ private theorem pending {done todo : List Row}
 variable {client provider : File} {c p : Image} {bias : Nat}
   {text : Mapping} {array : Symbol} {targets : List Symbol} {rows : List Row}
 
-private theorem restrictCode (stable : PreservedCode client provider c text array targets rows)
+theorem PreservedCode.restrict (stable : PreservedCode client provider c text array targets rows)
     {done : List Row} (sub : done ⊆ rows) (imports : Imports client provider done) :
     PreservedCode client provider c text array targets done := by
   have sites : done.map Row.site ⊆ rows.map Row.site := by
@@ -41,6 +41,14 @@ private theorem restrictCode (stable : PreservedCode client provider c text arra
   obtain ⟨⟨initial, _, load⟩, valid, mem, code⟩ := stable
   exact ⟨⟨initial, imports, fun m hm ws hw => load m hm ws (fun w h => sites (hw w h))⟩,
     valid, mem, fun m hm ws hw => code m hm ws (fun w h => sites (hw w h))⟩
+
+theorem Fetched.subset (bindings : Fetched client provider c p bias rows)
+    {done : List Row} (sub : done ⊆ rows) : Imports client provider done := by
+  induction done with
+  | nil => exact .nil
+  | cons r rs ih =>
+    obtain ⟨_, proof⟩ := bindings.witness r (sub (.head _))
+    exact .cons proof (ih (fun _ h => sub (.tail _ h)))
 
 /-- At every cut of every installation order, dispatch and the completed
 imports share a store. Unwritten slots retain the words present before
@@ -55,13 +63,7 @@ theorem partialFetch (joint : JointFetch client provider c p bias text array tar
     PartialFetch client provider c p bias text array targets rows := by
   intro done todo perm
   have sub : done ⊆ rows := fun _ h => perm.mem_iff.mpr (List.mem_append_left _ h)
-  have receipts : Imports client provider done := by
-    clear perm
-    induction done with
-    | nil => exact .nil
-    | cons r rs ih =>
-      obtain ⟨_, proof⟩ := joint.imports.witness r (sub (.head _))
-      exact .cons proof (ih (fun _ h => sub (.tail _ h)))
+  have receipts := joint.imports.subset sub
   simp only [checkSlots, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at ok
   have pair := (perm.map (fun r => BitVec.ofNat 64 r.site)).pairwise ok.2 (fun h => h.symm)
   rw [List.map_append, List.pairwise_append] at pair
@@ -69,7 +71,7 @@ theorem partialFetch (joint : JointFetch client provider c p bias text array tar
     simp only [checkSlots, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq]
     exact ⟨fun r hr => ok.1 r (sub hr), pair.1⟩
   exact ⟨jointFetch (fetched joint.imports.consumer joint.imports.library joint.imports.layout
-    (installed receipts checked)) (restrictCode joint.clientCode sub receipts),
+    (installed receipts checked)) (joint.clientCode.restrict sub receipts),
     pending (fun _ hs _ hr => pair.2.2 _ (List.mem_map_of_mem hs) _ (List.mem_map_of_mem hr))⟩
 
 end Solver.Certificate.LinkedArray

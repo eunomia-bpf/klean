@@ -754,6 +754,25 @@ def comparePtr (order : IcmpPred → Word → Word → Bool) (pred : IcmpPred) (
   | .int w => compareInt pred (if w == 0 then 32 else w) x y
   | .ptr => comparePtr order pred x y
 
+/-- Block-zero words already fit in the byte representation. -/
+def storeOrigin (elem : Ty) (ofs x : Nat) : Origin :=
+  match elem with
+  | .ptr => if blockOf x = 0 then none else some (ofs, blockOf x)
+  | _ => none
+
+/-- A symbolic address has no concrete integer encoding. Only a pointer
+load at the original start can consume its intact representation. -/
+def Mem.loadScalar (m : Mem) (b ofs : Nat) (elem : Ty) : Option Scalar := do
+  let w := typeSize elem
+  let v ← m.loadLE b ofs w
+  if m.hasPoison b ofs w then return .poison
+  match ← m.rangeOrigin b ofs w with
+  | none => return .word (maskU elem.bits v)
+  | some (start, block) =>
+    match elem with
+    | .ptr => if start = ofs then some (.word (ptrOf block v)) else none
+    | _ => none
+
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name
@@ -794,15 +813,14 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       return bind (.word (← gepOf r.mem elem (← b.concrete) r steps))
   | .load elem ptr _ =>
       let p ← evalVal r 64 ptr
-      let w := typeSize elem
-      let v ← r.mem.loadLE (blockOf p) (ofsOf p) w
-      return bind (if r.mem.hasPoison (blockOf p) (ofsOf p) w then .poison
-        else .word (maskU elem.bits v))
+      return bind (← r.mem.loadScalar (blockOf p) (ofsOf p) elem)
   | .store elem ptr value _ =>
       let p ← evalVal r 64 ptr
       let v ← evalScalar r elem.bits value
       let mem ← match v with
-        | .word x => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) x
+        | .word x =>
+          r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) x false
+            (storeOrigin elem (ofsOf p) x)
         | .poison => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) 0 true
       return { r with mem }
   | .alloca elem count =>

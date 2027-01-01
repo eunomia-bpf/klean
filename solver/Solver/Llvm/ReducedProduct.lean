@@ -2557,7 +2557,8 @@ private theorem next_sound (resolve : Resolve) (ok : checkPlan fn cs = true)
           ⟨same, advance a ⟨name, .store ty ptr v al⟩, none,
             ⟨update h (fun _ _ => rfl) (fun _ _ => trivial), trivial⟩, trivial, tail⟩
         dsimp only
-        cases ac : access resolve f.rt ty ptr <;> cases val : evalScalar f.rt ty.bits v <;>
+        cases ac : storeAccess resolve f.rt ty ptr (evalScalar f.rt ty.bits v) <;>
+          cases val : evalScalar f.rt ty.bits v <;>
           try exact failed _
         rename_i pair x
         cases x <;> intro res _ <;> cases res <;> first | exact resumeStore | trivial

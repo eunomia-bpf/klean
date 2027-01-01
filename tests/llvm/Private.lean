@@ -46,7 +46,7 @@ theorem through_pointers {r s t : Rt} {p q x : Nat} (wf : r.mem.Wf)
       some (t.bindResult (some "v") (.word (maskU 32 x))) := by
   have addr : evalVal r 64 (.reg "p") = some p := by simp [evalVal, evalScalar, hp, Scalar.concrete]
   have data : evalScalar r 32 (.reg "x") = some (.word x) := hx
-  obtain ⟨_, _, mem, -, rfl⟩ := store_writes addr one
+  obtain ⟨_, _, _, mem, -, rfl⟩ := store_writes addr one
   have addr' : evalVal { r with mem } 64 (.reg "q") = some q := by
     have : ({ r with mem } : Rt).get "q" = some (.word q) := hq
     simp [evalVal, evalScalar, this, Scalar.concrete]
@@ -57,5 +57,5 @@ theorem through_pointers {r s t : Rt} {p q x : Nat} (wf : r.mem.Wf)
     (show evalVal { r with mem } 64 (.reg "p") = some p from addr)
     (show Apart (blockOf q) (ofsOf q) (typeSize (.i 32)) (blockOf p) (ofsOf p) (typeSize (.i 32))
       from apart) two, first]
-  obtain ⟨_, _, mem', -, rfl⟩ := store_writes addr' two
+  obtain ⟨_, _, _, mem', -, rfl⟩ := store_writes addr' two
   rfl

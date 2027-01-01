@@ -401,7 +401,8 @@ private theorem next_ok {f : Frame} (resolve : Resolve) (checked : check fn fact
           intro n _ good
           contradiction
         dsimp only
-        cases ac : access resolve f.rt ty ptr <;> cases val : evalScalar f.rt ty.bits v <;>
+        cases ac : storeAccess resolve f.rt ty ptr (evalScalar f.rt ty.bits v) <;>
+          cases val : evalScalar f.rt ty.bits v <;>
           try exact failed _
         rename_i pair x
         cases x <;> intro res <;> cases res <;> first | exact resumed | exact fun _ => trivial

@@ -59,6 +59,16 @@ class LoweredAdmission(unittest.TestCase):
         with tempfile.NamedTemporaryFile() as guard:
             ssa.check(batch, guard)
 
+    def test_stored_symbol(self):
+        body = "  store ptr @object, ptr %p, align 8\n  ret i64 0\n"
+        fn = parse(body)
+        store = fn["blocks"][0][1][0]
+        self.assertIn('Instr.store Ty.ptr (Val.reg "p") (Val.glob "object")', K.emit_insn(store))
+        self.assertEqual(ssa.plans(fn)["defined_stores"]["residual"], [])
+        narrow = parse(body, header='target datalayout = "e-p:32:32"\n')
+        self.assertIsNone(ssa.store_sources(narrow))
+        self.assertNotEqual(K.canon_fn(fn), K.canon_fn(narrow))
+
     def test_unmodelled_forms_stay_out(self):
         # A field of a pair returned by an ordinary call has no evaluator.
         opaque = parse("""  %s = call { i32, i1 } @out()

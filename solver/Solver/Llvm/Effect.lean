@@ -38,7 +38,8 @@ def privatePtr (r : Rt) (ptr : Val) : Bool :=
     b != 0 && r.privateBlocks.contains b
 
 def internal (r : Rt) : Instr → Bool
-  | .load (.i _) ptr _ | .store (.i _) ptr _ _ => privatePtr r ptr
+  | .load (.i _) ptr _ | .store (.i _) ptr _ _
+  | .load .ptr ptr _ | .store .ptr ptr _ _ => privatePtr r ptr
   | .load .. | .store .. => false
   | .call c => (scalarCall c).isSome
   | _ => true
@@ -50,6 +51,14 @@ def access {α : Type} (resolve : Rt → Word → Nat → Option α) (r : Rt) (t
   let w := typeSize ty
   guard (0 < w && w ≤ 8)
   return (← resolve r p w, w)
+
+/-- Shared RAM and devices receive only concrete bytes. Without a binding
+for the payload address, a nonzero block cannot be represented there. -/
+def storeAccess (resolve : Resolve) (r : Rt) (ty : Ty) (ptr : Val) (payload : Option Scalar) :
+    Option (PhysAddr × Nat) :=
+  match ty, payload with
+  | .ptr, some (.word x) => if blockOf x = 0 then access resolve r ty ptr else none
+  | _, _ => access resolve r ty ptr
 
 def localTerm : Term → Bool
   | .callbr .. => false
@@ -93,7 +102,8 @@ def next (resolve : Resolve) (f : Frame) : Outcome :=
         | some (pa, w) => .vis (.load .normal pa w .none) (reply (some ty))
         | none => fault "invalid load"
       | .store ty ptr v _ =>
-        match access resolve r ty ptr, evalScalar r ty.bits v with
+        let payload := evalScalar r ty.bits v
+        match storeAccess resolve r ty ptr payload, payload with
         | some (pa, w), some (.word x) =>
           .vis (.store .normal pa w (maskU ty.bits x).toUInt64 .none) (reply none)
         | some (pa, w), some .poison => .vis (.storePoison pa w) (reply none)
@@ -489,7 +499,7 @@ theorem posted_store {b : Binding} {s : System p d} {c dev pa} {f : Frame}
   have issue := Bus.posted_invisible d (s.devices dev) (s.bus dev) a reg found fit rfl posted
   have req : ∃ k, next (resolve (p := p) (d := d) b s c) f = .vis (request a) k ∧
       k .unit = resume f rest f.rt := by
-    simp [next, body, internal, shared, resolved, Ty.bits, word, request, a, y]
+    simp [next, body, internal, shared, resolved, storeAccess, Ty.bits, word, request, a, y]
   obtain ⟨k, step, cont⟩ := req
   refine ⟨_, .cpu c (routed_ready route) (.vis _ _ f _ k _ _ pc step
     (.io _ c dev a _ _ rfl route issue)), ?_, ?_, rfl, rfl, ?_⟩
@@ -514,7 +524,7 @@ theorem poison_mmio {b : Binding} {s : System p d} {c dev pa} {f : Frame}
   have req : ∃ k, next (resolve (p := p) (d := d) b s c) f =
       .vis (.storePoison pa (typeSize (.i bits))) k ∧
       k (.faulted "unsupported poison MMIO") = .faulted "unsupported poison MMIO" := by
-    simp [next, body, internal, shared, resolved, Ty.bits, poison]
+    simp [next, body, internal, shared, resolved, storeAccess, Ty.bits, poison]
   obtain ⟨k, step, cont⟩ := req
   rw [← cont]
   exact .cpu c (routed_ready route) (.vis _ _ f _ k _ _ pc step (.ioPoison _ c dev _ _ route))

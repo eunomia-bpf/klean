@@ -659,6 +659,11 @@ def parse_one_insn(text, triple="", *, abi=None):
     if kw == "call":
         body = s[len(kw):].strip()
         return parse_inline_asm(body, result, triple) or parse_call(body, result, kw)
+    if kw == "store" and integral_pointer(abi, 0):
+        # A direct symbol is a pointer value, never a numeric byte offset.
+        address = re.fullmatch(rf"store (?:volatile )?ptr (@{SYMBOL}), ptr (%{SYMBOL})(?:, align [0-9]+)?", s)
+        if address:
+            return {"result": result, "op": kw, "raw": s, "stored_pointer": address.groups()}
     if kw in ("load", "store"):
         return {"result": result, "op": kw, "raw": s}
     if kw == "alloca":
@@ -1612,7 +1617,8 @@ def canon_fn(fn):
 
 def canon_insn(ins, norm):
     op = ins.get("op")
-    if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
+    if ("stored_pointer" in ins or "pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins
+            or "site" in ins or ins.get("indirect") or "checked" in ins
             or (op == "extractvalue" and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
@@ -1845,6 +1851,9 @@ def emit_insn(ins, entry_slot=None):
             steps.append(f"{{ ty := {lean_ty(ty)}, value := {lean_val(v, iw(ty, 64))} }}")
         body = (f"Instr.gep {lean_ty(ins.get('elem'))} {lean_val(ins.get('base'))} "
                 f"[{', '.join(steps)}]")
+    elif "stored_pointer" in ins:
+        value, ptr = ins["stored_pointer"]
+        body = f"Instr.store Ty.ptr {lean_val(ptr)} {lean_val(value)} 0"
     elif op == "load":
         raw = ins.get("raw", "")
         m = re.match(r"^load(?:\s+(?:volatile|atomic))?\s+(.*?),\s*ptr\s+(.*?)(?:,\s*align.*|,\s*!.*)?$", raw)

@@ -11,7 +11,7 @@ open Solver.Core Solver.Machine Effect Effect.Hardware
 
 variable {p : Platform} {d : DeviceSpec} {b : Binding} {c : CpuId}
 
-/-- Restrict memory operations to scalar integers and refuse placeholder
+/-- Allow scalar integers and private pointers. Refuse placeholder
 instructions whose aggregate or instruction semantics are unavailable. -/
 def supported (f : Frame) : Bool :=
   match f.block.body with
@@ -19,6 +19,7 @@ def supported (f : Frame) : Bool :=
   | st :: _ => match st.body with
     | .extram .. | .insertvalue .. => false
     | .load (.i _) .. | .store (.i _) .. => true
+    | .load .ptr ptr _ | .store .ptr ptr _ _ => privatePtr f.rt ptr
     | .load .. | .store .. => false
     | _ => true
 
@@ -38,9 +39,10 @@ private theorem store_fits {resolve : Resolve} {f : Frame} {pa w x k}
       all_goals try split at req <;> simp at req
       rename_i ty ptr val align _ _ _ addr n y haddr hval
       cases ty <;> simp [supported, eq] at ok
+      case ptr => simp_all [internal]
       rename_i bits _
       obtain ⟨⟨rfl, rfl, rfl⟩, rfl⟩ := req
-      simp [access, Option.bind_eq_some_iff, guard] at haddr
+      simp [storeAccess, access, Option.bind_eq_some_iff, guard] at haddr
       obtain ⟨_, _, _, _, _, _, _, rfl⟩ := haddr
       exact masked_store_fits bits y
 

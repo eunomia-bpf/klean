@@ -93,7 +93,7 @@ private theorem translated {n byte k : Nat} (word : k + 1 < 2 ^ 32) (small : byt
       simp [access, arg, value, resolved, guard, typeSize, layout, layoutAux, tyDepth]
     have shape : (entered n byte k).block.body =
         ⟨none, .store (.i 8) (.arg 1) (.arg 2) 1⟩ :: body.body.drop 1 := rfl
-    simp only [Effect.next, shape, internal, arg, addr, Ty.bits, data, narrow, Bool.false_eq_true,
+    simp only [Effect.next, shape, internal, arg, storeAccess, addr, Ty.bits, data, narrow, Bool.false_eq_true,
       ↓reduceIte]
     congr 1
   have fits : byte.toUInt64.toNat < 2 ^ (8 * 1) := by

@@ -12,7 +12,8 @@ namespace Klean.Llvm
 /-- Byte tables agree in length and every block number has been issued. -/
 def Mem.Wf (m : Mem) : Prop :=
   ∀ x ∈ m.blocks, x.2.init.length = x.2.bytes.length ∧
-    x.2.poison.length = x.2.bytes.length ∧ x.1 < m.next
+    x.2.poison.length = x.2.bytes.length ∧
+    x.2.origins.length = x.2.bytes.length ∧ x.1 < m.next
 
 def Mem.size (m : Mem) (b : Nat) : Nat := (m.bytesOf b).length
 
@@ -31,7 +32,8 @@ def Apart (b ofs n b' ofs' k : Nat) : Prop := b ≠ b' ∨ ofs + n ≤ ofs' ∨ 
 theorem Mem.empty_wf : Mem.empty.Wf := fun _ h => nomatch h
 
 theorem Mem.block?_wf {m : Mem} (wf : m.Wf) {b blk} (h : m.block? b = some blk) :
-    blk.init.length = blk.bytes.length ∧ blk.poison.length = blk.bytes.length ∧ b < m.next := by
+    blk.init.length = blk.bytes.length ∧ blk.poison.length = blk.bytes.length ∧
+    blk.origins.length = blk.bytes.length ∧ b < m.next := by
   obtain ⟨x, found, rfl⟩ := Option.map_eq_some_iff.mp h
   have key := List.find?_some found
   simp only [beq_iff_eq] at key
@@ -42,7 +44,7 @@ theorem Mem.lt_next {m : Mem} (wf : m.Wf) {b} (live : 0 < m.size b) : b < m.next
   unfold Mem.size Mem.bytesOf at live
   split at live
   · simp at live
-  · exact (Mem.block?_wf wf ‹_›).2.2
+  · exact (Mem.block?_wf wf ‹_›).2.2.2
 
 /-! ### Single bytes -/
 
@@ -66,11 +68,12 @@ private theorem Mem.block?_replace {m : Mem} {b blk} (found : m.block? b = some 
     simp only [beq_iff_eq] at key
     by_cases hc : c = b <;> simp [key, hc]
 
-theorem Mem.writeByte_spec {m m' : Mem} {b ofs v p} (wf : m.Wf)
-    (h : m.writeByte b ofs v p = some m') :
+theorem Mem.writeByte_spec {m m' : Mem} {b ofs v p tag} (wf : m.Wf)
+    (h : m.writeByte b ofs v p tag = some m') :
     m'.Wf ∧ m'.next = m.next ∧ (∀ c, m'.size c = m.size c) ∧
     (∀ c j, m'.readByte c j = if c = b ∧ j = ofs then some v else m.readByte c j) ∧
-    (∀ c j, m'.marked c j = if c = b ∧ j = ofs then p else m.marked c j) := by
+    (∀ c j, m'.marked c j = if c = b ∧ j = ofs then p else m.marked c j) ∧
+    (∀ c j, m'.origin c j = if c = b ∧ j = ofs then some tag else m.origin c j) := by
   unfold Mem.writeByte at h
   split at h
   · contradiction
@@ -80,15 +83,15 @@ theorem Mem.writeByte_spec {m m' : Mem} {b ofs v p} (wf : m.Wf)
   rename_i old inside
   simp only [Option.some.injEq] at h
   subst h
-  obtain ⟨initLen, poisonLen, issued⟩ := Mem.block?_wf wf found
+  obtain ⟨initLen, poisonLen, originsLen, issued⟩ := Mem.block?_wf wf found
   have bound : ofs < blk.bytes.length := (List.getElem?_eq_some_iff.mp inside).1
   have lookup := Mem.block?_replace found
-    ⟨blk.bytes.set ofs v, blk.init.set ofs true, blk.poison.set ofs p⟩
-  refine ⟨?_, rfl, ?_, ?_, ?_⟩
+    ⟨blk.bytes.set ofs v, blk.init.set ofs true, blk.poison.set ofs p, blk.origins.set ofs tag⟩
+  refine ⟨?_, rfl, ?_, ?_, ?_, ?_⟩
   · intro x hx
     obtain ⟨y, mem, rfl⟩ := List.mem_map.mp hx
     split
-    · exact ⟨by simp [initLen], by simp [poisonLen], issued⟩
+    · exact ⟨by simp [initLen], by simp [poisonLen], by simp [originsLen], issued⟩
     · exact wf y mem
   · intro c
     simp only [Mem.size, Mem.bytesOf, lookup]
@@ -111,6 +114,14 @@ theorem Mem.writeByte_spec {m m' : Mem} {b ofs v p} (wf : m.Wf)
       · subst hj; simp [poisonLen, bound]
       · simp [found, hj, Ne.symm hj]
     · simp [hc]
+  · intro c j
+    simp only [Mem.origin, lookup]
+    by_cases hc : c = b
+    · subst hc
+      by_cases hj : j = ofs
+      · subst hj; simp [originsLen, bound]
+      · simp [found, hj, Ne.symm hj]
+    · simp [hc]
 
 theorem Mem.writeByte_some {m : Mem} {b ofs v p} (inside : ofs < m.size b) :
     ∃ m', m.writeByte b ofs v p = some m' := by
@@ -124,24 +135,28 @@ theorem Mem.writeByte_some {m : Mem} {b ofs v p} (inside : ofs < m.size b) :
 
 /-! ### Multi-byte stores -/
 
-private theorem Mem.store_go {b ofs w v : Nat} {p : Bool} (fuel i : Nat) {acc m' : Mem}
+private theorem Mem.store_go {b ofs w v : Nat} {p : Bool} {tag : Origin} (fuel i : Nat) {acc m' : Mem}
     (wf : acc.Wf) (le : i ≤ w) (enough : w - i ≤ fuel)
-    (h : Mem.storeLE.go b ofs w v p fuel i acc = some m') :
+    (h : Mem.storeLE.go b ofs w v p tag fuel i acc = some m') :
     m'.Wf ∧ m'.next = acc.next ∧ (∀ c, m'.size c = acc.size c) ∧
     (∀ c j, m'.readByte c j = if c = b ∧ ofs + i ≤ j ∧ j < ofs + w
       then some (byteOf v (j - ofs)) else acc.readByte c j) ∧
     (∀ c j, m'.marked c j = if c = b ∧ ofs + i ≤ j ∧ j < ofs + w
-      then p else acc.marked c j) := by
+      then p else acc.marked c j) ∧
+    (∀ c j, m'.origin c j = if c = b ∧ ofs + i ≤ j ∧ j < ofs + w
+      then some tag else acc.origin c j) := by
   have stop : i = w → acc = m' → _ := fun (hi : i = w) (ha : acc = m') =>
     show m'.Wf ∧ m'.next = acc.next ∧ (∀ c, m'.size c = acc.size c) ∧
       (∀ c j, m'.readByte c j = if c = b ∧ ofs + i ≤ j ∧ j < ofs + w
         then some (byteOf v (j - ofs)) else acc.readByte c j) ∧
       (∀ c j, m'.marked c j = if c = b ∧ ofs + i ≤ j ∧ j < ofs + w
-        then p else acc.marked c j) by
+        then p else acc.marked c j) ∧
+      (∀ c j, m'.origin c j = if c = b ∧ ofs + i ≤ j ∧ j < ofs + w
+        then some tag else acc.origin c j) by
       subst ha
       have none : ∀ c j, ¬(c = b ∧ ofs + i ≤ j ∧ j < ofs + w) := by omega
       exact ⟨wf, rfl, fun _ => rfl, fun c j => (ite_eq_right (none c j)).symm,
-        fun c j => (ite_eq_right (none c j)).symm⟩
+        fun c j => (ite_eq_right (none c j)).symm, fun c j => (ite_eq_right (none c j)).symm⟩
   induction fuel generalizing i acc with
   | zero =>
     have hi : i = w := by omega
@@ -155,14 +170,15 @@ private theorem Mem.store_go {b ofs w v : Nat} {p : Bool} (fuel i : Nat) {acc m'
     split at h
     · contradiction
     rename_i next write
-    obtain ⟨wf1, next1, size1, read1, mark1⟩ := Mem.writeByte_spec wf write
+    obtain ⟨wf1, next1, size1, read1, mark1, tag1⟩ := Mem.writeByte_spec wf write
     have tail := ih (i + 1) wf1 (by omega) (by omega) h (fun hi' ha => by
       subst ha
       have none : ∀ c j, ¬(c = b ∧ ofs + (i + 1) ≤ j ∧ j < ofs + w) := by omega
       exact ⟨wf1, rfl, fun _ => rfl, fun c j => (ite_eq_right (none c j)).symm,
-        fun c j => (ite_eq_right (none c j)).symm⟩)
-    obtain ⟨wf2, next2, size2, read2, mark2⟩ := tail
-    refine ⟨wf2, next2.trans next1, fun c => (size2 c).trans (size1 c), fun c j => ?_, fun c j => ?_⟩
+        fun c j => (ite_eq_right (none c j)).symm, fun c j => (ite_eq_right (none c j)).symm⟩)
+    obtain ⟨wf2, next2, size2, read2, mark2, tag2⟩ := tail
+    refine ⟨wf2, next2.trans next1, fun c => (size2 c).trans (size1 c),
+      fun c j => ?_, fun c j => ?_, fun c j => ?_⟩
     · rw [read2, read1]
       by_cases here : c = b ∧ j = ofs + i
       · obtain ⟨rfl, rfl⟩ := here
@@ -170,26 +186,28 @@ private theorem Mem.store_go {b ofs w v : Nat} {p : Bool} (fuel i : Nat) {acc m'
         simp [byteOf]
       · rw [ite_eq_right here]
         exact ite_congr (propext (by omega)) (fun _ => rfl) (fun _ => rfl)
-    · rw [mark2, mark1]
+    all_goals
+      first | rw [mark2, mark1] | rw [tag2, tag1]
       by_cases here : c = b ∧ j = ofs + i
       · obtain ⟨rfl, rfl⟩ := here
         rw [ite_eq_right (by omega), ite_eq_left ⟨rfl, rfl⟩, ite_eq_left ⟨rfl, by omega, by omega⟩]
       · rw [ite_eq_right here]
         exact ite_congr (propext (by omega)) (fun _ => rfl) (fun _ => rfl)
 
-/-- The complete effect of one store on allocations, bytes and marks. -/
-theorem Mem.storeLE_spec {m m' : Mem} {b ofs w v : Nat} {p : Bool} (wf : m.Wf)
-    (h : m.storeLE b ofs w v p = some m') :
+/-- The complete effect of one store on allocations, bytes, poison and pointer origins. -/
+theorem Mem.storeLE_spec {m m' : Mem} {b ofs w v : Nat} {p : Bool} {tag : Origin} (wf : m.Wf)
+    (h : m.storeLE b ofs w v p tag = some m') :
     m'.Wf ∧ m'.next = m.next ∧ (∀ c, m'.size c = m.size c) ∧
     (∀ c j, m'.readByte c j = if c = b ∧ ofs ≤ j ∧ j < ofs + w
       then some (byteOf v (j - ofs)) else m.readByte c j) ∧
-    (∀ c j, m'.marked c j = if c = b ∧ ofs ≤ j ∧ j < ofs + w then p else m.marked c j) :=
+    (∀ c j, m'.marked c j = if c = b ∧ ofs ≤ j ∧ j < ofs + w then p else m.marked c j) ∧
+    (∀ c j, m'.origin c j = if c = b ∧ ofs ≤ j ∧ j < ofs + w then some tag else m.origin c j) :=
   Mem.store_go (w + 1) 0 wf (Nat.zero_le _) (by omega) h
 
 private theorem Mem.store_go_some {b ofs w v : Nat} {p : Bool} (fuel i : Nat) {acc : Mem}
     (wf : acc.Wf) (le : i ≤ w) (enough : w - i ≤ fuel)
     (inside : ∀ k, i ≤ k → k < w → ofs + k < acc.size b) :
-    ∃ m', Mem.storeLE.go b ofs w v p fuel i acc = some m' := by
+    ∃ m', Mem.storeLE.go b ofs w v p none fuel i acc = some m' := by
   induction fuel generalizing i acc with
   | zero =>
     have hi : i = w := by omega
@@ -267,8 +285,8 @@ private theorem assemble_bytes (v n i : Nat) :
     rw [ih (i + 1), show i + 1 + n = i + (n + 1) by omega]
 
 /-- Reading back a store returns the stored value at the access width. -/
-theorem Mem.loadLE_storeLE_same {m m' : Mem} {b ofs w v : Nat} {p : Bool} (wf : m.Wf)
-    (h : m.storeLE b ofs w v p = some m') : m'.loadLE b ofs w = some (v % 2 ^ (8 * w)) := by
+theorem Mem.loadLE_storeLE_same {m m' : Mem} {b ofs w v : Nat} {p : Bool} {tag : Origin} (wf : m.Wf)
+    (h : m.storeLE b ofs w v p tag = some m') : m'.loadLE b ofs w = some (v % 2 ^ (8 * w)) := by
   have read := (Mem.storeLE_spec wf h).2.2.2.1
   have bytes : assemble (fun k => m'.readByte b (ofs + k)) 0 w 0 =
       assemble (fun k => some (byteOf v k)) 0 w 0 :=
@@ -279,8 +297,8 @@ theorem Mem.loadLE_storeLE_same {m m' : Mem} {b ofs w v : Nat} {p : Bool} (wf : 
   rw [Mem.load_eq, bytes, whole]
 
 /-- A store leaves loads from separate ranges unchanged, including failed ones. -/
-theorem Mem.loadLE_storeLE_apart {m m' : Mem} {b ofs n b' ofs' k v : Nat} {p : Bool} (wf : m.Wf)
-    (apart : Apart b ofs n b' ofs' k) (h : m.storeLE b ofs n v p = some m') :
+theorem Mem.loadLE_storeLE_apart {m m' : Mem} {b ofs n b' ofs' k v : Nat} {p : Bool} {tag : Origin} (wf : m.Wf)
+    (apart : Apart b ofs n b' ofs' k) (h : m.storeLE b ofs n v p tag = some m') :
     m'.loadLE b' ofs' k = m.loadLE b' ofs' k := by
   refine Mem.loadLE_congr (fun j lt => ?_)
   rw [(Mem.storeLE_spec wf h).2.2.2.1, ite_eq_right]
@@ -306,9 +324,9 @@ theorem Mem.hasPoison_iff (m : Mem) (b ofs w : Nat) :
     · rintro ⟨k, lt, h⟩
       exact ⟨k, by simp [lt, h]⟩
 
-theorem Mem.hasPoison_storeLE_same {m m' : Mem} {b ofs w v : Nat} {p : Bool} (wf : m.Wf)
-    (width : 0 < w) (h : m.storeLE b ofs w v p = some m') : m'.hasPoison b ofs w = p := by
-  have mark := (Mem.storeLE_spec wf h).2.2.2.2
+theorem Mem.hasPoison_storeLE_same {m m' : Mem} {b ofs w v : Nat} {p : Bool} {tag : Origin} (wf : m.Wf)
+    (width : 0 < w) (h : m.storeLE b ofs w v p tag = some m') : m'.hasPoison b ofs w = p := by
+  have mark := (Mem.storeLE_spec wf h).2.2.2.2.1
   have inside : ∀ k, k < w → m'.marked b (ofs + k) = p := fun k lt => by
     rw [mark, ite_eq_left ⟨rfl, by omega, by omega⟩]
   apply Bool.eq_iff_iff.mpr
@@ -318,11 +336,11 @@ theorem Mem.hasPoison_storeLE_same {m m' : Mem} {b ofs w v : Nat} {p : Bool} (wf
     exact inside k lt ▸ set
   · exact fun hp => ⟨0, width, (inside 0 width).trans hp⟩
 
-theorem Mem.hasPoison_storeLE_apart {m m' : Mem} {b ofs n b' ofs' k v : Nat} {p : Bool} (wf : m.Wf)
-    (apart : Apart b ofs n b' ofs' k) (h : m.storeLE b ofs n v p = some m') :
+theorem Mem.hasPoison_storeLE_apart {m m' : Mem} {b ofs n b' ofs' k v : Nat} {p : Bool} {tag : Origin} (wf : m.Wf)
+    (apart : Apart b ofs n b' ofs' k) (h : m.storeLE b ofs n v p tag = some m') :
     m'.hasPoison b' ofs' k = m.hasPoison b' ofs' k := by
   have same : ∀ j, j < k → m'.marked b' (ofs' + j) = m.marked b' (ofs' + j) := fun j lt => by
-    rw [(Mem.storeLE_spec wf h).2.2.2.2, ite_eq_right]
+    rw [(Mem.storeLE_spec wf h).2.2.2.2.1, ite_eq_right]
     unfold Apart at apart
     rintro ⟨rfl, lo, hi⟩
     omega
@@ -334,7 +352,7 @@ theorem Mem.hasPoison_storeLE_apart {m m' : Mem} {b ofs n b' ofs' k v : Nat} {p 
 
 theorem Mem.alloc_block (m : Mem) (n c : Nat) :
     (m.alloc n).1.block? c = if c = m.next then
-      some ⟨List.replicate n 0, List.replicate n false, List.replicate n false⟩
+      some ⟨List.replicate n 0, List.replicate n false, List.replicate n false, List.replicate n none⟩
     else m.block? c := by
   by_cases h : c = m.next
   · simp [Mem.alloc, Mem.block?, h]
@@ -344,8 +362,8 @@ theorem Mem.alloc_wf {m : Mem} (wf : m.Wf) (n : Nat) : (m.alloc n).1.Wf := by
   intro x hx
   rcases List.mem_cons.mp hx with rfl | old
   · simp [Mem.alloc]
-  · obtain ⟨a, b, c⟩ := wf x old
-    exact ⟨a, b, Nat.lt_succ_of_lt c⟩
+  · obtain ⟨a, b, c, d⟩ := wf x old
+    exact ⟨a, b, c, Nat.lt_succ_of_lt d⟩
 
 theorem Mem.alloc_size (m : Mem) (n c : Nat) :
     (m.alloc n).1.size c = if c = m.next then n else m.size c := by
@@ -453,7 +471,7 @@ theorem runBlock_wf {r t : Rt} {blk term} (wf : r.mem.Wf) (h : runBlock r blk = 
 theorem store_writes {r t : Rt} {name elem ptr value align p}
     (addr : evalVal r 64 ptr = some p)
     (store : applyInstr r name (.store elem ptr value align) = some t) :
-    ∃ v q mem, r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) v q = some mem ∧
+    ∃ v q tag mem, r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) v q tag = some mem ∧
       t = { r with mem } := by
   simp only [applyInstr, addr, Option.bind_eq_bind, Option.bind_some,
     Option.bind_eq_some_iff] at store
@@ -461,16 +479,46 @@ theorem store_writes {r t : Rt} {name elem ptr value align p}
   cases x <;> simp only [Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at h
   all_goals
     obtain ⟨mem, write, rfl⟩ := h
-    exact ⟨_, _, mem, write, rfl⟩
+    exact ⟨_, _, _, mem, write, rfl⟩
 
-/-- Reading through the written pointer returns the value at the type width. -/
+theorem Mem.rangeOrigin_storeLE_same {m m' : Mem} {b ofs w v p tag} (wf : m.Wf)
+    (h : m.storeLE b ofs w v p tag = some m') :
+    m'.rangeOrigin b ofs w = some (if 0 < w then tag else none) := by
+  have all : ∀ i, i < w → m'.origin b (ofs + i) = some tag := by
+    intro i lt
+    rw [(Mem.storeLE_spec wf h).2.2.2.2.2, ite_eq_left ⟨rfl, by omega, by omega⟩]
+  by_cases width : 0 < w
+  · have first := all 0 width
+    simp only [Nat.add_zero] at first
+    simpa [Mem.rangeOrigin, width, first, List.all_eq_true] using all
+  · have zero : w = 0 := by omega
+    simp [zero, Mem.rangeOrigin]
+
+theorem Mem.rangeOrigin_storeLE_apart {m m' : Mem} {b ofs n b' ofs' k v p tag} (wf : m.Wf)
+    (apart : Apart b ofs n b' ofs' k) (h : m.storeLE b ofs n v p tag = some m') :
+    m'.rangeOrigin b' ofs' k = m.rangeOrigin b' ofs' k := by
+  have same : ∀ i, i < k → m'.origin b' (ofs' + i) = m.origin b' (ofs' + i) := by
+    intro i lt
+    rw [(Mem.storeLE_spec wf h).2.2.2.2.2, ite_eq_right]
+    unfold Apart at apart
+    omega
+  by_cases width : 0 < k
+  · have first := same 0 width
+    simp only [Nat.add_zero] at first
+    simp +contextual [Mem.rangeOrigin, width, first, List.all_eq_true, same]
+  · have zero : k = 0 := by omega
+    simp [zero, Mem.rangeOrigin]
+
+/-- Integers are masked to the type width. Pointers retain both components. -/
 theorem load_after_store {r t : Rt} {name name' elem ptr ptr' value align align' p x}
     (wf : r.mem.Wf) (fits : elem.bits ≤ 8 * typeSize elem)
     (addr : evalVal r 64 ptr = some p) (data : evalScalar r elem.bits value = some (.word x))
     (same : evalVal t 64 ptr' = some p)
     (store : applyInstr r name (.store elem ptr value align) = some t) :
     applyInstr t name' (.load elem ptr' align') =
-      some (t.bindResult name' (.word (maskU elem.bits x))) := by
+      some (t.bindResult name' (.word (match elem with
+        | .ptr => x
+        | _ => maskU elem.bits x))) := by
   simp only [applyInstr, addr, data, Option.bind_eq_bind, Option.bind_some,
     Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at store
   obtain ⟨mem, write, rfl⟩ := store
@@ -483,7 +531,23 @@ theorem load_after_store {r t : Rt} {name name' elem ptr ptr' value align align'
       omega
   have mask : maskU elem.bits (x % 2 ^ (8 * typeSize elem)) = maskU elem.bits x :=
     Nat.mod_mod_of_dvd x (Nat.pow_dvd_pow 2 fits)
-  simp [applyInstr, same, loaded, clean, mask]
+  have origin := Mem.rangeOrigin_storeLE_same wf write
+  cases elem with
+  | ptr =>
+    have width : 0 < typeSize .ptr := by decide
+    by_cases raw : blockOf x = 0
+    · have small : maskU Ty.ptr.bits x = x := by
+        have eq := Nat.div_add_mod' x (2 ^ 64)
+        unfold blockOf at raw
+        rw [raw, Nat.zero_mul, Nat.zero_add] at eq
+        exact eq
+      simp [applyInstr, same, Mem.loadScalar, loaded, clean, origin, width, storeOrigin,
+        raw, mask, small]
+    · have restore : ptrOf (blockOf x) (x % 2 ^ (8 * typeSize .ptr)) = x :=
+        Nat.div_add_mod' x (2 ^ 64)
+      simp [applyInstr, same, Mem.loadScalar, loaded, clean, origin, width, storeOrigin,
+        raw, restore]
+  | _ => simp [applyInstr, same, Mem.loadScalar, loaded, clean, origin, storeOrigin, mask]
 
 /-- A stored deferred failure is observed by the next overlapping load. -/
 theorem load_after_poison {r t : Rt} {name name' elem ptr ptr' value align align' p}
@@ -495,7 +559,7 @@ theorem load_after_poison {r t : Rt} {name name' elem ptr ptr' value align align
   simp only [applyInstr, addr, data, Option.bind_eq_bind, Option.bind_some,
     Option.bind_eq_some_iff, Option.pure_def, Option.some.injEq] at store
   obtain ⟨mem, write, rfl⟩ := store
-  simp [applyInstr, same, Mem.loadLE_storeLE_same wf write,
+  simp [applyInstr, same, Mem.loadScalar, Mem.loadLE_storeLE_same wf write,
     Mem.hasPoison_storeLE_same wf width write]
 
 /-- A separate load observes the same scalar before and after a store. -/
@@ -505,13 +569,16 @@ theorem load_across_store {r t : Rt} {name name' elem elem' ptr ptr' value align
     (store : applyInstr r name (.store elem ptr value align) = some t) :
     applyInstr t name' (.load elem' ptr' align') =
       (applyInstr r name' (.load elem' ptr' align')).map fun u => { u with mem := t.mem } := by
-  obtain ⟨v, m, mem, write, rfl⟩ := store_writes addr store
+  obtain ⟨v, m, tag, mem, write, rfl⟩ := store_writes addr store
   have other' : evalVal { r with mem } 64 ptr' = some q := by
     rw [← other]
     cases ptr' <;> rfl
-  simp only [applyInstr, other, other', Option.bind_eq_bind, Option.bind_some,
-    Mem.loadLE_storeLE_apart wf apart write, Mem.hasPoison_storeLE_apart wf apart write]
-  cases r.mem.loadLE (blockOf q) (ofsOf q) (typeSize elem') with
+  have preserved : mem.loadScalar (blockOf q) (ofsOf q) elem' =
+      r.mem.loadScalar (blockOf q) (ofsOf q) elem' := by
+    simp only [Mem.loadScalar, Mem.loadLE_storeLE_apart wf apart write,
+      Mem.hasPoison_storeLE_apart wf apart write, Mem.rangeOrigin_storeLE_apart wf apart write]
+  simp only [applyInstr, other, other', Option.bind_eq_bind, Option.bind_some, preserved]
+  cases r.mem.loadScalar (blockOf q) (ofsOf q) elem' with
   | none => rfl
   | some loaded => cases name' <;> rfl
 

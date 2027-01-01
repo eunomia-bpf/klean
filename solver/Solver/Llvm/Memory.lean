@@ -9,12 +9,17 @@ masked to their declared width; out-of-bounds accesses return `none`.
 -/
 namespace Klean.Llvm
 
+/-- A symbolic pointer occupies ordinary offset bytes. Each byte also
+records the start of the store and the allocation it points into. -/
+abbrev Origin := Option (Nat × Nat)
+
 structure Data where
   bytes : List UInt8 := []
   /-- One bit per byte: `true` once the byte has been written.  Fresh
   allocations start uninitialised so loads from them are detected. -/
   init : List Bool := []
   poison : List Bool := []
+  origins : List Origin := []
   deriving Repr, Inhabited, BEq
 
 structure Mem where
@@ -27,7 +32,8 @@ def Mem.empty : Mem := ⟨1, []⟩
 /-- Allocate a fresh block of `size` bytes (all uninitialised). -/
 def Mem.alloc (m : Mem) (size : Nat) : Mem × Nat :=
   let b := m.next
-  let d : Data := ⟨List.replicate size 0, List.replicate size false, List.replicate size false⟩
+  let d : Data := ⟨List.replicate size 0, List.replicate size false, List.replicate size false,
+    List.replicate size none⟩
   let m' : Mem := { m with next := m.next + 1, blocks := (b, d) :: m.blocks }
   (m', b)
 
@@ -50,8 +56,21 @@ def Mem.readByte (m : Mem) (b ofs : Nat) : Option UInt8 :=
   | some blk =>
       if blk.init[ofs]? == some true then blk.bytes[ofs]? else none
 
+/-- Missing metadata is distinct from an ordinary byte with no tag. -/
+def Mem.origin (m : Mem) (b ofs : Nat) : Option Origin :=
+  match m.block? b with
+  | some blk => blk.origins[ofs]?
+  | none => none
+
+/-- Reject partial overwrites and reads spanning different pointer slots.
+An empty range carries no allocation identity. -/
+def Mem.rangeOrigin (m : Mem) (b ofs w : Nat) : Option Origin :=
+  let tag := if 0 < w then m.origin b ofs else some none
+  if (List.range w).all (fun i => m.origin b (ofs + i) == tag) then tag else none
+
 /-- Write a byte (marking it initialised); `none` if out of bounds. -/
-def Mem.writeByte (m : Mem) (b ofs : Nat) (v : UInt8) (poison := false) : Option Mem :=
+def Mem.writeByte (m : Mem) (b ofs : Nat) (v : UInt8) (poison := false)
+    (tag : Origin := none) : Option Mem :=
   match m.block? b with
   | none => none
   | some blk =>
@@ -60,8 +79,8 @@ def Mem.writeByte (m : Mem) (b ofs : Nat) (v : UInt8) (poison := false) : Option
       | some _ =>
           let bytes := blk.bytes.set ofs v
           let init := blk.init.set ofs true
-          some { m with blocks := m.blocks.map (fun x =>
-            if x.1 == b then (b, { bytes, init, poison := blk.poison.set ofs poison }) else x) }
+          let d : Data := ⟨bytes, init, blk.poison.set ofs poison, blk.origins.set ofs tag⟩
+          some { m with blocks := m.blocks.map (fun x => if x.1 == b then (b, d) else x) }
 
 /-- Little-endian load of `w` bytes; `fuel` bounds the loop.
 Uninitialised or out-of-bounds bytes give `none`. -/
@@ -78,7 +97,8 @@ def Mem.loadLE (m : Mem) (b ofs w : Nat) : Option Nat :=
   go (w + 1) 0 0
 
 /-- Little-endian store of the low `w` bytes of `v`. -/
-def Mem.storeLE (m : Mem) (b ofs w : Nat) (v : Nat) (poison := false) : Option Mem :=
+def Mem.storeLE (m : Mem) (b ofs w : Nat) (v : Nat) (poison := false)
+    (tag : Origin := none) : Option Mem :=
   let rec go (fuel i : Nat) (acc : Mem) : Option Mem :=
     match fuel with
     | 0 => if i = w then some acc else none
@@ -86,7 +106,7 @@ def Mem.storeLE (m : Mem) (b ofs w : Nat) (v : Nat) (poison := false) : Option M
         if i = w then some acc
         else
           let byte : UInt8 := UInt8.ofNat ((v / 2 ^ (8 * i)) % 256)
-          match acc.writeByte b (ofs + i) byte poison with
+          match acc.writeByte b (ofs + i) byte poison tag with
           | none => none
           | some acc' => go fuel' (i + 1) acc'
   go (w + 1) 0 m

@@ -641,6 +641,8 @@ open Lean
     ``Klean.Llvm.Mem.lt_next,
     ``Klean.Llvm.applyInstr_wf,
     ``Klean.Llvm.runBlock_wf,
+    ``Klean.Llvm.Mem.rangeOrigin_storeLE_same,
+    ``Klean.Llvm.Mem.rangeOrigin_storeLE_apart,
     ``Klean.Llvm.store_writes,
     ``Klean.Llvm.load_after_store,
     ``Klean.Llvm.load_after_poison,

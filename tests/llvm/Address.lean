@@ -25,7 +25,7 @@ private theorem in_range (n k : Nat) (lt : k < n) (fits : 4 * n < 2 ^ 63) :
   have size : typeSize (.i 32) = 4 := by decide
   have h := defined (m := memory n) (elem := .i 32) (base := array) (r := state n k)
     (steps := element) (blk := ⟨List.replicate (4 * n) 0, List.replicate (4 * n) false,
-      List.replicate (4 * n) false⟩) (d := (k : Int) * 4) (n := 4 * k)
+      List.replicate (4 * n) false, List.replicate (4 * n) none⟩) (d := (k : Int) * 4) (n := 4 * k)
     (by rw [element, path_element, index n k (by omega), size]; rfl)
     (by rw [block]; decide) (by rw [block]; rfl) (by rw [offset]; omega)
     (by rw [List.length_replicate]; omega) (by omega)

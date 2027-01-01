@@ -28,6 +28,7 @@ import trailing_zeros
 import unsigned_saturation
 import signed_saturation
 import scaling
+import overflow_pair
 
 
 def loop_bounds():
@@ -436,3 +437,4 @@ if __name__ == "__main__":
     pointers()
     choices()
     calls()
+    overflow_pair.main()

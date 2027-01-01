@@ -470,10 +470,26 @@ def guard_bounds(test, selector, env):
 
 def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
     env = snapshot.copy()
+    # A checked pair lives outside the scalar environment, only through
+    # consecutive projections in this block. Raw extracts emit Instr.extram.
+    pair = None
     for ins in body[:-1]:
         name = ins.get("result")
+        value = None
+        if ins["op"] == "extractvalue" and "idx" in ins:
+            if pair and ins["v"] == pair[0] and ins["idx"] in (0, 1):
+                value = Span(0, (1 << pair[1]) - 1 if ins["idx"] == 0 else 1)
+        else:
+            pair = None
+            if ins["op"] == "call" and "checked" in ins:
+                width = int(ins["checked"][2])
+                args = ins["args"]
+                if (name and width > 0 and len(args) == 2 and
+                        all(read(env, arg, width) is not None for arg in args)):
+                    pair = (name, width)
+            elif name:
+                value = evaluate(ins, env, snapshot, pred, slot, calls)
         if name:
-            value = evaluate(ins, env, snapshot, pred, slot, calls)
             if value is None:
                 env.pop(name, None)
             else:
@@ -503,7 +519,8 @@ def live_inputs(blocks):
     for label, body in blocks.items():
         for ins in body:
             uses = [ins.get(k) for k in ("lhs", "rhs", "v", "base", "cond")]
-            if ins["op"] == "call" and (TOTAL_INTRINSIC.fullmatch(ins["callee"] or "") or
+            if ins["op"] == "call" and ("checked" in ins or
+                                        TOTAL_INTRINSIC.fullmatch(ins["callee"] or "") or
                                         ZERO_COUNT.fullmatch(ins["callee"] or "")):
                 uses.extend(ins["args"])
             if ins["op"] == "select":

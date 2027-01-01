@@ -382,16 +382,32 @@ def successors(term):
     return [l.lstrip("%") for l in names + [l for _, l in term.get("cases", [])]]
 
 
+def signed_guard(s, width, cut, below):
+    """Intersect in each sign half before joining in unsigned order."""
+    sign = 1 << (width - 1)
+    pieces = []
+    for lo, stop, boundary in ((s.lo, min(sign, s.hi + 1), cut),
+                               (max(sign, s.lo), s.hi + 1, cut + (1 << width))):
+        if below:
+            stop = min(stop, boundary)
+        else:
+            lo = max(lo, boundary)
+        if lo < stop:
+            pieces.append(Span(lo, stop - 1))
+    return Span(pieces[0].lo, pieces[-1].hi) if pieces else s
+
+
 def guard_bounds(test, selector, env):
     """Refine the compared register only when its full word fits the comparison."""
     pred = test.get("pred")
-    if (pred not in ("eq", "ne", "ult", "ule", "ugt", "uge") or test["result"] != selector
-            or not test["ty"].startswith("i")):
+    if (pred not in ("eq", "ne", "ult", "ule", "ugt", "uge", "slt", "sle", "sgt", "sge")
+            or test["result"] != selector or not test["ty"].startswith("i")):
         return None
     reg, literal = test["lhs"], test["rhs"]
     if not reg.startswith("%"):
         reg, literal = literal, reg
-        pred = {"ult": "ugt", "ule": "uge", "ugt": "ult", "uge": "ule"}.get(pred, pred)
+        if pred not in ("eq", "ne"):
+            pred = pred[0] + {"lt": "gt", "le": "ge", "gt": "lt", "ge": "le"}[pred[1:]]
     literal = {"true": "1", "false": "0"}.get(literal, literal)
     if reg == selector or reg not in env or not literal.lstrip("-").isdigit():
         return None
@@ -410,10 +426,16 @@ def guard_bounds(test, selector, env):
             other = Span(s.lo, s.hi - 1)
         return (reg, same, other) if pred == "eq" else (reg, other, same)
     # First value on the high side, possibly one past the maximum.
-    cut = k + (pred in ("ule", "ugt"))
-    low = Span(s.lo, max(s.lo, min(s.hi, cut - 1)))
-    high = Span(min(s.hi, max(s.lo, cut)), s.hi)
-    return (reg, low, high) if pred in ("ult", "ule") else (reg, high, low)
+    cut = k + (pred[1:] in ("le", "gt"))
+    if pred.startswith("s"):
+        if k >= 1 << (w - 1):
+            cut -= 1 << w
+        low = signed_guard(s, w, cut, True)
+        high = signed_guard(s, w, cut, False)
+    else:
+        low = Span(s.lo, max(s.lo, min(s.hi, cut - 1)))
+        high = Span(min(s.hi, max(s.lo, cut)), s.hi)
+    return (reg, low, high) if pred[1:] in ("lt", "le") else (reg, high, low)
 
 
 def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):

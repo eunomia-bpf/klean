@@ -14,6 +14,7 @@ import equality_guard
 import funnel
 import leading_zeros
 import guard_bounds
+import signed_guard
 import population
 import signed_remainder
 import reversal
@@ -413,6 +414,7 @@ if __name__ == "__main__":
     funnel.main()
     leading_zeros.main()
     guard_bounds.main()
+    signed_guard.main()
     population.main()
     signed_remainder.main()
     reversal.main()

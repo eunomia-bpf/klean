@@ -32,6 +32,7 @@ inline assembly inventories.
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
+| [Function address in a register and entry decode](#function-addresses-moved-into-registers), linked MOV sites | 10,595 | 845 | 845 | 845 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
@@ -294,6 +295,26 @@ that no caller uses. The proof starts at the selected entry and covers
 sequential execution at link-time addresses. It establishes neither the
 dispatching call site nor runtime relocation, patching, hardware branch
 tracking, successful return or boot reachability.
+
+### Function addresses moved into registers
+
+`linked.py --addresses` takes MOVABS and sign-extending MOV instructions
+whose immediate names executable file-backed bytes. It finds 10,595 sites
+in the minimal executable. Of these, 7,621 name an address that is not a
+sized function entry. Another 2,129 sit in `.init.text` or `.exit.text`,
+which this file maps without execute permission.
+
+For **845 sites naming 509 distinct entries**, Lean checks the function
+symbol, the instruction bytes and the first instruction at the entry against
+the same loaded image. The [MOV proof](../solver/Solver/EndToEnd/LinkedAddress.lean)
+shows that the only step from the site leaves the entry address in the
+register and preserves memory, and that fetching through the register yields
+bytes that decode. The counts are instruction sites. They are neither call
+sites nor whole functions.
+
+The claim assumes that execution is at the site. It does not show that the
+site is reached, that the register is later used as a call target, or that
+the entry instruction executes. Relocation and runtime patching are outside it.
 
 ### Instruction fetch from physical memory
 

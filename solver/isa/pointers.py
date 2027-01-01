@@ -9,6 +9,7 @@ import sys
 
 ROOT = Path(__file__).resolve().parents[2]
 LANDING = bytes.fromhex("f30f1efa")
+GPRS = "rax rcx rdx rbx rsp rbp rsi rdi r8 r9 r10 r11 r12 r13 r14 r15".split()
 
 
 def inventory(raw, entries):
@@ -195,4 +196,121 @@ def replay(elf, work, ranges, blocks, digest):
                 with_body=sum(len(r["widths"]) > 2 for r in full),
                 exits=Counter(r["exit"] for r in full), batches=batches,
                 proof_sha256=sha256(code.encode()).hexdigest(),
+                receipts_sha256=sha256(ledger.read_bytes()).hexdigest())
+
+
+def address_move(code):
+    """MOVABS, or the sign-extending MOV, into a 64-bit register. Proposal only."""
+    if not code or code[0] not in (0x48, 0x49):
+        return None
+    if len(code) == 10 and 0xb8 <= code[1] <= 0xbf:
+        low, value = code[1] - 0xb8, int.from_bytes(code[2:], "little")
+    elif len(code) == 7 and code[1] == 0xc7 and 0xc0 <= code[2] <= 0xc7:
+        low = code[2] - 0xc0
+        value = int.from_bytes(code[3:], "little", signed=True) % 2**64
+    else:
+        return None
+    return GPRS[low + 8 * (code[0] & 1)], value
+
+
+def decodable(work, windows):
+    """Ask the decoder which proposed entry instructions it accepts."""
+    windows = sorted(windows)
+    if not windows:
+        return set()
+    query = work / "Entries.lean"
+    items = ",\n".join(str(list(w)) for w in windows)
+    query.write_text("import Solver.Binary.Decode\nset_option maxRecDepth 100000\n"
+                     f"def windows : Array (List UInt8) := #[\n{items}]\n"
+                     "#eval IO.println (String.ofList (windows.toList.map fun w =>\n"
+                     "  if (Solver.Binary.decode w).isSome then '1' else '0'))\n")
+    out = subprocess.check_output(["lake", "env", "lean", query], cwd=ROOT, text=True).strip()
+    if len(out) != len(windows) or set(out) - {"0", "1"}:
+        raise ValueError("invalid entry decode reply")
+    return {w for w, bit in zip(windows, out) if bit == "1"}
+
+
+def replay_addresses(elf, work, ranges, insns, digest):
+    raw = elf.read_bytes()
+    if sha256(raw).hexdigest() != digest:
+        raise ValueError("ELF changed before address replay")
+    entries = defaultdict(set)
+    for (pc, _), names in ranges.items():
+        entries[pc].update(names)
+    _, symbols = inventory(raw, {})
+    extents = {}
+    for pc, extent in sorted(symbols):
+        extents.setdefault(pc, extent)
+    loads, lines = load_map(raw, elf)
+    proposals, missed = [], Counter()
+    for site, code in sorted(insns.items()):
+        move = address_move(code)
+        if not move:
+            continue
+        reg, pc = move
+        target = locate(loads, pc, 1)
+        if not target or not target[2] & 1:
+            continue  # Not a code address in this file.
+        source = locate(loads, site, len(code))
+        first = insns.get(pc)
+        if not source or raw[source[1]:source[1]+len(code)] != code:
+            missed["unbacked_site"] += 1
+        elif not source[2] & 1:
+            missed["site_not_executable"] += 1
+        elif pc not in entries or pc not in extents:
+            missed["no_sized_function_entry"] += 1
+        elif (not first or len(first) > extents[pc] or not (text := locate(loads, pc, len(first)))
+              or raw[text[1]:text[1]+len(first)] != first):
+            missed["no_entry_instruction"] += 1
+        else:
+            table, symbol = symbols[pc, extents[pc]]
+            row = dict(site=hex(site), bytes=code.hex(), reg=reg, pc=hex(pc), first=first.hex(),
+                       table=table, symbol=symbol, extent=extents[pc],
+                       symbols=sorted(entries[pc]), residual=[])
+            proposals.append((source[0], text[0], row))
+    accepted = decodable(work, {bytes.fromhex(r["first"]) for _, _, r in proposals})
+    groups = defaultdict(list)
+    for source, text, row in proposals:
+        if bytes.fromhex(row["first"]) in accepted:
+            groups[source, text].append(row)
+        else:
+            missed["undecoded_entry"] += 1
+    proof = work / "Addresses.lean"
+    receipts = []
+    batches = 0
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedAddress", "import Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedAddress",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 8192", *lines, sep="\n", file=out)
+        for (s, t), rows in sorted(groups.items()):
+            for j in range(0, len(rows), 32):
+                part = rows[j:j+32]
+                name = f"address{batches}"
+                vals = ",\n  ".join(
+                    f"⟨{int(r['site'], 16)}, {list(bytes.fromhex(r['bytes']))}, .{r['reg']}, "
+                    f"{int(r['pc'], 16)}, {list(bytes.fromhex(r['first']))}, "
+                    f"{r['table']}, {r['symbol']}, {r['extent']}⟩" for r in part)
+                print(f"def rows{batches} : List Row := [\n  {vals}]",
+                      f"theorem {name} : ∀ r ∈ rows{batches}, Receipt binary image r :=",
+                      f"  batch parsed ok{s} mem{s} ok{t} mem{t} (by decide +kernel)",
+                      f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                      'throwError "address audit failed"', sep="\n", file=out)
+                receipts.extend(dict(r, theorem=name) for r in part)
+                batches += 1
+    code = proof.read_bytes()
+    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True, stdout=sys.stderr)
+    if proof.read_bytes() != code or elf.read_bytes() != raw:
+        raise ValueError("address replay input changed")
+    ledger = work / "addresses.jsonl"
+    ledger.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in receipts))
+    count = len(receipts)
+    return dict(property="The MOV leaves a function address in its register, keeps memory, and "
+                         "a decodable instruction is fetched through that value",
+                unit="distinct full-width immediate MOV address naming executable bytes",
+                tiers=dict(Extracted=count + missed.total(), LocallyCertified=count,
+                           ConditionallyMachineVerified=count, ClosedForProperty=count),
+                targets=len({r["pc"] for r in receipts}), missed=missed, batches=batches,
+                proof_sha256=sha256(code).hexdigest(),
                 receipts_sha256=sha256(ledger.read_bytes()).hexdigest())

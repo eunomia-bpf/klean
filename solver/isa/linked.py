@@ -210,6 +210,27 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
+def replay_addresses(elf, work):
+    elf, work = elf.resolve(), work.resolve()
+    work.mkdir(parents=True, exist_ok=False)
+    original = digest(elf)
+    ranges = inventory(elf)
+    insns = {}
+    with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
+        for line in proc.stdout:
+            cols = line.split("\t")
+            if len(cols) >= 3 and cols[0].endswith(":"):
+                insns[int(cols[0][:-1], 16)] = bytes.fromhex(cols[1])
+        if proc.wait():
+            raise ValueError("disassembly failed")
+    report = dict(elf_sha256=original, addresses=pointers.replay_addresses(
+        elf, work, ranges, insns, original))
+    if digest(elf) != original:
+        raise ValueError("ELF changed during address replay")
+    (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
 def replay(elf, work, *, ports_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
@@ -488,6 +509,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    focus = parser.add_mutually_exclusive_group()
+    focus.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    focus.add_argument("--addresses", action="store_true",
+                       help="only replay function addresses moved into registers")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay_addresses(args.elf, args.work_dir) if args.addresses else
+                     replay(args.elf, args.work_dir, ports_only=args.ports)))

@@ -45,6 +45,7 @@ import Solver.EndToEnd.BootRelocation
 import Solver.EndToEnd.Deadlock
 import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
+import Solver.EndToEnd.LinkedAddress
 import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
@@ -318,6 +319,8 @@ open Lean
     ``Solver.Machine.Image.Sealed.fetch_eq,
     ``Solver.Machine.Image.Protects.reachable,
     ``Solver.Machine.Image.parse_check,
+    ``Solver.EndToEnd.LinkedAddress.loads_exact,
+    ``Solver.EndToEnd.LinkedAddress.batch,
     ``Solver.EndToEnd.LinkedBlock.Action.frame,
     ``Solver.EndToEnd.LinkedBlock.decodeWith_exact,
     ``Solver.EndToEnd.LinkedBlock.checked_head,

@@ -218,8 +218,8 @@ def certificate(pairs, functions, rules, contracts=None):
     return "".join(pieces), verdicts, base + 5, base + 2
 
 
-def dirty_entries(fn, profile, fences):
-    """Compute a may-dirty fixpoint. Lean checks every edge on the typed body."""
+def handoff_table(fn, profile, fences):
+    """Propose reachable queue states. Lean checks both bodies by label."""
     blocks = fn["blocks"]
     cfg = summary.flow.cfg_of_fn(fn)
     outgoing = [[] for _ in blocks]
@@ -228,45 +228,36 @@ def dirty_entries(fn, profile, fences):
     drains = {"dmaWmb"}
     if profile != "device":
         drains.update(("mfence", "seqCst", "smpMb", "hwFence"))
-    # A last writer or draining barrier overrides the incoming state.
-    transfer = []
-    for _, block in blocks:
-        last = None
-        for ins in block:
+    pending = [(cfg["entry"], True)]
+    seen = set()
+    points = []
+    returning = False
+    while pending:
+        block, dirty = pending.pop()
+        if (block, dirty) in seen:
+            continue
+        seen.add((block, dirty))
+        label, body = blocks[block]
+        points.append(f"({json.dumps(label)}, {json.dumps(dirty)})")
+        for ins in body:
+            if ins["op"] == "ret":
+                returning = True
             if ins["op"] != "call":
                 continue
             tag = fences.get(ins["callee"])
             if tag is None:
-                last = True
+                dirty = True
             elif ins["args"]:
                 raise ValueError(f"{fn['name']}: handoff fence requires zero arguments")
             elif tag in drains:
-                last = False
-        transfer.append(last)
-    dirty = {0}
-    pending = list(range(len(blocks)))
-    while pending:
-        i = pending.pop()
-        if transfer[i] is False or (transfer[i] is None and i not in dirty):
-            continue
-        for dst in outgoing[i]:
-            if dst not in dirty:
-                dirty.add(dst)
-                pending.append(dst)
-    # Avoid a vacuous result for a loop with no path to a return.
-    reached = {0}
-    pending = [0]
-    while pending:
-        for dst in outgoing[pending.pop()]:
-            if dst not in reached:
-                reached.add(dst)
-                pending.append(dst)
-    if not any(src in reached for src, _ in cfg["actions"]):
+                dirty = False
+        pending.extend((dst, dirty) for dst in outgoing[block])
+    if not returning:
         raise ValueError(f"{fn['name']}: no reachable handoff return")
-    return [blocks[i][0] for i in sorted(dirty)]
+    return "[" + ", ".join(points) + "]"
 
 
-def handoff_certificate(spec, pairs, before, after, index):
+def handoff_certificate(spec, pairs, before, index):
     if not isinstance(spec, dict) or set(spec) - {"profile", "cpu", "fences"}:
         raise ValueError("invalid handoff table")
     profile, fences = spec.get("profile"), spec.get("fences")
@@ -288,11 +279,9 @@ def handoff_certificate(spec, pairs, before, after, index):
         raise ValueError("expected direct handoff fence symbols with valid orders")
     rules = ", ".join(f"({json.dumps(sym)}, .{tag})" for sym, tag in sorted(fences.items()))
     chain = []
-    for left, right in pairs:
-        a = json.dumps(dirty_entries(before[left], profile, fences))
-        b = json.dumps(dirty_entries(after[right], profile, fences))
-        chain.append(f"Handoff.checked_cons (left := {a}) (right := {b}) "
-                     "(by decide +kernel) (by decide +kernel) <| ")
+    for left, _ in pairs:
+        table = handoff_table(before[left], profile, fences)
+        chain.append(f"Handoff.checked_cons (table := {table}) (by decide +kernel) <| ")
     proofs = ", ".join(f"cert_{i}" for i in range(4 * len(pairs), index))
     return (f"def policy : Handoff.Policy := {{ profile := {selected}, fences := [{rules}] }}\n"
             f"theorem cert_{index} : Handoff.Checked policy pairedBodies :=\n"
@@ -343,7 +332,7 @@ def main(argv=None):
         functions = [(before[a], after[b]) for a, b in pairs]
         code, verdicts, count, simulation = certificate(pairs, functions, rules, contracts)
         if handoff is not None:
-            code += handoff_certificate(handoff, pairs, before, after, count)
+            code += handoff_certificate(handoff, pairs, before, count)
             count += 3
         worlds = {}
         for section, patterns in io_specs.items():
@@ -419,7 +408,8 @@ def main(argv=None):
                                       "balanced local interrupts and projected trace through doorbell",
                                       "device frame and unchanged descriptor until DMA read"])
     if handoff is not None:
-        report["handoff"] = dict(handoff, property="drained-on-every-return")
+        report["handoff"] = dict(handoff, property="drained-on-every-return",
+                                 dispatch="per-block-including-nested-handlers")
         report["obligations"].extend(["fence implementations and per-CPU trace projection",
                                       "matched delivery, balanced nested callbacks and return"])
         if handoff["profile"] != "device":

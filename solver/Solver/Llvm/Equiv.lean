@@ -522,22 +522,31 @@ def successors : Term → List String
   | .switch _ d cs => d :: cs.map Case.target
   | _ => []
 
-/-- The certificate marks block entries which may inherit a dirty queue.
-Every edge is checked, including back edges. A return must clear the queue. -/
-def check (p : Policy) (f : Fn) (dirty : List String) : Bool :=
-  dirty.contains "entry" && f.blocks.all fun b =>
-    let out := (b.body.filterMap (effect p)).foldl (update p.profile) (dirty.contains b.label)
-    match b.term with
-    | .ret _ => !out
-    | .callbr .. => false
-    | term => !out || (successors term).all dirty.contains
+/-- Both versions share the same reachable block and queue states.
+A back edge may revisit a label with a different queue state. -/
+abbrev Table := List (String × Bool)
 
-inductive Walk (p : Policy) (f : Fn) : String → List Action → Prop where
-  | done (b : Block) (mem : b ∈ f.blocks) (ret : b.term = .ret val) :
-      Walk p f b.label (b.body.filterMap (effect p))
-  | next (b : Block) (mem : b ∈ f.blocks) (edge : dst ∈ successors b.term)
-      (rest : Walk p f dst xs) :
-      Walk p f b.label (b.body.filterMap (effect p) ++ xs)
+def closeBlock (p : Policy) (table : Table) (dirty : Bool) (b : Block) : Bool :=
+  let out := (b.body.filterMap (effect p)).foldl (update p.profile) dirty
+  match b.term with
+  | .ret _ => !out
+  | .callbr .. => false
+  | term => (successors term).all fun dst => decide ((dst, out) ∈ table)
+
+def check (p : Policy) (pair : Fn × Fn) (table : Table) : Bool :=
+  decide (("entry", true) ∈ table) && table.all fun point =>
+    [pair.1, pair.2].all fun f =>
+      match blockAt f point.1 with
+      | none => false
+      | some b => closeBlock p table point.2 b
+
+/-- Selection is local to each block, including after an interrupt. -/
+inductive Walk (p : Policy) (pair : Fn × Fn) : String → List Action → Prop where
+  | done {f : Fn} {b : Block} (side : f ∈ [pair.1, pair.2]) (atBlock : blockAt f lbl = some b)
+      (ret : b.term = .ret val) : Walk p pair lbl (b.body.filterMap (effect p))
+  | next {f : Fn} {b : Block} (side : f ∈ [pair.1, pair.2]) (atBlock : blockAt f lbl = some b)
+      (edge : dst ∈ successors b.term) (rest : Walk p pair dst xs) :
+      Walk p pair lbl (b.body.filterMap (effect p) ++ xs)
 
 private theorem monotone (p : Policy) (xs : List Action) {a b : Bool} (h : a ≤ b) :
     xs.foldl (update p.profile) a ≤ xs.foldl (update p.profile) b := by
@@ -549,56 +558,44 @@ private theorem monotone (p : Policy) (xs : List Action) {a b : Bool} (h : a ≤
     | write => exact Bool.le_refl _
     | fence o => by_cases dev : p.profile = .device <;> cases o <;> simp [update, dev, h]
 
-def Safe (p : Policy) (f : Fn) : Prop :=
-  ∀ xs, Walk p f "entry" xs → xs.foldl (update p.profile) true = false
+def Safe (p : Policy) (pair : Fn × Fn) : Prop :=
+  ∀ xs, Walk p pair "entry" xs → xs.foldl (update p.profile) true = false
 
-theorem check_sound {p f dirty} (ok : check p f dirty = true) : Safe p f := by
-  obtain ⟨entry, blocks⟩ := Bool.and_eq_true_iff.mp ok
-  have aux {label xs} (walk : Walk p f label xs) :
-      xs.foldl (update p.profile) (dirty.contains label) = false := by
-    induction walk with
-    | done b mem ret =>
-      have h := List.all_eq_true.mp blocks b mem
-      simpa [ret] using h
-    | @next dst xs b mem edge _ ih =>
-      have h := List.all_eq_true.mp blocks b mem
-      rw [List.foldl_append]
-      have le : (b.body.filterMap (effect p)).foldl (update p.profile)
-          (dirty.contains b.label) ≤ dirty.contains dst := by
-        cases out : (b.body.filterMap (effect p)).foldl (update p.profile) (dirty.contains b.label)
-        · exact Bool.false_le _
-        have all : (successors b.term).all dirty.contains = true := by
-          simp only [List.contains_eq_mem] at out
-          cases term : b.term <;> simp [term, out, successors] at h ⊢ <;> assumption
-        rw [List.all_eq_true.mp all dst edge]
-        exact Bool.le_refl _
-      have hm := monotone p xs le
-      rw [ih] at hm
-      exact Bool.eq_false_of_le_false hm
-  intro xs walk
-  simpa only [entry] using aux walk
+theorem walk_drained {p pair table lbl xs} (ok : check p pair table = true)
+    (walk : Walk p pair lbl xs) {dirty : Bool} (mem : (lbl, dirty) ∈ table) :
+    xs.foldl (update p.profile) dirty = false := by
+  have closed {label flag f b} (pt : (label, flag) ∈ table)
+      (side : f ∈ [pair.1, pair.2]) (atBlock : blockAt f label = some b) :
+      closeBlock p table flag b = true := by
+    have h := List.all_eq_true.mp (List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2
+      (label, flag) pt) f side
+    simpa [atBlock] using h
+  induction walk generalizing dirty with
+  | done side atBlock ret =>
+    simpa [closeBlock, ret] using closed mem side atBlock
+  | @next _ _ _ f b side atBlock edge _ ih =>
+    rw [List.foldl_append]
+    apply ih
+    have h := closed mem side atBlock
+    cases ht : b.term <;> simp [closeBlock, ht, successors, List.all_eq_true] at h edge ⊢ <;> grind
+
+theorem check_sound {p pair table} (ok : check p pair table = true) : Safe p pair :=
+  fun _ walk => walk_drained ok walk (of_decide_eq_true (Bool.and_eq_true_iff.mp ok).1)
 
 def Checked (p : Policy) (pairs : List (Fn × Fn)) : Prop :=
-  ∀ pair ∈ pairs, Safe p pair.1 ∧ Safe p pair.2
+  ∀ pair ∈ pairs, Safe p pair
 
-theorem Checked.safe {p pairs} (ok : Checked p pairs) {pair}
-    (mem : pair ∈ pairs) (version : Bool) :
-    Safe p (if version then pair.2 else pair.1) := by
-  cases version
-  · exact (ok pair mem).1
-  · exact (ok pair mem).2
-
-theorem checked_cons {p a b pairs left right}
-    (ha : check p a left = true) (hb : check p b right = true)
+theorem checked_cons {p a b pairs table}
+    (ok : check p (a,b) table = true)
     (tail : Checked p pairs) : Checked p ((a,b) :: pairs) := by
   intro pair mem
   rcases List.mem_cons.mp mem with rfl | rest
-  · exact ⟨check_sound ha, check_sound hb⟩
+  · exact check_sound ok
   · exact tail pair rest
 
 /-- Relate one projected path to its actual CPU-local effects. Calls may
-expand arbitrarily. An interrupt may interpose a complete invocation of
-either version at any cut, including after the final barrier. -/
+expand arbitrarily. An interrupt may interpose a complete mixed-version
+invocation at any cut, including after the final barrier. -/
 inductive Covers (p : Policy) (pairs : List (Fn × Fn)) :
     List Action → List Action → Prop where
   | nil : Covers p pairs [] []
@@ -606,8 +603,8 @@ inductive Covers (p : Policy) (pairs : List (Fn × Fn)) :
       Covers p pairs (.write :: xs) (chunk ++ ys)
   | fence (o : MemOrder) (tail : Covers p pairs xs ys) :
       Covers p pairs (.fence o :: xs) (.fence o :: ys)
-  | interrupt {pair : Fn × Fn} (member : pair ∈ pairs) (version : Bool)
-      (walk : Walk p (if version then pair.2 else pair.1) "entry" body)
+  | interrupt {pair : Fn × Fn} (member : pair ∈ pairs)
+      (walk : Walk p pair "entry" body)
       (inner : Covers p pairs body actual) (tail : Covers p pairs xs ys) :
       Covers p pairs xs (actual ++ ys)
 
@@ -622,11 +619,11 @@ theorem covers_sound {p pairs xs ys} (ok : Checked p pairs) (h : Covers p pairs 
   | fence o _ ih =>
     apply ih
     exact monotone p [.fence o] bound
-  | @interrupt body actual xs ys pair mem version walk _ _ inner tail =>
+  | @interrupt body actual xs ys pair mem walk _ _ inner tail =>
     rw [List.foldl_append]
     apply tail
     have clean := inner (Bool.le_true a)
-    rw [ok.safe mem version body walk] at clean
+    rw [ok pair mem body walk] at clean
     exact Bool.le_trans clean (Bool.false_le _)
 
 /-- Both ends of the interval belong to the same mixed execution.
@@ -639,23 +636,23 @@ def Returns (p : Policy) (pairs : List (Fn × Fn)) : Prop :=
     (AllAssumptionsHold residual →
       Interrupt.Frame ports (interleave ctx pairs false) ∧
       Memory.QueueFrame (P := Interrupt.platform Q) (m := p.profile) (interleave ctx pairs false)) →
-    ∀ {before start s t tr c v pair} {version : Bool} {body},
+    ∀ {before start s t tr c v pair body},
       (interleave ctx pairs true).step before (.vis (.irqDeliver c v)) start →
       Steps (interleave ctx pairs true) start tr s →
       tr.foldlM (Interrupt.track c) [] = some [] →
       (interleave ctx pairs true).step s (.vis (.irqReturn c v)) t →
-      pair ∈ pairs → Walk p (if version then pair.2 else pair.1) "entry" body →
+      pair ∈ pairs → Walk p pair "entry" body →
       Covers p pairs body (tr.filterMap (project c)) →
       ∀ x : PhysAddr, (p.profile ≠ .device → x ∉ start.memorySys.dirty c) →
         Lifecycle.Resumed (P := Q) (m := p.profile) before s t c v x
 
 theorem returns {p pairs} (ok : Checked p pairs) (refine : InterleavedRefinement pairs) :
     Returns p pairs := by
-  intro Q ctx ports residual holds old before start s t tr c v pair version body
+  intro Q ctx ports residual holds old before start s t tr c v pair body
     enter run balanced leave mem walk covers
   obtain ⟨controller, queues⟩ := old holds
   have bound := covers_sound ok covers (Bool.le_refl true)
-  rw [ok.safe mem version body walk] at bound
+  rw [ok pair mem body walk] at bound
   exact Lifecycle.handler_return ports controller queues (refine ctx enter)
     (interleaved_trace refine ctx run) balanced (refine ctx leave) (Bool.eq_false_of_le_false bound)
 

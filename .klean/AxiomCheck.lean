@@ -334,6 +334,7 @@ open Lean
     ``Klean.Llvm.contextual_refinement,
     ``Klean.Llvm.Publication.refinement,
     ``Klean.Llvm.mixed_contract,
+    ``Klean.Llvm.Handoff.walk_drained,
     ``Klean.Llvm.Handoff.check_sound,
     ``Klean.Llvm.Handoff.checked_cons,
     ``Klean.Llvm.Handoff.covers_sound,

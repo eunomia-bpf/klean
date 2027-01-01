@@ -145,6 +145,7 @@ def check_handoff(directory, old, new, extensive):
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
     assert report["handoff"]["property"] == "drained-on-every-return"
+    assert report["handoff"]["dispatch"] == "per-block-including-nested-handlers"
     assert report["coverage"] == dict(Extracted=1, LocallyCertified=1,
                                       ConditionallyMachineVerified=0, ClosedForProperty=0)
     # Both versions can be equally unsafe. Require rejection by Lean.

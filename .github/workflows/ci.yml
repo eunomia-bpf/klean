@@ -8,13 +8,49 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  pick-runner:
+    uses: ./.github/workflows/pick-runner.yml
+    with:
+      hosted: ubuntu-latest
+      jobs: 1
+
   build:
-    runs-on: ubuntu-latest
+    needs: pick-runner
+    runs-on: ${{ fromJSON(needs.pick-runner.outputs.runner || '"ubuntu-latest"') }}
     steps:
       - uses: actions/checkout@v4
+      - name: Cache elan toolchain, Lake packages, and build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.elan
+            .lake/packages
+            .lake/build
+          key: lean4-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-${{ github.sha }}
+          restore-keys: |
+            lean4-${{ runner.os }}-${{ hashFiles('lean-toolchain', 'lakefile.toml', 'lake-manifest.json') }}-
+            lean4-${{ runner.os }}-${{ hashFiles('lean-toolchain') }}-
+      - name: Ensure build tools (self-hosted VM runners)
+        if: runner.environment == 'self-hosted'
+        run: |
+          NEED=()
+          command -v clang >/dev/null 2>&1 || NEED+=(clang)
+          command -v gcc >/dev/null 2>&1 || NEED+=(gcc g++)
+          command -v python3 >/dev/null 2>&1 || NEED+=(python3)
+          command -v curl >/dev/null 2>&1 || NEED+=(curl ca-certificates)
+          command -v zstd >/dev/null 2>&1 || NEED+=(zstd)
+          if [ "${#NEED[@]}" -gt 0 ]; then
+            sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends "${NEED[@]}"
+          fi
+          if ! command -v cargo >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
       - name: Install elan
         run: |
-          curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          if [ ! -x "$HOME/.elan/bin/lake" ]; then
+            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+          fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build klean
         run: lake build

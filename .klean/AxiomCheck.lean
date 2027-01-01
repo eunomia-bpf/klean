@@ -1481,7 +1481,10 @@ run_meta do
     ``Solver.CallGraph.Memory.Code.lookup_image,
     ``Solver.CallGraph.Memory.combine,
     ``Solver.CallGraph.Memory.verified,
-    ``Solver.CallGraph.Memory.discharge]
+    ``Solver.CallGraph.Memory.discharge,
+    ``Solver.CallGraph.Payload.combine,
+    ``Solver.CallGraph.Payload.verified,
+    ``Solver.CallGraph.Payload.discharge]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} interprocedural statements)"

@@ -19,6 +19,9 @@ def check_transfer():
         assert shift("%a", "%b") is None
         assert shift("%a", "%b", "0", "0") is None
         assert shift("%a", "%b", "%n") == rp.WORD
+        # Endpoints 1 and 6 give 64 and 128. Interior values 4 and 3 give 0 and 192.
+        amount = "6" if op == "fshl" else "2"
+        assert shift("%b", "0", amount) == rp.Span(0, 192)
         for n in ("0", "8", "256"):
             expected = rp.Span(0, 255) if op == "fshl" else env["%b"]
             assert shift("%a", "%b", n) == expected

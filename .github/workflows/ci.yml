@@ -117,6 +117,8 @@ jobs:
           python3 tests/llvm/ram_check.py /tmp/klean-llvm-ram
       - name: Flow CFG checks
         run: lake env lean tests/flow/check.lean
+      - name: Grace period checks
+        run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks
         run: lake env lean -DwarningAsError=true tests/compose/RelyGuarantee.lean
       - name: Linked image entry composition

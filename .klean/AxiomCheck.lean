@@ -3,6 +3,7 @@ import Solver.Core
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
+import Solver.EndToEnd.Quiescence
 import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
@@ -75,6 +76,20 @@ open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
+    ``Solver.EndToEnd.Quiescence.Run.of_steps,
+    ``Solver.EndToEnd.Quiescence.Run.steps,
+    ``Solver.EndToEnd.Quiescence.Run.invariant,
+    ``Solver.EndToEnd.Quiescence.Run.append,
+    ``Solver.EndToEnd.Quiescence.Cache.drained,
+    ``Solver.EndToEnd.Quiescence.Cache.absent,
+    ``Solver.EndToEnd.Quiescence.revoked_revokeRegion,
+    ``Solver.EndToEnd.Quiescence.revoked_step,
+    ``Solver.EndToEnd.Quiescence.tlb,
+    ``Solver.EndToEnd.Quiescence.iotlb,
+    ``Solver.EndToEnd.Quiescence.refs,
+    ``Solver.EndToEnd.Quiescence.pins,
+    ``Solver.EndToEnd.Quiescence.isolated_after_grace,
+    ``Solver.EndToEnd.Quiescence.no_access_after_grace,
     ``Solver.Core.CpuRule.interleaveSim,
     ``Solver.Machine.Arch.X86.Halt.waiting,
     ``Solver.Machine.Arch.X86.Halt.sti_hlt_wake,

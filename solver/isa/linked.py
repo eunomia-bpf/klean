@@ -68,7 +68,7 @@ def replay(elf, work):
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
-        print("import Solver.EndToEnd.LinkedBlock\nimport Solver.AxiomGate", file=out)
+        print("import Solver.EndToEnd.LinkedBound\nimport Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd.LinkedBlock", file=out)
         for line in result.splitlines():
             pc, chunks = json.loads(line)
@@ -82,6 +82,10 @@ def replay(elf, work):
                   "replay (by decide +kernel) (by decide +kernel)", file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "axiom audit failed"', file=out)
+            bound = f"{name}_bound"
+            print(f"theorem {bound} : Bounded {pc} {chunks} := {name}.bounded", file=out)
+            print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{bound} do "
+                  'throwError "axiom audit failed"', file=out)
             end = "return" if parts[-1] == b"\xc3" else "direct_jump"
             payload = len(parts) - 1 - int(parts[0] == bytes.fromhex("f30f1efa"))
             counts[end] += 1
@@ -89,7 +93,8 @@ def replay(elf, work):
                 counts[end + "_with_body"] += 1
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
-                             theorem=name, residual=[]))
+                             theorem=name, bound_theorem=bound, steps=len(parts),
+                             residual=[]))
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     if digest(elf) != original:
         raise ValueError("ELF changed during replay")
@@ -101,6 +106,9 @@ def replay(elf, work):
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
                   tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
                              ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+    report["step_bound"] = dict(
+        property="At most the recorded instruction count, without interference",
+        largest=max((row["steps"] for row in rows), default=0), tiers=dict(report["tiers"]))
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

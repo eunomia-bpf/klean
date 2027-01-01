@@ -32,6 +32,9 @@ def main():
         totals = json.loads(result)["tiers"]
         assert totals["Extracted"] == len(cases) and totals["ClosedForProperty"] == 2
         rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
+        bound = json.loads(result)["step_bound"]
+        assert bound["tiers"] == totals and bound["largest"] == 4
+        assert {row["symbols"][0]: row["steps"] for row in rows} == {"alias_read": 4, "transfer": 2}
         assert {row["exit"]: row["symbols"] for row in rows} == {
             "return": ["alias_read", "read"], "direct_jump": ["transfer"]}
         # Reverse the direction of the memory move, retaining the same length.

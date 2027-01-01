@@ -5,6 +5,7 @@ import Solver.Resource
 import Solver.CallGraph
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
+import Solver.Certificate.LinkedPort
 import Solver.Certificate.LinkedRead
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
@@ -13,6 +14,7 @@ import Solver.EndToEnd.Quiescence
 import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
+import Solver.Machine.Interrupt.Shadow
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
 import Solver.Machine.Memory.Progress
@@ -33,6 +35,7 @@ import Solver.EndToEnd.CallResource
 import Solver.EndToEnd.BootRelocation
 import Solver.EndToEnd.Deadlock
 import Solver.EndToEnd.LinkedTable
+import Solver.EndToEnd.LinkedPointer
 import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
@@ -94,6 +97,8 @@ import Solver.Isa.Jit.Elf
 import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
+import Solver.EndToEnd.TranslatedBlock
+import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -270,6 +275,21 @@ open Lean
     ``Solver.EndToEnd.LinkedGraph.verified,
     ``Solver.EndToEnd.LinkedGraph.windows,
     ``Solver.EndToEnd.LinkedGraph.replay,
+    ``Solver.EndToEnd.TranslatedBlock.split_read,
+    ``Solver.EndToEnd.TranslatedBlock.fill_stable,
+    ``Solver.EndToEnd.TranslatedBlock.read_mapped,
+    ``Solver.EndToEnd.TranslatedBlock.cold,
+    ``Solver.EndToEnd.TranslatedBlock.advance,
+    ``Solver.EndToEnd.TranslatedBlock.simulation,
+    ``Solver.EndToEnd.TranslatedBlock.verified,
+    ``Solver.EndToEnd.TranslatedBlock.complete,
+    ``Solver.EndToEnd.TranslatedBlock.runs,
+    ``Solver.EndToEnd.TranslatedBlock.relocated,
+    ``Solver.EndToEnd.TranslatedBlock.replay,
+    ``Solver.EndToEnd.LinkedBlock.Good.shared,
+    ``Solver.EndToEnd.LinkedBlock.Closed.interleaved,
+    ``Solver.EndToEnd.LinkedBlock.Receipt.interleaved,
+    ``Solver.EndToEnd.LinkedBlock.keeps_poke,
     ``Solver.EndToEnd.Boot.reach_split,
     ``Solver.EndToEnd.Boot.boot_safety,
     ``Solver.EndToEnd.Boot.elf_boot_safety,
@@ -444,6 +464,7 @@ open Lean
     ``Solver.Core.View.product_sound,
     ``Solver.Core.dischargeAssumption,
     ``Solver.Core.contract_discharge_sound,
+    ``Solver.Core.ContractSatisfied.weaken,
     ``Solver.Core.semantic_certificate_compose,
     ``Solver.Machine.DMA.control_frame,
     ``Klean.Llvm.Effect.runFn_of_frame,
@@ -781,6 +802,12 @@ open Lean
     ``Solver.Machine.Transaction.Publication.complete,
     ``Solver.Machine.Transaction.Publication.stale,
     ``Solver.Machine.Transaction.Publication.late,
+    ``Solver.Machine.Interrupt.Shadow.interval_step,
+    ``Solver.Machine.Interrupt.Shadow.admission_iff,
+    ``Solver.Machine.Interrupt.Shadow.successor,
+    ``Solver.Machine.Interrupt.Shadow.satisfied,
+    ``Solver.Machine.Interrupt.Shadow.transition,
+    ``Solver.Machine.Interrupt.Shadow.verified,
     ``Solver.Machine.Interrupt.raise_pending,
     ``Solver.Machine.Interrupt.delivery_requires,
     ``Solver.Machine.Interrupt.blocked_raise,
@@ -1206,6 +1233,14 @@ open Lean
     ``Solver.Certificate.LinkedLeaf.verified,
     ``Solver.Certificate.LinkedLeaf.Verified.loaded,
     ``Solver.Certificate.LinkedLeaf.closed,
+    ``Solver.Certificate.LinkedLeaf.fetch_loaded,
+    ``Solver.Certificate.LinkedPort.event,
+    ``Solver.Certificate.LinkedPort.exchange_step,
+    ``Solver.Certificate.LinkedPort.exchange_effect,
+    ``Solver.Certificate.LinkedPort.simulation,
+    ``Solver.Certificate.LinkedPort.verified,
+    ``Solver.Certificate.LinkedPort.loaded,
+    ``Solver.Certificate.LinkedPort.replay,
     ``Solver.Certificate.LinkedImage.valid_values,
     ``Solver.Certificate.LinkedImage.loaded,
     ``Solver.Certificate.LinkedImage.verified,
@@ -1216,6 +1251,9 @@ open Lean
     ``Solver.Machine.Memory.Lock.Inv.step,
     ``Solver.Machine.Memory.Lock.sound,
     ``Solver.Machine.Memory.Lock.satisfied,
+    ``Solver.EndToEnd.LinkedPointer.store_loaded,
+    ``Solver.EndToEnd.LinkedPointer.stable_of_frame,
+    ``Solver.EndToEnd.LinkedPointer.batch,
     ``Solver.EndToEnd.LinkedTable.load_certified,
     ``Solver.EndToEnd.LinkedTable.table_safety,
     ``Solver.EndToEnd.LinkedTable.elf_table_safety,
@@ -1355,3 +1393,14 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} counter summary statements)"
+
+run_meta do
+  let env ← getEnv
+  let cs := [``Solver.CallGraph.Returns.verified,
+    ``Solver.CallGraph.Returns.supplies,
+    ``Solver.CallGraph.Returns.selected,
+    ``Solver.CallGraph.Returns.stable,
+    ``Solver.CallGraph.Returns.linked]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} return summary statements)"

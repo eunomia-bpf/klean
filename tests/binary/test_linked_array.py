@@ -251,6 +251,32 @@ example (prior : X86.Mem) :
     assert old["installation"] == imports["installation"] and "code_fetch" not in old
     assert old["replay_stability"] == stability
 
+    # Vary only the zero-fill tail of the highest client PT_LOAD, keeping
+    # p_filesz fixed. An end exactly on a page boundary must report that page;
+    # one byte past it must round to the next page for both fetch paths.
+    base = bytearray(elf.data)
+    highest = loads[last][0]
+    filesz, = struct.unpack_from("<Q", base, phoff + stride * last + 32)
+    page = fetch["provider_bias"]
+    for tail, bias in ((0, page), (1, page + 4096)):
+        changed = bytearray(base)
+        memsz = page - highest + tail
+        assert memsz > filesz
+        struct.pack_into("<Q", changed, phoff + stride * last + 40, memsz)
+        boundary = work / f"table_boundary_{tail}"
+        boundary.write_bytes(changed)
+        margs, _ = arrays.pointers.header(bytes(changed), boundary)
+        assert arrays.load_end(bytes(changed), margs) == page + tail
+        assert struct.unpack_from("<Q", changed, phoff + stride * last + 32) == (filesz,)
+        btable, bimports = arrays.replay_with_imports(
+            boundary, work, "choices", provider, work, ["left", "right"])
+        assert bimports["code_fetch"]["provider_bias"] == bias, (tail, bimports["code_fetch"])
+        assert btable["installed_fetch"]["provider_bias"] == bias, (tail, btable["installed_fetch"])
+        assert bimports["code_fetch"]["theorem"] == "Solver.Certificate.LinkedArray.fetched"
+        assert btable["installed_fetch"]["theorem"] == "Solver.Certificate.LinkedArray.jointFetch"
+        assert btable["installed_fetch"]["tiers"] == btable["tiers"]
+        assert btable["tiers"] == table["tiers"]
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as tmp:

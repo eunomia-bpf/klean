@@ -92,39 +92,91 @@ theorem in_service_until {M : MachineSemantics (platform P)} {tr : Trace} {c v :
         · simpa [switch, h] using present
     · rwa [same]
 
+/-- The order on one CPU is independent of interleaved remote entries. -/
+def stack (a : Active) (c : CpuId) : List Nat :=
+  a.filterMap fun (j,v) => if j = c then some v else none
+
+theorem mem_stack {a : Active} {c v : Nat} : v ∈ stack a c ↔ (c,v) ∈ a := by
+  simp [stack, List.mem_filterMap]
+
+private theorem pop {a : Active} {c v : Nat}
+    (top : a.find? (fun x => x.1 == c) = some (c,v)) (j : CpuId) :
+    stack a j = if j = c then v :: stack (a.erase (c,v)) j else stack (a.erase (c,v)) j := by
+  induction a with
+  | nil => contradiction
+  | cons p ps ih =>
+    obtain ⟨k,w⟩ := p
+    by_cases eq : k = c
+    · subst k
+      simp at top
+      subst w
+      by_cases h : j = c
+      · subst j; simp [stack]
+      · simp [stack, h, Ne.symm h]
+    · simp [eq] at top
+      rw [List.erase_cons_tail (by simp [eq])]
+      have tail := ih top
+      unfold stack at *
+      by_cases h : j = c
+      · subst j
+        simp [eq] at tail ⊢
+        exact tail
+      · simp [h] at tail ⊢
+        simp [List.filterMap_cons, tail]
+
+/-- Recover the top frame as well as suspended frames. Membership alone
+would let a nested handler issue writes for its interrupted caller. -/
+theorem stack_step {P : Platform} {ports : Ports P} {M : MachineSemantics (platform P)}
+    {s t : MachineState (platform P)} {l : Label} {a b : Active}
+    (frame : Frame ports M) (step : M.step s l t)
+    (before : ∀ j, s.irq.inService j = stack a j) (ok : update a l = some b) :
+    ∀ j, t.irq.inService j = stack b j := by
+  intro j
+  rcases frame _ _ _ step with ⟨u, irq, same⟩ | ⟨_, same, _, other⟩
+  · rw [same]
+    cases irq with
+    | raise => cases ok; exact before j
+    | @deliverIRQ c d v hd =>
+      cases ok
+      by_cases h : j = c
+      · subst j
+        simp [deliver, switch, before, stack]
+      · simp [deliver, switch, before, stack, h, Ne.symm h]
+    | returnIRQ c v rest _ top =>
+      simp only [update] at ok
+      split at ok <;> cases ok
+      rename_i found
+      have h := before j
+      rw [pop found j] at h
+      by_cases eq : j = c
+      · subst j
+        simpa [switch, top] using h
+      · simpa [switch, eq] using h
+  · have skip : update a l = some a := by
+      cases l with
+      | tau => rfl
+      | vis e => cases e <;> first | rfl | exact (other _ rfl rfl).elim
+    rw [skip] at ok
+    cases ok
+    rw [same, before]
+
 /-- All CPUs have left their handlers at the cut. This says nothing
 about pending requests, masking, or delivery after the cut. -/
 theorem check_sound {M : MachineSemantics (platform P)} {tr : Trace}
     (proj : Frame ports M) (run : Steps M s tr t)
     (initial : ∀ c, s.irq.inService c = []) (ok : check tr = true) :
     ∀ c, t.irq.inService c = [] := by
-  have aux (a : Active) (ord : Nested s.irq) (cov : Covers s.irq a)
-      (done : tr.foldlM update a = some []) : Covers t.irq [] := by
+  have aux (a : Active) (stacks : ∀ j, s.irq.inService j = stack a j)
+      (done : tr.foldlM update a = some []) : ∀ j, t.irq.inService j = [] := by
     clear initial ok
     induction run generalizing a with
-    | refl => cases done; exact cov
+    | refl => cases done; exact stacks
     | @step x y _ l _ first _ ih =>
-      rw [List.foldlM_cons] at done
       cases he : update a l with
-      | none => simp [he] at done
+      | none => simp [List.foldlM_cons, he] at done
       | some b =>
-        rw [he] at done
-        rcases proj x l y first with ⟨u, h, same⟩ | ⟨_, st, pr, other⟩
-        · exact ih b (same.symm ▸ nested_step h ord)
-            (same.symm ▸ update_sound h ord cov he) done
-        · have skip : update a l = some a := by
-            cases l with
-            | tau => rfl
-            | vis e =>
-              have ne := other e rfl
-              cases e <;> first | rfl | exact (ne rfl).elim
-          rw [skip] at he
-          cases he
-          exact ih a (by unfold Nested; rw [st, pr]; exact ord)
-            (by unfold Covers; rw [st]; exact cov) done
-  have last := aux [] (by simp [Nested, initial]) (by simp [Covers, initial]) (beq_iff_eq.mp ok)
-  intro c
-  exact List.eq_nil_iff_forall_not_mem.mpr fun w hw => List.not_mem_nil (last c w hw)
+        exact ih b (stack_step proj first stacks he) (by simpa [List.foldlM_cons, he] using done)
+  exact aux [] initial (beq_iff_eq.mp ok)
 
 /-- Stack balance alone does not exclude a raise during service. Replay
 all selected vectors against the same prefix, including coalesced raises.

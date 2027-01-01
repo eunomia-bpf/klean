@@ -165,12 +165,18 @@ def check_handoff(directory, old, new, extensive):
                         .replace("[equiv]", "[equiv]\nsnapshot_vectors = [2]"))
     # A raise may precede publication. The matching delivery may not.
     overlap = [request, ["irqDeliver", 1, 2], *leave, ["irqReturn", 1, 2]]
+    combined = directory / "combined.toml"
+    combined.write_text(snapshot.read_text().replace("[equiv]", "[equiv]\nexclusive_vectors = [3]"))
+    # The nested handler cannot modify the snapshot. A later invocation
+    # of the same writer may publish once both readers have returned.
     result = replay_region([submission, complete, store, request, publish, *enter,
-                            outside, complete, *overlap], snapshot)
+                            outside, complete, *overlap, *enter[-2:], store, publish, leave[0]], combined)
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
     retired = report["region_retirement"]
     assert retired["property"] == "quiet-vectors-and-drained-unpinned-region"
+    assert retired["exclusive_vectors"] == [3]
+    assert retired["exclusive_property"] == "single-handler-writer-with-drained-entry-and-return"
     assert retired["snapshot_vectors"] == [2]
     assert retired["snapshot_property"] == "stable-from-delivery-until-matching-return"
     assert retired["vectors"] == [2, 3] and retired["coverage"] == "LocallyCertified"
@@ -204,6 +210,20 @@ def check_handoff(directory, old, new, extensive):
                      [submission, outside, complete], [submission, ["dmaCompletion", 8, 9]],
                      [*enter, store, ["fence", 0, "dmaRmb"], *leave]):
             failed = replay_region(rows)
+            assert failed.returncode and "is false" in failed.stderr, (rows, failed.stderr)
+        exclusive = directory / "exclusive.toml"
+        exclusive.write_text(snapshot.read_text().replace("snapshot_vectors", "exclusive_vectors"))
+        # The owner can resume writing after a nested return. A pending
+        # request only becomes a second writer on delivery.
+        resumed = replay_region([*enter, outside, leave[0], store, request, publish, leave[1],
+                                 ["irqDeliver", 1, 2], ["irqReturn", 1, 2]], exclusive)
+        assert resumed.returncode == 0, resumed.stderr
+        remote = ["atomicRMW", 1, 71, 1, 0, 1, "locked"]
+        for rows in ([*enter, *overlap], [*enter, store, publish, *leave],
+                     [*enter, remote, ["fence", 1, "dmaWmb"], *leave],
+                     [*enter, submission, complete, *leave], [store, *enter, publish, *leave],
+                     [*enter, leave[0], store, leave[1], publish]):
+            failed = replay_region(rows, exclusive)
             assert failed.returncode and "is false" in failed.stderr, (rows, failed.stderr)
         manifest = directory / "fence.toml"
         text = pack.read_text().replace('"safety.toml"', f'"{pack.parent / "safety.toml"}"')

@@ -394,3 +394,30 @@ A load covered by the allocation cannot occur after free. The theorem
 also gives the retirement guarantees above. The fixture supplies local
 evidence only. It leaves the old implementation, controller and memory
 projections, device contract, physical trace and binary binding open.
+
+### Exclusive interrupt writers
+
+Set `exclusive_vectors = [2, 3]` in the livepatch pack's `[equiv]` table
+to give a group of handlers exclusive write access during service. Use
+the extended retirement pack above. Each selected vector must belong to
+its `vectors` and have a delivery in the projected trace.
+
+Only one selected frame may be in service across all CPUs. A second
+request may wait. While a selected frame is active, stores and atomic
+updates in the range must come from its CPU with that frame on top.
+An unrelated nested handler can run, and the owner can resume writing
+after it returns. CPU reads are unrestricted. Outside selected service
+the rule imposes no writer restriction.
+
+At each selected delivery and return the range must be drained on every
+CPU. A fence after return is too late. No device may pin the range during
+service, even for a read. Disjoint transfers are allowed. The rule can
+run alongside `snapshot_vectors` on the same trace. Overlapping snapshot
+intervals still forbid all writes.
+
+Lean checks every prefix through free against the same allocation
+generation and excludes later accesses under the lifecycle premises.
+This is local evidence about a supplied projection. The old implementation,
+CPU and device effects, access coverage, initial state, physical trace and
+binary binding remain obligations. The check does not infer a lock from
+the presence of interrupt masking or certify that the trace can execute.

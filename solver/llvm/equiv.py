@@ -19,6 +19,8 @@ With vectors in that pack, also check pending interrupts and physical
 DMA pins across devices at the same cut. Implementation and trace binding
 remain explicit premises. Set snapshot_vectors in [equiv] to check that
 the region stays stable from each selected delivery until its matching return.
+Set exclusive_vectors for one group of handler writers with queue drains
+at delivery and return, no competing CPU writes and no overlapping DMA pins.
 An optional [equiv.quiescence] table checks controller, transfer and posted
 I/O projections through the same free under an explicit trace binding.
 An optional [publication] section binds exact call operands in a paired
@@ -439,22 +441,30 @@ def handoff_certificate(spec, pairs, before, index):
     return code, 5
 
 
-def snapshot_certificate(selected, region, simulation, retirement_index):
-    """Reuse the exact projected trace and reclamation proof from this replay."""
+def service_certificate(key, selected, region, simulation, retirement_index, index):
+    """Both policies share the projected trace and its reclamation theorem."""
     if "vectors" not in region:
-        raise ValueError("snapshot_vectors requires vectors in the retirement pack")
+        raise ValueError(f"{key} requires vectors in the retirement pack")
     if not isinstance(selected, list) or not selected:
-        raise ValueError("snapshot_vectors must be a nonempty list")
+        raise ValueError(f"{key} must be a nonempty list")
     selected = [retirement.natural(v) for v in selected]
     if len(set(selected)) != len(selected):
-        raise ValueError("duplicate snapshot vector")
+        raise ValueError(f"duplicate vector in {key}")
     profile = "." + region["profile"]
     if "cpu" in region:
         profile = f"({profile} {region['cpu']})"
-    return (f"theorem cert_{retirement_index + 1} : SnapshotRefinement (view := stmtView) pairedBodies {profile} "
+    if key == "snapshot_vectors":
+        claim, proof = "SnapshotRefinement", "snapshot_refinement"
+        checks = "(by decide +kernel) (by decide +kernel) (by decide +kernel)"
+        region["snapshot_property"] = "stable-from-delivery-until-matching-return"
+    else:
+        claim, proof = "ExclusiveRefinement", "exclusive_refinement"
+        checks = "(by decide +kernel) (by decide +kernel)"
+        region["exclusive_property"] = "single-handler-writer-with-drained-entry-and-return"
+    region[key] = selected
+    return (f"theorem cert_{index} : {claim} (view := stmtView) pairedBodies {profile} "
             f"⟨{region['base']}, {region['size']}⟩ {region['vectors']} {selected} retirementPrefix :=\n"
-            f"  snapshot_refinement cert_{simulation} cert_{retirement_index} "
-            "(by decide +kernel) (by decide +kernel) (by decide +kernel)\n")
+            f"  {proof} cert_{simulation} cert_{retirement_index} {checks}\n")
 
 
 def main(argv=None):
@@ -475,11 +485,12 @@ def main(argv=None):
         config = spec.get("equiv")
         if (set(spec) != {"equiv"} or not isinstance(config, dict) or
                 set(config) - {"pairs", "flow_pack", "protocol_pack", "posted_io", "quiescence",
-                               "snapshot_vectors"} or
+                               "snapshot_vectors", "exclusive_vectors"} or
                 not isinstance(config.get("flow_pack"), str) or not config["flow_pack"]):
             raise ValueError("expected [equiv] with pairs and a flow_pack path")
-        if "snapshot_vectors" in config and not args.retirement_pack:
-            raise ValueError("snapshot_vectors requires --retirement-pack")
+        policies = [k for k in ("snapshot_vectors", "exclusive_vectors") if k in config]
+        if policies and not args.retirement_pack:
+            raise ValueError(f"{policies[0]} requires --retirement-pack")
         pairs = [[args.fn, args.fn]] if args.fn else config.get("pairs")
         if not isinstance(pairs, list) or not pairs or any(
                 not isinstance(p, list) or len(p) != 2 or
@@ -533,12 +544,11 @@ def main(argv=None):
         if args.retirement_pack:
             extra, region = retirement.certificate(args.retirement_pack, simulation, count)
             code += extra
-            if "snapshot_vectors" in config:
-                code += snapshot_certificate(config["snapshot_vectors"], region, simulation, count)
-                region["snapshot_vectors"] = config["snapshot_vectors"]
-                region["snapshot_property"] = "stable-from-delivery-until-matching-return"
-                count += 1
+            retirement_index = count
             count += 1
+            for key in policies:
+                code += service_certificate(key, config[key], region, simulation, retirement_index, count)
+                count += 1
         if "quiescence" in config:
             code += quiescence_certificate(config["quiescence"], count, simulation)
             count += 1
@@ -573,6 +583,8 @@ def main(argv=None):
                                       "physical range bound to the same allocation generation"])
         if "snapshot_vectors" in region:
             report["obligations"].append("device contract and matching handler loads in the same execution")
+        if "exclusive_vectors" in region:
+            report["obligations"].append("device contract and complete handler write and service projection")
         if "vectors" in region:
             report["obligations"].extend(["initially clear selected vectors and empty DMA ledger",
                                           "all raises, submissions and completions in the same prefix",

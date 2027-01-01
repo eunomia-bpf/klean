@@ -1,4 +1,5 @@
 import Solver.Lifecycle.Reception
+import Solver.Lifecycle.Exclusive
 import Solver.Llvm.Semantics
 import Solver.Core
 import Solver.Lifecycle.Snapshot
@@ -1169,6 +1170,35 @@ theorem reclamation_refinement {pairs : List (Fn × Fn)} {m r vectors script}
   apply Lifecycle.Reclamation.sound (ports := ports) ok residual holds
   intro facts
   exact interleaved_hardware h ctx facts old
+
+open Solver.Machine Lifecycle.Reception in
+/-- Exclusive service and reclamation use one mixed execution, device
+contract and allocation generation, including all background steps. -/
+def ExclusiveRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
+    (r : Memory.Region) (vectors vs : List Nat) (script : Trace)
+    (view : Stmt → Stmt := id) : Prop :=
+  vs ⊆ vectors ∧
+  ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext (System Q m))
+    (ports : Interrupt.Ports (Memory.platform Q m)) (a : Lifecycle.Accounting (System Q m) N)
+    (pending : MachineState (System Q m) → List Transfer)
+    (spec : DeviceSpec) (actual : spec.State → DeviceEvent → spec.State → Prop)
+    (residual : List Assumption), AllAssumptionsHold (spec.assumption actual :: residual) →
+    (AllAssumptionsHold (spec.assumption actual :: residual) →
+      Implementation (interleaveWith view ctx pairs false) ports a pending ∧
+      Memory.TransferFrame (interleaveWith view ctx pairs false) pending) →
+    Lifecycle.Exclusive.Verified (interleaveWith view ctx pairs true) a pending r vectors vs script
+
+theorem exclusive_refinement {pairs : List (Fn × Fn)} {m r vectors vs script}
+    (h : StepRefinement view pairs) (retire : ReclamationRefinement pairs m r vectors script view)
+    (subset : vs.all (vectors.contains ·) = true)
+    (ok : Solver.Machine.Memory.Exclusive.check r m vs script = true) :
+    ExclusiveRefinement pairs m r vectors vs script view := by
+  constructor
+  · intro v selected
+    simpa using List.all_eq_true.mp subset v selected
+  intro Q N ctx ports a pending spec actual residual holds old
+  exact Lifecycle.Exclusive.sound ok (retire ctx ports a pending _ holds old) _ holds
+    (fun facts => interleaved_hardware h ctx facts old)
 
 open Solver.Machine Lifecycle.Reception in
 def SnapshotRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)

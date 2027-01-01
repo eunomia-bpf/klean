@@ -2,7 +2,8 @@
 
 ## Property-relative coverage
 
-Measured 2026-12-31 with Clang 19.1.7 and Lean 4.35.0. Each column counts
+Measured 2027-01-01 UTC with Clang 19.1.7 and Lean 4.35.0. The Flow and
+assembly rules are from revision `7f9b649`. Each column counts
 evidence for the property and unit in that row. Zero means no proof at
 that tier was produced. Function, instruction site and transaction counts
 have different units and must be read separately.
@@ -10,7 +11,7 @@ have different units and must be read separately.
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Minimal build, [preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 645 | 0 | 0 |
-| Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 16,093 | 0 | 0 |
+| Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 16,435 | 0 | 0 |
 | [PVSCSI](../usecases/linux/packs/pvscsi.toml), one projected transaction, no access after free | 1 | 1 | 1 | 0 |
 
 - **Extracted** counts parsed LLVM functions for the compilation database,
@@ -38,13 +39,20 @@ have different units and must be read separately.
 | LLVM | 826,857 operations, zero unknown operations |
 | Ordered site SHA-256 | `1002fef04e1e2e36631e78f454aee0a9d973198ab475baa0a3d1109d9278c00e` |
 
+The sweep hashes all 773 LLVM files before and after replay. The SHA-256
+of the compact, sorted JSON map from file names to SHA-256 digests is
+`ea104f36a17a7cce908da414c2249d050ec702924fcf0ed8a0874788894550f9`.
+The names include the source paths, so relocating the inputs changes this digest.
+
 **22,069 inline assembly sites** is the denominator throughout. Counting
 only through each function's first multiline `callbr` reproduces the older
 20,436. The other 1,633 sites occur later in those same functions.
 Standalone assembly files are outside this count.
 
 **Atomic ops = 0** counts the LLVM opcodes `atomicrmw`, `cmpxchg` and `fence`.
-The metric excludes atomic loads and stores and inline instructions.
+The sweep cross-checks these counts against Clang IR. It separately
+finds zero `load atomic` and zero `store atomic` instructions in this build.
+The LLVM counter excludes inline instructions.
 Of 3,455 locked x86 templates, 3,453 have sequential instruction
 proofs and two `cmpxchg16b` sites use the system interface. Concurrent
 atomicity and ordering remain open.
@@ -54,21 +62,21 @@ atomicity and ordering remain open.
 | Empty memory clobber | 4,194 | 4,427 |
 | Empty register constraint | 70 | 75 |
 | Sequential x86lean | 13,618 | 14,546 |
-| System interface | 1,323 | 1,472 |
+| System interface | 1,657 | 1,814 |
 | LNSym | 0 | 0 |
-| PrivAsmTCB | 1,231 | 1,549 |
+| PrivAsmTCB | 897 | 1,207 |
 | Total | 20,436 | 22,069 |
 
-The assembly command counts 20,520 sites outside `PrivAsmTCB`. Its
+The assembly command counts 20,862 sites outside `PrivAsmTCB`. Its
 coverage field includes 4,427 empty memory clobbers recognized by syntax.
 For the stricter **LocallyCertified** column, the sweep requires each
 site's canonical instruction references to resolve to audited theorems.
-That leaves 16,093 sites backed by 126 distinct certificates. A compiler
+That leaves 16,435 sites backed by 165 distinct certificates. A compiler
 clobber alone gives no DMA ordering proof. Of 5,457 functions with sites,
-4,882 have no residual site in the assembly command's classification.
+4,956 have no residual site in the assembly command's classification.
 
 The sweep reads the solver's debt assignment for each residual site.
-The first five rows partition all 1,549 residuals. The last row overlaps
+The first five rows partition all 1,207 residuals. The last row overlaps
 every category because canonical replay leaves final binary binding open.
 
 | Debt | Sites | Next obligation |
@@ -76,8 +84,8 @@ every category because canonical replay leaves final binary binding open.
 | ControlFlowLiftingDebt | 415 | Branching assembly and alternatives |
 | IsaContractDebt | 627 | Operand constraints, decoding and remaining instruction effects |
 | MissingInterruptSemantics | 16 | Interrupt acceptance and restore |
-| MissingPrivilegeSemantics | 142 | Privileged register effects |
-| MissingDeviceSemantics | 349 | Port I/O transitions |
+| MissingPrivilegeSemantics | 138 | Privileged register effects |
+| MissingDeviceSemantics | 11 | Remaining device interactions |
 | MissingBinaryBinding | 22,069 | Link final instruction bytes, operands and relocations |
 
 ## P5 transaction and trust boundary
@@ -95,7 +103,12 @@ through shutdown and coherent ring-state reclamation. It follows LLVM
 successors, resolves each inlined location against its own debug file,
 and checks lock pointer and saved flag pairing. Returning paths through
 the compiled helpers supply flag save, CLI, locked compare-exchange,
-unlock and conditional STI evidence. The replay treats nested masks
+unlock and conditional STI evidence. The helper must return the saved
+flags SSA value and use the lock argument for both compare-exchange
+memory operands and the unlocking store. The pack identifies the interrupt
+enable bit. The replay follows the test on that bit to both successors
+and checks that a masked restore skips STI and rejoins the enabled path.
+The replay treats nested masks
 independently of software preemption. It checks the width, offset and
 value of both doorbells, interrupt masking and the reset command.
 
@@ -116,6 +129,26 @@ Lean checks three executions from the same pack and separate LLVM modules.
 | Delete the shutdown reset | Replay fails. A reachable DMA write overlaps the reclaimed region, directly refuting `noAccessAfterFree`. |
 
 The two mutations are scratch copies. Neither is an upstream finding.
+
+### From the doorbell to the last access
+
+The positive witness checks one schedule against the same CPU and device
+successors used for safety. `completeCycle_sound` gives two Core traces
+sharing one intermediate state. The first ends with a DMA read, a DMA
+write and an IRQ raise while the CPU still masks delivery. In the second,
+the foreground restores flags, the controller delivers the pending IRQ,
+the extracted handler runs and teardown reaches reset acknowledgement
+and reclaim. The witness establishes existence. Safety still quantifies
+over every reachable interleaving of the projected program.
+
+`retirement_satisfied` turns the one-step property into a
+`ContractSatisfied` proof for a single allocation generation. Every
+finite continuation after reclaim stays retired. No CPU, handler or
+DMA access label in that suffix overlaps the region. Reuse as a new
+allocation requires a new generation. `retirement_refined` uses
+`dischargeWith` to replace the software premise with a proof of that
+exact contract. Any dependencies of the proof remain in
+`AllAssumptionsHold` alongside the independent device specification.
 
 ### Scope of the proof
 
@@ -143,6 +176,13 @@ The theorem does not establish closure for the Linux binary.
 
 ## Reproduce
 
+With `--driver-pack`, the sweep compiles and replays the separate unit in
+`$WORK/sweep/driver`, checks the input and proof digests, and includes
+`transaction.tiers` in the summary. Omit that option for the minimal
+build alone. The extra unit never contributes to the function or site
+denominators. The `ir` field records the module digest and atomic
+load and store counts.
+
 Set SOURCE and BUILD to the existing Linux source and build directories.
 Use an external scratch directory and a shared build lock.
 
@@ -152,9 +192,7 @@ WORK=$(mktemp -d)
 flock "$LOCK" lake build Solver EnvSpec Extractor Klean klean-extract klean-solve
 lake env lean .klean/AxiomCheck.lean
 python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUILD" \
-  --work-dir "$WORK/sweep" --lock "$LOCK"
-python3 usecases/linux/scripts/driver.py --source-dir "$SOURCE" --build-dir "$BUILD" \
-  --work-dir "$WORK/driver"
+  --work-dir "$WORK/sweep" --lock "$LOCK" --driver-pack usecases/linux/packs/pvscsi.toml
 ```
 
 The sweep checks function identities, cold and warm graph hashes, proof

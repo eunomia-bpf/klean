@@ -20,6 +20,22 @@ theorem discharge {name : String} {c : Contract P} {rest : List Assumption}
     AllAssumptionsHold rest → goal :=
   contract_discharge_sound (name := name) proof implementation
 
+/-- Inline a callee proof under its own residual assumptions. Its dependencies
+survive even when the caller needs no other contracts. -/
+theorem dischargeWith {name : String} {c : Contract P} {deps rest : List Assumption}
+    {goal : Prop}
+    (caller : AllAssumptionsHold (requiresContract M init name c :: rest) → goal)
+    (callee : AllAssumptionsHold deps → ContractSatisfied M init c)
+    (h : AllAssumptionsHold (deps ++ rest)) : goal := by
+  have split : AllAssumptionsHold deps ∧ AllAssumptionsHold rest := by
+    clear callee
+    induction deps with
+    | nil => exact ⟨trivial, h⟩
+    | cons a tail ih =>
+      obtain ⟨left, right⟩ := ih h.2
+      exact ⟨⟨h.1, left⟩, right⟩
+  exact discharge caller (callee split.1) split.2
+
 /-- Exhaustion fails, even if the frontier appears safe. A successful replay
 therefore gives an inductive set, with no bound on concrete execution length. -/
 def replay {α : Type} (next : α → List α) (safe : α → Bool) : Nat → α → Bool

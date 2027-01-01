@@ -198,6 +198,80 @@ theorem driver_no_access_after_free {n : Nat} (ok : check p n = true)
     simp [dmaSafe, hf] at hd
     simp [hd.2.2] at live
 
+private theorem freed_next {x y : State} (freed : x.freed = true) (step : y ∈ next p x) :
+    y.freed = true := by
+  rcases List.mem_append.mp step with sw | hw
+  · have preserve (irq : Bool) (s : State) (op : Op) (hf : s.freed = true) :
+        (execute p irq s op).freed = true := by
+      cases op <;> simp [execute, hf]
+    unfold cpu at sw
+    split at sw
+    · contradiction
+    split at sw <;> try contradiction
+    all_goals obtain rfl := List.mem_singleton.mp sw
+    all_goals exact preserve _ _ _ freed
+  · unfold device at hw
+    rcases List.mem_append.mp hw with ack | advance
+    · split at ack
+      · obtain rfl := List.mem_singleton.mp ack
+        split <;> exact freed
+      · contradiction
+    · split at advance <;> try contradiction
+      all_goals try split at advance
+      all_goals try contradiction
+      all_goals obtain rfl := List.mem_singleton.mp advance
+      all_goals exact freed
+
+/-- A single allocation generation. Once retired it remains retired,
+including across unobservable steps and arbitrary environment traffic. -/
+def retirement (a : Allocation P) : Contract P where
+  pre s := ¬ a.reclaimed s
+  post s := a.reclaimed s → ∀ tr t, Steps M s tr t →
+    a.reclaimed t ∧ ∀ l ∈ tr, ¬ touches a l
+  rely _ _ := True
+  guarantee s t := a.reclaimed s → a.reclaimed t
+  traceSafe tr := ∀ pre post s t, tr = pre ++ post → Steps M init pre s →
+    Steps M s post t → a.reclaimed s → ∀ l ∈ post, ¬ touches a l
+
+theorem retirement_satisfied {n : Nat} (ok : check p n = true)
+    (h : AllAssumptionsHold (residual M init read p a)) :
+    ContractSatisfied M init (retirement M init a) := by
+  have keep : ∀ s l t, Reachable M init s → M.step s l t → a.reclaimed s → a.reclaimed t := by
+    intro s l t hr hs freed
+    apply (h.1.reachPost t (hr.step hs)).mpr
+    have hf := (h.1.reachPost s hr).mp freed
+    rcases (projection M init read p a).frame h s l t hr hs with eq | progress
+    · change read t = read s at eq
+      rw [eq, hf]
+    · exact freed_next p hf progress
+  have post : ∀ s, Reachable M init s → (retirement M init a).post s := by
+    intro s hr freed tr t path
+    induction path with
+    | refl => exact ⟨freed, by simp⟩
+    | step hs _ ih =>
+      obtain ⟨last, rest⟩ := ih (hr.step hs) (keep _ _ _ hr hs freed)
+      refine ⟨last, ?_⟩
+      intro l mem
+      rcases List.mem_cons.mp mem with rfl | tail
+      · exact driver_no_access_after_free M init read p a ok h _ hr freed _ _ hs
+      · exact rest l tail
+  refine ⟨?_, keep, post, ?_⟩
+  · intro freed
+    have bad := (h.1.reachPost init (.refl _)).mp freed
+    rw [h.1.initPre] at bad
+    contradiction
+  · intro _ _ _ pre tail s t _ first last freed
+    exact (post s ⟨pre, first⟩ freed tail t last).2
+
+/-- Refining software can expose further obligations. Keep those and the
+independent device premise in the caller's ledger. -/
+theorem retirement_refined {n : Nat} {deps : List Assumption} (ok : check p n = true)
+    (impl : AllAssumptionsHold deps → ContractSatisfied M init (software M read p a))
+    (h : AllAssumptionsHold (deps ++ [hardware M init read p a])) :
+    ContractSatisfied M init (retirement M init a) :=
+  dischargeWith (name := "projected software effects")
+    (retirement_satisfied M init read p a ok) impl h
+
 theorem verified_implementation {n : Nat} (ok : check p n = true)
     (sat : ContractSatisfied M init (software M read p a))
     (h : AllAssumptionsHold [hardware M init read p a]) :

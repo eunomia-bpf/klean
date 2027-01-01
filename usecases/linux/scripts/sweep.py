@@ -5,6 +5,8 @@ from collections import Counter
 from hashlib import sha256
 import json
 from pathlib import Path
+from sys import executable
+import re
 import subprocess
 from urllib.parse import quote
 
@@ -99,8 +101,53 @@ def coverage(work, extract, cold, warm):
                 ConditionallyMachineVerified=0, ClosedForProperty=0)
 
 
+# The extractor's atomic_ops metric covers three opcodes. Count the two
+# atomic qualifiers separately in the same Clang textual modules.
+ATOMIC = re.compile(rb'^[ \t]+(?:%[\w.$-]+ = )?(atomicrmw|cmpxchg|fence|load atomic|store atomic)\b', re.M)
+
+
+def snapshot(work):
+    hashes, counts = {}, Counter()
+    for path in sorted((work / "ir").glob("*.ll")):
+        data = path.read_bytes()
+        hashes[path.name] = sha256(data).hexdigest()
+        counts.update(m.decode() for m in ATOMIC.findall(data))
+    return hashes, counts
+
+
+def check_snapshot(work, original, extract):
+    hashes, counts = original
+    if len(hashes) != extract["tus_parsed"] or original != snapshot(work):
+        raise ValueError("LLVM input set changed during replay")
+    for op in ("atomicrmw", "cmpxchg", "fence"):
+        if counts[op] != extract["op_counts"].get(op, 0):
+            raise ValueError(f"LLVM opcode count mismatch: {op}")
+    if sum(counts[k] for k in ("atomicrmw", "cmpxchg", "fence")) != extract["atomic_ops"]:
+        raise ValueError("LLVM atomic total mismatch")
+    encoded = json.dumps(hashes, sort_keys=True, separators=(",", ":")).encode()
+    return dict(units=len(hashes), sha256=sha256(encoded).hexdigest(),
+                atomic_loads=counts["load atomic"], atomic_stores=counts["store atomic"])
+
+
+def transaction(src, build, work, pack):
+    """Only include a fresh replay. The extra unit is outside the build counts."""
+    out = work / "driver"
+    subprocess.run([executable, Path(__file__).with_name("driver.py"),
+                    "--source-dir", src, "--build-dir", build, "--work-dir", out,
+                    "--pack", pack], check=True)
+    record = json.loads((out / "paths.json").read_text())
+    if (any(digest(Path(path)) != value for path, value in record["inputs"].items())
+            or record["replay_sha256"] != digest(out / "Replay.lean")
+            or record["lock_ir_sha256"] != digest(out / "lock.ll")
+            or any(digest(out / f"{key}.ll") != run["ir_sha256"]
+                   for key, run in record["runs"].items())):
+        raise ValueError("transaction artifacts changed during replay")
+    return record
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--driver-pack", type=Path, help="also replay a separate driver transaction")
     ap.add_argument("--build-dir", required=True, type=Path)
     ap.add_argument("--source-dir", required=True, type=Path)
     ap.add_argument("--work-dir", required=True, type=Path)
@@ -119,6 +166,7 @@ def main():
     subprocess.run([BIN / "klean-extract", "llvm", *common, "--jobs", "1",
                     "--asm-jsonl", work / "sites.jsonl", "--json", work / "extract.json"],
                    cwd=ROOT, check=True)
+    original = snapshot(work)
     solve = ["flock", args.lock.resolve(), BIN / "klean-solve"]
     runs = []
     for name in ("cold", "warm"):
@@ -133,6 +181,7 @@ def main():
     subprocess.run([*solve, "asm", work / "sites.jsonl", "--json", work / "asm.json",
                     "--mapping", work / "asm-index.jsonl"], cwd=ROOT, check=True)
     extract = json.loads((work / "extract.json").read_text())
+    driver = transaction(src, build, work, args.driver_pack.resolve()) if args.driver_pack else None
     asm = json.loads((work / "asm.json").read_text())
     if before != {str(p): digest(p) for p in inputs}:
         raise ValueError("build or rules changed during replay")
@@ -141,6 +190,9 @@ def main():
                   tiers=coverage(work, extract, *runs), flow_cold=runs[0], flow_warm=runs[1],
                   atomic_ops=extract["atomic_ops"], assembly=ledger(work, extract, asm),
                   sites_sha256=asm["input_sha256"])
+    report["ir"] = check_snapshot(work, original, extract)
+    if driver is not None:
+        report["transaction"] = driver
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report["tiers"]))
 

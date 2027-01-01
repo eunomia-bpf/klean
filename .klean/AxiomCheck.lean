@@ -60,6 +60,7 @@ import Solver.Isa.MsrStatus
 import Solver.Isa.Debug
 import Solver.Isa.FaultMove
 import Solver.Isa.RepeatStore
+import Solver.Isa.Jit.Elf
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -727,6 +728,14 @@ open Lean
     ``Solver.Isa.Jit.patch_frame,
     ``Solver.Isa.Jit.Delta.frame,
     ``Solver.Isa.Jit.X64.write_bytes,
+    ``Solver.Isa.Jit.Elf.x64,
+    ``Solver.Isa.Jit.Elf.a64,
+    ``Solver.Isa.Jit.Elf.bind_sound,
+    ``Solver.Isa.Jit.Elf.assembly_sound,
+    ``Solver.Isa.Jit.Elf.Valid.fetch_eq,
+    ``Solver.Isa.Jit.Elf.Valid.issue,
+    ``Solver.Isa.Jit.Elf.Valid.simulation,
+    ``Solver.Isa.Jit.Elf.Valid.guest,
     ``Solver.Isa.Jit.X64.Arithmetic.single,
     ``Solver.Isa.Jit.X64.Arithmetic.sequence,
     ``Solver.Isa.Jit.X64.Arithmetic.block,

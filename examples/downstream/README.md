@@ -52,3 +52,26 @@ theorem checks guest steps against the ordered writes and yields an
 uninterrupted host trace with the same visible events. The `literalTrace`
 example starts from a single x86 byte interval and two PC bindings.
 Arbitrary interrupt interleavings still require a separate grouping proof.
+
+## Checking linked assembly
+
+For a fixed-address ELF64 little-endian executable, pass the binary as a
+`ByteArray` and disassembled instruction spans as a `List (Word × Bytes)`
+to `Solver.Isa.Jit.Elf.assembly`. Use `Elf.x64 p` or `Elf.a64 p` for the
+target. Each PC is a linked virtual address. The `keep` predicate selects
+the bytes that must remain stable. The checker requires every byte of
+each instruction to be selected, file-backed and in one executable
+segment. An empty input, unsupported instruction, duplicate PC or byte
+mismatch rejects the entire list. Track uncovered spans separately.
+
+The additional audited result `assemblyFetch` shows how to recover the bytes at any reachable state
+after ideal loading under an explicit protection premise. For annotated
+inline code use `Elf.bind` with typed rows carrying the final compiler
+clobber. `Elf.Valid.simulation` preserves environment steps and markers.
+`Elf.Valid.guest` transfers CPU traces using the same register map, memory
+map and family obligations as `jitTrace`.
+
+Instruction boundaries, source attribution, coverage of reachable PCs,
+address translation, execute permissions, runtime patching and instruction
+port coherence need independent evidence. A successful check alone does
+not establish a whole-program result.

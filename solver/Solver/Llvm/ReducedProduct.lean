@@ -1210,6 +1210,23 @@ structure Test where
 
 def Test.bound (g : Test) (taken : Bool) := if taken then g.yes else g.no
 
+/-- Removing a value only tightens an interval at a non-singleton endpoint.
+An impossible branch keeps its input bound. -/
+def Span.equalGuard (s : Span) (k : Nat) (equal : Bool) : Span :=
+  if equal then
+    if s.lo ≤ k ∧ k ≤ s.hi then ⟨k, k⟩ else s
+  else if s.lo < s.hi then
+    if k = s.lo then ⟨s.lo + 1, s.hi⟩
+    else if k = s.hi then ⟨s.lo, s.hi - 1⟩ else s
+  else s
+
+theorem Span.equalGuard_sound {s : Span} (hx : s.has x) (k : Nat) :
+    (s.equalGuard k (x == k)).has x := by
+  unfold Span.equalGuard
+  simp only [beq_iff_eq]
+  repeat' split
+  all_goals simp only [Span.has, Word] at * <;> omega
+
 /-- Partition at the first value of the upper interval. Keep the cut in
 natural numbers so that the successor of the largest literal cannot wrap.
 Clamp an infeasible edge to an endpoint of the original span. -/
@@ -1218,6 +1235,8 @@ private def guardSpan (s : Span) (pred : IcmpPred) (rev : Bool) (k : Nat) (taken
     if below then ⟨s.lo, max s.lo (min s.hi (cut - 1))⟩
     else ⟨min s.hi (max s.lo cut), s.hi⟩
   match pred, rev with
+  | .eq, _ => s.equalGuard k taken
+  | .ne, _ => s.equalGuard k (!taken)
   | .ult, false | .ugt, true => side k taken
   | .ule, false | .uge, true => side (k + 1) taken
   | .ugt, false | .ult, true => side (k + 1) (!taken)
@@ -1231,7 +1250,9 @@ private theorem guardSpan_sound {s : Span} {m k : Nat} (hx : s.has x)
   cases pred <;> cases rev <;> try exact hx
   all_goals
     simp [guardSpan, compareInt, ex, ek]
-    split <;> simp only [Span.has, Word] at * <;> omega
+    first
+    | simpa only [bne, Bool.not_not, BEq.comm] using Span.equalGuard_sound hx k
+    | split <;> simp only [Span.has, Word] at * <;> omega
 
 private def guardTest (a : State) (flag : String) (pred : IcmpPred) (w : Nat)
     (n : String) (k : Int) (rev : Bool) : Option Test := do

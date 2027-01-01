@@ -67,9 +67,9 @@ def main():
     mutate(byte, single, "call i8 @llvm.umax", "call i8 @llvm.smax", rp.Span(0, 255))
 
     count, selected = check_clamp("signed_count", "use_signed_count", 7)
-    mutate(count, selected, "i8 %x, i8 1", "i8 %x, i8 0", rp.Span(0, 7))
+    mutate(count, selected, "i8 %x, i8 1)", "i8 %x, i8 0)", rp.Span(0, 7))
     mutate(count, selected, "i8 7, i8 %positive", "i8 8, i8 %positive", rp.Span(1, 8))
-    mutate(count, selected, "i8 %x, i8 1", "i8 poison, i8 1", None)
+    mutate(count, selected, "i8 %x, i8 1)", "i8 poison, i8 1)", None)
     mutate(count, selected, "i8 7, i8 %positive", "i8 7, i8 poison", None)
 
     neg = names["negative_byte"]
@@ -79,8 +79,20 @@ def main():
     mutate(neg, single, "i8 -16,", "i8 -17,", rp.Span(239, 252))
     mutate(neg, single, "i8 -4)", "i8 -3)", rp.Span(240, 253))
 
+    for name in ("umin_byte", "umin_byte_rev"):
+        idx = names[name]
+        assert posts[idx] == rp.Span(0, 128), name
+        sel = {idx: plans[idx]}
+        chunks.append(rp.theorem(len(chunks) - 1, functions, sel, ranks))
+        # A stale bound of 127 must fail at the return.
+        reject(functions, {**sel, idx: replace(sel[idx], post=rp.Span(0, 127))})
+        if name == "umin_byte":
+            mutate(idx, sel, "llvm.umin.i8(i8 %x, i8 128)", "llvm.umax.i8(i8 %x, i8 128)", rp.Span(128, 255))
+        else:
+            mutate(idx, sel, "llvm.umin.i8(i8 128, i8 %x)", "llvm.umax.i8(i8 128, i8 %x)", rp.Span(128, 255))
+
     rp.cache.run_lean("".join(chunks), len(chunks) - 1, rp.cache.MEMORY_MIB)
-    print(f"Checked four extremum tables and rejected {len(chunks) - 5} invalid tables")
+    print(f"Checked six extremum tables and rejected {len(chunks) - 7} invalid tables")
 
 
 if __name__ == "__main__":

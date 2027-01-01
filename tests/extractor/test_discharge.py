@@ -235,6 +235,26 @@ class DischargeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             D.certificate(ops[0], bytes.fromhex("f4fb"), "bad")
 
+    def test_arithmetic_sequences(self):
+        rows = extract(r"""%a = call i64 asm "addq $1,$0; adcq $$0,$0", "=r,r,0,~{memory}"(i64 1, i64 -1)
+  %b = call i32 asm "xorl $1,$0; subl $$127,$0; orl $$128,$0", "=r,r,0"(i32 %v, i32 0)""")
+        wide, narrow = rows
+        bad = [dict(wide, constraints="=r,r,r,~{memory}"),
+               dict(wide, text=wide["text"] + "; nop"),
+               dict(wide, text=wide["text"].replace("adcq", "adcl")),
+               dict(wide, operands=["i64 1", "i32 2"]),
+               dict(wide, clobbers=[]),
+               dict(narrow, text=narrow["text"].replace("$$128", "$$2147483648"))]
+        with tempfile.TemporaryDirectory() as tmp:
+            report = D.discharge(map(json.dumps, rows + bad), Path(tmp), "llvm-mc")
+        self.assertEqual(report["x86_groups"], {"arithmetic": 2})
+        self.assertEqual(report["residual_debt"], {"IsaContractDebt": len(bad)})
+        self.assertEqual([e["bytes"] for e in report["instructions"].values()],
+                         ["4801d14883d100", "31d183e97f81c980000000"])
+        (_, edge), = D.project(wide, D.lower(wide))
+        self.assertTrue(edge["compiler_barrier"])
+        self.assertEqual(edge["register_binding"], "external")
+
     def test_compare_pairs(self):
         rows = extract(r"""%a = call i64 asm "cmp $2,$1; cmove $3,$0", "=r,r,re,r,0,~{cc}"(i64 8, i64 8, i64 3, i64 9)
   %b = call ptr asm "cmp $1,$0; cmova $1,$0", "=r,r,0,~{flags}"(i64 4, ptr %p)

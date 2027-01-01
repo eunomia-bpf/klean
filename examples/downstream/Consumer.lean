@@ -236,10 +236,25 @@ theorem noPartialStore {p : Platform} (size : X86.Size) (probe : Probe)
   obtain ⟨_, mem, _, _, _, _, _, rfl, _⟩ := precise _ probe site i s blocked h
   exact ⟨by unfold marker; split <;> simp, mem⟩
 
+open Solver.Core Solver.Isa.Jit in
+theorem jitTrace {p q : Platform} {Op R V : Type} [DecidableEq R]
+    (b : Backend p Op R) (regs : RegMap V R) (mem : MemRel)
+    (rows : List (Word × Row Op)) (table : Std.HashMap Word (Row Op))
+    (checked : b.index rows ∅ = some table)
+    (vm : CpuRule q) (rel : Snapshot V → CpuState q → Prop)
+    (families : ∀ f, b.Implements (fun pc => table[pc]?) regs mem vm rel f)
+    {s t : MachineState p} {u : MachineState q} {tr : Trace}
+    (init : ∀ i, rel (b.project regs mem (s.cpus i).arch) (u.cpus i))
+    (path : Steps (CpuRule.machine (b.actual (fun pc => table[pc]?))) s tr t) :
+    ∃ v, Steps (CpuRule.machine vm) u (mapTrace some tr) v ∧
+      ∀ i, rel (b.project regs mem (t.cpus i).arch) (v.cpus i) :=
+  (b.vmSim _ regs mem (b.checked_rows rows table checked) vm rel families).sound_steps
+    path (s₂ := u) init
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
+  for n in [``recover, ``jitProgress, ``jitTrace, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
       ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace,
       ``shortIdt, ``noEarlyFence, ``armInterruptTrace, ``maskedHalt, ``armPair, ``writeKey,
       ``counterTrace, ``refusedWrite, ``setGeneralDetect, ``armSequence, ``noPartialStore] do

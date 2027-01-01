@@ -77,14 +77,21 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks the
 general effect theorem together with its encoding proof or concrete replay. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `51c6c33`.
-The 209 distinct certificates cover 21,622 local sites (97.97%).
-Of the 447 remaining sites, 305 lack ISA contracts, 108 need control-flow
+The aggregate compares the same ordered 22,069 sites with `e038f64`.
+The 211 distinct certificates cover 21,625 local sites (97.99%).
+Of the 444 remaining sites, 302 lack ISA contracts, 108 need control-flow
 lifting, 15 need privilege semantics, eight need interrupt semantics and
 11 need device semantics. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
-The following seven groups account for all 412 newly covered sites.
+Three additional sites use tied 32-bit or 64-bit arithmetic sequences.
+Lean checks the concatenated canonical bytes and threads the full CPU
+state through each operation, including carry into ADC. With the PC and
+fetch bindings, `X64.Arithmetic.block` yields a machine step per operation
+and the requested compiler marker on the final step. Register allocation
+and binding to the linked image remain external.
+
+The previous comparison against `51c6c33` added 412 sites across seven groups.
 
 | Instruction family | Sites | Checked effect and remaining obligations |
 | --- | ---: | --- |

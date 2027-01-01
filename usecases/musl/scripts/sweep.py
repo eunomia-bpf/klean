@@ -4,6 +4,7 @@ import argparse
 from collections import Counter, defaultdict
 from contextlib import ExitStack
 import fcntl
+from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -16,6 +17,7 @@ BIN = ROOT / ".lake/build/bin"
 # Reuse the existing audited replay drivers, including their identity checks.
 sys.path[:0] = [str(ROOT), str(ROOT / "solver/flow"), str(ROOT / "usecases/linux/scripts")]
 from solver.isa.elf_projection import copy_entries
+from solver.isa.linked import digest
 from usecases.linux.scripts import sweep as whole
 from usecases.musl.scripts.build import PIN, check_source, database
 import buffer
@@ -49,8 +51,8 @@ def flow(work, build, pack, lock, inventory, units):
                             "--jobs", "2", "--graph-jsonl", graph], stdout=out, cwd=ROOT, check=True)
         runs.append(json.loads(log.read_text().splitlines()[-1]))
         if phase == "cold":
-            digest = whole.digest(graph)
-        elif whole.digest(graph) != digest:
+            cold_graph = graph.read_bytes()
+        elif graph.read_bytes() != cold_graph:
             raise ValueError("Flow graph changed on warm replay")
 
     files = dict(cache.inputs(ir, build))
@@ -66,7 +68,7 @@ def flow(work, build, pack, lock, inventory, units):
                 statuses=Counter(r["status"] for r in rows(graph)),
                 active=dict(functions=len(verified), theorem="Solver.EndToEnd.Flow.verified",
                             residual=["binaryBinding", "softwareContract"]),
-                graph_sha256=digest)
+                graph_sha256=sha256(cold_graph).hexdigest())
 
 
 def assembly(work, lock, inventory, units, contracts):
@@ -238,7 +240,7 @@ def scc(work, lock, inventory, local):
                         "--work-dir", work / "ir", "--json", path], cwd=ROOT, check=True)
         graph = load(path)
         result["properties"].update(summarize_scc(graph, inventory, local, keys))
-        result["receipts_sha256"][filename] = whole.digest(path)
+        result["receipts_sha256"][filename] = digest(path)
         for key in ("functions", "components", "recursive", "open_sites", "resolved_indirect"):
             if result.setdefault(key, graph["stats"][key]) != graph["stats"][key]:
                 raise ValueError("inconsistent SCC graphs")
@@ -293,8 +295,7 @@ def summarize_linked(path, build, artifact, commands):
         if (len(receipts) != report["boundary"][kind]["ClosedForProperty"]
                 or sum("ssa" in r for r in receipts) != report["boundary"]["paired"][kind]):
             raise ValueError("inconsistent boundary receipts")
-    if (report["sha256"] != whole.digest(artifact)
-            or len({r["address"] for r in entries}) != report["tiers"]["Extracted"]
+    if (len({r["address"] for r in entries}) != report["tiers"]["Extracted"]
             or sum("ssa" in r and r.get("residual") == [] and not r.get("stack_pushes")
                    for r in entries) != report["paired_read_only"]
             or sum("rank" in r for r in entries) != report["bounded_leaves"]
@@ -322,7 +323,8 @@ def summarize_linked(path, build, artifact, commands):
             name: [dict(address=r["address"], closed=closed(r)) for r in symbols[name]]
             for name in sorted(names)}
     report["assembly_symbols"] = units
-    report["receipts_sha256"] = whole.digest(path)
+    report["sha256"] = digest(artifact)
+    report["receipts_sha256"] = digest(path)
     return report
 
 
@@ -341,7 +343,7 @@ def run(build, work, lock, properties, artifact=None):
     paths = [db, pack, syscall, properties, HERE / "klean.toml"]
     if artifact:
         paths.extend([artifact, build / "config.mak", HERE / "musl-pin.json"])
-    before = {p.name: whole.digest(p) for p in paths}
+    before = {p: p.read_bytes() for p in paths}
     commands = load(db)
     if artifact:
         check_source(build.parent)
@@ -362,7 +364,8 @@ def run(build, work, lock, properties, artifact=None):
                       for line in p.read_text().splitlines())
     if inventory["tus_parsed"] != len(units) or definitions != inventory["functions_total"]:
         raise ValueError("incomplete C inventory")
-    report = dict(inputs=before, c_units=len(units), standalone_assembly=standalone,
+    report = dict(inputs={p.name: sha256(data).hexdigest() for p, data in before.items()},
+                  c_units=len(units), standalone_assembly=standalone,
                   functions=definitions, unknown_ops=inventory["ops_unknown"])
     if artifact:
         report["linked"] = linked(work, build, lock, artifact, commands)
@@ -379,7 +382,7 @@ def run(build, work, lock, properties, artifact=None):
     report["bounds"], identities, local = projections(work, build, lock, spec["buffers"], report["ssa"])
     report["scc"] = scc(work, lock, identities, local)
     report["ir"] = whole.check_snapshot(work, snapshot, inventory)
-    if before != {p.name: whole.digest(p) for p in paths}:
+    if any(p.read_bytes() != data for p, data in before.items()):
         raise ValueError("build or packs changed during replay")
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     return report

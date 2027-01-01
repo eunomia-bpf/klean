@@ -2,6 +2,7 @@
 """Counter summaries from LLVM IR through the Lean replay."""
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -88,7 +89,19 @@ class ResourceTest(unittest.TestCase):
                  "--pack", PACK, "--out-dir", tmp / "out", "--json", tmp / "r.json", *extra],
                 cwd=ROOT, text=True, capture_output=True)
             self.assertTrue((tmp / "r.json").exists(), done.stderr + done.stdout)
+            self.source = (tmp / "out/ResourceReplay.lean").read_text()
             return done.returncode, json.loads((tmp / "r.json").read_text())
+
+    def listed_handlers(self):
+        return {int(k) for group in re.findall(r"def handlers\d+ : List Nat := \[(.*)\]", self.source)
+                for k in group.split(",") if k}
+
+    def check_source(self, source):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "ResourceReplay.lean"
+            path.write_text(source)
+            return subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", path],
+                                  cwd=ROOT, text=True, capture_output=True)
 
     def test_replay(self):
         code, report = self.run_tool("--root", "nested")
@@ -106,6 +119,19 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(report["stats"]["unsummarized"], {
             "unmodeled counter update": 14, "callee without summary": 2, "unbounded height": 1,
             "no fixed point": 1})
+        # The replay lists exactly the keys that require nothing and net zero.
+        listed = self.listed_handlers()
+        keys = {f["key"]: f["name"] for f in report["functions"]}
+        self.assertEqual({keys[k] for k in listed if k in keys},
+                         {"nested", "weighted", "again", "reads", "other", "namesake", "either"})
+        # Lean rejects a list which names a function with a net change.
+        lock = next(k for k, name in keys.items() if name == "lock")
+        forged = re.sub(r"(def handlers0 : List Nat := \[)", rf"\g<1>{lock}, ", self.source)
+        self.assertNotEqual(forged, self.source)
+        done = self.check_source(forged)
+        self.assertNotEqual(done.returncode, 0, done.stdout)
+        self.assertIn("decide", done.stdout)
+        print(f"nested handlers: {len(listed)} of {self.source.count('⟨⟨')} table entries")
 
     def test_root_underflow(self):
         code, report = self.run_tool("--root", "unlock", "--propose-only")

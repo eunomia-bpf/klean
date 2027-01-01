@@ -144,7 +144,7 @@ def replay(elf, ir, pack, work):
     if image.kind != 2:
         raise ValueError("expected a fixed-address ELF executable")
     header, loads, _ = translated.layout(image.data)
-    pack_hash = sha256(pack.read_bytes()).hexdigest()
+    pack_data = pack.read_bytes()
     total, rows = candidates(ir, summary.load_pack(pack))
     proof = work / "Counter.lean"
     receipts = []
@@ -164,11 +164,11 @@ def replay(elf, ir, pack, work):
     if receipts:
         translated.compile_image(elf, work, header, loads)
         translated.check_proof(work, proof)
-    if elf.read_bytes() != image.data or sha256(pack.read_bytes()).hexdigest() != pack_hash:
+    if elf.read_bytes() != image.data or pack.read_bytes() != pack_data:
         raise ValueError("inputs changed during replay")
     report = dict(property="Guarded SSA counter balance on the nonzero, nonwrapping return",
                   unit="distinct SSA function", elf_sha256=sha256(image.data).hexdigest(),
-                  pack_sha256=pack_hash, proof_sha256=sha256(proof.read_bytes()).hexdigest(),
+                  pack_sha256=sha256(pack_data).hexdigest(), proof_sha256=sha256(proof.read_bytes()).hexdigest(),
                   preconditions=["live CPU at entry", "0 < GS word < 2^64 - 1"],
                   tiers=dict(Extracted=total, LocallyCertified=len(receipts),
                              ConditionallyMachineVerified=len(receipts),

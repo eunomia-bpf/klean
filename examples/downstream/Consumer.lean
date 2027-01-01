@@ -118,12 +118,131 @@ theorem noEarlyFence {p : Platform} (site : EnvSpec.Asm.Site) (pol : Policy) (i 
   intro t step
   exact Nat.ne_of_gt more (fence_requires_empty site pol sz i step).2.1
 
+open Solver.Core Solver.Isa Solver.Machine in
+theorem armInterruptTrace (p : Platform) (site : EnvSpec.Asm.Site)
+    (n : Nat) (vector : Nat → Arch.Arm.State → BitVec 64)
+    {s t : MachineState (Interrupt.platform (Arch.Arm.platform p))} {tr : Trace} :
+    let env := Interrupt.semantics (Arch.Arm.irqPorts (p := p) n vector)
+    let exec := fun f => CpuRule.interleave
+      (armRule (p := Interrupt.platform p) site 0xd503201f f) env
+    Steps (exec stepi) s tr t →
+      Steps (exec (fun a => write_pc (read_pc a + 4) a)) s tr t := by
+  intro env exec h
+  obtain ⟨_, path, rfl⟩ :=
+    (armIrqSim p site n vector Klean.Isa.IsaDischarge.armNop).sound_steps h (s₂ := s) rfl
+  have keep : mapTrace some tr = tr := by
+    clear h path
+    induction tr <;> simp_all [mapTrace]
+  rwa [keep] at path
+
+open Solver.Core Solver.Isa Solver.Machine.Arch.X86 Solver.Machine.Arch.X86.Halt in
+theorem maskedHalt {p : Platform} (cfg : Config) (n : Nat) (gate : Nat → State → Gate)
+    (bad : Nat → State → State) (site : EnvSpec.Asm.Site) (f : X86.Cpu → X86.Cpu)
+    (s : MachineState (system p)) (i : CpuId) (off : irqEnabled (s.cpus i).arch = false) :
+    let q := ports (p := p) n gate bad
+    let M := CpuRule.interleave (running site f) (machine cfg q)
+    let u := replaceCpu s i (halt (s.cpus i))
+    ∀ t, Reachable (marked M site i) u t → asleep (t.cpus i) = true := by
+  intro q M u t reach
+  have wait : asleep (u.cpus i) = true := by simp [u, replaceCpu, asleep, halt]
+  have disabled : irqEnabled (u.cpus i).arch = false := by
+    simpa [u, replaceCpu, halt, retire, irqEnabled] using off
+  rw [masked_wait cfg n gate bad site f u i wait disabled t reach]
+  exact wait
+
+open Solver.Core Solver.Isa Solver.Isa.Dispatch Klean.Isa.IsaDischarge in
+theorem armPair {p : Platform} (site : EnvSpec.Asm.Site) (i : CpuId) (pc : BitVec 64)
+    (s t : MachineState (Solver.Machine.Arch.Arm.platform p)) (tr : Trace) :
+    let lookup : Lookup (Solver.Machine.Arch.Arm.platform p) :=
+      pair (fun c => read_pc (c.arch : Solver.Machine.Arch.Arm.State).isa) i pc (pc + 4)
+        (armEntry (interior site) Klean.Isa.IsaDischarge.armAdd) (armEntry site armEor)
+    Steps (CpuRule.machine (issue lookup Entry.actual)) s tr t →
+    Steps (CpuRule.machine (issue lookup Entry.effect)) s tr t := by
+  intro lookup
+  exact CpuRule.refine_steps (Dispatch.refine lookup)
+
+open Solver.Core Solver.Isa Solver.Machine.Arch.X86.ProtectionKey in
+theorem writeKey {p : Platform} (tag : Nat) (site : EnvSpec.Asm.Site) (i : CpuId)
+    (s : MachineState (keyed p)) (ok : ready .wrpkru (s.cpus i).arch = true)
+    (mem : "memory" ∈ site.clobbers) :
+    ∃ t, Steps (marked (CpuRule.machine (contract tag .wrpkru)) site i) s
+      [.vis (.writeSysReg i tag (low (s.cpus i).arch .rax).toNat.toUInt64),
+       .vis (.fence i .compilerBarrier)] t ∧
+      ((t.cpus i).arch : Context).pkru = low (s.cpus i).arch .rax ∧
+      (t.cpus i).control = (s.cpus i).control := by
+  obtain ⟨t, _, path, result, ctrl, _⟩ :=
+    (Solver.Isa.ProtectionKey.effect .wrpkru (bytes := [0x0f, 0x01, 0xef]) rfl).2 tag site i s ok
+  exact ⟨t, by simpa [siteTrace, marker, mem, event] using path, result.2.1, ctrl⟩
+
+open Solver.Core Solver.Isa.Counter Solver.Machine.Arch.X86.Counter in
+theorem counterTrace {p : Platform} (site : EnvSpec.Asm.Site) (i : CpuId)
+    (tag : Tag) (actual spec : Source) (ok : AllAssumptionsHold [responses actual spec])
+    {s t : World p} {tr : Trace}
+    (h : Steps (run ⟨.rdtsc, true⟩ site i tag actual) s tr t)
+    (start : phase s i = .fence) (done : phase t i = .done)
+    (mem : "memory" ∈ site.clobbers) :
+    ∃ r, let a := Code.input ⟨.rdtsc, true⟩ (s.cpus i).arch
+         accepts spec i .rdtsc a r ∧
+         tr = [.tau, event tag i .rdtsc a r, .vis (.fence i .compilerBarrier)] ∧
+         (t.cpus i).arch = finish .rdtsc a r := by
+  obtain ⟨r, valid, eq, result⟩ := trace_shape _ site i tag actual h start done
+  exact ⟨r, ok.1 _ _ _ _ valid, by simpa [Solver.Isa.siteTrace, Solver.Isa.marker, mem] using eq, result⟩
+
+open Solver.Core Solver.Isa.MsrStatus Solver.Machine.Arch.X86 in
+theorem refusedWrite {p : Platform} (x : Site) (i : CpuId) {s t : MachineState (platform p)}
+    (g : Gate) (pc : ((s.cpus i).arch : State).isa.rip = x.pc)
+    (denied : x.fault (s.cpus i).arch = some g)
+    (h : (x.machine i).step s (.vis (.writeSysReg i tag value)) t) : False := by
+  have impossible := (x.fault_frame i g pc denied h).1
+  cases impossible
+
+open Solver.Core Solver.Isa.Retirement Solver.Machine.Arch.X86.Debug in
+theorem setGeneralDetect {p : Platform} (site : EnvSpec.Asm.Site) (i : CpuId)
+    (tag : Reg → Nat) (policy : Policy) (next : Move) (s : State (Solver.Machine.Arch.X86.Debug.platform p))
+    (start : pending s i = false) (stored : X86.Val) (gd : stored[13] = true)
+    (ok : accepted policy (s.cpus i).arch (.write .dr7) stored) :
+    ∃ t, Steps (family (fun _ => site) i (Solver.Isa.Debug.action p tag policy i (.write .dr7)))
+        s (Solver.Isa.siteTrace site i (.vis (.writeSysReg i (tag .dr7)
+          (((s.cpus i).arch : Context).cpu.isa.regs.get .rcx).toNat.toUInt64))) t ∧
+      ∀ l u, ¬(family (fun _ => site) i (Solver.Isa.Debug.action p tag policy i next)).step t l u := by
+  obtain ⟨t, path, result, done, _⟩ :=
+    (Solver.Isa.Debug.effect (.write .dr7) rfl).2 site i tag policy s stored start ok
+  refine ⟨t, path, Solver.Isa.Debug.blocked site i tag policy next t done ?_⟩
+  obtain ⟨_, _, _, _, _, _, _, _, bank, _⟩ := result
+  rw [bank, gd]
+
+open Solver.Core Solver.Isa.Retirement in
+theorem armSequence {p : Platform} {ι : Type} (sites : ι → EnvSpec.Asm.Site) (i : CpuId)
+    (word : ι → BitVec 32) (f : ι → ArmState → ArmState)
+    (checked : ∀ k, Klean.Isa.IsaDischarge.arm64 (word k) (f k))
+    {s t : State (Solver.Machine.Arch.Arm.platform p)} {tr : Trace}
+    (path : Steps (family sites i (fun k => armAction p (word k) stepi)) s tr t)
+    (start : pending s i = false) (done : pending t i = false) :
+    Steps (family sites i (fun k => armAction p (word k) (f k))) s (mapTrace some tr) t ∧
+    ∃ keys : List ι, tr = keys.flatMap (fun k => Solver.Isa.siteTrace (sites k) i .tau) := by
+  obtain ⟨_, run, rfl⟩ := (armFamilySim p sites i word f checked).sound_steps path (s₂ := s) rfl
+  obtain ⟨keys, shape⟩ := family_trace sites i _ path done
+  exact ⟨run, keys, by simpa [start, armAction] using shape⟩
+
+open Solver.Core Solver.Isa Solver.Isa.FaultMove Solver.Machine.Arch.X86 in
+theorem noPartialStore {p : Platform} (size : X86.Size) (probe : Probe)
+    (site : EnvSpec.Asm.Site) (i : CpuId) {s t : MachineState (platform p)}
+    (k : Fin size.bytes) (f : Fault)
+    (bad : probe i (s.cpus i).arch (s.cpus i).tlb .store (address (s.cpus i).arch k) = some f)
+    {l : Label} (h : (machine ⟨.store, size⟩ probe site i).step s l t) :
+    l ≠ marker site i ∧ ((t.cpus i).arch : State).isa.mem = ((s.cpus i).arch : State).isa.mem := by
+  have blocked : ¬Allowed ⟨.store, size⟩ probe i (s.cpus i) := fun ok =>
+    by cases (bad.symm.trans (ok k))
+  obtain ⟨_, mem, _, _, _, _, _, rfl, _⟩ := precise _ probe site i s blocked h
+  exact ⟨by unfold marker; split <;> simp, mem⟩
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
       ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace,
-      ``shortIdt, ``noEarlyFence] do
+      ``shortIdt, ``noEarlyFence, ``armInterruptTrace, ``maskedHalt, ``armPair, ``writeKey,
+      ``counterTrace, ``refusedWrite, ``setGeneralDetect, ``armSequence, ``noPartialStore] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

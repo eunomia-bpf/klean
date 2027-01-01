@@ -49,4 +49,20 @@ theorem CpuRule.refine_steps {R S : CpuRule P}
     induction tr <;> simp_all [mapTrace]
   exact he ▸ ht
 
+/-- Interleave individual retirements with independent machine steps. -/
+def CpuRule.interleave (R : CpuRule P) (env : MachineSemantics P) : MachineSemantics P :=
+  ⟨fun s l t => (machine R).step s l t ∨ env.step s l t⟩
+
+/-- The same environment can intervene at every instruction boundary.
+Both sides see the identical concrete state and full event trace. -/
+def CpuRule.interleaveSim {R S : CpuRule P} (env : MachineSemantics P)
+    (h : ∀ i c l d, R i c l d → S i c l d) :
+    ForwardSim (interleave R env) (interleave S env) some where
+  rel := Eq
+  sim := by
+    rintro s l t _ rfl (⟨i, c, step, eq⟩ | step)
+    · exact ⟨t, Steps.single (M := interleave S env)
+        (Or.inl ⟨i, c, h _ _ _ _ step, eq⟩), rfl⟩
+    · exact ⟨t, Steps.single (M := interleave S env) (Or.inr step), rfl⟩
+
 end Solver.Core

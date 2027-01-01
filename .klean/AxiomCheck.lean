@@ -35,6 +35,13 @@ import Solver.Isa.System
 import Solver.Isa.Refinement
 import Solver.Isa.Serialization
 import Solver.Isa.Descriptor
+import Solver.Isa.Interruptible
+import Solver.Isa.Compare
+import Solver.Isa.ProtectionKey
+import Solver.Isa.Counter
+import Solver.Isa.MsrStatus
+import Solver.Isa.Debug
+import Solver.Isa.FaultMove
 import Solver.Isa.RepeatStore
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
@@ -46,6 +53,69 @@ open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
+    ``Solver.Core.CpuRule.interleaveSim,
+    ``Solver.Machine.Arch.X86.Halt.waiting,
+    ``Solver.Machine.Arch.X86.Halt.sti_hlt_wake,
+    ``Solver.Machine.Arch.Arm.irq_roundtrip,
+    ``Solver.Isa.x86IrqSim,
+    ``Solver.Isa.armIrqSim,
+    ``Solver.Isa.waiting_step,
+    ``Solver.Isa.masked_wait,
+    ``Solver.Isa.halt_effect,
+    ``Solver.Isa.Dispatch.refine,
+    ``Solver.Isa.Dispatch.simulation,
+    ``Solver.Isa.Dispatch.x86Entry,
+    ``Solver.Isa.Dispatch.armEntry,
+    ``Solver.Machine.Arch.X86.iretq_enter_isa,
+    ``Solver.Isa.Compare.Code.cmp_checked,
+    ``Solver.Isa.Compare.Code.consumer_checked,
+    ``Solver.Isa.Compare.Code.checked,
+    ``Solver.Isa.Compare.Code.output,
+    ``Solver.Isa.Compare.Code.move_result,
+    ``Solver.Isa.Compare.Code.first_step,
+    ``Solver.Isa.Compare.Code.last_step,
+    ``Solver.Isa.Compare.Code.unique,
+    ``Solver.Isa.Compare.Code.effect,
+    ``Solver.Isa.Compare.Code.interrupted,
+    ``Solver.Machine.Arch.X86.ProtectionKey.finish_result,
+    ``Solver.Machine.Arch.X86.ProtectionKey.refine,
+    ``Solver.Machine.Arch.X86.ProtectionKey.simulation,
+    ``Solver.Machine.Arch.X86.ProtectionKey.denied_fault,
+    ``Solver.Machine.Arch.X86.ProtectionKey.write_then_fault,
+    ``Solver.Isa.ProtectionKey.effect,
+    ``Solver.Isa.ProtectionKey.mixedSim,
+    ``Solver.Machine.Arch.X86.Counter.finish_result,
+    ``Solver.Isa.Counter.lfence_checked,
+    ``Solver.Isa.Counter.fence_shadow,
+    ``Solver.Isa.Counter.simulation,
+    ``Solver.Isa.Counter.effect,
+    ``Solver.Isa.Counter.trace_shape,
+    ``Solver.Isa.MsrStatus.clear_checked,
+    ``Solver.Isa.MsrStatus.Site.simulation,
+    ``Solver.Isa.MsrStatus.Site.refused,
+    ``Solver.Isa.MsrStatus.Site.fault_frame,
+    ``Solver.Isa.MsrStatus.Site.transfer_result,
+    ``Solver.Isa.MsrStatus.Site.success,
+    ``Solver.Isa.MsrStatus.Site.deterministic,
+    ``Solver.Isa.MsrStatus.effect,
+    ``Solver.Isa.Retirement.member_steps,
+    ``Solver.Isa.Retirement.family_trace,
+    ``Solver.Isa.Retirement.familySim,
+    ``Solver.Isa.Retirement.armFamilySim,
+    ``Solver.Machine.Arch.X86.Debug.finish_result,
+    ``Solver.Machine.Arch.X86.Debug.general_detect,
+    ``Solver.Isa.Debug.effect,
+    ``Solver.Isa.Debug.observed,
+    ``Solver.Isa.Debug.blocked,
+    ``Solver.Isa.Debug.mixedSim,
+    ``Solver.Machine.Arch.X86.flags_if,
+    ``Solver.Isa.FaultMove.Move.checked,
+    ``Solver.Isa.FaultMove.simulation,
+    ``Solver.Isa.FaultMove.success,
+    ``Solver.Isa.FaultMove.denied,
+    ``Solver.Isa.FaultMove.precise,
+    ``Solver.Isa.FaultMove.resume,
+    ``Solver.Isa.FaultMove.effect,
     ``Klean.Flow.balanceStepK_release_sound,
     ``Klean.FlowCheck.nested_release_preserves_outer,
     ``Klean.FlowCheck.nested_release_balanced,

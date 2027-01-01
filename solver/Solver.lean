@@ -13,6 +13,7 @@ import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Machine.DMA
 import Solver.Llvm.Summary
+import Solver.Llvm.Range
 import Solver.Llvm.Buffer
 import Solver.Llvm.Symbolic.Ram
 import Solver.Llvm.Equiv

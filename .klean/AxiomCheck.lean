@@ -31,6 +31,7 @@ import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Llvm.Loop
 import Solver.Llvm.Summary
+import Solver.Llvm.Range
 import Solver.Llvm.Buffer
 import Solver.Llvm.Symbolic.Ram
 import Solver.Llvm.Symbolic.RamLoop
@@ -328,6 +329,20 @@ open Lean
     ``Klean.Llvm.Symbolic.signed_cast,
     ``Klean.Llvm.Symbolic.unsigned_cast,
     ``Klean.Llvm.Symbolic.byte,
+    ``Klean.Llvm.Range.binop_sound,
+    ``Klean.Llvm.Range.operand_sound,
+    ``Klean.Llvm.Range.value_sound,
+    ``Klean.Llvm.Range.transfers_sound,
+    ``Klean.Llvm.Range.narrow_has,
+    ``Klean.Llvm.Range.guardFact_sound,
+    ``Klean.Llvm.Range.entails_sound,
+    ``Klean.Llvm.Range.visit_sound,
+    ``Klean.Llvm.Range.entry_inv,
+    ``Klean.Llvm.Range.reaches_inv,
+    ``Klean.Llvm.Range.never_stuck,
+    ``Klean.Llvm.Range.returns_defined,
+    ``Klean.Llvm.Range.edge_steps,
+    ``Klean.Llvm.Range.certify_sound,
     ``Klean.Llvm.Loop.visit_body,
     ``Klean.Llvm.Loop.run_succ,
     ``Klean.Llvm.Loop.run_mono,

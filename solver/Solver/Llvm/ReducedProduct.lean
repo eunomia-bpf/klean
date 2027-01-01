@@ -145,12 +145,6 @@ theorem signedSpan_sound {s : Span} (h : s.has x) (lt : x < 2^w) :
   simp only [signedSpan, signedOf, Word, show (2^w : Int) = ↑(2^w : Nat) by simp]
   repeat' first | split | omega
 
-def checkedAdd (fl : Flags) (m : Nat) (a b : Span) : Bool :=
-  let p := signedSpan m a
-  let q := signedSpan m b
-  decide (a.hi + b.hi < 2^m) && (!fl.nsw ||
-    decide (-(2^(m-1) : Int) ≤ p.1 + q.1 ∧ p.2 + q.2 < 2^(m-1)))
-
 def shiftOK (op : BinOp) (fl : Flags) (m : Nat) (b : Span) : Bool :=
   decide (b.hi < m) && match op with
     | .shl => !fl.nsw && !fl.nuw
@@ -170,7 +164,8 @@ def rangeOK (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Bool :=
       (q.2 < -1 ∨ -1 < q.1 ∨ -(sign : Int) < p.1))
   | .sub => (!fl.nuw || decide (b.hi ≤ a.lo)) && (!fl.nsw ||
     decide (-(sign : Int) ≤ p.1 - q.2 ∧ p.2 - q.1 < sign))
-  | .add => !fl.nuw && decide (-(sign : Int) ≤ p.1 + q.1 ∧ p.2 + q.2 < sign)
+  | .add => (!fl.nuw || decide (a.hi + b.hi < 2^m)) && (!fl.nsw ||
+    decide (-(sign : Int) ≤ p.1 + q.1 ∧ p.2 + q.2 < sign))
   | .mul => decide (a.hi * b.hi < 2^m) && (!fl.nsw ||
     decide (a.hi < sign ∧ b.hi < sign ∧ a.hi * b.hi < sign))
   | .shl => decide (b.hi < m) && decide (a.hi * 2^b.hi < 2^m) &&
@@ -200,10 +195,7 @@ theorem range_sound {op : BinOp} {fl : Flags} {a b : Span}
     have no : ¬(signedOf w (x % 2^w) = -(2^(w-1) : Int) ∧
         signedOf w (y % 2^w) = -1) := by omega
     simp [evalBinop, nz, no]
-  case add =>
-    simp [evalBinop, ok.1]
-    omega
-  case sub =>
+  case add | sub =>
     cases sw : fl.nsw <;> cases uw : fl.nuw <;> simp [sw, uw, evalBinop] at ok ⊢ <;> omega
   case mul =>
     have upper := Nat.mul_le_mul hx.2 hy.2
@@ -233,6 +225,29 @@ theorem range_sound {op : BinOp} {fl : Flags} {a b : Span}
     simp at low hi
     simp [evalBinop, sw, Nat.not_le_of_lt fit, Nat.not_le_of_lt small, signedOf, ax]
     omega
+
+/-- Masked operands can carry at most once. If the carry changes within
+the sum interval, the range contains both zero and the largest word. -/
+def Span.sum (a b : Span) (w : Nat) : Bound :=
+  if a.hi + b.hi < 2^w then some ⟨a.lo + b.lo, a.hi + b.hi⟩
+  else if 2^w ≤ a.lo + b.lo then some ⟨a.lo + b.lo - 2^w, a.hi + b.hi - 2^w⟩
+  else none
+
+theorem Span.sum_sound {a b : Span} (hx : a.has x) (hy : b.has y)
+    (ltx : x < 2^w) (lty : y < 2^w) : fit (maskU w (x + y)) (a.sum b w) := by
+  have lower := Nat.add_le_add hx.1 hy.1
+  have upper := Nat.add_le_add hx.2 hy.2
+  unfold sum maskU
+  split
+  · rename_i small
+    rw [Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt upper small)]
+    exact ⟨lower, upper⟩
+  split
+  · rename_i carry
+    rw [Nat.mod_eq_sub_mod (Nat.le_trans carry lower),
+      Nat.mod_eq_of_lt (show x + y - 2^w < 2^w by omega)]
+    exact ⟨Nat.sub_le_sub_right lower _, Nat.sub_le_sub_right upper _⟩
+  · trivial
 
 /-- The modular difference is monotone in the left operand and antitone
 in the right while the borrow stays constant. A change of borrow spans
@@ -494,13 +509,12 @@ def binary (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Value :=
   else if op == .xor then some (some (a.bitXor b))
   else if op == .sub && rangeOK .sub fl m a b then
     some (a.difference b m)
-  else if op == .add && checkedAdd fl m a b then
-    some (some ⟨a.lo + b.lo, a.hi + b.hi⟩)
   else if op == .or && decide (a.mayOnes &&& b.mayOnes = 0 ∧ a.hi + b.hi < 2^m) then
     some (some ⟨a.lo + b.lo, a.hi + b.hi⟩)
   else if op == .or && !fl.disjoint then some (some (a.bitOr b))
   else if opSafeWide op fl m || shiftOK op fl m b || rangeOK op fl m a b then
     match op with
+    | .add => some (a.sum b m)
     | .udiv => some (some (a.quotient b))
     | .urem => some (some (a.remainder b))
     | _ => some (scaleBound op m a b)
@@ -544,28 +558,6 @@ theorem binary_sound (op : BinOp) (fl : Flags) (w x y : Nat) {a b : Span}
     exact Span.difference_sound hx hy (Nat.mod_lt _ (Nat.pow_pos (by decide)))
   split
   · rename_i ok
-    have eq : op = .add := by
-      have h := (Bool.and_eq_true_iff.mp ok).1
-      cases op <;> first | rfl | contradiction
-    subst op
-    have chk := (Bool.and_eq_true_iff.mp ok).2
-    simp only [checkedAdd, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true',
-      decide_eq_true_eq] at chk
-    have lt := Nat.lt_of_le_of_lt (Nat.add_le_add hx.2 hy.2) chk.1
-    have sx := signedSpan_sound hx (Nat.mod_lt _ (Nat.pow_pos (by decide)))
-    have sy := signedSpan_sound hy (Nat.mod_lt _ (Nat.pow_pos (by decide)))
-    have safe : fl.nsw = true → -(2^(w-1) : Int) ≤ signedOf w (maskU w x) +
-        signedOf w (maskU w y) ∧ signedOf w (maskU w x) + signedOf w (maskU w y) ≤
-        (2^(w-1) : Int) - 1 := by
-      intro hs
-      have := chk.2.resolve_left (by simp [hs])
-      omega
-    refine ⟨maskU w x + maskU w y, ?_, Nat.add_le_add hx.1 hy.1, Nat.add_le_add hx.2 hy.2⟩
-    unfold maskU at lt safe ⊢
-    cases hs : fl.nsw <;> simp [evalBinary, deferred, evalBinop, lt, hs, maskU,
-      Nat.mod_eq_of_lt lt, safe]
-  split
-  · rename_i ok
     have eq : op = .or := by
       have h := (Bool.and_eq_true_iff.mp ok).1
       cases op <;> first | rfl | contradiction
@@ -599,6 +591,11 @@ theorem binary_sound (op : BinOp) (fl : Flags) (w x y : Nat) {a b : Span}
       cases op <;> simp [evalBinary, deferred, hz]
     have scaled := scaleBound_sound hx hy hz
     cases op <;> try exact ⟨z, result, scaled⟩
+    case add =>
+      simp [evalBinop, ← and_assoc] at hz
+      obtain ⟨_, rfl⟩ := hz
+      exact ⟨_, result, Span.sum_sound hx hy (Nat.mod_lt _ (Nat.two_pow_pos w))
+        (Nat.mod_lt _ (Nat.two_pow_pos w))⟩
     all_goals
       simp [opSafeWide, shiftOK, rangeOK] at ok
       simp [evalBinop] at hz

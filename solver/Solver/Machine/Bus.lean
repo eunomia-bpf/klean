@@ -41,6 +41,67 @@ result of the previous one, including write-one-to-clear masks. -/
 def drain (d : DeviceSpec) (s : d.State) (q : Queue) : d.State :=
   q.foldl (fun bank x => d.write bank x.1 x.2) s
 
+/-- A successful read on a known register, for any specification and
+including a nondeterministic register, needs an empty queue and leaves an
+empty one. -/
+private theorem issue_read {d : DeviceSpec} {s t : d.State} {q q' : Queue}
+    {a : Access} {r : Register}
+    (found : d.addressMap.find? (fun x =>
+      x.address == a.addr && x.space == a.space && x.width == a.width) = some r)
+    (rd : a.write = false)
+    (h : issue d s q a = some (t, q')) :
+    q = [] ∧ q' = [] ∧ d.read s r a.value = some t := by
+  unfold issue at h
+  rw [found] at h
+  simp only [rd, Bool.false_and, Bool.false_eq_true, ite_false, guard, failure,
+    Option.bind_eq_bind, Option.bind_some, List.isEmpty_iff] at h
+  split at h
+  · rename_i fit
+    split at h
+    · rename_i empty
+      cases hr : d.read s r a.value with
+      | none => rw [hr] at h; simp at h
+      | some u =>
+        rw [hr] at h
+        simp only [Option.bind_some] at h
+        obtain ⟨rfl, rfl⟩ := Option.some.inj h
+        exact ⟨empty, rfl, rfl⟩
+    · simp at h
+  · simp at h
+
+/-- Read an in-range value of a known register: the queue must be empty
+before and after the access and the result is the supplied read sample. -/
+theorem read_iff_spec {d : DeviceSpec} {s t : d.State} {q q' : Queue}
+    {a : Access} {r : Register}
+    (found : d.addressMap.find? (fun x =>
+      x.address == a.addr && x.space == a.space && x.width == a.width) = some r)
+    (fit : r.fits a.value = true) (rd : a.write = false) :
+    issue d s q a = some (t, q') ↔
+      q = [] ∧ q' = [] ∧ d.read s r a.value = some t := by
+  constructor
+  · intro h
+    obtain ⟨empty, done, read⟩ := issue_read found rd h
+    exact ⟨empty, done, read⟩
+  · rintro ⟨rfl, rfl, read⟩
+    unfold issue
+    simp only [found, Option.bind_eq_bind, Option.bind_some, fit, ite_true, pure,
+      rd, Bool.false_and, Bool.false_eq_true, ite_false, guard, failure,
+      List.isEmpty_nil, ite_true]
+    simp only [read, Option.bind_some]
+
+/-- A successful read empties the queue and must have begun empty, whatever
+the matched register and even when the read sample is nondeterministic. -/
+theorem read_empty {d : DeviceSpec} {s t : d.State} {q q' : Queue} {a : Access}
+    (rd : a.write = false) (h : issue d s q a = some (t, q')) :
+    q = [] ∧ q' = [] := by
+  unfold issue at h
+  cases he : d.addressMap.find? (fun r =>
+      r.address == a.addr && r.space == a.space && r.width == a.width) with
+  | none => simp [he] at h
+  | some r =>
+    obtain ⟨empty, done, _⟩ := issue_read he rd h
+    exact ⟨empty, done⟩
+
 /-- A read cannot bypass even a single posted write. For a deterministic
 register the returned value must be the sample taken before clearing. -/
 theorem read_iff (cfg : DeviceConfig) (s t : Bank) (q q' : Queue) (r : Register)

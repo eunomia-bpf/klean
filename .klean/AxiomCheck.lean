@@ -684,6 +684,8 @@ open Lean
     ``Klean.Llvm.ScalarOp.abs_poison,
     ``Klean.Llvm.Effect.next_scalar,
     ``Solver.Machine.Bus.read_iff,
+    ``Solver.Machine.Bus.read_iff_spec,
+    ``Solver.Machine.Bus.read_empty,
     ``Solver.Machine.Bus.drain_valid,
     ``Solver.Machine.DMA.flush_queue,
     ``Klean.Llvm.Effect.Hardware.routed_load,

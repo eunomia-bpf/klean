@@ -236,6 +236,21 @@ theorem noPartialStore {p : Platform} (size : X86.Size) (probe : Probe)
   obtain ⟨_, mem, _, _, _, _, _, rfl, _⟩ := precise _ probe site i s blocked h
   exact ⟨by unfold marker; split <;> simp, mem⟩
 
+open Solver.Core Solver.Isa.Jit Solver.Isa.Jit.Elf Solver.Machine.Image in
+theorem assemblyFetch {p : Platform} {Op R : Type} [DecidableEq R]
+    (target : Target p Op R) (file : ByteArray) (keep : Nat → Bool)
+    (spans : List (Word × Bytes)) (img : Image) (idx : Index Op)
+    (checked : assembly target keep file spans = some (img, idx))
+    (pc : Word) (bs : Bytes) (selected : (pc, bs) ∈ spans)
+    (M : MachineSemantics p) (init s : MachineState p)
+    (before : PhysicalMemory) (loaded : init.memory = load img before)
+    (protect : Protects M init img keep) (reach : Reachable M init s) :
+    (fetch s.memory pc.toNat bs.length).map UInt8.toBitVec = bs := by
+  obtain ⟨valid, allRows⟩ := assembly_sound checked
+  obtain ⟨op, hit⟩ := allRows pc bs selected
+  have initial : Loaded img init.memory := loaded.symm ▸ load_loaded (parse_check valid.parsed) before
+  exact (valid.fetch_eq initial protect reach hit).2
+
 open Solver.Core Solver.Isa.Jit in
 theorem jitTrace {p q : Platform} {Op R V : Type} [DecidableEq R]
     (b : Backend p Op R) (regs : RegMap V R) (mem : MemRel)
@@ -304,7 +319,7 @@ open Lean in
       ``recover, ``jitProgress, ``jitTrace, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
       ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace,
       ``shortIdt, ``noEarlyFence, ``armInterruptTrace, ``maskedHalt, ``armPair, ``writeKey,
-      ``counterTrace, ``refusedWrite, ``setGeneralDetect, ``armSequence, ``noPartialStore] do
+      ``counterTrace, ``refusedWrite, ``setGeneralDetect, ``armSequence, ``noPartialStore, ``assemblyFetch] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

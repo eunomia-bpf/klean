@@ -1111,6 +1111,23 @@ def fault_move(site, record):
                           compiler_barrier="memory" in clobbers))]
 
 
+def padding_paths(site, m):
+    """Alignment-only `.p2align N` (optional max skip): padding is a run of
+    one-byte `nop`s of at most `2^N - 1` bytes. Memory and data registers
+    are unchanged by the run; byte binding of the padding is external."""
+    require(site["signature"] == "void" and site.get("result") is None
+            and not site["operands"] and not site["callbr"] and not site.get("successors"))
+    clobbers = site["clobbers"]
+    require(site["constraints"] == ",".join("~{" + c + "}" for c in clobbers))
+    require(set(clobbers) <= {"dirflag", "fpsr", "flags", "cc"})
+    n = int(m[1])
+    require(0 <= n <= 16)
+    bound = (1 << n) - 1 if n else 0
+    case = Case("x86_64", f".p2align {n}", "", kind="padding", lengths=(bound,))
+    return [([case], dict(fallthrough=True, padding="external", max_padding=bound,
+                          alignment=n, compiler_barrier="memory" in clobbers))]
+
+
 def project(site, reason):
     """Return complete instruction paths and outstanding control obligations."""
     if (site["triple"].partition("-")[0] != "x86_64"
@@ -1181,6 +1198,8 @@ def project(site, reason):
         return wide_arithmetic(site, wide)
     if text in ("mfence", "sfence", "lfence", "pause"):
         return [([Case("x86_64", text, f".hintop .{text}", kind="hint")], dict(fallthrough=True))]
+    if m := re.fullmatch(r"\.p2align\s+(\d+)(?:\s*,\s*(\d+))?", text):
+        return padding_paths(site, m)
     if reason == "implicit-width" and (m := re.fullmatch(r"([a-z]+)\s+(.+)", text)):
         tokens = [SLOT.fullmatch(t.strip()) for t in m[2].split(",")]
         if all(t and t[2] in ("b", "w", "k", "q") for t in tokens):
@@ -1260,6 +1279,9 @@ def encode(case, mc):
         cmd.append("-mattr=+lse")
     if case.kind == "emptyRegister":
         return b""
+    if case.kind == "padding":
+        # Worst-case padding only: the run is bounded by 2^N - 1 bytes.
+        return b"\x90" * (case.lengths[0] if case.lengths else 0)
     if case.kind in ("directCall", "jump", "conditional"):
         # llvm-mc --show-encoding leaves symbolic fixups. Have its object
         # writer resolve the forward label, then check both bytes and text.
@@ -1314,6 +1336,20 @@ def initial (address : BitVec 64) : Cpu :=
 
 
 def transfer_certificate(case, data, name, encoded):
+    if case.kind == "padding":
+        bound = case.lengths[0] if case.lengths else 0
+        return f"""
+open Klean.Isa.IsaDischarge in
+theorem {name}Effect (n : Nat) (_h : n <= {bound}) :
+    Klean.Isa.IsaDischarge.x86 (List.replicate n (⟨.nop none, 1⟩ : _root_.X86.Instr))
+      fun s => s.setRip (s.rip + BitVec.ofNat 64 n) := Klean.Isa.IsaDischarge.nopRun n
+theorem {name} : let t := X86.run (List.replicate {bound} (⟨.nop none, 1⟩ : _root_.X86.Instr)) (initial 0)
+    t.stopped = false ∧ t.rip = {bound} ∧ t.regs = (initial 0).regs ∧ t.mem = (initial 0).mem ∧ t.flags = (initial 0).flags := by
+  have h := (Klean.Isa.IsaDischarge.nopRun {bound} (initial 0) (by rfl))
+  rw [h.1]
+  simp only [X86.Cpu.setRip_rip]
+  exact ⟨h.2, rfl, rfl, rfl, rfl⟩
+"""
     if case.kind == "emptyRegister":
         return f"""
 theorem {name}Effect (s : Cpu) (r : GPR) (width : Size) (v : Val) (h : s.getReg width r = v) :

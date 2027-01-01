@@ -26,6 +26,34 @@ theorem x86_append {p q : List Instr} {f g : Cpu → Cpu}
 
 theorem emptyMemoryClobber : x86 [] id := fun _ h => ⟨rfl, h⟩
 
+/-- One decoded `nop` advances only RIP by its encoded length. -/
+theorem nop_one : x86 [⟨.nop none, 1⟩] fun s => s.setRip (s.rip + 1) := by
+  apply x86_one
+  intro s h
+  exact ⟨by simp [_root_.X86.step, h], h⟩
+
+/-- A run of `nop`s of any length advances only RIP, by the total length.
+Memory, registers and flags are unchanged; the length is a premise, never
+a constant baked into the family. -/
+theorem nopRun (n : Nat) :
+    x86 (List.replicate n (⟨.nop none, 1⟩ : _root_.X86.Instr))
+      fun s => s.setRip (s.rip + BitVec.ofNat 64 n) := by
+  induction n with
+  | zero =>
+      intro s hs
+      exact ⟨by simp only [List.replicate_zero, _root_.X86.run_nil, BitVec.add_zero]; rfl, hs⟩
+  | succ n ih =>
+      intro s hs
+      rw [List.replicate_succ', Klean.Isa.X86.run_append]
+      have h1 := ih s hs
+      rw [h1.1]
+      have h2 := nop_one _ h1.2
+      rw [h2.1]
+      refine ⟨?_, h2.2⟩
+      simp only [Cpu.setRip_rip]
+      rw [BitVec.ofNat_add, BitVec.add_assoc]
+      cases s <;> simp [Cpu.setRip]
+
 /-- Decode the exact word. A successful decode alone does not exclude an
 unsupported opcode, so the result must remain error-free as well. -/
 def arm64 (word : BitVec 32) (effect : ArmState → ArmState) : Prop :=

@@ -127,6 +127,49 @@ theorem barrierReplay (key : Asm.Key) (hk : key.site.isBarrier = true)
 
 open Machine.Arch.Arm
 
+/-- The ISA contract for `n` one-byte padding `nop`s, for any bound `n`
+(the directive's `2^N - 1` limit is supplied by the caller, never baked
+in). Zero padding is the empty contract. -/
+def p2alignContract : Nat → AsmContract
+  | 0 => AsmContract.x86 ⟨.nop none, 1⟩ [] (fun u => u.setRip (u.rip + 1))
+      (by intro s hs; exact ⟨by simp [_root_.X86.step, hs], hs⟩)
+  | m + 1 => AsmContract.x86 ⟨.nop none, 1⟩ (List.replicate m ⟨.nop none, 1⟩)
+      (fun u => u.setRip (u.rip + BitVec.ofNat 64 (m + 1)))
+      (by exact nopRun (m + 1))
+
+/-- Padding execution: one retirement of the `n`-`nop` run. Memory and
+data registers are unchanged by the run itself; the first retirement
+clears the interrupt shadow. -/
+def padding (p : Platform) (site : Asm.Site) (n : Nat) : Rule (Machine.Arch.X86.platform p) :=
+  fun _k i s l t =>
+    l = marker site i ∧ (s.cpus i).arch.isa.stopped = false ∧
+    (t.cpus i).arch = Machine.Arch.X86.retire (s.cpus i).arch
+      ((fun u => u.setRip (u.rip + BitVec.ofNat 64 n)) (s.cpus i).arch.isa)
+
+/-- The padding effect: the same run with the shadow explicitly cleared,
+as after any retirement. -/
+def paddingEffect (p : Platform) (site : Asm.Site) (n : Nat) : Rule (Machine.Arch.X86.platform p) :=
+  fun _k i s l t =>
+    l = marker site i ∧ (s.cpus i).arch.isa.stopped = false ∧
+    (t.cpus i).arch.shadow = false ∧
+    (t.cpus i).arch.isa =
+      ((fun u => u.setRip (u.rip + BitVec.ofNat 64 n)) (s.cpus i).arch.isa)
+
+/-- A `.p2align`-only site (bound `n` on the padding length) is discharged
+by the generic `nop` run: the contract holds for every `n`, and padding
+execution refines to the shadow-cleared effect. Byte binding of the
+padding stays a premise, as in `residual`. -/
+theorem p2alignReplay (key : Asm.Key) (n : Nat) :
+    (p2alignContract n).target = .x86 ∧
+    Verified (fun k => decide (k = key)) (padding p key.site n)
+      (paddingEffect p key.site n) := by
+  refine ⟨by cases n <;> rfl, replay ?_⟩
+  rintro k found i s l t ⟨hl, live, eq⟩
+  obtain rfl := of_decide_eq_true found
+  unfold paddingEffect
+  rw [eq]
+  exact ⟨hl, live, rfl, rfl⟩
+
 def fetched (word : BitVec 32) : Rule (platform p) :=
   fun k i s l t => armRule (p := p) k.site word stepi i (s.cpus i) l (t.cpus i)
 

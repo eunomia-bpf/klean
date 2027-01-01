@@ -34,6 +34,7 @@ inline assembly inventories.
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
+| [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
@@ -215,8 +216,19 @@ preserve RIP, control, liveness and every graph instruction window, and
 keep shared memory coherent with the ISA store. A back edge can revisit
 earlier bytes. `LinkedGraph.keeps_poke` proves that a byte store outside
 all windows is permitted. The result closes this restricted property only.
-It gives no bound on interleaved execution and leaves actual handler
+It leaves actual handler
 behavior, runtime patching, address translation and boot reachability open.
+
+For straight-line ranges, `LinkedBlock.Mixed` also records whether each
+transition belongs to the selected CPU, since both kinds carry the same
+label. `LinkedBlock.SelectedBounded` bounds the selected steps by the
+instruction count of the recorded partition for any number of outside steps.
+Below that count the selected CPU can still step; at that count it cannot.
+Lean checked **2,356** such bounds on the same executable, up to 219
+instructions, including 101 prefixes that end before their symbol does.
+Conditional graphs have no such bound. The theorem does not say that the
+selected CPU is ever scheduled and bounds neither outside steps nor elapsed
+time.
 
 ### Linked scalar port exchanges
 

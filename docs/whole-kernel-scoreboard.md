@@ -25,6 +25,7 @@ inline assembly inventories.
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
+| [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
@@ -134,6 +135,18 @@ traversal of LLVM disassembly found 125 internal jumps reachable from the
 entry across 77 ranges, including backward jumps in 22 ranges. The other
 three contain internal jumps only outside the entry path. This traversal
 counts graph paths without testing flag feasibility.
+
+### Store range execution
+
+Every range with a [scalar store footprint](../solver/Solver/EndToEnd/LinkedWrites.lean)
+also has a [`LinkedWrites.Bounded`](../solver/Solver/EndToEnd/LinkedWritesBound.lean)
+theorem, **414** on the minimal image. The longest has 66 instructions. From a
+live entry and for each `k` up to the recorded count, the selected processor
+has exactly one execution of `k` steps. It preserves bytes outside the spans of
+those `k` instructions and, below the count, stops on the `k`-th recorded
+boundary. Fetch reads the loaded ELF bytes. The count ends at the first RET or
+unconditional direct JMP. Execution after that transfer, terminal faults,
+interference and the other processors remain open.
 
 ### External conditional destinations
 

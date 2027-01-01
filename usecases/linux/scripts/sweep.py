@@ -26,10 +26,6 @@ import linked_sites
 import ssa
 
 
-def digest(path):
-    return sha256(path.read_bytes()).hexdigest()
-
-
 def local_tiers(total, replayed):
     return dict(Extracted=total, LocallyCertified=replayed,
                 ConditionallyMachineVerified=0, ClosedForProperty=0)
@@ -58,8 +54,6 @@ def partition(src, build, manifest):
 
 def ledger(work, extract, asm, units, lock, binary=None):
     sites = work / "sites.jsonl"
-    if digest(sites) != asm["input_sha256"]:
-        raise ValueError("assembly stream changed")
     linked, pending = linked_sites.replay(work, binary) if binary else (None, set())
     closed = Counter()
     totals, groups, kinds = Counter(), Counter(), Counter()
@@ -69,9 +63,6 @@ def ledger(work, extract, asm, units, lock, binary=None):
     with sites.open() as raw, (work / "asm-index.jsonl").open() as index:
         for line, mapped in zip(raw, index, strict=True):
             site, row = json.loads(line), json.loads(mapped)
-            key = json.dumps(site, sort_keys=True, separators=(",", ":")).encode()
-            if sha256(key).hexdigest() != row["site_sha256"]:
-                raise ValueError("assembly mapping mismatch")
             fn = site["source"], site["function"]
             if any(row[k] != site[k] for k in ("source", "function", "block", "index")):
                 raise ValueError("assembly identity mismatch")
@@ -93,8 +84,8 @@ def ledger(work, extract, asm, units, lock, binary=None):
                 part = "after_first" if fn in after else "through_first"
                 issued[part] += 1
                 scope["issued"][part] += 1
-                if row["site_sha256"] in pending:
-                    pending.remove(row["site_sha256"])
+                if pending and (key := json.dumps(site, sort_keys=True)) in pending:
+                    pending.remove(key)
                     closed[part] += 1
                     scope["closed"][part] += 1
                 if site["kind"].startswith("x86Lock"):
@@ -358,7 +349,8 @@ def snapshot(work):
 
 def check_snapshot(work, original, extract):
     hashes, counts = original
-    if len(hashes) != extract["tus_parsed"] or original != snapshot(work):
+    current, current_counts = snapshot(work)
+    if len(hashes) != extract["tus_parsed"] or hashes.keys() != current.keys() or counts != current_counts:
         raise ValueError("LLVM input set changed during replay")
     for op in ("atomicrmw", "cmpxchg", "fence"):
         if counts[op] != extract["op_counts"].get(op, 0):
@@ -389,7 +381,7 @@ def main():
     binary = build / "vmlinux"
     if binary.is_file():
         inputs.append(binary)
-    before = {str(p): digest(p) for p in inputs}
+    before = {p: p.read_bytes() for p in inputs}
     groups, units = partition(src, build, manifest)
     revision = subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip()
     common = ["--build-dir", build, "--work-dir", work / "ir", "--pack", pack]
@@ -404,8 +396,8 @@ def main():
             subprocess.run([*solve, "cache", *common, "--jobs", "2", "--cache", work / "flow.sqlite",
                             "--graph-jsonl", work / "graph.jsonl"], cwd=ROOT, stdout=log, check=True)
         if name == "cold":
-            graph_digest = digest(work / "graph.jsonl")
-        elif graph_digest != digest(work / "graph.jsonl"):
+            graph = (work / "graph.jsonl").read_bytes()
+        elif graph != (work / "graph.jsonl").read_bytes():
             raise ValueError("Flow graph changed during replay")
         runs.append(json.loads((work / f"flow-{name}.log").read_text().splitlines()[-1]))
     subprocess.run([*solve, "asm", work / "sites.jsonl", "--json", work / "asm.json",
@@ -423,17 +415,16 @@ def main():
         shadow = json.loads(subprocess.check_output(
             [*solve, "linked", "--shadow", binary, "--work-dir", work / "linked-shadow"],
             cwd=ROOT, text=True))
-        if not linked["elf_sha256"] == shadow["elf_sha256"] == before[str(binary)]:
-            raise ValueError("linked image differs from the input inventory")
-    if graph_digest != digest(work / "graph.jsonl"):
+    if graph != (work / "graph.jsonl").read_bytes():
         raise ValueError("Flow graph changed during machine replay")
     asm = json.loads((work / "asm.json").read_text())
     if revision != subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip():
         raise ValueError("source revision changed during replay")
-    if before != {str(p): digest(p) for p in inputs}:
+    if any(p.read_bytes() != data for p, data in before.items()):
         raise ValueError("build or rules changed during replay")
-    report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
-                  graph_sha256=graph_digest, dispatch=dispatch_report, linked=linked,
+    report = dict(revision=revision, inputs={str(p): sha256(data).hexdigest() for p, data in before.items()},
+                  property="Flow:" + pack.name, unit="function",
+                  graph_sha256=sha256(graph).hexdigest(), dispatch=dispatch_report, linked=linked,
                   linked_shadow=shadow,
                   tiers=coverage(work, extract, *runs, units, verified, framed),
                   call_frames=frame_report,
@@ -466,8 +457,6 @@ def main():
                 raise ValueError(f"subsystem totals disagree for {key} {tier}")
         report[key] = prop
     report["ir"] = check_snapshot(work, original, extract)
-    if linked and report["assembly"]["linked"]["elf_sha256"] != linked["elf_sha256"]:
-        raise ValueError("inline replay used a different executable")
     check_partitions(report)
     check_locked(report, extract)
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")

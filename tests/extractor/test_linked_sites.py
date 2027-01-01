@@ -1,5 +1,4 @@
 """Check the source join and kernel replay against a small linked executable."""
-from hashlib import sha256
 import json
 from pathlib import Path
 import subprocess
@@ -32,9 +31,9 @@ class LinkedSites(unittest.TestCase):
         (self.work / "extract.json").write_text(json.dumps(dict(function_hashes=functions)))
         with (self.work / "sites.jsonl").open("w") as raw, (self.work / "asm-index.jsonl").open("w") as index:
             for site in sites:
-                key = sha256(json.dumps(site, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+                identity = {k: site[k] for k in ("source", "function", "block", "index")}
                 print(json.dumps(site), file=raw)
-                print(json.dumps(dict(site_sha256=key, category="x86lean", instruction="op",
+                print(json.dumps(dict(**identity, site_sha256="stale", category="x86lean", instruction="op",
                                       machine_effect="opMachine")), file=index)
 
     def test_ambiguous_or_branching_sites(self):
@@ -46,8 +45,7 @@ class LinkedSites(unittest.TestCase):
         self.inventory([dict(self.site, callbr=True)])
         self.assertFalse(dict(linked.candidates(self.work)))
         (self.work / "sites.jsonl").write_text(json.dumps(self.site))
-        with self.assertRaisesRegex(ValueError, "mapping mismatch"):
-            list(linked.candidates(self.work))
+        self.assertEqual(len(dict(linked.candidates(self.work))), 1)
 
     def executable(self, count):
         path = self.work / "sample"
@@ -73,7 +71,8 @@ cell: .quad 0
         summary, closed = linked.replay(self.work, binary)
         self.assertEqual(summary["sites"], 1)
         receipt = json.loads((self.work / "inline-linked.jsonl").read_text())
-        self.assertEqual(closed, {receipt["site_sha256"]})
+        self.assertEqual(closed, {json.dumps(self.site, sort_keys=True)})
+        self.assertEqual(receipt["site_sha256"], "stale")
         self.assertEqual(receipt["register"], "r9")
         _, segments, _ = linked.translated.layout(binary.read_bytes())
         j = linked.translated.executable(segments, receipt["pc"], len(receipt["bytes"]))

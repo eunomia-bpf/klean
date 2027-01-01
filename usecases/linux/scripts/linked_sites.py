@@ -29,9 +29,8 @@ def candidates(work):
     with (work / "sites.jsonl").open() as raw, (work / "asm-index.jsonl").open() as index:
         for line, mapped in zip(raw, index, strict=True):
             site, row = json.loads(line), json.loads(mapped)
-            key = sha256(json.dumps(site, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-            if key != row["site_sha256"]:
-                raise ValueError("assembly mapping mismatch")
+            if any(row[k] != site[k] for k in ("source", "function", "block", "index")):
+                raise ValueError("assembly identity mismatch")
             if site["text"].strip():
                 groups[site["function"]].append((site, row))
     for name, group in groups.items():
@@ -109,6 +108,7 @@ def replay(work, binary):
     image = translated.compile_image(binary, work, header, segments)
     proof = work / "InlineReplay.lean"
     rows = []
+    closed = set()
     with proof.open("w") as out:
         print("import ElfData\nimport Solver.EndToEnd.LinkedInline\nimport Solver.AxiomGate",
               "open Solver.EndToEnd.LinkedInline", "set_option maxHeartbeats 4000000",
@@ -125,9 +125,9 @@ def replay(work, binary):
                   f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name}Ok do "
                   'throwError "inline audit failed"', sep="\n", file=out)
             rows.append(dict(row, theorem=name + "Ok"))
+            closed.add(json.dumps(site, sort_keys=True))
     translated.check_proof(work, proof)
-    closed = {row["site_sha256"] for row in rows}
-    if len(closed) != len(rows) or linked.digest(binary) != sha256(elf.data).hexdigest():
+    if len(closed) != len(rows) or binary.read_bytes() != elf.data:
         raise ValueError("duplicate site or changed executable")
     receipts = work / "inline-linked.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))

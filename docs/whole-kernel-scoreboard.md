@@ -246,10 +246,11 @@ of fetch and write exclusion. The stronger prefix row supersedes that
 measurement on the same executable.
 
 The [translated replay](../solver/Solver/EndToEnd/TranslatedBlock.lean)
-closed all **2,206** straight-line ranges from the flat replay, covering
+closed all **2,206** straight-line ranges spanning a full symbol, covering
 8,542 instruction spans and 32,370 bytes. Every range has distinct physical
 and virtual addresses. Three cross a 4 KiB boundary. The replay excludes
-636 conditional graphs and 13,593 ranges without a flat proof.
+636 conditional graphs, 101 prefixes that end before the symbol does,
+and 13,492 ranges without a flat proof.
 The SHA-256 of `translated.jsonl` is
 `4c01f598f91cc73fa94fa01740f8d4f79484e016229fcd8a0ec6bc93387b888c`.
 

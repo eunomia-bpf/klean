@@ -131,6 +131,7 @@ import Solver.EndToEnd.PostedBudget
 import Solver.EndToEnd.PostedRetry
 import Solver.EndToEnd.PostedRetryReturn
 import Solver.EndToEnd.PostedRoundtrip
+import Solver.EndToEnd.RetryReplay
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
@@ -1793,6 +1794,8 @@ run_meta do
     ``Solver.EndToEnd.PostedRetryReturn.sent_append,
     ``Solver.EndToEnd.PostedRetryReturn.split,
     ``Solver.EndToEnd.PostedRetryReturn.execute,
+    ``Solver.EndToEnd.RetryReplay.match_drained,
+    ``Solver.EndToEnd.RetryReplay.execute,
     ``Solver.EndToEnd.CopyOut.buffered,
     ``Solver.EndToEnd.CopyOut.certified,
     ``Solver.EndToEnd.CopyOut.replay]

@@ -83,6 +83,36 @@ def intrinsic(ins):
     return match is not None and (match[1] != "bswap" or int(match[2]) % 16 == 0)
 
 
+def store_definitions(fn):
+    """Keep only word-producing candidates for the store checkers."""
+    ops = BINARY | CAST | {"select", "freeze", "gep"}
+    return [ins for _, _, ins in extract.instructions(fn) if ins.get("result") and
+            (ins["op"] in ops or (intrinsic(ins) and
+                                  reduced_product.TOTAL_INTRINSIC.fullmatch(ins["callee"])))]
+
+
+def store_sources(initial, definitions):
+    """Close over definitions in any block order. These facts are not
+    Dispatch cutpoints. Lean checks every binding of each proposed key."""
+    keys = set(initial)
+    while True:
+        size = len(keys)
+        for ins in definitions:
+            if ins["result"] in keys:
+                continue
+            if ins["op"] == "gep":
+                defined = known(keys, ins["base"]) and all(known(keys, v) for _, v in ins["steps"])
+            elif ins["op"] == "call":
+                # Only word-preserving internal calls enter store_definitions.
+                defined = all(known(keys, arg) for arg in ins["args"])
+            else:
+                defined = produces(keys, ins)
+            if defined:
+                keys.add(ins["result"])
+        if len(keys) == size:
+            return keys
+
+
 def solve(fn, *, loop_visits=0):
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
@@ -147,8 +177,11 @@ def solve(fn, *, loop_visits=0):
     if not ops["call"] and selectors and (ops["cbr"] or ops["switch"]) and not ops["unreachable"]:
         plans["Dispatch"] = [(b, sorted(v[1:] for v in incoming[b].words))
                              for b in blocks if incoming[b].words]
-    if not ops["call"] and stores and all(known(sources, v) for v in stores):
-        plans["DefinedStores"] = sorted(v[1:] for v in sources)
+    if not ops["call"] and stores:
+        if ops["gep"] and not all(known(sources, v) for v in stores):
+            sources = store_sources(sources, store_definitions(fn))
+        if all(known(sources, v) for v in stores):
+            plans["DefinedStores"] = sorted(v[1:] for v in sources)
     # Scalar calls preserve the write phase. Keep checked arithmetic out of this search.
     if not ops["checked"] and stores and ops["load"] and ordered:
         plans["AccessOrder"] = sorted(b for b in blocks if incoming[b].written)

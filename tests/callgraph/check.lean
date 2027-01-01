@@ -368,9 +368,9 @@ private def transformResult (op : String) (args : List Val) (dst := "x") : Memor
   dispatchStore .null ["x"] [0, 1] [⟨some dst, .call call⟩]
 
 -- Resume with the first slot's result and observe the next shared request.
-private def storeAfterReturn (code : Memory.Code) : Option EffectRequest := do
+private def storeAfterReturn (code : Memory.Code) (p : Word := 32) : Option EffectRequest := do
   let caller ← code.lookup 2
-  let .running f ← Effect.enter caller.fn [32, 64] { mem := Mem.empty } | none
+  let .running f ← Effect.enter caller.fn [p, 64] { mem := Mem.empty } | none
   let ⟨name, .call c⟩ :: rest := f.block.body | none
   let .running g := Payload.resumeCall f rest name c (.word 1) | none
   let resolve : Effect.Resolve := fun _ p _ => some p.toUInt64
@@ -392,5 +392,21 @@ example : storeAfterReturn (transformResult "llvm.ctlz.i32" [.int 32 0, .int 1 1
     some (.storePoison 32 4) := rfl
 example : checkedPayload (transformResult "llvm.ctlz.i32" [.int 32 0, .int 1 1] "unused") =
     true := by decide +kernel
+
+-- Use the returned word as the last index and store the low 32 bits.
+-- Keep the proposed keys fixed when poisoning either operand.
+private def indexedStore (base index : Val) : Memory.Code :=
+  dispatchStore .null ["p", "x"] [0, 1] [⟨some "x", .gep (.arr 4 (.i 8)) base
+    [⟨.i 64, .int 64 0⟩, ⟨.i 32, index⟩]⟩]
+
+example : Payload.Verified (indexedStore (.reg "p") (.reg "x")) :=
+  Payload.verified (g := memoryGraph) (by decide +kernel)
+example : storeAfterReturn (indexedStore (.reg "p") (.reg "x")) (ptrOf 1 32) =
+    some (.store .normal 32 4 33 .none) := rfl
+example : checkedPayload (indexedStore .poison (.reg "x")) = false := by decide +kernel
+example : checkedPayload (indexedStore (.reg "p") .poison) = false := by decide +kernel
+example : checkedPayload (indexedStore (.reg "p") (.reg "fp")) = false := by decide +kernel
+example : storeAfterReturn (indexedStore (.reg "p") .poison) (ptrOf 1 32) =
+    some (.storePoison 32 4) := rfl
 
 end CallGraphTests

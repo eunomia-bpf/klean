@@ -67,7 +67,11 @@ proposals. The test checks adjacent writes and one-byte overlaps at both ends of
 the table and a destination function. It also covers address wraparound
 and a code mapping truncated by one byte. It installs the two imports in
 reverse order with a nonzero load bias, checks both resulting pointers,
-and rejects duplicate, partially overlapping or wrapping slots.
+and rejects duplicate, partially overlapping or wrapping slots. In the
+same installed memory it checks the addresses and code bytes for all
+three dispatch slots and fetches through both import pointers. A separate
+sequence writes one slot twice and checks the last zero-filled byte of
+each image and an address outside both images.
 
 ## Measured build
 
@@ -227,6 +231,56 @@ the bias and counts slots separately from `LinkedBinaryClosed`.
 
 This ideal load does not establish runtime placement, address translation,
 other loader writes, call reachability or execution of the fetched bytes.
+
+### Memory outside function import slots
+
+For a checked placement, `Solver.Certificate.LinkedArray.memoryPreserved`
+covers any sequence of eight-byte writes at the listed function slots.
+The sequence may omit slots, repeat a slot or write arbitrary values.
+Every provider segment and every client byte outside the listed slots
+retain the loaded contents, including zero-filled tails. Addresses outside
+both images retain their prior values.
+
+The sweep reports one checked layout under
+`function_relocations.memory_preservation` when the placement fits. The
+count leaves `LinkedBinaryClosed` unchanged. The proof does not cover
+writes to other locations or establish which writes a runtime loader makes.
+
+### Dispatch and imports in one memory
+
+On the [measured build](#measured-build), the replay placed musl at a bias
+of 4,276,224 bytes. `Solver.Certificate.LinkedArray.jointFetch` checks all
+eight dispatch slots in the same memory used to fetch through the 119
+installed imports. For any prior memory and any order of the listed writes,
+each index still selects its original function. Every byte window inside
+that function agrees with the BusyBox executable. The theorem leaves the
+choice of index and the execution of the selected function open.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Dispatch slots sharing the checked layout and writes with provider fetches | 8 | 8 | 8 | 8 |
+
+The sweep reports `dispatch_table.installed_fetch` only when the proposed
+layout fits. It counts repeated slots separately and leaves
+`LinkedBinaryClosed` unchanged.
+
+### Partially installed imports
+
+`Solver.Certificate.LinkedArray.partialFetch` covers every point between
+the listed writes, including the initial and final stores, in any order.
+At each point the eight dispatch slots and the imports already installed
+fetch the corresponding file bytes in the same memory. Each pending slot
+still reads the eight-byte word it held before installation. That word
+need not be a valid function pointer.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Function slots at every installation boundary | 119 | 119 | 119 | 119 |
+
+`function_relocations.partial_fetch` counts each slot once across all
+orders and boundaries. Like the complete fetch proof, it requires a
+checked placement of both images. The result assumes the listed writes
+with no intervening changes. Runtime binding and execution remain open.
 
 ### Linked ELF
 

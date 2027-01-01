@@ -15,11 +15,14 @@ import equality_guard
 import exact_division
 import funnel
 import funnel_multiple
+import variable_funnel
 import leading_zeros
+import modular_product
 import guard_bounds
 import signed_guard
 import population
 import signed_remainder
+import constant_quotient
 import signed_product
 import signed_shift
 import reversal
@@ -29,6 +32,7 @@ import trailing_zeros
 import unsigned_saturation
 import signed_saturation
 import scaling
+import overflow_pair
 
 
 def loop_bounds():
@@ -420,11 +424,14 @@ if __name__ == "__main__":
     exact_division.main()
     funnel.main()
     funnel_multiple.main()
+    variable_funnel.main()
     leading_zeros.main()
+    modular_product.main()
     guard_bounds.main()
     signed_guard.main()
     population.main()
     signed_remainder.main()
+    constant_quotient.main()
     signed_product.main()
     signed_shift.main()
     reversal.main()
@@ -438,3 +445,4 @@ if __name__ == "__main__":
     pointers()
     choices()
     calls()
+    overflow_pair.main()

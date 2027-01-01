@@ -177,31 +177,81 @@ def applyByte (s : Bank) (b : UInt8) : Bank :=
 
 variable {p : Platform}
 
+private theorem overwrite {α : Type} (f : Nat → α) (x y : α) :
+    DMA.update (DMA.update f d x) d y = DMA.update f d y := by
+  funext k
+  by_cases h : k = d <;> simp [DMA.update, h]
+
+private theorem unchanged {α : Type} (f : Nat → α) :
+    DMA.update f d (f d) = f := by
+  funext k
+  by_cases h : k = d <;> simp [DMA.update, h]
+
 /-- An accepted request followed by a complete drain on the selected device. -/
-private theorem issue {spec : DeviceSpec} (s : DMA.State p spec)
+private theorem issue {spec : DeviceSpec} (s : DMA.State p spec) (empty : s.bus d = [])
     (a : Bus.Access) (bank : spec.State) (q : Bus.Queue)
-    (accepted : Bus.issue spec (s.devices d) (s.bus d) a = some (bank, q)) :
-    ∃ t, Steps (DMA.machine p spec) s
-        (.vis (a.event i d) :: List.replicate q.length .tau) t ∧
-      t.bus d = [] ∧ t.memory = s.memory ∧ t.devices d = Bus.drain spec bank q := by
+    (accepted : Bus.issue spec (s.devices d) [] a = some (bank, q)) :
+    Steps (DMA.machine p spec) s (.vis (a.event i d) :: List.replicate q.length .tau)
+      { s with devices := DMA.update s.devices d (Bus.drain spec bank q) } := by
   let u : DMA.State p spec :=
     { s with devices := DMA.update s.devices d bank, bus := DMA.update s.bus d q }
   have io : (DMA.machine p spec).step s (.vis (a.event i d)) u :=
-    DMA.Step.io s i d a bank q accepted
+    DMA.Step.io s i d a bank q (by rw [empty]; exact accepted)
   have flush := DMA.flush_queue u d
   rw [show u.bus d = q by simp [u, DMA.update],
       show u.devices d = bank by simp [u, DMA.update]] at flush
-  exact ⟨_, .step io flush, by simp [DMA.update], rfl, by simp [DMA.update]⟩
+  have restore : DMA.update s.bus d [] = s.bus := by rw [← empty, unchanged]
+  simp only [u, overwrite, restore] at flush
+  exact .step io flush
 
 private theorem send_steps (posted : Bool) (ok : c.valid = true) (b : UInt8)
     (s : DMA.State p (c.registerBank posted).spec) (empty : s.bus d = []) :
-    ∃ t, Steps (DMA.machine p (c.registerBank posted).spec) s
-        (.vis ((send c b).event i d) :: (if posted then [.tau] else [])) t ∧
-      t.bus d = [] ∧ t.memory = s.memory ∧ t.devices d = applyByte c (s.devices d) b := by
+    Steps (DMA.machine p (c.registerBank posted).spec) s
+      (.vis ((send c b).event i d) :: (if posted then [.tau] else []))
+      { s with devices := DMA.update s.devices d (applyByte c (s.devices d) b) } := by
   cases posted
-  · exact issue i d s (send c b) _ [] (by rw [empty]; exact issue_data c false ok _ b)
-  · exact issue i d s (send c b) _ [(c.dataRegister true, b.toUInt64)]
-      (by rw [empty]; exact issue_data c true ok _ b)
+  · exact issue i d s empty (send c b) _ [] (issue_data c false ok _ b)
+  · exact issue i d s empty (send c b) _ [(c.dataRegister true, b.toUInt64)]
+      (issue_data c true ok _ b)
+
+/-- Choose a schedule that drains only this device. Even nonempty queues on
+other devices are left intact, as are all fields outside the selected bank. -/
+theorem execute_schedule_exact (posted : Bool) (ok : c.valid = true) (vs bs : List UInt8)
+    (s : DMA.State p (c.registerBank posted).spec) (empty : s.bus d = []) :
+    Steps (DMA.machine p (c.registerBank posted).spec) s
+      (schedule c i d posted (trace c i d vs bs))
+      { s with devices :=
+          DMA.update s.devices d ((bs.take (vs.countP c.ready)).foldl (applyByte c) (s.devices d)) } := by
+  have nil : schedule c i d posted [] = [] := by simp [schedule]
+  induction vs generalizing bs s with
+  | nil =>
+    simp only [trace, nil, List.countP_nil, List.take_zero]
+    erw [List.foldl_nil, unchanged]
+    exact .refl _
+  | cons v vs ih =>
+    cases bs with
+    | nil =>
+      simp only [trace, nil, List.take_nil]
+      erw [List.foldl_nil, unchanged]
+      exact .refl _
+    | cons b bs =>
+      have rd := issue i d s empty (poll c v) (s.devices d) [] (issue_poll c posted _ v)
+      simp only [Bus.drain, List.foldl_nil, unchanged] at rd
+      rw [trace]
+      cases h : c.ready v with
+      | false =>
+        cases posted <;> simpa [schedule, output_poll, h] using rd.trans (ih (b :: bs) s empty)
+      | true =>
+        let bank := applyByte c (s.devices d) b
+        let u : DMA.State p (c.registerBank posted).spec :=
+          { s with devices := DMA.update s.devices d bank }
+        have rest := ih bs u empty
+        rw [show u.devices d = bank by simp [u, DMA.update]; rfl] at rest
+        have run := rd.trans ((send_steps c i d posted ok b s empty).trans rest)
+        dsimp only [u] at run
+        erw [overwrite] at run
+        cases posted <;>
+          simpa [schedule, output_poll, output_send, h] using! run
 
 /-- Both modes execute the same polls and commit exactly the ready prefix.
 This selects a finite schedule and assumes no device progress. -/
@@ -211,33 +261,8 @@ theorem execute_schedule (posted : Bool) (ok : c.valid = true) (vs bs : List UIn
         (schedule c i d posted (trace c i d vs bs)) t ∧
       t.bus d = [] ∧ t.memory = s.memory ∧
       t.devices d = (bs.take (vs.countP c.ready)).foldl (applyByte c) (s.devices d) := by
-  have nil : schedule c i d posted [] = [] := by simp [schedule]
-  induction vs generalizing bs s with
-  | nil =>
-    simp only [trace, nil, List.countP_nil, List.take_zero]
-    exact ⟨s, .refl _, empty, rfl, rfl⟩
-  | cons v vs ih =>
-    cases bs with
-    | nil =>
-      simp only [trace, nil, List.take_nil]
-      exact ⟨s, .refl _, empty, rfl, rfl⟩
-    | cons b bs =>
-      obtain ⟨u, rd, drained, mem, bank⟩ := issue i d s (poll c v) (s.devices d) []
-        (by rw [empty]; exact issue_poll c posted _ v)
-      change u.devices d = s.devices d at bank
-      rw [trace]
-      cases h : c.ready v with
-      | false =>
-        obtain ⟨t, rest, done, keep, final⟩ := ih (b :: bs) u drained
-        refine ⟨t, ?_, done, keep.trans mem, by simpa [h, bank] using final⟩
-        cases posted <;> simpa [schedule, output_poll] using rd.trans rest
-      | true =>
-        obtain ⟨w, wr, clear, sameMem, update⟩ := send_steps c i d posted ok b u drained
-        obtain ⟨t, rest, done, keep, final⟩ := ih bs w clear
-        refine ⟨t, ?_, done, keep.trans (sameMem.trans mem), ?_⟩
-        · cases posted <;> simpa [schedule, output_poll, output_send] using rd.trans (wr.trans rest)
-        · simp only [update, bank] at final
-          simpa [h] using! final
+  exact ⟨_, execute_schedule_exact c i d posted ok vs bs s empty, empty, rfl,
+    by simp [DMA.update]; rfl⟩
 
 /-- Synchronous specialization with no silent steps. -/
 theorem execute (ok : c.valid = true) (vs bs : List UInt8)

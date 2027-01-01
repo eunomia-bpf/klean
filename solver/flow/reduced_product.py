@@ -25,15 +25,21 @@ class Span:
     def clip(self, width):
         return self if self.hi is not None and self.hi < 1 << width else Span(0, (1 << width) - 1)
 
+    def masked(self, width):
+        """Mask endpoints only when every value loses the same multiple."""
+        modulus = 1 << width
+        if self.lo // modulus != self.hi // modulus:
+            return WORD
+        return Span(self.lo % modulus, self.hi % modulus)
+
     def truncate(self, fw, tw, flags):
-        """A common quotient makes the masked result monotone on this span."""
         s = self.clip(fw)
         modulus = 1 << tw
         if flags.get("nuw") and s.hi >= modulus:
             return None
-        if s.lo // modulus != s.hi // modulus:
+        result = s.masked(tw)
+        if result == WORD:
             return None if flags.get("nsw") else Span(0, modulus - 1)
-        result = Span(s.lo % modulus, s.hi % modulus)
         if flags.get("nsw"):
             # A span crossing a sign bit has no single signed interval.
             if s.lo < 1 << (fw - 1) <= s.hi or result.lo < 1 << (tw - 1) <= result.hi:
@@ -48,8 +54,9 @@ class Span:
 
     def remainder(self, divisor):
         """Remainder of nonnegative magnitudes with a positive divisor."""
-        if self.hi < divisor.lo:
-            return self
+        q = self.lo // divisor.hi
+        if q == self.hi // divisor.lo:
+            return Span(self.lo - q * divisor.hi, self.hi - q * divisor.lo)
         return Span(0, min(self.hi, divisor.hi - 1))
 
     def divisible_by(self, divisor):
@@ -191,10 +198,9 @@ def binary(op, flags, width, left, right):
         fits = -sign <= lo and hi < sign
         if flags.get("nsw") and not fits:
             return None
-        if upper < 2 * sign:
-            return Span(a.lo * b.lo, upper)
-        if not fits:
-            return WORD
+        result = Span(a.lo * b.lo, upper).masked(width)
+        if result != WORD or not fits:
+            return result
         return Span.from_signed(lo, hi, width)
     if op in ("ashr", "lshr") and b.hi < width:
         # Alignment for the largest shift implies alignment for every smaller one.
@@ -288,21 +294,25 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                 hi, lo, count = (read(env, arg, width) for arg in ins["args"])
                 if hi is None or lo is None or count is None:
                     return None
-                count = count.clip(width)
-                if count.lo != count.hi:
-                    return WORD
-                hi, lo = hi.clip(width), lo.clip(width)
-                n = count.lo % width
-                if not n:
-                    return hi if intrinsic[1] == "fshl" else lo
-                offset = width - n if intrinsic[1] == "fshl" else n
-
-                def window(a, b):
-                    return ((a << width | b) >> offset) & ((1 << width) - 1)
-
+                hi, lo, count = hi.clip(width), lo.clip(width), count.clip(width)
+                left = intrinsic[1] == "fshl"
                 va, vb = hi.varying_bits(), lo.varying_bits()
-                return Span(window(hi.lo & ~va, lo.lo & ~vb),
-                            window(hi.lo | va, lo.lo | vb))
+                must = ((hi.lo & ~va) << width) | (lo.lo & ~vb)
+                may = ((hi.lo | va) << width) | (lo.lo | vb)
+                mask = (1 << width) - 1
+
+                def window(amount):
+                    n = amount % width
+                    if not n:
+                        return hi if left else lo
+                    offset = width - n if left else n
+                    return Span((must >> offset) & mask, (may >> offset) & mask)
+
+                # Every further count repeats a window from the first period.
+                result = window(count.lo)
+                for amount in range(count.lo + 1, min(count.hi + 1, count.lo + width)):
+                    result = hull(result, window(amount))
+                return result
             if intrinsic[1] in ("ctpop", "bitreverse", "bswap"):
                 if len(ins["args"]) != 1:
                     return None
@@ -313,7 +323,9 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                 varying = a.varying_bits()
                 must, may = a.lo & ~varying, a.lo | varying
                 if intrinsic[1] == "ctpop":
-                    return Span(must.bit_count(), may.bit_count())
+                    # Only the masks themselves can attain the extreme counts.
+                    return Span(must.bit_count() + (must < a.lo),
+                                may.bit_count() - (a.hi < may))
                 if intrinsic[1] == "bswap" and width % 16:
                     return None
 
@@ -470,10 +482,26 @@ def guard_bounds(test, selector, env):
 
 def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
     env = snapshot.copy()
+    # A checked pair lives outside the scalar environment, only through
+    # consecutive projections in this block. Raw extracts emit Instr.extram.
+    pair = None
     for ins in body[:-1]:
         name = ins.get("result")
+        value = None
+        if ins["op"] == "extractvalue" and "idx" in ins:
+            if pair and ins["v"] == pair[0] and ins["idx"] in (0, 1):
+                value = Span(0, (1 << pair[1]) - 1 if ins["idx"] == 0 else 1)
+        else:
+            pair = None
+            if ins["op"] == "call" and "checked" in ins:
+                width = int(ins["checked"][2])
+                args = ins["args"]
+                if (name and width > 0 and len(args) == 2 and
+                        all(read(env, arg, width) is not None for arg in args)):
+                    pair = (name, width)
+            elif name:
+                value = evaluate(ins, env, snapshot, pred, slot, calls)
         if name:
-            value = evaluate(ins, env, snapshot, pred, slot, calls)
             if value is None:
                 env.pop(name, None)
             else:
@@ -503,7 +531,8 @@ def live_inputs(blocks):
     for label, body in blocks.items():
         for ins in body:
             uses = [ins.get(k) for k in ("lhs", "rhs", "v", "base", "cond")]
-            if ins["op"] == "call" and (TOTAL_INTRINSIC.fullmatch(ins["callee"] or "") or
+            if ins["op"] == "call" and ("checked" in ins or
+                                        TOTAL_INTRINSIC.fullmatch(ins["callee"] or "") or
                                         ZERO_COUNT.fullmatch(ins["callee"] or "")):
                 uses.extend(ins["args"])
             if ins["op"] == "select":

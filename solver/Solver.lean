@@ -43,3 +43,4 @@ import Solver.BpfLeanReal
 import Solver.Conformance
 import Solver.ThirdParty
 import Solver.Certificate.FlowOwnership
+import Solver.Resource

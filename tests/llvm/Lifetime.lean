@@ -47,9 +47,9 @@ def quiet : Fn :=
                  ⟨some "v", .load (.i 64) (.reg "p") 8⟩,
                  marker "llvm.lifetime.end.p0" [.reg "p"]], .ret none⟩] }
 
-example : ReadOnly.checkReturning quiet = true := by decide +kernel
-example : StepBound.check quiet [] 4 = true := by decide +kernel
+example : Solver.EndToEnd.ReadOnly.checkReturning quiet = true := by decide +kernel
+example : Solver.EndToEnd.StepBound.check quiet [] 4 = true := by decide +kernel
 -- Other intrinsics stay effects of the caller.
-example : SSA.external ⟨.fn "llvm.memset.p0.i64", [], none, false⟩ = false := by decide +kernel
+example : Solver.EndToEnd.SSA.external ⟨.fn "llvm.memset.p0.i64", [], none, false⟩ = false := by decide +kernel
 
 end Klean.Tests.LlvmLifetime

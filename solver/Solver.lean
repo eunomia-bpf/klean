@@ -9,6 +9,7 @@ import Solver.Flow.Projection
 import Solver.FlowCheck
 import Solver.Llvm.Syntax
 import Solver.Llvm.Memory
+import Solver.Llvm.Private
 import Solver.Llvm.Semantics
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic

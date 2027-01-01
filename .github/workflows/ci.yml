@@ -117,6 +117,8 @@ jobs:
           python3 tests/llvm/equiv_check.py /tmp/klean-llvm-equiv
           python3 tests/llvm/protocol_check.py
           python3 tests/llvm/ram_check.py /tmp/klean-llvm-ram
+      - name: Private memory separation
+        run: lake env lean -DwarningAsError=true tests/llvm/Private.lean
       - name: Flow CFG checks
         run: lake env lean tests/flow/check.lean
       - name: Grace period checks

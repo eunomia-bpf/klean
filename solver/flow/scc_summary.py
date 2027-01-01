@@ -156,6 +156,8 @@ def call_info(fn, attrs):
     Reject alignment ambiguity and unsupported multiline signatures."""
     calls = []
     for line in fn["body"]:
+        if extract.DEBUG_CALL.match(line.strip()):
+            continue
         m = re.match(rf"\s*(?:%{extract.SYMBOL}\s*=\s*)?(?:musttail |notail |tail )?"
                      r"(?:call|invoke|callbr)\s+(.*)", line)
         if not m:

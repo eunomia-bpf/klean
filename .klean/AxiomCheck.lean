@@ -109,6 +109,7 @@ import EnvSpec.Flow
 import EnvSpec.FlowScan
 import Solver.ThirdParty
 import Solver.Binary
+import Solver.Binary.Import
 import Solver.Certificate.FlowOwnership
 import Solver.Llvm.Symbolic.Call
 open Lean
@@ -1329,6 +1330,7 @@ open Lean
     ``Solver.Binary.Artifact.File.le_eq,
     ``Solver.Binary.Artifact.File.parsed,
     ``Solver.Binary.Artifact.fetch_slice,
+    ``Solver.Binary.Import.receipt,
     ``Solver.Binary.Artifact.linked,
     ``Solver.Certificate.LinkedFlow.scalar_frame,
     ``Solver.Certificate.LinkedFlow.advance,

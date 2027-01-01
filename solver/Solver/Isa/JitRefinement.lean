@@ -93,6 +93,26 @@ def simulation (checked : b.Checked table) (env : MachineSemantics P) :
       (CpuRule.interleave (b.spec table) env) some :=
   CpuRule.interleaveSim env (b.sound table checked)
 
+/-- Compose a checked scalar table with instructions that can fault or
+take multiple steps. A present row owns its PC even when fetch fails. -/
+def dispatch (checked : b.Checked table) (other : Dispatch.Lookup P) : Dispatch.Lookup P :=
+  fun i c => match table (b.observe c.arch).pc with
+    | none => other i c
+    | some _ => some ⟨b.actual table, b.spec table, b.sound table checked⟩
+
+theorem dispatch_iff (checked : b.Checked table) (other : Dispatch.Lookup P)
+    (i : CpuId) (c : CpuState P) (l : Label) (d : CpuState P) :
+    Dispatch.issue (b.dispatch table checked other) Dispatch.Entry.actual i c l d ↔
+      b.actual table i c l d ∨
+        (table (b.observe c.arch).pc = none ∧ Dispatch.issue other Dispatch.Entry.actual i c l d) := by
+  cases h : table (b.observe c.arch).pc with
+  | some row => simp [Dispatch.issue, dispatch, h]
+  | none =>
+    have absent : ¬ b.actual table i c l d := by
+      rintro ⟨row, ⟨hit, _⟩, _⟩
+      simp [h] at hit
+    simp [Dispatch.issue, dispatch, h, absent]
+
 variable (regs : RegMap V R) (mem : MemRel)
 
 def project (s : P.ArchState) := (b.observe s).project regs mem

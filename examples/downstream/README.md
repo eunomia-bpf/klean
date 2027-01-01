@@ -29,7 +29,9 @@ masked HLT, protection keys, counter reads, refused MSR transfers and
 debug register writes. A denied byte prevents a partial scalar store.
 A failed division retains the exception event across silent steps without
 retiring a compiler barrier or changing software control.
-AxiomGate audits all 28 results.
+The `repeatFault` proof combines a checked scalar table and a table of
+repeated string operations. At a fetched string row with a nonzero count,
+a denied element enters the page-fault gate. AxiomGate audits all 29 results.
 
 `jitTrace` takes a checked PC index, a finite list of rows, register and
 byte address maps, and a guest transition rule. Use `Solver.Isa.Jit.X64.backend`

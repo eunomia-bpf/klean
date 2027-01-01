@@ -297,10 +297,36 @@ theorem divideTrap {p : Platform} (k : Wide.Code) (site : EnvSpec.Asm.Site)
   obtain ⟨rfl, noMarker, _, _, _, _, _, _, ctrl⟩ := k.precise site gate i c d l bad step
   exact ⟨rfl, noMarker, ctrl⟩
 
+open Solver.Core Solver.Isa Solver.Isa.Jit Solver.Machine.Arch.X86 in
+/-- A denied element in a mixed table has only a fault transition.
+The scalar table has priority, so its absence at this PC is required. -/
+theorem repeatFault {p : Platform} (scalar : FamilyTable X64.Code)
+    (ok : (X64.backend p).Checked scalar) (strings : FamilyTable Repeat.Code)
+    (pol : Repeat.Policy) (other : Dispatch.Lookup (platform p))
+    (i : CpuId) (c d : CpuState (platform p)) (l : Label)
+    (k : Repeat.Code) (site : EnvSpec.Asm.Site) (va : VirtAddr) (code : X86.Val)
+    (miss : scalar (c.arch : State).isa.rip = none)
+    (hit : strings (c.arch : State).isa.rip = some ⟨k, Repeat.bytes k, some site⟩)
+    (live : (c.arch : State).isa.stopped = false)
+    (fetch : X64.fetch (c.arch : State).isa (Repeat.bytes k).length = Repeat.bytes k)
+    (more : Repeat.count c.arch ≠ 0)
+    (deny : Repeat.denied pol k c.arch c.tlb = some (va, code)) :
+    let table := (X64.backend p).dispatch scalar ok (Repeat.lookup strings pol other)
+    Dispatch.issue table Dispatch.Entry.actual i c l d ↔
+      l = .vis (.exceptionEnter i 14 code.toNat.toUInt64) ∧
+      d = { c with arch := pageFault c.arch (pol.gate c.arch) va code } := by
+  have absent : ¬ (X64.backend p).actual scalar i c l d := by
+    rintro ⟨row, ⟨found, _⟩, _⟩
+    cases miss.symm.trans found
+  have skip : scalar ((X64.backend p).observe c.arch).pc = none := miss
+  dsimp only
+  rw [Backend.dispatch_iff, Repeat.issue_iff strings pol other site k _ i c d l hit]
+  simp [absent, skip, fetch, Repeat.rule, live, more, deny]
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
-  for n in [``divideTrap, ``groupedTrace, ``literalTrace,
+  for n in [``repeatFault, ``divideTrap, ``groupedTrace, ``literalTrace,
       ``recover, ``jitProgress, ``jitTrace, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
       ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace, ``writeBaseTrace,
       ``shortIdt, ``noEarlyFence, ``armInterruptTrace, ``maskedHalt, ``armPair, ``writeKey,

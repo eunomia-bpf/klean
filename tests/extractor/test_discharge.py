@@ -158,6 +158,41 @@ class DischargeTest(unittest.TestCase):
                 D.project(dict(rows[0], **change), "unsupported")
         self.assertFalse(D.project(dict(rows[0], text="rep stosb; nop"), "unsupported"))
 
+    def test_repeat_transfers(self):
+        moves = []
+        for suffix in "bwlq":
+            row, = extract(f'%r = call {{ ptr, ptr, i64 }} asm sideeffect "rep movs{suffix}", '
+                           '"={di},={si},={cx},0,1,2,~{memory}"(ptr %p, ptr %p, i64 4)')
+            moves.append(row)
+        store, = extract('%r = call { i64, ptr, i64 } asm sideeffect "rep stosb", '
+                         '"={cx},={di},={rsp},{ax},0,1,{rsp}"(i32 1, i64 3, ptr %p, i64 0)')
+        body = ('rep stosb\n.pushsection .meta, "a"\n.4byte (2 << 5) $| 7\n.popsection\n'
+                '.pushsection .other, "ax"\ncall Alternate\n.popsection')
+        alt = dict(store, text=body)
+        bad = [dict(alt, text=body.replace("Alternate", "*%rax")),
+               dict(alt, text=body.replace("call Alternate", "nop; call Alternate")),
+               dict(alt, text=body.replace(".4byte", ".inst")),
+               dict(alt, text=body.replace("rep stosb", "rep stosq")),
+               dict(moves[0], operands=["ptr %p", "ptr %p", "i32 4"]),
+               dict(moves[0], constraints="={di},={si},={cx},1,0,2,~{memory}"),
+               dict(moves[0], text="rep movsb; nop")]
+        with tempfile.TemporaryDirectory() as tmp:
+            with (Path(tmp) / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, moves + [alt] + bad), Path(tmp), "llvm-mc", mapping)
+                mapping.seek(0)
+                rows = list(map(json.loads, mapping))
+        self.assertEqual(report["counts"][D.TCB], len(bad))
+        self.assertEqual(report["callee_obligations"], {"Alternate": 1})
+        for row, code in zip(rows[:4], ("f3a4", "f366a5", "f3a5", "f348a5"), strict=True):
+            self.assertTrue(row["cfg"][0]["compiler_barrier"])
+            self.assertEqual(report["instructions"][row["instruction"]]["bytes"], code)
+        write, call = rows[4]["cfg"]
+        self.assertFalse(write["compiler_barrier"])
+        self.assertEqual(write["compiler_memory_dependency"], "external")
+        self.assertEqual(call["callee"], "Alternate")
+        self.assertEqual(call["continuation"], store["index"] + 1)
+        self.assertTrue(all(row["category"] == D.TCB for row in rows[5:]))
+
     def test_cpuid_registers_and_order(self):
         rows = extract("""%a = call { i32, i32, i32, i32 } asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},0,2,~{memory}"(i32 %v, i32 1)
   %b = call i32 asm "cpuid", "={ax},{ax},~{ebx},~{ecx},~{edx}"(i32 0)

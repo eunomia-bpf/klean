@@ -175,9 +175,9 @@ def iretq (a : State) (f : Frame) (rest : List Frame) : State :=
 /-- With the saved frame intact, even the incoming arithmetic flags and
 stack register survive gate entry and immediate return. This concerns the
 abstract frame. Actual handler instructions need their own frame proof. -/
-theorem iretq_enter_isa (a : State) (g : Gate) (v : Nat) :
-    let f := Frame.mk a.mode a.isa.rip (a.isa.regs.get .rsp) (flags a) v none
-    (iretq (enter a g v none) f a.frames).isa = a.isa := by
+theorem iretq_gate_isa (a : State) (g : Gate) (v : Nat) (error : Option Val) :
+    let f := Frame.mk a.mode a.isa.rip (a.isa.regs.get .rsp) (flags a) v error
+    (iretq (enter a g v error) f a.frames).isa = a.isa := by
   have hr (r : Regs) : r.set .rsp (r.get .rsp) = r := rfl
   cases h : g.mask <;>
     simp [enter, h, iretq, cli, restore, Cpu.setFlags, Cpu.setRip, Cpu.setReg,
@@ -185,6 +185,11 @@ theorem iretq_enter_isa (a : State) (g : Gate) (v : Nat) :
       apply_ite (fun x : Val => x[2]), apply_ite (fun x : Val => x[4]),
       apply_ite (fun x : Val => x[6]), apply_ite (fun x : Val => x[7]),
       apply_ite (fun x : Val => x[10]), apply_ite (fun x : Val => x[11])]
+
+theorem iretq_enter_isa (a : State) (g : Gate) (v : Nat) :
+    let f := Frame.mk a.mode a.isa.rip (a.isa.regs.get .rsp) (flags a) v none
+    (iretq (enter a g v none) f a.frames).isa = a.isa :=
+  iretq_gate_isa a g v none
 
 theorem fault_frame (a : State) (g : Gate) (va : VirtAddr) (code : Val) :
     let b := pageFault a g va code
@@ -298,6 +303,33 @@ platform supply the set of valid successful operations at each CPU. -/
 def rule (cfg : Config) (valid : CpuId → CpuState (platform p) → Op → Prop) :
     CpuRule (platform p) :=
   fun i c l d => ∃ op, valid i c op ∧ enabled cfg c.arch op ∧ execute cfg i c op = (l, d)
+
+/-- Immediate retry with an intact abstract frame and register file.
+A handler must separately justify this return state and any TLB changes.
+CR2 retains the fault address and IRETQ does not recreate an STI shadow. -/
+theorem pageFault_retry (cfg : Config) (a : State) (g : Gate) (va : VirtAddr) (code : Val)
+    (i : CpuId) (c : CpuState (platform p)) (atGate : c.arch = pageFault a g va code) :
+    ∃ d, rule cfg (fun j _ op => j = i ∧ op = .iretq) i c (.vis (.exceptionReturn i)) d ∧
+      let b : State := d.arch
+      b.isa = a.isa ∧ b.mode = a.mode ∧ b.frames = a.frames ∧ b.cr .cr2 = va.toBitVec ∧
+      irqEnabled b = irqEnabled a ∧ b.shadow = false ∧ d.control = c.control ∧ d.tlb = c.tlb := by
+  let f : Frame := ⟨a.mode, a.isa.rip, a.isa.regs.get .rsp, flags a, 14, some code⟩
+  let b := iretq (pageFault a g va code) f a.frames
+  have frames : (c.arch : State).frames = f :: a.frames := by
+    rw [atGate]
+    unfold pageFault enter
+    cases g.mask <;> rfl
+  refine ⟨{ c with arch := b }, ⟨.iretq, ⟨rfl, rfl⟩, ⟨?_, ?_⟩, ?_⟩,
+    ?_, rfl, rfl, (fault_frame a g va code).1, flags_if a, rfl, rfl, rfl⟩
+  · rw [atGate]
+    exact (fault_frame a g va code).2.1
+  · rw [frames]
+    simp
+  · simp only [execute, atGate, b, f]
+    unfold pageFault enter
+    cases g.mask <;> rfl
+  · exact iretq_gate_isa { a with cr := fun r => if r = .cr2 then va.toBitVec else a.cr r }
+      g 14 (some code)
 
 theorem delivery_requires_if (cfg : Config)
     (valid : CpuId → CpuState (platform p) → Op → Prop)

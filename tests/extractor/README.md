@@ -77,14 +77,14 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks the
 general effect theorem together with its encoding proof or concrete replay. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `90d1c67`.
-The 215 distinct certificates cover 21,653 local sites (98.12%).
-Of the 416 remaining sites, 274 lack ISA contracts, 108 need control-flow
+The aggregate compares the same ordered 22,069 sites with `f3fcd20`.
+The 216 distinct certificates cover 21,685 local sites (98.26%).
+Of the 384 remaining sites, 273 lack ISA contracts, 77 need control-flow
 lifting, 15 need privilege semantics, eight need interrupt semantics and
 11 need device semantics. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
-The 21 additional sites use double-width arithmetic (10 MUL and 11 DIV).
+The previous comparison added 21 sites with double-width arithmetic (10 MUL and 11 DIV).
 The register form checks the fetched bytes and both outputs. A divide
 error enters the supplied gate at vector zero with the original return PC.
 Only successful retirement emits the requested compiler marker.
@@ -117,13 +117,20 @@ The previous comparison against `51c6c33` added 412 sites across seven groups.
 | Debug register transfers | 41 | General detect blocks successful transfers. DR6 and DR7 write policies, debug exceptions and breakpoint matching remain external. |
 | Faultable scalar MOV | 100 | A denied byte prevents a partial store. Retry and fixup use distinct return traces. Translation, handler frames and binding the fixup table to linked code remain external. |
 
-The 25 standalone `REP STOS` sites use a separate step per element.
-A zero count advances RIP and emits the requested compiler barrier.
-On a page fault the completed stores remain visible in the local virtual
-byte view, with RCX, RDI and the saved RIP identifying where to resume.
-The caller supplies byte permissions and the fault gate. Instruction
-selection, physical coherence, interrupt interleaving, other exceptions
-and handler execution remain open.
+The 32 additional sites comprise one standalone `REP MOVSB`, 21
+`REP MOVSB` alternatives and ten `REP STOSB` alternatives. Each alternative
+also checks a direct CALL and records a callee obligation. The ten store
+alternatives have no memory clobber. Their compiler memory dependencies
+remain external and no compiler barrier is inferred.
+
+All 57 repeated string sites use a separate step per element. MOVS reads
+from the current byte view, so earlier writes can affect later reads.
+A zero count advances RIP and emits the requested site marker. A page
+fault preserves the completed prefix and both indices. Returning through
+an intact gate frame restores the interrupted CPU state while keeping
+the updated CR2 and clearing the shadow. Permissions, gate and handler
+behavior, physical coherence, patch selection, exception fixups and
+interrupt arbitration require separate evidence.
 
 Use `--previous-mapping old.jsonl` to compare two runs. Python checks the
 ordered site digests and preserves existing categories. Each bit of a

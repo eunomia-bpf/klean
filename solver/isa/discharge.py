@@ -703,27 +703,71 @@ def access_paths(site, text):
     return paths
 
 
-def repeat_store(site, suffix):
-    """Long-mode implicit RAX, tied RDI and RCX, with a memory clobber."""
+def repeat_paths(site, text):
+    """Validate fixed-register string operations and every executable alternative."""
+    sections = templates.split_sections(text)
+    ops = []
+    for section in sections:
+        op, = templates.operations(section)
+        ops.append(op)
+    calls = [templates.direct_call(site, op) for op in ops]
     require(site["flags"] == ["sideeffect"] and site.get("result"))
-    require(site["signature"] == "{ ptr, i64 }")
     clobbers = site["clobbers"]
-    require("memory" in clobbers and len(clobbers) == len(set(clobbers)))
-    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
-    require(site["constraints"].split(",") == ["={di}", "={cx}", "{ax}", "0", "1"] +
-            ["~{" + c + "}" for c in clobbers])
-    value, dest, count = site["operands"]
-    require(re.fullmatch(r"ptr %[-a-zA-Z$._0-9]+", dest))
-    for arg, bits in ((value, SIZES[suffix]), (count, 64)):
-        m = re.fullmatch(f"i{bits} " + r"(?:%[-a-zA-Z$._0-9]+|(-?[0-9]+))", arg)
-        require(m and (m[1] is None or -(1 << (bits - 1)) <= int(m[1]) < (1 << bits)))
-    acc = {"b": "al", "w": "ax", "l": "eax", "q": "rax"}[suffix]
-    size = "d" if suffix == "l" else suffix
-    asm = f"rep stos{suffix} %{acc}, %es:(%rdi)"
-    case = Case("x86_64", asm, f".repstrop .rep .stos .{size}", kind="repeatStore")
-    return [([case], dict(operand_bytes=SIZES[suffix] // 8, compiler_barrier=True,
-                          memory_view="virtual", access="external", address_binding="external",
-                          fault_gate="external", interrupt_interleaving="external"))]
+    require(len(clobbers) == len(set(clobbers)))
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr", "rax"})
+    memory = "memory" in clobbers
+    cs = site["constraints"].split(",")
+    outputs = []
+    for c in cs:
+        if not (m := re.fullmatch(r"=&?\{(di|si|cx|rsp)\}", c)):
+            break
+        outputs.append(m[1])
+    require(len(outputs) == len(set(outputs)))
+    types = {"di": "ptr", "si": "ptr", "cx": "i64", "rsp": "i64"}
+    require(site["signature"] == "{ " + ", ".join(types[r] for r in outputs) + " }")
+    has_call = any(calls)
+    require(("rsp" in outputs) == has_call)
+    require(memory or has_call)
+    tied = ["{rsp}" if r == "rsp" else str(i) for i, r in enumerate(outputs)]
+    tail = tied + ["~{" + c + "}" for c in clobbers]
+    paths = []
+    for op, target in zip(ops, calls):
+        edge = dict(compiler_barrier=memory)
+        if len(ops) > 1:
+            edge.update(patch_selection="external", padding="external", exception_fixup="external")
+        if target:
+            edge.update(callee=target, continuation=site["index"] + 1)
+            paths.append(([transfer("callq")], edge))
+            continue
+        m = re.fullmatch(r"rep\s+(movs|stos)([bwlq])", op)
+        require(m)
+        move, suffix = m[1] == "movs", m[2]
+        expected = {"di", "cx"} | ({"si"} if move else set()) | ({"rsp"} if has_call else set())
+        require(set(outputs) == expected)
+        require(move or "rax" not in clobbers)
+        require(cs[len(outputs):] == ([] if move else ["{ax}"]) + tail)
+        registers = outputs if move else ["ax", *outputs]
+        for reg, arg in zip(registers, site["operands"], strict=True):
+            if reg in ("di", "si"):
+                require(re.fullmatch(r"ptr (?:nonnull )?[%@][-\w$._]+", arg))
+            else:
+                num = re.fullmatch(r"i(8|16|32|64) (?:%[-\w$._]+|(-?\d+))", arg)
+                require(num)
+                bits = int(num[1])
+                width = SIZES[suffix] if reg == "ax" else 64
+                require(bits == width or (has_call and bits > width))
+                require(num[2] is None or -(1 << (bits - 1)) <= int(num[2]) < (1 << bits))
+        size = "d" if suffix == "l" else suffix
+        src = "(%rsi)" if move else "%" + {"b": "al", "w": "ax", "l": "eax", "q": "rax"}[suffix]
+        case = Case("x86_64", f"rep {m[1]}{suffix} {src}, %es:(%rdi)",
+                    f".repstrop .rep .{m[1]} .{size}", kind="repeatMove" if move else "repeatStore")
+        edge.update(operand_bytes=SIZES[suffix] // 8, memory_view="virtual", access="external",
+                    address_binding="external", fault_gate="external", interrupt_interleaving="external")
+        if not memory:
+            edge["compiler_memory_dependency"] = "external"
+        paths.append(([case], edge))
+    require(any(not target for target in calls))
+    return paths
 
 
 def arithmetic_case(site, text):
@@ -943,8 +987,9 @@ def project(site, reason):
     if pair := compare_case(site, text) or arithmetic_case(site, text) or literal_case(site, text):
         return [([pair], dict(fallthrough=True, compiler_barrier="memory" in site["clobbers"],
                               register_binding="external"))]
-    if repeat := re.fullmatch(r"rep\s+stos([bwlq])", text):
-        return repeat_store(site, repeat[1])
+    if re.fullmatch(r"rep\s+(?:movs|stos)[bwlq]", text) or (
+            reason == "alternatives" and re.search(r"\brep\s+(?:movs|stos)[bwlq]\b", text)):
+        return repeat_paths(site, text)
     if re.search(r"\b(?:stac|clac)\b", re.sub(r"#[^\n]*", "", text)):
         return access_paths(site, text)
     if wide := re.fullmatch(r"(i?mul|i?div)([lq])\s+\$2", text):
@@ -1365,6 +1410,16 @@ theorem {name} : Solver.Isa.Wide.Code.decode [{encoded}] = some {name}Code :=
 theorem {name}Effect : {name}Code.Effect [{encoded}] :=
   {name}Code.effect {name}
 """
+        if case.kind == "repeatMove":
+            size = case.op.split()[-1]
+            return f"""
+open Solver.Isa.Repeat in
+theorem {name} : decode ⟨.memory, {size}⟩ [{encoded}] = some (instr ⟨.memory, {size}⟩) :=
+  by decide +kernel
+open Solver.Isa.Repeat in
+theorem {name}Effect : Effect ⟨.memory, {size}⟩ [{encoded}] :=
+  effect _ (by decide +kernel)
+"""
         if case.kind == "repeatStore":
             size = case.op.split()[-1]
             width = SIZES[case.asm.split()[1][-1]] // 8
@@ -1506,7 +1561,7 @@ def discharge(sites, work, mc, mapping=None):
                 category = "emptyRegister"
             else:
                 category = "x86lean"
-                groups = ("hint", "trap", "repeatStore", "compare", "arithmetic", "literal", "wide")
+                groups = ("hint", "trap", "repeatStore", "repeatMove", "compare", "arithmetic", "literal", "wide")
                 group = next((k for k in groups if k in kinds), case)
                 x86_groups[group] += 1
         elif isinstance(case, Case):
@@ -1579,6 +1634,12 @@ def discharge(sites, work, mc, mapping=None):
         if case.kind == "repeatStore":
             record["machine_lemma"] = "Solver.Isa.RepeatStore.simulation"
             record["fault_lemma"] = "Solver.Isa.RepeatStore.fault"
+        if case.kind == "repeatMove":
+            record.update(machine_lemma="Solver.Isa.Repeat.simulation",
+                          fault_lemma="Solver.Isa.Repeat.fault")
+        if case.kind in ("repeatMove", "repeatStore"):
+            record.update(dispatch_lemma="Solver.Isa.Repeat.issue_iff",
+                          frame_lemma="Solver.Isa.Repeat.mapped")
         if case.asm == "mfence":
             record["machine_lemma"] = "Solver.Isa.Serialization.mfenceSim"
         if case.reason:

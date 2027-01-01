@@ -64,6 +64,9 @@ def split_sections(text):
             elif item == ".popsection" and len(stack) > 1:
                 stack.pop()
             elif stack[-1] is None:
+                # Numeric bit fields in non-executable metadata. LLVM escapes OR.
+                if re.fullmatch(r"\.4byte\s+(?:[-+ *()\d]|<<|\$\|)+", item):
+                    continue
                 if not re.fullmatch(r"\.(?:byte|4byte|long|balign)\s+[-+ *().,\d$:{}fbcl]+", item):
                     raise ValueError("unknown data")
             elif re.fullmatch(r"\.skip\s+[-+ *()\d>fb]+,\s*0x90", item):

@@ -15,24 +15,24 @@
     "sites": 22069,
     "emptyMemoryClobber": 4427,
     "emptyRegister": 75,
-    "x86lean": 14708,
+    "x86lean": 14740,
     "LNSym": 0,
     "x86System": 2443,
-    "PrivAsmTCB": 416
+    "PrivAsmTCB": 384
   },
   "through_first_callbr": {
     "sites": 20436,
     "emptyMemoryClobber": 4194,
     "emptyRegister": 70,
-    "x86lean": 13776,
+    "x86lean": 13801,
     "LNSym": 0,
     "x86System": 2090,
-    "PrivAsmTCB": 306
+    "PrivAsmTCB": 281
   },
   "functions": {
     "with_sites": 5457,
-    "with_residual": 223,
-    "all_sites_discharged": 5234
+    "with_residual": 203,
+    "all_sites_discharged": 5254
   },
   "targets": {
     "i386-unknown-linux-code16": 66,
@@ -51,22 +51,23 @@
     "call": 1469,
     "implicit-width": 110,
     "literal": 7,
-    "repeatStore": 25,
+    "repeatMove": 22,
+    "repeatStore": 35,
     "arithmetic": 3
   },
   "coverage": {
     "property": "canonical sequential instruction effect",
     "Extracted": 22069,
-    "LocallyCertified": 21653,
+    "LocallyCertified": 21685,
     "ConditionallyMachineVerified": 0,
     "ClosedForProperty": 0
   },
   "residual_debt": {
-    "IsaContractDebt": 274,
+    "IsaContractDebt": 273,
     "MissingPrivilegeSemantics": 15,
     "MissingDeviceSemantics": 11,
     "MissingInterruptSemantics": 8,
-    "ControlFlowLiftingDebt": 108
+    "ControlFlowLiftingDebt": 77
   },
   "MissingBinaryBinding": 22069,
   "platform_obligations": {
@@ -100,23 +101,23 @@
   },
   "tcb_reasons": {
     "target": 66,
-    "unsupported": 190,
+    "unsupported": 189,
     "implicit-width": 9,
     "operands": 61,
-    "alternatives": 78,
+    "alternatives": 47,
     "sti": 1,
     "callbr": 9,
     "empty-other": 2
   },
-  "certificates": 215,
+  "certificates": 216,
   "residual_comparison": {
-    "previous": 437,
-    "current": 416,
-    "removed": 21,
-    "base": "90d1c67"
+    "previous": 416,
+    "current": 384,
+    "removed": 32,
+    "base": "f3fcd20"
   },
   "callee_obligations": {
-    "edges": 1631,
-    "distinct_targets": 13
+    "edges": 1662,
+    "distinct_targets": 15
   }
 }

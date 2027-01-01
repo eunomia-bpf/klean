@@ -274,6 +274,7 @@ def check_safety(directory, extensive):
                                       ConditionallyMachineVerified=0, ClosedForProperty=0)
     manifest_data = tomllib.loads((HERE / spec["relational_pack"]).read_text())
     assert report["publication"] == manifest_data["publication"]
+    assert report["publication_fields"] == len(manifest_data["publication"]["writes"])
     assert report["quiescence_script"] == manifest_data["equiv"]["quiescence"]
     assert "same execution prefix through free for all three projections" in report["obligations"]
     assert "device frame and unchanged descriptor until DMA read" in report["obligations"]
@@ -309,6 +310,7 @@ def check_safety(directory, extensive):
         # Equal versions can both be unsafe. Keep the two bodies identical
         # so structural equivalence cannot account for a rejection.
         for mutation in ("BROKEN_PUBLICATION", "BROKEN_REWRITE", "BROKEN_DOORBELL",
+                         "BROKEN_FIELD", "BROKEN_SECOND_BARRIER",
                          "BROKEN_DIRECTION", "BROKEN_RESPONSE", "BROKEN_LATE_BARRIER"):
             changed, _ = compile_fixture(directory / mutation, HERE / spec["source"],
                                          ["-D" + mutation])

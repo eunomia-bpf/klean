@@ -1,6 +1,6 @@
 [publication]
 pair = ["previous_locked", "replacement_locked"]
-write = ["store_byte", "@descriptor", "1"]
+writes = [["store_byte", "@descriptor", "1"], ["store_byte", "@length_byte", "2"]]
 barrier = ["dma_wmb"]
 notify = ["writeb", "1", "@doorbell"]
 

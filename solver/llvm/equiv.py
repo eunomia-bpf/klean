@@ -22,7 +22,7 @@ the region stays stable from each selected delivery until its matching return.
 An optional [equiv.quiescence] table checks controller, transfer and posted
 I/O projections through the same free under an explicit trace binding.
 An optional [publication] section binds exact call operands in a paired
-callback across branches and loops to descriptor, outbound barrier and doorbell effects.
+callback to every field write, outbound barrier and repeated doorbell across branches and loops.
 An optional [handoff] table checks the ordering of writes and barriers
 on every returning path of each paired callback, including loops. An exact
 readback pattern additionally requires a drain of the shared posted queue.
@@ -81,7 +81,8 @@ def io_table(fn, spec):
                 tag = patterns.get((ins["callee"], *ins["args"]))
                 if tag == "initial" and witness is None:
                     witness = block
-                if tag is not None:
+                # Outbound barriers can only release a pending field.
+                if tag is not None and (tag != "ready" or "read" in spec or phase == "pending"):
                     phase = tag
         for dst in outgoing[block]:
             parent.setdefault(dst, block)
@@ -110,29 +111,40 @@ def call_pattern(pattern, section):
 def io_certificate(section, spec, pairs, functions, index, simulation):
     """Bind direct call operands in both typed bodies to one instruction simulation."""
     publication = section == "publication"
-    keys = ("write", "barrier", "notify") if publication else ("barrier", "read")
-    if (not isinstance(spec, dict) or set(spec) != {"pair", *keys}
-            or spec["pair"] not in pairs):
-        raise ValueError(f"{section} requires a selected pair and {', '.join(keys)} patterns")
-    rules = []
+    keys = ("barrier", "notify") if publication else ("barrier", "read")
+    required = {"pair", *keys}
+    if publication:
+        required.add("writes" if isinstance(spec, dict) and "writes" in spec else "write")
+    if not isinstance(spec, dict) or set(spec) != required or spec["pair"] not in pairs:
+        raise ValueError(f"{section} requires {', '.join(sorted(required))} with a selected pair")
     seen = set()
-    for key in keys:
-        pattern = spec[key]
+
+    def encode(key, pattern):
         rendered = call_pattern(pattern, section)
         if tuple(pattern) in seen:
             raise ValueError(f"ambiguous {section} {key} pattern")
         seen.add(tuple(pattern))
-        rules.append(f"{key} := {rendered}")
+        return rendered
+
+    rules = [f"{k} := {encode(k, spec[k])}" for k in keys]
     pos = pairs.index(spec["pair"])
     member = "List.mem_cons_of_mem _ <| " * pos + "List.mem_cons_self .."
-    namespace = section.capitalize()
-    # Operand ordering preserves call arguments and control flow.
-    table, route = io_table(functions[pos][0], spec)
-    evidence = f"(table := {table})"
-    if not publication:
-        evidence += f" (route := {json.dumps(route)})"
-    proof = f"{namespace}.refinement {evidence} cert_{simulation} ({member})"
-    return (f"theorem cert_{index} : {namespace}.Refinement (view := stmtView) pairedBodies "
+    if publication:
+        writes = spec["writes"] if "writes" in spec else [spec["write"]]
+        if not isinstance(writes, list) or not writes:
+            raise ValueError("publication requires at least one write pattern")
+        patterns = [encode("write", write) for write in writes]
+        rules.append(f"writes := [{', '.join(patterns)}]")
+        # Operand ordering preserves call arguments and control flow.
+        tables = ", ".join(io_table(functions[pos][0], dict(spec, write=w))[0] for w in writes)
+        goal = "Publication.DescriptorRefinement"
+        proof = f"Publication.descriptor_refinement (tables := [{tables}]) cert_{simulation} ({member})"
+    else:
+        goal = "Reception.Refinement"
+        table, route = io_table(functions[pos][0], spec)
+        proof = (f"Reception.refinement (table := {table}) (route := {json.dumps(route)}) "
+                 f"cert_{simulation} ({member})")
+    return (f"theorem cert_{index} : {goal} (view := stmtView) pairedBodies "
             f"(Before{pos}.fn_body, After{pos}.fn_body) {{ {', '.join(rules)} }} :=\n"
             f"  {proof} (by decide +kernel)\n")
 
@@ -586,9 +598,12 @@ def main(argv=None):
                                       "balanced handler and exact inbound barrier and load binding",
                                       "drained byte, no competing CPU or pinned DMA write"])
     if "publication" in io_specs:
+        publication = io_specs["publication"]
+        report["publication_fields"] = len(publication["writes"]) if "writes" in publication else 1
         report["publication_paths"] = "mixed-block-prefixes-and-returns"
         report["obligations"].extend(["call lowering and physical descriptor and register binding",
-                                      "balanced local interrupts and projected trace through doorbell",
+                                      "one physical trace for every field through the same doorbell",
+                                      "projected effects at the issuing invocation's interrupt depth",
                                       "device frame and unchanged descriptor until DMA read"])
     if handoff is not None:
         report["handoff"] = dict(handoff, property="drained-on-every-return",

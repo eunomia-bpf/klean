@@ -503,10 +503,13 @@ inductive Phase where
   | initial | pending | ready | sent | rejected
   deriving DecidableEq
 
+/-- A new write can start another publication after notification.
+Each round needs its own write and barrier. Rejection is permanent. -/
 def advance : Phase → Action → Phase
-  | .sent, _ | .rejected, _ => .rejected
+  | .rejected, _ => .rejected
   | _, .write => .pending
-  | .pending, .barrier | .ready, .barrier => .ready
+  | .pending, .barrier => .ready
+  | phase, .barrier => phase
   | .ready, .notify => .sent
   | _, _ => .rejected
 

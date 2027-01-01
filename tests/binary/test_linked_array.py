@@ -56,6 +56,27 @@ def check(work):
     assert table["destinations"] == targets
     assert table["preservation"]["tiers"]["ClosedForProperty"] == 3
     assert table["preservation"]["relocation_count"] == len(imports["entries"]) == 2
+    assert table["code_fetch"]["tiers"]["ClosedForProperty"] == 3
+    assert table["code_fetch"]["relocation_count"] == 2
+    assert table["distinct_addresses"] == 2
+
+    # Modify the last write to touch only the final, distinct destination.
+    # The table itself is still separate, so the load check alone would pass.
+    code = (work / "imports.proof").read_text() + "\nopen Client Solver.Certificate.LinkedArray\n"
+    text = mapping(targets[-1])
+    dst = arrays.literal(targets[-1])
+    start = targets[-1]["addr"]
+    end = start + targets[-1]["size"]
+    for site, ok in [(start - 8, True), (start - 7, False), (end - 1, False), (end, True)]:
+        code += f"example : separate arrayObject {site} = true := by decide +kernel\n"
+        code += (f"example : checkCode {text} [{dst}] [row0, {{ row1 with site := {site} }}] "
+                 f"= {str(ok).lower()} := by decide +kernel\n")
+    code += (f"example : checkCode {text} destinations [row0, {{ row1 with site := {end - 1} }}] "
+             "= false := by decide +kernel\n")
+    code += (f"example : checkCode {{ {text} with len := {end - 1} - {text}.base }} "
+             f"[{dst}] bindings = false := by decide +kernel\n")
+    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
+                   input=code, text=True, cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":

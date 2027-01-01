@@ -63,8 +63,9 @@ and rejects changes to the proposed name, symbol indices, relocation site,
 kind, address and size. The fixtures need neither release archive.
 Run `python3 tests/binary/test_linked_array.py` to check a repeated target,
 two imported functions and rejection of reordered, shortened and misnamed
-proposals. The test also checks writes adjacent to either table boundary,
-one-byte overlaps and address wraparound.
+proposals. The test checks adjacent writes and one-byte overlaps at both ends of
+the table and a destination function. It also covers address wraparound
+and a code mapping truncated by one byte.
 
 ## Measured build
 
@@ -135,6 +136,7 @@ function relocation sites** against the same 64-byte table. These include
 | Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Dispatch slots preserved across function relocation writes | 8 | 8 | 8 | 8 |
+| Slots fetching the original function bytes after those writes | 8 | 8 | 8 | 8 |
 
 `Solver.Certificate.LinkedArray.preserved` uses the initial array proof
 and the import receipts for the same executable. Lean checks that each
@@ -144,9 +146,19 @@ in-bounds index still loads its original named destination. The sweep saves
 the proof in `imports.proof` and reports the slot count separately under
 `dispatch_table.preservation`. These slots add no linked entry addresses.
 
+The same replay verifies that each function fits inside the executable
+load segment and that all 119 write sites miss its entire extent.
+`Solver.Certificate.LinkedArray.preservedCode` loads the pointer and
+fetches from that address in the same post-write x86 memory. For any
+in-bounds byte range within the selected function, the fetch equals the
+corresponding bytes in the executable. For slot 2 this covers all 184
+bytes of `echo_main`. The `dispatch_table.code_fetch` row counts slots,
+so the two slots sharing a handler count separately.
+
 The proof leaves open whether the loader makes only these writes, how it
 handles the seven imported objects, and whether later execution changes the
-table. Command selection and the selected handler's output also remain open.
+table or code. Command selection and the selected handler's output also
+remain open.
 
 ### Function imports
 

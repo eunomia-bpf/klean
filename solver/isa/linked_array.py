@@ -97,12 +97,12 @@ def array_body(elf, loads, name, names):
         f"  verified parsed ok{data} mem{data} ok{text} mem{text} (by decide +kernel)",
         "run_cmd unless Klean.constantOk (← Lean.getEnv) ``indexedLoad do "
         'throwError "indexed load audit failed"']
-    return obj, targets, "\n".join(lines) + "\n"
+    return obj, targets, text, "\n".join(lines) + "\n"
 
 
 def proposal(elf, name, names):
     loads, lines = pointers.header(elf.data, elf.path)
-    obj, targets, body = array_body(elf, loads, name, names)
+    obj, targets, _, body = array_body(elf, loads, name, names)
     return obj, targets, "\n".join(["import Solver.Certificate.LinkedArray", *lines, body])
 
 
@@ -133,7 +133,7 @@ def replay_with_imports(image, ir, name, provider, work, expected):
     elf = Elf(image.resolve())
     digest, names = initializer(ir, name)
     loads, _ = pointers.load_map(elf.data, elf.path)
-    obj, targets, body = array_body(elf, loads, name, names)
+    obj, targets, text, body = array_body(elf, loads, name, names)
 
     def extend(client, rows):
         if client != elf.data:
@@ -150,6 +150,11 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             "  preserved indexedLoad checked (by decide +kernel)",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stableLoad do "
             'throwError "relocated array audit failed"',
+            f"theorem stableFetch : PreservedCode binary Provider.binary image seg{text} "
+            "arrayObject destinations bindings :=",
+            f"  preservedCode stableLoad ok{text} mem{text} (by decide +kernel)",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stableFetch do "
+            'throwError "relocated function fetch audit failed"',
             "end Client", ""])
 
     relocations = imports.replay(image, provider, work, expected, extend=extend)
@@ -157,5 +162,9 @@ def replay_with_imports(image, ir, name, provider, work, expected):
     table["preservation"] = dict(
         property="indexed loads after arbitrary eight-byte writes at checked function relocation sites",
         theorem="Solver.Certificate.LinkedArray.preserved",
+        unit="array slot", relocation_count=len(relocations["entries"]), tiers=table["tiers"].copy())
+    table["code_fetch"] = dict(
+        property="x86 fetch through each relocated array slot agrees with the executable file bytes",
+        theorem="Solver.Certificate.LinkedArray.preservedCode",
         unit="array slot", relocation_count=len(relocations["entries"]), tiers=table["tiers"].copy())
     return table, relocations

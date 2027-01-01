@@ -26,6 +26,7 @@ inline assembly inventories.
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
+| [Selected CPU step bound on forward conditional graphs under interference](#forward-conditional-graphs-under-interference), linked x86-64 ranges | 16,435 | 456 | 456 | 456 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
@@ -215,8 +216,26 @@ preserve RIP, control, liveness and every graph instruction window, and
 keep shared memory coherent with the ISA store. A back edge can revisit
 earlier bytes. `LinkedGraph.keeps_poke` proves that a byte store outside
 all windows is permitted. The result closes this restricted property only.
-It gives no bound on interleaved execution and leaves actual handler
-behavior, runtime patching, address translation and boot reachability open.
+Actual handler behavior, runtime patching, address translation and boot
+reachability remain open.
+
+#### Forward conditional graphs under interference
+
+The focused replay of the same executable closed **456 of 16,435** distinct
+sized ranges for a selected CPU step bound. Each is a complete symbol with
+a forward conditional graph. The largest bound is 172 instructions. LLVM 19
+independently matched all 7,774 instruction spans (26,550 bytes) and all
+1,218 conditional transfers went forward. These ranges overlap the sequential
+step bounds and receive separate credit for execution under interference.
+
+`LinkedGraph.InterleavedReceipt.selectedBound` uses the loaded store and the
+same interference conditions as write exclusion. Each selected step consumes
+at least one remaining instruction boundary through the first RET or direct
+JMP. Outside transitions preserve the count and rank even when they change
+the flags used by the next branch. Core ghost erasure lets every finite
+interleaving carry the count. The selected CPU can step while unfinished.
+Outside steps and elapsed time are unbounded. The theorem gives no scheduling
+or eventual exit guarantee. Backward and self edges receive no fixed bound.
 
 ### Linked scalar port exchanges
 
@@ -796,6 +815,7 @@ To replay the linked checks after building, use a fresh directory.
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
+.lake/build/bin/klean-solve linked --conditional-bounds "$BUILD/vmlinux" --work-dir "$WORK/conditional-bounds"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
 
@@ -842,8 +862,12 @@ their stability result.
 
 The Linux sweep reports `linked.interleaved`. The standalone report uses
 `interleaved`. Each row in `interleaved.jsonl` identifies the symbol slot,
-file offset, partition and audited theorem. Its SHA-256 is
-`32119a1b850b83b5cd543aadbd54843411f2dbf67a2fb3b5697062764504dc3a`.
+file offset, partition and audited theorem. Forward conditional rows also
+record `selected_steps` and `bound_theorem`. The default report lists the
+bounds under `interleaved.conditional_bounds`. The focused command reports
+`conditional_bounds` directly and writes only the bounded rows to
+`interleaved.jsonl` (SHA-256
+`aafe0217381bc71479ec5257f86254690c2e45d61a6ab138e6e72308a6bb0996`).
 
 The translated result is under `linked.translated` in the Linux sweep and
 `translated` in the standalone report. `translated.jsonl` adds physical

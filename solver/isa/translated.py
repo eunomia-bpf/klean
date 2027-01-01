@@ -257,6 +257,15 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
                                    offset=start+pc-va, symbol_table=table, slot=slot, residual=[]))
                 if row.get("exit") == "conditional_graph":
                     counts["conditional_graph"] += 1
+                    if "steps" in row:
+                        # Recheck forward edges against the actual loaded partition.
+                        bound = f"{name}_bound"
+                        print(f"theorem {bound} : SelectedBoundReceipt binary {table} {slot} "
+                              f"{pc} {n} {chunks} {len(chunks)} :=",
+                              f"  {name}.selectedBound (by decide +kernel)", sep="\n", file=mixed)
+                        print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{bound} do "
+                              'throwError "conditional bound audit failed"', file=mixed)
+                        shared[-1].update(bound_theorem=bound, selected_steps=len(chunks))
                     continue
                 name = f"translated{len(receipts)}"
                 print(f"theorem {name} : Receipt binary {table} {slot} {pc} {pa} {n} {chunks} :=",
@@ -305,6 +314,12 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
         open_ranges={k: v for k, v in counts.items() if k != "conditional_graph"},
         tiers=dict(Extracted=len(ranges), LocallyCertified=len(shared),
                    ConditionallyMachineVerified=len(shared), ClosedForProperty=len(shared)))
+    bounds = [r["selected_steps"] for r in shared if "selected_steps" in r]
+    interference["conditional_bounds"] = dict(
+        property="Selected CPU step bound under graph-preserving interference on forward branches",
+        unit=interference["unit"], largest=max(bounds, default=0),
+        tiers=dict(Extracted=len(ranges), LocallyCertified=len(bounds),
+                   ConditionallyMachineVerified=len(bounds), ClosedForProperty=len(bounds)))
     if shared:
         interference.update(image_proof_sha256=digest(source), proof_sha256=digest(interleaved))
     path = work / "translated.jsonl"

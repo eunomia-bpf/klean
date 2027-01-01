@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedGraph
+import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedPointer
 
 /-! Linked ranges under interference. Between any two instructions of the
@@ -164,5 +164,74 @@ theorem replayInterleaved {f : File} {img : Image} {r : Mapping} {table slot pc 
   refine ⟨loaded, fun p s i => Good.interleaved ?_⟩
   apply good_install s i _ ok
   rw [LinkedPointer.fetch_mirror, len, fetch_slice valid mem loaded lo hi, slice]
+
+/-- Count only retirements by the selected CPU. Outside steps can have the
+same label, so we track the count on the execution itself. -/
+def counted (g : Table) (i : CpuId) (s : State p × Nat) (l : Label) (t : State p × Nat) : Prop :=
+  ((machine p i g true).step s.1 l t.1 ∧ t.2 = s.2 + 1) ∨
+  (Keeps g i s.1 t.1 ∧ t.2 = s.2)
+
+theorem counted_erasure : GhostErasure (shared p i g true).step (counted g i) where
+  sound := by
+    rintro s n l t m (⟨own, _⟩ | ⟨env, _⟩)
+    · exact .inl own
+    · exact .inr env
+  complete := by
+    rintro s n l t (own | env)
+    · exact ⟨n + 1, .inl ⟨own, rfl⟩⟩
+    · exact ⟨n, .inr ⟨env, rfl⟩⟩
+
+/-- A selected step consumes at least one boundary. Interference may
+change the flags deciding the next branch, but preserves the rank. -/
+theorem counted_remaining {s t : State p × Nat} {tr : Trace}
+    (up : forwardTable g = true) (path : InstSteps (counted g i) s tr t)
+    (ok : Good g s.1 i) :
+    Good g t.1 i ∧ t.2 + remaining g t.1 i ≤ s.2 + remaining g s.1 i := by
+  induction path with
+  | refl => exact ⟨ok, Nat.le_refl _⟩
+  | @step s u t l tr first _ ih =>
+    rcases first with ⟨own, inc⟩ | ⟨env, same⟩
+    · obtain ⟨next, bound⟩ := ih (advance ok own).1
+      have less := remaining_step ok up own
+      exact ⟨next, by omega⟩
+    · have eq : remaining g u.1 i = remaining g s.1 i := by
+        unfold remaining
+        rw [env.control, env.pc]
+      simpa only [same, eq] using ih (ok.keeps env)
+
+/-- A bound for every finite scheduling of the loaded graph. No bound on
+outside steps or scheduler fairness is required. -/
+def SelectedBoundReceipt (f : File) (table slot pc n : Nat) (xs : Block) (limit : Nat) : Prop :=
+  f.function table slot pc n = true ∧ xs.flatten.length = n ∧ xs ≠ [] ∧
+  ∃ img, parse f.bytes false = some img ∧ ∀ prior,
+    let m := LinkedPointer.store img prior
+    Loaded img (mirror m) ∧ ∀ (p : Platform) (s : State p) (i : CpuId),
+      let start := install s i { cpu s i with mem := m, rip := BitVec.ofNat 64 pc, ms := none } xs
+      let graph := layout (BitVec.ofNat 64 pc) xs
+      GhostErasure (shared p i graph true).step (counted graph i) ∧
+      ∀ tr t k, InstSteps (counted graph i) (start, 0) tr (t, k) →
+        k + remaining graph t i ≤ limit ∧
+        (code t i ≠ [] → ∃ u, (machine p i graph true).step t .tau u)
+
+theorem InterleavedReceipt.selectedBound {f : File} {table slot pc n : Nat} {xs : Block}
+    (receipt : InterleavedReceipt f table slot pc n xs)
+    (up : forwardTable (layout (BitVec.ofNat 64 pc) xs) = true) :
+    SelectedBoundReceipt f table slot pc n xs xs.length := by
+  obtain ⟨sym, len, ne, img, parsed, replay⟩ := receipt
+  refine ⟨sym, len, ne, img, parsed, fun prior => ⟨(replay prior).1, ?_⟩⟩
+  intro p s i start graph
+  have ok : Good graph start i :=
+    ((replay prior).2 p s i [] start (.refl start)).2.1.initPre
+  refine ⟨counted_erasure, ?_⟩
+  intro tr t k path
+  obtain ⟨good, bound⟩ := counted_remaining up path ok
+  have initial : remaining graph start i ≤ graph.length := by
+    unfold remaining
+    split
+    · exact Nat.zero_le _
+    · exact List.countP_le_length
+  refine ⟨?_, progress good⟩
+  exact Nat.le_trans (by simpa only [Nat.zero_add] using bound)
+    (Nat.le_trans initial (Nat.le_of_eq (layout_length ..)))
 
 end Solver.EndToEnd.LinkedGraph

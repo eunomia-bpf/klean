@@ -299,9 +299,28 @@ def main():
         for row in shared:
             assert image[row["offset"]:row["offset"] + row["size"]].hex() == row["bytes"]
             assert "steps" not in row
-        # Changing the proposed loop displacement must break the ELF byte proof.
         loop = next(r for r in shared if "back_edge" in r["symbols"])
         proof = (out / "InterleavedReplay.lean").read_text()
+        bounds = mixed["conditional_bounds"]
+        assert bounds["tiers"] == dict(Extracted=range_count, LocallyCertified=1,
+                                      ConditionallyMachineVerified=1, ClosedForProperty=1)
+        forward, = (r for r in shared if "selected_steps" in r)
+        assert forward["symbols"] == ["split_path"]
+        assert bounds["largest"] == forward["selected_steps"] == len(forward["widths"]) == 7
+        assert forward["bound_theorem"] in proof and "bound_theorem" not in loop
+        focused = subprocess.check_output(
+            [SOLVE, "linked", "--conditional-bounds", elf, "--work-dir", work / "bounds-only"],
+            cwd=ROOT, text=True)
+        assert json.loads(focused)["conditional_bounds"] == bounds
+        # The loop has a valid loaded receipt. Its backward edge must prevent
+        # the very same bound constructor from applying to that receipt.
+        bad = work / "LoopBound.lean"
+        bad.write_text(proof + f"\n#check {loop['theorem']}.selectedBound (by decide +kernel)\n")
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  env=dict(os.environ, LEAN_PATH=str(out)),
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+        # Changing the proposed loop displacement must break the ELF byte proof.
         branch = list(bytes.fromhex(loop["bytes"])[-3:-1])
         assert branch[0] == 0x75 and branch[1] > 127
         bad = work / "WrongBranch.lean"

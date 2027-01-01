@@ -3,6 +3,7 @@ import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
 import json
+from os import devnull
 from pathlib import Path
 import subprocess
 
@@ -33,7 +34,7 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, *, conditional_only=False):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
@@ -72,7 +73,8 @@ def propose(elf, ranges, path):
                 internal |= addr in jumps and pc <= jumps[addr] < end
                 conditional = (0x70 <= part[0] <= 0x7f or
                                (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
-                if conditional and addr in branches and not pc <= branches[addr] < end:
+                if (not conditional_only and conditional and addr in branches
+                        and not pc <= branches[addr] < end):
                     external = True
                     target = branches[addr]
                     edges.setdefault((addr, target), []).append((pc, size))
@@ -88,9 +90,11 @@ def propose(elf, ranges, path):
             if external and addr == end:
                 print("source", pc, *map(len, parts), file=out)
                 sources[pc, size] = parts
-            if internal and addr == end:
+            if not conditional_only and internal and addr == end:
                 print("range", pc, *map(len, parts), file=out)
                 whole[pc, size] = parts
+            if conditional_only and not (branched and addr == end and prefix == len(parts)):
+                continue
             if prefix is not None:
                 print(pc, *map(len, parts[:prefix]), file=out)
                 proposals[pc, size] = parts[:prefix]
@@ -210,13 +214,14 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay(elf, work, *, ports_only=False, conditional_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings = propose(
+        elf, ranges, spans, conditional_only=conditional_only)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -239,7 +244,8 @@ def replay(elf, work, *, ports_only=False):
     ranked = {}
     checked_sources, checked_landings = {}, {}
     counts = Counter()
-    proof = work / "LinkedReplay.lean"
+    # Focused replay certifies the loaded store directly, without a flat proof file.
+    proof = Path(devnull) if conditional_only else work / "LinkedReplay.lean"
     with proof.open("w") as out:
         print("import Solver.EndToEnd.LinkedBound\nimport Solver.EndToEnd.LinkedGraph\n"
               "import Solver.AxiomGate", file=out)
@@ -273,6 +279,8 @@ def replay(elf, work, *, ports_only=False):
             linear, bounded = kind, detail
             if proposals.pop(key) != parts:
                 raise ValueError("disassembly disagrees with executable load bytes")
+            if conditional_only and (linear or not bounded):
+                continue
             name = f"block{len(rows)}"
             module = "LinkedBlock" if linear else "LinkedGraph"
             print(f"theorem {name} : {module}.Receipt {pc} {list(raw)} {chunks} := "
@@ -302,6 +310,17 @@ def replay(elf, work, *, ports_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
+    if conditional_only:
+        _, _, mixed = translated.replay(elf, work, ranges, rows, digest, [], 0)
+        if digest(elf) != original:
+            raise ValueError("ELF changed during conditional replay")
+        report = dict(elf_sha256=original, conditional_bounds=mixed["conditional_bounds"],
+                      receipts_sha256=mixed["receipts_sha256"])
+        if "proof_sha256" in mixed:
+            report.update(proof_sha256=mixed["proof_sha256"],
+                          image_proof_sha256=mixed["image_proof_sha256"])
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
@@ -488,6 +507,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--conditional-bounds", action="store_true",
+                      help="only check selected CPU bounds on loaded forward conditional graphs")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            conditional_only=args.conditional_bounds)))

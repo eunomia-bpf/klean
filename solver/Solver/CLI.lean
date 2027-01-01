@@ -13,7 +13,7 @@ def usage : String :=
     "  cache [args...]        Run incremental cached Flow replay (solver/flow/cache.py)",
     "  protocol PACK --ir FILE   Check callback bounds, Flow and reader drain",
     "  asm [args...]          Replay inline assembly and report remaining obligations (solver/isa/discharge.py)",
-    "  asm --linked ELF --json FILE [--load-bias N] [--ssa-dir IR]   Check and pair x86-64 leaves",
+    "  asm --linked ELF --json FILE [--load-bias N] [--ssa-dir IR]   Check x86-64 control flow and pair memory effects",
     "  linked ELF --work-dir DIR   Replay sequential write exclusion on linked x86-64 ranges",
     "  equiv [args...]        Replay structural relational and Flow certificates (solver/llvm/equiv.py)",
     "  conformance [out.json] Emit verified conformance test vectors"

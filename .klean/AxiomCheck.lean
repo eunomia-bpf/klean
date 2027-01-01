@@ -1259,7 +1259,14 @@ open Lean
     ``Solver.Binary.Artifact.File.le_eq,
     ``Solver.Binary.Artifact.File.parsed,
     ``Solver.Binary.Artifact.fetch_slice,
-    ``Solver.Binary.Artifact.linked]
+    ``Solver.Binary.Artifact.linked,
+    ``Solver.Certificate.LinkedFlow.scalar_frame,
+    ``Solver.Certificate.LinkedFlow.advance,
+    ``Solver.Certificate.LinkedFlow.progress,
+    ``Solver.Certificate.LinkedFlow.sound,
+    ``Solver.Certificate.LinkedFlow.bound,
+    ``Solver.Certificate.LinkedFlow.verified,
+    ``Solver.Certificate.LinkedRead.flowPaired]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} binary statements)"

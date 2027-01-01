@@ -45,6 +45,58 @@ alias_slot:
     mov 8(%rdi), %rax
     ret
 .size read_slot, .-read_slot
+
+.type scan,@function
+scan:
+    test %esi, %esi
+    je .Ldone
+.Lnext:
+    movzbl (%rdi), %eax
+    inc %rdi
+    dec %esi
+    jne .Lnext
+.Ldone:
+    ret
+.size scan, .-scan
+.type tail_scan,@function
+tail_scan:
+    jmp scan
+.size tail_scan, .-tail_scan
+.type call_scan,@function
+call_scan:
+    push %rbx
+    call scan
+    pop %rbx
+    ret
+.size call_scan, .-call_scan
+
+.type bad_branch,@function
+bad_branch:
+    test %eax, %eax
+    je .Lwrite
+    ret
+.Lwrite:
+    mov %eax, (%rdi)
+    ret
+.size bad_branch, .-bad_branch
+.type bad_return,@function
+bad_return:
+    call .Lclobber
+    ret
+.Lclobber:
+    mov %rdi, %rsp
+    ret
+.size bad_return, .-bad_return
+.type bad_continuation,@function
+bad_continuation:
+    call scan
+    mov %eax, (%rdi)
+    ret
+.size bad_continuation, .-bad_continuation
+.type unknown_target,@function
+unknown_target:
+    jmp *%rax
+.size unknown_target, .-unknown_target
 .fill 16,1,0x90
 .data
 .quad read_slot
@@ -54,7 +106,9 @@ alias_slot:
     snapshot = root / "ir"
     snapshot.mkdir()
     source = root / "read.c"
-    source.write_text("long read_slot(long *p) { return p[1]; }\n")
+    source.write_text("long read_slot(long *p) { return p[1]; }\n"
+                      "unsigned scan(unsigned char *p, unsigned n) {\n"
+                      "  unsigned x = 0; while (n--) x = *p++; return x; }\n")
     subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2",
                     "-S", "-emit-llvm", source, "-o", snapshot / "read.ll"], check=True)
 
@@ -70,16 +124,25 @@ alias_slot:
         subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", mode,
                         "-Wl,-Bsymbolic,-e,read_slot", src, "-o", image], check=True)
         result = replay(bias)
-        assert result["LinkedBinaryClosed"] == 1
-        leaf, = result["entries"]
+        assert result["LinkedBinaryClosed"] == 4
+        assert result["bounded_leaves"] == 1 and result["read_only"] == 3
+        assert result["stack_graphs"] == 1
+        closed = {r["symbols"][0]: r for r in result["entries"] if r.get("residual") == []}
+        assert set(closed) == {"alias_slot", "scan", "tail_scan", "call_scan"}
+        leaf = closed["alias_slot"]
+        assert not closed["scan"]["stack_pushes"]
+        assert closed["call_scan"]["stack_pushes"] and "ssa" not in closed["call_scan"]
+        assert any(r["nested"] and r["pc"] == closed["scan"]["runtime_pc"]
+                   for r in closed["call_scan"]["graph"])
+        assert closed["scan"]["ssa"]["theorem"].endswith(".flowPaired")
         assert leaf["runtime_pc"] == leaf["address"] + bias and leaf["rank"] == 2
         assert leaf["symbols"] == ["alias_slot", "read_slot"]
         if not bias:
-            assert result["paired_read_only"] == 1 and leaf["ssa"]["unit"] == "read.ll"
+            assert result["paired_read_only"] == 2 and leaf["ssa"]["unit"] == "read.ll"
             # A second source definition makes name-based attribution ambiguous.
             (snapshot / "other.ll").write_text("define void @read_slot() {\nentry:\n  ret void\n}\n")
         else:
-            assert result["paired_read_only"] == 0 and "ssa" not in leaf
+            assert result["paired_read_only"] == 1 and "ssa" not in leaf
         raw = image.read_bytes()
         if bias:
             assert result["relocations"]["relative"] == 1
@@ -95,7 +158,13 @@ alias_slot:
         assert raw.count(body) == 1
         # Reverse the MOV direction, preserving the symbol and extent.
         image.write_bytes(raw.replace(body, body.replace(b"\x8b", b"\x89")))
-        assert replay(bias)["LinkedBinaryClosed"] == 0
+        assert replay(bias)["LinkedBinaryClosed"] == 3
+        # Changing the loop load to a store invalidates all three graphs,
+        # even when the transfer and caller instructions stay unchanged.
+        load = bytes.fromhex("0fb607")
+        assert raw.count(load) == 1
+        image.write_bytes(raw.replace(load, bytes.fromhex("880790")))
+        assert replay(bias)["LinkedBinaryClosed"] == 1
 
 
 def main():

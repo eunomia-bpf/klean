@@ -58,11 +58,11 @@ theorem buffers : Buffers space (fun _ => none) priv trap dst := by
     decide +kernel
   have mapped : ∀ j < 12, ((userWindow space (fun _ => none) trap).resolve j).isSome ∧
       (dst.resolve j).isSome := by decide +kernel
-  refine ⟨by decide +kernel, by decide +kernel, ?_, ?_, ?_⟩
-  · rw [len]; exact mapped
+  refine ⟨⟨by decide +kernel, by decide +kernel, ?_, ?_⟩, ?_⟩
   · rw [len]; exact owned
   · intro i j d lt hj
     exact distinct j (len ▸ hj) i lt d
+  · rw [len]; exact mapped
 
 theorem checked : ∃ bs, Sent 0x7000 0x200 space (fun _ => none) memory trap dst bs :=
   sent (site := site) (UserCopy.verified (by rfl) (by decide +kernel) (by decide)) (by decide)
@@ -136,6 +136,73 @@ example : Separate space stale priv := by
 example : ¬ SameBufferMapping space (fun _ => none) stale trap := by
   intro mapping
   have same := mapping.read memory
+  revert same
+  decide +kernel
+
+-- Deny the first byte of the second page. The following byte still maps,
+-- and its translation changes before return.
+private def hole : Privilege.Space :=
+  { space with permitted := fun v => space.permitted v && v.addr != 0x1000 }
+
+private def initial : Memory.State base .sc where
+  cpus := fun _ => ⟨(), (), (), ()⟩
+  memory := handler.memory
+  memorySys := Memory.empty handler.memory (fun _ _ => false)
+  devices := fun _ => ()
+  irq := ()
+  iommu := ()
+  bus := ()
+
+private def short : UserCopy.Result :=
+  UserCopy.run (request hole (fun _ => none) caller dst) initial.memory (count caller)
+
+private def exitState : LinkedBlock.State base :=
+  { handler with
+    memory := short.ram
+    cpus := fun i => { handler.cpus i with tlb := fun a => if a = 0x1001 then some 0x502 else none } }
+
+example : (short.done, short.fault, short.ram 0x705, short.ram 0x706) =
+    (6, some 0x1000, 32, 0) := by decide +kernel
+
+example : ¬ SameBufferMapping hole (fun _ => none) (TranslatedBlock.tlb exitState 0) caller := by
+  intro h
+  have bad := h 7 (by decide +kernel)
+  revert bad
+  decide +kernel
+
+example (cfg : Arch.X86.Config) :
+    UserCopy.Recovery site.pc site.target 0x1000 ∧
+    (∃ tr, Steps (Memory.semantics base .sc) initial tr { initial with memory := short.ram } ∧
+      tr.length = 12) ∧
+    ∃ u, (SyscallEntry.returnMachine base hole cfg 0).step exitState (.vis (.syscallReturn 0)) u ∧
+      prefixBytes hole (TranslatedBlock.tlb u 0) u.memory (u.cpus 0).arch 6 = some (data.take 6) := by
+  have sep : Separate hole (fun _ => none) priv :=
+    fun v pa ok => separate v pa (Bool.and_eq_true_iff.mp ok).1
+  have bounds : CopyBounds priv caller dst :=
+    ⟨buffers.srcFit, buffers.dstFit, buffers.owned, buffers.distinct⟩
+  have verified : UserCopy.Verified site initial.memory :=
+    UserCopy.verified (by rfl) (by decide +kernel) (by decide)
+  obtain ⟨_, _, recover, tr, bs, path, len, read, _, returned⟩ :=
+    copy_return (p := base) initial 0 verified sep bounds
+      (by unfold UserCopy.Protected; decide +kernel)
+      (by unfold UserCopy.Protected; decide +kernel)
+  have saved : Saved caller (exitState.cpus 0).arch := fun _ _ => rfl
+  let u := replaceCpu exitState 0
+    { exitState.cpus 0 with arch := Arch.X86.sysret (exitState.cpus 0).arch }
+  have step : (SyscallEntry.returnMachine base hole cfg 0).step exitState (.vis (.syscallReturn 0)) u :=
+    ⟨rfl, ⟨_, rfl⟩, 0, _, ⟨.sysret, ⟨rfl, rfl⟩, ⟨rfl, rfl, by decide +kernel⟩, rfl⟩, rfl⟩
+  have mapping : SamePrefixMapping hole (fun _ => none) (TranslatedBlock.tlb exitState 0) caller 6 := by
+    unfold SamePrefixMapping
+    decide +kernel
+  refine ⟨recover _ (by decide +kernel), ⟨tr, path, len.trans (by decide +kernel)⟩, u, step, ?_⟩
+  exact (returned rfl saved step mapping).trans (read.symm.trans (by decide +kernel))
+
+-- A changed hit on the last completed byte changes the prefix itself.
+private def inside : Tlb := fun v => if v.addr = 0xfff then some 0x500 else none
+
+example : ¬ SamePrefixMapping hole (fun _ => none) inside caller short.done := by
+  intro h
+  have same := h.read initial.memory
   revert same
   decide +kernel
 

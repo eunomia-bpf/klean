@@ -1732,7 +1732,8 @@ run_meta do
   IO.println s!"AxiomGate ok ({cs.length} copy to device statements)"
 
 run_meta do
-  let cs := [``Solver.EndToEnd.WritePath.source_eq,
+  let cs := [``Solver.EndToEnd.WritePath.prefix_source_eq,
+    ``Solver.EndToEnd.WritePath.source_eq,
     ``Solver.EndToEnd.WritePath.safe,
     ``Solver.EndToEnd.WritePath.unchanged,
     ``Solver.EndToEnd.WritePath.buffer_trap,
@@ -1740,8 +1741,11 @@ run_meta do
     ``Solver.EndToEnd.WritePath.replay,
     ``Solver.EndToEnd.WritePath.trapped,
     ``Solver.EndToEnd.WritePath.SameBufferMapping.fills,
+    ``Solver.EndToEnd.WritePath.SamePrefixMapping.read,
     ``Solver.EndToEnd.WritePath.SameBufferMapping.read,
+    ``Solver.EndToEnd.WritePath.returned_prefix,
     ``Solver.EndToEnd.WritePath.returned_buffer,
+    ``Solver.EndToEnd.WritePath.copy_return,
     ``Solver.EndToEnd.WritePath.roundtrip]
   let bad := Klean.badAxiomsOf (← getEnv) cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"

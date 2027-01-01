@@ -25,6 +25,7 @@ inline assembly inventories.
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
+| [Indirect near call target and stack effect](#linked-indirect-calls), linked x86-64 addresses | 2,193 | 2,064 | 2,064 | 2,064 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
@@ -164,6 +165,26 @@ Instruction fetch uses the immutable load image at link addresses. Data
 and return-stack operands use the CPU's total virtual store. The property
 does not establish permissions, text and data coherence, stack balance,
 successful return, destination behavior, boot reachability or source equivalence.
+
+### Linked indirect calls
+
+On the same image, [IndirectCall.replay](../solver/Solver/EndToEnd/IndirectCall.lean)
+closed **2,064** distinct indirect near CALL addresses, 992 with a register
+operand and 1,072 with a memory operand. The other 129 disassembled sites
+lie outside executable file-backed segments. The sweep checks the ELF64
+load map, fetches each proposed instruction and replays the shared decoder.
+The 33 audited batches cover every proposed site in executable memory.
+
+For a live CPU at the instruction, the destination comes from the operand
+before the push, even if the operand overlaps the stack write. A canonical
+target sets RIP, decrements RSP by eight and saves the next instruction
+address at the new RSP. The proof reads that word back. A noncanonical
+target stops execution with RIP, registers and memory unchanged.
+
+This sequential contract uses immutable instruction bytes and the CPU's
+virtual data store. It leaves address translation, fault delivery, target
+validity, callee behavior, return and reachability open. These addresses
+receive no whole-function, SSA or inline assembly credit.
 
 ### Selected CPU write exclusion under interference
 
@@ -754,9 +775,15 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked --indirect-calls "$BUILD/vmlinux" --work-dir "$WORK/calls"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
+
+The default sweep reports `linked.indirect_calls`. The focused command
+emits the same `IndirectCalls.lean` batches and `indirect-calls.jsonl`
+receipts. Their receipt SHA-256 is
+`e316adf92523e0612103dcecca5c7d4aa733a8a303b2a12b703e4825dfd7eca6`.
 
 `shadow.jsonl` records each checked address, operation and byte sequence.
 Its SHA-256 is

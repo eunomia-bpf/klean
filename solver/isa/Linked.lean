@@ -1,3 +1,4 @@
+import Solver.EndToEnd.IndirectCall
 import Solver.EndToEnd.LinkedWrites
 import Solver.EndToEnd.LinkedRange
 import Lean
@@ -51,9 +52,16 @@ def main (args : List String) : IO Unit := do
   for line in input do
     let fields := line.splitOn " "
     let whole := fields.head? == some "range"
-    let some (pc :: widths) := (if whole then fields.tail else fields).mapM String.toNat?
+    let indirect := fields.head? == some "indirect"
+    let some (pc :: widths) := (if whole || indirect then fields.tail else fields).mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
+      if indirect then
+        let [bs] := xs | throw (IO.userError "expected one call instruction")
+        let raw := bs.map UInt8.ofBitVec
+        if let some src := Solver.EndToEnd.IndirectCall.operand raw then
+          IO.println (Lean.toJson (pc, src.isMem, raw.map UInt8.toNat)).compress
+        continue
       if whole then
         if let some ranks := rangeRanks pc xs then
           IO.println (Lean.toJson (pc, "range", ranks, xs.map (List.map BitVec.toNat))).compress

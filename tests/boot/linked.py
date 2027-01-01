@@ -86,7 +86,7 @@ def main():
             "truncated": "movq %rdx, (%rdi)",
             "trailing": "movq %rdx, (%rdi); ret; ret",
             "early": "ret; ret",
-            "nested": "call read; ret",
+            "nested": "call read; call *%r10; call *-8(%rsp); ret",
             "flags": "cli; incq %gs:8(%rip); sti; popq %rax; sti; jmp read",
             "special": "cli; hlt; sti; rep movsb; cli; syscall",
             "unfinished": "xorl %eax, %eax",
@@ -115,6 +115,19 @@ def main():
         result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                          cwd=ROOT, text=True)
         report = json.loads(result)
+        # A direct call does not count. The memory operand aliases the pushed word.
+        calls = report["indirect_calls"]
+        assert calls["tiers"] == dict(Extracted=2, LocallyCertified=2,
+                                      ConditionallyMachineVerified=2, ClosedForProperty=2)
+        assert calls["operands"] == {"register": 1, "memory": 1}
+        sites = [json.loads(line) for line in (out / "indirect-calls.jsonl").read_text().splitlines()]
+        assert [r["bytes"] for r in sites] == ["41ffd2", "ff5424f8"]
+        proof = (out / "IndirectCalls.lean").read_text()
+        bad = work / "StaleCall.lean"
+        bad.write_text(proof.replace("[65, 255, 210]", "[65, 255, 211]"))
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
         totals = report["tiers"]
         assert totals["Extracted"] == range_count and totals["ClosedForProperty"] == 7
         linked = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]

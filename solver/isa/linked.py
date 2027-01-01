@@ -37,6 +37,7 @@ def propose(elf, ranges, path):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
+    calls = {}
     jumps = {}
     with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:
@@ -45,6 +46,8 @@ def propose(elf, ranges, path):
                 addr = int(cols[0][:-1], 16)
                 insns[addr] = bytes.fromhex(cols[1])
                 words = cols[2].split()
+                if "*" in cols[2] and ("call" in words or "callq" in words):
+                    calls[addr] = insns[addr]
                 if len(words) > 1 and words[0] == "jmp":
                     try:
                         jumps[addr] = int(words[1], 16)
@@ -87,7 +90,7 @@ def propose(elf, ranges, path):
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates
+    return proposals, whole, ports, gates, calls
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -192,21 +195,79 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay_indirect(elf, work, calls):
+    """Count distinct instruction addresses independently of function entries."""
+    spans = work / "indirect.txt"
+    spans.write_text("".join(f"indirect {pc} {len(bs)}\n" for pc, bs in sorted(calls.items())))
+    result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
+                                      elf, spans], cwd=ROOT, text=True) if calls else ""
+    loads, header = pointers.load_map(elf.read_bytes(), elf)
+    pending = dict(calls)
+    groups = defaultdict(list)
+    for line in result.splitlines():
+        pc, (memory, raw) = json.loads(line)
+        if pending.pop(pc) != bytes(raw):
+            raise ValueError("indirect call differs from executable bytes")
+        segment, off, _ = pointers.locate(loads, pc, len(raw))
+        groups[segment].append((pc, off, memory, raw))
+    rows = []
+    proof = work / "IndirectCalls.lean"
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.IndirectCall\nimport Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.IndirectCall",
+              "noncomputable section", *header,
+              "theorem arch : Solver.Machine.Interrupt.Shadow.executable binary = true := "
+              "by decide +kernel", sep="\n", file=out)
+        for segment, sites in groups.items():
+            for start in range(0, len(sites), 64):
+                name = f"indirect{len(rows)}"
+                batch = sites[start:start + 64]
+                entries = ", ".join(f"⟨{pc}, {raw}, {str(mem).lower()}⟩" for pc, _, mem, raw in batch)
+                print(f"def {name}Sites : List Site := [{entries}]", file=out)
+                print(f"theorem {name} : ∀ r ∈ {name}Sites, Receipt binary image r := "
+                      f"replay parsed arch ok{segment} mem{segment} (by decide +kernel)", file=out)
+                print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                      'throwError "indirect call audit failed"', file=out)
+                for pc, off, memory, raw in batch:
+                    rows.append(dict(pc=hex(pc), offset=off, bytes=bytes(raw).hex(), theorem=name,
+                                     operand="memory" if memory else "register", residual=[]))
+    subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    receipts = work / "indirect-calls.jsonl"
+    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    rejected = Counter()
+    for pc, bs in pending.items():
+        mapping = pointers.locate(loads, pc, len(bs))
+        reason = "unsupported_encoding" if mapping and mapping[2] & 1 else "outside_executable_window"
+        rejected[reason] += 1
+    return dict(property="Indirect near call target and saved continuation or refusal without push",
+                unit="distinct disassembled indirect call address", rejected=rejected,
+                operands=Counter(row["operand"] for row in rows),
+                receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+                tiers=dict(Extracted=len(calls), LocallyCertified=len(rows),
+                           ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+
+
+def replay(elf, work, *, ports_only=False, indirect_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
-    ranges = {} if ports_only else inventory(elf)
+    ranges = {} if ports_only or indirect_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates = propose(elf, ranges, spans)
-    if ports_only:
+    proposals, whole, ports, gates, calls = propose(elf, ranges, spans)
+    if not ports_only:
+        indirect = replay_indirect(elf, work, calls)
+    if indirect_only:
+        report = dict(elf_sha256=original, indirect_calls=indirect)
+    elif ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
             elf, work, ranges, [], digest, exchanges, len(ports))
         report = dict(elf_sha256=original, ports=port_report)
         report["ports"]["trace"] = translated.port_trace(elf, work, report["ports"], digest)
+    if ports_only or indirect_only:
         if digest(elf) != original:
-            raise ValueError("ELF changed during port replay")
+            raise ValueError("ELF changed during replay")
         (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
         return report
     pending = len(ranges) - len(proposals)
@@ -285,7 +346,7 @@ def replay(elf, work, *, ports_only=False):
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
-                  range_bound=range_report,
+                  range_bound=range_report, indirect_calls=indirect,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -370,6 +431,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--indirect-calls", action="store_true", help="only replay indirect calls")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            indirect_only=args.indirect_calls)))

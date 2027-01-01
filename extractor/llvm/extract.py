@@ -1926,9 +1926,9 @@ def emit_block(blk, fn):
                         f"{json.dumps(ins['default'].lstrip('%'))} [{cs}]")
             elif op == "callbr":
                 t = ins["t"].lstrip("%")
-                other = (ins.get("other") or [t])[0].lstrip("%")
+                others = [label.lstrip("%") for label in ins.get("other") or []]
                 call = lean_asm_call(ins) if "site" in ins else lean_call(ins)
-                term = f"Term.callbr {call} {json.dumps(t)} {json.dumps(other)}"
+                term = f"Term.callbr {call} {json.dumps(t)} {json.dumps(others)}"
             else:
                 term = "Term.unreachable"
             continue

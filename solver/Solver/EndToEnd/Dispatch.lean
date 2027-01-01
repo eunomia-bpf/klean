@@ -220,11 +220,12 @@ def targets : Term → Names
   | .br t => [t]
   | .cbr _ t e => [t, e]
   | .switch _ d cs => d :: cs.map Case.target
+  | .callbr _ t es => t :: es
   | _ => []
 
 def selector (xs : Names) : Term → Bool
   | .cbr v .. | .switch v .. => known xs v
-  | .br .. | .ret .. => true
+  | .br .. | .ret .. | .callbr .. => true
   | _ => false
 
 def blockOK (facts : Facts) (reads : Bool) (xs : Names) (b : Block) : Bool :=
@@ -332,6 +333,25 @@ private theorem jumpBlock {f : Frame} {dest : String} {b : Block}
   have label : b.label = dest := by simpa using (List.find?_some (p := fun a : Block => a.label == dest) found)
   rw [label] at hn
   exact h n (by simpa [empty] using List.all_eq_true.mp sub n hn)
+
+/-- Entering a listed successor keeps the facts recorded for it. -/
+private theorem labelBlock {f : Frame} {dest : String} {b : Block}
+    (checked : check fn facts reads = true) (same : f.fn = fn)
+    (h : holds f.rt xs) (ok : blockOK facts reads xs f.block = true)
+    (empty : f.block.body = []) (edge : dest ∈ targets f.block.term)
+    (found : f.fn.blocks.find? (fun a => a.label == dest) = some b)
+    (keeps : ∀ m, t.get m = f.rt.get m) :
+    inv fn facts reads (.running ⟨f.fn, b, t.arrive f.block.label⟩) := by
+  rw [same] at found
+  refine ⟨same, incoming facts b.label, ?_, List.all_eq_true.mp
+    (Bool.and_eq_true_iff.mp checked).2 b (List.mem_of_find?_eq_some found)⟩
+  have sub := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 dest edge
+  intro n hn
+  have label : b.label = dest := by
+    simpa using (List.find?_some (p := fun a : Block => a.label == dest) found)
+  rw [label] at hn
+  obtain ⟨v, get⟩ := h n (by simpa [empty] using List.all_eq_true.mp sub n hn)
+  exact ⟨v, (keeps n).trans get⟩
 
 private def follows (P : Control → Prop) (reads : Bool) (f : Frame) : Outcome → Prop
   | .ret _ => True
@@ -600,22 +620,44 @@ def returning (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId)
     MachineSemantics (Target p d) :=
   ⟨fun s l u => (Hardware.machine p d b).step s l u ∨ CallReturn c s l u⟩
 
+/-- An output-free `asm goto` resumes at one of its labels. The assembly may
+change memory, but it cannot rebind SSA registers. An `asm goto` with outputs
+has no step here, because the syntax does not record where they are bound. -/
+inductive AsmGoto (c : CpuId) :
+    Hardware.System p d → Label → Hardware.System p d → Prop where
+  | resume (s u : Hardware.System p d) (f : Frame) (a : Call) (text : String)
+      (effect : Bool) (t : String) (others : List String) (dest : String) (b : Block) (r : Rt)
+      (pc : (s.cpus c).control = .running f)
+      (empty : f.block.body = [])
+      (term : f.block.term = .callbr a t others)
+      (assembly : a.callee = .asm text effect)
+      (outputFree : a.ret = none)
+      (listed : dest ∈ t :: others)
+      (found : f.fn.blocks.find? (fun x => x.label == dest) = some b)
+      (keeps : ∀ m, r.get m = f.rt.get m) :
+      AsmGoto c s .tau (setControl u c (.running ⟨f.fn, b, r.arrive f.block.label⟩))
+
+/-- `returning` together with the labels reached by `asm goto`. -/
+def branching (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId) :
+    MachineSemantics (Target p d) :=
+  ⟨fun s l u => (returning p d b c).step s l u ∨ AsmGoto c s l u⟩
+
 def returnResidual (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId)
     (init : Hardware.System p d) (reads : Bool) : List Assumption :=
-  if reads then [requiresContract (returning p d b c) init "defined load results" (loads p d c)]
+  if reads then [requiresContract (branching p d b c) init "defined load results" (loads p d c)]
   else []
 
 def VerifiedReturning (fn : Fn) (reads : Bool) : Prop :=
   ∀ (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId)
     (init : Hardware.System p d), entry fn (init.cpus c).control →
     AllAssumptionsHold (returnResidual p d b c init reads) →
-    ContractSatisfied (returning p d b c) init (contract p d fn c)
+    ContractSatisfied (branching p d b c) init (contract p d fn c)
 
 theorem verifiedReturning (checked : check fn facts reads = true) :
     VerifiedReturning fn reads := by
   intro p d b c init start ledger
   refine ⟨start, fun _ _ _ _ _ => trivial, ?_, fun _ _ _ => trivial⟩
-  let M := returning p d b c
+  let M := branching p d b c
   let proj := fun s : Hardware.System p d => (s.cpus c).control
   let R : MachineSemantics (Target p d) :=
     ⟨fun s l u => Reachable M init s ∧ M.step s l u⟩
@@ -628,7 +670,7 @@ theorem verifiedReturning (checked : check fn facts reads = true) :
     (fun x _ y => inv fn facts reads x → inv fn facts reads y) ?_
     (initial start checked) (fun _ _ _ h step => step h) s (run s reached).2
   intro a l u edge
-  rcases edge.2 with hw | ret
+  rcases edge.2 with (hw | ret) | goto
   · rcases frame (c := c) (p := p) (d := d) (b := b) hw with eq | move
     · exact .inl eq
     right
@@ -646,12 +688,23 @@ theorem verifiedReturning (checked : check fn facts reads = true) :
       simp only [proj, pc] at h
       obtain ⟨same, xs, regs, ok⟩ := h
       simpa [proj, setControl] using returned same regs ok body keeps
+  · right
+    intro h
+    cases goto with
+    | resume w f a' text effect t others dest b' r pc empty term assembly outputFree
+        listed found keeps =>
+      change inv fn facts reads (proj _) at h
+      simp only [proj, pc] at h
+      obtain ⟨same, xs, regs, ok⟩ := h
+      have edge : dest ∈ targets f.block.term := by rw [term]; exact listed
+      simpa [proj, setControl] using
+        labelBlock checked same regs ok empty edge found keeps
 
 theorem VerifiedReturning.discharge {name : String} {rest : List Assumption} {goal : Prop}
     {init : Hardware.System p d} (proof : VerifiedReturning fn reads)
     (start : entry fn (init.cpus c).control)
     (caller : AllAssumptionsHold
-      (requiresContract (returning p d b c) init name (contract p d fn c) :: rest) → goal)
+      (requiresContract (branching p d b c) init name (contract p d fn c) :: rest) → goal)
     (h : AllAssumptionsHold (returnResidual p d b c init reads ++ rest)) : goal :=
   dischargeWith caller (proof p d b c init start) h
 

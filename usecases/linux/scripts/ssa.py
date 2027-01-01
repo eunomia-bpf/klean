@@ -23,7 +23,7 @@ PROPERTIES = {
 RETURNING = {"returning_" + k: k for k in ("read_only", "step_bounds", "access_order")}
 RETURNING_CLAIMS = {
     "read_only": ("no RAM or MMIO writes by own steps; callee writes excluded", "ReadOnly"),
-    "step_bounds": ("upper bound on own steps; each returning call counts once, callee steps excluded",
+    "step_bounds": ("upper bound on own steps; each returning call or asm goto counts once, callee and assembly steps excluded",
                     "StepBound"),
     "access_order": ("no own read after an own RAM or MMIO write; callee accesses excluded",
                      "AccessOrder"),
@@ -81,6 +81,15 @@ def calls_out(fn):
     return any(external_call(i) for _, ins in fn["blocks"] for i in ins)
 
 
+def resumable(ins):
+    """Mirror Dispatch.AsmGoto: an inline-assembly `callbr` without outputs."""
+    return ins["op"] == "callbr" and "site" in ins and not ins.get("result")
+
+
+def jumps_out(fn):
+    return any(resumable(ins[-1]) for _, ins in fn["blocks"] if ins)
+
+
 def step_plan(fn, *, calls=False):
     """Propose longest-path budgets for scalar CFGs, optionally with returning calls."""
     body = SCALAR | {"store"} | ({"call"} if calls else set())
@@ -102,6 +111,8 @@ def step_plan(fn, *, calls=False):
             # emit_block inserts a truncation before narrow register switches.
             if int(last["ty"][1:]) < 64 and last["v"].startswith("%"):
                 lengths[label] += 1
+        elif calls and resumable(last):
+            targets = [last["t"], *last["other"]]
         elif op in ("ret", "unreachable"):
             targets = []
         else:
@@ -125,7 +136,7 @@ def step_plan(fn, *, calls=False):
 
 def returning_step_plan(fn):
     """Only functions outside the call-free search, so the two rows never overlap."""
-    if calls_out(fn):
+    if calls_out(fn) or jumps_out(fn):
         return step_plan(fn, calls=True)
     return None
 
@@ -237,9 +248,9 @@ def plans(fn):
 
 
 def returning_plans(fn):
-    """Functions with an external call, so no row overlaps its call-free one."""
+    """Functions that need the returning-call machine, so no row overlaps its call-free one."""
     result = {}
-    if not calls_out(fn):
+    if not calls_out(fn) and not jumps_out(fn):
         return result
     if read_only_candidate(fn, calls=True):
         result["returning_read_only"] = {}
@@ -271,7 +282,8 @@ def candidates(work, build, pack, inventory):
             out = StringIO()
             extract.emit_lean_fn(out, fn)
             definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-            if not marker or any(extract.asm_sites(fn)):
+            # Only `asm goto` terminators are replayed; other assembly has no planner.
+            if not marker or any(not site["successors"] for site in extract.asm_sites(fn)):
                 raise ValueError("unexpected assembly in SSA replay: " + key)
             if "Instr.extram " in definition:
                 continue
@@ -356,7 +368,8 @@ def replay(work, build, pack, lock, inventory, units):
         title, module = RETURNING_CLAIMS[base]
         result[base]["returning_calls"] = dict(
             property=title, theorem=f"Solver.EndToEnd.{module}.verifiedReturning",
-            machine="Solver.EndToEnd.Dispatch.returning",
+            machine="Solver.EndToEnd.Dispatch." + ("branching" if base == "step_bounds"
+                                                         else "returning"),
             tiers=tiers(inventory["functions_extracted"], totals[key]),
             receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
     return result

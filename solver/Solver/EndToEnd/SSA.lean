@@ -9,7 +9,7 @@ def targets : Term → List String
   | .br t => [t]
   | .cbr _ t e => [t, e]
   | .switch _ d cs => d :: cs.map Case.target
-  | .callbr _ t e => [t, e]
+  | .callbr _ t es => t :: es
   | _ => []
 
 theorem jump {rt : Rt} {ty : Ty} {term : Term} {dest : String}

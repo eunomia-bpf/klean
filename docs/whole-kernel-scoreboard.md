@@ -504,6 +504,20 @@ accept 4,315 write exclusion and 484 access order certificates. No batch
 failed. The replay skipped the inventory identity check of the full sweep,
 so these counts are not part of the tables above.
 
+### Step bounds through asm goto
+
+[StepBound.verifiedReturning](../solver/Solver/EndToEnd/StepBound.lean) also
+covers output-free inline-assembly `callbr`. The machine continues at any
+listed label with arbitrary memory, and the branch counts as one step. The
+assembly's own execution is outside the count. `callbr` with outputs has no
+step.
+
+A replay over the 16,979 emitted functions of the minimal build found 286
+with such a terminator and had the kernel accept 58 new step-bound
+certificates. The other 228 contain other inline assembly, a cycle or an
+operation the search does not model. The replay skipped the inventory
+identity check of the full sweep, so the table above keeps its counts.
+
 ### Write, progress and order contracts for emitted SSA
 
 For these four properties the sweep checks every source unit, symbol

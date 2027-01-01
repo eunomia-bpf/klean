@@ -26,12 +26,16 @@ def rejects(ir, name, fragment):
 def check(work):
     (work / "valid.ll").write_text(VALID)
     digest, names = arrays.initializer(work, "choices")
-    assert len(digest) == 64 and names == ["first", "first", "second"], (digest, names)
+    assert len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+    assert names == ["first", "first", "second"], names
+    rejects(work, "absent", "one immutable definition")
 
     # Two immutable definitions of one name in separate translation units.
     ambiguous = work / "ambiguous"
     ambiguous.mkdir()
     (ambiguous / "a.ll").write_text(VALID)
+    (ambiguous / "b.ll").write_text(VALID)
+    rejects(ambiguous, "choices", "one immutable definition")
     (ambiguous / "b.ll").write_text(VALID.replace("second", "third"))
     rejects(ambiguous, "choices", "one immutable definition")
 

@@ -192,5 +192,36 @@ entry:
         _, slots, _ = indirect.initializers(unit_a, set(), ambiguous=amb)
         self.assertEqual(slots, {})
 
+
+class ReturnStoresTest(unittest.TestCase):
+    def test_replay_and_withdraw_recursive_result(self):
+        source = Path(__file__).with_name("payload.ll").read_text()
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            ir, report = work / "payload.ll", work / "report.json"
+
+            def replay(text):
+                ir.write_text(text)
+                subprocess.run([sys.executable, str(ROOT / "solver/flow/scc_summary.py"),
+                                "--memory", "--ir", str(ir), "--json", str(report),
+                                "--cache", str(work / "cache.db")],
+                               cwd=ROOT, stdout=subprocess.PIPE, check=True)
+                result = json.loads(report.read_text())
+                roots = {r["name"] for r in result["rows"] if r.get("return_stores", {}).get("relevant")}
+                self.assertEqual(result["stats"]["return_stores"]["after"]["ClosedForProperty"], len(roots))
+                return roots, result["stats"]
+
+            roots, stats = replay(source)
+            self.assertEqual(roots, {"save_table", "save_caller", "save_frozen", "save_recursive"})
+            self.assertEqual(stats["return_stores"]["after"]["indirect_in_closed_callers"], 1)
+            self.assertEqual(stats["defined_stores"]["after"]["ClosedForProperty"], 0)
+            cached, stats = replay(source)
+            self.assertEqual(cached, roots)
+            self.assertEqual(stats["cache_hits"], stats["components"])
+            # The poison base case propagates through both members of the cycle.
+            changed, _ = replay(source.replace("ret i32 7", "ret i32 poison"))
+            self.assertEqual(changed, roots - {"save_recursive"})
+
+
 if __name__ == "__main__":
     unittest.main()

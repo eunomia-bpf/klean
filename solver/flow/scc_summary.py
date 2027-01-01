@@ -4,6 +4,9 @@
   klean-solve flow scc --dispatch --work-dir ir --json results.json --out-lean results.lean
 
 Use --memory to replay read-before-write and defined shared store contracts.
+The separate return_stores count covers callers with imports on a stack
+that restores the caller's registers and binds the actual scalar result.
+It overlaps defined_stores, which permits an arbitrary resumed register file.
 The projected graph retains binding premises. The read_only and step_bound replays
 check emitted SSA bodies with symbolic imports, including every member
 of each immutable dispatch table. No credit for linked bytes or physical
@@ -12,6 +15,7 @@ pointer binding. Cached proposals are checked again on every hit.
 import argparse
 from collections import defaultdict, deque
 from contextlib import closing
+from dataclasses import dataclass
 from hashlib import sha256
 from io import StringIO
 import json
@@ -327,6 +331,19 @@ def infer(rows, graph, version, db):
     return components, hits
 
 
+@dataclass
+class MemoryInput:
+    events: dict
+    direct: set
+    literals: bool
+    leaves: dict
+    params: set
+    results: dict
+    definitions: list
+    stores: list
+    returns: list
+
+
 def memory_input(fn, row):
     """Retain the order of accesses and imports, including across joins."""
     import forward
@@ -334,7 +351,9 @@ def memory_input(fn, row):
     if "Val.undef" in row["body"][0]:
         return None
     sites = {(s["block"], s["index"]): n for n, s in enumerate(row["sites"])}
-    events, direct, literals = {}, set(), True
+    events, direct, stores, returns = {}, set(), [], []
+    definitions, results = [], {}
+    scalar_ops = forward.BINARY | forward.CAST | {"select", "freeze"}
     for b, (label, block) in enumerate(fn["blocks"]):
         events[label] = []
         for i, ins in enumerate(block):
@@ -342,12 +361,56 @@ def memory_input(fn, row):
                 events[label].append(ins["op"])
                 direct.add(ins["op"])
                 if ins["op"] == "store":
-                    match = re.match(r"store (?:volatile )?(?:i\d+|ptr) ([-@\w.$]+), ptr ", ins["raw"])
-                    literals &= bool(match and forward.known(set(), match[1]))
+                    match = re.match(r"store (?:volatile )?(?:i\d+|ptr) ([-%@\w.$]+), ptr ", ins["raw"])
+                    stores.append(match[1] if match else None)
             elif (b, i) in sites:
                 events[label].append(sites[b, i])
+                if ins.get("result"):
+                    results[sites[b, i]] = ins["result"]
+            elif ins["op"] == "ret" and ins["v"] is not None:
+                returns.append(ins["v"])
+            elif ins.get("result") and ins["op"] in scalar_ops:
+                definitions.append(ins)
     leaves = forward.solve(fn) if not sites and "store" in direct else {}
-    return events, direct, literals, leaves
+    params = {v for v in fn["pnames"] if v.startswith("%")}
+    return MemoryInput(events, direct, all(forward.known(set(), v) for v in stores), leaves,
+                       params, results, definitions, stores, returns)
+
+
+def payload_group(rows, members, inputs, checked, footprint):
+    """Withdraw recursive word guarantees until every return supports them.
+    A poison result may still be ignored or frozen. Lean checks all bindings
+    of every proposed register, including unreachable blocks and back edges.
+    """
+    import forward
+
+    words = set(members)
+    while True:
+        group = {}
+        for i in members:
+            facts = inputs[i]
+            keys = facts.params.copy()
+            for n, name in facts.results.items():
+                if all(j in words or (j in checked and checked[j]["word_candidate"])
+                       for j in rows[i]["sites"][n]["targets"]):
+                    keys.add(name)
+            # Definitions need not be in dominance order in the input.
+            while True:
+                size = len(keys)
+                for ins in facts.definitions:
+                    if ins["result"] not in keys and forward.produces(keys, ins):
+                        keys.add(ins["result"])
+                if len(keys) == size:
+                    break
+            if not all(forward.known(keys, v) for v in facts.stores):
+                return {}
+            group[i] = dict(marked=[], sources=sorted(v[1:] for v in keys), footprint=sorted(footprint),
+                            local=sorted(facts.direct), relevant=bool(rows[i]["sites"]) and "store" in footprint,
+                            baseline=None, word_candidate=all(forward.known(keys, v) for v in facts.returns))
+        updated = {i for i in words if group[i]["word_candidate"]}
+        if updated == words:
+            return group
+        words = updated
 
 
 def order_marks(cfg, events, calls, reads):
@@ -381,7 +444,7 @@ def memory_plans(rows, graph, components, cfgs, inputs):
     with relevant effects and the implementations they actually import.
     """
     footprints = {}
-    plans = {"AccessOrder": {}, "DefinedStores": {}}
+    plans = {"AccessOrder": {}, "DefinedStores": {}, "Payload": {}}
     for component in components:
         members = component["members"]
         inside = set(members)
@@ -389,32 +452,35 @@ def memory_plans(rows, graph, components, cfgs, inputs):
         if (not deps <= footprints.keys() or any(not inputs[i] for i in members)
                 or any(not s["targets"] or s["needs_ownership"] for i in members for s in rows[i]["sites"])):
             continue
-        footprint = set().union(*(inputs[i][1] for i in members), *(footprints[j] for j in deps))
+        footprint = set().union(*(inputs[i].direct for i in members), *(footprints[j] for j in deps))
         footprints.update(dict.fromkeys(members, footprint))
         for key, checked in plans.items():
             if not deps <= checked.keys():
                 continue
+            if key == "Payload":
+                checked.update(payload_group(rows, members, inputs, checked, footprint))
+                continue
             group = {}
             for i in members:
-                events, direct, literals, leaves = inputs[i]
+                facts = inputs[i]
                 sources = None
                 if key == "AccessOrder":
                     calls = {n: set().union(*(footprints[j] for j in site["targets"]))
                              for n, site in enumerate(rows[i]["sites"])}
-                    marked = order_marks(cfgs[i], events, calls, "load" in footprint)
+                    marked = order_marks(cfgs[i], facts.events, calls, "load" in footprint)
                     if marked is None:
                         break
                 else:
                     # A resumed register file is arbitrary. Only a fresh leaf
                     # entry can use a register-dependent payload certificate.
-                    if not literals:
-                        sources = leaves.get(key)
+                    if not facts.literals:
+                        sources = facts.leaves.get(key)
                         if sources is None:
                             break
-                    marked = sorted(events)
+                    marked = sorted(facts.events)
                 relevant = "store" in footprint and (key == "DefinedStores" or "load" in footprint)
                 group[i] = dict(marked=marked, sources=sources, footprint=sorted(footprint),
-                                local=sorted(direct), relevant=relevant, baseline=leaves.get(key))
+                                local=sorted(facts.direct), relevant=relevant, baseline=facts.leaves.get(key))
             else:
                 checked.update(group)
 
@@ -441,11 +507,14 @@ def memory_uses(rows, checked):
 def memory_coverage(rows, plans, uses):
     stats = {}
     for key, checked in plans.items():
-        name, title = (("access_order", "read before write") if key == "AccessOrder" else
-                       ("defined_stores", "defined shared stores"))
+        name, title = {
+            "AccessOrder": ("access_order", "read before write"),
+            "DefinedStores": ("defined_stores", "defined shared stores"),
+            "Payload": ("return_stores", "defined shared stores in callers with saved registers"),
+        }[key]
         roots = [i for i, plan in checked.items() if plan["relevant"]]
         for i, plan in checked.items():
-            rows[i][name] = dict(**plan, residual=[])
+            rows[i][name] = dict(**{k: v for k, v in plan.items() if k != "word_candidate"}, residual=[])
         for _, site in uses[key]:
             site[name + "_discharged"] = True
         sites = [s for i in roots for s in rows[i]["sites"]]
@@ -459,6 +528,11 @@ def memory_coverage(rows, plans, uses):
                                       sites_in_closed_callers=len(sites),
                                       indirect_in_closed_callers=sum(s["indirect"] for s in sites),
                                       supporting_bodies=len(checked) - len(roots)))
+        if key == "Payload":
+            overlap = sum(i in plans["DefinedStores"] for i in roots)
+            stats[name].update(machine="Solver.CallGraph.Payload.machine",
+                               theorem="Solver.CallGraph.Payload.verified",
+                               before=dict(also_in_defined_stores=overlap))
     return stats
 
 
@@ -571,13 +645,16 @@ def render_property(rows, indices, uses, plans=None, *, memory=None):
     mode = ""
     if memory:
         key, plans = memory
-        ns, ty = "Memory", "Code"
-        mode = " .order" if key == "AccessOrder" else " .defined"
+        ns = "Payload" if key == "Payload" else "Memory"
+        ty = "Memory.Code"
+        if key != "Payload":
+            mode = " .order" if key == "AccessOrder" else " .defined"
         before = [i for i in indices if plans[i]["baseline"] is not None]
     else:
         key, ns, ty = (("step_bound", "Budget", "Code") if plans is not None
                        else ("read_only", "ReadOnly", "Image"))
         before = [i for i in indices if baseline(rows[i], key)]
+        ty = f"{ns}.{ty}"
     namespace = "Replay" + (key if memory else ns)
     lines = [f"namespace {namespace}"]
     for i in before:
@@ -621,7 +698,7 @@ def render_property(rows, indices, uses, plans=None, *, memory=None):
 
     def split(lo, hi):
         if hi - lo <= 32:
-            lines.append(f"def code{lo} : {ns}.{ty} := {tree(lo, hi)}")
+            lines.append(f"def code{lo} : {ty} := {tree(lo, hi)}")
             proofs.append(f"theorem checked{lo} : {checker} graph program code{lo} = true "
                           ":= by decide +kernel")
             return f"code{lo}", f"checked{lo}"
@@ -635,7 +712,7 @@ def render_property(rows, indices, uses, plans=None, *, memory=None):
     claim = f"{ns}.Verified{mode}"
     term = (f"ReadOnly.verified graphOK {proof} (by decide +kernel)" if ns == "ReadOnly"
             else f"{ns}.verified {proof}")
-    lines.extend([f"def program : {ns}.{ty} := {program}", *proofs,
+    lines.extend([f"def program : {ty} := {program}", *proofs,
                   f"theorem closed : {claim} program := {term}"])
     audits = ["``closed"]
     for offset in range(0, len(uses), 64):
@@ -1053,7 +1130,7 @@ def main():
         if args.memory:
             memory = memory_plans(rows, graph, components, cfgs, facts)
             chosen = set().union(*memory.values())
-            header = "import Solver.CallGraph.Memory\n" + render(rows)
+            header = "import Solver.CallGraph.Payload\n" + render(rows)
             memory_sites = {key: memory_uses(rows, plan) for key, plan in memory.items()}
             proofs = [render_property(rows, sorted(plan), memory_sites[key], memory=(key, plan))
                       for key, plan in memory.items()]

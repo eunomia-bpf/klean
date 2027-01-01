@@ -25,6 +25,7 @@ import Solver.Llvm.Symbolic.Separation
 import Solver.Llvm.Equiv
 import Solver.Llvm.Symbolic.Store
 import Solver.Llvm.Symbolic.Receive
+import Solver.Llvm.Address
 import Solver.Lifecycle
 import Solver.Lifecycle.Protocol
 import Solver.Lifecycle.Drain

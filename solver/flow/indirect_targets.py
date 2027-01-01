@@ -16,11 +16,13 @@ from summary import extract, flow
 class Targets:
     initial: frozenset
     updates: frozenset = frozenset()
+    needs_ownership: bool = False
 
     def union(self, other):
         if other is None:
             return None
-        return Targets(self.initial | other.initial, self.updates | other.updates)
+        return Targets(self.initial | other.initial, self.updates | other.updates,
+                       self.needs_ownership or other.needs_ownership)
 
 
 def join(values):
@@ -45,7 +47,7 @@ def initializers(text, owned):
             for i, part in enumerate(extract.split_top(value[1:-1])):
                 visit(part.strip(), (*key, i), protected)
         elif ty == "ptr" and re.fullmatch(rf"@{extract.SYMBOL}", value):
-            slots[key] = Targets(frozenset([value[1:]]))
+            slots[key] = Targets(frozenset([value[1:]]), needs_ownership=protected)
             if protected:
                 mutable.add(key)
 
@@ -148,7 +150,7 @@ def points_to(fn, tables):
                         for k in keys:
                             if k in state:
                                 old = state[k]
-                                state[k] = Targets(old.initial, old.updates | new.initial | new.updates)
+                                state[k] = Targets(old.initial, old.updates | new.initial | new.updates, True)
                         continue
                 for k in mutable:
                     state.pop(k, None)

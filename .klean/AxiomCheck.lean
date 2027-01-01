@@ -1243,3 +1243,13 @@ open Lean
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} binary statements)"
+
+run_meta do
+  let env ← getEnv
+  let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
+    ``Solver.CallGraph.ReadOnly.verified,
+    ``Solver.CallGraph.ReadOnly.discharge,
+    ``Solver.CallGraph.ownership]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} interprocedural statements)"

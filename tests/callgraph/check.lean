@@ -51,3 +51,49 @@ example {P : Platform} {M : MachineSemantics P} {init : MachineState P}
   · exact ⟨0, by decide, rfl⟩
 
 end CallGraphTests
+
+namespace CallGraphTests
+open Klean.Llvm
+
+private def invocation (callee : Callee) : Stmt :=
+  ⟨none, .call { callee, args := [], ret := none }⟩
+
+private def function (name : String) (body : List Stmt) : Fn :=
+  { name, params := [], ret := .void, blocks := [⟨"entry", body, .ret none⟩] }
+
+-- Two recursive implementations, an immutable dispatch table and a wrapper.
+private def calls : Graph := .fork 2
+  (pair ⟨10, 0, 0, [], [target 1], []⟩ ⟨11, 0, 0, [], [target 0], []⟩)
+  (pairUpper)
+where
+  pairUpper := Graph.fork 3
+    (.leaf 2 ⟨12, 1, 0, [], [.known 0 ⟨[0, 1], [], [0, 1]⟩], []⟩)
+    (.leaf 3 ⟨13, 2, 0, [], [target 2], []⟩)
+
+private def code (slots : List Nat) (extra : List Stmt := []) : ReadOnly.Image := .fork 2
+  (.fork 1
+    (.leaf 0 ⟨10, function "a" (invocation (.fn "b") :: extra), [("@b", [1])]⟩)
+    (.leaf 1 ⟨11, function "b" [invocation (.fn "a")], [("@a", [0])]⟩))
+  (.fork 3
+    (.leaf 2 ⟨12, function "dispatch" [invocation (.indirect (.reg "fp"))], [("%fp", slots)]⟩)
+    (.leaf 3 ⟨13, function "wrapper" [invocation (.fn "dispatch")], [("@dispatch", [2])]⟩))
+
+private theorem closed : ReadOnly.Verified (code [0, 1]) :=
+  ReadOnly.verified (g := calls) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+
+example : ReadOnly.Discharged (code [0, 1]) [⟨2, [0, 1]⟩, ⟨3, [2]⟩] :=
+  ReadOnly.discharge (g := calls) closed (by decide +kernel)
+
+-- A caller cannot drop a slot, introduce an unknown target, or rely on
+-- the effect projection when an actual implementation contains a store.
+example : ReadOnly.checkPart calls (code [0]) (code [0]) = false := by decide +kernel
+example : ReadOnly.ready calls (code [0, 1]) ⟨2, [0, 4]⟩ = false := by decide +kernel
+example : ReadOnly.ready calls (code [0, 1]) ⟨2, []⟩ = false := by decide +kernel
+example : ReadOnly.checkPart calls (code [0, 1])
+    (code [0, 1] [⟨none, .store (.i 8) .null (.int 8 0) 1⟩]) = false := by decide +kernel
+example : ReadOnly.checkPart calls (code [0, 1])
+    (.leaf 0 ⟨11, function "a" [], []⟩) = false := by decide +kernel
+example : ReadOnly.checkPart calls (code [0, 1])
+    (.leaf 0 ⟨10, function "a" [invocation (.fn "unbound")], []⟩) = false := by decide +kernel
+
+end CallGraphTests

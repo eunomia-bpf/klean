@@ -1,1 +1,3 @@
 import Solver.CallGraph.SccSummary
+import Solver.CallGraph.ReadOnly
+import Solver.CallGraph.Ownership

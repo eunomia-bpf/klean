@@ -157,6 +157,9 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     let width := if sz == .w then Size.w else .q
     let o := Operand.reg (reg (opcode % 8 + b))
     return if opcode < 0x58 then .push width o else .pop width o
+  if opcode == 0x68 || opcode == 0x6a then
+    guard (sz != .w)
+    return .push .q (.imm (← field (if opcode == 0x6a then 1 else 4) xs))
   if opcode == 0x0f then
     let op :: ys := xs | none
     if 0xc8 ≤ op && op ≤ 0xcf then
@@ -259,6 +262,10 @@ private def parse (xs : List Nat) : Option Op := do
   | [0x48, 0x99] => return .cext .cqo
   | [0xf4] => return .hlt
   | [0xc3] => return .ret
+  | [0xc9] => return .leave
+  | [0xf5] => return .flagop .cmc
+  | [0xf8] => return .flagop .clc
+  | [0xf9] => return .flagop .stc
   | [0xfc] => return .flagop .cld
   | [0xfd] => return .flagop .std
   | [0x90] | [0x66, 0x90] => return .nop none

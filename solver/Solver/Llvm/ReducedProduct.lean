@@ -2,8 +2,9 @@ import Solver.CallGraph.SccSummary
 import Solver.Llvm.Address
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Dispatch
+import Solver.EndToEnd.DefinedStores
 
-/-! Sparse forward replay for defined selectors on the emitted SSA machine.
+/-! Sparse forward replay for defined selectors and stores on the emitted SSA machine.
 A missing edge is bottom. A missing register can be absent or poison.
 Arguments are arbitrary words, even when their declared widths are narrow. -/
 namespace Klean.Llvm.Reduced
@@ -2230,8 +2231,41 @@ structure Cut where
 
 abbrev Cert := List Cut
 
-def edge (cs : Cert) (p l : String) (e : Env) : Bool :=
-  cs.any fun d => d.pred == p && d.label == l && subset e d.regs
+def Cut.accepts (d : Cut) (p l : String) (e : Env) : Bool :=
+  d.pred == p && d.label == l && subset e d.regs
+
+/-- The emitter orders cuts by predecessor and destination. Probe a
+half-open interval, halving it on every miss. Never trust the order or
+the index for soundness: validate the actual row before use. -/
+private def probe (a : Array Cut) (p l : String) : Nat → Nat → Nat → Option Nat
+  | 0, _, _ => none
+  | fuel+1, lo, hi => do
+    guard (lo < hi)
+    let mid := (lo + hi) / 2
+    let d ← a[mid]?
+    match (if d.pred == p then compare d.label l else compare d.pred p) with
+    | .eq => some mid
+    | .lt => probe a p l fuel (mid + 1) hi
+    | .gt => probe a p l fuel lo mid
+
+def edge (a : Array Cut) (p l : String) (e : Env) : Bool :=
+  let hit := (probe a p l a.size 0 a.size).bind (a[·]?)
+  -- Preserve the existential semantics for unordered or duplicate cuts.
+  hit.any (·.accepts p l e) || a.any (·.accepts p l e)
+
+theorem edge_sound {a : Array Cut} {p l : String} (ok : edge a p l e = true) :
+    ∃ d ∈ a, d.accepts p l e = true := by
+  rcases Bool.or_eq_true_iff.mp ok with hit | scan
+  · cases idx : probe a p l a.size 0 a.size with
+    | none => rw [idx] at hit; contradiction
+    | some i =>
+      cases row : a[i]? with
+      | none => simp only [idx, Option.bind_some, row, Option.any_none] at hit; contradiction
+      | some d =>
+        exact ⟨d, Array.mem_of_getElem? row,
+          by simpa only [idx, Option.bind_some, row, Option.any_some] using hit⟩
+  · obtain ⟨i, hi, yes⟩ := Array.any_eq_true.mp scan
+    exact ⟨a[i], Array.mem_iff_getElem.mpr ⟨i, hi, rfl⟩, yes⟩
 
 /-- The proof carries every body it uses. Names only index this table. -/
 structure Row where
@@ -2249,18 +2283,19 @@ def target (table : Table) (name : String) : Option Row :=
 /-- A missing result fact imposes no requirement, even on poison.
 A call crosses two widths: the response word and the destination type. -/
 structure Plan where
-  cuts : Cert
+  cuts : Array Cut
   table : Table := []
   rank : Nat := 0
   post : Value := none
   bits : Nat := 0
   uniform : Option Env := none
   selectors : Bool := true
+  stores : Bool := false
 
 def Row.plan (row : Row) (table : Table) : Plan :=
   -- An empty list requests the parameter invariant at every block.
   let shared := if row.cuts.isEmpty then some (row.fn.params.map fun p => (p.1, none)) else none
-  ⟨row.cuts, table, row.rank, row.post, row.fn.ret.bits, shared, row.selectors⟩
+  ⟨row.cuts.toArray, table, row.rank, row.post, row.fn.ret.bits, shared, row.selectors, false⟩
 
 def summary (cs : Plan) (name : String) : Value := do
   let row ← target cs.table name
@@ -2306,10 +2341,15 @@ def exitOK (cs : Plan) (p : String) (e : Env) (g : Option Test) (term : Term) : 
   | .unreachable => true
   | _ => false
 
+def payload (e : Env) : Instr → Bool
+  | .store ty _ v _ => (read e ty.bits v).isSome
+  | _ => true
+
 def replay (cs : Plan) (p : String) (term : Term) (a : State) (g : Option Test) :
     List Stmt → Bool
   | [] => exitOK cs p a.regs g term
-  | st :: rest => replay cs p term (transfer cs a st) (testOf a st) rest
+  | st :: rest => (!cs.stores || payload a.regs st.body) &&
+    replay cs p term (transfer cs a st) (testOf a st) rest
 
 def start (d : Cut) : State := ⟨d.regs, some (.phi d.pred d.regs)⟩
 
@@ -2325,7 +2365,7 @@ def checkPlan (fn : Fn) (cs : Plan) : Bool :=
 
 variable {fn : Fn} {cs : Plan} {f : Frame} {g : Option Test}
 
-def check (fn : Fn) (cs : Cert) := checkPlan fn { cuts := cs }
+def check (fn : Fn) (cs : Cert) := checkPlan fn { cuts := cs.toArray }
 
 def Inv (fn : Fn) (cs : Plan) : Control → Prop
   | .running f => f.fn = fn ∧ ∃ a g, Valid f.rt a ∧ Implies f.rt g ∧
@@ -2344,11 +2384,15 @@ private theorem enterCut {p l : String} {b : Block}
   case some shared =>
     exact ⟨rfl, ⟨shared, none⟩, none, ⟨subset_sound h go, trivial⟩, trivial,
       List.all_eq_true.mp blocks b (List.mem_of_find?_eq_some found)⟩
-  obtain ⟨d, mem, hit⟩ := List.any_eq_true.mp go
-  simp only [Bool.and_eq_true, beq_iff_eq] at hit
+  obtain ⟨d, mem, hit⟩ := edge_sound go
+  simp only [Cut.accepts, Bool.and_eq_true, beq_iff_eq] at hit
   have regs := subset_sound h hit.2
   have prev : r.phiSource = r := by cases r; simp_all [Rt.phiSource]
-  have body := List.all_eq_true.mp blocks d mem
+  have body : (match fn.blocks.find? (·.label == d.label) with
+      | none => false
+      | some blk => replay cs blk.label blk.term (start d) none blk.body) = true := by
+    obtain ⟨i, hi, rfl⟩ := Array.mem_iff_getElem.mp mem
+    exact Array.all_eq_true.mp blocks i hi
   rw [hit.1.2, found] at body
   exact ⟨rfl, start d, none, ⟨regs, hp.trans hit.1.1.symm, prev.symm ▸ regs⟩, trivial, body⟩
 
@@ -2467,7 +2511,7 @@ private theorem next_sound (resolve : Resolve) (ok : checkPlan fn cs = true)
         | some b => exact jump_sound ok same h.1 hg checkBody move found
   | cons st rest =>
     rw [body, replay] at checkBody
-    have tail := checkBody
+    have tail := (Bool.and_eq_true_iff.mp checkBody).2
     dsimp only
     split
     · rename_i inside
@@ -2676,7 +2720,90 @@ private theorem verifiedPlan (ok : checkPlan fn cs = true)
   exact safe required ((represented (fn := fn) (cs := cs) (b := b) (c := c) s).mpr ⟨w, hs⟩)
 
 theorem verified {cs : Cert} (ok : check fn cs = true) : Dispatch.Verified fn false :=
-  verifiedPlan (cs := { cuts := cs }) ok (.inr rfl) rfl
+  verifiedPlan (cs := { cuts := cs.toArray }) ok (.inr rfl) rfl
+
+/-- Caller stores are checked independently of selectors. Calls may return
+poison and change all memory, so no return summary or load premise is used. -/
+def storePlan (cuts : Cert) : Plan :=
+  { cuts := cuts.toArray, selectors := false, stores := true }
+
+private theorem storeSafe {u : Control} (required : cs.stores = true)
+    (h : Inv fn cs u) : DefinedStores.NoPoison u := by
+  cases u with
+  | running f =>
+    obtain ⟨_, a, _, valid, _, checked⟩ := h
+    intro resolve addr width k
+    unfold next
+    cases body : f.block.body with
+    | nil =>
+      dsimp only
+      repeat' first | split | simp [fault]
+    | cons st rest =>
+      rw [body, replay, Bool.and_eq_true] at checked
+      have known := checked.1
+      simp only [required, Bool.not_true, Bool.false_or] at known
+      dsimp only
+      split
+      · split <;> simp [fault]
+      obtain ⟨name, i⟩ := st
+      cases i <;> try simp [fault]
+      case load => split <;> simp
+      case call => split <;> simp
+      case store ty ptr v align _ =>
+        obtain ⟨_, eq⟩ := Option.isSome_iff_exists.mp
+          (show (read a.regs ty.bits v).isSome = true from known)
+        obtain ⟨x, hx, _⟩ := operand valid.1 eq
+        simp only [hx]
+        cases access resolve f.rt ty ptr <;> simp
+  | _ => trivial
+
+private theorem returnStores {cuts : Cert} {s t : Hardware.System p d} {l : Label}
+    (inv : Inv fn (storePlan cuts) (s.cpus c).control)
+    (ret : Dispatch.CallReturn c s l t) :
+    Inv fn (storePlan cuts) (t.cpus c).control := by
+  cases ret with
+  | resume w f name call rest rt pc body outside keeps =>
+    rw [pc] at inv
+    obtain ⟨same, a, _, valid, _, tail⟩ := inv
+    rw [body, replay, Bool.and_eq_true] at tail
+    simp only [setControl, ↓reduceIte]
+    refine ⟨same, transfer (storePlan cuts) a ⟨name, .call call⟩, none,
+      ⟨?_, ?_⟩, trivial, tail.2⟩
+    · intro m
+      cases name with
+      | none => rw [keeps m (by simp)]; exact valid.1 m
+      | some n =>
+        simp only [transfer, outside, Bool.false_eq_true, ↓reduceIte, lookup_put]
+        split
+        · cases callee : call.callee <;>
+            simp [callValue, callee, summary, target, storePlan, satisfies]
+        · rename_i ne
+          rw [keeps m (by simp [Ne.symm ne])]
+          exact valid.1 m
+    · cases name <;> simp [transfer, outside, advance, nextSource, Snapshot]
+
+def StoresVerified (fn : Fn) : Prop :=
+  ∀ (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId)
+    (s : Hardware.System p d), Dispatch.entry fn (s.cpus c).control →
+    ContractSatisfied (Dispatch.returning p d b c) s (DefinedStores.contract p d b c fn)
+
+theorem verifiedStores {cuts : Cert} (ok : checkPlan fn (storePlan cuts) = true) :
+    StoresVerified fn := by
+  intro p d b c s entry
+  have post : ∀ t, Reachable (Dispatch.returning p d b c) s t →
+      DefinedStores.NoPoison (t.cpus c).control := by
+    intro t reach
+    apply storeSafe (fn := fn) (cs := storePlan cuts) rfl
+    refine Reachable.invariant_induction (M := Dispatch.returning p d b c)
+      (Inv := fun u => Inv fn (storePlan cuts) (u.cpus c).control)
+      (init_sound ok entry) ?_ t reach
+    intro u l v inv step
+    rcases step with hw | ret
+    · exact preserve ok (.inr rfl) inv hw
+    · exact returnStores inv ret
+  obtain ⟨args, r, _, start⟩ := entry
+  exact ⟨⟨args, r, start⟩, fun u _ _ reach _ => DefinedStores.marks (post u reach),
+    post, fun _ _ _ => trivial⟩
 
 /-- A call returns the actual emitted body's result through the 64-bit
 effect interface. Each invocation starts with arbitrary word parameters.
@@ -2704,7 +2831,8 @@ private theorem arbitrary_sound {rest : List Stmt} (v : Scalar)
     (arbitrary : arbitraryResult st.body = true) :
     Inv fn cs (resume f rest (f.rt.bindResult st.result v)) := by
   obtain ⟨same, a, g, h, _, tail⟩ := inv
-  rw [body, replay] at tail
+  rw [body, replay, Bool.and_eq_true] at tail
+  replace tail := tail.2
   have empty : inferValue a st.body = none ∧ transfer cs a st = advance a st ∧
       (advance a st).source = none ∧ testOf a st = none := by
     obtain ⟨name, i⟩ := st

@@ -925,7 +925,20 @@ open Lean
     ``EDSL.ELF.segment_inside_pages,
     ``EDSL.ELF.install_preserves_existing,
     ``EDSL.WordMath.countInvariant_increment32,
-    ``Klean.Llvm.refines_addFn_drop_nsw]
+    ``Klean.Llvm.refines_addFn_drop_nsw,
+    ``Iris.OFE.eq_dist,
+    ``Iris.fixpoint_unique,
+    ``Iris.ORA.validN_op_right,
+    ``Iris.LocalUpdate.op_frame,
+    ``Iris.Update.op,
+    ``Iris.BI.sep_assoc,
+    ``Iris.BI.wand_frame_right,
+    ``Iris.bupd_frame_right,
+    ``Iris.UPred.ownM_op,
+    ``Iris.UPred.ownM_valid,
+    ``Iris.UPred.pure_soundness,
+    ``Iris.UPred.later_soundness,
+    ``Iris.UPred.ownM_update_frame]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} generic solver statements)"

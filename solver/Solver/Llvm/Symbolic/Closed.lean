@@ -10,7 +10,7 @@ has no contract premise: every answered call is the execution of a selected
 body (`Solver.Llvm.Symbolic.Call`).
 
 The walk tracks which registers hold a defined word and its width. It follows
-every branch, so it covers acyclic control flow over integers, and pointers
+every branch and switch case, so it covers acyclic control flow over integers, and pointers
 which are only passed on. Memory, assembly, indirect calls, recursion and
 operations which can trap or produce poison are rejected.
 
@@ -139,6 +139,8 @@ def walk (f : Fn) : Nat → Abs → String → Bool
         | .ret none => true
         | .br t => next t
         | .cbr c t e => operand out.regs 1 c && next t && next e
+        | .switch v d cases =>
+          operand out.regs 64 v && next d && cases.all fun c => next c.target
         | _ => false
 
 def entryRegs (f : Fn) : Regs := f.params.map fun p => (p.1, p.2.bits)
@@ -515,6 +517,17 @@ theorem walk_sound (provides : Provides env prog calls) {f : Fn} :
             simp [finish, word, show b ≠ 0 by simpa using taken]
           · refine ⟨.jump no, ?_, goto _ right⟩
             simp [finish, word, show b = 0 by simpa using taken]
+        | switch v d cases =>
+          rw [h] at ok
+          simp only [Bool.and_eq_true, List.all_eq_true] at ok
+          obtain ⟨⟨selector, fallback⟩, every⟩ := ok
+          obtain ⟨x, got, _⟩ := operand_sound typed.regs selector
+          have word : evalVal t 64 v = some x := by simp [evalVal, got, Scalar.concrete]
+          cases taken : cases.find? fun c => mask 64 c.value == x with
+          | none => exact ⟨.jump d, by simp [finish, word, taken], goto _ fallback⟩
+          | some case =>
+            exact ⟨.jump case.target, by simp [finish, word, taken],
+              goto _ (every case (List.mem_of_find?_eq_some taken))⟩
         | _ => rw [h] at ok; simp at ok
 
 theorem entry_holds {f : Fn} {args : List Word} (fits : Fits f.params args) (r : Rt) :

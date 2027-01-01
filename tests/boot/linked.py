@@ -100,15 +100,51 @@ def main():
         assert writes["store_widths"] == {"1": 1, "2": 1, "4": 1, "8": 1}
         stores = [json.loads(line) for line in (out / "writes.jsonl").read_text().splitlines()]
         assert {r["symbols"][0]: r["stores"] for r in stores} == {"write": [8], "multi": [1, 2, 4]}
+        def check_writes():
+            return subprocess.run(["lake", "env", "lean", out / "Writes.lean"], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         # A same-size change to the store displacement invalidates the original proof.
         off = next(r["offset"] for r in stores if r["symbols"] == ["write"])
         modified = image.copy()
         modified[off + 3] ^= 1
         elf.write_bytes(modified)
-        stale = subprocess.run(["lake", "env", "lean", out / "Writes.lean"], cwd=ROOT,
-                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        stale = check_writes()
         assert stale.returncode and "decide" in stale.stdout, stale.stdout
         elf.write_bytes(image)
+        # The original proof still passes once the executable is restored.
+        clean = check_writes()
+        assert clean.returncode == 0, clean.stdout
+
+        # Keep the executable intact and change one claim in a copy of a receipt.
+        def claim(r, symbol=None, stores=None):
+            data, pos, parts = bytes.fromhex(r["bytes"]), 0, []
+            for n in r["widths"]:
+                parts.append("[" + ", ".join(str(b) for b in data[pos:pos + n]) + "]")
+                pos += n
+            assert pos == len(data)
+            slot = r["symbol"] if symbol is None else symbol
+            stated = r["stores"] if stores is None else stores
+            return (f"⟨{r['table']}, {slot}, {int(r['pc'], 16)}, "
+                    f"[{', '.join(parts)}], {stated}⟩")
+
+        source_proof = (out / "Writes.lean").read_text()
+
+        def stale_claim(original, changed, expected):
+            assert source_proof.count(original) == 1, original
+            bad = work / "StaleWrites.lean"
+            bad.write_text(source_proof.replace(original, changed, 1))
+            result = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            assert result.returncode and expected in result.stdout, result.stdout
+            assert "inspect binary seg1" in result.stdout, result.stdout
+
+        stored = next(r for r in stores if r["symbols"] == ["write"])
+        sibling = next(r for r in stores if r["symbols"] == ["multi"])
+        # The declared store width must agree with the decoded instruction chain.
+        stale_claim(claim(stored), claim(stored, stores=[4]), "stores := [4]")
+        # The symbol slot must name this range in the same section.
+        stale_claim(claim(stored), claim(stored, symbol=sibling["symbol"]),
+                    f"symbol := {sibling['symbol']}")
         pointers = report["pointers"]
         assert pointers["landing"] == dict(Extracted=6, LocallyCertified=5,
                                            ConditionallyMachineVerified=5, ClosedForProperty=5)

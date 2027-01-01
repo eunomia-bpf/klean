@@ -6,7 +6,10 @@ allowed. Other constant additions to a global counter declared by the pack
 are weighted actions; any other uncovered write to it leaves no summary. So does
 an LLVM instruction other than a load that names such a counter, since it may
 write it or let its address escape. Writes through a pointer obtained elsewhere
-remain part of the premise below. For every function the search proposes an entry requirement, a peak,
+remain part of the premise below. An amount computed from integer parameters by
+add, sub and width casts is resolved at calls which pass constants: such a call
+goes to a copy of the callee for those constants, and the callee itself keeps no
+summary. For every function the search proposes an entry requirement, a peak,
 the alternative net changes and the net heights of each block. Lean checks
 all of them on the projected call graph (`Solver.Resource.check`).
 
@@ -87,6 +90,96 @@ def update(site, selector, bound, flags):
     return None
 
 
+def signed(value, width):
+    half = 1 << (width - 1)
+    return (value + half) % (2 * half) - half
+
+
+def width_of(ty):
+    found = re.fullmatch(r"i([1-9]\d*)", ty or "")
+    return int(found[1]) if found else None
+
+
+def express(value, defs, params, depth=8):
+    """A value as a tree over constants and parameters, or None."""
+    if re.fullmatch(r"-?\d+", value):
+        return "const", int(value)
+    if value in params:
+        return "param", params[value]
+    ins = defs.get(value)
+    if not ins or not depth:
+        return None
+    if ins["op"] in ("add", "sub"):
+        width = width_of(ins["ty"])
+        args = [express(ins[k], defs, params, depth - 1) for k in ("lhs", "rhs")]
+        if width is None or None in args:
+            return None
+        flags = ins["flags"]
+        return ins["op"], width, flags["nsw"], flags["nuw"], *args
+    if ins["op"] in ("sext", "zext", "trunc"):
+        source, target = width_of(ins["from"]), width_of(ins["to"])
+        arg = express(ins["v"], defs, params, depth - 1)
+        if source is None or target is None or arg is None:
+            return None
+        return ins["op"], source, target, arg
+    return None
+
+
+def uses(expr):
+    """Parameter indices read by an expression."""
+    if expr is None or expr[0] == "const":
+        return set()
+    if expr[0] == "param":
+        return {expr[1]}
+    return set().union(*(uses(e) for e in expr if isinstance(e, tuple)))
+
+
+def evaluate(expr, env):
+    """The signed value under constant parameters. None if a parameter is
+    unknown or the result could be poison or depends on a lossy cast."""
+    if expr is None:
+        return None
+    op = expr[0]
+    if op == "const":
+        return expr[1]
+    if op == "param":
+        return env.get(expr[1])
+    if op in ("add", "sub"):
+        _, width, nsw, nuw, a, b = expr
+        a, b = evaluate(a, env), evaluate(b, env)
+        if a is None or b is None:
+            return None
+        sign = 1 if op == "add" else -1
+        exact = a + sign * b
+        mask = (1 << width) - 1
+        if nsw and signed(exact, width) != exact:
+            return None
+        if nuw and not 0 <= (a & mask) + sign * (b & mask) <= mask:
+            return None
+        return signed(exact, width)
+    _, source, target, arg = expr
+    value = evaluate(arg, env)
+    if value is None:
+        return None
+    value = signed(value, source)
+    if op == "sext":
+        return value
+    if op == "zext":
+        return value if value >= 0 else None
+    return value if signed(value, target) == value else None
+
+
+def substitute(pending, env, flags):
+    """Actions of an instruction whose amount was waiting for its parameters."""
+    site, selector, bound, index, width, expr = pending
+    value = evaluate(expr, env)
+    if value is None:
+        return None
+    operands = list(site["operands"])
+    operands[index] = f"i{width} {signed(value, width)}"
+    return update(dict(site, operands=operands), selector, bound, flags)
+
+
 def exposes(line, names):
     """A non-assembly instruction, other than a load, naming one of the globals."""
     line = line.strip()
@@ -105,6 +198,20 @@ def names_global(text, name):
                for symbol in re.findall(rf"@({extract.SYMBOL})", text))
 
 
+def defer(site, selector, bound, defs, params):
+    """The one non-counter operand, if it is a function of integer parameters."""
+    found = [(i, o) for i, o in enumerate(site["operands"])
+             if not any(o.endswith(" @" + name) for name in bound)]
+    if len(found) != 1:
+        return None
+    index, operand = found[0]
+    value = re.fullmatch(rf"i(\d+) (%{extract.SYMBOL})", operand)
+    expr = value and express(value[2], defs, params)
+    if not uses(expr):
+        return None
+    return site, selector, bound, index, int(value[1]), expr
+
+
 def scan(unit, path, rules, resource, flags=0):
     """Keep the control flow, the ordered counter actions and the direct calls."""
     bound = counters(rules, resource)
@@ -114,6 +221,10 @@ def scan(unit, path, rules, resource, flags=0):
             raise ValueError(f"unrecognized definition in {unit}")
         row = dict(unit=unit, name=name, blocks=None, reason=None, open=False,
                    local=bool(re.match(r"define\s+(?:internal|private)\s", fn["header"])))
+        params = {n: i for i, (n, t) in enumerate(zip(fn["pnames"], fn["ptypes"]))
+                  if width_of(t)}
+        row["widths"] = {i: width_of(t) for i, t in enumerate(fn["ptypes"]) if width_of(t)}
+        defs = {i["result"]: i for _, b in fn["blocks"] for i in b if i.get("result")}
         labels = {label: i for i, (label, _) in enumerate(fn["blocks"])}
         cfg = flow.cfg_of_fn(fn)
         if not labels or len(labels) != cfg["n"]:
@@ -159,13 +270,17 @@ def scan(unit, path, rules, resource, flags=0):
                     if any(names_global(o, n) for o in ins["site"]["operands"] for n in bound):
                         found = update(ins["site"], selector, bound, flags)
                         if found is None:
+                            pending = defer(ins["site"], selector, bound, defs, params)
+                            found = pending and [("update", pending)]
+                        if found is None:
                             row["reason"] = "unmodeled counter update"
                             break
                         acts += found
                     else:
                         row["open"] = True
                 else:
-                    acts.append(("call", ins["callee"]))
+                    args = tuple(express(a, defs, params) for a in ins["args"])
+                    acts.append(("call", ins["callee"], args))
             if row["reason"]:
                 break
             blocks.append(dict(acts=acts, succ=[], ret=op == "ret"))
@@ -176,8 +291,10 @@ def scan(unit, path, rules, resource, flags=0):
         yield row
 
 
-def resolve(rows):
-    """Local linkage wins. Otherwise require a unique public definition."""
+def resolve(rows, flags=0, limit=16):
+    """Local linkage wins. Otherwise require a unique public definition.
+    Calls passing constants to parameter-dependent amounts go to a copy of the
+    callee, at most `limit` copies per function."""
     local, public = {}, defaultdict(list)
     for i, row in enumerate(rows):
         key = row["unit"], row["name"]
@@ -186,33 +303,95 @@ def resolve(rows):
         local[key] = i
         if not row["local"]:
             public[row["name"]].append(i)
-    graph, choices = {}, {}
-    for i, row in enumerate(rows[:]):
-        edges = set()
+    defined = len(rows)
+
+    def targets(unit, callee):
+        j = local.get((unit, callee))
+        return public.get(callee, []) if j is None else [j]
+
+    # Parameters each function needs, through arguments which forward them.
+    needs = [set() for _ in range(defined)]
+    calls = []
+    for i, row in enumerate(rows):
         for block in row["blocks"] or []:
+            for act in block["acts"]:
+                if act[0] == "update":
+                    needs[i] |= uses(act[1][-1])
+                elif act[0] == "call":
+                    calls += [(i, j, act[2]) for j in targets(row["unit"], act[1])]
+    changed = True
+    while changed:
+        changed = False
+        for i, j, args in calls:
+            found = set().union(*(uses(args[k]) for k in needs[j] if k < len(args)))
+            if not found <= needs[i]:
+                needs[i] |= found
+                changed = True
+
+    graph, choices, copies, count = {}, {}, {}, Counter()
+    originals = [row["blocks"] for row in rows]
+    reasons = [row["reason"] for row in rows]
+    todo = []
+
+    def specialize(j, args, env):
+        values = {k: evaluate(args[k], env) for k in needs[j] if k < len(args)}
+        if not needs[j] or len(values) != len(needs[j]) or None in values.values():
+            return j
+        values = {k: signed(v, rows[j]["widths"][k]) for k, v in values.items()
+                  if k in rows[j]["widths"]}
+        if len(values) != len(needs[j]):
+            return j
+        key = j, tuple(sorted(values.items()))
+        if key not in copies:
+            if count[j] >= limit or originals[j] is None:
+                return j
+            count[j] += 1
+            copies[key] = len(rows)
+            rows.append(dict(rows[j], unit="*", local=False, reason=reasons[j], open=False))
+            todo.append((len(rows) - 1, j, values))
+        return copies[key]
+
+    def link(i, source, env):
+        unit = rows[source]["unit"]
+        edges, blocks = set(), []
+        for block in originals[source] or []:
             acts = []
-            for kind, callee in block["acts"]:
-                if kind != "call":
-                    acts.append((kind, callee))
+            for act in block["acts"]:
+                if act[0] == "update":
+                    found = substitute(act[1], env, flags)
+                    if found is None:
+                        rows[i]["reason"] = "unmodeled counter update"
+                    else:
+                        acts += found
                     continue
-                j = local.get((row["unit"], callee))
-                if j is None:
-                    found = public.get(callee, [])
-                    if not found:
-                        row["open"] = True
-                        continue
-                    j = found[0]
-                    if len(found) > 1:
-                        # Which definition is linked is unknown. Allow each of them.
-                        if callee not in choices:
-                            choices[callee] = len(rows)
-                            rows.append(choice(callee, found))
-                            graph[choices[callee]] = sorted(found)
-                        j = choices[callee]
+                if act[0] != "call":
+                    acts.append(act)
+                    continue
+                _, callee, args = act
+                found = targets(unit, callee)
+                if not found:
+                    rows[i]["open"] = True
+                    continue
+                found = [specialize(j, args, env) for j in found]
+                j = found[0]
+                if len(found) > 1:
+                    # Which definition is linked is unknown. Allow each of them.
+                    name = callee, tuple(found)
+                    if name not in choices:
+                        choices[name] = len(rows)
+                        rows.append(choice(callee, found))
+                        graph[choices[name]] = sorted(found)
+                    j = choices[name]
                 acts.append(("call", j))
                 edges.add(j)
-            block["acts"] = acts
+            blocks.append(dict(block, acts=acts))
+        rows[i]["blocks"] = None if originals[source] is None else blocks
         graph[i] = sorted(edges)
+
+    for i in range(defined):
+        link(i, i, {})
+    while todo:
+        link(*todo.pop())
     return graph
 
 
@@ -362,7 +541,7 @@ run_meta do
 
 def analyze(paths, rules, resource, limit, flags=0):
     rows = [r for unit, path in paths for r in scan(unit, path, rules, resource, flags)]
-    graph = resolve(rows)
+    graph = resolve(rows, flags, limit)
     infer(rows, graph, limit)
     keys = {}
     for i, row in enumerate(rows):

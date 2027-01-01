@@ -50,6 +50,27 @@ UNITS = {
             + straight("twice", call("either")),
     "b.ll": straight("either", INC),
     "c.ll": straight("either"),
+    # Amounts computed from a parameter are resolved by constant arguments.
+    "e.ll": "define void @drop(i32 %n) {\n  %a = sub i32 1, %n\n  %w = sext i32 %a to i64\n"
+            + site("addq", "%w") + DEC + "  ret void\n}\n"
+            + "define void @forward(i32 %n) {\n  call void @drop(i32 %n)\n  ret void\n}\n"
+            + straight("take", site("addq", 512))
+            + straight("paired", call("take"), "  call void @drop(i32 512)\n")
+            + straight("through", call("take"), "  call void @forward(i32 512)\n")
+            + straight("smaller", "  call void @drop(i32 3)\n")
+            + straight("unknown", "  %n = trunc i64 %v to i32\n", "  call void @forward(i32 %n)\n")
+            + "define void @wraps(i32 %n) {\n  %a = add nsw i32 %n, 1\n  %w = sext i32 %a to i64\n"
+            + site("addq", "%w") + "  ret void\n}\n"
+            + straight("overflows", "  call void @wraps(i32 2147483647)\n"),
+    # Recursion replays one copy per constant, up to the bound.
+    "f.ll": "".join(
+        f"define void @{name}(i1 %c, i32 %n) {{\n  %w = sext i32 %n to i64\n"
+        + site("addq", "%w") + site("subq", "%w") + f"  %m = add i32 %n, {step}\n"
+        + f"  br i1 %c, label %more, label %out\nmore:\n  call void @{name}(i1 %c, i32 %m)\n"
+        + "  br label %out\nout:\n  ret void\n}\n"
+        for name, step in (("steady", 0), ("climbs", 1)))
+            + straight("holds", "  call void @steady(i1 %c, i32 4)\n")
+            + straight("runs_out", "  call void @climbs(i1 %c, i32 4)\n"),
     # LLVM instructions which write the counter or expose its address.
     "d.ll": straight("stores", "  store i64 5, ptr @__preempt_count\n")
             + straight("segment", "  store volatile i64 %v, ptr addrspace(256) @__preempt_count\n")
@@ -96,9 +117,12 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(found, {
             "unlock": (1, 0, [-1]), "lock": (0, 1, [1]), "nested": (0, 2, [0]),
             "weighted": (0, 512, [0]), "again": (0, 1, [0]),
-            "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0])})
+            "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0]),
+            "above": (0, 0, [0]), "take": (0, 512, [512]), "paired": (0, 512, [0]),
+            "through": (0, 512, [0]), "smaller": (3, 0, [-3]),
+            "holds": (0, 4, [0])})
         self.assertEqual(report["stats"]["unsummarized"], {
-            "unmodeled counter update": 11, "callee without summary": 2, "unbounded height": 1,
+            "unmodeled counter update": 15, "callee without summary": 5, "unbounded height": 1,
             "no fixed point": 1})
 
     def test_root_underflow(self):

@@ -200,6 +200,15 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
         intrinsic = TOTAL_INTRINSIC.fullmatch(name or "")
         if intrinsic:
             width = int(intrinsic[2])
+            if intrinsic[1] == "ctpop":
+                if len(ins["args"]) != 1:
+                    return None
+                value = read(env, ins["args"][0], width)
+                if value is None:
+                    return None
+                a = value.clip(width)
+                varying = a.varying_bits()
+                return Span((a.lo & ~varying).bit_count(), (a.lo | varying).bit_count())
             if intrinsic[1] in ("umin", "umax", "smin", "smax"):
                 if len(ins["args"]) != 2:
                     return None

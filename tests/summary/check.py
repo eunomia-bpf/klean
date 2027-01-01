@@ -11,6 +11,7 @@ import addition
 import bitwise
 import extrema
 import guard_bounds
+import population
 import subtraction
 import truncation
 import scaling
@@ -401,6 +402,7 @@ if __name__ == "__main__":
     bitwise.main()
     extrema.main()
     guard_bounds.main()
+    population.main()
     subtraction.main()
     truncation.main()
     main()

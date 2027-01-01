@@ -6,6 +6,11 @@ import json
 from pathlib import Path
 import subprocess
 
+if __package__:
+    from . import translated
+else:
+    import translated
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -91,11 +96,13 @@ def replay(elf, work):
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[]))
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
+    instruction_fetch = translated.replay(elf, work, ranges, rows, digest)
     if digest(elf) != original:
         raise ValueError("ELF changed during replay")
     receipts = work / "linked.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+                  translated=instruction_fetch,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),

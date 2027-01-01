@@ -90,6 +90,7 @@ import Solver.Isa.FaultMove
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
 import Solver.EndToEnd.LinkedBlock
+import Solver.EndToEnd.TranslatedBlock
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -251,6 +252,17 @@ open Lean
     ``Solver.EndToEnd.LinkedBlock.fetched,
     ``Solver.EndToEnd.LinkedBlock.closed,
     ``Solver.EndToEnd.LinkedBlock.replay,
+    ``Solver.EndToEnd.TranslatedBlock.split_read,
+    ``Solver.EndToEnd.TranslatedBlock.fill_stable,
+    ``Solver.EndToEnd.TranslatedBlock.read_mapped,
+    ``Solver.EndToEnd.TranslatedBlock.cold,
+    ``Solver.EndToEnd.TranslatedBlock.advance,
+    ``Solver.EndToEnd.TranslatedBlock.simulation,
+    ``Solver.EndToEnd.TranslatedBlock.verified,
+    ``Solver.EndToEnd.TranslatedBlock.complete,
+    ``Solver.EndToEnd.TranslatedBlock.runs,
+    ``Solver.EndToEnd.TranslatedBlock.relocated,
+    ``Solver.EndToEnd.TranslatedBlock.replay,
     ``Solver.EndToEnd.Boot.reach_split,
     ``Solver.EndToEnd.Boot.boot_safety,
     ``Solver.EndToEnd.Boot.elf_boot_safety,

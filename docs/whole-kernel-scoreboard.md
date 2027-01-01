@@ -7,8 +7,8 @@ the minimal bootable build below. The function checks use `1327b9f`.
 The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`. The linked row counts distinct
-address ranges in the final executable. Its denominator differs from the
+function on `Klean.Llvm.Effect.Hardware.machine`. The linked rows count distinct
+address ranges in the final executable. Their denominator differs from the
 SSA and inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
@@ -21,6 +21,7 @@ SSA and inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -76,6 +77,36 @@ no implied contract. This sequential result covers neither concurrent
 interference nor translation, runtime patching, boot reachability,
 successful return or source correspondence. No SSA or inline site
 receives credit from a matching name.
+
+### Instruction fetch from physical memory
+
+The [translated replay](../solver/Solver/EndToEnd/TranslatedBlock.lean)
+closed all **1,833** ranges from the flat replay, covering 6,010 instruction
+spans and 23,283 bytes. Every range has distinct physical and virtual
+addresses. Two cross a 4 KiB boundary. The remaining 14,602 ranges lack a
+flat proof. The SHA-256 of `translated.jsonl` is
+`7b0f57abafea0234710c817980fb8a8f32cbaddcaeecbcd5d78260ae08529f9e`.
+
+Lean embeds the ELF file once as a balanced tree of natural number literals
+and checks the virtual and physical load maps. For each range it checks a function
+symbol in an allocated executable section, the exact extent, and the common
+file offset of the executable windows in both load maps.
+The disassembler supplies only proposed instruction boundaries.
+The external SHA-256 identifies the input file. Symbol names are labels.
+
+Each receipt constructs a byte-granular page table for that range and an
+empty TLB. It also covers every fixed page table and initial TLB whose
+effective translations reach the same physical bytes. Fetches use cached
+hits first, walk on misses and retain fills across instructions. A stale
+hit can change the fetched bytes. The contract excludes failed fetches,
+decode failures and writes through the terminal instruction. A forward
+simulation gives the same final ISA state as the lifted sequence. Admissible
+physical relocation writes outside the window preserve this result.
+
+Data and stack operands still use the total virtual ISA store. The result
+does not establish the boot-time page tables, execute permissions, data
+translation, successful return, concurrent safety or source correspondence.
+The two linked counts overlap and must not be added.
 
 ### Defined branch and switch selectors
 
@@ -383,7 +414,7 @@ python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUI
 ```
 
 When `$BUILD/vmlinux` exists the sweep includes `linked` in its report.
-To replay just the linked property after building, use a fresh directory.
+To replay just the linked properties after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
@@ -393,6 +424,18 @@ flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$W
 kinds and theorem names. Its SHA-256 is
 `9097df63b31d5016536946c1181b03e9a74365056f53cdd1383ff75ba6464fda`.
 `summary.json` also records the digest of `LinkedReplay.lean`.
+
+The translated result is under `linked.translated` in the Linux sweep and
+`translated` in the standalone report. `translated.jsonl` adds physical
+addresses, file offsets and checked symbol slots. To repeat only the Lean
+checks with the original executable and generated files, run
+
+```sh
+DIR="$WORK/binary"
+LEANCC_ELF="$BUILD/vmlinux" lake env lean -DwarningAsError=true --root="$DIR" \
+  -o "$DIR/ElfData.olean" "$DIR/ElfData.lean"
+LEAN_PATH="$DIR" lake env lean -DwarningAsError=true "$DIR/TranslatedReplay.lean"
+```
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass
 `--pack usecases/linux/packs/resources.toml` for a separate resource

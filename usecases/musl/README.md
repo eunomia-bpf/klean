@@ -141,10 +141,32 @@ source byte, and all other data bytes are unchanged. RCX is zero, DF
 is clear, RDI and RSI are one byte below their bases modulo 2⁶⁴, and
 all other general-purpose registers are unchanged.
 
-The proof starts after the branch and pointer setup and ends before
-the return-value calculation. It uses immutable instruction bytes and
-local ISA data memory. It does not cover address translation, faults,
-concurrent interference or the forward path.
+### Overlap test through return
+
+The same `--backward` scan checks a second receipt for all 37 bytes from
+`0x79320` through `RET` at `0x79344`. This receipt starts with the destination
+in RDI, the source in RSI and the byte count `n` in RDX. The selected CPU
+must be running. The proof derives the branch from the carry flag after
+the unsigned comparison of `dst - src` with `n`.
+
+* When `src ≤ dst < src + n`, execution falls through. The destination
+  must end at or below 2⁶⁴ (exclusive end) and miss every byte of the
+  saved return address. That address must be canonical. The proof derives
+  RCX and both last-byte pointers, applies the descending copy proof,
+  then checks the result calculation and the stack pop. After `n + 12`
+  steps, every destination byte equals its original source byte. All
+  other bytes are unchanged. RAX holds the original destination, RIP
+  holds the original return address, RSP has advanced by eight and DF is
+  clear. RCX is zero. RDI and RSI are one byte below their original
+  values modulo 2⁶⁴. All remaining general-purpose registers are unchanged.
+* Otherwise, including `n = 0`, the source must end at or below 2⁶⁴ and
+  the jump target must be canonical. Four steps reach the decoded target
+  (`0x792ec` here) with data memory, DF and every general-purpose register
+  except RAX unchanged. Execution at the target remains open.
+
+Both receipts use immutable instruction bytes and local ISA data memory.
+They exclude address translation, faults and concurrent interference.
+The two receipts overlap and leave the whole-function counts unchanged.
 
 ```sh
 image="$target/build/lib/libc.so"

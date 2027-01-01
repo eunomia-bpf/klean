@@ -206,9 +206,9 @@ end Fixture
 numeric literals for kernel replay. --whole checks control flow and --direction
 checks the direction flag. Both modes include the complete
 file, program headers, exact instruction windows and optional symbol slots.
---backward binds descending copy fragments within the supplied regions to
-the complete file. --forward checks REP and counted transfers under a clear
-DF premise. The default checks fragments with file binding at runtime. -/
+--backward binds descending copies and their enclosing overlap tests and
+returns to the complete file. --forward checks REP and counted transfers under
+a clear DF premise. The default checks fragments with file binding at runtime. -/
 
 private structure Region where
   name : String
@@ -221,6 +221,17 @@ private structure Region where
   deriving Lean.FromJson
 
 private def address (pc : Nat) := "0x" ++ String.ofList (Nat.toDigits 16 pc)
+
+private def descending? (pc : Nat) (rest : Chunks) : Option (String × String × Chunks) := do
+  match ← decode (← rest.head?) with
+  | .user ⟨.flagop .std, _⟩ =>
+    let xs := rest.take 3
+    return ("Backward", toString (← backward? pc xs), xs)
+  | .user ⟨.mov .q (.reg .rax false) (.reg .rdi false), _⟩ =>
+    let xs := rest.take 12
+    let l ← Transfer.Overlap.propose pc xs
+    return ("Overlap", s!"⟨{l.disp.toNat}, {l.jumpLen}, {l.repLen}⟩", xs)
+  | _ => none
 
 private def emit (pc : Nat) (bs : Chunks) : IO Unit := do
   let some f := summarize pc bs | return
@@ -355,6 +366,7 @@ def main (args : List String) : IO Unit := do
   let img := parse file false
   let mut seen : Std.HashSet (Nat × Nat) := {}
   let mut copies : Std.HashSet Nat := {}
+  let mut overlaps := 0
   let mut count := 0
   if bindFile then IO.println "import Solver.AxiomGate"
   IO.println (if transfers then "import Solver.Binary.Forward" else "import Solver.Binary")
@@ -392,16 +404,15 @@ def main (args : List String) : IO Unit := do
         let rest := tail
         tail := tail.drop 1
         pos := pos + chunk.length
-        let some (.user ⟨.flagop .std, _⟩) := decode chunk | continue
-        let xs := rest.take 3
-        let some len := backward? pc xs | continue
+        let some (kind, arg, xs) := descending? pc rest | continue
         if copies.contains pc then continue
         let some (base, _) := exec.find? (fun (a,b) => a ≤ pc && pc + xs.flatten.length ≤ b)
           | throw (IO.userError "missing executable segment")
         copies := copies.insert pc
-        IO.eprintln s!"backward copy {address pc} {xs.flatten.length} bytes {r.name}"
-        IO.println s!"theorem copy{pc} : Transfer.Backward.Linked binary {pc} {len} {xs} :="
-        IO.println s!"  Transfer.Backward.linked parsed valid{base} mem{base}"
+        if kind == "Overlap" then overlaps := overlaps + 1
+        IO.eprintln s!"{kind} copy {address pc} {xs.flatten.length} bytes {r.name}"
+        IO.println s!"theorem copy{pc} : Transfer.{kind}.Linked binary {pc} {arg} {xs} :="
+        IO.println s!"  Transfer.{kind}.linked parsed valid{base} mem{base}"
         IO.println "    (by decide +kernel) (by decide +kernel) (by decide +kernel)"
         IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``copy{pc} do throwError \"axiom audit failed\""
     else if bindFile then
@@ -427,6 +438,6 @@ def main (args : List String) : IO Unit := do
   if transfers then
     IO.eprintln s!"regions={seen.size} proposedForward={copies.size}"
   else if backward then
-    IO.eprintln s!"regions={seen.size} proposedCopies={copies.size}"
+    IO.eprintln s!"regions={seen.size} proposedCopies={copies.size - overlaps} proposedOverlaps={overlaps}"
   else if bindFile then
     IO.eprintln s!"ranges={seen.size} proposed={count} open={seen.size - count}"

@@ -56,26 +56,53 @@ theorem committed (frame : Frame M pending) {tx : Transfer}
     subst y
     exact ⟨present, removed, by rw [same]; exact clean, by simp [ram, DMA.commit, write], rfl⟩
 
-/-- Without physical addresses in completion labels, conservatively reject
-another completion until the load. CPU writes are checked by address. -/
+/-- Inspect the pinned transfer at each completion, including submissions
+during the interval and reuse of transaction IDs. Read-only transfers can
+alias. Every matching write must be disjoint even if the ID is ambiguous. -/
+def Isolated (M : MachineSemantics (platform P m)) (pending : State P m → List Transfer)
+    (s : State P m) (x : PhysAddr) (tr : Trace) : Prop :=
+  (∀ l ∈ tr, ¬ WritesByte x l) ∧
+  ∀ pre d id post u, tr = pre ++ .vis (.dmaCompletion d id) :: post →
+    Steps M s pre u → ∀ tx ∈ pending u, tx.dev = d → tx.id = id →
+      tx.pa ≠ x ∨ tx.payload = none
+
+theorem preserve_isolated (frame : Frame M pending) {tr : Trace} {dma : UInt8}
+    (run : Steps M s tr t) (quiet : Isolated M pending s x tr) (before : Stable s x b dma) :
+    Stable t x b dma := by
+  induction run with
+  | refl => exact before
+  | @step a z _ l tr hs _ ih =>
+    have noWrite := quiet.1 l (List.mem_cons_self ..)
+    apply ih
+    · refine ⟨fun j hj => quiet.1 j (List.mem_cons_of_mem _ hj), ?_⟩
+      intro pre d id post u eq path
+      exact quiet.2 (l :: pre) d id post u (by rw [eq]; rfl) (.step hs path)
+    rcases frame a l z hs with ⟨u, mem, eq, ram⟩ | ⟨eq, _, effect⟩
+    · simpa only [Stable, dmaView, eq, ram] using stable_step mem before noWrite
+    · have ram : z.memory x = a.memory x := by
+        cases l with
+        | tau => exact congrFun effect x
+        | vis e =>
+          cases e <;> try exact congrFun effect x
+          case dmaCompletion =>
+            obtain ⟨tx, present, dev, ident, commit, _⟩ := effect
+            have disjoint := quiet.2 [] _ _ tr a rfl (.refl _) tx present dev ident
+            rw [commit]
+            rcases disjoint with ne | readOnly
+            · cases payload : tx.payload <;> simp [DMA.commit, payload, Ne.symm ne]
+            · simp [DMA.commit, readOnly]
+      simpa only [Stable, dmaView, eq, apply_ite (fun f : PhysicalMemory => f x), ram] using before
+
+/-- A label-only sufficient condition when no transfer ledger is available. -/
 def Unchanged (x : PhysAddr) (tr : Trace) : Prop :=
   ∀ l ∈ tr, ¬ WritesByte x l ∧ ∀ d id, l ≠ .vis (.dmaCompletion d id)
 
 theorem preserve (frame : Frame M pending) {tr : Trace} {dma : UInt8}
     (run : Steps M s tr t) (quiet : Unchanged x tr) (before : Stable s x b dma) :
     Stable t x b dma := by
-  induction run with
-  | refl => exact before
-  | @step a z _ l _ hs _ ih =>
-    obtain ⟨noWrite, noCompletion⟩ := quiet l (List.mem_cons_self ..)
-    apply ih (fun j hj => quiet j (List.mem_cons_of_mem _ hj))
-    rcases frame a l z hs with ⟨u, mem, eq, ram⟩ | ⟨eq, _, effect⟩
-    · simpa only [Stable, dmaView, eq, ram] using stable_step mem before noWrite
-    · have ram : z.memory = a.memory := by
-        cases l with
-        | tau => exact effect
-        | vis e => cases e <;> first | exact effect | exact (noCompletion _ _ rfl).elim
-      simpa only [Stable, dmaView, eq, ram] using before
+  refine preserve_isolated frame run ⟨fun l hl => (quiet l hl).1, ?_⟩ before
+  intro pre d id post u eq
+  exact ((quiet (.vis (.dmaCompletion d id)) (by simp [eq])).2 d id rfl).elim
 
 /-- The TSO forwarding search skips stores to unrelated bytes. -/
 theorem load_value (frame : Frame M pending) {c val dom order dma}

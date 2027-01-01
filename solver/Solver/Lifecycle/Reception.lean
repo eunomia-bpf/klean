@@ -62,16 +62,23 @@ theorem scan_sound {tr : Trace} {c : CpuId} {x : PhysAddr} {stack : List Nat} {o
         · obtain ⟨pre, post, eq, depth⟩ := found later
           exact ⟨l :: pre, post, by rw [eq]; rfl, by simpa [List.foldlM_cons, step] using depth⟩
 
-theorem ordered {handler : Trace} {c : CpuId} {x : PhysAddr}
-    (binding : (scan c x [] handler).map (· ++ [.read]) = some [.barrier, .read]) :
+/-- Each selected read needs a new barrier at the delivered depth.
+Earlier ordered reads can occur in the same invocation. -/
+theorem ordered_prefix {handler : Trace} {c : CpuId} {x : PhysAddr} {pre : List Op}
+    (binding : (scan c x [] handler).map (· ++ [.read]) = some (pre ++ [.barrier, .read])) :
     handler.foldlM (Interrupt.track c) [] = some [] ∧ LocalBarrier c handler := by
   cases h : scan c x [] handler with
   | none => simp [h] at binding
   | some ops =>
-    have member : Op.barrier ∈ ops ++ [.read] := by
-      rw [show ops ++ [.read] = _ from Option.some.inj (by simpa only [h, Option.map_some] using binding)]
-      simp
-    exact ⟨(scan_sound h).1, (scan_sound h).2 (by simpa using member)⟩
+    have eq : ops ++ [.read] = (pre ++ [.barrier]) ++ [.read] := by
+      simpa [h] using binding
+    have mem : Op.barrier ∈ ops := by rw [List.append_cancel_right eq]; simp
+    exact ⟨(scan_sound h).1, (scan_sound h).2 mem⟩
+
+theorem ordered {handler : Trace} {c : CpuId} {x : PhysAddr}
+    (binding : (scan c x [] handler).map (· ++ [.read]) = some [.barrier, .read]) :
+    handler.foldlM (Interrupt.track c) [] = some [] ∧ LocalBarrier c handler :=
+  ordered_prefix (pre := []) binding
 
 variable {P : Platform} {m : Memory.MemoryModel} {N : Nat}
 
@@ -86,7 +93,7 @@ structure Implementation (M : MachineSemantics (System P m))
   irq : Interrupt.Frame ports M
   memory : Memory.Reception.Frame (P := Interrupt.platform P) (m := m) M pending
 
-/-- Check the interval from completion to the first ordered byte load.
+/-- Check the interval from completion to any ordered byte load.
 One generation owns the byte. The device contract must bind the request
 to this completion. Source identity alone cannot establish causality. -/
 def HandlerSafe (M : MachineSemantics (System P m))
@@ -99,11 +106,11 @@ def HandlerSafe (M : MachineSemantics (System P m))
     Memory.checkDrained m tx.pa prior = true →
     (∀ y ∈ pending before, y.dev = tx.dev → y.id = tx.id → y = tx) →
     tx.payload = some b → M.step before (.vis (.dmaCompletion tx.dev tx.id)) done →
-    (∀ j, done.irq.pending j v = false) →
-    Steps M done wait ready → (∀ j, .vis (.irqRaise j v) ∈ wait → j = tx.dev) →
+    done.irq.pending tx.dev v = false → Steps M done wait ready →
+    (∀ j, ready.irq.routing j v c = true → ready.irq.pending j v = true → j = tx.dev) →
     M.step ready (.vis (.irqDeliver c v)) entry → Steps M entry handler reader →
     (scan c tx.pa [] handler).map (· ++ [.read]) = some script →
-    Memory.Reception.Unchanged tx.pa (wait ++ [.vis (.irqDeliver c v)] ++ handler) →
+    Memory.Reception.Isolated M pending done tx.pa (wait ++ [.vis (.irqDeliver c v)] ++ handler) →
     M.step reader (.vis (.memRead c .normal tx.pa 1 val .none)) after →
     tx ∈ pending before ∧ pending done = (pending before).erase tx ∧
     .vis (.irqRaise tx.dev v) ∈ wait ∧ Interrupt.Deliverable ports ready c tx.dev v ∧
@@ -118,17 +125,18 @@ theorem handler_safe {M : MachineSemantics (System P m)}
     {pending : MachineState (System P m) → List Transfer} {script : List Op}
     (residual : List Assumption) (holds : AllAssumptionsHold residual)
     (impl : AllAssumptionsHold residual → Implementation M ports a pending)
-    (checked : script = [.barrier, .read]) : HandlerSafe M ports a pending script := by
+    (checked : ∃ pre, script = pre ++ [.barrier, .read]) : HandlerSafe M ports a pending script := by
   intro start before done ready entry reader after prior wait handler tx b c v val i
     initial run inside clean drained unique payload complete fresh delay source deliver
     body binding quiet load
-  obtain ⟨balanced, barrier⟩ := ordered (binding.trans (congrArg some checked))
+  obtain ⟨pre, eq⟩ := checked
+  obtain ⟨balanced, barrier⟩ := ordered_prefix (binding.trans (congrArg some eq))
   have h := impl holds
   have empty := Memory.projected_drain h.memory.queues run clean drained
   obtain ⟨present, removed, stable⟩ := Memory.Reception.committed h.memory complete unique payload empty
-  obtain ⟨raised, eligible, _, pushed⟩ := Interrupt.attributed_delivery h.irq delay fresh source deliver
+  obtain ⟨raised, eligible, _, pushed⟩ := Interrupt.routed_delivery h.irq delay fresh source deliver
   have interval := (delay.trans (Steps.single deliver)).trans body
-  have bytes := Memory.Reception.preserve h.memory interval quiet stable
+  have bytes := Memory.Reception.preserve_isolated h.memory interval quiet stable
   have toRead := (Steps.single complete).trans interval
   have reached := run.trans toRead
   have live := no_uaf (protocol_reachable a h.link initial reader ⟨_, reached⟩)

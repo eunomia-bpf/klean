@@ -205,7 +205,9 @@ def check_safety(directory, extensive):
     assert handler["repeatable"] and not handler["unprojected_calls"]
     assert report["reception"] == tomllib.loads(
         (HERE / spec["relational_pack"]).read_text())["reception"]
-    assert "fresh vector, single source and completion-to-request binding" in report["obligations"]
+    assert report["reception_paths"] == "mixed-block-prefixes-and-returns"
+    assert "fresh source, unique pending route at delivery and completion-to-request binding" in report["obligations"]
+    assert "drained byte, no competing CPU or pinned DMA write" in report["obligations"]
     assert selector["old"] == selector["new"] == "configuration"
     assert pair["repeatable"] and not pair["unprojected_calls"]
     assert report["coverage"] == dict(Extracted=3, LocallyCertified=3,
@@ -279,6 +281,37 @@ def check_safety(directory, extensive):
 
     if extensive:
         check_layout(directory, command[:2], pair)
+        check_reception(directory, command[:2], manifest_data["reception"])
+
+
+def check_reception(directory, command, rules):
+    pack = directory / "receive.toml"
+    flow = PACKAGE / "module/safety.toml"
+    pack.write_text(f'[equiv]\nflow_pack = "{flow}"\n[reception]\n' +
+                    "".join(f"{k} = {json.dumps(v)}\n" for k, v in rules.items()))
+    before, after = directory / "rx-old.ll", directory / "rx-new.ll"
+    args = [*command, before, after, "--pack", pack, "--fn", "receive"]
+    entry = ("@response = external global i8\n@lock = external global i32\n"
+             "declare void @_raw_spin_lock(ptr)\ndeclare void @_raw_spin_unlock(ptr)\n"
+             "declare void @dma_rmb()\ndeclare i8 @load_byte(ptr)\n"
+             "define i32 @receive(i1 %again) {\nentry:\n"
+             "  call void @_raw_spin_lock(ptr @lock)\n  br label %order\n")
+    order = "order:\n  call void @dma_rmb()\n  br label %consume\n"
+    load = ("consume:\n  %v = call i8 @load_byte(ptr @response)\n"
+            "  br i1 %again, label %order, label %done\n")
+    done = "done:\n  call void @_raw_spin_unlock(ptr @lock)\n  ret i32 0\n}\n"
+    before.write_text(entry + order + load + done)
+    after.write_text(entry + load + order + done)
+    result = subprocess.run(args, text=True, capture_output=True)
+    assert not result.returncode, result.stderr
+    # A back edge cannot reuse a barrier. A disconnected read cannot
+    # witness a handler that returns immediately in both versions.
+    for body in (entry + order + load.replace("%order", "%consume") + done,
+                 entry.replace("%order", "%done") + order + load + done):
+        before.write_text(body)
+        after.write_text(body)
+        failed = subprocess.run(args, text=True, capture_output=True)
+        assert failed.returncode and "is false" in failed.stderr, failed.stderr
 
 
 def check_layout(directory, command, pack):

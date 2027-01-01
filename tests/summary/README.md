@@ -130,22 +130,38 @@ shorter execution can supply a result. A higher rank gives no value fact.
 
 The default `klean-solve flow scc --work-dir IR --json graph.json --out-lean replay.lean`
 and its `--memory` variant join the direct callers of local and hidden definitions.
-A callback can arrive in a parameter or in a fixed field of an entry allocation.
-The field needs a dominating initializer. Publishing the pointer, missing a caller,
-or writing even one overlapping byte leaves the site open.
+The analysis follows pointer parameters through wrappers, recursive forwarding,
+phi nodes and selects. A null input needs a matching default selection. Unknown
+arms, missing callers, address taking and incompatible signatures keep the
+whole site open. Use `--closed-dso` only when the snapshot includes **every**
+caller of its `dso_local` definitions. That linkage alone does not imply a
+closed caller set. The report records this premise as `stats.assumes_closed_dso`.
 
-`stats.callback_sites` is a subset of `resolved_indirect`. Each such site lists
-`callback_inputs` in table order, with the supplying implementation, call position
-and argument index. For fields the report also gives the allocation, byte offset,
-extent, initializer and separate writes. The table enumerates alternatives across
-invocations. Its indices have no physical address interpretation.
+A callback stored in an entry allocation needs a dominating initializer.
+A recursive call can pass the same record and update disjoint bytes.
+If a callback receives the record, every possible destination for that
+argument must be a local, non-capturing reader. Escapes or even one byte
+of overlap keep the site open.
 
-`ObjectFrame.discharge` checks these alternatives against the same table used by
-the SCC graph. Given an initializing store and a projection of intervening steps
-to the write footprint, the proof preserves both the bytes and poison status.
-Binding actual invocations to the incoming edges, mapping addresses to
-implementations and justifying that projection (including interference) remain
-obligations. These counts give no linked execution or return-range credit.
+A separate case covers a null-initialized local or hidden pointer with
+one direct installation. Every incoming edge to the call block must test
+that the loaded register is non-null. A second store, unknown use or
+publication invalidates the proposal. The machine projection must justify
+that every step preserves the observation or installs that exact relocation.
+
+`stats.callback_sites` is a subset of `resolved_indirect`. For each such site
+`callback_ports` lists pairs of input count and parent indices, starting with
+the called value at port zero. Consecutive slices of `callback_inputs` give
+each port's inputs in table order. Direct arguments identify the supplying
+call. Fields record the allocation, offset, extent, initializer and separate
+writes. Guarded installations record the slot and tests.
+
+`ObjectFrame.route` proves that each finite forwarding path originates at
+one of the checked inputs. It uses `ObjectFrame.discharge` on the same table
+as the SCC graph. Table indices enumerate alternatives across invocations.
+Binding actual edges, guards, address decoding and machine steps (including
+interference) to this projection remains an obligation. These counts give
+no linked execution or return-range credit.
 
 ## Indirect return ranges
 

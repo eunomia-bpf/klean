@@ -42,6 +42,7 @@ inline assembly inventories.
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
+| [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
@@ -154,6 +155,25 @@ those `k` instructions and, below the count, stops on the `k`-th recorded
 boundary. Fetch reads the loaded ELF bytes. The count ends at the first RET or
 unconditional direct JMP. Execution after that transfer, terminal faults,
 interference and the other processors remain open.
+
+### Write exclusion through external conditional transfers
+
+On the same minimal image, 249 distinct source ranges contain a proposed
+external Jcc. The `conditional_write_exclusion` sweep closed **107 additional
+ranges** from symbol entry through RET, direct JMP or a taken external Jcc.
+Their 884 instructions include 16 short and 113 near external branches.
+The ranges in `conditional-write-exclusion.jsonl` share no entry addresses
+with the 3,053 first-transfer receipts above.
+
+[`LinkedExit.exclusion`](../solver/Solver/EndToEnd/LinkedExit.lean) checks
+the full function extent and bytes against an executable ELF mapping.
+The [graph](../solver/Solver/EndToEnd/LinkedGraph.lean) requires a decoded
+boundary for fall-through and every in-range target. It checks that the
+taken target is canonical and uses the retired RIP to decide whether the
+branch left the symbol. Every live state can step and every step preserves
+memory. This does not establish termination, branch reachability or any
+behavior after the transfer. The separate edge check below starts at the
+branch and requires a destination fetch.
 
 ### External conditional destinations
 
@@ -962,6 +982,17 @@ outputs. The counts include four `movsb` and `movsw` sites in
 `memcpy_fromio` and `memcpy_toio`. The certificate covers either
 direction flag on the virtual byte view. Device behaviour, fault delivery
 and binary binding remain premises.
+
+### Divider-clearing alternative
+
+The assembly command accepts an alternative whose original path is empty and
+whose replacement is an input-only `div $2` on the literal 32-bit values 0, 0
+and 1. Both paths are recorded, and the replacement uses the checked register
+divide certificate. The literal inputs leave EAX and EDX unchanged, which the
+constraint list assumes. On a separate run, five sites move from
+`ControlFlowLiftingDebt` to `x86lean`, taking the full-stream `PrivAsmTCB` from
+339 to 334. Path selection, patching, operand allocation and binary binding
+remain premises. The sweep tables above were not re-measured for this change.
 
 ## Reproduce
 

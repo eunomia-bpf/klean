@@ -79,6 +79,8 @@ def pair(report, addresses, sources):
             stream = StringIO()
             extract.emit_lean_fn(stream, fn)
             definition = stream.getvalue().partition("\ndef asmSites_")[0]
+            if extract.UNSUPPORTED in definition:
+                continue
             kind = "Number" if slot is not None else kinds[value["kind"]]
             yield row, unit, name, definition, site, kind, slot
 

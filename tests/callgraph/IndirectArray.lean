@@ -150,4 +150,65 @@ example {p : Platform} (s : State p) (i : CpuId) (prior : X86.Mem)
         (ReadOnly.contract (program table.initial) p d bind i) :=
   (resolvedAt s i prior hit reach lt).invoke (name := none) programVerified current here rfl bind [] rt after
 
+-- The middle slot takes a branch before returning. Both outer slots
+-- point at the same cheaper body, but the caller must budget for either.
+private def longer : Fn := { handler "right" with blocks :=
+  [⟨"entry", [], .br "end"⟩, ⟨"end", [], .ret none⟩] }
+
+private def rootEntry (limit : Nat) : Budget.Entry :=
+  ⟨⟨0, caller, [("%fp", table.initial)]⟩, [], limit⟩
+
+private def bounded (limit : Nat) : Budget.Code := .fork leftPC
+  (.leaf 0 (rootEntry limit))
+  (.fork rightPC (.leaf leftPC ⟨⟨1, handler "left", []⟩, [], 1⟩)
+    (.leaf rightPC ⟨⟨2, longer, []⟩, [("entry", 1)], 2⟩))
+
+private theorem verified : Budget.Verified (bounded 5) :=
+  Budget.verified (g := graph) (by decide +kernel)
+
+example : Budget.checkPart graph (bounded 4) (bounded 4) = false := by decide +kernel
+
+-- Start at slot zero and reselect the duplicate at slot two. Even though
+-- five steps were reserved, the push and any counted suffix fit in four.
+example {p : Platform} (s : State p) (i : CpuId) (prior : X86.Mem) {u : State p}
+    (reach : Reachable (machine p i true) (start (store img prior) (slot 0) s i [landing]) u)
+    {d : Solver.Machine.DeviceSpec} (base : ReadOnly.State p d)
+    (bind : Klean.Llvm.Effect.Hardware.Binding) (rt after : Rt) :
+    let f : Klean.Llvm.Effect.Frame := ⟨caller, entryBlock, entryState caller [] rt⟩
+    let root := ReadOnly.switch base i ⟨0, []⟩ (.running f)
+    ∃ t, (t.cpus i).arch.2.current = read u 2 ∧
+      Budget.counted (bounded 5) bind i (root, 0) .tau (t, 1) ∧
+      ∀ tr z n, InstSteps (Budget.counted (bounded 5) bind i) (t, 0) tr (z, n) →
+        1 + n + Budget.total (bounded 5) i z ≤ 4 := by
+  intro f root
+  obtain ⟨x, entered, sat⟩ := verified 0 (rootEntry 5) rfl [] rt
+  have eq : x = .running f := Option.some.inj entered.symm
+  subst x
+  have contract := sat p d bind i base
+  have land := (((receipt (k := 0) (pc := leftPC) rfl).2 prior).2.2 p s i).1
+  have ordered : LinkedDispatch.matchesImport (bounded 5).image 0 call slot rows = true :=
+    by decide +kernel
+  have current : (root.cpus i).arch.2.current = 0 := by
+    simp [root, ReadOnly.switch, Solver.Machine.DMA.update]
+  have here : (root.cpus i).control = .running f := by
+    simp [root, ReadOnly.switch, Solver.Machine.DMA.update]
+  have lt : 2 < rows.length := by decide +kernel
+  have selected : read u 2 = leftPC := (Option.some.inj
+    (LinkedDispatch.loadAt (prior := prior) receipts ordered rfl land.1 reach lt)).symm
+  have budget := LinkedDispatch.budgetAt (prior := prior) (s := root) (slot := slot)
+    (call := call) (name := none) (rest := []) receipts (by rw [current]; exact ordered)
+    rfl land.1 reach lt verified contract (.refl _) here rfl rfl [] rt after
+  obtain ⟨b, y, found, _, _, _, count, _, bound⟩ := budget
+  have limit : Budget.total (bounded 5) i root = 5 := contract.initPre
+  change (bounded 5).lookup (read u 2) = some b at found
+  rw [selected] at found
+  have cost : b.limit = 1 := by cases Option.some.inj found; rfl
+  refine ⟨_, ?_, (count 0 1).mpr rfl, ?_⟩
+  · simp [ReadOnly.switch, Solver.Machine.DMA.update, read]
+  intro tr z n path
+  have le := bound tr z n path
+  rw [current, cost, limit] at le
+  change n + Budget.total (bounded 5) i z + 1 + (2 - 1) ≤ 5 at le
+  omega
+
 end IndirectArray

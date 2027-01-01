@@ -2,7 +2,7 @@ import Solver.EndToEnd.LinkedPointer
 
 /-! Bounds through internal direct jumps, on the original executable store. -/
 namespace Solver.EndToEnd.LinkedRange
-open Solver.Core Solver.Binary.Artifact Solver.Machine.Image X86
+open Solver.Binary.LinkedCfg Solver.Core Solver.Binary.Artifact Solver.Machine.Image X86
 open Solver.EndToEnd.LinkedBlock Solver.EndToEnd.LinkedGraph
 
 structure Extent where
@@ -51,7 +51,7 @@ def lower (g : Table) (r : Rank) (pc dst : Val) : Bool :=
 
 /-- Zero omits a node only when no positive node leads to it. -/
 def checkRanks (e : Extent) (g : Table) (r : Rank) : Bool :=
-  allNodes g fun pc next a =>
+  (decoded g).all fun (pc, next, op) => op.any fun a =>
     r pc == 0 || successors e (lower g r pc) next a
 
 variable {p : Platform} {i : CpuId} {g : Table} {e : Extent} {r : Rank}
@@ -68,8 +68,8 @@ theorem advance {s t : State p} {l : Label} (ck : checkRanks e g r = true)
       t.memory = s.memory ∧ (LinkedGraph.machine p i g false (finish e)).step s l t := by
   obtain ⟨lifted, more, b, a, mem, dec, here, rfl⟩ := checked_step ok.1 step
   have pos := ok.2 more
-  have ranks := List.all_eq_true.mp ck _ mem
-  simp only [dec, beq_iff_eq, Bool.or_eq_true] at ranks
+  have ranks := List.all_eq_true.mp ck _ (List.mem_map_of_mem mem)
+  simp only [dec, Option.any_some, beq_iff_eq, Bool.or_eq_true] at ranks
   obtain ⟨ram, table, windows, ready⟩ := ok.1
   have live := (ready more).1
   have same := (Node.frame live here).1
@@ -88,14 +88,15 @@ theorem advance {s t : State p} {l : Label} (ck : checkRanks e g r = true)
   · simpa only [Bool.false_eq_true, ite_false, ite_eq_right more] using (next hd).2.2.2
   · exact pos
 
-def simulation (p : Platform) (i : CpuId) (ck : checkRanks e g r = true) :
-    ForwardSim (LinkedGraph.machine p i g true (finish e))
-      (LinkedGraph.machine p i g false (finish e)) some where
-  rel s t := Ready g r s i ∧ s = t
-  sim := by
-    rintro s l t _ ⟨ok, rfl⟩ step
-    obtain ⟨next, _, _, _, lifted⟩ := advance ck ok step
-    exact ⟨_, Steps.single lifted, next, rfl⟩
+theorem rule (p : Platform) (i : CpuId) (ck : checkRanks e g r = true) :
+    Rule (LinkedGraph.machine p i g true (finish e)) (LinkedGraph.machine p i g false (finish e))
+      (fun s => Ready g r s i) (LinkedBlock.frame i) := by
+  intro s l t ok step
+  obtain ⟨next, _, mem, ram, lifted⟩ := advance ck ok step
+  exact ⟨next, ⟨mem, ram⟩, lifted⟩
+
+def simulation (p : Platform) (i : CpuId) (ck : checkRanks e g r = true) :=
+  (rule p i ck).simulation
 
 def contract (p : Platform) (i : CpuId) (e : Extent) (g : Table) (r : Rank) (n : Nat) :
     Contract (platform p) where
@@ -103,27 +104,16 @@ def contract (p : Platform) (i : CpuId) (e : Extent) (g : Table) (r : Rank) (n :
   post s := Ready g r s i ∧ (code s i ≠ [] →
     ∃ t, (LinkedGraph.machine p i g true (finish e)).step s .tau t)
   rely _ _ := True
-  guarantee s t := (cpu t i).mem = (cpu s i).mem ∧ t.memory = s.memory
+  guarantee := LinkedBlock.frame i
   traceSafe tr := tr.length ≤ n
 
 theorem verified {s : State p} (ck : checkRanks e g r = true) (ok : Ready g r s i) :
     ContractSatisfied (LinkedGraph.machine p i g true (finish e)) s
       (contract p i e g r (budget r s i)) := by
-  have inv := Reachable.invariant_induction (M := LinkedGraph.machine p i g true (finish e))
-    (Inv := fun u => Ready g r u i) ok (fun _ _ _ h step => (advance ck h step).1)
-  refine ⟨⟨ok, rfl⟩, ?_, fun t path =>
-    ⟨inv t path, progressWith (finish e) (inv t path).1⟩, ?_⟩
-  · intro u l t path step
-    obtain ⟨_, _, same, ram, _⟩ := advance ck (inv u path) step
-    exact ⟨same, ram⟩
-  · intro tr t path
-    change tr.length ≤ budget r s i
-    clear inv
-    induction path with
-    | refl => exact Nat.zero_le _
-    | step step _ ih =>
-      obtain ⟨next, less, _⟩ := advance ck ok step
-      exact Nat.succ_le_of_lt (Nat.lt_of_le_of_lt (ih next) less)
+  refine (rule p i ck).verified ok ⟨ok, rfl⟩ (fun _ h => ⟨h, progressWith _ h.1⟩) ?_
+  intro tr t path
+  exact Nat.le_of_add_right_le ((rule p i ck).ranked (fun u => budget r u i)
+    (fun _ _ _ h step => (advance ck h step).2.1) ok path)
 
 def ranks (g : Table) (ns : List Nat) : Rank :=
   fun pc => (((g.map Prod.fst).zip ns).lookup pc).getD 0
@@ -141,9 +131,7 @@ def Row.graph (x : Row) := layout (BitVec.ofNat 64 x.pc) x.body
 def Row.rank (x : Row) := ranks x.graph x.values
 
 def hasJump (e : Extent) (g : Table) : Bool :=
-  g.any fun (pc, b) => match decodeNode b with
-  | some a => (internal e (pc + BitVec.ofNat 64 b.length) a).isSome
-  | none => false
+  (decoded g).any fun (_, next, op) => op.any fun a => (internal e next a).isSome
 
 def inspect (f : File) (text : Mapping) (x : Row) : Bool :=
   let n := x.body.flatten.length
@@ -184,9 +172,6 @@ theorem replay {f : File} {img : Image} {text : Mapping} {x : Row}
   have cost : budget x.rank start i = x.steps := by
     have ne : x.body ≠ [] := by intro h; simp [LinkedGraph.accept, h] at accepted
     simp [budget, start, ne, rank]
-  refine ⟨cost ▸ verified ck ready, ?_⟩
-  intro tr t path
-  obtain ⟨_, graph, _, rfl⟩ := (simulation p i ck).sound_steps path (s₂ := start) ⟨ready, rfl⟩
-  exact graph
+  exact ⟨cost ▸ verified ck ready, fun _ _ path => ((rule p i ck).replay ready path).1⟩
 
 end Solver.EndToEnd.LinkedRange

@@ -6,7 +6,7 @@ selected CPU, the rest of the machine may change data memory and registers
 arbitrarily, provided the instruction pointer, liveness and the bytes still
 to be executed survive. No selected step then writes memory. -/
 namespace Solver.EndToEnd.LinkedBlock
-open Solver.Core Solver.Isa.Jit X86
+open Solver.Binary.LinkedCfg Solver.Core Solver.Isa.Jit X86
 open Solver.Isa.Jit.Expansion.X64 (fetch)
 
 variable {p : Platform}
@@ -21,8 +21,7 @@ structure Keeps (i : CpuId) (s t : State p) : Prop where
     fetch (cpu s i).mem (cpu s i).rip (code s i).flatten.length
   coherent : t.memory = mirror (cpu t i).mem
 
-def shared (p : Platform) (i : CpuId) : MachineSemantics (platform p) where
-  step s l t := (machine p i true).step s l t ∨ Keeps i s t
+def shared (p : Platform) (i : CpuId) := mix (machine p i true) (Keeps i)
 
 theorem Good.keeps {s t : State p} {i : CpuId} (ok : Good s i) (k : Keeps i s t) :
     Good t i := by
@@ -34,13 +33,8 @@ theorem Good.keeps {s t : State p} {i : CpuId} (ok : Good s i) (k : Keeps i s t)
 
 theorem Good.shared {s u : State p} {i : CpuId} (ok : Good s i)
     (reach : Reachable (shared p i) s u) : Good u i := by
-  refine Reachable.invariant_induction (Inv := fun v => Good v i) ok ?_ u reach
-  intro v l t good step
-  rcases step with own | other
-  · have ne : code v i ≠ [] := fun h => by simp [machine, h] at own
-    obtain ⟨_, det, _, next, _⟩ := advance good ne
-    exact (det l t |>.mp own).2.symm ▸ next
-  · exact good.keeps other
+  obtain ⟨_, path⟩ := reach
+  exact (((rule p i).rely (R := Keeps i) (fun _ _ h => h.keeps)).replay ok path).2
 
 /-- Every interleaved state satisfies the sequential contract again. An
 unfinished range can also still step, and that step preserves memory. -/
@@ -68,19 +62,83 @@ address outside the bytes still to be executed. -/
 theorem keeps_poke (s : State p) (i : CpuId) (a : Val) (b : BitVec 8)
     (apart : ∀ j < (code s i).flatten.length, (cpu s i).rip + BitVec.ofNat 64 j ≠ a) :
     Keeps i s (install s i { cpu s i with mem := (cpu s i).mem.write a b } (code s i)) := by
-  refine ⟨by simp, fun h => by simpa [Cpu.stopped] using h, by simp, ?_, ?_⟩
+  refine ⟨by simp, fun h => by simpa [Cpu.stopped] using h, by simp, ?_, by simp only [cpu_install]; rfl⟩
   · rw [cpu_install]
     apply List.map_congr_left
     intro j hj
     exact Mem.read_write_ne _ _ _ _ (apart j (List.mem_range.mp hj))
-  · rw [cpu_install]
-    rfl
+
+/-! ### Counting the selected steps
+
+Both kinds of transition carry the same trace label, so a trace alone cannot
+say who moved. `Mixed s n u` records the choice: `n` counts only the steps of
+the selected CPU. It says nothing about how often that CPU is scheduled, or
+about the number of outside steps. -/
+
+inductive Mixed (p : Platform) (i : CpuId) : State p → Nat → State p → Prop where
+  | refl (s : State p) : Mixed p i s 0 s
+  | selected {s t u : State p} {l : Label} {n : Nat} :
+      (machine p i true).step s l t → Mixed p i t n u → Mixed p i s (n+1) u
+  | external {s t u : State p} {n : Nat} :
+      Keeps i s t → Mixed p i t n u → Mixed p i s n u
+
+/-- Every finite trace under interference has such a count. -/
+theorem Mixed.of_steps {s u : State p} {i : CpuId} {tr : Trace}
+    (path : Steps (shared p i) s tr u) : ∃ n, Mixed p i s n u := by
+  induction path with
+  | refl => exact ⟨0, .refl _⟩
+  | step first _ ih =>
+    obtain ⟨n, rest⟩ := ih
+    rcases first with own | other
+    · exact ⟨n+1, .selected own rest⟩
+    · exact ⟨n, .external other rest⟩
+
+/-- A counted execution is an execution under interference. -/
+theorem Mixed.steps {s u : State p} {i : CpuId} {n : Nat} (path : Mixed p i s n u) :
+    ∃ tr, Steps (shared p i) s tr u := by
+  induction path with
+  | refl => exact ⟨[], .refl _⟩
+  | selected own _ ih => exact ih.elim fun _ rest => ⟨_, .step (.inl own) rest⟩
+  | external other _ ih => exact ih.elim fun _ rest => ⟨_, .step (l := .tau) (.inr other) rest⟩
+
+/-- Selected steps consume the partition; outside steps leave it unchanged. -/
+theorem Good.mixed {s u : State p} {i : CpuId} {n : Nat} (ok : Good s i)
+    (path : Mixed p i s n u) : Good u i ∧ n + (code u i).length = (code s i).length := by
+  induction path with
+  | refl => exact ⟨ok, Nat.zero_add _⟩
+  | selected own _ ih =>
+    obtain ⟨next, _, _, cost⟩ := consumption ok own
+    obtain ⟨good, count⟩ := ih next
+    exact ⟨good, by rw [Nat.succ_add, count]; exact cost⟩
+  | external other _ ih =>
+    obtain ⟨good, count⟩ := ih (ok.keeps other)
+    exact ⟨good, other.control ▸ count⟩
+
+/-- At most `xs.length` selected steps occur from the entry, however many
+outside steps intervene. Below that count the selected CPU can still step. At
+that count it cannot, even after further interference. -/
+def SelectedBounded (pc : Nat) (xs : Block) : Prop :=
+  ∀ (p : Platform) (s : State p) (i : CpuId) (n : Nat) (u : State p),
+    Mixed p i (entry s i pc xs) n u →
+    n ≤ xs.length ∧
+    (n < xs.length → ∃ t, (machine p i true).step u .tau t) ∧
+    (n = xs.length → ∀ l t, ¬ (machine p i true).step u l t)
+
+theorem Closed.selectedBounded {pc : Nat} {xs : Block} (closed : Closed pc xs) :
+    SelectedBounded pc xs := by
+  intro p s i n u path
+  obtain ⟨good, count⟩ := Good.mixed (closed p s i).1.initPre path
+  exact good.finish (by simpa only [entry, code_install] using count)
+
+theorem Receipt.selectedBounded {pc : Nat} {raw : List UInt8} {xs : Block}
+    (r : Receipt pc raw xs) : SelectedBounded pc xs :=
+  Closed.selectedBounded r.2.2.1
 
 end Solver.EndToEnd.LinkedBlock
 
 namespace Solver.EndToEnd.LinkedGraph
-open Solver.Core Solver.Binary.Artifact Solver.Machine.Image X86
-open LinkedBlock (Block State cpu code mirror install platform)
+open Solver.Binary.LinkedCfg Solver.Core Solver.Binary.Artifact Solver.Machine.Image X86
+open LinkedBlock (Block State cpu code mirror install platform cpu_install)
 open Solver.Isa.Jit.Expansion.X64 (fetch)
 
 variable {p : Platform} {i : CpuId} {g : Table}
@@ -98,14 +156,12 @@ structure Keeps (g : Table) (i : CpuId) (s t : State p) : Prop where
 theorem keeps_poke (g : Table) (s : State p) (i : CpuId) (a : Val) (b : BitVec 8)
     (apart : ∀ pc bs, (pc, bs) ∈ g → ∀ j < bs.length, pc + BitVec.ofNat 64 j ≠ a) :
     Keeps g i s (install s i { cpu s i with mem := (cpu s i).mem.write a b } (code s i)) := by
-  refine ⟨by simp, fun h => by simpa [Cpu.stopped] using h, by simp, ?_, ?_⟩
+  refine ⟨by simp, fun h => by simpa [Cpu.stopped] using h, by simp, ?_, by simp only [cpu_install]; rfl⟩
   · intro pc bs mem
     rw [LinkedBlock.cpu_install]
     apply List.map_congr_left
     intro j hj
     exact Mem.read_write_ne _ _ _ _ (apart pc bs mem j (List.mem_range.mp hj))
-  · rw [LinkedBlock.cpu_install]
-    rfl
 
 theorem Good.keeps {s t : State p} (ok : Good g s i) (k : Keeps g i s t) : Good g t i := by
   obtain ⟨_, ck, bytes, ready⟩ := ok
@@ -113,18 +169,11 @@ theorem Good.keeps {s t : State p} (ok : Good g s i) (k : Keeps g i s t) : Good 
   rw [k.control] at more
   exact ⟨k.live (ready more).1, by rw [k.pc]; exact (ready more).2⟩
 
-def shared (p : Platform) (i : CpuId) (g : Table) (concrete : Bool) :
-    MachineSemantics (platform p) where
-  step s l t := (machine p i g concrete).step s l t ∨ Keeps g i s t
+def shared (p : Platform) (i : CpuId) (g : Table) (concrete : Bool) :=
+  mix (machine p i g concrete) (Keeps g i)
 
-def sharedSimulation (p : Platform) (i : CpuId) (g : Table) :
-    ForwardSim (shared p i g true) (shared p i g false) some where
-  rel s t := Good g s i ∧ s = t
-  sim := by
-    rintro s l t _ ⟨ok, rfl⟩ (own | env)
-    · obtain ⟨next, _, _, lifted⟩ := advance ok own
-      exact ⟨t, Steps.single (.inl lifted), next, rfl⟩
-    · exact ⟨t, Steps.single (.inr env), ok.keeps env, rfl⟩
+def sharedSimulation (p : Platform) (i : CpuId) (g : Table) :=
+  ((rule p i g).rely (R := Keeps g i) (fun _ _ h => h.keeps)).simulation
 
 /-- The guarantee applies to the selected CPU, never to outside stores.
 Every finite mixed trace lifts to the graph with the same final state. -/
@@ -136,8 +185,7 @@ def Interleaved (g : Table) (s : State p) (i : CpuId) : Prop :=
 
 theorem Good.interleaved {s : State p} (ok : Good g s i) : Interleaved g s i := by
   intro tr t path
-  obtain ⟨_, graph, good, rfl⟩ := (sharedSimulation p i g).sound_steps path
-    (s₂ := s) ⟨ok, rfl⟩
+  obtain ⟨graph, good⟩ := ((rule p i g).rely (R := Keeps g i) (fun _ _ h => h.keeps)).replay ok path
   exact ⟨graph, verified good, progress good⟩
 
 /-- Start with the loaded virtual image, including data and stack aliases.

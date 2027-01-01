@@ -1,3 +1,4 @@
+import Solver.Machine.Interrupt
 import Solver.Core.Cpu
 import Solver.Isa.Arm
 
@@ -73,5 +74,24 @@ theorem delivery_unmasked (valid : CpuId → CpuState (platform p) → Op → Pr
     deliverable c.arch = true := by
   obtain ⟨op, _, h⟩ := step
   cases op <;> simp_all
+
+/-- EL1 IRQ entry uses DAIF.I and has no STI-style inhibition. The platform
+must preserve ELR and SPSR across nested exceptions and validate ERET. -/
+def irqPorts (n : Nat) (vector : Nat → State → BitVec 64) : Interrupt.Ports (platform p) where
+  cpuCount := n
+  enabled c := deliverable c.arch
+  shadow _ := false
+  enter v c := { c with arch := enter c.arch (vector v c.arch) }
+  resume _ c := { c with arch := eret c.arch }
+
+theorem irq_roundtrip (n : Nat) (vector : Nat → State → BitVec 64)
+    (c : CpuState (Interrupt.platform (platform p))) (v : Nat) :
+    let q := irqPorts (p := p) n vector
+    let t := q.enter v c
+    let u := q.resume v t
+    q.enabled t = false ∧ (u.arch : State).status = (c.arch : State).status ∧
+      read_pc (u.arch : State).isa = read_pc (c.arch : State).isa ∧ u.control = c.control := by
+  obtain ⟨mask, status, pc⟩ := enter_return c.arch (vector v c.arch)
+  exact ⟨mask, status, pc, rfl⟩
 
 end Solver.Machine.Arch.Arm

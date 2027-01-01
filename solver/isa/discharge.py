@@ -5,9 +5,9 @@ Each distinct canonical instruction is assembled once. On x86 we check the
 disassembly round trip and give Lean a post-decode Instr, trusting LLVM and
 the operand translation. System transfers use a separate ring-zero interface
 with explicit platform obligations. On AArch64 Lean decodes the little-endian
-word. Each certificate checks a concrete execution plus an equation on all
-running x86 states (GPRs, memory, RIP and stop status) or ARM progress
-for any error-free state fetching that word.
+word. Certificates check effects on running x86 states or ARM progress for
+any error-free state fetching the word. Platform transfers can require
+additional readiness, response and fault premises.
 Neither compiler allocation, relocations, concurrent atomicity nor a C-level
 contract follows from these checks. Unsupported sites stay in PrivAsmTCB.
 
@@ -49,6 +49,7 @@ class Case:
     law: str = ""
     reason: str = ""     # encoded but outside the ISA semantics
     kind: str = ""
+    lengths: tuple[int, ...] = ()
 
 
 class Unsupported(ValueError):
@@ -426,10 +427,94 @@ def cpuid_case(site):
     return Case("x86_64", "cpuid", kind="cpuid")
 
 
+def counter_paths(site, text):
+    """Check complete counter paths and the shared fixed-register interface."""
+    sections = [templates.operations(s) for s in templates.split_sections(text)]
+    # A replacement may change ECX only with an explicit clobber. A PMC
+    # selector is an input, so it must not be shared with that clobber.
+    pmc = sections == [["rdpmc"]]
+    clobbers = site["clobbers"]
+    require(site["flags"] == ["sideeffect"] and site.get("result"))
+    require(re.fullmatch(r"\{\s*i(32|64),\s*i\1\s*\}", site["signature"]))
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr", "ecx", "rcx"})
+    constraints = "={ax},={dx}"
+    if pmc:
+        require(not {"ecx", "rcx"}.intersection(clobbers))
+        require(len(site["operands"]) == 1 and re.fullmatch(r"i32 .+", site["operands"][0]))
+        constraints += ",{cx}"
+    else:
+        require(not site["operands"])
+    require(site["constraints"] == constraints + "".join(",~{" + c + "}" for c in clobbers))
+    paths = []
+    for ops in sections:
+        require(pmc or ops in (["rdtsc"], ["rdtscp"], ["lfence", "rdtsc"]))
+        if ops[-1] == "rdtscp":
+            require({"ecx", "rcx"}.intersection(clobbers))
+        case = Case("x86_64", "\n".join(ops), ops[-1], kind="counter")
+        edge = dict(platform="rdpmc" if pmc else "timestamp", response="external",
+                    exception_delivery="external", compiler_barrier="memory" in clobbers,
+                    operations=ops, ordering="external")
+        if len(sections) > 1:
+            edge["selection"] = "external"
+        paths.append(([case], edge))
+    return paths
+
+
+def msr_status_case(site, body):
+    """Successful transfer and status clear, with a separate fault exit."""
+    pair = re.fullmatch(
+        r"(?:\d+:\s*)?(rdmsr|wrmsr)\s*(?:;|\n)\s*xorl?\s+\$0,\s*\$0"
+        r"(?:\s*\n\s*\d+:)?(?:\s*\n\s*(\.pushsection\s+.*))?", body, re.S)
+    if not pair:
+        return None
+    require(not pair[2] or templates.integer_table(pair[2]))
+    require(site["flags"] == ["sideeffect"] and site["result"])
+    clobbers = site["clobbers"]
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
+    require("flags" in clobbers or "cc" in clobbers)
+    if pair[1] == "rdmsr":
+        constraints, nargs, reg = "=r,={ax},={dx},{cx}", 1, "%esi"
+        require(site["signature"] in ("{ i32, i32, i32 }", "{ i32, i64, i64 }"))
+    else:
+        constraints, nargs, reg = "={ax},{cx},0,{dx}", 3, "%eax"
+        require(site["signature"] == "i32")
+    require(site["constraints"] == constraints + "".join(",~{" + c + "}" for c in clobbers))
+    require(len(site["operands"]) == nargs and
+            all(re.fullmatch(r"i32 .+", arg) for arg in site["operands"]))
+    direction = ".read" if pair[1] == "rdmsr" else ".write"
+    return Case("x86_64", f"{pair[1]}\nxorl {reg}, {reg}", direction, kind="msrStatus")
+
+
+def debug_case(site, body):
+    """Long-mode register transfers only. DR4/5 depend on CR4.DE."""
+    read = re.fullmatch(r"movq?\s+%d[br]([0-367]),\s*\$0", body)
+    write = re.fullmatch(r"movq?\s+\$0,\s*%d[br]([0-367])", body)
+    if not (read or write):
+        return None
+    clobbers = site["clobbers"]
+    require(len(clobbers) == len(set(clobbers)))
+    require(set(clobbers) <= {"flags", "cc", "dirflag", "fpsr", "memory"})
+    require("flags" in clobbers or "cc" in clobbers)
+    require(site["constraints"] == ("=r" if read else "r") +
+            "".join(",~{" + c + "}" for c in clobbers))
+    if read:
+        require(site["flags"] in ([], ["sideeffect"]))
+        require(site["signature"] == "i64" and site["result"] and not site["operands"])
+        return Case("x86_64", f"movq %dr{read[1]}, %rcx", f"(.read .dr{read[1]})", kind="readDR")
+    require(site["flags"] == ["sideeffect"])
+    require(site["signature"] == "void" and site["result"] is None)
+    require(len(site["operands"]) == 1 and re.fullmatch(r"i64 .+", site["operands"][0]))
+    return Case("x86_64", f"movq %rcx, %dr{write[1]}", f"(.write .dr{write[1]})", kind="writeDR")
+
+
 def privilege_case(site, text):
     """Successful long-mode paths, with explicit register and clobber checks."""
     # An AT&T comment consumes the rest of its line. Never discard directives.
     body = re.sub(r"#[^\n]*", "", text).strip()
+    if status := msr_status_case(site, body):
+        return status
+    if debug := debug_case(site, body):
+        return debug
     if body == "cpuid":
         return cpuid_case(site)
     if match := re.fullmatch(r"([ls])([gi]dt)q?\s+\$0", body):
@@ -447,18 +532,35 @@ def privilege_case(site, text):
     save = re.fullmatch(r"pushfq?(?:\s*;\s*|\s*\n\s*)popq?\s+\$0", body)
     invalidate = re.fullmatch(r"invlpg\s+\(\$0\)", body)
     port = port_case(site, body)
-    if not (save or invalidate or port or body == "swapgs"):
+    halt = re.fullmatch(r"(sti(?:\s*;\s*|\s*\n\s*))?hlt", body)
+    if not (save or invalidate or port or halt or body in ("swapgs", "rdpkru", "wrpkru")):
         return None
     clobbers = site["clobbers"]
     require(site["flags"] == ["sideeffect"])
     require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
     if port:
         return port
-    require("memory" in clobbers)
-    if body == "swapgs":
+    if body in ("rdpkru", "wrpkru"):
+        reading = body == "rdpkru"
+        expected = "={ax},={dx},{cx}" if reading else "{ax},{cx},{dx}"
+        require(site["constraints"] == expected + "".join(",~{" + c + "}" for c in clobbers))
+        args = site["operands"]
+        if reading:
+            require(site["signature"] == "{ i32, i32 }" and site["result"] and args == ["i32 0"])
+        else:
+            require(site["signature"] == "void" and site["result"] is None)
+            require(len(args) == 3 and args[1:] == ["i32 0", "i32 0"])
+            value = re.fullmatch(r"i32 (?:%[-a-zA-Z$._0-9]+|(-?[0-9]+))", args[0])
+            require(value and (value[1] is None or -(2**31) <= int(value[1]) < 2**32))
+        return Case("x86_64", body, "." + body, kind=body)
+    if not halt:
+        require("memory" in clobbers)
+    if halt or body == "swapgs":
         require(site["signature"] == "void" and site["result"] is None and not site["operands"])
         require(site["constraints"] == ",".join("~{" + c + "}" for c in clobbers))
-        return Case("x86_64", body, kind="swapgs")
+        if halt and halt[1]:
+            return Case("x86_64", "sti\nhlt", kind="stiHlt")
+        return Case("x86_64", body, kind=body)
     require(site["constraints"] == ("=r" if save else "r") +
             "".join(",~{" + c + "}" for c in clobbers))
     if save:
@@ -622,15 +724,112 @@ def repeat_store(site, suffix):
                           fault_gate="external", interrupt_interleaving="external"))]
 
 
+def compare_case(site, text):
+    """Two register instructions with explicit ties and independent widths."""
+    match = re.fullmatch(
+        r"cmp\s+\$(\d+),\s*\$(\d+)\s*(?:;|\n)\s*(cmove|cmova|sbb)\s+\$(\d+),\s*\$0", text)
+    if not match:
+        return None
+    right, left, op, src = match.groups()
+    right, left, src = int(right), int(left), int(src)
+    clobbers = site["clobbers"]
+    require(set(clobbers) <= {"cc", "flags", "dirflag", "fpsr", "memory"})
+    require("cc" in clobbers or "flags" in clobbers)
+    require(site["result"] and site["signature"] in ("ptr", "i64"))
+    args = templates.inputs(site)
+    constraints = site["constraints"].split(",")
+    cs = constraints[:1 + len(args)]
+    require(cs[0] == "=r" and constraints[len(cs):] == ["~{" + c + "}" for c in clobbers])
+    require(all(re.fullmatch(r"(?:i32|i64|ptr)\s+.+", a) for a in args.values()))
+    types = {i: a.split()[0] for i, a in args.items()}
+    # Materialize register-or-immediate inputs in distinct canonical GPRs.
+    # A tied input supplies the previous destination value to CMOV.
+    if op == "sbb":
+        require(src == 0 and left != 0 and cs[-1] != "0" and site["signature"] == "i64")
+        require(set(args) == {left, right})
+    else:
+        require(src != 0 and cs[-1] == "0" and types[len(cs)-1] == site["signature"])
+        require(set(args) == {left, right, src, len(cs)-1} - {0})
+        require(types[src] in ("i64", "ptr") and cs[src] == "r")
+    require(left != right and 0 < right < len(REGS) and left < len(REGS) and src < len(REGS))
+    require(cs[right] in ("r", "ir", "re") and (left == 0 or cs[left] == "r"))
+    narrow = types[right] == "i32"
+    require((types.get(left, site["signature"]) == "i32") == narrow)
+    suffix, size = ("l", ".d") if narrow else ("q", ".q")
+    lhs, rhs = (register(REGS[i], suffix, i + 3) for i in (left, right))
+    source = register(REGS[src], "q", src + 3)
+    if op == "sbb":
+        consumer = ".mask"
+        value = (1 << 64) - 1 if lhs.value < rhs.value else 0
+    else:
+        consumer = f"(.move .{op[4:]} .{source.reg})"
+        take = lhs.value == rhs.value if op == "cmove" else lhs.value > rhs.value
+        value = source.value if take else 3
+    lengths = (2 if narrow else 3, 3 if op == "sbb" else 4)
+    asm = f"cmp{suffix} {rhs.text}, {lhs.text}\n{op}q {source.text}, %rcx"
+    code = f"⟨{size}, .{lhs.reg}, .{rhs.reg}, .rcx, {consumer}, {lengths[0]}, {lengths[1]}⟩"
+    return Case("x86_64", asm, code, f"t.regs.get .rcx = {value}", kind="compare", lengths=lengths)
+
+
+def fault_move(site, record):
+    op, section, target, tag = record
+    labels = templates.branch_targets(site)
+    require(site["flags"] == ["sideeffect"] and len(labels) == 1 and target in labels)
+    fall, fixup = site["successors"]
+    require(fall != fixup)
+    mov = re.fullmatch(r"mov([bwlq])\s+\$([01])\s*,\s*\$([01])", op)
+    require(mov and mov[2] != mov[3])
+    suffix, load = mov[1], mov[2] == "1"
+    width = SIZES[suffix]
+    clobbers = site["clobbers"]
+    require(len(set(clobbers)) == len(clobbers))
+    require(set(clobbers) <= {"memory", "dirflag", "fpsr", "flags", "cc"})
+    reg = "q" if suffix == "b" else "r"
+    first = ("=" if load else "e" if width == 64 else "i") + reg
+    require(site["constraints"].split(",") ==
+            [first, "*m", "!i"] + ["~{" + c + "}" for c in clobbers])
+    args = templates.inputs(site)
+    require(re.fullmatch(r"ptr (?:nonnull )?elementtype\([^)]+\) %[-a-zA-Z$._0-9]+", args[1]))
+    if load:
+        require(site["signature"] == f"i{width}" and site.get("result"))
+    else:
+        require(site["signature"] == "void" and site.get("result") is None)
+        value = re.fullmatch(rf"i{width} (?:%[-a-zA-Z$._0-9]+|(-?\d+))", args[0])
+        require((value and (value[1] is None or -(1 << (width-1)) <= int(value[1]) < 1 << width))
+                or (width == 64 and re.fullmatch(r"ptr (?:null|%[-a-zA-Z$._0-9]+)", args[0])))
+    direction = "load" if load else "store"
+    size = "d" if suffix == "l" else suffix
+    mov = x86(site, op)
+    case = Case(mov.arch, mov.asm, f"⟨.{direction}, .{size}⟩", mov.post, kind="faultMove")
+    return [([case], dict(platform="faultMove", access=direction, width_bytes=width // 8,
+                          successors=[fall, fixup], fallthrough=fall, fixup=labels[target],
+                          section=section, tag=tag, permissions="external", recovery="external",
+                          compiler_barrier="memory" in clobbers))]
+
+
 def project(site, reason):
     """Return complete instruction paths and outstanding control obligations."""
     if (site["triple"].partition("-")[0] != "x86_64"
             or set(site["flags"]) - {"sideeffect", "alignstack"}):
         return None
     text = asm_text(site).strip()
+    if not (site["callbr"] or site.get("successors")) and re.search(
+            r"(?:^|[;:\n])\s*(?:rdtscp?|rdpmc)\b", re.sub(r"#[^\n]*", "", text)):
+        return counter_paths(site, text)
     if not (site["callbr"] or site.get("successors")) and (special := privilege_case(site, text)):
         edge = dict(platform=special.kind, exception_delivery="external",
                     compiler_barrier="memory" in site["clobbers"])
+        if special.kind in ("hlt", "stiHlt"):
+            edge["wake"] = "external"
+        if special.kind in ("rdpkru", "wrpkru"):
+            edge.update(requires="CR4.PKE", register_binding="external")
+        if special.kind == "msrStatus":
+            edge.update(access="external", fault="GP(0)", exception_fixup="external",
+                        status="zero_on_success")
+        if special.kind in ("readDR", "writeDR"):
+            edge.update(privilege="ring0", general_detect="clear", status_flags="undefined")
+            if special.kind == "writeDR" and special.asm.endswith(("%dr6", "%dr7")):
+                edge["write_readback"] = "external"
         if special.kind == "descriptor":
             edge.update(platform=special.asm[:4], operand_bytes=10, access="external",
                         memory_view="virtual", address_binding="external")
@@ -641,10 +840,15 @@ def project(site, reason):
             edge["device_spec"] = "external"
         return [([special], edge)]
     if site["callbr"] or site.get("successors"):
+        if record := templates.relative_fixup(text):
+            return fault_move(site, record)
         paths = templates.branch_paths(site, text)
         return [([transfer(op) for op in ops], dict(local_target=targets[0])
                  if isinstance(targets[0], int) else dict(successors=targets))
                 for ops, targets in paths]
+    if pair := compare_case(site, text):
+        return [([pair], dict(fallthrough=True, compiler_barrier="memory" in site["clobbers"],
+                              register_binding="external"))]
     if repeat := re.fullmatch(r"rep\s+stos([bwlq])", text):
         return repeat_store(site, repeat[1])
     if re.search(r"\b(?:stac|clac)\b", re.sub(r"#[^\n]*", "", text)):
@@ -708,8 +912,18 @@ def project(site, reason):
 
 def encode(case, mc):
     """Round-trip each instruction separately. Reject fixups and extra rows."""
-    if case.kind == "saveFlags":
-        require(case.asm == "pushfq\npopq %rcx")
+    if case.kind == "compare":
+        parts = [encode(Case(case.arch, op), mc) for op in case.asm.splitlines()]
+        require(tuple(map(len, parts)) == case.lengths, "unexpected instruction boundaries")
+        return b"".join(parts)
+    if case.kind in ("saveFlags", "stiHlt", "counter", "msrStatus"):
+        if case.kind == "counter":
+            require(case.op in ("rdtsc", "rdtscp", "rdpmc"))
+            require(case.asm == case.op or case.asm == "lfence\nrdtsc" and case.op == "rdtsc")
+        elif case.kind == "msrStatus":
+            require(case.asm in ("rdmsr\nxorl %esi, %esi", "wrmsr\nxorl %eax, %eax"))
+        else:
+            require(case.asm == ("sti\nhlt" if case.kind == "stiHlt" else "pushfq\npopq %rcx"))
         return b"".join(encode(Case(case.arch, op), mc) for op in case.asm.splitlines())
     cmd = [mc, "-triple=" + case.arch]
     if case.reason == "lse":
@@ -748,13 +962,7 @@ def encode(case, mc):
     return data
 
 
-PRELUDE = """import Solver.Isa.Serialization
-import Solver.Isa.Descriptor
-import Solver.Isa.RepeatStore
-import Klean.Isa.X86
-import Klean.Isa.Arm
-import Solver.Isa.Transfer
-import Solver.Isa.System
+PRELUDE = """import Klean.Isa
 import Klean.AxiomGate
 
 open X86
@@ -844,9 +1052,49 @@ theorem {name} : let t := X86.step {name}Instr (initial 0)
 """
 
 
+# Namespace and operation type for effects parameterized by a canonical
+# encoding. The kernel checks the bytes before instantiating each theorem.
+ENCODED_EFFECTS = {
+    "counter": ("Solver.Isa.Counter", "Code"),
+    "msrStatus": ("Solver.Isa.MsrStatus", "Direction"),
+    "readDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
+    "writeDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
+    "faultMove": ("Solver.Isa.FaultMove", "Move"),
+    "rdpkru": ("Solver.Isa.ProtectionKey", "Solver.Machine.Arch.X86.ProtectionKey.Instruction"),
+    "wrpkru": ("Solver.Isa.ProtectionKey", "Solver.Machine.Arch.X86.ProtectionKey.Instruction"),
+}
+
+
 def privilege_certificate(case, data, name):
+    encoded = ", ".join(f"0x{b:02x}" for b in data)
+    if case.kind in ("hlt", "stiHlt"):
+        enable = case.kind == "stiHlt"
+        require(data == bytes.fromhex("fbf4" if enable else "f4"), "unexpected halt sequence")
+        flag = str(enable).lower()
+        return f"""
+theorem {name} : ([{encoded}] : List (BitVec 8)) =
+    (if {flag} then [0xfb, 0xf4] else [0xf4]) := by decide +kernel
+theorem {name}Effect : Solver.Isa.HaltEffect {flag} [{encoded}] :=
+  Solver.Isa.halt_effect _ {name}
+"""
+    if case.kind in ENCODED_EFFECTS:
+        namespace, ty = ENCODED_EFFECTS[case.kind]
+        op = case.op
+        if case.kind == "counter":
+            fenced = str(case.asm.startswith("lfence\n")).lower()
+            op = f"⟨.{op}, {fenced}⟩"
+        if case.kind in ("rdpkru", "wrpkru"):
+            encoding = f"Solver.Machine.Arch.X86.ProtectionKey.decode [{encoded}] = some {name}Op"
+        else:
+            encoding = f"{name}Op.bytes = [{encoded}]"
+        return f"""
+open {namespace} in
+def {name}Op : {ty} := {op}
+theorem {name} : {encoding} := by decide +kernel
+theorem {name}Effect : {namespace}.Effect {name}Op [{encoded}] :=
+  {namespace}.effect _ {name}
+"""
     if case.kind == "accessFlag":
-        encoded = ", ".join(f"0x{b:02x}" for b in data)
         value = {"stac": "true", "clac": "false"}[case.asm]
         before = 512 if value == "true" else 512 | (1 << 18)
         return f"""
@@ -860,7 +1108,6 @@ theorem {name} :
     (flags b)[18] = {value} ∧ b.isa.rip = 3 ∧ deliverable b = true := by decide +kernel
 """
     if case.kind == "descriptor":
-        encoded = ", ".join(f"0x{b:02x}" for b in data)
         table = case.asm[1:4]
         check = (f"b.tables .{table} = ⟨0x1234, 0xffff800000001234⟩" if case.asm.startswith("l")
                  else f"read b.core.isa.mem 0 = a.tables .{table}")
@@ -878,7 +1125,6 @@ theorem {name} :
   by decide +kernel
 """
     if case.kind == "cpuid":
-        encoded = ", ".join(f"0x{b:02x}" for b in data)
         return f"""
 open Solver.Isa.Serialization in
 theorem {name}Effect : CpuidEffect [{encoded}] :=
@@ -895,7 +1141,6 @@ theorem {name} :
     b.isa.rip = 2 ∧ b.shadow = false ∧ irqEnabled b = true := by decide +kernel
 """
     if case.kind == "portIO":
-        encoded = ", ".join(f"0x{b:02x}" for b in data)
         mnemonic, operands = case.asm.split(" ", 1)
         width = SIZES[mnemonic[-1]] // 8
         port = 4 if "%dx" in operands else int(re.search(r"\$(\d+)", operands)[1])
@@ -972,6 +1217,8 @@ theorem {name} :
 
 
 MACHINE_LEMMAS = {"descriptor": "Solver.Isa.Descriptor.effect",
+                  "hlt": "Solver.Isa.halt_effect", "stiHlt": "Solver.Isa.halt_effect",
+                  **{kind: ns + ".effect" for kind, (ns, _) in ENCODED_EFFECTS.items()},
                   "accessFlag": "Solver.Isa.access_effect",
                   "cpuid": "Solver.Isa.Serialization.cpuid_effect",
                   "saveFlags": "Solver.Isa.saveFlags_steps", "invlpg": "Solver.Isa.invalidate_step",
@@ -979,6 +1226,15 @@ MACHINE_LEMMAS = {"descriptor": "Solver.Isa.Descriptor.effect",
 
 
 def certificate(case, data, name):
+    if case.kind == "compare":
+        return f"""
+def {name}Code : Solver.Isa.Compare.Code := {case.op}
+theorem {name}Effect : {name}Code.Effect :=
+  {name}Code.effect (by decide +kernel)
+theorem {name} :
+    let t := X86.run [{name}Code.first, {name}Code.last] (initial 0)
+    t.stopped = false ∧ t.rip = {len(data)} ∧ {case.post} := by decide +kernel
+"""
     if case.kind in MACHINE_LEMMAS:
         return privilege_certificate(case, data, name)
     if case.arch == "x86_64":
@@ -1124,7 +1380,7 @@ def discharge(sites, work, mc, mapping=None):
                 category = "emptyRegister"
             else:
                 category = "x86lean"
-                group = next((k for k in ("hint", "trap", "repeatStore") if k in kinds), case)
+                group = next((k for k in ("hint", "trap", "repeatStore", "compare") if k in kinds), case)
                 x86_groups[group] += 1
         elif isinstance(case, Case):
             name = cases.setdefault(case, f"insn{len(cases)}")
@@ -1173,6 +1429,9 @@ def discharge(sites, work, mc, mapping=None):
         record = {"sites": uses[name], "asm": case.asm, "arch": case.arch, "bytes": data.hex()}
         if case.arch == "aarch64":
             record["word"] = f"0x{int.from_bytes(data, 'little'):08x}"
+        elif case.kind == "compare":
+            record.update(interface=case.op, lengths=case.lengths,
+                          machine_lemma="Solver.Isa.Compare.Code.effect")
         elif case.kind in MACHINE_LEMMAS:
             record["interface"] = case.kind
             record["machine_lemma"] = MACHINE_LEMMAS[case.kind]

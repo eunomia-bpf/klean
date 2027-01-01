@@ -15,24 +15,24 @@
     "sites": 22069,
     "emptyMemoryClobber": 4427,
     "emptyRegister": 75,
-    "x86lean": 14571,
+    "x86lean": 14677,
     "LNSym": 0,
-    "x86System": 2137,
-    "PrivAsmTCB": 859
+    "x86System": 2443,
+    "PrivAsmTCB": 447
   },
   "through_first_callbr": {
     "sites": 20436,
     "emptyMemoryClobber": 4194,
     "emptyRegister": 70,
-    "x86lean": 13643,
+    "x86lean": 13747,
     "LNSym": 0,
-    "x86System": 1900,
-    "PrivAsmTCB": 629
+    "x86System": 2090,
+    "PrivAsmTCB": 335
   },
   "functions": {
     "with_sites": 5457,
-    "with_residual": 421,
-    "all_sites_discharged": 5036
+    "with_residual": 234,
+    "all_sites_discharged": 5223
   },
   "targets": {
     "i386-unknown-linux-code16": 66,
@@ -43,6 +43,7 @@
     "hint": 264,
     "callbr": 563,
     "gs": 5766,
+    "compare": 106,
     "lock": 3453,
     "alternatives": 249,
     "trap": 504,
@@ -53,55 +54,63 @@
   "coverage": {
     "property": "canonical sequential instruction effect",
     "Extracted": 22069,
-    "LocallyCertified": 21210,
+    "LocallyCertified": 21622,
     "ConditionallyMachineVerified": 0,
     "ClosedForProperty": 0
   },
   "residual_debt": {
-    "IsaContractDebt": 471,
-    "MissingInterruptSemantics": 16,
-    "MissingPrivilegeSemantics": 121,
+    "IsaContractDebt": 305,
+    "MissingPrivilegeSemantics": 15,
     "MissingDeviceSemantics": 11,
-    "ControlFlowLiftingDebt": 240
+    "MissingInterruptSemantics": 8,
+    "ControlFlowLiftingDebt": 108
   },
   "MissingBinaryBinding": 22069,
   "platform_obligations": {
     "cpuid": 125,
     "control-register": 52,
+    "hlt": 7,
     "lidt": 10,
     "portIO": 338,
     "lgdt": 7,
     "sti": 373,
     "cli": 299,
+    "timestamp": 62,
     "rdmsr": 191,
     "wrmsr": 275,
     "saveFlags": 274,
+    "rdpmc": 5,
+    "msrStatus": 65,
     "stac": 74,
+    "faultMove": 100,
     "clac": 101,
+    "wrpkru": 7,
     "sgdt": 5,
+    "writeDR": 31,
     "invlpg": 6,
+    "rdpkru": 18,
+    "readDR": 10,
+    "stiHlt": 1,
     "swapgs": 4,
     "sidt": 1,
     "cmpxchg16b": 2
   },
   "tcb_reasons": {
     "target": 66,
-    "unsupported": 384,
-    "implicit-width": 57,
+    "unsupported": 211,
+    "implicit-width": 16,
     "operands": 64,
-    "alternatives": 110,
-    "rdmsr": 38,
-    "wrmsr": 27,
-    "callbr": 109,
-    "sti": 2,
+    "alternatives": 78,
+    "sti": 1,
+    "callbr": 9,
     "empty-other": 2
   },
-  "certificates": 175,
+  "certificates": 209,
   "residual_comparison": {
-    "previous": 884,
-    "current": 859,
-    "removed": 25,
-    "base": "8584827"
+    "previous": 859,
+    "current": 447,
+    "removed": 412,
+    "base": "51c6c33"
   },
   "callee_obligations": {
     "edges": 1631,

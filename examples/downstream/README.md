@@ -23,4 +23,8 @@ declared compiler barrier. The WRMSR trace checks the canonical bytes and
 the update to GS_BASE, including the segment base used by the instruction
 interpreter. The IDT bound rules out successful delivery
 when even the last byte of a gate is out of range. The repeated store trace excludes
-a compiler fence while RCX is nonzero. AxiomGate audits all fifteen results.
+a compiler fence while RCX is nonzero.
+The interrupt and instruction sequence proofs cover AArch64 fetch,
+masked HLT, protection keys, counter reads, refused MSR transfers and
+debug register writes. A denied byte prevents a partial scalar store.
+AxiomGate audits all 24 results.

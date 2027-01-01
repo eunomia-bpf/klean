@@ -73,15 +73,28 @@ and, where applicable, a key in the report's `instructions` table.
 using sorted keys and compact JSON. The replay also accepts a nested
 `Asm.Key` with `source`, `function` and `site`, normalizing to the flat
 layout for this digest. Each distinct canonical instruction is assembled
-once. Lean checks shards of up to 32 instructions. AxiomGate checks both
-the general effect theorem and a concrete execution. Omit `--lean-dir`
+once. Lean checks shards of up to 32 instructions. AxiomGate checks the
+general effect theorem together with its encoding proof or concrete replay. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `8584827`.
-The 175 distinct certificates cover 21,210 local sites (96.11%).
-The remaining 859 sites include control-flow, ISA, privilege, interrupt
-and device gaps. All 22,069 sites still lack binary binding. The two
-machine verification tiers remain at zero for this artifact.
+The aggregate compares the same ordered 22,069 sites with `51c6c33`.
+The 209 distinct certificates cover 21,622 local sites (97.97%).
+Of the 447 remaining sites, 305 lack ISA contracts, 108 need control-flow
+lifting, 15 need privilege semantics, eight need interrupt semantics and
+11 need device semantics. All 22,069 sites still lack binary binding.
+The two machine verification tiers remain at zero for this artifact.
+
+The following seven groups account for all 412 newly covered sites.
+
+| Instruction family | Sites | Checked effect and remaining obligations |
+| --- | ---: | --- |
+| HLT and STI followed by HLT | 8 | A selected maskable request waits through the STI shadow when IF was clear. Other wake sources and arbitration remain external. |
+| CMP followed by CMOV or SBB | 106 | Separate retirements preserve the comparison flags across immediate interrupt return with an intact frame. Operand allocation and arbitrary handlers require evidence. |
+| RDPKRU and WRPKRU | 25 | Register checks and cached permission faults use the supplied page key. Feature availability and extended state restore remain external. |
+| Timestamp and performance counters | 67 | Each path checks register updates and any LFENCE retirement. The platform supplies responses, selector validity, ordering and patch selection. |
+| MSR transfer and status clear | 65 | Success retires XOR. A refused transfer enters the general protection gate at the original PC. Access policy, other MSR side effects and handler recovery remain external. |
+| Debug register transfers | 41 | General detect blocks successful transfers. DR6 and DR7 write policies, debug exceptions and breakpoint matching remain external. |
+| Faultable scalar MOV | 100 | A denied byte prevents a partial store. Retry and fixup use distinct return traces. Translation, handler frames and binding the fixup table to linked code remain external. |
 
 The 25 standalone `REP STOS` sites use a separate step per element.
 A zero count advances RIP and emits the requested compiler barrier.

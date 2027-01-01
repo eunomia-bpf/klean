@@ -72,6 +72,9 @@ def restore (a : State) (v : Val) : State :=
 
 def irqEnabled (a : State) : Bool := a.systemFlags[9]
 
+theorem flags_if (a : State) : (flags a)[9] = irqEnabled a := by
+  simp [flags, irqEnabled, bit, apply_ite (fun x : Val => x[9])]
+
 def deliverable (a : State) : Bool := irqEnabled a && !a.shadow
 
 def cli (a : State) : State :=
@@ -168,6 +171,20 @@ def pageFault (a : State) (g : Gate) (va : VirtAddr) (code : Val) : State :=
 /-- The handler has removed any error word and validated the return frame. -/
 def iretq (a : State) (f : Frame) (rest : List Frame) : State :=
   restore { a with mode := f.mode, frames := rest, isa := (a.isa.setReg .q .rsp f.rsp).setRip f.rip } f.flags
+
+/-- With the saved frame intact, even the incoming arithmetic flags and
+stack register survive gate entry and immediate return. This concerns the
+abstract frame. Actual handler instructions need their own frame proof. -/
+theorem iretq_enter_isa (a : State) (g : Gate) (v : Nat) :
+    let f := Frame.mk a.mode a.isa.rip (a.isa.regs.get .rsp) (flags a) v none
+    (iretq (enter a g v none) f a.frames).isa = a.isa := by
+  have hr (r : Regs) : r.set .rsp (r.get .rsp) = r := rfl
+  cases h : g.mask <;>
+    simp [enter, h, iretq, cli, restore, Cpu.setFlags, Cpu.setRip, Cpu.setReg,
+      Value.writeView, hr, flags, bit, apply_ite (fun x : Val => x[0]),
+      apply_ite (fun x : Val => x[2]), apply_ite (fun x : Val => x[4]),
+      apply_ite (fun x : Val => x[6]), apply_ite (fun x : Val => x[7]),
+      apply_ite (fun x : Val => x[10]), apply_ite (fun x : Val => x[11])]
 
 theorem fault_frame (a : State) (g : Gate) (va : VirtAddr) (code : Val) :
     let b := pageFault a g va code

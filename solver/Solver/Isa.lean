@@ -8,6 +8,13 @@ import Solver.Isa.System
 import Solver.Isa.Refinement
 import Solver.Isa.Serialization
 import Solver.Isa.Descriptor
+import Solver.Isa.Interruptible
+import Solver.Isa.Compare
+import Solver.Isa.ProtectionKey
+import Solver.Isa.Counter
+import Solver.Isa.MsrStatus
+import Solver.Isa.Debug
+import Solver.Isa.FaultMove
 import Solver.Isa.RepeatStore
 
 /-!

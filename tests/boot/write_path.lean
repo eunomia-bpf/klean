@@ -1,5 +1,5 @@
 import Solver.EndToEnd.WritePath
-import Solver.EndToEnd.PostedReturn
+import Solver.EndToEnd.PostedRoundtrip
 
 namespace WritePathCheck
 open Solver.Core Solver.Machine Solver.Machine.Privilege Solver.EndToEnd Solver.EndToEnd.WritePath
@@ -13,7 +13,8 @@ def pages : PageTable := fun v =>
   else if v.addr < 0x2000 then some (v.addr - 0xb00)
   else some (v.addr - 0x1900)
 
-def space : Privilege.Space := ⟨pages, fun v => decide (0xffa ≤ v.addr ∧ v.addr < 0x1006)⟩
+-- The seven bytes immediately before the buffer hold the user stub.
+def space : Privilege.Space := ⟨pages, fun v => decide (0xff3 ≤ v.addr ∧ v.addr < 0x1006)⟩
 
 -- The supervisor frame which receives the copy.
 def priv : Region := fun a => decide (0x700 ≤ a ∧ a < 0x800)
@@ -44,12 +45,12 @@ theorem separate : Separate space (fun _ => none) priv := by
     rcases hit with h | h
     · exact h
     · cases h
-  have lo' : 0xffa ≤ v.addr.toNat := UInt64.le_iff_toNat_le.mp lo
+  have lo' : 0xff3 ≤ v.addr.toNat := UInt64.le_iff_toNat_le.mp lo
   have hi' : v.addr.toNat < 0x1006 := UInt64.lt_iff_toNat_lt.mp hi
-  have all : ∀ j < 12, ∀ b, pages ⟨(0xffa + j).toUInt64⟩ = some b → priv b = false := by
+  have all : ∀ j < 19, ∀ b, pages ⟨(0xff3 + j).toUInt64⟩ = some b → priv b = false := by
     decide +kernel
-  refine all (v.addr.toNat - 0xffa) (by omega) pa ?_
-  rw [show 0xffa + (v.addr.toNat - 0xffa) = v.addr.toNat by omega]
+  refine all (v.addr.toNat - 0xff3) (by omega) pa ?_
+  rw [show 0xff3 + (v.addr.toNat - 0xff3) = v.addr.toNat by omega]
   simpa using walk
 
 theorem buffers : Buffers space (fun _ => none) priv trap dst := by
@@ -98,10 +99,15 @@ private def caller : Arch.X86.State :=
 private def base : Platform :=
   ⟨.x86_64, .sequential, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit⟩
 
+private def stub : Solver.Binary.Chunks := [[0xba, 12, 0, 0, 0], [0x0f, 5]]
+
 private def handler : LinkedBlock.State base where
   cpus := fun _ => ⟨Arch.X86.syscall caller, [], fun a => warm ⟨a⟩, ()⟩
   memory := fun a =>
-    if a = 0x800 then 0x48 else if a = 0x801 then 0x0f else if a = 0x802 then 7 else memory a
+    if 0x8f3 ≤ a ∧ a < 0x8fa then
+      stub.flatten[a.toNat - 0x8f3]?.getD 0
+    else if a = 0x7fe then 0xeb
+    else if a = 0x800 then 0x48 else if a = 0x801 then 0x0f else if a = 0x802 then 7 else memory a
   memorySys := ()
   devices := fun _ => ()
   irq := ()
@@ -225,26 +231,50 @@ private def reported : LinkedBlock.State base :=
     let c := exitState.cpus i
     { c with arch := { c.arch with isa := { c.arch.isa with regs := c.arch.isa.regs.set .rax 2 } } } }
 
+-- MOV EDX, 12 replaces an initial zero count before SYSCALL. A short
+-- jump at LSTAR (VA 0x20fe) ends at the return site (VA 0x2100).
+private def moves : List Solver.Binary.Stub.Move := [⟨.d, .rdx, .imm 12, 5⟩]
+private def before : Arch.X86.State :=
+  { caller with isa := { caller.isa with rip := 0xff3, regs := caller.isa.regs.set .rdx 0 }
+                msrFile := fun | .lstar => 0x20fe | r => caller.msrFile r }
+
+private def entry : LinkedBlock.State base :=
+  { handler with cpus := fun _ => ⟨before, [[0xeb, 0]], fun _ => none, ()⟩ }
+
+private theorem bound : SyscallEntry.BoundText hole (TranslatedBlock.tlb entry 0)
+    entry.memory (Solver.Binary.layout 0xff3 stub) := by
+  intro x hx
+  change x ∈ [⟨0xff3, [0xba, 12, 0, 0, 0]⟩, ⟨0xff8, [0x0f, 5]⟩] at hx
+  simp only [List.mem_cons, List.not_mem_nil, or_false] at hx
+  rcases hx with rfl | rfl
+  · exact ⟨0x8f3, by unfold TranslatedBlock.Maps; decide +kernel, by decide +kernel⟩
+  · exact ⟨0x8f8, by unfold TranslatedBlock.Maps; decide +kernel, by decide +kernel⟩
+
+private theorem decoded : Solver.Binary.summarize 0xff3 stub = some (.entry moves) := by
+  have lifted : Solver.Binary.lift (Solver.Binary.layout 0xff3 stub) =
+      some (Solver.Binary.chain 0xff3 (Solver.Binary.Stub.entry moves)) := by decide +kernel
+  rw [Solver.Binary.summarize, lifted]
+  rfl
+
 example (cfg : Arch.X86.Config) (z : DMA.State base (ports.registerBank true).spec)
     (same : z.memory = short.ram) (empty : z.bus 0 = []) :
+    (∃ t h, Steps (SyscallEntry.stubMachine base hole (TranslatedBlock.tlb entry 0)
+        (Solver.Binary.layout 0xff3 stub)) entry [.tau, .vis (.syscallEnter 0 0)] t ∧
+      count (t.cpus 0).arch = 12 ∧
+      Steps (TranslatedBlock.machine base hole.kernel 0) t [.tau] h ∧ h.memory = initial.memory) ∧
     UserCopy.Recovery site.pc site.target 0x1000 ∧
     (∃ t, Steps (DMA.machine base (ports.registerBank true).spec) z chunks.flatten t ∧
       t.bus 0 = [] ∧ t.memory = short.ram ∧
       t.devices 0 = (data.take 2).foldl (PolledOutput.applyByte ports) (z.devices 0)) ∧
     ∃ u, (SyscallEntry.returnMachine base hole cfg 0).step reported (.vis (.syscallReturn 0)) u ∧
+      u.memory = short.ram ∧ (u.cpus 0).arch.isa.rip = 0xffa ∧
       ((u.cpus 0).arch.isa.regs.get .rax).toNat = 2 ∧
       prefixBytes hole (TranslatedBlock.tlb u 0) u.memory (u.cpus 0).arch
         ((u.cpus 0).arch.isa.regs.get .rax).toNat = some (data.take 2) := by
   have alias : CopyOut.Alias dst.table dst.permit dst.cache dst.base dst short.done := by
     refine ⟨by decide +kernel, fun j _ b hit => ⟨?_, rfl⟩⟩
     simpa [UserCopy.Window.resolve, UserCopy.Window.va, dst, guard] using hit
-  obtain ⟨_, recover, _, _, _, t, run, drained, ram, bank, leave⟩ :=
-    PostedReturn.execute initial 0 shortVerified holeSeparate shortBounds
-      (by unfold UserCopy.Protected; decide +kernel)
-      (by unfold UserCopy.Protected; decide +kernel)
-      ports 0 (by decide +kernel) dst chunks [108, 108, 111, 32] alias
-      (by decide +kernel) z same empty
-  have saved : Saved caller (reported.cpus 0).arch := by
+  have saved : Saved (Solver.Binary.Stub.shuffle moves before) (reported.cpus 0).arch := by
     intro r h
     cases r <;> first | rfl | contradiction
   have isolated : Separate hole (TranslatedBlock.tlb reported 0) priv := by
@@ -255,11 +285,21 @@ example (cfg : Arch.X86.Config) (z : DMA.State base (ports.registerBank true).sp
     split at cached
     · cases cached; decide +kernel
     · cases cached
-  obtain ⟨u, step, _, _, amount, _, read⟩ :=
-    leave cfg reported ram.symm saved (by decide +kernel) rfl rfl rfl (by decide +kernel)
-      0x800 0x8fa (by unfold TranslatedBlock.Maps; decide +kernel) (by decide +kernel)
+  obtain ⟨t, h, steps, _, _, _, amount, run, _, shared, _, recover, _, _, _,
+      f, u, dma, drained, ram, bank, step, resumed, _, pc, result, read⟩ :=
+    PostedRoundtrip.execute (s := entry) (i := 0) (a := before) (entry := 0x7fe)
+      rfl rfl rfl rfl decoded bound rfl (by decide +kernel)
+      (by unfold TranslatedBlock.Maps; decide +kernel) (by decide +kernel)
+      initial rfl shortVerified holeSeparate dst dst ports 0 (by decide +kernel)
+      chunks [108, 108, 111, 32] z empty cfg reported 0x800 0x8fa
+      ⟨shortBounds.srcFit, shortBounds.dstFit, shortBounds.owned, shortBounds.distinct⟩
+      (by unfold UserCopy.Protected; decide +kernel)
+      (by unfold UserCopy.Protected; decide +kernel) alias (by decide +kernel)
+      same rfl saved (by decide +kernel) rfl rfl rfl (by decide +kernel)
+      (by unfold TranslatedBlock.Maps; decide +kernel) (by decide +kernel)
       (by unfold TranslatedBlock.Maps; decide +kernel) isolated
       (by unfold SamePrefixMapping; decide +kernel)
-  exact ⟨recover _ (by decide +kernel), ⟨t, run, drained, ram, bank⟩, u, step, amount, read⟩
+  exact ⟨⟨t, h, steps, amount, run, shared⟩, recover _ (by decide +kernel),
+    ⟨f, dma, drained, ram, bank⟩, u, step, resumed.trans ram, pc, result, read⟩
 
 end WritePathCheck

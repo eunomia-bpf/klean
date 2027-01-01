@@ -129,6 +129,7 @@ import Solver.EndToEnd.PolledReturn
 import Solver.EndToEnd.PostedCopy
 import Solver.EndToEnd.PostedSplit
 import Solver.EndToEnd.PostedReturn
+import Solver.EndToEnd.PostedRoundtrip
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
@@ -1505,6 +1506,7 @@ open Lean
     ``Klean.Llvm.Reduced.Span.limit_sound,
     ``Klean.Llvm.Reduced.Span.signedLimit_sound,
     ``Klean.Llvm.Reduced.Span.unsignedSat_sound,
+    ``Klean.Llvm.Reduced.Span.signedSat_sound,
     ``Klean.Llvm.Reduced.scalarTransfer_sound,
     ``Klean.Llvm.Reduced.compareSpan_sound,
     ``Klean.Llvm.Reduced.truncateValue_sound,
@@ -1669,6 +1671,7 @@ run_meta do
     ``Solver.CallGraph.Budget.erasure,
     ``Solver.CallGraph.Budget.counted_iff,
     ``Solver.CallGraph.Budget.verified,
+    ``Solver.CallGraph.Budget.depthVerified,
     ``Solver.CallGraph.Budget.bound,
     ``Solver.CallGraph.Budget.discharge,
     ``Solver.CallGraph.Memory.Code.lookup_image,
@@ -1793,6 +1796,7 @@ run_meta do
     ``Solver.EndToEnd.PolledReturn.execute,
     ``Solver.EndToEnd.PostedReturn.prefix_take,
     ``Solver.EndToEnd.PostedReturn.execute,
+    ``Solver.EndToEnd.PostedRoundtrip.execute,
     ``Solver.EndToEnd.WritePath.roundtrip]
   let bad := Klean.badAxiomsOf (← getEnv) cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"

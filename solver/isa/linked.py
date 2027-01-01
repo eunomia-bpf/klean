@@ -434,7 +434,13 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
         prop = "Sequential data write footprints through return or direct jump"
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
-    _, symbols = pointers.inventory(raw, {})
+    extents = Counter(pc for pc, _ in ranges)
+    slots, symbols = pointers.inventory(raw, {} if bounds else extents)
+    destinations = defaultdict(list)
+    for addr, pc in sorted(slots.items()):
+        data = pointers.locate(loads, addr, 8)
+        if data and extents[pc] == 1 and int.from_bytes(raw[data[1]:data[1]+8], "little") == pc:
+            destinations[pc].append((addr, data[0]))
     audit = "range" if bounds else "store"
     proof = work / f"{stem}.lean"
     rows = []
@@ -460,11 +466,20 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
                 details = dict(stores=values)
                 if size < extent:
                     details["extent"] = extent
-            print(f"theorem {name} : Receipt binary image ⟨{table}, {slot}, {pc}, "
-                  f"{chunks}, {values}, {claim}⟩ := replay parsed ok{segment} mem{segment} "
-                  "(by decide +kernel)", file=out)
+            row = f"⟨{table}, {slot}, {pc}, {chunks}, {values}, {claim}⟩"
+            print(f"theorem {name} : Receipt binary image {row} := replay parsed "
+                  f"ok{segment} mem{segment} (by decide +kernel)", file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   f'throwError "{audit} audit failed"', file=out)
+            # Reuse the checked destination for every distinct slot, including aliases.
+            for addr, data_segment in destinations[pc]:
+                cert = f"dispatch{addr}"
+                print(f"theorem {cert} : SlotReceipt binary image {row} {addr} := "
+                      f"{name}.dispatch ok{data_segment} mem{data_segment} (by decide +kernel)",
+                      file=out)
+                print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{cert} do "
+                      'throwError "dispatch audit failed"', file=out)
+                details.setdefault("slots", []).append(dict(slot=hex(addr), theorem=cert))
             rows.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]),
                              table=table, symbol=slot, offset=off, widths=list(map(len, chunks)),
                              bytes=raw[off:off+size].hex(), theorem=name, residual=[], **details))
@@ -481,6 +496,14 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
         report["largest"] = max((r["steps"] for r in rows), default=0)
     else:
         report["store_widths"] = Counter(w for r in rows for w in r["stores"])
+        selected = [r for r in rows if "slots" in r]
+        count = sum(len(r["slots"]) for r in selected)
+        report["dispatch"] = dict(
+            property="Dynamic write footprint through RET or direct JMP from the loaded slot target",
+            unit="distinct aligned absolute slot matching a sized function entry",
+            tiers=dict(Extracted=len(slots), LocallyCertified=count,
+                       ConditionallyMachineVerified=count, ClosedForProperty=count),
+            targets=len(selected), prefix_targets=sum("extent" in r for r in selected))
     return report
 
 

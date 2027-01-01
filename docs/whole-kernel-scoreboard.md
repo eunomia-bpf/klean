@@ -25,6 +25,7 @@ inline assembly inventories.
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
+| [Write footprints from loaded pointers](#write-footprints-from-loaded-pointers), linked slots | 4,193 | 132 | 132 | 132 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
@@ -294,6 +295,29 @@ that no caller uses. The proof starts at the selected entry and covers
 sequential execution at link-time addresses. It establishes neither the
 dispatching call site nor runtime relocation, patching, hardware branch
 tracking, successful return or boot reachability.
+
+### Write footprints from loaded pointers
+
+The same 4,193 candidate slots yield **132 checked slots at 111 distinct
+writing destinations**. Of these, 128 slots select 108 whole symbols and
+four select three prefixes through the first transfer. The 111 destinations
+contain 742 instructions and 228 stores. They overlap the 414 ranges in
+the scalar store sweep. Each distinct slot counts once, even when several
+slots hold the same address.
+
+[Receipt.dispatch](../solver/Solver/EndToEnd/LinkedWrites.lean) reads the
+eight-byte absolute pointer from the loaded ISA store to set RIP. Lean
+checks that it selects the function in the store receipt. At entry the
+instruction port and data store agree at every address. The port remains
+immutable while the CPU reads and updates its local data store. The proof
+constructs a sequential execution through RET or direct JMP and preserves
+every byte outside the dynamic write footprint. If the footprint misses
+all eight slot bytes, reading the slot again at the end yields the original
+target. This gives no unconditional slot stability or write exclusion.
+
+The sweep skips ambiguous symbol sizes. It requires no ENDBR64 for this
+property, though all 111 measured entries start with it. A matching word
+does not establish that a caller uses the slot or reaches the entry.
 
 ### Instruction fetch from physical memory
 
@@ -817,8 +841,11 @@ receipt SHA-256 is
 
 The sweep exposes scalar store footprints under `linked.writes`. The
 standalone report uses `writes`. The ordered store widths in `writes.jsonl`
-are checked in `Writes.lean`. The receipt SHA-256 is
-`7632023b9619cf9e1fc42324fe8cb6f04afa77cc0b0f33f494653788c606ab4c`.
+and each destination's optional `slots` list are checked in `Writes.lean`.
+Each slot records its address and theorem name. The standalone
+`writes.dispatch` report counts slots and distinct targets separately.
+The receipt SHA-256 is
+`f5bbd5cda27e7b7cf232afb46806db92c71547137df1c3eaf8222676c42d61db`.
 
 The port results are in `ports.tiers` and `ports.rejected` under `linked`
 in the sweep. The standalone command writes these fields at the report

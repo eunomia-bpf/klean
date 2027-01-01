@@ -202,6 +202,16 @@ def main():
         # Only the prefix through the first return is covered, under the real symbol size.
         tail, = (r for r in stores if "extent" in r)
         assert tail["symbols"] == ["trailing"] and tail["extent"] == tail["size"] + 1
+        # Absolute dispatch needs no landing instruction. Only one slot initially
+        # targets a writing body, even though other entries have valid landings.
+        dispatch = writes["dispatch"]
+        assert dispatch["tiers"] == dict(Extracted=6, LocallyCertified=1,
+                                         ConditionallyMachineVerified=1, ClosedForProperty=1)
+        assert dispatch["targets"] == 1 and dispatch["prefix_targets"] == 0
+        writer, = (r for r in stores if "slots" in r)
+        assert writer["symbols"] == ["write"]
+        word, = writer["slots"]
+        assert f"theorem {word['theorem']} :" in (out / "Writes.lean").read_text()
         # A same-size change to the store displacement invalidates the original proof.
         off = next(r["offset"] for r in stores if r["symbols"] == ["write"])
         modified = image.copy()
@@ -361,6 +371,9 @@ def main():
                                           cwd=ROOT, text=True)
         changed_writes = json.loads(changed)["writes"]["tiers"]["ClosedForProperty"]
         assert changed_writes == writes["tiers"]["ClosedForProperty"] + 1
+        # Both copies of the original read pointer now select a writing body.
+        redirected = json.loads(changed)["writes"]["dispatch"]
+        assert redirected["tiers"]["ClosedForProperty"] == 3 and redirected["targets"] == 2
         assert json.loads(changed)["tiers"]["ClosedForProperty"] == 6
         assert json.loads(changed)["interleaved"]["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2
@@ -393,6 +406,13 @@ def main():
         assert image[off:off+16] == pc * 2
         elf.write_bytes(image[:off] + bytes(8) + image[off+8:])
         rejected()
+
+        # Change only the dispatch word. The writing function remains intact.
+        assert image[off+16:off+24] == int(writer["pc"], 16).to_bytes(8, "little")
+        elf.write_bytes(image[:off+16] + pc + image[off+24:])
+        stale = subprocess.run(["lake", "env", "lean", out / "Writes.lean"], cwd=ROOT,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert stale.returncode and "is false" in stale.stdout, stale.stdout
 
         pointer = slots[0]
         shoff, = struct.unpack_from("<Q", image, 40)

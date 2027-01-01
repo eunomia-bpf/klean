@@ -1508,6 +1508,8 @@ open Lean
     ``Solver.EndToEnd.LinkedWrites.checked,
     ``Solver.EndToEnd.LinkedWrites.verified,
     ``Solver.EndToEnd.LinkedWrites.replay,
+    ``Solver.EndToEnd.LinkedWrites.store_eq_load,
+    ``Solver.EndToEnd.LinkedWrites.Receipt.dispatch,
     ``Solver.EndToEnd.LinkedTable.load_certified,
     ``Solver.EndToEnd.LinkedTable.table_safety,
     ``Solver.EndToEnd.LinkedTable.elf_table_safety,

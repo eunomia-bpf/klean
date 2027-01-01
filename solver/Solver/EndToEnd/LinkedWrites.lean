@@ -1,3 +1,4 @@
+import Solver.EndToEnd.LinkedPointer
 import Solver.Certificate.LinkedStep
 import Solver.Certificate.LoadMap
 import Solver.Binary.MemLoop
@@ -324,5 +325,80 @@ theorem replay {f : File} {img : Image} {text : Mapping} {r : Row}
     ck i a (fun _ => live) (by rw [rip]; exact fun _ h => h)
   obtain ⟨t, steps, last⟩ := path.steps lifted s bound rfl
   exact ⟨by rw [footprint_length, eq], t, steps, by rw [last]; exact outside⟩
+
+open LinkedBlock (mirror)
+open LinkedPointer (pointer store)
+
+/-- At entry the ISA data store and the immutable instruction port agree
+everywhere, including outside mapped segments. -/
+theorem store_eq_load {img : Image} (ok : Solver.Machine.Image.check img = true) (prior : Mem) :
+    mirror (store img prior) = load img (mirror prior) := by
+  funext a
+  unfold load
+  cases h : Solver.Machine.Image.find img a.toNat with
+  | none => exact LinkedPointer.store_outside prior a h
+  | some g =>
+    have hit := (LinkedPointer.store_loaded ok prior).sealed (fun _ => true)
+      a.toNat (g.byte a.toNat) (by simp [sealedByte, h])
+    simpa using hit
+
+/-- Dispatch from the absolute word in the initial data store. The instruction
+port stays fixed even when a later write aliases the slot or the text. -/
+def dispatch {p : Platform} (s : MachineState (platform p)) (i : CpuId) (m : Mem) (slot : Nat) :
+    MachineState (platform p) :=
+  let c := s.cpus i
+  let a : State := c.arch
+  let pc := (pointer slot).load (mirror m) 0
+  let start := { a.isa with mem := m, rip := BitVec.ofNat 64 pc, ms := none }
+  replaceCpu { s with memory := mirror m } i { c with arch := { a with isa := start } }
+
+def SlotReceipt (f : File) (img : Image) (r : Row) (slot : Nat) : Prop :=
+  let code := layout r.pc r.body
+  Receipt f img r ∧
+  ∃ xs, checkPlan xs = true ∧ widths xs = r.stores ∧
+    lift code = some (graph (BitVec.ofNat 64 r.pc) xs) ∧
+    ∀ (prior : Mem) (p : Platform) (s : MachineState (platform p)) (i : CpuId),
+      let m := store img prior
+      let init := dispatch s i m slot
+      let a : State := (init.cpus i).arch
+      let writes := footprint xs a.isa
+      (pointer slot).load (mirror m) 0 = r.pc ∧
+      ContractSatisfied (machine p (fromBytes code)) init (contract p (graph a.isa.rip xs)) ∧
+      writes.length = r.stores.sum ∧
+      ∃ t, Steps (machine p (fromBytes code)) init (List.replicate xs.length .tau) t ∧
+        let finalMem := (t.cpus i).arch.isa.mem
+        (∀ q, q ∉ writes → finalMem.read q = m.read q) ∧
+        ((∀ j < 8, (UInt64.ofNat (slot+j)).toBitVec ∉ writes) →
+          (pointer slot).load (mirror finalMem) 0 = r.pc)
+
+theorem Receipt.dispatch {f : File} {img : Image} {r : Row} {data : Mapping}
+    {exec : Bool} {slot : Nat} (receipt : Receipt f img r)
+    (valid : data.ok f) (mem : data.segment f exec ∈ img.segments)
+    (ok : data.base ≤ slot ∧ slot + 8 ≤ data.base + data.len ∧
+      LinkedTable.unsigned (f.slice (data.off + (slot-data.base)) 8) = r.pc) :
+    SlotReceipt f img r slot := by
+  refine ⟨receipt, ?_⟩
+  obtain ⟨parsed, _, _, xs, checkedPlan, widthsEq, _, lifted, run⟩ := receipt
+  refine ⟨xs, checkedPlan, widthsEq, lifted, ?_⟩
+  intro prior p s i m init a writes
+  have target : (pointer slot).load (mirror m) 0 = r.pc := by
+    change LinkedTable.unsigned (fetch (mirror m) slot 8) = r.pc
+    rw [fetch_slice valid mem (LinkedPointer.store_loaded (parse_check parsed) prior) ok.1 ok.2.1,
+      ok.2.2]
+  have rip : a.isa.rip = BitVec.ofNat 64 r.pc := by
+    simp [a, init, LinkedWrites.dispatch, replaceCpu, target]
+  have live : a.isa.stopped = false := by
+    simp [a, init, LinkedWrites.dispatch, replaceCpu, Cpu.stopped]
+  have initial : a.isa.mem = m := by simp [a, init, LinkedWrites.dispatch, replaceCpu]
+  obtain ⟨cert, path⟩ := run (mirror prior) p init (store_eq_load (parse_check parsed) prior)
+  obtain ⟨len, t, steps, frame⟩ := path i rip live
+  rw [initial] at frame
+  refine ⟨target, by rw [rip]; exact cert, len, t, steps, frame, ?_⟩
+  intro disjoint
+  refine Eq.trans ?_ target
+  apply congrArg LinkedTable.unsigned
+  apply fetch_congr
+  intro j lt
+  exact congrArg UInt8.ofBitVec (frame _ (disjoint j lt))
 
 end Solver.EndToEnd.LinkedWrites

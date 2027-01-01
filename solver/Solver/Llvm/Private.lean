@@ -467,7 +467,6 @@ private theorem lifetimeMarker_of_memCall {c : Call} {n} (h : memCall c = some n
       · exact absurd (other _ stop (by decide)) (by decide)
   | asm text args => simp [memCall, callee] at h
   | indirect target => simp [memCall, callee] at h
-
 /-- Every instruction keeps memory well formed and never reissues a block. -/
 theorem applyInstr_wf {r t : Rt} {name i} (wf : r.mem.Wf) (h : applyInstr r name i = some t) :
     t.mem.Wf ∧ r.mem.next ≤ t.mem.next := by

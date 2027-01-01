@@ -915,7 +915,6 @@ supplies its bytes, so the word evaluator gives no result for them. -/
 def writesVarList (callee : String) : Bool :=
   "llvm.va_start".toList.isPrefixOf callee.toList ||
     "llvm.va_copy".toList.isPrefixOf callee.toList
-
 inductive MemIntrinsic where
   | set | copy | move
   deriving DecidableEq
@@ -992,7 +991,6 @@ def skipsVoid (callee : Callee) (args : List Scalar) : Bool :=
       n == "llvm.experimental.noalias.scope.decl" ||
       "llvm.va_end".toList.isPrefixOf n.toList
   | _ => false
-
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name

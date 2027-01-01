@@ -35,6 +35,7 @@ inline assembly inventories.
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
+| [Instruction fetch for both conditional outcomes](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -159,9 +160,19 @@ entry outside the source extent. The first instruction there must decode
 in full within the destination symbol and the file-backed part of an
 executable load segment. Its bytes are fetched from the resulting state.
 
-The property stops before executing the destination. It gives no credit
+For the same **461** branches, `conditional_targets.both_successors`
+also checks the fall-through path. When the condition is false, RIP advances
+by the branch length. The next instruction must lie entirely inside the
+source symbol and match a decoded boundary of the same loaded partition.
+The ledger records its address and bytes in `fallthrough` and
+`fallthrough_bytes`, with `both_theorem` naming the proof for both outcomes.
+A branch ending exactly at the symbol limit can only earn taken credit.
+The SHA-256 of `conditional-targets.jsonl` is
+`8d58d273de86cbdceda663d0c9d8eb7584890c737b27eb55cf855a5ebb267f9a`.
+
+Both properties stop before executing the successor. They give no credit
 for source write exclusion, reachability of the branch, address translation
-or destination behavior.
+or successor behavior.
 
 ### Linked scalar store footprints
 
@@ -796,6 +807,7 @@ To replay the linked checks after building, use a fresh directory.
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
+.lake/build/bin/klean-solve linked --conditional-targets "$BUILD/vmlinux" --work-dir "$WORK/edges"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
 

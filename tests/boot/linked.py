@@ -20,7 +20,7 @@ def check_range_bounds(work):
         "cycle": "1: test %eax,%eax; je 2f; jmp 1b; 2: ret",
         "unaligned": "jmp 1f+1; 1: movl $1,%eax; ret",
         "outward": ("je .Lnear; jne far_target; jb backward+1; ja datum; "
-                    "js zero_fill; jp tiny; ret"),
+                    "js zero_fill; jp tiny; jne .Lnear"),
     }
     source.write_text(".text\n.globl backward\n" + "".join(
         f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
@@ -49,15 +49,25 @@ zero_fill: .zero 1
                                      cwd=ROOT, text=True)
     summary = json.loads(result)
     exits = summary["conditional_targets"]
-    assert exits["tiers"] == dict(Extracted=6, LocallyCertified=2,
-                                  ConditionallyMachineVerified=2, ClosedForProperty=2), exits
-    assert exits["negative"] == exits["positive"] == 1 and exits["targets"] == 2
+    assert exits["tiers"] == dict(Extracted=7, LocallyCertified=3,
+                                  ConditionallyMachineVerified=3, ClosedForProperty=3), exits
+    assert exits["negative"] == 2 and exits["positive"] == 1 and exits["targets"] == 2
+    both = exits["both_successors"]
+    assert both["tiers"] == dict(Extracted=7, LocallyCertified=2,
+                                 ConditionallyMachineVerified=2, ClosedForProperty=2)
+    assert both["no_fallthrough_in_symbol"] == 1
     assert exits["missed"] == {"no_entry": 1, "no_complete_instruction": 3}
-    back, forward = map(json.loads, (out / "conditional-targets.jsonl").read_text().splitlines())
+    back, forward, last = map(json.loads, (out / "conditional-targets.jsonl").read_text().splitlines())
     assert back["symbols"] == forward["symbols"] == ["outward", "outward_alias"]
     assert back["target_symbols"] == ["backward", "backward_alias"]
     assert forward["target_symbols"] == ["far_target"] and forward["first"] == "8906"
     assert len(back["branch"]) == 4 and len(forward["branch"]) == 12
+    assert back["fallthrough"] == forward["pc"]
+    assert back["fallthrough_bytes"] == forward["branch"]
+    assert back["both_theorem"] == forward["both_theorem"]
+    assert int(last["pc"], 16) + len(bytes.fromhex(last["branch"])) == (
+        int(last["source"], 16) + last["extent"])
+    assert "both_theorem" not in last and "fallthrough" not in last
     # Substitute another valid entry and its matching bytes, leaving the Jcc intact.
     proof = (out / "ConditionalTargets.lean").read_text()
     def destination(row):
@@ -70,6 +80,20 @@ zero_fill: .zero 1
     rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+    # Invert the proposed near Jcc at fall-through without changing the image.
+    original = list(bytes.fromhex(back["fallthrough_bytes"]))
+    changed = original.copy()
+    changed[1] ^= 1
+    stale = work / "WrongFallthrough.lean"
+    claim = f"{destination(back)}⟩, {original}"
+    assert proof.count(claim) == 1
+    stale.write_text(proof.replace(claim, f"{destination(back)}⟩, {changed}"))
+    rejected = subprocess.run(["lake", "env", "lean", stale], cwd=ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+    focused = subprocess.check_output([SOLVE, "linked", elf, "--conditional-targets",
+                                       "--work-dir", work / "edges"], cwd=ROOT, text=True)
+    assert json.loads(focused)["conditional_targets"] == exits
     report = summary["range_bound"]
     assert report["tiers"] == dict(Extracted=11, LocallyCertified=3,
                                    ConditionallyMachineVerified=3, ClosedForProperty=3)

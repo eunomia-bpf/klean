@@ -33,7 +33,7 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, *, exits_only=False):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
@@ -88,6 +88,8 @@ def propose(elf, ranges, path):
             if external and addr == end:
                 print("source", pc, *map(len, parts), file=out)
                 sources[pc, size] = parts
+            if exits_only:
+                continue
             if internal and addr == end:
                 print("range", pc, *map(len, parts), file=out)
                 whole[pc, size] = parts
@@ -210,13 +212,14 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay(elf, work, *, ports_only=False, exits_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings = propose(
+        elf, ranges, spans, exits_only=exits_only)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -303,6 +306,12 @@ def replay(elf, work, *, ports_only=False):
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
     conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
+    if exits_only:
+        if digest(elf) != original:
+            raise ValueError("ELF changed during conditional replay")
+        report = dict(elf_sha256=original, conditional_targets=conditional)
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
@@ -379,20 +388,23 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
             missed["unbound_range"] += 1
             continue
         branch = branches[source, pc]
-        groups[source, src[0], dst[0]].append((pc, branch, dest, first))
+        fall = branches.get((source, pc + len(branch)))
+        groups[source, src[0], dst[0], fall is not None].append((pc, branch, dest, first, fall))
 
     proof = work / "ConditionalTargets.lean"
     rows = []
+    both = 0
     with proof.open("w") as out:
         print("import Solver.EndToEnd.LinkedExit", "import Solver.AxiomGate",
               "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedExit",
               "noncomputable section", "set_option maxHeartbeats 0",
               "set_option maxRecDepth 32768", *header, sep="\n", file=out)
-        for j, ((source, src, dst), exits) in enumerate(groups.items()):
+        for j, ((source, src, dst, paired), exits) in enumerate(groups.items()):
             name = f"conditional{j}"
             vals = []
-            for k, (pc, branch, dest, first) in enumerate(exits):
-                vals.append(f"⟨⟨{pc}, {branch}⟩, {entry(dest)}, {first}⟩")
+            for k, (pc, branch, dest, first, fall) in enumerate(exits):
+                edge = f"⟨⟨{pc}, {branch}⟩, {entry(dest)}, {first}⟩"
+                vals.append(f"({edge}, {fall})" if paired else edge)
                 # The decoder has checked this address modulo the 64-bit RIP.
                 delta = (dest[0] - pc - len(branch)) % (1 << 64)
                 rows.append(dict(pc=hex(pc), branch=bytes(branch).hex(), source=hex(source[0]),
@@ -402,13 +414,27 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
                                  first=bytes(first).hex(),
                                  displacement=delta if delta < 1 << 63 else delta - (1 << 64),
                                  theorem=name, index=k, residual=[]))
-            print(f"def body{j} : Solver.Binary.Control.Body := {sources[source]}",
-                  f"def exits{j} : List Exit := [{', '.join(vals)}]",
+                if paired:
+                    rows[-1].update(fallthrough=hex(pc + len(branch)),
+                                    fallthrough_bytes=bytes(fall).hex(), both_theorem=f"both{j}")
+                    both += 1
+            print(f"def body{j} : Solver.Binary.Control.Body := {sources[source]}", file=out)
+            values = f"[{', '.join(vals)}]"
+            if paired:
+                print(f"def pairs{j} : List (Exit × List UInt8) := {values}", file=out)
+                values = f"pairs{j}.map Prod.fst"
+            print(f"def exits{j} : List Exit := {values}",
                   f"theorem {name} : ∀ x ∈ exits{j}, Receipt binary image ⟨x, {entry(source)}, body{j}⟩ :=",
                   f"  batch parsed ok{src} mem{src} ok{dst} mem{dst} "
                   "(by decide +kernel) (by decide +kernel) (by decide +kernel)",
                   f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "conditional exit audit failed"', sep="\n", file=out)
+            if paired:
+                print(f"theorem both{j} : ∀ x ∈ pairs{j}, "
+                      f"Both binary image ⟨x.1, {entry(source)}, body{j}⟩ x.2 :=",
+                      f"  bothBatch (pairs := pairs{j}) {name} (by decide +kernel) (by decide +kernel)",
+                      f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``both{j} do "
+                      'throwError "conditional successor audit failed"', sep="\n", file=out)
     subprocess.run(["lake", "env", "lean", "-j2", "-s65536", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
     receipts = work / "conditional-targets.jsonl"
@@ -417,6 +443,11 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
     return dict(property="Taken conditional RIP and first decoded instruction at an executable entry",
                 unit="distinct external conditional edge (branch address, target address)",
                 targets=len({r["target"] for r in rows}), missed=missed,
+                both_successors=dict(
+                    property="Decoded instruction fetch at either resulting RIP for all flags",
+                    no_fallthrough_in_symbol=count - both,
+                    tiers=dict(Extracted=len(edges), LocallyCertified=both,
+                               ConditionallyMachineVerified=both, ClosedForProperty=both)),
                 negative=sum(r["displacement"] < 0 for r in rows),
                 positive=sum(r["displacement"] > 0 for r in rows),
                 receipts_sha256=digest(receipts), proof_sha256=digest(proof),
@@ -488,6 +519,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode.add_argument("--conditional-targets", action="store_true",
+                      help="only replay external conditional branches and successor fetches")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            exits_only=args.conditional_targets)))

@@ -60,3 +60,12 @@ example : lookup 32 16 5 (row.take 11) = none := by decide +kernel
 example : lookup 8 0 5 row = none := by decide +kernel
 example : lookup 32 16 5 [240, 255, 255, 255, 216, 255, 255, 255, 5, 0, 0, 0] =
     none := by decide +kernel
+
+-- Upper slot boundary: a target of 2^64-1 is reachable and 2^64 is not.
+-- The record, PC and policy word are in range in both cases; only the
+-- relative target displacement changes.
+example : lookup 18446744073709551600 18446744073709551592 5
+    [248, 255, 255, 255, 11, 0, 0, 0, 5, 0, 0, 0] =
+    some 18446744073709551615 := by decide +kernel
+example : lookup 18446744073709551600 18446744073709551592 5
+    [248, 255, 255, 255, 12, 0, 0, 0, 5, 0, 0, 0] = none := by decide +kernel

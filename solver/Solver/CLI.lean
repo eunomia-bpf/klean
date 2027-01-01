@@ -7,6 +7,7 @@ def usage : String :=
   String.intercalate "\n" [
     "usage: klean-solve <flow|cache|protocol|asm|equiv|conformance> [ARGS...]",
     "  flow [args...]         Run the generic Flow invariant solver (solver/flow/solve.py)",
+    "  flow scc [args...]     Infer and replay call graph summaries over LLVM IR",
     "  cache [args...]        Run incremental cached Flow replay (solver/flow/cache.py)",
     "  protocol PACK --ir FILE   Check callback bounds, Flow and reader drain",
     "  asm [args...]          Replay inline assembly and report remaining obligations (solver/isa/discharge.py)",
@@ -37,6 +38,8 @@ def run (cwd : System.FilePath) (args : List String) : IO UInt32 := do
   | [] | ["-h"] | ["--help"] | ["help"] =>
       IO.println usage
       return 0
+  | "flow" :: "scc" :: rest =>
+      runPython root ("solver" / "flow" / "scc_summary.py") rest
   | "flow" :: rest =>
       runPython root ("solver" / "flow" / "solve.py") rest
   | "cache" :: rest =>

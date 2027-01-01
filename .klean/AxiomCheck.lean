@@ -1,5 +1,6 @@
 import Solver.AxiomGate
 import Solver.Core
+import Solver.CallGraph
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
@@ -1138,6 +1139,13 @@ open Lean
     ``Klean.Llvm.Symbolic.Call.composition,
     ``Klean.Llvm.Symbolic.Call.Wp.machine,
     ``Klean.Llvm.Symbolic.Call.composition_machine,
+    ``Solver.CallGraph.instantiate,
+    ``Solver.CallGraph.compose,
+    ``Solver.CallGraph.included,
+    ``Solver.CallGraph.relocatedSlot,
+    ``Solver.CallGraph.close,
+    ``Solver.CallGraph.sound,
+    ``Solver.CallGraph.verified,
     ``Solver.Core.Run.reachable,
     ``Solver.Core.Run.eventually_takes,
     ``Solver.Core.Run.leadsTo_ranked,

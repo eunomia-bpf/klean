@@ -233,7 +233,7 @@ def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *
                 if op not in ("call", "callbr", "invoke") or "site" in ins:
                     continue
                 target = (points.get((b, i)) if ins["indirect"] else
-                          indirect.Targets(frozenset([ins["callee"]])))
+                          indirect.Targets.single(ins["callee"]))
                 sites.append(dict(block=b, index=i, operand=ins["operand"], indirect=ins["indirect"],
                                   args=ins["args"], target=target))
         if len(info) != len(sites) or any(s["operand"] != c[0] for s, c in zip(sites, info)):
@@ -288,7 +288,7 @@ def resolve(rows, rules, frames):
                 else:
                     ids = sorted(set(resolved.values()))
                     site.update(targets=ids, abi=abis[digest(sig)], needs_ownership=proposal.needs_ownership,
-                                initial=sorted({resolved[n] for n in proposal.initial}),
+                                initial=proposal.ordered_initial(resolved),
                                 updates=sorted({resolved[n] for n in proposal.updates}))
                     if sources:
                         site["imported_tables"] = [dict(unit=u, table=t, module=m)

@@ -145,6 +145,63 @@ entry:
         caller = next(r for r in report["rows"] if r["name"] == "caller")
         self.assertEqual(len(caller["sites"][0]["targets"]), 3)
 
+    def test_projected_slots_keep_initializer_order_and_duplicates(self):
+        consumer = self._consumer.replace("[2 x", "[3 x")
+        producer = self._producer.replace("[2 x", "[3 x").replace(
+            "[%record {", "[%record { %tag zeroinitializer, ptr @other }, %record {")
+        for flags in [(), ("--memory",), ("--dispatch",)]:
+            with self.subTest(flags=flags):
+                report, _ = self._run_scc({"a.ll": consumer, "b.ll": producer}, *flags)
+                rows = report["rows"]
+                caller = next(r for r in rows if r["name"] == "caller")
+                site, = caller["sites"]
+                self.assertEqual([(rows[j]["unit"], rows[j]["name"]) for j in site["initial"]],
+                                 [("b.ll", "other"), ("b.ll", "callback"), ("b.ll", "other")])
+                self.assertEqual(site["targets"], sorted(set(site["initial"])))
+                self.assertIn("write", caller["effects"])
+
+    def test_slot_join_is_idempotent_on_loop_back_edges(self):
+        consumer = self._consumer.replace("  %r = call i32 %fn()", """  br label %loop
+loop:
+  %p = phi ptr [ %fn, %entry ], [ %next, %loop ]
+  %c = icmp eq i64 %i, 0
+  %next = select i1 %c, ptr %p, ptr %fn
+  br i1 %c, label %loop, label %exit
+exit:
+  %r = call i32 %next()""")
+        producer = self._producer.replace("ptr @other", "ptr @callback")
+        report, _ = self._run_scc({"a.ll": consumer, "b.ll": producer})
+        caller = next(r for r in report["rows"] if r["name"] == "caller")
+        site, = caller["sites"]
+        target, = site["targets"]
+        self.assertEqual(site["initial"], [target, target])
+
+    def test_owned_table_separates_initial_slots_from_replacements(self):
+        ir = """@ops = global [3 x ptr] [ptr @b, ptr @a, ptr @b]
+define void @a() {
+  ret void
+}
+define void @b() {
+  ret void
+}
+define void @c() {
+  ret void
+}
+define void @caller(i64 %i) {
+  %slot = getelementptr [3 x ptr], ptr @ops, i64 0, i64 %i
+  store ptr @c, ptr %slot
+  %fn = load ptr, ptr %slot
+  call void %fn()
+  ret void
+}
+"""
+        report, _ = self._run_scc({"a.ll": ir}, "--owned", "ops")
+        site, = report["rows"][3]["sites"]
+        self.assertTrue(site["needs_ownership"])
+        self.assertEqual(site["initial"], [1, 0, 1])
+        self.assertEqual(site["updates"], [2])
+        self.assertEqual(site["targets"], [0, 1, 2])
+
     def test_external_table_rejects_incomplete_or_incompatible_definitions(self):
         for old, new in [
             ("dso_local", "internal"), ("dso_local", "weak"), ("constant", "global"),

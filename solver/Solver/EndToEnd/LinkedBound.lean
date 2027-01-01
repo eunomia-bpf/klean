@@ -1,9 +1,10 @@
-import Solver.EndToEnd.LinkedBlock
+import Solver.EndToEnd.LinkedGraph
 
 /-! Step bound for a closed linked range. Each retirement consumes one
 recorded instruction, so no execution from the entry is longer than the
 partition, and a state with instructions left can always step. The bound
-covers the selected processor without interference. -/
+covers the selected processor without interference. A conditional graph has
+the same bound when every successor lies at a higher address. -/
 namespace Solver.EndToEnd.LinkedBlock
 open Solver.Core
 
@@ -53,3 +54,127 @@ theorem Receipt.bounded {pc : Nat} {raw : List UInt8} {xs : Block}
   receipt.2.2.1.bounded
 
 end Solver.EndToEnd.LinkedBlock
+
+namespace Solver.EndToEnd.LinkedGraph
+open Solver.Core Solver.Isa.Jit X86 Solver.EndToEnd.LinkedBlock
+
+/-- Every successor of the node at `pc` lies strictly above it. -/
+def Node.forward (pc next : Val) : Node → Bool
+  | .scalar a => a.terminal || decide (pc.toNat < next.toNat)
+  | .branch _ d => decide (pc.toNat < next.toNat) && decide (pc.toNat < (next + d).toNat)
+
+def forwardTable (g : Table) : Bool :=
+  g.all fun (pc, b) => match decodeNode b with
+    | none => false
+    | some a => a.forward pc (pc + BitVec.ofNat 64 b.length)
+
+theorem Node.ascends {g : Table} {a : Node} {n : Nat} {c : Cpu} {pc : Val}
+    (live : c.stopped = false) (ok : a.checkAt g (c.rip + BitVec.ofNat 64 n) = true)
+    (up : a.forward pc (c.rip + BitVec.ofNat 64 n) = true) (more : a.done = false) :
+    pc.toNat < (a.run n c).rip.toNat := by
+  cases a with
+  | scalar a =>
+    simp only [checkAt, Bool.and_eq_true, Bool.not_eq_true'] at ok
+    change a.terminal = false at more
+    obtain ⟨rip, _⟩ := (a.frame n c live ok.1).2 more
+    simp only [forward, more, Bool.false_or, decide_eq_true_eq] at up
+    simpa only [run, rip] using up
+  | branch cc d =>
+    simp only [checkAt, Bool.and_eq_true] at ok
+    simp only [forward, Bool.and_eq_true, decide_eq_true_eq] at up
+    have legal : (Op.jcc cc d).lockIllegal = false := rfl
+    simp only [run, X86.step, live, legal, Bool.false_eq_true, ite_false]
+    split
+    · simp only [Cpu.setRipChecked, ok.1.2, ite_true]
+      exact up.2
+    · exact up.1
+
+private theorem countP_lt {α : Type} {P Q : α → Bool} {xs : List α} {x : α} (mem : x ∈ xs)
+    (imp : ∀ y, Q y = true → P y = true) (hit : P x = true) (miss : Q x = false) :
+    xs.countP Q < xs.countP P := by
+  induction xs with
+  | nil => simp at mem
+  | cons y ys ih =>
+    have le : ys.countP Q ≤ ys.countP P := List.countP_mono_left fun z _ => imp z
+    rcases List.mem_cons.mp mem with rfl | tail
+    · simp only [List.countP_cons, hit, miss, Bool.false_eq_true, ite_true, ite_false]
+      omega
+    · have := ih tail
+      have head := imp y
+      simp only [List.countP_cons]
+      cases hq : Q y <;> cases hp : P y <;> simp_all <;> omega
+
+variable {p : Platform} {i : CpuId} {g : Table}
+
+/-- Nodes at or above RIP, or none once the range has exited. -/
+def remaining (g : Table) (s : State p) (i : CpuId) : Nat :=
+  if code s i = [] then 0 else g.countP fun node => (cpu s i).rip.toNat ≤ node.1.toNat
+
+theorem remaining_step {s t : State p} {l : Label} (ok : Good g s i)
+    (up : forwardTable g = true) (step : (machine p i g true).step s l t) :
+    remaining g t i < remaining g s i := by
+  obtain ⟨_, ck, bytes, ready⟩ := ok
+  obtain ⟨_, more, b, mem, run⟩ := step
+  have hit := bytes _ _ mem
+  simp only [ite_true, hit] at run
+  have here := List.all_eq_true.mp ck _ mem
+  have rises := List.all_eq_true.mp up _ mem
+  cases h : decodeNode b with
+  | none => simp [h] at here
+  | some a =>
+    simp only [h] at run here rises
+    subst t
+    have positive : 0 < g.countP fun node => (cpu s i).rip.toNat ≤ node.1.toNat :=
+      List.countP_pos_iff.mpr ⟨_, mem, by simp⟩
+    simp only [remaining, code_install, cpu_install, ite_eq_right more]
+    cases hd : a.done
+    · simp only [Bool.false_eq_true, ite_false, ite_eq_right more]
+      have above := Node.ascends (ready more).1 here rises hd
+      refine countP_lt mem (fun node le => ?_) (by simp) (by simpa using above)
+      simp only [decide_eq_true_eq] at le ⊢
+      omega
+    · simpa only [ite_true] using positive
+
+theorem Good.forward_steps {s t : State p} {tr : Trace} (ok : Good g s i)
+    (up : forwardTable g = true) (path : Steps (machine p i g true) s tr t) :
+    Good g t i ∧ tr.length + remaining g t i ≤ remaining g s i ∧ t.memory = s.memory := by
+  induction path with
+  | refl => exact ⟨ok, by simp, rfl⟩
+  | step first _ ih =>
+    obtain ⟨next, _, ram, _⟩ := advance ok first
+    have less := remaining_step ok up first
+    obtain ⟨good, count, ram'⟩ := ih next
+    refine ⟨good, ?_, ram'.trans ram⟩
+    rw [List.length_cons]
+    omega
+
+/-- Every execution from the entry retires at most `xs.length` instructions,
+preserves memory, and can step while the range has not exited. -/
+def Bounded (pc : Nat) (xs : Block) : Prop :=
+  ∀ (p : Platform) (s : State p) (i : CpuId) (tr : Trace) (t : State p),
+    let g := layout (BitVec.ofNat 64 pc) xs
+    Steps (machine p i g true) (entry s i pc xs) tr t →
+    tr.length ≤ xs.length ∧ t.memory = (entry s i pc xs).memory ∧
+    (code t i ≠ [] → ∃ l u, (machine p i g true).step t l u)
+
+theorem layout_length (pc : Val) (xs : Block) : (layout pc xs).length = xs.length := by
+  induction xs generalizing pc with
+  | nil => rfl
+  | cons x xs ih => simp [layout, ih]
+
+theorem Receipt.bounded {pc : Nat} {raw : List UInt8} {xs : Block}
+    (receipt : Receipt pc raw xs)
+    (up : forwardTable (layout (BitVec.ofNat 64 pc) xs) = true) : Bounded pc xs := by
+  intro p s i tr t g path
+  have ok : Good g (entry s i pc xs) i := (receipt.2.2 p s i).1.initPre
+  obtain ⟨good, count, ram⟩ := Good.forward_steps ok up path
+  have start : remaining g (entry s i pc xs) i ≤ xs.length := by
+    unfold remaining
+    split
+    · exact Nat.zero_le _
+    · exact Nat.le_trans List.countP_le_length (Nat.le_of_eq (layout_length ..))
+  refine ⟨by omega, ram, fun more => ?_⟩
+  obtain ⟨u, step⟩ := progress good more
+  exact ⟨.tau, u, step⟩
+
+end Solver.EndToEnd.LinkedGraph

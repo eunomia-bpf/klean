@@ -88,8 +88,12 @@ Each receipt has an empty residual list and passes the axiom audit.
 `LinkedBound.Closed.bounded` gives each straight-line range a step bound on
 the selected processor without interference. Execution from the entry
 retires at most the recorded instruction count, at most 21 in this build,
-and can step exactly until it reaches that count. Ranges with conditional
-jumps receive no bound.
+and can step exactly until it reaches that count.
+
+`LinkedGraph.Receipt.bounded` extends the bound to conditional ranges whose
+successors all lie at higher addresses. Loops receive no bound. The table row
+and the largest count above predate this extension and count straight-line
+ranges only.
 
 The scope ends at the first RET or unconditional direct JMP, including
 a possible terminal fault. The destination has no implied contract.

@@ -47,9 +47,9 @@ def main():
             ("back_edge",): "conditional_graph"}
         bound = json.loads(result)["step_bound"]
         assert bound["tiers"]["Extracted"] == len(cases)
-        assert bound["tiers"]["ClosedForProperty"] == 3 and bound["largest"] == 6
+        assert bound["tiers"]["ClosedForProperty"] == 4 and bound["largest"] == 6
         steps = {row["symbols"][0]: row["steps"] for row in rows if "steps" in row}
-        assert set(steps) == {"alias_read", "transfer", "select_value"}
+        assert set(steps) == {"alias_read", "transfer", "select_value", "split_path"}
         assert steps["alias_read"] == 4 and steps["transfer"] == 2
         # Reverse the direction of the memory move, retaining the same length.
         image = elf.read_bytes()

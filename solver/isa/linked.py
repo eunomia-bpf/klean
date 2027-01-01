@@ -76,7 +76,7 @@ def replay(elf, work):
               "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
         for line in result.splitlines():
-            pc, (linear, chunks) = json.loads(line)
+            pc, (linear, (bounded, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
             key = pc, len(raw)
@@ -89,9 +89,10 @@ def replay(elf, work):
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "axiom audit failed"', file=out)
             extra = {}
-            if linear:
+            if bounded:
                 bound = f"{name}_bound"
-                print(f"theorem {bound} : LinkedBlock.Bounded {pc} {chunks} := {name}.bounded",
+                proof_term = f"{name}.bounded" if linear else f"{name}.bounded (by decide +kernel)"
+                print(f"theorem {bound} : {module}.Bounded {pc} {chunks} := {proof_term}",
                       file=out)
                 print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{bound} do "
                       'throwError "axiom audit failed"', file=out)

@@ -1208,29 +1208,54 @@ structure Test where
 
 def Test.bound (g : Test) (taken : Bool) := if taken then g.yes else g.no
 
-def testOf (a : State) (st : Stmt) : Option Test := do
-  let .icmp .ult (.int w) (.reg n) (.int _ k) := st.body | none
-  let some flag := st.result | none
+/-- Partition at the first value of the upper interval. Keep the cut in
+natural numbers so that the successor of the largest literal cannot wrap.
+Clamp an infeasible edge to an endpoint of the original span. -/
+private def guardSpan (s : Span) (pred : IcmpPred) (rev : Bool) (k : Nat) (taken : Bool) : Span :=
+  let side (cut : Nat) (below : Bool) : Span :=
+    if below then ⟨s.lo, max s.lo (min s.hi (cut - 1))⟩
+    else ⟨min s.hi (max s.lo cut), s.hi⟩
+  match pred, rev with
+  | .ult, false | .ugt, true => side k taken
+  | .ule, false | .uge, true => side (k + 1) taken
+  | .ugt, false | .ult, true => side (k + 1) (!taken)
+  | .uge, false | .ule, true => side k (!taken)
+  | _, _ => s
+
+private theorem guardSpan_sound {s : Span} {m k : Nat} (hx : s.has x)
+    (ex : maskU m x = x) (ek : maskU m k = k) (pred : IcmpPred) (rev : Bool) :
+    (guardSpan s pred rev k (compareInt pred m (if rev then k else x)
+      (if rev then x else k))).has x := by
+  cases pred <;> cases rev <;> try exact hx
+  all_goals
+    simp [guardSpan, compareInt, ex, ek]
+    split <;> simp only [Span.has, Word] at * <;> omega
+
+private def guardTest (a : State) (flag : String) (pred : IcmpPred) (w : Nat)
+    (n : String) (k : Int) (rev : Bool) : Option Test := do
   let some (some s) := lookup a.regs n | none
   let m := width w
   guard (flag != n && s.hi < 2^m)
-  let limit := mask m k
-  -- Keep an ordered interval even for an infeasible successor.
-  return ⟨flag, n, ⟨s.lo, max s.lo (min s.hi (limit - 1))⟩,
-    ⟨min s.hi (max s.lo limit), s.hi⟩⟩
+  let bound := guardSpan s pred rev (mask m k)
+  return ⟨flag, n, bound true, bound false⟩
+
+def testOf (a : State) (st : Stmt) : Option Test :=
+  match st.body, st.result with
+  | .icmp p (.int w) (.reg n) (.int _ k), some flag => guardTest a flag p w n k false
+  | .icmp p (.int w) (.int _ k) (.reg n), some flag => guardTest a flag p w n k true
+  | _, _ => none
 
 def Implies (r : Rt) : Option Test → Prop
   | none => True
   | some g => ∀ z, evalVal r 1 (.reg g.flag) = some z →
     satisfies (r.get g.reg) (some (some (g.bound (z != 0))))
 
-theorem test_sound (h : Valid r a) (run : applyInstr r st.result st.body = some t) :
-    Implies t (testOf a st) := by
-  unfold testOf
-  split <;> try trivial
-  rename_i w n bits k hi
-  split <;> try trivial
-  rename_i flag hf
+private theorem guardTest_sound (h : Valid r a) (flag : String) (pred : IcmpPred)
+    (w bits : Nat) (n : String) (k : Int) (rev : Bool)
+    (run : applyInstr r (some flag) (.icmp pred (.int w)
+      (if rev then .int bits k else .reg n) (if rev then .reg n else .int bits k)) = some t) :
+    Implies t (guardTest a flag pred w n k rev) := by
+  unfold guardTest
   split <;> try trivial
   rename_i s hs
   by_cases ok : (flag != n && s.hi < 2^(width w)) = true
@@ -1239,26 +1264,37 @@ theorem test_sound (h : Valid r a) (run : applyInstr r st.result st.body = some 
     have hr := h.1 n
     rw [hs] at hr
     obtain ⟨x, hx, fx⟩ := hr
-    have ex : maskU (width w) x = x := Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt fx.2 ok.2)
-    rw [hf, hi] at run
-    have scalarWidth : (if (IcmpType.int w == 0) then 32 else (IcmpType.int w).bits) = width w := rfl
-    simp only [applyInstr, compareWords, compareInt, scalarWidth, evalScalar, hx, Option.bind_eq_bind, Option.bind_some,
-      Option.pure_def, Option.some.injEq, ← width.eq_def, ex] at run
+    let m := width w
+    let limit := mask m k
+    let cmp := compareInt pred m (if rev then limit else x) (if rev then x else limit)
+    have eq : r.set flag (.word (if cmp then 1 else 0)) = t := by
+      have scalarWidth : (if (IcmpType.int w == 0) then 32 else (IcmpType.int w).bits) = m := rfl
+      cases rev <;> simpa only [applyInstr, compareWords, scalarWidth, evalScalar, hx,
+        Option.bind_eq_bind, Option.bind_some, Option.pure_def, Option.some.injEq,
+        ← width.eq_def, Rt.bindResult, cmp, m, limit, Bool.false_eq_true, ↓reduceIte] using run
     subst t
     intro z hz
-    simp only [Rt.bindResult, other _ ok.1.symm]
-    have masked : maskU (width w) (mask (width w) k) = mask (width w) k :=
-      Nat.mod_eq_of_lt (Address.mask_lt _ _)
-    by_cases lt : x < mask (width w) k
-    · simp [evalVal, evalScalar, Rt.get, Rt.set, Rt.bindResult, masked, lt, Scalar.concrete] at hz
-      subst z
-      exact ⟨x, hx, fx.1, Nat.le_trans
-        (Nat.le_min.mpr ⟨fx.2, Nat.le_sub_one_of_lt lt⟩) (Nat.le_max_right _ _)⟩
-    · simp [evalVal, evalScalar, Rt.get, Rt.set, Rt.bindResult, masked, lt, Scalar.concrete] at hz
-      subst z
-      exact ⟨x, hx, Nat.le_trans (Nat.min_le_right _ _)
-        (Nat.max_le.mpr ⟨fx.1, Nat.le_of_not_lt lt⟩), fx.2⟩
+    simp only [other _ ok.1.symm]
+    have ex : maskU m x = x := Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt fx.2 ok.2)
+    have ek : maskU m limit = limit := Nat.mod_eq_of_lt (Address.mask_lt _ _)
+    have bound := guardSpan_sound (show s.has x from fx) ex ek pred rev
+    change (guardSpan s pred rev limit cmp).has x at bound
+    cases hc : cmp <;> rw [hc] at bound <;>
+      simp [evalVal, evalScalar, Rt.get, Rt.set, hc, Scalar.concrete] at hz <;>
+      subst z <;> exact ⟨x, hx, bound⟩
   · simp only [ok, guard]; trivial
+
+theorem test_sound (h : Valid r a) (run : applyInstr r st.result st.body = some t) :
+    Implies t (testOf a st) := by
+  unfold testOf
+  split
+  · rename_i pred w n bits k flag hi hf
+    rw [hf, hi] at run
+    exact guardTest_sound h flag pred w bits n k false run
+  · rename_i pred w bits k n flag hi hf
+    rw [hf, hi] at run
+    exact guardTest_sound h flag pred w bits n k true run
+  · trivial
 
 def refineBranch (e : Env) (g : Option Test) (c : Val) (taken : Bool) : Env :=
   match g, c with

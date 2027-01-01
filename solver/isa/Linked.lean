@@ -64,6 +64,12 @@ def main (args : List String) : IO Unit := do
           IO.println (Lean.toJson (pc, fields.head!, widths.sum, body.map (List.map UInt8.toNat))).compress
         continue
       if whole then
+        let e : Solver.EndToEnd.LinkedRange.Extent := ⟨pc, xs.flatten.length⟩
+        let g := Solver.EndToEnd.LinkedGraph.layout (BitVec.ofNat 64 pc) xs
+        if Solver.EndToEnd.LinkedGraph.accept pc xs && Solver.EndToEnd.LinkedRange.hasJump e g &&
+            Solver.EndToEnd.LinkedRange.closed e g then
+          IO.println (Lean.toJson (pc, "closed", ([] : List Nat),
+            xs.map (List.map BitVec.toNat))).compress
         if let some ranks := rangeRanks pc xs then
           IO.println (Lean.toJson (pc, "range", ranks, xs.map (List.map BitVec.toNat))).compress
         continue

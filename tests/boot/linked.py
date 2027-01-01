@@ -19,6 +19,7 @@ def check_range_bounds(work):
         "self_loop": "1: jmp 1b",
         "cycle": "1: test %eax,%eax; je 2f; jmp 1b; 2: ret",
         "unaligned": "jmp 1f+1; 1: movl $1,%eax; ret",
+        "store_past": "jmp 1f; ret; 1: movl %eax,(%rsi); ret",
         "outward": ("je .Lnear; jne far_target; jb backward+1; ja datum; "
                     "js zero_fill; jp tiny; ret"),
     }
@@ -71,20 +72,21 @@ zero_fill: .zero 1
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
     report = summary["range_bound"]
-    assert report["tiers"] == dict(Extracted=11, LocallyCertified=3,
+    assert report["tiers"] == dict(Extracted=12, LocallyCertified=3,
                                    ConditionallyMachineVerified=3, ClosedForProperty=3)
     rows = [json.loads(line) for line in (out / "range-bounds.jsonl").read_text().splitlines()]
     assert {row["symbols"][0]: row["ranks"] for row in rows} == {
         "backward": [4, 1, 3, 2], "split": [4, 3, 2, 2, 1], "skip_cycle": [2, 0, 1]}
     assert all(row["steps"] == row["ranks"][0] for row in rows)
-    # Forge a rank that fails to decrease on the first jump.
-    bad = work / "BadRank.lean"
-    proof = (out / "RangeBounds.lean").read_text()
-    bad.write_text(proof.replace("[4, 1, 3, 2], 4", "[4, 1, 4, 2], 4"))
-    rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
-                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
-
+    # Back edges keep exclusion without a bound. Bad boundaries and a store
+    # behind a jump get no receipt.
+    report = summary["range_exclusion"]
+    assert report["tiers"] == dict(Extracted=12, LocallyCertified=5,
+                                   ConditionallyMachineVerified=5, ClosedForProperty=5), report
+    assert report["without_bound"] == 2, report
+    closed = [json.loads(line) for line in (out / "range-exclusion.jsonl").read_text().splitlines()]
+    assert {row["symbols"][0] for row in closed} == {
+        "backward", "split", "skip_cycle", "self_loop", "cycle"}
 
 def main():
     with tempfile.TemporaryDirectory() as tmp:

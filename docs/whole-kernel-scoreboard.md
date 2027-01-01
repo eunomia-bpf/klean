@@ -128,6 +128,18 @@ preserves the loaded store and can step until RET or an out-of-range JMP,
 including possible terminal faults. The largest entry rank is 55. The same
 sequential execution limits apply.
 
+The `range_exclusion` check needs no ranks, so back edges are admitted and
+no termination is claimed. Lean requires both conditional successors, every
+fall-through and every internal direct jump of the whole partition to be a
+checked boundary. [LinkedRange.replayExclusion](../solver/Solver/EndToEnd/LinkedRange.lean)
+then proves that each execution from the loaded entry preserves the store
+until RET or an out-of-range JMP, if it gets there. On the same `vmlinux` it
+closes **172** ranges containing internal direct jumps. The current sweep
+bounds 87 of them and the other 85 have no entry rank. Three of the 172 have
+no first-transfer receipt. The receipts in `range-exclusion.jsonl` have
+SHA-256 `4f1c35910927aed4a19b267d97d5e56a3b22d71e7199dbf213831b1a771b764c`.
+The bound breakdown below describes the earlier set of 80 bounded ranges.
+
 Of these 80 ranges, 26 lacked a first-transfer bound, 51 had a conditional
 graph bound and three had a prefix bound. The counts overlap. A separate
 traversal of LLVM disassembly found 125 internal jumps reachable from the

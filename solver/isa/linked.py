@@ -237,6 +237,7 @@ def replay(elf, work, *, ports_only=False):
     rows = []
     writes = {}
     ranked = {}
+    closed = {}
     checked_sources, checked_landings = {}, {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
@@ -257,6 +258,12 @@ def replay(elf, work, *, ports_only=False):
                 if [landings.pop(pc)] != parts:
                     raise ValueError("inconsistent first instruction")
                 checked_landings[pc] = chunks[0]
+                continue
+            if kind == "closed":
+                key = pc, len(raw)
+                if whole.get(key) != parts or key in closed:
+                    raise ValueError("inconsistent closed range proposal")
+                closed[key] = detail, chunks
                 continue
             if kind == "range":
                 key = pc, len(raw)
@@ -303,8 +310,10 @@ def replay(elf, work, *, ports_only=False):
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
     conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
-    write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
-    range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
+    write_report = replay_symbols(elf, work, ranges, writes, "writes")
+    range_report = replay_symbols(elf, work, ranges, ranked, "bounds")
+    exclusion_report = replay_symbols(elf, work, ranges, closed, "exclusion")
+    exclusion_report["without_bound"] = len(closed.keys() - ranked.keys())
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     port_report, exchanges = replay_ports(elf, work, ports, gates)
     instruction_fetch, port_report["translated"], interleaved = translated.replay(
@@ -315,7 +324,8 @@ def replay(elf, work, *, ports_only=False):
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
-                  range_bound=range_report, conditional_targets=conditional,
+                  range_bound=range_report, range_exclusion=exclusion_report,
+                  conditional_targets=conditional,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -424,18 +434,20 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
                            ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
-def replay_symbols(elf, work, ranges, candidates, *, bounds):
+def replay_symbols(elf, work, ranges, candidates, kind):
     """Bind symbol claims to their executable mapping and symbol-table entry."""
-    if bounds:
-        module, stem, label = "LinkedRange", "RangeBounds", "rangeBound"
-        prop = "Sequential step bound through internal direct jumps to RET or external JMP"
-    else:
-        module, stem, label = "LinkedWrites", "Writes", "writes"
-        prop = "Sequential data write footprints through return or direct jump"
+    module, stem, label, audit, receipt, theorem, prop = dict(
+        writes=("LinkedWrites", "Writes", "writes", "store", "Receipt", "replay",
+                "Sequential data write footprints through return or direct jump"),
+        bounds=("LinkedRange", "RangeBounds", "rangeBound", "range", "Receipt", "replay",
+                "Sequential step bound through internal direct jumps to RET or external JMP"),
+        exclusion=("LinkedRange", "RangeExclusion", "rangeExclusion", "range exclusion",
+                   "Excludes", "replayExclusion",
+                   "Sequential write exclusion through internal direct jumps, back edges included"),
+    )[kind]
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
     _, symbols = pointers.inventory(raw, {})
-    audit = "range" if bounds else "store"
     proof = work / f"{stem}.lean"
     rows = []
     with proof.open("w") as out:
@@ -452,16 +464,19 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
             segment, off, _ = text
             table, slot = symbols[key]
             name = f"{label}{len(rows)}"
-            if bounds:
+            if kind == "bounds":
                 claim = values[0]
                 details = dict(ranks=values, steps=claim)
+            elif kind == "exclusion":
+                claim = 0
+                details = {}
             else:
                 claim = extent
                 details = dict(stores=values)
                 if size < extent:
                     details["extent"] = extent
-            print(f"theorem {name} : Receipt binary image ⟨{table}, {slot}, {pc}, "
-                  f"{chunks}, {values}, {claim}⟩ := replay parsed ok{segment} mem{segment} "
+            print(f"theorem {name} : {receipt} binary image ⟨{table}, {slot}, {pc}, "
+                  f"{chunks}, {values}, {claim}⟩ := {theorem} parsed ok{segment} mem{segment} "
                   "(by decide +kernel)", file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   f'throwError "{audit} audit failed"', file=out)
@@ -470,16 +485,18 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
                              bytes=raw[off:off+size].hex(), theorem=name, residual=[], **details))
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
-    receipts = work / ("range-bounds.jsonl" if bounds else "writes.jsonl")
+    receipts = work / dict(writes="writes.jsonl", bounds="range-bounds.jsonl",
+                           exclusion="range-exclusion.jsonl")[kind]
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(property=prop, unit="distinct nonempty STT_FUNC range",
                   receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
                              ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
-    if bounds:
+    if kind != "writes":
         report["unit"] += " containing an internal direct jump"
+    if kind == "bounds":
         report["largest"] = max((r["steps"] for r in rows), default=0)
-    else:
+    elif kind == "writes":
         report["store_widths"] = Counter(w for r in rows for w in r["stores"])
     return report
 

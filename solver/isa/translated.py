@@ -90,6 +90,9 @@ def replay(elf, work, ranges, rows, digest):
                   file=out)
             print("open Solver.EndToEnd.TranslatedBlock", file=out)
             for row in rows:
+                if row.get("exit") == "conditional_graph":
+                    counts["conditional_graph"] += 1
+                    continue
                 pc, n = int(row["pc"], 16), row["size"]
                 if (pc, n) not in slots:
                     counts["no_executable_symbol"] += 1

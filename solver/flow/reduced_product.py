@@ -48,7 +48,9 @@ SUPPORTED = SCALAR | {"phi", "icmp", "zext", "sext", "trunc", "freeze",
 def read(env, value, width):
     if value.startswith("%"):
         return env.get(value)
-    if value.startswith("@") or value in ("false", "null", "zeroinitializer"):
+    if value.startswith("@"):
+        return WORD
+    if value in ("false", "null", "zeroinitializer"):
         return Span(0, 0)
     if value == "true":
         return Span(1, 1)
@@ -104,6 +106,12 @@ def incoming(ins, pred, slot):
 def evaluate(ins, env, snapshot, pred, slot, calls):
     op = ins["op"]
     flags = ins.get("flags", {})
+    if op == "icmp":
+        operands = extract.icmp_operands(ins)
+        width = int(extract.iw(ins["ty"]))
+        if operands and all(read(env, v, width) for v in operands):
+            return Span(0, 1)
+        return None
     w = int(extract.iw(ins.get("ty"), 32)) or 32
     if op == "call" and "checked" not in ins:
         name = ins["callee"]
@@ -121,11 +129,11 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
         return value and value.clip(src).clip(dst)
     if op == "phi":
         return read(snapshot, incoming(ins, pred, slot), int(extract.iw(ins["ty"])))
-    if op in SCALAR or op == "icmp":
+    if op in SCALAR:
         a, b = read(env, ins["lhs"], w), read(env, ins["rhs"], w)
         if a is None or b is None:
             return None
-        return Span(0, 1) if op == "icmp" else binary(op, flags, w, a, b)
+        return binary(op, flags, w, a, b)
     if op in ("alloca", "freeze"):
         return WORD
     if op == "gep" and (ins.get("byte_offset", 0) is not None or "stride_bytes" in ins):
@@ -178,7 +186,8 @@ def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
     edges = [(l, env) for l in successors(term)]
     if term["op"] == "cbr" and len(body) > 1:
         test = body[-2]
-        if (test.get("pred") == "ult" and test["result"] == selector and
+        if (test.get("pred") == "ult" and test["ty"].startswith("i") and
+                test["result"] == selector and
                 test["lhs"] != selector and test["lhs"] in env and
                 test["rhs"].lstrip("-").isdigit()):
             w = int(extract.iw(test["ty"], 32)) or 32

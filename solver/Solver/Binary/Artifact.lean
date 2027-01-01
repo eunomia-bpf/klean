@@ -74,7 +74,7 @@ theorem File.segment_byte (f : File) (off len base size : Nat) (w x : Bool)
   rw [getElem?_pos (f.bytes.extract off (off + len)) (a-base) h, Option.getD_some]
   simp only [ByteArray.getElem_extract, File.byte]
 
-/-- A single file-backed executable segment covers the whole function. -/
+/-- File-backed data or code. Function proofs require executable mappings. -/
 structure Mapping where
   off : Nat
   len : Nat
@@ -82,8 +82,8 @@ structure Mapping where
   size : Nat
   write : Bool
 
-def Mapping.segment (r : Mapping) (f : File) :=
-  f.segment r.off r.len r.base r.size r.write true
+def Mapping.segment (r : Mapping) (f : File) (exec : Bool := true) :=
+  f.segment r.off r.len r.base r.size r.write exec
 
 def Mapping.ok (r : Mapping) (f : File) :=
   r.off + r.len ≤ f.size ∧ r.len ≤ r.size
@@ -95,32 +95,53 @@ def File.slice (f : File) (i : Nat) : Nat → List UInt8
   | n+1 => f.data.read i :: f.slice (i+1) n
 
 theorem fetch_slice {r : Mapping} {f : File} {img : Image} {m : PhysicalMemory}
-    (valid : r.ok f) (mem : r.segment f ∈ img.segments) (loaded : Loaded img m)
+    {exec : Bool} (valid : r.ok f) (mem : r.segment f exec ∈ img.segments) (loaded : Loaded img m)
     {a n : Nat} (lo : r.base ≤ a) (hi : a+n ≤ r.base+r.len) :
     fetch m a n = f.slice (r.off + (a-r.base)) n := by
   obtain ⟨file, size⟩ := valid
   induction n generalizing a with
   | zero => rfl
   | succ n ih =>
-    have cov : (r.segment f).covers a = true := by
+    have cov : (r.segment f exec).covers a = true := by
       exact Bool.and_eq_true_iff.mpr ⟨decide_eq_true lo, decide_eq_true (show a < r.base + r.size by omega)⟩
     rw [fetch, loaded _ mem _ cov, Mapping.segment, File.segment_byte _ _ _ _ _ _ _ file lo
       (by omega), File.slice, ih (a := a+1) (by omega) (by omega)]
     rw [show r.off + (a+1-r.base) = r.off + (a-r.base) + 1 by omega]
 
+def Installed (f : File) (pc : Nat) (xs : Control.Body) : Prop :=
+  ∃ img, parse f.bytes false = some img ∧ ∀ before, Bound (layout pc xs) (load img before)
+
+theorem installed {f : File} {img : Image} {r : Mapping} {pc size : Nat} {xs : Control.Body}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f)
+    (mem : r.segment f ∈ img.segments)
+    (extent : r.base ≤ pc ∧ pc + size ≤ r.base + r.len)
+    (raw : f.slice (r.off + (pc-r.base)) size = xs.flatten)
+    (len : xs.flatten.length = size) : Installed f pc xs := by
+  refine ⟨img, parsed, fun before => Control.bound_chunks ?_⟩
+  rw [len, fetch_slice valid mem (load_loaded (parse_check parsed) before)
+    extent.1 extent.2, raw]
+
 def Linked (f : File) (pc size : Nat) (xs : Control.Body) : Prop :=
-  Control.Closed pc size xs ∧ ∃ img, parse f.bytes false = some img ∧
-    ∀ before, Bound (layout pc xs) (load img before)
+  Control.Closed pc size xs ∧ Installed f pc xs
 
 theorem linked {f : File} {img : Image} {r : Mapping} {pc size : Nat} {xs : Control.Body}
     (parsed : parse f.bytes false = some img) (valid : r.ok f)
     (mem : r.segment f ∈ img.segments)
     (extent : r.base ≤ pc ∧ pc + size ≤ r.base + r.len)
     (raw : f.slice (r.off + (pc-r.base)) size = xs.flatten)
-    (closed : Control.Closed pc size xs) : Linked f pc size xs := by
-  refine ⟨closed, img, parsed, fun before => Control.bound_chunks ?_⟩
-  rw [closed.2.1, fetch_slice valid mem (load_loaded (parse_check parsed) before)
-    extent.1 extent.2, raw]
+    (closed : Control.Closed pc size xs) : Linked f pc size xs :=
+  ⟨closed, installed parsed valid mem extent raw closed.2.1⟩
+
+def LinkedDirection (f : File) (pc size : Nat) (xs : Control.Body) : Prop :=
+  Direction.Closed pc size xs ∧ Installed f pc xs
+
+theorem linkedDirection {f : File} {img : Image} {r : Mapping} {pc size : Nat} {xs : Control.Body}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f)
+    (mem : r.segment f ∈ img.segments)
+    (extent : r.base ≤ pc ∧ pc + size ≤ r.base + r.len)
+    (raw : f.slice (r.off + (pc-r.base)) size = xs.flatten)
+    (closed : Direction.Closed pc size xs) : LinkedDirection f pc size xs :=
+  ⟨closed, installed parsed valid mem extent raw closed.2.1⟩
 
 /-- Reduce the fixed-width fields separately from the shared program-header
 reader. The bytes at offsets 16 and 18 distinguish linked x86-64 images. -/

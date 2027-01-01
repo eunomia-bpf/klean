@@ -1454,6 +1454,10 @@ def iter_functions(text, *, asm_rules=None):
                                 and abi.pointers[0][0] == 64 and 0 not in abi.non_integral
                                 and (shape := abi.layout(ins["elem"])) and shape["size_bits"] % 8 == 0):
                             ins["stride_bytes"] = shape["size_bits"] // 8
+                    if ins["op"] == "icmp" and (ptr := PTR_TYPE.fullmatch(ins["ty"])):
+                        space = int(ptr[1] or 0)
+                        if space in abi.non_integral or abi.pointers.get(space, abi.pointers[0])[0] != 64:
+                            ins["unsupported_ptr_layout"] = True
                     if ins["op"] in ("ptrtoint", "inttoptr") and abi.available:
                         ptr, integer = ((ins["from"], ins["to"]) if ins["op"] == "ptrtoint"
                                         else (ins["to"], ins["from"]))
@@ -1649,6 +1653,29 @@ def iw(ty, default=64):
     return str(default)
 
 
+PTR_TYPE = re.compile(r"ptr(?: addrspace\((\d+)\))?")
+
+
+def icmp_operands(ins):
+    """Return scalar operands as read by the evaluator, or reject the comparison."""
+    ty = ins["ty"]
+    if re.fullmatch(r"i[1-9]\d*", ty):
+        return ins["lhs"], ins["rhs"]
+    if not PTR_TYPE.fullmatch(ty) or ins.get("unsupported_ptr_layout"):
+        return None
+    values = []
+    for value in (ins["lhs"], ins["rhs"]):
+        if re.fullmatch(rf"[%@]{SYMBOL}|null|zeroinitializer|undef|poison", value):
+            values.append(value)
+        elif m := re.fullmatch(rf"inttoptr \(i([1-9]\d*) (-?\d+) to {re.escape(ty)}\)", value):
+            # First interpret the source integer at its own width, then
+            # zero-extend or truncate to the packed pointer's offset.
+            values.append(str(int(m[2]) % (1 << min(64, int(m[1])))))
+        else:
+            return None
+    return tuple(values)
+
+
 def instructions(fn):
     for block, insns in fn["blocks"]:
         for index, ins in enumerate(insns):
@@ -1707,8 +1734,14 @@ def emit_insn(ins, entry_slot=None):
              + (", disjoint := true" if fl.get("disjoint") else "") + " }")
         body = f"Instr.binop (BinOp.{op}) {f} {w} {lean_val(ins.get('lhs'), w)} {lean_val(ins.get('rhs'), w)}"
     elif op == "icmp":
-        w = iw(ins.get("ty"), 32)
-        body = f"Instr.icmp (IcmpPred.{ins['pred']}) {w} {lean_val(ins.get('lhs'), w)} {lean_val(ins.get('rhs'), w)}"
+        operands = icmp_operands(ins)
+        if operands is None:
+            body = 'Instr.extram "unsupported comparison" 0 Val.poison Val.poison'
+        else:
+            w = iw(ins["ty"])
+            ty = "IcmpType.ptr" if PTR_TYPE.fullmatch(ins["ty"]) else w
+            lhs, rhs = (lean_val(v, w) for v in operands)
+            body = f"Instr.icmp (IcmpPred.{ins['pred']}) {ty} {lhs} {rhs}"
     elif op == "select":
         body = (f"Instr.select {lean_val(ins.get('cond'), 1)} "
                 f"{lean_ty(ins.get('ty'))} {lean_val(ins.get('t'))} {lean_val(ins.get('f'))}")

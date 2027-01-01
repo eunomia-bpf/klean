@@ -3,6 +3,7 @@ import json
 import os
 import struct
 from pathlib import Path
+import struct
 import subprocess
 import tempfile
 
@@ -15,9 +16,25 @@ def main():
         work = Path(tmp)
         elf = work / "image"
         source = work / "ranges.S"
+        transfers = []
+        expected = []
+        for suffix, width, reg in (("b", 1, "%al"), ("w", 2, "%ax"), ("l", 4, "%eax")):
+            for operand, port in (("%dx", "dx"), ("$255", 255)):
+                transfers.extend([f"in{suffix} {operand}, {reg}", f"out{suffix} {reg}, {operand}"])
+                expected.extend([("input", width, port), ("output", width, port)])
         cases = {
+            "ports": "; ".join(transfers),
             "read": "endbr64; movq 8(%rdi), %rax; addq $1, %rax; ret",
             "transfer": "leaq 8(%rdi), %rsi; jmp read",
+            "select_value": ("movzbl 8(%rdi,%r12,2), %eax; shrl $2, %eax; "
+                             "cmpq $0, (%rsi); cmovne %edx, %eax; sete %cl; ret"),
+            "split_path": "testq %rdi, %rdi; je 1f; movslq (%rdi), %rax; ret; 1: xor %eax,%eax; ret",
+            "back_edge": "1: dec %ecx; jne 1b; ret",
+            "branch_store": "test %ecx,%ecx; je 1f; movl $1, (%rsi); 1: ret",
+            "mid_instruction": "je 1f+1; 1: movl $1,%eax; ret",
+            "outside": "jne read; ret",
+            "byte_store": "sete (%rdi); ret",
+            "shift_store": "shrl $1, (%rsi); ret",
             "write": "movq %rax, 8(%rdi); ret",
             "early": "ret; ret",
             "nested": "call read; ret",
@@ -25,7 +42,8 @@ def main():
         }
         source.write_text(".text\n.globl read\n" + "".join(
             f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
-            for name, body in cases.items()) + ".globl alias_read\n.set alias_read,read\n")
+            for name, body in cases.items()) + ".globl alias_read\n.set alias_read,read\n"
+            ".data\n.balign 8\n.quad read, alias_read, write, 0\n")
         subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,read", source, "-o", elf],
                        check=True)
         # Put every load segment at a different physical address.
@@ -44,9 +62,11 @@ def main():
                                          cwd=ROOT, text=True)
         report = json.loads(result)
         totals = report["tiers"]
-        assert report["translated"]["tiers"] == totals
+        assert totals["Extracted"] == len(cases) and totals["ClosedForProperty"] == 5
+        assert report["translated"]["tiers"]["Extracted"] == len(cases)
+        assert report["translated"]["tiers"]["ClosedForProperty"] == 3
         physical = [json.loads(line) for line in (out / "translated.jsonl").read_text().splitlines()]
-        assert len(physical) == 2
+        assert len(physical) == 3
         for row in physical:
             assert int(row["physical"], 16) == int(row["pc"], 16) + delta
             assert image[row["offset"]:row["offset"] + row["size"]].hex() == row["bytes"]
@@ -55,22 +75,64 @@ def main():
         proof = (out / "TranslatedReplay.lean").read_text()
         pa = int(physical[0]["physical"], 16)
         bad.write_text(proof.replace(f" {pa} ", f" {pa + 1} ", 1))
-        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
-                                  env=dict(os.environ, LEAN_PATH=str(out)),
-                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        assert rejected.returncode and "false" in rejected.stdout, rejected.stdout
-        assert totals["Extracted"] == len(cases) and totals["ClosedForProperty"] == 2
+        rejected_pa = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                     env=dict(os.environ, LEAN_PATH=str(out)),
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
+        pointers = report["pointers"]
+        assert pointers["landing"] == dict(Extracted=3, LocallyCertified=2,
+                                          ConditionallyMachineVerified=2, ClosedForProperty=2)
+        assert pointers["missed"] == {"no_landing": 1}
+        assert pointers["write_exclusion"] == pointers["landing"]
+        assert pointers["complete_targets"] == pointers["targets"] == 1
         rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
-        assert {row["exit"]: row["symbols"] for row in rows} == {
-            "return": ["alias_read", "read"], "direct_jump": ["transfer"]}
+        assert {tuple(row["symbols"]): row["exit"] for row in rows} == {
+            ("alias_read", "read"): "return", ("transfer",): "direct_jump",
+            ("select_value",): "return", ("split_path",): "conditional_graph",
+            ("back_edge",): "conditional_graph"}
+        report = json.loads(result)["ports"]
+        assert report["layout_checked"] and set(report["tiers"].values()) == {len(expected)}
+        ports = [json.loads(line) for line in (out / "ports.jsonl").read_text().splitlines()]
+        assert [(r["direction"], r["width"], r["port"]) for r in ports] == expected
         # Reverse the direction of the memory move, retaining the same length.
         load = bytes.fromhex("488b4708")
         assert image.count(load) == 1
-        elf.write_bytes(image.replace(load, bytes.fromhex("48894708")))
+        # Replace one port instruction with a same-size NOP pair.
+        pattern = bytes.fromhex("eceee4ffe6ff")
+        assert image.count(pattern) == 1
+        mutated = image.replace(pattern, bytes.fromhex("eceee4ff9090"))
+        elf.write_bytes(mutated.replace(load, bytes.fromhex("48894708")))
         changed = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "changed"],
                                           cwd=ROOT, text=True)
-        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 1
-        assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 1
+        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 4
+        assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2
+        assert json.loads(changed)["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
+        after = json.loads(changed)["pointers"]
+        assert after["landing"] == pointers["landing"]
+        assert after["write_exclusion"]["ClosedForProperty"] == 0
+
+        # The original receipt must reject changes in code, slot or symbol extent.
+        def rejected():
+            stale = subprocess.run(["lake", "env", "lean", out / "Pointers.lean"],
+                                   cwd=ROOT, stdout=subprocess.PIPE, text=True)
+            assert stale.returncode and "decide" in stale.stdout, stale.stdout
+
+        rejected()
+        pc = int(next(r["pc"] for r in rows if "read" in r["symbols"]), 16).to_bytes(8, "little")
+        sections = subprocess.check_output(["objdump", "-h", elf], text=True)
+        off = next(int(line.split()[5], 16) for line in sections.splitlines()
+                   if line.split()[1:2] == [".data"])
+        assert image[off:off+16] == pc * 2
+        elf.write_bytes(image[:off] + bytes(8) + image[off+8:])
+        rejected()
+
+        pointer = json.loads((out / "pointers.jsonl").read_text().splitlines()[0])
+        shoff, = struct.unpack_from("<Q", image, 40)
+        stride, = struct.unpack_from("<H", image, 58)
+        table, = struct.unpack_from("<Q", image, shoff + pointer["table"] * stride + 24)
+        size = table + pointer["symbol"] * 24 + 16
+        elf.write_bytes(image[:size] + bytes(8) + image[size+8:])
+        rejected()
 
 
 if __name__ == "__main__":

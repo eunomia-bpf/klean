@@ -1,0 +1,9 @@
+# Nested counter: increments and decrements may repeat.
+[asm_globals]
+__preempt_count = "preempt"
+
+[asm.preemptInc]
+acquire = "pinned"
+
+[asm.preemptDec]
+release = "pinned"

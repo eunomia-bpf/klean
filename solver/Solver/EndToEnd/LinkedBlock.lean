@@ -16,6 +16,13 @@ inductive Action where
   | mov (z : Size) (dst : GPR) (src : Operand)
   | alu (z : Size) (kind : BinKind) (dst : GPR) (src : Operand)
   | lea (z : Size) (dst : GPR) (ea : Ea)
+  | extend (kind : MovxKind) (dstSize srcSize : Size) (dst : GPR) (src : Operand)
+  | flags (test : Bool) (z : Size) (lhs : Operand) (rhs : Val)
+  | compare (test : Bool) (z : Size) (lhs : Operand) (rhs : GPR)
+  | set (cc : Cc) (dst : GPR)
+  | select (cc : Cc) (z : Size) (dst : GPR) (src : Operand)
+  | unary (k : UnKind) (z : Size) (dst : GPR)
+  | shift (k : ShiftKind) (z : Size) (dst : GPR) (amt : ShiftAmt)
   | exit
   | jump (disp : Val)
 
@@ -24,6 +31,13 @@ def Action.op : Action → Op
   | .mov z d src => .mov z (.reg d) src
   | .alu z k d r => .bin k z (.reg d) r
   | .lea z d ea => .lea z d ea
+  | .extend k dst src r x => .movx k dst src r x
+  | .flags t z x v => .bin (if t then .test else .cmp) z x (.imm v)
+  | .compare t z x r => .bin (if t then .test else .cmp) z x (.reg r)
+  | .set cc d => .setcc cc (.reg d)
+  | .select cc z d src => .cmov cc z d src
+  | .unary k z d => .un k z (.reg d)
+  | .shift k z d amt => .shift k z (.reg d) amt
   | .exit => X64.operation .exit
   | .jump d => .jmp (.rel d)
 
@@ -44,8 +58,45 @@ private def reg (lo hi : Nat) : GPR := GPR.ofIndex (Fin.ofNat 16 (lo % 8 + hi % 
 private def arithmetic (group : Nat) : Option BinKind :=
   [BinKind.add, .or, .adc, .sbb, .and, .sub, .xor, .cmp][group]?
 
-/-- Single REX, no address-size override. SIB and legacy high byte
-registers are outside this subset. All fields consume the exact span. -/
+/-- Consume the addressing bytes, leaving any immediate for the opcode.
+With mod 00, base 5 in a SIB means no base, unlike r/m 5 without SIB. -/
+private def operand (m rex : Nat) (xs : Bytes) : Option (Operand × Bytes) := do
+  let mode := m / 64
+  if mode == 3 then return (.reg (reg m rex), xs)
+  let sib := m % 8 == 4
+  let (base, index, scale, tail) ← if sib then do
+    let h :: rest := xs | none
+    let idx := reg (h.toNat / 8) (rex / 2)
+    let scale ← [Scale.s1, .s2, .s4, .s8][h.toNat / 64]?
+    pure (h.toNat % 8, if idx == .rsp then none else some idx, scale, rest)
+  else pure (m % 8, none, Scale.s1, xs)
+  let special := mode == 0 && base == 5
+  let n := if mode == 1 then 1 else if mode == 2 || special then 4 else 0
+  let disp ← if n == 0 then some 0 else signed n (tail.take n)
+  let ea : Ea := if special && !sib then { ripRel := true, disp } else
+    { base := if special then none else some (reg base rex),
+      index, scale, disp }
+  return (.mem ea, tail.drop n)
+
+private def extended (rex : Nat) (z : Size) (args : Bytes) : Option Action := do
+  let op :: m :: rest := args | none
+  let (src, tail) ← operand m.toNat rex rest
+  guard tail.isEmpty
+  let dst := reg (m.toNat / 8) (rex / 4)
+  let low := rex != 0 || m.toNat < 192 || m.toNat % 8 < 4
+  if op.toNat / 16 == 9 then
+    guard (m.toNat ≥ 192 && low)
+    return .set (← Cc.all[op.toNat % 16]?) (reg m.toNat rex)
+  if op.toNat / 16 == 4 then
+    return .select (← Cc.all[op.toNat % 16]?) z dst src
+  guard (op == 0xb6 || op == 0xb7 || op == 0xbe || op == 0xbf)
+  let byte := !op.toNat.testBit 0
+  guard (!byte || low)
+  return .extend (if op.toNat.testBit 3 then .sign else .zero) z
+    (if byte then .b else .w) dst src
+
+/-- A single optional REX. Legacy high-byte registers, segment overrides
+and operand/address size prefixes are rejected. Consume the exact span. -/
 def decode (bs : Bytes) : Option Action := do
   match bs with
   | [0xf3, 0x0f, 0x1e, 0xfa] => return .landing
@@ -63,33 +114,67 @@ def decode (bs : Bytes) : Option Action := do
     if op.toNat / 8 == 0xb0 / 8 then
       guard (rex != 0 || op.toNat % 8 < 4)
       return .mov .b (reg op.toNat rex) (.imm (← field 1 args))
+    if op == 0x0f then return ← extended rex z args
+    if op.toNat < 64 && (op.toNat % 8 == 4 || op.toNat % 8 == 5) then
+      let byte := op.toNat % 8 == 4
+      let v ← signed (if byte then 1 else 4) args
+      return .alu (if byte then .b else z) (← arithmetic (op.toNat / 8)) .rax (.imm v)
+    if op == 0xa8 || op == 0xa9 then
+      let v ← signed (if op == 0xa8 then 1 else 4) args
+      return .alu (if op == 0xa8 then .b else z) .test .rax (.imm v)
     let m :: rest := args | none
-    let mode := m.toNat / 64
+    let (src, tail) ← operand m.toNat rex rest
     let group := m.toNat / 8 % 8
     let r := reg group (rex / 4)
     let b := reg m.toNat rex
-    if mode == 3 then
-      if op == 0xc7 && group == 0 then
-        return .mov z b (.imm (← signed 4 rest))
-      if op == 0x81 || op == 0x83 then
-        let imm ← signed (if op == 0x83 then 1 else 4) rest
-        return .alu z (← arithmetic group) b (.imm imm)
-      guard rest.isEmpty
-      if op == 0x89 then return .mov z b (.reg r)
-      if op == 0x8b then return .mov z r (.reg b)
-      let k ← arithmetic (op.toNat / 8)
-      if op.toNat % 8 == 1 then return .alu z k b (.reg r)
-      guard (op.toNat % 8 == 3)
-      return .alu z k r (.reg b)
-    guard (m.toNat % 8 != 4)
-    let rel := mode == 0 && m.toNat % 8 == 5
-    let disp ← if mode == 0 && !rel then field 0 rest
-               else signed (if mode == 1 then 1 else 4) rest
-    let ea : Ea := if rel then { ripRel := true, disp } else { base := some b, disp }
-    if op == 0x8d then return .lea z r ea
-    if op == 0x8b then return .mov z r (.mem ea)
-    guard (op.toNat % 8 == 3)
-    return .alu z (← arithmetic (op.toNat / 8)) r (.mem ea)
+    let direct := m.toNat ≥ 192
+    let byte := !op.toNat.testBit 0
+    let size := if byte then Size.b else z
+    let low := !byte || rex != 0 || !direct || m.toNat % 8 < 4
+    if op == 0x80 || op == 0x81 || op == 0x83 then
+      guard low
+      let imm ← signed (if op == 0x81 then 4 else 1) tail
+      if group == 7 then return .flags false size src imm
+      guard direct
+      return .alu size (← arithmetic group) b (.imm imm)
+    if op == 0xf6 || op == 0xf7 then
+      guard low
+      if group == 0 then return .flags true size src (← signed (if byte then 1 else 4) tail)
+      guard (direct && tail.isEmpty && (group == 2 || group == 3))
+      return .unary (if group == 2 then .not else .neg) size b
+    if op == 0xc6 || op == 0xc7 then
+      guard (low && direct && group == 0)
+      return .mov size b (.imm (← signed (if byte then 1 else 4) tail))
+    if op == 0xc1 || op == 0xd1 || op == 0xd3 then
+      guard direct
+      let k ← match group with
+        | 4 => some ShiftKind.shl
+        | 5 => some ShiftKind.shr
+        | 7 => some ShiftKind.sar
+        | _ => none
+      if op == 0xc1 then
+        let [n] := tail | none
+        return .shift k z b (.imm8 n)
+      guard tail.isEmpty
+      return .shift k z b (if op == 0xd1 then .imm8 1 else .cl)
+    guard tail.isEmpty
+    if op == 0xff && direct && group < 2 then
+      return .unary (if group == 0 then .inc else .dec) z b
+    if op == 0x63 && rex.testBit 3 then return .extend .sign .q .d r src
+    if op == 0x8d then
+      let .mem ea := src | none
+      return .lea z r ea
+    guard (low && (!byte || rex != 0 || group < 4))
+    if op == 0x8a || op == 0x8b then return .mov size r src
+    if op == 0x84 || op == 0x85 then return .compare true size src r
+    if op == 0x38 || op == 0x39 then return .compare false size src r
+    if op == 0x88 || op == 0x89 then
+      guard direct
+      return .mov size b (.reg r)
+    let k ← arithmetic (op.toNat / 8)
+    if op.toNat % 8 < 2 && direct then return .alu size k b (.reg r)
+    guard (op.toNat % 8 == 2 || op.toNat % 8 == 3)
+    return .alu size k r src
 
 def check : List Bytes → Bool
   | [] => true
@@ -110,6 +195,12 @@ theorem Action.frame (a : Action) (n : Nat) (s : Cpu) (live : s.stopped = false)
   | lea z d ea => exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
   | mov z d src => exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
   | alu z k d r => cases k <;> exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
+  | extend | select | set => exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
+  | flags t z x v | compare t z x v =>
+    cases t <;> cases x <;> exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
+  | unary k z d => cases k <;> exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
+  | shift k z d amt =>
+    cases amt <;> cases k <;> simp only [op] <;> split <;> exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
   | exit =>
     simp only [op, X64.operation, terminal, Bool.true_eq_false, false_implies, and_true]
     split <;> cases h : s.ms <;> simp [Cpu.halt, h]

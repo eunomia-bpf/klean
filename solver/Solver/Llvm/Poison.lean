@@ -242,6 +242,9 @@ theorem evalScalar_below {r t : Rt} (h : StateBelow r t) (w : Nat) (v : Val) :
     cases e : t.get n with
     | none => simp [e, OptBelow] at below
     | some y => exact ⟨y, rfl, by simpa [e, OptBelow] using below⟩
+  | glob n =>
+    have addr : t.globalAddr = r.globalAddr := by rw [h.rest]
+    exact ⟨x, by simpa [evalScalar, addr] using hx, .refl x⟩
   | arg i =>
     have args : t.args = r.args := by rw [h.rest]
     exact ⟨x, by simpa [evalScalar, args] using hx, .refl x⟩
@@ -343,11 +346,12 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
     obtain ⟨z', hz', bz⟩ := binary bx by_ z hz
     exact ⟨_, ⟨x', hx', y', hy', z', hz', rfl⟩, h.bind name bz⟩
   | icmp pred w a b =>
+    have order : t.ptrOrder = r.ptrOrder := by rw [h.rest]
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff] at run ⊢
     obtain ⟨x, hx, y, hy, rest⟩ := run
     obtain ⟨x', hx', bx⟩ := evalScalar_below h _ _ x hx
     obtain ⟨y', hy', by_⟩ := evalScalar_below h _ _ y hy
-    simp only [hx', hy', Option.some.injEq, exists_eq_left']
+    simp only [hx', hy', order, Option.some.injEq, exists_eq_left']
     cases x with
     | word x =>
       cases y with

@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Build and replay an upstream BusyBox release against the shared musl build."""
+import argparse
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+from build import HERE, MUSL, PIN, build_target, digest
+
+ROOT = HERE.parents[1]
+BIN = ROOT / ".lake/build/bin"
+SOLVE = BIN / "klean-solve"
+
+
+def run(*args, cwd=ROOT, **kwargs):
+    return subprocess.run(args, check=True, cwd=cwd, **kwargs)
+
+
+def load(path):
+    return json.loads(path.read_text())
+
+
+def dynamic_symbols(path, imported):
+    lines = run("readelf", "-W", "--dyn-syms", path, capture_output=True, text=True).stdout
+    return {cols[7]: cols[3] for line in lines.splitlines()
+            if len(cols := line.split()) >= 8 and cols[0].removesuffix(":").isdigit()
+            and (cols[6] == "UND") == imported}
+
+
+def runtime(image, loader):
+    dynamic = run("readelf", "-Wd", image, capture_output=True, text=True).stdout
+    needed = [line.split("[")[1].split("]")[0] for line in dynamic.splitlines() if "(NEEDED)" in line]
+    imports = dynamic_symbols(image, True)
+    exports = dynamic_symbols(loader, False)
+    if needed != ["libc.so"] or not imports or not imports.items() <= exports.items():
+        raise ValueError("dynamic imports do not match the musl build")
+    # Invoke this precise loader even on hosts without a system musl install.
+    env = {k: v for k, v in os.environ.items() if not k.startswith("LD_")}
+    applets = run(loader, image, "--list", env=env, capture_output=True, text=True).stdout.splitlines()
+    echo = run(loader, image, "echo", "hello", "world", env=env, capture_output=True)
+    if echo.stdout != b"hello world\n" or echo.stderr:
+        raise ValueError("unexpected echo output")
+    return dict(applets=applets, echo_stdout=echo.stdout.decode(),
+                musl_version=MUSL["version"], needed=needed,
+                imported_functions=sorted(k for k, v in imports.items() if v == "FUNC"),
+                other_imports={k: v for k, v in imports.items() if v != "FUNC"})
+
+
+def extract(build, work):
+    ir = work / "ir"
+    ir.mkdir()
+    run(BIN / "klean-extract", "llvm", "--build-dir", build, "--work-dir", ir,
+        "--jobs", "4", "--json", work / "extract.json", "--asm-jsonl", work / "sites.jsonl",
+        "--layout-jsonl", work / "layouts.jsonl")
+    inventory = load(work / "extract.json")
+    commands = load(build / "compile_commands.json")
+    assembly = [Path(c["file"]).name for c in commands if c["file"].endswith((".s", ".S"))]
+    units = list(ir.rglob("*.ll"))
+    functions = sum(line.startswith("define ") for p in units for line in p.read_text().splitlines())
+    if not (len(commands) - len(assembly) == len(units) == inventory["tus_parsed"]
+            and functions == inventory["functions_total"] == inventory["functions_extracted"]):
+        raise ValueError("incomplete LLVM inventory")
+    return dict(c_units=len(units), standalone_assembly=assembly, functions=functions,
+                unknown_ops=inventory["ops_unknown"], inline_asm=inventory["inline_asm_calls"])
+
+
+def flow(work, functions):
+    ir = work / "ir"
+    run(SOLVE, "flow", "scc", "--work-dir", ir, "--json", work / "scc.json")
+    graph = load(work / "scc.json")
+    stats, rows = graph["stats"], graph["rows"]
+    if not stats["replayed"] or len(rows) != functions:
+        raise ValueError("incomplete call graph replay")
+    sites = [dict(caller=row["name"], block=s["block"], index=s["index"],
+                  targets=[rows[i]["name"] for i in s["targets"]])
+             for row in rows for s in row["sites"] if s["indirect"]]
+    return dict(scc=stats, indirect_sites=sites)
+
+
+def selectors(build, work):
+    ir = work / "ir"
+    run(SOLVE, "flow", "--work-dir", ir, "--snapshot-build", build,
+        "--cutpoints", work / "cutpoints.json")
+    run(SOLVE, "flow", "--work-dir", ir, "--reduced-product", "--json", work / "reduced.json")
+    reduced = load(work / "reduced.json")
+    reduced.pop("functions")
+    if reduced.pop("ir_sha256") != {str(p): digest(p) for p in ir.rglob("*.ll")}:
+        raise ValueError("reduced product used a different snapshot")
+    return dict(cutpoints=load(work / "cutpoints.json"), reduced_product=reduced)
+
+
+def linked(build, image, work):
+    run(SOLVE, "asm", "--linked", image, "--ssa-dir", work / "ir",
+        "--snapshot-build", build, "--json", work / "linked.json")
+    report = load(work / "linked.json")
+    entries = report.pop("entries")
+    closed = {r["address"] for r in entries if r.get("residual") == []
+              or r.get("boundary", {}).get("residual") == []}
+    if (report["sha256"] != digest(image) or report["LinkedBinaryClosed"] != len(closed)
+            or len(entries) != report["tiers"]["Extracted"]):
+        raise ValueError("inconsistent linked receipts")
+    return report
+
+
+def ranges(image, work):
+    manifest = work / "regions.jsonl"
+    with manifest.open("w") as out:
+        run(sys.executable, "extractor/elf/extract_asm_regions.py", "--functions", image, stdout=out)
+    sha = digest(image)
+    regions = [json.loads(line) for line in manifest.read_text().splitlines()]
+    if not regions or any(r["sha256"] != sha for r in regions):
+        raise ValueError("wrong or empty ELF inventory")
+    result = {}
+    for option, prop in [("--direction", "Direction"), ("--whole", "Control")]:
+        proof = work / f"{prop}.proof"
+        with proof.open("w") as out, (work / f"{prop}.log").open("w") as log:
+            run("lake", "env", "lean", "--run", "tests/binary/check.lean", option,
+                image, manifest, stdout=out, stderr=log)
+        # The generator only proposes ranges. Count audited theorems after replay.
+        with proof.open() as stream:
+            run("lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin", stdin=stream)
+        lines = proof.read_text().splitlines()
+        count = sum(line.startswith("theorem range") for line in lines)
+        if count > len(regions) or count != sum("Klean.constantOk" in line for line in lines):
+            raise ValueError("inconsistent range receipts")
+        result[prop] = dict(Extracted=len(regions), LocallyCertified=count,
+                            ConditionallyMachineVerified=count, ClosedForProperty=count)
+    return result
+
+
+def sweep(root, musl, work):
+    build, image, loader = build_target(root, musl, work)
+    inputs = [image, loader, build / ".config", build / "compile_commands.json",
+              build / "busybox_unstripped.map"]
+    before = {p.name: digest(p) for p in inputs}
+    report = dict(release=PIN, sha256=before, runtime=runtime(image, loader),
+                  config=[s for s in (build / ".config").read_text().splitlines() if s.startswith("CONFIG_")],
+                  clang=run("clang", "--version", capture_output=True, text=True).stdout.splitlines()[0])
+    inventory = extract(build, work)
+    snapshot = {p: digest(p) for p in (work / "ir").rglob("*.ll")}
+    report["llvm"] = inventory | flow(work, inventory["functions"]) | selectors(build, work)
+    report["linked"] = linked(build, image, work)
+    report["LinkedBinaryClosed"] = report["linked"]["LinkedBinaryClosed"]
+    report["sized_ranges"] = ranges(image, work)
+    report["range_scope"] = {
+        "Direction": "DF discipline from a clear direction flag on entry",
+        "Control": "Local successor and exit discipline on ready instructions",
+        "unit": "sized ELF .text range at its linked address before dynamic loading",
+    }
+    report["open_obligations"] = [
+        "Compiler and linker correspondence, runtime relocations and indirect target binding",
+        "musl implementation contracts and Linux syscall entry, handlers and return",
+        "Hardware execution, page tables, interrupts, console routing and UART trace",
+    ]
+    if (before != {p.name: digest(p) for p in inputs}
+            or snapshot != {p: digest(p) for p in (work / "ir").rglob("*.ll")}):
+        raise ValueError("inputs changed during verification")
+    (work / "coverage.json").write_text(json.dumps(report, indent=2) + "\n")
+    return report
+
+
+def summary(report):
+    llvm, elf = report["llvm"], report["linked"]
+    print("BusyBox SHA-256", report["sha256"]["busybox"])
+    print("Imported musl functions", len(report["runtime"]["imported_functions"]))
+    print("Applets", *report["runtime"]["applets"])
+    print("Echo stdout", repr(report["runtime"]["echo_stdout"]))
+    properties = {
+        "SCC ReadOnly": llvm["scc"]["read_only"]["after"],
+        "SCC StepBound": llvm["scc"]["step_bound"]["after"],
+        **llvm["cutpoints"],
+        "ReducedProduct": llvm["reduced_product"]["tiers"],
+        "Linked frame": elf["tiers"],
+        **{f"Linked {k}": elf["boundary"][k] for k in ("ret", "tail", "syscall")},
+        **report["sized_ranges"],
+    }
+    tiers = ("Extracted", "LocallyCertified", "ConditionallyMachineVerified", "ClosedForProperty")
+    print("Property", *tiers, sep="\t")
+    for prop, values in properties.items():
+        print(prop, *(values[t] for t in tiers), sep="\t")
+    print("LinkedBinaryClosed", report["LinkedBinaryClosed"])
+    for gap in report["open_obligations"]:
+        print("Open", gap)
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--target-dir", type=Path, required=True)
+    ap.add_argument("--musl-dir", type=Path, help="defaults to the sibling musl-1.2.5 directory")
+    args = ap.parse_args()
+    root = args.target_dir.resolve()
+    musl = (args.musl_dir or root.parent / ("musl-" + MUSL["version"])).resolve()
+    if root.is_relative_to(ROOT) or musl.is_relative_to(ROOT) or root == musl:
+        ap.error("use distinct target directories outside the checkout")
+    root.mkdir(parents=True, exist_ok=True)
+    work = Path(tempfile.mkdtemp(prefix="run-", dir=root))
+    print("Report directory", work, flush=True)
+    summary(sweep(root, musl, work))
+
+
+if __name__ == "__main__":
+    main()

@@ -126,6 +126,7 @@ jobs:
           python3 solver/flow/solve.py --help >/dev/null
           python3 usecases/linux/ci/smoke.py --lean
           PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 usecases/musl/ci/smoke.py
+          PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 usecases/busybox/ci/smoke.py
           python3 tests/llvm/diff_check.py /tmp/klean-llvm-diff
           python3 tests/llvm/symbolic_check.py /tmp/klean-llvm-symbolic
           python3 tests/llvm/ub_check.py /tmp/klean-llvm-ub

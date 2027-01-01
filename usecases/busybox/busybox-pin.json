@@ -1,0 +1,5 @@
+{
+  "version": "1.37.0",
+  "upstream": "https://busybox.net/downloads/busybox-1.37.0.tar.bz2",
+  "provenance": "Upstream BusyBox release archive, built out of tree without patches"
+}

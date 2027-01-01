@@ -1,6 +1,7 @@
 import Solver.Certificate.LinkedArrayDecode
 import Solver.Certificate.LinkedArrayMemory
 import Solver.Certificate.LinkedOperand
+import Solver.Certificate.Translation
 import Solver.AxiomGate
 import Solver.Core
 import Solver.Core.Submachine
@@ -991,6 +992,25 @@ open Lean
     ``Solver.EndToEnd.Simulation.satisfied_observed,
     ``Solver.EndToEnd.Simulation.ofReachable,
     ``Solver.EndToEnd.Simulation.ofReachable_start,
+    ``Solver.EndToEnd.Simulation.cutView,
+    ``Solver.EndToEnd.Simulation.cutpoints,
+    ``Solver.EndToEnd.Simulation.Alignment.agrees,
+    ``Solver.EndToEnd.Simulation.suffix,
+    ``Solver.EndToEnd.Simulation.silent_reachable,
+    ``Solver.Certificate.LinkedValue.issue_of_fetch,
+    ``Solver.Certificate.LinkedValue.unique,
+    ``Solver.Certificate.LinkedValue.covers_fetch,
+    ``Solver.Certificate.Translation.SSA.deterministic,
+    ``Solver.Certificate.Translation.SSA.valid,
+    ``Solver.Certificate.Translation.SSA.advance_sound,
+    ``Solver.Certificate.Translation.sync_sound,
+    ``Solver.Certificate.Translation.complete,
+    ``Solver.Certificate.Translation.replay_sound,
+    ``Solver.Certificate.Translation.transfer,
+    ``Solver.Certificate.Translation.install,
+    ``Solver.Certificate.Translation.closed,
+    ``Solver.Certificate.Translation.align_return,
+    ``Solver.Certificate.Translation.constant,
     ``Solver.EndToEnd.Simulation.discharge_refinement,
     ``Solver.Machine.Transaction.choice_step,
     ``Solver.Machine.Transaction.Publication.stores_trace,
@@ -1768,6 +1788,7 @@ open Lean
     ``Solver.Certificate.LinkedFlow.verified,
     ``Solver.Certificate.LinkedRead.flowPaired,
     ``Solver.Certificate.LinkedValue.setup_frame,
+    ``Solver.Certificate.LinkedValue.Run.terminal,
     ``Solver.Certificate.LinkedValue.Run.satisfies,
     ``Solver.Certificate.LinkedValue.execute,
     ``Solver.Certificate.LinkedValue.loaded,

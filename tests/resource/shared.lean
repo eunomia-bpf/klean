@@ -6,7 +6,7 @@ why requirements add up across threads instead of sharing one unit. -/
 
 open Solver.Core Solver.Resource Solver.Resource.Shared Iris
 
-def entry (acts : List Act) : Block := ⟨acts, [], true, [0]⟩
+def entry (acts : List Act) : Block := ⟨acts, [], true, [0], []⟩
 /-- Takes a unit and gives it back. -/
 def pin : Fn := ⟨⟨0, 1, [0]⟩, [entry [.acq 1, .need, .rel 1]]⟩
 /-- Releases a unit that its caller owns. -/
@@ -21,7 +21,7 @@ def putter : Thread := ⟨1, put, entry [.rel 1], 1⟩
 theorem valid : ∀ th ∈ [pinner, putter, putter], th.Checked tree := by
   intro th mem
   simp only [List.mem_cons, List.not_mem_nil, or_false] at mem
-  rcases mem with rfl | rfl | rfl <;> exact ⟨rfl, rfl, by decide⟩
+  rcases mem with rfl | rfl | rfl <;> exact ⟨rfl, rfl, by decide, by decide⟩
 
 /-- Three threads, two units owned by the releasing ones and one unowned. -/
 def first : World := start 1 [pinner, putter, putter]
@@ -30,15 +30,15 @@ example : first.count = 3 := by decide
 
 -- The first thread acquires, then another releases before it is done.
 def afterAcq : World :=
-  ⟨4, false, [[⟨0, 0, [.need, .rel 1]⟩], [⟨1, 0, [.rel 1]⟩], [⟨1, 0, [.rel 1]⟩]]⟩
+  ⟨4, false, [[⟨0, 0, [.need, .rel 1], none⟩], [⟨1, 0, [.rel 1], none⟩], [⟨1, 0, [.rel 1], none⟩]]⟩
 def afterPut : World :=
-  ⟨3, false, [[⟨0, 0, [.need, .rel 1]⟩], [⟨1, 0, []⟩], [⟨1, 0, [.rel 1]⟩]]⟩
+  ⟨3, false, [[⟨0, 0, [.need, .rel 1], none⟩], [⟨1, 0, [], none⟩], [⟨1, 0, [.rel 1], none⟩]]⟩
 
 theorem acquires : Shared.Step tree first afterAcq :=
-  .thread [] [[⟨1, 0, [.rel 1]⟩], [⟨1, 0, [.rel 1]⟩]] (c := 3) .acq
+  .thread [] [[⟨1, 0, [.rel 1], none⟩], [⟨1, 0, [.rel 1], none⟩]] (c := 3) .acq
 
 theorem releases : Shared.Step tree afterAcq afterPut :=
-  .thread [[⟨0, 0, [.need, .rel 1]⟩]] [[⟨1, 0, [.rel 1]⟩]] (c := 4) (.rel (by decide))
+  .thread [[⟨0, 0, [.need, .rel 1], none⟩]] [[⟨1, 0, [.rel 1], none⟩]] (c := 4) (.rel (by decide))
 
 /-- The acquisition is an ownership update of the acting thread's share only. -/
 example (R : UPred (Auth Nat)) :=
@@ -63,14 +63,14 @@ example (w : World) (run : Shared.Steps tree first w) (done : ∀ k ∈ w.stacks
 
 /-- Each releasing thread meets its own requirement, but one unit cannot be
 owned by both: the second release underflows. -/
-example : ∃ w, Shared.Steps tree ⟨1, false, [[⟨1, 0, [.rel 1]⟩], [⟨1, 0, [.rel 1]⟩]]⟩ w ∧
+example : ∃ w, Shared.Steps tree ⟨1, false, [[⟨1, 0, [.rel 1], none⟩], [⟨1, 0, [.rel 1], none⟩]]⟩ w ∧
     w.failed = true := by
-  have one : Shared.Step tree ⟨1, false, [[⟨1, 0, [.rel 1]⟩], [⟨1, 0, [.rel 1]⟩]]⟩
-      ⟨0, false, [[⟨1, 0, []⟩], [⟨1, 0, [.rel 1]⟩]]⟩ :=
-    .thread [] [[⟨1, 0, [.rel 1]⟩]] (c := 1) (.rel (by decide))
-  have two : Shared.Step tree ⟨0, false, [[⟨1, 0, []⟩], [⟨1, 0, [.rel 1]⟩]]⟩
-      ⟨0, true, [[⟨1, 0, []⟩], [⟨1, 0, []⟩]]⟩ :=
-    .thread [[⟨1, 0, []⟩]] [] (c := 0) (.relShort (by decide))
+  have one : Shared.Step tree ⟨1, false, [[⟨1, 0, [.rel 1], none⟩], [⟨1, 0, [.rel 1], none⟩]]⟩
+      ⟨0, false, [[⟨1, 0, [], none⟩], [⟨1, 0, [.rel 1], none⟩]]⟩ :=
+    .thread [] [[⟨1, 0, [.rel 1], none⟩]] (c := 1) (.rel (by decide))
+  have two : Shared.Step tree ⟨0, false, [[⟨1, 0, [], none⟩], [⟨1, 0, [.rel 1], none⟩]]⟩
+      ⟨0, true, [[⟨1, 0, [], none⟩], [⟨1, 0, [], none⟩]]⟩ :=
+    .thread [[⟨1, 0, [], none⟩]] [] (c := 0) (.relShort (by decide))
   exact ⟨_, .tail (.tail (.refl _) one) two, rfl⟩
 
 def platform : Platform where

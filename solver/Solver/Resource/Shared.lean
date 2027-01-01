@@ -15,6 +15,9 @@ thread underflows, and every step changes only the share of the acting thread.
 The shared step reads the shared value alone. Shares are proof state. Each
 counter action is a single step, so the atomicity of the real operation is a
 premise of any use on a machine.
+
+A restore writes an absolute value, which would discard the shares of other
+threads. Graphs used here therefore neither save nor restore.
 -/
 
 namespace Solver.Resource.Shared
@@ -42,6 +45,48 @@ theorem Steps.trans {t : Tree} {w u v : World} (a : Steps t w u) (b : Steps t u 
   | refl => exact a
   | tail _ step ih => exact .tail ih step
 
+/-- Actions whose effect does not depend on the whole counter value. -/
+def local_ : Act → Bool
+  | .save | .restore => false
+  | _ => true
+
+def localGraph (t : Tree) : Bool :=
+  t.toList.all fun F => F.blocks.all fun B => B.acts.all local_
+
+private def LocalStack (k : List Frame) : Prop := ∀ fr ∈ k, fr.rest.all local_ = true
+
+private theorem localBlock {t : Tree} (ok : localGraph t = true) {f b : Nat} {F : Fn} {B : Block}
+    (hf : t.lookup f = some F) (hb : F.blocks[b]? = some B) : B.acts.all local_ = true :=
+  List.all_eq_true.mp (List.all_eq_true.mp ok F (Tree.member hf)) B (List.mem_of_getElem? hb)
+
+private theorem localStep {t : Tree} (ok : localGraph t = true) {s u : Resource.State}
+    (step : Resource.Step t s u) (h : LocalStack s.stack) : LocalStack u.stack := by
+  cases step <;> intro fr mem <;> simp only [LocalStack, List.mem_cons] at h mem
+  case call hg hB =>
+    rcases mem with rfl | rfl | mem
+    · exact localBlock ok hg hB
+    · have := h _ (.inl rfl)
+      simp only [List.all_cons, Bool.and_eq_true] at this
+      exact this.2
+    · exact h _ (.inr mem)
+  case jump hf _ _ hN =>
+    rcases mem with rfl | mem
+    · exact localBlock ok hf hN
+    · exact h _ (.inr mem)
+  case ret => exact h _ (.inr mem)
+  all_goals
+    rcases mem with rfl | mem
+    · have := h _ (.inl rfl)
+      simp only [List.all_cons, Bool.and_eq_true] at this
+      exact this.2
+    · exact h _ (.inr mem)
+
+private theorem localRun {t : Tree} (ok : localGraph t = true) {s u : Resource.State}
+    (run : Resource.Steps t s u) (h : LocalStack s.stack) : LocalStack u.stack := by
+  induction run with
+  | refl => exact h
+  | tail _ step ih => exact localStep ok step ih
+
 /-- A thread runs `root`, whose entry block is `block`, and starts with `held`
 units of the counter. -/
 structure Thread where
@@ -54,6 +99,7 @@ structure Thread.Checked (t : Tree) (th : Thread) : Prop where
   found : t.lookup th.root = some th.fn
   first : th.fn.blocks[0]? = some th.block
   covered : th.fn.sum.req ≤ th.held
+  loc : localGraph t = true
 
 def Thread.start (th : Thread) : Resource.State := Resource.initial th.root th.block th.held
 
@@ -75,24 +121,28 @@ structure Split (t : Tree) (frame : Nat) (threads : List Thread) (w : World)
 provided that no step from the share fails. -/
 private theorem onShare {t : Tree} {h other c' : Nat} {f' : Bool} {k k' : List Frame}
     (step : Resource.Step t ⟨h + other, false, k⟩ ⟨c', f', k'⟩)
-    (safe : ∀ u, Resource.Step t ⟨h, false, k⟩ u → u.failed = false) :
+    (safe : ∀ u, Resource.Step t ⟨h, false, k⟩ u → u.failed = false)
+    (loc : LocalStack k) :
     ∃ h', c' = h' + other ∧ f' = false ∧ Resource.Step t ⟨h, false, k⟩ ⟨h', false, k'⟩ := by
   generalize before : (⟨h + other, false, k⟩ : Resource.State) = s at step
   generalize after : (⟨c', f', k'⟩ : Resource.State) = u at step
   cases step <;> simp only [Resource.State.mk.injEq] at before after <;>
     obtain ⟨hc, -, rfl⟩ := before <;> obtain ⟨rfl, rfl, rfl⟩ := after
-  case acq n r k => exact ⟨h + n, by omega, rfl, .acq⟩
-  case rel f b n r k le =>
+  case acq n r v k => exact ⟨h + n, by omega, rfl, .acq⟩
+  case rel f b n r v k le =>
     by_cases enough : n ≤ h
     · exact ⟨h - n, by omega, rfl, .rel enough⟩
     · exact absurd (safe _ (.relShort (by omega))) (by simp)
-  case relShort f b n r k short =>
+  case relShort f b n r v k short =>
     exact absurd (safe _ (.relShort (show h < n by omega))) (by simp)
   case need =>
     cases h with
     | zero => exact absurd (safe _ .needZero) (by simp)
     | succ h => exact ⟨h + 1, by omega, rfl, .need⟩
-  case needZero f b r k =>
+  case save => exact absurd (loc _ (List.mem_cons_self ..)) (by simp [local_])
+  case restore => exact absurd (loc _ (List.mem_cons_self ..)) (by simp [local_])
+  case restoreUnset => exact absurd (loc _ (List.mem_cons_self ..)) (by simp [local_])
+  case needZero f b r v k =>
     obtain rfl : h = 0 := by omega
     exact absurd (safe _ .needZero) (by simp)
   case call hg hB => exact ⟨h, hc.symm, rfl, .call hg hB⟩
@@ -148,7 +198,14 @@ theorem Split.step (ok : check t = true) (valid : ∀ th ∈ threads, th.Checked
       have who := valid th (split.threads ▸ List.mem_map_of_mem mem)
       exact (sound ok who.found who.first who.covered
         ((split.runs _ mem).tail next)).noUnderflow
-    obtain ⟨h', rfl, rfl, own⟩ := onShare one safe
+    have loc : LocalStack k := by
+      have who := valid th (split.threads ▸ List.mem_map_of_mem mem)
+      refine localRun who.loc (split.runs _ mem) ?_
+      intro fr member
+      simp only [Thread.start, Resource.initial, List.mem_singleton] at member
+      subst member
+      exact localBlock who.loc who.found who.first
+    obtain ⟨h', rfl, rfl, own⟩ := onShare one safe loc
     refine ⟨pre, th, _, ⟨h', false, k'⟩, post, rfl, ⟨?_, ?_, ?_, rfl, ?_⟩, own⟩
     · simpa using split.threads
     · simp

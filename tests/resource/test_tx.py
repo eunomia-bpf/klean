@@ -26,6 +26,36 @@ def define(name, body):
 INC, DEC = site("incq"), site("decq")
 
 
+FLAG = -9223372036854775808
+READ = 'call i64 asm "movq %gs:$1, $0", "=r,*m"(ptr elementtype(i64) @__preempt_count)'
+
+
+def write_back(name, source="%saved", mask=9223372036854775807, before="", after="",
+               done="%ok, label %out, label %retry"):
+    """Read, call a function which keeps a unit, and write the read value back."""
+    ptr = "ptr elementtype(i64) @__preempt_count"
+    return define(name, f"""  %saved = {READ}
+{before}  call void @lock(i1 true, i64 0)
+  %first = {READ}
+  %wide = shl i64 {source}, 32
+  %low = ashr exact i64 %wide, 32
+  %value = and i64 %low, {mask}
+  br label %retry
+retry:
+  %old = phi i64 [ %first, %0 ], [ %seen, %retry ]
+  %flags = and i64 %old, {FLAG}
+  %new = or disjoint i64 %flags, %value
+  %pair = call {{ i8, i64 }} asm "cmpxchgq $3, %gs:$2", "={{@ccz}},={{ax}},=*m,r,1,*m,~{{memory}}"({ptr}, i64 %new, i64 %old, {ptr})
+  %seen = extractvalue {{ i8, i64 }} %pair, 1
+  %zf = extractvalue {{ i8, i64 }} %pair, 0
+  %ok = trunc nuw i8 %zf to i1
+  call void @llvm.assume(i1 %ok)
+{after}  br i1 {done}
+out:
+  ret void
+""")
+
+
 def call(name):
     return f"  call void @{name}(i1 true, i64 0)\n"
 
@@ -69,6 +99,16 @@ UNITS = {
                        "  %b = load volatile i64, ptr addrspace(256) @__preempt_count\n")
             + straight("other", "  store i64 0, ptr @__preempt_count.copy\n",
                        '  store i64 0, ptr @"__preempt_count copy"\n'),
+    # Only a value read earlier in the same invocation restores the counter.
+    "e.ll": write_back("restores") + straight("restoring", call("restores"), call("unlock"))
+            + write_back("argument", source="%v")
+            + write_back("elsewhere", source="%g",
+                         before="  %g = load i64, ptr @stash\n")
+            + write_back("keeps_flags", mask=-1)
+            # Leaving on failure keeps the unit, so both net changes remain.
+            + write_back("on_failure", done="%ok, label %retry, label %out")
+            + write_back("later", after="  call void @lock(i1 true, i64 0)\n")
+            + write_back("unchecked", done="%c, label %out, label %retry"),
 }
 
 
@@ -86,7 +126,7 @@ class ResourceTest(unittest.TestCase):
             return done.returncode, json.loads((tmp / "r.json").read_text())
 
     def test_replay(self):
-        code, report = self.run_tool("--root", "nested")
+        code, report = self.run_tool("--root", "nested", "--flag-mask", "0x8000000000000000")
         self.assertEqual(code, 0)
         self.assertTrue(report["stats"]["replayed"])
         found = {f["name"]: (f["req"], f["peak"], f["deltas"]) for f in report["functions"]}
@@ -96,9 +136,11 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(found, {
             "unlock": (1, 0, [-1]), "lock": (0, 1, [1]), "nested": (0, 2, [0]),
             "weighted": (0, 512, [0]), "again": (0, 1, [0]),
-            "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0])})
+            "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0]),
+            # The unit kept by `lock` is gone again.
+            "restores": (0, 1, [0]), "restoring": (1, 1, [-1]), "on_failure": (0, 1, [0, 1])})
         self.assertEqual(report["stats"]["unsummarized"], {
-            "unmodeled counter update": 11, "callee without summary": 2, "unbounded height": 1,
+            "unmodeled counter update": 16, "callee without summary": 2, "unbounded height": 1,
             "no fixed point": 1})
 
     def test_root_underflow(self):

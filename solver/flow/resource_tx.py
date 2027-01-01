@@ -16,6 +16,13 @@ correspondence between IR and execution remain premises of the theorem.
 Rules with exclusions, conditional acquisition or per-object names are not
 counters; functions using them, and their callers, receive no summary.
 
+A compare-and-exchange which writes back the counter bits of a value read
+earlier in the same invocation restores the counter saved at that read. It is
+recognized only in the form `new = (x & flags) | (saved & ~flags)`, where
+`saved` is the 64-bit read itself or its low 32 bits sign-extended, and only if
+the block branches on its success flag. The restore happens on the success edge.
+For the 32-bit form, that the counter stays below 2^31 is a premise.
+
   python3 solver/flow/resource_tx.py --work-dir ir --pack pack.toml \\
       --out-dir out --json report.json
 """
@@ -87,6 +94,68 @@ def update(site, selector, bound, flags):
     return None
 
 
+def constant(text, value):
+    """Whether an LLVM i64 literal has these bits."""
+    return bool(re.fullmatch(r"-?\d+", str(text))) and (int(text) - value) % (1 << 64) == 0
+
+
+def saved_read(new, defs, flags):
+    """The SSA value whose counter bits `new` writes, if any."""
+    def masked(name, mask):
+        ins = defs.get(name, {})
+        if ins.get("op") == "and" and ins["ty"] == "i64" and constant(ins["rhs"], mask):
+            return ins["lhs"]
+
+    top = defs.get(new, {})
+    if not flags or top.get("op") != "or" or top["ty"] != "i64":
+        return None
+    for flag, value in ((top["lhs"], top["rhs"]), (top["rhs"], top["lhs"])):
+        value = masked(value, ~flags)
+        if masked(flag, flags) is None or value is None:
+            continue
+        ins = defs.get(value, {})
+        low = defs.get(ins.get("lhs"), {})
+        if (ins.get("op") == "ashr" and ins["rhs"] == "32" and low.get("op") == "shl"
+                and low["rhs"] == "32" and low["ty"] == "i64"):
+            return low["lhs"]
+        if ins.get("op") == "sext" and ins["from"] == "i32":
+            cut = defs.get(ins["v"], {})
+            if cut.get("op") == "trunc" and cut["from"] == "i64" and cut["to"] == "i32":
+                return cut["v"]
+        return value
+
+
+def restore_of(ins, block, defs, bound, flags):
+    """The saved SSA value, its counter and the success label, if this
+    compare-and-exchange restores one and the block branches on its result."""
+    site = ins["site"]
+    selector = extract.asm_selector(site)
+    if (selector[0] != "asm_globals" or selector[1] not in bound or selector[2] != "cmpxchg"
+            or site["constraints"].split(",")[:6] != ["={@ccz}", "={ax}", "=*m", "r", "1", "*m"]):
+        return None
+    values = [o for o in site["operands"] if not o.endswith(" @" + selector[1])]
+    new = re.fullmatch(rf"i64 (%{extract.SYMBOL})", values[0]) if len(values) == 2 else None
+    term = block[-1]
+    if not new or term["op"] != "cbr" or term["t"] == term["f"]:
+        return None
+    flag = defs.get(term["cond"], {})
+    field = defs.get(flag.get("v"), {})
+    if (flag.get("op") != "trunc" or flag["to"] != "i1" or field.get("op") != "extractvalue"
+            or not field["raw"].endswith(f" {ins['result']}, 0")):
+        return None
+    # The restore moves to the success edge, so no action may follow it here.
+    after = block[next(k for k, other in enumerate(block) if other is ins) + 1:]
+    if any("site" in i or i["op"] in ("call", "callbr") and not i.get("callee", "").startswith(
+            "llvm.assume") for i in after):
+        return None
+    name = saved_read(new[1], defs, flags)
+    read = defs.get(name, {})
+    if "site" not in read or extract.asm_selector(read["site"]) != (
+            "asm_globals", selector[1], "read") or read["site"]["signature"].split()[-1:] != ["i64"]:
+        return None
+    return name, term["t"]
+
+
 def exposes(line, names):
     """A non-assembly instruction, other than a load, naming one of the globals."""
     line = line.strip()
@@ -124,8 +193,15 @@ def scan(unit, path, rules, resource, flags=0):
             row["reason"] = "unmodeled counter update"
             yield row
             continue
+        defs = {i["result"]: i for _, b in fn["blocks"] for i in b if i.get("result")}
+        restores = {k: found for k, (_, b) in enumerate(fn["blocks"]) for i in b
+                    if "site" in i and (found := restore_of(i, b, defs, bound, flags))}
+        saved = {name for name, _ in restores.values()}
+        if len(saved) > 1:
+            # One frame holds one saved value.
+            restores, saved = {}, set()
         blocks = []
-        for _, block in fn["blocks"]:
+        for k, (_, block) in enumerate(fn["blocks"]):
             term = block[-1] if block else {}
             op = term.get("op")
             targets = [term[k] for k in ("target", "t", "f", "default") if k in term]
@@ -149,7 +225,11 @@ def scan(unit, path, rules, resource, flags=0):
                 else:
                     continue
                 rule = summary.lookup(selector, rules)
-                if rule is not None:
+                if k in restores and "site" in ins and selector[-1] == "cmpxchg":
+                    continue
+                if ins.get("result") in saved:
+                    acts.append(("save", 0))
+                elif rule is not None:
                     found = effects_of(rule, resource)
                     if found is None:
                         row["reason"] = "rule is not a counter action"
@@ -172,6 +252,11 @@ def scan(unit, path, rules, resource, flags=0):
         if not row["reason"]:
             for src, dst in cfg["edges"]:
                 blocks[src]["succ"].append(dst)
+            for src, (_, target) in restores.items():
+                succ = blocks[src]["succ"]
+                succ[succ.index(labels[target.lstrip("%")])] = len(blocks)
+                blocks.append(dict(acts=[("restore", 0)], succ=[labels[target.lstrip("%")]],
+                                   ret=False))
             row["blocks"] = blocks
         yield row
 
@@ -225,33 +310,45 @@ def choice(name, found):
 
 def explore(blocks, summaries, limit):
     """Reachable block heights under the given callee summaries."""
-    heights = [set() for _ in blocks]
-    heights[0].add(0)
-    todo = [(0, 0)]
+    # A state is the present height and the saved height, if any.
+    states = [set() for _ in blocks]
+    states[0].add((0, None))
+    todo = [(0, 0, None)]
     low = high = 0
     deltas = set()
     while todo:
-        b, h = todo.pop()
+        b, h, m = todo.pop()
         block = blocks[b]
-        now = {h}
+        now = {(h, m)}
         for kind, callee in block["acts"]:
+            if kind == "save":
+                now = {(x, x) for x, _ in now}
+                continue
+            if kind == "restore":
+                if any(saved is None for _, saved in now):
+                    return None
+                high = max([high, *(x for x, _ in now)])
+                now = {(saved, saved) for _, saved in now}
+                continue
             req, peak, out = summaries[callee] if kind == "call" else primitive(kind, callee)
-            for x in now:
+            for x, _ in now:
                 low, high = min(low, x - req), max(high, x + peak)
-            now = {x + d for x in now for d in out}
+            now = {(x + d, saved) for x, saved in now for d in out}
             if len(now) > limit:
                 return None
-        for x in now:
+        for x, saved in now:
             high = max(high, x)
             if block["ret"]:
                 deltas.add(x)
             for j in block["succ"]:
-                if x not in heights[j]:
-                    if len(heights[j]) >= limit:
+                if (x, saved) not in states[j]:
+                    if len(states[j]) >= limit:
                         return None
-                    heights[j].add(x)
-                    todo.append((j, x))
-    return (-low, high, tuple(sorted(deltas))), [sorted(s) for s in heights]
+                    states[j].add((x, saved))
+                    todo.append((j, x, saved))
+    return (-low, high, tuple(sorted(deltas))), [
+        (sorted(x for x, m in s if m is None), sorted(p for p in s if p[1] is not None))
+        for s in states]
 
 
 def infer(rows, graph, limit):
@@ -312,10 +409,14 @@ def ints(values):
     return "[" + ", ".join(map(integer, values)) + "]"
 
 
+def pairs(values):
+    return "[" + ", ".join(f"({integer(h)}, {integer(m)})" for h, m in values) + "]"
+
+
 def render(rows, keys):
     def act(kind, callee):
-        if kind == "need":
-            return ".need"
+        if kind in ("need", "save", "restore"):
+            return f".{kind}"
         return f".{kind} {keys[callee] if kind == 'call' else callee}"
 
     def body(i):
@@ -323,8 +424,8 @@ def render(rows, keys):
         req, peak, deltas = row["summary"]
         blocks = ", ".join(
             f'⟨[{", ".join(act(*a) for a in b["acts"])}], {b["succ"]}, '
-            f'{str(b["ret"]).lower()}, {ints(h)}⟩'
-            for b, h in zip(row["blocks"], row["heights"]))
+            f'{str(b["ret"]).lower()}, {ints(h)}, {pairs(m)}⟩'
+            for b, (h, m) in zip(row["blocks"], row["heights"]))
         return f"⟨⟨{req}, {peak}, {ints(deltas)}⟩, [{blocks}]⟩"
 
     order = list(keys)

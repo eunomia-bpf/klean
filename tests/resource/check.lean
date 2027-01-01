@@ -14,19 +14,19 @@ example : ofTrace ([true] ++ [false, false]) = (ofTrace [true]).seq (ofTrace [fa
   ofTrace_append _ _
 
 def line (sum : Summary) (acts : List Act) (heights : List Int) : Fn :=
-  ⟨sum, [⟨acts, [], true, heights⟩]⟩
+  ⟨sum, [⟨acts, [], true, heights, []⟩]⟩
 
 def unlock : Fn := line ⟨1, 0, [-1]⟩ [.rel 1] [0]
 def lock : Fn := line ⟨0, 1, [1]⟩ [.acq 1] [0]
 def nested : Fn := line ⟨0, 2, [0]⟩ [.call 1, .call 1, .call 0, .call 0] [0]
 /-- Either returns or recurses inside a balanced pair. -/
 def again : Fn :=
-  ⟨⟨0, 1, [0]⟩, [⟨[], [1, 2], false, [0]⟩, ⟨[], [], true, [0]⟩,
-    ⟨[.acq 1, .need, .rel 1], [1], false, [0]⟩]⟩
+  ⟨⟨0, 1, [0]⟩, [⟨[], [1, 2], false, [0], []⟩, ⟨[], [], true, [0], []⟩,
+    ⟨[.acq 1, .need, .rel 1], [1], false, [0], []⟩]⟩
 /-- One path keeps what it acquired. -/
 def attempt : Fn :=
-  ⟨⟨0, 1, [1, 0]⟩, [⟨[], [1, 2], false, [0]⟩, ⟨[.acq 1], [], true, [0]⟩,
-    ⟨[], [], true, [0]⟩]⟩
+  ⟨⟨0, 1, [1, 0]⟩, [⟨[], [1, 2], false, [0], []⟩, ⟨[.acq 1], [], true, [0], []⟩,
+    ⟨[], [], true, [0], []⟩]⟩
 
 def table (a b c d e : Fn) : Tree :=
   .fork 2 (.fork 1 (.leaf 0 a) (.leaf 1 b))
@@ -78,7 +78,7 @@ def read (m : MachineState platform) : State := (m.cpus 0).control
 def machine : MachineSemantics platform where
   step m _ m' := Step good (read m) (read m')
 
-def entry : Block := ⟨[.call 1, .call 1, .call 0, .call 0], [], true, [0]⟩
+def entry : Block := ⟨[.call 1, .call 1, .call 0, .call 0], [], true, [0], []⟩
 
 theorem safe : ContractSatisfied machine (at_ (initial 2 entry 0))
     (contract read nested.sum 2 entry 0) := by
@@ -87,8 +87,41 @@ theorem safe : ContractSatisfied machine (at_ (initial 2 entry 0))
 
 /-- The contract is not vacuous: the machine enters its first callee. -/
 theorem moves : machine.step (at_ (initial 2 entry 0)) .tau
-    (at_ ⟨0, false, [⟨1, 0, [.acq 1]⟩, ⟨2, 0, [.call 1, .call 0, .call 0]⟩]⟩) :=
-  .call (G := lock) (B := ⟨[.acq 1], [], true, [0]⟩) rfl rfl
+    (at_ ⟨0, false, [⟨1, 0, [.acq 1], none⟩, ⟨2, 0, [.call 1, .call 0, .call 0], none⟩]⟩) :=
+  .call (G := lock) (B := ⟨[.acq 1], [], true, [0], []⟩) rfl rfl
+
+/-- Saves the counter, calls a function that keeps a unit, and writes the saved
+value back. The net change is the one at the save. -/
+def restoring : Fn :=
+  ⟨⟨0, 1, [0]⟩, [⟨[.save, .call 1, .restore], [], true, [0], []⟩]⟩
+def pair (caller : Fn) : Tree := .fork 1 (.leaf 0 caller) (.leaf 1 lock)
+
+theorem restoring_checked : check (pair restoring) = true := by decide
+-- The saved value includes what was acquired before the save.
+example : check (pair ⟨⟨0, 2, [1]⟩,
+    [⟨[.acq 1, .save, .call 1, .restore], [], true, [0], []⟩]⟩) = true := by decide
+-- A later block keeps the saved height.
+example : check (pair ⟨⟨0, 1, [0]⟩, [⟨[.save, .call 1], [1], false, [0], []⟩,
+    ⟨[.restore], [], true, [], [(1, 0)]⟩]⟩) = true := by decide
+-- A restore needs a save in the same invocation.
+example : check (pair ⟨⟨0, 1, [0]⟩, [⟨[.call 1, .restore], [], true, [0], []⟩]⟩) = false := by
+  decide
+-- The saved value of a caller is not visible to its callee.
+example : check (.fork 1 (.leaf 0 ⟨⟨0, 0, [0]⟩, [⟨[.save, .call 1], [], true, [0], []⟩]⟩)
+    (.leaf 1 (line ⟨0, 0, [0]⟩ [.restore] [0]))) = false := by decide
+-- The restored value cannot be claimed as anything else.
+example : check (pair ⟨⟨0, 1, [1]⟩, restoring.blocks⟩) = false := by decide
+-- A block cannot forget that a value was saved, or invent one.
+example : check (pair ⟨⟨0, 1, [0]⟩, [⟨[.save, .call 1], [1], false, [0], []⟩,
+    ⟨[.restore], [], true, [1], [(1, 1)]⟩]⟩) = false := by decide
+
+/-- The restore really removes the unit its callee kept. -/
+example : Steps (pair restoring) ⟨3, false, [⟨0, 0, [.save, .call 1, .restore], none⟩]⟩
+    ⟨3, false, []⟩ :=
+  .tail (.tail (.tail (.tail (.tail (.tail (.refl _) .save)
+    (.call (G := lock) (B := ⟨[.acq 1], [], true, [0], []⟩) rfl rfl)) .acq)
+    (.ret (F := lock) (B := ⟨[.acq 1], [], true, [0], []⟩) rfl rfl rfl)) .restore)
+    (.ret (F := restoring) (B := ⟨[.save, .call 1, .restore], [], true, [0], []⟩) rfl rfl rfl)
 
 -- Owner-local counter steps satisfy the vendored mover validity conditions.
 example (cell : MoverLogic.Tid → MoverLogic.Var) (inj : ∀ t u, cell t = cell u → t = u) :

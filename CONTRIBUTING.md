@@ -1,13 +1,75 @@
-# Contributing to `klean`
+# Contributing to Leancc (`eunomia-bpf/leancc`)
 
-Read [DECISIONS.md](DECISIONS.md) before opening a pull request.
+Thank you for your interest in contributing to **Leancc**! We welcome community
+pull requests covering generic solver capabilities, LLVM/C/C++/ISA modeling,
+extractor improvements, permissive-license proof library integrations, CI/test
+coverage, documentation, and verified upstream bug patches.
 
-## Mandatory Rules
-1. **Generic modeling and automatic solvers only** (ADR-001): do not add hand-written `.lean` files under `usecases/`, hand-copied CFG graphs, checked-in generated `*Src.lean` ASTs, or repetitive manual per-function WP proofs.
-2. **Respect top-level separation** (ADR-002): extraction lives in `extractor/` (`klean-extract`); modeling, solving, and checking live in `solver/` (`klean-solve`).
-3. **Pass all gates before opening a PR**:
+Before opening a pull request, please read [`AGENTS.md`](AGENTS.md),
+[`DESIGN.md`](DESIGN.md), and [`DECISIONS.md`](DECISIONS.md).
+
+## Contribution License (Inbound = Outbound Apache-2.0)
+
+Leancc is licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE)).
+
+Per Section 5 of the Apache License 2.0, **unless you explicitly state
+otherwise, any Contribution intentionally submitted for inclusion in this
+repository by you shall be under the terms and conditions of the Apache
+License, Version 2.0, without any additional terms or conditions.** No separate
+Contributor License Agreement (CLA) is required.
+
+By submitting a pull request, you confirm that:
+1. You have the right to submit the work under the Apache License 2.0; and
+2. Any third-party code included in your contribution complies with the
+   Third-Party License Policy below and carries complete upstream copyright and
+   SPDX license headers.
+
+## Third-Party Proof Reuse & License Policy
+
+We encourage reusing high-quality open-source Lean 4 proof foundations instead
+of reinventing settled theory.
+
+| License | Direct Vendoring (`solver/Solver/ThirdParty/`) | External Lake Dependency |
+|---|---|---|
+| **Apache-2.0** | Allowed | Allowed |
+| **MIT** | Allowed | Allowed |
+| **BSD-2-Clause / BSD-3-Clause / ISC** | Allowed | Allowed |
+| **LGPL-2.1-or-later** | Not allowed (do not copy into `solver/`) | Allowed only as a separate pinned Lake dependency documented in `NOTICE` & `THIRD_PARTY_NOTICES.md` |
+| **GPL / AGPL / Non-Commercial** | Not allowed | Not allowed |
+
+When vendoring permissive-license code into `solver/Solver/ThirdParty/<Name>/`:
+- Preserve the upstream copyright line and `SPDX-License-Identifier` header at
+  the top of every copied file, noting the upstream URL, pinned commit SHA, and
+  any adaptation made.
+- Update [`NOTICE`](NOTICE) and [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)
+  with full attribution and license text.
+- Ensure the vendored code builds cleanly on `leanprover/lean4:v4.35.0` with
+  zero Mathlib, zero `sorry`/`admit`/`bv_decide`/`native_decide`/`partial def`,
+  and standard axioms `{propext, Classical.choice, Quot.sound}` only.
+
+## Mandatory Engineering Rules
+
+1. **Generic modeling and automatic solvers only** (ADR-001): do not add
+   hand-written `.lean` files under `usecases/` or `patches/`, hand-copied CFG
+   graphs, checked-in generated `*Src.lean` ASTs, kernel-specific symbol
+   hardcoding in `extractor/` or `solver/`, or single-driver/single-path hacks.
+2. **Respect top-level separation** (ADR-002): extraction lives in `extractor/`
+   (`klean-extract`); modeling, solving, and checking live in `solver/`
+   (`klean-solve`).
+3. **Pass all local and CI gates before requesting merge**:
    ```bash
    python3 scripts/check_generic_only.py
-   lake build Solver EnvSpec Extractor Klean klean-extract klean-solve klean
+   lake build
+   lake build klean-extract klean-solve klean
    lake env lean .klean/AxiomCheck.lean
+   lake env lean tests/flow/check.lean
+   lake env lean -DwarningAsError=true tests/boot/check.lean
    ```
+
+## Pull Request & Review Process
+
+- Open a pull request against `main` with a clear technical summary, the
+  commands you ran to verify it, and links to any related issues.
+- Maintainers review PRs promptly with the goal of helping community
+  contributions land cleanly. Once review feedback is addressed and CI checks
+  pass, maintainers squash-merge the PR into `main`.

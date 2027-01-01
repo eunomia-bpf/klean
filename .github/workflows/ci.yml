@@ -75,8 +75,16 @@ jobs:
         run: |
           lake env lean tests/flow/check.lean
           lake env lean -DwarningAsError=true tests/flow/edge.lean
+      - name: Rely-guarantee composition checks
+        run: lake env lean -DwarningAsError=true tests/compose/RelyGuarantee.lean
       - name: Linked image entry composition
         run: lake env lean -DwarningAsError=true tests/boot/check.lean
+      - name: Entry code write protection
+        run: lake env lean -DwarningAsError=true tests/boot/writes.lean
+      - name: Call-graph resource certificates
+        run: lake env lean -DwarningAsError=true tests/calls/Resource.lean
+      - name: Relocated image entry composition
+        run: lake env lean -DwarningAsError=true tests/boot/relocated.lean
       - name: Compile and attack C examples
         run: |
           bash c/falsify.sh c/bounds.c c/harness_bounds.c /tmp/klean-bounds

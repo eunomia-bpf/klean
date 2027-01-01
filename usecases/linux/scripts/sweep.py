@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay a whole-build Flow property and account for separate assembly debt."""
+"""Replay whole-build Flow, SSA and sequential assembly contracts."""
 import argparse
 import fcntl
 import sys
@@ -21,6 +21,8 @@ import cache as flow_cache
 import summary as flow_summary
 import dispatch
 import frames
+import instructions
+import ssa
 
 
 def digest(path):
@@ -48,17 +50,19 @@ def partition(src, build, manifest):
         group["units"] += 1
         units[unit] = group
     for group in groups.values():
-        group.update(later=Counter(), later_debt=Counter(), locked_kinds={})
+        group.update(later=Counter(), later_debt=Counter(), locked_kinds={},
+                     issued=Counter(), locked_issued=Counter())
     return groups, units
 
 
-def ledger(work, extract, asm, units):
+def ledger(work, extract, asm, units, lock):
     sites = work / "sites.jsonl"
     if digest(sites) != asm["input_sha256"]:
         raise ValueError("assembly stream changed")
     totals, groups, kinds = Counter(), Counter(), Counter()
     prefix, after, locked = Counter(), set(), Counter()
     receipts, later_debt = Counter(), Counter()
+    cases, uses, issued = {}, Counter(), Counter()
     with sites.open() as raw, (work / "asm-index.jsonl").open() as index:
         for line, mapped in zip(raw, index, strict=True):
             site, row = json.loads(line), json.loads(mapped)
@@ -78,6 +82,16 @@ def ledger(work, extract, asm, units):
                 raise ValueError("compiler barrier mismatch")
             if clobber:
                 scope["clobbers"][category] += 1
+            if case := instructions.direct(site, row):
+                name = row["instruction"]
+                if cases.setdefault(name, case) != case:
+                    raise ValueError("distinct instructions share a receipt")
+                uses[name] += 1
+                part = "after_first" if fn in after else "through_first"
+                issued[part] += 1
+                scope["issued"][part] += 1
+                if site["kind"].startswith("x86Lock"):
+                    scope["locked_issued"][site["kind"]] += 1
             if fn not in after:
                 prefix[category] += 1
             else:
@@ -112,20 +126,23 @@ def ledger(work, extract, asm, units):
         return counts.total() == expected["sites"] and counts == Counter(
             {k: v for k, v in expected.items() if k != "sites"})
 
-    certified = total - totals["PrivAsmTCB"] - totals["emptyMemoryClobber"]
     if (total != extract["inline_asm_calls"] or total != asm["MissingBinaryBinding"]
             or not matches(totals, asm["counts"]) or not matches(prefix, asm["through_first_callbr"])
             or kinds != extract["asm_kinds"] or groups.total() != totals["PrivAsmTCB"]
             or groups != asm["residual_debt"] or len(receipts) != asm["certificates"]
             or receipts != {k: v["sites"] for k, v in asm["instructions"].items() if "theorem" in v}):
         raise ValueError("assembly denominators or receipts disagree")
+    machine = instructions.replay(cases, uses, asm["instructions"], lock, flow_cache)
+    if machine["sites"] != issued.total() or not uses <= receipts:
+        raise ValueError("inconsistent instruction replay")
     # Empty compiler barriers are recognized syntactically without an instruction theorem.
     return dict(property=asm["coverage"]["property"], unit="inline assembly site",
-                tiers=local_tiers(total, certified), through_first_callbr_counts=prefix,
+                tiers=assembly_tiers(totals, issued.total()), machine=machine,
+                through_first_callbr_counts=prefix,
                 after_first_callbr_counts=totals - prefix,
                 sites=total, through_first_callbr=prefix.total(), after_first_callbr=total-prefix.total(),
                 counts=asm["counts"], primary_debt=groups, MissingBinaryBinding=total,
-                callbr_partition=callbr_partition(totals, totals - prefix, later_debt),
+                callbr_partition=callbr_partition(totals, totals - prefix, later_debt, issued),
                 locked_templates=locked.total(), locked_by_category=locked,
                 certificates=len(receipts))
 
@@ -219,43 +236,49 @@ def coverage(work, extract, cold, warm, units, verified, framed):
                 ConditionallyMachineVerified=len(verified) + len(framed))
 
 
-def callbr_partition(sites, later, debt):
+def callbr_partition(sites, later, debt, issued):
     """Account for the omitted suffix with the same receipt rule as the full stream."""
     if not later <= sites or debt.total() != later["PrivAsmTCB"]:
         raise ValueError("inconsistent post-callbr assembly counts")
 
-    def tiers(counts):
-        return local_tiers(counts.total(), counts.total() - counts["PrivAsmTCB"]
-                           - counts["emptyMemoryClobber"])
-
-    return dict(through_first=tiers(sites - later), after_first=tiers(later),
-                after_first_debt=debt)
+    return dict(through_first=assembly_tiers(sites - later, issued["through_first"]),
+                after_first=assembly_tiers(later, issued["after_first"]), after_first_debt=debt)
 
 
-def locked_tiers(counts):
-    """Same sites, two different obligations. Sequential replay cannot prove atomicity."""
+def assembly_tiers(counts, conditional):
     total = counts.total()
-    receipts = total - counts["PrivAsmTCB"] - counts["emptyMemoryClobber"]
-    return dict(sequential=local_tiers(total, receipts), concurrent=local_tiers(total, 0))
+    local = total - counts["PrivAsmTCB"] - counts["emptyMemoryClobber"]
+    if not 0 <= conditional <= local <= total:
+        raise ValueError("inconsistent assembly tiers")
+    return dict(local_tiers(total, local), ConditionallyMachineVerified=conditional)
+
+
+def locked_tiers(counts, conditional):
+    """Same sites, two different obligations. Sequential replay cannot prove atomicity."""
+    return dict(sequential=assembly_tiers(counts, conditional), concurrent=local_tiers(counts.total(), 0))
 
 
 def check_locked(report, extract):
     assembly = report["assembly"]
     expected = {kind: n for kind, n in extract["asm_kinds"].items() if kind.startswith("x86Lock")}
-    kinds = {}
+    kinds, issued = {}, Counter()
     for scope in report["scopes"].values():
         rows = scope["locked_kinds"]
         if sum(rows.values(), Counter()) != scope["locked_by_category"]:
             raise ValueError("locked instruction categories disagree")
         for kind, counts in rows.items():
             kinds.setdefault(kind, Counter()).update(counts)
-        scope["locked_kinds"] = {k: locked_tiers(v) for k, v in rows.items()}
+        checked = scope.pop("locked_issued")
+        if checked.keys() - rows.keys():
+            raise ValueError("unexpected locked instruction receipt")
+        issued.update(checked)
+        scope["locked_kinds"] = {k: locked_tiers(v, checked[k]) for k, v in rows.items()}
     totals = sum(kinds.values(), Counter())
     if ({k: v.total() for k, v in kinds.items()} != expected
             or totals != assembly["locked_by_category"] or totals.total() != assembly["locked_templates"]):
         raise ValueError("locked instruction denominators disagree")
-    assembly["locked_kinds"] = {k: locked_tiers(v) for k, v in kinds.items()}
-    assembly["locked_tiers"] = locked_tiers(totals)
+    assembly["locked_kinds"] = {k: locked_tiers(v, issued[k]) for k, v in kinds.items()}
+    assembly["locked_tiers"] = locked_tiers(totals, issued.total())
 
 
 def check_partitions(report):
@@ -287,12 +310,13 @@ def scoped_tiers(groups, extract):
                              memory_clobbers_by_category=data["clobbers"],
                              locked_by_category=data["locked"],
                              locked_kinds=data["locked_kinds"],
+                             locked_issued=data["locked_issued"],
                              framed=data.get("framed", 0),
                              functions=local_tiers(funcs.total(), funcs["candidate"] + data.get("framed", 0)),
-                             assembly=local_tiers(sites.total(), sites.total() - sites["PrivAsmTCB"]
-                                                 - sites["emptyMemoryClobber"]))
+                             assembly=assembly_tiers(sites, data["issued"].total()))
         results[name]["functions"]["ConditionallyMachineVerified"] = data.get("verified", 0) + data.get("framed", 0)
-        results[name]["callbr_partition"] = callbr_partition(sites, data["later"], data["later_debt"])
+        results[name]["callbr_partition"] = callbr_partition(
+            sites, data["later"], data["later_debt"], data["issued"])
     if sum(g["units"] for g in results.values()) != extract["tus_parsed"]:
         raise ValueError("incomplete compilation unit partition")
     return results
@@ -374,6 +398,7 @@ def main():
     extract = json.loads((work / "extract.json").read_text())
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
     dispatch_report = dispatch.replay(work, build, pack, args.lock, extract, units)
+    properties = ssa.replay(work, build, pack, args.lock, extract, units)
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")
     asm = json.loads((work / "asm.json").read_text())
@@ -390,7 +415,8 @@ def main():
                                     residual=["binaryBinding", "softwareContract"]),
                   flow_cold=runs[0], flow_warm=runs[1],
                   atomic_ops=extract["atomic_ops"], atomic_opcodes=atomic_counts(extract),
-                  assembly=ledger(work, extract, asm, units), scopes=scoped_tiers(groups, extract),
+                  assembly=ledger(work, extract, asm, units, args.lock.resolve()),
+                  scopes=scoped_tiers(groups, extract),
                   elapsed_seconds=round(time.monotonic() - started, 2),
                   sites_sha256=asm["input_sha256"])
     for key in ("primary_debt", "locked_by_category", "memory_clobbers_by_category"):
@@ -404,6 +430,14 @@ def main():
     for tier, total in dispatch_report["tiers"].items():
         if sum(scope["dispatch"][tier] for scope in report["scopes"].values()) != total:
             raise ValueError(f"subsystem dispatch totals disagree for {tier}")
+    for key, prop in properties.items():
+        for scope, data in groups.items():
+            row = report["scopes"][scope]
+            row[key] = ssa.tiers(row["functions"]["Extracted"], data.get(key, Counter()))
+        for tier, total in prop["tiers"].items():
+            if sum(row[key][tier] for row in report["scopes"].values()) != total:
+                raise ValueError(f"subsystem totals disagree for {key} {tier}")
+        report[key] = prop
     report["ir"] = check_snapshot(work, original, extract)
     check_partitions(report)
     check_locked(report, extract)

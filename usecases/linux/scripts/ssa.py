@@ -263,9 +263,10 @@ def candidates(work, build, pack, inventory):
             out = StringIO()
             extract.emit_lean_fn(out, fn)
             definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
-            # Only a proposal that passed the barrier admission may carry sites.
-            if not marker or not all(barrier(i) for _, ins in fn["blocks"]
-                                     for i in ins if "site" in i):
+            # Only the reduced store proof excludes effects inside arbitrary
+            # assembly calls. Every other proposal still requires a barrier.
+            if not marker or (proposed.keys() - {"reduced_stores"} and any(
+                    "site" in i and not barrier(i) for _, _, i in extract.instructions(fn))):
                 raise ValueError("unexpected assembly in SSA replay: " + key)
             if "Instr.extram " in definition:
                 continue

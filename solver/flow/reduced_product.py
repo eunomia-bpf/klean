@@ -665,15 +665,16 @@ def infer(fn, calls=None, results=None, *, selectors=True, stores=False):
 
 
 def store_plan(fn):
-    """No facts about returned words, including indirect calls and loads."""
+    """Check explicit stores even across arbitrary replies.
+
+    Unhandled intrinsics and assembly lower to calls. Transfer forgets
+    their results, just as it forgets loads. Keep range attributes out
+    because lowering a scalar intrinsic can lose a poison condition.
+    """
     if not any(i["op"] == "store" for _, _, i in extract.instructions(fn)):
         return None
-    for _, _, ins in extract.instructions(fn):
-        if ("site" in ins or "call_ranges" in ins or
-                (ins["op"] == "call" and (ins.get("callee") or "").startswith("llvm.")
-                 and "checked" not in ins and not TOTAL_INTRINSIC.fullmatch(ins["callee"])
-                 and not ZERO_COUNT.fullmatch(ins["callee"]))):
-            return None
+    if any("call_ranges" in i for _, _, i in extract.instructions(fn)):
+        return None
     cuts = infer(fn, selectors=False, stores=True)
     if cuts is None:
         return None
@@ -681,7 +682,8 @@ def store_plan(fn):
 
 
 def store_report(total, count):
-    return dict(property="no poison shared store requests by the caller, excluding callee writes",
+    return dict(property="no poison shared store requests from explicit SSA stores, "
+                         "excluding writes inside calls and assembly",
                 unit="emitted SSA function with matching argument count",
                 machine="Solver.EndToEnd.Dispatch.returning",
                 theorem="Klean.Llvm.Reduced.verifiedStores",

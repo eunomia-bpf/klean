@@ -722,6 +722,8 @@ def parse_one_insn(text, triple="", *, abi=None):
                "base": base_val, "steps": steps}
         if match := re.match(r"ptr\s+addrspace\((\d+)\)", base.strip()):
             ins["addrspace"] = int(match[1])
+        if base.strip().startswith("<") or any(str(ty).startswith("<") for ty, _ in steps):
+            ins["vector"] = True
         return ins
     if kw in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
         rest = s[len(kw):].strip()
@@ -783,8 +785,11 @@ def parse_one_insn(text, triple="", *, abi=None):
             return {"result": result, "op": "extram", "raw": s[:200]}
         parts = split_top(m.group(2))
         c, _ = read_val(parts[0], 0)
-        return {"result": result, "op": "select", "ty": read_ty(parts[1].strip(), 0)[0],
-                "cond": c[0], "t": flow_operand(parts[1], abi), "f": flow_operand(parts[2], abi)}
+        ins = {"result": result, "op": "select", "ty": read_ty(parts[1].strip(), 0)[0],
+               "cond": c[0], "t": flow_operand(parts[1], abi), "f": flow_operand(parts[2], abi)}
+        if m[1] != "i1":
+            ins["vector"] = True
+        return ins
     if kw == "phi":
         rest = s[len("phi"):].strip()
         ty, i = read_ty(rest, 0)
@@ -1831,11 +1836,27 @@ def lean_call(ins):
     return f"{{ callee := {callee}, args := {args}, ret := {ret} }}"
 
 
+def lanewise(ins):
+    """True when the operation computes one value per vector lane."""
+    if ins.get("vector"):
+        return True
+    key = {"zext": "from", "sext": "from", "trunc": "from",
+           "ptrtoint": "from", "inttoptr": "from"}.get(ins.get("op"), "ty")
+    return (ins.get("op") in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr",
+                              "udiv", "sdiv", "urem", "srem", "zext", "sext", "trunc",
+                              "ptrtoint", "inttoptr")
+            and str(ins.get(key, "")).startswith("<"))
+
+
 def emit_insn(ins, entry_slot=None):
     r = ins.get("result")
     res = "some " + json.dumps(r[1:]) if r and r.startswith("%") else "none"
     op = ins.get("op")
-    if op in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
+    if lanewise(ins):
+        # The evaluator holds one word per register. No emitted instruction
+        # defines this operand, so the operation has no result.
+        body = 'Instr.freeze (Ty.i 1) (Val.reg "<vector>")'
+    elif op in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
         fl = ins.get("flags", {})
         w = iw(ins.get("ty"), 32)
         f = (f"{{ nsw := {str(fl.get('nsw', False)).lower()}, "

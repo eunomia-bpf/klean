@@ -23,7 +23,7 @@ structure Sites where
 def byte (b : UInt8) : X86.Val := BitVec.ofNat 64 b.toNat
 
 def testNode (mask : UInt8) : LinkedGraph.Node :=
-  .scalar (.alu .b .test .rax (.imm (mask.toBitVec.signExtend 64)))
+  .scalar (.alu .b .test .rax (.imm (byte mask)))
 
 def fall (pc : Nat) : X86.Val := BitVec.ofNat 64 pc + 2 + 2
 
@@ -62,10 +62,10 @@ theorem decision (c : SerialPort.Config) (v : UInt8) (cpu : X86.Cpu) (live : cpu
     (al : cpu.getReg .b .rax = X86.Value.trunc .b (byte v)) :
     (!X86.Cc.e.eval (((testNode c.mask).run 2 cpu).flags)) = c.ready v := by
   have legal : (X86.Op.bin .test .b (.reg .rax)
-    (.imm (c.mask.toBitVec.signExtend 64))).lockIllegal = false := rfl
-  have operands : (!X86.wellFormed2 (.reg .rax) (.imm (c.mask.toBitVec.signExtend 64))) = false := rfl
+    (.imm (byte c.mask))).lockIllegal = false := rfl
+  have operands : (!X86.wellFormed2 (.reg .rax) (.imm (byte c.mask))) = false := rfl
   simp only [testNode, LinkedGraph.Node.run, LinkedBlock.Action.run, LinkedBlock.Action.op,
-    X86.step, operands, legal, live, Bool.false_eq_true, ite_false, X86.Cpu.readOperand, al, mask_byte,
+    X86.step, operands, legal, live, Bool.false_eq_true, ite_false, X86.Cpu.readOperand, al,
     X86.Cc.eval, X86.Cpu.setRip, X86.Cpu.setFlags, X86.Flags.logic, X86.Flags.fromResult,
     X86.Value.isZero, X86.Value.trunc_trunc]
   apply congrArg Bool.not
@@ -196,7 +196,7 @@ theorem branch_result (h : Bound x c.mask s.memory) (v : UInt8)
   obtain ⟨disp, branch, back⟩ := h.branch
   simp only [advance, h.test, branch, Option.bind_eq_bind, Option.bind_some, pure]
   let cpu := { (arch s i).isa with rip := BitVec.ofNat 64 x.test }
-  let a := LinkedBlock.Action.alu .b .test .rax (.imm (c.mask.toBitVec.signExtend 64))
+  let a := LinkedBlock.Action.alu .b .test .rax (.imm (byte c.mask))
   obtain ⟨rip, alive⟩ := (a.frame 2 cpu live rfl).2 rfl
   exact congrArg some ((fall_iff (a.run 2 cpu) alive (congrArg (· + 2) rip) back).trans
     (decision c v cpu live value))
@@ -306,7 +306,7 @@ def checkPort (f : File) (r : Mapping) (op : Instruction) (pc : Nat) : Bool :=
 def checkGate (f : File) (r : Mapping) (g : Gate) : Bool :=
   decide (r.base ≤ g.pc ∧ g.pc+4 ≤ r.base+r.len ∧ g.pc+4 < 2^64) && g.mask != 0 &&
     (match LinkedGraph.decodeNode ((windowAt f r g.pc 2).map UInt8.toBitVec) with
-    | some (.scalar (.alu .b .test .rax (.imm v))) => v == g.mask.toBitVec.signExtend 64
+    | some (.scalar (.alu .b .test .rax (.imm v))) => v == byte g.mask
     | _ => false) &&
     (match LinkedGraph.decodeNode ((windowAt f r (g.pc+2) 2).map UInt8.toBitVec) with
     | some (.branch .e disp) => backEdge g.pc disp

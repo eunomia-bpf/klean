@@ -282,6 +282,13 @@ open Lean
     ``Solver.Machine.Image.Protects.reachable,
     ``Solver.Machine.Image.parse_check,
     ``Solver.EndToEnd.LinkedBlock.Action.frame,
+    ``Solver.EndToEnd.LinkedBlock.decodeWith_exact,
+    ``Solver.EndToEnd.LinkedBlock.checked_head,
+    ``Solver.EndToEnd.LinkedBlock.split_fetch,
+    ``Solver.EndToEnd.LinkedBlock.mirror_fetch,
+    ``Solver.EndToEnd.LinkedBlock.complete_of_tail,
+    ``Solver.EndToEnd.LinkedBlock.Good.execution,
+    ``Solver.EndToEnd.LinkedBlock.entry_loaded,
     ``Solver.EndToEnd.LinkedBlock.advance,
     ``Solver.EndToEnd.LinkedBlock.simulation,
     ``Solver.EndToEnd.LinkedBlock.verified,
@@ -299,6 +306,9 @@ open Lean
     ``Solver.EndToEnd.LinkedGraph.Good.bounded,
     ``Solver.EndToEnd.LinkedGraph.Receipt.bounded,
     ``Solver.EndToEnd.LinkedGraph.boundary_iff,
+    ``Solver.EndToEnd.LinkedGraph.Node.retire,
+    ``Solver.EndToEnd.LinkedGraph.checked_step,
+    ``Solver.EndToEnd.LinkedGraph.good_install,
     ``Solver.EndToEnd.LinkedGraph.Node.frame,
     ``Solver.EndToEnd.LinkedGraph.advance,
     ``Solver.EndToEnd.LinkedGraph.progress,
@@ -1413,6 +1423,9 @@ open Lean
 #eval show CoreM Unit from do
   let env ← getEnv
   let cs : List Name := [
+    ``Solver.Binary.decodeAs_exact,
+    ``Solver.Binary.replay_steps,
+    ``Solver.Binary.checked_execution,
     ``Solver.Binary.lift_exact,
     ``Solver.Binary.bound_elf,
     ``Solver.Binary.step_iff,

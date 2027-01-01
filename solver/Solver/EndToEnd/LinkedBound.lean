@@ -65,35 +65,17 @@ namespace Solver.EndToEnd.LinkedGraph
 open Solver.Core Solver.Isa.Jit X86 Solver.EndToEnd.LinkedBlock
 
 /-- Every successor of the node at `pc` lies strictly above it. -/
-def Node.forward (pc next : Val) : Node → Bool
-  | .scalar a => a.terminal || decide (pc.toNat < next.toNat)
-  | .branch _ d => decide (pc.toNat < next.toNat) && decide (pc.toNat < (next + d).toNat)
+def Node.forward (pc next : Val) : Node → Bool :=
+  Node.successors (fun dst => decide (pc.toNat < dst.toNat)) next
 
-def forwardTable (g : Table) : Bool :=
-  g.all fun (pc, b) => match decodeNode b with
-    | none => false
-    | some a => a.forward pc (pc + BitVec.ofNat 64 b.length)
+def forwardTable (g : Table) : Bool := allNodes g Node.forward
 
 theorem Node.ascends {g : Table} {a : Node} {n : Nat} {c : Cpu} {pc : Val}
     (live : c.stopped = false) (ok : a.checkAt g (c.rip + BitVec.ofNat 64 n) = true)
     (up : a.forward pc (c.rip + BitVec.ofNat 64 n) = true) (more : a.done = false) :
     pc.toNat < (a.run n c).rip.toNat := by
-  cases a with
-  | scalar a =>
-    simp only [checkAt, Bool.and_eq_true, Bool.not_eq_true'] at ok
-    change a.terminal = false at more
-    obtain ⟨rip, _⟩ := (a.frame n c live ok.1).2 more
-    simp only [forward, more, Bool.false_or, decide_eq_true_eq] at up
-    simpa only [run, rip] using up
-  | branch cc d =>
-    simp only [checkAt, Bool.and_eq_true] at ok
-    simp only [forward, Bool.and_eq_true, decide_eq_true_eq] at up
-    have legal : (Op.jcc cc d).lockIllegal = false := rfl
-    simp only [run, X86.step, live, legal, Bool.false_eq_true, ite_false]
-    split
-    · simp only [Cpu.setRipChecked, ok.1.2, ite_true]
-      exact up.2
-    · exact up.1
+  exact of_decide_eq_true (((Node.retire live ok (fun dst => decide (pc.toNat < dst.toNat))
+    up).2 more).2)
 
 private theorem countP_lt {α : Type} {P Q : α → Bool} {xs : List α} {x : α} (mem : x ∈ xs)
     (imp : ∀ y, Q y = true → P y = true) (hit : P x = true) (miss : Q x = false) :
@@ -119,27 +101,19 @@ def remaining (g : Table) (s : State p) (i : CpuId) : Nat :=
 theorem remaining_step {s t : State p} {l : Label} (ok : Good g s i)
     (up : forwardTable g = true) (step : (machine p i g true).step s l t) :
     remaining g t i < remaining g s i := by
-  obtain ⟨_, ck, bytes, ready⟩ := ok
-  obtain ⟨_, more, b, mem, run⟩ := step
-  have hit := bytes _ _ mem
-  simp only [ite_true, hit] at run
-  have here := List.all_eq_true.mp ck _ mem
+  obtain ⟨_, more, b, a, mem, dec, here, rfl⟩ := checked_step ok step
   have rises := List.all_eq_true.mp up _ mem
-  cases h : decodeNode b with
-  | none => simp [h] at here
-  | some a =>
-    simp only [h] at run here rises
-    subst t
-    have positive : 0 < g.countP fun node => (cpu s i).rip.toNat ≤ node.1.toNat :=
-      List.countP_pos_iff.mpr ⟨_, mem, by simp⟩
-    simp only [remaining, code_install, cpu_install, ite_eq_right more]
-    cases hd : a.done
-    · simp only [Bool.false_eq_true, ite_false, ite_eq_right more]
-      have above := Node.ascends (ready more).1 here rises hd
-      refine countP_lt mem (fun node le => ?_) (by simp) (by simpa using above)
-      simp only [decide_eq_true_eq] at le ⊢
-      omega
-    · simpa only [ite_true] using positive
+  simp only [dec] at rises
+  have positive : 0 < g.countP fun node => (cpu s i).rip.toNat ≤ node.1.toNat :=
+    List.countP_pos_iff.mpr ⟨_, mem, by simp⟩
+  simp only [remaining, code_install, cpu_install, ite_eq_right more]
+  cases hd : a.done
+  · simp only [Bool.false_eq_true, ite_false, ite_eq_right more]
+    have above := Node.ascends (ok.2.2.2 more).1 here rises hd
+    refine countP_lt mem (fun node le => ?_) (by simp) (by simpa using above)
+    simp only [decide_eq_true_eq] at le ⊢
+    omega
+  · simpa only [ite_true] using positive
 
 theorem Good.forward_steps {s t : State p} {tr : Trace} (ok : Good g s i)
     (up : forwardTable g = true) (path : Steps (machine p i g true) s tr t) :

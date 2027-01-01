@@ -257,13 +257,7 @@ private theorem Path.trace {s t : State} {tr : Trace} {n : Nat}
     (h : Path s n) (run : Steps machine s tr t) :
     preserved s t ∧ ∃ k, n = tr.length + k ∧ Path t k := by
   obtain ⟨node, steps, tail, eq⟩ :=
-    simulation.sound_steps run (s₂ := project s n) ⟨h, rfl⟩
-  have same : mapTrace some tr = tr := by
-    clear steps run
-    induction tr with
-    | nil => rfl
-    | cons _ _ ih => simp only [mapTrace, ih]
-  rw [same] at steps
+    Solver.Binary.replay_steps simulation run (s₂ := project s n) ⟨h, rfl⟩
   obtain ⟨dec, mem, code⟩ := graph_trace steps
   refine ⟨⟨?_, ?_⟩, credit node, dec, tail⟩
   · rw [eq] at mem; exact mem

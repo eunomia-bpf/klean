@@ -177,10 +177,10 @@ theorem verified {pc : Val} {xs : Plan} {code : List Slice}
     (p : Platform) (s : MachineState (platform p)) (bound : Bound code s.memory) :
     ContractSatisfied (machine p (fromBytes code)) s (contract p (graph pc xs)) := by
   apply Solver.Binary.verified lifted bound
-  refine ⟨trivial, ?_, fun _ _ => trivial, fun _ _ _ => trivial⟩
+  refine Solver.Binary.checked_execution trivial (fun _ _ => trivial) (fun _ => trivial) ?_
   rintro u l t _ ⟨i, op, hit, live, _, rfl⟩
   obtain ⟨x, n, rfl, valid, legal⟩ := checked ok hit
-  refine ⟨rfl, i, x, n, fun j ne => by simp [replaceCpu, ne], hit, ?_⟩
+  refine ⟨trivial, rfl, i, x, n, fun j ne => by simp [replaceCpu, ne], hit, ?_⟩
   simp only [replaceCpu, ↓reduceIte]
   exact (x.frame n _ live.1 valid legal).1
 
@@ -225,8 +225,9 @@ theorem replay {f : File} {img : Image} {text : Mapping} {r : Row}
   intro before p s loaded
   have bound : Bound (layout r.pc r.body) s.memory := by
     rw [loaded]
-    apply Control.bound_chunks
-    rw [fetch_slice valid mem (load_loaded (parse_check parsed) before) extent.1 extent.2, bytes]
+    obtain ⟨_, same, bound⟩ := installed (xs := r.body) parsed valid mem extent bytes rfl
+    cases Option.some.inj (same.symm.trans parsed)
+    exact bound before
   refine ⟨verified ck lifted p s bound, ?_⟩
   intro i a rip live
   obtain ⟨b, path, outside⟩ := execution (g := graph (BitVec.ofNat 64 r.pc) xs)

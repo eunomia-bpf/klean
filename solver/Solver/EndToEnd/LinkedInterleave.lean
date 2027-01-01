@@ -162,12 +162,7 @@ theorem replayInterleaved {f : File} {img : Image} {r : Mapping} {table slot pc 
   refine ⟨sym, len, ne, img, parsed, fun prior => ?_⟩
   have loaded := LinkedPointer.store_loaded (parse_check parsed) prior
   refine ⟨loaded, fun p s i => Good.interleaved ?_⟩
-  simp only [Good, LinkedBlock.cpu_install, LinkedBlock.code_install]
-  refine ⟨rfl, (Bool.and_eq_true_iff.mp ok).2, ?_, fun _ => ?_⟩
-  · apply windows (c := { cpu s i with mem := LinkedPointer.store img prior })
-    rw [LinkedPointer.fetch_mirror, len, fetch_slice valid mem loaded lo hi, slice]
-  · cases xs with
-    | nil => contradiction
-    | cons b bs => exact ⟨rfl, boundary_iff.mpr ⟨b, List.mem_cons_self ..⟩⟩
+  apply good_install s i _ ok
+  rw [LinkedPointer.fetch_mirror, len, fetch_slice valid mem loaded lo hi, slice]
 
 end Solver.EndToEnd.LinkedGraph

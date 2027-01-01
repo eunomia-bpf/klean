@@ -111,6 +111,93 @@ def execution : MachineSemantics platform where
     (∃ y ∈ cpu p x, l = issued b regs x ∧ t = encode y) ∨
     (∃ y ∈ device p x, l = response b x y ∧ t = encode y)
 
+/-- A schedule selects transitions of the existing execution. It distinguishes
+the interrupted program from its handler even for identical memory labels. -/
+inductive Action where
+  | run (handler : Bool) (op : Op)
+  | advance (fromBus : Bus)
+  | ack
+  deriving DecidableEq
+
+def Action.label : Action → Label
+  | .run _ op => issue b regs op
+  | .ack => .vis (.dmaCompletion b.dev 0)
+  | .advance .posted => .vis (.dmaRead b.dev b.descriptorIova b.descriptor b.descriptorWidth)
+  | .advance .outstanding => .vis (.dmaWrite b.dev b.iova b.pa b.width)
+  | .advance .completed => .vis (.irqRaise b.dev b.vector)
+  | .advance .pending => .vis (.irqDeliver b.cpu b.vector)
+  | .advance .idle => .tau
+
+def choices (x : State) : List (Action × State) :=
+  let front := (x.irq ++ x.code).head?
+  let sw := match front with
+    | none => []
+    | some op => (cpu p x).map fun y => (Action.run (!x.irq.isEmpty) op, y)
+  sw ++ (device p x).map fun y =>
+    (if x.resetting && !y.resetting then Action.ack else .advance x.bus, y)
+
+private theorem choice_step {x y : State} {a : Action} (mem : (a, y) ∈ choices p x) :
+    (execution b regs p).step (encode x) (a.label b regs) (encode y) := by
+  rcases List.mem_append.mp mem with sw | hw
+  · split at sw
+    · contradiction
+    · rename_i op h
+      obtain ⟨z, hz, eq⟩ := List.mem_map.mp sw
+      cases eq
+      exact Or.inl ⟨y, hz, by simp [issued, h, Action.label], rfl⟩
+  · obtain ⟨z, hz, eq⟩ := List.mem_map.mp hw
+    cases eq
+    refine Or.inr ⟨y, hz, ?_, rfl⟩
+    rw [decode_encode, response]
+    split <;> cases x.bus <;> rfl
+
+def follows (goal : State → Bool) : List Action → State → Bool
+  | [], x => goal x
+  | a :: rest, x => (choices p x).any fun (act, y) =>
+      decide (act = a) && follows goal rest y
+
+theorem follows_sound {goal : State → Bool} {actions : List Action} {x : State}
+    (ok : follows p goal actions x = true) :
+    ∃ y, Steps (execution b regs p) (encode x) (actions.map (Action.label b regs)) (encode y) ∧
+      goal y = true := by
+  induction actions generalizing x with
+  | nil => exact ⟨x, .refl _, ok⟩
+  | cons a rest ih =>
+    obtain ⟨⟨act, y⟩, mem, pass⟩ := List.any_eq_true.mp ok
+    obtain ⟨eq, more⟩ := Bool.and_eq_true_iff.mp pass
+    obtain rfl := of_decide_eq_true eq
+    obtain ⟨z, steps, done⟩ := ih more
+    exact ⟨z, .step (choice_step b regs p mem) steps, done⟩
+
+/-- Cut the extracted stream at submission and teardown. Device work and
+raise happen while masked. Restore must precede interrupt acceptance. -/
+def throughRaise : List Action :=
+  let submit := p.foreground.takeWhile (· != .ring) ++ [.ring]
+  submit.map (.run false) ++ [.advance .posted, .advance .outstanding, .advance .completed]
+
+def afterRaise : List Action :=
+  let rest := (p.foreground.dropWhile (· != .ring)).drop 1
+  (rest.takeWhile (· != .stop)).map (.run false) ++ [.advance .pending] ++
+    p.handler.map (.run true) ++ (rest.dropWhile (· != .stop)).flatMap fun op =>
+      [Action.run false op] ++ if op == .reset then [.ack] else []
+
+def completeCycle : Bool :=
+  follows p (fun x => x.bus == .pending && x.masks != 0 &&
+    follows p (fun y => y.served && y.freed) (afterRaise p) x) (throughRaise p) (initial p)
+
+theorem completeCycle_sound (ok : completeCycle p = true) :
+    ∃ x y, Steps (execution b regs p) (encode (initial p))
+        ((throughRaise p).map (Action.label b regs)) (encode x) ∧
+      x.bus = .pending ∧ x.masks ≠ 0 ∧
+      Steps (execution b regs p) (encode x) ((afterRaise p).map (Action.label b regs)) (encode y) ∧
+      y.served = true ∧ y.freed = true := by
+  unfold completeCycle at ok
+  obtain ⟨x, first, pass⟩ := follows_sound b regs p ok
+  obtain ⟨pending, rest⟩ := Bool.and_eq_true_iff.mp pass
+  obtain ⟨y, last, done⟩ := follows_sound b regs p rest
+  simp at pending done
+  exact ⟨x, y, first, pending.1, pending.2, last, done⟩
+
 private theorem issued_cpu (s : State) : autonomous (issued b regs s) = false := by
   unfold issued
   split

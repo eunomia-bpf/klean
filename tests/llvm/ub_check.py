@@ -15,27 +15,50 @@ subprocess.run(["clang", "-O1", "-S", "-emit-llvm", "-o", ir,
 fns = {f["name"]: f for f in K.parse_ll(open(ir).read())}
 lines = ["""import Solver.Llvm.Effect
 open Klean.Llvm
+open Solver.Core Solver.Machine Klean.Llvm.Effect.Hardware
 
--- One allocated word, with a store followed by a load at the same address.
-def resolve : Effect.Resolve := fun _ p w =>
-  if p == ptrOf 1 0 && w == 4 then some 64 else none
+-- Map one local allocation into contiguous RAM. Each byte has its own TLB entry.
+def binding : Binding where
+  locate _ ptr w := if ptr == ptrOf 1 0 && w == 4 then some ⟨16⟩ else none
+  decode _ := none
 
-def effectSteps (expectAccess : Bool) (stored : Option UInt64) :
-    Nat → Effect.Control → Option Scalar
-  | fuel + 1, .running frame =>
-    match Effect.next resolve frame with
-    | .tau t => effectSteps expectAccess stored fuel t
-    | .vis (.store .normal 64 4 v .none) k =>
-      if expectAccess && stored.isNone then effectSteps true (some v) fuel (k .unit) else none
-    | .vis (.load .normal 64 4 .none) k => do
-      effectSteps false none fuel (k (.word (← stored)))
-    | .ret x => if expectAccess then none else some x
-    | .vis .. => none
-  | _, _ => none
+variable {p : Platform} {d : DeviceSpec}
 
-def observed (f : Fn) (x : Word) : Option Scalar := do
+def start (s : System p d) (f : Fn) (x : Word) : System p d :=
   let r : Rt := { mem := Mem.empty, choices := fun _ => 123 }
-  effectSteps (f.name == "roundtrip") none 16 (← Effect.enter f [x] r)
+  { s with
+    cpus := fun c => { s.cpus c with
+      control := (Effect.enter f [x] r).getD (.faulted "entry")
+      tlb := fun v => if 16 ≤ v.addr && v.addr < 20 then some (v.addr + 48) else none }
+    memory := fun _ => 37
+    memorySys := { s.memorySys with tables := fun _ _ => none } }
+
+def accesses : Label → List (Bool × PhysAddr × Nat)
+  | .vis (.memWrite _ _ pa w ..) => [(true, pa, w)]
+  | .vis (.memRead _ _ pa w ..) => [(false, pa, w)]
+  | _ => []
+
+def Returns (s : System p d) (x : Word) (io : List (Bool × PhysAddr × Nat)) : Prop :=
+  ∃ tr t, Steps (machine p d binding) s tr t ∧ tr.flatMap accesses = io ∧
+    (t.cpus 0).control = .halted (.word x)
+
+theorem advance {s t : System p d} {l x io}
+    (step : Interleave p d binding s l t) (tail : Returns t x io) :
+    Returns s x (accesses l ++ io) := by
+  obtain ⟨tr, u, run, rfl, done⟩ := tail
+  exact ⟨_, u, .step step run, rfl, done⟩
+
+-- Replay the extracted body through the same handler as the isolation proof.
+macro "replay" : tactic => `(tactic|
+  repeat' first
+    | refine advance (.cpu 0 (fun _ _ _ _ _ _ => rfl) (.ret _ _ _ rfl rfl)) ⟨[], _, .refl _, rfl, ?_⟩
+      simp only [Effect.setControl, ite_true, eq_self, start]
+      rfl
+    | refine advance (.cpu 0 (fun _ _ _ _ _ _ => rfl) (.tau _ _ _ rfl rfl)) ?_
+    | refine advance (.cpu 0 (fun _ _ _ _ _ _ => rfl)
+        (.vis _ _ _ _ _ _ _ rfl rfl (.write _ _ _ _ _ rfl (by decide)))) ?_
+    | refine advance (.cpu 0 (fun _ _ _ _ _ _ => rfl)
+        (.vis _ _ _ _ _ _ _ rfl rfl (.read _ _ _ _ rfl))) ?_)
 """]
 for name in ("ov", "nv"):
     fn = fns[name]
@@ -110,6 +133,18 @@ entry:
   %result = select i1 %overflow, i32 %diff, i32 %r
   ret i32 %result
 }
+define i32 @spill(i32 %x) {
+entry:
+  %p = alloca i32, align 4
+  %a = add nuw i32 %x, 1
+  store i32 %a, ptr %p, align 4
+  %v = load i32, ptr %p, align 4
+  %f = freeze i32 %v
+  %diff = xor i32 %f, %f
+  %overflow = icmp eq i32 %x, -1
+  %result = select i1 %overflow, i32 %diff, i32 %f
+  ret i32 %result
+}
 define i32 @unchanged(i32 %x) {
 entry:
   %a = freeze i32 %x
@@ -120,33 +155,55 @@ fixture_path = os.path.join(work, "defined.ll")
 open(fixture_path, "w").write(fixture)
 functions = K.parse_ll(fixture)
 assert {f["name"] for f in functions} == {
-    "stable", "masked", "roundtrip", "unchanged", "counts", "frozen_count", "zero_count"}
+    "spill", "stable", "masked", "roundtrip", "unchanged", "counts", "frozen_count", "zero_count"}
 for fn in functions:
     blocks = ", ".join(K.emit_block(b, fn) for b in fn["blocks"])
     lines.append(f'def fn_{fn["name"]} : Fn := {{ name := "{fn["name"]}", '
                  f'params := [("x", .i 32)], ret := .i 32, blocks := [{blocks}] }}')
+# Check the entire private body with the same prefix checker used by
+# Hardware.internal_steps. No external memory response is available here.
+lines.append("""def privateReturn (x : Word) : Option Scalar := do
+  let r : Rt := { mem := Mem.empty, privateBlocks := [1], choices := fun _ => 123 }
+  let .running f ← Effect.enter fn_spill [x] r | none
+  let t ← Effect.runInternal f.rt f.block.body
+  let .running done := Effect.resume f [] t | none
+  let .ret v := Effect.next (fun _ _ _ => none) done | none
+  return v
+""")
 observations = 0
 for opt in ("-O0", "-O2"):
     library = os.path.join(work, f"defined{opt}.so")
     subprocess.run(["clang", opt, "-shared", "-fPIC", fixture_path, "-o", library], check=True)
     native = ctypes.CDLL(library)
+    spill = native.spill
+    spill.argtypes = [ctypes.c_uint32]
+    spill.restype = ctypes.c_uint32
+    for x in (0, 7, 0x12345678, 4294967295):
+        expected = spill(x)
+        lines.append(f"#guard runEntry fn_spill 4 [{x}] == some {expected}")
+        lines.append(f"#guard privateReturn {x} == some (.word {expected})")
     for fn in functions:
         name = fn["name"]
+        if name == "spill":
+            continue
         call = getattr(native, name)
         call.argtypes = [ctypes.c_uint32]
         call.restype = ctypes.c_uint32
+        io = "[(true, 64, 4), (false, 64, 4)]" if name == "roundtrip" else "[]"
         for x in (0, 7, 0x12345678, 2147483647, 4294967295):
             expected = call(x)
             observations += 1
             lines.append(f"#guard runEntry fn_{name} 4 [{x}] == some {expected}")
-            lines.append(f"#guard observed fn_{name} {x} == some (.word {expected})")
+            lines.append(f"example (s : System p d) : Returns (p := p) (d := d) "
+                         f"(start (p := p) (d := d) s fn_{name} {x}) {expected} {io} := by replay")
 open(os.path.join(work, "UB.lean"), "w").write("\n".join(lines) + "\n")
-r = subprocess.run(["lake", "env", "lean", os.path.join(work, "UB.lean")],
+r = subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", os.path.join(work, "UB.lean")],
                    cwd=ROOT, capture_output=True, text=True)
 print(r.stdout.strip())
 if r.returncode != 0:
     print(r.stderr)
     sys.exit(1)
+print("8 private spill observations agree with Clang")
 # Deeper UB surface: shift range, div/rem by zero, INT_MIN / -1, GEP out of
 # block bounds, null deref and uninitialised stack reads.
 sem = r"""import Klean.Llvm.Summary
@@ -197,7 +254,7 @@ if r2.returncode != 0 or "(none, none, none, none, some 2147483648, some 4294967
 if "(none, none, none, some 42, none, some 42)" not in out2:
     print("memory UB mismatch")
     sys.exit(1)
-print(f"poison, immediate faults and {observations} Clang observations agree")
+print(f"poison, immediate faults and {observations} Clang observations agree with scalar and hardware replay")
 subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", "--run",
                 "tests/llvm/Hardware.lean"], cwd=ROOT, check=True)
 

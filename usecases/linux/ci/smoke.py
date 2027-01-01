@@ -160,15 +160,22 @@ def check_safety(directory, extensive):
     report = json.loads(result.stdout)
     assert report["status"] == "proved" and report["flow_certificates"] == 4
     assert report["transition"] == "mixed-version-call-boundary"
+    assert report["quiescence"] == "conditional-per-vector-and-device"
+    assert report["reader_refinement"] == "conditional-on-old-shared-gate"
     assert report["mixed_reader_sources"] == ["proc", "timer"]
     assert report["interleaving"] == "per-instruction-shared-context"
     assert report["retirement"] == "conditional-on-old-implementation-and-trace"
     assert "initial queues and checked drain trace" in report["obligations"]
+    assert report["posted_io"] == {side: ["write", "readback"] for side in ("old", "new")}
+    assert "interleaved I/O binding through free" in report["obligations"]
     pair, selector = report["pairs"]
     assert selector["old"] == selector["new"] == "configuration"
     assert pair["repeatable"] and not pair["unprojected_calls"]
     assert report["coverage"] == dict(Extracted=2, LocallyCertified=2,
                                       ConditionallyMachineVerified=0, ClosedForProperty=0)
+    assert report["publication"] == tomllib.loads(
+        (HERE / spec["relational_pack"]).read_text())["publication"]
+    assert "device frame and unchanged descriptor until DMA read" in report["obligations"]
     for world in ("old", "new"):
         result = report["protocol"][world]
         assert set(result["readers"]) == {"proc", "timer"}
@@ -178,6 +185,7 @@ def check_safety(directory, extensive):
     changes = ["BROKEN_RESULT", "BROKEN_PATCH_LEAK", "BROKEN_DRAIN"]
     if extensive:
         changes.extend(["BROKEN_PATCH_OBJECT", "CONFIG_SMP", "BROKEN_ORDER"])
+        changes.extend(["BROKEN_READBACK", "BROKEN_REPOST", "BROKEN_REGISTER"])
     for mutation in changes:
         changed, mutated = compile_fixture(directory / mutation, HERE / spec["source"],
                                            ["-D" + mutation])
@@ -187,8 +195,22 @@ def check_safety(directory, extensive):
         failed = subprocess.run([*command[:3], str(changed), *command[4:]],
                                 text=True, capture_output=True)
         assert failed.returncode != 0, mutation
+        if mutation in ("BROKEN_READBACK", "BROKEN_REPOST"):
+            assert "is false" in failed.stderr, failed.stderr
+        if mutation == "BROKEN_REGISTER":
+            assert "unmatched posted_io arguments" in failed.stderr, failed.stderr
         if mutation in ("BROKEN_DRAIN", "BROKEN_ORDER"):
             assert "teardown: Flow missing-required" in failed.stderr, failed.stderr
+
+    if extensive:
+        # Equal versions can both be unsafe. Keep the two bodies identical
+        # so structural equivalence cannot account for a rejection.
+        for mutation in ("BROKEN_PUBLICATION", "BROKEN_REWRITE", "BROKEN_DOORBELL"):
+            changed, _ = compile_fixture(directory / mutation, HERE / spec["source"],
+                                         ["-D" + mutation])
+            failed = subprocess.run([*command[:2], str(changed), str(changed), *command[4:]],
+                                    text=True, capture_output=True)
+            assert failed.returncode and "is false" in failed.stderr, (mutation, failed.stderr)
 
     # The two packs must agree on effects of a shared callback, even if
     # both independently balance the same acquisition and release.
@@ -212,6 +234,31 @@ def check_safety(directory, extensive):
                     'flow_pack = "different-flow.toml"\n')
     failed = subprocess.run([*command[:-1], str(pair)], text=True, capture_output=True)
     assert failed.returncode != 0 and "Flow boundary mismatch" in failed.stderr
+
+    if extensive:
+        check_layout(directory, command[:2], pair)
+
+
+def check_layout(directory, command, pack):
+    # Keep the branch and labels fixed while changing the layout in the IR.
+    entry = "define i32 @choose(i1 %x) {\nentry:\n  br i1 %x, label %yes, label %no\n"
+    yes = "yes:\n  ret i32 1\n"
+    no = "no:\n  ret i32 0\n"
+    before, after = directory / "before.ll", directory / "after.ll"
+    args = [*command, str(before), str(after), "--fn", "choose", "--pack", str(pack)]
+    before.write_text(entry + yes + no + "}\n")
+    after.write_text(entry + no + yes + "}\n")
+    result = subprocess.run(args, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["pairs"][0]["reordered"]
+    after.write_text(entry + no + yes.replace("i32 1", "i32 2") + "}\n")
+    changed = subprocess.run(args, text=True, capture_output=True)
+    assert changed.returncode != 0 and "equivalence unproved" in changed.stderr
+    # Two failed entry lookups would otherwise agree for every fuel bound.
+    for path in (before, after):
+        path.write_text(entry.replace("entry:", "start:") + no + yes + "}\n")
+    missing = subprocess.run(args, text=True, capture_output=True)
+    assert missing.returncode != 0 and "first block" in missing.stderr
 
 
 def check_flow_matrix(directory):

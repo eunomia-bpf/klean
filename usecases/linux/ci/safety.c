@@ -22,6 +22,9 @@ extern void kfree(const void *);
 extern struct proc_dir_entry *entry;
 extern struct timer_list *timer;
 extern void *label;
+extern unsigned control, status;
+extern void writel(unsigned, volatile void *);
+extern unsigned readl(const volatile void *);
 
 void callback(void)
 {
@@ -51,13 +54,44 @@ void teardown(void)
     timer_shutdown_sync(timer);
 #endif
 #endif
+    writel(0, &control);
+#ifdef BROKEN_REGISTER
+    readl(&control);
+#elif !defined(BROKEN_READBACK)
+    readl(&status);
+#endif
+#ifdef BROKEN_REPOST
+    writel(0, &control);
+#endif
     kfree(label);
+}
+
+extern unsigned char descriptor, doorbell;
+extern void store_byte(unsigned char *, unsigned char);
+extern void dma_wmb(void);
+extern void writeb(unsigned char, volatile void *);
+
+static inline void publish(void)
+{
+    store_byte(&descriptor, 1);
+#ifndef BROKEN_PUBLICATION
+    dma_wmb();
+#endif
+#ifdef BROKEN_REWRITE
+    store_byte(&descriptor, 1);
+#endif
+#ifdef BROKEN_DOORBELL
+    writeb(1, &descriptor);
+#else
+    writeb(1, &doorbell);
+#endif
 }
 
 unsigned previous_locked(unsigned x)
 {
     _raw_spin_lock(&lock);
     x += 1;
+    publish();
     _raw_spin_unlock(&lock);
     return x;
 }
@@ -75,6 +109,7 @@ unsigned replacement_locked(unsigned x)
 #else
     x += 1;
 #endif
+    publish();
 #ifndef BROKEN_PATCH_LEAK
     _raw_spin_unlock(&lock);
 #endif

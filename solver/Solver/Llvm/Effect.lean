@@ -30,16 +30,30 @@ def fault (why : String) : Outcome :=
 def resume (f : Frame) (rest : List Stmt) (r : Rt) : Control :=
   .running { f with rt := r, block := { f.block with body := rest } }
 
+def privatePtr (r : Rt) (ptr : Val) : Bool :=
+  match evalVal r 64 ptr with
+  | none => false
+  | some p =>
+    let b := blockOf p
+    b != 0 && r.privateBlocks.contains b
+
+def internal (r : Rt) : Instr → Bool
+  | .load (.i _) ptr _ | .store (.i _) ptr _ _ => privatePtr r ptr
+  | .load .. | .store .. => false
+  | .call c => (countCall c).isSome
+  | _ => true
+
 def access {α : Type} (resolve : Rt → Word → Nat → Option α) (r : Rt) (ty : Ty) (ptr : Val) :
     Option (α × Nat) := do
+  guard (!privatePtr r ptr)
   let p ← evalVal r 64 ptr
   let w := typeSize ty
   guard (0 < w && w ≤ 8)
   return (← resolve r p w, w)
 
-/-- Pure steps share the scalar interpreter. Shared memory and external calls suspend
-until a response arrives. Poison memory requires a richer handler than the
-word-only Core interface, so such stores report an explicit unsupported case. -/
+/-- Private accesses share the scalar interpreter, including bounds,
+initialization and per-byte poison. Shared memory and external calls suspend for
+a response. The word-only interface cannot carry shared poison stores. -/
 def next (resolve : Resolve) (f : Frame) : Outcome :=
   let r := f.rt
   match f.block.body with
@@ -56,34 +70,52 @@ def next (resolve : Resolve) (f : Frame) : Outcome :=
         | some b => .tau (.running ⟨f.fn, b, { r with pred := f.block.label }⟩)
   | st :: rest =>
     let cont := resume f rest
-    let reply (ty : Option Ty) : EffectResponse → Control
-      | .faulted why => .faulted why
-      | .unit => if ty.isNone then cont r else .faulted "missing word"
-      | .word v =>
-        match ty with
-        | some t => cont (r.bindResult st.result (.word (maskU t.bits v.toNat)))
-        | none => .faulted "expected unit"
-    let pureStep (i : Instr) : Outcome :=
-      match applyInstr r st.result i with
+    if internal r st.body then
+      match applyInstr r st.result st.body with
       | some t => .tau (cont t)
       | none => fault "invalid instruction"
-    match st.body with
-    | .load ty ptr _ =>
-      match access resolve r ty ptr with
-      | some (pa, w) => .vis (.load .normal pa w .none) (reply (some ty))
-      | none => fault "invalid load"
-    | .store ty ptr v _ =>
-      match access resolve r ty ptr, evalScalar r ty.bits v with
-      | some (pa, w), some (.word x) =>
-        .vis (.store .normal pa w (maskU ty.bits x).toUInt64 .none) (reply none)
-      | _, some .poison => fault "unsupported poison store"
-      | _, _ => fault "invalid store"
-    | .call c =>
-      if (countCall c).isSome then pureStep (.call c) else
-      match c.callee with
-      | .fn n => .vis (.call n) (reply c.ret)
-      | _ => fault "unsupported call target"
-    | i => pureStep i
+    else
+      let reply (ty : Option Ty) : EffectResponse → Control
+        | .faulted why => .faulted why
+        | .unit => if ty.isNone then cont r else .faulted "missing word"
+        | .word v =>
+          match ty with
+          | some t => cont (r.bindResult st.result (.word (maskU t.bits v.toNat)))
+          | none => .faulted "expected unit"
+      match st.body with
+      | .load ty ptr _ =>
+        match access resolve r ty ptr with
+        | some (pa, w) => .vis (.load .normal pa w .none) (reply (some ty))
+        | none => fault "invalid load"
+      | .store ty ptr v _ =>
+        match access resolve r ty ptr, evalScalar r ty.bits v with
+        | some (pa, w), some (.word x) =>
+          .vis (.store .normal pa w (maskU ty.bits x).toUInt64 .none) (reply none)
+        | _, some .poison => fault "unsupported poison store"
+        | _, _ => fault "invalid store"
+      | .call c =>
+        match c.callee with
+        | .fn n => .vis (.call n) (reply c.ret)
+        | _ => fault "unsupported call target"
+      | _ => fault "invalid effect"
+
+/-- Check a candidate internal prefix against the evolving register and
+block state. Stop on any external call, shared access or scalar failure. -/
+def runInternal (r : Rt) : List Stmt → Option Rt
+  | [] => some r
+  | st :: rest => do
+    guard (internal r st.body)
+    runInternal (← applyInstr r st.result st.body) rest
+
+theorem runInternal_block {r t : Rt} {body : List Stmt}
+    (h : runInternal r body = some t) (label : String) (term : Term) :
+    runBlock r ⟨label, body, term⟩ = some (t, term) := by
+  induction body generalizing r with
+  | nil => cases h; rfl
+  | cons st rest ih =>
+    cases ok : internal r st.body <;> cases step : applyInstr r st.result st.body <;>
+      simp [runInternal, ok, step, guard, failure] at h
+    simpa only [runBlock, List.foldl_cons, step] using ih h
 
 /-- A successful count never waits for an external word response, even
 when the bound value is poison and the next instruction freezes it. -/
@@ -92,7 +124,7 @@ theorem next_count {f : Frame} {name : Option String} {c : Call} {rest : List St
     (known : (countCall c).isSome = true)
     (step : applyInstr f.rt name (.call c) = some t) :
     next resolve f = .tau (resume f rest t) := by
-  simp [next, body, known, step]
+  simp [next, internal, body, known, step]
 
 abbrev platform (p : Platform) : Platform := { p with ControlState := Control }
 abbrev State (p : Platform) := MachineState (platform p)
@@ -156,42 +188,70 @@ abbrev System (p : Platform) (d : DeviceSpec) := State (DMA.platform p d)
 
 variable {p : Platform} {d : DeviceSpec}
 
-def operand (b : Binding) : Control → Option CpuVA
+def operand (b : Binding) : Control → Option (CpuVA × Nat)
   | .running f => match f.block.body with
     | ⟨_, .load ty ptr _⟩ :: _ | ⟨_, .store ty ptr _ _⟩ :: _ =>
-      (access b.locate f.rt ty ptr).map Prod.fst
+      access b.locate f.rt ty ptr
     | _ => none
   | _ => none
 
-/-- A miss with a valid mapping needs a separate page-walk step before
-execution. A stale hit remains usable even after unmapping. -/
+/-- A mapped miss anywhere in the operand must wait for a page walk.
+Stale hits are still usable. A missing translation after that check
+produces a fault, while split physical transactions remain unsupported. -/
 def resolve (b : Binding) (s : System p d) (c : CpuId) : Resolve :=
-  fun rt ptr w => (b.locate rt ptr w).bind (s.cpus c).tlb
+  fun rt ptr w => do
+    let v ← b.locate rt ptr w
+    let cache := (s.cpus c).tlb
+    guard (v.addr.toNat + w ≤ 2^64 && (List.range w).all fun i =>
+      (cache ⟨(v.addr.toNat + i).toUInt64⟩).isSome)
+    cache v
 
 def Ready (b : Binding) (s : System p d) (c : CpuId) : Prop :=
-  ∀ v, operand b (s.cpus c).control = some v → (s.cpus c).tlb v = none →
-    MMU.walk (s.memorySys.tables c) v = none
+  ∀ v w, operand b (s.cpus c).control = some (v, w) →
+    ∀ i, i < w → (s.cpus c).tlb ⟨(v.addr.toNat + i).toUInt64⟩ = none →
+      MMU.walk (s.memorySys.tables c) ⟨(v.addr.toNat + i).toUInt64⟩ = none
+
+/-- Check the actual virtual operand, not an arbitrary alias of its first
+byte. A single bus transaction requires one route over the full extent. -/
+def routed (b : Binding) (s : System p d) (c : CpuId) (pa : PhysAddr) (w : Nat)
+    (dev : Option DeviceId) : Bool :=
+  match operand b (s.cpus c).control with
+  | none => false
+  | some (v, n) => n == w && MMU.hitRange (s.cpus c).tlb v pa w &&
+      (List.range w).all fun i => b.decode (pa.toNat + i).toUInt64 == dev
+
+theorem routed_hit {b : Binding} {s : System p d} {c pa w dev}
+    (h : routed (p := p) (d := d) b s c pa w dev = true) :
+    ∃ v, operand b (s.cpus c).control = some (v, w) ∧
+      MMU.hitRange (s.cpus c).tlb v pa w = true ∧
+      ∀ i, i < w → b.decode (pa.toNat + i).toUInt64 = dev := by
+  unfold routed at h
+  split at h
+  · contradiction
+  · rename_i v n eq
+    simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, List.mem_range] at h
+    exact ⟨v, h.1.1 ▸ eq, h.1.2, h.2⟩
 
 def request (a : Bus.Access) : EffectRequest :=
   if a.write then .store .normal a.addr a.width a.value .none
   else .load .normal a.addr a.width .none
 
-/-- The RAM fragment shares byte transactions with DMA. MMIO uses the
-register width and validates read samples against the current bus queue.
-A read behind a posted write must wait for the independent flush. -/
+/-- RAM uses contiguous little-endian words. Register accesses validate
+the bus queue separately, so a read can wait for a posted write. -/
 inductive Handle (p : Platform) (d : DeviceSpec) (b : Binding) :
     Handler (DMA.platform p d) where
-  | read (s : System p d) (c : CpuId) (v : CpuVA) (pa : PhysAddr)
-      (ram : b.decode pa = none) (hit : (s.cpus c).tlb v = some pa) :
-      Handle p d b s c (.load .normal pa 1 .none) (.word (s.memory pa).toUInt64)
-        (.vis (.memRead c .normal pa 1 (s.memory pa).toUInt64 .none)) s
-  | write (s : System p d) (c : CpuId) (v : CpuVA) (pa : PhysAddr) (x : UInt8)
-      (ram : b.decode pa = none) (hit : (s.cpus c).tlb v = some pa) :
-      Handle p d b s c (.store .normal pa 1 x.toUInt64 .none) .unit
-        (.vis (.memWrite c .normal pa 1 x.toUInt64 .none))
-        { s with memory := fun a => if a = pa then x else s.memory a }
+  | read (s : System p d) (c : CpuId) (pa : PhysAddr) (w : Nat)
+      (ram : routed (p := p) (d := d) b s c pa w none = true) :
+      Handle p d b s c (.load .normal pa w .none) (.word (DMA.readLE s.memory pa w))
+        (.vis (.memRead c .normal pa w (DMA.readLE s.memory pa w) .none)) s
+  | write (s : System p d) (c : CpuId) (pa : PhysAddr) (w : Nat) (x : UInt64)
+      (ram : routed (p := p) (d := d) b s c pa w none = true) (fits : x.toNat < 2^(8*w)) :
+      Handle p d b s c (.store .normal pa w x .none) .unit
+        (.vis (.memWrite c .normal pa w x .none))
+        { s with memory := DMA.writeLE s.memory pa w x }
   | io (s : System p d) (c dev : Nat) (a : Bus.Access) (t : d.State) (q : Bus.Queue)
-      (space : a.space = .mmio) (route : b.decode a.addr = some dev)
+      (space : a.space = .mmio)
+      (route : routed (p := p) (d := d) b s c a.addr a.width (some dev) = true)
       (issue : Bus.issue d (s.devices dev) (s.bus dev) a = some (t, q)) :
       Handle p d b s c (request a) (if a.write then .unit else .word a.value)
         (.vis (a.event c dev))
@@ -211,18 +271,115 @@ inductive Interleave (p : Platform) (d : DeviceSpec) (b : Binding) :
 def machine (p : Platform) (d : DeviceSpec) (b : Binding) :
     MachineSemantics (DMA.platform (platform p) d) := ⟨Interleave p d b⟩
 
+private theorem no_operand (b : Binding) (f : Frame) (st : Stmt) (rest : List Stmt)
+    (ok : internal f.rt st.body = true) :
+    operand b (resume f (st :: rest) f.rt) = none := by
+  obtain ⟨name, i⟩ := st
+  cases i <;> try rfl
+  all_goals
+    cases ‹Ty› <;> simp [internal] at ok <;> simp [operand, resume, access, ok, guard]
+
+private theorem overwrite (s : State p) (c : CpuId) (x y : Control) :
+    setControl (setControl s c x) c y = setControl s c y := by
+  simp only [setControl]
+  congr 1
+  funext k
+  by_cases h : k = c <;> simp [h]
+
+/-- A checked internal prefix can execute on any CPU without a page walk
+or a device response. Only that CPU's control changes. The remaining
+instructions still run through the ordinary translated effect path. -/
+theorem internal_steps (b : Binding) (s : System p d) (c : CpuId) (f : Frame)
+    (body rest : List Stmt) {t : Rt}
+    (pc : (s.cpus c).control = resume f (body ++ rest) f.rt)
+    (checked : runInternal f.rt body = some t) :
+    Steps (machine p d b) s (List.replicate body.length .tau)
+      (setControl (p := DMA.platform p d) s c (resume f rest t)) := by
+  induction body generalizing s f with
+  | nil =>
+    have eq : t = f.rt := (Option.some.inj checked).symm
+    subst t
+    have same : setControl (p := DMA.platform p d) s c (resume f rest f.rt) = s := by
+      rw [← show (s.cpus c).control = resume f rest f.rt from pc]
+      simp only [setControl]
+      congr 1
+      funext k
+      by_cases h : k = c <;> simp [h]
+    rw [same]
+    exact .refl _
+  | cons st body ih =>
+    cases ok : internal f.rt st.body <;> cases step : applyInstr f.rt st.result st.body <;>
+      simp [runInternal, ok, step, guard, failure] at checked
+    rename_i r
+    let u := setControl (p := DMA.platform p d) s c (resume f (body ++ rest) r)
+    have tail := ih u { f with rt := r } (by simp [u, setControl, resume]) checked
+    simp only [u, overwrite] at tail
+    rw [List.length_cons, List.replicate_succ]
+    refine .step (.cpu c ?_ (.tau _ { f with block := { f.block with body := st :: (body ++ rest) } }
+      (resume f (body ++ rest) r) pc ?_)) tail
+    · unfold Ready
+      rw [pc, List.cons_append, no_operand b f st _ ok]
+      simp
+    · simp [next, ok, step, resume]
+
+private theorem withControl_eq (s : State p) (c : CpuId) (x : Control) :
+    DMA.withControl s c x = setControl s c x := by
+  simp only [setControl, DMA.withControl]
+  congr 1
+  funext k
+  by_cases h : k = c <;> simp [h]
+
+/-- Hardware cannot inspect or consume an LLVM continuation. The simulation
+keeps every hardware label, including faults in translation and DMA events. -/
+def controlSim (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId)
+    (before after : Control) :
+    ForwardSim (DMA.machine (platform p) d) (machine p d b) some where
+  rel s t := (s.cpus c).control = before ∧ t = setControl (p := DMA.platform p d) s c after
+  sim s l u t rel h := by
+    obtain ⟨pc, rfl⟩ := rel
+    obtain ⟨same, step⟩ := DMA.control_frame (base := platform p) (d := d) h c after
+    rw [withControl_eq (p := DMA.platform p d), withControl_eq (p := DMA.platform p d)] at step
+    exact ⟨_, Steps.single (M := machine p d b) (.hardware step), same.trans pc, rfl⟩
+
+theorem hardware_steps {s u : System p d} {tr} (b : Binding)
+    (run : Steps (DMA.machine (platform p) d) s tr u) :
+    Steps (machine p d b) s tr u := by
+  induction run with
+  | refl => exact .refl _
+  | step h _ ih => exact .step (.hardware h) ih
+
+/-- The same private computation can run before or after any finite raw
+hardware trace, with identical final state. This does not move a shared
+access, IRQ handler or another LLVM instruction across the trace. -/
+theorem internal_commutes (b : Binding) (c : CpuId) (f : Frame)
+    (body rest : List Stmt) {t : Rt} {s u : System p d} {tr}
+    (pc : (s.cpus c).control = resume f (body ++ rest) f.rt)
+    (checked : runInternal f.rt body = some t)
+    (run : Steps (DMA.machine (platform p) d) s tr u) :
+    let last := setControl (p := DMA.platform p d) u c (resume f rest t)
+    let silent := List.replicate body.length Label.tau
+    Steps (machine p d b) s (silent ++ tr) last ∧ Steps (machine p d b) s (tr ++ silent) last := by
+  let sim := controlSim p d b c (resume f (body ++ rest) f.rt) (resume f rest t)
+  obtain ⟨v, path, final, rfl⟩ := sim.sound_steps run
+    (s₂ := setControl (p := DMA.platform p d) s c (resume f rest t)) ⟨pc, rfl⟩
+  rw [DMA.identity_trace] at path
+  exact ⟨(internal_steps b s c f body rest pc checked).trans path,
+    (hardware_steps b run).trans (internal_steps b u c f body rest final checked)⟩
+
 theorem Handle.refines {b : Binding} {s t : System p d} {c req res l}
     (h : Handle p d b s c req res l t) :
     DMA.Step (platform p) d s l t ∨ (s = t ∧ ∃ why, l = .vis (.fault c why)) := by
   cases h with
   | read =>
-    rename_i v pa _ hit
-    exact .inl (.cpuRead (base := platform p) (d := d) s c v pa hit)
+    rename_i pa w ram
+    obtain ⟨v, _, hit, _⟩ := routed_hit ram
+    exact .inl (.cpuRead (base := platform p) (d := d) s c v pa w hit)
   | write =>
-    rename_i v pa x _ hit
-    exact .inl (.cpuWrite (base := platform p) (d := d) s c v pa x hit)
+    rename_i pa w x fits ram
+    obtain ⟨v, _, hit, _⟩ := routed_hit ram
+    exact .inl (.cpuWrite (base := platform p) (d := d) s c v pa w x hit fits)
   | io =>
-    rename_i dev a t q _ _ issue
+    rename_i dev a t q _ issue _
     exact .inl (.io (base := platform p) (d := d) s c dev a t q issue)
   | fault => exact .inr ⟨rfl, _, rfl⟩
 
@@ -313,6 +470,57 @@ theorem isolated_trace {b : Binding} {u : System p d} {r : Region}
     · exact avoid
     · exact tailSafe l hl
 
+private theorem covered_control {s : System p d} {r : Region} {tr : Trace}
+    (h : DMA.Covered (base := platform p) (d := d) s r tr) (c : CpuId) (x : Control) :
+    DMA.Covered (base := platform p) (d := d) (setControl (p := DMA.platform p d) s c x) r tr := by
+  obtain ⟨pt, rights, cpu, io⟩ := h
+  refine ⟨pt, rights, ?_, io⟩
+  intro k v pa hit
+  apply cpu k v pa
+  by_cases eq : k = c <;> simpa [setControl, eq] using hit
+
+/-- Check the invalidations in the actual interleaving. Local LLVM steps
+and faults consume no invalidation obligations. -/
+theorem covered_trace {b : Binding} {s t : System p d} {tr : Trace} {r : Region}
+    (h : DMA.Covered (base := platform p) (d := d) s r tr)
+    (run : Steps (machine p d b) s tr t) :
+    DMA.Covered (base := platform p) (d := d) t r [] := by
+  induction run with
+  | refl => exact h
+  | step step _ ih =>
+    apply ih
+    cases step with
+    | hardware hw => exact DMA.covered_step h hw
+    | cpu c _ exec =>
+      cases exec with
+      | tau | ret =>
+        apply covered_control
+        simpa [DMA.Covered] using h
+      | vis u f req k res l pc next handled =>
+        apply covered_control
+        rcases handled.refines with hw | ⟨rfl, why, rfl⟩
+        · exact DMA.covered_step h hw
+        · simpa [DMA.Covered] using h
+
+/-- Release after targeted invalidations. Require a drain at the end of
+the interval because a stale IOTLB hit may have started DMA during it.
+The guarantee starts at this release, with no global cache flush. -/
+theorem selective_teardown {b : Binding} {s t : System p d} {tr : Trace} {r : Region}
+    (covered : DMA.Covered (base := platform p) (d := d) s r tr)
+    (run : Steps (machine p d b) s tr t)
+    (drain : DMA.drained (base := platform p) (d := d) t r) :
+    ∃ u, Interleave p d b t .tau u ∧ DMA.Free (base := platform p) (d := d) u r ∧
+      u.cpus = t.cpus ∧ u.iommu = t.iommu ∧ u.memory = t.memory ∧
+      ∀ tail z, Steps (machine p d b) u tail z →
+        DMA.Isolated (base := platform p) (d := d) z r ∧
+        (∀ l ∈ tail, DMA.Avoids r l) ∧ ∀ pa, r pa = true → z.memory pa = u.memory pa := by
+  have safe := DMA.isolated_of_drained (covered_trace covered run) drain
+  have release := DMA.Step.free (base := platform p) (d := d) t r
+  refine ⟨_, .hardware release, ?_, rfl, rfl, rfl, fun _ _ path =>
+    isolated_trace (DMA.isolated_step safe release) path⟩
+  intro pa hp
+  simp [hp]
+
 /-- The enclosing program proves the first-release protocol. Its other
 steps may freely interleave LLVM execution and hardware activity. -/
 theorem reclamation (b : Binding) (M : MachineSemantics (DMA.platform (platform p) d))
@@ -337,13 +545,7 @@ theorem teardown_trace (b : Binding) (s : System p d) (r : Region)
         (∀ l ∈ tr, DMA.Avoids r l) ∧ ∀ pa, r pa = true → t.memory pa = u.memory pa := by
   obtain ⟨u, steps, freed, safe⟩ := DMA.teardown_reaches_free (base := platform p) (d := d) s r drain
   refine ⟨u, ?_, freed, ?_⟩
-  · have lift : ∀ {a tr z}, Steps (DMA.machine (platform p) d) a tr z →
-          Steps (machine p d b) a tr z := by
-      intro a tr z path
-      induction path with
-      | refl => exact .refl _
-      | step h _ ih => exact .step (.hardware h) ih
-    exact lift steps
+  · exact hardware_steps b steps
   exact fun _ _ run => isolated_trace safe run
 
 private theorem irq_balance {cfg : DeviceConfig} {b : Binding}

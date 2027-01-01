@@ -99,7 +99,7 @@ private def base : Platform where
 
 private def binding : Binding where
   locate _ ptr _ := if ptr == ptrOf 2 0 then some ⟨7⟩ else none
-  decode pa := if pa == 64 then some 3 else none
+  decode pa := if pa == 64 || pa == 65 then some 3 else none
 
 private def start (body : List Stmt) : Effect.Frame :=
   let block : Block := ⟨"entry", body, .ret none⟩
@@ -107,7 +107,8 @@ private def start (body : List Stmt) : Effect.Frame :=
     block, { mem := Mem.empty, args := [ptrOf 2 0], choices := fun _ => 15 }⟩
 
 private def initial (d : DeviceSpec) (pa : PhysAddr) (f : Effect.Frame) : System base d where
-  cpus := fun _ => ⟨(), .running f, fun _ => some pa, ()⟩
+  cpus := fun _ => ⟨(), .running f, fun v =>
+    if 7 ≤ v.addr && v.addr < 15 then some (pa + (v.addr - 7)) else none, ()⟩
   memory := fun _ => 42
   memorySys := ⟨fun _ _ => none, fun _ => [], fun _ => false⟩
   devices := fun _ => d.init
@@ -126,12 +127,51 @@ example (d : DeviceSpec) :
         block := { reading.block with body := [] }, rt := reading.rt.set "x" (.word 42) } := by
   refine ⟨_, _, .single (.hardware (.free (base := Effect.platform base) (d := d)
     (initial d 91 reading) (fun p => p == 91))), ?_, .cpu 0 ?_
-    (.vis _ _ reading _ _ _ _ rfl rfl (.read _ 0 ⟨7⟩ 91 rfl rfl)), ?_⟩
+    (.vis _ _ reading _ _ _ _ rfl rfl (.read _ 0 91 1 rfl)), ?_⟩
   · intro p hp
     simp [hp]
-  · intro v _ _
+  · intro v _ _ _ _ _
     rfl
   · rfl
+
+private def storeWord := start [⟨none, .store (.i 32) (.arg 0) (.int 32 0x12345678) 1⟩]
+
+-- A release affecting only the last byte is observable through the stale hit.
+example (d : DeviceSpec) :
+    ∃ u t, Steps (machine base d binding) (initial d 91 storeWord) [.tau] u ∧
+      DMA.Free (base := Effect.platform base) (d := d) u (fun p => p == 94) ∧
+      Interleave base d binding u (.vis (.memWrite 0 .normal 91 4 0x12345678 .none)) t ∧
+      u.memory 94 = 42 ∧ t.memory 94 = 0x12 ∧ t.memory 91 = 0x78 ∧ t.memory 95 = 42 := by
+  refine ⟨_, _, .single (.hardware (.free (base := Effect.platform base) (d := d)
+    (initial d 91 storeWord) (fun p => p == 94))), ?_, .cpu 0 (fun _ _ _ _ _ _ => rfl)
+    (.vis _ _ storeWord _ _ _ _ rfl rfl (.write _ 0 91 4 0x12345678 rfl (by decide))),
+    rfl, rfl, rfl, rfl⟩
+  intro p hp
+  simp [hp]
+
+example : ¬ DMA.Avoids (fun p => p == 94) (.vis (.memWrite 0 .normal 91 4 0x12345678 .none)) :=
+  fun h => Bool.noConfusion (h 3 (by decide))
+
+-- The first two bytes are RAM but the last two decode as a register.
+example (d : DeviceSpec) :
+    routed (p := base) (d := d) binding (initial d 62 storeWord) 0 62 4 none = false := by rfl
+
+-- A mapped miss on the final byte must wait for its own walk.
+example (d : DeviceSpec) :
+    let s := initial d 91 storeWord
+    let u : System base d := { s with
+      cpus := fun c => { s.cpus c with tlb := MMU.invlpg (s.cpus c).tlb ⟨10⟩ }
+      memorySys := { s.memorySys with tables := fun _ _ => some 94 } }
+    ¬ Ready (p := base) (d := d) binding u 0 := by
+  intro s u ready
+  have impossible : some (94 : PhysAddr) = none := ready ⟨7⟩ 4 rfl 3 (by decide) rfl
+  contradiction
+
+#guard !MMU.hitRange (fun v => some (v.addr + 1)) ⟨0xfffffffffffffffe⟩ 0xffffffffffffffff 2
+#guard !MMU.hitRange (fun v => some (v.addr + 1)) ⟨0xffffffffffffffff⟩ 0 2
+#guard !MMU.hitRange (fun v => some (if v.addr == 10 then 0 else v.addr + 84)) ⟨7⟩ 91 4
+#guard DMA.readLE (DMA.commit (DMA.writeLE (fun _ => 0) 91 4 0x12345678)
+  ⟨3, 1, ⟨17⟩, 93, some 0xab⟩) 91 4 == 0x12ab5678
 
 private def pending (cfg : DeviceConfig) : System base cfg.spec :=
   let s := initial cfg.spec 91 reading
@@ -201,11 +241,84 @@ example (d : DeviceSpec) (bank : d.State) (q : Bus.Queue)
     (.step (.cpu 0 ?_ (.tau _ _ _ rfl rfl)) (.single (.cpu 0 ?_
       (.vis _ _ _ _ _ _ _ rfl rfl
         (.io _ 0 3 ⟨.mmio, 64, 2, 15, true⟩ bank q rfl rfl issued))))), ?_⟩
-  all_goals try exact fun _ _ _ => rfl
+  all_goals try exact fun _ _ _ _ _ _ => rfl
   · exact ⟨rfl, rfl⟩
+
+private def spill : List Stmt := [
+  ⟨some "p", .alloca (.i 16) none⟩,
+  ⟨some "x", .binop .add { nsw := true } 16 (.int 16 32767) (.int 16 1)⟩,
+  ⟨none, .store (.i 16) (.reg "p") (.reg "x") 2⟩,
+  ⟨none, .store (.i 8) (.reg "p") (.int 8 42) 1⟩,
+  ⟨some "r", .load (.i 16) (.reg "p") 2⟩,
+  ⟨some "y", .freeze (.i 16) (.reg "r")⟩]
+
+private def publish : List Stmt := [⟨none, .store (.i 16) (.arg 0) (.reg "y") 2⟩]
+
+private def spilling : Effect.Frame :=
+  let f := start (spill ++ publish)
+  { f with rt := { f.rt with privateBlocks := [1] } }
+
+private def spilled := (Effect.runInternal spilling.rt spill).getD spilling.rt
+
+-- Overwriting just the low byte leaves the loaded word poisoned. The
+-- resulting freeze supplies the MMIO value, without publishing the spill.
+#guard spilled.get "r" == some .poison
+#guard spilled.get "y" == some (.word 15)
+#guard (Effect.runInternal spilling.rt (spill ++ publish)).isNone
+#guard (Effect.runInternal { spilling.rt with privateBlocks := [] } spill).isNone
+#guard (Effect.runInternal spilled [⟨none, .store (.i 32) (.reg "p") .poison 1⟩]).isNone
+#guard (Effect.runInternal spilled [⟨none, .load (.i 8) .poison 1⟩]).isNone
+
+example (d : DeviceSpec) (bank : d.State) (q : Bus.Queue)
+    (issued : Bus.issue d d.init [] ⟨.mmio, 64, 2, 15, true⟩ = some (bank, q)) :
+    ∃ t, Steps (machine base d binding) (initial d 64 spilling)
+      (List.replicate spill.length .tau ++ [.vis (.mmioWrite 0 3 64 2 15)]) t ∧
+      t.devices 3 = bank ∧ t.bus 3 = q ∧ t.memory = (initial d 64 spilling).memory := by
+  have pre := internal_steps binding (initial d 64 spilling) 0 spilling spill publish
+    (t := spilled) rfl rfl
+  refine ⟨_, pre.trans (.single (.cpu 0 ?_ (.vis _ _ _ _ _ _ _ rfl rfl
+    (.io _ 0 3 ⟨.mmio, 64, 2, 15, true⟩ bank q rfl rfl issued)))), rfl, rfl, rfl⟩
+  unfold Ready
+  intros
+  rfl
+
+-- A reservation cannot turn a missing block into an external transaction.
+private def rejectsMissing : Bool := Id.run do
+  let f := start [⟨none, .store (.i 16) (.arg 0) (.int 16 1) 2⟩]
+  let .vis (.fault _) _ := Effect.next (fun _ _ _ => some 64)
+    { f with rt := { f.rt with privateBlocks := [2] } } | return false
+  return true
+
+#guard rejectsMissing
+
+-- A shared poison store still cannot be sent as an arbitrary bus word.
+private def rejectsSharedPoison : Bool := Id.run do
+  let f := start [⟨none, .store (.i 16) (.arg 0) .poison 2⟩]
+  let .vis (.fault "unsupported poison store") _ :=
+    Effect.next (fun _ _ _ => some 64) f | return false
+  return true
+
+#guard rejectsSharedPoison
 
 private def done : Label := .vis (.dmaCompletion 3 1)
 private def irq (cfg : DeviceConfig) : Label := .vis (.irqRaise 3 cfg.vector)
+
+private def concurrent (cfg : DeviceConfig) : System base cfg.spec :=
+  { initial cfg.spec 64 spilling with iommu := (pending cfg).iommu }
+
+-- Neither order of the private spill and the DMA write loses the physical
+-- update. Both reach the same continuation just before the MMIO request.
+example (cfg : DeviceConfig) :
+    let silent := List.replicate spill.length Label.tau
+    ∃ t, Steps (machine base cfg.spec binding) (concurrent cfg) (silent ++ [done]) t ∧
+      Steps (machine base cfg.spec binding) (concurrent cfg) (done :: silent) t ∧
+      t.memory 91 = 99 ∧ (t.cpus 0).control = Effect.resume spilling publish spilled := by
+  have run := Steps.single (M := DMA.machine (Effect.platform base) cfg.spec)
+    (DMA.Step.complete (base := Effect.platform base) (d := cfg.spec) (concurrent cfg) ⟨3, 1, ⟨17⟩, 91, some 99⟩
+      { cfg.initial with completions := 1, lastData := 42 } List.mem_cons_self rfl)
+  obtain ⟨first, last⟩ := internal_commutes (p := base) (d := cfg.spec) binding 0
+    spilling spill publish (t := spilled) rfl rfl run
+  exact ⟨_, first, last, rfl, rfl⟩
 
 -- The same IRQ is reachable with one prior completion, without delivering it.
 example (cfg : DeviceConfig) :
@@ -250,6 +363,105 @@ example (cfg : DeviceConfig) (off : cfg.completionBeforeIrq = false) :
     ∃ t, Steps (machine base cfg.spec binding) (pending cfg) [irq cfg] t := by
   exact ⟨_, .single (.hardware (.raise (base := Effect.platform base) (d := cfg.spec)
     (pending cfg) 3 cfg.vector cfg.initial ⟨rfl, by simp [off], rfl⟩))⟩
+
+private def region : Region := fun p => p == 91
+
+-- Two CPU aliases and one stale device mapping survive table revocation.
+-- A different translation at VA 9 must remain usable.
+private def stale (cfg : DeviceConfig) : System base cfg.spec :=
+  let s := initial cfg.spec 91 writing
+  { s with
+    cpus := fun c => { s.cpus c with tlb := (fun v =>
+      if (c = 0 ∧ v.addr = 7) ∨ (c = 1 ∧ v.addr = 8) then some 91
+      else if v.addr = 9 then some 93 else none) }
+    iommu := { (s.iommu : IommuState) with iotlb := (fun k v =>
+      if k = 3 ∧ v.addr = 17 then some ⟨91, true, true⟩ else none) } }
+
+private def localAck : Label := .vis (.tlbInvalidate 0 (some 7))
+private def remoteAck : Label := .vis (.tlbInvalidate 1 (some 8))
+private def deviceAck : Label := .vis (.iommuInvalidate 3 (some 17))
+
+private theorem aliases (cfg : DeviceConfig) (tr : Trace)
+    (a : localAck ∈ tr) (b : remoteAck ∈ tr) (i : deviceAck ∈ tr) :
+    DMA.Covered (base := Effect.platform base) (d := cfg.spec) (stale cfg) region tr := by
+  refine ⟨by simp [stale, initial], by simp [DMA.NoDeviceRights, stale, initial], ?_, ?_⟩
+  · intro c v p hit
+    simp only [stale] at hit
+    split at hit
+    · rename_i alias
+      rcases alias with ⟨rfl, h⟩ | ⟨rfl, h⟩
+      · exact .inr (by rw [h]; exact a)
+      · exact .inr (by rw [h]; exact b)
+    · split at hit
+      · obtain rfl := Option.some.inj hit
+        exact .inl rfl
+      · contradiction
+  · intro k v m hit
+    simp only [stale] at hit
+    split at hit
+    · rename_i alias
+      obtain ⟨rfl, h⟩ := alias
+      exact .inr (.inl (by rw [h]; exact i))
+    · contradiction
+
+-- A local invalidation cannot acknowledge the remote alias. Even a
+-- device-wide invalidation is ineffective when addressed to another device.
+example (cfg : DeviceConfig) :
+    ¬ DMA.Covered (base := Effect.platform base) (d := cfg.spec)
+      (stale cfg) region [localAck, deviceAck] := by
+  intro h
+  have miss := h.2.2.1 1 ⟨8⟩ 91 rfl
+  simp [region, localAck, deviceAck] at miss
+
+example (cfg : DeviceConfig) :
+    ¬ DMA.Covered (base := Effect.platform base) (d := cfg.spec)
+      (stale cfg) region [localAck, remoteAck, .vis (.iommuInvalidate 4 none)] := by
+  intro h
+  have miss := h.2.2.2 3 ⟨17⟩ ⟨91, true, true⟩ rfl
+  simp [region, localAck, remoteAck] at miss
+
+-- Overflow produces poison, then freeze resumes after an invalidation.
+-- The store faults on the missing mapping while VA 9 survives.
+example (cfg : DeviceConfig) :
+    ∃ u, DMA.Free (base := Effect.platform base) (d := cfg.spec) u region ∧
+      (u.cpus 0).tlb ⟨9⟩ = some 93 ∧
+      ∀ tr t, Steps (machine base cfg.spec binding) u tr t → t.memory 91 = u.memory 91 := by
+  let tr : Trace := [.tau, localAck, .tau, remoteAck, deviceAck, .vis (.fault 0 "invalid store")]
+  have run : ∃ t, Steps (machine base cfg.spec binding) (stale cfg) tr t ∧
+      (t.cpus 0).tlb ⟨9⟩ = some 93 ∧ DMA.drained (base := Effect.platform base) (d := cfg.spec) t region := by
+    refine ⟨_, .step (.cpu 0 (by unfold Ready; intros; rfl) (.tau _ writing _ rfl rfl))
+      (.step (.hardware (.invlpg _ 0 ⟨7⟩))
+      (.step (.cpu 0 (by unfold Ready; intros; rfl) (.tau _ _ _ rfl rfl))
+      (.step (.hardware (.invlpg _ 1 ⟨8⟩))
+      (.step (.hardware (.invalidate _ 3 (some ⟨17⟩)))
+      (.single (.cpu 0 (by unfold Ready; intros; rfl) (.vis _ _ _ _ _ _ _ rfl rfl
+        (.fault _ _ "invalid store")))))))), rfl, fun _ => rfl, rfl⟩
+  obtain ⟨_, path, kept, drain⟩ := run
+  obtain ⟨u, _, free, cpus, _, _, safe⟩ := selective_teardown
+    (aliases cfg tr (by simp [tr]) (by simp [tr]) (by simp [tr])) path drain
+  exact ⟨u, free, by rw [cpus]; exact kept, fun xs t h => (safe xs t h).2.2 91 rfl⟩
+
+-- A stale IOTLB hit can start a transfer after an initially successful
+-- drain. A later invalidation removes the alias but leaves the write pinned.
+example (cfg : DeviceConfig) (permit : cfg.spec.dmaAllowed cfg.initial 17 true = true) :
+    DMA.drained (base := Effect.platform base) (d := cfg.spec) (stale cfg) region ∧
+    ∃ t, Steps (machine base cfg.spec binding) (stale cfg)
+        [localAck, remoteAck, .vis (.dmaWrite 3 17 91 1), deviceAck] t ∧
+      DMA.Covered (base := Effect.platform base) (d := cfg.spec) t region [] ∧
+      ¬ DMA.drained (base := Effect.platform base) (d := cfg.spec) t region := by
+  let tx : Transfer := ⟨3, 1, ⟨17⟩, 91, some 99⟩
+  let io := (stale cfg).iommu
+  let busy : IommuState := { io with outstanding := [tx], iotlb := (fun k a =>
+    if k = 3 ∧ a = ⟨17⟩ then some ⟨91, true, true⟩ else io.iotlb k a) }
+  have path : Steps (machine base cfg.spec binding) (stale cfg)
+      [localAck, remoteAck, .vis (.dmaWrite 3 17 91 1), deviceAck] _ :=
+    .step (.hardware (.invlpg (base := Effect.platform base) (d := cfg.spec) (stale cfg) 0 ⟨7⟩))
+      (.step (.hardware (.invlpg _ 1 ⟨8⟩))
+      (.step (.hardware (.issue _ 3 1 ⟨17⟩ (some 99) tx busy permit rfl))
+      (.single (.hardware (.invalidate _ 3 (some ⟨17⟩))))))
+  exact ⟨⟨fun _ => rfl, rfl⟩, _, path,
+    covered_trace (aliases cfg _ (by simp) (by simp) (by simp)) path,
+    fun h => Bool.noConfusion h.2⟩
 
 end Linked
 

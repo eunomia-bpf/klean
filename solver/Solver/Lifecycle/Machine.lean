@@ -83,6 +83,42 @@ theorem retired_suffix (a : Accounting P N) (h : Link M a)
 
 open Solver.Machine
 
+open Memory.Posted in
+/-- Match the teardown operations in order. Other CPUs and handlers
+may interpose any effects before each matched operation. The interval
+after the last operation must contain no further projected effect. -/
+inductive Interspersed : List Effect → List Effect → Prop where
+  | nil : Interspersed [] []
+  | snoc (extra : List Effect) (e : Effect) (h : Interspersed xs ys) :
+      Interspersed (xs ++ [e]) (ys ++ extra ++ [e])
+
+open Memory.Posted in
+theorem interspersed_check {xs ys : List Effect} (h : Interspersed xs ys)
+    (ok : check xs = true) : check ys = true := by
+  cases h <;> simp [check] at ok ⊢
+  exact ok
+
+open Memory.Posted in
+/-- Empty bus queue at reclamation and no access to the retired
+generation at any subsequent step. A successful register read does
+not discharge CPU, IRQ or DMA reader accounting. -/
+theorem posted_retirement (a : Accounting P N) (emptyQ : MachineState P → Prop)
+    (dev : DeviceId) (reg : PhysAddr) (residual : List Assumption)
+    (holds : AllAssumptionsHold residual)
+    (implementation : AllAssumptionsHold residual → Link M a ∧ Frame M emptyQ dev reg)
+    {start s tr} (initial : a.project start = init N) (run : Steps M start tr s)
+    (i : Fin N) (dead : a.slot s i = .freed)
+    {script : List Effect} (checked : check script = true)
+    (binding : Interspersed script (tr.filterMap (project dev reg))) :
+    emptyQ s ∧ ∀ t, Reachable M s t →
+      a.cpu t i = 0 ∧ a.irq t i = 0 ∧ a.dma t i = 0 ∧
+        ∀ l u, M.step t l u → ¬ a.access i l := by
+  obtain ⟨link, frame⟩ := implementation holds
+  refine ⟨check_sound frame run (interspersed_check binding checked), ?_⟩
+  rintro t ⟨_, suffix⟩
+  exact driver_no_access_after_free a residual (fun _ => link) holds initial
+    ⟨_, run.trans suffix⟩ i (retired_suffix a link suffix i dead)
+
 /-- Memory and controller rules share the same physical state. Other
 transitions, including DMA, must justify a local frame for bytes outside
 their access footprint. This obligation includes silent device effects. -/
@@ -136,6 +172,54 @@ theorem retired_trace {m : Memory.MemoryModel}
       · exact clean
       · exact noAccess _ h
     · rwa [stable.2.1, stable.2.2] at last
+
+open Memory.Publication
+
+/-- Follow one descriptor from publication to a physical DMA read and
+through any later reclamation. The implementation binds the same allocation
+generation and supplies coverage for CPU, handler and autonomous accesses.
+The transfer address and the unmodified interval are explicit premises. -/
+def PublishedRead
+    (machine : MachineSemantics (Memory.platform (Interrupt.platform P) .device))
+    (a : Accounting (Memory.platform (Interrupt.platform P) .device) N)
+    (k : Target) (script : List Memory.Publication.Action) : Prop :=
+  ∀ {start entry bell posted fetch done before delay b va},
+    a.project start = init N → Reachable machine start entry →
+    Steps machine entry before bell →
+    before.filterMap (project k) ++ [.notify] = script →
+    before.foldlM (Interrupt.track k.cpu) [] = some [] →
+    machine.step bell (.vis (.mmioWrite k.cpu k.dev k.reg 1 b)) posted →
+    Steps machine posted delay fetch → delay.filterMap (project k) = [] →
+    machine.step fetch (.vis (.dmaRead k.dev va k.byte 1)) done →
+    ∀ i, a.overlaps i k.byte 1 →
+    Visible k bell ∧ bell.irq.inService k.cpu = entry.irq.inService k.cpu ∧
+    Visible k fetch ∧ a.slot bell i ≠ .freed ∧ a.slot fetch i ≠ .freed ∧
+    ∀ stop, Reachable machine done stop → a.slot stop i = .freed →
+      a.cpu stop i = 0 ∧ a.irq stop i = 0 ∧ a.dma stop i = 0 ∧
+      ∀ l t, machine.step stop l t → ¬ a.access i l
+
+theorem published_read
+    (ports : Interrupt.Ports (Memory.platform P .device))
+    {machine : MachineSemantics (Memory.platform (Interrupt.platform P) .device)}
+    (a : Accounting (Memory.platform (Interrupt.platform P) .device) N)
+    (k : Target) (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (implementation : AllAssumptionsHold residual → Link machine a ∧ Frame ports machine k)
+    {script : List Memory.Publication.Action} (checked : check script = true) :
+    PublishedRead machine a k script := by
+  intro start entry bell posted fetch done before delay b va initial reach run binding
+    balanced ring wait quiet read i inside
+  obtain ⟨link, frame⟩ := implementation holds
+  obtain ⟨visible, stack⟩ := check_sound frame run checked binding balanced
+  obtain ⟨_, prior⟩ := reach
+  have toFetch := (Steps.single ring).trans wait
+  have reached := (prior.trans run).trans toFetch
+  have live := no_uaf (protocol_reachable a link initial fetch ⟨_, reached⟩)
+    (link.covered _ _ _ read i inside)
+  refine ⟨visible, stack, until_fetch frame ring wait quiet visible,
+    fun h => live (retired_suffix a link toFetch i h), live, ?_⟩
+  rintro stop ⟨_, rest⟩ dead
+  exact driver_no_access_after_free a residual (fun _ => link) holds initial
+    ⟨_, (reached.trans (Steps.single read)).trans rest⟩ i dead
 
 /-- Execution may also include device and language steps. They must leave
 the controller stacks, priority mapping and CPU queues alone, and cannot
@@ -192,6 +276,59 @@ theorem checked_retirement {m : Memory.MemoryModel}
     exact ⟨rfl, rfl⟩
   · exact .inl irq
   · exact .inr ⟨other.1, other.2.1⟩
+
+/-- An overlapping transfer may have been submitted before free. The
+completion event alone does not tell us which generation it touches. -/
+def NoPinned (a : Accounting P N) (i : Fin N) (dev : DeviceId) (xs : List Transfer) : Prop :=
+  ∀ tx ∈ xs, tx.dev = dev → ¬ a.overlaps i tx.pa 1
+
+theorem noPinned_step {a : Accounting P N} {i : Fin N} {dev xs ys l}
+    (before : NoPinned a i dev xs) (step : Memory.TransferStep xs l ys)
+    (safe : ¬ a.access i l) : NoPinned a i dev ys := by
+  intro tx mem
+  cases step with
+  | frame => exact before tx mem
+  | complete => exact before tx (List.mem_of_mem_erase mem)
+  | submit x =>
+    rcases List.mem_cons.mp mem with rfl | rest
+    · intro _
+      unfold DMA.transferEvent at safe
+      split at safe <;> exact safe
+    · exact before tx rest
+
+/-- Starting with a quiet vector and idle device, check the prefix up to
+free. The vector is quiet at that boundary. At every later reachable
+state no transaction on this device can complete against the retired
+generation. Other transfers and new raises are still possible. -/
+theorem checked_quiescence (ports : Interrupt.Ports P)
+    {machine : MachineSemantics (Interrupt.platform P)}
+    (a : Accounting (Interrupt.platform P) N)
+    (pending : MachineState (Interrupt.platform P) → List Transfer)
+    (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (implementation : AllAssumptionsHold residual → Link machine a ∧
+      Interrupt.Frame ports machine ∧ Memory.TransferFrame machine pending)
+    {start s tr} (initial : a.project start = init N) (nested : Interrupt.Nested start.irq)
+    (prior : Steps machine start tr s) (i : Fin N) (dead : a.slot s i = .freed)
+    (v : Nat) (dev : DeviceId) (quiet : Interrupt.Quiescent start.irq v)
+    (idle : ∀ tx ∈ pending start, tx.dev ≠ dev)
+    (irqs : Interrupt.checkQuiet v tr = true) (dma : Memory.checkDmaDrained dev tr = true) :
+    Interrupt.Quiescent s.irq v ∧
+      ∀ t, Reachable machine s t → NoPinned a i dev (pending t) := by
+  obtain ⟨link, controller, transfers⟩ := implementation holds
+  have empty := Memory.checkDmaDrained_sound transfers prior idle dma
+  refine ⟨Interrupt.checkQuiet_sound controller prior nested quiet irqs, ?_⟩
+  have base : NoPinned a i dev (pending s) :=
+    fun tx mem same => (empty tx mem same).elim
+  intro t ht
+  have inv : Reachable machine start t ∧ a.slot t i = .freed ∧ NoPinned a i dev (pending t) := by
+    refine Reachable.invariant_induction
+      (Inv := fun u => Reachable machine start u ∧ a.slot u i = .freed ∧ NoPinned a i dev (pending u))
+      ⟨⟨tr, prior⟩, dead, base⟩ ?_ t ht
+    rintro u l w ⟨hr, retired, free⟩ step
+    have safe := driver_no_access_after_free a residual (fun _ => link) holds initial hr i retired
+    exact ⟨hr.step step, retired_suffix a link (Steps.single step) i retired,
+      noPinned_step free (transfers _ _ _ step) (safe.2.2.2 l w step)⟩
+  exact inv.2.2
 
 end Klean.Lifecycle
 

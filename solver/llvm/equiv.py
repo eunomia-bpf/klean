@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Replay mixed-version call refinement and both versions' Flow contracts.
 
-Equality of the extracted typed functions proves Equiv for all arguments,
+Equality of typed blocks by label proves Equiv for all arguments,
 initial runtimes and fuel bounds. This is deliberately incomplete: changed SSA
 names or algebraically different bodies may remain unproved. It proves return
 observations, including equal traps, under the existing call-return oracle; it
@@ -13,6 +13,8 @@ shared scheduler and effect handler, including suspended invocations. Neutral
 resource contracts also support repeated callback handoffs across versions.
 The retirement certificate transfers a checked drain and an old implementation
 proof to mixed traces. It does not supply the implementation or trace.
+An optional [publication] section binds exact call operands in a paired
+straight-line callback to descriptor, outbound barrier and doorbell effects.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
 """
 
@@ -37,11 +39,42 @@ OPS = frozenset(("add sub mul and or xor shl lshr ashr udiv sdiv urem srem "
                  "icmp select zext sext trunc phi call br cbr switch ret unreachable").split())
 
 
+def publication_certificate(spec, pairs, index):
+    """Lean projects both extracted callbacks and checks the publication order."""
+    if (not isinstance(spec, dict) or set(spec) != {"pair", "write", "barrier", "notify"}
+            or spec["pair"] not in pairs):
+        raise ValueError("publication requires a selected pair and write, barrier, notify patterns")
+    rules = []
+    seen = set()
+    for key in ("write", "barrier", "notify"):
+        pattern = spec[key]
+        if (not isinstance(pattern, list) or not pattern or
+                not all(isinstance(x, str) and x for x in pattern) or
+                not re.fullmatch(extract.SYMBOL, pattern[0]) or tuple(pattern) in seen):
+            raise ValueError(f"invalid or ambiguous publication {key} pattern")
+        seen.add(tuple(pattern))
+        args = []
+        for arg in pattern[1:]:
+            if not re.fullmatch(rf"[@%]{extract.SYMBOL}|0|-?[1-9][0-9]*|null", arg):
+                raise ValueError(f"unsupported publication operand {arg}")
+            args.append(extract.lean_val(arg))
+        rules.append(f"{key} := ({json.dumps(pattern[0])}, [{', '.join(args)}])")
+    bodies = [f"(Before{i}.fn_body, After{i}.fn_body)" for i in range(len(pairs))]
+    proofs = ", ".join(f"cert_{i}" for i in range(4 * len(pairs), index))
+    pos = pairs.index(spec["pair"])
+    member = "List.mem_cons_of_mem _ <| " * pos + "List.mem_cons_self .."
+    return (f"theorem cert_{index} : Publication.Refinement [{', '.join(bodies)}] "
+            f"{bodies[pos]} {{ {', '.join(rules)} }} :=\n"
+            f"  Publication.refinement (by solve_by_elim only [{proofs}]) ({member}) rfl (by decide +kernel)\n")
+
+
 def scalar(ty):
     return isinstance(ty, str) and re.fullmatch(r"i[1-9][0-9]*", ty) is not None
 
 
 def definition(fn, name):
+    if not fn["blocks"] or fn["blocks"][0][0] != "entry":
+        raise ValueError(f"{fn['name']}: evaluator requires the first block to be entry")
     if not scalar(fn["ret"]) or not all(map(scalar, fn["ptypes"])):
         raise ValueError("only integer function signatures are supported")
     for _, block in fn["blocks"]:
@@ -56,6 +89,55 @@ def definition(fn, name):
     return out.getvalue().partition("\ndef asmSites_")[0] + "\n"
 
 
+def posted_prefix(functions, teardown, patterns):
+    """Project exact direct calls up to the protocol's checked free site."""
+    if not isinstance(patterns, dict) or patterns.keys() != {"write", "readback"}:
+        raise ValueError("posted_io requires write and readback call patterns")
+    effects = {}
+    for kind, pattern in patterns.items():
+        if (not isinstance(pattern, list) or not pattern or
+                not all(isinstance(s, str) and s for s in pattern)):
+            raise ValueError("expected [symbol, argument, ...] for posted_io")
+        effects[tuple(pattern)] = kind
+    symbols = {key[0] for key in effects}
+    free = teardown["free"][0]
+    if len(effects) != 2 or free in symbols:
+        raise ValueError("ambiguous posted_io patterns")
+    # protocol.obligations validates the straight-line control flow, direct
+    # calls and exact release operands. A later read cannot justify this free.
+    trace = []
+    for ins in functions[teardown["function"]]["blocks"][0][1]:
+        if ins["op"] != "call":
+            continue
+        name = ins["callee"]
+        if name == free:
+            return trace
+        if name in symbols:
+            key = (name, *ins["args"])
+            if key not in effects:
+                raise ValueError(f"unmatched posted_io arguments for {name}")
+            trace.append(effects[key])
+    raise ValueError("missing release in posted_io teardown")
+
+
+def posted_certificate(traces, count, size, pack_end):
+    code = []
+    scripts = []
+    for i, trace in enumerate(traces):
+        script = "[" + ", ".join("." + event for event in trace) + "]"
+        scripts.append(script)
+        code.append(f"theorem cert_{count+i} : Solver.Machine.Memory.Posted.check "
+                    f"{script} = true := by decide +kernel\n")
+    # Resolve the simulation by its Lean type among the pack theorems.
+    # Adding another relational property must not shift the proof reference.
+    bodies = "[" + ", ".join(f"(Before{i}.fn_body, After{i}.fn_body)" for i in range(size)) + "]"
+    proofs = ", ".join(f"cert_{i}" for i in range(4 * size, pack_end))
+    left, right = scripts
+    code.append(f"theorem cert_{count+2} : PostedRefinement {bodies} {left} {right} :=\n"
+                f"  posted_refinement (by solve_by_elim only [{proofs}]) cert_{count} cert_{count+1}\n")
+    return "".join(code)
+
+
 def certificate(pairs, functions, rules, contracts=None):
     pieces = ["import Solver.Llvm.Equiv\n", cache.SCAN_HEADER,
               "open Klean.Llvm\n"]
@@ -66,8 +148,12 @@ def certificate(pairs, functions, rules, contracts=None):
         # are changed. Register names, flags, operands and block labels survive.
         pieces.extend([f"namespace Before{i}\n", definition(a, "body"), "end Before" + str(i) + "\n",
                        f"namespace After{i}\n", definition(b, "body"), "end After" + str(i) + "\n"])
-        pieces.append(f"theorem cert_{4*i} : Equiv Before{i}.fn_body After{i}.fn_body :=\n"
-                      f"  equiv_of_eq (by rfl)\n")
+        reordered = [label for label, _ in a["blocks"]] != [label for label, _ in b["blocks"]]
+        # Keep the constant-size reflexivity proof for identical layouts.
+        proof = ("sameCode_of_table rfl rfl (by rfl)" if reordered else
+                 "by exact ⟨rfl, rfl, fun _ => rfl⟩")
+        pieces.append(f"theorem cert_{4*i} : SameCode Before{i}.fn_body After{i}.fn_body :=\n"
+                      f"  {proof}\n")
         bodies.append(f"(Before{i}.fn_body, After{i}.fn_body)")
         boundaries = []
         checks = []
@@ -103,18 +189,24 @@ def certificate(pairs, functions, rules, contracts=None):
         else:
             pieces.append(f"theorem cert_{4*i+3} :\n"
                           f"    ({left} : List (List String)) = {right} := by rfl\n")
-        verdicts.append(dict(old=old_name, new=new_name, repeatable=repeatable,
+        verdicts.append(dict(old=old_name, new=new_name, repeatable=repeatable, reordered=reordered,
                              external_calls=sorted(assumptions),
                              unprojected_calls=sorted(n for n in assumptions if ("calls", n) not in rules)))
     # One simulation covers arbitrary dispatch across the entire pack.
-    chain = "".join(f"matched_cons cert_{4*i} <| " for i in range(len(pairs)))
-    pieces.append(f"theorem cert_{4*len(pairs)} : ContextualRefinement [{', '.join(bodies)}] :=\n"
-                  f"  contextual_refinement <| {chain}matched_nil\n")
-    pieces.append(f"theorem cert_{4*len(pairs)+1} : InterleavedRefinement [{', '.join(bodies)}] :=\n"
-                  "  interleaved_refinement (by rfl)\n")
-    pieces.append(f"theorem cert_{4*len(pairs)+2} : RetirementRefinement [{', '.join(bodies)}] :=\n"
-                  f"  retirement_refinement cert_{4*len(pairs)+1}\n")
-    return "".join(pieces), verdicts
+    aligned = "".join(f"aligned_cons cert_{4*i} <| " for i in range(len(pairs)))
+    base = 4 * len(pairs)
+    pieces.append(f"def pairedBodies : List (Fn × Fn) := [{', '.join(bodies)}]\n")
+    pieces.append(f"theorem cert_{base} : Aligned pairedBodies :=\n"
+                  f"  {aligned}aligned_nil\n")
+    pieces.append(f"theorem cert_{base+1} : ContextualRefinement pairedBodies :=\n"
+                  f"  contextual_refinement (fun p hp => (cert_{base} p hp).equiv)\n")
+    pieces.append(f"theorem cert_{base+2} : InterleavedRefinement pairedBodies :=\n"
+                  f"  aligned_refinement cert_{base}\n")
+    pieces.append(f"theorem cert_{base+3} : RetirementRefinement pairedBodies :=\n"
+                  f"  retirement_refinement cert_{base+2}\n")
+    pieces.append(f"theorem cert_{base+4} : QuiescenceRefinement pairedBodies :=\n"
+                  f"  quiescence_refinement cert_{base+2}\n")
+    return "".join(pieces), verdicts, base + 5, base + 2
 
 
 def main(argv=None):
@@ -128,9 +220,10 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         spec = tomllib.loads(args.pack.read_text())
+        publication = spec.pop("publication", None)
         config = spec.get("equiv")
         if (set(spec) != {"equiv"} or not isinstance(config, dict) or
-                set(config) - {"pairs", "flow_pack", "protocol_pack"} or
+                set(config) - {"pairs", "flow_pack", "protocol_pack", "posted_io"} or
                 not isinstance(config.get("flow_pack"), str) or not config["flow_pack"]):
             raise ValueError("expected [equiv] with pairs and a flow_pack path")
         pairs = [[args.fn, args.fn]] if args.fn else config.get("pairs")
@@ -142,17 +235,23 @@ def main(argv=None):
             raise ValueError("duplicate relational pair")
         rules = summary.load_pack(args.pack.parent / config["flow_pack"])
         names, contracts = set(), None
+        if "posted_io" in config and "protocol_pack" not in config:
+            raise ValueError("posted_io requires a protocol_pack with a teardown")
         if "protocol_pack" in config:
             if not isinstance(config["protocol_pack"], str):
                 raise ValueError("expected a protocol pack path")
             names, contracts = protocol.load(args.pack.parent / config["protocol_pack"])
         before = protocol.select(args.old, names | {p[0] for p in pairs})
         after = protocol.select(args.new, names | {p[1] for p in pairs})
-        code, verdicts = certificate(pairs, [(before[a], after[b]) for a, b in pairs], rules, contracts)
-        count = 4 * len(verdicts) + 3
+        functions = [(before[a], after[b]) for a, b in pairs]
+        code, verdicts, count, simulation = certificate(pairs, functions, rules, contracts)
         worlds = {}
+        if publication is not None:
+            code += publication_certificate(publication, pairs, count)
+            count += 1
         if contracts:
             code = "import Solver.Lifecycle.Machine\n" + protocol.IMPORTS + code
+            pack_end = count
             drains = {}
             for side, functions in (("old", before), ("new", after)):
                 extra, worlds[side] = protocol.obligations(functions, contracts, count)
@@ -161,11 +260,18 @@ def main(argv=None):
                                 for index, (source, trace) in enumerate(worlds[side]["readers"].items(), count)}
                 count += worlds[side]["certificates"]
                 code += extra
+            if "posted_io" in config:
+                posted = {side: posted_prefix(fns, contracts["teardown"], config["posted_io"])
+                          for side, fns in (("old", before), ("new", after))}
+                code += posted_certificate(posted.values(), count, len(pairs), pack_end)
+                count += 3
             for source, (i, left) in drains["old"].items():
                 j, right = drains["new"][source]
                 code += (f"theorem cert_{count} : Klean.Lifecycle.Drain.MixedSafe {left} {right} :=\n"
                          f"  Klean.Lifecycle.Drain.mixed_safe cert_{i} cert_{j}\n")
-                count += 1
+                code += (f"theorem cert_{count+1} : DrainRefinement pairedBodies {left} {right} :=\n"
+                         f"  drain_refinement cert_{simulation} cert_{count}\n")
+                count += 2
         cache.run_lean(code, count, cache.MEMORY_MIB)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as err:
         print(f"equivalence unproved: {err}", file=sys.stderr)
@@ -177,15 +283,27 @@ def main(argv=None):
                   observation="return-or-trap", transition="mixed-version-call-boundary",
                   interleaving="per-instruction-shared-context",
                   retirement="conditional-on-old-implementation-and-trace",
+                  quiescence="conditional-per-vector-and-device",
                   coverage=dict(Extracted=len(verdicts), LocallyCertified=len(verdicts),
                                 ConditionallyMachineVerified=0, ClosedForProperty=0),
                   obligations=["external contracts", "scheduler and instruction effect binding",
                                "dispatch and binary binding", "old lifecycle projection and access coverage",
-                               "interrupt and memory frames", "initial queues and checked drain trace"])
+                               "interrupt and memory frames", "initial queues and checked drain trace",
+                               "initially quiet vector and idle device", "controller and DMA transfer projection"])
     if worlds:
+        if "posted_io" in config:
+            report["posted_io"] = posted
+            report["obligations"].extend(["device readback semantics and queue projection",
+                                          "interleaved I/O binding through free"])
         report["protocol"] = worlds
         report["mixed_reader_sources"] = sorted(drains["old"])
+        report["reader_refinement"] = "conditional-on-old-shared-gate"
         report["obligations"].append("shared registration and synchronous drain")
+    if publication is not None:
+        report["publication"] = publication
+        report["obligations"].extend(["call lowering and physical descriptor and register binding",
+                                      "balanced local interrupts and projected trace through doorbell",
+                                      "device frame and unchanged descriptor until DMA read"])
     if args.json:
         args.json.write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, sort_keys=True))

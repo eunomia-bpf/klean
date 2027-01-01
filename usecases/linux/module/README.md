@@ -19,6 +19,33 @@ replays structural return-or-trap equivalence and both Flow boundary contracts.
 An arithmetic-result mutation and a lost unlock must fail. Identical traps
 satisfy this relational property; it does not claim absolute UB freedom.
 
+## Descriptor publication during a live update
+
+The optional `[publication]` table in `livepatch.toml` selects one pair of
+straight-line callbacks. Each pattern lists the direct callee followed by
+its operands in extracted order. Lean projects both bodies and checks the
+same sequence of writes, outbound barriers and a final notification.
+A different operand on a named primitive fails the check. The Flow pack
+also requires the lock around all three calls. Extended smoke changes
+both inputs together to test a missing barrier, a second write after the
+barrier and a notification to the wrong register.
+
+For a matching device trace, the byte has the requested value in RAM and
+in the DMA view at the doorbell. The issuing CPU may service nested
+interrupts and must return to its original service stack. A matching
+rewrite needs a fresh barrier. Conflicting stores, atomic updates and
+early notifications invalidate the projection. Other CPUs' fences,
+compiler barriers, CPU fences and register reads cannot publish the byte.
+
+The machine theorem requires an implementation proof for the old context,
+a binding from calls to physical events, and a frame for other transitions
+including silent device effects. A subsequent DMA read of the same physical
+byte retains visibility if the intervening projection is empty. Given that
+read and lifecycle coverage for the same allocation generation, the slot
+is live at notification and fetch. Any later freed state has no readers
+or overlapping access. The fixture supplies local certificates only.
+Device behavior, address translation and binary binding remain open.
+
 ## Resolved configuration replay
 
 After building the executables, run from the package root with an existing
@@ -62,15 +89,20 @@ in both inputs. The two packs must agree on the Flow rules used by a shared
 callback. For neutral Flow contracts,
 any sequence of completed old and replacement callback walks restores the
 entry resources. Either teardown must close the shared registration and
-drain readers from both versions before reclamation.
+drain readers from both versions before reclamation. Each reader source
+uses the instruction simulation to transfer the shared gate and wait
+contract from the old context to the mixed execution.
 
-The first relational certificate compares call results. The second allows
+The call proof compares return observations. The instruction proof allows
 a CPU to resume at any instruction after a version change. It exposes the
 extracted statement and evaluator result or the block terminator to the same
 effect handler in both executions. Background steps can run between instructions.
-Structural equality of the paired bodies gives an old-only execution with the
-same labels and states. A lifecycle projection proved for the old execution
-then transfers to mixed execution, including its access coverage obligations.
+The evaluator starts at `entry`. Replay checks that the first block has
+this label and that each label resolves to the same typed block in both
+versions. The remaining blocks may appear in a different order. The proof
+preserves every instruction, terminator and intermediate state. A lifecycle
+projection proved for the old execution then transfers to mixed execution,
+including its access coverage obligations.
 
 The fixture reports two extracted and locally certified pairs. Both higher
 tiers remain at zero. The real scheduler, saved continuations, effect handler,
@@ -89,8 +121,40 @@ and DMA observations separately and excludes overlapping accesses throughout
 the suffix. The command supplies neither a concrete trace nor the proof of
 the old implementation.
 
+A separate conditional check starts with a quiet interrupt vector and an
+idle device. Each raise counts until a return on that vector. Delivery
+moves a request into service. Coalesced raises may leave an overestimate.
+The DMA check balances submissions against completions on the same device.
+When both checks pass on a valid prefix, the vector is quiet at free and
+no outstanding transfer on that device can touch the retired generation
+at any later reachable state. Fresh interrupts and unrelated transfers
+remain possible. The implementation must supply the controller and
+transfer projections, including the physical byte pinned at submission.
+
 Both inputs also replay the teardown Flow contract. The fixture requires
 removal of the proc entry before timer shutdown. Swapping these calls still
 drains both sources before free but violates the resource dependency.
 Extended smoke rejects this swap, a changed lock operand that preserves
 resource counts, and a change confined to the configuration selector.
+
+## Posted writes at teardown
+
+The optional `[equiv.posted_io]` table in `livepatch.toml` names two direct
+calls by symbol and exact LLVM operands. The free site comes from the
+protocol pack. For each version Lean checks that the last selected operation
+before free is a readback. The initial queue may be nonempty. Extended smoke
+removes the readback, changes its register and issues another write after it.
+
+For a machine trace the projection includes writes to the selected device,
+reads of the designated register on that device and all port outputs, whose
+labels omit the device. Interference can occur before any matched operation.
+A handler write after the last readback invalidates the binding even when
+the interrupted CPU resumes with an empty service stack.
+
+The conditional theorem requires the old implementation's lifecycle and
+queue proofs plus a match between the projected trace and either teardown.
+It yields queue emptiness at free and excludes later accesses to that
+allocation generation. Device behavior, call lowering and the match through
+free remain obligations. A register read alone proves neither descriptor
+publication nor completion of outstanding DMA. The unlinked fixture supplies
+local certificates only.

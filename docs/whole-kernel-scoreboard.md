@@ -8,8 +8,9 @@ The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
 function on `Klean.Llvm.Effect.Hardware.machine`. The linked rows count distinct
-function ranges, instruction addresses or data slots in the final executable.
-These populations overlap and differ from the SSA and inline assembly inventories.
+function ranges, instruction addresses, interrupt flag updates or data slots in
+the final executable. These populations overlap and differ from the SSA and
+inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
@@ -22,6 +23,7 @@ These populations overlap and differ from the SSA and inline assembly inventorie
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,774 | 2,774 | 2,774 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 912 | 912 | 912 |
@@ -175,6 +177,34 @@ Data and stack operands still use the total virtual ISA store. The result
 does not establish the boot-time page tables, execute permissions, data
 translation, successful return, concurrent safety or source correspondence.
 The two linked counts overlap and must not be added.
+
+### Interrupt admission across a linked flag update
+
+The [sweep](../solver/isa/shadow.py) found 301 CLI and 375 STI addresses
+in this image. Lean closed 277 CLI and 339 STI windows. Each window
+includes the next instruction. Of the 60 open proposals, 39 lacked a
+single executable file-backed segment and 21 needed other successor
+semantics, including locked operations and halt.
+
+GNU objdump proposes boundaries. The kernel checks the full ELF literal
+with `Binary.Artifact`, checks the executable mapping and both fetches,
+and lifts the successor with `Binary.BlockLift`. LLVM disassembly agreed
+on both instructions for every receipt. Each theorem starts a live CPU
+in kernel mode at the proposed address with an empty local service stack.
+
+CLI blocks maskable delivery. STI creates a one-instruction shadow only
+when IF was clear. If IF was already set, the controller may immediately
+deliver a selected request. During a blocked interval, every finite
+interleaving of controller steps and memory events preserving the next
+instruction leaves that CPU unchanged. Requests can still arrive. A
+pending request routed only to that CPU stays pending. After the next
+ordinary ISA step, the admission test again uses IF, routing, masks and
+priority without a shadow.
+
+This property uses link-time addresses and local ISA data. It does not
+establish instruction reachability from boot, data coherence, successful
+retirement on hardware, fault handling, runtime text patching, eventual
+delivery or software preemption balance. It gives no source-site credit.
 
 ### Defined branch and switch selectors
 
@@ -481,12 +511,19 @@ python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUI
   --work-dir "$WORK/sweep" --lock "$LOCK"
 ```
 
-When `$BUILD/vmlinux` exists the sweep includes `linked` in its report.
-To replay just the linked properties after building, use a fresh directory.
+When `$BUILD/vmlinux` exists the sweep includes `linked` and `linked_shadow`.
+To replay either property after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
+
+`shadow.jsonl` records each checked address, operation and byte sequence.
+Its SHA-256 is
+`e61d1001e9ef960cc263cb6745f9823d4e9b0ee427fd256f1419abd780bc412f`.
+The shadow summary also records the digests of the input image,
+`spans.txt` and `ShadowReplay.lean`.
 
 `linked.jsonl` records addresses, symbol aliases, widths, bytes, replay
 paths and theorem names. Its SHA-256 is

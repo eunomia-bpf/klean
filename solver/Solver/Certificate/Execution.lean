@@ -210,9 +210,9 @@ private def observation (s t : State) : Label → Prop
   | .vis (.dmaRead ..) => t.dmaFault = false → s.visible = true
   | _ => True
 
-private theorem response_spec {x y : State} (mem : y ∈ device p x) :
+private theorem response_spec (overlap : PhysAddr → Nat → Prop) {x y : State} (mem : y ∈ device p x) :
     autonomous (response b x y) = true ∧ matchesDevice x y (response b x y) ∧
-    (touches (region b) (response b x y) → x.bus = .posted ∨ x.bus = .outstanding) ∧
+    (touches { region b with overlaps := overlap } (response b x y) → x.bus = .posted ∨ x.bus = .outstanding) ∧
     observation x y (response b x y) := by
   unfold device at mem
   rcases List.mem_append.mp mem with ack | advance
@@ -229,9 +229,9 @@ private theorem response_spec {x y : State} (mem : y ∈ device p x) :
     all_goals simp [response, he, autonomous, matchesDevice, touches, observation]
     all_goals grind
 
-theorem implementation :
+theorem implementationFor (overlap : PhysAddr → Nat → Prop) :
     ContractSatisfied (execution b regs p) (encode (initial p))
-      (software (execution b regs p) (decode b) p (region b)) where
+      (software (execution b regs p) (decode b) p { region b with overlaps := overlap }) where
   initPre := rfl
   reachPost _ _ := Iff.rfl
   traceOk _ _ _ := trivial
@@ -244,15 +244,24 @@ theorem implementation :
         intro empty
         simp [cpu, h, empty] at hy
       · exact Or.inl h
-    · exact absurd (response_spec b p hy).1 (by simp [source])
+    · exact absurd (response_spec b p overlap hy).1 (by simp [source])
 
-theorem device_spec :
-    (hardware (execution b regs p) (encode (initial p)) (decode b) p (region b)).proposition := by
+theorem deviceSpecFor (overlap : PhysAddr → Nat → Prop) :
+    (hardware (execution b regs p) (encode (initial p)) (decode b) p { region b with overlaps := overlap }).proposition := by
   intro s l t _ step source
   rcases step with ⟨y, hy, rfl, rfl⟩ | ⟨y, hy, rfl, rfl⟩
   · simp [issued_cpu] at source
-  · obtain ⟨_, matched, live, _⟩ := response_spec b p hy
+  · obtain ⟨_, matched, live, _⟩ := response_spec b p overlap hy
     exact ⟨Or.inr ⟨hy, matched⟩, live⟩
+
+theorem implementation :
+    ContractSatisfied (execution b regs p) (encode (initial p))
+      (software (execution b regs p) (decode b) p (region b)) :=
+  implementationFor b regs p (region b).overlaps
+
+theorem device_spec :
+    (hardware (execution b regs p) (encode (initial p)) (decode b) p (region b)).proposition :=
+  deviceSpecFor b regs p (region b).overlaps
 
 theorem execution_safe {n : Nat} (ok : check p n = true) :
     noAccessAfterFree (execution b regs p) (encode (initial p)) (region b) :=
@@ -275,7 +284,7 @@ theorem delivery_eligible {s t : Snapshot}
   · have impossible := issued_cpu b regs (decode b s)
     rw [← h] at impossible
     contradiction
-  · obtain ⟨_, matched, _, observed⟩ := response_spec b p hy
+  · obtain ⟨_, matched, _, observed⟩ := response_spec b p (region b).overlaps hy
     rw [← h] at matched observed
     have pending : (decode b s).bus = .pending := matched.1
     obtain ⟨enabled, attached, idle⟩ := observed
@@ -294,7 +303,7 @@ theorem fetch_visible {n : Nat} (ok : check p n = true) {s t : Snapshot}
   · have impossible := issued_cpu b regs (decode b s)
     rw [← h] at impossible
     contradiction
-  · have observed := (response_spec b p hy).2.2.2
+  · have observed := (response_spec b p (region b).overlaps hy).2.2.2
     rw [← h] at observed
     simp [dmaSafe] at safe
     exact observed safe.1
@@ -355,10 +364,11 @@ theorem stale_fetch {n : Nat}
   · simp [device, posted, y]
   · simp [response, posted, y]
 
-theorem late_write {n : Nat}
+theorem lateWriteFor (overlap : PhysAddr → Nat → Prop) (hit : overlap b.pa b.width)
+    {n : Nat}
     (found : possible p (fun s => s.freed && s.bus == .outstanding)
       n (initial p) = true) :
-    ¬ noAccessAfterFree (execution b regs p) (encode (initial p)) (region b) := by
+    ¬ noAccessAfterFree (execution b regs p) (encode (initial p)) { region b with overlaps := overlap } := by
   obtain ⟨x, hr, bad⟩ := possible_reachable b regs p found
   simp at bad
   obtain ⟨freed, pending⟩ := bad
@@ -366,6 +376,13 @@ theorem late_write {n : Nat}
   intro safe
   apply safe (encode x) hr freed (.vis (.dmaWrite b.dev b.iova b.pa b.width)) (encode y)
   · exact Or.inr ⟨y, by simp [device, pending, y], by simp [response, pending, y], rfl⟩
-  · exact ⟨Nat.lt_add_of_pos_right b.positive, Nat.lt_add_of_pos_right b.positive⟩
+  · exact hit
+
+theorem late_write {n : Nat}
+    (found : possible p (fun s => s.freed && s.bus == .outstanding)
+      n (initial p) = true) :
+    ¬ noAccessAfterFree (execution b regs p) (encode (initial p)) (region b) :=
+  lateWriteFor b regs p (region b).overlaps
+    ⟨Nat.lt_add_of_pos_right b.positive, Nat.lt_add_of_pos_right b.positive⟩ found
 
 end Solver.Machine.Transaction

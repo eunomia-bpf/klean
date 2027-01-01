@@ -3,6 +3,7 @@ import Solver.Core
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
+import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
@@ -226,6 +227,15 @@ open Lean
     ``Klean.Lifecycle.region_retirement,
     ``Klean.Llvm.region_refinement,
     ``Klean.Llvm.Equiv.concrete,
+    ``Solver.EndToEnd.dischargePairWith,
+    ``Solver.Machine.Transaction.implementationFor,
+    ``Solver.Machine.Transaction.deviceSpecFor,
+    ``Solver.Machine.Transaction.lateWriteFor,
+    ``Solver.Machine.Transaction.Extent.lateWrite,
+    ``Solver.Machine.Transaction.Extent.field_byte,
+    ``Solver.Machine.Transaction.Extent.retired_fields,
+    ``Solver.Machine.Transaction.Extent.projected,
+    ``Solver.Machine.Transaction.Extent.release,
     ``Solver.EndToEnd.Order.satisfied,
     ``Solver.EndToEnd.joint_satisfied,
     ``Solver.EndToEnd.dischargeJoint,

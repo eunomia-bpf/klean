@@ -26,6 +26,7 @@ import Solver.Llvm.Symbolic.Ram
 import Solver.Llvm.Symbolic.RamLoop
 import Solver.Llvm.Equiv
 import Solver.Llvm.Symbolic.Store
+import Solver.Llvm.Address
 import Solver.Lifecycle
 import Solver.Lifecycle.Protocol
 import Solver.Lifecycle.Drain
@@ -255,6 +256,16 @@ open Lean
     ``Solver.Machine.DMA.control_frame,
     ``Klean.Llvm.Effect.runFn_of_frame,
     ``Klean.Llvm.Effect.Hardware.frame_path,
+    ``Klean.Llvm.Address.gepOf_eq,
+    ``Klean.Llvm.Address.result,
+    ``Klean.Llvm.Address.provenance,
+    ``Klean.Llvm.Address.distinct_blocks,
+    ``Klean.Llvm.Address.in_bounds,
+    ``Klean.Llvm.Address.defined,
+    ``Klean.Llvm.Address.path_element,
+    ``Klean.Llvm.Address.elements_apart,
+    ``Klean.Llvm.Address.fields_apart,
+    ``Klean.Llvm.Address.apply_gep,
     ``Klean.Llvm.Symbolic.fold_eq,
     ``Klean.Llvm.Symbolic.register_eq,
     ``Klean.Llvm.Symbolic.dispatch_eq,

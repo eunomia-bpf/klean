@@ -56,8 +56,28 @@ def main():
     assert no_nneg and no_nneg[root].dependencies == (dep,)
     chunks.append(rp.theorem(len(chunks) - 1, changed, no_nneg, ranks))
 
+    # In the second pair the caller performs the extension. Widen just
+    # the promise so the callee still satisfies it on both replays.
+    root, dep = names["shift_below_sign"], names["below_sign"]
+    assert posts[dep] == rp.Span(0, 126)
+    assert rp.infer(functions[root]) is None
+    selected = rp.dispatch(root, functions, bindings, posts, plans)
+    assert selected and selected[root].dependencies == (dep,)
+    chunks.append(rp.theorem(len(chunks) - 1, functions, selected, ranks))
+    widened = {**selected, dep: replace(selected[dep], post=rp.Span(0, 128))}
+    reject(functions, widened)
+    plain = list(rp.extract.iter_functions(source.replace("zext nneg i8 %z to i16",
+                                                         "zext i8 %z to i16")))
+    assert rp.declaration(plain[root]) != rp.declaration(functions[root])
+    chunks.append(rp.theorem(len(chunks) - 1, plain, selected, ranks))
+    chunks.append(rp.theorem(len(chunks) - 1, plain, widened, ranks))
+    for new in ("and i8 %x, 255", "and i8 poison, 126"):
+        changed = list(rp.extract.iter_functions(source.replace("and i8 %x, 126", new)))
+        assert rp.declaration(changed[dep]) != rp.declaration(functions[dep])
+        reject(changed, selected)
+
     rp.cache.run_lean("".join(chunks), len(chunks) - 1, rp.cache.MEMORY_MIB)
-    print(f"Checked two zero-extension tables and rejected {len(chunks) - 3} invalid tables")
+    print(f"Checked five zero-extension tables and rejected {len(chunks) - 6} invalid tables")
 
 
 if __name__ == "__main__":

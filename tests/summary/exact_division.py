@@ -66,10 +66,11 @@ def main():
                 reject(changed, selected)
 
     # Inexact constants truncate into the original post, so bounds alone
-    # cannot reject the changed tables.
+    # cannot reject the changed tables. With 4 / %num, both endpoints
+    # divide evenly and all quotients fit [1,4], but 4 / 3 is inexact.
     replay("use_exact_unit", {"exact_unit": (1, 4)}, {
-        "udiv exact i8 %num, 1": ("udiv exact i8 7, 2", "udiv exact i8 %num, 0",
-                                  "udiv exact i8 poison, 1")})
+        "udiv exact i8 %num, 1": ("udiv exact i8 7, 2", "udiv exact i8 4, %num",
+                                  "udiv exact i8 %num, 0", "udiv exact i8 poison, 1")})
     replay("use_exact_negative", {"exact_negative": (252, 255)}, {
         "sdiv exact i8 %num, -1": ("sdiv exact i8 7, -2", "sdiv exact i8 -128, -1",
                                    "sdiv exact i8 %num, 0", "sdiv exact i8 %num, poison")})

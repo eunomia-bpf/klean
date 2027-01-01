@@ -36,6 +36,7 @@ import Solver.Llvm.Symbolic.Ram
 import Solver.Llvm.Symbolic.RamLoop
 import Solver.Llvm.Equiv
 import Solver.Llvm.Symbolic.Store
+import Solver.Llvm.Symbolic.Receive
 import Solver.Lifecycle
 import Solver.Lifecycle.Protocol
 import Solver.Lifecycle.Drain
@@ -452,6 +453,20 @@ open Lean
     ``Solver.Machine.DMA.isolated_of_drained,
     ``Klean.Llvm.Effect.Hardware.covered_trace,
     ``Klean.Llvm.Effect.Hardware.selective_teardown,
+    ``Solver.Machine.DMA.Receive.index_tracks,
+    ``Solver.Machine.DMA.Receive.Represents.step,
+    ``Solver.Machine.DMA.Receive.replay_sound,
+    ``Solver.Machine.DMA.Receive.check_sound,
+    ``Solver.Machine.DMA.Receive.hardware_projection,
+    ``Solver.Machine.DMA.Receive.submit,
+    ``Solver.Machine.DMA.Receive.bankStep,
+    ``Solver.Machine.DMA.Receive.bankRun,
+    ``Klean.Llvm.Symbolic.Receive.projection,
+    ``Klean.Llvm.Symbolic.Receive.received,
+    ``Klean.Llvm.Symbolic.Receive.overlay_eq,
+    ``Klean.Llvm.Symbolic.Receive.narrow,
+    ``Klean.Llvm.Symbolic.Receive.machine_path,
+    ``Klean.Llvm.Symbolic.Receive.reclaim,
     ``Solver.Machine.DMA.Drain.step_change,
     ``Solver.Machine.DMA.Drain.Change.survivor,
     ``Solver.Machine.DMA.Drain.Change.unique,

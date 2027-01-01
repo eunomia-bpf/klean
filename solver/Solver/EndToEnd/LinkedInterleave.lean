@@ -142,24 +142,24 @@ theorem Good.interleaved {s : State p} (ok : Good g s i) : Interleaved g s i := 
 
 /-- Start with the loaded virtual image, including data and stack aliases.
 No proposed instruction bytes are copied into the initial store. -/
-def InterleavedReceipt (f : File) (table slot pc n : Nat) (xs : Block) : Prop :=
-  f.function table slot pc n = true ∧ xs.flatten.length = n ∧ xs ≠ [] ∧
+def InterleavedReceipt (f : File) (table slot pc n extent : Nat) (xs : Block) : Prop :=
+  f.function table slot pc extent = true ∧ n ≤ extent ∧ xs.flatten.length = n ∧ xs ≠ [] ∧
   ∃ img, parse f.bytes false = some img ∧ ∀ prior,
     let m := LinkedPointer.store img prior
     Loaded img (mirror m) ∧ ∀ (p : Platform) (s : State p) (i : CpuId),
       Interleaved (layout (BitVec.ofNat 64 pc) xs)
         (install s i { cpu s i with mem := m, rip := BitVec.ofNat 64 pc, ms := none } xs) i
 
-theorem replayInterleaved {f : File} {img : Image} {r : Mapping} {table slot pc n : Nat}
+theorem replayInterleaved {f : File} {img : Image} {r : Mapping} {table slot pc n size : Nat}
     {xs : Block} (parsed : parse f.bytes false = some img)
     (valid : r.ok f) (mem : r.segment f ∈ img.segments)
-    (sym : f.function table slot pc n = true)
+    (sym : f.function table slot pc size = true) (within : n ≤ size)
     (extent : r.base ≤ pc ∧ pc+n ≤ r.base+r.len ∧ xs.flatten.length = n)
     (slice : (f.slice (r.off + (pc-r.base)) n).map UInt8.toBitVec = xs.flatten)
-    (ok : accept pc xs = true) : InterleavedReceipt f table slot pc n xs := by
+    (ok : accept pc xs = true) : InterleavedReceipt f table slot pc n size xs := by
   obtain ⟨lo, hi, len⟩ := extent
   have ne : xs ≠ [] := by intro h; simp [accept, h] at ok
-  refine ⟨sym, len, ne, img, parsed, fun prior => ?_⟩
+  refine ⟨sym, within, len, ne, img, parsed, fun prior => ?_⟩
   have loaded := LinkedPointer.store_loaded (parse_check parsed) prior
   refine ⟨loaded, fun p s i => Good.interleaved ?_⟩
   apply good_install s i _ ok

@@ -168,15 +168,17 @@ def main():
             (["long_transfer"], transfer["bytes"], transfer["size"] + 1),
             (["early"], "c3", 2)]
         assert report["translated"]["tiers"]["Extracted"] == range_count
-        assert report["translated"]["tiers"]["ClosedForProperty"] == 3
+        assert report["translated"]["tiers"]["ClosedForProperty"] == 5
+        assert report["translated"]["prefix_of_symbol"] == 2
         physical = [json.loads(line) for line in (out / "translated.jsonl").read_text().splitlines()]
-        assert len(physical) == 3
+        assert len(physical) == 5
         prefixes = report["translated"]["prefixes"]
-        assert prefixes["tiers"] == dict(Extracted=range_count, LocallyCertified=3,
-                                        ConditionallyMachineVerified=3, ClosedForProperty=3)
+        assert prefixes["tiers"] == dict(Extracted=range_count, LocallyCertified=5,
+                                        ConditionallyMachineVerified=5, ClosedForProperty=5)
         assert prefixes["largest"] == 6
         assert {tuple(r["symbols"]): r["prefix_steps"] for r in physical} == {
-            ("alias_read", "read"): 4, ("transfer",): 2, ("select_value",): 6}
+            ("alias_read", "read"): 4, ("transfer",): 2, ("select_value",): 6,
+            ("long_transfer",): 2, ("early",): 1}
         assert all(r["prefix_steps"] == len(r["widths"]) for r in physical)
         for row in physical:
             assert int(row["physical"], 16) == int(row["pc"], 16) + delta
@@ -190,6 +192,16 @@ def main():
                                      env=dict(os.environ, LEAN_PATH=str(out)),
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
+        # A prefix receipt is bound to the full symbol, not to its checked window.
+        short = next(r for r in physical if r["symbols"] == ["early"])
+        head = f"{short['symbol_table']} {short['slot']} {int(short['pc'], 16)} {int(short['physical'], 16)}"
+        proof = (out / "TranslatedReplay.lean").read_text()
+        assert f"{head} 1 2 " in proof
+        bad.write_text(proof.replace(f"{head} 1 2 ", f"{head} 1 1 ", 1))
+        rejected_extent = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                         env=dict(os.environ, LEAN_PATH=str(out)),
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected_extent.returncode and "false" in rejected_extent.stdout, rejected_extent.stdout
         writes = report["writes"]
         assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=8,
                                        ConditionallyMachineVerified=8, ClosedForProperty=8)
@@ -291,11 +303,12 @@ def main():
             ("early",): "return", ("long_transfer",): "direct_jump",
             ("back_edge",): "conditional_graph"}
         mixed = report["interleaved"]
-        # A prefix has no symbol-bound receipt.
-        assert mixed["tiers"] == dict(totals, LocallyCertified=5, ConditionallyMachineVerified=5,
-                                      ClosedForProperty=5) and mixed["exits"]["conditional_graph"] == 2
+        # Prefixes carry the size of the enclosing symbol.
+        assert mixed["prefix_of_symbol"] == 2
+        assert mixed["tiers"] == dict(totals, LocallyCertified=7, ConditionallyMachineVerified=7,
+                                      ClosedForProperty=7) and mixed["exits"]["conditional_graph"] == 2
         shared = [json.loads(line) for line in (out / "interleaved.jsonl").read_text().splitlines()]
-        assert [r["pc"] for r in shared] == [r["pc"] for r in rows if "extent" not in r]
+        assert [r["pc"] for r in shared] == [r["pc"] for r in rows]
         for row in shared:
             assert image[row["offset"]:row["offset"] + row["size"]].hex() == row["bytes"]
             assert "steps" not in row
@@ -362,9 +375,9 @@ def main():
         changed_writes = json.loads(changed)["writes"]["tiers"]["ClosedForProperty"]
         assert changed_writes == writes["tiers"]["ClosedForProperty"] + 1
         assert json.loads(changed)["tiers"]["ClosedForProperty"] == 6
-        assert json.loads(changed)["interleaved"]["tiers"]["ClosedForProperty"] == 4
-        assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2
-        assert json.loads(changed)["translated"]["prefixes"]["tiers"]["ClosedForProperty"] == 2
+        assert json.loads(changed)["interleaved"]["tiers"]["ClosedForProperty"] == 6
+        assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 4
+        assert json.loads(changed)["translated"]["prefixes"]["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
         assert json.loads(changed)["ports"]["serial"]["tiers"]["ClosedForProperty"] == 0
         after = json.loads(changed)["pointers"]

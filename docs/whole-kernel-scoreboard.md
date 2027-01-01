@@ -25,9 +25,9 @@ inline assembly inventories.
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
-| [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
+| [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,943 | 2,943 | 2,943 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
-| [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
+| [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,307 | 2,307 | 2,307 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
@@ -199,9 +199,12 @@ successful return, destination behavior, boot reachability or source equivalence
 The [interleaved replay](../solver/Solver/EndToEnd/LinkedInterleave.lean)
 checks **2,842** ranges on the same executable. The earlier straight-line
 result applies to 2,206 of them. The new graph proof also covers 636
-conditional ranges, including 204 with backward or self edges. These are the
-sequential row's ranges except the 101 prefixes, which have no receipt bound
-to the whole symbol. Each counts once per property.
+conditional ranges, including 204 with backward or self edges. A later replay
+of only the 101 prefixes that end before their symbol closed all of them,
+for a total of **2,943**. Their receipts bind the full symbol size and stop
+at the first RET or direct JMP. Their `interleaved.jsonl` has SHA-256
+`214ce4d87d6c9466d65387d00dba2b967348ad9e9c8cc0d62905ec9e641b3437`.
+Each range counts once per property.
 
 Lean checks the complete ELF literal, executable symbol extent and virtual
 load map, then starts execution in the loaded store. All 21,204 instruction
@@ -335,6 +338,15 @@ translation, successful return, concurrent safety or source correspondence.
 The same **2,206** ranges closed for prefix progress and TLB contents.
 The longest has 21 instructions. Of these ranges, 1,851 contain work
 before the final transfer beyond an optional ENDBR64.
+
+A later replay covered the **101** ranges that reach their first RET or
+direct JMP before the end of the function symbol. All closed for translated
+fetch and write exclusion and for the prefix property; the longest has 9
+instructions. This brings the prefix total to **2,307**. Each receipt checks
+the symbol at its full size and says nothing about bytes after the transfer.
+The replay ran only these rows, so the counts for full-symbol ranges come
+from the earlier run. Its `translated.jsonl` has SHA-256
+`1588f9f50e2fd50a87b8a7d9fc88120d933dabc9ee031c11088ffc2c062ccb81`.
 
 Each straight-line [translated receipt](../solver/Solver/EndToEnd/TranslatedBlock.lean)
 proves `Prefixes` for **every** finite path from entry. After `k` steps the

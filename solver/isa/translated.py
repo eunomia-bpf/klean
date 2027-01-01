@@ -227,11 +227,13 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
                   'throwError "translated prefix audit failed"', file=out)
             for row in rows:
                 pc, n = int(row["pc"], 16), row["size"]
-                # A shorter alias can have exactly the size of a longer symbol's prefix.
-                if "extent" in row or (pc, n) not in slots:
+                # The symbol keeps its own size when the checked window stops at
+                # the first transfer. A shorter alias has a separate slot.
+                extent = row.get("extent", n)
+                if (pc, extent) not in slots:
                     counts["no_executable_symbol"] += 1
                     continue
-                table, slot = slots[pc, n]
+                table, slot = slots[pc, extent]
                 j = executable(loads, pc, n)
                 if j is None:
                     counts["no_executable_mapping"] += 1
@@ -246,24 +248,25 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
                 # Use graph semantics even for straight-line entries. A branch
                 # may revisit any previously fetched instruction after a store.
                 name = f"interleaved{len(shared)}"
-                print(f"theorem {name} : InterleavedReceipt binary {table} {slot} {pc} {n} {chunks} :=",
+                print(f"theorem {name} : InterleavedReceipt binary {table} {slot} {pc} {n} {extent} {chunks} :=",
                       file=mixed)
                 print(f"  replayInterleaved virtParsed virt{j}Valid virt{j}Mem", file=mixed)
-                print("    " + " ".join(["(by decide +kernel)"] * 4), file=mixed)
+                print("    " + " ".join(["(by decide +kernel)"] * 5), file=mixed)
                 print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                       'throwError "interleaved replay audit failed"', file=mixed)
                 shared.append(dict(pc=row["pc"], size=n, symbols=row["symbols"], exit=row["exit"],
                                    bytes=row["bytes"], widths=row["widths"], theorem=name,
-                                   offset=start+pc-va, symbol_table=table, slot=slot, residual=[]))
+                                   offset=start+pc-va, symbol_table=table, slot=slot, residual=[],
+                                   **({"extent": extent} if "extent" in row else {})))
                 if row.get("exit") == "conditional_graph":
                     counts["conditional_graph"] += 1
                     continue
                 name = f"translated{len(receipts)}"
-                print(f"theorem {name} : Receipt binary {table} {slot} {pc} {pa} {n} {chunks} :=",
+                print(f"theorem {name} : Receipt binary {table} {slot} {pc} {pa} {n} {extent} {chunks} :=",
                       file=out)
                 print(f"  replay virtParsed physParsed virt{j}Valid virt{j}Mem phys{j}Valid phys{j}Mem",
                       file=out)
-                print("    " + " ".join(["(by decide +kernel)"] * 4), file=out)
+                print("    " + " ".join(["(by decide +kernel)"] * 5), file=out)
                 print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                       'throwError "translated replay audit failed"', file=out)
                 # Runs in this same ELF receipt covers every prefix, including
@@ -302,6 +305,7 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
                  "RIP, control, liveness and memory coherence",
         unit="distinct nonempty STT_FUNC range", receipts_sha256=digest(ledger),
         exits=Counter(row["exit"] for row in shared),
+        prefix_of_symbol=sum("extent" in row for row in shared),
         open_ranges={k: v for k, v in counts.items() if k != "conditional_graph"},
         tiers=dict(Extracted=len(ranges), LocallyCertified=len(shared),
                    ConditionallyMachineVerified=len(shared), ClosedForProperty=len(shared)))
@@ -312,6 +316,7 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
     translated = dict(property="Translated instruction fetch and sequential write exclusion",
                 unit="distinct nonempty STT_FUNC range", receipts_sha256=digest(path),
                 prefixes=prefix_report(ranges, receipts),
+                prefix_of_symbol=sum("extent" in row for row in receipts),
                 open_ranges=counts, tiers=dict(Extracted=len(ranges), LocallyCertified=len(receipts),
                                                ConditionallyMachineVerified=len(receipts),
                                                ClosedForProperty=len(receipts)), **artifacts)

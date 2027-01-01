@@ -67,7 +67,9 @@ def call_fields(fn):
     selected CPU resumes, so both fields of the result are arbitrary words.
     A read of any other aggregate stays unmodelled, since it would only fault.
     """
-    results = {i["result"] for _, ins in fn["blocks"] for i in ins if may_return(i)}
+    # Assembly results count too. The planners decide which statements they admit.
+    results = {i["result"] for _, ins in fn["blocks"] for i in ins
+               if may_return(i) or i["op"] == "call_asm"}
 
     def annotate(ins):
         if ins["op"] == "extractvalue" and "idx" not in ins:
@@ -263,10 +265,10 @@ def plans(fn):
 
 def returning_plans(fn):
     """Functions with an external call, so no row overlaps its call-free one."""
+    fn = call_fields(fn)
     result = {}
     if not calls_out(fn):
         return result
-    fn = call_fields(fn)
     if read_only_candidate(fn, calls=True):
         result["returning_read_only"] = {}
     if bound := returning_step_plan(fn):

@@ -1,3 +1,4 @@
+import Solver.Certificate.LinkedOperand
 import Solver.AxiomGate
 import Solver.Core
 import Solver.CallGraph
@@ -1266,7 +1267,15 @@ open Lean
     ``Solver.Certificate.LinkedFlow.sound,
     ``Solver.Certificate.LinkedFlow.bound,
     ``Solver.Certificate.LinkedFlow.verified,
-    ``Solver.Certificate.LinkedRead.flowPaired]
+    ``Solver.Certificate.LinkedRead.flowPaired,
+    ``Solver.Certificate.LinkedValue.setup_frame,
+    ``Solver.Certificate.LinkedValue.Run.satisfies,
+    ``Solver.Certificate.LinkedValue.execute,
+    ``Solver.Certificate.LinkedValue.loaded,
+    ``Solver.Certificate.LinkedValue.verified,
+    ``Solver.Certificate.LinkedValue.pairedEntry,
+    ``Solver.Certificate.LinkedValue.pairedReturn,
+    ``Solver.Certificate.LinkedValue.pairedTail]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} binary statements)"

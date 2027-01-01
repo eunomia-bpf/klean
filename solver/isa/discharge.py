@@ -1840,7 +1840,7 @@ def main():
     source = ap.add_mutually_exclusive_group(required=True)
     source.add_argument("sites", type=Path, nargs="?")
     source.add_argument("--linked", type=Path, help="check .text function entries in an x86-64 ELF")
-    ap.add_argument("--ssa-dir", type=Path, help="pair linked reads with SSA from a complete IR snapshot")
+    ap.add_argument("--ssa-dir", type=Path, help="pair linked effects and values with SSA from a complete IR snapshot")
     ap.add_argument("--snapshot-build", type=Path, help="identify SSA by compilation database")
     ap.add_argument("--load-bias", type=lambda x: int(x, 0), default=0, help="ET_DYN load bias")
     ap.add_argument("--json", type=Path, required=True)
@@ -1861,6 +1861,7 @@ def main():
             elf_projection.pair(report, args.ssa_dir, args.snapshot_build)
         args.json.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report["tiers"]))
+        print("LinkedBinaryClosed", report["LinkedBinaryClosed"])
         return
     if args.load_bias or args.ssa_dir:
         ap.error("--load-bias and --ssa-dir require --linked")

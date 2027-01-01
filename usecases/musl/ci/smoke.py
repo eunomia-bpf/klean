@@ -108,7 +108,9 @@ unknown_target:
     source = root / "read.c"
     source.write_text("long read_slot(long *p) { return p[1]; }\n"
                       "unsigned scan(unsigned char *p, unsigned n) {\n"
-                      "  unsigned x = 0; while (n--) x = *p++; return x; }\n")
+                      "  unsigned x = 0; while (n--) x = *p++; return x; }\n"
+                      "extern unsigned other(unsigned char *, unsigned);\n"
+                      "unsigned tail_scan(unsigned char *p, unsigned n) { return other(p, n); }\n")
     subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2",
                     "-S", "-emit-llvm", source, "-o", snapshot / "read.ll"], check=True)
 
@@ -130,6 +132,9 @@ unknown_target:
         closed = {r["symbols"][0]: r for r in result["entries"] if r.get("residual") == []}
         assert set(closed) == {"alias_slot", "scan", "tail_scan", "call_scan"}
         leaf = closed["alias_slot"]
+        tail = closed["tail_scan"]["boundary"]
+        assert tail["kind"] == "tail" and tail["value"] == closed["scan"]["runtime_pc"]
+        assert "ssa" not in tail  # The emitted call names a different destination.
         assert not closed["scan"]["stack_pushes"]
         assert closed["call_scan"]["stack_pushes"] and "ssa" not in closed["call_scan"]
         assert any(r["nested"] and r["pc"] == closed["scan"]["runtime_pc"]
@@ -164,7 +169,87 @@ unknown_target:
         load = bytes.fromhex("0fb607")
         assert raw.count(load) == 1
         image.write_bytes(raw.replace(load, bytes.fromhex("880790")))
-        assert replay(bias)["LinkedBinaryClosed"] == 1
+        changed = replay(bias)
+        assert changed["tiers"]["ClosedForProperty"] == 1
+        # A transfer to the callee entry still holds independently of its body.
+        assert changed["LinkedBinaryClosed"] == 2 and changed["boundary"]["tail"]["ClosedForProperty"] == 1
+
+
+def check_values(root):
+    """A syscall number and a narrow return have separate observations."""
+    source = root / "value.c"
+    source.write_text("""
+long transfer(int x) {
+    long result;
+    __asm__ volatile ("syscall" : "=a"(result) : "a"(12345L), "D"((long)x)
+                      : "rcx", "r11", "memory");
+    return result;
+}
+int answer(void) { return -7; }
+extern long destination(long);
+long forward(int x) { return destination(x); }
+""")
+    asm = root / "value.s"
+    asm.write_text("""
+.text
+.globl unfixed, spill, cleared, destination
+.hidden destination
+.type destination,@function
+destination:
+    mov %rdi, (%rsi)
+    ret
+.type unfixed,@function
+unfixed:
+    mov $4, %eax
+    mov %rsi, %rax
+    syscall
+.type spill,@function
+spill:
+    mov $3, %eax
+    mov %rax, (%rdi)
+    syscall
+.type cleared,@function
+cleared:
+    xor %eax, %eax
+    syscall
+.fill 16,1,0x90
+""")
+    ir = root / "value-ir"
+    ir.mkdir()
+    image, report = root / "value", root / "values.json"
+    cc = ["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2", "-fno-discard-value-names"]
+    subprocess.run([*cc, "-S", "-emit-llvm", source, "-o", ir / "value.ll"], check=True)
+
+    def replay(bias):
+        subprocess.run([HERE.parents[2] / ".lake/build/bin/klean-solve", "asm", "--linked", image,
+                        "--load-bias", str(bias), "--ssa-dir", ir, "--json", report], check=True)
+        result = json.loads(report.read_text())
+        by_name = {r["symbols"][0]: r for r in result["entries"]}
+        assert result["LinkedBinaryClosed"] == 4 and len(by_name) == 7
+        forward = by_name["forward"]["boundary"]
+        assert forward["kind"] == "tail" and forward["ssa"]["site"]["callee"] == "destination"
+        assert forward["value"] == by_name["destination"]["address"] + bias
+        assert result["boundary"]["syscall"]["ClosedForProperty"] == 2
+        assert result["boundary"]["ret"]["ClosedForProperty"] == 1
+        assert by_name["answer"]["boundary"]["value"] == 2**32 - 7
+        assert "ssa" in by_name["answer"]["boundary"]
+        assert by_name["cleared"]["boundary"]["value"] == 0
+        assert "boundary" not in by_name["unfixed"] and "boundary" not in by_name["spill"]
+        return result, by_name["transfer"]["boundary"]
+
+    for mode, bias in [("-no-pie", 0), ("-shared", 0x400000)]:
+        subprocess.run([*cc, "-nostdlib", mode, "-Wl,-e,transfer", source, asm, "-o", image], check=True)
+        result, entry = replay(bias)
+        assert entry["value"] == 12345 and entry["ssa"]["site"]["text"] == "syscall"
+        assert result["paired_entries"] == 3
+        # A changed immediate still proves the binary property but loses SSA agreement.
+        raw = image.read_bytes()
+        body = bytes.fromhex("".join(entry["chunks"]))
+        assert raw.count(body) == 1 and body.count(b"\x39\x30\x00\x00") == 1
+        image.write_bytes(raw.replace(body, body.replace(b"\x39\x30", b"\x38\x30")))
+        result, entry = replay(bias)
+        assert entry["value"] == 12344 and "ssa" not in entry
+        assert result["paired_entries"] == 2
 
 
 def main():
@@ -172,6 +257,7 @@ def main():
         build = Path(tmp).resolve()
         check_build_paths(build)
         check_linked(build)
+        check_values(build)
         work = build / "run"
         src = HERE / "fixture.c"
         args = ["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2", "-g",

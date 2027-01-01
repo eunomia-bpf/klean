@@ -44,6 +44,7 @@ import Solver.EndToEnd.LinkedPointer
 import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
+import Solver.Certificate.TestByte
 import Solver.EndToEnd.ReadOnly
 import Solver.EndToEnd.StepBound
 import Solver.EndToEnd.DefinedStores
@@ -477,6 +478,9 @@ open Lean
     ``Solver.EndToEnd.Instruction.verified,
     ``Solver.EndToEnd.Instruction.replay,
     ``Solver.EndToEnd.Instruction.Verified.discharge,
+    ``Solver.Certificate.TestByte.checked,
+    ``Solver.Certificate.TestByte.condition,
+    ``Solver.Certificate.TestByte.replay,
     ``Solver.EndToEnd.ReadOnly.verified,
     ``Solver.EndToEnd.ReadOnly.Verified.discharge,
     ``Solver.EndToEnd.StepBound.erasure,

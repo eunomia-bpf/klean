@@ -178,11 +178,36 @@ def linked(work, build, lock, artifact, commands):
     subprocess.run(["flock", lock, BIN / "klean-solve", "asm", "--linked", artifact,
                     "--load-bias", "0x400000", "--ssa-dir", work / "ir",
                     "--snapshot-build", build, "--json", path], cwd=ROOT, check=True)
+    return summarize_linked(path, build, artifact, commands)
+
+
+def summarize_linked(path, build, artifact, commands):
     report = load(path)
     entries = report.pop("entries")
 
     def closed(row):
-        return row.get("residual") == [] or row.get("boundary", {}).get("residual") == []
+        return (row.get("residual") == [] or row.get("boundary", {}).get("residual") == []
+                or row.get("frame", {}).get("residual") == [])
+
+    frames = [r["frame"] for r in entries if "frame" in r]
+    for cut, label in [(False, "through_return"), (True, "syscall_cut")]:
+        n = sum(f["syscall_cut"] == cut and f["residual"] == [] for f in frames)
+        if n != report["frame"][label]["ClosedForProperty"]:
+            raise ValueError("inconsistent stack receipts")
+    if (sum("ssa" in f and not f["syscall_cut"] for f in frames) != report["frame"]["paired"]
+            or sum(f["call_depth"] > 0 for f in frames) != report["frame"]["direct_callers"]
+            or sum(f["call_depth"] > 1 for f in frames) != report["frame"]["nested_callers"]):
+        raise ValueError("inconsistent stack summaries")
+
+    image = report["frame"].get("ssa_image", {})
+    if any(str(j) not in image for body in image.values() for j in body["imports"]):
+        raise ValueError("missing SSA import")
+    for frame in frames:
+        if "ssa" in frame:
+            pair = frame["ssa"]
+            body = image.get(str(pair["index"]))
+            if frame["syscall_cut"] or not body or any(pair[k] != v for k, v in body.items()):
+                raise ValueError("stack pair differs from its SSA image")
 
     observations = [r["boundary"] for r in entries if "boundary" in r]
     for kind in ("syscall", "ret", "tail"):
@@ -198,7 +223,8 @@ def linked(work, build, lock, artifact, commands):
             or sum(bool(r.get("stack_pushes")) for r in entries) != report["stack_graphs"]
             or report["read_only"] + report["stack_graphs"] != report["tiers"]["ClosedForProperty"]
             or sum(r.get("residual") == [] for r in entries) != report["tiers"]["ClosedForProperty"]
-            or sum("ssa" in r or "ssa" in r.get("boundary", {}) for r in entries) != report["paired_entries"]
+            or sum("ssa" in r or "ssa" in r.get("boundary", {}) or "ssa" in r.get("frame", {})
+                   for r in entries) != report["paired_entries"]
             or sum(map(closed, entries)) != report["LinkedBinaryClosed"]):
         raise ValueError("inconsistent linked receipts")
     # Object symbols provide provenance only. The proof starts at the

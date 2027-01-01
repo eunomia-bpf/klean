@@ -6,6 +6,7 @@ import Solver.CallGraph
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
 import Solver.Certificate.LinkedRead
+import Solver.Certificate.LinkedStackPair
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
@@ -1289,7 +1290,14 @@ open Lean
     ``Solver.Certificate.LinkedValue.verified,
     ``Solver.Certificate.LinkedValue.pairedEntry,
     ``Solver.Certificate.LinkedValue.pairedReturn,
-    ``Solver.Certificate.LinkedValue.pairedTail]
+    ``Solver.Certificate.LinkedValue.pairedTail,
+    ``Solver.Certificate.LinkedStack.spill,
+    ``Solver.Certificate.LinkedStack.indexed_sound,
+    ``Solver.Certificate.LinkedStack.advance,
+    ``Solver.Certificate.LinkedStack.progress,
+    ``Solver.Certificate.LinkedStack.sound,
+    ``Solver.Certificate.LinkedStack.verified,
+    ``Solver.Certificate.LinkedStack.paired]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} binary statements)"

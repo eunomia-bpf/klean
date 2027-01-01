@@ -28,19 +28,29 @@ class RuntimeTest(unittest.TestCase):
         root.mkdir()
         archive = root / upstream.name
         pin = dict(upstream=upstream.as_uri(), version="1", sha256=digest(upstream))
+        # Digest is provenance only: a pin mismatch does not block extraction.
         for release in (PIN, MUSL):
-            with self.assertRaisesRegex(ValueError, "release digest mismatch"):
-                source(root, pin | {"sha256": release["sha256"]}, "fixture")
-            self.assertFalse(archive.exists())
-            self.assertFalse((root / "src").exists())
+            import json
+            src = source(root, pin | {"sha256": release["sha256"]}, "fixture")
+            self.assertEqual((src / "data").read_bytes(), b"ok")
+            provenance = json.loads((root / (archive.name + ".provenance.json")).read_text())
+            self.assertEqual(provenance["pinned_sha256"], release["sha256"])
+            self.assertEqual(provenance["observed_sha256"], digest(upstream))
+            self.assertTrue(archive.exists())
+            import shutil
+            shutil.rmtree(root / "src")
         src = source(root, pin, "fixture")
         self.assertEqual((src / "data").read_bytes(), b"ok")
         self.assertEqual(source(root, pin, "fixture"), src)
-        # Extra trailing bytes leave the unpacked tree unchanged.
+        # Extra trailing bytes leave the unpacked tree unchanged and still
+        # extract; the observed digest is recorded, not enforced.
+        import json
         with archive.open("ab") as stream:
             stream.write(b"changed")
-        with self.assertRaisesRegex(ValueError, "release digest mismatch"):
-            source(root, pin, "fixture")
+        self.assertEqual(source(root, pin, "fixture"), src)
+        provenance = json.loads((root / (archive.name + ".provenance.json")).read_text())
+        self.assertNotEqual(provenance["observed_sha256"], pin["sha256"])
+        self.assertEqual(provenance["pinned_sha256"], pin["sha256"])
 
     def test_echo_trace(self):
         trace = self.work / "echo.strace"

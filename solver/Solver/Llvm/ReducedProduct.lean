@@ -1305,23 +1305,59 @@ theorem Span.signedSat_sound {a b : Bound} (minus : Bool) (w : Nat)
     refine ⟨BitVec.isLt _, mono ?_, mono ?_⟩
     all_goals cases minus <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> omega
 
-/-- Count required and possible ones only within the intrinsic's width.
-The population count need not be monotone between numeric endpoints. -/
+/-- Under bit inclusion, equal populations force equal low words. -/
+theorem population_mono (h : ∀ i ∈ List.range w, x.testBit i → y.testBit i) :
+    (List.range w).countP x.testBit ≤ (List.range w).countP y.testBit ∧
+    ((List.range w).countP x.testBit = (List.range w).countP y.testBit →
+      maskU w x = maskU w y) := by
+  refine ⟨List.countP_mono_left h, ?_⟩
+  intro counts
+  have sub : ((List.range w).filter x.testBit).Sublist ((List.range w).filter y.testBit) := by
+    refine List.sublist_filter_iff.mpr ⟨_, List.filter_sublist (p := x.testBit), ?_⟩
+    symm
+    apply List.filter_eq_self.mpr
+    intro i hi
+    exact h i (List.mem_filter.mp hi).1 (List.mem_filter.mp hi).2
+  simp only [List.countP_eq_length_filter] at counts
+  have eq := sub.eq_of_length counts
+  apply Nat.eq_of_testBit_eq
+  intro i
+  have mem := congrArg (fun l : List Nat => i ∈ l) eq
+  apply Bool.eq_iff_iff.mpr
+  simpa [maskU] using Iff.of_eq mem
+
+/-- Excluding either mask from the numeric interval excludes its count too.
+Numeric endpoint counts alone can miss extrema in the interior. -/
 def Span.population (s : Span) (w : Nat) : Span :=
-  ⟨(List.range w).countP s.mustOnes.testBit, (List.range w).countP s.mayOnes.testBit⟩
+  let must := s.mustOnes
+  let may := s.mayOnes
+  ⟨(List.range w).countP must.testBit + (if maskU w must < s.lo then 1 else 0),
+   (List.range w).countP may.testBit - (if s.hi < maskU w may then 1 else 0)⟩
 
 theorem Span.population_sound {b : Bound} (w : Nat) (hx : fit x b) :
     ((clip w b).population w).has ((List.range w).countP x.testBit) := by
   have masked := clip_sound hx w
-  constructor
-  · apply List.countP_mono_left
+  have lower := population_mono (w := w) (x := (clip w b).mustOnes) (y := x) (by
     intro i hi bit
     have eq := congrArg (fun n : Nat => n.testBit i) (mustOnes_sound masked)
-    simpa [maskU, List.mem_range.mp hi, bit] using eq
-  · apply List.countP_mono_left
+    simpa [maskU, List.mem_range.mp hi, bit] using eq)
+  have upper := population_mono (w := w) (x := x) (y := (clip w b).mayOnes) (by
     intro i hi bit
     have eq := congrArg (fun n : Nat => n.testBit i) (mayOnes_sound masked)
-    simpa [maskU, List.mem_range.mp hi, bit] using eq
+    simpa [maskU, List.mem_range.mp hi, bit] using eq)
+  simp only [Span.has, population]
+  constructor
+  · split
+    · rename_i excluded
+      exact Nat.lt_of_le_of_ne lower.1 fun eq =>
+        Nat.ne_of_lt (Nat.lt_of_lt_of_le excluded masked.1) (lower.2 eq)
+    · exact lower.1
+  · split
+    · rename_i excluded
+      apply Nat.le_sub_one_of_lt
+      exact Nat.lt_of_le_of_ne upper.1 fun eq =>
+        Nat.ne_of_lt (Nat.lt_of_le_of_lt masked.2 excluded) (upper.2 eq)
+    · exact upper.1
 
 /-- Group reversal permutes bit positions, so reverse the required and
 possible ones separately. Numeric endpoints need not give the extrema. -/

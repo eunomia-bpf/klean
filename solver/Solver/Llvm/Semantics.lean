@@ -838,10 +838,9 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       let src := r.phiSource
       return { bind (← evalScalar src ty.bits v) with phiRegs := some src.regs }
   | .extractvalue src idx => return bind (← r.project src idx)
-  | .insertvalue v x _ | .extram _ _ v x =>
-      let a ← evalScalar r 64 v
-      let b ← evalScalar r 64 x
-      return bind (if b == .poison then .poison else a)
+  | .insertvalue .. | .extram .. =>
+      -- Unsupported operations may write memory or compute any value.
+      none
 
 /-- Even if the result shadows a loop-carried operand, subsequent phis
 read exactly the same predecessor state, including its poison values. -/

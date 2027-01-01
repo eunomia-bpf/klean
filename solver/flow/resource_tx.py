@@ -5,7 +5,8 @@ A declarative pack names the actions: `acquire` adds one to a counter,
 allowed. Other constant additions to a global counter declared by the pack
 are weighted actions; any other uncovered write to it leaves no summary. So does
 an LLVM instruction other than a load that names such a counter, since it may
-write it or let its address escape. Writes through a pointer obtained elsewhere
+write it or let its address escape, and an assembly template that spells the
+counter's symbol. Writes through a pointer obtained elsewhere
 remain part of the premise below. For every function the search proposes an entry requirement, a peak,
 the alternative net changes and the net heights of each block. Lean checks
 all of them on the projected call graph (`Solver.Resource.check`).
@@ -108,6 +109,13 @@ def names_global(text, name):
                for symbol in re.findall(rf"@({extract.SYMBOL})", text))
 
 
+def template_names(site, names):
+    """The assembler text itself spells one of the symbols, so the instruction
+    may access it without any operand. `$` before a name is an operand prefix."""
+    text = extract.asm_text(site)
+    return any(re.search(rf"(?<![\w.]){re.escape(n)}(?![\w.$])", text) for n in names)
+
+
 def scan(unit, path, rules, resource, flags=0):
     """Keep the control flow, the ordered counter actions and the direct calls."""
     bound = counters(rules, resource)
@@ -153,6 +161,9 @@ def scan(unit, path, rules, resource, flags=0):
                     selector = ("calls", ins["callee"])
                 else:
                     continue
+                if "site" in ins and template_names(ins["site"], bound):
+                    row["reason"] = "unmodeled counter update"
+                    break
                 rule = summary.lookup(selector, rules)
                 if rule is not None:
                     found = effects_of(rule, resource)
@@ -322,27 +333,27 @@ def ints(values):
     return "[" + ", ".join(map(integer, values)) + "]"
 
 
-def render(rows, keys):
+def render_fn(row, keys):
     def act(kind, callee):
         if kind == "need":
             return ".need"
         return f".{kind} {keys[callee] if kind == 'call' else callee}"
 
-    def body(i):
-        row = rows[i]
-        req, peak, deltas = row["summary"]
-        blocks = ", ".join(
-            f'⟨[{", ".join(act(*a) for a in b["acts"])}], {b["succ"]}, '
-            f'{str(b["ret"]).lower()}, {ints(h)}⟩'
-            for b, h in zip(row["blocks"], row["heights"]))
-        return f"⟨⟨{req}, {peak}, {ints(deltas)}⟩, [{blocks}]⟩"
+    req, peak, deltas = row["summary"]
+    blocks = ", ".join(
+        f'⟨[{", ".join(act(*a) for a in b["acts"])}], {b["succ"]}, '
+        f'{str(b["ret"]).lower()}, {ints(h)}⟩'
+        for b, h in zip(row["blocks"], row["heights"]))
+    return f"⟨⟨{req}, {peak}, {ints(deltas)}⟩, [{blocks}]⟩"
 
+
+def render(rows, keys):
     order = list(keys)
     parts, proofs = [], []
 
     def tree(lo, hi):
         if hi - lo == 1:
-            return f"(.leaf {lo} {body(order[lo])})"
+            return f"(.leaf {lo} {render_fn(rows[order[lo]], keys)})"
         mid = (lo + hi) // 2
         return f"(.fork {mid} {tree(lo, mid)}\n{tree(mid, hi)})"
 

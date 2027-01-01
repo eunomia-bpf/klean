@@ -67,6 +67,11 @@ UNITS = {
             + define("via_indirect", "  %f = load ptr, ptr @fn\n  call void %f(i1 true, i64 0)\n  ret void\n")
             + straight("via_undefined", call("missing_callee"))
             + straight("via_asm", '  call void asm sideeffect "nop", ""()\n')
+            # Templates which spell the symbol need no operand to write it.
+            + straight("named", '  call void asm sideeffect "incq %gs:__preempt_count(%rip)", ""()\n')
+            + straight("immediate", '  call void asm sideeffect "movq $$__preempt_count, %rax", "~{rax}"()\n')
+            + straight("spelled", '  call void asm sideeffect "incq __preempt\\5Fcount+4(%rip)", ""()\n')
+            + straight("namesake", '  call void asm sideeffect "incq __preempt_count.copy(%rip)", ""()\n')
             # Reads and a global whose name only starts alike change nothing.
             + straight("reads", "  %a = load i64, ptr @__preempt_count\n",
                        "  %b = load volatile i64, ptr addrspace(256) @__preempt_count\n")
@@ -101,9 +106,9 @@ class ResourceTest(unittest.TestCase):
             "weighted": (0, 512, [0]), "again": (0, 1, [0]),
             "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0]),
             "via_indirect": (0, 0, [0]), "via_undefined": (0, 0, [0]),
-            "via_asm": (0, 0, [0])})
+            "via_asm": (0, 0, [0]), "namesake": (0, 0, [0])})
         self.assertEqual(report["stats"]["unsummarized"], {
-            "unmodeled counter update": 11, "callee without summary": 2, "unbounded height": 1,
+            "unmodeled counter update": 14, "callee without summary": 2, "unbounded height": 1,
             "no fixed point": 1})
         # Per-kind premises: via_indirect/via_undefined/via_asm and their caller.
         by_name = {f["name"]: f for f in report["functions"]}
@@ -112,11 +117,12 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(by_name["via_asm"]["assumptions"], ["assembly"])
         # `twice` resolves to a linked choice between the two `either`s, not an assumption.
         self.assertEqual(by_name["twice"]["assumptions"], [])
+        self.assertEqual(by_name["namesake"]["assumptions"], ["assembly"])
         self.assertEqual(report["stats"]["assumed_callees_by_kind"],
-                         {"assembly": 1, "indirect": 1, "undefined": 1})
-        # The three via_* functions carry no counter action, so none is active.
+                         {"assembly": 2, "indirect": 1, "undefined": 1})
+        # The via_* and namesake functions carry no counter action, so none is active.
         self.assertEqual(report["stats"]["active_assumed_callees_by_kind"], {})
-        self.assertEqual(report["stats"]["largest_assumed_premise"], ["undefined", 1])
+        self.assertEqual(report["stats"]["largest_assumed_premise"], ["assembly", 2])
 
     def test_root_underflow(self):
         code, report = self.run_tool("--root", "unlock", "--propose-only")

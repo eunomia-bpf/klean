@@ -122,6 +122,7 @@ import Solver.EndToEnd.TranslatedBlock
 import Solver.EndToEnd.SyscallEntry
 import Solver.EndToEnd.UserCopy
 import Solver.EndToEnd.CopyOut
+import Solver.EndToEnd.CopyReplay
 import Solver.EndToEnd.PolledCopy
 import Solver.EndToEnd.PolledReturn
 import Solver.EndToEnd.PostedCopy
@@ -1747,6 +1748,8 @@ run_meta do
 
 run_meta do
   let cs := [``Solver.EndToEnd.CopyOut.buffered_prefix,
+    ``Solver.EndToEnd.CopyReplay.check_iff,
+    ``Solver.EndToEnd.CopyReplay.execute,
     ``Solver.EndToEnd.PolledCopy.payload,
     ``Solver.EndToEnd.PolledCopy.replay_iff,
     ``Solver.EndToEnd.PolledCopy.execute,

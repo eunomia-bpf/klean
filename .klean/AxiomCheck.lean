@@ -1260,7 +1260,13 @@ run_meta do
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
     ``Solver.CallGraph.ReadOnly.discharge,
-    ``Solver.CallGraph.ownership]
+    ``Solver.CallGraph.ownership,
+    ``Solver.CallGraph.Budget.Code.lookup_image,
+    ``Solver.CallGraph.Budget.erasure,
+    ``Solver.CallGraph.Budget.counted_iff,
+    ``Solver.CallGraph.Budget.verified,
+    ``Solver.CallGraph.Budget.bound,
+    ``Solver.CallGraph.Budget.discharge]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} interprocedural statements)"

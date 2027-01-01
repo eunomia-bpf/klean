@@ -27,7 +27,9 @@ a compiler fence while RCX is nonzero.
 The interrupt and instruction sequence proofs cover AArch64 fetch,
 masked HLT, protection keys, counter reads, refused MSR transfers and
 debug register writes. A denied byte prevents a partial scalar store.
-AxiomGate audits all 27 results.
+A failed division retains the exception event across silent steps without
+retiring a compiler barrier or changing software control.
+AxiomGate audits all 28 results.
 
 `jitTrace` takes a checked PC index, a finite list of rows, register and
 byte address maps, and a guest transition rule. Use `Solver.Isa.Jit.X64.backend`

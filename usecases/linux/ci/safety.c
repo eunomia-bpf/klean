@@ -146,12 +146,26 @@ extern void publish_completion(void);
 
 unsigned completion(unsigned n)
 {
+#ifdef BROKEN_IRQ_BYPASS
+    unsigned initial = n;
+#endif
 #ifdef BROKEN_HANDOFF
     if (!n)
         return 0;
 #endif
     while (n)
         write_completion(n--);
+#ifdef BROKEN_IRQ_REGISTER
+    readl(&control);
+#elif defined(BROKEN_IRQ_BYPASS)
+    if (initial)
+        readl(&status);
+#else
+    readl(&status);
+#endif
+#ifdef BROKEN_IRQ_REPOST
+    writel(0, &control);
+#endif
     publish_completion();
 #ifdef BROKEN_LATE_WRITE
     write_completion(n);

@@ -59,7 +59,9 @@ Run `klean-solve equiv old.ll new.ll --pack usecases/linux/module/interrupt.toml
 on the two extractions of `../ci/safety.c`. The optional `[handoff]` table
 applies to every selected pair. Its `profile` is `device`, `x86Tso`, `sc` or
 `sequential` (with an explicit `cpu`). The `fences` table binds direct
-zero-argument calls to ordering tags. Every other call may write.
+zero-argument calls to ordering tags. The optional `readback` pattern
+matches a direct callee and all operands in order. Unclassified calls
+can write to either queue.
 
 Each invocation starts with a potentially dirty queue. The solver proposes
 reachable pairs of block labels and queue states. Lean checks each pair
@@ -76,6 +78,24 @@ restores the original service stack, preserves pending requests and leaves
 no buffered write to the selected byte on this CPU. Other CPUs can still
 have active handlers. CPU-only profiles require the inactive device queue
 to start clear for this byte.
+
+With `readback`, Lean checks a second table for the shared posted queue.
+Both tables start dirty and use the same mixed path. A matching register
+read clears only the posted obligation. A fence clears only the applicable
+CPU obligation. The fixture reads the status register and publishes the
+completion before returning. Extended smoke skips the read on one branch,
+changes its operand, or posts a write between the read and the barrier.
+
+The joint theorem requires the old context's lifecycle and hardware proofs
+and a binding of both projections to one execution. The bus projection
+includes writes from every CPU to the device and all port outputs. A remote
+write can precede a matching readback. A later write needs another readback
+before return, including inside nested handlers. The implementation must
+establish the device and register contract. The checker preserves the
+interrupted stack at every suspension and proves queue emptiness at return.
+For each subsequently reachable state, the lifecycle projection excludes
+CPU, handler and DMA accesses to freed generations. A new posted write can
+still occur after return. The command reports local coverage only.
 
 Covering every CPU's writes and fences by completed invocations supplies
 the queue check for retirement. These local certificates leave the trace

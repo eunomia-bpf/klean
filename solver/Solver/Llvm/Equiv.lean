@@ -506,13 +506,25 @@ open Memory.Handoff
 structure Policy where
   profile : Memory.MemoryModel
   fences : List (String × MemOrder)
+  readback : Option (String × List Val) := none
+
+inductive Channel where
+  | cpu
+  | posted
+
+def advance (p : Policy) : Channel → Bool → Action → Bool
+  | .cpu => update p.profile
+  | .posted => postedUpdate
 
 /-- Only direct zero-argument calls can implement declared barriers.
-Any other call may write, including calls outside the Flow projection. -/
+Readback must match every operand. Any other call may write to either
+queue, including calls outside the Flow projection. -/
 def effect (policy : Policy) (stmt : Stmt) : Option Action :=
   match stmt.body with
-  | .call { callee := .fn sym, args := [], .. } =>
-    some (((policy.fences.lookup sym).map Action.fence).getD .write)
+  | .call { callee := .fn sym, args := args, .. } =>
+    if policy.readback == some (sym, args) then some .readback
+    else if args.isEmpty then some (((policy.fences.lookup sym).map Action.fence).getD .write)
+    else some .write
   | .call _ | .store .. => some .write
   | _ => none
 
@@ -526,19 +538,19 @@ def successors : Term → List String
 A back edge may revisit a label with a different queue state. -/
 abbrev Table := List (String × Bool)
 
-def closeBlock (p : Policy) (table : Table) (dirty : Bool) (b : Block) : Bool :=
-  let out := (b.body.filterMap (effect p)).foldl (update p.profile) dirty
+def closeBlock (p : Policy) (q : Channel) (table : Table) (dirty : Bool) (b : Block) : Bool :=
+  let out := (b.body.filterMap (effect p)).foldl (advance p q) dirty
   match b.term with
   | .ret _ => !out
   | .callbr .. => false
   | term => (successors term).all fun dst => decide ((dst, out) ∈ table)
 
-def check (p : Policy) (pair : Fn × Fn) (table : Table) : Bool :=
+def check (p : Policy) (q : Channel) (pair : Fn × Fn) (table : Table) : Bool :=
   decide (("entry", true) ∈ table) && table.all fun point =>
     [pair.1, pair.2].all fun f =>
       match blockAt f point.1 with
       | none => false
-      | some b => closeBlock p table point.2 b
+      | some b => closeBlock p q table point.2 b
 
 /-- Selection is local to each block, including after an interrupt. -/
 inductive Walk (p : Policy) (pair : Fn × Fn) : String → List Action → Prop where
@@ -548,25 +560,15 @@ inductive Walk (p : Policy) (pair : Fn × Fn) : String → List Action → Prop 
       (edge : dst ∈ successors b.term) (rest : Walk p pair dst xs) :
       Walk p pair lbl (b.body.filterMap (effect p) ++ xs)
 
-private theorem monotone (p : Policy) (xs : List Action) {a b : Bool} (h : a ≤ b) :
-    xs.foldl (update p.profile) a ≤ xs.foldl (update p.profile) b := by
-  induction xs generalizing a b with
-  | nil => exact h
-  | cons x xs ih =>
-    apply ih
-    cases x with
-    | write => exact Bool.le_refl _
-    | fence o => by_cases dev : p.profile = .device <;> cases o <;> simp [update, dev, h]
+def Safe (p : Policy) (q : Channel) (pair : Fn × Fn) : Prop :=
+  ∀ xs, Walk p pair "entry" xs → xs.foldl (advance p q) true = false
 
-def Safe (p : Policy) (pair : Fn × Fn) : Prop :=
-  ∀ xs, Walk p pair "entry" xs → xs.foldl (update p.profile) true = false
-
-theorem walk_drained {p pair table lbl xs} (ok : check p pair table = true)
+theorem walk_drained {p q pair table lbl xs} (ok : check p q pair table = true)
     (walk : Walk p pair lbl xs) {dirty : Bool} (mem : (lbl, dirty) ∈ table) :
-    xs.foldl (update p.profile) dirty = false := by
+    xs.foldl (advance p q) dirty = false := by
   have closed {label flag f b} (pt : (label, flag) ∈ table)
       (side : f ∈ [pair.1, pair.2]) (atBlock : blockAt f label = some b) :
-      closeBlock p table flag b = true := by
+      closeBlock p q table flag b = true := by
     have h := List.all_eq_true.mp (List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2
       (label, flag) pt) f side
     simpa [atBlock] using h
@@ -579,46 +581,68 @@ theorem walk_drained {p pair table lbl xs} (ok : check p pair table = true)
     have h := closed mem side atBlock
     cases ht : b.term <;> simp [closeBlock, ht, successors, List.all_eq_true] at h edge ⊢ <;> grind
 
-theorem check_sound {p pair table} (ok : check p pair table = true) : Safe p pair :=
+theorem check_sound {p q pair table} (ok : check p q pair table = true) : Safe p q pair :=
   fun _ walk => walk_drained ok walk (of_decide_eq_true (Bool.and_eq_true_iff.mp ok).1)
 
-def Checked (p : Policy) (pairs : List (Fn × Fn)) : Prop :=
-  ∀ pair ∈ pairs, Safe p pair
+def Checked (p : Policy) (q : Channel) (pairs : List (Fn × Fn)) : Prop :=
+  ∀ pair ∈ pairs, Safe p q pair
 
-theorem checked_cons {p a b pairs table}
-    (ok : check p (a,b) table = true)
-    (tail : Checked p pairs) : Checked p ((a,b) :: pairs) := by
+theorem checked_cons {p q a b pairs table}
+    (ok : check p q (a,b) table = true)
+    (tail : Checked p q pairs) : Checked p q ((a,b) :: pairs) := by
   intro pair mem
   rcases List.mem_cons.mp mem with rfl | rest
   · exact check_sound ok
   · exact tail pair rest
 
-/-- Relate one projected path to its actual CPU-local effects. Calls may
+def Channel.fence (q : Channel) (o : MemOrder) (ys : List Action) : List Action :=
+  match q with
+  | .cpu => .fence o :: ys
+  | .posted => ys
+
+def Channel.readback (q : Channel) (extra ys : List Action) : List Action :=
+  match q with
+  | .cpu => ys
+  | .posted => extra ++ .readback :: ys
+
+/-- Relate a path to CPU-local stores or to bus traffic across all CPUs.
+Remote writes can interpose before a readback. Unclassified calls may
 expand arbitrarily. An interrupt may interpose a complete mixed-version
 invocation at any cut, including after the final barrier. -/
-inductive Covers (p : Policy) (pairs : List (Fn × Fn)) :
+inductive Covers (p : Policy) (q : Channel) (pairs : List (Fn × Fn)) :
     List Action → List Action → Prop where
-  | nil : Covers p pairs [] []
-  | write (chunk : List Action) (tail : Covers p pairs xs ys) :
-      Covers p pairs (.write :: xs) (chunk ++ ys)
-  | fence (o : MemOrder) (tail : Covers p pairs xs ys) :
-      Covers p pairs (.fence o :: xs) (.fence o :: ys)
+  | nil : Covers p q pairs [] []
+  | write (chunk : List Action) (tail : Covers p q pairs xs ys) :
+      Covers p q pairs (.write :: xs) (chunk ++ ys)
+  | fence (o : MemOrder) (tail : Covers p q pairs xs ys) :
+      Covers p q pairs (.fence o :: xs) (q.fence o ys)
+  | readback (extra : List Action) (tail : Covers p q pairs xs ys) :
+      Covers p q pairs (.readback :: xs) (q.readback extra ys)
   | interrupt {pair : Fn × Fn} (member : pair ∈ pairs)
       (walk : Walk p pair "entry" body)
-      (inner : Covers p pairs body actual) (tail : Covers p pairs xs ys) :
-      Covers p pairs xs (actual ++ ys)
+      (inner : Covers p q pairs body actual) (tail : Covers p q pairs xs ys) :
+      Covers p q pairs xs (actual ++ ys)
 
-theorem covers_sound {p pairs xs ys} (ok : Checked p pairs) (h : Covers p pairs xs ys)
+theorem covers_sound {p q pairs xs ys} (ok : Checked p q pairs) (h : Covers p q pairs xs ys)
     {a b : Bool} (bound : a ≤ b) :
-    ys.foldl (update p.profile) a ≤ xs.foldl (update p.profile) b := by
+    ys.foldl (advance p q) a ≤ xs.foldl (advance p q) b := by
   induction h generalizing a b with
   | nil => exact bound
   | write _ _ ih =>
     rw [List.foldl_append]
-    exact ih (Bool.le_true _)
+    cases q <;> exact ih (Bool.le_true _)
   | fence o _ ih =>
-    apply ih
-    exact monotone p [.fence o] bound
+    cases q with
+    | cpu =>
+      apply ih
+      by_cases dev : p.profile = .device <;> cases o <;> simp [advance, update, dev, bound]
+    | posted => exact ih bound
+  | readback extra _ ih =>
+    cases q with
+    | cpu => exact ih bound
+    | posted =>
+      simp only [Channel.readback, List.foldl_append, List.foldl_cons]
+      exact ih (Bool.le_refl false)
   | @interrupt body actual xs ys pair mem walk _ _ inner tail =>
     rw [List.foldl_append]
     apply tail
@@ -642,11 +666,11 @@ def Returns (p : Policy) (pairs : List (Fn × Fn)) : Prop :=
       tr.foldlM (Interrupt.track c) [] = some [] →
       (interleave ctx pairs true).step s (.vis (.irqReturn c v)) t →
       pair ∈ pairs → Walk p pair "entry" body →
-      Covers p pairs body (tr.filterMap (project c)) →
+      Covers p .cpu pairs body (tr.filterMap (project c)) →
       ∀ x : PhysAddr, (p.profile ≠ .device → x ∉ start.memorySys.dirty c) →
         Lifecycle.Resumed (P := Q) (m := p.profile) before s t c v x
 
-theorem returns {p pairs} (ok : Checked p pairs) (refine : InterleavedRefinement pairs) :
+theorem returns {p pairs} (ok : Checked p .cpu pairs) (refine : InterleavedRefinement pairs) :
     Returns p pairs := by
   intro Q ctx ports residual holds old before start s t tr c v pair body
     enter run balanced leave mem walk covers
@@ -659,8 +683,8 @@ theorem returns {p pairs} (ok : Checked p pairs) (refine : InterleavedRefinement
 /-- A CPU can run zero or more complete callbacks. A prefix that ends
 inside one must supply separate evidence. This discharges the trace
 check in RetirementRefinement for every byte simultaneously. -/
-theorem retirement_drain {p pairs} (ok : Checked p pairs) {tr : Trace}
-    (binding : ∀ c, Covers p pairs [] (tr.filterMap (project c))) (x : PhysAddr) :
+theorem retirement_drain {p pairs} (ok : Checked p .cpu pairs) {tr : Trace}
+    (binding : ∀ c, Covers p .cpu pairs [] (tr.filterMap (project c))) (x : PhysAddr) :
     Memory.checkDrained p.profile x tr = true := by
   unfold Memory.checkDrained
   rw [all_drained (fun c => Bool.eq_false_of_le_false
@@ -678,6 +702,55 @@ theorem interleaved_link {pairs : List (Fn × Fn)} (h : InterleavedRefinement pa
     Lifecycle.Link (interleave ctx pairs true) a where
   frame s l t hs := (old holds).frame s l t (h ctx hs)
   covered s l t hs := (old holds).covered s l t (h ctx hs)
+
+namespace Handoff
+open Solver.Machine hiding Action
+open Memory.Handoff
+
+/-- Both projections refer to one walk, one delivery and one shared trace.
+The device and register are supplied by the implementation binding. -/
+def PostedReturns (p : Policy) (pairs : List (Fn × Fn)) : Prop :=
+  ∀ {Q : Platform} {N : Nat}
+    (ctx : InstructionContext (Memory.platform (Interrupt.platform Q) p.profile))
+    (ports : Interrupt.Ports (Memory.platform Q p.profile))
+    (a : Lifecycle.Accounting (Memory.platform (Interrupt.platform Q) p.profile) N)
+    (emptyQ : Memory.State (Interrupt.platform Q) p.profile → Prop)
+    (dev : DeviceId) (reg : PhysAddr) (residual : List Assumption), AllAssumptionsHold residual →
+    (AllAssumptionsHold residual →
+      Lifecycle.Link (interleave ctx pairs false) a ∧ Interrupt.Frame ports (interleave ctx pairs false) ∧
+      Memory.QueueFrame (P := Interrupt.platform Q) (m := p.profile) (interleave ctx pairs false) ∧
+      Memory.Posted.Frame (interleave ctx pairs false) emptyQ dev reg) →
+    ∀ {origin before start s t tr c v pair body},
+      a.project origin = Lifecycle.init N → Reachable (interleave ctx pairs true) origin before →
+      (interleave ctx pairs true).step before (.vis (.irqDeliver c v)) start →
+      Steps (interleave ctx pairs true) start tr s →
+      tr.foldlM (Interrupt.track c) [] = some [] →
+      (interleave ctx pairs true).step s (.vis (.irqReturn c v)) t →
+      pair ∈ pairs → Walk p pair "entry" body →
+      Covers p .cpu pairs body (tr.filterMap (project c)) →
+      Covers p .posted pairs body ((tr.filterMap (Memory.Posted.project dev reg)).map busAction) →
+      Lifecycle.HandoffSafe (P := Q) (m := p.profile) (interleave ctx pairs true)
+        a emptyQ before start s t tr c v
+
+theorem posted_returns {p pairs} (cpu : Checked p .cpu pairs) (bus : Checked p .posted pairs)
+    (refine : InterleavedRefinement pairs) : PostedReturns p pairs := by
+  intro Q N ctx ports a emptyQ dev reg residual holds old origin before start s t tr c v pair body
+    initial prior enter run balanced leave mem walk localTrace busTrace
+  have localBound := covers_sound cpu localTrace (Bool.le_refl true)
+  have busBound := covers_sound bus busTrace (Bool.le_refl true)
+  rw [cpu pair mem body walk] at localBound
+  rw [bus pair mem body walk] at busBound
+  apply Lifecycle.posted_handler_return ports a emptyQ dev reg residual holds _
+    initial prior enter run balanced leave (Bool.eq_false_of_le_false localBound)
+    (posted_check (Bool.eq_false_of_le_false busBound))
+  intro facts
+  obtain ⟨_, irq, queues, io⟩ := old facts
+  exact ⟨interleaved_link refine ctx a residual facts (fun h => (old h).1),
+    fun x l y h => irq x l y (refine ctx h),
+    fun x l y h => queues x l y (refine ctx h),
+    fun x l y h => io x l y (refine ctx h)⟩
+
+end Handoff
 
 open Solver.Machine.Memory.Posted in
 /-- Either teardown can run under per-instruction version changes.
@@ -744,11 +817,11 @@ open Memory.Handoff
 
 def Retires (p : Policy) (pairs : List (Fn × Fn)) : Prop :=
   RetirementWith pairs fun m _ tr =>
-    m = p.profile ∧ ∀ c, Covers p pairs [] (tr.filterMap (project c))
+    m = p.profile ∧ ∀ c, Covers p .cpu pairs [] (tr.filterMap (project c))
 
 /-- Replace the whole-prefix queue check with per-CPU callback coverage.
 The original implementation, access and hardware premises still apply. -/
-theorem retires {p pairs} (ok : Checked p pairs) (base : RetirementRefinement pairs) :
+theorem retires {p pairs} (ok : Checked p .cpu pairs) (base : RetirementRefinement pairs) :
     Retires p pairs := by
   intro Q m N ctx ports a residual holds old start s t before after initial nested prior later
     i dead x inside clean binding

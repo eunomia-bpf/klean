@@ -256,10 +256,7 @@ theorem OrderFrame.queues {m : Memory.MemoryModel}
 selected byte on this CPU. A remote handler may still be active. -/
 def Resumed {m : Memory.MemoryModel}
     (before s t : Memory.State (Interrupt.platform P) m) (c v : Nat) (x : PhysAddr) : Prop :=
-  t.irq.inService c = before.irq.inService c ∧
-  (∀ w ∈ t.irq.inService c, before.irq.priority w < before.irq.priority v) ∧
-  t.irq.pending = s.irq.pending ∧
-  (∀ j, j ≠ c → t.irq.inService j = s.irq.inService j) ∧
+  Interrupt.Restored before.irq s.irq t.irq c v ∧
   (∀ b, (x,b) ∉ t.memorySys.stores c) ∧ x ∉ t.memorySys.dirty c
 
 theorem handler_return {m : Memory.MemoryModel}
@@ -274,11 +271,54 @@ theorem handler_return {m : Memory.MemoryModel}
     (clean : (tr.filterMap (Memory.Handoff.project c)).foldl (Memory.Handoff.update m) true = false)
     (x : PhysAddr) (inactive : m ≠ .device → x ∉ start.memorySys.dirty c) :
     Resumed (P := P) (m := m) before s t c v x := by
-  obtain ⟨stack, higher, pending, remote⟩ :=
-    Interrupt.matched_return controller enter run balanced leave
-  refine ⟨stack, higher, pending, remote, ?_⟩
+  refine ⟨Interrupt.matched_return controller enter run balanced leave, ?_⟩
   apply Memory.Handoff.return_drained queues (run.trans (Steps.single leave)) _ inactive
   simpa [List.filterMap_append, List.filterMap_cons, Memory.Handoff.project] using clean
+
+/-- The same interrupt interval drains two independent queues. The hardware
+projection for the bus includes all CPUs. A later write can reopen that
+queue, while access coverage still applies to every retired generation. -/
+def HandoffSafe {m : Memory.MemoryModel}
+    (machine : MachineSemantics (Memory.platform (Interrupt.platform P) m))
+    (a : Accounting (Memory.platform (Interrupt.platform P) m) N)
+    (emptyQ : Memory.State (Interrupt.platform P) m → Prop)
+    (before start s t : Memory.State (Interrupt.platform P) m) (tr : Trace)
+    (c v : Nat) : Prop :=
+  Interrupt.Suspensions (P := Memory.platform P m) machine start c tr ∧
+  Interrupt.Restored before.irq s.irq t.irq c v ∧ emptyQ t ∧
+  (∀ x, (m ≠ .device → x ∉ start.memorySys.dirty c) →
+    (∀ b, (x,b) ∉ t.memorySys.stores c) ∧ x ∉ t.memorySys.dirty c) ∧
+  ∀ u, Reachable machine t u → ∀ i, a.slot u i = .freed →
+    a.cpu u i = 0 ∧ a.irq u i = 0 ∧ a.dma u i = 0 ∧
+    ∀ l w, machine.step u l w → ¬ a.access i l
+
+theorem posted_handler_return {m : Memory.MemoryModel}
+    (ports : Interrupt.Ports (Memory.platform P m))
+    {machine : MachineSemantics (Memory.platform (Interrupt.platform P) m)}
+    (a : Accounting (Memory.platform (Interrupt.platform P) m) N)
+    (emptyQ : Memory.State (Interrupt.platform P) m → Prop) (dev : DeviceId) (reg : PhysAddr)
+    (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (implementation : AllAssumptionsHold residual → Link machine a ∧
+      Interrupt.Frame ports machine ∧
+      Memory.QueueFrame (P := Interrupt.platform P) (m := m) machine ∧
+      Memory.Posted.Frame machine emptyQ dev reg)
+    {origin before start s t tr c v}
+    (initial : a.project origin = init N) (prior : Reachable machine origin before)
+    (enter : machine.step before (.vis (.irqDeliver c v)) start)
+    (run : Steps machine start tr s) (balanced : tr.foldlM (Interrupt.track c) [] = some [])
+    (leave : machine.step s (.vis (.irqReturn c v)) t)
+    (clean : (tr.filterMap (Memory.Handoff.project c)).foldl (Memory.Handoff.update m) true = false)
+    (posted : Memory.Posted.check (tr.filterMap (Memory.Posted.project dev reg)) = true) :
+    HandoffSafe (P := P) (m := m) machine a emptyQ before start s t tr c v := by
+  obtain ⟨link, controller, queues, bus⟩ := implementation holds
+  refine ⟨controller.suspensions balanced,
+    Interrupt.matched_return controller enter run balanced leave,
+    bus _ _ _ leave (Memory.Posted.check_sound bus run posted),
+    fun x h => (handler_return ports controller queues enter run balanced leave clean x h).2, ?_⟩
+  rintro u ⟨_, later⟩ i dead
+  obtain ⟨_, prefixRun⟩ := prior.step enter
+  exact driver_no_access_after_free a residual (fun _ => link) holds initial
+    ⟨_, (prefixRun.trans run).trans (.step leave later)⟩ i dead
 
 /-- Compute the drain obligation from the prefix ending at reclamation.
 The suffix may contain arbitrary nested deliveries and autonomous DMA.

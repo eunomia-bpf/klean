@@ -22,6 +22,36 @@ entry:
 
 
 class Forward(unittest.TestCase):
+    def test_inductive_bound(self):
+        text = """define i8 @digits(i64 %input) {
+entry:
+  %seed = trunc i64 %input to i8
+  br label %loop
+loop:
+  %i = phi i8 [ %seed, %entry ], [ %q, %loop ]
+  %q = udiv i8 %i, 10
+  %again = icmp ne i8 %q, 0
+  br i1 %again, label %loop, label %exit
+exit:
+  ret i8 %q
+}
+"""
+        def search(source, visits=0):
+            fn, = extract.iter_functions(source)
+            return forward.search(fn, loop_visits=visits)
+
+        plans = search(text)
+        step = plans["StepBound"]
+        self.assertEqual((step["limit"], step["induction"]), (15, 1))
+        self.assertIn('some ("q", [3])', step["rows"])
+        self.assertIn('("q", some ⟨1, 25⟩)', plans["Dispatch"]["cuts"])
+        self.assertEqual(step, search(text, 1)["StepBound"])
+        self.assertIn("induction", search(text.replace("udiv", "lshr").replace(", 10", ", 2"))["StepBound"])
+        for changed in (text.replace(", 10", ", 1"), text.replace("icmp ne", "icmp eq"),
+                        text.replace("udiv", "udiv exact"), text.replace("%q, %loop", "%seed, %loop")):
+            self.assertNotIn("StepBound", search(changed))
+            self.assertEqual(search(changed, 7)["StepBound"], {"visits": 7})
+
     def test_phi_retry(self):
         body = """
   br label %head

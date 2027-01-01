@@ -20,6 +20,7 @@ import Solver.Machine.DMA
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Llvm.Loop
+import Solver.Llvm.LoopRefinement
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
 import Solver.Llvm.Symbolic.Ram
@@ -281,6 +282,16 @@ open Lean
     ``Klean.Llvm.Loop.Returns.machine_path,
     ``Klean.Llvm.Loop.get_set_self,
     ``Klean.Llvm.Loop.get_set_ne,
+    ``Klean.Llvm.Loop.Defined.of_run,
+    ``Klean.Llvm.Loop.Reaches.run_lt,
+    ``Klean.Llvm.Loop.Returns.follows,
+    ``Klean.Llvm.Loop.Returns.simulation,
+    ``Klean.Llvm.Loop.Covers.refl,
+    ``Klean.Llvm.Loop.Covers.trans,
+    ``Klean.Llvm.Loop.LocallyRefines.refl,
+    ``Klean.Llvm.Loop.LocallyRefines.trans,
+    ``Klean.Llvm.Loop.LocallyRefines.simulation,
+    ``Klean.Llvm.Loop.LocallyRefines.entry_value,
     ``Klean.Llvm.phi_preserves_source,
     ``Klean.Llvm.Effect.Hardware.local_path,
     ``Klean.Llvm.Effect.Hardware.local_commutes,

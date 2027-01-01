@@ -312,27 +312,27 @@ def ints(values):
     return "[" + ", ".join(map(integer, values)) + "]"
 
 
-def render(rows, keys):
+def render_fn(row, keys):
     def act(kind, callee):
         if kind == "need":
             return ".need"
         return f".{kind} {keys[callee] if kind == 'call' else callee}"
 
-    def body(i):
-        row = rows[i]
-        req, peak, deltas = row["summary"]
-        blocks = ", ".join(
-            f'⟨[{", ".join(act(*a) for a in b["acts"])}], {b["succ"]}, '
-            f'{str(b["ret"]).lower()}, {ints(h)}⟩'
-            for b, h in zip(row["blocks"], row["heights"]))
-        return f"⟨⟨{req}, {peak}, {ints(deltas)}⟩, [{blocks}]⟩"
+    req, peak, deltas = row["summary"]
+    blocks = ", ".join(
+        f'⟨[{", ".join(act(*a) for a in b["acts"])}], {b["succ"]}, '
+        f'{str(b["ret"]).lower()}, {ints(h)}⟩'
+        for b, h in zip(row["blocks"], row["heights"]))
+    return f"⟨⟨{req}, {peak}, {ints(deltas)}⟩, [{blocks}]⟩"
 
+
+def render(rows, keys):
     order = list(keys)
     parts, proofs = [], []
 
     def tree(lo, hi):
         if hi - lo == 1:
-            return f"(.leaf {lo} {body(order[lo])})"
+            return f"(.leaf {lo} {render_fn(rows[order[lo]], keys)})"
         mid = (lo + hi) // 2
         return f"(.fork {mid} {tree(lo, mid)}\n{tree(mid, hi)})"
 

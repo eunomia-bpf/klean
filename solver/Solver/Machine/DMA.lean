@@ -37,6 +37,31 @@ def commit (mem : PhysicalMemory) (t : Transfer) : PhysicalMemory :=
   | none => mem
   | some b => fun p => if p = t.pa then b else mem p
 
+/-- One little-endian scalar transaction over the same bytes as DMA.
+The step relation checks the translated extent before either operation. -/
+def readLE (mem : PhysicalMemory) (p : PhysAddr) (w : Nat) : UInt64 :=
+  ((List.range w).foldl (fun acc i =>
+    acc + (mem (p.toNat + i).toUInt64).toNat * 2^(8*i)) 0).toUInt64
+
+def writeLE (mem : PhysicalMemory) (p : PhysAddr) (w : Nat) (x : UInt64) : PhysicalMemory :=
+  fun a =>
+    let i := a.toNat - p.toNat
+    if p.toNat ≤ a.toNat ∧ i < w then (x.toNat / 2^(8*i)).toUInt8 else mem a
+
+def DisjointBytes (r : Region) (p : PhysAddr) (w : Nat) : Prop :=
+  ∀ i, i < w → r (p.toNat + i).toUInt64 = false
+
+theorem writeLE_preserves {r : Region} {p : PhysAddr} {w : Nat}
+    (away : DisjointBytes r p w) (mem : PhysicalMemory) (x : UInt64) (a : PhysAddr)
+    (ha : r a = true) : writeLE mem p w x a = mem a := by
+  unfold writeLE
+  dsimp only
+  split
+  · rename_i inside
+    have h := away _ inside.2
+    simp [Nat.add_sub_of_le inside.1, ha] at h
+  · rfl
+
 /-- The release protocol removes all aliases, then performs an acknowledged
 global CPU and I/O flush. This is a sufficient teardown sequence. Neither
 operation changes outstanding transfers or live CPU references. -/
@@ -89,13 +114,13 @@ inductive Step (base : Platform) (d : DeviceSpec) :
   | invalidate (s : State base d) (dev : Nat) (v : Option DeviceVA) :
       Step base d s (.vis (.iommuInvalidate dev (v.map DeviceVA.addr)))
         { s with iommu := IommuState.invalidate s.iommu dev v }
-  | cpuRead (s : State base d) (c : CpuId) (v : CpuVA) (p : PhysAddr)
-      (hit : (s.cpus c).tlb v = some p) :
-      Step base d s (.vis (.memRead c .normal p 1 (s.memory p).toUInt64 .none)) s
-  | cpuWrite (s : State base d) (c : CpuId) (v : CpuVA) (p : PhysAddr) (b : UInt8)
-      (hit : (s.cpus c).tlb v = some p) :
-      Step base d s (.vis (.memWrite c .normal p 1 b.toUInt64 .none))
-        { s with memory := fun a => if a = p then b else s.memory a }
+  | cpuRead (s : State base d) (c : CpuId) (v : CpuVA) (p : PhysAddr) (w : Nat)
+      (hit : MMU.hitRange (s.cpus c).tlb v p w = true) :
+      Step base d s (.vis (.memRead c .normal p w (readLE s.memory p w) .none)) s
+  | cpuWrite (s : State base d) (c : CpuId) (v : CpuVA) (p : PhysAddr) (w : Nat) (x : UInt64)
+      (hit : MMU.hitRange (s.cpus c).tlb v p w = true) (fits : x.toNat < 2^(8*w)) :
+      Step base d s (.vis (.memWrite c .normal p w x .none))
+        { s with memory := writeLE s.memory p w x }
   | dropRef (s : State base d) (c : CpuId) (p : PhysAddr) :
       Step base d s .tau { s with memorySys := { s.memorySys with
         refs := update s.memorySys.refs c ((s.memorySys.refs c).erase p) } }
@@ -257,13 +282,17 @@ theorem isolated_step {s t : State base d} {l : Label} {r : Region}
     exact ⟨⟨refs, pt⟩, rights, pending, by simp [NoStaleTranslations, flushAll]⟩
   | _ => exact ⟨⟨refs, pt⟩, rights, pending, cpu, io⟩
 
-/-- RAM requests in this machine are single bytes. MMIO and port accesses
-belong to device register space. Completion labels carry only an identifier,
+/-- Check the full RAM footprint. Completion labels carry only an identifier,
 so memory preservation must also account for pending transactions. -/
 def Avoids (r : Region) : Label → Prop
-  | .vis (.memRead _ _ p ..) | .vis (.memWrite _ _ p ..)
-  | .vis (.dmaRead _ _ p _) | .vis (.dmaWrite _ _ p _) => r p = false
+  | .vis (.memRead _ _ p w ..) | .vis (.memWrite _ _ p w ..)
+  | .vis (.dmaRead _ _ p w) | .vis (.dmaWrite _ _ p w) => DisjointBytes r p w
   | _ => True
+
+theorem isolated_range {s : State base d} {r : Region} {c : CpuId} {v : CpuVA}
+    {p : PhysAddr} {w : Nat} (safe : Isolated s r)
+    (hit : MMU.hitRange (s.cpus c).tlb v p w = true) : DisjointBytes r p w :=
+  fun i hi => safe.2.2.2.1 c _ _ (MMU.hitRange_byte hit i hi)
 
 theorem isolated_access {s t : State base d} {l : Label} {r : Region}
     (safe : Isolated s r) (hs : Step base d s l t) :
@@ -275,8 +304,12 @@ theorem isolated_access {s t : State base d} {l : Label} {r : Region}
   | issue dev id v data tx next _ submit =>
     obtain ⟨_, _, _, queued, _⟩ := IommuState.submit_spec submit
     have good := after.2.2.1 tx (by simp [queued])
+    have away : DisjointBytes r tx.pa 1 := by
+      intro i hi
+      have : i = 0 := by omega
+      simpa [this] using good
     unfold transferEvent
-    split <;> exact ⟨good, fun _ _ => rfl⟩
+    split <;> exact ⟨away, fun _ _ => rfl⟩
   | complete tx _ ht _ =>
     refine ⟨trivial, fun p hp => ?_⟩
     have ne : p ≠ tx.pa := by
@@ -285,12 +318,10 @@ theorem isolated_access {s t : State base d} {l : Label} {r : Region}
       contradiction
     simp only [commit]
     cases tx.payload <;> simp [ne]
-  | cpuRead c v p hit => exact ⟨safe.2.2.2.1 c v p hit, fun _ _ => rfl⟩
-  | cpuWrite c v p _ hit =>
-    have good := safe.2.2.2.1 c v p hit
-    refine ⟨good, fun a ha => ?_⟩
-    have ne : a ≠ p := by intro eq; rw [eq, good] at ha; contradiction
-    simp [ne]
+  | cpuRead c v p w hit => exact ⟨isolated_range (c := c) safe hit, fun _ _ => rfl⟩
+  | cpuWrite c v p w x hit _ =>
+    have away := isolated_range (c := c) safe hit
+    exact ⟨away, writeLE_preserves away s.memory x⟩
   | _ => exact ⟨trivial, fun _ _ => rfl⟩
 
 def drained (s : State base d) (r : Region) : Prop :=

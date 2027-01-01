@@ -15,27 +15,50 @@ subprocess.run(["clang", "-O1", "-S", "-emit-llvm", "-o", ir,
 fns = {f["name"]: f for f in K.parse_ll(open(ir).read())}
 lines = ["""import Solver.Llvm.Effect
 open Klean.Llvm
+open Solver.Core Solver.Machine Klean.Llvm.Effect.Hardware
 
--- One allocated word, with a store followed by a load at the same address.
-def resolve : Effect.Resolve := fun _ p w =>
-  if p == ptrOf 1 0 && w == 4 then some 64 else none
+-- Map one local allocation into contiguous RAM. Each byte has its own TLB entry.
+def binding : Binding where
+  locate _ ptr w := if ptr == ptrOf 1 0 && w == 4 then some ⟨16⟩ else none
+  decode _ := none
 
-def effectSteps (expectAccess : Bool) (stored : Option UInt64) :
-    Nat → Effect.Control → Option Scalar
-  | fuel + 1, .running frame =>
-    match Effect.next resolve frame with
-    | .tau t => effectSteps expectAccess stored fuel t
-    | .vis (.store .normal 64 4 v .none) k =>
-      if expectAccess && stored.isNone then effectSteps true (some v) fuel (k .unit) else none
-    | .vis (.load .normal 64 4 .none) k => do
-      effectSteps false none fuel (k (.word (← stored)))
-    | .ret x => if expectAccess then none else some x
-    | .vis .. => none
-  | _, _ => none
+variable {p : Platform} {d : DeviceSpec}
 
-def observed (f : Fn) (x : Word) : Option Scalar := do
+def start (s : System p d) (f : Fn) (x : Word) : System p d :=
   let r : Rt := { mem := Mem.empty, choices := fun _ => 123 }
-  effectSteps (f.name == "roundtrip") none 16 (← Effect.enter f [x] r)
+  { s with
+    cpus := fun c => { s.cpus c with
+      control := (Effect.enter f [x] r).getD (.faulted "entry")
+      tlb := fun v => if 16 ≤ v.addr && v.addr < 20 then some (v.addr + 48) else none }
+    memory := fun _ => 37
+    memorySys := { s.memorySys with tables := fun _ _ => none } }
+
+def accesses : Label → List (Bool × PhysAddr × Nat)
+  | .vis (.memWrite _ _ pa w ..) => [(true, pa, w)]
+  | .vis (.memRead _ _ pa w ..) => [(false, pa, w)]
+  | _ => []
+
+def Returns (s : System p d) (x : Word) (io : List (Bool × PhysAddr × Nat)) : Prop :=
+  ∃ tr t, Steps (machine p d binding) s tr t ∧ tr.flatMap accesses = io ∧
+    (t.cpus 0).control = .halted (.word x)
+
+theorem advance {s t : System p d} {l x io}
+    (step : Interleave p d binding s l t) (tail : Returns t x io) :
+    Returns s x (accesses l ++ io) := by
+  obtain ⟨tr, u, run, rfl, done⟩ := tail
+  exact ⟨_, u, .step step run, rfl, done⟩
+
+-- Replay the extracted body through the same handler as the isolation proof.
+macro "replay" : tactic => `(tactic|
+  repeat' first
+    | refine advance (.cpu 0 (fun _ _ _ _ _ _ => rfl) (.ret _ _ _ rfl rfl)) ⟨[], _, .refl _, rfl, ?_⟩
+      simp only [Effect.setControl, ite_true, eq_self, start]
+      rfl
+    | refine advance (.cpu 0 (fun _ _ _ _ _ _ => rfl) (.tau _ _ _ rfl rfl)) ?_
+    | refine advance (.cpu 0 (fun _ _ _ _ _ _ => rfl)
+        (.vis _ _ _ _ _ _ _ rfl rfl (.write _ _ _ _ _ rfl (by decide)))) ?_
+    | refine advance (.cpu 0 (fun _ _ _ _ _ _ => rfl)
+        (.vis _ _ _ _ _ _ _ rfl rfl (.read _ _ _ _ rfl))) ?_)
 """]
 for name in ("ov", "nv"):
     fn = fns[name]
@@ -99,12 +122,14 @@ for opt in ("-O0", "-O2"):
         call = getattr(native, name)
         call.argtypes = [ctypes.c_uint32]
         call.restype = ctypes.c_uint32
-        for x in (0, 7, 2147483647, 4294967295):
+        io = "[(true, 64, 4), (false, 64, 4)]" if name == "roundtrip" else "[]"
+        for x in (0, 7, 0x12345678, 2147483647, 4294967295):
             expected = call(x)
             lines.append(f"#guard runEntry fn_{name} 4 [{x}] == some {expected}")
-            lines.append(f"#guard observed fn_{name} {x} == some (.word {expected})")
+            lines.append(f"example (s : System p d) : Returns (p := p) (d := d) "
+                         f"(start (p := p) (d := d) s fn_{name} {x}) {expected} {io} := by replay")
 open(os.path.join(work, "UB.lean"), "w").write("\n".join(lines) + "\n")
-r = subprocess.run(["lake", "env", "lean", os.path.join(work, "UB.lean")],
+r = subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", os.path.join(work, "UB.lean")],
                    cwd=ROOT, capture_output=True, text=True)
 print(r.stdout.strip())
 if r.returncode != 0:
@@ -160,7 +185,7 @@ if r2.returncode != 0 or "(none, none, none, none, some 2147483648, some 4294967
 if "(none, none, none, some 42, none, some 42)" not in out2:
     print("memory UB mismatch")
     sys.exit(1)
-print("poison, immediate faults and 32 Clang observations agree")
+print("poison, immediate faults and 40 Clang observations agree with scalar and hardware replay")
 subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", "--run",
                 "tests/llvm/Hardware.lean"], cwd=ROOT, check=True)
 

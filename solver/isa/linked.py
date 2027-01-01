@@ -66,10 +66,66 @@ def propose(elf, ranges, path):
             if addr == end and parts[-1][0] in (0xc3, 0xe9, 0xeb):
                 print(pc, *map(len, parts), file=out)
                 proposals[pc, size] = parts
-    return proposals, ports
+    # TEST AL, imm8 followed by a short backward JE. Lean recovers both
+    # instructions and the mask from the loaded segment.
+    gates = {pc: raw[1] for pc, raw in insns.items()
+             if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
+             and len(branch := insns.get(pc + 2, b"")) == 2
+             and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
+    return proposals, ports, gates
 
 
-def replay_ports(elf, work, candidates):
+def replay_serial(elf, work, candidates, gates, rows):
+    """Check reusable fragments, without inferring calls between their sites."""
+    outputs = {pc for pc, raw in candidates.items() if raw == b"\xee"}
+    report = dict(property="Exact polled byte stream at linked instruction entries",
+                  unit="distinct byte OUT via DX, under driver invocation",
+                  tiers=dict(Extracted=len(outputs), LocallyCertified=0,
+                             ConditionallyMachineVerified=0, ClosedForProperty=0))
+    if not outputs or not gates:
+        return report
+    maps = translated.layout(elf.read_bytes())
+    if maps is None:
+        return report
+    header, loads, _ = maps
+    if not (work / "ElfData.olean").exists():
+        translated.compile_image(elf, work, header, loads)
+    proof = work / "SerialReplay.lean"
+    batches = []
+    with proof.open("w") as out:
+        print("import ElfData\nimport Solver.EndToEnd.SerialTrace\nimport Solver.AxiomGate", file=out)
+        print("open Solver.EndToEnd.SerialTrace", file=out)
+        for j, (_, va, _, size, _, flags) in enumerate(loads):
+            if not flags & 1:
+                continue
+            inputs = [pc for pc in rows if va <= pc < va + size and candidates[pc] == b"\xec"]
+            writes = [pc for pc in rows if va <= pc < va + size and pc in outputs]
+            tests = [(pc, mask) for pc, mask in sorted(gates.items()) if va <= pc <= va + size - 4]
+            if not inputs or not writes or not tests:
+                continue
+            name = f"serial{j}"
+            checks = ", ".join(f"⟨{pc}, {mask}⟩" for pc, mask in tests)
+            print(f"def inputs{j} : List Nat := {inputs}", file=out)
+            print(f"def outputs{j} : List Nat := {writes}", file=out)
+            print(f"def gates{j} : List Gate := [{checks}]", file=out)
+            print(f"theorem {name} : ∀ rx ∈ inputs{j}, ∀ tx ∈ outputs{j}, ∀ g ∈ gates{j}, "
+                  f"Receipt binary ⟨{header[0]}, virt⟩ rx tx g :=", file=out)
+            print(f"  batch virtParsed virt{j}Valid virt{j}Mem "
+                  "(by decide +kernel) (by decide +kernel) (by decide +kernel)", file=out)
+            print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                  'throwError "serial replay audit failed"', file=out)
+            batches.append(dict(inputs=list(map(hex, inputs)), outputs=list(map(hex, writes)),
+                                tests={hex(pc): mask for pc, mask in tests}, theorem=name))
+    translated.check_proof(work, proof)
+    count = len({pc for batch in batches for pc in batch["outputs"]})
+    report["tiers"].update(LocallyCertified=count, ConditionallyMachineVerified=count,
+                           ClosedForProperty=count)
+    report.update(batches=batches, proof_sha256=digest(proof),
+                  image_proof_sha256=digest(work / "ElfData.lean"))
+    return report
+
+
+def replay_ports(elf, work, candidates, gates):
     spans = work / "ports.txt"
     spans.write_text("".join(f"{pc} {len(bs)}\n" for pc, bs in sorted(candidates.items())))
     lines = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Ports.lean",
@@ -114,6 +170,7 @@ def replay_ports(elf, work, candidates):
     return dict(property="Scalar port retirement iff the register bank accepts the exact request",
                 unit="distinct disassembled scalar IN or OUT address", layout_checked=bool(lines),
                 receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+                serial=replay_serial(elf, work, candidates, gates, rows),
                 directions=Counter(row["direction"] for row in rows.values()),
                 widths=Counter(row["width"] for row in rows.values()),
                 rejected=rejected,
@@ -121,13 +178,19 @@ def replay_ports(elf, work, candidates):
                            ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
-def replay(elf, work):
+def replay(elf, work, *, ports_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
-    ranges = inventory(elf)
+    ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, ports = propose(elf, ranges, spans)
+    proposals, ports, gates = propose(elf, ranges, spans)
+    if ports_only:
+        report = dict(elf_sha256=original, ports=replay_ports(elf, work, ports, gates))
+        if digest(elf) != original:
+            raise ValueError("ELF changed during port replay")
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     pending = len(ranges) - len(proposals)
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
@@ -172,7 +235,7 @@ def replay(elf, work):
                              theorem=name, residual=[], **extra))
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     instruction_fetch = translated.replay(elf, work, ranges, rows, digest)
-    port_report = replay_ports(elf, work, ports)
+    port_report = replay_ports(elf, work, ports, gates)
     if digest(elf) != original:
         raise ValueError("ELF changed during replay")
     receipts = work / "linked.jsonl"
@@ -200,5 +263,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
+    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))

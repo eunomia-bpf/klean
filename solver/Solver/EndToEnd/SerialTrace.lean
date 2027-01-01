@@ -7,7 +7,8 @@ import Solver.Binary.Artifact
 supplies the entries and arguments. No control-flow path between separate
 fragments or progress of the device is inferred from their presence. -/
 namespace Solver.EndToEnd.SerialTrace
-open Solver.Core Solver.Machine Solver.Machine.Image Solver.Binary.Artifact
+open Solver.Core Solver.Machine.Image Solver.Binary.Artifact
+open Solver.Machine hiding Mapping
 open Solver.Machine.Arch.X86 Solver.Machine.Arch.X86.PortIO
 open Solver.Certificate.LinkedPort Solver.Machine.SerialPort
 
@@ -230,7 +231,7 @@ theorem execute (ok : c.valid = true) (vs bs : List UInt8)
       obtain ⟨t, rd, alive, mem, value⟩ := poll_step (c := c) (d := d) live bound.rx bound.read v
       have ht : Bound x c.mask t.memory := mem.symm ▸ bound
       have edge := branch_result ht v alive.2.1 value
-      rw [trace]
+      rw [trace_cons]
       split
       next yes =>
         obtain ⟨u, wr, next, same⟩ := send_step (d := d) ok alive ht.tx ht.write b
@@ -264,13 +265,13 @@ theorem unique {vs bs : List UInt8} {tr : Trace}
   | retry rd edge _ ih =>
     obtain ⟨ht, branch⟩ := read_effect bound rd
     have no := Option.some.inj (branch.symm.trans edge)
-    rw [trace, no, ih ht]; rfl
+    rw [trace_cons, no, ih ht]; rfl
   | @emit s t u v vs b bs l tr rd edge wr _ ih =>
     obtain ⟨ht, branch⟩ := read_effect bound rd
     have yes := Option.some.inj (branch.symm.trans edge)
     have ex := ((verified (cfg := c.bank) (d := d) wr.1.initPre ht.write (by decide)).2 _ _).mp wr.2
     obtain ⟨_, _, _, _, label, rfl⟩ := ex
-    rw [trace, yes, ih ht, label]
+    rw [trace_cons, yes, ih ht, label]
     simp only [send, Instruction.event, Width.size, Instruction.port, al, dx, ite_true]
     rfl
 

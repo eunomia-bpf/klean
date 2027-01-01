@@ -133,9 +133,16 @@ def binary(op, flags, width, left, right):
     if op == "shl" and b.hi < width and not wrap:
         return WORD
     if op in ("ashr", "lshr") and b.hi < width and not flags.get("exact"):
-        if op == "lshr" and b.lo <= b.hi:
+        if b.lo > b.hi:
+            return WORD
+        if op == "lshr":
             return Span(a.lo >> b.hi, a.hi >> b.lo)
-        return WORD
+        # Arithmetic shifts move negative endpoints toward -1. Choose
+        # counts independently even when the interval crosses the sign bit.
+        top = (1 << width) - 1
+        lo = a.lo >> b.hi if a.lo < sign else top - ((top - a.lo) >> b.lo)
+        hi = a.hi >> b.lo if a.hi < sign else top - ((top - a.hi) >> b.hi)
+        return Span(lo, hi)
     return None
 
 

@@ -48,11 +48,11 @@ def Scalar.valid : Scalar → Bool
   | _ => true
 
 set_option maxHeartbeats 3000000 in
-theorem scalar_frame (d : GPR) (i : Scalar) (n : Nat) (a : Cpu) (live : a.stopped = false)
+theorem scalar_frame_at (r : GPR) (d : GPR) (i : Scalar) (n : Nat) (a : Cpu) (live : a.stopped = false)
     (legal : (i.op d).lockIllegal = false) (valid : i.valid = true) :
     let b := X86.step ⟨i.op d, n⟩ a
     b.mem = a.mem ∧ b.rip = a.rip + BitVec.ofNat 64 n ∧ b.stopped = false ∧
-      (d ≠ .rsp → b.regs.get .rsp = a.regs.get .rsp) := by
+      (d ≠ r → b.regs.get r = a.regs.get r) := by
   simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
   cases i
   case' alu k _ _ _ => cases k
@@ -65,6 +65,13 @@ theorem scalar_frame (d : GPR) (i : Scalar) (n : Nat) (a : Cpu) (live : a.stoppe
   all_goals
     refine ⟨rfl, rfl, live, fun h => ?_⟩
     first | exact Regs.get_set_ne _ _ _ _ h | rfl
+
+theorem scalar_frame (d : GPR) (i : Scalar) (n : Nat) (a : Cpu) (live : a.stopped = false)
+    (legal : (i.op d).lockIllegal = false) (valid : i.valid = true) :
+    let b := X86.step ⟨i.op d, n⟩ a
+    b.mem = a.mem ∧ b.rip = a.rip + BitVec.ofNat 64 n ∧ b.stopped = false ∧
+      (d ≠ .rsp → b.regs.get .rsp = a.regs.get .rsp) :=
+  scalar_frame_at .rsp d i n a live legal valid
 
 inductive Action where
   | plain (d : GPR) (i : Scalar)

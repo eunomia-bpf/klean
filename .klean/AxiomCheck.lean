@@ -109,6 +109,7 @@ import EnvSpec.Flow
 import EnvSpec.FlowScan
 import Solver.ThirdParty
 import Solver.Binary
+import Solver.Binary.Indirect
 import Solver.Certificate.FlowOwnership
 import Solver.Llvm.Symbolic.Call
 open Lean
@@ -1330,6 +1331,10 @@ open Lean
     ``Solver.Binary.Artifact.File.parsed,
     ``Solver.Binary.Artifact.fetch_slice,
     ``Solver.Binary.Artifact.linked,
+    ``Solver.Certificate.LinkedFlow.scalar_frame_at,
+    ``Solver.Binary.Indirect.transfer,
+    ``Solver.Binary.Indirect.path,
+    ``Solver.Binary.Indirect.linked,
     ``Solver.Certificate.LinkedFlow.scalar_frame,
     ``Solver.Certificate.LinkedFlow.advance,
     ``Solver.Certificate.LinkedFlow.progress,

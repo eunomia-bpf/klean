@@ -151,10 +151,9 @@ def fieldOffsetList (t : Ty) (i : Nat) (fs : List Ty) (off : Nat) : Nat :=
   match fs with
   | [] => off
   | f :: rest =>
-      if i == 0 then off
-      else
-        let (s, a) := layout f
-        fieldOffsetList t (i - 1) rest (alignTo off a + s)
+      let (s, a) := layout f
+      let start := alignTo off a
+      if i == 0 then start else fieldOffsetList t (i - 1) rest (start + s)
 
 def fieldOffset (t : Ty) (idx : Nat) : Nat :=
   match t with

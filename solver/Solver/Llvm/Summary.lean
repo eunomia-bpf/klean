@@ -257,7 +257,7 @@ theorem applyInstr_binop_safe (e : CEnv) (r : Rt) (name : Option String)
         | none => simp [hs] at h
         | some a => cases a <;> simp [hs, Scalar.concrete] at h <;> simp [h]
       simp only [applyInstr, concrete _ _ _ hx, concrete _ _ _ hy, Option.bind_eq_bind, Option.bind, evalBinary, hv]
-      rfl
+      cases op <;> rfl
 
 /-- Call targets of a function, in program order. -/
 def calleeNames (f : Fn) : List String :=

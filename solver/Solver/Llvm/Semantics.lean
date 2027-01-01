@@ -51,9 +51,8 @@ def Scalar.map (f : Word → Word) : Scalar → Scalar
   | .word x => .word (f x)
   | .poison => .poison
 
-def Scalar.freeze (bits choice : Nat) : Scalar → Scalar
-  | .word x => .word x
-  | .poison => .word (maskU bits choice)
+def Scalar.freeze (bits choice : Nat) (x : Scalar) : Scalar :=
+  .word (x.concrete.getD (maskU bits choice))
 
 theorem freeze_defined (w k : Nat) (x : Scalar) :
     ((x.freeze w k).concrete).isSome := by cases x <;> rfl
@@ -114,7 +113,7 @@ register is read from the state at the index type's width. -/
 def idxVal (r : Rt) (s : GepStep) : Option Int :=
   match s.value with
   | .int _ k => some k
-  | .reg n => match evalVal r s.ty.bits (.reg n) with
+  | .reg _ | .arg _ => match evalVal r s.ty.bits s.value with
       | some v => some (signedOf s.ty.bits v)
       | none => none
   | .null => some 0
@@ -138,16 +137,20 @@ def gepOf (m : Mem) (elem : Ty) (base : Word) (r : Rt) (steps : List GepStep) : 
         match idxVal r s with
         | none => none
         | some vi =>
-            let (stepSize, nextObj) : Nat × Ty :=
-              if i == 0 then (typeSize elem, elem)
-              else match curObj with
-                | .agg fields =>
-                    (fieldOffset curObj vi.toNat, (fields[vi.toNat]?).getD elem)
-                | .arr _ e => (typeSize e, e)
-                | _ => (typeSize curObj, curObj)
-            let delta : Int := vi * (stepSize : Int)
-            let acc' : Word := ptrOf (blockOf acc) (mask 64 ((ofsOf acc : Int) + delta))
-            loop (i + 1) nextObj acc' rest
+            -- A field offset is already a displacement, not an element stride.
+            let step : Option (Int × Ty) := do
+              if i == 0 then return (vi * typeSize elem, elem)
+              match curObj with
+              | .agg fields =>
+                guard (vi ≥ 0)
+                return (fieldOffset curObj vi.toNat, ← fields[vi.toNat]?)
+              | .arr _ e => return (vi * typeSize e, e)
+              | _ => failure
+            match step with
+            | none => none
+            | some (delta, nextObj) =>
+              let acc' : Word := ptrOf (blockOf acc) (mask 64 ((ofsOf acc : Int) + delta))
+              loop (i + 1) nextObj acc' rest
   loop 0 elem base steps
 
 /-- Scalar bit counts use the overloaded operand width. Vector and
@@ -290,8 +293,10 @@ def reversalCall (c : Call) : Option (Reversal × Nat) :=
 /-- Concrete projection for arithmetic certificates. Both poison and immediate
 failure lack a word. Execution distinguishes them in evalBinary. -/
 def evalBinop (op : BinOp) (fl : Flags) (m : Nat) (x y : Word) : Option Word :=
-  let x := maskU m x
-  let y := maskU m y
+  let lhs := BitVec.ofNat m x
+  let rhs := BitVec.ofNat m y
+  let x := lhs.toNat
+  let y := rhs.toNat
   let sx := signedOf m x
   let sy := signedOf m y
   let smin : Int := -(2 ^ (m - 1) : Int)
@@ -309,9 +314,9 @@ def evalBinop (op : BinOp) (fl : Flags) (m : Nat) (x y : Word) : Option Word :=
       if fl.nuw && ¬(x * y < 2 ^ m) then none
       else if fl.nsw && ¬(smin ≤ sx * sy ∧ sx * sy ≤ smax) then none
       else some (maskU m (x * y))
-  | .and => some (x &&& y)
-  | .or => some (x ||| y)
-  | .xor => some (x ^^^ y)
+  | .and => some (lhs &&& rhs).toNat
+  | .or => some (lhs ||| rhs).toNat
+  | .xor => some (lhs ^^^ rhs).toNat
   | .shl =>
       if y ≥ m then none
       else if fl.nuw && x * 2 ^ y ≥ 2 ^ m then none
@@ -339,29 +344,30 @@ def evalBinop (op : BinOp) (fl : Flags) (m : Nat) (x y : Word) : Option Word :=
       else if sx = smin ∧ sy = -1 then none
       else some (mask m (sx - Int.tdiv sx sy * sy))
 
+/-- Keep deferred failures inside the scalar even for symbolic operands.
+Use only for operations without immediate undefined behavior. -/
+def deferred (op : BinOp) (fl : Flags) (m : Nat) : Scalar → Scalar → Scalar
+  | .word x, .word y => ((evalBinop op fl m x y).map Scalar.word).getD .poison
+  | _, _ => .poison
+
 /-- A poisoned divisor is immediate UB. An inexact division with a valid
 divisor produces poison, as do invalid shifts and wrap flag violations. -/
 def evalBinary (op : BinOp) (fl : Flags) (m : Nat) (a b : Scalar) : Option Scalar :=
-  match a, b with
-  | .word x, .word y =>
-    match evalBinop op fl m x y with
-    | some v => some (.word v)
-    | none =>
-      match op with
-      | .udiv | .sdiv | .urem | .srem =>
-        if (evalBinop op {} m x y).isSome then some .poison else none
-      | _ => some .poison
-  | _, _ =>
-    match op with
-    | .udiv | .sdiv | .urem | .srem =>
-      if (b.concrete.map (maskU m)).getD 0 == 0 then none else some .poison
-    | _ => some .poison
+  match op with
+  | .udiv | .sdiv | .urem | .srem =>
+    match a, b with
+    | .word x, .word y =>
+      match evalBinop op fl m x y with
+      | some v => some (.word v)
+      | none => if (evalBinop op {} m x y).isSome then some .poison else none
+    | _, _ => if (b.concrete.map (maskU m)).getD 0 == 0 then none else some .poison
+  | _ => some (deferred op fl m a b)
 
 theorem overflow_is_poison (op : BinOp) (fl : Flags) (w x y : Nat)
     (arith : op = .add ∨ op = .sub ∨ op = .mul ∨ op = .shl)
     (h : evalBinop op fl w x y = none) :
     evalBinary op fl w (.word x) (.word y) = some .poison := by
-  simp only [evalBinary, h]
+  simp only [evalBinary, deferred, h]
   rcases arith with rfl | rfl | rfl | rfl <;> rfl
 
 /-- Unsigned truncation may discard only zeros. Signed truncation must
@@ -418,7 +424,12 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   | .select c ty t f =>
       match ← evalScalar r 1 c with
       | .poison => return bind .poison
-      | .word cv => return bind (← evalScalar r ty.bits (if cv != 0 then t else f))
+      | .word cv =>
+        -- Keep the choice inside the word for symbolic conditions. A missing
+        -- or poisoned unchosen operand must not affect the selected value.
+        match evalScalar r ty.bits t, evalScalar r ty.bits f with
+        | some (.word a), some (.word b) => return bind (.word (if cv != 0 then a else b))
+        | a, b => return bind (← if cv != 0 then a else b)
   | .zext fw tw v => return bind ((← evalScalar r fw v).map (maskU tw ∘ maskU fw))
   | .sext fw tw v => return bind ((← evalScalar r fw v).map (mask tw ∘ signedOf fw))
   | .trunc fw tw v fl => return bind (evalTrunc fw tw fl (← evalScalar r fw v))
@@ -436,8 +447,9 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   | .store elem ptr value _ =>
       let p ← evalVal r 64 ptr
       let v ← evalScalar r elem.bits value
-      let mem ← r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem)
-        (v.concrete.getD 0) (v == .poison)
+      let mem ← match v with
+        | .word x => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) x
+        | .poison => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) 0 true
       return { r with mem }
   | .alloca elem count =>
       let n ← match count with

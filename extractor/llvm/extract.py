@@ -1225,6 +1225,41 @@ class DataLayout:
             self.cache[ty] = self.compute(self.types.get(ty, ty))
         return self.cache[ty]
 
+    def fixed_gep(self, ty, steps):
+        """Fold a constant in-object aggregate path using this module's ABI."""
+        if (not steps or steps[0][1] != "0" or self.pointers[0][0] != 64
+                or 0 in self.non_integral):
+            return None
+        root = self.layout(ty)
+        if not root:
+            return None
+        offset = 0
+        for index_ty, index in steps[1:]:
+            if not re.fullmatch(r"i[1-9]\d*", index_ty) or not index.isdigit():
+                return None
+            idx = int(index)
+            if idx.bit_length() >= min(64, int(index_ty[1:])):
+                return None
+            layout = self.layout(ty)
+            if not layout:
+                return None
+            if "members" in layout:
+                if index_ty != "i32" or idx >= len(layout["members"]):
+                    return None
+                field = layout["members"][idx]
+                offset += field["offset_bits"]
+                ty = field["type_ref"]
+            elif m := re.fullmatch(r"\[(\d+) x (.+)\]", self.types.get(ty, ty)):
+                if idx >= int(m[1]):
+                    return None
+                ty = m[2]
+                offset += idx * self.layout(ty)["size_bits"]
+            else:
+                return None
+        if offset % 8 == 0 and offset < root["size_bits"] and offset // 8 < 2**63:
+            return offset // 8
+        return None
+
     def compute(self, ty):
         def aligned(n, align):
             return (n + align - 1) // align * align
@@ -1342,7 +1377,7 @@ def iter_functions(text, *, asm_rules=None):
     debug = DebugFields(lines) if "!DICompositeType(" in text else None
     callees = callee_sets(text)
     tags = declaration_tags(text)
-    abi = DataLayout(text, {})
+    abi = DataLayout(text, {"%" + name: body for name, body in parse_types(text)})
     widths = {space: size for space, (size, _) in abi.pointers.items()} if abi.available else {}
     widths.update(dict.fromkeys(abi.non_integral))
     while i < n:
@@ -1365,6 +1400,10 @@ def iter_functions(text, *, asm_rules=None):
             if j == n:
                 raise ValueError(f"unterminated LLVM function: {name}")
             blocks = parse_fn_body(body, triple, callees)
+            for _, block in blocks:
+                for ins in block:
+                    if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
+                        ins["byte_offset"] = abi.fixed_gep(ins["elem"], ins["steps"])
             # parameters: name list and types
             ptypes = []
             pnames = []
@@ -1469,6 +1508,8 @@ def canon_insn(ins, norm):
         return f"{ins['result']} = select {ins.get('ty')} {norm(ins['cond'])} {norm(ins['t'])} {norm(ins['f'])}"
     if op == "gep":
         st = ",".join(f"{ty}:{norm(v)}" for ty, v in ins.get('steps', []))
+        if "byte_offset" in ins:
+            st += f" byte_offset={ins['byte_offset']}"
         return f"{ins['result']} = gep {ins.get('elem')} {norm(ins['base'])} {st}"
     if op == "phi":
         inc = ",".join(f"{norm(v)}:{l}" for v, l in ins.get("incoming", []))
@@ -1619,6 +1660,14 @@ def emit_insn(ins, entry_slot=None):
         if op == "trunc" and ins.get("flags"):
             flags = ", ".join(f"{k} := true" for k in ("nsw", "nuw") if ins["flags"].get(k))
             body += f" {{ {flags} }}"
+    elif op == "gep" and "byte_offset" in ins:
+        # An unresolved aggregate is not a pointer-sized stride.
+        offset = ins["byte_offset"]
+        if offset is None:
+            body = 'Instr.extram "unresolved aggregate" 0 Val.undef Val.undef'
+        else:
+            body = (f"Instr.gep (Ty.i 8) {lean_val(ins['base'])} "
+                    f"[{{ ty := Ty.i 64, value := Val.int 64 {offset} }}]")
     elif op == "gep":
         steps = []
         for ty, v in ins.get("steps", []):

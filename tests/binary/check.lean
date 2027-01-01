@@ -1,5 +1,6 @@
 import Solver.Binary.Move
 import Solver.Binary.Restore
+import Solver.Binary.Save
 import Solver.Certificate.RipLea
 import Lean.Data.Json
 
@@ -211,6 +212,7 @@ file, program headers, exact instruction windows and optional symbol slots.
 returns to the complete file. --forward checks REP and counted transfers,
 forward copies through RET and both paths of matching overlap tests.
 --restore checks record loads and the final indirect jump.
+--save checks register records through RET.
 The default checks fragments with file binding at runtime. -/
 
 private structure Region where
@@ -437,15 +439,50 @@ private def restores (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
       break
   return sites
 
+-- Keep the maximal contiguous store prefix. A receipt always names its
+-- exact entry address, including for regions with no sized function symbol.
+private def saves (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
+    (seen : Std.HashSet Nat) : IO (Std.HashSet Nat) := do
+  let mut sites := seen
+  let mut stores : Chunks := []
+  let mut tail := bs
+  for s in layout pc bs do
+    let here := tail
+    tail := tail.drop 1
+    match decode s.bytes with
+    | some (.user ⟨.mov .q (.mem _) (.reg _ false), _⟩) =>
+      stores := s.bytes :: stores
+    | some (.user ⟨.lea .q _ _, _⟩) =>
+      let pre := stores.reverse
+      stores := []
+      let start := s.pc - pre.flatten.length
+      if sites.contains start then continue
+      let xs := pre ++ here.take 6
+      let some (l, fs) := Save.propose start xs | continue
+      let base ← segmentBase exec start xs
+      let slot := fun (v : Save.Slot) => s!"⟨{v.off.toNat}, {v.len}⟩"
+      let fields := fs.map fun (r, v) => s!"({repr r}, {slot v})"
+      let spec := s!"⟨{repr l.base}, {repr l.tmp}, {slot l.sp}, {slot l.pc}, " ++
+        s!"{l.leaLen}, {l.loadLen}, {l.xorLen}⟩ [{String.intercalate ", " fields}]"
+      IO.eprintln s!"save {address start} {xs.flatten.length} bytes {spec}"
+      IO.println s!"theorem save{start} : Save.Linked binary {start} {xs} {spec} :="
+      IO.println s!"  Save.linked parsed valid{base} mem{base}"
+      IO.println "    (by decide +kernel) (by decide +kernel) (by decide +kernel)"
+      IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``save{start} do throwError \"axiom audit failed\""
+      sites := sites.insert start
+    | _ => stores := []
+  return sites
+
 def main (args : List String) : IO Unit := do
   let direction := args.head? == some "--direction"
   let backward := args.head? == some "--backward"
   let transfers := args.head? == some "--forward"
   let records := args.head? == some "--restore"
-  let bindFile := records || transfers || backward || direction || args.head? == some "--whole"
+  let saving := args.head? == some "--save"
+  let bindFile := saving || records || transfers || backward || direction || args.head? == some "--whole"
   let accept := if direction then Direction.accept else Control.accept
   let [image, manifest] := (if bindFile then args.drop 1 else args)
-    | throw (IO.userError "expected [--whole | --direction | --backward | --forward | --restore] IMAGE REGIONS.jsonl")
+    | throw (IO.userError "expected [--whole | --direction | --backward | --forward | --restore | --save] IMAGE REGIONS.jsonl")
   let file ← IO.FS.readBinFile image
   unless le file 18 2 == some 62 do throw (IO.userError "expected x86-64")
   let linked := le file 16 2 != some 1
@@ -454,13 +491,15 @@ def main (args : List String) : IO Unit := do
       throw (IO.userError "expected linked ELF64 executable or shared object")
   let img := parse file false
   let mut seen : Std.HashSet (Nat × Nat) := {}
+  let mut saved : Std.HashSet Nat := {}
   let mut restored : Std.HashSet Nat := {}
   let mut copies : Std.HashSet Nat := {}
   let mut sites : ForwardSites := {}
   let mut overlaps := 0
   let mut count := 0
   if bindFile then IO.println "import Solver.AxiomGate"
-  if records then IO.println "import Solver.Binary.Restore"
+  if saving then IO.println "import Solver.Binary.Save"
+  else if records then IO.println "import Solver.Binary.Restore"
   else IO.println (if transfers then "import Solver.Binary.Move" else "import Solver.Binary")
   IO.println "open Solver.Binary\nset_option maxRecDepth 8192"
   let exec ← if bindFile then do
@@ -486,7 +525,9 @@ def main (args : List String) : IO Unit := do
       for s in layout r.pc bs do
         unless window im (fun addr => (find im addr).any (·.exec)) s.pc s.bytes.length == some s.bytes do
           throw (IO.userError s!"invalid executable window at {address s.pc}")
-    if records then
+    if saving then
+      saved ← saves r.pc bs exec saved
+    else if records then
       restored ← restores r.pc bs exec restored
     else if transfers then
       sites ← forward r.pc bs exec sites
@@ -528,7 +569,9 @@ def main (args : List String) : IO Unit := do
         count := count + 1
     else
       scan r bs
-  if records then
+  if saving then
+    IO.eprintln s!"regions={seen.size} proposedSaves={saved.size}"
+  else if records then
     IO.eprintln s!"regions={seen.size} proposedRestores={restored.size}"
   else if transfers then
     let paired ← moves sites

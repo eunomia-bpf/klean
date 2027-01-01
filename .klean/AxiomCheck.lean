@@ -121,6 +121,7 @@ import Solver.Binary
 import Solver.Binary.Import
 import Solver.Binary.Move
 import Solver.Binary.Restore
+import Solver.Binary.Save
 import Solver.Certificate.FlowOwnership
 import Solver.Certificate.RipLea
 import Solver.Llvm.Symbolic.Call
@@ -1436,6 +1437,10 @@ open Lean
     ``Solver.Binary.Restore.restore,
     ``Solver.Binary.Restore.execute,
     ``Solver.Binary.Restore.linked,
+    ``Solver.Binary.Save.frame,
+    ``Solver.Binary.Save.readWord,
+    ``Solver.Binary.Save.execute,
+    ``Solver.Binary.Save.linked,
     ``Solver.Binary.Stub.Move.correct,
     ``Solver.Binary.Stub.enters,
     ``Solver.Binary.Stub.trap_frame,

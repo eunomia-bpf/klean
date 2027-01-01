@@ -248,6 +248,16 @@ The sweep reports `dispatch_table.installed_fetch` only when the proposed
 layout fits. It counts repeated slots separately and leaves
 `LinkedBinaryClosed` unchanged.
 
+The nested `dispatch_table.installed_fetch.decode` result records
+`Solver.Certificate.LinkedArray.jointDecode`. For any window within a
+dispatch target or imported function, the exact x86-64 decoder returns
+the same instruction and length, or the same failure, on the installed
+bytes and the corresponding file slice. An unsized import still exposes
+only its entry byte. Splitting the slice into proposed instructions also
+gives the memory binding required by `Solver.Binary.step_iff`. The caller
+must still establish a successful graph lift. This result adds no count
+of decoded instructions or executed calls.
+
 ### Partially installed imports
 
 `Solver.Certificate.LinkedArray.partialFetch` covers every point between

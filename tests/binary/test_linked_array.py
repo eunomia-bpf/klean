@@ -22,11 +22,12 @@ int dispatch(unsigned i) { return i < 3 ? choices[i]() : 0; }
 def check(work):
     src, image = work / "table.c", work / "table"
     src.write_text(SOURCE)
-    cc = ["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2", src]
+    cc = ["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2",
+          "-fcf-protection=branch", src]
     subprocess.run([*cc, "-S", "-emit-llvm", "-o", work / "table.ll"], check=True)
     provider = work / "functions.so"
     subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", "-shared",
-                    "-x", "c", "-", "-o", provider], check=True, text=True,
+                    "-O2", "-fcf-protection=none", "-x", "c", "-", "-o", provider], check=True, text=True,
                    input="int left(void) { return 1; } int right(void) { return 2; }")
     subprocess.run([*cc, "-nostdlib", "-no-pie", "-Wl,-e,dispatch", provider, "-o", image],
                    check=True)
@@ -71,6 +72,7 @@ def check(work):
     fetch = imports["code_fetch"]
     joint = table["installed_fetch"]
     assert joint["theorem"] == "Solver.Certificate.LinkedArray.jointFetch"
+    assert joint["decode"]["theorem"] == "Solver.Certificate.LinkedArray.jointDecode"
     assert joint["tiers"] == table["tiers"]
     assert joint["provider_bias"] == fetch["provider_bias"]
     assert joint["relocation_count"] == len(imports["entries"])
@@ -114,14 +116,21 @@ example (m : X86.Mem) (bias q : X86.Val) :
     code += (
         "def installedMemory (prior : X86.Mem) := install (Solver.EndToEnd.LinkedPointer.store\n"
         "  (joined image Provider.image providerBias) prior) (BitVec.ofNat 64 providerBias) [row1, row0]\n")
+    order = "prior [row1, row0] (List.Perm.swap _ _ [])"
+    memory = "(Solver.EndToEnd.LinkedBlock.mirror (installedMemory prior))"
     for i, target in enumerate(targets):
         size = target["size"]
         _, pos, _ = arrays.pointers.locate(loads, target["addr"], size)
-        receipt = f"(joint.dispatch prior [row1, row0] (List.Perm.swap _ _ []) {i} (by decide +kernel))"
-        pc = (f"(layout arrayObject.addr destinations.length).load "
-              f"(Solver.EndToEnd.LinkedBlock.mirror (installedMemory prior)) {i}")
+        receipt = f"(joint.dispatch {order} {i} (by decide +kernel))"
+        pc = f"(layout arrayObject.addr destinations.length).load {memory} {i}"
         code += (f"example (prior : X86.Mem) : {pc} = {target['addr']} := "
                  f"{receipt}.1.trans (by decide +kernel)\n")
+        # All three slots, including the repeated target, land on ENDBR64.
+        code += (
+            f"example (prior : X86.Mem) : Solver.Binary.decode (fetch {memory} "
+            f"(BitVec.ofNat 64 ({pc}) + 0).toNat 4) = some (.user ⟨.endbr64, 4⟩) :=\n"
+            f"  (decoded.dispatch {order} {i} (by decide +kernel) 0 4 (by decide +kernel)).decode.trans "
+            "(by decide +kernel)\n")
         for off, n in [(0, size), (size - 1, 1)]:
             code += (
                 "example (prior : X86.Mem) :\n"
@@ -142,6 +151,24 @@ example (m : X86.Mem) (bias q : X86.Val) :
         # Read the pointer back and check the endpoints and the distinct function bodies.
         size = row["size"]
         seg, pos, _ = arrays.pointers.locate(library, row["pc"], size)
+        imported = f"decoded.imported {order} row{i} (by simp [bindings]) Provider.seg{seg} match{i}"
+        entry = f"(installedMemory prior).readSize .q {row['site']}"
+        value = {"left": 1, "right": 2}[row["name"]]
+        # A truncated MOV and a MOV with trailing RET both fail exact decoding.
+        for off, n, expected in [
+            (0, 4, "none"), (0, 6, "none"),
+            (0, 5, f"some (.user ⟨.mov .d (.reg .rax) (.imm {value}), 5⟩)"),
+            (5, 1, "some (.user ⟨.ret, 1⟩)"),
+        ]:
+            code += (
+                f"example (prior : X86.Mem) : Solver.Binary.decode (fetch {memory} "
+                f"({entry} + {off}).toNat {n}) = {expected} :=\n"
+                f"  ({imported} {off} {n} (by decide +kernel)).decode.trans (by decide +kernel)\n")
+        chunks = f"[[184, {value}, 0, 0, 0], [195]]"
+        code += (
+            f"example (prior : X86.Mem) : Solver.Binary.Bound "
+            f"(Solver.Binary.layout ({entry} + 0).toNat {chunks}) {memory} :=\n"
+            f"  ({imported} 0 6 (by decide +kernel)).bound {chunks} (by decide +kernel)\n")
         for off, n in [(0, 1), (size - 1, 1), (0, size)]:
             code += (
                 "example (prior : X86.Mem) :\n"
@@ -165,6 +192,11 @@ def initialStore (prior : X86.Mem) :=
 def midway (prior : X86.Mem) :=
   install (initialStore prior) (BitVec.ofNat 64 providerBias) [row1]
 
+example (prior : X86.Mem) :
+    Solver.Binary.decode (fetch (Solver.EndToEnd.LinkedBlock.mirror (midway prior))
+      ((midway prior).readSize .q {bound['site']} + 5).toNat 1) = some (.user ⟨.ret, 1⟩) :=
+  ((jointDecode (stages [row1] [row0] (.swap _ _ [])).1).imported prior [row1] (.refl _)
+    row1 (by simp) Provider.seg{seg} match1 5 1 (by decide +kernel)).decode.trans (by decide +kernel)
 example (prior : X86.Mem) :
     (midway prior).readSize .q {pending['site']} = (initialStore prior).readSize .q {pending['site']} :=
   (stages [row1] [row0] (.swap _ _ [])).2 (initialStore prior) _ row0 (by simp)

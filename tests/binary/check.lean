@@ -1,4 +1,5 @@
 import Solver.Binary.Forward
+import Solver.Certificate.RipLea
 import Lean.Data.Json
 
 open Solver.Binary X86
@@ -34,6 +35,48 @@ example : Direction.accept 16 3 [[0xfd], [0xf3, 0xa4]] = false := by decide +ker
 example : Direction.accept 16 3 [[0xfd], [15, 5]] = false := by decide +kernel
 example : Direction.accept 16 3 [[0xfd], [0xff, 0xe0]] = false := by decide +kernel
 example : Direction.accept 16 2 [[0xfc], [0xc3], [0xfd]] = false := by decide +kernel
+
+section
+open Solver.Certificate.RipLea
+
+-- A backward reference from R9, and both limits of the signed disp32 field.
+example : Verified [0x4c, 0x8d, 0x0d, 0xf8, 0xff, 0xff, 0xff] .r9 0x1000 0xfff :=
+  verified (by decide +kernel)
+example : Verified [0x48, 0x8d, 5, 0, 0, 0, 0x80] .rax 0x80000000 7 :=
+  verified (by decide +kernel)
+example : Verified [0x48, 0x8d, 5, 0xff, 0xff, 0xff, 0x7f] .rax 0 0x80000006 :=
+  verified (by decide +kernel)
+
+-- Fetch a relocated instruction and observe the result on the issuing CPU.
+namespace Slide
+open Solver.Core Solver.Machine.Arch.X86
+
+def base : Platform :=
+  ⟨.x86_64, .sequential, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit, Unit⟩
+
+def bytes : List UInt8 := [0x4c, 0x8d, 0x0d, 0xf8, 0xff, 0xff, 0xff]
+
+def start : MachineState (platform base) :=
+  let a : State := ⟨{ rip := 0x30 }, .user, fun _ => 0, fun _ => 0, 0, false, []⟩
+  ⟨fun _ => ⟨a, (), fun _ => none, ()⟩, fun addr => bytes[addr.toNat - 0x30]?.getD 0,
+    (), fun _ => (), (), (), ()⟩
+
+example : ∃ t, (machine base (fromBytes [⟨0x30, bytes⟩])).step start .tau t ∧
+    ((t.cpus 0).arch : State).isa.regs.get .r9 = 0x2f ∧
+    ((t.cpus 0).arch : State).isa.rip = 0x37 ∧ t.memory = start.memory := by
+  have ok : Verified bytes .r9 0x10 0xf := verified (by decide +kernel)
+  have step := ok.step (p := base) (code := [⟨0x30, bytes⟩]) 0 start 0x20
+    (.head _) (by decide +kernel) rfl rfl
+  exact ⟨_, step, rfl, rfl, rfl⟩
+end Slide
+
+-- Reject zero extension, a different allocation, truncation and extra bytes.
+example : check [0x48, 0x8d, 5, 0, 0, 0, 0x80] .rax 0 0x80000007 = false := by decide +kernel
+example : check [0x4c, 0x8d, 0x0d, 0xf8, 0xff, 0xff, 0xff] .rcx 0x1000 0xfff = false :=
+  by decide +kernel
+example : check [0x48, 0x8d, 5, 0, 0, 0] .rax 0 7 = false := by decide +kernel
+example : check [0x48, 0x8d, 5, 0, 0, 0, 0, 0x90] .rax 0 7 = false := by decide +kernel
+end
 
 -- Width, REX extensions, SIB, RIP-relative and signed fields.
 example : decode [0x4f, 0x8b, 0x54, 0xac, 0xf8] = some (.user

@@ -21,6 +21,7 @@ import Solver.Machine.Interrupt.Shadow
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
 import Solver.Machine.Memory.Progress
+import Solver.Machine.Interrupt.PortTrace
 import Solver.Machine.Memory.Lock
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
@@ -103,6 +104,7 @@ import Solver.EndToEnd.LinkedGraph
 import Solver.EndToEnd.SerialTrace
 import Solver.EndToEnd.TranslatedBlock
 import Solver.EndToEnd.SyscallEntry
+import Solver.EndToEnd.UserCopy
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
@@ -114,6 +116,7 @@ import Solver.Binary
 import Solver.Binary.Import
 import Solver.Binary.Forward
 import Solver.Certificate.FlowOwnership
+import Solver.Certificate.RipLea
 import Solver.Llvm.Symbolic.Call
 open Lean
 
@@ -151,6 +154,10 @@ open Lean
     ``Solver.Isa.Dispatch.Occurrence.barrierReplay,
     ``Solver.Isa.Dispatch.Occurrence.armReplay,
     ``Solver.Machine.Arch.X86.iretq_enter_isa,
+    ``Klean.Isa.IsaDischarge.ripLea,
+    ``Solver.Certificate.RipLea.verified,
+    ``Solver.Certificate.RipLea.Verified.step,
+    ``Solver.Certificate.RipLea.relocated,
     ``Solver.Isa.Wide.Code.roundtrip,
     ``Solver.Isa.Wide.Code.decode_exact,
     ``Solver.Isa.Wide.Code.checked,
@@ -300,6 +307,17 @@ open Lean
     ``Solver.EndToEnd.TranslatedBlock.runs,
     ``Solver.EndToEnd.TranslatedBlock.relocated,
     ``Solver.EndToEnd.TranslatedBlock.replay,
+    ``Solver.EndToEnd.UserCopy.filled,
+    ``Solver.EndToEnd.UserCopy.Safe.init,
+    ``Solver.EndToEnd.UserCopy.Exact.bound,
+    ``Solver.EndToEnd.UserCopy.Exact.complete,
+    ``Solver.EndToEnd.UserCopy.exact_copy,
+    ``Solver.EndToEnd.UserCopy.physical,
+    ``Solver.EndToEnd.UserCopy.iteration,
+    ``Solver.EndToEnd.UserCopy.recovery,
+    ``Solver.EndToEnd.UserCopy.preserved,
+    ``Solver.EndToEnd.UserCopy.verified,
+    ``Solver.EndToEnd.UserCopy.replay,
     ``Solver.EndToEnd.LinkedBlock.Good.shared,
     ``Solver.EndToEnd.LinkedBlock.Closed.interleaved,
     ``Solver.EndToEnd.LinkedBlock.Receipt.interleaved,
@@ -1020,6 +1038,7 @@ open Lean
     ``Klean.Isa.bytesOfWith_succ,
     ``Klean.Isa.bytesOf_head,
     ``Klean.Isa.asmDischarges_of_find,
+    ``Klean.Isa.IsaDischarge.segmentRead,
     ``Klean.Isa.env_discharges_of_find,
     ``Solver.Isa.Jit.patch_frame,
     ``Solver.Isa.Jit.Delta.frame,
@@ -1272,6 +1291,12 @@ open Lean
     ``Solver.EndToEnd.SerialTrace.unique,
     ``Solver.EndToEnd.SerialTrace.transmit,
     ``Solver.EndToEnd.SerialTrace.batch,
+    ``Solver.Machine.Interrupt.PortTrace.retirement,
+    ``Solver.Machine.Interrupt.PortTrace.transfer,
+    ``Solver.Machine.Interrupt.PortTrace.ordered,
+    ``Solver.Machine.Interrupt.PortTrace.satisfied,
+    ``Solver.Machine.Interrupt.PortTrace.install,
+    ``Solver.Machine.Interrupt.PortTrace.verified,
     ``Solver.Certificate.LinkedPort.event,
     ``Solver.Certificate.LinkedPort.exchange_step,
     ``Solver.Certificate.LinkedPort.exchange_effect,

@@ -1,0 +1,4 @@
+# x86-64 relative exception entries with EX_TYPE_UACCESS and no register flags.
+[fixup]
+section = "__ex_table"
+kind = 3

@@ -16,7 +16,7 @@ target=$(mktemp -d)
 usecases/musl/scripts/fetch-and-verify.sh "$target"
 ```
 
-The offline smoke runs the same checkers on 13 freestanding functions
+The offline smoke runs the same checkers on 14 freestanding functions
 in two translation units. Three callers import a byte reader or a byte
 writer. Reading before clearing closes access ordering. Clearing first
 leaves it open. The smoke also checks that the report rejects stale
@@ -24,7 +24,8 @@ identities, missing call targets and extra credit for supporting bodies.
 It checks write exclusion for a byte-swapping read, access ordering for
 a population count between a load and a store, and the rejection of a
 read after a write.
-It includes a missing release, a syscall interface and two byte buffers.
+It includes a missing release, a syscall interface, an FS-relative load
+and two byte buffers.
 A byte copy closes access ordering while retaining a load assumption for
 the defined-store property. The smoke also links nine assembly entries
 as a freestanding executable and a shared object. Changing a loop load
@@ -409,7 +410,7 @@ Aliases do not count as additional definitions.
 | Step bound | 1,843 | 225 | 225 | 225 |
 | Defined shared stores | 1,843 | 42 | 42 | 18 |
 | No read after write | 1,843 | 30 | 30 | 30 |
-| Inline assembly sites (Ubuntu Clang 19.1.7 replay) | 914 | 661 | 34 | 0 |
+| Inline assembly sites | 914 | 749 | 122 | 0 |
 | Fixed buffer bounds | 4 | 4 | 0 | 0 |
 
 Rows overlap. Each SSA property is checked against the emitted function on
@@ -434,8 +435,19 @@ and block-effect contracts. Frame proofs retain binary binding. The pack
 tracks resource classes, so this does not establish lock object identity.
 
 Of the inline sites, 5 empty memory clobbers have no instruction theorem.
-All 914 lack binary binding. Replaying the 914 sites with fixed
-accumulator support leaves 252 `IsaContractDebt` and 1 `ControlFlowLiftingDebt`.
+All 914 lack binary binding. On the same extracted stream, checking
+the 88 `mov %fs:0,$0` loads raised local coverage from 661 to 749 and
+conditional machine coverage from 34 to 122. Comparing the two site
+mappings left 164 `IsaContractDebt` and 1 `ControlFlowLiftingDebt`,
+with no newly unsupported sites.
+
+The canonical load is `movq %fs:0, %rcx` (`64488b0c2500000000`).
+Lean decodes those bytes and proves that the instruction reads a
+quadword at the current FS base into RCX, advances RIP by nine bytes
+and preserves data memory. The compiler's choice of register and the
+corresponding executable bytes remain external. This proof also leaves
+open whether the load returns a valid thread pointer.
+
 The 504 syscall sites use seven input layouts and one instruction encoding.
 The syscall pack identifies the assumed register interface. Separate Lean
 certificates check the number operand against each layout and prove the

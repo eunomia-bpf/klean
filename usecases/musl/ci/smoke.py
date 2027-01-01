@@ -365,7 +365,7 @@ def main():
 "arg:0" = [1, 0, 1]
 ''')
         result = run(build, work, build / "lock", pack)
-        assert result["functions"] == 13
+        assert result["functions"] == 14
         check_scc(work, result)
         assert result["cutpoints"]["StepBound"]["ClosedForProperty"] == 6
         assert result["cutpoints"]["AccessOrder"]["ClosedForProperty"] == 2
@@ -398,14 +398,17 @@ def main():
             if key == "defined_stores":
                 assert gaps["store_count"] == "call or external effect"
         asm = result["assembly"]
-        assert asm["sites"] == asm["MissingBinaryBinding"] == 2
+        assert asm["sites"] == asm["MissingBinaryBinding"] == 3
+        load, = (row for row in rows(work / "asm-index.jsonl") if row["function"] == "thread_word")
+        assert load["category"] == "x86lean" and load["machine_effect"] == load["instruction"] + "Machine"
+        assert asm["machine"]["by_instruction"][load["instruction"]] == 1
         assert asm["contracts"]["syscall"] == {"x86System": 1}
         syscall, = (edge for row in rows(work / "asm-index.jsonl") for edge in row.get("cfg", [])
                     if edge.get("platform") == "syscall")
         assert syscall["number_operand"] == 0 and syscall["number_certificate"]
         assert syscall["register_binding"] == syscall["handler"] == syscall["return_path"] == "external"
-        assert asm["tiers"]["LocallyCertified"] == 2
-        assert asm["tiers"]["ConditionallyMachineVerified"] == 1
+        assert asm["tiers"]["LocallyCertified"] == 3
+        assert asm["tiers"]["ConditionallyMachineVerified"] == 2
         assert asm["tiers"]["ClosedForProperty"] == 0
         print("musl smoke passed")
 

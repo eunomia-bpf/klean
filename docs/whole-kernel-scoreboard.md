@@ -19,7 +19,7 @@ inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | [1 guarded](ssa-counter-return.md) |
+| [Preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 3,402 | 3,402 | [32 guarded](ssa-counter-return.md) |
 | [Defined branch and switch selectors](../solver/Solver/EndToEnd/Dispatch.lean), SSA functions | 16,979 | 1,973 | 1,973 | 297 |
 | [Write exclusion](../solver/Solver/EndToEnd/ReadOnly.lean), SSA functions | 16,979 | 1,545 | 1,545 | 1,545 |
 | [Write exclusion with callee execution](#write-exclusion-through-direct-callees), SSA functions with direct calls | 16,979 | 241 | 241 | 241 |
@@ -36,6 +36,7 @@ inline assembly inventories.
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
+| [STI and HLT wake-up](../solver/Solver/Machine/Interrupt/Shadow.lean), linked adjacent pairs | 1 | 1 | 1 | 1 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
@@ -55,6 +56,11 @@ inline assembly inventories.
   have no explicit actions or declared interface in this pack. The call
   graph replay certifies 2,757 of those functions. The other 13,362
   receive no credit.
+- Of the 645 active certificates, **32** now close on a nonzero,
+  nonwrapping invocation through RET, up from one. Each executes both
+  GS updates. The [replay](ssa-counter-return.md) checks a nonempty
+  domain for each selected path, including 25 walks across more than
+  two SSA blocks. Other data branches remain open.
 - **ConditionallyMachineVerified** requires a theorem on reachable states
   of one machine, with residual assumptions in its premises.
 - **ClosedForProperty** requires transitive implementation, hardware and
@@ -470,8 +476,9 @@ and execution at the transfer destination.
 The [sweep](../solver/isa/shadow.py) found 301 CLI and 375 STI addresses
 in this image. Lean closed 277 CLI and 339 STI windows. Each window
 includes the next instruction. Of the 60 open proposals, 39 lacked a
-single executable file-backed segment and 21 needed other successor
-semantics, including locked operations and halt.
+single executable file-backed segment, 20 needed other successor
+semantics, including locked operations, and one is followed by HLT and
+has the separate receipt below.
 
 GNU objdump proposes boundaries. The kernel checks the full ELF literal
 with `Binary.Artifact`, checks the executable mapping and both fetches,
@@ -492,6 +499,19 @@ This property uses link-time addresses and local ISA data. It does not
 establish instruction reachability from boot, data coherence, successful
 retirement on hardware, fault handling, runtime text patching, eventual
 delivery or software preemption balance. It gives no source-site credit.
+
+### Wake-up across linked STI and HLT
+
+The same sweep lists adjacent `fb f4` bytes separately. Its one pair is at
+`0xffffffff81300be4`. The kernel checks both bytes against the load map.
+Each theorem starts a running CPU in kernel mode with IF clear and an empty
+local service stack, and assumes that the raised request wins arbitration.
+There is a run which issues STI, raises the request, issues HLT, sleeps and
+delivers the request, saving the address after HLT. After STI, every finite
+sequence of controller steps leaves that CPU unchanged and keeps a pending
+request routed only to it. This sequence does not include memory events.
+The receipt covers no handler, eventual delivery, reachability from boot,
+NMI or virtualization.
 
 ### Defined branch and switch selectors
 
@@ -514,8 +534,8 @@ each instruction and every outgoing edge, including back edges, against
 the emitted function. An overwrite drops the old fact unless the new
 value is proved concrete. The sweep skips bodies with inline assembly,
 unsupported transfers or unresolved aggregate offsets. It gives no credit for
-branches whose selectors depend on unproved results such as an external
-return value or a loop-carried phi.
+branches whose selectors depend on an intrinsic without a scalar evaluator. Selectors that depend on a callee's result are conditional
+on [the call-result contract](#selectors-over-callee-results).
 
 `View.frameLift_sound` lifts the register invariant to the selected CPU.
 For 1,676 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
@@ -597,6 +617,39 @@ proposed. Checked arithmetic is an instruction rather than a call here.
 To check the proposals from the emitted function to the kernel, run
 `python3 tests/extractor/test_dispatch_sweep.py` after `lake build`.
 
+#### Selectors through phis
+
+A certificate lists, per block, the phi results it relies on. Every edge into
+the block, back edges included, must give each of them a definite input, and
+the entry block may list none.
+[Dispatch.verifiedJoins](../solver/Solver/EndToEnd/Dispatch.lean) and its
+returning and call-result forms carry this through execution. An `unreachable`
+terminator has no selector, so its block is admitted. Reaching it is outside
+this property.
+
+A replay over the emitted functions of the minimal build had the kernel accept
+4,159 selector proposals with no failed batch, up from 3,569. The closed count
+rose from 298 to 332. As below, this replay skipped the inventory identity
+check, so the tables here keep their earlier counts.
+
+#### Selectors over callee results
+
+[Dispatch.verifiedDefinedCalls](../solver/Solver/EndToEnd/Dispatch.lean)
+covers selectors computed from the result of a direct or indirect call to a
+function that is not an LLVM intrinsic. The returning machine accepts any
+register state on return, so no contract over it can promise a word. The
+theorem instead takes any machine whose steps refine the returning machine and
+asks for `ContractSatisfied` on two guarantees: a return into a named result
+leaves a word there, and, where needed, loads do too. `answering_answers` and
+`answering_returns` show that the call premise holds on the restricted machine
+and that a pending call can still return there. Every such certificate is
+conditional. It does not show that any callee in this build meets the premise.
+
+A replay over the emitted functions of the minimal build had the kernel accept
+3,569 selector proposals with no failed batch. Of these, 1,580 rest on the
+call premise, 813 of them also on the load premise. The closed count is 298.
+The replay skipped the inventory identity check of the full sweep, so the
+tables here keep their earlier counts.
 ### Write exclusion through direct callees
 
 [CallGraph.ReadOnly.verified](../solver/Solver/CallGraph/ReadOnly.lean)
@@ -734,17 +787,30 @@ mark in its own CPU steps. Calls can change memory and return poison.
 Callee writes, selector safety, termination and linked execution are
 outside this property.
 
-A store-only replay of the minimal build at `a298668a` with this change
-checked all 16,979 function identities from 773 units. Of 8,113 functions
-containing a store, 574 passed with no residual premises, including 96
-with cyclic control flow and 454 with external calls. These sets overlap.
-The original register search on the same inputs certified 221 functions,
-89 without a load premise. All 89 identities appear in the new set.
-The two entry contracts differ, so keep these rows separate.
+The search treats inline assembly and intrinsics without a result
+rule as calls. A reply can change the result register. Values saved
+in other SSA registers survive. A store of the reply itself requires
+evidence of definedness. The property excludes writes inside assembly
+and intrinsics, including memory copies and fills. The sweep still
+rejects intrinsic range attributes, unsupported lowering and units
+with `returns_twice`.
+
+A store-only replay compared both searches on 773 freshly extracted
+units of the minimal build. The search at `ae5b2b78` closed 574 of
+the 8,113 functions containing a store. All 574 proofs replayed with
+the same cuts. Of the 921 additions, the old search excluded 228 for
+inline assembly, 490 for intrinsics and 203 for both. Of the 431
+functions with assembly, 393 had a nonblank template. These counts
+give no credit for the instructions inside those templates.
 
 | Emitted SSA functions | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| Minimal build, caller store payloads | 16,979 | 574 | 574 | 574 |
+| Minimal build, caller store payloads | 16,979 | 1,495 | 1,495 | 1,495 |
+
+The earlier replay at `a298668a` included 96 cyclic functions and 454
+with external calls among its 574 proofs. It covered all 89 functions
+closed by the register search under a different entry contract.
+Keep the two counts separate.
 
 The Linux and musl sweeps record `defined_stores.reduced_product` and
 `reduced-stores.jsonl`. The standalone `klean-solve flow --reduced-product`

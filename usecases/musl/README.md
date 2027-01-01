@@ -105,8 +105,10 @@ without that executable lookahead stay open.
 ```
 
 The forward worklist intersects definite words and unions possible
-prior writes at joins and back edges. Lean checks the emitted block
-facts and the edge budgets. The budget proof recovers missing credit
+prior writes at joins and back edges. For selectors that lose facts
+at joins, it retries with the [edge interval checker](../../tests/summary/README.md).
+That checker reads phi inputs from a common predecessor snapshot.
+Lean checks the emitted facts and edge budgets. The budget proof recovers missing credit
 from the current control state and combines the bound with a satisfied
 contract for that same invocation. Ordinary external calls, loads
 needed for selector definedness and unproved phi results earn no

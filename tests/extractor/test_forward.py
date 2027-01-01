@@ -22,6 +22,24 @@ entry:
 
 
 class Forward(unittest.TestCase):
+    def test_phi_retry(self):
+        body = """
+  br label %head
+head:
+  %i = phi i8 [ 0, %entry ], [ %inc, %body ]
+  %again = icmp ult i8 %i, 31
+  br i1 %again, label %body, label %exit
+body:
+  %inc = add nuw i8 %i, 1
+  br label %head
+exit:
+  ret void"""
+        plans = forward.search(function(body))
+        self.assertIn("cuts", plans["Dispatch"])
+        self.assertNotIn("StepBound", plans)
+        bad = body.replace("%inc, %body", "poison, %body")
+        self.assertNotIn("Dispatch", forward.search(function(bad)))
+
     def test_back_edge_changes_order(self):
         body = """
   br label %loop

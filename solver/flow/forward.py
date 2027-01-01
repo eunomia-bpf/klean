@@ -7,6 +7,7 @@ import json
 import re
 
 import cache
+import reduced_product
 from summary import extract
 
 TERMS = {"br", "cbr", "switch", "ret", "unreachable"}
@@ -164,6 +165,9 @@ def statement(i, fn, key, plan):
     ns = "Solver.EndToEnd." + key
     prop, proof, args = "Verified", "verified", ""
     if key == "Dispatch":
+        if isinstance(plan, dict):
+            return (f"theorem cert_{i} : {ns}.Verified {fn} false := "
+                    f"Klean.Llvm.Reduced.verified (cs := {plan['cuts']}) (by decide +kernel)\n")
         args, proof = " false", f"verified (facts := {pairs(plan)})"
     elif key == "DefinedStores":
         args = f" {{ keys := {json.dumps(plan)}, loads := false }}"
@@ -175,11 +179,23 @@ def statement(i, fn, key, plan):
     return f"theorem cert_{i} : {ns}.{prop} {fn}{args} := {ns}.{proof} (by decide +kernel)\n"
 
 
+def search(fn):
+    plans = solve(fn)
+    # A join can lose the predecessor required to interpret a parallel
+    # phi copy. Retry those selectors with per-edge word intervals.
+    if "Dispatch" not in plans and any(
+            body and body[-1]["op"] in ("cbr", "switch") for _, body in fn["blocks"]):
+        cuts = reduced_product.infer(fn)
+        if cuts is not None:
+            plans["Dispatch"] = {"cuts": reduced_product.certificate(cuts)}
+    return plans
+
+
 def candidates(work, build, counts):
     for unit, path in cache.inputs(work, build):
         for fn in extract.iter_functions(path.read_text()):
             counts["total"] += 1
-            if not (plans := solve(fn)):
+            if not (plans := search(fn)):
                 continue
             stream = StringIO()
             extract.emit_lean_fn(stream, fn)
@@ -203,7 +219,7 @@ def replay(work, build, output):
         raise ValueError("use a .json report path")
     with receipts.open("w") as stream:
         for batch in cache.shards(candidates(work, build, counts), 32):
-            code = ["import Solver.Certificate.Cutpoint\nopen Klean.Llvm\nset_option maxRecDepth 100000\n"]
+            code = ["import Solver.Certificate.Cutpoint\n", reduced_product.HEADER]
             n = 0
             for i, (definition, row) in enumerate(batch):
                 code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")

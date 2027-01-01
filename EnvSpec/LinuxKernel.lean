@@ -4,7 +4,7 @@ Generic helpers for the Linux-kernel contract pack.
 
 The pack's symbol names and prose live in a declarative manifest
 (`usecases/linux/packs/envspec-linux-kernel.manifest`), not in Lean source.
-Use `EnvSpec.loadLibrary` to parse that manifest into a `Library`.
+Use `Klean.Frontend.Contracts.loadLibrary` to parse that manifest into a `Library`.
 -/
 namespace EnvSpec
 namespace LinuxKernel

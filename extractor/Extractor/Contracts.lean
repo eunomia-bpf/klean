@@ -78,19 +78,30 @@ def select (names : List String)
   return packs.reverse
 
 /-- Like `select`, but a name not among the built-in `available` libraries is
-first resolved from a declarative manifest `envspec-<name>.manifest` under
-`packDir`. A missing manifest leaves the name unknown, so `select` still
-rejects it; a present but malformed manifest is an error. -/
-def selectWithManifests (names : List String) (packDir : System.FilePath)
+first resolved from a declarative manifest `envspec-<name>.manifest`. The
+manifest is looked up directly under `usecasesDir` (when a pack directory is
+passed) and otherwise discovered as
+`<usecasesDir>/<target>/packs/envspec-<name>.manifest` for each subdirectory
+`<target>` of `usecasesDir`, in sorted order. A missing manifest leaves the
+name unknown, so `select` still rejects it; a present but malformed manifest
+is an error. -/
+def selectWithManifests (names : List String) (usecasesDir : System.FilePath)
     (available : List Library := [Posix.lib]) : IO (Except String (List Library)) := do
   let mut libs := available
   for name in names do
     if libs.any (·.name == name) then continue
-    let path := packDir / s!"envspec-{name}.manifest"
-    if !(← path.pathExists) then continue
-    match ← loadLibrary path.toString with
-    | .ok lib => libs := libs ++ [lib]
-    | .error msg => return .error msg
+    let fileName := s!"envspec-{name}.manifest"
+    let entries : Array IO.FS.DirEntry ← try usecasesDir.readDir catch _ => pure #[]
+    let mut candidates := [usecasesDir / fileName]
+    for entry in (entries.map (fun e => e.path.fileName)).filterMap id |>.qsort (· < ·) do
+      candidates := candidates ++ [usecasesDir / entry / "packs" / fileName]
+    let mut found : Option Library := none
+    for path in candidates do
+      if !(← path.pathExists) then continue
+      match ← loadLibrary path.toString with
+      | .ok lib => found := some lib; break
+      | .error msg => return .error msg
+    if let some lib := found then libs := libs ++ [lib]
   pure (select names libs)
 
 /-- Keep the contract's own provenance. Matching a name supplies no evidence

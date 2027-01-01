@@ -260,7 +260,7 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
     return 1
   let kroot ← IO.FS.realPath (← kleanRoot root)
   let packs ← match ← Frontend.Contracts.selectWithManifests cfg.envPacks
-      (kroot / "usecases" / "linux" / "packs") with
+      (kroot / "usecases") with
     | .ok packs => pure packs
     | .error msg =>
       IO.eprintln s!"verify: {msg}"

@@ -46,6 +46,19 @@ run_cmd do
   unless kernel.contracts.length == 7 do throwError s!"repository manifest: expected 7 contracts, got {kernel.contracts.length}"
   let _ ← expectOk "repository manifest selection" (select [kernel.name] [kernel])
 
+  -- Discovery from the `usecases` root resolves the kernel pack by name,
+  -- and still rejects unknown packs.
+  let discovered ← match ← selectWithManifests ["linux-kernel"] "usecases" with
+    | .ok packs => pure packs
+    | .error e => throwError s!"usecases discovery: {e}"
+  unless discovered.length == 1 && (discovered.head?.map (·.name) == some "linux-kernel") do
+    throwError "usecases discovery: wrong packs"
+  match ← selectWithManifests ["no-such-pack"] "usecases" with
+  | .error e =>
+      unless e.contains "unknown env_packs entry 'no-such-pack'" do
+        throwError s!"usecases discovery unknown: {e}"
+  | .ok _ => throwError "usecases discovery unknown: expected error, got success"
+
   -- (b) Provenance is exact: a bare `assumed:` and a value with an
   -- embedded ` = ` are rejected, while a reason containing ` = ` is
   -- preserved verbatim.

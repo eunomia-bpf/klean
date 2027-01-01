@@ -1,4 +1,5 @@
 import Solver.EndToEnd.WritePath
+import Solver.EndToEnd.PostedReturn
 
 namespace WritePathCheck
 open Solver.Core Solver.Machine Solver.Machine.Privilege Solver.EndToEnd Solver.EndToEnd.WritePath
@@ -170,20 +171,23 @@ example : ¬ SameBufferMapping hole (fun _ => none) (TranslatedBlock.tlb exitSta
   revert bad
   decide +kernel
 
+private theorem holeSeparate : Separate hole (fun _ => none) priv :=
+  fun v pa ok => separate v pa (Bool.and_eq_true_iff.mp ok).1
+
+private theorem shortBounds : CopyBounds priv caller dst :=
+  ⟨buffers.srcFit, buffers.dstFit, buffers.owned, buffers.distinct⟩
+
+private theorem shortVerified : UserCopy.Verified site initial.memory :=
+  UserCopy.verified (by rfl) (by decide +kernel) (by decide)
+
 example (cfg : Arch.X86.Config) :
     UserCopy.Recovery site.pc site.target 0x1000 ∧
     (∃ tr, Steps (Memory.semantics base .sc) initial tr { initial with memory := short.ram } ∧
       tr.length = 12) ∧
     ∃ u, (SyscallEntry.returnMachine base hole cfg 0).step exitState (.vis (.syscallReturn 0)) u ∧
       prefixBytes hole (TranslatedBlock.tlb u 0) u.memory (u.cpus 0).arch 6 = some (data.take 6) := by
-  have sep : Separate hole (fun _ => none) priv :=
-    fun v pa ok => separate v pa (Bool.and_eq_true_iff.mp ok).1
-  have bounds : CopyBounds priv caller dst :=
-    ⟨buffers.srcFit, buffers.dstFit, buffers.owned, buffers.distinct⟩
-  have verified : UserCopy.Verified site initial.memory :=
-    UserCopy.verified (by rfl) (by decide +kernel) (by decide)
   obtain ⟨_, _, recover, tr, bs, path, len, read, _, returned⟩ :=
-    copy_return (p := base) initial 0 verified sep bounds
+    copy_return (p := base) initial 0 shortVerified holeSeparate shortBounds
       (by unfold UserCopy.Protected; decide +kernel)
       (by unfold UserCopy.Protected; decide +kernel)
   have saved : Saved caller (exitState.cpus 0).arch := fun _ _ => rfl
@@ -205,5 +209,57 @@ example : ¬ SamePrefixMapping hole (fun _ => none) inside caller short.done := 
   have same := h.read initial.memory
   revert same
   decide +kernel
+
+-- The copy faults after six bytes, but the sender stops after completing
+-- two writes. Split both completions across capture boundaries.
+private def ports : PolledOutput.Config := ⟨.pio 5 6, 2⟩
+private def ready : Label := .vis (.portIn 0 6 1 2)
+private def pending : List Trace :=
+  [[ready, .vis (.portOut 0 5 1 104)], [.tau, ready], [.vis (.portOut 0 5 1 101)]]
+private def chunks := pending ++ [[.tau]]
+
+example : PostedCopy.check ports 0 0 dst short pending = none := by decide +kernel
+
+private def reported : LinkedBlock.State base :=
+  { exitState with cpus := fun i =>
+    let c := exitState.cpus i
+    { c with arch := { c.arch with isa := { c.arch.isa with regs := c.arch.isa.regs.set .rax 2 } } } }
+
+example (cfg : Arch.X86.Config) (z : DMA.State base (ports.registerBank true).spec)
+    (same : z.memory = short.ram) (empty : z.bus 0 = []) :
+    UserCopy.Recovery site.pc site.target 0x1000 ∧
+    (∃ t, Steps (DMA.machine base (ports.registerBank true).spec) z chunks.flatten t ∧
+      t.bus 0 = [] ∧ t.memory = short.ram ∧
+      t.devices 0 = (data.take 2).foldl (PolledOutput.applyByte ports) (z.devices 0)) ∧
+    ∃ u, (SyscallEntry.returnMachine base hole cfg 0).step reported (.vis (.syscallReturn 0)) u ∧
+      ((u.cpus 0).arch.isa.regs.get .rax).toNat = 2 ∧
+      prefixBytes hole (TranslatedBlock.tlb u 0) u.memory (u.cpus 0).arch
+        ((u.cpus 0).arch.isa.regs.get .rax).toNat = some (data.take 2) := by
+  have alias : CopyOut.Alias dst.table dst.permit dst.cache dst.base dst short.done := by
+    refine ⟨by decide +kernel, fun j _ b hit => ⟨?_, rfl⟩⟩
+    simpa [UserCopy.Window.resolve, UserCopy.Window.va, dst, guard] using hit
+  obtain ⟨_, recover, _, _, _, t, run, drained, ram, bank, leave⟩ :=
+    PostedReturn.execute initial 0 shortVerified holeSeparate shortBounds
+      (by unfold UserCopy.Protected; decide +kernel)
+      (by unfold UserCopy.Protected; decide +kernel)
+      ports 0 (by decide +kernel) dst chunks [108, 108, 111, 32] alias
+      (by decide +kernel) z same empty
+  have saved : Saved caller (reported.cpus 0).arch := by
+    intro r h
+    cases r <;> first | rfl | contradiction
+  have isolated : Separate hole (TranslatedBlock.tlb reported 0) priv := by
+    intro v pa ok hit
+    rcases hit with walk | cached
+    · exact holeSeparate v pa ok (.inl walk)
+    change (if v.addr = 0x1001 then some 0x502 else none) = some pa at cached
+    split at cached
+    · cases cached; decide +kernel
+    · cases cached
+  obtain ⟨u, step, _, _, amount, _, read⟩ :=
+    leave cfg reported ram.symm saved (by decide +kernel) rfl rfl rfl (by decide +kernel)
+      0x800 0x8fa (by unfold TranslatedBlock.Maps; decide +kernel) (by decide +kernel)
+      (by unfold TranslatedBlock.Maps; decide +kernel) isolated
+      (by unfold SamePrefixMapping; decide +kernel)
+  exact ⟨recover _ (by decide +kernel), ⟨t, run, drained, ram, bank⟩, u, step, amount, read⟩
 
 end WritePathCheck

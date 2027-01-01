@@ -218,9 +218,6 @@ def replay(elf, work, *, ports_only=False):
             raw = b"".join(parts)
             key = pc, checked[pc, len(raw)].pop(0)
             if kind == "writes":
-                # Store proofs cover whole symbols only.
-                if key[1] != len(raw):
-                    continue
                 if proposals[key] != parts or key in writes:
                     raise ValueError("inconsistent store proposal")
                 writes[key] = detail, chunks
@@ -300,7 +297,8 @@ def replay_writes(elf, work, ranges, candidates):
               "noncomputable section", "set_option maxHeartbeats 0",
               "set_option maxRecDepth 8192", *header, sep="\n", file=out)
         for key, (stores, chunks) in candidates.items():
-            pc, size = key
+            pc, extent = key
+            size = sum(map(len, chunks))
             text = pointers.locate(loads, pc, size)
             if not text or not text[2] & 1 or key not in symbols:
                 continue
@@ -308,11 +306,12 @@ def replay_writes(elf, work, ranges, candidates):
             table, slot = symbols[key]
             name = f"writes{len(rows)}"
             print(f"theorem {name} : Receipt binary image ⟨{table}, {slot}, {pc}, "
-                  f"{chunks}, {stores}⟩ := replay parsed ok{segment} mem{segment} "
+                  f"{chunks}, {stores}, {extent}⟩ := replay parsed ok{segment} mem{segment} "
                   "(by decide +kernel)", file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "store audit failed"', file=out)
-            rows.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]),
+            prefix = dict(extent=extent) if size < extent else {}
+            rows.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]), **prefix,
                              table=table, symbol=slot, offset=off, widths=list(map(len, chunks)),
                              stores=stores, bytes=raw[off:off+size].hex(), theorem=name, residual=[]))
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],

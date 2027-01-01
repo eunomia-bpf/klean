@@ -111,7 +111,8 @@ structure Returned (l : Layout) (a z : State) : Prop where
   zero : z.isa.regs.get .rax = 0
   regs : ∀ r, l.tmp ≠ r → GPR.rax ≠ r → GPR.rsp ≠ r → z.isa.regs.get r = a.isa.regs.get r
 
-private theorem preserved (m : Mem) (sp base off v : Val)
+/-- A disjoint word store preserves all eight bytes read at the protected address. -/
+theorem preserved (m : Mem) (sp base off v : Val)
     (safe : Separate sp (base + off)) :
     (m.writeSize .q (base + off) v).readSize .q sp = m.readSize .q sp := by
   apply Mem.readN_congr

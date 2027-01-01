@@ -14,7 +14,8 @@ that restores the caller's registers and binds the actual scalar result.
 It overlaps defined_stores, which permits an arbitrary resumed register file.
 The projected graph retains binding premises. The read_only and step_bound replays
 check emitted SSA bodies with symbolic imports, including every member
-of each immutable dispatch table. The separate --linked mode checks call
+of each immutable dispatch table. Step replay also bounds saved SSA
+continuations at every reachable state. The separate --linked mode checks call
 sites in the loaded ELF at link addresses, without any SSA assumptions.
 Cached proposals are checked again on every hit.
 """
@@ -74,7 +75,9 @@ def ssa_body(fn, layout, edges):
         scaled = dict(ins, steps=[steps[1]], stride_bytes=shape["size_bits"] // 8)
         if not offset:
             return [scaled]
-        tmp = "%table." + ins["result"][1:]
+        # A quote in the middle of an unquoted name truncates its use.
+        name = ins["result"][1:]
+        tmp = "%table." + (extract.lean_symbol(name) if name.startswith('"') else name)
         while tmp in names:
             tmp += "."
         names.add(tmp)
@@ -94,7 +97,7 @@ def ssa_body(fn, layout, edges):
         term = block[-1]
         extra = term["op"] == "switch" and term["v"].startswith("%") and int(term["ty"][1:]) < 64
         cfg.append((label, len(block) + int(extra), sorted(edges(term))))
-    return definition, cfg
+    return (definition, cfg), fn
 
 
 def tarjan(graph):
@@ -194,10 +197,13 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
                 imports.append(site)
         if internal:
             row["direct"] = sorted(set(row["direct"]) | {"result"})
-        row.update(sites=imports, scalar_sites=internal, body=ssa_body(fn, layout, forward.edges))
+        body, lowered = ssa_body(fn, layout, forward.edges) or (None, None)
+        row.update(sites=imports, scalar_sites=internal, body=body)
 
-        if memory and row["body"]:
-            row["memory"] = memory_input(fn, row)
+        if memory and body:
+            # Imports use original instruction indices. A split table GEP
+            # needs both bindings from the function given to the emitter.
+            row["memory"] = memory_input(fn, row, lowered)
 
     yield from scan_functions(unit, text, extract.iter_functions(text), owned, rules, ambiguous,
                               prepare=prepare, table_imports=table_imports)
@@ -351,7 +357,8 @@ def infer(rows, graph, version, db):
     hits = 0
     for rank, members in enumerate(tarjan(graph)):
         inside = set(members)
-        deps = sorted({rows[j]["rank"] for i in members for j in graph[i] if j not in inside})
+        outgoing = {j for i in members for j in graph[i] if j not in inside}
+        deps = sorted({rows[j]["rank"] for j in outgoing})
         key = digest([version, [rows[i] for i in members], [components[d]["key"] for d in deps]])
         cached = db.execute("SELECT effects FROM summaries WHERE id=?", (key,)).fetchone()
         if cached:
@@ -366,8 +373,12 @@ def infer(rows, graph, version, db):
             for d in deps:
                 joined.update(components[d]["effects"])
             effects = sorted(joined)
+        # Keep rank as the JSON component index. Lean only needs an order,
+        # so use the longest outgoing chain in edges as its row rank.
+        # This bounds saved calls only where Budget checks strict descent.
+        height = max((rows[j]["component_height"] + 1 for j in outgoing), default=0)
         for i in members:
-            rows[i].update(rank=rank, effects=effects)
+            rows[i].update(rank=rank, component_height=height, effects=effects)
         components.append(dict(members=members, dependencies=deps, effects=effects, key=key,
                                recursive=len(members) > 1 or members[0] in graph[members[0]]))
     return components, hits
@@ -386,17 +397,15 @@ class MemoryInput:
     returns: list
 
 
-def memory_input(fn, row):
+def memory_input(fn, row, lowered):
     """Retain the order of accesses and imports, including across joins."""
     import forward
-    from reduced_product import TOTAL_INTRINSIC
 
     if "Val.undef" in row["body"][0]:
         return None
     sites = {(s["block"], s["index"]): n for n, s in enumerate(row["sites"])}
     events, direct, stores, returns = {}, set(), [], []
-    definitions, results = [], {}
-    scalar_ops = forward.BINARY | forward.CAST | {"select", "freeze"}
+    results = {}
     for b, (label, block) in enumerate(fn["blocks"]):
         events[label] = []
         for i, ins in enumerate(block):
@@ -412,9 +421,7 @@ def memory_input(fn, row):
                     results[sites[b, i]] = ins["result"]
             elif ins["op"] == "ret" and ins["v"] is not None:
                 returns.append(ins["v"])
-            elif ins.get("result") and (ins["op"] in scalar_ops or
-                    (forward.intrinsic(ins) and TOTAL_INTRINSIC.fullmatch(ins["callee"]))):
-                definitions.append(ins)
+    definitions = forward.store_definitions(lowered)
     leaves = forward.solve(fn) if not sites and "store" in direct else {}
     params = {v for v in fn["pnames"] if v.startswith("%")}
     return MemoryInput(events, direct, all(forward.known(set(), v) for v in stores), leaves,
@@ -438,21 +445,7 @@ def payload_group(rows, members, inputs, checked, footprint):
                 if all(j in words or (j in checked and checked[j]["word_candidate"])
                        for j in rows[i]["sites"][n]["targets"]):
                     keys.add(name)
-            # Definitions need not be in dominance order in the input.
-            while True:
-                size = len(keys)
-                for ins in facts.definitions:
-                    if ins["result"] in keys:
-                        continue
-                    if ins["op"] == "call":
-                        # Only word-preserving internal calls enter definitions.
-                        defined = all(forward.known(keys, arg) for arg in ins["args"])
-                    else:
-                        defined = forward.produces(keys, ins)
-                    if defined:
-                        keys.add(ins["result"])
-                if len(keys) == size:
-                    break
+            keys = forward.store_sources(keys, facts.definitions)
             if not all(forward.known(keys, v) for v in facts.stores):
                 return {}
             group[i] = dict(marked=[], sources=sorted(v[1:] for v in keys), footprint=sorted(footprint),
@@ -665,14 +658,11 @@ def coverage(rows, components, indices, uses, plans=None):
     for _, site in uses:
         site[key + "_discharged"] = True
     before = sum(baseline(rows[i], key) for i in indices)
-    depth = {}
-    for rank, component in enumerate(components):
-        if component["members"][0] in closed:
-            depth[rank] = 1 + max((depth[d] for d in component["dependencies"]), default=0)
     for i in indices:
         rows[i][key] = dict(residual=[], baseline=baseline(rows[i], key))
         if plans is not None:
-            rows[i][key].update(ranks=plans[i][0], limit=plans[i][1])
+            rows[i][key].update(ranks=plans[i][0], limit=plans[i][1],
+                                saved_continuations=rows[i]["component_height"])
     return dict(property=title + " on emitted SSA with symbolic imports",
                 machine="Solver.CallGraph.ReadOnly.machine", theorem=f"Solver.CallGraph.{ns}.verified",
                 before=dict(ClosedForProperty=before, discharged_sites=0),
@@ -682,7 +672,8 @@ def coverage(rows, components, indices, uses, plans=None):
                            sites_in_closed_callers=sum(i in closed for i, _ in uses),
                            callers_with_imports=sum(bool(rows[i]["sites"]) for i in indices),
                            indirect_in_closed_callers=sum(i in closed and s["indirect"] for i, s in uses),
-                           longest_component_chain=max(depth.values(), default=0),
+                           longest_component_chain=max((rows[i]["component_height"] + 1
+                                                        for i in indices), default=0),
                            recursive_components=sum(c["recursive"] and c["members"][0] in closed
                                                     for c in components)))
 
@@ -766,6 +757,9 @@ def render_property(rows, indices, uses, plans=None, *, memory=None):
     lines.extend([f"def program : {ty} := {program}", *proofs,
                   f"theorem closed : {claim} program := {term}"])
     audits = ["``closed"]
+    if ns == "Budget":
+        lines.append(f"theorem depth : Budget.DepthVerified graph program := Budget.depthVerified {proof}")
+        audits.append("``depth")
     for offset in range(0, len(uses), 64):
         entries = ", ".join(f'⟨{i}, {s["initial"]}⟩' for i, s in uses[offset:offset+64])
         lines.append(f"def uses{offset} : List ReadOnly.Use := [{entries}]\n"
@@ -1086,7 +1080,7 @@ def render(rows):
         # The checker uses site membership, so repeated identical effects
         # need only one witness. The JSON inventory keeps every occurrence.
         sites = ", ".join(dict.fromkeys(map(call, row["sites"])))
-        return (f'⟨0x{row["implementation"]}, {row["rank"]}, {row["abi_id"]}, {effects(row["direct"])}, '
+        return (f'⟨0x{row["implementation"]}, {row["component_height"]}, {row["abi_id"]}, {effects(row["direct"])}, '
                 f'[{sites}], {effects(row["effects"])}⟩')
 
     def tree(lo, hi):
@@ -1367,6 +1361,7 @@ def main():
     elif not args.propose_only:
         stats["read_only"] = coverage(rows, components, indices, uses)
         stats["step_bound"] = coverage(rows, components, plans, bounded_uses, plans)
+        stats["step_bound"]["depth_theorem"] = "Solver.CallGraph.Budget.depthVerified"
     if args.json:
         write_report(args, stats, version, components, rows)
     print(json.dumps(stats))

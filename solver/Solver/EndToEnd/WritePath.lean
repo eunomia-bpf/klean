@@ -154,19 +154,6 @@ theorem unchanged {space : Privilege.Space} {entries : Tlb} {priv : Region} {a :
   rw [outside] at supervisor
   contradiction
 
-/-- The copy itself witnesses readability up to its stopping point. -/
-private theorem completed_prefix {space : Privilege.Space} {entries : Tlb} {a : State}
-    {dst : UserCopy.Window} {m : PhysicalMemory} {r : UserCopy.Result}
-    (ok : UserCopy.Exact (request space entries a dst) m (count a) r) :
-    ∃ bs, prefixBytes space entries m a r.done = some bs ∧ bs.length = r.done := by
-  obtain ⟨bs, read, size⟩ := CopyOut.mapM_total
-    (f := fun j => ((request space entries a dst).src.resolve j).map m)
-    (l := List.range r.done) fun j hj => by
-      obtain ⟨_, _, hit, _⟩ := ok.copied j (List.mem_range.mp hj)
-      simp [hit]
-  exact ⟨bs, (prefix_source_eq space entries m a dst r.done).symm.trans read,
-    size.trans (List.length_range ..)⟩
-
 theorem buffer_trap (space : Privilege.Space) (entries : Tlb) (m : PhysicalMemory) (a : State) :
     buffer space entries m (syscall a) = buffer space entries m a := by
   have keep : (syscall a).isa.regs.get .rsi = a.isa.regs.get .rsi ∧
@@ -205,10 +192,9 @@ theorem sent {site : UserCopy.Site} {pc pa : Nat} {space : Privilege.Space} {ent
   have fit : count a < 2^64 := (a.isa.regs.get .rdx).isLt
   have disjoint := safe sep b.toCopyBounds
   have ok := UserCopy.exact_copy _ m _ disjoint
-  obtain ⟨bs, before, size⟩ := completed_prefix ok
-  rw [(ok.complete b.mapped).2] at before size
-  change buffer space entries m a = some bs at before
-  have source := (source_eq space entries m a dst).trans before
+  obtain ⟨bs, source, size⟩ := CopyOut.completed_prefix ok
+  rw [(ok.complete b.mapped).2] at source size
+  have before := (source_eq space entries m a dst).symm.trans source
   have same : buffer space entries
       (UserCopy.run (request space entries a dst) m (count a)).ram a = some bs := by
     rw [← before]
@@ -254,6 +240,28 @@ theorem trapped (a : State) : count (syscall a) = count a ∧
 
 variable {p : Platform} {i : CpuId} {space : Privilege.Space} {priv : Region} {site : UserCopy.Site}
   {pc pa : Nat} {dst : UserCopy.Window}
+
+private theorem mapM_take {α β : Type} {f : α → Option β} {xs : List α} {ys : List β}
+    (read : xs.mapM f = some ys) (k : Nat) :
+    (xs.take k).mapM f = some (ys.take k) := by
+  induction xs generalizing ys k with
+  | nil => simp [List.mapM_nil] at read; subst ys; simp
+  | cons x xs ih =>
+    cases hx : f x <;> cases ht : xs.mapM f <;>
+      simp [List.mapM_cons, hx, ht] at read
+    subst ys
+    cases k with
+    | zero => rfl
+    | succ k => simp [List.mapM_cons, hx, ih ht k]
+
+/-- Reading fewer bytes through the returned translations gives the
+corresponding initial segment, even if the full request would fault. -/
+theorem prefix_take {space : Privilege.Space} {entries : Tlb} {m : PhysicalMemory}
+    {a : Arch.X86.State} {n k : Nat} {bs : List UInt8}
+    (read : prefixBytes space entries m a n = some bs) (le : k ≤ n) :
+    prefixBytes space entries m a k = some (bs.take k) := by
+  unfold prefixBytes at *
+  simpa only [List.take_range, Nat.min_eq_left le] using mapM_take read k
 
 /-- SYSRET retains the handler's cache and restores the buffer registers.
 Read with the actual returned CPU state, even if the handler warmed the cache. -/
@@ -312,13 +320,109 @@ theorem copy_return (s : Memory.State p .sc) (i : CpuId) {b : State} {entries : 
   obtain ⟨exactCopy, ⟨tr, steps, len⟩, _, _, recovery⟩ :=
     copy p s i q _ rfl fit (safe sep bounds) text table
   have isolatedView := unchanged sep bounds s.memory
-  obtain ⟨bs, before, size⟩ := completed_prefix exactCopy
+  obtain ⟨bs, before, size⟩ := CopyOut.completed_prefix exactCopy
+  rw [prefix_source_eq] at before
   refine ⟨exactCopy, isolatedView, recovery, tr, bs, steps, len, before, size, ?_⟩
   intro cfg w u ram saved step mapping
   rw [(returned_prefix step saved mapping).2, ram, ← before]
   unfold prefixBytes
   change userRead space entries r.ram = _ at isolatedView
   rw [isolatedView]
+
+/-- The handler supplies the number of accepted bytes in RAX. After a
+translated SYSRET, both the completed copy and its sent prefix are readable
+in the caller's view. Only the completed range needs stable translations. -/
+def ReturnsPrefix (p : Platform) (i : CpuId) (space : Privilege.Space) (entries : Tlb)
+    (priv : Region) (b : State) (m : PhysicalMemory) (n : Nat) (seen rest : List UInt8) : Prop :=
+  ∀ (cfg : Arch.X86.Config) (w : LinkedBlock.State p),
+    w.memory = m → Saved b (w.cpus i).arch →
+    (cpu w i).regs.get .rax = BitVec.ofNat 64 seen.length →
+    (cpu w i).stopped = false → (w.cpus i).arch.mode = .kernel →
+    ((w.cpus i).arch.read .efer)[0] = true → _root_.X86.canonical (b.isa.rip + 2) = true →
+    ∀ pa next : Nat,
+    Maps space.kernel (tlb w i) (cpu w i).rip.toNat pa Isa.Syscall.Direction.leave.bytes.length →
+    (Image.fetch w.memory pa Isa.Syscall.Direction.leave.bytes.length).map UInt8.toBitVec =
+      Isa.Syscall.Direction.leave.bytes →
+    Maps space.user (space.restrict (tlb w i)) (b.isa.rip + 2).toNat next 1 →
+    Separate space (tlb w i) priv → SamePrefixMapping space entries (tlb w i) b n →
+    ∃ u, (SyscallEntry.returnMachine p space cfg i).step w (.vis (.syscallReturn i)) u ∧
+      (u.cpus i).arch.mode = .user ∧ (cpu u i).rip = b.isa.rip + 2 ∧
+      ((cpu u i).regs.get .rax).toNat = seen.length ∧
+      prefixBytes space (tlb u i) u.memory (u.cpus i).arch n = some (seen ++ rest) ∧
+      prefixBytes space (tlb u i) u.memory (u.cpus i).arch
+        ((cpu u i).regs.get .rax).toNat = some seen
+
+/-- Device execution preserves copy RAM. Transport the visibility guarantee
+from `copy_return` across that execution and narrow it to the reported count. -/
+theorem returns_prefix {entries : Tlb} {b : State} {m ram : PhysicalMemory}
+    {n : Nat} {seen rest : List UInt8} (same : m = ram)
+    (size : seen.length + rest.length = n) (limit : n ≤ count b)
+    (returned : ∀ {cfg : Arch.X86.Config} {w u : LinkedBlock.State p},
+      w.memory = ram → Saved b (w.cpus i).arch →
+      (returnMachine p space cfg i).step w (.vis (.syscallReturn i)) u →
+      SamePrefixMapping space entries (tlb w i) b n →
+      prefixBytes space (tlb u i) u.memory (u.cpus i).arch n = some (seen ++ rest)) :
+    ReturnsPrefix p i space entries priv b m n seen rest := by
+  have bound : seen.length ≤ n := size ▸ Nat.le_add_right _ _
+  have fit : seen.length < 2^64 :=
+    Nat.lt_of_le_of_lt (Nat.le_trans bound limit) (b.isa.regs.get .rdx).isLt
+  intro cfg w ram saved result live kernel sce validPC pa next maps bytes back separate mapping
+  obtain ⟨u, step, _, mode, pc, rax, _⟩ :=
+    SyscallEntry.leave (space := space) (i := i) cfg saved live kernel sce validPC maps bytes back separate
+  have amount : ((cpu u i).regs.get .rax).toNat = seen.length := by
+    rw [rax, result, BitVec.toNat_ofNat, Nat.mod_eq_of_lt fit]
+  have visible := returned (ram.trans same) saved step mapping
+  refine ⟨u, step, mode, pc, amount, visible, ?_⟩
+  rw [amount, prefix_take visible bound, List.take_left]
+
+/-- Decoded user stub and translated instruction bytes at both entry sites. -/
+structure Entry (space : Privilege.Space) (s : LinkedBlock.State p) (i : CpuId)
+    (a : State) (stub : Binary.Chunks) (ms : List Binary.Stub.Move) (entry : Nat) : Prop where
+  start : (s.cpus i).arch = a
+  user : a.mode = .user
+  live : a.isa.stopped = false
+  sce : (a.read .efer)[0] = true
+  decoded : Binary.summarize a.isa.rip.toNat stub = some (.entry ms)
+  bound : SyscallEntry.BoundText space (tlb s i) s.memory (Binary.layout a.isa.rip.toNat stub)
+  target : canonical (a.read .lstar) = true
+  block : LinkedBlock.accept (a.read .lstar).toNat (code s i) = true
+  maps : Maps space.kernel (tlb s i) (a.read .lstar).toNat entry (code s i).flatten.length
+  bytes : (fetch s.memory entry (code s i).flatten.length).map UInt8.toBitVec = (code s i).flatten
+
+/-- The trapped registers supply the request and the block at LSTAR
+preserves the RAM on which the copy starts. -/
+def Entered (space : Privilege.Space) (s : LinkedBlock.State p) (i : CpuId)
+    (a : State) (stub : Binary.Chunks) (ms : List Binary.Stub.Move)
+    (m : Memory.State p .sc) (dst : UserCopy.Window) : Prop :=
+    let b := Binary.Stub.shuffle ms a
+    let q := request space (tlb s i) b dst
+    ∃ t h, Steps (SyscallEntry.stubMachine p space (tlb s i) (Binary.layout a.isa.rip.toNat stub))
+        s (Binary.Stub.trace ms i a) t ∧
+      (t.cpus i).arch = Arch.X86.syscall b ∧ (cpu t i).rip = a.read .lstar ∧
+      request space (tlb t i) (t.cpus i).arch dst = q ∧ count (t.cpus i).arch = count b ∧
+      Steps (TranslatedBlock.machine p space.kernel i) t
+        (List.replicate (code s i).length .tau) h ∧ code h i = [] ∧ h.memory = m.memory
+
+theorem enter_copy {s : LinkedBlock.State p} {a : State} {stub : Binary.Chunks}
+    {ms : List Binary.Stub.Move} {entry : Nat}
+    (checkedEntry : Entry space s i a stub ms entry)
+    (m : Memory.State p .sc) (ram : m.memory = s.memory) (dst : UserCopy.Window) :
+    Entered space s i a stub ms m dst := by
+  unfold Entered
+  intro b q
+  obtain ⟨start, user, live, sce, decoded, bound, target, block, maps, bytes⟩ := checkedEntry
+  obtain ⟨t, steps, _, arch, _, rip, _, _, _, _, mem, cache, _, checked, h, run, done⟩ :=
+    SyscallEntry.enter start user live sce decoded bound target block maps bytes
+  have shared : h.memory = m.memory := by
+    have inv := Steps.invariant_induction
+      (Inv := fun x => Reachable (TranslatedBlock.machine p space.kernel i) t x ∧ x.memory = m.memory)
+      (fun x l y hx step => ⟨hx.1.step step, (checked.stepGuar x l y hx.1 step).2.trans hx.2⟩)
+      run ⟨.refl _, mem.trans ram.symm⟩
+    exact inv.2
+  refine ⟨t, h, steps, arch, rip, ?_, ?_, run, done, shared⟩
+  · rw [cache, arch, request, (trapped b).2]
+    rfl
+  · rw [arch, (trapped b).1]
 
 /-- Trap, copy, port output and return for one caller. `b` is the state at
 the SYSCALL instruction after the stub's register moves. The first conjunct

@@ -69,6 +69,26 @@ read:
         self.assertEqual(plan["StepBound"][1], 5)
         self.assertNotIn("DefinedStores", forward.solve(function(body.replace("i64 7", "i64 poison"))))
 
+    def test_gep_store_sources_are_not_dispatch_facts(self):
+        body = """
+  br i1 %cond, label %make, label %exit
+write:
+  %v = select i1 %cond, ptr %q, ptr null
+  store ptr %v, ptr %p
+  br label %exit
+make:
+  %q = getelementptr i8, ptr %p, i64 %n
+  br label %write
+exit:
+  ret void"""
+        plan = forward.solve(function(body))
+        self.assertIn("q", plan["DefinedStores"])
+        self.assertIn("v", plan["DefinedStores"])
+        self.assertNotIn("q", dict(plan["Dispatch"])["write"])
+        for operands in ("ptr poison, i64 %n", "ptr %p, i64 poison"):
+            bad = body.replace("ptr %p, i64 %n", operands)
+            self.assertNotIn("DefinedStores", forward.solve(function(bad)))
+
     def test_external_is_not_a_summary(self):
         body = "  %x = call i64 @unknown(i64 %n)\n  ret void"
         self.assertFalse(forward.solve(function(body)))

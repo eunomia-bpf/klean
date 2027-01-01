@@ -227,6 +227,14 @@ def summary(report):
         "Dispatch code fetch after function relocations": report["dispatch_table"]["code_fetch"]["tiers"],
         **report["sized_ranges"],
     }
+    if fetch := report["function_relocations"].get("code_fetch"):
+        properties["Provider code fetch through installed function slots"] = fetch["tiers"]
+    if memory := report["function_relocations"].get("memory_preservation"):
+        properties["Joint load layout preserved outside import slots"] = memory["tiers"]
+    if joint := report["dispatch_table"].get("installed_fetch"):
+        properties["Dispatch slots in the same memory as installed imports"] = joint["tiers"]
+    if stages := report["function_relocations"].get("partial_fetch"):
+        properties["Function slots at every installation boundary"] = stages["tiers"]
     tiers = ("Extracted", "LocallyCertified", "ConditionallyMachineVerified", "ClosedForProperty")
     print("Property", *tiers, sep="\t")
     for prop, values in properties.items():

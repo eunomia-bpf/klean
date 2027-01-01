@@ -496,6 +496,10 @@ REGISTER_OPS = {
        for op in ("rdfsbase", "rdgsbase", "str")},
     **{f"{op} $0": (op, f"{op}q %rcx", ["r"], "void", ["i64"])
        for op in ("wrfsbase", "wrgsbase")},
+    # MOV r32, Sreg zero-extends the selector. Loads of a segment stay open.
+    **{f"movl %{seg},${{0:k}}": (f"readSegment .{seg}", f"movl %{seg}, %ecx",
+                                ["=r"], "i64", [])
+       for seg in ("es", "ds", "fs", "gs")},
 }
 
 
@@ -936,6 +940,29 @@ def repeat_store(site, suffix):
                           fault_gate="external", interrupt_interleaving="external"))]
 
 
+def string_move(site, suffix):
+    """One MOVS element with RDI and RSI tied to early-clobber outputs."""
+    require(site["flags"] == ["sideeffect"] and site.get("result"))
+    require(site["signature"] == "{ ptr, ptr }")
+    clobbers = site["clobbers"]
+    require("memory" in clobbers and len(clobbers) == len(set(clobbers)))
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
+    require(site["constraints"].split(",") == ["=&{di}", "=&{si}", "0", "1"] +
+            ["~{" + c + "}" for c in clobbers])
+    require(len(site["operands"]) == 2 and all(
+        re.fullmatch(r"ptr %[-a-zA-Z$._0-9]+", arg) for arg in site["operands"]))
+    size = "." + ("d" if suffix == "l" else suffix)
+    width = SIZES[suffix] // 8
+    # DF stays a premise of the state. The theorem covers both directions.
+    law = f"X86.step INSTR u = (X86.stringIter .movs {size} u).setRip nr := rfl"
+    case = Case("x86_64", f"movs{suffix} (%rsi), %es:(%rdi)", f".strop .movs {size}",
+                f"t.readMem {size} 6 = 86 ∧ t.regs.get .rsi = {width} ∧ "
+                f"t.regs.get .rdi = {6 + width}", law=law)
+    return [([case], dict(fallthrough=True, operand_bytes=width, compiler_barrier=True,
+                          memory_view="virtual", access="external", address_binding="external",
+                          fault_gate="external"))]
+
+
 def arithmetic_case(site, text):
     """Tied integer accumulators with register and nonnegative immediate sources."""
     ty = site["signature"]
@@ -1156,7 +1183,8 @@ def project(site, reason):
         if special.kind == "platformRegister":
             edge.update(operation=special.op[1:], feature="external",
                         register_binding="external")
-            if special.op in (".rdrand", ".rdseed", ".xgetbv", ".str"):
+            if special.op.startswith(".readSegment") or special.op in (
+                    ".rdrand", ".rdseed", ".xgetbv", ".str"):
                 edge["response"] = "external"
             if special.op == ".serialize":
                 edge["order"] = "hwFence"
@@ -1173,6 +1201,8 @@ def project(site, reason):
     if pair := compare_case(site, text) or arithmetic_case(site, text) or literal_case(site, text):
         return [([pair], dict(fallthrough=True, compiler_barrier="memory" in site["clobbers"],
                               register_binding="external"))]
+    if move := re.fullmatch(r"movs([bwlq])", text):
+        return string_move(site, move[1])
     if repeat := re.fullmatch(r"rep\s+stos([bwlq])", text):
         return repeat_store(site, repeat[1])
     if re.search(r"\b(?:stac|clac)\b", re.sub(r"#[^\n]*", "", text)):

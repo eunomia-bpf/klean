@@ -19,19 +19,18 @@ theorem visible (vs bs : List UInt8) :
     | cons b bs =>
       cases h : c.ready v <;> simp [trace, h, schedule, output_poll, output_send] at ih ⊢ <;> apply ih
 
+theorem observe_filter (tr : Trace) : observe c i d (tr.filter (· != .tau)) = observe c i d tr := by
+  have silent : output c i d .tau = none := by rcases c with ⟨_ | _, _⟩ <;> rfl
+  unfold observe
+  induction tr with
+  | nil => rfl
+  | cons l ls ih => cases l <;> simp [List.filterMap_cons, silent, ih]
+
 /-- Silent completions do not change the stream of observed data bytes. -/
 theorem observed_schedule (vs bs : List UInt8) :
     observe c i d (schedule c i d true (trace c i d vs bs)) =
       bs.take (vs.countP c.ready) := by
-  have erase (tr : Trace) : observe c i d tr = observe c i d (tr.filter (· != .tau)) := by
-    have silent : output c i d .tau = none := by rcases c with ⟨_ | _, _⟩ <;> rfl
-    unfold observe
-    induction tr with
-    | nil => rfl
-    | cons l ls ih => cases l <;> simp [List.filterMap_cons, silent, ih]
-  have bytes := erase (schedule c i d true (trace c i d vs bs))
-  rw [visible, observed] at bytes
-  exact bytes
+  rw [← observe_filter, visible, observed]
 
 /-- One device state throughout. The visible bytes determine the final bank,
 and the queue is empty even if the final sample was ready. -/

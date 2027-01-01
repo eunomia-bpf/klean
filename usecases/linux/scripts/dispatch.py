@@ -23,7 +23,9 @@ def entry_facts(fn):
         return None
     terms = {"br", "cbr", "switch", "ret"}
     scalar = {"add", "sub", "mul", "and", "or", "xor", "icmp"}
-    supported = scalar | {"shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem", "zext",
+    shifts = {"shl", "lshr", "ashr"}
+    casts = {"ptrtoint", "inttoptr"}
+    supported = scalar | shifts | casts | {"udiv", "sdiv", "urem", "srem", "zext",
                           "sext", "trunc", "select", "gep", "load", "store", "alloca",
                           "phi", "freeze", "call"}
     preds = {label: set() for label in blocks}
@@ -31,6 +33,8 @@ def entry_facts(fn):
     for label, body in blocks.items():
         if (not body or body[-1]["op"] not in terms or
                 any(i["op"] not in supported or ("byte_offset" in i and i["byte_offset"] is None)
+                    # Only casts over integral 64-bit pointers are emitted as integer casts.
+                    or (i["op"] in casts and "pointer_bits" not in i)
                     for i in body[:-1])):
             return None
         term = body[-1]
@@ -68,7 +72,7 @@ def entry_facts(fn):
             if op == "load":
                 reads = True
                 continue
-            if op == "freeze":
+            if op in ("freeze", "alloca"):
                 continue
             if any(ins.get("flags", {}).get(flag) for flag in ("nsw", "nuw", "nneg", "disjoint")):
                 return None
@@ -82,8 +86,21 @@ def entry_facts(fn):
                         not re.fullmatch(r"-?\d+", rhs) or int(rhs) % (1 << width) == 0):
                     return None
                 fields = ("lhs", "rhs")
-            elif op in ("zext", "sext", "trunc"):
+            elif op in shifts:
+                # An in-range literal amount and no exact flag keep the result a word.
+                ty = re.fullmatch(r"i([1-9]\d*)", ins.get("ty") or "")
+                if (ins.get("flags", {}).get("exact") or not ty
+                        or not re.fullmatch(r"\d+", ins["rhs"])
+                        or int(ins["rhs"]) >= int(ty[1])):
+                    return None
+                fields = ("lhs", "rhs")
+            elif op in ("zext", "sext", "trunc") or op in casts:
                 fields = ("v",)
+            elif op == "gep":
+                operands = [ins["base"]] + [v for _, v in ins.get("steps", [])]
+                if not all(require(regs, v) for v in operands):
+                    return None
+                continue
             elif op == "select":
                 fields = ("cond", "t", "f")
             else:

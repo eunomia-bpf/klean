@@ -10,6 +10,8 @@ import dispatch
 llvm = dispatch.flow_summary.extract
 
 IR = """
+target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128"
+
 declare void @external()
 declare i32 @status()
 
@@ -37,6 +39,49 @@ entry:
 out:
   ret void
 }
+
+define void @address(ptr %p, i64 %n) {
+entry:
+  %slot = alloca i64
+  %end = getelementptr i32, ptr %p, i64 %n
+  %a = ptrtoint ptr %end to i64
+  %s = lshr i64 %a, 12
+  %q = inttoptr i64 %s to ptr
+  %c = icmp eq ptr %q, %slot
+  br i1 %c, label %out, label %out
+out:
+  ret void
+}
+
+define void @overshift(i64 %n) {
+entry:
+  %s = shl i64 %n, 64
+  %c = icmp eq i64 %s, 0
+  br i1 %c, label %out, label %out
+out:
+  ret void
+}
+
+define void @exact(i64 %n) {
+entry:
+  %s = lshr exact i64 %n, 1
+  %c = icmp eq i64 %s, 0
+  br i1 %c, label %out, label %out
+out:
+  ret void
+}
+
+define void @unguarded_base() {
+entry:
+  %r = call ptr @pointer()
+  %q = getelementptr i8, ptr %r, i64 4
+  %c = icmp eq ptr %q, null
+  br i1 %c, label %out, label %out
+out:
+  ret void
+}
+
+declare ptr @pointer()
 """
 
 
@@ -55,6 +100,19 @@ class SweepProposals(unittest.TestCase):
 
     def test_rejects_a_selector_on_a_call_result(self):
         self.assertIsNone(self.proposal("unguarded"))
+
+    def test_tracks_casts_addresses_allocations_and_shifts(self):
+        batch = [self.proposal("address")]
+        self.assertEqual(batch[0][1]["residual"], [])
+        dispatch.flow_cache.run_lean(dispatch.certificates(batch), len(batch),
+                                     dispatch.flow_cache.MEMORY_MIB)
+
+    def test_rejects_shifts_that_can_produce_poison(self):
+        self.assertIsNone(self.proposal("overshift"))
+        self.assertIsNone(self.proposal("exact"))
+
+    def test_rejects_an_address_over_an_untracked_base(self):
+        self.assertIsNone(self.proposal("unguarded_base"))
 
     def test_rejects_calls_beside_returns_twice(self):
         self.assertIsNone(self.proposal("guarded", returns_twice=True))

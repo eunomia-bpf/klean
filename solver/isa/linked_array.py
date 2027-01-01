@@ -128,12 +128,53 @@ def report(image, elf, digest, obj, targets):
                            ClosedForProperty=n))
 
 
+def load_end(data, loads):
+    """Use p_memsz so the proposed placement also leaves room for zero fill."""
+    off, = struct.unpack_from("<Q", data, 32)
+    stride, = struct.unpack_from("<H", data, 54)
+    return max(va + struct.unpack_from("<Q", data, off + i * stride + 40)[0]
+               for i, (va, _, _, _) in loads.items())
+
+
 def replay_with_imports(image, ir, name, provider, work, expected):
     """Reuse the client load map and the actual import receipts in one proof."""
     elf = Elf(image.resolve())
     digest, names = initializer(ir, name)
     loads, _ = pointers.load_map(elf.data, elf.path)
     obj, targets, text, body = array_body(elf, loads, name, names)
+    library = provider.read_bytes()
+    mappings, _ = pointers.load_map(library, provider)
+    bias = (load_end(elf.data, loads) + 4095) // 4096 * 4096
+    fetch = []
+    if bias + load_end(library, mappings) <= 2**64:
+        # The address is only a proposal. Recheck the entire shifted image in Lean.
+        fetch = [
+            f"def providerBias : Nat := {bias}",
+            "theorem installedFetch : Fetched binary Provider.binary image Provider.image providerBias bindings :=",
+            "  fetched parsed Provider.parsed (by",
+            "    simp only [check, joined, image, Provider.image, segments, Provider.segments,",
+            "      List.map_cons, List.map_nil, List.cons_append, List.nil_append, List.all_cons,",
+            "      List.all_nil, Mapping.segment, File.segment_size] <;> decide +kernel) installedSlots",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``installedFetch do "
+            'throwError "installed import fetch audit failed"',
+            "theorem importMemory (prior : X86.Mem) (writes : List (Nat × X86.Val))",
+            "    (sites : ∀ w ∈ writes, w.1 ∈ bindings.map Row.site) :",
+            "    MemoryPreserved image Provider.image providerBias bindings prior",
+            "      (relocate (Solver.EndToEnd.LinkedPointer.store",
+            "        (joined image Provider.image providerBias) prior) writes) :=",
+            "  memoryPreserved installedFetch prior writes sites",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``importMemory do "
+            'throwError "import memory audit failed"',
+            "theorem joint : JointFetch binary Provider.binary image Provider.image providerBias "
+            f"seg{text} arrayObject destinations bindings :=",
+            "  jointFetch installedFetch stableFetch",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``joint do "
+            'throwError "joint function fetch audit failed"',
+            "theorem stages : PartialFetch binary Provider.binary image Provider.image providerBias "
+            f"seg{text} arrayObject destinations bindings :=",
+            "  partialFetch joint slotCheck",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stages do "
+            'throwError "partial installation audit failed"']
 
     def extend(client, rows):
         if client != elf.data:
@@ -141,15 +182,21 @@ def replay_with_imports(image, ir, name, provider, work, expected):
         indices = range(len(rows))
         row_list = ", ".join(f"row{i}" for i in indices)
         receipts = "".join(f".cons match{i} (" for i in indices) + ".nil" + ")" * len(rows)
-        return "import Solver.Certificate.LinkedArrayReloc\n", "\n".join([
+        preamble = "import Solver.Certificate.LinkedArrayPartial\nimport Solver.Certificate.LinkedArrayMemory\n"
+        return preamble, "\n".join([
             "namespace Client", body,
             f"def bindings : List Row := [{row_list}]",
             "theorem checked : Imports binary Provider.binary bindings :=",
             f"  {receipts}",
+            "theorem slotCheck : checkSlots bindings = true := by decide +kernel",
             "theorem installedSlots : Installed binary Provider.binary bindings :=",
-            "  installed checked (by decide +kernel)",
+            "  installed checked slotCheck",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``installedSlots do "
             'throwError "import installation audit failed"',
+            "theorem stableSlots : StableInstallation binary Provider.binary bindings :=",
+            "  stableInstallation installedSlots",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stableSlots do "
+            'throwError "import replay stability audit failed"',
             "theorem stableLoad : Preserved binary Provider.binary image arrayObject destinations bindings :=",
             "  preserved indexedLoad checked (by decide +kernel)",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stableLoad do "
@@ -159,13 +206,37 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             f"  preservedCode stableLoad ok{text} mem{text} (by decide +kernel)",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stableFetch do "
             'throwError "relocated function fetch audit failed"',
+            *fetch,
             "end Client", ""])
 
     relocations = imports.replay(image, provider, work, expected, extend=extend)
+    if provider.read_bytes() != library:
+        raise ValueError("provider changed during array replay")
     relocations["installation"] = dict(
         property="each slot reads its biased provider entry after any ordering of all listed writes",
         theorem="Solver.Certificate.LinkedArray.installed",
         unit="function relocation slot", tiers=relocations["tiers"].copy())
+    relocations["replay_stability"] = dict(
+        property="at fixed bias, permuting a complete installation then retrying any listed "
+                 "writes preserves every byte read",
+        theorem="Solver.Certificate.LinkedArray.stableInstallation",
+        unit="function relocation batch", relocation_count=len(relocations["entries"]),
+        tiers=dict(Extracted=1, LocallyCertified=1, ConditionallyMachineVerified=1, ClosedForProperty=1))
+    if fetch:
+        relocations["partial_fetch"] = dict(
+            property="at every installation cut, dispatch and bound imports fetch file bytes "
+                     "and pending slots retain their original words",
+            theorem="Solver.Certificate.LinkedArray.partialFetch", provider_bias=bias,
+            unit="function relocation slot", tiers=relocations["tiers"].copy())
+        relocations["memory_preservation"] = dict(
+            property="writes at listed slots preserve provider bytes, other client bytes and unmapped memory",
+            theorem="Solver.Certificate.LinkedArray.memoryPreserved", provider_bias=bias,
+            relocation_count=len(relocations["entries"]), unit="joint load layout",
+            tiers=dict(Extracted=1, LocallyCertified=1, ConditionallyMachineVerified=1, ClosedForProperty=1))
+        relocations["code_fetch"] = dict(
+            property="fetch through each installed slot agrees with the shifted provider's file bytes",
+            theorem="Solver.Certificate.LinkedArray.fetched", provider_bias=bias,
+            unit="function relocation slot", tiers=relocations["tiers"].copy())
     table = report(image, elf, digest, obj, targets)
     table["preservation"] = dict(
         property="indexed loads after arbitrary eight-byte writes at checked function relocation sites",
@@ -175,4 +246,9 @@ def replay_with_imports(image, ir, name, provider, work, expected):
         property="x86 fetch through each relocated array slot agrees with the executable file bytes",
         theorem="Solver.Certificate.LinkedArray.preservedCode",
         unit="array slot", relocation_count=len(relocations["entries"]), tiers=table["tiers"].copy())
+    if fetch:
+        table["installed_fetch"] = dict(
+            property="dispatch and installed import fetches agree with both files in the same memory",
+            theorem="Solver.Certificate.LinkedArray.jointFetch", provider_bias=bias,
+            unit="array slot", relocation_count=len(relocations["entries"]), tiers=table["tiers"].copy())
     return table, relocations

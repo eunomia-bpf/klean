@@ -347,6 +347,12 @@ def render_fn(row, keys):
     return f"⟨⟨{req}, {peak}, {ints(deltas)}⟩, [{blocks}]⟩"
 
 
+def handler(row):
+    """`Resource.Nested.balanced` on a summary with an entry block."""
+    req, _, deltas = row["summary"]
+    return bool(row["blocks"]) and req == 0 and all(d == 0 for d in deltas)
+
+
 def render(rows, keys):
     order = list(keys)
     parts, proofs = [], []
@@ -361,23 +367,42 @@ def render(rows, keys):
         if hi - lo <= 64:
             parts.append(f"def part{lo} : Tree := {tree(lo, hi)}")
             proofs.append(f"theorem pass{lo} : checkPart graph part{lo} = true := by decide +kernel")
-            return f"part{lo}", f"pass{lo}"
+            found = [k for k in range(lo, hi) if handler(rows[order[k]])]
+            parts.append(f"def handlers{lo} : List Nat := {found}")
+            proofs.append(f"theorem admit{lo} : handlers{lo}.all (Nested.admits graph) = true := "
+                          "by decide +kernel")
+            return f"part{lo}", f"pass{lo}", f"handlers{lo}", f"admit{lo}"
         mid = (lo + hi) // 2
-        a, ha = split(lo, mid)
-        b, hb = split(mid, hi)
-        return f"(.fork {mid} {a} {b})", f"(combine {mid} {ha} {hb})"
+        a, ha, x, hx = split(lo, mid)
+        b, hb, y, hy = split(mid, hi)
+        return (f"(.fork {mid} {a} {b})", f"(combine {mid} {ha} {hb})",
+                f"({x} ++ {y})", f"(Nested.admitsAppend {hx} {hy})")
 
-    graph, proof = split(0, len(order))
+    graph, proof, handlers, admitted = split(0, len(order))
     return "\n".join(["""import Solver.Resource.FlowLift
+import Solver.Resource.Nested
 import Solver.AxiomGate
 open Solver.Resource
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0""", *parts, f"def graph : Tree := {graph}", *proofs,
         f"theorem checked : check graph = true := {proof}",
-        "theorem replay (f : Nat) : Verified graph f := verified checked f", """
+        "theorem replay (f : Nat) : Verified graph f := verified checked f",
+        f"def handlers : List Nat := {handlers}",
+        f"theorem admitted : handlers.all (Nested.admits graph) = true := {admitted}", """
+theorem handlersStart (g : Nat) (m : g ∈ handlers) : ∃ G B, Nested.Handler graph g G B :=
+  Nested.admits_handler (List.all_eq_true.mp admitted g m)
+
+/- Which functions a machine starts as handlers is the premise `allowed`. -/
+theorem nestedReplay (allowed : Nat → Prop) (f c₀ : Nat) (F : Fn) (B : Block)
+    (found : graph.lookup f = some F) (first : F.blocks[0]? = some B) (req : F.sum.req ≤ c₀)
+    (k : List State) (run : Nested.Steps graph allowed [initial f B c₀] k) :
+    Nested.Safe graph f F B c₀ k :=
+  Nested.sound checked found first req run
+
 run_meta do
-  unless Klean.constantOk (← Lean.getEnv) ``replay do
-    throwError "resource summary audit failed"
+  for name in [``replay, ``handlersStart, ``nestedReplay] do
+    unless Klean.constantOk (← Lean.getEnv) name do
+      throwError "resource summary audit failed: {name}"
 """])
 
 

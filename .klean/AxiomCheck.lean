@@ -1814,6 +1814,8 @@ run_meta do
     ``Solver.Resource.Nested.Activations.length,
     ``Solver.Resource.Nested.reachable,
     ``Solver.Resource.Nested.sound,
+    ``Solver.Resource.Nested.admits_handler,
+    ``Solver.Resource.Nested.admitsAppend,
     ``Solver.Resource.Nested.verified,
     ``Solver.Resource.counter_valid,
     ``Solver.Resource.Shared.Steps.trans,

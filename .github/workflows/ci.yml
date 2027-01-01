@@ -35,6 +35,7 @@ jobs:
         run: |
           NEED=()
           command -v clang >/dev/null 2>&1 || NEED+=(clang)
+          command -v llvm-mc >/dev/null 2>&1 || NEED+=(llvm)
           command -v gcc >/dev/null 2>&1 || NEED+=(gcc g++)
           command -v python3 >/dev/null 2>&1 || NEED+=(python3)
           command -v curl >/dev/null 2>&1 || NEED+=(curl ca-certificates)

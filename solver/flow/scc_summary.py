@@ -14,7 +14,8 @@ that restores the caller's registers and binds the actual scalar result.
 It overlaps defined_stores, which permits an arbitrary resumed register file.
 The projected graph retains binding premises. The read_only and step_bound replays
 check emitted SSA bodies with symbolic imports, including every member
-of each immutable dispatch table. The separate --linked mode checks call
+of each immutable dispatch table. Step replay also bounds saved SSA
+continuations at every reachable state. The separate --linked mode checks call
 sites in the loaded ELF at link addresses, without any SSA assumptions.
 Cached proposals are checked again on every hit.
 """
@@ -351,7 +352,8 @@ def infer(rows, graph, version, db):
     hits = 0
     for rank, members in enumerate(tarjan(graph)):
         inside = set(members)
-        deps = sorted({rows[j]["rank"] for i in members for j in graph[i] if j not in inside})
+        outgoing = {j for i in members for j in graph[i] if j not in inside}
+        deps = sorted({rows[j]["rank"] for j in outgoing})
         key = digest([version, [rows[i] for i in members], [components[d]["key"] for d in deps]])
         cached = db.execute("SELECT effects FROM summaries WHERE id=?", (key,)).fetchone()
         if cached:
@@ -366,8 +368,12 @@ def infer(rows, graph, version, db):
             for d in deps:
                 joined.update(components[d]["effects"])
             effects = sorted(joined)
+        # Keep rank as the JSON component index. Lean only needs an order,
+        # so use the longest outgoing chain in edges as its row rank.
+        # This bounds saved calls only where Budget checks strict descent.
+        height = max((rows[j]["component_height"] + 1 for j in outgoing), default=0)
         for i in members:
-            rows[i].update(rank=rank, effects=effects)
+            rows[i].update(rank=rank, component_height=height, effects=effects)
         components.append(dict(members=members, dependencies=deps, effects=effects, key=key,
                                recursive=len(members) > 1 or members[0] in graph[members[0]]))
     return components, hits
@@ -665,14 +671,11 @@ def coverage(rows, components, indices, uses, plans=None):
     for _, site in uses:
         site[key + "_discharged"] = True
     before = sum(baseline(rows[i], key) for i in indices)
-    depth = {}
-    for rank, component in enumerate(components):
-        if component["members"][0] in closed:
-            depth[rank] = 1 + max((depth[d] for d in component["dependencies"]), default=0)
     for i in indices:
         rows[i][key] = dict(residual=[], baseline=baseline(rows[i], key))
         if plans is not None:
-            rows[i][key].update(ranks=plans[i][0], limit=plans[i][1])
+            rows[i][key].update(ranks=plans[i][0], limit=plans[i][1],
+                                saved_continuations=rows[i]["component_height"])
     return dict(property=title + " on emitted SSA with symbolic imports",
                 machine="Solver.CallGraph.ReadOnly.machine", theorem=f"Solver.CallGraph.{ns}.verified",
                 before=dict(ClosedForProperty=before, discharged_sites=0),
@@ -682,7 +685,8 @@ def coverage(rows, components, indices, uses, plans=None):
                            sites_in_closed_callers=sum(i in closed for i, _ in uses),
                            callers_with_imports=sum(bool(rows[i]["sites"]) for i in indices),
                            indirect_in_closed_callers=sum(i in closed and s["indirect"] for i, s in uses),
-                           longest_component_chain=max(depth.values(), default=0),
+                           longest_component_chain=max((rows[i]["component_height"] + 1
+                                                        for i in indices), default=0),
                            recursive_components=sum(c["recursive"] and c["members"][0] in closed
                                                     for c in components)))
 
@@ -766,6 +770,9 @@ def render_property(rows, indices, uses, plans=None, *, memory=None):
     lines.extend([f"def program : {ty} := {program}", *proofs,
                   f"theorem closed : {claim} program := {term}"])
     audits = ["``closed"]
+    if ns == "Budget":
+        lines.append(f"theorem depth : Budget.DepthVerified graph program := Budget.depthVerified {proof}")
+        audits.append("``depth")
     for offset in range(0, len(uses), 64):
         entries = ", ".join(f'⟨{i}, {s["initial"]}⟩' for i, s in uses[offset:offset+64])
         lines.append(f"def uses{offset} : List ReadOnly.Use := [{entries}]\n"
@@ -1086,7 +1093,7 @@ def render(rows):
         # The checker uses site membership, so repeated identical effects
         # need only one witness. The JSON inventory keeps every occurrence.
         sites = ", ".join(dict.fromkeys(map(call, row["sites"])))
-        return (f'⟨0x{row["implementation"]}, {row["rank"]}, {row["abi_id"]}, {effects(row["direct"])}, '
+        return (f'⟨0x{row["implementation"]}, {row["component_height"]}, {row["abi_id"]}, {effects(row["direct"])}, '
                 f'[{sites}], {effects(row["effects"])}⟩')
 
     def tree(lo, hi):
@@ -1367,6 +1374,7 @@ def main():
     elif not args.propose_only:
         stats["read_only"] = coverage(rows, components, indices, uses)
         stats["step_bound"] = coverage(rows, components, plans, bounded_uses, plans)
+        stats["step_bound"]["depth_theorem"] = "Solver.CallGraph.Budget.depthVerified"
     if args.json:
         write_report(args, stats, version, components, rows)
     print(json.dumps(stats))

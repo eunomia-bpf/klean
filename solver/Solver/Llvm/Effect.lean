@@ -262,6 +262,113 @@ inductive Interleave (p : Platform) (d : DeviceSpec) (b : Binding) :
 def machine (p : Platform) (d : DeviceSpec) (b : Binding) :
     MachineSemantics (DMA.platform (platform p) d) := ⟨Interleave p d b⟩
 
+/-- A route implies that the CPU can run without waiting for a page
+walk. A stale hit is just as usable here as a fresh translation. -/
+theorem routed_ready {b : Binding} {s : System p d} {c pa w dev}
+    (route : routed (p := p) (d := d) b s c pa w dev = true) :
+    Ready (p := p) (d := d) b s c := by
+  obtain ⟨v, op, hit, _⟩ := routed_hit route
+  intro a n addr i hi miss
+  obtain ⟨rfl, rfl⟩ := Prod.mk.inj (Option.some.inj (op.symm.trans addr))
+  rw [MMU.hitRange_byte hit i hi] at miss
+  contradiction
+
+/-- This direction applies to LLVM steps only. Raw bus activity can also
+appear in an interleaving without consulting this CPU's translation. -/
+theorem mmio_write_routed {b : Binding} {s t : System p d} {c dev pa w x}
+    (step : Step (DMA.platform p d) (resolve b s c) (Handle p d b) c s
+      (.vis (.mmioWrite c dev pa w x)) t) :
+    routed (p := p) (d := d) b s c pa w (some dev) = true := by
+  generalize eq : Label.vis (.mmioWrite c dev pa w x) = l at step
+  cases step with
+  | tau | ret => contradiction
+  | vis u f req k res l pc next handled =>
+    cases handled with
+    | io =>
+      rename_i dev' a bank q space issue route
+      cases a with
+      | mk sp addr width val write =>
+        cases sp <;> cases write <;> simp [Bus.Access.event] at eq
+        obtain ⟨rfl, rfl, rfl, rfl⟩ := eq
+        exact route
+    | _ => simp at eq
+
+/-- Invalidate one byte of the current operand. Exactly the acknowledging
+CPUs lose this route, irrespective of the page tables or the stored value. -/
+theorem routed_shootdown {b : Binding} {s : System p d} {c v w}
+    (op : operand b (s.cpus c).control = some (v, w))
+    (i : Nat) (hi : i < w) (ack : CpuId → Bool) (pa : PhysAddr) (dev : Option DeviceId) :
+    let a : CpuVA := ⟨(v.addr.toNat + i).toUInt64⟩
+    let t : System p d := { s with cpus := fun k => { s.cpus k with
+      tlb := MMU.shootdown (fun j => (s.cpus j).tlb) ack a k } }
+    Interleave p d b s .tau t ∧
+    routed (p := p) (d := d) b t c pa w dev =
+      (!ack c && routed (p := p) (d := d) b s c pa w dev) := by
+  intro a t
+  refine ⟨.hardware (.shootdown (base := platform p) (d := d) s ack a), ?_⟩
+  cases done : ack c with
+  | false => simp [routed, t, MMU.shootdown, done]
+  | true =>
+    have blocked := MMU.shootdown_blocks_range (fun j => (s.cpus j).tlb) ack v pa w i hi c done
+    simp only [routed, t, a, op, blocked]
+    simp
+
+private theorem resolve_hit {b : Binding} {s : System p d} {c : CpuId} {r : Rt}
+    {ptr : Val} {ty : Ty} {v pa w}
+    (addr : access b.locate r ty ptr = some (v, w))
+    (hit : MMU.hitRange (s.cpus c).tlb v pa w = true) :
+    privatePtr r ptr = false ∧
+    access (resolve (p := p) (d := d) b s c) r ty ptr = some (pa, w) := by
+  have allHit : (List.range w).all (fun i =>
+      ((s.cpus c).tlb ⟨(v.addr.toNat + i).toUInt64⟩).isSome) = true := by
+    rw [List.all_eq_true]
+    intro i hi
+    rw [MMU.hitRange_byte hit i (List.mem_range.mp hi)]
+    rfl
+  have bounds := hit
+  simp only [MMU.hitRange, Bool.and_eq_true, decide_eq_true_eq] at bounds
+  have first : (s.cpus c).tlb v = some pa := by
+    simpa using MMU.hitRange_byte hit 0 bounds.1.1.1.1
+  cases shared : privatePtr r ptr <;>
+    cases value : evalVal r 64 ptr <;>
+    simp [access, shared, value, guard, failure, Option.bind_eq_some_iff] at addr
+  obtain ⟨size, _, loc, rfl, rfl⟩ := addr
+  simp only [access, shared, value, resolve, loc, Option.bind_eq_bind, Option.bind_some, allHit]
+  simp [guard, size, bounds.1.1.2, first]
+
+/-- A concrete integer store issued to a posted register appends exactly
+the masked SSA value. The write changes neither the bank nor DMA state.
+The value can come from any successful private prefix, including freeze. -/
+theorem posted_store {b : Binding} {s : System p d} {c dev pa} {f : Frame}
+    {bits align : Nat} {ptr value : Val} {rest : List Stmt} {x : Word} {reg : Register}
+    (pc : (s.cpus c).control = .running f)
+    (body : f.block.body = ⟨none, .store (.i bits) ptr value align⟩ :: rest)
+    (word : evalScalar f.rt bits value = some (.word x))
+    (route : routed (p := p) (d := d) b s c pa (typeSize (.i bits)) (some dev) = true)
+    (found : d.addressMap.find? (fun r =>
+      r.address == pa && r.space == .mmio && r.width == typeSize (.i bits)) = some reg)
+    (fit : reg.fits (maskU bits x).toUInt64 = true) (posted : reg.posted = true) :
+    let y := (maskU bits x).toUInt64
+    ∃ t, Interleave p d b s (.vis (.mmioWrite c dev pa (typeSize (.i bits)) y)) t ∧
+      t.bus dev = s.bus dev ++ [(reg, y)] ∧ t.devices = s.devices ∧
+      t.iommu = s.iommu ∧ t.memory = s.memory ∧ (t.cpus c).control = resume f rest f.rt := by
+  intro y
+  obtain ⟨v, addr, hit, _⟩ := routed_hit route
+  simp only [pc, operand, body] at addr
+  obtain ⟨shared, resolved⟩ := resolve_hit (p := p) (d := d) (s := s) (c := c) addr hit
+  let a : Bus.Access := ⟨.mmio, pa, typeSize (.i bits), y, true⟩
+  have issue := Bus.posted_invisible d (s.devices dev) (s.bus dev) a reg found fit rfl posted
+  have req : ∃ k, next (resolve (p := p) (d := d) b s c) f = .vis (request a) k ∧
+      k .unit = resume f rest f.rt := by
+    simp [next, body, internal, shared, resolved, Ty.bits, word, request, a, y]
+  obtain ⟨k, step, cont⟩ := req
+  refine ⟨_, .cpu c (routed_ready route) (.vis _ _ f _ k _ _ pc step
+    (.io _ c dev a _ _ rfl route issue)), ?_, ?_, rfl, rfl, ?_⟩
+  · simp [setControl, DMA.update, a]
+  · funext i
+    by_cases h : i = dev <;> simp [setControl, DMA.update, h]
+  · simp [setControl, a, cont]
+
 private theorem no_operand (b : Binding) (f : Frame) (st : Stmt) (rest : List Stmt)
     (ok : internal f.rt st.body = true) :
     operand b (resume f (st :: rest) f.rt) = none := by

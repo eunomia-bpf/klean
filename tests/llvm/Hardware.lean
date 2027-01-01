@@ -205,6 +205,50 @@ private def spill : List Stmt := [
 
 private def publish : List Stmt := [⟨none, .store (.i 16) (.arg 0) (.reg "y") 2⟩]
 
+private def narrow : List Stmt := [
+  ⟨some "x", .trunc 32 16 (.int 32 32768) { nsw := true, nuw := true }⟩,
+  ⟨some "y", .freeze (.i 16) (.reg "x")⟩]
+
+private def narrowing := start (narrow ++ publish)
+private def frozen := (Effect.runInternal narrowing.rt narrow).getD narrowing.rt
+
+#guard frozen.get "x" == some .poison
+#guard frozen.get "y" == some (.word 15)
+
+-- Both CPUs freeze the same overflowing cast. Only CPU 0 acknowledges
+-- the invalidation of the second byte. CPU 1 can still post the write.
+example (d : DeviceSpec) (reg : Register)
+    (found : d.addressMap.find? (fun r =>
+      r.address == 64 && r.space == .mmio && r.width == 2) = some reg)
+    (fit : reg.fits 15 = true) (posted : reg.posted = true) :
+    ∃ u t, Steps (machine base d binding) (initial d 64 narrowing)
+      [.tau, .tau, .tau, .tau, .tau] u ∧
+      (∀ x z, ¬ Effect.Step (DMA.platform base d) (resolve binding u 0)
+        (Handle base d binding) 0 u (.vis (.mmioWrite 0 3 64 2 x)) z) ∧
+      Interleave base d binding u (.vis (.mmioWrite 1 3 64 2 15)) t ∧
+      t.bus 3 = [(reg, 15)] ∧ t.devices 3 = d.init := by
+  let s := initial d 64 narrowing
+  let pc := Effect.resume narrowing publish frozen
+  let a := Effect.setControl (p := DMA.platform base d) s 0 pc
+  let z := Effect.setControl (p := DMA.platform base d) a 1 pc
+  have first := internal_steps (p := base) (d := d) binding s 0 narrowing narrow publish
+    (t := frozen) rfl rfl
+  have second := internal_steps (p := base) (d := d) binding a 1 narrowing narrow publish
+    (t := frozen) rfl rfl
+  let ack := fun c : CpuId => c == 0
+  let u : System base d := { z with cpus := fun c => { z.cpus c with
+    tlb := MMU.shootdown (fun j => (z.cpus j).tlb) ack ⟨8⟩ c } }
+  obtain ⟨shoot, blocked⟩ := routed_shootdown (p := base) (d := d) (b := binding)
+    (s := z) (c := 0) (v := ⟨7⟩) (w := 2) rfl 1 (by decide) ack 64 (some 3)
+  obtain ⟨t, step, queue, banks, _⟩ := posted_store (p := base) (d := d) (b := binding)
+    (s := u) (c := 1) (dev := 3) (pa := 64) (bits := 16) (align := 2) (ptr := .arg 0)
+    (value := .reg "y") (rest := []) (x := 15) rfl rfl rfl rfl found fit posted
+  refine ⟨u, t, first.trans (second.trans (.single shoot)), ?_, step, queue, ?_⟩
+  · intro x y bad
+    exact Bool.noConfusion ((mmio_write_routed bad).symm.trans blocked)
+  · rw [banks]
+    rfl
+
 private def spilling : Effect.Frame :=
   let f := start (spill ++ publish)
   { f with rt := { f.rt with privateBlocks := [1] } }

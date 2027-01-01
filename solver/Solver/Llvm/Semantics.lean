@@ -246,6 +246,31 @@ theorem overflow_is_poison (op : BinOp) (fl : Flags) (w x y : Nat)
   simp only [evalBinary, h]
   rcases arith with rfl | rfl | rfl | rfl <;> rfl
 
+/-- Unsigned truncation may discard only zeros. Signed truncation must
+preserve the signed value, including the sign bit of the narrow result. -/
+def evalTrunc (fw tw : Bits) (fl : Flags) : Scalar → Scalar
+  | .poison => .poison
+  | .word v =>
+    let x := maskU fw v
+    let y := maskU tw x
+    if (fl.nuw && x != y) || (fl.nsw && signedOf fw x != signedOf tw y)
+    then .poison else .word y
+
+theorem trunc_defined_iff (fw tw : Bits) (fl : Flags) (v : Word) :
+    let x := maskU fw v
+    (evalTrunc fw tw fl (.word v)).concrete = some (maskU tw x) ↔
+      (fl.nuw = true → x < 2 ^ tw) ∧
+      (fl.nsw = true → signedOf fw x = signedOf tw (maskU tw x)) := by
+  intro x
+  have eq : x = maskU tw x ↔ x < 2 ^ tw := by
+    constructor
+    · intro h
+      exact h.symm ▸ (show maskU tw x < 2 ^ tw from Nat.mod_lt x (Nat.pow_pos (by decide : 0 < 2)))
+    · exact fun h => (Nat.mod_eq_of_lt h).symm
+  rw [← eq]
+  simp [evalTrunc, x]
+  split <;> simp [Scalar.concrete] <;> grind
+
 /-- Apply one non-terminator instruction, binding its result register. -/
 def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
   let bind := r.bindResult name
@@ -278,7 +303,7 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       | .word cv => return bind (← evalScalar r ty.bits (if cv != 0 then t else f))
   | .zext fw tw v => return bind ((← evalScalar r fw v).map (maskU tw ∘ maskU fw))
   | .sext fw tw v => return bind ((← evalScalar r fw v).map (mask tw ∘ signedOf fw))
-  | .trunc fw tw v => return bind ((← evalScalar r fw v).map (maskU tw))
+  | .trunc fw tw v fl => return bind (evalTrunc fw tw fl (← evalScalar r fw v))
   | .gep elem base steps =>
       let b ← evalScalar r 64 base
       let indices ← steps.mapM fun s => evalScalar r s.ty.bits s.value

@@ -159,6 +159,76 @@ for opt in ("-O0", "-O2"):
             lines.append(f"#guard runEntry fn_{name} 4 [{x}] == some {expected}")
             lines.append(f"example (s : System p d) : Returns (p := p) (d := d) "
                          f"(start (p := p) (d := d) s fn_{name} {x}) {expected} {io} := by replay")
+# Compare defined uses of freeze. On overflow, observe only the equality
+# of two uses. Separately check the actual pre-freeze register in Lean.
+casts = {"signed": ("nsw", -128, 127), "unsigned": ("nuw", 0, 255),
+         "both": ("nuw nsw", 0, 127)}
+narrow_ir = ""
+for name, (flags, low, high) in casts.items():
+    narrow_ir += f"""
+define i32 @narrow_{name}(i32 %x) {{
+entry:
+  %lo = icmp sge i32 %x, {low}
+  %hi = icmp sle i32 %x, {high}
+  %ok = and i1 %lo, %hi
+  %byte = trunc {flags} i32 %x to i8
+  %f = freeze i8 %byte
+  %diff = xor i8 %f, %f
+  %result = select i1 %ok, i8 %f, i8 %diff
+  %out = zext i8 %result to i32
+  ret i32 %out
+}}
+"""
+narrow = K.parse_ll(narrow_ir)
+assert len(narrow) == len(casts)
+
+
+def canonical(flags):
+    return K.canon_insn(K.parse_one_insn(f"%v = trunc {flags} i32 %x to i8"), str)
+
+
+assert len({canonical(f) for f in ("", "nsw", "nuw", "nuw nsw")}) == 4
+assert canonical("nsw nuw") == canonical("nuw nsw")
+lines.append("""def beforeFreeze (f : Fn) (x : Word) : Option Scalar := do
+  let .running frame ← Effect.enter f [x] { mem := Mem.empty } | none
+  let r ← Effect.runInternal frame.rt (frame.block.body.takeWhile fun s =>
+    match s.body with | .freeze .. => false | _ => true)
+  r.get "byte"
+""")
+inputs = (-2147483648, -129, -128, -1, 0, 1, 127, 128, 255, 256, 2147483647)
+for fn in narrow:
+    name = fn["name"]
+    _, low, high = casts[name.removeprefix("narrow_")]
+    block = K.emit_block(fn["blocks"][0], fn)
+    lines.append(f'def {name} : Fn := {{ name := "{name}", params := [("x", .i 32)], '
+                 f'ret := .i 32, blocks := [{block}] }}')
+    for x in inputs:
+        raw = f"(.word {x % 256})" if low <= x <= high else ".poison"
+        lines.append(f"#guard beforeFreeze {name} {x % 2**32} == some {raw}")
+
+# Older Clang releases need the equivalent explicit poison selection.
+version = subprocess.check_output(["clang", "-dumpversion"], text=True)
+if int(version.split(".")[0]) < 19:
+    for flags, _, _ in casts.values():
+        narrow_ir = narrow_ir.replace(f"%byte = trunc {flags} i32 %x to i8",
+            "%raw = trunc i32 %x to i8\n  %byte = select i1 %ok, i8 %raw, i8 poison")
+narrow_path = os.path.join(work, "narrow.ll")
+with open(narrow_path, "w") as out:
+    out.write(narrow_ir)
+for opt in ("-O0", "-O2"):
+    library = os.path.join(work, f"narrow{opt}.so")
+    subprocess.run(["clang", opt, "-shared", "-fPIC", narrow_path, "-o", library], check=True)
+    native = ctypes.CDLL(library)
+    for fn in narrow:
+        name = fn["name"]
+        call = getattr(native, name)
+        call.argtypes = [ctypes.c_int32]
+        call.restype = ctypes.c_uint32
+        for x in inputs:
+            expected = call(x)
+            lines.append(f"#guard runEntry {name} 4 [{x % 2**32}] == some {expected}")
+            lines.append(f"example (s : System p d) : Returns (p := p) (d := d) "
+                         f"(start (p := p) (d := d) s {name} {x % 2**32}) {expected} [] := by replay")
 open(os.path.join(work, "UB.lean"), "w").write("\n".join(lines) + "\n")
 r = subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", os.path.join(work, "UB.lean")],
                    cwd=ROOT, capture_output=True, text=True)
@@ -166,11 +236,21 @@ print(r.stdout.strip())
 if r.returncode != 0:
     print(r.stderr)
     sys.exit(1)
+print(f"{2 * len(inputs) * len(narrow)} narrowing observations agree with Clang")
 print("8 private spill observations agree with Clang")
 # Deeper UB surface: shift range, div/rem by zero, INT_MIN / -1, GEP out of
 # block bounds, null deref and uninitialised stack reads.
 sem = r"""import Klean.Llvm.Summary
 open Klean.Llvm
+#guard instrSafe [] (.trunc 32 8 (.int 32 (-128)) { nsw := true })
+#guard !instrSafe [] (.trunc 32 8 (.int 32 128) { nsw := true })
+#guard !instrSafe [] (.trunc 32 8 .undef { nuw := true })
+#guard !instrSafe [] (.trunc 32 8 (.reg "x") { nuw := true })
+#guard instrSafe [("x", 255)] (.trunc 32 8 (.reg "x") { nuw := true })
+#guard evalTrunc 8 1 { nsw := true } (.word 255) == .word 1
+#guard evalTrunc 8 1 { nsw := true } (.word 1) == .poison
+#guard evalTrunc 8 1 { nuw := true } (.word 1) == .word 1
+#guard evalTrunc 8 1 { nuw := true } .poison == .poison
 def retFn (name : String) (instr : Instr) : Fn :=
   { name := name, params := [], ret := (Ty.i 64),
     blocks := [{ label := "entry", body := [{ result := some "r", body := instr }], term := Term.ret (some (Val.reg "r")) }] }

@@ -51,7 +51,7 @@ inductive BinOp where
   | add | sub | mul | and | or | xor | shl | lshr | ashr | udiv | sdiv | urem | srem
   deriving Repr, Inhabited, BEq
 
-/-- Which arithmetic flags are attached to a `BinOp`. -/
+/-- Which arithmetic flags are attached to an operation. -/
 structure Flags where
   nsw : Bool := false
   nuw : Bool := false
@@ -90,7 +90,7 @@ inductive Instr where
   | binop (op : BinOp) (flags : Flags) (bits : Bits) (lhs rhs : Val)
   | zext (fromBits toBits : Bits) (v : Val)
   | sext (fromBits toBits : Bits) (v : Val)
-  | trunc (fromBits toBits : Bits) (v : Val)
+  | trunc (fromBits toBits : Bits) (v : Val) (flags : Flags := {})
   | icmp (pred : IcmpPred) (bits : Bits) (lhs rhs : Val)
   | select (cond : Val) (ty : Ty) (t f : Val)
   | gep (elem : Ty) (base : Val) (steps : List GepStep)

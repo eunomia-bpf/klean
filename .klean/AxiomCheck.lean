@@ -27,6 +27,7 @@ import Solver.EndToEnd.DefinedStores
 import Solver.EndToEnd.AccessOrder
 import Solver.EndToEnd.Flow
 import Solver.EndToEnd.Dispatch
+import Solver.Flow.Projection
 import Solver.FlowCheck
 import Solver.Machine.DMA
 import Solver.Llvm.Effect
@@ -166,6 +167,10 @@ open Lean
     ``Solver.Isa.FaultMove.resume,
     ``Solver.Isa.FaultMove.effect,
     ``Klean.Flow.balanceStepK_release_sound,
+    ``Klean.Flow.certified_entry,
+    ``Klean.Flow.certified_next,
+    ``Klean.Flow.flow_projection_sound,
+    ``Klean.Flow.flow_projection_safety,
     ``Klean.FlowCheck.nested_release_preserves_outer,
     ``Klean.FlowCheck.nested_release_balanced,
     ``Klean.FlowCheck.nested_overrelease_rejected,

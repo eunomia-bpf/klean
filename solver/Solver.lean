@@ -5,6 +5,7 @@ import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.AxiomGate
 import Solver.Flow
+import Solver.Flow.Projection
 import Solver.FlowCheck
 import Solver.Llvm.Syntax
 import Solver.Llvm.Memory

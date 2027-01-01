@@ -184,6 +184,10 @@ def replay_with_imports(image, ir, name, provider, work, expected):
             "  installed checked slotCheck",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``installedSlots do "
             'throwError "import installation audit failed"',
+            "theorem stableSlots : StableInstallation binary Provider.binary bindings :=",
+            "  stableInstallation installedSlots",
+            "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stableSlots do "
+            'throwError "import replay stability audit failed"',
             "theorem stableLoad : Preserved binary Provider.binary image arrayObject destinations bindings :=",
             "  preserved indexedLoad checked (by decide +kernel)",
             "run_cmd unless Klean.constantOk (← Lean.getEnv) ``stableLoad do "
@@ -203,6 +207,12 @@ def replay_with_imports(image, ir, name, provider, work, expected):
         property="each slot reads its biased provider entry after any ordering of all listed writes",
         theorem="Solver.Certificate.LinkedArray.installed",
         unit="function relocation slot", tiers=relocations["tiers"].copy())
+    relocations["replay_stability"] = dict(
+        property="at fixed bias, permuting a complete installation then retrying any listed "
+                 "writes preserves every byte read",
+        theorem="Solver.Certificate.LinkedArray.stableInstallation",
+        unit="function relocation batch", relocation_count=len(relocations["entries"]),
+        tiers=dict(Extracted=1, LocallyCertified=1, ConditionallyMachineVerified=1, ClosedForProperty=1))
     if fetch:
         relocations["partial_fetch"] = dict(
             property="at every installation cut, dispatch and bound imports fetch file bytes "

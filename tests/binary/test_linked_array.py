@@ -64,6 +64,10 @@ def check(work):
     assert imports["installation"]["tiers"] == imports["tiers"]
     assert imports["installation"]["tiers"]["ClosedForProperty"] == 2
     assert imports["installation"]["theorem"] == "Solver.Certificate.LinkedArray.installed"
+    stability = imports["replay_stability"]
+    assert stability["theorem"] == "Solver.Certificate.LinkedArray.stableInstallation"
+    assert stability["relocation_count"] == 2
+    assert stability["tiers"] == {tier: 1 for tier in imports["tiers"]}
     fetch = imports["code_fetch"]
     joint = table["installed_fetch"]
     assert joint["theorem"] == "Solver.Certificate.LinkedArray.jointFetch"
@@ -91,6 +95,21 @@ def check(work):
         code += (f"example : checkSlots [{{ row0 with site := {a} }}, {{ row1 with site := {b} }}] "
                  f"= {str(ok).lower()} := by decide +kernel\n")
     code += "example : checkSlots [{ row0 with site := 2^64 - 7 }] = false := by decide +kernel\n"
+    # Reversing the complete batch and retrying just one binding leaves every byte intact.
+    code += """
+example (m : X86.Mem) (bias q : X86.Val) :
+    (install m bias [row1, row0]).read q = (install m bias bindings).read q :=
+  stableSlots.reads m bias [row1, row0] [] (List.Perm.swap _ _ []) (by simp) q
+example (m : X86.Mem) (bias q : X86.Val) :
+    (install (install m bias [row1, row0]) bias [row0, row0]).read q =
+      (install m bias bindings).read q :=
+  stableSlots.reads m bias [row1, row0] [row0, row0] (List.Perm.swap _ _ [])
+    (by simp [List.subset_def, bindings]) q
+"""
+    outside = max(row["site"] for row in imports["entries"]) + 8
+    code += (f"example (m : X86.Mem) (bias : X86.Val) : (install m bias bindings).read {outside} "
+             f"= m.read {outside} := install_frame m bias bindings {outside} "
+             "(by simp only [bindings, List.forall_mem_cons]; decide +kernel)\n")
     # Both paths below use this exact store, with the proposed bindings reversed.
     code += (
         "def installedMemory (prior : X86.Mem) := install (Solver.EndToEnd.LinkedPointer.store\n"
@@ -192,6 +211,7 @@ example (prior : X86.Mem) :
     assert "partial_fetch" not in old
     assert fallback["code_fetch"] == table["code_fetch"]
     assert old["installation"] == imports["installation"] and "code_fetch" not in old
+    assert old["replay_stability"] == stability
 
 
 if __name__ == "__main__":

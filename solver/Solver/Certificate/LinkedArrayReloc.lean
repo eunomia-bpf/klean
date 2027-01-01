@@ -1,5 +1,6 @@
 import Solver.Certificate.LinkedArray
 import Solver.Binary.Import
+import Solver.Binary.Forward
 import Solver.Binary.Save
 
 /-! Preservation of ordered function pointers during ELF64 import installation. -/
@@ -138,6 +139,19 @@ private theorem install_eq (m : Mem) (bias : Val) (rows : List Row) :
     rw [List.map_cons, Save.write, BitVec.zero_add, ← ih]
     rfl
 
+/-- Addresses outside all eight-byte slots are unchanged, even for an
+incomplete batch or repeated writes. -/
+theorem install_frame (m : Mem) (bias : Val) (rows : List Row) (q : Val)
+    (outside : ∀ r ∈ rows, q ∉ Mem.span .q (BitVec.ofNat 64 r.site)) :
+    (install m bias rows).read q = m.read q := by
+  rw [install_eq]
+  apply Save.frame
+  intro x hx
+  rw [List.map_map] at hx
+  obtain ⟨r, hr, rfl⟩ := List.mem_map.mp hx
+  rw [BitVec.zero_add]
+  exact outside r hr
+
 /-- Every permutation of the complete batch leaves all listed slots bound
 in the same final memory. Address addition is modulo 2^64. Provider choice
 and runtime placement remain external. -/
@@ -158,6 +172,52 @@ theorem installed {client provider : File} {rows : List Row}
   rw [install_eq]
   simpa only [word, BitVec.zero_add] using
     Save.readWord 0#64 m (order.map word) apart (word r) (List.mem_map_of_mem (perm.mem_iff.mp hr))
+
+private theorem slot_byte {a b : Mem} {site : Nat} {q : Val}
+    (hit : q ∈ Mem.span .q (BitVec.ofNat 64 site))
+    (same : a.readSize .q (BitVec.ofNat 64 site) = b.readSize .q (BitVec.ofNat 64 site)) :
+    a.read q = b.read q := by
+  obtain ⟨j, hj, rfl⟩ := List.mem_map.mp hit
+  have lt : j < 8 := List.mem_range.mp hj
+  rw [← BitVec.ofNat_add, ← Transfer.Forward.load_byte a site 8 j (by decide) lt,
+    ← Transfer.Forward.load_byte b site 8 j (by decide) lt]
+  exact congrArg (fun v : Val => (v >>> (8 * j)).setWidth 8) same
+
+private theorem install_one (m : Mem) (bias : Val) (r : Row) :
+    (install m bias [r]).readSize .q (BitVec.ofNat 64 r.site) = bias + BitVec.ofNat 64 r.pc := by
+  rw [install_eq, List.map_singleton, Save.write, BitVec.zero_add, Save.write]
+  exact Solver.Machine.Arch.X86.readBack _ _ _
+
+/-- For a fixed initial memory and bias, every complete order produces
+the same byte reads. Retries may repeat or omit any of the rows. -/
+structure StableInstallation (client provider : File) (rows : List Row) : Prop where
+  slots : Installed client provider rows
+  reads : ∀ (m : Mem) (bias : Val) (order retry : List Row), rows.Perm order →
+    retry ⊆ rows → ∀ q : Val,
+      (install (install m bias order) bias retry).read q = (install m bias rows).read q
+
+theorem stableInstallation {client provider : File} {rows : List Row}
+    (slots : Installed client provider rows) : StableInstallation client provider rows := by
+  refine ⟨slots, fun m bias order retry perm subset q => ?_⟩
+  have bound := slots.2 m bias rows (.refl _)
+  have initial : (install m bias order).read q = (install m bias rows).read q := by
+    by_cases hit : ∃ r ∈ rows, q ∈ Mem.span .q (BitVec.ofNat 64 r.site)
+    · obtain ⟨r, hr, inside⟩ := hit
+      exact slot_byte inside ((slots.2 m bias order perm r hr).2.trans (bound r hr).2.symm)
+    · have out := fun r hr h => hit ⟨r, hr, h⟩
+      rw [install_frame m bias order q (fun r hr => out r (perm.mem_iff.mpr hr)),
+        install_frame m bias rows q out]
+  generalize install m bias order = current at initial ⊢
+  induction retry generalizing current with
+  | nil => exact initial
+  | cons r rs ih =>
+    change (install (install current bias [r]) bias rs).read q = _
+    apply ih (fun _ h => subset (.tail _ h))
+    by_cases hit : q ∈ Mem.span .q (BitVec.ofNat 64 r.site)
+    · apply slot_byte hit
+      exact (install_one current bias r).trans (bound r (subset (.head _))).2.symm
+    · rw [install_frame current bias [r] q (by simpa using hit)]
+      exact initial
 
 /-- Keep the client at its link addresses and shift all provider segments
 by one common bias. File data, sizes and permissions stay unchanged. -/

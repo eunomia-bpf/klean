@@ -877,6 +877,24 @@ theorem Span.signedLimit_sound {a b : Bound} (high : Bool) (w : Nat)
     have eq := extremum_value true high (BitVec.ofNat w x) (.ofNat w y)
     cases high <;> simp only [Bool.false_eq_true, ↓reduceIte] at eq ⊢ <;> omega
 
+/-- Count required and possible ones only within the intrinsic's width.
+The population count need not be monotone between numeric endpoints. -/
+def Span.population (s : Span) (w : Nat) : Span :=
+  ⟨(List.range w).countP s.mustOnes.testBit, (List.range w).countP s.mayOnes.testBit⟩
+
+theorem Span.population_sound {b : Bound} (w : Nat) (hx : fit x b) :
+    ((clip w b).population w).has ((List.range w).countP x.testBit) := by
+  have masked := clip_sound hx w
+  constructor
+  · apply List.countP_mono_left
+    intro i hi bit
+    have eq := congrArg (fun n : Nat => n.testBit i) (mustOnes_sound masked)
+    simpa [maskU, List.mem_range.mp hi, bit] using eq
+  · apply List.countP_mono_left
+    intro i hi bit
+    have eq := congrArg (fun n : Nat => n.testBit i) (mayOnes_sound masked)
+    simpa [maskU, List.mem_range.mp hi, bit] using eq
+
 def scalarTransfer (e : Env) (w : Nat) (op : ScalarOp) (args : List Val) : Value :=
   match op, args with
   | .limit signed high, [u, v] => do
@@ -885,6 +903,10 @@ def scalarTransfer (e : Env) (w : Nat) (op : ScalarOp) (args : List Val) : Value
     return some (if signed then Span.signedLimit high w (clip w a) (clip w b)
                  else Span.limit high (clip w a) (clip w b))
   | .limit .., _ => none
+  | .count .population, [u] => do
+    let a ← read e w u
+    return some ((clip w a).population w)
+  | .count .population, _ => none
   | _, _ => do
     guard (totalScalar op && args.all fun v => (read e w v).isSome)
     some none
@@ -1083,6 +1105,14 @@ theorem scalarTransfer_sound {op : ScalarOp} {args : List Val} {xs : List Scalar
     cases signed
     · exact ⟨_, rfl, Span.limit_sound _ _ fu fv⟩
     · exact ⟨_, rfl, Span.signedLimit_sound _ _ fu fv⟩
+  · contradiction
+  · simp [Option.bind_eq_some_iff] at fact
+    obtain ⟨_, hu, rfl⟩ := fact
+    obtain ⟨_, eu, fu⟩ := operand h hu
+    simp [List.mapM_cons, eu] at inputs
+    subst xs
+    cases run
+    exact ⟨_, rfl, Span.population_sound _ fu⟩
   · contradiction
   · simp [guard, failure, Option.bind_eq_some_iff] at fact
     obtain ⟨⟨known, reads⟩, rfl⟩ := fact

@@ -56,19 +56,23 @@ private def spill (bytes : List UInt8) : Graph :=
 #guard !check (spill [0x0f, 0x11, 0x44, 0x44, 0xf0]) 16 false 0  -- indexed
 #guard !check (spill [0x0f, 0x11, 0x47, 0xf0]) 16 false 0      -- RDI
 
--- Run through the actual fetch port. MOVAPS faults at an unaligned RSP.
--- MOVUPS at the same address advances to the RET.
-private def runStore (opcode : UInt8) (rsp : X86.Val) : Bool :=
-  let bytes := [0x0f, opcode, 0x44, 0x24, 0xf0]
+-- Run through the fetch port. A SIMD stop retains the current frame
+-- and RIP. A retiring instruction reaches the next instruction.
+private def runs (a : X86.Cpu) (bytes : List UInt8) (stop : Bool) : Bool :=
   let g := spill bytes
-  let a := ({} : X86.Cpu).setReg .q .rsp rsp
   let s : State := ⟨fun _ => ⟨a, some initial, (), ()⟩,
     fun j => (bytes ++ [0xc3])[j.toNat]?.getD 0, (), fun _ => (), (), (), ()⟩
   (issue g s).any fun t =>
-    let fault := opcode == 0x29 && rsp == 1
-    context t == some initial && (cpu t).stopped == fault &&
-      (cpu t).rip == (if fault then 0 else 5) && (issue g t).isNone == fault
+    context t == some initial && (cpu t).stopped == stop &&
+      (cpu t).rip == (if stop then 0 else BitVec.ofNat 64 bytes.length) &&
+      (issue g t).isNone == stop
 
-#guard runStore 0x29 1
-#guard runStore 0x29 0
-#guard runStore 0x11 1
+-- MOVAPS faults on the misaligned address, MOVUPS retires there.
+private def misaligned := ({} : X86.Cpu).setReg .q .rsp 1
+#guard runs misaligned [0x0f, 0x29, 0x44, 0x24, 0xf0] true
+#guard runs {} [0x0f, 0x29, 0x44, 0x24, 0xf0] false
+#guard runs misaligned [0x0f, 0x11, 0x44, 0x24, 0xf0] false
+
+-- DIVSD of zero by zero raises invalid. MXCSR bit 7 masks it.
+#guard runs { mxcsr := 0 } [0xf2, 0x0f, 0x5e, 0xc0] true
+#guard runs { mxcsr := 0x1f80 } [0xf2, 0x0f, 0x5e, 0xc0] false

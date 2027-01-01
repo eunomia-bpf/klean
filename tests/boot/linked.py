@@ -51,6 +51,7 @@ def main():
         source.write_text(".text\n.globl read\n" + "".join(
             f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
             for name, body in cases.items()) + ".globl alias_read\n.set alias_read,read\n"
+            ".set long_transfer,transfer\n.size long_transfer,select_value-transfer+1\n"
             ".data\n.balign 8\n.quad read, alias_read, write, split_path, back_edge, branch_store, 0\n")
         subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,read", source, "-o", elf],
                        check=True)
@@ -65,18 +66,26 @@ def main():
                 va, = struct.unpack_from("<Q", image, pos + 16)
                 struct.pack_into("<Q", image, pos + 24, va + delta)
         elf.write_bytes(image)
+        # A larger extent at the same address must not reuse the shorter symbol's slot.
+        range_count = len(cases) + 1
         out = work / "result"
         result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                          cwd=ROOT, text=True)
         report = json.loads(result)
         totals = report["tiers"]
-        assert totals["Extracted"] == len(cases) and totals["ClosedForProperty"] == 5
-        assert report["translated"]["tiers"]["Extracted"] == len(cases)
+        assert totals["Extracted"] == range_count and totals["ClosedForProperty"] == 7
+        linked = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
+        prefixes = [row for row in linked if "extent" in row]
+        transfer = next(row for row in linked if row["symbols"] == ["transfer"])
+        assert [(row["symbols"], row["bytes"], row["extent"]) for row in prefixes] == [
+            (["long_transfer"], transfer["bytes"], transfer["size"] + 1),
+            (["early"], "c3", 2)]
+        assert report["translated"]["tiers"]["Extracted"] == range_count
         assert report["translated"]["tiers"]["ClosedForProperty"] == 3
         physical = [json.loads(line) for line in (out / "translated.jsonl").read_text().splitlines()]
         assert len(physical) == 3
         prefixes = report["translated"]["prefixes"]
-        assert prefixes["tiers"] == dict(Extracted=len(cases), LocallyCertified=3,
+        assert prefixes["tiers"] == dict(Extracted=range_count, LocallyCertified=3,
                                         ConditionallyMachineVerified=3, ClosedForProperty=3)
         assert prefixes["largest"] == 6
         assert {tuple(r["symbols"]): r["prefix_steps"] for r in physical} == {
@@ -95,7 +104,7 @@ def main():
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
         writes = report["writes"]
-        assert writes["tiers"] == dict(Extracted=len(cases), LocallyCertified=2,
+        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=2,
                                        ConditionallyMachineVerified=2, ClosedForProperty=2)
         assert writes["store_widths"] == {"1": 1, "2": 1, "4": 1, "8": 1}
         stores = [json.loads(line) for line in (out / "writes.jsonl").read_text().splitlines()]
@@ -137,11 +146,14 @@ def main():
         assert {tuple(row["symbols"]): row["exit"] for row in rows} == {
             ("alias_read", "read"): "return", ("transfer",): "direct_jump",
             ("select_value",): "return", ("split_path",): "conditional_graph",
+            ("early",): "return", ("long_transfer",): "direct_jump",
             ("back_edge",): "conditional_graph"}
         mixed = report["interleaved"]
-        assert mixed["tiers"] == totals and mixed["exits"]["conditional_graph"] == 2
+        # A prefix has no symbol-bound receipt.
+        assert mixed["tiers"] == dict(totals, LocallyCertified=5, ConditionallyMachineVerified=5,
+                                      ClosedForProperty=5) and mixed["exits"]["conditional_graph"] == 2
         shared = [json.loads(line) for line in (out / "interleaved.jsonl").read_text().splitlines()]
-        assert [r["pc"] for r in shared] == [r["pc"] for r in rows]
+        assert [r["pc"] for r in shared] == [r["pc"] for r in rows if "extent" not in r]
         for row in shared:
             assert image[row["offset"]:row["offset"] + row["size"]].hex() == row["bytes"]
             assert "steps" not in row
@@ -188,10 +200,10 @@ def main():
         assert [row["op"] for row in spans] == ["cli", "sti", "sti"]
         assert spans[0]["bytes"] == "fa6548ff0508000000" and spans[1]["bytes"] == "fb58"
         bound = json.loads(result)["step_bound"]
-        assert bound["tiers"]["Extracted"] == len(cases)
-        assert bound["tiers"]["ClosedForProperty"] == 4 and bound["largest"] == 7
+        assert bound["tiers"]["Extracted"] == range_count
+        assert bound["tiers"]["ClosedForProperty"] == 6 and bound["largest"] == 7
         steps = {row["symbols"][0]: row["steps"] for row in rows if "steps" in row}
-        assert set(steps) == {"alias_read", "transfer", "select_value", "split_path"}
+        assert set(steps) == {"alias_read", "early", "transfer", "long_transfer", "select_value", "split_path"}
         assert steps["alias_read"] == 4 and steps["transfer"] == 2
         # Reverse the direction of the memory move, retaining the same length.
         load = bytes.fromhex("488b4708")
@@ -206,7 +218,7 @@ def main():
         changed = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "changed"],
                                           cwd=ROOT, text=True)
         assert json.loads(changed)["writes"]["tiers"]["ClosedForProperty"] == 3
-        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 4
+        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 6
         assert json.loads(changed)["interleaved"]["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2
         assert json.loads(changed)["translated"]["prefixes"]["tiers"]["ClosedForProperty"] == 2

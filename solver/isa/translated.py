@@ -227,7 +227,8 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
                   'throwError "translated prefix audit failed"', file=out)
             for row in rows:
                 pc, n = int(row["pc"], 16), row["size"]
-                if (pc, n) not in slots:
+                # A shorter alias can have exactly the size of a longer symbol's prefix.
+                if "extent" in row or (pc, n) not in slots:
                     counts["no_executable_symbol"] += 1
                     continue
                 table, slot = slots[pc, n]

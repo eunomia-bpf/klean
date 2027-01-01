@@ -44,9 +44,9 @@ theorem Code.lookup_image (code : Code) (i : Nat) :
 def changes (code : Code) (js : List Nat) : Bool :=
   js.any fun j => (code.lookup j).any Entry.mayWrite
 
-def accepts (g : Graph) (code : Code) (r : Row) (b : Entry) (late : Bool) (a : Call) : Bool :=
+def importOK (g : Graph) (code : Code) (r : Row) (b : Entry) (late : Bool) (a : Call) : Bool :=
   let js := b.targets a
-  b.sources.isNone && !js.isEmpty &&
+  !js.isEmpty &&
     (r.sites.any fun site => ReadOnly.matchesSite js site && checkSite g r site) &&
     js.all fun j => (code.lookup j).any fun dest =>
       (!late || dest.marked.contains "entry") && (!dest.mayWrite || b.mayWrite) &&
@@ -54,6 +54,9 @@ def accepts (g : Graph) (code : Code) (r : Row) (b : Entry) (late : Bool) (a : C
       | .fn n => dest.fn.name == n && js.length == 1
       | .indirect (.reg _) => true
       | _ => false
+
+def accepts (g : Graph) (code : Code) (r : Row) (b : Entry) (late : Bool) (a : Call) : Bool :=
+  b.sources.isNone && importOK g code r b late a
 
 def scan (goal : Goal) (g : Graph) (code : Code) (r : Row) (b : Entry) (term : Term) :
     Bool → List Stmt → Bool
@@ -318,7 +321,7 @@ private theorem transfer (ok : checkPart goal g code code = true)
     rw [pc] at cur
     obtain ⟨r, phase, _, _, here⟩ := cur
     simp [ReadOnly.choices, Code.lookup_image, found] at missing
-    simp [scan, call, ext, accepts, missing] at here
+    simp [scan, call, ext, accepts, importOK, missing] at here
   | @invoke f name a rest j body args rt u after pc call ext target callee entry =>
     rw [pc] at cur
     obtain ⟨r, phase, all, prior, here⟩ := cur
@@ -327,8 +330,8 @@ private theorem transfer (ok : checkPart goal g code code = true)
     obtain ⟨dest, hit, rfl⟩ := callee
     simp only [call, scan, ext, Bool.false_eq_true, ↓reduceIte, Bool.and_eq_true] at here
     have allowed := here.1
-    simp only [accepts, Bool.and_eq_true] at allowed
-    obtain ⟨⟨⟨empty, _⟩, _⟩, every⟩ := allowed
+    simp only [accepts, importOK, Bool.and_eq_true] at allowed
+    obtain ⟨empty, ⟨_, _⟩, every⟩ := allowed
     have slot := List.all_eq_true.mp every _ target
     simp only [hit, Option.any_some, Bool.and_eq_true, Bool.or_eq_true, Bool.not_eq_true'] at slot
     have ready : late = true → dest.marked.contains "entry" = true := by

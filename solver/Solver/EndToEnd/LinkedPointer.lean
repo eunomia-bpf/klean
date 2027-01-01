@@ -8,7 +8,6 @@ assumed in the fixed-address image. -/
 namespace Solver.EndToEnd.LinkedPointer
 open Solver.Core Solver.Binary.Artifact Solver.Machine.Image
 open Solver.EndToEnd.LinkedBlock X86
-open Solver.Isa.Jit.Expansion.X64 (fetch_append)
 
 private def copy (src : PhysicalMemory) (m : Mem) (base : Nat) : Nat → Mem
   | 0 => m
@@ -58,13 +57,8 @@ theorem store_loaded {img : Image} (ok : Solver.Machine.Image.check img = true) 
 
 theorem fetch_mirror (m : Mem) (pc n : Nat) :
     Solver.Isa.Jit.Expansion.X64.fetch m (BitVec.ofNat 64 pc) n =
-      (fetch (mirror m) pc n).map UInt8.toBitVec := by
-  induction n generalizing pc with
-  | zero => rfl
-  | succ n ih =>
-    rw [Nat.add_comm n 1, fetch_append, ← BitVec.ofNat_add, ih, Nat.add_comm 1 n, fetch]
-    simp [Solver.Isa.Jit.Expansion.X64.fetch, List.range_one, mirror]
-    rfl
+      (fetch (mirror m) pc n).map UInt8.toBitVec :=
+  mirror_fetch m pc n
 
 structure Row where
   slot : Nat
@@ -174,15 +168,10 @@ private theorem runs {m : Mem} {slot pc : Nat} {xs : Block} (s : State p) (i : C
   have good : Good a i := by
     simp only [Good, a, start, cpu_install, code_install, target, fetch_mirror, bytes]
     exact ⟨rfl, (Bool.and_eq_true_iff.mp ok).2, fun _ => ⟨rfl, trivial⟩⟩
-  obtain ⟨t, path, done⟩ := complete good
-  rw [show code a i = xs from code_install ..] at path
-  obtain ⟨_, lifted, _, rfl⟩ := (simulation p i).sound_steps path (s₂ := a) ⟨good, rfl⟩
-  have same : ∀ tr, mapTrace some tr = tr := by
-    intro tr
-    induction tr <;> simp_all only [mapTrace]
-  rw [same] at lifted
+  have run := good.execution
+  rw [show code a i = xs from code_install ..] at run
   refine ⟨stable_of_frame (M := machine p i true) (fun u => Good u i) good target ?_,
-    verified good, t, path, lifted, done⟩
+    verified good, run⟩
   intro u l v valid edge
   have cert := verified valid
   exact ⟨cert.reachPost v ⟨_, Steps.single edge⟩, (cert.stepGuar u l v (.refl _) edge).2⟩
@@ -204,14 +193,9 @@ theorem graphRuns {m : Mem} {slot pc : Nat} {xs : Block} (s : State p) (i : CpuI
   let a := start m slot s i xs
   let g := LinkedGraph.layout (BitVec.ofNat 64 pc) xs
   have good : LinkedGraph.Good g a i := by
-    refine ⟨?_, (Bool.and_eq_true_iff.mp ok).2, LinkedGraph.windows (c := cpu a i) ?_, ?_⟩
-    · simp only [a, start, cpu_install]; rfl
-    · simp only [a, start, cpu_install, fetch_mirror, bytes]
-    · simp only [a, start, cpu_install, code_install, target, g]
-      intro ne
-      cases xs with
-      | nil => contradiction
-      | cons x tail => exact ⟨rfl, LinkedGraph.boundary_iff.mpr ⟨x, List.mem_cons_self ..⟩⟩
+    simp only [a, start, target]
+    apply LinkedGraph.good_install s i m ok
+    rw [fetch_mirror, bytes]
   refine ⟨stable_of_frame (M := LinkedGraph.machine p i g true)
     (fun u => LinkedGraph.Good g u i) good target ?_, LinkedGraph.verified good, ?_⟩
   · intro u l v valid edge

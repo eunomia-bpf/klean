@@ -115,11 +115,7 @@ abbrev Code := List ((Nat × Bool) × List UInt8)
 def atKey (g : Code) (pc : Val) (nested : Bool) : Bool :=
   (g.lookup (pc.toNat, nested)).isSome
 
-def decode (bs : List UInt8) : Option Action := do
-  let some (.user ins) := Solver.Binary.decode bs | none
-  let a ← classify ins.op
-  guard (decide (a.op = ins.op) && !a.op.lockIllegal)
-  return a
+def decode := Solver.Binary.decodeAs classify Action.op
 
 def edges (g : Code) (stack nested : Bool) (next : Val) : Action → Bool
   | .plain d i => i.valid && (!nested || decide (d ≠ .rsp)) && atKey g next nested
@@ -158,16 +154,8 @@ def frame (stack : Bool) (a b : Cpu) : Prop :=
   b.mem = a.mem ∨ (stack = true ∧ ∃ v, b.mem = (a.push .q v).mem)
 
 theorem legal_decode {bs : List UInt8} {i : Action} (h : decode bs = some i) :
-    i.op.lockIllegal = false := by
-  unfold decode at h
-  split at h <;> try contradiction
-  simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, guard, pure] at h
-  obtain ⟨_, _, _, ok, eq⟩ := h
-  cases eq
-  split at ok
-  · rename_i good
-    simpa only [Bool.not_eq_true'] using (Bool.and_eq_true_iff.mp good).2
-  · contradiction
+    i.op.lockIllegal = false :=
+  (Solver.Binary.decodeAs_exact h).2
 
 set_option maxHeartbeats 1500000 in
 theorem advance {g : Code} {stack nested : Bool} (a : Cpu) (i : Action) (n : Nat)

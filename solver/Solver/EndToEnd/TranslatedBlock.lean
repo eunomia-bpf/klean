@@ -181,46 +181,41 @@ theorem advance {s : State p} (ok : Ready pt s i) (more : code s i ≠ []) :
   cases h : code s i with
   | nil => contradiction
   | cons x xs =>
-    rw [h, LinkedBlock.check] at ck
-    cases d : LinkedBlock.decode x with
-    | none => simp [d] at ck
-    | some a =>
-      simp only [d, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at ck
-      obtain ⟨⟨legal, terminal⟩, tail⟩ := ck
-      rw [h, List.flatten_cons] at got bound
-      obtain ⟨mid, front, back⟩ := split_read x xs.flatten got
-      obtain ⟨mem, linear⟩ := a.frame x.length _ live legal
-      have fall (ne : xs ≠ []) : (a.run x.length (cpu s i)).stopped = false ∧
-          (a.run x.length (cpu s i)).rip.toNat = (cpu s i).rip.toNat + x.length := by
-        obtain ⟨rip, active⟩ := linear (by simp [terminal, ne])
-        rw [List.length_append] at bound
-        have pos : 0 < xs.flatten.length := by
-          cases xs with
-          | nil => contradiction
-          | cons y ys =>
-            cases y with
-            | nil => simp [LinkedBlock.check, LinkedBlock.decode] at tail
-            | cons b bs => simp
-        have pcEq : (a.run x.length (cpu s i)).rip.toNat = (cpu s i).rip.toNat + x.length := by
-          rw [rip, BitVec.toNat_add, BitVec.toNat_ofNat,
-            Nat.mod_eq_of_lt (show x.length < 2^64 by omega), Nat.mod_eq_of_lt (by omega)]
-        exact ⟨active, pcEq⟩
-      refine ⟨put s i (a.run x.length (cpu s i)) xs mid, ?_, ?_, ?_, rfl, by simp, ?_, ?_⟩
-      · simp [machine, h, front, d, mem]
-      · simp only [Ready, code_put, cpu_put, tlb_put]
-        refine ⟨tail, fun ne => ?_⟩
-        obtain ⟨active, pcEq⟩ := fall ne
-        rw [List.length_append] at bound
-        rw [pcEq]
-        exact ⟨active, by omega, last, back⟩
-      · rw [cpu_put, mem]
-      · intro y ys eq
-        cases eq
-        rw [tlb_put, cpu_put]
-        exact ⟨front, fun ne => (fall ne).2⟩
-      · intro g same left
-        refine ⟨LinkedBlock.install g i (a.run x.length (cpu s i)) xs, ?_, by simp, by simp⟩
-        simp [LinkedBlock.machine, left, same, d]
+    rw [h] at ck
+    obtain ⟨a, d, tail, mem, linear⟩ := LinkedBlock.checked_head ck live
+    rw [h, List.flatten_cons] at got bound
+    obtain ⟨mid, front, back⟩ := split_read x xs.flatten got
+    have fall (ne : xs ≠ []) : (a.run x.length (cpu s i)).stopped = false ∧
+        (a.run x.length (cpu s i)).rip.toNat = (cpu s i).rip.toNat + x.length := by
+      obtain ⟨rip, active⟩ := linear ne
+      rw [List.length_append] at bound
+      have pos : 0 < xs.flatten.length := by
+        cases xs with
+        | nil => contradiction
+        | cons y ys =>
+          cases y with
+          | nil => simp [LinkedBlock.check, LinkedBlock.decode, LinkedBlock.decodeWith] at tail
+          | cons b bs => simp
+      have pcEq : (a.run x.length (cpu s i)).rip.toNat = (cpu s i).rip.toNat + x.length := by
+        rw [rip, BitVec.toNat_add, BitVec.toNat_ofNat,
+          Nat.mod_eq_of_lt (show x.length < 2^64 by omega), Nat.mod_eq_of_lt (by omega)]
+      exact ⟨active, pcEq⟩
+    refine ⟨put s i (a.run x.length (cpu s i)) xs mid, ?_, ?_, ?_, rfl, by simp, ?_, ?_⟩
+    · simp [machine, h, front, d, mem]
+    · simp only [Ready, code_put, cpu_put, tlb_put]
+      refine ⟨tail, fun ne => ?_⟩
+      obtain ⟨active, pcEq⟩ := fall ne
+      rw [List.length_append] at bound
+      rw [pcEq]
+      exact ⟨active, by omega, last, back⟩
+    · rw [cpu_put, mem]
+    · intro y ys eq
+      cases eq
+      rw [tlb_put, cpu_put]
+      exact ⟨front, fun ne => (fall ne).2⟩
+    · intro g same left
+      refine ⟨LinkedBlock.install g i (a.run x.length (cpu s i)) xs, ?_, by simp, by simp⟩
+      simp [LinkedBlock.machine, left, same, d]
 
 def simulation (p : Platform) (pt : PageTable) (i : CpuId) :
     ForwardSim (machine p pt i) (LinkedBlock.machine p i false) some where
@@ -242,29 +237,19 @@ def contract (p : Platform) (pt : PageTable) (i : CpuId) : Contract (platform p)
 
 theorem verified {s : State p} (ok : Ready pt s i) :
     ContractSatisfied (machine p pt i) s (contract p pt i) := by
-  have inv : ∀ u, Reachable (machine p pt i) s u → Ready pt u i := by
-    refine Reachable.invariant_induction (Inv := fun u => Ready pt u i) ok ?_
-    intro u l t good step
-    have ne : code u i ≠ [] := fun h => by simp [machine, h] at step
-    obtain ⟨_, det, next, _⟩ := advance good ne
-    exact (det l t |>.mp step).2.symm ▸ next
-  refine ⟨ok, ?_, inv, fun _ _ _ => trivial⟩
-  intro u l t reach step
+  refine Solver.Binary.checked_execution ok (fun _ h => h) (fun _ => trivial) ?_
+  intro u l t good step
   have ne : code u i ≠ [] := fun h => by simp [machine, h] at step
-  obtain ⟨_, det, _, mem, ram, _⟩ := advance (inv u reach) ne
+  obtain ⟨_, det, next, mem, ram, _⟩ := advance good ne
   obtain ⟨_, rfl⟩ := (det l t).mp step
-  exact ⟨mem, ram⟩
+  exact ⟨next, mem, ram⟩
 
 theorem complete {s : State p} (ok : Ready pt s i) :
     ∃ t, Steps (machine p pt i) s (List.replicate (code s i).length .tau) t ∧ code t i = [] := by
-  generalize h : code s i = xs
-  induction xs generalizing s with
-  | nil => exact ⟨s, .refl _, h⟩
-  | cons x xs ih =>
-    obtain ⟨u, det, next, _, _, eq, _⟩ := advance ok (by simp [h])
-    obtain ⟨t, path, done⟩ := ih next (by rw [eq, h]; rfl)
-    rw [List.length_cons, List.replicate_succ]
-    exact ⟨t, .step ((det _ _).mpr ⟨rfl, rfl⟩) path, done⟩
+  apply LinkedBlock.complete_of_tail (inv := fun u => Ready pt u i) ok
+  intro u good ne
+  obtain ⟨t, det, next, _, _, eq, _⟩ := advance good ne
+  exact ⟨t, (det _ _).mpr ⟨rfl, rfl⟩, next, eq⟩
 
 def start (s : State p) (i : CpuId) (pc : Nat) (xs : Block) (cache : Tlb)
     (m : PhysicalMemory) : State p :=
@@ -377,12 +362,8 @@ theorem runs {xs : Block} (ok : LinkedBlock.accept pc xs = true)
   have left : code (start s i pc xs cache m) i = xs := code_put ..
   rw [left] at path
   have eq : cpu (start s i pc xs cache m) i = cpu (LinkedBlock.entry s i pc xs) i := cpu_put ..
-  obtain ⟨u, graph, _, same, rest⟩ := (simulation p pt i).sound_steps path
+  obtain ⟨u, graph, _, same, rest⟩ := Solver.Binary.replay_steps (simulation p pt i) path
     (s₂ := LinkedBlock.entry s i pc xs) ⟨good, eq.symm, by rw [left]; exact LinkedBlock.code_install ..⟩
-  have idTrace : ∀ tr, mapTrace some tr = tr := by
-    intro tr
-    induction tr <;> simp_all only [mapTrace]
-  rw [idTrace] at graph
   refine ⟨verified good, prefixes good left ?_ (of_decide_eq_true bound) ?_,
     t, u, path, graph, same, done, rest.trans done⟩
   · simp only [start, cpu_put, LinkedBlock.entry, LinkedBlock.cpu_install,

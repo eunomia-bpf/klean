@@ -7,6 +7,7 @@ import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
+import Solver.Machine.Memory.Lock
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
@@ -827,7 +828,13 @@ open Lean
     ``EDSL.ELF.segment_inside_pages,
     ``EDSL.ELF.install_preserves_existing,
     ``EDSL.WordMath.countInvariant_increment32,
-    ``Klean.Llvm.refines_addFn_drop_nsw]
+    ``Klean.Llvm.refines_addFn_drop_nsw,
+    ``Solver.Machine.Memory.Lock.Inv.initial,
+    ``Solver.Machine.Memory.Lock.Inv.holder_reads,
+    ``Solver.Machine.Memory.Lock.Inv.acquire_free,
+    ``Solver.Machine.Memory.Lock.Inv.step,
+    ``Solver.Machine.Memory.Lock.sound,
+    ``Solver.Machine.Memory.Lock.satisfied]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} generic solver statements)"

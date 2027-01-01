@@ -66,5 +66,32 @@ class LeanCodeLinesTest(unittest.TestCase):
         self.assertEqual(flagged(["partial def f := 1"]), [1])
 
 
+class KeepStringsTest(unittest.TestCase):
+    """The kernel-hardcoding scan keeps string contents: a target-specific
+    name inside a string literal is still a reference in the source."""
+
+    HARDCODE = re.compile(
+        r'\b(task_struct|mm_struct|vmlinux|printk)\b', re.IGNORECASE)
+
+    def hardcode(self, lines):
+        return [lineno for lineno, code in
+                check_generic_only.lean_code_lines(lines, keep_strings=True)
+                if self.HARDCODE.search(code)]
+
+    def test_name_in_string_is_flagged(self):
+        self.assertEqual(self.hardcode(['def s := "task_struct"']), [1])
+        self.assertEqual(self.hardcode([r'def s := "a\" vmlinux"']), [1])
+
+    def test_name_in_comment_is_not_flagged(self):
+        self.assertEqual(self.hardcode(['-- task_struct', 'def s := "ok"']), [])
+        self.assertEqual(self.hardcode(['/- mm_struct -/', 'def ok := 1']), [])
+        self.assertEqual(
+            self.hardcode(['/- outer', '/- inner', '-/', 'def ok := 1', '-/']), [])
+
+    def test_delimiter_in_string_does_not_open_comment(self):
+        self.assertEqual(self.hardcode(['def s := "/-"', 'def x := "vmlinux"']), [2])
+        self.assertEqual(self.hardcode(['def s := "--"', 'def x := "printk"']), [2])
+
+
 if __name__ == "__main__":
     unittest.main()

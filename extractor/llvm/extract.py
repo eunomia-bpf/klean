@@ -268,6 +268,10 @@ def strip_attrs(p):
     return out
 
 
+# LLVM writes `0x...` only for floating point; integer hex is `u0x` or `s0x`.
+FP_LITERAL = r"(?:f?0x[KLMHR]?[0-9A-Fa-f]+|-?[0-9]+\.[0-9]*(?:e[+-]?[0-9]+)?)"
+
+
 def read_val(s, i):
     """Read a (possibly typed) operand starting at i. Returns (val, i)."""
     n = len(s)
@@ -313,10 +317,11 @@ def read_val(s, i):
     m = re.match(r"@[A-Za-z0-9_.$-]+", s[i:])
     if m:
         return (m.group(0), "glob"), i + m.end()
-    m = re.match(r"-?[0-9]+", s[i:])
+    # Before integers: both FP spellings start with an integer.
+    m = re.match(FP_LITERAL, s[i:])
     if m:
-        return (m.group(0), "int"), i + m.end()
-    m = re.match(r"0x[0-9a-fA-F]+", s[i:])
+        return (m.group(0), "float"), i + m.end()
+    m = re.match(r"-?[0-9]+", s[i:])
     if m:
         return (m.group(0), "int"), i + m.end()
     for kw in ("null", "undef", "poison", "true", "false", "zeroinitializer"):
@@ -1777,6 +1782,9 @@ def lean_val(x, bits=64):
         return "Val.poison"
     if x in ("true", "false"):
         return f"(Val.int {bits} {1 if x == 'true' else 0})"
+    # The word evaluator has no floating-point values.
+    if re.match(FP_LITERAL, x):
+        return UNSIZED
     mnum = re.match(r"^(-?[0-9]+)\b", x)
     if mnum:
         return f"(Val.int {bits} ({int(mnum.group(1), 0)}))"

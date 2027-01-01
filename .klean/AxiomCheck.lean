@@ -35,6 +35,7 @@ import Solver.EndToEnd.AccessOrder
 import Solver.EndToEnd.Flow
 import Solver.Flow.Edge
 import Solver.EndToEnd.Dispatch
+import Solver.Llvm.ReducedProduct
 import Solver.Flow.Projection
 import Solver.FlowCheck
 import Solver.Machine.DMA
@@ -1164,6 +1165,17 @@ open Lean
     ``Solver.Machine.Memory.eventually_commits,
     ``Solver.Machine.Memory.eventually_empty]
   let bad := Klean.badAxiomsOf env cs
+  let reduced := [
+    ``Klean.Llvm.Reduced.reduce_exact,
+    ``Klean.Llvm.Reduced.binary_sound,
+    ``Klean.Llvm.Reduced.address_sound,
+    ``Klean.Llvm.Reduced.signExtend_sound,
+    ``Klean.Llvm.Reduced.test_sound,
+    ``Klean.Llvm.Reduced.preserve,
+    ``Klean.Llvm.Reduced.represented,
+    ``Klean.Llvm.Reduced.verified]
+  let bad := bad ++ Klean.badAxiomsOf env reduced
+  let cs := cs ++ reduced
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} generic solver statements)"
 

@@ -7,14 +7,28 @@ open EnvSpec
 
 private def trim (s : String) : String := s.trimAscii.toString
 
-/-- Parse one contract line's provenance field. -/
+/-- Parse one contract line's provenance field. The field must be exactly
+`verified` or `assumed:<nonempty reason>`; anything else, including a bare
+`assumed:` or a value such as `verified = assumed:pending`, is malformed.
+The reason may itself contain ` = `. -/
 private def parseProvenance (field : String) : Except String Provenance :=
-  match trim field with
-  | "verified" => .ok .verified
-  | other =>
-    match (other.splitOn "assumed:")[1]? with
-    | some reason => .ok (.assumed (trim reason))
-    | none => .error s!"malformed provenance: {field}"
+  let field := trim field
+  if field == "verified" then
+    .ok .verified
+  else if field.startsWith "assumed:" then
+    let reason := trim (field.drop (String.length "assumed:") |>.toString)
+    if reason.isEmpty then .error s!"malformed provenance: {field}"
+    else .ok (.assumed reason)
+  else
+    .error s!"malformed provenance: {field}"
+
+/-- Split `line` at the first ` = `, returning the exact key and the rest
+verbatim. Later ` = ` occurrences stay in the value. -/
+private def splitKeyValue (line : String) : Option (String × String) :=
+  match line.splitOn " = " with
+  | [] => none
+  | [_] => none
+  | key :: rest => some (key, String.intercalate " = " rest)
 
 /-- Parse a declarative env-spec manifest: `pack = <name>` lines and
 `contract = <symbol> | <summary> | verified` or `| assumed:<reason>` lines.
@@ -25,18 +39,20 @@ def parseManifest (text : String) : Except String Library := do
   for line in text.splitOn "\n" do
     let line := trim line
     if line.isEmpty || line.startsWith "#" then continue
-    match (line.splitOn " = ")[1]? with
-    | none => throw s!"malformed manifest line: {line}"
-    | some rest =>
-      if line.startsWith "pack" then
-        if pack.isSome then throw "duplicate pack line in manifest"
-        pack := some (trim rest)
-      else if line.startsWith "contract" then
-        let fields := rest.splitOn " | "
-        if fields.length != 3 then throw s!"malformed contract line: {line}"
-        let prov ← parseProvenance fields[2]!
-        contracts := contracts ++ [⟨trim fields[0]!, trim fields[1]!, prov⟩]
-      else throw s!"unknown manifest line: {line}"
+    let some (key, rest) := splitKeyValue line
+      | throw s!"malformed manifest line: {line}"
+    if key == "pack" then
+      if pack.isSome then throw "duplicate pack line in manifest"
+      pack := some (trim rest)
+    else if key == "contract" then
+      let fields := rest.splitOn " | "
+      if fields.length != 3 then throw s!"malformed contract line: {line}"
+      let symbol := trim fields[0]!
+      if contracts.any (fun c => c.symbol == symbol) then
+        throw s!"duplicate contract symbol '{symbol}' in manifest"
+      let prov ← parseProvenance fields[2]!
+      contracts := contracts ++ [⟨symbol, trim fields[1]!, prov⟩]
+    else throw s!"unknown manifest line: {line}"
   match pack with
   | some name => pure ⟨name, contracts⟩
   | none => throw "manifest has no pack line"
@@ -60,6 +76,22 @@ def select (names : List String)
       throw s!"duplicate env_packs entry '{name}'"
     packs := lib :: packs
   return packs.reverse
+
+/-- Like `select`, but a name not among the built-in `available` libraries is
+first resolved from a declarative manifest `envspec-<name>.manifest` under
+`packDir`. A missing manifest leaves the name unknown, so `select` still
+rejects it; a present but malformed manifest is an error. -/
+def selectWithManifests (names : List String) (packDir : System.FilePath)
+    (available : List Library := [Posix.lib]) : IO (Except String (List Library)) := do
+  let mut libs := available
+  for name in names do
+    if libs.any (·.name == name) then continue
+    let path := packDir / s!"envspec-{name}.manifest"
+    if !(← path.pathExists) then continue
+    match ← loadLibrary path.toString with
+    | .ok lib => libs := libs ++ [lib]
+    | .error msg => return .error msg
+  pure (select names libs)
 
 /-- Keep the contract's own provenance. Matching a name supplies no evidence
 about the implementation linked by the C project. -/

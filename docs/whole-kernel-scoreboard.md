@@ -26,7 +26,7 @@ inline assembly inventories.
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
-| [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 912 | 912 | 912 |
+| [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [Step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,638 | 2,638 | 2,638 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -143,14 +143,17 @@ store that serves data, instruction fetch and stack reads. The first step
 must advance RIP by four and preserve the rest of the CPU and memory.
 A frame proof keeps the slot value fixed in every reachable state.
 
-For **912 of those slots at 651 targets**, Lean checks a defined function
+For **1,093 of those slots at 783 targets**, Lean checks a defined function
 symbol, its executable section, entry address and exact extent in the file.
-A second proof runs the complete straight-line partition from the loaded
-target. The memory and slot contracts hold through 544 near returns and
-368 direct jumps. Of these,
-779 slots lead to work between ENDBR64 and the transfer. The remaining
-3,032 landing proofs give no credit for a complete body. The 651 targets
-already occur among the 1,833 ranges above.
+A second proof starts from the loaded target. Straight-line targets run the
+complete partition: 597 slots reach a near return and 393 a direct jump.
+The other 103 slots lead to conditional control flow and use the
+`LinkedGraph` checker. Every finite execution from such a target keeps the
+slot and memory fixed, and every reachable running state can step.
+Termination is not claimed for these. In total 960 slots lead to work between
+ENDBR64 and the transfer. The remaining 2,851 landing proofs give no credit
+for a complete body. The 783 targets already occur among the 2,774 ranges
+above.
 
 Candidate enumeration and alias names are external. A matching word may be data
 that no caller uses. The proof starts at the selected entry and covers

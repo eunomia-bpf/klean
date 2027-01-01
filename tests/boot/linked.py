@@ -28,7 +28,7 @@ def main():
             "transfer": "leaq 8(%rdi), %rsi; jmp read",
             "select_value": ("movzbl 8(%rdi,%r12,2), %eax; shrl $2, %eax; "
                              "cmpq $0, (%rsi); cmovne %edx, %eax; sete %cl; ret"),
-            "split_path": "testq %rdi, %rdi; je 1f; movslq (%rdi), %rax; ret; 1: xor %eax,%eax; ret",
+            "split_path": "endbr64; testq %rdi, %rdi; je 1f; movslq (%rdi), %rax; ret; 1: xor %eax,%eax; ret",
             "back_edge": "1: dec %ecx; jne 1b; ret",
             "branch_store": "test %ecx,%ecx; je 1f; movl $1, (%rsi); 1: ret",
             "mid_instruction": "je 1f+1; 1: movl $1,%eax; ret",
@@ -45,7 +45,7 @@ def main():
         source.write_text(".text\n.globl read\n" + "".join(
             f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
             for name, body in cases.items()) + ".globl alias_read\n.set alias_read,read\n"
-            ".data\n.balign 8\n.quad read, alias_read, write, 0\n")
+            ".data\n.balign 8\n.quad read, alias_read, write, 0, split_path\n")
         subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,read", source, "-o", elf],
                        check=True)
         # Put every load segment at a different physical address.
@@ -82,11 +82,11 @@ def main():
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
         pointers = report["pointers"]
-        assert pointers["landing"] == dict(Extracted=3, LocallyCertified=2,
-                                          ConditionallyMachineVerified=2, ClosedForProperty=2)
+        assert pointers["landing"] == dict(Extracted=4, LocallyCertified=3,
+                                          ConditionallyMachineVerified=3, ClosedForProperty=3)
         assert pointers["missed"] == {"no_landing": 1}
         assert pointers["write_exclusion"] == pointers["landing"]
-        assert pointers["complete_targets"] == pointers["targets"] == 1
+        assert pointers["complete_targets"] == pointers["targets"] == 2
         rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
         assert {tuple(row["symbols"]): row["exit"] for row in rows} == {
             ("alias_read", "read"): "return", ("transfer",): "direct_jump",
@@ -107,7 +107,7 @@ def main():
         assert spans[0]["bytes"] == "fa6548ff0508000000" and spans[1]["bytes"] == "fb58"
         bound = json.loads(result)["step_bound"]
         assert bound["tiers"]["Extracted"] == len(cases)
-        assert bound["tiers"]["ClosedForProperty"] == 4 and bound["largest"] == 6
+        assert bound["tiers"]["ClosedForProperty"] == 4 and bound["largest"] == 7
         steps = {row["symbols"][0]: row["steps"] for row in rows if "steps" in row}
         assert set(steps) == {"alias_read", "transfer", "select_value", "split_path"}
         assert steps["alias_read"] == 4 and steps["transfer"] == 2
@@ -126,7 +126,7 @@ def main():
         assert json.loads(changed)["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
         after = json.loads(changed)["pointers"]
         assert after["landing"] == pointers["landing"]
-        assert after["write_exclusion"]["ClosedForProperty"] == 0
+        assert after["write_exclusion"]["ClosedForProperty"] == 1
 
         # The original receipt must reject changes in code, slot or symbol extent.
         def rejected():

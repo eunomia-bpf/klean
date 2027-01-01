@@ -143,7 +143,9 @@ def replay(elf, work, ranges, blocks, digest):
             part = rows[j:j+32]
             name = f"cert{batches}"
             vals = ", ".join(f"⟨{r['slot']}, {r['pc']}, {body(r)}, "
-                             f"{r.get('table', 0)}, {r.get('symbol', 0)}⟩" for r in part)
+                             f"{r.get('table', 0)}, {r.get('symbol', 0)}, "
+                             f"{str(r.get('exit') == 'conditional_graph').lower()}⟩"
+                             for r in part)
             lines.extend([f"def rows{batches} : List Row := [{vals}]",
                           f"theorem {name} : ∀ r ∈ rows{batches}, Receipt binary image r :=",
                           f"  batch parsed ok{d} mem{d} ok{t} mem{t} (by decide +kernel)",

@@ -46,6 +46,9 @@ def main():
             "write": "movq %rax, 8(%rdi); ret",
             "multi": ("movb $1, (%rsi); movw %ax, 2(%rsi,%rdi,2); "
                       "movl %eax, (%rsi); jmp read"),
+            "stack": "pushq %rsp; movb $1, (%rsp); pushw %ax; popw %dx; popq %rsp; ret",
+            "stack_mem": "pushq (%rsp); popq %r9; movl %r9d, (%rdi); jmp read",
+            "pop_mem": "pushq %rax; popq (%rsp); ret",
             "truncated": "movq %rdx, (%rdi)",
             "trailing": "movq %rdx, (%rdi); ret; ret",
             "early": "ret; ret",
@@ -110,13 +113,14 @@ def main():
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
         writes = report["writes"]
-        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=5,
-                                       ConditionallyMachineVerified=5, ClosedForProperty=5)
-        assert writes["store_widths"] == {"1": 6, "2": 3, "4": 4, "8": 4}
+        assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=7,
+                                       ConditionallyMachineVerified=7, ClosedForProperty=7)
+        assert writes["store_widths"] == {"1": 7, "2": 4, "4": 5, "8": 6}
         stores = [json.loads(line) for line in (out / "writes.jsonl").read_text().splitlines()]
         assert {r["symbols"][0]: r["stores"] for r in stores} == {
             "write": [8], "multi": [1, 2, 4], "byte_store": [1],
-            "arithmetic": [8, 4, 2, 1, 1], "logic": [8, 4, 2, 1, 1, 4, 8]}
+            "arithmetic": [8, 4, 2, 1, 1], "logic": [8, 4, 2, 1, 1, 4, 8],
+            "stack": [8, 1, 2], "stack_mem": [8, 4]}
         # A same-size change to the store displacement invalidates the original proof.
         off = next(r["offset"] for r in stores if r["symbols"] == ["write"])
         modified = image.copy()
@@ -150,9 +154,9 @@ def main():
             return (f"\u27e8{claim['table']}, {claim['symbol']}, {claim['pc']}, "
                     f"{claim['body']}, {claim['stores']}\u27e9")
 
-        def stale_claim(name, claim, proposition):
+        def stale_claim(name, row, claim, proposition):
             path = work / f"{name}.lean"
-            source = proof.replace(row_claim(marked), claim)
+            source = proof.replace(row_claim(row), claim)
             assert source != proof and claim in source
             path.write_text(source)
             result = subprocess.run(["lake", "env", "lean", path], cwd=ROOT,
@@ -161,9 +165,12 @@ def main():
             assert result.returncode and "decide" in result.stdout, result.stdout
             assert proposition in result.stdout and "is false" in result.stdout, result.stdout
 
-        stale_claim("StaleWidth", row_claim(marked, stores=[4]), "stores := [4]")
-        stale_claim("StaleSymbol", row_claim(marked, symbol=other["symbol"]),
+        stale_claim("StaleWidth", marked, row_claim(marked, stores=[4]), "stores := [4]")
+        stale_claim("StaleSymbol", marked, row_claim(marked, symbol=other["symbol"]),
                     f"symbol := {other['symbol']}")
+        stack = next(r for r in stores if r["symbols"] == ["stack"])
+        stale_claim("ReorderedPush", stack, row_claim(stack, stores=[2, 1, 8]),
+                    "stores := [2, 1, 8]")
         intact = subprocess.run(["lake", "env", "lean", out / "Writes.lean"], cwd=ROOT,
                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert intact.returncode == 0, intact.stdout
@@ -266,7 +273,8 @@ def main():
         elf.write_bytes(mutated.replace(load, bytes.fromhex("48894708")))
         changed = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "changed"],
                                           cwd=ROOT, text=True)
-        assert json.loads(changed)["writes"]["tiers"]["ClosedForProperty"] == 6
+        changed_writes = json.loads(changed)["writes"]["tiers"]["ClosedForProperty"]
+        assert changed_writes == writes["tiers"]["ClosedForProperty"] + 1
         assert json.loads(changed)["tiers"]["ClosedForProperty"] == 6
         assert json.loads(changed)["interleaved"]["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2

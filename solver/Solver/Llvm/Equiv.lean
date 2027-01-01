@@ -660,7 +660,7 @@ structure Rules where
   barrier : String × List Val
   notify : String × List Val
 
-def effect (r : Rules) (stmt : Stmt) : Option Action := do
+def effect (r : Rules) (stmt : Stmt) : Option Memory.Publication.Action := do
   let .call call := stmt.body | none
   let .fn name := call.callee | return .conflict
   let actual := (name, call.args)
@@ -671,7 +671,7 @@ def effect (r : Rules) (stmt : Stmt) : Option Action := do
   none
 
 /-- Reject branching callbacks until all paths can be projected. -/
-def script (r : Rules) (f : Fn) : List Action :=
+def script (r : Rules) (f : Fn) : List Memory.Publication.Action :=
   match f.blocks with
   | [⟨_, body, .ret _⟩] => body.filterMap (effect r)
   | _ => [.conflict]

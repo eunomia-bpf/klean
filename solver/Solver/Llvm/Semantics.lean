@@ -69,6 +69,9 @@ structure Rt where
   asmRet : String → List Word → Option Word := fun _ _ => none
   /-- label of the block we arrived from (for `phi`) -/
   pred : String := ""
+  /-- Shared by the leading phi instructions on this dynamic block visit.
+  The first phi saves the incoming register list before writing its result. -/
+  phiRegs : Option (List (String × Scalar)) := none
   /-- A replay supplies one arbitrary choice per dynamic freeze. -/
   choices : Nat → Word := fun _ => 0
   cursor : Nat := 0
@@ -76,6 +79,12 @@ structure Rt where
   must establish that these allocations never escape to shared memory,
   another CPU, a device or an external call. No implicit stack exemption. -/
   privateBlocks : List Nat := []
+
+def Rt.arrive (r : Rt) (fromLabel : String) : Rt :=
+  { r with pred := fromLabel, phiRegs := none }
+
+def Rt.phiSource (r : Rt) : Rt :=
+  { r with regs := r.phiRegs.getD r.regs, phiRegs := none }
 
 def Rt.get (r : Rt) (name : String) : Option Scalar :=
   (r.regs.find? (fun x => x.1 == name)).map Prod.snd
@@ -323,12 +332,23 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       return { bind (x.freeze ty.bits (r.choices r.cursor)) with cursor := r.cursor + 1 }
   | .phi ty inc =>
       let (v, _) ← inc.find? (fun x => x.2 == r.pred)
-      return bind (← evalScalar r ty.bits v)
+      let src := r.phiSource
+      return { bind (← evalScalar src ty.bits v) with phiRegs := some src.regs }
   | .extractvalue v _ => return bind (← evalScalar r 64 v)
   | .insertvalue v x _ | .extram _ _ v x =>
       let a ← evalScalar r 64 v
       let b ← evalScalar r 64 x
       return bind (if b == .poison then .poison else a)
+
+/-- Even if the result shadows a loop-carried operand, subsequent phis
+read exactly the same predecessor state, including its poison values. -/
+theorem phi_preserves_source {r t : Rt} {name ty inc}
+    (h : applyInstr r name (.phi ty inc) = some t) :
+    t.phiSource = r.phiSource := by
+  simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
+    Option.pure_def, Option.some.injEq] at h
+  obtain ⟨_, _, _, _, rfl⟩ := h
+  cases name <;> rfl
 
 /-- Execute one basic block (its instructions then its terminator). -/
 def runBlock (r : Rt) (blk : Block) : Option (Rt × Term) :=
@@ -367,10 +387,10 @@ def runFn (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") : Option Sc
       let (st, term) ← runBlock r blk
       match ← finish st f.ret term with
       | .done v => return v
-      | .jump t => runFn f fuel' { st with pred := blk.label } t
+      | .jump t => runFn f fuel' (st.arrive blk.label) t
 
 def entryState (f : Fn) (args : List Word) (r : Rt) : Rt :=
-  { r with args, regs := (f.params.zip args).map (fun ((n, _), v) => (n, .word v)) }
+  { r.arrive "" with args, regs := (f.params.zip args).map (fun ((n, _), v) => (n, .word v)) }
 
 def runEntryValue (f : Fn) (fuel : Nat) (args : List Word) (r : Rt := { mem := Mem.empty }) :
     Option Scalar :=

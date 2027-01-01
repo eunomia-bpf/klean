@@ -117,14 +117,79 @@ entry:
   ret i32 %a
 }
 """
+# Every back edge swaps two live values. One of them may be poison.
+# Return the original x after zero to three swaps, never the other value.
+loops = """
+define i32 @swap(i32 %x) {
+entry:
+  %maybe = add nuw i32 %x, 1
+  %count = and i32 %x, 3
+  br label %loop
+loop:
+  %a = phi i32 [ %x, %entry ], [ %b, %loop ]
+  %b = phi i32 [ %maybe, %entry ], [ %a, %loop ]
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %i, %count
+  br i1 %more, label %loop, label %exit
+exit:
+  %odd = trunc i32 %count to i1
+  %saved = select i1 %odd, i32 %b, i32 %a
+  %result = freeze i32 %saved
+  ret i32 %result
+}
+
+define i32 @choices(i32 %x) {
+entry:
+  %sum = add nsw i32 %x, 1
+  br label %loop
+loop:
+  %last = phi i32 [ poison, %entry ], [ %fresh, %loop ]
+  %first = phi i1 [ true, %entry ], [ false, %loop ]
+  %fresh = freeze i32 %sum
+  br i1 %first, label %loop, label %exit
+exit:
+  %delta = sub i32 %fresh, %last
+  ret i32 %delta
+}
+"""
 fixture_path = os.path.join(work, "defined.ll")
-open(fixture_path, "w").write(fixture)
+open(fixture_path, "w").write(fixture + loops)
 functions = K.parse_ll(fixture)
 assert {f["name"] for f in functions} == {"stable", "masked", "roundtrip", "spill", "unchanged"}
 for fn in functions:
     blocks = ", ".join(K.emit_block(b, fn) for b in fn["blocks"])
     lines.append(f'def fn_{fn["name"]} : Fn := {{ name := "{fn["name"]}", '
                  f'params := [("x", .i 32)], ret := .i 32, blocks := [{blocks}] }}')
+for fn in K.parse_ll(loops):
+    blocks = ", ".join(K.emit_block(b, fn) for b in fn["blocks"])
+    lines.append(f'def {fn["name"]} : Fn := {{ name := "{fn["name"]}", '
+                 f'params := [("x", .i 32)], ret := .i 32, blocks := [{blocks}] }}')
+lines.append("""
+def replayRt : Rt := { mem := Mem.empty, choices := fun _ => 123 }
+
+theorem swap_returns (s : System p d) (x y : Word)
+    (h : Effect.runLocal swap 6 (entryState swap [x] replayRt) = some (.word y)) :
+    Returns (p := p) (d := d) (start (p := p) (d := d) s swap x) y [] := by
+  let init := start (p := p) (d := d) s swap x
+  have pc : Effect.enter swap [x] replayRt = some (init.cpus 0).control := by rfl
+  obtain ⟨_, n, _, path⟩ := local_commutes (p := p) (d := d) binding 0 swap [x] replayRt
+    pc h (Steps.single (M := DMA.machine (Effect.platform p) d)
+      (DMA.Step.invlpg (base := Effect.platform p) (d := d) init 0 ⟨16⟩))
+  refine ⟨_, _, path, ?_, by simp [Effect.setControl]⟩
+  simp [accesses]
+
+-- Freeze choices are per dynamic instruction. The second iteration reads
+-- the previous frozen result through a phi. No native choice is assumed.
+def varying : Rt := { replayRt with choices := fun i => 9 + 7 * i }
+#guard Effect.runLocal choices 4 (entryState choices [2147483647] varying) == some (.word 7)
+#guard runEntry choices 4 [2147483647] varying == some 7
+#guard Effect.runLocal choices 4 (entryState choices [0] varying) == some (.word 0)
+
+-- Missing fuel and shared stores cannot be certified as private computation.
+#guard Effect.runLocal swap 5 (entryState swap [3] replayRt) == none
+#guard Effect.runLocal fn_spill 4 (entryState fn_spill [3] replayRt) == none
+""")
 # Check the entire private body with the same prefix checker used by
 # Hardware.internal_steps. No external memory response is available here.
 lines.append("""def privateReturn (x : Word) : Option Scalar := do
@@ -139,6 +204,14 @@ for opt in ("-O0", "-O2"):
     library = os.path.join(work, f"defined{opt}.so")
     subprocess.run(["clang", opt, "-shared", "-fPIC", fixture_path, "-o", library], check=True)
     native = ctypes.CDLL(library)
+    native.swap.argtypes = [ctypes.c_uint32]
+    native.swap.restype = ctypes.c_uint32
+    for x in (0, 1, 2, 7, 2147483647, 4294967295):
+        expected = native.swap(x)
+        assert expected == x
+        lines.append(f"#guard runEntry swap 6 [{x}] == some {expected}")
+        lines.append(f"example (s : System p d) := swap_returns (p := p) (d := d) "
+                     f"s {x} {expected} rfl")
     spill = native.spill
     spill.argtypes = [ctypes.c_uint32]
     spill.restype = ctypes.c_uint32
@@ -167,6 +240,7 @@ if r.returncode != 0:
     print(r.stderr)
     sys.exit(1)
 print("8 private spill observations agree with Clang")
+print("12 loop observations agree with Clang and hardware replay")
 # Deeper UB surface: shift range, div/rem by zero, INT_MIN / -1, GEP out of
 # block bounds, null deref and uninitialised stack reads.
 sem = r"""import Klean.Llvm.Summary

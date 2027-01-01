@@ -51,6 +51,10 @@ def access {α : Type} (resolve : Rt → Word → Nat → Option α) (r : Rt) (t
   guard (0 < w && w ≤ 8)
   return (← resolve r p w, w)
 
+def localTerm : Term → Bool
+  | .callbr .. => false
+  | _ => true
+
 /-- Private accesses share the scalar interpreter, including bounds,
 initialization and per-byte poison. Shared memory and calls suspend for
 a response. The word-only interface cannot carry shared poison stores. -/
@@ -58,16 +62,15 @@ def next (resolve : Resolve) (f : Frame) : Outcome :=
   let r := f.rt
   match f.block.body with
   | [] =>
-    match f.block.term with
-    | .callbr .. => fault "unsupported callbr"
-    | term =>
-      match finish r f.fn.ret term with
+    if !localTerm f.block.term then fault "unsupported callbr"
+    else
+      match finish r f.fn.ret f.block.term with
       | none => fault "invalid terminator"
       | some (.done x) => .ret x
       | some (.jump label) =>
         match f.fn.blocks.find? (fun b => b.label == label) with
         | none => fault "missing target"
-        | some b => .tau (.running ⟨f.fn, b, { r with pred := f.block.label }⟩)
+        | some b => .tau (.running ⟨f.fn, b, r.arrive f.block.label⟩)
   | st :: rest =>
     let cont := resume f rest
     if internal r st.body then
@@ -106,6 +109,21 @@ def runInternal (r : Rt) : List Stmt → Option Rt
   | st :: rest => do
     guard (internal r st.body)
     runInternal (← applyInstr r st.result st.body) rest
+
+/-- Replay a private path with a block budget. Check only the taken
+successors, preserving the dynamic freeze cursor across back edges.
+Failure includes unsupported effects, immediate faults and exhausted fuel.
+A successful path can still return poison. -/
+def runLocal (f : Fn) (fuel : Nat) (r : Rt) (label : String := "entry") : Option Scalar :=
+  match fuel with
+  | 0 => none
+  | fuel' + 1 => do
+    let blk ← f.blocks.find? (fun b => b.label == label)
+    guard (localTerm blk.term)
+    let t ← runInternal r blk.body
+    match ← finish t f.ret blk.term with
+    | .done x => return x
+    | .jump dest => runLocal f fuel' (t.arrive blk.label) dest
 
 theorem runInternal_block {r t : Rt} {body : List Stmt}
     (h : runInternal r body = some t) (label : String) (term : Term) :
@@ -356,6 +374,81 @@ theorem internal_commutes (b : Binding) (c : CpuId) (f : Frame)
   rw [DMA.identity_trace] at path
   exact ⟨(internal_steps b s c f body rest pc checked).trans path,
     (hardware_steps b run).trans (internal_steps b u c f body rest final checked)⟩
+
+/-- A checked path gives both the scalar result and a silent execution.
+The tick count is independent of the surrounding device and memory state. -/
+theorem local_path (b : Binding) (c : CpuId) (f : Fn) {fuel : Nat} {r : Rt}
+    {label : String} {v : Scalar} (checked : runLocal f fuel r label = some v) :
+    runFn f fuel r label = some v ∧
+    ∃ blk n, f.blocks.find? (fun k => k.label == label) = some blk ∧
+      ∀ s : System p d, (s.cpus c).control = .running ⟨f, blk, r⟩ →
+        Steps (machine p d b) s (List.replicate n .tau)
+          (setControl (p := DMA.platform p d) s c (.halted v)) := by
+  induction fuel generalizing r label with
+  | zero => contradiction
+  | succ fuel ih =>
+    simp only [runLocal, Option.bind_eq_bind, Option.bind_eq_some_iff] at checked
+    obtain ⟨blk, found, _, supported, t, body, out, term, rest⟩ := checked
+    have ok : localTerm blk.term = true := by
+      cases h : localTerm blk.term
+      · simp [guard, h, failure] at supported
+      · rfl
+    have scalar : runBlock r blk = some (t, blk.term) :=
+      runInternal_block body blk.label blk.term
+    simp only [runFn, found, Option.bind_eq_bind, Option.bind_some, scalar, term]
+    let last : Frame := ⟨f, { blk with body := [] }, t⟩
+    let stop (s : System p d) := setControl (p := DMA.platform p d) s c (.running last)
+    have path (s : System p d) (pc : (s.cpus c).control = .running ⟨f, blk, r⟩) :
+        Steps (machine p d b) s (List.replicate blk.body.length .tau) (stop s) :=
+      internal_steps b s c ⟨f, blk, r⟩ blk.body [] (by simpa [resume] using pc) body
+    have stopped (s : System p d) : ((stop s).cpus c).control = .running last := by
+      simp [stop, setControl]
+    have ready (s : System p d) : Ready (p := p) (d := d) b (stop s) c := by
+      simp [Ready, stopped, operand, last]
+    cases out with
+    | done x =>
+      cases rest
+      refine ⟨rfl, blk, blk.body.length + 1, rfl, ?_⟩
+      intro s pc
+      have ret : Interleave p d b (stop s) .tau
+          (setControl (p := DMA.platform p d) (stop s) c (.halted v)) :=
+        .cpu c (ready s) (.ret _ last v (stopped s) (by simp [next, last, ok, term]))
+      rw [List.replicate_succ']
+      simpa only [stop, overwrite] using (path s pc).trans (Steps.single ret)
+    | jump dest =>
+      obtain ⟨result, target, n, lookup, tail⟩ := ih rest
+      refine ⟨result, blk, blk.body.length + (n + 1), rfl, ?_⟩
+      intro s pc
+      let nextPC := Control.running ⟨f, target, t.arrive blk.label⟩
+      let u := setControl (p := DMA.platform p d) (stop s) c nextPC
+      have jump : Interleave p d b (stop s) .tau u :=
+        .cpu c (ready s) (.tau _ last nextPC (stopped s)
+          (by simp [next, last, ok, term, lookup, nextPC]))
+      have run := tail u (by simp [u, nextPC, setControl])
+      rw [← List.replicate_append_replicate, List.replicate_succ]
+      simpa only [u, stop, overwrite] using (path s pc).trans (.step jump run)
+
+/-- A private invocation from entry through return can run on either side
+of a hardware trace. Both orders preserve every hardware label and reach
+the same machine state with the scalar result, even when it is poison.
+The binding must justify private block identities for the whole invocation. -/
+theorem local_commutes (b : Binding) (c : CpuId) (f : Fn) (args : List Word) (r : Rt)
+    {fuel : Nat} {v : Scalar} {s u : System p d} {tr}
+    (pc : enter f args r = some (s.cpus c).control)
+    (checked : runLocal f fuel (entryState f args r) = some v)
+    (run : Steps (DMA.machine (platform p) d) s tr u) :
+    runEntryValue f fuel args r = some v ∧
+    ∃ n, let last := setControl (p := DMA.platform p d) u c (.halted v)
+         let silent := List.replicate n Label.tau
+         Steps (machine p d b) s (silent ++ tr) last ∧ Steps (machine p d b) s (tr ++ silent) last := by
+  obtain ⟨result, blk, n, lookup, exec⟩ := local_path (p := p) (d := d) b c f checked
+  simp only [enter, lookup, Option.bind_eq_bind, Option.bind_some, Option.pure_def,
+    Option.some.injEq] at pc
+  let sim := controlSim p d b c (.running ⟨f, blk, entryState f args r⟩) (.halted v)
+  obtain ⟨_, path, final, rfl⟩ := sim.sound_steps run
+    (s₂ := setControl (p := DMA.platform p d) s c (.halted v)) ⟨pc.symm, rfl⟩
+  rw [DMA.identity_trace] at path
+  exact ⟨result, n, (exec s pc.symm).trans path, (hardware_steps b run).trans (exec u final)⟩
 
 theorem Handle.refines {b : Binding} {s t : System p d} {c req res l}
     (h : Handle p d b s c req res l t) :

@@ -17,6 +17,7 @@ import Solver.FlowCheck
 import Solver.Machine.DMA
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
+import Solver.Llvm.Loop
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
 import Solver.Llvm.Symbolic.Ram
@@ -240,6 +241,20 @@ open Lean
     ``Klean.Llvm.Symbolic.signed_cast,
     ``Klean.Llvm.Symbolic.unsigned_cast,
     ``Klean.Llvm.Symbolic.byte,
+    ``Klean.Llvm.Loop.visit_body,
+    ``Klean.Llvm.Loop.run_succ,
+    ``Klean.Llvm.Loop.run_mono,
+    ``Klean.Llvm.Loop.Returns.exit,
+    ``Klean.Llvm.Loop.Returns.goto,
+    ``Klean.Llvm.Loop.Returns.reaches,
+    ``Klean.Llvm.Loop.Returns.loop,
+    ``Klean.Llvm.Loop.Returns.sound,
+    ``Klean.Llvm.Loop.partial_sound,
+    ``Klean.Llvm.Loop.Returns.of_symbolic,
+    ``Klean.Llvm.Loop.Returns.entry_value,
+    ``Klean.Llvm.Loop.Returns.machine_path,
+    ``Klean.Llvm.Loop.get_set_self,
+    ``Klean.Llvm.Loop.get_set_ne,
     ``Klean.Llvm.phi_preserves_source,
     ``Klean.Llvm.Effect.Hardware.local_path,
     ``Klean.Llvm.Effect.Hardware.local_commutes,

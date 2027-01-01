@@ -1655,6 +1655,9 @@ run_meta do
     ``Solver.EndToEnd.WritePath.sent,
     ``Solver.EndToEnd.WritePath.replay,
     ``Solver.EndToEnd.WritePath.trapped,
+    ``Solver.EndToEnd.WritePath.SameBufferMapping.fills,
+    ``Solver.EndToEnd.WritePath.SameBufferMapping.read,
+    ``Solver.EndToEnd.WritePath.returned_buffer,
     ``Solver.EndToEnd.WritePath.roundtrip]
   let bad := Klean.badAxiomsOf (← getEnv) cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"

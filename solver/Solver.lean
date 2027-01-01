@@ -6,6 +6,7 @@ import Solver.EndToEnd
 import Solver.AxiomGate
 import Solver.Flow
 import Solver.Flow.Projection
+import Solver.Flow.Edge
 import Solver.FlowCheck
 import Solver.Llvm.Syntax
 import Solver.Llvm.Memory

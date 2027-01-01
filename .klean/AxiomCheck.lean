@@ -27,6 +27,7 @@ import Solver.EndToEnd.StepBound
 import Solver.EndToEnd.DefinedStores
 import Solver.EndToEnd.AccessOrder
 import Solver.EndToEnd.Flow
+import Solver.Flow.Edge
 import Solver.EndToEnd.Dispatch
 import Solver.Flow.Projection
 import Solver.FlowCheck
@@ -352,6 +353,7 @@ open Lean
     ``Solver.EndToEnd.AccessOrder.Verified.discharge,
     ``Solver.EndToEnd.Flow.verified,
     ``Solver.EndToEnd.Flow.Verified.discharge,
+    ``Solver.Flow.Edge.verified,
     ``Solver.EndToEnd.Dispatch.verified,
     ``Solver.EndToEnd.Dispatch.Verified.discharge,
     ``Solver.Core.View.product_sound,

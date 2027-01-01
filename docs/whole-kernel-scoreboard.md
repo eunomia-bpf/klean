@@ -20,7 +20,7 @@ inline assembly inventories.
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
-| [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
+| [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,774 | 2,774 | 2,774 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
@@ -405,12 +405,12 @@ proofs form a subset of Flow. Empty scopes have no compiled C inputs.
 | ipc | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | kernel/locking | 9 | 138 | 29 | 10 | 561 | 560 | 456 |
 | kernel/sched | 4 | 672 | 187 | 114 | 1,285 | 1,284 | 1,046 |
-| drivers | 88 | 2,386 | 286 | 280 | 1,171 | 1,167 | 698 |
+| drivers | 88 | 2,386 | 286 | 280 | 1,171 | 1,171 | 698 |
 | net | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | crypto | 0 | 0 | 0 | 0 | 0 | 0 | 0 |
 | kernel/bpf | 60 | 2,544 | 676 | 570 | 2,901 | 2,891 | 2,302 |
-| Other | 459 | 7,335 | 1,593 | 1,381 | 9,949 | 9,605 | 6,445 |
-| Total | 773 | 16,979 | 3,402 | 2,757 | 22,069 | 21,677 | 15,814 |
+| Other | 459 | 7,335 | 1,593 | 1,381 | 9,949 | 9,621 | 6,445 |
+| Total | 773 | 16,979 | 3,402 | 2,757 | 22,069 | 21,697 | 15,814 |
 
 For the following four properties the local and conditional counts coincide. Only the
 defined-store property has a smaller closed count.
@@ -452,8 +452,9 @@ only through each function's first multiline `callbr` reproduces the older
 Standalone assembly files are outside this count.
 
 The old cutoff omitted 1,309 instruction receipts, 233 empty compiler
-barriers and 91 unresolved sites. Those 91 comprise 18 control-flow,
-65 ISA contract, 3 privilege and 5 interrupt obligations. Every omitted
+barriers and 91 unresolved sites. The register instruction replay later
+covers 15 of them. The remaining 76 comprise 18 control-flow,
+50 ISA contract, 3 privilege and 5 interrupt obligations. Every omitted
 site also needs binary binding. The sweep checks the two disjoint parts
 against the full stream at each tier and reconciles each part across
 subsystems. Read `callbr_partition` under `assembly` or an individual
@@ -461,9 +462,9 @@ scope for both sets of tiers and the later sites' primary debt.
 
 | Inline assembly sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| Through first `callbr` or end of function | 20,436 | 20,135 | 15,115 | 0 |
-| After first `callbr` | 1,633 | 1,542 | 699 | 0 |
-| Full stream | 22,069 | 21,677 | 15,814 | 0 |
+| Through first `callbr` or end of function | 20,436 | 20,140 | 15,115 | 0 |
+| After first `callbr` | 1,633 | 1,557 | 699 | 0 |
+| Full stream | 22,069 | 21,697 | 15,814 | 0 |
 
 **Atomic ops = 0** counts the LLVM opcodes `atomicrmw`, `cmpxchg` and `fence`.
 The sweep cross-checks these counts against Clang IR. It separately
@@ -485,7 +486,7 @@ These counts are subsets of the 22,069 sites and do not increase that total.
 | Concurrent atomicity | 3,455 | 0 | 0 | 0 |
 
 Of 12,308 sites with a memory clobber, 4,427 are empty compiler barriers,
-7,727 have instruction certificates and 154 remain unresolved. Of the
+7,735 have instruction certificates and 146 remain unresolved. Of the
 locked templates, 3,247 also carry a memory clobber. These populations
 overlap. A clobber constrains the compiler and alone cannot establish
 device visibility.
@@ -495,15 +496,15 @@ device visibility.
 | Empty memory clobber | 4,194 | 4,427 |
 | Empty register constraint | 70 | 75 |
 | Sequential x86lean | 13,776 | 14,708 |
-| System interface | 2,095 | 2,467 |
+| System interface | 2,100 | 2,487 |
 | LNSym | 0 | 0 |
-| PrivAsmTCB | 301 | 392 |
+| PrivAsmTCB | 296 | 372 |
 | Total | 20,436 | 22,069 |
 
-The assembly command and sweep agree on 21,677 locally certified sites.
-Of these, 17,250 reference 218 distinct instruction certificates. Another
+The assembly command and sweep agree on 21,697 locally certified sites.
+Of these, 17,270 reference 227 distinct instruction certificates. Another
 4,427 match one audited empty barrier template. Of 5,457 functions with
-sites, 5,242 have no residual site in the assembly command's classification.
+sites, 5,248 have no residual site in the assembly command's classification.
 
 The sweep independently rechecks site keys, lowering, canonical bytes
 and machine proofs. Of 15,814 conditional results, 11,387 direct sites
@@ -522,17 +523,31 @@ hardware ordering follows. Empty templates with input dependencies
 are excluded from this rule.
 
 The sweep reads the solver's debt assignment for each residual site.
-The first five rows partition all 392 residuals. The last row overlaps
+The first five rows partition all 372 residuals. The last row overlaps
 every category because canonical replay leaves final binary binding open.
 
 | Debt | Sites | Next obligation |
 | --- | ---: | --- |
 | ControlFlowLiftingDebt | 108 | Branching assembly and alternatives |
-| IsaContractDebt | 255 | Operand constraints, decoding and remaining instruction effects |
+| IsaContractDebt | 235 | Operand constraints, decoding and remaining instruction effects |
 | MissingInterruptSemantics | 8 | Interrupt acceptance and restore |
 | MissingPrivilegeSemantics | 10 | Privileged register effects |
 | MissingDeviceSemantics | 11 | Remaining device interactions |
 | MissingBinaryBinding | 22,069 | Link final instruction bytes, operands and relocations |
+
+### Register instructions
+
+[PlatformRegister.effect](../solver/Solver/Isa/PlatformRegister.lean)
+covers 20 sites: SERIALIZE (5), XGETBV (2), RDRAND (3), RDSEED (2),
+RDFSBASE (3), RDGSBASE (1), WRFSBASE (2), WRGSBASE (1) and STR (1).
+SERIALIZE retires only with an empty issuer store buffer. The CR4 gates,
+the canonical address check for base writes and the zeroed arithmetic
+flags of the random instructions are part of the model. Values of XGETBV,
+RDRAND, RDSEED and STR come from an external response source. Feature
+support, fault delivery, operand allocation and binary binding remain
+open, so no site gains a conditional or closed result. WBINVD and VERW
+stay residual because their effect on caches and CPU buffers is not
+modelled.
 
 ## Reproduce
 

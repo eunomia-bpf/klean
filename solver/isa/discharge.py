@@ -432,6 +432,34 @@ def cpuid_case(site):
     return Case("x86_64", "cpuid", kind="cpuid")
 
 
+# Text form, canonical operands, register constraints, result and input types.
+REGISTER_OPS = {
+    ".byte 0xf, 0x1, 0xe8": ("serialize", "serialize", [], "void", []),
+    "xgetbv": ("xgetbv", "xgetbv", ["={ax}", "={dx}", "{cx}"], "{ i32, i32 }", ["i32"]),
+    **{f"{op} $1": (op, f"{op}q %rcx", ["={@ccc}", "=r"], "{ i8, i64 }", [])
+       for op in ("rdrand", "rdseed")},
+    **{f"{op} $0": (op, f"{op}q %rcx", ["=r"], "i64", [])
+       for op in ("rdfsbase", "rdgsbase", "str")},
+    **{f"{op} $0": (op, f"{op}q %rcx", ["r"], "void", ["i64"])
+       for op in ("wrfsbase", "wrgsbase")},
+}
+
+
+def register_case(site, body):
+    """Instructions with register effects only and their exact LLVM interface."""
+    if body not in REGISTER_OPS:
+        return None
+    op, asm, constraints, signature, inputs = REGISTER_OPS[body]
+    clobbers = site["clobbers"]
+    require(site["flags"] == ["sideeffect"] and site["signature"] == signature)
+    require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
+    require(site["constraints"] == ",".join(constraints + ["~{" + c + "}" for c in clobbers]))
+    require(bool(site.get("result")) == (signature != "void"))
+    for arg, ty in zip(site["operands"], inputs, strict=True):
+        require(re.fullmatch(ty + r" (?:%[-a-zA-Z$._0-9]+|-?[0-9]+)", arg))
+    return Case("x86_64", asm, "." + op, kind="platformRegister")
+
+
 def counter_paths(site, text):
     """Check complete counter paths and the shared fixed-register interface."""
     sections = [templates.operations(s) for s in templates.split_sections(text)]
@@ -589,6 +617,8 @@ def privilege_case(site, text):
         return debug
     if body == "cpuid":
         return cpuid_case(site)
+    if register_op := register_case(site, body):
+        return register_op
     if match := re.fullmatch(r"([ls])([gi]dt)q?\s+\$0", body):
         load = match[1] == "l"
         clobbers = site["clobbers"]
@@ -1014,6 +1044,13 @@ def project(site, reason):
                         subleaf="operand" if len(site["operands"]) == 2 else "incoming_ecx")
         if special.kind == "portIO":
             edge["device_spec"] = "external"
+        if special.kind == "platformRegister":
+            edge.update(operation=special.op[1:], feature="external",
+                        register_binding="external")
+            if special.op in (".rdrand", ".rdseed", ".xgetbv", ".str"):
+                edge["response"] = "external"
+            if special.op == ".serialize":
+                edge["order"] = "hwFence"
         return [([special], edge)]
     if site["callbr"] or site.get("successors"):
         if record := templates.relative_fixup(text):
@@ -1106,6 +1143,8 @@ def encode(case, mc):
             require(case.asm == ("sti\nhlt" if case.kind == "stiHlt" else "pushfq\npopq %rcx"))
         return b"".join(encode(Case(case.arch, op), mc) for op in case.asm.splitlines())
     cmd = [mc, "-triple=" + case.arch]
+    if case.asm == "serialize":
+        cmd.append("-mattr=+serialize")
     if case.reason == "lse":
         cmd.append("-mattr=+lse")
     if case.kind == "emptyRegister":
@@ -1243,6 +1282,8 @@ ENCODED_EFFECTS = {
     "readDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
     "writeDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),
     "faultMove": ("Solver.Isa.FaultMove", "Move"),
+    "platformRegister": ("Solver.Isa.PlatformRegister",
+                         "Solver.Machine.Arch.X86.PlatformRegister.Op"),
     "rdpkru": ("Solver.Isa.ProtectionKey", "Solver.Machine.Arch.X86.ProtectionKey.Instruction"),
     "wrpkru": ("Solver.Isa.ProtectionKey", "Solver.Machine.Arch.X86.ProtectionKey.Instruction"),
 }

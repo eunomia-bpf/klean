@@ -69,6 +69,12 @@ supported transfer. Lean rejected 12,870 proposals, including unsupported
 instructions, unresolved conditional edges and windows outside executable
 segments.
 
+Admitting FS and GS memory reads raises the number of proposed ranges that
+the replay's Boolean checks accept on the same image from 3,235 to 3,322:
+48 more straight-line ranges and 39 more conditional ones. Segment-relative
+stores stay rejected. This measures acceptance only; the kernel-checked
+sweep has not been rerun, so the table above is unchanged.
+
 | Replay path | Closed ranges |
 | --- | ---: |
 | Straight line ending in a near return | 1,114 |

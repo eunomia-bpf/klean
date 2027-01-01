@@ -11,6 +11,7 @@ import Solver.Certificate.LinkedPort
 import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
 import Solver.Certificate.LinkedFrame
+import Solver.Certificate.LinkedCopy
 import Solver.Certificate.LinkedStackPair
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
@@ -1351,6 +1352,8 @@ open Lean
     ``Solver.Certificate.LinkedImage.valid_values,
     ``Solver.Certificate.LinkedImage.loaded,
     ``Solver.Certificate.LinkedImage.verified,
+    ``Solver.Certificate.LinkedCopy.forward,
+    ``Solver.Certificate.LinkedCopy.move,
     ``Solver.Certificate.LinkedRead.paired,
     ``Solver.Machine.Memory.Lock.Inv.initial,
     ``Solver.Machine.Memory.Lock.Inv.holder_reads,

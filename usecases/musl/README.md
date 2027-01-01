@@ -75,7 +75,12 @@ assembly records, per-property receipts and the full gap inventory.
 
 ## Linked bytes
 
-The linked sweep measured **624 LinkedBinaryClosed** among 1,840 distinct
+Binary-only replay at bias `0x400000` closed at least one property
+for **626 of 1,840 distinct entries** in a fresh Clang 19.1.7 build.
+The [copy receipts](#copy-receipts-at-runtime-addresses) add two
+entries to the 624 verified on the same file before this change.
+
+The earlier paired sweep measured **624 LinkedBinaryClosed** among 1,840 distinct
 function entry addresses in `.text`, with **501 SSA pairs**. These are
 unions across properties. The unmodified shared object has SHA-256
 `cf328dd024800c022991f639ee914b5c3da0cd071dba9d7d851f0a12b899f752`.
@@ -125,8 +130,8 @@ The 30 standalone assembly inputs are listed with their object symbols
 in `linked.assembly_symbols`. The same checker closes `__tlsdesc_static`
 as a bounded leaf and `__tlsdesc_dynamic` with pushes. The transfer
 proofs below cover system entry for `__restore_rt`, `__set_thread_area`
-and `__unmapself`, plus the jump in `dlsym`. The separate copy replay
-below checks two entries through return. The full fill routine and
+and `__unmapself`, plus the jump in `dlsym`. The linked copy replay
+below checks two more entries through return. The full fill routine and
 execution through a syscall handler remain open. Aliases at one address
 count once.
 
@@ -251,10 +256,52 @@ zero-count exit, or `3 * n` for a counted loop with a canonical back
 edge. It reaches the next instruction with the counter zero. The proof
 uses fixed instruction bytes and local ISA data memory.
 
+### Copy receipts at runtime addresses
+
+The `asm --linked` sweep checks two entry contracts through return at the
+selected load bias. It discovers candidates from the first instruction
+of each distinct entry, including zero-sized assembly symbols. The
+search respects the proposed extent and stops at the next entry.
+Lean checks every decoded instruction and branch displacement. The
+dispatch proof includes both bodies and checks the exact runtime
+destination, even when the target appears later in the inventory.
+The proof holds for every accepted layout with those executable
+windows and all relocation values that the layout permits.
+
+The `copy.forward` and `copy.move` tiers in `linked.json` count the
+two properties separately. Each entry's `copy.chunks` lists its
+instruction bytes. A move also records `copy.target`, the runtime PC
+of the forward entry. Both properties contribute to the union by
+entry address. Neither supplies an SSA pair.
+
+On the binary-only run above, `memcpy` at runtime PC `0x4792ec`
+and `memmove` at `0x479320` were the only new entries. Every prior
+receipt was unchanged. LLVM disassembly independently agreed on all
+30 instruction boundaries and 87 bytes. The through-return stack
+count stayed at 254. This run used the following SHA-256 digests.
+
+| Artifact | SHA-256 |
+|---|---|
+| `lib/libc.so` | `99fb308dc35fb7e61312955f6dfe1dc66cbe678a0fa93079e40fd7b06c2d338d` |
+| `linked.json` | `e308a7069053f2afcab0eb0c931c3c6e6053a812f9d67d937b5af49103473ede` |
+
+```sh
+.lake/build/bin/klean-solve asm --linked "$target/build/lib/libc.so" \
+  --load-bias 0x400000 --json linked.json
+```
+
+The copy fixture puts an unsized overlap dispatch before a forward
+copy with two aliases. Both ELF formats yield two distinct entries.
+Moving the conditional jump one byte into the forward body removes
+only the dispatch proof. Changing REP MOVSQ to REP STOSQ removes both.
+A same-named scalar SSA definition earns no pair. The shared-object
+replay checks byte-for-byte report stability and rejects a report
+whose dispatch target no longer matches the forward entry.
+
 ### Forward copy and overlap dispatch through return
 
-The same `--forward` command also checks two entry points. The full
-`.text` scan and a scan of the three string objects in a fresh Clang
+The separate `--forward` scan also checks the two entries at link addresses.
+The full `.text` scan and a scan of the three string objects in a fresh Clang
 19.1.7 build gave the same theorem statements. This build of musl 1.2.5
 had SHA-256 `c8331ac15f6e40f18312d21eb5edbbfb17eb007a090957a4b95ad0ef23c77e18`.
 The checker matches decoded instructions independently of names.
@@ -287,8 +334,8 @@ RSI and RSP are unchanged.
 
 These are sequential executions with immutable instruction bytes and
 local ISA data memory. Address translation, faults, concurrent interference
-and C equivalence remain open. The two entry proofs and four fragment
-proofs are separate from the linked sweep counts above.
+and C equivalence remain open. The four fragment proofs remain separate
+from entry coverage.
 
 ```sh
 image="$target/build/lib/libc.so"

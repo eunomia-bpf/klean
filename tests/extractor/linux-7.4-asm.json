@@ -58,7 +58,7 @@
     "property": "canonical sequential instruction effect",
     "Extracted": 22069,
     "LocallyCertified": 21677,
-    "ConditionallyMachineVerified": 0,
+    "ConditionallyMachineVerified": 15814,
     "ClosedForProperty": 0
   },
   "residual_debt": {
@@ -113,13 +113,22 @@
   },
   "certificates": 218,
   "residual_comparison": {
-    "previous": 411,
+    "previous": 392,
     "current": 392,
-    "removed": 19,
-    "base": "b5a99eb"
+    "removed": 0,
+    "base": "b63097f"
   },
   "callee_obligations": {
     "edges": 1631,
     "distinct_targets": 13
+  },
+  "machine": {
+    "direct_sites": 11387,
+    "direct_certificates": 88,
+    "barrier_sites": 4427,
+    "barrier_certificates": 1,
+    "residual": [
+      "binaryBinding"
+    ]
   }
 }

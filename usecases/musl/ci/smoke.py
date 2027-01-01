@@ -2,6 +2,7 @@
 """Run the whole pipeline on a freestanding C fixture without fetching musl."""
 import json
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 
@@ -32,10 +33,76 @@ def check_build_paths(root):
             raise AssertionError("accepted mismatched compilation paths")
 
 
+def check_linked(root):
+    src = root / "leaf.s"
+    src.write_text("""
+.text
+.globl read_slot, alias_slot
+.type read_slot,@function
+.type alias_slot,@function
+read_slot:
+alias_slot:
+    mov 8(%rdi), %rax
+    ret
+.size read_slot, .-read_slot
+.fill 16,1,0x90
+.data
+.quad read_slot
+""")
+    image, report = root / "leaf", root / "linked.json"
+    solve = HERE.parents[2] / ".lake/build/bin/klean-solve"
+    snapshot = root / "ir"
+    snapshot.mkdir()
+    source = root / "read.c"
+    source.write_text("long read_slot(long *p) { return p[1]; }\n")
+    subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2",
+                    "-S", "-emit-llvm", source, "-o", snapshot / "read.ll"], check=True)
+
+    def command(bias):
+        return [solve, "asm", "--linked", image, "--load-bias", str(bias),
+                "--ssa-dir", snapshot, "--json", report]
+
+    def replay(bias):
+        subprocess.run(command(bias), check=True)
+        return json.loads(report.read_text())
+
+    for mode, bias in [("-no-pie", 0), ("-shared", 0x400000)]:
+        subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", mode,
+                        "-Wl,-Bsymbolic,-e,read_slot", src, "-o", image], check=True)
+        result = replay(bias)
+        assert result["LinkedBinaryClosed"] == 1
+        leaf, = result["entries"]
+        assert leaf["runtime_pc"] == leaf["address"] + bias and leaf["rank"] == 2
+        assert leaf["symbols"] == ["alias_slot", "read_slot"]
+        if not bias:
+            assert result["paired_read_only"] == 1 and leaf["ssa"]["unit"] == "read.ll"
+            # A second source definition makes name-based attribution ambiguous.
+            (snapshot / "other.ll").write_text("define void @read_slot() {\nentry:\n  ret void\n}\n")
+        else:
+            assert result["paired_read_only"] == 0 and "ssa" not in leaf
+        raw = image.read_bytes()
+        if bias:
+            assert result["relocations"]["relative"] == 1
+            # Move the dynamic write into the certified instruction window.
+            sections = subprocess.check_output(["readelf", "-WS", image], text=True)
+            rela, = [line.split(".rela.dyn ")[1] for line in sections.splitlines()
+                     if ".rela.dyn " in line]
+            offset = int(rela.split()[2], 16)
+            image.write_bytes(raw[:offset] + leaf["address"].to_bytes(8, "little") + raw[offset+8:])
+            bad = subprocess.run(command(bias), capture_output=True, text=True)
+            assert bad.returncode and "invalid relocation footprint" in bad.stderr + bad.stdout
+        body = bytes.fromhex(leaf["text"])
+        assert raw.count(body) == 1
+        # Reverse the MOV direction, preserving the symbol and extent.
+        image.write_bytes(raw.replace(body, body.replace(b"\x8b", b"\x89")))
+        assert replay(bias)["LinkedBinaryClosed"] == 0
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         build = Path(tmp).resolve()
         check_build_paths(build)
+        check_linked(build)
         work = build / "run"
         src = HERE / "fixture.c"
         args = ["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2", "-g",
@@ -51,6 +118,8 @@ def main():
 ''')
         result = run(build, work, build / "lock", pack)
         assert result["functions"] == 7
+        assert result["cutpoints"]["StepBound"]["ClosedForProperty"] == 3
+        assert result["cutpoints"]["AccessOrder"]["ClosedForProperty"] == 1
         statuses = {row["name"]: row["status"] for row in rows(work / "graph.jsonl")}
         assert statuses["paired"] == "candidate"
         assert statuses["missing_release"] == "exit-conflict"

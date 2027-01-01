@@ -82,8 +82,8 @@ def ledger(work, extract, asm, units, lock):
                 raise ValueError("compiler barrier mismatch")
             if clobber:
                 scope["clobbers"][category] += 1
-            if case := instructions.direct(site, row):
-                name = row["instruction"]
+            if binding := instructions.direct(site, row):
+                name, case = binding
                 if cases.setdefault(name, case) != case:
                     raise ValueError("distinct instructions share a receipt")
                 uses[name] += 1
@@ -132,12 +132,14 @@ def ledger(work, extract, asm, units, lock):
             or groups != asm["residual_debt"] or len(receipts) != asm["certificates"]
             or receipts != {k: v["sites"] for k, v in asm["instructions"].items() if "theorem" in v}):
         raise ValueError("assembly denominators or receipts disagree")
-    machine = instructions.replay(cases, uses, asm["instructions"], lock, flow_cache)
-    if machine["sites"] != issued.total() or not uses <= receipts:
+    machine = instructions.replay(cases, uses, asm, lock, flow_cache)
+    tiers = assembly_tiers(totals, issued.total())
+    if (machine["sites"] != issued.total() or not Counter(machine["by_instruction"]) <= receipts
+            or sum(machine["barriers"].values()) != totals["emptyMemoryClobber"]
+            or any(asm["coverage"][k] != n for k, n in tiers.items())):
         raise ValueError("inconsistent instruction replay")
-    # Empty compiler barriers are recognized syntactically without an instruction theorem.
     return dict(property=asm["coverage"]["property"], unit="inline assembly site",
-                tiers=assembly_tiers(totals, issued.total()), machine=machine,
+                tiers=tiers, machine=machine,
                 through_first_callbr_counts=prefix,
                 after_first_callbr_counts=totals - prefix,
                 sites=total, through_first_callbr=prefix.total(), after_first_callbr=total-prefix.total(),
@@ -247,7 +249,7 @@ def callbr_partition(sites, later, debt, issued):
 
 def assembly_tiers(counts, conditional):
     total = counts.total()
-    local = total - counts["PrivAsmTCB"] - counts["emptyMemoryClobber"]
+    local = total - counts["PrivAsmTCB"]
     if not 0 <= conditional <= local <= total:
         raise ValueError("inconsistent assembly tiers")
     return dict(local_tiers(total, local), ConditionallyMachineVerified=conditional)
@@ -373,6 +375,9 @@ def main():
     started = time.monotonic()
     manifest = ROOT / "usecases/linux/packs/sweep.toml"
     inputs = [build / "compile_commands.json", build / ".config", pack, manifest]
+    binary = build / "vmlinux"
+    if binary.is_file():
+        inputs.append(binary)
     before = {str(p): digest(p) for p in inputs}
     groups, units = partition(src, build, manifest)
     revision = subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip()
@@ -399,6 +404,13 @@ def main():
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
     dispatch_report = dispatch.replay(work, build, pack, args.lock, extract, units)
     properties = ssa.replay(work, build, pack, args.lock, extract, units)
+    linked = None
+    if binary in inputs:
+        output = subprocess.check_output([*solve, "linked", binary,
+                                          "--work-dir", work / "linked"], cwd=ROOT, text=True)
+        linked = json.loads(output)
+        if linked["elf_sha256"] != before[str(binary)]:
+            raise ValueError("linked image differs from the input inventory")
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")
     asm = json.loads((work / "asm.json").read_text())
@@ -407,7 +419,7 @@ def main():
     if before != {str(p): digest(p) for p in inputs}:
         raise ValueError("build or rules changed during replay")
     report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
-                  graph_sha256=graph_digest, dispatch=dispatch_report,
+                  graph_sha256=graph_digest, dispatch=dispatch_report, linked=linked,
                   tiers=coverage(work, extract, *runs, units, verified, framed),
                   call_frames=frame_report,
                   flow_machine=dict(functions=len(verified), theorem="Solver.EndToEnd.Flow.verified",

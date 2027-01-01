@@ -49,4 +49,107 @@ def pair (pc : CpuState p → BitVec 64) (i : CpuId) (start next : BitVec 64)
   fun j c => if j ≠ i then none else if pc c = start then some first
     else if pc c = next then some last else none
 
+/-! A dispatcher selects a complete site key and issuing CPU. Steps outside
+the selected family can change any part of the machine. -/
+namespace Occurrence
+
+abbrev Select (p : Platform) :=
+  MachineState p → Label → MachineState p → Option (CpuId × Asm.Key)
+
+abbrev Rule (p : Platform) :=
+  Asm.Key → CpuId → MachineState p → Label → MachineState p → Prop
+
+def selected (dispatch : Select p) (accept : Asm.Key → Bool) (rule : Rule p) :
+    MachineSemantics p where
+  step s l t := ∀ i k, dispatch s l t = some (i, k) → accept k = true → rule k i s l t
+
+def residual (M : MachineSemantics p) (dispatch : Select p) (accept : Asm.Key → Bool)
+    (actual : Rule p) : List Assumption :=
+  [⟨"site dispatch and instruction binding", .binaryBinding,
+    ∀ s l t, M.step s l t → (selected dispatch accept actual).step s l t⟩]
+
+def Verified (accept : Asm.Key → Bool) (actual effect : Rule p) : Prop :=
+  ∀ (M : MachineSemantics p) (dispatch : Select p),
+    AllAssumptionsHold (residual M dispatch accept actual) →
+    ∀ {s tr t}, Steps M s tr t → Steps (selected dispatch accept effect) s tr t
+
+theorem replay {accept : Asm.Key → Bool} {actual effect : Rule p}
+    (checked : ∀ k, accept k = true → ∀ i s l t, actual k i s l t → effect k i s l t) :
+    Verified accept actual effect := by
+  intro M dispatch ledger s tr t path
+  let sim : ForwardSim M (selected dispatch accept effect) some :=
+    { rel := Eq
+      sim := by
+        rintro a l b _ rfl step
+        refine ⟨b, Steps.single (l := l) ?_, rfl⟩
+        intro i k found ok
+        exact checked k ok i a l b (ledger.1 a l b step i k found ok) }
+  obtain ⟨_, run, rfl⟩ := sim.sound_steps path (s₂ := s) rfl
+  have eq : mapTrace some tr = tr := by
+    clear run path
+    induction tr <;> simp_all [mapTrace]
+  exact eq ▸ run
+
+/-- The binding supplies a zero-instruction interval and the compiler's
+marker. The interrupt shadow, software control and memory are unchanged. -/
+def empty (hardware : MachineSemantics p) : Rule p :=
+  fun k i s l t => Steps hardware s [] t ∧ l = marker k.site i
+
+def compilerOnly : Rule p :=
+  fun k i s l t => (CpuRule.machine (barrier k.site)).step s l t ∧
+    l = .vis (.fence i .compilerBarrier) ∧ t = s
+
+/-- Check both local interpreters and the exact occurrence on the
+instrumented machine. This does not assert any ordering of device writes. -/
+def BarrierCertificate (key : Asm.Key) (hardware : MachineSemantics p) : Prop :=
+  ∀ E : AsmEnv, E.classify key .sequential = .CompilerBarrier ∧
+  x86 [] id ∧ (∀ a : ArmState, run 0 a = a) ∧
+  Verified (fun k => decide (k = key)) (empty hardware) compilerOnly
+
+theorem barrierReplay (key : Asm.Key) (hk : key.site.isBarrier = true)
+    (hardware : MachineSemantics p) : BarrierCertificate key hardware := by
+  have boundary : key.site.boundary = .barrier := by
+    have shape := hk
+    simp only [Asm.Site.isBarrier, Bool.and_eq_true, Bool.not_eq_true'] at shape
+    unfold Asm.Site.boundary
+    grind
+  intro E
+  obtain ⟨classified, hx, ha⟩ := AsmEnv.compiler_barrier boundary E
+  refine ⟨classified, hx, ha, replay ?_⟩
+  rintro k found i s l t ⟨path, rfl⟩
+  obtain rfl := of_decide_eq_true found
+  cases path
+  have hm : k.site.clobbers.contains "memory" = true := by
+    simp only [Asm.Site.isBarrier, Bool.and_eq_true] at hk
+    exact hk.1.2
+  rw [show marker k.site i = .vis (.fence i .compilerBarrier) by simp only [marker, hm, ite_true]]
+  exact ⟨barrier_step _ _ _ hk, rfl, rfl⟩
+
+open Machine.Arch.Arm
+
+def fetched (word : BitVec 32) : Rule (platform p) :=
+  fun k i s l t => armRule (p := p) k.site word stepi i (s.cpus i) l (t.cpus i)
+
+def progress : Rule (platform p) :=
+  fun k i s l t =>
+    let a : State := (s.cpus i).arch
+    let b : State := (t.cpus i).arch
+    l = marker k.site i ∧ read_pc b.isa = read_pc a.isa + 4 ∧ read_err b.isa = .None
+
+/-- The fetched word proves progress and preserves the site marker.
+Register values on arbitrary inputs require a separate data contract. -/
+theorem armReplay (word : BitVec 32)
+    (checked : ∀ a : ArmState, read_err a = .None →
+      fetch_inst (read_pc a) a = some word →
+      read_pc (stepi a) = read_pc a + 4 ∧ read_err (stepi a) = .None)
+    (accept : Asm.Key → Bool) :
+    Verified accept (fetched (p := p) word) progress := by
+  apply replay
+  rintro k _ i s l t ⟨live, fetch, label, cpu⟩
+  unfold progress
+  rw [cpu]
+  exact ⟨label, checked _ live fetch⟩
+
+end Occurrence
+
 end Solver.Isa.Dispatch

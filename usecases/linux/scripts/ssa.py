@@ -87,6 +87,7 @@ def may_return(ins):
 
 READ_LOADS = {"movb", "movw", "movl", "movq"}
 READ_SCANS = {m + s for m in ("tzcnt", "lzcnt", "popcnt", "bsf", "bsr") for s in ("", "w", "l", "q")}
+READ_TESTS = {"bt", "btw", "btl", "btq"}
 SLOT = re.compile(r"\$(?:\d|\{\d:[A-Za-z]\})")
 
 
@@ -95,13 +96,13 @@ def read_template(ins):
     if ins["op"] != "call_asm":
         return False
     words = [w for w in re.split(r"[ ,\t]", ins["text"]) if w]
-    if words == ["pause"]:
+    if words in (["pause"], ["ud2"]):
         return True
     if len(words) != 3 or not SLOT.fullmatch(words[2]):
         return False
     op, src, _ = words
     return bool(op in READ_LOADS and src[:4] in ("%fs:", "%gs:") and SLOT.fullmatch(src[4:])
-                or op in READ_SCANS and SLOT.fullmatch(src))
+                or op in READ_SCANS | READ_TESTS and SLOT.fullmatch(src))
 
 
 def template_candidate(fn):

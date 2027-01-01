@@ -79,6 +79,8 @@ theorem templated_binds : (templateBinding (templated p d b c) b c).proposition 
   | scan =>
     exact ⟨⟨.bitcnt .bsf .q .rax (.reg .rax), 0⟩, ⟨_, _, _, _, _, rfl⟩, fun _ => kept⟩
   | relax => exact ⟨⟨.hintop .pause, 0⟩, ⟨_, rfl⟩, fun _ => kept⟩
+  | test => exact ⟨⟨.bit .bt .q (.reg .rax) (.reg .rax), 0⟩, ⟨_, _, _, _, rfl⟩, fun _ => kept⟩
+  | trap => exact ⟨⟨.ud2, 0⟩, ⟨_, rfl⟩, fun _ => kept⟩
 
 def templateContract (M : MachineSemantics (Dispatch.Target p d)) (b : Binding) (c : CpuId) :
     Contract (Dispatch.Target p d) where

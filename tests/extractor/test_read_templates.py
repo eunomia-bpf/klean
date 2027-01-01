@@ -25,7 +25,7 @@ def parse(template):
 class ReadTemplates(unittest.TestCase):
     def test_read_template_checks(self):
         for template in ("movq %gs:$1, $0", "movl %gs:${1:a}, $0", "tzcnt $1,$0",
-                         "bsrq $1,${0:q}"):
+                         "bsrq $1,${0:q}", " btq  $2,$1", " ud2 "):
             fn = parse(template)
             plans = ssa.returning_plans(fn)
             self.assertEqual(plans, {ssa.TEMPLATES: {"residual": ["binaryBinding"]}})
@@ -52,7 +52,8 @@ class ReadTemplates(unittest.TestCase):
 
     def test_other_templates_are_rejected(self):
         for template in ("movq $1, %gs:$0", "incq %gs:$0", "lock xaddl $0, $1",
-                         "movq %gs:$1, $0; mfence", "rdtsc"):
+                         "movq %gs:$1, $0; mfence", "rdtsc",
+                         " btsq  $1,$0", "lock  btrq  $1,$0", "btq $$1,$0", "ud2; incq $0"):
             self.assertEqual(ssa.returning_plans(parse(template)), {})
 
 

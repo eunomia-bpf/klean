@@ -20,6 +20,7 @@ import signed_guard
 import population
 import signed_remainder
 import signed_product
+import signed_shift
 import reversal
 import subtraction
 import truncation
@@ -423,6 +424,7 @@ if __name__ == "__main__":
     population.main()
     signed_remainder.main()
     signed_product.main()
+    signed_shift.main()
     reversal.main()
     subtraction.main()
     truncation.main()

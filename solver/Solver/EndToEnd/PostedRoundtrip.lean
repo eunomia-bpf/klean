@@ -70,25 +70,18 @@ theorem execute {p : Platform} {i : CpuId} {space : Privilege.Space} {priv : Reg
           ((cpu u i).regs.get .rax).toNat = some seen := by
   intro b q r seen bounds text table alias accepted same exitRam saved result running kernel
     enabled canonical mapped fetched back separate mapping
-  obtain ⟨t, steps, _, arch, _, rip, _, _, _, _, mem, cache, _, checked, h, run, done⟩ :=
-    SyscallEntry.enter start user live sce decoded bound target block maps bytes
-  have shared : h.memory = m.memory := by
-    have inv := Steps.invariant_induction
-      (Inv := fun x => Reachable (TranslatedBlock.machine p space.kernel i) t x ∧ x.memory = m.memory)
-      (fun x l y hx step => ⟨hx.1.step step, (checked.stepGuar x l y hx.1 step).2.trans hx.2⟩)
-      run ⟨.refl _, mem.trans ram.symm⟩
-    exact inv.2
+  have checked : Entry space s i a stub ms entry :=
+    ⟨start, user, live, sce, decoded, bound, target, block, maps, bytes⟩
+  obtain ⟨t, h, steps, arch, rip, req, sizeAtTrap, run, done, shared⟩ :=
+    enter_copy checked m ram dst
   obtain ⟨ok, recover, path, read, size, f, dma, drained, finalRam, bank, leave⟩ :=
     PostedReturn.execute m i copy sep bounds text table c d valid sender chunks rest
       alias accepted z same empty
   obtain ⟨u, ret, mode, pc, amount, _, visible⟩ :=
     leave cfg w (exitRam.trans finalRam.symm) saved result running kernel enabled canonical
       pa next mapped fetched back separate mapping
-  refine ⟨t, h, steps, arch, rip, ?_, ?_, run, done, shared, ok, recover, path, ?_, size,
+  refine ⟨t, h, steps, arch, rip, req, sizeAtTrap, run, done, shared, ok, recover, path, ?_, size,
     f, u, dma, drained, finalRam.trans exitRam.symm, bank, ret, ?_, mode, pc, amount, visible⟩
-  · rw [cache, arch, request, (trapped b).2]
-    rfl
-  · rw [arch, (trapped b).1]
   · rw [← ram]
     exact read
   · rw [finalRam, ← exitRam]

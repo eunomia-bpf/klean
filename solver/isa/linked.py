@@ -184,6 +184,9 @@ def replay(elf, work):
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
                   tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
                              ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+    port_report["trace"] = translated.port_trace(elf, work, port_report, digest)
+    if digest(elf) != original:
+        raise ValueError("ELF changed during trace replay")
     report["pointers"] = pointers.replay(elf, work, ranges, rows, original)
     report["ports"] = port_report
     steps = [row["steps"] for row in rows if "steps" in row]

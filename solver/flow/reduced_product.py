@@ -248,6 +248,27 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
         intrinsic = TOTAL_INTRINSIC.fullmatch(name or "")
         if intrinsic:
             width = int(intrinsic[2])
+            if intrinsic[1] in ("fshl", "fshr"):
+                if len(ins["args"]) != 3:
+                    return None
+                hi, lo, count = (read(env, arg, width) for arg in ins["args"])
+                if hi is None or lo is None or count is None:
+                    return None
+                count = count.clip(width)
+                if count.lo != count.hi:
+                    return WORD
+                hi, lo = hi.clip(width), lo.clip(width)
+                n = count.lo % width
+                if not n:
+                    return hi if intrinsic[1] == "fshl" else lo
+                offset = width - n if intrinsic[1] == "fshl" else n
+
+                def window(a, b):
+                    return ((a << width | b) >> offset) & ((1 << width) - 1)
+
+                va, vb = hi.varying_bits(), lo.varying_bits()
+                return Span(window(hi.lo & ~va, lo.lo & ~vb),
+                            window(hi.lo | va, lo.lo | vb))
             if intrinsic[1] in ("ctpop", "bitreverse", "bswap"):
                 if len(ins["args"]) != 1:
                     return None
@@ -305,8 +326,6 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                 if hi < 0:
                     return Span(lo + 2 * sign, hi + 2 * sign)
                 return Span(0, 2 * sign - 1)
-            if all(read(env, arg, width) for arg in ins["args"]):
-                return WORD
     if "pointer_bits" in ins:
         src, dst = (int(extract.iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))
         value = read(env, ins["v"], src)

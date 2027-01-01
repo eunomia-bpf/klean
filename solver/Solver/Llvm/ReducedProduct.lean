@@ -903,6 +903,56 @@ theorem Span.leadingZeros_sound {s : Span} {flag : Int} {v : Scalar}
   · simp [BitCount.eval, guard, failure, hz, Option.bind_eq_some_iff] at run
     simp [Reduced.leadingZeros, hz, ← run.2]
 
+/-- For a fixed count, each output bit selects one bit of the concatenation.
+Consequently the same shift transports both required and possible ones. -/
+private theorem funnel_and (left : Bool) (a b c d : Nat) (n : BitVec w) :
+    (funnel left (.ofNat w a) (.ofNat w b) n).toNat &&&
+      (funnel left (.ofNat w c) (.ofNat w d) n).toNat =
+    (funnel left (.ofNat w (a &&& c)) (.ofNat w (b &&& d)) n).toNat := by
+  rw [← BitVec.toNat_and, BitVec.ofNat_and, BitVec.ofNat_and]
+  apply congrArg BitVec.toNat
+  apply BitVec.eq_of_getLsbD_eq
+  intro i hi
+  rw [BitVec.getLsbD_and, funnel_bit _ _ _ _ i hi, funnel_bit _ _ _ _ i hi,
+    funnel_bit _ _ _ _ i hi, ← BitVec.and_append, BitVec.getLsbD_and]
+
+def Span.funnelBounds (left : Bool) (w : Nat) (a b count : Span) : Bound :=
+  if count.lo = count.hi then
+    -- Zero selects a whole operand. Keep even a non-aligned interval intact.
+    if count.lo % w = 0 then some (if left then a else b)
+    else
+      let shift := fun x y => (funnel left (.ofNat w x) (.ofNat w y) (.ofNat w count.lo)).toNat
+      some ⟨shift a.mustOnes b.mustOnes, shift a.mayOnes b.mayOnes⟩
+  else none
+
+theorem Span.funnelBounds_sound {a b c : Bound} {z : Nat} (left : Bool) (w : Nat)
+    (hx : fit x a) (hy : fit y b) (hz : fit z c) :
+    fit (funnel left (.ofNat w x) (.ofNat w y) (.ofNat w z)).toNat
+      (funnelBounds left w (clip w a) (clip w b) (clip w c)) := by
+  unfold funnelBounds
+  split
+  · rename_i eq
+    have count := clip_sound hz w
+    have fixed := Nat.le_antisymm count.2 (Nat.le_trans (Nat.le_of_eq eq.symm) count.1)
+    have masked (v : Nat) : BitVec.ofNat w (maskU w v) = BitVec.ofNat w v := by
+      change BitVec.ofNat w (BitVec.ofNat w v).toNat = _
+      rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
+    have ax := clip_sound hx w
+    have ay := clip_sound hy w
+    rw [eq, ← fixed]
+    split
+    · rename_i zero
+      change (BitVec.ofNat w z).toNat % w = 0 at zero
+      simp only [funnel, zero, Nat.sub_zero, BitVec.ushiftRight_eq_zero (Nat.le_refl w),
+        BitVec.shiftLeft_eq_zero (Nat.le_refl w)]
+      cases left <;> simp <;> assumption
+    rw [masked z, ← masked x, ← masked y]
+    apply Constraint.bounds_sound (c := .bits _ _)
+    constructor
+    · rw [funnel_and, mustOnes_sound ax, mustOnes_sound ay]
+    · rw [funnel_and, mayOnes_sound ax, mayOnes_sound ay]
+  · trivial
+
 /-- Unsigned minimum and maximum are monotone in both masked operands. -/
 def Span.limit (high : Bool) (a b : Span) : Span :=
   if high then ⟨max a.lo b.lo, max a.hi b.hi⟩ else ⟨min a.lo b.lo, min a.hi b.hi⟩
@@ -1130,6 +1180,12 @@ def scalarTransfer (e : Env) (w : Nat) (op : ScalarOp) (args : List Val) : Value
     | .leading => return some (s.leadingZeros w)
     | .trailing => return some (s.trailingZeros w)
     | .population => none
+  | .funnelShift left, [u, v, n] => do
+    let a ← read e w u
+    let b ← read e w v
+    let c ← read e w n
+    return Span.funnelBounds left w (clip w a) (clip w b) (clip w c)
+  | .funnelShift _, _ => none
   | .limit signed high, [u, v] => do
     let a ← read e w u
     let b ← read e w v
@@ -1357,6 +1413,16 @@ theorem scalarTransfer_sound {op : ScalarOp} {args : List Val} {xs : List Scalar
     cases kind <;> cases result
     · exact Span.leadingZeros_sound (clip_sound fu w) valid run
     · exact Span.trailingZeros_sound (clip_sound fu w) valid run
+  · simp [Option.bind_eq_some_iff] at fact
+    obtain ⟨_, hu, _, hv, _, hn, rfl⟩ := fact
+    obtain ⟨_, eu, fu⟩ := operand h hu
+    obtain ⟨_, ev, fv⟩ := operand h hv
+    obtain ⟨_, en, fn⟩ := operand h hn
+    simp [List.mapM_cons, eu, ev, en] at inputs
+    subst xs
+    cases run
+    exact ⟨_, rfl, Span.funnelBounds_sound _ _ fu fv fn⟩
+  · contradiction
   · rename_i signed high _ _
     simp [Option.bind_eq_some_iff] at fact
     obtain ⟨_, hu, _, hv, rfl⟩ := fact

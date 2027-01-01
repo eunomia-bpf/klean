@@ -187,7 +187,10 @@ def binary(op, flags, width, left, right):
             return Span(a.lo << b.lo, upper)
     if op == "shl" and b.hi < width and not (flags.get("nsw") or flags.get("nuw")):
         return WORD
-    if op in ("ashr", "lshr") and b.hi < width and not flags.get("exact"):
+    if op in ("ashr", "lshr") and b.hi < width:
+        # Alignment for the largest shift implies alignment for every smaller one.
+        if flags.get("exact") and b.hi and (a.lo != a.hi or a.lo % (1 << b.hi)):
+            return None
         if b.lo > b.hi:
             return WORD
         if op == "lshr":

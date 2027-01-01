@@ -202,6 +202,105 @@ example (cfg : DeviceConfig) (off : cfg.completionBeforeIrq = false) :
   exact ⟨_, .single (.hardware (.raise (base := Effect.platform base) (d := cfg.spec)
     (pending cfg) 3 cfg.vector cfg.initial ⟨rfl, by simp [off], rfl⟩))⟩
 
+private def region : Region := fun p => p == 91
+
+-- Two CPU aliases and one stale device mapping survive table revocation.
+-- A different translation at VA 9 must remain usable.
+private def stale (cfg : DeviceConfig) : System base cfg.spec :=
+  let s := initial cfg.spec 91 writing
+  { s with
+    cpus := fun c => { s.cpus c with tlb := (fun v =>
+      if (c = 0 ∧ v.addr = 7) ∨ (c = 1 ∧ v.addr = 8) then some 91
+      else if v.addr = 9 then some 93 else none) }
+    iommu := { (s.iommu : IommuState) with iotlb := (fun k v =>
+      if k = 3 ∧ v.addr = 17 then some ⟨91, true, true⟩ else none) } }
+
+private def localAck : Label := .vis (.tlbInvalidate 0 (some 7))
+private def remoteAck : Label := .vis (.tlbInvalidate 1 (some 8))
+private def deviceAck : Label := .vis (.iommuInvalidate 3 (some 17))
+
+private theorem aliases (cfg : DeviceConfig) (tr : Trace)
+    (a : localAck ∈ tr) (b : remoteAck ∈ tr) (i : deviceAck ∈ tr) :
+    DMA.Covered (base := Effect.platform base) (d := cfg.spec) (stale cfg) region tr := by
+  refine ⟨by simp [stale, initial], by simp [DMA.NoDeviceRights, stale, initial], ?_, ?_⟩
+  · intro c v p hit
+    simp only [stale] at hit
+    split at hit
+    · rename_i alias
+      rcases alias with ⟨rfl, h⟩ | ⟨rfl, h⟩
+      · exact .inr (by rw [h]; exact a)
+      · exact .inr (by rw [h]; exact b)
+    · split at hit
+      · obtain rfl := Option.some.inj hit
+        exact .inl rfl
+      · contradiction
+  · intro k v m hit
+    simp only [stale] at hit
+    split at hit
+    · rename_i alias
+      obtain ⟨rfl, h⟩ := alias
+      exact .inr (.inl (by rw [h]; exact i))
+    · contradiction
+
+-- A local invalidation cannot acknowledge the remote alias. Even a
+-- device-wide invalidation is ineffective when addressed to another device.
+example (cfg : DeviceConfig) :
+    ¬ DMA.Covered (base := Effect.platform base) (d := cfg.spec)
+      (stale cfg) region [localAck, deviceAck] := by
+  intro h
+  have miss := h.2.2.1 1 ⟨8⟩ 91 rfl
+  simp [region, localAck, deviceAck] at miss
+
+example (cfg : DeviceConfig) :
+    ¬ DMA.Covered (base := Effect.platform base) (d := cfg.spec)
+      (stale cfg) region [localAck, remoteAck, .vis (.iommuInvalidate 4 none)] := by
+  intro h
+  have miss := h.2.2.2 3 ⟨17⟩ ⟨91, true, true⟩ rfl
+  simp [region, localAck, remoteAck] at miss
+
+-- Overflow produces poison, then freeze resumes after an invalidation.
+-- The store faults on the missing mapping while VA 9 survives.
+example (cfg : DeviceConfig) :
+    ∃ u, DMA.Free (base := Effect.platform base) (d := cfg.spec) u region ∧
+      (u.cpus 0).tlb ⟨9⟩ = some 93 ∧
+      ∀ tr t, Steps (machine base cfg.spec binding) u tr t → t.memory 91 = u.memory 91 := by
+  let tr : Trace := [.tau, localAck, .tau, remoteAck, deviceAck, .vis (.fault 0 "invalid store")]
+  have run : ∃ t, Steps (machine base cfg.spec binding) (stale cfg) tr t ∧
+      (t.cpus 0).tlb ⟨9⟩ = some 93 ∧ DMA.drained (base := Effect.platform base) (d := cfg.spec) t region := by
+    refine ⟨_, .step (.cpu 0 (by unfold Ready; intros; rfl) (.tau _ writing _ rfl rfl))
+      (.step (.hardware (.invlpg _ 0 ⟨7⟩))
+      (.step (.cpu 0 (by unfold Ready; intros; rfl) (.tau _ _ _ rfl rfl))
+      (.step (.hardware (.invlpg _ 1 ⟨8⟩))
+      (.step (.hardware (.invalidate _ 3 (some ⟨17⟩)))
+      (.single (.cpu 0 (by unfold Ready; intros; rfl) (.vis _ _ _ _ _ _ _ rfl rfl
+        (.fault _ _ "invalid store")))))))), rfl, fun _ => rfl, rfl⟩
+  obtain ⟨_, path, kept, drain⟩ := run
+  obtain ⟨u, _, free, cpus, _, _, safe⟩ := selective_teardown
+    (aliases cfg tr (by simp [tr]) (by simp [tr]) (by simp [tr])) path drain
+  exact ⟨u, free, by rw [cpus]; exact kept, fun xs t h => (safe xs t h).2.2 91 rfl⟩
+
+-- A stale IOTLB hit can start a transfer after an initially successful
+-- drain. A later invalidation removes the alias but leaves the write pinned.
+example (cfg : DeviceConfig) (permit : cfg.spec.dmaAllowed cfg.initial 17 true = true) :
+    DMA.drained (base := Effect.platform base) (d := cfg.spec) (stale cfg) region ∧
+    ∃ t, Steps (machine base cfg.spec binding) (stale cfg)
+        [localAck, remoteAck, .vis (.dmaWrite 3 17 91 1), deviceAck] t ∧
+      DMA.Covered (base := Effect.platform base) (d := cfg.spec) t region [] ∧
+      ¬ DMA.drained (base := Effect.platform base) (d := cfg.spec) t region := by
+  let tx : Transfer := ⟨3, 1, ⟨17⟩, 91, some 99⟩
+  let io := (stale cfg).iommu
+  let busy : IommuState := { io with outstanding := [tx], iotlb := (fun k a =>
+    if k = 3 ∧ a = ⟨17⟩ then some ⟨91, true, true⟩ else io.iotlb k a) }
+  have path : Steps (machine base cfg.spec binding) (stale cfg)
+      [localAck, remoteAck, .vis (.dmaWrite 3 17 91 1), deviceAck] _ :=
+    .step (.hardware (.invlpg (base := Effect.platform base) (d := cfg.spec) (stale cfg) 0 ⟨7⟩))
+      (.step (.hardware (.invlpg _ 1 ⟨8⟩))
+      (.step (.hardware (.issue _ 3 1 ⟨17⟩ (some 99) tx busy permit rfl))
+      (.single (.hardware (.invalidate _ 3 (some ⟨17⟩))))))
+  exact ⟨⟨fun _ => rfl, rfl⟩, _, path,
+    covered_trace (aliases cfg _ (by simp) (by simp) (by simp)) path,
+    fun h => Bool.noConfusion h.2⟩
+
 end Linked
 
 def main : IO Unit := do

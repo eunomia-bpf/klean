@@ -11,6 +11,7 @@ import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
 import Solver.EndToEnd.CallFrame
+import Solver.EndToEnd.RelyGuarantee
 import Solver.EndToEnd.Boot
 import Solver.Flow
 import Solver.EndToEnd.Flow
@@ -148,6 +149,12 @@ open Lean
     ``Solver.Certificate.Path.Realizes.unique,
     ``Solver.EndToEnd.TransactionRefinement.satisfied,
     ``Solver.EndToEnd.linked_transaction,
+    ``Solver.EndToEnd.RelyGuarantee.Component.reachable,
+    ``Solver.EndToEnd.RelyGuarantee.Component.satisfied,
+    ``Solver.EndToEnd.RelyGuarantee.par,
+    ``Solver.EndToEnd.RelyGuarantee.Component.pullback,
+    ``Solver.EndToEnd.RelyGuarantee.family_satisfied,
+    ``Solver.EndToEnd.RelyGuarantee.discharge_family,
     ``Solver.EndToEnd.CallFrame.preserve,
     ``Solver.EndToEnd.CallFrame.verified,
     ``Solver.EndToEnd.CallFrame.effects,

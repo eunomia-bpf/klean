@@ -71,6 +71,9 @@ def main():
         assert len(physical) == 5
         graphs = [row for row in physical if row["exit"] == "conditional_graph"]
         assert {tuple(r["symbols"]) for r in graphs} == {("split_path",), ("back_edge",)}
+        assert report["translated"]["graph_tlb"]["tiers"] == dict(
+            Extracted=len(cases), LocallyCertified=2, ConditionallyMachineVerified=2,
+            ClosedForProperty=2)
         assert all("bound_theorem" not in r and "steps" not in r for r in physical)
         for row in physical:
             assert int(row["physical"], 16) == int(row["pc"], 16) + delta
@@ -124,13 +127,20 @@ def main():
         pattern = bytes.fromhex("eceee4ffe6ff")
         assert image.count(pattern) == 1
         mutated = image.replace(pattern, bytes.fromhex("eceee4ff9090"))
+        # Redirect the taken edge into the middle of the skipped load.
+        split = next(r for r in graphs if "split_path" in r["symbols"])
+        disp = split["offset"] + sum(split["widths"][:2]) - 1
+        mutated[disp] = 1
         elf.write_bytes(mutated.replace(load, bytes.fromhex("48894708")))
         changed = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "changed"],
                                           cwd=ROOT, text=True)
-        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 4
-        assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 4
-        assert json.loads(changed)["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
-        after = json.loads(changed)["pointers"]
+        changed = json.loads(changed)
+        assert changed["tiers"]["ClosedForProperty"] == 3
+        translated = changed["translated"]
+        assert translated["tiers"]["ClosedForProperty"] == 3
+        assert translated["graph_tlb"]["tiers"]["ClosedForProperty"] == 1
+        assert changed["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
+        after = changed["pointers"]
         assert after["landing"] == pointers["landing"]
         assert after["write_exclusion"]["ClosedForProperty"] == 0
 

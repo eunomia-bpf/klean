@@ -13,13 +13,46 @@ open TranslatedBlock (Maps readText tlb put start)
 variable {p : Platform} {i : CpuId} {pt : PageTable} {g : Table}
   {cache last : Tlb} {m : PhysicalMemory} {pc pa : Nat}
 
-/-- Filling the cache during a fetch preserves every effective translation.
-In particular a subsequent jump can revisit an earlier instruction. -/
-theorem stable {n : Nat} {bs : Bytes}
-    (read : readText pt m cache pc n = some (bs, last)) (v : CpuVA) :
+/-- A span follows the same byte addresses as readText. -/
+def span (pc : Nat) : Nat → CpuVA → Prop
+  | 0, _ => False
+  | n+1, v => v = ⟨pc.toUInt64⟩ ∨ span (pc+1) n v
+
+/-- A visited byte holds its original effective translation, including a
+warm hit. A skipped byte keeps its original entry, even on a cold miss. -/
+def Filled (pt : PageTable) (cache last : Tlb) (seen : CpuVA → Prop) : Prop :=
+  ∀ v, (seen v → last v = (MMU.translate pt cache v).1 ∧ last v ≠ none) ∧
+    (¬ seen v → last v = cache v)
+
+theorem Filled.stable {seen : CpuVA → Prop} (h : Filled pt cache last seen) (v : CpuVA) :
     (MMU.translate pt last v).1 = (MMU.translate pt cache v).1 := by
+  by_cases hit : seen v
+  · obtain ⟨eq, nonempty⟩ := (h v).1 hit
+    rw [← eq]
+    cases e : last v with
+    | none => contradiction
+    | some pa => simp [MMU.translate, e]
+  · cases e : cache v <;> simp [MMU.translate, (h v).2 hit, e]
+
+theorem Filled.union {mid : Tlb} {a b : CpuVA → Prop}
+    (first : Filled pt cache mid a) (rest : Filled pt mid last b) :
+    Filled pt cache last (fun v => a v ∨ b v) := by
+  intro v
+  constructor
+  · intro hit
+    by_cases h : b v
+    · rw [← first.stable]
+      exact (rest v).1 h
+    · rw [(rest v).2 h]
+      exact (first v).1 (hit.resolve_right h)
+  · intro miss
+    exact ((rest v).2 (fun h => miss (.inr h))).trans ((first v).2 (fun h => miss (.inl h)))
+
+theorem read_filled {n : Nat} {bs : Bytes}
+    (read : readText pt m cache pc n = some (bs, last)) :
+    Filled pt cache last (span pc n) := by
   induction n generalizing pc cache bs with
-  | zero => simp [readText] at read; rw [read.2]
+  | zero => simp [readText] at read; simp [Filled, span, read.2]
   | succ n ih =>
     rw [readText] at read
     cases eq : MMU.translate pt cache ⟨pc.toUInt64⟩ with
@@ -31,8 +64,27 @@ theorem stable {n : Nat} {bs : Bytes}
         simp only [Option.bind_eq_bind, Option.bind_eq_some_iff] at read
         obtain ⟨⟨tail, t⟩, got, e⟩ := read
         cases e
-        rw [ih got]
-        simpa only [eq] using TranslatedBlock.fill_stable pt cache ⟨pc.toUInt64⟩ v
+        let w : CpuVA := ⟨pc.toUInt64⟩
+        have one : Filled pt cache next (fun v => v = w) := by
+          intro v
+          change MMU.translate pt cache w = _ at eq
+          cases h : cache w <;> simp [MMU.translate, h] at eq <;> rw [← eq.2]
+          · constructor
+            · rintro rfl
+              simp [MMU.translate, h, eq.1]
+            · intro ne; simp [ne]
+          · constructor
+            · rintro rfl
+              simp [MMU.translate, h]
+            · exact fun _ => rfl
+        exact one.union (ih got)
+
+/-- Filling the cache during a fetch preserves every effective translation.
+In particular a subsequent jump can revisit an earlier instruction. -/
+theorem stable {n : Nat} {bs : Bytes}
+    (read : readText pt m cache pc n = some (bs, last)) (v : CpuVA) :
+    (MMU.translate pt last v).1 = (MMU.translate pt cache v).1 := by
+  exact (read_filled read).stable v
 
 def Windows (pt : PageTable) (m : PhysicalMemory) (cache : Tlb) (g : Table) : Prop :=
   ∀ addr b, (addr, b) ∈ g → ∃ base, Maps pt cache addr.toNat base b.length ∧
@@ -96,6 +148,8 @@ def machine (p : Platform) (pt : PageTable) (i : CpuId) (g : Table) :
 theorem advance {s t : State p} {l : Label} (ok : Ready pt g s i)
     (step : (machine p pt i g).step s l t) :
     Ready pt g t i ∧ (cpu t i).mem = (cpu s i).mem ∧ t.memory = s.memory ∧
+    (∃ b, ((cpu s i).rip, b) ∈ g ∧
+      readText pt s.memory (tlb s i) (cpu s i).rip.toNat b.length = some (b, tlb t i)) ∧
     ∀ u : State p, cpu u i = cpu s i → code u i = code s i →
       ∃ v, (LinkedGraph.machine p i g false).step u l v ∧
         cpu v i = cpu t i ∧ code v i = code t i := by
@@ -113,7 +167,7 @@ theorem advance {s t : State p} {l : Label} (ok : Ready pt g s i)
     obtain ⟨same, edge⟩ := LinkedGraph.Node.frame (ready more).1 here
     specialize run same
     subst t
-    refine ⟨?_, by simp [same], rfl, ?_⟩
+    refine ⟨?_, by simp [same], rfl, ⟨b, mem, by simpa only [TranslatedBlock.tlb_put]⟩, ?_⟩
     · simp only [Ready, TranslatedBlock.cpu_put, TranslatedBlock.code_put, TranslatedBlock.tlb_put]
       refine ⟨ck, ?_, fun ne => edge ?_⟩
       · intro addr x hx
@@ -150,7 +204,7 @@ def simulation (p : Platform) (pt : PageTable) (i : CpuId) (g : Table) :
   rel s u := Ready pt g s i ∧ cpu u i = cpu s i ∧ code u i = code s i
   sim := by
     rintro s l t u ⟨ok, hc, hx⟩ step
-    obtain ⟨next, _, _, sim⟩ := advance ok step
+    obtain ⟨next, _, _, _, sim⟩ := advance ok step
     obtain ⟨v, run, same, left⟩ := sim u hc hx
     exact ⟨v, Steps.single run, next, same, left⟩
 
@@ -171,6 +225,34 @@ theorem verified {s : State p} (ok : Ready pt g s i) :
   obtain ⟨_, mem, ram, _⟩ := advance (inv u reach) step
   exact ⟨mem, ram⟩
 
+/-- Record only the spans actually fetched on a finite execution. The
+trace labels alone are silent and do not identify the branch taken. -/
+inductive Fetches (pt : PageTable) (i : CpuId) (g : Table) :
+    State p → Trace → State p → (CpuVA → Prop) → Prop where
+  | refl (s) : Fetches pt i g s [] s (fun _ => False)
+  | step {s u t : State p} {l tr b seen}
+      (run : (machine p pt i g).step s l u)
+      (node : ((cpu s i).rip, b) ∈ g)
+      (read : readText pt s.memory (tlb s i) (cpu s i).rip.toNat b.length = some (b, tlb u i))
+      (tail : Fetches pt i g u tr t seen) :
+      Fetches pt i g s (l :: tr) t (fun v => span (cpu s i).rip.toNat b.length v ∨ seen v)
+
+theorem Fetches.filled {s t : State p} {tr seen} (path : Fetches pt i g s tr t seen) :
+    Filled pt (tlb s i) (tlb t i) seen := by
+  induction path with
+  | refl => simp [Filled]
+  | step _ _ read _ ih => exact (read_filled read).union ih
+
+theorem fetches {s t : State p} {tr} (ok : Ready pt g s i)
+    (path : Steps (machine p pt i g) s tr t) :
+    ∃ seen, Fetches pt i g s tr t seen := by
+  induction path with
+  | refl => exact ⟨_, .refl _⟩
+  | step run _ ih =>
+    obtain ⟨next, _, _, ⟨b, node, read⟩, _⟩ := advance ok run
+    obtain ⟨seen, tail⟩ := ih next
+    exact ⟨_, .step run node read tail⟩
+
 /-- A graph may cycle. Each finite execution has a matching graph path from
 the same entry and agrees on the entire ISA state and exit status. -/
 def Runs (pc pa : Nat) (xs : Block) (m : PhysicalMemory) : Prop :=
@@ -180,6 +262,7 @@ def Runs (pc pa : Nat) (xs : Block) (m : PhysicalMemory) : Prop :=
       let g := layout (BitVec.ofNat 64 pc) xs
       ContractSatisfied (machine p pt i g) init (contract p pt i g) ∧
       ∀ tr t, Steps (machine p pt i g) init tr t →
+        (∃ seen, Fetches pt i g init tr t seen ∧ Filled pt cache (tlb t i) seen) ∧
         ∃ u, Steps (LinkedGraph.machine p i g false) (LinkedBlock.entry s i pc xs) tr u ∧
           cpu u i = cpu t i ∧ code u i = code t i
 
@@ -205,7 +288,9 @@ theorem runs {xs : Block} (ok : LinkedGraph.accept pc xs = true)
     intro tr
     induction tr <;> simp_all only [mapTrace]
   rw [idTrace] at graph
-  exact ⟨u, graph, same, rest⟩
+  obtain ⟨seen, visits⟩ := fetches good path
+  have initial : tlb init i = cache := TranslatedBlock.tlb_put ..
+  exact ⟨⟨seen, visits, initial ▸ visits.filled⟩, u, graph, same, rest⟩
 
 open Solver.Machine.Image Solver.Binary.Artifact
 

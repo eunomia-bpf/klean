@@ -130,7 +130,11 @@ def replay(elf, work, ranges, rows, digest):
         artifacts = dict(image_proof_sha256=digest(source), proof_sha256=digest(proof))
     path = work / "translated.jsonl"
     path.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in receipts))
-    return dict(property="Translated instruction fetch and sequential write exclusion",
+    graphs = sum(row["exit"] == "conditional_graph" for row in receipts)
+    return dict(graph_tlb=dict(property="Exact translation cache after each finite graph path",
+                               tiers=dict(Extracted=len(ranges), LocallyCertified=graphs,
+                                          ConditionallyMachineVerified=graphs, ClosedForProperty=graphs)),
+                property="Translated instruction fetch and sequential write exclusion",
                 unit="distinct nonempty STT_FUNC range", receipts_sha256=digest(path),
                 open_ranges=counts, tiers=dict(Extracted=len(ranges), LocallyCertified=len(receipts),
                                                ConditionallyMachineVerified=len(receipts),

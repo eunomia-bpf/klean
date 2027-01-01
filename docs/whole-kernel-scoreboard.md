@@ -23,6 +23,7 @@ inline assembly inventories.
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,774 | 2,774 | 2,774 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 2,774 | 2,774 | 2,774 |
+| [Exact TLB contents after finite graph paths](../solver/Solver/EndToEnd/TranslatedGraph.lean), linked x86-64 ranges | 16,435 | 577 | 577 | 577 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
@@ -198,6 +199,15 @@ A forward simulation matches each finite trace to a path with the same ISA
 state and exit status. The linear proof also gives a complete execution.
 The graph proof allows cycles and gives no termination guarantee. Admissible
 physical relocation writes outside the window preserve these results.
+
+All **577 conditional graphs** also close a separate property for the
+byte-granular instruction TLB. For every finite path, including prefixes
+of loops, the cache holds the initial effective translation for each
+byte fetched at the live instruction pointer. Every other entry retains
+its initial value. A taken branch can leave skipped bytes uncached.
+The proof uses each executed node's checked width and covers warm hits
+and disjoint relocation writes. These ranges overlap the translated total.
+The 2,197 straight-line ranges receive no credit for this graph property.
 
 Data and stack operands still use the total virtual ISA store. The result
 does not establish the boot-time page tables, execute permissions, data
@@ -592,9 +602,10 @@ root alongside the range results. It emits `PortReplay.lean` and
 The translated result is under `linked.translated` in the Linux sweep and
 `translated` in the standalone report. `translated.jsonl` adds physical
 addresses, file offsets and checked symbol slots. Filter on
-`exit == "conditional_graph"` for graph receipts. Step bounds in
-`linked.jsonl` apply to flat execution only. To repeat only the Lean
-checks with the original executable and generated files, run
+`exit == "conditional_graph"` for graph receipts. Their separate TLB
+counts appear in `translated.graph_tlb.tiers` in the standalone report.
+Step bounds in `linked.jsonl` apply to flat execution only. To repeat
+the Lean checks with the original executable and generated files, run
 
 ```sh
 DIR="$WORK/binary"

@@ -108,19 +108,40 @@ theorem fetch_slice {r : Mapping} {f : File} {img : Image} {m : PhysicalMemory}
       (by omega), File.slice, ih (a := a+1) (by omega) (by omega)]
     rw [show r.off + (a+1-r.base) = r.off + (a-r.base) + 1 by omega]
 
+def Installed (f : File) (pc : Nat) (xs : Control.Body) : Prop :=
+  ∃ img, parse f.bytes false = some img ∧ ∀ before, Bound (layout pc xs) (load img before)
+
+theorem installed {f : File} {img : Image} {r : Mapping} {pc size : Nat} {xs : Control.Body}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f)
+    (mem : r.segment f ∈ img.segments)
+    (extent : r.base ≤ pc ∧ pc + size ≤ r.base + r.len)
+    (raw : f.slice (r.off + (pc-r.base)) size = xs.flatten)
+    (len : xs.flatten.length = size) : Installed f pc xs := by
+  refine ⟨img, parsed, fun before => Control.bound_chunks ?_⟩
+  rw [len, fetch_slice valid mem (load_loaded (parse_check parsed) before)
+    extent.1 extent.2, raw]
+
 def Linked (f : File) (pc size : Nat) (xs : Control.Body) : Prop :=
-  Control.Closed pc size xs ∧ ∃ img, parse f.bytes false = some img ∧
-    ∀ before, Bound (layout pc xs) (load img before)
+  Control.Closed pc size xs ∧ Installed f pc xs
 
 theorem linked {f : File} {img : Image} {r : Mapping} {pc size : Nat} {xs : Control.Body}
     (parsed : parse f.bytes false = some img) (valid : r.ok f)
     (mem : r.segment f ∈ img.segments)
     (extent : r.base ≤ pc ∧ pc + size ≤ r.base + r.len)
     (raw : f.slice (r.off + (pc-r.base)) size = xs.flatten)
-    (closed : Control.Closed pc size xs) : Linked f pc size xs := by
-  refine ⟨closed, img, parsed, fun before => Control.bound_chunks ?_⟩
-  rw [closed.2.1, fetch_slice valid mem (load_loaded (parse_check parsed) before)
-    extent.1 extent.2, raw]
+    (closed : Control.Closed pc size xs) : Linked f pc size xs :=
+  ⟨closed, installed parsed valid mem extent raw closed.2.1⟩
+
+def LinkedDirection (f : File) (pc size : Nat) (xs : Control.Body) : Prop :=
+  Direction.Closed pc size xs ∧ Installed f pc xs
+
+theorem linkedDirection {f : File} {img : Image} {r : Mapping} {pc size : Nat} {xs : Control.Body}
+    (parsed : parse f.bytes false = some img) (valid : r.ok f)
+    (mem : r.segment f ∈ img.segments)
+    (extent : r.base ≤ pc ∧ pc + size ≤ r.base + r.len)
+    (raw : f.slice (r.off + (pc-r.base)) size = xs.flatten)
+    (closed : Direction.Closed pc size xs) : LinkedDirection f pc size xs :=
+  ⟨closed, installed parsed valid mem extent raw closed.2.1⟩
 
 /-- Reduce the fixed-width fields separately from the shared program-header
 reader. The bytes at offsets 16 and 18 distinguish linked x86-64 images. -/

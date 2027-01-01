@@ -1296,6 +1296,18 @@ open Lean
 
 run_meta do
   let env ← getEnv
+  let cs := [``Solver.Binary.Direction.advance,
+    ``Solver.Binary.Direction.boundary,
+    ``Solver.Binary.Direction.verified,
+    ``Solver.Binary.Direction.closed,
+    ``Solver.Binary.Artifact.installed,
+    ``Solver.Binary.Artifact.linkedDirection]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} direction flag statements)"
+
+run_meta do
+  let env ← getEnv
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
     ``Solver.CallGraph.ReadOnly.discharge,

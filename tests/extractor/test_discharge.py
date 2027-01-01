@@ -82,6 +82,17 @@ class DischargeTest(unittest.TestCase):
             self.assertEqual(data["platform_obligations"], {"cli": 1})
             self.assertEqual(data["coverage"]["ClosedForProperty"], 0)
             self.assertEqual(sum(data["residual_debt"].values()), 2)
+            direct = {1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 14, 17, 18}
+            self.assertEqual(data["coverage"]["ConditionallyMachineVerified"], 1 + len(direct))
+            self.assertEqual(data["machine"]["residual"], ["binaryBinding"])
+            self.assertEqual(data["machine"]["barriers"], {mapped[0]["machine_effect"]: 1})
+            self.assertEqual({i for i, row in enumerate(mapped) if "machine_effect" in row},
+                             direct | {0})
+            for i in direct:
+                name = mapped[i]["instruction"]
+                self.assertEqual(mapped[i]["machine_effect"], name + "Machine")
+                self.assertEqual(data["instructions"][name]["machine_effect"], name + "Machine")
+            self.assertEqual(data["machine"]["by_instruction"][mapped[2]["instruction"]], 2)
             evidence = data["instructions"]
             gs, xadd, arm = [evidence[mapped[i]["instruction"]] for i in (1, 2, 12)]
             self.assertIn("seg := some .gs", gs["instr"])
@@ -710,6 +721,10 @@ record reg=$0, kind=3
         self.assertEqual(D.lower(dependent), "empty-with-operands")
         self.assertEqual(D.lower(dict(barrier, successors=["%jump"])), "callbr")
         self.assertNotEqual(D.lower(dict(barrier, result="%v")), D.BARRIER)
+        with self.assertRaises(ValueError):
+            D.barrier_shape(dependent)
+        with self.assertRaises(ValueError):
+            D.barrier_shape(dict(barrier, text="\v"))
 
     def test_literal_backslash_precedes_hex_escape(self):
         row, = extract(r'call void asm "a\\0Ab\0A\09\\reg", ""()')
@@ -819,12 +834,14 @@ record reg=$0, kind=3
         with self.assertRaisesRegex(ValueError, "round trip"):
             D.encode(D.Case("x86_64", "nop # extra"), "llvm-mc")
 
-    def test_lean_rejects_wrong_segment_and_bad_word(self):
+    def test_lean_rejects_wrong_segment_bad_word_and_missing_clobber(self):
         gs = D.lower(extract(X86)[1])
         arm = D.lower(extract(ARM, "aarch64")[0])
         source = D.PRELUDE + D.certificate(gs, D.encode(gs, "llvm-mc"), "wrongSegment")
         source = source.replace("seg := some .gs", "seg := some .fs", 1)
         source += D.certificate(arm, bytes(4), "badWord")
+        shape = D.barrier_shape(extract(X86)[0])
+        source += D.barrier_certificate(shape, "missingClobber").replace("memory", "flags")
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "Negative.lean"
             path.write_text(source)
@@ -833,6 +850,7 @@ record reg=$0, kind=3
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("wrongSegment", result.stdout)
             self.assertIn("badWord", result.stdout)
+            self.assertIn("missingClobber", result.stdout)
 
     def test_clang_templates(self):
         source = r'''

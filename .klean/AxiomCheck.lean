@@ -188,6 +188,7 @@ open Lean
     ``Solver.EndToEnd.CallResource.preserve,
     ``Solver.EndToEnd.CallResource.valid_safe,
     ``Solver.EndToEnd.CallResource.verified,
+    ``Solver.EndToEnd.CallResource.return_enabled,
     ``Solver.EndToEnd.CallResource.Verified.discharge,
     ``Solver.Machine.Relocation.Kind.testBit_word,
     ``Solver.Machine.Relocation.Kind.word_preserves,

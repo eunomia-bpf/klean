@@ -194,6 +194,7 @@ def main():
         assert writes["tiers"] == dict(Extracted=range_count, LocallyCertified=8,
                                        ConditionallyMachineVerified=8, ClosedForProperty=8)
         assert writes["store_widths"] == {"1": 7, "2": 4, "4": 5, "8": 7}
+        assert writes["step_count"]["tiers"] == writes["tiers"]
         stores = [json.loads(line) for line in (out / "writes.jsonl").read_text().splitlines()]
         assert {r["symbols"][0]: r["stores"] for r in stores} == {
             "write": [8], "multi": [1, 2, 4], "byte_store": [1],

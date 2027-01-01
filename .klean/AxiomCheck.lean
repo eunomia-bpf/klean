@@ -47,6 +47,7 @@ import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
 import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
+import Solver.EndToEnd.LinkedWritesBound
 import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
@@ -1504,6 +1505,11 @@ open Lean
     ``Solver.EndToEnd.LinkedWrites.checked,
     ``Solver.EndToEnd.LinkedWrites.verified,
     ``Solver.EndToEnd.LinkedWrites.replay,
+    ``Solver.EndToEnd.LinkedWrites.ascending_unique,
+    ``Solver.EndToEnd.LinkedWrites.forced,
+    ``Solver.EndToEnd.LinkedWrites.selected_path,
+    ``Solver.EndToEnd.LinkedWrites.path_selected,
+    ``Solver.EndToEnd.LinkedWrites.bounded,
     ``Solver.EndToEnd.LinkedTable.load_certified,
     ``Solver.EndToEnd.LinkedTable.table_safety,
     ``Solver.EndToEnd.LinkedTable.elf_table_safety,

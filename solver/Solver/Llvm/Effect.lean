@@ -179,42 +179,70 @@ abbrev System (p : Platform) (d : DeviceSpec) := State (DMA.platform p d)
 
 variable {p : Platform} {d : DeviceSpec}
 
-def operand (b : Binding) : Control → Option CpuVA
+def operand (b : Binding) : Control → Option (CpuVA × Nat)
   | .running f => match f.block.body with
     | ⟨_, .load ty ptr _⟩ :: _ | ⟨_, .store ty ptr _ _⟩ :: _ =>
-      (access b.locate f.rt ty ptr).map Prod.fst
+      access b.locate f.rt ty ptr
     | _ => none
   | _ => none
 
-/-- A miss with a valid mapping needs a separate page-walk step before
-execution. A stale hit remains usable even after unmapping. -/
+/-- A mapped miss anywhere in the operand must wait for a page walk.
+Stale hits are still usable. A missing translation after that check
+produces a fault, while split physical transactions remain unsupported. -/
 def resolve (b : Binding) (s : System p d) (c : CpuId) : Resolve :=
-  fun rt ptr w => (b.locate rt ptr w).bind (s.cpus c).tlb
+  fun rt ptr w => do
+    let v ← b.locate rt ptr w
+    let cache := (s.cpus c).tlb
+    guard (v.addr.toNat + w ≤ 2^64 && (List.range w).all fun i =>
+      (cache ⟨(v.addr.toNat + i).toUInt64⟩).isSome)
+    cache v
 
 def Ready (b : Binding) (s : System p d) (c : CpuId) : Prop :=
-  ∀ v, operand b (s.cpus c).control = some v → (s.cpus c).tlb v = none →
-    MMU.walk (s.memorySys.tables c) v = none
+  ∀ v w, operand b (s.cpus c).control = some (v, w) →
+    ∀ i, i < w → (s.cpus c).tlb ⟨(v.addr.toNat + i).toUInt64⟩ = none →
+      MMU.walk (s.memorySys.tables c) ⟨(v.addr.toNat + i).toUInt64⟩ = none
+
+/-- Check the actual virtual operand, not an arbitrary alias of its first
+byte. A single bus transaction requires one route over the full extent. -/
+def routed (b : Binding) (s : System p d) (c : CpuId) (pa : PhysAddr) (w : Nat)
+    (dev : Option DeviceId) : Bool :=
+  match operand b (s.cpus c).control with
+  | none => false
+  | some (v, n) => n == w && MMU.hitRange (s.cpus c).tlb v pa w &&
+      (List.range w).all fun i => b.decode (pa.toNat + i).toUInt64 == dev
+
+theorem routed_hit {b : Binding} {s : System p d} {c pa w dev}
+    (h : routed (p := p) (d := d) b s c pa w dev = true) :
+    ∃ v, operand b (s.cpus c).control = some (v, w) ∧
+      MMU.hitRange (s.cpus c).tlb v pa w = true ∧
+      ∀ i, i < w → b.decode (pa.toNat + i).toUInt64 = dev := by
+  unfold routed at h
+  split at h
+  · contradiction
+  · rename_i v n eq
+    simp only [Bool.and_eq_true, beq_iff_eq, List.all_eq_true, List.mem_range] at h
+    exact ⟨v, h.1.1 ▸ eq, h.1.2, h.2⟩
 
 def request (a : Bus.Access) : EffectRequest :=
   if a.write then .store .normal a.addr a.width a.value .none
   else .load .normal a.addr a.width .none
 
-/-- The RAM fragment shares byte transactions with DMA. MMIO uses the
-register width and validates read samples against the current bus queue.
-A read behind a posted write must wait for the independent flush. -/
+/-- RAM uses contiguous little-endian words. Register accesses validate
+the bus queue separately, so a read can wait for a posted write. -/
 inductive Handle (p : Platform) (d : DeviceSpec) (b : Binding) :
     Handler (DMA.platform p d) where
-  | read (s : System p d) (c : CpuId) (v : CpuVA) (pa : PhysAddr)
-      (ram : b.decode pa = none) (hit : (s.cpus c).tlb v = some pa) :
-      Handle p d b s c (.load .normal pa 1 .none) (.word (s.memory pa).toUInt64)
-        (.vis (.memRead c .normal pa 1 (s.memory pa).toUInt64 .none)) s
-  | write (s : System p d) (c : CpuId) (v : CpuVA) (pa : PhysAddr) (x : UInt8)
-      (ram : b.decode pa = none) (hit : (s.cpus c).tlb v = some pa) :
-      Handle p d b s c (.store .normal pa 1 x.toUInt64 .none) .unit
-        (.vis (.memWrite c .normal pa 1 x.toUInt64 .none))
-        { s with memory := fun a => if a = pa then x else s.memory a }
+  | read (s : System p d) (c : CpuId) (pa : PhysAddr) (w : Nat)
+      (ram : routed (p := p) (d := d) b s c pa w none = true) :
+      Handle p d b s c (.load .normal pa w .none) (.word (DMA.readLE s.memory pa w))
+        (.vis (.memRead c .normal pa w (DMA.readLE s.memory pa w) .none)) s
+  | write (s : System p d) (c : CpuId) (pa : PhysAddr) (w : Nat) (x : UInt64)
+      (ram : routed (p := p) (d := d) b s c pa w none = true) (fits : x.toNat < 2^(8*w)) :
+      Handle p d b s c (.store .normal pa w x .none) .unit
+        (.vis (.memWrite c .normal pa w x .none))
+        { s with memory := DMA.writeLE s.memory pa w x }
   | io (s : System p d) (c dev : Nat) (a : Bus.Access) (t : d.State) (q : Bus.Queue)
-      (space : a.space = .mmio) (route : b.decode a.addr = some dev)
+      (space : a.space = .mmio)
+      (route : routed (p := p) (d := d) b s c a.addr a.width (some dev) = true)
       (issue : Bus.issue d (s.devices dev) (s.bus dev) a = some (t, q)) :
       Handle p d b s c (request a) (if a.write then .unit else .word a.value)
         (.vis (a.event c dev))
@@ -334,13 +362,15 @@ theorem Handle.refines {b : Binding} {s t : System p d} {c req res l}
     DMA.Step (platform p) d s l t ∨ (s = t ∧ ∃ why, l = .vis (.fault c why)) := by
   cases h with
   | read =>
-    rename_i v pa _ hit
-    exact .inl (.cpuRead (base := platform p) (d := d) s c v pa hit)
+    rename_i pa w ram
+    obtain ⟨v, _, hit, _⟩ := routed_hit ram
+    exact .inl (.cpuRead (base := platform p) (d := d) s c v pa w hit)
   | write =>
-    rename_i v pa x _ hit
-    exact .inl (.cpuWrite (base := platform p) (d := d) s c v pa x hit)
+    rename_i pa w x fits ram
+    obtain ⟨v, _, hit, _⟩ := routed_hit ram
+    exact .inl (.cpuWrite (base := platform p) (d := d) s c v pa w x hit fits)
   | io =>
-    rename_i dev a t q _ _ issue
+    rename_i dev a t q _ issue _
     exact .inl (.io (base := platform p) (d := d) s c dev a t q issue)
   | fault => exact .inr ⟨rfl, _, rfl⟩
 

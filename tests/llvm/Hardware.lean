@@ -86,7 +86,7 @@ private def base : Platform where
 
 private def binding : Binding where
   locate _ ptr _ := if ptr == ptrOf 2 0 then some ⟨7⟩ else none
-  decode pa := if pa == 64 then some 3 else none
+  decode pa := if pa == 64 || pa == 65 then some 3 else none
 
 private def start (body : List Stmt) : Effect.Frame :=
   let block : Block := ⟨"entry", body, .ret none⟩
@@ -94,7 +94,8 @@ private def start (body : List Stmt) : Effect.Frame :=
     block, { mem := Mem.empty, args := [ptrOf 2 0], choices := fun _ => 15 }⟩
 
 private def initial (d : DeviceSpec) (pa : PhysAddr) (f : Effect.Frame) : System base d where
-  cpus := fun _ => ⟨(), .running f, fun _ => some pa, ()⟩
+  cpus := fun _ => ⟨(), .running f, fun v =>
+    if 7 ≤ v.addr && v.addr < 15 then some (pa + (v.addr - 7)) else none, ()⟩
   memory := fun _ => 42
   memorySys := ⟨fun _ _ => none, fun _ => [], fun _ => false⟩
   devices := fun _ => d.init
@@ -113,12 +114,51 @@ example (d : DeviceSpec) :
         block := { reading.block with body := [] }, rt := reading.rt.set "x" (.word 42) } := by
   refine ⟨_, _, .single (.hardware (.free (base := Effect.platform base) (d := d)
     (initial d 91 reading) (fun p => p == 91))), ?_, .cpu 0 ?_
-    (.vis _ _ reading _ _ _ _ rfl rfl (.read _ 0 ⟨7⟩ 91 rfl rfl)), ?_⟩
+    (.vis _ _ reading _ _ _ _ rfl rfl (.read _ 0 91 1 rfl)), ?_⟩
   · intro p hp
     simp [hp]
-  · intro v _ _
+  · intro v _ _ _ _ _
     rfl
   · rfl
+
+private def storeWord := start [⟨none, .store (.i 32) (.arg 0) (.int 32 0x12345678) 1⟩]
+
+-- A release affecting only the last byte is observable through the stale hit.
+example (d : DeviceSpec) :
+    ∃ u t, Steps (machine base d binding) (initial d 91 storeWord) [.tau] u ∧
+      DMA.Free (base := Effect.platform base) (d := d) u (fun p => p == 94) ∧
+      Interleave base d binding u (.vis (.memWrite 0 .normal 91 4 0x12345678 .none)) t ∧
+      u.memory 94 = 42 ∧ t.memory 94 = 0x12 ∧ t.memory 91 = 0x78 ∧ t.memory 95 = 42 := by
+  refine ⟨_, _, .single (.hardware (.free (base := Effect.platform base) (d := d)
+    (initial d 91 storeWord) (fun p => p == 94))), ?_, .cpu 0 (fun _ _ _ _ _ _ => rfl)
+    (.vis _ _ storeWord _ _ _ _ rfl rfl (.write _ 0 91 4 0x12345678 rfl (by decide))),
+    rfl, rfl, rfl, rfl⟩
+  intro p hp
+  simp [hp]
+
+example : ¬ DMA.Avoids (fun p => p == 94) (.vis (.memWrite 0 .normal 91 4 0x12345678 .none)) :=
+  fun h => Bool.noConfusion (h 3 (by decide))
+
+-- The first two bytes are RAM but the last two decode as a register.
+example (d : DeviceSpec) :
+    routed (p := base) (d := d) binding (initial d 62 storeWord) 0 62 4 none = false := by rfl
+
+-- A mapped miss on the final byte must wait for its own walk.
+example (d : DeviceSpec) :
+    let s := initial d 91 storeWord
+    let u : System base d := { s with
+      cpus := fun c => { s.cpus c with tlb := MMU.invlpg (s.cpus c).tlb ⟨10⟩ }
+      memorySys := { s.memorySys with tables := fun _ _ => some 94 } }
+    ¬ Ready (p := base) (d := d) binding u 0 := by
+  intro s u ready
+  have impossible : some (94 : PhysAddr) = none := ready ⟨7⟩ 4 rfl 3 (by decide) rfl
+  contradiction
+
+#guard !MMU.hitRange (fun v => some (v.addr + 1)) ⟨0xfffffffffffffffe⟩ 0xffffffffffffffff 2
+#guard !MMU.hitRange (fun v => some (v.addr + 1)) ⟨0xffffffffffffffff⟩ 0 2
+#guard !MMU.hitRange (fun v => some (if v.addr == 10 then 0 else v.addr + 84)) ⟨7⟩ 91 4
+#guard DMA.readLE (DMA.commit (DMA.writeLE (fun _ => 0) 91 4 0x12345678)
+  ⟨3, 1, ⟨17⟩, 93, some 0xab⟩) 91 4 == 0x12ab5678
 
 private def pending (cfg : DeviceConfig) : System base cfg.spec :=
   let s := initial cfg.spec 91 reading
@@ -152,7 +192,7 @@ example (d : DeviceSpec) (bank : d.State) (q : Bus.Queue)
     (.step (.cpu 0 ?_ (.tau _ _ _ rfl rfl)) (.single (.cpu 0 ?_
       (.vis _ _ _ _ _ _ _ rfl rfl
         (.io _ 0 3 ⟨.mmio, 64, 2, 15, true⟩ bank q rfl rfl issued))))), ?_⟩
-  all_goals try exact fun _ _ _ => rfl
+  all_goals try exact fun _ _ _ _ _ _ => rfl
   · exact ⟨rfl, rfl⟩
 
 private def spill : List Stmt := [

@@ -8,7 +8,7 @@ open Solver.Core
 
 /-- Candidate status bytes only. Comparing the regenerated trace below checks
 the entire labels, including the high bits discarded by this projection. -/
-private def sample : Label → Option UInt8
+def sample : Label → Option UInt8
   | .vis (.portIn _ _ _ v) | .vis (.mmioRead _ _ _ _ v) => some v.toUInt8
   | _ => none
 
@@ -20,7 +20,7 @@ def replay (bs : List UInt8) (tr : Trace) : Option (List UInt8) :=
   let vs := tr.filterMap sample
   if trace c i d vs bs = tr then some vs else none
 
-private theorem sample_poll (v : UInt8) :
+theorem sample_poll (v : UInt8) :
     sample (.vis ((poll c v).event i d)) = some v := by
   rcases c with ⟨_ | _, _⟩ <;> simp [poll, Config.space, Bus.Access.event, sample]
 

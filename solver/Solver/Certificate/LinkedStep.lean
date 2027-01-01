@@ -74,6 +74,7 @@ inductive Action where
   | push (x : Operand)
   | pop (d : GPR)
   | leave
+  | flag (k : FlagOp)
   | ret
 
 def Action.op : Action → Op
@@ -84,6 +85,7 @@ def Action.op : Action → Op
   | .push x => .push .q x
   | .pop d => .pop .q (.reg d)
   | .leave => .leave
+  | .flag k => .flagop k
   | .ret => .ret
 
 def classify : Op → Option Action
@@ -110,6 +112,7 @@ def classify : Op → Option Action
   | .push .q x => some (.push x)
   | .pop .q (.reg d false) => some (.pop d)
   | .leave => some .leave
+  | .flagop k => some (.flag k)
   | .ret => some .ret
   | _ => none
 
@@ -127,7 +130,7 @@ def edges (g : Code) (stack nested : Bool) (next : Val) : Action → Bool
   | .call k => stack && !nested && canonical (next+k) && atKey g (next+k) true &&
       canonical next && atKey g next false
   | .push _ => stack && !nested && atKey g next false
-  | .pop _ | .leave => !nested && atKey g next false
+  | .pop _ | .leave | .flag _ => !nested && atKey g next false
   | .ret => true
 
 def checkRow (g : Code) (stack : Bool) (pc : Nat) (nested : Bool) (bs : List UInt8) : Bool :=
@@ -211,6 +214,11 @@ theorem advance {g : Code} {stack nested : Bool} (a : Cpu) (i : Action) (n : Nat
     obtain ⟨rfl, cont⟩ := ok
     simp only [Action.op, X86.step, live, Bool.false_eq_true, ite_false]
     exact ⟨.inl rfl, live, cont, by simp⟩
+  | flag k =>
+    simp only [edges, Bool.and_eq_true, Bool.not_eq_true'] at ok
+    obtain ⟨rfl, cont⟩ := ok
+    simp only [Action.op, X86.step, live, Bool.false_eq_true, ite_false]
+    exact ⟨.inl rfl, live, cont, by simp [saved]⟩
   | ret =>
     cases nested
     · simp [Action.op, Action.resume, X86.step, live, ready, frame, Cpu.setReg, Cpu.halt]

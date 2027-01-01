@@ -66,3 +66,29 @@ example : Verified 0 0 framed true := verified (by decide +kernel)
   ((6, true), [0xc9]), ((7, true), [0xc3])] true 0
 
 end FrameEpilogueTest
+
+namespace FlagOpTest
+open Solver.Certificate.LinkedFlow
+
+-- CLC, STC and CMC decode as flag-only ops, like CLD and STD.
+example : Solver.Binary.decode [0xf8] = some (.user ⟨.flagop .clc, 1⟩) := by decide +kernel
+example : Solver.Binary.decode [0xf9] = some (.user ⟨.flagop .stc, 1⟩) := by decide +kernel
+example : Solver.Binary.decode [0xf5] = some (.user ⟨.flagop .cmc, 1⟩) := by decide +kernel
+#guard (Solver.Binary.decode [0xf8, 0x90]).isNone
+#guard (Solver.Binary.decode [0xf9, 0x90]).isNone
+#guard (Solver.Binary.decode [0xf5, 0x90]).isNone
+#guard (Solver.Binary.decode [0x66, 0xf8]).isNone
+
+-- Flag-only steps fall through with no data write.
+private def flagged : Code :=
+  [((0, false), [0xf9]), ((1, false), [0xf5]), ((2, false), [0xf8]),
+   ((3, false), [0xc3])]
+
+example : Verified 0 0 flagged true := verified (by decide +kernel)
+#guard check flagged false 0
+#guard !check (flagged.take 3) true 0
+-- A flag step inside a callee does not belong to the nested context.
+#guard !check [((0, false), [0xe8, 1, 0, 0, 0]), ((5, false), [0xc3]),
+  ((6, true), [0xf9]), ((7, true), [0xc3])] true 0
+
+end FlagOpTest

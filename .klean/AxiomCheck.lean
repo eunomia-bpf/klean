@@ -59,6 +59,7 @@ import Solver.Llvm.ReducedProduct
 import Solver.Flow.Projection
 import Solver.FlowCheck
 import Solver.Machine.DMA
+import Solver.Machine.Device.PostedOutput
 import Solver.Llvm.Poison
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
@@ -1305,6 +1306,13 @@ open Lean
     ``Solver.Certificate.LinkedLeaf.fetch_loaded,
     ``Solver.Machine.PolledOutput.observed,
     ``Solver.Machine.PolledOutput.complete,
+    ``Solver.Machine.PolledOutput.output_poll,
+    ``Solver.Machine.PolledOutput.output_send,
+    ``Solver.Machine.PolledOutput.valid_registerBank,
+    ``Solver.Machine.PolledOutput.issue_data,
+    ``Solver.Machine.PolledOutput.execute_schedule,
+    ``Solver.Machine.PostedOutput.visible,
+    ``Solver.Machine.PostedOutput.execute,
     ``Solver.Machine.PolledOutput.valid_bank,
     ``Solver.Machine.PolledOutput.read,
     ``Solver.Machine.PolledOutput.write,

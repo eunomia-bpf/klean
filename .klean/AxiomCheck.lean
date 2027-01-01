@@ -1,6 +1,7 @@
 import Solver.AxiomGate
 import Solver.Core
 import Solver.CallGraph
+import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
 import Solver.Certificate.LinkedRead
 import Solver.Certificate.Precedence
@@ -1260,3 +1261,15 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} interprocedural statements)"
+
+open Lean in
+run_cmd do
+  let env ← getEnv
+  let cs : List Name := [
+    ``Klean.Llvm.Symbolic.Closed.walk_sound,
+    ``Klean.Llvm.Symbolic.Closed.Ordered.discharges,
+    ``Klean.Llvm.Symbolic.Closed.Ordered.returns,
+    ``Klean.Llvm.Symbolic.Closed.verified]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} call closure statements)"

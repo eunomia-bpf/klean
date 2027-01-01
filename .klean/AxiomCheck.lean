@@ -22,7 +22,6 @@ import Solver.Machine.DMA
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Llvm.Loop
-import Solver.Llvm.Symbolic.Call
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
 import Solver.Llvm.Symbolic.Ram
@@ -61,6 +60,7 @@ import EnvSpec.Asm
 import EnvSpec.Flow
 import EnvSpec.FlowScan
 import Solver.ThirdParty
+import Solver.Llvm.Symbolic.Call
 open Lean
 
 #eval show CoreM Unit from do
@@ -813,15 +813,6 @@ open Lean
     ``Klean.Llvm.runEntry_add_const,
     ``Klean.Llvm.runEntry_udiv_zero,
     ``Klean.Llvm.runEntry_alloca_store_load,
-    ``Klean.Llvm.refines_addFn_drop_nsw,
-    ``Klean.Llvm.Symbolic.Call.Wp.of_run,
-    ``Klean.Llvm.Symbolic.Call.Wp.bounded,
-    ``Klean.Llvm.Symbolic.Call.Wp.result,
-    ``Klean.Llvm.Symbolic.Call.linked_exact,
-    ``Klean.Llvm.Symbolic.Call.Discharges.result,
-    ``Klean.Llvm.Symbolic.Call.composition,
-    ``Klean.Llvm.Symbolic.Call.Wp.machine,
-    ``Klean.Llvm.Symbolic.Call.composition_machine]
     ``MoverLogic.reduction_proved,
     ``MoverLogic.soundness',
     ``MoverLogic.verified_not_wrong,
@@ -837,7 +828,15 @@ open Lean
     ``EDSL.ELF.segment_inside_pages,
     ``EDSL.ELF.install_preserves_existing,
     ``EDSL.WordMath.countInvariant_increment32,
-    ``Klean.Llvm.refines_addFn_drop_nsw]
+    ``Klean.Llvm.refines_addFn_drop_nsw,
+    ``Klean.Llvm.Symbolic.Call.Wp.of_run,
+    ``Klean.Llvm.Symbolic.Call.Wp.bounded,
+    ``Klean.Llvm.Symbolic.Call.Wp.result,
+    ``Klean.Llvm.Symbolic.Call.linked_exact,
+    ``Klean.Llvm.Symbolic.Call.Discharges.result,
+    ``Klean.Llvm.Symbolic.Call.composition,
+    ``Klean.Llvm.Symbolic.Call.Wp.machine,
+    ``Klean.Llvm.Symbolic.Call.composition_machine]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} generic solver statements)"

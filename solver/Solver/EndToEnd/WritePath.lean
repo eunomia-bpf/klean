@@ -388,6 +388,55 @@ theorem returns_prefix {entries : Tlb} {b : State} {m ram : PhysicalMemory}
   refine ⟨u, step, mode, pc, amount, visible, ?_⟩
   rw [amount, prefix_take visible bound, List.take_left]
 
+/-- Decoded user stub and translated instruction bytes at both entry sites. -/
+structure Entry (space : Privilege.Space) (s : LinkedBlock.State p) (i : CpuId)
+    (a : State) (stub : Binary.Chunks) (ms : List Binary.Stub.Move) (entry : Nat) : Prop where
+  start : (s.cpus i).arch = a
+  user : a.mode = .user
+  live : a.isa.stopped = false
+  sce : (a.read .efer)[0] = true
+  decoded : Binary.summarize a.isa.rip.toNat stub = some (.entry ms)
+  bound : SyscallEntry.BoundText space (tlb s i) s.memory (Binary.layout a.isa.rip.toNat stub)
+  target : canonical (a.read .lstar) = true
+  block : LinkedBlock.accept (a.read .lstar).toNat (code s i) = true
+  maps : Maps space.kernel (tlb s i) (a.read .lstar).toNat entry (code s i).flatten.length
+  bytes : (fetch s.memory entry (code s i).flatten.length).map UInt8.toBitVec = (code s i).flatten
+
+/-- The trapped registers supply the request and the block at LSTAR
+preserves the RAM on which the copy starts. -/
+def Entered (space : Privilege.Space) (s : LinkedBlock.State p) (i : CpuId)
+    (a : State) (stub : Binary.Chunks) (ms : List Binary.Stub.Move)
+    (m : Memory.State p .sc) (dst : UserCopy.Window) : Prop :=
+    let b := Binary.Stub.shuffle ms a
+    let q := request space (tlb s i) b dst
+    ∃ t h, Steps (SyscallEntry.stubMachine p space (tlb s i) (Binary.layout a.isa.rip.toNat stub))
+        s (Binary.Stub.trace ms i a) t ∧
+      (t.cpus i).arch = Arch.X86.syscall b ∧ (cpu t i).rip = a.read .lstar ∧
+      request space (tlb t i) (t.cpus i).arch dst = q ∧ count (t.cpus i).arch = count b ∧
+      Steps (TranslatedBlock.machine p space.kernel i) t
+        (List.replicate (code s i).length .tau) h ∧ code h i = [] ∧ h.memory = m.memory
+
+theorem enter_copy {s : LinkedBlock.State p} {a : State} {stub : Binary.Chunks}
+    {ms : List Binary.Stub.Move} {entry : Nat}
+    (checkedEntry : Entry space s i a stub ms entry)
+    (m : Memory.State p .sc) (ram : m.memory = s.memory) (dst : UserCopy.Window) :
+    Entered space s i a stub ms m dst := by
+  unfold Entered
+  intro b q
+  obtain ⟨start, user, live, sce, decoded, bound, target, block, maps, bytes⟩ := checkedEntry
+  obtain ⟨t, steps, _, arch, _, rip, _, _, _, _, mem, cache, _, checked, h, run, done⟩ :=
+    SyscallEntry.enter start user live sce decoded bound target block maps bytes
+  have shared : h.memory = m.memory := by
+    have inv := Steps.invariant_induction
+      (Inv := fun x => Reachable (TranslatedBlock.machine p space.kernel i) t x ∧ x.memory = m.memory)
+      (fun x l y hx step => ⟨hx.1.step step, (checked.stepGuar x l y hx.1 step).2.trans hx.2⟩)
+      run ⟨.refl _, mem.trans ram.symm⟩
+    exact inv.2
+  refine ⟨t, h, steps, arch, rip, ?_, ?_, run, done, shared⟩
+  · rw [cache, arch, request, (trapped b).2]
+    rfl
+  · rw [arch, (trapped b).1]
+
 /-- Trap, copy, port output and return for one caller. `b` is the state at
 the SYSCALL instruction after the stub's register moves. The first conjunct
 runs the stub into the checked block at LSTAR. The last one applies to any

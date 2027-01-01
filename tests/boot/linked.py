@@ -29,6 +29,8 @@ def main():
             "select_value": ("movzbl 8(%rdi,%r12,2), %eax; shrl $2, %eax; "
                              "cmpq $0, (%rsi); cmovne %edx, %eax; sete %cl; ret"),
             "split_path": "testq %rdi, %rdi; je 1f; movslq (%rdi), %rax; ret; 1: xor %eax,%eax; ret",
+            "earlier_return": "je 2f; 1: ret; 2: jb 1b; ret",
+            "dead_cycle": "endbr64; jne 1f; ret; je .; 1: ret",
             "back_edge": "1: dec %ecx; jne 1b; ret",
             "branch_store": "test %ecx,%ecx; je 1f; movl $1, (%rsi); 1: ret",
             "mid_instruction": "je 1f+1; 1: movl $1,%eax; ret",
@@ -45,7 +47,7 @@ def main():
         source.write_text(".text\n.globl read\n" + "".join(
             f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
             for name, body in cases.items()) + ".globl alias_read\n.set alias_read,read\n"
-            ".data\n.balign 8\n.quad read, alias_read, write, 0\n")
+            ".data\n.balign 8\n.quad read, alias_read, write, dead_cycle, 0\n")
         subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,read", source, "-o", elf],
                        check=True)
         # Put every load segment at a different physical address.
@@ -64,7 +66,7 @@ def main():
                                          cwd=ROOT, text=True)
         report = json.loads(result)
         totals = report["tiers"]
-        assert totals["Extracted"] == len(cases) and totals["ClosedForProperty"] == 5
+        assert totals["Extracted"] == len(cases) and totals["ClosedForProperty"] == 7
         assert report["translated"]["tiers"]["Extracted"] == len(cases)
         assert report["translated"]["tiers"]["ClosedForProperty"] == 3
         physical = [json.loads(line) for line in (out / "translated.jsonl").read_text().splitlines()]
@@ -82,15 +84,17 @@ def main():
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
         pointers = report["pointers"]
-        assert pointers["landing"] == dict(Extracted=3, LocallyCertified=2,
-                                          ConditionallyMachineVerified=2, ClosedForProperty=2)
+        assert pointers["landing"] == dict(Extracted=4, LocallyCertified=3,
+                                          ConditionallyMachineVerified=3, ClosedForProperty=3)
         assert pointers["missed"] == {"no_landing": 1}
-        assert pointers["write_exclusion"] == pointers["landing"]
-        assert pointers["complete_targets"] == pointers["targets"] == 1
+        # The graph has an entry proof but no straight-line body proof.
+        assert pointers["write_exclusion"]["ClosedForProperty"] == 2
+        assert pointers["complete_targets"] == 1 and pointers["targets"] == 2
         rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
         assert {tuple(row["symbols"]): row["exit"] for row in rows} == {
             ("alias_read", "read"): "return", ("transfer",): "direct_jump",
             ("select_value",): "return", ("split_path",): "conditional_graph",
+            ("earlier_return",): "conditional_graph", ("dead_cycle",): "conditional_graph",
             ("back_edge",): "conditional_graph"}
         report = json.loads(result)["ports"]
         assert report["layout_checked"] and set(report["tiers"].values()) == {len(expected)}
@@ -107,9 +111,21 @@ def main():
         assert spans[0]["bytes"] == "fa6548ff0508000000" and spans[1]["bytes"] == "fb58"
         bound = json.loads(result)["step_bound"]
         assert bound["tiers"]["Extracted"] == len(cases)
-        assert bound["tiers"]["ClosedForProperty"] == 4 and bound["largest"] == 6
+        assert bound["tiers"]["ClosedForProperty"] == 6 and bound["largest"] == 6
+        assert bound["methods"] == {"linear": 3, "forward": 1, "ranked": 2}
+        assert bound["unranked_graphs"] == 1
         steps = {row["symbols"][0]: row["steps"] for row in rows if "steps" in row}
-        assert set(steps) == {"alias_read", "transfer", "select_value", "split_path"}
+        assert set(steps) == {"alias_read", "transfer", "select_value", "split_path",
+                              "earlier_return", "dead_cycle"}
+        assert steps["earlier_return"] == 4 and steps["dead_cycle"] == 5
+        # Omit the taken successor at the entry. A positive rank on the
+        # fall-through alone must never discharge a conditional branch.
+        proof = (out / "LinkedReplay.lean").read_text()
+        bad = work / "MissingEdge.lean"
+        bad.write_text(proof.replace(".ranked [3, 1, 2, 1]", ".ranked [3, 1, 0, 1]", 1))
+        rejected_rank = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected_rank.returncode and "false" in rejected_rank.stdout, rejected_rank.stdout
         assert steps["alias_read"] == 4 and steps["transfer"] == 2
         # Reverse the direction of the memory move, retaining the same length.
         load = bytes.fromhex("488b4708")
@@ -121,7 +137,7 @@ def main():
         elf.write_bytes(mutated.replace(load, bytes.fromhex("48894708")))
         changed = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "changed"],
                                           cwd=ROOT, text=True)
-        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 4
+        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 6
         assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2
         assert json.loads(changed)["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
         after = json.loads(changed)["pointers"]

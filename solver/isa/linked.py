@@ -139,7 +139,7 @@ def replay(elf, work):
               "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
         for line in result.splitlines():
-            pc, (linear, (bounded, chunks)) = json.loads(line)
+            pc, (linear, (forward, (ranks, chunks))) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
             key = pc, len(raw)
@@ -152,14 +152,19 @@ def replay(elf, work):
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "axiom audit failed"', file=out)
             extra = {}
-            if bounded:
+            if forward or ranks is not None:
                 bound = f"{name}_bound"
-                proof_term = f"{name}.bounded" if linear else f"{name}.bounded (by decide +kernel)"
+                if linear:
+                    method, proof_term = "linear", f"{name}.bounded"
+                elif forward:
+                    method, proof_term = "forward", f"{name}.bounded (by decide +kernel)"
+                else:
+                    method, proof_term = "ranked", f"{name}.ranked {ranks} (by decide +kernel)"
                 print(f"theorem {bound} : {module}.Bounded {pc} {chunks} := {proof_term}",
                       file=out)
                 print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{bound} do "
                       'throwError "axiom audit failed"', file=out)
-                extra = dict(bound_theorem=bound, steps=len(parts))
+                extra = dict(bound_theorem=bound, bound_method=method, steps=len(parts))
             end = "return" if parts[-1] == b"\xc3" else "direct_jump"
             payload = len(parts) - 1 - int(parts[0] == bytes.fromhex("f30f1efa"))
             if not linear:
@@ -190,6 +195,8 @@ def replay(elf, work):
     report["step_bound"] = dict(
         property="At most the recorded instruction count, without interference",
         largest=max(steps, default=0),
+        methods=Counter(row["bound_method"] for row in rows if "steps" in row),
+        unranked_graphs=len(rows) - len(steps),
         tiers=dict(Extracted=len(ranges), LocallyCertified=len(steps),
                    ConditionallyMachineVerified=len(steps), ClosedForProperty=len(steps)))
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")

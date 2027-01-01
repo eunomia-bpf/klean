@@ -155,6 +155,25 @@ establish corresponding call sequences, argument values or results.
 
 ### Step bounds for stack graphs
 
+| Step bound | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+|---|---:|---:|---:|---:|
+| Through the outer return | 1,840 | 166 | 166 | 166 |
+| With at least one syscall cut | 1,840 | 252 | 252 | 252 |
+
+Binary-only replay at bias `0x400000` bounded 418 of the 507 stack
+graphs. The 166 through-return bounds include all 74 bounded leaves
+and four callers. The largest return bound was 82 instructions for
+`week_num`. The 252 bounds allowing syscall cuts include 27 callers.
+Two reach nested calls, with bounds of 21 for `ttyname` and 15 for
+`abort`. The other 89 graphs contain cycles.
+
+This build of the pinned release had ELF SHA-256
+`c8331ac15f6e40f18312d21eb5edbbfb17eb007a090957a4b95ad0ef23c77e18`.
+The `.text` SHA-256 was
+`f9e07999621dfc852aa5c1542d89100d0eda9cb70744594104fb8ff1c05d8b20`.
+An independent walk using `llvm-objdump` matched the bytes at all
+15,482 graph nodes and reproduced the ranks of all 3,131 bounded nodes.
+
 Replay proposes a rank for each combination of instruction address,
 stack offset and live continuations. It starts at the exits and charges
 one step plus the largest successor rank. An outer RET costs one step,

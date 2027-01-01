@@ -31,7 +31,7 @@ def returningBlockOK (b : Block) : Bool := localTerm b.term && b.body.all accept
 def checkReturning (f : Fn) : Bool :=
   (f.blocks.find? (fun b => b.label == "entry")).isSome && f.blocks.all returningBlockOK
 
-private def writesNothing (st : Stmt) : Bool :=
+def writesNothing (st : Stmt) : Bool :=
   match st.body with
   | .store .. | .extram .. => false
   | _ => true
@@ -43,7 +43,7 @@ private theorem acceptedReturning {st : Stmt} (h : acceptsReturning st = true) :
     writesNothing st = true := by
   cases eq : st.body <;> simp_all [acceptsReturning, accepts, writesNothing]
 
-private def valid (ok : Stmt → Bool) : Control → Prop
+def valid (ok : Stmt → Bool) : Control → Prop
   | .running f => f.fn.blocks.all (fun a => localTerm a.term && a.body.all ok) = true ∧
       (localTerm f.block.term && f.block.body.all ok) = true
   | _ => True
@@ -114,7 +114,7 @@ private theorem handler {req res} (h : Handle p d b s c req res l t) (ok : allow
     exact ⟨rfl, rfl, by simp [Bus.Access.event, space, w, readLabel]⟩
   | _ => exact False.elim ok
 
-private theorem cpu {r : Resolve}
+theorem cpu {r : Resolve}
     (step : Step (DMA.platform p d) r (Handle p d b) c s l t)
     (sound : ∀ st, A st = true → writesNothing st = true) (inv : valid A (s.cpus c).control) :
     valid A (t.cpus c).control ∧ t.memory = s.memory ∧ t.memorySys = s.memorySys ∧ readLabel l := by

@@ -53,6 +53,7 @@ import Solver.EndToEnd.Instruction
 import Solver.Certificate.TestByte
 import Solver.Certificate.LockCmpxchg
 import Solver.EndToEnd.ReadOnly
+import Solver.EndToEnd.AsmReadOnly
 import Solver.EndToEnd.StepBound
 import Solver.EndToEnd.DefinedStores
 import Solver.EndToEnd.AccessOrder
@@ -564,6 +565,10 @@ open Lean
     ``Solver.Certificate.LockCmpxchg.sub_zero,
     ``Solver.Certificate.LockCmpxchg.result,
     ``Solver.Certificate.LockCmpxchg.replay,
+    ``Solver.Isa.ReadTemplate.frame,
+    ``Solver.EndToEnd.ReadOnly.binding_refines,
+    ``Solver.EndToEnd.ReadOnly.templated_binds,
+    ``Solver.EndToEnd.ReadOnly.verifiedTemplates,
     ``Solver.EndToEnd.ReadOnly.verified,
     ``Solver.EndToEnd.ReadOnly.Verified.discharge,
     ``Solver.EndToEnd.ReadOnly.verifiedReturning,

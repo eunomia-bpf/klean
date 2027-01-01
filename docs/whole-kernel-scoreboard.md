@@ -488,6 +488,25 @@ of the full sweep, so the table above keeps its earlier measurement.
 The earlier column counts proposals made by the previous search on the same
 input. Only the new certificates were checked in this replay.
 
+### Write exclusion across read-only inline assembly
+
+[ReadOnly.verifiedTemplates](../solver/Solver/EndToEnd/AsmReadOnly.lean)
+extends the returning-call exclusion to three template shapes: a `mov` from
+`%fs` or `%gs` memory, the bit-counting instructions between substituted
+operands, and `pause`.
+[ReadTemplate.frame](../solver/Solver/Isa/ReadTemplate.lean) proves that every
+encoding of these shapes preserves x86 memory. That each template return in an
+implementation executes one of those encodings is the residual
+`binaryBinding` premise. These certificates therefore count as conditionally
+machine verified and not as closed.
+
+A replay over 16,979 emitted functions proposed 397 functions, and the kernel
+accepted all of them. The replay did not repeat the inventory identity check
+of the full sweep. The returning-call search rejects every one of these
+functions, so the counts do not overlap. The sweep reports them as
+`read_only.read_templates`. Templates that store, lock a read-modify-write,
+access a port or hold more than one instruction remain rejected.
+
 ### Write exclusion and access order across returning calls
 
 [ReadOnly.verifiedReturning](../solver/Solver/EndToEnd/ReadOnly.lean) and

@@ -57,6 +57,7 @@ import Solver.Flow.Projection
 import Solver.FlowCheck
 import Solver.Machine.DMA
 import Solver.Llvm.Poison
+import Solver.Llvm.Lifetime
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Llvm.Loop
@@ -1542,6 +1543,17 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} return summary statements)"
+
+run_meta do
+  let env ← getEnv
+  let cs : List Name := [
+    ``Klean.Llvm.Lifetime.applyInstr_lifetime,
+    ``Klean.Llvm.Lifetime.mem_preserved,
+    ``Klean.Llvm.Lifetime.regs_preserved,
+    ``Klean.Llvm.Lifetime.readOnly_step]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} lifetime statements)"
 
 run_meta do
   let bad := Klean.badAxiomsOf (← getEnv) [``Solver.Certificate.LinkedArray.verified]

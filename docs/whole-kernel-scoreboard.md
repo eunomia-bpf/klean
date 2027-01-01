@@ -26,7 +26,7 @@ inline assembly inventories.
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
-| [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 912 | 912 | 912 |
+| [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [Step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,596 | 2,596 | 2,596 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -143,14 +143,20 @@ store that serves data, instruction fetch and stack reads. The first step
 must advance RIP by four and preserve the rest of the CPU and memory.
 A frame proof keeps the slot value fixed in every reachable state.
 
-For **912 of those slots at 651 targets**, Lean checks a defined function
+For **1,093 of those slots at 783 targets**, Lean checks a defined function
 symbol, its executable section, entry address and exact extent in the file.
-A second proof runs the complete straight-line partition from the loaded
-target. The memory and slot contracts hold through 544 near returns and
-368 direct jumps. Of these,
-779 slots lead to work between ENDBR64 and the transfer. The remaining
-3,032 landing proofs give no credit for a complete body. The 651 targets
-already occur among the 1,833 ranges above.
+Lean selects the execution proof from the bytes and partition. The
+straight-line checker proves completion for 597 slots ending in a near
+return and 393 ending in a direct jump. The graph checker covers 103
+slots at 71 conditional targets. Every finite execution preserves memory
+and the slot value and has a matching path in the lifted graph. Every
+reachable running state can step. Twenty slots lead to graphs with a
+backward or self edge. These proofs leave termination open.
+
+Across both paths, 960 slots lead to work beyond ENDBR64 and the transfer.
+The remaining 2,851 landing proofs give no credit for body execution.
+The 783 targets overlap the linked range inventory. The slot counts use
+the decoder at `169aee8`.
 
 Candidate enumeration and alias names are external. A matching word may be data
 that no caller uses. The proof starts at the selected entry and covers
@@ -571,7 +577,7 @@ in the sweep. The standalone command writes these fields at the report
 root alongside the range results. It emits `PortReplay.lean` and
 `ports.jsonl` with receipt SHA-256
 `447830e43b5bd478c3bdb9f8d971de022df6357fb76059d5a71309a5e151b19f`.
-`pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `1b6e9bd4ce6dbb3dfde5fb4c54d6c6ffbf534a237d987c63606d9be11688c131`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
+`pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `a10cf57ac5d63a2c6069dc1fb3fc083bfe4cca94e86fa9383fc13855fb841f2b`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
 
 The translated result is under `linked.translated` in the Linux sweep and
 `translated` in the standalone report. `translated.jsonl` adds physical

@@ -112,10 +112,7 @@ def replay(elf, work, ranges, blocks, digest):
     loads, lines = header(raw, elf)
     # Only a unique extent can stand for the complete destination.
     extents = Counter(pc for pc, _ in ranges)
-    # Only submit complete bodies supported by the slot receipt. A separate
-    # range proof alone cannot justify a bound in the dispatch store.
-    checked = {int(r["pc"], 16): r for r in blocks
-               if extents[int(r["pc"], 16)] == 1 and r["exit"] != "conditional_graph"}
+    checked = {int(r["pc"], 16): r for r in blocks if extents[int(r["pc"], 16)] == 1}
     groups, missed = defaultdict(list), Counter()
     for addr, pc in sorted(slots.items()):
         data = locate(loads, addr, 8)
@@ -132,7 +129,9 @@ def replay(elf, work, ranges, blocks, digest):
                 block = checked[pc]
                 table, symbol = symbols[pc, block["size"]]
                 row.update(widths=block["widths"], bytes=block["bytes"], exit=block["exit"],
-                           table=table, symbol=symbol, steps=len(block["widths"]))
+                           table=table, symbol=symbol)
+                if "steps" in block:
+                    row["steps"] = block["steps"]
             groups[data[0], text[0]].append(row)
     receipts = []
     batches = 0
@@ -147,7 +146,19 @@ def replay(elf, work, ranges, blocks, digest):
                           f"  batch parsed ok{d} mem{d} ok{t} mem{t} (by decide +kernel)",
                           f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                           'throwError "pointer audit failed"'])
-            receipts.extend(dict(r, theorem=name) for r in part)
+            # Recheck the proposed limits in slot order on the loaded store.
+            limits = ", ".join(f"some {r['steps']}" if "steps" in r else "none" for r in part)
+            bound = f"{name}_bound"
+            lines.extend([f"def limits{batches} : List (Option Nat) := [{limits}]",
+                          f"theorem {bound} : ∀ k (h : k < rows{batches}.length) n, "
+                          f"limits{batches}[k]? = some (some n) → Bounded image rows{batches}[k] n :=",
+                          f"  batchBounds {name} (by decide +kernel)",
+                          f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{bound} do "
+                          'throwError "pointer bound audit failed"'])
+            for k, row in enumerate(part):
+                if "steps" in row:
+                    row.update(bound_theorem=bound, bound_index=k)
+                receipts.append(dict(row, theorem=name))
             batches += 1
     proof = work / "Pointers.lean"
     code = "\n".join(lines) + "\n"
@@ -167,7 +178,7 @@ def replay(elf, work, ranges, blocks, digest):
 
     full = [r for r in receipts if "widths" in r]
     bounded = [r for r in receipts if "steps" in r]
-    step_bound = dict(property="Instructions from the loaded target through its first transfer, "
+    step_bound = dict(property="At most the recorded instructions to a return or direct jump, "
                                "without interference",
                       tiers=tiers(bounded), largest=max((r["steps"] for r in bounded), default=0),
                       targets=len({r["pc"] for r in bounded}))

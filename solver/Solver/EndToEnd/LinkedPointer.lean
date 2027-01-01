@@ -1,5 +1,6 @@
 import Solver.Certificate.LoadMap
 import Solver.EndToEnd.LinkedBlock
+import Solver.EndToEnd.LinkedGraph
 import Solver.EndToEnd.LinkedTable
 
 /-! Absolute pointers and their destinations share a sequential x86-64 store.
@@ -72,6 +73,7 @@ structure Row where
   body : Block
   table : Nat
   symbol : Nat
+  graph : Bool
 
 def pointer (slot : Nat) : LinkedTable.Layout :=
   ⟨slot, 8, 8, 1, LinkedTable.absolute⟩
@@ -84,7 +86,8 @@ def inspect (f : File) (data text : Mapping) (r : Row) : Bool :=
     r.pc+4 ≤ text.base+text.len ∧ r.pc+n ≤ text.base+text.len ∧ r.pc+4 < 2^64) &&
   LinkedTable.unsigned (f.slice (data.off + (r.slot-data.base)) 8) == r.pc &&
   (f.slice (text.off + (r.pc-text.base)) 4).map UInt8.toBitVec == landing &&
-  (r.body.isEmpty || (f.function r.table r.symbol r.pc n && accept r.pc r.body &&
+  (r.body.isEmpty || (f.function r.table r.symbol r.pc n &&
+      (if r.graph then LinkedGraph.accept r.pc r.body else accept r.pc r.body) &&
     (f.slice (text.off + (r.pc-text.base)) n).map UInt8.toBitVec == r.body.flatten))
 
 variable {p : Platform}
@@ -103,13 +106,13 @@ def stable (p : Platform) (slot pc : Nat) : Contract (platform p) where
   guarantee s t := t.memory = s.memory
   traceSafe _ := True
 
-theorem stable_of_frame {init : State p} {i : CpuId} {slot pc : Nat}
+theorem stable_of_frame {M : MachineSemantics (platform p)} {init : State p} {slot pc : Nat}
     (inv : State p → Prop) (base : inv init)
     (target : (pointer slot).load init.memory 0 = pc)
-    (frame : ∀ s l t, inv s → (machine p i true).step s l t → inv t ∧ t.memory = s.memory) :
-    ContractSatisfied (machine p i true) init (stable p slot pc) := by
+    (frame : ∀ s l t, inv s → M.step s l t → inv t ∧ t.memory = s.memory) :
+    ContractSatisfied M init (stable p slot pc) := by
   let proj (s : State p) := (inv s, (pointer slot).load s.memory 0)
-  have safe := View.frameLift_sound (M := machine p i true) (init := init)
+  have safe := View.frameLift_sound (M := M) (init := init)
     (Inv := fun a : Prop × Nat => a.1 ∧ a.2 = pc) proj
     (fun a _ b => a.1 → b.1 ∧ b.2 = a.2)
     (fun s l t step => .inr fun h => by
@@ -184,6 +187,42 @@ private theorem runs {m : Mem} {slot pc : Nat} {xs : Block} (s : State p) (i : C
   have cert := verified valid
   exact ⟨cert.reachPost v ⟨_, Steps.single edge⟩, (cert.stepGuar u l v (.refl _) edge).2⟩
 
+/-- A conditional target keeps the slot and memory fixed on every path. Each
+reachable running state can step in the checked graph. -/
+def Walks (s : State p) (i : CpuId) (slot pc : Nat) (xs : Block) : Prop :=
+  let g := LinkedGraph.layout (BitVec.ofNat 64 pc) xs
+  ContractSatisfied (LinkedGraph.machine p i g true) s (stable p slot pc) ∧
+  ContractSatisfied (LinkedGraph.machine p i g true) s (LinkedGraph.contract p i g) ∧
+  ∀ tr t, Steps (LinkedGraph.machine p i g true) s tr t →
+    Steps (LinkedGraph.machine p i g false) s (mapTrace some tr) t
+
+private theorem walks {m : Mem} {slot pc : Nat} {xs : Block} (s : State p) (i : CpuId)
+    (target : (pointer slot).load (mirror m) 0 = pc)
+    (ok : LinkedGraph.accept pc xs = true)
+    (bytes : (fetch (mirror m) pc xs.flatten.length).map UInt8.toBitVec = xs.flatten) :
+    Walks (start m slot s i xs) i slot pc xs := by
+  let a := start m slot s i xs
+  let g := LinkedGraph.layout (BitVec.ofNat 64 pc) xs
+  simp only [LinkedGraph.accept, Bool.and_eq_true, decide_eq_true_eq] at ok
+  have hit : Solver.Isa.Jit.Expansion.X64.fetch (cpu a i).mem (BitVec.ofNat 64 pc)
+      xs.flatten.length = xs.flatten := by
+    simp only [a, start, cpu_install, fetch_mirror]; exact bytes
+  have good : LinkedGraph.Good g a i := by
+    refine ⟨?_, ok.2, LinkedGraph.windows hit, fun _ => ?_⟩
+    · simp only [a, start, cpu_install]; rfl
+    · simp only [a, start, cpu_install, target, g]
+      cases xs with
+      | nil => simp at ok
+      | cons x tail => exact ⟨rfl, LinkedGraph.boundary_iff.mpr ⟨x, List.mem_cons_self ..⟩⟩
+  refine ⟨stable_of_frame (fun u => LinkedGraph.Good g u i) good target ?_,
+    LinkedGraph.verified good, fun tr t path => ?_⟩
+  · intro u l v valid edge
+    obtain ⟨next, _, same, _⟩ := LinkedGraph.advance valid edge
+    exact ⟨next, same⟩
+  · obtain ⟨_, lifted, _, rfl⟩ := (LinkedGraph.simulation p i g).sound_steps path
+      (s₂ := a) ⟨good, rfl⟩
+    exact lifted
+
 /-- An empty proposal claims only the landing step. The stronger contract
 uses the original loaded store, without copying a proposed body over it. -/
 def Receipt (f : File) (img : Image) (r : Row) : Prop :=
@@ -193,7 +232,8 @@ def Receipt (f : File) (img : Image) (r : Row) : Prop :=
     ∀ (p : Platform) (s : State p) (i : CpuId),
       Lands (start m r.slot s i [landing]) i r.slot r.pc ∧
       (r.body ≠ [] → f.function r.table r.symbol r.pc r.body.flatten.length = true ∧
-        Runs (start m r.slot s i r.body) i r.slot r.pc r.body)
+        (r.graph = false → Runs (start m r.slot s i r.body) i r.slot r.pc r.body) ∧
+        (r.graph = true → Walks (start m r.slot s i r.body) i r.slot r.pc r.body))
 
 theorem batch {f : File} {img : Image} {data text : Mapping} {rows : List Row}
     (parsed : parse f.bytes false = some img)
@@ -214,7 +254,10 @@ theorem batch {f : File} {img : Image} {data text : Mapping} {rows : List Row}
   refine ⟨loaded, target, fun _ s i => ⟨lands s i target ?_, fun ne => ?_⟩⟩
   · rw [fetch_slice tv tm loaded tl th, first]
   · obtain ⟨⟨sym, ck⟩, eq⟩ := rest.resolve_left ne
-    refine ⟨sym, runs s i target ck ?_⟩
-    rw [fetch_slice tv tm loaded tl bh, eq]
+    have hit : (fetch (mirror (store img prior)) r.pc r.body.flatten.length).map UInt8.toBitVec =
+        r.body.flatten := by rw [fetch_slice tv tm loaded tl bh, eq]
+    refine ⟨sym, fun line => ?_, fun branch => ?_⟩
+    · exact runs s i target (by simpa [line] using ck) hit
+    · exact walks s i target (by simpa [branch] using ck) hit
 
 end Solver.EndToEnd.LinkedPointer

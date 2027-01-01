@@ -152,6 +152,10 @@ jobs:
         run: lake env lean -DwarningAsError=true tests/boot/writes.lean
       - name: Call-graph resource certificates
         run: lake env lean -DwarningAsError=true tests/calls/Resource.lean
+      - name: Nested counter summaries
+        run: |
+          lake env lean -DwarningAsError=true tests/resource/check.lean
+          python3 tests/resource/test_tx.py
       - name: Relocated image entry composition
         run: |
           lake env lean -DwarningAsError=true tests/boot/relocated.lean

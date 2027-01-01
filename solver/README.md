@@ -24,6 +24,25 @@ lake build klean-solve
 .lake/build/bin/klean-solve asm <sites.jsonl> --json <report.json>
 ```
 
+## Nested counter summaries
+
+```bash
+klean-solve flow resource --work-dir <ir> --pack counter.toml --out-dir <certs> \
+    --json report.json [--root <entry>] [--flag-mask <bits>]
+```
+
+Pack `acquire`, `release` and `requires` actions become operations on one
+nonnegative counter. Constant additions to a global counter declared by the
+pack are weighted. Each function receives an entry requirement, a peak and its
+alternative net changes, so a release helper states what its caller must hold
+instead of failing locally. [Compose](Solver/Resource/Compose.lean) checks the
+call graph, including recursion, and
+[verified](Solver/Resource/FlowLift.lean) lifts a function to any machine whose
+call stack and counter follow the checked graph. That correspondence, indirect
+calls, unmatched assembly and functions absent from the IR remain premises.
+A function has no summary if its block heights do not stay finite, if it writes
+the counter in another way, or if a callee has no summary.
+
 ## Structural relational replay
 
 ```bash

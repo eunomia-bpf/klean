@@ -1,5 +1,6 @@
 import Solver.AxiomGate
 import Solver.Core
+import Solver.Resource
 import Solver.CallGraph
 import Solver.Certificate.Cutpoint
 import Solver.Certificate.LinkedRead
@@ -1260,3 +1261,16 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} interprocedural statements)"
+
+run_meta do
+  let env ← getEnv
+  let cs : List Name := [
+    ``Solver.Resource.Tx.seq_assoc,
+    ``Solver.Resource.run_eq_some,
+    ``Solver.Resource.run_prefix_le,
+    ``Solver.Resource.sound,
+    ``Solver.Resource.verified,
+    ``Solver.Resource.counter_valid]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} counter summary statements)"

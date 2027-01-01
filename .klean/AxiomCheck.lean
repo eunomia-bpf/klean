@@ -95,6 +95,7 @@ import Solver.Isa.FaultMove
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
 import Solver.EndToEnd.LinkedBlock
+import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
 import Solver.EndToEnd.TranslatedBlock
 import Solver.EndToEnd.LinkedInterleave
@@ -259,6 +260,13 @@ open Lean
     ``Solver.EndToEnd.LinkedBlock.fetched,
     ``Solver.EndToEnd.LinkedBlock.closed,
     ``Solver.EndToEnd.LinkedBlock.replay,
+    ``Solver.EndToEnd.LinkedBlock.Good.steps,
+    ``Solver.EndToEnd.LinkedBlock.Closed.bounded,
+    ``Solver.EndToEnd.LinkedBlock.Receipt.bounded,
+    ``Solver.EndToEnd.LinkedGraph.Node.ascends,
+    ``Solver.EndToEnd.LinkedGraph.remaining_step,
+    ``Solver.EndToEnd.LinkedGraph.Good.forward_steps,
+    ``Solver.EndToEnd.LinkedGraph.Receipt.bounded,
     ``Solver.EndToEnd.LinkedGraph.boundary_iff,
     ``Solver.EndToEnd.LinkedGraph.Node.frame,
     ``Solver.EndToEnd.LinkedGraph.advance,

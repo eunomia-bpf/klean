@@ -135,10 +135,11 @@ def replay(elf, work):
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
-        print("import Solver.EndToEnd.LinkedGraph\nimport Solver.AxiomGate", file=out)
+        print("import Solver.EndToEnd.LinkedBound\nimport Solver.EndToEnd.LinkedGraph\n"
+              "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
         for line in result.splitlines():
-            pc, (linear, chunks) = json.loads(line)
+            pc, (linear, (bounded, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
             key = pc, len(raw)
@@ -150,6 +151,15 @@ def replay(elf, work):
                   f"{module}.replay (by decide +kernel) (by decide +kernel)", file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "axiom audit failed"', file=out)
+            extra = {}
+            if bounded:
+                bound = f"{name}_bound"
+                proof_term = f"{name}.bounded" if linear else f"{name}.bounded (by decide +kernel)"
+                print(f"theorem {bound} : {module}.Bounded {pc} {chunks} := {proof_term}",
+                      file=out)
+                print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{bound} do "
+                      'throwError "axiom audit failed"', file=out)
+                extra = dict(bound_theorem=bound, steps=len(parts))
             end = "return" if parts[-1] == b"\xc3" else "direct_jump"
             payload = len(parts) - 1 - int(parts[0] == bytes.fromhex("f30f1efa"))
             if not linear:
@@ -159,7 +169,7 @@ def replay(elf, work):
                 counts[end + "_with_body"] += 1
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
-                             theorem=name, residual=[]))
+                             theorem=name, residual=[], **extra))
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
     instruction_fetch = translated.replay(elf, work, ranges, rows, digest)
     port_report = replay_ports(elf, work, ports)
@@ -176,6 +186,12 @@ def replay(elf, work):
                              ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
     report["pointers"] = pointers.replay(elf, work, ranges, rows, original)
     report["ports"] = port_report
+    steps = [row["steps"] for row in rows if "steps" in row]
+    report["step_bound"] = dict(
+        property="At most the recorded instruction count, without interference",
+        largest=max(steps, default=0),
+        tiers=dict(Extracted=len(ranges), LocallyCertified=len(steps),
+                   ConditionallyMachineVerified=len(steps), ClosedForProperty=len(steps)))
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

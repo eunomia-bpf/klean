@@ -105,6 +105,12 @@ def main():
         spans = [json.loads(line) for line in (shadow / "shadow.jsonl").read_text().splitlines()]
         assert [row["op"] for row in spans] == ["cli", "sti", "sti"]
         assert spans[0]["bytes"] == "fa6548ff0508000000" and spans[1]["bytes"] == "fb58"
+        bound = json.loads(result)["step_bound"]
+        assert bound["tiers"]["Extracted"] == len(cases)
+        assert bound["tiers"]["ClosedForProperty"] == 4 and bound["largest"] == 6
+        steps = {row["symbols"][0]: row["steps"] for row in rows if "steps" in row}
+        assert set(steps) == {"alias_read", "transfer", "select_value", "split_path"}
+        assert steps["alias_read"] == 4 and steps["transfer"] == 2
         # Reverse the direction of the memory move, retaining the same length.
         load = bytes.fromhex("488b4708")
         assert image.count(load) == 1

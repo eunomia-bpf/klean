@@ -19,8 +19,15 @@ PROPERTIES = {
     "defined_stores": ("DefinedStores", "no poison shared stores by the executing LLVM CPU"),
     "access_order": ("AccessOrder", "no LLVM read by the issuing CPU after a RAM or MMIO write"),
 }
-# Reported inside step_bounds, with separate receipts: the machine differs.
-RETURNING = "returning_step_bounds"
+# Reported inside the named property, with separate receipts: the machine differs.
+RETURNING = {"returning_" + k: k for k in ("read_only", "step_bounds", "access_order")}
+RETURNING_CLAIMS = {
+    "read_only": ("no RAM or MMIO writes by own steps; callee writes excluded", "ReadOnly"),
+    "step_bounds": ("upper bound on own steps; each returning call counts once, callee steps excluded",
+                    "StepBound"),
+    "access_order": ("no own read after an own RAM or MMIO write; callee accesses excluded",
+                     "AccessOrder"),
+}
 
 
 SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv",
@@ -47,20 +54,31 @@ def lowered(fn):
     return accepts
 
 
-def read_only_candidate(fn):
+def read_only_candidate(fn, *, calls=False):
     """Restrict search to operations with an explicit SSA emitter."""
     terms = {"ret", "br", "cbr", "switch", "unreachable"}
     blocks = fn["blocks"]
     modelled = lowered(fn)
     return (bool(blocks) and blocks[0][0] == "entry" and
             all(ins and ins[-1]["op"] in terms and
-                all(i["op"] in SCALAR or intrinsic(i) or modelled(i) for i in ins[:-1])
+                all(i["op"] in SCALAR or intrinsic(i) or modelled(i) or calls and may_return(i)
+                    for i in ins[:-1])
                 for _, ins in blocks))
 
 
 def external_call(ins):
     """A call with no scalar evaluator: only the returning-call machine resumes it."""
     return ins["op"] == "call" and "checked" not in ins and not intrinsic(ins)
+
+
+def may_return(ins):
+    """Mirror SSA.external: inline assembly and intrinsics act for the caller."""
+    return (external_call(ins) and
+            bool(ins.get("indirect") or not (ins.get("callee") or "llvm.").startswith("llvm.")))
+
+
+def calls_out(fn):
+    return any(external_call(i) for _, ins in fn["blocks"] for i in ins)
 
 
 def step_plan(fn, *, calls=False):
@@ -107,7 +125,7 @@ def step_plan(fn, *, calls=False):
 
 def returning_step_plan(fn):
     """Only functions outside the call-free search, so the two rows never overlap."""
-    if any(external_call(i) for _, ins in fn["blocks"] for i in ins):
+    if calls_out(fn):
         return step_plan(fn, calls=True)
     return None
 
@@ -160,7 +178,7 @@ def store_sources(fn):
     return sorted(v[1:] for v in names), reads, counts
 
 
-def access_plan(fn):
+def access_plan(fn, *, calls=False):
     """Propagate the possibility of a prior store to a fixed point at joins and loops."""
     edges, loads, pending = {}, set(), []
     counts = Counter()
@@ -170,7 +188,8 @@ def access_plan(fn):
         stored = False
         for ins in body[:-1]:
             op = ins["op"]
-            if op in ("call", "call_asm", "extram", "invoke", "callbr") and not intrinsic(ins):
+            if (op in ("call", "call_asm", "extram", "invoke", "callbr") and not intrinsic(ins)
+                    and not (calls and may_return(ins))):
                 return None
             if op == "load":
                 if stored:
@@ -217,19 +236,36 @@ def plans(fn):
     return result
 
 
+def returning_plans(fn):
+    """Functions with an external call, so no row overlaps its call-free one."""
+    result = {}
+    if not calls_out(fn):
+        return result
+    if read_only_candidate(fn, calls=True):
+        result["returning_read_only"] = {}
+    if bound := returning_step_plan(fn):
+        result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1])
+    if order := access_plan(fn, calls=True):
+        marked, counts = order
+        result["returning_access_order"] = dict(marked=marked, loads=counts["load"],
+                                                stores=counts["store"])
+    return result
+
+
 def candidates(work, build, pack, inventory):
     data = extract.read_pack(pack)
     rules = extract.asm_global_rules(data["asm_globals"]) if "asm_globals" in data else {}
     pending = inventory.copy()
     for unit, path in cache.inputs(work / "ir", build):
-        for fn in extract.iter_functions(path.read_text(), asm_rules=rules):
+        source = path.read_text()
+        # The return model does not cover a call that returns more than once.
+        returns_twice = re.search(r"\breturns_twice\b", source) is not None
+        for fn in extract.iter_functions(source, asm_rules=rules):
             key = quote(fn["name"], safe="$") + "@" + unit
             ir_hash = sha1(extract.canon_fn(fn).encode()).hexdigest()[:16]
             if pending.pop(key, None) != ir_hash:
                 raise ValueError("SSA identity mismatch: " + key)
-            proposed = plans(fn)
-            if bound := returning_step_plan(fn):
-                proposed[RETURNING] = dict(ranks=bound[0], limit=bound[1])
+            proposed = plans(fn) | ({} if returns_twice else returning_plans(fn))
             if not proposed:
                 continue
             out = StringIO()
@@ -241,6 +277,7 @@ def candidates(work, build, pack, inventory):
                 continue
             if "Val.undef" in definition:
                 proposed.pop("access_order", None)
+                proposed.pop("returning_access_order", None)
             if proposed:
                 row = dict(unit=unit, name=fn["name"], blocks=len(fn["blocks"]), ir_hash=ir_hash,
                            definition_sha256=sha256(definition.encode()).hexdigest())
@@ -250,17 +287,18 @@ def candidates(work, build, pack, inventory):
 
 
 def certificate(i, name, key, plan):
-    module = "Solver.EndToEnd." + PROPERTIES["step_bounds" if key == RETURNING else key][0]
-    verified, theorem = (("VerifiedReturning", "verifiedReturning") if key == RETURNING
+    base = RETURNING.get(key, key)
+    module = "Solver.EndToEnd." + PROPERTIES[base][0]
+    verified, theorem = (("VerifiedReturning", "verifiedReturning") if key in RETURNING
                          else ("Verified", "verified"))
     args = proof = ""
-    if key in ("step_bounds", RETURNING):
+    if base == "step_bounds":
         ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
         args = f' [{ranks}] {plan["limit"]}'
     elif key == "defined_stores":
         loads = "true" if plan["residual"] else "false"
         args = f' {{ keys := {json.dumps(plan["registers"])}, loads := {loads} }}'
-    elif key == "access_order":
+    elif base == "access_order":
         proof = f' (m := {json.dumps(plan["marked"])})'
     return (f"theorem cert_{i} : {module}.{verified} {name}{args} :=\n"
             f"  {module}.{theorem}{proof} (by decide +kernel)\n")
@@ -291,7 +329,7 @@ def tiers(total, counts):
 
 
 def replay(work, build, pack, lock, inventory, units):
-    paths = {k: work / (k.replace("_", "-") + ".jsonl") for k in [*PROPERTIES, RETURNING]}
+    paths = {k: work / (k.replace("_", "-") + ".jsonl") for k in [*PROPERTIES, *RETURNING]}
     totals = {k: Counter() for k in paths}
     with ExitStack() as stack, lock.open("a") as guard:
         streams = {k: stack.enter_context(p.open("w")) for k, p in paths.items()}
@@ -314,10 +352,11 @@ def replay(work, build, pack, lock, inventory, units):
                       tiers=tiers(inventory["functions_extracted"], totals[key]),
                       receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
             for key, (module, title) in PROPERTIES.items()}
-    result["step_bounds"]["returning_calls"] = dict(
-        property="upper bound on own steps; each returning call counts once, callee steps excluded",
-        theorem="Solver.EndToEnd.StepBound.verifiedReturning",
-        machine="Solver.EndToEnd.Dispatch.returning",
-        tiers=tiers(inventory["functions_extracted"], totals[RETURNING]),
-        receipts_sha256=sha256(paths[RETURNING].read_bytes()).hexdigest())
+    for key, base in RETURNING.items():
+        title, module = RETURNING_CLAIMS[base]
+        result[base]["returning_calls"] = dict(
+            property=title, theorem=f"Solver.EndToEnd.{module}.verifiedReturning",
+            machine="Solver.EndToEnd.Dispatch.returning",
+            tiers=tiers(inventory["functions_extracted"], totals[key]),
+            receipts_sha256=sha256(paths[key].read_bytes()).hexdigest())
     return result

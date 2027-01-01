@@ -36,6 +36,7 @@ inline assembly inventories.
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
+| [STI and HLT wake-up](../solver/Solver/Machine/Interrupt/Shadow.lean), linked adjacent pairs | 1 | 1 | 1 | 1 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
@@ -492,8 +493,9 @@ and execution at the transfer destination.
 The [sweep](../solver/isa/shadow.py) found 301 CLI and 375 STI addresses
 in this image. Lean closed 277 CLI and 339 STI windows. Each window
 includes the next instruction. Of the 60 open proposals, 39 lacked a
-single executable file-backed segment and 21 needed other successor
-semantics, including locked operations and halt.
+single executable file-backed segment, 20 needed other successor
+semantics, including locked operations, and one is followed by HLT and
+has the separate receipt below.
 
 GNU objdump proposes boundaries. The kernel checks the full ELF literal
 with `Binary.Artifact`, checks the executable mapping and both fetches,
@@ -514,6 +516,19 @@ This property uses link-time addresses and local ISA data. It does not
 establish instruction reachability from boot, data coherence, successful
 retirement on hardware, fault handling, runtime text patching, eventual
 delivery or software preemption balance. It gives no source-site credit.
+
+### Wake-up across linked STI and HLT
+
+The same sweep lists adjacent `fb f4` bytes separately. Its one pair is at
+`0xffffffff81300be4`. The kernel checks both bytes against the load map.
+Each theorem starts a running CPU in kernel mode with IF clear and an empty
+local service stack, and assumes that the raised request wins arbitration.
+There is a run which issues STI, raises the request, issues HLT, sleeps and
+delivers the request, saving the address after HLT. After STI, every finite
+sequence of controller steps leaves that CPU unchanged and keeps a pending
+request routed only to it. This sequence does not include memory events.
+The receipt covers no handler, eventual delivery, reachability from boot,
+NMI or virtualization.
 
 ### Defined branch and switch selectors
 
@@ -536,8 +551,8 @@ each instruction and every outgoing edge, including back edges, against
 the emitted function. An overwrite drops the old fact unless the new
 value is proved concrete. The sweep skips bodies with inline assembly,
 unsupported transfers or unresolved aggregate offsets. It gives no credit for
-branches whose selectors depend on unproved results such as an external
-return value or a loop-carried phi.
+branches whose selectors depend on an intrinsic without a scalar evaluator. Selectors that depend on a callee's result are conditional
+on [the call-result contract](#selectors-over-callee-results).
 
 `View.frameLift_sound` lifts the register invariant to the selected CPU.
 For 1,676 functions, `AllAssumptionsHold` retains a `softwareContract` requiring
@@ -619,6 +634,39 @@ proposed. Checked arithmetic is an instruction rather than a call here.
 To check the proposals from the emitted function to the kernel, run
 `python3 tests/extractor/test_dispatch_sweep.py` after `lake build`.
 
+#### Selectors through phis
+
+A certificate lists, per block, the phi results it relies on. Every edge into
+the block, back edges included, must give each of them a definite input, and
+the entry block may list none.
+[Dispatch.verifiedJoins](../solver/Solver/EndToEnd/Dispatch.lean) and its
+returning and call-result forms carry this through execution. An `unreachable`
+terminator has no selector, so its block is admitted. Reaching it is outside
+this property.
+
+A replay over the emitted functions of the minimal build had the kernel accept
+4,159 selector proposals with no failed batch, up from 3,569. The closed count
+rose from 298 to 332. As below, this replay skipped the inventory identity
+check, so the tables here keep their earlier counts.
+
+#### Selectors over callee results
+
+[Dispatch.verifiedDefinedCalls](../solver/Solver/EndToEnd/Dispatch.lean)
+covers selectors computed from the result of a direct or indirect call to a
+function that is not an LLVM intrinsic. The returning machine accepts any
+register state on return, so no contract over it can promise a word. The
+theorem instead takes any machine whose steps refine the returning machine and
+asks for `ContractSatisfied` on two guarantees: a return into a named result
+leaves a word there, and, where needed, loads do too. `answering_answers` and
+`answering_returns` show that the call premise holds on the restricted machine
+and that a pending call can still return there. Every such certificate is
+conditional. It does not show that any callee in this build meets the premise.
+
+A replay over the emitted functions of the minimal build had the kernel accept
+3,569 selector proposals with no failed batch. Of these, 1,580 rest on the
+call premise, 813 of them also on the load premise. The closed count is 298.
+The replay skipped the inventory identity check of the full sweep, so the
+tables here keep their earlier counts.
 ### Write exclusion through direct callees
 
 [CallGraph.ReadOnly.verified](../solver/Solver/CallGraph/ReadOnly.lean)
@@ -662,6 +710,25 @@ of the full sweep, so the table above keeps its earlier measurement.
 
 The earlier column counts proposals made by the previous search on the same
 input. Only the new certificates were checked in this replay.
+
+### Write exclusion across read-only inline assembly
+
+[ReadOnly.verifiedTemplates](../solver/Solver/EndToEnd/AsmReadOnly.lean)
+extends the returning-call exclusion to three template shapes: a `mov` from
+`%fs` or `%gs` memory, the bit-counting instructions between substituted
+operands, and `pause`.
+[ReadTemplate.frame](../solver/Solver/Isa/ReadTemplate.lean) proves that every
+encoding of these shapes preserves x86 memory. That each template return in an
+implementation executes one of those encodings is the residual
+`binaryBinding` premise. These certificates therefore count as conditionally
+machine verified and not as closed.
+
+A replay over 16,979 emitted functions proposed 397 functions, and the kernel
+accepted all of them. The replay did not repeat the inventory identity check
+of the full sweep. The returning-call search rejects every one of these
+functions, so the counts do not overlap. The sweep reports them as
+`read_only.read_templates`. Templates that store, lock a read-modify-write,
+access a port or hold more than one instruction remain rejected.
 
 ### Write exclusion and access order across returning calls
 

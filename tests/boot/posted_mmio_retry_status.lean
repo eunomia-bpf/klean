@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PostedRetry
+import Solver.EndToEnd.PostedSplit
 
 namespace PostedMmioRetryStatusTest
 open Solver.Core Solver.Machine Solver.Machine.PolledOutput Solver.EndToEnd

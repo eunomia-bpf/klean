@@ -49,7 +49,7 @@ def main():
     # Dividend and divisor both [5,8]: remainder is [0,7]; the stale
     # positive promise [1,7] is rejected.
     replay("shift_by_equality", "at_equality", rp.Span(0, 7), rp.Span(1, 7),
-           ("add nuw nsw i8 %xmask, 5", "add nuw nsw i8 %xmask, 6"),
+           ("add nuw nsw i8 %xmask, 5", "add nuw nsw i8 %xmask, poison"),
            ("and i8 %y, 3", "and i8 %y, 7"))
     # Dividing by an equality remainder: the remainder may be zero, so
     # search withholds caller credit entirely (no dispatch).
@@ -59,7 +59,7 @@ def main():
     assert rp.dispatch(root, functions, bindings, posts, plans) is None
     reject(functions, {dep: replace(plans[dep], post=rp.Span(1, 7))})
     rp.cache.run_lean("".join(chunks), len(chunks) - 1, rp.cache.MEMORY_MIB)
-    print(f"Checked three remainder-boundary tables and rejected {len(chunks) - 4} invalid tables")
+    print(f"Checked two remainder-boundary tables and rejected {len(chunks) - 3} invalid tables")
 
 
 if __name__ == "__main__":

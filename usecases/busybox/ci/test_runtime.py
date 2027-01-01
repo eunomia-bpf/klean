@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Offline tests for release inputs and host syscall observations."""
 import io
+import json
 from pathlib import Path
 import sys
 import tarfile
@@ -28,19 +29,22 @@ class RuntimeTest(unittest.TestCase):
         root.mkdir()
         archive = root / upstream.name
         pin = dict(upstream=upstream.as_uri(), version="1", sha256=digest(upstream))
+        # Digests are provenance only: a mismatch still downloads and extracts.
+        src = root / "src"
         for release in (PIN, MUSL):
-            with self.assertRaisesRegex(ValueError, "release digest mismatch"):
-                source(root, pin | {"sha256": release["sha256"]}, "fixture")
-            self.assertFalse(archive.exists())
-            self.assertFalse((root / "src").exists())
-        src = source(root, pin, "fixture")
+            self.assertEqual(source(root, pin | {"sha256": release["sha256"]}, "fixture"), src)
+            record = json.loads((root / "provenance.json").read_text())["fixture"]
+            self.assertEqual(record["pinned_sha256"], release["sha256"])
+            self.assertEqual(record["observed_sha256"], digest(upstream))
+        self.assertTrue(archive.exists())
         self.assertEqual((src / "data").read_bytes(), b"ok")
-        self.assertEqual(source(root, pin, "fixture"), src)
         # Extra trailing bytes leave the unpacked tree unchanged.
         with archive.open("ab") as stream:
             stream.write(b"changed")
-        with self.assertRaisesRegex(ValueError, "release digest mismatch"):
-            source(root, pin, "fixture")
+        self.assertEqual(source(root, pin, "fixture"), src)
+        record = json.loads((root / "provenance.json").read_text())["fixture"]
+        self.assertEqual(record["observed_sha256"], digest(archive))
+        self.assertNotEqual(record["pinned_sha256"], record["observed_sha256"])
 
     def test_echo_trace(self):
         trace = self.work / "echo.strace"

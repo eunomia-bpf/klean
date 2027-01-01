@@ -340,6 +340,7 @@ open Lean
     ``Solver.EndToEnd.LinkedBlock.Good.steps,
     ``Solver.EndToEnd.LinkedBlock.Good.bounded,
     ``Solver.EndToEnd.LinkedBlock.Closed.bounded,
+    ``Solver.EndToEnd.LinkedBlock.Receipt.closed,
     ``Solver.EndToEnd.LinkedBlock.Receipt.bounded,
     ``Solver.EndToEnd.LinkedBlock.Mixed.of_steps,
     ``Solver.EndToEnd.LinkedBlock.Mixed.steps,

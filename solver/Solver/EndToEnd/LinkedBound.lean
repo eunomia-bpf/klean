@@ -57,7 +57,7 @@ theorem Closed.bounded {pc : Nat} {xs : Block} (closed : Closed pc xs) : Bounded
 
 theorem Receipt.bounded {pc : Nat} {raw : List UInt8} {xs : Block}
     (receipt : Receipt pc raw xs) : Bounded pc xs :=
-  receipt.2.2.1.bounded
+  (Receipt.closed receipt).bounded
 
 end Solver.EndToEnd.LinkedBlock
 

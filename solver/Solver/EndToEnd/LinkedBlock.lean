@@ -421,4 +421,9 @@ theorem replay {pc : Nat} {raw : List UInt8} {xs : Block}
   exact entry_loaded (of_decide_eq_true (Bool.and_eq_true_iff.mp
     (Bool.and_eq_true_iff.mp ok).1).2) bytes s i parsed w before
 
+/-- The closedness a replay receipt already carries. -/
+theorem Receipt.closed {pc : Nat} {raw : List UInt8} {xs : Block}
+    (receipt : Receipt pc raw xs) : Closed pc xs :=
+  receipt.2.2.1
+
 end Solver.EndToEnd.LinkedBlock

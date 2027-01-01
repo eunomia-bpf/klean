@@ -1,4 +1,5 @@
-import Solver.EndToEnd.LinkedGraph
+import Solver.EndToEnd.LinkedWrites
+import Solver.EndToEnd.LinkedBound
 import Lean
 
 /-! Search over proposed instruction boundaries in fixed-address executables.
@@ -32,4 +33,11 @@ def main (args : List String) : IO Unit := do
     if let some xs := candidate img pc widths then
       let linear := accept pc xs
       if linear || Solver.EndToEnd.LinkedGraph.accept pc xs then
-        IO.println (Lean.toJson (pc, linear, xs.map (List.map BitVec.toNat))).compress
+        let bounded := linear || Solver.EndToEnd.LinkedGraph.forwardTable
+          (Solver.EndToEnd.LinkedGraph.layout (BitVec.ofNat 64 pc) xs)
+        IO.println (Lean.toJson (pc, linear, bounded, xs.map (List.map BitVec.toNat))).compress
+      else
+        let body := xs.map (List.map UInt8.ofBitVec)
+        if let some plan := Solver.EndToEnd.LinkedWrites.propose pc body then
+          let stores := Solver.EndToEnd.LinkedWrites.widths plan
+          IO.println (Lean.toJson (pc, "writes", stores, xs.map (List.map BitVec.toNat))).compress

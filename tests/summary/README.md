@@ -28,9 +28,33 @@ saves repeated edge lookups on large switches.
 
 Leading phi operands read one predecessor snapshot. Replay reduces masks,
 signed ranges and packed pointer displacements to unsigned bounds and can
-refine the taken edge of an unsigned comparison. Arithmetic checks include
+refine both edges of an unsigned comparison. Arithmetic checks include
 shift counts, wrap flags, nonzero divisors and signed division overflow.
 An exact division needs more than a nonzero divisor and stays unsupported.
+
+For unsigned division, replay divides the smallest dividend by the largest
+divisor for the lower bound and the largest dividend by the smallest divisor
+for the upper bound. A remainder is at most the dividend and strictly below
+the divisor. If the entire dividend interval lies below every divisor,
+the remainder keeps that interval. In `calls.ll`, `quotient` returns a value
+in [1, 31]. Its caller uses that value as a shift count and its remainder
+modulo 32 as a nonzero divisor. The separate `remainder` function returns
+a value in [0, 31], enough to justify a shift even for an arbitrary dividend.
+
+For AND, OR and XOR, the bits above the highest difference between
+interval endpoints are fixed. Every lower bit may vary, even if the
+endpoints agree on it. AND intersects the required and possible masks
+and caps the result at both input upper bounds. Plain OR unions each
+pair of masks and keeps both input lower bounds. If the possible masks
+are disjoint and the upper sum fits, replay uses the tighter sum of
+intervals for either OR form. Overlap leaves `or disjoint` unproved.
+
+XOR fixes each bit where both inputs are fixed. For example, XOR of
+`[12,15]` and `[10,11]` cancels bit 3 and keeps bit 2 set, yielding
+`[4,7]`. The caller can use that result as both an eight-bit shift count
+and a nonzero divisor. Run `python3 tests/summary/bitwise.py` to replay
+all three operations across calls and reject stale return bounds,
+poison operands and a false disjointness promise.
 
 Search first tries arbitrary external replies. When a selector needs a call
 result, the solver checks the scalar ABI, layout and linkage, then includes
@@ -78,10 +102,55 @@ equality. Within one block it uses the signed or unsigned 64-bit offset
 order. Across blocks the embedding supplies `Rt.ptrOrder`. The default
 `false` is one replay choice and gives no evidence about address order.
 The selector proof covers both outcomes. Only integer comparisons against
-a literal can tighten the taken edge's unsigned bound.
+a literal can tighten the outgoing unsigned bounds.
 
 Standalone replay assigns each global name a symbolic nonzero pointer.
 `Rt.globalAddr` can supply actual bindings, including aliases or a null
 weak reference. The forward checker treats a global as an arbitrary
 defined word. Unsupported pointer expressions, non-integral address
 spaces and explicitly non-64-bit pointer layouts remain open.
+
+## Unsigned guards
+
+When a branch uses the immediately preceding `icmp ult` result, replay
+checks that the compared register already fits the integer width. It
+masks the literal to that width. For a threshold `k`, the true edge
+implies `x < k` and the false edge implies `x ≥ k`. An infeasible edge
+keeps a singleton at the nearest endpoint. If both edges have the same
+destination, its cut must cover both outcomes.
+
+Run `python3 tests/summary/guard_bounds.py` to replay a shift and division
+on opposite paths and a caller whose divisor comes from a phi. Comparing
+with `i8 -8` gives the false edge a lower bound of 248. The fallback value
+250 keeps the joined return interval within [248, 255].
+
+## Pointer values across SSA choices
+
+`choices.ll` exercises pointer literals in both branches of a selection,
+predecessor-specific phi inputs and a nested return summary. An integral
+64-bit pointer literal is first read at its source integer width, then
+zero-extended or truncated. The same conversion applies to comparisons,
+freezes, cast operands and GEP bases. An unsupported pointer expression
+in a value alternative yields poison in replay. This keeps an unknown
+address from silently taking the null path.
+
+A defined condition with a known truth value requires only the selected
+arm to be defined. Otherwise the checker requires both arms and joins
+their full word intervals. Freezing a defined word preserves its bounds.
+Freezing poison or undef provides a defined word with no bound. For
+example, the two possible results in `choose_address` give a caller
+the interval [3, 7] through a freeze and a call. The caller needs both
+endpoints to justify its shift and remainder. The tests replay the same
+certificates after changing either bound or introducing poison.
+
+## Subtraction across calls
+
+For masked intervals `[a,b]` and `[c,d]`, subtraction yields `[a-d,b-c]`
+when `d ≤ a`. When `b < c`, every pair borrows, so replay adds the word
+modulus to both differences. Otherwise the result can include both zero
+and the maximum word. Replay then retains only definedness. In all cases
+the existing checks for `nuw` and `nsw` must succeed.
+
+The summary checks include `subtraction.ll`. Run
+`python3 tests/summary/subtraction.py` to isolate the shift, division and
+mixed-borrow callers and the rejected return promises and body mutations.

@@ -5,33 +5,64 @@ the selected definition to loaded bytes is a separate Lean obligation.
 Untracked values mean top, never the empty set. Mutable globals require an
 explicit ownership projection, including entry contents and interference.
 """
-from collections import deque
-from dataclasses import dataclass
+from collections import defaultdict, deque
+from dataclasses import dataclass, field
 import re
 
-from summary import extract, flow
+from summary import digest, extract, flow
+
+
+@dataclass(frozen=True)
+class ImportedTarget:
+    """Resolve a relocation in the defining unit, even after a phi or select."""
+    unit: str
+    table: str
+    module: str
+    name: str
 
 
 @dataclass(frozen=True)
 class Targets:
-    initial: frozenset
+    """Keep distinct initializer paths even when they name the same function.
+
+    A path is (global, index, ...), or () for a bare function reference.
+    Set union makes a repeated load of the same slot idempotent at CFG joins.
+    """
+    entries: frozenset[tuple[tuple, str | ImportedTarget]]
     updates: frozenset = frozenset()
     needs_ownership: bool = False
+
+    @classmethod
+    def single(cls, ref, path=(), *, needs_ownership=False):
+        return cls(frozenset([(path, ref)]), needs_ownership=needs_ownership)
+
+    @property
+    def initial(self):
+        return frozenset(ref for _, ref in self.entries)
+
+    def ordered_initial(self, resolved):
+        # Within each table, numeric field paths follow LLVM initializer order.
+        # Bare alternatives use implementation order and precede table slots.
+        slots = sorted((path, resolved[ref]) for path, ref in self.entries)
+        return [index for _, index in slots]
 
     def union(self, other):
         if other is None:
             return None
-        return Targets(self.initial | other.initial, self.updates | other.updates,
+        return Targets(self.entries | other.entries, self.updates | other.updates,
                        self.needs_ownership or other.needs_ownership)
 
 
 def join(values):
-    result = Targets(frozenset())
+    # Accumulate large dynamic arrays without copying each growing prefix.
+    entries, updates, owned = set(), set(), False
     for value in values:
         if value is None:
             return None
-        result = result.union(value)
-    return result if result.initial else None
+        entries.update(value.entries)
+        updates.update(value.updates)
+        owned |= value.needs_ownership
+    return Targets(frozenset(entries), frozenset(updates), owned) if entries else None
 
 
 # Linkages whose definition may be replaced, merged or overridden at link time.
@@ -51,39 +82,156 @@ INTERPOSABLE_LINKAGES = frozenset({
 
 LOCAL_LINKAGES = frozenset({"internal", "private"})
 
-_GLOBAL_DEF_RE = re.compile(rf"(@{extract.SYMBOL}) = ([^=]*?)\b(constant|global) (.*)")
+_GLOBAL_DEF_RE = re.compile(rf"(@{extract.SYMBOL})\s*=\s*([^=]*?)\b(constant|global|alias|ifunc)\s+(.*)")
 
 
 def _prefix_tokens(prefix):
     return set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", prefix))
 
 
+def _globals(text):
+    for line in text.splitlines():
+        if line.startswith("@") and (m := _GLOBAL_DEF_RE.match(line)):
+            yield m, _prefix_tokens(m[2])
+
+
 def non_local_globals(text):
     """Return global symbol names with non-local definitions in one LLVM IR unit."""
-    defined = set()
-    for line in text.splitlines():
-        if not line.startswith("@"):
-            continue
-        m = _GLOBAL_DEF_RE.match(line)
-        if not m:
-            continue
-        tokens = _prefix_tokens(m[2])
-        if tokens & LOCAL_LINKAGES or "external" in tokens:
-            continue
-        defined.add(m[1])
-    return defined
+    return {m[1] for m, tokens in _globals(text) if not tokens & (LOCAL_LINKAGES | {"external"})}
+
+
+@dataclass
+class FunctionSymbols:
+    """Function imports, competing non-function exports and local alias edges."""
+    declarations: set[tuple[str, str]] = field(default_factory=set)
+    conflicts: set[str] = field(default_factory=set)
+    aliases: dict[tuple[str, str], tuple[str, str]] = field(default_factory=dict)
+
+    def alias_chain(self, unit, name, types):
+        """Follow only exact, local pointer aliases of the requested scalar type."""
+        chain = {}
+        while (unit, name) in self.aliases:
+            ty, target = self.aliases[unit, name]
+            if name in chain or ty != types:
+                return None
+            chain[name] = target
+            name = target
+        return name, chain
+
+
+def _global_index(units, symbols=None):
+    """Collect imports and definitions in one pass, including conflicts with
+    aliases, mutable storage and interposable definitions of any type."""
+    seen, ambiguous = set(), set()
+    declarations, definitions = defaultdict(list), {}
+    for unit, text in units:
+        if symbols is not None:
+            for name in re.findall(rf"^declare [^@\n]*@({extract.SYMBOL})\(", text, re.M):
+                symbols.declarations.add((unit, name))
+        for m, tokens in _globals(text):
+            name, _, kind, item = m.groups()
+            if tokens & LOCAL_LINKAGES:
+                if symbols is not None and kind == "alias" and tokens <= LOCAL_LINKAGES:
+                    alias = re.fullmatch(rf"(.+ \(.*\)), ptr @({extract.SYMBOL})", item)
+                    if alias:
+                        symbols.aliases[unit, name[1:]] = alias.groups()
+                continue
+            if "external" not in tokens:
+                if symbols is not None:
+                    symbols.conflicts.add(name[1:])
+                if name in seen:
+                    ambiguous.add(name)
+                seen.add(name)
+            if kind != "constant" or tokens & {"thread_local", "addrspace", "externally_initialized"}:
+                continue
+            if "external" in tokens:
+                ty, end = extract.read_ty(item, 0)
+                suffix = item[end:].lstrip()
+                if not suffix or suffix.startswith(","):
+                    declarations[name].append((unit, ty))
+            elif not tokens & INTERPOSABLE_LINKAGES and "ptr @" in item:
+                definitions[name] = (unit, m[0])
+    return frozenset(ambiguous), declarations, definitions
 
 
 def ambiguous_globals(texts):
     """Return non-local global names defined in more than one translation unit."""
-    counts = {}
-    for text in texts:
-        for sym in non_local_globals(text):
-            counts[sym] = counts.get(sym, 0) + 1
-    return frozenset(sym for sym, n in counts.items() if n > 1)
+    return _global_index(enumerate(texts))[0]
 
 
-def initializers(text, owned, ambiguous=frozenset()):
+def target_layout(text):
+    return re.findall(r"^target (?:datalayout|triple) = .+$", text, re.M)
+
+
+_TYPE_REF = re.compile(rf"%({extract.SYMBOL})")
+
+
+def _same_types(defined, declared, left, right):
+    """Compare table types modulo module-local names, following each field.
+
+    Keep all syntax between references exact, including packing, array bounds
+    and address spaces. A cycle of by-value fields has no finite layout.
+    """
+    pending = [(defined, declared, False)]
+    active, checked = set(), set()
+    while pending:
+        a, b, leaving = pending.pop()
+        pair = a, b
+        if leaving:
+            active.remove(pair)
+            checked.add(pair)
+            continue
+        if pair in checked:
+            continue
+        if pair in active or not a or not b or "opaque" in pair:
+            return False
+        lhs, rhs = _TYPE_REF.split(a), _TYPE_REF.split(b)
+        # Only quoted identifiers can contain strings in this subset.
+        if lhs[::2] != rhs[::2] or any('"' in part for part in lhs[::2]):
+            return False
+        active.add(pair)
+        pending.append((a, b, True))
+        for x, y in zip(lhs[1::2], rhs[1::2]):
+            pending.append((left.get(x), right.get(y), False))
+    return True
+
+
+def table_imports(units):
+    """Match explicit external constant declarations to unique strong definitions.
+
+    Keep the defining module digest even for a unit containing only data.
+    This makes the imported initializer part of the caller's summary cache key.
+    """
+    symbols = FunctionSymbols()
+    ambiguous, declarations, definitions = _global_index(units.items(), symbols)
+    schemas, sources = {}, {}
+    imports = defaultdict(list)
+
+    def schema(unit):
+        if unit not in schemas:
+            text = units[unit]
+            schemas[unit] = target_layout(text), dict(extract.parse_types(text))
+        return schemas[unit]
+
+    for name in (declarations.keys() & definitions.keys()) - ambiguous:
+        source, line = definitions[name]
+        roots, slots, _ = initializers(line, set())
+        layout, types = schema(source)
+        if source not in sources:
+            sources[source] = digest(units[source])
+        module = sources[source]
+        qualified = {}
+        for key, value in slots.items():
+            target, = value.initial
+            qualified[key] = Targets.single(ImportedTarget(source, name, module, target), key)
+        for unit, ty in declarations[name]:
+            other_layout, other_types = schema(unit)
+            if layout == other_layout and _same_types(roots.get(name), ty, types, other_types):
+                imports[unit].append((name, ty, qualified))
+    return ambiguous, imports, symbols
+
+
+def initializers(text, owned, ambiguous=frozenset(), imports=()):
     """Index nested aggregates by typed field path, retaining unknown leaves.
 
     Rejects interposable linkages (weak, linkonce, common, extern_weak,
@@ -91,6 +239,9 @@ def initializers(text, owned, ambiguous=frozenset()):
     symbol has multiple non-local definitions across translation units.
     """
     roots, slots, mutable = {}, {}, set()
+    for name, ty, entries in imports:
+        roots[name] = ty
+        slots.update(entries)
 
     def visit(item, key, protected):
         ty, pos = extract.read_ty(item, 0)
@@ -101,7 +252,7 @@ def initializers(text, owned, ambiguous=frozenset()):
             for i, part in enumerate(extract.split_top(value[1:-1])):
                 visit(part.strip(), (*key, i), protected)
         elif ty == "ptr" and re.fullmatch(rf"@{extract.SYMBOL}", value):
-            slots[key] = Targets(frozenset([value[1:]]), needs_ownership=protected)
+            slots[key] = Targets.single(value[1:], key, needs_ownership=protected)
             if protected:
                 mutable.add(key)
 
@@ -109,7 +260,7 @@ def initializers(text, owned, ambiguous=frozenset()):
         if not line.startswith("@") or "ptr @" not in line:
             continue
         m = _GLOBAL_DEF_RE.match(line)
-        if not m:
+        if not m or m[3] not in ("constant", "global"):
             continue
         tokens = _prefix_tokens(m[2])
         if tokens & INTERPOSABLE_LINKAGES:
@@ -126,16 +277,17 @@ def initializers(text, owned, ambiguous=frozenset()):
 
 
 def addresses(ins, roots, slots):
-    """Accept in-object typed GEP paths. A dynamic final array index
-    selects all elements only if every element is subsequently resolved."""
+    """A dynamic array index selects the same field in every record.
+    Missing initializers are top, including holes in just one record."""
     base, ty = ins["base"], ins["elem"]
     steps = [v for _, v in ins["steps"]]
     if roots.get(base) != ty or not steps or steps[0] != "0":
         return None
-    if len(steps) == 2 and steps[1].startswith("%"):
-        array = re.fullmatch(r"\[(\d+) x ptr\]", ty)
+    if len(steps) >= 2 and steps[1].startswith("%") and all(i.isdigit() for i in steps[2:]):
+        array = re.fullmatch(r"\[(\d+) x (.+)\]", ty)
         if array and int(array[1]) <= len(slots):
-            return [(base, i) for i in range(int(array[1]))]
+            path = tuple(map(int, steps[2:]))
+            return [(base, i, *path) for i in range(int(array[1]))]
     if all(i.isdigit() for i in steps[1:]):
         return [(base, *(int(i) for i in steps[1:]))]
     return None
@@ -166,7 +318,16 @@ def points_to(fn, tables):
             if ins["op"] == "gep":
                 pointers[ins["result"]] = addresses(ins, roots, slots)
 
-    def locate(addr):
+    # A pointer to an aggregate can be loaded directly at offset
+    # zero. Only descend through field zero, never skip an unknown slot.
+    first = {}
+    for key in slots:
+        prefix = key
+        while prefix[-1] == 0:
+            prefix = prefix[:-1]
+            first[prefix] = key
+
+    def paths(addr):
         if addr in roots:
             return [(addr,)]
         if addr.startswith("getelementptr"):
@@ -176,9 +337,12 @@ def points_to(fn, tables):
                 return addresses(gep, roots, slots)
         return pointers.get(addr)
 
+    def locate(addr):
+        return [first.get(k, k) for k in paths(addr) or ()]
+
     def value(env, operand):
         if re.fullmatch(rf"@{extract.SYMBOL}", operand):
-            return Targets(frozenset([operand[1:]]))
+            return Targets.single(operand[1:])
         return env.get(operand)
 
     incoming = {0: {k: slots[k] for k in mutable}}
@@ -209,10 +373,11 @@ def points_to(fn, tables):
                     keys = locate(parts[1].strip()[4:])
                     new = value(state, parts[0][10:])
                     if keys and new and all(k in mutable for k in keys):
+                        replacements = new.initial | new.updates
                         for k in keys:
                             if k in state:
                                 old = state[k]
-                                state[k] = Targets(old.initial, old.updates | new.initial | new.updates, True)
+                                state[k] = Targets(old.entries, old.updates | replacements, True)
                         continue
                 for k in mutable:
                     state.pop(k, None)

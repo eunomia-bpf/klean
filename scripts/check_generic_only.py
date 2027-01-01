@@ -45,7 +45,7 @@ manifest = ROOT / "lake-manifest.json"
 if manifest.exists() and '"type": "path"' in manifest.read_text(encoding="utf-8"):
     ERRORS.append('lake-manifest.json must not contain "type": "path" entries')
 
-bad_kw = re.compile(r'\b(sorry|admit|native_decide|bv_decide|partial\s+def)\b|^\s*(axiom|opaque)\b')
+bad_kw = re.compile(r'\b(sorry|admit|native_decide|bv_decide|partial\s+def|unsafe\s+def|unsafe\s+theorem|implemented_by|@\[extern)\b|^\s*(axiom|opaque)\b')
 for top in ("extractor", "solver", "EnvSpec", "Klean"):
     base = ROOT / top
     if not base.exists():
@@ -72,8 +72,11 @@ for top in ("extractor", "solver", "EnvSpec", "Klean"):
 
 kernel_hardcode = re.compile(
     r'\b(task_struct|mm_struct|vm_area_struct|_raw_spin_lock|raw_spin_lock|'
-    r'spin_lock_irqsave|copy_from_user|copy_to_user|rcu_read_lock|preempt_disable|'
-    r'pvscsi|e1000|8139cp)\b'
+    r'spin_lock_irqsave|copy_from_user|_copy_from_user|copy_to_user|rcu_read_lock|'
+    r'preempt_disable|preempt_count|__preempt_count|vmlinux|busybox|serial8250|uart8250|'
+    r'ksys_write|__x64_sys_write|sys_write|applet_main|echo_main|printk|_printk|'
+    r'pvscsi|e1000|8139cp|0x3f[89a-f]|0x2f[89a-f]|0xffffffff8[0-9a-f]{7})\b|hello\s+world',
+    re.IGNORECASE,
 )
 for top in ("extractor", "solver"):
     base = ROOT / top

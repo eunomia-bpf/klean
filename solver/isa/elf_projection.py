@@ -39,10 +39,11 @@ def entries(path):
 # File paths and symbol strings do not enter the generated declarations.
 # Search only selects which concrete byte lists to send to the kernel.
 DRIVER = r"""
-import Solver.Certificate.LinkedFlow
+import Solver.Certificate.LinkedCopy
+import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedValue
 import Solver.AxiomGate
-open Lean Elab Command Solver.Certificate.LinkedImage Solver.Certificate.LinkedLeaf
+open Lean Elab Command Solver.Certificate Solver.Certificate.LinkedImage Solver.Certificate.LinkedLeaf
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0
 namespace Values
@@ -82,8 +83,45 @@ run_cmd do
   let entries : Array (Nat × Nat) := ENTRIES
   let starts := entries.foldl (fun set pair => set.insert (pair.1 + bias)) (∅ : Std.HashSet Nat)
   let mut values := 0
+  let mut frames := 0
+  let mut copies : Std.HashMap Nat (List (List Nat) × Solver.Binary.Transfer.Forward.Layout) := {}
+  let mut dispatches := #[]
   for (addr, extent) in entries do
     let pc := addr + bias
+    if let some (xs, plan) := LinkedCopy.discover l width pc extent then
+      let data := xs.map (·.map UInt8.toNat)
+      match plan with
+      | .inl f =>
+        let name := Name.mkSimple s!"copy_{pc}"
+        let id := mkIdent name
+        elabCommand (← `(theorem $id : LinkedCopy.Verified $(quote addr) $(quote bias)
+          (Values.chunksOf $(quote data)) none :=
+          LinkedCopy.forward ⟨$(quote f.repLen), $(quote f.jumpLen)⟩
+            (by decide +kernel) (by decide +kernel)))
+        unless Klean.constantOk (← getEnv) name do throwError "copy certificate audit failed"
+        IO.println s!"copy {addr} forward {data}"
+        copies := copies.insert pc (data, f)
+      | .inr j => dispatches := dispatches.push (addr, data, j)
+    if let some (peak, trap, g) := Solver.Certificate.LinkedStack.discover l width pc extent widths.size then
+      let rows := Solver.Certificate.LinkedStack.rowsOf g
+      let name := Name.mkSimple s!"frame_{frames}"
+      let id := mkIdent name
+      let hints := if trap then [] else LinkedFrame.propose g pc
+      let restored := !trap && LinkedFrame.check g peak pc (LinkedFrame.plan g hints)
+      if restored then
+        elabCommand (← `(theorem $id : LinkedFrame.Verified $(quote addr) $(quote bias)
+          (LinkedStack.graphOf $(quote rows)) $(quote peak) :=
+          LinkedFrame.verified (LinkedFrame.plan (LinkedStack.graphOf $(quote rows)) $(quote hints))
+            (by decide +kernel) (by decide +kernel)))
+      else
+        elabCommand (← `(theorem $id : LinkedStack.Verified $(quote addr) $(quote bias)
+          (LinkedStack.graphOf $(quote rows)) $(quote peak) $(quote trap) :=
+          LinkedStack.verified (by decide +kernel)))
+      unless Klean.constantOk (← getEnv) name do throwError "frame certificate audit failed"
+      let data := rows.map fun ((a, sp, slots, bs) : Solver.Certificate.LinkedStack.Row) =>
+        [a, sp, slots.length] ++ slots.flatMap (fun (kv : Nat × Nat) => [kv.1, kv.2]) ++ bs
+      IO.println s!"frame {addr} {peak} {trap} {restored} {data}"
+      frames := frames + 1
     if let some (result, chunks) := Values.discover l width pc extent then
       if (match result with | .tail dst => starts.contains dst | _ => true) then
         let data := chunks.map (·.map UInt8.toNat)
@@ -116,7 +154,22 @@ run_cmd do
       IO.println s!"graph {addr} {stack} {data}"
     unless Klean.constantOk (← getEnv) name do throwError "certificate audit failed"
     count := count + 1
-  IO.println s!"checked {count} {values}"
+  -- Resolve targets only after every entry has been checked, in either address order.
+  let mut moves := 0
+  for (addr, data, j) in dispatches do
+    let target := (j.target (BitVec.ofNat 64 (addr + bias))).toNat
+    let some (body, f) := copies[target]? | continue
+    let name := Name.mkSimple s!"move_{addr}"
+    let id := mkIdent name
+    elabCommand (← `(theorem $id : LinkedCopy.Verified $(quote addr) $(quote bias)
+      (Values.chunksOf $(quote data)) (some ($(quote target), Values.chunksOf $(quote body))) :=
+      LinkedCopy.move ⟨BitVec.ofNat 64 $(quote j.disp.toNat), $(quote j.jumpLen), $(quote j.repLen)⟩
+        ⟨$(quote f.repLen), $(quote f.jumpLen)⟩ (by decide +kernel) (by decide +kernel)
+        (by decide +kernel) (by decide +kernel) (by decide +kernel)))
+    unless Klean.constantOk (← getEnv) name do throwError "move certificate audit failed"
+    IO.println s!"copy {addr} {target} {data}"
+    moves := moves + 1
+  IO.println s!"checked {count} {values} {frames} {copies.size + moves}"
 """
 
 
@@ -154,8 +207,10 @@ def replay(path, bias=0):
     run = subprocess.run(["lake", "env", "lean", "-j2", "--stdin"], input=source, cwd=ROOT,
                          text=True, stdout=subprocess.PIPE, env=dict(os.environ, KLEAN_ELF=str(path)))
     if run.returncode:
-        raise ValueError(run.stdout[:3000])
-    slots = count = values = None
+        raise ValueError(run.stdout[-3000:])
+    slots = count = values = frames = copies = None
+    copied = set()
+    framed = set()
     observed = set()
     closed = set()
     leaves = stack_graphs = callers = 0
@@ -198,9 +253,46 @@ def replay(path, bias=0):
             rows[pc].update(runtime_pc=pc + bias, boundary=dict(
                 kind=kind, value=int(number), residual=[], chunks=[bs.hex() for bs in chunks]))
             observed.add(pc)
+        elif tag == "copy":
+            addr, target, data = value.split(" ", 2)
+            pc = int(addr)
+            chunks = [bytes(bs) for bs in json.loads(data)]
+            if (pc in copied or not 0 < sum(map(len, chunks)) <= rows[pc]["extent"]
+                    or any(not 0 < len(bs) <= 15 for bs in chunks)):
+                raise ValueError("inconsistent copy receipt")
+            receipt = dict(kind="forward", chunks=[bs.hex() for bs in chunks], residual=[])
+            if target != "forward":
+                dest = int(target) - bias
+                if dest not in copied or rows[dest]["copy"]["kind"] != "forward":
+                    raise ValueError("missing forward copy target")
+                receipt.update(kind="move", target=int(target))
+            rows[pc].update(runtime_pc=pc + bias, copy=receipt)
+            copied.add(pc)
+        elif tag == "frame":
+            addr, peak, trap, restored, data = value.split(" ", 4)
+            pc = int(addr)
+            graph, keys = [], set()
+            for a, sp, depth, *tail in json.loads(data):
+                saved = list(zip(tail[:2*depth:2], tail[1:2*depth:2]))
+                body = bytes(tail[2*depth:])
+                if len(saved) != depth or not 0 < len(body) <= 15:
+                    raise ValueError("invalid stack node")
+                keys.add((a, sp, tuple(saved)))
+                graph.append(dict(pc=a, offset=sp, saved=saved, text=body.hex()))
+            if (pc in framed or trap not in {"true", "false"} or len(keys) != len(graph)
+                    or restored not in {"true", "false"} or trap == restored == "true"
+                    or (pc + bias, 0, ()) not in keys
+                    or (trap == "true") != any(r["text"] == "0f05" for r in graph)):
+                raise ValueError("inconsistent stack receipt")
+            rows[pc].update(runtime_pc=pc + bias, frame=dict(
+                peak=int(peak), syscall_cut=trap == "true", graph=graph, residual=[],
+                callee_saved=restored == "true",
+                call_depth=max(len(r["saved"]) for r in graph)))
+            framed.add(pc)
         elif tag == "checked":
-            count, values = map(int, value.split())
-    if (count != len(closed) or values != len(observed) or slots is None
+            count, values, frames, copies = map(int, value.split())
+    if (count != len(closed) or values != len(observed) or frames != len(framed)
+            or copies != len(copied) or slots is None
             or sha256(path.read_bytes()).hexdigest() != digest):
         raise ValueError("incomplete replay or changed ELF")
 
@@ -212,6 +304,20 @@ def replay(path, bias=0):
                     property="exact trace and unchanged memory with constant RAX at SYSCALL or RET, or fixed tail RIP")
     for kind in ("syscall", "ret", "tail"):
         boundary[kind] = tiers(sum(rows[pc]["boundary"]["kind"] == kind for pc in observed))
+    copy = dict(property="exact byte copy, destination frame, result and step count through RET",
+                theorems=dict(forward="Solver.Certificate.LinkedCopy.forward",
+                              move="Solver.Certificate.LinkedCopy.move"))
+    for kind in ("forward", "move"):
+        copy[kind] = tiers(sum(rows[pc]["copy"]["kind"] == kind for pc in copied))
+    proofs = [rows[pc]["frame"] for pc in framed]
+    frame = dict(theorem="Solver.Certificate.LinkedStack.verified",
+                 property="data unchanged outside the reported window below entry RSP",
+                 callee_saved_theorem="Solver.Certificate.LinkedFrame.verified",
+                 callee_saved=tiers(sum(r["callee_saved"] for r in proofs)),
+                 through_return=tiers(sum(not r["syscall_cut"] for r in proofs)),
+                 syscall_cut=tiers(sum(r["syscall_cut"] for r in proofs)),
+                 direct_callers=sum(r["call_depth"] > 0 for r in proofs),
+                 nested_callers=sum(r["call_depth"] > 1 for r in proofs))
     return dict(sha256=digest, load_bias=bias, unit="distinct .text function entry",
                 property="data writes confined to quadword pushes through outer RET",
                 theorems=dict(leaf="Solver.Certificate.LinkedImage.verified",
@@ -219,8 +325,33 @@ def replay(path, bias=0):
                 bounded_leaves=leaves, read_only=count - stack_graphs, stack_graphs=stack_graphs,
                 direct_callers=callers,
                 relocations=dict(relative=slots.count(8), glob_dat=slots.count(6), jump_slot=slots.count(7)),
-                tiers=tiers(count), boundary=boundary, LinkedBinaryClosed=len(closed | observed),
+                tiers=tiers(count), boundary=boundary, frame=frame, copy=copy,
+                LinkedBinaryClosed=len(closed | observed | framed | copied),
                 entries=list(rows.values()))
+
+
+def copy_entries(report, entries):
+    """Reconcile the two copy tiers and their runtime edges before counting the union."""
+    pcs = {"forward": set(), "move": set()}
+    targets = set()
+    for row in entries:
+        if "copy" not in row:
+            continue
+        receipt = row["copy"]
+        kind, addr = receipt["kind"], row["address"]
+        if (kind not in pcs or receipt["residual"] != []
+                or row["runtime_pc"] != addr + report["load_bias"]
+                or ("target" in receipt) != (kind == "move")):
+            raise ValueError("inconsistent copy receipt")
+        pcs[kind].add(addr)
+        if kind == "move":
+            targets.add(receipt["target"] - report["load_bias"])
+    if not targets <= pcs["forward"]:
+        raise ValueError("missing forward copy target")
+    for kind, addresses in pcs.items():
+        if len(addresses) != report["copy"][kind]["ClosedForProperty"]:
+            raise ValueError("inconsistent copy totals")
+    return pcs["forward"] | pcs["move"]
 
 
 def pair(report, work, build):
@@ -229,6 +360,7 @@ def pair(report, work, build):
     import sys
     sys.path.insert(0, str(ROOT / "solver/flow"))
     import cache
+    import linked_stack
     import linked_value
     from summary import extract
 
@@ -237,8 +369,14 @@ def pair(report, work, build):
         for symbol in row["symbols"]:
             addresses[symbol].append(row)
     sources = defaultdict(list)
+    paths, digests = {}, {}
     for unit, path in cache.inputs(work, build):
-        for fn in extract.iter_functions(path.read_text()):
+        if unit in paths:
+            raise ValueError(f"duplicate SSA input: {unit}")
+        text = path.read_text()
+        paths[unit] = path
+        digests[unit] = sha256(text.encode()).digest()
+        for fn in extract.iter_functions(text):
             if fn["name"] in addresses:
                 sources[fn["name"]].append((unit, fn))
 
@@ -287,3 +425,9 @@ def pair(report, work, build):
             count += 1
     report["paired_read_only"] = count
     linked_value.pair(report, addresses, sources)
+    linked_stack.pair(report, addresses, sources, paths)
+    for unit, path in paths.items():
+        if sha256(path.read_text().encode()).digest() != digests[unit]:
+            raise ValueError(f"changed SSA input: {unit}")
+    report["paired_entries"] = sum("ssa" in r or "ssa" in r.get("boundary", {}) or "ssa" in r.get("frame", {})
+                                   for r in report["entries"])

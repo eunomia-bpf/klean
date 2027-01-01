@@ -174,17 +174,6 @@ theorem graph_verified {f : Range} (ok : check f = true) (s : MachineState (plat
 
 open Solver.Machine.Image
 open Solver.EndToEnd
-open Solver.Isa.Jit.Expansion
-
-private theorem mirror_fetch (m : Mem) (pc n : Nat) :
-    (fetch (LinkedBlock.mirror m) pc n).map UInt8.toBitVec =
-      X64.fetch m (BitVec.ofNat 64 pc) n := by
-  induction n generalizing pc with
-  | zero => simp [fetch, X64.fetch]
-  | succ n ih =>
-    rw [fetch, List.map_cons, ih, Nat.add_comm n 1, X64.fetch_append]
-    simp [X64.fetch, LinkedBlock.mirror, List.range_one, BitVec.ofNat_add]
-    rfl
 
 private theorem layout_cons (pc : Nat) (bs : List UInt8) (xs : List (List UInt8)) :
     layout pc (bs :: xs) = ⟨pc, bs⟩ :: layout (pc + bs.length) xs := by
@@ -230,7 +219,7 @@ theorem installed (m : Mem) (pc : Nat) (xs : List (List UInt8))
       (LinkedBlock.overlay m pc (xs.flatten.map UInt8.toBitVec))) := by
   apply bound_chunks
   have eq := LinkedBlock.fetched m pc (xs.flatten.map UInt8.toBitVec) (by rw [List.length_map]; exact bound)
-  rw [List.length_map, ← mirror_fetch] at eq
+  rw [List.length_map, LinkedBlock.mirror_fetch] at eq
   simpa [List.map_map, Function.comp_def] using congrArg (List.map UInt8.ofBitVec) eq
 
 abbrev Body := List (List UInt8)

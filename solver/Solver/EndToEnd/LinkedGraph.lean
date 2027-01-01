@@ -5,7 +5,7 @@ of each conditional branch must land at checked instruction boundaries.
 Back edges need no unrolling. The invocation ends on RET or direct JMP. -/
 namespace Solver.EndToEnd.LinkedGraph
 open Solver.Core Solver.Isa.Jit X86 Solver.EndToEnd.LinkedBlock
-open Solver.Isa.Jit.Expansion.X64 (fetch fetch_append)
+open Solver.Isa.Jit.Expansion.X64 (fetch)
 
 abbrev Table := List (Val × Bytes)
 
@@ -29,27 +29,30 @@ inductive Node where
   | scalar (a : Action)
   | branch (cc : Cc) (disp : Val)
 
-def decodeNode (b : Bytes) : Option Node := do
-  match b with
-  | [op, d] =>
-    if op.toNat / 16 == 7 then
-      return .branch (← Cc.all[op.toNat % 16]?) (d.signExtend 64)
-  | 0x0f :: op :: ds =>
-    if op.toNat / 16 == 8 then
-      guard (ds.length == 4)
-      let .ok d := EDSL.ELF.readNat ds 0 4 | none
-      return .branch (← Cc.all[op.toNat % 16]?) ((BitVec.ofNat 32 d).signExtend 64)
-  | _ => pure ()
-  return .scalar (← decode b)
+def Node.op : Node → Op
+  | .scalar a => a.op
+  | .branch cc d => .jcc cc d
 
-def Node.checkAt (g : Table) (next : Val) : Node → Bool
-  | .scalar a => !a.op.lockIllegal && (a.terminal || boundary g next)
-  | .branch _ d => boundary g next && canonical (next + d) && boundary g (next + d)
+def decodeNode := decodeWith (fun
+  | .jcc cc d => some (.branch cc d)
+  | op => (LinkedBlock.classify op).map Node.scalar) Node.op
 
-def checkTable (g : Table) : Bool :=
+/-- Quantify over exactly the continuations inside this invocation. -/
+def Node.successors (P : Val → Bool) (next : Val) : Node → Bool
+  | .scalar a => a.terminal || P next
+  | .branch _ d => P next && P (next + d)
+
+def Node.checkAt (g : Table) (next : Val) (a : Node) : Bool :=
+  a.successors (boundary g) next && match a with
+  | .scalar x => !x.op.lockIllegal
+  | .branch _ d => canonical (next + d)
+
+def allNodes (g : Table) (P : Val → Val → Node → Bool) : Bool :=
   g.all fun (pc, b) => match decodeNode b with
     | none => false
-    | some a => a.checkAt g (pc + BitVec.ofNat 64 b.length)
+    | some a => P pc (pc + BitVec.ofNat 64 b.length) a
+
+def checkTable (g : Table) : Bool := allNodes g fun _ => Node.checkAt g
 
 def Node.run (n : Nat) (c : Cpu) : Node → Cpu
   | .scalar a => a.run n c
@@ -59,26 +62,34 @@ def Node.done : Node → Bool
   | .scalar a => a.terminal
   | .branch .. => false
 
+theorem Node.retire {g : Table} {a : Node} {n : Nat} {c : Cpu} (live : c.stopped = false)
+    (ok : a.checkAt g (c.rip + BitVec.ofNat 64 n) = true) (P : Val → Bool)
+    (all : a.successors P (c.rip + BitVec.ofNat 64 n) = true) :
+    (a.run n c).mem = c.mem ∧ (a.done = false →
+      (a.run n c).stopped = false ∧ P (a.run n c).rip = true) := by
+  have legal := (Bool.and_eq_true_iff.mp ok).2
+  cases a with
+  | scalar a =>
+    obtain ⟨same, next⟩ := a.frame n c live (by simpa only [Bool.not_eq_true'] using legal)
+    refine ⟨same, fun more => ?_⟩
+    change a.terminal = false at more
+    obtain ⟨rip, alive⟩ := next more
+    exact ⟨alive, by simpa [successors, run, rip, more] using all⟩
+  | branch cc d =>
+    obtain ⟨fall, taken⟩ := Bool.and_eq_true_iff.mp all
+    have canon : canonical (c.rip + BitVec.ofNat 64 n + d) = true := legal
+    have lock : (Op.jcc cc d).lockIllegal = false := rfl
+    simp only [run, X86.step, live, lock, Bool.false_eq_true, ite_false]
+    split
+    · simp only [Cpu.setRipChecked, canon, ite_true]
+      exact ⟨trivial, fun _ => ⟨live, taken⟩⟩
+    · exact ⟨rfl, fun _ => ⟨live, fall⟩⟩
+
 theorem Node.frame {g : Table} {a : Node} {n : Nat} {c : Cpu} (live : c.stopped = false)
     (ok : a.checkAt g (c.rip + BitVec.ofNat 64 n) = true) :
     (a.run n c).mem = c.mem ∧ (a.done = false →
       (a.run n c).stopped = false ∧ boundary g (a.run n c).rip = true) := by
-  cases a with
-  | scalar a =>
-    simp only [checkAt, Bool.and_eq_true, Bool.not_eq_true'] at ok
-    obtain ⟨same, next⟩ := a.frame n c live ok.1
-    refine ⟨same, fun more => ?_⟩
-    change a.terminal = false at more
-    obtain ⟨rip, alive⟩ := next more
-    exact ⟨alive, by simpa [run, rip, more] using ok.2⟩
-  | branch cc d =>
-    simp only [checkAt, Bool.and_eq_true] at ok
-    have legal : (Op.jcc cc d).lockIllegal = false := rfl
-    simp only [run, X86.step, live, legal, Bool.false_eq_true, ite_false]
-    split
-    · simp only [Cpu.setRipChecked, ok.1.2, ite_true]
-      exact ⟨trivial, fun _ => ⟨live, ok.2⟩⟩
-    · exact ⟨rfl, fun _ => ⟨live, ok.1.1⟩⟩
+  exact Node.retire live ok (boundary g) (Bool.and_eq_true_iff.mp ok).1
 
 variable {p : Platform} {i : CpuId} {g : Table}
 
@@ -98,43 +109,50 @@ def machine (p : Platform) (i : CpuId) (g : Table) (concrete : Bool) :
       | none => True
       | some a => t = install s i (a.run b.length (cpu s i)) (if a.done then [] else code s i)
 
-theorem advance {s t : State p} {l : Label} (ok : Good g s i)
+/-- The concrete step selects a checked node at the current RIP. The
+same witness drives the lifted step, memory frame, and progress bound. -/
+theorem checked_step {s t : State p} {l : Label} (ok : Good g s i)
     (step : (machine p i g true).step s l t) :
-    Good g t i ∧ (cpu t i).mem = (cpu s i).mem ∧ t.memory = s.memory ∧
-      (machine p i g false).step s l t := by
-  obtain ⟨mirrorEq, ck, bytes, ready⟩ := ok
+    (machine p i g false).step s l t ∧ code s i ≠ [] ∧
+    ∃ b a, ((cpu s i).rip, b) ∈ g ∧ decodeNode b = some a ∧
+      a.checkAt g ((cpu s i).rip + BitVec.ofNat 64 b.length) = true ∧
+      t = install s i (a.run b.length (cpu s i)) (if a.done then [] else code s i) := by
   obtain ⟨rfl, more, b, mem, run⟩ := step
-  have hit := bytes _ _ mem
-  simp only [ite_true, hit] at run
-  have lifted : (machine p i g false).step s .tau t := ⟨rfl, more, b, mem, run⟩
-  have here := List.all_eq_true.mp ck _ mem
+  simp only [ite_true, ok.2.2.1 _ _ mem] at run
+  refine ⟨⟨rfl, more, b, mem, run⟩, more, ?_⟩
+  have here := List.all_eq_true.mp ok.2.1 _ mem
   cases h : decodeNode b with
   | none => simp [h] at here
   | some a =>
     simp only [h] at run here
-    subst t
-    obtain ⟨same, next⟩ := Node.frame (ready more).1 here
-    refine ⟨?_, by rw [cpu_install, same], ?_, lifted⟩
-    · simp only [Good, cpu_install, code_install]
-      refine ⟨rfl, ck, by rw [same]; exact bytes, fun ne => next ?_⟩
-      cases hd : a.done
-      · rfl
-      · simp [hd] at ne
-    · change mirror (a.run b.length (cpu s i)).mem = s.memory
-      rw [same, mirrorEq]
+    exact ⟨b, a, mem, h, here, run⟩
+
+theorem advance {s t : State p} {l : Label} (ok : Good g s i)
+    (step : (machine p i g true).step s l t) :
+    Good g t i ∧ (cpu t i).mem = (cpu s i).mem ∧ t.memory = s.memory ∧
+      (machine p i g false).step s l t := by
+  obtain ⟨lifted, more, b, a, _, _, here, rfl⟩ := checked_step ok step
+  obtain ⟨mirrorEq, ck, bytes, ready⟩ := ok
+  obtain ⟨same, next⟩ := Node.frame (ready more).1 here
+  refine ⟨?_, by rw [cpu_install, same], ?_, lifted⟩
+  · simp only [Good, cpu_install, code_install]
+    refine ⟨rfl, ck, by rw [same]; exact bytes, fun ne => next ?_⟩
+    cases hd : a.done
+    · rfl
+    · simp [hd] at ne
+  · change mirror (a.run b.length (cpu s i)).mem = s.memory
+    rw [same, mirrorEq]
 
 theorem progress {s : State p} (ok : Good g s i) (more : code s i ≠ []) :
     ∃ t, (machine p i g true).step s .tau t := by
   obtain ⟨b, mem⟩ := boundary_iff.mp (ok.2.2.2 more).2
-  suffices ∃ t : State p, (match decodeNode (fetch (cpu s i).mem (cpu s i).rip b.length) with
-      | none => True
-      | some a => t = install s i (a.run b.length (cpu s i))
-          (if a.done then [] else code s i)) by
-    obtain ⟨t, ht⟩ := this
-    exact ⟨t, rfl, more, b, mem, ht⟩
-  cases decodeNode (fetch (cpu s i).mem (cpu s i).rip b.length) with
-  | none => exact ⟨s, trivial⟩
-  | some a => exact ⟨_, rfl⟩
+  have checked := List.all_eq_true.mp ok.2.1 _ mem
+  cases dec : decodeNode b with
+  | none => simp [dec] at checked
+  | some a =>
+    refine ⟨install s i (a.run b.length (cpu s i)) (if a.done then [] else code s i),
+      rfl, more, b, mem, ?_⟩
+    simp only [ite_true, ok.2.2.1 _ _ mem, dec]
 
 def simulation (p : Platform) (i : CpuId) (g : Table) :
     ForwardSim (machine p i g true) (machine p i g false) some where
@@ -153,13 +171,10 @@ def contract (p : Platform) (i : CpuId) (g : Table) : Contract (platform p) wher
 
 theorem verified {s : State p} (ok : Good g s i) :
     ContractSatisfied (machine p i g true) s (contract p i g) := by
-  have inv : ∀ u, Reachable (machine p i g true) s u → Good g u i :=
-    Reachable.invariant_induction (Inv := fun u => Good g u i) ok
-      (fun _ _ _ good step => (advance good step).1)
-  refine ⟨ok, ?_, fun u h => ⟨inv u h, progress (inv u h)⟩, fun _ _ _ => trivial⟩
-  intro u l t reach step
-  obtain ⟨_, mem, ram, _⟩ := advance (inv u reach) step
-  exact ⟨mem, ram⟩
+  refine Solver.Binary.checked_execution ok (fun _ h => ⟨h, progress h⟩) (fun _ => trivial) ?_
+  intro u l t good step
+  obtain ⟨next, mem, ram, _⟩ := advance good step
+  exact ⟨next, mem, ram⟩
 
 theorem windows {c : Cpu} {pc : Val} {xs : Block}
     (hit : fetch c.mem pc xs.flatten.length = xs.flatten) :
@@ -167,9 +182,8 @@ theorem windows {c : Cpu} {pc : Val} {xs : Block}
   induction xs generalizing pc with
   | nil => simp [layout]
   | cons x xs ih =>
-    rw [List.flatten_cons, List.length_append, fetch_append] at hit
-    have size : (fetch c.mem pc x.length).length = x.length := by simp [fetch]
-    obtain ⟨front, back⟩ := List.append_inj hit size
+    rw [List.flatten_cons] at hit
+    obtain ⟨front, back⟩ := split_fetch hit
     intro addr b h
     rcases List.mem_cons.mp h with eq | tail
     · cases eq; exact front
@@ -178,6 +192,17 @@ theorem windows {c : Cpu} {pc : Val} {xs : Block}
 def accept (pc : Nat) (xs : Block) : Bool :=
   (!xs.isEmpty && decide (pc + xs.flatten.length ≤ 2^64)) &&
     checkTable (layout (BitVec.ofNat 64 pc) xs)
+
+theorem good_install {pc : Nat} {xs : Block} (s : State p) (i : CpuId) (m : Mem)
+    (ok : accept pc xs = true) (hit : fetch m (BitVec.ofNat 64 pc) xs.flatten.length = xs.flatten) :
+    Good (layout (BitVec.ofNat 64 pc) xs)
+      (install s i { cpu s i with mem := m, rip := BitVec.ofNat 64 pc, ms := none } xs) i := by
+  simp only [Good, cpu_install, code_install]
+  refine ⟨rfl, (Bool.and_eq_true_iff.mp ok).2, windows (c := { cpu s i with mem := m }) hit, ?_⟩
+  intro ne
+  cases xs with
+  | nil => contradiction
+  | cons b bs => exact ⟨rfl, boundary_iff.mpr ⟨b, List.mem_cons_self ..⟩⟩
 
 open Solver.Machine.Image in
 def Receipt (pc : Nat) (raw : List UInt8) (xs : Block) : Prop :=
@@ -198,33 +223,15 @@ theorem replay {pc : Nat} {raw : List UInt8} {xs : Block}
     (ok : accept pc xs = true) (bytes : xs.flatten = raw.map UInt8.toBitVec) :
     Receipt pc raw xs := by
   have ne : xs ≠ [] := by intro h; simp [accept, h] at ok
-  simp only [accept, Bool.and_eq_true, decide_eq_true_eq] at ok
+  have bound := of_decide_eq_true (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp ok).1).2
   refine ⟨ne, bytes, ?_⟩
   intro p s i start g
-  have hit : X64.fetch (cpu start i) xs.flatten.length = xs.flatten := by
-    simp only [start, entry, cpu_install]
-    exact fetched _ _ _ ok.1.2
-  have atPC : (cpu start i).rip = BitVec.ofNat 64 pc := by
-    simp only [start, entry, cpu_install]
-  have image := hit
-  change Solver.Isa.Jit.Expansion.X64.fetch (cpu start i).mem (cpu start i).rip
-    xs.flatten.length = xs.flatten at image
-  rw [atPC] at image
-  have good : Good g start i := by
-    refine ⟨?_, ok.2, windows (c := cpu start i) image, fun _ => ?_⟩
-    · simp only [start, entry, cpu_install]; rfl
-    · simp only [start, entry, cpu_install, g]
-      cases xs with
-      | nil => contradiction
-      | cons x tail => exact ⟨rfl, boundary_iff.mpr ⟨x, List.mem_cons_self ..⟩⟩
-  refine ⟨verified good, ?_, ?_⟩
-  · intro tr t path
-    obtain ⟨_, graph, _, rfl⟩ := (simulation p i g).sound_steps path
-      (s₂ := start) ⟨good, rfl⟩
-    exact graph
-  · intro file img parsed w before
-    rw [bytes, List.length_map] at hit
-    rw [((load_loaded (parse_check parsed) before).sealed _).fetch_eq w]
-    exact hit
+  have good : Good g start i :=
+    good_install s i _ ok (fetched (cpu s i).mem pc xs.flatten bound)
+  refine ⟨verified good, ?_, fun _ _ parsed w => entry_loaded bound bytes s i parsed w⟩
+  intro tr t path
+  obtain ⟨_, graph, _, rfl⟩ := (simulation p i g).sound_steps path
+    (s₂ := start) ⟨good, rfl⟩
+  exact graph
 
 end Solver.EndToEnd.LinkedGraph

@@ -16,6 +16,7 @@ import summary as flow_summary
 
 # Compute only the entry facts needed by selectors or a successor.
 # Lean rechecks each edge and each instruction on the emitted function.
+# A call result is never tracked, so a selector that needs one is rejected.
 def entry_facts(fn):
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
@@ -24,7 +25,7 @@ def entry_facts(fn):
     scalar = {"add", "sub", "mul", "and", "or", "xor", "icmp"}
     supported = scalar | {"shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem", "zext",
                           "sext", "trunc", "select", "gep", "load", "store", "alloca",
-                          "phi", "freeze"}
+                          "phi", "freeze", "call"}
     preds = {label: set() for label in blocks}
     needed = {label: set() for label in blocks}
     for label, body in blocks.items():
@@ -100,6 +101,53 @@ def entry_facts(fn):
             for label in blocks if blocks_in[label]], reads
 
 
+# Return the emitted definition and its receipt for one proposed function.
+# Functions that call use the machine in which every call may return.
+def candidate(unit, fn, returns_twice):
+    llvm = flow_summary.extract
+    counts = Counter(i["op"] for _, _, i in llvm.instructions(fn))
+    # The return model does not cover a call that returns more than once.
+    if counts["call"] and returns_twice:
+        return None
+    proof = entry_facts(fn)
+    if proof is None:
+        return None
+    facts, reads = proof
+    out = StringIO()
+    llvm.emit_lean_fn(out, fn)
+    # The supported syntax has no assembly. Keep the function
+    # declaration and omit the separate empty site inventory.
+    code, sep, _ = out.getvalue().partition("\ndef asmSites_")
+    if not sep:
+        raise ValueError("missing emitted function boundary: " + fn["name"])
+    code += "\n"
+    # Checked arithmetic is emitted as an instruction, not as a call.
+    returning = any(i["op"] == "call" and "checked" not in i
+                    for _, _, i in llvm.instructions(fn))
+    return code, dict(unit=unit, name=fn["name"],
+                      ssa_sha256=sha256(code.encode()).hexdigest(),
+                      blocks=len(fn["blocks"]), branches=counts["cbr"],
+                      switches=counts["switch"], incoming=facts, returning=returning,
+                      residual=["softwareContract"] if reads else [])
+
+
+def certificates(batch):
+    llvm = flow_summary.extract
+    chunks = ["import Solver.EndToEnd.Dispatch\n"
+              "open Klean.Llvm Solver.EndToEnd.Dispatch\nset_option maxRecDepth 100000\n"]
+    for i, (code, row) in enumerate(batch):
+        facts = ", ".join(f"({json.dumps(label)}, {json.dumps(xs)})"
+                          for label, xs in row["incoming"])
+        reads = "true" if row["residual"] else "false"
+        name = f"Dispatch{i}.fn_{llvm.lean_symbol(row['name'])}"
+        goal, rule = (("VerifiedReturning", "verifiedReturning") if row["returning"]
+                      else ("Verified", "verified"))
+        chunks.append(f"namespace Dispatch{i}\n{code}end Dispatch{i}\n"
+                      f"theorem cert_{i} : {goal} {name} {reads} :=\n"
+                      f"  {rule} (facts := [{facts}]) (by decide +kernel)\n")
+    return "".join(chunks)
+
+
 def replay(work, build, pack, lock, extract, units):
     llvm = flow_summary.extract
     data = flow_summary.read_pack(pack)
@@ -110,61 +158,45 @@ def replay(work, build, pack, lock, extract, units):
 
     def candidates():
         for unit, source in flow_cache.inputs(work / "ir", build):
-            for fn in llvm.iter_functions(source.read_text(), asm_rules=rules):
+            text = source.read_text()
+            returns_twice = re.search(r"\breturns_twice\b", text) is not None
+            for fn in llvm.iter_functions(text, asm_rules=rules):
                 key = quote(fn["name"], safe="$") + "@" + unit
                 ir_hash = sha1(llvm.canon_fn(fn).encode()).hexdigest()[:16]
                 if pending.pop(key, None) != ir_hash:
                     raise ValueError("dispatch replay identity mismatch: " + key)
-                counts = Counter(i["op"] for _, _, i in llvm.instructions(fn))
-                if not (counts["cbr"] or counts["switch"]):
+                if not any(i["op"] in ("cbr", "switch")
+                           for _, _, i in llvm.instructions(fn)):
                     continue
                 totals["with_dispatch"] += 1
-                proof = entry_facts(fn)
-                if proof is None:
-                    continue
-                facts, reads = proof
-                out = StringIO()
-                llvm.emit_lean_fn(out, fn)
-                # The supported syntax has no assembly. Keep the function
-                # declaration and omit the separate empty site inventory.
-                code, sep, _ = out.getvalue().partition("\ndef asmSites_")
-                if not sep:
-                    raise ValueError("missing emitted function boundary: " + key)
-                code += "\n"
-                data = dict(unit=unit, name=fn["name"], ir_hash=ir_hash,
-                            ssa_sha256=sha256(code.encode()).hexdigest(),
-                            blocks=len(fn["blocks"]), branches=counts["cbr"],
-                            switches=counts["switch"], incoming=facts,
-                            residual=["softwareContract"] if reads else [])
-                yield code, data
+                item = candidate(unit, fn, returns_twice)
+                if item is not None:
+                    item[1]["ir_hash"] = ir_hash
+                    yield item
 
-    header = ("import Solver.EndToEnd.Dispatch\n"
-              "open Klean.Llvm Solver.EndToEnd.Dispatch\nset_option maxRecDepth 100000\n")
     with lock.open("a") as guard, path.open("w") as receipts:
         for batch in flow_cache.shards(candidates(), 32):
-            chunks = [header]
-            for i, (code, row) in enumerate(batch):
-                facts = ", ".join(f"({json.dumps(label)}, {json.dumps(xs)})"
-                                  for label, xs in row["incoming"])
-                reads = "true" if row["residual"] else "false"
-                name = f"Dispatch{i}.fn_{llvm.lean_symbol(row['name'])}"
-                chunks.append(f"namespace Dispatch{i}\n{code}end Dispatch{i}\n"
-                              f"theorem cert_{i} : Verified {name} {reads} :=\n"
-                              f"  verified (facts := [{facts}]) (by decide +kernel)\n")
+            code = certificates(batch)
             fcntl.flock(guard, fcntl.LOCK_EX)
             try:
-                flow_cache.run_lean("".join(chunks), len(batch), flow_cache.MEMORY_MIB)
+                flow_cache.run_lean(code, len(batch), flow_cache.MEMORY_MIB)
             finally:
                 fcntl.flock(guard, fcntl.LOCK_UN)
             for _, row in batch:
                 for stats in (totals, units[row["unit"]].setdefault("dispatch", Counter())):
                     stats["proved"] += 1
                     stats["closed"] += not row["residual"]
+                if row["returning"]:
+                    totals["returning_proved"] += 1
+                    totals["returning_closed"] += not row["residual"]
                 print(json.dumps(row), file=receipts)
     if pending:
         raise ValueError("incomplete dispatch replay")
     return dict(property="defined branch and switch selectors", unit="emitted SSA function",
                 theorem="Solver.EndToEnd.Dispatch.verified",
+                returning_theorem="Solver.EndToEnd.Dispatch.verifiedReturning",
+                returning=dict(LocallyCertified=totals["returning_proved"],
+                               ClosedForProperty=totals["returning_closed"]),
                 receipts_sha256=sha256(path.read_bytes()).hexdigest(),
                 with_dispatch=totals["with_dispatch"],
                 tiers=tiers(len(extract["function_hashes"]), totals))

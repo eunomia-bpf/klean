@@ -106,7 +106,7 @@ different:
   ret i32 1
 }
 
-; The threshold overshoots the stable upper bound of 15.
+; The back edge fixes %next at 5. With mask 7 the test also exercises narrowing.
 define i8 @bounded_cycle(i8 %limit) {
 entry:
   br label %loop
@@ -121,4 +121,20 @@ loop:
   br i1 %again, label %loop, label %end
 end:
   ret i8 %next
+}
+
+; [8,11] has a fixed high bit and two varying low bits. The packed
+; denominator is in [12,15], including when the low bits are both zero.
+define i8 @packed_divisor(i8 %x) {
+entry:
+  %bits = and i8 %x, 3
+  %field = add nuw i8 %bits, 8
+  %packed = or disjoint i8 4, %field
+  %q = udiv i8 39, %packed
+  %test = icmp eq i8 %q, 3
+  br i1 %test, label %yes, label %no
+yes:
+  ret i8 1
+no:
+  ret i8 0
 }

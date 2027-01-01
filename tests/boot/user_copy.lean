@@ -60,3 +60,10 @@ example : lookup 32 16 5 (row.take 11) = none := by decide +kernel
 example : lookup 8 0 5 row = none := by decide +kernel
 example : lookup 32 16 5 [240, 255, 255, 255, 216, 255, 255, 255, 5, 0, 0, 0] =
     none := by decide +kernel
+-- Slot near the 64-bit upper limit: target displacement 4 lands on 2^64 - 1
+-- (accepted); displacement 5 lands on exactly 2^64 (rejected). The PC
+-- displacement, PC, and policy word are unchanged.
+example : lookup 18446744073709551607 18446744073709551607 5
+    [0, 0, 0, 0, 4, 0, 0, 0, 5, 0, 0, 0] = some 18446744073709551615 := by decide +kernel
+example : lookup 18446744073709551607 18446744073709551607 5
+    [0, 0, 0, 0, 5, 0, 0, 0, 5, 0, 0, 0] = none := by decide +kernel

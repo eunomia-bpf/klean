@@ -459,9 +459,83 @@ example (cfg : DeviceConfig) (permit : cfg.spec.dmaAllowed cfg.initial 17 true =
       (.step (.hardware (.invlpg _ 1 ⟨8⟩))
       (.step (.hardware (.issue _ 3 1 ⟨17⟩ (some 99) tx busy permit rfl))
       (.single (.hardware (.invalidate _ 3 (some ⟨17⟩))))))
-  exact ⟨⟨fun _ => rfl, rfl⟩, _, path,
-    covered_trace (aliases cfg _ (by simp) (by simp) (by simp)) path,
-    fun h => Bool.noConfusion h.2⟩
+  have late := drain_iff (r := region) (init := stale cfg) rfl ⟨_, path⟩
+    (Steps.refl (M := machine base cfg.spec binding) _) (by simp)
+  refine ⟨⟨fun _ => rfl, rfl⟩, _, path,
+    covered_trace (aliases cfg _ (by simp) (by simp) (by simp)) path, ?_⟩
+  intro drain
+  have accepted := late.mpr (by simpa [DMA.NoOutstandingDMA, List.any_eq_false] using drain.2)
+  change false = true at accepted
+  contradiction
+
+private def pinned : Transfer := ⟨3, 1, ⟨17⟩, 91, some 99⟩
+private def other : Transfer := ⟨3, 2, ⟨18⟩, 92, none⟩
+
+-- Unrelated reads can stay pinned. An interrupt, invalidation, or a
+-- completion with the wrong key cannot stand in for the required one.
+#guard DMA.Drain.check region [pinned, other] [deviceAck, done]
+#guard !DMA.Drain.check region [pinned, other] [.vis (.dmaCompletion 3 2)]
+#guard !DMA.Drain.check region [pinned] [.vis (.dmaCompletion 4 1)]
+#guard !DMA.Drain.check region [pinned] [deviceAck, .vis (.irqRaise 3 9)]
+#guard !DMA.Drain.check region [pinned, { other with id := 1 }] [done]
+#guard !DMA.Drain.check region [pinned] [done, .vis (.dmaRead 3 17 91 1)]
+#guard !DMA.Drain.check region [] [.vis (.dmaWrite 3 17 91 1), done]
+#guard DMA.Drain.check region [pinned] [done, .vis (.dmaRead 3 18 92 1), done]
+
+-- Reverse completion order across devices sharing transaction IDs.
+private def batch : Bool :=
+  let requests := (List.range 4096).map fun i =>
+    { pinned with dev := i % 8, id := i / 8 }
+  let tr := requests.reverse.map fun x => Label.vis (.dmaCompletion x.dev x.id)
+  DMA.Drain.check region requests tr && !DMA.Drain.check region requests tr.tail
+
+#guard batch
+
+-- Real ID reuse on a different byte is allowed only after completion.
+private def reuse : Bool := Id.run do
+  let io : IommuState := ⟨fun _ => some 0, fun _ _ => some ⟨92, true, true⟩,
+    fun _ _ => none, [pinned]⟩
+  if (io.submit 3 1 ⟨18⟩ none).isSome then return false
+  let retired := { io with outstanding := io.outstanding.erase pinned }
+  let some (x, _) := retired.submit 3 1 ⟨18⟩ none | return false
+  return x.pa == 92 && DMA.Drain.check region [pinned] [done, .vis (DMA.transferEvent x)]
+
+#guard reuse
+
+-- A stale hit submits during invalidation. Completion between the LLVM
+-- overflow and freeze commits the last byte before selective release.
+example (cfg : DeviceConfig) (permit : cfg.spec.dmaAllowed cfg.initial 17 true = true) :
+    ∃ u, Steps (machine base cfg.spec binding) (stale cfg)
+        [localAck, .vis (.dmaWrite 3 17 91 1), .tau, deviceAck, done, .tau, remoteAck, .tau] u ∧
+      DMA.Free (base := Effect.platform base) (d := cfg.spec) u region ∧
+      (u.cpus 0).tlb ⟨9⟩ = some 93 ∧
+      ∀ tr z, Steps (machine base cfg.spec binding) u tr z → z.memory 91 = 99 := by
+  let io := (stale cfg).iommu
+  let busy : IommuState := { io with outstanding := [pinned], iotlb := (fun k a =>
+    if k = 3 ∧ a = ⟨17⟩ then some ⟨91, true, true⟩ else io.iotlb k a) }
+  let pre : Trace := [localAck, .vis (.dmaWrite 3 17 91 1)]
+  let window : Trace := [.tau, deviceAck, done, .tau, remoteAck]
+  let mid : System base cfg.spec := { stale cfg with
+    iommu := busy
+    cpus := DMA.update (stale cfg).cpus 0 { (stale cfg).cpus 0 with
+      tlb := MMU.invlpg ((stale cfg).cpus 0).tlb ⟨7⟩ } }
+  have before : Steps (machine base cfg.spec binding) (stale cfg) pre mid :=
+    .step (.hardware (.invlpg (base := Effect.platform base) (d := cfg.spec) (stale cfg) 0 ⟨7⟩))
+      (.single (.hardware (.issue _ 3 1 ⟨17⟩ (some 99) pinned busy permit rfl)))
+  have path : Steps (machine base cfg.spec binding) mid window _ :=
+    .step (.cpu 0 (by unfold Ready; intros; rfl) (.tau _ writing _ rfl rfl))
+      (.step (.hardware (.invalidate _ 3 (some ⟨17⟩)))
+      (.step (.hardware (.complete _ pinned { cfg.initial with completions := 1, lastData := 42 }
+        List.mem_cons_self (by rfl)))
+      (.step (.cpu 0 (by unfold Ready; intros; rfl) (.tau _ _ _ rfl rfl))
+      (.single (.hardware (.invlpg _ 1 ⟨8⟩))))))
+  obtain ⟨u, steps, free, cpus, _, _, safe⟩ := checked_teardown
+    (aliases cfg (pre ++ window) (by simp [pre]) (by simp [window]) (by simp [window]))
+    before path (by
+      change DMA.Drain.check region [pinned] window = true
+      unfold window
+      decide) (fun _ => rfl)
+  exact ⟨u, steps, free, by rw [cpus]; rfl, fun tr z run => (safe tr z run).2.2 91 rfl⟩
 
 end Linked
 

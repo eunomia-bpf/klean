@@ -13,13 +13,20 @@ open Solver.Isa.Jit.Expansion.X64 (fetch)
 structure Row where
   slot : Nat
   entry : LinkedPrefix.Row
+  fall : Nat
+  taken : Nat
 
-/-- The successor is a conditional branch with a canonical taken address. -/
-def branch (r : Row) : Bool :=
-  match LinkedGraph.decodeNode r.entry.next with
+/-- The same decoder supplies the proposed addresses and checks both RIPs. -/
+def destinations (pc : Val) (next : Bytes) : Option (Nat × Nat) :=
+  let fall := pc + BitVec.ofNat 64 next.length
+  match LinkedGraph.decodeNode next with
   | some (.branch _ d) =>
-    canonical (r.entry.endpoint + BitVec.ofNat 64 r.entry.next.length + d)
-  | _ => false
+    if canonical fall && canonical (fall + d) then some (fall.toNat, (fall + d).toNat)
+    else none
+  | _ => none
+
+def branch (r : Row) : Bool :=
+  destinations r.entry.endpoint r.entry.next == some (r.fall, r.taken)
 
 def inspect (f : File) (data text : Mapping) (r : Row) : Bool :=
   decide (data.base ≤ r.slot ∧ r.slot+8 ≤ data.base+data.len) &&
@@ -28,18 +35,15 @@ def inspect (f : File) (data text : Mapping) (r : Row) : Bool :=
   LinkedPrefix.inspect f text r.entry && branch r
 
 private theorem branch_spec {r : Row} (h : branch r = true) :
+    let fall := r.entry.endpoint + BitVec.ofNat 64 r.entry.next.length
     ∃ cc d, LinkedGraph.decodeNode r.entry.next = some (.branch cc d) ∧
-      canonical (r.entry.endpoint + BitVec.ofNat 64 r.entry.next.length + d) = true := by
-  unfold branch at h
-  revert h
-  generalize LinkedGraph.decodeNode r.entry.next = o
-  intro h
-  cases o with
-  | none => cases h
-  | some node =>
-    cases node with
-    | scalar _ => cases h
-    | branch cc d => exact ⟨cc, d, rfl, h⟩
+      canonical (fall + d) = true ∧ fall.toNat = r.fall ∧ (fall + d).toNat = r.taken := by
+  simp only [branch, beq_iff_eq, destinations] at h
+  split at h <;> try contradiction
+  next cc d dec =>
+    split at h <;> try contradiction
+    next valid =>
+      exact ⟨cc, d, dec, (Bool.and_eq_true_iff.mp valid).2, Prod.mk.inj (Option.some.inj h)⟩
 
 variable {p : Platform}
 
@@ -66,12 +70,14 @@ def Runs (m : Mem) (r : Row) (s : State p) (i : CpuId) : Prop :=
   ContractSatisfied (machine p i true) a (stable p r.slot x.pc) ∧
   ∃ t, Steps (machine p i true) a tr t ∧ Steps (machine p i false) a tr t ∧
     (cpu t i).rip = x.endpoint ∧
-    ∃ d u, let b := install t i (cpu t i) [x.next]
+    ∃ cc d u, LinkedGraph.decodeNode x.next = some (.branch cc d) ∧
+      (x.endpoint + BitVec.ofNat 64 x.next.length).toNat = r.fall ∧
+      (x.endpoint + BitVec.ofNat 64 x.next.length + d).toNat = r.taken ∧
+      let b := install t i (cpu t i) [x.next]
       (∀ l v, (LinkedGraph.machine p i g true once).step b l v ↔ l = .tau ∧ v = u) ∧
       (LinkedGraph.machine p i g false once).step b .tau u ∧
       u.memory = a.memory ∧ (pointer r.slot).load u.memory 0 = x.pc ∧
-      ((cpu u i).rip = x.endpoint + BitVec.ofNat 64 x.next.length ∨
-        (cpu u i).rip = x.endpoint + BitVec.ofNat 64 x.next.length + d)
+      ((cpu u i).rip.toNat = r.fall ∨ (cpu u i).rip.toNat = r.taken)
 
 private theorem runs {m : Mem} {r : Row} (s : State p) (i : CpuId)
     (target : (pointer r.slot).load (mirror m) 0 = r.entry.pc)
@@ -121,7 +127,7 @@ private theorem runs {m : Mem} {r : Row} (s : State p) (i : CpuId)
     simpa only [BitVec.add_zero] using rip
   refine ⟨LinkedPointer.stable_of_frame (M := machine p i true)
     (LinkedPrefix.Ready i x.endpoint x.next) ready held frame, t, path, lifted, rip, ?_⟩
-  obtain ⟨cc, d, dec, canon⟩ := branch_spec cond
+  obtain ⟨cc, d, dec, canon, fall, taken⟩ := branch_spec cond
   let b := install t i (cpu t i) [x.next]
   let c := X86.step ⟨.jcc cc d, x.next.length⟩ (cpu t i)
   obtain ⟨mem, out⟩ := jcc_step (cc := cc) (d := d) (n := x.next.length) live (by rw [rip]; exact canon)
@@ -133,7 +139,8 @@ private theorem runs {m : Mem} {r : Row} (s : State p) (i : CpuId)
   have same : cpu b i = cpu t i := cpu_install ..
   have dec : LinkedGraph.decodeNode x.next = some (.branch cc d) := dec
   have at_ : ((cpu b i).rip, x.next) ∈ [(x.endpoint, x.next)] := by rw [same, rip]; simp
-  refine ⟨d, install b i c [], fun l v => ⟨?_, ?_⟩, ?_, memory, by rw [memory]; exact held, ?_⟩
+  refine ⟨cc, d, install b i c [], dec, fall, taken, fun l v => ⟨?_, ?_⟩, ?_, memory,
+    by rw [memory]; exact held, ?_⟩
   · rintro ⟨rfl, _, y, found, run⟩
     rw [same, rip, pick] at found
     subst y
@@ -146,7 +153,8 @@ private theorem runs {m : Mem} {r : Row} (s : State p) (i : CpuId)
   · refine ⟨rfl, by simp, x.next, at_, ?_⟩
     simp only [b, cpu_install, rip, dec, Bool.false_eq_true, ite_false, ite_true]
     rfl
-  · simpa only [cpu_install, c, rip] using out
+  · rw [cpu_install, ← fall, ← taken]
+    exact out.imp (fun h => by rw [h, rip]) (fun h => by rw [h, rip])
 
 def Receipt (f : File) (img : Image) (r : Row) : Prop :=
   parse f.bytes false = some img ∧

@@ -60,6 +60,7 @@ def propose(elf, ranges, path, *, read_prefixes=False):
         if proc.wait():
             raise ValueError("disassembly failed")
     proposals = {}
+    prefixes = {}
     whole = {}
     edges = {}
     sources = {}
@@ -89,6 +90,8 @@ def propose(elf, ranges, path, *, read_prefixes=False):
                     edges.setdefault((addr, target), []).append((pc, size))
                 parts.append(part)
                 addr += len(part)
+                if conditional and not branched and addr <= end and parts[0] == pointers.LANDING:
+                    prefixes[pc, size] = parts.copy()
                 # A conditional edge may skip an earlier return or jump.
                 branched |= conditional
                 if (prefix is None and part[0] in (0xc3, 0xe9, 0xeb)
@@ -96,8 +99,7 @@ def propose(elf, ranges, path, *, read_prefixes=False):
                     prefix = len(parts)
             if read_prefixes:
                 if len(parts) >= 2:
-                    print("read", pc, size, *map(len, parts), file=out)
-                    proposals[pc, size] = parts
+                    prefixes[pc, size] = parts
                 continue
             # Preserve the first-transfer prefix for existing properties.
             # Range bounds always use the entire symbol.
@@ -110,6 +112,8 @@ def propose(elf, ranges, path, *, read_prefixes=False):
             if prefix is not None:
                 print(pc, *map(len, parts[:prefix]), file=out)
                 proposals[pc, size] = parts[:prefix]
+        for (pc, size), parts in prefixes.items():
+            print("read", pc, size, *map(len, parts), file=out)
         landings = {}
         for target in sorted({target for _, target in edges}):
             if target in entries and target in insns:
@@ -121,7 +125,7 @@ def propose(elf, ranges, path, *, read_prefixes=False):
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, edges, sources, landings
+    return proposals, whole, ports, gates, edges, sources, landings, prefixes
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -232,7 +236,7 @@ def replay(elf, work, *, ports_only=False, read_prefixes=False):
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(
+    proposals, whole, ports, gates, edges, sources, landings, prefixes = propose(
         elf, ranges, spans, read_prefixes=read_prefixes)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
@@ -247,16 +251,26 @@ def replay(elf, work, *, ports_only=False, read_prefixes=False):
     pending = len(ranges) - len(proposals)
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
+    candidates, branches = {}, {}
+    blocks = []
+    for line in result.splitlines():
+        pc, (kind, (detail, chunks)) = json.loads(line)
+        if kind != "read":
+            blocks.append((pc, kind, detail, chunks))
+            continue
+        extent, targets = detail
+        successor, *body = chunks
+        parts = list(map(bytes, [*body, successor]))
+        if prefixes.pop((pc, extent))[:len(parts)] != parts:
+            raise ValueError("inconsistent entry prefix")
+        if targets is not None:
+            branches[pc, extent] = successor, body, targets
+        if read_prefixes:
+            candidates[pc, extent] = successor, body
+    slot_branches = pointers.branches(elf, work, ranges, branches)
     if read_prefixes:
-        candidates = {}
-        for line in result.splitlines():
-            pc, (extent, (successor, chunks)) = json.loads(line)
-            parts = list(map(bytes, [*chunks, successor]))
-            if proposals.pop((pc, extent))[:len(parts)] != parts:
-                raise ValueError("inconsistent entry prefix")
-            candidates[pc, extent] = successor, chunks
         report = replay_symbols(elf, work, ranges, candidates, kind="read")
-        report["slot_branches"] = pointers.branches(elf, work, ranges, candidates)
+        report["slot_branches"] = slot_branches
         if digest(elf) != original:
             raise ValueError("ELF changed during prefix replay")
         report["elf_sha256"] = original
@@ -276,8 +290,7 @@ def replay(elf, work, *, ports_only=False, read_prefixes=False):
         print("import Solver.EndToEnd.LinkedBound\nimport Solver.EndToEnd.LinkedGraph\n"
               "import Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd", file=out)
-        for line in result.splitlines():
-            pc, (kind, (detail, chunks)) = json.loads(line)
+        for pc, kind, detail, chunks in blocks:
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
             if kind == "source":
@@ -356,6 +369,7 @@ def replay(elf, work, *, ports_only=False, read_prefixes=False):
     port_report["trace"] = translated.port_trace(elf, work, port_report, digest)
     if digest(elf) != original:
         raise ValueError("ELF changed during trace replay")
+    report["slot_branches"] = slot_branches
     report["pointers"] = pointers.replay(elf, work, ranges, rows, original)
     report["ports"] = port_report
     steps = [row["steps"] for row in rows if "steps" in row]

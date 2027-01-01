@@ -106,13 +106,31 @@ def check_read_prefixes(work, elf, count):
     branches = (out / "slot-branches.jsonl").read_text().splitlines()
     hit = next(r for r in map(json.loads, branches) if int(r["pc"], 16) ==
                int(names["branch_store"]["pc"], 16))
-    # A slot holding another address is not a receipt for this destination.
     code = (out / "SlotBranches.lean").read_text()
     stale = work / "StaleSlot.lean"
-    stale.write_text(code.replace(f"⟨{int(hit['slot'], 16)}, ", f"⟨{int(hit['slot'], 16) - 8}, "))
-    refused = subprocess.run(["lake", "env", "lean", stale], cwd=ROOT,
-                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-    assert refused.returncode and "is false" in refused.stdout, refused.stdout
+
+    def reject(old, new):
+        assert code.count(old) == 1
+        stale.write_text(code.replace(old, new))
+        refused = subprocess.run(["lake", "env", "lean", stale], cwd=ROOT,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert refused.returncode and "is false" in refused.stdout, refused.stdout
+
+    slot, fall, taken = (int(hit[k], 16) for k in ("slot", "fall", "taken"))
+    reject(f"⟨{slot}, ", f"⟨{slot - 8}, ")
+    reject(f", {fall}, {taken}⟩", f", {fall + 1}, {taken}⟩")
+    reject(f", {fall}, {taken}⟩", f", {fall}, {taken + 1}⟩")
+    # Match the proposed bytes to the modified file. A store before the
+    # branch can alias the slot even when the landing and both RIPs agree.
+    image = elf.read_bytes()
+    prefix = bytes.fromhex(hit["bytes"])
+    store = bytes.fromhex("890e")
+    assert image.count(prefix) == 1 and prefix[4:] == bytes.fromhex("85c9")
+    try:
+        elf.write_bytes(image.replace(prefix, prefix[:4] + store))
+        reject(str(list(prefix[4:])), str(list(store)))
+    finally:
+        elf.write_bytes(image)
     assert int(row["next_pc"], 16) == int(row["pc"], 16) + row["size"]
     # Change ADD to SUB at the same length and address.
     proof = (out / "ReadPrefixes.lean").read_text()
@@ -197,6 +215,8 @@ def main():
         result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                          cwd=ROOT, text=True)
         report = json.loads(result)
+        focused = json.loads((work / "read-prefixes" / "summary.json").read_text())
+        assert report["slot_branches"] == focused["slot_branches"]
         assert report["conditional_targets"]["tiers"]["ClosedForProperty"] == 1
         totals = report["tiers"]
         assert totals["Extracted"] == range_count and totals["ClosedForProperty"] == 7

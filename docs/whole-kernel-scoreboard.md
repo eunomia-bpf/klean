@@ -164,21 +164,29 @@ address and bytes, and theorem name. Its SHA-256 is
 
 ### Slot branches
 
-The `--read-prefixes` command also joins each aligned pointer slot to the
-read-only prefix of its destination when that prefix starts at `ENDBR64`
-and stops at a conditional branch.
+Both the default linked sweep and `--read-prefixes` join each aligned
+pointer slot to the read-only prefix of its destination when that prefix
+starts at `ENDBR64` and stops at a conditional branch.
 [LinkedSlotBranch](../solver/Solver/EndToEnd/LinkedSlotBranch.lean) starts
 at the address loaded from the slot and proves that the slot keeps this
 value at every cut of the prefix and after either outcome of the branch.
-The branch is a separate step on the graph machine. Nothing after it runs,
-and interference, translation and call-site reachability stay excluded.
+The branch takes one step on the graph machine. Lean decodes the signed
+displacement from the loaded instruction, checks both canonical addresses
+and proves that RIP reaches the recorded fall-through or taken address.
+The check ends before the next fetch. It excludes interference, translation
+and call-site reachability.
 
-Of 4,193 proposed slots, **577** pass, with 416 distinct targets. A separate
-comparison found 455 of them at destinations without a complete
-first-transfer proof. These counts overlap the other pointer rows. The
-report records them under `slot_branches`, with `SlotBranches.lean` and
-`slot-branches.jsonl` (SHA-256
-`1fa52178069f96fe6edf1937632c311a7fb5ffdc26bd8ac7463587b184150d76`).
+Of 4,193 proposed slots, **577** pass at 416 distinct targets. Of these,
+455 slots at 333 targets lack a complete first-transfer proof. The other
+122 overlap the complete pointer results. Independent LLVM disassembly
+matched all 1,762 instruction spans and both addresses at each target.
+
+Both commands report `slot_branches` and emit `SlotBranches.lean` and
+`slot-branches.jsonl`. Each row records the prefix bytes and widths, branch
+bytes, `fall`, `taken` and the audited theorem. The ledger SHA-256 is
+`201b4b479e0064663f7fb83345708c7845c53e0c63e418823f256716a961bb99`.
+The whole-build report exposes the default result under `linked.slot_branches`.
+The focused result measures the same property and counts only once.
 
 ### External conditional destinations
 
@@ -330,9 +338,10 @@ reachable running state can step. Twenty slots lead to graphs with a
 backward or self edge. These proofs leave termination open.
 
 Across both paths, 960 slots lead to work beyond ENDBR64 and the transfer.
-The remaining 2,851 landing proofs give no credit for body execution.
-The 783 targets overlap the linked range inventory. The slot counts use
-the decoder at `169aee8`.
+The remaining 2,851 slots had only landing proofs in that measurement.
+The 783 targets overlap the linked range inventory. These historical
+transfer counts use the decoder at `169aee8`. The [slot branch check](#slot-branches)
+compares against the complete transfers from the same run as its prefixes.
 
 Candidate enumeration and alias names are external. A matching word may be data
 that no caller uses. The proof starts at the selected entry and covers

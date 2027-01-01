@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedPrefix
+import Solver.EndToEnd.LinkedSlotBranch
 import Solver.EndToEnd.LinkedWrites
 import Solver.EndToEnd.LinkedRange
 import Lean
@@ -59,8 +59,10 @@ def main (args : List String) : IO Unit := do
       let some next := xs[body.length]? | continue
       if body.any Solver.EndToEnd.LinkedPrefix.payload &&
           (Solver.Binary.decode (next.map UInt8.ofBitVec)).isSome then
-        IO.println (Lean.toJson (pc, extent, next.map BitVec.toNat,
-          body.map (List.map BitVec.toNat))).compress
+        let endpoint := BitVec.ofNat 64 (pc + body.flatten.length)
+        let targets := Solver.EndToEnd.LinkedSlotBranch.destinations endpoint next
+        IO.println (Lean.toJson (pc, "read", (extent, targets),
+          (next :: body).map (List.map BitVec.toNat))).compress
       continue
     let source := fields.head? == some "source"
     let landing := fields.head? == some "landing"

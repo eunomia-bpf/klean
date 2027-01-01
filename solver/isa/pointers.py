@@ -101,8 +101,8 @@ def branches(elf, work, ranges, candidates):
     slots, symbols = inventory(raw, entries)
     loads, lines = load_map(raw, elf)
     extents = Counter(pc for pc, _ in ranges)
-    prefixes = {pc: (extent, successor, chunks)
-                for (pc, extent), (successor, chunks) in candidates.items() if extents[pc] == 1}
+    prefixes = {pc: (extent, *proposal)
+                for (pc, extent), proposal in candidates.items() if extents[pc] == 1}
     lines = ["import Solver.EndToEnd.LinkedSlotBranch", "import Solver.AxiomGate",
              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedSlotBranch",
              "noncomputable section", "set_option maxHeartbeats 0",
@@ -111,29 +111,29 @@ def branches(elf, work, ranges, candidates):
     for addr, pc in sorted(slots.items()):
         if pc not in prefixes:
             continue
-        extent, successor, chunks = prefixes[pc]
-        jcc = (0x70 <= successor[0] <= 0x7f or
-               (len(successor) > 1 and successor[0] == 0x0f and 0x80 <= successor[1] <= 0x8f))
+        extent, successor, chunks, (fall, taken) = prefixes[pc]
         data, text = locate(loads, addr, 8), locate(loads, pc, extent)
-        if (not jcc or not chunks or bytes(chunks[0]) != LANDING or not data or not text
+        if (not chunks or bytes(chunks[0]) != LANDING or not data or not text
                 or not text[2] & 1 or (pc, extent) not in symbols
                 or int.from_bytes(raw[data[1]:data[1]+8], "little") != pc):
             continue
         table, symbol = symbols[pc, extent]
         name, d, t = f"slotBranch{len(receipts)}", data[0], text[0]
         lines.extend([f"theorem {name} : Receipt binary image "
-                      f"⟨{addr}, ⟨{table}, {symbol}, {pc}, {extent}, {chunks}, {successor}⟩⟩ :=",
+                      f"⟨{addr}, ⟨{table}, {symbol}, {pc}, {extent}, {chunks}, {successor}⟩, {fall}, {taken}⟩ :=",
                       f"  replay parsed ok{d} mem{d} ok{t} mem{t} (by decide +kernel)",
                       f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                       'throwError "slot branch audit failed"'])
         receipts.append(dict(slot=hex(addr), pc=hex(pc), extent=extent, theorem=name, residual=[],
+                             fall=hex(fall), taken=hex(taken), widths=list(map(len, chunks)),
                              bytes=bytes(sum(chunks, [])).hex(), successor=bytes(successor).hex()))
     proof = work / "SlotBranches.lean"
-    proof.write_text("\n".join(lines) + "\n")
+    code = "\n".join(lines) + "\n"
+    proof.write_text(code)
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True, stdout=sys.stderr)
-    if elf.read_bytes() != raw:
-        raise ValueError("ELF changed during slot branch replay")
+    if proof.read_text() != code or elf.read_bytes() != raw:
+        raise ValueError("slot branch replay input changed")
     ledger = work / "slot-branches.jsonl"
     ledger.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in receipts))
     count = len(receipts)

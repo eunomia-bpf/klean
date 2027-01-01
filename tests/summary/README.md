@@ -75,6 +75,10 @@ the remainder keeps that interval. In `calls.ll`, `quotient` returns a value
 in [1, 31]. Its caller uses that value as a shift count and its remainder
 modulo 32 as a nonzero divisor. The separate `remainder` function returns
 a value in [0, 31], enough to justify a shift even for an arbitrary dividend.
+When one possible divisor equals the dividend upper bound, a zero remainder
+is reachable and the positive bound is withheld. Run
+`python3 tests/summary/remainder_boundary.py` to replay both sides of that
+boundary and reject stale promises and altered bodies.
 
 For AND, OR and XOR, the bits above the highest difference between
 interval endpoints are fixed. Every lower bit may vary, even if the

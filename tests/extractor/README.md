@@ -78,8 +78,8 @@ the general effect theorem and a concrete execution. Omit `--lean-dir`
 to discard the shards.
 
 The aggregate compares the same ordered 22,069 sites with `7f9b649`.
-The 166 distinct certificates cover 20,987 local sites (95.10%).
-The remaining 1,082 sites include control-flow, ISA, privilege,
+The 168 distinct certificates cover 21,162 local sites (95.89%).
+The remaining 907 sites include control-flow, ISA, privilege,
 interrupt and device gaps. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
@@ -105,7 +105,7 @@ from an existing proof requires separate evidence.
   and platform. Each instruction is checked separately. No proof of the
   patched layout or path composition is implied. Relative transfers use
   `llvm-mc` and `llvm-objcopy` for a resolved sample displacement.
-- `x86System` counts 1,814 local interface checks separately from x86lean.
+- `x86System` counts 2,114 local interface checks separately from x86lean.
   The IF/shadow projection has a conditional `Solver.Core` proof. The
   machine-specific frame premise remains open for this artifact. CR and
   MSR operations expose typed requests, successful register effects and
@@ -123,6 +123,17 @@ from an existing proof requires separate evidence.
   The single-site trace proof checks their order on every completed
   repetition. It does not establish speculation control, code coherence,
   fault delivery or the sequence of sites in a linked program.
+- The 1,190 CLI, STI, CR0/2/3/4 and MSR sites have a checked
+  `machine_effect` for each canonical encoding. `SystemTransfer.simulation`
+  preserves visible requests and compiler markers. `site_steps` binds the
+  marker to the issuing CPU on a completed transfer. The proof accounts
+  for FS_BASE and GS_BASE aliases and the configured TLB policy on CR
+  writes. CR8 remains a decoder-only case outside this subset.
+- The 74 STAC and 101 CLAC replacements check AC, preserve IF and the
+  remaining flags, and retire one instruction on a live ring-zero CPU
+  with SMAP support. Each empty path retains its compiler barrier with
+  no retirement. Actual patch selection, executed padding, faults and
+  permissions on subsequent memory accesses remain separate obligations.
 - The 274 flags saves use PUSHFQ followed by register POP. The proof
   preserves the stack write and restores RSP assuming a successful stack
   access with no intervening write. The six INVLPG sites invalidate

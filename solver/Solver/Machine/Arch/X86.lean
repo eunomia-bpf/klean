@@ -90,6 +90,27 @@ theorem sti_shadow (a : State) (h : irqEnabled a = false) (cpu : Cpu) :
   simp [deliverable, retire, sti, irqEnabled] at h ⊢
   exact h
 
+/-- STAC and CLAC change AC independently of IF. Permission checks on
+subsequent accesses also depend on CR4, page rights and the access kind. -/
+def setAC (a : State) (value : Bool) : State :=
+  { retire a (a.isa.advance 3) with systemFlags :=
+      if value then a.systemFlags ||| 0x40000 else a.systemFlags &&& ~~~(0x40000 : Val) }
+
+theorem setAC_flags (a : State) (value : Bool) :
+    (flags (setAC a value))[18] = value ∧ irqEnabled (setAC a value) = irqEnabled a ∧
+    ∀ j (h : j < 64), j ≠ 18 → (flags (setAC a value))[j] = (flags a)[j] := by
+  refine ⟨?_, ?_, ?_⟩
+  · cases value <;> simp [setAC, retire, flags, Cpu.advance, bit, apply_ite (fun x : Val => x[18])]
+  · cases value <;> simp [setAC, irqEnabled]
+  · intro j hj ne
+    have z : (0x40000 : Val)[j] = false := by
+      change (1#64 <<< 18)[j] = false
+      rw [BitVec.getElem_shiftLeft, BitVec.getElem_one]
+      simp
+      omega
+    cases value <;> simp only [flags, setAC, retire, Cpu.advance, Bool.false_eq_true, ite_false,
+      ite_true, BitVec.getElem_or, BitVec.getElem_and, BitVec.getElem_not, z] <;> simp
+
 def savedFlags (a : State) : Val := flags a &&& ~~~(0x30000 : Val)
 
 def pushfq (a : State) : State :=
@@ -193,6 +214,7 @@ theorem invlpg_page (cfg : Config) (va x : VirtAddr) (cache : Tlb)
 decoder. CR and MSR moves have explicit destinations or sources. -/
 inductive Op where
   | cli | sti | swapgs | pushfq | popfq | syscall | sysret | iretq
+  | setAC (value : Bool) (smapSupported : Bool)
   | readCR (r : CR) (dst : GPR) (len : Nat)
   | writeCR (r : CR) (src : GPR) (len : Nat)
   | rdmsr (r : MSR)
@@ -202,6 +224,7 @@ inductive Op where
   | irq (g : Gate) (vector : Nat)
 
 def enabled (cfg : Config) (a : State) : Op → Prop
+  | .setAC _ supported => a.mode = .kernel ∧ supported = true
   | .irq .. => deliverable a = true
   | .fault .. | .pushfq => True
   | .rdmsr r | .wrmsr r => a.mode = .kernel ∧ (a.isa.getReg .d .rcx).toNat = cfg.msrTag r
@@ -221,6 +244,7 @@ def execute (cfg : Config) (i : CpuId) (c : CpuState (platform p)) (op : Op) :
   match op with
   | .cli => done (advance (cli a) 1) .tau
   | .sti => done (advance (sti a) 1) .tau
+  | .setAC value _ => done (setAC a value) .tau
   | .swapgs => done (retire (swapgs a) ((swapgs a).isa.advance 3)) .tau
   | .pushfq => done (pushfq a) .tau
   | .popfq => done (popfq a) .tau
@@ -267,6 +291,45 @@ theorem delivery_requires_if (cfg : Config)
   cases op <;> simp [execute] at he
   · split at he <;> simp_all <;> split at he <;> simp_all
   · simpa [enabled, deliverable] using h
+
+/-- For every enabled privileged operation only an IF transition by STI
+can leave the next instruction boundary in shadow. -/
+theorem shadow_origin (cfg : Config) (i : CpuId) (c : CpuState (platform p)) (op : Op)
+    (ok : enabled cfg c.arch op)
+    (on : ((execute cfg i c op).2.arch : State).shadow = true) :
+    op = .sti ∧ irqEnabled c.arch = false ∧ irqEnabled (execute cfg i c op).2.arch = true := by
+  cases op <;> simp [execute, cli, sti, retire, setAC, pushfq, popfq, restore, syscall, sysret,
+    enabled] at ok on ⊢
+  · simp [irqEnabled] at on ⊢
+    exact on
+  · split at on
+    · exact ok.2 (by assumption)
+    · simp [iretq, restore] at on
+  · unfold State.write at on
+    split at on <;> contradiction
+  · unfold pageFault enter at on
+    split at on <;> contradiction
+  · unfold enter at on
+    split at on <;> contradiction
+
+/-- A local invariant for arbitrary mixes of privileged instructions,
+faults and interrupts. Software control is independent of IF. -/
+theorem shadow_safe (cfg : Config) (valid : CpuId → CpuState (platform p) → Op → Prop)
+    (i : CpuId) (init : MachineState (platform p))
+    (start : ((init.cpus i).arch : State).shadow = true → irqEnabled (init.cpus i).arch = true) :
+    ∀ s, Reachable (CpuRule.machine (rule cfg valid)) init s →
+      ((s.cpus i).arch : State).shadow = true → irqEnabled (s.cpus i).arch = true := by
+  let R := rule cfg valid
+  let inv := fun c : CpuState (platform p) => (c.arch : State).shadow = true → irqEnabled c.arch = true
+  refine (CpuRule.view R i).sound_reachable (Inv := inv) (a₀ := init.cpus i) rfl start ?_ ?_
+  · rintro c l d ih (rfl | ⟨op, _, ok, eq⟩)
+    · exact ih
+    have hd : (execute cfg i c op).2 = d := congrArg Prod.snd eq
+    subst d
+    exact fun on => (shadow_origin cfg i c op ok on).2.2
+  · intro c s ih h
+    change s.cpus i = c at h
+    exact h.symm ▸ ih
 
 theorem control_preserved (cfg : Config) (i : CpuId) (c : CpuState (platform p)) (op : Op) :
     (execute cfg i c op).2.control = c.control := by

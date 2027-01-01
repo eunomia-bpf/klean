@@ -1,7 +1,7 @@
 import Solver.Lifecycle.Reception
 import Solver.Llvm.Semantics
 import Solver.Core
-import Solver.Lifecycle.Region
+import Solver.Lifecycle.Snapshot
 import Solver.Flow
 
 /-!
@@ -959,17 +959,53 @@ def ReclamationRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
       Memory.TransferFrame (interleave ctx pairs false) pending) →
     Lifecycle.Reclamation.Verified (interleave ctx pairs true) a pending r vectors script
 
+open Solver.Machine Lifecycle.Reception in
+theorem interleaved_hardware {pairs : List (Fn × Fn)} {Q : Platform} {N : Nat} {m}
+    (h : InterleavedRefinement pairs) (ctx : InstructionContext (System Q m))
+    {ports : Interrupt.Ports (Memory.platform Q m)} {a : Lifecycle.Accounting (System Q m) N}
+    {pending : MachineState (System Q m) → List Transfer}
+    {residual : List Assumption} (facts : AllAssumptionsHold residual)
+    (old : AllAssumptionsHold residual → Implementation (interleave ctx pairs false) ports a pending ∧
+      Memory.TransferFrame (interleave ctx pairs false) pending) :
+    Implementation (interleave ctx pairs true) ports a pending ∧
+      Memory.TransferFrame (interleave ctx pairs true) pending := by
+  obtain ⟨impl, transfers⟩ := old facts
+  exact ⟨⟨interleaved_link h ctx a residual facts (fun _ => impl.link),
+    fun s l t step => impl.irq s l t (h ctx step),
+    fun s l t step => impl.memory s l t (h ctx step)⟩,
+    fun s l t step => transfers s l t (h ctx step)⟩
+
 theorem reclamation_refinement {pairs : List (Fn × Fn)} {m r vectors script}
     (h : InterleavedRefinement pairs) (ok : Lifecycle.Reclamation.check m r vectors script = true) :
     ReclamationRefinement pairs m r vectors script := by
   intro Q N ctx ports a pending residual holds old
   apply Lifecycle.Reclamation.sound (ports := ports) ok residual holds
   intro facts
-  obtain ⟨impl, transfers⟩ := old facts
-  exact ⟨⟨interleaved_link h ctx a residual facts (fun _ => impl.link),
-    fun s l t step => impl.irq s l t (h ctx step),
-    fun s l t step => impl.memory s l t (h ctx step)⟩,
-    fun s l t step => transfers s l t (h ctx step)⟩
+  exact interleaved_hardware h ctx facts old
+
+open Solver.Machine Lifecycle.Reception in
+def SnapshotRefinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
+    (r : Memory.Region) (vectors vs : List Nat) (script : Trace) : Prop :=
+  ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext (System Q m))
+    (ports : Interrupt.Ports (Memory.platform Q m)) (a : Lifecycle.Accounting (System Q m) N)
+    (pending : MachineState (System Q m) → List Transfer)
+    (spec : DeviceSpec) (actual : spec.State → DeviceEvent → spec.State → Prop)
+    (residual : List Assumption), AllAssumptionsHold (spec.assumption actual :: residual) →
+    (AllAssumptionsHold (spec.assumption actual :: residual) →
+      Implementation (interleave ctx pairs false) ports a pending ∧
+      Memory.TransferFrame (interleave ctx pairs false) pending) →
+    Lifecycle.Snapshot.Verified (interleave ctx pairs true) ports a pending r vectors vs script
+
+theorem snapshot_refinement {pairs : List (Fn × Fn)} {m r vectors vs script}
+    (h : InterleavedRefinement pairs) (retire : ReclamationRefinement pairs m r vectors script)
+    (subset : vs.all (vectors.contains ·) = true) (hit : r.contains r.base = true)
+    (ok : Solver.Machine.Memory.Snapshot.check r m vs script = true) :
+    SnapshotRefinement pairs m r vectors vs script := by
+  intro Q N ctx ports a pending spec actual residual holds old
+  apply Lifecycle.Snapshot.sound ok _ hit (retire ctx ports a pending _ holds old) _ holds
+  · exact fun facts => interleaved_hardware h ctx facts old
+  · intro v selected
+    simpa using List.all_eq_true.mp subset v selected
 
 open Klean.Flow
 

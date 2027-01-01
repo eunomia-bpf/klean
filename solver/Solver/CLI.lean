@@ -10,10 +10,11 @@ def usage : String :=
     "  flow --work-dir IR --cutpoints FILE [--snapshot-build DIR]   Check SSA invariants and budgets",
     "  flow scc [args...]     Infer and replay call graph summaries over LLVM IR",
     "  flow calls [args...]   Close direct call chains against linked SSA execution",
+    "  flow resource [args...]  Infer and replay nested counter summaries over LLVM IR",
     "  cache [args...]        Run incremental cached Flow replay (solver/flow/cache.py)",
     "  protocol PACK --ir FILE   Check callback bounds, Flow and reader drain",
     "  asm [args...]          Replay inline assembly and report remaining obligations (solver/isa/discharge.py)",
-    "  asm --linked ELF --json FILE [--load-bias N] [--ssa-dir IR]   Check and pair x86-64 leaves",
+    "  asm --linked ELF --json FILE [--load-bias N] [--ssa-dir IR]   Check x86-64 control flow and pair memory effects",
     "  linked ELF --work-dir DIR   Replay sequential write exclusion on linked x86-64 ranges",
     "  equiv [args...]        Replay structural relational and Flow certificates (solver/llvm/equiv.py)",
     "  conformance [out.json] Emit verified conformance test vectors"
@@ -46,6 +47,8 @@ def run (cwd : System.FilePath) (args : List String) : IO UInt32 := do
       runPython root ("solver" / "flow" / "call_closure.py") rest
   | "flow" :: "scc" :: rest =>
       runPython root ("solver" / "flow" / "scc_summary.py") rest
+  | "flow" :: "resource" :: rest =>
+      runPython root ("solver" / "flow" / "resource_tx.py") rest
   | "flow" :: rest =>
       runPython root ("solver" / "flow" / "solve.py") rest
   | "cache" :: rest =>

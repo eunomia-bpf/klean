@@ -105,14 +105,14 @@ def read (e : Env) (w : Nat) : Val → Value
   | .reg n => lookup e n
   | .int _ i => exactWord (mask w i)
   | .null => some (some (reduce ⟨⟨0, 2^64-1⟩, [.addr 0 ⟨0,0⟩]⟩).unsigned)
-  | .glob _ => exactWord 0
+  | .glob _ => some none
   | _ => none
 
 variable {r t : Rt} {e : Env} {v : Val} {w x y : Nat}
 
 theorem read_sound (h : Holds r e) (w : Nat) (v : Val) :
     satisfies (evalScalar r w v) (read e w v) := by
-  cases v <;> first | exact h _ | trivial | exact ⟨_, rfl, Nat.le_refl _, Nat.le_refl _⟩
+  cases v <;> first | exact h _ | trivial | exact ⟨_, rfl, trivial⟩ | exact ⟨_, rfl, Nat.le_refl _, Nat.le_refl _⟩
 
 def clip (w : Nat) (b : Bound) : Span :=
   match b with
@@ -411,8 +411,9 @@ def inferValue (a : State) : Instr → Value
     let v ← read a.regs m y
     binary op fl m (clip m u) (clip m v)
   | .icmp _ w x y => do
-    let _ ← read a.regs (width w) x
-    let _ ← read a.regs (width w) y
+    let m : Nat := if w == 0 then 32 else w
+    let _ ← read a.regs m x
+    let _ ← read a.regs m y
     some (some ⟨0, 1⟩)
   | .select c ty x y => do
     let _ ← read a.regs 1 c
@@ -537,17 +538,14 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
       simp only [applyInstr, hx, hy, hz, Option.bind_eq_bind, Option.bind_some, Option.pure_def, Option.some.injEq] at run
       subst t
       exact bind z fitz
-    case icmp =>
+    case icmp pred ty x y =>
       obtain ⟨_, hu, _, hv, rfl⟩ := fact
       obtain ⟨_, hx, _⟩ := operand h.1 hu
       obtain ⟨_, hy, _⟩ := operand h.1 hv
-      unfold width at hx hy
-      simp only [applyInstr, hx, hy, Option.bind_eq_bind, Option.bind_some,
-        Option.pure_def, Option.some.injEq] at run
-      subst t
-      apply bind
-      repeat' split
-      all_goals simp [fit, Span.has]
+      obtain ⟨z, eq, hz⟩ := applyInstr_icmp_defined (some n) pred ty hx hy
+      rw [eq] at run
+      cases run
+      exact bind z ⟨Nat.zero_le _, hz⟩
     case select =>
       obtain ⟨_, hc, _, hu, _, hv, rfl⟩ := fact
       obtain ⟨_, hx, _⟩ := operand h.1 hu
@@ -680,7 +678,7 @@ structure Test where
   bound : Span
 
 def testOf (a : State) (st : Stmt) : Option Test := do
-  let .icmp .ult w (.reg n) (.int _ k) := st.body | none
+  let .icmp .ult (.int w) (.reg n) (.int _ k) := st.body | none
   let some flag := st.result | none
   let some (some s) := lookup a.regs n | none
   let m := width w
@@ -709,7 +707,8 @@ theorem test_sound (h : Valid r a) (run : applyInstr r st.result st.body = some 
     obtain ⟨x, hx, fx⟩ := hr
     have ex : maskU (width w) x = x := Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt fx.2 ok.2)
     rw [hf, hi] at run
-    simp only [applyInstr, evalScalar, hx, Option.bind_eq_bind, Option.bind_some,
+    have scalarWidth : (if (IcmpType.int w == 0) then 32 else (IcmpType.int w).bits) = width w := rfl
+    simp only [applyInstr, compareWords, compareInt, scalarWidth, evalScalar, hx, Option.bind_eq_bind, Option.bind_some,
       Option.pure_def, Option.some.injEq, ← width.eq_def, ex] at run
     subst t
     intro z hz nz

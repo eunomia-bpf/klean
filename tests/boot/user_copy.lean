@@ -60,3 +60,23 @@ example : lookup 32 16 5 (row.take 11) = none := by decide +kernel
 example : lookup 8 0 5 row = none := by decide +kernel
 example : lookup 32 16 5 [240, 255, 255, 255, 216, 255, 255, 255, 5, 0, 0, 0] =
     none := by decide +kernel
+
+-- Relative targets near the upper address limit. The 64-bit slot is the
+-- largest address, its own signed field lands the PC one below, and matching
+-- PC and policy are kept in both records. Only the target displacement
+-- changes: the last representable address is accepted and the first value
+-- past it is rejected.
+private def limitSlot : Nat := 2^64 - 1
+private def limitPc : Nat := limitSlot - 1
+
+example : limitSlot = 18446744073709551615 ∧
+    limitPc = 18446744073709551614 := by
+  decide +kernel
+example : lookup limitSlot limitPc 5 [255, 255, 255, 255, 252, 255, 255, 255, 5, 0, 0, 0] =
+    some (2^64 - 1) := by decide +kernel
+example : lookup limitSlot limitPc 5 [255, 255, 255, 255, 253, 255, 255, 255, 5, 0, 0, 0] =
+    none := by decide +kernel
+-- The same displacement stays in range from a low slot, so the accept
+-- boundary concerns the absolute target rather than the encoding.
+example : lookup 100 100 5 [0, 0, 0, 0, 254, 255, 255, 127, 5, 0, 0, 0] =
+    some 2147483750 := by decide +kernel

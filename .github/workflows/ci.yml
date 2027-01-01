@@ -43,13 +43,13 @@ jobs:
             sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends "${NEED[@]}"
           fi
           if ! command -v cargo >/dev/null 2>&1; then
-            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
             echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
           fi
       - name: Install elan
         run: |
           if [ ! -x "$HOME/.elan/bin/lake" ]; then
-            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none
+            curl https://raw.githubusercontent.com/leanprover/elan/master/elan-init.sh -sSf | sh -s -- -y --default-toolchain none --no-modify-path
           fi
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build klean
@@ -135,6 +135,7 @@ jobs:
         run: lake env lean -DwarningAsError=true tests/calls/Resource.lean
       - name: Relocated image entry composition
         run: lake env lean -DwarningAsError=true tests/boot/relocated.lean
+        lake env lean -DwarningAsError=true tests/flow/edge.lean
         lake env lean -DwarningAsError=true tests/llvm/Call.lean
       - name: Compile and attack C examples
         run: |

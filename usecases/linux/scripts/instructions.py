@@ -11,55 +11,57 @@ import discharge
 
 def direct(site, row):
     """Re-lower the entire site. Never select one edge of a template."""
-    if row["category"] != "x86lean" or row.get("cfg"):
+    category = row["category"]
+    if category == discharge.BARRIER:
+        if row["instruction"] or row.get("cfg") or not row.get("machine_effect"):
+            raise ValueError("inconsistent barrier mapping")
+        return row["machine_effect"], discharge.barrier_shape(site)
+    if category not in discharge.BACKEND.values() or row.get("cfg"):
+        if "machine_effect" in row:
+            raise ValueError("unexpected direct machine receipt")
         return None
     case = discharge.lower(site)
-    if (not isinstance(case, discharge.Case) or case.arch != "x86_64"
-            or case.kind or case.reason or not row["instruction"]):
+    name = row["instruction"]
+    if (not isinstance(case, discharge.Case) or discharge.BACKEND[case.arch] != category
+            or case.kind or case.reason or not name or row.get("machine_effect") != name + "Machine"):
         raise ValueError("inconsistent direct instruction mapping")
-    return case
+    return name, case
 
 
-def certificate(i, case, data):
-    """Reuse the local law and require its precise right side in the contract."""
-    name = f"op_{i}"
-    local = discharge.certificate(case, data, name)
-    law = case.law or "dataOf (X86.step INSTR u) = dataOf (u.setRip nr) := rfl"
-    bindings, eq, result = law.partition("dataOf (X86.step INSTR u) = ")
-    rhs, proof, _ = result.partition(" := ")
-    if not eq or not proof:
-        raise ValueError("unrecognized sequential instruction equation")
-    return local + f"""
-def entry_{i} : Entry where
-  op := {name}Instr
-  effect u :=
-    let nr := u.rip + {len(data)}
-    {bindings}{rhs}
-theorem cert_{i} (selectKey : EnvSpec.Asm.Key → Bool) :
-    Verified (occurrences selectKey entry_{i}) :=
-  replay (e := entry_{i}) {name}Effect selectKey
-"""
-
-
-def replay(cases, counts, instructions, lock, cache):
+def replay(cases, counts, asm, lock, cache):
     """Only return counts once all distinct effects pass the kernel and audit."""
     if cases.keys() != counts.keys():
         raise ValueError("instruction proof set differs from site references")
+    direct, barriers = {}, {}
     hashes = []
     for batch in cache.shards(cases.items(), 32):
         code = "import Solver.EndToEnd.Instruction\n" + discharge.PRELUDE
-        code += "\nopen Solver.EndToEnd.Instruction\n"
         for i, (name, case) in enumerate(batch):
+            if not isinstance(case, discharge.Case):
+                barriers[name] = counts[name]
+                code += discharge.barrier_certificate(case, f"cert_{i}")
+                continue
             data = discharge.encode(case, "llvm-mc")
-            record = instructions[name]
+            record = asm["instructions"][name]
             if (record["bytes"] != data.hex() or record["arch"] != case.arch
-                    or record["asm"] != case.asm or
-                    record["instr"] != f"X86.Instr.mk ({case.op}) {len(data)}"):
+                    or record["asm"] != case.asm or record["direct_sites"] != counts[name]
+                    or record["machine_effect"] != name + "Machine"):
                 raise ValueError("canonical instruction binding mismatch")
-            code += certificate(i, case, data)
+            if case.arch == "x86_64":
+                if record["instr"] != f"X86.Instr.mk ({case.op}) {len(data)}":
+                    raise ValueError("instruction mismatch")
+            elif record["word"] != f"0x{int.from_bytes(data, 'little'):08x}":
+                raise ValueError("instruction word mismatch")
+            direct[name] = counts[name]
+            code += discharge.certificate(case, data, f"op_{i}")
+            code += discharge.machine_certificate(case, data, f"op_{i}", f"cert_{i}")
         code += cache.AUDIT.format(len(batch))
         subprocess.run(["flock", lock, "lake", "env", "lean", "-j2", "-DwarningAsError=true",
                         "--stdin"], cwd=ROOT, input=code, text=True, check=True)
         hashes.append(sha256(code.encode()).hexdigest())
-    return dict(theorem="Solver.EndToEnd.Instruction.replay", residual=["binaryBinding"],
-                sites=counts.total(), by_instruction=counts, shard_sha256=hashes)
+    machine = asm["machine"]
+    if (direct != machine["by_instruction"] or barriers != machine["barriers"]
+            or machine["residual"] != ["binaryBinding"]):
+        raise ValueError("machine proof counts disagree")
+    return dict(machine, theorem="Solver.EndToEnd.Instruction.replay",
+                sites=counts.total(), shard_sha256=hashes)

@@ -82,8 +82,8 @@ def ledger(work, extract, asm, units, lock):
                 raise ValueError("compiler barrier mismatch")
             if clobber:
                 scope["clobbers"][category] += 1
-            if case := instructions.direct(site, row):
-                name = row["instruction"]
+            if binding := instructions.direct(site, row):
+                name, case = binding
                 if cases.setdefault(name, case) != case:
                     raise ValueError("distinct instructions share a receipt")
                 uses[name] += 1
@@ -132,12 +132,14 @@ def ledger(work, extract, asm, units, lock):
             or groups != asm["residual_debt"] or len(receipts) != asm["certificates"]
             or receipts != {k: v["sites"] for k, v in asm["instructions"].items() if "theorem" in v}):
         raise ValueError("assembly denominators or receipts disagree")
-    machine = instructions.replay(cases, uses, asm["instructions"], lock, flow_cache)
-    if machine["sites"] != issued.total() or not uses <= receipts:
+    machine = instructions.replay(cases, uses, asm, lock, flow_cache)
+    tiers = assembly_tiers(totals, issued.total())
+    if (machine["sites"] != issued.total() or not Counter(machine["by_instruction"]) <= receipts
+            or sum(machine["barriers"].values()) != totals["emptyMemoryClobber"]
+            or any(asm["coverage"][k] != n for k, n in tiers.items())):
         raise ValueError("inconsistent instruction replay")
-    # Empty compiler barriers are recognized syntactically without an instruction theorem.
     return dict(property=asm["coverage"]["property"], unit="inline assembly site",
-                tiers=assembly_tiers(totals, issued.total()), machine=machine,
+                tiers=tiers, machine=machine,
                 through_first_callbr_counts=prefix,
                 after_first_callbr_counts=totals - prefix,
                 sites=total, through_first_callbr=prefix.total(), after_first_callbr=total-prefix.total(),
@@ -247,7 +249,7 @@ def callbr_partition(sites, later, debt, issued):
 
 def assembly_tiers(counts, conditional):
     total = counts.total()
-    local = total - counts["PrivAsmTCB"] - counts["emptyMemoryClobber"]
+    local = total - counts["PrivAsmTCB"]
     if not 0 <= conditional <= local <= total:
         raise ValueError("inconsistent assembly tiers")
     return dict(local_tiers(total, local), ConditionallyMachineVerified=conditional)

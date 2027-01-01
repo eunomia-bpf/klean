@@ -47,6 +47,7 @@ import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
 import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
+import Solver.EndToEnd.LinkedStack
 import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
@@ -1684,6 +1685,7 @@ open Lean
     ``Solver.Certificate.LinkedStack.progress,
     ``Solver.Certificate.LinkedStack.sound,
     ``Solver.Certificate.LinkedStack.verified,
+    ``Solver.EndToEnd.LinkedStack.replay,
     ``Solver.Certificate.LinkedStack.Verified.terminal,
     ``Solver.Certificate.LinkedStack.paired,
     ``Solver.Certificate.LinkedFrame.step,

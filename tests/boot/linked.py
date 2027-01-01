@@ -350,6 +350,25 @@ def main():
         # Reverse the direction of the memory move, retaining the same length.
         load = bytes.fromhex("488b4708")
         assert image.count(load) == 1
+        frames = json.loads(result)["stack_frames"]
+        assert frames["tiers"]["Extracted"] == range_count
+        assert frames["nested"] == frames["writes"] == 1
+        graphs = [json.loads(line) for line in (out / "stack-frames.jsonl").read_text().splitlines()]
+        nested = next(r for r in graphs if r["symbols"] == ["nested"])
+        assert nested["peak"] == 8 and nested["depth"] == 1
+        focused = subprocess.check_output([SOLVE, "linked", elf, "--stack-frames",
+                                           "--work-dir", work / "frames"], cwd=ROOT, text=True)
+        assert json.loads(focused)["stack_frames"] == frames
+        # A different displacement still decodes as a safe load. The old proof must fail.
+        elf.write_bytes(image.replace(load, bytes.fromhex("488b4710")))
+        stale = subprocess.run(["lake", "env", "lean", out / "StackFrames.lean"], cwd=ROOT,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert stale.returncode and "is false" in stale.stdout, stale.stdout
+        # A same-width store at the callee's RSP destroys the saved continuation.
+        elf.write_bytes(image.replace(load, bytes.fromhex("48890424")))
+        changed = subprocess.check_output([SOLVE, "linked", elf, "--stack-frames",
+                                           "--work-dir", work / "clobber"], cwd=ROOT, text=True)
+        assert json.loads(changed)["stack_frames"]["nested"] == 0
         # Replace one port instruction with a same-size NOP pair.
         pattern = bytes.fromhex("eceee4ffe6ff")
         assert image.count(pattern) == 1

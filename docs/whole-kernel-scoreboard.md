@@ -25,6 +25,7 @@ inline assembly inventories.
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,697 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 3,053 | 3,053 | 3,053 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges | 16,435 | 414 | 414 | 414 |
+| [Stack writes and saved continuations](#stack-writes-and-saved-continuations), linked x86-64 ranges | 16,435 | 1,952 | 1,952 | 1,952 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Translated fetch, write exclusion, step count and TLB contents at every prefix](#translated-execution-prefixes), linked x86-64 ranges | 16,435 | 2,206 | 2,206 | 2,206 |
@@ -193,6 +194,38 @@ Instruction fetch uses the immutable load image at link addresses. Data
 and return-stack operands use the CPU's total virtual store. The property
 does not establish permissions, text and data coherence, stack balance,
 successful return, destination behavior, boot reachability or source equivalence.
+
+### Stack writes and saved continuations
+
+The [stack replay](../solver/Solver/EndToEnd/LinkedStack.lean) closed
+**1,952** entry ranges on the same executable. Of these, 228 include a
+stack write with a nonempty window (up to 96 bytes) and 191 enter
+a direct callee. The maximum number of simultaneously
+saved inner continuations was one in 171 graphs, two in 15 and three
+in five. These counts describe the checked graphs. A single execution
+may visit only part of a graph.
+
+For each sized entry, Lean checks the symbol and binds every instruction
+in the graph to the same executable file-backed mapping. This includes
+targets outside the entry range in 263 graphs. Independent LLVM disassembly
+agreed with all 24,934 distinct instruction windows across 34,285 graph
+rows. A row records the instruction address, relative stack pointer,
+live continuation slots and bytes.
+
+`LinkedStack.verified` gives a contract on the loaded machine for every
+finite execution from a live CPU at entry. Writes stay within the recorded
+window below the initial stack pointer. A nested return must read its
+saved continuation. An outer return uses the original caller word,
+advancing the stack pointer by eight for a canonical destination or
+stopping before the pop otherwise. A SIMD stop is also possible.
+The check excludes syscall cuts. It assumes immutable instruction memory
+and a separate total virtual data store. It establishes no termination,
+address translation, concurrency, ABI register or boot reachability result.
+
+Of the 14,483 remaining ranges, 1,319 lacked a complete executable mapping.
+LLVM disassembly of the others found calls in 9,622, jumps without calls
+in 3,063 and neither in 479. This is a breakdown by syntax, independent
+of which instruction prevented replay.
 
 ### Selected CPU write exclusion under interference
 
@@ -795,9 +828,14 @@ To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked --stack-frames "$BUILD/vmlinux" --work-dir "$WORK/stack-frames"
 .lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
+
+The default linked sweep and `--stack-frames` both emit `stack_frames`,
+`StackFrames.lean` and `stack-frames.jsonl`. The receipt file has SHA-256
+`695537c0d50a80bc9faa9e8190b7afe419fc721dfbe70406276fa8624f8e3003`.
 
 `shadow.jsonl` records each checked address, operation and byte sequence.
 Its SHA-256 is

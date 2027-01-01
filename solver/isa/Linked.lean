@@ -1,3 +1,4 @@
+import Solver.Certificate.LinkedStack
 import Solver.EndToEnd.LinkedWrites
 import Solver.EndToEnd.LinkedRange
 import Lean
@@ -41,13 +42,37 @@ private def rangeRanks (pc : Nat) (xs : Block) : Option (List Nat) := do
   guard (ns.headD 0 != 0)
   return ns
 
+/-- Index proposed widths across symbols so a call can enter another range.
+Only the shared decoder and the loaded bytes determine successors. -/
+private def frames (img : Image) (input : Array String) : IO Unit := do
+  let mut widths : Std.HashMap Nat Nat := {}
+  let mut entries := #[]
+  for line in input do
+    let some (pc :: extent :: ns) := (line.splitOn " ").mapM String.toNat?
+      | throw (IO.userError "invalid frame proposal")
+    entries := entries.push (pc, extent)
+    let mut addr := pc
+    for n in ns do
+      widths := widths.insert addr n
+      addr := addr + n
+  for (pc, extent) in entries do
+    if let some (peak, false, g) := Solver.Certificate.LinkedStack.discover
+        ⟨img, []⟩ (fun a => widths.getD a 0) pc extent widths.size then
+      let writes := g.any fun (_, bs) => (Solver.Certificate.LinkedStack.decode bs).any fun
+        | .call _ | .push _ | .store .. | .spillXmm .. => true
+        | _ => false
+      IO.println (Lean.toJson (pc, extent, peak, writes,
+        Solver.Certificate.LinkedStack.rowsOf g)).compress
+
 def main (args : List String) : IO Unit := do
-  let [path, spans] := args | throw (IO.userError "expected ELF and span list")
+  let path :: spans :: opts := args | throw (IO.userError "expected ELF and span list")
   let file ← IO.FS.readBinFile path
   unless le file 16 2 == some 2 && le file 18 2 == some 62 do
     throw (IO.userError "expected x86-64 ET_EXEC")
   let some img := parse file false | throw (IO.userError "invalid ELF64 load map")
   let input ← IO.FS.lines spans
+  if opts == ["--stack-frames"] then return ← frames img input
+  unless opts.isEmpty do throw (IO.userError "invalid search option")
   for line in input do
     let fields := line.splitOn " "
     let source := fields.head? == some "source"

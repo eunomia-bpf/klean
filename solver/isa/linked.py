@@ -1,6 +1,7 @@
 """Replay write exclusion, store footprints and scalar port exchanges in linked ELF64 files."""
 import argparse
 from collections import Counter, defaultdict
+from contextlib import nullcontext
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -33,7 +34,7 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def propose(elf, ranges, path, frames=None):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
@@ -83,6 +84,8 @@ def propose(elf, ranges, path):
                 if (prefix is None and part[0] in (0xc3, 0xe9, 0xeb)
                         and (addr == end or not branched and addr < end)):
                     prefix = len(parts)
+            if frames is not None:
+                print(pc, size, *map(len, parts), file=frames)
             # Preserve the first-transfer prefix for existing properties.
             # Range bounds always use the entire symbol.
             if external and addr == end:
@@ -210,13 +213,72 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay_frames(elf, work, ranges, widths):
+    """Bind every instruction of a closed stack graph to the executable."""
+    raw = elf.read_bytes()
+    loads, header = pointers.load_map(raw, elf)
+    _, symbols = pointers.inventory(raw, {})
+    result = subprocess.check_output(["lake", "env", "lean", "-j2", "--run",
+                                      "solver/isa/Linked.lean", elf, widths, "--stack-frames"],
+                                     cwd=ROOT, text=True)
+    rows = []
+    proof = work / "StackFrames.lean"
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedStack", "import Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedStack",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 32768", *header, sep="\n", file=out)
+        for line in result.splitlines():
+            pc, (extent, (peak, (writes, graph))) = json.loads(line)
+            key = pc, extent
+            text = pointers.locate(loads, pc, extent)
+            if not text or not text[2] & 1 or key not in symbols:
+                continue
+            segment = text[0]
+            table, slot = symbols[key]
+            nodes = [(addr, sp, list(map(tuple, slots)), bs)
+                     for addr, (sp, (slots, bs)) in graph]
+            if any(not (span := pointers.locate(loads, addr, len(bs))) or span[0] != segment
+                   for addr, _, _, bs in nodes):
+                continue
+            name = f"frame{len(rows)}"
+            print(f"theorem {name} : Receipt binary image ⟨{table}, {slot}, {pc}, "
+                  f"{extent}, {peak}, {nodes}⟩ := replay parsed ok{segment} mem{segment} "
+                  "(by decide +kernel)",
+                  f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                  'throwError "stack frame audit failed"', sep="\n", file=out)
+            rows.append(dict(pc=hex(pc), extent=extent, symbols=sorted(ranges[key]),
+                             table=table, symbol=slot, peak=peak, writes=writes,
+                             depth=max(len(n[2]) for n in nodes), graph=nodes,
+                             theorem=name, residual=[]))
+    subprocess.run(["lake", "env", "lean", "-j2", "-s65536", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    receipts = work / "stack-frames.jsonl"
+    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    count = len(rows)
+    return dict(property="Stack window and saved continuations on every finite prefix",
+                unit="distinct nonempty STT_FUNC range", writes=sum(r["writes"] for r in rows),
+                nested=sum(r["depth"] > 0 for r in rows), open_ranges=len(ranges) - count,
+                receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+                tiers=dict(Extracted=len(ranges), LocallyCertified=count,
+                           ConditionallyMachineVerified=count, ClosedForProperty=count))
+
+
+def replay(elf, work, *, ports_only=False, frames_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    widths = work / "frame-widths.txt"
+    with widths.open("w") if not ports_only else nullcontext() as frames:
+        proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans, frames)
+    if frames_only:
+        report = dict(elf_sha256=original, stack_frames=replay_frames(elf, work, ranges, widths))
+        if digest(elf) != original:
+            raise ValueError("ELF changed during stack replay")
+        (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+        return report
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -302,6 +364,7 @@ def replay(elf, work, *, ports_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
+    frames_report = replay_frames(elf, work, ranges, widths)
     conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
@@ -315,7 +378,7 @@ def replay(elf, work, *, ports_only=False):
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
-                  range_bound=range_report, conditional_targets=conditional,
+                  range_bound=range_report, conditional_targets=conditional, stack_frames=frames_report,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -488,6 +551,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--stack-frames", action="store_true", help="only replay stack graphs")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports, frames_only=args.stack_frames)))

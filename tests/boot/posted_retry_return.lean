@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PostedRetryReturn
+import Solver.EndToEnd.PostedRetry
 
 namespace PostedRetryReturnTest
 open Solver.Core Solver.Machine Solver.Machine.Privilege Solver.EndToEnd Solver.EndToEnd.WritePath

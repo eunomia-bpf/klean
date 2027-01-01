@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PostedBudgetPair
+import Solver.EndToEnd.PostedBudget
 
 namespace PostedPairCpuTest
 open Solver.Core Solver.Machine Solver.Machine.PolledOutput Solver.EndToEnd.PostedBudget

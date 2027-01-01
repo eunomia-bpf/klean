@@ -500,17 +500,30 @@ private theorem magnitude_sound {p : Int × Int} {v : Int} {neg : Bool} {s : Spa
       omega
     · contradiction
 
-/-- Keep the dividend's lower bound when no possible divisor can wrap it. -/
+/-- With a fixed quotient, the remainder increases with the dividend and
+decreases with the divisor. Quotient zero includes the identity case. -/
 def Span.remainder (a b : Span) : Span :=
-  if a.hi < b.lo then a else ⟨0, min a.hi (b.hi - 1)⟩
+  let q := a.quotient b
+  if q.lo = q.hi then ⟨a.lo - q.lo * b.hi, a.hi - q.lo * b.lo⟩
+  else ⟨0, min a.hi (b.hi - 1)⟩
+
+theorem Span.fixedQuotient_remainder {a b : Span} {q : Nat}
+    (hx : a.has x) (hy : b.has y) (eq : x / y = q) :
+    (Span.mk (a.lo - q * b.hi) (a.hi - q * b.lo)).has (x % y) := by
+  rw [Nat.mod_eq_sub_div_mul, eq]
+  exact ⟨Nat.le_trans (Nat.sub_le_sub_right hx.1 _)
+           (Nat.sub_le_sub_left (Nat.mul_le_mul_left q hy.2) _),
+         Nat.le_trans (Nat.sub_le_sub_right hx.2 _)
+           (Nat.sub_le_sub_left (Nat.mul_le_mul_left q hy.1) _)⟩
 
 theorem Span.remainder_sound {a b : Span} (hx : a.has x) (hy : b.has y)
     (pos : 0 < b.lo) : (a.remainder b).has (x % y) := by
-  unfold remainder
+  simp only [remainder]
   split
-  · rename_i lt
-    rw [Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt hx.2 (Nat.lt_of_lt_of_le lt hy.1))]
-    exact hx
+  · rename_i same
+    have hq := quotient_sound hx hy pos
+    apply fixedQuotient_remainder hx hy
+    exact Nat.le_antisymm (Nat.le_trans hq.2 (Nat.le_of_eq same.symm)) hq.1
   · have lt := Nat.mod_lt x (Nat.lt_of_lt_of_le pos hy.1)
     exact ⟨Nat.zero_le _, Nat.le_min.mpr ⟨Nat.le_trans (Nat.mod_le x y) hx.2,
       Nat.le_sub_one_of_lt (Nat.lt_of_lt_of_le lt hy.2)⟩⟩

@@ -122,6 +122,7 @@ import Solver.EndToEnd.UserCopy
 import Solver.EndToEnd.CopyOut
 import Solver.EndToEnd.PolledCopy
 import Solver.EndToEnd.PostedCopy
+import Solver.EndToEnd.PostedReturn
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
@@ -1755,6 +1756,8 @@ run_meta do
     ``Solver.EndToEnd.WritePath.returned_prefix,
     ``Solver.EndToEnd.WritePath.returned_buffer,
     ``Solver.EndToEnd.WritePath.copy_return,
+    ``Solver.EndToEnd.PostedReturn.prefix_take,
+    ``Solver.EndToEnd.PostedReturn.execute,
     ``Solver.EndToEnd.WritePath.roundtrip]
   let bad := Klean.badAxiomsOf (← getEnv) cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"

@@ -13,6 +13,7 @@ import extrema
 import equality_guard
 import leading_zeros
 import guard_bounds
+import signed_guard
 import population
 import reversal
 import subtraction
@@ -410,6 +411,7 @@ if __name__ == "__main__":
     equality_guard.main()
     leading_zeros.main()
     guard_bounds.main()
+    signed_guard.main()
     population.main()
     reversal.main()
     subtraction.main()

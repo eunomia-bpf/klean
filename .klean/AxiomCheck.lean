@@ -1512,6 +1512,7 @@ open Lean
     ``Klean.Llvm.Reduced.compareSpan_sound,
     ``Klean.Llvm.Reduced.truncateValue_sound,
     ``Klean.Llvm.Reduced.Span.equalGuard_sound,
+    ``Klean.Llvm.Reduced.Span.signedGuard_sound,
     ``Klean.Llvm.Reduced.test_sound,
     ``Klean.Llvm.Reduced.preserve,
     ``Klean.Llvm.Reduced.represented,

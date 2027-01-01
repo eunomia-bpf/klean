@@ -498,6 +498,56 @@ theorem selectValue_sound {cond : Bound} {z : Word} {x y : Option Scalar} {a b :
     · simpa [zero, pos, show z ≠ 0 from Nat.ne_of_gt (Nat.lt_of_lt_of_le pos hc.1)] using hx
     simpa [zero, pos] using both
 
+private def flagSpan (yes no : Bool) : Span :=
+  if yes then ⟨1, 1⟩ else if no then ⟨0, 0⟩ else ⟨0, 1⟩
+
+/-- Compare masked integer intervals. Packed pointers have different
+equality and ordering rules, so retain both outcomes for them. -/
+def compareSpan (pred : IcmpPred) (ty : IcmpType) (left right : Bound) : Span :=
+  match ty with
+  | .ptr => ⟨0, 1⟩
+  | .int w =>
+    let m := width w
+    let a := clip m left
+    let b := clip m right
+    let same := a.lo == a.hi && a.lo == b.lo && b.lo == b.hi
+    let apart := a.hi < b.lo || b.hi < a.lo
+    let u := signedSpan m a
+    let v := signedSpan m b
+    match pred with
+    | .eq => flagSpan same apart
+    | .ne => flagSpan apart same
+    | .ult => flagSpan (a.hi < b.lo) (b.hi ≤ a.lo)
+    | .ule => flagSpan (a.hi ≤ b.lo) (b.hi < a.lo)
+    | .ugt => flagSpan (b.hi < a.lo) (a.hi ≤ b.lo)
+    | .uge => flagSpan (b.hi ≤ a.lo) (a.hi < b.lo)
+    | .slt => flagSpan (u.2 < v.1) (v.2 ≤ u.1)
+    | .sle => flagSpan (u.2 ≤ v.1) (v.2 < u.1)
+    | .sgt => flagSpan (v.2 < u.1) (u.2 ≤ v.1)
+    | .sge => flagSpan (v.2 ≤ u.1) (u.2 < v.1)
+
+private theorem flagSpan_sound {yes no value : Bool}
+    (pos : yes = true → value = true) (neg : no = true → value = false) :
+    (flagSpan yes no).has (if value then 1 else 0) := by
+  cases yes <;> cases no <;> cases value <;> simp_all [flagSpan, Span.has]
+
+theorem compareSpan_sound (order : IcmpPred → Word → Word → Bool)
+    (pred : IcmpPred) (ty : IcmpType) {left right : Bound}
+    (hx : fit x left) (hy : fit y right) :
+    (compareSpan pred ty left right).has (if compareWords order pred ty x y then 1 else 0) := by
+  cases ty with
+  | ptr => simp only [compareSpan, Span.has]; split <;> decide
+  | int w =>
+    have ax := clip_sound hx (width w)
+    have ay := clip_sound hy (width w)
+    have lt (z : Word) : maskU (width w) z < 2^(width w) :=
+      Nat.mod_lt _ (Nat.pow_pos (by decide : 0 < 2))
+    have sx := signedSpan_sound ax (lt x)
+    have sy := signedSpan_sound ay (lt y)
+    simp only [Span.has, Word] at ax ay
+    cases pred <;> simp only [compareSpan, compareWords, compareInt, ← width.eq_def] <;>
+      apply flagSpan_sound <;> simp [Word] <;> omega
+
 def inferValue (a : State) : Instr → Value
   | .call c => scalarValue a.regs c
   | .phi ty inc => do
@@ -509,11 +559,11 @@ def inferValue (a : State) : Instr → Value
     let u ← read a.regs m x
     let v ← read a.regs m y
     binary op fl m (clip m u) (clip m v)
-  | .icmp _ w x y => do
-    let m : Nat := if w == 0 then 32 else w
-    let _ ← read a.regs m x
-    let _ ← read a.regs m y
-    some (some ⟨0, 1⟩)
+  | .icmp pred ty x y => do
+    let m : Nat := if ty == 0 then 32 else ty
+    let u ← read a.regs m x
+    let v ← read a.regs m y
+    some (some (compareSpan pred ty u v))
   | .select c ty x y => do
     let cond ← read a.regs 1 c
     selectValue cond (read a.regs ty.bits x) (read a.regs ty.bits y)
@@ -638,12 +688,12 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
       exact bind z fitz
     case icmp pred ty x y =>
       obtain ⟨_, hu, _, hv, rfl⟩ := fact
-      obtain ⟨_, hx, _⟩ := operand h.1 hu
-      obtain ⟨_, hy, _⟩ := operand h.1 hv
-      obtain ⟨z, eq, hz⟩ := applyInstr_icmp_defined (some n) pred ty hx hy
-      rw [eq] at run
-      cases run
-      exact bind z ⟨Nat.zero_le _, hz⟩
+      obtain ⟨xx, hx, fx⟩ := operand h.1 hu
+      obtain ⟨yy, hy, fy⟩ := operand h.1 hv
+      simp only [applyInstr, hx, hy, Option.bind_eq_bind, Option.bind_some,
+        Option.pure_def, Option.some.injEq] at run
+      subst t
+      exact bind _ (compareSpan_sound r.ptrOrder pred ty fx fy)
     case select c ty x y =>
       obtain ⟨_, hc, eq⟩ := fact
       obtain ⟨z, he, hz⟩ := operand h.1 hc

@@ -16,7 +16,11 @@ target=$(mktemp -d)
 usecases/musl/scripts/fetch-and-verify.sh "$target"
 ```
 
-The offline smoke runs the same checkers on ten freestanding functions.
+The offline smoke runs the same checkers on 13 freestanding functions
+in two translation units. Three callers import a byte reader or a byte
+writer. Reading before clearing closes access ordering. Clearing first
+leaves it open. The smoke also checks that the report rejects stale
+identities, missing call targets and extra credit for supporting bodies.
 It checks write exclusion for a byte-swapping read, access ordering for
 a population count between a load and a store, and the rejection of a
 read after a write.
@@ -278,6 +282,48 @@ These are separate searches over the same emitted SSA. The forward
 receipts include all 225 earlier step bounds plus 15 more. Compare
 `cutpoints.jsonl` by source unit and function. Counts overlap both
 within and across the tables.
+
+## Cross-function SSA replay
+
+The sweep runs `flow scc` twice on the same IR. The first pass checks
+write exclusion and step bounds. The second uses `--memory` to check
+defined stores and access ordering. To replay just these checks, run
+
+```sh
+.lake/build/bin/klean-solve flow scc --work-dir "$target/replay/ir" --json scc.json
+.lake/build/bin/klean-solve flow scc --memory --work-dir "$target/replay/ir" --json scc-memory.json
+```
+
+On the unmodified 1.2.5 build with Debian Clang 19.1.7, both passes
+covered the same 1,843 definitions in 1,317 C units. The graph had
+1,840 strongly connected components, including 21 recursive components.
+The table compares closed properties with the per-function search on
+this same snapshot. The older reference search below used an earlier
+version of the solver.
+
+| Property | Per-function | SCC | Both | SCC only | SCC roots with imports |
+|---|---:|---:|---:|---:|---:|
+| Read-only execution | 189 | 241 | 189 | 52 | 46 |
+| Step bound | 234 | 251 | 234 | 17 | 11 |
+| Defined shared stores | 18 | 21 | 18 | 3 | 2 |
+| No read after write | 30 | 32 | 30 | 2 | 2 |
+
+For example, `secure_getenv` imports `getenv` in the read-only proof.
+The access-order proofs for `dirname` and `wcstok` include calls to
+string readers. Five additional bodies support access-order proofs
+without earning coverage of their own. The search fragments differ
+even on leaves, which accounts for the six read-only additions without
+imports.
+
+In `summary.json`, `scc.properties` records each theorem, its counts,
+the overlap and the source file and function for each difference.
+The sweep matches every graph row to its IR path, module contents and
+definition header. Shared receipts must agree on the emitted definition
+digest. The per-function gap files still describe the local search.
+
+The SCC machine executes emitted SSA bodies with symbolic imports.
+Physical pointer binding and correspondence with linked code remain
+open. These counts do not contribute to `LinkedBinaryClosed`.
 
 ## Whole-build reference search
 

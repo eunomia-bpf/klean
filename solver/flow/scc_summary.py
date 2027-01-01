@@ -191,6 +191,11 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
                               prepare=prepare, table_imports=table_imports)
 
 
+def implementation_id(unit, module_digest, fn):
+    """Bind a call-graph row to its snapshot path, complete module and definition."""
+    return digest([unit, module_digest, fn["header"]])
+
+
 def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *, prepare=None,
                    table_imports=()):
     """Share a single parsed snapshot with clients that also need SSA bodies."""
@@ -235,7 +240,7 @@ def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *
             info = [(None, None, False)] * len(sites)
         for site, (_, sig, readonly) in zip(sites, info):
             site.update(signature=[layout, sig] if sig else None, readonly=readonly)
-        row = dict(unit=unit, name=name, implementation=digest([unit, module, fn["header"]]),
+        row = dict(unit=unit, name=name, implementation=implementation_id(unit, module, fn),
                    local=bool(re.match(r"define (?:private|internal) ", head)),
                    abi=[layout, abi] if abi else None, direct=sorted(direct), sites=sites)
         if prepare:

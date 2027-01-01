@@ -432,6 +432,18 @@ def privilege_case(site, text):
     body = re.sub(r"#[^\n]*", "", text).strip()
     if body == "cpuid":
         return cpuid_case(site)
+    if match := re.fullmatch(r"([ls])([gi]dt)q?\s+\$0", body):
+        load = match[1] == "l"
+        clobbers = site["clobbers"]
+        require(site["flags"] == ["sideeffect"] and site["signature"] == "void")
+        require(site["result"] is None and len(site["operands"]) == 1)
+        require(set(clobbers) <= {"memory", "flags", "cc", "dirflag", "fpsr"})
+        require(site["constraints"] == ("*m" if load else "=*m") +
+                "".join(",~{" + c + "}" for c in clobbers))
+        require(re.fullmatch(r"ptr (?:nonnull )?elementtype\([^)]+\) [@%]\S+", site["operands"][0]))
+        op = "load" if load else "store"
+        return Case("x86_64", f"{match[1]}{match[2]}q (%rsi)", f"(.{op} .{match[2]})",
+                    kind="descriptor")
     save = re.fullmatch(r"pushfq?(?:\s*;\s*|\s*\n\s*)popq?\s+\$0", body)
     invalidate = re.fullmatch(r"invlpg\s+\(\$0\)", body)
     port = port_case(site, body)
@@ -596,6 +608,9 @@ def project(site, reason):
     if not (site["callbr"] or site.get("successors")) and (special := privilege_case(site, text)):
         edge = dict(platform=special.kind, exception_delivery="external",
                     compiler_barrier="memory" in site["clobbers"])
+        if special.kind == "descriptor":
+            edge.update(platform=special.asm[:4], operand_bytes=10, access="external",
+                        memory_view="virtual", address_binding="external")
         if special.kind == "cpuid":
             edge.update(response="external", order="hwFence",
                         subleaf="operand" if len(site["operands"]) == 2 else "incoming_ecx")
@@ -709,6 +724,7 @@ def encode(case, mc):
 
 
 PRELUDE = """import Solver.Isa.Serialization
+import Solver.Isa.Descriptor
 import Klean.Isa.X86
 import Klean.Isa.Arm
 import Solver.Isa.Transfer
@@ -817,6 +833,41 @@ theorem {name} :
     let b := setAC a {value}
     (flags b)[18] = {value} ∧ b.isa.rip = 3 ∧ deliverable b = true := by decide +kernel
 """
+    if case.kind == "descriptor":
+        encoded = ", ".join(f"0x{b:02x}" for b in data)
+        table = case.asm[1:4]
+        check = (f"b.tables .{table} = ⟨0x1234, 0xffff800000001234⟩" if case.asm.startswith("l")
+                 else f"read b.core.isa.mem 0 = a.tables .{table}")
+        return f"""
+open Solver.Isa.Descriptor in
+theorem {name}Effect : Effect {case.op} [{encoded}] :=
+  effect _ (by decide +kernel)
+open Solver.Machine.Arch.X86 Solver.Machine.Arch.X86.Descriptor in
+theorem {name} :
+    let cpu := ((initial 0).writeMem .w 0 0x1234).writeMem .q 2 0xffff800000001234
+    let a : File := ⟨⟨cpu, .kernel, fun _ => 0, fun _ => 0, 512, true, []⟩,
+      fun k => if k = .idt then ⟨0xfff, 0x123456789⟩ else ⟨0x17, 0x2000⟩⟩
+    let b := ({case.op} : Transfer).finish a
+    {check} ∧ b.core.isa.rip = 3 ∧ b.core.shadow = false ∧ irqEnabled b.core = true :=
+  by decide +kernel
+"""
+    if case.kind == "cpuid":
+        encoded = ", ".join(f"0x{b:02x}" for b in data)
+        return f"""
+open Solver.Isa.Serialization in
+theorem {name}Effect : CpuidEffect [{encoded}] :=
+  cpuid_effect (by decide +kernel)
+open Solver.Machine.Arch.X86 Solver.Machine.Arch.X86.Cpuid in
+theorem {name} :
+    let cpu := ((initial 0).setReg .q .rax 0x100000001).setReg .q .rcx 0x200000003
+    let a : State := ⟨cpu, .kernel, fun _ => 0, fun _ => 0, 512, true, []⟩
+    let r : Reply := ⟨0xffffffff, 2, 3, 4⟩
+    let b := finish a r
+    request a = (1, 3) ∧
+    b.isa.regs.get .rax = 0xffffffff ∧ b.isa.regs.get .rbx = 2 ∧
+    b.isa.regs.get .rcx = 3 ∧ b.isa.regs.get .rdx = 4 ∧
+    b.isa.rip = 2 ∧ b.shadow = false ∧ irqEnabled b = true := by decide +kernel
+"""
     if case.kind == "portIO":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
         mnemonic, operands = case.asm.split(" ", 1)
@@ -894,8 +945,10 @@ theorem {name} :
 """
 
 
-MACHINE_LEMMAS = {"accessFlag": "Solver.Isa.access_effect",
-                  "cpuid": "Solver.Isa.Serialization.cpuid_effect",                  "saveFlags": "Solver.Isa.saveFlags_steps", "invlpg": "Solver.Isa.invalidate_step",
+MACHINE_LEMMAS = {"descriptor": "Solver.Isa.Descriptor.effect",
+                  "accessFlag": "Solver.Isa.access_effect",
+                  "cpuid": "Solver.Isa.Serialization.cpuid_effect",
+                  "saveFlags": "Solver.Isa.saveFlags_steps", "invlpg": "Solver.Isa.invalidate_step",
                   "swapgs": "Solver.Isa.swapgs_steps", "portIO": "Solver.Isa.port_effect"}
 
 
@@ -1151,7 +1204,7 @@ def debt_kind(site, reason):
     if re.search(r"\b(?:cli|sti|iretq?|pushfq?|popfq?|hlt|int3?|daifset|daifclr)\b", text):
         return "MissingInterruptSemantics"
     if reason in ("rdmsr", "wrmsr", "control-register") or re.search(
-            r"\b(?:stac|clac|invlpg|invpcid|swapgs|syscall|sysretq?|lidt|lgdt|wbinvd|"
+            r"\b(?:stac|clac|invlpg|invpcid|swapgs|syscall|sysretq?|[ls][ig]dtq?|wbinvd|"
             r"mrs|msr|eret)\b|%(?:cr|db|dr)\d+", text):
         return "MissingPrivilegeSemantics"
     return "IsaContractDebt"

@@ -96,6 +96,29 @@ class DischargeTest(unittest.TestCase):
             self.assertEqual(evidence[mapped[17]["instruction"]]["bytes"], "480fc8")
             self.assertEqual(evidence[mapped[18]["instruction"]]["word"], "0xdac00c20")
 
+    def test_descriptor_tables(self):
+        rows = extract("""call void asm sideeffect "lidt $0", "*m,~{memory}"(ptr elementtype([10 x i8]) %p)
+  call void asm sideeffect "lgdtq $0", "*m"(ptr elementtype([10 x i8]) %p)
+  call void asm sideeffect "sidt $0", "=*m"(ptr elementtype([10 x i8]) %p)
+  call void asm sideeffect "sgdt $0", "=*m"(ptr elementtype([10 x i8]) %p)""")
+        load, _, store, _ = rows
+        bad = [dict(load, text="lidt $0; nop"), dict(store, constraints="*m"),
+               dict(load, operands=["i64 0"]), dict(load, text="lidt $1"),
+               dict(store, text="sgdt $0; nop"), dict(load, flags=[]),
+               dict(load, triple="i386-unknown-linux-code16")]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows + bad), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+        self.assertEqual(report["counts"]["x86System"], 4)
+        self.assertEqual(report["MissingBinaryBinding"], len(index))
+        self.assertEqual(report["residual_debt"], {"MissingPrivilegeSemantics": len(bad)})
+        for row, expected in zip(index[:4], ("0f011e", "0f0116", "0f010e", "0f0106"), strict=True):
+            self.assertEqual(report["instructions"][row["instruction"]]["bytes"], expected)
+            self.assertEqual(row["cfg"][0]["compiler_barrier"], expected == "0f011e")
+
     def test_cpuid_registers_and_order(self):
         rows = extract("""%a = call { i32, i32, i32, i32 } asm sideeffect "cpuid", "={ax},={bx},={cx},={dx},0,2,~{memory}"(i32 %v, i32 1)
   %b = call i32 asm "cpuid", "={ax},{ax},~{ebx},~{ecx},~{edx}"(i32 0)

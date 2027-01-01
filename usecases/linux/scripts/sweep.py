@@ -22,6 +22,7 @@ import summary as flow_summary
 import dispatch
 import frames
 import instructions
+import linked_sites
 import ssa
 
 
@@ -51,14 +52,16 @@ def partition(src, build, manifest):
         units[unit] = group
     for group in groups.values():
         group.update(later=Counter(), later_debt=Counter(), locked_kinds={},
-                     issued=Counter(), locked_issued=Counter())
+                     issued=Counter(), locked_issued=Counter(), closed=Counter())
     return groups, units
 
 
-def ledger(work, extract, asm, units, lock):
+def ledger(work, extract, asm, units, lock, binary=None):
     sites = work / "sites.jsonl"
     if digest(sites) != asm["input_sha256"]:
         raise ValueError("assembly stream changed")
+    linked, pending = linked_sites.replay(work, binary) if binary else (None, set())
+    closed = Counter()
     totals, groups, kinds = Counter(), Counter(), Counter()
     prefix, after, locked = Counter(), set(), Counter()
     receipts, later_debt = Counter(), Counter()
@@ -90,6 +93,10 @@ def ledger(work, extract, asm, units, lock):
                 part = "after_first" if fn in after else "through_first"
                 issued[part] += 1
                 scope["issued"][part] += 1
+                if row["site_sha256"] in pending:
+                    pending.remove(row["site_sha256"])
+                    closed[part] += 1
+                    scope["closed"][part] += 1
                 if site["kind"].startswith("x86Lock"):
                     scope["locked_issued"][site["kind"]] += 1
             if fn not in after:
@@ -138,13 +145,16 @@ def ledger(work, extract, asm, units, lock):
             or sum(machine["barriers"].values()) != totals["emptyMemoryClobber"]
             or any(asm["coverage"][k] != n for k, n in tiers.items())):
         raise ValueError("inconsistent instruction replay")
-    return dict(property=asm["coverage"]["property"], unit="inline assembly site",
+    if pending:
+        raise ValueError("linked receipt without a direct machine proof")
+    tiers["ClosedForProperty"] = closed.total()
+    return dict(property=asm["coverage"]["property"], unit="inline assembly site", linked=linked,
                 tiers=tiers, machine=machine,
                 through_first_callbr_counts=prefix,
                 after_first_callbr_counts=totals - prefix,
                 sites=total, through_first_callbr=prefix.total(), after_first_callbr=total-prefix.total(),
-                counts=asm["counts"], primary_debt=groups, MissingBinaryBinding=total,
-                callbr_partition=callbr_partition(totals, totals - prefix, later_debt, issued),
+                counts=asm["counts"], primary_debt=groups, MissingBinaryBinding=total-closed.total(),
+                callbr_partition=callbr_partition(totals, totals - prefix, later_debt, issued, closed),
                 locked_templates=locked.total(), locked_by_category=locked,
                 certificates=len(receipts))
 
@@ -238,21 +248,22 @@ def coverage(work, extract, cold, warm, units, verified, framed):
                 ConditionallyMachineVerified=len(verified) + len(framed))
 
 
-def callbr_partition(sites, later, debt, issued):
+def callbr_partition(sites, later, debt, issued, closed):
     """Account for the omitted suffix with the same receipt rule as the full stream."""
     if not later <= sites or debt.total() != later["PrivAsmTCB"]:
         raise ValueError("inconsistent post-callbr assembly counts")
 
-    return dict(through_first=assembly_tiers(sites - later, issued["through_first"]),
-                after_first=assembly_tiers(later, issued["after_first"]), after_first_debt=debt)
+    return dict(through_first=assembly_tiers(sites - later, issued["through_first"], closed["through_first"]),
+                after_first=assembly_tiers(later, issued["after_first"], closed["after_first"]),
+                after_first_debt=debt)
 
 
-def assembly_tiers(counts, conditional):
+def assembly_tiers(counts, conditional, closed=0):
     total = counts.total()
     local = total - counts["PrivAsmTCB"]
-    if not 0 <= conditional <= local <= total:
+    if not 0 <= closed <= conditional <= local <= total:
         raise ValueError("inconsistent assembly tiers")
-    return dict(local_tiers(total, local), ConditionallyMachineVerified=conditional)
+    return dict(local_tiers(total, local), ConditionallyMachineVerified=conditional, ClosedForProperty=closed)
 
 
 def locked_tiers(counts, conditional):
@@ -308,17 +319,17 @@ def scoped_tiers(groups, extract):
             raise ValueError(f"inconsistent assembly debt in {name}")
         results[name] = dict(units=data["units"], statuses=funcs,
                              dispatch=dispatch.tiers(funcs.total(), data.get("dispatch", Counter())),
-                             primary_debt=data["debt"], MissingBinaryBinding=sites.total(),
+                             primary_debt=data["debt"], MissingBinaryBinding=sites.total()-data["closed"].total(),
                              memory_clobbers_by_category=data["clobbers"],
                              locked_by_category=data["locked"],
                              locked_kinds=data["locked_kinds"],
                              locked_issued=data["locked_issued"],
                              framed=data.get("framed", 0),
                              functions=local_tiers(funcs.total(), funcs["candidate"] + data.get("framed", 0)),
-                             assembly=assembly_tiers(sites, data["issued"].total()))
+                             assembly=assembly_tiers(sites, data["issued"].total(), data["closed"].total()))
         results[name]["functions"]["ConditionallyMachineVerified"] = data.get("verified", 0) + data.get("framed", 0)
         results[name]["callbr_partition"] = callbr_partition(
-            sites, data["later"], data["later_debt"], data["issued"])
+            sites, data["later"], data["later_debt"], data["issued"], data["closed"])
     if sum(g["units"] for g in results.values()) != extract["tus_parsed"]:
         raise ValueError("incomplete compilation unit partition")
     return results
@@ -431,7 +442,7 @@ def main():
                                     residual=["binaryBinding", "softwareContract"]),
                   flow_cold=runs[0], flow_warm=runs[1],
                   atomic_ops=extract["atomic_ops"], atomic_opcodes=atomic_counts(extract),
-                  assembly=ledger(work, extract, asm, units, args.lock.resolve()),
+                  assembly=ledger(work, extract, asm, units, args.lock.resolve(), binary if linked else None),
                   scopes=scoped_tiers(groups, extract),
                   elapsed_seconds=round(time.monotonic() - started, 2),
                   sites_sha256=asm["input_sha256"])
@@ -455,6 +466,8 @@ def main():
                 raise ValueError(f"subsystem totals disagree for {key} {tier}")
         report[key] = prop
     report["ir"] = check_snapshot(work, original, extract)
+    if linked and report["assembly"]["linked"]["elf_sha256"] != linked["elf_sha256"]:
+        raise ValueError("inline replay used a different executable")
     check_partitions(report)
     check_locked(report, extract)
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")

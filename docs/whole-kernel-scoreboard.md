@@ -21,6 +21,7 @@ inline assembly inventories.
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
+| [Interruptible flag capture](../solver/Solver/Machine/Interrupt/Save.lean), linked PUSHFQ addresses | 283 | 264 | 264 | 264 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,774 | 2,774 | 2,774 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
@@ -41,6 +42,41 @@ inline assembly inventories.
   of one machine, with residual assumptions in its premises.
 - **ClosedForProperty** requires transitive implementation, hardware and
   artifact obligations to be settled for the named property.
+
+### Linked flag capture across nested interrupt gates
+
+The minimal image below has 283 distinct proposed one-byte PUSHFQ addresses.
+The [replay](../solver/isa/shadow.py) closed 264 adjacent PUSHFQ and
+64-bit register POP pairs across 11 destination registers. Fourteen proposals
+lacked a complete file-backed executable window. Five others had a different
+successor. The pairs occur in 233 function ranges. This count gives no
+whole-function, source-site or preemption credit.
+
+[Save.verified](../solver/Solver/Machine/Interrupt/Save.lean) checks the ELF64
+headers, executable mapping, address and both instructions against the file.
+The POP destination comes from the decoded bytes. Starting at PUSHFQ on a
+live CPU with an empty local service stack, every finite controller and
+memory-system trace that ends with the stack empty admits the decoded POP.
+It captures the original saved flags including IF, restores RSP and leaves
+the pushed bytes in local stack memory. IF controls maskable admission
+again after POP retires. The proof covers arbitrary nesting and remote
+controller activity, including pending requests. It also applies after
+admissible relocations disjoint from the pair.
+
+The interval uses architectural gate entry and return with abstract frames.
+Memory steps must preserve the POP bytes. The ISA stack is separate from
+physical memory. Handler instructions, stack faults, translation, scheduling,
+runtime text replacement and boot reachability are outside this property.
+
+The whole-build report records `linked_save`. To reproduce this row alone
+after building, use a fresh output directory.
+
+```sh
+.lake/build/bin/klean-solve linked --save-flags "$BUILD/vmlinux" --work-dir "$WORK/flags"
+```
+
+The SHA-256 of `save.jsonl` is
+`e19bcd493f20f59c491441fb740b1adeb5f857dce5c418a90fdd6d618c9e5bc5`.
 
 ### Linked executable memory preservation
 

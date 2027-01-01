@@ -40,6 +40,8 @@ def main():
             "nested": "call read; ret",
             "flags": "cli; incq %gs:8(%rip); sti; popq %rax; sti; jmp read",
             "special": "cli; hlt; sti; rep movsb; cli; syscall",
+            "capture": "pushfq; popq %rax; pushfq; popq %r13; ret",
+            "invalid_capture": "pushfq; popq %rsp; pushfq; popw %ax; pushfq; popq (%rdi); ret",
             "unfinished": "xorl %eax, %eax",
         }
         source.write_text(".text\n.globl read\n" + "".join(
@@ -92,6 +94,13 @@ def main():
             ("alias_read", "read"): "return", ("transfer",): "direct_jump",
             ("select_value",): "return", ("split_path",): "conditional_graph",
             ("back_edge",): "conditional_graph"}
+        flags = work / "flags"
+        summary = json.loads(subprocess.check_output(
+            [SOLVE, "linked", "--save-flags", elf, "--work-dir", flags], cwd=ROOT, text=True))
+        assert summary["tiers"]["Extracted"] == 5 and summary["tiers"]["ClosedForProperty"] == 2
+        assert summary["open_windows"] == {"successor": 3}
+        captures = [json.loads(line) for line in (flags / "save.jsonl").read_text().splitlines()]
+        assert [(r["bytes"], r["register_index"]) for r in captures] == [("9c58", 0), ("9c415d", 13)]
         report = json.loads(result)["ports"]
         assert report["layout_checked"] and set(report["tiers"].values()) == {len(expected)}
         ports = [json.loads(line) for line in (out / "ports.jsonl").read_text().splitlines()]

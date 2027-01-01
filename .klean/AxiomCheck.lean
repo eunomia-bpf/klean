@@ -15,6 +15,7 @@ import Solver.Certificate.Footprint
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
 import Solver.Machine.Interrupt.Shadow
+import Solver.Machine.Interrupt.Save
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
 import Solver.Machine.Memory.Progress
@@ -1308,6 +1309,13 @@ open Lean
     ``Solver.Binary.Artifact.File.parsed,
     ``Solver.Binary.Artifact.fetch_slice,
     ``Solver.Binary.Artifact.linked,
+    ``Solver.Machine.Interrupt.Save.interval_step,
+    ``Solver.Machine.Interrupt.Save.capture,
+    ``Solver.Machine.Interrupt.Save.reconstruct,
+    ``Solver.Machine.Interrupt.Save.satisfied,
+    ``Solver.Machine.Interrupt.Save.destination_sound,
+    ``Solver.Machine.Interrupt.Save.fetch_patched,
+    ``Solver.Machine.Interrupt.Save.verified,
     ``Solver.Certificate.LinkedFlow.scalar_frame,
     ``Solver.Certificate.LinkedFlow.advance,
     ``Solver.Certificate.LinkedFlow.progress,

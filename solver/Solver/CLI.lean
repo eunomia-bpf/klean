@@ -17,6 +17,7 @@ def usage : String :=
     "  asm --linked ELF --json FILE [--load-bias N] [--ssa-dir IR]   Check x86-64 control flow and pair memory effects",
     "  linked --shadow ELF --work-dir DIR   Check interrupt admission around x86-64 IF updates",
     "  linked ELF --work-dir DIR   Replay sequential write exclusion on linked x86-64 ranges",
+    "  linked --save-flags ELF --work-dir DIR   Verify interruptible x86-64 flag captures",
     "  equiv [args...]        Replay structural relational and Flow certificates (solver/llvm/equiv.py)",
     "  conformance [out.json] Emit verified conformance test vectors"
   ]
@@ -60,6 +61,8 @@ def run (cwd : System.FilePath) (args : List String) : IO UInt32 := do
       runPython root ("solver" / "isa" / "discharge.py") rest
   | "linked" :: "--shadow" :: rest =>
       runPython root ("solver" / "isa" / "shadow.py") rest
+  | "linked" :: "--save-flags" :: rest =>
+      runPython root ("solver" / "isa" / "shadow.py") ("--save-flags" :: rest)
   | "linked" :: rest =>
       runPython root ("solver" / "isa" / "linked.py") rest
   | "equiv" :: rest =>

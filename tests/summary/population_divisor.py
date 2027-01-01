@@ -21,7 +21,7 @@ def main():
         ins = dict(op="call", callee="llvm.ctpop.i16", args=[value])
         return rp.evaluate(ins, {"%x": span}, None, None, None, {})
 
-    assert count(rp.Span(0x8001, 0x80fe)) == rp.Span(1, 9)
+    assert count(rp.Span(0x8001, 0x80ff)) == rp.Span(1, 9)
     assert count(rp.Span(0, 254)) == rp.Span(0, 8)
     assert count(rp.WORD, "65535") == rp.Span(16, 16)
     assert count(rp.WORD, "poison") is None
@@ -44,8 +44,8 @@ def main():
         chunks.append(defs + f"theorem cert_{index} : Reduced.checkTable [{', '.join(refs)}] "
                       "= false := by decide +kernel\n")
 
-    # Dropping the lower bound of one, or the upper bound of nine,
-    # loses a possible count and rejects the table.
+    # Allowing zero loses caller safety. An upper bound of eight
+    # excludes the nine set bits of 0x80ff.
     reject(functions, {**selected, dep: replace(selected[dep], post=rp.Span(0, 9))})
     reject(functions, {**selected, dep: replace(selected[dep], post=rp.Span(1, 8))})
 

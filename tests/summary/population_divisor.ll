@@ -3,7 +3,7 @@ target datalayout = "e-p:64:64"
 declare i16 @llvm.ctpop.i16(i16)
 
 ; The mask clears the low bit and the OR forces the top bit and the
-; low bit, so the value spans 0x8001..0x80fe. The interval transfer
+; low bit, so the value spans 0x8001..0x80ff. The interval transfer
 ; supports a lower bound of one forced bit and an upper bound of
 ; nine, so the count is in [1,9].
 define internal i16 @count_forced_bits(i16 %x) {

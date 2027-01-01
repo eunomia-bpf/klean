@@ -1,6 +1,7 @@
 import Solver.Isa.Jit.Elf
 import Solver.Isa.Jit.Literal
 import Solver.Binary.BlockLift
+import Solver.Certificate.LinkedStep
 
 /-! A sequential x86-64 invocation, from a linked virtual address through
 the first return or direct jump. Instruction lengths are proposals. Each
@@ -27,6 +28,9 @@ inductive Action where
   | scan (backward wide : Bool) (dst : GPR) (src : Operand)
   | swap (wide : Bool) (dst : GPR)
   | widen (k : CextKind)
+  | multiply (wide : Bool) (dst : GPR) (src : Operand) (imm : Option Val)
+  | rotate (k : RotKind) (z : Size) (dst : GPR) (amt : BitVec 8)
+  | nop (src : Option Operand)
   | exit
   | jump (disp : Val)
 
@@ -46,6 +50,9 @@ def Action.op : Action → Op
   | .scan back w d src => .bitcnt (if back then .bsr else .bsf) (X64.width w) d src
   | .swap w d => .bswap (X64.width w) d
   | .widen k => .cext k
+  | .multiply w d x imm => .imulr (X64.width w) d x imm
+  | .rotate k z d n => .rot k z (.reg d) (.imm8 n)
+  | .nop x => .nop x
   | .exit => X64.operation .exit
   | .jump d => .jmp (.rel d)
 
@@ -76,6 +83,10 @@ def classify : Op → Option Action
   | .bitcnt .bsr z d x => some (.scan true (z == .q) d x)
   | .bswap z d => some (.swap (z == .q) d)
   | .cext k => some (.widen k)
+  | .imulr .d d x imm => some (.multiply false d x imm)
+  | .imulr .q d x imm => some (.multiply true d x imm)
+  | .rot k z (.reg d false) (.imm8 n) => some (.rotate k z d n)
+  | .nop x => some (.nop x)
   | .ret => some .exit
   | .jmp (.rel d) => some (.jump d)
   | _ => none
@@ -127,6 +138,19 @@ theorem Action.frame (a : Action) (n : Nat) (s : Cpu) (live : s.stopped = false)
     obtain ⟨mem, next⟩ := scan_frame (if back then .bsr else .bsf) (by cases back <;> simp)
       (X64.width w) (by cases w <;> simp [X64.width]) d src n s live legal
     exact ⟨mem, fun _ => next⟩
+  have scalar (d : GPR) (i : Solver.Certificate.LinkedFlow.Scalar)
+      (same : a.op = i.op d) (valid : i.valid = true) :
+      (a.run n s).mem = s.mem ∧ (a.terminal = false →
+        (a.run n s).rip = s.rip + BitVec.ofNat 64 n ∧ (a.run n s).stopped = false) := by
+    have h := Solver.Certificate.LinkedFlow.scalar_frame d i n s live (same ▸ legal) valid
+    rw [run, same]
+    exact ⟨h.1, fun _ => ⟨h.2.1, h.2.2.1⟩⟩
+  by_cases shared : (∃ w d src imm, a = .multiply w d src imm) ∨
+      (∃ k z d amt, a = .rotate k z d amt) ∨ ∃ src, a = .nop src
+  · rcases shared with ⟨w, d, src, imm, rfl⟩ | ⟨k, z, d, amt, rfl⟩ | ⟨src, rfl⟩
+    · exact scalar d (.multiply (X64.width w) src imm) rfl (by cases w <;> rfl)
+    · exact scalar d (.rotate k z amt) rfl rfl
+    · exact scalar .rax (.nop src) rfl rfl
   simp only [run, X86.step, live, legal, Bool.false_eq_true, ite_false]
   cases a with
   | landing => exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
@@ -149,6 +173,9 @@ theorem Action.frame (a : Action) (n : Nat) (s : Cpu) (live : s.stopped = false)
   | exit =>
     simp only [op, X64.operation, terminal, Bool.true_eq_false, false_implies, and_true]
     split <;> cases h : s.ms <;> simp [Cpu.halt, h]
+  | multiply w d src imm => exact (shared (.inl ⟨w, d, src, imm, rfl⟩)).elim
+  | rotate k z d amt => exact (shared (.inr (.inl ⟨k, z, d, amt, rfl⟩))).elim
+  | nop src => exact (shared (.inr (.inr ⟨src, rfl⟩))).elim
   | jump d =>
     simp only [op, Cpu.setRipChecked, terminal, Bool.true_eq_false, false_implies, and_true]
     split <;> cases h : s.ms <;> simp [Cpu.halt, h]

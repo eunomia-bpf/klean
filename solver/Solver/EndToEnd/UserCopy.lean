@@ -264,14 +264,8 @@ def Protected (q : Request) (n base len : Nat) : Prop :=
 theorem preserved {q : Request} {n : Nat} {m : PhysicalMemory} {r : Result}
     (ok : Exact q m n r) {base len : Nat} (prot : Protected q n base len) :
     fetch r.ram base len = fetch m base len := by
-  have bound := ok.bound
-  induction len generalizing base with
-  | zero => rfl
-  | succ len ih =>
-    rw [fetch, fetch, ok.frame (UInt64.ofNat base) (fun j hj => prot j (by omega) 0 (by omega))]
-    exact congrArg (_ :: ·) (ih fun j hj k hk => by
-      rw [show base+1+k = base+(k+1) by omega]
-      exact prot j hj (k+1) (by omega))
+  exact fetch_congr fun k hk => ok.frame _ fun j hj =>
+    prot j (Nat.lt_of_lt_of_le hj ok.bound) k hk
 
 /-- Check the loaded instruction and the exception record again in the
 post-copy RAM. The two ranges must not be writable through the destination.

@@ -33,10 +33,11 @@ jump to the loop still reaches the same entry. A store on one branch,
 a clobbered return slot pointer, a store after a call and an indirect
 jump stay open. A relocation into code fails replay.
 A duplicate source definition prevents pairing. A second fixture checks
-a negative integer return, a direct tail jump and a system entry in both
-ELF formats. Mutating the syscall immediate changes the verified number
+a negative integer return, a direct tail jump and two system entries in
+both ELF formats. One wrapper ties its second input to the output. Changing
+the syscall number to the first argument keeps the binary observation
 and removes its SSA match. A store or unknown accumulator input blocks
-that proof.
+the binary proof.
 
 The full command checks the archive before unpacking, configures an
 out-of-tree build with `CC=clang CFLAGS="-g -fno-discard-value-names"` and
@@ -171,9 +172,13 @@ The final instruction determines the observation.
 
 - For `SYSCALL`, the event and RAX carry the verified number. With
   EFER.SCE enabled, execution enters kernel mode at LSTAR, RCX holds
-  the rebased continuation and RSP is unchanged. The SSA check selects
-  the entry-block inline statement by index and evaluates its fixed
-  accumulator input for arbitrary register contents.
+  the rebased continuation and RSP is unchanged. The `pairedNumber`
+  proof checks the ordered constraints of the supplied assembly site
+  and its entry-block call. It selects the unique
+  i64 input fixed or tied to RAX, and evaluates that literal for every
+  SSA register state. The linked trace reaches a state where RAX has
+  that value and the machine fetches `0f 05` at RIP from physical memory.
+  The following step applies the architectural syscall transition.
 - For a near return with a canonical saved address, the machine pops
   that address and returns a constant in RAX. A paired literal return
   evaluates to the same low bits at the LLVM integer width.
@@ -187,6 +192,12 @@ equivalence, reachability of the SSA site, execution after a transfer
 and handler behavior remain open. The separate inline-assembly ledger
 below measures full site contracts and receives no credit for a number
 match alone.
+
+The zero-based `boundary.ssa.number_operand` identifies the checked
+input in each such receipt. The weaker `pairedEntry` can still
+report the original first-input observation for layouts outside this
+subset. It carries no `number_operand`. Both are counted once under
+`boundary.paired.syscall`.
 
 `linked.json` stores the original frame counts under `tiers` and the
 three first-transfer counts under `boundary`. The `frame` section

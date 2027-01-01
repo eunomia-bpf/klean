@@ -15,6 +15,12 @@ import Solver.EndToEnd.RelyGuarantee
 import Solver.EndToEnd.Boot
 import Solver.EndToEnd.CallResource
 import Solver.Flow
+import Solver.EndToEnd.SSA
+import Solver.EndToEnd.Instruction
+import Solver.EndToEnd.ReadOnly
+import Solver.EndToEnd.StepBound
+import Solver.EndToEnd.DefinedStores
+import Solver.EndToEnd.AccessOrder
 import Solver.EndToEnd.Flow
 import Solver.EndToEnd.Dispatch
 import Solver.FlowCheck
@@ -257,6 +263,23 @@ open Lean
     ``Solver.Core.View.sound_reachable,
     ``Solver.Core.View.sound_certificate,
     ``Solver.Core.View.frameLift_sound,
+    ``Solver.EndToEnd.SSA.frame,
+    ``Solver.EndToEnd.SSA.jump,
+    ``Solver.EndToEnd.Instruction.verified,
+    ``Solver.EndToEnd.Instruction.replay,
+    ``Solver.EndToEnd.Instruction.Verified.discharge,
+    ``Solver.EndToEnd.ReadOnly.verified,
+    ``Solver.EndToEnd.ReadOnly.Verified.discharge,
+    ``Solver.EndToEnd.StepBound.erasure,
+    ``Solver.EndToEnd.StepBound.counted_iff,
+    ``Solver.EndToEnd.StepBound.verified,
+    ``Solver.EndToEnd.StepBound.Verified.satisfied,
+    ``Solver.EndToEnd.StepBound.Verified.bound,
+    ``Solver.EndToEnd.StepBound.Verified.discharge,
+    ``Solver.EndToEnd.DefinedStores.verified,
+    ``Solver.EndToEnd.DefinedStores.Verified.discharge,
+    ``Solver.EndToEnd.AccessOrder.verified,
+    ``Solver.EndToEnd.AccessOrder.Verified.discharge,
     ``Solver.EndToEnd.Flow.verified,
     ``Solver.EndToEnd.Flow.Verified.discharge,
     ``Solver.EndToEnd.Dispatch.verified,

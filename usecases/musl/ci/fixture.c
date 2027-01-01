@@ -27,6 +27,22 @@ void copy_byte(unsigned char *dst, const unsigned char *src)
     *dst = *src;
 }
 
+unsigned read_swapped(const unsigned *p)
+{
+    return __builtin_bswap32(*p);
+}
+
+void store_count(unsigned *dst, const unsigned *src)
+{
+    *dst = __builtin_popcount(*src);
+}
+
+unsigned read_after_write(volatile unsigned *dst, const volatile unsigned *src, unsigned x)
+{
+    *dst = __builtin_bswap32(x);
+    return *src;
+}
+
 long service(long number)
 {
     long result;

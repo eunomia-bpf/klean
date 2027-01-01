@@ -100,7 +100,8 @@ def blocker(fn, key, plans):
     if key in plans:
         return "SSA emission"
     if key in ("defined_stores", "access_order"):
-        ops = {ins["op"] for _, _, ins in extract.instructions(fn)}
+        ops = {ins["op"] for _, _, ins in extract.instructions(fn)
+               if key == "defined_stores" or not ssa.intrinsic(ins)}
         if ops & {"call", "call_asm", "callbr", "invoke", "extram"}:
             return "call or external effect"
         if "store" not in ops:
@@ -116,6 +117,8 @@ def blocker(fn, key, plans):
     for _, _, ins in extract.instructions(fn):
         op = ins["op"]
         if op == "call":
+            if ssa.intrinsic(ins):
+                continue
             return "call " + (ins["callee"] or "<indirect>")
         if op == "call_asm":
             return "asm " + extract.asm_text(ins["site"])
@@ -179,7 +182,11 @@ def linked(work, build, lock, artifact, commands):
     entries = report.pop("entries")
     if (report["sha256"] != whole.digest(artifact)
             or len({r["address"] for r in entries}) != report["tiers"]["Extracted"]
-            or sum("ssa" in r and r.get("residual") == [] for r in entries) != report["paired_read_only"]
+            or sum("ssa" in r and r.get("residual") == [] and not r.get("stack_pushes")
+                   for r in entries) != report["paired_read_only"]
+            or sum("rank" in r for r in entries) != report["bounded_leaves"]
+            or sum(bool(r.get("stack_pushes")) for r in entries) != report["stack_graphs"]
+            or report["read_only"] + report["stack_graphs"] != report["LinkedBinaryClosed"]
             or sum(r.get("residual") == [] for r in entries) != report["LinkedBinaryClosed"]):
         raise ValueError("inconsistent linked receipts")
     # Object symbols provide provenance only. The proof starts at the

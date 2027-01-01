@@ -23,6 +23,15 @@ def main():
             "ports": "; ".join(transfers),
             "read": "endbr64; movq 8(%rdi), %rax; addq $1, %rax; ret",
             "transfer": "leaq 8(%rdi), %rsi; jmp read",
+            "select_value": ("movzbl 8(%rdi,%r12,2), %eax; shrl $2, %eax; "
+                             "cmpq $0, (%rsi); cmovne %edx, %eax; sete %cl; ret"),
+            "split_path": "testq %rdi, %rdi; je 1f; movslq (%rdi), %rax; ret; 1: xor %eax,%eax; ret",
+            "back_edge": "1: dec %ecx; jne 1b; ret",
+            "branch_store": "test %ecx,%ecx; je 1f; movl $1, (%rsi); 1: ret",
+            "mid_instruction": "je 1f+1; 1: movl $1,%eax; ret",
+            "outside": "jne read; ret",
+            "byte_store": "sete (%rdi); ret",
+            "shift_store": "shrl $1, (%rsi); ret",
             "write": "movq %rax, 8(%rdi); ret",
             "early": "ret; ret",
             "nested": "call read; ret",
@@ -37,10 +46,12 @@ def main():
         result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                          cwd=ROOT, text=True)
         totals = json.loads(result)["tiers"]
-        assert totals["Extracted"] == len(cases) and totals["ClosedForProperty"] == 2
+        assert totals["Extracted"] == len(cases) and totals["ClosedForProperty"] == 5
         rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
-        assert {row["exit"]: row["symbols"] for row in rows} == {
-            "return": ["alias_read", "read"], "direct_jump": ["transfer"]}
+        assert {tuple(row["symbols"]): row["exit"] for row in rows} == {
+            ("alias_read", "read"): "return", ("transfer",): "direct_jump",
+            ("select_value",): "return", ("split_path",): "conditional_graph",
+            ("back_edge",): "conditional_graph"}
         report = json.loads(result)["ports"]
         assert report["layout_checked"] and set(report["tiers"].values()) == {len(expected)}
         ports = [json.loads(line) for line in (out / "ports.jsonl").read_text().splitlines()]
@@ -56,7 +67,7 @@ def main():
         elf.write_bytes(image.replace(load, bytes.fromhex("48894708")))
         changed = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "changed"],
                                           cwd=ROOT, text=True)
-        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 1
+        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
 
 

@@ -45,6 +45,58 @@ alias_slot:
     mov 8(%rdi), %rax
     ret
 .size read_slot, .-read_slot
+
+.type scan,@function
+scan:
+    test %esi, %esi
+    je .Ldone
+.Lnext:
+    movzbl (%rdi), %eax
+    inc %rdi
+    dec %esi
+    jne .Lnext
+.Ldone:
+    ret
+.size scan, .-scan
+.type tail_scan,@function
+tail_scan:
+    jmp scan
+.size tail_scan, .-tail_scan
+.type call_scan,@function
+call_scan:
+    push %rbx
+    call scan
+    pop %rbx
+    ret
+.size call_scan, .-call_scan
+
+.type bad_branch,@function
+bad_branch:
+    test %eax, %eax
+    je .Lwrite
+    ret
+.Lwrite:
+    mov %eax, (%rdi)
+    ret
+.size bad_branch, .-bad_branch
+.type bad_return,@function
+bad_return:
+    call .Lclobber
+    ret
+.Lclobber:
+    mov %rdi, %rsp
+    ret
+.size bad_return, .-bad_return
+.type bad_continuation,@function
+bad_continuation:
+    call scan
+    mov %eax, (%rdi)
+    ret
+.size bad_continuation, .-bad_continuation
+.type unknown_target,@function
+unknown_target:
+    jmp *%rax
+.size unknown_target, .-unknown_target
 .fill 16,1,0x90
 .data
 .quad read_slot
@@ -54,7 +106,9 @@ alias_slot:
     snapshot = root / "ir"
     snapshot.mkdir()
     source = root / "read.c"
-    source.write_text("long read_slot(long *p) { return p[1]; }\n")
+    source.write_text("long read_slot(long *p) { return p[1]; }\n"
+                      "unsigned scan(unsigned char *p, unsigned n) {\n"
+                      "  unsigned x = 0; while (n--) x = *p++; return x; }\n")
     subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2",
                     "-S", "-emit-llvm", source, "-o", snapshot / "read.ll"], check=True)
 
@@ -70,16 +124,25 @@ alias_slot:
         subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", mode,
                         "-Wl,-Bsymbolic,-e,read_slot", src, "-o", image], check=True)
         result = replay(bias)
-        assert result["LinkedBinaryClosed"] == 1
-        leaf, = result["entries"]
+        assert result["LinkedBinaryClosed"] == 4
+        assert result["bounded_leaves"] == 1 and result["read_only"] == 3
+        assert result["stack_graphs"] == 1
+        closed = {r["symbols"][0]: r for r in result["entries"] if r.get("residual") == []}
+        assert set(closed) == {"alias_slot", "scan", "tail_scan", "call_scan"}
+        leaf = closed["alias_slot"]
+        assert not closed["scan"]["stack_pushes"]
+        assert closed["call_scan"]["stack_pushes"] and "ssa" not in closed["call_scan"]
+        assert any(r["nested"] and r["pc"] == closed["scan"]["runtime_pc"]
+                   for r in closed["call_scan"]["graph"])
+        assert closed["scan"]["ssa"]["theorem"].endswith(".flowPaired")
         assert leaf["runtime_pc"] == leaf["address"] + bias and leaf["rank"] == 2
         assert leaf["symbols"] == ["alias_slot", "read_slot"]
         if not bias:
-            assert result["paired_read_only"] == 1 and leaf["ssa"]["unit"] == "read.ll"
+            assert result["paired_read_only"] == 2 and leaf["ssa"]["unit"] == "read.ll"
             # A second source definition makes name-based attribution ambiguous.
             (snapshot / "other.ll").write_text("define void @read_slot() {\nentry:\n  ret void\n}\n")
         else:
-            assert result["paired_read_only"] == 0 and "ssa" not in leaf
+            assert result["paired_read_only"] == 1 and "ssa" not in leaf
         raw = image.read_bytes()
         if bias:
             assert result["relocations"]["relative"] == 1
@@ -95,7 +158,13 @@ alias_slot:
         assert raw.count(body) == 1
         # Reverse the MOV direction, preserving the symbol and extent.
         image.write_bytes(raw.replace(body, body.replace(b"\x8b", b"\x89")))
-        assert replay(bias)["LinkedBinaryClosed"] == 0
+        assert replay(bias)["LinkedBinaryClosed"] == 3
+        # Changing the loop load to a store invalidates all three graphs,
+        # even when the transfer and caller instructions stay unchanged.
+        load = bytes.fromhex("0fb607")
+        assert raw.count(load) == 1
+        image.write_bytes(raw.replace(load, bytes.fromhex("880790")))
+        assert replay(bias)["LinkedBinaryClosed"] == 1
 
 
 def main():
@@ -117,30 +186,46 @@ def main():
 "arg:0" = [1, 0, 1]
 ''')
         result = run(build, work, build / "lock", pack)
-        assert result["functions"] == 7
-        assert result["cutpoints"]["StepBound"]["ClosedForProperty"] == 3
-        assert result["cutpoints"]["AccessOrder"]["ClosedForProperty"] == 1
+        assert result["functions"] == 10
+        assert result["cutpoints"]["StepBound"]["ClosedForProperty"] == 6
+        assert result["cutpoints"]["AccessOrder"]["ClosedForProperty"] == 2
+        ordered = {r["name"] for r in rows(work / "cutpoints.jsonl") if "AccessOrder" in r["plans"]}
+        assert ordered == {"copy_byte", "store_count"}
         statuses = {row["name"]: row["status"] for row in rows(work / "graph.jsonl")}
         assert statuses["paired"] == "candidate"
         assert statuses["missing_release"] == "exit-conflict"
         assert result["flow"]["active"]["functions"] == 1
         assert result["flow"]["tiers"]["ClosedForProperty"] == 0
         assert result["bounds"]["tiers"]["LocallyCertified"] == 2
-        assert result["ssa"]["read_only"]["tiers"]["ClosedForProperty"] == 1
+        assert result["ssa"]["read_only"]["tiers"]["ClosedForProperty"] == 2
         assert result["ssa"]["defined_stores"]["tiers"]["ClosedForProperty"] == 1
         assert result["ssa"]["defined_stores"]["gaps"]["residual softwareContract"] == 1
-        assert result["ssa"]["access_order"]["tiers"]["ClosedForProperty"] == 1
+        assert result["ssa"]["access_order"]["tiers"]["ClosedForProperty"] == 2
+        limits = {r["name"]: r["limit"] for r in rows(work / "step-bounds.jsonl")}
+        assert limits["read_swapped"] == 3 and limits["store_count"] == 4
+        assert "paired" not in limits
         for key, prop in result["ssa"].items():
             stem = key.replace("_", "-")
-            gaps = {r["name"] for r in rows(work / f"{stem}-gaps.jsonl")}
+            gaps = {r["name"]: r["reason"] for r in rows(work / f"{stem}-gaps.jsonl")}
             closed = {r["name"] for r in rows(work / f"{stem}.jsonl") if not r["residual"]}
-            assert gaps == statuses.keys() - closed
+            assert gaps.keys() == statuses.keys() - closed
             assert sum(prop["gaps"].values()) == len(gaps)
+            if key == "read_only":
+                assert closed == {"read_byte", "read_swapped"}
+            if key == "access_order":
+                assert closed == {"copy_byte", "store_count"}
+                assert gaps["read_after_write"] == "access order or control flow"
+            if key == "defined_stores":
+                assert gaps["store_count"] == "call or external effect"
         asm = result["assembly"]
         assert asm["sites"] == asm["MissingBinaryBinding"] == 2
-        assert asm["contracts"]["syscall"].total() == 1
-        assert not asm["contracts"]["syscall"]["interface_mismatch"]
-        assert asm["tiers"]["LocallyCertified"] >= 1
+        assert asm["contracts"]["syscall"] == {"x86System": 1}
+        syscall, = (edge for row in rows(work / "asm-index.jsonl") for edge in row.get("cfg", [])
+                    if edge.get("platform") == "syscall")
+        assert syscall["number_operand"] == 0 and syscall["number_certificate"]
+        assert syscall["register_binding"] == syscall["handler"] == syscall["return_path"] == "external"
+        assert asm["tiers"]["LocallyCertified"] == 2
+        assert asm["tiers"]["ConditionallyMachineVerified"] == 1
         assert asm["tiers"]["ClosedForProperty"] == 0
         print("musl smoke passed")
 

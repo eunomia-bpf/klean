@@ -48,10 +48,14 @@ def propose(elf, ranges, path):
             end = pc + size
             addr = pc
             parts = []
+            branched = False
             while addr < end and (part := insns.get(addr)):
                 parts.append(part)
                 addr += len(part)
-                if part[0] in (0xc3, 0xe9, 0xeb):
+                # A conditional edge may skip an earlier return or jump.
+                branched |= (0x70 <= part[0] <= 0x7f or
+                             (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
+                if not branched and part[0] in (0xc3, 0xe9, 0xeb):
                     break
             if addr == end and parts[-1][0] in (0xc3, 0xe9, 0xeb):
                 print(pc, *map(len, parts), file=out)
@@ -125,22 +129,25 @@ def replay(elf, work):
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
-        print("import Solver.EndToEnd.LinkedBlock\nimport Solver.AxiomGate", file=out)
-        print("open Solver.EndToEnd.LinkedBlock", file=out)
+        print("import Solver.EndToEnd.LinkedGraph\nimport Solver.AxiomGate", file=out)
+        print("open Solver.EndToEnd", file=out)
         for line in result.splitlines():
-            pc, chunks = json.loads(line)
+            pc, (linear, chunks) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
             key = pc, len(raw)
             if proposals.pop(key) != parts:
                 raise ValueError("disassembly disagrees with executable load bytes")
             name = f"block{len(rows)}"
-            print(f"theorem {name} : Receipt {pc} {list(raw)} {chunks} := "
-                  "replay (by decide +kernel) (by decide +kernel)", file=out)
+            module = "LinkedBlock" if linear else "LinkedGraph"
+            print(f"theorem {name} : {module}.Receipt {pc} {list(raw)} {chunks} := "
+                  f"{module}.replay (by decide +kernel) (by decide +kernel)", file=out)
             print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "axiom audit failed"', file=out)
             end = "return" if parts[-1] == b"\xc3" else "direct_jump"
             payload = len(parts) - 1 - int(parts[0] == bytes.fromhex("f30f1efa"))
+            if not linear:
+                end = "conditional_graph"
             counts[end] += 1
             if payload:
                 counts[end + "_with_body"] += 1

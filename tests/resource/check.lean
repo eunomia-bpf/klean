@@ -1,0 +1,95 @@
+import Solver.Resource
+
+/-! Transformer laws on concrete traces, a composed call graph with recursion,
+rejection of wrong summaries, and a machine witness for the lifted contract. -/
+
+open Solver.Core Solver.Resource
+
+-- A release before any acquisition becomes an entry requirement.
+example : ofTrace [false, true] = ⟨1, 0, 0⟩ := by decide
+example : ofTrace [true, true, false] = ⟨0, 1, 2⟩ := by decide
+example : run 0 [false, true] = none := by decide
+example : run 1 [false, true] = some 1 := by decide
+example : ofTrace ([true] ++ [false, false]) = (ofTrace [true]).seq (ofTrace [false, false]) :=
+  ofTrace_append _ _
+
+def line (sum : Summary) (acts : List Act) (heights : List Int) : Fn :=
+  ⟨sum, [⟨acts, [], true, heights⟩]⟩
+
+def unlock : Fn := line ⟨1, 0, [-1]⟩ [.rel 1] [0]
+def lock : Fn := line ⟨0, 1, [1]⟩ [.acq 1] [0]
+def nested : Fn := line ⟨0, 2, [0]⟩ [.call 1, .call 1, .call 0, .call 0] [0]
+/-- Either returns or recurses inside a balanced pair. -/
+def again : Fn :=
+  ⟨⟨0, 1, [0]⟩, [⟨[], [1, 2], false, [0]⟩, ⟨[], [], true, [0]⟩,
+    ⟨[.acq 1, .need, .rel 1], [1], false, [0]⟩]⟩
+/-- One path keeps what it acquired. -/
+def attempt : Fn :=
+  ⟨⟨0, 1, [1, 0]⟩, [⟨[], [1, 2], false, [0]⟩, ⟨[.acq 1], [], true, [0]⟩,
+    ⟨[], [], true, [0]⟩]⟩
+
+def table (a b c d e : Fn) : Tree :=
+  .fork 2 (.fork 1 (.leaf 0 a) (.leaf 1 b))
+    (.fork 3 (.leaf 2 c) (.fork 4 (.leaf 3 d) (.leaf 4 e)))
+
+def good : Tree := table unlock lock nested again attempt
+
+theorem good_checked : check good = true := by decide
+
+/-- The caller discharges the requirement of `unlock`. -/
+example : (good.lookup 2).map (fun f => f.sum.req) = some 0 := by decide
+
+-- A function that releases what it never acquired cannot claim no requirement.
+example : check (table (line ⟨0, 0, [-1]⟩ [.rel 1] [0]) lock nested again attempt) = false := by
+  decide
+-- A leak cannot claim balance.
+example : check (table unlock (line ⟨0, 1, [0]⟩ [.acq 1] [0]) nested again attempt) = false := by
+  decide
+-- A caller cannot hide a callee requirement.
+example : check (.fork 1 (.leaf 0 unlock) (.leaf 1 (line ⟨0, 0, [-1]⟩ [.call 0] [0]))) = false := by
+  decide
+-- A missing callee is rejected.
+example : check (.leaf 0 (line ⟨0, 0, [0]⟩ [.call 7] [0])) = false := by decide
+
+def platform : Platform where
+  archId := .custom "resource-test"
+  memoryModel := .sequential
+  ArchState := Unit
+  ControlState := State
+  TlbState := Unit
+  PendingState := Unit
+  MemoryState := Unit
+  DeviceState := Unit
+  IrqState := Unit
+  IommuState := Unit
+  BusState := Unit
+
+def at_ (s : State) : MachineState platform where
+  cpus := fun _ => ⟨(), s, (), ()⟩
+  memory := fun _ => 0
+  memorySys := ()
+  devices := fun _ => ()
+  irq := ()
+  iommu := ()
+  bus := ()
+
+def read (m : MachineState platform) : State := (m.cpus 0).control
+
+def machine : MachineSemantics platform where
+  step m _ m' := Step good (read m) (read m')
+
+def entry : Block := ⟨[.call 1, .call 1, .call 0, .call 0], [], true, [0]⟩
+
+theorem safe : ContractSatisfied machine (at_ (initial 2 entry 0))
+    (contract read nested.sum 2 entry 0) := by
+  refine verified good_checked 2 nested entry rfl rfl 0 (by decide) _ _ _ ?_
+  exact ⟨rfl, fun _ _ _ _ step => .tail (.refl _) step, trivial⟩
+
+/-- The contract is not vacuous: the machine enters its first callee. -/
+theorem moves : machine.step (at_ (initial 2 entry 0)) .tau
+    (at_ ⟨0, false, [⟨1, 0, [.acq 1]⟩, ⟨2, 0, [.call 1, .call 0, .call 0]⟩]⟩) :=
+  .call (G := lock) (B := ⟨[.acq 1], [], true, [0]⟩) rfl rfl
+
+-- Owner-local counter steps satisfy the vendored mover validity conditions.
+example (cell : MoverLogic.Tid → MoverLogic.Var) (inj : ∀ t u, cell t = cell u → t = u) :
+    MoverLogic.Valid (counterMovers cell) := counter_valid cell inj

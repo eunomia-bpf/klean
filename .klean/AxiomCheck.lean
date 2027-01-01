@@ -1,6 +1,7 @@
 import Solver.Certificate.LinkedOperand
 import Solver.AxiomGate
 import Solver.Core
+import Solver.Core.Submachine
 import Solver.Resource
 import Solver.CallGraph
 import Solver.Llvm.Symbolic.Closed
@@ -1396,6 +1397,20 @@ run_meta do
 
 run_meta do
   let env ← getEnv
+  let cs : List Name := [
+    ``Solver.Core.StepSubset.refl,
+    ``Solver.Core.StepSubset.trans,
+    ``Solver.Core.Steps.of_subset,
+    ``Solver.Core.Reachable.of_subset,
+    ``Solver.Core.ContractSatisfied.of_subset,
+    ``Solver.Core.MachineSemantics.reachableRestrict_subset,
+    ``Solver.Core.Steps.reachableRestrict,
+    ``Solver.Core.Reachable.reachableRestrict,
+    ``Solver.Core.Reachable.reachableRestrict_iff,
+    ``Solver.Core.ContractSatisfied.reachableRestrict]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} submachine statements)"
   let cs := [``Solver.CallGraph.Returns.verified,
     ``Solver.CallGraph.Returns.supplies,
     ``Solver.CallGraph.Returns.selected,

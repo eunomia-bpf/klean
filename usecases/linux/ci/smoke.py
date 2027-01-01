@@ -3,6 +3,7 @@
 import argparse
 import itertools
 import json
+import re
 import shlex
 from pathlib import Path
 import subprocess
@@ -155,15 +156,23 @@ def check_handoff(directory, old, new, extensive):
     store = ["memWrite", 0, "normal", 64, 1, 5, "none"]
     publish = ["fence", 0, "dmaWmb"]
 
-    def replay_region(rows):
+    def replay_region(rows, manifest=pack):
         (directory / "events.json").write_text(json.dumps(rows))
-        return replay_pair(old, new, pack, "--retirement-pack", region)
+        return replay_pair(old, new, manifest, "--retirement-pack", region)
 
-    result = replay_region([submission, complete, *enter, store, publish, *leave, outside])
+    snapshot = directory / "snapshot.toml"
+    snapshot.write_text(pack.read_text().replace('"safety.toml"', f'"{pack.parent / "safety.toml"}"')
+                        .replace("[equiv]", "[equiv]\nsnapshot_vectors = [2]"))
+    # A raise may precede publication. The matching delivery may not.
+    overlap = [request, ["irqDeliver", 1, 2], *leave, ["irqReturn", 1, 2]]
+    result = replay_region([submission, complete, store, request, publish, *enter,
+                            outside, complete, *overlap], snapshot)
     assert result.returncode == 0, result.stderr
     report = json.loads(result.stdout)
     retired = report["region_retirement"]
     assert retired["property"] == "quiet-vectors-and-drained-unpinned-region"
+    assert retired["snapshot_vectors"] == [2]
+    assert retired["snapshot_property"] == "stable-from-delivery-until-matching-return"
     assert retired["vectors"] == [2, 3] and retired["coverage"] == "LocallyCertified"
     assert report["handoff"]["property"] == "drained-on-every-return"
     assert report["handoff"]["posted"] == "drained-on-every-return"
@@ -180,6 +189,16 @@ def check_handoff(directory, old, new, extensive):
         failed = replay_pair(changed, changed, pack)
         assert failed.returncode and "is false" in failed.stderr, failed.stderr
     if extensive:
+        # All these executions are drained at free. The same projections
+        # violate stability during service, including after a remote return.
+        for rows in ([store, *enter, publish, *leave], [submission, *enter, complete, *leave],
+                     [*enter, store, publish, *leave], [*enter, submission, complete, *leave],
+                     [*enter, *overlap[:-1], store, publish, overlap[-1]]):
+            failed = replay_region(rows, snapshot)
+            assert failed.returncode and "is false" in failed.stderr, (rows, failed.stderr)
+        legacy_region = replay_region([submission, complete, *enter, store, publish, *leave, outside])
+        assert legacy_region.returncode == 0, legacy_region.stderr
+        assert "snapshot_vectors" not in json.loads(legacy_region.stdout)["region_retirement"]
         # Each vector balances independently even when the stack order is wrong.
         for rows in ([*enter, request, *leave], [*enter, *reversed(leave)],
                      [submission, outside, complete], [submission, ["dmaCompletion", 8, 9]],
@@ -231,6 +250,8 @@ def check_safety(directory, extensive):
     result = subprocess.run(command, check=True, text=True, capture_output=True)
     report = json.loads(result.stdout)
     assert report["status"] == "proved" and report["flow_certificates"] == 6
+    assert report["module_observation"] == "exact"
+    assert report["module_contract"] == "conditional-on-old-contract-and-lifecycle"
     assert report["transition"] == "mixed-version-call-boundary"
     assert report["quiescence"] == "conditional-per-vector-and-device"
     assert report["reader_refinement"] == "conditional-on-old-shared-gate"
@@ -321,6 +342,29 @@ def check_safety(directory, extensive):
     if extensive:
         check_layout(directory, command[:2], pair)
         check_reception(directory, command[:2], manifest_data["reception"])
+        check_operands(directory, command)
+
+
+def check_operands(directory, command):
+    # Keep the original pack, including all interrupt and device evidence.
+    # Clang normally puts the literal last, so vary the IR after extraction.
+    source = Path(command[3]).read_text()
+    changed = directory / "operands.ll"
+    swapped, count = re.subn(r"( = add i32 )(%[a-zA-Z0-9._]+), 1\b", r"\g<1>1, \2", source)
+    assert count
+    changed.write_text(swapped)
+    args = [*command[:3], str(changed), *command[4:]]
+    result = subprocess.run(args, text=True, capture_output=True)
+    assert result.returncode == 0, result.stderr
+    report = json.loads(result.stdout)
+    assert report["module_observation"] == "ordered-symmetric-operands"
+    assert [p["alignment"] for p in report["pairs"]] == ["commutative", "exact", "exact"]
+    assert report["coverage"]["ConditionallyMachineVerified"] == 0
+    assert report["coverage"]["ClosedForProperty"] == 0
+    changed.write_text(swapped.replace(" = add i32 1,", " = add nsw i32 1,"))
+    failed = subprocess.run(args, text=True, capture_output=True)
+    assert failed.returncode and "equivalence unproved" in failed.stderr
+
 
 
 def check_reception(directory, command, rules):

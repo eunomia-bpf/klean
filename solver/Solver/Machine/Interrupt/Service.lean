@@ -51,6 +51,47 @@ theorem update_sound {l : Label} {a b : Active} (h : Step ports s l t)
     · exact (List.mem_erase_of_ne (by simp [eq])).mpr
         (before j w (by simpa [switch, eq] using hw))
 
+/-- A remote return, even on the same vector, cannot release this
+CPU's frame. Nor can a nested return with a different vector. -/
+theorem keep_active {a b : Active} {l : Label} {c v : Nat}
+    (present : (c,v) ∈ a) (step : update a l = some b)
+    (other : l ≠ .vis (.irqReturn c v)) : (c,v) ∈ b := by
+  unfold update at step
+  split at step
+  · cases step
+    exact .tail _ present
+  · rename_i j w
+    have ne : (c,v) ≠ (j,w) := by grind
+    split at step <;> cases step
+    exact (List.mem_erase_of_ne ne).mpr present
+  · cases step
+    exact present
+
+theorem in_service_until {M : MachineSemantics (platform P)} {tr : Trace} {c v : Nat}
+    (frame : Frame ports M) (run : Steps M s tr t) (present : v ∈ s.irq.inService c)
+    (openFrame : .vis (.irqReturn c v) ∉ tr) : v ∈ t.irq.inService c := by
+  induction run with
+  | refl => exact present
+  | @step x y _ l _ step _ ih =>
+    simp only [List.mem_cons, not_or] at openFrame
+    apply ih _ openFrame.2
+    rcases frame x l y step with ⟨u, irq, same⟩ | ⟨_, same, _⟩
+    · rw [same]
+      cases irq with
+      | raise => exact present
+      | @deliverIRQ j _ _ _ =>
+        by_cases h : c = j
+        · subst j
+          simp [deliver, switch, present]
+        · simpa [deliver, switch, h] using present
+      | returnIRQ j w _ _ top =>
+        by_cases h : c = j
+        · subst j
+          simp [top] at present
+          simpa [switch] using present.resolve_left (fun eq => openFrame.1 (by rw [eq]))
+        · simpa [switch, h] using present
+    · rwa [same]
+
 /-- All CPUs have left their handlers at the cut. This says nothing
 about pending requests, masking, or delivery after the cut. -/
 theorem check_sound {M : MachineSemantics (platform P)} {tr : Trace}

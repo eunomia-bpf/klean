@@ -4,10 +4,10 @@ import Solver.Llvm.Semantics
 # UB-freedom summaries for LLVM SSA functions
 
 A function is *arithmetically UB-free* when every binary operation in it is
-safe for all operand words (`opSafeWide`: no `nsw`/`nuw`/`exact` flag on
+safe for all operand words (`opSafeWide`: no `nsw`/`nuw`/`exact`/`disjoint` flag on
 `add`/`sub`/`mul` and bitwise ops) or, when its operands are known
-constants, `evalBinop` itself succeeds. Flagged truncations additionally
-require a known operand that narrows without producing poison.
+constants, `evalBinop` itself succeeds. Flagged casts additionally
+require a known operand that converts without producing poison.
 
 `Summary.lean` builds a bottom-up summary table ordered by call rank: a
 function receives rank `1 + max rank of its defined callees`, so ranks
@@ -24,7 +24,7 @@ def opSafeWide (op : BinOp) (fl : Flags) (_m : Nat) : Bool :=
   | .sub => !fl.nsw && !fl.nuw
   | .mul => !fl.nsw && !fl.nuw
   | .and => true
-  | .or => true
+  | .or => !fl.disjoint
   | .xor => true
   | _ => false
 
@@ -94,8 +94,8 @@ def cval (e : CEnv) (m : Nat) : Val → Option Word
   | .glob _ => none
   | .int _ v => some (mask m v)
   | .null => some 0
-  | .undef => some 0
-  | .poison => none
+  -- A replay witness cannot justify a flag for every undef choice.
+  | .undef | .poison => none
   | .unit => some 0
 
 /-- Constant propagation over one block: an instruction with constant
@@ -126,16 +126,19 @@ def instrSafe (e : CEnv) (i : Instr) : Bool :=
   | .binop op fl w a b =>
       let m := if w == 0 then 32 else w
       binopSafe op fl m (cval e m a) (cval e m b)
+  | .zext fw tw v nneg =>
+      !nneg || match cval e fw v with
+        | some x => (evalZext fw tw true (.word x)).concrete.isSome
+        | none => false
   | .trunc fw tw v fl =>
       if fl.nuw || fl.nsw then
-        -- The zero witness for undef cannot justify a no-wrap flag.
-        v != .undef && match cval e fw v with
+        match cval e fw v with
         | some x => (evalTrunc fw tw fl (.word x)).concrete.isSome
         | none => false
       else true
   | _ => true
 
-/-- All binary operations and truncations in a function are safe under the propagated
+/-- All binary operations and integer casts in a function are safe under the propagated
 constants of its entry block. -/
 def fnSafe (f : Fn) : Bool :=
   let e := fnConstEnv f
@@ -165,9 +168,26 @@ theorem evalVal_of_cval (e : CEnv) (r : Rt) (m : Nat) (h : AgreeAt e r m) :
   | glob _ => simp [cval] at hc
   | int _ _ => simp [cval, evalVal, evalScalar, Scalar.concrete] at hc ⊢; exact hc
   | null => simp [cval, evalVal, evalScalar, Scalar.concrete] at hc ⊢; exact hc
-  | undef => simp [cval, evalVal, evalScalar, Scalar.concrete] at hc ⊢; exact hc
+  | undef => simp [cval] at hc
   | poison => simp [cval] at hc
   | unit => simp [cval, evalVal, evalScalar, Scalar.concrete] at hc ⊢; exact hc
+
+theorem applyInstr_zext_safe {e : CEnv} {r : Rt} {fw tw : Bits} {v : Val} {nneg : Bool}
+    {x : Word} (name : Option String) (safe : instrSafe e (.zext fw tw v nneg) = true)
+    (agree : AgreeAt e r fw) (value : evalScalar r fw v = some (.word x)) :
+    applyInstr r name (.zext fw tw v nneg) =
+      some (r.bindResult name (.word (maskU tw (maskU fw x)))) := by
+  cases nneg with
+  | false => simp [applyInstr, value, evalZext, Scalar.map]
+  | true =>
+    cases known : cval e fw v with
+    | none => simp [instrSafe, known] at safe
+    | some y =>
+      have read := evalVal_of_cval e r fw agree v y known
+      simp [evalVal, value, Scalar.concrete] at read
+      subst y
+      by_cases h : maskU fw x < 2^(fw - 1) <;>
+        simp [instrSafe, applyInstr, known, value, evalZext, h, Scalar.concrete] at *
 
 /-- Arithmetic certification rules out newly introduced poison. An input
 already carrying poison still propagates it through the cast. -/
@@ -180,9 +200,7 @@ theorem applyInstr_trunc_safe {e : CEnv} {r : Rt} {fw tw : Bits} {v : Val} {fl :
     simp [applyInstr, value, this]
   simp only [instrSafe] at safe
   split at safe
-  · simp only [Bool.and_eq_true] at safe
-    obtain ⟨_, safe⟩ := safe
-    cases known : cval e fw v with
+  · cases known : cval e fw v with
     | none => simp [known] at safe
     | some y =>
       have read := evalVal_of_cval e r fw agree v y known

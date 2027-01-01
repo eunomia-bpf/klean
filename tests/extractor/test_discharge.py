@@ -255,6 +255,29 @@ class DischargeTest(unittest.TestCase):
         self.assertTrue(edge["compiler_barrier"])
         self.assertEqual(edge["register_binding"], "external")
 
+    def test_literal_expansions(self):
+        rows = extract(r"""%a = call i32 asm "mov $$~0x1234, $0\0A\09not $0", "=&r,~{memory}"()
+  %b = call i64 asm "movabsq $$~0, $0; negq $0", "=r,~{flags}"()
+  %c = call i32 asm "movl $$42, $0; incl $0", "=r,~{cc}"()
+  %d = call i64 asm "movabsq $$42, $0; dec $0", "=r,~{cc}"()""")
+        a, b, c, d = rows
+        bad = [dict(a, text=a["text"] + "; nop"), dict(a, operands=["i32 0"]),
+               dict(b, text=b["text"].replace("movabsq", "movq")),
+               dict(a, text=a["text"].replace("not $0", "not $1")),
+               dict(c, clobbers=[], constraints="=r"), dict(d, signature="i32"),
+               dict(a, text=a["text"].replace("0x1234", "0x100000000")),
+               dict(a, constraints="=r"), dict(b, text=b["text"].replace("negq", "negl"))]
+        with tempfile.TemporaryDirectory() as tmp:
+            report = D.discharge(map(json.dumps, rows + bad), Path(tmp), "llvm-mc")
+        self.assertEqual(report["x86_groups"], {"literal": len(rows)})
+        self.assertEqual(report["residual_debt"], {"IsaContractDebt": len(bad)})
+        self.assertEqual([e["bytes"] for e in report["instructions"].values()],
+                         ["b9cbedfffff7d1", "48b9ffffffffffffffff48f7d9",
+                          "b92a000000ffc1", "48b92a0000000000000048ffc9"])
+        (_, edge), = D.project(a, D.lower(a))
+        self.assertTrue(edge["compiler_barrier"])
+        self.assertEqual(edge["register_binding"], "external")
+
     def test_compare_pairs(self):
         rows = extract(r"""%a = call i64 asm "cmp $2,$1; cmove $3,$0", "=r,r,re,r,0,~{cc}"(i64 8, i64 8, i64 3, i64 9)
   %b = call ptr asm "cmp $1,$0; cmova $1,$0", "=r,r,0,~{flags}"(i64 4, ptr %p)
@@ -279,6 +302,30 @@ class DischargeTest(unittest.TestCase):
         (_, edge), = D.project(mask, D.lower(mask))
         self.assertTrue(edge["compiler_barrier"])
         self.assertEqual(edge["register_binding"], "external")
+
+    def test_double_width_arithmetic(self):
+        rows = extract(r"""%a = call { i64, i64 } asm "mulq $2", "={ax},={dx},rm,0,~{flags}"(i64 7, i64 11)
+  %b = call { i32, i32 } asm "imull $2", "={ax},={dx},r,0,~{cc}"(i32 %v, i32 -1)
+  %c = call { i64, i64 } asm "divq $2", "={ax},={dx},rm,0,1,~{flags},~{memory}"(i64 0, i64 5, i64 0)
+  %d = call { i32, i32 } asm "idivl $2", "={ax},={dx},r,0,1,~{cc}"(i32 -1, i32 %v, i32 -1)""")
+        mul, _, div, _ = rows
+        bad = [dict(div, constraints=div["constraints"].replace("0,1", "1,0")),
+               dict(div, signature="i64"), dict(div, clobbers=["flags"]),
+               dict(div, text="divl $2"), dict(div, text="divq $1"),
+               dict(mul, operands=["i32 7", "i64 11"]),
+               dict(mul, constraints=mul["constraints"].replace("rm", "*m")),
+               dict(mul, text="mulq $2; nop")]
+        with tempfile.TemporaryDirectory() as tmp:
+            report = D.discharge(map(json.dumps, rows + bad), Path(tmp), "llvm-mc")
+        self.assertEqual(report["x86_groups"], {"wide": 4})
+        self.assertEqual(report["residual_debt"], {"IsaContractDebt": len(bad)})
+        self.assertEqual([e["bytes"] for e in report["instructions"].values()],
+                         ["48f7e1", "f7e9", "48f7f1", "f7f9"])
+        (_, edge), = D.project(div, D.lower(div))
+        self.assertEqual(edge["memory_alternative"], "external")
+        self.assertEqual(edge["fault"], "DE")
+        self.assertTrue(edge["compiler_barrier"])
+        self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
 
     def test_protection_key_registers(self):
         read, write = extract(r"""%a = call { i32, i32 } asm sideeffect "rdpkru", "={ax},={dx},{cx}"(i32 0)

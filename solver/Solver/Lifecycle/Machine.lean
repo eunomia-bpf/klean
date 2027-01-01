@@ -69,6 +69,38 @@ theorem driver_no_access_after_free (a : Accounting P N) (residual : List Assump
   intro l t hs ha
   exact no_uaf reach (h.covered s l t hs i ha) dead
 
+/-- Lift the protocol view across a change of machine representation.
+Related states must agree on the generation and total outstanding rights.
+A projected step may stutter only if it hides no covered access. -/
+theorem refined_no_access_after_free {Q : Platform} {impl : MachineSemantics Q}
+    {labels : Label → Option Label} (sim : ForwardSim impl M labels)
+    (concrete : Accounting Q N) (a : Accounting P N)
+    (agree : ∀ x y, sim.rel x y → concrete.project x = a.project y)
+    (visible : ∀ i l, concrete.access i l → ∃ e, labels l = some e ∧ a.access i e)
+    (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (link : AllAssumptionsHold residual → Link M a)
+    {entry start s} (related : sim.rel entry start) (initial : a.project start = init N)
+    (run : Reachable impl entry s) (i : Fin N) (dead : concrete.slot s i = .freed) :
+    concrete.cpu s i = 0 ∧ concrete.irq s i = 0 ∧ concrete.dma s i = 0 ∧
+      ∀ l t, impl.step s l t → ¬ concrete.access i l := by
+  obtain ⟨tr, path⟩ := run
+  obtain ⟨u, steps, rel⟩ := sim.sound_steps path related
+  have eq := agree s u rel
+  have retired : a.slot u i = .freed := by
+    change (a.project u).slot i = .freed
+    rwa [← eq]
+  obtain ⟨cpu, irq, dma, safe⟩ := driver_no_access_after_free a residual link holds
+    initial ⟨_, steps⟩ i retired
+  have counts := congrArg (fun z => z.readers i) eq
+  simp only [Accounting.project, cpu, irq, dma] at counts
+  refine ⟨by omega, by omega, by omega, ?_⟩
+  intro l t step access
+  obtain ⟨e, shown, hit⟩ := visible i l access
+  obtain ⟨_, next, _⟩ := sim.sim s l t u rel step
+  simp only [mapTrace, shown] at next
+  cases next with
+  | step head _ => exact safe e _ head hit
+
 /-- A freed generation stays retired across any later interleaving. -/
 theorem retired_suffix (a : Accounting P N) (h : Link M a)
     {s t : MachineState P} {tr : Trace} (steps : Steps M s tr t)

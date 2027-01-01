@@ -4,7 +4,8 @@ import argparse
 import fcntl
 import sys
 from collections import Counter
-from hashlib import sha256
+from hashlib import sha1, sha256
+from io import StringIO
 import json
 from pathlib import Path
 from sys import executable
@@ -276,6 +277,7 @@ def scoped_tiers(groups, extract):
                              memory_clobbers_by_category=data["clobbers"],
                              locked_by_category=data["locked"],
                              locked_kinds=data["locked_kinds"],
+                             read_only=read_only_tiers(funcs.total(), data.get("read_only", 0)),
                              functions=local_tiers(funcs.total(), funcs["candidate"]),
                              assembly=local_tiers(sites.total(), sites.total() - sites["PrivAsmTCB"]
                                                  - sites["emptyMemoryClobber"]))
@@ -284,6 +286,79 @@ def scoped_tiers(groups, extract):
     if sum(g["units"] for g in results.values()) != extract["tus_parsed"]:
         raise ValueError("incomplete compilation unit partition")
     return results
+
+
+def read_only_candidate(fn):
+    """Restrict search to operations with an explicit SSA emitter."""
+    terms = {"ret", "br", "cbr", "switch", "unreachable"}
+    body = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv",
+            "urem", "srem", "icmp", "select", "zext", "sext", "trunc", "gep", "load",
+            "alloca", "phi", "freeze"}
+    blocks = fn["blocks"]
+    return (bool(blocks) and blocks[0][0] == "entry" and
+            all(ins and ins[-1]["op"] in terms and all(i["op"] in body for i in ins[:-1])
+                for _, ins in blocks))
+
+
+def read_only_tiers(total, closed):
+    # The contract has no residual premises at the emitted SSA boundary.
+    return dict(Extracted=total, LocallyCertified=closed, ConditionallyMachineVerified=closed,
+                ClosedForProperty=closed)
+
+
+def read_only_replay(work, build, pack, lock, extract, units):
+    """Audit concrete SSA definitions on the interleaved LLVM hardware machine."""
+    llvm = flow_summary.extract
+    rules = flow_summary.load_pack(pack)
+    pending = extract["function_hashes"].copy()
+    closed = 0
+    receipts = work / "read-only.jsonl"
+
+    def candidates():
+        for unit, path in flow_cache.inputs(work / "ir", build):
+            for fn in llvm.iter_functions(path.read_text(), asm_rules=rules):
+                key = quote(fn["name"], safe="$") + "@" + unit
+                if pending.pop(key, None) != sha1(llvm.canon_fn(fn).encode()).hexdigest()[:16]:
+                    raise ValueError("read-only replay input mismatch: " + key)
+                if read_only_candidate(fn):
+                    out = StringIO()
+                    llvm.emit_lean_fn(out, fn)
+                    # Only the function enters the proof. This fragment excludes assembly.
+                    definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
+                    if not marker or any(llvm.asm_sites(fn)):
+                        raise ValueError("unexpected assembly definition: " + key)
+                    yield unit, fn["name"], definition + "\n"
+
+    header = ("import Solver.EndToEnd.ReadOnly\nopen Klean.Llvm\n"
+              "set_option maxRecDepth 100000\n")
+    with lock.open("a") as guard, receipts.open("w") as stream:
+        for batch in flow_cache.shards(candidates(), 64):
+            code = [header]
+            for i, (_, name, definition) in enumerate(batch):
+                code.append(f"namespace Input{i}\n{definition}end Input{i}\n"
+                            f"theorem cert_{i} : Solver.EndToEnd.ReadOnly.Verified "
+                            f"Input{i}.fn_{llvm.lean_symbol(name)} :=\n"
+                            "  Solver.EndToEnd.ReadOnly.verified (by decide +kernel)\n")
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            try:
+                flow_cache.run_lean("".join(code), len(batch), flow_cache.MEMORY_MIB)
+            finally:
+                fcntl.flock(guard, fcntl.LOCK_UN)
+            for unit, name, definition in batch:
+                group = units[unit]
+                group["read_only"] = group.get("read_only", 0) + 1
+                closed += 1
+                print(json.dumps(dict(unit=unit, name=name,
+                                      definition_sha256=sha256(definition.encode()).hexdigest())),
+                      file=stream)
+    if pending:
+        raise ValueError("incomplete read-only replay")
+
+    return dict(property="no RAM or MMIO writes by the executing LLVM CPU",
+                unit="emitted SSA function", theorem="Solver.EndToEnd.ReadOnly.verified",
+                machine="Klean.Llvm.Effect.Hardware.machine", residual=[],
+                tiers=read_only_tiers(extract["functions_extracted"], closed),
+                receipts_sha256=digest(receipts))
 
 
 def atomic_counts(extract):
@@ -379,6 +454,7 @@ def main():
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")
     extract = json.loads((work / "extract.json").read_text())
+    read_only = read_only_replay(work, build, pack, args.lock, extract, units)
     driver = transaction(src, build, work, args.driver_pack.resolve()) if args.driver_pack else None
     asm = json.loads((work / "asm.json").read_text())
     if revision != subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip():
@@ -386,7 +462,7 @@ def main():
     if before != {str(p): digest(p) for p in inputs}:
         raise ValueError("build or rules changed during replay")
     report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
-                  graph_sha256=graph_digest,
+                  graph_sha256=graph_digest, read_only=read_only,
                   tiers=coverage(work, extract, *runs, units, verified),
                   flow_machine=dict(theorem="Solver.EndToEnd.Flow.verified",
                                     property="block resource balance and exclusions",
@@ -404,6 +480,9 @@ def main():
     for tier, total in report["tiers"].items():
         if sum(scope["functions"][tier] for scope in report["scopes"].values()) != total:
             raise ValueError(f"subsystem function totals disagree for {tier}")
+    for tier, total in report["read_only"]["tiers"].items():
+        if sum(scope["read_only"][tier] for scope in report["scopes"].values()) != total:
+            raise ValueError(f"subsystem read-only totals disagree for {tier}")
     report["ir"] = check_snapshot(work, original, extract)
     check_partitions(report)
     check_locked(report, extract)

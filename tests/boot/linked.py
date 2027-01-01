@@ -181,6 +181,38 @@ def main():
         for row in physical:
             assert int(row["physical"], 16) == int(row["pc"], 16) + delta
             assert image[row["offset"]:row["offset"] + row["size"]].hex() == row["bytes"]
+        trips = report["round_trips"]
+        assert trips["tiers"] == dict(Extracted=1, LocallyCertified=1,
+                                      ConditionallyMachineVerified=1, ClosedForProperty=1)
+        focused_trips = subprocess.check_output(
+            [SOLVE, "linked", elf, "--round-trips", "--work-dir", work / "returns"],
+            cwd=ROOT, text=True)
+        assert json.loads(focused_trips)["round_trips"] == trips
+        trip, = map(json.loads, (out / "round-trips.jsonl").read_text().splitlines())
+        assert trip["symbols"] == ["alias_read", "read"] and trip["next"] == "c3"
+        assert int(trip["resume"], 16) == int(trip["pc"], 16) + len(bytes.fromhex(trip["call"]))
+        # A different valid instruction at the saved RIP must fail the byte check.
+        proof = (out / "RoundTrips.lean").read_text()
+        resume = int(trip["resume"], 16)
+        bad = work / "WrongContinuation.lean"
+        bad.write_text(proof.replace(f"⟨{resume}, [195]⟩", f"⟨{resume}, [144]⟩"))
+        rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+        # Replace the leaf load with a same-length store to the pushed return word.
+        entry = next(r for r in physical if r["pc"] == trip["target"])
+        pos = entry["offset"] + len(bytes.fromhex(trip["body"][0]))
+        changed = image.copy()
+        assert changed[pos:pos+4] == bytes.fromhex("488b4708")
+        changed[pos:pos+4] = bytes.fromhex("48890424")
+        elf.write_bytes(changed)
+        no_return = subprocess.check_output(
+            [SOLVE, "linked", elf, "--round-trips", "--work-dir", work / "clobber"],
+            cwd=ROOT, text=True)
+        elf.write_bytes(image)
+        refused = json.loads(no_return)["round_trips"]
+        assert refused["tiers"]["ClosedForProperty"] == 0
+        assert refused["missed"] == {"outside_scalar_leaf": 1}
         # A proposed physical address is part of the checked theorem.
         bad = work / "WrongAddress.lean"
         proof = (out / "TranslatedReplay.lean").read_text()

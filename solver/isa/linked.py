@@ -1,4 +1,4 @@
-"""Replay write exclusion, store footprints and scalar port exchanges in linked ELF64 files."""
+"""Replay memory, call and port properties in linked ELF64 files."""
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
@@ -33,10 +33,11 @@ def inventory(elf):
     return ranges
 
 
-def propose(elf, ranges, path):
+def disassemble(elf):
     # Disassembly only selects candidate spans. Lean recovers every operand.
     insns = {}
     ports = {}
+    calls = {}
     jumps = {}
     branches = {}
     with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
@@ -46,8 +47,8 @@ def propose(elf, ranges, path):
                 addr = int(cols[0][:-1], 16)
                 insns[addr] = bytes.fromhex(cols[1])
                 words = cols[2].split()
-                if len(words) > 1 and words[0].startswith("j"):
-                    targets = jumps if words[0] == "jmp" else branches
+                if len(words) > 1 and (words[0] == "call" or words[0].startswith("j")):
+                    targets = calls if words[0] == "call" else jumps if words[0] == "jmp" else branches
                     try:
                         targets[addr] = int(words[1], 16)
                     except ValueError:
@@ -56,6 +57,10 @@ def propose(elf, ranges, path):
                     ports[addr] = insns[addr]
         if proc.wait():
             raise ValueError("disassembly failed")
+    return insns, ports, jumps, branches, calls
+
+
+def propose(ranges, path, insns, jumps, branches):
     proposals = {}
     whole = {}
     edges = {}
@@ -105,7 +110,7 @@ def propose(elf, ranges, path):
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, edges, sources, landings
+    return proposals, whole, gates, edges, sources, landings
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -210,13 +215,134 @@ def replay_ports(elf, work, candidates, gates):
     return report, rows.values()
 
 
-def replay(elf, work, *, ports_only=False):
+def replay_round_trips(elf, work, ranges, insns, calls):
+    """Start at the CALL itself. Do not infer reachability from the caller entry."""
+    raw = elf.read_bytes()
+    loads, header = pointers.load_map(raw, elf)
+    _, symbols = pointers.inventory(raw, {})
+    targets = set(calls.values())
+    extents = defaultdict(list)
+    for pc, size in ranges:
+        if pc in targets:
+            extents[pc].append(size)
+
+    # Check the complete callee once per entry. The resumed instruction can
+    # be outside a symbol, but both its bytes and the call must be executable.
+    spans = work / "round-trip-spans.txt"
+    proposed = {}
+    with spans.open("w") as out:
+        for pc, sizes in sorted(extents.items()):
+            if len(sizes) != 1:
+                continue
+            end = pc + sizes[0]
+            addr, parts = pc, []
+            while addr < end and (chunk := insns.get(addr)):
+                parts.append(chunk)
+                addr += len(chunk)
+            if addr == end and parts[-1] == b"\xc3":
+                proposed[pc] = parts
+                print("leaf", pc, *map(len, parts), file=out)
+        for pc, target in sorted(calls.items()):
+            resume = pc + len(insns[pc])
+            if target in proposed and resume in insns:
+                print("landing", resume, len(insns[resume]), file=out)
+
+    leaves, resumes = {}, {}
+    if proposed:
+        result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
+                                          elf, spans], cwd=ROOT, text=True)
+        for line in result.splitlines():
+            pc, (kind, (size, chunks)) = json.loads(line)
+            parts = list(map(bytes, chunks))
+            if kind == "leaf" and parts == proposed[pc] and size == extents[pc][0]:
+                leaves[pc] = parts
+            elif kind == "landing" and parts == [insns[pc]]:
+                resumes[pc] = parts[0]
+            else:
+                raise ValueError("unexpected round trip proposal")
+
+    groups, missed = defaultdict(list), Counter()
+    for pc, target in sorted(calls.items()):
+        resume = pc + len(insns[pc])
+        if len(extents[target]) != 1:
+            missed["no_unique_entry"] += 1
+        elif target not in leaves:
+            missed["outside_scalar_leaf"] += 1
+        elif resume not in resumes:
+            missed["no_decoded_continuation"] += 1
+        else:
+            key = target, extents[target][0]
+            dst = pointers.locate(loads, *key)
+            src = pointers.locate(loads, pc, len(insns[pc]) + len(resumes[resume]))
+            if key not in symbols or not dst or not src or not (dst[2] & 1 and src[2] & 1):
+                missed["unbound_text"] += 1
+                continue
+            groups[key, dst[0], src[0]].append((pc, resume))
+
+    def window(pc):
+        return f"⟨{pc}, {list(insns[pc])}⟩"
+
+    proof = work / "RoundTrips.lean"
+    rows = []
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedRoundTrip", "import Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedRoundTrip",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 32768", *header, sep="\n", file=out)
+        for j, ((key, dst, src), sites) in enumerate(sorted(groups.items())):
+            target, size = key
+            table, slot = symbols[key]
+            body, addr = [], target
+            for chunk in leaves[target]:
+                body.append(window(addr))
+                addr += len(chunk)
+            print(f"def leaf{j} : Leaf := ⟨{table}, {slot}, {target}, {size}, [{', '.join(body)}]⟩",
+                  f"theorem checked{j} : leaf{j}.inspect binary seg{dst} = true := by decide +kernel",
+                  sep="\n", file=out)
+            for start in range(0, len(sites), 32):
+                name = f"trip{j}_{start}"
+                vals = []
+                for k, (pc, resume) in enumerate(sites[start:start+32]):
+                    vals.append(f"⟨{window(pc)}, {window(resume)}⟩")
+                    rows.append(dict(pc=hex(pc), call=insns[pc].hex(), target=hex(target),
+                                     extent=size, symbols=sorted(ranges[key]), symbol=symbols[key],
+                                     body=[b.hex() for b in leaves[target]], resume=hex(resume),
+                                     next=insns[resume].hex(), theorem=name, index=k, residual=[]))
+                print(f"def sites_{name} : List Site := [{', '.join(vals)}]",
+                      f"theorem {name} : ∀ y ∈ sites_{name}, Receipt binary image leaf{j} y :=",
+                      f"  batch parsed ok{dst} mem{dst} ok{src} mem{src} checked{j} (by decide +kernel)",
+                      f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                      'throwError "round trip audit failed"', sep="\n", file=out)
+    subprocess.run(["lake", "env", "lean", "-j2", "-s65536", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    receipts = work / "round-trips.jsonl"
+    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    count = len(rows)
+    return dict(property="Direct CALL through scalar RET to decoded continuation",
+                unit="distinct direct call address", targets=len({r["target"] for r in rows}),
+                missed=missed, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+                tiers=dict(Extracted=len(calls), LocallyCertified=count,
+                           ConditionallyMachineVerified=count, ClosedForProperty=count))
+
+
+def replay(elf, work, *, ports_only=False, trips_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     original = digest(elf)
     ranges = {} if ports_only else inventory(elf)
+    insns, ports, jumps, branches, calls = disassemble(elf)
+    if not ports_only:
+        trips = replay_round_trips(elf, work, ranges, insns, calls)
+        if trips_only:
+            if digest(elf) != original:
+                raise ValueError("ELF changed during round trip replay")
+            report = dict(elf_sha256=original, round_trips=trips)
+            (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
+            return report
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, gates, edges, sources, landings = propose(
+        ranges, spans, insns, jumps, branches)
+    del insns, jumps, branches, calls
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -315,7 +441,7 @@ def replay(elf, work, *, ports_only=False):
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
-                  range_bound=range_report, conditional_targets=conditional,
+                  range_bound=range_report, conditional_targets=conditional, round_trips=trips,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -488,6 +614,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("elf", type=Path)
     parser.add_argument("--work-dir", type=Path, required=True)
-    parser.add_argument("--ports", action="store_true", help="only replay port and polling traces")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--round-trips", action="store_true", help="only replay direct call returns")
+    mode.add_argument("--ports", action="store_true", help="only replay port and polling traces")
     args = parser.parse_args()
-    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports)))
+    print(json.dumps(replay(args.elf, args.work_dir, ports_only=args.ports,
+                            trips_only=args.round_trips)))

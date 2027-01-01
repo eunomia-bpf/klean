@@ -45,6 +45,7 @@ import Solver.EndToEnd.Deadlock
 import Solver.EndToEnd.LinkedTable
 import Solver.EndToEnd.LinkedPointer
 import Solver.EndToEnd.LinkedRange
+import Solver.EndToEnd.LinkedRoundTrip
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.EndToEnd.SSA
@@ -356,6 +357,11 @@ open Lean
     ``Solver.EndToEnd.LinkedRange.simulation,
     ``Solver.EndToEnd.LinkedRange.verified,
     ``Solver.EndToEnd.LinkedRange.replay,
+    ``Solver.EndToEnd.LinkedRoundTrip.issue,
+    ``Solver.EndToEnd.LinkedRoundTrip.leafReturn,
+    ``Solver.EndToEnd.LinkedRoundTrip.roundTrip,
+    ``Solver.EndToEnd.LinkedRoundTrip.verified,
+    ``Solver.EndToEnd.LinkedRoundTrip.batch,
     ``Solver.EndToEnd.LinkedGraph.progress,
     ``Solver.EndToEnd.LinkedGraph.simulation,
     ``Solver.EndToEnd.LinkedGraph.verified,

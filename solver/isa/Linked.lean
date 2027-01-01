@@ -1,5 +1,6 @@
 import Solver.EndToEnd.LinkedWrites
 import Solver.EndToEnd.LinkedRange
+import Solver.EndToEnd.LinkedRoundTrip
 import Lean
 
 /-! Search over proposed instruction boundaries in fixed-address executables.
@@ -52,13 +53,16 @@ def main (args : List String) : IO Unit := do
     let fields := line.splitOn " "
     let source := fields.head? == some "source"
     let landing := fields.head? == some "landing"
+    let leaf := fields.head? == some "leaf"
     let whole := fields.head? == some "range"
-    let some (pc :: widths) := (if whole || source || landing then fields.tail else fields).mapM String.toNat?
+    let some (pc :: widths) := (if whole || source || landing || leaf then fields.tail else fields).mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
-      if source || landing then
+      if source || landing || leaf then
         let body := xs.map (List.map UInt8.ofBitVec)
-        let ok := if source then (Solver.Binary.lift (Solver.Binary.layout pc body)).isSome
+        let code := Solver.Binary.layout pc body
+        let ok := if source then (Solver.Binary.lift code).isSome
+          else if leaf then Solver.EndToEnd.LinkedRoundTrip.checkBody (pc + widths.sum) pc code
           else (Solver.Binary.decode body.flatten).isSome
         if ok then
           IO.println (Lean.toJson (pc, fields.head!, widths.sum, body.map (List.map UInt8.toNat))).compress

@@ -10,7 +10,7 @@ in several rows. All five SSA rows count proofs about the emitted
 function on `Klean.Llvm.Effect.Hardware.machine`, except that selector proofs
 for functions with calls use
 [the machine in which calls return](#functions-that-make-calls). The linked rows count distinct
-function ranges, instruction addresses, taken edges, interrupt flag updates
+function ranges, instruction addresses, call sites, taken edges, interrupt flag updates
 or data slots in the final executable. These populations overlap and differ from the SSA and
 inline assembly inventories.
 
@@ -35,6 +35,7 @@ inline assembly inventories.
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
+| [Direct CALL through scalar RET and continuation fetch](#direct-calls-through-scalar-returns), linked x86-64 sites | 48,056 | 1,575 | 1,575 | 1,575 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -162,6 +163,36 @@ executable load segment. Its bytes are fetched from the resulting state.
 The property stops before executing the destination. It gives no credit
 for source write exclusion, reachability of the branch, address translation
 or destination behavior.
+
+### Direct calls through scalar returns
+
+The sweep found 48,056 distinct direct CALL addresses in the minimal
+executable. It verified **1,575** round trips through 314 distinct callee
+entries. Of those, 1,526 sites enter 289 callees that execute at least one
+instruction besides ENDBR64, NOP and RET. The longest checked callee has
+32 instructions including RET. A separate LLVM disassembly agreed on all
+4,730 distinct instruction windows and all direct targets in the receipts.
+
+[LinkedRoundTrip](../solver/Solver/EndToEnd/LinkedRoundTrip.lean) binds each
+call, complete sized callee and continuation to executable file-backed
+bytes of one parsed ELF64 image. The shared decoder computes the relative
+target and checks both canonical addresses. Aliases of the same extent
+share one entry. The remaining 46,481 sites include 70 without a unique
+sized target, 46,347 outside the straight-line scalar leaf check and 64
+without a decoded continuation.
+
+For any reachable state with a live CPU at the call, the contract supplies
+a sequential execution on both the byte machine and the lifted graph.
+CALL pushes the next RIP. Each scalar instruction preserves memory and
+RSP, so RET reads that same word and restores the original RSP. At the
+restored RIP the complete next instruction decodes. The final data store
+equals the store just after the push, including the saved word.
+
+The property starts at the proposed call address and stops before executing
+the continuation. It uses immutable instruction text and a total virtual
+data store. It does not establish caller reachability, page permissions,
+translation, text and stack coherence or progress under interference.
+Call sites receive separate credit from whole functions and inline assembly.
 
 ### Linked scalar store footprints
 
@@ -814,6 +845,14 @@ command emits `RangeBounds.lean` and `range-bounds.jsonl` with offsets,
 symbol slots, widths, bytes, per-instruction ranks and entry bounds. The
 receipt SHA-256 is
 `c777056ce43f9bc59c86a31de7597f86c129d62ab8917fa5219bf17d275e8d66`.
+
+The default sweep reports direct call returns under `linked.round_trips`.
+To check just this property, run
+`.lake/build/bin/klean-solve linked "$BUILD/vmlinux" --round-trips --work-dir "$WORK/round-trips"`.
+The standalone report uses `round_trips`. Each row in `round-trips.jsonl`
+records the call and continuation bytes, the callee symbol and instruction
+partition, and the theorem and index in `RoundTrips.lean`. The receipt SHA-256 is
+`1119a76c8727daeb4f03ad286e27d4dcfbc5e054ff6e38d89a59a367d1b30ab2`.
 
 The sweep exposes scalar store footprints under `linked.writes`. The
 standalone report uses `writes`. The ordered store widths in `writes.jsonl`

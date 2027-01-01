@@ -25,6 +25,23 @@ class Span:
     def clip(self, width):
         return self if self.hi is not None and self.hi < 1 << width else Span(0, (1 << width) - 1)
 
+    def truncate(self, fw, tw, flags):
+        """A common quotient makes the masked result monotone on this span."""
+        s = self.clip(fw)
+        modulus = 1 << tw
+        if flags.get("nuw") and s.hi >= modulus:
+            return None
+        if s.lo // modulus != s.hi // modulus:
+            return None if flags.get("nsw") else Span(0, modulus - 1)
+        result = Span(s.lo % modulus, s.hi % modulus)
+        if flags.get("nsw"):
+            # A span crossing a sign bit has no single signed interval.
+            if s.lo < 1 << (fw - 1) <= s.hi or result.lo < 1 << (tw - 1) <= result.hi:
+                return None
+            if s.signed(fw) != result.signed(tw):
+                return None
+        return result
+
     def may_ones(self):
         """Keep the common high bits and allow every lower bit to vary."""
         return self.lo | ((1 << (self.lo ^ self.hi).bit_length()) - 1)
@@ -170,8 +187,10 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
     if op in ("zext", "sext", "trunc"):
         fw, tw = int(extract.iw(ins["from"], 32)), int(extract.iw(ins["to"], 32))
         a = read(env, ins["v"], fw)
-        if a is None or flags.get("nsw") or flags.get("nuw"):
+        if a is None:
             return None
+        if op == "trunc":
+            return a.truncate(fw, tw, flags)
         if op == "sext":
             if a.hi is not None and a.hi < 1 << max(0, min(fw, tw) - 1):
                 return a

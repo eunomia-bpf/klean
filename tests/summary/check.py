@@ -6,6 +6,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "solver/flow"))
 import reduced_product as rp
 import subtraction
+import truncation
 
 
 def main():
@@ -296,6 +297,7 @@ def calls():
 
 if __name__ == "__main__":
     subtraction.main()
+    truncation.main()
     main()
     pointers()
     choices()

@@ -455,6 +455,62 @@ theorem address_sound {b : Bound} (h : fit x b) (base : blockOf y = blockOf x) :
     apply ((reduce_exact _ _).mpr ?_).1
     exact ⟨⟨Nat.zero_le _, (Constraint.bounds_sound ht).2⟩, by simp [ht]⟩
 
+/-- With a common quotient, truncation subtracts the same multiple of the
+destination modulus throughout the interval. For signed preservation check
+one endpoint and that neither interval changes sign. -/
+def truncateValue (fw tw : Nat) (fl : Flags) (s : Span) : Value :=
+  if s.lo / 2^tw = s.hi / 2^tw then
+    let t : Span := ⟨maskU tw s.lo, maskU tw s.hi⟩
+    let signedOK := signedOf fw s.lo = signedOf tw t.lo ∧
+      ((s.hi < 2^(fw-1) ∧ t.hi < 2^(tw-1)) ∨ (2^(fw-1) ≤ s.lo ∧ 2^(tw-1) ≤ t.lo))
+    if (fl.nuw = true → s.hi < 2^tw) ∧ (fl.nsw = true → signedOK) then some (some t)
+    else none
+  else if fl.nuw || fl.nsw then none
+  else some (some (clip tw none))
+
+theorem truncateValue_sound {s : Span} {fw tw : Nat} (fl : Flags)
+    (h : s.has (maskU fw x)) :
+    satisfies (some (evalTrunc fw tw fl (.word x))) (truncateValue fw tw fl s) := by
+  let u := maskU fw x
+  have defined (uw : fl.nuw = true → u < 2^tw)
+      (sw : fl.nsw = true → signedOf fw u = signedOf tw (maskU tw u)) :
+      evalTrunc fw tw fl (.word x) = .word (maskU tw u) := by
+    have eq := (trunc_defined_iff fw tw fl x).mpr ⟨uw, sw⟩
+    cases he : evalTrunc fw tw fl (.word x) <;> simp [he, Scalar.concrete] at eq
+    exact congrArg Scalar.word eq
+  change s.has u at h
+  unfold truncateValue
+  split
+  · rename_i same
+    dsimp only
+    split
+    · rename_i ok
+      have q : u / 2^tw = s.lo / 2^tw :=
+        Nat.le_antisymm (Nat.le_trans (Nat.div_le_div_right h.2) (Nat.le_of_eq same.symm))
+          (Nat.div_le_div_right h.1)
+      have lo := Nat.mod_add_div s.lo (2^tw)
+      have hi := Nat.mod_add_div s.hi (2^tw)
+      have mid := Nat.mod_add_div u (2^tw)
+      rw [q] at mid
+      rw [← same] at hi
+      have bounds : maskU tw s.lo ≤ maskU tw u ∧ maskU tw u ≤ maskU tw s.hi := by
+        simp only [maskU, Span.has, Word] at *
+        omega
+      refine ⟨maskU tw u, congrArg some (defined
+        (fun on => Nat.lt_of_le_of_lt h.2 (ok.1 on)) ?_), bounds⟩
+      intro on
+      obtain ⟨eq, halves⟩ := ok.2 on
+      simp only [signedOf, Span.has, Word] at eq halves h bounds ⊢
+      split at eq <;> split at eq <;> split <;> split <;>
+        simp only [maskU] at * <;> omega
+    · trivial
+  split
+  · trivial
+  · rename_i off
+    simp at off
+    refine ⟨maskU tw u, congrArg some (defined (by simp [off]) (by simp [off])), ?_⟩
+    exact clip_sound (x := u) (b := none) trivial tw
+
 /-- Transfer a nonnegative signed interval through sign extension. Wider
 runtime words are deliberately left unbounded, since sext reads them raw. -/
 def signExtend (fw tw : Nat) : Bound → Bound
@@ -560,9 +616,8 @@ def inferValue (a : State) : Instr → Value
     guard (!nneg || s.hi < 2^(fw-1))
     some (some (clip tw (some s)))
   | .trunc fw tw v fl => do
-    guard (!fl.nsw && !fl.nuw)
     let b ← read a.regs fw v
-    some (some (clip tw (some (clip fw b))))
+    truncateValue fw tw fl (clip fw b)
   | .sext fw tw v => (read a.regs fw v).map (signExtend fw tw)
   | .freeze ty v => some ((read a.regs ty.bits v).getD none)
   | .alloca .. => some none
@@ -711,12 +766,14 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
       subst t
       exact bind _ (signExtend_sound fx _ _)
     case trunc fw tw v fl =>
-      simp [guard, failure] at fact
-      obtain ⟨⟨sw, uw⟩, u, hu, rfl⟩ := fact
+      obtain ⟨u, hu, eq⟩ := fact
       obtain ⟨x, hx, fx⟩ := operand h.1 hu
-      simp [applyInstr, hx, evalTrunc, sw, uw] at run
+      have ok := truncateValue_sound (tw := tw) fl (clip_sound fx fw)
+      rw [eq] at ok
+      obtain ⟨z, hz, fitz⟩ := ok
+      simp [applyInstr, hx, Option.some.inj hz] at run
       subst t
-      exact bind _ (clip_sound (b := some _) (clip_sound fx _) _)
+      exact bind z fitz
     case zext fw tw v nneg =>
       simp [guard, failure] at fact
       obtain ⟨u, hu, ok, rfl⟩ := fact

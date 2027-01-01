@@ -22,8 +22,10 @@ def main():
             for operand, port in (("%dx", "dx"), ("$255", 255)):
                 transfers.extend([f"in{suffix} {operand}, {reg}", f"out{suffix} {reg}, {operand}"])
                 expected.extend([("input", width, port), ("output", width, port)])
+        expected.append(("input", 1, "dx"))
         cases = {
             "ports": "; ".join(transfers),
+            "poll": "1: inb (%dx), %al; testb $0x20, %al; je 1b",
             "read": "endbr64; movq 8(%rdi), %rax; addq $1, %rax; ret",
             "transfer": "leaq 8(%rdi), %rsi; jmp read",
             "select_value": ("movzbl 8(%rdi,%r12,2), %eax; shrl $2, %eax; "
@@ -96,6 +98,24 @@ def main():
         assert report["layout_checked"] and set(report["tiers"].values()) == {len(expected)}
         ports = [json.loads(line) for line in (out / "ports.jsonl").read_text().splitlines()]
         assert [(r["direction"], r["width"], r["port"]) for r in ports] == expected
+        serial = report["serial"]
+        assert set(serial["tiers"].values()) == {1}
+        batch, = serial["batches"]
+        assert batch["inputs"] == [ports[0]["pc"], ports[-1]["pc"]]
+        assert batch["outputs"] == [ports[1]["pc"]]
+        focused = subprocess.check_output(
+            [SOLVE, "linked", "--ports", elf, "--work-dir", work / "io"], cwd=ROOT, text=True)
+        assert json.loads(focused)["ports"] == report
+        assert list(batch["tests"].values()) == [32]
+        # An incorrect readiness mask must fail against the original load map.
+        pc = int(next(iter(batch["tests"])), 16)
+        source = (out / "SerialReplay.lean").read_text()
+        bad = work / "WrongMask.lean"
+        bad.write_text(source.replace(f"⟨{pc}, 32⟩", f"⟨{pc}, 64⟩"))
+        stale = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                               env=dict(os.environ, LEAN_PATH=str(out)),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert stale.returncode and "false" in stale.stdout, stale.stdout
         shadow = work / "shadow"
         checked = json.loads(subprocess.check_output(
             [SOLVE, "linked", "--shadow", elf, "--work-dir", shadow], cwd=ROOT, text=True))
@@ -105,6 +125,12 @@ def main():
         spans = [json.loads(line) for line in (shadow / "shadow.jsonl").read_text().splitlines()]
         assert [row["op"] for row in spans] == ["cli", "sti", "sti"]
         assert spans[0]["bytes"] == "fa6548ff0508000000" and spans[1]["bytes"] == "fb58"
+        bound = json.loads(result)["step_bound"]
+        assert bound["tiers"]["Extracted"] == len(cases)
+        assert bound["tiers"]["ClosedForProperty"] == 4 and bound["largest"] == 6
+        steps = {row["symbols"][0]: row["steps"] for row in rows if "steps" in row}
+        assert set(steps) == {"alias_read", "transfer", "select_value", "split_path"}
+        assert steps["alias_read"] == 4 and steps["transfer"] == 2
         # Reverse the direction of the memory move, retaining the same length.
         load = bytes.fromhex("488b4708")
         assert image.count(load) == 1
@@ -112,12 +138,15 @@ def main():
         pattern = bytes.fromhex("eceee4ffe6ff")
         assert image.count(pattern) == 1
         mutated = image.replace(pattern, bytes.fromhex("eceee4ff9090"))
+        # Reversing the branch preserves port coverage but invalidates polling.
+        mutated = mutated.replace(bytes.fromhex("a82074fb"), bytes.fromhex("a82075fb"))
         elf.write_bytes(mutated.replace(load, bytes.fromhex("48894708")))
         changed = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "changed"],
                                           cwd=ROOT, text=True)
         assert json.loads(changed)["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2
         assert json.loads(changed)["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
+        assert json.loads(changed)["ports"]["serial"]["tiers"]["ClosedForProperty"] == 0
         after = json.loads(changed)["pointers"]
         assert after["landing"] == pointers["landing"]
         assert after["write_exclusion"]["ClosedForProperty"] == 0

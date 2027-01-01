@@ -32,6 +32,14 @@ refine the taken edge of an unsigned comparison. Arithmetic checks include
 shift counts, wrap flags, nonzero divisors and signed division overflow.
 An exact division needs more than a nonzero divisor and stays unsupported.
 
+For OR, the bits above the highest difference between interval endpoints
+are fixed. The mask allows the differing bit and every lower bit to be
+set, including bits clear at both endpoints. If these masks are disjoint
+and the upper sum fits, replay checks the `disjoint` promise and bounds the
+result by adding the interval endpoints. This also refines plain OR.
+Overlapping masks keep plain OR defined without a bound and leave
+`or disjoint` unproved.
+
 Search first tries arbitrary external replies. When a selector needs a call
 result, the solver checks the scalar ABI, layout and linkage, then includes
 the actual definitions used by the proof. A flat effect name must resolve
@@ -85,3 +93,34 @@ Standalone replay assigns each global name a symbolic nonzero pointer.
 weak reference. The forward checker treats a global as an arbitrary
 defined word. Unsupported pointer expressions, non-integral address
 spaces and explicitly non-64-bit pointer layouts remain open.
+
+## Pointer values across SSA choices
+
+`choices.ll` exercises pointer literals in both branches of a selection,
+predecessor-specific phi inputs and a nested return summary. An integral
+64-bit pointer literal is first read at its source integer width, then
+zero-extended or truncated. The same conversion applies to comparisons,
+freezes, cast operands and GEP bases. An unsupported pointer expression
+in a value alternative yields poison in replay. This keeps an unknown
+address from silently taking the null path.
+
+A defined condition with a known truth value requires only the selected
+arm to be defined. Otherwise the checker requires both arms and joins
+their full word intervals. Freezing a defined word preserves its bounds.
+Freezing poison or undef provides a defined word with no bound. For
+example, the two possible results in `choose_address` give a caller
+the interval [3, 7] through a freeze and a call. The caller needs both
+endpoints to justify its shift and remainder. The tests replay the same
+certificates after changing either bound or introducing poison.
+
+## Subtraction across calls
+
+For masked intervals `[a,b]` and `[c,d]`, subtraction yields `[a-d,b-c]`
+when `d ≤ a`. When `b < c`, every pair borrows, so replay adds the word
+modulus to both differences. Otherwise the result can include both zero
+and the maximum word. Replay then retains only definedness. In all cases
+the existing checks for `nuw` and `nsw` must succeed.
+
+The summary checks include `subtraction.ll`. Run
+`python3 tests/summary/subtraction.py` to isolate the shift, division and
+mixed-borrow callers and the rejected return promises and body mutations.

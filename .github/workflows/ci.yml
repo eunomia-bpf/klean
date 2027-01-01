@@ -56,7 +56,7 @@ jobs:
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
       - name: Build klean
         run: |
-          N=$(nproc); if [ "$N" -gt 4 ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / 4)) * 4 )); taskset -c "$B-$((B+3))" lake build; else lake build; fi
+          N=$(nproc); W=4; M=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max); if [ "$M" != "max" ] && [ "$M" -le 6442450944 ] 2>/dev/null; then W=2; fi; if [ "$N" -gt "$W" ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / W)) * W )); LAKE_JOBS=$W taskset -c "$B-$((B+W-1))" lake build; else LAKE_JOBS=$W lake build; fi
       - name: Save elan toolchain, Lake packages, and build artifacts
         if: steps.lean-cache.outputs.cache-hit != 'true'
         continue-on-error: true
@@ -71,14 +71,14 @@ jobs:
         run: python3 scripts/check_generic_only.py
       - name: Build extractor, solver, and umbrella CLIs
         run: |
-          N=$(nproc); if [ "$N" -gt 4 ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / 4)) * 4 )); taskset -c "$B-$((B+3))" lake build klean-extract klean-solve klean; else lake build klean-extract klean-solve klean; fi
+          N=$(nproc); W=4; M=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max); if [ "$M" != "max" ] && [ "$M" -le 6442450944 ] 2>/dev/null; then W=2; fi; if [ "$N" -gt "$W" ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / W)) * W )); LAKE_JOBS=$W taskset -c "$B-$((B+W-1))" lake build klean-extract klean-solve klean; else LAKE_JOBS=$W lake build klean-extract klean-solve klean; fi
           .lake/build/bin/klean-extract --help
           .lake/build/bin/klean-solve --help
           .lake/build/bin/klean extract --help
           .lake/build/bin/klean solve --help
       - name: Axiom selftest
         run: |
-          N=$(nproc); if [ "$N" -gt 4 ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / 4)) * 4 )); taskset -c "$B-$((B+3))" lake build Klean.AxiomSelftest; else lake build Klean.AxiomSelftest; fi
+          N=$(nproc); W=4; M=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max); if [ "$M" != "max" ] && [ "$M" -le 6442450944 ] 2>/dev/null; then W=2; fi; if [ "$N" -gt "$W" ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / W)) * W )); LAKE_JOBS=$W taskset -c "$B-$((B+W-1))" lake build Klean.AxiomSelftest; else LAKE_JOBS=$W lake build Klean.AxiomSelftest; fi
       - name: Bundle checks
         run: |
           lake env lean .klean/AxiomCheck.lean
@@ -126,6 +126,7 @@ jobs:
           python3 solver/flow/solve.py --help >/dev/null
           python3 usecases/linux/ci/smoke.py --lean
           PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 usecases/musl/ci/smoke.py
+          PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 usecases/busybox/ci/smoke.py
           python3 tests/llvm/diff_check.py /tmp/klean-llvm-diff
           python3 tests/llvm/symbolic_check.py /tmp/klean-llvm-symbolic
           python3 tests/llvm/ub_check.py /tmp/klean-llvm-ub
@@ -140,6 +141,9 @@ jobs:
           lake env lean tests/flow/check.lean
           lake env lean tests/callgraph/check.lean
           python3 -m unittest tests/callgraph/test_indirect_targets.py
+          python3 tests/binary/test_linked_array.py
+      - name: Forward selector certificates
+        run: python3 tests/summary/check.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks
@@ -148,6 +152,8 @@ jobs:
         run: lake env lean -DwarningAsError=true tests/compose/Layers.lean
       - name: Replay linked x86-64 function ranges
         run: python3 tests/boot/linked.py
+      - name: Linked ranges under interference
+        run: lake env lean -DwarningAsError=true tests/boot/interleave.lean
       - name: Linked image entry composition
         run: lake env lean -DwarningAsError=true tests/boot/check.lean
       - name: Entry code write protection

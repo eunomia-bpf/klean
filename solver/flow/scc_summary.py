@@ -1,7 +1,11 @@
 """Infer property-relative SCC summaries from a snapshot of Clang LLVM IR.
 
   klean-solve flow scc --work-dir ir --json graph.json --out-lean graph.lean
+  klean-solve flow scc --dispatch --work-dir ir --json results.json --out-lean results.lean
 
+Across a --work-dir snapshot, external constant tables can import symbolic
+targets from a unique matching definition, including its private callbacks.
+Use --memory to replay read-before-write and defined shared store contracts.
 The projected graph retains binding premises. The read_only and step_bound replays
 check emitted SSA bodies with symbolic imports, including every member
 of each immutable dispatch table. No credit for linked bytes or physical
@@ -13,10 +17,12 @@ from contextlib import closing
 from hashlib import sha256
 from io import StringIO
 import json
+import os
 from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import tempfile
 
 import indirect_targets as indirect
 import summary
@@ -28,7 +34,7 @@ VERSION = "callgraph-3"
 
 
 def ssa_body(fn, layout, edges):
-    """Use the scalar emitter for both properties, retaining symbolic imports."""
+    """Use the scalar emitter for all properties, retaining symbolic imports."""
     ops = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv",
            "urem", "srem", "icmp", "select", "zext", "sext", "trunc", "gep", "load",
            "alloca", "phi", "freeze", "call", "extractvalue", "ptrtoint", "inttoptr", "store"}
@@ -40,19 +46,33 @@ def ssa_body(fn, layout, edges):
             return None
         if any(i["op"] not in ops or "site" in i for i in block[:-1]):
             return None
-    # For pointer tables, the leading zero does not change the address.
-    # Reuse the scalar emitter with the element stride from the module ABI.
+
     def lower(ins):
-        if (ins["op"] == "gep" and not ins.get("addrspace")
-                and re.fullmatch(r"\[\d+ x ptr\]", ins["elem"]) and len(ins["steps"]) == 2
-                and ins["steps"][0][1] == "0" and ins["steps"][1][1].startswith("%")
-                and layout.available and layout.index_bits == 64 and layout.pointers[0] == (64, 64)
-                and 0 not in layout.non_integral):
-            return dict(ins, steps=ins["steps"][1:], stride_bytes=layout.pointers[0][0] // 8)
-        return ins
+        # Dynamic record selection followed by a constant field path.
+        # Materialize both displacements using the module allocation layout.
+        if ins["op"] != "gep" or ins.get("addrspace") or "stride_bytes" in ins:
+            return [ins]
+        array = re.fullmatch(r"\[\d+ x (.+)\]", ins["elem"])
+        steps = ins["steps"]
+        if (not array or len(steps) < 2 or steps[0][1] != "0"
+                or not steps[1][1].startswith("%") or not ins.get("result")):
+            return [ins]
+        offset = layout.fixed_gep(ins["elem"], [steps[0], (steps[1][0], "0"), *steps[2:]])
+        shape = layout.layout(array[1])
+        if offset is None or not shape or shape["size_bits"] % 8:
+            return [ins]
+        scaled = dict(ins, steps=[steps[1]], stride_bytes=shape["size_bits"] // 8)
+        if not offset:
+            return [scaled]
+        tmp = "%table." + ins["result"][1:]
+        while tmp in names:
+            tmp += "."
+        names.add(tmp)
+        return [dict(scaled, result=tmp), dict(ins, base=tmp, byte_offset=offset)]
 
     if any(i.get("indirect") for _, _, i in extract.instructions(fn)):
-        fn = dict(fn, blocks=[(label, list(map(lower, block))) for label, block in blocks])
+        names = set(fn["pnames"]) | {i.get("result") for _, _, i in extract.instructions(fn)}
+        fn = dict(fn, blocks=[(label, [x for i in block for x in lower(i)]) for label, block in blocks])
     out = StringIO()
     extract.emit_lean_fn(out, fn)
     definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
@@ -146,7 +166,7 @@ def call_info(fn, attrs):
     return calls
 
 
-def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None):
+def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=False, table_imports=()):
     text = path.read_text() if text is None else text
     # The forward solver also uses the shared scanner through reduced_product.
     # Keep its raw call inventory intact and specialize only this replay.
@@ -164,16 +184,25 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None):
             row["direct"] = sorted(set(row["direct"]) | {"result"})
         row.update(sites=imports, scalar_sites=internal, body=ssa_body(fn, layout, forward.edges))
 
+        if memory and row["body"]:
+            row["memory"] = memory_input(fn, row)
+
     yield from scan_functions(unit, text, extract.iter_functions(text), owned, rules, ambiguous,
-                              prepare=prepare)
+                              prepare=prepare, table_imports=table_imports)
 
 
-def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *, prepare=None):
+def implementation_id(unit, module_digest, fn):
+    """Bind a call-graph row to its snapshot path, complete module and definition."""
+    return digest([unit, module_digest, fn["header"]])
+
+
+def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *, prepare=None,
+                   table_imports=()):
     """Share a single parsed snapshot with clients that also need SSA bodies."""
     module = digest(text)
-    data_layout = extract.DataLayout(text, {})
-    layout = re.findall(r"^target (?:datalayout|triple) = .+$", text, re.M)
-    tables = indirect.initializers(text, owned, ambiguous=ambiguous)
+    data_layout = extract.DataLayout(text, {"%" + n: ty for n, ty in extract.parse_types(text)})
+    layout = indirect.target_layout(text)
+    tables = indirect.initializers(text, owned, ambiguous, table_imports)
     attrs = dict(re.findall(r"^attributes (#\d+) = \{ (.*) \}$", text, re.M))
     for fn in functions:
         name = fn["name"]
@@ -204,14 +233,14 @@ def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *
                 if op not in ("call", "callbr", "invoke") or "site" in ins:
                     continue
                 target = (points.get((b, i)) if ins["indirect"] else
-                          indirect.Targets(frozenset([ins["callee"]])))
+                          indirect.Targets.single(ins["callee"]))
                 sites.append(dict(block=b, index=i, operand=ins["operand"], indirect=ins["indirect"],
                                   args=ins["args"], target=target))
         if len(info) != len(sites) or any(s["operand"] != c[0] for s, c in zip(sites, info)):
             info = [(None, None, False)] * len(sites)
         for site, (_, sig, readonly) in zip(sites, info):
             site.update(signature=[layout, sig] if sig else None, readonly=readonly)
-        row = dict(unit=unit, name=name, implementation=digest([unit, module, fn["header"]]),
+        row = dict(unit=unit, name=name, implementation=implementation_id(unit, module, fn),
                    local=bool(re.match(r"define (?:private|internal) ", head)),
                    abi=[layout, abi] if abi else None, direct=sorted(direct), sites=sites)
         if prepare:
@@ -241,22 +270,31 @@ def resolve(rows, rules, frames):
             sig = site.pop("signature")
             resolved = {}
             if proposal and sig:
-                for name in proposal.initial | proposal.updates:
-                    idx = local.get((row["unit"], name))
+                sources = set()
+                for ref in proposal.initial | proposal.updates:
+                    if isinstance(ref, indirect.ImportedTarget):
+                        unit, name = ref.unit, ref.name
+                        sources.add((unit, ref.table, ref.module))
+                    else:
+                        unit, name = row["unit"], ref
+                    idx = local.get((unit, name))
                     if idx is None or not rows[idx]["local"]:
                         if len(public[name]) != 1:
                             break
                         idx = public[name][0]
                     if rows[idx]["abi"] != sig:
                         break
-                    resolved[name] = idx
+                    resolved[ref] = idx
                 else:
                     ids = sorted(set(resolved.values()))
                     site.update(targets=ids, abi=abis[digest(sig)], needs_ownership=proposal.needs_ownership,
-                                initial=sorted(resolved[n] for n in proposal.initial),
-                                updates=sorted(resolved[n] for n in proposal.updates))
+                                initial=proposal.ordered_initial(resolved),
+                                updates=sorted({resolved[n] for n in proposal.updates}))
+                    if sources:
+                        site["imported_tables"] = [dict(unit=u, table=t, module=m)
+                                                   for u, t, m in sorted(sources)]
                     edges.update(ids)
-                    if any(("calls", n) in rules for n in resolved):
+                    if any(("calls", rows[j]["name"]) in rules for j in ids):
                         row["direct"] = sorted(set(row["direct"]) | {"resource"})
                     continue
             site["targets"] = []
@@ -304,6 +342,141 @@ def infer(rows, graph, version, db):
         components.append(dict(members=members, dependencies=deps, effects=effects, key=key,
                                recursive=len(members) > 1 or members[0] in graph[members[0]]))
     return components, hits
+
+
+def memory_input(fn, row):
+    """Retain the order of accesses and imports, including across joins."""
+    import forward
+
+    if "Val.undef" in row["body"][0]:
+        return None
+    sites = {(s["block"], s["index"]): n for n, s in enumerate(row["sites"])}
+    events, direct, literals = {}, set(), True
+    for b, (label, block) in enumerate(fn["blocks"]):
+        events[label] = []
+        for i, ins in enumerate(block):
+            if ins["op"] in ("load", "store"):
+                events[label].append(ins["op"])
+                direct.add(ins["op"])
+                if ins["op"] == "store":
+                    match = re.match(r"store (?:volatile )?(?:i\d+|ptr) ([-@\w.$]+), ptr ", ins["raw"])
+                    literals &= bool(match and forward.known(set(), match[1]))
+            elif (b, i) in sites:
+                events[label].append(sites[b, i])
+    leaves = forward.solve(fn) if not sites and "store" in direct else {}
+    return events, direct, literals, leaves
+
+
+def order_marks(cfg, events, calls, reads):
+    """Propagate the may-write phase to every successor, including back edges."""
+    edges = {b: dst for b, _, dst in cfg}
+    if len(edges) != len(cfg) or any(t not in edges for dst in edges.values() for t in dst):
+        return None
+    if not reads:
+        return sorted(edges)  # Also callable after a write.
+    effects = {**calls, "load": {"load"}, "store": {"store"}}
+    pending = [dst for b, body in events.items() if any("store" in effects[x] for x in body)
+               for dst in edges[b]]
+    marked = set()
+    while pending:
+        b = pending.pop()
+        if b not in marked:
+            marked.add(b)
+            pending.extend(edges[b])
+    for b, body in events.items():
+        late = b in marked
+        for event in body:
+            if late and "load" in effects[event]:
+                return None
+            late |= "store" in effects[event]
+    return sorted(marked)
+
+
+def memory_plans(rows, graph, components, cfgs, inputs):
+    """Compute SCC-wide footprints first. Reject a whole component when
+    any member fails, independently for each property. Keep only roots
+    with relevant effects and the implementations they actually import.
+    """
+    footprints = {}
+    plans = {"AccessOrder": {}, "DefinedStores": {}}
+    for component in components:
+        members = component["members"]
+        inside = set(members)
+        deps = {j for i in members for j in graph[i]} - inside
+        if (not deps <= footprints.keys() or any(not inputs[i] for i in members)
+                or any(not s["targets"] or s["needs_ownership"] for i in members for s in rows[i]["sites"])):
+            continue
+        footprint = set().union(*(inputs[i][1] for i in members), *(footprints[j] for j in deps))
+        footprints.update(dict.fromkeys(members, footprint))
+        for key, checked in plans.items():
+            if not deps <= checked.keys():
+                continue
+            group = {}
+            for i in members:
+                events, direct, literals, leaves = inputs[i]
+                sources = None
+                if key == "AccessOrder":
+                    calls = {n: set().union(*(footprints[j] for j in site["targets"]))
+                             for n, site in enumerate(rows[i]["sites"])}
+                    marked = order_marks(cfgs[i], events, calls, "load" in footprint)
+                    if marked is None:
+                        break
+                else:
+                    # A resumed register file is arbitrary. Only a fresh leaf
+                    # entry can use a register-dependent payload certificate.
+                    if not literals:
+                        sources = leaves.get(key)
+                        if sources is None:
+                            break
+                    marked = sorted(events)
+                relevant = "store" in footprint and (key == "DefinedStores" or "load" in footprint)
+                group[i] = dict(marked=marked, sources=sources, footprint=sorted(footprint),
+                                local=sorted(direct), relevant=relevant, baseline=leaves.get(key))
+            else:
+                checked.update(group)
+
+    for key, checked in plans.items():
+        pending = [i for i, plan in checked.items() if plan["relevant"]]
+        needed = {}
+        while pending:
+            i = pending.pop()
+            if i not in needed:
+                needed[i] = checked[i]
+                pending.extend(graph[i])
+        plans[key] = needed
+    return plans
+
+
+def memory_uses(rows, checked):
+    # Audit every import of a counted caller. In open callers count only
+    # discharges where every alternative has the relevant footprint.
+    roots = {i for i, plan in checked.items() if plan["relevant"]}
+    return [(i, s) for i, s in discharged(rows, checked)
+            if i in roots or all(j in roots for j in s["targets"])]
+
+
+def memory_coverage(rows, plans, uses):
+    stats = {}
+    for key, checked in plans.items():
+        name, title = (("access_order", "read before write") if key == "AccessOrder" else
+                       ("defined_stores", "defined shared stores"))
+        roots = [i for i, plan in checked.items() if plan["relevant"]]
+        for i, plan in checked.items():
+            rows[i][name] = dict(**plan, residual=[])
+        for _, site in uses[key]:
+            site[name + "_discharged"] = True
+        sites = [s for i in roots for s in rows[i]["sites"]]
+        stats[name] = dict(property=title + " on emitted SSA with symbolic imports",
+                           machine="Solver.CallGraph.ReadOnly.machine", theorem="Solver.CallGraph.Memory.verified",
+                           before=dict(ClosedForProperty=sum(checked[i]["baseline"] is not None for i in roots)),
+                           after=dict(Extracted=len(rows), LocallyCertified=len(roots),
+                                      ConditionallyMachineVerified=len(roots), ClosedForProperty=len(roots),
+                                      callers_with_imports=sum(bool(rows[i]["sites"]) for i in roots),
+                                      discharged_sites=len(uses[key]),
+                                      sites_in_closed_callers=len(sites),
+                                      indirect_in_closed_callers=sum(s["indirect"] for s in sites),
+                                      supporting_bodies=len(checked) - len(roots)))
+    return stats
 
 
 def read_only_plan(rows, components, definitions):
@@ -406,20 +579,29 @@ def coverage(rows, components, indices, uses, plans=None):
                                                     for c in components)))
 
 
-def render_property(rows, indices, uses, plans=None):
+def render_property(rows, indices, uses, plans=None, *, memory=None):
     """Share the program partition, leaf comparison and site audits."""
     import forward
 
-    bounded = plans is not None
-    key, ns, ty = (("step_bound", "Budget", "Code") if bounded
-                   else ("read_only", "ReadOnly", "Image"))
     if not indices:
         return ""
-    lines = [f"namespace Replay{ns}"]
-    before = [i for i in indices if baseline(rows[i], key)]
+    mode = ""
+    if memory:
+        key, plans = memory
+        ns, ty = "Memory", "Code"
+        mode = " .order" if key == "AccessOrder" else " .defined"
+        before = [i for i in indices if plans[i]["baseline"] is not None]
+    else:
+        key, ns, ty = (("step_bound", "Budget", "Code") if plans is not None
+                       else ("read_only", "ReadOnly", "Image"))
+        before = [i for i in indices if baseline(rows[i], key)]
+    namespace = "Replay" + (key if memory else ns)
+    lines = [f"namespace {namespace}"]
     for i in before:
         name = f'Input{i}.fn_{extract.lean_symbol(rows[i]["name"])}'
-        if bounded:
+        if memory:
+            lines.append(forward.statement(i, name, key, plans[i]["baseline"]))
+        elif plans is not None:
             lines.append(forward.statement(i, name, "StepBound", plans[i]))
         else:
             lines.append(f"theorem cert_{i} : Solver.EndToEnd.ReadOnly.Verified {name} :=\n"
@@ -434,7 +616,12 @@ def render_property(rows, indices, uses, plans=None):
                 raise ValueError("ambiguous SSA import")
         imports = ", ".join(f"({json.dumps(k)}, {v})" for k, v in links.items())
         body = f'⟨0x{row["implementation"]}, {name}, [{imports}]⟩'
-        if bounded:
+        if memory:
+            plan = plans[i]
+            writes = str("store" in plan["footprint"]).lower()
+            keys = "none" if plan["sources"] is None else "some " + json.dumps(plan["sources"])
+            body = f'⟨{body}, {writes}, {json.dumps(plan["marked"])}, {keys}⟩'
+        elif plans is not None:
             ranks, limit = plans[i]
             body = f"⟨{body}, {forward.pairs(ranks)}, {limit}⟩"
         return f"(.leaf {i} {body})"
@@ -447,10 +634,12 @@ def render_property(rows, indices, uses, plans=None):
         mid = (lo + hi) // 2
         return f"(.fork {indices[mid]} {tree(lo, mid)}\n{tree(mid, hi)})"
 
+    checker = f"{ns}.checkPart{mode}"
+
     def split(lo, hi):
         if hi - lo <= 32:
             lines.append(f"def code{lo} : {ns}.{ty} := {tree(lo, hi)}")
-            proofs.append(f"theorem checked{lo} : {ns}.checkPart graph program code{lo} = true "
+            proofs.append(f"theorem checked{lo} : {checker} graph program code{lo} = true "
                           ":= by decide +kernel")
             return f"code{lo}", f"checked{lo}"
         mid = (lo + hi) // 2
@@ -460,15 +649,16 @@ def render_property(rows, indices, uses, plans=None):
                 f"({ns}.combine {indices[mid]} {ha} {hb})")
 
     program, proof = split(0, len(indices))
-    term = (f"Budget.verified {proof}" if bounded else
-            f"ReadOnly.verified graphOK {proof} (by decide +kernel)")
+    claim = f"{ns}.Verified{mode}"
+    term = (f"ReadOnly.verified graphOK {proof} (by decide +kernel)" if ns == "ReadOnly"
+            else f"{ns}.verified {proof}")
     lines.extend([f"def program : {ns}.{ty} := {program}", *proofs,
-                  f"theorem closed : {ns}.Verified program := {term}"])
+                  f"theorem closed : {claim} program := {term}"])
     audits = ["``closed"]
     for offset in range(0, len(uses), 64):
         entries = ", ".join(f'⟨{i}, {s["initial"]}⟩' for i, s in uses[offset:offset+64])
         lines.append(f"def uses{offset} : List ReadOnly.Use := [{entries}]\n"
-                     f"theorem sites{offset} : {ns}.Discharged program uses{offset} :=\n"
+                     f"theorem sites{offset} : {ns}.Discharged{mode} program uses{offset} :=\n"
                      f"  {ns}.discharge (g := graph) closed (by decide +kernel)")
         audits.append(f"``sites{offset}")
     lines.append("run_meta do\n  let env ← Lean.getEnv\n"
@@ -476,10 +666,283 @@ def render_property(rows, indices, uses, plans=None):
                  '    throwError "SSA audit failed"')
     if before:
         lines.append(f"  for i in ({before} : List Nat) do\n"
-                     f'    unless Klean.constantOk env (Lean.Name.str (Lean.Name.mkSimple "Replay{ns}") s!"cert_{{i}}") do\n'
+                     f'    unless Klean.constantOk env (Lean.Name.str (Lean.Name.mkSimple "{namespace}") s!"cert_{{i}}") do\n'
                      '      throwError "leaf audit failed"')
-    lines.append(f"end Replay{ns}")
+    lines.append(f"end {namespace}")
     return "\n".join(lines)
+
+
+def result_scan(loaded, owned, rules):
+    """Keep the exact same parsed SSA snapshot for linkage and return proofs."""
+    functions, rows = [], []
+    ambiguous, imports = indirect.table_imports({unit: text for unit, _, text in loaded})
+    for unit, _, text in loaded:
+        parsed = list(extract.iter_functions(text))
+        rows.extend(scan_functions(unit, text, parsed, owned, rules, ambiguous, table_imports=imports[unit]))
+        for fn in parsed:
+            del fn["header"], fn["body"]
+        functions.extend(parsed)
+    return functions, rows
+
+
+def result_bindings(rows):
+    """The effect interface has a single name per direct import. Two
+    occurrences with different ABIs cannot share a result guarantee."""
+    bindings, edges = [], {}
+    for i, row in enumerate(rows):
+        names = {}
+        for site in row["sites"]:
+            if site["indirect"]:
+                continue
+            name = site["operand"][1:]
+            ids = site["targets"]
+            dst = ids[0] if len(ids) == 1 else None
+            names[name] = dst if names.get(name, dst) == dst else None
+        bindings.append(names)
+        edges[i] = sorted({j for j in names.values() if j is not None})
+    return bindings, edges
+
+
+def result_plan(functions, rows):
+    """Find direct dependencies bottom up, then require every alternative at
+    each result-consuming site. Keep selector safety and returns independent."""
+    import reduced_product as rp
+
+    bindings, edges = result_bindings(rows)
+    posts, plans, ranks = rp.analyze(functions, bindings, edges)
+    consumers = []
+    selectors = {}
+    for i, (fn, row) in enumerate(zip(functions, rows, strict=True)):
+        if any(ins["op"] in ("cbr", "switch") for _, _, ins in extract.instructions(fn)):
+            proof = rp.dispatch(i, functions, bindings, posts, plans)
+            if proof:
+                selectors[i] = proof
+        for site in row["sites"]:
+            ins = fn["blocks"][site["block"]][1][site["index"]]
+            if (ins["op"] == "call" and ins.get("result") and "checked" not in ins
+                    and site["targets"] and all(posts[j] is not None for j in site["targets"])):
+                consumers.append((i, site))
+
+    returns = {}
+    for i in sorted({j for _, site in consumers for j in site["targets"]}):
+        if not re.fullmatch(r"ptr|i[1-9]\d*", functions[i]["ret"]):
+            continue
+        selected = rp.closure(i, plans[i], functions, bindings, plans)
+        if selected:
+            returns[i] = rp.compact(functions, selected)
+    uses = [(i, s) for i, s in consumers if all(j in returns for j in s["targets"])]
+    linked = {}
+    routes = defaultdict(dict)
+    for i, site in uses:
+        if (site["indirect"] and not site["needs_ownership"] and site["operand"].startswith("%")
+                and i not in selectors):
+            routes[i][site["operand"]] = site
+    for i, imports in routes.items():
+        fn = functions[i]
+        if not any(ins["op"] in ("cbr", "switch") for _, _, ins in extract.instructions(fn)):
+            continue
+        # One SSA register can occur at several sites. All must agree, including
+        # unresolved occurrences. The checker rewrites the original body itself.
+        if any(s["targets"] != imports[s["operand"]]["targets"] or s.get("needs_ownership")
+               for s in rows[i]["sites"] if s["operand"] in imports):
+            continue
+
+        def substitute(ins):
+            if ins["op"] == "call" and ins["operand"] in imports:
+                return dict(ins, callee="#indirect.result", indirect=False)
+            return ins
+
+        linked_fn = dict(fn, blocks=[(label, list(map(substitute, block))) for label, block in fn["blocks"]])
+        cuts = rp.infer(linked_fn, {"#indirect.result": rp.WORD})
+        if cuts is not None:
+            linked[i] = (imports, cuts)
+    for i in selectors.keys() | returns.keys() | linked.keys():
+        rows[i]["definition_sha256"] = sha256(rp.declaration(functions[i]).encode()).hexdigest()
+    return ranks, selectors, returns, uses, linked
+
+
+def render_results(functions, rows, ranks, selectors, returns, uses, linked):
+    import reduced_product as rp
+
+    chunks, lines, audits = [], [], []
+
+    def flush():
+        if not audits:
+            return
+        for j in range(0, len(audits), 128):
+            lines.append("run_meta do\n  let env ← Lean.getEnv\n"
+                         f"  unless (Klean.badAxiomsOf env [{', '.join(audits[j:j+128])}]).isEmpty do\n"
+                         '    throwError "return summary audit failed"')
+        chunks.append("namespace ResultReplay\n" + "\n".join(lines) + "\nend ResultReplay")
+        lines.clear()
+        audits.clear()
+
+    def record(name):
+        audits.append(f"``{name}")
+        if len(audits) >= 64 or sum(map(len, lines)) >= 750_000:
+            flush()
+
+    for i, selected in selectors.items():
+        decls, names = rp.table(f"S{i}", functions, selected, ranks)
+        lines.append(decls)
+        lines.append(f"theorem selector{i} : Returns.Stable {names[0]}.fn [{', '.join(names)}] :=\n"
+                     "  Returns.stable (by decide +kernel)")
+        record(f"selector{i}")
+    flush()
+    first_result = len(chunks)
+    for i, selected in returns.items():
+        decls, names = rp.table(f"R{i}", functions, selected, ranks)
+        lines.append(decls)
+        lines.append(f"def body{i} : Returns.Body := ⟨{i}, 0x{rows[i]['implementation']}, "
+                     f"{{ {names[0]} with selectors := false }}, [{', '.join(names[1:])}]⟩\n"
+                     f"theorem result{i} : Returns.Verified graph body{i} :=\n"
+                     "  Returns.verified (by decide +kernel)")
+        record(f"result{i}")
+    flush()
+    first_use = len(chunks)
+    groups = {}
+    for i, site in uses:
+        ids = site["targets"]
+        slots = f'⟨{site["initial"]}, {site["updates"]}, {ids}⟩'
+        key = (i, site["abi"], slots)
+        if key in groups:
+            continue
+        k = groups[key] = len(groups)
+        bodies = ", ".join(f"⟨body{j}, result{j}⟩" for j in ids)
+        lines.append(f"def group{k} : Returns.Group graph := ⟨{i}, {site['abi']}, {slots}, [{bodies}]⟩\n"
+                     f"theorem supplies{k} : Returns.Supplies group{k} :=\n"
+                     "  Returns.supplies (by decide +kernel)")
+        audits.append(f"``supplies{k}")
+    for i, (imports, cuts) in linked.items():
+        routes = []
+        for operand, site in imports.items():
+            slots = f'⟨{site["initial"]}, {site["updates"]}, {site["targets"]}⟩'
+            k = groups[i, site["abi"], slots]
+            routes.append(f"⟨{json.dumps(operand[1:])}, group{k}, supplies{k}⟩")
+        fn = functions[i]
+        name = f"Indirect{i}.fn_{extract.lean_symbol(fn['name'])}"
+        lines.append(f"namespace Indirect{i}\n{rp.declaration(fn)}end Indirect{i}\n"
+                     f"def routes{i} : List (Returns.Route graph) := [{', '.join(routes)}]\n"
+                     f"theorem routed{i} : Returns.Linked routes{i} {name} {rp.certificate(cuts)} :=\n"
+                     "  Returns.linked (by decide +kernel)")
+        audits.append(f"``routed{i}")
+    flush()
+    return chunks, range(first_result, first_use)
+
+
+def replay_results(header, chunks, results):
+    """Replay the graph once. Only result proofs must be imported by later
+    site proofs. A fresh module directory prevents reuse across snapshots."""
+    prelude = ("open Solver.CallGraph Klean.Llvm\n"
+               "set_option maxRecDepth 100000\nset_option maxHeartbeats 0\n")
+    with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as temp:
+        directory = Path(temp)
+        env = os.environ.copy()
+        env["LEAN_PATH"] = os.pathsep.join(filter(None, [temp, env.get("LEAN_PATH")]))
+
+        def check(name, code, export):
+            path = directory / f"{name}.lean"
+            path.write_text(code)
+            cmd = ["lake", "env", "lean", "-j2", "-DwarningAsError=true", "-R", temp]
+            if export:
+                cmd.extend(["-o", str(path.with_suffix(".olean"))])
+            subprocess.run([*cmd, str(path)], cwd=ROOT, env=env, check=True)
+
+        check("ResultGraph", header, True)
+        imports = "import ResultGraph\n"
+        for i, chunk in enumerate(chunks):
+            name = f"ReturnPart{i}"
+            deps = imports if i >= results.stop else "import ResultGraph\n"
+            check(name, deps + prelude + chunk, i in results)
+            if i in results:
+                imports += f"import {name}\n"
+
+
+def result_coverage(rows, ranks, selectors, returns, uses, linked):
+    for i, (imports, _) in linked.items():
+        rows[i]["symbolic_dispatch"] = dict(imports=list(imports), residual=[])
+    for i, plan in selectors.items():
+        rows[i]["dispatch"] = dict(dependencies=list(plan)[1:], residual=[])
+    for i, plan in returns.items():
+        post = plan[i].post
+        rows[i]["defined_return"] = dict(dependencies=list(plan)[1:], rank=ranks[i],
+                                         lower=post.lo, upper=post.hi)
+    for _, site in uses:
+        site["defined_result"] = "requires_ownership" if site["needs_ownership"] else "symbolic"
+    return dict(symbolic_dispatch=dict(property="defined selectors with symbolic table imports",
+                                       theorem="Solver.CallGraph.Returns.linked",
+                                       additional_callers=len(linked)),
+                dispatch=dict(property="defined SSA selectors under poison refinement",
+                              theorem="Solver.CallGraph.Returns.stable",
+                              Extracted=len(rows), LocallyCertified=len(selectors),
+                              ConditionallyMachineVerified=len(selectors), ClosedForProperty=len(selectors),
+                              using_summaries=sum(bool(plan[i].dependencies) for i, plan in selectors.items())),
+                defined_return=dict(property="successful SSA returns of referenced scalar implementations",
+                                    theorem="Solver.CallGraph.Returns.verified",
+                                    LocallyCertified=len(returns),
+                                    using_summaries=sum(bool(plan[i].dependencies) for i, plan in returns.items()),
+                                    symbolic_sites=sum(not s["needs_ownership"] for _, s in uses),
+                                    indirect_sites=sum(s["indirect"] and not s["needs_ownership"] for _, s in uses),
+                                    ownership_sites=sum(s["needs_ownership"] for _, s in uses)))
+
+
+def replay(args, db, components, code, parts=None):
+    if not args.propose_only:
+        if parts is not None:
+            replay_results(*parts)
+        else:
+            subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
+                           input=code, text=True, cwd=ROOT, check=True)
+        with db:
+            db.executemany("INSERT OR REPLACE INTO summaries VALUES (?, ?)",
+                           [(c["key"], json.dumps(c["effects"])) for c in components])
+
+
+def write_report(args, stats, version, components, rows):
+    args.json.write_text(json.dumps(dict(stats=stats, version=version, components=components,
+                                         required_frames=args.require_frame, owned=args.owned, rows=rows), indent=1))
+
+
+def dispatch_main(ap, args, paths, rules):
+    import reduced_product as rp
+
+    loaded = [(unit, path, path.read_text()) for unit, path in paths]
+    functions, rows = result_scan(loaded, set(args.owned), rules)
+    del loaded
+    if not rows:
+        ap.error("no definitions in input")
+    for row in rows:
+        row.pop("definition", None)
+    try:
+        graph = resolve(rows, rules, set(args.require_frame))
+    except ValueError as err:
+        ap.error(str(err))
+    sources = [__file__, rp.__file__, indirect.__file__, summary.__file__, extract.__file__,
+               summary.flow.__file__, ROOT / "lean-toolchain", ROOT / "lake-manifest.json",
+               ROOT / "solver/Solver/EndToEnd/SSA.lean", ROOT / "solver/Solver/EndToEnd/Dispatch.lean",
+               *sorted((ROOT / "solver/Solver/Llvm").glob("*.lean")),
+               *sorted((ROOT / "solver/Solver/Core").glob("*.lean")),
+               *sorted((ROOT / "solver/Solver/CallGraph").glob("*.lean"))]
+    if args.pack:
+        sources.append(args.pack)
+    version = digest([VERSION, "dispatch", fingerprint(sources), sorted(args.owned), sorted(args.require_frame)])
+    with closing(sqlite3.connect(args.cache or ":memory:")) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS summaries (id TEXT PRIMARY KEY, effects TEXT NOT NULL)")
+        components, hits = infer(rows, graph, version, db)
+        results = result_plan(functions, rows)
+        header = "import Solver.CallGraph.Returns\n" + render(rows)
+        chunks, exports = render_results(functions, rows, *results)
+        code = "\n".join([header, "open Klean.Llvm", *chunks])
+        if args.out_lean:
+            args.out_lean.write_text(code)
+        replay(args, db, components, code, (header, chunks, exports) if len(chunks) > 1 else None)
+    stats = dict(functions=len(rows), components=len(components), cache_hits=hits,
+                 recursive=sum(c["recursive"] for c in components), replayed=not args.propose_only)
+    if not args.propose_only:
+        stats.update(result_coverage(rows, *results))
+    if args.json:
+        write_report(args, stats, version, components, rows)
+    print(json.dumps(stats))
 
 
 def render(rows):
@@ -546,11 +1009,15 @@ def main():
     inputs.add_argument("--work-dir", type=Path, help="snapshot of .ll translation units")
     inputs.add_argument("--ir", type=Path, help="one .ll translation unit")
     ap.add_argument("--pack", type=Path)
+    ap.add_argument("--dispatch", action="store_true",
+                    help="replay scalar return summaries and selector proofs on emitted SSA")
     ap.add_argument("--owned", action="append", default=[], help="mutable global with ownership obligation")
     ap.add_argument("--require-frame", action="append", default=[],
                     metavar="IMPLEMENTATION:BLOCK:INDEX:EFFECT",
                     help="require an external resource or write frame as a theorem premise "
                          "at an unresolved site identified by --json")
+    ap.add_argument("--memory", action="store_true",
+                    help="replay access order and defined stores across symbolic imports")
     ap.add_argument("--cache", type=Path, help="SQLite summary cache")
     ap.add_argument("--json", type=Path)
     ap.add_argument("--out-lean", type=Path)
@@ -559,11 +1026,14 @@ def main():
     paths = ([(args.ir.name, args.ir)] if args.ir else
              [(p.relative_to(args.work_dir).as_posix(), p) for p in sorted(args.work_dir.rglob("*.ll"))])
     rules = summary.load_pack(args.pack) if args.pack else {}
+    if args.dispatch:
+        return dispatch_main(ap, args, paths, rules)
     loaded = [(unit, path, path.read_text()) for unit, path in paths]
-    ambiguous = indirect.ambiguous_globals(text for _, _, text in loaded)
+    ambiguous, imports = indirect.table_imports({unit: text for unit, _, text in loaded})
     rows = [r for unit, path, text in loaded
-            for r in scan(unit, path, set(args.owned), rules, ambiguous=ambiguous, text=text)]
-    del loaded
+            for r in scan(unit, path, set(args.owned), rules, ambiguous, text, memory=args.memory,
+                          table_imports=imports[unit])]
+    del loaded, imports
     if not rows:
         ap.error("no definitions in input")
     definitions, cfgs = {}, {}
@@ -581,6 +1051,8 @@ def main():
                ROOT / "solver/Solver/Machine/Relocation.lean",
                ROOT / "solver/Solver/EndToEnd/ReadOnly.lean",
                ROOT / "solver/Solver/EndToEnd/StepBound.lean",
+               ROOT / "solver/Solver/EndToEnd/DefinedStores.lean",
+               ROOT / "solver/Solver/EndToEnd/AccessOrder.lean",
                ROOT / "solver/Solver/Certificate/Cutpoint.lean",
                ROOT / "solver/Solver/EndToEnd/SSA.lean",
                ROOT / "solver/Solver/Llvm/Effect.lean",
@@ -589,27 +1061,33 @@ def main():
                *sorted((ROOT / "solver/Solver/CallGraph").glob("*.lean"))]
     if args.pack:
         sources.append(args.pack)
-    version = digest([VERSION, fingerprint(sources), sorted(args.owned), sorted(args.require_frame)])
+    version = digest([VERSION, fingerprint(sources), args.memory, sorted(args.owned), sorted(args.require_frame)])
+    if args.memory:
+        # Keep the transient search facts out of cached effect summaries.
+        facts = {i: row.pop("memory", None) for i, row in enumerate(rows)}
     with closing(sqlite3.connect(args.cache or ":memory:")) as db:
         db.execute("CREATE TABLE IF NOT EXISTS summaries (id TEXT PRIMARY KEY, effects TEXT NOT NULL)")
         components, hits = infer(rows, graph, version, db)
-        indices = read_only_plan(rows, components, definitions)
-        plans = step_plan(rows, components, cfgs)
-        uses = discharged(rows, indices)
-        bounded_uses = discharged(rows, plans)
-        inputs = [f"namespace Input{i}\n{definitions[i]}\nend Input{i}"
-                  for i in sorted(set(indices) | plans.keys())]
-        code = "\n".join([render(rows), "open Klean.Llvm", *inputs,
-                          render_property(rows, indices, uses),
-                          render_property(rows, sorted(plans), bounded_uses, plans)])
+        if args.memory:
+            memory = memory_plans(rows, graph, components, cfgs, facts)
+            chosen = set().union(*memory.values())
+            header = "import Solver.CallGraph.Memory\n" + render(rows)
+            memory_sites = {key: memory_uses(rows, plan) for key, plan in memory.items()}
+            proofs = [render_property(rows, sorted(plan), memory_sites[key], memory=(key, plan))
+                      for key, plan in memory.items()]
+        else:
+            indices = read_only_plan(rows, components, definitions)
+            plans = step_plan(rows, components, cfgs)
+            uses = discharged(rows, indices)
+            bounded_uses = discharged(rows, plans)
+            chosen = set(indices) | plans.keys()
+            header = render(rows)
+            proofs = [render_property(rows, indices, uses), render_property(rows, sorted(plans), bounded_uses, plans)]
+        inputs = [f"namespace Input{i}\n{definitions[i]}\nend Input{i}" for i in sorted(chosen)]
+        code = "\n".join([header, "open Klean.Llvm", *inputs, *proofs])
         if args.out_lean:
             args.out_lean.write_text(code)
-        if not args.propose_only:
-            subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
-                           input=code, text=True, cwd=ROOT, check=True)
-            with db:
-                db.executemany("INSERT OR REPLACE INTO summaries VALUES (?, ?)",
-                               [(c["key"], json.dumps(c["effects"])) for c in components])
+        replay(args, db, components, code)
     stats = dict(functions=len(rows), components=len(components), cache_hits=hits,
                  recursive=sum(c["recursive"] for c in components),
                  resolved_indirect=sum(bool(s["targets"]) and s["indirect"]
@@ -618,12 +1096,13 @@ def main():
                  open_sites=sum(not s["targets"] for r in rows for s in r["sites"]),
                  frames={e: sum(e not in r["effects"] for r in rows) for e in ("resource", "write")},
                  replayed=not args.propose_only)
-    if not args.propose_only:
+    if args.memory and not args.propose_only:
+        stats.update(memory_coverage(rows, memory, memory_sites))
+    elif not args.propose_only:
         stats["read_only"] = coverage(rows, components, indices, uses)
         stats["step_bound"] = coverage(rows, components, plans, bounded_uses, plans)
     if args.json:
-        args.json.write_text(json.dumps(dict(stats=stats, version=version, components=components,
-                                             required_frames=args.require_frame, owned=args.owned, rows=rows), indent=1))
+        write_report(args, stats, version, components, rows)
     print(json.dumps(stats))
 
 

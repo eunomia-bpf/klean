@@ -33,3 +33,17 @@ example (a : Reduced.State) (flag n : String) (k : Int) :
     Reduced.testOf a ⟨some flag, .icmp .ult .ptr (.reg n) (.int 64 k)⟩ = none := rfl
 
 example (name : String) : Reduced.read [] 64 (.glob name) = some none := rfl
+
+-- Neither the selected value nor the join may discard the allocation.
+example (p : Word) :
+    Reduced.selectValue (some ⟨1, 1⟩) (Reduced.exactWord p) none = Reduced.exactWord p := rfl
+
+example :
+    Reduced.selectValue none (Reduced.exactWord (ptrOf 9 16)) (Reduced.exactWord (ptrOf 7 16)) =
+      some (some ⟨ptrOf 7 16, ptrOf 9 16⟩) := by decide +kernel
+
+example : Reduced.selectValue none (Reduced.exactWord 1) none = none := rfl
+
+example (a : Reduced.State) :
+    Reduced.inferValue a (.freeze .ptr .poison) = some none ∧
+    Reduced.inferValue a (.freeze .ptr .undef) = some none := ⟨rfl, rfl⟩

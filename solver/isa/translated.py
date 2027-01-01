@@ -9,6 +9,74 @@ import subprocess
 ROOT = Path(__file__).resolve().parents[2]
 
 
+def port_trace(elf, work, report, digest):
+    """One trace theorem over the union of all checked port addresses."""
+    receipts = work / "ports.jsonl"
+    ports = [json.loads(line) for line in receipts.read_text().splitlines()]
+    counts = report["tiers"]
+    if digest(receipts) != report["receipts_sha256"] or len(ports) != counts["ClosedForProperty"]:
+        raise ValueError("inconsistent port receipts")
+    result = dict(property="Interleaved scalar port traces at link addresses",
+                  unit=report["unit"], rejected=dict(report["rejected"]),
+                  tiers=dict(counts, ConditionallyMachineVerified=0, ClosedForProperty=0))
+    if not ports:
+        return result
+    maps = layout(elf.read_bytes())
+    if maps is None:
+        result["rejected"]["no_load_map"] = len(ports)
+        return result
+    header, loads, _ = maps
+    env = dict(os.environ, LEANCC_ELF=str(elf))
+    image = work / "ElfData.lean"
+    obj = image.with_suffix(".olean")
+    if not obj.exists():
+        with image.open("w") as out:
+            emit(out, header, loads)
+        subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", f"--root={work}",
+                        "-o", obj, image], cwd=ROOT, env=env, check=True)
+    env["LEAN_PATH"] = os.pathsep.join(filter(None, (str(work), env.get("LEAN_PATH"))))
+    source = work / "PortTrace.lean"
+    rows = []
+    with source.open("w") as out:
+        print("import ElfData\nimport Solver.Machine.Interrupt.PortTrace\nimport Solver.AxiomGate",
+              file=out)
+        print("open Solver.Machine.Interrupt.PortTrace\nset_option maxRecDepth 8192", file=out)
+        print("set_option maxHeartbeats 4000000", file=out)
+        print("theorem executable : Solver.Machine.Interrupt.Shadow.executable binary = true "
+              ":= by decide +kernel", file=out)
+        for row in ports:
+            pc = int(row["pc"], 16)
+            raw = list(bytes.fromhex(row["bytes"]))
+            j = next(j for j, (_, va, _, size, _, flags) in enumerate(loads)
+                     if flags & 1 and va <= pc and pc + len(raw) <= va + size)
+            start, va, *_ = loads[j]
+            imm = "none" if row["port"] == "dx" else f"some {row['port']}"
+            width = {1: "byte", 2: "word", 4: "dword"}[row["width"]]
+            op = f"⟨.{row['direction']}, .{width}, {imm}⟩"
+            name = f"site{len(rows)}"
+            print(f"def {name} : Site := ⟨{pc}, {raw}, {op}⟩", file=out)
+            print(f"theorem {name}Ok : Installed binary {name} := "
+                  f"install virtParsed virt{j}Valid virt{j}Mem "
+                  "executable (by decide +kernel) (by decide +kernel) (by rfl)", file=out)
+            rows.append(dict(row, offset=start+pc-va, theorem="checkedPorts", site=name))
+        names = [row["site"] for row in rows]
+        print(f"theorem checkedPorts : Closed binary [{', '.join(names)}] := by", file=out)
+        print("  apply verified", file=out)
+        for name in names:
+            print(f"  refine List.forall_mem_cons.mpr ⟨{name}Ok, ?_⟩", file=out)
+        print("  simp", file=out)
+        print("run_cmd unless Klean.constantOk (← Lean.getEnv) ``checkedPorts do "
+              'throwError "port trace audit failed"', file=out)
+    subprocess.run(["lake", "env", "lean", "-j2", "-s131072", "-DwarningAsError=true", source],
+                   cwd=ROOT, env=env, check=True)
+    path = work / "port-trace.jsonl"
+    path.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    result["tiers"].update(ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows))
+    return dict(**result, proof_sha256=digest(source), receipts_sha256=digest(path),
+                image_proof_sha256=digest(work / "ElfData.lean"),
+                byte_outputs=sum(r["direction"] == "output" and r["width"] == 1 for r in rows))
+
+
 def layout(data):
     entry, off, sh = struct.unpack_from("<QQQ", data, 24)
     stride, count, width, sections = struct.unpack_from("<HHHH", data, 54)
@@ -70,6 +138,24 @@ def emit(out, header, loads):
             print(f"  simp [{prefix}, {name}, Mapping.segment]", file=out)
 
 
+def compile_image(elf, work, header, loads):
+    """Embed the input once for all audits using these load maps."""
+    source = work / "ElfData.lean"
+    with source.open("w") as out:
+        emit(out, header, loads)
+    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", f"--root={work}",
+                    "-o", source.with_suffix(".olean"), source],
+                   cwd=ROOT, env=dict(os.environ, LEANCC_ELF=str(elf)), check=True)
+    return source
+
+
+def check_proof(work, proof):
+    env = dict(os.environ)
+    env["LEAN_PATH"] = os.pathsep.join(filter(None, (str(work), env.get("LEAN_PATH"))))
+    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof],
+                   cwd=ROOT, env=env, check=True)
+
+
 def port_instruction(direction, width, port):
     size = {1: "byte", 2: "word", 4: "dword"}[width]
     imm = "none" if port == "dx" else f"some {port}"
@@ -117,11 +203,7 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
         counts["invalid_physical_layout"] = len(rows)
     elif rows or ports:
         header, loads, slots = maps
-        source = work / "ElfData.lean"
-        obj = source.with_suffix(".olean")
         proof = work / "TranslatedReplay.lean"
-        with source.open("w") as out:
-            emit(out, header, loads)
         with proof.open("w") as out:
             print("import ElfData\nimport Solver.EndToEnd.TranslatedBlock\nimport Solver.AxiomGate",
                   file=out)
@@ -156,18 +238,16 @@ def replay(elf, work, ranges, rows, digest, ports, candidates):
                       'throwError "translated replay audit failed"', file=out)
                 receipts.append(dict(row, theorem=name, physical=hex(pa), offset=start+pc-va,
                                      symbol_table=table, slot=slot))
-        # Compile the input once so all audits share its checked dependencies.
-        env = dict(os.environ, LEANCC_ELF=str(elf))
-        lean = ["lake", "env", "lean", "-DwarningAsError=true"]
-        subprocess.run([*lean, f"--root={work}", "-o", obj, source], cwd=ROOT, env=env, check=True)
-        env["LEAN_PATH"] = os.pathsep.join(filter(None, (str(work), env.get("LEAN_PATH"))))
-        subprocess.run([*lean, proof], cwd=ROOT, env=env, check=True)
+        source = work / "ElfData.lean"
+        if not source.with_suffix(".olean").exists():
+            compile_image(elf, work, header, loads)
+        check_proof(work, proof)
         artifacts = dict(image_proof_sha256=digest(source), proof_sha256=digest(proof))
         if ports:
             port_proof = work / "TranslatedPorts.lean"
             with port_proof.open("w") as out:
                 emit_ports(out, loads, ports, exchanges)
-            subprocess.run([*lean, port_proof], cwd=ROOT, env=env, check=True)
+            check_proof(work, port_proof)
             port_artifacts = dict(image_proof_sha256=digest(source), proof_sha256=digest(port_proof))
     port_path = work / "translated_ports.jsonl"
     port_path.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in exchanges))

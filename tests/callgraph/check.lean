@@ -52,6 +52,44 @@ example {P : Platform} {M : MachineSemantics P} {init : MachineState P}
 
 end CallGraphTests
 
+namespace ReturnTests
+open Klean.Llvm Solver.CallGraph.Returns
+
+private def graph : Graph := .fork 2
+  (.fork 1 (.leaf 0 ⟨11, 0, 4, [.result], [], [.result]⟩)
+           (.leaf 1 ⟨12, 0, 4, [.result], [], [.result]⟩))
+  (.leaf 2 ⟨13, 1, 5, [], [.known 4 ⟨[0, 1], [], [0, 1]⟩], [.result]⟩)
+
+private def result (i : Nat) (v : Val) : Body :=
+  let fn : Fn := { name := "value", params := [], ret := .i 8, blocks := [⟨"entry", [], .ret (some v)⟩] }
+  ⟨i, i + 11, ⟨fn, [], 0, some (some ⟨0, 1⟩), false⟩, []⟩
+
+private def both : Group graph :=
+  ⟨2, 4, ⟨[0, 1], [], [0, 1]⟩,
+   [⟨result 0 (.int 8 0), Returns.verified (by decide +kernel)⟩,
+    ⟨result 1 (.int 8 1), Returns.verified (by decide +kernel)⟩]⟩
+
+private def imports : List (Route graph) := [⟨"fp", both, supplies (by decide +kernel)⟩]
+
+private def caller : Fn :=
+  let call : Call := { callee := .indirect (.reg "fp"), args := [], ret := some (.i 8) }
+  { name := "choose", params := [("fp", .ptr)], ret := .void,
+    blocks := [⟨"entry", [⟨some "x", .call call⟩], .switch (.reg "x") "other" [⟨0, "zero"⟩]⟩,
+      ⟨"other", [], .ret none⟩, ⟨"zero", [], .ret none⟩] }
+
+example : Linked imports caller [] := linked (by decide +kernel)
+example : checkLinked (g := graph) [] caller [] = false := by decide +kernel
+example : checkLinked imports { caller with name := port } [] = false := by decide +kernel
+example : (result 0 .poison).check graph = false := by decide +kernel
+example : (result 0 (.int 8 2)).check graph = false := by decide +kernel
+example : ({ result 0 (.int 8 1) with implementation := 12 }).check graph = false := by
+  decide +kernel
+example : ({ both with bodies := both.bodies.take 1 }).check = false := by decide +kernel
+example : ({ both with slots := ⟨[0], [], [0]⟩ }).check = false := by decide +kernel
+example : ({ both with abi := 5 }).check = false := by decide +kernel
+
+end ReturnTests
+
 namespace CallGraphTests
 open Klean.Llvm
 
@@ -151,5 +189,75 @@ private def selfCall : Budget.Code := .leaf 0
 
 example : Budget.checkPart (.leaf 0 ⟨10, 0, 0, [], [target 0], []⟩) selfCall selfCall = false :=
   by decide +kernel
+
+end CallGraphTests
+
+namespace CallGraphTests
+open Klean.Llvm
+
+private def loadWord : Stmt := ⟨some "x", .load (.i 32) (.reg "p") 4⟩
+private def saveWord (v : Val) : Stmt := ⟨none, .store (.i 32) (.reg "p") v 4⟩
+
+private def memoryGraph : Graph := .fork 2
+  (pair ⟨10, 0, 0, [], [], []⟩ ⟨11, 1, 0, [.write], [], [.write]⟩)
+  (.leaf 2 ⟨12, 2, 0, [], [.known 0 ⟨[0, 1], [], [0, 1]⟩], [.write]⟩)
+
+private def tableMemory (before after : List Stmt := []) (slots : List Nat := [0, 1])
+    (payload : Val := .reg "v") (writes := true) : Memory.Code := .fork 2
+  (.fork 1
+    (.leaf 0 ⟨⟨10, function "a" [loadWord], []⟩, false, [], none⟩)
+    (.leaf 1 ⟨⟨11, { function "b" [saveWord payload] with params := [("v", .i 32)] }, []⟩,
+      writes, ["entry"], some ["v"]⟩))
+  (.leaf 2 ⟨⟨12, function "dispatch" (before ++ invocation (.indirect (.reg "fp")) :: after),
+    [("%fp", slots)]⟩, true, [], none⟩)
+
+example : Memory.Verified .order (tableMemory [loadWord]) :=
+  Memory.verified (g := memoryGraph) (by decide +kernel)
+example : Memory.Verified .defined (tableMemory [] [loadWord]) :=
+  Memory.verified (g := memoryGraph) (by decide +kernel)
+
+example : Memory.Discharged .defined (tableMemory []) [⟨2, [0, 1]⟩] :=
+  Memory.discharge (g := memoryGraph) (Memory.verified (g := memoryGraph) (by decide +kernel))
+    (by decide +kernel)
+
+private def passes (goal : Memory.Goal) (c : Memory.Code) :=
+  Memory.checkPart goal memoryGraph c c
+
+-- A read in one alternative forbids an earlier store. A write in the
+-- other forbids a later read, even when the caller itself never writes.
+example : passes .order (tableMemory [saveWord .null]) = false := by decide +kernel
+example : passes .order (tableMemory [] [loadWord]) = false := by decide +kernel
+example : passes .order (tableMemory (writes := false)) = false := by decide +kernel
+example : passes .order (tableMemory (slots := [0])) = false := by decide +kernel
+example : passes .defined (tableMemory (payload := .poison)) = false := by decide +kernel
+example : passes .defined (tableMemory [loadWord] [saveWord (.reg "x")]) = false := by decide +kernel
+example : passes .defined (tableMemory [] [saveWord .null]) = true := by decide +kernel
+
+private def recGraph : Graph := .leaf 0 ⟨10, 0, 0, [.write], [target 0], [.write]⟩
+
+private def recursiveMemory (suffix : List Stmt) : Memory.Code :=
+  .leaf 0 ⟨⟨10, function "a" ([loadWord, invocation (.fn "a"), saveWord .null] ++ suffix),
+    [("@a", [0])]⟩, true, [], none⟩
+
+example : Memory.Verified .order (recursiveMemory []) :=
+  Memory.verified (g := recGraph) (by decide +kernel)
+example : Memory.Verified .defined (recursiveMemory []) :=
+  Memory.verified (g := recGraph) (by decide +kernel)
+example : Memory.checkPart .order recGraph (recursiveMemory [loadWord])
+    (recursiveMemory [loadWord]) = false := by decide +kernel
+
+-- The continuation crosses a CFG edge. Omitting its mark cannot hide
+-- a load after a nested write.
+private def joinMemory (marked : List String) (tail : List Stmt) : Memory.Code :=
+  .leaf 0 ⟨⟨10, { function "a" [] with blocks := [
+    ⟨"entry", [loadWord, invocation (.fn "a")], .br "join"⟩,
+    ⟨"join", tail, .ret none⟩] }, [("@a", [0])]⟩, true, marked, none⟩
+
+example : Memory.Verified .order (joinMemory ["join"] [saveWord .null]) :=
+  Memory.verified (g := recGraph) (by decide +kernel)
+example : Memory.checkPart .order recGraph (joinMemory [] [loadWord])
+    (joinMemory [] [loadWord]) = false := by decide +kernel
+example : Memory.checkPart .order recGraph (joinMemory ["join"] [loadWord])
+    (joinMemory ["join"] [loadWord]) = false := by decide +kernel
 
 end CallGraphTests

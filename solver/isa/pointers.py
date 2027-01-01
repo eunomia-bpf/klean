@@ -45,14 +45,11 @@ def inventory(raw, entries):
     return slots, symbols
 
 
-def header(raw, elf):
+def load_map(raw, elf):
     entry, off = struct.unpack_from("<QQ", raw, 24)
     stride, count = struct.unpack_from("<HH", raw, 54)
     loads = {}
-    lines = ["import Solver.EndToEnd.LinkedPointer", "import Solver.AxiomGate",
-             "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedPointer",
-             "noncomputable section", "set_option maxHeartbeats 0", "set_option maxRecDepth 8192",
-             f"def binary : File := load_map% {json.dumps(str(elf), ensure_ascii=False)}"]
+    lines = [f"def binary : File := load_map% {json.dumps(str(elf), ensure_ascii=False)}"]
     for i in range(count):
         kind, flags, start, va, _, size, mem = struct.unpack_from("<II5Q", raw, off + i*stride)
         if kind == 1:
@@ -79,6 +76,14 @@ def header(raw, elf):
                       f"theorem mem{i} : {segment(i)} ∈ image.segments := by",
                       "  simp [image, segments]"])
     return loads, lines
+
+
+def header(raw, elf):
+    loads, lines = load_map(raw, elf)
+    return loads, ["import Solver.EndToEnd.LinkedPointer", "import Solver.AxiomGate",
+                   "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedPointer",
+                   "noncomputable section", "set_option maxHeartbeats 0",
+                   "set_option maxRecDepth 8192", *lines]
 
 
 def locate(loads, addr, size):

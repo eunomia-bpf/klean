@@ -23,6 +23,10 @@ inductive Action where
   | select (cc : Cc) (z : Size) (dst : GPR) (src : Operand)
   | unary (k : UnKind) (z : Size) (dst : GPR)
   | shift (k : ShiftKind) (z : Size) (dst : GPR) (amt : ShiftAmt)
+  | bit (k : BitKind) (z : Size) (dst : GPR) (off : Operand)
+  | scan (backward wide : Bool) (dst : GPR) (src : Operand)
+  | swap (wide : Bool) (dst : GPR)
+  | widen (k : CextKind)
   | exit
   | jump (disp : Val)
 
@@ -38,6 +42,10 @@ def Action.op : Action → Op
   | .select cc z d src => .cmov cc z d src
   | .unary k z d => .un k z (.reg d)
   | .shift k z d amt => .shift k z (.reg d) amt
+  | .bit k z d off => .bit k z (.reg d) off
+  | .scan back w d src => .bitcnt (if back then .bsr else .bsf) (X64.width w) d src
+  | .swap w d => .bswap (X64.width w) d
+  | .widen k => .cext k
   | .exit => X64.operation .exit
   | .jump d => .jmp (.rel d)
 
@@ -78,11 +86,27 @@ private def operand (m rex : Nat) (xs : Bytes) : Option (Operand × Bytes) := do
       index, scale, disp }
   return (.mem ea, tail.drop n)
 
+private def bitKind (code : Nat) : Option BitKind :=
+  [BitKind.bt, .bts, .btr, .btc][code]?
+
 private def extended (rex : Nat) (z : Size) (args : Bytes) : Option Action := do
+  if let [op] := args then
+    guard (op.toNat / 8 == 0xc8 / 8)
+    return .swap (rex.testBit 3) (reg op.toNat rex)
   let op :: m :: rest := args | none
   let (src, tail) ← operand m.toNat rex rest
-  guard tail.isEmpty
   let dst := reg (m.toNat / 8) (rex / 4)
+  -- Bit operations with a register destination never address memory through the offset.
+  if op == 0xba then
+    let [n] := tail | none
+    guard (m.toNat ≥ 192 && m.toNat / 8 % 8 ≥ 4)
+    return .bit (← bitKind (m.toNat / 8 % 8 - 4)) z (reg m.toNat rex) (.imm (← field 1 [n]))
+  guard tail.isEmpty
+  if op == 0xa3 || op == 0xab || op == 0xb3 || op == 0xbb then
+    guard (m.toNat ≥ 192)
+    return .bit (← bitKind ((op.toNat - 0xa3) / 8)) z (reg m.toNat rex) (.reg dst)
+  if op == 0xbc || op == 0xbd then
+    return .scan (op == 0xbd) (rex.testBit 3) dst src
   let low := rex != 0 || m.toNat < 192 || m.toNat % 8 < 4
   if op.toNat / 16 == 9 then
     guard (m.toNat ≥ 192 && low)
@@ -101,6 +125,10 @@ def decode (bs : Bytes) : Option Action := do
   match bs with
   | [0xf3, 0x0f, 0x1e, 0xfa] => return .landing
   | [0xc3] => return .exit
+  | [0x98] => return .widen .cwde
+  | [0x48, 0x98] => return .widen .cdqe
+  | [0x99] => return .widen .cdq
+  | [0x48, 0x99] => return .widen .cqo
   | 0xe9 :: rest => return .jump (← signed 4 rest)
   | 0xeb :: rest => return .jump (← signed 1 rest)
   | _ =>
@@ -185,10 +213,28 @@ def check : List Bytes → Bool
 def Action.run (a : Action) (n : Nat) (s : Cpu) : Cpu :=
   X86.step ⟨a.op, n⟩ s
 
+private theorem scan_frame (k : BitCntKind) (hk : k = .bsf ∨ k = .bsr) (z : Size) (hz : z = .d ∨ z = .q)
+    (d : GPR) (src : Operand) (n : Nat) (s : Cpu) (live : s.stopped = false)
+    (legal : (Op.bitcnt k z d src).lockIllegal = false) :
+    (X86.step ⟨.bitcnt k z d src, n⟩ s).mem = s.mem ∧
+    (X86.step ⟨.bitcnt k z d src, n⟩ s).rip = s.rip + BitVec.ofNat 64 n ∧
+    (X86.step ⟨.bitcnt k z d src, n⟩ s).stopped = false := by
+  simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+  rcases hk with rfl | rfl <;> rcases hz with rfl | rfl <;>
+    simp only [bitcntEncodable, Bool.false_eq_true, ite_false, bitScanStep] <;>
+    (repeat' split) <;> first
+      | (rename_i h; exact absurd h (by decide))
+      | (simp [Cpu.undefBit, Cpu.setRip, Cpu.setFlags, Cpu.setReg] <;> exact live)
+
 theorem Action.frame (a : Action) (n : Nat) (s : Cpu) (live : s.stopped = false)
     (legal : a.op.lockIllegal = false) :
     (a.run n s).mem = s.mem ∧ (a.terminal = false →
       (a.run n s).rip = s.rip + BitVec.ofNat 64 n ∧ (a.run n s).stopped = false) := by
+  by_cases other : ∃ back w d src, a = .scan back w d src
+  · obtain ⟨back, w, d, src, rfl⟩ := other
+    obtain ⟨mem, next⟩ := scan_frame (if back then .bsr else .bsf) (by cases back <;> simp)
+      (X64.width w) (by cases w <;> simp [X64.width]) d src n s live legal
+    exact ⟨mem, fun _ => next⟩
   simp only [run, X86.step, live, legal, Bool.false_eq_true, ite_false]
   cases a with
   | landing => exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
@@ -196,6 +242,13 @@ theorem Action.frame (a : Action) (n : Nat) (s : Cpu) (live : s.stopped = false)
   | mov z d src => exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
   | alu z k d r => cases k <;> exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
   | extend | select | set => exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
+  | bit k z d off =>
+    simp only [op, terminal]
+    cases k <;> cases z <;> cases off <;>
+      simp [Cpu.undefBit, Cpu.setRip, Cpu.setFlags, Cpu.writeOperand, Cpu.setReg] <;> exact live
+  | scan back w d src => exact (other ⟨back, w, d, src, rfl⟩).elim
+  | swap w => cases w <;> exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
+  | widen k => cases k <;> exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
   | flags t z x v | compare t z x v =>
     cases t <;> cases x <;> exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
   | unary k z d => cases k <;> exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩

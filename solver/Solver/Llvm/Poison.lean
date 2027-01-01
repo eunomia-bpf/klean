@@ -175,6 +175,18 @@ theorem scalarOp {op : ScalarOp} {w : Nat} {as bs : List Scalar} (h : ListBelow 
         try simp [Below]
     | .nil, hv | .cons _ .nil, hv | .cons _ (.cons _ (.cons _ _)), hv =>
       simp [ScalarOp.eval] at hv
+  | saturate signed minus =>
+    match h, hv with
+    | .cons (a := a) (b := a') ha (.cons (a := c) (b := c') hc .nil), hv =>
+      cases a <;> cases a' <;> simp [Below] at ha <;>
+        cases c <;> cases c' <;> simp [Below] at hc
+      all_goals
+        subst_vars
+        simp [ScalarOp.eval] at hv ⊢
+        try subst hv
+        try simp [Below]
+    | .nil, hv | .cons _ .nil, hv | .cons _ (.cons _ (.cons _ _)), hv =>
+      simp [ScalarOp.eval] at hv
   | abs =>
     match h, hv with
     | .cons (a := a) (b := a') ha (.cons (a := f) (b := f') hf .nil), hv =>

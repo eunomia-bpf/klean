@@ -1,5 +1,4 @@
-import Solver.Binary.Artifact
-import Solver.Binary.MemLoop
+import Solver.Binary.Backward
 import Solver.Binary.SyscallStub
 
 /-! Recognition proposes a parametric summary. Replay compares the entire

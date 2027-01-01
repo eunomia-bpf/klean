@@ -1605,12 +1605,16 @@ def syscall_shape(site):
     return output, tuple((fields[i], v.split()[0]) for i, v in enumerate(site["operands"]))
 
 
-def syscall_certificate(shape, slot, instruction, name):
+def syscall_layout(shape):
     output, inputs = shape
     args = ", ".join(f"({json.dumps(c)}, {json.dumps(t)})" for c, t in inputs)
+    return f"⟨{json.dumps(output)}, [{args}]⟩"
+
+
+def syscall_certificate(shape, slot, instruction, name):
     return f"""
 open Solver.Isa.Syscall in
-theorem {name} : Numbered ⟨{json.dumps(output)}, [{args}]⟩ {slot} Direction.enter.bytes :=
+theorem {name} : Numbered {syscall_layout(shape)} {slot} Direction.enter.bytes :=
   numbered {instruction}Effect (by decide +kernel)
 """
 

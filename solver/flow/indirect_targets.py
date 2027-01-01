@@ -23,24 +23,46 @@ class ImportedTarget:
 
 @dataclass(frozen=True)
 class Targets:
-    initial: frozenset
+    """Keep distinct initializer paths even when they name the same function.
+
+    A path is (global, index, ...), or () for a bare function reference.
+    Set union makes a repeated load of the same slot idempotent at CFG joins.
+    """
+    entries: frozenset[tuple[tuple, str | ImportedTarget]]
     updates: frozenset = frozenset()
     needs_ownership: bool = False
+
+    @classmethod
+    def single(cls, ref, path=(), *, needs_ownership=False):
+        return cls(frozenset([(path, ref)]), needs_ownership=needs_ownership)
+
+    @property
+    def initial(self):
+        return frozenset(ref for _, ref in self.entries)
+
+    def ordered_initial(self, resolved):
+        # Within each table, numeric field paths follow LLVM initializer order.
+        # Bare alternatives use implementation order and precede table slots.
+        slots = sorted((path, resolved[ref]) for path, ref in self.entries)
+        return [index for _, index in slots]
 
     def union(self, other):
         if other is None:
             return None
-        return Targets(self.initial | other.initial, self.updates | other.updates,
+        return Targets(self.entries | other.entries, self.updates | other.updates,
                        self.needs_ownership or other.needs_ownership)
 
 
 def join(values):
-    result = Targets(frozenset())
+    # Accumulate large dynamic arrays without copying each growing prefix.
+    entries, updates, owned = set(), set(), False
     for value in values:
         if value is None:
             return None
-        result = result.union(value)
-    return result if result.initial else None
+        entries.update(value.entries)
+        updates.update(value.updates)
+        owned |= value.needs_ownership
+    return Targets(frozenset(entries), frozenset(updates), owned) if entries else None
 
 
 # Linkages whose definition may be replaced, merged or overridden at link time.
@@ -113,18 +135,36 @@ def target_layout(text):
     return re.findall(r"^target (?:datalayout|triple) = .+$", text, re.M)
 
 
-def _same_types(ty, left, right):
-    """Named types are module-local. Compare the entire reachable definition."""
-    pending = [ty]
-    seen = set()
+_TYPE_REF = re.compile(rf"%({extract.SYMBOL})")
+
+
+def _same_types(defined, declared, left, right):
+    """Compare table types modulo module-local names, following each field.
+
+    Keep all syntax between references exact, including packing, array bounds
+    and address spaces. A cycle of by-value fields has no finite layout.
+    """
+    pending = [(defined, declared, False)]
+    active, checked = set(), set()
     while pending:
-        for name in re.findall(rf"%({extract.SYMBOL})", pending.pop()):
-            if name in seen:
-                continue
-            if name not in left or left[name] == "opaque" or left[name] != right.get(name):
-                return False
-            seen.add(name)
-            pending.append(left[name])
+        a, b, leaving = pending.pop()
+        pair = a, b
+        if leaving:
+            active.remove(pair)
+            checked.add(pair)
+            continue
+        if pair in checked:
+            continue
+        if pair in active or not a or not b or "opaque" in pair:
+            return False
+        lhs, rhs = _TYPE_REF.split(a), _TYPE_REF.split(b)
+        # Only quoted identifiers can contain strings in this subset.
+        if lhs[::2] != rhs[::2] or any('"' in part for part in lhs[::2]):
+            return False
+        active.add(pair)
+        pending.append((a, b, True))
+        for x, y in zip(lhs[1::2], rhs[1::2]):
+            pending.append((left.get(x), right.get(y), False))
     return True
 
 
@@ -157,13 +197,12 @@ def table_imports(units):
         module, functions = sources[source]
         qualified = {}
         for key, value in slots.items():
-            if value.initial <= functions:
-                refs = (ImportedTarget(source, name, module, n) for n in value.initial)
-                qualified[key] = Targets(frozenset(refs))
+            target, = value.initial
+            if target in functions:
+                qualified[key] = Targets.single(ImportedTarget(source, name, module, target), key)
         for unit, ty in declarations[name]:
             other_layout, other_types = schema(unit)
-            if (roots.get(name) == ty and layout == other_layout and
-                    _same_types(ty, types, other_types)):
+            if layout == other_layout and _same_types(roots.get(name), ty, types, other_types):
                 imports[unit].append((name, ty, qualified))
     return ambiguous, imports
 
@@ -189,7 +228,7 @@ def initializers(text, owned, ambiguous=frozenset(), imports=()):
             for i, part in enumerate(extract.split_top(value[1:-1])):
                 visit(part.strip(), (*key, i), protected)
         elif ty == "ptr" and re.fullmatch(rf"@{extract.SYMBOL}", value):
-            slots[key] = Targets(frozenset([value[1:]]), needs_ownership=protected)
+            slots[key] = Targets.single(value[1:], key, needs_ownership=protected)
             if protected:
                 mutable.add(key)
 
@@ -279,7 +318,7 @@ def points_to(fn, tables):
 
     def value(env, operand):
         if re.fullmatch(rf"@{extract.SYMBOL}", operand):
-            return Targets(frozenset([operand[1:]]))
+            return Targets.single(operand[1:])
         return env.get(operand)
 
     incoming = {0: {k: slots[k] for k in mutable}}
@@ -310,10 +349,11 @@ def points_to(fn, tables):
                     keys = locate(parts[1].strip()[4:])
                     new = value(state, parts[0][10:])
                     if keys and new and all(k in mutable for k in keys):
+                        replacements = new.initial | new.updates
                         for k in keys:
                             if k in state:
                                 old = state[k]
-                                state[k] = Targets(old.initial, old.updates | new.initial | new.updates, True)
+                                state[k] = Targets(old.entries, old.updates | replacements, True)
                         continue
                 for k in mutable:
                     state.pop(k, None)

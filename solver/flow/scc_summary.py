@@ -191,6 +191,11 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
                               prepare=prepare, table_imports=table_imports)
 
 
+def implementation_id(unit, module_digest, fn):
+    """Bind a call-graph row to its snapshot path, complete module and definition."""
+    return digest([unit, module_digest, fn["header"]])
+
+
 def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *, prepare=None,
                    table_imports=()):
     """Share a single parsed snapshot with clients that also need SSA bodies."""
@@ -228,14 +233,14 @@ def scan_functions(unit, text, functions, owned, rules, ambiguous=frozenset(), *
                 if op not in ("call", "callbr", "invoke") or "site" in ins:
                     continue
                 target = (points.get((b, i)) if ins["indirect"] else
-                          indirect.Targets(frozenset([ins["callee"]])))
+                          indirect.Targets.single(ins["callee"]))
                 sites.append(dict(block=b, index=i, operand=ins["operand"], indirect=ins["indirect"],
                                   args=ins["args"], target=target))
         if len(info) != len(sites) or any(s["operand"] != c[0] for s, c in zip(sites, info)):
             info = [(None, None, False)] * len(sites)
         for site, (_, sig, readonly) in zip(sites, info):
             site.update(signature=[layout, sig] if sig else None, readonly=readonly)
-        row = dict(unit=unit, name=name, implementation=digest([unit, module, fn["header"]]),
+        row = dict(unit=unit, name=name, implementation=implementation_id(unit, module, fn),
                    local=bool(re.match(r"define (?:private|internal) ", head)),
                    abi=[layout, abi] if abi else None, direct=sorted(direct), sites=sites)
         if prepare:
@@ -283,7 +288,7 @@ def resolve(rows, rules, frames):
                 else:
                     ids = sorted(set(resolved.values()))
                     site.update(targets=ids, abi=abis[digest(sig)], needs_ownership=proposal.needs_ownership,
-                                initial=sorted({resolved[n] for n in proposal.initial}),
+                                initial=proposal.ordered_initial(resolved),
                                 updates=sorted({resolved[n] for n in proposal.updates}))
                     if sources:
                         site["imported_tables"] = [dict(unit=u, table=t, module=m)

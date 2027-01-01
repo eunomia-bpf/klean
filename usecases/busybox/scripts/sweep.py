@@ -13,6 +13,7 @@ from build import HERE, MUSL, PIN, build_target, digest
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(ROOT / "solver/isa"))
 import linked_array
+from imports import replay as replay_imports
 
 BIN = ROOT / ".lake/build/bin"
 SOLVE = BIN / "klean-solve"
@@ -172,6 +173,8 @@ def sweep(root, musl, work, *, trace_echo=False):
     report = dict(release=PIN, musl_release=MUSL, sha256=before, runtime=runtime(image, loader, trace),
                   config=[s for s in (build / ".config").read_text().splitlines() if s.startswith("CONFIG_")],
                   clang=run("clang", "--version", capture_output=True, text=True).stdout.splitlines()[0])
+    report["function_relocations"] = replay_imports(
+        image, loader, work, report["runtime"]["imported_functions"])
     inventory = extract(build, work)
     snapshot = {p: digest(p) for p in (work / "ir").rglob("*.ll")}
     report["llvm"] = inventory | flow(work, inventory["functions"]) | selectors(build, work)
@@ -213,6 +216,7 @@ def summary(report):
         "SCC StepBound": llvm["scc"]["step_bound"]["after"],
         **llvm["cutpoints"],
         "ReducedProduct": llvm["reduced_product"]["tiers"],
+        "Function relocation to executable definition": report["function_relocations"]["tiers"],
         "Linked pushes": elf["tiers"],
         "Linked stack through return": elf["frame"]["through_return"],
         "Linked stack to syscall": elf["frame"]["syscall_cut"],

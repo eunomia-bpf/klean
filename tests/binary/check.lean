@@ -104,18 +104,33 @@ private def seed := (Mem.empty.write 1 11).write 2 22
 #guard Transfer.writes 2 (overlap true) == [3, 2]
 #guard Transfer.writes 0 (overlap true) == []
 
+open Transfer.Backward in
+private def backward? (pc : Nat) (xs : Chunks) : Option Nat := do
+  let [_, rep, _] := xs | none
+  guard (decide (lift (layout pc xs) = some (chain (BitVec.ofNat 64 pc) (ops rep.length))))
+  return rep.length
+
+example : backward? 16 [[0xfd], [0xf3, 0xa4], [0xfc]] = some 2 := by decide +kernel
+example : backward? 16 [[0xfd], [0xf3, 0x40, 0xa4], [0xfc]] = some 3 := by decide +kernel
+#guard (backward? 16 [[0xfd], [0xf3, 0xa4], [0x90]]).isNone
+#guard (backward? 16 [[0xfc], [0xf3, 0xa4], [0xfc]]).isNone
+#guard (backward? 16 [[0xfd], [0xf3, 0xa5], [0xfc]]).isNone
+#guard (backward? 16 [[0xfd], [0xf3, 0xaa], [0xfc]]).isNone
+#guard (backward? 16 [[0xfd, 0xf3], [0xa4], [0xfc]]).isNone
+#guard (backward? (2^64 - 3) [[0xfd], [0xf3, 0xa4], [0xfc]]).isNone
+
 namespace Fixture
 open Solver.Machine.Image Solver.Binary.Artifact
 
 -- ELF64 ET_DYN, one RX PT_LOAD at file offset 120 and link address 4096.
-private def file (last : Nat) : File :=
+private def file (second : Nat) : File :=
   let elf := 0x00010102464c457f + (3 <<< 128) + (62 <<< 144) + (1 <<< 160) +
     (4096 <<< 192) + (64 <<< 256) + (64 <<< 416) + (56 <<< 432) + (1 <<< 448)
   let ph := 1 + (5 <<< 32) + (120 <<< 64) + (4096 <<< 128) +
-    (2 <<< 256) + (2 <<< 320) + (1 <<< 384)
-  ⟨122, .leaf (elf + (ph <<< 512) + (0x90 <<< 960) + (last <<< 968))⟩
+    (6 <<< 256) + (6 <<< 320) + (1 <<< 384)
+  ⟨126, .leaf (elf + (ph <<< 512) + (0x90 <<< 960) + (second <<< 968) + (0xfca4f3fd <<< 976))⟩
 
-private def text : Mapping := ⟨120, 2, 4096, 2, false⟩
+private def text : Mapping := ⟨120, 6, 4096, 6, false⟩
 private def img : Image := ⟨4096, [text.segment (file 0xc3)]⟩
 
 private theorem parsed : parse (file 0xc3).bytes false = some img := by
@@ -123,7 +138,8 @@ private theorem parsed : parse (file 0xc3).bytes false = some img := by
   apply File.parsed (off := 64) (stride := 56) (count := 1)
   · decide +kernel
   · simp only [headers, header, File.le_eq, File.length] <;> rfl
-  · simp only [check, List.all_cons, List.all_nil, text, Mapping.segment, File.segment_size] <;> rfl
+  · simp only [check, List.all_cons, List.all_nil, text, Mapping.segment, File.segment_size]
+    decide +kernel
 
 example : Linked (file 0xc3) 4096 2 [[0x90], [0xc3]] :=
   linked (r := text) parsed (by decide +kernel) (.head _) (by decide +kernel)
@@ -131,11 +147,15 @@ example : Linked (file 0xc3) 4096 2 [[0x90], [0xc3]] :=
 
 example : (file 0xcc).slice 120 2 ≠ [0x90, 0xc3] := by decide +kernel
 example : (file 0xc3).slice 119 2 ≠ [0x90, 0xc3] := by decide +kernel
-example : ¬({text with len := 3}).ok (file 0xc3) := by decide +kernel
+example : ¬({text with len := 7}).ok (file 0xc3) := by decide +kernel
 
 example : LinkedDirection (file 0xc3) 4096 2 [[0x90], [0xc3]] :=
   linkedDirection (r := text) parsed (by decide +kernel) (.head _) (by decide +kernel)
     (by decide +kernel) (Direction.closed (by decide +kernel))
+
+example : Transfer.Backward.Linked (file 0xc3) 4098 2 [[0xfd], [0xf3, 0xa4], [0xfc]] :=
+  Transfer.Backward.linked (r := text) parsed (by decide +kernel) (.head _)
+    (by decide +kernel) (by decide +kernel) (by decide +kernel)
 
 end Fixture
 
@@ -143,7 +163,8 @@ end Fixture
 numeric literals for kernel replay. --whole checks control flow and --direction
 checks the direction flag. Both modes include the complete
 file, program headers, exact instruction windows and optional symbol slots.
-The default mode only checks fragments, with file binding at runtime. -/
+--backward binds descending copy fragments within the supplied regions to
+the complete file. The default checks fragments with file binding at runtime. -/
 
 private structure Region where
   name : String
@@ -244,22 +265,24 @@ private def emitFile (file : ByteArray) (img : Image) : IO (Array (Nat × Nat)) 
 
 def main (args : List String) : IO Unit := do
   let direction := args.head? == some "--direction"
-  let whole := direction || args.head? == some "--whole"
+  let backward := args.head? == some "--backward"
+  let bindFile := backward || direction || args.head? == some "--whole"
   let accept := if direction then Direction.accept else Control.accept
-  let [image, manifest] := (if whole then args.drop 1 else args)
-    | throw (IO.userError "expected [--whole | --direction] IMAGE REGIONS.jsonl")
+  let [image, manifest] := (if bindFile then args.drop 1 else args)
+    | throw (IO.userError "expected [--whole | --direction | --backward] IMAGE REGIONS.jsonl")
   let file ← IO.FS.readBinFile image
   unless le file 18 2 == some 62 do throw (IO.userError "expected x86-64")
   let linked := le file 16 2 != some 1
-  if whole then
+  if bindFile then
     unless [some 2, some 3].contains (le file 16 2) do
       throw (IO.userError "expected linked ELF64 executable or shared object")
   let img := parse file false
   let mut seen : Std.HashSet (Nat × Nat) := {}
+  let mut copies : Std.HashSet Nat := {}
   let mut count := 0
-  if whole then IO.println "import Solver.AxiomGate"
+  if bindFile then IO.println "import Solver.AxiomGate"
   IO.println "import Solver.Binary\nopen Solver.Binary\nset_option maxRecDepth 8192"
-  let exec ← if whole then do
+  let exec ← if bindFile then do
                let some im := img | throw (IO.userError "invalid load map")
                emitFile file im
              else pure #[]
@@ -273,7 +296,7 @@ def main (args : List String) : IO Unit := do
       throw (IO.userError s!"invalid file slice at {address r.pc}")
     if linked then
       let some im := img | throw (IO.userError "invalid load segments")
-      if whole then
+      if bindFile then
         unless size == raw.length && r.pc < 2^64 &&
             Solver.Isa.Jit.Elf.backed im (BitVec.ofNat 64 r.pc) size &&
             !seen.contains (r.pc, size) do
@@ -282,7 +305,27 @@ def main (args : List String) : IO Unit := do
       for s in layout r.pc bs do
         unless window im (fun addr => (find im addr).any (·.exec)) s.pc s.bytes.length == some s.bytes do
           throw (IO.userError s!"invalid executable window at {address s.pc}")
-    if whole then
+    if backward then
+      let mut tail := bs
+      let mut pos := r.pc
+      for chunk in bs do
+        let pc := pos
+        let rest := tail
+        tail := tail.drop 1
+        pos := pos + chunk.length
+        let some (.user ⟨.flagop .std, _⟩) := decode chunk | continue
+        let xs := rest.take 3
+        let some len := backward? pc xs | continue
+        if copies.contains pc then continue
+        let some (base, _) := exec.find? (fun (a,b) => a ≤ pc && pc + xs.flatten.length ≤ b)
+          | throw (IO.userError "missing executable segment")
+        copies := copies.insert pc
+        IO.eprintln s!"backward copy {address pc} {xs.flatten.length} bytes {r.name}"
+        IO.println s!"theorem copy{pc} : Transfer.Backward.Linked binary {pc} {len} {xs} :="
+        IO.println s!"  Transfer.Backward.linked parsed valid{base} mem{base}"
+        IO.println "    (by decide +kernel) (by decide +kernel) (by decide +kernel)"
+        IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``copy{pc} do throwError \"axiom audit failed\""
+    else if bindFile then
       if accept r.pc size bs then
         IO.eprintln s!"candidate {address r.pc} {size} {r.name}"
         let some (base, _) := exec.find? (fun (a,b) => a ≤ r.pc && r.pc + size ≤ b)
@@ -302,5 +345,7 @@ def main (args : List String) : IO Unit := do
         count := count + 1
     else
       scan r bs
-  if whole then
+  if backward then
+    IO.eprintln s!"regions={seen.size} proposedCopies={copies.size}"
+  else if bindFile then
     IO.eprintln s!"ranges={seen.size} proposed={count} open={seen.size - count}"

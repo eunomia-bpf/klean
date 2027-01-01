@@ -1497,6 +1497,7 @@ open Lean
     ``Klean.Llvm.Reduced.Span.limit_sound,
     ``Klean.Llvm.Reduced.Span.signedLimit_sound,
     ``Klean.Llvm.Reduced.Span.unsignedSat_sound,
+    ``Klean.Llvm.Reduced.Span.signedSat_sound,
     ``Klean.Llvm.Reduced.scalarTransfer_sound,
     ``Klean.Llvm.Reduced.compareSpan_sound,
     ``Klean.Llvm.Reduced.truncateValue_sound,

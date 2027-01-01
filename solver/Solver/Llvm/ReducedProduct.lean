@@ -895,20 +895,24 @@ def Span.signedLimit (high : Bool) (w : Nat) (a b : Span) : Span :=
   let sign := (2^(w-1) : Int)
   (Constraint.signed w (max (-sign) (edge p.1 q.1)) (min (sign - 1) (edge p.2 q.2))).bounds
 
+private theorem signedOf_toNat (z : BitVec w) : signedOf w z.toNat = z.toInt := by
+  simp [signedOf, BitVec.toInt_eq_msb_cond, BitVec.msb_eq_decide, ← Nat.not_lt]
+
+private theorem signedInput {a : Bound} (w : Nat) (hx : fit x a) :
+    (signedSpan w (clip w a)).1 ≤ (BitVec.ofNat w x).toInt ∧
+    (BitVec.ofNat w x).toInt ≤ (signedSpan w (clip w a)).2 := by
+  have h := signedSpan_sound (clip_sound hx w) (Nat.mod_lt _ (Nat.pow_pos (by decide)))
+  simpa only [maskU, ← BitVec.toNat_ofNat, signedOf_toNat] using h
+
 theorem Span.signedLimit_sound {a b : Bound} (high : Bool) (w : Nat)
     (hx : fit x a) (hy : fit y b) :
     (Span.signedLimit high w (clip w a) (clip w b)).has
       (extremum true high (BitVec.ofNat w x) (.ofNat w y)).toNat := by
-  have cast (z : BitVec w) : signedOf w z.toNat = z.toInt := by
-    simp [signedOf, BitVec.toInt_eq_msb_cond, BitVec.msb_eq_decide, ← Nat.not_lt]
-  have input {n : Nat} {c : Bound} (h : fit n c) :=
-    signedSpan_sound (clip_sound h w) (Nat.mod_lt _ (Nat.pow_pos (by decide)))
-  have ax := input hx
-  have ay := input hy
-  simp only [maskU, ← BitVec.toNat_ofNat, cast] at ax ay
+  have ax := signedInput w hx
+  have ay := signedInput w hy
   unfold Span.signedLimit
   apply Constraint.bounds_sound
-  simp only [Constraint.has, cast]
+  simp only [Constraint.has, signedOf_toNat]
   refine ⟨BitVec.isLt _, Int.max_le.mpr ⟨BitVec.le_toInt _, ?_⟩,
     Int.le_min.mpr ⟨BitVec.toInt_le, ?_⟩⟩
   all_goals
@@ -933,6 +937,41 @@ theorem Span.unsignedSat_sound {a b : Bound} (minus : Bool) (w : Nat)
   rw [show (2^w : Int) = ↑(2^w : Nat) by simp] at eq
   cases minus <;> simp only [Span.unsignedSat, Span.has, Word, Bool.false_eq_true,
     ↓reduceIte] at eq ⊢ <;> omega
+
+/-- Intersect sign-crossing inputs with the signed type before adding
+or subtracting. Both endpoints can saturate at the same extreme. -/
+def Span.signedSat (minus : Bool) (w : Nat) (a b : Span) : Span :=
+  if w = 0 then ⟨0, 0⟩ else
+  let sign := (2^(w-1) : Int)
+  let clamp := fun z => max (-sign) (min (sign - 1) z)
+  let p := signedSpan w a
+  let q := signedSpan w b
+  let lo := max (-sign) p.1
+  let hi := min (sign - 1) p.2
+  let lo' := max (-sign) q.1
+  let hi' := min (sign - 1) q.2
+  (Constraint.signed w (clamp (if minus then lo - hi' else lo + lo'))
+    (clamp (if minus then hi - lo' else hi + hi'))).bounds
+
+theorem Span.signedSat_sound {a b : Bound} (minus : Bool) (w : Nat)
+    (hx : fit x a) (hy : fit y b) :
+    (Span.signedSat minus w (clip w a) (clip w b)).has
+      (saturate true minus (BitVec.ofNat w x) (.ofNat w y)).toNat := by
+  unfold Span.signedSat
+  split
+  · subst w
+    exact ⟨Nat.zero_le _, Nat.le_sub_one_of_lt (BitVec.isLt _)⟩
+  · have input {c : Bound} {n : Nat} (h : fit n c) :=
+      And.intro (Int.max_le.mpr ⟨BitVec.le_toInt _, (signedInput w h).1⟩)
+        (Int.le_min.mpr ⟨BitVec.toInt_le, (signedInput w h).2⟩)
+    have ax := input hx
+    have ay := input hy
+    have mono {i j k l : Int} (h : i ≤ j) : max k (min l i) ≤ max k (min l j) := by
+      omega
+    apply Constraint.bounds_sound
+    simp only [Constraint.has, signedOf_toNat, saturate_signed (show 0 < w by omega)]
+    refine ⟨BitVec.isLt _, mono ?_, mono ?_⟩
+    all_goals cases minus <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> omega
 
 /-- Count required and possible ones only within the intrinsic's width.
 The population count need not be monotone between numeric endpoints. -/
@@ -1031,11 +1070,12 @@ def scalarTransfer (e : Env) (w : Nat) (op : ScalarOp) (args : List Val) : Value
     return some (if signed then Span.signedLimit high w (clip w a) (clip w b)
                  else Span.limit high (clip w a) (clip w b))
   | .limit .., _ => none
-  | .saturate false minus, [u, v] => do
+  | .saturate signed minus, [u, v] => do
     let a ← read e w u
     let b ← read e w v
-    return some (Span.unsignedSat minus w (clip w a) (clip w b))
-  | .saturate false _, _ => none
+    return some (if signed then Span.signedSat minus w (clip w a) (clip w b)
+                 else Span.unsignedSat minus w (clip w a) (clip w b))
+  | .saturate .., _ => none
   | .count .population, [u] => do
     let a ← read e w u
     return some ((clip w a).population w)
@@ -1253,14 +1293,17 @@ theorem scalarTransfer_sound {op : ScalarOp} {args : List Val} {xs : List Scalar
     · exact ⟨_, rfl, Span.limit_sound _ _ fu fv⟩
     · exact ⟨_, rfl, Span.signedLimit_sound _ _ fu fv⟩
   · contradiction
-  · simp [Option.bind_eq_some_iff] at fact
+  · rename_i signed minus _ _
+    simp [Option.bind_eq_some_iff] at fact
     obtain ⟨_, hu, _, hv, rfl⟩ := fact
     obtain ⟨_, eu, fu⟩ := operand h hu
     obtain ⟨_, ev, fv⟩ := operand h hv
     simp [List.mapM_cons, eu, ev] at inputs
     subst xs
     cases run
-    exact ⟨_, rfl, Span.unsignedSat_sound _ _ fu fv⟩
+    cases signed
+    · exact ⟨_, rfl, Span.unsignedSat_sound _ _ fu fv⟩
+    · exact ⟨_, rfl, Span.signedSat_sound _ _ fu fv⟩
   · contradiction
   · simp [Option.bind_eq_some_iff] at fact
     obtain ⟨_, hu, rfl⟩ := fact

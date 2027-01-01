@@ -28,19 +28,19 @@ class Targets:
     needs_ownership: bool = False
 
     def union(self, other):
-        if other is None:
-            return None
         return Targets(self.initial | other.initial, self.updates | other.updates,
                        self.needs_ownership or other.needs_ownership)
 
 
 def join(values):
-    result = Targets(frozenset())
+    """A register holds callback Targets or a nonempty frozenset of table
+    paths. A mix of the two, an unknown arm or no arms gives no fact."""
+    result = None
     for value in values:
-        if value is None:
+        if value is None or (result is not None and type(value) is not type(result)):
             return None
-        result = result.union(value)
-    return result if result.initial else None
+        result = value if result is None else result.union(value)
+    return result
 
 
 # Linkages whose definition may be replaced, merged or overridden at link time.
@@ -213,15 +213,19 @@ def initializers(text, owned, ambiguous=frozenset(), imports=()):
     return roots, slots, mutable
 
 
-def addresses(ins, roots, slots):
+def addresses(ins, roots, slots, base):
     """A dynamic array index selects the same field in every record.
     Missing initializers are top, including holes in just one record."""
-    base, ty = ins["base"], ins["elem"]
+    ty = roots[base]
     steps = [v for _, v in ins["steps"]]
-    if roots.get(base) != ty or not steps or steps[0] != "0":
+    array = re.fullmatch(r"\[(\d+) x (.+)\]", ty)
+    # An array decays to a pointer to its first element. Clang can index
+    # that pointer directly, without the leading zero of an array GEP.
+    if array and array[2] == ins["elem"] and steps:
+        steps.insert(0, "0")
+    elif ty != ins["elem"] or not steps or steps[0] != "0":
         return None
     if len(steps) >= 2 and steps[1].startswith("%") and all(i.isdigit() for i in steps[2:]):
-        array = re.fullmatch(r"\[(\d+) x (.+)\]", ty)
         if array and int(array[1]) <= len(slots):
             path = tuple(map(int, steps[2:]))
             return [(base, i, *path) for i in range(int(array[1]))]
@@ -247,13 +251,9 @@ def points_to(fn, tables):
     successors = [[] for _ in blocks]
     for src, dst in flow.cfg_of_fn(fn)["edges"]:
         successors[src].append(dst)
-    pointers = {}
     for _, block in blocks:
         if not block or block[-1]["op"] not in ("ret", "br", "cbr", "switch", "unreachable"):
             return {}
-        for ins in block:
-            if ins["op"] == "gep":
-                pointers[ins["result"]] = addresses(ins, roots, slots)
 
     # A pointer to an aggregate can be loaded directly at offset
     # zero. Only descend through field zero, never skip an unknown slot.
@@ -264,23 +264,37 @@ def points_to(fn, tables):
             prefix = prefix[:-1]
             first[prefix] = key
 
-    def paths(addr):
-        if addr in roots:
-            return [(addr,)]
+    def value(env, operand):
+        if operand in roots:
+            return frozenset([(operand,)])
+        if re.fullmatch(rf"@{extract.SYMBOL}", operand):
+            return Targets(frozenset([operand[1:]]))
+        return env.get(operand)
+
+    def project(env, gep):
+        bases = value(env, gep["base"])
+        if not isinstance(bases, frozenset):
+            return None
+        paths = set()
+        for base in bases:
+            # The type index describes roots only. Do not rebase a
+            # previously computed field address onto the whole table.
+            if len(base) != 1:
+                return None
+            keys = addresses(gep, roots, slots, base[0])
+            if not keys:
+                return None
+            paths.update(keys)
+        return frozenset(paths)
+
+    def locate(env, addr):
+        paths = value(env, addr)
         if addr.startswith("getelementptr"):
             m = re.fullmatch(r"getelementptr( inbounds)? \((.*)\)", addr)
             if m:
                 gep = extract.parse_one_insn("getelementptr " + m[2])
-                return addresses(gep, roots, slots)
-        return pointers.get(addr)
-
-    def locate(addr):
-        return [first.get(k, k) for k in paths(addr) or ()]
-
-    def value(env, operand):
-        if re.fullmatch(rf"@{extract.SYMBOL}", operand):
-            return Targets(frozenset([operand[1:]]))
-        return env.get(operand)
+                paths = project(env, gep)
+        return [first.get(k, k) for k in paths] if isinstance(paths, frozenset) else []
 
     incoming = {0: {k: slots[k] for k in mutable}}
     pending = deque([0])
@@ -294,22 +308,25 @@ def points_to(fn, tables):
             if op == "phi":
                 continue
             if ins.get("indirect"):
-                result[b, index] = value(state, ins["operand"])
+                target = value(state, ins["operand"])
+                result[b, index] = target if isinstance(target, Targets) else None
             fact = None
-            if op == "select" and ins["ty"] == "ptr":
+            if op == "gep":
+                fact = project(state, ins)
+            elif op == "select" and ins["ty"] == "ptr":
                 fact = join(value(state, ins[k]) for k in ("t", "f"))
             elif op == "load":
                 parts = extract.split_top(ins["raw"])
                 if len(parts) > 1 and parts[0] == "load ptr" and parts[1].strip().startswith("ptr "):
-                    keys = locate(parts[1].strip()[4:])
-                    fact = join(state.get(k) if k in mutable else slots.get(k) for k in keys or [])
+                    keys = locate(state, parts[1].strip()[4:])
+                    fact = join(state.get(k) if k in mutable else slots.get(k) for k in keys)
             elif mutable and op in ("store", "call", "call_asm", "extram", "atomicrmw", "cmpxchg"):
                 parts = extract.split_top(ins["raw"]) if op == "store" else []
                 if (len(parts) > 1 and parts[0].startswith("store ptr ")
                         and parts[1].strip().startswith("ptr ")):
-                    keys = locate(parts[1].strip()[4:])
+                    keys = locate(state, parts[1].strip()[4:])
                     new = value(state, parts[0][10:])
-                    if keys and new and all(k in mutable for k in keys):
+                    if keys and isinstance(new, Targets) and all(k in mutable for k in keys):
                         for k in keys:
                             if k in state:
                                 old = state[k]
@@ -336,7 +353,8 @@ def points_to(fn, tables):
                     edge.pop(phi["result"], None)
             if dst in incoming:
                 old = incoming[dst]
-                edge = {k: old[k].union(edge[k]) for k in old.keys() & edge.keys()}
+                edge = {k: fact for k in old.keys() & edge.keys()
+                        if (fact := join((old[k], edge[k]))) is not None}
                 if edge == old:
                     continue
             incoming[dst] = edge

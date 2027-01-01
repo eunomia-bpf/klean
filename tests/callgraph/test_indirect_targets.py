@@ -286,6 +286,46 @@ entry:
         self.assertEqual(len(caller["sites"][0]["targets"]), 1)
 
 
+    def test_selected_array_keeps_all_callback_effects(self):
+        ir = """@left = internal constant [2 x ptr] [ptr @quiet, ptr @quiet]
+@right = internal constant [2 x ptr] [ptr @quiet, ptr @writer]
+@g = global i32 0
+
+define void @quiet() {
+entry:
+  ret void
+}
+
+define void @writer() {
+entry:
+  store i32 1, ptr @g
+  ret void
+}
+
+define void @caller(i1 %pick, i64 %index) {
+entry:
+  %table = select i1 %pick, ptr @left, ptr @right
+  %i = and i64 %index, 1
+  %slot = getelementptr inbounds ptr, ptr %table, i64 %i
+  %fn = load ptr, ptr %slot
+  call void %fn()
+  ret void
+}
+"""
+        report, stats = self._run_scc({"choice.ll": ir})
+        self.assertEqual(stats["resolved_indirect"], 1)
+        rows = report["rows"]
+        caller = next(r for r in rows if r["name"] == "caller")
+        targets = caller["sites"][0]["targets"]
+        self.assertEqual({rows[j]["name"] for j in targets}, {"quiet", "writer"})
+        self.assertIn("write", caller["effects"])
+
+        for change in ("ptr null", "ptr @missing", "ptr @caller"):
+            with self.subTest(change=change):
+                report, stats = self._run_scc({"choice.ll": ir.replace("ptr @writer", change)})
+                self.assertEqual(stats["open_sites"], 1)
+                self.assertEqual(stats["resolved_indirect"], 0)
+
     def test_two_unit_constant_vs_non_pointer_global_rejected(self):
         unit_a = "@ops = constant [1 x ptr] [ptr @quiet]\n"
         unit_b = "@ops = global i64 0\n"
@@ -293,6 +333,74 @@ entry:
         self.assertIn("@ops", amb)
         _, slots, _ = indirect.initializers(unit_a, set(), ambiguous=amb)
         self.assertEqual(slots, {})
+
+
+class TableAddressTest(unittest.TestCase):
+    def resolve(self, ir, owned=()):
+        tables = indirect.initializers(ir, owned)
+        fn = next(indirect.extract.iter_functions(ir))
+        targets = indirect.points_to(fn, tables)
+        self.assertEqual(len(targets), 1)
+        return next(iter(targets.values()))
+
+    def test_phi_merges_slot_addresses_on_back_edge(self):
+        ir = """@ops = internal constant [3 x ptr] [ptr @unused, ptr @first, ptr @second]
+define void @loop(i1 %again, ptr %unknown) {
+entry:
+  %a = getelementptr [3 x ptr], ptr @ops, i64 0, i64 1
+  br label %body
+body:
+  %slot = phi ptr [ %a, %entry ], [ %b, %body ]
+  %fn = load ptr, ptr %slot
+  call void %fn()
+  %b = getelementptr [3 x ptr], ptr @ops, i64 0, i64 2
+  br i1 %again, label %body, label %exit
+exit:
+  ret void
+}
+"""
+        self.assertEqual(self.resolve(ir).initial, {"first", "second"})
+        for arm in ("%unknown", "@second", "null"):
+            with self.subTest(arm=arm):
+                self.assertIsNone(self.resolve(ir.replace("[ %b,", f"[ {arm},")))
+
+    def test_selected_roots_require_compatible_gep_types(self):
+        ir = """@a = internal constant [1 x ptr] [ptr @first]
+@b = internal constant { ptr } { ptr @second }
+define void @call(i1 %pick) {
+entry:
+  %base = select i1 %pick, ptr @a, ptr @b
+  %slot = getelementptr [1 x ptr], ptr %base, i64 0, i64 0
+  %fn = load ptr, ptr %slot
+  call void %fn()
+  ret void
+}
+"""
+        self.assertIsNone(self.resolve(ir))
+        self.assertEqual(self.resolve(ir.replace("load ptr, ptr %slot", "load ptr, ptr %base")).initial,
+                         {"first", "second"})
+
+    def test_owned_slots_are_read_at_load_time(self):
+        ir = """@a = internal global ptr @first
+@b = internal global ptr @second
+define void @call(i1 %pick, ptr %unknown) {
+entry:
+  %slot = select i1 %pick, ptr @a, ptr @b
+  store ptr @update, ptr %slot
+  %fn = load ptr, ptr %slot
+  store ptr %unknown, ptr %slot
+  call void %fn()
+  ret void
+}
+"""
+        owned = {"a", "b"}
+        target = self.resolve(ir, owned)
+        self.assertEqual(target.initial, {"first", "second"})
+        self.assertEqual(target.updates, {"update"})
+        self.assertTrue(target.needs_ownership)
+        self.assertIsNone(self.resolve(ir, {"a"}))
+        self.assertIsNone(self.resolve(ir.replace("store ptr @update", "store ptr %unknown"), owned))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -93,3 +93,39 @@ theorem moves : machine.step (at_ (initial 2 entry 0)) .tau
 -- Owner-local counter steps satisfy the vendored mover validity conditions.
 example (cell : MoverLogic.Tid → MoverLogic.Var) (inj : ∀ t u, cell t = cell u → t = u) :
     MoverLogic.Valid (counterMovers cell) := counter_valid cell inj
+
+/-! Splits on a repeated branch value. Value 0 guards the acquisition in block 0
+and the release in block 2. -/
+
+def flagged (defs : List Nat) : Correlated.GFn :=
+  [⟨[], [], [(1, some (0, true)), (2, some (0, false))], false⟩,
+   ⟨[.acq 1], [], [(2, none)], false⟩,
+   ⟨[], defs, [(3, some (0, true)), (4, some (0, false))], false⟩,
+   ⟨[.rel 1], [], [(4, none)], false⟩, ⟨[], [], [], true⟩]
+
+/-- Blocks 1, 2, 3 and 4 are copied per outcome; blocks 5 to 8 are the false side. -/
+def copies : Fn :=
+  ⟨⟨0, 1, [0]⟩,
+    [⟨[], [1, 5], false, [0]⟩, ⟨[.acq 1], [2], false, [0]⟩, ⟨[], [3], false, [1]⟩,
+     ⟨[.rel 1], [4], false, [1]⟩, ⟨[], [], true, [0]⟩, ⟨[], [6], false, [0]⟩,
+     ⟨[], [], true, [0]⟩]⟩
+
+def origin : List (Nat × Correlated.Facts) :=
+  [(0, []), (1, [(0, true)]), (2, [(0, true)]), (3, [(0, true)]), (4, []),
+   (2, [(0, false)]), (4, [])]
+
+def splitOf (defs : List Nat) : Correlated.Split := ⟨0, flagged defs, origin⟩
+
+theorem copies_checked : check (.leaf 0 copies) = true ∧
+    Correlated.checkSplits (.leaf 0 copies) [splitOf []] = true := by decide
+
+-- A block which defines the value again forgets it, so the dropped arms return.
+example : Correlated.checkSplits (.leaf 0 copies) [splitOf [0]] = false := by decide
+-- A copy cannot claim an outcome which no arm established.
+example : Correlated.checkSplit copies
+    ⟨0, flagged [], origin.set 5 (2, [(0, true)])⟩ = false := by decide
+-- A split of a function without a summary is rejected.
+example : Correlated.checkSplits (.leaf 0 copies) [⟨1, flagged [], origin⟩] = false := by decide
+
+example : Correlated.CorrelatedVerified (.leaf 0 copies) [splitOf []] 0 :=
+  Correlated.verified_correlated copies_checked.1 copies_checked.2 0

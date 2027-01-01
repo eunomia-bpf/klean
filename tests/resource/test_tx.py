@@ -69,6 +69,23 @@ UNITS = {
                        "  %b = load volatile i64, ptr addrspace(256) @__preempt_count\n")
             + straight("other", "  store i64 0, ptr @__preempt_count.copy\n",
                        '  store i64 0, ptr @"__preempt_count copy"\n'),
+    # The same flag guards the acquisition and the release.
+    "e.ll": define("guarded", "  br i1 %c, label %take, label %mid\ntake:\n" + INC
+                   + "  br label %mid\nmid:\n  br i1 %c, label %drop, label %out\ndrop:\n"
+                   + DEC + "  br label %out\nout:\n  ret void\n")
+            + straight("usesguarded", call("guarded"))
+            # A new value of the flag says nothing about the old one.
+            + define("refreshed", "  br label %head\nhead:\n  %f = icmp eq i64 %v, 0\n"
+                     + "  br i1 %f, label %take, label %mid\ntake:\n" + INC
+                     + "  br label %mid\nmid:\n  %g = freeze i1 %f\n"
+                     + "  br i1 %g, label %drop, label %out\ndrop:\n" + DEC
+                     + "  br label %out\nout:\n  ret void\n")
+            # Inside a loop the flag is defined again before each use.
+            + define("looped", "  br label %head\nhead:\n  %f = icmp eq i64 %v, 0\n"
+                     + "  br i1 %f, label %take, label %mid\ntake:\n" + INC
+                     + "  br label %mid\nmid:\n  br i1 %f, label %drop, label %latch\ndrop:\n"
+                     + DEC + "  br label %latch\nlatch:\n  br i1 %c, label %head, label %out\n"
+                     + "out:\n  ret void\n"),
 }
 
 
@@ -96,7 +113,10 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(found, {
             "unlock": (1, 0, [-1]), "lock": (0, 1, [1]), "nested": (0, 2, [0]),
             "weighted": (0, 512, [0]), "again": (0, 1, [0]),
-            "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0])})
+            "twice": (0, 1, [0, 1]), "guarded": (0, 1, [0]), "usesguarded": (0, 1, [0]),
+            "refreshed": (1, 1, [-1, 0, 1]), "looped": (0, 1, [0]), "reads": (0, 0, [0]), "other": (0, 0, [0])})
+        self.assertEqual(sorted(f["name"] for f in report["functions"] if f["split"]),
+                         ["guarded", "looped"])
         self.assertEqual(report["stats"]["unsummarized"], {
             "unmodeled counter update": 11, "callee without summary": 2, "unbounded height": 1,
             "no fixed point": 1})

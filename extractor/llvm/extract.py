@@ -639,8 +639,11 @@ def parse_one_insn(text, triple=""):
             v, _ = read_val(p, 0)
             ty, _ = read_ty(strip_attrs(p.strip()), 0)
             steps.append((ty, v[0]))
-        return {"result": result, "op": "gep", "elem": parts[0].strip(),
-                "base": base_val[0], "steps": steps}
+        ins = {"result": result, "op": "gep", "elem": parts[0].strip(),
+               "base": base_val[0], "steps": steps}
+        if match := re.match(r"ptr\s+addrspace\((\d+)\)", base.strip()):
+            ins["addrspace"] = int(match[1])
+        return ins
     if kw in ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
         rest = s[len(kw):].strip()
         fl = {"nsw": False, "nuw": False, "exact": False}
@@ -1229,12 +1232,16 @@ class DataLayout:
         self.floats = {16: 16, 32: 32, 64: 64, 128: 128}
         self.pointers = {0: (64, 64)}
         self.non_integral = set()
+        self.index_bits = 64
         self.aggregate = 8
         line = re.search(r'^target datalayout\s*=\s*"([^"]+)"', text, re.M)
         self.available = bool(line)
         for part in line[1].split("-") if line else ():
             if m := re.fullmatch(r"p(\d*):(\d+):(\d+)(?::\d+){0,2}", part):
                 self.pointers[int(m[1] or 0)] = int(m[2]), int(m[3])
+                if not int(m[1] or 0):
+                    parts = part.split(":")
+                    self.index_bits = int(parts[4] if len(parts) == 5 else m[2])
             elif m := re.fullmatch(r"([if])(\d+):(\d+)(?::\d+)?", part):
                 table = self.integers if m[1] == "i" else self.floats
                 table[int(m[2])] = int(m[3])
@@ -1254,12 +1261,16 @@ class DataLayout:
         return self.cache[ty]
 
     def fixed_gep(self, ty, steps):
-        """Fold a constant in-object aggregate path using this module's ABI."""
-        if (not steps or steps[0][1] != "0" or self.pointers[0][0] != 64
+        """Fold a constant aggregate path, including the outer allocation stride."""
+        if (not steps or self.index_bits != 64 or self.pointers[0][0] != 64
                 or 0 in self.non_integral):
             return None
         root = self.layout(ty)
         if not root:
+            return None
+        width, outer = steps[0]
+        if (not re.fullmatch(r"i[1-9]\d*", width) or not outer.isdigit()
+                or int(outer).bit_length() >= min(64, int(width[1:]))):
             return None
         offset = 0
         for index_ty, index in steps[1:]:
@@ -1284,8 +1295,9 @@ class DataLayout:
                 offset += idx * self.layout(ty)["size_bits"]
             else:
                 return None
-        if offset % 8 == 0 and offset < root["size_bits"] and offset // 8 < 2**63:
-            return offset // 8
+        total = int(outer) * root["size_bits"] + offset
+        if total % 8 == 0 and offset < root["size_bits"] and total // 8 < 2**63:
+            return total // 8
         return None
 
     def compute(self, ty):
@@ -1431,7 +1443,23 @@ def iter_functions(text, *, asm_rules=None):
             for _, block in blocks:
                 for ins in block:
                     if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
+                        if ins.get("addrspace"):
+                            ins["byte_offset"] = None
+                            continue
                         ins["byte_offset"] = abi.fixed_gep(ins["elem"], ins["steps"])
+                        if (ins["byte_offset"] is None and len(ins["steps"]) == 1
+                                and ins["steps"][0][1].startswith("%") and abi.index_bits == 64
+                                and re.fullmatch(r"i[1-9]\d*", ins["steps"][0][0])
+                                and int(ins["steps"][0][0][1:]) <= 64
+                                and abi.pointers[0][0] == 64 and 0 not in abi.non_integral
+                                and (shape := abi.layout(ins["elem"])) and shape["size_bits"] % 8 == 0):
+                            ins["stride_bytes"] = shape["size_bits"] // 8
+                    if ins["op"] in ("ptrtoint", "inttoptr") and abi.available:
+                        ptr, integer = ((ins["from"], ins["to"]) if ins["op"] == "ptrtoint"
+                                        else (ins["to"], ins["from"]))
+                        if (ptr == "ptr" and abi.pointers[0][0] == 64 and 0 not in abi.non_integral
+                                and re.fullmatch(r"i[1-9]\d*", integer) and int(integer[1:]) <= 64):
+                            ins["pointer_bits"] = 64
             # parameters: name list and types
             ptypes = []
             pnames = []
@@ -1507,7 +1535,7 @@ def canon_fn(fn):
 
 def canon_insn(ins, norm):
     op = ins.get("op")
-    if ("site" in ins or ins.get("indirect") or "checked" in ins
+    if ("pointer_bits" in ins or "stride_bytes" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
             or (op == "extractvalue" and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
@@ -1692,6 +1720,15 @@ def emit_insn(ins, entry_slot=None):
         if op == "trunc" and ins.get("flags"):
             flags = ", ".join(f"{k} := true" for k in ("nsw", "nuw") if ins["flags"].get(k))
             body += f" {{ {flags} }}"
+    elif "pointer_bits" in ins:
+        # The scalar evaluator represents integral pointers as packed words.
+        src, dst = (int(iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))
+        cast = "trunc" if src > dst else "zext"
+        body = f"Instr.{cast} {src} {dst} {lean_val(ins['v'], src)}"
+    elif op == "gep" and "stride_bytes" in ins:
+        ty, idx = ins["steps"][0]
+        body = (f"Instr.gep (Ty.arr {ins['stride_bytes']} (Ty.i 8)) {lean_val(ins['base'])} "
+                f"[{{ ty := {lean_ty(ty)}, value := {lean_val(idx, iw(ty))} }}]")
     elif op == "gep" and "byte_offset" in ins:
         # An unresolved aggregate is not a pointer-sized stride.
         offset = ins["byte_offset"]

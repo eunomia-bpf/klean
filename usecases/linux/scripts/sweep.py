@@ -407,6 +407,13 @@ def main():
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
     dispatch_report = dispatch.replay(work, build, pack, args.lock, extract, units)
     properties = ssa.replay(work, build, pack, args.lock, extract, units)
+    linked = None
+    if binary in inputs:
+        output = subprocess.check_output([*solve, "linked", binary,
+                                          "--work-dir", work / "linked"], cwd=ROOT, text=True)
+        linked = json.loads(output)
+        if linked["elf_sha256"] != before[str(binary)]:
+            raise ValueError("linked image differs from the input inventory")
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")
     asm = json.loads((work / "asm.json").read_text())
@@ -415,7 +422,7 @@ def main():
     if before != {str(p): digest(p) for p in inputs}:
         raise ValueError("build or rules changed during replay")
     report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
-                  graph_sha256=graph_digest, dispatch=dispatch_report,
+                  graph_sha256=graph_digest, dispatch=dispatch_report, linked=linked,
                   tiers=coverage(work, extract, *runs, units, verified, framed),
                   call_frames=frame_report,
                   flow_machine=dict(functions=len(verified), theorem="Solver.EndToEnd.Flow.verified",

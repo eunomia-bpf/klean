@@ -8,7 +8,8 @@ The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
 function on `Klean.Llvm.Effect.Hardware.machine`. The linked row counts distinct
-entry addresses in the executable.
+address ranges in the final executable. Its denominator differs from the
+SSA and inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
@@ -20,6 +21,7 @@ entry addresses in the executable.
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
+| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -34,6 +36,47 @@ entry addresses in the executable.
   of one machine, with residual assumptions in its premises.
 - **ClosedForProperty** requires transitive implementation, hardware and
   artifact obligations to be settled for the named property.
+
+### Linked executable memory preservation
+
+The minimal `vmlinux` has SHA-256
+`b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`.
+Its 16,490 nonempty function symbols describe 16,435 distinct pairs of
+virtual address and size. Aliases at the same range count once. The
+[sweep](../solver/isa/linked.py) closed **1,833** complete straight-line
+ranges for sequential memory preservation.
+The disassembler supplied no complete candidate ending in a supported
+transfer for 9,154 ranges. Lean rejected another 5,448 candidates, including
+unsupported instructions and windows outside executable segments.
+
+| Last instruction | Closed ranges | With work before the transfer, excluding ENDBR64 |
+| --- | ---: | ---: |
+| Near return | 747 | 607 |
+| Direct jump | 1,086 | 871 |
+
+GNU `readelf` supplies the inventory and `objdump` proposes instruction
+lengths. Lean parses the ELF64 program headers with `Machine.Image`,
+requires one executable file-backed segment via `Jit.Elf.backed` and
+checks each window against loaded memory. The driver compares those bytes
+with the disassembly. The kernel
+checks each literal address, byte list and partition with `LinkedBlock.replay`.
+The file digest and symbol inventory are external provenance. The loader
+theorem applies to any parsed image with the recorded window.
+
+Each proof starts a live CPU at that address with the window copied over
+arbitrary x86 memory. Data, stack and instruction fetches use that same
+store. A failed decode would allow arbitrary changes. The invariant
+excludes that case, and `ContractSatisfied` proves every step preserves
+the store and its flat byte projection. `ForwardSim` relates fetch to
+the fixed instruction sequence. Both reach the same final state after
+the recorded number of steps, including a possible terminal fault.
+Each receipt has an empty residual list and passes the axiom audit.
+
+The scope ends at the transfer. In particular, the jump destination has
+no implied contract. This sequential result covers neither concurrent
+interference nor translation, runtime patching, boot reachability,
+successful return or source correspondence. No SSA or inline site
+receives credit from a matching name.
 
 ### Defined branch and switch selectors
 
@@ -387,6 +430,18 @@ lake env lean .klean/AxiomCheck.lean
 python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUILD" \
   --work-dir "$WORK/sweep" --lock "$LOCK"
 ```
+
+When `$BUILD/vmlinux` exists the sweep includes `linked` in its report.
+To replay just the linked property after building, use a fresh directory.
+
+```sh
+flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+```
+
+`linked.jsonl` records addresses, symbol aliases, widths, bytes, exit
+kinds and theorem names. Its SHA-256 is
+`9097df63b31d5016536946c1181b03e9a74365056f53cdd1383ff75ba6464fda`.
+`summary.json` also records the digest of `LinkedReplay.lean`.
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass
 `--pack usecases/linux/packs/resources.toml` for a separate resource

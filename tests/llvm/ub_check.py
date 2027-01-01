@@ -534,6 +534,19 @@ print("12 loop observations agree with Clang and hardware replay")
 # block bounds, null deref and uninitialised stack reads.
 sem = r"""import Klean.Llvm.Summary
 open Klean.Llvm
+-- Check the rule itself, without picking a convenient dividend.
+#guard instrSafe [] (.binop .udiv {} 32 (.reg "x") (.int 32 8))
+#guard instrSafe [] (.binop .urem {} 32 (.reg "x") (.int 32 8))
+#guard instrSafe [("d", 257)] (.binop .udiv {} 8 (.reg "x") (.reg "d"))
+#guard !binopSafe .urem {} 8 none (some 256)
+#guard !instrSafe [] (.binop .udiv {} 8 (.reg "x") (.int 8 0))
+#guard !instrSafe [] (.binop .urem {} 8 (.reg "x") (.int 8 256))
+#guard !instrSafe [] (.binop .udiv {} 32 (.reg "x") (.reg "d"))
+#guard !instrSafe [] (.binop .urem {} 32 (.reg "x") .poison)
+#guard !instrSafe [] (.binop .udiv {} 32 (.reg "x") .undef)
+#guard !instrSafe [] (.binop .udiv {exact := true} 32 (.reg "x") (.int 32 8))
+#guard instrSafe [] (.binop .udiv {exact := true} 32 (.int 32 16) (.int 32 8))
+#guard !instrSafe [] (.binop .udiv {exact := true} 32 (.int 32 17) (.int 32 8))
 #guard instrSafe [] (.trunc 32 8 (.int 32 (-128)) { nsw := true })
 #guard !instrSafe [] (.trunc 32 8 (.int 32 128) { nsw := true })
 #guard !instrSafe [] (.trunc 32 8 .undef { nuw := true })

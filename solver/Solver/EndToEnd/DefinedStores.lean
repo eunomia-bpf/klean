@@ -33,7 +33,18 @@ def produces (ns : Sources) : Instr → Bool
   | .zext _ _ v false | .sext _ _ v => source ns v
   | .trunc _ _ v fl => !fl.nsw && !fl.nuw && source ns v
   | .gep _ base steps => source ns base && steps.all fun s => source ns s.value
+  | .phi _ incoming => incoming.all fun x => source ns x.1
   | _ => false
+
+def isPhi (st : Stmt) : Bool :=
+  match st.body with
+  | .phi .. => true
+  | _ => false
+
+/-- No phi follows any other instruction. The shared predecessor registers
+are then read only before anything else in the block has run. -/
+def phisLead (body : List Stmt) : Bool :=
+  (body.dropWhile isPhi).all fun st => !isPhi st
 
 def checkStmt (ns : Sources) (st : Stmt) : Bool :=
   (!(st.result.any ns.keys.contains) || produces ns st.body) &&
@@ -44,7 +55,7 @@ def checkStmt (ns : Sources) (st : Stmt) : Bool :=
 
 def check (fn : Fn) (ns : Sources) : Bool :=
   fn.blocks.any (fun b => b.label == "entry") &&
-  fn.blocks.all fun b => localTerm b.term && b.body.all (checkStmt ns)
+  fn.blocks.all fun b => localTerm b.term && phisLead b.body && b.body.all (checkStmt ns)
 
 /-- `checkStmt` extended by calls that leave the function. Their result is
 chosen by the callee, so it must not be a tracked register. -/
@@ -55,7 +66,7 @@ def checkReturningStmt (ns : Sources) (st : Stmt) : Bool :=
 
 def checkReturning (fn : Fn) (ns : Sources) : Bool :=
   fn.blocks.any (fun b => b.label == "entry") &&
-  fn.blocks.all fun b => localTerm b.term && b.body.all (checkReturningStmt ns)
+  fn.blocks.all fun b => localTerm b.term && phisLead b.body && b.body.all (checkReturningStmt ns)
 
 /-- Stated on lookups: a return constrains only what the caller can read. -/
 def Clean (ns : Sources) (r : Rt) : Prop :=
@@ -162,6 +173,7 @@ theorem loaded {name : Option String} {ty ptr align} {v : Scalar}
     simpa [Rt.get, Rt.bindResult, Rt.set] using result
 
 theorem internalClean {st : Stmt} (h : Clean ns r) (ok : checkStmt ns st = true)
+    (saved : isPhi st = true → st.result.any ns.keys.contains = true → Clean ns r.phiSource)
     (step : applyInstr r st.result st.body = some t) (read : LoadResult ns st t) : Clean ns t := by
   obtain ⟨name, i⟩ := st
   cases key : name.any ns.keys.contains with
@@ -175,6 +187,13 @@ theorem internalClean {st : Stmt} (h : Clean ns r) (ok : checkStmt ns st = true)
     case load =>
       obtain ⟨_, _, _, _, rfl⟩ := step
       exact loaded h ok read
+    case phi ty incoming =>
+      obtain ⟨⟨v, label⟩, found, x, hx, rfl⟩ := step
+      obtain ⟨_, rfl⟩ :=
+        concrete (saved rfl key) (good _ _ (List.mem_of_find?_eq_some found)) hx
+      change Clean ns (r.bindResult name _)
+      apply bindClean h
+      simp
     case gep elem _ steps =>
       obtain ⟨_, hb, _, hi, step⟩ := step
       obtain ⟨x, rfl⟩ := concrete h good.1 hb
@@ -248,9 +267,33 @@ private theorem admitsReturning : Admits ns (checkReturningStmt ns) := by
     exact .inr ⟨⟨c, eq⟩, h.2⟩
   · exact .inl h
 
+private theorem leadTail {st : Stmt} {rest : List Stmt} (h : phisLead (st :: rest) = true) :
+    phisLead rest = true := by
+  cases eq : isPhi st with
+  | true => simpa [phisLead, eq] using h
+  | false =>
+    simp only [phisLead, List.dropWhile_cons, eq, Bool.false_eq_true, ↓reduceIte,
+      List.all_cons, Bool.and_eq_true] at h
+    refine List.all_eq_true.mpr fun x mem => List.all_eq_true.mp h.2 x ?_
+    exact (List.dropWhile_sublist _).mem mem
+
+private theorem noPhiNext {st : Stmt} {rest : List Stmt} (h : phisLead (st :: rest) = true)
+    (other : isPhi st = false) : rest.head?.any isPhi = false := by
+  cases rest with
+  | nil => rfl
+  | cons x xs =>
+    simp only [phisLead, List.dropWhile_cons, other, Bool.false_eq_true, ↓reduceIte,
+      List.all_cons, Bool.and_eq_true, Bool.not_eq_true'] at h
+    exact h.2.1
+
+/-- A block arrival leaves no saved registers, so phis read the current ones. -/
+private theorem arrived {label : String} (h : Clean ns r) : Clean ns (r.arrive label).phiSource := h
+
 private def Inv (ns : Sources) (A : Stmt → Bool) : Control → Prop
-  | .running f => Clean ns f.rt ∧ f.block.body.all A = true ∧
-      f.fn.blocks.all (fun b => localTerm b.term && b.body.all A) = true
+  | .running f => Clean ns f.rt ∧
+      (f.block.body.head?.any isPhi = true → Clean ns f.rt.phiSource) ∧
+      phisLead f.block.body = true ∧ f.block.body.all A = true ∧
+      f.fn.blocks.all (fun b => localTerm b.term && phisLead b.body && b.body.all A) = true
   | _ => True
 
 private def Safe (ns : Sources) (A : Stmt → Bool) (f : Frame) : Outcome → Prop
@@ -266,7 +309,7 @@ private theorem safeFault {f : Frame} (why : String) : Safe ns A f (fault why) :
 
 private theorem safeNext {f : Frame} (sound : Admits ns A) (inv : Inv ns A (.running f))
     (resolve : Resolve) : Safe ns A f (next resolve f) := by
-  obtain ⟨h, all, checked⟩ := inv
+  obtain ⟨h, saved, lead, all, checked⟩ := inv
   unfold next
   cases body : f.block.body with
   | nil =>
@@ -280,20 +323,40 @@ private theorem safeNext {f : Frame} (sound : Admits ns A) (inv : Inv ns A (.run
     · apply safeFault
     rename_i b found
     have blocks := List.all_eq_true.mp checked
-    exact fun _ => ⟨h, (Bool.and_eq_true_iff.mp (blocks b (List.mem_of_find?_eq_some found))).2, checked⟩
+    have ok := blocks b (List.mem_of_find?_eq_some found)
+    simp only [Bool.and_eq_true] at ok
+    exact fun _ => ⟨h, fun _ => arrived h, ok.1.2, ok.2, checked⟩
   | cons st rest =>
     rw [body, List.all_cons, Bool.and_eq_true] at all
-    have cont {u : Rt} (hu : Clean ns u) : Inv ns A (resume f rest u) :=
-      ⟨hu, all.2, checked⟩
+    rw [body] at lead
+    have tail := leadTail lead
+    have cont {u : Rt} (hu : Clean ns u)
+        (hs : rest.head?.any isPhi = true → Clean ns u.phiSource) : Inv ns A (resume f rest u) :=
+      ⟨hu, hs, tail, all.2, checked⟩
+    have saved : isPhi st = true → Clean ns f.rt.phiSource := by simpa [body] using saved
+    have after {u : Rt} (step : applyInstr f.rt st.result st.body = some u) :
+        rest.head?.any isPhi = true → Clean ns u.phiSource := by
+      intro more
+      cases eq : isPhi st with
+      | false => simp [noPhiNext lead eq] at more
+      | true =>
+        have old := saved eq
+        obtain ⟨name, i⟩ := st
+        cases i <;> simp [isPhi] at eq
+        rw [phi_preserves_source step]
+        exact old
+    have stop (other : isPhi st = false) {u : Rt} :
+        rest.head?.any isPhi = true → Clean ns u.phiSource := by
+      simp [noPhiNext lead other]
     simp only
     split
     · split
       · rename_i u step
         intro read
         rcases sound st all.1 with ok | ⟨_, fresh⟩
-        · exact cont (internalClean h ok step (by
-            simpa only [ReadStep, body, resume] using read))
-        · exact cont (unchanged h fresh step)
+        · exact cont (internalClean h ok (fun phi _ => saved phi) step (by
+            simpa only [ReadStep, body, resume] using read)) (after step)
+        · exact cont (unchanged h fresh step) (after step)
       · apply safeFault
     obtain ⟨name, i⟩ := st
     cases i <;> try exact safeFault _
@@ -310,7 +373,8 @@ private theorem safeNext {f : Frame} (sound : Admits ns A) (inv : Inv ns A (.run
         intro res _
         cases res <;> simp only
         all_goals repeat' split
-        all_goals first | exact cont h | exact cont (keep _) | trivial
+        all_goals first
+          | exact cont h (stop rfl) | exact cont (keep _) (stop rfl) | trivial
       · apply safeFault
     all_goals
       have ok : checkStmt ns ⟨name, _⟩ = true :=
@@ -322,8 +386,7 @@ private theorem safeNext {f : Frame} (sound : Admits ns A) (inv : Inv ns A (.run
         intro res read
         cases res <;> try trivial
         all_goals
-          apply cont
-          apply loaded h ok
+          refine cont (loaded h ok ?_) (stop rfl)
           simpa [ReadStep, body, resume] using read
       · apply safeFault
     case store ty _ v _ _ =>
@@ -332,7 +395,7 @@ private theorem safeNext {f : Frame} (sound : Admits ns A) (inv : Inv ns A (.run
       split
       · refine ⟨by simp, ?_⟩
         intro res _
-        cases res <;> first | trivial | exact cont h
+        cases res <;> first | trivial | exact cont h (stop rfl)
       · exact (ne (by assumption)).elim
       · apply safeFault
 
@@ -401,17 +464,22 @@ private theorem unpoisoned {x : Control} (sound : Admits ns A) (inv : Inv ns A x
   | _ => trivial
 
 private theorem initial {x : Control}
-    (ok : fn.blocks.all (fun b => localTerm b.term && b.body.all A) = true)
+    (ok : fn.blocks.all (fun b => localTerm b.term && phisLead b.body && b.body.all A) = true)
     (start : Entry fn x) : Inv ns A x := by
   obtain ⟨args, r, start⟩ := start
   simp only [enter, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
     Option.some.injEq] at start
   obtain ⟨blk, found, rfl⟩ := start
   have blocks := List.all_eq_true.mp ok
-  refine ⟨.ofRegs ?_, (Bool.and_eq_true_iff.mp (blocks blk (List.mem_of_find?_eq_some found))).2, ok⟩
-  intro x mem
-  obtain ⟨_, _, rfl⟩ := List.mem_map.mp mem
-  simp
+  have good := blocks blk (List.mem_of_find?_eq_some found)
+  simp only [Bool.and_eq_true] at good
+  have clean : Clean ns { r with
+      regs := (fn.params.zip args).map (fun (x, v) => (x.1, Scalar.word v)),
+      mem := r.mem, pred := "", phiRegs := none } := by
+    refine .ofRegs fun x mem => ?_
+    obtain ⟨_, _, rfl⟩ := List.mem_map.mp mem
+    simp
+  exact ⟨clean, fun _ => clean, good.1.2, good.2, ok⟩
 
 /-- An LLVM step by this CPU can clear RAM marks but cannot set any.
 The guarantee is scoped to its transitions, even when the system also
@@ -511,9 +579,11 @@ private def Resumed (before : Control) (_ : Label) (after : Control) : Prop :=
 private theorem returnedInv {x y : Control} (inv : Inv ns (checkReturningStmt ns) x)
     (step : Resumed x l y) : Inv ns (checkReturningStmt ns) y := by
   obtain ⟨f, name, a, rest, t, rfl, body, keeps, rfl⟩ := step
-  obtain ⟨clean, all, blocks⟩ := inv
+  obtain ⟨clean, _, lead, all, blocks⟩ := inv
+  rw [body] at lead
   rw [body, List.all_cons, Bool.and_eq_true] at all
-  refine ⟨?_, all.2, blocks⟩
+  have noPhi := noPhiNext lead rfl
+  refine ⟨?_, fun more => by simp [noPhi] at more, leadTail lead, all.2, blocks⟩
   have fresh : name.any ns.keys.contains = false := by
     have ok := all.1
     simp only [checkReturningStmt, Bool.and_eq_true, Bool.not_eq_true'] at ok

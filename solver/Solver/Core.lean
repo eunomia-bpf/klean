@@ -11,3 +11,4 @@ import Solver.Core.Step
 import Solver.Core.Refinement
 import Solver.Core.View
 import Solver.Core.Contract
+import Solver.Core.Reduction

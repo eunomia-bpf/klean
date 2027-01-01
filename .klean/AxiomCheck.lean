@@ -126,6 +126,7 @@ import Solver.Machine.Device.PolledIsolation
 import Solver.Machine.Device.PolledStream
 import Solver.Machine.Device.ReadyPrefix
 import Solver.EndToEnd.TranslatedBlock
+import Solver.EndToEnd.PagedBlock
 import Solver.EndToEnd.SyscallEntry
 import Solver.EndToEnd.UserCopy
 import Solver.EndToEnd.CopyOut
@@ -366,6 +367,16 @@ open Lean
     ``Solver.EndToEnd.LinkedGraph.replay,
     ``Solver.Machine.Privilege.isolated,
     ``Solver.Machine.Privilege.resume,
+    ``Solver.Machine.PageWalk.read64_congr,
+    ``Solver.Machine.PageWalk.descend_congr,
+    ``Solver.Machine.PageWalk.table_frame,
+    ``Solver.Machine.PageWalk.table_unmapped,
+    ``Solver.Machine.PageWalk.unmap_shootdown,
+    ``Solver.Machine.PageWalk.space_user,
+    ``Solver.Machine.PageWalk.walk_page,
+    ``Solver.EndToEnd.PagedBlock.span_page,
+    ``Solver.EndToEnd.PagedBlock.maps,
+    ``Solver.EndToEnd.PagedBlock.runs,
     ``Solver.EndToEnd.SyscallEntry.linked,
     ``Solver.EndToEnd.SyscallEntry.translated,
     ``Solver.EndToEnd.SyscallEntry.shuffle_frame,

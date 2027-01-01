@@ -4,7 +4,7 @@ import Solver.EndToEnd.LinkedBlock
 arms must land at checked boundaries. A range can also end on a taken
 external branch. Back edges need no unrolling. -/
 namespace Solver.EndToEnd.LinkedGraph
-open Solver.Core Solver.Isa.Jit X86 Solver.EndToEnd.LinkedBlock
+open Solver.Binary.LinkedCfg Solver.Core Solver.Isa.Jit X86 Solver.EndToEnd.LinkedBlock
 open Solver.Isa.Jit.Expansion.X64 (fetch)
 
 abbrev Table := List (Val × Bytes)
@@ -18,12 +18,7 @@ def boundary (g : Table) (pc : Val) : Bool :=
 
 theorem boundary_iff {g : Table} {pc : Val} :
     boundary g pc = true ↔ ∃ b, (pc, b) ∈ g := by
-  simp only [boundary, List.any_eq_true, beq_iff_eq]
-  constructor
-  · rintro ⟨⟨_, b⟩, mem, rfl⟩
-    exact ⟨b, mem⟩
-  · rintro ⟨b, mem⟩
-    exact ⟨(pc, b), mem, rfl⟩
+  simp [boundary, Prod.exists]
 
 inductive Node where
   | scalar (a : Action)
@@ -50,13 +45,17 @@ def Node.checkAt (g : Table) (next : Val) (a : Node) (cut : Cut := fun _ _ => fa
   | .scalar x => !x.op.lockIllegal
   | .branch _ d => canonical (next + d)
 
+/-- Keep failed decodes in the table so a universal check cannot skip them.
+The rank search can reuse this table through every propagation round. -/
+def decoded (g : Table) := g.map fun (pc, b) => (pc, pc + BitVec.ofNat 64 b.length, decodeNode b)
+
 def allNodes (g : Table) (P : Val → Val → Node → Bool) : Bool :=
   g.all fun (pc, b) => match decodeNode b with
     | none => false
     | some a => P pc (pc + BitVec.ofNat 64 b.length) a
 
 def checkTable (g : Table) (cut : Cut := fun _ _ => false) : Bool :=
-  allNodes g fun _ next a => a.checkAt g next cut
+  (decoded g).all fun (_, next, op) => op.any fun a => a.checkAt g next cut
 
 def Node.run (n : Nat) (c : Cpu) : Node → Cpu
   | .scalar a => a.run n c
@@ -113,12 +112,14 @@ def machine (p : Platform) (i : CpuId) (g : Table) (concrete : Bool)
     MachineSemantics (platform p) where
   step s l t := l = .tau ∧ code s i ≠ [] ∧
     ∃ b, ((cpu s i).rip, b) ∈ g ∧
-      match decodeNode (if concrete then fetch (cpu s i).mem (cpu s i).rip b.length else b) with
-      | none => True
-      | some a => t = install s i (a.run b.length (cpu s i))
-        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a then []
-         else if cut ((cpu s i).rip + BitVec.ofNat 64 b.length) (a.run b.length (cpu s i)).rip
-           then [] else code s i)
+      retireAt decodeNode (cpu s i) b concrete (fun a =>
+        let next := (cpu s i).rip + BitVec.ofNat 64 b.length
+        let c := a.run b.length (cpu s i)
+        install s i c (if finish next a then [] else if cut next c.rip then [] else code s i)) t
+
+theorem Good.node {s : State p} (ok : Good g s i cut) {b : Bytes} (mem : ((cpu s i).rip, b) ∈ g) :
+    ∃ a, decodeNode b = some a ∧ a.checkAt g ((cpu s i).rip + BitVec.ofNat 64 b.length) cut = true := by
+  simpa only [Option.any_eq_true] using List.all_eq_true.mp ok.2.1 _ (List.mem_map_of_mem mem)
 
 /-- The concrete step selects a checked node at the current RIP. The
 same witness drives the lifted step, memory frame, and progress bound. -/
@@ -132,74 +133,54 @@ theorem checked_step {finish : Val → Node → Bool} {s t : State p} {l : Label
          else if cut ((cpu s i).rip + BitVec.ofNat 64 b.length) (a.run b.length (cpu s i)).rip
            then [] else code s i) := by
   obtain ⟨rfl, more, b, mem, run⟩ := step
-  simp only [ite_true, ok.2.2.1 _ _ mem] at run
-  refine ⟨⟨rfl, more, b, mem, run⟩, more, ?_⟩
-  have here := List.all_eq_true.mp ok.2.1 _ mem
-  cases h : decodeNode b with
-  | none => simp [h] at here
-  | some a =>
-    simp only [h] at run here
-    exact ⟨b, a, mem, h, here, run⟩
+  obtain ⟨a, dec, here⟩ := ok.node mem
+  have hit := ok.2.2.1 _ _ mem
+  have eq := (retire_iff hit dec).mp run
+  exact ⟨⟨rfl, more, b, mem, (retire_iff hit dec).mpr eq⟩, more, b, a, mem, dec, here, eq⟩
 
 theorem advance {s t : State p} {l : Label} (ok : Good g s i cut)
     (step : (machine p i g true (cut := cut)).step s l t) :
     Good g t i cut ∧ (cpu t i).mem = (cpu s i).mem ∧ t.memory = s.memory ∧
       (machine p i g false (cut := cut)).step s l t := by
   obtain ⟨lifted, more, b, a, _, _, here, rfl⟩ := checked_step ok step
-  obtain ⟨mirrorEq, ck, bytes, ready⟩ := ok
-  obtain ⟨same, next⟩ := Node.retire (ready more).1 here _ (Bool.and_eq_true_iff.mp here).1
-  refine ⟨?_, by rw [cpu_install, same], ?_, lifted⟩
-  · simp only [Good, cpu_install, code_install]
-    refine ⟨rfl, ck, by rw [same]; exact bytes, fun ne => ?_⟩
-    cases hd : a.done
-    · simp only [hd, Bool.false_eq_true, ite_false] at ne
-      split at ne
-      · contradiction
-      next inside => simpa [inside] using next hd
-    · simp [hd] at ne
-  · change mirror (a.run b.length (cpu s i)).mem = s.memory
-    rw [same, mirrorEq]
+  obtain ⟨same, next⟩ := Node.retire (ok.2.2.2 more).1 here _ (Bool.and_eq_true_iff.mp here).1
+  refine ⟨?_, by rw [cpu_install, same], (congrArg mirror same).trans ok.1.symm, lifted⟩
+  simp only [Good, cpu_install, code_install]
+  refine ⟨rfl, ok.2.1, by rw [same]; exact ok.2.2.1, fun ne => ?_⟩
+  split at ne <;> try contradiction
+  next active =>
+    split at ne <;> try contradiction
+    next inside => simpa [inside] using next (Bool.eq_false_iff.mpr active)
 
 theorem progressWith (finish : Val → Node → Bool) {s : State p} (ok : Good g s i cut)
     (more : code s i ≠ []) :
     ∃ t, (machine p i g true finish cut).step s .tau t := by
   obtain ⟨b, mem⟩ := boundary_iff.mp (ok.2.2.2 more).2
-  have checked := List.all_eq_true.mp ok.2.1 _ mem
-  cases dec : decodeNode b with
-  | none => simp [dec] at checked
-  | some a =>
-    refine ⟨install s i (a.run b.length (cpu s i))
-        (if finish ((cpu s i).rip + BitVec.ofNat 64 b.length) a then []
-         else if cut ((cpu s i).rip + BitVec.ofNat 64 b.length) (a.run b.length (cpu s i)).rip
-           then [] else code s i),
-      rfl, more, b, mem, ?_⟩
-    simp only [ite_true, ok.2.2.1 _ _ mem, dec]
+  obtain ⟨a, dec, _⟩ := ok.node mem
+  exact ⟨_, rfl, more, b, mem, (retire_iff (ok.2.2.1 _ _ mem) dec).mpr rfl⟩
 
 theorem progress {s : State p} (ok : Good g s i cut) (more : code s i ≠ []) :
     ∃ t, (machine p i g true (cut := cut)).step s .tau t :=
   progressWith (fun _ => Node.done) ok more
 
-def simulation (p : Platform) (i : CpuId) (g : Table) (cut : Cut := fun _ _ => false) :
-    ForwardSim (machine p i g true (cut := cut)) (machine p i g false (cut := cut)) some where
-  rel s t := Good g s i cut ∧ s = t
-  sim := by
-    rintro s l t _ ⟨ok, rfl⟩ step
-    obtain ⟨good, _, _, lifted⟩ := advance ok step
-    exact ⟨_, Steps.single lifted, good, rfl⟩
+theorem rule (p : Platform) (i : CpuId) (g : Table) (cut : Cut := fun _ _ => false) :
+    Rule (machine p i g true (cut := cut)) (machine p i g false (cut := cut))
+      (fun s => Good g s i cut) (LinkedBlock.frame i) := by
+  intro s l t ok step
+  obtain ⟨next, mem, ram, lifted⟩ := advance ok step
+  exact ⟨next, ⟨mem, ram⟩, lifted⟩
 
-def contract (p : Platform) (i : CpuId) (g : Table) (cut : Cut := fun _ _ => false) : Contract (platform p) where
-  pre s := Good g s i cut
-  post s := Good g s i cut ∧ (code s i ≠ [] → ∃ t, (machine p i g true (cut := cut)).step s .tau t)
-  rely _ _ := True
-  guarantee s t := (cpu t i).mem = (cpu s i).mem ∧ t.memory = s.memory
-  traceSafe _ := True
+def simulation (p : Platform) (i : CpuId) (g : Table) (cut : Cut := fun _ _ => false) :=
+  (rule p i g cut).simulation
+
+def contract (p : Platform) (i : CpuId) (g : Table) (cut : Cut := fun _ _ => false) : Contract (platform p) :=
+  ⟨fun s => Good g s i cut, fun s => Good g s i cut ∧
+    (code s i ≠ [] → ∃ t, (machine p i g true (cut := cut)).step s .tau t),
+    fun _ _ => True, LinkedBlock.frame i, fun _ => True⟩
 
 theorem verified {s : State p} (ok : Good g s i cut) :
-    ContractSatisfied (machine p i g true (cut := cut)) s (contract p i g cut) := by
-  refine Solver.Binary.checked_execution ok (fun _ h => ⟨h, progress h⟩) (fun _ => trivial) ?_
-  intro u l t good step
-  obtain ⟨next, mem, ram, _⟩ := advance good step
-  exact ⟨next, mem, ram⟩
+    ContractSatisfied (machine p i g true (cut := cut)) s (contract p i g cut) :=
+  (rule p i g cut).verified ok ok (fun _ h => ⟨h, progress h⟩) (fun _ _ _ => trivial)
 
 theorem windows {c : Cpu} {pc : Val} {xs : Block}
     (hit : fetch c.mem pc xs.flatten.length = xs.flatten) :
@@ -261,10 +242,7 @@ theorem replay {pc : Nat} {raw : List UInt8} {xs : Block}
   intro p s i start g
   have good : Good g start i :=
     good_install s i _ ok (fetched (cpu s i).mem pc xs.flatten bound)
-  refine ⟨verified good, ?_, fun _ _ parsed w => entry_loaded bound bytes s i parsed w⟩
-  intro tr t path
-  obtain ⟨_, graph, _, rfl⟩ := (simulation p i g).sound_steps path
-    (s₂ := start) ⟨good, rfl⟩
-  exact graph
+  exact ⟨verified good, fun _ _ path => ((rule p i g).replay good path).1,
+    fun _ _ parsed w => entry_loaded bound bytes s i parsed w⟩
 
 end Solver.EndToEnd.LinkedGraph

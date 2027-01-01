@@ -153,17 +153,14 @@ theorem batch {f : File} {img : Image} {src dst : Mapping} {s : Entry}
     simpa [key] using eq
   exact replay parsed sv sm dv dm source (same ▸ hy) (List.all_eq_true.mp ok x hx)
 
-end Solver.EndToEnd.LinkedExit
-
-namespace Solver.EndToEnd.LinkedExit
-open Solver.Core Solver.Binary.Artifact Solver.Machine.Image Solver.EndToEnd.LinkedBlock
+open Solver.EndToEnd.LinkedBlock (Block mirror install cpu)
 
 /-- The symbol extent fixes the cut. No bytes beyond it are required. -/
 def Exclusion (f : File) (img : Image) (e : Entry) (xs : Block) : Prop :=
   parse f.bytes false = some img ∧ e.valid f = true ∧ xs.flatten.length = e.size ∧
   LinkedGraph.acceptExit e.base xs = true ∧
   ∀ prior, let m := LinkedPointer.store img prior
-    Loaded img (mirror m) ∧ ∀ (p : Platform) (s : State p) (i : CpuId),
+    Loaded img (mirror m) ∧ ∀ (p : Platform) (s : LinkedBlock.State p) (i : CpuId),
       let start := install s i { cpu s i with mem := m, rip := BitVec.ofNat 64 e.base, ms := none } xs
       let g := LinkedGraph.layout (BitVec.ofNat 64 e.base) xs
       let cut := LinkedGraph.outside e.base e.size
@@ -191,10 +188,6 @@ theorem exclusion {f : File} {img : Image} {src : Mapping} {e : Entry} {xs : Blo
       rw [← len]
       exact (Bool.and_eq_true_iff.mp accepted).1
     · rw [LinkedPointer.fetch_mirror, len, fetch_slice sv sm loaded lo hi, bytes]
-  refine ⟨LinkedGraph.verified good, ?_⟩
-  intro tr t path
-  obtain ⟨_, graph, _, rfl⟩ := (LinkedGraph.simulation p i g cut).sound_steps path
-    (s₂ := start) ⟨good, rfl⟩
-  exact graph
+  exact ⟨LinkedGraph.verified good, fun _ _ path => ((LinkedGraph.rule p i g cut).replay good path).1⟩
 
 end Solver.EndToEnd.LinkedExit

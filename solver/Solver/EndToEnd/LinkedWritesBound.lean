@@ -43,25 +43,9 @@ theorem ascending_unique {g : Graph} (ok : ascending g = true) {pc : Nat} {a b :
   | nil => simp at left
   | cons x g ih =>
     have above := ascending_above ok
-    have tail : ascending g = true := by
-      cases g with
-      | nil => rfl
-      | cons y g =>
-        simp only [ascending, Bool.and_eq_true] at ok
-        exact ok.2
-    rcases List.mem_cons.mp left with l | l <;> rcases List.mem_cons.mp right with r | r
-    · exact (Prod.mk.inj (l.trans r.symm)).2
-    · have := above _ r
-      rw [← l] at this
-      exact absurd this (Nat.lt_irrefl _)
-    · have := above _ l
-      rw [← r] at this
-      exact absurd this (Nat.lt_irrefl _)
-    · exact ih tail l r
-
-def after : Plan → State → State
-  | [], a => a
-  | (x, n) :: xs, a => after xs (retire a (x.run n a.isa))
+    have tail : ascending g = true := by cases g <;> simp_all [ascending]
+    simp only [List.mem_cons] at left right
+    grind
 
 /-- The first `k` recorded instructions determine every `k`-step execution. -/
 def Forced (g : Graph) (i : CpuId) (xs : Plan) (a : State) (k : Nat) : Prop :=
@@ -76,117 +60,60 @@ theorem forced {xs : Plan} {g : Graph} (ok : checkPlan xs = true) (order : ascen
     (i : CpuId) (a : State) (live : xs ≠ [] → a.isa.stopped = false)
     (sub : ∀ x ∈ graph a.isa.rip xs, x ∈ g) (k : Nat) (le : k ≤ xs.length) :
     Forced g i xs a k := by
-  induction xs generalizing a k with
-  | nil =>
-    obtain rfl : k = 0 := Nat.le_zero.mp le
-    refine ⟨.done _, fun tr c path len => ?_, fun _ _ => rfl, fun h => absurd h (Nat.lt_irrefl 0)⟩
-    obtain rfl := List.length_eq_zero_iff.mp len
-    cases path
-    exact ⟨rfl, rfl⟩
-  | cons head xs ih =>
-    obtain ⟨x, n⟩ := head
-    simp only [checkPlan, Bool.and_eq_true, Bool.not_eq_true', beq_iff_eq] at ok
-    obtain ⟨⟨⟨valid, legal⟩, last⟩, tail⟩ := ok
-    have alive := live (by simp)
-    have here : (graph a.isa.rip ((x, n) :: xs))[0]?.map Prod.fst = some a.isa.rip.toNat := by
-      simp [graph, instructions, chain]
-    cases k with
-    | zero =>
-      refine ⟨.done _, fun tr c path len => ?_, fun _ _ => rfl, fun _ => ⟨alive, here⟩⟩
-      obtain rfl := List.length_eq_zero_iff.mp len
-      cases path
-      exact ⟨rfl, rfl⟩
-    | succ k =>
-      obtain ⟨frame, next⟩ := x.frame n _ alive valid legal
-      have more (ne : xs ≠ []) := next (last.trans (List.isEmpty_eq_false_iff.mpr ne))
-      let b := retire a (x.run n a.isa)
-      simp only [graph, instructions, List.map_cons, chain] at sub
-      have hit := sub _ (List.mem_cons_self ..)
-      have suffix : ∀ y ∈ graph b.isa.rip xs, y ∈ g := by
-        intro y mem
-        by_cases e : xs = []
-        · simp [e, graph, instructions, chain] at mem
-        change y ∈ graph (x.run n a.isa).rip xs at mem
-        rw [(more e).1] at mem
-        exact sub y (List.mem_cons_of_mem _ mem)
-      obtain ⟨path, only, outside, boundary⟩ :=
-        ih tail b (fun ne => (more ne).2) suffix k (Nat.le_of_succ_le_succ le)
-      refine ⟨?_, fun tr c run len => ?_, fun q miss => ?_, fun short => ?_⟩
-      · exact .next (op := .user ⟨x.op, n⟩) hit ⟨alive, by simp⟩ rfl path
-      · cases run with
-        | done => simp at len
-        | next found _ eq rest =>
-          obtain rfl := ascending_unique order found hit
-          obtain ⟨rfl, rfl⟩ := Prod.mk.inj eq
-          obtain ⟨rfl, rfl⟩ := only _ _ rest (Nat.succ.inj len)
-          exact ⟨rfl, rfl⟩
-      · simp only [List.take_succ_cons, footprint, List.mem_append, not_or] at miss
-        exact (outside q miss.2).trans (frame.2 q miss.1)
-      · have inner : k < xs.length := Nat.lt_of_succ_lt_succ short
-        have ne : xs ≠ [] := by intro h; simp [h] at inner
-        obtain ⟨stopped, at_k⟩ := boundary inner
-        refine ⟨stopped, ?_⟩
-        have rip : b.isa.rip = a.isa.rip + BitVec.ofNat 64 n := (more ne).1
-        rw [rip] at at_k
-        show Option.map Prod.fst
-          ((chain (a.isa.rip + BitVec.ofNat 64 n) (instructions xs))[k]?) = _
-        exact at_k
+  obtain ⟨path, outside, boundary⟩ := prefix_run ok i a live sub k le
+  refine ⟨path, fun tr c run len => ?_, outside, boundary⟩
+  exact path_unique order run path (by simpa using len)
+where
+  path_unique {g : Graph} (sorted : ascending g = true) {a b c : State} {tr tr' : Trace}
+      (left : Path g i a tr b) (right : Path g i a tr' c) (len : tr.length = tr'.length) :
+      tr = tr' ∧ b = c := by
+    induction left generalizing c tr' with
+    | done => cases right <;> simp_all
+    | next hit _ eq _ ih =>
+      cases right with
+      | done => simp at len
+      | next found _ eq' rest =>
+        obtain rfl := ascending_unique sorted hit found
+        obtain ⟨rfl, rfl⟩ := Prod.mk.inj (eq.symm.trans eq')
+        obtain ⟨rfl, rfl⟩ := ih rest (Nat.succ.inj len)
+        exact ⟨rfl, rfl⟩
 
-private theorem replace_twice {p : Platform} (s : MachineState (platform p)) (i : CpuId)
-    (c d : CpuState (platform p)) : replaceCpu (replaceCpu s i c) i d = replaceCpu s i d := by
-  simp only [replaceCpu]
+variable {p : Platform} {code : List Slice} {g : Graph} {i : CpuId} {tr : Trace}
+
+private theorem replace_arch (s : MachineState (platform p)) (i : CpuId) (a b : State) :
+    let u := replaceCpu s i { s.cpus i with arch := a }
+    replaceCpu u i { u.cpus i with arch := b } = replaceCpu s i { s.cpus i with arch := b } := by
+  simp only [replaceCpu, ↓reduceIte]
   congr
   funext j
   by_cases h : j = i <;> simp [h]
 
 /-- Selected executions of the shared-text machine are graph paths. -/
-theorem selected_path {p : Platform} {code : List Slice} {g : Graph} (ok : lift code = some g)
-    {i : CpuId} {s t : MachineState (platform p)} {tr : Trace}
+theorem selected_path (ok : lift code = some g) {s t : MachineState (platform p)}
     (run : Steps (selected p (fromBytes code) i) s tr t) (bound : Bound code s.memory) :
     Path g i (s.cpus i).arch tr (t.cpus i).arch ∧
       t = replaceCpu s i { s.cpus i with arch := (t.cpus i).arch } := by
   induction run with
   | refl s => exact ⟨.done _, (replaceCpu_self s i).symm⟩
   | @step s u t l tr first _ ih =>
-    have graphStep := (step_iff ok bound).mp (selected_step first)
-    have memory := text_preserved graphStep
-    obtain ⟨op, select, live, label, next⟩ := first
-    have member : ((s.cpus i).arch.isa.rip.toNat, op) ∈ g := by
-      obtain ⟨x, hx, pc, dec⟩ := select
-      exact (lift_exact ok _ _).mpr ⟨x, hx, pc, by simpa [bound x hx] using dec⟩
-    obtain ⟨path, last⟩ := ih (memory ▸ bound)
-    refine ⟨.next member live (Prod.ext label.symm ?_) path, ?_⟩
-    · rw [next]
-      simp [replaceCpu]
-    · refine last.trans ?_
-      rw [next]
-      simp only [replaceCpu, ↓reduceIte]
-      congr
-      funext j
-      by_cases h : j = i <;> simp [h]
+    obtain ⟨op, ⟨x, hx, pc, dec⟩, live, rfl, rfl⟩ := first
+    obtain ⟨path, last⟩ := ih bound
+    have hit := (lift_exact ok _ op).mpr ⟨x, hx, pc, by simpa [bound x hx] using dec⟩
+    simp only [replaceCpu, ↓reduceIte] at path
+    exact ⟨.next hit live rfl path, last.trans (replace_arch ..)⟩
 
-theorem path_selected {p : Platform} {code : List Slice} {g : Graph} (ok : lift code = some g)
-    {i : CpuId} {a z : State} {tr : Trace} (path : Path g i a tr z)
+theorem path_selected (ok : lift code = some g) {a z : State} (path : Path g i a tr z)
     (s : MachineState (platform p)) (bound : Bound code s.memory) (start : (s.cpus i).arch = a) :
     Steps (selected p (fromBytes code) i) s tr (replaceCpu s i { s.cpus i with arch := z }) := by
   induction path generalizing s with
-  | done =>
-    rw [← start]
-    exact (replaceCpu_self s i).symm ▸ .refl s
+  | done => rw [← start]; exact (replaceCpu_self s i).symm ▸ .refl s
   | @next a b z l tr op atPC live eq _ ih =>
     let u := replaceCpu s i { s.cpus i with arch := b }
-    have one : (selected p (fromBytes code) i).step s l u := by
-      obtain ⟨x, hx, pc, dec⟩ := (lift_exact ok _ _).mp atPC
-      refine ⟨op, ⟨x, hx, ?_, by rw [bound x hx]; exact dec⟩, ?_⟩
-      · rw [pc, start]
-      · simp [start, eq, u, live]
     have tail := ih u bound (by simp [u, replaceCpu]; rfl)
-    have same : replaceCpu u i { u.cpus i with arch := z } =
-        replaceCpu s i { s.cpus i with arch := z } := by
-      have control : u.cpus i = { s.cpus i with arch := b } := by simp [u, replaceCpu]
-      rw [control]
-      exact replace_twice ..
-    exact .step one (same ▸ tail)
+    rw [show replaceCpu u i { u.cpus i with arch := z } = _ from replace_arch s i b z] at tail
+    obtain ⟨x, hx, pc, dec⟩ := (lift_exact ok _ _).mp atPC
+    refine .step ⟨op, ⟨x, hx, by rw [pc, start], by rw [bound x hx]; exact dec⟩, ?_⟩ tail
+    simp [start, eq, u, live]
 
 /-- The replayed graph keeps the recorded boundaries in increasing order. -/
 def boundaries (r : Row) : Bool :=
@@ -214,20 +141,14 @@ theorem bounded {f : File} {img : Image} {text : Mapping} {r : Row}
     (parsed : parse f.bytes false = some img) (valid : text.ok f)
     (mem : text.segment f ∈ img.segments) (ok : inspect f text r = true)
     (order : boundaries r = true) : Bounded img r := by
-  simp only [inspect, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq, Option.any_eq_true,
-    Bool.not_eq_true', List.isEmpty_eq_false_iff] at ok
-  obtain ⟨⟨⟨⟨extent, _⟩, _⟩, bytes⟩, xs, _, ⟨⟨⟨ck, _⟩, _⟩, lifted⟩⟩ := ok
+  obtain ⟨_, _, xs, ck, _, _, lifted, textBound⟩ := inspect_sound parsed valid mem ok
   simp only [boundaries, lifted, Option.any_some, Bool.and_eq_true, beq_iff_eq] at order
   obtain ⟨sorted, addresses⟩ := order
   have count : xs.length = (layout r.pc r.body).length := by
     simpa [graph, instructions, chain_length] using congrArg List.length addresses
   refine ⟨xs, count, ?_⟩
   intro before p s loaded i a rip live k le
-  have bound : Bound (layout r.pc r.body) s.memory := by
-    rw [loaded]
-    obtain ⟨_, same, bound⟩ := installed (xs := r.body) parsed valid mem extent bytes rfl
-    cases Option.some.inj (same.symm.trans parsed)
-    exact bound before
+  have bound := loaded.symm ▸ textBound before
   obtain ⟨path, only, outside, boundary⟩ :=
     forced (g := graph (BitVec.ofNat 64 r.pc) xs) ck sorted i a (fun _ => live)
       (by rw [show a.isa.rip = _ from rip]; exact fun _ h => h) k (count ▸ le)
@@ -242,8 +163,6 @@ theorem bounded {f : File} {img : Image} {text : Mapping} {r : Row}
     exact ⟨running, address⟩
 where
   chain_length (pc : Val) (ops : List Insn) : (chain pc ops).length = ops.length := by
-    induction ops generalizing pc with
-    | nil => rfl
-    | cons op ops ih => simp [chain, ih]
+    induction ops generalizing pc <;> simp [chain, *]
 
 end Solver.EndToEnd.LinkedWrites

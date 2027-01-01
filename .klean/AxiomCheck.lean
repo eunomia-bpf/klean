@@ -1754,6 +1754,7 @@ run_meta do
     ``Solver.Resource.run_eq_some,
     ``Solver.Resource.run_prefix_le,
     ``Solver.Resource.sound,
+    ``Solver.Resource.sound_zero,
     ``Solver.Resource.verified,
     ``Solver.Resource.counter_valid,
     ``Solver.Resource.Shared.Steps.trans,

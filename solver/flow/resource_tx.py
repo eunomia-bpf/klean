@@ -312,19 +312,20 @@ def ints(values):
     return "[" + ", ".join(map(integer, values)) + "]"
 
 
-def render(rows, keys):
+def render(rows, keys, roots=()):
     def act(kind, callee):
         if kind == "need":
             return ".need"
         return f".{kind} {keys[callee] if kind == 'call' else callee}"
 
+    def block(b, h):
+        return (f'⟨[{", ".join(act(*a) for a in b["acts"])}], {b["succ"]}, '
+                f'{str(b["ret"]).lower()}, {ints(h)}⟩')
+
     def body(i):
         row = rows[i]
         req, peak, deltas = row["summary"]
-        blocks = ", ".join(
-            f'⟨[{", ".join(act(*a) for a in b["acts"])}], {b["succ"]}, '
-            f'{str(b["ret"]).lower()}, {ints(h)}⟩'
-            for b, h in zip(row["blocks"], row["heights"]))
+        blocks = ", ".join(block(b, h) for b, h in zip(row["blocks"], row["heights"]))
         return f"⟨⟨{req}, {peak}, {ints(deltas)}⟩, [{blocks}]⟩"
 
     order = list(keys)
@@ -347,17 +348,34 @@ def render(rows, keys):
         return f"(.fork {mid} {a} {b})", f"(combine {mid} {ha} {hb})"
 
     graph, proof = split(0, len(order))
+    root_lines, audit_names = [], []
+    for i in roots:
+        row = rows[i]
+        req, peak, deltas = row["summary"]
+        assert req == 0, f"root {row['name']!r} requires {req}"
+        tag = "".join(c if c.isalnum() else "_" for c in f"{row['unit']}_{row['name']}") or "root"
+        root_lines.append(
+            f"theorem rootReq_{tag} : graph.lookup {keys[i]} = some {body(i)} := by decide +kernel")
+        root_lines.append(
+            f"theorem rootSound_{tag} {{u : State}} "
+            f"(run : Steps graph (initial {keys[i]} {block(row['blocks'][0], row['heights'][0])} 0) u) : "
+            f"Safe ⟨{req}, {peak}, {ints(deltas)}⟩ 0 u := "
+            f"sound_zero checked rootReq_{tag} (by decide +kernel) (by decide +kernel) run")
+        audit_names += [f"``rootReq_{tag}", f"``rootSound_{tag}"]
+    audit = "\n".join(line for n in audit_names for line in
+        [f"  unless Klean.constantOk (← Lean.getEnv) {n} do",
+         f'    throwError "resource root audit failed: {n}"'])
     return "\n".join(["""import Solver.Resource.FlowLift
 import Solver.AxiomGate
 open Solver.Resource
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0""", *parts, f"def graph : Tree := {graph}", *proofs,
         f"theorem checked : check graph = true := {proof}",
-        "theorem replay (f : Nat) : Verified graph f := verified checked f", """
+        "theorem replay (f : Nat) : Verified graph f := verified checked f", *root_lines, """
 run_meta do
   unless Klean.constantOk (← Lean.getEnv) ``replay do
     throwError "resource summary audit failed"
-"""])
+""" + audit + "\n"])
 
 
 def analyze(paths, rules, resource, limit, flags=0):
@@ -401,9 +419,15 @@ def main():
     rows, keys = analyze(paths, rules, resource, args.limit, args.flag_mask)
     if not keys:
         ap.error("no function has a summary")
+    accepted_roots = []
+    for name in args.root:
+        matches = [i for i in keys if rows[i]["unit"] != "*" and rows[i]["name"] == name
+                   and rows[i]["summary"][0] == 0]
+        if len(matches) == 1:
+            accepted_roots.append(matches[0])
     args.out_dir.mkdir(parents=True, exist_ok=True)
     source = args.out_dir / "ResourceReplay.lean"
-    source.write_text(render(rows, keys))
+    source.write_text(render(rows, keys, accepted_roots))
     if not args.propose_only:
         subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true",
                         str(source.resolve())], cwd=ROOT, check=True)

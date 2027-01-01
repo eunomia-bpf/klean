@@ -30,15 +30,18 @@ structure Block where
   succ : List Nat
   ret : Bool
   heights : List Int
+  deriving Repr, DecidableEq
 
 structure Fn where
   sum : Summary
   blocks : List Block
+  deriving Repr, DecidableEq
 
 /-- Lookup is by a balanced tree; a wrong pivot can only cause a failed lookup. -/
 inductive Tree where
   | leaf (key : Nat) (fn : Fn)
   | fork (pivot : Nat) (left right : Tree)
+  deriving DecidableEq
 
 def Tree.toList : Tree → List Fn
   | .leaf _ f => [f]
@@ -270,5 +273,11 @@ theorem sound (ok : check t = true) {f : Nat} {F : Fn} {B : Block} (hf : t.looku
     intro m ret le
     exact .done ret le
   | tail _ step ih => exact preserve ok ih step
+
+/-- `sound` from a zero counter, for a summary that requires nothing. -/
+theorem sound_zero (ok : check t = true) {f : Nat} {F : Fn} {B : Block} (hf : t.lookup f = some F)
+    (hb : F.blocks[0]? = some B) (hreq : F.sum.req = 0) {u : State}
+    (run : Steps t (initial f B 0) u) : Safe F.sum 0 u :=
+  sound ok hf hb (by rw [hreq]; exact Nat.zero_le _) run
 
 end Solver.Resource

@@ -6,16 +6,22 @@ namespace Klean.Frontend.Contracts
 
 open EnvSpec
 
+/-- The built-in packs: `Posix` and the declarative manifest in
+`EnvSpec/linux-kernel.toml`. -/
+def defaultPacks : IO (List Library) := do
+  let lib ← LinuxKernel.lib
+  return [Posix.lib, lib]
+
 /-- Select only the libraries named by the project. Resolve names before
 extraction so a misspelled pack cannot silently change the inventory. -/
-def select (names : List String)
-    (available : List Library := [Posix.lib, LinuxKernel.lib]) : Except String (List Library) := do
+def select (names : List String) (available : IO (List Library) := defaultPacks) : IO (List Library) := do
+  let available ← available
   let mut packs := []
   for name in names do
     let some lib := available.find? (·.name == name)
-      | throw s!"unknown env_packs entry '{name}' (available: {String.intercalate ", " (available.map Library.name)})"
+      | throw (IO.userError s!"unknown env_packs entry '{name}' (available: {String.intercalate ", " (available.map Library.name)})")
     if packs.any (fun (p : Library) => p.name == name) then
-      throw s!"duplicate env_packs entry '{name}'"
+      throw (IO.userError s!"duplicate env_packs entry '{name}'")
     packs := lib :: packs
   return packs.reverse
 

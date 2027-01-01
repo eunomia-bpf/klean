@@ -258,11 +258,11 @@ def runVerify (root : System.FilePath) (cfgPath : String) (writeStore : Bool)
   | other =>
     IO.println s!"verify: unsupported backend {other}"
     return 1
-  let packs ← match Frontend.Contracts.select cfg.envPacks with
-    | .ok packs => pure packs
-    | .error msg =>
-      IO.eprintln s!"verify: {msg}"
-      return 1
+  let packs ← try
+    Frontend.Contracts.select cfg.envPacks
+  catch e =>
+    IO.eprintln s!"verify: {e}"
+    return 1
   -- 1. compile_commands: targets list; if omitted, all translated C files
   let ccPath := if cfg.compileCommands.startsWith "/" then cfg.compileCommands
                 else toString (root / cfg.compileCommands)

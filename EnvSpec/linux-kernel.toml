@@ -1,0 +1,47 @@
+# Declarative contract manifest: external-symbol contracts for the
+# "linux-kernel" pack. Loaded at runtime by EnvSpec.LinuxKernel; no Lean
+# source file embeds these symbol names.
+# Each [[contract]] entry needs a symbol, a summary, and a status of
+# "verified" or "assumed". Assumed entries also need a reason.
+
+[library]
+name = "linux-kernel"
+
+[[contract]]
+symbol = "kmalloc"
+summary = "returns NULL or a fresh block of at least `size` writable bytes, uninitialised"
+status = "assumed"
+reason = "kernel allocator reference semantics"
+
+[[contract]]
+symbol = "kfree"
+summary = "releases a live allocation; double free is undefined"
+status = "assumed"
+reason = "kernel allocator reference semantics"
+
+[[contract]]
+symbol = "refcount_t"
+summary = "saturating atomic counter: inc is monotone, dec to zero emits release fence"
+status = "verified"
+
+[[contract]]
+symbol = "spin_lock"
+summary = "mutual exclusion: at most one holder; unlock restores the lock state"
+status = "verified"
+
+[[contract]]
+symbol = "rcu_read_lock"
+summary = "nested read-side critical section; `rcu_read_unlock` pairs with it"
+status = "verified"
+
+[[contract]]
+symbol = "copy_from_user"
+summary = "copies `n` bytes from user memory; returns bytes not copied (0 on success)"
+status = "assumed"
+reason = "user-memory faults are modelled as a partial copy"
+
+[[contract]]
+symbol = "bpf_map_ops"
+summary = "operations table: every map type provides a consistent map_alloc/map_free pair"
+status = "assumed"
+reason = "operations-table convention"

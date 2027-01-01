@@ -37,6 +37,23 @@ def tail_graphs(work):
     assert set(by_name) == cases.keys() - {"writer"}
     assert "steps" in by_name["split"] and "steps" not in by_name["cycle"]
     assert report["exits"]["direct_jump"] == 3
+    graphs = report["tail_graphs"]
+    assert graphs["tiers"] == dict(Extracted=3, LocallyCertified=2,
+                                   ConditionallyMachineVerified=2, ClosedForProperty=2)
+    assert graphs["targets"] == 2
+    edges = [json.loads(line) for line in (out / "tail-graphs.jsonl").read_text().splitlines()]
+    assert {(r["pc"], r["target"]) for r in edges} == {
+        (by_name["to_split"]["pc"], by_name["split"]["pc"]),
+        (by_name["to_loop"]["pc"], by_name["cycle"]["pc"])}
+    # Preserve both the displacement and the partition while turning a
+    # fall-through read into a store. The old certificate must fail.
+    image = elf.read_bytes()
+    load = bytes.fromhex("8b470c")
+    assert image.count(load) == 1
+    elf.write_bytes(image.replace(load, bytes.fromhex("89470c")))
+    stale = subprocess.run(["lake", "env", "lean", out / "TailGraphs.lean"],
+                           cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert stale.returncode and "decide" in stale.stdout, stale.stdout
 
 
 def main():

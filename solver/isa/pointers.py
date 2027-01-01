@@ -117,7 +117,10 @@ def replay(elf, work, ranges, blocks, digest):
     loads, lines = header(raw, elf)
     # Only a unique extent can stand for the complete destination.
     extents = Counter(pc for pc, _ in ranges)
-    checked = {int(r["pc"], 16): r for r in blocks if extents[int(r["pc"], 16)] == 1}
+    # LinkedPointer checks bodies with LinkedBlock.accept. Conditional graphs
+    # retain their landing receipt here and use LinkedGraph for tail transfers.
+    checked = {int(r["pc"], 16): r for r in blocks
+               if r["exit"] != "conditional_graph" and extents[int(r["pc"], 16)] == 1}
     groups, missed = defaultdict(list), Counter()
     for addr, pc in sorted(slots.items()):
         data = locate(loads, addr, 8)

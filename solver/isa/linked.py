@@ -7,9 +7,10 @@ from pathlib import Path
 import subprocess
 
 if __package__:
-    from . import pointers, translated
+    from . import pointers, tail_graphs, translated
 else:
     import pointers
+    import tail_graphs
     import translated
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -185,6 +186,7 @@ def replay(elf, work):
                   tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
                              ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
     report["pointers"] = pointers.replay(elf, work, ranges, rows, original)
+    report["tail_graphs"] = tail_graphs.replay(elf, work, ranges, rows, original)
     report["ports"] = port_report
     steps = [row["steps"] for row in rows if "steps" in row]
     report["step_bound"] = dict(

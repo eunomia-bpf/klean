@@ -248,7 +248,7 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
         intrinsic = TOTAL_INTRINSIC.fullmatch(name or "")
         if intrinsic:
             width = int(intrinsic[2])
-            if intrinsic[1] == "ctpop":
+            if intrinsic[1] in ("ctpop", "bitreverse", "bswap"):
                 if len(ins["args"]) != 1:
                     return None
                 value = read(env, ins["args"][0], width)
@@ -256,8 +256,20 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                     return None
                 a = value.clip(width)
                 varying = a.varying_bits()
-                return Span((a.lo & ~varying).bit_count(), (a.lo | varying).bit_count())
-            if intrinsic[1] in ("umin", "umax", "smin", "smax", "uadd.sat", "usub.sat"):
+                must, may = a.lo & ~varying, a.lo | varying
+                if intrinsic[1] == "ctpop":
+                    return Span(must.bit_count(), may.bit_count())
+                if intrinsic[1] == "bswap" and width % 16:
+                    return None
+
+                # Both permutations preserve bit inclusion irrespective of numeric order.
+                def reverse(x):
+                    if intrinsic[1] == "bitreverse":
+                        return int(f"{x:0{width}b}"[::-1], 2)
+                    return int.from_bytes(x.to_bytes(width // 8, "little"), "big")
+
+                return Span(reverse(must), reverse(may))
+            if intrinsic[1] in ("umin", "umax", "smin", "smax") or intrinsic[1].endswith(".sat"):
                 if len(ins["args"]) != 2:
                     return None
                 a, b = (read(env, arg, width) for arg in ins["args"])
@@ -274,15 +286,26 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                     return Span(limit(a.lo, b.lo), limit(a.hi, b.hi))
                 a, b = a.signed(width), b.signed(width)
                 sign = 1 << (width - 1)
-                lo = max(-sign, limit(a.lo, b.lo))
-                hi = min(sign - 1, limit(a.hi, b.hi))
+                if intrinsic[1] in ("sadd.sat", "ssub.sat"):
+                    def clamp(z):
+                        return max(-sign, min(sign - 1, z))
+
+                    # Bound both signed inputs before combining the endpoints.
+                    a_lo, a_hi = max(-sign, a.lo), min(sign - 1, a.hi)
+                    b_lo, b_hi = max(-sign, b.lo), min(sign - 1, b.hi)
+                    if intrinsic[1] == "ssub.sat":
+                        lo, hi = clamp(a_lo - b_hi), clamp(a_hi - b_lo)
+                    else:
+                        lo, hi = clamp(a_lo + b_lo), clamp(a_hi + b_hi)
+                else:
+                    lo = max(-sign, limit(a.lo, b.lo))
+                    hi = min(sign - 1, limit(a.hi, b.hi))
                 if lo >= 0:
                     return Span(lo, hi)
                 if hi < 0:
                     return Span(lo + 2 * sign, hi + 2 * sign)
                 return Span(0, 2 * sign - 1)
-            if (intrinsic[1] != "bswap" or width % 16 == 0) and all(
-                    read(env, arg, width) for arg in ins["args"]):
+            if all(read(env, arg, width) for arg in ins["args"]):
                 return WORD
     if "pointer_bits" in ins:
         src, dst = (int(extract.iw(ins[k], ins["pointer_bits"])) for k in ("from", "to"))

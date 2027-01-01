@@ -128,6 +128,7 @@ import Solver.EndToEnd.PolledCopy
 import Solver.EndToEnd.PolledReturn
 import Solver.EndToEnd.PostedCopy
 import Solver.EndToEnd.PostedSplit
+import Solver.EndToEnd.PostedRetry
 import Solver.EndToEnd.PostedReturn
 import Solver.EndToEnd.PostedRoundtrip
 import Solver.EndToEnd.WritePath
@@ -1491,6 +1492,7 @@ open Lean
   let reduced := [
     ``Klean.Llvm.Reduced.reduce_exact,
     ``Klean.Llvm.Reduced.Span.mayOnes_sound,
+    ``Klean.Llvm.Reduced.Span.reversed_sound,
     ``Klean.Llvm.Reduced.Span.population_sound,
     ``Klean.Llvm.Reduced.Span.trailingZeros_sound,
     ``Klean.Llvm.Reduced.Span.disjoint,
@@ -1506,6 +1508,7 @@ open Lean
     ``Klean.Llvm.Reduced.Span.limit_sound,
     ``Klean.Llvm.Reduced.Span.signedLimit_sound,
     ``Klean.Llvm.Reduced.Span.unsignedSat_sound,
+    ``Klean.Llvm.Reduced.Span.signedSat_sound,
     ``Klean.Llvm.Reduced.scalarTransfer_sound,
     ``Klean.Llvm.Reduced.compareSpan_sound,
     ``Klean.Llvm.Reduced.truncateValue_sound,
@@ -1767,6 +1770,8 @@ run_meta do
     ``Solver.EndToEnd.PostedCopy.execute,
     ``Solver.EndToEnd.PostedSplit.split_feed,
     ``Solver.EndToEnd.PostedSplit.execute,
+    ``Solver.EndToEnd.PostedRetry.flatten,
+    ``Solver.EndToEnd.PostedRetry.execute,
     ``Solver.EndToEnd.CopyOut.buffered,
     ``Solver.EndToEnd.CopyOut.certified,
     ``Solver.EndToEnd.CopyOut.replay]

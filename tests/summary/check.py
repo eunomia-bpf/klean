@@ -15,10 +15,12 @@ import leading_zeros
 import guard_bounds
 import population
 import signed_remainder
+import reversal
 import subtraction
 import truncation
 import trailing_zeros
 import unsigned_saturation
+import signed_saturation
 import scaling
 
 
@@ -411,10 +413,12 @@ if __name__ == "__main__":
     guard_bounds.main()
     population.main()
     signed_remainder.main()
+    reversal.main()
     subtraction.main()
     truncation.main()
     trailing_zeros.main()
     unsigned_saturation.main()
+    signed_saturation.main()
     main()
     scaling.main()
     pointers()

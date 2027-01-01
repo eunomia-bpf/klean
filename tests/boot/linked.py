@@ -21,8 +21,10 @@ def main():
             for operand, port in (("%dx", "dx"), ("$255", 255)):
                 transfers.extend([f"in{suffix} {operand}, {reg}", f"out{suffix} {reg}, {operand}"])
                 expected.extend([("input", width, port), ("output", width, port)])
+        expected.append(("input", 1, "dx"))
         cases = {
             "ports": "; ".join(transfers),
+            "poll": "1: inb (%dx), %al; testb $0x20, %al; je 1b",
             "read": "endbr64; movq 8(%rdi), %rax; addq $1, %rax; ret",
             "transfer": "leaq 8(%rdi), %rsi; jmp read",
             "select_value": ("movzbl 8(%rdi,%r12,2), %eax; shrl $2, %eax; "
@@ -36,6 +38,10 @@ def main():
             "byte_store": "sete (%rdi); ret",
             "shift_store": "shrl $1, (%rsi); ret",
             "write": "movq %rax, 8(%rdi); ret",
+            "multi": ("movb $1, (%rsi); movw %ax, 2(%rsi,%rdi,2); "
+                      "movl %eax, (%rsi); jmp read"),
+            "truncated": "movq %rdx, (%rdi)",
+            "trailing": "movq %rdx, (%rdi); ret; ret",
             "early": "ret; ret",
             "nested": "call read; ret",
             "flags": "cli; incq %gs:8(%rip); sti; popq %rax; sti; jmp read",
@@ -69,6 +75,13 @@ def main():
         assert report["translated"]["tiers"]["ClosedForProperty"] == 3
         physical = [json.loads(line) for line in (out / "translated.jsonl").read_text().splitlines()]
         assert len(physical) == 3
+        prefixes = report["translated"]["prefixes"]
+        assert prefixes["tiers"] == dict(Extracted=len(cases), LocallyCertified=3,
+                                        ConditionallyMachineVerified=3, ClosedForProperty=3)
+        assert prefixes["largest"] == 6
+        assert {tuple(r["symbols"]): r["prefix_steps"] for r in physical} == {
+            ("alias_read", "read"): 4, ("transfer",): 2, ("select_value",): 6}
+        assert all(r["prefix_steps"] == len(r["widths"]) for r in physical)
         for row in physical:
             assert int(row["physical"], 16) == int(row["pc"], 16) + delta
             assert image[row["offset"]:row["offset"] + row["size"]].hex() == row["bytes"]
@@ -81,6 +94,21 @@ def main():
                                      env=dict(os.environ, LEAN_PATH=str(out)),
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_pa.returncode and "false" in rejected_pa.stdout, rejected_pa.stdout
+        writes = report["writes"]
+        assert writes["tiers"] == dict(Extracted=len(cases), LocallyCertified=2,
+                                       ConditionallyMachineVerified=2, ClosedForProperty=2)
+        assert writes["store_widths"] == {"1": 1, "2": 1, "4": 1, "8": 1}
+        stores = [json.loads(line) for line in (out / "writes.jsonl").read_text().splitlines()]
+        assert {r["symbols"][0]: r["stores"] for r in stores} == {"write": [8], "multi": [1, 2, 4]}
+        # A same-size change to the store displacement invalidates the original proof.
+        off = next(r["offset"] for r in stores if r["symbols"] == ["write"])
+        modified = image.copy()
+        modified[off + 3] ^= 1
+        elf.write_bytes(modified)
+        stale = subprocess.run(["lake", "env", "lean", out / "Writes.lean"], cwd=ROOT,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert stale.returncode and "decide" in stale.stdout, stale.stdout
+        elf.write_bytes(image)
         pointers = report["pointers"]
         assert pointers["landing"] == dict(Extracted=6, LocallyCertified=5,
                                            ConditionallyMachineVerified=5, ClosedForProperty=5)
@@ -110,10 +138,46 @@ def main():
             ("alias_read", "read"): "return", ("transfer",): "direct_jump",
             ("select_value",): "return", ("split_path",): "conditional_graph",
             ("back_edge",): "conditional_graph"}
+        mixed = report["interleaved"]
+        assert mixed["tiers"] == totals and mixed["exits"]["conditional_graph"] == 2
+        shared = [json.loads(line) for line in (out / "interleaved.jsonl").read_text().splitlines()]
+        assert [r["pc"] for r in shared] == [r["pc"] for r in rows]
+        for row in shared:
+            assert image[row["offset"]:row["offset"] + row["size"]].hex() == row["bytes"]
+            assert "steps" not in row
+        # Changing the proposed loop displacement must break the ELF byte proof.
+        loop = next(r for r in shared if "back_edge" in r["symbols"])
+        proof = (out / "InterleavedReplay.lean").read_text()
+        branch = list(bytes.fromhex(loop["bytes"])[-3:-1])
+        assert branch[0] == 0x75 and branch[1] > 127
+        bad = work / "WrongBranch.lean"
+        bad.write_text(proof.replace(str(branch), str([branch[0], 0]), 1))
+        rejected_branch = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                         env=dict(os.environ, LEAN_PATH=str(out)),
+                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected_branch.returncode and "false" in rejected_branch.stdout, rejected_branch.stdout
         report = json.loads(result)["ports"]
         assert report["layout_checked"] and set(report["tiers"].values()) == {len(expected)}
         ports = [json.loads(line) for line in (out / "ports.jsonl").read_text().splitlines()]
         assert [(r["direction"], r["width"], r["port"]) for r in ports] == expected
+        serial = report["serial"]
+        assert set(serial["tiers"].values()) == {1}
+        batch, = serial["batches"]
+        assert batch["inputs"] == [ports[0]["pc"], ports[-1]["pc"]]
+        assert batch["outputs"] == [ports[1]["pc"]]
+        focused = subprocess.check_output(
+            [SOLVE, "linked", "--ports", elf, "--work-dir", work / "io"], cwd=ROOT, text=True)
+        assert json.loads(focused)["ports"] == report
+        assert list(batch["tests"].values()) == [32]
+        # An incorrect readiness mask must fail against the original load map.
+        pc = int(next(iter(batch["tests"])), 16)
+        source = (out / "SerialReplay.lean").read_text()
+        bad = work / "WrongMask.lean"
+        bad.write_text(source.replace(f"⟨{pc}, 32⟩", f"⟨{pc}, 64⟩"))
+        stale = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                               env=dict(os.environ, LEAN_PATH=str(out)),
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert stale.returncode and "false" in stale.stdout, stale.stdout
         shadow = work / "shadow"
         checked = json.loads(subprocess.check_output(
             [SOLVE, "linked", "--shadow", elf, "--work-dir", shadow], cwd=ROOT, text=True))
@@ -136,12 +200,18 @@ def main():
         pattern = bytes.fromhex("eceee4ffe6ff")
         assert image.count(pattern) == 1
         mutated = image.replace(pattern, bytes.fromhex("eceee4ff9090"))
+        # Reversing the branch preserves port coverage but invalidates polling.
+        mutated = mutated.replace(bytes.fromhex("a82074fb"), bytes.fromhex("a82075fb"))
         elf.write_bytes(mutated.replace(load, bytes.fromhex("48894708")))
         changed = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "changed"],
                                           cwd=ROOT, text=True)
+        assert json.loads(changed)["writes"]["tiers"]["ClosedForProperty"] == 3
         assert json.loads(changed)["tiers"]["ClosedForProperty"] == 4
+        assert json.loads(changed)["interleaved"]["tiers"]["ClosedForProperty"] == 4
         assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2
+        assert json.loads(changed)["translated"]["prefixes"]["tiers"]["ClosedForProperty"] == 2
         assert json.loads(changed)["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
+        assert json.loads(changed)["ports"]["serial"]["tiers"]["ClosedForProperty"] == 0
         after = json.loads(changed)["pointers"]
         assert after["landing"] == pointers["landing"]
         assert after["write_exclusion"]["ClosedForProperty"] == 2

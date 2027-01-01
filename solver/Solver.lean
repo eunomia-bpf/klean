@@ -1,6 +1,7 @@
 import Solver.Core
 import Solver.Machine.Interrupt
 import Solver.Machine.Interrupt.Shadow
+import Solver.Machine.Interrupt.PortTrace
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
 import Solver.Machine.Memory.Progress
@@ -34,6 +35,7 @@ import Solver.Lifecycle
 import Solver.Lifecycle.Protocol
 import Solver.Lifecycle.Drain
 import Solver.Isa
+import Solver.Certificate.TestByte
 import Solver.Tactics.BitArith
 import Solver.Tactics.NonVacuity
 import Solver.Tactics.Steps
@@ -44,4 +46,5 @@ import Solver.BpfLeanReal
 import Solver.Conformance
 import Solver.ThirdParty
 import Solver.Certificate.FlowOwnership
+import Solver.Certificate.RipLea
 import Solver.Resource

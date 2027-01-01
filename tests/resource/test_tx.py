@@ -108,9 +108,9 @@ class ResourceTest(unittest.TestCase):
         # Interrupt handlers: entry requirement 0, no nonzero net change.
         # nested, weighted, again, reads, other, handler_fn, namesake and
         # the empty either qualify; lock, twice and nonhandler_fn do not.
-        # None rests on assumed callees.
+        # namesake rests on an assumed callee; the other seven do not.
         self.assertEqual(report["stats"]["interrupt_handlers"], 8)
-        self.assertEqual(report["stats"]["interrupt_handlers_without_assumed_callees"], 8)
+        self.assertEqual(report["stats"]["interrupt_handlers_without_assumed_callees"], 7)
         self.assertEqual(report["stats"]["unsummarized"], {
             "unmodeled counter update": 14, "callee without summary": 2, "unbounded height": 1,
             "no fixed point": 1})

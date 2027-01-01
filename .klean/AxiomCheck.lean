@@ -63,6 +63,7 @@ import Solver.Machine.DMA
 import Solver.Machine.Device.PostedOutput
 import Solver.Machine.Device.PostedReplay
 import Solver.Machine.Device.PostedStream
+import Solver.Machine.Device.PostedPrefix
 import Solver.Llvm.Poison
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
@@ -1343,6 +1344,7 @@ open Lean
     ``Solver.Machine.PolledOutput.output_poll,
     ``Solver.Machine.PolledOutput.output_send,
     ``Solver.Machine.PolledOutput.valid_registerBank,
+    ``Solver.Machine.PolledOutput.issue_poll,
     ``Solver.Machine.PolledOutput.issue_data,
     ``Solver.Machine.PolledOutput.execute_schedule,
     ``Solver.Machine.PostedOutput.visible,
@@ -1357,6 +1359,8 @@ open Lean
     ``Solver.Machine.PostedOutput.Stream.check_iff,
     ``Solver.Machine.PostedOutput.Stream.checkChunks_iff,
     ``Solver.Machine.PostedOutput.Stream.check_execute,
+    ``Solver.Machine.PostedOutput.Stream.resume,
+    ``Solver.Machine.PostedOutput.Stream.feed_execute,
     ``Solver.Machine.PolledOutput.valid_bank,
     ``Solver.Machine.PolledOutput.read,
     ``Solver.Machine.PolledOutput.write,

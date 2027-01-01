@@ -134,6 +134,21 @@ entry across 77 ranges, including backward jumps in 22 ranges. The other
 three contain internal jumps only outside the entry path. This traversal
 counts graph paths without testing flag feasibility.
 
+### Linked store footprints through conditional branches
+
+[LinkedGraphWrites](../solver/Solver/EndToEnd/LinkedGraphWrites.lean) covers
+ranges with at least one Jcc and one scalar or stack store. Both successors of
+each Jcc must be instruction boundaries of the same range. For every finite
+trace, including repeated back edges, bytes outside the spans computed from the
+visited states are unchanged, and an unfinished invocation can step. Fetches
+read the fixed table bytes, which the receipt binds to the ELF load image. The
+claim gives neither write exclusion nor termination.
+
+On the assembled fixture in `tests/boot/linked.py`, 2 of 5 ranges are closed;
+an unsupported store on either arm and a branch leaving its range are rejected.
+On the linked `vmlinux`, the executable classifier proposes 427 ranges. Their
+kernel replay has not completed, so no closed count is recorded for them.
+
 ### Linked scalar store footprints
 
 The same executable yielded **414** straight-line ranges with scalar or

@@ -48,8 +48,9 @@ class Span:
 
     def remainder(self, divisor):
         """Remainder of nonnegative magnitudes with a positive divisor."""
-        if self.hi < divisor.lo:
-            return self
+        q = self.lo // divisor.hi
+        if q == self.hi // divisor.lo:
+            return Span(self.lo - q * divisor.hi, self.hi - q * divisor.lo)
         return Span(0, min(self.hi, divisor.hi - 1))
 
     def divisible_by(self, divisor):

@@ -20,6 +20,7 @@ import guard_bounds
 import signed_guard
 import population
 import signed_remainder
+import constant_quotient
 import signed_product
 import signed_shift
 import reversal
@@ -426,6 +427,7 @@ if __name__ == "__main__":
     signed_guard.main()
     population.main()
     signed_remainder.main()
+    constant_quotient.main()
     signed_product.main()
     signed_shift.main()
     reversal.main()

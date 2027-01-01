@@ -5,7 +5,7 @@ masked to 0, so its post is exactly that span. The caller is only
 certified through the callee summary: narrowing the post, shifting by
 a non-zero constant, or widening the count mask must all be rejected.
 The same shift with the count raised to the operand width (8) is
-unbounded, so its summary is the full word and no narrow post certifies.
+poison, so no defined return summary is available.
 """
 from dataclasses import replace
 from pathlib import Path
@@ -61,7 +61,7 @@ def main():
     # Raising the by-zero count to the width also invalidates the
     # certified by-zero table.
     changed = list(rp.extract.iter_functions(
-        source.replace("and i8 %k, 0", "add i8 %k, 8")))
+        source.replace("lshr i8 %value, %count", "lshr i8 %value, 8", 1)))
     zero_callee = names["logical_by_zero"]
     assert rp.declaration(changed[zero_callee]) != rp.declaration(functions[zero_callee])
     selected_zero = rp.dispatch(names["use_logical_by_zero"], functions, bindings, posts, plans)

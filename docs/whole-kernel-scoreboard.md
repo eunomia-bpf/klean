@@ -556,6 +556,19 @@ these, 419 need no load premise. The other 362 require the same
 returning-call machine. The replay skipped the inventory identity check of
 the full sweep, so these counts are not part of the tables above.
 
+#### Stored addresses and shifts
+
+Both defined-store searches follow a stored value through `gep`, integral
+pointer casts, `alloca` and shifts by a literal below the width without an
+`exact`, `nsw` or `nuw` flag. As in selector replay, the emitted `gep` drops
+`inbounds`, so these certificates say nothing about poison from that flag.
+
+A replay over 16,918 distinct emitted function bodies of the minimal build
+compared the searches before and after this change. The kernel accepted every
+newly proposed certificate: 47 call-free, 11 of them without a load premise,
+and 93 with returning calls, 13 of them without one. The replay skipped the
+inventory identity check of the full sweep, so the tables above are unchanged.
+
 ### Write, progress and order contracts for emitted SSA
 
 For these four properties the sweep checks every source unit, symbol

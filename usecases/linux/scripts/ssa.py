@@ -137,6 +137,12 @@ def returning_step_plan(fn):
     return None
 
 
+def literal_shift(ins):
+    """A literal amount below the width. Lean rechecks it with the shift flags."""
+    return (re.fullmatch(r"\d+", ins["rhs"]) is not None
+            and int(ins["rhs"]) < int(ins["ty"][1:]))
+
+
 def store_sources(fn, *, calls=False):
     """Infer a register invariant backwards from every store, including loop bodies."""
     if not fn["blocks"] or fn["blocks"][0][0] != "entry":
@@ -178,8 +184,14 @@ def store_sources(fn, *, calls=False):
             work.extend([ins["lhs"], ins["rhs"]])
         elif ins["op"] == "select":
             work.extend([ins["cond"], ins["t"], ins["f"]])
-        elif ins["op"] in ("zext", "sext", "trunc"):
+        elif ins["op"] in ("zext", "sext", "trunc") or "pointer_bits" in ins:
             work.append(ins["v"])
+        elif ins["op"] == "gep":
+            work.extend([ins["base"], *(index for _, index in ins["steps"])])
+        elif ins["op"] in ("shl", "lshr", "ashr") and literal_shift(ins):
+            work.append(ins["lhs"])
+        elif ins["op"] == "alloca":
+            continue
         elif ins["op"] == "phi":
             work.extend(value for value, _ in ins["incoming"])
         elif ins["op"] != "freeze":

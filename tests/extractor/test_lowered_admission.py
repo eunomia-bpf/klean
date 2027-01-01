@@ -79,6 +79,34 @@ class LoweredAdmission(unittest.TestCase):
 """)
         self.assertNotIn("returning_defined_stores", ssa.returning_plans(forwarded))
 
+    def test_defined_stores_follow_addresses_and_literal_shifts(self):
+        fn = parse("""  %a = alloca i32, align 4
+  %g = getelementptr inbounds i8, ptr %p, i64 %n
+  %i = ptrtoint ptr %g to i64
+  %s = lshr i64 %i, 12
+  %q = inttoptr i64 %s to ptr
+  %t = shl i32 %x, 3
+  store ptr %a, ptr %p, align 8
+  store ptr %q, ptr %p, align 8
+  store i32 %t, ptr %p, align 4
+  ret i64 0
+""", params="ptr %p, i32 %x, i64 %n")
+        plans = {"defined_stores": ssa.plans(fn)["defined_stores"]}
+        self.assertEqual(plans["defined_stores"]["registers"],
+                         ["a", "g", "i", "n", "p", "q", "s", "t", "x"])
+        out = StringIO()
+        K.emit_lean_fn(out, fn)
+        definition = out.getvalue().partition("\ndef asmSites_")[0]
+        with tempfile.NamedTemporaryFile() as guard:
+            ssa.check([(dict(name=fn["name"]), definition, plans)], guard)
+        for shift in ("shl i32 %x, 32", "shl i32 %x, %x", "shl nsw i32 %x, 1",
+                      "lshr exact i32 %x, 1"):
+            rejected = parse(f"""  %t = {shift}
+  store i32 %t, ptr %p, align 4
+  ret i64 0
+""")
+            self.assertIsNone(ssa.store_sources(rejected), shift)
+
     def test_unmodelled_forms_stay_out(self):
         # A field of a pair returned by an ordinary call has no evaluator.
         opaque = parse("""  %s = call { i32, i1 } @out()

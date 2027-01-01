@@ -28,7 +28,7 @@ def shiftInRange (op : BinOp) (fl : Flags) (m : Nat) (b : Val) : Bool :=
     | some y => decide (y < m)
     | none => false
 
-private theorem shift_total {op : BinOp} {fl : Flags} {m x y : Nat} {b : Val} {r : Rt}
+theorem shift_total {op : BinOp} {fl : Flags} {m x y : Nat} {b : Val} {r : Rt}
     (ok : shiftInRange op fl m b = true) (read : evalVal r m b = some y) :
     evalBinop op fl m x y ≠ none := by
   simp only [shiftInRange, Bool.and_eq_true, Bool.not_eq_true'] at ok

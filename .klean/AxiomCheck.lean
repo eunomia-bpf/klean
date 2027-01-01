@@ -573,6 +573,7 @@ open Lean
     ``Solver.EndToEnd.StepBound.verifiedReturning,
     ``Solver.EndToEnd.StepBound.VerifiedReturning.bound,
     ``Solver.EndToEnd.DefinedStores.gepIndices,
+    ``Solver.EndToEnd.Dispatch.shift_total,
     ``Solver.EndToEnd.DefinedStores.internalClean,
     ``Solver.EndToEnd.DefinedStores.verified,
     ``Solver.EndToEnd.DefinedStores.Verified.discharge,

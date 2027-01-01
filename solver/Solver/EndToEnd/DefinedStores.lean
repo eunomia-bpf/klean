@@ -26,8 +26,10 @@ def totalOp : BinOp → Bool
 def produces (ns : Sources) : Instr → Bool
   | .load .. => ns.loads
   | .freeze .. => true
-  | .binop op fl _ a b =>
-    totalOp op && !fl.nsw && !fl.nuw && !fl.disjoint && source ns a && source ns b
+  | .binop op fl w a b =>
+    (totalOp op && !fl.nsw && !fl.nuw && !fl.disjoint && source ns a && source ns b) ||
+      (Dispatch.shiftInRange op fl (if w == 0 then 32 else w) b && source ns a && source ns b)
+  | .alloca .. => true
   | .icmp _ _ a b => source ns a && source ns b
   | .select c _ a b => source ns c && source ns a && source ns b
   | .zext _ _ v false | .sext _ _ v => source ns v
@@ -147,6 +149,20 @@ private theorem total {op : BinOp} {fl : Flags} {w x y} {z : Scalar}
   subst z
   cases op <;> simp [totalOp] at good <;> simp [evalBinary, deferred, evalBinop, s, u, d] at eq
 
+private theorem shifted {op : BinOp} {fl : Flags} {w x y : Nat} {b : Val} {z : Scalar}
+    {r : Rt} (ok : Dispatch.shiftInRange op fl w b = true) (read : evalScalar r w b = some (.word y))
+    (eq : evalBinary op fl w (.word x) (.word y) = some z) : z ≠ .poison := by
+  intro bad
+  subst z
+  have defined := Dispatch.shift_total (x := x) ok
+    (show evalVal r w b = some y by simp [evalVal, read, Scalar.concrete])
+  have kind := ok
+  simp only [Dispatch.shiftInRange, Bool.and_eq_true] at kind
+  cases found : evalBinop op fl w x y with
+  | none => exact defined found
+  | some v =>
+    cases op <;> simp at kind <;> simp [evalBinary, deferred, found] at eq
+
 /-- Only a load into a tracked register needs a defined result. Faults
 and halted controls have no successor register file. -/
 def LoadResult (ns : Sources) (st : Stmt) (t : Rt) : Prop :=
@@ -204,10 +220,24 @@ theorem internalClean {st : Stmt} (h : Clean ns r) (ok : checkStmt ns st = true)
       simp
     case binop =>
       obtain ⟨x, hx, y, hy, z, hz, rfl⟩ := step
-      obtain ⟨⟨⟨⟨⟨op, signed⟩, unsigned⟩, separate⟩, left⟩, right⟩ := good
-      obtain ⟨_, rfl⟩ := concrete h left hx
-      obtain ⟨_, rfl⟩ := concrete h right hy
-      exact bindClean h (fun _ => total op signed unsigned separate hz)
+      rcases good with ⟨⟨⟨⟨⟨op, signed⟩, unsigned⟩, separate⟩, left⟩, right⟩ |
+        ⟨⟨shift, left⟩, right⟩
+      · obtain ⟨_, rfl⟩ := concrete h left hx
+        obtain ⟨_, rfl⟩ := concrete h right hy
+        exact bindClean h (fun _ => total op signed unsigned separate hz)
+      · simp only [beq_iff_eq] at hx hy hz
+        obtain ⟨_, rfl⟩ := concrete h left hx
+        obtain ⟨_, rfl⟩ := concrete h right hy
+        exact bindClean h (fun _ => shifted shift hy hz)
+    case alloca elem count =>
+      cases count with
+      | none =>
+        cases step
+        exact bindClean h (fun _ => Scalar.noConfusion)
+      | some count =>
+        simp only [Option.bind_eq_some_iff, Option.some.injEq] at step
+        obtain ⟨n, _, rfl⟩ := step
+        exact bindClean h (fun _ => Scalar.noConfusion)
     case icmp =>
       obtain ⟨x, hx, y, hy, step⟩ := step
       obtain ⟨_, rfl⟩ := concrete h good.1 hx

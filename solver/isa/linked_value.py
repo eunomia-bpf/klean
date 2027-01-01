@@ -102,5 +102,3 @@ def pair(report, addresses, sources):
             value["ssa"] = receipt
             counts[value["kind"]] += 1
     report["boundary"]["paired"] = counts
-    report["paired_entries"] = sum("ssa" in row or "ssa" in row.get("boundary", {})
-                                   for row in report["entries"])

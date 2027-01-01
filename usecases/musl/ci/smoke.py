@@ -10,7 +10,7 @@ HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parents[2]))
 from usecases.musl.scripts.build import database
-from usecases.musl.scripts.sweep import rows, run
+from usecases.musl.scripts.sweep import rows, run, summarize_linked
 
 
 def check_build_paths(root):
@@ -70,6 +70,14 @@ call_scan:
     ret
 .size call_scan, .-call_scan
 
+.type outer_scan,@function
+outer_scan:
+    sub $24, %rsp
+    mov %rsi, 8(%rsp)
+    call call_scan
+    add $24, %rsp
+    ret
+.size outer_scan, .-outer_scan
 .type bad_branch,@function
 bad_branch:
     test %eax, %eax
@@ -107,12 +115,15 @@ unknown_target:
     snapshot.mkdir()
     source = root / "read.c"
     source.write_text("long read_slot(long *p) { return p[1]; }\n"
-                      "unsigned scan(unsigned char *p, unsigned n) {\n"
+                      "__attribute__((noinline)) unsigned scan(unsigned char *p, unsigned n) {\n"
                       "  unsigned x = 0; while (n--) x = *p++; return x; }\n"
+                      "__attribute__((noinline)) unsigned call_scan(unsigned char *p, unsigned n) { return scan(p, n); }\n"
+                      "unsigned outer_scan(unsigned char *p, unsigned n) { return call_scan(p, n); }\n"
                       "extern unsigned other(unsigned char *, unsigned);\n"
                       "unsigned tail_scan(unsigned char *p, unsigned n) { return other(p, n); }\n")
-    subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2",
-                    "-S", "-emit-llvm", source, "-o", snapshot / "read.ll"], check=True)
+    emit = ["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2",
+            "-S", "-emit-llvm", source, "-o", snapshot / "read.ll"]
+    subprocess.run(emit, check=True)
 
     def command(bias):
         return [solve, "asm", "--linked", image, "--load-bias", str(bias),
@@ -126,7 +137,14 @@ unknown_target:
         subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-nostdlib", mode,
                         "-Wl,-Bsymbolic,-e,read_slot", src, "-o", image], check=True)
         result = replay(bias)
-        assert result["LinkedBinaryClosed"] == 4
+        assert result["LinkedBinaryClosed"] == 5
+        assert summarize_linked(report, root, image, [])["LinkedBinaryClosed"] == 5
+        outer, = [r for r in result["entries"] if "outer_scan" in r["symbols"]]
+        assert outer["frame"]["call_depth"] == 2 and outer["frame"]["peak"] == 48
+        assert result["frame"]["nested_callers"] == 1 and not outer["frame"]["syscall_cut"]
+        assert outer["frame"]["ssa"]["name"] == "outer_scan"
+        assert result["frame"]["paired"] == 2
+        assert result["frame"]["through_return"]["ClosedForProperty"] == 5
         assert result["bounded_leaves"] == 1 and result["read_only"] == 3
         assert result["stack_graphs"] == 1
         closed = {r["symbols"][0]: r for r in result["entries"] if r.get("residual") == []}
@@ -163,8 +181,13 @@ unknown_target:
         assert raw.count(body) == 1
         # Reverse the MOV direction, preserving the symbol and extent.
         image.write_bytes(raw.replace(body, body.replace(b"\x8b", b"\x89")))
-        assert replay(bias)["LinkedBinaryClosed"] == 3
-        # Changing the loop load to a store invalidates all three graphs,
+        assert replay(bias)["LinkedBinaryClosed"] == 4
+        spill = bytes.fromhex("4889742408")
+        assert raw.count(spill) == 1
+        # The last byte now overlaps the incoming return address.
+        image.write_bytes(raw.replace(spill, bytes.fromhex("4889742411")))
+        assert replay(bias)["LinkedBinaryClosed"] == 4
+        # Changing the loop load to a store invalidates all dependent graphs,
         # even when the transfer and caller instructions stay unchanged.
         load = bytes.fromhex("0fb607")
         assert raw.count(load) == 1
@@ -173,6 +196,15 @@ unknown_target:
         assert changed["tiers"]["ClosedForProperty"] == 1
         # A transfer to the callee entry still holds independently of its body.
         assert changed["LinkedBinaryClosed"] == 2 and changed["boundary"]["tail"]["ClosedForProperty"] == 1
+
+    # Keep all linked bytes intact. A store in the innermost SSA body
+    # invalidates both callers' joint memory proofs.
+    image.write_bytes(raw)
+    source.write_text(source.read_text().replace("unsigned x = 0;", "*p = 1; unsigned x = 0;"))
+    subprocess.run(emit, check=True)
+    changed = replay(bias)
+    assert changed["frame"]["paired"] == 0
+    assert changed["frame"]["through_return"]["ClosedForProperty"] == 5
 
 
 def check_values(root):
@@ -225,7 +257,9 @@ cleared:
                         "--load-bias", str(bias), "--ssa-dir", ir, "--json", report], check=True)
         result = json.loads(report.read_text())
         by_name = {r["symbols"][0]: r for r in result["entries"]}
-        assert result["LinkedBinaryClosed"] == 4 and len(by_name) == 7
+        assert result["LinkedBinaryClosed"] == 5 and len(by_name) == 7
+        assert by_name["unfixed"]["frame"]["syscall_cut"]
+        assert "frame" not in by_name["spill"]
         forward = by_name["forward"]["boundary"]
         assert forward["kind"] == "tail" and forward["ssa"]["site"]["callee"] == "destination"
         assert forward["value"] == by_name["destination"]["address"] + bias

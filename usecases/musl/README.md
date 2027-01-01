@@ -22,9 +22,13 @@ a population count between a load and a store, and the rejection of a
 read after a write.
 It includes a missing release, a syscall interface and two byte buffers.
 A byte copy closes access ordering while retaining a load assumption for
-the defined-store property. The smoke also links eight assembly entries
+the defined-store property. The smoke also links nine assembly entries
 as a freestanding executable and a shared object. Changing a loop load
-to a store removes all three through-return graph receipts. The direct
+to a store removes the loop and all three dependent return proofs.
+A caller spills a quadword and makes a call two levels deep. Moving
+its spill one byte across the return slot loses that frame proof.
+Adding a store only to the innermost SSA function removes both caller
+pairs while leaving the binary frames intact. The direct
 jump to the loop still reaches the same entry. A store on one branch,
 a clobbered return slot pointer, a store after a call and an indirect
 jump stay open. A relocation into code fails replay.
@@ -56,19 +60,22 @@ assembly records, per-property receipts and the full gap inventory.
 
 ## Linked bytes
 
-The linked sweep measured **515 LinkedBinaryClosed** among 1,840 distinct
-function entry addresses in `.text`, with **455 SSA pairs**. These are
-unions across the properties below. The unmodified shared object has
-SHA-256
+The linked sweep measured **624 LinkedBinaryClosed** among 1,840 distinct
+function entry addresses in `.text`, with **501 SSA pairs**. These are
+unions across properties. The unmodified shared object has SHA-256
 `cf328dd024800c022991f639ee914b5c3da0cd071dba9d7d851f0a12b899f752`.
-Of the 515 entries, 207 have through-return frame proofs. Another 166
-close through system entry and 142 more through a direct jump to a
-function entry. All 42 constant returns and ten of the 152 direct
-jumps also have frame proofs.
+
+Of the 624 entries, **254** have through-return stack-window proofs.
+Another **253** have stack-window proofs that permit a cut before
+SYSCALL. The remaining **117** have only a first-transfer proof for a
+direct jump. The earlier sweep counted 515 entries and 455 pairs.
+Through-return memory coverage rose from 207 to 254 entries and from
+145 to 203 pairs. The stricter proof of unchanged data memory
+through return covers 187 entries.
 
 ### Through-return frames
 
-The frame property allows a data-memory change only by a quadword
+The push-only property allows a data-memory change only by a quadword
 push at the current stack pointer minus eight. It holds for every
 finite instruction prefix through the outer near return, including a
 faulting return. An invocation that has yet to return can take another
@@ -76,13 +83,13 @@ checked step. The stronger rows below overlap.
 
 | Linked property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 |---|---:|---:|---:|---:|
-| Writes confined to quadword pushes | 1,840 | 207 | 207 | 207 |
-| Data memory unchanged | 1,840 | 185 | 185 | 185 |
+| Writes confined to quadword pushes | 1,840 | 219 | 219 | 219 |
+| Data memory unchanged | 1,840 | 187 | 187 | 187 |
 | Data memory unchanged and bounded steps | 1,840 | 74 | 74 | 74 |
 
 The 74 bounded leaves retain the original proof. Of these, 21 take
-one step, 52 take two and one takes three. Graph replay adds 111
-read-only entries and 22 entries allowing pushes. Of those 22, 19
+one step, 52 take two and one takes three. Graph replay adds 113
+read-only entries and 32 entries allowing pushes. Of those 32, 21
 have direct calls in the checked graph. Each caller includes its
 callee bytes and the continuation after the call. Both successors
 of a conditional transfer must close. A back edge reuses the invariant
@@ -95,16 +102,54 @@ proofs below cover system entry for `__restore_rt`, `__set_thread_area`
 and `__unmapself`, plus the jump in `dlsym`. Copy, fill and execution
 through a syscall handler remain open. Aliases at one address count once.
 
-The sweep pairs **145** read-only entries with unambiguous emitted SSA
-definitions, including 69 leaves and 76 graphs. Examples include
-`memcmp`, `strcmp`, `strlen` and `wcslen`. Of these pairs, 140 match
-the exact definition digests of the reference read-only search. Five
-more pass direct replay after lowering integral pointer casts that the
-reference search skips. Each pair proves that a selected CPU step on
-the SSA side and any linked instruction prefix preserve any relation
-on SSA physical memory and ISA data memory. This compares memory
+The sweep pairs **147** read-only entries with unambiguous emitted SSA
+definitions, including 69 leaves and 78 graphs. Examples include
+`memcmp`, `strcmp`, `strlen` and `wcslen`. Of these pairs, 135 match
+the exact definition digests of the earlier read-only snapshot.
+Each pair proves that a selected CPU step on the SSA side and any
+linked instruction prefix preserve any relation on SSA physical
+memory and ISA data memory. This compares memory
 effects only. Other CPUs and devices can still change memory. Entries
 allowing pushes receive no read-only pairing credit.
+
+### Stack windows and nested calls
+
+| Stack-window property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+|---|---:|---:|---:|---:|
+| Through the outer return | 1,840 | 254 | 254 | 254 |
+| With at least one syscall cut | 1,840 | 253 | 253 | 253 |
+
+The 254 through-return graphs include all 219 push-only proofs.
+Of these 254 graphs, 56 contain direct calls, 25 reach at least two
+nested calls and five reach three. Of the 253 graphs with syscall
+cuts, 27 contain calls and two reach two levels. A graph may contain
+paths that are infeasible for any given input. Replay checked 15,482
+instruction and context pairs in all, with up to 1,346 in one graph.
+
+The stack checker proves that each byte outside a reported window
+below entry RSP keeps its initial value at every finite prefix. For a
+window of size `peak`, the window consists of entry RSP minus offsets
+1 through `peak`, modulo 2⁶⁴. The checker infers a sufficient window.
+Minimum stack requirements and allocation remain open.
+
+The graph key includes the stack offset and all live continuation
+slots. A direct call writes the actual return PC. Every subsequent
+push, call or RSP-relative scalar store must miss every byte of each
+live slot. An inner return must read the saved word at the right RSP.
+Both conditional successors are checked. A loop back edge reuses the
+same invariant, including the continuation stack. A return graph
+checks through the outer RET. A graph with a syscall cut stops
+immediately before the fetched `0f 05` on that path. This does not
+establish syscall execution or the behavior of the handler.
+
+The sweep adds **56 SSA pairs** for the stack-window property,
+including 19 with two or more levels of calls, such as `getenv`,
+`strchr` and `wcsstr`. For return graphs without a strict read-only
+pair, the sweep replays the SSA call graph with symbolic direct
+imports. Lean checks the transitive bodies for write exclusion and relates each selected
+SSA step, including calls and returns, to every linked prefix outside
+the window. The paired theorem compares memory effects. It does not
+establish corresponding call sequences, argument values or results.
 
 ### Values at the first control transfer
 
@@ -114,8 +159,9 @@ allowing pushes receive no read-only pairing credit.
 | Direct jump destination and unchanged RSP | 1,840 | 152 | 152 | 152 | 148 |
 | Constant integer return and stack pop | 1,840 | 42 | 42 | 42 | 32 |
 
-The 32 return pairs overlap the 145 read-only pairs. The 162 system
-entry pairs and 148 jump pairs add 310 distinct addresses.
+The 32 return pairs overlap the 147 read-only pairs. Twelve jump
+pairs overlap the 56 additional stack-window pairs. The 162 system
+entry pairs and 136 remaining jump pairs add 298 distinct addresses.
 
 The same ELF pass checks a second property on straight-line sequences.
 The proof fetches each instruction at the current RIP. It constructs
@@ -143,7 +189,12 @@ below measures full site contracts and receives no credit for a number
 match alone.
 
 `linked.json` stores the original frame counts under `tiers` and the
-three additional counts under `boundary`. Each boundary receipt lists
+three first-transfer counts under `boundary`. The `frame` section
+separates `through_return` and `syscall_cut`. Frame nodes record
+the PC, unsigned modular offset from entry RSP, live slot offsets
+and return words, and the fetched bytes. The SSA image lists the
+definition digests and symbolic dependency indices.
+Each boundary receipt lists
 the exact instruction slices. Its value is the runtime destination PC
 for a tail jump and the accumulator value otherwise. `LinkedBinaryClosed`
 counts distinct addresses with any of these proofs. `paired_entries`
@@ -176,9 +227,9 @@ File I/O, symbol attribution and the digest are outside the kernel.
 
 The sequential machine uses a fixed code mapping and arbitrary initial
 ISA data memory. A direct call pushes its real continuation. The callee
-must preserve that word and the stack pointer up to its return. Direct
-tail jumps can cross symbols. Further nested calls, unresolved indirect
-targets and unsupported instructions stay open. The push property
+must preserve that word and restore the stack pointer for its return.
+Direct tail jumps can cross symbols. Recursive call sites, unresolved
+indirect targets and unsupported instructions stay open. The push property
 does not prove stack allocation, stack-pointer balance, address
 translation, fault freedom, return-target validity or C equivalence.
 Concurrent code patching is outside the execution semantics.

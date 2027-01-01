@@ -20,6 +20,7 @@ inductive Scalar where
   | cmov (c : Cc) (z : Size) (src : Operand)
   | compare (test : Bool) (z : Size) (ea : Ea) (src : Operand)
   | bit (z : Size) (r : GPR)
+  | multiply (z : Size) (src : Operand) (imm : Option Val)
   | swap (wide : Bool)
   | nop (src : Option Operand)
   | landing
@@ -36,11 +37,13 @@ def Scalar.op (d : GPR) : Scalar → Op
   | .cmov c z x => .cmov c z d x
   | .compare t z ea x => .bin (if t then .test else .cmp) z (.mem ea) x
   | .bit z r => .bit .bt z (.reg d) (.reg r)
+  | .multiply z x imm => .imulr z d x imm
   | .swap w => .bswap (if w then .q else .d) d
   | .nop x => .nop x
   | .landing => .endbr64
 
 def Scalar.valid : Scalar → Bool
+  | .multiply z _ _ => decide (z ≠ .b)
   | .compare _ _ _ x => !x.isMem
   | _ => true
 
@@ -55,6 +58,7 @@ theorem scalar_frame (d : GPR) (i : Scalar) (n : Nat) (a : Cpu) (live : a.stoppe
   case' alu k _ _ _ => cases k
   case' unary k _ _ => cases k
   case' compare t _ _ x => cases t <;> cases x <;> simp [Scalar.valid, Operand.isMem] at valid
+  case' multiply z x imm => cases z <;> cases imm <;> simp [Scalar.valid] at valid
   case' swap wide => cases wide
   case' rotate k z v => simp only [Scalar.op]; split
   case' shift k z amt => cases amt <;> cases k <;> simp only [Scalar.op] <;> split
@@ -93,6 +97,7 @@ def classify : Op → Option Action
   | .setcc c (.reg d h) => some (.plain d (.set c h))
   | .cmov c z d x => some (.plain d (.cmov c z x))
   | .bit .bt z (.reg d false) (.reg r false) => some (.plain d (.bit z r))
+  | .imulr z d x imm => some (.plain d (.multiply z x imm))
   | .bswap .d d => some (.plain d (.swap false))
   | .bswap .q d => some (.plain d (.swap true))
   | .nop x => some (.plain .rax (.nop x))

@@ -158,6 +158,28 @@ sequential execution at link-time addresses. It establishes neither the
 dispatching call site nor runtime relocation, patching, hardware branch
 tracking, successful return or boot reachability.
 
+### Indirect transfer operands on a sample
+
+The [operand checker](../solver/Solver/Binary/Indirect.lean) replayed
+the first 1,000 distinct sized function ranges by address in the same
+`vmlinux` `.text` section. It verified the source of 91 indirect calls
+and nine indirect jumps across 69 ranges. Of the 100 sites, 81 include
+preceding setup instructions. The fragments total 908 bytes and 283
+instructions. Site addresses and transfer kinds agreed with GNU objdump.
+
+Each proof starts at the reported fragment PC and ends with the
+transfer. It checks the target operand against entry registers and data
+memory. Runtime target validity, function entry reachability and further
+execution remain open. These sample counts are separate from the
+whole-image rows above.
+
+```sh
+python3 extractor/elf/extract_asm_regions.py --functions "$vmlinux" > ranges.jsonl
+head -n 1000 ranges.jsonl > sample.jsonl
+lake env lean --run tests/binary/check.lean --indirect "$vmlinux" sample.jsonl > indirect.lean
+lake env lean indirect.lean
+```
+
 ### Instruction fetch from physical memory
 
 The [translated replay](../solver/Solver/EndToEnd/TranslatedBlock.lean)

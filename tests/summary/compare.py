@@ -1,4 +1,4 @@
-"""Replay the existing dispatch search on the exact SSA inventory in a forward report."""
+"""Compare a forward replay with the dispatch search or a previous forward report."""
 import argparse
 from hashlib import sha256
 import json
@@ -46,13 +46,33 @@ def baseline(files):
     flush()
 
 
-def compare(directory, report):
+def previous(files, data, path):
+    old = json.loads(path.read_text())
+    for key in ("property", "unit", "ir_sha256"):
+        assert old[key] == data[key], f"mismatched {key}"
+    rows = iter(old["functions"])
+    for path in files:
+        for fn in rp.extract.iter_functions(path.read_text()):
+            row = next(rows)
+            key = str(path), fn["name"]
+            assert key == (row["file"], row["name"])
+            closed = row["status"] == "closed"
+            code = rp.declaration(fn)
+            digest = sha256(code.encode()).hexdigest()
+            if closed:
+                assert digest == row["ssa_sha256"]
+            yield key, digest, closed
+    assert next(rows, None) is None
+
+
+def compare(directory, report, old=None):
     data = json.loads(report.read_text())
     rows = data["functions"]
     files = sorted(directory.rglob("*.ll"))
     assert data["ir_sha256"] == {str(f): sha256(f.read_bytes()).hexdigest() for f in files}
     before, after = set(), set()
-    for (key, digest, closed), row in zip(baseline(files), rows, strict=True):
+    source = previous(files, data, old) if old else baseline(files)
+    for (key, digest, closed), row in zip(source, rows, strict=True):
         assert key == (row["file"], row["name"])
         if closed:
             before.add(key)
@@ -67,5 +87,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("report", type=Path)
+    parser.add_argument("--before", type=Path, help="previous audited forward report on the same input")
     args = parser.parse_args()
-    compare(args.directory, args.report)
+    compare(args.directory, args.report, args.before)

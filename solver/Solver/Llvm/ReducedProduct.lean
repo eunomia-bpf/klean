@@ -1,3 +1,4 @@
+import Solver.CallGraph.SccSummary
 import Solver.Llvm.Address
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Dispatch
@@ -156,12 +157,89 @@ def shiftOK (op : BinOp) (fl : Flags) (m : Nat) (b : Span) : Bool :=
     | .lshr | .ashr => !fl.exact
     | _ => false
 
+/-- Endpoint tests are performed on the masked operands. A signed quotient
+or remainder must also exclude the minimum divided by minus one. -/
+def rangeOK (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Bool :=
+  let p := signedSpan m a
+  let q := signedSpan m b
+  let sign : Nat := 2^(m-1)
+  match op with
+  | .udiv | .urem => decide (0 < b.lo) && (op == .urem || !fl.exact)
+  | .sdiv | .srem =>
+    (op == .srem || !fl.exact) && decide ((0 < q.1 ∨ q.2 < 0) ∧
+      (q.2 < -1 ∨ -1 < q.1 ∨ -(sign : Int) < p.1))
+  | .sub => (!fl.nuw || decide (b.hi ≤ a.lo)) && (!fl.nsw ||
+    decide (-(sign : Int) ≤ p.1 - q.2 ∧ p.2 - q.1 < sign))
+  | .add => !fl.nuw && decide (-(sign : Int) ≤ p.1 + q.1 ∧ p.2 + q.2 < sign)
+  | .mul => decide (a.hi * b.hi < 2^m) && (!fl.nsw ||
+    decide (a.hi < sign ∧ b.hi < sign ∧ a.hi * b.hi < sign))
+  | .shl => decide (b.hi < m) && decide (a.hi * 2^b.hi < 2^m) &&
+    (!fl.nsw || decide (a.hi < sign ∧ a.hi * 2^b.hi < sign))
+  | _ => false
+
+theorem range_sound {op : BinOp} {fl : Flags} {a b : Span}
+    (hx : a.has (maskU w x)) (hy : b.has (maskU w y))
+    (ok : rangeOK op fl w a b = true) : evalBinop op fl w x y ≠ none := by
+  have sx := signedSpan_sound hx (Nat.mod_lt _ (Nat.pow_pos (by decide)))
+  have sy := signedSpan_sound hy (Nat.mod_lt _ (Nat.pow_pos (by decide)))
+  simp only [Span.has, maskU, Word] at hx hy sx sy
+  cases op <;> simp [rangeOK] at ok
+  case udiv =>
+    have nz : y % 2^w ≠ 0 := by omega
+    simp [evalBinop, nz, ok.2.resolve_left (by decide)]
+  case urem =>
+    have nz : y % 2^w ≠ 0 := by omega
+    simp [evalBinop, nz]
+  case sdiv =>
+    have nz : signedOf w (y % 2^w) ≠ 0 := by omega
+    have no : ¬(signedOf w (x % 2^w) = -(2^(w-1) : Int) ∧
+        signedOf w (y % 2^w) = -1) := by omega
+    simp [evalBinop, nz, no, ok.1.resolve_left (by decide)]
+  case srem =>
+    have nz : signedOf w (y % 2^w) ≠ 0 := by omega
+    have no : ¬(signedOf w (x % 2^w) = -(2^(w-1) : Int) ∧
+        signedOf w (y % 2^w) = -1) := by omega
+    simp [evalBinop, nz, no]
+  case add =>
+    simp [evalBinop, ok.1]
+    omega
+  case sub =>
+    cases sw : fl.nsw <;> cases uw : fl.nuw <;> simp [sw, uw, evalBinop] at ok ⊢ <;> omega
+  case mul =>
+    have upper := Nat.mul_le_mul hx.2 hy.2
+    have fit := Nat.lt_of_le_of_lt upper ok.1
+    cases sw : fl.nsw
+    · simp [evalBinop, sw, fit]
+    have bounds := ok.2.resolve_left (by simp [sw])
+    have ax := Nat.lt_of_le_of_lt hx.2 bounds.1
+    have by' := Nat.lt_of_le_of_lt hy.2 bounds.2.1
+    have lim := Nat.lt_of_le_of_lt upper bounds.2.2
+    have hi := Int.ofNat_lt.mpr lim
+    have low := Int.natCast_nonneg ((x % 2^w) * (y % 2^w))
+    simp at low hi
+    simp [evalBinop, sw, fit, signedOf, ax, by']
+    omega
+  case shl =>
+    have small := Nat.lt_of_le_of_lt hy.2 ok.1.1
+    have upper := Nat.mul_le_mul hx.2 (Nat.pow_le_pow_right (by decide : 0 < 2) hy.2)
+    have fit := Nat.lt_of_le_of_lt upper ok.1.2
+    cases sw : fl.nsw
+    · simp [evalBinop, sw, Nat.not_le_of_lt fit, Nat.not_le_of_lt small]
+    have bounds := ok.2.resolve_left (by simp [sw])
+    have ax := Nat.lt_of_le_of_lt hx.2 bounds.1
+    have lim := Nat.lt_of_le_of_lt upper bounds.2
+    have hi := Int.ofNat_lt.mpr lim
+    have low := Int.natCast_nonneg ((x % 2^w) * 2^(y % 2^w))
+    simp at low hi
+    simp [evalBinop, sw, Nat.not_le_of_lt fit, Nat.not_le_of_lt small, signedOf, ax]
+    omega
+
 def binary (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Value :=
   if op == .and && b.lo == b.hi then
     some (some (reduce ⟨⟨0, a.hi⟩, [.bits 0 b.hi]⟩).unsigned)
   else if op == .add && checkedAdd fl m a b then
     some (some ⟨a.lo + b.lo, a.hi + b.hi⟩)
-  else if opSafeWide op fl m || shiftOK op fl m b then some none
+  else if opSafeWide op fl m || shiftOK op fl m b || rangeOK op fl m a b then some none
   else none
 
 private theorem shift_sound {op : BinOp} {fl : Flags} {b : Span}
@@ -213,9 +291,11 @@ theorem binary_sound (op : BinOp) (fl : Flags) (w x y : Nat) {a b : Span}
   split
   · rename_i ok
     have good : evalBinop op fl w x y ≠ none := by
-      rcases Bool.or_eq_true_iff.mp ok with wide | shift
-      · exact evalBinop_ne_none_of_opSafeWide _ _ _ _ _ wide
-      · exact shift_sound hy shift x
+      rcases Bool.or_eq_true_iff.mp ok with old | range
+      · rcases Bool.or_eq_true_iff.mp old with wide | shift
+        · exact evalBinop_ne_none_of_opSafeWide _ _ _ _ _ wide
+        · exact shift_sound hy shift x
+      · exact range_sound hx hy range
     obtain ⟨z, hz⟩ := Option.ne_none_iff_exists'.mp good
     exact ⟨z, by cases op <;> simp [evalBinary, deferred, hz], trivial⟩
   · trivial
@@ -310,7 +390,17 @@ theorem signExtend_sound {b : Bound} (h : fit x b) (fw tw : Nat) :
     refine ⟨⟨Nat.zero_le _, Nat.le_sub_one_of_lt lt⟩, ?_⟩
     simp [Constraint.has, lt, signedOf, dst, h.1, h.2]
 
+def totalScalar : ScalarOp → Bool
+  | .count .population | .reverse _ | .limit .. | .funnelShift _ => true
+  | _ => false
+
+def scalarValue (e : Env) (c : Call) : Value := do
+  let (op, w) ← scalarCall c
+  guard (totalScalar op && c.args.all fun v => (read e w v).isSome)
+  some none
+
 def inferValue (a : State) : Instr → Value
+  | .call c => scalarValue a.regs c
   | .phi ty inc => do
     let (p, src) ← a.source
     let (v, _) ← inc.find? (·.2 == p)
@@ -375,6 +465,41 @@ private theorem indices {ss : List GepStep} {xs : List Scalar} (h : Holds r e)
     obtain ⟨ys, hy, rfl⟩ := run
     simpa [List.contains_cons, show (Scalar.poison == Scalar.word x) = false from rfl, show (Scalar.word x == Scalar.poison) = false from rfl] using ih rest hy
 
+private theorem scalarArgs (h : Holds r e) (vs : List Val)
+    (ok : vs.all (fun v => (read e w v).isSome) = true) :
+    ∃ xs : List Word, vs.mapM (evalScalar r w) = some (xs.map Scalar.word) := by
+  induction vs with
+  | nil => exact ⟨[], rfl⟩
+  | cons v vs ih =>
+    simp only [List.all_cons, Bool.and_eq_true, Option.isSome_iff_exists] at ok
+    obtain ⟨⟨_, eq⟩, rest⟩ := ok
+    obtain ⟨x, hx, _⟩ := operand h eq
+    obtain ⟨xs, hs⟩ := ih rest
+    exact ⟨x :: xs, by simp [List.mapM_cons, hx, hs]⟩
+
+private theorem scalarResult {op : ScalarOp} {xs : List Word} {v : Scalar}
+    (known : totalScalar op = true) (run : op.eval w (xs.map Scalar.word) = some v) :
+    ∃ x, v = .word x := by
+  cases op with
+  | count k =>
+    cases k <;> try contradiction
+    match xs with
+    | [x] => cases run; exact ⟨_, rfl⟩
+    | [] | _ :: _ :: _ => contradiction
+  | reverse k =>
+    match xs with
+    | [x] => cases run; exact ⟨_, rfl⟩
+    | [] | _ :: _ :: _ => contradiction
+  | limit =>
+    match xs with
+    | [x,y] => cases run; exact ⟨_, rfl⟩
+    | [] | [_] | _ :: _ :: _ :: _ => contradiction
+  | funnelShift =>
+    match xs with
+    | [x,y,z] => cases run; exact ⟨_, rfl⟩
+    | [] | [_] | [_,_] | _ :: _ :: _ :: _ :: _ => contradiction
+  | abs => contradiction
+
 private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) :
     satisfies (t.get n) (inferValue a i) := by
   cases fact : inferValue a i with
@@ -385,6 +510,14 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
       ⟨z, by simp [Rt.bindResult, Rt.set, Rt.get], hz⟩
     cases i <;> simp only [inferValue, Option.bind_eq_bind, Option.bind_eq_some_iff,
       Option.some.injEq, reduceCtorEq] at fact
+    case call c =>
+      simp [scalarValue, guard, failure, Option.bind_eq_some_iff] at fact
+      obtain ⟨op, w, parsed, ⟨known, inputs⟩, rfl⟩ := fact
+      obtain ⟨xs, hx⟩ := scalarArgs (w := w) h.1 c.args (by simpa [Option.isSome_iff_ne_none] using inputs)
+      simp [applyInstr, parsed, hx, Option.bind_eq_some_iff] at run
+      obtain ⟨v, hv, rfl⟩ := run
+      obtain ⟨x, rfl⟩ := scalarResult known hv
+      exact bind x trivial
     case phi ty inc =>
       obtain ⟨⟨p, src⟩, hp, ⟨v, l⟩, hv, eq⟩ := fact
       have hs := h.2
@@ -473,13 +606,14 @@ private theorem result (h : Valid r a) (run : applyInstr r (some n) i = some t) 
       exact bind _ (address_sound fx (Address.provenance he))
 
 private theorem keep {name : Option String} {m : String}
-    (ok : Dispatch.supported i = true) (run : applyInstr r name i = some t)
+    (ok : ∀ c, i ≠ .call c) (run : applyInstr r name i = some t)
     (ne : name ≠ some m) : t.get m = r.get m := by
   have bind (v : Scalar) : (r.bindResult name v).get m = r.get m := by
     cases name with
     | none => rfl
     | some n => exact other v (fun e => ne (congrArg some e.symm))
-  cases i <;> simp only [Dispatch.supported, Bool.false_eq_true] at ok
+  cases i
+  case call c => exact False.elim (ok c rfl)
   all_goals
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
       Option.pure_def, Option.some.injEq] at run
@@ -508,9 +642,22 @@ private theorem update (h : Valid r a)
     · rw [same m (by simp_all only [ne_eq, Option.some.injEq]; grind)]
       exact h.1 m
 
-private theorem advance_sound (h : Valid r a) (ok : Dispatch.supported st.body = true)
+private theorem advance_sound (h : Valid r a)
+    (localStep : internal r st.body = true)
     (run : applyInstr r st.result st.body = some t) : Valid t (advance a st) := by
-  refine ⟨update h (fun _ => keep ok run) ?_, ?_⟩
+  have unchanged (m : String) (ne : st.result ≠ some m) : t.get m = r.get m := by
+    by_cases known : ∀ c, st.body ≠ .call c
+    · exact keep known run ne
+    · obtain ⟨c, eq⟩ := Classical.not_forall.mp known
+      have eq := Classical.not_not.mp eq
+      rw [eq] at run localStep
+      obtain ⟨⟨op, w⟩, parse⟩ := Option.isSome_iff_exists.mp localStep
+      simp [applyInstr, parse, Option.bind_eq_some_iff] at run
+      obtain ⟨_, _, _, _, rfl⟩ := run
+      cases name : st.result with
+      | none => rfl
+      | some n => exact other _ (by grind)
+  refine ⟨update h unchanged ?_, ?_⟩
   · intro m hm
     rw [hm] at run
     exact result h run
@@ -633,51 +780,126 @@ abbrev Cert := List Cut
 def edge (cs : Cert) (p l : String) (e : Env) : Bool :=
   cs.any fun d => d.pred == p && d.label == l && subset e d.regs
 
-def exitOK (cs : Cert) (p : String) (e : Env) (g : Option Test) (term : Term) : Bool :=
+/-- The proof carries every body it uses. Names only index this table. -/
+structure Row where
+  fn : Fn
+  cuts : Cert
+  rank : Nat
+  post : Value
+  selectors : Bool
+
+abbrev Table := List Row
+
+def target (table : Table) (name : String) : Option Row :=
+  table.find? (·.fn.name == name)
+
+/-- A missing result fact imposes no requirement, even on poison.
+A call crosses two widths: the response word and the destination type. -/
+structure Plan where
+  cuts : Cert
+  table : Table := []
+  rank : Nat := 0
+  post : Value := none
+  bits : Nat := 0
+  uniform : Option Env := none
+  selectors : Bool := true
+
+def Row.plan (row : Row) (table : Table) : Plan :=
+  -- An empty list requests the parameter invariant at every block.
+  let shared := if row.cuts.isEmpty then some (row.fn.params.map fun p => (p.1, none)) else none
+  ⟨row.cuts, table, row.rank, row.post, row.fn.ret.bits, shared, row.selectors⟩
+
+def summary (cs : Plan) (name : String) : Value := do
+  let row ← target cs.table name
+  if row.rank ≤ cs.rank then row.post else none
+
+def callValue (cs : Plan) (c : Call) : Value := do
+  let .fn name := c.callee | none
+  let ty ← c.ret
+  let b ← summary cs name
+  some (some (clip ty.bits (some (clip 64 b))))
+
+def transfer (cs : Plan) (a : State) (st : Stmt) : State :=
+  match st.body, st.result with
+  | .call c, some n =>
+    if (scalarCall c).isSome then advance a st
+    else ⟨put a.regs n (callValue cs c), none⟩
+  | _, _ => advance a st
+
+def returns (cs : Plan) (e : Env) (v : Option Val) : Bool :=
+  match cs.post with
+  | none => true
+  | some b => covers (match v with
+    | some x => read e cs.bits x
+    | none => exactWord 0) b
+
+/-- A single invariant for every block avoids quadratic edge searches
+on large switches. It deliberately retains no predecessor-specific facts. -/
+def arrives (cs : Plan) (p l : String) (e : Env) : Bool :=
+  match cs.uniform with
+  | some shared => subset e shared
+  | none => edge cs.cuts p l e
+
+/-- For a callee we may only need the result of a successful return.
+Both successors still have to preserve its invariant. Only a row checking
+all of its own selectors can be used as a dispatch root. -/
+def exitOK (cs : Plan) (p : String) (e : Env) (g : Option Test) (term : Term) : Bool :=
   match term with
-  | .cbr c yes no => (read e 1 c).isSome &&
-    edge cs p yes (refineTrue e g c) && edge cs p no e
-  | .switch v .. => (read e 64 v).isSome && (SSA.targets term).all fun l => edge cs p l e
-  | .br l => edge cs p l e
-  | .ret .. => true
+  | .cbr c yes no => (!cs.selectors || (read e 1 c).isSome) &&
+    arrives cs p yes (refineTrue e g c) && arrives cs p no e
+  | .switch v .. => (!cs.selectors || (read e 64 v).isSome) && (SSA.targets term).all fun l => arrives cs p l e
+  | .br l => arrives cs p l e
+  | .ret v => returns cs e v
+  | .unreachable => true
   | _ => false
 
-def replay (cs : Cert) (p : String) (term : Term) (a : State) (g : Option Test) :
+def replay (cs : Plan) (p : String) (term : Term) (a : State) (g : Option Test) :
     List Stmt → Bool
   | [] => exitOK cs p a.regs g term
-  | st :: rest => Dispatch.supported st.body &&
-    replay cs p term (advance a st) (testOf a st) rest
+  | st :: rest => replay cs p term (transfer cs a st) (testOf a st) rest
 
 def start (d : Cut) : State := ⟨d.regs, some (d.pred, d.regs)⟩
 
-def check (fn : Fn) (cs : Cert) : Bool :=
-  edge cs "" "entry" (fn.params.map fun p => (p.1, none)) &&
-  cs.all fun d =>
+def checkPlan (fn : Fn) (cs : Plan) : Bool :=
+  arrives cs "" "entry" (fn.params.map fun p => (p.1, none)) &&
+  match cs.uniform with
+  | some shared => fn.blocks.all fun b =>
+    replay cs b.label b.term ⟨shared, none⟩ none b.body
+  | none => cs.cuts.all fun d =>
     match fn.blocks.find? (·.label == d.label) with
     | none => false
     | some b => replay cs b.label b.term (start d) none b.body
 
-variable {fn : Fn} {cs : Cert} {f : Frame} {g : Option Test}
+variable {fn : Fn} {cs : Plan} {f : Frame} {g : Option Test}
 
-def Inv (fn : Fn) (cs : Cert) : Control → Prop
+def check (fn : Fn) (cs : Cert) := checkPlan fn { cuts := cs }
+
+def Inv (fn : Fn) (cs : Plan) : Control → Prop
   | .running f => f.fn = fn ∧ ∃ a g, Valid f.rt a ∧ Implies f.rt g ∧
     replay cs f.block.label f.block.term a g f.block.body = true
-  | _ => True
+  | .halted v => satisfies (some v) cs.post
+  | .faulted _ => True
 
 private theorem enterCut {p l : String} {b : Block}
-    (ok : check fn cs = true) (go : edge cs p l e = true)
+    (ok : checkPlan fn cs = true) (go : arrives cs p l e = true)
     (found : fn.blocks.find? (·.label == l) = some b)
     (h : Holds r e) (hp : r.pred = p) (src : r.phiRegs = none) :
     Inv fn cs (.running ⟨fn, b, r⟩) := by
+  have blocks := (Bool.and_eq_true_iff.mp ok).2
+  unfold arrives at go
+  cases uniform : cs.uniform <;> rw [uniform] at go blocks
+  case some shared =>
+    exact ⟨rfl, ⟨shared, none⟩, none, ⟨subset_sound h go, trivial⟩, trivial,
+      List.all_eq_true.mp blocks b (List.mem_of_find?_eq_some found)⟩
   obtain ⟨d, mem, hit⟩ := List.any_eq_true.mp go
   simp only [Bool.and_eq_true, beq_iff_eq] at hit
   have regs := subset_sound h hit.2
   have prev : r.phiSource = r := by cases r; simp_all [Rt.phiSource]
-  have body := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 d mem
+  have body := List.all_eq_true.mp blocks d mem
   rw [hit.1.2, found] at body
   exact ⟨rfl, start d, none, ⟨regs, hp.trans hit.1.1.symm, prev.symm ▸ regs⟩, trivial, body⟩
 
-private theorem init_sound {u : Control} (ok : check fn cs = true)
+private theorem init_sound {u : Control} (ok : checkPlan fn cs = true)
     (entry : Dispatch.entry fn u) : Inv fn cs u := by
   obtain ⟨args, r, len, run⟩ := entry
   simp only [enter, Option.bind_eq_bind, Option.bind_eq_some_iff,
@@ -698,19 +920,20 @@ private theorem init_sound {u : Control} (ok : check fn cs = true)
       · simpa [eq] using ih args (by simpa using len)
 
 private theorem jump_sound {l : String} {b : Block}
-    (ok : check fn cs = true) (same : f.fn = fn) (h : Holds f.rt e) (hg : Implies f.rt g)
+    (ok : checkPlan fn cs = true) (same : f.fn = fn) (h : Holds f.rt e) (hg : Implies f.rt g)
     (out : exitOK cs f.block.label e g f.block.term = true)
     (run : finish f.rt f.fn.ret f.block.term = some (.jump l))
     (found : f.fn.blocks.find? (·.label == l) = some b) :
     Inv fn cs (.running ⟨f.fn, b, f.rt.arrive f.block.label⟩) := by
   rw [same] at found ⊢
-  suffices ∃ dst, edge cs f.block.label l dst = true ∧ Holds f.rt dst by
+  suffices ∃ dst, arrives cs f.block.label l dst = true ∧ Holds f.rt dst by
     obtain ⟨dst, go, holds⟩ := this
     exact enterCut ok go found (r := f.rt.arrive f.block.label) holds rfl rfl
   have target := SSA.jump run
   cases eq : f.block.term <;> rw [eq] at target out run <;>
     simp only [exitOK, Bool.and_eq_true, Bool.false_eq_true] at out
   case ret => contradiction
+  case unreachable => contradiction
   case br =>
     simp [SSA.targets] at target
     exact ⟨e, target.symm ▸ out, h⟩
@@ -723,15 +946,50 @@ private theorem jump_sound {l : String} {b : Block}
     · rename_i nz
       exact ⟨_, out.1.2, refine_sound h hg hx nz⟩
 
-private def After (P : Control → Prop) : Outcome → Prop
-  | .ret _ => True
-  | .tau y => P y
-  | .vis _ k => ∀ a, P (k a)
+def replyFits (cs : Plan) : EffectRequest → EffectResponse → Prop
+  | .call n, .word v => ∀ b, summary cs n = some b →
+    ∃ x : Word, v = x.toUInt64 ∧ fit x b
+  | .call n, .poison => summary cs n = none
+  | _, _ => True
 
-private theorem next_sound (resolve : Resolve) (ok : check fn cs = true)
-    (inv : Inv fn cs (.running f)) : After (Inv fn cs) (next resolve f) := by
+private def After (cs : Plan) (P : Control → Prop) : Outcome → Prop
+  | .ret v => satisfies (some v) cs.post
+  | .tau y => P y
+  | .vis req k => ∀ a, replyFits cs req a → P (k a)
+
+private theorem return_sound {v : Scalar} (bits : cs.bits = f.fn.ret.bits)
+    (h : Holds f.rt e) (ok : exitOK cs f.block.label e g f.block.term = true)
+    (run : finish f.rt f.fn.ret f.block.term = some (.done v)) :
+    satisfies (some v) cs.post := by
+  cases post : cs.post with
+  | none => trivial
+  | some b =>
+    cases term : f.block.term <;> rw [term] at run ok
+    all_goals simp [finish, Option.bind_eq_some_iff, failure] at run
+    case ret val =>
+      simp only [exitOK, returns, post, bits] at ok
+      cases val with
+      | none =>
+        simp at run
+        subst v
+        cases b <;> simp [exactWord, covers, satisfies, fit, Span.has] at ok ⊢
+        exact ok
+      | some x =>
+        simp at run
+        cases src : read e f.fn.ret.bits x with
+        | none => simp [src, covers] at ok
+        | some d =>
+          obtain ⟨y, hy, fy⟩ := operand h src
+          rw [hy] at run
+          cases run
+          refine ⟨y, rfl, ?_⟩
+          cases b <;> cases d <;> simp [src, covers, fit, Span.has, Word] at ok fy ⊢ <;> omega
+
+private theorem next_sound (resolve : Resolve) (ok : checkPlan fn cs = true)
+    (bits : cs.bits = fn.ret.bits ∨ cs.post = none)
+    (inv : Inv fn cs (.running f)) : After cs (Inv fn cs) (next resolve f) := by
   obtain ⟨same, a, g, h, hg, checkBody⟩ := inv
-  have failed (why) : After (Inv fn cs) (fault why) := fun _ => trivial
+  have failed (why) : After cs (Inv fn cs) (fault why) := fun _ _ => trivial
   unfold next
   cases body : f.block.body with
   | nil =>
@@ -743,26 +1001,87 @@ private theorem next_sound (resolve : Resolve) (ok : check fn cs = true)
     | none => exact failed _
     | some e =>
       cases e with
-      | done => trivial
+      | done =>
+        rcases bits with eq | eq
+        · exact return_sound (same.symm ▸ eq) h.1 checkBody move
+        · simp [After, eq, satisfies]
       | jump dest =>
         dsimp only
         cases found : f.fn.blocks.find? (·.label == dest) with
         | none => exact failed _
         | some b => exact jump_sound ok same h.1 hg checkBody move found
   | cons st rest =>
-    rw [body, replay, Bool.and_eq_true] at checkBody
-    obtain ⟨valid, tail⟩ := checkBody
+    rw [body, replay] at checkBody
+    have tail := checkBody
     dsimp only
     split
-    · cases step : applyInstr f.rt st.result st.body with
+    · rename_i inside
+      cases step : applyInstr f.rt st.result st.body with
       | none => exact failed _
       | some t =>
-        exact ⟨same, advance a st, testOf a st, advance_sound h valid step,
+        have agree : transfer cs a st = advance a st := by
+          unfold transfer
+          split
+          · rename_i c n eq _
+            rw [eq] at inside
+            exact ite_eq_left inside
+          · rfl
+        rw [agree] at tail
+        exact ⟨same, advance a st, testOf a st, advance_sound h inside step,
           test_sound h step, tail⟩
     · rename_i outside
       obtain ⟨name, i⟩ := st
-      cases i <;> simp only [internal, Dispatch.supported, not_true_eq_false,
-        Bool.false_eq_true] at outside valid
+      cases i <;> simp only [internal, not_true_eq_false] at outside
+      case call c =>
+        dsimp only
+        have anyResult (v : Scalar) (hv : satisfies (some v) (callValue cs c)) :
+            Inv fn cs (resume f rest (f.rt.bindResult name v)) := by
+          refine ⟨same, transfer cs a ⟨name, .call c⟩, none, ⟨?_, ?_⟩, trivial, tail⟩
+          · cases name with
+            | none => exact h.1
+            | some n =>
+              intro m
+              simp only [transfer, outside, Bool.false_eq_true, ↓reduceIte, lookup_put, Rt.bindResult]
+              split
+              · subst m; simpa [Rt.get, Rt.set] using hv
+              · rename_i ne; rw [other _ ne]; exact h.1 m
+          · cases name <;> simp [transfer, outside, advance, Snapshot]
+        have unitResult (noRet : c.ret = none) : Inv fn cs (resume f rest f.rt) := by
+          refine ⟨same, transfer cs a ⟨name, .call c⟩, none, ⟨?_, ?_⟩, trivial, tail⟩
+          · cases name with
+            | none => exact h.1
+            | some n =>
+              intro m
+              simp only [transfer, outside, Bool.false_eq_true, ↓reduceIte, lookup_put]
+              split
+              · cases eq : c.callee <;> simp [callValue, eq, noRet, satisfies]
+              · exact h.1 m
+          · cases name <;> simp [transfer, outside, advance, Snapshot]
+        cases target : c.callee <;> try exact failed _
+        rename_i n
+        intro res fits
+        cases res with
+        | faulted => trivial
+        | unit =>
+          cases ret : c.ret
+          · exact unitResult ret
+          · trivial
+        | poison =>
+          cases ret : c.ret
+          · trivial
+          · apply anyResult
+            change summary cs n = none at fits
+            simp [callValue, ret, target, fits, satisfies]
+        | word v =>
+          cases ret : c.ret
+          · trivial
+          · apply anyResult
+            cases fact : summary cs n with
+            | none => simp [callValue, ret, target, fact, satisfies]
+            | some b =>
+              obtain ⟨x, rfl, hx⟩ := fits b fact
+              simp only [callValue, ret, target, fact, Option.bind_eq_bind, Option.bind_some]
+              exact ⟨_, rfl, clip_sound (b := some _) (clip_sound hx 64) _⟩
       case load ty ptr al =>
         dsimp only
         cases ac : access resolve f.rt ty ptr with
@@ -776,7 +1095,7 @@ private theorem next_sound (resolve : Resolve) (ok : check fn cs = true)
             cases name with
             | none => rfl
             | some n => exact other _ (fun eq => ne (congrArg some eq.symm))
-          intro res
+          intro res _
           cases res <;> first | exact resumeLoad _ | trivial
       case store ty ptr v al =>
         have resumeStore : Inv fn cs (resume f rest f.rt) :=
@@ -786,29 +1105,40 @@ private theorem next_sound (resolve : Resolve) (ok : check fn cs = true)
         cases ac : access resolve f.rt ty ptr <;> cases val : evalScalar f.rt ty.bits v <;>
           try exact failed _
         rename_i pair x
-        cases x <;> intro res <;> cases res <;> first | exact resumeStore | trivial
+        cases x <;> intro res _ <;> cases res <;> first | exact resumeStore | trivial
 
 variable {p : Platform} {d : DeviceSpec} {b : Hardware.Binding} {c : CpuId}
 
-theorem preserve (ok : check fn cs = true) {s u : Hardware.System p d} {l : Label}
+private theorem hardwareReply {s t : Hardware.System p d} {req res l}
+    (handled : Hardware.Handle p d b s c req res l t) : replyFits cs req res := by
+  cases handled <;> try trivial
+  unfold Hardware.request
+  split <;> trivial
+
+theorem preserve (ok : checkPlan fn cs = true) (bits : cs.bits = fn.ret.bits ∨ cs.post = none)
+    {s u : Hardware.System p d} {l : Label}
     (h : Inv fn cs (s.cpus c).control) (step : (Hardware.machine p d b).step s l u) :
     Inv fn cs (u.cpus c).control := by
   rcases SSA.frame step c with eq | run
   · rw [eq]; exact h
   cases run with
-  | ret => simp [setControl, Inv]
+  | ret f v pc move =>
+    rw [pc] at h
+    have out := next_sound (Hardware.resolve (p := p) (d := d) b s c) ok bits h
+    rw [move] at out
+    simpa [setControl, Inv, After] using out
   | tau f y pc move =>
     rw [pc] at h
-    have out := next_sound (Hardware.resolve (p := p) (d := d) b s c) ok h
+    have out := next_sound (Hardware.resolve (p := p) (d := d) b s c) ok bits h
     rw [move] at out
     simpa [setControl, After] using out
-  | vis t f req cont res l pc move _ =>
+  | vis t f req cont res l pc move handled =>
     rw [pc] at h
-    have out := next_sound (Hardware.resolve (p := p) (d := d) b s c) ok h
+    have out := next_sound (Hardware.resolve (p := p) (d := d) b s c) ok bits h
     rw [move] at out
-    simpa [setControl] using out res
+    simpa [setControl] using out res (hardwareReply handled)
 
-private theorem safe {u : Control} (h : Inv fn cs u) : Dispatch.safe u := by
+private theorem safe (required : cs.selectors = true) {u : Control} (h : Inv fn cs u) : Dispatch.safe u := by
   cases u with
   | running f =>
     obtain ⟨_, a, _, valid, _, body⟩ := h
@@ -820,7 +1150,7 @@ private theorem safe {u : Control} (h : Inv fn cs u) : Dispatch.safe u := by
       obtain ⟨x, hx, _⟩ := operand valid.1 eq
       exact ⟨x, by simp [evalVal, hx, Scalar.concrete]⟩
     cases eq : f.block.term <;> try trivial
-    all_goals rw [eq] at body; simp only [exitOK, Bool.and_eq_true] at body
+    all_goals rw [eq] at body; simp only [exitOK, required, Bool.not_true, Bool.false_or, Bool.and_eq_true] at body
     · exact word body.1.1
     · exact word body.1
   | _ => trivial
@@ -842,14 +1172,15 @@ def component {P : Platform} (M : MachineSemantics P) (holds : Witness → Machi
       exact ⟨none, ⟨s, u, ha, step, top⟩, top⟩ }
 
 def product (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId)
-    (fn : Fn) (cs : Cert) : View (Hardware.machine p d b) :=
+    (fn : Fn) (cs : Plan) : View (Hardware.machine p d b) :=
   View.product
     (component _ fun w s => match (s.cpus c).control with
       | .running f => f.fn = fn ∧ replay cs f.block.label f.block.term w.1 w.2 f.block.body = true
       | _ => True)
     (component _ fun w s => match (s.cpus c).control with
       | .running f => Valid f.rt w.1 ∧ Implies f.rt w.2
-      | _ => True)
+      | .halted v => satisfies (some v) cs.post
+      | .faulted _ => True)
 
 theorem represented (s : Hardware.System p d) :
     Inv fn cs (s.cpus c).control ↔
@@ -862,12 +1193,12 @@ theorem represented (s : Hardware.System p d) :
       exact ⟨(a, g), ⟨same, out⟩, hv, hg⟩
     · rintro ⟨⟨a, g⟩, ⟨same, out⟩, hv, hg⟩
       exact ⟨same, a, g, hv, hg, out⟩
-  | _ => exact ⟨fun _ => ⟨(⟨[], none⟩, none), trivial, trivial⟩, fun _ => trivial⟩
+  | _ => exact ⟨fun h => ⟨(⟨[], none⟩, none), trivial, h⟩, fun ⟨_, _, h⟩ => h⟩
 
 /-- Restrict the product to the diagonal and rule out forgetting on a
 checked step. Each transition has witnesses on the actual hardware step. -/
 def checkedView (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId)
-    (ok : check fn cs = true) : View (Hardware.machine p d b) :=
+    (ok : checkPlan fn cs = true) (bits : cs.bits = fn.ret.bits ∨ cs.post = none) : View (Hardware.machine p d b) :=
   let v := product p d b c fn cs
   { AbsState := Witness
     represents := fun w => v.represents (some w, some w)
@@ -875,16 +1206,164 @@ def checkedView (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuI
     sim := by
       intro a s l u rep step
       have h := (represented (b := b) (fn := fn) (cs := cs) (c := c) s).mpr ⟨a, rep⟩
-      obtain ⟨w, hw⟩ := (represented (b := b) u).mp (preserve ok h step)
+      obtain ⟨w, hw⟩ := (represented (b := b) u).mp (preserve ok bits h step)
       exact ⟨w, ⟨⟨s, u, rep.1, step, hw.1⟩, ⟨s, u, rep.2, step, hw.2⟩⟩, hw⟩ }
 
-theorem verified (ok : check fn cs = true) : Dispatch.Verified fn false := by
+private theorem verifiedPlan (ok : checkPlan fn cs = true)
+    (bits : cs.bits = fn.ret.bits ∨ cs.post = none) (required : cs.selectors = true) :
+    Dispatch.Verified fn false := by
   intro p d b c init entry _
   refine ⟨entry, fun _ _ _ _ _ => trivial, ?_, fun _ _ _ => trivial⟩
   obtain ⟨a, ha⟩ := (represented (b := b) init).mp (init_sound ok entry)
-  refine (checkedView p d b c ok).sound_reachable (a₀ := a) (Inv := fun _ => True)
+  refine (checkedView p d b c ok bits).sound_reachable (a₀ := a) (Inv := fun _ => True)
     ha trivial (fun _ _ _ _ _ => trivial) ?_
   intro w s _ hs
-  exact safe ((represented (fn := fn) (cs := cs) (b := b) (c := c) s).mpr ⟨w, hs⟩)
+  exact safe required ((represented (fn := fn) (cs := cs) (b := b) (c := c) s).mpr ⟨w, hs⟩)
+
+theorem verified {cs : Cert} (ok : check fn cs = true) : Dispatch.Verified fn false :=
+  verifiedPlan (cs := { cuts := cs }) ok (.inr rfl) rfl
+
+/-- A call returns the actual emitted body's result through the 64-bit
+effect interface. Each invocation starts with arbitrary word parameters.
+Neither the rank nor any proposed bound occurs in these transition rules. -/
+def response : Scalar → EffectResponse
+  | .word x => .word x.toUInt64
+  | .poison => .poison
+
+def external (table : Table) : EffectRequest → Prop
+  | .call n => target table n = none
+  | _ => True
+
+/-- Also check the suffix after arbitrary results for scalar placeholders
+and unbound assembly/indirect calls. This avoids relying on a placeholder's
+concrete value or the absence of a handler for an indirect target. -/
+def arbitraryResult : Instr → Bool
+  | .extram .. => true
+  | .call c => match c.callee with
+    | .fn _ => false
+    | _ => true
+  | _ => false
+
+private theorem arbitrary_sound {rest : List Stmt} (v : Scalar)
+    (inv : Inv fn cs (.running f)) (body : f.block.body = st :: rest)
+    (arbitrary : arbitraryResult st.body = true) :
+    Inv fn cs (resume f rest (f.rt.bindResult st.result v)) := by
+  obtain ⟨same, a, g, h, _, tail⟩ := inv
+  rw [body, replay] at tail
+  have empty : inferValue a st.body = none ∧ transfer cs a st = advance a st ∧
+      (advance a st).source = none ∧ testOf a st = none := by
+    obtain ⟨name, i⟩ := st
+    cases i <;> simp only [arbitraryResult, Bool.false_eq_true] at arbitrary
+    case extram => cases name <;> exact ⟨rfl, rfl, rfl, rfl⟩
+    case call c =>
+      cases c with
+      | mk callee args ret isTail =>
+        cases callee <;> cases name <;> first | contradiction | exact ⟨rfl, rfl, rfl, rfl⟩
+  rw [empty.2.1, empty.2.2.2] at tail
+  refine ⟨same, advance a st, none, ⟨update h ?_ ?_, ?_⟩, trivial, tail⟩
+  · intro m ne
+    cases name : st.result with
+    | none => rfl
+    | some n => exact other _ (by grind)
+  · intro n _
+    rw [empty.1]
+    trivial
+  · rw [empty.2.2.1]
+    trivial
+
+inductive Prefix (table : Table) : Fn → Nat → Control → Prop where
+  | start {fn : Fn} {f : Frame} : Dispatch.entry fn (.running f) → Prefix table fn 0 (.running f)
+  | arbitrary {fn : Fn} {n : Nat} {f : Frame} {st : Stmt} {rest : List Stmt} (v : Scalar) :
+      Prefix table fn n (.running f) → f.block.body = st :: rest →
+      arbitraryResult st.body = true →
+      Prefix table fn (n+1) (resume f rest (f.rt.bindResult st.result v))
+  | tau {fn : Fn} {n : Nat} {f : Frame} {resolve : Resolve} {u : Control} : Prefix table fn n (.running f) →
+      next resolve f = .tau u → Prefix table fn (n+1) u
+  | ret {fn : Fn} {n : Nat} {f : Frame} {resolve : Resolve} {v : Scalar} : Prefix table fn n (.running f) →
+      next resolve f = .ret v → Prefix table fn (n+1) (.halted v)
+  | vis {fn : Fn} {n : Nat} {f : Frame} {resolve : Resolve}
+      {req : EffectRequest} {k : EffectResponse → Control} (res : EffectResponse) :
+      Prefix table fn n (.running f) →
+      next resolve f = .vis req k → external table req → Prefix table fn (n+1) (k res)
+  | call {fn : Fn} {n : Nat} {f : Frame} {resolve : Resolve}
+      {name : String} {k : EffectResponse → Control} {row : Row} {m : Nat} {v : Scalar} :
+      Prefix table fn n (.running f) →
+      next resolve f = .vis (.call name) k → target table name = some row →
+      Prefix table row.fn m (.halted v) → Prefix table fn (n+m+1) (k (response v))
+
+def checkTable (table : Table) : Bool :=
+  table.all fun row => checkPlan row.fn (row.plan table)
+
+variable {table : Table}
+
+private theorem externalFits {req : EffectRequest} {row : Row}
+    (free : external table req) (res : EffectResponse) :
+    replyFits (row.plan table) req res := by
+  cases req <;> cases res <;> try trivial
+  all_goals simp only [external] at free; simp [replyFits, summary, Row.plan, free]
+
+private theorem callFits {row callee : Row} {name : String} {v : Scalar}
+    (found : target table name = some callee)
+    (result : callee.rank ≤ row.rank → satisfies (some v) callee.post) :
+    replyFits (row.plan table) (.call name) (response v) := by
+  by_cases le : callee.rank ≤ row.rank
+  · have h := result le
+    cases p : callee.post with
+    | none => cases v <;> simp [response, replyFits, summary, Row.plan, found, le, p]
+    | some b =>
+      rw [p] at h
+      obtain ⟨x, eq, fitx⟩ := h
+      cases eq
+      simp [response, replyFits, summary, Row.plan, found, le, p]
+      exact ⟨x, rfl, fitx⟩
+  · cases v <;> simp [response, replyFits, summary, Row.plan, found, le]
+
+theorem prefixes (ok : checkTable table = true) :
+    ∀ row n, row ∈ table → ∀ u, Prefix table row.fn n u → Inv row.fn (row.plan table) u := by
+  apply Solver.CallGraph.bottomUp Row.rank
+  intro row n prior shorter mem u run
+  have checked := List.all_eq_true.mp ok row mem
+  have progress {m f} (lt : m < n) (path : Prefix table row.fn m (.running f)) (resolve) :=
+    next_sound resolve checked (.inl rfl) (shorter row rfl m lt mem _ path)
+  cases run with
+  | start entry => exact init_sound checked entry
+  | arbitrary v path body arbitrary =>
+    exact arbitrary_sound v (shorter row rfl _ (Nat.lt_succ_self _) mem _ path) body arbitrary
+  | @ret _ m f resolve v path step =>
+    have out := progress (by omega) path resolve
+    rw [step] at out
+    exact out
+  | @tau _ m f resolve y path step =>
+    have out := progress (by omega) path resolve
+    rw [step] at out
+    exact out
+  | @vis _ m f resolve req k res path step free =>
+    have out := progress (by omega) path resolve
+    rw [step] at out
+    exact out res (externalFits free res)
+  | @call _ m f resolve name k callee j v path step found child =>
+    have out := progress (by omega) path resolve
+    rw [step] at out
+    have result : callee.rank ≤ row.rank → satisfies (some v) callee.post := by
+      have inside := List.mem_of_find?_eq_some found
+      intro le
+      rcases Nat.lt_or_eq_of_le le with lt | eq
+      · exact (prior callee lt j inside _ child)
+      · exact (shorter callee eq j (by omega) inside _ child)
+    exact out _ (callFits found result)
+
+/-- Same selector contract on the hardware machine, plus a second proof
+covering returning calls on the supplied SSA bodies and arbitrary replies
+for every other external effect. -/
+def Certified (fn : Fn) (table : Table) : Prop :=
+  Dispatch.Verified fn false ∧ ∀ n u, Prefix table fn n u → Dispatch.safe u
+
+theorem compose {root : Row} {rest : Table}
+    (checked : (root.selectors && checkTable (root :: rest)) = true) :
+    Certified root.fn (root :: rest) := by
+  obtain ⟨required, ok⟩ := Bool.and_eq_true_iff.mp checked
+  have mem : root ∈ root :: rest := List.mem_cons_self
+  exact ⟨verifiedPlan (List.all_eq_true.mp ok root mem) (.inl rfl) required,
+    fun n u run => safe (cs := root.plan (root :: rest)) required (prefixes ok root n mem u run)⟩
 
 end Klean.Llvm.Reduced

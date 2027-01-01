@@ -59,5 +59,55 @@ def main():
     print(f"Rejected {len(chunks)-1} invalid certificates")
 
 
+def calls():
+    path = HERE / "calls.ll"
+    source = path.read_text()
+    _, functions, bindings, graph = rp.inventory([path])
+    posts, plans, ranks = rp.analyze(functions, bindings, graph)
+    names = {fn["name"]: i for i, fn in enumerate(functions)}
+    assert posts[names["choose_count"]] == rp.Span(0, 15)
+    assert posts[names["divisor"]] == rp.Span(2, 9)
+    assert ranks[names["even_step"]] == ranks[names["odd_step"]]
+    assert ranks[names["bounded"]] < ranks[names["choose_count"]]
+    assert posts[names["nonzero_address"]] == rp.Span(1, 32)
+    for name in ("divisor", "untrusted_response", "stack_read", "constant_read"):
+        assert rp.dispatch(names[name], functions, bindings, posts, plans) is None
+    chunks = [rp.HEADER]
+    rejected = 0
+
+    def replay(name, *mutations):
+        nonlocal rejected
+        index = len(chunks) - 1
+        root = names[name]
+        selected = rp.dispatch(root, functions, bindings, posts, plans)
+        assert selected
+        original = rp.theorem(index, functions, selected, ranks)
+        chunks.append(original)
+        for old, new in mutations:
+            changed = list(rp.extract.iter_functions(source.replace(old, new)))
+            # Replay exactly the old proposals against the changed bodies.
+            # Recomputing the cutpoints could hide a stale summary.
+            j = len(chunks) - 1
+            defs, refs = rp.table(j, changed, selected, ranks)
+            assert any(rp.declaration(functions[i]) != rp.declaration(changed[i]) for i in selected)
+            rows = ", ".join(refs)
+            chunks.append(defs + f"theorem cert_{j} : Reduced.checkTable [{rows}] = false "
+                          ":= by decide +kernel\n")
+            rejected += 1
+
+    replay("use_count", ("and i32 %x, 15", "and i32 %x, 31"),
+           ("i32 1, %k", "i32 65536, %k"),
+           ("sdiv i32 %shift, -3", "sdiv i32 %shift, -1"))
+    replay("recursive_client", ("ret i32 0", "ret i32 poison"))
+    replay("use_divisor", ("ret i32 9", "ret i32 0"),
+           ("udiv i32", "udiv exact i32"))
+    replay("use_address", ("i64 %base, 1", "i64 %base, 0"), ("i64 64, %offset", "i64 62, %offset"))
+    replay("unused_response", ("i32 %v, 2", "i32 %v, 1073741824"),
+           ("@llvm.umin.i32(i32 %x", "@llvm.umin.i32(i32 poison"))
+    rp.cache.run_lean("".join(chunks), len(chunks)-1, rp.cache.MEMORY_MIB)
+    print(f"Checked five call certificates and rejected {rejected} mutations")
+
+
 if __name__ == "__main__":
     main()
+    calls()

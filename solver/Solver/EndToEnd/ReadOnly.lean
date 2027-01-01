@@ -114,7 +114,7 @@ theorem handler {req res} (h : Handle p d b s c req res l t) (ok : allowed req) 
     exact ⟨rfl, rfl, by simp [Bus.Access.event, space, w, readLabel]⟩
   | _ => exact False.elim ok
 
-private theorem cpu {r : Resolve}
+theorem cpu {r : Resolve}
     (step : Step (DMA.platform p d) r (Handle p d b) c s l t)
     (sound : ∀ st, A st = true → writesNothing st = true) (inv : valid A (s.cpus c).control) :
     valid A (t.cpus c).control ∧ t.memory = s.memory ∧ t.memorySys = s.memorySys ∧ readLabel l := by

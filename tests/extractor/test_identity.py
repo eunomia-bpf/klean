@@ -1,5 +1,4 @@
 """Object-aware resource identities, saved-flag pairing and contract provenance."""
-import json
 from pathlib import Path
 import sys
 import tempfile

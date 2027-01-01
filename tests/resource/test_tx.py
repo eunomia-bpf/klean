@@ -53,11 +53,35 @@ UNITS = {
 }
 
 
+def trylock(success, failure):
+    """Returns 1 holding the counter and 0 without it, through a phi."""
+    return ("define i32 @trylock(i1 %c) {\n  br i1 %c, label %take, label %out\ntake:\n" + INC
+            + f"  br label %out\nout:\n  %r = phi i32 [ {success}, %take ], [ {failure}, %0 ]\n"
+            "  ret i32 %r\n}\n")
+
+
+def guarded(name, then, other, callee="trylock"):
+    return define(name, f"  %r = call i32 @{callee}(i1 %c)\n  %z = icmp eq i32 %r, 0\n"
+                  "  br i1 %z, label %no, label %yes\nyes:\n" + then
+                  + "  br label %out\nno:\n" + other + "  br label %out\nout:\n  ret void\n")
+
+
+# The previous lock is released only after the next try, as a hand-over-hand walk does.
+HANDOVER = (
+    "define void @handover(i1 %c) {\n  br label %loop\nloop:\n"
+    "  %held = phi i1 [ false, %0 ], [ true, %next ]\n"
+    "  %r = call i32 @trylock(i1 %c)\n  %failed = icmp eq i32 %r, 0\n"
+    "  br i1 %held, label %drop, label %test\ndrop:\n" + DEC + "  br label %test\n"
+    "test:\n  br i1 %failed, label %out, label %next\n"
+    "next:\n  br i1 %c, label %loop, label %last\n"
+    "last:\n" + DEC + "  br label %out\nout:\n  ret void\n}\n")
+
+
 class ResourceTest(unittest.TestCase):
-    def run_tool(self, *extra):
+    def run_tool(self, *extra, units=UNITS):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            for name, body in UNITS.items():
+            for name, body in units.items():
                 (tmp / name).write_text(HEAD + body)
             done = subprocess.run(
                 [sys.executable, ROOT / "solver/flow/resource_tx.py", "--work-dir", tmp,
@@ -81,6 +105,31 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(report["stats"]["unsummarized"], {
             "unmodeled counter update": 1, "callee without summary": 1, "unbounded height": 1,
             "no fixed point": 1})
+
+    def test_results_select_the_net_change(self):
+        unit = (trylock(1, 0) + guarded("balanced", DEC, "")
+                + define("forward", "  %r = call i32 @trylock(i1 %c)\n  ret void\n")
+                .replace("define void", "define i32").replace("ret void", "ret i32 %r")
+                + guarded("wrapped", DEC, "", "forward") + HANDOVER
+                + guarded("inverted", "", DEC))
+        code, report = self.run_tool("--root", "balanced", "--root", "wrapped",
+                                     "--root", "handover", units={"t.ll": unit})
+        self.assertEqual(code, 0)
+        self.assertTrue(report["stats"]["replayed"])
+        found = {f["name"]: (f["req"], f["peak"], f["deltas"]) for f in report["functions"]}
+        self.assertEqual(found, {
+            "trylock": (0, 1, [0, 1]), "forward": (0, 1, [0, 1]), "balanced": (0, 1, [0]),
+            "wrapped": (0, 1, [0]), "handover": (0, 2, [0]),
+            # Releasing on the failure path still needs the caller to hold one.
+            "inverted": (1, 1, [-1, 1])})
+
+    def test_unrelated_result_is_not_split(self):
+        # Both results occur with and without the counter, so nothing is learned.
+        unit = (trylock(1, 1) + guarded("unknown", DEC, ""))
+        code, report = self.run_tool("--propose-only", units={"t.ll": unit})
+        self.assertEqual(code, 0)
+        found = {f["name"]: (f["req"], f["deltas"]) for f in report["functions"]}
+        self.assertEqual(found["unknown"], (1, [-1, 0]))
 
     def test_root_underflow(self):
         code, report = self.run_tool("--root", "unlock", "--propose-only")

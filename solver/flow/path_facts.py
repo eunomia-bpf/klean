@@ -123,7 +123,7 @@ class Function:
     def __init__(self, fn):
         self.labels = {label: i for i, (label, _) in enumerate(fn["blocks"])}
         self.entry = fn.get("entry_slot")
-        self.terms = [block[-1] for _, block in fn["blocks"]]
+        self.terms = [block[-1] if block else {"op": "unreachable"} for _, block in fn["blocks"]]
         self.phis = [[i for i in block if i["op"] == "phi"] for _, block in fn["blocks"]]
         self.defs = {i["result"]: i for _, block in fn["blocks"] for i in block
                      if i.get("result") and (i["op"] in EVALUATED + ("phi",) or is_expect(i))}

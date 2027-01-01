@@ -628,6 +628,35 @@ at the same entry, preserving the caller's remaining obligations.
 Closure here ends at the emitted SSA definition. The sweep does not
 establish faithful lowering from the source or binding to linked bytes.
 
+### Defined store payloads across returning calls
+
+The [reduced product](../solver/Solver/Llvm/ReducedProduct.lean) checks
+store operands at every reachable instruction using predecessor-specific
+register bounds, including phi snapshots and widened loop invariants.
+`Reduced.verifiedStores` proves `DefinedStores.contract` on
+`Dispatch.returning` for entry with the declared number of word arguments.
+The caller cannot request a poison shared store or set a new RAM poison
+mark in its own CPU steps. Calls can change memory and return poison.
+Callee writes, selector safety, termination and linked execution are
+outside this property.
+
+A store-only replay of the minimal build at `a298668a` with this change
+checked all 16,979 function identities from 773 units. Of 8,113 functions
+containing a store, 574 passed with no residual premises, including 96
+with cyclic control flow and 454 with external calls. These sets overlap.
+The original register search on the same inputs certified 221 functions,
+89 without a load premise. All 89 identities appear in the new set.
+The two entry contracts differ, so keep these rows separate.
+
+| Emitted SSA functions | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Minimal build, caller store payloads | 16,979 | 574 | 574 | 574 |
+
+The Linux and musl sweeps record `defined_stores.reduced_product` and
+`reduced-stores.jsonl`. The standalone `klean-solve flow --reduced-product`
+command used by the BusyBox sweep reports `defined_stores` alongside the
+selector tiers. Store and selector certificates are audited independently.
+
 ### What the conditional Flow count means
 
 The two proofs establish the same `Flow.balance` contract. The counts

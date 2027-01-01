@@ -19,4 +19,6 @@ NOP trace preserves every compiler marker. The port trace transfers each
 hardware event and compiler marker under a typed device response premise.
 The CPUID trace requires a platform response refinement and proves that
 every completed repetition carries the hardware fence followed by the
-declared compiler barrier. AxiomGate audits all twelve results.
+declared compiler barrier. The faultable store proof checks that denying
+even one byte leaves virtual memory unchanged and prevents a completion
+marker. AxiomGate audits all thirteen results.

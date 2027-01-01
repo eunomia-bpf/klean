@@ -561,6 +561,42 @@ def alternative(site, text):
     raise Unsupported("alternative")
 
 
+def fault_move(site, record):
+    op, section, target, tag = record
+    labels = templates.branch_targets(site)
+    require(site["flags"] == ["sideeffect"] and len(labels) == 1 and target in labels)
+    fall, fixup = site["successors"]
+    require(fall != fixup)
+    mov = re.fullmatch(r"mov([bwlq])\s+\$([01])\s*,\s*\$([01])", op)
+    require(mov and mov[2] != mov[3])
+    suffix, load = mov[1], mov[2] == "1"
+    width = SIZES[suffix]
+    clobbers = site["clobbers"]
+    require(len(set(clobbers)) == len(clobbers))
+    require(set(clobbers) <= {"memory", "dirflag", "fpsr", "flags", "cc"})
+    reg = "q" if suffix == "b" else "r"
+    first = ("=" if load else "e" if width == 64 else "i") + reg
+    require(site["constraints"].split(",") ==
+            [first, "*m", "!i"] + ["~{" + c + "}" for c in clobbers])
+    args = templates.inputs(site)
+    require(re.fullmatch(r"ptr (?:nonnull )?elementtype\([^)]+\) %[-a-zA-Z$._0-9]+", args[1]))
+    if load:
+        require(site["signature"] == f"i{width}" and site.get("result"))
+    else:
+        require(site["signature"] == "void" and site.get("result") is None)
+        value = re.fullmatch(rf"i{width} (?:%[-a-zA-Z$._0-9]+|(-?\d+))", args[0])
+        require((value and (value[1] is None or -(1 << (width-1)) <= int(value[1]) < 1 << width))
+                or (width == 64 and re.fullmatch(r"ptr (?:null|%[-a-zA-Z$._0-9]+)", args[0])))
+    direction = "load" if load else "store"
+    size = "d" if suffix == "l" else suffix
+    mov = x86(site, op)
+    case = Case(mov.arch, mov.asm, f"⟨.{direction}, .{size}⟩", mov.post, kind="faultMove")
+    return [([case], dict(platform="faultMove", access=direction, width_bytes=width // 8,
+                          successors=[fall, fixup], fallthrough=fall, fixup=labels[target],
+                          section=section, tag=tag, permissions="external", recovery="external",
+                          compiler_barrier="memory" in clobbers))]
+
+
 def project(site, reason):
     """Return complete instruction paths and outstanding control obligations."""
     if (site["triple"].partition("-")[0] != "x86_64"
@@ -577,6 +613,8 @@ def project(site, reason):
             edge["device_spec"] = "external"
         return [([special], edge)]
     if site["callbr"] or site.get("successors"):
+        if record := templates.relative_fixup(text):
+            return fault_move(site, record)
         paths = templates.branch_paths(site, text)
         return [([transfer(op) for op in ops], dict(local_target=targets[0])
                  if isinstance(targets[0], int) else dict(successors=targets))
@@ -684,6 +722,7 @@ PRELUDE = """import Solver.Isa.Serialization
 import Klean.Isa.X86
 import Klean.Isa.Arm
 import Solver.Isa.Transfer
+import Solver.Isa.FaultMove
 import Solver.Isa.System
 import Klean.AxiomGate
 
@@ -775,6 +814,18 @@ theorem {name} : let t := X86.step {name}Instr (initial 0)
 
 
 def privilege_certificate(case, data, name):
+    if case.kind == "faultMove":
+        encoded = ", ".join(f"0x{b:02x}" for b in data)
+        return f"""
+open Solver.Isa.FaultMove in
+theorem {name}Effect : Effect {case.op} [{encoded}] :=
+  effect _ (by decide +kernel)
+open Solver.Isa.FaultMove in
+theorem {name} :
+    let op : Move := {case.op}
+    let t := X86.step op.instr (initial 0)
+    t.stopped = false ∧ t.rip = {len(data)} ∧ {case.post} := by decide +kernel
+"""
     if case.kind == "cpuid":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
         return f"""
@@ -869,7 +920,8 @@ theorem {name} :
 """
 
 
-MACHINE_LEMMAS = {"cpuid": "Solver.Isa.Serialization.cpuid_effect",
+MACHINE_LEMMAS = {"faultMove": "Solver.Isa.FaultMove.effect",
+                  "cpuid": "Solver.Isa.Serialization.cpuid_effect",
                   "saveFlags": "Solver.Isa.saveFlags_steps", "invlpg": "Solver.Isa.invalidate_step",
                   "swapgs": "Solver.Isa.swapgs_steps", "portIO": "Solver.Isa.port_effect"}
 

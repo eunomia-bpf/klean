@@ -203,6 +203,60 @@ class DischargeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             D.project(dict(rows[-1], operands=["i32 %v"]), "unsupported")
 
+    def test_fault_move_callbr(self):
+        metadata = (r'\0A.pushsection .fixups, \22aM\22, @progbits, 12\0A.balign 4'
+                    r'\0A.long (7b) - .\0A.long (${2:l}) - .\0A.long 17\0A.popsection')
+        rows = []
+        for suffix, width in zip("bwlq", (8, 16, 32, 64)):
+            reg = "q" if width == 8 else "r"
+            inp = ("e" if width == 64 else "i") + reg
+            for load in (True, False):
+                head = f"%x = callbr i{width}" if load else "callbr void"
+                body = "$1,$0" if load else "$0,$1"
+                cs = f"={reg},*m,!i" if load else f"{inp},*m,!i,~{{memory}}"
+                args = ("" if load else f"i{width} 0, ") + "ptr elementtype(i8) %p"
+                row, = extract(f'{head} asm sideeffect "7: mov{suffix} {body}{metadata}", '
+                               f'"{cs}"({args}) to label %ok [label %recover]')
+                rows.append(row)
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["platform_obligations"], {"faultMove": 8})
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            self.assertEqual(report["MissingBinaryBinding"], 8)
+            for i, row in enumerate(index):
+                edge, = row["cfg"]
+                self.assertEqual(edge["width_bytes"], 1 << (i // 2))
+                self.assertEqual(edge["access"], "store" if i % 2 else "load")
+                self.assertEqual(edge["compiler_barrier"], bool(i % 2))
+                self.assertEqual(edge["successors"], row["llvm_successors"])
+                self.assertEqual((edge["fallthrough"], edge["fixup"]), ("%ok", "%recover"))
+                self.assertEqual((edge["section"], edge["tag"]), (".fixups", 17))
+                self.assertEqual(edge["recovery"], "external")
+            (ops, _), = D.project(rows[0], "callbr")
+            bad = work / "WrongMove.lean"
+            bad.write_text(D.PRELUDE + D.certificate(ops[0], bytes.fromhex("880e"), "wrongMove"))
+            result = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("decide", result.stdout)
+
+        load, store = rows[-2:]
+        changes = [dict(successors=["%ok", "%ok"]), dict(successors=["%ok"]),
+                   dict(result=None), dict(signature="i32"), dict(clobbers=["memory"]),
+                   dict(constraints="=r,r,!i"), dict(operands=["ptr %p"]), dict(flags=[])]
+        for before, after in (("7b", "8b"), ("2:l", "1:l"), ("$1,$0", "$0,$1"),
+                              ("aM", "ax"), ("movq", "movl"), ("7:", "nop; 7:"),
+                              (".popsection", ".popsection; cli")):
+            changes.append(dict(text=load["text"].replace(before, after)))
+        for change in changes:
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                D.project(dict(load, **change), "callbr")
+        with self.assertRaises(ValueError):
+            D.project(dict(store, operands=["i32 0", store["operands"][1]]), "callbr")
+
     def test_barrier_requires_clobbers_only(self):
         barrier, = extract('call void asm sideeffect "", "~{memory},~{flags}"()')
         dependent, = extract('call void asm sideeffect "", "r,~{memory}"(i32 %v)')

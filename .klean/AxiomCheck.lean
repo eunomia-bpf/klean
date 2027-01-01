@@ -25,6 +25,7 @@ import Solver.Isa.JitRefinement
 import Solver.Isa.X86
 import Solver.Isa.Arm
 import Solver.Isa.Transfer
+import Solver.Isa.FaultMove
 import Solver.Isa.System
 import Solver.Isa.Refinement
 import Solver.Isa.Serialization
@@ -47,6 +48,14 @@ open Lean
     ``Solver.Machine.Arch.X86.swapgs_bases,
     ``Solver.Machine.Arch.X86.sti_shadow,
     ``Solver.Machine.Arch.X86.readBack,
+    ``Solver.Machine.Arch.X86.flags_if,
+    ``Solver.Isa.FaultMove.Move.checked,
+    ``Solver.Isa.FaultMove.simulation,
+    ``Solver.Isa.FaultMove.success,
+    ``Solver.Isa.FaultMove.denied,
+    ``Solver.Isa.FaultMove.precise,
+    ``Solver.Isa.FaultMove.resume,
+    ``Solver.Isa.FaultMove.effect,
     ``Solver.Machine.Arch.X86.pushfq_popfq_if,
     ``Solver.Machine.Arch.X86.saveFlags,
     ``Solver.Machine.Arch.X86.fault_frame,

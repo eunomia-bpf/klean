@@ -77,9 +77,9 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks both
 the general effect theorem and a concrete execution. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `7f9b649`.
-The 166 distinct certificates cover 20,987 local sites (95.10%).
-The remaining 1,082 sites include control-flow, ISA, privilege,
+The aggregate compares the same ordered 22,069 sites with `9a89ed2`.
+The 174 distinct certificates cover 21,087 local sites (95.55%).
+The remaining 982 sites include control-flow, ISA, privilege,
 interrupt and device gaps. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
@@ -105,13 +105,23 @@ from an existing proof requires separate evidence.
   and platform. Each instruction is checked separately. No proof of the
   patched layout or path composition is implied. Relative transfers use
   `llvm-mc` and `llvm-objcopy` for a resolved sample displacement.
-- `x86System` counts 1,814 local interface checks separately from x86lean.
+- `x86System` counts 2,039 local interface checks separately from x86lean.
   The IF/shadow projection has a conditional `Solver.Core` proof. The
   machine-specific frame premise remains open for this artifact. CR and
   MSR operations expose typed requests, successful register effects and
   refusal. Platform access, exception handling, address translation and
   concurrency remain external. Locked CMPXCHG16B checks the aligned
   sequential outcomes with explicit support and memory access conditions.
+- For 100 scalar MOV sites with a relative fixup record, the index
+  preserves both `callbr` successors, the section name and the record tag.
+  The 47 loads and 53 stores use eight canonical register encodings.
+  A successful transfer requires permission for every byte. If any byte
+  fails, page fault entry records a denied address in CR2 and saves the
+  instruction PC. The transfer leaves the virtual data bytes and RCX
+  unchanged. A handler-supplied return frame selects a retry or a fixup.
+  Only completion carries a requested compiler marker. The record's
+  interpretation, handler behavior, actual operand selection, physical
+  memory coherence, gate and permission results remain external.
 - The 125 long-mode CPUID sites read EAX and ECX and zero-extend four
   32-bit results. Every destination must be an output or a clobber.
   Two sites leave the subleaf in incoming ECX. Each response depends on

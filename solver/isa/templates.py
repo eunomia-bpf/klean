@@ -118,3 +118,26 @@ def branch_paths(site, text):
     if not any(ops for ops, _ in paths):
         raise ValueError("no control transfer")
     return paths
+
+
+def relative_fixup(text):
+    """Match one labelled instruction and a pair of relative references.
+
+    Keep the data section and tag for the consumer. Their meaning and
+    the handler's use of the record are separate platform obligations.
+    """
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if len(lines) != 7:
+        return None
+    code, section, align, origin, dest, tag, end = lines
+    insn = re.fullmatch(r"(\d+):\s*(mov[bwlq]\s+.+)", code)
+    table = re.fullmatch(r'\.pushsection\s+([\w.]+),\s*"aM",\s*@progbits,\s*12', section)
+    if not insn or not table or end != ".popsection":
+        return None
+    here = re.fullmatch(r"\.long\s+\((\d+)b\)\s*-\s*\.", origin)
+    target = re.fullmatch(r"\.long\s+\((\$\{\d+:l\})\)\s*-\s*\.", dest)
+    value = re.fullmatch(r"\.long\s+(\d+)", tag)
+    if (not re.fullmatch(r"\.balign\s+4", align) or not here or here[1] != insn[1]
+            or not target or not value or int(value[1]) >= 2**32):
+        return None
+    return insn[2], table[1], target[1], int(value[1])

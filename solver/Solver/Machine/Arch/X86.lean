@@ -72,6 +72,9 @@ def restore (a : State) (v : Val) : State :=
 
 def irqEnabled (a : State) : Bool := a.systemFlags[9]
 
+theorem flags_if (a : State) : (flags a)[9] = irqEnabled a := by
+  simp [flags, irqEnabled, bit, apply_ite (fun x : Val => x[9])]
+
 def deliverable (a : State) : Bool := irqEnabled a && !a.shadow
 
 def cli (a : State) : State :=

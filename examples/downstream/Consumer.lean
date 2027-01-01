@@ -62,6 +62,18 @@ theorem armNopTrace (p : Platform) (site : EnvSpec.Asm.Site)
   CpuRule.refine_steps (fun i c l d step =>
     (arm_effect site Klean.Isa.IsaDischarge.armNop i c l d step).1) h
 
+open Solver.Core Solver.Isa Solver.Isa.FaultMove Solver.Machine.Arch.X86 in
+theorem noPartialStore {p : Platform} (size : X86.Size) (probe : Probe)
+    (site : EnvSpec.Asm.Site) (i : CpuId) {s t : MachineState (platform p)}
+    (k : Fin size.bytes) (f : Fault)
+    (bad : probe i (s.cpus i).arch (s.cpus i).tlb .store (address (s.cpus i).arch k) = some f)
+    {l : Label} (h : (machine ⟨.store, size⟩ probe site i).step s l t) :
+    l ≠ marker site i ∧ ((t.cpus i).arch : State).isa.mem = ((s.cpus i).arch : State).isa.mem := by
+  have blocked : ¬Allowed ⟨.store, size⟩ probe i (s.cpus i) := fun ok =>
+    by cases (bad.symm.trans (ok k))
+  obtain ⟨_, mem, _, _, _, _, _, rfl, _⟩ := precise _ probe site i s blocked h
+  exact ⟨by unfold marker; split <;> simp, mem⟩
+
 open Solver.Core Solver.Isa Solver.Machine.Arch.X86 in
 theorem portTrace {p : Platform} (actual spec : MachineSemantics (platform p))
     (op : PortIO.Instruction) (site : EnvSpec.Asm.Site) (i : CpuId)
@@ -94,7 +106,7 @@ open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
-      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace] do
+      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``noPartialStore, ``armNopTrace, ``portTrace] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

@@ -1,13 +1,18 @@
 """Exercise linked replay on assembled ranges, including aliases and rejected stores."""
+from hashlib import sha256
 import json
 import os
 import struct
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 SOLVE = ROOT / ".lake/build/bin/klean-solve"
+sys.path.insert(0, str(ROOT / "solver/isa"))
+import linked as linked_sweep  # noqa: E402
+import pointers as pointer_replay  # noqa: E402
 
 
 def check_range_bounds(work):
@@ -393,6 +398,25 @@ def main():
         assert image[off:off+16] == pc * 2
         elf.write_bytes(image[:off] + bytes(8) + image[off+8:])
         rejected()
+        # Redirect one of the two equal words to another valid landing entry.
+        other = next(r for r in slots if "split_path" in r["symbols"])
+        word = int(other["pc"], 16).to_bytes(8, "little")
+        elf.write_bytes(image[:off+8] + word + image[off+16:])
+        rejected()
+        retarget = work / "retarget"
+        retarget.mkdir()
+        fresh = pointer_replay.replay(elf, retarget, linked_sweep.inventory(elf), rows,
+                                      sha256(elf.read_bytes()).hexdigest())
+        assert fresh["landing"] == pointers["landing"] and fresh["missed"] == pointers["missed"]
+        assert fresh["targets"] == pointers["targets"]
+        moved = [json.loads(line) for line in (retarget / "pointers.jsonl").read_text().splitlines()]
+
+        def binding(row):
+            return {k: row.get(k) for k in ("pc", "symbols", "bytes", "table", "symbol", "steps")}
+
+        assert [r["slot"] for r in moved] == [r["slot"] for r in slots]
+        assert binding(moved[0]) == binding(slots[0])
+        assert binding(moved[1]) == binding(other) != binding(slots[1])
 
         pointer = slots[0]
         shoff, = struct.unpack_from("<Q", image, 40)

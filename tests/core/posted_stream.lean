@@ -33,6 +33,21 @@ example : checkChunks ports 1 2 [255, 0] [[ready, sent 255], [busy, .tau]] = non
     checkChunks ports 1 2 [255] [[busy], [.tau]] = none ∧
     checkChunks ports 1 2 [255] [[ready]] = none := by decide +kernel
 
+-- Changing only the poll port or only the write port, with CPU, value, width
+-- and completion placement fixed, rejects a ready / write / completion split
+-- across chunks. A wrong poll port never readies the write; a wrong write
+-- port leaves the completion with no matching write.
+def badReady : Label := .vis (.portIn 1 17 1 5)
+def badSent (b : UInt64) : Label := .vis (.portOut 1 17 1 b)
+
+example : checkChunks ports 1 2 [255] [[ready], [sent 255], [.tau]] = some [] ∧
+    checkChunks ports 1 2 [255] [[badReady], [sent 255], [.tau]] = none ∧
+    checkChunks ports 1 2 [255] [[badReady], [], [sent 255], [.tau]] = none ∧
+    checkChunks ports 1 2 [255] [[ready], [badSent 255], [.tau]] = none ∧
+    checkChunks ports 1 2 [255] [[ready], [], [badSent 255], [.tau]] = none ∧
+    checkChunks ports 1 2 [255] [[badReady], [badSent 255], [.tau]] = none := by
+  decide +kernel
+
 def mapped : Config := ⟨.mmio 0x10000000f 0x200000010, 4⟩
 def rd : Label := .vis (.mmioRead 1 2 0x200000010 1 5)
 def wr (b : UInt64) : Label := .vis (.mmioWrite 1 2 0x10000000f 1 b)

@@ -28,13 +28,33 @@ SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv"
           "alloca", "phi", "freeze"}
 
 
+def lowered(fn):
+    """Accept pointer casts and checked arithmetic that the emitter models.
+
+    A cast can lose pointer provenance, so only properties that hold for every
+    register value may use this. A field read counts only on a checked pair.
+    """
+    pairs = {i["result"] for _, ins in fn["blocks"] for i in ins
+             if i["op"] == "call" and "checked" in i}
+
+    def accepts(ins):
+        if "pointer_bits" in ins:
+            return True
+        if ins["op"] == "call":
+            return "checked" in ins
+        return ins["op"] == "extractvalue" and "idx" in ins and ins["v"] in pairs
+
+    return accepts
+
+
 def read_only_candidate(fn):
     """Restrict search to operations with an explicit SSA emitter."""
     terms = {"ret", "br", "cbr", "switch", "unreachable"}
     blocks = fn["blocks"]
+    modelled = lowered(fn)
     return (bool(blocks) and blocks[0][0] == "entry" and
             all(ins and ins[-1]["op"] in terms and
-                all(i["op"] in SCALAR or intrinsic(i) for i in ins[:-1])
+                all(i["op"] in SCALAR or intrinsic(i) or modelled(i) for i in ins[:-1])
                 for _, ins in blocks))
 
 
@@ -47,8 +67,10 @@ def step_plan(fn, *, calls=False):
     """Propose longest-path budgets for scalar CFGs, optionally with returning calls."""
     body = SCALAR | {"store"} | ({"call"} if calls else set())
     graph, lengths = {}, {}
+    modelled = lowered(fn)
     for label, ins in fn["blocks"]:
-        if label in graph or not ins or any(i["op"] not in body and not intrinsic(i) for i in ins[:-1]):
+        if label in graph or not ins or any(
+                i["op"] not in body and not intrinsic(i) and not modelled(i) for i in ins[:-1]):
             return None
         last = ins[-1]
         op = last["op"]

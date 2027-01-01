@@ -363,6 +363,67 @@ theorem checked_quiescence (ports : Interrupt.Ports P)
       noPinned_step free (transfers _ _ _ step) (safe.2.2.2 l w step)⟩
   exact inv.2.2
 
+/-- All projections end at the same free. They place no restriction on
+the relative order of unrelated device and controller transitions. -/
+structure QuiescenceScript where
+  vector : Nat
+  device : DeviceId
+  register : PhysAddr
+  posted : List Memory.Posted.Effect
+  interrupts : List Interrupt.Signal
+  transfers : List Memory.TransferAction
+
+def QuiescenceScript.check (q : QuiescenceScript) : Bool :=
+  Interrupt.checkSignals q.interrupts && Memory.checkTransfers 0 q.transfers &&
+    Memory.Posted.check q.posted
+
+def QuiescenceScript.Binds (q : QuiescenceScript) (tr : Trace) : Prop :=
+  tr.filterMap (Interrupt.signal q.vector) = q.interrupts ∧
+  tr.filterMap (Memory.transferAction q.device) = q.transfers ∧
+  tr.filterMap (Memory.Posted.project q.device q.register) = q.posted
+
+/-- Quiescence is a boundary property. Subsequent activity is allowed
+provided it cannot touch the retired generation. -/
+def QuietRetirement {Q : Platform} (machine : MachineSemantics (Interrupt.platform Q))
+    (a : Accounting (Interrupt.platform Q) N)
+    (pending : MachineState (Interrupt.platform Q) → List Transfer)
+    (q : QuiescenceScript) (s : MachineState (Interrupt.platform Q)) (i : Fin N) : Prop :=
+  Interrupt.Quiescent s.irq q.vector ∧ (∀ tx ∈ pending s, tx.dev ≠ q.device) ∧
+  ∀ t, Reachable machine s t →
+    NoPinned a i q.device (pending t) ∧
+    a.cpu t i = 0 ∧ a.irq t i = 0 ∧ a.dma t i = 0 ∧
+    ∀ l u, machine.step t l u → ¬ a.access i l
+
+theorem QuiescenceScript.sound (q : QuiescenceScript) (ok : q.check = true)
+    (ports : Interrupt.Ports P) {machine : MachineSemantics (Interrupt.platform P)}
+    (a : Accounting (Interrupt.platform P) N)
+    (pending : MachineState (Interrupt.platform P) → List Transfer)
+    (emptyQ : MachineState (Interrupt.platform P) → Prop)
+    (residual : List Assumption) (holds : AllAssumptionsHold residual)
+    (implementation : AllAssumptionsHold residual → Link machine a ∧
+      Interrupt.Frame ports machine ∧ Memory.TransferFrame machine pending ∧
+      Memory.Posted.Frame machine emptyQ q.device q.register)
+    {start s tr} (initial : a.project start = init N) (nested : Interrupt.Nested start.irq)
+    (prior : Steps machine start tr s) (i : Fin N) (dead : a.slot s i = .freed)
+    (quiet : Interrupt.Quiescent start.irq q.vector)
+    (idle : ∀ tx ∈ pending start, tx.dev ≠ q.device) (binding : q.Binds tr) :
+    emptyQ s ∧ QuietRetirement machine a pending q s i := by
+  simp only [check, Bool.and_eq_true] at ok
+  obtain ⟨⟨irq, dma⟩, posted⟩ := ok
+  have irqs : Interrupt.checkQuiet q.vector tr = true := by
+    rwa [Interrupt.checkQuiet, binding.1]
+  have complete := Memory.checkTransfers_sound dma binding.2.1
+  obtain ⟨boundary, later⟩ := checked_quiescence ports a pending residual holds
+    (fun facts => ⟨(implementation facts).1, (implementation facts).2.1,
+      (implementation facts).2.2.1⟩)
+    initial nested prior i dead q.vector q.device quiet idle irqs complete
+  obtain ⟨link, _, transfers, io⟩ := implementation holds
+  refine ⟨Memory.Posted.check_sound io prior (by rwa [binding.2.2]),
+    boundary, Memory.checkDmaDrained_sound transfers prior idle complete, ?_⟩
+  rintro t ⟨trace, run⟩
+  exact ⟨later t ⟨trace, run⟩, driver_no_access_after_free a residual (fun _ => link)
+    holds initial ⟨_, prior.trans run⟩ i (retired_suffix a link run i dead)⟩
+
 end Klean.Lifecycle
 
 namespace Klean.Lifecycle.Drain

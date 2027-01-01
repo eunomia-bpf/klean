@@ -795,6 +795,37 @@ theorem quiescence_refinement {pairs : List (Fn × Fn)} (h : InterleavedRefineme
     initial nested (interleaved_trace h ctx prior) i dead v d quiet idle irqs dma
   exact ⟨boundary, fun t ⟨_, run⟩ => later t ⟨_, interleaved_trace h ctx run⟩⟩
 
+open Solver.Machine in
+/-- Specialize to checked hardware projections. The implementation must
+bind all three to the actual mixed run, including interrupted continuations. -/
+def ProjectedQuiescence (pairs : List (Fn × Fn)) (q : Lifecycle.QuiescenceScript) : Prop :=
+  ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext (Interrupt.platform Q))
+    (ports : Interrupt.Ports Q) (a : Lifecycle.Accounting (Interrupt.platform Q) N)
+    (pending : MachineState (Interrupt.platform Q) → List Transfer)
+    (emptyQ : MachineState (Interrupt.platform Q) → Prop)
+    (residual : List Assumption), AllAssumptionsHold residual →
+    (AllAssumptionsHold residual → Lifecycle.Link (interleave ctx pairs false) a ∧
+      Interrupt.Frame ports (interleave ctx pairs false) ∧
+      Memory.TransferFrame (interleave ctx pairs false) pending ∧
+      Memory.Posted.Frame (interleave ctx pairs false) emptyQ q.device q.register) →
+    ∀ {start s tr}, a.project start = Lifecycle.init N → Interrupt.Nested start.irq →
+      Steps (interleave ctx pairs true) start tr s →
+      ∀ (i : Fin N), a.slot s i = .freed → Interrupt.Quiescent start.irq q.vector →
+      (∀ tx ∈ pending start, tx.dev ≠ q.device) → q.Binds tr →
+      emptyQ s ∧ Lifecycle.QuietRetirement (interleave ctx pairs true) a pending q s i
+
+theorem projected_quiescence {pairs : List (Fn × Fn)} {q : Lifecycle.QuiescenceScript}
+    (h : InterleavedRefinement pairs) (ok : q.check = true) :
+    ProjectedQuiescence pairs q := by
+  intro Q N ctx ports a pending emptyQ residual holds old start s tr initial nested prior
+  apply q.sound ok ports a pending emptyQ residual holds _ initial nested prior
+  intro facts
+  obtain ⟨link, controller, transfers, io⟩ := old facts
+  exact ⟨interleaved_link h ctx a residual facts (fun _ => link),
+    fun u l w hs => controller u l w (h ctx hs),
+    fun u l w hs => transfers u l w (h ctx hs),
+    fun u l w hs => io u l w (h ctx hs)⟩
+
 open Lifecycle.Drain in
 /-- A checked removal script on each side suffices for both populations
 under the old implementation's shared registration and wait contract. -/

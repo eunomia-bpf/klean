@@ -12,3 +12,15 @@ protocol_pack = "transition.toml"
 [equiv.posted_io]
 write = ["writel", "0", "@control"]
 readback = ["readl", "@status"]
+
+# Projected events for one hypothetical execution through free.
+[equiv.quiescence]
+vector = 41
+device = 7
+register = 256
+interrupts = [
+    ["raise", 7], ["raise", 7], ["deliver", 0],
+    ["raise", 7], ["deliver", 1], ["resume", 0], ["resume", 1],
+]
+transfers = ["submit", "submit", "complete", "complete"]
+posted = ["write", "readback"]

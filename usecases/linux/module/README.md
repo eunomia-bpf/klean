@@ -148,15 +148,36 @@ and DMA observations separately and excludes overlapping accesses throughout
 the suffix. The command supplies neither a concrete trace nor the proof of
 the old implementation.
 
-A separate conditional check starts with a quiet interrupt vector and an
-idle device. Each raise counts until a return on that vector. Delivery
-moves a request into service. Coalesced raises may leave an overestimate.
-The DMA check balances submissions against completions on the same device.
-When both checks pass on a valid prefix, the vector is quiet at free and
-no outstanding transfer on that device can touch the retired generation
-at any later reachable state. Fresh interrupts and unrelated transfers
-remain possible. The implementation must supply the controller and
-transfer projections, including the physical byte pinned at submission.
+## Interrupts, transfers and posted writes at free
+
+The optional `[equiv.quiescence]` table in `livepatch.toml` supplies three
+projections of one execution prefix through free. The fixture uses a
+hypothetical trace. The CLI reports it as `quiescence_script`. All three
+projections must match that same prefix, including background steps and
+interrupted callbacks of either version.
+
+* For `vector`, retain each `["raise", source]`, `["deliver", cpu]` and
+  `["resume", cpu]` in order. A resume is the interrupt return on that CPU.
+  Two raises from a source known to be pending set one bit. Delivery hides
+  the source, so replay forgets which bits are certain and keeps an upper
+  bound on their count. This can reject a quiet trace. A second raise during
+  service may reach another CPU. Both handlers must return.
+* For `device`, record every DMA read and write as `submit` and each
+  completion as `complete` in `transfers`. A completion needs an outstanding
+  transfer. The implementation must prove transaction identity and the
+  physical address pinned at submission.
+* In `posted`, keep each MMIO write to that device and every port output
+  as `write`. Only a read of `register` on the selected device counts as
+  `readback`. The queue may start nonempty. The final operation must be a
+  readback. The separate `posted_io` check below projects calls from IR.
+
+Given an initially quiet vector, ordered service stacks, an idle device
+and the old implementation's lifecycle and hardware proofs, the vector
+is quiet and both queues are empty at free. On every reachable suffix,
+the retired generation has no readers, overlapping access or pinned
+transaction on that device. Fresh interrupts and unrelated DMA remain
+possible. Replay supplies local evidence only. Execution, the projection
+bindings, hardware contracts and binary binding remain open.
 
 Both inputs also replay the teardown Flow contract. The fixture requires
 removal of the proc entry before timer shutdown. Swapping these calls still

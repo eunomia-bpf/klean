@@ -128,6 +128,44 @@ def check_structural_cli(work, old, new):
     assert json.load(open(report))["status"] == "unproved"
 
 
+def check_quiescence(work, old, new):
+    """Keep both worlds identical in effect while mutating only hardware evidence."""
+    pack = os.path.join(work, "quiet.toml")
+    command = [os.path.join(ROOT, ".lake/build/bin/klean-solve"), "equiv", old, new, "--pack", pack]
+    double = [["raise", 7], ["raise", 7], ["deliver", 0], ["resume", 0]]
+
+    def replay(irq=double, dma=("submit", "complete"), posted=("write", "readback")):
+        with open(pack, "w") as out:
+            out.write('[equiv]\npairs = [["sum2", "sum2"]]\nflow_pack = "flow.toml"\n'
+                      '[equiv.quiescence]\nvector = 41\ndevice = 7\nregister = 256\n'
+                      f'interrupts = {json.dumps(irq)}\ntransfers = {json.dumps(dma)}\n'
+                      f'posted = {json.dumps(posted)}\n')
+        return subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
+
+    valid = replay()
+    assert valid.returncode == 0, valid.stderr
+    report = json.loads(valid.stdout)
+    assert report["quiescence_script"]["interrupts"] == double
+    assert report["coverage"]["ConditionallyMachineVerified"] == 0
+    assert report["coverage"]["ClosedForProperty"] == 0
+    # All these failures must come from the kernel replay.
+    for mutation in (
+            dict(irq=[["raise", 8], *double[1:]]),
+            dict(irq=double[:3] + [["raise", 7], ["resume", 0]]),
+            dict(irq=double[:3] + [["resume", 1]]),
+            dict(irq=double[:3] + [["raise", 7], ["deliver", 0], ["resume", 0], ["resume", 0]]),
+            dict(irq=[["deliver", 0], ["resume", 0]]),
+            dict(dma=["complete", "submit"]),
+            dict(dma=["submit"]),
+            dict(posted=["readback", "write"]),
+            dict(posted=[])):
+        bad = replay(**mutation)
+        assert bad.returncode and "is false" in bad.stderr, (mutation, bad.stderr)
+    for malformed in ([["raise", True]], [["deliver", -1]], [["unexpected", 0]]):
+        bad = replay(irq=malformed)
+        assert bad.returncode and "equivalence unproved" in bad.stderr, bad.stderr
+
+
 def main():
     work = sys.argv[1] if len(sys.argv) > 1 else "/tmp/klean-llvm-equiv"
     os.makedirs(work, exist_ok=True)
@@ -208,6 +246,7 @@ int main(void) {
         print("NATIVE MISMATCH", nat_vals)
         return 1
     check_structural_cli(work, ir_old, ir_new)
+    check_quiescence(work, ir_old, ir_new)
     print("equiv ok")
     return 0
 

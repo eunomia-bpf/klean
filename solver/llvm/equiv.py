@@ -15,6 +15,8 @@ The retirement certificate transfers a checked drain and an old implementation
 proof to mixed traces. With --retirement-pack, replay the supplied projection
 for every byte in a physical region and check handler exit across CPUs.
 The implementation and binding of the projection remain explicit premises.
+An optional [equiv.quiescence] table checks controller, transfer and posted
+I/O projections through the same free under an explicit trace binding.
 An optional [publication] section binds exact call operands in a paired
 straight-line callback to descriptor, outbound barrier and doorbell effects.
 An optional [handoff] table checks the ordering of writes and barriers
@@ -71,6 +73,41 @@ def publication_certificate(spec, pairs, index):
     return (f"theorem cert_{index} : Publication.Refinement [{', '.join(bodies)}] "
             f"{bodies[pos]} {{ {', '.join(rules)} }} :=\n"
             f"  Publication.refinement (by solve_by_elim only [{proofs}]) ({member}) rfl (by decide +kernel)\n")
+
+
+def quiescence_certificate(spec, index, simulation):
+    """Encode the projections as data. Lean checks all ordering and drain conditions."""
+    keys = {"vector", "device", "register", "interrupts", "transfers", "posted"}
+    if not isinstance(spec, dict) or set(spec) != keys:
+        raise ValueError("quiescence requires " + ", ".join(sorted(keys)))
+
+    def natural(value):
+        if type(value) is not int or value < 0:
+            raise ValueError("quiescence identifiers must be nonnegative integers")
+        return value
+
+    def actions(key, tags):
+        xs = spec[key]
+        if not isinstance(xs, list) or any(x not in tags for x in xs):
+            raise ValueError(f"invalid quiescence {key} projection")
+        return "[" + ", ".join("." + x for x in xs) + "]"
+
+    irq = []
+    if not isinstance(spec["interrupts"], list):
+        raise ValueError("expected a list of interrupt events")
+    for event in spec["interrupts"]:
+        if (not isinstance(event, list) or len(event) != 2 or
+                event[0] not in ("raise", "deliver", "resume")):
+            raise ValueError("expected [raise, source], [deliver, cpu] or [resume, cpu]")
+        irq.append(f".{event[0]} {natural(event[1])}")
+    transfers = actions("transfers", ("submit", "complete"))
+    posted = actions("posted", ("write", "readback"))
+    return (f"def shutdown : Klean.Lifecycle.QuiescenceScript := {{\n"
+            f"  vector := {natural(spec['vector'])}, device := {natural(spec['device'])}, "
+            f"register := {natural(spec['register'])},\n"
+            f"  interrupts := [{', '.join(irq)}], transfers := {transfers}, posted := {posted} }}\n"
+            f"theorem cert_{index} : ProjectedQuiescence pairedBodies shutdown :=\n"
+            f"  projected_quiescence cert_{simulation} (by decide +kernel)\n")
 
 
 def scalar(ty):
@@ -316,7 +353,7 @@ def main(argv=None):
         publication = spec.pop("publication", None)
         config = spec.get("equiv")
         if (set(spec) != {"equiv"} or not isinstance(config, dict) or
-                set(config) - {"pairs", "flow_pack", "protocol_pack", "posted_io"} or
+                set(config) - {"pairs", "flow_pack", "protocol_pack", "posted_io", "quiescence"} or
                 not isinstance(config.get("flow_pack"), str) or not config["flow_pack"]):
             raise ValueError("expected [equiv] with pairs and a flow_pack path")
         pairs = [[args.fn, args.fn]] if args.fn else config.get("pairs")
@@ -372,6 +409,9 @@ def main(argv=None):
             extra, region = retirement.certificate(args.retirement_pack, simulation, count)
             code += extra
             count += 1
+        if "quiescence" in config:
+            code += quiescence_certificate(config["quiescence"], count, simulation)
+            count += 1
         cache.run_lean(code, count, cache.MEMORY_MIB)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as err:
         print(f"equivalence unproved: {err}", file=sys.stderr)
@@ -395,6 +435,10 @@ def main(argv=None):
         report["obligations"].extend(["initially empty handler stacks and region queues",
                                       "projected prefix binding through free and controller steps",
                                       "physical range bound to the same allocation generation"])
+    if "quiescence" in config:
+        report["quiescence_script"] = config["quiescence"]
+        report["obligations"].extend(["same execution prefix through free for all three projections",
+                                      "posted queue frame and readback register binding"])
     if worlds:
         if "posted_io" in config:
             report["posted_io"] = posted

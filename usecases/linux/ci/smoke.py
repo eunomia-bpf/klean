@@ -205,8 +205,10 @@ def check_safety(directory, extensive):
     assert pair["repeatable"] and not pair["unprojected_calls"]
     assert report["coverage"] == dict(Extracted=2, LocallyCertified=2,
                                       ConditionallyMachineVerified=0, ClosedForProperty=0)
-    assert report["publication"] == tomllib.loads(
-        (HERE / spec["relational_pack"]).read_text())["publication"]
+    manifest_data = tomllib.loads((HERE / spec["relational_pack"]).read_text())
+    assert report["publication"] == manifest_data["publication"]
+    assert report["quiescence_script"] == manifest_data["equiv"]["quiescence"]
+    assert "same execution prefix through free for all three projections" in report["obligations"]
     assert "device frame and unchanged descriptor until DMA read" in report["obligations"]
     for world in ("old", "new"):
         result = report["protocol"][world]

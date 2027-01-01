@@ -109,6 +109,7 @@ import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
 import Solver.EndToEnd.SerialTrace
 import Solver.Machine.Device.PolledReplay
+import Solver.Machine.Device.PolledIsolation
 import Solver.EndToEnd.TranslatedBlock
 import Solver.EndToEnd.SyscallEntry
 import Solver.EndToEnd.UserCopy
@@ -1325,6 +1326,15 @@ open Lean
     ``Solver.Machine.PolledOutput.replay_generated,
     ``Solver.Machine.PolledOutput.replay_iff,
     ``Solver.Machine.PolledOutput.replay_execute,
+    ``Solver.Machine.PolledOutput.data_ne_status,
+    ``Solver.Machine.PolledOutput.observe_eq_nil,
+    ``Solver.Machine.PolledOutput.output_pio_d,
+    ``Solver.Machine.PolledOutput.output_generated_other_cpu,
+    ``Solver.Machine.PolledOutput.observe_other_cpu,
+    ``Solver.Machine.PolledOutput.output_generated_other_mmio,
+    ``Solver.Machine.PolledOutput.observe_other_mmio,
+    ``Solver.Machine.PolledOutput.observe_pio_d,
+    ``Solver.Machine.PolledOutput.observe_pio_d_trace,
     ``Solver.Machine.SerialPort.valid_polled,
     ``Solver.Machine.SerialPort.trace_cons,
     ``Solver.Machine.SerialPort.observed,

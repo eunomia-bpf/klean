@@ -229,3 +229,15 @@ Run `python3 tests/summary/extrema.py` to check both signed and unsigned
 clamps. The signed byte caller needs a lower bound of 1 for division and
 an upper bound of 7 for shifting. The negative clamp returns words in
 [240, 252], representing signed values from -16 through -4.
+
+Run `python3 tests/summary/negative_max.py` to check signed maximum on a
+wholly negative span. A masked offset becomes [-8, -1] and the signed
+floor minus four clamps it to [-4, -1], encoded as [252, 255], which is
+the exact unsigned interval the replay table promises. The caller's shift
+count follows from that upper end, so a narrower post or a moved clamp is
+rejected. Across widths two through five the script also enumerates
+every signed span and constant, comparing the encoding with the signed
+result, and checks the sign boundary at byte and word widths. A signed
+maximum against a negative floor on a crossing span keeps the whole word
+because both halves exceed the floor; unsigned maximum over the same
+span clamps to the upper half.

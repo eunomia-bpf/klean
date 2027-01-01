@@ -1,4 +1,4 @@
-"""Replay write exclusion over complete function ranges in linked ELF64 files."""
+"""Replay write exclusion and entry-to-call stack frames in linked ELF64 files."""
 import argparse
 from collections import Counter, defaultdict
 from hashlib import sha256
@@ -38,6 +38,7 @@ def propose(elf, ranges, path):
         if proc.wait():
             raise ValueError("disassembly failed")
     proposals = {}
+    entries = {}
     with path.open("w") as out:
         for pc, size in sorted(ranges):
             end = pc + size
@@ -46,12 +47,15 @@ def propose(elf, ranges, path):
             while addr < end and (part := insns.get(addr)):
                 parts.append(part)
                 addr += len(part)
+                if part[0] == 0xe8 and addr <= end and pc not in entries:
+                    print("entry", pc, *map(len, parts), file=out)
+                    entries[pc] = parts.copy()
                 if part[0] in (0xc3, 0xe9, 0xeb):
                     break
             if addr == end and parts[-1][0] in (0xc3, 0xe9, 0xeb):
                 print(pc, *map(len, parts), file=out)
                 proposals[pc, size] = parts
-    return proposals
+    return proposals, entries
 
 
 def replay(elf, work):
@@ -60,20 +64,42 @@ def replay(elf, work):
     original = digest(elf)
     ranges = inventory(elf)
     spans = work / "spans.txt"
-    proposals = propose(elf, ranges, spans)
+    proposals, entries = propose(elf, ranges, spans)
     pending = len(ranges) - len(proposals)
     result = subprocess.check_output(["lake", "env", "lean", "--run", "solver/isa/Linked.lean",
                                       elf, spans], cwd=ROOT, text=True)
+    frames = []
+    names = defaultdict(set)
+    for (addr, _), aliases in ranges.items():
+        names[addr].update(aliases)
+    proposed = len(entries)
     rows = []
     counts = Counter()
     proof = work / "LinkedReplay.lean"
-    with proof.open("w") as out:
+    calls = work / "PrologueReplay.lean"
+    with proof.open("w") as out, calls.open("w") as stack:
+        print("import Solver.EndToEnd.Prologue\nimport Solver.AxiomGate", file=stack)
+        print("open Solver.EndToEnd.Prologue", file=stack)
         print("import Solver.EndToEnd.LinkedBlock\nimport Solver.AxiomGate", file=out)
         print("open Solver.EndToEnd.LinkedBlock", file=out)
         for line in result.splitlines():
-            pc, chunks = json.loads(line)
+            pc, chunks, *summary = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
+            if summary:
+                depth, target, resume = summary
+                if entries.pop(pc) != parts or resume != (pc + len(raw)) % (1 << 64):
+                    raise ValueError("call prefix differs from executable load bytes")
+                name = f"entry{len(frames)}"
+                print(f"theorem {name} : Receipt {pc} {list(raw)} {chunks} "
+                      f"{{ depth := {depth}, target := {target}, resume := {resume} }} := "
+                      "replay (by decide +kernel) (by decide +kernel)", file=stack)
+                print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                      'throwError "axiom audit failed"', file=stack)
+                frames.append(dict(pc=hex(pc), symbols=sorted(names[pc]), bytes=raw.hex(),
+                                   widths=list(map(len, parts)), depth=depth, target=hex(target),
+                                   resume=hex(resume), theorem=name, residual=[]))
+                continue
             key = pc, len(raw)
             if proposals.pop(key) != parts:
                 raise ValueError("disassembly disagrees with executable load bytes")
@@ -91,11 +117,22 @@ def replay(elf, work):
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[]))
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
+    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", calls], cwd=ROOT, check=True)
     if digest(elf) != original:
         raise ValueError("ELF changed during replay")
     receipts = work / "linked.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
-    report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+    ledger = work / "prologues.jsonl"
+    ledger.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in frames))
+    prologues = dict(receipts_sha256=digest(ledger), proof_sha256=digest(calls),
+                     property="Stack frame and saved continuation through first direct call",
+                     unit="distinct nonempty STT_FUNC entry address",
+                     with_stack_setup=sum(row["depth"] > 8 for row in frames),
+                     open_entries=dict(no_proposal=len(names) - proposed, rejected=len(entries)),
+                     tiers=dict(Extracted=len(names), LocallyCertified=len(frames),
+                                ConditionallyMachineVerified=len(frames), ClosedForProperty=len(frames)))
+    report = dict(prologues=prologues, elf_sha256=original, receipts_sha256=digest(receipts),
+                  proof_sha256=digest(proof),
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),

@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedBlock
+import Solver.EndToEnd.Prologue
 import Lean
 
 /-! Search over proposed instruction boundaries in fixed-address executables.
@@ -16,7 +16,7 @@ private def candidate (img : Image) (pc : Nat) (widths : List Nat) : Option Bloc
     chunks := ((rest.take w).map UInt8.toBitVec) :: chunks
     rest := rest.drop w
   let xs := chunks.reverse
-  guard (rest.isEmpty && accept pc xs)
+  guard rest.isEmpty
   return xs
 
 def main (args : List String) : IO Unit := do
@@ -27,7 +27,16 @@ def main (args : List String) : IO Unit := do
   let some img := parse file false | throw (IO.userError "invalid ELF64 load map")
   let input ← IO.FS.lines spans
   for line in input do
-    let some (pc :: widths) := (line.splitOn " ").mapM String.toNat?
+    let fields := line.splitOn " "
+    let frame := fields.head? == some "entry"
+    let some (pc :: widths) := (if frame then fields.drop 1 else fields).mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
-      IO.println (Lean.toJson (pc, xs.map (List.map BitVec.toNat))).compress
+      let chunks := xs.map (List.map BitVec.toNat)
+      if frame then
+        if let some r := Solver.EndToEnd.Prologue.scan (BitVec.ofNat 64 pc) xs then
+          if Solver.EndToEnd.Prologue.accept pc xs r then
+            IO.println (Lean.Json.arr #[Lean.toJson pc, Lean.toJson chunks, Lean.toJson r.depth,
+              Lean.toJson r.target.toNat, Lean.toJson r.resume.toNat]).compress
+      else if accept pc xs then
+        IO.println (Lean.toJson (pc, chunks)).compress

@@ -7,9 +7,9 @@ the minimal bootable build below. The function checks use `1327b9f`.
 The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`. The linked row counts distinct
-address ranges in the final executable. Its denominator differs from the
-SSA and inline assembly inventories.
+function on `Klean.Llvm.Effect.Hardware.machine`. The linked checks count distinct
+ranges or entry addresses in the executable. Their denominators differ
+from the SSA and inline assembly inventories.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
@@ -21,6 +21,7 @@ SSA and inline assembly inventories.
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Stack frame through first direct call](../solver/Solver/EndToEnd/Prologue.lean), linked x86-64 entries | 16,435 | 2,864 | 2,864 | 2,864 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -76,6 +77,28 @@ no implied contract. This sequential result covers neither concurrent
 interference nor translation, runtime patching, boot reachability,
 successful return or source correspondence. No SSA or inline site
 receives credit from a matching name.
+
+### Stack frames from linked function entries
+
+On the same image, 8,694 of 16,435 entry addresses had a proposed
+prefix ending at a direct call. Lean rejected 5,830 and closed **2,864**.
+Of those, 2,460 save registers or reserve space before the call.
+The rest use only the eight-byte return slot. LLVM disassembly agreed
+on all 21,943 instruction spans, frame depths, targets and continuations.
+
+For any initial stack pointer with enough room for the computed frame
+and no overlap between that frame and the prefix, `Prologue.replay`
+proves that every step preserves all bytes outside the frame. It checks
+that such a placement exists. Execution reaches the decoded target with
+the exact stack depth and the continuation readable at the new stack
+pointer. The simulation replays the same steps with fixed instructions.
+Loads may alias earlier saves. Every fetch sees the current store.
+
+The contract ends at callee entry. It makes no claim about callee
+execution, the eventual return, stack permissions, translation, runtime
+patches or interference. It uses the same sequential byte store and ELF
+provenance as the range check. Neither SSA nor inline sites receive
+credit from these entry proofs.
 
 ### Defined branch and switch selectors
 
@@ -383,7 +406,7 @@ python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUI
 ```
 
 When `$BUILD/vmlinux` exists the sweep includes `linked` in its report.
-To replay just the linked property after building, use a fresh directory.
+To replay just the linked properties after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
@@ -392,7 +415,11 @@ flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$W
 `linked.jsonl` records addresses, symbol aliases, widths, bytes, exit
 kinds and theorem names. Its SHA-256 is
 `9097df63b31d5016536946c1181b03e9a74365056f53cdd1383ff75ba6464fda`.
-`summary.json` also records the digest of `LinkedReplay.lean`.
+`summary.json` also records the digests of `LinkedReplay.lean` and
+`PrologueReplay.lean`. See `linked.prologues.tiers` in the sweep report
+for entry counts. The `prologues.jsonl` ledger includes stack depth,
+target and return address. Its SHA-256 is
+`dc30ef50b2ad09e3f47da5508e2682ef49505bb1f49492fee06d26f24c4f913d`.
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass
 `--pack usecases/linux/packs/resources.toml` for a separate resource

@@ -235,6 +235,14 @@ private theorem get_write (base i : Nat) (fs : List Fix) (d : Array UInt8) (h : 
       simp only [touched] at others
       simp [touched, eq, others]
 
+private theorem byteArray_getElem?_eq (b : ByteArray) (i : Nat) : b[i]? = b.data[i]? := by
+  by_cases h : i < b.size
+  · have h' : i < b.data.size := h
+    simp [h, h']
+    rfl
+  · have h' : ¬ i < b.data.size := h
+    simp [h, h']
+
 def patchSegment (fs : List Fix) (g : Segment) : Segment :=
   { g with data := ⟨fs.foldl (write g.base) g.data.data⟩ }
 
@@ -290,7 +298,7 @@ private theorem segment_byte {img : Image} {fs : List Fix} (ok : admissible img 
   · have eq := get_write g.base (a - g.base) fs g.data.data small sep
       (fun f mf b hit => (owner f mf b (back ▸ hit)).1)
     rw [back] at eq
-    simp only [Segment.byte, patchSegment]
+    simp only [Segment.byte, patchSegment, byteArray_getElem?_eq]
     rw [eq]
     cases touched fs a <;> simp
   · have none : touched fs a = none :=
@@ -303,7 +311,7 @@ private theorem segment_byte {img : Image} {fs : List Fix} (ok : admissible img 
           omega
     have size := size_write g.base fs g.data.data
     have out : ¬ a - g.base < (fs.foldl (write g.base) g.data.data).size := by omega
-    simp only [Segment.byte, patchSegment, none, Option.getD_none]
+    simp only [Segment.byte, patchSegment, none, Option.getD_none, byteArray_getElem?_eq]
     rw [Array.getElem?_eq_none (by omega), Array.getElem?_eq_none (by omega)]
 
 private theorem find_patch (img : Image) (fs : List Fix) (a : Nat) :

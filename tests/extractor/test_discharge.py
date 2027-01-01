@@ -754,14 +754,19 @@ record reg=$0, kind=3
   %e = call i64 asm sideeffect "rdgsbase $0", "=r"()
   call void asm sideeffect "wrfsbase $0", "r,~{memory}"(i64 %d)
   call void asm sideeffect "wrgsbase $0", "r,~{memory}"(i64 %e)
-  %f = call i64 asm sideeffect "str $0", "=r"()""")
-        sync, xcr, random, _, base, _, write, _, task = rows
+  %f = call i64 asm sideeffect "str $0", "=r"()
+  %g = call i64 asm sideeffect "movl %es,${0:k}", "=r"()
+  %h = call i64 asm sideeffect "movl %ds,${0:k}", "=r"()
+  %i = call i64 asm sideeffect "movl %fs,${0:k}", "=r"()
+  %j = call i64 asm sideeffect "movl %gs,${0:k}", "=r"()""")
+        sync, xcr, random, _, base, _, write, _, task, segment = rows[:10]
         bad = [dict(sync, text=".byte 0xf, 0x1, 0xe9"), dict(sync, flags=[]),
                dict(xcr, constraints="={ax},={dx},{si}"), dict(xcr, operands=["ptr %p"]),
                dict(random, constraints="=r,={@ccc}"), dict(random, signature="{ i8, i32 }"),
                dict(base, text="rdfsbase $0; nop"), dict(base, signature="i32"),
                dict(write, operands=["i32 %v"]), dict(task, constraints="=m"),
-               dict(task, triple="i386-unknown-linux-code16")]
+               dict(task, triple="i386-unknown-linux-code16"),
+               dict(segment, text="movl $0,%es"), dict(segment, constraints="=m")]
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp)
             with (work / "map").open("w+") as mapping:
@@ -774,8 +779,30 @@ record reg=$0, kind=3
         self.assertEqual([report["instructions"][row["instruction"]]["bytes"]
                           for row in index[:len(rows)]],
                          ["0f01e8", "0f01d0", "480fc7f1", "480fc7f9", "f3480faec1",
-                          "f3480faec9", "f3480faed1", "f3480faed9", "480f00c9"])
+                          "f3480faec9", "f3480faed1", "f3480faed9", "480f00c9",
+                          "8cc1", "8cd9", "8ce1", "8ce9"])
         self.assertEqual(index[0]["cfg"][0]["order"], "hwFence")
+
+    def test_string_moves(self):
+        rows = extract("\n".join(
+            f"""  %{s} = call {{ ptr, ptr }} asm sideeffect "movs{s}", "=&{{di}},=&{{si}},0,1,~{{memory}},~{{dirflag}},~{{fpsr}},~{{flags}}"(ptr %p, ptr %p)"""
+            for s in "bwlq"))
+        byte = rows[0]
+        bad = [dict(byte, text="movsb; movsb"), dict(byte, flags=[]),
+               dict(byte, constraints=byte["constraints"].replace("=&{di}", "=&r")),
+               dict(byte, constraints=byte["constraints"].replace(",~{memory}", ""),
+                    clobbers=["dirflag", "fpsr", "flags"]),
+               dict(byte, operands=["ptr %p", "i64 0"])]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows + bad), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+        self.assertEqual(report["counts"]["x86lean"], len(rows))
+        self.assertEqual(report["counts"]["PrivAsmTCB"], len(bad))
+        self.assertEqual([report["instructions"][row["instruction"]]["bytes"]
+                          for row in index[:len(rows)]], ["a4", "66a5", "a5", "48a5"])
 
     def test_syscall_number(self):
         a, b = extract("""%a = call i64 asm sideeffect "syscall", "={ax},{ax},{di},~{rcx},~{r11}"(i64 1, ptr %p)

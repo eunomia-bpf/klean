@@ -2,6 +2,7 @@ import Solver.Lifecycle.Reception
 import Solver.Llvm.Semantics
 import Solver.Core
 import Solver.Lifecycle.Snapshot
+import Solver.Lifecycle.Cutover
 import Solver.Flow
 
 /-!
@@ -1194,6 +1195,98 @@ theorem snapshot_refinement {pairs : List (Fn × Fn)} {m r vectors vs script}
   · exact fun facts => interleaved_hardware h ctx facts old
   · intro v selected
     simpa using List.all_eq_true.mp subset v selected
+
+namespace Cutover
+open Solver.Machine Lifecycle.Cutover
+
+/-- Keep scheduling, continuations and background effects intact, but
+dispatch every selected instruction to the replacement body. -/
+def replacement (view : Stmt → Stmt) (ctx : InstructionContext P) (pairs : List (Fn × Fn)) : MachineSemantics P :=
+  interleaveWith view { ctx with patched := fun _ _ => true } pairs true
+
+def Covers (ctx : InstructionContext P) (cpus : List CpuId) : Prop :=
+  ∀ s c pair block pc r, ctx.current s c pair block pc r → c ∈ cpus
+
+variable {ctx : InstructionContext P} {cpus : List CpuId} {pairs : List (Fn × Fn)}
+
+def Switched (ctx : InstructionContext P) (cpus : List CpuId) (s : MachineState P) : Prop :=
+  ∀ c ∈ cpus, ctx.patched s c = true
+
+theorem step_iff (covered : Covers ctx cpus) {s l t} (ready : Switched ctx cpus s) :
+    (interleaveWith view ctx pairs true).step s l t ↔ (replacement view ctx pairs).step s l t := by
+  constructor <;> intro step <;>
+    rcases step with bg | ⟨c, p, block, pc, r, member, current, effect⟩
+  all_goals first | exact .inl bg | refine .inr ⟨c, p, block, pc, r, member, current, ?_⟩
+  all_goals simpa only [ready c (covered _ _ _ _ _ _ current)] using effect
+
+/-- Both directions preserve the exact intermediate machine states. A CPU
+may be resuming a suspended instruction at the time of dispatch. -/
+theorem suffix_iff (covered : Covers ctx cpus)
+    (sticky : ∀ s l t, (interleaveWith view ctx pairs true).step s l t →
+      Switched ctx cpus s → Switched ctx cpus t)
+    {s tr t} (ready : Switched ctx cpus s) :
+    Steps (interleaveWith view ctx pairs true) s tr t ↔ Steps (replacement view ctx pairs) s tr t := by
+  constructor
+  · intro run
+    induction run with
+    | refl => exact .refl _
+    | step first _ ih =>
+      exact .step ((step_iff (view := view) covered ready).mp first) (ih (sticky _ _ _ first ready))
+  · intro run
+    induction run with
+    | refl => exact .refl _
+    | step first _ ih =>
+      have mixed := (step_iff (view := view) covered ready).mpr first
+      exact .step mixed (ih (sticky _ _ _ mixed ready))
+
+/-- A single mixed prefix covers every participating CPU. The old
+implementation discharges neither dispatch coverage nor the meaning
+of a checkpoint by structural equality alone. -/
+def Refinement (pairs : List (Fn × Fn)) (m : Memory.MemoryModel)
+    (name : String) (cpus : List CpuId) (script : Trace)
+    (view : Stmt → Stmt := id) : Prop :=
+  ∀ {Q : Platform} {N : Nat} (ctx : InstructionContext (System Q m))
+    (ports : Interrupt.Ports (Memory.platform Q m)) (a : Lifecycle.Accounting (System Q m) N)
+    (residual : List Assumption), AllAssumptionsHold residual →
+    (AllAssumptionsHold residual → Covers ctx cpus ∧
+      Implementation (interleaveWith view ctx pairs false) ports a ctx.patched name) →
+    ∀ {start cut before}, a.project start = Lifecycle.init N →
+    (∀ c ∈ cpus, start.irq.inService c = []) →
+    (m ≠ .device → ∀ c ∈ cpus, start.memorySys.dirty c = []) →
+    Steps (interleaveWith view ctx pairs true) start before cut →
+    before.filter (relevant name) = script →
+    ∀ after t, (Steps (interleaveWith view ctx pairs true) cut after t ↔
+      Steps (replacement view ctx pairs) cut after t) ∧
+    (Steps (replacement view ctx pairs) cut after t →
+      Switched ctx cpus t ∧ ∀ i : Fin N, a.slot t i = .freed →
+      a.cpu t i = 0 ∧ a.irq t i = 0 ∧ a.dma t i = 0 ∧
+        ∀ l u, (replacement view ctx pairs).step t l u → ¬ a.access i l)
+
+theorem refinement {m : Memory.MemoryModel} {name : String} {script : Trace}
+    (sim : StepRefinement view pairs) (ok : check m name cpus script = true) :
+    Refinement pairs m name cpus script view := by
+  intro Q N context ports a residual holds old start cut before initial idle off run binding after t
+  obtain ⟨covered, impl⟩ := old holds
+  have prior := interleaved_trace sim context run
+  have ready := check_sound impl ok prior binding idle off
+  have sticky : ∀ s l u, (interleaveWith view context pairs true).step s l u →
+      Switched context cpus s → Switched context cpus u :=
+    fun s l u step active c hc => impl.persist s l u (sim context step) c (active c hc)
+  have eq := suffix_iff (tr := after) (t := t) covered sticky ready
+  refine ⟨eq, ?_⟩
+  intro replacementRun
+  have mixed := eq.mpr replacementRun
+  have active := Steps.invariant_induction (Inv := Switched context cpus)
+    (fun s l u h step => sticky s l u step h) mixed ready
+  refine ⟨active, ?_⟩
+  intro i dead
+  have safe := Lifecycle.driver_no_access_after_free a residual
+    (fun h => (old h).2.protocol) holds initial
+    ⟨_, prior.trans (interleaved_trace sim context mixed)⟩ i dead
+  exact ⟨safe.1, safe.2.1, safe.2.2.1, fun l u step =>
+    safe.2.2.2 l u (sim context ((step_iff (view := view) covered active).mpr step))⟩
+
+end Cutover
 
 open Klean.Flow
 

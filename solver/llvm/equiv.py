@@ -28,6 +28,8 @@ on every returning path of each paired callback, including loops. An exact
 readback pattern additionally requires a drain of the shared posted queue.
 An optional [reception] section checks inbound ordering at every selected
 load across mixed-version branches and loops in an interrupt handler.
+An optional [cutover] table checks a normal-path acknowledgement with
+drained local queues on each CPU before replacement-only dispatch.
 Generated proof input is ephemeral and every certificate passes AxiomGate.
 """
 
@@ -170,6 +172,39 @@ def quiescence_certificate(spec, index, simulation):
             f"  interrupts := [{', '.join(irq)}], transfers := {transfers}, posted := {posted} }}\n"
             f"theorem cert_{index} : ProjectedQuiescence (view := stmtView) pairedBodies shutdown :=\n"
             f"  projected_quiescence cert_{simulation} (by decide +kernel)\n")
+
+
+def cutover_certificate(spec, index, simulation):
+    """Replay each CPU's first acknowledgement in one ordered projection."""
+    if not isinstance(spec, dict) or set(spec) != {"profile", "cpus", "ack", "events"}:
+        raise ValueError("cutover requires profile, cpus, ack and events")
+    cpus, name, profile = spec["cpus"], spec["ack"], spec["profile"]
+    if (not isinstance(cpus, list) or not cpus or
+            any(type(c) is not int or c < 0 for c in cpus) or len(set(cpus)) != len(cpus)):
+        raise ValueError("expected distinct nonnegative cutover CPUs")
+    if not isinstance(name, str) or not re.fullmatch(extract.SYMBOL, name):
+        raise ValueError("expected a cutover acknowledgement symbol")
+    if profile not in ("device", "x86Tso", "sc", "sequential"):
+        raise ValueError("invalid cutover profile")
+    if profile == "sequential" and len(cpus) != 1:
+        raise ValueError("sequential cutover requires one CPU")
+    single = cpus[0] if profile == "sequential" else None
+    memory = f"(.sequential {single})" if single is not None else f".{profile}"
+    if not isinstance(spec["events"], list):
+        raise ValueError("expected a list of cutover events")
+    events = []
+    for row in spec["events"]:
+        if isinstance(row, list) and row and row[0] == "ack":
+            _, cpu = row
+            if retirement.natural(cpu) not in cpus:
+                raise ValueError("acknowledgement from an unlisted CPU")
+            events.append(f".vis (.externalReturn {cpu} {json.dumps(name)})")
+        else:
+            events.append(retirement.label(row, single))
+    return (f"def cutoverTrace : Solver.Core.Trace := [{', '.join(events)}]\n"
+            f"theorem cert_{index} : Cutover.Refinement (view := stmtView) pairedBodies {memory} "
+            f"{json.dumps(name)} {cpus} cutoverTrace :=\n"
+            f"  Cutover.refinement cert_{simulation} (by decide +kernel)\n")
 
 
 def scalar(ty):
@@ -458,6 +493,7 @@ def main(argv=None):
     args = ap.parse_args(argv)
     try:
         spec = tomllib.loads(args.pack.read_text())
+        cutover = spec.pop("cutover", None)
         handoff = spec.pop("handoff", None)
         io_specs = {key: spec.pop(key) for key in ("publication", "reception") if key in spec}
         config = spec.get("equiv")
@@ -530,6 +566,9 @@ def main(argv=None):
         if "quiescence" in config:
             code += quiescence_certificate(config["quiescence"], count, simulation)
             count += 1
+        if cutover is not None:
+            code += cutover_certificate(cutover, count, simulation)
+            count += 1
         cache.run_lean(code, count, cache.MEMORY_MIB)
     except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as err:
         print(f"equivalence unproved: {err}", file=sys.stderr)
@@ -578,6 +617,13 @@ def main(argv=None):
         report["mixed_reader_sources"] = sorted(drains["old"])
         report["reader_refinement"] = "conditional-on-old-shared-gate"
         report["obligations"].append("shared registration and synchronous drain")
+    if cutover is not None:
+        report["cutover"] = dict(cutover, property="conditional-replacement-only-suffix")
+        report["obligations"].extend(["one cutover trace with initially empty service stacks",
+                                      "all dispatch CPUs covered and acknowledgements persistent",
+                                      "normal-path acknowledgement implementation and queue projection"])
+        if cutover["profile"] != "device":
+            report["obligations"].append("inactive device queues clear at cutover trace entry")
     report.update(io_specs)
     if "reception" in io_specs:
         report["reception_paths"] = "mixed-block-prefixes-and-returns"

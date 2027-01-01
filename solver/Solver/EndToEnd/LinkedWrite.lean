@@ -58,7 +58,8 @@ def Prepared (x : Context p c) (v : Invocation) (r : Inputs) (lib : LinkedBlock.
   let a := (lib.cpus x.i).arch
   (cpu lib x.i).regs.get .rdi = v.fd ∧ count a = v.payload.length ∧
   buffer x.space (tlb lib x.i) lib.memory a = some v.payload ∧
-  r.read x.arch = (v.number, v.fd, (cpu lib x.i).regs.get .rsi, (cpu lib x.i).regs.get .rdx) ∧
+  r.read x.arch = (v.number, (cpu lib x.i).regs.get .rdi,
+    (cpu lib x.i).regs.get .rsi, (cpu lib x.i).regs.get .rdx) ∧
   buffer x.space (tlb x.s x.i) x.s.memory a = buffer x.space (tlb lib x.i) lib.memory a
 
 /-- User code tests the returned count and reaches the final stub. -/
@@ -90,6 +91,9 @@ def Certificate (client lib kernel : File) (img : Image.Image)
     (array : Symbol) (targets : List Symbol) (idx : Fin targets.length)
     (rows : List Binary.Import.Row) (row : Binary.Import.Row)
     (site : UserCopy.Site) (bias : Nat) (r : Inputs) (v : Invocation) (device : Config) : Prop :=
+  UserCopy.Receipt kernel site ∧
+  (∀ a, SyscallEntry.args (Binary.Stub.shuffle (v.output.moves bias) a) = r.read a) ∧
+  (∀ i d, observe device i d (trace device i d v.samples v.payload) = v.payload) ∧
   ∃ pi, Image.parse kernel.bytes true = some pi ∧
   ∀ (prior : X86.Mem) (order : List Binary.Import.Row), rows.Perm order →
     let m := install (LinkedPointer.store img prior) (BitVec.ofNat 64 bias) order
@@ -127,6 +131,7 @@ theorem linked {client lib kernel : File} {img : Image.Image}
       b.isa.regs.get .rax = v.exitNumber ∧ b.isa.regs.get .rdi = a.isa.regs.get .rdi)
     (valid : c.valid = true) (enough : v.payload.length ≤ v.samples.countP c.ready) :
     Certificate client lib kernel img array targets idx rows row site bias r v c := by
+  refine ⟨copy, abi, fun i d => complete c i d _ _ enough, ?_⟩
   obtain ⟨_, _, pi, _, parsed, verified⟩ := copy
   refine ⟨pi, parsed, ?_⟩
   intro prior order perm m app fn
@@ -139,13 +144,13 @@ theorem linked {client lib kernel : File} {img : Image.Image}
   refine ⟨dispatchPC, ((dispatch.1.2.2.2 prior).2 idx.val idx.isLt).2.1, fnPC,
     ⟨text, binding, out, last⟩, ?_⟩
   intro p x user start wrapper first second before atApp left atFn right pc prepared memory ready cont
-  obtain ⟨_, len, source, regs, preserved⟩ := prepared
+  obtain ⟨descriptor, len, source, regs, preserved⟩ := prepared
   have args := (abi x.arch).trans regs
   simp only [SyscallEntry.args, Prod.mk.injEq] at args
   obtain ⟨num, fd, addr, size⟩ := args
   have call : Call x.space (tlb x.s x.i) x.s.memory
       (Binary.Stub.shuffle (v.output.moves bias) x.arch) v.number v.fd v.payload := by
-    refine ⟨num, fd, ?_, ?_⟩
+    refine ⟨num, fd.trans descriptor, ?_, ?_⟩
     · rw [count, size]
       exact len
     · unfold buffer prefixBytes count

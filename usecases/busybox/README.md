@@ -255,3 +255,61 @@ Neither range count contributes to the entry union.
 Closure is relative to each row. No row establishes compiler equivalence,
 all dynamic relocations, musl contract discharge, Linux syscall handling
 and return, memory translation, interrupts, or a hardware output trace.
+
+## Full write and exit request
+
+Run the replay with the sweep's printed directory in `report`, the installed
+musl 1.2.5 shared object in `libc` and the unstripped Linux 7.4 image in
+`vmlinux`. The measured installation has the same digest as the build's
+`lib/libc.so`. This command requires GNU objdump and a host that permits
+`strace -i`. It uses the existing artifacts without rebuilding them.
+
+```sh
+python3 usecases/busybox/scripts/console.py \
+  --image "$targets/busybox/build/busybox" --libc "$libc" \
+  --ir "$report/ir" --vmlinux "$vmlinux" --work-dir "$targets"
+```
+
+The printed directory contains the original host trace, the generated
+`Console.lean` proof, the embedded kernel image and `console.json` with
+digests, proposed instruction boundaries, measurements and open premises.
+The host observed a 12-byte write to fd 1, `exit_group(0)` and status zero.
+The two resume addresses give a common proposed load bias. This run used the
+BusyBox and musl digests in [Measured build](#measured-build) and Linux
+7.4.0+ vmlinux SHA-256
+`b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Full polled output, caller-visible completion and zero-status exit request | 1 | 1 | 1 | 0 |
+
+The generated theorem applies `Solver.EndToEnd.LinkedWrite.linked` once.
+Lean checks the following facts for this invocation.
+
+- Slot 2 loads `echo_main` after installing the `write` import. That slot
+  and the biased address of musl's `write` are read in the same store.
+  This replay installs only that relocation.
+- The move sequence ending in `SYSCALL` in `__syscall_cp_asm` passes the
+  number, descriptor, address and length from RSI, RDX, RCX and R8.
+  The second fragment in `_Exit` requests syscall 231 and retains RDI.
+  Both sequences match bytes in the provider's executable mapping.
+- The kernel copy site lies in `_copy_from_user`. Its loaded REP MOVSB
+  and relative exception entry match the user-copy pack.
+- Joining the two command arguments with a space and appending a newline
+  yields the captured stdout. For the proposed twelve ready samples,
+  the 8250 port observation is exactly `hello world\n`. The replay uses
+  the synchronous data and status ports from `serial-ready.toml` and its
+  reset status 0x20 as both the ready mask and the proposed sample value.
+
+The machine result assumes the application reaches the installed function
+with that buffer, the library delivers its arguments and preserves the
+bytes, and the instruction and buffer mappings hold. The translated entry
+block, physical copy, synchronous device execution and SYSRET share RAM at
+their boundaries. The handler must connect the sites, route the bytes,
+restore the frame and report the copy count. Under those premises the
+caller reads all 12 bytes and receives 12 in RAX. Given a continuation
+that compares that count with the request and reaches the exit stub, the
+next trap carries status zero. Runtime loading, the intervening control
+paths, coherence of stack operands, actual device readiness, physical
+delivery and process termination remain open. The host trace supplies no
+evidence of UART traffic.

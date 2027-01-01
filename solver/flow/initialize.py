@@ -63,6 +63,24 @@ def project(fn, config, rules, teardown):
             raise ValueError(f"invalid conditional binding for {name}")
     blocks = dict(fn["blocks"])
     indices = {label: i for i, label in enumerate(blocks)}
+    # Reject reachable cycles before the path-specializing worklist runs:
+    # it has no visited set, so a loop would grow without bound.
+    state = {}
+    def visit(label):
+        state[label] = 1
+        term = blocks[label][-1]
+        targets = [term[k] for k in ("target", "t", "f", "default") if k in term]
+        targets.extend(dst for _, dst in term.get("cases", []))
+        for target in targets:
+            dest = target.lstrip("%")
+            if dest not in blocks:
+                continue
+            if state.get(dest) == 1:
+                raise ValueError("cyclic initialization CFG")
+            if state.get(dest, 0) == 0:
+                visit(dest)
+        state[label] = 2
+    visit(next(iter(blocks)))
     actions, contract = summary.project(fn, rules, set())
     if contract is not None or summary.obligation(fn, (actions, [[], []]))[0] == "unsupported":
         raise ValueError("unsupported initialization CFG")

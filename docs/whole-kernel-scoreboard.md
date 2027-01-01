@@ -41,6 +41,7 @@ inline assembly inventories.
 | [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
+| [Fair exit through a pointer slot under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked slots | 4,193 | 1,099 | 1,099 | 1,099 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
@@ -406,6 +407,16 @@ Across both paths, 960 slots lead to work beyond ENDBR64 and the transfer.
 The remaining 2,851 landing proofs give no credit for body execution.
 The 783 targets overlap the linked range inventory. The slot counts use
 the decoder at `169aee8`.
+
+For **1,099 slots at 784 targets**, Lean also checks a fair exit under
+interference. These are the slots whose graph is accepted and has only
+forward edges. Between selected instructions, other agents may change data,
+including the slot, and registers, while preserving RIP, liveness and every
+instruction window. The slot must name the destination when the transfer reads
+it, not afterwards. Every run that is weakly fair to the selected CPU takes the
+transfer leaving the range, and such a run exists. The claim does not say where
+a return goes. This measurement used the current decoder, which closes write
+exclusion for 1,121 slots on the same image.
 
 Candidate enumeration and alias names are external. A matching word may be data
 that no caller uses. The proof starts at the selected entry and covers

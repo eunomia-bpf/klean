@@ -363,6 +363,16 @@ def main():
         rejected_bound = subprocess.run(["lake", "env", "lean", forged], cwd=ROOT,
                                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         assert rejected_bound.returncode and "decide" in rejected_bound.stdout, rejected_bound.stdout
+        # Fair exit is counted for the forward graphs only, never for a back edge.
+        assert pointers["fair_exit"]["tiers"] == bound["tiers"]
+        assert [r["exit_index"] for r in slots if "exit_theorem" in r] == [0, 1, 2]
+        flags = "[true, true, true, false, false]"
+        assert flags in proof
+        forged = work / "WrongExit.lean"
+        forged.write_text(proof.replace(flags, "[true, true, true, true, false]"))
+        rejected_exit = subprocess.run(["lake", "env", "lean", forged], cwd=ROOT,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert rejected_exit.returncode and "is false" in rejected_exit.stdout, rejected_exit.stdout
         rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
         assert {tuple(row["symbols"]): row["exit"] for row in rows} == {
             ("alias_read", "read"): "return", ("transfer",): "direct_jump",

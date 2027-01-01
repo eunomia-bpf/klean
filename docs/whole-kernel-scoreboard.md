@@ -279,6 +279,22 @@ Function counts for different properties can overlap.
 | Other | 7,335 | 169 | 169 | 25 |
 | Total | 16,979 | 376 | 376 | 72 |
 
+#### Functions that make calls
+
+The hardware machine has no response for an external call, so the sweep
+skips these bodies and the table above gives them no credit.
+[Dispatch.verifiedReturning](../solver/Solver/EndToEnd/Dispatch.lean) proves
+the same property with a return step added for every direct or indirect call.
+The callee may leave shared state arbitrary and return any value. It cannot
+rebind its caller's SSA registers. A call that returns more than once, as
+`setjmp` does, is outside this model.
+
+A one-off replay over 708 LLVM files holding the same 16,979 functions
+proposed 1,354 functions with both calls and selectors. Lean accepted all of
+them, 196 with an empty residual list. Functions with inline assembly or
+checked arithmetic calls were not proposed. The sweep does not yet submit
+these proposals, so the tier counts above are unchanged.
+
 ### Write, progress and order contracts for emitted SSA
 
 For these four properties the sweep checks every source unit, symbol

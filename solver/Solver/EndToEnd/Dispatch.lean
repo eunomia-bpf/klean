@@ -4,7 +4,8 @@ import Solver.Llvm.Summary
 
 /-! Definite scalar registers at branch and switch dispatch. A certificate
 supplies sparse block entry sets. Every edge must establish the destination
-set, including back edges. Untracked results kill any older binding. -/
+set, including back edges. Untracked results, including those of calls, kill
+any older binding. -/
 namespace Solver.EndToEnd.Dispatch
 open Solver.Core Solver.Machine Klean.Llvm Klean.Llvm.Effect
 
@@ -36,7 +37,7 @@ def advance (reads : Bool) (xs : Names) (st : Stmt) : Names :=
   | some n => if produces xs reads st.body then n :: xs else xs.filter (· != n)
 
 def supported : Instr → Bool
-  | .call .. | .extram .. => false
+  | .extram .. => false
   | _ => true
 
 def holds (r : Rt) (xs : Names) : Prop :=
@@ -75,7 +76,7 @@ private theorem keep {name : Option String} {i : Instr} {m : String}
       | obtain ⟨_, _, step⟩ := step
       | split at step
       | simp only [Option.some.injEq, Option.bind_eq_some_iff] at step
-    all_goals exact bind _
+    all_goals first | rfl | exact bind _
 
 private theorem result {i : Instr} {n : String}
     (h : holds r xs) (ok : produces xs reads i = true)
@@ -210,6 +211,21 @@ private theorem continueBlock {f : Frame} {rest : List Stmt}
   · simp only [blockOK, body, List.all_cons, List.foldl_cons, Bool.and_eq_true] at ok
     exact Bool.and_eq_true_iff.mpr ⟨Bool.and_eq_true_iff.mpr ⟨ok.1.1.2, ok.1.2⟩, ok.2⟩
 
+/-- A call writes at most its own result register. Nothing is assumed about
+the returned value or about memory, so the result stays untracked. -/
+private theorem returned {f : Frame} {name : Option String} {a : Call} {rest : List Stmt}
+    (same : f.fn = fn) (h : holds f.rt xs) (ok : blockOK facts reads xs f.block = true)
+    (body : f.block.body = ⟨name, .call a⟩ :: rest)
+    (keeps : ∀ m, name ≠ some m → t.get m = f.rt.get m) :
+    inv fn facts reads (resume f rest t) := by
+  apply continueBlock same h ok body keeps
+  · intro n _ good
+    simp [produces] at good
+  · intro _ _ f' g n ty ptr a' rest' hx _ hb
+    cases hx
+    rw [body] at hb
+    cases hb
+
 private theorem jumps {term : Term} {dest : String} {ty : Ty}
     (step : finish r ty term = some (.jump dest)) : dest ∈ targets term ∨
       localTerm term = false := by
@@ -286,7 +302,7 @@ private theorem next_ok {f : Frame} (resolve : Resolve) (checked : check fn fact
         exact result h good load step
     · simp only [inside, Bool.false_eq_true, ↓reduceIte]
       obtain ⟨name, i⟩ := st
-      cases i <;> simp only [internal, supported, not_true_eq_false, Bool.false_eq_true] at inside valid
+      cases i <;> simp only [internal, supported, not_true_eq_false] at inside valid
       case load ty ptr a =>
         dsimp only
         cases ac : access resolve f.rt ty ptr with
@@ -314,6 +330,25 @@ private theorem next_ok {f : Frame} (resolve : Resolve) (checked : check fn fact
           try exact failed _
         rename_i pair x
         cases x <;> intro res <;> cases res <;> first | exact resumed | exact fun _ => trivial
+      case call a =>
+        have resumed (t : Rt) (keeps : ∀ m, name ≠ some m → t.get m = f.rt.get m) :
+            inv fn facts reads (resume f rest t) := returned same h ok body keeps
+        have bound (v : Scalar) : ∀ m, name ≠ some m →
+            (f.rt.bindResult name v).get m = f.rt.get m := by
+          intro m ne
+          cases name with
+          | none => rfl
+          | some n => exact other _ (fun e => ne (congrArg some e.symm))
+        dsimp only
+        cases a.callee <;> try exact failed _
+        intro res
+        cases res <;> dsimp only <;> intro _
+        case faulted => trivial
+        all_goals
+          split <;> first
+            | trivial
+            | exact resumed _ (fun _ _ => rfl)
+            | exact resumed _ (bound _)
 
 private theorem boundParam (ps : List (String × Ty)) (args : List Word)
     (len : ps.length = args.length) {n : String} (mem : n ∈ ps.map Prod.fst) :
@@ -465,6 +500,84 @@ theorem Verified.discharge {name : String} {rest : List Assumption} {goal : Prop
     (caller : AllAssumptionsHold
       (requiresContract (Hardware.machine p d b) init name (contract p d fn c) :: rest) → goal)
     (h : AllAssumptionsHold (residual p d b c init reads ++ rest)) : goal :=
+  dischargeWith caller (proof p d b c init start) h
+
+/-! ### Calls that return
+
+The hardware machine has no response for an external call, so execution stops
+there. The machine below adds a return from any direct or indirect call. The
+callee may leave memory, devices and other processors in any state and may
+return any value. It cannot rebind the SSA registers of its caller. -/
+
+/-- The selected CPU resumes after a call. `u` is the unconstrained state left
+by the callee, and `t` agrees with the caller away from the result register. -/
+inductive CallReturn (c : CpuId) :
+    Hardware.System p d → Label → Hardware.System p d → Prop where
+  | resume (s u : Hardware.System p d) (f : Frame) (name : Option String) (a : Call)
+      (rest : List Stmt) (t : Rt)
+      (pc : (s.cpus c).control = .running f)
+      (body : f.block.body = ⟨name, .call a⟩ :: rest)
+      (external : (scalarCall a).isSome = false)
+      (keeps : ∀ m, name ≠ some m → t.get m = f.rt.get m) :
+      CallReturn c s .tau (setControl u c (Effect.resume f rest t))
+
+def returning (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId) :
+    MachineSemantics (Target p d) :=
+  ⟨fun s l u => (Hardware.machine p d b).step s l u ∨ CallReturn c s l u⟩
+
+def returnResidual (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId)
+    (init : Hardware.System p d) (reads : Bool) : List Assumption :=
+  if reads then [requiresContract (returning p d b c) init "defined load results" (loads p d c)]
+  else []
+
+def VerifiedReturning (fn : Fn) (reads : Bool) : Prop :=
+  ∀ (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId)
+    (init : Hardware.System p d), entry fn (init.cpus c).control →
+    AllAssumptionsHold (returnResidual p d b c init reads) →
+    ContractSatisfied (returning p d b c) init (contract p d fn c)
+
+theorem verifiedReturning (checked : check fn facts reads = true) :
+    VerifiedReturning fn reads := by
+  intro p d b c init start ledger
+  refine ⟨start, fun _ _ _ _ _ => trivial, ?_, fun _ _ _ => trivial⟩
+  let M := returning p d b c
+  let proj := fun s : Hardware.System p d => (s.cpus c).control
+  let R : MachineSemantics (Target p d) :=
+    ⟨fun s l u => Reachable M init s ∧ M.step s l u⟩
+  have run := Reachable.invariant_induction (M := M) (init := init)
+    (Inv := fun s => Reachable M init s ∧ Reachable R init s)
+    ⟨.refl _, .refl _⟩ (fun _ _ _ h step => ⟨h.1.step step, h.2.step ⟨h.1, step⟩⟩)
+  intro s reached
+  apply dispatch (fn := fn) (facts := facts) (reads := reads)
+  refine View.frameLift_sound (M := R) (Inv := inv fn facts reads) proj
+    (fun x _ y => inv fn facts reads x → inv fn facts reads y) ?_
+    (initial start checked) (fun _ _ _ h step => step h) s (run s reached).2
+  intro a l u edge
+  rcases edge.2 with hw | ret
+  · rcases frame (c := c) (p := p) (d := d) (b := b) hw with eq | move
+    · exact .inl eq
+    right
+    intro h
+    apply move fn facts reads checked h
+    intro enabled
+    subst reads
+    have impl : ContractSatisfied M init (loads p d c) := ledger.1
+    exact impl.stepGuar a l u edge.1 edge.2 rfl
+  · right
+    intro h
+    cases ret with
+    | resume w f name a' rest t pc body external keeps =>
+      change inv fn facts reads (proj _) at h
+      simp only [proj, pc] at h
+      obtain ⟨same, xs, regs, ok⟩ := h
+      simpa [proj, setControl] using returned same regs ok body keeps
+
+theorem VerifiedReturning.discharge {name : String} {rest : List Assumption} {goal : Prop}
+    {init : Hardware.System p d} (proof : VerifiedReturning fn reads)
+    (start : entry fn (init.cpus c).control)
+    (caller : AllAssumptionsHold
+      (requiresContract (returning p d b c) init name (contract p d fn c) :: rest) → goal)
+    (h : AllAssumptionsHold (returnResidual p d b c init reads ++ rest)) : goal :=
   dischargeWith caller (proof p d b c init start) h
 
 end Solver.EndToEnd.Dispatch

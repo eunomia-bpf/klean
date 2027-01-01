@@ -462,6 +462,8 @@ open Lean
     ``Solver.Flow.Edge.verified,
     ``Solver.EndToEnd.Dispatch.verified,
     ``Solver.EndToEnd.Dispatch.Verified.discharge,
+    ``Solver.EndToEnd.Dispatch.verifiedReturning,
+    ``Solver.EndToEnd.Dispatch.VerifiedReturning.discharge,
     ``Solver.Core.View.product_sound,
     ``Solver.Core.dischargeAssumption,
     ``Solver.Core.contract_discharge_sound,

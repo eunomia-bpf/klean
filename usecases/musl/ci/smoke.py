@@ -9,7 +9,6 @@ import tempfile
 HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parents[2]))
-from solver.isa.elf_projection import copy_entries
 from usecases.musl.scripts.build import database
 from usecases.musl.scripts.sweep import rows, run, summarize_linked, summarize_scc
 
@@ -275,12 +274,16 @@ alternate:
 .data
 .quad choose
 """)
+    # A same-named scalar definition cannot earn a read-only pair for a copy.
+    snapshot = root / "copy-ir"
+    snapshot.mkdir()
+    (snapshot / "choose.ll").write_text("define i32 @choose() {\nentry:\n  ret i32 1\n}\n")
     image, report = root / "copies", root / "copies.json"
     solve = HERE.parents[2] / ".lake/build/bin/klean-solve"
 
     def replay(bias):
         subprocess.run([solve, "asm", "--linked", image, "--load-bias", str(bias),
-                        "--json", report], check=True)
+                        "--ssa-dir", snapshot, "--json", report], check=True)
         return json.loads(report.read_text())
 
     for mode, bias in [("-no-pie", 0), ("-shared", 0x400000)]:
@@ -294,15 +297,17 @@ alternate:
         assert dispatch["copy"]["target"] == forward["runtime_pc"] == forward["address"] + bias
         assert result["copy"]["forward"]["ClosedForProperty"] == 1
         assert result["copy"]["move"]["ClosedForProperty"] == 1
-        assert result["LinkedBinaryClosed"] == 2
+        assert result["LinkedBinaryClosed"] == 2 and result["paired_entries"] == 0
+        assert summarize_linked(report, root, image, [])["LinkedBinaryClosed"] == 2
         raw = image.read_bytes()
         if bias:
             original = report.read_bytes()
             assert replay(bias) == result and report.read_bytes() == original
             # The summary must not credit a move with an orphaned target.
             dispatch["copy"]["target"] += 1
+            report.write_text(json.dumps(result))
             try:
-                copy_entries(result, result["entries"])
+                summarize_linked(report, root, image, [])
             except ValueError as err:
                 assert "missing forward copy target" in str(err)
             else:

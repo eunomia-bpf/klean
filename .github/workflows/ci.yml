@@ -57,8 +57,10 @@ jobs:
       - name: Build klean
         run: |
           N=$(nproc); W=4; M=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max); if [ "$M" != "max" ] && [ "$M" -le 6442450944 ] 2>/dev/null; then W=2; fi; if [ "$N" -gt "$W" ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / W)) * W )); LAKE_JOBS=$W taskset -c "$B-$((B+W-1))" lake build; else LAKE_JOBS=$W lake build; fi
+      # Only main publishes the cache; pull requests restore it through restore-keys.
+      # A save per pull request commit uploads about 1.1 GB and evicts main's entry.
       - name: Save elan toolchain, Lake packages, and build artifacts
-        if: steps.lean-cache.outputs.cache-hit != 'true'
+        if: github.event_name == 'push' && steps.lean-cache.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@v4
         with:

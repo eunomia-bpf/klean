@@ -1305,20 +1305,24 @@ end MixedIO
 namespace Publication
 open Solver.Machine Memory.Publication
 
+abbrev Pattern := String × List Val
+
 /-- External effects are conditional on lowering the declared direct calls.
 Unrelated calls still require their own contracts and frame proofs. -/
 structure Rules where
-  write : String × List Val
-  barrier : String × List Val
-  notify : String × List Val
+  write : Pattern
+  barrier : Pattern
+  notify : Pattern
+  siblings : List Pattern := []
 
 def effect (r : Rules) (stmt : Stmt) : Option Memory.Publication.Action := do
   let .call call := stmt.body | none
   let .fn name := call.callee | return .conflict
   let actual := (name, call.args)
+  if actual == r.notify then return .notify
   if actual == r.write then return .write
   if actual == r.barrier then return .barrier
-  if actual == r.notify then return .notify
+  if r.siblings.contains actual then none
   if [r.write.1, r.barrier.1, r.notify.1].contains name then return .conflict
   none
 
@@ -1376,6 +1380,89 @@ theorem refinement {pairs : List (Fn × Fn)}
   intro valid
   exact ⟨interleaved_link h ctx a residual valid (fun hs => (old hs).1),
     fun s l t step => (old valid).2 s l t (h ctx step)⟩
+
+/-- One constant-size phase per field avoids enumerating combinations
+of ready and pending fields at joins. Only exact sibling calls are skipped. -/
+structure Descriptor where
+  writes : List Pattern
+  barrier : Pattern
+  notify : Pattern
+
+def Descriptor.focus (d : Descriptor) (x : Pattern) : Rules :=
+  ⟨x, d.barrier, d.notify, d.writes⟩
+
+def verifyDescriptor (pair : Fn × Fn) (d : Descriptor) (tables : List Table) : Bool :=
+  !d.writes.isEmpty && d.writes.length == tables.length &&
+    (d.writes.zip tables).all fun (x, t) => verify pair (d.focus x) t
+
+/-- Keep the actual mixed walk until the notification site is fixed.
+Different fields cannot use different predecessors to justify a doorbell. -/
+inductive Walk (pair : Fn × Fn) : String → List Stmt → Prop where
+  | entry : Walk pair "entry" []
+  | edge {lbl : String} {f : Fn} {b : Block} :
+      Walk pair lbl body → f ∈ [pair.1, pair.2] → blockAt f lbl = some b →
+      dst ∈ MixedIO.successors b.term → Walk pair dst (body ++ b.body)
+
+theorem Walk.project {body : List Stmt} (walk : Walk pair lbl body) (r : Rules) :
+    Path pair r lbl (body.filterMap (effect r)) := by
+  induction walk with
+  | entry => exact .entry
+  | edge _ side atBlock edge ih =>
+    rw [List.filterMap_append]
+    exact .edge ih side atBlock edge
+
+def Descriptor.script (d : Descriptor) (prefixBody : List Stmt) (x : Pattern) :=
+  prefixBody.filterMap (effect (d.focus x)) ++ [.notify]
+
+def Descriptor.isNotify (d : Descriptor) (stmt : Stmt) : Bool :=
+  match stmt.body with
+  | .call call => match call.callee with
+    | .fn name => (name, call.args) == d.notify
+    | _ => false
+  | _ => false
+
+private theorem Descriptor.notify_effect {d : Descriptor} {stmt : Stmt}
+    (hit : d.isNotify stmt = true) (x : Pattern) : effect (d.focus x) stmt = some .notify := by
+  unfold isNotify at hit
+  split at hit <;> try contradiction
+  split at hit <;> try contradiction
+  simp_all [effect, focus]
+
+def DescriptorRefinement (pairs : List (Fn × Fn)) (pair : Fn × Fn) (d : Descriptor)
+    (view : Stmt → Stmt := id) : Prop :=
+  d.writes ≠ [] ∧ pair ∈ pairs ∧ (∀ x ∈ d.writes, Safe pair (d.focus x)) ∧
+  ∀ {lbl body f b pre bell rest}, Walk pair lbl body → f ∈ [pair.1, pair.2] →
+    blockAt f lbl = some b → b.body = pre ++ bell :: rest →
+    d.isNotify bell = true →
+    ∀ {Q : Platform} {N : Nat}
+      (ctx : InstructionContext (Memory.platform (Interrupt.platform Q) .device))
+      (ports : Interrupt.Ports (Memory.platform Q .device))
+      (a : Lifecycle.Accounting (Memory.platform (Interrupt.platform Q) .device) N)
+      (target : Pattern → Target) (residual : List Assumption), AllAssumptionsHold residual →
+      (AllAssumptionsHold residual → Lifecycle.Link (interleaveWith view ctx pairs false) a ∧
+        ∀ x ∈ d.writes, Frame ports (interleaveWith view ctx pairs false) (target x)) →
+      Lifecycle.DescriptorSafe (interleaveWith view ctx pairs true) a d.writes target (d.script (body ++ pre))
+
+theorem descriptor_refinement {pairs : List (Fn × Fn)} {d : Descriptor} {tables : List Table}
+    (h : StepRefinement view pairs) (member : pair ∈ pairs)
+    (ok : verifyDescriptor pair d tables = true) : DescriptorRefinement pairs pair d view := by
+  simp only [verifyDescriptor, Bool.and_eq_true, Bool.not_eq_true',
+    beq_iff_eq, List.all_eq_true] at ok
+  have safe : ∀ x ∈ d.writes, Safe pair (d.focus x) := by
+    intro x hx
+    rw [← List.map_fst_zip (Nat.le_of_eq ok.1.2)] at hx
+    obtain ⟨⟨y, t⟩, mem, rfl⟩ := List.mem_map.mp hx
+    exact verify_sound (ok.2 _ mem)
+  refine ⟨by simpa using ok.1.1, member, safe, ?_⟩
+  intro lbl body f b pre bell rest walk side atBlock splitAt hit Q N ctx ports a target residual holds old
+  refine Lifecycle.descriptor_safe ports a residual holds ?_ ?_
+  · intro valid
+    exact ⟨interleaved_link h ctx a residual valid (fun hs => (old hs).1),
+      fun x hx s l t step => (old valid).2 x hx s l t (h ctx step)⟩
+  intro x hx
+  apply (safe x hx (walk.project _) side atBlock).2
+    ((body ++ pre).filterMap (effect (d.focus x))) (rest.filterMap (effect (d.focus x)))
+  simp [splitAt, List.filterMap_append, Descriptor.notify_effect hit x]
 
 end Publication
 

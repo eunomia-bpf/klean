@@ -247,6 +247,40 @@ theorem balanced_prefix {M : MachineSemantics (platform P)} (ports : Ports P)
     (ok : tr.foldlM (track cpu) [] = some []) : Suspensions M s cpu tr :=
   suspensions_of_tracked (fun run h => tracked_interval ports frame run cpu h) ok
 
+/-- Selected effects must run at the original interrupt depth. Nested
+handlers may run between them. Task identity requires a scheduler binding. -/
+def atBase (cpu : CpuId) (selected : Label → Bool) (stack : List Nat) (l : Label) :
+    Option (List Nat) :=
+  if selected l && !stack.isEmpty then none else track cpu stack l
+
+theorem atBase_sound {cpu : CpuId} {selected : Label → Bool} {tr : Trace}
+    {stack last : List Nat} (ok : tr.foldlM (atBase cpu selected) stack = some last) :
+    tr.foldlM (track cpu) stack = some last ∧
+    ∀ pre l post, tr = pre ++ l :: post → selected l = true →
+      pre.foldlM (track cpu) stack = some [] := by
+  induction tr generalizing stack with
+  | nil => simp_all
+  | cons e tr ih =>
+    have allowed : selected e = true → stack = [] := by
+      intro hit
+      cases stack <;> simp_all [List.foldlM_cons, atBase]
+    have same : atBase cpu selected stack e = track cpu stack e := by
+      cases h : selected e <;> simp [atBase, *]
+    rw [List.foldlM_cons, same] at ok
+    cases h : track cpu stack e with
+    | none => simp [h] at ok
+    | some next =>
+      obtain ⟨done, localEffect⟩ := ih (stack := next) (by simpa [h] using ok)
+      refine ⟨by simp [List.foldlM_cons, h, done], ?_⟩
+      intro pre l post splitAt hit
+      cases pre with
+      | nil =>
+        cases splitAt
+        simp [allowed hit]
+      | cons x xs =>
+        obtain ⟨rfl, rest⟩ := List.cons.inj splitAt
+        simpa [List.foldlM_cons, h] using localEffect xs l post rest hit
+
 /-- Each CPU's active handlers are strictly ordered, innermost first.
 A pending bit is not a frame, including when a vector is raised again. -/
 def Nested (q : Controller) : Prop :=

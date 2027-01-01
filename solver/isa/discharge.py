@@ -509,10 +509,37 @@ def debug_case(site, body):
     return Case("x86_64", f"movq %rcx, %dr{write[1]}", f"(.write .dr{write[1]})", kind="writeDR")
 
 
+def syscall_case(site):
+    """One tied accumulator, distinct fixed-register arguments and explicit clobbers."""
+    clobbers = site["clobbers"]
+    require({"rcx", "r11"} <= set(clobbers) <=
+            {"rcx", "r11", "memory", "cc", "dirflag", "fpsr", "flags"})
+    require(len(set(clobbers)) == len(clobbers))
+    require(site["signature"] == "i64" and site.get("result"))
+    args = site["operands"]
+    fields = site["constraints"].split(",")
+    inputs = fields[1:1 + len(args)]
+    require(fields[0] in ("={ax}", "={rax}") and inputs.count("0") == 1)
+    require(fields[1 + len(args):] == ["~{" + c + "}" for c in clobbers])
+    regs = set()
+    for constraint, value in zip(inputs, args, strict=True):
+        if constraint == "0":
+            require(value.startswith("i64 "))
+        else:
+            reg = re.fullmatch(r"\{(?:r?(bx|dx|si|di|bp)|(r(?:8|9|10|1[2-5])))\}", constraint)
+            require(reg and re.fullmatch(r"(?:i(?:8|16|32|64)|ptr) .+", value))
+            name = reg[1] or reg[2]
+            require(name not in regs)
+            regs.add(name)
+    return Case("x86_64", "syscall", ".enter", kind="syscall")
+
+
 def privilege_case(site, text):
     """Successful long-mode paths, with explicit register and clobber checks."""
     # An AT&T comment consumes the rest of its line. Never discard directives.
     body = re.sub(r"#[^\n]*", "", text).strip()
+    if body == "syscall":
+        return syscall_case(site)
     if status := msr_status_case(site, body):
         return status
     if debug := debug_case(site, body):
@@ -913,6 +940,10 @@ def project(site, reason):
     if not (site["callbr"] or site.get("successors")) and (special := privilege_case(site, text)):
         edge = dict(platform=special.kind, exception_delivery="external",
                     compiler_barrier="memory" in site["clobbers"])
+        if special.kind == "syscall":
+            edge.update(requires="EFER.SCE", register_binding="external", handler="external",
+                        return_path="external", continuation=site["index"] + 1,
+                        number_operand=site["constraints"].split(",").index("0") - 1)
         if special.kind in ("hlt", "stiHlt"):
             edge["wake"] = "external"
         if special.kind in ("rdpkru", "wrpkru"):
@@ -1153,6 +1184,7 @@ theorem {name} : let t := X86.step {name}Instr (initial 0)
 # Namespace and operation type for effects parameterized by a canonical
 # encoding. The kernel checks the bytes before instantiating each theorem.
 ENCODED_EFFECTS = {
+    "syscall": ("Solver.Isa.Syscall", "Direction"),
     "counter": ("Solver.Isa.Counter", "Code"),
     "msrStatus": ("Solver.Isa.MsrStatus", "Direction"),
     "readDR": ("Solver.Isa.Debug", "Solver.Machine.Arch.X86.Debug.Move"),

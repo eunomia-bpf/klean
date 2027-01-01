@@ -39,8 +39,7 @@ lake build klean
 ```
 
 Re-extracting C programs needs the proofcert exporter built as above plus
-`gcc`/`g++` and `python3`; generated `Klean/Testing/*{Src,Prog,Names}.lean`
-modules are committed.
+`gcc`/`g++` and `python3`; generated AST modules are ephemeral (never committed to Git, enforced by `scripts/check_generic_only.py`).
 
 ## Run the GitHub Action
 
@@ -49,7 +48,7 @@ with Elan on `PATH`, Cargo, GCC and Python 3. For example, a project in
 `lib/codec` can run this step.
 
 ```yaml
-- uses: eunomia-bpf/klean@main
+- uses: eunomia-bpf/leancc@main
   id: proofs
   with:
     working-directory: lib/codec
@@ -372,9 +371,35 @@ Each row also reports `contract_origin`: `proved` when the definition's own
 checked CFG discharged the exact declared entry/exit interface, otherwise
 `assumed`. A caller-side check never promotes another function's contract.
 
+## Vendored Permissive-License Foundations
+
+Under `solver/Solver/ThirdParty/`, Leancc integrates audited, zero-Mathlib,
+Lean `v4.35.0`-clean proof libraries (all preserving upstream copyright and SPDX
+headers):
+
+- **`Solver.ThirdParty.MoverLogic`** (MIT, `stephenfreund/MoverLogicLeanProof`):
+  mechanized Mover Logic for concurrency reduction and Rely-Guarantee reasoning.
+- **`Solver.ThirdParty.EDSL`** (Apache-2.0, `Irvinwop/eDieSeL`): C23 atomic
+  weak-memory model (happens-before, release sequences, order coherence, proved
+  reflection checker), x86-TSO word model, linearizability, kernel-checked ELF64
+  loader, 64-bit word math, and GNU C23/C++26 source semantics & VCG.
+
+## Patches
+
+Verified upstream bug fixes discovered during kernel and systems verification
+are maintained under [`patches/`](patches/README.md).
+
+## Contributing & Governance
+
+- Contribution guide & Apache-2.0 inbound=outbound license policy: [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- Repository engineering rules & architecture boundaries: [`AGENTS.md`](AGENTS.md)
+- Frozen project specs & decisions: [`STORY.md`](STORY.md), [`DESIGN.md`](DESIGN.md), [`DECISIONS.md`](DECISIONS.md)
+
 ## License
 
-Apache-2.0. See `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`.
+Apache License, Version 2.0. See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and
+[`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for full license texts and
+third-party attribution.
 
 ## BPF runtime models
 

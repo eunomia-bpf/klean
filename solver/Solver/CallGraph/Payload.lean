@@ -267,8 +267,8 @@ private theorem start (ok : checkPart g code part = true) (found : part.lookup i
     simp only [checkPart, Option.any_eq_true, Bool.and_eq_true, Option.isSome_iff_exists] at ok
     obtain ⟨r, _, ⟨_, blk, entry⟩, all⟩ := ok
     refine ⟨.running ⟨e.fn, blk, entryState e.fn args rt⟩, by simp [enter, entry],
-      atBlock ?_ rfl (List.mem_of_find?_eq_some entry) all⟩
-    intro x mem _
+      atBlock (.ofRegs ?_) rfl (List.mem_of_find?_eq_some entry) all⟩
+    intro x mem
     obtain ⟨_, _, rfl⟩ := List.mem_map.mp mem
     simp
 

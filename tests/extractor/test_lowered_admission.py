@@ -55,9 +55,29 @@ class LoweredAdmission(unittest.TestCase):
         self.assertEqual([sorted(plans) for _, _, plans in batch],
                          [["read_only", "step_bounds"], ["read_only", "step_bounds"],
                           ["returning_read_only", "returning_step_bounds"],
-                          ["returning_access_order", "returning_step_bounds"]])
+                          ["returning_access_order", "returning_defined_stores",
+                           "returning_step_bounds"]])
         with tempfile.NamedTemporaryFile() as guard:
             ssa.check(batch, guard)
+
+    def test_defined_stores_with_returning_calls(self):
+        kept = parse("""  call void @out()
+  store i32 %x, ptr %p, align 4
+  ret i64 0
+""")
+        plans = ssa.returning_plans(kept)
+        self.assertEqual(plans["returning_defined_stores"]["registers"], ["x"])
+        out = StringIO()
+        K.emit_lean_fn(out, kept)
+        definition = out.getvalue().partition("\ndef asmSites_")[0]
+        with tempfile.NamedTemporaryFile() as guard:
+            ssa.check([(dict(name=kept["name"]), definition, plans)], guard)
+        # The callee chooses its result, so a stored result gets no proposal.
+        forwarded = parse("""  %v = call i32 @status()
+  store i32 %v, ptr %p, align 4
+  ret i64 0
+""")
+        self.assertNotIn("returning_defined_stores", ssa.returning_plans(forwarded))
 
     def test_unmodelled_forms_stay_out(self):
         # A field of a pair returned by an ordinary call has no evaluator.

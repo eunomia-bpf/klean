@@ -141,15 +141,22 @@ theorem verified {addr bias rank : Nat} {bs : List UInt8}
     (ok : replay (addr + bias) bs rank = true) : Verified addr bias bs rank :=
   ⟨closed ok, fun _ _ _ valid span values => loaded values valid span (closed ok)⟩
 
-/-- Search is outside the proof. Stop at the first return and never
-cross the supplied extent to find one. -/
+/-- Search is outside the proof. Scan to a RET beyond all forward
+targets. The checked plan validates the boundaries again from the bytes. -/
 def discover (l : Layout) (pc extent : Nat) : Option (Nat × List UInt8) := do
   let mut pos := pc
+  let mut furthest := pc
   for i in [:extent] do
-    let (op, n) ← decode (← project l pos 15)
+    let (op, n) ← instruction (← project l pos 15)
     pos := pos + n
     guard (pos ≤ pc + extent)
-    if op.isNone then return (i+1, ← project l pc (pos - pc + 14))
+    if let some dst := op.bind (Action.target (BitVec.ofNat 64 pos)) then
+      guard (pos ≤ dst.toNat && dst.toNat < pc + extent)
+      furthest := max furthest dst.toNat
+    if op.isNone && furthest < pos then
+      let bytes ← project l pc (pos - pc + 14)
+      guard (Solver.Certificate.LinkedLeaf.check pc bytes (i+1))
+      return (i+1, bytes)
   none
 
 end Solver.Certificate.LinkedImage

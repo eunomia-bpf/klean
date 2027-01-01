@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -57,7 +58,7 @@ run_cmd do
   let mut count := 0
   for (addr, extent) in (ENTRIES : Array (Nat × Nat)) do
     let pc := addr + bias
-    let name := Name.mkSimple s!"cert_{count}"
+    let name := Name.mkSimple s!"linked_{addr}"
     let ident := mkIdent name
     if let some (rank, bs) := discover l pc extent then
       elabCommand (← `(theorem $ident : Solver.Certificate.LinkedImage.Verified
@@ -65,6 +66,7 @@ run_cmd do
         Solver.Certificate.LinkedImage.verified (by decide +kernel)))
       IO.println s!"leaf {addr} {rank} {bs}"
     else
+      if widths.isEmpty then continue
       let some (stack, g) := Solver.Certificate.LinkedFlow.discover l width pc extent widths.size
         | continue
       let rows := g.map fun ((a, ctx), bs) => (a, ctx, bs.map UInt8.toNat)
@@ -99,7 +101,19 @@ def boundaries(path):
     return base or 0, widths.decode("ascii")
 
 
-def replay(path, bias=0):
+def replay(path, bias=0, work=None, build=None, *, bounded=False):
+    # Keep the checked declarations only for this invocation. Pairing imports
+    # them instead of reducing the same machine path in every SSA shard.
+    if work is None:
+        return _replay(path, bias, None, bounded)
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        report = _replay(path, bias, directory, bounded)
+        pair(report, work, build, directory)
+        return report
+
+
+def _replay(path, bias, directory, bounded):
     path = path.resolve()
     digest = sha256(path.read_bytes()).hexdigest()
     rows = {pc: dict(address=pc, symbols=names, extent=size)
@@ -108,9 +122,17 @@ def replay(path, bias=0):
         raise ValueError("no defined .text functions")
     pcs = ", ".join(f"({pc}, {row['extent']})" for pc, row in rows.items())
     source = DRIVER.replace("BIAS", str(bias)).replace("ENTRIES", "#[" + pcs + "]")
-    base, widths = boundaries(path)
+    base, widths = (0, "") if bounded else boundaries(path)
     source = source.replace("BASE", str(base)).replace("WIDTHS", widths)
-    run = subprocess.run(["lake", "env", "lean", "-j2", "--stdin"], input=source, cwd=ROOT,
+    args = ["lake", "env", "lean", "-j2"]
+    if directory is not None:
+        module = directory / "LinkedReceipts.lean"
+        module.write_text(source)
+        args.extend(["-R", directory, "-o", module.with_suffix(".olean"), module])
+        source = None
+    else:
+        args.append("--stdin")
+    run = subprocess.run(args, input=source, cwd=ROOT,
                          text=True, stdout=subprocess.PIPE, env=dict(os.environ, KLEAN_ELF=str(path)))
     if run.returncode:
         raise ValueError(run.stdout[:3000])
@@ -150,7 +172,8 @@ def replay(path, bias=0):
     if count != len(closed) or slots is None or sha256(path.read_bytes()).hexdigest() != digest:
         raise ValueError("incomplete replay or changed ELF")
     return dict(sha256=digest, load_bias=bias, unit="distinct .text function entry",
-                property="data writes confined to quadword pushes through outer RET",
+                property=("data memory preservation and step bound through RET" if bounded else
+                          "data writes confined to quadword pushes through outer RET"),
                 theorems=dict(leaf="Solver.Certificate.LinkedImage.verified",
                               graph="Solver.Certificate.LinkedFlow.verified"),
                 bounded_leaves=leaves, read_only=count - stack_graphs, stack_graphs=stack_graphs,
@@ -161,7 +184,7 @@ def replay(path, bias=0):
                 LinkedBinaryClosed=count, entries=list(rows.values()))
 
 
-def pair(report, work, build):
+def pair(report, work, build, directory):
     """Check memory correspondence only for unambiguous symbol matches."""
     from io import StringIO
     import sys
@@ -195,9 +218,13 @@ def pair(report, work, build):
                 continue
             yield row, unit, name, definition
 
+    paths = [str(directory)]
+    if os.environ.get("LEAN_PATH"):
+        paths.append(os.environ["LEAN_PATH"])
+    env = dict(os.environ, LEAN_PATH=os.pathsep.join(paths))
     count = 0
     for batch in cache.shards(candidates(), 16):
-        code = ["import Solver.Certificate.LinkedRead\nopen Klean.Llvm\n"
+        code = ["import LinkedReceipts\nimport Solver.Certificate.LinkedRead\nopen Klean.Llvm\n"
                 "set_option maxRecDepth 100000\nset_option maxHeartbeats 0\n"]
         for i, (row, unit, name, definition) in enumerate(batch):
             code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n")
@@ -209,17 +236,18 @@ def pair(report, work, build):
             else:
                 body = list(bytes.fromhex(row["text"] + row["lookahead"]))
                 args = f"{body} {row['rank']}"
-                prop, proof = "Paired", "paired"
+                prop, proof = "Paired", f"compose linked_{row['address']}"
             code.append(f"theorem cert_{i} : Solver.Certificate.LinkedRead.{prop} "
                         f"Input{i}.fn_{extract.lean_symbol(name)} {json.dumps(name)} "
                         f"{row['address']} {report['load_bias']} {args} := "
                         f"Solver.Certificate.LinkedRead.{proof} (by decide +kernel)\n")
         audited = cache.AUDIT_IMPORT + "".join(code) + cache.AUDIT.format(len(batch))
         subprocess.run(["lake", "env", "lean", "-j1", f"-M{cache.MEMORY_MIB}", "--stdin"],
-                       cwd=ROOT, text=True, input=audited, check=True, stdout=sys.stderr)
+                       cwd=ROOT, text=True, input=audited, check=True, stdout=sys.stderr,
+                       env=env)
         for row, unit, name, definition in batch:
             row["ssa"] = dict(unit=unit, name=name, sha256=sha256(definition.encode()).hexdigest(),
                               theorem="Solver.Certificate.LinkedRead." +
-                              ("flowPaired" if "graph" in row else "paired"))
+                              ("flowPaired" if "graph" in row else "compose"))
             count += 1
     report["paired_read_only"] = count

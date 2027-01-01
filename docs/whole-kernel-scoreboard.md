@@ -7,9 +7,9 @@ the minimal bootable build below. The function checks use `1327b9f`.
 The assembly replay uses #219 on `b63097f` with the same ordered
 input stream. Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
-function on `Klean.Llvm.Effect.Hardware.machine`. The linked row counts distinct
-address ranges in the final executable. Its denominator differs from the
-SSA and inline assembly inventories.
+function on `Klean.Llvm.Effect.Hardware.machine`. The linked rows count distinct
+ranges or entry addresses in the executable. Their inventories overlap
+and differ from those of SSA functions and inline assembly sites.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
@@ -19,6 +19,7 @@ SSA and inline assembly inventories.
 | [Step bound](../solver/Solver/EndToEnd/StepBound.lean), SSA functions | 16,979 | 1,847 | 1,847 | 1,847 |
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
+| [Memory preservation and step bound through RET](../solver/Solver/Certificate/LinkedLeaf.lean), linked x86-64 `.text` entries | 15,116 | 1,372 | 1,372 | 1,372 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
 | [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 
@@ -35,6 +36,39 @@ SSA and inline assembly inventories.
   of one machine, with residual assumptions in its premises.
 - **ClosedForProperty** requires transitive implementation, hardware and
   artifact obligations to be settled for the named property.
+
+### Linked returns and SSA memory effects
+
+On the minimal `vmlinux` identified below, the [entry sweep](../solver/isa/elf_projection.py)
+closed **1,372 of 15,116** distinct `.text` function entries for data memory
+preservation and a step bound through a near return. The baseline at
+`ce1c1a6` closed 502. Of the 1,372, 1,182 contain work beyond landing pads, NOPs and
+returns, 251 have direct branches and 187 have multiple returns.
+Aliases share an address. Search stops at the next entry or the smallest
+nonzero symbol size, whichever comes first. Zero-sized symbols can therefore
+participate. A receipt covers execution through RET, including a faulting RET.
+The checked layout spans the full extent for 1,321 entries. For the other
+51, execution stops before the trailing bytes.
+
+Lean reads ELF64 load segments and checks the relocation footprint.
+The kernel checks the literal window, including 14 bytes of lookahead.
+[LinkedImage.verified](../solver/Solver/Certificate/LinkedImage.lean)
+also applies to any accepted file with that executable projection.
+The file digest, symbol names and extents are external provenance.
+Each step decodes a fresh fetch at RIP. A backward scan requires both
+conditional outcomes to land on later instruction boundaries. Every
+path fits the decoded instruction count. The instruction port and ISA
+data memory are separate. The proof assumes uninterrupted execution
+and makes no claim about boot reachability or runtime patching.
+
+[LinkedRead.compose](../solver/Solver/Certificate/LinkedRead.lean)
+pairs **1,079** of the closed entries with unambiguous read-only SSA
+definitions in 262 C units, up from 425 pairs. Of these, 172 contain direct branches.
+The proof reuses the checked binary theorem at the same PC, bias, bytes
+and bound. Any relation between SSA physical memory and ISA data memory
+survives a selected SSA step and any linked execution prefix. This
+comparison does not establish compiler correctness, equal outputs,
+or inline assembly binding. The pairs earn no additional closure credit.
 
 ### Linked executable memory preservation
 
@@ -382,8 +416,20 @@ python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUI
   --work-dir "$WORK/sweep" --lock "$LOCK"
 ```
 
-When `$BUILD/vmlinux` exists the sweep includes `linked` in its report.
-To replay just the linked property after building, use a fresh directory.
+When `$BUILD/vmlinux` exists the sweep includes `linked` and `linked_reads`.
+To reproduce the bounded return property with SSA pairing, reuse the
+existing IR snapshot. Omit both snapshot options for binary-only replay.
+
+```sh
+flock "$LOCK" .lake/build/bin/klean-solve asm --linked "$BUILD/vmlinux" --bounded-returns \
+  --ssa-dir "$WORK/sweep/ir" --snapshot-build "$BUILD" --json "$WORK/linked-reads.json"
+```
+
+`linked-reads.json` records each entry, its extent, checked bytes,
+instruction bound and any paired SSA digest. The sweep includes its
+SHA-256 in `linked_reads.receipts_sha256`.
+
+For the separate range-based property, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"

@@ -1,104 +1,101 @@
+import Solver.Isa.Jit.X86
 import Solver.Isa.Jit.Elf
 import Solver.Machine.Relocation
 import Solver.ThirdParty.EDSL.ELF.Format
 
-/-! Straight-line x86-64 regions on a sequential instruction port. The
+/-! Forward-branching x86-64 regions on a sequential instruction port. The
 decoder consumes the actual fetch at RIP. There is no candidate table in
 the transition relation. A RET ends the invocation, including a faulting
 return. The data port is the ISA memory, independent of the code mapping. -/
 namespace Solver.Certificate.LinkedLeaf
 open Solver.Core Solver.Machine.Image X86
-open Solver.Isa.Jit
 
-inductive Scalar where
-  | move (w : Bool) (dst : GPR) (src : Operand)
-  | address (w : Bool) (dst : GPR) (ea : Ea)
-  | binary (w : Bool) (k : X64.Alu) (dst : GPR) (src : X64.Source)
-  | landing
-  | nop
+/-- Data reads and register updates allowed between direct transfers. -/
+def linear : Op → Bool
+  | .nop _ | .endbr64 | .lea .. | .mov _ (.reg ..) _ | .movx ..
+  | .setcc _ (.reg ..) | .cmov .. | .un _ _ (.reg ..) | .shift _ _ (.reg ..) _
+  | .rot _ _ (.reg ..) _ | .bin _ _ (.reg ..) _ => true
+  | .bin .cmp _ a b | .bin .test _ a b => wellFormed2 a b
+  | .imulr z .. => imulrEncodable z
+  | _ => false
 
-private def unlocked : Operand → Operand
-  | .mem ea => .mem { ea with lock := false }
-  | x => x
-
-def Scalar.op : Scalar → Op
-  | .move w d a => .mov (X64.width w) (.reg d) (unlocked a)
-  | .address w d a => .lea (X64.width w) d { a with lock := false }
-  | .binary w k d a => X64.operation (.alu w k d a)
-  | .landing => .endbr64
-  | .nop => .nop none
-
-private def reg (idx : Nat) := GPR.ofIndex (Fin.ofNat 16 idx)
-
-private def imm32 (xs : List UInt8) : BitVec 32 :=
-  BitVec.ofNat 32 (Solver.Machine.Relocation.number (xs.take 4))
-
-/-- Only the no-SIB forms. Mod 00 with r/m 101 is RIP-relative even
-with REX.B. The caller supplies a full 15-byte instruction window. -/
-private def operand (m rex : Nat) (xs : List UInt8) : Option (Ea × Nat) := do
-  let mode := m / 64
-  let rm := m % 8
-  guard (mode < 3 && rm != 4)
-  if mode == 0 && rm == 5 then
-    return ({ ripRel := true, disp := (imm32 xs).signExtend 64 }, 4)
-  let base := some (reg (rm + 8 * (rex % 2)))
-  match mode with
-  | 0 => return ({ base }, 0)
-  | 1 => return ({ base, disp := (← xs.head?).toBitVec.signExtend 64 }, 1)
-  | _ => return ({ base, disp := (imm32 xs).signExtend 64 }, 4)
-
-private def arithmetic (field : Nat) : Option X64.Alu :=
-  [.add, .or, .adc, .and, .sub, .xor].find? (fun k : X64.Alu => k.field == field)
-
-/-- The outer option rejects unknown encodings. The inner option
-distinguishes a near return from fall-through. -/
-def decode (bs : List UInt8) : Option (Option Scalar × Nat) := do
-  guard (bs.length == 15)
-  if bs.head? == some 0xc3 then return (none, 1)
-  if bs.head? == some 0x90 then return (some .nop, 1)
-  if bs.take 4 == [0xf3, 0x0f, 0x1e, 0xfa] then return (some .landing, 4)
-  let (rex, n, tail) := match bs with
-    | x :: xs => if x.toNat / 16 == 4 then (x.toNat, 3, xs) else (0, 2, bs)
-    | [] => (0, 2, bs)
-  let op :: modrm :: xs := tail | none
-  let w := rex.testBit 3
-  let m := modrm.toNat
-  let field := m / 8 % 8
-  let r := reg (field + 8 * (rex / 4 % 2))
-  let b := reg (m % 8 + 8 * (rex % 2))
-  if op.toNat / 8 == 23 then
-    let width := if w then 8 else 4
-    let v := Solver.Machine.Relocation.number ((modrm :: xs).take width)
-    return (some (.move w (reg (op.toNat % 8 + 8 * (rex % 2))) (.imm (BitVec.ofNat 64 v))),
-      n - 1 + width)
-  if m < 192 then
-    let (ea, size) ← operand m rex xs
-    match op with
-    | 0x8b => return (some (.move w r (.mem ea)), n + size)
-    | 0x8d => return (some (.address w r ea), n + size)
-    | _ => none
-  else
-    match op with
-    | 0x89 => return (some (.move w b (.reg r)), n)
-    | 0x8b => return (some (.move w r (.reg b)), n)
-    | 0x83 => return (some (.binary w (← arithmetic field) b (.short (← xs.head?).toBitVec)), n+1)
-    | 0x81 => return (some (.binary w (← arithmetic field) b (.imm (imm32 xs))), n+4)
-    | _ =>
-      guard (op.toNat % 8 == 1 || op.toNat % 8 == 3)
-      let (dst, src) := if op.toNat % 8 == 1 then (b, r) else (r, b)
-      return (some (.binary w (← arithmetic (op.toNat / 8)) dst (.reg src)), n)
+structure Scalar where
+  op : Op
+  supported : linear op = true
+  legal : op.lockIllegal = false
 
 set_option maxHeartbeats 2000000 in
 theorem fallthrough (i : Scalar) (n : Nat) (a : Cpu) (live : a.stopped = false) :
     let t := X86.step ⟨i.op, n⟩ a
     t.mem = a.mem ∧ t.rip = a.rip + BitVec.ofNat 64 n ∧ t.stopped = false := by
-  cases i with
-  | binary w k d src =>
-    cases k <;> cases src <;> simp only [Scalar.op, X64.operation, X64.Alu.kind, X86.step, live] <;>
+  obtain ⟨op, supported, legal⟩ := i
+  dsimp only
+  unfold linear at supported
+  split at supported <;> try contradiction
+  all_goals
+    simp only [X86.step, live, legal, Bool.false_eq_true, ite_false]
+    first
+    | exact ⟨rfl, rfl, live⟩
+    | simp only [supported, Bool.not_true, Bool.false_eq_true, ite_false]
       exact ⟨rfl, rfl, live⟩
-  | move w d src =>
-    cases src <;> simp only [Scalar.op, X86.step, live] <;> exact ⟨rfl, rfl, live⟩
-  | _ => simp only [Scalar.op, X86.step, live] <;> exact ⟨rfl, rfl, live⟩
+    | simp only [wellFormed2, Operand.isMem, Bool.false_and, Bool.not_false, Bool.not_true,
+        Bool.false_eq_true, ite_false]
+      split <;> exact ⟨rfl, rfl, live⟩
+    | split <;> exact ⟨rfl, rfl, live⟩
+    | split <;> split <;> exact ⟨rfl, rfl, live⟩
+
+inductive Action where
+  | linear (i : Scalar)
+  | branch (c : Cc) (d : Val)
+  | jump (d : Val)
+
+def Action.op : Action → Op
+  | .linear i => i.op
+  | .branch c d => .jcc c d
+  | .jump d => .jmp (.rel d)
+
+def Action.target (next : Val) : Action → Option Val
+  | .branch _ d | .jump d => some (next + d)
+  | _ => none
+
+def Action.safe (next : Val) (tail : List Val) : Action → Bool
+  | .branch _ d => canonical (next + d) && tail.contains (next + d) && tail.contains next
+  | .jump d => canonical (next + d) && tail.contains (next + d)
+  | _ => tail.contains next
+
+theorem Action.frame (a : Action) (s : Cpu) (n : Nat) (live : s.stopped = false)
+    {tail : List Val} (safe : a.safe (s.rip + BitVec.ofNat 64 n) tail = true) :
+    let t := X86.step ⟨a.op, n⟩ s
+    t.mem = s.mem ∧ t.stopped = false ∧ t.rip ∈ tail := by
+  cases a with
+  | linear i =>
+    obtain ⟨mem, pc, run⟩ := fallthrough i n s live
+    exact ⟨mem, run, pc ▸ (by simpa [Action.safe] using safe)⟩
+  | branch c d =>
+    simp [Action.safe] at safe
+    simp only [op, X86.step, live, Op.lockIllegal, Bool.false_eq_true, ite_false]
+    by_cases taken : c.eval s.flags = true
+    · simp only [taken, ite_true, Cpu.setRipChecked, safe.1.1]
+      exact ⟨rfl, live, safe.1.2⟩
+    · simp only [taken]
+      exact ⟨rfl, live, safe.2⟩
+  | jump d =>
+    simp [Action.safe] at safe
+    simp only [op, X86.step, live, Op.lockIllegal, Bool.false_eq_true, ite_false]
+    simp only [Cpu.setRipChecked, safe.1, ite_true]
+    exact ⟨rfl, live, safe.2⟩
+
+def instruction (bs : List UInt8) : Option (Option Action × Nat) := do
+  guard (bs.length == 15)
+  let (.user i, n) ← Solver.Isa.Jit.X64.decodeWindow bs | none
+  match i.op with
+  | .ret => return (none, n)
+  | .jcc c d => return (some (.branch c d), n)
+  | .jmp (.rel d) => return (some (.jump d), n)
+  | op =>
+    if h : linear op = true ∧ op.lockIllegal = false then
+      return (some (.linear ⟨op, h.1, h.2⟩), n)
+    none
 
 private theorem ret_mem (a : Cpu) (n : Nat) (live : a.stopped = false) :
     (X86.step ⟨.ret, n⟩ a).mem = a.mem := by
@@ -119,23 +116,26 @@ def retire (s : State) (a : Cpu) (last : Bool) : State :=
 
 def issue (s : State) : Option State := do
   guard (!done s && !(cpu s).stopped)
-  let (op, n) ← decode (fetch s.memory (cpu s).rip.toNat 15)
-  let i := op.elim Op.ret Scalar.op
+  let (op, n) ← instruction (fetch s.memory (cpu s).rip.toNat 15)
+  let i := op.elim Op.ret Action.op
   return retire s (X86.step ⟨i, n⟩ (cpu s)) op.isNone
 
 def machine : MachineSemantics platform := ⟨fun s l t => l = .tau ∧ issue s = some t⟩
 
-/-- The final 14 bytes are lookahead only. The rank includes the RET. -/
-def checkPath : Nat → List UInt8 → Bool
-  | 0, _ => false
-  | rank + 1, bs =>
-    match decode (bs.take 15) with
-    | none => false
-    | some (none, n) => rank == 0 && bs.length == n + 14
-    | some (some _, n) => decide (0 < n ∧ n < bs.length) && checkPath rank (bs.drop n)
+/-- Check each instruction once, from the end of the layout back to its
+entry. Every successor must already be a certified instruction boundary.
+The final 14 bytes are only lookahead for the last RET. -/
+def plan : Nat → Nat → List UInt8 → Option (List Val)
+  | 0, _, bs => if bs.length == 14 then some [] else none
+  | rank + 1, pc, bs => do
+    let (op, n) ← instruction (bs.take 15)
+    guard (0 < n && n < bs.length)
+    let tail ← plan rank (pc+n) (bs.drop n)
+    guard (op.all fun a => a.safe (BitVec.ofNat 64 pc + BitVec.ofNat 64 n) tail)
+    return BitVec.ofNat 64 pc :: tail
 
 def check (pc : Nat) (bs : List UInt8) (rank : Nat) : Bool :=
-  decide (pc + bs.length ≤ 2^64) && checkPath rank bs
+  decide (pc + bs.length ≤ 2^64) && rank != 0 && (plan rank pc bs).isSome
 
 private theorem take_fetch (m : PhysicalMemory) (a k n : Nat) (h : k ≤ n) :
     (fetch m a n).take k = fetch m a k := by
@@ -161,54 +161,75 @@ inductive Path : State → Nat → Prop
   | next {s t k} : issue s = some t → (cpu t).mem = (cpu s).mem →
       Path t k → Path s (k+1)
 
-private theorem enough {bs : List UInt8} {i : Option Scalar × Nat}
-    (h : decode (bs.take 15) = some i) : 15 ≤ bs.length := by
+private theorem enough {bs : List UInt8} {i : Option Action × Nat}
+    (h : instruction (bs.take 15) = some i) : 15 ≤ bs.length := by
   by_cases short : 15 ≤ bs.length
   · exact short
   have ne : min 15 bs.length ≠ 15 := by omega
-  simp [decode, guard, ne, failure] at h
+  simp [instruction, guard, ne, failure] at h
+
+/-- The trace length can depend on flags. All paths fit the same budget,
+including paths which skip instructions or return before the final RET. -/
+private theorem planned {pc rank : Nat} {bs : List UInt8} {pcs : List Val}
+    (ok : plan rank pc bs = some pcs) (limit : pc + bs.length ≤ 2^64)
+    {s : State} (start : done s = false) (live : (cpu s).stopped = false)
+    (atPC : (cpu s).rip ∈ pcs) (bytes : fetch s.memory pc bs.length = bs) :
+    ∃ k, k ≤ rank ∧ Path s k := by
+  induction rank generalizing pc bs pcs s with
+  | zero => simp [plan] at ok; obtain ⟨_, rfl⟩ := ok; contradiction
+  | succ k ih =>
+    simp only [plan, Option.bind_eq_bind, Option.bind_eq_some_iff, guard,
+      pure, failure, Option.some.injEq] at ok
+    obtain ⟨⟨op, n⟩, dec, _, fit, tail, rest, _, safe, rfl⟩ := ok
+    have size : n < bs.length := by
+      split at fit
+      · rename_i h
+        exact of_decide_eq_true (Bool.and_eq_true_iff.mp h).2
+      · contradiction
+    have suffix : ∀ (t : State), t.memory = s.memory → done t = false →
+        (cpu t).stopped = false → (cpu t).rip ∈ tail → ∃ m, m ≤ k ∧ Path t m := by
+      intro t mem run active member
+      apply ih rest (by rw [List.length_drop]; omega) run active member
+      rw [List.length_drop, ← drop_fetch, mem, bytes]
+    rcases List.mem_cons.mp atPC with here | later
+    · have port : fetch s.memory (cpu s).rip.toNat 15 = bs.take 15 := by
+        rw [here, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (by omega),
+          ← take_fetch _ _ _ _ (enough dec), bytes]
+      have issued : issue s = some (retire s
+          (X86.step ⟨op.elim Op.ret Action.op, n⟩ (cpu s)) op.isNone) := by
+        simp [issue, guard, start, live, port, dec]
+      cases op with
+      | none =>
+        refine ⟨1, by omega, .next issued ?_ (.exit ?_)⟩
+        · simpa [cpu, retire] using ret_mem (cpu s) n live
+        · simp [done, retire]
+      | some a =>
+        let t := retire s (X86.step ⟨a.op, n⟩ (cpu s)) false
+        have after : cpu t = X86.step ⟨a.op, n⟩ (cpu s) := by simp [t, cpu, retire]
+        have valid : a.safe ((cpu s).rip + BitVec.ofNat 64 n) tail = true := by
+          rw [here]
+          simpa [Option.all] using safe
+        obtain ⟨same, alive, next⟩ := a.frame (cpu s) n live valid
+        obtain ⟨m, le, path⟩ := suffix t rfl (by simp [done, t, retire])
+          (by rwa [after]) (by rwa [after])
+        exact ⟨m+1, by omega, .next (t := t) issued (by rwa [after]) path⟩
+    · obtain ⟨m, le, path⟩ := suffix s rfl start live later
+      exact ⟨m, by omega, path⟩
 
 theorem path {pc rank : Nat} {bs : List UInt8} {s : State}
     (ok : check pc bs rank = true) (start : done s = false)
     (live : (cpu s).stopped = false) (atPC : (cpu s).rip.toNat = pc)
-    (bytes : fetch s.memory pc bs.length = bs) : Path s rank := by
-  induction rank generalizing pc bs s with
-  | zero => simp [check, checkPath] at ok
-  | succ k ih =>
-    simp only [check, Bool.and_eq_true, decide_eq_true_eq, checkPath] at ok
-    obtain ⟨limit, ok⟩ := ok
-    cases h : decode (bs.take 15) with
-    | none => simp [h] at ok
-    | some pair =>
-      obtain ⟨op, n⟩ := pair
-      have port : fetch s.memory pc 15 = bs.take 15 := by
-        rw [← take_fetch _ _ _ _ (enough h), bytes]
-      have issued : issue s = some (retire s
-          (X86.step ⟨op.elim Op.ret Scalar.op, n⟩ (cpu s)) op.isNone) := by
-        simp [issue, guard, start, live, atPC, port, h]
-      cases op with
-      | none =>
-        simp only [h, Bool.and_eq_true, beq_iff_eq] at ok
-        obtain ⟨rfl, _⟩ := ok
-        refine .next issued ?_ (.exit ?_)
-        · simpa [cpu, retire] using ret_mem (cpu s) n live
-        · simp [done, retire]
-      | some i =>
-        simp only [h, Bool.and_eq_true, decide_eq_true_eq] at ok
-        obtain ⟨⟨_, fit⟩, tail⟩ := ok
-        let t := retire s (X86.step ⟨i.op, n⟩ (cpu s)) false
-        have after : cpu t = X86.step ⟨i.op, n⟩ (cpu s) := by simp [t, cpu, retire]
-        obtain ⟨same, rip, alive⟩ := fallthrough i n (cpu s) live
-        refine Path.next (t := t) issued (after ▸ same) ?_
-        apply ih (pc := pc+n) (bs := bs.drop n)
-        · simp only [check, Bool.and_eq_true, decide_eq_true_eq, List.length_drop]
-          exact ⟨by omega, tail⟩
-        · simp [done, t, retire]
-        · rwa [after]
-        · have small : n < 2^64 := by omega
-          rw [after, rip, BitVec.toNat_add, atPC, BitVec.toNat_ofNat,
-            Nat.mod_eq_of_lt small, Nat.mod_eq_of_lt (by omega)]
-        · rw [List.length_drop, ← drop_fetch, show t.memory = s.memory from rfl, bytes]
+    (bytes : fetch s.memory pc bs.length = bs) : ∃ k, k ≤ rank ∧ Path s k := by
+  simp only [check, Bool.and_eq_true, decide_eq_true_eq, bne_iff_ne,
+    Option.isSome_iff_exists] at ok
+  obtain ⟨⟨limit, pos⟩, pcs, planOk⟩ := ok
+  refine planned planOk limit start live ?_ bytes
+  cases rank with
+  | zero => contradiction
+  | succ k =>
+    simp only [plan, Option.bind_eq_bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at planOk
+    obtain ⟨_, _, _, _, _, _, _, _, rfl⟩ := planOk
+    simp [← atPC]
 
 def preserved (s t : State) : Prop :=
   (cpu t).mem = (cpu s).mem ∧ t.memory = s.memory
@@ -229,7 +250,7 @@ private theorem Path.step {s t : State} {l : Label} {n : Nat}
     cases Option.some.inj (move.symm.trans run)
     exact ⟨⟨same, code_frame move⟩, _, rfl, tail⟩
 
-/-- The effect graph of a straight-line region retains both memories.
+/-- The effect graph of a concrete path retains both memories.
 A node is indexed by the number of instructions left to retire. -/
 def graphPlatform : Platform := { platform with ArchState := Mem, ControlState := Nat }
 abbrev Node := MachineState graphPlatform
@@ -294,7 +315,7 @@ def Verified (pc : Nat) (bs : List UInt8) (rank : Nat) : Prop :=
 theorem verified {pc rank : Nat} {bs : List UInt8} (ok : check pc bs rank = true) :
     Verified pc bs rank := by
   intro s start live rip bytes
-  have p := path ok start live rip bytes
+  obtain ⟨_, bound, p⟩ := path ok start live rip bytes
   refine ⟨⟨start, live⟩, ?_, ?_, ?_⟩
   · rintro _ _ _ ⟨_, run⟩ edge
     obtain ⟨_, _, _, q⟩ := p.trace run

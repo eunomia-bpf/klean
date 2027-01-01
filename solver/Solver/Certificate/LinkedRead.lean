@@ -23,14 +23,15 @@ def Paired (f : Fn) (symbol : String) (addr bias : Nat) (bs : List UInt8) (rank 
       ∀ R : PhysicalMemory → X86.Mem → Prop,
         R a.memory (LinkedLeaf.cpu u).mem → R z.memory (LinkedLeaf.cpu v).mem
 
-theorem paired {f : Fn} {symbol : String} {addr bias rank : Nat} {bs : List UInt8}
-    (ok : (f.name == symbol && ReadOnly.check f && LinkedLeaf.replay (addr + bias) bs rank) = true) :
+/-- Reuse a checked binary receipt with exactly the same address, bias,
+instruction bytes, lookahead and budget as the proposed SSA pair. -/
+theorem compose {f : Fn} {symbol : String} {addr bias rank : Nat} {bs : List UInt8}
+    (elf : LinkedImage.Verified addr bias bs rank)
+    (ok : (f.name == symbol && ReadOnly.check f) = true) :
     Paired f symbol addr bias bs rank := by
-  simp only [Bool.and_eq_true, beq_iff_eq] at ok
-  obtain ⟨⟨name, source⟩, bytes⟩ := ok
+  obtain ⟨name, source⟩ := Bool.and_eq_true_iff.mp ok
   have ro := ReadOnly.verified source
-  have elf := LinkedImage.verified (addr := addr) (bias := bias) bytes
-  refine ⟨name, ro, elf, ?_⟩
+  refine ⟨eq_of_beq name, ro, elf, ?_⟩
   intro p d b c s args rt
   obtain ⟨x, entry, sat⟩ := ro p d b c s args rt
   refine ⟨x, entry, ?_⟩
@@ -39,6 +40,12 @@ theorem paired {f : Fn} {symbol : String} {addr bias rank : Nat} {bs : List UInt
   have run := elf.1.1 u start live rip code
   rw [unchanged, (run.reachPost v path).1.1]
   exact before
+
+theorem paired {f : Fn} {symbol : String} {addr bias rank : Nat} {bs : List UInt8}
+    (ok : (f.name == symbol && ReadOnly.check f && LinkedLeaf.replay (addr + bias) bs rank) = true) :
+    Paired f symbol addr bias bs rank := by
+  obtain ⟨source, bytes⟩ := Bool.and_eq_true_iff.mp ok
+  exact compose (LinkedImage.verified bytes) source
 
 /-- Joint memory-effect certificate for arbitrary finite linked prefixes.
 A CALL writes its return slot, so only the strict graph mode qualifies. -/

@@ -1840,6 +1840,8 @@ def main():
     source = ap.add_mutually_exclusive_group(required=True)
     source.add_argument("sites", type=Path, nargs="?")
     source.add_argument("--linked", type=Path, help="check .text function entries in an x86-64 ELF")
+    ap.add_argument("--bounded-returns", action="store_true",
+                    help="require read-only paths with a checked step bound through RET")
     ap.add_argument("--ssa-dir", type=Path, help="pair linked reads with SSA from a complete IR snapshot")
     ap.add_argument("--snapshot-build", type=Path, help="identify SSA by compilation database")
     ap.add_argument("--load-bias", type=lambda x: int(x, 0), default=0, help="ET_DYN load bias")
@@ -1856,14 +1858,13 @@ def main():
         import elf_projection
         if args.mapping or args.previous_mapping or args.lean_dir or args.load_bias < 0:
             ap.error("linked replay needs a nonnegative load bias and no inline site options")
-        report = elf_projection.replay(args.linked, args.load_bias)
-        if args.ssa_dir:
-            elf_projection.pair(report, args.ssa_dir, args.snapshot_build)
+        report = elf_projection.replay(args.linked, args.load_bias, args.ssa_dir, args.snapshot_build,
+                                       bounded=args.bounded_returns)
         args.json.write_text(json.dumps(report, indent=2) + "\n")
         print(json.dumps(report["tiers"]))
         return
-    if args.load_bias or args.ssa_dir:
-        ap.error("--load-bias and --ssa-dir require --linked")
+    if args.load_bias or args.ssa_dir or args.bounded_returns:
+        ap.error("--load-bias, --ssa-dir and --bounded-returns require --linked")
     with tempfile.TemporaryDirectory() as tmp, args.sites.open() as sites:
         work = args.lean_dir or Path(tmp)
         work.mkdir(parents=True, exist_ok=True)

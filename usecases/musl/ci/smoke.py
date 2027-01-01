@@ -42,7 +42,12 @@ def check_linked(root):
 .type alias_slot,@function
 read_slot:
 alias_slot:
+    test %rdi, %rdi
+    je 1f
     mov 8(%rdi), %rax
+    ret
+1:
+    xor %eax, %eax
     ret
 .size read_slot, .-read_slot
 
@@ -106,7 +111,7 @@ unknown_target:
     snapshot = root / "ir"
     snapshot.mkdir()
     source = root / "read.c"
-    source.write_text("long read_slot(long *p) { return p[1]; }\n"
+    source.write_text("long read_slot(long *p) { return p ? p[1] : 0; }\n"
                       "unsigned scan(unsigned char *p, unsigned n) {\n"
                       "  unsigned x = 0; while (n--) x = *p++; return x; }\n")
     subprocess.run(["clang", "-target", "x86_64-linux-gnu", "-ffreestanding", "-O2",
@@ -116,8 +121,8 @@ unknown_target:
         return [solve, "asm", "--linked", image, "--load-bias", str(bias),
                 "--ssa-dir", snapshot, "--json", report]
 
-    def replay(bias):
-        subprocess.run(command(bias), check=True)
+    def replay(bias, *options):
+        subprocess.run([*command(bias), *options], check=True)
         return json.loads(report.read_text())
 
     for mode, bias in [("-no-pie", 0), ("-shared", 0x400000)]:
@@ -135,8 +140,11 @@ unknown_target:
         assert any(r["nested"] and r["pc"] == closed["scan"]["runtime_pc"]
                    for r in closed["call_scan"]["graph"])
         assert closed["scan"]["ssa"]["theorem"].endswith(".flowPaired")
-        assert leaf["runtime_pc"] == leaf["address"] + bias and leaf["rank"] == 2
+        assert leaf["runtime_pc"] == leaf["address"] + bias and leaf["rank"] == 6
         assert leaf["symbols"] == ["alias_slot", "read_slot"]
+        bounded = replay(bias, "--bounded-returns")
+        assert bounded["LinkedBinaryClosed"] == bounded["bounded_leaves"] == 1
+        assert leaf in bounded["entries"]
         if not bias:
             assert result["paired_read_only"] == 2 and leaf["ssa"]["unit"] == "read.ll"
             # A second source definition makes name-based attribution ambiguous.
@@ -156,6 +164,13 @@ unknown_target:
             assert bad.returncode and "invalid relocation footprint" in bad.stderr + bad.stdout
         body = bytes.fromhex(leaf["text"])
         assert raw.count(body) == 1
+        # Reject a store on the taken arm, an interior target, a back edge and
+        # a jump just beyond the symbol even when more bytes are mapped.
+        assert body == bytes.fromhex("4885ff7405488b4708c331c0c3")
+        for old, new in [("31c0", "8907"), ("7405", "7401"), ("7405", "74fb"), ("7405", "7408")]:
+            changed = body.replace(bytes.fromhex(old), bytes.fromhex(new))
+            image.write_bytes(raw.replace(body, changed))
+            assert replay(bias, "--bounded-returns")["LinkedBinaryClosed"] == 0
         # Reverse the MOV direction, preserving the symbol and extent.
         image.write_bytes(raw.replace(body, body.replace(b"\x8b", b"\x89")))
         assert replay(bias)["LinkedBinaryClosed"] == 3

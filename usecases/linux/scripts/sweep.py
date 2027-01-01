@@ -359,6 +359,26 @@ def check_snapshot(work, original, extract):
                 atomic_loads=counts["load atomic"], atomic_stores=counts["store atomic"])
 
 
+def linked_reads(solve, binary, work, build, expected):
+    """Replay the same executable against the SSA snapshot used by the sweep."""
+    path = work / "linked-reads.json"
+    subprocess.run([*solve, "asm", "--linked", binary, "--bounded-returns", "--ssa-dir", work / "ir",
+                    "--snapshot-build", build, "--json", path], cwd=ROOT, check=True,
+                   stdout=subprocess.DEVNULL)
+    report = json.loads(path.read_text())
+    entries = report.pop("entries")
+    closed = [row for row in entries if row.get("residual") == []]
+    if (report["sha256"] != expected or
+            len(entries) != len({row["address"] for row in entries}) or
+            len(entries) != report["tiers"]["Extracted"] or
+            len(closed) != report["bounded_leaves"] or
+            len(closed) != report["LinkedBinaryClosed"] or
+            len(closed) != report["tiers"]["ClosedForProperty"] or
+            sum("ssa" in row for row in closed) != report["paired_read_only"]):
+        raise ValueError("inconsistent linked read receipts")
+    return dict(report, receipts_sha256=digest(path))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--build-dir", required=True, type=Path)
@@ -404,6 +424,7 @@ def main():
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
     dispatch_report = dispatch.replay(work, build, pack, args.lock, extract, units)
     properties = ssa.replay(work, build, pack, args.lock, extract, units)
+    reads = None
     linked = None
     if binary in inputs:
         output = subprocess.check_output([*solve, "linked", binary,
@@ -411,6 +432,7 @@ def main():
         linked = json.loads(output)
         if linked["elf_sha256"] != before[str(binary)]:
             raise ValueError("linked image differs from the input inventory")
+        reads = linked_reads(solve, binary, work, build, before[str(binary)])
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")
     asm = json.loads((work / "asm.json").read_text())
@@ -420,6 +442,7 @@ def main():
         raise ValueError("build or rules changed during replay")
     report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
                   graph_sha256=graph_digest, dispatch=dispatch_report, linked=linked,
+                  linked_reads=reads,
                   tiers=coverage(work, extract, *runs, units, verified, framed),
                   call_frames=frame_report,
                   flow_machine=dict(functions=len(verified), theorem="Solver.EndToEnd.Flow.verified",

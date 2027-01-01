@@ -1,3 +1,4 @@
+import Solver.Binary.Decode
 import Solver.Isa.Jit.Effect
 import Solver.Isa.Bytes
 
@@ -6,6 +7,22 @@ the complete byte string. The selected forms use REX as needed, ModRM
 registers or base + disp32 and signed imm8 / imm32 / rel32 fields. -/
 namespace Solver.Isa.Jit.X64
 open X86 Solver.Core
+
+/-- Fetch can provide lookahead. Select the first exact instruction slice
+before applying any effect filter, so a rejected operation cannot be
+skipped in favour of a longer candidate. -/
+def decodeWindow (bs : List UInt8) : Option (Solver.Binary.Insn × Nat) :=
+  (List.range (min 15 bs.length)).findSome? fun j =>
+    (Solver.Binary.decode (bs.take (j+1))).map (·, j+1)
+
+theorem decodeWindow_exact {bs : List UInt8} {i : Solver.Binary.Insn} {n : Nat}
+    (ok : decodeWindow bs = some (i, n)) :
+    0 < n ∧ n ≤ 15 ∧ n ≤ bs.length ∧ Solver.Binary.decode (bs.take n) = some i := by
+  obtain ⟨j, mem, hit⟩ := List.exists_of_findSome?_eq_some ok
+  simp only [Option.map_eq_some_iff, Prod.mk.injEq] at hit
+  obtain ⟨_, h, rfl, rfl⟩ := hit
+  rw [List.mem_range] at mem
+  exact ⟨by omega, by omega, by omega, h⟩
 
 inductive Alu where
   | add | adc | or | and | sub | xor

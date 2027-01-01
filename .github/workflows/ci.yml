@@ -73,10 +73,14 @@ jobs:
           python3 tests/llvm/ram_check.py /tmp/klean-llvm-ram
       - name: Flow CFG checks
         run: lake env lean tests/flow/check.lean
+      - name: Rely-guarantee composition checks
+        run: lake env lean -DwarningAsError=true tests/compose/RelyGuarantee.lean
       - name: Linked image entry composition
         run: lake env lean -DwarningAsError=true tests/boot/check.lean
       - name: Rewritten entry text composition
         run: lake env lean -DwarningAsError=true tests/boot/patched.lean
+      - name: Call-graph resource certificates
+        run: lake env lean -DwarningAsError=true tests/calls/Resource.lean
       - name: Compile and attack C examples
         run: |
           bash c/falsify.sh c/bounds.c c/harness_bounds.c /tmp/klean-bounds

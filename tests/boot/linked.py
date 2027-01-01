@@ -16,6 +16,13 @@ def main():
         cases = {
             "read": "endbr64; movq 8(%rdi), %rax; addq $1, %rax; ret",
             "transfer": "leaq 8(%rdi), %rsi; jmp read",
+            "select": "cmpb $0, (%rdi); setne %ah; movzbl %ah, %eax; cmove %edx, %eax; ret",
+            "scale": "movslq -8(%rdi,%r12,4), %rax; imulq $-3, %rax; sarq %cl, %rax; ret",
+            "mask": "testb $8, %gs:16(%rax); rorl $7, %eax; notl %eax; jmp read",
+            "write_bit": "setne (%rdi); ret",
+            "write_shift": "sarq %cl, (%rdi); ret",
+            "write_byte": "andb %al, (%rdi); ret",
+            "write_unary": "notl (%rdi); ret",
             "write": "movq %rax, 8(%rdi); ret",
             "early": "ret; ret",
             "nested": "call read; ret",
@@ -30,10 +37,11 @@ def main():
         result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                          cwd=ROOT, text=True)
         totals = json.loads(result)["tiers"]
-        assert totals["Extracted"] == len(cases) and totals["ClosedForProperty"] == 2
+        assert totals["Extracted"] == len(cases) and totals["ClosedForProperty"] == 5
         rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
-        assert {row["exit"]: row["symbols"] for row in rows} == {
-            "return": ["alias_read", "read"], "direct_jump": ["transfer"]}
+        assert {tuple(row["symbols"]): row["exit"] for row in rows} == {
+            ("alias_read", "read"): "return", ("transfer",): "direct_jump",
+            ("select",): "return", ("scale",): "return", ("mask",): "direct_jump"}
         # Reverse the direction of the memory move, retaining the same length.
         image = elf.read_bytes()
         load = bytes.fromhex("488b4708")
@@ -41,7 +49,7 @@ def main():
         elf.write_bytes(image.replace(load, bytes.fromhex("48894708")))
         changed = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", work / "changed"],
                                           cwd=ROOT, text=True)
-        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 1
+        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 4
 
 
 if __name__ == "__main__":

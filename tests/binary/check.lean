@@ -13,6 +13,15 @@ example : decode [0x88, 0xe0] = some (.user ⟨.mov .b (.reg .rax) (.reg .rax tr
 example : decode [0x40, 0x88, 0xe0] = some (.user ⟨.mov .b (.reg .rax) (.reg .rsp), 3⟩) :=
   by decide +kernel
 
+-- A memory frame alone would not distinguish these operand choices.
+#guard decode [0x0f, 0x95, 0xc4] = some (.user ⟨.setcc .ne (.reg .rax true), 3⟩)
+#guard decode [0x40, 0x0f, 0x95, 0xc4] = some (.user ⟨.setcc .ne (.reg .rsp), 4⟩)
+#guard decode [0x4d, 0x0f, 0xbf, 0xc1] = some (.user ⟨.movx .sign .q .w .r8 (.reg .r9), 4⟩)
+#guard decode [0x48, 0x6b, 0xc7, 0xfd] = some (.user ⟨.imulr .q .rax (.reg .rdi) (some (-3)), 4⟩)
+#guard decode [0x48, 0xd3, 0xf8] = some (.user ⟨.shift .sar .q (.reg .rax) .cl, 3⟩)
+#guard (decode [0x48, 0xd3, 0xf8, 1]).isNone
+#guard (decode [0x48, 0xc1, 0xe0]).isNone
+
 example : Certified 16 [[0x49, 0x89, 0xca], [0xb8, 7, 0, 0, 0], [15, 5]] :=
   certify (by decide +kernel)
 example : Certified 8 [[0x4c, 0x8b, 0x44, 0x24, 8], [0x4c, 0x89, 0x44, 0x24, 16], [15, 5]] :=

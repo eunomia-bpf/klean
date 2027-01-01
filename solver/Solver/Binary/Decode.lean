@@ -70,6 +70,17 @@ private def binary (digit : Nat) : Option BinKind :=
   | 4 => some .and | 5 => some .sub
   | 6 => some .xor | 7 => some .cmp | _ => none
 
+private def group2 (digit : Nat) (sz : Size) (dst : Operand) (amt : ShiftAmt) : Option Op :=
+  match digit with
+  | 0 => some (.rot .rol sz dst amt)
+  | 1 => some (.rot .ror sz dst amt)
+  | 2 => some (.rot .rcl sz dst amt)
+  | 3 => some (.rot .rcr sz dst amt)
+  | 4 => some (.shift .shl sz dst amt)
+  | 5 => some (.shift .shr sz dst amt)
+  | 7 => some (.shift .sar sz dst amt)
+  | _ => none
+
 private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List Nat) : Option Op := do
   let b := rex % 2 * 8
   if 0xb0 ≤ opcode && opcode ≤ 0xbf then
@@ -82,29 +93,55 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     return if opcode < 0x58 then .push width o else .pop width o
   if opcode == 0x0f then
     let op :: ys := xs | none
-    let a ← modRM seg rex (if op == 0xb6 then .b else sz) ys
+    let source := if op / 16 == 9 || op == 0xb6 || op == 0xbe then Size.b
+      else if op == 0xb7 || op == 0xbf then Size.w else sz
+    let a ← modRM seg rex source ys
     guard a.rest.isEmpty
+    if op / 16 == 4 then return .cmov (condition op) sz (reg a.r) a.rm
+    if op / 16 == 9 then return .setcc (condition op) a.rm
     match op with
-    | 0xb6 => return .movx .zero sz .b (reg a.r) a.rm
+    | 0xb6 | 0xb7 | 0xbe | 0xbf =>
+      guard (source.bytes < sz.bytes)
+      return .movx (if op < 0xbe then .zero else .sign) sz source (reg a.r) a.rm
     | 0xaf => return .imulr sz (reg a.r) a.rm none
     | 0x1f => guard (a.digit == 0); return .nop (some a.rm)
     | _ => none
-  let width := if [0x88, 0x8a, 0x84].contains opcode then Size.b else sz
+  let byte := (opcode < 0x40 && opcode % 2 == 0) ||
+    [0x80, 0x84, 0x88, 0x8a, 0xa8, 0xc0, 0xd0, 0xd2, 0xf6, 0xfe].contains opcode
+  let width := if byte then Size.b else sz
+  let n := min width.bytes 4
+  -- Accumulator forms omit ModR/M. The qword form sign-extends imm32.
+  if opcode < 0x40 && opcode % 8 / 2 == 2 then
+    return .bin (← binary (opcode / 8)) width (.reg .rax) (.imm (← field n xs))
+  if opcode == 0xa8 || opcode == 0xa9 then
+    return .bin .test width (.reg .rax) (.imm (← field n xs))
   let a ← modRM seg rex width xs
   let r := operand rex a.r width
-  let n := min width.bytes 4
   match opcode with
   | 0xc7 => guard (a.digit == 0); return .mov width a.rm (.imm (← field n a.rest))
-  | 0x81 | 0x83 =>
+  | 0x80 | 0x81 | 0x83 =>
     return .bin (← binary a.digit) width a.rm (.imm (← field (if opcode == 0x83 then 1 else n) a.rest))
-  | 0xf7 => guard (a.digit == 0); return .bin .test width a.rm (.imm (← field n a.rest))
-  | 0xc1 =>
-    guard (a.digit == 5)
+  | 0x69 | 0x6b =>
+    return .imulr sz (reg a.r) a.rm (some (← field (if opcode == 0x6b then 1 else n) a.rest))
+  | 0xf6 | 0xf7 =>
+    if a.digit == 0 then return .bin .test width a.rm (.imm (← field n a.rest))
+    guard (a.rest.isEmpty && (a.digit == 2 || a.digit == 3))
+    return .un (if a.digit == 2 then .not else .neg) width a.rm
+  | 0xc0 | 0xc1 =>
     let [k] := a.rest | none
-    return .shift .shr width a.rm (.imm8 (BitVec.ofNat 8 k))
+    group2 a.digit width a.rm (.imm8 (BitVec.ofNat 8 k))
+  | 0xd0 | 0xd1 | 0xd2 | 0xd3 =>
+    guard a.rest.isEmpty
+    group2 a.digit width a.rm (if opcode < 0xd2 then .imm8 1 else .cl)
   | _ =>
     guard a.rest.isEmpty
     match opcode with
+    | 0x63 =>
+      guard (sz == .q)
+      return .movx .sign .q .d (reg a.r) a.rm
+    | 0xfe =>
+      guard (a.digit < 2)
+      return .un (if a.digit == 0 then .inc else .dec) .b a.rm
     | 0x88 | 0x89 => return .mov width a.rm r
     | 0x8a | 0x8b => return .mov width r a.rm
     | 0x8d =>
@@ -123,12 +160,13 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
       | 6 => return .push (if sz == .w then .w else .q) a.rm
       | _ => none
     | _ =>
-      guard (opcode < 0x40 && (opcode % 8 == 1 || opcode % 8 == 3))
+      guard (opcode < 0x40 && opcode % 8 < 4)
       let k ← binary (opcode / 8)
-      return if opcode % 8 == 1 then .bin k width a.rm r else .bin k width r a.rm
+      return if opcode % 8 < 2 then .bin k width a.rm r else .bin k width r a.rm
 
 private def parse (xs : List Nat) : Option Op := do
   match xs with
+  | [0xf3, 0x0f, 0x1e, 0xfa] => return .endbr64
   | [0xf4] => return .hlt
   | [0xc3] => return .ret
   | [0xfc] => return .flagop .cld
@@ -137,8 +175,6 @@ private def parse (xs : List Nat) : Option Op := do
   | 0xe9 :: ys => return .jmp (.rel (← field 4 ys))
   | 0xeb :: ys => return .jmp (.rel (← field 1 ys))
   | 0xe8 :: ys => return .call (.rel (← field 4 ys))
-  | 0x3d :: ys => return .bin .cmp .d (.reg .rax) (.imm (← field 4 ys))
-  | 0x48 :: 0x3d :: ys => return .bin .cmp .q (.reg .rax) (.imm (← field 4 ys))
   | _ => pure ()
   let o :: ys := xs | none
   if 0x70 ≤ o && o ≤ 0x7f then return .jcc (condition o) (← field 1 ys)

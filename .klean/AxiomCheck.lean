@@ -241,6 +241,7 @@ open Lean
     ``Solver.Machine.Image.Sealed.fetch_eq,
     ``Solver.Machine.Image.Protects.reachable,
     ``Solver.Machine.Image.parse_check,
+    ``Solver.Isa.Jit.X64.ScalarForm.frame,
     ``Solver.EndToEnd.LinkedBlock.Action.frame,
     ``Solver.EndToEnd.LinkedBlock.advance,
     ``Solver.EndToEnd.LinkedBlock.simulation,

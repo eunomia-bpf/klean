@@ -20,7 +20,7 @@ SSA and inline assembly inventories.
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
-| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
+| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,287 | 2,287 | 2,287 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -42,16 +42,24 @@ The minimal `vmlinux` has SHA-256
 `b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`.
 Its 16,490 nonempty function symbols describe 16,435 distinct pairs of
 virtual address and size. Aliases at the same range count once. The
-[sweep](../solver/isa/linked.py) closed **1,833** complete straight-line
+[sweep](../solver/isa/linked.py) closed **2,287** complete straight-line
 ranges for sequential memory preservation.
 The disassembler supplied no complete candidate ending in a supported
-transfer for 9,154 ranges. Lean rejected another 5,448 candidates, including
+transfer for 9,154 ranges. Lean rejected another 4,994 candidates, including
 unsupported instructions and windows outside executable segments.
 
 | Last instruction | Closed ranges | With work before the transfer, excluding ENDBR64 |
 | --- | ---: | ---: |
-| Near return | 747 | 607 |
-| Direct jump | 1,086 | 871 |
+| Near return | 1,084 | 944 |
+| Direct jump | 1,203 | 988 |
+
+The [shared decoder](../solver/Solver/Binary/Decode.lean) retained all
+1,833 prior ranges and added 454 with 3,450 instructions. These include
+indexed loads, sign and zero extensions, conditional moves, byte results,
+shifts, rotates and signed multiplies. [ScalarForm.frame](../solver/Solver/Isa/Jit/Scalar.lean)
+proves that a live, legal fall-through step advances RIP and preserves
+memory and every GPR outside its destination. Comparisons and tests can
+read memory. A memory destination that could change a byte fails the check.
 
 GNU `readelf` supplies the inventory and `objdump` proposes instruction
 lengths. Lean parses the ELF64 program headers with `Machine.Image`,
@@ -391,7 +399,7 @@ flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$W
 
 `linked.jsonl` records addresses, symbol aliases, widths, bytes, exit
 kinds and theorem names. Its SHA-256 is
-`9097df63b31d5016536946c1181b03e9a74365056f53cdd1383ff75ba6464fda`.
+`6e923916ed3f9207bea3ce501237992fd2b8bd519b1303b08994d758f79658d0`.
 `summary.json` also records the digest of `LinkedReplay.lean`.
 
 The default Flow property uses `tests/extractor/preempt.toml`. Pass

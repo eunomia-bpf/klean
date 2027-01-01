@@ -1,6 +1,7 @@
 import Solver.Isa.Jit.Elf
 import Solver.Isa.Jit.Literal
-import Solver.ThirdParty.EDSL.ELF.Format
+import Solver.Binary.Decode
+import Solver.Isa.Jit.Scalar
 
 /-! A sequential x86-64 invocation, from a linked virtual address through
 the first return or direct jump. Instruction lengths are proposals. Each
@@ -16,6 +17,7 @@ inductive Action where
   | mov (z : Size) (dst : GPR) (src : Operand)
   | alu (z : Size) (kind : BinKind) (dst : GPR) (src : Operand)
   | lea (z : Size) (dst : GPR) (ea : Ea)
+  | scalar (instruction : Op) (effect : X64.Footprint instruction)
   | exit
   | jump (disp : Val)
 
@@ -24,6 +26,7 @@ def Action.op : Action → Op
   | .mov z d src => .mov z (.reg d) src
   | .alu z k d r => .bin k z (.reg d) r
   | .lea z d ea => .lea z d ea
+  | .scalar op _ => op
   | .exit => X64.operation .exit
   | .jump d => .jmp (.rel d)
 
@@ -31,65 +34,18 @@ def Action.terminal : Action → Bool
   | .exit | .jump _ => true
   | _ => false
 
-private def field (n : Nat) (bs : Bytes) : Option Val := do
-  guard (bs.length == n)
-  let .ok v := EDSL.ELF.readNat bs 0 n | none
-  return BitVec.ofNat 64 v
-
-private def signed (n : Nat) (bs : Bytes) : Option Val := do
-  return ((← field n bs).setWidth (8 * n)).signExtend 64
-
-private def reg (lo hi : Nat) : GPR := GPR.ofIndex (Fin.ofNat 16 (lo % 8 + hi % 2 * 8))
-
-private def arithmetic (group : Nat) : Option BinKind :=
-  [BinKind.add, .or, .adc, .sbb, .and, .sub, .xor, .cmp][group]?
-
-/-- Single REX, no address-size override. SIB and legacy high byte
-registers are outside this subset. All fields consume the exact span. -/
+/-- Use the same exact-slice decoder as the binary graph. Retain the
+original action constructors for the common register and transfer forms. -/
 def decode (bs : Bytes) : Option Action := do
-  match bs with
-  | [0xf3, 0x0f, 0x1e, 0xfa] => return .landing
-  | [0xc3] => return .exit
-  | 0xe9 :: rest => return .jump (← signed 4 rest)
-  | 0xeb :: rest => return .jump (← signed 1 rest)
-  | _ =>
-    let (rex, body) := match bs with
-      | h :: t => if h.toNat / 16 == 4 then (h.toNat, t) else (0, bs)
-      | [] => (0, [])
-    let op :: args := body | none
-    let z := X64.width (rex.testBit 3)
-    if op.toNat / 8 == 0xb8 / 8 then
-      return .mov z (reg op.toNat rex) (.imm (← field z.bytes args))
-    if op.toNat / 8 == 0xb0 / 8 then
-      guard (rex != 0 || op.toNat % 8 < 4)
-      return .mov .b (reg op.toNat rex) (.imm (← field 1 args))
-    let m :: rest := args | none
-    let mode := m.toNat / 64
-    let group := m.toNat / 8 % 8
-    let r := reg group (rex / 4)
-    let b := reg m.toNat rex
-    if mode == 3 then
-      if op == 0xc7 && group == 0 then
-        return .mov z b (.imm (← signed 4 rest))
-      if op == 0x81 || op == 0x83 then
-        let imm ← signed (if op == 0x83 then 1 else 4) rest
-        return .alu z (← arithmetic group) b (.imm imm)
-      guard rest.isEmpty
-      if op == 0x89 then return .mov z b (.reg r)
-      if op == 0x8b then return .mov z r (.reg b)
-      let k ← arithmetic (op.toNat / 8)
-      if op.toNat % 8 == 1 then return .alu z k b (.reg r)
-      guard (op.toNat % 8 == 3)
-      return .alu z k r (.reg b)
-    guard (m.toNat % 8 != 4)
-    let rel := mode == 0 && m.toNat % 8 == 5
-    let disp ← if mode == 0 && !rel then field 0 rest
-               else signed (if mode == 1 then 1 else 4) rest
-    let ea : Ea := if rel then { ripRel := true, disp } else { base := some b, disp }
-    if op == 0x8d then return .lea z r ea
-    if op == 0x8b then return .mov z r (.mem ea)
-    guard (op.toNat % 8 == 3)
-    return .alu z (← arithmetic (op.toNat / 8)) r (.mem ea)
+  let some (.user i) := Solver.Binary.decode (bs.map UInt8.ofBitVec) | none
+  match i.op with
+  | .endbr64 => return .landing
+  | .ret => return .exit
+  | .jmp (.rel d) => return .jump d
+  | .mov z (.reg d false) a => return .mov z d a
+  | .bin k z (.reg d false) a => return .alu z k d a
+  | .lea z d ea => return .lea z d ea
+  | op => return .scalar op (← X64.footprint op)
 
 def check : List Bytes → Bool
   | [] => true
@@ -104,17 +60,22 @@ theorem Action.frame (a : Action) (n : Nat) (s : Cpu) (live : s.stopped = false)
     (legal : a.op.lockIllegal = false) :
     (a.run n s).mem = s.mem ∧ (a.terminal = false →
       (a.run n s).rip = s.rip + BitVec.ofNat 64 n ∧ (a.run n s).stopped = false) := by
+  by_cases linear : a.terminal = false
+  · have effect : X64.Footprint a.op := by
+      cases a with
+      | landing => exact ⟨none, .landing⟩
+      | mov _ d _ => exact ⟨some d, .mov⟩
+      | alu _ _ d _ => exact ⟨some d, .binary⟩
+      | lea _ d _ => exact ⟨some d, .lea⟩
+      | scalar _ f => exact f
+      | exit | jump => contradiction
+    obtain ⟨mem, pc, next, _⟩ := effect.form.frame s n live legal
+    exact ⟨mem, fun _ => ⟨pc, next⟩⟩
+  refine ⟨?_, fun h => (linear h).elim⟩
   simp only [run, X86.step, live, legal, Bool.false_eq_true, ite_false]
-  cases a with
-  | landing => exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
-  | lea z d ea => exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
-  | mov z d src => exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
-  | alu z k d r => cases k <;> exact ⟨rfl, fun _ => ⟨rfl, live⟩⟩
-  | exit =>
-    simp only [op, X64.operation, terminal, Bool.true_eq_false, false_implies, and_true]
-    split <;> cases h : s.ms <;> simp [Cpu.halt, h]
-  | jump d =>
-    simp only [op, Cpu.setRipChecked, terminal, Bool.true_eq_false, false_implies, and_true]
+  cases a <;> try contradiction
+  all_goals
+    simp only [op, X64.operation, Cpu.setRipChecked]
     split <;> cases h : s.ms <;> simp [Cpu.halt, h]
 
 abbrev Block := List Bytes

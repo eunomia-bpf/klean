@@ -103,7 +103,14 @@ def entry_facts(fn):
                 if not all(require(regs, v) for v in operands):
                     return None
                 continue
-            elif forward.intrinsic(ins) and TOTAL_INTRINSIC.fullmatch(ins["callee"]):
+            elif forward.intrinsic(ins) and (intrinsic := TOTAL_INTRINSIC.fullmatch(ins["callee"])):
+                # LLVM range violations produce poison. The emitted call omits
+                # the attributes, so admit only the full population-count range.
+                if "call_ranges" in ins:
+                    width = intrinsic[2]
+                    natural = [width, "0", str(int(width) + 1)]
+                    if intrinsic[1] != "ctpop" or any(r != natural for r in ins["call_ranges"]):
+                        return None
                 if not all(require(regs, v) for v in ins["args"]):
                     return None
                 continue

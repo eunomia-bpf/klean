@@ -165,6 +165,67 @@ class SweepProposals(unittest.TestCase):
                          '= false := by decide +kernel\n')
         dispatch.flow_cache.run_lean(code, len(bad), dispatch.flow_cache.MEMORY_MIB)
 
+    @staticmethod
+    def scalar_fn(call, decl="i8 @llvm.ctpop.i8(i8)", ty="i8"):
+        fn, = llvm.parse_ll(f"""
+define void @probe({ty} %x) {{
+entry:
+  %n = {call}
+  %c = icmp eq {ty} %n, 0
+  br i1 %c, label %yes, label %no
+yes:
+  ret void
+no:
+  ret void
+}}
+declare {decl}
+attributes #0 = {{ nounwind }}
+!0 = !{{i8 0, i8 4}}
+""")
+        return fn
+
+    def scalar_candidate(self, *args):
+        return dispatch.candidate("unit.c", self.scalar_fn(*args), False)
+
+    def test_full_population_count_ranges(self):
+        batch = [
+            self.scalar_candidate("call range(i8 0, 9) i8 @llvm.ctpop.i8(i8 %x)"),
+            self.scalar_candidate("tail call range(i32 0, 33) i32 @llvm.ctpop.i32(i32 noundef %x)",
+                                  "i32 @llvm.ctpop.i32(i32)", "i32"),
+        ]
+        self.assertEqual([row["residual"] for _, row in batch], [[], []])
+        dispatch.flow_cache.run_lean(dispatch.certificates(batch), len(batch),
+                                     dispatch.flow_cache.MEMORY_MIB)
+
+    def test_rejects_poisoning_ranges_before_replay(self):
+        pop = "i8 @llvm.ctpop.i8(i8 %x)"
+        arg = "i8 @llvm.ctpop.i8(i8 range(i8 0, 2) %x)"
+        # The emitted Fn no longer contains these source constraints.
+        cases = [
+            ("call range(i8 0, 4) " + pop,),
+            ("call range(i8 0, 8) " + pop,),
+            ("call range(i8 1, 9) " + pop,),
+            ("call range(i64 0, 33) i64 @llvm.ctpop.i64(i64 %x)", "i64 @llvm.ctpop.i64(i64)", "i64"),
+            ("call range(i8 0, 9) i8 @llvm.bitreverse.i8(i8 %x)", "i8 @llvm.bitreverse.i8(i8)"),
+            ("call " + arg,),
+            ("call range(i8 0, 9) " + arg,),
+            ("call i8 @llvm.umin.i8(i8 4, i8 range(i8 0, 2) %x)", "i8 @llvm.umin.i8(i8, i8)"),
+            ("call " + pop + ", !range !0",),
+            ("call " + pop + ", !range !{i8 0, i8 4}",),
+            ("call " + pop + "\n  #0, !range !0",),
+            ("call " + pop + r", !r\61nge !0",),
+            ("call " + pop, "range(i8 0, 4) i8 @llvm.ctpop.i8(i8)"),
+            ("call " + pop, r'range(i8 0, 4) i8 @"llvm.ctpop.i\38"(i8)'),
+            ("call " + pop, "i8 @llvm.ctpop.i8(i8 range(i8 0, 2))"),
+            ("call range(i8 0, 9) " + pop, "i8 @llvm.ctpop.i8(i8 range(i8 0, 2))"),
+        ]
+        for case in cases:
+            with self.subTest(case=case):
+                self.assertIsNone(self.scalar_candidate(*case))
+        plain = self.scalar_fn("call " + pop)
+        limited = self.scalar_fn("call " + pop, "range(i8 0, 4) i8 @llvm.ctpop.i8(i8)")
+        self.assertNotEqual(llvm.canon_fn(plain), llvm.canon_fn(limited))
+
     def test_tracks_casts_addresses_allocations_and_shifts(self):
         batch = [self.proposal("address")]
         self.assertEqual(batch[0][1]["residual"], [])

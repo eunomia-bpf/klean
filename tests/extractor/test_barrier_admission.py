@@ -3,7 +3,6 @@
 from pathlib import Path
 from io import StringIO
 import sys
-import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -32,8 +31,7 @@ class BarrierAdmission(unittest.TestCase):
         out = StringIO()
         K.emit_lean_fn(out, fn)
         definition = out.getvalue().partition("\ndef asmSites_")[0]
-        with tempfile.NamedTemporaryFile() as guard:
-            ssa.check([(dict(name=fn["name"]), definition, plans)], guard)
+        ssa.check([(dict(name=fn["name"]), definition, plans)])
 
     def test_instructions_are_rejected(self):
         self.assertEqual(ssa.returning_plans(parse("mfence")), {})

@@ -23,18 +23,21 @@ def entry_facts(fn):
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
         return None
-    terms = {"br", "cbr", "switch", "ret"}
+    terms = {"br", "cbr", "switch", "ret", "unreachable"}
     scalar = {"add", "sub", "mul", "and", "or", "xor", "icmp"}
     shifts = {"shl", "lshr", "ashr"}
     casts = {"ptrtoint", "inttoptr"}
     supported = scalar | shifts | casts | {"udiv", "sdiv", "urem", "srem", "zext",
                           "sext", "trunc", "select", "gep", "load", "store", "alloca",
-                          "phi", "freeze", "call"}
+                          "phi", "freeze", "call", "call_asm"}
+    pairs = {i["result"] for block in blocks.values() for i in block if "checked" in i}
     preds = {label: set() for label in blocks}
     needed = {label: set() for label in blocks}
     for label, body in blocks.items():
         if (not body or body[-1]["op"] not in terms or
-                any(i["op"] not in supported or ("byte_offset" in i and i["byte_offset"] is None)
+                any((i["op"] not in supported and not (
+                    i["op"] == "extractvalue" and "idx" in i and i["v"] in pairs))
+                    or ("byte_offset" in i and i["byte_offset"] is None and "indexed" not in i)
                     # Only casts over integral 64-bit pointers are emitted as integer casts.
                     or (i["op"] in casts and "pointer_bits" not in i)
                     for i in body[:-1])):
@@ -56,7 +59,7 @@ def entry_facts(fn):
 
     blocks_in = {}
     pending = set(blocks)
-    reads = False
+    reads = set()
     while pending:
         label = pending.pop()
         body = blocks[label]
@@ -72,7 +75,10 @@ def entry_facts(fn):
             regs.remove(name)
             op = ins["op"]
             if op == "load":
-                reads = True
+                reads.add(name[1:])
+                continue
+            if op == "phi" and all(not v.startswith("%") and require(regs, v)
+                                   for v, _ in ins["incoming"]):
                 continue
             if op in ("freeze", "alloca"):
                 continue
@@ -128,7 +134,7 @@ def entry_facts(fn):
                 pending.add(pred)
         blocks_in[label] = regs
     return [(label, sorted(n[1:] for n in blocks_in[label]))
-            for label in blocks if blocks_in[label]], reads
+            for label in blocks if blocks_in[label]], sorted(reads)
 
 
 # Return the emitted definition and its receipt for one proposed function.
@@ -137,7 +143,7 @@ def candidate(unit, fn, returns_twice):
     llvm = flow_summary.extract
     counts = Counter(i["op"] for _, _, i in llvm.instructions(fn))
     # The return model does not cover a call that returns more than once.
-    if counts["call"] and returns_twice:
+    if (counts["call"] or counts["call_asm"]) and returns_twice:
         return None
     proof = entry_facts(fn)
     if proof is None:
@@ -145,19 +151,21 @@ def candidate(unit, fn, returns_twice):
     facts, reads = proof
     out = StringIO()
     llvm.emit_lean_fn(out, fn)
-    # The supported syntax has no assembly. Keep the function
-    # declaration and omit the separate empty site inventory.
+    # Keep the complete emitted body, including assembly calls. Only the
+    # separate site inventory is outside the SSA property.
     code, sep, _ = out.getvalue().partition("\ndef asmSites_")
     if not sep:
         raise ValueError("missing emitted function boundary: " + fn["name"])
     code += "\n"
     # Checked arithmetic is emitted as an instruction, not as a call.
-    returning = any(i["op"] == "call" and "checked" not in i
+    # Arbitrary returns cover assembly too. Its result is never a word fact.
+    returning = any(i["op"] in ("call", "call_asm") and "checked" not in i
                     for _, _, i in llvm.instructions(fn))
     return code, dict(unit=unit, name=fn["name"],
                       ssa_sha256=sha256(code.encode()).hexdigest(),
                       blocks=len(fn["blocks"]), branches=counts["cbr"],
                       switches=counts["switch"], incoming=facts, returning=returning,
+                      required_loads=reads, assembly_calls=counts["call_asm"],
                       residual=["softwareContract"] if reads else [])
 
 
@@ -172,6 +180,9 @@ def certificates(batch):
         name = f"Dispatch{i}.fn_{llvm.lean_symbol(row['name'])}"
         goal, rule = (("VerifiedReturning", "verifiedReturning") if row["returning"]
                       else ("Verified", "verified"))
+        if row["required_loads"]:
+            reads += f' (some {json.dumps(row["required_loads"])})'
+            rule += "Slice"
         chunks.append(f"namespace Dispatch{i}\n{code}end Dispatch{i}\n"
                       f"theorem cert_{i} : {goal} {name} {reads} :=\n"
                       f"  {rule} (facts := [{facts}]) (by decide +kernel)\n")
@@ -224,6 +235,8 @@ def replay(work, build, pack, lock, extract, units):
         raise ValueError("incomplete dispatch replay")
     return dict(property="defined branch and switch selectors", unit="emitted SSA function",
                 theorem="Solver.EndToEnd.Dispatch.verified",
+                conditional_theorem="Solver.EndToEnd.Dispatch.verifiedSlice",
+                returning_conditional_theorem="Solver.EndToEnd.Dispatch.verifiedReturningSlice",
                 returning_theorem="Solver.EndToEnd.Dispatch.verifiedReturning",
                 returning=dict(LocallyCertified=totals["returning_proved"],
                                ClosedForProperty=totals["returning_closed"]),

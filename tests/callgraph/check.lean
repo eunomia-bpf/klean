@@ -342,7 +342,8 @@ private def answer (name : String) (v : Val) : Fn :=
 private def dispatchStore (v : Val) (keys : List String) (slots := [0, 1])
     (extra : List Stmt := []) : Memory.Code :=
   let call : Call := { callee := .indirect (.reg "fp"), args := [], ret := some (.i 32) }
-  let caller := function "save" ([⟨some "x", .call call⟩] ++ extra ++ [saveWord (.reg "x")])
+  let caller := { function "save" ([⟨some "x", .call call⟩] ++ extra ++ [saveWord (.reg "x")])
+    with params := [("p", .ptr), ("fp", .ptr)] }
   .fork 2
     (.fork 1
       (.leaf 0 ⟨⟨10, answer "a" (.int 32 1), []⟩, false, [], none⟩)
@@ -360,5 +361,36 @@ example : checkedPayload (dispatchStore .poison ["x"]) = false := by decide +ker
 example : checkedPayload (dispatchStore .poison ["x"] [0]) = false := by decide +kernel
 example : checkedPayload (dispatchStore .null []) = false := by decide +kernel
 example : checkedPayload (dispatchStore .null ["x"] [0, 1] [loadWord]) = false := by decide +kernel
+
+-- Keep the proposed source list fixed when overwriting the saved call result.
+private def transformResult (op : String) (args : List Val) (dst := "x") : Memory.Code :=
+  let call : Call := { callee := .fn op, args, ret := some (.i 32) }
+  dispatchStore .null ["x"] [0, 1] [⟨some dst, .call call⟩]
+
+-- Resume with the first slot's result and observe the next shared request.
+private def storeAfterReturn (code : Memory.Code) : Option EffectRequest := do
+  let caller ← code.lookup 2
+  let .running f ← Effect.enter caller.fn [32, 64] { mem := Mem.empty } | none
+  let ⟨name, .call c⟩ :: rest := f.block.body | none
+  let .running g := Payload.resumeCall f rest name c (.word 1) | none
+  let resolve : Effect.Resolve := fun _ p _ => some p.toUInt64
+  let .tau (.running h) := Effect.next resolve g | none
+  let .vis req _ := Effect.next resolve h | none
+  return req
+
+example : Payload.Verified (transformResult "llvm.bswap.i32" [.reg "x"]) :=
+  Payload.verified (g := memoryGraph) (by decide +kernel)
+example : storeAfterReturn (transformResult "llvm.bswap.i32" [.reg "x"]) =
+    some (.store .normal 32 4 0x01000000 .none) := rfl
+example : checkedPayload (transformResult "llvm.umin.i32" [.reg "x", .poison]) = false :=
+  by decide +kernel
+example : checkedPayload (transformResult "llvm.fshl.i32" [.reg "x", .reg "y", .reg "x"]) =
+    false := by decide +kernel
+example : checkedPayload (transformResult "llvm.ctlz.i32" [.int 32 0, .int 1 1]) = false :=
+  by decide +kernel
+example : storeAfterReturn (transformResult "llvm.ctlz.i32" [.int 32 0, .int 1 1]) =
+    some (.storePoison 32 4) := rfl
+example : checkedPayload (transformResult "llvm.ctlz.i32" [.int 32 0, .int 1 1] "unused") =
+    true := by decide +kernel
 
 end CallGraphTests

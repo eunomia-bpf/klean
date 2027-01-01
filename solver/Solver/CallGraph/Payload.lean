@@ -25,8 +25,9 @@ def accepts (g : Graph) (code : Code) (r : Row) (b : Entry) (st : Stmt) : Bool :
   match st.body with
   | .call a =>
     let tracked := st.result.any (sources b).keys.contains
-    if (scalarCall a).isSome then !tracked
-    else Memory.importOK g code r b false a &&
+    match scalarCall a with
+    | some (op, _) => !tracked || (op.preservesWords && a.args.all (source (sources b)))
+    | none => Memory.importOK g code r b false a &&
       (!tracked || (a.ret.isSome && (b.targets a).all fun j => (code.lookup j).any returnsWord))
   | _ => checkStmt (sources b) st
 
@@ -125,6 +126,30 @@ private def safe (g : Graph) (code : Code) (b : Entry) : Outcome → Prop
   | .vis req k => (∀ a w, req ≠ .storePoison a w) ∧
       ((∀ n, req ≠ .call n) → ∀ res, valid g code b (k res))
 
+private theorem wordArgs {ns : Sources} {rt : Rt} {w : Nat} {args : List Val} {xs : List Scalar}
+    (clean : Clean ns rt) (ok : args.all (source ns) = true)
+    (inputs : args.mapM (evalScalar rt w) = some xs) :
+    ∃ ws : List Word, xs = ws.map Scalar.word := by
+  induction args generalizing xs with
+  | nil => cases inputs; exact ⟨[], rfl⟩
+  | cons a args ih =>
+    simp only [List.all_cons, Bool.and_eq_true] at ok
+    simp [List.mapM_cons, Option.bind_eq_some_iff] at inputs
+    obtain ⟨v, hv, vs, hvs, rfl⟩ := inputs
+    obtain ⟨ws, rfl⟩ := ih ok.2 hvs
+    cases v with
+    | poison => exact (value clean ok.1 w hv).elim
+    | word x => exact ⟨x :: ws, rfl⟩
+
+theorem scalarDefined {ns : Sources} {rt : Rt} {op : ScalarOp} {w : Nat}
+    {args : List Val} {xs : List Scalar} {v : Scalar} (clean : Clean ns rt)
+    (known : op.preservesWords = true) (ok : args.all (source ns) = true)
+    (inputs : args.mapM (evalScalar rt w) = some xs) (run : op.eval w xs = some v) :
+    v ≠ .poison := by
+  obtain ⟨ws, rfl⟩ := wordArgs clean ok inputs
+  obtain ⟨_, rfl⟩ := ScalarOp.word_of_eval known run
+  simp
+
 private theorem progress {f : Frame} (addr : Resolve) (h : valid g code b (.running f)) :
     safe g code b (next addr f) := by
   obtain ⟨clean, same, ret, r, all, here⟩ := h
@@ -159,11 +184,13 @@ private theorem progress {f : Frame} (addr : Resolve) (h : valid g code b (.runn
         | call a =>
           simp only [internal, Option.isSome_iff_exists] at localStep
           obtain ⟨⟨op, w⟩, found⟩ := localStep
-          simp [accepts, found] at ok
           simp only [applyInstr, found, Option.bind_eq_bind, Option.bind_eq_some_iff,
             Option.pure_def, Option.some.injEq] at step
-          obtain ⟨_, _, _, _, rfl⟩ := step
-          exact bindClean clean (by simp [ok])
+          obtain ⟨_, inputs, _, run, rfl⟩ := step
+          apply bindClean clean
+          intro tracked
+          simp [accepts, found, tracked] at ok
+          exact scalarDefined clean ok.1 (List.all_eq_true.mpr ok.2) inputs run
         | _ =>
           apply internalClean (st := ⟨name, _⟩) clean _ step
           all_goals first | exact ok | cases name <;> simp [Solver.EndToEnd.DefinedStores.LoadResult, sources]
@@ -256,11 +283,13 @@ private theorem transfer (ok : checkPart g code code = true) (h : inv g code c s
     simp only [inv, switch, DMA.update, ↓reduceIte]
     exact ⟨caller, hit, resumeOK _ cur, rest⟩
   | external pc call ext missing =>
+    simp at ext
     rw [pc] at cur
     obtain ⟨_, _, _, r, _, here⟩ := cur
     simp [ReadOnly.choices, Code.lookup_image, found] at missing
     simp [call, accepts, ext, Memory.importOK, missing] at here
   | @invoke f name a rest j body args rt x pc call ext target callee entry =>
+    simp at ext
     rw [pc] at cur
     obtain ⟨clean, same, ret, r, all, here⟩ := cur
     simp [ReadOnly.choices, Code.lookup_image, found] at target
@@ -268,8 +297,7 @@ private theorem transfer (ok : checkPart g code code = true) (h : inv g code c s
     obtain ⟨dest, hit, rfl⟩ := callee
     obtain ⟨y, entered, initial⟩ := start ok hit args rt
     cases Option.some.inj (entry.symm.trans entered)
-    simp only [call, List.all_cons, accepts, ext, Bool.false_eq_true, ↓reduceIte,
-      Bool.and_eq_true] at here
+    simp only [call, List.all_cons, accepts, ext, Bool.and_eq_true] at here
     simp only [inv, switch, DMA.update, ↓reduceIte]
     refine ⟨dest, hit, initial, b, found, ?_, tail⟩
     intro v word

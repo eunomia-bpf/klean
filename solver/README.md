@@ -33,7 +33,8 @@ klean-solve flow calls --work-dir <ir> --json calls.json
 Each closed function reaches a return for all arguments of its declared
 widths, and every direct call runs the body of another closed function of the
 same program (`Solver.Llvm.Symbolic.Closed`). No contract or pack is
-read. Loops, recursion, indirect or undefined calls, memory access,
+read. Pointer comparisons, `freeze` of a defined operand and scalar intrinsics
+with no poison-producing operand are followed. Loops, recursion, indirect or undefined calls, memory access,
 assembly and operations which can trap or produce poison stay open. 
 A program is one translation unit. `--link` also treats the snapshot as one
 link image and imports the only non-local, non-replaceable definition of a

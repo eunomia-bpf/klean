@@ -304,6 +304,12 @@ def category(row):
     return "balanced, entry requirement" if req else "balanced, no requirement"
 
 
+def handler(row):
+    """The condition of `Resource.Nested.balanced` on a summary."""
+    req, _, deltas = row["summary"]
+    return req == 0 and all(d == 0 for d in deltas)
+
+
 def integer(n):
     return str(n) if n >= 0 else f"({n})"
 
@@ -410,6 +416,7 @@ def main():
     certified = [rows[i] for i in keys if rows[i]["unit"] != "*"]
     defined = [r for r in rows if r["unit"] != "*"]
     active = [r for r in certified if r["active"]]
+    handlers = [r for r in certified if handler(r)]
     roots = {name: [r.get("summary", [None])[0] for r in defined if r["name"] == name]
              for name in args.root}
     rejected = sorted(name for name, reqs in roots.items() if reqs != [0])
@@ -419,6 +426,9 @@ def main():
         active_categories=dict(Counter(map(category, active))),
         without_assumed_callees=sum(not r["open"] for r in certified),
         active_without_assumed_callees=sum(not r["open"] for r in active),
+        handler_eligible=dict(
+            without_assumed_callees=sum(not r["open"] for r in handlers),
+            with_assumed_callees=sum(r["open"] for r in handlers)),
         unsummarized=dict(Counter(r["reason"] for r in defined if "summary" not in r)),
         rejected_roots=rejected, replayed=not args.propose_only)
     if args.json:

@@ -47,7 +47,9 @@ UNITS = {
                      + call("deeper") + DEC + "  br label %out\nout:\n  ret void\n")
             + define("grows", "  br label %loop\nloop:\n" + INC
                      + "  br i1 %c, label %loop, label %out\nout:\n  ret void\n")
-            + straight("twice", call("either")),
+            + straight("twice", call("either"))
+            # Balanced only if the callee outside these units preserves the counter.
+            + straight("outside", call("elsewhere")),
     "b.ll": straight("either", INC),
     "c.ll": straight("either"),
     # LLVM instructions which write the counter or expose its address.
@@ -96,7 +98,10 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(found, {
             "unlock": (1, 0, [-1]), "lock": (0, 1, [1]), "nested": (0, 2, [0]),
             "weighted": (0, 512, [0]), "again": (0, 1, [0]),
-            "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0])})
+            "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0]), "outside": (0, 0, [0])})
+        # "nested" qualifies as a handler; "lock" and "unlock" do not.
+        self.assertEqual(report["stats"]["handler_eligible"],
+                         {"without_assumed_callees": 6, "with_assumed_callees": 1})
         self.assertEqual(report["stats"]["unsummarized"], {
             "unmodeled counter update": 11, "callee without summary": 2, "unbounded height": 1,
             "no fixed point": 1})

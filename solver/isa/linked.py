@@ -95,7 +95,8 @@ def propose(elf, ranges, path):
                 print(pc, *map(len, parts[:prefix]), file=out)
                 proposals[pc, size] = parts[:prefix]
         landings = {}
-        for target in sorted({target for _, target in edges}):
+        tails = {tail_target(pc, parts) for (pc, _), parts in proposals.items()} - {None}
+        for target in sorted({target for _, target in edges} | tails):
             if target in entries and target in insns:
                 landings[target] = insns[target]
                 print("landing", target, len(insns[target]), file=out)
@@ -106,6 +107,105 @@ def propose(elf, ranges, path):
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
     return proposals, whole, ports, gates, edges, sources, landings
+
+
+def tail_target(pc, parts):
+    """Propose where a final direct JMP goes. Lean recomputes the address."""
+    raw = parts[-1]
+    if (raw[0], len(raw)) not in ((0xe9, 5), (0xeb, 2)):
+        return None
+    disp = int.from_bytes(raw[1:], "little", signed=True)
+    return (pc + sum(map(len, parts)) + disp) % (1 << 64)
+
+
+def replay_tails(elf, work, ranges, rows, landings):
+    """Bind each final direct jump to a function entry and, when the destination
+    is a checked straight-line block, continue the same execution into it."""
+    raw = elf.read_bytes()
+    loads, header = pointers.load_map(raw, elf)
+    _, symbols = pointers.inventory(raw, {})
+    entries = defaultdict(list)
+    for key in ranges:
+        entries[key[0]].append(key)
+    blocks = {int(r["pc"], 16): r for r in rows if r["exit"] != "conditional_graph"}
+
+    def chunks(data, widths):
+        out, pos = [], 0
+        for width in widths:
+            out.append(list(data[pos:pos + width]))
+            pos += width
+        return out
+
+    def entry(key):
+        table, slot = symbols[key]
+        return f"⟨{table}, {slot}, {key[0]}, {key[1]}⟩"
+
+    sources = [r for r in rows if r["exit"] == "direct_jump"]
+    missed, found = Counter(), []
+    proof = work / "TailReplay.lean"
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedTail", "import Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedTail",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 32768", *header, sep="\n", file=out)
+        for row in sources:
+            pc, size = int(row["pc"], 16), row["size"]
+            key = pc, row.get("extent", size)
+            parts = chunks(bytes.fromhex(row["bytes"]), row["widths"])
+            target = tail_target(pc, [bytes(part) for part in parts])
+            if target is None:
+                missed["unsupported_jump"] += 1
+                continue
+            if not entries.get(target):
+                missed["no_entry"] += 1
+                continue
+            if len(entries[target]) > 1:
+                missed["ambiguous_extent"] += 1
+                continue
+            dest = entries[target][0]
+            first = landings.get(target)
+            if not first or len(first) > dest[1]:
+                missed["no_complete_instruction"] += 1
+                continue
+            src = pointers.locate(loads, pc, size)
+            dst = pointers.locate(loads, target, len(first))
+            if (not src or not src[2] & 1 or not dst or not dst[2] & 1
+                    or key not in symbols or dest not in symbols):
+                missed["unbound_range"] += 1
+                continue
+            body = blocks.get(target)
+            # The block must belong to this symbol and stay inside the mapping.
+            if (body and body.get("extent", body["size"]) == dest[1]
+                    and pointers.locate(loads, target, body["size"])):
+                onward = chunks(bytes.fromhex(body["bytes"]), body["widths"])
+            else:
+                onward = []
+            name = f"tail{len(found)}"
+            print(f"theorem {name} : Receipt binary image ⟨{entry(key)}, {parts}, {entry(dest)}, "
+                  f"{first}, {onward}⟩ := replay parsed ok{src[0]} mem{src[0]} "
+                  f"ok{dst[0]} mem{dst[0]} (by decide +kernel)", file=out)
+            print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                  'throwError "tail transfer audit failed"', file=out)
+            found.append(dict(pc=row["pc"], size=size, symbols=row["symbols"], bytes=row["bytes"],
+                              target=hex(target), target_extent=dest[1],
+                              target_symbols=sorted(ranges[dest]), first=bytes(first).hex(),
+                              continued_steps=len(onward), theorem=name, residual=[]))
+    subprocess.run(["lake", "env", "lean", "-j2", "-s65536", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    receipts = work / "tail-transfers.jsonl"
+    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in found))
+
+    def tiers(count):
+        return dict(Extracted=len(sources), LocallyCertified=count,
+                    ConditionallyMachineVerified=count, ClosedForProperty=count)
+
+    return dict(property="Every completed straight-line execution leaves RIP at a function entry",
+                unit="distinct linked range ending in a direct jump", missed=missed,
+                targets=len({r["target"] for r in found}), receipts_sha256=digest(receipts),
+                proof_sha256=digest(proof), tiers=tiers(len(found)),
+                continued=dict(
+                    property="Same CPU state and store run the destination to RET or a direct jump",
+                    tiers=tiers(sum(bool(r["continued_steps"]) for r in found))))
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -303,6 +403,7 @@ def replay(elf, work, *, ports_only=False):
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
     conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
+    tail_report = replay_tails(elf, work, ranges, rows, checked_landings)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
@@ -316,6 +417,7 @@ def replay(elf, work, *, ports_only=False):
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
                   range_bound=range_report, conditional_targets=conditional,
+                  tail_transfers=tail_report,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),

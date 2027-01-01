@@ -159,6 +159,27 @@ def main():
                                          cwd=ROOT, text=True)
         report = json.loads(result)
         assert report["conditional_targets"]["tiers"]["ClosedForProperty"] == 1
+        tails = report["tail_transfers"]
+        assert set(tails["tiers"].values()) == {2} and not tails["missed"], tails
+        assert set(tails["continued"]["tiers"].values()) == {2} and tails["targets"] == 1
+        jumps = [json.loads(line) for line in (out / "tail-transfers.jsonl").read_text().splitlines()]
+        assert {r["symbols"][0] for r in jumps} == {"transfer", "long_transfer"}
+        assert all(r["target_symbols"] == ["alias_read", "read"] and r["continued_steps"] == 4
+                   for r in jumps)
+        # Neither another destination address nor other destination bytes pass.
+        proof = (out / "TailReplay.lean").read_text()
+        entry_pc = int(jumps[0]["target"], 16)
+        size = jumps[0]["target_extent"]
+        first = str(list(bytes.fromhex(jumps[0]["first"])))
+        for label, changed in (("WrongEntry", proof.replace(f", {entry_pc}, {size}⟩",
+                                                           f", {entry_pc + 1}, {size}⟩")),
+                               ("WrongFirst", proof.replace(first, "[195]"))):
+            assert changed != proof
+            bad = work / f"{label}.lean"
+            bad.write_text(changed)
+            refused = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            assert refused.returncode and "is false" in refused.stdout, refused.stdout
         totals = report["tiers"]
         assert totals["Extracted"] == range_count and totals["ClosedForProperty"] == 7
         linked = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]

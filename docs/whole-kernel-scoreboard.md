@@ -35,6 +35,8 @@ inline assembly inventories.
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 1,093 | 1,093 | 1,093 |
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
+| [RIP at a function entry after a direct tail jump](#direct-tail-jumps), linked x86-64 ranges | 1,242 | 1,204 | 1,204 | 1,204 |
+| [Execution continued through the destination](#direct-tail-jumps), linked x86-64 ranges | 1,242 | 106 | 106 | 106 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -162,6 +164,27 @@ executable load segment. Its bytes are fetched from the resulting state.
 The property stops before executing the destination. It gives no credit
 for source write exclusion, reachability of the branch, address translation
 or destination behavior.
+
+### Direct tail jumps
+
+The minimal image has **1,242** checked straight-line ranges that end in a
+direct JMP. Lean verified that **1,204** of them leave RIP at a sized
+function entry in the same ELF64 file, reaching 730 distinct entries. The
+other 38 targets are not function entries.
+
+[`LinkedTail`](../solver/Solver/EndToEnd/LinkedTail.lean) runs the source on
+the loaded image from any prior registers and memory. Every execution that
+finishes the block has the checked entry in RIP, memory equal to the loaded
+image, and the first instruction of the destination at RIP. For **106**
+ranges the destination is itself a checked straight-line block. The same
+registers, flags and memory then run it to its RET or direct JMP, and both
+blocks preserve memory. Only one transfer is composed.
+
+The `tail_transfers` report and `tail-transfers.jsonl` record source and
+destination names, the destination bytes and the continued instruction
+count. These claims cover the selected processor without interference. They
+give no reachability from boot and say nothing about destinations with
+stores, branches or calls.
 
 ### Linked scalar store footprints
 

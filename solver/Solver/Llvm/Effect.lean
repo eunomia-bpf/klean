@@ -40,7 +40,7 @@ def privatePtr (r : Rt) (ptr : Val) : Bool :=
 def internal (r : Rt) : Instr → Bool
   | .load (.i _) ptr _ | .store (.i _) ptr _ _ => privatePtr r ptr
   | .load .. | .store .. => false
-  | .call c => (countCall c).isSome || (reversalCall c).isSome
+  | .call c => (scalarCall c).isSome
   | _ => true
 
 def access {α : Type} (resolve : Rt → Word → Nat → Option α) (r : Rt) (ty : Ty) (ptr : Val) :
@@ -164,7 +164,20 @@ theorem next_count {f : Frame} {name : Option String} {c : Call} {rest : List St
     (known : (countCall c).isSome = true)
     (step : applyInstr f.rt name (.call c) = some t) :
     next resolve f = .tau (resume f rest t) := by
-  simp [next, internal, body, known, step]
+  cases h : scalarCall c with
+  | none => simp [countCall, h] at known
+  | some _ => simp [next, internal, body, h, step]
+
+/-- A recognized overload consumes just the SSA operands. A deferred
+poison result binds normally, without an external call or a memory effect. -/
+theorem next_scalar {f : Frame} {name : Option String} {c : Call} {rest : List Stmt}
+    {op : ScalarOp} {w args v} (resolve : Resolve)
+    (body : f.block.body = ⟨name, .call c⟩ :: rest)
+    (known : scalarCall c = some (op, w))
+    (inputs : c.args.mapM (evalScalar f.rt w) = some args)
+    (result : op.eval w args = some v) :
+    next resolve f = .tau (resume f rest (f.rt.bindResult name v)) := by
+  simp [next, internal, body, known, applyInstr, inputs, result]
 
 abbrev platform (p : Platform) : Platform := { p with ControlState := Control }
 abbrev State (p : Platform) := MachineState (platform p)
@@ -623,7 +636,7 @@ theorem mmio_readback {cfg : DeviceConfig} {b : Binding} {s : System p cfg.spec}
       (List.replicate (s.bus dev).length .tau ++ [.vis (.mmioRead c dev r.address r.width v)]) t ∧
       (t.cpus c).control = resume f rest (f.rt.bindResult name (.word (maskU bits v.toNat))) ∧
       t.bus dev = [] ∧ t.devices dev = (if r.r2c then DeviceConfig.put bank r 0 else bank) ∧
-      t.iommu = s.iommu ∧ t.memory = s.memory := by
+      t.iommu = s.iommu ∧ t.memory = s.memory ∧ (t.cpus c).tlb = (s.cpus c).tlb := by
   intro bank v
   let u : System p cfg.spec := { s with devices := DMA.update s.devices dev bank
                                         bus := DMA.update s.bus dev [] }
@@ -644,8 +657,68 @@ theorem mmio_readback {cfg : DeviceConfig} {b : Binding} {s : System p cfg.spec}
     (.io u c dev ⟨r.space, r.address, r.width, v, false⟩ t [] mmio route issue)
   rw [show Bus.Access.event ⟨r.space, r.address, r.width, v, false⟩ c dev =
     .mmioRead c dev r.address r.width v by simp [Bus.Access.event, mmio]] at step
-  refine ⟨_, path.trans (.single (.cpu c ready step)), ?_, ?_, ?_, rfl, rfl⟩
+  refine ⟨_, path.trans (.single (.cpu c ready step)), ?_, ?_, ?_, rfl, rfl, ?_⟩
   all_goals simp [setControl, DMA.update, reply, t] <;> rfl
+
+/-- Compose a translated register read, an arbitrary private computation
+and a posted write. The address is checked again after the computation.
+This constructs one uninterrupted trace. It gives no atomicity guarantee.
+The register reflects read-to-clear until the new write is flushed. -/
+theorem mmio_transform {cfg : DeviceConfig} {b : Binding} {s : System p cfg.spec}
+    {c dev : Nat} {f : Frame} {name bits src dst value ra wa body rest}
+    {r : Register} {out : Rt} {x : Word}
+    (pc : (s.cpus c).control = .running f)
+    (code : f.block.body = ⟨name, .load (.i bits) src ra⟩ ::
+      (body ++ ⟨none, .store (.i bits) dst value wa⟩ :: rest))
+    (route : routed (p := p) (d := cfg.spec) b s c r.address r.width (some dev) = true)
+    (mmio : r.space = .mmio) (det : r.nondeterministic = false) (posted : r.posted = true)
+    (found : cfg.registers.find? (fun a =>
+      a.address == r.address && a.space == r.space && a.width == r.width) = some r)
+    (ok : cfg.validBank = true)
+    (valid : Bus.Valid cfg (s.devices dev) (s.bus dev))
+    (same : access b.locate out (.i bits) dst = access b.locate f.rt (.i bits) src)
+    (word : evalScalar out bits value = some (.word x))
+    (fits : r.fits (maskU bits x).toUInt64 = true) :
+    let bank : Bank := Bus.drain cfg.spec (s.devices dev) (s.bus dev)
+    let v := bank.value r.space r.address
+    let loaded := f.rt.bindResult name (.word (maskU bits v.toNat))
+    let y := (maskU bits x).toUInt64
+    runInternal loaded body = some out →
+    ∃ t, Steps (machine p cfg.spec b) s
+      ((List.replicate (s.bus dev).length .tau ++ [.vis (.mmioRead c dev r.address r.width v)]) ++
+       List.replicate body.length .tau ++ [.vis (.mmioWrite c dev r.address r.width y)]) t ∧
+      (t.cpus c).control = resume f rest out ∧ t.bus dev = [(r, y)] ∧
+      t.devices dev = (if r.r2c then DeviceConfig.put bank r 0 else bank) ∧
+      t.iommu = s.iommu ∧ t.memory = s.memory := by
+  intro bank v loaded y checked
+  let tail : List Stmt := ⟨none, .store (.i bits) dst value wa⟩ :: rest
+  obtain ⟨t, read, atLoad, empty, state, io, mem, tlb⟩ :=
+    mmio_readback pc code route mmio det found ok valid
+  let g : Frame := { f with rt := out, block := { f.block with body := tail } }
+  let u := setControl (p := DMA.platform p cfg.spec) t c (.running g)
+  have middle : Steps (machine p cfg.spec b) t (List.replicate body.length .tau) u :=
+    internal_steps (p := p) (d := cfg.spec) b t c { f with rt := loaded } body tail atLoad checked
+  have atStore : (u.cpus c).control = .running g := by simp [u, setControl]
+  have route' : routed (p := p) (d := cfg.spec) b u c r.address r.width (some dev) = true := by
+    have cache : (u.cpus c).tlb = (s.cpus c).tlb := by simpa [u, setControl] using tlb
+    simp only [routed, atStore, pc, cache, g, tail, operand, code, same] at route ⊢
+    exact route
+  obtain ⟨_, op, _⟩ := routed_hit route
+  simp only [pc, operand, code, access, Option.bind_eq_bind, Option.bind_eq_some_iff,
+    Option.pure_def, Option.some.injEq, Prod.mk.injEq] at op
+  obtain ⟨_, _, _, _, _, _, _, _, _, width⟩ := op
+  rw [← width] at route'
+  have lookup : cfg.spec.addressMap.find? (fun a =>
+      a.address == r.address && a.space == .mmio && a.width == typeSize (.i bits)) = some r := by
+    rw [width, ← mmio]
+    exact found
+  obtain ⟨z, write, queue, banks, dma, ram, done⟩ :=
+    posted_store (p := p) (d := cfg.spec) (f := g) (bits := bits) (align := wa)
+      (ptr := dst) (value := value) (rest := rest) atStore rfl word route' lookup fits posted
+  rw [width] at write
+  exact ⟨z, (read.trans middle).trans (.single write), done,
+    queue.trans (by change t.bus dev ++ _ = _; rw [empty]; rfl),
+    (congrFun banks dev).trans state, dma.trans io, ram.trans mem⟩
 
 /-- The same private computation can run before or after any finite raw
 hardware trace, with identical final state. This does not move a shared

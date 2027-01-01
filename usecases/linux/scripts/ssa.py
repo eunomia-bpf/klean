@@ -39,7 +39,8 @@ def lowered(fn):
     """Accept pointer casts and checked arithmetic that the emitter models.
 
     A cast can lose pointer provenance, so only properties that hold for every
-    register value may use this. A field read counts only on a checked pair.
+    register value may use this. A field read counts only on a checked pair
+    or on a call result that `call_fields` admitted.
     """
     pairs = {i["result"] for _, ins in fn["blocks"] for i in ins
              if i["op"] == "call" and "checked" in i}
@@ -49,9 +50,33 @@ def lowered(fn):
             return True
         if ins["op"] == "call":
             return "checked" in ins
-        return ins["op"] == "extractvalue" and "idx" in ins and ins["v"] in pairs
+        return (ins["op"] == "extractvalue" and "idx" in ins and
+                (ins["v"] in pairs or ins.get("call_field", False)))
 
     return accepts
+
+
+TWO_WORDS = r"\{ (?:i(?:[1-9]|[1-5]\d|6[0-4])|ptr), (?:i(?:[1-9]|[1-5]\d|6[0-4])|ptr) \}"
+FIELD = re.compile(rf"extractvalue {TWO_WORDS} (%[\w.$-]+), ([01])(?=\s*(?:,\s*!|$))")
+
+
+def call_fields(fn):
+    """Model a field read of a two-word result of a call that may return.
+
+    The returning-call machine leaves the register pairs arbitrary when the
+    selected CPU resumes, so both fields of the result are arbitrary words.
+    A read of any other aggregate stays unmodelled, since it would only fault.
+    """
+    results = {i["result"] for _, ins in fn["blocks"] for i in ins if may_return(i)}
+
+    def annotate(ins):
+        if ins["op"] == "extractvalue" and "idx" not in ins:
+            field = FIELD.match(ins["raw"])
+            if field and field[1] in results:
+                return dict(ins, v=field[1], idx=int(field[2]), call_field=True)
+        return ins
+
+    return dict(fn, blocks=[(label, [annotate(i) for i in ins]) for label, ins in fn["blocks"]])
 
 
 def read_only_candidate(fn, *, calls=False):
@@ -241,6 +266,7 @@ def returning_plans(fn):
     result = {}
     if not calls_out(fn):
         return result
+    fn = call_fields(fn)
     if read_only_candidate(fn, calls=True):
         result["returning_read_only"] = {}
     if bound := returning_step_plan(fn):
@@ -269,7 +295,8 @@ def candidates(work, build, pack, inventory):
             if not proposed:
                 continue
             out = StringIO()
-            extract.emit_lean_fn(out, fn)
+            # The identity above hashes the parsed body; field reads are for replay.
+            extract.emit_lean_fn(out, call_fields(fn) if RETURNING.keys() & proposed else fn)
             definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
             if not marker or any(extract.asm_sites(fn)):
                 raise ValueError("unexpected assembly in SSA replay: " + key)

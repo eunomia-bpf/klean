@@ -148,6 +148,7 @@ jobs:
           python3 tests/extractor/test_dispatch_sweep.py
           python3 tests/extractor/test_indexed_gep.py
           python3 tests/extractor/test_lowered_admission.py
+          python3 tests/extractor/test_call_fields.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks

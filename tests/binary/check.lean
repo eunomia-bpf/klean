@@ -1,4 +1,4 @@
-import Solver.Binary.Forward
+import Solver.Binary.Move
 import Solver.Certificate.RipLea
 import Lean.Data.Json
 
@@ -207,8 +207,9 @@ numeric literals for kernel replay. --whole checks control flow and --direction
 checks the direction flag. Both modes include the complete
 file, program headers, exact instruction windows and optional symbol slots.
 --backward binds descending copies and their enclosing overlap tests and
-returns to the complete file. --forward checks REP and counted transfers under
-a clear DF premise. The default checks fragments with file binding at runtime. -/
+returns to the complete file. --forward checks REP and counted transfers,
+forward copies through RET and both paths of matching overlap tests.
+The default checks fragments with file binding at runtime. -/
 
 private structure Region where
   name : String
@@ -318,17 +319,65 @@ private def emitFile (file : ByteArray) (img : Image) : IO (Array (Nat × Nat)) 
     IO.println s!"  simp [segments, text{base}, Mapping.segment]"
   return exec.map fun (base, last, _) => (base, last)
 
+private structure ForwardSites where
+  fragments : Std.HashSet Nat := {}
+  copies : Std.HashMap Nat Chunks := {}
+  dispatch : Std.HashMap Nat (Transfer.Overlap.Layout × Chunks × Nat) := {}
+
+private def segmentBase (exec : Array (Nat × Nat)) (pc : Nat) (xs : Chunks) : IO Nat := do
+  let some (base, _) := exec.find? (fun (a,b) => a ≤ pc && pc + xs.flatten.length ≤ b)
+    | throw (IO.userError "missing executable segment")
+  return base
+
+-- A jump may precede its target in the input, or lie in a separate region.
+-- Require a verified entry at the exact target before emitting a joint proof.
+private def moves (sites : ForwardSites) : IO Nat := do
+  let mut count := 0
+  for pc in sites.dispatch.keys.toArray.qsort (· < ·) do
+    let some (l, xs, base) := sites.dispatch[pc]? | continue
+    let dest := l.target (Transfer.Forward.addr pc)
+    unless canonical dest do continue
+    let some ys := sites.copies[dest.toNat]? | continue
+    let arg := s!"⟨{l.disp.toNat}, {l.jumpLen}, {l.repLen}⟩"
+    IO.eprintln s!"overlap copy {address pc} -> {address dest.toNat}"
+    IO.println s!"theorem dispatch{pc} : Transfer.Overlap.Linked binary {pc} {arg} {xs} :="
+    IO.println s!"  Transfer.Overlap.linked parsed valid{base} mem{base}"
+    IO.println "    (by decide +kernel) (by decide +kernel) (by decide +kernel)"
+    IO.println s!"theorem move{pc} : Transfer.Move.Linked binary {pc} {xs} {dest.toNat} {ys} :="
+    IO.println s!"  Transfer.Move.linked dispatch{pc} copy{dest.toNat} (by decide +kernel) (by decide +kernel)"
+    IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``move{pc} do throwError \"axiom audit failed\""
+    count := count + 1
+  return count
+
 -- Emit the operation and width as part of the proposition. The kernel
 -- rechecks the full slice sequence, including the counted back edge.
 private def forward (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
-    (seen : Std.HashSet Nat) : IO (Std.HashSet Nat) := do
+    (seen : ForwardSites) : IO ForwardSites := do
   let mut sites := seen
   let mut tail := bs
   for s in layout pc bs do
     let here := tail
     tail := tail.drop 1
-    if sites.contains s.pc then continue
+    if sites.fragments.contains s.pc || sites.copies.contains s.pc || sites.dispatch.contains s.pc then
+      continue
     let xs ← match decode s.bytes with
+      | some (.user ⟨.mov .q (.reg .rax false) (.reg .rdi false), _⟩) =>
+        let xs := here.take 18
+        if let some l := Transfer.Forward.propose s.pc xs then
+          let base ← segmentBase exec s.pc xs
+          let arg := s!"⟨{l.repLen}, {l.jumpLen}⟩"
+          IO.eprintln s!"forward copy {address s.pc} {xs.flatten.length} bytes"
+          IO.println s!"theorem copy{s.pc} : Transfer.Forward.LinkedCopy binary {s.pc} {arg} {xs} :="
+          IO.println s!"  Transfer.Forward.linkedCopy parsed valid{base} mem{base}"
+          IO.println "    (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)"
+          IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``copy{s.pc} do throwError \"axiom audit failed\""
+          sites := {sites with copies := sites.copies.insert s.pc xs}
+        else
+          let body := here.take 12
+          if let some l := Transfer.Overlap.propose s.pc body then
+            let base ← segmentBase exec s.pc body
+            sites := {sites with dispatch := sites.dispatch.insert s.pc (l, body, base)}
+        continue
       | some (.user ⟨.repstrop .., _⟩) => pure [s.bytes]
       | some (.user ⟨.strop .., _⟩) => pure (here.take 3)
       | _ => continue
@@ -339,14 +388,13 @@ private def forward (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
         pure (s!"(.counted ⟨{repr l.kind}, {repr l.size}, {repr l.counter}, " ++
           s!"{repr l.width}, {l.bodyLen}, {l.decLen}, {l.jumpLen}⟩)")
       | _ => continue
-    let some (base, _) := exec.find? (fun (a,b) => a ≤ s.pc && s.pc + xs.flatten.length ≤ b)
-      | throw (IO.userError "missing executable segment")
+    let base ← segmentBase exec s.pc xs
     IO.eprintln s!"candidate {address s.pc} {term}"
     IO.println s!"theorem site{s.pc} : Transfer.Forward.Linked binary {s.pc} {xs} {term} :="
     IO.println s!"  Transfer.Forward.linked parsed valid{base} mem{base} (by decide +kernel)"
     IO.println "    (by decide +kernel) (Transfer.Forward.verified (by rfl) rfl)"
     IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``site{s.pc} do throwError \"axiom audit failed\""
-    sites := sites.insert s.pc
+    sites := {sites with fragments := sites.fragments.insert s.pc}
   return sites
 
 def main (args : List String) : IO Unit := do
@@ -366,10 +414,11 @@ def main (args : List String) : IO Unit := do
   let img := parse file false
   let mut seen : Std.HashSet (Nat × Nat) := {}
   let mut copies : Std.HashSet Nat := {}
+  let mut sites : ForwardSites := {}
   let mut overlaps := 0
   let mut count := 0
   if bindFile then IO.println "import Solver.AxiomGate"
-  IO.println (if transfers then "import Solver.Binary.Forward" else "import Solver.Binary")
+  IO.println (if transfers then "import Solver.Binary.Move" else "import Solver.Binary")
   IO.println "open Solver.Binary\nset_option maxRecDepth 8192"
   let exec ← if bindFile then do
                let some im := img | throw (IO.userError "invalid load map")
@@ -395,7 +444,7 @@ def main (args : List String) : IO Unit := do
         unless window im (fun addr => (find im addr).any (·.exec)) s.pc s.bytes.length == some s.bytes do
           throw (IO.userError s!"invalid executable window at {address s.pc}")
     if transfers then
-      copies ← forward r.pc bs exec copies
+      sites ← forward r.pc bs exec sites
     else if backward then
       let mut tail := bs
       let mut pos := r.pc
@@ -406,8 +455,7 @@ def main (args : List String) : IO Unit := do
         pos := pos + chunk.length
         let some (kind, arg, xs) := descending? pc rest | continue
         if copies.contains pc then continue
-        let some (base, _) := exec.find? (fun (a,b) => a ≤ pc && pc + xs.flatten.length ≤ b)
-          | throw (IO.userError "missing executable segment")
+        let base ← segmentBase exec pc xs
         copies := copies.insert pc
         if kind == "Overlap" then overlaps := overlaps + 1
         IO.eprintln s!"{kind} copy {address pc} {xs.flatten.length} bytes {r.name}"
@@ -436,7 +484,9 @@ def main (args : List String) : IO Unit := do
     else
       scan r bs
   if transfers then
-    IO.eprintln s!"regions={seen.size} proposedForward={copies.size}"
+    let paired ← moves sites
+    IO.eprintln (s!"regions={seen.size} proposedForward={sites.fragments.size} " ++
+      s!"proposedCopies={sites.copies.size} proposedMoves={paired}")
   else if backward then
     IO.eprintln s!"regions={seen.size} proposedCopies={copies.size - overlaps} proposedOverlaps={overlaps}"
   else if bindFile then

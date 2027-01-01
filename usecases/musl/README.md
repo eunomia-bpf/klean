@@ -123,9 +123,10 @@ The 30 standalone assembly inputs are listed with their object symbols
 in `linked.assembly_symbols`. The same checker closes `__tlsdesc_static`
 as a bounded leaf and `__tlsdesc_dynamic` with pushes. The transfer
 proofs below cover system entry for `__restore_rt`, `__set_thread_area`
-and `__unmapself`, plus the jump in `dlsym`. Whole-function copy and fill
-proofs and execution through a syscall handler remain open. Aliases at
-one address count once.
+and `__unmapself`, plus the jump in `dlsym`. The separate copy replay
+below checks two entries through return. The full fill routine and
+execution through a syscall handler remain open. Aliases at one address
+count once.
 
 The earlier SSA sweep paired **147** read-only entries with unambiguous
 emitted definitions. Its split of 69 leaves and 78 graphs predates the
@@ -176,7 +177,8 @@ the unsigned comparison of `dst - src` with `n`.
 * Otherwise, including `n = 0`, the source must end at or below 2⁶⁴ and
   the jump target must be canonical. Four steps reach the decoded target
   (`0x792ec` here) with data memory, DF and every general-purpose register
-  except RAX unchanged. Execution at the target remains open.
+  except RAX unchanged. This receipt stops at the target. The forward
+  replay below follows the jump through return.
 
 Both receipts use immutable instruction bytes and local ISA data memory.
 They exclude address translation, faults and concurrent interference.
@@ -215,8 +217,46 @@ places no condition on RSI. All bytes outside the destination are unchanged.
 The sequential machine takes `n + 1` steps for REP, including the
 zero-count exit, or `3 * n` for a counted loop with a canonical back
 edge. It reaches the next instruction with the counter zero. The proof
-uses fixed instruction bytes and local ISA data memory. Entry register
-setup, address translation, interference and the enclosing return remain open.
+uses fixed instruction bytes and local ISA data memory.
+
+### Forward copy and overlap dispatch through return
+
+The same `--forward` command also checks two entry points. The full
+`.text` scan and a scan of the three string objects in a fresh Clang
+19.1.7 build gave the same theorem statements. This build of musl 1.2.5
+had SHA-256 `c8331ac15f6e40f18312d21eb5edbbfb17eb007a090957a4b95ad0ef23c77e18`.
+The checker matches decoded instructions independently of names.
+
+* At `0x792ec` (`memcpy`), the 50-byte sequence saves the destination
+  in RAX. If the length is at least eight, it copies up to seven bytes
+  to align the destination. It then copies whole quadwords and uses
+  the low three bits of the remaining length to control the byte loop.
+  The destination may start at or below the source or entirely beyond
+  the source range.
+* At `0x79320` (`memmove`), the 37-byte dispatch sequence accepts
+  arbitrary overlap. Lean verifies the signed jump displacement against
+  the forward entry in the same loaded ELF. The descending path takes
+  `n + 12` steps. The other path takes four steps plus the forward copy.
+
+For length `n`, let `k` be the number of alignment bytes, zero for
+`n < 8`, and let `m = n - k`. The forward entry takes three setup steps
+for a short copy or `5 + 4*k` otherwise. The remaining instructions take
+`6 + floor(m/8) + 3*(m mod 8)` steps, including the REP exit and RET.
+A zero-length copy returns in nine steps without copying any bytes.
+
+Both proofs start with a running CPU, clear DF, RDI and RSI pointing
+to the destination and source, and RDX holding the length. Neither span
+may wrap. The destination must miss all eight saved return bytes and the
+saved PC must be canonical. At return, each destination byte equals its
+original source byte and all other bytes are unchanged. RAX holds the
+original destination, RIP holds the saved PC, RSP advances by eight,
+RCX is zero and DF is clear. Registers other than RAX, RCX, RDX, RDI,
+RSI and RSP are unchanged.
+
+These are sequential executions with immutable instruction bytes and
+local ISA data memory. Address translation, faults, concurrent interference
+and C equivalence remain open. The two entry proofs and four fragment
+proofs are separate from the linked sweep counts above.
 
 ```sh
 image="$target/build/lib/libc.so"

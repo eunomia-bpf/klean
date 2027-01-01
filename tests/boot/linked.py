@@ -22,6 +22,9 @@ def check_range_bounds(work):
         "unaligned": "jmp 1f+1; 1: movl $1,%eax; ret",
         "outward": ("je .Lnear; jne far_target; jb backward+1; ja datum; "
                     "js zero_fill; jp tiny; ret"),
+        # FSIN is not lifted. Only a branch ahead of it has a checked prefix.
+        "early": "je far_target; fsin; ret",
+        "late": "fsin; je far_target; ret",
     }
     source.write_text(".text\n.globl backward\n" + "".join(
         f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
@@ -52,11 +55,16 @@ zero_fill: .zero 1
     graph, = map(json.loads, (out / "conditional-write-exclusion.jsonl").read_text().splitlines())
     assert graph["symbols"] == ["outward", "outward_alias"] and not graph["residual"]
     exits = summary["conditional_targets"]
-    assert exits["tiers"] == dict(Extracted=6, LocallyCertified=2,
-                                  ConditionallyMachineVerified=2, ClosedForProperty=2), exits
-    assert exits["negative"] == exits["positive"] == 1 and exits["targets"] == 2
-    assert exits["missed"] == {"no_entry": 1, "no_complete_instruction": 3}
-    back, forward = map(json.loads, (out / "conditional-targets.jsonl").read_text().splitlines())
+    assert exits["tiers"] == dict(Extracted=8, LocallyCertified=3,
+                                  ConditionallyMachineVerified=3, ClosedForProperty=3), exits
+    assert exits["complete_source"] == 2 and exits["prefix_only"] == 1
+    assert exits["negative"] == 1 and exits["positive"] == 2 and exits["targets"] == 2
+    assert exits["missed"] == {"no_entry": 1, "no_complete_instruction": 3,
+                               "unchecked_source": 1}
+    rows = [json.loads(line) for line in (out / "conditional-targets.jsonl").read_text().splitlines()]
+    (prefix,) = [row for row in rows if row["symbols"] == ["early"]]
+    assert prefix["source_prefix"] == len(bytes.fromhex(prefix["branch"])) < prefix["extent"]
+    back, forward = [row for row in rows if "source_prefix" not in row]
     assert back["symbols"] == forward["symbols"] == ["outward", "outward_alias"]
     assert back["target_symbols"] == ["backward", "backward_alias"]
     assert forward["target_symbols"] == ["far_target"] and forward["first"] == "8906"
@@ -73,8 +81,17 @@ zero_fill: .zero 1
     rejected = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
+    # Extend the checked prefix over the instruction that cannot be lifted.
+    branch = list(bytes.fromhex(prefix["branch"]))
+    claim = f"Solver.Binary.Control.Body := [{branch}]"
+    assert proof.count(claim) == 1
+    longer = work / "UnsupportedPrefix.lean"
+    longer.write_text(proof.replace(claim, f"{claim[:-1]}, [217, 254]]"))
+    rejected = subprocess.run(["lake", "env", "lean", longer], cwd=ROOT,
+                              stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
     report = summary["range_bound"]
-    assert report["tiers"] == dict(Extracted=11, LocallyCertified=3,
+    assert report["tiers"] == dict(Extracted=13, LocallyCertified=3,
                                    ConditionallyMachineVerified=3, ClosedForProperty=3)
     rows = [json.loads(line) for line in (out / "range-bounds.jsonl").read_text().splitlines()]
     assert {row["symbols"][0]: row["ranks"] for row in rows} == {

@@ -37,10 +37,12 @@ def matchesTarget (e : Edge) : Bool :=
     canonical (e.relative d) && (e.relative d).toNat == e.target.base
   | _ => false
 
+/-- `body` partitions the symbol from its entry, possibly stopping short of
+the symbol limit. Bytes past the partition are neither decoded nor claimed. -/
 def inspectSource (f : File) (src : Mapping) (s : Entry) (body : Control.Body) : Bool :=
   s.valid f && decide (src.base ≤ s.base ∧ s.base + s.size ≤ src.base + src.len) &&
-  f.slice (src.off + (s.base - src.base)) s.size == body.flatten &&
-  body.flatten.length == s.size && (lift (layout s.base body)).isSome
+  f.slice (src.off + (s.base - src.base)) body.flatten.length == body.flatten &&
+  decide (body.flatten.length ≤ s.size) && (lift (layout s.base body)).isSome
 
 def inspect (f : File) (dst : Mapping) (e : Edge) : Bool :=
   e.target.valid f &&
@@ -92,7 +94,7 @@ theorem taken {e : Edge} {cc : Cc} {d : Val} {op : Insn} {m : PhysicalMemory}
 
 def Receipt (f : File) (img : Image) (e : Edge) : Prop :=
   parse f.bytes false = some img ∧ e.source.valid f = true ∧ e.target.valid f = true ∧
-  e.body.flatten.length = e.source.size ∧ e.branch ∈ e.code ∧
+  e.body.flatten.length ≤ e.source.size ∧ e.branch ∈ e.code ∧
   (e.target.base < e.source.base ∨ e.source.base + e.source.size ≤ e.target.base) ∧
   (∃ dst : Mapping, dst.ok f ∧ dst.segment f true ∈ img.segments ∧
     dst.base ≤ e.target.base ∧ e.target.base + e.first.length ≤ dst.base + dst.len ∧
@@ -126,13 +128,13 @@ theorem replay {f : File} {img : Image} {src dst : Mapping} {e : Edge}
     have loaded := load_loaded (parse_check parsed) prior
     have bound : Bound e.code (load img prior) := by
       apply Control.bound_chunks
-      rw [len, fetch_slice sv sm loaded lo hi, raw]
+      rw [fetch_slice sv sm loaded lo (by omega), raw]
     have hit := (fetch_slice dv dm loaded dl dh).trans bytes
     exact ⟨bound, hit, taken lifted bound member branch canon target hit first⟩
 
 def key (x : Slice) := (x.pc, x.bytes)
 
-/-- Check a complete source once even when it has many external exits. -/
+/-- Check a source partition once even when it has many external exits. -/
 theorem batch {f : File} {img : Image} {src dst : Mapping} {s : Entry}
     {body : Control.Body} {exits : List Exit}
     (parsed : parse f.bytes false = some img)

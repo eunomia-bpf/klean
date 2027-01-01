@@ -68,6 +68,7 @@ def propose(elf, ranges, path, *, entries_only=False):
     whole = {}
     edges = {}
     sources = {}
+    partials = {}
     entries = {pc for pc, _ in ranges}
     with path.open("w") as out:
         for pc, size in sorted(ranges):
@@ -96,6 +97,9 @@ def propose(elf, ranges, path, *, entries_only=False):
             if external and addr == end:
                 print("source", pc, *map(len, parts), file=out)
                 sources[pc, size] = parts
+            if external:
+                print("prefix", pc, *map(len, parts), file=out)
+                partials[pc, size] = parts
             if internal and addr == end:
                 print("range", pc, *map(len, parts), file=out)
                 whole[pc, size] = parts
@@ -113,7 +117,7 @@ def propose(elf, ranges, path, *, entries_only=False):
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, edges, sources, landings
+    return proposals, whole, ports, gates, edges, sources, landings, partials
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -317,7 +321,8 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
                       allocated=replay_allocated(elf, work, ranges, entries, raw))
         (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
         return report
-    proposals, whole, ports, gates, edges, sources, landings = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings, partials = propose(
+        elf, ranges, spans)
     if ports_only:
         port_report, exchanges = replay_ports(elf, work, ports, gates)
         _, port_report["translated"], _ = translated.replay(
@@ -339,6 +344,10 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
     writes = {}
     ranked = {}
     checked_sources, checked_landings, exclusions = {}, {}, {}
+    prefixes = {}
+    partitions = defaultdict(list)
+    for (pc, size), parts in sorted(partials.items()):
+        partitions[pc, sum(map(len, parts))].append((size, parts))
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
@@ -362,6 +371,12 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
                 if sources.pop((pc, detail)) != parts:
                     raise ValueError("inconsistent branch source")
                 checked_sources[pc, detail] = chunks
+                continue
+            if kind == "prefix":
+                size, parts_proposed = partitions[pc, detail].pop(0)
+                if parts != parts_proposed[:len(parts)]:
+                    raise ValueError("inconsistent branch prefix")
+                prefixes[pc, size] = chunks
                 continue
             if kind == "landing":
                 if [landings.pop(pc)] != parts:
@@ -420,7 +435,8 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
     conditional, external = replay_exits(
-        elf, work, ranges, edges, checked_sources, checked_landings, exclusions)
+        elf, work, ranges, edges, checked_sources, branch_prefixes(edges, prefixes, checked_sources),
+        checked_landings, exclusions)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
@@ -461,7 +477,29 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
     return report
 
 
-def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
+def branch_prefixes(edges, prefixes, sources):
+    """Cut each liftable prefix after its last external branch, for sources
+    without a checked complete partition."""
+    branches = defaultdict(set)
+    for (pc, _), origins in edges.items():
+        for source in origins:
+            branches[source].add(pc)
+    result = {}
+    for (pc, size), chunks in prefixes.items():
+        if (pc, size) in sources:
+            continue
+        addr, keep = pc, 0
+        for count, chunk in enumerate(chunks, 1):
+            # A branch crossing the symbol limit is outside the source.
+            if addr in branches[pc, size] and addr + len(chunk) <= pc + size:
+                keep = count
+            addr += len(chunk)
+        if keep:
+            result[pc, size] = chunks[:keep]
+    return result
+
+
+def replay_exits(elf, work, ranges, edges, sources, partial, landings, exclusions):
     """Count each taken edge once, retaining alias names on both ranges."""
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
@@ -475,6 +513,7 @@ def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
         return f"⟨{table}, {slot}, {key[0]}, {key[1]}⟩"
 
     branches = {}
+    sources = sources | partial
     for source, chunks in sources.items():
         addr = source[0]
         for chunk in chunks:
@@ -490,7 +529,7 @@ def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
             missed["no_entry"] += 1
             continue
         dest = entries[target][0]
-        if source not in sources:
+        if (source, pc) not in branches:
             missed["unchecked_source"] += 1
             continue
         first = landings.get(target)
@@ -527,6 +566,8 @@ def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
                                  first=bytes(first).hex(),
                                  displacement=delta if delta < 1 << 63 else delta - (1 << 64),
                                  theorem=name, index=k, residual=[]))
+                if source in partial:
+                    rows[-1]["source_prefix"] = sum(map(len, partial[source]))
             print(f"def body{j} : Solver.Binary.Control.Body := {sources[source]}",
                   f"def exits{j} : List Exit := [{', '.join(vals)}]",
                   f"theorem {name} : ∀ x ∈ exits{j}, Receipt binary image ⟨x, {entry(source)}, body{j}⟩ :=",
@@ -553,9 +594,11 @@ def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
     receipts = work / "conditional-targets.jsonl"
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     count = len(rows)
+    prefixed = sum("source_prefix" in row for row in rows)
     targets = dict(property="Taken conditional RIP and first decoded instruction at an executable entry",
                 unit="distinct external conditional edge (branch address, target address)",
                 targets=len({r["target"] for r in rows}), missed=missed,
+                complete_source=count - prefixed, prefix_only=prefixed,
                 negative=sum(r["displacement"] < 0 for r in rows),
                 positive=sum(r["displacement"] > 0 for r in rows),
                 receipts_sha256=digest(receipts), proof_sha256=digest(proof),

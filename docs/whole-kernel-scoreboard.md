@@ -44,7 +44,7 @@ inline assembly inventories.
 | [First-transfer step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,812 | 2,812 | 2,812 |
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges | 249 | 107 | 107 | 107 |
-| [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 461 | 461 | 461 |
+| [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges | 544 | 484 | 484 | 484 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges | 16,435 | 80 | 80 | 80 |
 
 - **Extracted** counts the complete input inventory for each property.
@@ -184,10 +184,12 @@ branch and requires a destination fetch.
 ### External conditional destinations
 
 The minimal image has **544** proposed external conditional edges.
-Lean verified **461** from 171 source ranges to 358 distinct entries.
-Short branches account for 25 positive and 3 negative displacements.
-Near branches account for 322 positive and 111 negative displacements.
-The other 83 edges lack a checked partition of the entire source function.
+Lean verified **484** to 374 distinct entries: 354 positive and 130 negative
+displacements. Of these, 461 have a checked partition of the entire source
+function. The other **23** have only a checked prefix from the symbol entry
+through the branch, because a complete partition could not be checked. Their
+receipts record the prefix length as `source_prefix`. The remaining 60 edges
+have neither, and are reported as `unchecked_source`.
 
 The `conditional_targets` report counts each pair of branch and destination
 addresses once. Aliases with the same address and extent share a receipt. The
@@ -196,8 +198,10 @@ instruction bytes, displacement, theorem and index within its batch.
 Different extents proposed for the same destination remain open.
 
 [`LinkedExit`](../solver/Solver/EndToEnd/LinkedExit.lean) checks both
-function symbols and the complete source partition against one ELF64 file.
-Each proposed Jcc must occur at a decoded boundary. For a live CPU at that
+function symbols and a contiguous source partition from the entry against one
+ELF64 file. Each proposed Jcc must occur at a decoded boundary of that partition,
+which must not extend past the symbol. Bytes after a prefix are neither decoded
+nor claimed. For a live CPU at that
 boundary with the condition true, the byte machine and lifted graph take
 the same step. RIP advances by the instruction length plus the sign-extended
 rel8 or rel32 displacement. Its canonical result must equal the proposed

@@ -53,9 +53,17 @@ def main (args : List String) : IO Unit := do
     let source := fields.head? == some "source"
     let landing := fields.head? == some "landing"
     let whole := fields.head? == some "range"
-    let some (pc :: widths) := (if whole || source || landing then fields.tail else fields).mapM String.toNat?
+    let partition := fields.head? == some "prefix"
+    let some (pc :: widths) :=
+      (if whole || source || landing || partition then fields.tail else fields).mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
+      if partition then
+        -- Keep the instructions before the first one that cannot be lifted.
+        let body := (xs.map (List.map UInt8.ofBitVec)).takeWhile
+          fun b => (Solver.Binary.decode b).isSome
+        IO.println (Lean.toJson (pc, "prefix", widths.sum, body.map (List.map UInt8.toNat))).compress
+        continue
       if source || landing then
         let body := xs.map (List.map UInt8.ofBitVec)
         if source && Solver.EndToEnd.LinkedGraph.acceptExit pc xs then

@@ -285,6 +285,43 @@ entry:
         self.assertNotIn("write", caller["effects"])
         self.assertEqual(len(caller["sites"][0]["targets"]), 1)
 
+    def test_table_import_follows_module_local_record_names(self):
+        producer = self._producer.replace("%record", "%record.7").replace("%tag", '%"tag 2"')
+        # The producer also has an unrelated type with the consumer's spelling.
+        producer += "\n%record = type { i64 }\n"
+        for flags in [(), ("--memory",), ("--dispatch",)]:
+            with self.subTest(flags=flags):
+                report, _ = self._run_scc({"a.ll": self._consumer, "b.ll": producer}, *flags)
+                rows = report["rows"]
+                caller = next(r for r in rows if r["name"] == "caller")
+                site, = caller["sites"]
+                self.assertEqual([(rows[j]["unit"], rows[j]["name"]) for j in site["targets"]],
+                                 [("b.ll", "callback"), ("b.ll", "other")])
+                self.assertIn("write", caller["effects"])
+
+    def test_renamed_records_require_complete_matching_field_types(self):
+        producer = self._producer.replace("%record", "%record.7").replace("%tag", "%tag.2")
+        for old, new in [
+            ("[2 x", "[3 x"), ("{ %tag.2, ptr }", "<{ %tag.2, ptr }>"),
+            ("{ i32 }", "{ float }"), ("{ i32 }", "opaque"),
+            ("%tag.2 = type { i32 }", ""), ("{ i32 }", "{ ptr addrspace(1) }"),
+        ]:
+            with self.subTest(change=new):
+                _, imports = indirect.table_imports({"a": self._consumer, "b": producer.replace(old, new)})
+                self.assertFalse(imports["a"])
+
+    def test_type_comparison_checks_each_pair_and_rejects_by_value_cycles(self):
+        left = {"a": "{ i32 }"}
+        right = {"b": "{ i32 }", "c": "{ i32 }"}
+
+        def matches():
+            return indirect._same_types("{ %a, %a }", "{ %b, %c }", left, right)
+
+        self.assertTrue(matches())
+        right["b"] = "{ float }"
+        self.assertFalse(matches())
+        left["a"], right["c"] = "{ %a }", "{ %c }"
+        self.assertFalse(indirect._same_types("%a", "%c", left, right))
 
     def test_two_unit_constant_vs_non_pointer_global_rejected(self):
         unit_a = "@ops = constant [1 x ptr] [ptr @quiet]\n"

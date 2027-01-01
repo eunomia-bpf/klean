@@ -113,18 +113,36 @@ def target_layout(text):
     return re.findall(r"^target (?:datalayout|triple) = .+$", text, re.M)
 
 
-def _same_types(ty, left, right):
-    """Named types are module-local. Compare the entire reachable definition."""
-    pending = [ty]
-    seen = set()
+_TYPE_REF = re.compile(rf"%({extract.SYMBOL})")
+
+
+def _same_types(defined, declared, left, right):
+    """Compare table types modulo module-local names, following each field.
+
+    Keep all syntax between references exact, including packing, array bounds
+    and address spaces. A cycle of by-value fields has no finite layout.
+    """
+    pending = [(defined, declared, False)]
+    active, checked = set(), set()
     while pending:
-        for name in re.findall(rf"%({extract.SYMBOL})", pending.pop()):
-            if name in seen:
-                continue
-            if name not in left or left[name] == "opaque" or left[name] != right.get(name):
-                return False
-            seen.add(name)
-            pending.append(left[name])
+        a, b, leaving = pending.pop()
+        pair = a, b
+        if leaving:
+            active.remove(pair)
+            checked.add(pair)
+            continue
+        if pair in checked:
+            continue
+        if pair in active or not a or not b or "opaque" in pair:
+            return False
+        lhs, rhs = _TYPE_REF.split(a), _TYPE_REF.split(b)
+        # Only quoted identifiers can contain strings in this subset.
+        if lhs[::2] != rhs[::2] or any('"' in part for part in lhs[::2]):
+            return False
+        active.add(pair)
+        pending.append((a, b, True))
+        for x, y in zip(lhs[1::2], rhs[1::2]):
+            pending.append((left.get(x), right.get(y), False))
     return True
 
 
@@ -162,8 +180,7 @@ def table_imports(units):
                 qualified[key] = Targets(frozenset(refs))
         for unit, ty in declarations[name]:
             other_layout, other_types = schema(unit)
-            if (roots.get(name) == ty and layout == other_layout and
-                    _same_types(ty, types, other_types)):
+            if layout == other_layout and _same_types(roots.get(name), ty, types, other_types):
                 imports[unit].append((name, ty, qualified))
     return ambiguous, imports
 

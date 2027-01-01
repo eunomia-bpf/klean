@@ -78,19 +78,28 @@ theorem precedence_satisfied {n : Nat} (ok : checkOrder policy p n = true) :
 
 /-- Every fetch has a strict prefix containing the required submission events.
 This statement uses the physical addresses and register in the binding. -/
+theorem fetch_prefix
+    {s t : Snapshot} {tr : Trace}
+    (order : (precedence policy b regs p).traceSafe tr)
+    (path : Steps (execution b regs p) (encode (initial p)) tr s)
+    (step : (execution b regs p).step s
+      (.vis (.dmaRead b.dev b.descriptorIova b.descriptor b.descriptorWidth)) t) :
+    ((submission policy).map (Action.label b regs)).Sublist tr := by
+  obtain ⟨act, _, eq, _, _, rfl, sub⟩ := order s path _ _ step
+  have earlier := sub.map (Action.label b regs)
+  cases act with
+  | run _ op => cases op <;> cases eq
+  | advance bus => cases bus <;> first | exact earlier | cases eq
+  | ack => cases eq
+
 theorem fetch_ordered
     (sat : ContractSatisfied (execution b regs p) (encode (initial p)) (precedence policy b regs p))
     {s t : Snapshot} {tr : Trace}
     (path : Steps (execution b regs p) (encode (initial p)) tr s)
     (step : (execution b regs p).step s
       (.vis (.dmaRead b.dev b.descriptorIova b.descriptor b.descriptorWidth)) t) :
-    ((submission policy).map (Action.label b regs)).Sublist tr := by
-  obtain ⟨act, _, eq, _, _, rfl, sub⟩ := sat.traceOk tr s path s path _ _ step
-  have earlier := sub.map (Action.label b regs)
-  cases act with
-  | run _ op => cases op <;> cases eq
-  | advance bus => cases bus <;> first | exact earlier | cases eq
-  | ack => cases eq
+    ((submission policy).map (Action.label b regs)).Sublist tr :=
+  fetch_prefix policy b regs p (sat.traceOk tr s path) path step
 
 def orderedRetirement : Contract platform :=
   joint (precedence policy b regs p)

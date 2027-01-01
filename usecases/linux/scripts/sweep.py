@@ -42,7 +42,7 @@ def partition(src, build, manifest):
         group["units"] += 1
         units[unit] = group
     for group in groups.values():
-        group.update(later=Counter(), later_debt=Counter())
+        group.update(later=Counter(), later_debt=Counter(), locked_kinds={})
     return groups, units
 
 
@@ -87,6 +87,8 @@ def ledger(work, extract, asm, units):
             if site["kind"].startswith("x86Lock"):
                 scope["locked"][category] += 1
                 locked[category] += 1
+                counts = scope["locked_kinds"].setdefault(site["kind"], Counter())
+                counts[category] += 1
             if category == "PrivAsmTCB":
                 scope["debt"][row["debt"]] += 1
                 groups[row["debt"]] += 1
@@ -160,6 +162,32 @@ def callbr_partition(sites, later, debt):
                 after_first_debt=debt)
 
 
+def locked_tiers(counts):
+    """Same sites, two different obligations. Sequential replay cannot prove atomicity."""
+    total = counts.total()
+    receipts = total - counts["PrivAsmTCB"] - counts["emptyMemoryClobber"]
+    return dict(sequential=local_tiers(total, receipts), concurrent=local_tiers(total, 0))
+
+
+def check_locked(report, extract):
+    assembly = report["assembly"]
+    expected = {kind: n for kind, n in extract["asm_kinds"].items() if kind.startswith("x86Lock")}
+    kinds = {}
+    for scope in report["scopes"].values():
+        rows = scope["locked_kinds"]
+        if sum(rows.values(), Counter()) != scope["locked_by_category"]:
+            raise ValueError("locked instruction categories disagree")
+        for kind, counts in rows.items():
+            kinds.setdefault(kind, Counter()).update(counts)
+        scope["locked_kinds"] = {k: locked_tiers(v) for k, v in rows.items()}
+    totals = sum(kinds.values(), Counter())
+    if ({k: v.total() for k, v in kinds.items()} != expected
+            or totals != assembly["locked_by_category"] or totals.total() != assembly["locked_templates"]):
+        raise ValueError("locked instruction denominators disagree")
+    assembly["locked_kinds"] = {k: locked_tiers(v) for k, v in kinds.items()}
+    assembly["locked_tiers"] = locked_tiers(totals)
+
+
 def check_partitions(report):
     assembly = report["assembly"]
     for key, expected in assembly["callbr_partition"].items():
@@ -187,6 +215,7 @@ def scoped_tiers(groups, extract):
                              primary_debt=data["debt"], MissingBinaryBinding=sites.total(),
                              memory_clobbers_by_category=data["clobbers"],
                              locked_by_category=data["locked"],
+                             locked_kinds=data["locked_kinds"],
                              functions=local_tiers(funcs.total(), funcs["candidate"]),
                              assembly=local_tiers(sites.total(), sites.total() - sites["PrivAsmTCB"]
                                                  - sites["emptyMemoryClobber"]))
@@ -306,6 +335,7 @@ def main():
         report["assembly"][key] = combined
     report["ir"] = check_snapshot(work, original, extract)
     check_partitions(report)
+    check_locked(report, extract)
     if driver is not None:
         report["transaction"] = driver
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")

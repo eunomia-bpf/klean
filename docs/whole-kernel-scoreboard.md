@@ -3,7 +3,7 @@
 ## Property-relative coverage
 
 Measured 2027-01-01 UTC with Clang 19.1.7 and Lean 4.35.0. The Flow and
-assembly rules are from revision `9a89ed2`. Each column counts
+assembly rules are from revision `8584827`. Each column counts
 evidence for the property and unit in that row. Zero means no proof at
 that tier was produced. Function, instruction site and transaction counts
 have different units and must be read separately.
@@ -11,7 +11,7 @@ have different units and must be read separately.
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Minimal build, [preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 645 | 0 | 0 |
-| Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 16,560 | 0 | 0 |
+| Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 16,758 | 0 | 0 |
 | [PVSCSI](../usecases/linux/packs/pvscsi.toml), one projected transaction, no access after free | 1 | 1 | 1 | 0 |
 
 - **Extracted** counts parsed LLVM functions for the compilation database,
@@ -36,17 +36,17 @@ tiers are zero for every scope. An empty scope has no compiled C input.
 
 | Scope | C units | Functions extracted | Functions certified | Sites extracted | Sites certified |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| mm | 58 | 1,680 | 61 | 2,947 | 2,290 |
-| fs | 95 | 2,224 | 168 | 3,255 | 2,140 |
+| mm | 58 | 1,680 | 61 | 2,947 | 2,304 |
+| fs | 95 | 2,224 | 168 | 3,255 | 2,161 |
 | ipc | 0 | 0 | 0 | 0 | 0 |
 | kernel/locking | 9 | 138 | 19 | 561 | 421 |
-| kernel/sched | 4 | 672 | 73 | 1,285 | 1,007 |
+| kernel/sched | 4 | 672 | 73 | 1,285 | 1,009 |
 | drivers | 88 | 2,386 | 6 | 1,171 | 1,033 |
 | net | 0 | 0 | 0 | 0 | 0 |
 | crypto | 0 | 0 | 0 | 0 | 0 |
 | kernel/bpf | 60 | 2,544 | 106 | 2,901 | 2,086 |
-| Other | 459 | 7,335 | 212 | 9,949 | 7,583 |
-| Total | 773 | 16,979 | 645 | 22,069 | 16,560 |
+| Other | 459 | 7,335 | 212 | 9,949 | 7,744 |
+| Total | 773 | 16,979 | 645 | 22,069 | 16,758 |
 
 ## Minimal build and assembly accounting
 
@@ -70,8 +70,8 @@ only through each function's first multiline `callbr` reproduces the older
 20,436. The other 1,633 sites occur later in those same functions.
 Standalone assembly files are outside this count.
 
-The old cutoff omitted 1,098 instruction receipts, 233 empty compiler
-barriers and 302 unresolved sites. Those 302 comprise 153 control-flow,
+The old cutoff omitted 1,170 instruction receipts, 233 empty compiler
+barriers and 230 unresolved sites. Those 230 comprise 81 control-flow,
 130 ISA contract, 14 privilege and 5 interrupt obligations. Every omitted
 site also needs binary binding. The sweep checks the two disjoint parts
 against the full stream at each tier and reconciles each part across
@@ -80,9 +80,9 @@ scope for both sets of tiers and the later sites' primary debt.
 
 | Inline assembly sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| Through first `callbr` or end of function | 20,436 | 15,462 | 0 | 0 |
-| After first `callbr` | 1,633 | 1,098 | 0 | 0 |
-| Full stream | 22,069 | 16,560 | 0 | 0 |
+| Through first `callbr` or end of function | 20,436 | 15,588 | 0 | 0 |
+| After first `callbr` | 1,633 | 1,170 | 0 | 0 |
+| Full stream | 22,069 | 16,758 | 0 | 0 |
 
 **Atomic ops = 0** counts the LLVM opcodes `atomicrmw`, `cmpxchg` and `fence`.
 The sweep cross-checks these counts against Clang IR. It separately
@@ -92,8 +92,19 @@ Of 3,455 locked x86 templates, 3,453 have sequential instruction
 proofs and two `cmpxchg16b` sites use the system interface. Concurrent
 atomicity and ordering remain open.
 
+The sweep groups the locked templates by extracted instruction kind.
+The same sites have different proof obligations in the two rows below.
+The sequential receipts cover 2,337 read-modify-write, 584 compare-exchange
+and 534 exchange-and-add sites. None establishes atomicity under interference.
+These counts are subsets of the 22,069 sites and do not increase that total.
+
+| Property on locked inline sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Canonical sequential effects | 3,455 | 3,455 | 0 | 0 |
+| Concurrent atomicity | 3,455 | 0 | 0 | 0 |
+
 Of 12,308 sites with a memory clobber, 4,427 are empty compiler barriers,
-7,477 have instruction certificates and 404 remain unresolved. Of the
+7,652 have instruction certificates and 229 remain unresolved. Of the
 locked templates, 3,247 also carry a memory clobber. These populations
 overlap. A clobber constrains the compiler and alone cannot establish
 device visibility.
@@ -103,30 +114,28 @@ device visibility.
 | Empty memory clobber | 4,194 | 4,427 |
 | Empty register constraint | 70 | 75 |
 | Sequential x86lean | 13,618 | 14,546 |
-| System interface | 1,774 | 1,939 |
+| System interface | 1,900 | 2,137 |
 | LNSym | 0 | 0 |
-| PrivAsmTCB | 780 | 1,082 |
+| PrivAsmTCB | 654 | 884 |
 | Total | 20,436 | 22,069 |
 
-The assembly command counts 20,987 sites outside `PrivAsmTCB`. Its
+The assembly command counts 21,185 sites outside `PrivAsmTCB`. Its
 coverage field includes 4,427 empty memory clobbers recognized by syntax.
 For the stricter **LocallyCertified** column, the sweep requires each
 site's canonical instruction references to resolve to audited theorems.
-That leaves 16,560 sites backed by 166 distinct certificates. The
-system interface now includes 125 `cpuid` sites on the same ordered
-stream as revision `7f9b649`. Of 5,457 functions with sites, 5,011 have
-no residual site in the assembly command's classification.
+That leaves 16,758 sites backed by 172 distinct certificates. Of 5,457
+functions with sites, 5,027 have no residual site in the assembly command's classification.
 
 The sweep reads the solver's debt assignment for each residual site.
-The first five rows partition all 1,082 residuals. The last row overlaps
+The first five rows partition all 884 residuals. The last row overlaps
 every category because canonical replay leaves final binary binding open.
 
 | Debt | Sites | Next obligation |
 | --- | ---: | --- |
-| ControlFlowLiftingDebt | 415 | Branching assembly and alternatives |
-| IsaContractDebt | 502 | Operand constraints, decoding and remaining instruction effects |
+| ControlFlowLiftingDebt | 240 | Branching assembly and alternatives |
+| IsaContractDebt | 496 | Operand constraints, decoding and remaining instruction effects |
 | MissingInterruptSemantics | 16 | Interrupt acceptance and restore |
-| MissingPrivilegeSemantics | 138 | Privileged register effects |
+| MissingPrivilegeSemantics | 121 | Privileged register effects |
 | MissingDeviceSemantics | 11 | Remaining device interactions |
 | MissingBinaryBinding | 22,069 | Link final instruction bytes, operands and relocations |
 
@@ -207,6 +216,42 @@ The two source mutations use scratch copies. The device variant tests a
 trust assumption. None of these checks establishes an upstream defect.
 The barrier deletion refutes ordered publication. Only the reset and
 drain variants exhibit access after free.
+
+### Which slot does the device fetch?
+
+The submission walk takes the unsigned capacity check on the difference
+between the request producer and completion consumer. The replay follows
+the same producer load into the masked index, zero extension and descriptor
+address. It checks the shift operand against the ring size field, the
+consumer against the same ring state, and the address against the indexed
+store. After the field write, the intact path executes the release, reloads
+the producer through the same pointer and stores its wrapping increment.
+Both source deletions must retain this operand chain, apart from the
+deliberately removed release.
+
+The [slot proof](../solver/Solver/Certificate/Slot.lean) uses the extracted
+32-bit counter width, 128-byte descriptor stride and eight-byte field at
+offset zero. For a defined shift and a passing guard, the masked slot is
+outside the circular interval of outstanding indices. If the two producer
+loads agree, the increment advertises this exact slot even when the
+counter wraps. Given the PA and IOVA base bindings and space for the ring,
+every fetched field byte fits in both address ranges without wraparound.
+
+`indexedCycle` proves this result together with ordered submission, byte
+visibility and retirement on the same memory execution. The
+[projection proof](../solver/Solver/EndToEnd/Transport.lean) discharges
+the projected order and retirement contract and the concrete read contract
+using separate `ContractSatisfied` proofs. Their dependencies remain in
+the ledger. In particular, `Slot.observations` requires a software proof
+of producer stability at fetch. Seeing the same pointer twice cannot
+discharge it. The successful completion trace contains an actual fetch.
+`wrongSlot` uses that trace to refute the same property whenever the
+increment advertises a different slot.
+
+Actual counter values, the interpretation of the outstanding
+interval, field address translation and device behavior remain binding
+obligations. The guard checks the LLVM path. It provides no source-level
+proof about signed shifts.
 
 ### Ordering on every execution prefix
 
@@ -351,7 +396,13 @@ which applies to every site. `locked_by_category` and
 nonempty assembly with a memory clobber. The sweep checks the compiler
 barrier flag against the extracted constraints at each site.
 
+The `assembly.locked_tiers` totals and `locked_kinds` entries separate
+sequential effects from concurrent atomicity. The sweep reconciles the
+scoped kinds with the extractor and the solver's site categories.
+
 The transaction writes `paths.json` only after the Lean audit succeeds.
 It records its own tiers, residual premises, field layouts,
 `descriptor_field`, `descriptor_bytes`, CFG walks and digests for inputs,
-generated LLVM modules and the temporary proof.
+generated LLVM modules and the temporary proof. Each run's `slot` records
+the layout and SSA operands. The `indexed_publication` entry identifies
+the checked theorem and its software dependency.

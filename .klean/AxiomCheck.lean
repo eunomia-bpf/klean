@@ -1,6 +1,7 @@
 import Solver.AxiomGate
 import Solver.Core
 import Solver.Certificate.Precedence
+import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
 import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
@@ -212,7 +213,13 @@ open Lean
     ``Solver.EndToEnd.dischargeJoint,
     ``Solver.Machine.Transaction.choices_cover,
     ``Solver.Machine.Transaction.precedence_satisfied,
+    ``Solver.Machine.Transaction.fetch_prefix,
     ``Solver.Machine.Transaction.fetch_ordered,
+    ``Solver.Machine.Transaction.Slot.correct,
+    ``Solver.Machine.Transaction.Slot.reads_satisfied,
+    ``Solver.Machine.Transaction.Slot.verified,
+    ``Solver.Machine.Transaction.Slot.wrong_slot,
+    ``Solver.EndToEnd.PreservesSteps.dischargeJoint,
     ``Solver.Machine.Transaction.ordered_retirement,
     ``Solver.Machine.Transaction.missing_release,
     ``Solver.Machine.Transaction.late_access,

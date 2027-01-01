@@ -56,7 +56,7 @@ theorem store_loaded {img : Image} (ok : Solver.Machine.Image.check img = true) 
     · exact .inl (by simpa [Segment.covers] using cov)
     · exact .inr (ih tail)
 
-private theorem fetch_mirror (m : Mem) (pc n : Nat) :
+theorem fetch_mirror (m : Mem) (pc n : Nat) :
     Solver.Isa.Jit.Expansion.X64.fetch m (BitVec.ofNat 64 pc) n =
       (fetch (mirror m) pc n).map UInt8.toBitVec := by
   induction n generalizing pc with

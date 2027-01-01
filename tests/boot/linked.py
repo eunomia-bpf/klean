@@ -11,9 +11,38 @@ ROOT = Path(__file__).resolve().parents[2]
 SOLVE = ROOT / ".lake/build/bin/klean-solve"
 
 
+def tail_graphs(work):
+    # The first conditional consumes flags set before the jump. A second
+    # destination has a back edge. A third writes only on its taken arm.
+    cases = {
+        "to_split": "test %edi,%edi; jmp split",
+        "to_loop": "mov %edi,%ecx; jmp cycle",
+        "to_writer": "test %esi,%esi; jmp writer",
+        "split": "je 1f; mov 12(%rdi),%eax; ret; 1: xor %eax,%eax; ret",
+        "cycle": "1: dec %ecx; jne 1b; ret",
+        "writer": "jne 1f; ret; 1: mov %eax,(%rsi); ret",
+    }
+    source = work / "graphs.S"
+    source.write_text(".text\n.globl to_split\n" + "".join(
+        f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
+        for name, body in cases.items()))
+    elf = work / "graphs"
+    subprocess.run(["clang", "-nostdlib", "-no-pie", "-Wl,-e,to_split", source, "-o", elf],
+                   check=True)
+    out = work / "graph-result"
+    report = json.loads(subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
+                                                cwd=ROOT, text=True))
+    rows = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
+    by_name = {r["symbols"][0]: r for r in rows}
+    assert set(by_name) == cases.keys() - {"writer"}
+    assert "steps" in by_name["split"] and "steps" not in by_name["cycle"]
+    assert report["exits"]["direct_jump"] == 3
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
+        tail_graphs(work)
         elf = work / "image"
         source = work / "ranges.S"
         transfers = []

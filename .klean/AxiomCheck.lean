@@ -100,6 +100,7 @@ import Solver.Isa.Jit.Elf
 import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
+import Solver.EndToEnd.LinkedGraphTail
 import Solver.EndToEnd.TranslatedBlock
 import Solver.EndToEnd.SyscallEntry
 import Solver.EndToEnd.LinkedInterleave
@@ -283,6 +284,10 @@ open Lean
     ``Solver.EndToEnd.LinkedGraph.Good.steps,
     ``Solver.EndToEnd.LinkedGraph.runs,
     ``Solver.EndToEnd.LinkedGraph.follow,
+    ``Solver.EndToEnd.LinkedGraphTail.continuation,
+    ``Solver.EndToEnd.LinkedGraphTail.arrives,
+    ``Solver.EndToEnd.LinkedGraphTail.Range.loaded,
+    ``Solver.EndToEnd.LinkedGraphTail.batch,
     ``Solver.EndToEnd.LinkedGraph.replay,
     ``Solver.Machine.Privilege.isolated,
     ``Solver.Machine.Privilege.resume,

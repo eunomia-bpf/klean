@@ -1,6 +1,5 @@
 import Solver.Binary.Move
-import Solver.Binary.Restore
-import Solver.Binary.Save
+import Solver.Binary.Resume
 import Solver.Certificate.RipLea
 import Lean.Data.Json
 
@@ -212,7 +211,8 @@ file, program headers, exact instruction windows and optional symbol slots.
 returns to the complete file. --forward checks REP and counted transfers,
 forward copies through RET and both paths of matching overlap tests.
 --restore checks record loads and the final indirect jump.
---save checks register records through RET.
+--save checks register records through RET. --resume also pairs compatible
+saves and restores across regions in either order.
 The default checks fragments with file binding at runtime. -/
 
 private structure Region where
@@ -401,10 +401,53 @@ private def forward (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
     sites := {sites with fragments := sites.fragments.insert s.pc}
   return sites
 
+private structure SaveSite where
+  body : Chunks
+  layout : Save.Layout
+  fields : Save.Fields
+
+private structure RestoreSite where
+  body : Chunks
+  plan : Restore.Plan
+
+private def SaveSite.args (site : SaveSite) : String :=
+  let l := site.layout
+  let slot := fun (v : Save.Slot) => s!"⟨{v.off.toNat}, {v.len}⟩"
+  let fields := site.fields.map fun (r, v) => s!"({repr r}, {slot v})"
+  s!"⟨{repr l.base}, {repr l.tmp}, {slot l.sp}, {slot l.pc}, " ++
+    s!"{l.leaLen}, {l.loadLen}, {l.xorLen}⟩ [{String.intercalate ", " fields}]"
+
+private def recordTerm (r : Restore.Record) : String :=
+  let slots := r.slots.map fun t => s!"⟨{repr t.dst}, {t.disp.toNat}, {t.len}⟩"
+  s!"⟨{repr r.base}, [{String.intercalate ", " slots}], {r.target.toNat}, {r.jumpLen}⟩"
+
+private def adjustmentTerm (x : Restore.Adjustment) : String :=
+  s!"⟨{repr x.dst}, {repr x.src}, {x.clearLen}, {x.cmpLen}, {x.addLen}⟩"
+
+private def pairs (saved : Std.HashMap Nat SaveSite) (restored : Std.HashMap Nat RestoreSite) :
+    IO Nat := do
+  let mut count := 0
+  let targets := restored.keys.toArray.qsort (· < ·)
+  for pc in saved.keys.toArray.qsort (· < ·) do
+    let some a := saved[pc]? | continue
+    for dest in targets do
+      let some b := restored[dest]? | continue
+      let some x := b.plan.adjustment | continue
+      let r := b.plan.record
+      unless decide (Resume.Compatible a.layout a.fields r x) do continue
+      let name := s!"resume{pc}_{dest}"
+      IO.eprintln s!"resume {address pc} -> {address dest}"
+      IO.println s!"theorem {name} : Resume.Linked binary {pc} {a.body} {a.args}"
+      IO.println s!"    {dest} {b.body} {recordTerm r} {adjustmentTerm x} :="
+      IO.println s!"  Resume.linked save{pc} restore{dest} (by decide +kernel)"
+      IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do throwError \"axiom audit failed\""
+      count := count + 1
+  return count
+
 -- Work backwards from a jump through a record. Prefer the longer
 -- receipt when the preceding three instructions adjust a result.
 private def restores (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
-    (seen : Std.HashSet Nat) : IO (Std.HashSet Nat) := do
+    (seen : Std.HashMap Nat RestoreSite) : IO (Std.HashMap Nat RestoreSite) := do
   let mut sites := seen
   let mut prev : List Slice := []
   for s in layout pc bs do
@@ -422,27 +465,24 @@ private def restores (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
       let xs := (start :: rest ++ [s]).map Slice.bytes
       let some p := Restore.recognize start.pc xs | continue
       if sites.contains start.pc then break
-      let some (base, _) := exec.find? (fun (a,b) => a ≤ start.pc && s.pc + s.bytes.length ≤ b)
-        | throw (IO.userError "missing executable segment")
-      let slots := p.record.slots.map fun t => s!"⟨{repr t.dst}, {t.disp.toNat}, {t.len}⟩"
+      let base ← segmentBase exec start.pc xs
       let adj := match p.adjustment with
         | none => "none"
-        | some x => s!"some ⟨{repr x.dst}, {repr x.src}, {x.clearLen}, {x.cmpLen}, {x.addLen}⟩"
-      let fields := s!"{repr baseReg}, [{String.intercalate ", " slots}], {p.record.target.toNat}"
-      let term := s!"⟨⟨{fields}, {p.record.jumpLen}⟩, {adj}⟩"
+        | some x => s!"some {adjustmentTerm x}"
+      let term := s!"⟨{recordTerm p.record}, {adj}⟩"
       IO.eprintln s!"candidate {address start.pc} {xs.flatten.length} bytes {term}"
       IO.println s!"theorem restore{start.pc} : Restore.Linked binary {start.pc} {xs} {term} :="
       IO.println s!"  Restore.linked parsed valid{base} mem{base} (by decide +kernel)"
       IO.println "    (by decide +kernel) (by decide +kernel)"
       IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``restore{start.pc} do throwError \"axiom audit failed\""
-      sites := sites.insert start.pc
+      sites := sites.insert start.pc ⟨xs, p⟩
       break
   return sites
 
 -- Keep the maximal contiguous store prefix. A receipt always names its
 -- exact entry address, including for regions with no sized function symbol.
 private def saves (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
-    (seen : Std.HashSet Nat) : IO (Std.HashSet Nat) := do
+    (seen : Std.HashMap Nat SaveSite) : IO (Std.HashMap Nat SaveSite) := do
   let mut sites := seen
   let mut stores : Chunks := []
   let mut tail := bs
@@ -460,16 +500,14 @@ private def saves (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
       let xs := pre ++ here.take 6
       let some (l, fs) := Save.propose start xs | continue
       let base ← segmentBase exec start xs
-      let slot := fun (v : Save.Slot) => s!"⟨{v.off.toNat}, {v.len}⟩"
-      let fields := fs.map fun (r, v) => s!"({repr r}, {slot v})"
-      let spec := s!"⟨{repr l.base}, {repr l.tmp}, {slot l.sp}, {slot l.pc}, " ++
-        s!"{l.leaLen}, {l.loadLen}, {l.xorLen}⟩ [{String.intercalate ", " fields}]"
+      let site : SaveSite := ⟨xs, l, fs⟩
+      let spec := site.args
       IO.eprintln s!"save {address start} {xs.flatten.length} bytes {spec}"
       IO.println s!"theorem save{start} : Save.Linked binary {start} {xs} {spec} :="
       IO.println s!"  Save.linked parsed valid{base} mem{base}"
       IO.println "    (by decide +kernel) (by decide +kernel) (by decide +kernel)"
       IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``save{start} do throwError \"axiom audit failed\""
-      sites := sites.insert start
+      sites := sites.insert start site
     | _ => stores := []
   return sites
 
@@ -477,12 +515,13 @@ def main (args : List String) : IO Unit := do
   let direction := args.head? == some "--direction"
   let backward := args.head? == some "--backward"
   let transfers := args.head? == some "--forward"
-  let records := args.head? == some "--restore"
-  let saving := args.head? == some "--save"
+  let pairing := args.head? == some "--resume"
+  let records := pairing || args.head? == some "--restore"
+  let saving := pairing || args.head? == some "--save"
   let bindFile := saving || records || transfers || backward || direction || args.head? == some "--whole"
   let accept := if direction then Direction.accept else Control.accept
   let [image, manifest] := (if bindFile then args.drop 1 else args)
-    | throw (IO.userError "expected [--whole | --direction | --backward | --forward | --restore | --save] IMAGE REGIONS.jsonl")
+    | throw (IO.userError "expected [--whole | --direction | --backward | --forward | --restore | --save | --resume] IMAGE REGIONS.jsonl")
   let file ← IO.FS.readBinFile image
   unless le file 18 2 == some 62 do throw (IO.userError "expected x86-64")
   let linked := le file 16 2 != some 1
@@ -491,14 +530,15 @@ def main (args : List String) : IO Unit := do
       throw (IO.userError "expected linked ELF64 executable or shared object")
   let img := parse file false
   let mut seen : Std.HashSet (Nat × Nat) := {}
-  let mut saved : Std.HashSet Nat := {}
-  let mut restored : Std.HashSet Nat := {}
+  let mut saved : Std.HashMap Nat SaveSite := {}
+  let mut restored : Std.HashMap Nat RestoreSite := {}
   let mut copies : Std.HashSet Nat := {}
   let mut sites : ForwardSites := {}
   let mut overlaps := 0
   let mut count := 0
   if bindFile then IO.println "import Solver.AxiomGate"
-  if saving then IO.println "import Solver.Binary.Save"
+  if pairing then IO.println "import Solver.Binary.Resume"
+  else if saving then IO.println "import Solver.Binary.Save"
   else if records then IO.println "import Solver.Binary.Restore"
   else IO.println (if transfers then "import Solver.Binary.Move" else "import Solver.Binary")
   IO.println "open Solver.Binary\nset_option maxRecDepth 8192"
@@ -525,10 +565,9 @@ def main (args : List String) : IO Unit := do
       for s in layout r.pc bs do
         unless window im (fun addr => (find im addr).any (·.exec)) s.pc s.bytes.length == some s.bytes do
           throw (IO.userError s!"invalid executable window at {address s.pc}")
-    if saving then
-      saved ← saves r.pc bs exec saved
-    else if records then
-      restored ← restores r.pc bs exec restored
+    if saving || records then
+      if saving then saved ← saves r.pc bs exec saved
+      if records then restored ← restores r.pc bs exec restored
     else if transfers then
       sites ← forward r.pc bs exec sites
     else if backward then
@@ -569,7 +608,11 @@ def main (args : List String) : IO Unit := do
         count := count + 1
     else
       scan r bs
-  if saving then
+  if pairing then
+    let paired ← pairs saved restored
+    IO.eprintln (s!"regions={seen.size} proposedSaves={saved.size} " ++
+      s!"proposedRestores={restored.size} proposedPairs={paired}")
+  else if saving then
     IO.eprintln s!"regions={seen.size} proposedSaves={saved.size}"
   else if records then
     IO.eprintln s!"regions={seen.size} proposedRestores={restored.size}"

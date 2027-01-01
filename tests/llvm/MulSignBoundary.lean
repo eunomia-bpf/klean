@@ -7,14 +7,14 @@ example : binary .mul { nsw := true } 8 ⟨127, 127⟩ ⟨1, 1⟩ = some (some �
 
 -- The sign-bit product is poison under nsw, but an unsigned-only product
 -- at the same value is still defined.
-example : binary .mul { nsw := true } 8 ⟨128, 128⟩ ⟨1, 1⟩ = none := rfl
-example : binary .mul { nuw := true } 8 ⟨128, 128⟩ ⟨1, 1⟩ = some (some ⟨128, 128⟩) := rfl
+example : binary .mul { nsw := true } 8 ⟨64, 64⟩ ⟨2, 2⟩ = none := rfl
+example : binary .mul { nuw := true } 8 ⟨64, 64⟩ ⟨2, 2⟩ = some (some ⟨128, 128⟩) := rfl
 example : binary .mul { nuw := true } 8 ⟨255, 255⟩ ⟨1, 1⟩ = some (some ⟨255, 255⟩) := rfl
 
 -- A variable interval reaching the sign bit cannot be shown nsw-safe,
 -- while the same interval stays within the unsigned bound.
-example : binary .mul { nsw := true } 8 ⟨120, 135⟩ ⟨1, 1⟩ = none := rfl
-example : binary .mul { nuw := true } 8 ⟨120, 135⟩ ⟨1, 1⟩ = some (some ⟨120, 135⟩) := rfl
+example : binary .mul { nsw := true } 8 ⟨60, 67⟩ ⟨2, 2⟩ = none := rfl
+example : binary .mul { nuw := true } 8 ⟨60, 67⟩ ⟨2, 2⟩ = some (some ⟨120, 134⟩) := rfl
 example : binary .mul { nsw := true } 8 ⟨120, 127⟩ ⟨1, 1⟩ = some (some ⟨120, 127⟩) := rfl
 
 -- The concrete replay agrees with the interval check at the boundary.

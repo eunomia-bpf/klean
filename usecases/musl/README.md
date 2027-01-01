@@ -25,6 +25,8 @@ A byte copy closes access ordering while retaining a load assumption for
 the defined-store property. The smoke also links nine assembly entries
 as a freestanding executable and a shared object. Changing a loop load
 to a store removes the loop and all three dependent return proofs.
+Redirecting the back edge to the fallthrough instead gives the scan a
+seven-step bound and its outermost caller a sixteen-step bound.
 A caller spills a quadword and makes a call two levels deep. Moving
 its spill one byte across the return slot loses that frame proof.
 Adding a store only to the innermost SSA function removes both caller
@@ -150,6 +152,28 @@ imports. Lean checks the transitive bodies for write exclusion and relates each 
 SSA step, including calls and returns, to every linked prefix outside
 the window. The paired theorem compares memory effects. It does not
 establish corresponding call sequences, argument values or results.
+
+### Step bounds for stack graphs
+
+Replay proposes a rank for each combination of instruction address,
+stack offset and live continuations. It starts at the exits and charges
+one step plus the largest successor rank. An outer RET costs one step,
+including a faulting return. A cut just before SYSCALL costs zero.
+A graph with a cut can also have paths that return.
+
+Lean checks strict decrease on every decoded edge, including both
+conditional successors and the return to each saved continuation.
+Every execution prefix fits the entry bound, and execution reaches a
+return or a permitted cut within that bound. A backward branch to an
+earlier return can pass. A cycle keeps its stack-window proof and
+receives no bound. The bound counts instructions on this sequential
+machine. It does not estimate CPU cycles or cover the syscall handler.
+
+The summary in `frame.step_bound` separates `through_return` from
+`syscall_cut`. Each bounded entry records the limit in
+`frame.step_bound` and each graph node records its own `rank`.
+These proofs overlap the existing frame counts. They add no new
+addresses to `LinkedBinaryClosed` or SSA pairs.
 
 ### Values at the first control transfer
 

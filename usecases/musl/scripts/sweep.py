@@ -194,6 +194,10 @@ def summarize_linked(path, build, artifact, commands):
         n = sum(f["syscall_cut"] == cut and f["residual"] == [] for f in frames)
         if n != report["frame"][label]["ClosedForProperty"]:
             raise ValueError("inconsistent stack receipts")
+        bounded = sum(f["syscall_cut"] == cut and f["residual"] == [] and "step_bound" in f
+                      for f in frames)
+        if bounded != report["frame"]["step_bound"][label]["ClosedForProperty"]:
+            raise ValueError("inconsistent stack step bounds")
     if (sum("ssa" in f and not f["syscall_cut"] for f in frames) != report["frame"]["paired"]
             or sum(f["call_depth"] > 0 for f in frames) != report["frame"]["direct_callers"]
             or sum(f["call_depth"] > 1 for f in frames) != report["frame"]["nested_callers"]):

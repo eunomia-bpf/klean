@@ -145,6 +145,8 @@ unknown_target:
         assert outer["frame"]["ssa"]["name"] == "outer_scan"
         assert result["frame"]["paired"] == 2
         assert result["frame"]["through_return"]["ClosedForProperty"] == 5
+        assert result["frame"]["step_bound"]["through_return"]["ClosedForProperty"] == 1
+        assert "step_bound" not in outer["frame"]
         assert result["bounded_leaves"] == 1 and result["read_only"] == 3
         assert result["stack_graphs"] == 1
         closed = {r["symbols"][0]: r for r in result["entries"] if r.get("residual") == []}
@@ -160,6 +162,7 @@ unknown_target:
         assert closed["scan"]["ssa"]["theorem"].endswith(".flowPaired")
         assert leaf["runtime_pc"] == leaf["address"] + bias and leaf["rank"] == 2
         assert leaf["symbols"] == ["alias_slot", "read_slot"]
+        assert leaf["frame"]["step_bound"] == 2
         if not bias:
             assert result["paired_read_only"] == 2 and leaf["ssa"]["unit"] == "read.ll"
             # A second source definition makes name-based attribution ambiguous.
@@ -187,6 +190,17 @@ unknown_target:
         # The last byte now overlaps the incoming return address.
         image.write_bytes(raw.replace(spill, bytes.fromhex("4889742411")))
         assert replay(bias)["LinkedBinaryClosed"] == 4
+        # Redirect the back edge to fall through. Both successors now lead
+        # to RET, so the scan and all three callers acquire step bounds.
+        branch = bytes.fromhex("ffce75f6")
+        assert raw.count(branch) == 1
+        image.write_bytes(raw.replace(branch, bytes.fromhex("ffce7500")))
+        acyclic = replay(bias)
+        assert acyclic["frame"]["step_bound"]["through_return"]["ClosedForProperty"] == 5
+        bounds = {r["symbols"][0]: r["frame"]["step_bound"]
+                  for r in acyclic["entries"] if "frame" in r}
+        assert bounds == {"alias_slot": 2, "scan": 7, "tail_scan": 8,
+                          "call_scan": 11, "outer_scan": 16}
         # Changing the loop load to a store invalidates all dependent graphs,
         # even when the transfer and caller instructions stay unchanged.
         load = bytes.fromhex("0fb607")
@@ -259,6 +273,9 @@ cleared:
         by_name = {r["symbols"][0]: r for r in result["entries"]}
         assert result["LinkedBinaryClosed"] == 5 and len(by_name) == 7
         assert by_name["unfixed"]["frame"]["syscall_cut"]
+        assert by_name["unfixed"]["frame"]["step_bound"] == 2
+        assert by_name["cleared"]["frame"]["step_bound"] == 1
+        assert result["frame"]["step_bound"]["syscall_cut"]["ClosedForProperty"] == 3
         assert "frame" not in by_name["spill"]
         forward = by_name["forward"]["boundary"]
         assert forward["kind"] == "tail" and forward["ssa"]["site"]["callee"] == "destination"

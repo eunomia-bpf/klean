@@ -39,7 +39,7 @@ def entries(path):
 # File paths and symbol strings do not enter the generated declarations.
 # Search only selects which concrete byte lists to send to the kernel.
 DRIVER = r"""
-import Solver.Certificate.LinkedStack
+import Solver.Certificate.LinkedStackBound
 import Solver.Certificate.LinkedValue
 import Solver.AxiomGate
 open Lean Elab Command Solver.Certificate.LinkedImage Solver.Certificate.LinkedLeaf
@@ -89,13 +89,21 @@ run_cmd do
       let rows := Solver.Certificate.LinkedStack.rowsOf g
       let name := Name.mkSimple s!"frame_{frames}"
       let id := mkIdent name
-      elabCommand (← `(theorem $id : Solver.Certificate.LinkedStack.Verified $(quote addr) $(quote bias)
-        (Solver.Certificate.LinkedStack.graphOf $(quote rows)) $(quote peak) $(quote trap) :=
-        Solver.Certificate.LinkedStack.verified (by decide +kernel)))
+      let costs ← match Solver.Certificate.LinkedStack.proposeRanks g pc with
+        | some (limit, ranks) => do
+          elabCommand (← `(theorem $id : Solver.Certificate.LinkedStack.Bounded $(quote addr) $(quote bias)
+            (Solver.Certificate.LinkedStack.graphOf $(quote rows)) $(quote peak) $(quote trap) $(quote limit) :=
+            Solver.Certificate.LinkedStack.bounded $(quote ranks) (by decide +kernel) (by decide +kernel)))
+          pure (limit :: ranks)
+        | none => do
+          elabCommand (← `(theorem $id : Solver.Certificate.LinkedStack.Verified $(quote addr) $(quote bias)
+            (Solver.Certificate.LinkedStack.graphOf $(quote rows)) $(quote peak) $(quote trap) :=
+            Solver.Certificate.LinkedStack.verified (by decide +kernel)))
+          pure []
       unless Klean.constantOk (← getEnv) name do throwError "frame certificate audit failed"
       let data := rows.map fun ((a, sp, slots, bs) : Solver.Certificate.LinkedStack.Row) =>
         [a, sp, slots.length] ++ slots.flatMap (fun (kv : Nat × Nat) => [kv.1, kv.2]) ++ bs
-      IO.println s!"frame {addr} {peak} {trap} {data}"
+      IO.println s!"frame {addr} {peak} {trap} [{costs},{data}]"
       frames := frames + 1
     if let some (result, chunks) := Values.discover l width pc extent then
       if (match result with | .tail dst => starts.contains dst | _ => true) then
@@ -216,7 +224,8 @@ def replay(path, bias=0):
             addr, peak, trap, data = value.split(" ", 3)
             pc = int(addr)
             graph, keys = [], set()
-            for a, sp, depth, *tail in json.loads(data):
+            costs, nodes = json.loads(data)
+            for a, sp, depth, *tail in nodes:
                 saved = list(zip(tail[:2*depth:2], tail[1:2*depth:2]))
                 body = bytes(tail[2*depth:])
                 if len(saved) != depth or not 0 < len(body) <= 15:
@@ -230,6 +239,15 @@ def replay(path, bias=0):
             rows[pc].update(runtime_pc=pc + bias, frame=dict(
                 peak=int(peak), syscall_cut=trap == "true", graph=graph, residual=[],
                 call_depth=max(len(r["saved"]) for r in graph)))
+            if costs:
+                limit, *ranks = costs
+                for node, rank in zip(graph, ranks, strict=True):
+                    if ((rank == 0) != (node["text"] == "0f05")
+                            or (node["pc"] == pc + bias and not node["offset"]
+                                and not node["saved"] and rank != limit)):
+                        raise ValueError("inconsistent stack rank")
+                    node["rank"] = rank
+                rows[pc]["frame"]["step_bound"] = limit
             framed.add(pc)
         elif tag == "checked":
             count, values, frames = map(int, value.split())
@@ -246,7 +264,11 @@ def replay(path, bias=0):
     for kind in ("syscall", "ret", "tail"):
         boundary[kind] = tiers(sum(rows[pc]["boundary"]["kind"] == kind for pc in observed))
     proofs = [rows[pc]["frame"] for pc in framed]
+    bounded = [r for r in proofs if "step_bound" in r]
     frame = dict(theorem="Solver.Certificate.LinkedStack.verified",
+                 step_bound=dict(theorem="Solver.Certificate.LinkedStack.bounded",
+                                 through_return=tiers(sum(not r["syscall_cut"] for r in bounded)),
+                                 syscall_cut=tiers(sum(r["syscall_cut"] for r in bounded))),
                  property="data unchanged outside the reported window below entry RSP",
                  through_return=tiers(sum(not r["syscall_cut"] for r in proofs)),
                  syscall_cut=tiers(sum(r["syscall_cut"] for r in proofs)),

@@ -1,4 +1,4 @@
-import Solver.EndToEnd.RetryReplay
+import Solver.EndToEnd.PostedRetry
 
 namespace RetryReplayTest
 open Solver.Core Solver.Machine Solver.Machine.PolledOutput Solver.EndToEnd

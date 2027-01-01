@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PostedBudgetInterleave
+import Solver.EndToEnd.PostedBudget
 
 namespace PostedBudgetInterleaveTest
 open Solver.Core Solver.Machine Solver.Machine.PolledOutput Solver.EndToEnd.PostedBudget

@@ -1,9 +1,8 @@
 import Solver.EndToEnd.PolledReturn
 
 /-! A translated user stub, the block at LSTAR, a faultable copy, posted
-output and a translated return. The handler must connect these sites,
-offer the copied prefix, save the frame and report the completed writes.
-The device observation ends at the register bank. -/
+output and a translated return. -/
+
 namespace Solver.EndToEnd.PostedRoundtrip
 open Solver.Core Solver.Machine Solver.Machine.Privilege
 open Solver.Machine.PolledOutput Solver.EndToEnd.WritePath
@@ -87,5 +86,4 @@ theorem execute {p : Platform} {i : CpuId} {space : Privilege.Space} {priv : Reg
   · rw [finalRam, ← exitRam]
     obtain ⟨_, _, _, _, _, rfl⟩ := ret
     rfl
-
 end Solver.EndToEnd.PostedRoundtrip

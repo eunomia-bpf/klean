@@ -426,10 +426,34 @@ def cpuid_case(site):
     return Case("x86_64", "cpuid", kind="cpuid")
 
 
+def debug_case(site, body):
+    """Long-mode register transfers only. DR4/5 depend on CR4.DE."""
+    read = re.fullmatch(r"movq?\s+%d[br]([0-367]),\s*\$0", body)
+    write = re.fullmatch(r"movq?\s+\$0,\s*%d[br]([0-367])", body)
+    if not (read or write):
+        return None
+    clobbers = site["clobbers"]
+    require(len(clobbers) == len(set(clobbers)))
+    require(set(clobbers) <= {"flags", "cc", "dirflag", "fpsr", "memory"})
+    require("flags" in clobbers or "cc" in clobbers)
+    require(site["constraints"] == ("=r" if read else "r") +
+            "".join(",~{" + c + "}" for c in clobbers))
+    if read:
+        require(site["flags"] in ([], ["sideeffect"]))
+        require(site["signature"] == "i64" and site["result"] and not site["operands"])
+        return Case("x86_64", f"movq %dr{read[1]}, %rcx", f"(.read .dr{read[1]})", kind="readDR")
+    require(site["flags"] == ["sideeffect"])
+    require(site["signature"] == "void" and site["result"] is None)
+    require(len(site["operands"]) == 1 and re.fullmatch(r"i64 .+", site["operands"][0]))
+    return Case("x86_64", f"movq %rcx, %dr{write[1]}", f"(.write .dr{write[1]})", kind="writeDR")
+
+
 def privilege_case(site, text):
     """Successful long-mode paths, with explicit register and clobber checks."""
     # An AT&T comment consumes the rest of its line. Never discard directives.
     body = re.sub(r"#[^\n]*", "", text).strip()
+    if debug := debug_case(site, body):
+        return debug
     if body == "cpuid":
         return cpuid_case(site)
     save = re.fullmatch(r"pushfq?(?:\s*;\s*|\s*\n\s*)popq?\s+\$0", body)
@@ -570,6 +594,10 @@ def project(site, reason):
     if not (site["callbr"] or site.get("successors")) and (special := privilege_case(site, text)):
         edge = dict(platform=special.kind, exception_delivery="external",
                     compiler_barrier="memory" in site["clobbers"])
+        if special.kind in ("readDR", "writeDR"):
+            edge.update(privilege="ring0", general_detect="clear", status_flags="undefined")
+            if special.kind == "writeDR" and special.asm.endswith(("%dr6", "%dr7")):
+                edge["write_readback"] = "external"
         if special.kind == "cpuid":
             edge.update(response="external", order="hwFence",
                         subleaf="operand" if len(site["operands"]) == 2 else "incoming_ecx")
@@ -681,6 +709,7 @@ def encode(case, mc):
 
 
 PRELUDE = """import Solver.Isa.Serialization
+import Solver.Isa.Debug
 import Klean.Isa.X86
 import Klean.Isa.Arm
 import Solver.Isa.Transfer
@@ -775,6 +804,26 @@ theorem {name} : let t := X86.step {name}Instr (initial 0)
 
 
 def privilege_certificate(case, data, name):
+    if case.kind in ("readDR", "writeDR"):
+        encoded = ", ".join(f"0x{b:02x}" for b in data)
+        reg = re.search(r"%dr([0-367])", case.asm)[1]
+        read = case.kind == "readDR"
+        observed = "b.cpu.isa.regs.get .rcx = 42" if read else f"b.bank .dr{reg} = 3"
+        event = "readSysReg" if read else "writeSysReg"
+        value = 42 if read else 3
+        return f"""
+open Solver.Machine.Arch.X86.Debug Solver.Isa.Debug in
+theorem {name}Effect : Effect {case.op} [{encoded}] :=
+  effect _ (by decide +kernel)
+open Solver.Machine.Arch.X86 Solver.Machine.Arch.X86.Debug in
+theorem {name} :
+    let a : Context := ⟨⟨initial 0, .kernel, fun _ => 0, fun _ => 0, 512, true, []⟩,
+                          fun _ => 42⟩
+    let op : Move := {case.op}
+    let b := finish a op (op.value a)
+    op.event Reg.index 0 (op.value a) = .{event} 0 {reg} {value} ∧ {observed} ∧
+    b.cpu.isa.rip = 3 ∧ b.cpu.shadow = false ∧ irqEnabled b.cpu = true := by decide +kernel
+"""
     if case.kind == "cpuid":
         encoded = ", ".join(f"0x{b:02x}" for b in data)
         return f"""
@@ -869,7 +918,8 @@ theorem {name} :
 """
 
 
-MACHINE_LEMMAS = {"cpuid": "Solver.Isa.Serialization.cpuid_effect",
+MACHINE_LEMMAS = {"readDR": "Solver.Isa.Debug.effect", "writeDR": "Solver.Isa.Debug.effect",
+                  "cpuid": "Solver.Isa.Serialization.cpuid_effect",
                   "saveFlags": "Solver.Isa.saveFlags_steps", "invlpg": "Solver.Isa.invalidate_step",
                   "swapgs": "Solver.Isa.swapgs_steps", "portIO": "Solver.Isa.port_effect"}
 

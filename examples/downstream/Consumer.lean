@@ -90,11 +90,40 @@ theorem cpuidTrace {p : Platform} (site : EnvSpec.Asm.Site) (i : CpuId)
   obtain ⟨n, eq⟩ := trace_shape site i _ h done
   exact ⟨path, n, by simpa [start, Solver.Isa.siteTrace, Solver.Isa.marker, mem, cpuid, fence] using eq⟩
 
+open Solver.Core Solver.Isa.Retirement Solver.Machine.Arch.X86.Debug in
+theorem setGeneralDetect {p : Platform} (site : EnvSpec.Asm.Site) (i : CpuId)
+    (tag : Reg → Nat) (policy : Policy) (next : Move) (s : State (Solver.Machine.Arch.X86.Debug.platform p))
+    (start : pending s i = false) (stored : X86.Val) (gd : stored[13] = true)
+    (ok : accepted policy (s.cpus i).arch (.write .dr7) stored) :
+    ∃ t, Steps (family (fun _ => site) i (Solver.Isa.Debug.action p tag policy i (.write .dr7)))
+        s (Solver.Isa.siteTrace site i (.vis (.writeSysReg i (tag .dr7)
+          (((s.cpus i).arch : Context).cpu.isa.regs.get .rcx).toNat.toUInt64))) t ∧
+      ∀ l u, ¬(family (fun _ => site) i (Solver.Isa.Debug.action p tag policy i next)).step t l u := by
+  obtain ⟨t, path, result, done, _⟩ :=
+    (Solver.Isa.Debug.effect (.write .dr7) rfl).2 site i tag policy s stored start ok
+  refine ⟨t, path, Solver.Isa.Debug.blocked site i tag policy next t done ?_⟩
+  obtain ⟨_, _, _, _, _, _, _, _, bank, _⟩ := result
+  rw [bank, gd]
+
+open Solver.Core Solver.Isa.Retirement in
+theorem armSequence {p : Platform} {ι : Type} (sites : ι → EnvSpec.Asm.Site) (i : CpuId)
+    (word : ι → BitVec 32) (f : ι → ArmState → ArmState)
+    (checked : ∀ k, Klean.Isa.IsaDischarge.arm64 (word k) (f k))
+    {s t : State (Solver.Machine.Arch.Arm.platform p)} {tr : Trace}
+    (path : Steps (family sites i (fun k => armAction p (word k) stepi)) s tr t)
+    (start : pending s i = false) (done : pending t i = false) :
+    Steps (family sites i (fun k => armAction p (word k) (f k))) s (mapTrace some tr) t ∧
+    ∃ keys : List ι, tr = keys.flatMap (fun k => Solver.Isa.siteTrace (sites k) i .tau) := by
+  obtain ⟨_, run, rfl⟩ := (armFamilySim p sites i word f checked).sound_steps path (s₂ := s) rfl
+  obtain ⟨keys, shape⟩ := family_trace sites i _ path done
+  exact ⟨run, keys, by simpa [start, armAction] using shape⟩
+
 open Lean in
 #eval show CoreM Unit from do
   let env ← getEnv
   for n in [``recover, ``jitProgress, ``x86Append, ``armAdd, ``bpfAdd, ``reserveResult, ``cpuidTrace,
-      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace] do
+      ``frameRequired, ``rejectNewSlot, ``maskSafe, ``armNopTrace, ``portTrace,
+      ``setGeneralDetect, ``armSequence] do
     unless Klean.constantOk env n do
       throwError "AxiomGate rejected {n}"
 

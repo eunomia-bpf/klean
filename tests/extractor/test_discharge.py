@@ -142,6 +142,39 @@ class DischargeTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             D.certificate(ops[0], bytes.fromhex("0faee8"), "wrongFence")
 
+    def test_debug_register_transfers(self):
+        read, write = extract("""%a = call i64 asm "mov %db2, $0", "=r,~{flags}"()
+  call void asm sideeffect "movq $0, %dr7", "r,~{flags},~{memory}"(i64 %a)""")
+        invalid = [dict(read, text=text) for text in
+                   ("mov %db4, $0", "mov %dr5, $0", "mov %dr8, $0", "mov %dr2, $0; nop",
+                    "movl %db2, $0", "mov %db2, $1")]
+        invalid += [dict(read, result=None), dict(read, signature="i32"),
+                    dict(read, constraints="=r", clobbers=[]), dict(write, flags=[]),
+                    dict(write, operands=["i32 %v"]), dict(write, constraints="r,~{flags}"),
+                    dict(write, triple="i386-linux-gnu")]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, [read, write, *invalid]), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                a, b, *rest = map(json.loads, mapping)
+            self.assertEqual(report["platform_obligations"], {"readDR": 1, "writeDR": 1})
+            self.assertEqual(report["residual_debt"], {"MissingPrivilegeSemantics": len(invalid)})
+            self.assertTrue(all(row["category"] == D.TCB for row in rest))
+            self.assertEqual(report["MissingBinaryBinding"], len(invalid) + 2)
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            self.assertFalse(a["cfg"][0]["compiler_barrier"])
+            self.assertTrue(b["cfg"][0]["compiler_barrier"])
+            self.assertEqual(b["cfg"][0]["write_readback"], "external")
+            for row, expected in [(a, "0f21d1"), (b, "0f23f9")]:
+                self.assertEqual(report["instructions"][row["instruction"]]["bytes"], expected)
+            (ops, _), = D.project(read, D.lower(read))
+            bad = work / "WrongDirection.lean"
+            bad.write_text(D.PRELUDE + D.certificate(ops[0], bytes.fromhex("0f23d1"), "wrong"))
+            result = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("decide", result.stdout)
+
     def test_privilege_paths(self):
         save, invalidate = extract(r"""%f = call i64 asm sideeffect "# flags\0Apushf ; pop $0", "=r,~{memory}"()
   call void asm sideeffect "invlpg ($0)", "r,~{memory}"(ptr %p)""")

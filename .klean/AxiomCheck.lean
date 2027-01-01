@@ -28,6 +28,7 @@ import Solver.Isa.Transfer
 import Solver.Isa.System
 import Solver.Isa.Refinement
 import Solver.Isa.Serialization
+import Solver.Isa.Debug
 import Solver.Tactics.BitArith
 import EnvSpec.Asm
 import EnvSpec.Flow
@@ -67,6 +68,16 @@ open Lean
     ``Solver.Isa.Retirement.refine,
     ``Solver.Isa.Retirement.x86Sim,
     ``Solver.Isa.Retirement.armSim,
+    ``Solver.Isa.Retirement.member_steps,
+    ``Solver.Isa.Retirement.family_trace,
+    ``Solver.Isa.Retirement.familySim,
+    ``Solver.Isa.Retirement.armFamilySim,
+    ``Solver.Machine.Arch.X86.Debug.finish_result,
+    ``Solver.Machine.Arch.X86.Debug.general_detect,
+    ``Solver.Isa.Debug.effect,
+    ``Solver.Isa.Debug.observed,
+    ``Solver.Isa.Debug.blocked,
+    ``Solver.Isa.Debug.mixedSim,
     ``Solver.Isa.Serialization.memorySim,
     ``Solver.Isa.Serialization.cpuidSim,
     ``Solver.Isa.Serialization.cpuid_step,

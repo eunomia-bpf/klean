@@ -19,4 +19,8 @@ NOP trace preserves every compiler marker. The port trace transfers each
 hardware event and compiler marker under a typed device response premise.
 The CPUID trace requires a platform response refinement and proves that
 every completed repetition carries the hardware fence followed by the
-declared compiler barrier. AxiomGate audits all twelve results.
+declared compiler barrier. The debug register example proves that setting
+DR7.GD blocks the next successful MOV DR even after a compiler marker.
+The AArch64 sequence proof transfers fetched instructions and preserves
+each requested marker across site changes. AxiomGate audits all fourteen
+results.

@@ -77,9 +77,9 @@ once. Lean checks shards of up to 32 instructions. AxiomGate checks both
 the general effect theorem and a concrete execution. Omit `--lean-dir`
 to discard the shards.
 
-The aggregate compares the same ordered 22,069 sites with `7f9b649`.
-The 166 distinct certificates cover 20,987 local sites (95.10%).
-The remaining 1,082 sites include control-flow, ISA, privilege,
+The aggregate compares the same ordered 22,069 sites with `9a89ed2`.
+The 178 distinct certificates cover 21,028 local sites (95.28%).
+The remaining 1,041 sites include control-flow, ISA, privilege,
 interrupt and device gaps. All 22,069 sites still lack binary binding.
 The two machine verification tiers remain at zero for this artifact.
 
@@ -105,13 +105,21 @@ from an existing proof requires separate evidence.
   and platform. Each instruction is checked separately. No proof of the
   patched layout or path composition is implied. Relative transfers use
   `llvm-mc` and `llvm-objcopy` for a resolved sample displacement.
-- `x86System` counts 1,814 local interface checks separately from x86lean.
+- `x86System` counts 1,980 local interface checks separately from x86lean.
   The IF/shadow projection has a conditional `Solver.Core` proof. The
   machine-specific frame premise remains open for this artifact. CR and
   MSR operations expose typed requests, successful register effects and
   refusal. Platform access, exception handling, address translation and
   concurrency remain external. Locked CMPXCHG16B checks the aligned
   sequential outcomes with explicit support and memory access conditions.
+- The 10 debug register reads and 31 writes use DR0–DR3, DR6 and DR7
+  with RCX as the canonical general register. A successful transfer
+  requires ring zero and DR7.GD clear. DR6 and DR7 writes require zero
+  upper halves and a platform relation for fixed and reserved bits.
+  The event records the input value even when readback differs.
+  Arithmetic flags are undefined. The transfer consumes the STI shadow
+  and preserves IF, DF and software control. Fault delivery, breakpoint
+  matching, serialization and DR4/DR5 aliases remain external.
 - The 125 long-mode CPUID sites read EAX and ECX and zero-extend four
   32-bit results. Every destination must be an output or a clobber.
   Two sites leave the subleaf in incoming ECX. Each response depends on

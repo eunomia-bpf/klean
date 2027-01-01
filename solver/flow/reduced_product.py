@@ -25,6 +25,10 @@ class Span:
     def clip(self, width):
         return self if self.hi is not None and self.hi < 1 << width else Span(0, (1 << width) - 1)
 
+    def may_ones(self):
+        """Keep the common high bits and allow every lower bit to vary."""
+        return self.lo | ((1 << (self.lo ^ self.hi).bit_length()) - 1)
+
     def signed(self, width):
         sign = 1 << (width - 1)
         if self.hi < sign:
@@ -35,7 +39,7 @@ class Span:
 
 
 WORD = Span()
-TOTAL_INTRINSIC = re.compile(r"llvm\.(fsh[lr]|[us]m(?:in|ax)|ctpop|bitreverse|bswap)\.i([1-9]\d*)")
+TOTAL_INTRINSIC = re.compile(r"llvm\.(fsh[lr]|[us]m(?:in|ax)|[us](?:add|sub)\.sat|ctpop|bitreverse|bswap)\.i([1-9]\d*)")
 SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "ashr", "lshr",
           "udiv", "sdiv", "urem", "srem"}
 SUPPORTED = SCALAR | {"phi", "icmp", "zext", "sext", "trunc", "freeze",
@@ -65,6 +69,8 @@ def binary(op, flags, width, left, right):
     if op == "and" and b.lo == b.hi:
         # Bits outside the possible-one mask vanish.
         return Span(0, min(a.hi, b.hi))
+    if op == "or" and not (a.may_ones() & b.may_ones()) and a.hi + b.hi < 1 << width:
+        return Span(a.lo + b.lo, a.hi + b.hi)
     sign = 1 << (width - 1)
     x, y = a.signed(width), b.signed(width)
     if op == "add" and a.hi + b.hi < 1 << width:
@@ -73,6 +79,11 @@ def binary(op, flags, width, left, right):
     wrap = flags.get("nsw") or flags.get("nuw")
     if op == "sub" and (not flags.get("nuw") or b.hi <= a.lo):
         if not flags.get("nsw") or (-sign <= x.lo - y.hi and x.hi - y.lo < sign):
+            if b.hi <= a.lo:
+                return Span(a.lo - b.hi, a.hi - b.lo)
+            if a.hi < b.lo:
+                modulus = 1 << width
+                return Span(a.lo + modulus - b.hi, a.hi + modulus - b.lo)
             return WORD
     if op == "add" and not flags.get("nuw") and -sign <= x.lo + y.lo and x.hi + y.hi < sign:
         return WORD
@@ -134,7 +145,9 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
         if a is None or b is None:
             return None
         return binary(op, flags, w, a, b)
-    if op in ("alloca", "freeze"):
+    if op == "freeze":
+        return read(env, ins["v"], int(extract.iw(ins["ty"]))) or WORD
+    if op == "alloca":
         return WORD
     if op == "gep" and (ins.get("byte_offset", 0) is not None or "stride_bytes" in ins):
         base = read(env, ins["base"], 64)
@@ -143,8 +156,17 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                 block = base.lo >> 64
                 return Span(block << 64, ((block + 1) << 64) - 1)
             return WORD
-    if op == "select" and all(read(env, ins[k], w) for k in ("cond", "t", "f")):
-        return WORD
+    if op == "select":
+        cond = read(env, ins["cond"], 1)
+        if cond is None:
+            return None
+        width = int(extract.iw(ins["ty"]))
+        if cond.hi == 0 or cond.lo > 0:
+            return read(env, ins["f" if cond.hi == 0 else "t"], width)
+        a, b = read(env, ins["t"], width), read(env, ins["f"], width)
+        if a is None or b is None:
+            return None
+        return hull(a, b)
     if op in ("zext", "sext", "trunc"):
         fw, tw = int(extract.iw(ins["from"], 32)), int(extract.iw(ins["to"], 32))
         a = read(env, ins["v"], fw)
@@ -229,17 +251,24 @@ def live_inputs(blocks):
     return live
 
 
+def hull(a, b):
+    if a.hi is None or b.hi is None:
+        return WORD
+    return Span(min(a.lo, b.lo), max(a.hi, b.hi))
+
+
 def join(a, b, thresholds=()):
     merged = {}
     for n in a.keys() & b.keys():
         s, t = a[n], b[n]
-        if s.hi is None or t.hi is None:
-            merged[n] = WORD
+        span = hull(s, t)
+        if span.hi is None or not thresholds:
+            merged[n] = span
             continue
-        lo, hi = min(s.lo, t.lo), max(s.hi, t.hi)
-        if thresholds and lo < s.lo:
+        lo, hi = span.lo, span.hi
+        if lo < s.lo:
             lo = max(k for k in thresholds if k <= lo)
-        if thresholds and hi > s.hi:
+        if hi > s.hi:
             hi = next((k for k in thresholds if k >= hi), None)
         merged[n] = WORD if hi is None else Span(lo, hi)
     return merged
@@ -424,8 +453,12 @@ def analyze(functions, bindings, graph):
                 if posts[i] is None:
                     continue
                 plan = local[i]
-                if plan and plan.post is None and graph[i]:
-                    plan = propose(functions[i], bindings[i], posts, selectors=False)
+                if plan and graph[i] and plan.post in (None, WORD):
+                    # A freeze can already return a defined word locally.
+                    # Retain call dependencies only if they improve that fact.
+                    refined = propose(functions[i], bindings[i], posts, selectors=False)
+                    if plan.post is None or (refined and refined.post not in (None, WORD)):
+                        plan = refined
                 if not plan or plan.post is None:
                     posts[i] = None
                     removed = True

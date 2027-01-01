@@ -160,9 +160,10 @@ theorem File.parsed {physical : Bool} {f : File} {entry off stride count : Nat} 
   obtain ⟨⟨⟨⟨⟨⟨⟨⟨⟨magic, cls⟩, order⟩, _⟩, _⟩, e⟩, o⟩, s⟩, n⟩, strideOk⟩ := ok
   simp [parse, File.le_eq, magic, cls, order, e, o, s, n, Nat.not_lt.mpr strideOk, hdr, valid]
 
-/-- Verify an ordinary ELF64 symbol-table slot against its section and
-the exact address and size being certified. Aliases need no name lookup. -/
-def File.function (f : File) (table slot pc size : Nat) : Bool := Option.isSome do
+/-- Check an allocated ELF64 object or function. When a name is supplied,
+read it from the string table referenced by this specific symbol table. -/
+def File.symbol (f : File) (table slot pc size : Nat) (code : Bool)
+    (name : Option (List UInt8)) : Bool := Option.isSome do
   let sh ← f.field 40 8
   let stride ← f.field 58 2
   let count ← f.field 60 2
@@ -176,13 +177,27 @@ def File.function (f : File) (table slot pc size : Nat) : Bool := Option.isSome 
   let sym := start + slot * 24
   let info ← f.field (sym + 4) 1
   let idx ← f.field (sym + 6) 2
-  guard (info % 16 == 2 && 0 < idx && idx < count && idx < 0xff00)
+  guard (info % 16 == (if code then 2 else 1) && 0 < idx && idx < count && idx < 0xff00)
   guard (f.field (sym + 8) 8 == some pc && f.field (sym + 16) 8 == some size)
   let sec := sh + idx * stride
   let flags ← f.field (sec + 8) 8
   let base ← f.field (sec + 16) 8
   let span ← f.field (sec + 32) 8
-  guard (flags.testBit 1 && flags.testBit 2 && base ≤ pc && 0 < size && pc+size ≤ base+span)
+  guard (flags.testBit 1 && (!code || flags.testBit 2) && base ≤ pc && 0 < size && pc+size ≤ base+span)
+  if let some bytes := name then
+    let link ← f.field (tab + 40) 4
+    guard (0 < link && link < count && !bytes.isEmpty && !bytes.contains 0)
+    let strings := sh + link * stride
+    guard (f.field (strings + 4) 4 == some 3)
+    let off ← f.field (strings + 24) 8
+    let n ← f.field (strings + 32) 8
+    let pos ← f.field sym 4
+    guard (0 < pos && pos + bytes.length < n && off + n ≤ f.size)
+    guard (f.slice (off + pos) (bytes.length + 1) == bytes ++ [0])
   return ()
+
+/-- Aliases of a sized executable range need no name lookup. -/
+def File.function (f : File) (table slot pc size : Nat) : Bool :=
+  f.symbol table slot pc size true none
 
 end Solver.Binary.Artifact

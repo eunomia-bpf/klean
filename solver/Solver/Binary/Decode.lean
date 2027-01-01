@@ -187,6 +187,9 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
   let r := operand rex a.r width
   let n := min width.bytes 4
   match opcode with
+  | 0x69 | 0x6b =>
+    let imm ← field (if opcode == 0x6b then 1 else n) a.rest
+    return .imulr width (reg a.r) a.rm (some imm)
   | 0xc6 | 0xc7 => guard (a.digit == 0); return .mov width a.rm (.imm (← field n a.rest))
   | 0x80 | 0x81 | 0x83 =>
     return .bin (← binary a.digit) width a.rm (.imm (← field (if opcode == 0x83 then 1 else n) a.rest))

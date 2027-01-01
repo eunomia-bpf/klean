@@ -152,17 +152,25 @@ theorem progress (k : Kind) (sz : Size) (c : Cpu) (pos : 0 < (c.regs.get .rcx).t
     ((tick k sz c).regs.get .rcx).toNat = (c.regs.get .rcx).toNat - 1 :=
   BitVec.toNat_sub_of_le (show (1 : Val) ≤ c.regs.get .rcx from BitVec.le_def.mpr pos)
 
-theorem repeated {g : Graph} (k : Kind) (sz : Size) (len i : Nat) (a : State)
+def Plan.after : Nat → Plan → Plan
+  | 0, p => p
+  | n+1, p => after n p.next
+
+/-- Expose the live exit and pointer state so a subsequent instruction can
+be proved from this same path, including when the initial count is zero. -/
+theorem repeated_state {g : Graph} (k : Kind) (sz : Size) (len i : Nat) (a : State)
     (atPC : (a.isa.rip.toNat, repOp k sz len) ∈ g) (live : a.isa.stopped = false)
     (n : Nat) (count : (a.isa.regs.get .rcx).toNat = n) :
     ∃ z, Path g i a (List.replicate (n+1) .tau) z ∧
       z.isa.mem = run n (plan k sz a.isa) a.isa.mem ∧ z.isa.regs.get .rcx = 0 ∧
-      z.isa.rip = a.isa.rip + BitVec.ofNat 64 len := by
+      z.isa.rip = a.isa.rip + BitVec.ofNat 64 len ∧ z.isa.stopped = false ∧
+      plan k sz z.isa = (plan k sz a.isa).after n ∧
+      ∀ r, r ≠ .rcx → r ≠ .rdi → r ≠ .rsi → z.isa.regs.get r = a.isa.regs.get r := by
   induction n generalizing a with
   | zero =>
     have empty : a.isa.regs.get .rcx = 0 := BitVec.eq_of_toNat_eq count
     refine ⟨retire a (a.isa.advance len), .next atPC ⟨live, by simp [repOp]⟩ ?_ (.done _),
-      rfl, empty, rfl⟩
+      rfl, empty, rfl, live, rfl, fun _ _ _ _ => rfl⟩
     cases k <;> simp [repOp, effect, step, live, Kind.op, repApplies, empty, Cpu.advance, Cpu.setRip] <;> rfl
   | succ n ih =>
     have nz : a.isa.regs.get .rcx ≠ 0#64 := fun e => by simp [e] at count
@@ -172,15 +180,31 @@ theorem repeated {g : Graph} (k : Kind) (sz : Size) (len i : Nat) (a : State)
     have smaller : (b.isa.regs.get .rcx).toNat = n := by
       rw [show b.isa = tick k sz a.isa from rfl, progress k sz _ (by omega), count]
       rfl
-    obtain ⟨z, path, mem, empty, last⟩ := ih b (by rw [pc]; exact atPC) active smaller
+    obtain ⟨z, path, mem, empty, last, activeZ, final, regs⟩ := ih b (by rw [pc]; exact atPC) active smaller
     rw [List.replicate_succ]
-    refine ⟨z, .next atPC ⟨live, by simp [repOp]⟩ ?_ path, ?_, empty, last.trans (by rw [pc])⟩
+    refine ⟨z, .next atPC ⟨live, by simp [repOp]⟩ ?_ path, ?_, empty, last.trans (by rw [pc]),
+      activeZ, ?_, ?_⟩
     · have applies : repApplies .rep k.op = true := by cases k <;> rfl
       simp [b, tick, repOp, effect, step, live, applies, nz,
         RepPrefix.terminates, retire]
       cases k <;> rfl
     · rw [mem, run]
       cases k <;> rfl
+    · rw [final, Plan.after]
+      cases k <;> rfl
+    · intro r hc hd hs
+      rw [regs r hc hd hs]
+      cases k <;> simp [b, retire, tick, stringIter, Kind.op, Cpu.setReg, Cpu.writeMem,
+        Ne.symm hc, Ne.symm hd, Ne.symm hs]
+
+theorem repeated {g : Graph} (k : Kind) (sz : Size) (len i : Nat) (a : State)
+    (atPC : (a.isa.rip.toNat, repOp k sz len) ∈ g) (live : a.isa.stopped = false)
+    (n : Nat) (count : (a.isa.regs.get .rcx).toNat = n) :
+    ∃ z, Path g i a (List.replicate (n+1) .tau) z ∧
+      z.isa.mem = run n (plan k sz a.isa) a.isa.mem ∧ z.isa.regs.get .rcx = 0 ∧
+      z.isa.rip = a.isa.rip + BitVec.ofNat 64 len := by
+  obtain ⟨z, path, mem, empty, last, _⟩ := repeated_state k sz len i a atPC live n count
+  exact ⟨z, path, mem, empty, last⟩
 
 /-- A string instruction increments or decrements the pointers. DEC/JNE
 uses a separate counter. The back edge must target the first byte. -/

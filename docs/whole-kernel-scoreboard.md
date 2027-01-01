@@ -21,13 +21,14 @@ inline assembly inventories.
 | [Defined shared stores](../solver/Solver/EndToEnd/DefinedStores.lean), SSA functions | 16,979 | 167 | 167 | 68 |
 | [Read before write](../solver/Solver/EndToEnd/AccessOrder.lean), SSA functions | 16,979 | 101 | 101 | 101 |
 | [Canonical sequential effects](../solver/Solver/EndToEnd/Instruction.lean), inline assembly sites | 22,069 | 21,677 | 15,814 | 0 |
-| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,774 | 2,774 | 2,774 |
+| [Sequential write exclusion](../solver/Solver/EndToEnd/LinkedBlock.lean), linked x86-64 ranges | 16,435 | 2,842 | 2,842 | 2,842 |
 | [Translated instruction fetch and write exclusion](../solver/Solver/EndToEnd/TranslatedBlock.lean), linked x86-64 ranges | 16,435 | 1,833 | 1,833 | 1,833 |
 | [Interrupt admission](../solver/Solver/Machine/Interrupt/Shadow.lean), linked CLI or STI addresses | 676 | 616 | 616 | 616 |
 | [Scalar port exchanges](../solver/Solver/Certificate/LinkedPort.lean), linked x86-64 addresses | 337 | 319 | 319 | 319 |
+| [Polled byte trace](../solver/Solver/EndToEnd/SerialTrace.lean), linked OUT via DX addresses under driver invocation | 111 | 111 | 111 | 111 |
 | [Absolute target and ENDBR64 step](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 3,944 | 3,944 | 3,944 |
 | [Stable target and write exclusion through transfer](../solver/Solver/EndToEnd/LinkedPointer.lean), linked slots | 4,193 | 912 | 912 | 912 |
-| [Step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,596 | 2,596 | 2,596 |
+| [Step bound](../solver/Solver/EndToEnd/LinkedBound.lean), linked x86-64 ranges | 16,435 | 2,638 | 2,638 | 2,638 |
 
 - **Extracted** counts the complete input inventory for each property.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
@@ -49,24 +50,24 @@ The minimal `vmlinux` has SHA-256
 `b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b`.
 Its 16,490 nonempty function symbols describe 16,435 distinct pairs of
 virtual address and size. Aliases at the same range count once. The
-[sweep](../solver/isa/linked.py) closed **2,774** ranges for sequential
+[sweep](../solver/isa/linked.py) closed **2,842** ranges for sequential
 memory preservation through the first RET or unconditional direct JMP.
-This retains all 1,833 ranges from `a871cf8` and adds 364 straight-line
-ranges and 577 with conditional branches. Of the remaining 13,661 ranges,
+This retains all 1,833 ranges from `a871cf8` and adds 373 straight-line
+ranges and 636 with conditional branches. Of the remaining 13,593 ranges,
 701 lacked a complete proposal ending in a supported transfer. Lean
-rejected 12,960 proposals, including unsupported instructions, unresolved
+rejected 12,892 proposals, including unsupported instructions, unresolved
 conditional edges and windows outside executable segments.
 
 | Replay path | Closed ranges |
 | --- | ---: |
-| Straight line ending in a near return | 1,021 |
+| Straight line ending in a near return | 1,030 |
 | Straight line ending in a direct jump | 1,176 |
-| Conditional control flow | 577 |
+| Conditional control flow | 636 |
 
-Of the straight-line ranges, 881 returning and 961 jumping ranges contain
+Of the straight-line ranges, 890 returning and 961 jumping ranges contain
 work before the transfer beyond ENDBR64. The conditional ranges contain
-1,879 conditional jumps. Of these ranges, 178 contain a backward or
-self edge and 488 contain multiple RET or JMP instructions. These counts
+2,209 conditional jumps. Of these ranges, 204 contain a backward or
+self edge and 544 contain multiple RET or JMP instructions. These counts
 describe the decoded graph. A particular execution may visit only part of it.
 
 GNU `readelf` supplies the inventory and `objdump` proposes instruction
@@ -96,7 +97,7 @@ the selected processor without interference. Execution from the entry
 retires at most the recorded instruction count and can step exactly until
 it reaches that count. `LinkedGraph.Receipt.bounded` gives the same upper
 bound to conditional ranges whose successors all lie at higher addresses,
-which can step until they exit. The bound covers 2,197 straight-line and 399
+which can step until they exit. The bound covers 2,206 straight-line and 432
 conditional ranges, at most 172 instructions in this build. Conditional
 ranges with a backward or self edge receive no bound.
 
@@ -125,6 +126,25 @@ validity of the bank and posted queue. It quantifies over register banks.
 A blocked request cannot retire. The result gives no device progress,
 physical output, fault handling, boot reachability or source binding
 guarantee. External device conformance remains a `deviceSpec` obligation.
+
+### Polled byte output
+
+The minimal image has 111 distinct byte OUT via DX addresses, all already
+counted in the scalar row. In the same executable segment Lean found
+34 byte IN via DX addresses and 24 TEST AL / backward JE pairs. Two pairs
+use the ready mask from the [serial regression](../tests/boot/serial_trace.lean).
+The receipt quantifies over all choices from these sets. It counts each
+output address once, regardless of the number of possible combinations.
+
+The polling driver supplies the entry PCs, port arguments and payload.
+For a live supervisor CPU with an empty posted queue, the checked
+instructions sample the status port, branch on the masked AL byte and
+write one byte on fall-through. Every finite sample sequence has a run.
+Every run emits exactly the payload prefix selected by the number of ready
+samples. Enough ready samples give the entire payload. The observation
+ends at the synchronous bus. This does not establish a path between
+fragments in the original program, timeout behavior, device progress,
+physical delivery or additional whole-function or inline assembly coverage.
 
 ### Linked data slots and target execution
 
@@ -278,6 +298,22 @@ Function counts for different properties can overlap.
 | kernel/bpf | 2,544 | 76 | 76 | 22 |
 | Other | 7,335 | 169 | 169 | 25 |
 | Total | 16,979 | 376 | 376 | 72 |
+
+#### Functions that make calls
+
+The hardware machine has no response for an external call, so the sweep
+skips these bodies and the table above gives them no credit.
+[Dispatch.verifiedReturning](../solver/Solver/EndToEnd/Dispatch.lean) proves
+the same property with a return step added for every direct or indirect call.
+The callee may leave shared state arbitrary and return any value. It cannot
+rebind its caller's SSA registers. A call that returns more than once, as
+`setjmp` does, is outside this model.
+
+A one-off replay over 708 LLVM files holding the same 16,979 functions
+proposed 1,354 functions with both calls and selectors. Lean accepted all of
+them, 196 with an empty residual list. Functions with inline assembly or
+checked arithmetic calls were not proposed. The sweep does not yet submit
+these proposals, so the tier counts above are unchanged.
 
 ### Write, progress and order contracts for emitted SSA
 
@@ -533,10 +569,11 @@ python3 usecases/linux/scripts/sweep.py --source-dir "$SOURCE" --build-dir "$BUI
 ```
 
 When `$BUILD/vmlinux` exists the sweep includes `linked` and `linked_shadow`.
-To replay either property after building, use a fresh directory.
+To replay the linked checks after building, use a fresh directory.
 
 ```sh
 flock "$LOCK" .lake/build/bin/klean-solve linked "$BUILD/vmlinux" --work-dir "$WORK/binary"
+.lake/build/bin/klean-solve linked --ports "$BUILD/vmlinux" --work-dir "$WORK/ports"
 flock "$LOCK" .lake/build/bin/klean-solve linked --shadow "$BUILD/vmlinux" --work-dir "$WORK/shadow"
 ```
 
@@ -555,6 +592,11 @@ in the sweep. The standalone command writes these fields at the report
 root alongside the range results. It emits `PortReplay.lean` and
 `ports.jsonl` with receipt SHA-256
 `447830e43b5bd478c3bdb9f8d971de022df6357fb76059d5a71309a5e151b19f`.
+The full and port-only commands both report `ports.serial` in `summary.json`.
+Its batches identify the input and output addresses, branch sites, masks
+and theorem names. `SerialReplay.lean` imports the same checked `ElfData`
+as translated replay. Its SHA-256 is
+`bd8f8bbec4fc221815563b970c3a5d76ecccac2f32e7c7b138699d8b637522be`.
 `pointers.jsonl` records each accepted slot, target and batch theorem (SHA-256 `1b6e9bd4ce6dbb3dfde5fb4c54d6c6ffbf534a237d987c63606d9be11688c131`), and `summary.json` records the digests of `LinkedReplay.lean`, `PortsReplay.lean` and `Pointers.lean`. The full sweep exposes these counts under `linked.pointers`.
 
 The translated result is under `linked.translated` in the Linux sweep and

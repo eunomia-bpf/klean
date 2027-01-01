@@ -415,3 +415,15 @@ lean cc 加上bpflean 加上x86lean 以外能不能非常简单就能直接证�
 `	ext
 搭好 ci，尽可能之后变更代码也不需要重写证明
 `
+
+### `K-117` — Minimal Generic Architecture Equation (`2027-01-01T03:14:13Z`)
+
+```text
+是不是 leancc + x86lean  加上 machine model？还有啥，比如说几百行内核的我们想证明啥的声明，其他够了，都是通用的？
+```
+
+### `K-118` — Whole-Kernel End-to-End Scope (All Components, Zero Hacks) (`2027-01-01T04:59:48Z`)
+
+```text
+半小时看一次，不是为什么两小时都没有任何进度汇报。现在进展怎么样了？我们这个目标是什么？如何构建起端到端的这个 Linux 的证明？我不是说只要一条路径，我要所有东西，而且绝对不能写任何额外的 hack 的东西，去检查一下。
+```

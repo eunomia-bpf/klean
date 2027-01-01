@@ -10,7 +10,7 @@ HERE = Path(__file__).resolve().parent
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(HERE.parents[2]))
 from usecases.musl.scripts.build import database
-from usecases.musl.scripts.sweep import rows, run, summarize_linked, summarize_scc
+from usecases.musl.scripts.sweep import rows, run, summarize_dispatch, summarize_linked, summarize_scc
 
 
 def check_build_paths(root):
@@ -453,9 +453,9 @@ def check_scc(work, result):
     callers = str(HERE / "callers.c")
     for key, expected in {
         "read_only": {"forwarded"},
-        "step_bounds": {"forwarded", "read_clear", "clear_read"},
+        "step_bounds": {"forwarded", "read_clear", "clear_read", "direct_shift", "indirect_shift", "wide_shift"},
         "defined_stores": {"read_clear", "clear_read"},
-        "access_order": {"read_clear"},
+        "access_order": {"read_clear", "indirect_shift", "wide_shift"},
     }.items():
         prop = props[key]
         assert prop["tiers"]["Extracted"] == result["functions"]
@@ -472,7 +472,7 @@ def check_scc(work, result):
     local = {"access_order": {(root["unit"], root["name"]): root["definition_sha256"]}}
     caller = next(r for r in graph["rows"] if r["name"] == "read_clear")
     assert not support["access_order"]["relevant"]
-    assert props["access_order"]["tiers"]["supporting_bodies"] == 2
+    assert props["access_order"]["tiers"]["supporting_bodies"] == 5
     summarize_scc(graph, inventory, local, ["access_order"])
     # Keep the total number of rows fixed while breaking their identity,
     # replay status or the distinction between roots and supporting bodies.
@@ -489,6 +489,40 @@ def check_scc(work, result):
             pass
         else:
             raise AssertionError(f"accepted altered SCC {field}")
+        record[field] = original
+
+    scc = result["scc"]
+    assert scc["dispatch"]["using_summaries"] == 1
+    assert {r["name"]: r["also_forward"] for r in scc["dispatch"]["functions"]} == {
+        "local_shift": True, "direct_shift": False}
+    assert scc["symbolic_dispatch"]["functions"] == [
+        dict(unit=callers, name="indirect_shift", also_forward=False)]
+    returns = scc["defined_return"]
+    assert returns["indirect_sites"] == 2 and returns["symbolic_sites"] == 3
+    assert {r["name"]: (r["lower"], r["upper"]) for r in returns["functions"]} == {
+        "low_count": (0, 7), "high_count": (24, 31), "past_count": (25, 32)}
+
+    graph = json.loads((work / "scc-dispatch.json").read_text())
+    by_name = {r["name"]: r for r in graph["rows"]}
+    # Both tables have result proofs. Only the first excludes a shift by 32.
+    assert by_name["wide_shift"]["sites"][0]["defined_result"] == "symbolic"
+    assert "symbolic_dispatch" not in by_name["wide_shift"]
+    route = by_name["indirect_shift"]["symbolic_dispatch"]
+    bound, = route["return_ranges"].values()
+    assert bound == dict(lower=0, upper=31)
+    for record, field, value in [(bound, "upper", 30),
+                                 (by_name["high_count"]["defined_return"], "lower", 25),
+                                 (by_name["direct_shift"]["dispatch"], "dependencies", []),
+                                 (by_name["indirect_shift"]["sites"][0], "targets", []),
+                                 (graph["stats"]["dispatch"], "using_summaries", 0)]:
+        original = record[field]
+        record[field] = value
+        try:
+            summarize_dispatch(work, graph, inventory, result["cutpoints"]["Dispatch"])
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(f"accepted altered dispatch {field}")
         record[field] = original
 
 
@@ -513,9 +547,9 @@ def main():
 "arg:0" = [1, 0, 1]
 ''')
         result = run(build, work, build / "lock", pack)
-        assert result["functions"] == 14
+        assert result["functions"] == 21
         check_scc(work, result)
-        assert result["cutpoints"]["StepBound"]["ClosedForProperty"] == 6
+        assert result["cutpoints"]["StepBound"]["ClosedForProperty"] == 10
         assert result["cutpoints"]["AccessOrder"]["ClosedForProperty"] == 2
         ordered = {r["name"] for r in rows(work / "cutpoints.jsonl") if "AccessOrder" in r["plans"]}
         assert ordered == {"copy_byte", "store_count"}
@@ -525,8 +559,8 @@ def main():
         assert result["flow"]["active"]["functions"] == 1
         assert result["flow"]["tiers"]["ClosedForProperty"] == 0
         assert result["bounds"]["tiers"]["LocallyCertified"] == 2
-        assert result["ssa"]["read_only"]["tiers"]["ClosedForProperty"] == 2
-        assert result["ssa"]["defined_stores"]["tiers"]["ClosedForProperty"] == 1
+        assert result["ssa"]["read_only"]["tiers"]["ClosedForProperty"] == 5
+        assert result["ssa"]["defined_stores"]["tiers"]["ClosedForProperty"] == 2
         assert result["ssa"]["defined_stores"]["gaps"]["residual softwareContract"] == 1
         assert result["ssa"]["access_order"]["tiers"]["ClosedForProperty"] == 2
         limits = {r["name"]: r["limit"] for r in rows(work / "step-bounds.jsonl")}
@@ -539,7 +573,7 @@ def main():
             assert gaps.keys() == statuses.keys() - closed
             assert sum(prop["gaps"].values()) == len(gaps)
             if key == "read_only":
-                assert closed == {"read_byte", "read_swapped"}
+                assert closed == {"read_byte", "read_swapped", "low_count", "high_count", "past_count"}
             if key == "access_order":
                 assert closed == {"copy_byte", "store_count"}
                 assert gaps["read_after_write"] == "access order or control flow"

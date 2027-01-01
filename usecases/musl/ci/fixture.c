@@ -61,3 +61,24 @@ unsigned long thread_word(void)
     __asm__ ("mov %%fs:0,%0" : "=r"(word));
     return word;
 }
+
+unsigned low_count(unsigned x)
+{
+    return x & 7;
+}
+
+unsigned high_count(unsigned x)
+{
+    return (x & 7) + 24;
+}
+
+unsigned past_count(unsigned x)
+{
+    return (x & 7) + 25;
+}
+
+void local_shift(unsigned x, unsigned y, volatile unsigned *out)
+{
+    if ((x >> (y & 31)) == 42)
+        *out = x;
+}

@@ -30,6 +30,13 @@ def database(build):
     if (not objects or sorted(objects) != sorted(e["output"] for e in entries)
             or len({e["file"] for e in entries}) != len(objects)):
         raise ValueError("compilation database does not match the link inputs")
+    # -MJ records an absolute working directory. A moved build can otherwise
+    # read a different source tree from the one checked against the archive.
+    for entry in entries:
+        source = (build / entry["file"]).resolve(strict=True)
+        if (Path(entry["directory"]).resolve() != build
+                or not source.is_relative_to(build.parent / "src")):
+            raise ValueError(f"compilation outside the pinned build: {entry['file']}")
     return entries
 
 

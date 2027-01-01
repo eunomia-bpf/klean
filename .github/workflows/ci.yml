@@ -71,7 +71,9 @@ jobs:
           python3 tests/llvm/protocol_check.py
           python3 tests/llvm/ram_check.py /tmp/klean-llvm-ram
       - name: Flow CFG checks
-        run: lake env lean tests/flow/check.lean
+        run: |
+          lake env lean tests/flow/check.lean
+          lake env lean -DwarningAsError=true tests/flow/edge.lean
       - name: Compile and attack C examples
         run: |
           bash c/falsify.sh c/bounds.c c/harness_bounds.c /tmp/klean-bounds

@@ -14,6 +14,7 @@ import Solver.EndToEnd.Refinement
 import Solver.EndToEnd.CallFrame
 import Solver.EndToEnd.Simulation
 import Solver.EndToEnd.RelyGuarantee
+import Solver.EndToEnd.Layers
 import Solver.EndToEnd.Boot
 import Solver.EndToEnd.BootWrites
 import Solver.EndToEnd.CallResource
@@ -189,6 +190,10 @@ open Lean
     ``Solver.EndToEnd.RelyGuarantee.Component.pullback,
     ``Solver.EndToEnd.RelyGuarantee.family_satisfied,
     ``Solver.EndToEnd.RelyGuarantee.discharge_family,
+    ``Solver.EndToEnd.RelyGuarantee.Run.sound,
+    ``Solver.EndToEnd.RelyGuarantee.Component.stable_star,
+    ``Solver.EndToEnd.RelyGuarantee.Refines.component,
+    ``Solver.EndToEnd.RelyGuarantee.Refines.project,
     ``Solver.EndToEnd.CallFrame.preserve,
     ``Solver.EndToEnd.CallFrame.verified,
     ``Solver.EndToEnd.CallFrame.effects,

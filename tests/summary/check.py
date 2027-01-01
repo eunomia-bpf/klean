@@ -306,9 +306,12 @@ def calls():
            ("i32 1, %k", "i32 65536, %k"),
            ("sdiv i32 %shift, -3", "sdiv i32 -2147483648, -1"))
     # The checked callee bounds k by 15, so 1 << k cannot be signed minimum.
-    negated = list(rp.extract.iter_functions(source.replace("sdiv i32 %shift, -3",
-                                                            "sdiv i32 %shift, -1")))
-    selected = rp.dispatch(names["use_count"], negated, bindings, posts, plans)
+    negated = [fn for source in sources
+               for fn in rp.extract.iter_functions(source.replace("sdiv i32 %shift, -3",
+                                                                  "sdiv i32 %shift, -1"))]
+    root = names["use_count"]
+    assert rp.declaration(negated[root]) != rp.declaration(functions[root])
+    selected = rp.dispatch(root, negated, bindings, posts, plans)
     assert selected
     chunks.append(rp.theorem(len(chunks) - 1, negated, selected, ranks))
     replay("recursive_client", ("ret i32 0", "ret i32 poison"))

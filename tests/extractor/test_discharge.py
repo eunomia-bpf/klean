@@ -131,6 +131,65 @@ class DischargeTest(unittest.TestCase):
             self.assertEqual(report["instructions"][row["instruction"]]["bytes"], expected)
             self.assertEqual(row["cfg"][0]["compiler_barrier"], expected == "0f011e")
 
+    def test_implicit_cmpxchg(self):
+        template = ('%r = call i32 asm sideeffect "lock ; cmpxchg $3, $1", '
+                    '"={ax},=*m,{ax},r,~{memory},~{dirflag},~{fpsr},~{flags}"'
+                    '(ptr elementtype(i32) %p, i32 1, i32 -1)')
+        rows = [extract(template.replace("i32", ty))[0] for ty in ("i8", "i16", "i32", "i64")]
+        first = rows[2]
+        rows += extract(template.replace("lock ;", "lock").replace("i32 1", "i32 %v"))
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, rows), work, "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], len(rows))
+            self.assertEqual(report["coverage"]["ClosedForProperty"], 0)
+            self.assertEqual(report["machine"]["residual"], ["binaryBinding"])
+            self.assertEqual(index[2]["instruction"], index[4]["instruction"])
+            source = (work / "Asm0.lean").read_text()
+            encodings = ("f0400fb03e", "66f00fb13e", "f00fb13e", "f0480fb13e")
+            for row, size, data in zip(index[:4], "bwdq", encodings, strict=True):
+                self.assertEqual(row["binary_binding"], "MissingBinaryBinding")
+                proof = report["instructions"][row["instruction"]]
+                self.assertEqual(proof["bytes"], data)
+                self.assertEqual(proof["machine_lemma"], "Solver.Certificate.LockCmpxchg.replay")
+                source += f"""
+example (selectKey : EnvSpec.Asm.Key → Bool) :
+    Solver.Certificate.LockCmpxchg.Receipt .{size} .rsi .rdi {len(data)//2} selectKey :=
+  ({row["machine_effect"]} selectKey).2
+"""
+            subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", "--stdin"],
+                           cwd=ROOT, input=source, text=True, check=True)
+            with patch.object(sys, "path", [str(ROOT / "usecases/linux/scripts"), *sys.path]):
+                import cache
+                import instructions
+            name, case = instructions.direct(first, index[2])
+            report["instructions"][name]["machine_lemma"] = "Solver.EndToEnd.Instruction.replay"
+            with self.assertRaisesRegex(ValueError, "CMPXCHG receipt mismatch"):
+                instructions.replay({name: case}, Counter({name: 2}), report, work / "lock", cache)
+
+        addr, old, new = first["operands"]
+        cs = first["constraints"]
+        bad = [dict(first, text=t) for t in ("cmpxchg $3,$1", "lock cmpxchg $2,$1", "lock cmpxchg $1,$3",
+                                             "lock cmpxchg $3,$1; nop", "lock cmpxchg $3,$1\nnop")]
+        bad += [dict(first, operands=ops) for ops in (
+            [addr, old], [addr, old, new, old], [addr, "i16 1", new], [addr, old, "i8 1"],
+            [addr.replace("i32", "i64"), old, new], ["ptr %p", old, new],
+            ["ptr elementtype(i32) getelementptr (i32, ptr @p, i64 1)", old, new],
+            [addr, "i32 poison", new], [addr, old, "i32 undef"], [addr, old, "i32 4294967296"])]
+        bad += [dict(first, **change) for change in (
+            dict(signature="i64"), dict(signature="ptr"), dict(result=None), dict(callbr=True),
+            dict(triple="x86_64-linux-gnux32"), dict(flags=["inteldialect"]), dict(flags=["unwind"]),
+            dict(constraints=cs.replace("{ax},r", "r,{ax}")), dict(constraints=cs.replace("=*m", "=r")),
+            dict(constraints=cs.replace(",~{memory}", ""), clobbers=first["clobbers"][1:]),
+            dict(clobbers=[]), dict(constraints=cs + ",~{flags}", clobbers=first["clobbers"] + ["flags"]))]
+        bad += [dict(rows[0], operands=rows[0]["operands"][:2] + [value]) for value in ("i8 -129", "i8 256")]
+        with tempfile.TemporaryDirectory() as tmp:
+            report = D.discharge(map(json.dumps, bad), Path(tmp), "llvm-mc")
+            self.assertEqual(report["counts"]["PrivAsmTCB"], len(bad))
+
     def test_byte_conditions(self):
         template = ('%r = call i8 asm sideeffect "testb $2,$1", '
                     '"={@ccnz},*m,i,~{memory},~{dirflag},~{fpsr},~{flags}"(ptr elementtype(i8) %p, i32 128)')

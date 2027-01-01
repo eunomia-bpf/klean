@@ -232,7 +232,7 @@ macro "llvm_paths" : tactic => `(tactic|
      | apply And.intro
      | refine byte (by rfl) ?_
    all_goals try simp only [Function.comp_apply, signed_cast, unsigned_cast]
-   all_goals try simp [Word, Bits, mask, maskU, evalTrunc, Ty.bits] at *
+   all_goals try simp [Word, Bits, mask, maskU, evalZext, evalTrunc, Ty.bits] at *
    all_goals try simp only [Scalar.freeze]
    all_goals try simp [-Int.natCast_emod, -Int.natCast_ediv, Word, Bits,
      Scalar.map, deferred.eq_1, Scalar.concrete, signedOf, evalTrunc, evalBinop,

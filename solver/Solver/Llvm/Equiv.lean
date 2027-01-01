@@ -64,15 +64,15 @@ theorem runEntry_mono (f : Fn) (k k' : Nat) (args : List Word) (r : Rt) (v : Sca
   runFn_mono f k k' _ "entry" v hle h
 
 /-- Flag implication: every flag set in `b` is also set in `a`.  Weakening
-flags (`a` -> `b`, dropping `nsw`/`nuw`/`exact`) widens definedness. -/
+flags (`a` -> `b`, dropping `nsw`/`nuw`/`exact`/`disjoint`) widens definedness. -/
 def FlagsImpl (a b : Flags) : Prop :=
-  (b.nsw → a.nsw) ∧ (b.nuw → a.nuw) ∧ (b.exact → a.exact)
+  (b.nsw → a.nsw) ∧ (b.nuw → a.nuw) ∧ (b.exact → a.exact) ∧ (b.disjoint → a.disjoint)
 
 /-- Dropping an arithmetic flag never changes a defined result. -/
 theorem evalBinop_weaken (op : BinOp) (fa fb : Flags) (h : FlagsImpl fa fb)
     (m x y v : Word) (hv : evalBinop op fa m x y = some v) :
     evalBinop op fb m x y = some v := by
-  obtain ⟨h1, h2, h3⟩ := h
+  obtain ⟨h1, h2, h3, h4⟩ := h
   cases op <;> simp only [evalBinop] at hv ⊢ <;> grind
 
 /-- No overflow/exact flags. -/
@@ -194,7 +194,7 @@ theorem checkVectors_sound (a b : Fn) (vs : List TestVec)
 /-- Adding two small constants never traps whatever the flags are. -/
 theorem evalBinop_add_7_9 (fl : Flags) : evalBinop .add fl 32 7 9 = some 16 := by
   cases fl with
-  | mk nsw nuw ex =>
+  | mk nsw nuw ex disj =>
     simp only [evalBinop]
     cases nsw <;> cases nuw <;> simp [maskU, signedOf] <;> decide
 

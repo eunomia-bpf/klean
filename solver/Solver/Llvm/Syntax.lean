@@ -8,8 +8,8 @@ basic blocks, and every non-terminator instruction is a single-definition
 `instr` over virtual registers (`v%N`, `arg%N`, global `@name`, constant).
 
 The instruction set covers the ops the kernel emitter produces: integer
-arithmetic/bitwise (`nsw`/`nuw`/`exact` flags preserved), `icmp`, `select`,
-`zext`/`sext`/`trunc`, `getelementptr` (struct/array offsets), `load`/`store`
+arithmetic/bitwise (`nsw`/`nuw`/`exact`/`disjoint` flags preserved), `icmp`, `select`,
+`zext` (including `nneg`)/`sext`/`trunc`, `getelementptr` (struct/array offsets), `load`/`store`
 (with alignment), `alloca`, `phi`, calls (`call`, `call asm`,
 `callbr asm`), `switch`, `br`, `ret`, `unreachable`, and aggregate
 `extractvalue`/`insertvalue`.
@@ -56,6 +56,7 @@ structure Flags where
   nsw : Bool := false
   nuw : Bool := false
   exact : Bool := false
+  disjoint : Bool := false
   deriving Repr, Inhabited, BEq
 
 /-- One GEP index: its integer type (for signed index arithmetic and stride)
@@ -88,7 +89,7 @@ structure Call where
 /-- Core SSA instructions.  Every non-terminator writes its result register. -/
 inductive Instr where
   | binop (op : BinOp) (flags : Flags) (bits : Bits) (lhs rhs : Val)
-  | zext (fromBits toBits : Bits) (v : Val)
+  | zext (fromBits toBits : Bits) (v : Val) (nneg : Bool := false)
   | sext (fromBits toBits : Bits) (v : Val)
   | trunc (fromBits toBits : Bits) (v : Val) (flags : Flags := {})
   | icmp (pred : IcmpPred) (bits : Bits) (lhs rhs : Val)

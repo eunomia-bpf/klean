@@ -1516,6 +1516,10 @@ def iter_functions(text, *, asm_rules=None):
             blocks = parse_fn_body(body, triple, callees, abi=abi)
             for _, block in blocks:
                 for ins in block:
+                    if ins["op"] == "alloca" and abi.available:
+                        layout = abi.layout(alloca_parts(ins["raw"])[0])
+                        if layout:
+                            ins["size_bytes"] = layout["size_bits"] // 8
                     if ins["op"] == "gep" and ins["elem"].startswith(("%", "{", "<", "[")):
                         if ins.get("addrspace"):
                             ins["byte_offset"] = None
@@ -1618,7 +1622,7 @@ def canon_insn(ins, norm):
     if op == "extram" or "raw" in ins:
         d = dict(ins)
         d.pop("raw", None)
-        if op in ("load", "store"):
+        if op in ("load", "store", "alloca"):
             pass
         else:
             return f"{ins.get('result')} = ?:{op}"
@@ -1658,7 +1662,9 @@ def canon_insn(ins, norm):
     if op == "freeze":
         return f"{ins['result']} = freeze {ins['ty']} {norm(ins.get('v'))}"
     if op == "alloca":
-        return f"{ins['result']} = alloca {ins.get('raw')}"
+        ty, count = alloca_parts(ins["raw"])
+        count = f"{count[0]} {norm(count[1])}" if count else ""
+        return f"{ins['result']} = alloca {ty} {ins.get('size_bytes')} {count}"
     if op in ("load", "store"):
         return f"{ins['result']} = {op} {ins.get('raw')}"
     if op in ("extractvalue", "insertvalue"):
@@ -1782,6 +1788,43 @@ def lean_call(ins):
     return f"{{ callee := {callee}, args := {args}, ret := {ret} }}"
 
 
+# Replay builds every allocated byte, so larger blocks are left unsupported.
+MAX_ALLOCA_BYTES = 1 << 16
+
+
+def alloca_parts(raw):
+    """`(type, count operand or None)` of the text of an `alloca`."""
+    body = re.sub(r"^alloca\s+(?:(?:inalloca|swifterror)\s+)*", "", strip_meta(raw))
+    ty, *rest = (part.strip() for part in split_top(body))
+    counts = [part for part in rest if re.match(r"i[1-9]\d*\s", part)]
+    return ty, counts[0].split(None, 1) if counts else None
+
+
+def alloca_form(ins):
+    """The `(element type, count)` to emit, or None if the size is unknown.
+
+    `size_bytes` is the data-layout size of one element. Without it only types
+    whose size does not depend on the layout are accepted."""
+    ty, count = alloca_parts(ins["raw"])
+    size = ins.get("size_bytes")
+    default = {"i8": 1, "i16": 2, "i32": 4, "i64": 8, "ptr": 8}.get(ty)
+    if size is None:
+        size = default
+    if size is None:
+        return None
+    elem = lean_ty(ty) if size == default else f"(Ty.arr {size} (Ty.i 8))"
+    number, emitted = 1, "none"
+    if count:
+        width, value = int(count[0][1:]), count[1]
+        if not re.fullmatch(r"-?\d+", value):
+            return None
+        number = int(value) % (1 << width)
+        emitted = f"(some (Val.int {width} {number}))"
+    if size * number > MAX_ALLOCA_BYTES:
+        return None
+    return elem, emitted
+
+
 def emit_insn(ins, entry_slot=None):
     r = ins.get("result")
     res = "some " + json.dumps(r[1:]) if r and r.startswith("%") else "none"
@@ -1860,10 +1903,11 @@ def emit_insn(ins, entry_slot=None):
             ty, value, ptr = "i64", "undef", "undef"
         body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
     elif op == "alloca":
-        raw = ins.get("raw", "")
-        m = re.match(r"^alloca(?:\s+inalloca)?\s+(i[0-9]+|ptr|\{[^}]*\}|\[[^\]]*\])", raw)
-        ty = m.group(1) if m else "i8"
-        body = f"Instr.alloca {lean_ty(ty)} none"
+        form = alloca_form(ins)
+        if form is None:
+            body = 'Instr.extram "unsupported allocation" 0 Val.poison Val.poison'
+        else:
+            body = f"Instr.alloca {form[0]} {form[1]}"
     elif op == "phi":
         incs = ", ".join(
             f"({lean_val(v)}, {json.dumps('entry' if lbl == entry_slot else lbl.lstrip('%'))})"

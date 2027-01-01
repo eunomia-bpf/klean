@@ -217,6 +217,7 @@ def summary(report):
         "SCC StepBound": llvm["scc"]["step_bound"]["after"],
         **llvm["cutpoints"],
         "ReducedProduct": llvm["reduced_product"]["tiers"],
+        "Caller store payloads": llvm["reduced_product"]["defined_stores"]["tiers"],
         "Function relocation to executable definition": report["function_relocations"]["tiers"],
         "Linked pushes": elf["tiers"],
         "Linked stack through return": elf["frame"]["through_return"],

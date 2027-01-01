@@ -22,13 +22,20 @@ class ImportedTarget:
 
 
 @dataclass(frozen=True)
+class CallbackTarget:
+    """A function address interpreted in the unit supplying the argument."""
+    unit: str
+    name: str
+
+
+@dataclass(frozen=True)
 class Targets:
     """Keep distinct initializer paths even when they name the same function.
 
     A path is (global, index, ...), or () for a bare function reference.
     Set union makes a repeated load of the same slot idempotent at CFG joins.
     """
-    entries: frozenset[tuple[tuple, str | ImportedTarget]]
+    entries: frozenset[tuple[tuple, str | ImportedTarget | CallbackTarget]]
     updates: frozenset = frozenset()
     needs_ownership: bool = False
 

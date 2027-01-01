@@ -69,6 +69,10 @@ When vendoring permissive-license code into `solver/Solver/ThirdParty/<Name>/`:
 
 - Open a pull request against `main` with a clear technical summary, the
   commands you ran to verify it, and links to any related issues.
+- Prefer cohesive vertical slices over micro-PRs: keep a feature, its proofs
+  and its tests together in one pull request unless a sub-issue is a
+  substantial, self-contained unit of work. This is a reminder, not a
+  rigid gate.
 - Maintainers review PRs promptly with the goal of helping community
   contributions land cleanly. Once review feedback is addressed and CI checks
   pass, maintainers squash-merge the PR into `main`.

@@ -10,8 +10,10 @@ has no contract premise: every answered call is the execution of a selected
 body (`Solver.Llvm.Symbolic.Call`).
 
 The walk tracks which registers hold a defined word and its width. It follows
-every branch and switch case, so it covers acyclic control flow over integers, and pointers
-which are only passed on. Memory, assembly, indirect calls, recursion and
+every branch and switch case, so it covers acyclic control flow over integers,
+and pointers which are compared or passed on. Scalar intrinsics are accepted
+when their operands are defined and no operand can request poison, and `freeze`
+when its operand is defined. Memory, assembly, indirect calls, recursion and
 operations which can trap or produce poison are rejected.
 
 The statement is about the emitted SSA. Parameter and return attributes are
@@ -79,6 +81,22 @@ def arguments (g : Regs) : List (String × Ty) → List Val → Bool
   | p :: ps, v :: vs => operand g p.2.bits v && arguments g ps vs
   | _, _ => false
 
+/-- Scalar intrinsics which yield a word for all defined operands. The flag of
+`ctlz`, `cttz` and `abs` must be a literal false, which excludes poison. -/
+def scalar (g : Regs) (op : ScalarOp) (w : Nat) : List Val → Bool
+  | [x] => match op with
+    | .reverse _ | .count .population => operand g w x
+    | _ => false
+  | [x, y] => match op with
+    | .limit .. => operand g w x && operand g w y
+    | .count .leading | .count .trailing | .abs =>
+      operand g w x && literal w y == some 0
+    | _ => false
+  | [x, y, z] => match op with
+    | .funnelShift _ => operand g w x && operand g w y && operand g w z
+    | _ => false
+  | _ => false
+
 variable (env : String → Option Fn)
 
 def step (a : Abs) (s : Stmt) : Option Abs :=
@@ -105,8 +123,12 @@ def step (a : Abs) (s : Stmt) : Option Abs :=
       let source := a.phi.getD a.regs
       if operand source ty.bits v then
         some { bind a s.result ty.bits with phi := some source } else none
+  | .freeze ty v =>
+    if operand a.regs ty.bits v then some (bind a s.result ty.bits) else none
   | .call c =>
     match c.callee, scalarCall c with
+    | .fn _, some (op, w) =>
+      if scalar a.regs op w c.args then some (bind a s.result w) else none
     | .fn n, none =>
       match env n with
       | none => none
@@ -306,6 +328,99 @@ theorem arguments_sound {g : Regs} {r : Rt} (typed : Typed g r) :
       have word : evalVal r p.2.bits v = some x := by simp [evalVal, got, Scalar.concrete]
       exact ⟨by simp [length], x :: xs, by simp [word, all], small, fits⟩
 
+theorem reverseGroups_lt (k x n : Nat) : reverseGroups k x n < 2 ^ (k * n) := by
+  induction n with
+  | zero => simp [reverseGroups]
+  | succ n ih =>
+    rw [reverseGroups, Nat.mul_succ]
+    apply Nat.or_lt_two_pow
+    · exact Nat.lt_of_lt_of_le (Nat.mod_lt _ (Nat.two_pow_pos k))
+        (Nat.pow_le_pow_right (by decide) (Nat.le_add_left _ _))
+    · rw [Nat.shiftLeft_eq, Nat.pow_add]
+      exact Nat.mul_lt_mul_of_pos_right ih (Nat.two_pow_pos k)
+
+theorem literal_eval {r : Rt} {bits : Nat} {v : Val} {k : Word}
+    (lit : literal bits v = some k) : evalScalar r bits v = some (.word k) := by
+  cases v <;> simp [literal] at lit
+  simp [evalScalar, lit]
+
+theorem scalar_sound {g : Regs} {r : Rt} (typed : Typed g r) {op : ScalarOp} {w : Nat}
+    {args : List Val} (ok : scalar g op w args = true) :
+    ∃ xs z, args.mapM (evalScalar r w) = some xs ∧
+      op.eval w xs = some (.word z) ∧ z < 2 ^ w := by
+  have width : w < 2 ^ w := Nat.lt_two_pow_self
+  match args, ok with
+  | [x], ok =>
+    cases op with
+    | reverse kind =>
+      obtain ⟨u, got, _⟩ := operand_sound typed ok
+      cases kind with
+      | bits =>
+        exact ⟨[.word u], reverseGroups 1 u w, by simp [got], rfl,
+          by simpa using reverseGroups_lt 1 u w⟩
+      | bytes =>
+        exact ⟨[.word u], reverseGroups 8 u (w / 8), by simp [got], rfl,
+          Nat.lt_of_lt_of_le (reverseGroups_lt 8 u (w / 8))
+            (Nat.pow_le_pow_right (by decide) (Nat.mul_div_le w 8))⟩
+    | count kind =>
+      cases kind <;> simp only [scalar, Bool.false_eq_true] at ok
+      obtain ⟨u, got, _⟩ := operand_sound typed ok
+      refine ⟨[.word u], (List.range w).countP u.testBit, by simp [got], rfl,
+        Nat.lt_of_le_of_lt ?_ width⟩
+      exact Nat.le_trans List.countP_le_length (by simp)
+    | _ => simp [scalar] at ok
+  | [x, y], ok =>
+    cases op with
+    | limit signed high =>
+      simp only [scalar, Bool.and_eq_true] at ok
+      obtain ⟨u, gotU, _⟩ := operand_sound typed ok.1
+      obtain ⟨v, gotV, _⟩ := operand_sound typed ok.2
+      exact ⟨[.word u, .word v], _, by simp [gotU, gotV], rfl, BitVec.isLt _⟩
+    | abs =>
+      simp only [scalar, Bool.and_eq_true, beq_iff_eq] at ok
+      obtain ⟨u, gotU, _⟩ := operand_sound typed ok.1
+      have gotF := literal_eval (r := r) ok.2
+      exact ⟨[.word u, .word 0], (BitVec.ofNat w u).abs.toNat, by simp [gotU, gotF],
+        by simp [ScalarOp.eval, guard], BitVec.isLt _⟩
+    | count kind =>
+      cases kind with
+      | population => simp [scalar] at ok
+      | leading =>
+        simp only [scalar, Bool.and_eq_true, beq_iff_eq] at ok
+        obtain ⟨u, gotU, _⟩ := operand_sound typed ok.1
+        have gotF := literal_eval (r := r) ok.2
+        by_cases zero : maskU w u = 0
+        · exact ⟨[.word u, .word 0], w, by simp [gotU, gotF],
+            by simp [ScalarOp.eval, BitCount.eval, guard, zero], width⟩
+        · refine ⟨[.word u, .word 0], w - 1 - (maskU w u).log2, by simp [gotU, gotF],
+            by simp [ScalarOp.eval, BitCount.eval, guard, zero],
+            Nat.lt_of_le_of_lt (Nat.le_trans (Nat.sub_le _ _) (Nat.sub_le _ _)) width⟩
+      | trailing =>
+        simp only [scalar, Bool.and_eq_true, beq_iff_eq] at ok
+        obtain ⟨u, gotU, _⟩ := operand_sound typed ok.1
+        have gotF := literal_eval (r := r) ok.2
+        by_cases zero : maskU w u = 0
+        · exact ⟨[.word u, .word 0], w, by simp [gotU, gotF],
+            by simp [ScalarOp.eval, BitCount.eval, guard, zero], width⟩
+        · refine ⟨[.word u, .word 0], ((List.range w).find? (maskU w u).testBit).getD w,
+            by simp [gotU, gotF], by simp [ScalarOp.eval, BitCount.eval, guard, zero],
+            Nat.lt_of_le_of_lt ?_ width⟩
+          cases found : (List.range w).find? (maskU w u).testBit with
+          | none => exact Nat.le_refl _
+          | some i => exact Nat.le_of_lt (List.mem_range.mp (List.mem_of_find?_eq_some found))
+    | _ => simp [scalar] at ok
+  | [x, y, z], ok =>
+    cases op with
+    | funnelShift left =>
+      simp only [scalar, Bool.and_eq_true] at ok
+      obtain ⟨u, gotU, _⟩ := operand_sound typed ok.1.1
+      obtain ⟨v, gotV, _⟩ := operand_sound typed ok.1.2
+      obtain ⟨n, gotN, _⟩ := operand_sound typed ok.2
+      exact ⟨[.word u, .word v, .word n], _, by simp [gotU, gotV, gotN], rfl, BitVec.isLt _⟩
+    | _ => simp [scalar] at ok
+  | [], ok => simp [scalar] at ok
+  | _ :: _ :: _ :: _ :: _, ok => simp [scalar] at ok
+
 /-- The signature of a function as a contract: fitting arguments yield a word
 of the return width. -/
 def signature (g : Fn) : Klean.Llvm.Symbolic.Call.Contract :=
@@ -428,9 +543,29 @@ theorem step_sound (provides : Provides env prog calls) {a out : Abs} {s : Stmt}
         have bound := holds.bind s.result small
         refine ⟨bound.pred, bound.regs, r.phiSource.regs, rfl, ?_⟩
         simpa [Typed, Rt.get] using snapshot
+  | freeze ty v =>
+    simp only [step, kind] at ok
+    split at ok <;> try contradiction
+    next source =>
+      cases ok
+      obtain ⟨u, got, small⟩ := operand_sound holds.regs source
+      have present : (v == Val.undef) = false := by
+        cases v <;> first | rfl | simp [operand] at source
+      have bound := holds.bind s.result small
+      exact local_ { r.bindResult s.result (.word u) with cursor := r.cursor + 1 }
+        (by simp [site, kind]) (by simp [internal, kind])
+        (by simp [applyInstr, kind, present, got, Scalar.freeze, Scalar.concrete])
+        ⟨bound.pred, bound.regs, bound.phi⟩
   | call c =>
     simp only [step, kind] at ok
     split at ok <;> try contradiction
+    next _ op w _ intrinsic =>
+      split at ok <;> try contradiction
+      next h =>
+        cases ok
+        obtain ⟨xs, z, inputs, value, small⟩ := scalar_sound holds.regs h
+        exact local_ _ (by simp [site, kind, intrinsic]) (by simp [internal, kind, intrinsic])
+          (by simp [applyInstr, kind, intrinsic, inputs, value]) (holds.bind _ small)
     next n target intrinsic =>
       split at ok <;> try contradiction
       next g found =>

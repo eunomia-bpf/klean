@@ -115,6 +115,7 @@ import EnvSpec.FlowScan
 import Solver.ThirdParty
 import Solver.Binary
 import Solver.Binary.Import
+import Solver.Binary.Forward
 import Solver.Certificate.FlowOwnership
 import Solver.Certificate.RipLea
 import Solver.Llvm.Symbolic.Call
@@ -1379,6 +1380,9 @@ open Lean
     ``Solver.Binary.Transfer.Backward.linked,
     ``Solver.Binary.Transfer.Loop.rank,
     ``Solver.Binary.Transfer.Loop.counted,
+    ``Solver.Binary.Transfer.Forward.bytes,
+    ``Solver.Binary.Transfer.Forward.verified,
+    ``Solver.Binary.Transfer.Forward.linked,
     ``Solver.Binary.Stub.Move.correct,
     ``Solver.Binary.Stub.enters,
     ``Solver.Binary.Stub.trap_frame,

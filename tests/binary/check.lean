@@ -1,4 +1,4 @@
-import Solver.Binary
+import Solver.Binary.Forward
 import Solver.Certificate.RipLea
 import Lean.Data.Json
 
@@ -207,7 +207,8 @@ numeric literals for kernel replay. --whole checks control flow and --direction
 checks the direction flag. Both modes include the complete
 file, program headers, exact instruction windows and optional symbol slots.
 --backward binds descending copy fragments within the supplied regions to
-the complete file. The default checks fragments with file binding at runtime. -/
+the complete file. --forward checks REP and counted transfers under a clear
+DF premise. The default checks fragments with file binding at runtime. -/
 
 private structure Region where
   name : String
@@ -306,13 +307,45 @@ private def emitFile (file : ByteArray) (img : Image) : IO (Array (Nat × Nat)) 
     IO.println s!"  simp [segments, text{base}, Mapping.segment]"
   return exec.map fun (base, last, _) => (base, last)
 
+-- Emit the operation and width as part of the proposition. The kernel
+-- rechecks the full slice sequence, including the counted back edge.
+private def forward (pc : Nat) (bs : Chunks) (exec : Array (Nat × Nat))
+    (seen : Std.HashSet Nat) : IO (Std.HashSet Nat) := do
+  let mut sites := seen
+  let mut tail := bs
+  for s in layout pc bs do
+    let here := tail
+    tail := tail.drop 1
+    if sites.contains s.pc then continue
+    let xs ← match decode s.bytes with
+      | some (.user ⟨.repstrop .., _⟩) => pure [s.bytes]
+      | some (.user ⟨.strop .., _⟩) => pure (here.take 3)
+      | _ => continue
+    let some f := summarize s.pc xs | continue
+    let term ← match f with
+      | .repeated k sz len => pure s!"(.repeated {repr k} {repr sz} {len})"
+      | .counted l =>
+        pure (s!"(.counted ⟨{repr l.kind}, {repr l.size}, {repr l.counter}, " ++
+          s!"{repr l.width}, {l.bodyLen}, {l.decLen}, {l.jumpLen}⟩)")
+      | _ => continue
+    let some (base, _) := exec.find? (fun (a,b) => a ≤ s.pc && s.pc + xs.flatten.length ≤ b)
+      | throw (IO.userError "missing executable segment")
+    IO.eprintln s!"candidate {address s.pc} {term}"
+    IO.println s!"theorem site{s.pc} : Transfer.Forward.Linked binary {s.pc} {xs} {term} :="
+    IO.println s!"  Transfer.Forward.linked parsed valid{base} mem{base} (by decide +kernel)"
+    IO.println "    (by decide +kernel) (Transfer.Forward.verified (by rfl) rfl)"
+    IO.println s!"run_cmd unless Klean.constantOk (← Lean.getEnv) ``site{s.pc} do throwError \"axiom audit failed\""
+    sites := sites.insert s.pc
+  return sites
+
 def main (args : List String) : IO Unit := do
   let direction := args.head? == some "--direction"
   let backward := args.head? == some "--backward"
-  let bindFile := backward || direction || args.head? == some "--whole"
+  let transfers := args.head? == some "--forward"
+  let bindFile := transfers || backward || direction || args.head? == some "--whole"
   let accept := if direction then Direction.accept else Control.accept
   let [image, manifest] := (if bindFile then args.drop 1 else args)
-    | throw (IO.userError "expected [--whole | --direction | --backward] IMAGE REGIONS.jsonl")
+    | throw (IO.userError "expected [--whole | --direction | --backward | --forward] IMAGE REGIONS.jsonl")
   let file ← IO.FS.readBinFile image
   unless le file 18 2 == some 62 do throw (IO.userError "expected x86-64")
   let linked := le file 16 2 != some 1
@@ -324,7 +357,8 @@ def main (args : List String) : IO Unit := do
   let mut copies : Std.HashSet Nat := {}
   let mut count := 0
   if bindFile then IO.println "import Solver.AxiomGate"
-  IO.println "import Solver.Binary\nopen Solver.Binary\nset_option maxRecDepth 8192"
+  IO.println (if transfers then "import Solver.Binary.Forward" else "import Solver.Binary")
+  IO.println "open Solver.Binary\nset_option maxRecDepth 8192"
   let exec ← if bindFile then do
                let some im := img | throw (IO.userError "invalid load map")
                emitFile file im
@@ -348,7 +382,9 @@ def main (args : List String) : IO Unit := do
       for s in layout r.pc bs do
         unless window im (fun addr => (find im addr).any (·.exec)) s.pc s.bytes.length == some s.bytes do
           throw (IO.userError s!"invalid executable window at {address s.pc}")
-    if backward then
+    if transfers then
+      copies ← forward r.pc bs exec copies
+    else if backward then
       let mut tail := bs
       let mut pos := r.pc
       for chunk in bs do
@@ -388,7 +424,9 @@ def main (args : List String) : IO Unit := do
         count := count + 1
     else
       scan r bs
-  if backward then
+  if transfers then
+    IO.eprintln s!"regions={seen.size} proposedForward={copies.size}"
+  else if backward then
     IO.eprintln s!"regions={seen.size} proposedCopies={copies.size}"
   else if bindFile then
     IO.eprintln s!"ranges={seen.size} proposed={count} open={seen.size - count}"

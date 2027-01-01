@@ -149,6 +149,42 @@ lake env lean --run tests/binary/check.lean --backward "$image" \
 lake env lean "$target/Backward.lean"
 ```
 
+### Forward string transfers
+
+The linked replay checks each fragment against executable bytes in the
+complete reference ELF. Three sites occur in forward copy and fill code.
+
+| Link address | Instruction sequence | Iterations |
+|---|---|---|
+| `0x79310` in `memcpy` | REP MOVSQ | RCX |
+| `0x79318` in `memcpy` | MOVSB, DEC EDX, JNE back | positive EDX |
+| `0x793ef` in `memset` | REP STOSQ | RCX |
+
+A fourth receipt at `0x7933d` describes REP MOVSB **if DF is clear**.
+The preceding STD in `memmove` sets DF, so the forward theorem cannot
+establish that path. None of these fragments adds a whole-function proof.
+
+Each theorem starts at the indicated instruction with a running CPU
+and clear DF. Source and destination spans must fit without wrapping.
+For a copy, they may overlap if the destination starts at or below the
+source. Each destination byte then equals its original source byte.
+A fill repeats the low accumulator element in little-endian order and
+places no condition on RSI. All bytes outside the destination are unchanged.
+
+The sequential machine takes `n + 1` steps for REP, including the
+zero-count exit, or `3 * n` for a counted loop with a canonical back
+edge. It reaches the next instruction with the counter zero. The proof
+uses fixed instruction bytes and local ISA data memory. Entry register
+setup, address translation, interference and the enclosing return remain open.
+
+```sh
+image="$target/build/lib/libc.so"
+python3 extractor/elf/extract_asm_regions.py "$image" > "$target/text.jsonl"
+lake env lean --run tests/binary/check.lean --forward "$image" \
+  "$target/text.jsonl" > "$target/Forward.lean"
+lake env lean "$target/Forward.lean"
+```
+
 ### Stack windows and nested calls
 
 | Stack-window property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |

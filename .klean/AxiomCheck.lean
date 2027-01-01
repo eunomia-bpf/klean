@@ -137,6 +137,7 @@ import Solver.EndToEnd.PostedRoundtrip
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.EndToEnd.PreemptionClosure
+import Solver.EndToEnd.LinkedCounter
 import Solver.Tactics.BitArith
 import EnvSpec.Hardware
 import EnvSpec.Asm
@@ -1780,6 +1781,22 @@ run_meta do
     ``Solver.Resource.Shared.stateInterp_update,
     ``Solver.Resource.Shared.view_valid_iff,
     ``Solver.Resource.Shared.adequate,
+    ``Solver.Certificate.CounterTransfer.moves,
+    ``Solver.Certificate.CounterTransfer.transfer,
+    ``Solver.EndToEnd.LinkedCounter.inc_step,
+    ``Solver.EndToEnd.LinkedCounter.dec_step,
+    ``Solver.EndToEnd.LinkedCounter.read_inc,
+    ``Solver.EndToEnd.LinkedCounter.read_dec,
+    ``Solver.EndToEnd.LinkedCounter.values,
+    ``Solver.EndToEnd.LinkedCounter.nonzero,
+    ``Solver.EndToEnd.LinkedCounter.return_word,
+    ``Solver.EndToEnd.LinkedCounter.path,
+    ``Solver.EndToEnd.LinkedCounter.unique,
+    ``Solver.EndToEnd.LinkedCounter.deterministic,
+    ``Solver.EndToEnd.LinkedCounter.returned,
+    ``Solver.EndToEnd.LinkedCounter.bound_after,
+    ``Solver.EndToEnd.LinkedCounter.closed,
+    ``Solver.EndToEnd.LinkedCounter.replay,
     ``Solver.EndToEnd.PreemptionClosure.binding,
     ``Solver.EndToEnd.PreemptionClosure.closed,
     ``Solver.EndToEnd.PreemptionClosure.Closed.balance,

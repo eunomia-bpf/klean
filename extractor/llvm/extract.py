@@ -1695,6 +1695,10 @@ def lean_ty(x):
     return "Ty.ptr"
 
 
+# LLVM names cannot spell this register, so reading it has no result.
+UNSUPPORTED = '(Val.reg "<unsupported>")'
+
+
 def lean_val(x, bits=64):
     if x is None:
         return "Val.undef"
@@ -1716,7 +1720,11 @@ def lean_val(x, bits=64):
     mnum = re.match(r"^(-?[0-9]+)\b", x)
     if mnum:
         return f"(Val.int {bits} ({int(mnum.group(1), 0)}))"
-    return "Val.undef"
+    # Metadata arguments annotate a call and carry no run-time value.
+    if x.startswith("metadata "):
+        return "Val.undef"
+    # Val.undef evaluates to zero, which an unread expression need not equal.
+    return UNSUPPORTED
 
 
 def iw(ty, default=64):

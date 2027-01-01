@@ -27,7 +27,8 @@ def edges(term):
 
 def known(words, value):
     return value in words or (value and not value.startswith("%") and
-                              extract.lean_val(value) not in ("Val.undef", "Val.poison"))
+                              extract.lean_val(value) not in
+                              ("Val.undef", "Val.poison", extract.UNSUPPORTED))
 
 
 def produces(words, ins):
@@ -251,7 +252,7 @@ def candidates(work, build, counts, loop_visits=0):
             stream = StringIO()
             extract.emit_lean_fn(stream, fn)
             definition, sep, _ = stream.getvalue().partition("\ndef asmSites_")
-            if not sep or "Instr.extram" in definition:
+            if not sep or "Instr.extram" in definition or extract.UNSUPPORTED in definition:
                 continue
             if "Val.undef" in definition:
                 # Dispatch checks the actual selector operands. Unrelated

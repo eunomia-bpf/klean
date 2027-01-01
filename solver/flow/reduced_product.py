@@ -699,7 +699,8 @@ def propose(fn, bindings, posts, *, selectors=True):
         deps = {name: i for name, i in deps.items() if name in used}
     results = []
     cuts = infer(fn, {name: posts[i] for name, i in deps.items()}, results, selectors=selectors)
-    if cuts is None:
+    # Lean cannot replay an operand which has no result.
+    if cuts is None or extract.UNSUPPORTED in declaration(fn):
         return None
     post = None
     if results and None not in results:

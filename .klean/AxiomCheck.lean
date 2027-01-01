@@ -118,6 +118,7 @@ import Solver.Isa.Debug
 import Solver.Isa.FaultMove
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
+import Solver.Binary.LinkedCfg
 import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedBound
 import Solver.EndToEnd.LinkedGraph
@@ -322,6 +323,17 @@ open Lean
     ``Solver.Machine.Image.Sealed.fetch_eq,
     ``Solver.Machine.Image.Protects.reachable,
     ``Solver.Machine.Image.parse_check,
+    ``Solver.Binary.LinkedCfg.retire_iff,
+    ``Solver.Binary.LinkedCfg.Rule.simulation,
+    ``Solver.Binary.LinkedCfg.Rule.replay,
+    ``Solver.Binary.LinkedCfg.Rule.rely,
+    ``Solver.Binary.LinkedCfg.Rule.ranked,
+    ``Solver.Binary.LinkedCfg.Rule.verified,
+    ``Solver.EndToEnd.LinkedBlock.rule,
+    ``Solver.EndToEnd.LinkedGraph.rule,
+    ``Solver.EndToEnd.LinkedRange.rule,
+    ``Solver.EndToEnd.LinkedWrites.prefix_run,
+    ``Solver.EndToEnd.LinkedWrites.inspect_sound,
     ``Solver.EndToEnd.LinkedBlock.Action.frame,
     ``Solver.EndToEnd.LinkedBlock.decodeWith_exact,
     ``Solver.EndToEnd.LinkedBlock.checked_head,
@@ -337,6 +349,8 @@ open Lean
     ``Solver.EndToEnd.LinkedBlock.fetched,
     ``Solver.EndToEnd.LinkedBlock.closed,
     ``Solver.EndToEnd.LinkedBlock.replay,
+    ``Solver.EndToEnd.LinkedBlock.consumption,
+    ``Solver.EndToEnd.LinkedBlock.Good.finish,
     ``Solver.EndToEnd.LinkedBlock.Good.steps,
     ``Solver.EndToEnd.LinkedBlock.Good.bounded,
     ``Solver.EndToEnd.LinkedBlock.Closed.bounded,
@@ -346,6 +360,7 @@ open Lean
     ``Solver.EndToEnd.LinkedBlock.Good.mixed,
     ``Solver.EndToEnd.LinkedBlock.Closed.selectedBounded,
     ``Solver.EndToEnd.LinkedBlock.Receipt.selectedBounded,
+    ``Solver.EndToEnd.LinkedGraph.Good.node,
     ``Solver.EndToEnd.LinkedGraph.Node.ascends,
     ``Solver.EndToEnd.LinkedGraph.remaining_step,
     ``Solver.EndToEnd.LinkedGraph.Good.forward_steps,

@@ -17,16 +17,21 @@ theorem Good.steps {s t : State p} {i : CpuId} {tr : Trace} (ok : Good s i)
       (cpu t i).mem = (cpu s i).mem ∧ t.memory = s.memory := by
   induction path with
   | refl => exact ⟨ok, by simp, rfl, rfl⟩
-  | @step s u t l tr first _ ih =>
-    have more : code s i ≠ [] := fun h => by simp [machine, h] at first
-    obtain ⟨v, det, _, next, mem, ram, tail⟩ := advance ok more
-    obtain ⟨_, rfl⟩ := (det l u).mp first
+  | step first _ ih =>
+    obtain ⟨next, ⟨mem, ram⟩, _, cost⟩ := consumption ok first
     obtain ⟨good, count, mem', ram'⟩ := ih next
-    refine ⟨good, ?_, mem'.trans mem, ram'.trans ram⟩
-    have : (code s i).length ≠ 0 := by simpa using more
-    rw [tail, List.length_tail] at count
-    rw [List.length_cons]
-    omega
+    exact ⟨good, by rw [List.length_cons, Nat.succ_add, count]; exact cost, mem'.trans mem, ram'.trans ram⟩
+
+/-- Exact remaining count gives both progress and absence of extra steps. -/
+theorem Good.finish {t : State p} {i : CpuId} {n total : Nat} (ok : Good t i)
+    (count : n + (code t i).length = total) :
+    n ≤ total ∧ (n < total → ∃ u, (machine p i true).step t .tau u) ∧
+    (n = total → ∀ l u, ¬ (machine p i true).step t l u) := by
+  refine ⟨by omega, fun short => ?_, fun full l u step => ?_⟩
+  · obtain ⟨u, det, _⟩ := advance ok (fun h => by simp [h] at count; omega)
+    exact ⟨u, (det _ _).mpr ⟨rfl, rfl⟩⟩
+  · have done : code t i = [] := List.length_eq_zero_iff.mp (by omega)
+    simp [machine, done] at step
 
 /-- Bound the concrete execution from the supplied state, keeping its memory intact. -/
 def BoundedFrom (s : State p) (i : CpuId) (n : Nat) : Prop :=
@@ -39,12 +44,8 @@ theorem Good.bounded {s : State p} {i : CpuId} (ok : Good s i) :
     BoundedFrom s i (code s i).length := by
   intro tr t path
   obtain ⟨good, count, _, ram⟩ := ok.steps path
-  refine ⟨by omega, ram, fun short => ?_, fun full l u step => ?_⟩
-  · have more : code t i ≠ [] := fun h => by simp [h] at count; omega
-    obtain ⟨u, det, _⟩ := advance good more
-    exact ⟨.tau, u, (det _ _).mpr ⟨rfl, rfl⟩⟩
-  · have done : code t i = [] := List.length_eq_zero_iff.mp (by omega)
-    simp [machine, done] at step
+  obtain ⟨le, more, done⟩ := good.finish count
+  exact ⟨le, ram, fun lt => ⟨.tau, more lt⟩, done⟩
 
 /-- Every execution from the entry stops after exactly the recorded instruction count. -/
 def Bounded (pc : Nat) (xs : Block) : Prop :=
@@ -80,17 +81,12 @@ theorem Node.ascends {g : Table} {a : Node} {n : Nat} {c : Cpu} {pc : Val}
 private theorem countP_lt {α : Type} {P Q : α → Bool} {xs : List α} {x : α} (mem : x ∈ xs)
     (imp : ∀ y, Q y = true → P y = true) (hit : P x = true) (miss : Q x = false) :
     xs.countP Q < xs.countP P := by
-  induction xs with
-  | nil => simp at mem
-  | cons y ys ih =>
-    have le : ys.countP Q ≤ ys.countP P := List.countP_mono_left fun z _ => imp z
-    rcases List.mem_cons.mp mem with rfl | tail
-    · simp only [List.countP_cons, hit, miss, Bool.false_eq_true, ite_true, ite_false]
-      omega
-    · have := ih tail
-      have head := imp y
-      simp only [List.countP_cons]
-      cases hq : Q y <;> cases hp : P y <;> simp_all <;> omega
+  obtain ⟨l, r, rfl⟩ := List.append_of_mem mem
+  have mono (ys : List α) : ys.countP Q ≤ ys.countP P := List.countP_mono_left fun y _ => imp y
+  simp only [List.countP_append, List.countP_cons, hit, miss, Bool.false_eq_true, ite_true, ite_false]
+  have left := mono l
+  have right := mono r
+  omega
 
 variable {p : Platform} {i : CpuId} {g : Table}
 
@@ -118,15 +114,12 @@ theorem remaining_step {s t : State p} {l : Label} (ok : Good g s i)
 theorem Good.forward_steps {s t : State p} {tr : Trace} (ok : Good g s i)
     (up : forwardTable g = true) (path : Steps (machine p i g true) s tr t) :
     Good g t i ∧ tr.length + remaining g t i ≤ remaining g s i ∧ t.memory = s.memory := by
-  induction path with
-  | refl => exact ⟨ok, by simp, rfl⟩
-  | step first _ ih =>
-    obtain ⟨next, _, ram, _⟩ := advance ok first
-    have less := remaining_step ok up first
-    obtain ⟨good, count, ram'⟩ := ih next
-    refine ⟨good, ?_, ram'.trans ram⟩
-    rw [List.length_cons]
-    omega
+  have bound := (rule p i g).ranked (fun u => remaining g u i)
+    (fun _ _ _ good step => remaining_step good up step) ok path
+  refine ⟨((rule p i g).replay ok path).2, bound, ?_⟩
+  exact (Steps.invariant_induction (Inv := fun u => Good g u i ∧ u.memory = s.memory)
+    (fun _ _ _ h step => ⟨(advance h.1 step).1, (advance h.1 step).2.2.1.trans h.2⟩)
+    path ⟨ok, rfl⟩).2
 
 /-- Upper bound and progress from any state with the checked instruction windows. -/
 def BoundedFrom (g : Table) (s : State p) (i : CpuId) : Prop :=
@@ -157,9 +150,7 @@ def Bounded (pc : Nat) (xs : Block) : Prop :=
     (code t i ≠ [] → ∃ l u, (machine p i g true).step t l u)
 
 theorem layout_length (pc : Val) (xs : Block) : (layout pc xs).length = xs.length := by
-  induction xs generalizing pc with
-  | nil => rfl
-  | cons x xs ih => simp [layout, ih]
+  induction xs generalizing pc <;> simp [layout, *]
 
 theorem Receipt.bounded {pc : Nat} {raw : List UInt8} {xs : Block}
     (receipt : Receipt pc raw xs)

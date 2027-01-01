@@ -661,6 +661,17 @@ open, so no site gains a conditional or closed result. WBINVD and VERW
 stay residual because their effect on caches and CPU buffers is not
 modelled.
 
+### String moves
+
+The assembly command also accepts the single-element `movsb`, `movsw`,
+`movsl` and `movsq` interface with RDI and RSI tied to early-clobber
+outputs. Four `movsb` and `movsw` sites in `memcpy_fromio` and
+`memcpy_toio` leave `IsaContractDebt`, taking the full-stream `PrivAsmTCB`
+from 359 to 355 on the measured input. The certificate covers either
+direction flag on the virtual byte view. Device behaviour, fault delivery
+and binary binding remain premises. The sweep tables above were not
+re-measured for this change.
+
 ## Reproduce
 
 Set SOURCE and BUILD to the existing Linux source and build directories.

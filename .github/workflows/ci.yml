@@ -82,6 +82,8 @@ jobs:
       - name: Bundle checks
         run: |
           lake env lean .klean/AxiomCheck.lean
+      - name: Lean test files
+        run: python3 scripts/run_lean_tests.py
       - name: Conformance cross-check (Lean models vs compiled C)
         run: |
           lake build klean

@@ -126,16 +126,17 @@ def initializers(text, owned, ambiguous=frozenset()):
 
 
 def addresses(ins, roots, slots):
-    """Accept in-object typed GEP paths. A dynamic final array index
-    selects all elements only if every element is subsequently resolved."""
+    """A dynamic array index selects the same field in every record.
+    Missing initializers are top, including holes in just one record."""
     base, ty = ins["base"], ins["elem"]
     steps = [v for _, v in ins["steps"]]
     if roots.get(base) != ty or not steps or steps[0] != "0":
         return None
-    if len(steps) == 2 and steps[1].startswith("%"):
-        array = re.fullmatch(r"\[(\d+) x ptr\]", ty)
+    if len(steps) >= 2 and steps[1].startswith("%") and all(i.isdigit() for i in steps[2:]):
+        array = re.fullmatch(r"\[(\d+) x (.+)\]", ty)
         if array and int(array[1]) <= len(slots):
-            return [(base, i) for i in range(int(array[1]))]
+            path = tuple(map(int, steps[2:]))
+            return [(base, i, *path) for i in range(int(array[1]))]
     if all(i.isdigit() for i in steps[1:]):
         return [(base, *(int(i) for i in steps[1:]))]
     return None
@@ -166,7 +167,16 @@ def points_to(fn, tables):
             if ins["op"] == "gep":
                 pointers[ins["result"]] = addresses(ins, roots, slots)
 
-    def locate(addr):
+    # A pointer to an aggregate can be loaded directly at offset
+    # zero. Only descend through field zero, never skip an unknown slot.
+    first = {}
+    for key in slots:
+        prefix = key
+        while prefix[-1] == 0:
+            prefix = prefix[:-1]
+            first[prefix] = key
+
+    def paths(addr):
         if addr in roots:
             return [(addr,)]
         if addr.startswith("getelementptr"):
@@ -175,6 +185,9 @@ def points_to(fn, tables):
                 gep = extract.parse_one_insn("getelementptr " + m[2])
                 return addresses(gep, roots, slots)
         return pointers.get(addr)
+
+    def locate(addr):
+        return [first.get(k, k) for k in paths(addr) or ()]
 
     def value(env, operand):
         if re.fullmatch(rf"@{extract.SYMBOL}", operand):

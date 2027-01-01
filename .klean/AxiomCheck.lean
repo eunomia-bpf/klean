@@ -1868,6 +1868,7 @@ run_meta do
     ``Solver.Certificate.LinkedArray.install_read,
     ``Solver.Certificate.LinkedArray.coveringReads,
     ``Solver.Certificate.LinkedArray.retryFetch,
+    ``Solver.Certificate.LinkedArray.retryDecode,
     ``Solver.Certificate.LinkedArray.installed,
     ``Solver.Certificate.LinkedArray.install_frame,
     ``Solver.Certificate.LinkedArray.stableInstallation,

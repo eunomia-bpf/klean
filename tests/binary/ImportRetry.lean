@@ -31,6 +31,15 @@ example : ¬ Covers (row 8 21 :: writes) done := by
   have h := cover.1 (List.Mem.head _)
   simp [done, row] at h
 
+-- The repeated schedule also decodes exactly as the completed batch, on
+-- both pointer paths, with the fourth slot still pending.
+example {client provider c p bias text array targets} (a b d waiting : Row)
+    (stages : PartialFetch client provider c p bias text array targets [a, b, d, waiting]) :
+    JointDecode client provider c p bias text array targets [b, a, b, d] ∧
+    Pending [b, a, b, d] [waiting] := by
+  have result := retryDecode stages (todo := [waiting]) (.refl _) (interleaved a b d)
+  exact ⟨result.decode, result.pending⟩
+
 -- Reuse the checked partial batch for any artifacts and bindings, including
 -- the client dispatch path and every provider fetch through a repeated slot.
 example {client provider c p bias text array targets} (a b d waiting : Row)

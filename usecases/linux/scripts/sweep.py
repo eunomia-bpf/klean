@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Replay a whole-build Flow property and account for separate assembly debt."""
+"""Replay whole-build Flow and access order properties and account for separate assembly debt."""
 import argparse
 import fcntl
 import sys
 from collections import Counter
-from hashlib import sha256
+from hashlib import sha1, sha256
+from io import StringIO
 import json
 from pathlib import Path
 from sys import executable
@@ -276,6 +277,7 @@ def scoped_tiers(groups, extract):
                              memory_clobbers_by_category=data["clobbers"],
                              locked_by_category=data["locked"],
                              locked_kinds=data["locked_kinds"],
+                             access_order=access_tiers(funcs.total(), data.get("ordered", 0)),
                              functions=local_tiers(funcs.total(), funcs["candidate"]),
                              assembly=local_tiers(sites.total(), sites.total() - sites["PrivAsmTCB"]
                                                  - sites["emptyMemoryClobber"]))
@@ -284,6 +286,110 @@ def scoped_tiers(groups, extract):
     if sum(g["units"] for g in results.values()) != extract["tus_parsed"]:
         raise ValueError("incomplete compilation unit partition")
     return results
+
+
+def access_plan(fn):
+    """Propagate the possibility of a prior store to a fixed point at joins and loops."""
+    edges, loads, pending = {}, set(), []
+    counts = Counter()
+    for label, body in fn["blocks"]:
+        if label in edges or not body or body[-1]["op"] not in ("br", "cbr", "switch", "ret", "unreachable"):
+            return None
+        stored = False
+        for ins in body[:-1]:
+            op = ins["op"]
+            if op in ("call", "call_asm", "extram", "invoke", "callbr"):
+                return None
+            if op == "load":
+                if stored:
+                    return None
+                loads.add(label)
+            elif op == "store":
+                stored = True
+            counts[op] += 1
+        term = body[-1]
+        targets = [term[k] for k in ("target", "t", "f", "default") if k in term]
+        targets.extend(dst for _, dst in term.get("cases", []))
+        edges[label] = [t.lstrip("%") for t in targets]
+        if stored:
+            pending.extend(edges[label])
+    if ("entry" not in edges or not loads or not counts["store"]
+            or any(t not in edges for row in edges.values() for t in row)):
+        return None
+    marked = set()
+    while pending:
+        label = pending.pop()
+        if label in loads:
+            return None
+        if label not in marked:
+            marked.add(label)
+            pending.extend(edges[label])
+    return sorted(marked), counts
+
+
+def access_tiers(total, checked):
+    return dict(Extracted=total, LocallyCertified=checked,
+                ConditionallyMachineVerified=checked, ClosedForProperty=checked)
+
+
+def access_replay(work, build, pack, lock, extract, units):
+    """Audit complete emitted functions with both loads and stores."""
+    llvm = flow_summary.extract
+    data = llvm.read_pack(pack)
+    rules = llvm.asm_global_rules(data["asm_globals"]) if "asm_globals" in data else {}
+    pending = extract["function_hashes"].copy()
+    receipts = work / "access-order.jsonl"
+
+    def candidates():
+        for unit, path in flow_cache.inputs(work / "ir", build):
+            for fn in llvm.iter_functions(path.read_text(), asm_rules=rules):
+                key = quote(fn["name"], safe="$") + "@" + unit
+                if pending.pop(key, None) != sha1(llvm.canon_fn(fn).encode()).hexdigest()[:16]:
+                    raise ValueError("access order input mismatch: " + key)
+                plan = access_plan(fn)
+                if plan is None:
+                    continue
+                marked, counts = plan
+                out = StringIO()
+                llvm.emit_lean_fn(out, fn)
+                definition, marker, _ = out.getvalue().partition("\ndef asmSites_")
+                if not marker or any(llvm.asm_sites(fn)):
+                    raise ValueError("unexpected assembly in access order: " + key)
+                if "Instr.extram " in definition or "Val.undef" in definition:
+                    continue
+                row = dict(unit=unit, name=fn["name"], marked=marked, blocks=len(fn["blocks"]),
+                           loads=counts["load"], stores=counts["store"],
+                           definition_sha256=sha256(definition.encode()).hexdigest())
+                yield row, definition
+
+    header = ("import Solver.EndToEnd.AccessOrder\nopen Klean.Llvm Solver.EndToEnd.AccessOrder\n"
+              "set_option maxRecDepth 100000\n")
+    checked = 0
+    with lock.open("a") as guard, receipts.open("w") as stream:
+        for batch in flow_cache.shards(candidates(), 32):
+            code = [header]
+            for i, (row, definition) in enumerate(batch):
+                name = f'Input{i}.fn_{llvm.lean_symbol(row["name"])}'
+                code.append(f"namespace Input{i}\n{definition}\nend Input{i}\n"
+                            f'theorem cert_{i} : Verified {name} := '
+                            f'verified (m := {json.dumps(row["marked"])}) (by decide +kernel)\n')
+            fcntl.flock(guard, fcntl.LOCK_EX)
+            try:
+                flow_cache.run_lean("".join(code), len(batch), flow_cache.MEMORY_MIB)
+            finally:
+                fcntl.flock(guard, fcntl.LOCK_UN)
+            for row, _ in batch:
+                group = units[row["unit"]]
+                group["ordered"] = group.get("ordered", 0) + 1
+                checked += 1
+                print(json.dumps(row, sort_keys=True), file=stream)
+    if pending:
+        raise ValueError("missing functions in access order replay")
+    return dict(property="no subsequent LLVM read by the issuing CPU after a RAM or MMIO write",
+                unit="emitted SSA function", theorem="Solver.EndToEnd.AccessOrder.verified",
+                machine="Klean.Llvm.Effect.Hardware.machine", residual=[],
+                tiers=access_tiers(extract["functions_extracted"], checked),
+                receipts_sha256=digest(receipts))
 
 
 def atomic_counts(extract):
@@ -379,6 +485,7 @@ def main():
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")
     extract = json.loads((work / "extract.json").read_text())
+    order = access_replay(work, build, pack, args.lock, extract, units)
     driver = transaction(src, build, work, args.driver_pack.resolve()) if args.driver_pack else None
     asm = json.loads((work / "asm.json").read_text())
     if revision != subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip():
@@ -386,7 +493,7 @@ def main():
     if before != {str(p): digest(p) for p in inputs}:
         raise ValueError("build or rules changed during replay")
     report = dict(revision=revision, inputs=before, property="Flow:" + pack.name, unit="function",
-                  graph_sha256=graph_digest,
+                  graph_sha256=graph_digest, access_order=order,
                   tiers=coverage(work, extract, *runs, units, verified),
                   flow_machine=dict(theorem="Solver.EndToEnd.Flow.verified",
                                     property="block resource balance and exclusions",
@@ -404,6 +511,9 @@ def main():
     for tier, total in report["tiers"].items():
         if sum(scope["functions"][tier] for scope in report["scopes"].values()) != total:
             raise ValueError(f"subsystem function totals disagree for {tier}")
+    for tier, total in order["tiers"].items():
+        if sum(scope["access_order"][tier] for scope in report["scopes"].values()) != total:
+            raise ValueError(f"subsystem access order totals disagree for {tier}")
     report["ir"] = check_snapshot(work, original, extract)
     check_partitions(report)
     check_locked(report, extract)

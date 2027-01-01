@@ -12,6 +12,7 @@ import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
 import Solver.Flow
 import Solver.EndToEnd.Flow
+import Solver.EndToEnd.AccessOrder
 import Solver.FlowCheck
 import Solver.Machine.DMA
 import Solver.Llvm.Effect
@@ -213,6 +214,8 @@ open Lean
     ``Solver.Core.View.frameLift_sound,
     ``Solver.EndToEnd.Flow.verified,
     ``Solver.EndToEnd.Flow.Verified.discharge,
+    ``Solver.EndToEnd.AccessOrder.verified,
+    ``Solver.EndToEnd.AccessOrder.Verified.discharge,
     ``Solver.Core.View.product_sound,
     ``Solver.Core.dischargeAssumption,
     ``Solver.Core.contract_discharge_sound,

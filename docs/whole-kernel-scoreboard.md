@@ -2,31 +2,64 @@
 
 ## Property-relative coverage
 
-Measured 2027-01-01 UTC with Clang 19.1.7 and Lean 4.35.0. The extractor, local
-Flow rules and assembly checks are from `5f3c826`. The machine replay
-uses [Flow.verified](../solver/Solver/EndToEnd/Flow.lean). Each column counts
-evidence for the property and unit in that row. Zero means no proof at
-that tier was produced. Function, instruction site and transaction counts
-have different units and must be read separately.
+Measured 2027-01-01 UTC with Clang 19.1.7 and Lean 4.35.0 on the
+minimal bootable build. The extractor, Flow and assembly rules are from
+`e038f64`. Each row has its own property and unit. Functions can appear in
+more than one row. Zero means no proof at that tier was produced.
 
 | Property and unit | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Minimal build, [preemption balance](../tests/extractor/preempt.toml), functions | 16,979 | 645 | 645 | 0 |
-| Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 16,783 | 0 | 0 |
-| [PVSCSI](../usecases/linux/packs/pvscsi.toml), one projected transaction, no access after free | 1 | 1 | 1 | 0 |
+| Minimal build, no later read after a write on emitted SSA, functions | 16,979 | 109 | 109 | 109 |
+| Minimal build, canonical sequential instruction effects, inline assembly sites | 22,069 | 17,195 | 0 | 0 |
 
-- **Extracted** counts parsed LLVM functions for the compilation database,
-  or the separately compiled slice with selected CFG walks.
+- **Extracted** counts parsed LLVM functions or inline assembly sites
+  from the compilation database.
 - **LocallyCertified** requires successful reflective replay and axiom audit.
-  The sweep checks a binary discipline for preemption increments and
-  decrements. Of 860 active functions, 645 passed, 102 released an unheld
-  resource, 40 had conflicting states, 33 had conflicting exits and 40
-  hit a forbidden held state in this projection. The other 16,119 functions
-  are inactive. Neither participation nor a resolved call edge counts as a proof.
+  The [Flow proof](../solver/Solver/EndToEnd/Flow.lean) checks a binary
+  discipline for preemption increments and decrements. Of 860 active
+  functions, 645 passed, 102 released an unheld resource, 40 had conflicting
+  states, 33 had conflicting exits and 40 hit a forbidden held state in
+  this projection. The other 16,119 functions are inactive. Neither
+  participation nor a resolved call edge counts as a proof.
 - **ConditionallyMachineVerified** requires a theorem on reachable states
   of one machine, with residual assumptions in its premises.
 - **ClosedForProperty** requires transitive implementation, hardware and
   artifact obligations to be settled for the named property.
+
+### Read and write order on emitted SSA
+
+Of 16,979 functions, 7,362 contain both a load and a store. The
+[access order checker](../solver/Solver/EndToEnd/AccessOrder.lean)
+certified **109 functions across 75 C units**. These definitions contain
+530 blocks, 354 loads and 163 stores. Of the 109, 78 have multiple blocks,
+18 have switches and 12 have cycles. A certificate covers all paths. It
+does not establish that a particular path or access executes.
+
+For every function the sweep matches the source, symbol and canonical
+hash against extraction. It proposes the set of block entries reachable
+after a store. Lean checks each emitted block, including the suffix after
+each store and the propagation of marks across every branch and switch.
+A marked entry forbids loads throughout its block. The scan conservatively
+includes private accesses. Calls, inline assembly, unsupported operations,
+`Val.undef` operands and missing branch targets are excluded from replay.
+Functions without both access kinds earn no credit.
+
+`AccessOrder.verified` starts at `Effect.enter` and applies
+`View.frameLift_sound` twice on `Effect.Hardware.machine`. The first
+application establishes the invariant before any write by the selected
+LLVM CPU. The second covers every continuation from that write. No later
+LLVM step by that CPU can issue a RAM or MMIO read in this invocation.
+Other CPUs and raw hardware may still read or write. This includes
+executions with stale translations and posted writes. The result concerns
+issue order only. It gives no guarantee of device visibility, drain, fault
+freedom or return.
+
+All 109 proofs have an empty residual ledger on the emitted definitions.
+`Verified.discharge` uses the exact `ContractSatisfied` proof at the
+same entry, CPU, binding and machine, retaining other caller premises.
+Source translation, lowering fidelity and binding to linked instructions
+remain open. **Zero linked functions** have a closed proof of this property.
 
 ### What the conditional Flow count means
 
@@ -59,24 +92,23 @@ below is outside the minimal build.
 ### Subsystem totals
 
 The [scope manifest](../usecases/linux/packs/sweep.toml) partitions all C
-inputs by source path. The two build properties are measured independently.
-The conditional column counts functions. No function or site has a closed
-proof, and no assembly site has a conditional proof. An empty scope has
-no compiled C input.
+inputs by source path. Flow and access order count functions. All three
+proof tiers coincide for access order. Flow closure and both machine
+tiers for assembly are zero throughout.
 
-| Scope | C units | Functions extracted | Functions local | Functions conditional | Sites extracted | Sites local |
+| Scope | C units | Functions extracted | Flow local / conditional | Access order local / conditional / closed | Sites extracted | Sites local |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| mm | 58 | 1,680 | 61 | 61 | 2,947 | 2,304 |
-| fs | 95 | 2,224 | 168 | 168 | 3,255 | 2,161 |
+| mm | 58 | 1,680 | 61 | 8 | 2,947 | 2,321 |
+| fs | 95 | 2,224 | 168 | 17 | 3,255 | 2,193 |
 | ipc | 0 | 0 | 0 | 0 | 0 | 0 |
-| kernel/locking | 9 | 138 | 19 | 19 | 561 | 421 |
-| kernel/sched | 4 | 672 | 73 | 73 | 1,285 | 1,009 |
-| drivers | 88 | 2,386 | 6 | 6 | 1,171 | 1,057 |
+| kernel/locking | 9 | 138 | 19 | 0 | 561 | 421 |
+| kernel/sched | 4 | 672 | 73 | 7 | 1,285 | 1,009 |
+| drivers | 88 | 2,386 | 6 | 18 | 1,171 | 1,074 |
 | net | 0 | 0 | 0 | 0 | 0 | 0 |
 | crypto | 0 | 0 | 0 | 0 | 0 | 0 |
-| kernel/bpf | 60 | 2,544 | 106 | 106 | 2,901 | 2,086 |
-| Other | 459 | 7,335 | 212 | 212 | 9,949 | 7,745 |
-| Total | 773 | 16,979 | 645 | 645 | 22,069 | 16,783 |
+| kernel/bpf | 60 | 2,544 | 106 | 22 | 2,901 | 2,130 |
+| Other | 459 | 7,335 | 212 | 37 | 9,949 | 8,047 |
+| Total | 773 | 16,979 | 645 | 109 | 22,069 | 17,195 |
 
 ## Minimal build and assembly accounting
 
@@ -100,9 +132,9 @@ only through each function's first multiline `callbr` reproduces the older
 20,436. The other 1,633 sites occur later in those same functions.
 Standalone assembly files are outside this count.
 
-The old cutoff omitted 1,170 instruction receipts, 233 empty compiler
-barriers and 230 unresolved sites. Those 230 comprise 81 control-flow,
-130 ISA contract, 14 privilege and 5 interrupt obligations. Every omitted
+The old cutoff omitted 1,288 instruction receipts, 233 empty compiler
+barriers and 112 unresolved sites. Those 112 comprise 18 control-flow,
+86 ISA contract, 3 privilege and 5 interrupt obligations. Every omitted
 site also needs binary binding. The sweep checks the two disjoint parts
 against the full stream at each tier and reconciles each part across
 subsystems. Read `callbr_partition` under `assembly` or an individual
@@ -110,9 +142,9 @@ scope for both sets of tiers and the later sites' primary debt.
 
 | Inline assembly sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
-| Through first `callbr` or end of function | 20,436 | 15,613 | 0 | 0 |
-| After first `callbr` | 1,633 | 1,170 | 0 | 0 |
-| Full stream | 22,069 | 16,783 | 0 | 0 |
+| Through first `callbr` or end of function | 20,436 | 15,907 | 0 | 0 |
+| After first `callbr` | 1,633 | 1,288 | 0 | 0 |
+| Full stream | 22,069 | 17,195 | 0 | 0 |
 
 **Atomic ops = 0** counts the LLVM opcodes `atomicrmw`, `cmpxchg` and `fence`.
 The sweep cross-checks these counts against Clang IR. It separately
@@ -134,7 +166,7 @@ These counts are subsets of the 22,069 sites and do not increase that total.
 | Concurrent atomicity | 3,455 | 0 | 0 | 0 |
 
 Of 12,308 sites with a memory clobber, 4,427 are empty compiler barriers,
-7,677 have instruction certificates and 204 remain unresolved. Of the
+7,710 have instruction certificates and 171 remain unresolved. Of the
 locked templates, 3,247 also carry a memory clobber. These populations
 overlap. A clobber constrains the compiler and alone cannot establish
 device visibility.
@@ -143,33 +175,36 @@ device visibility.
 | --- | ---: | ---: |
 | Empty memory clobber | 4,194 | 4,427 |
 | Empty register constraint | 70 | 75 |
-| Sequential x86lean | 13,643 | 14,571 |
-| System interface | 1,900 | 2,137 |
+| Sequential x86lean | 13,747 | 14,677 |
+| System interface | 2,090 | 2,443 |
 | LNSym | 0 | 0 |
-| PrivAsmTCB | 629 | 859 |
+| PrivAsmTCB | 335 | 447 |
 | Total | 20,436 | 22,069 |
 
-The assembly command counts 21,210 sites outside `PrivAsmTCB`. Its
+The assembly command counts 21,622 sites outside `PrivAsmTCB`. Its
 coverage field includes 4,427 empty memory clobbers recognized by syntax.
 For the stricter **LocallyCertified** column, the sweep requires each
 site's canonical instruction references to resolve to audited theorems.
-That leaves 16,783 sites backed by 175 distinct certificates. Of 5,457
-functions with sites, 5,036 have no residual site in the assembly command's classification.
+That leaves 17,195 sites backed by 209 distinct certificates. Of 5,457
+functions with sites, 5,223 have no residual site in the assembly command's classification.
 
 The sweep reads the solver's debt assignment for each residual site.
-The first five rows partition all 859 residuals. The last row overlaps
+The first five rows partition all 447 residuals. The last row overlaps
 every category because canonical replay leaves final binary binding open.
 
 | Debt | Sites | Next obligation |
 | --- | ---: | --- |
-| ControlFlowLiftingDebt | 240 | Branching assembly and alternatives |
-| IsaContractDebt | 471 | Operand constraints, decoding and remaining instruction effects |
-| MissingInterruptSemantics | 16 | Interrupt acceptance and restore |
-| MissingPrivilegeSemantics | 121 | Privileged register effects |
+| ControlFlowLiftingDebt | 108 | Branching assembly and alternatives |
+| IsaContractDebt | 305 | Operand constraints, decoding and remaining instruction effects |
+| MissingInterruptSemantics | 8 | Interrupt acceptance and restore |
+| MissingPrivilegeSemantics | 15 | Privileged register effects |
 | MissingDeviceSemantics | 11 | Remaining device interactions |
 | MissingBinaryBinding | 22,069 | Link final instruction bytes, operands and relocations |
 
-## P5 transaction and trust boundary
+## Separate historical transaction outside the build
+
+The previously reported transaction has tiers 1 / 1 / 1 / 0. It was
+excluded from this sweep and contributes to none of the totals above.
 
 PCI is disabled in the minimal build. This extra translation unit uses
 the existing generated headers and flags from `drivers/base/core.c` with
@@ -418,7 +453,12 @@ The sweep checks function identities, cold and warm graph hashes, proof
 counts, ordered site hashes and per-instruction receipts before writing
 `summary.json`. Read `tiers` for functions, `flow_machine` for the proof
 and residual categories, and `assembly.tiers` for sites.
-Each entry in `scopes` carries both four-tier counts. The
+Read `access_order.tiers` for the emitted SSA property. Each audited
+`access-order.jsonl` receipt records the unit, symbol, definition digest,
+marked block entries and counts of blocks, loads and stores. The file's
+SHA-256 for this run is
+`a27f727d664e5d93a479ca200091a519e2a27667400c8a8bbf1bd00b060d1b00`.
+Each entry in `scopes` carries all three sets of four-tier counts. The
 `atomic_opcodes` breakdown must sum to `atomic_ops`. The assembly report
 retains the category counts through and after the first `callbr`.
 The per-scope `primary_debt` partition excludes `MissingBinaryBinding`,

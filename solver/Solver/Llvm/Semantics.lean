@@ -155,16 +155,20 @@ unrecognized calls remain outside this fragment. -/
 inductive BitCount where
   | leading | trailing | population
 
-def BitCount.parse (name : String) : Option (BitCount × Nat) := do
+private def scalarName (name : String) : Option (String × Nat) := do
   -- Character lists keep literal call sites reducible in kernel replay.
   let ["llvm", op, ty] := (name.toList.splitOn '.').map String.ofList | none
+  let w := (ty.toList.drop 1).foldl (fun n c => 10 * n + (c.toNat - '0'.toNat)) 0
+  guard (w > 0 && ty == "i" ++ toString w)
+  return (op, w)
+
+def BitCount.parse (name : String) : Option (BitCount × Nat) := do
+  let (op, w) ← scalarName name
   let kind ← match op with
     | "ctlz" => some BitCount.leading
     | "cttz" => some BitCount.trailing
     | "ctpop" => some BitCount.population
     | _ => none
-  let w := (ty.toList.drop 1).foldl (fun n c => 10 * n + (c.toNat - '0'.toNat)) 0
-  guard (w > 0 && ty == "i" ++ toString w)
   return (kind, w)
 
 def BitCount.eval (op : BitCount) (w : Nat) (args : List Scalar) : Option Scalar :=
@@ -191,6 +195,62 @@ theorem BitCount.zero_poison (w : Nat) :
     trailing.eval w [.word 0, .word 1] = some .poison := by
   simp [eval, maskU, guard]
 
+/-- Reverse the low n groups of k bits, preserving order within each group.
+This covers both bit reversal and byte order conversion. -/
+def reverseGroups (k : Nat) (x : Word) : Nat → Word
+  | 0 => 0
+  | n + 1 => ((x >>> (k * n)) % 2^k) ||| (reverseGroups k x n <<< k)
+
+theorem reverseGroups_bit (k x n j i : Nat) (hi : i < k) :
+    (reverseGroups k x n).testBit (k * j + i) =
+      (decide (j < n) && x.testBit (k * (n - 1 - j) + i)) := by
+  induction n generalizing j with
+  | zero => simp [reverseGroups]
+  | succ n ih =>
+    rw [reverseGroups, Nat.testBit_or, Nat.testBit_mod_two_pow,
+      Nat.testBit_shiftRight, Nat.testBit_shiftLeft]
+    cases j with
+    | zero => simp [hi, Nat.not_le.mpr hi]
+    | succ j =>
+      have ge : k * (j + 1) + i ≥ k := by rw [Nat.mul_succ]; omega
+      rw [show k * (j + 1) + i - k = k * j + i by rw [Nat.mul_succ]; omega, ih j]
+      simp [ge, Nat.not_lt.mpr ge, show n - (j + 1) = n - 1 - j by omega]
+
+theorem reverseGroups_twice (k x n : Nat) (hk : 0 < k) :
+    reverseGroups k (reverseGroups k x n) n = maskU (k * n) x := by
+  apply Nat.eq_of_testBit_eq
+  intro b
+  rw [← Nat.div_add_mod b k, reverseGroups_bit _ _ _ _ _ (Nat.mod_lt b hk),
+    reverseGroups_bit _ _ _ _ _ (Nat.mod_lt b hk), maskU, Nat.testBit_mod_two_pow]
+  have hm := Nat.mod_lt b hk
+  generalize b / k = j
+  by_cases h : j < n
+  · have lt := Nat.mul_le_mul_left k h
+    rw [Nat.mul_succ] at lt
+    simp [h, show n - 1 - j < n by omega,
+      show n - 1 - (n - 1 - j) = j by omega, show k * j + b % k < k * n by omega]
+  · have le := Nat.mul_le_mul_left k (Nat.le_of_not_lt h)
+    simp [h, show ¬ k * j + b % k < k * n by omega]
+
+inductive Reversal where
+  | bits | bytes
+
+def Reversal.parse (name : String) : Option (Reversal × Nat) := do
+  let (op, w) ← scalarName name
+  match op with
+  | "bitreverse" => return (.bits, w)
+  | "bswap" => guard (w % 16 == 0); return (.bytes, w)
+  | _ => none
+
+def Reversal.eval (op : Reversal) (w : Nat) (args : List Scalar) : Option Scalar := do
+  let [x] := args | none
+  return x.map fun v => match op with
+    | .bits => reverseGroups 1 v w
+    | .bytes => reverseGroups 8 v (w / 8)
+
+theorem Reversal.propagate (op : Reversal) (w : Nat) :
+    op.eval w [.poison] = some .poison := rfl
+
 /-- Simple LLVM intrinsics used by clang lowering of C helpers. -/
 private def wordIntrinsic (name : String) (args : List Word) : Option Word :=
   match name, args with
@@ -204,26 +264,27 @@ private def wordIntrinsic (name : String) (args : List Word) : Option Word :=
   | "llvm.smin.i64", [a, b] => some (mask 64 (min (signedOf 64 a) (signedOf 64 b)))
   | "llvm.smax.i32", [a, b] => some (mask 32 (max (signedOf 32 a) (signedOf 32 b)))
   | "llvm.smax.i64", [a, b] => some (mask 64 (max (signedOf 64 a) (signedOf 64 b)))
-  | "llvm.bswap.i32", [a] => some (maskU 32 ((a % 256) * 2^24 + (a / 256 % 256) * 2^16 + (a / 65536 % 256) * 256 + a / 16777216))
-  | "llvm.bswap.i64", [a] =>
-      some (maskU 64 (((a % 256) * 2^56) + ((a / 256 % 256) * 2^48) + ((a / 65536 % 256) * 2^40) +
-        ((a / 16777216 % 256) * 2^32) + ((a / 2^32 % 256) * 2^24) + ((a / 2^40 % 256) * 2^16) +
-        ((a / 2^48 % 256) * 256) + (a / 2^56 % 256)))
   | "llvm.fshl.i32", [a, b, c] =>
       let r := c % 32
       if r == 0 then some (maskU 32 a)
       else some (maskU 32 (a * 2^r + b / 2^(32 - r)))
-  | "llvm.bitreverse.i32", [a] => some (maskU 32 a)
   | _, _ => none
 
 def intrinsic (name : String) (args : List Word) : Option Word :=
   match BitCount.parse name with
   | some (op, w) => (op.eval w (args.map Scalar.word)).bind Scalar.concrete
-  | none => wordIntrinsic name args
+  | none => match Reversal.parse name with
+    | some (op, w) => (op.eval w (args.map Scalar.word)).bind Scalar.concrete
+    | none => wordIntrinsic name args
 
 def countCall (c : Call) : Option (BitCount × Nat) :=
   match c.callee with
   | .fn n => BitCount.parse n
+  | _ => none
+
+def reversalCall (c : Call) : Option (Reversal × Nat) :=
+  match c.callee with
+  | .fn n => Reversal.parse n
   | _ => none
 
 /-- Concrete projection for arithmetic certificates. Both poison and immediate
@@ -386,6 +447,9 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       return { bind (.word (ptrOf b 0)) with mem }
   | .call c =>
       if let some (op, w) := countCall c then
+        let args ← c.args.mapM (evalScalar r w)
+        return bind (← op.eval w args)
+      if let some (op, w) := reversalCall c then
         let args ← c.args.mapM (evalScalar r w)
         return bind (← op.eval w args)
       let args ← c.args.mapM (evalScalar r 64)

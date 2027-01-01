@@ -187,8 +187,50 @@ exit:
   ret i32 %delta
 }
 """
+# Keep a fixed native ABI while varying the intrinsic overload, including
+# a non-byte integer. Compare only defined results after an overflow.
+reversals = """
+declare i32 @llvm.bitreverse.i32(i32)
+declare i32 @llvm.bswap.i32(i32)
+define i32 @frozen_reverse(i32 %x) {
+entry:
+  %a = add nsw i32 %x, 1
+  %b = call i32 @llvm.bitreverse.i32(i32 %a)
+  %c = call i32 @llvm.bswap.i32(i32 %b)
+  %d = freeze i32 %c
+  %same = xor i32 %d, %d
+  %overflow = icmp eq i32 %x, 2147483647
+  %result = select i1 %overflow, i32 %same, i32 %d
+  ret i32 %result
+}
+"""
+for op, bits in (("bitreverse", 13), ("bswap", 16), ("bitreverse", 32),
+                 ("bswap", 32), ("bswap", 64), ("bitreverse", 64)):
+    if bits != 32:
+        reversals += f"declare i{bits} @llvm.{op}.i{bits}(i{bits})\n"
+    arg = "%n" if bits < 64 else "%x"
+    cast = f"%n = trunc i64 %x to i{bits}" if bits < 64 else ""
+    result = "%z" if bits < 64 else "%r"
+    extend = f"%z = zext i{bits} %r to i64" if bits < 64 else ""
+    reversals += f"""
+define i64 @{op}{bits}(i64 %x) {{
+entry:
+  {cast}
+  %r = call i{bits} @llvm.{op}.i{bits}(i{bits} {arg})
+  {extend}
+  ret i64 {result}
+}}
+"""
+reverse_fns = K.parse_ll(reversals)
+assert len(reverse_fns) == 7
+for fn in reverse_fns:
+    blocks = ", ".join(K.emit_block(b, fn) for b in fn["blocks"])
+    ty = K.lean_ty(fn["ret"])
+    lines.append(f'def fn_{fn["name"]} : Fn := {{ name := "{fn["name"]}", '
+                 f'params := [("x", {ty})], ret := {ty}, blocks := [{blocks}] }}')
+reverse_checks = 0
 fixture_path = os.path.join(work, "defined.ll")
-open(fixture_path, "w").write(fixture + loops)
+open(fixture_path, "w").write(fixture + loops + reversals)
 functions = K.parse_ll(fixture)
 assert {f["name"] for f in functions} == {
     "spill", "stable", "masked", "roundtrip", "unchanged", "counts", "frozen_count", "zero_count"}
@@ -240,6 +282,19 @@ for opt in ("-O0", "-O2"):
     library = os.path.join(work, f"defined{opt}.so")
     subprocess.run(["clang", opt, "-shared", "-fPIC", fixture_path, "-o", library], check=True)
     native = ctypes.CDLL(library)
+    for fn in reverse_fns:
+        name = fn["name"]
+        call = getattr(native, name)
+        ty = ctypes.c_uint32 if name == "frozen_reverse" else ctypes.c_uint64
+        call.argtypes = [ty]
+        call.restype = ty
+        for x in (0, 1, 0x7fffffff, 0x0123456789abcdef, 0xffffffffffffffff):
+            x = ty(x).value
+            expected = call(x)
+            lines.append(f"#guard runEntry fn_{name} 4 [{x}] == some {expected}")
+            lines.append(f"#guard Effect.runLocal fn_{name} 4 (entryState fn_{name} [{x}] "
+                         f"replayRt) == some (.word {expected})")
+            reverse_checks += 1
     native.swap.argtypes = [ctypes.c_uint32]
     native.swap.restype = ctypes.c_uint32
     for x in (0, 1, 2, 7, 2147483647, 4294967295):
@@ -348,6 +403,7 @@ if r.returncode != 0:
     sys.exit(1)
 print(f"{2 * len(inputs) * len(narrow)} narrowing observations agree with Clang")
 print("8 private spill observations agree with Clang")
+print(f"{reverse_checks} scalar and local reversal observations agree with Clang")
 print("12 loop observations agree with Clang and hardware replay")
 # Deeper UB surface: shift range, div/rem by zero, INT_MIN / -1, GEP out of
 # block bounds, null deref and uninitialised stack reads.

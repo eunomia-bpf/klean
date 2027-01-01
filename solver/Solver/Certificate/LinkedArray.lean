@@ -32,17 +32,17 @@ def inspect (f : File) (data text : Mapping) (array : Symbol) (targets : List Sy
         text.base ≤ dst.addr ∧ dst.addr+dst.size ≤ text.base+text.len) &&
       LinkedTable.unsigned (f.slice (data.off + (slot-data.base)) 8) == dst.addr
 
-/-- An in-bounds load from the initial x86 store yields the named function
-at this index. No assertion about later relocation or execution of the caller. -/
+/-- An in-bounds load yields the named function in any memory containing the
+image, including a store shared with other disjoint images. -/
 def Verified (f : File) (img : Image) (array : Symbol) (targets : List Symbol) : Prop :=
   parse f.bytes false = some img ∧ array.matches f false = true ∧
   array.size = targets.length * 8 ∧
-  ∀ prior, let m := mirror (LinkedPointer.store img prior)
-    Loaded img m ∧ ∀ i (h : i < targets.length),
-      (layout array.addr targets.length).load m i = targets[i].addr ∧
-      targets[i].matches f true = true ∧
-      ∃ g ∈ img.segments, g.exec = true ∧ g.base ≤ targets[i].addr ∧
-        targets[i].addr + targets[i].size ≤ g.base + g.data.size
+  (∀ prior, Loaded img (mirror (LinkedPointer.store img prior))) ∧
+  ∀ m, Loaded img m → ∀ i (h : i < targets.length),
+    (layout array.addr targets.length).load m i = targets[i].addr ∧
+    targets[i].matches f true = true ∧
+    ∃ g ∈ img.segments, g.exec = true ∧ g.base ≤ targets[i].addr ∧
+      targets[i].addr + targets[i].size ≤ g.base + g.data.size
 
 theorem verified {f : File} {img : Image} {data text : Mapping}
     {array : Symbol} {targets : List Symbol} {exec : Bool}
@@ -53,9 +53,7 @@ theorem verified {f : File} {img : Image} {data text : Mapping}
     Verified f img array targets := by
   simp only [inspect, Bool.and_eq_true, beq_iff_eq, List.all_eq_true] at ok
   obtain ⟨⟨obj, len⟩, each⟩ := ok
-  refine ⟨parsed, obj, len, fun prior => ?_⟩
-  have loaded := LinkedPointer.store_loaded (parse_check parsed) prior
-  refine ⟨loaded, fun i h => ?_⟩
+  refine ⟨parsed, obj, len, LinkedPointer.store_loaded (parse_check parsed), fun m loaded i h => ?_⟩
   have slot := each i (List.mem_range.mpr h)
   simp only [List.getElem?_eq_getElem h, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at slot
   obtain ⟨⟨sym, lo, hi, start, stop⟩, addr⟩ := slot

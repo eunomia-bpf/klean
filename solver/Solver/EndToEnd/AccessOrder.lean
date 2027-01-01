@@ -30,18 +30,18 @@ def check (fn : Fn) (marked : List String) (returns : Bool := false) : Bool :=
 
 variable {m : List String} {late returns : Bool} {fn : Fn}
 
-private def Inv (returns : Bool) (m : List String) (late : Bool) : Control → Prop
+def Inv (returns : Bool) (m : List String) (late : Bool) : Control → Prop
   | .running f => check f.fn m returns = true ∧ ∃ phase : Bool,
       (late = true → phase = true) ∧ scan returns m f.block.term phase f.block.body = true
   | _ => True
 
-private theorem block {a : Block} (ok : check fn m returns = true) (mem : a ∈ fn.blocks)
+theorem block {a : Block} (ok : check fn m returns = true) (mem : a ∈ fn.blocks)
     (after : late = true → m.contains a.label = true) (rt : Rt) :
     Inv returns m late (.running ⟨fn, a, rt⟩) :=
   ⟨ok, _, after, (Bool.and_eq_true_iff.mp
     (List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 a mem)).2⟩
 
-private def Safe (returns : Bool) (m : List String) (late : Bool) : Outcome → Prop
+def Safe (returns : Bool) (m : List String) (late : Bool) : Outcome → Prop
   | .ret _ => True
   | .tau x => Inv returns m late x
   | .vis req k =>
@@ -54,7 +54,7 @@ private def Safe (returns : Bool) (m : List String) (late : Bool) : Outcome → 
 private theorem faultSafe (why : String) : Safe returns m late (fault why) := by
   simp [Safe, fault, Inv]
 
-private theorem progress {f : Frame} (addr : Resolve) (ok : Inv returns m late (.running f)) :
+theorem progress {f : Frame} (addr : Resolve) (ok : Inv returns m late (.running f)) :
     Safe returns m late (next addr f) := by
   obtain ⟨all, phase, after, suffix⟩ := ok
   unfold next
@@ -132,15 +132,15 @@ def writes : Label → Bool
   | .vis (.memWrite ..) | .vis (.mmioWrite ..) => true
   | _ => false
 
-private theorem weaken {x : Control} (ok : Inv returns m true x) : Inv returns m late x := by
+theorem weaken {x : Control} (ok : Inv returns m true x) : Inv returns m late x := by
   cases x <;> try trivial
   obtain ⟨all, phase, order, tail⟩ := ok
   exact ⟨all, phase, fun _ => order rfl, tail⟩
 
-private def Transition (returns : Bool) (m : List String) (late : Bool) (l : Label) (x : Control) : Prop :=
+def Transition (returns : Bool) (m : List String) (late : Bool) (l : Label) (x : Control) : Prop :=
   Inv returns m late x ∧ (writes l = true → Inv returns m true x) ∧ (late = true → reads l = false)
 
-private theorem handled {req : EffectRequest} {res : EffectResponse}
+theorem handled {req : EffectRequest} {res : EffectResponse}
     {k : EffectResponse → Control}
     (ok : Safe returns m late (.vis req k)) (h : Handle p d b s c req res l t) :
     Transition returns m late l (k res) := by

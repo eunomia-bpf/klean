@@ -15,11 +15,14 @@ import equality_guard
 import exact_division
 import funnel
 import funnel_multiple
+import variable_funnel
 import leading_zeros
+import modular_product
 import guard_bounds
 import signed_guard
 import population
 import signed_remainder
+import constant_quotient
 import signed_product
 import signed_shift
 import reversal
@@ -76,7 +79,46 @@ def loop_bounds():
     print(f"Checked {len(limits)} loop bounds and {len(checks) - len(limits)} negative cases")
 
 
+def store_payloads():
+    # Only the guarded edge justifies the flagged addition. The call can
+    # return poison, but the saved phi value must survive the return.
+    text = """
+define void @write_loop(ptr %p) {
+entry:
+  br label %loop
+loop:
+  %i = phi i8 [ 0, %entry ], [ %next, %body ]
+  %more = icmp ult i8 %i, 31
+  br i1 %more, label %body, label %done
+body:
+  %r = call i8 @read_byte()
+  %next = add nuw i8 %i, 1
+  store i8 %next, ptr %p
+  br label %loop
+done:
+  ret void
+}
+"""
+    fn, = rp.extract.iter_functions(text)
+    plan = rp.store_plan(fn)
+    assert plan
+    chunks = [rp.HEADER, rp.declaration(fn), rp.store_theorem(0, "fn_write_loop", plan)]
+    result = text.replace("store i8 %next", "store i8 %r")
+    for i, changed in enumerate([
+            result,
+            result.replace("call i8 @read_byte()", "load i8, ptr %p"),
+            text.replace("[ %next, %body ]", "[ poison, %body ]"),
+            text.replace("%i, 1", "%i, 255")], 1):
+        bad, = rp.extract.iter_functions(changed)
+        assert rp.store_plan(bad) is None
+        chunks.append(f"namespace Bad{i}\n{rp.declaration(bad)}end Bad{i}\n"
+                      f"theorem cert_{i} : Reduced.checkPlan Bad{i}.fn_write_loop "
+                      f"(Reduced.storePlan {plan['cuts']}) = false := by decide +kernel\n")
+    rp.cache.run_lean("".join(chunks), 5, rp.cache.MEMORY_MIB)
+
+
 def main():
+    store_payloads()
     loop_bounds()
     text = (HERE / "selectors.ll").read_text()
     functions = {f["name"]: f for f in rp.extract.iter_functions(text)}
@@ -421,11 +463,14 @@ if __name__ == "__main__":
     exact_division.main()
     funnel.main()
     funnel_multiple.main()
+    variable_funnel.main()
     leading_zeros.main()
+    modular_product.main()
     guard_bounds.main()
     signed_guard.main()
     population.main()
     signed_remainder.main()
+    constant_quotient.main()
     signed_product.main()
     signed_shift.main()
     reversal.main()

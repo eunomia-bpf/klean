@@ -1,0 +1,51 @@
+import Solver.EndToEnd.PrivateSlot
+
+open Klean.Llvm Solver.EndToEnd
+
+def stmt (result : Option String) (body : Instr) : Stmt := { result, body }
+
+def one (body : List Stmt) : Fn :=
+  { name := "slot", params := [("p", .ptr)], ret := .void, blocks := [
+      { label := "entry", body, term := .ret none }] }
+
+/-- A spill and reload of a local around a shared load. -/
+def local_ : Fn := one [
+  stmt (some "x") (.alloca (.i 32) none),
+  stmt (some "v") (.load (.i 32) (.reg "p") 4),
+  stmt none (.store (.i 32) (.reg "x") (.reg "v") 4),
+  stmt (some "w") (.load (.i 32) (.reg "x") 4)]
+
+example : ReadOnly.check local_ = false := by decide +kernel
+theorem local_excludes : PrivateSlot.WritesExcluded PrivateSlot.machine
+    (fun st => ReadOnly.accepts st) local_ :=
+  PrivateSlot.readOnly_verified (by decide +kernel)
+
+/- The reload follows a store, but no shared one. -/
+example : AccessOrder.check local_ [] = false := by decide +kernel
+theorem local_ordered : PrivateSlot.ReadsFirst PrivateSlot.machine local_ :=
+  PrivateSlot.readsFirst_verified (m := []) (by decide +kernel)
+
+/- A slot whose address is stored, passed to a call or offset is shared. -/
+def escaping (last : Instr) : Fn := one [
+  stmt (some "x") (.alloca (.i 32) none),
+  stmt none (.store (.i 32) (.reg "x") (.int 32 0) 4),
+  stmt none last]
+
+example : PrivateSlot.readOnly (escaping (.store .ptr (.reg "p") (.reg "x") 8)) = false := by
+  decide +kernel
+example : PrivateSlot.readOnly
+    (escaping (.call { callee := .fn "external", args := [.reg "x"], ret := none })) = false := by
+  decide +kernel
+example : PrivateSlot.readOnly (escaping (.gep (.i 32) (.reg "x") [])) = false := by
+  decide +kernel
+
+/- A register that is also a parameter or defined twice is no slot. -/
+example : PrivateSlot.readOnly (one [stmt none (.store (.i 32) (.reg "p") (.int 32 0) 4),
+    stmt (some "p") (.alloca (.i 32) none)]) = false := by decide +kernel
+example : PrivateSlot.readOnly (one [stmt (some "x") (.alloca (.i 32) none),
+    stmt (some "x") (.load .ptr (.reg "p") 8),
+    stmt none (.store (.i 32) (.reg "x") (.int 32 0) 4)]) = false := by decide +kernel
+
+/- A store through an argument is still a shared write. -/
+example : PrivateSlot.readOnly (one [stmt (some "x") (.alloca (.i 32) none),
+    stmt none (.store (.i 32) (.reg "p") (.int 32 0) 4)]) = false := by decide +kernel

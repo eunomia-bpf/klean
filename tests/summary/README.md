@@ -32,6 +32,15 @@ refine the taken edge of an unsigned comparison. Arithmetic checks include
 shift counts, wrap flags, nonzero divisors and signed division overflow.
 An exact division needs more than a nonzero divisor and stays unsupported.
 
+For unsigned division, replay divides the smallest dividend by the largest
+divisor for the lower bound and the largest dividend by the smallest divisor
+for the upper bound. A remainder is at most the dividend and strictly below
+the divisor. If the entire dividend interval lies below every divisor,
+the remainder keeps that interval. In `calls.ll`, `quotient` returns a value
+in [1, 31]. Its caller uses that value as a shift count and its remainder
+modulo 32 as a nonzero divisor. The separate `remainder` function returns
+a value in [0, 31], enough to justify a shift even for an arbitrary dividend.
+
 For OR, the bits above the highest difference between interval endpoints
 are fixed. The mask allows the differing bit and every lower bit to be
 set, including bits clear at both endpoints. If these masks are disjoint

@@ -271,6 +271,30 @@ theorem Span.disjoint {a b : Span} (hx : a.has x) (hy : b.has y)
     ← Nat.and_assoc a.mayOnes, h]
   simp
 
+/-- Unsigned division is monotone in the dividend and antitone in a
+positive divisor. The safety check applies after both operands are masked. -/
+def Span.quotient (a b : Span) : Span := ⟨a.lo / b.hi, a.hi / b.lo⟩
+
+theorem Span.quotient_sound {a b : Span} (hx : a.has x) (hy : b.has y)
+    (pos : 0 < b.lo) : (a.quotient b).has (x / y) :=
+  ⟨Nat.div_le_div hx.1 hy.2 (Nat.ne_of_gt (Nat.lt_of_lt_of_le pos hy.1)),
+   Nat.div_le_div hx.2 hy.1 (Nat.ne_of_gt pos)⟩
+
+/-- Keep the dividend's lower bound when no possible divisor can wrap it. -/
+def Span.remainder (a b : Span) : Span :=
+  if a.hi < b.lo then a else ⟨0, min a.hi (b.hi - 1)⟩
+
+theorem Span.remainder_sound {a b : Span} (hx : a.has x) (hy : b.has y)
+    (pos : 0 < b.lo) : (a.remainder b).has (x % y) := by
+  unfold remainder
+  split
+  · rename_i lt
+    rw [Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt hx.2 (Nat.lt_of_lt_of_le lt hy.1))]
+    exact hx
+  · have lt := Nat.mod_lt x (Nat.lt_of_lt_of_le pos hy.1)
+    exact ⟨Nat.zero_le _, Nat.le_min.mpr ⟨Nat.le_trans (Nat.mod_le x y) hx.2,
+      Nat.le_sub_one_of_lt (Nat.lt_of_lt_of_le lt hy.2)⟩⟩
+
 def binary (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Value :=
   if op == .and && b.lo == b.hi then
     some (some (reduce ⟨⟨0, a.hi⟩, [.bits 0 b.hi]⟩).unsigned)
@@ -278,7 +302,11 @@ def binary (op : BinOp) (fl : Flags) (m : Nat) (a b : Span) : Value :=
     some (some ⟨a.lo + b.lo, a.hi + b.hi⟩)
   else if op == .or && decide (a.mayOnes &&& b.mayOnes = 0 ∧ a.hi + b.hi < 2^m) then
     some (some ⟨a.lo + b.lo, a.hi + b.hi⟩)
-  else if opSafeWide op fl m || shiftOK op fl m b || rangeOK op fl m a b then some none
+  else if opSafeWide op fl m || shiftOK op fl m b || rangeOK op fl m a b then
+    match op with
+    | .udiv => some (some (a.quotient b))
+    | .urem => some (some (a.remainder b))
+    | _ => some none
   else none
 
 private theorem shift_sound {op : BinOp} {fl : Flags} {b : Span}
@@ -350,7 +378,15 @@ theorem binary_sound (op : BinOp) (fl : Flags) (w x y : Nat) {a b : Span}
         · exact shift_sound hy shift x
       · exact range_sound hx hy range
     obtain ⟨z, hz⟩ := Option.ne_none_iff_exists'.mp good
-    exact ⟨z, by cases op <;> simp [evalBinary, deferred, hz], trivial⟩
+    have result : evalBinary op fl w (.word x) (.word y) = some (.word z) := by
+      cases op <;> simp [evalBinary, deferred, hz]
+    cases op <;> try exact ⟨z, result, trivial⟩
+    all_goals
+      simp [opSafeWide, shiftOK, rangeOK] at ok
+      simp [evalBinop] at hz
+      rcases hz with ⟨_, rfl⟩
+    case udiv => exact ⟨_, result, Span.quotient_sound hx hy ok.1⟩
+    case urem => exact ⟨_, result, Span.remainder_sound hx hy ok.1⟩
   · trivial
 
 def put (e : Env) (n : String) (v : Value) : Env :=

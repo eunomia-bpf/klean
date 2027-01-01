@@ -246,6 +246,8 @@ def calls():
     assert ranks[names["even_step"]] == ranks[names["odd_step"]]
     assert ranks[names["bounded"]] < ranks[names["choose_count"]]
     assert posts[names["nonzero_address"]] == rp.Span(1, 32)
+    assert posts[names["quotient"]] == rp.Span(1, 31)
+    assert posts[names["remainder"]] == rp.Span(0, 31)
     for name in ("divisor", "untrusted_response", "stack_read", "constant_read"):
         assert rp.dispatch(names[name], functions, bindings, posts, plans) is None
     chunks = [rp.HEADER]
@@ -289,8 +291,21 @@ def calls():
     replay("packed_count", ("or disjoint i32 %field, 32", "or disjoint i32 %field, 8"),
            ("or disjoint i32 %field, 32", "or disjoint i32 %field, 64"),
            ("and i32 %x, 15", "and i32 %x, 31"))
+    for callee in ("quotient", "remainder"):
+        root = names["use_" + callee]
+        assert rp.infer(functions[root]) is None
+        selected = rp.dispatch(root, functions, bindings, posts, plans)
+        assert selected and selected[root].dependencies == (names[callee],)
+    replay("use_quotient", ("i32 63, i32 5", "i32 64, i32 5"),
+           ("i32 63, i32 5", "i32 63, i32 4"),
+           ("udiv i32 %n, %d", "udiv exact i32 %n, %d"),
+           ("i32 2, i32 5", "i32 0, i32 5"),
+           ("urem i32 %q, 32", "urem i32 %q, 31"))
+    replay("use_remainder", ("i32 7, i32 32", "i32 7, i32 33"),
+           ("i32 7, i32 32", "i32 0, i32 32"),
+           ("urem i32 %x, %d", "urem i32 poison, %d"))
     rp.cache.run_lean("".join(chunks), len(chunks)-1, rp.cache.MEMORY_MIB)
-    print(f"Checked six call certificates and rejected {rejected} mutations")
+    print(f"Checked {len(chunks)-1-rejected} call certificates and rejected {rejected} mutations")
 
 
 if __name__ == "__main__":

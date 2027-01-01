@@ -43,6 +43,47 @@ example : PostedCopy.check mapped 1 3 sender (UserCopy.run q ram 2) first = some
     PostedCopy.check mapped 1 3 sender (UserCopy.run q ram 0) [] = some [] ∧
     PostedCopy.check mapped 1 3 sender (UserCopy.run q ram 0) first = none := by decide +kernel
 
+-- A source TLB hit at virtual 200 points at physical 91 while the page walk
+-- would reach 190. The following source byte is denied although the
+-- destination maps both bytes. The copy keeps the cached byte and faults
+-- after one byte at virtual 201.
+def staleSrc : UserCopy.Window :=
+  ⟨200, fun v => some (v.addr - 10),
+    fun v => if v.addr == 200 then some 91 else none,
+    fun v _ => v == 200⟩
+def staleDst : UserCopy.Window := window 220
+def staleQ : UserCopy.Request := ⟨staleSrc, staleDst⟩
+def stale := UserCopy.run staleQ ram 4
+def staleSender : UserCopy.Window := { window 320 with table := fun v => some (v.addr - 100) }
+def walkQ : UserCopy.Request := ⟨{ staleSrc with cache := fun _ => none }, staleDst⟩
+def walked := UserCopy.run walkQ ram 4
+
+example : (MMU.translate staleSrc.table staleSrc.cache ⟨200⟩).1 = some 91 ∧
+    MMU.walk staleSrc.table ⟨200⟩ = some 190 ∧
+    staleSrc.resolve 0 = some 91 ∧ staleSrc.resolve 1 = none ∧
+    staleDst.resolve 0 = some 220 ∧ staleDst.resolve 1 = some 221 ∧
+    stale.done = 1 ∧ stale.fault = some 201 ∧
+    stale.ram 220 = 91 ∧ stale.ram 221 = 221 := by decide +kernel
+
+-- The single copied byte is accepted when its completion is split from the
+-- write, even though the walk byte 190 and the stale next destination
+-- byte 221 are still in RAM. The cold-cache copy keeps the walk byte.
+example : PostedCopy.check ports 1 0 staleSender stale
+      [[busy, ready], [send 91], [.tau]] = some [] ∧
+    PostedCopy.check ports 1 0 staleSender stale
+      [[busy, ready, send 91, .tau]] = some [] ∧
+    PostedCopy.check ports 1 0 staleSender stale
+      [[busy, ready], [send 190], [.tau]] = none ∧
+    PostedCopy.check ports 1 0 staleSender stale
+      ([[busy, ready], [send 91], [.tau]] ++ [[ready, send 221, .tau]]) = none ∧
+    PostedCopy.check ports 1 0 staleSender stale
+      [[busy, ready, send 91]] = none ∧
+    walked.done = 1 ∧ walked.fault = some 201 ∧ walked.ram 220 = 190 ∧
+    PostedCopy.check ports 1 0 staleSender walked
+      [[busy, ready, send 190, .tau]] = some [] ∧
+    PostedCopy.check ports 1 0 staleSender walked
+      [[busy, ready, send 91, .tau]] = none := by decide +kernel
+
 theorem safe : UserCopy.Safe q 3 := by
   have distinct : ∀ j < 3, ∀ i < j,
       q.src.resolve j ≠ q.dst.resolve i ∧ q.dst.resolve j ≠ q.dst.resolve i := by decide +kernel

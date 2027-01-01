@@ -281,21 +281,26 @@ private def clearBits (n mask : Nat) := n ^^^ (n &&& mask)
 
 def Span.mustOnes (s : Span) : Nat := clearBits s.lo s.vary
 
+private theorem Span.sharedPrefix {s : Span} (hx : s.has x) :
+    x >>> ((s.lo ^^^ s.hi).log2 + 1) = s.lo >>> ((s.lo ^^^ s.hi).log2 + 1) := by
+  let k := (s.lo ^^^ s.hi).log2 + 1
+  have ends : s.hi >>> k = s.lo >>> k := by
+    have h := Nat.shiftRight_eq_zero (s.lo ^^^ s.hi) k Nat.lt_log2_self
+    rw [Nat.shiftRight_xor_distrib] at h
+    simpa only [← Nat.xor_assoc, Nat.xor_self, Nat.zero_xor, Nat.xor_zero] using
+      congrArg (fun z => s.lo >>> k ^^^ z) h
+  change x >>> k = s.lo >>> k
+  simp only [Nat.shiftRight_eq_div_pow] at ends ⊢
+  exact Nat.le_antisymm (Nat.le_trans (Nat.div_le_div_right hx.2) (Nat.le_of_eq ends))
+    (Nat.div_le_div_right hx.1)
+
 private theorem Span.fixedBit {s : Span} (hx : s.has x) (i : Nat)
     (fixed : s.vary.testBit i = false) : x.testBit i = s.lo.testBit i := by
   by_cases eq : s.lo = s.hi
   · rw [Nat.le_antisymm (Nat.le_trans hx.2 (Nat.le_of_eq eq.symm)) hx.1]
   let k := (s.lo ^^^ s.hi).log2 + 1
   have high : k ≤ i := by simpa [vary, eq, k] using fixed
-  have ends : s.hi >>> k = s.lo >>> k := by
-    have h := Nat.shiftRight_eq_zero (s.lo ^^^ s.hi) k Nat.lt_log2_self
-    rw [Nat.shiftRight_xor_distrib] at h
-    simpa only [← Nat.xor_assoc, Nat.xor_self, Nat.zero_xor, Nat.xor_zero] using
-      congrArg (fun z => s.lo >>> k ^^^ z) h
-  have shared : x >>> k = s.lo >>> k := by
-    simp only [Nat.shiftRight_eq_div_pow] at ends ⊢
-    exact Nat.le_antisymm (Nat.le_trans (Nat.div_le_div_right hx.2) (Nat.le_of_eq ends))
-      (Nat.div_le_div_right hx.1)
+  have shared : x >>> k = s.lo >>> k := sharedPrefix hx
   have bit := congrArg (fun n : Nat => n.testBit (i - k)) shared
   simpa only [Nat.testBit_shiftRight, Nat.add_sub_of_le high] using bit
 
@@ -947,14 +952,79 @@ theorem Span.population_sound {b : Bound} (w : Nat) (hx : fit x b) :
     have eq := congrArg (fun n : Nat => n.testBit i) (mayOnes_sound masked)
     simpa [maskU, List.mem_range.mp hi, bit] using eq
 
+private def trailingCount (w x : Nat) : Nat :=
+  ((List.range w).find? x.testBit).getD w
+
+private theorem lowBits_zero {k : Nat} (h : k ≤ trailingCount w x) :
+    x % 2^k = 0 := by
+  have low : ∀ i, i < k → x.testBit i = false := by
+    intro i hi
+    unfold trailingCount at h
+    cases found : (List.range w).find? x.testBit with
+    | none =>
+      rw [found] at h
+      simpa using ((List.find?_range_eq_none.mp found) i (Nat.lt_of_lt_of_le hi h))
+    | some j =>
+      rw [found] at h
+      simpa using ((List.find?_range_eq_some.mp found).2.2 i (Nat.lt_of_lt_of_le hi h))
+  apply Nat.eq_of_testBit_eq
+  intro i
+  by_cases hi : i < k
+  · simp [hi, low i hi]
+  · simp [hi]
+
+/-- A non-singleton interval contains an odd value. Above its highest
+differing bit, every value shares a prefix. Only the lower endpoint can
+have zeros in the entire varying suffix. -/
+def Span.trailingZeros (s : Span) (w : Nat) : Span :=
+  let n := trailingCount w s.lo
+  if s.lo = s.hi then ⟨n, n⟩ else ⟨0, max n (s.lo ^^^ s.hi).log2⟩
+
+private theorem Span.trailingCount_mem {s : Span} (hx : s.has x) :
+    (s.trailingZeros w).has (trailingCount w x) := by
+  unfold trailingZeros
+  dsimp only
+  split
+  · rename_i eq
+    have ex := Nat.le_antisymm (Nat.le_trans hx.2 (Nat.le_of_eq eq.symm)) hx.1
+    rw [ex]
+    exact ⟨Nat.le_refl _, Nat.le_refl _⟩
+  refine ⟨Nat.zero_le _, ?_⟩
+  let k := (s.lo ^^^ s.hi).log2 + 1
+  by_cases h : k ≤ trailingCount w x
+  · have shared : x >>> k = s.lo >>> k := sharedPrefix hx
+    rw [Nat.shiftRight_eq_div_pow, Nat.shiftRight_eq_div_pow] at shared
+    have eq := Nat.mod_add_div x (2^k)
+    rw [lowBits_zero h, Nat.zero_add, shared] at eq
+    have ex := Nat.le_antisymm (eq ▸ Nat.mul_div_le s.lo (2^k) : x ≤ s.lo) hx.1
+    rw [ex]
+    exact Nat.le_max_left ..
+  · exact Nat.le_trans (Nat.le_of_lt_succ (Nat.lt_of_not_ge h)) (Nat.le_max_right ..)
+
+theorem Span.trailingZeros_sound {s : Span} {flag : Int} {v : Scalar}
+    (hx : s.has (maskU w x)) (ok : flag = 0 ∨ flag = 1 ∧ 0 < s.lo)
+    (run : BitCount.trailing.eval w [.word x, .word (mask w flag)] = some v) :
+    ∃ n, v = .word n ∧ (s.trailingZeros w).has n := by
+  refine ⟨trailingCount w (maskU w x), ?_, trailingCount_mem hx⟩
+  by_cases hz : maskU w x = 0
+  · have hf : flag = 0 := ok.resolve_right fun h =>
+      (Nat.ne_of_gt (Nat.lt_of_lt_of_le h.2 hx.1)) hz
+    simp [BitCount.eval, guard, hz, hf, mask] at run
+    have empty : (List.range w).find? (Nat.testBit 0) = none := by simp [List.find?_eq_none]
+    simp [trailingCount, hz, ← run, empty]
+  · simp [BitCount.eval, guard, failure, hz, Option.bind_eq_some_iff] at run
+    exact run.2.symm
+
 def scalarTransfer (e : Env) (w : Nat) (op : ScalarOp) (args : List Val) : Value :=
   match op, args with
-  | .count .leading, [u, .int _ flag] => do
+  | .count kind, [u, .int _ flag] => do
     let a ← read e w u
     let s := clip w a
     guard (flag = 0 ∨ flag = 1 ∧ 0 < s.lo)
-    return some (s.leadingZeros w)
-  | .count .leading, _ => none
+    match kind with
+    | .leading => return some (s.leadingZeros w)
+    | .trailing => return some (s.trailingZeros w)
+    | .population => none
   | .limit signed high, [u, v] => do
     let a ← read e w u
     let b ← read e w v
@@ -969,7 +1039,7 @@ def scalarTransfer (e : Env) (w : Nat) (op : ScalarOp) (args : List Val) : Value
   | .count .population, [u] => do
     let a ← read e w u
     return some ((clip w a).population w)
-  | .count .population, _ => none
+  | .count _, _ => none
   | _, _ => do
     guard (totalScalar op && args.all fun v => (read e w v).isSome)
     some none
@@ -1157,18 +1227,20 @@ theorem scalarTransfer_sound {op : ScalarOp} {args : List Val} {xs : List Scalar
     ∃ x, v = .word x ∧ fit x b := by
   unfold scalarTransfer at fact
   split at fact
-  · rename_i _ bits flag
+  · rename_i kind _ bits flag
     simp [guard, failure, Option.bind_eq_some_iff] at fact
-    obtain ⟨_, hu, ok, rfl⟩ := fact
+    obtain ⟨a, hu, ok, result⟩ := fact
     obtain ⟨_, eu, fu⟩ := operand h hu
     have ef : evalScalar r w (.int bits flag) = some (.word (mask w flag)) := rfl
     simp [List.mapM_cons, eu, ef] at inputs
     subst xs
-    refine Span.leadingZeros_sound (clip_sound fu w) ?_ run
-    by_cases hf : flag = 0
-    · exact .inl hf
-    · exact .inr ⟨(ok hf).1, Nat.pos_of_ne_zero (ok hf).2⟩
-  · contradiction
+    have valid : flag = 0 ∨ flag = 1 ∧ 0 < (clip w a).lo := by
+      by_cases hf : flag = 0
+      · exact .inl hf
+      · exact .inr ⟨(ok hf).1, Nat.pos_of_ne_zero (ok hf).2⟩
+    cases kind <;> cases result
+    · exact Span.leadingZeros_sound (clip_sound fu w) valid run
+    · exact Span.trailingZeros_sound (clip_sound fu w) valid run
   · rename_i signed high _ _
     simp [Option.bind_eq_some_iff] at fact
     obtain ⟨_, hu, _, hv, rfl⟩ := fact

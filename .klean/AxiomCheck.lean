@@ -49,6 +49,7 @@ import Solver.Flow
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Instruction
 import Solver.Certificate.TestByte
+import Solver.Certificate.LockCmpxchg
 import Solver.EndToEnd.ReadOnly
 import Solver.EndToEnd.StepBound
 import Solver.EndToEnd.DefinedStores
@@ -63,6 +64,7 @@ import Solver.Machine.DMA
 import Solver.Machine.Device.PostedOutput
 import Solver.Machine.Device.PostedReplay
 import Solver.Machine.Device.PostedStream
+import Solver.Machine.Device.PostedPrefix
 import Solver.Llvm.Poison
 import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
@@ -122,6 +124,7 @@ import Solver.EndToEnd.UserCopy
 import Solver.EndToEnd.CopyOut
 import Solver.EndToEnd.PolledCopy
 import Solver.EndToEnd.PostedCopy
+import Solver.EndToEnd.PostedReturn
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.Tactics.BitArith
@@ -527,6 +530,9 @@ open Lean
     ``Solver.Certificate.TestByte.checked,
     ``Solver.Certificate.TestByte.condition,
     ``Solver.Certificate.TestByte.replay,
+    ``Solver.Certificate.LockCmpxchg.sub_zero,
+    ``Solver.Certificate.LockCmpxchg.result,
+    ``Solver.Certificate.LockCmpxchg.replay,
     ``Solver.EndToEnd.ReadOnly.verified,
     ``Solver.EndToEnd.ReadOnly.Verified.discharge,
     ``Solver.EndToEnd.StepBound.erasure,
@@ -535,6 +541,9 @@ open Lean
     ``Solver.EndToEnd.StepBound.Verified.satisfied,
     ``Solver.EndToEnd.StepBound.Verified.bound,
     ``Solver.EndToEnd.StepBound.Verified.discharge,
+    ``Solver.EndToEnd.StepBound.returningErasure,
+    ``Solver.EndToEnd.StepBound.verifiedReturning,
+    ``Solver.EndToEnd.StepBound.VerifiedReturning.bound,
     ``Solver.EndToEnd.DefinedStores.verified,
     ``Solver.EndToEnd.DefinedStores.Verified.discharge,
     ``Solver.EndToEnd.AccessOrder.verified,
@@ -561,6 +570,7 @@ open Lean
     ``Klean.Llvm.Address.in_bounds,
     ``Klean.Llvm.Address.defined,
     ``Klean.Llvm.Address.path_element,
+    ``Klean.Llvm.Address.path_strided,
     ``Klean.Llvm.Address.elements_apart,
     ``Klean.Llvm.Address.fields_apart,
     ``Klean.Llvm.Address.apply_gep,
@@ -1345,6 +1355,7 @@ open Lean
     ``Solver.Machine.PolledOutput.output_poll,
     ``Solver.Machine.PolledOutput.output_send,
     ``Solver.Machine.PolledOutput.valid_registerBank,
+    ``Solver.Machine.PolledOutput.issue_poll,
     ``Solver.Machine.PolledOutput.issue_data,
     ``Solver.Machine.PolledOutput.execute_schedule,
     ``Solver.Machine.PostedOutput.visible,
@@ -1359,6 +1370,8 @@ open Lean
     ``Solver.Machine.PostedOutput.Stream.check_iff,
     ``Solver.Machine.PostedOutput.Stream.checkChunks_iff,
     ``Solver.Machine.PostedOutput.Stream.check_execute,
+    ``Solver.Machine.PostedOutput.Stream.resume,
+    ``Solver.Machine.PostedOutput.Stream.feed_execute,
     ``Solver.Machine.PolledOutput.valid_bank,
     ``Solver.Machine.PolledOutput.read,
     ``Solver.Machine.PolledOutput.write,
@@ -1447,6 +1460,7 @@ open Lean
     ``Solver.EndToEnd.LinkedPointer.Receipt.bounded,
     ``Solver.EndToEnd.LinkedPointer.batchBounds,
     ``Solver.EndToEnd.LinkedWrites.Store.step,
+    ``Solver.EndToEnd.LinkedWrites.write_frame,
     ``Solver.EndToEnd.LinkedWrites.Action.frame,
     ``Solver.EndToEnd.LinkedWrites.footprint_length,
     ``Solver.EndToEnd.LinkedWrites.execution,
@@ -1467,6 +1481,7 @@ open Lean
     ``Klean.Llvm.Reduced.reduce_exact,
     ``Klean.Llvm.Reduced.Span.mayOnes_sound,
     ``Klean.Llvm.Reduced.Span.population_sound,
+    ``Klean.Llvm.Reduced.Span.trailingZeros_sound,
     ``Klean.Llvm.Reduced.Span.disjoint,
     ``Klean.Llvm.Reduced.Span.sum_sound,
     ``Klean.Llvm.Reduced.Span.quotient_sound,
@@ -1756,6 +1771,8 @@ run_meta do
     ``Solver.EndToEnd.WritePath.returned_prefix,
     ``Solver.EndToEnd.WritePath.returned_buffer,
     ``Solver.EndToEnd.WritePath.copy_return,
+    ``Solver.EndToEnd.PostedReturn.prefix_take,
+    ``Solver.EndToEnd.PostedReturn.execute,
     ``Solver.EndToEnd.WritePath.roundtrip]
   let bad := Klean.badAxiomsOf (← getEnv) cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"

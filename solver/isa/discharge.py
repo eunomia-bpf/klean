@@ -22,7 +22,7 @@ Run after lake build, for example
 """
 import argparse
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import hashlib
 from itertools import zip_longest
 import json
@@ -58,6 +58,7 @@ class Case:
     lengths: tuple[int, ...] = ()
     exact_decode: bool = False
     test_byte: tuple[int, str] | None = None  # mask and flag output (same bytes for Z and NZ)
+    cmpxchg_size: str | None = None
 
 
 class Unsupported(ValueError):
@@ -749,6 +750,29 @@ def test_byte(site):
                 exact_decode=True, test_byte=(mask, cc))
 
 
+def implicit_cmpxchg(site):
+    """The result, indirect destination, accumulator and source must agree."""
+    require(site.get("kind") == "x86LockCmpxchg" and site.get("result"))
+    require(not re.search("x32|ilp32", site["triple"], re.I))
+    flags, clobbers = site["flags"], site["clobbers"]
+    require(len(set(flags)) == len(flags) and set(flags) <= {"sideeffect", "alignstack"})
+    require(len(set(clobbers)) == len(clobbers))
+    require("memory" in clobbers and set(clobbers) <= {"memory", "dirflag", "fpsr", "flags", "cc"})
+    require(site["constraints"].split(",") ==
+            ["={ax}", "=*m", "{ax}", "r"] + ["~{" + c + "}" for c in clobbers])
+    ty = site["signature"]
+    suffix = {"i8": "b", "i16": "w", "i32": "l", "i64": "q"}.get(ty)
+    require(suffix and len(site["operands"]) == 3)
+    address, old, new = site["operands"]
+    require(re.fullmatch(rf"ptr (?:nonnull )?elementtype\({ty}\) [%@][-a-zA-Z$._0-9]+", address))
+    bits = SIZES[suffix]
+    for value in (old, new):
+        m = re.fullmatch(ty + r" (?:%[-a-zA-Z$._0-9]+|(-?[0-9]{1,20}))", value)
+        require(m and (m[1] is None or -(1 << (bits - 1)) <= int(m[1]) < 1 << bits))
+    case = x86(site, f"lock cmpxchg{suffix} $3, $1")
+    return replace(case, cmpxchg_size="d" if suffix == "l" else suffix)
+
+
 def lower(site):
     """Return a canonical instruction or a reason for leaving the site open."""
     if site["callbr"] or site.get("successors"):
@@ -789,6 +813,12 @@ def lower(site):
             return Case(arch, text, ".nop none")
         if re.fullmatch(r"(?i:testb)[ \t]+\$2[ \t]*,[ \t]*\$1", raw.strip(" \t")):
             return test_byte(site)
+        if re.fullmatch(r"lock(?:[ \t]*;[ \t]*|[ \t]+)cmpxchg[ \t]+\$3[ \t]*,[ \t]*\$1",
+                        raw.strip(" \t"), re.I | re.ASCII):
+            try:
+                return implicit_cmpxchg(site)
+            except Unsupported:
+                return "implicit-width"
         if re.match(r"lock\s+cmpxchg16b\s", text):
             return "cmpxchg16b"
         return x86(site, text)
@@ -1267,6 +1297,7 @@ import Klean.Isa
 import Klean.AxiomGate
 import Solver.Certificate.RipLea
 import Solver.Certificate.TestByte
+import Solver.Certificate.LockCmpxchg
 
 open X86
 def dataOf (s : Cpu) := (s.regs, s.mem, s.rip, s.stopped)
@@ -1658,6 +1689,14 @@ def system_transfer(case):
 
 def machine_certificate(case, data, name, theorem):
     """Reuse the local equation, including data-dependent results, at every selected key."""
+    if case.cmpxchg_size:
+        args = f".{case.cmpxchg_size} .rsi .rdi {name}Bytes.length"
+        return f"""
+open Solver.Certificate.LockCmpxchg in
+theorem {theorem} (selectKey : EnvSpec.Asm.Key → Bool) :
+    {name}Instr = instr {args} ∧ Receipt {args} selectKey :=
+  ⟨rfl, replay _ _ _ _ selectKey⟩
+"""
     if case.test_byte:
         mask, cc = case.test_byte
         return f"""
@@ -1924,6 +1963,8 @@ def discharge(sites, work, mc, mapping=None):
         else:
             if case.test_byte:
                 record.update(condition=case.test_byte[1], machine_lemma="Solver.Certificate.TestByte.replay")
+            if case.cmpxchg_size:
+                record["machine_lemma"] = "Solver.Certificate.LockCmpxchg.replay"
             record["effect"] = name + "Effect"
             record["theorem"] = name
             checks.append((name, case, data))

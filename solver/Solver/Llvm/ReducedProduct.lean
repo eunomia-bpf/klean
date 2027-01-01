@@ -2,8 +2,9 @@ import Solver.CallGraph.SccSummary
 import Solver.Llvm.Address
 import Solver.EndToEnd.SSA
 import Solver.EndToEnd.Dispatch
+import Solver.EndToEnd.DefinedStores
 
-/-! Sparse forward replay for defined selectors on the emitted SSA machine.
+/-! Sparse forward replay for defined selectors and stores on the emitted SSA machine.
 A missing edge is bottom. A missing register can be absent or poison.
 Arguments are arbitrary words, even when their declared widths are narrow. -/
 namespace Klean.Llvm.Reduced
@@ -1129,42 +1130,82 @@ private theorem funnel_and (left : Bool) (a b c d : Nat) (n : BitVec w) :
   rw [BitVec.getLsbD_and, funnel_bit _ _ _ _ i hi, funnel_bit _ _ _ _ i hi,
     funnel_bit _ _ _ _ i hi, ← BitVec.and_append, BitVec.getLsbD_and]
 
+private def Span.funnelAt (left : Bool) (a b : Span) (n : BitVec w) : Span :=
+  -- Zero selects a whole operand. Keep even a non-aligned interval intact.
+  if n.toNat % w = 0 then (if left then a else b)
+  else
+    let shift := fun x y => (funnel left (.ofNat w x) (.ofNat w y) n).toNat
+    ⟨shift a.mustOnes b.mustOnes, shift a.mayOnes b.mayOnes⟩
+
+private theorem Span.funnelAt_sound {a b : Span} (left : Bool) (n : BitVec w)
+    (hx : a.has (maskU w x)) (hy : b.has (maskU w y)) :
+    (funnelAt left a b n).has (funnel left (.ofNat w x) (.ofNat w y) n).toNat := by
+  unfold funnelAt
+  split
+  · rename_i zero
+    simp only [funnel, zero, Nat.sub_zero, BitVec.ushiftRight_eq_zero (Nat.le_refl w),
+      BitVec.shiftLeft_eq_zero (Nat.le_refl w)]
+    cases left <;> simp <;> assumption
+  have masked (v : Nat) : BitVec.ofNat w (maskU w v) = BitVec.ofNat w v := by
+    change BitVec.ofNat w (BitVec.ofNat w v).toNat = _
+    rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
+  rw [← masked x, ← masked y]
+  apply Constraint.bounds_sound (c := .bits _ _)
+  constructor
+  · rw [funnel_and, mustOnes_sound hx, mustOnes_sound hy]
+  · rw [funnel_and, mayOnes_sound hx, mayOnes_sound hy]
+
+private def Span.hullThrough (f : Nat → Span) : Nat → Span
+  | 0 => f 0
+  | i + 1 =>
+    let prev := hullThrough f i
+    let next := f (i + 1)
+    ⟨min prev.lo next.lo, max prev.hi next.hi⟩
+
+private theorem Span.hullThrough_sound {f : Nat → Span} {i k : Nat}
+    (le : i ≤ k) (hx : (f i).has x) : (hullThrough f k).has x := by
+  induction k with
+  | zero => simpa [hullThrough, Nat.eq_zero_of_le_zero le] using hx
+  | succ k ih =>
+    rw [hullThrough]
+    rcases Nat.eq_or_lt_of_le le with eq | lt
+    · subst i
+      exact ⟨Nat.le_trans (Nat.min_le_right ..) hx.1, Nat.le_trans hx.2 (Nat.le_max_right ..)⟩
+    · have prev := ih (Nat.le_of_lt_succ lt)
+      exact ⟨Nat.le_trans (Nat.min_le_left ..) prev.1, Nat.le_trans prev.2 (Nat.le_max_left ..)⟩
+
+/-- The first width consecutive counts cover every residue. Reducing the
+offset from the lower bound keeps the representative inside the span. -/
+theorem Span.funnelOffset {count : Span} {n : BitVec w} (h : count.has n.toNat) :
+    ∃ i ≤ min (count.hi - count.lo) (w - 1),
+      (BitVec.ofNat w (count.lo + i)).toNat % w = n.toNat % w := by
+  let i := (n.toNat - count.lo) % w
+  have le : i ≤ n.toNat - count.lo := Nat.mod_le ..
+  have lt := n.isLt
+  obtain ⟨lo, hi⟩ := h
+  refine ⟨i, Nat.le_min.mpr ⟨Nat.le_trans le (Nat.sub_le_sub_right hi _), ?_⟩, ?_⟩
+  · by_cases hw : w = 0
+    · subst w
+      simp only [Nat.pow_zero] at lt
+      omega
+    exact Nat.le_sub_one_of_lt (Nat.mod_lt _ (by omega))
+  · rw [BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show count.lo + i < 2^w by omega)]
+    unfold i
+    rw [Nat.add_mod_mod, Nat.add_sub_of_le lo]
+
 def Span.funnelBounds (left : Bool) (w : Nat) (a b count : Span) : Bound :=
-  if count.lo = count.hi then
-    -- Zero selects a whole operand. Keep even a non-aligned interval intact.
-    if count.lo % w = 0 then some (if left then a else b)
-    else
-      let shift := fun x y => (funnel left (.ofNat w x) (.ofNat w y) (.ofNat w count.lo)).toNat
-      some ⟨shift a.mustOnes b.mustOnes, shift a.mayOnes b.mayOnes⟩
-  else none
+  some (hullThrough (fun i => funnelAt left a b (.ofNat w (count.lo + i)))
+    (min (count.hi - count.lo) (w - 1)))
 
 theorem Span.funnelBounds_sound {a b c : Bound} {z : Nat} (left : Bool) (w : Nat)
     (hx : fit x a) (hy : fit y b) (hz : fit z c) :
     fit (funnel left (.ofNat w x) (.ofNat w y) (.ofNat w z)).toNat
       (funnelBounds left w (clip w a) (clip w b) (clip w c)) := by
-  unfold funnelBounds
-  split
-  · rename_i eq
-    have count := clip_sound hz w
-    have fixed := Nat.le_antisymm count.2 (Nat.le_trans (Nat.le_of_eq eq.symm) count.1)
-    have masked (v : Nat) : BitVec.ofNat w (maskU w v) = BitVec.ofNat w v := by
-      change BitVec.ofNat w (BitVec.ofNat w v).toNat = _
-      rw [BitVec.ofNat_toNat, BitVec.setWidth_eq]
-    have ax := clip_sound hx w
-    have ay := clip_sound hy w
-    rw [eq, ← fixed]
-    split
-    · rename_i zero
-      change (BitVec.ofNat w z).toNat % w = 0 at zero
-      simp only [funnel, zero, Nat.sub_zero, BitVec.ushiftRight_eq_zero (Nat.le_refl w),
-        BitVec.shiftLeft_eq_zero (Nat.le_refl w)]
-      cases left <;> simp <;> assumption
-    rw [masked z, ← masked x, ← masked y]
-    apply Constraint.bounds_sound (c := .bits _ _)
-    constructor
-    · rw [funnel_and, mustOnes_sound ax, mustOnes_sound ay]
-    · rw [funnel_and, mayOnes_sound ax, mayOnes_sound ay]
-  · trivial
+  obtain ⟨i, le, eq⟩ := funnelOffset (n := BitVec.ofNat w z) (clip_sound hz w)
+  apply hullThrough_sound le
+  have h := funnelAt_sound left (BitVec.ofNat w ((clip w c).lo + i)) (clip_sound hx w)
+    (clip_sound hy w)
+  simpa only [funnel, eq] using h
 
 /-- Unsigned minimum and maximum are monotone in both masked operands. -/
 def Span.limit (high : Bool) (a b : Span) : Span :=
@@ -1265,23 +1306,59 @@ theorem Span.signedSat_sound {a b : Bound} (minus : Bool) (w : Nat)
     refine ⟨BitVec.isLt _, mono ?_, mono ?_⟩
     all_goals cases minus <;> simp only [Bool.false_eq_true, ↓reduceIte] <;> omega
 
-/-- Count required and possible ones only within the intrinsic's width.
-The population count need not be monotone between numeric endpoints. -/
+/-- Under bit inclusion, equal populations force equal low words. -/
+theorem population_mono (h : ∀ i ∈ List.range w, x.testBit i → y.testBit i) :
+    (List.range w).countP x.testBit ≤ (List.range w).countP y.testBit ∧
+    ((List.range w).countP x.testBit = (List.range w).countP y.testBit →
+      maskU w x = maskU w y) := by
+  refine ⟨List.countP_mono_left h, ?_⟩
+  intro counts
+  have sub : ((List.range w).filter x.testBit).Sublist ((List.range w).filter y.testBit) := by
+    refine List.sublist_filter_iff.mpr ⟨_, List.filter_sublist (p := x.testBit), ?_⟩
+    symm
+    apply List.filter_eq_self.mpr
+    intro i hi
+    exact h i (List.mem_filter.mp hi).1 (List.mem_filter.mp hi).2
+  simp only [List.countP_eq_length_filter] at counts
+  have eq := sub.eq_of_length counts
+  apply Nat.eq_of_testBit_eq
+  intro i
+  have mem := congrArg (fun l : List Nat => i ∈ l) eq
+  apply Bool.eq_iff_iff.mpr
+  simpa [maskU] using Iff.of_eq mem
+
+/-- Excluding either mask from the numeric interval excludes its count too.
+Numeric endpoint counts alone can miss extrema in the interior. -/
 def Span.population (s : Span) (w : Nat) : Span :=
-  ⟨(List.range w).countP s.mustOnes.testBit, (List.range w).countP s.mayOnes.testBit⟩
+  let must := s.mustOnes
+  let may := s.mayOnes
+  ⟨(List.range w).countP must.testBit + (if maskU w must < s.lo then 1 else 0),
+   (List.range w).countP may.testBit - (if s.hi < maskU w may then 1 else 0)⟩
 
 theorem Span.population_sound {b : Bound} (w : Nat) (hx : fit x b) :
     ((clip w b).population w).has ((List.range w).countP x.testBit) := by
   have masked := clip_sound hx w
-  constructor
-  · apply List.countP_mono_left
+  have lower := population_mono (w := w) (x := (clip w b).mustOnes) (y := x) (by
     intro i hi bit
     have eq := congrArg (fun n : Nat => n.testBit i) (mustOnes_sound masked)
-    simpa [maskU, List.mem_range.mp hi, bit] using eq
-  · apply List.countP_mono_left
+    simpa [maskU, List.mem_range.mp hi, bit] using eq)
+  have upper := population_mono (w := w) (x := x) (y := (clip w b).mayOnes) (by
     intro i hi bit
     have eq := congrArg (fun n : Nat => n.testBit i) (mayOnes_sound masked)
-    simpa [maskU, List.mem_range.mp hi, bit] using eq
+    simpa [maskU, List.mem_range.mp hi, bit] using eq)
+  simp only [Span.has, population]
+  constructor
+  · split
+    · rename_i excluded
+      exact Nat.lt_of_le_of_ne lower.1 fun eq =>
+        Nat.ne_of_lt (Nat.lt_of_lt_of_le excluded masked.1) (lower.2 eq)
+    · exact lower.1
+  · split
+    · rename_i excluded
+      apply Nat.le_sub_one_of_lt
+      exact Nat.lt_of_le_of_ne upper.1 fun eq =>
+        Nat.ne_of_lt (Nat.lt_of_le_of_lt masked.2 excluded) (upper.2 eq)
+    · exact upper.1
 
 /-- Group reversal permutes bit positions, so reverse the required and
 possible ones separately. Numeric endpoints need not give the extrema. -/
@@ -2180,11 +2257,12 @@ structure Plan where
   bits : Nat := 0
   uniform : Option Env := none
   selectors : Bool := true
+  stores : Bool := false
 
 def Row.plan (row : Row) (table : Table) : Plan :=
   -- An empty list requests the parameter invariant at every block.
   let shared := if row.cuts.isEmpty then some (row.fn.params.map fun p => (p.1, none)) else none
-  ⟨row.cuts, table, row.rank, row.post, row.fn.ret.bits, shared, row.selectors⟩
+  ⟨row.cuts, table, row.rank, row.post, row.fn.ret.bits, shared, row.selectors, false⟩
 
 def summary (cs : Plan) (name : String) : Value := do
   let row ← target cs.table name
@@ -2230,10 +2308,15 @@ def exitOK (cs : Plan) (p : String) (e : Env) (g : Option Test) (term : Term) : 
   | .unreachable => true
   | _ => false
 
+def payload (e : Env) : Instr → Bool
+  | .store ty _ v _ => (read e ty.bits v).isSome
+  | _ => true
+
 def replay (cs : Plan) (p : String) (term : Term) (a : State) (g : Option Test) :
     List Stmt → Bool
   | [] => exitOK cs p a.regs g term
-  | st :: rest => replay cs p term (transfer cs a st) (testOf a st) rest
+  | st :: rest => (!cs.stores || payload a.regs st.body) &&
+    replay cs p term (transfer cs a st) (testOf a st) rest
 
 def start (d : Cut) : State := ⟨d.regs, some (.phi d.pred d.regs)⟩
 
@@ -2391,7 +2474,7 @@ private theorem next_sound (resolve : Resolve) (ok : checkPlan fn cs = true)
         | some b => exact jump_sound ok same h.1 hg checkBody move found
   | cons st rest =>
     rw [body, replay] at checkBody
-    have tail := checkBody
+    have tail := (Bool.and_eq_true_iff.mp checkBody).2
     dsimp only
     split
     · rename_i inside
@@ -2602,6 +2685,89 @@ private theorem verifiedPlan (ok : checkPlan fn cs = true)
 theorem verified {cs : Cert} (ok : check fn cs = true) : Dispatch.Verified fn false :=
   verifiedPlan (cs := { cuts := cs }) ok (.inr rfl) rfl
 
+/-- Caller stores are checked independently of selectors. Calls may return
+poison and change all memory, so no return summary or load premise is used. -/
+def storePlan (cuts : Cert) : Plan :=
+  { cuts, selectors := false, stores := true }
+
+private theorem storeSafe {u : Control} (required : cs.stores = true)
+    (h : Inv fn cs u) : DefinedStores.NoPoison u := by
+  cases u with
+  | running f =>
+    obtain ⟨_, a, _, valid, _, checked⟩ := h
+    intro resolve addr width k
+    unfold next
+    cases body : f.block.body with
+    | nil =>
+      dsimp only
+      repeat' first | split | simp [fault]
+    | cons st rest =>
+      rw [body, replay, Bool.and_eq_true] at checked
+      have known := checked.1
+      simp only [required, Bool.not_true, Bool.false_or] at known
+      dsimp only
+      split
+      · split <;> simp [fault]
+      obtain ⟨name, i⟩ := st
+      cases i <;> try simp [fault]
+      case load => split <;> simp
+      case call => split <;> simp
+      case store ty ptr v align _ =>
+        obtain ⟨_, eq⟩ := Option.isSome_iff_exists.mp
+          (show (read a.regs ty.bits v).isSome = true from known)
+        obtain ⟨x, hx, _⟩ := operand valid.1 eq
+        simp only [hx]
+        cases access resolve f.rt ty ptr <;> simp
+  | _ => trivial
+
+private theorem returnStores {cuts : Cert} {s t : Hardware.System p d} {l : Label}
+    (inv : Inv fn (storePlan cuts) (s.cpus c).control)
+    (ret : Dispatch.CallReturn c s l t) :
+    Inv fn (storePlan cuts) (t.cpus c).control := by
+  cases ret with
+  | resume w f name call rest rt pc body outside keeps =>
+    rw [pc] at inv
+    obtain ⟨same, a, _, valid, _, tail⟩ := inv
+    rw [body, replay, Bool.and_eq_true] at tail
+    simp only [setControl, ↓reduceIte]
+    refine ⟨same, transfer (storePlan cuts) a ⟨name, .call call⟩, none,
+      ⟨?_, ?_⟩, trivial, tail.2⟩
+    · intro m
+      cases name with
+      | none => rw [keeps m (by simp)]; exact valid.1 m
+      | some n =>
+        simp only [transfer, outside, Bool.false_eq_true, ↓reduceIte, lookup_put]
+        split
+        · cases callee : call.callee <;>
+            simp [callValue, callee, summary, target, storePlan, satisfies]
+        · rename_i ne
+          rw [keeps m (by simp [Ne.symm ne])]
+          exact valid.1 m
+    · cases name <;> simp [transfer, outside, advance, nextSource, Snapshot]
+
+def StoresVerified (fn : Fn) : Prop :=
+  ∀ (p : Platform) (d : DeviceSpec) (b : Hardware.Binding) (c : CpuId)
+    (s : Hardware.System p d), Dispatch.entry fn (s.cpus c).control →
+    ContractSatisfied (Dispatch.returning p d b c) s (DefinedStores.contract p d b c fn)
+
+theorem verifiedStores {cuts : Cert} (ok : checkPlan fn (storePlan cuts) = true) :
+    StoresVerified fn := by
+  intro p d b c s entry
+  have post : ∀ t, Reachable (Dispatch.returning p d b c) s t →
+      DefinedStores.NoPoison (t.cpus c).control := by
+    intro t reach
+    apply storeSafe (fn := fn) (cs := storePlan cuts) rfl
+    refine Reachable.invariant_induction (M := Dispatch.returning p d b c)
+      (Inv := fun u => Inv fn (storePlan cuts) (u.cpus c).control)
+      (init_sound ok entry) ?_ t reach
+    intro u l v inv step
+    rcases step with hw | ret
+    · exact preserve ok (.inr rfl) inv hw
+    · exact returnStores inv ret
+  obtain ⟨args, r, _, start⟩ := entry
+  exact ⟨⟨args, r, start⟩, fun u _ _ reach _ => DefinedStores.marks (post u reach),
+    post, fun _ _ _ => trivial⟩
+
 /-- A call returns the actual emitted body's result through the 64-bit
 effect interface. Each invocation starts with arbitrary word parameters.
 Neither the rank nor any proposed bound occurs in these transition rules. -/
@@ -2628,7 +2794,8 @@ private theorem arbitrary_sound {rest : List Stmt} (v : Scalar)
     (arbitrary : arbitraryResult st.body = true) :
     Inv fn cs (resume f rest (f.rt.bindResult st.result v)) := by
   obtain ⟨same, a, g, h, _, tail⟩ := inv
-  rw [body, replay] at tail
+  rw [body, replay, Bool.and_eq_true] at tail
+  replace tail := tail.2
   have empty : inferValue a st.body = none ∧ transfer cs a st = advance a st ∧
       (advance a st).source = none ∧ testOf a st = none := by
     obtain ⟨name, i⟩ := st

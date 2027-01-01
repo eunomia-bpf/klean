@@ -10,6 +10,7 @@ import subprocess
 
 import cache
 import reduced_product
+import scc_summary
 from summary import extract
 
 TERMS = {"br", "cbr", "switch", "ret", "unreachable"}
@@ -20,9 +21,7 @@ HEADER = "import Solver.Certificate.LoopBound\n" + reduced_product.HEADER
 
 
 def edges(term):
-    names = [term[k] for k in ("target", "t", "f", "default") if k in term]
-    names.extend(dst for _, dst in term.get("cases", []))
-    return {dst.removeprefix("%") for dst in names}
+    return set(reduced_product.successors(term))
 
 
 def known(words, value):
@@ -83,11 +82,41 @@ def intrinsic(ins):
     return match is not None and (match[1] != "bswap" or int(match[2]) % 16 == 0)
 
 
+def store_definitions(fn):
+    """Keep only word-producing candidates for the store checkers."""
+    ops = BINARY | CAST | {"select", "freeze", "gep"}
+    return [ins for _, _, ins in extract.instructions(fn) if ins.get("result") and
+            (ins["op"] in ops or (intrinsic(ins) and
+                                  reduced_product.TOTAL_INTRINSIC.fullmatch(ins["callee"])))]
+
+
+def store_sources(initial, definitions):
+    """Close over definitions in any block order. These facts are not
+    Dispatch cutpoints. Lean checks every binding of each proposed key."""
+    keys = set(initial)
+    while True:
+        size = len(keys)
+        for ins in definitions:
+            if ins["result"] in keys:
+                continue
+            if ins["op"] == "gep":
+                defined = known(keys, ins["base"]) and all(known(keys, v) for _, v in ins["steps"])
+            elif ins["op"] == "call":
+                # Only word-preserving internal calls enter store_definitions.
+                defined = all(known(keys, arg) for arg in ins["args"])
+            else:
+                defined = produces(keys, ins)
+            if defined:
+                keys.add(ins["result"])
+        if len(keys) == size:
+            return keys
+
+
 def solve(fn, *, loop_visits=0):
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
         return {}
-    graph, pred, lengths = {}, {b: set() for b in blocks}, {}
+    graph, lengths = {}, {}
     ops = Counter()
     stores = []
     for b, body in blocks.items():
@@ -111,8 +140,6 @@ def solve(fn, *, loop_visits=0):
         graph[b] = edges(term)
         if not graph[b] <= blocks.keys():
             return {}
-        for dest in graph[b]:
-            pred[dest].add(b)
         narrow = (term["op"] == "switch" and term["v"].startswith("%")
                   and int(term["ty"][1:]) < 64)
         lengths[b] = len(body) + int(narrow)
@@ -147,25 +174,19 @@ def solve(fn, *, loop_visits=0):
     if not ops["call"] and selectors and (ops["cbr"] or ops["switch"]) and not ops["unreachable"]:
         plans["Dispatch"] = [(b, sorted(v[1:] for v in incoming[b].words))
                              for b in blocks if incoming[b].words]
-    if not ops["call"] and stores and all(known(sources, v) for v in stores):
-        plans["DefinedStores"] = sorted(v[1:] for v in sources)
+    if not ops["call"] and stores:
+        if ops["gep"] and not all(known(sources, v) for v in stores):
+            sources = store_sources(sources, store_definitions(fn))
+        if all(known(sources, v) for v in stores):
+            plans["DefinedStores"] = sorted(v[1:] for v in sources)
     # Scalar calls preserve the write phase. Keep checked arithmetic out of this search.
     if not ops["checked"] and stores and ops["load"] and ordered:
         plans["AccessOrder"] = sorted(b for b in blocks if incoming[b].written)
 
     # Sink-first ranking. Never extrapolate a bound through an unranked cycle.
-    remaining = {b: len(graph[b]) for b in blocks}
-    pending = deque(b for b in blocks if not remaining[b])
-    cost = {}
-    while pending:
-        b = pending.popleft()
-        cost[b] = lengths[b] + max((cost[t] for t in graph[b]), default=0)
-        for source in pred[b]:
-            remaining[source] -= 1
-            if not remaining[source]:
-                pending.append(source)
-    if len(cost) == len(blocks):
-        plans["StepBound"] = ([(b, cost[b] - lengths[b]) for b in blocks if graph[b]], cost["entry"])
+    cfg = [(b, lengths[b], graph[b]) for b in blocks]
+    if bound := scc_summary.rank_blocks(cfg, [], {}):
+        plans["StepBound"] = bound
     elif loop_visits:
         plans["StepBound"] = {"visits": loop_visits}
     return plans

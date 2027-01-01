@@ -1,4 +1,4 @@
-"""Untrusted invariant search for defined branch and switch selectors.
+"""Untrusted invariant search for defined selectors and store payloads.
 
 Each cutpoint is an incoming CFG edge. Absence from the edge map means
 unreachable, absence from the register map means possibly poison. The
@@ -294,21 +294,25 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                 hi, lo, count = (read(env, arg, width) for arg in ins["args"])
                 if hi is None or lo is None or count is None:
                     return None
-                count = count.clip(width)
-                if count.lo != count.hi:
-                    return WORD
-                hi, lo = hi.clip(width), lo.clip(width)
-                n = count.lo % width
-                if not n:
-                    return hi if intrinsic[1] == "fshl" else lo
-                offset = width - n if intrinsic[1] == "fshl" else n
-
-                def window(a, b):
-                    return ((a << width | b) >> offset) & ((1 << width) - 1)
-
+                hi, lo, count = hi.clip(width), lo.clip(width), count.clip(width)
+                left = intrinsic[1] == "fshl"
                 va, vb = hi.varying_bits(), lo.varying_bits()
-                return Span(window(hi.lo & ~va, lo.lo & ~vb),
-                            window(hi.lo | va, lo.lo | vb))
+                must = ((hi.lo & ~va) << width) | (lo.lo & ~vb)
+                may = ((hi.lo | va) << width) | (lo.lo | vb)
+                mask = (1 << width) - 1
+
+                def window(amount):
+                    n = amount % width
+                    if not n:
+                        return hi if left else lo
+                    offset = width - n if left else n
+                    return Span((must >> offset) & mask, (may >> offset) & mask)
+
+                # Every further count repeats a window from the first period.
+                result = window(count.lo)
+                for amount in range(count.lo + 1, min(count.hi + 1, count.lo + width)):
+                    result = hull(result, window(amount))
+                return result
             if intrinsic[1] in ("ctpop", "bitreverse", "bswap"):
                 if len(ins["args"]) != 1:
                     return None
@@ -319,7 +323,9 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
                 varying = a.varying_bits()
                 must, may = a.lo & ~varying, a.lo | varying
                 if intrinsic[1] == "ctpop":
-                    return Span(must.bit_count(), may.bit_count())
+                    # Only the masks themselves can attain the extreme counts.
+                    return Span(must.bit_count() + (must < a.lo),
+                                may.bit_count() - (a.hi < may))
                 if intrinsic[1] == "bswap" and width % 16:
                     return None
 
@@ -474,12 +480,22 @@ def guard_bounds(test, selector, env):
     return (reg, low, high) if pred[1:] in ("lt", "le") else (reg, high, low)
 
 
-def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
+def store_value(ins):
+    """Accept only scalar operands that survive lowering to an actual store."""
+    match = re.fullmatch(r"store (?:volatile )?(?:i[1-9]\d*|ptr) ([-%@\w.$]+), ptr .*", ins["raw"])
+    if match and "Val.undef" not in extract.emit_insn(ins):
+        return match[1]
+    return ""
+
+
+def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None, stores=False):
     env = snapshot.copy()
     # A checked pair lives outside the scalar environment, only through
     # consecutive projections in this block. Raw extracts emit Instr.extram.
     pair = None
     for ins in body[:-1]:
+        if stores and ins["op"] == "store" and read(env, store_value(ins), 64) is None:
+            return None
         name = ins.get("result")
         value = None
         if ins["op"] == "extractvalue" and "idx" in ins:
@@ -517,7 +533,7 @@ def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None):
     return edges
 
 
-def live_inputs(blocks):
+def live_inputs(blocks, *, stores=False):
     """Propagate uses to definitions. Phi alternatives read the old snapshot."""
     live = {label: set() for label in blocks}
     defs = {label: set() for label in blocks}
@@ -529,6 +545,8 @@ def live_inputs(blocks):
                                         TOTAL_INTRINSIC.fullmatch(ins["callee"] or "") or
                                         ZERO_COUNT.fullmatch(ins["callee"] or "")):
                 uses.extend(ins["args"])
+            if stores and ins["op"] == "store":
+                uses.append(store_value(ins))
             if ins["op"] == "select":
                 uses.extend((ins["t"], ins["f"]))
             uses.extend(v for _, v in ins.get("steps", []))
@@ -571,7 +589,7 @@ def join(a, b, thresholds=()):
     return merged
 
 
-def infer(fn, calls=None, results=None, *, selectors=True):
+def infer(fn, calls=None, results=None, *, selectors=True, stores=False):
     calls = calls or {}
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
@@ -596,7 +614,7 @@ def infer(fn, calls=None, results=None, *, selectors=True):
                     k = int(value)
                     thresholds.update((max(0, k-1), k, k+1))
     thresholds = sorted(thresholds)
-    live = live_inputs(blocks)
+    live = live_inputs(blocks, stores=stores)
     index = {l: i for i, l in enumerate(blocks)}
     start = ("", "entry")
     initial = {n: WORD for n in fn["pnames"] if n in live["entry"]}
@@ -641,9 +659,39 @@ def infer(fn, calls=None, results=None, *, selectors=True):
     returns = (int(extract.iw(fn["ret"])), results) if results is not None else None
     for (pred, label), env in cuts.items():
         if transfer(blocks[label], pred, fn.get("entry_slot"), env, calls,
-                    check=selectors, returns=returns) is None:
+                    check=selectors, returns=returns, stores=stores) is None:
             return None
     return cuts
+
+
+def store_plan(fn):
+    """No facts about returned words, including indirect calls and loads."""
+    if not any(i["op"] == "store" for _, _, i in extract.instructions(fn)):
+        return None
+    for _, _, ins in extract.instructions(fn):
+        if ("site" in ins or "call_ranges" in ins or
+                (ins["op"] == "call" and (ins.get("callee") or "").startswith("llvm.")
+                 and "checked" not in ins and not TOTAL_INTRINSIC.fullmatch(ins["callee"])
+                 and not ZERO_COUNT.fullmatch(ins["callee"]))):
+            return None
+    cuts = infer(fn, selectors=False, stores=True)
+    if cuts is None:
+        return None
+    return dict(cuts=certificate(cuts))
+
+
+def store_report(total, count):
+    return dict(property="no poison shared store requests by the caller, excluding callee writes",
+                unit="emitted SSA function with matching argument count",
+                machine="Solver.EndToEnd.Dispatch.returning",
+                theorem="Klean.Llvm.Reduced.verifiedStores",
+                tiers=dict(Extracted=total, LocallyCertified=count,
+                           ConditionallyMachineVerified=count, ClosedForProperty=count))
+
+
+def store_theorem(index, name, plan):
+    return (f"theorem cert_{index} : Klean.Llvm.Reduced.StoresVerified {name} :=\n"
+            f"  Klean.Llvm.Reduced.verifiedStores (cuts := {plan['cuts']}) (by decide +kernel)\n")
 
 
 def bound(s):
@@ -709,26 +757,15 @@ def inventory(files):
         units[str(path)] = sha256(data).hexdigest()
         text = data.decode()
         parsed = list(extract.iter_functions(text))
+        returns_twice = re.search(r"\breturns_twice\b", text) is not None
         rows.extend(scc_summary.scan_functions(str(path), text, parsed, set(), {}))
         for fn in parsed:
             fn["file"] = str(path)
+            fn["returns_twice"] = returns_twice
             del fn["body"], fn["header"]
         functions.extend(parsed)
     scc_summary.resolve(rows, {}, set())
-    bindings, graph = [], {}
-    for i, row in enumerate(rows):
-        names = {}
-        for site in row["sites"]:
-            if site["indirect"]:
-                continue
-            name = site["operand"][1:]
-            targets = site["targets"]
-            dst = targets[0] if len(targets) == 1 else None
-            # A name in an effect request carries no site index. Every
-            # occurrence must agree on the definition and scalar ABI.
-            names[name] = dst if names.get(name, dst) == dst else None
-        bindings.append(names)
-        graph[i] = sorted({j for j in names.values() if j is not None})
+    bindings, graph = scc_summary.result_bindings(rows)
     return units, functions, bindings, graph
 
 
@@ -861,16 +898,19 @@ def theorem(index, functions, proposals, ranks):
 
 def solve(files, shard_size, report_path, output):
     pending, rows = [], []
+    stores = checked = 0
 
     def flush():
+        nonlocal checked
         if not pending:
             return
         code = HEADER + "".join(pending)
         cache.run_lean(code, len(pending), cache.MEMORY_MIB)
+        checked += len(pending)
         if output:
             directory = Path(output)
             directory.mkdir(parents=True, exist_ok=True)
-            (directory / f"Cutpoints{len(rows)}.lean").write_text(
+            (directory / f"Cutpoints{checked}.lean").write_text(
                 cache.AUDIT_IMPORT + code + cache.AUDIT.format(len(pending)))
         pending.clear()
 
@@ -879,6 +919,18 @@ def solve(files, shard_size, report_path, output):
     for i, fn in enumerate(functions):
         row = dict(file=fn["file"], name=fn["name"], status="no selector")
         rows.append(row)
+        if not fn["returns_twice"] and (plan := store_plan(fn)):
+            definition = declaration(fn)
+            if "Instr.extram " not in definition:
+                ns = f"Store{i}"
+                name = f"{ns}.fn_{extract.lean_symbol(fn['name'])}"
+                code = f"namespace {ns}\n{definition}end {ns}\n" + store_theorem(len(pending), name, plan)
+                pending.append(code)
+                row["stores"] = dict(ssa_sha256=sha256(definition.encode()).hexdigest(),
+                                     certificate_sha256=sha256(code.encode()).hexdigest(), residual=[])
+                stores += 1
+                if len(pending) == shard_size:
+                    flush()
         if not any(ins["op"] in ("cbr", "switch") for _, _, ins in extract.instructions(fn)):
             continue
         selected = dispatch(i, functions, bindings, posts, plans)
@@ -899,7 +951,8 @@ def solve(files, shard_size, report_path, output):
     tiers = dict(Extracted=len(rows), LocallyCertified=count,
                  ConditionallyMachineVerified=count, ClosedForProperty=count)
     report = dict(property="defined branch and switch selectors", unit="emitted SSA function",
-                  theorem="Klean.Llvm.Reduced.compose", tiers=tiers, ir_sha256=units, functions=rows)
+                  theorem="Klean.Llvm.Reduced.compose", tiers=tiers, ir_sha256=units, functions=rows,
+                  defined_stores=store_report(len(rows), stores))
     if report_path:
         Path(report_path).write_text(json.dumps(report, indent=1))
     print(json.dumps(tiers))

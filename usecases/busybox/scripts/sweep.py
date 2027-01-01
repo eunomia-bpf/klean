@@ -217,6 +217,7 @@ def summary(report):
         "SCC StepBound": llvm["scc"]["step_bound"]["after"],
         **llvm["cutpoints"],
         "ReducedProduct": llvm["reduced_product"]["tiers"],
+        "Caller store payloads": llvm["reduced_product"]["defined_stores"]["tiers"],
         "Function relocation to executable definition": report["function_relocations"]["tiers"],
         "Linked pushes": elf["tiers"],
         "Linked stack through return": elf["frame"]["through_return"],
@@ -229,8 +230,12 @@ def summary(report):
     }
     if fetch := report["function_relocations"].get("code_fetch"):
         properties["Provider code fetch through installed function slots"] = fetch["tiers"]
+    if memory := report["function_relocations"].get("memory_preservation"):
+        properties["Joint load layout preserved outside import slots"] = memory["tiers"]
     if joint := report["dispatch_table"].get("installed_fetch"):
         properties["Dispatch slots in the same memory as installed imports"] = joint["tiers"]
+    if stages := report["function_relocations"].get("partial_fetch"):
+        properties["Function slots at every installation boundary"] = stages["tiers"]
     tiers = ("Extracted", "LocallyCertified", "ConditionallyMachineVerified", "ClosedForProperty")
     print("Property", *tiers, sep="\t")
     for prop, values in properties.items():

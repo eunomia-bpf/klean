@@ -36,6 +36,7 @@ import sys
 import tempfile
 
 import indirect_targets as indirect
+import object_frame
 import summary
 from cache import fingerprint
 from summary import digest, extract
@@ -75,7 +76,9 @@ def ssa_body(fn, layout, edges):
         scaled = dict(ins, steps=[steps[1]], stride_bytes=shape["size_bits"] // 8)
         if not offset:
             return [scaled]
-        tmp = "%table." + ins["result"][1:]
+        # A quote in the middle of an unquoted name truncates its use.
+        name = ins["result"][1:]
+        tmp = "%table." + (extract.lean_symbol(name) if name.startswith('"') else name)
         while tmp in names:
             tmp += "."
         names.add(tmp)
@@ -95,7 +98,7 @@ def ssa_body(fn, layout, edges):
         term = block[-1]
         extra = term["op"] == "switch" and term["v"].startswith("%") and int(term["ty"][1:]) < 64
         cfg.append((label, len(block) + int(extra), sorted(edges(term))))
-    return definition, cfg
+    return (definition, cfg), fn
 
 
 def tarjan(graph):
@@ -195,10 +198,14 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
                 imports.append(site)
         if internal:
             row["direct"] = sorted(set(row["direct"]) | {"result"})
-        row.update(sites=imports, scalar_sites=internal, body=ssa_body(fn, layout, forward.edges))
+        body, lowered = ssa_body(fn, layout, forward.edges) or (None, None)
+        row.update(sites=imports, scalar_sites=internal, body=body,
+                   callback_scope=bool(re.match(r"define (internal|private|hidden) ", fn["header"])))
 
-        if memory and row["body"]:
-            row["memory"] = memory_input(fn, row)
+        if memory and body:
+            # Imports use original instruction indices. A split table GEP
+            # needs both bindings from the function given to the emitter.
+            row["memory"] = memory_input(fn, row, lowered)
 
     yield from scan_functions(unit, text, extract.iter_functions(text), owned, rules, ambiguous,
                               prepare=prepare, table_imports=table_imports)
@@ -286,7 +293,9 @@ def resolve(rows, rules, frames, *, symbols=None):
                 sources = set()
                 aliases = set()
                 for ref in proposal.initial | proposal.updates:
-                    if isinstance(ref, indirect.ImportedTarget):
+                    if isinstance(ref, indirect.CallbackTarget):
+                        unit, name = ref.unit, ref.name
+                    elif isinstance(ref, indirect.ImportedTarget):
                         unit, name = ref.unit, ref.name
                         sources.add((unit, ref.table, ref.module))
                     else:
@@ -327,6 +336,7 @@ def resolve(rows, rules, frames, *, symbols=None):
                             any(("calls", n) in rules for _, n, _ in aliases)):
                         row["direct"] = sorted(set(row["direct"]) | {"resource"})
                     continue
+            site.pop("callback_inputs", None)
             site["targets"] = []
             # Narrowing creates an ExternalsBound premise at this exact
             # implementation and instruction. No contract is discharged here.
@@ -392,17 +402,15 @@ class MemoryInput:
     returns: list
 
 
-def memory_input(fn, row):
+def memory_input(fn, row, lowered):
     """Retain the order of accesses and imports, including across joins."""
     import forward
-    from reduced_product import TOTAL_INTRINSIC
 
     if "Val.undef" in row["body"][0]:
         return None
     sites = {(s["block"], s["index"]): n for n, s in enumerate(row["sites"])}
     events, direct, stores, returns = {}, set(), [], []
-    definitions, results = [], {}
-    scalar_ops = forward.BINARY | forward.CAST | {"select", "freeze"}
+    results = {}
     for b, (label, block) in enumerate(fn["blocks"]):
         events[label] = []
         for i, ins in enumerate(block):
@@ -418,9 +426,7 @@ def memory_input(fn, row):
                     results[sites[b, i]] = ins["result"]
             elif ins["op"] == "ret" and ins["v"] is not None:
                 returns.append(ins["v"])
-            elif ins.get("result") and (ins["op"] in scalar_ops or
-                    (forward.intrinsic(ins) and TOTAL_INTRINSIC.fullmatch(ins["callee"]))):
-                definitions.append(ins)
+    definitions = forward.store_definitions(lowered)
     leaves = forward.solve(fn) if not sites and "store" in direct else {}
     params = {v for v in fn["pnames"] if v.startswith("%")}
     return MemoryInput(events, direct, all(forward.known(set(), v) for v in stores), leaves,
@@ -444,21 +450,7 @@ def payload_group(rows, members, inputs, checked, footprint):
                 if all(j in words or (j in checked and checked[j]["word_candidate"])
                        for j in rows[i]["sites"][n]["targets"]):
                     keys.add(name)
-            # Definitions need not be in dominance order in the input.
-            while True:
-                size = len(keys)
-                for ins in facts.definitions:
-                    if ins["result"] in keys:
-                        continue
-                    if ins["op"] == "call":
-                        # Only word-preserving internal calls enter definitions.
-                        defined = all(forward.known(keys, arg) for arg in ins["args"])
-                    else:
-                        defined = forward.produces(keys, ins)
-                    if defined:
-                        keys.add(ins["result"])
-                if len(keys) == size:
-                    break
+            keys = forward.store_sources(keys, facts.definitions)
             if not all(forward.known(keys, v) for v in facts.stores):
                 return {}
             group[i] = dict(marked=[], sources=sorted(v[1:] for v in keys), footprint=sorted(footprint),
@@ -1080,12 +1072,18 @@ def render(rows):
             raise ValueError("unknown cached effect")
         return "[" + ", ".join("." + name for name in names) + "]"
 
+    callbacks = []
+
     def call(site):
         if not site["targets"]:
             flags = [str(e in site["fallback"]).lower() for e in ("write", "resource")]
             return ".unknown " + " ".join(flags)
         if not site["indirect"]:
             return f'singletonSite {site["abi"]} {site["targets"][0]}'
+        if "callback_inputs" in site:
+            name = f"callback{len(callbacks)}"
+            callbacks.append(object_frame.render(site, name))
+            return f'.known {site["abi"]} {name}'
         return (f'.known {site["abi"]} ⟨{site["initial"]}, {site["updates"]}, '
                 f'{site["targets"]}⟩')
 
@@ -1116,12 +1114,13 @@ def render(rows):
 
     graph, proof = split(0, len(rows))
     return "\n".join(["""import Solver.CallGraph.Budget
+import Solver.CallGraph.ObjectFrame
 import Solver.AxiomGate
 open Solver.CallGraph
 set_option maxRecDepth 100000
 set_option maxHeartbeats 0
 def singletonSite (abi j : Nat) : Site := .known abi ⟨[j], [], [j]⟩
-""", *parts, f"def graph : Graph := {graph}", *proofs,
+""", *callbacks, *parts, f"def graph : Graph := {graph}", *proofs,
         f"theorem graphOK : check graph = true := {proof}",
         "theorem replay : Verified graph := verified graphOK", """
 run_meta do
@@ -1303,6 +1302,9 @@ def main():
     rows = [r for unit, path, text in loaded
             for r in scan(unit, path, set(args.owned), rules, ambiguous, text, memory=args.memory,
                           table_imports=imports[unit])]
+    object_frame.propose(rows, {unit: text for unit, _, text in loaded})
+    for row in rows:
+        del row["callback_scope"]
     del loaded, imports
     if not rows:
         ap.error("no definitions in input")
@@ -1316,7 +1318,8 @@ def main():
         graph = resolve(rows, rules, set(args.require_frame), symbols=symbols)
     except ValueError as err:
         ap.error(str(err))
-    sources = [__file__, forward.__file__, indirect.__file__, summary.__file__, extract.__file__, summary.flow.__file__,
+    sources = [__file__, forward.__file__, indirect.__file__, object_frame.__file__,
+               summary.__file__, extract.__file__, summary.flow.__file__,
                ROOT / "lean-toolchain", ROOT / "lake-manifest.json",
                ROOT / "solver/Solver/Machine/Relocation.lean",
                ROOT / "solver/Solver/EndToEnd/ReadOnly.lean",
@@ -1325,6 +1328,8 @@ def main():
                ROOT / "solver/Solver/EndToEnd/AccessOrder.lean",
                ROOT / "solver/Solver/Certificate/Cutpoint.lean",
                ROOT / "solver/Solver/EndToEnd/SSA.lean",
+               ROOT / "solver/Solver/Llvm/Private.lean",
+               ROOT / "solver/Solver/Llvm/Memory.lean",
                ROOT / "solver/Solver/Llvm/Effect.lean",
                ROOT / "solver/Solver/Llvm/Semantics.lean",
                *sorted((ROOT / "solver/Solver/Core").glob("*.lean")),
@@ -1365,6 +1370,7 @@ def main():
                  recursive=sum(c["recursive"] for c in components),
                  resolved_indirect=sum(bool(s["targets"]) and s["indirect"]
                                        for r in rows for s in r["sites"]),
+                 callback_sites=sum("callback_inputs" in s for r in rows for s in r["sites"]),
                  scalar_sites=sum(len(r["scalar_sites"]) for r in rows),
                  open_sites=sum(not s["targets"] for r in rows for s in r["sites"]),
                  frames={e: sum(e not in r["effects"] for r in rows) for e in ("resource", "write")},

@@ -76,7 +76,7 @@ example : lookup limitSlot limitPc 5 [255, 255, 255, 255, 252, 255, 255, 255, 5,
     some (2^64 - 1) := by decide +kernel
 example : lookup limitSlot limitPc 5 [255, 255, 255, 255, 253, 255, 255, 255, 5, 0, 0, 0] =
     none := by decide +kernel
--- The same displacement stays in range from a low slot, so the accept
--- boundary concerns the absolute target rather than the encoding.
+-- The largest positive displacement also stays in range from a low slot, so
+-- the accept boundary concerns the absolute target rather than the encoding.
 example : lookup 100 100 5 [0, 0, 0, 0, 254, 255, 255, 127, 5, 0, 0, 0] =
     some 2147483750 := by decide +kernel

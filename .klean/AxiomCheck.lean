@@ -137,6 +137,7 @@ import Solver.EndToEnd.PostedRetry
 import Solver.EndToEnd.PostedRetryReturn
 import Solver.EndToEnd.PostedRoundtrip
 import Solver.EndToEnd.RetryReplay
+import Solver.EndToEnd.RetryBoundary
 import Solver.EndToEnd.RetrySteps
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
@@ -1837,6 +1838,9 @@ run_meta do
     ``Solver.EndToEnd.PostedRetryReturn.execute,
     ``Solver.EndToEnd.RetryReplay.match_drained,
     ``Solver.EndToEnd.RetryReplay.execute,
+    ``Solver.EndToEnd.RetryBoundary.retry_eq,
+    ``Solver.EndToEnd.RetryBoundary.check_iff,
+    ``Solver.EndToEnd.RetryBoundary.execute,
     ``Solver.EndToEnd.RetryReplay.feed_steps,
     ``Solver.EndToEnd.RetryReplay.queue_at_cut,
     ``Solver.EndToEnd.RetryReplay.prefix_steps,

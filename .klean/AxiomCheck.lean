@@ -60,6 +60,7 @@ import Solver.EndToEnd.ReadOnly
 import Solver.EndToEnd.AsmReadOnly
 import Solver.EndToEnd.StepBound
 import Solver.EndToEnd.DefinedStores
+import Solver.EndToEnd.LoadFrame
 import Solver.EndToEnd.AccessOrder
 import Solver.EndToEnd.PrivateSlot
 import Solver.EndToEnd.Flow
@@ -620,6 +621,19 @@ open Lean
     ``Solver.EndToEnd.StepBound.returningErasure,
     ``Solver.EndToEnd.StepBound.verifiedReturning,
     ``Solver.EndToEnd.StepBound.VerifiedReturning.bound,
+    ``Solver.EndToEnd.DefinedStores.verifiedReturning,
+    ``Solver.EndToEnd.Dispatch.literalPhi,
+    ``Solver.EndToEnd.Dispatch.verifiedSlice,
+    ``Solver.EndToEnd.Dispatch.verifiedReturningSlice,
+    ``Solver.EndToEnd.LoadFrame.privateStore,
+    ``Solver.EndToEnd.LoadFrame.slotForward,
+    ``Solver.EndToEnd.LoadFrame.image,
+    ``Solver.EndToEnd.LoadFrame.ramStore,
+    ``Solver.EndToEnd.LoadFrame.ramFrame,
+    ``Solver.EndToEnd.LoadFrame.step,
+    ``Solver.EndToEnd.LoadFrame.selectors,
+    ``Solver.EndToEnd.LoadFrame.returningSelectors,
+    ``Solver.EndToEnd.LoadFrame.stores,
     ``Solver.EndToEnd.DefinedStores.gepIndices,
     ``Solver.EndToEnd.DefinedStores.internalClean,
     ``Solver.EndToEnd.DefinedStores.verified,

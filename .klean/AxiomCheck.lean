@@ -120,6 +120,7 @@ import Solver.ThirdParty
 import Solver.Binary
 import Solver.Binary.Import
 import Solver.Binary.Move
+import Solver.Binary.Restore
 import Solver.Certificate.FlowOwnership
 import Solver.Certificate.RipLea
 import Solver.Llvm.Symbolic.Call
@@ -1429,6 +1430,10 @@ open Lean
     ``Solver.Binary.Transfer.Forward.linkedCopy,
     ``Solver.Binary.Transfer.Move.execute,
     ``Solver.Binary.Transfer.Move.linked,
+    ``Solver.Binary.Restore.adjust,
+    ``Solver.Binary.Restore.restore,
+    ``Solver.Binary.Restore.execute,
+    ``Solver.Binary.Restore.linked,
     ``Solver.Binary.Stub.Move.correct,
     ``Solver.Binary.Stub.enters,
     ``Solver.Binary.Stub.trap_frame,

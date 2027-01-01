@@ -2,6 +2,7 @@ import Solver.Core
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
+import Solver.Machine.Memory.Progress
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.AxiomGate

@@ -9,6 +9,7 @@ import Solver.Certificate.Publication
 import Solver.Machine.Interrupt
 import Solver.Machine.Memory
 import Solver.Machine.Memory.Ownership
+import Solver.Machine.Memory.Progress
 import Solver.Lifecycle.Machine
 import Solver.EndToEnd
 import Solver.EndToEnd.Refinement
@@ -1136,7 +1137,14 @@ open Lean
     ``Klean.Llvm.Symbolic.Call.Discharges.result,
     ``Klean.Llvm.Symbolic.Call.composition,
     ``Klean.Llvm.Symbolic.Call.Wp.machine,
-    ``Klean.Llvm.Symbolic.Call.composition_machine]
+    ``Klean.Llvm.Symbolic.Call.composition_machine,
+    ``Solver.Core.Run.reachable,
+    ``Solver.Core.Run.eventually_takes,
+    ``Solver.Core.Run.leadsTo_ranked,
+    ``Solver.Core.Run.LeadsTo.trans,
+    ``Solver.Machine.Memory.step_buffer,
+    ``Solver.Machine.Memory.eventually_commits,
+    ``Solver.Machine.Memory.eventually_empty]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} generic solver statements)"

@@ -957,6 +957,62 @@ fence nor an IRQ nor a completion on a different device counts as a wait. -/
 def checkDmaDrained (d : DeviceId) (tr : Trace) : Bool :=
   tr.countP (DMA.submitted d) == tr.countP (DMA.completed d)
 
+/-- Device-wide projection. Submission labels omit the transaction ID.
+The concrete TransferStep still checks the identity at completion. -/
+inductive TransferAction where
+  | submit
+  | complete
+  deriving DecidableEq
+
+def transferAction (d : DeviceId) (l : Label) : Option TransferAction :=
+  if DMA.submitted d l then some .submit
+  else if DMA.completed d l then some .complete else none
+
+/-- Reject an unmatched completion even if a later submission would
+make the final counts agree. -/
+def checkTransfers : Nat → List TransferAction → Bool
+  | n, [] => n == 0
+  | n, .submit :: xs => checkTransfers (n+1) xs
+  | 0, .complete :: _ => false
+  | n+1, .complete :: xs => checkTransfers n xs
+
+theorem checkTransfers_sound {d : DeviceId} {tr : Trace} {xs : List TransferAction}
+    (ok : checkTransfers 0 xs = true) (binding : tr.filterMap (transferAction d) = xs) :
+    checkDmaDrained d tr = true := by
+  have balance (n : Nat) (ys : List TransferAction) (h : checkTransfers n ys = true) :
+      n + ys.countP (· == .submit) = ys.countP (· == .complete) := by
+    induction ys generalizing n with
+    | nil => simpa [checkTransfers] using h
+    | cons x ys ih =>
+      cases x with
+      | submit =>
+        have := ih (n+1) h
+        simp
+        omega
+      | complete =>
+        cases n with
+        | zero => contradiction
+        | succ n =>
+          have := ih n h
+          simp
+          omega
+  have eq := balance 0 xs ok
+  rw [← binding, Nat.zero_add, List.countP_filterMap, List.countP_filterMap] at eq
+  have sub : (fun l => ((transferAction d l).map (· == .submit)).getD false) =
+      DMA.submitted d := by
+    funext l
+    unfold transferAction
+    cases h : DMA.submitted d l <;> cases DMA.completed d l <;> rfl
+  have done : (fun l => ((transferAction d l).map (· == .complete)).getD false) =
+      DMA.completed d := by
+    funext l
+    cases l with
+    | tau => rfl
+    | vis e =>
+      cases e <;> first | rfl | (simp [transferAction, DMA.submitted, DMA.completed]; split <;> simp_all)
+  rw [sub, done] at eq
+  exact beq_iff_eq.mpr eq
+
 def TransferFrame {Q : Platform} (M : MachineSemantics Q)
     (pending : MachineState Q → List Transfer) : Prop :=
   ∀ s l t, M.step s l t → TransferStep (pending s) l (pending t)

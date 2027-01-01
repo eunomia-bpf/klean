@@ -263,37 +263,89 @@ def debt (v : Nat) (n : Nat) : Label → Nat
 def Quiescent (q : Controller) (v : Nat) : Prop :=
   (∀ d, q.pending d v = false) ∧ ∀ c, v ∉ q.inService c
 
+/-- Projection for one vector. Delivery identifies a CPU but hides which
+device's pending bit was consumed. -/
+inductive Signal where
+  | raise (source : DeviceId)
+  | deliver (cpu : CpuId)
+  | resume (cpu : CpuId)
+
+def signal (v : Nat) : Label → Option Signal
+  | .vis (.irqRaise d w) => if w = v then some (.raise d) else none
+  | .vis (.irqDeliver c w) => if w = v then some (.deliver c) else none
+  | .vis (.irqReturn c w) => if w = v then some (.resume c) else none
+  | _ => none
+
+structure Census where
+  pending : Nat
+  known : List DeviceId
+  active : List CpuId
+
+/-- Repeated raises from a known pending source coalesce. Forget source
+identity on delivery, retaining an upper bound on the remaining bits.
+A raise during service can create another request, even on a UP machine. -/
+def advance (q : Census) : Signal → Option Census
+  | .raise d => some (if d ∈ q.known then q else
+      { q with pending := q.pending + 1, known := d :: q.known })
+  | .deliver c => if q.pending = 0 ∨ c ∈ q.active then none else
+      some ⟨q.pending - 1, [], c :: q.active⟩
+  | .resume c => if c ∈ q.active then some { q with active := q.active.erase c } else none
+
+def checkSignals (xs : List Signal) : Bool :=
+  match xs.foldlM advance ⟨0, [], []⟩ with
+  | some ⟨0, _, []⟩ => true
+  | _ => false
+
 def checkQuiet (v : Nat) (tr : Trace) : Bool :=
-  tr.foldl (debt v) 0 == 0
+  checkSignals (tr.filterMap (signal v))
 
-/-- The delivery label omits the source. Witnesses for pending sources
-and active CPUs are needed only in the proof, never in the trace. -/
-private def Bound (q : Controller) (v n : Nat) : Prop :=
-  ∃ src cpu : List Nat, src.length + cpu.length ≤ n ∧
-    (∀ d, q.pending d v = true → d ∈ src) ∧
-    (∀ c, v ∈ q.inService c → c ∈ cpu)
+private def Bound (q : Controller) (v : Nat) (b : Census) : Prop :=
+  (∃ src : List DeviceId, src.length ≤ b.pending ∧
+    ∀ d, q.pending d v = true → d ∈ src) ∧
+  (∀ d ∈ b.known, q.pending d v = true) ∧
+  ∀ c, v ∈ q.inService c → c ∈ b.active
 
-private theorem bound_step {l : Label} {n : Nat} (h : Step p s l t)
-    (nested : Nested s.irq) (bound : Bound s.irq v n) : Bound t.irq v (debt v n l) := by
-  obtain ⟨src, cpu, size, pending, active⟩ := bound
+private theorem bound_step {l : Label} {b next : Census} (h : Step p s l t)
+    (nested : Nested s.irq) (bound : Bound s.irq v b)
+    (ok : ((signal v l).map (advance b)).getD (some b) = some next) :
+    Bound t.irq v next := by
+  obtain ⟨⟨src, size, pending⟩, known, active⟩ := bound
   cases h with
   | raise d w =>
     by_cases eq : w = v
-    · refine ⟨d :: src, cpu, by simp [debt, eq]; omega, ?_, active⟩
-      intro j hj
-      simp [Controller.raise] at hj
-      grind
-    · refine ⟨src, cpu, by simpa [debt, eq] using size, ?_, active⟩
-      intro j hj
-      exact pending j (by simpa [Controller.raise, Ne.symm eq] using hj)
+    · subst w
+      simp [signal, advance] at ok
+      subst next
+      split
+      · rename_i mem
+        refine ⟨⟨src, size, ?_⟩, ?_, active⟩
+        · intro j hj
+          simp [Controller.raise] at hj
+          rcases hj with rfl | h
+          · exact pending _ (known _ mem)
+          · exact pending _ h
+        · intro j hj
+          simp [Controller.raise, known j hj]
+      · refine ⟨⟨d :: src, by simpa using size, ?_⟩, ?_, active⟩
+        · intro j hj
+          simp [Controller.raise] at hj
+          exact List.mem_cons.mpr (hj.imp_right (pending j))
+        · intro j hj
+          rcases List.mem_cons.mp hj with rfl | h
+          · simp [Controller.raise]
+          · simp [Controller.raise, known j h]
+    · simp [signal, eq] at ok
+      subst next
+      simpa [Bound, Controller.raise, Ne.symm eq] using
+        (show Bound s.irq v b from ⟨⟨src, size, pending⟩, known, active⟩)
   | @deliverIRQ c d w hd =>
     by_cases eq : w = v
     · subst w
+      simp [signal, advance] at ok
+      obtain ⟨_, rfl⟩ := ok
       have mem := pending d hd.2.2.2.1.1
-      refine ⟨src.erase d, c :: cpu, ?_, ?_, ?_⟩
-      · have := List.length_pos_of_mem mem
-        simp [debt, List.length_erase_of_mem mem]
-        omega
+      refine ⟨⟨src.erase d, ?_, ?_⟩, by simp, ?_⟩
+      · simpa [List.length_erase_of_mem mem] using Nat.sub_le_sub_right size 1
       · intro j hj
         by_cases e : j = d
         · simp [deliver, e] at hj
@@ -302,28 +354,30 @@ private theorem bound_step {l : Label} {n : Nat} (h : Step p s l t)
         by_cases e : j = c
         · simp [e]
         · exact List.mem_cons_of_mem _ (active j (by simpa [deliver, switch, e] using hj))
-    · refine ⟨src, cpu, size, ?_, ?_⟩
-      · intro j hj
-        exact pending j (by simpa [deliver, Ne.symm eq] using hj)
+    · simp [signal, eq] at ok
+      subst next
+      refine ⟨⟨src, size, ?_⟩, ?_, ?_⟩
+      · simpa [deliver, Ne.symm eq] using pending
+      · simpa [deliver, Ne.symm eq] using known
       · intro j hj
         apply active
         by_cases e : j = c <;> simpa [deliver, switch, e, Ne.symm eq] using hj
   | returnIRQ c w rest _ top =>
     by_cases eq : w = v
     · subst w
-      have mem := active c (by simp [top])
-      refine ⟨src, cpu.erase c, ?_, pending, ?_⟩
-      · have := List.length_pos_of_mem mem
-        simp [debt, List.length_erase_of_mem mem]
-        omega
-      · intro j hj
-        by_cases e : j = c
-        · subst j
-          have ord := nested c
-          rw [top] at ord
-          exact (Nat.lt_irrefl _ ((List.pairwise_cons.mp ord).1 v (by simpa [switch] using hj))).elim
-        · exact (List.mem_erase_of_ne e).mpr (active j (by simpa [switch, e] using hj))
-    · refine ⟨src, cpu, by simpa [debt, eq] using size, pending, ?_⟩
+      simp [signal, advance] at ok
+      obtain ⟨_, rfl⟩ := ok
+      refine ⟨⟨src, size, pending⟩, known, ?_⟩
+      intro j hj
+      by_cases e : j = c
+      · subst j
+        have ord := nested c
+        rw [top] at ord
+        exact (Nat.lt_irrefl _ ((List.pairwise_cons.mp ord).1 v (by simpa [switch] using hj))).elim
+      · exact (List.mem_erase_of_ne e).mpr (active j (by simpa [switch, e] using hj))
+    · simp [signal, eq] at ok
+      subst next
+      refine ⟨⟨src, size, pending⟩, known, ?_⟩
       intro j hj
       apply active
       by_cases e : j = c
@@ -382,36 +436,48 @@ theorem matched_return {M : MachineSemantics (platform P)} (frame : Frame p M)
 theorem checkQuiet_sound {M : MachineSemantics (platform P)} (frame : Frame p M)
     {tr : Trace} (run : Steps M s tr t) (ordered : Nested s.irq)
     (initial : Quiescent s.irq v) (ok : checkQuiet v tr = true) : Quiescent t.irq v := by
-  have aux (n : Nat) (h : Bound s.irq v n) : Bound t.irq v (tr.foldl (debt v) n) := by
+  have aux (b last : Census) (h : Bound s.irq v b)
+      (replay : (tr.filterMap (signal v)).foldlM advance b = some last) :
+      Bound t.irq v last := by
     clear initial ok
-    induction run generalizing n with
-    | refl => exact h
-    | @step a b _ l _ first _ ih =>
-      rcases frame a l b first with ⟨u, irq, same⟩ | ⟨hp, hs, ho, other⟩
-      · apply ih
-        · rw [same]
-          exact nested_step irq ordered
-        · rw [same]
-          exact bound_step irq ordered h
-      · have eq : debt v n l = n := by
+    induction run generalizing b with
+    | refl => simp at replay; exact replay ▸ h
+    | @step a u _ l _ first _ ih =>
+      rcases frame a l u first with ⟨w, irq, same⟩ | ⟨hp, hs, ho, other⟩
+      · have order : Nested u.irq := same.symm ▸ nested_step irq ordered
+        cases he : signal v l with
+        | none =>
+          apply ih order b _ (by simpa [he] using replay)
+          rw [same]
+          exact bound_step irq ordered h (by rw [he]; rfl)
+        | some e =>
+          cases ha : advance b e with
+          | none => simp [he, List.foldlM_cons, ha] at replay
+          | some next =>
+            apply ih order next _ (by simpa [he, List.foldlM_cons, ha] using replay)
+            rw [same]
+            exact bound_step irq ordered h (by rw [he]; exact ha)
+      · have eq : signal v l = none := by
           cases l with
           | tau => rfl
           | vis e =>
             have := other e rfl
             cases e <;> first | rfl | exact (this rfl).elim
-        simp only [List.foldl_cons, eq]
-        apply ih
+        apply ih _ b _ (by simpa [eq] using replay)
         · unfold Nested
           rw [hs, ho]
           exact ordered
         · unfold Bound
           rw [hp, hs]
           exact h
-  have last := aux 0 ⟨[], [], by simp [initial.1, initial.2]⟩
-  rw [show tr.foldl (debt v) 0 = 0 from beq_iff_eq.mp ok] at last
-  obtain ⟨src, cpu, size, hp, ha⟩ := last
-  simp at size
-  simp [Quiescent, size.1, size.2] at hp ha ⊢
-  exact ⟨hp, ha⟩
+  unfold checkQuiet checkSignals at ok
+  split at ok
+  · rename_i known replay
+    obtain ⟨⟨src, size, hp⟩, _, ha⟩ := aux _ _
+      ⟨⟨[], by simp [initial.1]⟩, by simp, by simp [initial.2]⟩ replay
+    simp at size
+    simp [Quiescent, size] at hp ha ⊢
+    exact ⟨hp, ha⟩
+  · contradiction
 
 end Solver.Machine.Interrupt

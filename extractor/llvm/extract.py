@@ -632,8 +632,7 @@ def parse_one_insn(text, triple=""):
         while True:
             m = re.match(r"^(nsw|nuw|exact|disjoint)\s+", rest)
             if m:
-                if m.group(1) != "disjoint":
-                    fl[m.group(1)] = True
+                fl[m.group(1)] = True
                 rest = rest[m.end():]
             else:
                 break
@@ -649,6 +648,9 @@ def parse_one_insn(text, triple=""):
     if kw in ("zext", "sext", "trunc", "bitcast", "inttoptr", "ptrtoint", "addrspacecast", "sitofp", "uitofp", "fptosi", "fptoui"):
         rest = s[len(kw):].strip()
         flags = {}
+        if kw == "zext" and (mf := re.match(r"^nneg\s+", rest)):
+            flags["nneg"] = True
+            rest = rest[mf.end():]
         if kw == "trunc":
             while mf := re.match(r"^(nsw|nuw)\s+", rest):
                 flags[mf.group(1)] = True
@@ -1508,7 +1510,7 @@ def canon_insn(ins, norm):
         return f"switch {ins['ty']} {ins['v']} {ins['default']} [{cs}]"
     if op in ("binop", "add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "sdiv", "urem", "srem"):
         fl = ins.get("flags", {})
-        fs = "".join(k for k in ("nsw", "nuw", "exact") if fl.get(k))
+        fs = "".join(k for k in ("nsw", "nuw", "exact", "disjoint") if fl.get(k))
         return f"{ins['result']} = {op} {fs} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
     if op == "icmp":
         return f"{ins['result']} = icmp {ins['pred']} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
@@ -1527,7 +1529,7 @@ def canon_insn(ins, norm):
     if op == "callbr":
         return f"{ins['result']} = callbr {ins.get('callee')} -> {ins['t']} {ins.get('other')}"
     if op in ("zext", "sext", "trunc", "bitcast", "inttoptr", "ptrtoint", "addrspacecast"):
-        fs = "".join(k + " " for k in ("nsw", "nuw") if ins.get("flags", {}).get(k))
+        fs = "".join(k + " " for k in ("nsw", "nuw", "nneg") if ins.get("flags", {}).get(k))
         return f"{ins['result']} = {op} {fs}{ins.get('from')}->{ins.get('to')} {norm(ins.get('v'))}"
     if op == "freeze":
         return f"{ins['result']} = freeze {ins['ty']} {norm(ins.get('v'))}"
@@ -1654,7 +1656,8 @@ def emit_insn(ins, entry_slot=None):
         w = iw(ins.get("ty"), 32)
         f = (f"{{ nsw := {str(fl.get('nsw', False)).lower()}, "
              f"nuw := {str(fl.get('nuw', False)).lower()}, "
-             f"exact := {str(fl.get('exact', False)).lower()} }}")
+             f"exact := {str(fl.get('exact', False)).lower()}"
+             + (", disjoint := true" if fl.get("disjoint") else "") + " }")
         body = f"Instr.binop (BinOp.{op}) {f} {w} {lean_val(ins.get('lhs'), w)} {lean_val(ins.get('rhs'), w)}"
     elif op == "icmp":
         w = iw(ins.get("ty"), 32)
@@ -1665,6 +1668,8 @@ def emit_insn(ins, entry_slot=None):
     elif op in ("zext", "sext", "trunc"):
         body = (f"Instr.{op} {iw(ins.get('from'), 32)} {iw(ins.get('to'), 32)} "
                 f"{lean_val(ins.get('v'), iw(ins.get('from'), 32))}")
+        if op == "zext" and ins.get("flags", {}).get("nneg"):
+            body += " true"
         if op == "trunc" and ins.get("flags"):
             flags = ", ".join(f"{k} := true" for k in ("nsw", "nuw") if ins["flags"].get(k))
             body += f" {{ {flags} }}"

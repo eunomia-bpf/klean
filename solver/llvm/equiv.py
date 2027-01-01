@@ -16,7 +16,8 @@ proof to mixed traces. With --retirement-pack, replay the supplied projection
 for every byte in a physical region and check handler exit across CPUs.
 With vectors in that pack, also check pending interrupts and physical
 DMA pins across devices at the same cut. Implementation and trace binding
-remain explicit premises.
+remain explicit premises. Set snapshot_vectors in [equiv] to check that
+the region stays stable from each selected delivery until its matching return.
 An optional [equiv.quiescence] table checks controller, transfer and posted
 I/O projections through the same free under an explicit trace binding.
 An optional [publication] section binds exact call operands in a paired
@@ -405,6 +406,24 @@ def handoff_certificate(spec, pairs, before, index):
     return code, 5
 
 
+def snapshot_certificate(selected, region, simulation, retirement_index):
+    """Reuse the exact projected trace and reclamation proof from this replay."""
+    if "vectors" not in region:
+        raise ValueError("snapshot_vectors requires vectors in the retirement pack")
+    if not isinstance(selected, list) or not selected:
+        raise ValueError("snapshot_vectors must be a nonempty list")
+    selected = [retirement.natural(v) for v in selected]
+    if len(set(selected)) != len(selected):
+        raise ValueError("duplicate snapshot vector")
+    profile = "." + region["profile"]
+    if "cpu" in region:
+        profile = f"({profile} {region['cpu']})"
+    return (f"theorem cert_{retirement_index + 1} : SnapshotRefinement pairedBodies {profile} "
+            f"⟨{region['base']}, {region['size']}⟩ {region['vectors']} {selected} retirementPrefix :=\n"
+            f"  snapshot_refinement cert_{simulation} cert_{retirement_index} "
+            "(by decide +kernel) (by decide +kernel) (by decide +kernel)\n")
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("old", type=Path)
@@ -422,9 +441,12 @@ def main(argv=None):
         io_specs = {key: spec.pop(key) for key in ("publication", "reception") if key in spec}
         config = spec.get("equiv")
         if (set(spec) != {"equiv"} or not isinstance(config, dict) or
-                set(config) - {"pairs", "flow_pack", "protocol_pack", "posted_io", "quiescence"} or
+                set(config) - {"pairs", "flow_pack", "protocol_pack", "posted_io", "quiescence",
+                               "snapshot_vectors"} or
                 not isinstance(config.get("flow_pack"), str) or not config["flow_pack"]):
             raise ValueError("expected [equiv] with pairs and a flow_pack path")
+        if "snapshot_vectors" in config and not args.retirement_pack:
+            raise ValueError("snapshot_vectors requires --retirement-pack")
         pairs = [[args.fn, args.fn]] if args.fn else config.get("pairs")
         if not isinstance(pairs, list) or not pairs or any(
                 not isinstance(p, list) or len(p) != 2 or
@@ -478,6 +500,11 @@ def main(argv=None):
         if args.retirement_pack:
             extra, region = retirement.certificate(args.retirement_pack, simulation, count)
             code += extra
+            if "snapshot_vectors" in config:
+                code += snapshot_certificate(config["snapshot_vectors"], region, simulation, count)
+                region["snapshot_vectors"] = config["snapshot_vectors"]
+                region["snapshot_property"] = "stable-from-delivery-until-matching-return"
+                count += 1
             count += 1
         if "quiescence" in config:
             code += quiescence_certificate(config["quiescence"], count, simulation)
@@ -505,6 +532,8 @@ def main(argv=None):
         report["obligations"].extend(["initially empty handler stacks and region queues",
                                       "projected prefix binding through free and controller steps",
                                       "physical range bound to the same allocation generation"])
+        if "snapshot_vectors" in region:
+            report["obligations"].append("device contract and matching handler loads in the same execution")
         if "vectors" in region:
             report["obligations"].extend(["initially clear selected vectors and empty DMA ledger",
                                           "all raises, submissions and completions in the same prefix",

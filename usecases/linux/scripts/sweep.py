@@ -331,25 +331,8 @@ def check_snapshot(work, original, extract):
                 atomic_loads=counts["load atomic"], atomic_stores=counts["store atomic"])
 
 
-def transaction(src, build, work, pack):
-    """Only include a fresh replay. The extra unit is outside the build counts."""
-    out = work / "driver"
-    subprocess.run([executable, Path(__file__).with_name("driver.py"),
-                    "--source-dir", src, "--build-dir", build, "--work-dir", out,
-                    "--pack", pack], check=True)
-    record = json.loads((out / "paths.json").read_text())
-    if (any(digest(Path(path)) != value for path, value in record["inputs"].items())
-            or record["replay_sha256"] != digest(out / "Replay.lean")
-            or record["lock_ir_sha256"] != digest(out / "lock.ll")
-            or any(digest(out / f"{key}.ll") != run["ir_sha256"]
-                   for key, run in record["runs"].items())):
-        raise ValueError("transaction artifacts changed during replay")
-    return record
-
-
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--driver-pack", type=Path, help="also replay a separate driver transaction")
     ap.add_argument("--build-dir", required=True, type=Path)
     ap.add_argument("--source-dir", required=True, type=Path)
     ap.add_argument("--work-dir", required=True, type=Path)
@@ -390,7 +373,6 @@ def main():
     framed, frame_report = frames.replay(work, build, pack, extract, args.lock)
     if graph_digest != digest(work / "graph.jsonl"):
         raise ValueError("Flow graph changed during machine replay")
-    driver = transaction(src, build, work, args.driver_pack.resolve()) if args.driver_pack else None
     asm = json.loads((work / "asm.json").read_text())
     if revision != subprocess.check_output(["git", "-C", src, "rev-parse", "HEAD"], text=True).strip():
         raise ValueError("source revision changed during replay")
@@ -419,8 +401,6 @@ def main():
     report["ir"] = check_snapshot(work, original, extract)
     check_partitions(report)
     check_locked(report, extract)
-    if driver is not None:
-        report["transaction"] = driver
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report["tiers"]))
 

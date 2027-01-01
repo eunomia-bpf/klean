@@ -1444,7 +1444,15 @@ run_meta do
     ``Solver.Resource.run_prefix_le,
     ``Solver.Resource.sound,
     ``Solver.Resource.verified,
-    ``Solver.Resource.counter_valid]
+    ``Solver.Resource.counter_valid,
+    ``Solver.Resource.Shared.Steps.trans,
+    ``Solver.Resource.Shared.Split.safe,
+    ``Solver.Resource.Shared.Split.step,
+    ``Solver.Resource.Shared.reachable_split,
+    ``Solver.Resource.Shared.sound_shared,
+    ``Solver.Resource.Shared.view_update,
+    ``Solver.Resource.Shared.owned_step,
+    ``Solver.Resource.Shared.verified]
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} counter summary statements)"

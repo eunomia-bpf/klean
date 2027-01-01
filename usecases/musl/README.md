@@ -143,7 +143,7 @@ Aliases do not count as additional definitions.
 | Step bound | 1,843 | 225 | 225 | 225 |
 | Defined shared stores | 1,843 | 42 | 42 | 18 |
 | No read after write | 1,843 | 30 | 30 | 30 |
-| Inline assembly sites | 914 | 157 | 34 | 0 |
+| Inline assembly sites (Ubuntu Clang 19.1.7 replay) | 914 | 661 | 34 | 0 |
 | Fixed buffer bounds | 4 | 4 | 0 | 0 |
 
 Rows overlap. Each SSA property is checked against the emitted function on
@@ -168,12 +168,13 @@ and block-effect contracts. Frame proofs retain binary binding. The pack
 tracks resource classes, so this does not establish lock object identity.
 
 Of the inline sites, 5 empty memory clobbers have no instruction theorem.
-All 914 lack binary binding. The 757 unresolved sites split into 504
-`MissingPrivilegeSemantics`, 252 `IsaContractDebt` and 1
-`ControlFlowLiftingDebt`, with zero interrupt or device cases. The syscall
-pack identifies the assumed register interface. All 504 syscall sites use
-a fixed accumulator input (`{ax}`) where the current checker requires a
-tied input (`0`). Matching the pack supplies no proof of the syscall.
+All 914 lack binary binding. Replaying the 914 sites with fixed
+accumulator support leaves 252 `IsaContractDebt` and 1 `ControlFlowLiftingDebt`.
+The 504 syscall sites use seven input layouts and one instruction encoding.
+The syscall pack identifies the assumed register interface. Separate Lean
+certificates check the number operand against each layout and prove the
+entry event under the register binding, fetch and enablement premises.
+Exception delivery, the handler and the return path remain external.
 
 ## SSA coverage gaps
 

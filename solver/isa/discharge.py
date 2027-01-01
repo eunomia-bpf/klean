@@ -512,8 +512,17 @@ def debug_case(site, body):
     return Case("x86_64", f"movq %rcx, %dr{write[1]}", f"(.write .dr{write[1]})", kind="writeDR")
 
 
+def syscall_number(site):
+    """One i64 accumulator input, either tied to output zero or fixed to RAX."""
+    fields = site["constraints"].split(",")
+    inputs = fields[1:1 + len(site["operands"])]
+    slots = [i for i, c in enumerate(inputs) if c in ("0", "{ax}", "{rax}")]
+    require(fields[0] in ("={ax}", "={rax}") and len(slots) == 1)
+    return slots[0]
+
+
 def syscall_case(site):
-    """One tied accumulator, distinct fixed-register arguments and explicit clobbers."""
+    """Distinct fixed-register arguments and explicit architectural clobbers."""
     clobbers = site["clobbers"]
     require({"rcx", "r11"} <= set(clobbers) <=
             {"rcx", "r11", "memory", "cc", "dirflag", "fpsr", "flags"})
@@ -522,12 +531,15 @@ def syscall_case(site):
     args = site["operands"]
     fields = site["constraints"].split(",")
     inputs = fields[1:1 + len(args)]
-    require(fields[0] in ("={ax}", "={rax}") and inputs.count("0") == 1)
+    number = syscall_number(site)
     require(fields[1 + len(args):] == ["~{" + c + "}" for c in clobbers])
     regs = set()
-    for constraint, value in zip(inputs, args, strict=True):
-        if constraint == "0":
+    for i, (constraint, value) in enumerate(zip(inputs, args, strict=True)):
+        if i == number:
             require(value.startswith("i64 "))
+            if constraint != "0":
+                # For the new fixed inputs, accept only integer literals or SSA names.
+                require(re.fullmatch(r"i64 (?:-?[0-9]+|%[-a-zA-Z$._0-9]+)", value))
         else:
             reg = re.fullmatch(r"\{(?:r?(bx|dx|si|di|bp)|(r(?:8|9|10|1[2-5])))\}", constraint)
             require(reg and re.fullmatch(r"(?:i(?:8|16|32|64)|ptr) .+", value))
@@ -975,7 +987,7 @@ def project(site, reason):
         if special.kind == "syscall":
             edge.update(requires="EFER.SCE", register_binding="external", handler="external",
                         return_path="external", continuation=site["index"] + 1,
-                        number_operand=site["constraints"].split(",").index("0") - 1)
+                        number_operand=syscall_number(site))
         if special.kind in ("invlpgb", "tlbsync"):
             edge.update(privilege="ring0", feature="INVLPGB", access="external")
             if special.kind == "invlpgb":
@@ -1552,7 +1564,23 @@ theorem {name} (source function block : String) (index : Nat) (triple : String)
 """
 
 
-def check_shard(entries, path, direct=(), barriers=()):
+def syscall_shape(site):
+    """The ordered constraints and operand types used by the entry proof."""
+    output, *fields = site["constraints"].split(",")
+    return output, tuple((fields[i], v.split()[0]) for i, v in enumerate(site["operands"]))
+
+
+def syscall_certificate(shape, slot, instruction, name):
+    output, inputs = shape
+    args = ", ".join(f"({json.dumps(c)}, {json.dumps(t)})" for c, t in inputs)
+    return f"""
+open Solver.Isa.Syscall in
+theorem {name} : Numbered ⟨{json.dumps(output)}, [{args}]⟩ {slot} Direction.enter.bytes :=
+  numbered {instruction}Effect (by decide +kernel)
+"""
+
+
+def check_shard(entries, path, direct=(), barriers=(), syscalls=()):
     names = [name for name, _, _ in entries]
     names += [name + "Effect" for name, _, _ in entries]
     source = "import Solver.EndToEnd.Instruction\n" + PRELUDE
@@ -1561,6 +1589,10 @@ def check_shard(entries, path, direct=(), barriers=()):
         source += barrier_certificate(shape, name)
     for name, case, data in entries:
         source += certificate(case, data, name)
+        if case.kind == "syscall":
+            for (shape, slot), proof in syscalls:
+                names.append(proof)
+                source += syscall_certificate(shape, slot, name, proof)
         if name in direct:
             names.append(name + "Machine")
             source += machine_certificate(case, data, name, name + "Machine")
@@ -1588,6 +1620,7 @@ def discharge(sites, work, mc, mapping=None):
     counts, prefix = Counter(), Counter()
     reasons, cases, uses = Counter(), {}, Counter()
     direct, barriers, barrier_uses = Counter(), {}, Counter()
+    syscalls = {}
     targets, x86_groups = Counter(), Counter()
     functions, residual = set(), set()
     callees, hardware, debt = Counter(), Counter(), Counter()
@@ -1620,6 +1653,9 @@ def discharge(sites, work, mc, mapping=None):
             for ops, edge in paths:
                 ids = [cases.setdefault(op, f"insn{len(cases)}") for op in ops]
                 names.update(ids)
+                if edge.get("platform") == "syscall":
+                    key = syscall_shape(site), edge["number_operand"]
+                    edge["number_certificate"] = syscalls.setdefault(key, f"syscallInput{len(syscalls)}")
                 cfg.append(dict(edge, instructions=ids))
                 if "callee" in edge:
                     callees[edge["callee"]] += 1
@@ -1734,7 +1770,7 @@ def discharge(sites, work, mc, mapping=None):
             checks.append((name, case, data))
         evidence[name] = record
     for i in range(0, len(checks), 32):
-        check_shard(checks[i:i+32], work / f"Asm{i//32}.lean", direct)
+        check_shard(checks[i:i+32], work / f"Asm{i//32}.lean", direct, syscalls=syscalls.items())
     shapes = list(barriers.items())
     for i in range(0, len(shapes), 32):
         check_shard([], work / f"Barrier{i//32}.lean", barriers=shapes[i:i+32])

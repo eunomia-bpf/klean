@@ -138,9 +138,13 @@ def main():
             assert sum(prop["gaps"].values()) == len(gaps)
         asm = result["assembly"]
         assert asm["sites"] == asm["MissingBinaryBinding"] == 2
-        assert asm["contracts"]["syscall"].total() == 1
-        assert not asm["contracts"]["syscall"]["interface_mismatch"]
-        assert asm["tiers"]["LocallyCertified"] >= 1
+        assert asm["contracts"]["syscall"] == {"x86System": 1}
+        syscall, = (edge for row in rows(work / "asm-index.jsonl") for edge in row.get("cfg", [])
+                    if edge.get("platform") == "syscall")
+        assert syscall["number_operand"] == 0 and syscall["number_certificate"]
+        assert syscall["register_binding"] == syscall["handler"] == syscall["return_path"] == "external"
+        assert asm["tiers"]["LocallyCertified"] == 2
+        assert asm["tiers"]["ConditionallyMachineVerified"] == 1
         assert asm["tiers"]["ClosedForProperty"] == 0
         print("musl smoke passed")
 

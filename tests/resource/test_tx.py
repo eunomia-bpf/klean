@@ -77,11 +77,46 @@ UNITS = {
 }
 
 
+ALIAS_UNITS = {
+    # A public alias, an alias chain, and a local alias to a local definition.
+    "e.ll": straight("lock", INC) + straight("unlock", DEC)
+            + "@lock_alias = alias void (i1, i64), ptr @lock\n"
+            + "@lock_alias2 = alias void (i1, i64), ptr @lock_alias\n"
+            + "define internal void @held(i1 %c, i64 %v) {\n" + INC + "  ret void\n}\n"
+            + "@held_alias = internal alias void (i1, i64), ptr @held\n"
+            + "define internal void @priv(i1 %c, i64 %v) {\n" + INC + "  ret void\n}\n"
+            + "@shared = internal alias void (i1, i64), ptr @priv\n"
+            + "@loop1 = alias void (i1, i64), ptr @loop2\n"
+            + "@loop2 = alias void (i1, i64), ptr @loop1\n"
+            + "@dangling = alias void (i1, i64), ptr @missing\n"
+            + "@data_alias = alias i64, ptr @__preempt_count\n"
+            + straight("via_public_alias", call("lock_alias"))
+            + straight("via_chain", call("lock_alias2"))
+            + straight("via_internal_alias", call("held_alias"))
+            + straight("via_local_shared", call("shared"))
+            + straight("via_loop", call("loop1"))
+            + straight("via_dangling", call("dangling"))
+            + straight("via_data", call("data_alias")),
+    # The public definition of a name a local alias in another unit shadows,
+    # and a weak alias of the same name as a public definition.
+    "f.ll": straight("shared", DEC)
+            + straight("mixed", DEC)
+            + "@mixed = weak alias void (i1, i64), ptr @lock\n"
+            + straight("via_public_shared", call("shared"))
+            + straight("via_mixed", call("mixed")),
+    # A public alias to a name with several public definitions.
+    "g.ll": "@either_alias = alias void (i1, i64), ptr @either\n"
+            + straight("via_either_alias", call("either_alias")),
+    "h.ll": straight("either", INC),
+    "i.ll": straight("either"),
+}
+
+
 class ResourceTest(unittest.TestCase):
-    def run_tool(self, *extra):
+    def run_tool(self, *extra, units=None):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)
-            for name, body in UNITS.items():
+            for name, body in (UNITS if units is None else units).items():
                 (tmp / name).write_text(HEAD + body)
             done = subprocess.run(
                 [sys.executable, ROOT / "solver/flow/resource_tx.py", "--work-dir", tmp,
@@ -106,6 +141,27 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(report["stats"]["unsummarized"], {
             "unmodeled counter update": 14, "callee without summary": 2, "unbounded height": 1,
             "no fixed point": 1})
+
+    def test_aliases(self):
+        code, report = self.run_tool("--propose-only", units=ALIAS_UNITS)
+        self.assertEqual(code, 0)
+        found = {f["name"]: (f["req"], f["peak"], f["deltas"], f["assumed_callees"])
+                 for f in report["functions"]}
+        # A public alias, an alias chain and local aliases carry the aliasee.
+        self.assertEqual(found["via_public_alias"], (0, 1, [1], False))
+        self.assertEqual(found["via_chain"], (0, 1, [1], False))
+        self.assertEqual(found["via_internal_alias"], (0, 1, [1], False))
+        self.assertEqual(found["via_local_shared"], (0, 1, [1], False))
+        # A local alias in one unit does not bind a public definition elsewhere.
+        self.assertEqual(found["via_public_shared"], (1, 0, [-1], False))
+        # Weak alias plus public definition of one name allows each candidate.
+        self.assertEqual(found["via_mixed"], (1, 1, [-1, 1], False))
+        # A public alias to a name with several definitions allows each.
+        self.assertEqual(found["via_either_alias"], (0, 1, [0, 1], False))
+        # Cycles, dangling and non-function aliases stay assumed.
+        for name in ("via_loop", "via_dangling", "via_data"):
+            self.assertEqual(found[name], (0, 0, [0], True), name)
+        self.assertEqual(report["stats"]["unsummarized"], {})
 
     def test_root_underflow(self):
         code, report = self.run_tool("--root", "unlock", "--propose-only")

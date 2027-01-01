@@ -187,8 +187,34 @@ def scan(unit, path, rules, resource, flags=0):
         yield row
 
 
-def resolve(rows):
-    """Local linkage wins. Otherwise require a unique public definition."""
+ALIAS_RE = re.compile(rf"^@({extract.SYMBOL})\s*=\s*([^\n]*?)\b(alias|ifunc)\s+[^,]*\([^)]*\),\s*ptr\s+@({extract.SYMBOL})(?:\s*,.*)?$")
+
+
+def aliases_of(text):
+    """Function aliases in one translation unit: name to (aliasee, is_local).
+
+    Only a pointer to a function qualifies, so an alias to data leaves no
+    entry. An `external` alias is a declaration whose aliasee is bound in
+    another unit, so it is left out and calls to it stay assumed.
+    """
+    found = {}
+    for line in text.splitlines():
+        if (m := ALIAS_RE.match(line)) and m[3] == "alias":
+            tokens = set(re.findall(r"[A-Za-z_][A-Za-z0-9_]*", m[2]))
+            if tokens & {"external", "available_externally"}:
+                continue
+            found[m[1]] = (m[4], bool(tokens & {"internal", "private"}))
+    return found
+
+
+def resolve(rows, aliases=None):
+    """Local linkage wins. Otherwise require a unique public definition.
+
+    A call through a function alias carries the aliasee's summary. A local
+    alias binds in its own unit only; a public alias may bind to any public
+    definition of its final aliasee. A name with both public definitions and
+    public aliases allows every candidate, as for functions today.
+    """
     local, public = {}, defaultdict(list)
     for i, row in enumerate(rows):
         key = row["unit"], row["name"]
@@ -197,6 +223,29 @@ def resolve(rows):
         local[key] = i
         if not row["local"]:
             public[row["name"]].append(i)
+    aliases = aliases or {}
+
+    def resolve_alias(unit, name, seen=()):
+        """Rows an alias in one unit may bind to, or None if not an alias."""
+        if (unit, name) in seen or (unit, name) not in aliases:
+            return [] if (unit, name) in seen else None
+        target = aliases[(unit, name)][0]
+        if (unit, target) in aliases:
+            return resolve_alias(unit, target, seen + ((unit, name),))
+        if (unit, target) in local and rows[local[(unit, target)]]["local"]:
+            return [local[(unit, target)]]
+        return sorted(set(public.get(target, [])))
+
+    def resolve_call(unit, callee):
+        """Rows a call may reach, or an empty list if it is assumed."""
+        if (unit, callee) in aliases and aliases[(unit, callee)][1]:
+            return resolve_alias(unit, callee) or []
+        found = set(public.get(callee, []))
+        for (u, name), (_, is_local) in aliases.items():
+            if name == callee and not is_local:
+                found.update(resolve_alias(u, name) or [])
+        return sorted(found)
+
     graph, choices = {}, {}
     for i, row in enumerate(rows[:]):
         edges = set()
@@ -206,20 +255,18 @@ def resolve(rows):
                 if kind != "call":
                     acts.append((kind, callee))
                     continue
-                j = local.get((row["unit"], callee))
-                if j is None:
-                    found = public.get(callee, [])
-                    if not found:
-                        row["open"] = True
-                        continue
-                    j = found[0]
-                    if len(found) > 1:
-                        # Which definition is linked is unknown. Allow each of them.
-                        if callee not in choices:
-                            choices[callee] = len(rows)
-                            rows.append(choice(callee, found))
-                            graph[choices[callee]] = sorted(found)
-                        j = choices[callee]
+                found = resolve_call(row["unit"], callee)
+                if not found:
+                    row["open"] = True
+                    continue
+                j = found[0]
+                if len(found) > 1:
+                    # Which definition is linked is unknown. Allow each of them.
+                    if callee not in choices:
+                        choices[callee] = len(rows)
+                        rows.append(choice(callee, found))
+                        graph[choices[callee]] = sorted(found)
+                    j = choices[callee]
                 acts.append(("call", j))
                 edges.add(j)
             block["acts"] = acts
@@ -372,8 +419,12 @@ run_meta do
 
 
 def analyze(paths, rules, resource, limit, flags=0):
-    rows = [r for unit, path in paths for r in scan(unit, path, rules, resource, flags)]
-    graph = resolve(rows)
+    rows, aliases = [], {}
+    for unit, path in paths:
+        rows += list(scan(unit, path, rules, resource, flags))
+        aliases.update({(unit, name): value
+                        for name, value in aliases_of(path.read_text()).items()})
+    graph = resolve(rows, aliases)
     infer(rows, graph, limit)
     keys = {}
     for i, row in enumerate(rows):

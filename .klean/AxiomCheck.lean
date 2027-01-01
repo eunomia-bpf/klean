@@ -1421,6 +1421,7 @@ open Lean
     ``Solver.EndToEnd.LinkedPointer.Receipt.bounded,
     ``Solver.EndToEnd.LinkedPointer.batchBounds,
     ``Solver.EndToEnd.LinkedWrites.Store.step,
+    ``Solver.EndToEnd.LinkedWrites.write_frame,
     ``Solver.EndToEnd.LinkedWrites.Action.frame,
     ``Solver.EndToEnd.LinkedWrites.footprint_length,
     ``Solver.EndToEnd.LinkedWrites.execution,

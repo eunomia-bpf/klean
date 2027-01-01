@@ -30,8 +30,8 @@ def check_bounds():
                     bound = result.clip(width)
                     assert bound.lo <= min(wrapped) and max(wrapped) <= bound.hi, (
                         width, flags, a, b, result)
-                    if max(unsigned) < modulus:
-                        assert result == rp.Span(min(unsigned), max(unsigned))
+                    if min(unsigned) // modulus == max(unsigned) // modulus:
+                        assert result == rp.Span(min(wrapped), max(wrapped))
 
 
 def main():

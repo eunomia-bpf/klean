@@ -39,6 +39,7 @@ def propose(elf, ranges, path):
     ports = {}
     calls = {}
     jumps = {}
+    branches = {}
     with subprocess.Popen(["objdump", "-dw", elf], stdout=subprocess.PIPE, text=True) as proc:
         for line in proc.stdout:
             cols = line.split("\t")
@@ -48,9 +49,10 @@ def propose(elf, ranges, path):
                 words = cols[2].split()
                 if "*" in cols[2] and ("call" in words or "callq" in words):
                     calls[addr] = insns[addr]
-                if len(words) > 1 and words[0] == "jmp":
+                if len(words) > 1 and words[0].startswith("j"):
+                    targets = jumps if words[0] == "jmp" else branches
                     try:
-                        jumps[addr] = int(words[1], 16)
+                        targets[addr] = int(words[1], 16)
                     except ValueError:
                         pass  # Indirect operand.
                 if words and words[0] in ("in", "out", "inb", "inw", "inl", "outb", "outw", "outl"):
@@ -59,38 +61,54 @@ def propose(elf, ranges, path):
             raise ValueError("disassembly failed")
     proposals = {}
     whole = {}
+    edges = {}
+    sources = {}
+    entries = {pc for pc, _ in ranges}
     with path.open("w") as out:
         for pc, size in sorted(ranges):
             end = pc + size
             addr = pc
             parts = []
-            internal = branched = False
+            internal = branched = external = False
             prefix = None
             while addr < end and (part := insns.get(addr)):
                 internal |= addr in jumps and pc <= jumps[addr] < end
+                conditional = (0x70 <= part[0] <= 0x7f or
+                               (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
+                if conditional and addr in branches and not pc <= branches[addr] < end:
+                    external = True
+                    target = branches[addr]
+                    edges.setdefault((addr, target), []).append((pc, size))
                 parts.append(part)
                 addr += len(part)
                 # A conditional edge may skip an earlier return or jump.
-                branched |= (0x70 <= part[0] <= 0x7f or
-                             (len(part) >= 2 and part[0] == 0x0f and 0x80 <= part[1] <= 0x8f))
+                branched |= conditional
                 if (prefix is None and part[0] in (0xc3, 0xe9, 0xeb)
                         and (addr == end or not branched and addr < end)):
                     prefix = len(parts)
             # Preserve the first-transfer prefix for existing properties.
             # Range bounds always use the entire symbol.
+            if external and addr == end:
+                print("source", pc, *map(len, parts), file=out)
+                sources[pc, size] = parts
             if internal and addr == end:
                 print("range", pc, *map(len, parts), file=out)
                 whole[pc, size] = parts
             if prefix is not None:
                 print(pc, *map(len, parts[:prefix]), file=out)
                 proposals[pc, size] = parts[:prefix]
+        landings = {}
+        for target in sorted({target for _, target in edges}):
+            if target in entries and target in insns:
+                landings[target] = insns[target]
+                print("landing", target, len(insns[target]), file=out)
     # TEST AL, imm8 followed by a short backward JE. Lean recovers both
     # instructions and the mask from the loaded segment.
     gates = {pc: raw[1] for pc, raw in insns.items()
              if len(raw) == 2 and raw[0] == 0xa8 and raw[1]
              and len(branch := insns.get(pc + 2, b"")) == 2
              and branch[0] == 0x74 and 0x80 <= branch[1] <= 0xfc}
-    return proposals, whole, ports, gates, calls
+    return proposals, whole, ports, gates, edges, sources, landings, calls
 
 
 def replay_serial(elf, work, candidates, gates, rows):
@@ -254,7 +272,7 @@ def replay(elf, work, *, ports_only=False, indirect_only=False):
     original = digest(elf)
     ranges = {} if ports_only or indirect_only else inventory(elf)
     spans = work / "spans.txt"
-    proposals, whole, ports, gates, calls = propose(elf, ranges, spans)
+    proposals, whole, ports, gates, edges, sources, landings, calls = propose(elf, ranges, spans)
     if not ports_only:
         indirect = replay_indirect(elf, work, calls)
     if indirect_only:
@@ -280,6 +298,7 @@ def replay(elf, work, *, ports_only=False, indirect_only=False):
     rows = []
     writes = {}
     ranked = {}
+    checked_sources, checked_landings = {}, {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
@@ -290,6 +309,16 @@ def replay(elf, work, *, ports_only=False, indirect_only=False):
             pc, (kind, (detail, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
+            if kind == "source":
+                if sources.pop((pc, detail)) != parts:
+                    raise ValueError("inconsistent branch source")
+                checked_sources[pc, detail] = chunks
+                continue
+            if kind == "landing":
+                if [landings.pop(pc)] != parts:
+                    raise ValueError("inconsistent first instruction")
+                checked_landings[pc] = chunks[0]
+                continue
             if kind == "range":
                 key = pc, len(raw)
                 if whole.pop(key) != parts or key in ranked:
@@ -334,6 +363,7 @@ def replay(elf, work, *, ports_only=False, indirect_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
+    conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
@@ -346,7 +376,8 @@ def replay(elf, work, *, ports_only=False, indirect_only=False):
     receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
     report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
                   translated=instruction_fetch, writes=write_report, interleaved=interleaved,
-                  range_bound=range_report, indirect_calls=indirect,
+                  range_bound=range_report, conditional_targets=conditional,
+                  indirect_calls=indirect,
                   property="Sequential memory preservation through first return or direct jump",
                   unit="distinct nonempty STT_FUNC range", exits=counts,
                   open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
@@ -365,6 +396,94 @@ def replay(elf, work, *, ports_only=False, indirect_only=False):
                    ConditionallyMachineVerified=len(steps), ClosedForProperty=len(steps)))
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
+
+
+def replay_exits(elf, work, ranges, edges, sources, landings):
+    """Count each taken edge once, retaining alias names on both ranges."""
+    raw = elf.read_bytes()
+    loads, header = pointers.load_map(raw, elf)
+    _, symbols = pointers.inventory(raw, {})
+    entries = defaultdict(list)
+    for key in ranges:
+        entries[key[0]].append(key)
+
+    def entry(key):
+        table, slot = symbols[key]
+        return f"⟨{table}, {slot}, {key[0]}, {key[1]}⟩"
+
+    branches = {}
+    for source, chunks in sources.items():
+        addr = source[0]
+        for chunk in chunks:
+            branches[source, addr] = chunk
+            addr += len(chunk)
+    groups, missed = defaultdict(list), Counter()
+    for (pc, target), origins in sorted(edges.items()):
+        if len(origins) != 1 or len(entries[target]) > 1:
+            missed["ambiguous_extent"] += 1
+            continue
+        source = origins[0]
+        if not entries[target]:
+            missed["no_entry"] += 1
+            continue
+        dest = entries[target][0]
+        if source not in sources:
+            missed["unchecked_source"] += 1
+            continue
+        first = landings.get(target)
+        if not first or len(first) > dest[1]:
+            missed["no_complete_instruction"] += 1
+            continue
+        src = pointers.locate(loads, *source)
+        dst = pointers.locate(loads, target, len(first))
+        if (not src or not src[2] & 1 or not dst or not dst[2] & 1
+                or source not in symbols or dest not in symbols):
+            missed["unbound_range"] += 1
+            continue
+        branch = branches[source, pc]
+        groups[source, src[0], dst[0]].append((pc, branch, dest, first))
+
+    proof = work / "ConditionalTargets.lean"
+    rows = []
+    with proof.open("w") as out:
+        print("import Solver.EndToEnd.LinkedExit", "import Solver.AxiomGate",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedExit",
+              "noncomputable section", "set_option maxHeartbeats 0",
+              "set_option maxRecDepth 32768", *header, sep="\n", file=out)
+        for j, ((source, src, dst), exits) in enumerate(groups.items()):
+            name = f"conditional{j}"
+            vals = []
+            for k, (pc, branch, dest, first) in enumerate(exits):
+                vals.append(f"⟨⟨{pc}, {branch}⟩, {entry(dest)}, {first}⟩")
+                # The decoder has checked this address modulo the 64-bit RIP.
+                delta = (dest[0] - pc - len(branch)) % (1 << 64)
+                rows.append(dict(pc=hex(pc), branch=bytes(branch).hex(), source=hex(source[0]),
+                                 extent=source[1], symbols=sorted(ranges[source]),
+                                 target=hex(dest[0]), target_extent=dest[1],
+                                 target_symbol=symbols[dest], target_symbols=sorted(ranges[dest]),
+                                 first=bytes(first).hex(),
+                                 displacement=delta if delta < 1 << 63 else delta - (1 << 64),
+                                 theorem=name, index=k, residual=[]))
+            print(f"def body{j} : Solver.Binary.Control.Body := {sources[source]}",
+                  f"def exits{j} : List Exit := [{', '.join(vals)}]",
+                  f"theorem {name} : ∀ x ∈ exits{j}, Receipt binary image ⟨x, {entry(source)}, body{j}⟩ :=",
+                  f"  batch parsed ok{src} mem{src} ok{dst} mem{dst} "
+                  "(by decide +kernel) (by decide +kernel) (by decide +kernel)",
+                  f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                  'throwError "conditional exit audit failed"', sep="\n", file=out)
+    subprocess.run(["lake", "env", "lean", "-j2", "-s65536", "-DwarningAsError=true", proof],
+                   cwd=ROOT, check=True)
+    receipts = work / "conditional-targets.jsonl"
+    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    count = len(rows)
+    return dict(property="Taken conditional RIP and first decoded instruction at an executable entry",
+                unit="distinct external conditional edge (branch address, target address)",
+                targets=len({r["target"] for r in rows}), missed=missed,
+                negative=sum(r["displacement"] < 0 for r in rows),
+                positive=sum(r["displacement"] > 0 for r in rows),
+                receipts_sha256=digest(receipts), proof_sha256=digest(proof),
+                tiers=dict(Extracted=len(edges), LocallyCertified=count,
+                           ConditionallyMachineVerified=count, ClosedForProperty=count))
 
 
 def replay_symbols(elf, work, ranges, candidates, *, bounds):

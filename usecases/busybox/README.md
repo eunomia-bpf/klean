@@ -67,7 +67,9 @@ proposals. The test checks adjacent writes and one-byte overlaps at both ends of
 the table and a destination function. It also covers address wraparound
 and a code mapping truncated by one byte. It installs the two imports in
 reverse order with a nonzero load bias, checks both resulting pointers,
-and rejects duplicate, partially overlapping or wrapping slots.
+and rejects duplicate, partially overlapping or wrapping slots. In the
+same installed memory it checks the addresses and code bytes for all
+three dispatch slots and fetches through both import pointers.
 
 ## Measured build
 
@@ -227,6 +229,24 @@ the bias and counts slots separately from `LinkedBinaryClosed`.
 
 This ideal load does not establish runtime placement, address translation,
 other loader writes, call reachability or execution of the fetched bytes.
+
+### Dispatch and imports in one memory
+
+On the [measured build](#measured-build), the replay placed musl at a bias
+of 4,276,224 bytes. `Solver.Certificate.LinkedArray.jointFetch` checks all
+eight dispatch slots in the same memory used to fetch through the 119
+installed imports. For any prior memory and any order of the listed writes,
+each index still selects its original function. Every byte window inside
+that function agrees with the BusyBox executable. The theorem leaves the
+choice of index and the execution of the selected function open.
+
+| Property | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
+| --- | ---: | ---: | ---: | ---: |
+| Dispatch slots sharing the checked layout and writes with provider fetches | 8 | 8 | 8 | 8 |
+
+The sweep reports `dispatch_table.installed_fetch` only when the proposed
+layout fits. It counts repeated slots separately and leaves
+`LinkedBinaryClosed` unchanged.
 
 ### Linked ELF
 

@@ -51,9 +51,12 @@ def main (args : List String) : IO Unit := do
   let input ← IO.FS.lines spans
   for line in input do
     let fields := line.splitOn " "
+    let source := fields.head? == some "source"
+    let landing := fields.head? == some "landing"
     let whole := fields.head? == some "range"
     let indirect := fields.head? == some "indirect"
-    let some (pc :: widths) := (if whole || indirect then fields.tail else fields).mapM String.toNat?
+    let args := if whole || source || landing || indirect then fields.tail else fields
+    let some (pc :: widths) := args.mapM String.toNat?
       | throw (IO.userError "invalid span list")
     if let some xs := candidate img pc widths then
       if indirect then
@@ -61,6 +64,13 @@ def main (args : List String) : IO Unit := do
         let raw := bs.map UInt8.ofBitVec
         if let some src := Solver.EndToEnd.IndirectCall.operand raw then
           IO.println (Lean.toJson (pc, src.isMem, raw.map UInt8.toNat)).compress
+        continue
+      if source || landing then
+        let body := xs.map (List.map UInt8.ofBitVec)
+        let ok := if source then (Solver.Binary.lift (Solver.Binary.layout pc body)).isSome
+          else (Solver.Binary.decode body.flatten).isSome
+        if ok then
+          IO.println (Lean.toJson (pc, fields.head!, widths.sum, body.map (List.map UInt8.toNat))).compress
         continue
       if whole then
         if let some ranks := rangeRanks pc xs then

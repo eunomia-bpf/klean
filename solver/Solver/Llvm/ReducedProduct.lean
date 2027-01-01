@@ -500,17 +500,30 @@ private theorem magnitude_sound {p : Int × Int} {v : Int} {neg : Bool} {s : Spa
       omega
     · contradiction
 
-/-- Keep the dividend's lower bound when no possible divisor can wrap it. -/
+/-- With a fixed quotient, the remainder increases with the dividend and
+decreases with the divisor. Quotient zero includes the identity case. -/
 def Span.remainder (a b : Span) : Span :=
-  if a.hi < b.lo then a else ⟨0, min a.hi (b.hi - 1)⟩
+  let q := a.quotient b
+  if q.lo = q.hi then ⟨a.lo - q.lo * b.hi, a.hi - q.lo * b.lo⟩
+  else ⟨0, min a.hi (b.hi - 1)⟩
+
+theorem Span.fixedQuotient_remainder {a b : Span} {q : Nat}
+    (hx : a.has x) (hy : b.has y) (eq : x / y = q) :
+    (Span.mk (a.lo - q * b.hi) (a.hi - q * b.lo)).has (x % y) := by
+  rw [Nat.mod_eq_sub_div_mul, eq]
+  exact ⟨Nat.le_trans (Nat.sub_le_sub_right hx.1 _)
+           (Nat.sub_le_sub_left (Nat.mul_le_mul_left q hy.2) _),
+         Nat.le_trans (Nat.sub_le_sub_right hx.2 _)
+           (Nat.sub_le_sub_left (Nat.mul_le_mul_left q hy.1) _)⟩
 
 theorem Span.remainder_sound {a b : Span} (hx : a.has x) (hy : b.has y)
     (pos : 0 < b.lo) : (a.remainder b).has (x % y) := by
-  unfold remainder
+  simp only [remainder]
   split
-  · rename_i lt
-    rw [Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt hx.2 (Nat.lt_of_lt_of_le lt hy.1))]
-    exact hx
+  · rename_i same
+    have hq := quotient_sound hx hy pos
+    apply fixedQuotient_remainder hx hy
+    exact Nat.le_antisymm (Nat.le_trans hq.2 (Nat.le_of_eq same.symm)) hq.1
   · have lt := Nat.mod_lt x (Nat.lt_of_lt_of_le pos hy.1)
     exact ⟨Nat.zero_le _, Nat.le_min.mpr ⟨Nat.le_trans (Nat.mod_le x y) hx.2,
       Nat.le_sub_one_of_lt (Nat.lt_of_lt_of_le lt hy.2)⟩⟩
@@ -599,23 +612,41 @@ theorem Span.signedRemainder_sound {a b : Span} (hx : a.has x) (hy : b.has y)
     fit (mask w ((signedOf w x).tmod (signedOf w y))) (a.signedRemainder b w) :=
   signedDivRem_sound hx hy lx ly true
 
-/-- A defined unflagged product can still wrap. Only use monotonicity
-when the whole product fits the operation width. -/
+/-- Masking subtracts the same multiple of the modulus throughout a span
+when both endpoints have the same quotient. -/
+theorem Span.maskWithin_sound {s : Span} (h : s.has x) (same : s.lo / 2^w = s.hi / 2^w) :
+    (maskU w s.lo ≤ maskU w x ∧ maskU w x ≤ maskU w s.hi) ∧
+    x + maskU w s.lo = s.lo + maskU w x := by
+  have q : x / 2^w = s.lo / 2^w :=
+    Nat.le_antisymm (Nat.le_trans (Nat.div_le_div_right h.2) (Nat.le_of_eq same.symm))
+      (Nat.div_le_div_right h.1)
+  have lo := Nat.mod_add_div s.lo (2^w)
+  have hi := Nat.mod_add_div s.hi (2^w)
+  have mid := Nat.mod_add_div x (2^w)
+  rw [q] at mid
+  rw [← same] at hi
+  simp only [maskU, Span.has, Word] at *
+  omega
+
+/-- Bound an already defined product, including one that wraps a fixed
+number of times. Overflow flags are checked on the original operands. -/
 def Span.productWithin (a b : Span) (w : Nat) : Bound :=
-  if a.hi * b.hi < 2^w then some ⟨a.lo * b.lo, a.hi * b.hi⟩ else none
+  let lo := a.lo * b.lo
+  let hi := a.hi * b.hi
+  if lo / 2^w = hi / 2^w then some ⟨maskU w lo, maskU w hi⟩ else none
 
 theorem Span.productWithin_sound {a b : Span} (hx : a.has x) (hy : b.has y) (w : Nat) :
     fit (maskU w (x * y)) (a.productWithin b w) := by
-  unfold productWithin
+  have h : (Span.mk (a.lo * b.lo) (a.hi * b.hi)).has (x * y) :=
+    ⟨Nat.mul_le_mul hx.1 hy.1, Nat.mul_le_mul hx.2 hy.2⟩
+  simp only [productWithin]
   split
-  · rename_i lt
-    have upper := Nat.mul_le_mul hx.2 hy.2
-    rw [maskU, Nat.mod_eq_of_lt (Nat.lt_of_le_of_lt upper lt)]
-    exact ⟨Nat.mul_le_mul hx.1 hy.1, upper⟩
+  · rename_i same
+    exact (maskWithin_sound h same).1
   · trivial
 
-/-- Prefer the unsigned interval when it fits. Otherwise a signed product
-can still describe the masked word exactly on either side of zero. -/
+/-- If the product crosses a modulus boundary, signed multiplication
+may still give a useful interval. -/
 def Span.productBound (a b : Span) (w : Nat) : Bound :=
   match a.productWithin b w with
   | some s => some s
@@ -643,8 +674,8 @@ theorem Span.productBound_sound {a b : Span} (hx : a.has (maskU w x)) (hy : b.ha
       exact ⟨z.isLt, prod⟩
     · trivial
 
-/-- The unsigned product is precise until it wraps. A signed shift
-that stays in range can still give a nonzero unsigned lower bound. -/
+/-- Scale by positive powers of two, retaining the signed fallback
+when the unsigned products cross a modulus boundary. -/
 def Span.shiftBound (a b : Span) (w : Nat) : Bound :=
   if b.lo ≤ b.hi ∧ b.hi < w then
     match a.productWithin ⟨2^b.lo, 2^b.hi⟩ w with
@@ -1009,17 +1040,7 @@ theorem truncateValue_sound {s : Span} {fw tw : Nat} (fl : Flags)
     dsimp only
     split
     · rename_i ok
-      have q : u / 2^tw = s.lo / 2^tw :=
-        Nat.le_antisymm (Nat.le_trans (Nat.div_le_div_right h.2) (Nat.le_of_eq same.symm))
-          (Nat.div_le_div_right h.1)
-      have lo := Nat.mod_add_div s.lo (2^tw)
-      have hi := Nat.mod_add_div s.hi (2^tw)
-      have mid := Nat.mod_add_div u (2^tw)
-      rw [q] at mid
-      rw [← same] at hi
-      have bounds : maskU tw s.lo ≤ maskU tw u ∧ maskU tw u ≤ maskU tw s.hi := by
-        simp only [maskU, Span.has, Word] at *
-        omega
+      obtain ⟨bounds, offset⟩ := Span.maskWithin_sound h same
       refine ⟨maskU tw u, congrArg some (defined
         (fun on => Nat.lt_of_le_of_lt h.2 (ok.1 on)) ?_), bounds⟩
       intro on

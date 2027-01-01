@@ -541,6 +541,21 @@ accept 4,315 write exclusion and 484 access order certificates. No batch
 failed. The replay skipped the inventory identity check of the full sweep,
 so these counts are not part of the tables above.
 
+### Defined stores across returning calls
+
+[DefinedStores.verifiedReturning](../solver/Solver/EndToEnd/DefinedStores.lean)
+covers functions that make calls, on the same returning-call machine. It
+covers the stores of this invocation only. A callee may leave shared memory
+poisoned, and a register bound to a call result is never treated as defined,
+so a function that stores one is not proposed.
+
+A replay over the emitted functions of the minimal build proposed 781
+functions with 1,526 stores, and the kernel accepted every certificate. Of
+these, 419 need no load premise. The other 362 require the same
+`softwareContract` for load results as the call-free row, stated on the
+returning-call machine. The replay skipped the inventory identity check of
+the full sweep, so these counts are not part of the tables above.
+
 ### Write, progress and order contracts for emitted SSA
 
 For these four properties the sweep checks every source unit, symbol

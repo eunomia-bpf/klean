@@ -20,11 +20,13 @@ PROPERTIES = {
     "access_order": ("AccessOrder", "no LLVM read by the issuing CPU after a RAM or MMIO write"),
 }
 # Reported inside the named property, with separate receipts: the machine differs.
-RETURNING = {"returning_" + k: k for k in ("read_only", "step_bounds", "access_order")}
+RETURNING = {"returning_" + k: k for k in ("read_only", "step_bounds", "defined_stores", "access_order")}
 RETURNING_CLAIMS = {
     "read_only": ("no RAM or MMIO writes by own steps; callee writes excluded", "ReadOnly"),
     "step_bounds": ("upper bound on own steps; each returning call counts once, callee steps excluded",
                     "StepBound"),
+    "defined_stores": ("no poison shared stores by own steps; callee writes excluded",
+                       "DefinedStores"),
     "access_order": ("no own read after an own RAM or MMIO write; callee accesses excluded",
                      "AccessOrder"),
 }
@@ -135,7 +137,7 @@ def returning_step_plan(fn):
     return None
 
 
-def store_sources(fn):
+def store_sources(fn, *, calls=False):
     """Infer a register invariant backwards from every store, including loop bodies."""
     if not fn["blocks"] or fn["blocks"][0][0] != "entry":
         return None
@@ -144,7 +146,7 @@ def store_sources(fn):
     for _, _, ins in extract.instructions(fn):
         op = ins["op"]
         counts[op] += 1
-        if op in ("call", "callbr", "call_asm", "invoke", "extram"):
+        if op in ("call", "callbr", "call_asm", "invoke", "extram") and not (calls and may_return(ins)):
             return None
         if ins.get("result"):
             definitions[ins["result"]] = ins
@@ -223,6 +225,12 @@ def access_plan(fn, *, calls=False):
     return sorted(marked), counts
 
 
+def defined_plan(sources):
+    keys, reads, counts = sources
+    return dict(registers=keys, loads=counts["load"], stores=counts["store"],
+                residual=["softwareContract"] if reads else [])
+
+
 def plans(fn):
     """Search independently. A failed proposal gives no evidence for another property."""
     result = {}
@@ -232,9 +240,7 @@ def plans(fn):
         ranks, limit = bound
         result["step_bounds"] = dict(ranks=ranks, limit=limit)
     if sources := store_sources(fn):
-        keys, reads, counts = sources
-        result["defined_stores"] = dict(registers=keys, loads=counts["load"], stores=counts["store"],
-                                        residual=["softwareContract"] if reads else [])
+        result["defined_stores"] = defined_plan(sources)
     if order := access_plan(fn):
         marked, counts = order
         result["access_order"] = dict(marked=marked, loads=counts["load"], stores=counts["store"])
@@ -250,6 +256,8 @@ def returning_plans(fn):
         result["returning_read_only"] = {}
     if bound := returning_step_plan(fn):
         result["returning_step_bounds"] = dict(ranks=bound[0], limit=bound[1])
+    if sources := store_sources(fn, calls=True):
+        result["returning_defined_stores"] = defined_plan(sources)
     if order := access_plan(fn, calls=True):
         marked, counts = order
         result["returning_access_order"] = dict(marked=marked, loads=counts["load"],
@@ -302,7 +310,7 @@ def certificate(i, name, key, plan):
     if base == "step_bounds":
         ranks = ", ".join(f"({json.dumps(k)}, {v})" for k, v in plan["ranks"].items())
         args = f' [{ranks}] {plan["limit"]}'
-    elif key == "defined_stores":
+    elif base == "defined_stores":
         loads = "true" if plan["residual"] else "false"
         args = f' {{ keys := {json.dumps(plan["registers"])}, loads := {loads} }}'
     elif base == "access_order":

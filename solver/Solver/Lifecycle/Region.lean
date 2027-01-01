@@ -81,7 +81,7 @@ def Safe (M : MachineSemantics (System P m)) (a : Accounting (System P m) N)
     a.cpu t i = 0 ∧ a.irq t i = 0 ∧ a.dma t i = 0 ∧
     ∀ l u, M.step t l u → ¬ a.access i l
 
-private theorem preserve {s t : MachineState (System P m)} {l : Label}
+theorem preserve {s t : MachineState (System P m)} {l : Label}
     (impl : Implementation M ports a pending) (step : M.step s l t)
     (pins : ∀ tx ∈ pending s, r.contains tx.pa = false)
     {x ram dma} (hit : r.contains x = true) (noWrite : ¬ Memory.WritesByte x l)

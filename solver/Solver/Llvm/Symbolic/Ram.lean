@@ -292,6 +292,30 @@ theorem target {f : Frame} {dest blk} (found : f.fn.blocks.find? (fun a => a.lab
       (.running ⟨f.fn, blk, f.rt.arrive f.block.label⟩)) (fun tr => post (.tau :: tr))) :
     Follow p d b c fuel s post f dest := ⟨blk, found, tail⟩
 
+private theorem decodeBytes (mem : PhysicalMemory) (pa : PhysAddr) (w : Nat) (x : Nat)
+    (bytes : ∀ i, i < w → (mem (pa.toNat + i).toUInt64).toNat = x / 2^(8*i) % 256) :
+    (List.range w).foldl (fun acc i =>
+      acc + (mem (pa.toNat + i).toUInt64).toNat * 2^(8*i)) 0 = x % 2^(8*w) := by
+  induction w with
+  | zero => simp [Nat.mod_one]
+  | succ w ih =>
+    rw [List.range_succ, List.foldl_append, List.foldl_cons, List.foldl_nil,
+        ih (fun i hi => bytes i (by omega)), bytes w (by omega), Nat.mul_succ, Nat.pow_add,
+        Nat.mod_mul (a := 2^(8*w)) (b := 2^8), Nat.mul_comm (x / 2^(8*w) % 256)]
+
+/-- Check the byte representation of a symbolic word before expanding
+the read into a sum of shifted terms. The routing check separately
+excludes wrapping or split transactions. -/
+theorem loadWord (w : Nat) (x : BitVec (8*w)) (mem : PhysicalMemory) (pa : PhysAddr)
+    (size : w ≤ 8)
+    (bytes : ∀ i, i < w → (mem (pa.toNat + i).toUInt64).toNat = x.toNat / 2^(8*i) % 256) :
+    Scalar.word (maskU (8*w) (DMA.readLE mem pa w).toNat) = .word x.toNat := by
+  have bound : x.toNat < 2^64 :=
+    Nat.lt_of_lt_of_le x.isLt (Nat.pow_le_pow_right (by decide) (by omega))
+  unfold DMA.readLE
+  rw [decodeBytes mem pa w _ bytes, Nat.mod_eq_of_lt x.isLt]
+  simp [maskU, Nat.toUInt64, Nat.mod_eq_of_lt bound, Nat.mod_eq_of_lt x.isLt]
+
 /-- Replay the machine path up to symbolic decisions. Split control before
 looking up the successor, leaving the trace and memory postcondition to solve. -/
 macro "llvm_ram" : tactic => `(tactic|
@@ -313,6 +337,13 @@ macro "llvm_ram" : tactic => `(tactic|
      | refine selectWord (by rfl) (by rfl) (by rfl) (by rfl) (by rfl) ?_
      | refine advance (by rfl) (by rfl) ?_
        intro state
+   all_goals try solve
+     | refine loadWord _ _ _ _ (by decide) ?_
+       intro i hi
+       try simp [typeSize, layout, layoutAux, tyDepth] at hi
+       dsimp +zetaDelta only [Effect.setControl, DMA.store]
+       simp (disch := omega) [Nat.toUInt64, UInt64.lt_iff_toNat_lt, Nat.mod_eq_of_lt,
+         ite_eq_left, ite_eq_right] <;> rfl
    all_goals try simp [mask, maskU] at *
    all_goals try simp_all only [Option.isNone_none, Option.isNone_some]
    all_goals try dsimp +zetaDelta only [Effect.setControl, DMA.store]

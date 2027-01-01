@@ -28,13 +28,13 @@ def routes : Binding where
 def tables (v : CpuVA) : Option PhysAddr :=
   if 17 ≤ v.addr && v.addr < 25 || 32 ≤ v.addr && v.addr < 36 then some (v.addr + 48) else none
 
-abbrev beginRam (s : System p d) (f : Fn) (op arg : Word) (byte : UInt8) : System p d :=
+abbrev beginRam (s : System p d) (f : Fn) (op arg : Word) (data : Word) : System p d :=
   let args := [op, ptrOf 1 0, ptrOf 2 0, arg]
   { s with
     cpus := fun c => { s.cpus c with
       control := (Effect.enter f args {mem := Mem.empty, choices := fun _ => 123}).getD (.faulted "entry")
       tlb := fun _ => none }
-    memory := fun a => if a == 65 then byte else 0
+    memory := fun a => if a < 65 then 0 else (data / 2 ^ (8 * (a.toNat - 65))).toUInt8
     memorySys := {s.memorySys with tables := fun _ => tables, poison := fun _ => false } }
 """)
 
@@ -60,7 +60,7 @@ void buffer{w}({ty} op, unsigned char *src, unsigned char *dst, unsigned char ar
     emit(subprocess.check_output(["clang", "-O1", "-S", "-emit-llvm", source, "-o", "-"], text=True))
     expected = "".join(f"if op.toNat = {k} then x {op} y else " for k, _, op in cases)
     out.write(f"""example (s : System p d) (op : BitVec {w}) (x y : BitVec 8) :
-    Returns p d routes 0 24 (beginRam (p := p) (d := d) s fn_buffer{w} op.toNat y.toNat x.toNat.toUInt8)
+    Returns p d routes 0 24 (beginRam (p := p) (d := d) s fn_buffer{w} op.toNat y.toNat x.toNat)
       (fun _ t _ => (t.memory 80).toNat = ({expected}x).toNat) := by llvm_ram
 """)
     for opt in ("-O0", "-O2"):
@@ -92,12 +92,11 @@ no:
 }
 """)
 out.write("""example (s : System p d) (op : BitVec 32) (x y : BitVec 8) :
-    Returns p d routes 0 16 (beginRam (p := p) (d := d) s fn_choose op.toNat y.toNat x.toNat.toUInt8)
+    Returns p d routes 0 16 (beginRam (p := p) (d := d) s fn_choose op.toNat y.toNat x.toNat)
       (fun _ t _ => (t.memory 80).toNat = (if op.toNat < 8 then y else x).toNat) := by llvm_ram
 """)
 
-# The low byte is symbolic and higher bytes are zero. Walk every byte
-# before reducing the multi-byte response at the scalar width.
+# Reconstruct every bit of a symbolic unaligned load after a walk per byte.
 for w in (16, 32, 64):
     emit(f"""define i{w} @wide{w}(i32 %op, ptr %src, ptr %dst, i8 %arg) {{
 entry:
@@ -106,8 +105,8 @@ entry:
   ret i{w} %v
 }}
 """)
-    out.write(f"""example (s : System p d) (x : BitVec 8) :
-    Returns p d routes 0 16 (beginRam (p := p) (d := d) s fn_wide{w} 0 0 x.toNat.toUInt8)
+    out.write(f"""example (s : System p d) (x : BitVec {w}) :
+    Returns p d routes 0 16 (beginRam (p := p) (d := d) s fn_wide{w} 0 0 x.toNat)
       (fun _ _ v => v = .word x.toNat) := by llvm_ram
 """)
 
@@ -166,7 +165,7 @@ def main : IO Unit := do
   let replay := run base d routes 0 24
   let writes : List (Fn × Word × Word × UInt8 × UInt8) := [""" + ",\n    ".join(observations) + """]
   for (f, op, arg, byte, expected) in writes do
-    let some (_, t) := replay (start f op arg byte) | throw (IO.userError "missing write")
+    let some (_, t) := replay (start f op arg byte.toNat) | throw (IO.userError "missing write")
     unless t.memory 80 == expected && !t.memorySys.poison 80 do throw (IO.userError "byte mismatch")
   let spills : List (Fn × Word × Word × Bool) := [""" + ",\n    ".join(returns) + """]
   for (f, x, expected, poisoned) in spills do

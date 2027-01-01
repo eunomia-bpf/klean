@@ -254,6 +254,7 @@ open Lean
     ``Klean.Llvm.Symbolic.Ram.advance,
     ``Klean.Llvm.Symbolic.Ram.defer,
     ``Klean.Llvm.Symbolic.Ram.selectWord,
+    ``Klean.Llvm.Symbolic.Ram.loadWord,
     ``Klean.Llvm.Symbolic.Ram.jump,
     ``Klean.Llvm.Symbolic.Ram.branch,
     ``Klean.Llvm.Symbolic.Ram.dispatch,

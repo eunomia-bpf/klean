@@ -252,9 +252,17 @@ def strip_attrs(p):
     """Drop leading parameter attributes from an operand piece."""
     out = p.strip()
     while True:
-        m = re.match(r"^([a-z_]+)\b\s*(\([^)]*\)|[0-9]+)?\s*", out)
+        m = re.match(r"^([a-z_]+)\b\s*(?:[0-9]+)?\s*", out)
         if m and (m.group(1) in SKIP_PARAM_ATTRS or m.group(1).startswith("range")):
-            out = out[m.end():]
+            end = m.end()
+            # Attributes may contain a list of ranges. Stopping at the first
+            # closing parenthesis loses the SSA name and shifts the entry slot.
+            if out.startswith("(", end):
+                close = closing_paren(out, end + 1)
+                if close is None:
+                    break
+                end = close + 1
+            out = out[end:].lstrip()
             continue
         break
     return out

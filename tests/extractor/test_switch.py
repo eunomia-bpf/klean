@@ -34,6 +34,21 @@ other:
 
 
 class SwitchTest(unittest.TestCase):
+    def test_nested_attributes_preserve_unnamed_entry(self):
+        fn, = K.parse_ll("""define void @transfer(ptr captures(none) initializes((0, 1), (3, 4)) %0, i8 %1) {
+  switch i8 %1, label %3 [i8 0, label %4]
+3:
+  br label %4
+4:
+  %5 = phi i8 [ %1, %2 ], [ 0, %3 ]
+  store i8 %5, ptr %0
+  ret void
+}
+""")
+        self.assertEqual(fn["pnames"], ["%0", "%1"])
+        self.assertEqual(fn["entry_slot"], "%2")
+        self.assertIn('((Val.reg "1"), "entry")', K.emit_block(fn["blocks"][-1], fn))
+
     def test_multiline_table_and_cfg(self):
         fn, = K.parse_ll(DISPATCH.replace("  ]", "  ], !prof !7, !dbg !8"))
         switch, = fn["blocks"][0][1]

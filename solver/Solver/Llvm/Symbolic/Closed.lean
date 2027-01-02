@@ -161,6 +161,11 @@ def step (a : Abs) (s : Stmt) : Option Abs :=
     | none => none
   | .sext fw tw v =>
     if operand a.regs fw v then some (bind a s.result (full tw)) else none
+  | .ptrtoint tw v =>
+    -- A word within a 64-bit mask carries no block tag.
+    match possible a.regs 64 v with
+    | some m => some (bind a s.result (m &&& full tw))
+    | none => none
   | .trunc fw tw v fl =>
     match possible a.regs fw v with
     | some m =>
@@ -835,6 +840,16 @@ theorem step_sound (provides : Provides env prog calls) {a out : Abs} {s : Stmt}
           rfl
         exact local_ _ (by simp [site, kind]) (by simp [internal, kind])
           (by simp [applyInstr, kind, got, value]) (holds.bind _ (within.mod tw))
+  | ptrtoint tw v =>
+    simp only [step, kind] at ok
+    split at ok <;> try contradiction
+    next m found =>
+      cases ok
+      obtain ⟨u, got, within, small⟩ := possible_sound holds.regs found
+      have flat : u < 2 ^ 64 := within.lt small
+      exact local_ _ (by simp [site, kind]) (by simp [internal, kind])
+        (by simp [applyInstr, kind, got, evalPtrtoint, flat, maskU])
+        (holds.bind _ (within.mod tw))
   | phi ty inc =>
     simp only [step, kind] at ok
     split at ok <;> try contradiction

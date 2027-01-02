@@ -192,11 +192,13 @@ jobs:
           python3 tests/extractor/test_access_type.py
           python3 tests/extractor/test_alloca.py
           python3 tests/extractor/test_negative.py
+          python3 tests/extractor/test_negative_operands.py
           python3 tests/extractor/test_negative_aggregates.py
           python3 tests/extractor/test_negative_edges.py
           python3 tests/extractor/test_negative_undef_poison.py
           python3 tests/extractor/test_negative_returns.py
           python3 tests/extractor/test_negative_calls.py
+          python3 tests/extractor/test_forward.py
           lake env lean -DwarningAsError=true tests/llvm/NegativeReturns.lean
           lake env lean -DwarningAsError=true tests/llvm/NegativeCalls.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeLocks.lean
@@ -211,6 +213,7 @@ jobs:
         run: |
           python3 tests/boot/linked.py
           python3 tests/boot/linked_range_binding.py
+          python3 tests/extractor/test_linked_sites.py
       - name: Linked ranges under interference
         run: lake env lean -DwarningAsError=true tests/boot/interleave.lean
       - name: Linked image entry composition

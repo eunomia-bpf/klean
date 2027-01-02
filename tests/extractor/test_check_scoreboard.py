@@ -199,6 +199,44 @@ class FindEdges(unittest.TestCase):
         self.assertEqual(
             cs.find_edges("```\n`aaaa111` → `bbbb222`\n```\n"), [])
 
+    def test_edge_after_long_fence_containing_short_fence(self):
+        # A four-backtick example containing a literal three-backtick
+        # line must stay fenced until the four-backtick closer, so an
+        # edge immediately after it is still prose.
+        text = ("````\n"
+                "```\n`aaaa111` → `bbbb222`\n```\n"
+                "````\n"
+                "`cccc333` → `dddd444`\n")
+        self.assertEqual(cs.find_edges(text), [("cccc333", "dddd444")])
+
+    def test_edge_inside_tilde_fence_ignored(self):
+        text = ("~~~\n`aaaa111` → `bbbb222`\n~~~\n"
+                "`cccc333` → `dddd444`\n")
+        self.assertEqual(cs.find_edges(text), [("cccc333", "dddd444")])
+
+    def test_edge_inside_four_backtick_fence_ignored(self):
+        text = ("````\n```\n`aaaa111` → `bbbb222`\n```\n````\n")
+        self.assertEqual(cs.find_edges(text), [])
+
+    def test_other_character_fence_does_not_close(self):
+        # A tilde run inside a backtick fence is code, not a closer.
+        text = ("```\n~~~\n`aaaa111` → `bbbb222`\n```\n"
+                "`cccc333` → `dddd444`\n")
+        self.assertEqual(cs.find_edges(text), [("cccc333", "dddd444")])
+
+    def test_shorter_closer_does_not_close(self):
+        text = ("````\n```\n`aaaa111` → `bbbb222`\n")
+        self.assertEqual(cs.find_edges(text), [])
+
+    def test_longer_closer_closes(self):
+        text = ("```\n`aaaa111` → `bbbb222`\n`````\n"
+                "`cccc333` → `dddd444`\n")
+        self.assertEqual(cs.find_edges(text), [("cccc333", "dddd444")])
+
+    def test_unclosed_fence_runs_to_eof(self):
+        self.assertEqual(
+            cs.find_edges("```\n`aaaa111` → `bbbb222`\n"), [])
+
 
 class ProvenanceEdges(CheckGit):
     """Explicit `prereq` → `producer` edges must be strict ancestry."""
@@ -254,6 +292,41 @@ class ProvenanceEdges(CheckGit):
                             f"`{first[:8]}`.")
         self.assertTrue(report["ok"], report["errors"])
 
+    def test_invalid_edge_after_long_fence_example_fails(self):
+        repo, first, second = self.make_two_commits()
+        path = repo / "scoreboard.md"
+        path.write_text(
+            "# T\n\n````\n```\n`inside111` → `inside222`\n```\n````\n\n"
+            f"`{second[:8]}` → `{first[:8]}`\n", encoding="utf-8")
+        report = cs.check_scoreboard(
+            path, check_git_flag=True, require_git_ok=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["git"]["status"], "failed")
+        self.assertTrue(
+            any(f"`{second[:8]}`" in e and f"`{first[:8]}`" in e
+                and "strict ancestor" in e for e in report["errors"]),
+            report["errors"])
+
+    def test_edge_inside_tilde_fence_not_asserted(self):
+        repo, first, second = self.make_two_commits()
+        path = repo / "scoreboard.md"
+        path.write_text(
+            "# T\n\n~~~\n"
+            f"`{second[:8]}` → `{first[:8]}`\n~~~\n",
+            encoding="utf-8")
+        report = cs.check_scoreboard(
+            path, check_git_flag=True, require_git_ok=True)
+        self.assertTrue(report["ok"], report["errors"])
+
+    def test_valid_edge_after_tilde_fence_passes(self):
+        repo, first, second = self.make_two_commits()
+        path = repo / "scoreboard.md"
+        path.write_text(
+            "# T\n\n~~~\n`inside111` → `inside222`\n~~~\n\n"
+            f"`{first[:8]}` → `{second[:8]}`\n", encoding="utf-8")
+        report = cs.check_scoreboard(
+            path, check_git_flag=True, require_git_ok=True)
+        self.assertTrue(report["ok"], report["errors"])
     def test_edge_to_missing_commit_fails_on_existence_only(self):
         repo, first, _ = self.make_two_commits()
         report = self.check(repo, first, first,

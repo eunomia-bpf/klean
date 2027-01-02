@@ -66,7 +66,7 @@ METRICS = ("Extracted", "LocallyCertified",
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-FENCE_RE = re.compile(r"^\s*```")
+FENCE_RE = re.compile(r"^(\s*)(`{3,}|~{3,})")
 # Abbreviated local commit ids only. 64-hex digests and 40-hex upstream
 # ids are deliberately excluded (see module docstring).
 SHA_RE = re.compile(r"`([0-9a-f]{7,12})`")
@@ -103,13 +103,27 @@ HISTORICAL_INLINE_ASM_CLOSED = "10,732"
 
 
 def prose_lines(text):
-    """Yield (lineno, line) outside fenced code blocks."""
-    in_fence = False
+    """Yield (lineno, line) outside fenced code blocks.
+
+    Fences follow CommonMark: an opener is a run of 3+ backticks or
+    tildes, and only a run of the same character at least as long
+    closes it (a longer opener can contain shorter runs literally).
+    A fence marker inside a fenced block that does not close it is
+    code, not a delimiter. A fence that is never closed runs to EOF.
+    """
+    fence = None  # (character, run length) of the open fence
     for lineno, line in enumerate(text.splitlines(), 1):
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-            continue
-        if not in_fence:
+        match = FENCE_RE.match(line)
+        if fence is None:
+            if match:
+                fence = (match.group(2)[0], len(match.group(2)))
+                continue
+        elif match:
+            char, length = match.group(2)[0], len(match.group(2))
+            if char == fence[0] and length >= fence[1]:
+                fence = None
+                continue
+        if fence is None:
             yield lineno, line
 
 

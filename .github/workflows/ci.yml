@@ -117,6 +117,8 @@ jobs:
           .lake/build/bin/klean-solve --help
           .lake/build/bin/klean extract --help
           .lake/build/bin/klean solve --help
+      - name: Enforce the proof policy on imported EDSL sources
+        run: python3 scripts/check_generic_only.py --edsl-closure
       - name: Axiom selftest
         run: |
           N=$(nproc); W=4; M=$(cat /sys/fs/cgroup/memory.max 2>/dev/null || echo max); if [ "$M" != "max" ] && [ "$M" -le 6442450944 ] 2>/dev/null; then W=2; fi; if [ "$N" -gt "$W" ] && command -v taskset >/dev/null 2>&1; then B=$(( (${RANDOM:-$$} % (N / W)) * W )); LAKE_JOBS=$W taskset -c "$B-$((B+W-1))" lake build Klean.AxiomSelftest; else LAKE_JOBS=$W lake build Klean.AxiomSelftest; fi

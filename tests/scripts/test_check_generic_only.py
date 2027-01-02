@@ -6,8 +6,11 @@ literals or line comments must not change the comment state.
 """
 
 import ast
+import json
 import re
+import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -263,6 +266,72 @@ class KeepStringsTest(unittest.TestCase):
         self.assertEqual(self.hardcode(["have h' := x -- vmlinux"]), [])
         self.assertEqual(self.hardcode(["have h' := \"vmlinux\""]), [1])
         self.assertEqual(self.hardcode(["have h' := /- vmlinux -/ 1"]), [])
+
+
+class EdslClosureTest(unittest.TestCase):
+    """The proof policy follows imports into the locked EDSL checkout."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        self.checkout = self.root / ".lake" / "packages" / "edsl"
+        self.write("solver/Solver/Use.lean", "import EDSL.Top\n")
+        self.write(".klean/AxiomCheck.lean", "import Solver.Use\n")
+
+    def write(self, relative, text):
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def module(self, name, text):
+        self.write(f".lake/packages/edsl/{name}.lean", text)
+
+    def git(self, *args):
+        return subprocess.run(
+            ["git", "-C", str(self.checkout), "-c", "user.name=t", "-c", "user.email=t@t",
+             *args], check=True, capture_output=True, text=True).stdout.strip()
+
+    def check(self, rev=None):
+        self.checkout.mkdir(parents=True, exist_ok=True)
+        self.git("init", "-q")
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "--no-gpg-sign", "-m", "fixture")
+        self.write("lake-manifest.json", json.dumps(
+            {"packages": [{"name": "edsl", "rev": rev or self.git("rev-parse", "HEAD")}]}))
+        return check_generic_only.edsl_closure_errors(self.root)
+
+    def test_transitive_import_is_scanned(self):
+        self.module("EDSL/Top", "import EDSL.Deep\n")
+        self.module("EDSL/Deep", "theorem unused : True := by\n  sorry\n")
+        self.assertEqual(self.check(),
+                         ["forbidden Lean construct in edsl/EDSL/Deep.lean:2: sorry"])
+
+    def test_axiom_bundle_is_a_root(self):
+        self.write(".klean/AxiomCheck.lean", "import EDSL.Audit\n")
+        self.module("EDSL/Top", "")
+        self.module("EDSL/Audit", "private axiom assumed : False\n")
+        self.assertEqual(self.check(), ["forbidden Lean construct in edsl/EDSL/Audit.lean:1: "
+                                        "private axiom assumed : False"])
+
+    def test_comments_and_unimported_files_pass(self):
+        self.module("EDSL/Top", "/- sorry\nimport EDSL.Gone -/\n-- axiom\ndef ok := 1\n")
+        self.module("tests/Fixture", "theorem unused : True := by\n  sorry\n")
+        self.assertEqual(self.check(), [])
+
+    def test_missing_source(self):
+        self.module("EDSL/Top", "import EDSL.Gone\n")
+        self.assertEqual(self.check(),
+                         ["missing edsl source for EDSL.Gone, imported by "
+                          ".lake/packages/edsl/EDSL/Top.lean"])
+
+    def test_pin_mismatch_and_missing_checkout(self):
+        errors = check_generic_only.edsl_closure_errors
+        self.write("lake-manifest.json",
+                   json.dumps({"packages": [{"name": "edsl", "rev": "0" * 40}]}))
+        self.assertIn("missing edsl checkout", errors(self.root)[0])
+        self.module("EDSL/Top", "")
+        self.assertIn("lake-manifest.json locks " + "0" * 40, self.check(rev="0" * 40)[0])
 
 
 if __name__ == "__main__":

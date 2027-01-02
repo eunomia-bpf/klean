@@ -2,7 +2,9 @@
 """Enforce DECISIONS.md architectural boundaries in CI."""
 
 from pathlib import Path
+import json
 import re
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -266,6 +268,64 @@ def check_layer(module, code):
             yield f"solver/Solver/{module}.lean: forbidden import {target} ({rule})"
 
 
+def forbidden_constructs(rel, source_lines):
+    """Report proof-policy violations outside comments and strings."""
+    found = [lineno for lineno, code in lean_code_lines(source_lines) if bad_kw.search(code)]
+    found += [lineno for lineno, _ in find_decl_keywords(source_lines)]
+    return [f"forbidden Lean construct in {rel}:{lineno}: {source_lines[lineno - 1].strip()}"
+            for lineno in found]
+
+
+def _header_imports(paths):
+    """Module names each file imports, as read by Lean's own header parser."""
+    done = subprocess.run(["lean", "--deps-json", *map(str, paths)], cwd=ROOT,
+                          capture_output=True, text=True)
+    if done.returncode:
+        raise ValueError(f"lean --deps-json failed: {done.stderr.strip() or done.stdout.strip()}")
+    for path, entry in zip(paths, json.loads(done.stdout)["imports"], strict=True):
+        if entry["errors"]:
+            raise ValueError(f"cannot read the imports of {path}: {'; '.join(entry['errors'])}")
+        yield path, [item["module"] for item in entry["result"]["imports"]]
+
+
+def edsl_closure_errors(root):
+    """Apply the proof policy to every EDSL module the solver or the axiom
+    bundle imports, directly or transitively, at the revision Lake locked.
+    Needs the resolved packages, so it runs after Lake has fetched them.
+    """
+    manifest = json.loads((root / "lake-manifest.json").read_text(encoding="utf-8"))
+    pins = [package["rev"] for package in manifest["packages"] if package["name"] == "edsl"]
+    if len(pins) != 1:
+        return ["lake-manifest.json must lock exactly one edsl package"]
+    checkout = root / manifest.get("packagesDir", ".lake/packages") / "edsl"
+    if not (checkout / ".git").exists():
+        return [f"missing edsl checkout: {checkout.relative_to(root)}"]
+    head = subprocess.run(["git", "-C", str(checkout), "rev-parse", "HEAD"],
+                          capture_output=True, text=True, check=True).stdout.strip()
+    if head != pins[0]:
+        return [f"edsl checkout is at {head}, lake-manifest.json locks {pins[0]}"]
+    errors, seen = [], set()
+    pending = sorted((root / "solver").rglob("*.lean")) + [root / ".klean" / "AxiomCheck.lean"]
+    while pending:
+        found = []
+        for importer, modules in _header_imports(pending):
+            for module in modules:
+                if module.split(".")[0] != "EDSL" or module in seen:
+                    continue
+                seen.add(module)
+                path = checkout.joinpath(*module.split(".")).with_suffix(".lean")
+                if not path.is_file():
+                    errors.append(f"missing edsl source for {module}, imported by "
+                                  f"{importer.relative_to(root).as_posix()}")
+                    continue
+                found.append(path)
+                errors += forbidden_constructs(
+                    f"edsl/{path.relative_to(checkout).as_posix()}",
+                    path.read_text(encoding="utf-8").splitlines())
+        pending = found
+    return errors
+
+
 for top in ("extractor", "solver", "EnvSpec", "Klean"):
     base = ROOT / top
     if not base.exists():
@@ -280,11 +340,7 @@ for top in ("extractor", "solver", "EnvSpec", "Klean"):
             module = rel.removeprefix("solver/Solver/").removesuffix(".lean")
             if module.split("/")[0] in LOWER:
                 ERRORS.extend(check_layer(module, "\n".join(code for _, code in lines)))
-        for lineno, code in lines:
-            if bad_kw.search(code):
-                ERRORS.append(f"forbidden Lean construct in {rel}:{lineno}: {source_lines[lineno - 1].strip()}")
-        for lineno, keyword in find_decl_keywords(source_lines):
-            ERRORS.append(f"forbidden Lean construct in {rel}:{lineno}: {source_lines[lineno - 1].strip()}")
+        ERRORS.extend(forbidden_constructs(rel, source_lines))
 
 
 kernel_hardcode = re.compile(
@@ -396,6 +452,9 @@ def check_no_new_regex():
 
 
 check_no_new_regex()
+
+if __name__ == "__main__" and "--edsl-closure" in sys.argv[1:]:
+    ERRORS.extend(edsl_closure_errors(ROOT))
 
 if ERRORS:
     print("check_generic_only FAILED:", file=sys.stderr)

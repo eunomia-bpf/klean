@@ -138,6 +138,7 @@ run the full build only once, before opening the PR:
 LAKE_JOBS=1 LEAN_NUM_THREADS=1 lake build <ChangedModule>
 lake env lean -j1 -DwarningAsError=true <file>
 python3 scripts/check_generic_only.py
+python3 scripts/check_generic_only.py --edsl-closure  # after Lake fetched packages
 lake env lean -j1 .klean/AxiomCheck.lean
 python3 scripts/check_scoreboard.py --check-git --require-git-ok
 ```

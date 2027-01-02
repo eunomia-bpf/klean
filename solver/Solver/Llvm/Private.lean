@@ -430,7 +430,7 @@ theorem applyMem_wf {r : Rt} {name args mem} (wf : r.mem.Wf)
   split at run
   case h_2 => contradiction
   simp only [Option.bind_eq_some_iff] at run
-  obtain ⟨d, -, n, -, _, -, run⟩ := run
+  obtain ⟨_, -, d, -, n, -, _, -, run⟩ := run
   cases op <;> dsimp only at run <;> simp only [Option.bind_eq_some_iff] at run
   case set =>
     obtain ⟨v, -, run⟩ := run
@@ -487,11 +487,17 @@ theorem applyInstr_wf {r t : Rt} {name i} (wf : r.mem.Wf) (h : applyInstr r name
       obtain ⟨mem, write, rfl⟩ := h
       have spec := Mem.storeLE_spec wf write
       exact ⟨spec.1, Nat.le_of_eq spec.2.1.symm⟩
-  | alloca elem count =>
-    cases count <;> simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
-      Option.pure_def, Option.some.injEq] at h
-    all_goals
-      obtain ⟨n, -, rfl⟩ := h
+  | alloca elem count bits =>
+    cases count with
+    | none =>
+      simp only [applyInstr, Option.bind_eq_bind, Option.bind_some, Option.bind_eq_some_iff,
+        Option.pure_def, Option.some.injEq] at h
+      obtain ⟨_, -, rfl⟩ := h
+      exact ⟨Mem.alloc_wf wf _, Nat.le_succ _⟩
+    | some c =>
+      simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff,
+        Option.pure_def, Option.some.injEq] at h
+      obtain ⟨_, -, _, -, rfl⟩ := h
       exact ⟨Mem.alloc_wf wf _, Nat.le_succ _⟩
   | call c =>
     cases intrinsic : memCall c with

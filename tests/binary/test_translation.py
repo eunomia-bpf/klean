@@ -446,6 +446,10 @@ def test_report_partitions_body_only():
     assert totals["universal_total"] == 2 and totals["sample_only"] == 1
     assert totals["body_universal_total"] == 2 and totals["body_sample_only"] == 1
     assert totals["body_universal_const"] == 2 and totals["body_receipts"] == 3
+    # A one-shot iterator must give the identical report: the partition is a
+    # single traversal, not two passes over the input.
+    assert tv.report(iter(receipts)) == totals
+    assert totals["receipts"] + totals["body_receipts"] == len(receipts)
 
 
 def test_stores():

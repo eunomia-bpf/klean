@@ -702,8 +702,8 @@ tiers = rp.tiers
 
 def replay(work, build, pack, lock, inventory, units, selectors=None):
     paths = {k: work / (k.replace("_", "-") + ".jsonl")
-             for k in [*PROPERTIES, *RETURNING, *PRIVATE, "reduced_stores", TEMPLATES, STEP_TEMPLATES, LOOPS,
-                       RETURNING_LOOPS, GOTOS]}
+             for k in [*PROPERTIES, *RETURNING, *PRIVATE, "reduced_stores", TEMPLATES,
+                       STEP_TEMPLATES, LOOPS, RETURNING_LOOPS, GOTOS]}
     totals = {k: Counter() for k in paths}
     assembly = Counter()
     with ExitStack() as stack, lock.open("a") as guard:

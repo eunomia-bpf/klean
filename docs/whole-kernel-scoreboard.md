@@ -2,17 +2,27 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `8cc9409f` (PR #1631, the current
-`origin/main` HEAD), superseding the `5602f72f` (PR #1554) consolidation
-below. No headline count in this refresh was re-measured: every
-updated row reconciles against the exact merged commit cited in its
-section, and the remaining rows retain their earlier property-specific
-measurements. The commits after `5602f72f` touch the extractor, SSA
-emission and replay locking, translation-receipt guards, negative
-soundness suites and the scoreboard checker itself, and change no
-count cited here. The header revision cited before the earlier
-refresh, bc8d092b, does not resolve in this repository's history and
-is not cited further.
+This scoreboard is consolidated at `d970dd5b` (PR #1441, the current
+`origin/main` HEAD), superseding the `1b2e769d` (PR #1667)
+consolidation below. No headline count in this refresh was
+re-measured: every updated row reconciles against the exact merged
+commit cited in its section, and the remaining rows retain their
+earlier property-specific measurements. The commits after
+`8f9856be` are a scoreboard-guard fail-closed repair (`8847aa14`,
+PR #1658), negative soundness pins for scalar intrinsic tampering
+(`eba00c23`, PR #1640), unsupported alloca modifiers
+(`d81d1b28`, PR #1642), scalar intrinsic signedness and overloads
+(`9136890c`, PR #1644), checked-overflow admission (`a0028bde`,
+PR #1662), unsigned alloca counts at their declared width
+(`23e2c4a3`, PR #1555), BusyBox console certificate fixtures in PR CI
+(`7ae35b3e`, PR #1445), empty call argument slots (`cc492072`,
+PR #1677), omitted LLVM parameter names (`bfcf99ac`, PR #1671),
+the straight-template receipt stream (`d2a3578e`, PR #1647),
+memory intrinsics with mistyped operands (`1b2e769d`, PR #1667)
+and a single-pass body-only partition in `tv.report`
+(`d970dd5b`, PR #1441), and change no count cited here. The header
+revision cited before the earlier refresh, bc8d092b, does not
+resolve in this repository's history and is not cited further.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -92,9 +102,9 @@ below, which record the producing replays.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `8cc9409f`
-(PR #1631) as the provenance index, superseding the `5602f72f`
-(PR #1554) index it replaces. Every updated row cites the exact
+This refresh consolidates `origin/main` at revision `d970dd5b`
+(PR #1441) as the provenance index, superseding the `1b2e769d`
+(PR #1667) index it replaces. Every updated row cites the exact
 merged commit that produced it; the remaining rows retain their
 earlier property-specific measurements and are not re-measured here.
 Every abbreviated commit id cited in this file resolves in git history.
@@ -116,7 +126,7 @@ python3 scripts/check_scoreboard.py --check-git --require-git-ok
 | Inductive SSA loop bounds | `65fcca87` (PR #1489) | 871 / 5,011 combined comparable; 1,219 expanded |
 | Universal SSA-to-binary translation validation | `d116b91b` (PR #1499) | 1,263 strict / 1,351 body universal proofs |
 | 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions |
-| Current `origin/main` HEAD (no count changed since `5602f72f`) | `8cc9409f` (PR #1631) | Bind indirectbr address and destinations in SSA inventory fingerprints; no scoreboard count re-measured |
+| Current `origin/main` HEAD (no count changed since `5602f72f`) | `d970dd5b` (PR #1441) | Single-pass body-only partition in `tv.report`; no scoreboard count re-measured since `8f9856be` (PR #1650) |
 | Architecture consolidation | `3ffd0eb8` (PR #1466) | `EndToEnd/*.lean` 26, `Linked*.lean` 22 |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
 | Console replay: RAM-coherent user stores | `3949025c` (PR #1340) | Linux 7.4 `do_syscall_64` fast-path replay |
@@ -147,12 +157,14 @@ The 126 / 316 split is the earlier, disjoint baseline in
 not be added or compared as if they were the same population: the
 126 are internal-body proofs for the whole function, while the 316
 are caller-only proofs for functions that make direct calls, whose
-bounds exclude callee work and guarantee no callee return. In that
-baseline, 94 of the 316 caller-only functions also pass the
-locality test (call-free cycles), 220 have call-free cycles and
-222 have calls in cycles under the historical classification,
-and all 126 internal proofs remain internal under the current
-checker.
+bounds charge caller steps only, exclude callee work and give no
+guarantee of callee termination: every reply, including poison or
+a fault, is covered, and a callee can return. In that baseline,
+94 of the 316 caller-only functions also pass the locality test
+(call-free cycles), so 220 of the full baseline is the loop-local
+count (126 internal-body plus 94 caller-only), leaving 222 with
+calls in cycles under the historical classification, and all 126
+internal proofs remain internal under the current checker.
 
 | Baseline snapshot (`b8658368`) | Cyclic | Internal-body | Caller-only (direct calls) | Combined |
 | --- | ---: | ---: | ---: | ---: |
@@ -164,8 +176,9 @@ checker.
 The Linux figures 107 and 287 in `tests/summary/README.md` are the
 Linux row above, and remain separate from the 201 historical
 direct-call step-bound functions, which count whole direct-call
-trees on the returning-call machine rather than caller-only loop
-bounds. The consolidated `65fcca87` counts above supersede this
+trees on the callee-executing call-stack machine
+([step bounds through direct callees](#step-bounds-through-direct-callees))
+rather than caller-only loop bounds. The consolidated `65fcca87` counts above supersede this
 baseline; the baseline is kept only to record the internal-body
 vs caller-only distinction.
 

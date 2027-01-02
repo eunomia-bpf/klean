@@ -66,7 +66,7 @@ inductive End where
 
 def boundary (f : Frame) : Option End :=
   match f.block.body, f.block.term with
-  | [], .cbr c _ _ => (evalVal f.rt 1 c).map (fun v => .branch (v != 0))
+  | [], .cbr c _ _ => (controlWord f.rt 1 c).map (fun v => .branch (v != 0))
   | [], .ret (some _) => some .ret
   | _, _ => none
 
@@ -584,7 +584,7 @@ def guarded (f : Effect.Frame) : Option (Bool × Control × Control) :=
     | some (.word c), some a, some b =>
       match a, b with
       | .word _, .word _ => none
-      | _, _ => some (c != 0, Effect.resume f rest (f.rt.bindResult dst a),
+      | _, _ => some (maskU 1 c != 0, Effect.resume f rest (f.rt.bindResult dst a),
                      Effect.resume f rest (f.rt.bindResult dst b))
     | _, _, _ => none
   | _ => none
@@ -671,13 +671,13 @@ theorem guarded_sound {f : Effect.Frame} {c t e} (ok : guarded f = some (c,t,e))
       all_goals
         cases ok
         simp only [Effect.next, body, Effect.internal, applyInstr, hv, ha, hb]
-        by_cases h : v = 0 <;> simp [h]
+        by_cases h : maskU 1 v = 0 <;> simp [h]
 
 def source (k : Nat → Prop) : Nat → Control → Prop
   | fuel+1, .running f =>
     match f.block.body, f.block.term with
     | [], .cbr c t e =>
-      match evalVal f.rt 1 c with
+      match controlWord f.rt 1 c with
       | some v => fork (v != 0) (source k fuel (jump f t)) (source k fuel (jump f e))
       | none => False
     | _, _ =>
@@ -1690,7 +1690,7 @@ def trace (a post : X86.Cpu) (act : Action) (k : Nat → Prop) : Nat → Bool �
   | fuel+1, need, .running f =>
     match f.block.body, f.block.term with
     | [], .cbr c t e =>
-      match evalVal f.rt 1 c with
+      match controlWord f.rt 1 c with
       | some v => fork (v != 0) (trace a post act k fuel need (jump f t))
           (trace a post act k fuel need (jump f e))
       | none => False

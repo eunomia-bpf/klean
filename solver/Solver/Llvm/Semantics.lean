@@ -261,6 +261,26 @@ def evalScalar (r : Rt) (bits : Nat) : Val → Option Scalar
 def evalVal (r : Rt) (bits : Nat) (v : Val) : Option Word :=
   (evalScalar r bits v).bind Scalar.concrete
 
+/-- The word a branch or switch reads: the operand at the terminator's width.
+Registers and arguments are held unmasked, so this masks them as literals are. -/
+def controlWord (r : Rt) (bits : Nat) (v : Val) : Option Word :=
+  (evalVal r bits v).map (maskU bits)
+
+/- A comparison or overflow bit is already within the i1 width. Generated
+branch proofs rely on `simp` to drop the mask from such a guard. -/
+@[simp] theorem boolWord_mod_two (p : Prop) [Decidable p] :
+    (if p then 1 else 0 : Nat) % 2 = if p then 1 else 0 := by
+  split <;> rfl
+
+@[simp] theorem boolToNat_mod_two (b : Bool) : b.toNat % 2 = b.toNat := by
+  cases b <;> rfl
+
+/-- A word already within the width is read as it is. -/
+theorem controlWord_of_lt {r : Rt} {bits : Nat} {v : Val} {x : Word}
+    (run : evalVal r bits v = some x) (small : x < 2 ^ bits) :
+    controlWord r bits v = some x := by
+  simp [controlWord, run, maskU, Nat.mod_eq_of_lt small]
+
 /-- Resolve an integer index value: a constant keeps its signed value; a
 register is read from the state at the index type's width. -/
 def idxVal (r : Rt) (s : GepStep) : Option Int :=
@@ -958,12 +978,30 @@ def memCall (c : Call) : Option String :=
   | .fn n => if isMemName n then some n else none
   | _ => none
 
-/-- Memory after a memory intrinsic. Pointers, length and volatile flag must be
+/-- A literal operand records its declared width. Other operands do not, so
+the extractor checks their types. -/
+def Val.literalFits (width : Nat) : Val → Bool
+  | .int bits _ => bits == width
+  | _ => true
+
+/-- An integer literal is never a pointer operand. -/
+def Val.literalPointer : Val → Bool
+  | .int .. => false
+  | _ => true
+
+/-- The literal operands of a memory intrinsic agree with its overload. -/
+def MemIntrinsic.literalsFit (op : MemIntrinsic) (w : Nat) (dst src len volatile : Val) : Bool :=
+  dst.literalPointer && (if op = .set then src.literalFits 8 else src.literalPointer) &&
+    len.literalFits w && volatile.literalFits 1
+
+/-- Memory after a memory intrinsic. Literal operands must have the overload's
+types. Pointers, length and volatile flag must be
 defined. A zero length accesses nothing. `memcpy` ranges must be equal or
 disjoint; `memmove` has no such condition. -/
 def applyMem (r : Rt) (name : String) (args : List Val) : Option Mem := do
   let (op, w) ← MemIntrinsic.parse name
   let [dst, src, len, volatile] := args | none
+  guard (op.literalsFit w dst src len volatile)
   let d ← evalVal r 64 dst
   let n ← evalVal r w len
   let _ ← evalVal r 1 volatile
@@ -1042,8 +1080,8 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         -- Keep the choice inside the word for symbolic conditions. A missing
         -- or poisoned unchosen operand must not affect the selected value.
         match evalScalar r ty.bits t, evalScalar r ty.bits f with
-        | some (.word a), some (.word b) => return bind (.word (if cv != 0 then a else b))
-        | a, b => return bind (← if cv != 0 then a else b)
+        | some (.word a), some (.word b) => return bind (.word (if maskU 1 cv != 0 then a else b))
+        | a, b => return bind (← if maskU 1 cv != 0 then a else b)
   | .zext fw tw v nneg => return bind (evalZext fw tw nneg (← evalScalar r fw v))
   | .sext fw tw v => return bind ((← evalScalar r fw v).map (mask tw ∘ signedOf fw))
   | .ptrtoint tw v => return bind (← evalPtrtoint tw (← evalScalar r 64 v))
@@ -1066,10 +1104,12 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
         | .word x => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) x
         | .poison => r.mem.storeLE (blockOf p) (ofsOf p) (typeSize elem) 0 true
       return { r with mem }
-  | .alloca elem count =>
+  | .alloca elem count bits =>
       let n ← match count with
-        | some c => evalVal r 64 c
+        | some c => (evalVal r bits c).map (maskU bits)
         | none => some 1
+      -- A block offset has 64 bits: a larger extent has no pointer encoding.
+      guard (allocSize elem * n < 2 ^ 64)
       let (mem, b) := r.mem.alloc (allocSize elem * n)
       return { bind (.word (ptrOf b 0)) with mem }
   | .call c =>
@@ -1189,9 +1229,9 @@ def finish (r : Rt) (ret : Ty) (term : Term) : Option Exit := do
   | .ret (some v) => return .done (← evalScalar r ret.bits v)
   | .ret none => return .done (.word 0)
   | .br t => return .jump t
-  | .cbr c t e => return .jump (if (← evalVal r 1 c) != 0 then t else e)
+  | .cbr c t e => return .jump (if (← controlWord r 1 c) != 0 then t else e)
   | .switch v d cases =>
-      let w ← evalVal r 64 v
+      let w ← controlWord r 64 v
       return .jump (((cases.find? fun c => mask 64 c.value == w).map Case.target).getD d)
   -- The template chooses the destination and may have effects. Neither is
   -- modeled here, so the fallthrough label is not a sound default.

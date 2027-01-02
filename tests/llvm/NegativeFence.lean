@@ -26,18 +26,34 @@ private def program (i : Instr) : Fn :=
 
 private def start : Rt := { mem := { next := 1, blocks := [] } }
 
--- The untampered load returns the stored word through `runFn`. `runLocal`
--- is the private-path executor and rejects the load because the alloca
--- block is not a private block, so its fence guard below is exercised
--- through the `runLocal` `isNone` form instead.
+-- The untampered load returns the stored word through `runFn`.
 #guard (runFn (program (.load (.i 64) (.reg "%p") 0)) 2 start).map Scalar.concrete
   == some (some 7)
 -- A fence in the same slot stops the whole function: no return value is
--- produced, in either executor, even with fuel to spare.
+-- produced, even with fuel to spare.
 #guard (runFn (program (.extram "fence" 0 .undef .undef)) 2 start).isNone
 #guard (runFn (program (.extram "fence" 0 .undef .undef)) 5 start).isNone
-#guard (Effect.runLocal (program (.extram "fence" 0 .undef .undef)) 2 start).isNone
-#guard (Effect.runLocal (program (.extram "fence" 0 .undef .undef)) 5 start).isNone
 -- The sibling unmodelled atomics stop the function the same way.
 #guard (runFn (program (.extram "atomicrmw" 64 (.int 64 1) .undef)) 2 start).isNone
-#guard (Effect.runLocal (program (.extram "cmpxchg" 64 (.int 64 0) (.int 64 1))) 2 start).isNone
+
+-- Private replay (`runLocal`) admits only private accesses, so the
+-- alloca/store prefix above faults at admission before a fence is
+-- reached. Use a scalar-only prefix with a return value independent of
+-- the candidate: removing the candidate or replacing it with a
+-- successful instruction still returns the prefix word.
+private def privateProgram (i : Instr) : Fn :=
+  { name := "f", params := [], ret := .i 64, blocks := [⟨"entry",
+      [⟨some "%base", .binop .add {} 64 (.int 64 3) (.int 64 4)⟩,
+       ⟨some "%old", i⟩], .ret (some (.reg "%base"))⟩] }
+
+-- Same-shape scalar control accepted by both executors.
+#guard (runFn (privateProgram (.binop .add {} 64 (.int 64 1) (.int 64 2))) 2 start).map Scalar.concrete
+  == some (some 7)
+#guard (Effect.runLocal (privateProgram (.binop .add {} 64 (.int 64 1) (.int 64 2))) 2 start).map Scalar.concrete
+  == some (some 7)
+-- A fence stops private replay in the same slot, even with fuel to spare.
+#guard (Effect.runLocal (privateProgram (.extram "fence" 0 .undef .undef)) 2 start).isNone
+#guard (Effect.runLocal (privateProgram (.extram "fence" 0 .undef .undef)) 5 start).isNone
+-- The sibling unmodelled atomics stop private replay the same way.
+#guard (Effect.runLocal (privateProgram (.extram "atomicrmw" 64 (.int 64 1) .undef)) 2 start).isNone
+#guard (Effect.runLocal (privateProgram (.extram "cmpxchg" 64 (.int 64 0) (.int 64 1))) 2 start).isNone

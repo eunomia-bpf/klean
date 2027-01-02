@@ -52,6 +52,70 @@ ARM = r'''%a = call i32 asm "add ${0:w}, ${1:w}, ${2:w}", "=r,r,r"(i32 %v, i32 3
   %b = call i32 asm ".arch_extension lse\0A\09ldaddal ${2:w}, ${0:w}, $1", "=r,=*Q,r,*Q"(ptr elementtype(i32) %p, i32 %a, ptr elementtype(i32) %p)'''
 
 
+class TagWordTest(unittest.TestCase):
+    """Canonical decimal tags name the little-endian word `.long` emits."""
+
+    def test_tag_word(self):
+        import templates as T
+        for text, expected in (("0", 0), ("20", 20), ("4294967295", 2**32 - 1)):
+            self.assertEqual(T.tag_word(text), expected)
+            self.assertEqual(int.from_bytes(
+                expected.to_bytes(4, "little"), "little"), expected)
+        for text in ("020", "00", "01", "4294967296", "-1", "0x10", "1_0", "", " 20"):
+            self.assertIsNone(T.tag_word(text))
+
+    def test_matchers_reject_leading_zero_and_overflow(self):
+        import templates as T
+        local = ('1: mov $1, $0\n2:\n.pushsection .fixups, "aM", @progbits, 12\n'
+                 '.balign 4\n.long (1b) - .\n.long (2b) - .\n@TAG@\n.popsection')
+        relative = ('7: movq $1, $0\n.pushsection .fixups, "aM", @progbits, 12\n'
+                    '.balign 4\n.long (7b) - .\n.long (${2:l}) - .\n@TAG@\n.popsection')
+        for tag in (".long 0", ".long 20", ".long 4294967295"):
+            self.assertIsNotNone(T.local_fixup(local.replace("@TAG@", tag)))
+            self.assertIsNotNone(T.relative_fixup(relative.replace("@TAG@", tag)))
+        for tag in (".long 020", ".long 4294967296", ".long -1", ".long 0x10"):
+            self.assertIsNone(T.local_fixup(local.replace("@TAG@", tag)))
+            self.assertIsNone(T.relative_fixup(relative.replace("@TAG@", tag)))
+
+
+class XaddAliasTest(unittest.TestCase):
+    """A source register that also forms the xadd destination address must
+    fail closed: the generated effect writes the source before computing the
+    address, so the store would land at the updated address. The vendored
+    model has the same ordering, which is why LockedAtomic.supported
+    excludes the aliased form (#1256)."""
+
+    def test_aliased_xadd_rejected(self):
+        # `lock xaddq %rsi, (%rsi)`: the source register is the base.
+        dst = D.memory("rsi", 0, "", True)
+        src = D.register("si", "q", 3)
+        with self.assertRaises(D.Unsupported):
+            D.effect("xadd", ".q", dst, src)
+
+    def test_aliased_xadd_index_rejected(self):
+        # Index form: the source register is the index.
+        dst = D.Operand("(%rsi,%rsi,1)", "(.mem {base := some .rsi, index := some .rsi, scale := .s1, lock := true})", D.MEM_VALUE, address=256, ea="{base := some .rsi, index := some .rsi, scale := .s1, lock := true}")
+        src = D.register("si", "q", 3)
+        with self.assertRaises(D.Unsupported):
+            D.effect("xadd", ".q", dst, src)
+
+    def test_non_aliased_xadd_kept(self):
+        # `lock xaddq %rcx, (%rsi)`: the source does not form the address.
+        dst = D.memory("rsi", 0, "", True)
+        src = D.register("cx", "q", 3)
+        law = D.effect("xadd", ".q", dst, src)
+        self.assertIn("(u.setReg z .rcx a).writeOperand z nr d (Value.trunc z (a + b))", law)
+
+    def test_aliased_xchg_kept(self):
+        # xchg writes the destination from the pre-state value too, but its
+        # effect only reads the destination before writing either operand;
+        # the alias guard is specific to xadd.
+        dst = D.memory("rsi", 0, "", True)
+        src = D.register("si", "q", 3)
+        law = D.effect("xchg", ".q", dst, src)
+        self.assertIn("u.writeOperand z nr d b", law)
+
+
 class DischargeTest(unittest.TestCase):
     def test_both_isa_steps(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -664,6 +728,56 @@ record reg=$0, kind=3
             result = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT, capture_output=True, text=True)
             self.assertNotEqual(result.returncode, 0)
             self.assertIn("decide", result.stdout)
+
+    def test_fault_access_local_fixup(self):
+        head = (r'\0A2:\0A .pushsection .fixups, \22aM\22, @progbits, 12\0A .balign 4'
+                r'\0A .long (1b) - .\0A .long (2b) - .\0A')
+        def error(slot):
+            return (r'.macro reg_tag type:req reg:req\0A.set .Lfound, 0\0A'
+                    r'.irp rs,eax,ecx\0A.ifc \5Creg, %\5Crs\0A.long \5Ctype\0A'
+                    r'.endif\0A.endr\0A.endm\0A'
+                    rf'reg_tag reg=${slot}, type=(17 $| ((-14) << 16)) \0A'
+                    r'.purgem reg_tag\0A .popsection\0A')
+        def row(insn, table, cs, ty, args):
+            site, = extract(f'%x = call {ty} asm sideeffect "1:\\09{insn}{head}{table}", '
+                            f'"{cs}"({args})')
+            return site
+        ptr = "ptr elementtype(i32) %p"
+        load = row("mov $1, $0", r".long 20\0A .popsection\0A", "=r,*m", "i64",
+                   "ptr elementtype(i64) %p")
+        swap = [row(f"{op} $0, $2", error(1), "=r,=r,=*m,0,1,*m", "{ i32, i32 }",
+                    f"{ptr}, i32 %v, i32 0, {ptr}") for op in ("xchgl", "lock xaddl")]
+        cas = row("lock cmpxchgl $3, $2", error(0), "=r,={ax},=*m,r,1,0,*m", "{ i32, i32 }",
+                  f"{ptr}, i32 %n, i32 %o, i32 0, {ptr}")
+        invalid = [
+            dict(load, text=load["text"].replace("(2b)", "(1b)")),
+            dict(load, text=load["text"].replace("2:", "nop\n2:")),
+            dict(load, text=load["text"] + "nop\n"),
+            dict(load, flags=[]),
+            dict(load, constraints="=r,m"),
+            dict(swap[0], text=swap[0]["text"].replace("reg=$1", "reg=$0")),
+            dict(swap[0], text=swap[0]["text"].replace("xchgl", "addl")),
+            dict(swap[1], text=swap[1]["text"].replace("lock ", "")),
+            dict(cas, text=cas["text"].replace("$3, $2", "$1, $2")),
+            dict(cas, operands=cas["operands"][:-1] + ["ptr elementtype(i32) %q"]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            with (work / "map").open("w+") as mapping:
+                report = D.discharge(map(json.dumps, [load, *swap, cas, *invalid]), work,
+                                     "llvm-mc", mapping)
+                mapping.seek(0)
+                index = list(map(json.loads, mapping))
+            self.assertEqual(report["platform_obligations"], {"faultMove": 1, "faultUpdate": 3})
+            self.assertTrue(all(row["category"] == D.TCB for row in index[4:]))
+            self.assertEqual(report["coverage"]["ConditionallyMachineVerified"], 0)
+            edges = [row["cfg"][0] for row in index[:4]]
+            self.assertEqual([e["access"] for e in edges], ["load", "update", "update", "update"])
+            self.assertEqual([e["tag"] for e in edges], [20] + ["17 | ((-14) << 16)"] * 3)
+            self.assertEqual([e.get("error_operand") for e in edges], [None, 1, 1, 0])
+            self.assertEqual([report["instructions"][row["instruction"]]["bytes"]
+                              for row in index[:4]],
+                             ["488b0e", "870e", "f00fc10e", "f00fb10e"])
 
     def test_fault_move_callbr(self):
         metadata = (r'\0A.pushsection .fixups, \22aM\22, @progbits, 12\0A.balign 4'

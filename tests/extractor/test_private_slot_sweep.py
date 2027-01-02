@@ -65,6 +65,18 @@ class PrivateSlotSweep(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             replayed(fn, {"private_returning_read_only": {}})
 
+    def test_marker_near_match_is_a_use_of_the_slot(self):
+        fn = parse("  call void @llvm.lifetime.startup(ptr %x)\n")
+        self.assertEqual({}, proposals(fn))
+
+    def test_slot_store_the_emitter_drops_is_not_erased(self):
+        # The emitter writes this store with undefined operands, which Lean keeps.
+        fn = parse("  store i32 ptrtoint (ptr @g to i32), ptr %x, align 4\n")
+        out = StringIO()
+        K.emit_lean_fn(out, fn)
+        self.assertIn("Val.undef Val.undef", out.getvalue())
+        self.assertEqual({}, proposals(fn))
+
     def test_shared_store_is_rejected(self):
         fn = parse("  store i32 %v, ptr %p, align 4\n")
         self.assertNotIn("private_read_only", proposals(fn))

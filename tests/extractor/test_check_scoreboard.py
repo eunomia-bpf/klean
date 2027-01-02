@@ -186,6 +186,110 @@ class CheckGit(unittest.TestCase):
         self.assertEqual(cs.check_git(self.root / "docs.md", []), ("ok", []))
 
 
+class RequireGitOk(CheckGit):
+    """--require-git-ok: a skipped or failed git check must not pass."""
+
+    def test_ok_on_full_history(self):
+        repo, head = self.make_repo()
+        path = repo / "scoreboard.md"
+        path.write_text("# T\n\nCited `" + head[:8] + "`.\n", encoding="utf-8")
+        report = cs.check_scoreboard(path, check_git_flag=True, require_git_ok=True)
+        self.assertTrue(report["ok"], report["errors"])
+        self.assertEqual(report["git"]["status"], "ok")
+
+    def test_missing_id_fails(self):
+        repo, _ = self.make_repo()
+        path = repo / "scoreboard.md"
+        path.write_text("# T\n\nCited `0000000`.\n", encoding="utf-8")
+        report = cs.check_scoreboard(path, check_git_flag=True, require_git_ok=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("git" in e for e in report["errors"]), report["errors"])
+
+    def test_shallow_clone_fails(self):
+        repo, head = self.make_repo()
+        shallow = self.root / "shallow"
+        subprocess.run(["git", "clone", "-q", "--depth", "1",
+                        "file://" + str(repo), str(shallow)], check=True)
+        path = shallow / "scoreboard.md"
+        path.write_text("# T\n\nCited `" + head[:8] + "`.\n", encoding="utf-8")
+        report = cs.check_scoreboard(path, check_git_flag=True, require_git_ok=True)
+        self.assertFalse(report["ok"])
+        self.assertEqual(report["git"]["status"], "skipped")
+
+    def test_outside_repo_fails(self):
+        path = self.root / "scoreboard.md"
+        path.write_text("# T\n\nCited `abc1234`.\n", encoding="utf-8")
+        report = cs.check_scoreboard(path, check_git_flag=True, require_git_ok=True)
+        self.assertFalse(report["ok"])
+
+    def test_require_implies_check_git_in_main(self):
+        repo, head = self.make_repo()
+        inside = repo / "scoreboard.md"
+        inside.write_text("# T\n\nCited `" + head[:8] + "`.\n", encoding="utf-8")
+        self.assertEqual(cs.main([str(inside), "--require-git-ok"]), 0)
+        outside = self.root / "scoreboard.md"
+        outside.write_text("# T\n\nCited `abc1234`.\n", encoding="utf-8")
+        self.assertEqual(cs.main([str(outside), "--require-git-ok"]), 1)
+
+
+class RequireLedger(unittest.TestCase):
+    """--require-ledger: a canonical ledger needs rows and citations."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.path = Path(tmp.name) / "scoreboard.md"
+
+    def write(self, text):
+        self.path.write_text(text, encoding="utf-8")
+        return self.path
+
+    def test_citation_only_fails_on_rows(self):
+        report = cs.check_scoreboard(
+            self.write("# T\n\nCited `abc1234`.\n"), require_ledger=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("no metric rows" in e for e in report["errors"]),
+                        report["errors"])
+        self.assertFalse(any("no local commit citations" in e
+                             for e in report["errors"]), report["errors"])
+
+    def test_table_without_citations_fails_on_citations(self):
+        report = cs.check_scoreboard(
+            self.write("# T\n\n" + table("| Row | 10 | 5 | 5 | 1 |\n")),
+            require_ledger=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("no local commit citations" in e
+                            for e in report["errors"]), report["errors"])
+        self.assertFalse(any("no metric rows" in e for e in report["errors"]),
+                         report["errors"])
+
+    def test_empty_ledger_fails_on_both(self):
+        report = cs.check_scoreboard(self.write("# T\n"), require_ledger=True)
+        self.assertFalse(report["ok"])
+        self.assertTrue(any("no metric rows" in e for e in report["errors"]),
+                        report["errors"])
+        self.assertTrue(any("no local commit citations" in e
+                            for e in report["errors"]), report["errors"])
+
+    def test_complete_ledger_passes(self):
+        report = cs.check_scoreboard(
+            self.write("# T\n\n" + table("| Row | 10 | 5 | 5 | 1 |\n")
+                       + "\nCited `abc1234`.\n"), require_ledger=True)
+        self.assertTrue(report["ok"], report["errors"])
+
+    def test_tracked_scoreboard_is_complete_ledger(self):
+        report = cs.check_scoreboard(
+            ROOT / "docs" / "whole-kernel-scoreboard.md", require_ledger=True)
+        self.assertTrue(report["ok"], report["errors"])
+
+    def test_main_exit_codes(self):
+        self.assertEqual(cs.main(
+            [str(self.write("# T\n\nCited `abc1234`.\n")), "--require-ledger"]), 1)
+        self.assertEqual(cs.main(
+            [str(self.write("# T\n\n" + table("| Row | 10 | 5 | 5 | 1 |\n")
+                            + "\nCited `abc1234`.\n")), "--require-ledger"]), 0)
+
+
 class CheckScoreboard(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

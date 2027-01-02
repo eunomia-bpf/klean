@@ -85,10 +85,22 @@ class State:
         return State(frozenset(words), written), ordered
 
 
+def lifetime_marker(ins):
+    """Mirror Klean.Llvm.lifetimeMarker on a direct call."""
+    return ins["op"] == "call" and not ins.get("indirect") and "checked" not in ins and \
+        re.match(r"llvm\.lifetime\.(start|end)", ins.get("callee") or "") is not None
+
+
 def intrinsic(ins):
-    """Propose only direct scalar calls handled internally by Klean.Llvm.scalarCall."""
+    """Propose only direct calls handled internally by the word evaluator.
+
+    Covers Klean.Llvm.scalarCall intrinsics, llvm.assume and lifetime
+    markers. A marker has no result, so it never enters store_definitions.
+    """
     if ins["op"] != "call" or ins.get("indirect") or "checked" in ins:
         return False
+    if lifetime_marker(ins):
+        return True
     # The emitter writes an assumption as a step which changes nothing.
     if ins.get("callee") == "llvm.assume":
         return True
@@ -127,7 +139,8 @@ def store_sources(initial, definitions):
             return keys
 
 
-def solve(fn, *, loop_visits=0):
+def solve(fn, *, loop_visits=0, calls=False):
+    """With calls, only a ranked StepBound is proposed, for the returning-call machine."""
     blocks = dict(fn["blocks"])
     if "entry" not in blocks or len(blocks) != len(fn["blocks"]):
         return {}
@@ -139,12 +152,12 @@ def solve(fn, *, loop_visits=0):
             return {}
         for ins in body[:-1]:
             op = ins["op"]
-            if op in TERMS or op in {"invoke", "extram", "callbr", "call_asm"}:
+            if op in TERMS or op in {"invoke", "extram", "callbr"} | (set() if calls else {"call_asm"}):
                 return {}
             if op == "call":
                 if "checked" in ins:
                     ops["checked"] += 1
-                elif not intrinsic(ins):
+                elif not intrinsic(ins) and not calls:
                     if ins.get("indirect"):
                         return {}
                     ops["external"] += 1
@@ -194,6 +207,14 @@ def solve(fn, *, loop_visits=0):
             selectors &= bool(known(out.words, term.get("cond", term.get("v"))))
 
     plans = {}
+    if calls:
+        # The row checkers read no facts about call results.
+        cfg = [(b, lengths[b], graph[b]) for b in blocks]
+        if scc_summary.rank_blocks(cfg, [], {}):
+            return {}
+        ranked = inductive_bound(fn, blocks, graph)
+        plan = ranked[0] if ranked else linear_bound(fn, blocks, graph)
+        return {"StepBound": plan} if plan else {}
     if not ops["call"] and selectors and (ops["cbr"] or ops["switch"]) and not ops["unreachable"]:
         plans["Dispatch"] = [(b, sorted(v[1:] for v in incoming[b].words))
                              for b in blocks if incoming[b].words]
@@ -513,7 +534,7 @@ def pairs(rows):
     return "[" + ", ".join(f"({json.dumps(b)}, {json.dumps(v)})" for b, v in rows) + "]"
 
 
-def statement(i, fn, key, plan):
+def statement(i, fn, key, plan, *, returns=False):
     ns = "Solver.EndToEnd." + key
     prop, proof, args = "Verified", "verified", ""
     if key == "Dispatch":
@@ -528,17 +549,19 @@ def statement(i, fn, key, plan):
     elif key in ("StepBound", "CallerBound") and isinstance(plan, dict):
         ns = "Solver.Certificate.LoopBound"
         args = f" {plan['limit']}"
+        prop, theorem = (("VerifiedReturning", "verifiedReturning") if returns
+                         else ("Verified", "verified"))
         if key == "CallerBound":
             return (f"theorem cert_{i} : {ns}.Responding {fn}{args} := "
                     f"Solver.Certificate.InductiveBound.Linear.responding_sound (a := {plan['rows']}) "
                     "(by decide +kernel)\n")
         if plan.get("ranking") in ("linear", "lexicographic"):
-            return (f"theorem cert_{i} : {ns}.Verified {fn}{args} := "
-                    f"Solver.Certificate.InductiveBound.Linear.verified (a := {plan['rows']}) "
+            return (f"theorem cert_{i} : {ns}.{prop} {fn}{args} := "
+                    f"Solver.Certificate.InductiveBound.Linear.{theorem} (a := {plan['rows']}) "
                     "(by decide +kernel)\n")
         if "rows" in plan:
-            return (f"theorem cert_{i} : {ns}.Verified {fn}{args} := "
-                    f"Solver.Certificate.InductiveBound.verified (rows := {plan['rows']}) "
+            return (f"theorem cert_{i} : {ns}.{prop} {fn}{args} := "
+                    f"Solver.Certificate.InductiveBound.{theorem} (rows := {plan['rows']}) "
                     "(by decide +kernel)\n")
         proof = f"verified (fuel := {plan['visits']})"
     else:

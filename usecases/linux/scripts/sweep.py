@@ -53,7 +53,8 @@ def partition(src, build, manifest):
         units[unit] = group
     for group in groups.values():
         group.update(later=Counter(), later_debt=Counter(), locked_kinds={},
-                     issued=Counter(), locked_issued=Counter(), closed=Counter())
+                     issued=Counter(), locked_issued=Counter(), closed=Counter(),
+                     locked_atomic=Counter())
     return groups, units
 
 
@@ -93,8 +94,12 @@ def ledger(work, extract, asm, units, lock, binary=None):
                     pending.remove(key)
                     closed[part] += 1
                     scope["closed"][part] += 1
+                    if site["kind"].startswith("x86Lock"):
+                        scope.setdefault("locked_closed", Counter())[site["kind"]] += 1
                 if site["kind"].startswith("x86Lock"):
                     scope["locked_issued"][site["kind"]] += 1
+                    if asm["instructions"][name].get("atomic") == name + "Atomic":
+                        scope["locked_atomic"][site["kind"]] += 1
             if fn not in after:
                 prefix[category] += 1
             else:
@@ -262,15 +267,20 @@ def assembly_tiers(counts, conditional, closed=0):
     return dict(local_tiers(total, local), ConditionallyMachineVerified=conditional, ClosedForProperty=closed)
 
 
-def locked_tiers(counts, conditional):
-    """Same sites, two different obligations. Sequential replay cannot prove atomicity."""
-    return dict(sequential=assembly_tiers(counts, conditional), concurrent=local_tiers(counts.total(), 0))
+def locked_tiers(counts, conditional, atomic):
+    """Same sites, two different obligations. Sequential replay cannot prove atomicity.
+
+    Atomicity receipts assume the x86-TSO word model, so they close nothing."""
+    if not 0 <= atomic <= conditional:
+        raise ValueError("atomicity receipt without a sequential one")
+    concurrent = dict(local_tiers(counts.total(), atomic), ConditionallyMachineVerified=atomic)
+    return dict(sequential=assembly_tiers(counts, conditional), concurrent=concurrent)
 
 
 def check_locked(report, extract):
     assembly = report["assembly"]
     expected = {kind: n for kind, n in extract["asm_kinds"].items() if kind.startswith("x86Lock")}
-    kinds, issued = {}, Counter()
+    kinds, issued, atomic = {}, Counter(), Counter()
     for scope in report["scopes"].values():
         rows = scope["locked_kinds"]
         if sum(rows.values(), Counter()) != scope["locked_by_category"]:
@@ -281,13 +291,32 @@ def check_locked(report, extract):
         if checked.keys() - rows.keys():
             raise ValueError("unexpected locked instruction receipt")
         issued.update(checked)
-        scope["locked_kinds"] = {k: locked_tiers(v, checked[k]) for k, v in rows.items()}
+        proved = scope.pop("locked_atomic")
+        if proved.keys() - rows.keys():
+            raise ValueError("unexpected atomicity receipt")
+        atomic.update(proved)
+        scope["locked_kinds"] = {k: locked_tiers(v, checked[k], proved[k]) for k, v in rows.items()}
     totals = sum(kinds.values(), Counter())
     if ({k: v.total() for k, v in kinds.items()} != expected
             or totals != assembly["locked_by_category"] or totals.total() != assembly["locked_templates"]):
         raise ValueError("locked instruction denominators disagree")
-    assembly["locked_kinds"] = {k: locked_tiers(v, issued[k]) for k, v in kinds.items()}
-    assembly["locked_tiers"] = locked_tiers(totals, issued.total())
+    assembly["locked_kinds"] = {k: locked_tiers(v, issued[k], atomic[k]) for k, v in kinds.items()}
+    assembly["locked_tiers"] = locked_tiers(totals, issued.total(), atomic.total())
+
+    # Project linked receipts onto the sequential tier only. A physical
+    # byte-step result does not close whole-program concurrency.
+    closed = Counter()
+    for scope in report["scopes"].values():
+        linked = scope.pop("locked_closed", Counter())
+        closed.update(linked)
+        for kind, n in linked.items():
+            tier = scope["locked_kinds"][kind]["sequential"]
+            if n > tier["ConditionallyMachineVerified"]:
+                raise ValueError("linked LOCK without a sequential receipt")
+            tier["ClosedForProperty"] = n
+    for kind, n in closed.items():
+        assembly["locked_kinds"][kind]["sequential"]["ClosedForProperty"] = n
+    assembly["locked_tiers"]["sequential"]["ClosedForProperty"] = closed.total()
 
 
 def check_partitions(report):
@@ -317,9 +346,11 @@ def scoped_tiers(groups, extract):
                              dispatch=dispatch.tiers(funcs.total(), data.get("dispatch", Counter())),
                              primary_debt=data["debt"], MissingBinaryBinding=sites.total()-data["closed"].total(),
                              memory_clobbers_by_category=data["clobbers"],
+                             locked_closed=data.get("locked_closed", Counter()),
                              locked_by_category=data["locked"],
                              locked_kinds=data["locked_kinds"],
                              locked_issued=data["locked_issued"],
+                             locked_atomic=data["locked_atomic"],
                              framed=data.get("framed", 0),
                              functions=local_tiers(funcs.total(), funcs["candidate"] + data.get("framed", 0)),
                              assembly=assembly_tiers(sites, data["issued"].total(), data["closed"].total()))

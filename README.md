@@ -19,6 +19,12 @@ A generic, zero-intrusion **C / C++ / LLVM IR / Assembly -> Lean 4** formal veri
 | [`docs/architecture.md`](docs/architecture.md) | Repository layout and module layering: top-level directory map, `solver/Solver/` layering, and the verification pipeline. |
 | [`docs/whole-kernel-scoreboard.md`](docs/whole-kernel-scoreboard.md) | Property-relative coverage ledger: `Extracted` / `LocallyCertified` / `ConditionallyMachineVerified` / `ClosedForProperty` counts per property. |
 | [`docs/ssa-counter-return.md`](docs/ssa-counter-return.md) | Case study: preemption-counter balance on a guarded SSA return. |
+| [`AGENTS.md`](AGENTS.md) | Contributor onboarding, module map, layering, and local verification. |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Getting started, Apache-2.0 inbound = outbound license, third-party policy. |
+| [`TRUSTBASE.md`](TRUSTBASE.md) | Trusted base: what the verification result relies on. |
+| [`LICENSE`](LICENSE) | Apache License, Version 2.0. |
+| [`NOTICE`](NOTICE) | Attribution and third-party notices. |
+| [`patches/README.md`](patches/README.md) | Verified upstream bug patches: format and submission guidelines. |
 
 ## M1 components
 
@@ -390,10 +396,10 @@ headers):
 
 - **`Solver.ThirdParty.MoverLogic`** (MIT, `stephenfreund/MoverLogicLeanProof`):
   mechanized Mover Logic for concurrency reduction and Rely-Guarantee reasoning.
-- **`Solver.ThirdParty.EDSL`** (Apache-2.0, `Irvinwop/eDieSeL`): C23 atomic
+- **`EDSL`** (Apache-2.0, `Irvinwop/eDieSeL`, pinned Lake dependency): C23 atomic
   weak-memory model (happens-before, release sequences, order coherence, proved
   reflection checker), x86-TSO word model, linearizability, kernel-checked ELF64
-  loader, 64-bit word math, and GNU C23/C++26 source semantics & VCG.
+  loader, and 64-bit word math.
 
 ## Patches
 

@@ -42,7 +42,7 @@ def matchesSite (js : List Nat) : Site → Bool
 def accepts (img : Image) (i : Nat) (r : Row) (st : Stmt) : Bool :=
   match st.body with
   | .call a =>
-    (scalarCall a).isSome ||
+    localCall a ||
     let js := choices img i a
     r.sites.any (matchesSite js) && js.all fun j =>
       (img.lookup j).any fun b => match a.callee with
@@ -88,7 +88,7 @@ private theorem checked (ok : checkPart g img part = true) (found : part.lookup 
 write exclusion follows from the post-fixpoint, including on back edges. -/
 theorem resolveCall (graph : check g = true) (row : g.lookup i = some r)
     (quiet : .write ∉ r.effects) {a : Call} {name}
-    (external : (scalarCall a).isSome = false)
+    (external : localCall a = false)
     (site : accepts img i r ⟨name, .call a⟩ = true) :
     choices img i a ≠ [] ∧ ∀ j ∈ choices img i a,
       ∃ b target, img.lookup j = some b ∧ g.lookup j = some target ∧ .write ∉ target.effects := by
@@ -136,7 +136,7 @@ inductive Transfer (img : Image) (c : CpuId) : State p d → Label → State p d
   | invoke {s : State p d} {f name a rest j b args rt x} (after : Rt)
       (pc : (s.cpus c).control = .running f)
       (call : f.block.body = ⟨name, .call a⟩ :: rest)
-      (external : (scalarCall a).isSome = false)
+      (external : localCall a = false)
       (target : j ∈ choices img (s.cpus c).arch.2.current a)
       (found : img.lookup j = some b) (entry : enter b.fn args rt = some x) :
       Transfer img c s .tau (switch s c ⟨j, ((s.cpus c).arch.2.current, resume f rest after) ::
@@ -147,7 +147,7 @@ inductive Transfer (img : Image) (c : CpuId) : State p d → Label → State p d
   | external {s t : State p d} {l f name a rest}
       (pc : (s.cpus c).control = .running f)
       (call : f.block.body = ⟨name, .call a⟩ :: rest)
-      (external : (scalarCall a).isSome = false)
+      (external : localCall a = false)
       (missing : choices img (s.cpus c).arch.2.current a = []) :
       Transfer img c s l t
 
@@ -155,34 +155,49 @@ def machine (img : Image) (p : Platform) (d : DeviceSpec) (bind : Hardware.Bindi
     MachineSemantics (DMA.platform (platform (stacked p)) d) where
   step s l t := Interleave (stacked p) d bind s l t ∨ Transfer img c s l t
 
-private def valid (g : Graph) (img : Image) (i : Nat) : Control → Prop
+/-- The control state of body `i` runs only statements admitted by `A`. -/
+def valid (g : Graph) (A : Nat → Row → Stmt → Bool) (i : Nat) : Control → Prop
   | .running f => ∃ r, g.lookup i = some r ∧ .write ∉ r.effects ∧
-      f.fn.blocks.all (blockOK img i r) = true ∧ blockOK img i r f.block = true
+      f.fn.blocks.all (fun b => localTerm b.term && b.body.all (A i r)) = true ∧
+      (localTerm f.block.term && f.block.body.all (A i r)) = true
   | _ => True
 
-private def inv (g : Graph) (img : Image) (c : CpuId) (s : State p d) : Prop :=
-  valid g img (s.cpus c).arch.2.current (s.cpus c).control ∧
-    ∀ k x, (k, x) ∈ (s.cpus c).arch.2.saved → valid g img k x
+/-- The active body and every saved caller are admitted. -/
+def inv (g : Graph) (A : Nat → Row → Stmt → Bool) (c : CpuId) (s : State p d) : Prop :=
+  valid g A (s.cpus c).arch.2.current (s.cpus c).control ∧
+    ∀ k x, (k, x) ∈ (s.cpus c).arch.2.saved → valid g A k x
 
 private theorem start (ok : checkPart g img img = true) (found : img.lookup i = some body)
     (row : g.lookup i = some r) (quiet : .write ∉ r.effects) (args : List Word) (rt : Rt) :
-    ∃ x, enter body.fn args rt = some x ∧ valid g img i x := by
+    ∃ x, enter body.fn args rt = some x ∧ valid g (accepts img) i x := by
   obtain ⟨_, entry, all⟩ := checked ok found row
   obtain ⟨blk, h⟩ := Option.isSome_iff_exists.mp entry
   exact ⟨.running ⟨body.fn, blk, entryState body.fn args rt⟩, by simp [enter, h],
     r, row, quiet, all, List.all_eq_true.mp all _ (List.mem_of_find?_eq_some h)⟩
 
-private def allowed : EffectRequest → Prop
+/-- A call request has no hardware handler, so it performs no write. -/
+def allowed : EffectRequest → Prop
   | .load .. | .fault .. | .call .. => True
   | _ => False
 
-private def safe (g : Graph) (img : Image) (i : Nat) : Outcome → Prop
-  | .tau x => valid g img i x
+def safe (g : Graph) (A : Nat → Row → Stmt → Bool) (i : Nat) : Outcome → Prop
+  | .tau x => valid g A i x
   | .ret _ => True
-  | .vis req k => allowed req ∧ ∀ res, valid g img i (k res)
+  | .vis req k => allowed req ∧ ∀ res, valid g A i (k res)
 
-private theorem safe_next {f : Frame} (addr : Resolve) (ok : valid g img i (.running f)) :
-    safe g img i (next addr f) := by
+variable {A : Nat → Row → Stmt → Bool}
+
+/-- An admitted statement is a call, which the local machine cannot turn into
+a write, or one the leaf exclusion already accepts. -/
+def Quiet (A : Nat → Row → Stmt → Bool) : Prop :=
+  ∀ i r st, A i r st = true → (∃ a, st.body = .call a) ∨ Solver.EndToEnd.ReadOnly.accepts st = true
+
+theorem accepts_quiet (img : Image) : Quiet (accepts img) := by
+  intro i r st h
+  cases body : st.body <;> simp_all [accepts]
+
+theorem safe_next {f : Frame} (addr : Resolve) (quietA : Quiet A) (ok : valid g A i (.running f)) :
+    safe g A i (next addr f) := by
   obtain ⟨r, row, quiet, all, here⟩ := ok
   obtain ⟨term, body⟩ := Bool.and_eq_true_iff.mp here
   unfold next
@@ -197,7 +212,7 @@ private theorem safe_next {f : Frame} (addr : Resolve) (ok : valid g img i (.run
         exact ⟨r, row, quiet, all, List.all_eq_true.mp all b (List.mem_of_find?_eq_some found)⟩
   · rename_i st rest eq
     rw [eq, List.all_cons, Bool.and_eq_true] at body
-    have tail (t : Rt) : valid g img i (resume f rest t) :=
+    have tail (t : Rt) : valid g A i (resume f rest t) :=
       ⟨r, row, quiet, all, Bool.and_eq_true_iff.mpr ⟨term, body.2⟩⟩
     dsimp only
     split
@@ -205,7 +220,8 @@ private theorem safe_next {f : Frame} (addr : Resolve) (ok : valid g img i (.run
       · exact tail _
       · exact ⟨trivial, fun _ => trivial⟩
     · rename_i ext
-      cases ins : st.body <;> simp [accepts, Solver.EndToEnd.ReadOnly.accepts, internal, ins] at body ext
+      have shape := quietA i r st body.1
+      cases ins : st.body <;> simp [Solver.EndToEnd.ReadOnly.accepts, internal, ins] at shape ext
       all_goals
         dsimp only
         split
@@ -214,10 +230,11 @@ private theorem safe_next {f : Frame} (addr : Resolve) (ok : valid g img i (.run
           cases res <;> dsimp only <;> repeat' first | exact tail _ | trivial | split
         all_goals exact ⟨trivial, fun _ => trivial⟩
 
-private def preserved (s : State p d) (l : Label) (t : State p d) : Prop :=
+/-- No memory change and no write label. -/
+def preserved (s : State p d) (l : Label) (t : State p d) : Prop :=
   t.memory = s.memory ∧ t.memorySys = s.memorySys ∧ Solver.EndToEnd.ReadOnly.readLabel l
 
-private theorem handler {req res} (h : Handle (stacked p) d bind s c req res l t)
+theorem handler {req res} (h : Handle (stacked p) d bind s c req res l t)
     (ok : allowed req) : preserved s l t := by
   cases h with
   | read | fault => exact ⟨rfl, rfl, trivial⟩
@@ -227,19 +244,19 @@ private theorem handler {req res} (h : Handle (stacked p) d bind s c req res l t
     exact ⟨rfl, rfl, by simp [Bus.Access.event, space, w, Solver.EndToEnd.ReadOnly.readLabel]⟩
   | _ => exact False.elim ok
 
-private theorem cpu (step : selected (p := stacked p) (d := d) bind c s l t)
-    (h : valid g img i (s.cpus c).control) :
-    valid g img i (t.cpus c).control ∧ preserved s l t := by
+theorem cpu (step : selected (p := stacked p) (d := d) bind c s l t) (quietA : Quiet A)
+    (h : valid g A i (s.cpus c).control) :
+    valid g A i (t.cpus c).control ∧ preserved s l t := by
   cases step with
   | tau f x pc nextEq =>
     rw [pc] at h
-    have ok := safe_next (Hardware.resolve bind s c) h
+    have ok := safe_next (Hardware.resolve bind s c) quietA h
     rw [nextEq] at ok
-    exact ⟨by simpa [setControl] using (show valid g img i x from ok), rfl, rfl, trivial⟩
+    exact ⟨by simpa [setControl] using (show valid g A i x from ok), rfl, rfl, trivial⟩
   | ret => exact ⟨by simp [setControl, valid], rfl, rfl, trivial⟩
   | vis u f req k res l pc nextEq handled =>
     rw [pc] at h
-    have ok := safe_next (Hardware.resolve bind s c) h
+    have ok := safe_next (Hardware.resolve bind s c) quietA h
     rw [nextEq] at ok
     exact ⟨by simpa [setControl] using ok.2 res, handler (t := u) handled ok.1⟩
 
@@ -263,8 +280,8 @@ theorem arch {s t : System p d} (step : Interleave p d bind s l t) (c : CpuId) :
       simp only [setControl]; split <;> exact eq
 
 private theorem transfer (graph : check g = true) (ok : checkPart g img img = true)
-    (h : inv g img c s) (step : Transfer img c s l t) :
-    inv g img c t ∧ preserved s l t := by
+    (h : inv g (accepts img) c s) (step : Transfer img c s l t) :
+    inv g (accepts img) c t ∧ preserved s l t := by
   obtain ⟨cur, stack⟩ := h
   cases step with
   | pop pc saved =>
@@ -275,7 +292,7 @@ private theorem transfer (graph : check g = true) (ok : checkPart g img img = tr
   | invoke after pc call ext target found entry =>
     rw [pc] at cur
     obtain ⟨r, row, quiet, all, here⟩ := cur
-    simp only [blockOK, call, List.all_cons, Bool.and_eq_true] at here
+    simp only [call, List.all_cons, Bool.and_eq_true] at here
     obtain ⟨b, dest, eq, lookup, absent⟩ := (resolveCall graph row quiet ext here.2.1).2 _ target
     cases Option.some.inj (found.symm.trans eq)
     obtain ⟨x, entered, initial⟩ := start ok found lookup absent _ _
@@ -290,7 +307,7 @@ private theorem transfer (graph : check g = true) (ok : checkPart g img img = tr
   | external pc call ext missing =>
     rw [pc] at cur
     obtain ⟨r, row, quiet, _, here⟩ := cur
-    simp only [blockOK, call, List.all_cons, Bool.and_eq_true] at here
+    simp only [call, List.all_cons, Bool.and_eq_true] at here
     exact False.elim ((resolveCall graph row quiet ext here.2.1).1 missing)
 
 /-- Same per-CPU observations as the leaf contract, including transfers.
@@ -315,7 +332,7 @@ def roots (g : Graph) : Image → Bool
   | .fork _ a b => roots g a && roots g b
   | .leaf i _ => (g.lookup i).any fun r => decide (.write ∉ r.effects)
 
-private theorem root (h : roots g part = true) (found : part.lookup i = some body) :
+theorem root (h : roots g part = true) (found : part.lookup i = some body) :
     ∃ r, g.lookup i = some r ∧ .write ∉ r.effects := by
   induction part with
   | leaf k b =>
@@ -334,21 +351,22 @@ theorem verified (graph : check g = true) (ok : checkPart g img img = true)
   intro i b found p d bind c s args rt
   obtain ⟨r, row, absent⟩ := root quiet found
   obtain ⟨x, entry, init⟩ := start ok found row absent args rt
-  have initial : inv g img c (switch s c ⟨i, []⟩ x) := by
+  have initial : inv g (accepts img) c (switch s c ⟨i, []⟩ x) := by
     simpa [inv, switch, DMA.update] using init
-  have step : ∀ u l v, inv g img c u → (machine img p d bind c).step u l v → inv g img c v := by
+  have step : ∀ u l v, inv g (accepts img) c u → (machine img p d bind c).step u l v →
+      inv g (accepts img) c v := by
     rintro u l v hu (hw | call)
     · unfold inv
       rw [arch hw c]
       rcases Solver.EndToEnd.SSA.frame hw c with same | exec
       · rwa [same]
-      exact ⟨(cpu exec hu.1).1, hu.2⟩
+      exact ⟨(cpu exec (accepts_quiet img) hu.1).1, hu.2⟩
     exact (transfer graph ok hu call).1
   refine ⟨x, entry, trivial, fun _ _ _ _ _ => trivial, ?_, fun _ _ _ => trivial⟩
   intro u hr l v run
   have hu := Reachable.invariant_induction initial step u hr
   rcases run with exec | call
-  · exact (cpu exec hu.1).2
+  · exact (cpu exec (accepts_quiet img) hu.1).2
   exact (transfer graph ok hu call).2
 
 /-- A caller may have unrelated open effects. Its read-only call sites

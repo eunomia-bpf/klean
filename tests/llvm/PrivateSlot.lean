@@ -74,3 +74,19 @@ example : PrivateSlot.readOnly (one [stmt (some "x") (.alloca (.i 32) none),
     marker "llvm.lifetime.start.p0" "x", marker "external" "x"]) = false := by decide +kernel
 example : PrivateSlot.readOnly (one [marker "llvm.lifetime.start.p0" "p"]) = false := by
   decide +kernel
+
+/- Only the two marker intrinsics are slot steps; a near match is a use of the
+slot, with or without the older size argument on the real marker. -/
+example : PrivateSlot.readOnly (one [stmt (some "x") (.alloca (.i 32) none),
+    marker "llvm.lifetime.startup" "x"]) = false := by decide +kernel
+example : PrivateSlot.readOnly (one [stmt (some "x") (.alloca (.i 32) none),
+    stmt none (.call { callee := .fn "llvm.lifetime.start.p0",
+                       args := [.int 64 4, .reg "x"], ret := none })]) = true := by
+  decide +kernel
+
+/- At a slot marker the returning machine has no external-return step, while an
+ordinary external call still has one. -/
+example : PrivateSlot.slotAccess framed (marker "llvm.lifetime.start.p0" "x") = true := by
+  decide +kernel
+example : Klean.Llvm.Effect.localCall
+    { callee := .fn "external", args := [.reg "p"], ret := none } = false := by decide +kernel

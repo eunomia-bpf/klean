@@ -24,6 +24,24 @@ example : decode [0xf9] = some (.user ⟨.flagop .stc, 1⟩) := by decide +kerne
 #guard (decode [0x66, 0xc1, 0xc0]).isNone
 #guard (decode [0x0f, 0x43, 0xc1, 0xc3]).isNone
 
+-- Counter branches: rel8 only; `67` selects ECX over RCX.
+example : decode [0xe3, 0xfe] = some (.user ⟨.jcxz false (-2), 2⟩) := by decide +kernel
+example : decode [0x67, 0xe3, 0xfe] = some (.user ⟨.jcxz true (-2), 3⟩) := by decide +kernel
+example : decode [0xe0, 0xfe] = some (.user ⟨.loop .loop false (-2), 2⟩) := by decide +kernel
+example : decode [0xe1, 0xfe] = some (.user ⟨.loop .loope false (-2), 2⟩) := by decide +kernel
+example : decode [0xe2, 0xfe] = some (.user ⟨.loop .loopne false (-2), 2⟩) := by decide +kernel
+example : decode [0x67, 0xe0, 0xfe] = some (.user ⟨.loop .loop true (-2), 3⟩) := by decide +kernel
+example : decode [0x67, 0xe1, 0xfe] = some (.user ⟨.loop .loope true (-2), 3⟩) := by decide +kernel
+example : decode [0x67, 0xe2, 0xfe] = some (.user ⟨.loop .loopne true (-2), 3⟩) := by decide +kernel
+#guard (decode [0xe3]).isNone
+#guard (decode [0xe0]).isNone
+#guard (decode [0x67, 0xe3]).isNone
+#guard (decode [0x67, 0xe0]).isNone
+#guard (decode [0xe3, 0xfe, 0x90]).isNone
+#guard (decode [0x67, 0x67, 0xe3, 0xfe]).isNone
+#guard (decode [0x66, 0xe3, 0xfe]).isNone
+#guard (decode [0x48, 0xe3, 0xfe]).isNone
+
 namespace FlowTest
 open Solver.Certificate.LinkedFlow
 
@@ -52,6 +70,33 @@ example : Verified 0 0 [((0, false), [0xf8]), ((1, false), [0xc3])] false :=
   verified (by decide +kernel)
 example : Verified 0 0 [((0, false), [0xf9]), ((1, false), [0xc3])] false :=
   verified (by decide +kernel)
+
+-- Both successors of a counter branch must be present: the taken
+-- target and the fall-through. Dropping either rejects the graph.
+#guard check [((0, false), [0xe3, 0xfe]), ((2, false), [0xc3])] false 0
+#guard check [((0, false), [0xe3, 0x01]), ((2, false), [0xc3]), ((3, false), [0xc3])] false 0
+#guard !check [((0, false), [0xe3, 0x01]), ((2, false), [0xc3])] false 0
+#guard !check [((0, false), [0xe3, 0x01]), ((3, false), [0xc3])] false 0
+#guard !check [((0, false), [0xe3, 0xfe])] false 0
+#guard !check [((0, false), [0xe3])] false 0
+#guard check [((0, false), [0x67, 0xe3, 0xfe]), ((1, false), [0xc3]), ((3, false), [0xc3])] false 0
+#guard !check [((0, false), [0x67, 0xe3, 0xfe]), ((3, false), [0xc3])] false 0
+#guard !check [((0, false), [0x67, 0xe3, 0xfe]), ((1, false), [0xc3])] false 0
+#guard check [((0, false), [0xe0, 0xfe]), ((2, false), [0xc3])] false 0
+#guard !check [((0, false), [0xe0, 0xfe])] false 0
+#guard check [((0, false), [0xe0, 0x01]), ((2, false), [0xc3]), ((3, false), [0xc3])] false 0
+#guard !check [((0, false), [0xe0, 0x01]), ((2, false), [0xc3])] false 0
+#guard !check [((0, false), [0xe0, 0x01]), ((3, false), [0xc3])] false 0
+#guard check [((0, false), [0xe1, 0x01]), ((2, false), [0xc3]), ((3, false), [0xc3])] false 0
+#guard check [((0, false), [0xe2, 0x01]), ((2, false), [0xc3]), ((3, false), [0xc3])] false 0
+#guard check [((0, false), [0x67, 0xe2, 0x01]), ((3, false), [0xc3]), ((4, false), [0xc3])] false 0
+#guard !check [((0, false), [0x67, 0xe2, 0x01]), ((3, false), [0xc3])] false 0
+#guard !check [((0, false), [0x67, 0xe2, 0x01]), ((4, false), [0xc3])] false 0
+
+example : Verified 0 0 [((0, false), [0xe3, 0x01]), ((2, false), [0xc3]),
+    ((3, false), [0xc3])] false := verified (by decide +kernel)
+example : Verified 0 0 [((0, false), [0xe0, 0x01]), ((2, false), [0xc3]),
+    ((3, false), [0xc3])] false := verified (by decide +kernel)
 
 end FlowTest
 

@@ -8,7 +8,8 @@ an LLVM instruction other than a load that names such a counter, since it may
 write it or let its address escape, and an assembly template that spells the
 counter's symbol. Writes through a pointer obtained elsewhere
 remain part of the premise below. For every function the search proposes an entry requirement, a peak,
-the alternative net changes and the net heights of each block. Lean checks
+the alternative net changes, the alternative constant outcomes and the heights of
+each block. Lean checks
 all of them on the projected call graph (`Solver.Resource.check`).
 
 Indirect calls, unmatched assembly and functions without a definition in the
@@ -20,11 +21,33 @@ of the theorem.
 Rules with exclusions, conditional acquisition or per-object names are not
 counters; functions using them, and their callers, receive no summary.
 
+A compare-and-exchange which writes back the counter bits of a value read
+earlier in the same invocation restores the counter saved at that read. It is
+recognized only in the form `new = (x & flags) | (saved & ~flags)`, where
+`saved` is the 64-bit read itself or its low 32 bits sign-extended, and only if
+the block branches on its success flag. The restore happens on the success edge.
+For the 32-bit form, restoring the low 32 bits sign-extends them, so the
+restore is valid only while the saved counter stays below 2^31. No checked
+bound proves that here, so a narrow restore records the
+`narrow-restore-bound` assumption, marks the function open, and propagates to
+its callers: such a function never acquires an unconditional restore
+certificate.
+
+Under the same conditions on its result, a compare-and-exchange which writes
+`(x & flags) | K` or the literal `K`, where `K` has no flag bits, sets the
+counter to `K` on the success edge.
+
+Where a component of the call graph has no bounded height, or a summary has an
+entry requirement or several net changes, blocks are copied per outcome of the
+SSA values which more than one block branches on. Lean checks the copy against
+the original blocks, definitions and branch arms (`checkSplits`), so the premise
+is stated over the original graph. Distinct values are never related.
+
   python3 solver/flow/resource_tx.py --work-dir ir --pack pack.toml \\
       --out-dir out --json report.json
 """
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, namedtuple
 import json
 from pathlib import Path
 import re
@@ -37,6 +60,8 @@ from scc_summary import tarjan
 
 ROOT = Path(__file__).resolve().parents[2]
 PREFIX = {"acq": "acq", "rel": "rel", "req": "need"}
+# A height which is a constant. A plain integer is a net change since entry.
+Fixed = namedtuple("Fixed", "value")
 
 
 def effects_of(rule, resource):
@@ -59,14 +84,19 @@ def effects_of(rule, resource):
 
 
 def primitive(kind, n):
-    """Requirement, peak and net change of one action."""
-    return {"acq": (0, n, (n,)), "rel": (n, 0, (-n,)), "need": (1, 0, (0,))}[kind]
+    """Requirement, peak, net change and constant outcomes of one action."""
+    return {"acq": (0, n, (n,), ()), "rel": (n, 0, (-n,), ()), "need": (1, 0, (0,), ())}[kind]
 
 
 def counters(rules, resource):
     """Globals whose unit increment the pack declares to acquire the resource."""
     return {key[1] for key, role in rules.items() if key[0] == "asm_globals"
             and effects_of(rules.get(("asm", role + "Inc"), []), resource) == ["acq"]}
+
+
+def flag_masks(rules):
+    """Bits each bound counter keeps as flags, from the pack's [flag_masks]."""
+    return {key[1]: mask for key, mask in rules.items() if key[0] == "flag_masks"}
 
 
 def update(site, selector, bound, flags):
@@ -89,6 +119,113 @@ def update(site, selector, bound, flags):
     if op == "or" and value & mask & ~flags == 0:
         return []
     return None
+
+
+def constant(text, value):
+    """Whether an LLVM i64 literal has these bits."""
+    return bool(re.fullmatch(r"-?\d+", str(text))) and (int(text) - value) % (1 << 64) == 0
+
+
+def saved_read(new, defs, flags):
+    """The SSA value whose counter bits `new` writes and whether it is narrow.
+
+    Narrow means the saved value passes through a 32-bit round trip
+    (`shl`/`ashr 32` or `trunc`/`sext` through `i32`), so its restore
+    depends on the saved counter staying below 2^31.
+    """
+    def masked(name, mask):
+        ins = defs.get(name, {})
+        if ins.get("op") == "and" and ins["ty"] == "i64" and constant(ins["rhs"], mask):
+            return ins["lhs"]
+
+    top = defs.get(new, {})
+    if not flags or top.get("op") != "or" or top["ty"] != "i64":
+        return None
+    for flag, value in ((top["lhs"], top["rhs"]), (top["rhs"], top["lhs"])):
+        value = masked(value, ~flags)
+        if masked(flag, flags) is None or value is None:
+            continue
+        ins = defs.get(value, {})
+        low = defs.get(ins.get("lhs"), {})
+        if (ins.get("op") == "ashr" and ins["rhs"] == "32" and low.get("op") == "shl"
+                and low["rhs"] == "32" and low["ty"] == "i64"):
+            return low["lhs"], True
+        if ins.get("op") == "sext" and ins["from"] == "i32":
+            cut = defs.get(ins["v"], {})
+            if cut.get("op") == "trunc" and cut["from"] == "i64" and cut["to"] == "i32":
+                return cut["v"], True
+        return value, False
+
+
+def written_constant(new, defs, flags):
+    """The counter bits `new` writes, if they do not depend on any value."""
+    def literal(text):
+        # A full-word write sets the counter bits of the literal; flag bits
+        # in it belong to the flags, so they are dropped, not rejected.
+        if re.fullmatch(r"-?\d+", str(text)):
+            value = int(text) % (1 << 64)
+            return value & ~flags
+
+    def flags_only(name):
+        ins = defs.get(name, {})
+        return bool(flags) and ins.get("op") == "and" and ins["ty"] == "i64" \
+            and constant(ins["rhs"], flags)
+
+    if literal(new) is not None:
+        return literal(new)
+    if flags_only(new):
+        return 0
+    top = defs.get(new, {})
+    if top.get("op") == "or" and top["ty"] == "i64":
+        for part, other in ((top["lhs"], top["rhs"]), (top["rhs"], top["lhs"])):
+            if flags_only(part) and literal(other) is not None:
+                return literal(other)
+    return None
+
+
+def write_of(ins, block, defs, bound, flags, masks=None):
+    """The action of a compare-and-exchange which restores a saved value or sets
+    a constant, the SSA value it restores and the success label, if the block
+    branches on its result. Only the exact 64-bit form `cmpxchgq $3, %gs:$2`
+    writes the full word at the global; other widths write only part of it and
+    the operand order names the old value, so they do not count."""
+    site = ins["site"]
+    selector = extract.asm_selector(site)
+    if (selector[0] != "asm_globals" or selector[1] not in bound or selector[2] != "cmpxchg"
+            or site["constraints"].split(",")[:6] != ["={@ccz}", "={ax}", "=*m", "r", "1", "*m"]
+            or extract.asm_text(site).strip().lower().rstrip(";").strip()
+            != f"cmpxchgq $3, %gs:$2"):
+        return None
+    values = [o for o in site["operands"] if not o.endswith(" @" + selector[1])]
+    new = re.fullmatch(rf"i64 (%{extract.SYMBOL}|-?\d+)", values[0]) if len(values) == 2 else None
+    term = block[-1]
+    if not new or term["op"] != "cbr" or term["t"] == term["f"]:
+        return None
+    flag = defs.get(term["cond"], {})
+    field = defs.get(flag.get("v"), {})
+    if (flag.get("op") != "trunc" or flag["to"] != "i1" or field.get("op") != "extractvalue"
+            or not field["raw"].endswith(f" {ins['result']}, 0")):
+        return None
+    # The write moves to the success edge, so no action may follow it here.
+    after = block[next(k for k, other in enumerate(block) if other is ins) + 1:]
+    if any("site" in i or i["op"] in ("call", "callbr") and not i.get("callee", "").startswith(
+            "llvm.assume") for i in after):
+        return None
+    # Pack-declared flag bits count as flags, as elsewhere in the scan, so a
+    # constant touching only those bits is still a counter constant.
+    effective = flags | (masks or {}).get(selector[1], 0)
+    value = written_constant(new[1], defs, effective)
+    if value is not None:
+        return ("set", value), None, term["t"], False
+    found = saved_read(new[1], defs, effective)
+    if found is None:
+        return None
+    name, narrow = found
+    read = defs.get(name, {})
+    if "site" not in read or extract.asm_selector(read["site"]) != (
+            "asm_globals", selector[1], "read") or read["site"]["signature"].split()[-1:] != ["i64"]:
+        return None
+    return ("restore", 0), name, term["t"], narrow
 
 
 def exposes(line, names):
@@ -116,9 +253,10 @@ def template_names(site, names):
     return any(re.search(rf"(?<![\w.]){re.escape(n)}(?![\w.$])", text) for n in names)
 
 
-def scan(unit, path, rules, resource, flags=0):
+def scan(unit, path, rules, resource, flags=0, masks=None):
     """Keep the control flow, the ordered counter actions and the direct calls."""
     bound = counters(rules, resource)
+    masks = flag_masks(rules) if masks is None else masks
     for fn in extract.iter_functions(path.read_text()):
         name = fn["name"]
         if not name:
@@ -136,8 +274,25 @@ def scan(unit, path, rules, resource, flags=0):
             row["reason"] = "unmodeled counter update"
             yield row
             continue
+        defs = {i["result"]: i for _, b in fn["blocks"] for i in b if i.get("result")}
+        writes = {}
+        for k, (_, b) in enumerate(fn["blocks"]):
+            for i in b:
+                if "site" in i and (found := write_of(i, b, defs, bound, flags, masks)):
+                    writes.setdefault(k, set()).add((id(i), found))
+        saved = {name for _, (act, name, _, _) in
+                 ((k, w) for k, ids in writes.items() for _, w in ids) if name}
+        if len(saved) > 1:
+            # One frame holds one saved value.
+            writes = {k: {(i, w) for i, w in ids if not w[1]} for k, ids in writes.items()}
+            saved = set()
+        if any(w[3] for ids in writes.values() for _, w in ids):
+            # A narrow restore needs the saved counter below 2^31, which no
+            # checked bound proves: record it as an open premise.
+            row["assumptions"].add("narrow-restore-bound")
+            row["open"] = True
         blocks = []
-        for _, block in fn["blocks"]:
+        for k, (_, block) in enumerate(fn["blocks"]):
             term = block[-1] if block else {}
             op = term.get("op")
             targets = [term[k] for k in ("target", "t", "f", "default") if k in term]
@@ -164,8 +319,19 @@ def scan(unit, path, rules, resource, flags=0):
                 if "site" in ins and template_names(ins["site"], bound):
                     row["reason"] = "unmodeled counter update"
                     break
+                # Only the exact instruction write_of recognized for this
+                # block is exempt; any other cmpxchg naming the counter
+                # falls through to the rule/update checks below and is
+                # rejected there, never silently dropped.
+                if "site" in ins and id(ins) in {i for i, _ in writes.get(k, ())}:
+                    continue
                 rule = summary.lookup(selector, rules)
-                if rule is not None:
+                if "site" in ins and selector[-1] == "cmpxchg":
+                    row["reason"] = "unmodeled counter update"
+                    break
+                if ins.get("result") in saved:
+                    acts.append(("save", 0))
+                elif rule is not None:
                     found = effects_of(rule, resource)
                     if found is None:
                         row["reason"] = "rule is not a counter action"
@@ -173,7 +339,9 @@ def scan(unit, path, rules, resource, flags=0):
                     acts += [(a, 1) for a in found]
                 elif "site" in ins:
                     if any(names_global(o, n) for o in ins["site"]["operands"] for n in bound):
-                        found = update(ins["site"], selector, bound, flags)
+                        name = next(n for n in bound if any(names_global(o, n)
+                                                            for o in ins["site"]["operands"]))
+                        found = update(ins["site"], selector, bound, flags | masks.get(name, 0))
                         if found is None:
                             row["reason"] = "unmodeled counter update"
                             break
@@ -189,8 +357,74 @@ def scan(unit, path, rules, resource, flags=0):
         if not row["reason"]:
             for src, dst in cfg["edges"]:
                 blocks[src]["succ"].append(dst)
+            add_branches(blocks, fn["blocks"], labels)
+            for src, ids in writes.items():
+                for _, (action, _, target, _) in ids:
+                    dest, new = labels[target.lstrip("%")], len(blocks)
+                    succ = blocks[src]["succ"]
+                    succ[succ.index(dest)] = new
+                    added = dict(acts=[action], succ=[dest], ret=False)
+                    if "arms" in blocks[0]:
+                        blocks[src]["arms"] = [(new if j == dest else j, c) for j, c in blocks[src]["arms"]]
+                        added.update(defs=[], test=None, arms=[(dest, None)])
+                    blocks.append(added)
             row["blocks"] = blocks
         yield row
+
+
+def add_branches(blocks, source, labels):
+    """Number the values which two blocks branch on. Record where each is
+    defined and which outcome of it each arm needs."""
+    conds = [b[-1]["cond"] if b and b[-1]["op"] == "cbr" else "" for _, b in source]
+    uses = Counter(c for c in conds if c.startswith("%"))
+    ids = {name: v for v, name in enumerate(sorted(c for c, n in uses.items() if n > 1))}
+    if not ids:
+        return
+    for block, cond, (_, ins) in zip(blocks, conds, source):
+        block["defs"] = sorted({ids[i["result"]] for i in ins if i.get("result") in ids})
+        block["test"] = ids.get(cond)
+        if cond in ids:
+            block["arms"] = [(labels[ins[-1][side].lstrip("%")], (ids[cond], side == "t"))
+                             for side in ("t", "f")]
+        else:
+            block["arms"] = [(j, None) for j in block["succ"]]
+
+
+def split(blocks, limit=1024):
+    """Copy blocks per known outcome. None if nothing is learned or too large."""
+    live = [set() for _ in blocks]
+    changed = True
+    while changed:
+        changed = False
+        for b in reversed(range(len(blocks))):
+            block = blocks[b]
+            found = {block["test"]} - {None}
+            for j, _ in block["arms"]:
+                found |= live[j]
+            found -= set(block["defs"])
+            if found != live[b]:
+                live[b], changed = found, True
+    nodes = {(0, ()): 0}
+    order, out = [(0, ())], []
+    for b, facts in order:  # grows while iterating
+        block = blocks[b]
+        kept = {(v, x) for v, x in facts if v not in block["defs"]}
+        succ = []
+        for j, cond in block["arms"]:
+            if cond and (cond[0], not cond[1]) in kept:
+                continue
+            known = kept | ({cond} if cond else set())
+            node = j, tuple(sorted(f for f in known if f[0] in live[j]))
+            if node not in nodes:
+                if len(order) >= limit:
+                    return None
+                nodes[node] = len(order)
+                order.append(node)
+            succ.append(nodes[node])
+        out.append(dict(acts=block["acts"], succ=sorted(set(succ)), ret=block["ret"]))
+    if not any(facts for _, facts in order):
+        return None
+    return out, order
 
 
 ALIAS_RE = re.compile(rf"^@({extract.SYMBOL})\s*=\s*([^\n]*?)\b(alias|ifunc)\s+[^,]*\([^)]*\),\s*ptr\s+@({extract.SYMBOL})(?:\s*,.*)?$")
@@ -291,35 +525,101 @@ def choice(name, found):
                 assumptions=set(), local=False)
 
 
+def order(height):
+    """Net changes first, then constants, then no saved height at all."""
+    if height is None:
+        return 2, 0
+    return (1, height.value) if isinstance(height, Fixed) else (0, height)
+
+
 def explore(blocks, summaries, limit):
-    """Reachable block heights under the given callee summaries."""
-    heights = [set() for _ in blocks]
-    heights[0].add(0)
-    todo = [(0, 0)]
-    low = high = 0
-    deltas = set()
+    """Reachable block heights under the given callee summaries. A string names
+    why there is no summary."""
+    # A state is the present height and the saved height, if any.
+    states = [set() for _ in blocks]
+    states[0].add((0, None))
+    todo = [(0, 0, None)]
+    low = high = top = 0
+    deltas, consts = set(), set()
+
+    def bound(x, req=0, peak=0):
+        """Account for running something with this requirement and peak at x."""
+        nonlocal low, high, top
+        if isinstance(x, Fixed):
+            top = max(top, x.value + peak)
+            return x.value >= req
+        low, high = min(low, x - req), max(high, x + peak)
+        return True
+
     while todo:
-        b, h = todo.pop()
+        b, h, m = todo.pop()
         block = blocks[b]
-        now = {h}
+        now = {(h, m)}
         for kind, callee in block["acts"]:
-            req, peak, out = summaries[callee] if kind == "call" else primitive(kind, callee)
-            for x in now:
-                low, high = min(low, x - req), max(high, x + peak)
-            now = {x + d for x in now for d in out}
+            if kind == "save":
+                now = {(x, x) for x, _ in now}
+                continue
+            if kind in ("restore", "set"):
+                for x, saved in now:
+                    bound(x)
+                    if kind == "restore" and saved is None:
+                        return "restore without a save"
+                now = {(saved if kind == "restore" else Fixed(callee), saved)
+                       for _, saved in now}
+                continue
+            req, peak, out, fixed = (summaries[callee] if kind == "call"
+                                     else primitive(kind, callee))
+            if not all([bound(x, req, peak) for x, _ in now]):
+                return "release below a constant"
+            now = {(Fixed(x.value + d) if isinstance(x, Fixed) else x + d, saved)
+                   for x, saved in now for d in out} | {
+                       (Fixed(v), saved) for _, saved in now for v in fixed}
             if len(now) > limit:
-                return None
-        for x in now:
-            high = max(high, x)
+                return "unbounded height"
+        for x, saved in now:
+            bound(x)
             if block["ret"]:
-                deltas.add(x)
+                (consts if isinstance(x, Fixed) else deltas).add(
+                    x.value if isinstance(x, Fixed) else x)
             for j in block["succ"]:
-                if x not in heights[j]:
-                    if len(heights[j]) >= limit:
-                        return None
-                    heights[j].add(x)
-                    todo.append((j, x))
-    return (-low, high, tuple(sorted(deltas))), [sorted(s) for s in heights]
+                if (x, saved) not in states[j]:
+                    if len(states[j]) >= limit:
+                        return "unbounded height"
+                    states[j].add((x, saved))
+                    todo.append((j, x, saved))
+
+    def relative(x, m):
+        return not isinstance(x, Fixed) and not isinstance(m, Fixed)
+
+    return (-low, max(high, top + low), tuple(sorted(deltas)), tuple(sorted(consts))), [
+        (sorted(x for x, m in s if m is None and relative(x, m)),
+         sorted(p for p in s if p[1] is not None and relative(*p)),
+         sorted((p for p in s if not relative(*p)), key=lambda p: (order(p[0]), order(p[1]))))
+        for s in states]
+
+
+def solve_component(members, blocks, summaries, limit):
+    """Least summaries of one component, or the reason there are none."""
+    current = dict(summaries)
+    current.update((i, (0, 0, (), ())) for i in members)
+    heights = {}
+    for _ in range(limit + 2):
+        changed = False
+        for i in members:
+            found = explore(blocks[i], current, limit)
+            if isinstance(found, str):
+                return found
+            changed |= found[0] != current[i]
+            current[i], heights[i] = found
+        if not changed:
+            return {i: current[i] for i in members}, heights
+    return "no fixed point"
+
+
+def no_weaker(new, old):
+    """Every caller satisfied by `old` is satisfied by `new`."""
+    return (new[0] <= old[0] and new[1] <= old[1] and set(new[2]) <= set(old[2])
+            and set(new[3]) <= set(old[3]))
 
 
 def infer(rows, graph, limit):
@@ -331,38 +631,42 @@ def infer(rows, graph, limit):
         if not bad and any(j not in inside and rows[j]["reason"] for i in members for j in graph[i]):
             bad = "callee without summary"
         if not bad:
-            summaries.update((i, (0, 0, ())) for i in members)
-            for _ in range(limit + 2):
-                changed = False
-                for i in members:
-                    found = explore(rows[i]["blocks"], summaries, limit)
-                    if found is None:
-                        bad = "unbounded height"
-                        break
-                    changed |= found[0] != summaries[i]
-                    summaries[i], rows[i]["heights"] = found
-                if bad or not changed:
-                    break
-            else:
-                bad = "no fixed point"
-        for i in members:
-            if bad:
-                rows[i]["reason"] = rows[i]["reason"] or bad
-                summaries.pop(i, None)
-            else:
-                rows[i]["summary"] = summaries[i]
-                rows[i]["assumptions"] |= set().union(
-                    *(rows[j]["assumptions"] for j in graph[i]), set())
-                rows[i]["open"] = bool(rows[i]["assumptions"])
-                rows[i]["active"] = any(
-                    kind != "call" or rows[j].get("active")
-                    for block in rows[i]["blocks"] for kind, j in block["acts"])
-        if not bad:
-            # A member of a cycle is active when any member is.
-            active = any(rows[i]["active"] for i in members)
-            assumed = set().union(*(rows[i]["assumptions"] for i in members), set())
+            blocks = {i: rows[i]["blocks"] for i in members}
+            solved = solve_component(members, blocks, summaries, limit)
+            if isinstance(solved, str) or any(s[0] or len(s[2]) > 1 for s in solved[0].values()):
+                copies = {i: found for i in members
+                          if "arms" in rows[i]["blocks"][0] and (found := split(blocks[i]))}
+                if copies:
+                    blocks.update((i, copy) for i, (copy, _) in copies.items())
+                    refined = solve_component(members, blocks, summaries, limit)
+                    if not isinstance(refined, str) and (
+                            isinstance(solved, str) or refined[0] != solved[0]
+                            and all(no_weaker(refined[0][i], solved[0][i]) for i in members)):
+                        solved = refined
+                        for i, (copy, origin) in copies.items():
+                            rows[i]["split"] = rows[i]["blocks"], origin
+                            rows[i]["blocks"] = copy
+            if isinstance(solved, str):
+                bad = solved
+        if bad:
             for i in members:
-                rows[i].update(active=active, open=bool(assumed), assumptions=set(assumed))
+                rows[i]["reason"] = rows[i]["reason"] or bad
+            continue
+        for i in members:
+            summaries[i] = rows[i]["summary"] = solved[0][i]
+            rows[i]["heights"] = solved[1][i]
+        for i in members:
+            rows[i]["assumptions"] |= set().union(
+                *(rows[j]["assumptions"] for j in graph[i]), set())
+            rows[i]["open"] = bool(rows[i]["assumptions"])
+            rows[i]["active"] = any(
+                kind != "call" or rows[j].get("active")
+                for block in rows[i]["blocks"] for kind, j in block["acts"])
+        # A member of a cycle is active when any member is.
+        active = any(rows[i]["active"] for i in members)
+        assumed = set().union(*(rows[i]["assumptions"] for i in members), set())
+        for i in members:
+            rows[i].update(active=active, open=bool(assumed), assumptions=set(assumed))
 
 
 def infer_net(rows, graph, limit, blocked):
@@ -371,28 +675,35 @@ def infer_net(rows, graph, limit, blocked):
     Peaks are fixed at zero, so recursion which holds the counter converges.
     Rows in `blocked` were rejected by the scan and are never summarized.
     """
-    summaries = {i: (r["summary"][0], 0, r["summary"][2])
-                 for i, r in enumerate(rows) if "summary" in r}
+    summaries = {}
     for members in tarjan(graph):
         inside = set(members)
-        if any(i in summaries or i in blocked for i in members) or any(
-                j not in inside and j not in summaries for i in members for j in graph[i]):
+        # `checkNet` tracks neither saved values nor constants, here or in a callee.
+        if any(i in blocked for i in members) or any(
+                j not in inside and j not in summaries for i in members for j in graph[i]) or any(
+                kind in ("save", "restore", "set")
+                for i in members for block in rows[i]["blocks"] for kind, _ in block["acts"]):
             continue
-        summaries.update((i, (0, 0, ())) for i in members)
+        if any("summary" in rows[i] for i in members):
+            if all("summary" in rows[i] and not rows[i]["summary"][3] for i in members):
+                summaries.update((i, (rows[i]["summary"][0], 0, rows[i]["summary"][2], ()))
+                                 for i in members)
+            continue
+        summaries.update((i, (0, 0, (), ())) for i in members)
         heights = {}
         # A large component needs a round per link of its longest call chain.
         for _ in range(len(members) + limit + 2):
             changed = False
             for i in members:
                 found = explore(rows[i]["blocks"], summaries, limit)
-                if found is None:
+                if isinstance(found, str):
                     break
-                (req, _, deltas), heights[i] = found
-                changed |= (req, 0, deltas) != summaries[i]
-                summaries[i] = req, 0, deltas
-            if found is None or not changed:
+                (req, _, deltas, consts), heights[i] = found
+                changed |= (req, 0, deltas, consts) != summaries[i]
+                summaries[i] = req, 0, deltas, consts
+            if isinstance(found, str) or not changed:
                 break
-        if found is None or changed:
+        if isinstance(found, str) or changed:
             for i in members:
                 del summaries[i]
             continue
@@ -400,12 +711,14 @@ def infer_net(rows, graph, limit, blocked):
         active = any(kind != "call" or (j not in inside and rows[j]["active"])
                      for i in members for block in rows[i]["blocks"] for kind, j in block["acts"])
         for i in members:
-            rows[i].update(net=summaries[i], heights=heights[i], open=bool(assumed),
+            rows[i].update(net=summaries[i][:3], heights=heights[i], open=bool(assumed),
                            assumptions=set(assumed), active=active)
 
 
 def category(row):
-    req, _, deltas = row["summary"]
+    req, _, deltas, consts = row["summary"]
+    if consts:
+        return "constant outcome"
     if not deltas:
         return "no return"
     if deltas != (0,):
@@ -421,18 +734,36 @@ def ints(values):
     return "[" + ", ".join(map(integer, values)) + "]"
 
 
-def render_fn(row, keys):
-    def act(kind, callee):
-        if kind == "need":
-            return ".need"
-        return f".{kind} {keys[callee] if kind == 'call' else callee}"
+def pairs(values):
+    return "[" + ", ".join(f"({integer(h)}, {integer(m)})" for h, m in values) + "]"
 
-    req, peak, deltas = row.get("summary") or row["net"]
+
+def height(h):
+    if h is None:
+        return "none"
+    return f".abs {h.value}" if isinstance(h, Fixed) else f".rel {integer(h)}"
+
+
+def fixed_states(values):
+    def saved(m):
+        return "none" if m is None else f"some ({height(m)})"
+
+    return "[" + ", ".join(f"({height(h)}, {saved(m)})" for h, m in values) + "]"
+
+
+def render_act(kind, callee, keys):
+    if kind in ("need", "save", "restore"):
+        return f".{kind}"
+    return f".{kind} {keys[callee] if kind == 'call' else callee}"
+
+
+def render_fn(row, keys):
+    req, peak, deltas, consts = row["summary"] if "summary" in row else (*row["net"], ())
     blocks = ", ".join(
-        f'⟨[{", ".join(act(*a) for a in b["acts"])}], {b["succ"]}, '
-        f'{str(b["ret"]).lower()}, {ints(h)}⟩'
-        for b, h in zip(row["blocks"], row["heights"]))
-    return f"⟨⟨{req}, {peak}, {ints(deltas)}⟩, [{blocks}]⟩"
+        f'⟨[{", ".join(render_act(*a, keys) for a in b["acts"])}], {b["succ"]}, '
+        f'{str(b["ret"]).lower()}, {ints(h)}, {pairs(m)}, {fixed_states(f)}⟩'
+        for b, (h, m, f) in zip(row["blocks"], row["heights"]))
+    return f"⟨⟨{req}, {peak}, {ints(deltas)}, {ints(consts)}⟩, [{blocks}]⟩"
 
 
 def closure(rows, roots):
@@ -479,11 +810,24 @@ run_meta do
 
 def handler(row):
     """`Resource.Nested.balanced` on a summary with an entry block."""
-    req, _, deltas = row["summary"]
-    return bool(row["blocks"]) and req == 0 and all(d == 0 for d in deltas)
+    req, _, deltas, consts = row["summary"]
+    return bool(row["blocks"]) and req == 0 and all(d == 0 for d in deltas) and not consts
 
 
 def render(rows, keys, roots, net={}):
+    def outcome(fact):
+        return f"({fact[0]}, {str(fact[1]).lower()})"
+
+    def original(block):
+        arms = ", ".join(f'({j}, {f"some {outcome(c)}" if c else "none"})'
+                         for j, c in block["arms"])
+        return (f'⟨[{", ".join(render_act(*a, keys) for a in block["acts"])}], {block["defs"]}, '
+                f'[{arms}], {str(block["ret"]).lower()}⟩')
+
+    def copied(i):
+        blocks, origin = rows[i]["split"]
+        facts = ", ".join(f'({b}, [{", ".join(map(outcome, known))}])' for b, known in origin)
+        return f'⟨{keys[i]}, [{", ".join(map(original, blocks))}], [{facts}]⟩'
     order = list(keys)
     parts, proofs = [], []
 
@@ -523,7 +867,9 @@ def render(rows, keys, roots, net={}):
     simpa using h
   exact sound checked found first (by omega) run"""]
         audit.append(f"root{k}")
+    splits = ",\n".join(copied(i) for i in order if "split" in rows[i])
     source = "\n".join(["""import Solver.Resource.FlowLift
+import Solver.Resource.Correlated
 import Solver.Resource.Nested
 import Solver.Resource.Net
 import Solver.AxiomGate
@@ -532,13 +878,20 @@ set_option maxRecDepth 100000
 set_option maxHeartbeats 0""", *parts, f"def graph : Tree := {graph}", *proofs,
         f"theorem checked : check graph = true := {proof}",
         "theorem replay (f : Nat) : Verified graph f := verified checked f",
+        f"def splits : List Correlated.Split := [{splits}]",
+        "theorem splitsChecked : Correlated.checkSplits graph splits = true := by decide +kernel",
+        "theorem replayCorrelated (f : Nat) : Correlated.CorrelatedVerified graph splits f :=\n"
+        "  Correlated.verified_correlated checked splitsChecked f",
         f"def handlers : List Nat := {handlers}",
         f"theorem admitted : handlers.all (Nested.admits graph) = true := {admitted}",
         *root_thms, f"""
 theorem handlersStart (g : Nat) (m : g ∈ handlers) : ∃ G B, Nested.Handler graph g G B :=
   Nested.admits_handler (List.all_eq_true.mp admitted g m)
 
-/- Which functions a machine starts as handlers is the premise `allowed`. -/
+/- Which functions a machine starts as handlers is the premise `allowed`.
+Executions here follow `graph`. Where `splits` is nonempty, that premise is
+stronger than following the original blocks, which only `replayCorrelated`
+covers, without nested handlers. -/
 theorem nestedReplay (allowed : Nat → Prop) (f c₀ : Nat) (F : Fn) (B : Block)
     (found : graph.lookup f = some F) (first : F.blocks[0]? = some B) (req : F.sum.req ≤ c₀)
     (k : List State) (run : Nested.Steps graph allowed [initial f B c₀] k) :
@@ -546,7 +899,7 @@ theorem nestedReplay (allowed : Nat → Prop) (f c₀ : Nat) (F : Fn) (B : Block
   Nested.sound checked found first req run
 
 run_meta do
-  for name in [{", ".join("``" + n for n in audit)}] do
+  for name in [{", ".join("``" + n for n in [*audit, "replayCorrelated"])}] do
     unless Klean.constantOk (← Lean.getEnv) name do
       throwError "resource summary audit failed: {{name}}"
 """])
@@ -555,8 +908,9 @@ run_meta do
 
 def analyze(paths, rules, resource, limit, flags=0):
     rows, aliases = [], {}
+    masks = flag_masks(rules)
     for unit, path in paths:
-        rows += list(scan(unit, path, rules, resource, flags))
+        rows += list(scan(unit, path, rules, resource, flags, masks))
         aliases.update({(unit, name): value
                         for name, value in aliases_of(path.read_text()).items()})
     graph = resolve(rows, aliases)
@@ -620,7 +974,8 @@ def main():
                     help="entered with the counter at zero; fail if it requires more")
     ap.add_argument("--limit", type=int, default=16, help="most heights per block")
     ap.add_argument("--flag-mask", type=lambda s: int(s, 0), default=0,
-                    help="counter bits that are flags; and/or confined to them is no change")
+                    help="counter bits that are flags, in addition to the pack's "
+                         "[flag_masks]; and/or confined to them is no change")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--json", type=Path)
     ap.add_argument("--propose-only", action="store_true", help="skip Lean replay")
@@ -660,6 +1015,7 @@ def main():
     active_by_kind = Counter(kind for r in active for kind in r["assumptions"])
     stats = dict(
         resource=resource, flag_mask=args.flag_mask, functions=len(defined), summarized=len(certified),
+        split=sum("split" in r for r in certified),
         active=len(active), preserving=len(certified) - len(active),
         active_categories=dict(Counter(map(category, active))),
         without_assumed_callees=sum(not r["open"] for r in certified),
@@ -676,13 +1032,14 @@ def main():
         unsummarized_blockers=blockers(rows),
         net_only=len(net),
         net_only_categories=dict(Counter(
-            category(dict(summary=r["net"])) for r in net if r["active"])),
+            category(dict(summary=(*r["net"], ()))) for r in net if r["active"])),
         rejected_roots=rejected, replayed=not args.propose_only)
     if args.json:
         listing = [dict(key=k, unit=rows[i]["unit"], name=rows[i]["name"],
                         req=rows[i]["summary"][0], peak=rows[i]["summary"][1],
-                        deltas=rows[i]["summary"][2],                         active=rows[i]["active"],
-                        assumed_callees=rows[i]["open"],
+                        deltas=rows[i]["summary"][2], consts=rows[i]["summary"][3],
+                        active=rows[i]["active"],
+                        assumed_callees=rows[i]["open"], split="split" in rows[i],
                         assumptions=sorted(rows[i]["assumptions"]))
                    for i, k in keys.items() if rows[i]["unit"] != "*"]
         # Underflow freedom and net change only: these have no peak.

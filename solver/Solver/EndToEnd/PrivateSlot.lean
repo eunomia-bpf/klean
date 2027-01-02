@@ -21,7 +21,8 @@ open Klean.Llvm.Effect.Hardware
 
 /-- Operands that use a value for anything but the address of an access. -/
 def operands : Instr → List Val
-  | .checked _ _ _ a b | .binop _ _ _ a b | .icmp _ _ a b | .extram _ _ a b => [a, b]
+  | .checked _ _ _ a b | .binop _ _ _ a b | .icmp _ _ a b | .extram _ _ a b
+  | .icmpSameSign _ _ a b => [a, b]
   | .zext _ _ v _ | .sext _ _ v | .trunc _ _ v _ | .extractvalue v _ | .freeze _ v => [v]
   | .select c _ t f => [c, t, f]
   | .gep _ base steps => base :: steps.map (·.value)
@@ -45,9 +46,19 @@ def isAlloca : Instr → Bool
   | .alloca .. => true
   | _ => false
 
+/-- The object of a lifetime marker under one of its two intrinsic names, with
+or without the older size argument. Narrower than `lifetimeMarker`, which
+matches any callee with a marker prefix. -/
+def slotMarker (c : Call) : Option Val :=
+  match c.callee with
+  | .fn n =>
+    if (n == "llvm.lifetime.start.p0" || n == "llvm.lifetime.end.p0") && c.args.length ≤ 2
+    then lifetimeMarker c else none
+  | _ => none
+
 /-- A lifetime marker on the object that register `n` names. -/
 def marks (n : String) : Instr → Bool
-  | .call c => lifetimeMarker c == some (.reg n)
+  | .call c => slotMarker c == some (.reg n)
   | _ => false
 
 /-- The register has one definition, which is an `alloca`, and its value is
@@ -66,7 +77,7 @@ def slotAccess (f : Fn) (st : Stmt) : Bool :=
   match st.body with
   | .load (.i _) (.reg n) _ | .store (.i _) (.reg n) _ _ => nonEscaping f n
   | .call c =>
-    match lifetimeMarker c with
+    match slotMarker c with
     | some (.reg n) => nonEscaping f n
     | _ => false
   | _ => false
@@ -201,6 +212,32 @@ def returning (p : Platform) (d : DeviceSpec) (b : Binding) (c : CpuId) :
   ⟨fun s l t => Interleave p d b c s l t ∨ Dispatch.CallReturn c s l t⟩
 
 variable {b : Binding} {c : CpuId} {s t : System p d} {l : Label}
+
+private theorem local_of_slotAccess {f : Fn} {name : Option String} {a : Call}
+    (h : slotAccess f ⟨name, .call a⟩ = true) : localCall a = true := by
+  have marker : (lifetimeMarker a).isSome = true := by
+    cases found : lifetimeMarker a with
+    | some _ => rfl
+    | none =>
+      have none' : slotMarker a = none := by
+        unfold slotMarker
+        split
+        · split <;> simp [found]
+        · rfl
+      simp [slotAccess, none'] at h
+  simp [localCall, marker]
+
+/-- A slot marker never takes the external-return edge, so its only step on the
+selected CPU is `Own.slot`. -/
+theorem no_return_at_slot (at_ : atSlot (s.cpus c).control = true) :
+    ¬ Dispatch.CallReturn c s l t := by
+  intro h
+  cases h with
+  | resume u x name a rest rt pc body external keeps =>
+    rw [pc] at at_
+    simp only [atSlot, body] at at_
+    rw [local_of_slotAccess at_] at external
+    cases external
 
 private theorem frame (step : Interleave p d b c s l t) :
     (t.cpus c).control = (s.cpus c).control ∨ Own b c s l t := by

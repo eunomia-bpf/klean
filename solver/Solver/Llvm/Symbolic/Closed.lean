@@ -185,7 +185,7 @@ def step (a : Abs) (s : Stmt) : Option Abs :=
     | .fn _, some (op, w) =>
       if scalar a.regs op w c.args then some (bind a s.result (full w)) else none
     | .fn n, none =>
-      match env n with
+      match (env n).filter (fun _ => (lifetimeMarker c).isNone) with
       | none => none
       | some g =>
         if arguments a.regs g.params c.args && ((c.ret.getD .void).bits == g.ret.bits) then
@@ -200,8 +200,9 @@ def body (a : Abs) : List Stmt → Option Abs
   | [] => some a
   | s :: rest => (step env a s).bind (body · rest)
 
-/-- Follow every path from `label`, at most `fuel` blocks long. -/
-def walkState {σ : Type} (scan : σ → Abs → List Stmt → Option (σ × Abs)) (f : Fn) :
+/-- Follow every path from `label`, at most `fuel` blocks long. Every return
+must satisfy `accept` on the path state after its last instruction. -/
+def walkState {σ : Type} (accept : σ → Bool) (scan : σ → Abs → List Stmt → Option (σ × Abs)) (f : Fn) :
     Nat → σ → Abs → String → Bool
   | 0, _, _, _ => false
   | fuel + 1, st, a, label =>
@@ -211,10 +212,10 @@ def walkState {σ : Type} (scan : σ → Abs → List Stmt → Option (σ × Abs
       match scan st a blk.body with
       | none => false
       | some (st', out) =>
-        let next := walkState scan f fuel st' ⟨blk.label, out.regs, none⟩
+        let next := walkState accept scan f fuel st' ⟨blk.label, out.regs, none⟩
         match blk.term with
-        | .ret (some v) => operand out.regs f.ret.bits v
-        | .ret none => true
+        | .ret (some v) => accept st' && operand out.regs f.ret.bits v
+        | .ret none => accept st'
         | .br t => next t
         | .cbr c t e => operand out.regs 1 c && next t && next e
         | .switch v d cases =>
@@ -222,7 +223,7 @@ def walkState {σ : Type} (scan : σ → Abs → List Stmt → Option (σ × Abs
         | _ => false
 
 def walkWith (scan : Abs → List Stmt → Option Abs) (f : Fn) (fuel : Nat) :=
-  walkState (fun _ a body => (scan a body).map ((), ·)) f fuel ()
+  walkState (fun _ => true) (fun _ a body => (scan a body).map ((), ·)) f fuel ()
 
 def walk := walkWith (body env)
 
@@ -876,7 +877,7 @@ theorem step_sound (provides : Provides env prog calls) {a out : Abs} {s : Stmt}
       next h =>
         cases ok
         obtain ⟨xs, z, inputs, value, small⟩ := scalar_sound holds.regs h
-        exact local_ _ (by simp [site, kind, intrinsic]) (by simp [internal, kind, intrinsic])
+        exact local_ _ (by simp [site, kind, localCall, intrinsic]) (by simp [internal, kind, localCall, intrinsic])
           (by simp [applyInstr, kind, intrinsic, inputs, value]) (holds.bind _ (within_full small))
     next n target intrinsic =>
       split at ok <;> try contradiction
@@ -885,9 +886,11 @@ theorem step_sound (provides : Provides env prog calls) {a out : Abs} {s : Stmt}
         next h =>
           simp only [Bool.and_eq_true, beq_iff_eq] at h
           obtain ⟨passed, width⟩ := h
+          obtain ⟨found, plain⟩ := Option.filter_eq_some_iff.mp found
+          simp only [Option.isNone_iff_eq_none] at plain
           obtain ⟨linked, use⟩ := provides n g found
           obtain ⟨length, xs, values, fits⟩ := arguments_sound holds.regs passed
-          have direct : site s.body = some (n, c) := by simp [site, kind, target, intrinsic]
+          have direct : site s.body = some (n, c) := by simp [site, kind, target, localCall, intrinsic, plain]
           simp only [Body, direct]
           refine ⟨g, xs, linked, by simp [argWords, length, values], width,
             use xs _ fits fun v ⟨x, word, small⟩ => ?_⟩
@@ -924,14 +927,14 @@ theorem body_sound (provides : Provides env prog calls) {stmts : List Stmt} :
 
 /-- A block interpreter may thread an additional invariant through the same
 branch and phi walk. The invariant is available at the point of return. -/
-theorem walkState_sound {σ : Type} {scan : σ → Abs → List Stmt → Option (σ × Abs)}
+theorem walkState_sound {σ : Type} {accept : σ → Bool} {scan : σ → Abs → List Stmt → Option (σ × Abs)}
     {I : σ → Rt → Prop} {post : Rt → Prop}
     (arrive : ∀ {st} t label, I st t → I st (t.arrive label))
-    (done : ∀ st t, I st t → post t)
+    (done : ∀ st t, I st t → accept st = true → post t)
     (sound : ∀ {stmts st a st' out r} {Q : Rt → Prop}, scan st a stmts = some (st', out) →
       Holds a r → I st r → (∀ t, Holds out t → I st' t → Q t) → Body prog calls r stmts Q)
     {f : Fn} : ∀ {fuel : Nat} {st : σ} {a : Abs} {label : String} {r : Rt},
-      walkState scan f fuel st a label = true → Holds a r → I st r →
+      walkState accept scan f fuel st a label = true → Holds a r → I st r →
       Wp prog calls f fuel r label (fun t v => post t ∧ (signature f).post [] v) := by
   intro fuel
   induction fuel with
@@ -946,7 +949,7 @@ theorem walkState_sound {σ : Type} {scan : σ → Abs → List Stmt → Option 
         have term : localTerm blk.term = true := by
           cases h : blk.term <;> first | rfl | (rw [h] at ok; simp at ok)
         refine ⟨blk, found, term, sound checked holds inv fun t typed kept => ?_⟩
-        have goto : ∀ dest, walkState scan f fuel st' ⟨blk.label, out.regs, none⟩ dest = true →
+        have goto : ∀ dest, walkState accept scan f fuel st' ⟨blk.label, out.regs, none⟩ dest = true →
             Wp prog calls f fuel (t.arrive blk.label) dest (fun t v => post t ∧ (signature f).post [] v) := by
           intro dest sub
           exact ih (r := t.arrive blk.label) sub ⟨rfl, by simpa [Typed, Rt.get, Rt.arrive] using typed.regs, rfl⟩
@@ -955,10 +958,11 @@ theorem walkState_sound {σ : Type} {scan : σ → Abs → List Stmt → Option 
         | ret v =>
           rw [h] at ok
           cases v with
-          | none => exact ⟨.done (.word 0), rfl, done _ _ kept, 0, rfl, Nat.two_pow_pos _⟩
+          | none => exact ⟨.done (.word 0), rfl, done _ _ kept ok, 0, rfl, Nat.two_pow_pos _⟩
           | some v =>
-            obtain ⟨x, got, small⟩ := operand_sound typed.regs ok
-            exact ⟨.done (.word x), by simp [finish, got], done _ _ kept, x, rfl, small⟩
+            obtain ⟨exit, value⟩ := Bool.and_eq_true_iff.mp ok
+            obtain ⟨x, got, small⟩ := operand_sound typed.regs value
+            exact ⟨.done (.word x), by simp [finish, got], done _ _ kept exit, x, rfl, small⟩
         | br dest =>
           rw [h] at ok
           exact ⟨.jump dest, rfl, goto _ ok⟩
@@ -994,7 +998,7 @@ theorem walkWith_sound {scan : Abs → List Stmt → Option Abs} {I : Rt → Pro
       Holds a r → I r → Wp prog calls f fuel r label (fun t v => I t ∧ (signature f).post [] v) := by
   intro fuel a label r ok holds inv
   refine walkState_sound (I := fun _ => I) (fun t l h => arrive t l h)
-    (fun _ _ h => h) ?_ ok holds inv
+    (fun _ _ h _ => h) ?_ ok holds inv
   intro stmts st a st' out r Q checked typed h k
   obtain ⟨b, run, eq⟩ := Option.map_eq_some_iff.mp checked
   cases eq

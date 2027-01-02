@@ -12,7 +12,6 @@ import Solver.Certificate.InductiveBound
 import Solver.Certificate.LinkedPort
 import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
-import Solver.Certificate.LinkedArrayPartial
 import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedCopy
 import Solver.Certificate.LinkedStack
@@ -49,7 +48,6 @@ import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.Flow.SSA
-import Solver.EndToEnd.Instruction
 import Solver.EndToEnd.LinkedInline
 import Solver.Certificate.TestByte
 import Solver.Certificate.LockCmpxchg
@@ -1444,6 +1442,7 @@ run_meta do
     ``Klean.Llvm.Reduced.test_sound,
     ``Klean.Llvm.Reduced.preserve,
     ``Klean.Llvm.Reduced.represented,
+    ``Klean.Llvm.Reduced.switchTargets_sound,
     ``Klean.Llvm.Reduced.verified,
     ``Klean.Llvm.Reduced.verifiedStores,
     ``Klean.Llvm.Reduced.exactDivOK_sound,
@@ -1788,6 +1787,18 @@ run_meta do
     ``Solver.Certificate.Translation.Symbolic.arithmeticShift,
     ``Solver.Certificate.Translation.Symbolic.offsetBV,
     ``Solver.Certificate.Translation.Symbolic.reduceOffset,
+    ``Solver.Certificate.Translation.SSA.validFor,
+    ``Solver.Certificate.Translation.transfer_observed,
+    ``Solver.Certificate.Translation.Symbolic.lowProduct,
+    ``Solver.Certificate.Translation.Symbolic.guarded_sound,
+    ``Solver.Certificate.Translation.Symbolic.pointerWord,
+    ``Solver.Certificate.Translation.Symbolic.observed_return,
+    ``Solver.Certificate.Translation.Symbolic.Load.deterministic,
+    ``Solver.Certificate.Translation.Symbolic.Load.request_eq,
+    ``Solver.Certificate.Translation.Symbolic.Load.readReturn_sound,
+    ``Solver.Certificate.Translation.Symbolic.Load.sound,
+    ``Solver.Certificate.Translation.Symbolic.Spill.frame_prefix,
+    ``Solver.Certificate.Translation.Symbolic.Spill.sound,
     ``Solver.Certificate.Translation.Symbolic.sound,
     ``Solver.Certificate.Translation.transfer_return_contract,
     ``Solver.Certificate.Translation.transfer_readonly,

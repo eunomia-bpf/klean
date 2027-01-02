@@ -91,7 +91,7 @@ def check(work):
 
     code = (work / "imports.proof").read_text() + "\nopen Client Solver.Certificate.LinkedArray\n"
     code += f"example : providerBias = {fetch['provider_bias']} := rfl\n"
-    code = "import Solver.Certificate.LinkedArrayPartial\n" + code
+    code = "import Solver.Certificate.LinkedArrayReloc\n" + code
     # A one-byte overlap or wrap must fail, but touching ends are allowed.
     code += "def spanAt (a : Nat) : Image := ⟨0, [⟨a, ByteArray.empty, 8, false, true⟩]⟩\n"
     for bias, ok in [(15, False), (16, True), (2**64 - 8, True), (2**64 - 7, False)]:

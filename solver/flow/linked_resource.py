@@ -24,7 +24,7 @@ def candidates(rows, ranges, ledger):
     symbols = Counter(name for group in ranges.values() for name in group)
     eligible = {r["name"]: r for r in rows
                 if r["unit"] != "*" and names[r["name"]] == symbols[r["name"]] == 1
-                and r.get("summary") == (0, 0, (0,)) and not r["open"]
+                and r.get("summary") == (0, 0, (0,), ()) and not r["open"]
                 and r["blocks"] == [dict(acts=[], succ=[], ret=True)]}
     seen = set()
     for line in ledger.read_text().splitlines():

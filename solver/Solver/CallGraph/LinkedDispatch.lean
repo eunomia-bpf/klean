@@ -1,6 +1,6 @@
 import Solver.CallGraph.Budget
 import Solver.CallGraph.ReadOnly
-import Solver.EndToEnd.LinkedPointer
+import Solver.Certificate.LinkedPointer
 
 /-! Bind ordered SSA imports to absolute pointers in a fixed-address ELF image.
 Graph keys are entry addresses. The selector may change between loads. -/

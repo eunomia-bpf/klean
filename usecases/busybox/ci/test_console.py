@@ -58,6 +58,11 @@ class ConsoleTest(unittest.TestCase):
         evidence = report["evidence"]
         self.assertEqual(report["host"]["stdout"], "hello world\n")
         self.assertEqual(report["tiers"]["ClosedForProperty"], 0)
+        self.assertEqual(report["tiers"]["ConditionallyMachineVerified"], 1)
+        cuts = evidence["wrapper_cuts"]
+        self.assertEqual(cuts[0][0], evidence["output"]["bias"] + evidence["relocation"]["pc"])
+        self.assertEqual(report["wrapper"]["instructions"], len(cuts))
+        self.assertEqual(report["wrapper"]["runtime_path"], "conditional")
         layout = evidence["layout"]
         self.assertEqual(layout["limit"] - layout["scratch"], len(report["host"]["stdout"]))
         self.assertLessEqual(layout["va"], layout["entry"])

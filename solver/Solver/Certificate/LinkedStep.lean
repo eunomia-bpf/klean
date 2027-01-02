@@ -14,7 +14,7 @@ inductive Scalar where
   | alu (k : BinKind) (z : Size) (hi : Bool) (src : Operand)
   | unary (k : UnKind) (z : Size) (hi : Bool)
   | shift (k : ShiftKind) (z : Size) (amt : ShiftAmt)
-  | rotate (k : RotKind) (z : Size) (v : BitVec 8)
+  | rotate (k : RotKind) (z : Size) (amt : ShiftAmt)
   | set (c : Cc) (hi : Bool)
   | cmov (c : Cc) (z : Size) (src : Operand)
   | compare (test : Bool) (z : Size) (ea : Ea) (src : Operand)
@@ -32,7 +32,7 @@ def Scalar.op (d : GPR) : Scalar → Op
   | .alu k z hi x => .bin k z (.reg d hi) x
   | .unary k z hi => .un k z (.reg d hi)
   | .shift k z n => .shift k z (.reg d) n
-  | .rotate k z v => .rot k z (.reg d) (.imm8 v)
+  | .rotate k z n => .rot k z (.reg d) n
   | .set c hi => .setcc c (.reg d hi)
   | .cmov c z x => .cmov c z d x
   | .compare t z ea x => .bin (if t then .test else .cmp) z (.mem ea) x
@@ -63,7 +63,7 @@ theorem scalar_frame (d : GPR) (i : Scalar) (n : Nat) (a : Cpu) (live : a.stoppe
   case' multiply z x imm => cases z <;> cases imm <;> simp [Scalar.valid] at valid
   case' swap wide => cases wide
   case' flag k => cases k
-  case' rotate k z v => simp only [Scalar.op]; split
+  case' rotate k z amt => cases amt <;> simp only [Scalar.op] <;> split
   case' shift k z amt => cases amt <;> cases k <;> simp only [Scalar.op] <;> split
   all_goals
     refine ⟨rfl, rfl, live, fun h => ?_⟩
@@ -98,7 +98,7 @@ def classify : Op → Option Action
   | .bin .test z (.mem ea) x => some (.plain .rax (.compare true z ea x))
   | .un k z (.reg d h) => some (.plain d (.unary k z h))
   | .shift k z (.reg d false) n => some (.plain d (.shift k z n))
-  | .rot k z (.reg d false) (.imm8 v) => some (.plain d (.rotate k z v))
+  | .rot k z (.reg d false) n => some (.plain d (.rotate k z n))
   | .setcc c (.reg d h) => some (.plain d (.set c h))
   | .cmov c z d x => some (.plain d (.cmov c z x))
   | .bit .bt z (.reg d false) (.reg r false) => some (.plain d (.bit z r))

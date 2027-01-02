@@ -1,4 +1,4 @@
-import Solver.EndToEnd.PostedBudget
+import Solver.EndToEnd.PolledRoundtrip
 
 namespace PostedBudgetReplayTest
 open Solver.Core Solver.Machine Solver.Machine.PolledOutput Solver.EndToEnd

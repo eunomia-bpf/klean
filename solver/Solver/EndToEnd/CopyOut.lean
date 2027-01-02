@@ -1,5 +1,5 @@
 import Solver.EndToEnd.UserCopy
-import Solver.EndToEnd.TranslatedPort
+import Solver.EndToEnd.TranslatedBlock
 import Solver.Machine.Device.PostedStream
 
 /-! A buffer copied from a source window and then sent byte by byte to a port.

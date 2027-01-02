@@ -37,14 +37,18 @@ def prevailing(definitions):
 
 
 def direct_load(fn):
-    """One plain scalar load from an SSA register or named object."""
+    """One plain scalar load from an SSA register or named object.
+
+    An attachment such as `!range` can make the result poison. The certificate
+    states no such obligation, so only unannotated loads qualify.
+    """
     if len(fn["blocks"]) != 1:
         return None
     ops = fn["blocks"][0][1]
-    if [ins["op"] for ins in ops] != ["load", "ret"]:
+    if [ins["op"] for ins in ops] != ["load", "ret"] or ops[0].get("attachments"):
         return None
     match = re.fullmatch(r"load (?:ptr|i(?:1|8|16|32|64)), ptr ([@%][-.$A-Za-z0-9_]+)"
-                         r"(?:, align [0-9]+)?(?:, !.*)?", ops[0]["raw"])
+                         r"(?:, align [0-9]+)?", ops[0]["raw"])
     return match[1] if match else None
 
 

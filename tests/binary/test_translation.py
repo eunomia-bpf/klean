@@ -55,6 +55,7 @@ def test_translation():
         "badslot": "push $8; pop %rax; ret",
         "readword": "mov (%rdi),%eax; ret",
         "offset": "mov 4(%rdi),%eax; ret",
+        "ranged": "mov (%rdi),%eax; ret",
         "globalword": "mov field(%rip),%eax; ret",
         "otherfield": "mov neighbor(%rip),%eax; ret",
         "bounded": "lea (,%rdi,4),%ecx; cmp $1073741823,%edi; mov $-1,%eax; cmovbe %ecx,%eax; ret",
@@ -118,6 +119,7 @@ join:
         "missed": "  ret i32 %x",
         "readword": "  %v = load i32, ptr %x, align 4\n  ret i32 %v",
         "offset": "  %v = load i32, ptr %x, align 4\n  ret i32 %v",
+        "ranged": "  %v = load i32, ptr %x, align 4, !range !0\n  ret i32 %v",
         "globalword": "  %v = load i32, ptr @field, align 4\n  ret i32 %v",
         "otherfield": "  %v = load i32, ptr @field, align 4\n  ret i32 %v",
         "bounded": """  %big = icmp ugt i32 %x, 1073741823
@@ -134,10 +136,11 @@ join:
         ir = ['target triple = "x86_64-linux-gnu"\n@field = external global i32']
         for name in bodies:
             term = expressions.get(name, "  ret i32 7")
-            args = "ptr %x" if name in ("readword", "offset") else "i32 %x"
+            args = "ptr %x" if name in ("readword", "offset", "ranged") else "i32 %x"
             if name == "sixth":
                 args += ", i32 %b, i32 %c, i32 %d, i32 %e, i32 %six"
             ir.append(f"define i32 @{name}({args}) {{\nentry:\n{term}\n}}")
+        ir.append("!0 = !{i32 0, i32 8}")
         (work / "input.ll").write_text("\n".join(ir))
         # The weak body for wrong matches the bytes, but cannot replace its strong definition.
         (work / "weak.ll").write_text(
@@ -146,10 +149,11 @@ join:
         population = {}
         rows = list(tv.validate(image, work, work, population))
         assert population == dict(total_elf_symbols=len(bodies), matched_llvm_functions=len(bodies),
-                                  eligible_candidates=len(bodies))
+                                  eligible_candidates=len(bodies) - 1)
         assert {r["name"] for r in rows if r["kind"] == "universal_memory"} == {
             "slot", "readword", "globalword"}
-        rejected = {"flipped", "wrong", "wrongreg", "badslot", "offset", "otherfield", "unexpected_write"}
+        rejected = {"flipped", "wrong", "wrongreg", "badslot", "offset", "otherfield", "unexpected_write",
+                    "ranged"}
         assert rejected.isdisjoint(r["name"] for r in rows)
         assert {r["name"] for r in rows if r["kind"] == "universal_constant"} == {"literal"}
         assert {r["name"] for r in rows if r["kind"] == "universal_symbolic"} == {

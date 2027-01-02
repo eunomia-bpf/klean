@@ -162,6 +162,7 @@ jobs:
           python3 tests/binary/test_linked_array.py
           python3 tests/binary/test_decode_objdump.py
           python3 tests/binary/test_translation.py
+          python3 tests/extractor/test_load_attachments.py
       - name: Forward selector certificates
         run: |
           python3 tests/summary/check.py

@@ -178,6 +178,24 @@ def split_top(s, sep=","):
 
 QUOTED = r'"(?:[^"\\]|\\.)*"'
 SYMBOL = rf'(?:{QUOTED}|[A-Za-z0-9_.$-]+)'
+# Quoted strings are consumed whole: an `@` inside one cannot start a name.
+GLOBAL_REF = re.compile(rf'(@{SYMBOL})|{QUOTED}')
+
+
+def global_name(symbol):
+    """The identity of a printed name without its sigil. LLVM spells one object
+    as g or "g", with hex byte escapes inside quotes."""
+    if not symbol.startswith('"'):
+        return symbol
+    raw = re.sub(rb"\\(\\|[0-9A-Fa-f]{2})",
+                 lambda m: b"\\" if m[1] == b"\\" else bytes([int(m[1], 16)]),
+                 symbol[1:-1].encode())
+    return raw.decode(errors="surrogateescape")
+
+
+def global_references(line):
+    """Match every global operand of one line, with its complete name."""
+    return (m for m in GLOBAL_REF.finditer(line) if m[1])
 META = re.compile(rf'({QUOTED})|,\s*![A-Za-z0-9_.]+ ![0-9]+|\s#[0-9]+\b')
 
 
@@ -746,8 +764,17 @@ def integral_pointer(abi, space):
                            abi.pointers.get(space, abi.pointers[0])[0] == 64)
 
 
+BLOCKADDRESS = re.compile(rf"blockaddress\s*\(\s*@{SYMBOL}\s*,\s*%({SYMBOL})\s*\)")
+
+
 def pointer_operand(ty, value):
-    """Interpret the source integer before extending or truncating to 64 bits."""
+    """Interpret the source integer before extending or truncating to 64 bits.
+
+    A `blockaddress` is a function-local destination, not a plain address:
+    keep the label it names so two destinations never fingerprint alike.
+    """
+    if m := BLOCKADDRESS.fullmatch(value):
+        return "blockaddress:" + m.group(1)
     if re.fullmatch(rf"[%@]{SYMBOL}|null|zeroinitializer|undef|poison", value):
         return value
     m = re.fullmatch(rf"inttoptr \(i([1-9]\d*) (-?\d+) to {re.escape(ty)}\)", value)
@@ -871,18 +898,33 @@ def parse_one_insn(text, triple="", *, abi=None):
     if kw == "ret":
         rest = s[len("ret"):].strip()
         if rest == "void":
-            return {"result": result, "op": "ret", "v": None}
+            return {"result": result, "op": "ret", "v": None, "ty": "void"}
         # Consume exactly one typed operand: `ret i32 1, i32 2` is not a
         # return of `1`. Metadata has already been stripped, so any
         # top-level comma leaves a second operand behind. A pointer value
         # (e.g. a `getelementptr` with inner commas) is one operand.
         if len(split_top(rest)) != 1:
             return {"result": result, "op": "extram", "raw": s}
-        return {"result": result, "op": "ret", "v": flow_operand(rest, abi)}
+        ty, _ = read_ty(rest, 0)
+        return {"result": result, "op": "ret", "v": flow_operand(rest, abi), "ty": ty}
     if kw == "unreachable":
         return {"result": result, "op": "unreachable"}
     if kw == "switch":
         return parse_switch(s) or {"result": result, "op": "extram", "raw": s}
+    if kw == "indirectbr":
+        # Replay does not model `indirectbr`, so it stays unsupported; the
+        # address and destination list still enter the fingerprint, or two
+        # functions jumping to different blocks hash alike.
+        m = re.fullmatch(rf"indirectbr\s+ptr(?:\s+addrspace\(\d+\))?\s+(\S+)\s*,\s*\[(.*)\]", s)
+        if not m:
+            return {"result": result, "op": "extram", "raw": s[:200]}
+        targets = []
+        for item in split_top(m.group(2)):
+            if not re.fullmatch(rf"label\s+%{SYMBOL}", item.strip()):
+                return {"result": result, "op": "extram", "raw": s[:200]}
+            targets.append(item.strip()[len("label "):])
+        return {"result": result, "op": "extram", "addr": m.group(1),
+                "targets": targets, "raw": s}
     if kw == "callbr":
         # Quoted operands and labels can contain the delimiter itself.
         transfer = next((m for m in re.finditer(rf'{QUOTED}|( to label )', s) if m[1]), None)
@@ -1012,7 +1054,9 @@ def parse_one_insn(text, triple="", *, abi=None):
         c, _ = read_val(parts[0], 0)
         ins = {"result": result, "op": "select", "ty": read_ty(parts[1].strip(), 0)[0],
                "cond": c[0], "t": flow_operand(parts[1], abi), "f": flow_operand(parts[2], abi)}
-        if m[1] != "i1":
+        # A scalar condition may choose between whole vectors. `<{` is a
+        # packed struct, not a vector.
+        if m[1] != "i1" or re.match(r"<(?!\{)", ins["ty"]):
             ins["vector"] = True
         return ins
     if kw == "phi":
@@ -1048,6 +1092,14 @@ def parse_one_insn(text, triple="", *, abi=None):
                         return {"result": result, "op": kw, "ty": ty,
                                 "v": field[1], "insert": flow_operand(parts[1], abi),
                                 "idx": int(parts[2].strip())}
+            # A pair-shaped aggregate with a surplus operand does not fit
+            # the pair grammar at all: refuse it as `extram` instead of
+            # letting it degrade to the untracked aggregate form, which
+            # would keep a stale first index and drop the surplus operand.
+            # An in-arity out-of-range index still degrades to the
+            # untracked (havoc) form below.
+            if len(split_top(s[pos:])) > (2 if kw == "extractvalue" else 3):
+                return {"result": result, "op": "extram", "raw": s[:200]}
         return {"result": result, "op": kw, "raw": s,
                 **(aggregate_operands(s, kw) or {})}
     if kw in ("atomicrmw", "cmpxchg", "fence", "extractelement", "insertelement", "shufflevector",
@@ -2232,6 +2284,11 @@ def canon_insn(ins):
             or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or "unsupported_index_width" in ins or "unsupported_addrspace" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
+        if "targets" in ins:
+            # An `indirectbr` the replay cannot follow still names the
+            # address and every destination its fingerprint must record.
+            return (f"{ins.get('result')} = indirectbr {ins['addr']} "
+                    + "[" + ", ".join(f"label {t}" for t in ins["targets"]) + "]")
         d = dict(ins)
         d.pop("raw", None)
         if op in ("load", "store"):
@@ -2242,9 +2299,13 @@ def canon_insn(ins):
         return f"{ins['result']} = br {ins['target']}"
     if op == "cbr":
         return f"{ins['result']} = cbr {ins['cond']} {ins['t']} {ins['f']}"
-    if op in ("ret", "unreachable"):
-        v = ins.get("v")
-        return f"{ins['result']} = {op} {v}" if op == "ret" else "unreachable"
+    if op == "ret":
+        if ins.get("v") is None:
+            return f"{ins['result']} = ret void"
+        ty = ins.get("ty")
+        return f"{ins['result']} = ret {ty} {ins['v']}" if ty else f"{ins['result']} = ret {ins['v']}"
+    if op == "unreachable":
+        return "unreachable"
     if op == "switch":
         cs = ",".join(f"{c}->{t}" for c, t in ins["cases"])
         return f"switch {ins['ty']} {ins['v']} {ins['default']} [{cs}]"
@@ -2567,6 +2628,20 @@ UNREAD_STORE = re.compile(r"body := Instr\.store [^{}]*? Val\.undef Val\.undef "
 # Intrinsics may run inside the model, so their operands stay.
 EXTERNAL_CALL = re.compile(r'\{ callee := Callee\.(?!fn "llvm\.)[^\n]*?, ret := ')
 
+# The emitter writes an unsupported instruction as `Instr.extram "..." ...`
+# in a body slot. A register or string literal can spell the same text
+# (`Val.reg "Instr.extram"`), so the constructor needs a whitespace
+# boundary and must not be quoted.
+EXTRAM = re.compile(r'(?<![\w."\'\'])Instr\.extram\s')
+
+
+def has_extram(definition):
+    """True when an emitted body actually uses the `Instr.extram` constructor.
+
+    Identifiers and string literals spelling `Instr.extram` do not count.
+    """
+    return EXTRAM.search(definition) is not None
+
 
 def emit_insn(ins, entry_slot=None):
     r = ins.get("result")
@@ -2682,11 +2757,16 @@ def emit_insn(ins, entry_slot=None):
             body = 'Instr.extram "unresolved alloca type" 0 Val.undef Val.undef'
         else:
             count = ins.get("count")
+            # A count is an integer operand; a pointer-typed (or otherwise
+            # non-integer) count has no word to read, so refuse rather
+            # than emit a register of an unchecked type.
             if count is None:
                 c = "none"
-            elif re.fullmatch(r"-?\d+", count):
+            elif re.fullmatch(r"-?\d+", count) and re.fullmatch(r"i[1-9]\d*",
+                    str(ins.get("count_ty", ""))):
                 c = f"(some (Val.int 64 {int(count)}))"
-            elif re.fullmatch(rf"%{SYMBOL}", count):
+            elif re.fullmatch(rf"%{SYMBOL}", count) and re.fullmatch(r"i[1-9]\d*",
+                    str(ins.get("count_ty", ""))):
                 c = f"(some {lean_val(count)})"
             else:
                 body = 'Instr.extram "unresolved alloca count" 0 Val.undef Val.undef'

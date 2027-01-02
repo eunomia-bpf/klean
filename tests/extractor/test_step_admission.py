@@ -22,7 +22,7 @@ SCALAR = "load volatile i32, ptr %p"
 # Each replaces the scalar load with an operand the lowering leaves open.
 UNRESOLVED = {
     "unsized": "load volatile float, ptr %p",
-    "unsupported": "load volatile i32, ptr getelementptr (i32, ptr @g, i64 1)",
+    "unsupported": "add i64 0, xor (i64 ptrtoint (ptr @g to i64), i64 1)",
     "vector": "add <2 x i32> zeroinitializer, zeroinitializer",
 }
 
@@ -108,6 +108,11 @@ class StepAdmission(unittest.TestCase):
                         self.assertEqual((counts["total"], counts["cyclic"]),
                                          (1, int(step_only and shape == "loop")))
 
+    def test_unread_load_address_has_no_row(self):
+        # The load lowers to an unmodelled instruction, which has no replay.
+        source = straight("load volatile i32, ptr getelementptr (i32, ptr @g, i64 1)")
+        self.assertEqual(self.ssa_rows(source), [])
+
     def test_external_call_operands_are_not_read(self):
         address = "ptr getelementptr (i32, ptr @g, i64 1)"
         call = straight(SCALAR, f"  call void @h({address})\n") + "declare void @h(ptr)\n"
@@ -116,7 +121,7 @@ class StepAdmission(unittest.TestCase):
         swap = straight(SCALAR, "  %s = call i64 @llvm.bswap.i64(i64 ptrtoint "
                                 "(ptr getelementptr (i32, ptr @g, i64 1) to i64))\n")
         # So is a later access to the address the external call was given.
-        later = call.replace(SCALAR, "load volatile i32, " + address)
+        later = call.replace("  %v =", f"  store i32 1, {address}\n  %v =")
         for source in (swap, later):
             [(_, definition, proposed)] = self.ssa_rows(source)
             self.assertTrue(K.unresolved(definition))
@@ -125,7 +130,7 @@ class StepAdmission(unittest.TestCase):
     def test_unread_operands_are_bounded_by_shape(self):
         address = "ptr getelementptr (i32, ptr @g, i64 1)"
         for entry, before in (
-                (f"load volatile i32, {address}", f"  store i32 1, {address}\n"),
+                (SCALAR, f"  store i32 1, {address}\n"),
                 ("add i64 0, ptrtoint (ptr @g to i64)", "  store ptr @g, ptr %p\n"),
                 (SCALAR, "  store atomic i32 1, ptr %p seq_cst, align 4\n")):
             with self.subTest(entry=entry, before=before):

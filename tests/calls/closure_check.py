@@ -125,4 +125,84 @@ assert status == {"ordinary": "closed", "surplus": "control-flow",
                   "uses_ptr": "closed"}, status
 assert data["coverage"]["ClosedForProperty"] == 5, data["coverage"]
 
+# A raw `.ll` entry rejects a return whose operand disagrees with the declared
+# return type, in both directions, without losing valid controls.
+returns = """target triple = "x86_64-unknown-linux-gnu"
+define void @void_ok() {
+entry:
+  ret void
+}
+define i32 @int_ok() {
+entry:
+  ret i32 3
+}
+define i32 @void_in_int() {
+entry:
+  ret void
+}
+define void @value_in_void() {
+entry:
+  ret i32 3
+}
+define i32 @mixed_return(i1 %c) {
+entry:
+  br i1 %c, label %some, label %none
+some:
+  ret i32 1
+none:
+  ret void
+}
+define i32 @calls_bad() {
+entry:
+  %x = call i32 @void_in_int()
+  ret i32 %x
+}
+"""
+with tempfile.TemporaryDirectory() as tmp:
+    src, report = Path(tmp) / "returns.ll", Path(tmp) / "calls.json"
+    src.write_text(returns)
+    subprocess.run([ROOT / ".lake/build/bin/klean-solve", "flow", "calls",
+                    "--ir", src, "--json", report], cwd=ROOT, check=True)
+    raw = json.loads(report.read_text())
+raw_status = {row["name"]: row["status"] for row in raw["functions"]}
+# The merged return-type guard runs first and reports the same three
+# functions; their shape alone would also reject them.
+assert raw_status == {"void_ok": "closed", "int_ok": "closed",
+                      "void_in_int": "return-type", "value_in_void": "return-type",
+                      "mixed_return": "return-type", "calls_bad": "not-closed"}, raw_status
+assert raw["coverage"]["ClosedForProperty"] == 2, raw["coverage"]
+
+
+# Raw controls for #1606: the explicit `ret` operand type is part of the
+# definition. Only the matching function may contribute to LinkedReturn
+# coverage; a caller relying on the mismatched definition must remain open.
+IR = """
+define i32 @match() {
+entry:
+  ret i32 1
+}
+
+define i32 @mismatch() {
+entry:
+  ret i8 1
+}
+
+define i32 @uses_match() {
+entry:
+  %v = call i32 @match()
+  ret i32 %v
+}
+
+define i32 @uses_mismatch() {
+entry:
+  %v = call i32 @mismatch()
+  ret i32 %v
+}
+"""
+
+data, status = run_ir(IR)
+assert status == {"match": "closed", "mismatch": "return-type",
+                  "uses_match": "closed", "uses_mismatch": "not-closed"}, status
+assert data["coverage"]["ClosedForProperty"] == 2, data["coverage"]
+
 print("call closure ok")

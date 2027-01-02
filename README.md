@@ -20,9 +20,9 @@ A generic, zero-intrusion **C / C++ / LLVM IR / Assembly -> Lean 4** formal veri
 | [`docs/whole-kernel-scoreboard.md`](docs/whole-kernel-scoreboard.md) | Property-relative coverage ledger: `Extracted` / `LocallyCertified` / `ConditionallyMachineVerified` / `ClosedForProperty` counts per property. |
 | [`docs/ssa-counter-return.md`](docs/ssa-counter-return.md) | Case study: preemption-counter balance on a guarded SSA return. |
 | [`AGENTS.md`](AGENTS.md) | Contributor onboarding, module map, layering, and local verification. |
-| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Getting started, Apache-2.0 inbound = outbound license, third-party policy. |
+| [`CONTRIBUTING.md`](CONTRIBUTING.md) | Getting started, MIT inbound = outbound license, third-party policy. |
 | [`TRUSTBASE.md`](TRUSTBASE.md) | Trusted base: what the verification result relies on. |
-| [`LICENSE`](LICENSE) | Apache License, Version 2.0. |
+| [`LICENSE`](LICENSE) | MIT License. |
 | [`NOTICE`](NOTICE) | Attribution and third-party notices. |
 | [`patches/README.md`](patches/README.md) | Verified upstream bug patches: format and submission guidelines. |
 
@@ -408,13 +408,13 @@ are maintained under [`patches/`](patches/README.md).
 
 ## Contributing & Governance
 
-- Contribution guide & Apache-2.0 inbound=outbound license policy: [`CONTRIBUTING.md`](CONTRIBUTING.md)
+- Contribution guide & MIT inbound=outbound license policy: [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - Repository engineering rules & architecture boundaries: [`AGENTS.md`](AGENTS.md)
 - Frozen project specs & decisions: [`STORY.md`](STORY.md), [`DESIGN.md`](DESIGN.md), [`DECISIONS.md`](DECISIONS.md)
 
 ## License
 
-Apache License, Version 2.0. See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and
+MIT License. See [`LICENSE`](LICENSE), [`NOTICE`](NOTICE), and
 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) for full license texts and
 third-party attribution.
 

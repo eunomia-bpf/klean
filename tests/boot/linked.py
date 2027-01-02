@@ -133,7 +133,7 @@ def check_jumps(work, out, summary):
 
     # Windows may not start or end outside the canonical address space.
     checks = work / "Spans.lean"
-    checks.write_text("""import Solver.EndToEnd.LinkedRange
+    checks.write_text("""import Solver.Certificate.LinkedPointer
 open Solver.EndToEnd.LinkedExit
 example : spanOk ⟨0x7fffffffffff, [0x90]⟩ = true := by decide +kernel
 example : spanOk ⟨0x7fffffffffff, [0x90, 0x90]⟩ = false := by decide +kernel

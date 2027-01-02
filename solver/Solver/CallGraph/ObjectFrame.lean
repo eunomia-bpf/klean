@@ -425,7 +425,7 @@ def FieldCall (deps : List Fn) (l : Layout) (f : Fn) (dst : Option String) (c : 
               Body prog (linked prog init (depth + 1)) u rest Q))
 
 theorem fieldCall {deps l f dst} {c : Call} (ok : Symbolic.Reader.Fields.check deps l f = true)
-    (direct : c.callee = .fn f.name) (plain : scalarCall c = none)
+    (direct : c.callee = .fn f.name) (plain : Effect.localCall c = false)
     (ret : c.ret.getD .void = f.ret) (width : f.ret.bits ≤ 64) :
     FieldCall deps l f dst c := by
   intro prog init caller args b extends_ target actual mem input bound

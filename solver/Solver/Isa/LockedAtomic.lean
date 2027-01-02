@@ -1,5 +1,5 @@
 import Solver.Isa.X86
-import Solver.ThirdParty.EDSL.Concurrency.TSOWord
+import EDSL.Concurrency.TSOWord
 
 /-! Concurrent atomicity of LOCK-prefixed memory instructions.
 

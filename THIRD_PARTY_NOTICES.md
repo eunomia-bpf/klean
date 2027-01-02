@@ -49,23 +49,7 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### 2. eDieSeL
-
-- **Upstream**: https://github.com/Irvinwop/eDieSeL
-- **Pinned Commit**: `da86efb`
-- **License**: Apache License, Version 2.0
-- **Copyright**: Copyright 2026 Irvinwop
-- **Location**: `solver/Solver/ThirdParty/EDSL.lean`, `solver/Solver/ThirdParty/EDSLSource.lean`, `solver/Solver/ThirdParty/EDSL/`
-- **Scope**:
-  - `EDSL/Concurrency/`: C23 atomic weak-memory model (`HappensBefore`, `Coherence`, `OrderCoherence`, `ReleaseSequence`, `Weakening`, proved reflection checker `Check/*`), x86-TSO word model (`TSOWord`), linearizability (`Linearizability`, `Linearizability/Batch`), call traces (`CallTrace`, `AtomicCalls`, `ModuloCounter`).
-  - `EDSL/ELF/`, `EDSL/OS/AddressSpace.lean`, `EDSL/X86/{State,Memory}.lean`: kernel-checked ELF64 format parser, loader, and explicit address-space/memory foundations.
-  - `EDSL/WordMath/`: 64-bit word/bitvector arithmetic proof library.
-  - `EDSL/Source/`, `EDSL/Semantics.lean`: GNU C23 / GNU++26 executable source semantics, object memory/frame model, and structured/function verification-condition generators.
-- **Modifications**: Relocated imports under `Solver.ThirdParty.EDSL.*`; removed standalone `EDSL.Audit` / `#audit_edsl` / `#print axioms` commands in favor of Leancc's repository-wide `.klean/AxiomCheck.lean`; removed unused `Std.Tactic.BVDecide` import from `X86/State.lean`; added provenance headers.
-
-Licensed under the Apache License, Version 2.0 (see repository root [`LICENSE`](LICENSE)).
-
-### 3. MachCSL
+### 2. MachCSL
 
 [Upstream source](https://github.com/mit-pdos/xv6iris/tree/5cb9df992c45829f6210b3e4176962d7b7a4c408/MachCSL)
 at commit `5cb9df992c45829f6210b3e4176962d7b7a4c408` (MIT).
@@ -141,7 +125,19 @@ separate Lake modules without relicensing them.
 
 - **Upstream**: https://github.com/leanprover/LNSym (Apache-2.0), transitively depending on https://github.com/GaloisInc/ELFSage (MIT License, Copyright (c) 2024 The Charles Stark Draper Laboratory, Inc.).
 
-### 5. Iris-Lean v4.35.0, Batteries and Qq
+### 5. eDieSeL (`Irvinwop/eDieSeL`)
+
+- **Upstream**: https://github.com/Irvinwop/eDieSeL
+- **Pinned Commit**: `da86efb8e46b1a78561cefb7a13b2809fe1723cb`
+- **License**: Apache License, Version 2.0
+- **Copyright**: Copyright 2026 Irvinwop
+- **Location**: Pinned external Lake dependency in `lakefile.toml` / `lake-manifest.json`, fetched under `.lake/packages/edsl/`; no files are vendored under `solver/Solver/ThirdParty/`.
+- **Imported modules**: `EDSL.ELF.Format`, `EDSL.ELF.Loader`, `EDSL.Concurrency.TSOWord`, `EDSL.Concurrency.C23Atomic.OrderCoherence`, `EDSL.Concurrency.C23Atomic.ReleaseSequence`, `EDSL.Concurrency.C23Atomic.Check.Soundness`, `EDSL.Concurrency.Linearizability`, and `EDSL.WordMath.Popcount` (including their upstream transitive imports). Other upstream modules are not imported.
+- **Modifications**: None. The upstream modules are used unmodified as a Lake dependency; the checked theorems in `.klean/AxiomCheck.lean` are audited against the standard axioms only.
+
+Licensed under the Apache License, Version 2.0 (see repository root [`LICENSE`](LICENSE)).
+
+### 6. Iris-Lean v4.35.0, Batteries and Qq
 
 Lake resolves the following unmodified Apache-2.0 packages at `v4.35.0`.
 

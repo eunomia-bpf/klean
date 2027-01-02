@@ -10,7 +10,7 @@ This top-level component contains all reusable formal semantics, automatic solve
   - `solver/Solver/Isa/`, `solver/isa/discharge.py` — Hardware ISA discharge against `x86lean` (x86-64) and `LNSym` (ARM64).
   - `solver/Solver/Lifecycle/` — Generic parameterized concurrent/lifecycle protocol checker.
   - `solver/Solver/Tactics/` — Reusable automated proof/WP tactics (leveraging Lean 4.35 `grind`/`omega`, zero `native_decide`).
-  - `solver/Solver/ThirdParty/` — Vendored permissive-license Lean 4 proof foundations (MIT `MoverLogic` rely-guarantee/reduction; Apache-2.0 `EDSL` C23 atomic weak memory, x86-TSO, linearizability, ELF64 loader, word math, and C23/C++26 source semantics/VCG).
+  - `solver/Solver/ThirdParty/` — Vendored permissive-license Lean 4 proof foundations (MIT `MoverLogic` rely-guarantee/reduction). The Apache-2.0 `EDSL` foundations (C23 atomic weak memory, x86-TSO, linearizability, ELF64 loader, word math) are a pinned external Lake dependency, imported as `EDSL.*`.
   - `solver/Solver/AxiomGate.lean` — Zero-trust kernel axiom audit (`propext`, `Classical.choice`, `Quot.sound` only).
 - **Prohibited**: hand-written per-module/per-function target models, hardcoded project symbols, or `partial def` in verification checkers.
 

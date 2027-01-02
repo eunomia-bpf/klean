@@ -1,3 +1,4 @@
+import Solver.Core.MustReach
 import Solver.Certificate.Translation
 
 /-! Cutpoints in a linked, sequential, read-only loop. The two sides share
@@ -125,13 +126,16 @@ def transferOp : X86.Op → Bool
   | .jcc .. | .jmp .. => true
   | _ => false
 
-def walk (g : Graph) (header : Nat) (k : Bool → X86.Cpu → Prop) : Nat → X86.Cpu → Prop
-  | 0, _ => False
-  | fuel+1, a =>
+/-- A rotated loop can first fall through the cut on its way in.
+Only close it after visiting the cut or jumping back to it. -/
+def walk (g : Graph) (header : Nat) (k : Bool → X86.Cpu → Prop) : Nat → Bool → X86.Cpu → Prop
+  | 0, _, _ => False
+  | fuel+1, seen, a =>
     match g.find? (fun b => b.1 == a.rip.toNat) with
     | some (atPc, .user i) =>
       let go := fun (b : X86.Cpu) =>
-        if b.rip.toNat == header && transferOp i.op then k false b else walk g header k fuel b
+        if b.rip.toNat == header && transferOp i.op && (seen || decide (header ≤ atPc)) then k false b
+        else walk g header k fuel (seen || atPc == header) b
       match i.op with
       | .ret => k true a
       | .jcc cc d =>
@@ -149,14 +153,14 @@ def walk (g : Graph) (header : Nat) (k : Bool → X86.Cpu → Prop) : Nat → X8
           go { c with rip := pc, ms := none, mem := a.mem }
     | _ => False
 
-theorem walk_sound {g code text header k fuel} {a : X86.Cpu}
+theorem walk_sound {g code text header k fuel seen} {a : X86.Cpu}
     (lift : Solver.Binary.lift code = some g) (bound : Bound code text)
     (live : a.stopped = false) (canon : X86.canonical (Modular.dst a) = true)
-    (ok : walk g header k fuel a)
+    (ok : walk g header k fuel seen a)
     (stack : ∀ b, k true b → Modular.sp b = Modular.sp a) :
     ∃ (done : Bool) (b : X86.Cpu) (ws : List Nat), 0 < ws.length ∧ b.stopped = false ∧ b.mem = a.mem ∧ k done b ∧
       Modular.Segment text a (if done then retCpu b else b) ws := by
-  induction fuel generalizing a with
+  induction fuel generalizing a seen with
   | zero => contradiction
   | succ fuel ih =>
     rw [walk] at ok
@@ -170,7 +174,8 @@ theorem walk_sound {g code text header k fuel} {a : X86.Cpu}
       obtain ⟨n, edge⟩ := Modular.fetched lift bound live member
       have follow (c : X86.Cpu) (eq : machineStep i a = c) (running : c.stopped = false)
           (mem : c.mem = a.mem) (sp : Modular.sp c = Modular.sp a)
-          (rest : if c.rip.toNat == header && transferOp i.op then k false c else walk g header k fuel c) :
+          (rest : if c.rip.toNat == header && transferOp i.op && (seen || decide (header ≤ a.rip.toNat)) then k false c
+                else walk g header k fuel (seen || a.rip.toNat == header) c) :
           ∃ (done : Bool) (b : X86.Cpu) (ws : List Nat), 0 < ws.length ∧ b.stopped = false ∧ b.mem = a.mem ∧ k done b ∧
             Modular.Segment text a (if done then retCpu b else b) ws := by
         rw [eq] at edge
@@ -243,6 +248,30 @@ theorem scaled (r : Rt) (empty : r.mem = Mem.empty) (x : X86.Val) (elem : Ty)
     Load.external (x + BitVec.ofNat 64 i * BitVec.ofNat 64 (allocSize elem)) from rfl, blk]
   rfl
 
+/-- Address-only projection for shared flat pointers. The load handler
+returns untagged words, whereas object GEP requires a block identity.
+Make byte offsets explicit modular arithmetic in the projected Fn. This
+profile makes no object provenance or inbounds claim. -/
+def addressView (f : Fn) : Fn :=
+  { f with blocks := f.blocks.map fun b =>
+    { b with body := b.body.map fun s =>
+      match s.body with
+      | .gep (.i 8) base [⟨.i 64, off⟩] =>
+        { s with body := .binop .add {} 64 base off }
+      | .ptrtoint 64 v => { s with body := .binop .add {} 64 v (.int 64 0) }
+      | _ => s } }
+
+/-- Single-index aggregate addressing in the flat view. The proposer
+checks freshness of the intermediate name against the complete Fn. -/
+def scaledView (f : Fn) : Fn :=
+  { f with blocks := (addressView f).blocks.map fun b =>
+    { b with body := b.body.flatMap fun s =>
+      match s.result, s.body with
+      | some dst, .gep elem base [⟨.i 64, off⟩] =>
+        [⟨some (dst ++ ".stride"), .binop .mul {} 64 off (.int 64 (allocSize elem))⟩,
+         ⟨some dst, .binop .add {} 64 base (.reg (dst ++ ".stride"))⟩]
+      | _, _ => [s] } }
+
 def next (f : Effect.Frame) : Prop × Effect.Outcome :=
   match f.block.body with
   | ⟨dst, .gep (.i 8) (.reg n) [⟨_, .int _ k⟩]⟩ :: rest =>
@@ -260,6 +289,7 @@ def next (f : Effect.Frame) : Prop × Effect.Outcome :=
         .tau (Effect.resume f rest (f.rt.bindResult dst (.word
           (Load.external (x + BitVec.ofNat 64 i * BitVec.ofNat 64 (allocSize elem)))))))
     | _, _ => (False, Load.request f)
+  | ⟨_, .binop .sub ⟨false, false, _, _⟩ ..⟩ :: _
   | ⟨_, .binop .add ⟨false, false, _, _⟩ _ _ (.int ..)⟩ :: _ =>
     (True, localStep f)
   | ⟨dst, .binop .add ⟨false, true, false, false⟩ 64 lhs (.int _ 1)⟩ :: rest =>
@@ -287,6 +317,13 @@ theorem next_eq {f} (ok : (next f).1) : (next f).2 = Effect.next Load.resolve f 
       rw [eq] at reg
       exact (Load.readGep (indices := [.word i]) body reg
         (by simp [evalScalar, arg]) rfl (scaled _ empty _ _ _ _ arg)).symm
+  · next dst _ _ w lhs rhs rest body =>
+    simp only [localStep, body]
+    split
+    · next x y hx hy =>
+      simp only [Effect.next, body, Effect.internal, applyInstr, hx, hy]
+      simp [evalBinary, deferred, evalBinop, Nat.add_comm]
+    · simp [Effect.next, body, Effect.internal]
   · next dst _ _ w lhs bits c rest body =>
     simp only [localStep, body]
     split
@@ -430,7 +467,7 @@ def checkEdge (p : Plan) (f : Fn) (a : X86.Cpu) (y : Control) (done : Bool) (b :
 
 def segment (f : Fn) (g : Graph) (p : Plan) (a : X86.Cpu) (x : Control) :=
   read a.mem p.header.label p.latch
-    (fun y => walk g p.pc (checkEdge p f a y) g.length a)
+    (fun y => walk g p.pc (checkEdge p f a y) (g.length + (g.takeWhile (fun i => i.1 < p.pc)).length) false a)
     (f.blocks.foldl (fun n b => n + b.body.length + 1) 0) x
 
 def start (a : X86.Cpu) (pc : Nat) := { a with rip := BitVec.ofNat 64 pc, ms := none }
@@ -609,10 +646,94 @@ theorem validate {file f pc xs g p}
       fun h => ⟨h.1.1, (h.2.2.1 (fun _ _ => rfl)).1, (h.2.2.1 (fun _ _ => rfl)).2, h.2.2.2⟩⟩
   · contradiction
 
+/-- A shared-load execution ending in a return fixes both the value and
+the maximum length of any prefix. Determinism supplies a common bound for
+the successors of a MustReach proof, even without a finite state space. -/
+private theorem terminal_bound {m : X86.Mem} {P : Nat → Prop} {u : SSA.State}
+    (total : MustReach (Load.src m).edge
+      (fun t => ∃ v, SSA.control t = .halted (.word v) ∧ P v) u) :
+    ∃ n, ∀ tr t, Steps (Load.src m) u tr t →
+      tr.length ≤ n ∧ ∀ v, SSA.control t = .halted (.word v) → P v := by
+  induction total with
+  | done post =>
+    obtain ⟨v, halt, ok⟩ := post
+    refine ⟨0, fun tr t run => ?_⟩
+    cases run with
+    | refl => exact ⟨Nat.le_refl _, by simpa [halt]⟩
+    | step edge _ => cases edge <;> simp_all [SSA.control]
+  | next progress _ ih =>
+    obtain ⟨t, l, edge⟩ := progress
+    obtain ⟨n, bound⟩ := ih t ⟨l, edge⟩
+    refine ⟨n+1, fun tr z run => ?_⟩
+    cases run with
+    | refl =>
+      refine ⟨Nat.zero_le _, fun v halt => ?_⟩
+      cases edge <;> simp_all [SSA.control]
+    | step first rest =>
+      cases Load.deterministic m _ _ _ _ _ edge first
+      obtain ⟨le, post⟩ := bound _ _ rest
+      exact ⟨Nat.succ_le_succ le, post⟩
+
+/-- Transfer a total SSA return property through the installed simulation.
+The source proof rules out arbitrarily long prefixes, so the certificate
+needs no machine countdown. Observe only the ABI bits of the return. -/
+theorem Universal.transfer {file f pc xs flat measure} {a : X86.Cpu} {P : Nat → Prop}
+    (sim : Universal file f pc xs flat measure)
+    (live : a.stopped = false) (rip : a.rip.toNat = pc)
+    (canon : X86.canonical (Modular.dst a) = true)
+    (total : ∀ x, Effect.enter f (inputs flat f a) { mem := Mem.empty } = some x →
+      ∀ u, SSA.control u = x → MustReach (Load.src a.mem).edge
+        (fun t => ∃ v, SSA.control t = .halted (.word v) ∧ P (maskU f.ret.bits v)) u) :
+    ∃ img x, parse file.bytes false = some img ∧
+      Effect.enter f (inputs flat f a) { mem := Mem.empty } = some x ∧
+      ∀ before, ∃ b y nb ns, Path (load img before) a x b y nb ns ∧
+        Post a f.ret.bits b y ∧ Refines (load img before) a x f.ret.bits ∧
+        P (maskU f.ret.bits (b.regs.get .rax).toNat) := by
+  obtain ⟨_, img, parsed, run⟩ := sim
+  obtain ⟨x, enter, cuts⟩ := run a live rip canon
+  refine ⟨img, x, parsed, enter, fun before => ?_⟩
+  let u : SSA.State :=
+    ⟨fun _ => ⟨⟨a, .user, fun _ => 0, fun _ => 0, 0, false, []⟩, x, fun _ => none, ()⟩,
+      before, (), fun _ => (), (), (), ()⟩
+  obtain ⟨n, bound⟩ := terminal_bound (total x enter u rfl)
+  obtain ⟨b, y, nb, ns, path, result⟩ := cuts before (n+1)
+  obtain ⟨t, ctrl, steps⟩ := path.2.2 u rfl
+  obtain ⟨le, post⟩ := bound _ _ steps
+  rcases result with ⟨done, ref⟩ | ⟨_, _, long, _⟩
+  · refine ⟨b, y, nb, ns, path, done, ref, ?_⟩
+    obtain ⟨c, v, rfl, _, _, rfl, eq⟩ := done
+    change P (maskU f.ret.bits (c.regs.get .rax).toNat)
+    rw [eq]
+    exact post v ctrl
+  · rw [List.length_replicate] at le
+    omega
+
 theorem mergedByte (x y : X86.Val) :
     X86.Value.trunc .b (x &&& 18446744073709551360#64 ||| X86.Value.trunc .b y) =
       X86.Value.trunc .b y :=
   X86.Value.trunc_writeView .b x y
+
+theorem lowByte (x y : X86.Val) :
+    maskU 8 (x &&& 18446744073709551360#64 ||| X86.Value.trunc .b y).toNat =
+      maskU 8 y.toNat := by
+  simpa [truncNat, X86.Size.bits, maskU] using congrArg BitVec.toNat (mergedByte x y)
+
+theorem flagBit (x y : X86.Val) :
+    maskU 1 (x &&& 18446744073709551360#64 ||| y).toNat = maskU 1 y.toNat := by
+  rw [maskU, BitVec.toNat_or, BitVec.toNat_and, Nat.or_mod_two_pow, Nat.and_mod_two_pow]
+  simp [maskU]
+
+theorem scaledDiff (x y : X86.Val) :
+    X86.Value.trunc .d (X86.Value.trunc .d x - X86.Value.trunc .d y) * 8#64 =
+      BitVec.ofNat 64 (((4294967296 + x.toNat % 4294967296 - y.toNat % 4294967296) %
+        4294967296 % 18446744073709551616) * 8) := by
+  apply BitVec.eq_of_toNat_eq
+  simp [BitVec.toNat_mul, truncNat, X86.Size.bits, BitVec.toNat_sub]
+  omega
+
+theorem wordAddress (n : Nat) : BitVec.ofNat 64 (maskU 64 n) = BitVec.ofNat 64 n := by
+  apply BitVec.eq_of_toNat_eq
+  simp [maskU]
 
 theorem decTwo (x : X86.Val) : x - 1#64 + 2#64 = x + 1#64 := by
   rw [show 2#64 = 1#64 + 1#64 from rfl, ← BitVec.add_assoc, BitVec.sub_add_cancel]
@@ -632,8 +753,8 @@ macro "cutpoint_arith" : tactic => `(tactic|
   (first
     | rfl
     | (simp (config := { failIfUnchanged := false }) only
-        [X86.Value.trunc_q, mergedByte, BitVec.ofNat_toNat, BitVec.setWidth_eq,
-         Load.external_word, flatExternal, BitVec.and_self, BitVec.add_zero, BitVec.zero_add,
+        [wordAddress, BitVec.ofNat_add, X86.Value.trunc_q, mergedByte, lowByte, flagBit, BitVec.mul_one, BitVec.ofNat_toNat, BitVec.setWidth_eq,
+         Load.external_word, flatExternal, BitVec.and_self, BitVec.xor_self, BitVec.add_zero, BitVec.zero_add,
          ↓lowSub, X86.Value.trunc_trunc, incDec, decTwo, incTwo, fourAdd, oneAdd, BitVec.sub_add_cancel]
        all_goals simp (config := { failIfUnchanged := false }) [zeroTest, truncNat, X86.Mem.readSize,
          X86.Size.bytes, X86.Size.bits, maskU, wordMod, BitVec.toNat_add, Word]

@@ -1,5 +1,5 @@
 {
-  "scope": "Extracted LLVM Fn bodies, scalar SysV inputs, immutable text, sequential normal loads from shared entry bytes, canonical return address. Pointer results use the 64-bit address. No signature or metadata refinements. Every finite prefix through any number of cuts, or matching return. Sentinel termination is not assumed.",
+  "scope": "Unmodified linked x86-64 text, scalar SysV arguments, canonical return address, sequential reads from shared entry bytes. For every number of cuts the executions match through that prefix or reach a matching return. This does not establish termination for every input, concurrent or volatile semantics, object provenance, or signature and metadata refinements.",
   "certificate": "Solver.Certificate.CutpointTV.validate",
   "frame": {
     "cfa": "rsp+8",
@@ -13,17 +13,25 @@
       "r15"
     ]
   },
-  "notation": "@ tags an external pointer. A suffix :w denotes the low w bits. Signed offsets are in bytes.",
+  "notation": "@ tags an external pointer. A suffix :w denotes the low w bits. Signed offsets are in bytes. A mirror triple [x,y,z] requires x = y and z = 0 at the cut.",
+  "pointers": {
+    "flat": "Extracted Fn with untagged pointer inputs.",
+    "external": "Extracted Fn with external pointer inputs.",
+    "addressView": "Lean projection of the extracted Fn with flat pointer inputs, byte GEP as modular addition and ptrtoint as the address.",
+    "scaledView": "Also lower single-index GEP using the allocation stride. Both projections prove refinement for address arithmetic only. Equivalence to object-based GEP is not claimed."
+  },
+  "composition": "linked_seq_hlist_start uses the flat extracted Fn. For every n, a sentinel and n nodes satisfying ListRep with aligned clean next fields backed by the same bytes in both memories yield a fetched return. RAX equals the LLVM result and represents the suffix of length n minus the unsigned input index, saturating at zero.",
   "replay": [
     "export LAKE_JOBS=1 LEAN_NUM_THREADS=1",
     "export VMLINUX KIR MUSL_LIBC MIR BUSYBOX BIR",
     "python3 scripts/check_generic_only.py",
     "lake build Solver.Certificate.CutpointTV",
+    "lake build Solver.Certificate.HeapInvariant Solver.CallGraph.ABIProjection Solver.Certificate.LinkedFrame",
     "lake env lean -j1 -M6144 -DwarningAsError=true tests/binary/cutpoint_tv.lean",
     "lake env lean -j1 -M6144 -DwarningAsError=true .klean/AxiomCheck.lean",
     "python3 solver/isa/cutpoint_tv.py \"$BUSYBOX\" \"$BIR\" var_end is_prefixed_with last_char_is",
-    "python3 solver/isa/cutpoint_tv.py \"$MUSL_LIBC\" \"$MIR\" wmemchr",
-    "python3 solver/isa/cutpoint_tv.py \"$VMLINUX\" \"$KIR\" memchr strnchr strchrnul seq_hlist_start seq_hlist_start_head memscan",
+    "python3 solver/isa/cutpoint_tv.py \"$MUSL_LIBC\" \"$MIR\" wmemchr __memrchr",
+    "python3 solver/isa/cutpoint_tv.py \"$VMLINUX\" \"$KIR\" memchr strnchr strchrnul seq_hlist_start seq_hlist_start_head memscan seq_hlist_start_rcu seq_hlist_start_head_rcu strnchrnul seq_list_start seq_list_start_rcu seq_list_start_head seq_list_start_head_rcu d_ancestor irqd_cfg strrchr strchr btf_nr_types bpf_pad_plan touch_overlay_mapped_touchscreen process_shares_mm strnlen btf_name_by_offset btf_str_by_offset btf_type_by_id",
     "python3 -m unittest tests/binary/test_cutpoint_tv.py",
     "python3 -m unittest tests/binary/test_translation.py"
   ],
@@ -97,6 +105,27 @@
           "pointers": "external",
           "table": 30,
           "slot": 2833
+        },
+        {
+          "symbol": "__memrchr",
+          "entry": "0x66d50",
+          "header": "0x66d60",
+          "block": "while.cond",
+          "latch": "while.body",
+          "registers": {
+            "c": "rsi:32",
+            "0": "rsi:8",
+            "dec": "rcx",
+            "m": "@rdi"
+          },
+          "pointers": "external",
+          "mirror": [
+            "rdx",
+            "rcx",
+            "rax"
+          ],
+          "table": 30,
+          "slot": 1935
         }
       ]
     },
@@ -197,10 +226,292 @@
           "pointers": "external",
           "table": 57,
           "slot": 23000
+        },
+        {
+          "symbol": "seq_hlist_start_rcu",
+          "entry": "0xffffffff81211dd0",
+          "header": "0xffffffff81211dd7",
+          "block": "3",
+          "latch": "3",
+          "registers": {
+            "6": "rax",
+            "10": "rsi"
+          },
+          "pointers": "flat",
+          "table": 57,
+          "slot": 20991
+        },
+        {
+          "symbol": "seq_hlist_start_head_rcu",
+          "entry": "0xffffffff81211df0",
+          "header": "0xffffffff81211dff",
+          "block": "4",
+          "latch": "4",
+          "registers": {
+            "8": "rax",
+            "7": "rsi+1"
+          },
+          "pointers": "flat",
+          "table": 57,
+          "slot": 20992
+        },
+        {
+          "symbol": "strnchrnul",
+          "entry": "0xffffffff812f4880",
+          "header": "0xffffffff812f4890",
+          "block": "8",
+          "latch": "15",
+          "registers": {
+            "2": "rdx:32",
+            "6": "rdx:8",
+            "7": "@rcx",
+            "16": "rsi",
+            "17": "@rax"
+          },
+          "pointers": "external",
+          "table": 57,
+          "slot": 21579
+        },
+        {
+          "symbol": "seq_list_start",
+          "entry": "0xffffffff81211c80",
+          "header": "0xffffffff81211c8f",
+          "block": "9",
+          "latch": "5",
+          "registers": {
+            "7": "rax",
+            "6": "rsi-1",
+            "0": "rdi"
+          },
+          "pointers": "flat",
+          "table": 57,
+          "slot": 20000
+        },
+        {
+          "symbol": "seq_list_start_rcu",
+          "entry": "0xffffffff81211cf0",
+          "header": "0xffffffff81211cff",
+          "block": "9",
+          "latch": "5",
+          "registers": {
+            "7": "rax",
+            "6": "rsi-1",
+            "0": "rdi"
+          },
+          "pointers": "flat",
+          "table": 57,
+          "slot": 20985
+        },
+        {
+          "symbol": "seq_list_start_head",
+          "entry": "0xffffffff81211ca0",
+          "header": "0xffffffff81211cb4",
+          "block": "10",
+          "latch": "7",
+          "registers": {
+            "8": "rcx",
+            "13": "rsi",
+            "0": "rax"
+          },
+          "pointers": "flat",
+          "table": 57,
+          "slot": 20984
+        },
+        {
+          "symbol": "seq_list_start_head_rcu",
+          "entry": "0xffffffff81211d10",
+          "header": "0xffffffff81211d24",
+          "block": "10",
+          "latch": "7",
+          "registers": {
+            "8": "rcx",
+            "13": "rsi",
+            "0": "rax"
+          },
+          "pointers": "flat",
+          "table": 57,
+          "slot": 20986
+        },
+        {
+          "symbol": "d_ancestor",
+          "entry": "0xffffffff81201200",
+          "header": "0xffffffff81201204",
+          "block": "3",
+          "latch": "8",
+          "registers": {
+            "6": "rsi",
+            "0": "rdi"
+          },
+          "pointers": "addressView",
+          "table": 57,
+          "slot": 20825
+        },
+        {
+          "symbol": "irqd_cfg",
+          "entry": "0xffffffff81033de0",
+          "header": "0xffffffff81033de9",
+          "block": "3",
+          "latch": "3",
+          "registers": {
+            "6": "rdi"
+          },
+          "pointers": "addressView",
+          "table": 57,
+          "slot": 15171
+        },
+        {
+          "symbol": "strrchr",
+          "entry": "0xffffffff812f48b0",
+          "header": "0xffffffff812f48b6",
+          "block": "4",
+          "latch": "4",
+          "registers": {
+            "1": "rsi:32",
+            "3": "rsi:8",
+            "10": "rdi",
+            "9": "rax"
+          },
+          "pointers": "addressView",
+          "table": 57,
+          "slot": 18092
+        },
+        {
+          "symbol": "strchr",
+          "entry": "0xffffffff812f4840",
+          "header": "0xffffffff812f484e",
+          "block": "6",
+          "latch": "10",
+          "registers": {
+            "1": "rsi:32",
+            "3": "rsi:8",
+            "12": "rcx:8",
+            "11": "@rax"
+          },
+          "pointers": "external",
+          "table": 57,
+          "slot": 13014
+        },
+        {
+          "symbol": "btf_nr_types",
+          "entry": "0xffffffff81159bb0",
+          "header": "0xffffffff81159bbb",
+          "block": "3",
+          "latch": "3",
+          "registers": {
+            "8": "rax:32",
+            "10": "rdi"
+          },
+          "pointers": "addressView",
+          "table": 57,
+          "slot": 19165
+        },
+        {
+          "symbol": "bpf_pad_plan",
+          "entry": "0xffffffff8113aae0",
+          "header": "0xffffffff8113aaed",
+          "block": "4",
+          "latch": "8",
+          "registers": {
+            "1": "rsi:32",
+            "6": "rax"
+          },
+          "pointers": "addressView",
+          "table": 57,
+          "slot": 18566
+        },
+        {
+          "symbol": "touch_overlay_mapped_touchscreen",
+          "entry": "0xffffffff812c53c0",
+          "header": "0xffffffff812c53c7",
+          "block": "2",
+          "latch": "6",
+          "registers": {
+            "4": "rax",
+            "0": "rdi"
+          },
+          "pointers": "addressView",
+          "table": 57,
+          "slot": 22775
+        },
+        {
+          "symbol": "process_shares_mm",
+          "entry": "0xffffffff81192670",
+          "header": "0xffffffff81192682",
+          "block": "6",
+          "latch": "10",
+          "registers": {
+            "5": "rax",
+            "8": "rcx",
+            "1": "rsi"
+          },
+          "pointers": "addressView",
+          "table": 57,
+          "slot": 19543
+        },
+        {
+          "symbol": "strnlen",
+          "entry": "0xffffffff812f48f0",
+          "header": "0xffffffff812f4903",
+          "block": "6",
+          "latch": "11",
+          "registers": {
+            "5": "rcx",
+            "12": "rsi",
+            "13": "rax",
+            "0": "rdi"
+          },
+          "pointers": "addressView",
+          "table": 57,
+          "slot": 16372
+        },
+        {
+          "symbol": "btf_name_by_offset",
+          "entry": "0xffffffff8115a000",
+          "header": "0xffffffff8115a00e",
+          "block": "6",
+          "latch": "6",
+          "registers": {
+            "1": "rsi:32",
+            "9": "rdi",
+            "11": "rax:32"
+          },
+          "pointers": "addressView",
+          "table": 57,
+          "slot": 18004
+        },
+        {
+          "symbol": "btf_str_by_offset",
+          "entry": "0xffffffff8115a370",
+          "header": "0xffffffff8115a37e",
+          "block": "6",
+          "latch": "6",
+          "registers": {
+            "1": "rsi:32",
+            "9": "rdi",
+            "11": "rax:32"
+          },
+          "pointers": "addressView",
+          "table": 57,
+          "slot": 19167
+        },
+        {
+          "symbol": "btf_type_by_id",
+          "entry": "0xffffffff81159fd0",
+          "header": "0xffffffff81159fde",
+          "block": "6",
+          "latch": "6",
+          "registers": {
+            "1": "rsi:32",
+            "9": "rdi",
+            "11": "rax:32"
+          },
+          "pointers": "scaledView",
+          "table": 57,
+          "slot": 18003
         }
       ]
     }
   ],
-  "inputs": "Set VMLINUX, MUSL_LIBC and BUSYBOX to the linked files below. Set KIR, MIR and BIR to the corresponding unmodified LLVM IR directories. B2 uses Clang 19 on x86-64.",
+  "inputs": "Set VMLINUX, MUSL_LIBC and BUSYBOX to the listed linked files. Set KIR, MIR and BIR to their corresponding unmodified LLVM IR directories (Clang 19, x86-64). Use the pinned Lean toolchain with the imports of .klean/AxiomCheck.lean built.",
   "acyclic_replay": "docs/tv-identity-ledger.json"
 }

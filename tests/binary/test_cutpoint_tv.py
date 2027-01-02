@@ -39,6 +39,37 @@ def compile_pair(work):
     return row
 
 
+def witness(field):
+    return f"""
+def witness (g : Solver.Binary.Graph) : Nat → X86.Cpu → Option X86.Val
+  | 0, _ => none
+  | n+1, a => do
+    guard (!a.stopped)
+    let some (_, .user i) := g.find? (fun b => b.1 == a.rip.toNat) | none
+    let b := X86.step i a
+    if i.op = .ret then
+      guard (!b.stopped)
+      return {field}
+    witness g n b
+"""
+
+
+def check_rejection(self, refusal, work):
+    result = subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true",
+                             "--stdin"], input=refusal, cwd=ROOT, text=True, capture_output=True,
+                            env=dict(os.environ, LAKE_JOBS="1", LEAN_NUM_THREADS="1",
+                                     LEAN_PATH=str(work)))
+    output = result.stdout + result.stderr
+    self.assertGreater(result.returncode, 0, output)
+    self.assertNotIn("excessive memory consumption", output.lower())
+    self.assertNotIn("timeout", output.lower(), output)
+    self.assertNotIn("recursion", output.lower(), output)
+    self.assertRegex(output, r"unsolved goals|could not prove|invalid frame|unsupported path")
+    self.assertIn("(kernel)", output)
+    self.assertIn("type mismatch", output)
+    self.assertIn("mutant", output)
+
+
 class ReductionTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -77,17 +108,7 @@ def input : X86.Cpu :=
   {{ rip := 0x401000, regs := {{ rdi := 128, rsi := 2, rbx := 91, rsp := 4096 }},
     mem := (({{}} : X86.Mem).writeSize .q 128 3).writeSize .q 136 7 }}
 
-def witness (g : Solver.Binary.Graph) : Nat → X86.Cpu → Option X86.Val
-  | 0, _ => none
-  | n+1, a => do
-    guard (!a.stopped)
-    let some (_, .user i) := g.find? (fun b => b.1 == a.rip.toNat) | none
-    let b := X86.step i a
-    if i.op = .ret then
-      guard (!b.stopped)
-      return {field}
-    witness g n b
-
+{witness(field)}
 theorem divergent :
     witness Reduction.graph 20 input = some {old} ∧
     witness mutantGraph 20 input = some {new} ∧
@@ -123,18 +144,7 @@ run_cmd do
     type := mkConst ``changedObligation
     value := mkConst ``accepted }})
 """
-        result = subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true",
-                                 "--stdin"], input=refusal, cwd=ROOT, text=True, capture_output=True,
-                                env=dict(os.environ, LAKE_JOBS="1", LEAN_NUM_THREADS="1"))
-        output = result.stdout + result.stderr
-        self.assertGreater(result.returncode, 0, output)
-        self.assertNotIn("excessive memory consumption", output.lower())
-        self.assertNotIn("timeout", output.lower(), output)
-        self.assertNotIn("recursion", output.lower(), output)
-        self.assertRegex(output, r"unsolved goals|could not prove|invalid frame|unsupported path")
-        self.assertIn("(kernel)", output)
-        self.assertIn("type mismatch", output)
-        self.assertIn("mutant", output)
+        check_rejection(self, refusal, self.work)
 
     def test_stride(self):
         self.reject(5, [72, 131, 199, 4], "b.regs.rax", 10, 3 + (7 << 32))
@@ -155,6 +165,92 @@ run_cmd do
         self.reject(7, [117, 0], "b.regs.rax", 10, 3)
 
 
+class LinkedListTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(tmp.cleanup)
+        cls.work = Path(tmp.name)
+        elf = Path(os.environ["VMLINUX"]).resolve()
+        ir = Path(os.environ["KIR"]).resolve()
+        row, = cp.extract_rows(elf, ir, ["seq_hlist_start"])
+        cls.row = row
+        header, loads, _ = cp.tv.translated.layout(elf.read_bytes())
+        cp.tv.prepare(elf, cls.work, header, loads)
+        # The source theorem is private. Elaborate both fixtures in the same
+        # module, checking both Fn values against the freshly extracted body.
+        bench = (ROOT / "tests/summary/UnboundedBench.lean").read_text()
+        cert = cp.source(row, *cp.propose(row))
+        inputs = [bench, FIXTURE, cert]
+        imports = dict.fromkeys(line for src in inputs for line in src.splitlines()
+                                if line.startswith("import "))
+        bodies = [line for src in inputs for line in src.splitlines()
+                  if not line.startswith("import ")]
+        cls.proof = "\n".join([*imports, *bodies]) + f"""
+example : fn = UnboundedBench.fn_seq_hlist_start := rfl
+example : fn = HList.fn_seq_hlist_start := rfl
+
+def Certified (xs : Chunks) : Prop :=
+  Universal binary fn {row['pc']} xs true none ∧ HList.Traversal binary {row['pc']}
+
+theorem linked_seq_hlist_start : Certified code := by
+  refine ⟨loop_refinement, HList.seq_hlist_start_binary loop_refinement ?_⟩
+  intro h p n rep i m bytes backing
+  apply UnboundedBench.traverse rep i m
+  intro p q r load
+  obtain ⟨_, aligned, localRead, _⟩ := backing p q r load
+  exact ⟨aligned, localRead⟩
+
+#print axioms linked_seq_hlist_start
+"""
+
+    def test_unbounded_linked_list(self):
+        output = cp.tv.lean(self.proof, self.work)
+        cp.check_axioms(output, "linked_seq_hlist_start")
+
+    def reject(self, slot, replacement):
+        row = self.row
+        chunks = list(row["chunks"])
+        self.assertEqual(len(chunks[slot]), len(replacement))
+        chunks[slot] = replacement
+        # A sentinel and one data node, queried just past the tail.
+        control = self.proof + f"""
+def changed : Chunks := {chunks}
+def changedGraph := (Solver.Binary.lift (Solver.Binary.layout {row['pc']} changed)).getD []
+def sampleList : X86.Cpu :=
+  {{ rip := {row['pc']}, regs := {{ rdi := 128, rsi := 1, rsp := 4096 }},
+    mem := (({{}} : X86.Mem).writeSize .q 128 256).writeSize .q 256 0 }}
+{witness("b.regs.rax")}
+theorem different :
+    witness graph 24 sampleList = some 0 ∧
+    witness changedGraph 24 sampleList = some 256 := by decide +kernel
+#print axioms different
+def altered := Certified changed
+"""
+        cp.check_axioms(cp.tv.lean(control, self.work), "different")
+        refusal = control + f"""
+example : Entry fn {row['pc']} changedGraph plan := by
+  intro a
+  tv_reduce
+  all_goals cutpoint_arith
+
+open Lean Elab Command in
+run_cmd do
+  liftCoreM <| addDecl (.thmDecl {{
+    name := `mutant
+    levelParams := []
+    type := mkConst ``altered
+    value := mkConst ``linked_seq_hlist_start }})
+"""
+        check_rejection(self, refusal, self.work)
+
+    def test_wrong_decrement(self):
+        self.reject(3, [72, 131, 238, 2])
+
+    def test_inverted_latch(self):
+        self.reject(8, [117, 237])
+
+
 class CorpusTest(unittest.TestCase):
     def test_installed_loops(self):
         ledger = json.loads((ROOT / "docs/cutpoint-tv-ledger.json").read_text())
@@ -164,10 +260,12 @@ class CorpusTest(unittest.TestCase):
             names = [row["symbol"] for row in image["functions"]]
             elf = Path(os.environ[image["elf"]]).resolve()
             ir = Path(os.environ[image["ir"]]).resolve()
+            notes = subprocess.check_output(["readelf", "-n", elf], text=True)
+            self.assertIn("Build ID: " + image["build_id"], notes)
             actual = list(cp.replay(elf, ir, names))
             self.assertEqual(actual, image["functions"])
             proved.update((image["elf"], row["entry"]) for row in actual)
-        self.assertGreaterEqual(len(proved), 10)
+        self.assertGreaterEqual(len(proved), 30)
 
 
 if __name__ == "__main__":

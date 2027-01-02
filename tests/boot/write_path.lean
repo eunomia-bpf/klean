@@ -378,12 +378,13 @@ private def lib : Solver.Binary.Artifact.File := ⟨7, .leaf 0x050f0000000cba⟩
 private def text : Solver.Binary.Artifact.Mapping := ⟨0, 7, output.pc, 7, false⟩
 private def image : Image.Image := ⟨0, []⟩
 private def ram : PhysicalMemory := fun a =>
-  if 0x700 ≤ a ∧ a < 0x704 then [0xf3, 0x0f, 0x1e, 0xfa][a.toNat - 0x700]?.getD 0
+  if a = 0xfee then 0xb8
+  else if 0x700 ≤ a ∧ a < 0x704 then [0xf3, 0x0f, 0x1e, 0xfa][a.toNat - 0x700]?.getD 0
   else if 0xffa ≤ a ∧ a < 0x1006 then data[a.toNat - 0xffa]?.getD 0
   else handler.memory a
 
 private theorem installed : LinkedWrite.installedText layout image lib text 0x800 output := by
-  unfold LinkedWrite.installedText TranslatedBlock.Maps
+  unfold LinkedWrite.installedText LinkedWrite.installedCuts TranslatedBlock.Maps
   decide +kernel
 
 -- A kernel load covering even the last syscall byte invalidates the binding.
@@ -404,26 +405,52 @@ private def schedule : List UInt8 := [0, 2, 0] ++ List.replicate 12 2
 example : PolledOutput.observe ports 0 0
     (PolledOutput.trace ports 0 0 (List.replicate 11 2) data) ≠ data := by decide +kernel
 
-private def start := LinkedWrite.launch entry 0 layout
-  (Image.load image (LinkedWrite.provider lib text 0x800 ram)) before.isa.mem
+-- MOV EAX, 0 leads into the checked count setup. The bus may be nonempty.
+private def prefixCuts : List Solver.Binary.Slice := [⟨0xfee, [0xb8, 0, 0, 0, 0]⟩]
+private def seed : LinkedBlock.State base :=
+  { entry with cpus := fun i => { entry.cpus i with arch :=
+      { before with isa := { caller.isa with rip := 0xfee } } } }
+private def loaded := Image.load image (LinkedWrite.provider lib text 0x800 ram)
+private def wrapper := FullWrite.launch seed 0 layout loaded before.isa.mem
+private def start := (UserSegment.follow 0 prefixCuts wrapper).get (by decide +kernel)
 
-example (cfg : Arch.X86.Config) (z : DMA.State base ports.bank.spec) (empty : z.bus 0 = []) :
+example : UserSegment.follow 0 [⟨0xfef, [0xb8, 0, 0, 0, 0]⟩] wrapper = none := by rfl
+
+example (cfg : Arch.X86.Config) (z : DMA.State base ports.bank.spec) :
     let b := Solver.Binary.Stub.shuffle moves (start.cpus 0).arch
     let x : FullWrite.Context base ports :=
       ⟨0, 0, layout, start, initial, z, (Arch.X86.syscall b).isa.regs.set .rax 12, cfg⟩
     ∃ u, FullWrite.Completed x stub moves 0 0 data schedule u := by
   intro b x
-  have call : FullWrite.Call layout.space (TranslatedBlock.tlb start 0) start.memory b 0 0 data :=
-    ⟨rfl, rfl, by decide +kernel⟩
   have resume := LinkedWrite.Fragment.resume_eq (f := output) (bias := 0x800) (a := x.arch) rfl
   have parsed : output.moves 0x800 = moves := by
     change (match Solver.Binary.summarize 0xff3 stub with
       | some (.entry ms) => ms | _ => []) = moves
     rw [decoded]
   rw [parsed] at resume
-  refine FullWrite.execute x (site := site) (by decide +kernel) (by decide +kernel) decoded
-    (UserCopy.verified (m := start.memory) (by decide +kernel) (by decide +kernel) (by decide)) call
+  suffices Steps (UserSegment.machine base layout.space 0 ([] ++ prefixCuts))
+      wrapper [.tau] start ∧ ∃ u, FullWrite.Completed x stub moves 0 0 data schedule u from this.2
+  refine FullWrite.execute x (site := site) (cuts := []) (route := prefixCuts)
+    (seed := seed) (store := before.isa.mem) (image := loaded)
+    (by decide +kernel) (by decide +kernel) decoded (.refl wrapper) rfl
+    (UserCopy.verified (m := loaded) (by decide +kernel) (by decide +kernel) (by decide))
+    ?_ (LinkedWrite.bindText installed ram) rfl (by dsimp only [x, FullWrite.Context.space]; decide +kernel) ?_
     (by rw [resume]; decide +kernel) ?_ ?_ ?_
+  · intro cut h
+    obtain rfl : cut = ⟨0xfee, [0xb8, 0, 0, 0, 0]⟩ := List.mem_singleton.mp h
+    exact ⟨0xfee, by dsimp only [x, FullWrite.Context.space]; unfold TranslatedBlock.Maps; decide +kernel, by decide +kernel⟩
+  · intro a z fd size effect
+    change z.isa.stopped = false ∧
+      (z.isa.regs.get .rax, z.isa.regs.get .rdi, z.isa.regs.get .rsi, (12 : X86.Val)) =
+        (0, 0, a.regs.get .rsi, a.regs.get .rdx)
+    have regs := congrArg X86.Cpu.regs effect
+    have live := congrArg X86.Cpu.stopped effect
+    refine ⟨live.symm, ?_⟩
+    change _ = z.isa.regs at regs
+    rw [← regs]
+    change (X86.Value.trunc .d (X86.Value.trunc .d 0), a.regs.get .rdi, a.regs.get .rsi, (12 : X86.Val)) = _
+    simp only [Prod.mk.injEq]
+    exact ⟨by decide +kernel, fd, trivial, BitVec.eq_of_toNat_eq size.symm⟩
   · change layout.Text start.memory
     unfold FullWrite.Layout.Text
     decide +kernel
@@ -433,8 +460,7 @@ example (cfg : Arch.X86.Config) (z : DMA.State base ports.bank.spec) (empty : z.
     decide +kernel
   · dsimp only [FullWrite.Ready, FullWrite.Context.arch, FullWrite.Context.copied,
       FullWrite.Context.space, x]
-    refine ⟨rfl, rfl, by decide +kernel, LinkedWrite.bindText installed ram, rfl, rfl, rfl,
-      empty, ?_, ?_⟩
+    refine ⟨?_, ?_⟩
     · intro r h
       cases r <;> first | rfl | contradiction
     · decide +kernel

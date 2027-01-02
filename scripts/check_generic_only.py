@@ -128,29 +128,12 @@ def lean_code_lines(lines, *, keep_strings=False):
             yield lineno, "".join(code_parts)
 
 
-# Old module names used by CallGraph and Llvm may only forward to their
-# lower-layer implementation. Remove each edge when its caller migrates.
-FORWARDERS = {
-    "CallGraph/Linked": {"LinkedPointer"},
-    "CallGraph/LinkedDispatch": {"LinkedPointer"},
-    "CallGraph/Memory": {"AccessOrder", "DefinedStores"},
-    "CallGraph/Ownership": {"CallFrame"},
-    "CallGraph/ReadOnly": {"ReadOnly"},
-    "Llvm/ReducedProduct": {"SSA", "Dispatch", "DefinedStores"},
-}
-LOWER = {"Core", "Machine", "Llvm", "Isa", "Resource", "Flow", "Binary", "CallGraph", "Certificate"}
+# Lower layers may never import Solver.EndToEnd: zero exceptions.
+LOWER = {"Core", "Machine", "Llvm", "Isa", "Resource", "Binary", "CallGraph", "Certificate"}
 
 
 def check_layer(module, code):
-    allowed = FORWARDERS.get(module, set()).copy()
     for match in re.finditer(r"\bimport\s+(?:all\s+)?Solver\.EndToEnd\b([\w.]*)", code):
-        name = match[1].removeprefix(".")
-        if name in allowed:
-            allowed.remove(name)
-            layer = "Certificate" if name == "LinkedPointer" else "Flow"
-            target = ROOT / f"solver/Solver/EndToEnd/{name}.lean"
-            if target.is_file() and target.read_text().strip() == f"import Solver.{layer}.{name}":
-                continue
         yield f"solver/Solver/{module}.lean: forbidden upward import {match[0]}"
 
 

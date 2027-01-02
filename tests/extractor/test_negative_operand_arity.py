@@ -76,10 +76,31 @@ class NegativeCastArity(unittest.TestCase):
                    decl="define i64 @f()")
         self.assertIn("Instr.ptrtoint 64 (Val.int 64 (42))", emit(fn))
 
+    def test_tab_separator_inside_a_constant_expression(self):
+        fn = parse("  %v = ptrtoint ptr inttoptr (i64\t42 to ptr) to i64\n  ret i64 %v",
+                   decl="define i64 @f()")
+        self.assertIn("Instr.ptrtoint 64 (Val.int 64 (42))", emit(fn))
+
     def test_separator_inside_a_quoted_name(self):
         fn = parse('  %v = zext i32 %"a to b" to i64\n  ret i64 %v',
                    decl='define i64 @f(i32 %"a to b")')
         self.assertIn(r'Instr.zext 32 64 (Val.reg "\"a to b\"")', emit(fn))
+
+    def test_tab_in_quoted_name_is_preserved_next_to_space_sibling(self):
+        fn = parse('  %v = zext i32 %"a\tb" to i64\n  ret i64 %v',
+                   decl='define i64 @f(i32 %"a\tb", i32 %"a b")')
+        self.assertEqual(first_insn(fn)["v"], '%"a\tb"')
+        emitted = emit(fn)
+        self.assertIn("Instr.zext 32 64", emitted)
+        cast = emitted.split("Instr.zext", 1)[1].split(" }]", 1)[0]
+        self.assertIn("a\\tb", cast)
+        self.assertNotIn("a b", cast)
+
+    def test_tabs_outside_quoted_name_still_delimit_cast(self):
+        fn = parse("  %v = zext i32 %x\tto\ti64\n  ret i64 %v",
+                   decl="define i64 @f(i32 %x)")
+        self.assertEqual(first_insn(fn)["op"], "zext")
+        self.assertIn('Instr.zext 32 64 (Val.reg "x")', emit(fn))
 
     def test_single_operand_stays_a_cast(self):
         fn = parse("  %v = zext i32 %x to i64\n  ret i32 %v")

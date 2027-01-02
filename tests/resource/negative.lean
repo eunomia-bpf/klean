@@ -182,3 +182,16 @@ example : check (.fork 1 (.leaf 0 (setFn [.set 1, .rel 2] [0] 1)) (.leaf 1 goodL
 example : check (.fork 1 (.leaf 0 (setFn [.set 1, .rel 1] [0] 1)) (.leaf 1 goodLock)) = true := by decide
 -- A `need` after writing a constant of zero is rejected.
 example : check (.fork 1 (.leaf 0 (setFn [.set 0, .need] [0] 0)) (.leaf 1 goodLock)) = false := by decide
+
+/-- `set` tamperings continued: a written constant above the claimed peak,
+a successor that forgets the saved height, and a second restore after the
+save was consumed must be rejected. -/
+-- Writing 2 while claiming peak 1 is rejected by `fits`.
+example : check (.fork 1 (.leaf 0 (setFn [.set 2] [2] 1)) (.leaf 1 goodLock)) = false := by decide
+-- Writing 2 and claiming peak 2 with the matching constant is accepted.
+example : check (.fork 1 (.leaf 0 (setFn [.set 2] [2] 2)) (.leaf 1 goodLock)) = true := by decide
+-- A restore keeps the saved height, so a second restore after a save is accepted.
+example : check (.fork 1 (.leaf 0 (saveFn [.save, .restore, .restore] [] true [0] [])) (.leaf 1 goodLock)) = true := by decide
+-- A successor that lists the plain height but no marked saved height is rejected.
+example : check (.fork 1 (.leaf 0 ⟨⟨0, 1, [0], []⟩, [⟨[.save, .acq 1], [1], false, [0], [], []⟩,
+    ⟨[.restore], [], true, [1], [], []⟩]⟩) (.leaf 1 goodLock)) = false := by decide

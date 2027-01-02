@@ -417,6 +417,16 @@ ranges, 697 with conditional branches and 101 that transfer before the
 symbol ends. The last group has no earlier conditional branch, so the
 property covers the prefix through that transfer. Its receipts record the
 symbol size as `extent`, and replays bound to a whole symbol skip them.
+The replay also admits `ud2` as a terminal trap, an indirect near jump as
+the end of a range, `BT` of memory by an immediate, and `PAUSE`. In the minimal
+executable (SHA-256 `b5e00266640e16f9`), 1,019 of 16,435 ranges have a proposal
+containing one of these forms, and none of them closed before. A kernel-checked
+replay closes **158**: 47 straight-line ranges and 111 conditional graphs; 85
+end in a return, 48 in an indirect jump, 19 in `ud2` and 6 in a direct jump.
+The property ends at the trap or at the indirect jump: neither an exception
+handler nor the jump destination gets a contract. The table above does not
+include these ranges, because the full sweep was not rerun.
+
 Of the remaining 13,382 ranges, 512 lacked a complete proposal ending in a
 supported transfer. Lean rejected 12,870 proposals, including unsupported
 instructions, unresolved conditional edges and windows outside executable

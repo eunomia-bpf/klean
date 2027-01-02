@@ -171,7 +171,8 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     let a ← modRM seg rex src ys
     if op == 0xba then
       let kind ← [BitKind.bt, .bts, .btr, .btc][a.digit - 4]?
-      guard (a.digit ≥ 4 && !a.rm.isMem)
+      -- A memory `BT` only reads. The modifying forms stay rejected there.
+      guard (a.digit ≥ 4 && (a.digit == 4 || !a.rm.isMem))
       return .bit kind sz a.rm (.imm (← field 1 a.rest false))
     guard a.rest.isEmpty
     if set then return .setcc (condition op) a.rm
@@ -287,6 +288,7 @@ private def parse (xs : List Nat) : Option Op := do
   | [0x48, 0x98] => return .cext .cdqe
   | [0x99] => return .cext .cdq
   | [0x48, 0x99] => return .cext .cqo
+  | [0x0f, 0x0b] => return .ud2
   | [0xf4] => return .hlt
   | [0xc3] => return .ret
   | [0xc9] => return .leave
@@ -295,7 +297,8 @@ private def parse (xs : List Nat) : Option Op := do
   | [0xf9] => return .flagop .stc
   | [0xfc] => return .flagop .cld
   | [0xfd] => return .flagop .std
-  | [0x90] | [0x66, 0x90] => return .nop none
+  -- `PAUSE` is a spin-wait hint with no architectural effect.
+  | [0x90] | [0x66, 0x90] | [0xf3, 0x90] => return .nop none
   | 0xe9 :: ys => return .jmp (.rel (← field 4 ys))
   | 0xeb :: ys => return .jmp (.rel (← field 1 ys))
   | 0xe8 :: ys => return .call (.rel (← field 4 ys))

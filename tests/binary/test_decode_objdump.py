@@ -223,12 +223,15 @@ def expected(op, length):
         # prefix, not an operand.
         z = size(args[0])
         return "cmpxchg", [operand(args[1], z), reg(args[2], z)]
+    if kind == "ud2":
+        return "ud2", []
     if kind == "nop":
         if args[0] == "none":
-            # `90` prints as `nop` and `66 90` as `xchg ax,ax`; the
+            # `90` prints as `nop`, `66 90` as `xchg ax,ax` and `f3 90`
+            # as `pause`; the
             # expected pair records the byte length so only that alias
             # may use the exchange spelling.
-            return ("nop", "xchg"), ("nop_alias", length)
+            return ("nop", "xchg", "pause"), ("nop_alias", length)
         return "nop", None
     if kind == "xchg":
         return "xchg", [operand(args[1], size(args[0])), operand(args[2], size(args[0]))]
@@ -378,7 +381,7 @@ def mismatch(code, length, op, slot, shown):
     if wanted and wanted[0] == "nop_alias":
         # `90` prints as `nop`; only the two-byte `66 90` alias is
         # printed as an exchange, and only the identity `xchg ax,ax`.
-        ok = (length == 1 and words == ["nop"]) or (length == 2 and words == ["xchg", "ax,ax"])
+        ok = (length == 1 and words == ["nop"]) or (length == 2 and words in (["xchg", "ax,ax"], ["pause"]))
         return None if ok else f"nop alias {wanted}: {text}"
     if wanted is None:
         return None

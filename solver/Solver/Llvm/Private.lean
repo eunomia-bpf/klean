@@ -424,6 +424,12 @@ theorem applyInstr_wf {r t : Rt} {name i} (wf : r.mem.Wf) (h : applyInstr r name
     all_goals
       obtain ⟨n, -, rfl⟩ := h
       exact ⟨Mem.alloc_wf wf _, Nat.le_succ _⟩
+  | insertvalue src insert idx =>
+    apply keep
+    intro u hu
+    simp only [applyInstr, Option.bind_eq_bind] at hu
+    obtain ⟨x, hx, ht⟩ := Option.bind_eq_some_iff.mp hu
+    exact Or.inl (Rt.insertPair_mem ht)
   | _ =>
     apply keep
     simp only [applyInstr, Option.bind_eq_bind, Option.pure_def]

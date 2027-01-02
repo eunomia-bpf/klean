@@ -53,7 +53,8 @@ UNITS = {
     "c.ll": straight("either"),
     # Amounts computed from a parameter are resolved by constant arguments.
     "e.ll": "define void @drop(i32 %n) {\n  %a = sub i32 1, %n\n  %w = sext i32 %a to i64\n"
-            + site("addq", "%w") + DEC + "  ret void\n}\n"
+            + site("addq", "%w") + DEC
+            + '  call void asm sideeffect "nop", ""()\n  ret void\n}\n'
             + "define void @forward(i32 %n) {\n  call void @drop(i32 %n)\n  ret void\n}\n"
             + straight("take", site("addq", 512))
             + straight("paired", call("take"), "  call void @drop(i32 512)\n")
@@ -174,11 +175,11 @@ class ResourceTest(unittest.TestCase):
             "unlock": (1, 0, [-1]), "lock": (0, 1, [1]), "nested": (0, 2, [0]),
             "weighted": (0, 512, [0]), "again": (0, 1, [0]),
             "twice": (0, 1, [0, 1]), "reads": (0, 0, [0]), "other": (0, 0, [0]),
+            "via_indirect": (0, 0, [0]), "via_undefined": (0, 0, [0]),
+            "via_asm": (0, 0, [0]), "namesake": (0, 0, [0]),
             "above": (0, 0, [0]), "take": (0, 512, [512]), "paired": (0, 512, [0]),
             "through": (0, 512, [0]), "smaller": (3, 0, [-3]),
-            "holds": (0, 4, [0]),
-            "via_indirect": (0, 0, [0]), "via_undefined": (0, 0, [0]),
-            "via_asm": (0, 0, [0]), "namesake": (0, 0, [0])})
+            "holds": (0, 4, [0])})
         self.assertEqual(report["stats"]["unsummarized"], {
             "unmodeled counter update": 18, "callee without summary": 5, "unbounded height": 1,
             "no fixed point": 1})
@@ -190,11 +191,15 @@ class ResourceTest(unittest.TestCase):
         # `twice` resolves to a linked choice between the two `either`s, not an assumption.
         self.assertEqual(by_name["twice"]["assumptions"], [])
         self.assertEqual(by_name["namesake"]["assumptions"], ["assembly"])
+        # A copy made for constants keeps the premises of the body it copies.
+        for name in ("paired", "through", "smaller"):
+            self.assertEqual(by_name[name]["assumptions"], ["assembly"], name)
+            self.assertTrue(by_name[name]["assumed_callees"], name)
         self.assertEqual(report["stats"]["assumed_callees_by_kind"],
-                         {"assembly": 2, "indirect": 1, "undefined": 1})
-        # The via_* and namesake functions carry no counter action, so none is active.
-        self.assertEqual(report["stats"]["active_assumed_callees_by_kind"], {})
-        self.assertEqual(report["stats"]["largest_assumed_premise"], ["assembly", 2])
+                         {"assembly": 5, "indirect": 1, "undefined": 1})
+        # Only the three callers of copies both count and assume.
+        self.assertEqual(report["stats"]["active_assumed_callees_by_kind"], {"assembly": 3})
+        self.assertEqual(report["stats"]["largest_assumed_premise"], ["assembly", 5])
         # The replay lists exactly the keys that require nothing and net zero.
         listed = self.listed_handlers()
         keys = {f["key"]: f["name"] for f in report["functions"]}

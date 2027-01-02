@@ -2021,6 +2021,8 @@ run_meta do
     ``Solver.Resource.andMask_preserves,
     ``Solver.Resource.orMask_preserves,
     ``Solver.Resource.counterProjection_or,
+    ``Solver.Resource.counterField_add,
+    ``Solver.Resource.Word.replay,
     ``Solver.Resource.counterProjection_and_flag,
     ``Solver.Resource.testBit_counterBits,
     ``Solver.Resource.andMask_preserves_testBit,

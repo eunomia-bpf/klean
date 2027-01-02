@@ -2002,6 +2002,20 @@ run_cmd do
                    cwd=ROOT, check=True)
 
 
+def flat_site(record):
+    """Canonical flat site record from the flat or nested Asm.Key layout."""
+    site = record.get("site", record)
+    return dict(site, source=record["source"], function=record["function"])
+
+
+def site_digest(record):
+    """Digest of the complete canonical flat site, including operands and
+    constraints, in sorted-key compact JSON. This is provenance only; semantic
+    admission uses the structured fields."""
+    key = json.dumps(flat_site(record), sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(key).hexdigest()
+
+
 def discharge(sites, work, mc, mapping=None):
     counts, prefix = Counter(), Counter()
     reasons, cases, uses = Counter(), {}, Counter()
@@ -2097,11 +2111,9 @@ def discharge(sites, work, mc, mapping=None):
             prefix[category] += 1
         after_branch |= site["callbr"]
         if mapping:
+            digest_value = site_digest(row)
             row = dict(source=fn[0], function=fn[1], block=site["block"], index=site["index"])
-            # Normalize to the flat layout before hashing the complete key.
-            fields = dict(site, source=fn[0], function=fn[1])
-            key = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
-            row.update(site_sha256=hashlib.sha256(key).hexdigest(), category=category, instruction=name)
+            row.update(site_sha256=digest_value, category=category, instruction=name)
             row["binary_binding"] = "MissingBinaryBinding"
             row["compiler_barrier"] = "memory" in site["clobbers"]
             if machine:

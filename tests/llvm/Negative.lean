@@ -546,6 +546,68 @@ private def signState (x y : Nat) : Rt :=
 #guard (applyInstr empty (some "p") (.alloca (.i 32) (some (.int 64 0)))).isSome
 #guard (applyInstr empty (some "p") (.alloca (.i 32) (some .poison))).isNone
 
+-- Signed remainder by minus one is UB for the minimum dividend and for a
+-- poisoned dividend, but poison for an ordinary poisoned dividend; a poison
+-- dividend over a zero divisor is UB, not poison.
+example : evalBinary .srem {} 8 (.word 128) (.word 255) = none := by decide
+example : evalBinary .srem {} 8 .poison (.word 255) = none := by decide
+example : evalBinary .srem {} 8 .poison (.word 1) = some .poison := by decide
+example : evalBinary .urem {} 8 .poison (.word 0) = none := by decide
+example : evalBinary .udiv {} 8 .poison (.word 0) = none := by decide
+-- `exact` on a shift reads only the discarded part: a clean shift is a word.
+example : evalBinary .shl { exact := true } 8 (.word 3) (.word 1) = some (.word 6) := by decide
+-- `undef` evaluates to word 0 (a havoc witness), `poison` defers: a `trunc`
+-- of `undef` is word 0 while a `trunc` of `poison` stays poison.
+#guard (match applyInstr empty (some "v") (.trunc 32 8 .undef {}) with
+  | some st => st.get "v" == some (.word 0) | none => false)
+#guard (match applyInstr empty (some "v") (.trunc 32 8 .poison {}) with
+  | some st => st.get "v" == some .poison | none => false)
+#guard (match applyInstr empty (some "v") (.zext 8 32 .undef false) with
+  | some st => st.get "v" == some (.word 0) | none => false)
+-- `undef` in a GEP base is word 0 (a null base), but an `undef` index is
+-- rejected: only the base takes the zero witness.
+#guard (match applyInstr empty (some "q") (.gep (.i 32) .undef [⟨.i 64, .int 64 0⟩]) with
+  | some st => st.get "q" == some (.word 0) | none => false)
+#guard (applyInstr empty (some "q") (.gep (.i 32) (.int 64 0) [⟨.i 64, .undef⟩])).isNone
+#guard (match applyInstr empty (some "q") (.gep (.i 32) .poison [⟨.i 64, .int 64 0⟩]) with
+  | some st => st.get "q" == some .poison | none => false)
+-- `undef` operands are word 0 for `binop` and `icmp`, never a rejection.
+#guard (match applyInstr empty (some "r") (.binop .add {} 32 .undef (.int 32 1)) with
+  | some st => st.get "r" == some (.word 1) | none => false)
+#guard (match applyInstr empty (some "c") (.icmp .eq 32 .undef (.int 32 0)) with
+  | some st => st.get "c" == some (.word 1) | none => false)
+-- A `ret` of `undef` or `null` is word 0, like a void return.
+#guard (match finish empty (.i 32) (.ret (some .undef)) with
+  | some (.done (.word 0)) => true | _ => false)
+#guard (match finish empty (.i 32) (.ret (some .null)) with
+  | some (.done (.word 0)) => true | _ => false)
+-- Loads and stores through `null` or `undef` addresses reject (no block),
+-- while a store of `undef` through a valid pointer writes word 0.
+#guard (applyInstr empty (some "v") (.load (.i 32) .null 4)).isNone
+#guard (applyInstr empty (some "v") (.load (.i 32) .undef 4)).isNone
+#guard (applyInstr empty none (.store (.i 32) .null (.int 32 1) 4)).isNone
+#guard (match applyInstr empty (some "p") (.alloca (.i 32) none) with
+  | some st => match applyInstr st none (.store (.i 32) (.reg "p") .undef 4) with
+      | some st' => match applyInstr st' (some "v") (.load (.i 32) (.reg "p") 4) with
+          | some st'' => st''.get "v" == some (.word 0) | none => false
+      | none => false
+  | none => false)
+-- An `undef` argument to an intrinsic is word 0, but an external call with
+-- an `undef` argument still has no oracle entry and rejects.
+#guard (match applyInstr empty (some "v") (.call ⟨.fn "llvm.ctpop.i32", [.undef], some (.i 32), false⟩) with
+  | some st => st.get "v" == some (.word 0) | none => false)
+#guard (applyInstr empty (some "v") (.call ⟨.fn "ext", [.undef], some (.i 32), false⟩)).isNone
+-- A `select` on `undef` takes the else arm, and a phi of `undef` binds 0.
+#guard (match applyInstr empty (some "v") (.select .undef (.i 32) (.int 32 1) (.int 32 2)) with
+  | some st => st.get "v" == some (.word 2) | none => false)
+#guard (match applyInstr { empty with pred := "entry" } (some "i")
+    (.phi (.i 32) [(.undef, "entry")]) with
+  | some st => st.get "i" == some (.word 0) | none => false)
+-- Control on `undef` takes the false/default successor, never a rejection.
+#guard (match finish empty .void (.cbr .undef "a" "b") with
+  | some (.jump "b") => true | _ => false)
+#guard (match finish empty (.i 32) (.switch .undef "d" [⟨1, "one"⟩]) with
+  | some (.jump "d") => true | _ => false)
 -- Append-only guardrail: the phi with an empty incoming list has no edge to
 -- select and is rejected, not defaulted to a predecessor.
 #guard (applyInstr { empty with pred := "entry" } (some "i") (.phi (.i 32) [])).isNone

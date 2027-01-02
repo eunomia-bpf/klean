@@ -1,5 +1,4 @@
-import Solver.Certificate.LinkedArrayDecode
-import Solver.Certificate.LinkedArrayMemory
+import Solver.Certificate.LinkedArrayReloc
 import Solver.Certificate.LinkedOperand
 import Solver.Certificate.Translation
 import Solver.AxiomGate
@@ -13,10 +12,10 @@ import Solver.Certificate.InductiveBound
 import Solver.Certificate.LinkedPort
 import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
-import Solver.Certificate.LinkedArrayRetry
+import Solver.Certificate.LinkedArrayPartial
 import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedCopy
-import Solver.Certificate.LinkedStackPair
+import Solver.Certificate.LinkedStack
 import Solver.Certificate.Precedence
 import Solver.Certificate.Slot
 import Solver.Certificate.Reclamation
@@ -463,6 +462,10 @@ run_meta do
     ``Solver.Core.semantic_certificate_compose,
     ``Solver.Machine.DMA.control_frame,
     ``Klean.Llvm.Effect.runFn_of_frame,
+    ``Klean.Llvm.Mem.cell_splice,
+    ``Klean.Llvm.Mem.cell_fill,
+    ``Klean.Llvm.Mem.cell_copy,
+    ``Klean.Llvm.applyMem_wf,
     ``Klean.Llvm.Effect.Hardware.frame_path,
     ``Klean.Llvm.Address.gepOf_eq,
     ``Klean.Llvm.Address.result,
@@ -502,6 +505,7 @@ run_meta do
     ``Klean.Llvm.Mem.alloc_wf,
     ``Klean.Llvm.Mem.forget_wf,
     ``Klean.Llvm.Mem.forget_block_other,
+    ``Klean.Llvm.Scalar.ofChoice_surjective,
     ``Klean.Llvm.applyInstr_lifetime,
     ``Klean.Llvm.Mem.alloc_size,
     ``Klean.Llvm.Mem.alloc_readByte,
@@ -1585,6 +1589,10 @@ run_meta do
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
     ``Solver.CallGraph.ReadOnly.discharge,
+    ``Solver.CallGraph.ReadOnly.binding_steps,
+    ``Solver.CallGraph.ReadOnly.templated_binds,
+    ``Solver.CallGraph.ReadOnly.combineAsm,
+    ``Solver.CallGraph.ReadOnly.verifiedTemplates,
     ``Solver.CallGraph.LinkedDispatch.loadAt,
     ``Solver.CallGraph.LinkedDispatch.resolve,
     ``Solver.CallGraph.LinkedDispatch.Resolved.invoke,
@@ -1643,6 +1651,9 @@ run_meta do
     ``Solver.Resource.run_prefix_le,
     ``Solver.Resource.sound,
     ``Solver.Resource.verified,
+    ``Solver.Resource.Correlated.GSteps.trans,
+    ``Solver.Resource.Correlated.sound_correlated,
+    ``Solver.Resource.Correlated.verified_correlated,
     ``Solver.Resource.Nested.Activations.outermost,
     ``Solver.Resource.Nested.Activations.safe,
     ``Solver.Resource.Nested.Activations.length,
@@ -1651,6 +1662,8 @@ run_meta do
     ``Solver.Resource.Nested.admits_handler,
     ``Solver.Resource.Nested.admitsAppend,
     ``Solver.Resource.Nested.verified,
+    ``Solver.Resource.combineNet,
+    ``Solver.Resource.soundNet,
     ``Solver.Resource.counter_valid,
     ``Solver.Resource.Shared.Steps.trans,
     ``Solver.Resource.Shared.Split.safe,

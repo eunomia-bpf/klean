@@ -1264,6 +1264,32 @@ INSTRUCTION = re.compile(
     rf"(?:%({SYMBOL})\s*=\s*)?(?:(?:tail|musttail|notail)\s+)?([a-z_]+)\b\s*(.*)", re.S)
 
 
+LANDINGPAD_OPS = frozenset(("cleanup", "catch", "filter"))
+CLAUSE_KEYWORD = re.compile(r"(?:(?<=\s)|^)(cleanup|catch|filter)(?=\s|$)")
+
+
+LABEL_OPERAND = rf"\s+%{SYMBOL}(?=\s|,|$)"
+
+
+def landingpad_complete(text):
+    """True when every landingpad clause in `text` has its operand.
+
+    `cleanup` has none; `catch` and `filter` take a type and a value,
+    each of which may sit on a following line before the clause ends.
+    """
+    code = strip_comment(re.sub(QUOTED, '""', text))
+    last = None
+    for last in CLAUSE_KEYWORD.finditer(code):
+        pass
+    if last is None or last[1] == "cleanup":
+        return True
+    rest = code[last.end():].strip()
+    if not rest:
+        return False
+    _, end = read_ty(rest, 0)
+    return bool(rest[end:].strip())
+
+
 def incomplete(buf):
     """True when a balanced instruction still continues on the next line."""
     code = strip_comment(re.sub(QUOTED, '""', buf))
@@ -1272,8 +1298,12 @@ def incomplete(buf):
     head = INSTRUCTION.match(code)
     if not head or head[2] not in ("invoke", "callbr"):
         return False
-    end = r"\bunwind\s+label\s" if head[2] == "invoke" else r"\bto label\s[^\[]*\["
-    return not re.search(end, code)
+    if head[2] == "invoke":
+        # Both destinations need an operand, not only the keywords: a
+        # trailing comment can follow `unwind label` before the label.
+        return not (re.search(r"\bto label" + LABEL_OPERAND, code)
+                    and re.search(r"\bunwind label" + LABEL_OPERAND, code))
+    return not re.search(r"\bto label" + LABEL_OPERAND + r"\s*\[", code)
 
 
 def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
@@ -1307,7 +1337,7 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
         ended = op in TERMINATORS
 
     def push_insn(t):
-        nonlocal last_src
+        nonlocal last_src, lp_open
         last_src = t
         place(t)
         ins = parse_one_insn(t, triple, abi=abi)
@@ -1320,10 +1350,33 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
         if not blocks:
             blocks.append(("entry", []))
         blocks[-1][1].append(ins)
+        if ins["op"] == "landingpad":
+            # A `catch`/`filter` operand may start on a later line.
+            lp_open = not landingpad_complete(t)
 
+    lp_open = False
     for raw in lines:
         st = raw.strip()
         consumed = False
+        head = INSTRUCTION.match(strip_comment(st).strip())
+        lp_clause = (buf is None and bool(head and head[2] in LANDINGPAD_OPS)
+                     and bool(blocks and blocks[-1][1] and last_src is not None
+                              and blocks[-1][1][-1]["op"] == "landingpad"))
+        lp_operand = (lp_open and not LABEL_RE.match(st)
+                      and not re.match(rf"^%{SYMBOL}\s*=", st)
+                      and not (head and head[2] in TERMINATORS))
+        # `cleanup`, `catch` and `filter` are clauses of the preceding
+        # landingpad, not separate instructions: they take no local slot and
+        # must stay attached to it for parsing and numbering. A clause whose
+        # value continues on later lines keeps the same attachment open.
+        if lp_clause or lp_operand:
+            joined = last_src + "\n" + st
+            if (reparsed := parse_one_insn(joined, triple, abi=abi)) is not None:
+                blocks[-1][1][-1] = reparsed
+                last_src = joined
+                lp_open = reparsed["op"] == "landingpad" and not landingpad_complete(joined)
+                continue
+            lp_open = False
         # A call's trailing group or metadata may start on the next line.
         if buf is None and st.startswith((",", "#")) and blocks and blocks[-1][1]:
             prev = blocks[-1][1][-1]

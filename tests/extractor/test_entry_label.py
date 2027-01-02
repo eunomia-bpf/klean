@@ -106,6 +106,47 @@ define void @calls(ptr %0) personality ptr null {
 """
 
 
+# `cleanup`, `catch` and `filter` continue their landingpad: they take no
+# local slot of their own, so the implicit block after the landingpad is
+# `%4` (after the landingpad result `%3`), not `%5` or `%7`.
+LANDINGPAD = """declare i32 @g()
+declare i32 @personality(...)
+@TI = external constant i32
+define i32 @lpad(i32 %x) personality ptr @personality {
+  %r = invoke i32 @g() to label %1 unwind label %2
+1:
+  ret i32 %r
+2:
+  %3 = landingpad { ptr, i32 }
+        cleanup
+        catch ptr @TI
+        filter [1 x i32] zeroinitializer
+  ret i32 0
+  br label %5
+5:
+  ret i32 %x
+}
+"""
+
+# Both destinations of `invoke` sit on later lines after a comment; the
+# following block belongs to the invoke's block. A split destination must not
+# become a separate `extram` instruction in the predecessor.
+SPLIT_INVOKE = """declare i32 @g()
+declare i32 @personality(...)
+define i32 @split(i32 %x) personality ptr @personality {
+entry:
+  %r = invoke i32 @g() to label ; continuation
+          %ok
+          unwind label ; handler
+          %err
+ok:
+  ret i32 %r
+err:
+  %lp = landingpad { ptr, i32 } cleanup
+  ret i32 0
+}
+"""
+
 # Omitted fixed formals are unnamed SSA values numbered before local results.
 ANONYMOUS = """define i32 @anon(i32, i32) {
 entry:
@@ -195,8 +236,29 @@ class EntryLabelTest(unittest.TestCase):
         for text, labels in ((IMPLICIT, ["entry", "left", "0"]),
                              (NUMBERED, ["entry", "4", "5", "6"]),
                              (JUMP, ["entry", "1"]),
-                             (CALLS, ["entry", "5", "6"])):
+                             (CALLS, ["entry", "5", "6"]),
+                             (LANDINGPAD, ["entry", "1", "2", "4", "5"])):
             self.assertEqual([label for label, _ in parse(text)["blocks"]], labels)
+
+    def test_landingpad_clauses_stay_with_their_landingpad(self):
+        fn = parse(LANDINGPAD)
+        labels = [label for label, _ in fn["blocks"]]
+        self.assertEqual(len(labels), len(set(labels)))
+        pad = fn["blocks"][2][1]
+        self.assertEqual([i["op"] for i in pad], ["landingpad", "ret"])
+        self.assertEqual(pad[0]["raw"],
+                         "landingpad { ptr, i32 } cleanup catch ptr @TI "
+                         "filter [1 x i32] zeroinitializer")
+
+    def test_split_invoke_destinations_bind_to_the_invoke(self):
+        fn = parse(SPLIT_INVOKE)
+        self.assertEqual([label for label, _ in fn["blocks"]],
+                         ["entry", "ok", "err"])
+        invoke, = fn["blocks"][0][1]
+        self.assertEqual(invoke["op"], "invoke")
+        self.assertEqual(invoke["callee"], "g")
+        self.assertEqual([i["op"] for i in fn["blocks"][1][1]], ["ret"])
+        self.assertEqual(fn["blocks"][2][1][0]["op"], "landingpad")
 
     def test_instructions_after_labels_are_kept(self):
         split = COMPACT
@@ -210,7 +272,8 @@ class EntryLabelTest(unittest.TestCase):
     @unittest.skipUnless(shutil.which("llvm-as"), "llvm-as not installed")
     def test_fixtures_are_valid_llvm(self):
         for name, text in dict(FIXTURES, jump=JUMP, calls=CALLS,
-                               compact=COMPACT).items():
+                               compact=COMPACT, landingpad=LANDINGPAD,
+                               split=SPLIT_INVOKE).items():
             run = subprocess.run(["llvm-as", "-o", "/dev/null"], input=text,
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, f"{name}: {run.stderr}")

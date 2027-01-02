@@ -132,7 +132,8 @@ done:
             *(result.replace(call, reply) for reply in replies),
             result.replace(call, "load i8, ptr %p"),
             text.replace("[ %next, %body ]", "[ poison, %body ]"),
-            text.replace("%i, 1", "%i, 255")], len(replies)):
+            # Starting at one makes this step wrap; from zero it does not.
+            text.replace("[ 0, %entry ]", "[ 1, %entry ]").replace("%i, 1", "%i, 255")], len(replies)):
         bad, = rp.extract.iter_functions(changed)
         assert rp.store_plan(bad) is None
         chunks.append(f"namespace Bad{i}\n{rp.declaration(bad)}end Bad{i}\n"
@@ -204,7 +205,23 @@ def main():
     swap = next(f for f in rp.extract.iter_functions(bad) if f["name"] == "swap")
     assert rp.infer(swap) is None
     reject(swap, proofs["swap"])
+    # A first-visit constant guard must not survive widening.
+    changing = proofs["changing_guard"]
+    assert ("loop", "done") in changing and ("loop", "body") in changing
+    for edge in (("loop", "done"), ("loop", "body")):
+        forged = changing.copy()
+        del forged[edge]
+        reject(functions["changing_guard"], forged)
+    # Constant selectors need no cut for the other successor. Once the selector
+    # varies, the same certificate no longer covers the execution.
+    assert ("loop", "dead") not in proofs["dead_arm"]
+    assert ("entry", "dead") not in proofs["dead_case"]
+    mutated("and i8 %i, 0", "and i8 %limit, 1", "dead_arm")
+    mutated("and i32 %x, 0", "and i32 %x, 1", "dead_case")
     rejected = len(chunks) - 1
+    replay(functions["changing_guard"], changing, True)
+    replay(functions["dead_arm"], proofs["dead_arm"], True)
+    replay(functions["dead_case"], proofs["dead_case"], True)
     replay(functions["bounded_cycle"], stable, True)
     replay(cycle, widened, True)
     # The shared high bit survives an overlapping plain OR.

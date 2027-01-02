@@ -71,14 +71,23 @@ def main():
         cuts["entry", dst] = {**cuts["entry", dst], "%n": forged}
         reject({op: replace(local[op], cuts=cuts)})
 
-    for comparison, yes, no in (
-        ("ule i8 %n, -1", rp.Span(0, 255), rp.Span(255, 255)),
-        ("ugt i8 0, %n", rp.Span(0, 0), rp.Span(0, 255)),
+    # A constant guard needs no cut for its impossible successor. The same
+    # certificate must fail once the guard can take that successor.
+    guard = names["guard_limits"]
+    for comparison, dead, live, weaker in (
+        ("ule i8 %n, -1", "no", "yes", "ule i8 %n, -2"),
+        ("ugt i8 0, %n", "yes", "no", "ugt i8 1, %n"),
     ):
         variant = source.replace("ule i8 %n, -1", comparison)
         cuts = check_local("guard_limits", variant)
-        assert cuts["entry", "yes"]["%n"] == yes
-        assert cuts["entry", "no"]["%n"] == no
+        assert cuts["entry", live]["%n"] == rp.Span(0, 255)
+        assert ("entry", dead) not in cuts
+        bodies = list(rp.extract.iter_functions(variant))
+        index = len(chunks) - 1
+        changed = list(rp.extract.iter_functions(variant.replace(comparison, weaker)))
+        defs, refs = rp.table(index, changed, {guard: rp.propose(bodies[guard], {}, {})}, ranks)
+        chunks.append(defs + f"theorem cert_{index} : Reduced.checkTable [{', '.join(refs)}] "
+                      "= false := by decide +kernel\n")
 
     # A single (predecessor, destination) cut must cover both outcomes.
     same_edge = source.replace("label %shift, label %divide", "label %divide, label %divide")

@@ -19,11 +19,36 @@ def test_unique_pairs():
     assert not list(pairs([row], {"f": [1]}, {"f": [definition], "alias": [definition]}))
 
 
+def test_prevailing():
+    strong = ("a", {"header": "define dso_local i32 @f() {"})
+    weak = ("b", {"header": "define weak i32 @f() {"})
+    local = ("c", {"header": "define internal i32 @f() {"})
+    assert tv.prevailing([weak, strong]) == [strong]
+    for pair in ([strong, strong], [weak, weak], [local, weak], [local, strong]):
+        assert tv.prevailing(pair) == pair
+
+
 def test_translation():
     bodies = {
         "choose": "test %edi,%edi; je 1f; mov %edi,%eax; ret; 1: mov $7,%eax; ret",
         "flipped": "test %edi,%edi; jne 1f; mov %edi,%eax; ret; 1: mov $7,%eax; ret",
         "literal": "mov $7,%eax; ret",
+        "diamond": "test %edi,%edi; je 1f; mov %edi,%eax; jmp 2f; 1: mov $7,%eax; 2: ret",
+        "selectval": "mov $7,%eax; test %edi,%edi; cmovne %edi,%eax; ret",
+        "isequal": "xor %eax,%eax; cmp $3,%edi; sete %al; ret",
+        "scaled": "lea (,%rdi,4),%eax; and $127,%eax; ret",
+        "shifted": "mov %edi,%eax; shr $3,%eax; ret",
+        "arithmetic": "mov %edi,%eax; sar $3,%eax; ret",
+        "byte": "movzbl %dil,%eax; ret",
+        "signedbyte": "movsbl %dil,%eax; ret",
+        "sixth": "endbr64; nop; mov %r9d,%eax; ret",
+        "complement": "mov %edi,%eax; not %eax; ret",
+        "poison": "mov %edi,%eax; inc %eax; ret",
+        "negative": "mov %edi,%eax; neg %eax; ret",
+        "increase": "mov %edi,%eax; inc %eax; ret",
+        "decrease": "mov %edi,%eax; dec %eax; ret",
+        "product": "lea (,%rdi,4),%eax; ret",
+        "missed": "mov %edi,%eax; cmp $37,%edi; cmove %esi,%eax; ret",
         "wrong": "mov $8,%eax; ret",
         "unexpected_write": "mov %edi,(%rsi); mov $7,%eax; ret",
     }
@@ -35,6 +60,51 @@ no:
   ret i32 %x
 yes:
   ret i32 7"""
+    expressions = {
+        "choose": branch, "flipped": branch,
+        "diamond": """  %cond = icmp eq i32 %x, 0
+  br i1 %cond, label %yes, label %no
+no:
+  br label %join
+yes:
+  br label %join
+join:
+  %r = phi i32 [ 7, %yes ], [ %x, %no ]
+  ret i32 %r""",
+        "selectval": """  %cond = icmp eq i32 %x, 0
+  %r = select i1 %cond, i32 7, i32 %x
+  ret i32 %r""",
+        "isequal": """  %cond = icmp eq i32 %x, 3
+  %r = zext i1 %cond to i32
+  ret i32 %r""",
+        "scaled": """  %t = shl i32 %x, 2
+  %r = and i32 %t, 127
+  ret i32 %r""",
+        "shifted": """  %r = lshr i32 %x, 3
+  ret i32 %r""",
+        "arithmetic": """  %r = ashr i32 %x, 3
+  ret i32 %r""",
+        "byte": """  %b = trunc i32 %x to i8
+  %r = zext i8 %b to i32
+  ret i32 %r""",
+        "signedbyte": """  %b = trunc i32 %x to i8
+  %r = sext i8 %b to i32
+  ret i32 %r""",
+        "sixth": "  ret i32 %six",
+        "complement": """  %r = xor i32 %x, -1
+  ret i32 %r""",
+        "poison": """  %r = add nuw i32 %x, 1
+  ret i32 %r""",
+        "negative": """  %r = sub i32 0, %x
+  ret i32 %r""",
+        "increase": """  %r = add i32 %x, 1
+  ret i32 %r""",
+        "decrease": """  %r = sub i32 %x, 1
+  ret i32 %r""",
+        "product": """  %r = mul i32 %x, 4
+  ret i32 %r""",
+        "missed": "  ret i32 %x",
+    }
     with tempfile.TemporaryDirectory(dir=ROOT / ".lake") as tmp:
         work = Path(tmp)
         image = work / "example"
@@ -43,14 +113,32 @@ yes:
                        input=assembly, text=True, check=True)
         ir = ['target triple = "x86_64-linux-gnu"']
         for name in bodies:
-            term = branch if name in ("choose", "flipped") else "  ret i32 7"
-            ir.append(f"define i32 @{name}(i32 %x) {{\nentry:\n{term}\n}}")
+            term = expressions.get(name, "  ret i32 7")
+            args = "i32 %x"
+            if name == "sixth":
+                args += ", i32 %b, i32 %c, i32 %d, i32 %e, i32 %six"
+            ir.append(f"define i32 @{name}({args}) {{\nentry:\n{term}\n}}")
         (work / "input.ll").write_text("\n".join(ir))
+        # The weak body for wrong matches the bytes, but cannot replace its strong definition.
+        (work / "weak.ll").write_text(
+            "define weak i32 @literal(i32 %x) {\nentry:\n  ret i32 8\n}\n"
+            "define weak i32 @wrong(i32 %x) {\nentry:\n  ret i32 8\n}\n")
         rows = list(tv.validate(image, work, work))
-        assert {r["name"] for r in rows} == {"choose", "literal"}
-        assert {r["value"] for r in rows if r["name"] == "choose"} == {7, 1, 2**32-1}
-        assert tv.report(rows) == dict(functions=2, constant_returns=1, sampled_only=1,
-                                       receipts=4, multi_block=1)
+        assert {r["name"] for r in rows if r["kind"] == "universal_constant"} == {"literal"}
+        assert {r["name"] for r in rows if r["kind"] == "universal_symbolic"} == {
+            "choose", "diamond", "selectval", "isequal", "scaled", "shifted",
+            "arithmetic", "byte", "signedbyte", "negative", "increase", "decrease", "product",
+            "sixth", "complement"}
+        # The three seeds miss a mismatch at 37. No universal claim is possible.
+        specific = [r for r in rows if r["kind"] == "specific_input"]
+        assert {r["name"] for r in specific} == {"missed", "poison"}
+        assert {r["seed"] for r in specific if r["name"] == "missed"} == {0, 1, 2**64-1}
+        # A no-wrap violation has no scalar witness at the maximum input.
+        assert {r["seed"] for r in specific if r["name"] == "poison"} == {0, 1}
+        assert tv.report(rows) == dict(universal_constant=1, universal_symbolic=15,
+                                       universal_total=16, contract_transferred=16,
+                                       specific_input=2, total_functions=18,
+                                       receipts=21, multi_block=2)
         # A substituted symbol must fail the file-bound theorem even when
         # both ranges have valid instruction boundaries.
         elf = tv.Elf(image)
@@ -67,4 +155,5 @@ yes:
 
 if __name__ == "__main__":
     test_unique_pairs()
+    test_prevailing()
     test_translation()

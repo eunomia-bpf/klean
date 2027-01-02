@@ -64,6 +64,26 @@ class LoopStepSweep(unittest.TestCase):
         with self.assertRaises(subprocess.CalledProcessError):
             ssa.check([(row, definition, {ssa.RETURNING_LOOPS: dict(plan, limit=1)})])
 
+    def test_counted_loop_with_assembly_is_checked(self):
+        # No calls: the statement alone puts the loop on the returning machine.
+        fn, = K.parse_ll("define void @count() {\nentry:\n  br label %loop\n"
+                         "loop:\n  %i = phi i32 [ 0, %entry ], [ %next, %loop ]\n"
+                         '  call void asm sideeffect "mfence", "~{memory}"()\n'
+                         "  %next = add nuw i32 %i, 1\n"
+                         "  %more = icmp ult i32 %next, 8\n"
+                         "  br i1 %more, label %loop, label %done\n"
+                         "done:\n  ret void\n}\n")
+        self.assertNotIn(ssa.LOOPS, ssa.plans(fn))
+        plan = ssa.returning_plans(fn)[ssa.RETURNING_LOOPS]
+        self.assertTrue(plan["assembly"])
+        out = StringIO()
+        K.emit_lean_fn(out, fn)
+        definition = out.getvalue().partition("\ndef asmSites_")[0]
+        row = dict(name=fn["name"])
+        ssa.check([(row, definition, {ssa.RETURNING_LOOPS: plan})])
+        with self.assertRaises(subprocess.CalledProcessError):
+            ssa.check([(row, definition, {ssa.RETURNING_LOOPS: dict(plan, limit=1)})])
+
     def test_uncounted_loop_has_no_proposal(self):
         fn, = K.parse_ll("define void @spin(ptr %p) {\nentry:\n  br label %loop\n"
                          "loop:\n  %v = load volatile i32, ptr %p\n"

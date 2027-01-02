@@ -403,16 +403,25 @@ the GS exchanges only advance the instruction pointer or stay outside the
 model. The replayed bytes are the linked ones, before the booted kernel
 patches its alternative sites, so a running kernel may execute different
 instructions at those sites. Under those premises the caller reads all 12
-bytes and receives 12 in RAX. Given a continuation that compares that count
-with the request and reaches the exit stub, the next trap carries status zero.
-Runtime loading, the intervening control paths, the application code which
+bytes and receives 12 in RAX.
+
+Lean replays `echo_main`'s comparison of that count with the request, from the
+instruction `full_write` returns to up to the call to `free`. From any live CPU
+there whose RAX equals R15, the seven fetched instructions take the equal
+branch and leave status zero in RBP. The continuation premise therefore no
+longer states the status. It still assumes a return path from `SYSRETQ` to that
+instruction which preserves RAX and R15, and a cleanup and exit path which
+carries RBP into RDI at the exit stub. Under those premises the next trap
+carries status zero. Runtime loading, the intervening control paths, the application code which
 fills the buffer, actual device readiness, physical delivery and process
 termination remain open. The host trace supplies no evidence of UART traffic.
 
 The replay also rejects these changes: a different observed payload byte, a
 count stored beside the saved result slot, a false success byte, a restore
 which reloads the wrong register, exit work which overwrites the saved-frame
-pointer, and an exit stub which loads the status register. The first is a
+pointer, and an exit stub which loads the status register. It rejects three
+changes to the caller's comparison: an inverted branch, a different compared
+register and an inverted condition for the status byte. The first is a
 comparison with the expected bytes, not a proof of how the buffer is filled.
 
 The handler premise of the certificate names existential kernel states. Once one quiet state exists,
@@ -420,6 +429,14 @@ The handler premise of the certificate names existential kernel states. Once one
 (`FullWrite.Handled.iff_ready`). The replay shows that this register file is
 what the decoded fast path computes under the service contract above. It does
 not show that a kernel execution takes that path.
+
+The write service cannot be discharged by replaying one straight path to the
+port. In this kernel the terminal driver's `uart_write` queues bytes in a FIFO,
+and the serial driver sends them from there, normally from its interrupt handler.
+The terminal layer may also rewrite output, for example a newline into a
+carriage return and newline. The port observation above is therefore that of
+the certificate's synchronous output model applied to the write buffer, not of
+this kernel's console path.
 
 The client side has a limit of its own. This build has no applet which
 writes to standard output without first calling `xmalloc`: `echo` allocates

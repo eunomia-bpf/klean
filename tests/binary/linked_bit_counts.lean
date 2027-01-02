@@ -1,4 +1,4 @@
-import Solver.EndToEnd.LinkedBlock
+import Solver.Certificate.LinkedBlock
 
 /-! F3-prefixed bit counts (POPCNT, LZCNT, TZCNT) in the linked
 write-exclusion fragment. Bytes are from the assembler. The F3-prefixed

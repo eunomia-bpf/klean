@@ -116,7 +116,7 @@ import Solver.Isa.FaultMove
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
 import Solver.Binary.LinkedCfg
-import Solver.EndToEnd.LinkedBlock
+import Solver.Certificate.LinkedBlock
 import Solver.EndToEnd.LinkedExit
 import Solver.EndToEnd.SerialTrace
 import Solver.Machine.Device.PolledReplay

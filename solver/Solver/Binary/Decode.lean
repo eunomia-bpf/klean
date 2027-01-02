@@ -180,6 +180,13 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     | 0xb6 | 0xb7 | 0xbe | 0xbf =>
       guard (src.bytes < sz.bytes)
       return .movx (if op < 0xbe then .zero else .sign) sz src (reg a.r) a.rm
+    | 0xb1 => return .cmpxchg sz a.rm (reg a.r)
+    | 0xc1 =>
+      -- XADD writes the register before the memory operand in step.
+      -- Exclude address dependencies on that register.
+      let .mem ea := a.rm | none
+      guard (ea.base != some (reg a.r) && ea.index != some (reg a.r))
+      return .xadd sz a.rm (reg a.r)
     | 0xa3 => return .bit .bt sz a.rm (.reg (reg a.r))
     | 0xab | 0xb3 | 0xbb =>
       guard (!a.rm.isMem)
@@ -232,6 +239,7 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
     | 0x63 =>
       guard (sz == .q)
       return .movx .sign .q .d (reg a.r) a.rm
+    | 0x87 => return .xchg width a.rm r
     | 0x88 | 0x89 => return .mov width a.rm r
     | 0x8a | 0x8b => return .mov width r a.rm
     | 0x8d =>
@@ -260,16 +268,20 @@ private def scalar (seg : Option Seg) (rex opcode : Nat) (sz : Size) (xs : List 
 private def parse (xs : List Nat) : Option Op := do
   match xs with
   | 0xf0 :: rest =>
-    -- Group 1 byte-immediate mask updates. Consume the complete ModRM,
-    -- SIB and displacement before looking for the single immediate.
+    -- Preserve the prefix on the decoded memory destination. Reuse
+    -- scalar's width, addressing and exact immediate-length checks.
     let h :: tail := rest | none
     let rex := if h / 16 == 4 then h else 0
-    let 0x80 :: args := (if rex == 0 then rest else tail) | none
-    let a ← modRM none rex .b args
-    let .mem ea := a.rm | none
-    guard (a.digit == 1 || a.digit == 4)
-    return .bin (← binary a.digit) .b (.mem { ea with lock := true })
-      (.imm (← field 1 a.rest false))
+    let op :: args := (if rex == 0 then rest else tail) | none
+    let sz := if rex ≥ 0x48 then Size.q else .d
+    let locked ← match ← scalar none rex op sz args with
+      | .bin k z (.mem ea) src => pure (Op.bin k z (.mem { ea with lock := true }) src)
+      | .un k z (.mem ea) => pure (.un k z (.mem { ea with lock := true }))
+      | .cmpxchg z (.mem ea) r => pure (.cmpxchg z (.mem { ea with lock := true }) r)
+      | .xadd z (.mem ea) r => pure (.xadd z (.mem { ea with lock := true }) r)
+      | _ => none
+    guard locked.lockable
+    return locked
   | [0xf3, 0x0f, 0x1e, 0xfa] => return .endbr64
   | [0x98] => return .cext .cwde
   | [0x48, 0x98] => return .cext .cdqe

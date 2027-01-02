@@ -76,6 +76,11 @@ class NegativeCastArity(unittest.TestCase):
                    decl="define i64 @f()")
         self.assertIn("Instr.ptrtoint 64 (Val.int 64 (42))", emit(fn))
 
+    def test_tab_separator_inside_a_constant_expression(self):
+        fn = parse("  %v = ptrtoint ptr inttoptr (i64\t42 to ptr) to i64\n  ret i64 %v",
+                   decl="define i64 @f()")
+        self.assertIn("Instr.ptrtoint 64 (Val.int 64 (42))", emit(fn))
+
     def test_separator_inside_a_quoted_name(self):
         fn = parse('  %v = zext i32 %"a to b" to i64\n  ret i64 %v',
                    decl='define i64 @f(i32 %"a to b")')

@@ -1,10 +1,12 @@
 """Replay the portable musl 1.2.5 loops from the recorded SSA. To repeat
 extraction, set MUSL_ROOT to the directory containing musl-1.2.5.tar.gz,
 src/ (release tree) and build/ (configured out of tree), with clang-19 on PATH.
+`--emit` prints the proof subject and fails if the input differs.
 """
 import io
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tarfile
@@ -13,6 +15,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 BENCH = ROOT / "tests/core/MustReachBench.lean"
+sys.path.insert(0, str(ROOT / "extractor/llvm"))
 
 
 # The small LLVM input keeps the Lean test independent of network and local
@@ -122,11 +125,69 @@ def compile_release():
     return ir
 
 
-def emit(ir):
+# The lowered functions do not record these, and the byte-load rule assumes them.
+DATALAYOUT = ('target datalayout = "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-'
+              'i128:128-f80:128-n8:16:32:64-S128"')
+TRIPLE = 'target triple = "x86_64-pc-linux-gnu"'
+ALIAS = "@strchrnul = weak dso_local alias ptr (ptr, i32), ptr @__strchrnul"
+PLAIN_BYTE_LOAD = re.compile(r"%[\w.]+ = load i8, ptr %[\w.]+, align 1")
+ATTR_DEF = re.compile(r"^attributes #(\d+) = \{ (.*) \}$")
+ATTR_TOKEN = re.compile(
+    r'"(?:\\.|[^"\\])*"\s*=\s*"(?:\\.|[^"\\])*"|\w+\([^)]*\)|"(?:\\.|[^"\\])*"|\S+')
+
+
+def source_subject(ir):
+    """Check the modeled premises on the input text and return the function
+    bodies, without comments, attribute groups or alias and loop metadata."""
     import extract
 
-    if "@strchrnul = weak dso_local alias ptr (ptr, i32), ptr @__strchrnul" not in ir:
-        raise ValueError("missing weak alias")
+    lines = [line.strip() for line in extract.strip_comment(ir).splitlines()]
+    lines = [line for line in lines if line]
+    attrs, module, bodies, inside = {}, [], [], False
+    for line in lines:
+        if line.startswith("attributes "):
+            group = ATTR_DEF.match(line)
+            if not group or inside:
+                raise ValueError(f"bad attribute group: {line}")
+            number, body = group.groups()
+            tokens = [re.sub(r"\s+", " ", t).strip() for t in ATTR_TOKEN.findall(body)]
+            if number in attrs or not tokens or " ".join(ATTR_TOKEN.findall(body)) != body.strip():
+                raise ValueError(f"bad attribute group: {line}")
+            attrs[number] = " ".join(sorted(tokens))
+            continue
+        inside = inside or line.startswith("define ")
+        (bodies if inside else module).append(line)
+        inside = inside and line != "}"
+
+    def canonical(match):
+        number = match.group(1)
+        if number not in attrs:
+            raise ValueError(f"undefined attribute group #{number}")
+        return f"#{attrs[number]}"
+
+    bodies = [re.sub(r",? !(?:tbaa|llvm\.loop) !\d+", "", re.sub(r"#(\d+)", canonical, line)).strip()
+              for line in bodies]
+    bodies = [line for line in bodies if line]
+    module = [re.sub(r"#(\d+)", canonical, line) for line in module]
+    if re.search(r"#\d+", "\n".join(module + bodies)):
+        raise ValueError("unresolved attribute reference")
+    for kind, expected in (("target datalayout", DATALAYOUT), ("target triple", TRIPLE),
+                           ("@strchrnul ", ALIAS)):
+        found = [line for line in module if line.startswith(kind)]
+        if found != [expected]:
+            raise ValueError(f"expected {expected!r}, found {found}")
+    for line in bodies:
+        if re.search(r"\b(?:load|store)\b", line) and not PLAIN_BYTE_LOAD.fullmatch(line):
+            raise ValueError(f"unmodeled memory access: {line}")
+    return bodies
+
+
+def emit(ir):
+    """Lower `ir` to the proof subject after checking it against the record."""
+    import extract
+
+    if source_subject(ir) != source_subject(SSA):
+        raise ValueError("SSA differs from the recorded functions")
     functions = extract.parse_ll(ir)
     if [f["name"] for f in functions] != ["strlen", "__strchrnul"]:
         raise ValueError("unexpected functions")
@@ -137,14 +198,7 @@ def emit(ir):
 
 
 def extract_ssa():
-    sys.path.insert(0, str(ROOT / "extractor/llvm"))
-    recorded = emit(SSA)
-    if "MUSL_ROOT" not in os.environ:
-        return recorded
-    fresh = emit(compile_release())
-    if fresh != recorded:
-        raise ValueError("release SSA differs from the recorded functions")
-    return fresh
+    return emit(compile_release() if "MUSL_ROOT" in os.environ else SSA)
 
 
 # Reuse an accepted proof as a term at a proposed new statement. Ask the
@@ -210,6 +264,48 @@ class MustReachTests(unittest.TestCase):
         self.assertEqual(run.returncode, 1, out)
         self.assertNotRegex(out.lower(), "out of memory|bad_alloc|killed|stack overflow|timeout")
         self.assertIn("REJECTED: Kernel.Exception.declTypeMismatch", out)
+
+    def test_input_mutations(self):
+        """Each mutation is refused before it can name the proof subject."""
+        subject = emit(SSA)
+        self.assertEqual(emit("; recompiled\n" + SSA), subject)
+        load = "%0 = load i8, ptr %s.addr.0, align 1"
+        cases = {
+            "commented alias": (ALIAS, "; " + ALIAS),
+            "strong alias": ("= weak dso_local alias", "= dso_local alias"),
+            "layout": ("-i64:64-", "-i64:32-"),
+            "triple": ("x86_64-pc", "aarch64-pc"),
+            "alignment": (load, load[:-1] + "8"),
+            "volatile": (load, load.replace("load", "load volatile")),
+            "ordering": (load, load.replace("load", "load atomic").replace(
+                ", align", " seq_cst, align")),
+            "body": ("%conv1 = and i32 %c, 255", "%conv1 = and i32 %c, 127"),
+            "flag": ("getelementptr inbounds i8", "getelementptr i8"),
+            "null-pointer-is-valid": (
+                "attributes #0 = { nofree",
+                "attributes #0 = { nofree null_pointer_is_valid"),
+            "noreturn": (
+                "attributes #0 = { nofree",
+                "attributes #0 = { nofree noreturn"),
+            "undefined group": ("local_unnamed_addr #0", "local_unnamed_addr #1"),
+            "duplicate group": ("attributes #0 = { nofree",
+                                "attributes #0 = { nofree }\nattributes #0 = { nofree"),
+        }
+        for name, (old, new) in cases.items():
+            with self.subTest(name):
+                self.assertIn(old, SSA)
+                with self.assertRaises(ValueError):
+                    emit(SSA.replace(old, new, 1))
+
+    def test_attribute_group_controls(self):
+        """Group renumbering and token order do not change the subject."""
+        self.assertEqual(emit(SSA.replace("#0", "#7")), emit(SSA))
+        line, = [l for l in SSA.splitlines() if l.startswith("attributes #0")]
+        body = line.split("{ ", 1)[1].rsplit(" }", 1)[0]
+        tokens = ATTR_TOKEN.findall(body)
+        self.assertGreater(len(tokens), 2)
+        reordered = line.replace(body, " ".join(reversed(tokens)))
+        self.assertEqual(emit(SSA.replace(line, reordered, 1)), emit(SSA))
 
     def test_missing_nul(self):
         self.reject("strlen_total", "B1.LoadedInput", "Unterminated", """

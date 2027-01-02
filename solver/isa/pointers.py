@@ -215,8 +215,13 @@ def replay(elf, work, ranges, blocks, digest):
 
 
 def address_move(code):
-    """MOVABS, or the sign-extending MOV, into a 64-bit register. Proposal only."""
-    if not code or code[0] not in (0x48, 0x49):
+    """MOVABS, or the sign-extending MOV, into a 64-bit register. Proposal only.
+
+    Any REX.W byte (0x48-0x4f) selects the 64-bit form; only the B bit
+    extends the destination register, so a redundant X bit (e.g. 0x4a)
+    proposes the same write as its plain 0x48/0x49 form.
+    """
+    if not code or not 0x48 <= code[0] <= 0x4f:
         return None
     if len(code) == 10 and 0xb8 <= code[1] <= 0xbf:
         low, value = code[1] - 0xb8, int.from_bytes(code[2:], "little")
@@ -225,7 +230,7 @@ def address_move(code):
         value = int.from_bytes(code[3:], "little", signed=True) % 2**64
     else:
         return None
-    return GPRS[low + 8 * (code[0] & 1)], value
+    return GPRS[low + 8 * (code[0] & 1)], value  # REX.B only; X is redundant here
 
 
 def decodable(work, windows):

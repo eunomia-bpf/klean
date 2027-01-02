@@ -9,6 +9,19 @@ def inputs(site):
     return dict(zip(slots, site["operands"], strict=True))
 
 
+def tag_word(text):
+    """One unsigned 32-bit tag word in canonical ASCII decimal.
+
+    The assembler reads a leading zero as octal, so only `0` or a
+    nonzero digit followed by digits can be trusted to name the
+    little-endian word the receipt records. Overflow is residual.
+    """
+    if not re.fullmatch(r"(?:0|[1-9]\d*)", text):
+        return None
+    value = int(text)
+    return value if value < 2**32 else None
+
+
 def immediate(site, index):
     if site["constraints"].split(",")[index] != "i":
         raise ValueError("nonconstant operand")
@@ -173,8 +186,9 @@ def local_fixup(text):
             or not re.fullmatch(rf"\.long\s+\({insn[1]}b\)\s*-\s*\.", origin)
             or not re.fullmatch(rf"\.long\s+\({label[1]}b\)\s*-\s*\.", dest)):
         return None
-    if len(body) == 1 and (value := re.fullmatch(r"\.long\s+(\d+)", body[0])):
-        return insn[2], table[1], int(value[1]), None
+    if len(body) == 1 and (value := re.fullmatch(r"\.long\s+(\S+)", body[0])):
+        if (tag := tag_word(value[1])) is not None:
+            return insn[2], table[1], tag, None
     calls = [i for i, line in enumerate(body) if re.match(r"\w+\s+reg=", line)]
     if len(calls) != 1:
         return None
@@ -205,8 +219,8 @@ def relative_fixup(text):
         return None
     here = re.fullmatch(r"\.long\s+\((\d+)b\)\s*-\s*\.", origin)
     target = re.fullmatch(r"\.long\s+\((\$\{\d+:l\})\)\s*-\s*\.", dest)
-    value = re.fullmatch(r"\.long\s+(\d+)", tag)
+    value = re.fullmatch(r"\.long\s+(\S+)", tag)
     if (not re.fullmatch(r"\.balign\s+4", align) or not here or here[1] != insn[1]
-            or not target or not value or int(value[1]) >= 2**32):
+            or not target or not value or (tag_word(value[1]) is None)):
         return None
-    return insn[2], table[1], target[1], int(value[1])
+    return insn[2], table[1], target[1], tag_word(value[1])

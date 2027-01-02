@@ -52,6 +52,32 @@ ARM = r'''%a = call i32 asm "add ${0:w}, ${1:w}, ${2:w}", "=r,r,r"(i32 %v, i32 3
   %b = call i32 asm ".arch_extension lse\0A\09ldaddal ${2:w}, ${0:w}, $1", "=r,=*Q,r,*Q"(ptr elementtype(i32) %p, i32 %a, ptr elementtype(i32) %p)'''
 
 
+class TagWordTest(unittest.TestCase):
+    """Canonical decimal tags name the little-endian word `.long` emits."""
+
+    def test_tag_word(self):
+        import templates as T
+        for text, expected in (("0", 0), ("20", 20), ("4294967295", 2**32 - 1)):
+            self.assertEqual(T.tag_word(text), expected)
+            self.assertEqual(int.from_bytes(
+                expected.to_bytes(4, "little"), "little"), expected)
+        for text in ("020", "00", "01", "4294967296", "-1", "0x10", "1_0", "", " 20"):
+            self.assertIsNone(T.tag_word(text))
+
+    def test_matchers_reject_leading_zero_and_overflow(self):
+        import templates as T
+        local = ('1: mov $1, $0\n2:\n.pushsection .fixups, "aM", @progbits, 12\n'
+                 '.balign 4\n.long (1b) - .\n.long (2b) - .\n@TAG@\n.popsection')
+        relative = ('7: movq $1, $0\n.pushsection .fixups, "aM", @progbits, 12\n'
+                    '.balign 4\n.long (7b) - .\n.long (${2:l}) - .\n@TAG@\n.popsection')
+        for tag in (".long 0", ".long 20", ".long 4294967295"):
+            self.assertIsNotNone(T.local_fixup(local.replace("@TAG@", tag)))
+            self.assertIsNotNone(T.relative_fixup(relative.replace("@TAG@", tag)))
+        for tag in (".long 020", ".long 4294967296", ".long -1", ".long 0x10"):
+            self.assertIsNone(T.local_fixup(local.replace("@TAG@", tag)))
+            self.assertIsNone(T.relative_fixup(relative.replace("@TAG@", tag)))
+
+
 class DischargeTest(unittest.TestCase):
     def test_both_isa_steps(self):
         with tempfile.TemporaryDirectory() as tmp:

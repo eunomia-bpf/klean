@@ -1995,6 +1995,15 @@ def identities(rows, ranked):
                 indirect=indirect.identity_report(rows))
 
 
+def installation_images(elf):
+    obj, linked = elf
+    return "Images", ("import Solver.Certificate.LoadMap\nimport Solver.CallGraph.Relocation\n"
+                     "namespace SlotReplay\nopen Solver.Binary.Artifact\n"
+                     f"noncomputable def obj : File := load_map% {json.dumps(str(obj.resolve()))}\n"
+                     f"noncomputable def linked : File := load_map% {json.dumps(str(linked.resolve()))}\n"
+                     "end SlotReplay\n")
+
+
 def snapshot_modules(rows, components, bodies, ranked, elf):
     from solver.Solver.CallGraph import replay as modules
 
@@ -2010,12 +2019,7 @@ def snapshot_modules(rows, components, bodies, ranked, elf):
             images = True
         yield name, code
     if not images and any("installation" in s for r in rows for s in r["sites"]):
-        obj, linked = elf
-        yield "Images", ("import Solver.Certificate.LoadMap\nimport Solver.CallGraph.Relocation\n"
-                         "namespace SlotReplay\nopen Solver.Binary.Artifact\n"
-                         f"noncomputable def obj : File := load_map% {json.dumps(str(obj.resolve()))}\n"
-                         f"noncomputable def linked : File := load_map% {json.dumps(str(linked.resolve()))}\n"
-                         "end SlotReplay\n")
+        yield installation_images(elf)
     yield from receiver_module(rows, inputs)
     yield from installed_modules(rows, inputs)
     yield "OwnProof", own_properties(rows, bodies, inputs)

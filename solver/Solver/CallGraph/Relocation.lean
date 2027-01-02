@@ -470,7 +470,8 @@ structure Use where
 
 def Use.check (g : Graph) (img : ReadOnly.Image) (a : Installation) (u : Use) : Bool :=
   (g.lookup u.caller).any fun r => (img.lookup u.caller).any fun b =>
-    r.implementation == b.implementation && readsField b.fn u.ordinal a.field &&
+    r.implementation == b.implementation &&
+    readsField b.fn u.ordinal a.field true (some r.sites.length) &&
     (r.sites[u.ordinal]?).any fun site =>
       checkSite g r site && exactSite (a.entries.map Entry.implementation) site
 

@@ -193,6 +193,12 @@ def global_name(symbol):
     return raw.decode(errors="surrogateescape")
 
 
+def symbol_identity(symbol):
+    """A hashable key for a printed name without its sigil: (numbered, name).
+    An unquoted number is a slot of its own module, unlike the name "0"."""
+    return symbol.isdigit(), global_name(symbol)
+
+
 def global_references(line):
     """Match every global operand of one line, with its complete name."""
     return (m for m in GLOBAL_REF.finditer(line) if m[1])
@@ -503,7 +509,12 @@ def parse_inline_asm(body, result, triple, callbr=False):
     end = closing_paren(body, match.end())
     if end is None:
         return {"result": result, "op": "extram", "raw": body}
-    operands = [a.strip() for a in split_top(body[match.end():end]) if a.strip()]
+    # An empty top-level slot is malformed IR, not a dropped operand: a
+    # genuinely empty `()` has one blank field and stays zero arguments.
+    parts = split_top(body[match.end():end])
+    if len(parts) > 1 and any(not p.strip() for p in parts):
+        return {"result": result, "op": "extram", "raw": body}
+    operands = [a.strip() for a in parts if a.strip()]
     flags = match[1].split()
     text, constraints = match[2][1:-1], match[3][1:-1]
     site = {
@@ -586,7 +597,14 @@ def parse_call(body, result, op):
             if end is None:
                 break
         direct = operand.startswith("@")
-        inputs = [a.strip() for a in split_top(body[start:end]) if a.strip()]
+        # An empty top-level slot is malformed IR, not a dropped operand: a
+        # genuinely empty `()` has one blank field and stays zero arguments.
+        # This runs before the checked-intrinsic arity test, so an empty
+        # slot cannot collapse a three-field list into a two-operand call.
+        parts = split_top(body[start:end])
+        if len(parts) > 1 and any(not p.strip() for p in parts):
+            return {"result": result, "op": "extram", "raw": body}
+        inputs = [a.strip() for a in parts if a.strip()]
         args = [read_val(a, 0)[0][0] for a in inputs]
         call = dict(result=result, op=op, callee=operand[1:] if direct else None,
                     indirect=not direct, operand=operand, args=args,
@@ -672,31 +690,57 @@ def parse_alloca(body):
     or a literal aggregate; the count is the second comma-separated operand
     (`i64 0`, `i64 %n`, `i32 4`). Anything else leaves `count` absent, so
     emission can fail closed instead of guessing a single element.
+
+    Every other part must be accounted for: a leading `inalloca`,
+    `swiftself` or `preallocated` modifier, a nonzero `addrspace(N)` or
+    any other comma-separated tail is recorded as
+    `unsupported_alloca_form`, so canonicalization and emission refuse
+    the instruction instead of dropping the distinction and allocating
+    an ordinary stack frame. `addrspace(0)` is the default space and
+    normalizes away.
     """
     body = body.strip()
+    unsupported = None
     for flag in ("inalloca", "swiftself", "preallocated"):
         if body.startswith(flag + " "):
+            unsupported = unsupported or flag
             body = body[len(flag) + 1:].strip()
     ty, i = read_ty(body, 0)
     rest = body[i:].strip()
     if rest.startswith(","):
         rest = rest[1:].strip()
+    out = {"ty": ty, "align": None}
+    if unsupported:
+        out["unsupported_alloca_form"] = unsupported
     if not rest:
-        return {"ty": ty, "align": None}
-    # A bare `, align N` tail has no count operand.
-    if re.fullmatch(r"align [1-9]\d*", rest):
-        return {"ty": ty, "align": int(rest.split()[1])}
-    parts = split_top(rest)
-    if not parts or not parts[0].strip():
-        return {"ty": ty, "align": None}
-    count = parts[0].strip()
-    count_ty, k = read_ty(count, 0)
-    count = count[k:].strip()
-    align = None
-    for extra in parts[1:]:
-        if m := re.fullmatch(r"align ([1-9]\d*)", extra.strip()):
-            align = int(m[1])
-    return {"ty": ty, "count": count, "count_ty": count_ty, "align": align}
+        return out
+    parts = [part.strip() for part in split_top(rest)]
+    if not parts or not parts[0]:
+        return out
+    def is_tail(part):
+        return bool(re.fullmatch(r"align \d+", part)
+                    or re.fullmatch(r"addrspace\(\d+\)", part))
+    start = 0
+    if not is_tail(parts[0]):
+        count = parts[0]
+        count_ty, k = read_ty(count, 0)
+        out["count"] = count[k:].strip()
+        out["count_ty"] = count_ty
+        start = 1
+    for extra in parts[start:]:
+        if m := re.fullmatch(r"align ([1-9]\d*)", extra):
+            if out["align"] is None:
+                out["align"] = int(m[1])
+            else:
+                unsupported = unsupported or extra
+        elif m := re.fullmatch(r"addrspace\((\d+)\)", extra):
+            if m[1] != "0":
+                unsupported = unsupported or extra
+        else:
+            unsupported = unsupported or extra
+    if unsupported:
+        out["unsupported_alloca_form"] = unsupported
+    return out
 
 
 def resolve_alloca_ty(ty, types, active=frozenset()):
@@ -871,7 +915,7 @@ def with_bundles(ins, text):
 
 def parse_one_insn(text, triple="", *, abi=None):
     """Parse one instruction (all continuation lines joined). Returns dict or None."""
-    s = " ".join(x.strip() for x in text.split("\n"))
+    s = " ".join(x.strip() for x in strip_comment(text).split("\n"))
     s = strip_meta(s)
     result = None
     m = re.match(rf"^(%{SYMBOL})\s*=\s*(.*)$", s)
@@ -1130,12 +1174,39 @@ def aggregate_operands(s, kw):
     return {"members": values, "member": int(parts[count - 1])}
 
 
+def strip_comment(s):
+    """Drop the unquoted semicolon comment suffix from each line.
+
+    A semicolon inside a double-quoted string (for example a metadata
+    name) is data, not a comment; escaped quotes do not end a string.
+    """
+    out = []
+    for line in s.split("\n"):
+        inq = False
+        esc = False
+        for n, c in enumerate(line):
+            if inq:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    inq = False
+            elif c == '"':
+                inq = True
+            elif c == ";":
+                line = line[:n]
+                break
+        out.append(line)
+    return "\n".join(out)
+
+
 def balanced(s):
     """True when brackets are balanced outside double-quoted strings."""
     d = []
     inq = False
     esc = False
-    for c in s:
+    for c in strip_comment(s):
         if inq:
             if esc:
                 esc = False
@@ -1155,7 +1226,8 @@ def balanced(s):
     return not d and not inq
 
 
-LABEL_RE = re.compile(rf"^(%?{SYMBOL}):(\s|$)")
+# LLVM needs no space after the colon, and an instruction may follow it.
+LABEL_RE = re.compile(rf"^(%?{SYMBOL}):")
 
 
 def callee_sets(text):
@@ -1194,8 +1266,8 @@ INSTRUCTION = re.compile(
 
 def incomplete(buf):
     """True when a balanced instruction still continues on the next line."""
-    code = re.sub(QUOTED, '""', buf)
-    if re.sub(r";[^\n]*", "", code).rstrip().endswith(","):
+    code = strip_comment(re.sub(QUOTED, '""', buf))
+    if code.rstrip().endswith(","):
         return True
     head = INSTRUCTION.match(code)
     if not head or head[2] not in ("invoke", "callbr"):
@@ -1215,6 +1287,7 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
     buf = None
     slot = first_slot
     ended = False
+    last_src = None
 
     def place(t):
         """Open an implicit block if needed and number this instruction."""
@@ -1234,6 +1307,8 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
         ended = op in TERMINATORS
 
     def push_insn(t):
+        nonlocal last_src
+        last_src = t
         place(t)
         ins = parse_one_insn(t, triple, abi=abi)
         if ins is None:
@@ -1248,13 +1323,26 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
 
     for raw in lines:
         st = raw.strip()
+        consumed = False
         # A call's trailing group or metadata may start on the next line.
         if buf is None and st.startswith((",", "#")) and blocks and blocks[-1][1]:
             prev = blocks[-1][1][-1]
-            if (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
+            if prev["op"] == "alloca" and st.startswith(",") and last_src is not None:
+                # A comma-led operand line belongs to the `alloca` above it:
+                # re-parse the joined instruction so its count, alignment
+                # and unsupported form are decided together, not as a
+                # separate instruction. `place` already numbered it.
+                joined = last_src + "\n" + st
+                if (reparsed := parse_one_insn(joined, triple, abi=abi)) is not None:
+                    blocks[-1][1][-1] = reparsed
+                    last_src = joined
+                    consumed = True
+            elif (prev.get("callee") or "").startswith("llvm.") and (attrs := call_ranges(st)):
                 prev.setdefault("call_ranges", []).extend(attrs)
             if prev["op"] == "load" and (names := semantic_attachments(st)):
                 prev.setdefault("attachments", []).extend(names)
+        if consumed:
+            continue
         if not st or st.startswith(";") or st.startswith("#"):
             continue
         if buf is None:
@@ -1267,7 +1355,9 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
                 ended = False
                 if lbl.isdigit():
                     slot = int(lbl) + 1
-                continue
+                st = st[m.end():].lstrip()
+                if not st or st.startswith((";", "#")):
+                    continue
         buf = st if buf is None else buf + "\n" + st
         if balanced(buf) and not incomplete(buf):
             push_insn(buf)
@@ -2160,10 +2250,17 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
                     vp = strip_attrs(piece[k:].strip())
                     vm = re.match(rf"^([%@]{SYMBOL})", vp)
                     ptypes.append(str(ty))
-                    pnames.append(vm.group(1) if vm else "")
-                    if vm and vm[1][1:].isdigit():
-                        next_slot = int(vm[1][1:]) + 1
-                    elif not vp and piece != "...":
+                    if piece == "...":
+                        pnames.append("")
+                    elif vm:
+                        pnames.append(vm.group(1))
+                        if vm[1].startswith("%") and vm[1][1:].isdigit():
+                            next_slot = int(vm[1][1:]) + 1
+                    else:
+                        # An omitted fixed formal is an unnamed SSA value and
+                        # takes the next numbered slot, which is also how
+                        # references inside the body spell it.
+                        pnames.append(f"%{next_slot}")
                         next_slot += 1
             if expand_addresses:
                 body = explicit_addresses(body, line, abi)
@@ -2279,7 +2376,9 @@ def canon_insn(ins):
                 + (f", {ins.get('count_ty', 'i64')} {ins.get('count')}"
                    if ins.get("count") else "")
                 + (f", align {ins['align']}" if ins.get("align") else "")
-                + (", unsupported layout" if ins.get("unsupported_alloca_layout") else ""))
+                + (", unsupported layout" if ins.get("unsupported_alloca_layout") else "")
+                + (f", unsupported form {ins['unsupported_alloca_form']}"
+                   if ins.get("unsupported_alloca_form") else ""))
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
             or "call_ranges" in ins or "ret_promises" in ins or "bundles" in ins or "unsupported_index_width" in ins or "unsupported_addrspace" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
@@ -2553,6 +2652,22 @@ def assume_step(ins):
     return f"Instr.binop .udiv {{}} 1 (Val.int 1 1) {lean_val(condition, 1)}"
 
 
+MEMORY_INTRINSIC = re.compile(
+    r"llvm\.(?:(memset)(?:\.inline)?\.p0|(?:memcpy(?:\.inline)?|memmove)\.p0\.p0)\.(i32|i64)")
+
+
+def mistyped_memory_call(ins):
+    """A byte-modeled memory intrinsic whose declared operand types differ
+    from its overload. The emitted operands no longer carry a register's
+    type, so this is the last place to see them. The evaluator itself
+    rejects a wrong argument count."""
+    match = not ins["indirect"] and MEMORY_INTRINSIC.fullmatch(ins["callee"])
+    if not match or len(ins["arg_tys"]) != 4:
+        return False
+    types = ["ptr" if ty == "ptr addrspace(0)" else ty for ty in ins["arg_tys"]]
+    return types != ["ptr", "i8" if match[1] else "ptr", match[2], "i1"]
+
+
 def lean_call(ins):
     if ins["indirect"]:
         callee = f"Callee.indirect {lean_val(ins['operand'])}"
@@ -2749,29 +2864,33 @@ def emit_insn(ins, entry_slot=None):
         ty, value, ptr = operands
         body = f"Instr.store {lean_ty(ty)} {lean_val(ptr)} {lean_val(value)} 0"
     elif op == "alloca":
-        elem = lean_alloca_ty(ins.get("ty"))
-        if elem is None or ins.get("unsupported_alloca_layout"):
+        if ins.get("unsupported_alloca_form"):
+            # A modifier, address space or tail the word model does not
+            # represent changes where the block lives; refuse rather
+            # than emit an ordinary stack allocation.
+            body = 'Instr.extram "unsupported alloca form" 0 Val.undef Val.undef'
+        elif (elem := lean_alloca_ty(ins.get("ty"))) is None or ins.get("unsupported_alloca_layout"):
             # Unresolved, opaque, recursive or vector element type: no usable
             # pointer, rather than a guessed 8-byte allocation.
             body = 'Instr.extram "unresolved alloca type" 0 Val.undef Val.undef'
         else:
             count = ins.get("count")
-            # A count is an integer operand; a pointer-typed (or otherwise
-            # non-integer) count has no word to read, so refuse rather
-            # than emit a register of an unchecked type.
+            width = re.fullmatch(r"i([1-9]\d*)", ins.get("count_ty", "i64"))
+            bits = int(width[1]) if width else None
             if count is None:
                 c = "none"
-            elif re.fullmatch(r"-?\d+", count) and re.fullmatch(r"i[1-9]\d*",
-                    str(ins.get("count_ty", ""))):
-                c = f"(some (Val.int 64 {int(count)}))"
-            elif re.fullmatch(rf"%{SYMBOL}", count) and re.fullmatch(r"i[1-9]\d*",
-                    str(ins.get("count_ty", ""))):
+            elif bits and re.fullmatch(r"-?\d+", count):
+                n = int(count)
+                c = f"(some (Val.int {bits} {n if n >= 0 else f'({n})'}))"
+            elif bits and re.fullmatch(rf"%{SYMBOL}", count):
                 c = f"(some {lean_val(count)})"
             else:
                 body = 'Instr.extram "unresolved alloca count" 0 Val.undef Val.undef'
                 c = None
             if c is not None:
                 body = f"Instr.alloca {elem} {c}"
+                if count is not None and bits != 64:
+                    body += f" {bits}"
     elif op == "phi":
         incs = ", ".join(
             f"({lean_val(v)}, {json.dumps('entry' if lbl == entry_slot else lbl.lstrip('%'))})"
@@ -2794,6 +2913,9 @@ def emit_insn(ins, entry_slot=None):
         body = f"Instr.{op} {' '.join(operands)} {ins['member']}"
     elif op == "call" and assumption(ins):
         res, body = "none", assume_step(ins)
+    elif op == "call" and mistyped_memory_call(ins):
+        # Not a call either: no summary or external response may continue it.
+        body = 'Instr.extram "memory intrinsic signature" 0 Val.undef Val.undef'
     elif op == "call":
         body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":

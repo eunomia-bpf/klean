@@ -42,7 +42,8 @@ STEP_BOUNDS = ("step_bounds", "returning_step_bounds", STEP_TEMPLATES, LOOPS,
 X86_LIB = cache.ROOT / ".lake/packages/x86lean/.lake/build/lib/lean"
 # Linked inline bindings also import Arm.Exec and CompCert.Cfrontend.Csyntax.
 TEMPLATE_LIBS = (X86_LIB, cache.ROOT / ".lake/packages/lnsym/.lake/build/lib/lean",
-                 cache.ROOT / ".lake/packages/compcertlean/compcert-port/.lake/build/lib/lean")
+                 cache.ROOT / ".lake/packages/compcertlean/compcert-port/.lake/build/lib/lean",
+                 cache.ROOT / ".lake/packages/edsl/.lake/build/lib/lean")
 RETURNING_CLAIMS = {
     "read_only": ("no RAM or MMIO writes by own steps; callee writes excluded", "ReadOnly"),
     "step_bounds": ("upper bound on own steps; each returning call counts once, callee steps excluded",
@@ -701,8 +702,8 @@ tiers = rp.tiers
 
 def replay(work, build, pack, lock, inventory, units, selectors=None):
     paths = {k: work / (k.replace("_", "-") + ".jsonl")
-             for k in [*PROPERTIES, *RETURNING, *PRIVATE, "reduced_stores", TEMPLATES, LOOPS,
-                       RETURNING_LOOPS, GOTOS]}
+             for k in [*PROPERTIES, *RETURNING, *PRIVATE, "reduced_stores", TEMPLATES,
+                       STEP_TEMPLATES, LOOPS, RETURNING_LOOPS, GOTOS]}
     totals = {k: Counter() for k in paths}
     assembly = Counter()
     with ExitStack() as stack, lock.open("a") as guard:

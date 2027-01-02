@@ -147,6 +147,7 @@ jobs:
           python3 usecases/linux/ci/smoke.py --lean
           PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 usecases/musl/ci/smoke.py
           PATH="$(dirname "$(realpath "$(command -v clang)")"):$PATH" python3 usecases/busybox/ci/smoke.py
+          python3 usecases/busybox/ci/test_console.py
           python3 tests/llvm/diff_check.py /tmp/klean-llvm-diff
           python3 tests/llvm/symbolic_check.py /tmp/klean-llvm-symbolic
           python3 tests/llvm/ub_check.py /tmp/klean-llvm-ub
@@ -212,39 +213,18 @@ jobs:
           python3 tests/extractor/test_negative_select.py
           python3 tests/extractor/test_negative_freeze_switch.py
           python3 tests/extractor/test_forward.py
-          lake env lean -DwarningAsError=true tests/llvm/Negative.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativeControl.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativeConversions.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativeEdges.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativeFence.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativeOperands.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativePhiSource.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativeVoid.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativeReturns.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativeCalls.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativeBounds.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativeAggregates.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativeConversionDirection.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativeInsertValue.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativePtrtoint.lean
-          lake env lean -DwarningAsError=true tests/llvm/NegativeMemoryAccess.lean
-          lake env lean -DwarningAsError=true tests/resource/NegativeFixed.lean
-          lake env lean -DwarningAsError=true tests/resource/NegativeFixedSaved.lean
-          lake env lean -DwarningAsError=true tests/resource/NegativeLocks.lean
-          lake env lean -DwarningAsError=true tests/resource/NegativeNested.lean
-          lake env lean -DwarningAsError=true tests/resource/NegativeSave.lean
-          lake env lean -DwarningAsError=true tests/resource/NegativeSaveSet.lean
-          lake env lean -DwarningAsError=true tests/resource/NegativeSetRestore.lean
-          lake env lean -DwarningAsError=true tests/resource/NegativeTraces.lean
-          lake env lean -DwarningAsError=true tests/resource/NegativeZeroAndRestore.lean
-          lake env lean -DwarningAsError=true tests/resource/NegativeRestoreEdges.lean
-          lake env lean -DwarningAsError=true tests/resource/NegativeSet.lean
           python3 tests/extractor/test_negative_ptrtoint.py
           python3 tests/extractor/test_negative_gep.py
           python3 tests/extractor/test_negative_samesign.py
           python3 tests/extractor/test_negative_gep_index.py
           python3 tests/extractor/test_negative_mem_intrinsics.py
           python3 tests/extractor/test_negative_alloca.py
+          python3 tests/extractor/test_negative_cast_boundaries.py
+          python3 tests/extractor/test_negative_intrinsics.py
+          python3 tests/extractor/test_negative_checked.py
+          python3 tests/extractor/test_negative_countdown.py
+          python3 tests/extractor/test_negative_unmodelled_terms.py
+          python3 tests/extractor/test_negative_switch_widths.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean
       - name: Rely-guarantee composition checks

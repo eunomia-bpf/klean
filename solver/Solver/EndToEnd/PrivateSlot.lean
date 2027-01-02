@@ -29,7 +29,7 @@ def operands : Instr → List Val
   | .gep _ base steps => base :: steps.map (·.value)
   | .load .. => []
   | .store _ _ value _ => [value]
-  | .alloca _ count => count.toList
+  | .alloca _ count _ => count.toList
   | .phi _ incoming => incoming.map Prod.fst
   | .call c =>
     match c.callee with

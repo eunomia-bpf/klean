@@ -28,6 +28,25 @@ verifiable history instead of accepting a skipped check.
 contain at least one parsed metric row and at least one recognized
 local commit citation, with a distinct diagnostic for each missing
 part, so an empty, citation-only, or table-only file cannot pass.
+For a canonical ledger (one located at ``docs/whole-kernel-scoreboard.md``
+in a tree with ``usecases/linux/SUBSYSTEM_REPORT.md``), it also
+requires exactly one recognized inductive SSA loop-bound provenance
+anchor and validates the companion report's supersession notice
+against the ledger's current inline-assembly totals. A non-canonical
+layout is a fixture: the anchor and supersession checks do not apply
+to it, and that exemption is stated in the diagnostic-free path
+rather than silently disabling the checks.
+
+The loop-bound counts live on two separate series: the comparable
+series (internal-body plus caller-only receipts) and the expanded
+series (all inductive receipts). A sentence attaching the expanded
+total to the word ``comparable`` (or the comparable total to
+``expanded``) is a series mixup and fails. Anchors and series labels
+are parsed from prose outside fenced code only; the supported forms
+are a number immediately followed by the label (with an optional
+``(NN.NN%)`` between), a label immediately followed by the number,
+and a number and label split across a line break. The series check
+is scoped to the ``Inductive SSA loop bounds`` section.
 
 Usage: python3 scripts/check_scoreboard.py [--json] [--check-git] [--require-git-ok] [--require-ledger] [path]
 Exit status is 0 when the scoreboard is consistent, 1 otherwise.
@@ -47,7 +66,11 @@ METRICS = ("Extracted", "LocallyCertified",
 
 LINK_RE = re.compile(r"\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
-FENCE_RE = re.compile(r"^\s*```")
+# Fenced code blocks (CommonMark): a run of 3+ backticks or tildes, up to
+# 3 leading spaces, optionally followed by an info string. A closer must
+# use the same character and a run at least as long as the opener, and
+# (for backticks) carry no info string.
+FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})(.*)$")
 # Abbreviated local commit ids only. 64-hex digests and 40-hex upstream
 # ids are deliberately excluded (see module docstring).
 SHA_RE = re.compile(r"`([0-9a-f]{7,12})`")
@@ -57,17 +80,65 @@ SHA_RE = re.compile(r"`([0-9a-f]{7,12})`")
 # claim, so edge scanning uses prose_lines().
 EDGE_RE = re.compile(r"`([0-9a-f]{7,12})`\s*(?:→|->)\s*`([0-9a-f]{7,12})`")
 NUMBER_RE = re.compile(r"^\d[\d,]*$")
+# Inductive SSA loop-bound provenance anchor, in the provenance table:
+# ``| Inductive SSA loop bounds | <sha> (PR #N) | <comparable> /
+# <denominator> combined comparable; <expanded> expanded |``. The
+# canonical ledger must carry exactly one such row; fixtures are
+# exempt (see check_loop_bound_series). Matching is on the joined
+# prose stream, so a row wrapped across lines still anchors.
+LOOP_ANCHOR_RE = re.compile(
+    r"Inductive SSA loop bounds.*?(\d[\d,]*)\s*/\s*(\d[\d,]*)\s+combined"
+    r"\s+comparable;\s*(\d[\d,]*)\s+expanded", re.IGNORECASE | re.DOTALL)
+# Series labels in prose, number-first or label-first, with an
+# optional percentage between number and label. The trailing
+# ``\b`` keeps "comparable" from matching "comparably"; the
+# label-first form requires the number to follow directly.
+SERIES_NUMBER_FIRST_RE = re.compile(
+    r"(\d[\d,]*)\s*(?:\([\d.]+%\))?\s*\*?\*?\s*(comparable|expanded)\b",
+    re.IGNORECASE)
+SERIES_LABEL_FIRST_RE = re.compile(
+    r"\b(comparable|expanded)\s+(?:total\s+)?(\d[\d,]*)\b", re.IGNORECASE)
+# Inline-assembly inventory row in the main metric table: the
+# remaining PrivAsmTCB count is Extracted minus LocallyCertified,
+# and the closed count is ClosedForProperty.
+INLINE_ASM_LABEL = "Canonical sequential effects"
+HISTORICAL_PRIV_ASM_TCB = 334
+HISTORICAL_INLINE_ASM_CLOSED = "10,732"
+
+
+def _fence_run(line):
+    """(char, length) if `line` is a fence delimiter, else None.
+
+    The info string is stripped; for a backtick fence it must be
+    space-free in the delimiter itself (a closing backtick fence may
+    not carry one -- enforced by the caller).
+    """
+    match = FENCE_OPEN_RE.match(line)
+    if not match:
+        return None
+    info = match.group(2).strip()
+    if match.group(1)[0] == "`" and "`" in info:
+        return None  # a backtick info string may not contain backticks
+    return match.group(1)[0], len(match.group(1)), info
 
 
 def prose_lines(text):
     """Yield (lineno, line) outside fenced code blocks."""
-    in_fence = False
+    fence = None  # (char, length) of the opening delimiter
     for lineno, line in enumerate(text.splitlines(), 1):
-        if FENCE_RE.match(line):
-            in_fence = not in_fence
-            continue
-        if not in_fence:
+        run = _fence_run(line)
+        if fence is None:
+            if run is not None:
+                fence = run[:2]
+                continue
             yield lineno, line
+            continue
+        # Inside a fence: only a matching closer ends it.
+        if run is not None and run[0] == fence[0] and run[1] >= fence[1] \
+                and not run[2]:
+            fence = None
+        # Fence lines and contents are never prose.
+        continue
 
 
 def github_slug(heading):
@@ -250,14 +321,30 @@ def check_git(path, shas):
         text = path.read_text(encoding="utf-8")
     except OSError:
         return "ok", []  # existence-only callers may pass a bare path
+    # Resolve each abbreviation to its full commit id once: distinct
+    # spellings of one commit (e.g. 7- vs 8-character prefixes) are the
+    # same identity, and git treats a commit as its own ancestor, so
+    # the strict-ancestor test below must compare identities first.
+    resolved = {}
+    for sha in known:
+        full = run("rev-parse", f"{sha}^{{commit}}")
+        if full.returncode == 0 and full.stdout.strip():
+            resolved[sha] = full.stdout.strip()
     bad = []
     for prerequisite, producer in find_edges(text):
         if prerequisite not in known or producer not in known:
             continue
-        if prerequisite == producer:
-            bad.append((prerequisite, producer))
-            continue
-        ancestor = run("merge-base", "--is-ancestor", prerequisite, producer)
+        if prerequisite in resolved and producer in resolved:
+            if resolved[prerequisite] == resolved[producer]:
+                bad.append((prerequisite, producer))
+                continue
+            ancestor = run("merge-base", "--is-ancestor",
+                           resolved[prerequisite], resolved[producer])
+        else:
+            if prerequisite == producer:
+                bad.append((prerequisite, producer))
+                continue
+            ancestor = run("merge-base", "--is-ancestor", prerequisite, producer)
         if ancestor.returncode != 0:
             bad.append((prerequisite, producer))
     if bad:
@@ -265,6 +352,182 @@ def check_git(path, shas):
             f"provenance edge: `{prereq}` is not a strict ancestor of "
             f"`{producer}` (claimed as a prerequisite)" for prereq, producer in bad]
     return "ok", []
+
+
+def _prose_text(text):
+    """Prose outside fenced code, joined with newlines (anchors may wrap)."""
+    return "\n".join(line for _lineno, line in prose_lines(text))
+
+
+def find_loop_anchor(text):
+    """The (comparable, denominator, expanded) pair from the anchor, or None.
+
+    Returns ``(match, (comparable, expanded))`` with the two totals as
+    strings, or ``None`` when no recognized anchor is present. A
+    fixture without a provenance table has no anchor to contradict,
+    so callers outside canonical-ledger mode treat that as passing.
+    """
+    match = LOOP_ANCHOR_RE.search(_prose_text(text))
+    if not match:
+        return None
+    return match, (match.group(1), match.group(3))
+
+
+def _series_mentions(prose):
+    """Yield ``(number, label, lineno)`` for every series-labelled number.
+
+    Number-first and label-first forms are both recognized, and a
+    number and label split across a line break still counts: the
+    joined prose stream is scanned with ``\\s+`` between tokens, and
+    the line number is the line on which the match starts.
+    """
+    lines = prose.splitlines()
+    offsets, pos = [], 0
+    for line in lines:
+        offsets.append(pos)
+        pos += len(line) + 1
+    mentions = []
+    for pattern, number_first in (
+            (SERIES_NUMBER_FIRST_RE, True), (SERIES_LABEL_FIRST_RE, False)):
+        for match in pattern.finditer(prose):
+            if number_first:
+                number, label = match.group(1), match.group(2)
+            else:
+                label, number = match.group(1), match.group(2)
+            lineno = next(
+                (i + 1 for i, start in enumerate(offsets)
+                 if start <= match.start() < (offsets[i + 1] if i + 1 < len(offsets) else len(prose))),
+                1)
+            mentions.append((number, label.lower(), lineno))
+    return mentions
+
+
+def check_loop_bound_series(text):
+    """Reject a comparable/expanded series mixup in loop-bound prose.
+
+    The provenance table anchors the current pair (for example
+    ``871 / 5,011 combined comparable; 1,219 expanded``). Every other
+    prose mention of one of those two totals must carry its own
+    series' label: labeling the expanded total ``comparable`` -- or
+    the comparable total ``expanded`` -- swaps the series while
+    keeping every individual number plausible. The check is scoped
+    to the ``Inductive SSA loop bounds`` section, and fenced code is
+    not prose. Without an anchored pair there is nothing to
+    contradict, so the check passes (canonical ledgers require the
+    anchor separately, in :func:`check_loop_bound_anchor`).
+    """
+    anchor = find_loop_anchor(text)
+    if not anchor:
+        return []
+    _match, (comparable_total, expanded_total) = anchor
+    if comparable_total.replace(",", "") == expanded_total.replace(",", ""):
+        return []
+    lines = list(prose_lines(text))
+    start = next(
+        (i for i, (_n, line) in enumerate(lines)
+         if line.lstrip().startswith("#### Inductive SSA loop bounds")), None)
+    if start is None:
+        return []
+    section = "\n".join(line for _n, line in lines[start:])
+    errors = []
+    for number, label, lineno in _series_mentions(section):
+        if number.replace(",", "") == expanded_total.replace(",", "") \
+                and label == "comparable":
+            errors.append(
+                f"line {lineno}: loop-bound series mixup: expanded total "
+                f"{number} labeled comparable (comparable total "
+                f"is {comparable_total})")
+        elif number.replace(",", "") == comparable_total.replace(",", "") \
+                and label == "expanded":
+            errors.append(
+                f"line {lineno}: loop-bound series mixup: comparable total "
+                f"{number} labeled expanded (expanded total "
+                f"is {expanded_total})")
+    return errors
+
+
+def check_loop_bound_anchor(text):
+    """Canonical ledgers require exactly one loop-bound provenance anchor.
+
+    A missing anchor previously passed silently, which let a ledger
+    lose its loop-bound provenance without failing. Duplicates are
+    ambiguous about which pair is current, so they fail too.
+    """
+    matches = list(LOOP_ANCHOR_RE.finditer(_prose_text(text)))
+    if not matches:
+        return ["no Inductive SSA loop bounds provenance anchor: canonical "
+                "ledger requires exactly one `| Inductive SSA loop bounds | "
+                "... | <comparable> / <denominator> combined comparable; "
+                "<expanded> expanded |` row"]
+    if len(matches) > 1:
+        return [f"{len(matches)} Inductive SSA loop bounds provenance "
+                "anchors: canonical ledger requires exactly one"]
+    return []
+
+
+def _inline_asm_current(text):
+    """(remaining PrivAsmTCB, closed) from the Canonical sequential effects row.
+
+    Remaining = Extracted - LocallyCertified; closed = ClosedForProperty.
+    Returns None when the row is absent or unparseable.
+    """
+    rows, _errors = check_rows(text)
+    for row in rows:
+        if INLINE_ASM_LABEL in row["label"]:
+            return (str(row["Extracted"] - row["LocallyCertified"]),
+                    f'{row["ClosedForProperty"]:,}')
+    return None
+
+
+def check_subsystem_consistency(path):
+    """Check SUBSYSTEM_REPORT.md's supersession notice against the ledger.
+
+    The companion report is a historical baseline: its 334
+    ``PrivAsmTCB`` / 10,732 closed totals are superseded by the
+    ledger's current inline-assembly row. When the report still
+    presents the historical totals, its prose must (a) name the
+    historical 334 / 10,732 pair, (b) mark it ``superseded``, and
+    (c) cite the ledger-derived current remaining/closed values, so
+    a wrong total, an unrelated use of ``superseded``, or a missing
+    notice fails. A report that already retired the historical
+    totals has nothing stale to mark. Canonical mode is detected
+    by layout: ``<root>/docs/whole-kernel-scoreboard.md`` beside
+    ``<root>/usecases/linux/SUBSYSTEM_REPORT.md``; a fixture in any
+    other layout is exempt from this check.
+    """
+    path = Path(path)
+    report_path = path.parent.parent / "usecases" / "linux" / "SUBSYSTEM_REPORT.md"
+    if path.parent.name != "docs" or not report_path.is_file():
+        return []  # non-canonical layout (fixture) or no companion report
+    try:
+        text = path.read_text(encoding="utf-8")
+        report = report_path.read_text(encoding="utf-8")
+    except OSError:
+        return [f"{report_path}: unreadable canonical companion report"]
+    if HISTORICAL_INLINE_ASM_CLOSED not in report:
+        return []  # historical totals already retired
+    current = _inline_asm_current(text)
+    if current is None:
+        return [f"{path}: no parseable `{INLINE_ASM_LABEL}` row to derive "
+                "current inline-assembly totals from"]
+    remaining, closed = current
+    prose = _prose_text(report)
+    errors = []
+    if str(HISTORICAL_PRIV_ASM_TCB) not in prose:
+        errors.append(f"{report_path}: presents the historical {HISTORICAL_INLINE_ASM_CLOSED} "
+                      "closed total without naming the historical "
+                      f"{HISTORICAL_PRIV_ASM_TCB} PrivAsmTCB count")
+    if "superseded" not in prose.lower():
+        errors.append(f"{report_path}: presents superseded inline-assembly totals "
+                      f"({HISTORICAL_PRIV_ASM_TCB} PrivAsmTCB / "
+                      f"{HISTORICAL_INLINE_ASM_CLOSED} closed) without marking "
+                      "them superseded")
+    elif remaining not in prose or closed not in prose:
+        errors.append(f"{report_path}: supersession notice must cite the "
+                      f"ledger's current {remaining} remaining PrivAsmTCB "
+                      f"and {closed} closed (derived from the "
+                      f"`{INLINE_ASM_LABEL}` row), not a stale or invented total")
+    return errors
 
 
 def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
@@ -285,7 +548,16 @@ def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
                 "git": {"checked": False, "status": "skipped", "shas": []}}
     rows, row_errors = check_rows(text)
     links, link_errors = check_links(path)
-    errors = row_errors + link_errors
+    errors = row_errors + link_errors + check_loop_bound_series(text)
+    if require_ledger:
+        errors += check_subsystem_consistency(path)
+        # The anchor is a canonical-ledger requirement: only enforce
+        # it for the canonical layout (docs/ beside usecases/linux/),
+        # the same layout gate check_subsystem_consistency uses.
+        # A fixture in any other layout is exempt, explicitly.
+        if Path(path).parent.name == "docs" \
+                and (Path(path).parent.parent / "usecases" / "linux").is_dir():
+            errors += check_loop_bound_anchor(text)
     git = {"checked": check_git_flag, "status": "skipped",
            "shas": find_shas(text)}
     if check_git_flag:

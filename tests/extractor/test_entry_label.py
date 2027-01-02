@@ -106,6 +106,45 @@ define void @calls(ptr %0) personality ptr null {
 """
 
 
+# Omitted fixed formals are unnamed SSA values numbered before local results.
+ANONYMOUS = """define i32 @anon(i32, i32) {
+entry:
+  %2 = sub i32 %0, %1
+  ret i32 %2
+}
+"""
+
+# The same function with the implicit parameter slots spelled out.
+EXPLICIT = """define i32 @anon(i32 %0, i32 %1) {
+entry:
+  %2 = sub i32 %0, %1
+  ret i32 %2
+}
+"""
+
+# Named and unnamed formals share one positional numbering sequence; the
+# variadic marker takes no slot.
+MIXED = """define i32 @mixed(ptr %p, i32, i64 %b, i32, ...) {
+entry:
+  %2 = sub i32 %0, %1
+  ret i32 %2
+}
+"""
+
+# Instructions share a line with their labels, with and without a space. The
+# last block label needs quoting and contains a colon.
+COMPACT = """define i32 @compact(ptr %p) {
+start: store i32 1, ptr %p
+  br label %next
+next:; a comment only
+  br label %"a:b"
+"a:b":switch i32 0, label %done [
+  ]
+done:ret i32 7
+}
+"""
+
+
 def parse(text):
     fn, = K.parse_ll(text)
     return fn
@@ -120,6 +159,38 @@ class EntryLabelTest(unittest.TestCase):
         self.assertEqual([l for l, _ in parse(UNLABELLED)["blocks"]],
                          ["entry", "entry.2", "entry.1", "join"])
 
+    def test_omitted_formals_take_numbered_slots(self):
+        anon, explicit = parse(ANONYMOUS), parse(EXPLICIT)
+        self.assertEqual((anon["ptypes"], anon["pnames"]), (["i32", "i32"], ["%0", "%1"]))
+        self.assertEqual(anon["pnames"], explicit["pnames"])
+        self.assertIsNone(anon["entry_slot"])
+        self.assertEqual(K.canon_fn(anon), K.canon_fn(explicit))
+        self.assertIn('(Val.reg "0") (Val.reg "1")', K.emit_block(anon["blocks"][0], anon))
+
+    def test_named_and_unnamed_formals_share_slot_order(self):
+        fn = parse(MIXED)
+        self.assertEqual(fn["pnames"], ["%p", "%0", "%b", "%1", ""])
+        self.assertEqual(fn["ptypes"], ["ptr", "i32", "i64", "i32", "."])
+        self.assertIsNone(fn["entry_slot"])
+        emitted = StringIO()
+        K.emit_lean_fn(emitted, fn)
+        self.assertIn('params := [("p", Ty.ptr), ("0", (Ty.i 32)), '
+                      '("b", (Ty.i 64)), ("1", (Ty.i 32)), ("", Ty.ptr)]',
+                      emitted.getvalue())
+        out = StringIO()
+        out.write("import Solver.Llvm.Effect\nopen Klean.Llvm\n")
+        out.write(emitted.getvalue().partition("\ndef asmSites_")[0] + "\n")
+        out.write("#guard runEntry fn_mixed 8 [0, 9, 0, 2, 0] == some 7\n")
+        out.write("#guard (Effect.runLocal fn_mixed 8 "
+                  "(entryState fn_mixed [0, 9, 0, 2, 0] { mem := Mem.empty }))"
+                  ".bind Scalar.concrete == some 7\n")
+        with tempfile.TemporaryDirectory() as work:
+            source = Path(work) / "Mixed.lean"
+            source.write_text(out.getvalue())
+            run = subprocess.run(["lake", "env", "lean", "-j1", str(source)], cwd=ROOT,
+                                 capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_implicit_blocks_take_llvm_numbers(self):
         for text, labels in ((IMPLICIT, ["entry", "left", "0"]),
                              (NUMBERED, ["entry", "4", "5", "6"]),
@@ -127,9 +198,19 @@ class EntryLabelTest(unittest.TestCase):
                              (CALLS, ["entry", "5", "6"])):
             self.assertEqual([label for label, _ in parse(text)["blocks"]], labels)
 
+    def test_instructions_after_labels_are_kept(self):
+        split = COMPACT
+        for label in ("start:", "next:", '"a:b":', "done:"):
+            split = split.replace("\n" + label, "\n" + label + "\n ")
+        fn = parse(COMPACT)
+        self.assertEqual(fn["blocks"], parse(split)["blocks"])
+        self.assertEqual([[i["op"] for i in body] for _, body in fn["blocks"]],
+                         [["store", "br"], ["br"], ["switch"], ["ret"]])
+
     @unittest.skipUnless(shutil.which("llvm-as"), "llvm-as not installed")
     def test_fixtures_are_valid_llvm(self):
-        for name, text in dict(FIXTURES, jump=JUMP, calls=CALLS).items():
+        for name, text in dict(FIXTURES, jump=JUMP, calls=CALLS,
+                               compact=COMPACT).items():
             run = subprocess.run(["llvm-as", "-o", "/dev/null"], input=text,
                                  capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, f"{name}: {run.stderr}")

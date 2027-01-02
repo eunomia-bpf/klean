@@ -2,8 +2,8 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `69c2a8df` (PR #1727, the current
-`origin/main` HEAD), superseding the `d970dd5b` (PR #1441)
+This scoreboard is consolidated at `e2822409` (merge of PR #1733, the
+current `origin/main` HEAD), superseding the `d970dd5b` (PR #1441)
 consolidation below. No headline count in this refresh was
 re-measured: every updated row reconciles against the exact merged
 commit cited in its section, and the remaining rows retain their
@@ -31,7 +31,8 @@ pins for out-of-range args, globals and unit operands
 (`bebbd6e3`, PR #1680) and negative soundness pins for descending
 loops and height bounds (`7c025ad9`, PR #1688) and resource-summary
 and cache lookups keyed by LLVM symbol identity (`69c2a8df`,
-PR #1727). Of these only
+PR #1727) and a scoreboard provenance refresh (`ae40d79c`, PR #1733).
+Of these only
 `aee449b2` changes a count cited here: the inline-assembly
 inventory it moves (21,820 / 17,086 / 14,278, 249 remaining) is
 the row refreshed below. The header revision cited before the
@@ -116,9 +117,9 @@ below, which record the producing replays.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `69c2a8df`
-(PR #1727) as the provenance index, superseding the `d970dd5b`
-(PR #1441) index it replaces. Every updated row cites the exact
+This refresh consolidates `origin/main` at revision `e2822409`
+(merge of PR #1733) as the provenance index, superseding the
+`d970dd5b` (PR #1441) index it replaces. Every updated row cites the exact
 merged commit that produced it; the remaining rows retain their
 earlier property-specific measurements and are not re-measured here.
 Every abbreviated commit id cited in this file resolves in git history.
@@ -140,7 +141,7 @@ python3 scripts/check_scoreboard.py --check-git --require-git-ok
 | Inductive SSA loop bounds | `65fcca87` (PR #1489) | 871 / 5,011 combined comparable; 1,219 expanded |
 | Universal SSA-to-binary translation validation | `d116b91b` (PR #1499) | 1,263 strict / 1,351 body universal proofs |
 | 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions |
-| Current `origin/main` HEAD (inline assembly updated at `aee449b2`; no other count changed since `5602f72f`) | `69c2a8df` (PR #1727) | Resource-summary and cache lookups keyed by LLVM symbol identity; no scoreboard count re-measured since `aee449b2` (PR #1705) |
+| Current `origin/main` HEAD (inline assembly updated at `aee449b2`; no other count changed since `5602f72f`) | `e2822409` (merge of PR #1733) | Scoreboard provenance refresh (`ae40d79c`, PR #1733) advancing the index to `69c2a8df` (PR #1727); no scoreboard count re-measured since `aee449b2` (PR #1705) |
 | Architecture consolidation | `3ffd0eb8` (PR #1466) | `EndToEnd/*.lean` 26, `Linked*.lean` 22 |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
 | Console replay: RAM-coherent user stores | `3949025c` (PR #1340) | Linux 7.4 `do_syscall_64` fast-path replay |

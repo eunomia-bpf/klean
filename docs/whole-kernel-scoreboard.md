@@ -2,20 +2,24 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `e9e15772`. Two connected BusyBox
+This scoreboard is consolidated at `3e78ab08`. Two connected BusyBox
 executions now close through all four layers. The asynchronous TTY path
 remains open. The [30-hour results](#provenance-refresh) distinguish
 the six milestone replays from the source-line audit after #1767.
 Only the audit was measured again at this snapshot. Each property below
 cites its producing revision. Other rows retain their historical scope.
-The six commits after `31be82b9` are a `checkedWalk` fixture fix
-(`aaa02be0`, #1853), a scoreboard witness-table scoping edit
-(`10a2384e`), the `31be82b9` consolidation (`77ea5eca`, #1871), an
-asm-template classification fix (`6c3d1e60`, #1833) and its merge
-(`1b02a3d2`, #1874), and `e9e15772` (#1620), which binds the
-null-write handoff to named ELF targets, executes the final call and
-moves the closed-replay step and test counts and the
-[#1015 audit table](#comparable-source-lines-for-1015).
+The eleven commits after `e9e15772` are negative-soundness tests for
+vector lanes, terminator dispatch, pointer comparisons, aggregate
+arity and the cyclic step-bound search (`52d34749`, `4b44167b`,
+`5ef47863`, `aa384a55`, `af715e79`) with their CI wiring
+(`807b40e1`, merged by `c594de13`), validation of the #1015 audit
+table against its pinned snapshot (`c68ff8d8`, #1889), the
+`e9e15772` consolidation (`24e4d160`, #1885), a negative-soundness
+test for alloca countBits masking (`fd34f85e`, #1891), and
+`3e78ab08` (#1839), which verifies data writes from linked direct
+call continuations, adds the 48,056 / 1,300 row and moves the
+[#1015 audit table](#comparable-source-lines-for-1015). The other
+commits move no count cited here.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -85,21 +89,22 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `e9e15772`.
-The first six rows report merged proofs. The last row identifies the audit
+This refresh consolidates `origin/main` at revision `3e78ab08`.
+The first seven rows report merged proofs. The last row identifies the audit
 snapshot. Check citations, ancestry and coverage with
 `python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger`.
 
 | Refreshed area | Producing commit | Result |
 | --- | --- | --- |
 | [BusyBox writes and exit](#four-layer-busybox-replays) | `e9e15772` (#1620) | 1 → 2 closed executions, 1,053 and 1,494 steps |
+| [Writes from direct call continuations](#writes-from-direct-call-continuations) | `3e78ab08` (#1839) | 1,300 / 48,056 direct call sites, 2,371 writes |
 | [Universal translation](#universal-ssa-to-binary-translation-validation) | `a74402b6` (#1747) | 1,953 strict and 2,165 body proofs |
 | Inductive SSA loop bounds | `66962af2` (#1762) | 1,408 / 5,011 combined comparable; 2,347 expanded |
 | [Guarded SSA preemption](#guarded-ssa-preemption) | `324db143` (#1750) | 352 / 645 returns (54.57%) |
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `846cd34c` (#1685) | 22 well-founded SCCs, 347 / 2,835 resolved sites |
 | [Linked inline assembly](#linked-inline-assembly) | `aee449b2` (#1705) | 21,820 local, 17,086 conditional, 14,278 closed |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
-| Current `origin/main` HEAD | `e9e15772` | #1620 named-target null-write handoff, #1818 Negative-suite CI wiring, #1810 straight-template tightening, #1015 audit after #1767, 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `3e78ab08` | #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -334,19 +339,19 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `e9e15772` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce later with `--head e9e15772`.
+at `3e78ab08` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce later with `--head 3e78ab08`.
 
-| Scope at `e9e15772` | Files | Physical lines | Delta | Reduction |
+| Scope at `3e78ab08` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
-| Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,624 | +48 | −0.329308% |
-| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,441 | +2,284 | −28.000490% |
-| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 12,506 | +2,577 | −25.954275% |
-| Original eight with hosts, Lean | 11 → 8 | 2,709 → 2,942 | +233 | −8.600960% |
-| Original eight with hosts and Python | 12 → 9 | 3,365 → 3,589 | +224 | −6.656761% |
-| Solver Lean | 417 → 277 | 94,199 → 89,448 | −4,751 | 5.043578% |
+| Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,733 | +157 | −1.077113% |
+| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,550 | +2,393 | −29.336766% |
+| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 12,736 | +2,807 | −28.270722% |
+| Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,063 | +354 | −13.067553% |
+| Original eight with hosts and Python | 12 → 9 | 3,365 → 3,819 | +454 | −13.491828% |
+| Solver Lean | 417 → 277 | 94,199 → 89,558 | −4,641 | 4.926804% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 277 | 70,651 → 89,448 | +18,797 | −26.605427% |
+| Solver Lean excluding eDieSeL | 295 → 277 | 70,651 → 89,558 | +18,907 | −26.761122% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,122 lines. The totals

@@ -1195,6 +1195,7 @@ run_meta do
     ``Klean.Llvm.Symbolic.Store.masked_lt,
     ``Klean.Llvm.Symbolic.Store.publish,
     ``Klean.Llvm.evalVal_of_cval,
+    ``Klean.Llvm.ptrtoint_tagged,
     ``Klean.Llvm.evalBinop_of_instrSafe,
     ``Klean.Llvm.applyInstr_binop_safe,
     ``Klean.Llvm.Symbolic.Separation.writeLE_outside,

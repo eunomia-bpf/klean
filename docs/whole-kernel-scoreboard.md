@@ -2,10 +2,14 @@
 
 ## Property-relative coverage
 
-The 2027-01-01 UTC inline assembly measurement uses `bc8d092b` on
+The 2027-01-01 UTC inline assembly measurement uses `029c18f` on
 `0dfffe31`, Clang 19.1.7 and Lean 4.35.0. Fresh extraction reproduced
 the ordered site and LLVM digests of the minimal bootable build below.
 The other rows retain their earlier property-specific measurements.
+The header revision cited before this refresh, bc8d092b, does not
+resolve in this repository's history; `029c18f` is the commit that
+set this measurement and the 428-site row. `0dfffe31` resolves and is
+an ancestor of `029c18f`.
 
 Each row counts a separate property. A function can occur
 in several rows. All five SSA rows count proofs about the emitted
@@ -65,6 +69,57 @@ inline assembly inventories.
   of one machine, with residual assumptions in its premises.
 - **ClosedForProperty** requires transitive implementation, hardware and
   artifact obligations to be settled for the named property.
+
+### Provenance refresh
+
+The rows above are property-relative measurements frozen at the commits
+cited in their sections, not a single re-run of `origin/main`. Later
+commits added rows and strengthened individual checks without
+re-measuring the frozen rows, so the counts 32, 297, 68 and 428 below
+are retained as those measurements. Every abbreviated commit id cited
+in this file resolves in git history:
+
+```sh
+python3 scripts/check_scoreboard.py --check-git
+```
+
+The two loop populations recorded in
+[`tests/summary/README.md`](../tests/summary/README.md) are disjoint and
+must not be summed into the 96 ranked-loop proposals above. `Internal`
+counts functions whose loop body is bounded directly; `Direct callers`
+counts caller-only proofs that bound the caller while paying one step
+for each call and no step inside a callee:
+
+| Snapshot | Internal-body | Caller-only (direct callers) | All inductive |
+| --- | ---: | ---: | ---: |
+| musl 1.2.5 | 15 | 27 | 42 |
+| BusyBox 1.37.0 | 4 | 2 | 6 |
+| Linux 7.4 | 107 | 287 | 394 |
+| Total | 126 | 316 | 442 |
+
+The Linux internal count rose from 96 to 107 with nested-loop ranking;
+11 of the 31 nested proofs are internal and 20 are direct callers.
+
+The linked preemption counter proof has eight Iris and MoverLogic
+witness paths, checked by `tests/resource/preempt_deps.lean` (proof
+bodies only, no types, imports or axiom-audit registrations). Both
+roots reach the four targets through `CounterTransfer.transfer`:
+
+| Root | Target | Witness path (from `CounterTransfer.transfer`) |
+| --- | --- | --- |
+| `LinkedCounter.closed` | `Iris.BI.sep_mono_left` | `FlowOwnership.verified` → `UPred.ownM_update_frame` → `Iris.BI.sep_mono_left` |
+| `LinkedCounter.closed` | `UPred.bupd_ownM_update` | `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
+| `LinkedCounter.closed` | `MoverLogic.thread_effect_reducible` | `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
+| `LinkedCounter.closed` | `MoverLogic.right_commute_state` | `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
+| `LinkedCounter.Fast.replay` | `Iris.BI.sep_mono_left` | `Fast.closed` → `CounterTransfer.routed` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `Iris.BI.sep_mono_left` |
+| `LinkedCounter.Fast.replay` | `UPred.bupd_ownM_update` | `Fast.closed` → `CounterTransfer.routed` → `FlowOwnership.verified` → `UPred.ownM_update_frame` → `UPred.bupd_ownM_update` |
+| `LinkedCounter.Fast.replay` | `MoverLogic.thread_effect_reducible` | `Fast.closed` → `CounterTransfer.routed` → `CounterTransfer.reducible` → `MoverLogic.thread_effect_reducible` |
+| `LinkedCounter.Fast.replay` | `MoverLogic.right_commute_state` | `Fast.closed` → `CounterTransfer.routed` → `CounterTransfer.moves` → `MoverLogic.right_commute_state` |
+
+No SSA-to-binary translation-validation population is measured on
+`origin/main`. Issue #1020 is open: `Solver/Isa/JitRefinement.lean`
+provides only the PC-indexed refinement shape, with no sweep count.
+No 633-function population exists to reconcile; do not cite one.
 
 ### Linked executable memory preservation
 
@@ -720,6 +775,11 @@ All 96 use linear ranking. A bound can be as large as the counter's word
 range and says nothing about successful return. Loops in functions that
 make calls are excluded. The replay did not repeat the inventory identity
 check of the full sweep, so the table above keeps its earlier measurement.
+A later nested-loop replay in
+[`tests/summary/README.md`](../tests/summary/README.md) raises the
+Linux internal-body count to 107 and records 287 separate caller-only
+proofs for functions that make direct calls; the 96 above is the
+pre-nested internal count of this replay.
 
 ### Write exclusion across read-only inline assembly
 

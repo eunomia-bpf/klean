@@ -10,7 +10,6 @@ from hashlib import sha256
 from functools import cached_property
 from io import StringIO
 import json
-import re
 from pathlib import Path
 
 import cache
@@ -91,9 +90,64 @@ class Span:
 
 
 WORD = Span()
+
 # Both zero-count intrinsics can produce poison on zero.
-ZERO_COUNT = re.compile(r"llvm\.(ctlz|cttz)\.i([1-9]\d*)")
-TOTAL_INTRINSIC = re.compile(r"llvm\.(fsh[lr]|[us]m(?:in|ax)|[us](?:add|sub)\.sat|ctpop|bitreverse|bswap)\.i([1-9]\d*)")
+_ZERO_COUNT = ("ctlz", "cttz")
+_TOTAL_INTRINSIC = ("fshl", "fshr", "umin", "umax", "smin", "smax",
+                    "uadd.sat", "usub.sat", "sadd.sat", "ssub.sat",
+                    "ctpop", "bitreverse", "bswap")
+
+
+def _digits(text):
+    return bool(text) and all("0" <= c <= "9" for c in text)
+
+
+def _intrinsic(name, stems):
+    """Parse `llvm.<stem>.i<width>`; return (stem, width) or None."""
+    if not name or not name.startswith("llvm."):
+        return None
+    stem, dot, width = name[len("llvm."):].rpartition(".i")
+    if not dot or stem not in stems or not _digits(width) or width.startswith("0"):
+        return None
+    return stem, int(width)
+
+
+def zero_count(name):
+    return _intrinsic(name, _ZERO_COUNT)
+
+
+def total_intrinsic(name):
+    return _intrinsic(name, _TOTAL_INTRINSIC)
+
+
+class _IntrinsicMatch:
+    """Fullmatch-compatible view of a parsed intrinsic name."""
+
+    def __init__(self, parsed):
+        self._parsed = parsed
+
+    def __getitem__(self, index):
+        stem, width = self._parsed
+        return stem if index == 1 else str(width)
+
+    def __bool__(self):
+        return True
+
+
+class _IntrinsicPattern:
+    """Drop-in replacement for the former compiled intrinsic patterns."""
+
+    def __init__(self, stems):
+        self._stems = stems
+
+    def fullmatch(self, name):
+        parsed = _intrinsic(name or "", self._stems)
+        return _IntrinsicMatch(parsed) if parsed else None
+
+
+# Kept for callers outside solver/flow that still use the old pattern names.
+ZERO_COUNT = _IntrinsicPattern(_ZERO_COUNT)
+TOTAL_INTRINSIC = _IntrinsicPattern(_TOTAL_INTRINSIC)
 SCALAR = {"add", "sub", "mul", "and", "or", "xor", "shl", "ashr", "lshr",
           "udiv", "sdiv", "urem", "srem"}
 SUPPORTED = SCALAR | {"phi", "icmp", "zext", "sext", "trunc", "freeze",
@@ -280,36 +334,39 @@ def evaluate(ins, env, snapshot, pred, slot, calls):
         name = ins["callee"]
         if name in calls:
             return calls[name].clip(64)
-        zeros = ZERO_COUNT.fullmatch(name or "")
+        zeros = zero_count(name or "")
         if zeros:
             args = ins["args"]
             if len(args) != 2 or args[1] not in ("true", "false", "1", "0"):
                 return None
-            width = int(zeros[2])
+            stem, width = zeros
             value = read(env, args[0], width)
             if value is None:
                 return None
             s = value.clip(width)
             if args[1] in ("true", "1") and s.lo == 0:
                 return None
-            if zeros[1] == "ctlz":
+            if stem == "ctlz":
                 return Span(width - s.hi.bit_length(), width - s.lo.bit_length())
             # Only the lower endpoint can have the whole varying suffix clear.
             n = (s.lo & -s.lo).bit_length() - 1 if s.lo else width
             if s.lo == s.hi:
                 return Span(n, n)
             return Span(0, max(n, (s.lo ^ s.hi).bit_length() - 1))
-        intrinsic = TOTAL_INTRINSIC.fullmatch(name or "")
+        intrinsic = total_intrinsic(name or "")
         if intrinsic:
-            width = int(intrinsic[2])
-            if intrinsic[1] in ("fshl", "fshr"):
+            # Branches below use intrinsic[1] for the stem and `width` for
+            # the width, mirroring the former match-group order.
+            stem, width = intrinsic
+            intrinsic = (width, stem)
+            if stem in ("fshl", "fshr"):
                 if len(ins["args"]) != 3:
                     return None
                 hi, lo, count = (read(env, arg, width) for arg in ins["args"])
                 if hi is None or lo is None or count is None:
                     return None
                 hi, lo, count = hi.clip(width), lo.clip(width), count.clip(width)
-                left = intrinsic[1] == "fshl"
+                left = stem == "fshl"
                 va, vb = hi.varying_bits(), lo.varying_bits()
                 must = ((hi.lo & ~va) << width) | (lo.lo & ~vb)
                 may = ((hi.lo | va) << width) | (lo.lo | vb)
@@ -581,11 +638,36 @@ def guard_bounds(test, selector, env):
     return (reg, low, high) if pred[1:] in ("lt", "le") else (reg, high, low)
 
 
+def _is_value_name(text):
+    return bool(text) and all(c.isalnum() or c in "_.$-" for c in text[1:])
+
+
+def _store_value(ins):
+    """Parse `store [volatile] <ty> <value>, ptr ...`; return the value."""
+    fields = ins["raw"].split(" ")
+    if not fields or fields[0] != "store":
+        return None
+    pos = 1
+    if pos < len(fields) and fields[pos] == "volatile":
+        pos += 1
+    if pos + 2 >= len(fields) or not (fields[pos] == "ptr" or (
+            len(fields[pos]) > 1 and fields[pos][0] == "i" and fields[pos][1] != "0"
+            and _digits(fields[pos][1:]))):
+        return None
+    token = fields[pos + 1]
+    if not token.endswith(",") or fields[pos + 2] != "ptr":
+        return None
+    value = token[:-1]
+    if len(value) < 2 or value[0] not in "%@-" or not _is_value_name(value):
+        return None
+    return value
+
+
 def store_value(ins):
     """Accept only scalar operands that survive lowering to an actual store."""
-    match = re.fullmatch(r"store (?:volatile )?(?:i[1-9]\d*|ptr) ([-%@\w.$]+), ptr .*", ins["raw"])
-    if match and "Val.undef" not in extract.emit_insn(ins):
-        return match[1]
+    value = _store_value(ins)
+    if value is not None and "Val.undef" not in extract.emit_insn(ins):
+        return value
     return ""
 
 
@@ -656,8 +738,8 @@ def live_inputs(blocks, *, stores=False):
         for ins in body:
             uses = [ins.get(k) for k in ("lhs", "rhs", "v", "base", "cond")]
             if ins["op"] == "call" and ("checked" in ins or
-                                        TOTAL_INTRINSIC.fullmatch(ins["callee"] or "") or
-                                        ZERO_COUNT.fullmatch(ins["callee"] or "")):
+                                        total_intrinsic(ins["callee"] or "") or
+                                        zero_count(ins["callee"] or "")):
                 uses.extend(ins["args"])
             if stores and ins["op"] == "store":
                 uses.append(store_value(ins))
@@ -889,7 +971,9 @@ def byte_loops(fn):
         kind = signature.get(ins.get("callee"))
         return (kind and ins["arg_tys"] == ["ptr", kind, "i64", "i1"]
                 and ins["args"][-1] == "false" and not ins.get("bundles")
-                and all(re.fullmatch(r"[%@][-\w.$]+|-?\d+", v) for v in ins["args"][:3]))
+                and all((len(v) >= 2 and v[0] in "%@" and _is_value_name(v)) or
+                        (v.startswith("-") and _digits(v[1:])) or _digits(v)
+                        for v in ins["args"][:3]))
 
     stem = "byte."
     text = str(fn["blocks"]) + str(fn["pnames"])
@@ -994,7 +1078,8 @@ def inventory(files):
         units[str(path)] = sha256(data).hexdigest()
         text = data.decode()
         parsed = list(extract.iter_functions(text))
-        returns_twice = re.search(r"\breturns_twice\b", text) is not None
+        returns_twice = any(w == "returns_twice" for w in
+                            text.replace(",", " ").replace("(", " ").replace(")", " ").split())
         rows.extend(scc_summary.scan_functions(str(path), text, parsed, set(), {}))
         for fn in parsed:
             fn["file"] = str(path)

@@ -5,7 +5,6 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 
@@ -20,11 +19,109 @@ import linked_array
 import translated
 
 
+def _digits(text):
+    return bool(text) and all("0" <= c <= "9" for c in text)
+
+
+def _asm_write(text):
+    """`(lock )?(xadd|cmpxchg|xchg|inc|dec|add|sub|or|and|xor|mov)[blwq] <operand>`."""
+    if text.startswith("lock "):
+        text = text[5:]
+    if not text:
+        return False
+    op, _, operand = text.partition(" ")
+    if not operand or ";" in operand or "\\" in operand:
+        return False
+    for stem in ("xadd", "cmpxchg", "xchg", "inc", "dec", "add", "sub", "or", "and", "xor", "mov"):
+        if op.startswith(stem) and op[len(stem):] in ("", "b", "l", "w", "q"):
+            return True
+    return False
+
+
+def _asm_readonly(text):
+    """`(btq|tzcnt|bsrq) <operand>` or the `cmp $1,$2; sbb $0,$0` idiom."""
+    if text == "cmp $1,$2; sbb $0,$0":
+        return True
+    op, _, operand = text.partition(" ")
+    return op in ("btq", "tzcnt", "bsrq") and bool(operand) and ";" not in operand and "\\" not in operand
+
+
+def _register_op(op):
+    """`(mov|inc|dec|add|sub|or|and|xor|neg|not)[bwlq]?`; return the stem."""
+    for stem in ("mov", "inc", "dec", "add", "sub", "or", "and", "xor", "neg", "not"):
+        if op.startswith(stem) and op[len(stem):] in ("", "b", "w", "l", "q"):
+            return stem
+    return None
+
+
+def _last_operand(text):
+    """Last comma-separated operand, ignoring commas inside parentheses."""
+    depth, last = 0, 0
+    for pos, ch in enumerate(text):
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+        elif ch == "," and depth == 0:
+            last = pos + 1
+    return text[last:].strip()
+
+
+def _hex_immediates(text):
+    """`$<hex>` immediates (optional `-`); yield the `0x...` value with sign."""
+    found, pos = [], 0
+    while pos < len(text):
+        if text[pos] == "$" and pos + 1 < len(text) and (
+                text[pos + 1:pos + 3] == "0x" or
+                (text[pos + 1] == "-" and text[pos + 2:pos + 4] == "0x")):
+            start = pos + 2 if text[pos + 1] == "-" else pos + 1
+            i = start + 2
+            while i < len(text) and (text[i].isdigit() or "a" <= text[i] <= "f"):
+                i += 1
+            if i > start + 2:
+                found.append(text[pos + 1:i])
+                pos = i
+                continue
+        pos += 1
+    return found
+
+
+def _indexed(text):
+    """`<hex>(<base>)` pairs; yield (hex digits with sign, base)."""
+    found, pos = [], 0
+    while pos < len(text):
+        if (text[pos:pos + 2] == "0x" or
+                (text[pos] == "-" and text[pos + 1:pos + 3] == "0x")):
+            start = pos + 1
+            i = start + 2
+            while i < len(text) and (text[i].isdigit() or "a" <= text[i] <= "f"):
+                i += 1
+            if i > start + 2 and i < len(text) and text[i] == "(":
+                end = text.find(")", i)
+                if end > i:
+                    found.append((text[pos:i], text[i + 1:end]))
+                    pos = end + 1
+                    continue
+        pos += 1
+    return found
+
+
+def _quiet_gs(s):
+    """`mov[lq] %gs:($1|${1:a}), $0` inline-asm text."""
+    text = s["text"]
+    if not text.startswith("mov"):
+        return False
+    pos = 3
+    if text[pos:pos + 1] not in ("l", "q"):
+        return False
+    return text[pos + 2:] in ("%gs:$1, $0", "%gs:${1:a}, $0")
+
+
 def quiet(ins):
     if "site" in ins:
         s = ins["site"]
         return (is_barrier(ins) or
-                (re.fullmatch(r"mov[lq] %gs:(?:\$1|\$\{1:a\}), \$0", s["text"])
+                (_quiet_gs(s)
                  and s["constraints"].startswith(("=r,*m,", "=r,i,")) and not s["flags"]))
     if ins["op"] == "call":
         return ins["callee"] == "llvm.assume" or (ins["callee"] or "").startswith(
@@ -267,10 +364,10 @@ def route(fn, row, obj, key, events, stores, spills=0, profile=None):
                 continue
             elif "site" in ins:
                 text = ins["site"]["text"].strip()
-                if re.fullmatch(r"(?:lock +)?(?:xadd|cmpxchg|xchg|inc|dec|add|sub|or|and|xor|mov)[blwq] [^;\\]+", text):
+                if _asm_write(text):
                     writes += 1
                     continue
-                if re.fullmatch(r"(?:btq|tzcnt|bsrq) [^;\\]+|cmp \$1,\$2; sbb \$0,\$0", text):
+                if _asm_readonly(text):
                     continue
                 break
             elif op == "call" and (callee := ins["callee"]):
@@ -466,12 +563,12 @@ def match_trace(table, fn, symbols, pcs, slot, spills=None):
             events.append(INVERSE[op] if pcs[i + 1] == pc + len(raw) else op)
         elif op in ("lock", "xchg", "cmpxchg", "xadd"):
             stores += 1
-        elif re.fullmatch(r"(mov|inc|dec|add|sub|or|and|xor|neg|not)[bwlq]?", op):
+        elif (parsed := _register_op(op)) is not None:
             # AT&T destination, ignoring commas within a scaled index.
-            dst = re.split(r",(?![^()]*\))", words[1])[-1]
+            dst = _last_operand(words[1])
             if not dst.startswith("%") or ":" in dst:
                 stores += 1
-                if spills is not None and op.startswith("mov") and dst.endswith("(%rsp)"):
+                if spills is not None and parsed.startswith("mov") and dst.endswith("(%rsp)"):
                     spills.append(pc)
     if len(cuts) == 2 and not stack and cuts[1] + 2 < len(pcs):
         return cuts, events, stores, callees
@@ -508,12 +605,12 @@ def samples(table, pcs):
     for pc in pcs:
         raw, words = table[pc]
         text = " ".join(words).split("#")[0]
-        for value in re.findall(r"\$(-?0x[\da-f]+)", text):
+        for value in _hex_immediates(text):
             imm = int(value, 16)
             values.update({imm & mask, -imm & mask})
             if words[0].startswith("mov") and imm and (imm & mask) > 0xffffffff:
                 roots.add(imm & mask)
-        for value, base in re.findall(r"(-?0x[\da-f]+)\(([^)]*)\)", text):
+        for value, base in _indexed(text):
             off = int(value, 16)
             if base == "%rip":
                 if "%gs:" not in text:

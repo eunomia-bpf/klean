@@ -37,26 +37,98 @@ import argparse
 from collections import Counter
 import json
 from pathlib import Path
-import re
 import sys
 
 import forward
+import reduced_product
 import scc_summary as graph
 from cache import MEMORY_MIB, run_lean, shards
 from summary import extract
 
 PROPERTY = "LinkedReturn"
-INTEGER = re.compile(r"i([1-9]|[1-5][0-9]|6[0-4])")
-VALUE = re.compile(rf"%{extract.SYMBOL}|-?\d+|true|false|null")
-REPLACEABLE = re.compile(r"\b(?:weak|weak_odr|linkonce|linkonce_odr|available_externally|common|extern_weak)\b")
-LOCAL = re.compile(r"\b(?:internal|private)\b")
-ALIAS = re.compile(rf"^@({extract.SYMBOL}) = [^\n]*?\b(?:alias|ifunc)\b", re.M)
 MAX_PATHS = 1024
 BINARY = ("add", "sub", "mul", "and", "or", "xor", "shl", "lshr", "ashr", "udiv", "urem")
 
+_REPLACEABLE = ("weak", "weak_odr", "linkonce", "linkonce_odr",
+                "available_externally", "common", "extern_weak")
+_LOCAL_WORDS = ("internal", "private")
+
+
+def _digits(text):
+    return bool(text) and all("0" <= c <= "9" for c in text)
+
+
+def _word_at(text, pos):
+    """Parse a word (alphanumeric/underscore) at pos; return (word, end)."""
+    i = pos
+    while i < len(text) and (text[i].isalnum() or text[i] == "_"):
+        i += 1
+    return (text[pos:i], i) if i > pos else None
+
+
+def _has_word(text, words):
+    """True when any of words occurs as a word in text."""
+    pos = 0
+    while pos < len(text):
+        parsed = _word_at(text, pos)
+        if parsed:
+            if parsed[0] in words:
+                return True
+            pos = parsed[1]
+        else:
+            pos += 1
+    return False
+
+
+def _symbol(text, pos):
+    """Parse one LLVM symbol at pos: a quoted name or a bare name."""
+    if pos >= len(text):
+        return None
+    if text[pos] == '"':
+        out, i = [], pos + 1
+        while i < len(text):
+            if text[i] == "\\" and i + 1 < len(text):
+                out.append(text[i:i + 2])
+                i += 2
+            elif text[i] == '"':
+                return "".join(out), i + 1
+            else:
+                out.append(text[i])
+                i += 1
+        return None
+    i = pos
+    while i < len(text) and (text[i].isalnum() or text[i] in "_.$-"):
+        i += 1
+    return (text[pos:i], i) if i > pos else None
+
+
+def _is_global(text):
+    if not text or text[0] != "@":
+        return False
+    parsed = _symbol(text, 1)
+    return parsed is not None and parsed[1] == len(text)
+
 
 def integer(ty):
-    return bool(INTEGER.fullmatch(str(ty or "")))
+    text = str(ty or "")
+    if len(text) > 1 and text[0] == "i" and text[1] != "0" and _digits(text[1:]):
+        return int(text[1:]) <= 64
+    return False
+
+
+def alias_names(text):
+    """`@name = ... alias|ifunc ...` identities in a unit."""
+    found = set()
+    for line in text.splitlines():
+        if not line.startswith("@"):
+            continue
+        parsed = _symbol(line, 1)
+        rest = line[parsed[1]:].lstrip(" \t")
+        if not rest.startswith("= ") and not rest.startswith("=\t"):
+            continue
+        if _has_word(rest, ("alias", "ifunc")):
+            found.add(parsed[0])
+    return found
 
 
 def word(ty):
@@ -64,8 +136,18 @@ def word(ty):
     return ty == "ptr" or integer(ty)
 
 
+def _is_value(text):
+    if text in ("true", "false", "null"):
+        return True
+    if text.startswith("%"):
+        parsed = _symbol(text, 1)
+        return parsed is not None and parsed[1] == len(text)
+    body = text[1:] if text.startswith("-") else text
+    return _digits(body)
+
+
 def values(*items):
-    return all(VALUE.fullmatch(str(v)) for v in items)
+    return all(_is_value(str(v)) for v in items)
 
 
 def supported(ins):
@@ -125,7 +207,12 @@ def paths(fn):
 
 def definitions(text):
     """Keep each definition with its ABI and the ABI of each direct call."""
-    attrs = dict(re.findall(r"^attributes (#\d+) = \{ (.*) \}$", text, re.M))
+    attrs = {}
+    for line in text.splitlines():
+        if line.startswith("attributes #") and _digits(line[12:].split(" ", 1)[0]) \
+                and " = { " in line and line.endswith(" }"):
+            key, rest = line[len("attributes "):].split(" = { ", 1)
+            attrs[key] = rest[:-2]
     for fn in extract.iter_functions(text):
         name = fn["name"]
         if not name:
@@ -133,16 +220,19 @@ def definitions(text):
         head, _, rest = fn["header"].partition("@" + name + "(")
         end = extract.closing_paren(rest, 0)
         abi = graph.signature(head[7:].strip(), rest[:end]) if end is not None else None
-        yield name, dict(fn=fn, abi=abi, replaceable=bool(REPLACEABLE.search(head)),
-                         local=bool(LOCAL.search(head)), calls=graph.call_info(fn, attrs))
+        yield name, dict(fn=fn, abi=abi, replaceable=_has_word(head, _REPLACEABLE),
+                         local=_has_word(head, _LOCAL_WORDS), calls=graph.call_info(fn, attrs))
 
 
 def total_ranges(ins):
     """Accept an intrinsic result range only when every result satisfies it:
     a bit count of width `w` lies in `[0, w + 1)`."""
-    count = re.fullmatch(r"llvm\.(?:ctlz|cttz|ctpop)\.i([1-9]\d*)", ins.get("callee") or "")
-    return all(count and found and found[0] == count[1] and found[1] == "0"
-               and int(found[2]) > int(count[1]) for found in ins.get("call_ranges", []))
+    count = reduced_product.zero_count(ins.get("callee") or "")
+    if count is None and (ins.get("callee") or "").startswith("llvm.ctpop.i"):
+        rest = (ins.get("callee") or "")[len("llvm.ctpop.i"):]
+        count = ("ctpop", int(rest)) if _digits(rest) and not rest.startswith("0") else None
+    return all(count and found and found[0] == str(count[1]) and found[1] == "0"
+               and int(found[2]) > count[1] for found in ins.get("call_ranges", []))
 
 
 def screen(row, resolve):
@@ -389,7 +479,7 @@ def reader_plan(fn):
                     if ptr != tmp:
                         return None
                     ptr, pending = root, None
-                if (ptr not in roots and not re.fullmatch(rf"@{extract.SYMBOL}", ptr or "")):
+                if ptr not in roots and not _is_global(ptr or ""):
                     return None
                 if base is not None and base != ptr:
                     return None
@@ -444,7 +534,7 @@ def field_plan(fn):
                 continue
             else:
                 return None
-            if re.fullmatch(rf"@{extract.SYMBOL}", ptr or ""):
+            if _is_global(ptr or ""):
                 root, offset = ptr, 0
             elif ptr in addresses:
                 root, offset = addresses[ptr]
@@ -606,7 +696,7 @@ def solve(files, link=False):
     for unit_name, path in files:
         text = path.read_text()
         units[unit_name] = dict(definitions(text))
-        aliases[unit_name] = set(ALIAS.findall(text))
+        aliases[unit_name] = alias_names(text)
     sites, rejected, readers, fields = screen_all(
         units, aliases, exports(units, aliases) if link else {})
     edges = {key: sorted({t for _, _, t in found if t in sites}) for key, found in sites.items()}

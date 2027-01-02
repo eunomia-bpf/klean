@@ -5,23 +5,131 @@ definitions requires an explicit closed snapshot. Machine steps, guards and
 the completeness of the projection remain binding obligations.
 """
 from collections import Counter, defaultdict
-import re
 
 from summary import extract
 from barrier import is_barrier
 from indirect_targets import CallbackTarget, Targets, callback_arms, installations
 
 
-_LOCAL = rf"%{extract.SYMBOL}"
-_LOAD = re.compile(rf"load (ptr|i\d+), ptr ({_LOCAL})(?:,|$)")
-_STORE = re.compile(rf"store (ptr|i\d+) ([^,]+), ptr ({_LOCAL})(?:,|$)")
+def _digits(text):
+    return bool(text) and all("0" <= c <= "9" for c in text)
+
+
+def _symbol(text, pos):
+    """Parse one LLVM symbol at pos: a quoted name or a bare name."""
+    if pos >= len(text):
+        return None
+    if text[pos] == '"':
+        out, i = [], pos + 1
+        while i < len(text):
+            if text[i] == "\\" and i + 1 < len(text):
+                out.append(text[i:i + 2])
+                i += 2
+            elif text[i] == '"':
+                return "".join(out), i + 1
+            else:
+                out.append(text[i])
+                i += 1
+        return None
+    i = pos
+    while i < len(text) and (text[i].isalnum() or text[i] in "_.$-"):
+        i += 1
+    return (text[pos:i], i) if i > pos else None
+
+
+def _is_symbol(text):
+    if not text or text[0] not in "%@":
+        return False
+    parsed = _symbol(text, 1)
+    return parsed is not None and parsed[1] == len(text)
+
+
+def _is_global(text):
+    return bool(text) and text[0] == "@" and _is_symbol(text)
+
+
+def _memory_type(text):
+    """Return `ptr` or the width of `i<N>`; None for other types."""
+    if text == "ptr":
+        return "ptr"
+    if len(text) > 1 and text[0] == "i" and text[1] != "0" and _digits(text[1:]):
+        return text
+    return None
+
+
+def _local_at(text, pos):
+    """Parse `%SYMBOL` at pos; return (name, end) or None."""
+    if text[pos:pos + 1] != "%":
+        return None
+    parsed = _symbol(text, pos + 1)
+    return ("%" + text[pos + 1:parsed[1]], parsed[1]) if parsed else None
+
+
+def _load_match(raw):
+    """Parse `load <ty>, ptr <local>[, ...]`; return (type, local) or None."""
+    if not raw.startswith("load "):
+        return None
+    rest = raw[len("load "):]
+    ty, sep, tail = rest.partition(", ptr ")
+    if not sep or _memory_type(ty) is None:
+        return None
+    parsed = _local_at(tail, 0)
+    if not parsed or (tail[parsed[1]:] and not tail[parsed[1]].startswith(",")):
+        return None
+    return ty, parsed[0]
+
+
+def _store_match(raw):
+    """Parse `store <ty> <value>, ptr <local>[, ...]`; return (type, value, local) or None."""
+    if not raw.startswith("store "):
+        return None
+    rest = raw[len("store "):]
+    ty, sep, tail = rest.partition(" ")
+    if not sep or _memory_type(ty) is None:
+        return None
+    value, sep, local = tail.partition(", ptr ")
+    if not sep or not value:
+        return None
+    parsed = _local_at(local, 0)
+    if not parsed or (local[parsed[1]:] and not local[parsed[1]].startswith(",")):
+        return None
+    return ty, value, parsed[0]
+
+
+def _locals_in_line(line):
+    """All `%SYMBOL` spellings occurring in a line."""
+    found, pos = [], 0
+    while pos < len(line):
+        if line[pos] == "%":
+            parsed = _local_at(line, pos)
+            if parsed:
+                found.append(parsed[0])
+                pos = parsed[1]
+                continue
+        pos += 1
+    return found
+
+
+def _global_refs(line, names):
+    """`@SYMBOL` spellings in a line whose identity is in names."""
+    found, pos = [], 0
+    while pos < len(line):
+        if line[pos] == "@":
+            parsed = _symbol(line, pos + 1)
+            if parsed:
+                if parsed[0] in names:
+                    found.append(parsed[0])
+                pos = parsed[1]
+                continue
+        pos += 1
+    return found
 
 
 def aliases(fn, layout, base):
     """Count every textual use, including unsupported instructions. Only
     consume constant address computations and explicitly recognized uses."""
     counts = Counter(v for line in fn["body"] if not line.strip().startswith(("#", ";"))
-                     for v in re.findall(_LOCAL, line))
+                     for v in _locals_in_line(line))
     offsets = {base: 0}
     for _, _, ins in extract.instructions(fn):
         if ins["op"] == "gep" and ins["base"] in offsets and not ins.get("addrspace"):
@@ -69,7 +177,8 @@ def stack_field(fn, layout, base, offset, call):
     if not alloc:
         return None
     parts = extract.split_top(alloc["raw"].removeprefix("alloca "))
-    if not parts or any(not re.fullmatch(r"align \d+", x.strip()) for x in parts[1:]):
+    if not parts or any(not (x.strip().startswith("align ") and _digits(x.strip()[6:]))
+                       for x in parts[1:]):
         return None
     shape = layout.layout(parts[0])
     if not shape or not (offset + 8 <= shape["size_bits"] // 8 < 2**63):
@@ -90,20 +199,20 @@ def stack_field(fn, layout, base, offset, call):
             if (callee == "llvm.lifetime.end.p0" and blocks[block][-1]["op"] == "ret"
                     and (block != call[0] or i > call[1])):
                 counts[base] -= 1
-        if op == "load" and (m := _LOAD.match(ins["raw"])) and m[2] in offsets:
-            counts[m[2]] -= 1
-        if op != "store" or not (m := _STORE.match(ins["raw"])) or m[3] not in offsets:
+        if op == "load" and (parsed := _load_match(ins["raw"])) and parsed[1] in offsets:
+            counts[parsed[1]] -= 1
+        if op != "store" or not (parsed := _store_match(ins["raw"])) or parsed[2] not in offsets:
             continue
-        counts[m[3]] -= 1
-        start = offsets[m[3]]
-        width = 8 if m[1] == "ptr" else (int(m[1][1:]) + 7) // 8
+        counts[parsed[2]] -= 1
+        start = offsets[parsed[2]]
+        width = 8 if parsed[0] == "ptr" else (int(parsed[0][1:]) + 7) // 8
         if start + width > shape["size_bits"] // 8:
             return None
         if start + width <= offset or offset + 8 <= start:
             writes.append((start, width))
-        elif (init is None and start == offset and m[1] == "ptr"
-              and re.fullmatch(rf"[@%]{extract.SYMBOL}", m[2])):
-            init = (block, i), m[2]
+        elif (init is None and start == offset and parsed[0] == "ptr"
+              and _is_symbol(parsed[1])):
+            init = (block, i), parsed[1]
         else:
             return None
     if not init or any(counts[v] for v in offsets) or not dominates(fn, init[0], call):
@@ -122,14 +231,14 @@ def borrow(row, fn, layout, operand):
         offsets, counts = aliases(fn, layout, base)
         fields, writes, readers = {}, set(), []
         for _, _, ins in extract.instructions(fn):
-            if ins["op"] == "load" and (m := _LOAD.match(ins["raw"])) and m[2] in offsets:
-                counts[m[2]] -= 1
-                if m[1] == "ptr":
-                    fields[ins["result"]] = offsets[m[2]]
-            if ins["op"] == "store" and (m := _STORE.match(ins["raw"])) and m[3] in offsets:
-                counts[m[3]] -= 1
-                width = 8 if m[1] == "ptr" else (int(m[1][1:]) + 7) // 8
-                writes.add((offsets[m[3]], width))
+            if ins["op"] == "load" and (parsed := _load_match(ins["raw"])) and parsed[1] in offsets:
+                counts[parsed[1]] -= 1
+                if parsed[0] == "ptr":
+                    fields[ins["result"]] = offsets[parsed[1]]
+            if ins["op"] == "store" and (parsed := _store_match(ins["raw"])) and parsed[2] in offsets:
+                counts[parsed[2]] -= 1
+                width = 8 if parsed[0] == "ptr" else (int(parsed[0][1:]) + 7) // 8
+                writes.add((offsets[parsed[2]], width))
         if operand not in fields:
             continue
         for b, (_, block) in enumerate(fn["blocks"]):
@@ -177,7 +286,7 @@ def incoming_index(rows, units, pending):
         for line in text.splitlines():
             if line.startswith(("!", "declare ")) or line.lstrip().startswith("#"):
                 continue
-            refs.update(n for n in re.findall(rf"@({extract.SYMBOL})", line) if n in names)
+            refs.update(_global_refs(line, names))
         total.update(refs)
         uses[unit] = refs
         if unit in needed:
@@ -215,7 +324,7 @@ def scalar(row, operand, calls, bodies):
         fn, _, defs = bodies[key]
         inputs, parents = [], []
         ports.append((inputs, parents))
-        if re.fullmatch(rf"@{extract.SYMBOL}", value):
+        if _is_global(value):
             inputs.append((CallbackTarget(r["unit"], value[1:]), {}))
         elif value in fn["pnames"] and value:
             index = fn["pnames"].index(value)
@@ -229,7 +338,7 @@ def scalar(row, operand, calls, bodies):
                              index=edge["index"], argument=index)
                 if actual == "null" and default:
                     inputs.append((default, proof))
-                elif re.fullmatch(rf"@{extract.SYMBOL}", actual):
+                elif _is_global(actual):
                     inputs.append((CallbackTarget(caller["unit"], actual[1:]), proof))
                 else:
                     parents.append(port(caller, actual, default))
@@ -310,8 +419,9 @@ def guarded_slot(row, site, bodies, installed):
 
     fn, _, defs = bodies[row["unit"], row["name"]]
     load = defs.get(site["operand"], {})
-    m = re.match(rf"load ptr, ptr (@{extract.SYMBOL})(?:,|$)", load.get("raw", ""))
-    if not m or (row["unit"], m[1]) not in installed or not site["block"]:
+    parsed = _load_match(load.get("raw", ""))
+    m = parsed[1] if parsed and parsed[0] == "ptr" else None
+    if not m or (row["unit"], m[1:]) not in installed or not site["block"]:
         return None
     guards = []
     label = fn["blocks"][site["block"]][0]
@@ -330,7 +440,7 @@ def guarded_slot(row, site, bodies, installed):
             return None
         guards.append(term["cond"])
     if guards:
-        return [([(installed[row["unit"], m[1]], dict(slot=m[1], guards=guards))], [])]
+        return [([(installed[row["unit"], m[1:]], dict(slot=m[1:], guards=guards))], [])]
     return None
 
 

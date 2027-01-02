@@ -1,12 +1,25 @@
 """Specialize an acyclic constructor CFG by branch outcomes and return phis."""
 
-import re
-
 import summary
 
 
+def _digits(text):
+    return bool(text) and all("0" <= c <= "9" for c in text)
+
+
+def _integer(value):
+    body = value[1:] if value.startswith("-") else value
+    return _digits(body)
+
+
+def _int_type(text):
+    if len(text) > 1 and text[0] == "i" and text[1] != "0" and _digits(text[1:]):
+        return int(text[1:])
+    return None
+
+
 def zero(value, facts):
-    if re.fullmatch(r"-?[0-9]+", value):
+    if _integer(value):
         return int(value) == 0
     return facts[value]
 
@@ -28,11 +41,15 @@ def branch(block, acquire, rules, guards):
                 or null["pred"] != "eq" or null["rhs"] != "null" or err["pred"] != "ugt"):
             raise ValueError("expected a combined null and sentinel guard")
         # The operand reader strips the closing parenthesis of a constant expression.
-        cutoff = re.fullmatch(r"inttoptr \(i([1-9]\d*) (-\d+) to ptr\)?", err["rhs"])
-        if not cutoff:
+        rhs = err["rhs"]
+        if rhs.endswith(")"):
+            rhs = rhs[:-1]
+        fields = rhs.split(" ")
+        width = _int_type(fields[1][1:]) if len(fields) == 5 and fields[0] == "inttoptr" and fields[1].startswith("(") and fields[3] == "to" and fields[4] == "ptr" else None
+        if width is None or not (fields[2].startswith("-") and _digits(fields[2][1:])):
             raise ValueError("expected a constant pointer cutoff")
         lo, hi = rules["target", "conventions"]["err_ptr_range"]
-        guards.add((int(cutoff[1]), lo, hi, int(cutoff[2])))
+        guards.add((width, lo, hi, int(fields[2])))
         return rule, False, None
     if (cmp["op"] != "icmp" or cmp["pred"] not in ("eq", "ne")
             or cmp["lhs"] != candidate["result"]):
@@ -41,7 +58,7 @@ def branch(block, acquire, rules, guards):
         if cmp["ty"] != "ptr" or cmp["rhs"] != "null":
             raise ValueError("expected a null comparison")
     elif rule["on"] == "zero":
-        if not re.fullmatch(r"i[1-9]\d*", cmp["ty"]) or cmp["rhs"] != "0":
+        if _int_type(cmp["ty"]) is None or cmp["rhs"] != "0":
             raise ValueError("expected a zero comparison")
     else:
         raise ValueError("unsupported acquisition condition")

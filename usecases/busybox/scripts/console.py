@@ -64,9 +64,12 @@ def fragment(libc, symbol, resume):
     raise ValueError(f"no move sequence ending in a syscall in {symbol}")
 
 
-def instructions(libc, symbol=None):
-    """Propose instruction boundaries, optionally within a single symbol."""
+def instructions(libc, symbol=None, span=None):
+    """Propose instruction boundaries, optionally within a single symbol
+    or a half-open address range."""
     options = [] if symbol is None else [f"--disassemble={symbol}"]
+    if span is not None:
+        options = ["-d", f"--start-address={span[0]}", f"--stop-address={span[1]}"]
     listing = run("objdump", "-dw", *options, libc, text=True, capture_output=True).stdout
     code = {}
     for line in listing.splitlines():
@@ -157,6 +160,38 @@ def handler_layout(raw, loads, entry, size, count):
                 entry=entry, leave=entry + body.index(ret))
 
 
+def handler_frame(code):
+    """Propose the entry save and exit restore around the handler body. Lean
+    checks the operands, adjacency and which slot reloads each register."""
+    rows = sorted(code.items())
+    names = [fields[0] for _, (_, fields) in rows]
+    if names[:2] != ["endbr64", "swapgs"]:
+        raise ValueError("expected a landing instruction and a GS exchange")
+
+    def run_of(start, op):
+        end = start
+        while end < len(names) and names[end] == op:
+            end += 1
+        return end
+
+    pushed = run_of(4, "push")
+    test = next((i for i in range(pushed, len(names)) if names[i] == "test"), len(names))
+    popped = run_of(test + 2, "pop")
+    if pushed == 4 or popped == test + 2 or popped + 6 > len(rows):
+        raise ValueError("incomplete register save or restore")
+    cut = [(pc, list(raw)) for pc, (raw, _) in rows]
+    return dict(store=cut[2], load=cut[3], pushes=cut[4:pushed], test=cut[test],
+                branch=cut[test + 1], pops=cut[test + 2:popped], tail=cut[popped:popped + 6])
+
+
+def handler_literal(frame):
+    one = lambda cut: f"⟨{cut[0]}, {cut[1]}⟩"
+    parts = [one(frame["store"]), one(frame["load"]), f"[{slices(frame['pushes'])}]",
+             one(frame["test"]), one(frame["branch"]), f"[{slices(frame['pops'])}]",
+             *map(one, frame["tail"])]
+    return "⟨" + ", ".join(parts) + "⟩"
+
+
 def copy_site(kernel, work, count):
     elf = linked_array.Elf(kernel)
     header, loads, _ = translated.layout(elf.data)
@@ -170,6 +205,8 @@ def copy_site(kernel, work, count):
                 if len(fields := line.split()) == 4 and fields[-1] == "entry_SYSCALL_64"]
     layout = handler_layout(elf.data, loads, int(handler[0], 16), int(handler[1], 16), count)
     translated.compile_image(kernel, work, header, loads)
+    listing = instructions(kernel, None, (layout["entry"], layout["leave"]))
+    layout["handler"] = handler_frame(listing)
     return dict(site, symbol=symbol), layout
 
 
@@ -224,6 +261,7 @@ theorem copied : UserCopy.Receipt binary copySite :=
   UserCopy.replay virtParsed physParsed virt{j}Valid virt{j}Mem phys{j}Valid phys{j}Mem
     (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
 def mapping : FullWrite.Layout := ⟨{params}⟩
+def handler : FullWrite.Handler := {handler_literal(layout["handler"])}
 def bias : Nat := {bias}
 def wrapperCuts : List Solver.Binary.Slice := [{path}]
 def setupCuts : List Solver.Binary.Slice := [{slices(setup)}]
@@ -256,6 +294,38 @@ def witness : LinkedBlock.State platform where
   iommu := ()
   bus := ()
 
+-- One kernel state which meets the remaining handler body obligation, so
+-- the premise below is not empty. The body is not executed.
+def handlerData : X86.Mem :=
+  (({{}} : X86.Cpu).mem.writeSize .q
+    ((FullWrite.Handler.operand handler.load).addr {{}} (FullWrite.Handler.after handler.load))
+    0x200000).writeSize .q
+    ((FullWrite.Handler.operand handler.trampoline).addr {{}}
+      (FullWrite.Handler.after handler.trampoline)) 0x300000
+def trapped : X86.Cpu := handler.start (witness.cpus 0).arch handlerData 0
+def copiedCount : X86.Val := BitVec.ofNat 64 invocation.payload.length
+def savedState : X86.Cpu := (UserSegment.run handler.save trapped).getD trapped
+def bodyState : X86.Cpu :=
+  {{ savedState with
+    rip := BitVec.ofNat 64 handler.test.pc
+    regs := (savedState.regs.set .rsp
+      (handler.top trapped - BitVec.ofNat 64 (8 * handler.words))).set .rax 1
+    mem := savedState.mem.writeSize .q
+      (handler.top trapped + UserSegment.slot handler.result) copiedCount }}
+
+theorem framed : handler.Checked := by decide +kernel
+
+theorem handlerFeasible :
+    handler.Stack trapped ∧ (UserSegment.run handler.save trapped).isSome ∧
+    handler.Body trapped savedState bodyState copiedCount ∧
+    (UserSegment.run handler.restore bodyState).isSome := by
+  refine ⟨?_, by decide +kernel,
+    ⟨by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel,
+      by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel⟩,
+    by decide +kernel⟩
+  unfold FullWrite.Handler.Stack
+  decide +kernel
+
 theorem console :
     ((UserSegment.follow 0 (setupCuts ++ wrapperCuts) witness).map fun s =>
       (LinkedBlock.cpu s 0).rip.toNat) = some (bias + invocation.output.pc) ∧
@@ -266,7 +336,7 @@ theorem console :
     copyFunction.addr ≤ copySite.pc ∧ copySite.pc + 2 ≤ copyFunction.addr + copyFunction.size ∧
     LinkedWrite.Certificate Client.binary Provider.binary binary Client.image
       Client.arrayObject Client.destinations position [row0] row0 copySite bias sources invocation device
-      mapping setupCuts wrapperCuts payloadRegs returning := by
+      mapping setupCuts wrapperCuts payloadRegs returning handler := by
   refine ⟨by decide +kernel, by decide +kernel, by decide +kernel,
     by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
   have checked : Imports Client.binary Provider.binary [row0] := .cons match0 .nil
@@ -275,7 +345,8 @@ theorem console :
     ⟨by decide +kernel, by decide +kernel, by decide +kernel, rfl⟩
     ⟨by decide +kernel, by decide +kernel, by decide +kernel, rfl⟩
     (by decide +kernel) ?_ ?_ (by decide +kernel) (by decide +kernel) physParsed ?_ ?_ ?_ ?_ ?_ ?_
-    (by decide +kernel) ?_ Client.ok{code_seg} Client.mem{code_seg} ?_ ?_ ?_
+    (by decide +kernel) ?_ Client.ok{code_seg} Client.mem{code_seg} ?_ ?_ ?_ framed ?_
+    (FullWrite.Handler.loaded physParsed phys{k}Valid phys{k}Mem (by decide +kernel))
   · intro a
     change (X86.Value.trunc .q (a.isa.regs.get .rsi), X86.Value.trunc .q (a.isa.regs.get .rdx),
       X86.Value.trunc .q (a.isa.regs.get .rcx), X86.Value.trunc .q (a.isa.regs.get .r8)) = sources.read a
@@ -339,11 +410,13 @@ theorem console :
     | exact ⟨rfl, rfl⟩
     | simp only [X86.step, X86.Cpu.stopped, Option.isSome, Bool.false_eq_true, ↓reduceIte]
       exact ⟨rfl, rfl⟩
+  · unfold FullWrite.Handler.Placed TranslatedBlock.Maps
+    decide +kernel
 run_cmd unless Klean.constantOk (← Lean.getEnv) ``console do throwError "console audit failed"
 """
     return proof, dict(dispatch=targets[idx], slot=idx, ir_sha256=ir_hash, relocation=row,
                        output=output, finish=finish, setup_cuts=setup, wrapper_cuts=cuts,
-                       return_edges=edges,
+                       return_edges=edges, handler=layout["handler"],
                        copy_site=site, layout=layout, ports=ports), names
 
 
@@ -376,11 +449,15 @@ def replay(image, libc, kernel, ir, work):
                   continuation=dict(resume="first instruction checked",
                                     transfer="destination and liveness checked",
                                     middle="conditional", status="conditional"),
+                  handler=dict(saved=len(evidence["handler"]["pushes"]),
+                               restored=len(evidence["handler"]["pops"]) + 2,
+                               registers="kernel checked", body="conditional"),
                   residual=[
                       "Runtime dispatch and installation, application, client and library control "
                       "paths, initial payload and runtime branch choices",
-                      "Launch configuration and direct map, virtual/physical data coherence, "
-                      "execution between handler sites, saved registers and returned count",
+                      "Launch configuration and direct map, virtual/physical data coherence",
+                      "Handler body between the register save and restore: it preserves the "
+                      "saved slots and stores the byte count in the result slot; GS exchanges",
                       "Synchronous port contract, proposed readiness "
                       "schedule and physical delivery",
                       "Intervening caller path, status comparison and process termination"])

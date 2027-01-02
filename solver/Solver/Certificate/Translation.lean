@@ -1,6 +1,6 @@
 import Lean
 import Solver.Certificate.LinkedOperand
-import Solver.Certificate.LinkedStackPair
+import Solver.Certificate.LinkedStack
 import Solver.Binary.Artifact
 import Solver.Core.Simulation
 import Solver.CallGraph.Match

@@ -783,6 +783,9 @@ def parse_one_insn(text, triple="", *, abi=None):
 
     if kw == "icmp":
         rest = s[len("icmp"):].strip()
+        samesign = re.match(r"samesign\s+", rest)
+        if samesign:
+            rest = rest[samesign.end():]
         m = re.match(r"^(eq|ne|ult|ule|ugt|uge|slt|sle|sgt|sge)\s+(.*)$", rest)
         if not m:
             return {"result": result, "op": "extram", "raw": s[:200]}
@@ -791,8 +794,11 @@ def parse_one_insn(text, triple="", *, abi=None):
         if len(parts) != 2 or not all(p.strip() for p in parts):
             return {"result": result, "op": "extram", "raw": s[:200]}
         # Operands are untyped here. Preserve complete constant expressions.
-        return {"result": result, "op": "icmp", "pred": m[1], "ty": ty,
-                "lhs": parts[0].strip(), "rhs": parts[1].strip()}
+        cmp = {"result": result, "op": "icmp", "pred": m[1], "ty": ty,
+               "lhs": parts[0].strip(), "rhs": parts[1].strip()}
+        if samesign:
+            cmp["samesign"] = True
+        return cmp
     if kw == "select":
         rest = s[len("select"):].strip()
         m = re.match(r"^(i1|<[0-9]+ x i1>)\s+(.*)$", rest)
@@ -823,18 +829,49 @@ def parse_one_insn(text, triple="", *, abi=None):
         return {"result": result, "op": "freeze", "ty": read_ty(rest, 0)[0],
                 "v": flow_operand(rest, abi)}
     if kw in ("extractvalue", "insertvalue"):
-        if kw == "extractvalue":
-            ty, pos = read_ty(s, len(kw))
-            field = re.fullmatch(rf"\s*(%{SYMBOL})\s*,\s*([01])", s[pos:])
-            if PAIR.fullmatch(ty) and field:
-                return {"result": result, "op": kw, "ty": ty, "v": field[1], "idx": int(field[2])}
-        return {"result": result, "op": kw, "raw": s}
+        ty, pos = read_ty(s, len(kw))
+        if PAIR.fullmatch(ty):
+            if kw == "extractvalue":
+                field = re.fullmatch(rf"\s*(%{SYMBOL})\s*,\s*([01])", s[pos:])
+                if field:
+                    return {"result": result, "op": kw, "ty": ty,
+                            "v": field[1], "idx": int(field[2])}
+            else:
+                parts = split_top(s[pos:])
+                if len(parts) == 3:
+                    field = re.fullmatch(rf"\s*(%{SYMBOL})\s*", parts[0])
+                    if field and re.fullmatch(r"\s*([01])\s*", parts[2]):
+                        return {"result": result, "op": kw, "ty": ty,
+                                "v": field[1], "insert": flow_operand(parts[1], abi),
+                                "idx": int(parts[2].strip())}
+        return {"result": result, "op": kw, "raw": s,
+                **(aggregate_operands(s, kw) or {})}
     if kw in ("atomicrmw", "cmpxchg", "fence", "extractelement", "insertelement", "shufflevector",
               "va_arg", "fadd", "fsub", "fmul", "fdiv", "frem", "fneg", "fcmp", "fptrunc", "fpext"):
         return {"result": result, "op": kw, "raw": s}
     if kw in ("landingpad", "resume", "catchswitch"):
         return {"result": result, "op": kw, "raw": s}
     return {"result": result, "op": "extram", "raw": s[:200]}
+
+
+def aggregate_operands(s, kw):
+    """Read the operands and first index of an aggregate member operation.
+
+    The solver does not track aggregate contents. The operands are kept so
+    that checks on value uses still see them.
+    """
+    parts = [part.strip() for part in split_top(s[len(kw):].strip())]
+    count = 2 if kw == "extractvalue" else 3
+    if len(parts) < count or not all(re.fullmatch(r"[0-9]+", p) for p in parts[count - 1:]
+                                     if not p.startswith("!")):
+        return None
+    values = []
+    for part in parts[:count - 1]:
+        _, end = read_ty(part, 0)
+        values.append(part[end:].strip())
+    if not all(values):
+        return None
+    return {"members": values, "member": int(parts[count - 1])}
 
 
 def balanced(s):
@@ -1682,7 +1719,7 @@ def canon_fn(fn):
 def canon_insn(ins, norm):
     op = ins.get("op")
     if ("pointer_bits" in ins or "stride_bytes" in ins or "indexed" in ins or "site" in ins or ins.get("indirect") or "checked" in ins
-            or "call_ranges" in ins or (op == "extractvalue" and "idx" in ins)):
+            or "call_ranges" in ins or (op in ("extractvalue", "insertvalue") and "idx" in ins)):
         return json.dumps(ins, sort_keys=True, separators=(",", ":"))
     if op == "extram" or "raw" in ins:
         d = dict(ins)
@@ -1706,7 +1743,8 @@ def canon_insn(ins, norm):
         fs = "".join(k for k in ("nsw", "nuw", "exact", "disjoint") if fl.get(k))
         return f"{ins['result']} = {op} {fs} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
     if op == "icmp":
-        return f"{ins['result']} = icmp {ins['pred']} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
+        flag = "samesign " if ins.get("samesign") else ""
+        return f"{ins['result']} = icmp {flag}{ins['pred']} {ins.get('ty')} {norm(ins['lhs'])} {norm(ins['rhs'])}"
     if op == "select":
         return f"{ins['result']} = select {ins.get('ty')} {norm(ins['cond'])} {norm(ins['t'])} {norm(ins['f'])}"
     if op == "gep":
@@ -1861,6 +1899,11 @@ def lean_asm_call(ins):
             f"{str(ins['sideeffect']).lower()}, args := {lean_list(args)}, ret := {ret} }}")
 
 
+def assumption(ins):
+    """A direct `llvm.assume` call."""
+    return not ins["indirect"] and ins.get("callee") == "llvm.assume"
+
+
 def lean_call(ins):
     if ins["indirect"]:
         callee = f"Callee.indirect {lean_val(ins['operand'])}"
@@ -1933,13 +1976,15 @@ def emit_insn(ins, entry_slot=None):
         body = f"Instr.binop (BinOp.{op}) {f} {w} {lean_val(ins.get('lhs'), w)} {lean_val(ins.get('rhs'), w)}"
     elif op == "icmp":
         operands = icmp_operands(ins)
-        if operands is None:
+        # The sign of a packed pointer word is not the sign of its address.
+        if operands is None or ins.get("samesign") and PTR_TYPE.fullmatch(ins["ty"]):
             body = 'Instr.extram "unsupported comparison" 0 Val.poison Val.poison'
         else:
             w = iw(ins["ty"])
             ty = "IcmpType.ptr" if PTR_TYPE.fullmatch(ins["ty"]) else w
             lhs, rhs = (lean_val(v, w) for v in operands)
-            body = f"Instr.icmp (IcmpPred.{ins['pred']}) {ty} {lhs} {rhs}"
+            ctor = "icmpSameSign" if ins.get("samesign") else "icmp"
+            body = f"Instr.{ctor} (IcmpPred.{ins['pred']}) {ty} {lhs} {rhs}"
     elif op == "select":
         body = (f"Instr.select {lean_val(ins.get('cond'), 1)} "
                 f"{lean_ty(ins.get('ty'))} {lean_val(ins.get('t'))} {lean_val(ins.get('f'))}")
@@ -2017,6 +2062,17 @@ def emit_insn(ins, entry_slot=None):
         body = f"Instr.checked .{arithmetic} {str(signed).lower()} {bits} {x} {y}"
     elif op == "extractvalue" and "idx" in ins:
         body = f"Instr.extractvalue {lean_val(ins['v'])} {ins['idx']}"
+    elif op == "insertvalue" and "idx" in ins:
+        body = f"Instr.insertvalue {lean_val(ins['v'])} {lean_val(ins.get('insert'))} {ins['idx']}"
+    elif op in ("extractvalue", "insertvalue") and "member" in ins:
+        # An operand that is not a register or global has no use to record.
+        operands = [lean_val(v) if v.startswith(("%", "@")) else "Val.undef"
+                    for v in ins["members"]]
+        body = f"Instr.{op} {' '.join(operands)} {ins['member']}"
+    elif op == "call" and assumption(ins):
+        # Runs no code. Dropping the condition keeps every defined execution,
+        # and a result-free step keeps statement positions.
+        res, body = "none", "Instr.binop .add {} 32 (Val.int 32 0) (Val.int 32 0)"
     elif op == "call":
         body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":
@@ -2066,9 +2122,9 @@ def emit_block(blk, fn):
                         f"{json.dumps(ins['default'].lstrip('%'))} [{cs}]")
             elif op == "callbr":
                 t = ins["t"].lstrip("%")
-                other = (ins.get("other") or [t])[0].lstrip("%")
+                others = [label.lstrip("%") for label in ins.get("other") or []]
                 call = lean_asm_call(ins) if "site" in ins else lean_call(ins)
-                term = f"Term.callbr {call} {json.dumps(t)} {json.dumps(other)}"
+                term = f"Term.callbr {call} {json.dumps(t)} {json.dumps(others)}"
             else:
                 term = "Term.unreachable"
             continue

@@ -165,6 +165,7 @@ jobs:
           python3 tests/extractor/test_barrier_admission.py
           python3 tests/extractor/test_loop_step_sweep.py
           python3 tests/extractor/test_vector_ops.py
+          python3 tests/extractor/test_icmp_samesign.py
           python3 tests/extractor/test_access_type.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean

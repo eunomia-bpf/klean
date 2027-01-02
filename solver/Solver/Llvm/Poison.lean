@@ -378,6 +378,26 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
     | poison =>
       cases y <;> cases rest <;> cases x' <;> cases y' <;>
         exact ⟨_, rfl, h.bind name (.poison _)⟩
+  | icmpSameSign pred w a b =>
+    simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff] at run ⊢
+    obtain ⟨x, hx, y, hy, rest⟩ := run
+    obtain ⟨x', hx', bx⟩ := evalScalar_below h _ _ x hx
+    obtain ⟨y', hy', by_⟩ := evalScalar_below h _ _ y hy
+    simp only [hx', hy', Option.some.injEq, exists_eq_left']
+    cases x with
+    | word x =>
+      cases y with
+      | word y =>
+        cases bx.word
+        cases by_.word
+        cases rest
+        exact ⟨_, rfl, h.bind name (.refl _)⟩
+      | poison =>
+        cases rest
+        cases x' <;> cases y' <;> exact ⟨_, rfl, h.bind name (.poison _)⟩
+    | poison =>
+      cases y <;> cases rest <;> cases x' <;> cases y' <;>
+        exact ⟨_, rfl, h.bind name (.poison _)⟩
   | select c ty a b =>
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff] at run ⊢
     obtain ⟨cv, hc, rest⟩ := run
@@ -614,5 +634,40 @@ theorem StateBelow.concretize (r : Rt) (name : String) (v : Scalar)
   split
   next same => rw [same, poisoned]; exact Below.poison v
   · exact OptBelow.refl _
+
+/-- Every step of `icmp samesign` is covered by the same comparison without the
+flag: the flag only replaces a comparison bit with poison. -/
+theorem sameSign_below_icmp (r : Rt) (name : Option String) (pred : IcmpPred) (w : Nat)
+    (a b : Val) :
+    Forward StateBelow (applyInstr r name (.icmpSameSign pred w a b))
+      (applyInstr r name (.icmp pred (.int w) a b)) := by
+  intro out run
+  have refl := StateBelow.refl r
+  simp only [applyInstr, beq_iff_eq] at run
+  cases hx : evalScalar r (if w = 0 then 32 else w) a with
+  | none => simp [hx] at run
+  | some x =>
+    cases hy : evalScalar r (if w = 0 then 32 else w) b with
+    | none => simp [hx, hy] at run
+    | some y =>
+      rw [hx, hy] at run
+      cases x with
+      | poison =>
+        cases y <;> cases run <;>
+          exact ⟨r.bindResult name .poison, by simp [applyInstr, hx, hy],
+            refl.bind name (.refl _)⟩
+      | word x =>
+        cases y with
+        | poison =>
+          cases run
+          exact ⟨r.bindResult name .poison, by simp [applyInstr, hx, hy],
+            refl.bind name (.refl _)⟩
+        | word y =>
+          cases run
+          refine ⟨r.bindResult name (.word
+            (if compareInt pred (if w = 0 then 32 else w) x y then 1 else 0)),
+            by simp [applyInstr, compareWords, hx, hy], refl.bind name ?_⟩
+          cases sameSign (if w = 0 then 32 else w) x y <;>
+            first | exact .poison _ | exact .refl _
 
 end Klean.Llvm.Poison

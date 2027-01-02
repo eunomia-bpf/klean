@@ -754,6 +754,52 @@ def comparePtr (order : IcmpPred → Word → Word → Bool) (pred : IcmpPred) (
   | .int w => compareInt pred (if w == 0 then 32 else w) x y
   | .ptr => comparePtr order pred x y
 
+/-- Both operands have the same sign bit at width `w`. -/
+def sameSign (w : Nat) (x y : Word) : Bool :=
+  (maskU w x).testBit (w - 1) == (maskU w y).testBit (w - 1)
+
+/-- With equal sign bits the signed and unsigned orders agree. -/
+theorem compareInt_signed_of_sameSign {w : Nat} {x y : Word} (positive : 0 < w)
+    (same : sameSign w x y = true) :
+    compareInt .slt w x y = compareInt .ult w x y ∧
+    compareInt .sle w x y = compareInt .ule w x y ∧
+    compareInt .sgt w x y = compareInt .ugt w x y ∧
+    compareInt .sge w x y = compareInt .uge w x y := by
+  have split : 2 ^ w = 2 ^ (w - 1) * 2 := by
+    rw [← Nat.pow_succ]; congr 1; omega
+  have high : ∀ v : Nat, v < 2 ^ w → v.testBit (w - 1) = decide (2 ^ (w - 1) ≤ v) := by
+    intro v small
+    by_cases top : 2 ^ (w - 1) ≤ v
+    · have one : v / 2 ^ (w - 1) = 1 :=
+        Nat.div_eq_of_lt_le (by omega) (by omega)
+      simp [Nat.testBit_eq_decide_div_mod_eq, one, top]
+    · simp [Nat.testBit_lt_two_pow (Nat.lt_of_not_le top), top]
+  have hx : maskU w x < 2 ^ w := Nat.mod_lt _ (Nat.two_pow_pos _)
+  have hy : maskU w y < 2 ^ w := Nat.mod_lt _ (Nat.two_pow_pos _)
+  unfold sameSign at same
+  rw [beq_iff_eq, high _ hx, high _ hy, decide_eq_decide] at same
+  have order : ∀ u v : Nat, (2 ^ (w - 1) ≤ u ↔ 2 ^ (w - 1) ≤ v) →
+      (signedOf w u < signedOf w v ↔ u < v) ∧ (signedOf w u ≤ signedOf w v ↔ u ≤ v) := by
+    intro u v sides
+    unfold signedOf
+    have whole : (2 : Int) ^ w = ((2 ^ (w - 1) : Nat) : Int) * 2 := by
+      exact_mod_cast split
+    rw [whole]
+    generalize 2 ^ (w - 1) = half at sides ⊢
+    by_cases low : u < half
+    · have other : v < half :=
+        Nat.lt_of_not_le fun top => Nat.not_le_of_lt low (sides.mpr top)
+      rw [ite_eq_left low, ite_eq_left other]
+      omega
+    · have top := Nat.le_of_not_lt low
+      have other := sides.mp top
+      rw [ite_eq_right low, ite_eq_right (Nat.not_lt_of_le other)]
+      omega
+  have forward := order _ _ same
+  have backward := order _ _ same.symm
+  simp only [compareInt, gt_iff_lt, ge_iff_le, forward.1, forward.2, backward.1, backward.2,
+    and_self]
+
 /-- These intrinsics write a `va_list` object. No variadic argument model
 supplies its bytes, so the word evaluator gives no result for them. -/
 def writesVarList (callee : String) : Bool :=
@@ -786,6 +832,13 @@ def applyInstr (r : Rt) (name : Option String) (i : Instr) : Option Rt := do
       match ← evalScalar r m a, ← evalScalar r m b with
       | .word x, .word y =>
         return bind (.word (if compareWords r.ptrOrder pred w x y then 1 else 0))
+      | _, _ => return bind .poison
+  | .icmpSameSign pred w a b =>
+      let m : Nat := if w == 0 then 32 else w
+      match ← evalScalar r m a, ← evalScalar r m b with
+      | .word x, .word y =>
+        return bind (if sameSign m x y then .word (if compareInt pred m x y then 1 else 0)
+          else .poison)
       | _, _ => return bind .poison
   | .select c ty t f =>
       match ← evalScalar r 1 c with

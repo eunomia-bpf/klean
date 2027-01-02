@@ -20,7 +20,8 @@ open Klean.Llvm.Effect.Hardware
 
 /-- Operands that use a value for anything but the address of an access. -/
 def operands : Instr → List Val
-  | .checked _ _ _ a b | .binop _ _ _ a b | .icmp _ _ a b | .extram _ _ a b => [a, b]
+  | .checked _ _ _ a b | .binop _ _ _ a b | .icmp _ _ a b | .extram _ _ a b
+  | .icmpSameSign _ _ a b => [a, b]
   | .zext _ _ v _ | .sext _ _ v | .trunc _ _ v _ | .extractvalue v _ | .freeze _ v => [v]
   | .select c _ t f => [c, t, f]
   | .gep _ base steps => base :: steps.map (·.value)

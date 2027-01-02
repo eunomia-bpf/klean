@@ -34,6 +34,7 @@ inline assembly inventories.
 | [Sequential write exclusion](../solver/Solver/Certificate/LinkedBlock.lean), linked x86-64 ranges `483a7a61` | 16,435 | 3,142 | 3,142 | 3,142 |
 | [Scalar store footprints](../solver/Solver/EndToEnd/LinkedWrites.lean), linked x86-64 ranges `39e1e768` | 16,435 | 414 | 414 | 414 |
 | [Writes from direct call continuations](#writes-from-direct-call-continuations), linked x86-64 call sites `8ff5d597` plus #999 | 48,056 | 1,300 | 1,300 | 1,300 |
+| [Writes before the next transfer](#writes-before-the-next-transfer), the same linked x86-64 call sites | 48,056 | 4,543 | 4,543 | 4,543 |
 | [Execution to first transfer with stores](#store-range-execution), linked x86-64 ranges `133a044a` | 16,435 | 414 | 414 | 414 |
 | [Register recovery after stack allocation](#linked-entry-stack-allocation), linked entry prefixes `1df2962c` | 16,435 | 1,853 | 1,853 | 1,853 |
 | [Selected CPU write exclusion under interference](../solver/Solver/EndToEnd/LinkedInterleave.lean), linked x86-64 ranges `0c1399a8` | 16,435 | 2,842 | 2,842 | 2,842 |
@@ -563,6 +564,33 @@ property in a fresh output directory, run
 
 The SHA-256 of `continuation-writes.jsonl` is
 `48497422692c203f050d269c923ab37d17214b235377527b1872c6af83408ab8`.
+
+### Writes before the next transfer
+
+On the same image and the same 48,056 direct CALL addresses, **4,543**
+further sites closed across 2,453 enclosing function ranges. Their
+continuations run straight to another CALL (2,021 sites) or a conditional
+branch (2,522 sites), which is not executed. They contain 8,352 writes in at
+most 73 instructions. None of these sites is among the 1,300 above, whose
+receipts are unchanged. This is a shorter claim than the one above: nothing
+is said about the excluded instruction's effect or anything after it.
+
+[Continuation.replayBefore](../solver/Solver/EndToEnd/LinkedWrites.lean)
+additionally fetches the excluded instruction from the loaded text and checks
+that it is a CALL or Jcc. The selected processor has one execution for each
+prefix length, keeps bytes outside the dynamic footprint, and ends live at
+that instruction. An independent LLVM disassembly gives the same bytes for
+the call, every continuation instruction and the excluded instruction.
+
+The sweep found 163 sites outside sized functions and 14,789 which are not
+candidates: 14,088 reach RET or a direct JMP (the population of the previous
+section) and 701 have no instruction before the next transfer or leave the
+symbol first. Another 2,593 lack a matching executable mapping or symbol
+binding, and 25,968 proposals have no accepted plan with at least one write.
+The default linked sweep and `--continuation-writes`
+report it as `continuation_blocks`. The SHA-256 of
+`continuation-blocks.jsonl` is
+`187ae92932af65268a025050b8648c2af0dfc0e29d40ef7c444cd68a927abc9c`.
 
 ### Write exclusion through external conditional transfers
 

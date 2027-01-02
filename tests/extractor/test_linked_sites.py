@@ -33,7 +33,10 @@ class LinkedSites(unittest.TestCase):
             for site in sites:
                 identity = {k: site[k] for k in ("source", "function", "block", "index")}
                 print(json.dumps(site), file=raw)
-                print(json.dumps(dict(**identity, site_sha256="stale", category="x86lean", instruction="op",
+                barrier = linked.ssa.linked_barrier(site)
+                category = "emptyMemoryClobber" if barrier else "x86lean"
+                print(json.dumps(dict(**identity, site_sha256="stale", category=category,
+                                      instruction=None if barrier else "op",
                                       machine_effect="opMachine")), file=index)
 
     def test_ambiguous_or_branching_sites(self):
@@ -114,6 +117,55 @@ cell: .quad 0
         wrong = self.executable(0, "  tzcntl %eax,%ecx\n  btsq %rcx,8(%rdi)\n  leaq 8(%rip),%rax\n")
         self.assertFalse(list(linked.proposals(linked.linked_array.Elf(wrong),
                                                dict(linked.candidates(self.work)))))
+
+    def test_empty_cuts_and_locked_masks(self):
+        cc = ["dirflag", "fpsr", "flags"]
+        tail = ",~{dirflag},~{fpsr},~{flags}"
+        cut = dict(self.site, result=None, text="", signature="void", operands=[],
+                   kind="emptyMemoryClobber", flags=["sideeffect"],
+                   constraints="~{memory}" + tail, clobbers=["memory", *cc])
+        ptr = "ptr elementtype(i8) %p"
+        set_bit = dict(cut, index=2, kind="x86LockRmw", text="lock orb ${1:b},$0",
+                       constraints="=*m,iq,*m,~{memory}" + tail, operands=[ptr, "i32 2", ptr])
+        clear = dict(set_bit, index=3, text="lock andb ${1:b},$0", operands=[ptr, "i32 -5", ptr],
+                     constraints="=*m,iq,*m" + tail, clobbers=cc)
+        store = dict(cut, index=4, kind="unknown", text="movq $1, %gs:$0",
+                     operands=["ptr nonnull elementtype(i64) @cell", "i64 %src"],
+                     constraints="=*m,re" + tail, clobbers=cc)
+        sites = [cut, dict(cut, index=1), set_bit, clear, store]
+        self.inventory(sites)
+        binary = self.executable(0, "  lock orb $2,8(%rdi)\n  lock andb $-5,(%r8,%r9,4)\n"
+                                    "  movq %rdx,%gs:cell(%rip)\n")
+        summary, closed = linked.replay(self.work, binary)
+        self.assertEqual(closed, {json.dumps(s, sort_keys=True) for s in sites})
+        self.assertEqual(summary["by_instruction"], dict(barrier=2, lock_or=1, lock_and=1, store=1))
+        rows = list(map(json.loads, (self.work / "inline-linked.jsonl").read_text().splitlines()))
+        self.assertEqual(rows[0]["binding"], rows[1]["binding"])
+        self.assertEqual(rows[0]["pc"], rows[2]["pc"])
+        _, segments, _ = linked.translated.layout(binary.read_bytes())
+        j = linked.translated.executable(segments, rows[2]["pc"], len(rows[2]["bytes"]))
+        proof = self.work / "InlineReplay.lean"
+        with proof.open("a") as out:
+            for ns, slot, changes in [
+                ("LinkedBarrier", 0, ["code.bytes := [144]", "code.pc := 0", "keys := sites2"]),
+                ("LinkedMask", 2, ["base := .rsi", "disp := 7", "mask := 4", "setBits := false",
+                                   "keys := sites0"]),
+                ("LinkedInline", 4, ["family := .store .rax", "width := .d"])]:
+                for change in changes:
+                    print(f"example : Solver.EndToEnd.{ns}.inspect binary virt{j} "
+                          f"{{ binding{slot} with {change} }} = false := by decide +kernel", file=out)
+        linked.translated.check_proof(self.work, proof)
+        for bad in (dict(set_bit, operands=[ptr, "i32 2", ptr + "2"]),
+                    dict(set_bit, operands=[ptr, "i32 2", ptr, ptr]),
+                    dict(set_bit, text="lock orb ${1:b},$0; movb %al,(%rdi)"),
+                    dict(set_bit, signature="i32"), dict(clear, callbr=True),
+                    dict(store, text="movl $1, %gs:$0")):
+            self.assertIsNone(linked.write_family(bad))
+        self.inventory([set_bit])
+        for body in ("orb $2,(%rdi)", "lock orl $2,(%rdi)", "lock orb $3,(%rdi)",
+                     "lock orb $2,%gs:(%rdi)", "lock orb $2,(%rdi)\nlock orb $2,(%rsi)"):
+            elf = linked.linked_array.Elf(self.executable(0, body + "\n"))
+            self.assertFalse(list(linked.proposals(elf, dict(linked.candidates(self.work)))))
 
     def test_unique_fetch_and_exact_operands(self):
         elf = linked.linked_array.Elf(self.executable(2))

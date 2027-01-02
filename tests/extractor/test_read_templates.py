@@ -53,6 +53,16 @@ class ReadTemplates(unittest.TestCase):
         definition = out.getvalue().partition("\ndef asmSites_")[0]
         ssa.check([(dict(name=fn["name"]), definition, plans)])
 
+    def test_linked_barrier_requires_clobbers_only(self):
+        site = dict(triple="x86_64-unknown-linux-gnu", kind="emptyMemoryClobber",
+                    text="", flags=["sideeffect"], constraints="~{memory}", clobbers=["memory"],
+                    result=None, signature="void", operands=[], callbr=False, successors=[])
+        self.assertTrue(ssa.linked_barrier(site))
+        for bad in (dict(site, flags=[]), dict(site, operands=["ptr %p"]), dict(site, callbr=True),
+                    dict(site, text="movb %al,(%rdi)"), dict(site, text="nop"),
+                    dict(site, constraints="=*m,~{memory}"), dict(site, result="%1")):
+            self.assertFalse(ssa.linked_barrier(bad))
+
     def test_other_templates_are_rejected(self):
         for template in ("movq $1, %gs:$0", "incq %gs:$0", "lock xaddl $0, $1",
                          "movq %gs:$1, $0; mfence", "rdtsc", "movq %rax,(%rdi)",

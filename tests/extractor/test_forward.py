@@ -274,6 +274,21 @@ exit:
         self.assertFalse(forward.intrinsic(call | dict(checked=True)))
         self.assertFalse(forward.intrinsic(call | dict(op="invoke")))
 
+    def test_lifetime_markers_are_internal(self):
+        call = dict(op="call", callee="llvm.lifetime.start.p0", indirect=False)
+        self.assertTrue(forward.intrinsic(call))
+        self.assertTrue(forward.intrinsic(call | dict(callee="llvm.lifetime.end.p0")))
+        self.assertTrue(forward.intrinsic(call | dict(callee="llvm.lifetime.start.p0.i64")))
+        self.assertFalse(forward.intrinsic(call | dict(callee="llvm.lifetime.begin.p0")))
+        self.assertFalse(forward.intrinsic(call | dict(indirect=True)))
+        self.assertFalse(forward.intrinsic(call | dict(checked=True)))
+        fn = function("  call void @llvm.lifetime.start.p0(i64 8, ptr %p)\n"
+                      "  %x = call i64 @llvm.bswap.i64(i64 %n)\n  ret void")
+        self.assertIn("StepBound", forward.solve(fn))
+        # A marker has no result, so it is not a store definition.
+        self.assertEqual([ins["callee"] for ins in forward.store_definitions(fn)],
+                         ["llvm.bswap.i64"])
+
     def test_scalar_access_order(self):
         load = "  %v = load i64, ptr %p"
         call = "  %x = call i64 @llvm.bswap.i64(i64 %n)"

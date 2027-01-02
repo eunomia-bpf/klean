@@ -128,6 +128,18 @@ def condition_key(defs, cond):
     return cond
 
 
+def literal_arm(cond):
+    """Arm forced by a literal i1 condition: "t", "f", none for symbolic,
+    or "impossible" for undef and poison."""
+    if cond in ("true", "1"):
+        return "t"
+    if cond in ("false", "0"):
+        return "f"
+    if cond in ("undef", "poison"):
+        return "impossible"
+    return None
+
+
 def assign(facts, cond, value):
     """Record one branch outcome, or reject a conflicting repeated test."""
     if (cond, not value) in facts:
@@ -135,7 +147,66 @@ def assign(facts, cond, value):
     return facts | {(cond, value)}
 
 
-def route(fn, row, obj, key, events, stores, spills=0):
+def components(blocks, defs):
+    """Strongly connected block indices, so only revisitable blocks are keyed."""
+    index = {"%" + label: i for i, (label, _) in enumerate(blocks)}
+    edges = {}
+    for i, (_, body) in enumerate(blocks):
+        term = body[-1]
+        edges[i] = {index[t] for t in
+                    [term[k] for k in ("target", "t", "f", "default") if k in term]
+                    + [l for _, l in term.get("cases", [])] if t in index}
+    result, stack, low, number, counter = [], [], {}, {}, [0]
+
+    def visit(node):
+        number[node] = low[node] = counter[0]
+        counter[0] += 1
+        stack.append(node)
+        for dst in edges[node]:
+            if dst not in number:
+                visit(dst)
+                low[node] = min(low[node], low[dst])
+            elif dst in stack:
+                low[node] = min(low[node], number[dst])
+        if low[node] == number[node]:
+            part = set()
+            while True:
+                item = stack.pop()
+                part.add(item)
+                if item == node:
+                    break
+            for item in part:
+                result.append((item, frozenset(part)))
+
+    for node in range(len(blocks)):
+        if node not in number:
+            visit(node)
+    return dict(result)
+
+
+def reachable_keys(blocks, defs):
+    """Normalized branch conditions testable from each block index."""
+    keys, succs = {}, {}
+    for i, (label, body) in enumerate(blocks):
+        term = body[-1]
+        keys[i] = {condition_key(defs, term["cond"])} if term["op"] == "cbr" else set()
+        succs[i] = {t.lstrip("%") for t in
+                    [term[k] for k in ("target", "t", "f", "default") if k in term]
+                    + [l for _, l in term.get("cases", [])]}
+    index = {"%" + label: i for i, (label, _) in enumerate(blocks)}
+    arcs = {i: {index[s] for s in succs[i] if s in index} for i in succs}
+    live = {i: set(ks) for i, ks in keys.items()}
+    changed = True
+    while changed:
+        changed = False
+        for i in live:
+            grown = live[i] | {k for d in arcs[i] for k in live[d]}
+            if grown != live[i]:
+                live[i], changed = grown, True
+    return live
+
+
+def route(fn, row, obj, key, events, stores, spills=0, profile=None):
     """Match a lowered switch or flag-producing operation on the original CFG.
 
     Search the product of block and caller event position. Data predicates
@@ -147,11 +218,17 @@ def route(fn, row, obj, key, events, stores, spills=0):
     blocks = fn["blocks"]
     labels = {"%" + label: i for i, (label, _) in enumerate(blocks)}
     defs = {i["result"]: i for _, body in blocks for i in body if i.get("result")}
+    live = reachable_keys(blocks, defs)
+    part = components(blocks, defs)
     queue = deque([(row["proof"][0]["entry"], 0, [], None, 0, 0, frozenset())])
     seen = set()
+    dequeued = 0
     while queue:
         b, pos, path, split, writes, copies, facts = queue.popleft()
-        state = b, pos, writes, copies, split is not None, facts
+        dequeued += 1
+        facts = frozenset((c, v) for c, v in facts if c in live[b])
+        visited = frozenset(i for i in path if i in part[b])
+        state = b, pos, writes, copies, split is not None, facts, visited
         if state in seen or b in path:
             continue
         seen.add(state)
@@ -206,11 +283,17 @@ def route(fn, row, obj, key, events, stores, spills=0):
 
             if term["op"] == "ret":
                 if split and pos == len(events) and writes <= stores <= writes + copies + spills:
+                    if profile is not None:
+                        profile.update(states=len(seen), dequeued=dequeued)
                     return path[:split], path[split:]
             elif term["op"] == "br":
                 push(term["target"], pos)
             elif split == len(path):
-                nf = assign(facts, condition_key(defs, term["cond"]), False)
+                cond = condition_key(defs, term["cond"])
+                lit = literal_arm(cond)
+                if lit == "t" or lit == "impossible":
+                    continue
+                nf = None if lit == "f" else assign(facts, cond, False)
                 if nf is not None:
                     push(term["f"], pos, nf)
             elif term["op"] == "switch":
@@ -222,9 +305,17 @@ def route(fn, row, obj, key, events, stores, spills=0):
                         push(label, end + 1)
             elif term["op"] == "cbr" and pos < len(events) and events[pos] in INVERSE:
                 cond = condition_key(defs, term["cond"])
-                for arm in branch_arms(defs, term["cond"], events[pos]):
-                    if (nf := assign(facts, cond, arm == "t")) is not None:
-                        push(term[arm], pos + 1, nf)
+                lit = literal_arm(cond)
+                if lit != "impossible":
+                    arms = (lit,) if lit is not None else branch_arms(
+                        defs, term["cond"], events[pos])
+                    for arm in arms:
+                        nf = facts if lit is not None else assign(
+                            facts, cond, arm == "t")
+                        if nf is not None:
+                            push(term[arm], pos + 1, nf)
+    if profile is not None:
+        profile.update(states=len(seen), dequeued=dequeued)
 
 
 def pair(fn, row, rules):

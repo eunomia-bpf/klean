@@ -340,6 +340,41 @@ example : ¬ Check (wrapper (.int 32 1)) 4096 callCode (some callee) callGraph :
   have bad : (0 : Nat) = 1 := (h (cpu 0) (cpu 0)).2.2.2.2.2.2.2.2.2
   contradiction
 
+-- A null test after a zero GEP must not reach a modular receipt either.
+private def nullCall (rhs : Val) : Fn :=
+  ⟨"nullCall", [("p", .ptr)], .i 32, [⟨"entry",
+    [⟨some "q", .gep (.i 8) (.reg "p") [⟨.i 64, .int 64 0⟩]⟩,
+     ⟨none, .call { callee := .fn "helper", args := [], ret := some (.i 32) }⟩,
+     ⟨some "c", .icmp .eq .ptr (.reg "q") rhs⟩,
+     ⟨some "z", .zext 1 32 (.reg "c")⟩], .ret (some (.reg "z"))⟩], false⟩
+private def nullTarget := some { callee with widths := [] }
+
+-- call helper; xor eax,eax; ret answers zero even when %p is null.
+private def zeroCode : Chunks := [[232,3,0,0,0],[49,192],[195]]
+private def zeroGraph : Solver.Binary.Graph :=
+  [(4096, .user ⟨.call (.rel 3), 5⟩), (4101, .user ⟨.bin .xor .d (.reg .rax) (.reg .rax), 2⟩),
+   (4103, .user ⟨.ret, 1⟩)]
+-- call helper; mov eax,1; ret
+private def oneCode : Chunks := [[232,6,0,0,0],[184,1,0,0,0],[195]]
+private def oneGraph : Solver.Binary.Graph :=
+  [(4096, .user ⟨.call (.rel 6), 5⟩), (4101, .user ⟨.mov .d (.reg .rax) (.imm 1), 5⟩),
+   (4106, .user ⟨.ret, 1⟩)]
+private def oneTarget := some { callee with pc := 4107, widths := [] }
+
+example : Solver.Binary.lift (Solver.Binary.layout 4096 zeroCode) = some zeroGraph := by
+  decide +kernel
+example : Solver.Binary.lift (Solver.Binary.layout 4096 oneCode) = some oneGraph := by
+  decide +kernel
+
+example : Symbolic.Load.comparable (nullCall .null) = false := by decide +kernel
+example (d g) : ¬ Check (nullCall .null) 4096 zeroCode d g := fun h => h (cpu 0) (cpu 0)
+
+-- Both operands share the external block, so the same call keeps its receipt.
+example {file} (link : Installed file (nullCall (.reg "p")) 4096 oneCode)
+    (binding : Symbolic.Modular.linked file oneTarget = true) :
+    Universal file (nullCall (.reg "p")) 4096 oneCode oneTarget :=
+  sound (g := oneGraph) link binding (by decide +kernel) (by tv_symbolic)
+
 private def savedCode : Chunks := [[83],[232,2,0,0,0],[91],[195]]
 private def savedGraph : Solver.Binary.Graph :=
   [(4096, .user ⟨.push .q (.reg .rbx), 1⟩), (4097, .user ⟨.call (.rel 2), 5⟩),

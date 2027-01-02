@@ -54,7 +54,7 @@ inline assembly inventories.
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges `bf253604` | 544 | 461 | 461 | 461 |
 | [Internal direct jump and destination step](#internal-direct-jumps), linked x86-64 edges `6b8dc3be` (#1949) | 27,318 | 25,710 | 25,710 | 25,710 |
 | [Both successors of a conditional branch reached by an internal direct jump](#internal-direct-jumps), linked x86-64 edges `6b8dc3be` (#1949) | 3 | 3 | 3 | 3 |
-| [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges `8b3b214c` | 16,435 | 80 | 80 | 80 |
+| [Range-exit bound through internal direct jumps](../solver/Solver/Certificate/LinkedPointer.lean), linked x86-64 ranges `8b3b214c` | 16,435 | 80 | 80 | 80 |
 
 The 2,530 SSA step bounds are the historical count published at
 `b28c0c4b`, on the same inventory as 1,847 at `64468253`. The 201
@@ -653,7 +653,7 @@ Their 884 instructions include 16 short and 113 near external branches.
 The ranges in `conditional-write-exclusion.jsonl` share no entry addresses
 with the 3,053 first-transfer receipts above.
 
-[`LinkedExit.exclusion`](../solver/Solver/EndToEnd/LinkedRange.lean) checks
+[`LinkedExit.exclusion`](../solver/Solver/Certificate/LinkedPointer.lean) checks
 the full function extent and bytes against an executable ELF mapping.
 The [graph](../solver/Solver/Certificate/LinkedGraph.lean) requires a decoded
 boundary for fall-through and every in-range target. It checks that the
@@ -677,7 +677,7 @@ ledger `conditional-targets.jsonl` records the source and target names,
 instruction bytes, displacement, theorem and index within its batch.
 Different extents proposed for the same destination remain open.
 
-[`LinkedExit`](../solver/Solver/EndToEnd/LinkedRange.lean) checks both
+[`LinkedExit`](../solver/Solver/Certificate/LinkedPointer.lean) checks both
 function symbols and the complete source partition against one ELF64 file.
 Each proposed Jcc must occur at a decoded boundary. For a live CPU at that
 boundary with the condition true, the byte machine and lifted graph take
@@ -700,7 +700,7 @@ had no source symbol bound to an executable load segment. Only **3** of the
 27,318 destinations are conditional branches, and all 3 have both successor
 instructions checked.
 
-[`LinkedExit.Jump`](../solver/Solver/EndToEnd/LinkedRange.lean) binds both
+[`LinkedExit.Jump`](../solver/Solver/Certificate/LinkedPointer.lean) binds both
 instruction windows to one ELF64 function symbol and executable segment,
 with canonical first and last bytes. For a live CPU at the jump, the byte
 machine and lifted graph take two steps: the jump, then the destination

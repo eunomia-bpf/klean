@@ -48,15 +48,6 @@ theorem byte_nat (v : UInt8) : (X86.Value.trunc .b (byte v)).toNat = v.toNat := 
   rw [trunc_nat, byte, BitVec.toNat_ofNat, X86.Size.bits]
   omega
 
-theorem mask_byte (v : UInt8) :
-    X86.Value.trunc .b (v.toBitVec.signExtend 64) = X86.Value.trunc .b (byte v) := by
-  apply BitVec.eq_of_getLsbD_eq
-  intro i hi
-  simp only [X86.Value.trunc_getLsbD, X86.Size.bits]
-  by_cases h : i < 8
-  · simp only [BitVec.getLsbD_signExtend, hi, h, decide_true, ite_true, byte, BitVec.getLsbD_ofNat]
-    rfl
-  · simp [h]
 
 theorem decision (c : SerialPort.Config) (v : UInt8) (cpu : X86.Cpu) (live : cpu.stopped = false)
     (al : cpu.getReg .b .rax = X86.Value.trunc .b (byte v)) :

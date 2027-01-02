@@ -800,14 +800,6 @@ theorem polls_minimal (vs : List UInt8) (n : Nat) (enough : n ≤ vs.countP c.re
   refine ⟨fun h => h.elim (fun all => ?_) id, Or.inr⟩
   rwa [List.take_of_length_le all]
 
-/-- Even a final run of busy samples must be read if bytes remain unsent. -/
-theorem polls_exhausted (vs : List UInt8) (n : Nat) (short : vs.countP c.ready < n) :
-    polls c vs n = vs.length := by
-  apply Nat.le_antisymm ((polls_le_iff c vs n _).mpr (.inl (Nat.le_refl _)))
-  refine ((polls_le_iff c vs n _).mp (Nat.le_refl _)).resolve_right ?_
-  intro enough
-  rw [← List.take_append_drop (polls c vs n) vs, List.countP_append] at short
-  omega
 
 private theorem cost (vs bs : List UInt8) :
     (trace c i d vs bs).filterMap sample = vs.take (polls c vs bs.length) ∧
@@ -940,45 +932,6 @@ theorem recovered_count {sender : UserCopy.Window} {r : UserCopy.Result}
   rw [← List.flatMap_id', List.flatMap_assoc]
   rfl
 
-/-- The original capture executes from the copied RAM. Full output requires
-a fault-free copy as well as enough captured ready polls. The observation
-ends at the drained device bank. -/
-theorem execute_recovered {p : Platform} (valid : c.valid = true) (s : Memory.State p .sc)
-    {q : UserCopy.Request} {n : Nat} (safe : UserCopy.Safe q n)
-    (sender : UserCopy.Window)
-    (alias : CopyOut.Alias sender.table sender.permit sender.cache sender.base q.dst
-      (UserCopy.run q s.memory n).done)
-    {runs : List (List Trace)} {rest : List UInt8}
-    (accepted : PostedRetry.check c i d sender (UserCopy.run q s.memory n) runs = some rest)
-    (z : DMA.State p (c.registerBank true).spec)
-    (same : z.memory = (UserCopy.run q s.memory n).ram) (empty : z.bus d = []) :
-    let r := UserCopy.run q s.memory n
-    let seen := observe c i d runs.flatten.flatten
-    let budget := (recovered runs).flatten.countP c.ready
-    UserCopy.Exact q s.memory n r ∧
-    (∃ path, Steps (Memory.semantics p .sc) s path { s with memory := r.ram } ∧
-      path.length = 2 * r.done) ∧
-    CopyOut.source q s.memory r.done = some (seen ++ rest) ∧
-    attempts c i d (seen ++ rest) (recovered runs) = runs.map (fun chunks => [chunks.flatten]) ∧
-    seen.length = budget ∧ budget + rest.length = r.done ∧
-    (seen.length = n ↔ r.fault = none ∧ n ≤ budget) ∧
-    ∃ t, PostedRetry.Drained c i d z runs t ∧
-      Steps (DMA.machine p (c.registerBank true).spec) z runs.flatten.flatten t ∧
-      t.bus d = [] ∧ t.memory = r.ram ∧
-      t.devices d = seen.foldl (applyByte c) (z.devices d) := by
-  intro r seen budget
-  obtain ⟨ok, path, src, len, run⟩ :=
-    PostedRetry.execute c i d valid s safe sender alias accepted z same empty
-  have count : seen.length = budget := recovered_count c i d accepted
-  obtain ⟨bs, read, size, payload⟩ := CopyOut.payload sender (PostedRetry.retry c i d) ok alias
-  obtain rfl := Option.some.inj (read.symm.trans src)
-  rw [PostedRetry.check, payload] at accepted
-  have regen := ((retry_iff c i d _ _ _).mp accepted).1
-  refine ⟨ok, path, src, regen, count, by rw [← count]; exact len, ?_, run⟩
-  have full := complete_iff c i d ok size (recovered runs)
-  rw [regen] at full
-  simpa only [seen, List.flatten_flatten, List.map_map, Function.comp_def,
-    List.flatten_cons, List.flatten_nil, List.append_nil] using full
 
 /-! Two finite posted schedules on different devices share the same final DMA state. -/
 variable {p : Platform}

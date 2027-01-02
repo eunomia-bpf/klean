@@ -1104,23 +1104,30 @@ def blockers(rows):
     names and functions that already have a summary are not blockers and
     are not counted as affected.
     """
-    def reaches(start, target, seen):
-        if start == target:
-            return True
-        if start in seen:
-            return False
-        seen.add(start)
-        return any(kind == "call" and reaches(j, target, seen)
-                   for block in rows[start]["blocks"] or []
-                   for kind, j in block["acts"])
+    # Reverse adjacency of resolved calls, built once. Synthetic choice rows
+    # are traversed through but never counted as affected.
+    callers = defaultdict(list)
+    for src, row in enumerate(rows):
+        for block in row["blocks"] or []:
+            for kind, j in block["acts"]:
+                if kind == "call":
+                    callers[j].append(src)
 
     found = []
     for i, row in enumerate(rows):
         if row["unit"] == "*" or "summary" in row or row.get("reason") not in ROOT_CAUSES:
             continue
-        affected = sum(1 for j, other in enumerate(rows)
-                       if j != i and other["unit"] != "*" and "summary" not in other
-                       and reaches(j, i, set()))
+        seen = {i}
+        stack = [i]
+        affected = 0
+        while stack:
+            for src in callers.get(stack.pop(), ()):
+                if src in seen:
+                    continue
+                seen.add(src)
+                if rows[src]["unit"] != "*" and "summary" not in rows[src]:
+                    affected += 1
+                stack.append(src)
         found.append(dict(unit=row["unit"], name=row["name"], reason=row["reason"],
                           affected=affected))
     found.sort(key=lambda b: (-b["affected"], b["unit"], b["name"]))

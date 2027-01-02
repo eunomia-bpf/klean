@@ -316,6 +316,7 @@ run_meta do
     ``Solver.EndToEnd.FullWrite.Handler.restores,
     ``Solver.EndToEnd.FullWrite.Handler.loaded,
     ``Solver.EndToEnd.FullWrite.Handled.ready,
+    ``Solver.EndToEnd.FullWrite.Handled.iff_ready,
     -- These three re-exports are defined outside the audited modules.
     ``Solver.EndToEnd.LinkedBlock.mirror_fetch,
     ``Solver.EndToEnd.LinkedBlock.fetched,

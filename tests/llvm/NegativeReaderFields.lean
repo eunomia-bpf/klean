@@ -125,7 +125,9 @@ example : Reader.Fields.checkEntry fieldLayout fieldGood = true := by decide +ke
 example : Reader.Fields.checkEntry ({ fieldLayout with roots := [] } : Reader.Fields.Layout) fieldGood = false := by decide +kernel
 example : Reader.Fields.checkEntry ({ fieldLayout with inputs := [(⟨⟨fieldRoot, 2⟩, 0⟩ : Reader.Fields.Cell)] } : Reader.Fields.Layout) fieldGood = false := by
   decide +kernel
-example : Reader.Fields.checkEntry ({ fieldLayout with inputs := [src, (⟨⟨fieldRoot, 3⟩, 16⟩ : Reader.Fields.Cell)] } : Reader.Fields.Layout) fieldGood = false := by
+example : Reader.Fields.checkEntry ({ fieldLayout with writes := [], inputs := [src, (⟨⟨fieldRoot, 3⟩, 16⟩ : Reader.Fields.Cell)] } : Reader.Fields.Layout) fieldGood = false := by
+  decide +kernel
+example : Reader.Fields.checkEntry ({ fieldLayout with writes := [], inputs := [src, (⟨⟨fieldRoot, 4⟩, 16⟩ : Reader.Fields.Cell)] } : Reader.Fields.Layout) fieldGood = true := by
   decide +kernel
 example : checkEntry
     ({ fieldLayout with offsets := [src.toLocation, dst.toLocation, ⟨fieldRoot, 2 ^ 64⟩] } : Reader.Fields.Layout) fieldGood =
@@ -148,7 +150,8 @@ example : Reader.Fields.check [] fieldLayout (fieldUpdateGep 3) = false := by de
 example : Reader.Fields.check [] fieldLayout (fieldUpdateGep (-1)) = false := by decide +kernel
 example : Reader.Fields.check [] fieldLayout (fieldLoadFrom "q") = true := by decide +kernel
 example : Reader.Fields.check [] fieldLayout (fieldLoadFrom "out") = false := by decide +kernel
-example : Reader.Fields.check [] ({ fieldLayout with roots := [] } : Reader.Fields.Layout) fieldGood = false := by decide +kernel
+example : Reader.Fields.check [] (⟨[fieldRoot], [], [], []⟩ : Reader.Fields.Layout) fieldBare = true := by decide +kernel
+example : Reader.Fields.check [] (⟨[], [], [], []⟩ : Reader.Fields.Layout) fieldBare = false := by decide +kernel
 example : Reader.Fields.check [] fieldLayout (fieldBranchTo "left") = true := by decide +kernel
 example : Reader.Fields.check [] fieldLayout (fieldBranchTo "nowhere") = false := by decide +kernel
 example : Reader.Fields.check [] fieldLayout fieldRetLiteral = true := by decide +kernel

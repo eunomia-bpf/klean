@@ -186,9 +186,30 @@ def lastTest (a : Reduced.State) (g : Option Reduced.Test) : List Stmt → Optio
   | [] => g
   | st :: rest => lastTest (advance a st) (Reduced.testOf a st) rest
 
+/-- Even when the payload is arbitrary, a successful transfer consumes
+a concrete address. Poison cannot be used to continue the block. -/
+def addressOK (r : Rt) : Instr → Prop
+  | .load _ ptr _ | .store _ ptr _ _ => ∃ p, evalVal r 64 ptr = some p
+  | _ => True
+
+private theorem address_internal {r : Rt} {ins : Instr} (ok : internal r ins = true) :
+    addressOK r ins := by
+  cases ins <;> try trivial
+  case load ty ptr al | store ty ptr v al =>
+    cases ty <;> simp only [internal, privatePtr] at ok <;> try contradiction
+    split at ok <;> try contradiction
+    exact ⟨_, by assumption⟩
+
+private theorem address_external {r : Rt} {ty : Ty} {ptr : Val} {resolve : Resolve} {p w}
+    (ok : access resolve r ty ptr = some (p, w)) : ∃ a, evalVal r 64 ptr = some a := by
+  simp only [access, Option.bind_eq_bind, Option.bind_eq_some_iff] at ok
+  obtain ⟨_, _, a, get, _⟩ := ok
+  exact ⟨a, get⟩
+
 /-- Successful scalar steps retain the actual evaluator equation. Memory
 responses are arbitrary and can change only the destination register. -/
 structure Transfer (st : Stmt) (r t : Rt) : Prop where
+  address : addressOK r st.body
   frame : ∀ m, st.result ≠ some m → t.get m = r.get m
   scalar : internal r st.body = true → applyInstr r st.result st.body = some t
 
@@ -228,7 +249,7 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
         Within (n + rest.length + 1) (.running ⟨fn, ⟨p, rest, term⟩, t⟩) := by
       subst eq
       have move : Transfer ⟨name, .call c⟩ r t :=
-        ⟨keeps, fun inside => absurd (external.symm.trans inside) Bool.false_ne_true⟩
+        ⟨trivial, keeps, fun inside => absurd (external.symm.trans inside) Bool.false_ne_true⟩
       have none : scalarCall c = none := by
         cases h : scalarCall c <;> simp_all [Effect.localCall]
       have eq : advance a ⟨name, .call c⟩ = Reduced.advance a ⟨name, .call c⟩ := by
@@ -246,7 +267,7 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
     · rename_i inside
       split
       · rename_i run
-        exact tail _ ⟨Reduced.frame inside run, fun _ => run⟩
+        exact tail _ ⟨address_internal inside, Reduced.frame inside run, fun _ => run⟩
           (advance_sound h inside run) (Reduced.test_sound h run)
       · exact fun _ => stopped ..
     · rename_i outside
@@ -254,26 +275,28 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
       cases i <;> simp only [internal, not_true_eq_false] at outside
       case call c => exact (outside (by simp [calls c rfl])).elim
       case load ty ptr al =>
-        have read (v : Scalar) : Transfer ⟨name, .load ty ptr al⟩ r (r.bindResult name v) := by
-          refine ⟨?_, fun h => (outside h).elim⟩
-          intro m ne
-          cases name with
-          | none => rfl
-          | some k => exact Loop.get_set_ne _ _ (fun eq => ne (congrArg some eq.symm))
-        have loaded (v : Scalar) : Valid (r.bindResult name v) (advance a ⟨name, .load ty ptr al⟩) := by
-          have eq : advance a ⟨name, .load ty ptr al⟩ = Reduced.advance a ⟨name, .load ty ptr al⟩ := by
-            cases name <;> rfl
-          rw [eq]
-          refine ⟨Reduced.update (st := ⟨name, .load ty ptr al⟩) (t := r.bindResult name v)
-            h (read v).frame (fun _ _ => trivial), trivial⟩
         dsimp only
         split
-        · intro res
+        case _ pa w hit =>
+          have addr := address_external hit
+          have read (v : Scalar) : Transfer ⟨name, .load ty ptr al⟩ r (r.bindResult name v) := by
+            refine ⟨addr, ?_, fun h => (outside h).elim⟩
+            intro m ne
+            cases name with
+            | none => rfl
+            | some k => exact Loop.get_set_ne _ _ (fun eq => ne (congrArg some eq.symm))
+          have loaded (v : Scalar) : Valid (r.bindResult name v) (advance a ⟨name, .load ty ptr al⟩) := by
+            have eq : advance a ⟨name, .load ty ptr al⟩ = Reduced.advance a ⟨name, .load ty ptr al⟩ := by
+              cases name <;> rfl
+            rw [eq]
+            refine ⟨Reduced.update (st := ⟨name, .load ty ptr al⟩) (t := r.bindResult name v)
+              h (read v).frame (fun _ _ => trivial), trivial⟩
+          intro res
           cases res <;> first | exact tail _ (read _) (loaded _) trivial | exact stopped ..
-        · exact fun _ => stopped ..
+        exact fun _ => stopped ..
       case store ty ptr v al =>
-        have write : Transfer ⟨name, .store ty ptr v al⟩ r r :=
-          ⟨fun _ _ => rfl, fun h => (outside h).elim⟩
+        have write (addr : ∃ a, evalVal r 64 ptr = some a) : Transfer ⟨name, .store ty ptr v al⟩ r r :=
+          ⟨addr, fun _ _ => rfl, fun h => (outside h).elim⟩
         have stored : Valid r (advance a ⟨name, .store ty ptr v al⟩) := by
           have eq : advance a ⟨name, .store ty ptr v al⟩ = Reduced.advance a ⟨name, .store ty ptr v al⟩ := by
             cases name <;> rfl
@@ -282,10 +305,12 @@ theorem block_effects {fn : Fn} {p : String} {term : Term} {body : List Stmt}
             h (fun _ _ => rfl) (fun _ _ => trivial), trivial⟩
         dsimp only
         split
-        · intro res
-          cases res <;> first | exact tail r write stored trivial | exact stopped ..
-        · intro res
-          cases res <;> first | exact tail r write stored trivial | exact stopped ..
+        · have move := write (address_external (resolve := resolve) (ty := ty) (by assumption))
+          intro res
+          cases res <;> first | exact tail r move stored trivial | exact stopped ..
+        · have move := write (address_external (resolve := resolve) (ty := ty) (by assumption))
+          intro res
+          cases res <;> first | exact tail r move stored trivial | exact stopped ..
         · exact fun _ => stopped ..
 
 /-- Discharge a block against an arbitrary postcondition on each actual
@@ -678,4 +703,103 @@ theorem Verified.bound {fn : Fn} {args : List Word} {rt : Rt} {tr : Trace}
   obtain ⟨m, _, total⟩ := post tr t n path
   omega
 
+namespace Direct
+
+/-- One instruction of an effect frame. A named call cannot take a shortcut
+through the ordinary response rule. -/
+inductive Local : Control → Control → Prop where
+  | tau {f x} (resolve) : next resolve f = .tau x → Local (.running f) x
+  | ret {f v} (resolve) : next resolve f = .ret v → Local (.running f) (.halted v)
+  | effect {f req k} (resolve res) : next resolve f = .vis req k →
+      (∀ name, req ≠ .call name) → Local (.running f) (k res)
+
+inductive Steps : Control → Nat → Control → Prop where
+  | stop (x) : Steps x 0 x
+  | step {x y z n} : Local x y → Steps y n z → Steps x (n+1) z
+
+theorem Local.drop {x y n} (step : Local x y) (h : Within n x) :
+    ∃ m, n = m+1 ∧ Within m y := by
+  cases step with
+  | tau addr eq | ret addr eq | effect addr _ eq _ =>
+    cases n with
+    | zero => contradiction
+    | succ n =>
+      have a := h.1 addr
+      rw [eq] at a
+      exact ⟨n, rfl, by first | exact a | exact a _⟩
+
+theorem Steps.bound {x y n m} (path : Steps x n y) (h : Within m x) : n ≤ m := by
+  induction path generalizing m with
+  | stop => exact Nat.zero_le _
+  | step step _ ih =>
+    obtain ⟨_, rfl, left⟩ := step.drop h
+    exact Nat.succ_le_succ (ih left)
+
+/-- The callee runs with arbitrary inputs. Its actual return crosses the
+effect interface. Include prefixes that end inside the callee, before pop. -/
+inductive Prefix (leaf : Fn) : Control → Nat → Prop where
+  | stop (x) : Prefix leaf x 0
+  | step {x y n} : Local x y → Prefix leaf y n → Prefix leaf x (n+1)
+  | push {f k args rt x y m} (addr) :
+      next addr f = .vis (.call leaf.name) k → enter leaf args rt = some x →
+      Steps x m y → Prefix leaf (.running f) (m+1)
+  | pop {f k args rt x v m n res} (addr) :
+      next addr f = .vis (.call leaf.name) k → enter leaf args rt = some x →
+      Steps x m (.halted v) →
+      (res = .unit ∨ res = match v with
+        | .word w => EffectResponse.word w.toUInt64
+        | .poison => .poison) →
+      Prefix leaf (k res) n → Prefix leaf (.running f) (m+2+n)
+
+def boundTo (fn leaf : Fn) : Bool :=
+  fn.blocks.all fun b => b.body.all fun st => match st.body with
+    | .call a => localCall a || match a.callee with
+      | .fn name => name == leaf.name
+      | _ => false
+    | _ => true
+
+def Entry (leaf : Fn) (limit : Nat) :=
+  ∀ args rt, ∃ x, enter leaf args rt = some x ∧ Within limit x
+
+theorem Prefix.bound {leaf : Fn} {x n m cost} (path : Prefix leaf x n)
+    (callee : Entry leaf cost) (h : Within m x) : n ≤ m * (cost+2) := by
+  induction path generalizing m with
+  | stop => exact Nat.zero_le _
+  | step step _ ih =>
+    obtain ⟨_, rfl, left⟩ := step.drop h
+    rw [Nat.succ_mul]
+    have := ih left
+    omega
+  | push addr eq start run =>
+    obtain ⟨_, entry, init⟩ := callee _ _
+    cases Option.some.inj (start.symm.trans entry)
+    have := run.bound init
+    cases m with
+    | zero => contradiction
+    | succ m => rw [Nat.succ_mul]; omega
+  | pop addr eq start run _ _ ih =>
+    obtain ⟨_, entry, init⟩ := callee _ _
+    cases Option.some.inj (start.symm.trans entry)
+    have := run.bound init
+    cases m with
+    | zero => contradiction
+    | succ m =>
+      have out := h.1 addr
+      rw [eq] at out
+      have tail := ih (out _)
+      rw [Nat.succ_mul]
+      omega
+
+def Verified (fn leaf : Fn) (limit : Nat) :=
+  directBody fn = true ∧ boundTo fn leaf = true ∧ Cutpoint.internalBody leaf = true ∧
+    ∀ args rt, ∃ x, enter fn args rt = some x ∧ ∀ n, Prefix leaf x n → n ≤ limit
+
+theorem verified {fn leaf : Fn} {limit cost : Nat} (caller : Responding fn limit)
+    (binds : boundTo fn leaf = true) (inside : Cutpoint.internalBody leaf = true)
+    (callee : Entry leaf cost) : Verified fn leaf (limit * (cost+2)) := by
+  refine ⟨caller.1, binds, inside, fun args rt => ?_⟩
+  obtain ⟨x, start, init⟩ := caller.2.2 args rt
+  exact ⟨x, start, fun _ path => path.bound callee init⟩
+
+end Direct
 end Solver.Certificate.LoopBound

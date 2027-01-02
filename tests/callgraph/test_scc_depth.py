@@ -10,6 +10,63 @@ ROOT = Path(__file__).resolve().parents[2]
 
 
 class ContinuationDepthTest(unittest.TestCase):
+    def test_ranked_reset_and_variable_latch(self):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        ir = """define void @flush(ptr %base, ptr %other) {
+entry:
+  %a = getelementptr i8, ptr %base, i64 8
+  %b = getelementptr i8, ptr %base, i64 16
+  %x = load ptr, ptr %a
+  %y = load ptr, ptr %b
+  %same = icmp eq ptr %x, %y
+  br i1 %same, label %end, label %copy
+copy:
+  store ptr %y, ptr %a
+  call void @flush(ptr %base, ptr %other)
+  br label %end
+end:
+  ret void
+}
+
+define void @walk(i32 %n, i32 %limit) {
+entry:
+  %stop = icmp eq i32 %n, 0
+  br i1 %stop, label %end, label %start
+start:
+  %dec = sub i32 %n, 1
+  br label %loop
+loop:
+  %i = phi i32 [ 0, %start ], [ %next, %loop ]
+  call void @walk(i32 %dec, i32 %limit)
+  %next = add i32 %i, 1
+  %more = icmp ult i32 %next, %limit
+  br i1 %more, label %loop, label %end
+end:
+  ret void
+}
+"""
+        rows, _, bodies, ranked = replay.propose({"input.ll": ir}, None)
+        self.assertEqual(len(ranked), 2)
+        self.assertTrue(all(p["order"] for p in ranked.values()))
+        proof = replay.scc.render_ranked(rows, ranked)
+
+        def check(inputs):
+            head = "import Solver.CallGraph.SccSummary\nimport Solver.AxiomGate\nopen Klean.Llvm\n"
+            code = "".join(f"namespace Input{i}\n{fn}\nend Input{i}\n" for i, (fn, _) in inputs.items())
+            return subprocess.run(["lake", "env", "lean", "-j1", "-M3200", "-DwarningAsError=true", "--stdin"],
+                                  cwd=ROOT, input=head + code + proof, text=True, capture_output=True)
+
+        ok = check(bodies)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        for change in (ir.replace("store ptr %y", "store ptr %x"),
+                       ir.replace("call void @flush(ptr %base", "call void @flush(ptr %other"),
+                       ir.replace("icmp ult", "icmp ule"), ir.replace("add i32 %i, 1", "add i32 %i, 0")):
+            rejected = check(replay.propose({"input.ll": change}, None)[2])
+            self.assertNotEqual(rejected.returncode, 0)
+            self.assertEqual(rejected.stdout.count("recursive proof failed"), 1, rejected.stdout)
+
     def test_ranked_self_calls(self):
         ir = """define void @down(i32 %n) {
 entry:

@@ -126,6 +126,87 @@ The outer scale includes initialization and the entire inner range. Every
 reachable branch, including early exits, has to pay for its successor.
 The checker proves strict descent of total credit by strong induction.
 
+### Address-dependent induction and direct execution for #1016
+
+Use the zero-visit command below on the same Clang 19.1.7 inventories,
+with `LAKE_JOBS=1` and `LEAN_NUM_THREADS=1`. The prior replay is the
+comparison baseline. Each row counts distinct (IR file, function) pairs
+with kernel-checked certificates and a successful AxiomGate audit.
+
+| Snapshot | Cyclic | Internal | Direct | Internal + direct | Returning | All inductive | Call-free cycles | Nested |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| musl 1.2.5 | 362 | 27 | 41 | 68 | 13 | 81 | 45 | 6 |
+| BusyBox 1.37.0 | 224 | 16 | 15 | 31 | 4 | 35 | 24 | 3 |
+| Linux 7.4 | 4,425 | 181 | 423 | 604 | 260 | 864 | 365 | 76 |
+| Total | 5,011 | 224 | 479 | 703 | 277 | 980 | 434 | 85 |
+| Prior | 5,011 | 208 | 446 | 654 | 260 | 914 | 405 | 72 |
+
+All 914 prior pairs remain. Internal requires the whole emitted body to
+pass `Cutpoint.internalBody`. The call-free cycle column adds 210 callers
+with a separate `LocalCycles` proof. The nested column includes 17 internal,
+43 direct and 25 returning proofs. Three internal musl functions contain
+unsized access placeholders (`wmemcpy`, `__procfdname`, `__dn_expand`).
+Excluding them leaves 221 internal, 700 comparable, 977 total, 431 with
+call-free cycles and 84 nested. The same exclusion previously left 207
+internal. A step bound permits faults and gives no memory safety guarantee.
+
+The new rules follow concrete operands backwards from executed addresses
+and branch conditions, including GEP indices and the condition of a
+select. They never require an unused select arm. The checker distinguishes
+a signed no-overflow step observed on another edge, a contracting unsigned
+division, and a unit step towards a stable word modulo its width. None of
+these rules assumes that an arbitrary sequence of loads eventually changes.
+
+Of 462 internal cyclic bodies remaining after the extractor exclusions,
+238 are still open. Classify each by the first matching pattern in a
+cyclic component without a proposed rank. In 95, an add, subtract, shift
+or unsigned division has a phi result as its left operand. Another 118
+use a phi result as a GEP base. The remaining 25 have neither pattern.
+This profile describes the remaining search space.
+
+**Loaded termination.** Two separate Linux `strlen` bodies in
+`arch/x86/boot/compressed/string.c` and `lib/string.c` have a `Sentinel`
+receipt. For an initialized, unpoisoned private span with its first zero
+at offset n, replay reaches the exit after n + 2 block visits including
+entry. The increment also runs on the final byte, so the layout must
+allow that additional address without wrapping. These conditional
+results add nothing to the unconditional counts above.
+
+**Executed calls.** Three Linux direct callers also have a `Transitive`
+receipt. Each binds all external calls to one in-unit body, with a call
+inside a cyclic component. The bound covers every prefix, including
+prefixes ending inside the callee. For caller limit C and callee limit L, the bound is C × (L + 2),
+allowing for a push and a pop on each invocation.
+
+| Caller | Callee | Callee limit | Combined limit |
+| --- | --- | ---: | ---: |
+| `prandom_bytes_state` | `prandom_u32_state` | 38 | 13281655733070877165320 |
+| `ip4_string` | `put_dec_trunc8` | 47 | 9038904612112138508514 |
+| `__next_mem_range_rev` | `should_skip_region` | 38 | 313059777567263386470421791813342309915960 |
+
+A separate kernel check witnessed a 101-step prefix of `prandom_bytes_state`
+with an eight-byte request, zero-initialized private blocks of 16 and 12
+bytes, and two completed 38-step calls. The 23 caller steps include the
+two calls, with two more steps for pops.
+
+The execution relation is at the SSA effect interface. It quantifies
+over callee inputs and propagates the return response. It does not
+establish binary linkage, ABI argument transfer or a bound on the linked
+hardware machine. Root overlap with the 201 direct-call step bounds is
+zero. Their search excludes every cyclic CFG, and `callees.step_calls`
+rejected each of these roots. Keep the two theorem families separate.
+
+**Shared analysis.** The Linux sweep passes one `ReducedProduct` per
+function to selector, store and loop proposals. When a step proof admits
+short argument lists, the weaker entry facts get a separate fixed point
+if needed. Conditional selector proofs retain the backward slice for
+load and call contracts. On 16,979 Linux functions, three used one
+inference and four incoming cuts each across all three properties
+(`xz_crc32_init`, `wait_bit_init`, `early_ioremap_setup`). Linear ranks
+use the reachable labels and check every edge independently. Interval
+ranks also embed the cut environments. `test_shared_cuts` checks object
+identity, one fixed point, the emitted interval rows and both replays.
+
 ### Zero-visit loop replay for #1016
 
 Run once per snapshot on the same three Clang 19.1.7 IR inventories

@@ -1,5 +1,6 @@
 """Regression tests for indirect call-table linkage and cross-unit ambiguity."""
 import json
+import re
 from pathlib import Path
 import struct
 import subprocess
@@ -14,6 +15,39 @@ import indirect_targets as indirect  # noqa: E402
 
 
 class IndirectTargetsLinkageTest(unittest.TestCase):
+    def test_stable_global_field(self):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        source = self._header + """
+@ops = dso_local global %record { %tag zeroinitializer, ptr @handler }
+define internal i32 @handler() {
+entry:
+  ret i32 0
+}
+"""
+        reader = self._header + """
+@ops = external global %record
+define i32 @invoke() {
+entry:
+  store i32 1, ptr @ops
+  %p = load ptr, ptr getelementptr inbounds (i8, ptr @ops, i64 8)
+  %v = call i32 %p()
+  ret i32 %v
+}
+"""
+
+        def site(unit):
+            rows, _, _, _ = replay.propose({"def.ll": source, "use.ll": unit}, None)
+            return rows[1]["sites"][0]
+
+        self.assertEqual(site(reader)["slots"], [("ops", 8)])
+        self.assertEqual(site(reader)["targets"], [0])
+        for change in ("store i64 1, ptr getelementptr inbounds (i8, ptr @ops, i64 4)",
+                       "call void @escape(ptr @ops)", "store ptr null, ptr getelementptr (i8, ptr @ops, i64 8)"):
+            self.assertFalse(site(reader.replace("store i32 1, ptr @ops", change))["targets"])
+        self.assertFalse(site(reader.replace("call i32", "call i64"))["targets"])
+
     def test_interposable_linkages_are_skipped(self):
         interposable = [
             "weak",
@@ -485,7 +519,7 @@ entry:
             self.assertNotEqual(caller["sites"][0]["relocations"][1]["input_function"][2], 0)
 
             def check():
-                return subprocess.run(["lake", "env", "lean", "-j1", replay], cwd=ROOT,
+                return subprocess.run(["lake", "env", "lean", "-j1", "-DwarningAsError=true", "-M3200", replay], cwd=ROOT,
                                       capture_output=True, text=True)
 
             good = check()
@@ -502,6 +536,13 @@ entry:
                     changed[offset:offset + width] = value.to_bytes(width, "little")
                     obj.write_bytes(changed)
                     self.assertNotEqual(check().returncode, 0)
+            with self.subTest("swap two complete relocation records"):
+                changed = bytearray(original)
+                second = start + 24 * caller["sites"][0]["relocations"][1]["index"]
+                changed[record:record+24], changed[second:second+24] = (
+                    original[second:second+24], original[record:record+24])
+                obj.write_bytes(changed)
+                self.assertNotEqual(check().returncode, 0)
             # The section's last record belongs to @spare, which no column
             # names. Move only its r_offset onto the first record's slot.
             with self.subTest("second record"):
@@ -513,6 +554,18 @@ entry:
                 obj.write_bytes(changed)
                 self.assertNotEqual(check().returncode, 0)
             obj.write_bytes(original)
+            with self.subTest("missing read binding"):
+                replay.write_text(re.sub(r"^def reads : .*", "def reads : List Read := []", code, flags=re.M))
+                self.assertNotEqual(check().returncode, 0)
+            with self.subTest("site has a different signature"):
+                abi = caller["sites"][0]["abi"]
+                site = f'.known {abi} ⟨{caller["sites"][0]["initial"]},'
+                self.assertIn(site, code)
+                replay.write_text(code.replace(site, site.replace(f".known {abi}", f".known {abi+1}"), 1))
+                failed = check()
+                self.assertNotEqual(failed.returncode, 0)
+                proof_line = next(n for n, line in enumerate(code.splitlines(), 1) if "Column.bound (" in line)
+                self.assertIn(f"Replay.lean:{proof_line}:", failed.stdout)
             # The twin table has equal targets; only its identity differs.
             with self.subTest("other table"):
                 lines = code.splitlines()

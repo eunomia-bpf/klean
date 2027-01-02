@@ -48,6 +48,11 @@ UNITS = {
                      + call("deeper") + DEC + "  br label %out\nout:\n  ret void\n")
             + define("grows", "  br label %loop\nloop:\n" + INC
                      + "  br i1 %c, label %loop, label %out\nout:\n  ret void\n")
+            # Callers of unbounded recursion keep their net change.
+            + straight("over", call("deeper"), INC, call("deeper"), DEC)
+            # Releasing before each recursion has no finite requirement.
+            + define("drains", "  br i1 %c, label %more, label %out\nmore:\n" + DEC
+                     + call("drains") + "  br label %out\nout:\n  ret void\n")
             + straight("twice", call("either")),
     "b.ll": straight("either", INC)
             + straight("handler_fn", INC, DEC) + straight("nonhandler_fn", INC),
@@ -157,6 +162,9 @@ class ResourceTest(unittest.TestCase):
             "handler_fn": (0, 1, [0]), "nonhandler_fn": (0, 1, [1]),
             "via_indirect": (0, 0, [0]), "via_undefined": (0, 0, [0]),
             "via_asm": (0, 0, [0]), "namesake": (0, 0, [0])})
+        self.assertEqual(
+            {f["name"]: (f["req"], f["deltas"]) for f in report["net_only"]},
+            {"deeper": (0, [0]), "over": (0, [0])})
         # Handler-eligible: entry requirement 0 and no nonzero net change.
         # nested, weighted, again, reads, other, handler_fn, and both either
         # summaries qualify; lock and nonhandler_fn do not. Among the
@@ -165,7 +173,7 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(report["stats"]["interrupt_handlers"], 11)
         self.assertEqual(report["stats"]["interrupt_handlers_without_assumed_callees"], 7)
         self.assertEqual(report["stats"]["unsummarized"], {
-            "unmodeled counter update": 14, "callee without summary": 2, "unbounded height": 1,
+            "unmodeled counter update": 14, "callee without summary": 3, "unbounded height": 2,
             "no fixed point": 1})
         # Root-cause blockers, largest blast radius first. `opaque` leaves
         # `above` behind and `quoted` leaves `indirectly`; the other 12

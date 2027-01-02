@@ -337,7 +337,7 @@ theorem StateBelow.arrive {r t : Rt} (h : StateBelow r t) (label : String) :
 
 /-- Instructions whose execution is monotone in definedness. -/
 def monotoneInstr : Instr → Bool
-  | .gep .. | .store .. | .freeze .. | .checked .. => false
+  | .gep .. | .store .. | .freeze .. | .checked .. | .insertvalue .. => false
   | .call c => (scalarCall c).isSome
   | _ => true
 
@@ -348,7 +348,7 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
   have mem : t.mem = r.mem := by rw [h.rest]
   have pred : t.pred = r.pred := by rw [h.rest]
   cases i with
-  | gep | store | freeze | checked => simp [monotoneInstr] at ok
+  | gep | store | freeze | checked | insertvalue => simp [monotoneInstr] at ok
   | binop op flags w a b =>
     simp only [applyInstr, Option.bind_eq_bind, Option.bind_eq_some_iff, Option.pure_def,
       Option.some.injEq] at run ⊢
@@ -477,7 +477,6 @@ theorem apply_below {r t : Rt} (h : StateBelow r t) (name : Option String) {i : 
     obtain ⟨x, hx, rfl⟩ := run
     have hpairs : t.pairs = r.pairs := by rw [h.rest]
     exact ⟨_, ⟨x, by simpa [Rt.project, hpairs] using hx, rfl⟩, h.bind name (.refl x)⟩
-  | insertvalue => simp [applyInstr] at run
   | extram => simp [applyInstr] at run
 
 def monotoneBlock (b : Block) : Bool := b.body.all fun s => monotoneInstr s.body

@@ -75,6 +75,11 @@ def counters(rules, resource):
             and effects_of(rules.get(("asm", role + "Inc"), []), resource) == ["acq"]}
 
 
+def flag_masks(rules):
+    """Bits each bound counter keeps as flags, from the pack's [flag_masks]."""
+    return {key[1]: mask for key, mask in rules.items() if key[0] == "flag_masks"}
+
+
 def update(site, selector, bound, flags):
     """Actions of an uncovered instruction on a bound counter, or None if its
     effect is not determined by the template and a constant operand."""
@@ -122,9 +127,10 @@ def template_names(site, names):
     return any(re.search(rf"(?<![\w.]){re.escape(n)}(?![\w.$])", text) for n in names)
 
 
-def scan(unit, path, rules, resource, flags=0):
+def scan(unit, path, rules, resource, flags=0, masks=None):
     """Keep the control flow, the ordered counter actions and the direct calls."""
     bound = counters(rules, resource)
+    masks = flag_masks(rules) if masks is None else masks
     for fn in extract.iter_functions(path.read_text()):
         name = fn["name"]
         if not name:
@@ -179,7 +185,9 @@ def scan(unit, path, rules, resource, flags=0):
                     acts += [(a, 1) for a in found]
                 elif "site" in ins:
                     if any(names_global(o, n) for o in ins["site"]["operands"] for n in bound):
-                        found = update(ins["site"], selector, bound, flags)
+                        name = next(n for n in bound if any(names_global(o, n)
+                                                            for o in ins["site"]["operands"]))
+                        found = update(ins["site"], selector, bound, flags | masks.get(name, 0))
                         if found is None:
                             row["reason"] = "unmodeled counter update"
                             break
@@ -666,8 +674,9 @@ run_meta do
 
 def analyze(paths, rules, resource, limit, flags=0):
     rows, aliases = [], {}
+    masks = flag_masks(rules)
     for unit, path in paths:
-        rows += list(scan(unit, path, rules, resource, flags))
+        rows += list(scan(unit, path, rules, resource, flags, masks))
         aliases.update({(unit, name): value
                         for name, value in aliases_of(path.read_text()).items()})
     graph = resolve(rows, aliases)
@@ -731,7 +740,8 @@ def main():
                     help="entered with the counter at zero; fail if it requires more")
     ap.add_argument("--limit", type=int, default=16, help="most heights per block")
     ap.add_argument("--flag-mask", type=lambda s: int(s, 0), default=0,
-                    help="counter bits that are flags; and/or confined to them is no change")
+                    help="counter bits that are flags, in addition to the pack's "
+                         "[flag_masks]; and/or confined to them is no change")
     ap.add_argument("--out-dir", type=Path, required=True)
     ap.add_argument("--json", type=Path)
     ap.add_argument("--propose-only", action="store_true", help="skip Lean replay")

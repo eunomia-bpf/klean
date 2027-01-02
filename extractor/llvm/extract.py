@@ -1283,15 +1283,8 @@ class DebugFields:
         self.counts = {}
         self.records = {}
         self.context = {}
-        # LLVM's default pointer size is 64 bits unless overridden for AS0.
-        self.pointer_bits = "64"
-        layout = ""
         for line in lines:
-            if line.startswith("target datalayout"):
-                layout = line
-                if match := re.search(r'["-]p0?:(\d+):', line):
-                    self.pointer_bits = match[1]
-            elif line.startswith("%"):
+            if line.startswith("%"):
                 m = TYPE_RE.match(line)
                 if m:
                     self.types["%" + m[1]] = m[2]
@@ -1311,7 +1304,8 @@ class DebugFields:
                     key, _, elements = line.partition(" = !{")
                     self.elements[key] = elements[:-1]
 
-        self.abi = DataLayout(layout, self.types)
+        self.abi = DataLayout("\n".join(lines), self.types)
+        self.pointer_bits = str(self.abi.pointers[0][0])
 
     def node(self, ref):
         # Decode only the small subset reachable from GEP bases.
@@ -1615,6 +1609,26 @@ def parse_types(text):
     return out
 
 
+# LLVM separates tokens by any whitespace or comments.
+LLVM_GAP = r"(?:\s|;[^\n]*\n|/\*(?:[^*]|\*(?!/))*\*/)"
+# Strings and comments are consumed first, so their text declares nothing.
+DATALAYOUT = re.compile(
+    r'"[^"]*"|;[^\n]*|/\*(?:[^*]|\*(?!/))*\*/'
+    rf'|(?<![\w$.%@!#-])(target{LLVM_GAP}+datalayout)(?![\w$.-])'
+    rf'(?:{LLVM_GAP}*={LLVM_GAP}*"([^"]*)")?')
+
+
+def datalayout_spec(text):
+    """The declared layout: None if absent, False if it cannot be read."""
+    spec = None
+    if "datalayout" in text:
+        for m in DATALAYOUT.finditer(text):
+            if m[1]:
+                # The last directive wins. Escapes are not decoded here.
+                spec = False if m[2] is None or "\\" in m[2] else m[2]
+    return spec
+
+
 class DataLayout:
     """Fixed-size LLVM allocation layouts, in bits, scoped to one module."""
 
@@ -1627,12 +1641,14 @@ class DataLayout:
         self.pointers = {0: (64, 64)}
         self.non_integral = set()
         self.indexes = {0: 64}
-        self.pointer_specs_known = True
         self.aggregate = 8
-        line = re.search(r'^target datalayout\s*=\s*"([^"]+)"', text, re.M)
-        self.available = bool(line)
-        self.little_endian = bool(line and "e" in line[1].split("-"))
-        for part in line[1].split("-") if line else ():
+        spec = datalayout_spec(text)
+        self.declared = spec is not None
+        self.available = isinstance(spec, str)
+        self.pointer_specs_known = spec is not False
+        parts = spec.split("-") if self.available else []
+        self.little_endian = "e" in parts
+        for part in parts:
             if m := re.fullmatch(r"p(\d*):(\d+):(\d+)(?::\d+){0,2}", part):
                 self.pointers[int(m[1] or 0)] = int(m[2]), int(m[3])
                 parts = part.split(":")
@@ -2276,12 +2292,16 @@ MODELED_LAYOUT = 'target datalayout = "e-i64:64-i128:128"'
 def alloca_extent_agrees(source, resolved, types, abi):
     """Whether the model gives an allocation element the module's stride.
 
-    Without a usable module layout there is no source stride to compare, so
-    named types nested in an array or record stay unresolved.
+    A declared layout that cannot be read admits only byte-sized elements,
+    whose stride no layout changes. Without any declared layout there is no
+    source stride to compare, so named types nested in an array or record stay
+    unresolved.
     """
     if lean_alloca_ty(resolved) is None:
         return True  # Already unresolved at emission.
     if not abi.available:
+        if abi.declared:
+            return bool(re.fullmatch(r"(?:\[\d+ x )*i[1-8]\]*", resolved))
         return not has_nested_name(source, types)
     actual = abi.layout(resolved)
     modeled = DataLayout(MODELED_LAYOUT, {}).layout(resolved)

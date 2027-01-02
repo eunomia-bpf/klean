@@ -55,7 +55,10 @@ klean-solve flow resource --work-dir <ir> --pack counter.toml --out-dir <certs> 
 
 Pack `acquire`, `release` and `requires` actions become operations on one
 nonnegative counter. Constant additions to a global counter declared by the
-pack are weighted. Each function receives an entry requirement, a peak and its
+pack are weighted. The pack's `[flag_masks]` table declares, per bound
+counter, the bits that hold flags rather than nesting, so an `andq`/`orq`
+confined to those bits is no change; `--flag-mask` adds bits on the command
+line. Each function receives an entry requirement, a peak and its
 alternative net changes, so a release helper states what its caller must hold
 instead of failing locally. [Compose](Solver/Resource/Compose.lean) checks the
 call graph, including recursion, and

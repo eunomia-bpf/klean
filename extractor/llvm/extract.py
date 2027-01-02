@@ -1259,8 +1259,10 @@ def parse_one_insn(text, triple="", *, abi=None):
                             parts[1])
                         if not value:
                             return {"result": result, "op": "extram", "raw": s[:200]}
+                        # Read the validated scalar token itself so a tab after
+                        # the member type does not split a quoted name.
                         return {"result": result, "op": kw, "ty": ty,
-                                "v": field[1], "insert": flow_operand(parts[1], abi),
+                                "v": field[1], "insert": flow_operand(value[1], abi, member),
                                 "idx": int(index[1])}
             # A pair-shaped aggregate with a surplus operand does not fit
             # the pair grammar at all: refuse it as `extram` instead of

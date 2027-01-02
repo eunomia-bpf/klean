@@ -2,7 +2,7 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `acd4551c` (PR #1738, the current
+This scoreboard is consolidated at `66703b0a` (PR #1765, the current
 `origin/main` HEAD), superseding the `d970dd5b` (PR #1441)
 consolidation below. No headline count in this refresh was
 re-measured: every updated row reconciles against the exact merged
@@ -39,7 +39,12 @@ across physical lines (`e43b9d85`, PR #1720), negative soundness
 pins for sign-extension sign-bit boundaries (`1abee07f`, PR #1726),
 preemption adequacy counted only for receipts that prove it
 (`c3425ae7`, PR #1728) and negative soundness pins for unmodelled
-terms and successor heights (`acd4551c`, PR #1738). Of these only
+terms and successor heights (`acd4551c`, PR #1738), competing LLVM
+definitions counted by symbol identity (`1b177125`, PR #1697),
+orphaned negative soundness suites wired into CI (`fc7cd26c`,
+PR #1753), Flow barrier admission gated on the checked marker shape
+(`792e93fe`, PR #1749) and `test_has_extram` wired into the Forward
+selector certificates CI step (`66703b0a`, PR #1765). Of these only
 `aee449b2` changes a count cited here: the inline-assembly
 inventory it moves (21,820 / 17,086 / 14,278, 249 remaining) is
 the row refreshed below. The header revision cited before the
@@ -124,8 +129,8 @@ below, which record the producing replays.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `acd4551c`
-(PR #1738) as the provenance index, superseding the `d970dd5b`
+This refresh consolidates `origin/main` at revision `66703b0a`
+(PR #1765) as the provenance index, superseding the `d970dd5b`
 (PR #1441) index it replaces. Every updated row cites the exact
 merged commit that produced it; the remaining rows retain their
 earlier property-specific measurements and are not re-measured here.
@@ -148,7 +153,7 @@ python3 scripts/check_scoreboard.py --check-git --require-git-ok
 | Inductive SSA loop bounds | `65fcca87` (PR #1489) | 871 / 5,011 combined comparable; 1,219 expanded |
 | Universal SSA-to-binary translation validation | `d116b91b` (PR #1499) | 1,263 strict / 1,351 body universal proofs |
 | 4-layer closed null-write and exit-group handoff | `5602f72f` (PR #1554) | 1 / 1 / 1 / 1 over 1,052 linked ELF instructions |
-| Current `origin/main` HEAD (inline assembly updated at `aee449b2`; no other count changed since `5602f72f`) | `acd4551c` (PR #1738) | Negative soundness pins for unmodelled terms and successor heights; no scoreboard count re-measured since `aee449b2` (PR #1705) |
+| Current `origin/main` HEAD (inline assembly updated at `aee449b2`; no other count changed since `5602f72f`) | `66703b0a` (PR #1765) | `test_has_extram` wired into Forward selector certificates CI; no scoreboard count re-measured since `aee449b2` (PR #1705) |
 | Architecture consolidation | `3ffd0eb8` (PR #1466) | `EndToEnd/*.lean` 26, `Linked*.lean` 22 |
 | Console replay: syscall register restore | `6bbaa611` (PR #1213) | `entry_SYSCALL_64` save/restore bound to loaded `vmlinux` bytes |
 | Console replay: RAM-coherent user stores | `3949025c` (PR #1340) | Linux 7.4 `do_syscall_64` fast-path replay |

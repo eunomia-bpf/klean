@@ -55,6 +55,11 @@ class LLVMReader(unittest.TestCase):
             with self.assertRaises(ValueError):
                 extract.extract_file(bc)
 
+    def test_module_comments(self):
+        source = '; module\nsource_filename = "a;b" ; name\ndefine void @f() { ret void }\n'
+        self.assertEqual(extract.strip_comment(source),
+                         '\nsource_filename = "a;b" \ndefine void @f() { ret void }\n')
+
     def test_intrinsic_declaration_range(self):
         fn, = extract.parse_ll("""
 define i32 @pop(i32 %x) {

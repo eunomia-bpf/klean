@@ -268,7 +268,10 @@ def split_top(s, sep=","):
 
 
 def strip_comment(s):
-    return s[:next((i for i, c, _ in _positions(s) if c == ";"), len(s))]
+    """Remove each line's comment while preserving quoted semicolons."""
+    def code(line):
+        return line[:next((i for i, c, _ in _positions(line) if c == ";"), len(line))]
+    return "\n".join(map(code, s.split("\n")))
 
 
 def closing_paren(body, start):

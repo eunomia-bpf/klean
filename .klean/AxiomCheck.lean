@@ -47,7 +47,7 @@ import Solver.Binary.LinkedTable
 import Solver.Certificate.LinkedPointer
 import Solver.EndToEnd.LinkedAllocation
 import Solver.EndToEnd.LinkedRange
-import Solver.EndToEnd.LinkedWritesBound
+import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.Flow.SSA
 import Solver.EndToEnd.Instruction
@@ -77,6 +77,7 @@ import Solver.Llvm.Effect
 import Solver.Llvm.Symbolic
 import Solver.Llvm.Loop
 import Solver.Llvm.Private
+import Solver.Llvm.Lifetime
 import Solver.Llvm.LoopRefinement
 import Solver.Llvm.Summary
 import Solver.Llvm.Buffer
@@ -118,7 +119,7 @@ import Solver.Isa.FaultMove
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
 import Solver.Binary.LinkedCfg
-import Solver.EndToEnd.LinkedBound
+import Solver.EndToEnd.LinkedBlock
 import Solver.EndToEnd.LinkedExit
 import Solver.EndToEnd.SerialTrace
 import Solver.Machine.Device.PolledReplay
@@ -290,6 +291,12 @@ run_meta do
     ``Solver.Machine.Image.parse_check,
     ``Solver.EndToEnd.UserSegment.append_cuts,
     ``Solver.EndToEnd.UserSegment.follow_sound,
+    ``Solver.EndToEnd.UserSegment.return_live,
+    ``Solver.EndToEnd.UserSegment.run_eq,
+    ``Solver.EndToEnd.UserSegment.run_sound,
+    ``Solver.EndToEnd.UserSegment.run_append,
+    ``Solver.EndToEnd.UserSegment.Lands.result,
+    ``Solver.EndToEnd.LinkedWrite.resume_step,
     ``Solver.EndToEnd.FullWrite.enter,
     ``Solver.EndToEnd.FullWrite.execute,
     ``Solver.EndToEnd.LinkedWrite.bindCuts,
@@ -435,6 +442,13 @@ run_meta do
     ``Solver.Certificate.LockCmpxchg.result,
     ``Solver.Certificate.LockCmpxchg.replay,
     ``Solver.Isa.ReadTemplate.frame,
+    ``Solver.Isa.ReadTemplate.witness_encodes,
+    ``Solver.Isa.ReadTemplate.EncodesList_witness,
+    ``Solver.EndToEnd.ReadOnly.ExecutesList.preserves,
+    ``Solver.EndToEnd.ReadOnly.verifiedTemplates,
+    ``Solver.EndToEnd.LinkedReadTemplate.Allocation.encodes,
+    ``Solver.EndToEnd.LinkedReadTemplate.replay,
+    ``Solver.EndToEnd.LinkedReadTemplate.replayAll,
     ``Solver.Flow.Edge.verified,
     ``Solver.Core.View.product_sound,
     ``Solver.Core.dischargeAssumption,
@@ -480,6 +494,9 @@ run_meta do
     ``Klean.Llvm.Mem.hasPoison_storeLE_same,
     ``Klean.Llvm.Mem.hasPoison_storeLE_apart,
     ``Klean.Llvm.Mem.alloc_wf,
+    ``Klean.Llvm.Mem.forget_wf,
+    ``Klean.Llvm.Mem.forget_block_other,
+    ``Klean.Llvm.applyInstr_lifetime,
     ``Klean.Llvm.Mem.alloc_size,
     ``Klean.Llvm.Mem.alloc_readByte,
     ``Klean.Llvm.Mem.alloc_marked,
@@ -1708,3 +1725,34 @@ run_meta do
   let bad := Klean.badAxiomsOf env cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} linked call statements)"
+
+run_meta do
+  let env ← getEnv
+  let cs := [``Klean.Llvm.finish_callbr]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} assembly branch statement)"
+
+run_meta do
+  let env ← getEnv
+  let cs := [``Solver.Certificate.Translation.Symbolic.truncNat,
+    ``Solver.Certificate.Translation.Symbolic.zeroTest,
+    ``Solver.Certificate.Translation.Symbolic.lowSub,
+    ``Solver.Certificate.Translation.Symbolic.signBit,
+    ``Solver.Certificate.Translation.Symbolic.extend,
+    ``Solver.Certificate.Translation.Symbolic.signedWidth,
+    ``Solver.Certificate.Translation.Symbolic.lowSigned,
+    ``Solver.Certificate.Translation.Symbolic.signExtension,
+    ``Solver.Certificate.Translation.Symbolic.subOffset,
+    ``Solver.Certificate.Translation.Symbolic.maskBound,
+    ``Solver.Certificate.Translation.Symbolic.xorOnes,
+    ``Solver.Certificate.Translation.Symbolic.arithmeticShift,
+    ``Solver.Certificate.Translation.Symbolic.offsetBV,
+    ``Solver.Certificate.Translation.Symbolic.reduceOffset,
+    ``Solver.Certificate.Translation.Symbolic.sound,
+    ``Solver.Certificate.Translation.transfer_return_contract,
+    ``Solver.Certificate.Translation.transfer_readonly,
+    ``Solver.Certificate.Translation.transfer_step_bound]
+  let bad := Klean.badAxiomsOf env cs
+  if !bad.isEmpty then panic! s!"bad axioms: {bad}"
+  IO.println s!"AxiomGate ok ({cs.length} symbolic translation statements)"

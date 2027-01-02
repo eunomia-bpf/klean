@@ -541,8 +541,8 @@ theorem finish_below {r t : Rt} (h : StateBelow r t) (ret : Ty) (term : Term) :
     Forward ExitBelow (finish r ret term) (finish t ret term) := by
   intro out run
   cases term with
-  | unreachable => simp [finish, failure] at run
-  | br target | callbr _ target _ =>
+  | unreachable | callbr => simp [finish, failure] at run
+  | br target =>
     cases run
     exact ⟨_, rfl, rfl⟩
   | ret v =>

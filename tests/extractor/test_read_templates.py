@@ -3,7 +3,6 @@
 from pathlib import Path
 from io import StringIO
 import sys
-import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -33,8 +32,13 @@ class ReadTemplates(unittest.TestCase):
             out = StringIO()
             K.emit_lean_fn(out, fn)
             definition = out.getvalue().partition("\ndef asmSites_")[0]
-            with tempfile.NamedTemporaryFile() as guard:
-                ssa.check([(dict(name=fn["name"]), definition, plans)], guard)
+            ssa.check([(dict(name=fn["name"]), definition, plans)])
+
+    def test_register_and_flag_sequences(self):
+        for text in (" btq  $2,$1", "lea 0(%rip), $0", "movzbl $1, $0", "testq %rax,%rax",
+                     "negq %rax; addq %rax,%rbx; sete %al", "cmp $2,$1\\0A\\09cmove $3,$0",
+                     "endbr64; nop; cdq; cqo; ud2"):
+            self.assertTrue(ssa.read_template(dict(op="call_asm", text=text)), text)
 
     def test_barrier_with_read_template_checks(self):
         fn, = K.parse_ll('target datalayout = "e-p:64:64-i64:64"\n'
@@ -48,12 +52,14 @@ class ReadTemplates(unittest.TestCase):
         out = StringIO()
         K.emit_lean_fn(out, fn)
         definition = out.getvalue().partition("\ndef asmSites_")[0]
-        with tempfile.NamedTemporaryFile() as guard:
-            ssa.check([(dict(name=fn["name"]), definition, plans)], guard)
+        ssa.check([(dict(name=fn["name"]), definition, plans)])
 
     def test_other_templates_are_rejected(self):
         for template in ("movq $1, %gs:$0", "incq %gs:$0", "lock xaddl $0, $1",
-                         "movq %gs:$1, $0; mfence", "rdtsc"):
+                         "movq %gs:$1, $0; mfence", "rdtsc", "movq %rax,(%rdi)",
+                         "pushq %rax", "stosq", "xchgq %rax,(%rdi)", "lock addq %rax,(%rdi)",
+                         "btsq $2,$1", "addq $1,$0", "notq $0", "setne $0", "nop;;pause",
+                         "pause\\0A\\09movq %rax,(%rdi)"):
             self.assertEqual(list(ssa.returning_plans(parse(template))),
                              ["returning_step_bounds"])
 

@@ -502,6 +502,8 @@ theorem counter{i} : LinkedCounter.Receipt binary {linked_array.literal(fn)}
     (LinkedCounter.closed {inc} {dec} {jump} (by decide +kernel) (by decide +kernel)
       (by decide +kernel) (by decide +kernel) (EnvSpec.Flow.check_sound cert_{i}).1
       (key := {json.dumps(key)}) (by decide +kernel))
+    (LinkedCounter.preempt {inc} {dec} {jump} (by decide +kernel) (by decide +kernel)
+      (by decide +kernel) (by decide +kernel))
 """ + audit(i, False)
 
 
@@ -533,6 +535,7 @@ def audit(i, fast):
       (``CounterTransfer.routed, ``CounterTransfer.transfer),""" if fast else f"""
       (``counter{i}, ``LinkedCounter.replay),
       (``counter{i}, ``LinkedCounter.closed),
+      (``counter{i}, ``LinkedCounter.preempt),
       (``LinkedCounter.closed, ``CounterTransfer.transfer),""")
     return f"""
 run_cmd do
@@ -614,6 +617,8 @@ def replay(elf, ir, pack, work):
                   pack_sha256=sha256(pack_data).hexdigest(), proof_sha256=sha256(proof.read_bytes()).hexdigest(),
                   preconditions=["live CPU at entry", "0 < GS word < 2^64 - 1",
                                  "follow the recorded data branches where present"],
+                  preemption="acquire/release adequacy between selected instructions; outside "
+                             "steps are assumed to keep this CPU's registers, the text and the word",
                   tiers=dict(Extracted=total, LocallyCertified=len(receipts),
                              ConditionallyMachineVerified=len(receipts),
                              ClosedForProperty=len(receipts)), receipts=receipts)

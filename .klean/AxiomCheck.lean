@@ -12,6 +12,8 @@ import Solver.Resource.Capabilities
 import Solver.Core.Submachine
 import Solver.Resource
 import Solver.CallGraph
+import Solver.CallGraph.ABIProjection
+import Solver.Certificate.HeapInvariant
 import Solver.Llvm.Symbolic.Closed
 import Solver.Certificate.Cutpoint
 import Solver.Certificate.InductiveBound
@@ -171,6 +173,12 @@ run_meta do
   let env ← getEnv
   let cs : List Name := [
     ``Solver.Core.CpuRule.interleaveSim,
+    ``Solver.Certificate.CheckedImage.preserve,
+    ``Solver.Certificate.heap_invariant_reachable,
+    ``Solver.Certificate.heap_invariant_machine,
+    ``Solver.Certificate.list_walk_total,
+    ``Solver.Certificate.worklist_total,
+    ``Solver.Certificate.tree_dfs_total,
     ``Solver.Machine.Arch.X86.Halt.waiting,
     ``Solver.Machine.Arch.X86.Halt.sti_hlt_wake,
     ``Solver.Machine.Arch.X86.Halt.shadowed_run,
@@ -1825,6 +1833,8 @@ run_meta do
   let env ← getEnv
   let cs := [``Solver.CallGraph.ReadOnly.resolveCall,
     ``Solver.CallGraph.ReadOnly.verified,
+    ``Solver.CallGraph.typed_call_frame,
+    ``Solver.CallGraph.nested_call_compose,
     ``Solver.EndToEnd.StepBound.verifiedTemplates,
     ``Solver.CallGraph.ReadOnly.discharge,
     ``Solver.CallGraph.ReadOnly.binding_steps,

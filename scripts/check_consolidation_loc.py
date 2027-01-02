@@ -19,22 +19,23 @@ HOSTS = {END + "Linked" + name + ".lean" for name in CHECKERS} | {
 BRIDGES = {"solver/isa/Linked.lean", "solver/isa/linked.py"}
 
 
-def git(*args, data=None):
-    return subprocess.check_output(["git", *args], cwd=ROOT, input=data)
+def git(*args, data=None, root=None):
+    return subprocess.check_output(["git", *args], cwd=root or ROOT, input=data)
 
 
 def physical_lines(data):
     return data.count(b"\n") + int(bool(data) and not data.endswith(b"\n"))
 
 
-def snapshot(rev):
-    tree = git("ls-tree", "-rz", rev, "--", "solver")
+def snapshot(rev, root=None):
+    tree = git("ls-tree", "-rz", rev, "--", "solver", root=root)
     paths = {}
     for record in tree.split(b"\0")[:-1]:
         meta, path = record.split(b"\t", 1)
         if path.endswith((b".lean", b".py")):
             paths[path.decode()] = meta.split()[2]
-    blobs = git("cat-file", "--batch", data=b"".join(oid + b"\n" for oid in paths.values()))
+    blobs = git("cat-file", "--batch",
+                data=b"".join(oid + b"\n" for oid in paths.values()), root=root)
     result = {}
     pos = 0
     for path, oid in paths.items():
@@ -99,6 +100,20 @@ def relocations(old, new):
                 moves[src] = dict(destination=target, source_loc=old[src],
                                   host_loc=[old.get(target, 0), new[target]])
     return moves
+
+
+def audit(base_rev, head_rev, root=None):
+    """Measure `base_rev` -> `head_rev` in `root` (default: this repo).
+
+    Returns the `compare` report over both snapshots. Raises
+    `subprocess.CalledProcessError` when a revision does not resolve
+    or `base_rev` is not an ancestor of `head_rev`.
+    """
+    base, head = (git("rev-parse", "--verify", "--end-of-options",
+                      rev + "^{commit}", root=root).decode().strip()
+                  for rev in (base_rev, head_rev))
+    git("merge-base", "--is-ancestor", base, head, root=root)
+    return compare(snapshot(base, root=root), snapshot(head, root=root))
 
 
 def main():

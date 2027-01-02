@@ -402,6 +402,18 @@ def asm_text(site):
                   lambda m: "\\" if m[1] == "\\" else chr(int(m[1], 16)), site["text"])
 
 
+def asm_decoded_ok(text):
+    """True when decoded assembly uses only assembler-safe bytes.
+
+    Clang's assembler accepts only space, tab, newline and carriage return
+    as whitespace; any other decoded control byte (for example U+00A0 from
+    ``\\A0``) or byte above ``\\x7e`` is rejected. Both ``asm_kind`` and
+    ``asm_selector`` must see the same verdict, or a malformed template can
+    still be specialized by pack rules after the ISA recognizer refused it.
+    """
+    return all(ord(c) < 0x7f and (c >= " " or c in "\t\n\r") for c in text)
+
+
 def asm_global_rules(table):
     """Map exact printed LLVM global names (without @) to counter roles."""
     if not isinstance(table, dict) or not table:
@@ -420,7 +432,10 @@ def asm_selector(site):
     if (site["kind"] != "unknown" or site["triple"].partition("-")[0] != "x86_64"
             or "inteldialect" in site["flags"]):
         return fallback
-    text = asm_text(site).strip().lower().rstrip(";").strip()
+    text = asm_text(site)
+    if not asm_decoded_ok(text):
+        return fallback
+    text = text.strip().lower().rstrip(";").strip()
     if "%gs:" not in text:
         return fallback
     # Template slots count register outputs and labels. LLVM call arguments
@@ -462,7 +477,10 @@ def asm_kind(site):
     if (not asm_text(site).strip() and "memory" in site["clobbers"]
             and "sideeffect" in site["flags"]):
         return "emptyMemoryClobber"
-    text = asm_text(site).strip().lower().rstrip(";").strip()
+    text = asm_text(site)
+    if not asm_decoded_ok(text):
+        return "unknown"
+    text = text.strip().lower().rstrip(";").strip()
     if arch == "x86_64":
         simple = {"cli": "x86Cli", "sti": "x86Sti", "mfence": "x86Mfence"}
         if text in simple:

@@ -89,7 +89,7 @@ def pair(report, addresses, sources):
                 if site["operands"][index:index + 1] != [f"i64 {value['value']}"]:
                     continue
             definition = emit_definition(fn, extract)
-            if extract.UNSUPPORTED in definition:
+            if extract.open_operand(definition):
                 continue
             kind = "Number" if slot is not None else kinds[value["kind"]]
             yield row, unit, name, definition, site, kind, slot

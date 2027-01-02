@@ -20,11 +20,13 @@ namespace Klean.Llvm
 abbrev Bits := Nat
 
 /-- SSA value: a virtual register, a function argument, a global symbol, an
-integer constant (possibly negative), or `null`/`undef`/`poison`. -/
+integer constant (possibly negative), or `null`/`undef`/`poison`.
+`globAddr` is the constant expression `ptrtoint (ptr @name to i64)`. -/
 inductive Val where
   | reg (name : String)
   | arg (idx : Nat)
   | glob (name : String)
+  | globAddr (name : String)
   | int (bits : Bits) (value : Int)
   | null
   | undef

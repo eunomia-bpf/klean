@@ -249,7 +249,7 @@ def definition(fn, name):
     out = io.StringIO()
     extract.emit_lean_fn(out, dict(fn, name=name))
     body = out.getvalue().partition("\ndef asmSites_")[0] + "\n"
-    if extract.UNSUPPORTED in body:
+    if extract.open_operand(body):
         raise ValueError(f"{fn['name']}: unsupported relational operand")
     return body
 

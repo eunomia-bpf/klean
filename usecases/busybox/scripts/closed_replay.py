@@ -3,9 +3,10 @@
 The boot layout and observation offsets below describe the BusyBox, musl
 1.2.5 and Linux 7.4 fixture. Exploration proposes instruction lengths only.
 The proof embeds all three files again and starts from the initial state.
-It executes the call in __x64_sys_exit_group and stops at the entry of
+The null case executes the call in __x64_sys_exit_group and stops at the entry of
 do_group_exit in kernel mode with RDI = 0. The addresses come from the ELF
 symbol table and the proof checks their names and extents on the same file.
+The comm case stops after the exit-code store at do_exit + 0x148.
 """
 import argparse
 import json
@@ -80,7 +81,7 @@ def handoff : LinkedWrite.Handoff where
 """
 
 
-def initial(names, images, rows):
+def initial(names, images, rows, comm=False):
     client, lib, kernel = names
     va, pa = images[2][1][0][1:3]
     limit = pa + 0x2000000
@@ -95,14 +96,31 @@ def initial(names, images, rows):
     for name in ("stdin", "stdout", "stderr"):
         words.append((BIAS+lib[f"__{name}_used"], BIAS+lib[f"__{name}_FILE"]))
     # Supervisor pointers are virtual. Boot.words uses physical addresses.
-    # Seed current_task -> files -> fdtable -> fd[1] -> file -> null_fops.
+    # Seed current_task -> files -> fdtable -> fd[1] -> file -> operations.
     # The write pointer itself comes from the linked read-only data.
-    words.extend((addr-va+pa, value) for addr, value in [
+    ops = "proc_pid_set_comm_operations" if comm else "null_fops"
+    supervisor = [
         (kernel["current_task"], task), (kernel["cpu_current_top_of_stack"], va+0x1200000),
         (kernel["cpu_tss_rw"]+4, va+0x1300000), (task+0x5d0, files), (files, 1),
         (files+32, table), (table, 64), (table+8, fd), (fd+8, file),
-        (file, 0x240002 << 32), (file+8, kernel["null_fops"]), (file+32, inode),
-        (inode, 0x21b6)])
+        (file, 0x240002 << 32), (file+8, kernel[ops]), (file+32, inode),
+        (inode, 0x81a4 if comm else 0x21b6)]
+    if comm:
+        pid, sig, lock, mm = [task + 4096*i for i in (6, 7, 8, 9)]
+        # proc_inode.pid -> pid.tasks[PIDTYPE_PID] -> current.pid_links[0].
+        # One live thread, empty pending queue, unlocked sighand, no group exit.
+        # Seed distinct initial bytes so omitted stores cannot prove delivery or exit.
+        supervisor.extend([
+            (inode-0x48, pid), (pid+0x30, task+0x4c0), (task+0x28, 2),
+            (task+0x5a8, int.from_bytes(b"echo", "little")),
+            (task+0x5e0, sig), (task+0x5e8, lock), (task+0x45c, 42),
+            (task+0x500, sig+16), (task+0x508, sig+16),
+            (sig+16, task+0x500), (sig+24, task+0x500),
+            (task+0x608, task+0x608), (task+0x610, task+0x608),
+            (task+0x3d8, mm), (mm+0x74, 1),
+            (sig, 1+(1 << 32)), (sig+8, 1+(1 << 32)),
+            (sig+0x60, 0xff), (task+0x3f4, 0xff)])
+    words.extend((addr-va+pa, value) for addr, value in supervisor)
     frozen = []
     for i, (_, loads, _) in enumerate(images):
         for _, virtual, physical, size, _, flags in loads:
@@ -128,7 +146,7 @@ def bootOf (client library kernel : LinkedWrite.Object) : Boot where
 """
 
 
-def probe(paths, images, rows, names):
+def probe(paths, images, rows, names, comm=False):
     """Search for decoded lengths using the loadable prefix of each file."""
     lines = ["import Solver.EndToEnd.LinkedWrite", OPEN]
     for i, r in enumerate(rows):
@@ -136,7 +154,7 @@ def probe(paths, images, rows, names):
                                "source", "provider_table", "target")]
         vals.extend([list(r["name"].encode()), r["pc"], r["size"]])
         lines.append(f"def row{i} : Solver.Binary.Import.Row := ⟨{', '.join(map(str, vals))}⟩")
-    lines.append(initial(names, images, rows))
+    lines.append(initial(names, images, rows, comm))
     lines.append("""
 def tree (data : ByteArray) (pos : Nat) : Nat → Tree
   | 0 => .leaf 0
@@ -182,7 +200,8 @@ def explore : IO Unit := do""")
       break
 #eval explore
 """)
-    return "\n".join(lines).replace("DESTINATION", str(names[2]["do_group_exit"]))
+    stop = names[2]["do_exit"] + 0x148 if comm else names[2]["do_group_exit"]
+    return "\n".join(lines).replace("DESTINATION", str(stop))
 
 
 def route(trace, names):
@@ -220,10 +239,54 @@ def route : Route where
 """, counts | {"call": 1}
 
 
-def proof(paths, images, rows, names, proposal, found=None):
+def output_route(trace, names, images):
+    """Cut at instruction boundaries, including both sides of each byte store."""
+    client, _, k = names
+    pcs, widths = map(list, zip(*trace))
+    app = pcs.index(client["echo_main"])
+    store = pcs.index(pcs[app] + 0x64)
+    write, terminate = [i - 1 for i, pc in enumerate(pcs) if pc == k["entry_SYSCALL_64"]]
+    service = pcs.index(k["comm_write"])
+    copy = pcs.index(k["_copy_from_user"] + 0x1f)
+    setter = pcs.index(k["__set_task_comm"])
+    deliver = pcs.index(k["memcpy_orig"] + 0x10c, setter)
+    result = pcs.index(k["comm_write"] + 0x53)
+    resume = pcs.index(pcs[write] + 2, result)
+    caller = pcs.index(pcs[app] + 0x86, resume)
+    status = pcs.index(pcs[app] + 0xa3, caller)
+    group = pcs.index(k["do_group_exit"])
+    zap = pcs.index(k["zap_other_threads"])
+    exit_ = pcs.index(k["do_exit"])
+    task = images[2][1][0][1] + 0x1000000
+    sites = dict(source=0x600010, scratch=task+0x1ffe20, currentSlot=k["current_task"],
+                 task=task, signal=task+0x7000, file=task+0x4000,
+                 operations=k["proc_pid_set_comm_operations"], app=pcs[app],
+                 writePC=pcs[write], service=pcs[service], copyPC=pcs[copy],
+                 setName=pcs[setter], caller=pcs[caller], statusPC=pcs[status],
+                 groupPC=pcs[group], zapPC=pcs[zap], exitPC=pcs[exit_])
+    cuts = dict(dispatch=0, prepare=app, construct=store, request=store+1,
+                select=write, copy=service, movsb=copy, resolve=copy+1,
+                deliver=setter, store=deliver, result=deliver+1, restore=result,
+                observeCount=resume, compare=caller, finish=status, terminate=terminate,
+                recordGroup=group, enterExit=zap, exiting=exit_, exitStore=len(trace)-1)
+    single = dict(construct=4, movsb=2, store=2, exitStore=7)
+    fields = ["def route : LinkedWrite.OutputRoute where", "  payload := [10]"]
+    fields.extend(f"  {key} := {value}" for key, value in sites.items())
+    counts = {}
+    for (key, start), end in zip(cuts.items(), [*cuts.values()][1:] + [len(trace)]):
+        counts[key] = end - start
+        if key in single:
+            if widths[start:end] != [single[key]]:
+                raise ValueError(f"unexpected store length at {key}")
+        else:
+            fields.append(f"  {key} := {widths[start:end]}")
+    return "\n".join(fields), counts
+
+
+def proof(paths, images, rows, names, proposal, comm=False, *, found=None):
     """Bind parsed PT_LOAD tables, import receipts and the route to the same files."""
     lines = ["import Solver.EndToEnd.LinkedWrite", imports.certificate(*paths[:2], rows),
-             OPEN, initial(names, images, rows)]
+             OPEN, initial(names, images, rows, comm)]
     for i, (ns, path) in enumerate(zip(("Client", "Provider", "Supervisor"), paths)):
         loads, declarations = pointers.load_map(path.read_bytes(), path, physical=i == 2)
         lines.append(f"namespace {ns}")
@@ -242,19 +305,34 @@ def proof(paths, images, rows, names, proposal, found=None):
     receipts = ".nil"
     for i in reversed(range(len(rows))):
         receipts = f".cons match{i} ({receipts})"
-    lines.extend([proposal, handoff_source(found or handoff(paths[2])), f"""
+    slot = names[2]["proc_pid_set_comm_operations" if comm else "null_fops"] + SLOT
+    target = list(names[2]["comm_write" if comm else "write_null"].to_bytes(8, "little"))
+    lines.append(proposal)
+    if comm:
+        closure = """theorem closed : LinkedWrite.ClosedOutput boot route :=
+  LinkedWrite.closedOutput boot_valid (by decide +kernel)"""
+    else:
+        lines.append(handoff_source(found or handoff(paths[2])))
+        closure = """theorem closed : LinkedWrite.Closed boot route handoff :=
+  LinkedWrite.closed boot_valid (by decide +kernel) (by decide +kernel)"""
+    lines.extend([f"""
 def boot := bootOf Client.obj Provider.obj Supervisor.obj
 theorem boot_valid : boot.valid :=
   ⟨Client.valid, Provider.valid, Supervisor.valid, {receipts},
    by decide +kernel, by decide +kernel⟩
 
+theorem fileOperation :
+    Solver.Machine.Image.fetch boot.ram (boot.layout.phys {slot}) 8 = {target} := by
+  decide +kernel
+
 theorem nonempty : ∃ s, LinkedWrite.InitialEnv boot s :=
   LinkedWrite.nonempty boot_valid
 
-theorem closed : LinkedWrite.Closed boot route handoff :=
-  LinkedWrite.closed boot_valid (by decide +kernel) (by decide +kernel)
+{closure}
 
 run_cmd do
+  unless Klean.constantOk (← Lean.getEnv) ``boot_valid do throwError "invalid boot proof"
+  unless Klean.constantOk (← Lean.getEnv) ``fileOperation do throwError "invalid write slot"
   unless Klean.constantOk (← Lean.getEnv) ``nonempty do throwError "invalid initial state proof"
   unless Klean.constantOk (← Lean.getEnv) ``closed do throwError "invalid route proof"
 """])
@@ -280,25 +358,26 @@ def inputs(paths):
     return images, rows, names
 
 
-def discover(paths, directory):
+def discover(paths, directory, comm=False):
     images, rows, names = inputs(paths)
-    result = lean(probe(paths, images, rows, names), directory, "Explore.lean")
+    result = lean(probe(paths, images, rows, names, comm), directory, "Explore.lean")
     if result.returncode:
         raise RuntimeError(result.stdout)
     *steps, end = result.stdout.splitlines()
     if not end.startswith(f"END {len(steps)} "):
         raise ValueError(f"no supervisor handoff: {end}")
-    return route([tuple(map(int, line.split())) for line in steps], names)
+    trace = [tuple(map(int, line.split())) for line in steps]
+    return output_route(trace, names, images) if comm else route(trace, names)
 
 
-def replay(paths, directory, witness):
+def replay(paths, directory, witness, comm=False):
     proposal, counts = witness
     images, rows, names = inputs(paths)
-    source = proof(paths, images, rows, names, proposal)
+    source = proof(paths, images, rows, names, proposal, comm)
     result = lean(source, directory, "Closed.lean")
     if result.returncode:
         raise RuntimeError(result.stdout)
-    return {
+    report = {
         "property": "echo writes one newline to fd 1, observes count 1 and requests exit with status 0",
         "tiers": dict(Extracted=1, LocallyCertified=1, ConditionallyMachineVerified=1,
                       ClosedForProperty=1),
@@ -320,17 +399,47 @@ def replay(paths, directory, witness):
             f"do_group_exit ({names[2]['do_group_exit']:#x}) in kernel mode with RDI = 0",
         ],
     }
+    if comm:
+        k = names[2]
+        task = images[2][1][0][1] + 0x1000000
+        report["property"] = ("echo constructs [10], writes it to /proc/self/comm, observes "
+                              "count 1, computes status 0 and records group and task exit")
+        report["boundaries"] = report["boundaries"][:2] + [
+            "fd 1 is /proc/self/comm with proc_pid_set_comm_operations.write = comm_write",
+            "Unpatched linked vmlinux, sequential execution without interrupts",
+            "Visibility stops at current->comm in kernel RAM, without a later proc read",
+            "Execution stops after the task exit-code store, before teardown completes",
+        ]
+        report["output"] = dict(user_buffer="0x600010", payload=[10], count=1,
+                                copy="_copy_from_user REP MOVSB", setter="__set_task_comm",
+                                backing=hex(task+0x5a8), before="echo",
+                                current_comm=[10] + [0]*15, returned_via="SYSRET")
+        report["exit"] = dict(exit_group=0, do_group_exit=hex(k["do_group_exit"]),
+                              group_exit_code=0, SIGNAL_GROUP_EXIT=4, signal_flags=4,
+                              do_exit=hex(k["do_exit"]), task_exit_code=0, PF_EXITING=4,
+                              task_flags=12, mode="kernel", stop="do_exit + 0x148",
+                              pc=hex(k["do_exit"]+0x148))
+    return report
+
+
+def totals(reports):
+    return {tier: sum(r["tiers"][tier] for r in reports) for tier in reports[0]["tiers"]}
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("busybox", "libc", "vmlinux"):
         parser.add_argument(name, type=Path)
+    parser.add_argument("--both", action="store_true", help="also check the task-name write")
     args = parser.parse_args()
     paths = [path.resolve() for path in (args.busybox, args.libc, args.vmlinux)]
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp)
         report = replay(paths, directory, discover(paths, directory))
+        if args.both:
+            output = replay(paths, directory, discover(paths, directory, comm=True), comm=True)
+            reports = [report, output]
+            report = {"tiers": totals(reports), "executions": reports}
     print(json.dumps(report, sort_keys=True))
 
 

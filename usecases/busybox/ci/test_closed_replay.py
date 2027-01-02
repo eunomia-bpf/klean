@@ -22,6 +22,13 @@ class ClosedReplayTest(unittest.TestCase):
         cls.images, cls.rows, cls.names = replay.inputs(cls.paths)
         with tempfile.TemporaryDirectory() as tmp:
             cls.witness = replay.discover(cls.paths, Path(tmp))
+            cls.output = replay.discover(cls.paths, Path(tmp), comm=True)
+        cls.reports = []
+
+    @classmethod
+    def tearDownClass(cls):
+        if len(cls.reports) == 2:
+            print(json.dumps({"tiers": replay.totals(cls.reports)}, sort_keys=True), flush=True)
 
     def test_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -30,8 +37,21 @@ class ClosedReplayTest(unittest.TestCase):
         self.assertEqual(report["tiers"]["ClosedForProperty"], 1)
         self.assertEqual(report["steps"], 1053)
         print(json.dumps(report, sort_keys=True), flush=True)
+        self.reports.append(report)
 
-    def reject(self, index, pc, original, replacement, handoff=False, found=None, edit=None):
+    def test_closed_output(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            report = replay.replay(self.paths, Path(tmp), self.output, comm=True)
+        self.assertEqual(report["lean_exit"], 0)
+        self.assertEqual(report["tiers"]["ClosedForProperty"], 1)
+        self.assertEqual(report["steps"], 1494)
+        self.assertEqual(report["output"]["current_comm"], [10] + [0]*15)
+        self.assertEqual(report["exit"]["pc"], "0xffffffff81052b48")
+        print(json.dumps(report, sort_keys=True), flush=True)
+        self.reports.append(report)
+
+    def reject(self, index, pc, original, replacement, comm=False, *,
+               handoff=False, found=None, edit=None):
         before, after = bytes.fromhex(original), bytes.fromhex(replacement)
         self.assertEqual(len(before), len(after))
         offset, = [off + pc - va for off, va, _, size, _, _ in self.images[index][1]
@@ -47,8 +67,8 @@ class ClosedReplayTest(unittest.TestCase):
                 self.assertEqual(elf.read(len(before)), before)
                 elf.seek(offset)
                 elf.write(after)
-            source = replay.proof(paths, self.images, self.rows, self.names, self.witness[0],
-                                  found)
+            proposal, _ = self.output if comm else self.witness
+            source = replay.proof(paths, self.images, self.rows, self.names, proposal, comm, found=found)
             if edit:
                 source = edit(source)
             result = replay.lean(source, directory, "Tampered.lean")
@@ -132,9 +152,10 @@ class ClosedReplayTest(unittest.TestCase):
                 elf.write((vaddr + 0x1000).to_bytes(8, "little"))
             paths = self.paths[:2] + [copy]
             source = replay.proof(paths, self.images, self.rows, self.names, self.witness[0],
-                                  found)
+                                  found=found)
             result = replay.lean(source, directory, "Moved.lean")
         self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertNotIn("excessive memory consumption", result.stdout.lower())
         self.assertIn("proposition\n  handoff.Bound boot route\nis false", result.stdout)
         self.assertNotIn("route.check", result.stdout)
 
@@ -144,6 +165,33 @@ class ClosedReplayTest(unittest.TestCase):
         found["callee"]["index"] += 1
         pc, call, _ = self.final_call()
         self.reject(2, pc, call, call, handoff=True, found=found)
+
+    def test_comm_payload(self):
+        # Store 11 instead of the newline in the allocated buffer.
+        self.reject(0, self.names[0]["echo_main"] + 0x64, "41 c6 07 0a", "41 c6 07 0b", True)
+
+    def test_comm_source(self):
+        # CMOVBE %rdx,%rsi selects address 1 instead of retaining the user pointer.
+        self.reject(2, self.names[2]["_copy_from_user"] + 0x15,
+                    "48 0f 47 f0", "48 0f 46 f2", True)
+
+    def test_comm_target(self):
+        k = self.names[2]
+        self.reject(2, k["proc_pid_set_comm_operations"] + 32,
+                    k["comm_write"].to_bytes(8, "little").hex(),
+                    k["write_null"].to_bytes(8, "little").hex(), True)
+
+    def test_comm_delivery(self):
+        # Store DL instead of CL into the first byte of current->comm.
+        self.reject(2, self.names[2]["memcpy_orig"] + 0x10c, "88 0f", "88 17", True)
+
+    def test_comm_restore(self):
+        self.reject(2, self.names[2]["syscall_return_via_sysret"] + 0x12, "58", "5a", True)
+
+    def test_comm_exit_code(self):
+        # Redirect the store four bytes past the exit code, leaving its sentinel intact.
+        self.reject(2, self.names[2]["do_exit"] + 0x141,
+                    "44 89 b3 f4 03 00 00", "44 89 b3 f8 03 00 00", True)
 
 
 if __name__ == "__main__":

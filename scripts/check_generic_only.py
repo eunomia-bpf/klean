@@ -41,8 +41,53 @@ for top in ("Klean", "extractor", "solver", "EnvSpec"):
         if lean_file.name.endswith(("Src.lean", "Prog.lean", "Names.lean")):
             ERRORS.append(f"prohibited checked-in generated AST module: {lean_file.relative_to(ROOT)}")
 
+# Exactly one submodule is allowed: the opt-in, shallow, pinned LLVM fork
+# at toolchain/llvm-project (DECISIONS.md, ADR-016). It is never fetched by
+# default (`update = none`), so normal worktrees and CI do not clone the
+# LLVM history. Every other .gitmodules entry, and any drift in the
+# pinned entry, is prohibited.
+_LLVM_SUBMODULE_PIN = "cd708029e0b2869e80abe31ddb175f7c35361f90"
+_LLVM_SUBMODULE_FIELDS = {
+    "path": "toolchain/llvm-project",
+    "url": "https://github.com/eunomia-bpf/llvm-project.git",
+    "branch": "leancc-llvm-19",
+    "shallow": "true",
+    "update": "none",
+}
 if (ROOT / ".gitmodules").exists():
-    ERRORS.append(".gitmodules is prohibited (no external kernel submodule)")
+    _gitmodules = (ROOT / ".gitmodules").read_text(encoding="utf-8")
+    _sections = {}
+    _current = None
+    for _line in _gitmodules.splitlines():
+        _line = _line.strip()
+        if _line.startswith('[submodule "') and _line.endswith('"]'):
+            _current = _line[len('[submodule "'):-2]
+            _sections.setdefault(_current, {})
+        elif _current is not None and " = " in _line:
+            _key, _value = _line.split(" = ", 1)
+            _sections[_current][_key.strip()] = _value.strip()
+    if set(_sections) != {"toolchain/llvm-project"}:
+        ERRORS.append(
+            ".gitmodules must contain exactly one submodule, "
+            f'"toolchain/llvm-project"; found: {sorted(_sections)}')
+    elif _sections["toolchain/llvm-project"] != _LLVM_SUBMODULE_FIELDS:
+        ERRORS.append(
+            ".gitmodules entry for toolchain/llvm-project must pin the LLVM "
+            "fork exactly (path, url, branch, shallow = true, update = none)")
+    _gitlink = subprocess.run(
+        ["git", "-C", str(ROOT), "ls-files", "--stage",
+         "toolchain/llvm-project"],
+        capture_output=True, text=True)
+    _staged = _gitlink.stdout.splitlines() if _gitlink.returncode == 0 else []
+    if len(_staged) != 1 or _staged[0].split()[:2] != [
+            "160000", _LLVM_SUBMODULE_PIN]:
+        ERRORS.append(
+            "toolchain/llvm-project must be staged as a 160000 gitlink "
+            f"pinned to {_LLVM_SUBMODULE_PIN}")
+else:
+    ERRORS.append(
+        "missing .gitmodules: the pinned LLVM fork submodule "
+        "(DECISIONS.md, ADR-016) is required")
 manifest = ROOT / "lake-manifest.json"
 if manifest.exists() and '"type": "path"' in manifest.read_text(encoding="utf-8"):
     ERRORS.append('lake-manifest.json must not contain "type": "path" entries')

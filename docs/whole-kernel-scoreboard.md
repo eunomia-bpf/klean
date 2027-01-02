@@ -817,6 +817,22 @@ Linux internal-body count to 107 and records 287 separate caller-only
 proofs for functions that make direct calls; the 96 above is the
 pre-nested internal count of this replay.
 
+### Step bounds through `asm goto`
+
+`StepBound.VerifiedBranching` adds to the returning-call machine a step from
+an output-free inline-assembly `callbr` to any of its listed labels, with
+arbitrary memory. Each branch and each call return counts once; callee and
+assembly instructions do not. `Term.callbr` now carries every indirect label.
+
+| Proposal over 16,979 emitted functions | Accepted by the kernel |
+| --- | ---: |
+| Step bound for functions with `asm goto` | 58 |
+
+The emitted functions with an output-free `asm goto` include others that have
+further assembly statements or loops; this search does not submit them. The
+replay did not repeat the inventory identity check of the full sweep, so the
+table above keeps its earlier measurement.
+
 ### Write exclusion across read-only inline assembly
 
 [ReadOnly.verifiedTemplates](../solver/Solver/EndToEnd/AsmReadOnly.lean)
@@ -857,6 +873,14 @@ A replay over the emitted functions of the minimal build had the kernel
 accept 4,315 write exclusion and 484 access order certificates. No batch
 failed. The replay skipped the inventory identity check of the full sweep,
 so these counts are not part of the tables above.
+
+The returning-call search also reads either field of a two-word call result,
+whose value the machine leaves arbitrary. A field read of any other aggregate,
+including one that reaches it through a phi or select, is replayed as an
+unmodelled member, whose value is likewise arbitrary.
+Replayed over the emitted functions of the minimal build, this adds **63** step
+bound, **10** write exclusion and **11** access order certificates, all
+accepted by the kernel. These too are outside the tables above.
 
 ### Write, progress and order contracts for emitted SSA
 
@@ -1160,7 +1184,7 @@ sites, 5,258 have no residual site in the assembly command's classification.
 The sweep independently rechecks site keys, lowering, canonical bytes
 and machine proofs. Of 15,818 conditional results, 11,391 direct sites
 use 90 distinct effects lifted by
-[`Instruction.replay`](../solver/Solver/EndToEnd/Instruction.lean) to
+[`Instruction.replay`](../solver/Solver/Isa/Instruction.lean) to
 contracts on the issuing CPU. The `binaryBinding` premise requires dispatch, bytes,
 operand allocation and the sequential step rule. Multi-instruction paths
 and system interfaces receive no credit from a constituent alone.

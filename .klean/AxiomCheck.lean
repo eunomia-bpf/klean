@@ -12,7 +12,6 @@ import Solver.Certificate.InductiveBound
 import Solver.Certificate.LinkedPort
 import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
-import Solver.Certificate.LinkedArrayPartial
 import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedCopy
 import Solver.Certificate.LinkedStack
@@ -49,7 +48,6 @@ import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.Flow.SSA
-import Solver.EndToEnd.Instruction
 import Solver.EndToEnd.LinkedInline
 import Solver.Certificate.TestByte
 import Solver.Certificate.LockCmpxchg
@@ -198,6 +196,9 @@ run_meta do
     ``Solver.Certificate.RipLea.verified,
     ``Solver.Certificate.RipLea.Verified.step,
     ``Solver.Certificate.RipLea.relocated,
+    ``Solver.EndToEnd.StepBound.verifiedBranching,
+    ``Solver.EndToEnd.StepBound.VerifiedBranching.bound,
+    ``Solver.EndToEnd.StepBound.branchingErasure,
     ``Solver.Isa.Wide.Code.roundtrip,
     ``Solver.Isa.Wide.Code.decode_exact,
     ``Solver.Isa.Wide.Code.checked,
@@ -308,6 +309,13 @@ run_meta do
     ``Solver.EndToEnd.LinkedWrite.bindCuts,
     ``Solver.EndToEnd.LinkedWrite.bindText,
     ``Solver.EndToEnd.LinkedWrite.linked,
+    ``Solver.EndToEnd.UserSegment.opAt_decode,
+    ``Solver.EndToEnd.UserSegment.run_one,
+    ``Solver.EndToEnd.UserSegment.pushes,
+    ``Solver.EndToEnd.UserSegment.pops,
+    ``Solver.EndToEnd.FullWrite.Handler.restores,
+    ``Solver.EndToEnd.FullWrite.Handler.loaded,
+    ``Solver.EndToEnd.FullWrite.Handled.ready,
     -- These three re-exports are defined outside the audited modules.
     ``Solver.EndToEnd.LinkedBlock.mirror_fetch,
     ``Solver.EndToEnd.LinkedBlock.fetched,
@@ -1392,6 +1400,8 @@ run_meta do
     ``Solver.Machine.Memory.Lock.satisfied,
     ``Klean.Llvm.Poison.binary,
     ``Klean.Llvm.Poison.scalarOp,
+    ``Klean.Llvm.compareInt_signed_of_sameSign,
+    ``Klean.Llvm.Poison.sameSign_below_icmp,
     ``Klean.Llvm.Poison.apply_below,
     ``Klean.Llvm.Poison.run_below,
     ``Klean.Llvm.Poison.result_independent,

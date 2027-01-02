@@ -55,11 +55,23 @@ class AsmTest(unittest.TestCase):
 
     def test_arm(self):
         for template, expected in [
-            (r".arch_extension lse\0A\09ldaddal ${2:w}, ${1:w}, $0", "armLse"),
             ("casal $1, $2, $0", "armLse"), ("staddl $1, $0", "armLse"),
             ("dmb ish", "armDmb"), ("dsb sy", "armDsb"), ("isb", "armIsb"),
             ("msr daifset, #2", "armIrqMask"), ("msr daifclr, #2", "armIrqUnmask"),
             ("msr daifclr, #1", "unknown"), (r"dsb sy\0Aisb", "unknown"),
+            ("dmb\tish", "armDmb"), ("msr\tdaifset, #2", "armIrqMask"),
+            ("ldaddal\tw0, w1, [x2]", "armLse"),
+            (r".arch_extension lse\0A\09ldaddal ${2:w}, ${1:w}, $0", "armLse"),
+            # CR, LF and CRLF end an AArch64 statement; only the LSE
+            # directive may precede the single instruction.
+            (r"ldaddal w0, w1, [x2]\0Disb", "unknown"),
+            (r"ldaddal w0, w1, [x2]\0Aisb", "unknown"),
+            (r"ldaddal w0, w1, [x2]\0D\0Aisb", "unknown"),
+            (r"dmb\0Aish", "unknown"), (r"dmb\0Dish", "unknown"),
+            (r"dmb\0D\0Aish", "unknown"),
+            (r"msr\0Adaifset, #2", "unknown"),
+            (r"msr\0Ddaifset, #2", "unknown"),
+            (r".arch_extension lse\0A\09ldaddal ${2:w}, ${1:w}, $0\0A\09isb", "unknown"),
         ]:
             with self.subTest(template=template):
                 self.assertEqual(kind(template, ARM), expected)

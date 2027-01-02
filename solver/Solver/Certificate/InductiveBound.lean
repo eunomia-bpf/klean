@@ -1156,9 +1156,9 @@ Pointer order across blocks is unconstrained, so a raw pointer comparison
 cannot replace this integer guard. -/
 def pointerStep (d z : Point) (xs : List Stmt) (s : Signal) : Bool :=
   match xs[d.update]?, xs[xs.length - 2]? with
-  | some ⟨some out, .gep elem (.reg ptr) [⟨_, .int _ n⟩]⟩,
+  | some ⟨some out, .gep elem (.reg ptr) [⟨ty, .int _ n⟩]⟩,
     some ⟨some off, .zext 64 64 (.reg src) false⟩ =>
-    let delta := n * (allocSize elem : Int)
+    let delta := literalIndex ty.bits n * (allocSize elem : Int)
     decide (d.dir = .up) && d.bits == 64 && decide (0 < delta) && out == z.key &&
       copies d.pred d.key ptr (xs.take d.update) && kept out (xs.drop (d.update+1)) &&
       copies d.pred d.key src (xs.take (xs.length-2)) && kept off (xs.drop (xs.length-2+1)) &&
@@ -1167,15 +1167,15 @@ def pointerStep (d z : Point) (xs : List Stmt) (s : Signal) : Bool :=
 
 private theorem pointer_drop {m : Mem} {elem ty : Ty} {x q lit : Nat} {n : Int}
     (addr : gepOf m elem x r [⟨ty, .int lit n⟩] = some q)
-    (pos : 0 < n * (allocSize elem : Int))
-    (space : ofsOf x + (n * (allocSize elem : Int)).toNat < 2^64) :
+    (pos : 0 < literalIndex ty.bits n * (allocSize elem : Int))
+    (space : ofsOf x + (literalIndex ty.bits n * (allocSize elem : Int)).toNat < 2^64) :
     2^64 - ofsOf q < 2^64 - ofsOf x := by
   obtain ⟨delta, path, eq, _⟩ := Address.result addr
   rw [Address.path_element] at path
-  change some (n * (allocSize elem : Int)) = some delta at path
+  change some (literalIndex ty.bits n * (allocSize elem : Int)) = some delta at path
   rw [← Option.some.inj path] at eq
-  have offEq : (ofsOf x : Int) + n * allocSize elem =
-      ((ofsOf x + (n * (allocSize elem : Int)).toNat : Nat) : Int) := by
+  have offEq : (ofsOf x : Int) + literalIndex ty.bits n * allocSize elem =
+      ((ofsOf x + (literalIndex ty.bits n * (allocSize elem : Int)).toNat : Nat) : Int) := by
     rw [Int.natCast_add, Int.toNat_of_nonneg (Int.le_of_lt pos)]
   rw [eq, offEq, Address.mask_of_lt space, Address.ofsOf_ptrOf _ space]
   omega
@@ -1817,7 +1817,7 @@ theorem distance_lt (x y : Word) : distance x y < 2^64 := by
 
 theorem unit_drop {x y q : Word} {m : Mem} {elem ty : Ty} {lit : Nat} {n : Int}
     (addr : gepOf m elem x r [⟨ty, .int lit n⟩] = some q)
-    (unit : n * (allocSize elem : Int) = 1) (same : blockOf x = blockOf y)
+    (unit : literalIndex ty.bits n * (allocSize elem : Int) = 1) (same : blockOf x = blockOf y)
     (ne : x ≠ y) : distance q y < distance x y := by
   have diff : ofsOf x ≠ ofsOf y := by
     intro h
@@ -1827,7 +1827,7 @@ theorem unit_drop {x y q : Word} {m : Mem} {elem ty : Ty} {lit : Nat} {n : Int}
       _ = y := by rw [same, h, Address.ptrOf_eta]
   obtain ⟨delta, path, eq, _⟩ := Address.result addr
   rw [Address.path_element] at path
-  change some (n * (allocSize elem : Int)) = some delta at path
+  change some (literalIndex ty.bits n * (allocSize elem : Int)) = some delta at path
   rw [← Option.some.inj path, unit] at eq
   have hx := Address.ofsOf_lt x
   have hy := Address.ofsOf_lt y
@@ -1931,8 +1931,8 @@ theorem test_sound {ty : Ty} {l : String}
 
 def Plan.stride (w : Plan) (xs : List Stmt) : Bool :=
   match xs[w.step]? with
-  | some ⟨some out, .gep elem (.reg src) [⟨_, .int _ n⟩]⟩ =>
-    decide (n * (allocSize elem : Int) = 1) && src == w.cur && out == w.next &&
+  | some ⟨some out, .gep elem (.reg src) [⟨ty, .int _ n⟩]⟩ =>
+    decide (literalIndex ty.bits n * (allocSize elem : Int) = 1) && src == w.cur && out == w.next &&
       kept src (xs.take w.step) && kept out (xs.drop (w.step+1)) && kept w.stop xs
   | _ => false
 

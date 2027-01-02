@@ -180,13 +180,18 @@ private theorem bind_pointer {tmp : String} (h : Closed.Holds a r)
   · have old := h.phi
     cases eq : a.phi <;> simpa [eq, Rt.bindResult, Rt.set, Typed, Rt.get] using old
 
+private theorem literalIndex_nat {d : Nat} (short : d < 2 ^ 63) :
+    literalIndex 64 d = d := by
+  have small : mask 64 d = d := Address.mask_of_lt (Nat.lt_trans short (by decide))
+  rw [literalIndex, small, signedOf, if_pos short]
+
 private theorem gep_step {tmp : String} {d w align : Nat} {rest : List Stmt}
     (ready : Ready p m ptr) (fr : FrameAt p m ptr r) (h : Closed.Holds a r)
     (field : (d, w) ∈ p.fields) (fresh : p.fresh name = true)
     (free : p.fresh (some tmp) = true)
     (k : ∀ u, Closed.Holds (Closed.bind a name (full w)) u →
       FrameAt p m ptr u → Body prog calls u rest Q)
-    (unused : a.regs.lookup tmp = none) :
+    (unused : a.regs.lookup tmp = none) (short : d < 2 ^ 63) :
     Body prog calls r (⟨some tmp, .gep (.i 8) p.root [⟨.i 64, .int 64 d⟩]⟩ ::
       ⟨name, .load (.i w) (.reg tmp) align⟩ :: rest) Q := by
   obtain ⟨small, inside, _⟩ := ready.2 d w field
@@ -199,7 +204,8 @@ private theorem gep_step {tmp : String} {d w align : Nat} {rest : List Stmt}
     · exact ⟨_, by assumption, inside⟩
   obtain ⟨blk, existsBlock, size⟩ := found
   have path : Address.path (.i 8) r 0 (.i 8) [⟨.i 64, .int 64 d⟩] = some (d : Int) := by
-    simp [Address.path_element, idxVal, show allocSize (.i 8) = 1 by decide]
+    simp [Address.path_element, idxVal, show (Ty.i 64).bits = 64 from rfl, literalIndex_nat short,
+      show allocSize (.i 8) = 1 by decide]
   have walked := Address.defined path ready.1 existsBlock (by simp) size small
   have step := Address.apply_gep (res := some tmp) (xs := [.word (mask 64 d)]) fr.addr
     (by rfl) (by rfl) walked
@@ -211,7 +217,7 @@ def scan (env : String → Option Fn) (p : Plan) (a : Abs) : List Stmt → Optio
   | [] => some a
   | ⟨some tmp, .gep (.i 8) base [⟨.i 64, .int 64 d⟩]⟩ ::
       ⟨name, .load (.i w) (.reg addr) _⟩ :: rest =>
-    if p.matchesBase base && tmp == addr && decide (0 ≤ d) && (a.regs.lookup tmp).isNone &&
+    if p.matchesBase base && tmp == addr && decide (0 ≤ d ∧ d < 2 ^ 63) && (a.regs.lookup tmp).isNone &&
         p.fresh (some tmp) && p.fresh name && decide ((d.toNat, w) ∈ p.fields) then
       scan env p (Closed.bind a name (full w)) rest
     else none
@@ -237,9 +243,11 @@ private theorem scan_sound (provides : Provides env prog calls) (mono : calls.Mo
   | case2 a tmp base d name w addr align rest test ih =>
     rw [scan, ite_eq_left test] at ok
     simp only [Bool.and_eq_true, beq_iff_eq, decide_eq_true_eq, Option.isNone_iff_eq_none] at test
-    obtain ⟨⟨⟨⟨⟨⟨root, rfl⟩, pos⟩, unused⟩, free⟩, fresh⟩, field⟩ := test
+    obtain ⟨⟨⟨⟨⟨⟨root, rfl⟩, range⟩, unused⟩, free⟩, fresh⟩, field⟩ := test
+    obtain ⟨pos, short⟩ := range
     rw [root_eq root, ← Int.toNat_of_nonneg pos]
     exact gep_step ready fr h field fresh free (fun _ typed keeps => ih ok typed keeps) unused
+      (by omega)
   | case3 _ _ _ _ _ _ _ _ _ test => rw [scan, ite_eq_right test] at ok; contradiction
   | case4 a name w base align rest test ih =>
     rw [scan, ite_eq_left test] at ok
@@ -490,7 +498,7 @@ private theorem gep {tmp : String} {delta : Nat} {rest : List Stmt}
     (input : Inputs l b m) (inv : Inv l b m s r) (h : Closed.Holds a r)
     (hit : s.resolve v = some d) (fresh : s.fresh (some tmp) = true)
     (unused : a.regs.lookup tmp = none)
-    (field : (⟨d.root, d.off + delta⟩ : Location) ∈ l.offsets)
+    (field : (⟨d.root, d.off + delta⟩ : Location) ∈ l.offsets) (short : delta < 2 ^ 63)
     (k : ∀ u, Closed.Holds a u → Inv l b m (s.derive tmp ⟨d.root, d.off + delta⟩) u →
       Body prog calls u rest Q) :
     Body prog calls r (⟨some tmp, .gep (.i 8) v [⟨.i 64, .int 64 delta⟩]⟩ :: rest) Q := by
@@ -509,7 +517,8 @@ private theorem gep {tmp : String} {delta : Nat} {rest : List Stmt}
     · exact ⟨_, by assumption, inside⟩
   obtain ⟨data, existsBlock, size⟩ := found
   have path : Address.path (.i 8) r 0 (.i 8) [⟨.i 64, .int 64 delta⟩] = some (delta : Int) := by
-    simp [Address.path_element, idxVal, show allocSize (.i 8) = 1 by decide]
+    simp [Address.path_element, idxVal, show (Ty.i 64).bits = 64 from rfl, literalIndex_nat short,
+      show allocSize (.i 8) = 1 by decide]
   have offset : (ofsOf (d.wordAt b) : Int) + delta = next.pos b := by
     rw [Location.wordAt, Address.ofsOf_ptrOf _ small]
     simp [next, Location.pos, Int.add_assoc]
@@ -550,7 +559,7 @@ def advance (env : String → Option Fn) (l : Layout) (s : State) (a : Abs) :
   | ⟨some tmp, .gep (.i 8) base [⟨.i 64, .int 64 delta⟩]⟩ => do
     let d ← s.resolve base
     let next : Location := ⟨d.root, d.off + delta.toNat⟩
-    guard (decide (0 ≤ delta) && s.fresh (some tmp) && (a.regs.lookup tmp).isNone &&
+    guard (decide (0 ≤ delta ∧ delta < 2 ^ 63) && s.fresh (some tmp) && (a.regs.lookup tmp).isNone &&
       decide (next ∈ l.offsets))
     return (s.derive tmp next, a)
   | ⟨dst, .load (.i w) base _⟩ => do
@@ -595,9 +604,10 @@ private theorem advance_sound (provides : Provides env prog calls) (mono : calls
     obtain ⟨d, hit, _, test, rfl, rfl⟩ := ok
     split at test <;> try contradiction
     rename_i facts
-    obtain ⟨⟨⟨pos, fresh⟩, unused⟩, field⟩ := facts
+    obtain ⟨⟨⟨range, fresh⟩, unused⟩, field⟩ := facts
+    obtain ⟨pos, short⟩ := range
     rw [← Int.toNat_of_nonneg pos]
-    exact gep input inv h hit fresh unused field k
+    exact gep input inv h hit fresh unused field (by omega) k
   · rename_i dst w base align
     obtain ⟨d, hit, bits, known, _, test, rfl, rfl⟩ := ok
     split at test <;> try contradiction

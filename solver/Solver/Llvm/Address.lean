@@ -190,6 +190,16 @@ theorem defined {blk : Data} {d : Int} {n : Nat}
   generalize ptrOf (blockOf base) n = p at block ofs ⊢
   simp only [accept, gepOf.loop, block, ofs, beq_iff_eq, live, ↓reduceIte, found, inside]
 
+/-- A literal and a register holding the literal's bits index identically. -/
+theorem literal_register {r : Rt} {ty : Ty} {w : Nat} {k : Int} {n : String}
+    (holds : r.get n = some (.word (mask ty.bits k))) :
+    idxVal r ⟨ty, .int w k⟩ = idxVal r ⟨ty, .reg n⟩ := by
+  simp [idxVal, literalIndex, evalVal, evalScalar, holds, Scalar.concrete]
+
+/-- The all-ones byte is minus one; a wider type keeps the positive value. -/
+theorem literal_width : literalIndex 8 255 = -1 ∧ literalIndex 8 (-1) = -1 ∧
+    literalIndex 64 255 = 255 := by decide
+
 /-- One index is an array access with the element type as stride. -/
 theorem path_element (elem : Ty) (r : Rt) (s : GepStep) :
     path elem r 0 elem [s] = (idxVal r s).map fun v => v * (allocSize elem : Int) := by

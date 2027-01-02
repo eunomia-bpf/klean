@@ -307,6 +307,24 @@ def test_read_paths():
     assert tv.report(rows)["universal_setcc"] == 2
 
 
+def test_literal_index_width():
+    # Both candidate bytes are in one object; only the index type tells them apart.
+    below, above = "movzbl -1(%rdi),%eax; ret", "movzbl 255(%rdi),%eax; ret"
+
+    def read(index):
+        return (f"""%p = getelementptr i8, ptr %x, {index}
+  %v = load i8, ptr %p
+  %r = zext i8 %v to i32
+  ret i32 %r""")
+
+    pairs = {"byte_ones": (below, above, read("i8 255")),
+             "byte_minus": (below, above, read("i8 -1")),
+             "wide": (above, below, read("i64 255"))}
+    rows = check_pairs({k: ("i32", *v) for k, v in pairs.items()}, "ptr %x")
+    assert {r["name"] for r in rows} == set(pairs)
+    assert all(r["kind"] == "universal_memory" for r in rows)
+
+
 def test_scalar_guards_and_frames():
     pairs = {
         "frame": ("void", "endbr64; push %rbp; mov %rsp,%rbp; pop %rbp; ret",
@@ -382,6 +400,7 @@ if __name__ == "__main__":
     test_positional_abi()
     test_translation()
     test_read_paths()
+    test_literal_index_width()
     test_scalar_guards_and_frames()
     test_result_ranges()
     test_report_partitions_body_only()

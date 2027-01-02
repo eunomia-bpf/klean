@@ -37,11 +37,11 @@ def accesses(fn, objects):
                 continue
             if op == "gep":
                 if (ins["elem"] != "i8" or len(ins["steps"]) != 1 or
-                        not re.fullmatch(r"\d+", ins["steps"][0][1])):
+                        (index := extract.nonnegative_index(*ins["steps"][0])) is None):
                     raise ValueError("expected a constant nonnegative byte offset")
                 base = ins["base"]
                 name, offset = aliases.get(base, (base, 0))
-                aliases[ins["result"]] = (name, offset + int(ins["steps"][0][1]))
+                aliases[ins["result"]] = (name, offset + index)
                 continue
             raw = ins["raw"]
             pointer = re.fullmatch(rf"load ptr, ptr (@{extract.SYMBOL})(?:, align \d+)?", raw)

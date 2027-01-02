@@ -439,6 +439,15 @@ def asm_kind(site):
 PARENS = re.compile(rf'{QUOTED}|[()]')
 
 
+def nonnegative_index(ty, text):
+    """The value of a literal GEP index whose sign bit is clear, else None.
+    LLVM sign-extends an index from its declared width, so `i8 255` is -1."""
+    if re.fullmatch(r"i[1-9]\d*", ty) and text.isdigit():
+        if int(text).bit_length() < min(64, int(ty[1:])):
+            return int(text)
+    return None
+
+
 def closing_paren(body, start):
     """Index of the matching ')' given the position just after '('."""
     depth = 1
@@ -1300,9 +1309,9 @@ class DebugFields:
                 if not result or result in bindings:
                     continue
                 if ins["op"] == "gep" and ins["elem"] == "i8" and len(ins["steps"]) == 1:
-                    index = ins["steps"][0][1]
-                    if index.isdigit():
-                        offsets[result] = ins["base"], int(index) * 8
+                    index = nonnegative_index(*ins["steps"][0])
+                    if index is not None:
+                        offsets[result] = ins["base"], index * 8
                 elif ins["op"] == "load" and (match := POINTER_LOAD.match(ins["raw"])):
                     loads.append((result, match[1]))
 
@@ -1462,7 +1471,8 @@ class DebugFields:
                 if ins["op"] != "gep":
                     continue
                 ty, steps = ins["elem"], ins["steps"]
-                if ty == "i8" and len(steps) == 1 and steps[0][1].isdigit():
+                if (ty == "i8" and len(steps) == 1
+                        and (index := nonnegative_index(*steps[0])) is not None):
                     if bindings is None:
                         bindings, frames, locations = self.bindings(body)
                         loaded = self.loaded_bindings(blocks, bindings)
@@ -1474,7 +1484,7 @@ class DebugFields:
                         if (entry := frames[base].get(key)) and scopes & entry[1]:
                             ref, via = entry[0], "dbg_frame"
                     name = self.node(ref).get("name")
-                    bits = int(steps[0][1]) * 8
+                    bits = index * 8
                     member = self.locate(ref, bits) if name and bits else None
                     if member:
                         ins["field"] = dict(struct=name, path=member[0], offset_bits=bits, via=via)
@@ -1556,9 +1566,7 @@ class DataLayout:
                 if stride is not None or int(index_ty[1:]) > 64:
                     return None
                 idx = None
-            elif index.isdigit() and int(index).bit_length() < min(64, int(index_ty[1:])):
-                idx = int(index)
-            else:
+            elif (idx := nonnegative_index(index_ty, index)) is None:
                 return None
             if not position:
                 if variable:

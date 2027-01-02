@@ -1810,6 +1810,7 @@ run_meta do
     ``Solver.Resource.orMask_preserves,
     ``Solver.Resource.counterProjection_or,
     ``Solver.Resource.counterProjection_and_flag,
+    ``Solver.Resource.testBit_counterBits,
     ``Solver.Resource.andMask_preserves_testBit,
     ``Solver.Resource.orMask_preserves_testBit,
     ``Solver.Resource.run_eq_some,

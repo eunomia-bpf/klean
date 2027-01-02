@@ -659,7 +659,7 @@ def installed_fields(units, rows):
                 targets = [ids[n] for n in names]
                 abi = rows[targets[0]]["abi"]
                 if abi and all(rows[j]["local"] and rows[j]["abi"] == abi for j in targets):
-                    groups[off, digest(abi)].append((i, value[1:], targets))
+                    groups[off].append((abi, i, value[1:], targets))
             for ordinal, site in enumerate(rows[i]["sites"]):
                 if not site["indirect"] or site["targets"] or not site.get("call_abi"):
                     continue
@@ -671,7 +671,7 @@ def installed_fields(units, rows):
                         and site["args"][0] == defs[parts[2]]["base"]):
                     readers.append((i, ordinal, off, site["call_abi"]))
         for i, ordinal, off, abi in readers:
-            matches = groups[off, abi]
+            matches = [(w, reg, js) for sig, w, reg, js in groups[off] if sig == abi]
             if len(matches) == 1:
                 writer, reg, targets = matches[0]
                 yield i, ordinal, writer, reg, off, targets

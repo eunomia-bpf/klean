@@ -1313,6 +1313,7 @@ run_meta do
     ``Solver.CallGraph.Structural.decrease,
     ``Solver.CallGraph.Structural.bound,
     ``Solver.CallGraph.Structural.verified,
+    ``Solver.CallGraph.Structural.depthVerified,
     ``Solver.CallGraph.relocatedSlot,
     ``Solver.CallGraph.ObjectFrame.separate,
     ``Solver.CallGraph.ObjectFrame.preserve,

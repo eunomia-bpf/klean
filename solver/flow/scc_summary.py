@@ -217,7 +217,8 @@ def scan(unit, path, owned, rules, ambiguous=frozenset(), text=None, *, memory=F
                    (closed_dso and fn["header"].startswith("define dso_local ")))
 
         if body and not memory and any(s["operand"] == "@" + fn["name"] for s in imports):
-            row["recursion"] = recursion_plan(fn, body[1]) or structural_plan(fn, body[1])
+            row["recursion"] = (recursion_plan(fn, body[1]) or guarded_reset(fn, body[1])
+                                or structural_plan(fn, body[1]))
         if memory and body:
             # Imports use original instruction indices. A split table GEP
             # needs both bindings from the function given to the emitter.
@@ -364,7 +365,7 @@ def resolve(rows, rules, frames, *, symbols=None):
             site.pop("callback_ports", None)
             site["targets"] = []
             if site["indirect"] and sig:
-                site["call_abi"] = digest(sig)
+                site["call_abi"] = sig
             # Narrowing creates an ExternalsBound premise at this exact
             # implementation and instruction. No contract is discharged here.
             key = f'{row["implementation"]}:{site["block"]}:{site["index"]}'
@@ -629,12 +630,69 @@ def read_only_plan(rows, components, definitions):
     return sorted(closed)
 
 
+def guarded_reset(fn, cfg):
+    """Check the additional two-stage and parameter reset shapes."""
+    blocks = dict(fn["blocks"])
+    defs = {ins["result"]: ins for _, _, ins in extract.instructions(fn) if ins.get("result")}
+    calls = [(b, ins) for b, body in blocks.items() for ins in body if ins.get("callee") == fn["name"]]
+    if len(calls) != 1:
+        return None
+    target, call = calls[0]
+    first = blocks["entry"][-1]
+    if first["op"] != "cbr":
+        return None
+    graph = {label: out for label, _, out in cfg}
+    if any("entry" in out for out in graph.values()):
+        return None
+    for label in ("entry", first["f"][1:]):
+        term = blocks[label][-1]
+        if term["op"] != "cbr" or term["t"] == term["f"] or term["f"][1:] != target:
+            continue
+        if any(target in out and b != label or label in out and b != "entry" for b, out in graph.items()):
+            continue
+        if any(a["op"] in ("store", "call", "extram") for b in {"entry", label} for a in blocks[b]):
+            continue
+        cmp = defs.get(term["cond"], {})
+        if cmp.get("pred") != "eq" or cmp["ty"] != "ptr":
+            continue
+
+        def loaded(v):
+            load = defs.get(v, {})
+            if load.get("op") == "load" and (parts := extract.memory_operands(load["raw"])):
+                gep = defs.get(parts[2], {})
+                if parts[0] == "ptr" and gep.get("base") in fn["pnames"]:
+                    base = gep["base"]
+                    if (off := indirect.byte_field(gep, base)) is not None:
+                        return fn["pnames"].index(base), parts[2], off
+
+        left = loaded(cmp["lhs"])
+        if not left or left[0] >= len(call["args"]) or call["args"][left[0]] != fn["pnames"][left[0]]:
+            continue
+        prefix = blocks[target][:blocks[target].index(call)]
+        if label == "entry" and cmp["rhs"] in fn["pnames"]:
+            arg = fn["pnames"].index(cmp["rhs"])
+            if (arg >= len(call["args"]) or call["args"][arg] != cmp["lhs"]
+                    or any(a["op"] in ("call", "store", "extram") for a in prefix)):
+                continue
+            measure = f"fieldArgument {left[0]}"
+        elif label != "entry" and (right := loaded(cmp["rhs"])):
+            if (left[0] != right[0] or abs(left[2] - right[2]) < 8 or len(prefix) != 1
+                    or extract.memory_operands(prefix[0].get("raw", "")) != ("ptr", cmp["rhs"], left[1])):
+                continue
+            arg, measure = left[0], "guardedGap"
+        else:
+            continue
+        parts = list(tarjan(graph))
+        order = [c[0] for c in parts] if all(len(c) == 1 and c[0] not in graph[c[0]] for c in parts) else []
+        return dict(arg=arg, measure=measure, positive=[target], order=order, loop=None)
+
+
 def structural_plan(fn, cfg):
-    """Propose field descent only for direct self calls in acyclic control."""
+    """Propose field descent for direct self calls. Local cycles keep nesting only."""
     graph = {label: out for label, _, out in cfg}
     parts = list(tarjan(graph))
     if any(len(c) != 1 or c[0] in graph[c[0]] for c in parts):
-        return None
+        parts = []
     defs, calls = {}, []
     for _, block in fn["blocks"]:
         count = 0
@@ -785,8 +843,11 @@ def render_ranked(rows, ranked):
         name = f'Input{i}.fn_{extract.lean_symbol(rows[i]["name"])}'
         if plan["measure"] == "structural":
             cert = f'{plan["arg"]} {json.dumps(plan["order"])}'
-            lines.extend([f"theorem ranked{i} : Solver.CallGraph.Structural.Verified {name} {cert} :=",
-                          "  Solver.CallGraph.Structural.verified (by decide +kernel)",
+            prop, proof = "Verified", "verified"
+            if not plan["order"]:
+                prop, proof, cert = "DepthVerified", "depthVerified", str(plan["arg"])
+            lines.extend([f"theorem ranked{i} : Solver.CallGraph.Structural.{prop} {name} {cert} :=",
+                          f"  Solver.CallGraph.Structural.{proof} (by decide +kernel)",
                           f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``ranked{i} do",
                           '  throwError "recursive proof failed"'])
             continue
@@ -1626,7 +1687,13 @@ def snapshot_inputs(units, elf):
                 i = names[fn["name"]]
                 out = StringIO()
                 extract.emit_lean_fn(out, fn)
-                bodies[i] = (out.getvalue().split("\ndef asmSites_")[0], [])
+                definition = out.getvalue().split("\ndef asmSites_")[0]
+                cfg = []
+                if len(fn["blocks"]) == 1 and not extract.has_extram(definition) and extract.UNSUPPORTED not in definition:
+                    label, block = fn["blocks"][0]
+                    if label == "entry" and block and block[-1]["op"] == "ret":
+                        cfg = [(label, len(block), [])]
+                bodies[i] = (definition, cfg)
                 rows[i]["binding_only"] = True
     return rows, components, bodies, ranked
 
@@ -1641,14 +1708,9 @@ def own_properties(rows, bodies, inputs):
             continue
         row = rows[j]
         name = f'Input{j}.fn_{extract.lean_symbol(row["name"])}'
-        source, cfg = bodies[j]
-        if row.get("binding_only"):
-            # Simple assembly wrappers have a single straight-line body.
-            # The bound concerns SSA steps, never device or assembly execution.
-            if (source.count("term := Term.") != 1 or "term := Term.ret" not in source
-                    or "Instr.extram " in source or extract.UNSUPPORTED in source):
-                continue
-            cfg = [("entry", source.count("body := Instr.") + 1, [])]
+        _, cfg = bodies[j]
+        if not cfg:
+            continue
         if plan := rank_blocks(cfg, [], {}):
             ranks = ", ".join(f"({json.dumps(b)}, {n})" for b, n in plan[0])
             lines.append(f"theorem steps{j} : StepBound.VerifiedReturning {name} [{ranks}] {plan[1]} := "
@@ -1672,7 +1734,9 @@ def identities(rows, ranked):
                 recursive=[dict(row=i, name=rows[i]["name"], unit=rows[i]["unit"],
                                 implementation=rows[i]["implementation"], measure=p["measure"],
                                 fields=p.get("fields"), block_bound=bool(p["order"]),
-                                theorem=("Solver.CallGraph.Structural.verified" if p["measure"] == "structural"
+                                theorem=("Solver.CallGraph.Structural.depthVerified"
+                                         if p["measure"] == "structural" and not p["order"]
+                                         else "Solver.CallGraph.Structural.verified" if p["measure"] == "structural"
                                          else "Solver.CallGraph.Ranked.verified"))
                            for i, p in sorted(ranked.items())],
                 indirect=indirect.identity_report(rows))

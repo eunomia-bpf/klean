@@ -231,6 +231,8 @@ inductive Measure where
   | isNull
   | nonNull
   | fieldGap
+  | guardedGap
+  | fieldArgument (baseArg : Nat)
   deriving BEq
 
 structure Spec where
@@ -270,6 +272,22 @@ private def rhs (f : Fn) (v : Val) : Option Instr := do
   let .reg r := v | none
   f.blocks.findSome? fun b => (b.body.find? (·.result == some r)).map Stmt.body
 
+-- An entry guard can bypass the field comparison. In that case require
+-- a single predecessor for the comparison as well as the reset.
+private def resetGuard (f : Fn) (s : Spec) : Option (Block × Block) := do
+  let some entry := f.blocks.head? | none
+  guard (entry.label == "entry")
+  if s.measure == .guardedGap then
+    let .cbr _ skip label := entry.term | none
+    guard (skip != label && label != "entry")
+    let b ← f.blocks.find? (·.label == label)
+    return (entry, b)
+  return (entry, entry)
+
+private def resetting : Measure → Bool
+  | .fieldGap | .guardedGap | .fieldArgument _ => true
+  | _ => false
+
 -- A one-bit measure on two pointer fields of the same argument. On the
 -- unequal arm the caller copies the second field into the first, then
 -- immediately re-enters on the same base. As with a counted phi, this is
@@ -277,32 +295,39 @@ private def rhs (f : Fn) (v : Val) : Option Instr := do
 -- between the reads, the reset, and the child entry reads.
 private def fieldPair (f : Fn) (s : Spec) : Option (Val × Val × Val × String) := do
   let (base, .ptr) ← f.params[s.arg]? | none
-  let some b := f.blocks.head? | none
-  guard (b.label == "entry")
+  let (entry, b) ← resetGuard f s
   let .cbr cond equal different := b.term | none
   guard (equal != different && different != "entry")
   let .icmp .eq .ptr left right ← rhs f cond | none
   let .load .ptr dst _ ← rhs f left | none
-  let .load .ptr src _ ← rhs f right | none
+  let parent ← match s.measure with
+    | .fieldArgument j => do
+      let (p, .ptr) ← f.params[j]? | none
+      guard (right == .reg base)
+      pure p
+    | _ => pure base
   let offset := fun v => do
     let .gep (.i 8) (.reg x) [⟨.i 64, .int 64 k⟩] ← rhs f v | none
-    guard (x == base && 0 ≤ k && k < 2^63)
+    guard (x == parent && 0 ≤ k && k < 2^63)
     return k
   let i ← offset dst
-  let j ← offset src
-  guard (i + 8 ≤ j || j + 8 ≤ i)
-  for st in b.body do
+  unless s.measure matches .fieldArgument _ do
+    let .load .ptr src _ ← rhs f right | none
+    let j ← offset src
+    guard (i + 8 ≤ j || j + 8 ≤ i)
+  for st in entry.body ++ b.body do
     match st.body with
     | .call .. | .extram .. => none
     | .store _ ptr _ _ =>
       let .alloca .. ← rhs f ptr | none
     | _ => pure ()
+  if s.measure matches .fieldArgument _ then return (cond, dst, left, different)
   return (cond, dst, right, different)
 
 -- Match the branch and the actual argument against the same typed parameter.
 private def guardArm (f : Fn) (s : Spec) (v : Val) : Option Bool := do
   let (x, ty) ← f.params[s.arg]?
-  if s.measure == .fieldGap then
+  if resetting s.measure then
     let (cond, _, _, _) ← fieldPair f s
     guard (v == cond)
     return false
@@ -366,20 +391,26 @@ private def counted (f : Fn) (l : Loop) : Bool := Option.isSome do
 def project (f : Fn) (s : Spec) (loop : Option Loop) : Option Code := do
   guard (f.blocks.any (·.label == "entry"))
   if let some l := loop then guard (counted f l)
-  let reset ← if s.measure == .fieldGap then (fieldPair f s).map some else some none
+  let reset ← if resetting s.measure then (fieldPair f s).map some else some none
   let nodes ← f.blocks.mapM fun b => do
     let mut call := none
     let mut prev := none
     for st in b.body do
       if let .call c := st.body then
-        let .fn name := c.callee | none
-        if name == f.name then
+        if !(c.callee matches .fn _) then
+          guard (s.measure == .guardedGap && (c.callee matches .indirect _))
+        if c.callee == .fn f.name then
           guard call.isNone
           let arg ← c.args[s.arg]?
           if let some (_, dst, val, target) := reset then
             let (base, _) ← f.params[s.arg]?
-            let some (.store .ptr ptr v _) := prev | none
-            guard (b.label == target && arg == .reg base && ptr == dst && v == val)
+            guard (b.label == target)
+            if let .fieldArgument j := s.measure then
+              let (p, _) ← f.params[j]?
+              guard (arg == val && c.args[j]? == some (.reg p))
+            else
+              let some (.store .ptr ptr v _) := prev | none
+              guard (arg == .reg base && ptr == dst && v == val)
             call := some .clear
           else
             call := some (← update f s arg)
@@ -387,7 +418,8 @@ def project (f : Fn) (s : Spec) (loop : Option Loop) : Option Code := do
         if b.label == target && call.isNone then
           match st.body with
           | .call .. | .extram .. => none
-          | .store .ptr ptr v _ => guard (ptr == dst && v == val)
+          | .store .ptr ptr v _ =>
+            guard (!(s.measure matches .fieldArgument _) && ptr == dst && v == val)
           | .store .. => none
           | _ => pure ()
       prev := some st.body
@@ -401,7 +433,10 @@ def project (f : Fn) (s : Spec) (loop : Option Loop) : Option Code := do
       | .ret _ | .unreachable => pure []
       | _ => none
     if let some (_, _, _, target) := reset then
-      guard (b.label == "entry" || edges.all (·.dst != target))
+      let (_, test) ← resetGuard f s
+      guard (edges.all (·.dst != "entry"))
+      guard (b.label == "entry" || edges.all (·.dst != test.label))
+      guard (b.label == test.label || edges.all (·.dst != target))
     return Node.mk b.label call edges
   return ⟨nodes, (loop.map (·.count - 1)).getD 0⟩
 
@@ -704,6 +739,17 @@ theorem verified {f arg} (ok : ((project f arg).any fun p => check p order) = tr
     Verified f arg order := by
   obtain ⟨p, projected, cfg⟩ := (Option.any_eq_true _ _).mp ok
   exact ⟨p, projected, cfg, fun _ _ ord => ⟨wellFounded ord, fun _ _ => bound ord cfg⟩⟩
+
+/-- Cyclic local control does not rule out a bound on nested calls. -/
+def DepthVerified (f : Fn) (arg : Nat) : Prop :=
+  ∃ p, project f arg = some p ∧ p.any (!·.fields.isEmpty) = true ∧
+    ∀ h keys, ordered h keys = true → WellFounded (Nested p h)
+
+theorem depthVerified {f arg}
+    (ok : ((project f arg).any fun p => p.any (!·.fields.isEmpty)) = true) :
+    DepthVerified f arg := by
+  obtain ⟨p, projected, calls⟩ := (Option.any_eq_true _ _).mp ok
+  exact ⟨p, projected, calls, fun _ _ => wellFounded⟩
 
 end Structural
 

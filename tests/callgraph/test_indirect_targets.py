@@ -558,7 +558,7 @@ install:
             # Combine the tiny fixture's modules for the negative replay.
             imports, body = set(), []
             for name, code in replay.scc.snapshot_modules(*data, (obj, image)):
-                if name in ("GraphProof", "Images", "InstallProof") or name.startswith("Inputs"):
+                if name in ("GraphProof", "Images", "InstallProof") or name.startswith(("Inputs", "UseProof")):
                     for line in code.splitlines():
                         if line.startswith("import Solver."):
                             imports.add(line)
@@ -566,21 +566,27 @@ install:
                             body.append(line)
             proof = "\n".join([*sorted(imports), *body])
 
-            def check():
-                return subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true",
-                                       "--stdin"], cwd=ROOT, input=proof, text=True, capture_output=True)
+            def check(code, expected=None):
+                result = subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true",
+                                         "--stdin"], cwd=ROOT, input=code, text=True, capture_output=True)
+                log = result.stdout + result.stderr
+                self.assertEqual(result.returncode, int(expected is not None), log)
+                if expected:
+                    self.assertIn(expected, log)
+                    self.assertIn("decide", log)
+                    self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
 
-            accepted = check()
-            self.assertEqual(accepted.returncode, 0, accepted.stdout + accepted.stderr)
+            check(proof)
+            receiver = 'args := [(Val.reg "p")]'
+            self.assertEqual(proof.count(receiver), 1)
+            check(proof.replace(receiver, 'args := [(Val.reg "slot")]'), "Use.check")
+            arm = 'Val.glob "right"'
+            self.assertIn(arm, proof)
+            check(proof.replace(arm, 'Val.glob "left"'), "Installation.check")
             changed = bytearray(image.read_bytes())
             changed[records[1]["file_offset"]] ^= 1
             image.write_bytes(changed)
-            rejected = check()
-            log = rejected.stdout + rejected.stderr
-            self.assertEqual(rejected.returncode, 1, log)
-            self.assertIn("Installation.check", log)
-            self.assertIn("decide", log)
-            self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
+            check(proof, "Installation.check")
             rows, _, _, _ = replay.scc.snapshot_inputs({"a.ll": ir}, (obj, image))
             self.assertFalse(rows[site["row"]]["sites"][0]["targets"])
 
@@ -668,6 +674,7 @@ entry:
 
             good = check()
             self.assertEqual(good.returncode, 0, good.stdout)
+
             def kernel_rejects():
                 result = check()
                 log = result.stdout + result.stderr

@@ -46,6 +46,61 @@ done:
                 self.assertIn("decide", log)
                 self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
 
+    def test_guarded_and_argument_resets_need_the_same_field(self):
+        sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
+        import replay
+
+        ir = """define void @copy(ptr %p, ptr %q) {
+entry:
+  %a = getelementptr i8, ptr %p, i64 8
+  %b = getelementptr i8, ptr %p, i64 16
+  %x = load ptr, ptr %a
+  %y = load ptr, ptr %b
+  %stop = icmp eq ptr %p, null
+  br i1 %stop, label %done, label %test
+test:
+  %eq = icmp eq ptr %x, %y
+  br i1 %eq, label %done, label %reset
+reset:
+  store ptr %y, ptr %a
+  call void @copy(ptr %p, ptr %q)
+  br label %done
+done:
+  ret void
+}
+
+define void @pass(ptr %p, ptr %q) {
+entry:
+  %a = getelementptr i8, ptr %p, i64 8
+  %x = load ptr, ptr %a
+  %eq = icmp eq ptr %x, %q
+  br i1 %eq, label %done, label %reset
+reset:
+  call void @pass(ptr %p, ptr %x)
+  br label %done
+done:
+  ret void
+}
+"""
+        rows, _, _, ranked = replay.propose({"input.ll": ir}, None)
+        self.assertEqual({r["measure"] for r in ranked.values()}, {"fieldArgument 0", "guardedGap"})
+        proof = replay.scc.render_ranked(rows, ranked)
+        head = "import Solver.CallGraph.SccSummary\nimport Solver.AxiomGate\nopen Klean.Llvm\n"
+        for source in (ir, ir.replace("store ptr %y", "store ptr %x"),
+                       ir.replace("label %done, label %test", "label %reset, label %test"),
+                       ir.replace("call void @pass(ptr %p, ptr %x)", "call void @pass(ptr %p, ptr %q)")):
+            inputs = replay.propose({"input.ll": source}, None)[2]
+            code = "".join(f"namespace Input{i}\n{fn}\nend Input{i}\n" for i, (fn, _) in inputs.items())
+            result = subprocess.run(
+                ["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
+                input=head + code + proof, text=True, capture_output=True, cwd=ROOT)
+            log = result.stdout + result.stderr
+            self.assertEqual(result.returncode, int(source != ir), log)
+            if source != ir:
+                self.assertIn("recursive proof failed", log)
+                self.assertIn("decide", log)
+                self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
+
     def test_ranked_reset_and_variable_latch(self):
         sys.path.insert(0, str(ROOT / "solver/Solver/CallGraph"))
         import replay

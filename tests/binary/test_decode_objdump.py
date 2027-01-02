@@ -230,7 +230,18 @@ def expected(op, length, code=b""):
             # may use the exchange spelling (`f3 90` is `pause`, a
             # different operation the decoder does not accept).
             return ("nop", "xchg"), ("nop_alias", code.hex())
-        return "nop", None
+        # Multi-byte NOP: the retained ModR/M operand must be compared
+        # against objdump, including its width. The operand carries no
+        # size field, so the width comes from the encoding itself:
+        # default dword, word under `66`, qword under a REX.W prefix.
+        # objdump spells a mod==3 register form at that width too.
+        value = args[0][1]  # unwrap `some (...)`
+        # Prefixes may appear in either order, with a segment prefix
+        # first (`64 4e 0f 1f ...`): scan for `66` or a REX.W byte
+        # anywhere before the `0f 1f` opcode, not just at position 0.
+        head = code[:code.index(b"\x0f\x1f")] if b"\x0f\x1f" in code else code[:2]
+        size = "w" if b"\x66" in head else "q" if any(0x48 <= b <= 0x4f for b in head) else "d"
+        return "nop", [operand(value, size)]
     if kind == "xchg":
         return "xchg", [operand(args[1], size(args[0])), operand(args[2], size(args[0]))]
     if kind == "xadd":
@@ -502,6 +513,39 @@ def main():
     for code, length, op in decode(["87c3", "8703"]):
         if mismatch(code, length, op, 0, (length, "nop")) is None:
             sys.exit(f"xchg {code.hex()} accepted as nop")
+
+    # Multi-byte NOPs retain their ModR/M operand: a same-length
+    # base-register swap, a width change, or dropping the operand
+    # must fail even though the mnemonic and length still match.
+    mem_nop_probes = decode(["0f1f00", "0f1f01", "660f1f00", "0f1fc0"])
+    if [code.hex() for code, _, _ in mem_nop_probes] != ["0f1f00", "0f1f01", "660f1f00", "0f1fc0"]:
+        sys.exit(f"memory nop probes rejected: {[code.hex() for code, _, _ in mem_nop_probes]}")
+    mem_nop_lines = disassemble([code for code, _, _ in mem_nop_probes])
+    if [line[1] for line in mem_nop_lines] != ["nop    DWORD PTR [rax]", "nop    DWORD PTR [rcx]",
+                                               "nop    WORD PTR [rax]", "nop    eax"]:
+        sys.exit(f"memory nop genuine lines {mem_nop_lines}")
+    for (code, length, op), slot, line in zip(
+            mem_nop_probes, (i * SLOT for i in range(len(mem_nop_probes))), mem_nop_lines):
+        if mismatch(code, length, op, slot, line) is not None:
+            sys.exit(f"memory nop probe {code.hex()} does not match: {line}")
+    for code, length, op, slot, wrong in (
+            (mem_nop_probes[0][0], mem_nop_probes[0][1], mem_nop_probes[0][2], 0,
+             "nop    DWORD PTR [rcx]"),
+            (mem_nop_probes[1][0], mem_nop_probes[1][1], mem_nop_probes[1][2], SLOT,
+             "nop    DWORD PTR [rax]"),
+            (mem_nop_probes[0][0], mem_nop_probes[0][1], mem_nop_probes[0][2], 0, "nop"),
+            (mem_nop_probes[0][0], mem_nop_probes[0][1], mem_nop_probes[0][2], 0,
+             "nop    WORD PTR [rax]"),
+            (mem_nop_probes[2][0], mem_nop_probes[2][1], mem_nop_probes[2][2], 2 * SLOT,
+             "nop    DWORD PTR [rax]"),
+            (mem_nop_probes[3][0], mem_nop_probes[3][1], mem_nop_probes[3][2], 3 * SLOT,
+             "nop    ecx"),
+            (mem_nop_probes[3][0], mem_nop_probes[3][1], mem_nop_probes[3][2], 3 * SLOT,
+             "nop    rax"),
+            (mem_nop_probes[3][0], mem_nop_probes[3][1], mem_nop_probes[3][2], 3 * SLOT,
+             "nop")):
+        if mismatch(code, length, op, slot, (length, wrong)) is None:
+            sys.exit(f"memory nop probe {code.hex()} accepted {wrong}")
 
     for line in failures[:40]:
         print(line)

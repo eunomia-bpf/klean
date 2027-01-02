@@ -3,10 +3,12 @@ import Solver.EndToEnd.UserSegment
 import Solver.Certificate.LinkedArrayReloc
 
 /-! A selected application entry, a client call through an installed import
-and two translated system calls. The client and library replays and the
-application path before them remain explicit hypotheses, as does the kernel handler
-body between its decoded register save and restore. Termination after the second trap
-is outside the statement. -/
+and two translated system calls. User stores reach RAM through the user view.
+The kernel handler runs its decoded save, dispatch and restore; only the system
+call service and the exit work are assumed to follow the calling convention.
+The client and library replays and the application path before them remain
+explicit hypotheses. Termination after the second trap is outside the
+statement. -/
 namespace Solver.EndToEnd.LinkedWrite
 open Solver.Core Solver.Machine Solver.Machine.Privilege
 open Solver.Machine.PolledOutput Solver.EndToEnd.WritePath FullWrite
@@ -113,13 +115,17 @@ theorem bindClient {l : Layout} {pi img : Image.Image} {client : File}
     {cuts : List Binary.Slice} {store : X86.Mem}
     (ok : code.ok client) (mem : code.segment client ∈ img.segments)
     (loaded : Image.Loaded img (mirror store)) (perm : rows.Perm order)
-    (checked : clientCuts l pi client code text bias rows cuts) (lib : File) :
-    SyscallEntry.BoundText l.space (fun _ => none)
+    (checked : clientCuts l pi client code text bias rows cuts) (lib : File)
+    {keep : Region} (cover : ∀ a : PhysAddr, code.base ≤ a.toNat →
+      a.toNat < code.base + code.len → keep a = true) :
+    UserSegment.Frozen keep l.space (fun _ => none)
       (Image.load pi (provider lib text bias (mirror (install store (BitVec.ofNat 64 bias) order))))
       cuts := by
   intro x hx
   obtain ⟨mapped, bytes⟩ := checked x hx
-  refine ⟨x.pc, mapped, Image.fetch_of_bytes fun j hj => ?_⟩
+  refine ⟨x.pc, mapped, Image.fetch_of_bytes fun j hj => ?_, fun j hj => by
+    obtain ⟨_, _, _, lo, hi, _⟩ := bytes j hj
+    exact cover _ lo hi⟩
   let a := (x.pc + j).toUInt64
   obtain ⟨free, outside, apart, lo, hi, byte⟩ := bytes j hj
   have covers : (code.segment client).covers a.toNat = true := by
@@ -140,36 +146,61 @@ def installedText (l : Layout) (pi : Image.Image) (lib : File)
 
 theorem bindCuts {l : Layout} {pi : Image.Image} {lib : File}
     {text : Binary.Artifact.Mapping} {bias : Nat} {xs : List Binary.Slice}
-    (checked : installedCuts l pi lib text bias xs) (prior : PhysicalMemory) :
-    SyscallEntry.BoundText l.space (fun _ => none) (Image.load pi (provider lib text bias prior))
-      xs := by
+    (checked : installedCuts l pi lib text bias xs) (prior : PhysicalMemory)
+    {keep : Region} (cover : ∀ a : PhysAddr, bias + text.base ≤ a.toNat →
+      a.toNat < bias + text.base + text.len → keep a = true) :
+    UserSegment.Frozen keep l.space (fun _ => none)
+      (Image.load pi (provider lib text bias prior)) xs := by
   intro x hx
   obtain ⟨mapped, bytes⟩ := checked x hx
-  refine ⟨x.pc, mapped, Image.fetch_of_bytes fun j hj => ?_⟩
+  refine ⟨x.pc, mapped, Image.fetch_of_bytes fun j hj => ?_, fun j hj => by
+    obtain ⟨_, lo, hi, _⟩ := bytes j hj
+    exact cover _ lo hi⟩
   obtain ⟨free, lo, hi, byte⟩ := bytes j hj
   simp only [Image.load, Option.isNone_iff_eq_none.mp free, provider, ite_eq_left (And.intro lo hi)]
   exact byte
 
 theorem bindText {l : Layout} {pi : Image.Image} {lib : File}
     {text : Binary.Artifact.Mapping} {bias : Nat} {f : Fragment}
-    (checked : installedText l pi lib text bias f) (prior : PhysicalMemory) :
-    SyscallEntry.BoundText l.space (fun _ => none) (Image.load pi (provider lib text bias prior))
-      (Binary.layout (bias + f.pc) f.chunks) :=
-  bindCuts checked prior
+    (checked : installedText l pi lib text bias f) (prior : PhysicalMemory)
+    {keep : Region} (cover : ∀ a : PhysAddr, bias + text.base ≤ a.toNat →
+      a.toNat < bias + text.base + text.len → keep a = true) :
+    UserSegment.Frozen keep l.space (fun _ => none)
+      (Image.load pi (provider lib text bias prior)) (Binary.layout (bias + f.pc) f.chunks) :=
+  bindCuts checked prior cover
 
 /-- An unchanged translated view preserves every bound instruction,
 including cuts crossing page boundaries. -/
 theorem preserve_text {space : Privilege.Space} {entries : Tlb} {m n : PhysicalMemory}
-    {cuts : List Binary.Slice} (same : userRead space entries n = userRead space entries m)
-    (bound : SyscallEntry.BoundText space entries m cuts) :
-    SyscallEntry.BoundText space entries n cuts := by
+    {cuts : List Binary.Slice} {keep : Region}
+    (same : userRead space entries n = userRead space entries m)
+    (bound : UserSegment.Frozen keep space entries m cuts) :
+    UserSegment.Frozen keep space entries n cuts := by
   intro x hx
-  obtain ⟨pa, mapped, bytes⟩ := bound x hx
-  refine ⟨pa, mapped, Eq.trans (Image.fetch_congr ?_) bytes⟩
+  obtain ⟨pa, mapped, bytes, kept⟩ := bound x hx
+  refine ⟨pa, mapped, Eq.trans (Image.fetch_congr ?_) bytes, kept⟩
   intro j hj
   have read := congrFun same ⟨(x.pc + j).toUInt64⟩
   rw [userRead, userRead, mapped j hj] at read
   exact Option.some.inj read
+
+/-- Write-protected frames: the supervisor interval, the installed library
+text and the client's executable segment. -/
+def textFrames (l : Layout) (text code : Binary.Artifact.Mapping) (bias : Nat) : Region := fun a =>
+  l.priv a || decide (bias + text.base ≤ a.toNat ∧ a.toNat < bias + text.base + text.len) ||
+    decide (code.base ≤ a.toNat ∧ a.toNat < code.base + code.len)
+
+theorem lookup_target {slot pc kind target : Nat} {bytes : List UInt8}
+    (row : UserCopy.lookup slot pc kind bytes = some target) : target < 2^64 := by
+  unfold UserCopy.lookup at row
+  simp only [Option.bind_eq_bind, Option.bind_eq_some_iff, pure, Option.some.injEq] at row
+  obtain ⟨_, _, _, ok, rfl⟩ := row
+  simp only [guard] at ok
+  split at ok
+  · rename_i h
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+    omega
+  · cases ok
 
 export FullWrite (launch)
 
@@ -178,11 +209,13 @@ structure Payload where
   address : X86.GPR
   length : X86.GPR
 
-/-- Only the payload bytes are required, named by the client's own registers.
-The descriptor comes from the decoded instructions. -/
-def Prepared (x : Context p c) (v : Invocation) (src : Payload) (s : LinkedBlock.State p) : Prop :=
+/-- Only the payload bytes are required, named by the client's own registers
+and read from the RAM which the kernel will copy, after the user stores of the
+replayed path. The descriptor comes from the decoded instructions. -/
+def Prepared (x : Context p c) (v : Invocation) (src : Payload) (s : LinkedBlock.State p)
+    (ram : PhysicalMemory) : Prop :=
   (List.range ((cpu s x.i).regs.get src.length).toNat).mapM (fun j =>
-    userRead x.space (tlb s x.i) s.memory
+    userRead x.space (tlb s x.i) ram
       ⟨(((cpu s x.i).regs.get src.address).toNat + j).toUInt64⟩) = some v.payload
 
 /-- For every input CPU the client sequence sets the descriptor and passes
@@ -195,17 +228,18 @@ def Supplies (setup : List Binary.Slice) (src : Payload) (v : Invocation) : Prop
 
 /-- Replaying the client sequence yields both import-time facts. -/
 theorem supply {x : Context p c} {v : Invocation} {src : Payload} {setup cuts : List Binary.Slice}
-    {s t : LinkedBlock.State p} (supplies : Supplies setup src v)
-    (follow : UserSegment.follow x.i setup s = some t)
-    (bound : SyscallEntry.BoundText x.space (tlb s x.i) s.memory setup)
-    (ready : Prepared x v src s) :
-    Steps (UserSegment.machine p x.space x.i (cuts ++ setup)) s
+    {s t : LinkedBlock.State p} {keep : Region} {ram : PhysicalMemory}
+    (supplies : Supplies setup src v)
+    (follow : UserSegment.follow x.space keep x.i setup s = some t)
+    (bound : UserSegment.Frozen keep x.space (tlb s x.i) s.memory setup)
+    (ready : Prepared x v src s ram) :
+    Steps (UserSegment.machine p x.space x.i (cuts ++ setup) keep) s
       (List.replicate setup.length .tau) t ∧
     (cpu t x.i).regs.get .rdi = v.fd ∧
-    buffer x.space (tlb t x.i) t.memory (t.cpus x.i).arch = some v.payload := by
+    buffer x.space (tlb t x.i) ram (t.cpus x.i).arch = some v.payload := by
   obtain ⟨run, effect⟩ := UserSegment.follow_sound (cuts := cuts ++ setup) follow bound
     (fun _ h => List.mem_append_right _ h)
-  obtain ⟨_, memory, cache, _⟩ := UserSegment.replay run
+  obtain ⟨cache, _⟩ := UserSegment.replay run
   have facts := supplies (cpu s x.i)
   dsimp only at facts
   rw [effect] at facts
@@ -215,9 +249,9 @@ theorem supply {x : Context p c} {v : Invocation} {src : Payload} {setup cuts : 
   refine ⟨run, descriptor, ?_⟩
   unfold buffer prefixBytes count
   change (List.range ((cpu t x.i).regs.get .rdx).toNat).mapM (fun j =>
-    userRead x.space (tlb t x.i) t.memory
+    userRead x.space (tlb t x.i) ram
       ⟨(((cpu t x.i).regs.get .rsi).toNat + j).toUInt64⟩) = _
-  rw [address, length, cache, memory]
+  rw [address, length, cache]
   exact ready
 
 /-- A property of the decoded route for every input CPU. The projection
@@ -236,15 +270,18 @@ structure ReturnRoute where
 
 def ReturnRoute.Checked (q : ReturnRoute) (v : Invocation) (bias : Nat) : Prop :=
   q.resume.pc = (v.output.resume bias).toNat ∧
-  (∃ op, Binary.decode q.resume.bytes = some (.user op)) ∧
+  (∃ op, Binary.decode q.resume.bytes = some (.user op) ∧
+    ∀ a : _root_.X86.Cpu, (_root_.X86.step op a).mem = a.mem) ∧
   UserSegment.Lands q.transfer [] (bias + v.finish.pc)
 
 /-- The runtime still owes a replayable intervening path and its status
 calculation. Neither the destination PC nor final liveness is an input. -/
-def Continuation (x : Context p c) (q : ReturnRoute) (v : Invocation) (u : LinkedBlock.State p) : Prop :=
-  ∃ middle a, SyscallEntry.BoundText x.space (tlb u x.i) u.memory middle ∧
-    UserSegment.run (q.resume :: middle ++ [q.transfer]) (cpu u x.i) = some a ∧
-    a.regs.get .rdi = (if ((cpu u x.i).regs.get .rax).toNat = v.payload.length then 0 else 1)
+def Continuation (x : Context p c) (q : ReturnRoute) (v : Invocation) (keep : Region)
+    (u : LinkedBlock.State p) : Prop :=
+  ∃ middle y, UserSegment.Frozen keep x.space (tlb u x.i) u.memory middle ∧
+    UserSegment.follow x.space keep x.i (q.resume :: middle ++ [q.transfer]) u = some y ∧
+    (cpu y x.i).regs.get .rdi =
+      (if ((cpu u x.i).regs.get .rax).toNat = v.payload.length then 0 else 1)
 
 /-- SYSRET supplies the running CPU. Fetch and execute the first instruction
 even without a witness for the caller's stack or subsequent branches. -/
@@ -253,21 +290,25 @@ theorem resume_step {q : ReturnRoute} {v : Invocation} {bias : Nat}
     (checked : q.Checked v bias)
     (ret : (SyscallEntry.returnMachine p space cfg i).step w (.vis (.syscallReturn i)) u)
     (pc : (cpu u i).rip = v.output.resume bias)
-    (bound : SyscallEntry.BoundText space (tlb u i) u.memory [q.resume]) :
-    ∃ t, Steps (UserSegment.machine p space i [q.resume]) u [.tau] t := by
-  obtain ⟨start, ⟨op, dec⟩, _⟩ := checked
-  have result : UserSegment.run [q.resume] (cpu u i) = some (_root_.X86.step op (cpu u i)) := by
-    rw [UserSegment.run, ite_eq_left ⟨(congrArg BitVec.toNat pc).trans start.symm,
-      UserSegment.return_live ret⟩, dec]
+    (bound : SyscallEntry.BoundText space (tlb u i) u.memory [q.resume]) (keep : Region) :
+    ∃ t, Steps (UserSegment.machine p space i [q.resume] keep) u [.tau] t := by
+  obtain ⟨start, ⟨op, dec, quiet⟩, _⟩ := checked
+  have at_ : (cpu u i).rip.toNat = q.resume.pc := (congrArg BitVec.toNat pc).trans start.symm
+  obtain ⟨pa, maps, bytes⟩ := bound _ (.head _)
+  obtain ⟨last, got⟩ := TranslatedBlock.read_mapped u.memory maps
+  rw [bytes, ← at_] at got
+  have stepped : UserSegment.next space keep i op u =
+      some (UserSegment.advance i u op u.memory) := by
+    rw [UserSegment.next, quiet, UserSegment.store_self]
     rfl
-  obtain ⟨t, run, _⟩ := UserSegment.run_sound result bound (List.Subset.refl _)
-  exact ⟨t, run⟩
+  exact ⟨_, Steps.single ⟨op, ⟨_, .head _, at_.symm, _, last, got, dec⟩,
+    UserSegment.return_live ret, rfl, stepped⟩⟩
 
 def ExitRequest (x : Context p c) (q : ReturnRoute)
-    (v : Invocation) (bias : Nat) (u : LinkedBlock.State p) : Prop :=
+    (v : Invocation) (bias : Nat) (keep : Region) (u : LinkedBlock.State p) : Prop :=
   ∃ middle y z,
     let cuts := q.resume :: middle ++ [q.transfer]
-    Steps (SyscallEntry.stubMachine p x.space (tlb u x.i) cuts) u
+    Steps (UserSegment.machine p x.space x.i cuts keep) u
       (List.replicate cuts.length .tau) y ∧
     (y.cpus x.i).arch.mode = .user ∧
     Steps (SyscallEntry.stubMachine p x.space (tlb y x.i)
@@ -284,19 +325,20 @@ def Certificate (client lib kernel : File) (img : Image.Image)
     (rows : List Binary.Import.Row) (row : Binary.Import.Row)
     (site : UserCopy.Site) (bias : Nat) (r : Inputs) (v : Invocation) (device : Config)
     (l : Layout) (setup route : List Binary.Slice) (src : Payload) (q : ReturnRoute)
-    (h : Handler) : Prop :=
+    (h : Handler) (k : Dispatch.Code) : Prop :=
   UserCopy.Receipt kernel site ∧
-  h.Checked ∧ h.Placed l ∧
+  h.Checked ∧ h.Placed l ∧ k.Checked h v.number ∧ k.Placed l ∧
   _root_.X86.canonical (v.output.resume bias) = true ∧
   (∀ a, SyscallEntry.args (Binary.Stub.shuffle (v.output.moves bias) a) = r.read a) ∧
   (∀ i d, observe device i d (trace device i d v.samples v.payload) = v.payload) ∧
-  ∃ pi text, Image.parse kernel.bytes true = some pi ∧
-  (∀ before, l.Text (Image.load pi before) ∧ h.Text l (Image.load pi before)) ∧
+  ∃ pi text code, Image.parse kernel.bytes true = some pi ∧
+  (∀ before, l.Text (Image.load pi before) ∧ h.Text l (Image.load pi before) ∧
+    k.Text l (Image.load pi before)) ∧
   l.Valid site v.payload.length (v.output.resume bias) ∧
   installedText l pi lib text bias v.output ∧ installedText l pi lib text bias v.finish ∧
   installedCuts l pi lib text bias route ∧ Forwards route r v ∧
   route.head?.map (·.pc) = some (bias + row.pc) ∧ Supplies setup src v ∧
-  (∃ code : Binary.Artifact.Mapping, code.ok client ∧ code.segment client ∈ img.segments ∧
+  (code.ok client ∧ code.segment client ∈ img.segments ∧
     clientCuts l pi client code text bias rows setup) ∧
   installedCuts l pi lib text bias [q.resume, q.transfer] ∧ q.Checked v bias ∧
   ∀ (prior : X86.Mem) (order : List Binary.Import.Row), rows.Perm order →
@@ -310,22 +352,24 @@ def Certificate (client lib kernel : File) (img : Image.Image)
     ∀ (p : Platform) (env : Context p device) (cuts : List Binary.Slice)
         (seed entry : LinkedBlock.State p) (first : Trace),
       let x := { env with layout := l }
+      let keep := textFrames l text code bias
       let start := launch seed x.i l (Image.load pi (provider lib text bias (mirror m))) m
       let b := Binary.Stub.shuffle (v.output.moves bias) x.arch
-      (cpu start x.i).rip.toNat = app → Steps (UserSegment.machine p x.space x.i cuts) start first entry →
-      UserSegment.follow x.i (setup ++ route) entry = some x.s →
-      x.arch.isa.rip.toNat = bias + v.output.pc → Prepared x v src entry →
-      Handled x b h →
+      (cpu start x.i).rip.toNat = app →
+      Steps (UserSegment.machine p x.space x.i cuts keep) start first entry →
+      UserSegment.follow x.space keep x.i (setup ++ route) entry = some x.s →
+      x.arch.isa.rip.toNat = bias + v.output.pc → Prepared x v src entry x.s.memory →
+      Handled x b h k →
       (cpu start x.i).rip.toNat = targets[idx].addr ∧
-      (∃ wrapper, UserSegment.follow x.i setup entry = some wrapper ∧
+      (∃ wrapper, UserSegment.follow x.space keep x.i setup entry = some wrapper ∧
         (cpu wrapper x.i).rip = BitVec.ofNat 64 bias + BitVec.ofNat 64 row.pc ∧
         (cpu wrapper x.i).regs.get .rdi = v.fd) ∧
-      Steps (SyscallEntry.stubMachine p x.space (tlb start x.i) (cuts ++ setup ++ route)) start
+      Steps (UserSegment.machine p x.space x.i (cuts ++ setup ++ route) keep) start
         (first ++ List.replicate setup.length .tau ++ List.replicate route.length .tau) x.s ∧
       ∃ u, Completed x v.output.chunks (v.output.moves bias) v.number v.fd v.payload v.samples u ∧
         (cpu u x.i).rip = v.output.resume bias ∧
-        (∃ t, Steps (UserSegment.machine p x.space x.i [q.resume]) u [.tau] t) ∧
-        (Continuation x q v u → ExitRequest x q v bias u)
+        (∃ t, Steps (UserSegment.machine p x.space x.i [q.resume] keep) u [.tau] t) ∧
+        (Continuation x q v keep u → ExitRequest x q v bias keep u)
 
 theorem linked {client lib kernel : File} {img : Image.Image}
     {array : Symbol} {targets : List Symbol} (idx : Fin targets.length)
@@ -356,15 +400,20 @@ theorem linked {client lib kernel : File} {img : Image.Image}
     (setupText : clientCuts l pi client code text bias rows setup) {q : ReturnRoute}
     (returnText : installedCuts l pi lib text bias [q.resume, q.transfer])
     (checked : q.Checked v bias) {h : Handler} (frame : h.Checked) (placed : h.Placed l)
-    (handlerText : ∀ before, h.Text l (Image.load pi before)) :
+    (handlerText : ∀ before, h.Text l (Image.load pi before)) {k : Dispatch.Code}
+    (body : k.Checked h v.number) (bodyPlaced : k.Placed l)
+    (bodyText : ∀ before, k.Text l (Image.load pi before)) :
     Certificate client lib kernel img array targets idx rows row site bias r v c l
-      setup route src q h := by
-  refine ⟨copy, frame, placed, canonical, abi, fun i d => complete c i d _ _ enough, ?_⟩
+      setup route src q h k := by
+  refine ⟨copy, frame, placed, body, bodyPlaced, canonical, abi,
+    fun i d => complete c i d _ _ enough, ?_⟩
+  have copy' := copy
   obtain ⟨_, _, img', _, parsed', verified⟩ := copy
   have same : img' = pi := Option.some.inj (parsed'.symm.trans parsed)
   subst img'
-  refine ⟨pi, text, parsed, fun before => ⟨sites before, handlerText before⟩, layout, writeText, exitText, routeText, forward, head,
-    supplies, ⟨code, codeOk, codeMem, setupText⟩, returnText, checked, ?_⟩
+  refine ⟨pi, text, code, parsed,
+    fun before => ⟨sites before, handlerText before, bodyText before⟩, layout, writeText, exitText,
+    routeText, forward, head, supplies, ⟨codeOk, codeMem, setupText⟩, returnText, checked, ?_⟩
   intro prior order perm m app fn
   have dispatchPC : app = targets[idx].addr := by
     apply dispatch.2.2 (LinkedPointer.store img prior) (dispatch.1.2.2.2.1 prior) _ _ idx.val idx.isLt
@@ -375,18 +424,28 @@ theorem linked {client lib kernel : File} {img : Image.Image}
   have loaded := dispatch.1.2.2.2.1 prior
   refine ⟨dispatchPC, (dispatch.1.2.2.2.2 _ loaded idx.val idx.isLt).2.1, fnPC,
     binding, out, last, ?_⟩
-  intro p env cuts seed entry first x start b atApp left replayed pc prepared handled
-  have ready : Ready x b := handled.ready frame
+  intro p env cuts seed entry first x keep start b atApp left replayed pc prepared handled
   let before := provider lib text bias (mirror m)
+  have guarded : ∀ pa, l.priv pa = true → keep pa = true := by
+    intro pa h
+    simp [keep, textFrames, h]
+  have libFrames : ∀ a : PhysAddr, bias + text.base ≤ a.toNat →
+      a.toNat < bias + text.base + text.len → keep a = true := by
+    intro a lo hi
+    simp [keep, textFrames, lo, hi]
+  have codeFrames : ∀ a : PhysAddr, code.base ≤ a.toNat →
+      a.toNat < code.base + code.len → keep a = true := by
+    intro a lo hi
+    simp [keep, textFrames, lo, hi]
   have initial : tlb start x.i = (fun _ => none) := by
     funext a; simp [start, launch, tlb, replaceCpu]
   have resume := Fragment.resume_eq (a := x.arch) pc
   rw [UserSegment.follow_append, Option.bind_eq_some_iff] at replayed
   obtain ⟨wrapper, client, follow⟩ := replayed
-  obtain ⟨_, ramE, cacheE, _⟩ := UserSegment.replay left
-  have setupBound : SyscallEntry.BoundText x.space (tlb entry x.i) entry.memory setup := by
-    rw [cacheE, initial, ramE]
-    exact bindClient codeOk codeMem loaded perm setupText lib
+  obtain ⟨cacheE, _, _, ramE⟩ := UserSegment.replay left
+  have setupBound : UserSegment.Frozen keep x.space (tlb entry x.i) entry.memory setup := by
+    rw [cacheE, initial]
+    exact (bindClient codeOk codeMem loaded perm setupText lib codeFrames).agree ramE
   obtain ⟨called, descriptor, source⟩ :=
     supply (cuts := cuts) supplies client setupBound prepared
   have atFn : (cpu wrapper x.i).rip = fn := by
@@ -396,10 +455,30 @@ theorem linked {client lib kernel : File} {img : Image.Image}
       have at_ := (UserSegment.follow_head follow).trans (Option.some.inj head)
       refine Eq.trans ?_ fnPC.symm
       rw [← BitVec.ofNat_add, ← at_, BitVec.ofNat_toNat, BitVec.setWidth_eq]
+  have through : Steps (UserSegment.machine p x.space x.i (cuts ++ setup ++ route) keep) start
+      (first ++ List.replicate setup.length .tau ++ List.replicate route.length .tau) x.s := by
+    have routeBound : UserSegment.Frozen keep x.space (tlb wrapper x.i) wrapper.memory route := by
+      have done := UserSegment.replay ((UserSegment.append_cuts setup left).trans called)
+      rw [done.1, initial]
+      exact (bindCuts routeText (mirror m) libFrames).agree done.2.2.2
+    exact (UserSegment.append_cuts route ((UserSegment.append_cuts setup left).trans called)).trans
+      (UserSegment.follow_sound follow routeBound (fun _ h => List.mem_append_right _ h)).1
+  obtain ⟨_, _, _, atSite⟩ := UserSegment.replay through
+  change ∀ pa, keep pa = true → x.s.memory pa = Image.load pi before pa at atSite
+  have site' : UserCopy.Verified site x.s.memory := by
+    obtain ⟨_, _, _, _, _, _, _, _, _, _, _, _, _, _, textOwned, recordOwned, _, _⟩ := layout
+    obtain ⟨_, _, img', _, parsed', receipt⟩ := copy'
+    cases Option.some.inj (parsed'.symm.trans parsed)
+    obtain ⟨op, row', _, _⟩ := receipt before
+    have kept (base len : Nat) (own : ∀ k < len, l.priv (base+k).toUInt64 = true) :
+        Image.fetch x.s.memory base len = Image.fetch (Image.load pi before) base len :=
+      Image.fetch_congr fun k hk => atSite _ (guarded _ (own k hk))
+    exact UserCopy.verified (by rw [kept _ _ textOwned]; exact op)
+      (by rw [kept _ _ recordOwned]; exact row') (lookup_target row')
   obtain ⟨run, u, done⟩ := execute x valid enough (by rw [pc]; exact out.decoded)
-    ((UserSegment.append_cuts setup left).trans called) follow (verified before).2.2.2
-    (bindCuts routeText (mirror m))
-    (by rw [pc]; exact bindText writeText (mirror m)) descriptor source
+    ((UserSegment.append_cuts setup left).trans called) follow site' guarded
+    (bindCuts routeText (mirror m) libFrames)
+    (by rw [pc]; exact bindText writeText (mirror m) libFrames) descriptor source
     (by
       intro a z fd _ same
       have facts := forward a fd
@@ -408,26 +487,26 @@ theorem linked {client lib kernel : File} {img : Image.Image}
       obtain ⟨live, number, desc, address, length⟩ := facts
       exact ⟨live, (abi z).trans (Prod.ext number (Prod.ext (desc.trans fd) (Prod.ext address length)))⟩)
     (by rw [resume]; exact canonical) (sites before)
-    (by rw [resume]; exact layout) ready
-  obtain ⟨path, memory, cold, _⟩ := UserSegment.replay run
-  change x.s.memory = Image.load pi before at memory
-  refine ⟨atApp.trans dispatchPC, ⟨wrapper, client, atFn.trans fnPC, descriptor⟩, path, u, done, ?_⟩
+    (by rw [resume]; exact layout) (fun call => handled.ready frame body call)
+  obtain ⟨cold, _, _, _⟩ := UserSegment.replay run
+  refine ⟨atApp.trans dispatchPC, ⟨wrapper, client, atFn.trans fnPC, descriptor⟩, through, u, done, ?_⟩
   obtain ⟨_, _, _, _, _, _, _, _, _, _, ret, resumedRam, _, resumed, amount, view, _⟩ := done
   have coldU : tlb u x.i = (fun _ => none) := by
     rw [UserSegment.return_cache ret]
     refine Eq.trans ?_ (cold.trans initial)
     funext a; simp [Context.w, tlb, replaceCpu]
   rw [cold, initial] at view
-  have edges : SyscallEntry.BoundText x.space (tlb u x.i) u.memory [q.resume, q.transfer] := by
+  have imageU (cuts' : List Binary.Slice)
+      (frozen : UserSegment.Frozen keep x.space (fun _ => none) (Image.load pi before) cuts') :
+      UserSegment.Frozen keep x.space (tlb u x.i) u.memory cuts' := by
     rw [coldU, resumedRam]
-    apply preserve_text view
-    rw [memory]
-    exact bindCuts returnText (mirror m)
+    exact preserve_text view (frozen.agree atSite)
+  have edges := imageU _ (bindCuts returnText (mirror m) libFrames)
   refine ⟨resumed.trans resume, resume_step checked ret (resumed.trans resume)
-    (fun _ h => edges _ (List.mem_append_left [q.transfer] h)), ?_⟩
+    (fun _ h => edges.bound _ (List.mem_append_left [q.transfer] h)) keep, ?_⟩
   intro cont
-  obtain ⟨middle, a, boundMiddle, result, status⟩ := cont
-  have textPath : SyscallEntry.BoundText x.space (tlb u x.i) u.memory
+  obtain ⟨middle, y, boundMiddle, result, status⟩ := cont
+  have textPath : UserSegment.Frozen keep x.space (tlb u x.i) u.memory
       (q.resume :: middle ++ [q.transfer]) := by
     intro cut h
     rw [List.mem_append, List.mem_cons, List.mem_singleton] at h
@@ -435,17 +514,16 @@ theorem linked {client lib kernel : File} {img : Image.Image}
     · exact edges _ (.head _)
     · exact boundMiddle _ h
     · exact edges _ (.tail _ (.head _))
-  obtain ⟨rip, live⟩ := checked.2.2.result result
-  obtain ⟨y, continuation, eq⟩ := UserSegment.run_sound result textPath (List.Subset.refl _)
-  subst a
-  obtain ⟨back, ramY, cacheY, mode, sce⟩ := UserSegment.replay continuation
+  obtain ⟨rip, live⟩ := checked.2.2.result (UserSegment.follow_run result)
+  have continuation := (UserSegment.follow_sound (cuts := q.resume :: middle ++ [q.transfer])
+    result textPath (List.Subset.refl _)).1
+  obtain ⟨cacheY, mode, sce, ramY⟩ := UserSegment.replay continuation
   have coldY := cacheY.trans coldU
   have bound : SyscallEntry.BoundText x.space (tlb y x.i) y.memory
       (Binary.layout (bias + v.finish.pc) v.finish.chunks) := by
-    rw [coldY, ramY, resumedRam]
-    apply preserve_text view
-    rw [memory]
-    exact bindText exitText (mirror m)
+    have atU := imageU _ (bindText exitText (mirror m) libFrames)
+    rw [cacheY]
+    exact (atU.agree ramY).bound
   obtain ⟨user, enabled⟩ := UserSegment.returned ret
   rw [amount, ite_eq_left rfl] at status
   let a : Arch.X86.State := (y.cpus x.i).arch
@@ -456,15 +534,15 @@ theorem linked {client lib kernel : File} {img : Image.Image}
   have enters := Binary.Stub.enters (g := Binary.chain a.isa.rip (Binary.Stub.entry ms))
     ms x.i a (List.Subset.refl _) live (sce.trans enabled)
   obtain ⟨z, steps, arch, _⟩ := SyscallEntry.translated lifted enters (s := y) rfl bound
-  obtain ⟨number, code⟩ := exitABI a
-  have frame := (Binary.Stub.trap_frame ms a).2.2.2 .rdi (by decide) (by decide)
-  refine ⟨middle, y, z, back, mode.trans user, ?_, ?_, ?_⟩
+  obtain ⟨number, code'⟩ := exitABI a
+  have frame' := (Binary.Stub.trap_frame ms a).2.2.2 .rdi (by decide) (by decide)
+  refine ⟨middle, y, z, continuation, mode.trans user, ?_, ?_, ?_⟩
   · rw [← rip]
     simpa only [Binary.Stub.trace, ms, number] using steps
   · rw [arch]
     rfl
   · unfold cpu
     rw [arch]
-    exact frame.trans (code.trans status)
+    exact frame'.trans (code'.trans status)
 
 end Solver.EndToEnd.LinkedWrite

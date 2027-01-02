@@ -1,6 +1,7 @@
 """Translated output certificate and optional replay of the upstream images."""
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -106,6 +107,60 @@ class ConsoleTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "wraps"):
             console.handler_layout(raw, loads, loads[0][1], 7, 12)
 
+    def test_dispatcher_cuts(self):
+        """A save, a body with one service jump and one exit call, and a test."""
+        text = {
+            0x10: ("50", "push %rax"), 0x11: ("e8", "call 100"), 0x12: ("84", "test %al,%al"),
+            0x100: ("48", "mov %rdi,%rbx"), 0x101: ("65", "mov %gs:0x9000,%r14"),
+            0x102: ("4d", "mov 0x8(%r14),%r15"), 0x103: ("e8", "call 200"),
+            0x104: ("e8", "call 300"), 0x105: ("c3", "ret"),
+            0x200: ("83", "cmp $0x1,%esi"), 0x201: ("74", "je 210"), 0x210: ("e9", "jmp 400"),
+            0x500: ("65", "mov %gs:0x10(%rip),%rsp # 9100"),
+        }
+        code = {pc: (bytes.fromhex(raw), asm.split()) for pc, (raw, asm) in text.items()}
+        frame = dict(pushes=[(0x10, [0x50])], test=(0x12, [0x84]),
+                     tail=[(0x4ff, []), (0x500, [])])
+        body = console.dispatcher(code.__getitem__, frame, 1, 0x400, {0x300})
+        self.assertEqual([[pc for pc, _ in body[k]] for k in ("setup", "route", "middle", "leave")],
+                         [[0x11], [0x100, 0x101, 0x102, 0x103, 0x200, 0x201, 0x210],
+                          [0x104], [0x105]])
+        self.assertEqual((body["service"], body["prepare"]), (0x400, 0x300))
+        self.assertEqual(body["data"], [(f".gs {0x9000}", None), (f".via {0x9000} 8", 0),
+                                        (f".gs {0x9100}", None)])
+        with self.assertRaisesRegex(ValueError, "before the test"):
+            console.dispatcher(code.__getitem__, {**frame, "test": (0x11, [])}, 1, 0x400, {0x300})
+
+    def reject_tampered_body(self, inputs, evidence, work):
+        """Change one decoded instruction of a copied kernel. The replay must
+        fail on the body certificate."""
+        data = inputs[2].read_bytes()
+        _, loads, _ = console.translated.layout(data)
+        body = evidence["dispatcher"]
+        failures = []
+
+        def check(directory, proof):
+            env = dict(os.environ, LEAN_PATH=os.pathsep.join(
+                filter(None, (str(directory), os.environ.get("LEAN_PATH")))))
+            result = subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof],
+                                    cwd=console.ROOT, env=env, capture_output=True, text=True)
+            failures.append((result.returncode, result.stdout + result.stderr))
+
+        # The result slot of the saved frame, then the success byte.
+        for part, old, new in (("middle", "48894350", "48894348"), ("leave", "89c8", "31c0")):
+            pc, = [pc for pc, raw in body[part] if bytes(raw).hex() == old]
+            at, = [off + pc - va for off, va, _, size, _, _ in loads if va <= pc < va + size]
+            self.assertEqual(data[at:at + len(old) // 2].hex(), old)
+            kernel = work / f"vmlinux-{new}"
+            kernel.write_bytes(data[:at] + bytes.fromhex(new) + data[at + len(old) // 2:])
+            directory = work / new
+            directory.mkdir()
+            with self.subTest(tampered=new), patch.object(console.translated, "check_proof", check):
+                console.replay(inputs[0], inputs[1], kernel, inputs[3], directory)
+                status, output = failures[-1]
+                self.assertNotEqual(status, 0)
+                self.assertRegex(output, r"dispatch\.Checked handler invocation\.number\s+is false")
+            kernel.unlink()
+
     def test_upstream_console(self):
         names = ("BUSYBOX", "MUSL_LIBC", "VMLINUX", "BUSYBOX_IR")
         if not all(os.environ.get(name) for name in names):
@@ -113,6 +168,7 @@ class ConsoleTest(unittest.TestCase):
         inputs = [Path(os.environ[name]).resolve() for name in names]
         with tempfile.TemporaryDirectory() as tmp:
             report = console.replay(*inputs, Path(tmp))
+            self.reject_tampered_body(inputs, report["evidence"], Path(tmp))
         evidence = report["evidence"]
         self.assertEqual(report["host"]["stdout"], "hello world\n")
         self.assertEqual(report["tiers"]["ClosedForProperty"], 0)
@@ -133,7 +189,12 @@ class ConsoleTest(unittest.TestCase):
         handler = evidence["handler"]
         self.assertEqual(report["handler"], dict(saved=len(handler["pushes"]),
                                                 restored=len(handler["pops"]) + 2,
-                                                registers="kernel checked", body="conditional"))
+                                                registers="kernel checked",
+                                                body="kernel checked"))
+        body = evidence["dispatcher"]
+        self.assertEqual(report["dispatcher"], dict(
+            instructions=sum(len(body[k]) for k in ("setup", "route", "middle", "leave")),
+            result_slot="kernel checked", services="conditional", quiet_state="conditional"))
         layout = evidence["layout"]
         self.assertEqual(layout["limit"] - layout["scratch"], len(report["host"]["stdout"]))
         self.assertLessEqual(layout["va"], layout["entry"])

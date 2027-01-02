@@ -2,13 +2,13 @@
 
 ## Property-relative coverage
 
-This scoreboard is consolidated at `f4086968`. Two connected BusyBox
+This scoreboard is consolidated at `1d94edaf`. Two connected BusyBox
 executions now close through all four layers. The asynchronous TTY path
 remains open. The [30-hour results](#provenance-refresh) distinguish
 the six milestone replays from the source-line audit after #1767.
 Only the audit was measured again at this snapshot. Each property below
 cites its producing revision. Other rows retain their historical scope.
-The thirty-two commits after `e9e15772` are negative-soundness tests for
+The thirty-seven commits after `e9e15772` are negative-soundness tests for
 vector lanes, terminator dispatch, pointer comparisons, aggregate
 arity and the cyclic step-bound search (`52d34749`, `4b44167b`,
 `5ef47863`, `aa384a55`, `af715e79`) with their CI wiring
@@ -43,8 +43,12 @@ traversals below, and `fc2a1d7e` (#1945), which rejects malformed
 `getelementptr` flags and pins `inrange` handling, without moving a
 count cited here, and `f4086968` (#1936), which validates ordered
 memory effects and global indirect calls with linked witnesses and
-moves the translation-validation counts below. The other commits
-move no count cited here.
+moves the translation-validation counts below, and `bcfcf5a3` (#1908),
+which verifies recursive SSA returns and relocated-callback footprints,
+`6b8dc3be` (#1949), which adds the internal-direct-jump rows below,
+and `1d94edaf` (#1971), a negative-soundness test for `callbr`,
+`switch` and resource entries. The other two commits move no count
+cited here.
 
 Each row counts a separate property. A function can occur
 in several rows. The SSA rows count proofs about the emitted
@@ -89,8 +93,8 @@ inline assembly inventories.
 | [Selected CPU step bound under interference](#selected-cpu-write-exclusion-under-interference), linked x86-64 straight-line ranges `3140be61` | 16,435 | 2,356 | 2,356 | 2,356 |
 | [Write exclusion through external conditional transfers](#write-exclusion-through-external-conditional-transfers), linked x86-64 source ranges `9dac318a` | 249 | 107 | 107 | 107 |
 | [Taken conditional RIP and first destination instruction](#external-conditional-destinations), linked x86-64 edges `bf253604` | 544 | 461 | 461 | 461 |
-| [Internal direct jump and destination step](#internal-direct-jumps), linked x86-64 edges `c68ff8d8` plus #900 | 27,318 | 25,710 | 25,710 | 25,710 |
-| [Both successors of a conditional branch reached by an internal direct jump](#internal-direct-jumps), linked x86-64 edges `c68ff8d8` plus #901 | 3 | 3 | 3 | 3 |
+| [Internal direct jump and destination step](#internal-direct-jumps), linked x86-64 edges `6b8dc3be` plus #900 | 27,318 | 25,710 | 25,710 | 25,710 |
+| [Both successors of a conditional branch reached by an internal direct jump](#internal-direct-jumps), linked x86-64 edges `6b8dc3be` plus #901 | 3 | 3 | 3 | 3 |
 | [Range-exit bound through internal direct jumps](../solver/Solver/EndToEnd/LinkedRange.lean), linked x86-64 ranges `8b3b214c` | 16,435 | 80 | 80 | 80 |
 
 The 2,530 SSA step bounds are the historical count published at
@@ -117,8 +121,8 @@ contracts. No totals here add those populations together.
 
 ### Provenance refresh
 
-This refresh consolidates `origin/main` at revision `f4086968`.
-The first seven rows report merged proofs. The last row identifies the audit
+This refresh consolidates `origin/main` at revision `1d94edaf`.
+The first eight rows report merged proofs. The last row identifies the audit
 snapshot. Check citations, ancestry and coverage with
 `python3 scripts/check_scoreboard.py --check-git --require-git-ok --require-ledger`.
 
@@ -131,8 +135,9 @@ snapshot. Check citations, ancestry and coverage with
 | [Guarded SSA preemption](#guarded-ssa-preemption) | `324db143` (#1750) | 352 / 645 returns (54.57%) |
 | [Recursion and indirect calls](#recursive-scc-termination-and-linux-indirect-calls) | `846cd34c` (#1685) | 22 well-founded SCCs, 347 / 2,835 resolved sites |
 | [Linked inline assembly](#linked-inline-assembly) | `c32d1e23` (#1932) | 21,851 local, 17,722 conditional, 15,174 closed |
+| [Internal direct jumps](#internal-direct-jumps) | `6b8dc3be` (#1949) | 25,710 / 27,318 direct jumps; 3 / 3 conditional successors |
 | [Wrapper consolidation](#comparable-source-lines-for-1015) | `53483070` (#1767) | Eight wrappers folded into shared hosts |
-| Current `origin/main` HEAD | `f4086968` | #1936 ordered memory effects and global indirect calls with linked witnesses (2,229 strict and 2,374 body translation proofs, 276 strict and 209 body gained, zero lost), #1945 malformed `getelementptr` flags and `inrange` pinning, #1937 re-measured inductive SSA loop bounds (1,874 / 5,011; 3,688 expanded), #1932 signed bit updates, trap outcomes and faultable string transfers (15,174 closed), #1931 unreadable-layout allocation refusal, #1901 load/store width negative test, #1927 sweep-snapshot guard, #1905 cast-flag negative test, #1933 relocation-subtotal validation, #1919 AArch64 statement boundaries, #1791 malformed terminator negative test, #1903 zero-padded LLVM decimal literals, #1899 ordered atomic ordering negative test, #1909 NOP decoder-oracle keying, #1895 ranked self calls by LLVM symbol identity, #1857 register function-address binding (845 sites), #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
+| Current `origin/main` HEAD | `1d94edaf` | #1971 negative-soundness tests for `callbr`, `switch` and resource entries, #1949 internal direct jumps and conditional successors (25,710 / 27,318, 3 / 3 successors), #1908 recursive SSA returns and relocated-callback footprints, #1936 ordered memory effects and global indirect calls with linked witnesses (2,229 strict and 2,374 body translation proofs, 276 strict and 209 body gained, zero lost), #1945 malformed `getelementptr` flags and `inrange` pinning, #1937 re-measured inductive SSA loop bounds (1,874 / 5,011; 3,688 expanded), #1932 signed bit updates, trap outcomes and faultable string transfers (15,174 closed), #1931 unreadable-layout allocation refusal, #1901 load/store width negative test, #1927 sweep-snapshot guard, #1905 cast-flag negative test, #1933 relocation-subtotal validation, #1919 AArch64 statement boundaries, #1791 malformed terminator negative test, #1903 zero-padded LLVM decimal literals, #1899 ordered atomic ordering negative test, #1909 NOP decoder-oracle keying, #1895 ranked self calls by LLVM symbol identity, #1857 register function-address binding (845 sites), #1839 direct-call-continuation writes (1,300 / 48,056), #1891 alloca countBits negative test, #1889 #1015 audit-table pinning, #1885 e9e15772 consolidation, 18 EndToEnd and 22 Linked modules |
 
 | Retained evidence | Producing commit | Scope |
 | --- | --- | --- |
@@ -344,6 +349,20 @@ execution, assembly and device effects. The two frames are projections.
 Static resolution leaves runtime receiver, reaching-store and interference
 obligations open. Neither closure count extends to the enclosing callers.
 
+At `bcfcf5a3` (#1908), `docs/indirect-scc-ledger.json` re-measures the
+same populations at Linux 7.4 and musl 1.2.5 with recursive-return
+and relocated-callback witnesses. Linux reports 19 nesting proofs
+(12 linked) and 12 full bounds (6 linked) over 2,835 indirect calls,
+with 245 installed sites carrying closed footprints; musl reports
+8 nesting proofs and 7 full bounds over 112 indirect calls. The
+22 well-founded SCCs and 347 / 2,835 resolved sites above remain
+the `846cd34c` snapshot; the ledger's per-implementation counts are
+not added to them. `RecursiveReturn.sound` and
+`RecursiveReturn.successful` require a concrete SSA execution with
+at least one child pop and a concrete outer result, and
+`Relocation.Footprint` closes only over reachable direct imports,
+with listed inline templates treated as opaque events.
+
 #### Four-layer BusyBox replays
 
 The [linked replay](../usecases/busybox/scripts/closed_replay.py) at
@@ -392,26 +411,30 @@ The [audit](consolidation-loc-audit.md) at `324db143` introduced the
 and 3,451 lines for the original eight checkers with hosts and Python
 are historical. `53483070` (#1767) folded eight thin wrappers into shared
 hosts (26 → 18). Running `python3 scripts/check_consolidation_loc.py`
-at `f4086968` gives the following overlapping scopes relative to the
-18-hour baseline `ddef730c`. Reproduce later with `--head f4086968`.
+at `1d94edaf` gives the following overlapping scopes relative to the
+18-hour baseline `ddef730c`. Reproduce later with `--head 1d94edaf`.
 The intervening `fc2a1d7e` commit touches only the extractor and its
 tests, so every row is unchanged from the `2d495ee8` measurement;
 `f4086968` touches only `Solver.Certificate.Translation`, its
 `AxiomCheck` registrations, the ISA tools and the translation tests,
 so the first six rows are unchanged from `fc2a1d7e` and only the
 two Solver Lean rows move (by the 480 lines added to
-`Solver.Certificate.Translation`).
+`Solver.Certificate.Translation`). The three commits after
+`f4086968` move only `LinkedRange.lean` and the linked sweep
+(`6b8dc3be`), `CallGraph` and `flow` code (`bcfcf5a3`), and
+negative-soundness tests (`1d94edaf`); every row is re-measured
+at `1d94edaf` below.
 
-| Scope at `f4086968` | Files | Physical lines | Delta | Reduction |
+| Scope at `1d94edaf` | Files | Physical lines | Delta | Reduction |
 | --- | ---: | ---: | ---: | ---: |
-| Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 14,865 | +289 | −1.982711% |
-| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 10,814 | +2,657 | −32.573250% |
-| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 13,024 | +3,095 | −31.171316% |
-| Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,063 | +354 | −13.067553% |
-| Original eight with hosts and Python | 12 → 9 | 3,365 → 3,843 | +478 | −14.205052% |
-| Solver Lean | 417 → 278 | 94,199 → 90,587 | −3,612 | 3.834436% |
+| Direct `EndToEnd/*.lean` | 59 → 18 | 14,576 → 15,110 | +534 | −3.663557% |
+| Recursive `Linked*.lean` | 35 → 22 | 8,157 → 11,059 | +2,902 | −35.576805% |
+| Linked with ISA bridge and Python | 42 → 29 | 9,929 → 13,407 | +3,478 | −35.028704% |
+| Original eight with hosts, Lean | 11 → 8 | 2,709 → 3,324 | +615 | −22.702104% |
+| Original eight with hosts and Python | 12 → 9 | 3,365 → 4,226 | +861 | −25.586924% |
+| Solver Lean | 417 → 278 | 94,199 → 91,165 | −3,034 | 3.220841% |
 | Vendored eDieSeL | 122 → 0 | 23,548 → 0 | −23,548 | 100% externalized |
-| Solver Lean excluding eDieSeL | 295 → 278 | 70,651 → 90,587 | +19,936 | −28.217577% |
+| Solver Lean excluding eDieSeL | 295 → 278 | 70,651 → 91,165 | +20,514 | −29.035682% |
 
 **The 25% deletion target remains open.** The audit follows 16 relocated
 sources (4,238 lines) into hosts now containing 5,254 lines. The totals

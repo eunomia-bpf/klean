@@ -1,3 +1,5 @@
+import Solver.Core.CallerContracts
+import Solver.CallGraph.FieldContract
 import Solver.Resource.DerivedContext
 import Solver.Binary.NativeCells
 import Solver.Resource.ConcurrentPublication
@@ -248,6 +250,80 @@ theorem check_sound (h : c.check = true) : ModuleSafe image := by
   have done : image.edges (image.point s) = [] :=
     Classical.byContradiction fun ne => stopped (image.live s reach ne)
   exact ((closedAt h _ (reached h reach)).1 done).1
+
+/-- A typed dispatch retains the trace so that a caller can observe release
+balance at return, and records even stores which leave a byte unchanged. -/
+def touched (tr : Trace) : ByteEffects.Region := fun b =>
+  ∃ l ∈ tr, ∃ who a n, written l = some (who, a, n) ∧ ByteEffects.span a n b
+
+def authority (image : ModuleImage M) : ByteEffects.Region := fun b =>
+  ∃ p, image.owner p b ≠ .sharedRead
+
+open Solver.CallGraph in
+def callback (c : ModuleCert image) (f : FieldId) (entry : String → Option (Fin image.size)) :
+    FieldContract f String (MachineState P × Trace) where
+  width := 8
+  ready name := ∃ p, entry name = some p ∧ (.tau, p) ∈ image.edges (image.point image.init)
+  invoke _ name x y n writes :=
+    ∃ mid rest, M.step x.1 .tau mid ∧ entry name = some (image.point mid) ∧
+      Steps M mid rest y.1 ∧ y.2 = .tau :: rest ∧ n = y.2.length ∧
+      writes = fun i => touched y.2 (UInt64.ofNat i)
+  pre x := x.1 = image.init
+  post x y := ∀ r, Separation.Disjoint (authority image) r →
+    Separation.Agree r y.1.memory x.1.memory
+  stepBound := c.rank (image.point image.init)
+  footprint i := authority image (UInt64.ofNat i)
+  balance _ y := (¬ ∃ l t, M.step y.1 l t) →
+    y.2.foldlM (transfer image.resource) [] = some []
+
+private theorem trace_frame (h : c.check = true)
+    (decrease : ∀ p, ∀ e ∈ image.edges p, c.rank e.2 < c.rank p)
+    {s t tr} (path : Reachable M image.init s) (run : Steps M s tr t) :
+    tr.length ≤ c.rank (image.point s) ∧ ByteEffects.Within (touched tr) (authority image) := by
+  induction run with
+  | refl => exact ⟨Nat.zero_le _, by simp [ByteEffects.Within, touched]⟩
+  | @step u v z l tr step _ ih =>
+    obtain ⟨bound, sub⟩ := ih (path.step step)
+    have lt := decrease _ _ (image.covers _ _ _ path step)
+    refine ⟨Nat.succ_le_of_lt (Nat.lt_of_le_of_lt bound lt), ?_⟩
+    rintro b ⟨e, mem, who, a, n, store, hit⟩
+    rcases List.mem_cons.mp mem with same | tail
+    · subst e
+      have ok := edge h path step
+      obtain ⟨i, rfl, _⟩ := image.write_cell ok.2.1.1 store hit
+      refine ⟨image.point u, ?_⟩
+      unfold NativeCells.pointer
+      rw [field_owned ok.2.1.2.2 store i.isLt]
+      cases l with
+      | tau => contradiction
+      | vis event =>
+        cases event <;> simp [written] at store <;> simp [← store.1]
+    · exact sub _ ⟨e, tail, who, a, n, store, hit⟩
+
+open Solver.CallGraph in
+theorem callback_safe (h : c.check = true)
+    (decrease : ∀ p, ∀ e ∈ image.edges p, c.rank e.2 < c.rank p)
+    {f entry w name} (ready : (c.callback f entry).ready name) :
+    Field.Satisfies (c.callback f entry) w name := by
+  refine ⟨ready, ?_⟩
+  rintro _ _ ⟨x, _⟩ ⟨y, tr⟩ n writes hx ⟨mid, rest, first, _, tail, eq, size, wr⟩
+  change x = image.init at hx
+  change tr = .tau :: rest at eq
+  subst x tr n writes
+  have run := Steps.step first tail
+  obtain ⟨bound, sub⟩ := trace_frame h decrease (.refl _) run
+  obtain ⟨held, replay, done⟩ := (check_sound h).balance _ _ run
+  refine ⟨?_, bound, fun _ => sub _, fun stopped => (done stopped) ▸ replay⟩
+  let spec : CallerContracts.Spec P Unit Trace :=
+    ⟨fun _ s => s = image.init, fun _ _ t u => Steps M image.init t u,
+      fun _ u => Sealed image.binary image.executable u.memory, authority image⟩
+  have checked : CallerContracts.Ensures spec () image.init (.tau :: rest) y
+      (touched (.tau :: rest)) := by
+    refine ⟨run, (check_sound h).unmodified _ ⟨_, run⟩, sub, ByteEffects.protected_history run ?_⟩
+    intro a l b mem path step addr outside
+    exact protected_cell_step (image.effects a l b path step)
+      (fun who p n store hit => outside ⟨l, mem, who, p, n, store, hit⟩)
+  exact fun _ separate => checked.preserve separate
 
 end ModuleCert
 

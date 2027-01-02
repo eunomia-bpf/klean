@@ -199,6 +199,7 @@ run_meta do
     ``Solver.Certificate.ModuleSafe.changed_owned,
     ``Solver.Certificate.ModuleSafe.release_held,
     ``Solver.Certificate.ModuleCert.check_sound,
+    ``Solver.Certificate.ModuleCert.callback_safe,
     ``Solver.Certificate.module_link_safe,
     ``Solver.Certificate.SafeWorld.call_safe,
     ``Solver.Certificate.WorldExtension.induction,

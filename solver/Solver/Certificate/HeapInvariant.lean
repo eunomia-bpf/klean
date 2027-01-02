@@ -104,6 +104,35 @@ theorem list_walk_total (rep : ListRep T h p n) : Executes (listStep T h) p n 0 
   | nil => exact .done
   | cons _ load _ _ ih => exact .more (by simp [listStep, load]) ih
 
+/-- A chain of `n` nodes that ends at `stop`: null, or the head of a circular
+list. A finite derivation excludes any cycle that avoids `stop`. -/
+inductive Segment (T : TypeId) (h : Heap) (stop : Nat) : Nat → Nat → Prop where
+  | nil : Segment T h stop stop 0
+  | cons {p q r n} : p ≠ stop → h.load T p = some (q, r) →
+      Segment T h stop q n → Segment T h stop p (n + 1)
+
+theorem segment_walk {stop : Nat} (rep : Segment T h stop p n) :
+    Executes (listStep T h) p n stop := by
+  induction rep with
+  | nil => exact .done
+  | cons _ load _ ih => exact .more (by simp [listStep, load]) ih
+
+/-- The chain and its terminator determine the length. -/
+theorem Segment.length_unique {stop m : Nat} (a : Segment T h stop p n)
+    (b : Segment T h stop p m) : n = m := by
+  induction a generalizing m with
+  | nil =>
+    cases b with
+    | nil => rfl
+    | cons ne => exact absurd rfl ne
+  | cons ne load _ ih =>
+    cases b with
+    | nil => exact absurd rfl ne
+    | cons _ load' tail =>
+      rw [load] at load'
+      cases load'
+      rw [ih tail]
+
 /-- Preorder addresses certify that the two subtrees are disjoint and
 neither contains the root. Size counts non-null nodes only. -/
 inductive TreeRep (T : TypeId) (h : Heap) : Nat → List Nat → Prop where

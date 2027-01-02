@@ -206,3 +206,7 @@ class NegativeAggregateArity(unittest.TestCase):
             with self.subTest(sep=sep):
                 line = f'%v = insertvalue {{ i64, i1 }} %p, i1{sep}%"a,b" {tail}, 1'
                 self.assertEqual(self.statement(line)["op"], "extram")
+
+
+if __name__ == "__main__":
+    unittest.main()

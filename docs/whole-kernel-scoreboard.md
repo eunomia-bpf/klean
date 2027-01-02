@@ -79,6 +79,14 @@ ranges, 697 with conditional branches and 101 that transfer before the
 symbol ends. The last group has no earlier conditional branch, so the
 property covers the prefix through that transfer. Its receipts record the
 symbol size as `extent`, and replays bound to a whole symbol skip them.
+`ud2` is a terminal trap in this replay. In the minimal executable, 330 of
+16,435 ranges have a proposal ending in it, and a kernel-checked replay of those
+330 closes **16**: 7 straight-line ranges and 9 conditional graphs. The other
+314 are rejected. The 7 straight-line ranges also pass the selected-CPU and
+translated-fetch replays. The property covers execution up to the trap, not a
+handler that resumes after it. The table above does not include these ranges,
+because the full sweep was not rerun.
+
 Of the remaining 13,382 ranges, 512 lacked a complete proposal ending in a
 supported transfer. Lean rejected 12,870 proposals, including unsupported
 instructions, unresolved conditional edges and windows outside executable

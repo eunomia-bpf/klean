@@ -336,6 +336,8 @@ open Lean
     ``Solver.EndToEnd.LinkedWrites.prefix_run,
     ``Solver.EndToEnd.LinkedWrites.inspect_sound,
     ``Solver.EndToEnd.LinkedBlock.Action.frame,
+    ``Solver.EndToEnd.LinkedBlock.decode_trap,
+    ``Solver.EndToEnd.LinkedBlock.Action.trap_stops,
     ``Solver.EndToEnd.LinkedBlock.decodeWith_exact,
     ``Solver.EndToEnd.LinkedBlock.checked_head,
     ``Solver.EndToEnd.LinkedBlock.split_fetch,

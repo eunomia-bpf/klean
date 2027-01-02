@@ -88,7 +88,7 @@ def propose(elf, ranges, path, *, entries_only=False):
                 addr += len(part)
                 # A conditional edge may skip an earlier return or jump.
                 branched |= conditional
-                if (prefix is None and part[0] in (0xc3, 0xe9, 0xeb)
+                if (prefix is None and (part[0] in (0xc3, 0xe9, 0xeb) or part == b"\x0f\x0b")
                         and (addr == end or not branched and addr < end)):
                     prefix = len(parts)
             # Preserve the first-transfer prefix for existing properties.
@@ -415,7 +415,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
                 checked_theorem(out, selected, f"LinkedBlock.SelectedBounded {pc} {chunks}",
                                 f"{name}.selectedBounded")
                 extra.update(selected_theorem=selected, selected_steps=len(parts))
-            end = "return" if parts[-1] == b"\xc3" else "direct_jump"
+            end = {b"\xc3": "return", b"\x0f\x0b": "trap"}.get(parts[-1], "direct_jump")
             payload = len(parts) - 1 - int(parts[0] == bytes.fromhex("f30f1efa"))
             if not linear:
                 end = "conditional_graph"
@@ -443,7 +443,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
         proof, work / "linked.jsonl", rows, len(ranges), elf_sha256=original,
         translated=instruction_fetch, writes=write_report, interleaved=interleaved,
         range_bound=range_report, conditional_targets=conditional, conditional_write_exclusion=external,
-        property="Sequential memory preservation through first return or direct jump",
+        property="Sequential memory preservation through first return, direct jump or ud2 trap",
         unit="distinct nonempty STT_FUNC range", exits=counts,
         open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)))
     port_report["trace"] = translated.port_trace(elf, work, port_report, digest)

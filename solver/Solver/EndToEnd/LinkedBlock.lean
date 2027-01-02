@@ -32,6 +32,8 @@ inductive Action where
   | nop (src : Option Operand)
   | exit
   | jump (disp : Val)
+  /-- `ud2`: the processor stops. A handler that resumes after it is not modelled. -/
+  | trap
 
 def Action.op : Action → Op
   | .landing => .endbr64
@@ -54,9 +56,10 @@ def Action.op : Action → Op
   | .nop x => .nop x
   | .exit => X64.operation .exit
   | .jump d => .jmp (.rel d)
+  | .trap => .ud2
 
 def Action.terminal : Action → Bool
-  | .exit | .jump _ => true
+  | .exit | .jump _ | .trap => true
   | _ => false
 
 /-- Restrict the shared decoder to the register-only write fragment.
@@ -88,6 +91,7 @@ def classify : Op → Option Action
   | .nop x => some (.nop x)
   | .ret => some .exit
   | .jmp (.rel d) => some (.jump d)
+  | .ud2 => some .trap
   | _ => none
 
 /-- Both graph and block use the same prefix policy and exact-slice check. -/
@@ -171,6 +175,9 @@ theorem Action.frame (a : Action) (n : Nat) (s : Cpu) (live : s.stopped = false)
   case jump =>
     simp only [op, Cpu.setRipChecked, terminal, Bool.true_eq_false, false_implies, and_true]
     split <;> cases h : s.ms <;> simp [Cpu.halt, h]
+  case trap =>
+    simp only [op, terminal, Bool.true_eq_false, false_implies, and_true]
+    cases h : s.ms <;> simp [Cpu.halt, h]
 
 abbrev Block := List Bytes
 
@@ -214,6 +221,19 @@ def install (s : State p) (i : CpuId) (c : Cpu) (xs : Block) : State p :=
 
 @[simp] theorem code_install (s : State p) (i : CpuId) (c : Cpu) (xs : Block) :
     code (install s i c xs) i = xs := by simp [code, install, replaceCpu]
+
+/-- The two-byte `ud2` form is the only trap this fragment admits. -/
+theorem decode_trap : decode [0x0f, 0x0b] = some .trap := by rfl
+
+/-- `ud2` stops the processor and leaves registers, memory and RIP as they were.
+Nothing is claimed about a handler that resumes after it. -/
+theorem Action.trap_stops (n : Nat) (s : Cpu) (live : s.stopped = false) :
+    (Action.trap.run n s).stopped = true ∧ (Action.trap.run n s).regs = s.regs ∧
+      (Action.trap.run n s).mem = s.mem ∧ (Action.trap.run n s).rip = s.rip := by
+  have legal : Op.ud2.lockIllegal = false := rfl
+  simp only [run, op, X86.step, live, legal, Bool.false_eq_true, ite_false]
+  have running : s.ms = none := by simpa [Cpu.stopped] using live
+  simp [Cpu.halt, Cpu.stopped, running]
 
 /-- Concrete execution uses only the proposed length. The lifted graph
 uses the fixed instruction bytes at each node. Both execute the ISA step. -/

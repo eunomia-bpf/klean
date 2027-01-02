@@ -260,6 +260,7 @@ private def parse (xs : List Nat) : Option Op := do
   | [0x48, 0x98] => return .cext .cdqe
   | [0x99] => return .cext .cdq
   | [0x48, 0x99] => return .cext .cqo
+  | [0x0f, 0x0b] => return .ud2
   | [0xf4] => return .hlt
   | [0xc3] => return .ret
   | [0xc9] => return .leave

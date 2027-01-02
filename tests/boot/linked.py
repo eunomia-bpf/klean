@@ -174,6 +174,8 @@ def main():
             "replace_sp": "push %rbx; movq %rax,%rsp",
             "negative": "push %rbx; subq $-8,%rsp",
             "unfinished": "xorl %eax, %eax",
+            "trap": "xorl %eax, %eax; ud2",
+            "store_trap": "movl %eax, (%rsi); ud2",
         }
         source.write_text(".text\n.globl read\n" + "".join(
             f".type {name},@function\n{name}: {body}\n.size {name},.-{name}\n"
@@ -238,7 +240,7 @@ def main():
         assert graph["symbols"] == ["outside"] and graph["widths"] in ([2, 1], [6, 1]), graph
         assert image[graph["offset"]:graph["offset"] + graph["size"]].hex() == graph["bytes"]
         totals = report["tiers"]
-        assert totals["Extracted"] == range_count and totals["ClosedForProperty"] == 7
+        assert totals["Extracted"] == range_count and totals["ClosedForProperty"] == 8
         linked = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]
         prefixes = [row for row in linked if "extent" in row]
         transfer = next(row for row in linked if row["symbols"] == ["transfer"])
@@ -246,15 +248,15 @@ def main():
             (["long_transfer"], transfer["bytes"], transfer["size"] + 1),
             (["early"], "c3", 2)]
         assert report["translated"]["tiers"]["Extracted"] == range_count
-        assert report["translated"]["tiers"]["ClosedForProperty"] == 3
+        assert report["translated"]["tiers"]["ClosedForProperty"] == 4
         physical = [json.loads(line) for line in (out / "translated.jsonl").read_text().splitlines()]
-        assert len(physical) == 3
+        assert len(physical) == 4
         prefixes = report["translated"]["prefixes"]
-        assert prefixes["tiers"] == dict(Extracted=range_count, LocallyCertified=3,
-                                        ConditionallyMachineVerified=3, ClosedForProperty=3)
+        assert prefixes["tiers"] == dict(Extracted=range_count, LocallyCertified=4,
+                                        ConditionallyMachineVerified=4, ClosedForProperty=4)
         assert prefixes["largest"] == 6
         assert {tuple(r["symbols"]): r["prefix_steps"] for r in physical} == {
-            ("alias_read", "read"): 4, ("transfer",): 2, ("select_value",): 6}
+            ("alias_read", "read"): 4, ("transfer",): 2, ("select_value",): 6, ("trap",): 2}
         assert all(r["prefix_steps"] == len(r["widths"]) for r in physical)
         for row in physical:
             assert int(row["physical"], 16) == int(row["pc"], 16) + delta
@@ -368,17 +370,20 @@ def main():
             ("alias_read", "read"): "return", ("transfer",): "direct_jump",
             ("select_value",): "return", ("split_path",): "conditional_graph",
             ("early",): "return", ("long_transfer",): "direct_jump",
-            ("back_edge",): "conditional_graph"}
+            ("back_edge",): "conditional_graph", ("trap",): "trap"}
+        # A store ahead of the trap is still a store.
+        assert ("store_trap",) not in {tuple(row["symbols"]) for row in rows}
         mixed = report["interleaved"]
         # A prefix has no symbol-bound receipt.
-        assert mixed["tiers"] == dict(totals, LocallyCertified=5, ConditionallyMachineVerified=5,
-                                      ClosedForProperty=5) and mixed["exits"]["conditional_graph"] == 2
+        assert mixed["tiers"] == dict(totals, LocallyCertified=6, ConditionallyMachineVerified=6,
+                                      ClosedForProperty=6) and mixed["exits"]["conditional_graph"] == 2
         # Only straight-line receipts carry a selected-step count.
         selected = {row["symbols"][0]: row["selected_steps"]
                     for row in rows if "selected_steps" in row}
-        assert set(selected) == {"alias_read", "early", "transfer", "long_transfer", "select_value"}
+        assert set(selected) == {"alias_read", "early", "transfer", "long_transfer", "select_value",
+                                 "trap"}
         assert selected["alias_read"] == 4 and selected["transfer"] == 2
-        assert report["selected_step_bound"]["tiers"]["ClosedForProperty"] == 5
+        assert report["selected_step_bound"]["tiers"]["ClosedForProperty"] == 6
         assert all(f"theorem {row['selected_theorem']} : LinkedBlock.SelectedBounded"
                    in (out / "LinkedReplay.lean").read_text()
                    for row in rows if "selected_theorem" in row)
@@ -431,9 +436,10 @@ def main():
         assert spans[0]["bytes"] == "fa6548ff0508000000" and spans[1]["bytes"] == "fb58"
         bound = json.loads(result)["step_bound"]
         assert bound["tiers"]["Extracted"] == range_count
-        assert bound["tiers"]["ClosedForProperty"] == 6 and bound["largest"] == 7
+        assert bound["tiers"]["ClosedForProperty"] == 7 and bound["largest"] == 7
         steps = {row["symbols"][0]: row["steps"] for row in rows if "steps" in row}
-        assert set(steps) == {"alias_read", "early", "transfer", "long_transfer", "select_value", "split_path"}
+        assert set(steps) == {"alias_read", "early", "transfer", "long_transfer", "select_value", "split_path",
+                              "trap"}
         assert steps["alias_read"] == 4 and steps["transfer"] == 2
         # Reverse the direction of the memory move, retaining the same length.
         load = bytes.fromhex("488b4708")
@@ -449,10 +455,10 @@ def main():
                                           cwd=ROOT, text=True)
         changed_writes = json.loads(changed)["writes"]["tiers"]["ClosedForProperty"]
         assert changed_writes == writes["tiers"]["ClosedForProperty"] + 1
-        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 6
-        assert json.loads(changed)["interleaved"]["tiers"]["ClosedForProperty"] == 4
-        assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 2
-        assert json.loads(changed)["translated"]["prefixes"]["tiers"]["ClosedForProperty"] == 2
+        assert json.loads(changed)["tiers"]["ClosedForProperty"] == 7
+        assert json.loads(changed)["interleaved"]["tiers"]["ClosedForProperty"] == 5
+        assert json.loads(changed)["translated"]["tiers"]["ClosedForProperty"] == 3
+        assert json.loads(changed)["translated"]["prefixes"]["tiers"]["ClosedForProperty"] == 3
         assert json.loads(changed)["ports"]["tiers"]["ClosedForProperty"] == len(expected) - 1
         assert json.loads(changed)["ports"]["serial"]["tiers"]["ClosedForProperty"] == 0
         after = json.loads(changed)["pointers"]

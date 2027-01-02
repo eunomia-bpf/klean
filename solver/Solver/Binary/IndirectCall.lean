@@ -8,11 +8,13 @@ whatever the register or memory operand holds before the return address is
 pushed, so nothing is assumed about slots, destinations or callees, and
 nothing is claimed about what runs at the destination.
 
-The data store is the CPU's own and is unconstrained. A noncanonical
-destination halts the model. Canonicity of the operand and stack addresses,
-page permissions and the resulting faults are not modeled: on hardware the
-stated transfer requires both accesses to succeed. -/
-namespace Solver.EndToEnd.IndirectCall
+The claim is about the sequential model, with the file loaded at its
+link-time addresses. The data store is the CPU's own and is unconstrained.
+A noncanonical destination halts the model; delivery of the architectural
+fault is not modeled. Neither are canonicity of the operand and stack
+addresses, page permissions or the resulting faults: on hardware the stated
+transfer requires both accesses to succeed. -/
+namespace Solver.Binary.IndirectCall
 open Solver.Core Solver.Binary Solver.Binary.Artifact Solver.Machine.Image
 open Solver.Machine.Arch.X86 _root_.X86
 
@@ -89,15 +91,20 @@ theorem outcome {r : Site} {o : Operand} (legal : (X86.Op.call (.indirect o)).lo
     rw [eq, ite_eq_left h]
     exact pushed r o a live
 
+/-- Every byte the instruction occupies has a canonical address. -/
+def Site.occupied (r : Site) : Bool :=
+  (List.range r.bytes.length).all fun j => canonical (BitVec.ofNat 64 (r.pc + j))
+
 def inspect (f : File) (text : Mapping) (r : Site) : Bool :=
-  (operand r.bytes).isSome &&
+  (operand r.bytes).isSome && r.occupied &&
     decide (text.base ≤ r.pc ∧ r.pc + r.bytes.length ≤ text.base + text.len) &&
     f.slice (text.off + (r.pc - text.base)) r.bytes.length == r.bytes
 
 /-- Every CPU at the site, under any contents of its registers and data
 store, fetches this CALL and can execute it. -/
 def Receipt (f : File) (img : Image) (r : Site) : Prop :=
-  parse f.bytes false = some img ∧
+  parse f.bytes false = some img ∧ f.x86_64 = true ∧
+  f.Executable img r.pc r.bytes ∧ r.occupied = true ∧
   ∃ o, operand r.bytes = some o ∧
     ∀ (p : Platform) (s : MachineState (platform p)) (i : CpuId),
     let a : Cpu := (s.cpus i).arch.isa
@@ -111,17 +118,17 @@ def Receipt (f : File) (img : Image) (r : Site) : Prop :=
         b = a.halt (.unimplemented "non-canonical branch target (#GP(0) in hardware)")))
 
 theorem batch {f : File} {img : Image} {text : Mapping} {rs : List Site}
-    (parsed : parse f.bytes false = some img)
+    (parsed : parse f.bytes false = some img) (ident : f.x86_64 = true)
     (valid : text.ok f) (mem : text.segment f ∈ img.segments)
     (ok : rs.all (inspect f text) = true) :
     ∀ r ∈ rs, Receipt f img r := by
   intro r hr
   have h := List.all_eq_true.mp ok r hr
   simp only [inspect, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
-  obtain ⟨⟨found, extent⟩, raw⟩ := h
+  obtain ⟨⟨⟨found, span⟩, extent⟩, raw⟩ := h
   obtain ⟨o, dec⟩ := Option.isSome_iff_exists.mp found
   obtain ⟨decoded, legal⟩ := decodeAs_exact dec
-  refine ⟨parsed, o, dec, ?_⟩
+  refine ⟨parsed, ident, ⟨text, valid, mem, extent.1, extent.2, raw⟩, span, o, dec, ?_⟩
   intro p s i a loaded start live
   have fetched : fetch s.memory r.pc r.bytes.length = r.bytes := by
     rw [fetch_slice valid mem loaded extent.1 extent.2, raw]
@@ -139,4 +146,4 @@ theorem batch {f : File} {img : Image} {text : Mapping} {rs : List Site}
   · rw [moved]
     exact outcome legal a start live
 
-end Solver.EndToEnd.IndirectCall
+end Solver.Binary.IndirectCall

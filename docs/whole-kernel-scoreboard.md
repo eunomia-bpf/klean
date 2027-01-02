@@ -955,11 +955,14 @@ the entry instruction executes. Relocation and runtime patching are outside it.
 
 `linked.py --indirect-calls` takes every near CALL through a register or
 memory operand in the disassembly. For each one Lean binds the instruction
-bytes to a file-backed executable load segment and proves the
-[single step](../solver/Solver/EndToEnd/IndirectCall.lean): the destination
+bytes to a file-backed executable load segment of a little-endian x86-64
+ELF64 file, loaded at its link-time addresses, checks that each instruction
+byte has a canonical address, and proves the
+[single step](../solver/Solver/Binary/IndirectCall.lean): the destination
 is the operand value read before the push, the continuation is saved at
 `RSP - 8`, no other memory byte or general register changes, and a
-noncanonical destination halts instead.
+noncanonical destination halts instead. All four tiers refer to this one-step
+property of the sequential model, including the modeled halt.
 
 | Executable and operand | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
@@ -975,16 +978,18 @@ vmlinux  b5e00266640e16f98e4942e49864421bfcf0172c511b74f309b21d7b4f21780b
 busybox  7ae95c260622412ceba6eb9f45d68f616cdc091a1d71d6c0a08b5875bb2c31dd
 ```
 
-The 129 unchecked `vmlinux` sites are in a segment that the file maps without
+The 129 unchecked `vmlinux` sites (47 register, 82 memory) are in a segment that the file maps without
 execute permission. The counts are instruction sites, not functions. The
 claim assumes that execution is at the site with the file loaded. It does not
 show that the site is reached, that the destination is a function entry, or
 anything about the callee or its return. Operand and stack address
-canonicity, page permissions and faults are not modeled, and relocation and
-runtime patching are outside the claim.
+canonicity, page permissions, faults and delivery of the fault for a
+noncanonical destination are not modeled, and relocation and runtime patching
+are outside the claim.
 
 ```sh
 python3 solver/isa/linked.py "$BUILD/vmlinux" --indirect-calls --work-dir "$WORK/indirect"
+python3 solver/isa/linked.py "$BUSYBOX" --indirect-calls --work-dir "$WORK/indirect-busybox"
 ```
 
 ### Instruction fetch from physical memory

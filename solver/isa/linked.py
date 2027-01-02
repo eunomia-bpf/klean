@@ -508,10 +508,10 @@ def indirect_operands(work, windows):
     query = work / "Operands.lean"
     items = ",\n".join(str(list(w)) for w in windows)
     query.write_text(
-        "import Solver.EndToEnd.IndirectCall\nset_option maxRecDepth 100000\n"
+        "import Solver.Binary.IndirectCall\nset_option maxRecDepth 100000\n"
         f"def windows : Array (List UInt8) := #[\n{items}]\n"
         "#eval IO.println (String.ofList (windows.toList.map fun w =>\n"
-        "  match Solver.EndToEnd.IndirectCall.operand w with\n"
+        "  match Solver.Binary.IndirectCall.operand w with\n"
         "  | some (.reg _ _) => 'r'\n"
         "  | some (.mem _) => 'm'\n"
         "  | _ => '0'))\n")
@@ -526,6 +526,9 @@ def replay_indirect_calls(elf, work):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
     raw = elf.read_bytes()
+    # The disassembly and the proof read this copy of the digested bytes.
+    elf = work / "input.elf"
+    elf.write_bytes(raw)
     loads, lines = pointers.load_map(raw, elf)
     sites = indirect_sites(elf)
     accepted = indirect_operands(work, {code for code, _ in sites.values()})
@@ -545,9 +548,9 @@ def replay_indirect_calls(elf, work):
     proof = work / "IndirectCalls.lean"
     receipts = []
     with proof.open("w") as out:
-        print("import Solver.EndToEnd.IndirectCall", "import Solver.Certificate.LoadMap",
+        print("import Solver.Binary.IndirectCall", "import Solver.Certificate.LoadMap",
               "import Solver.AxiomGate",
-              "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.IndirectCall",
+              "open Solver.Machine.Image Solver.Binary.Artifact Solver.Binary.IndirectCall",
               "noncomputable section", "set_option maxHeartbeats 0",
               "set_option maxRecDepth 8192", *lines, sep="\n", file=out)
         batches = 0
@@ -559,7 +562,8 @@ def replay_indirect_calls(elf, work):
                     f"⟨{int(r['pc'], 16)}, {list(bytes.fromhex(r['bytes']))}⟩" for r in part)
                 print(f"def rows{batches} : List Site := [\n  {values}]", file=out)
                 checked_theorem(out, name, f"∀ r ∈ rows{batches}, Receipt binary image r",
-                                f"batch parsed ok{segment} mem{segment} (by decide +kernel)")
+                                f"batch parsed (by decide +kernel) ok{segment} mem{segment} "
+                                "(by decide +kernel)")
                 receipts.extend(dict(r, theorem=name) for r in part)
                 batches += 1
     code = proof.read_bytes()

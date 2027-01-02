@@ -320,8 +320,8 @@ slot: .quad helper
     # Direct CALL and indirect JMP bytes have no operand; an operand read from
     # the slot about to hold the continuation yields the value from before the push.
     unit = work / "Operands.lean"
-    unit.write_text("""import Solver.EndToEnd.IndirectCall
-open Solver.EndToEnd.IndirectCall X86
+    unit.write_text("""import Solver.Binary.IndirectCall
+open Solver.Binary.IndirectCall Solver.Binary.Artifact Solver.Machine.Image X86
 example : operand [0xe8, 0, 0, 0, 0] = none := by decide +kernel
 example : operand [0xff, 0xe0] = none := by decide +kernel
 example : operand [0xf0, 0xff, 0xd0] = none := by decide +kernel
@@ -337,18 +337,25 @@ example (a b : Cpu) (ea : Ea) (pc : Nat)
   refine ⟨?_, done.saved⟩
   rw [done.rip, BitVec.sub_eq_add_neg]
   simp [Site.target, Cpu.readOperand, Ea.addr, Ea.offset]
+-- A receipt alone gives the file identity, the executable window and the span.
+example (f : File) (img : Image) (r : Site) (receipt : Receipt f img r) :
+    f.x86_64 = true ∧ f.Executable img r.pc r.bytes ∧ r.occupied = true :=
+  ⟨receipt.2.1, receipt.2.2.1, receipt.2.2.2.1⟩
+example : Site.occupied ⟨0x7ffffffffffe, [0xff, 0xd0]⟩ = true := by decide +kernel
+example : Site.occupied ⟨0x7fffffffffff, [0xff, 0xd0]⟩ = false := by decide +kernel
 """)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", unit], cwd=ROOT, check=True)
 
     # A direct CALL substituted for a site, then a segment without execute permission.
     assert proof.count(", [255, 208]⟩") == 1
     rejected(proof.replace(", [255, 208]⟩", ", [232, 0, 0, 0, 0]⟩"))
-    text, = re.findall(r"batch parsed ok(\d+) mem\1", proof)
+    text, = re.findall(r"batch parsed \(by decide \+kernel\) ok(\d+) mem\1", proof)
     data = re.findall(r"theorem mem(\d+) : seg\d+\.segment binary false", proof)
     assert data, proof
     rejected(proof.replace(f"ok{text} mem{text} (", f"ok{data[-1]} mem{data[-1]} ("),
              "ype mismatch")
-    # The same receipts must fail after a site changes on disk.
+    # The same receipts must fail after the replayed copy changes on disk.
+    elf = out / "input.elf"
     image, before = elf.read_bytes(), bytes.fromhex("41ff16")
     assert image.count(before) == 1
     elf.write_bytes(image.replace(before, bytes.fromhex("41ff17")))

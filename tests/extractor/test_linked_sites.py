@@ -85,7 +85,8 @@ class LinkedSites(unittest.TestCase):
                                  text=True, capture_output=True, check=True).stdout
             return out.split("encoding: ")[1].strip()
 
-        for op, token in (("shrl", "16"), ("shrl", "0x10"), ("and", "200"), ("and", "0xc8")):
+        accepted = (("shrl", "16"), ("shrl", "0x10"), ("and", "200"), ("and", "0xc8"))
+        for op, token in accepted:
             _, [(replayed, _)] = linked.scalar_family(self.shift_or_mask(op, token))
             source = "andl" if op == "and" else op
             self.assertEqual(encode(f"{source} ${token}, %eax"), encode(replayed))
@@ -96,6 +97,12 @@ class LinkedSites(unittest.TestCase):
         assembly = self.refine(octal)
         self.assertEqual(assembly["scalar_receipts"], [])
         self.assertEqual(assembly["tiers"]["LocallyCertified"], 0)
+        # The assembler rejects a line break between the immediate and its destination.
+        split = self.shift_or_mask("shrl", "16")
+        split["text"] = split["text"].replace(", ", ",\n", 1)
+        self.assertIsNone(linked.scalar_family(split))
+        assembly = self.refine([self.shift_or_mask(op, token) for op, token in accepted])
+        self.assertEqual(assembly["tiers"]["LocallyCertified"], len(accepted))
 
     def test_comparison_receipt_covers_the_repeat(self):
         assembly = self.refine([self.comparison()])

@@ -1043,11 +1043,24 @@ def parse_one_insn(text, triple="", *, abi=None):
     if kw == "alloca":
         return {"result": result, "op": "alloca", "raw": s, **parse_alloca(s[len("alloca"):].strip())}
     if kw == "getelementptr":
-        # getelementptr [inbounds] [nuw] [nusw] elemty, base, idx...
+        # getelementptr [inbounds] [nuw] [nusw] [inrange(lo, hi)] elemty,
+        # base, idx...  Flags may appear in any order and more than one
+        # may be present, and `inrange` carries its bounds in parens, so
+        # strip leading flag tokens repeatedly.  Only an `inrange` with
+        # integer bounds is a flag; any other spelling falls through to
+        # the element-type check below and degrades as an unrecognised
+        # type instead of being silently accepted.
         body = s[len("getelementptr"):].strip()
-        for f in ("inbounds", "nuw", "nusw", "inrange"):
-            if body.startswith(f + " "):
-                body = body[len(f) + 1:].strip()
+        while True:
+            m = re.match(r"(?:inbounds|nuw|nusw)\s+", body)
+            if m:
+                body = body[m.end():].strip()
+                continue
+            m = re.match(r"inrange\(\s*-?\d+\s*,\s*-?\d+\s*\)\s+", body)
+            if m:
+                body = body[m.end():].strip()
+                continue
+            break
         parts = split_top(body)
         # A gep needs an element type, a base and at least one index, and
         # every index needs a value; a step-less gep is not a pointer

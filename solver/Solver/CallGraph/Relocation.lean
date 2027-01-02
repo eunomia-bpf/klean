@@ -386,11 +386,15 @@ private def definition (f : Fn) (r : String) : Option Instr := do
   let [s] := (f.blocks.flatMap Block.body).filter (·.result == some r) | none
   return s.body
 
-private def parameterField (f : Fn) (addr : Val) (offset : Nat) : Option Val := do
+private def byteField (f : Fn) (addr : Val) (offset : Nat) : Option Val := do
   let .reg r := addr | none
   let .gep (.i 8) (.reg base) [⟨.i 64, .int 64 k⟩] ← definition f r | none
-  guard (f.params.any fun (r, ty) => match ty with | .ptr => r == base | _ => false)
   guard (k == offset && offset < 2^63)
+  return .reg base
+
+private def parameterField (f : Fn) (addr : Val) (offset : Nat) : Option Val := do
+  let .reg base ← byteField f addr offset | none
+  guard (f.params.any fun (r, ty) => match ty with | .ptr => r == base | _ => false)
   return .reg base
 
 structure Installation where
@@ -432,7 +436,7 @@ theorem Installation.bound {g img obj linked a}
 
 -- Re-read the indirect instruction at the graph ordinal, counting direct
 -- imports but excluding local instructions and inline assembly.
-def readsField (f : Fn) (index field : Nat) : Bool := Option.isSome do
+def readsField (f : Fn) (index field : Nat) (passesBase := true) : Bool := Option.isSome do
   let calls := (f.blocks.flatMap Block.body).filterMap fun s =>
     match s.body with
     | .call c => match c.callee with
@@ -442,9 +446,25 @@ def readsField (f : Fn) (index field : Nat) : Bool := Option.isSome do
   let c ← calls[index]?
   let .indirect (.reg reg) := c.callee | none
   let .load .ptr addr _ ← definition f reg | none
-  let base ← parameterField f addr field
-  guard (c.args.head? == some base)
+  let base ← byteField f addr field
+  guard (!passesBase || c.args.head? == some base)
   return ()
+
+/-- Dynamic table receivers need the actual load and byte displacement in
+the caller as well as every relocation in the column. Which table object
+the receiver designates, and persistence until dispatch, remain external. -/
+def Column.receiver (g : Graph) (f : Fn) (id field : Nat) (c : Column) : Bool :=
+  ((g.lookup c.caller).any fun r => r.implementation == id) &&
+    readsField f c.ordinal field false && c.entries.all (·.offset == field)
+
+theorem Column.selected {g img rs obj linked f id field c}
+    (bound : Column.Bound g img rs obj linked c)
+    (ok : c.receiver g f id field = true) :
+    c.Bound g img rs obj linked ∧ readsField f c.ordinal field false = true ∧
+      (∃ r, g.lookup c.caller = some r ∧ r.implementation = id) ∧
+      ∀ e ∈ c.entries, e.offset = field := by
+  simp only [receiver, Bool.and_eq_true, Option.any_eq_true, beq_iff_eq, List.all_eq_true] at ok
+  exact ⟨bound, ok.1.2, ok.1.1, ok.2⟩
 
 structure Use where
   caller : Nat
@@ -505,5 +525,183 @@ theorem Use.Bound.targets {g img obj linked a u} (binding : Use.Bound g img obj 
       rw [hs] at hsite
       cases Option.some.inj hsite
       exact ht
+
+/-! A transitive store footprint for installed callbacks. Every ordinary
+store must name a global. Inline assembly remains a distinct opaque event,
+including possible device effects. Any unbound call opens the footprint.
+No assertion about aliasing or a template's hardware effects is implicit. -/
+namespace Footprint
+
+inductive Action where
+  | store (name : String)
+  | assembly (text : String)
+  | invoke (index : Nat)
+  | unknown
+  deriving DecidableEq
+
+def classify (img : ReadOnly.Image) (r : Row) (b : ReadOnly.Body) (st : Stmt) : Option Action :=
+  match st.body with
+  | .extram .. => some .unknown
+  | .store _ (.glob n) _ _ => some (.store n)
+  | .store .. => some .unknown
+  | .call c =>
+    if (scalarCall c).isSome then none else
+    match c.callee with
+    | .asm text _ => some (.assembly text)
+    | .fn n =>
+      let js := b.targets c
+      match js with
+      | [j] => if r.sites.any (ReadOnly.matchesSite js) &&
+          (img.lookup j).any (·.fn.name == n) then some (.invoke j) else some .unknown
+      | _ => some .unknown
+    | _ => some .unknown
+  | _ => none
+
+def actions (g : Graph) (img : ReadOnly.Image) (i : Nat) : List Action :=
+  match g.lookup i, img.lookup i with
+  | some r, some b =>
+    if r.implementation == b.implementation && b.fn.blocks.any (·.label == "entry") then
+      b.fn.blocks.flatMap fun block =>
+        if !Effect.localTerm block.term then [.unknown] else
+        block.body.filterMap (classify img r b)
+    else [.unknown]
+  | _, _ => [.unknown]
+
+/-- Overapproximate all paths, including calls in untaken blocks. An
+unclassified operation may produce *any* store or assembly event. -/
+inductive Emits (g : Graph) (img : ReadOnly.Image) : Nat → Action → Prop where
+  | store {i n} : .store n ∈ actions g img i → Emits g img i (.store n)
+  | assembly {i t} : .assembly t ∈ actions g img i → Emits g img i (.assembly t)
+  | unknown {i a} : .unknown ∈ actions g img i → Emits g img i a
+  | nested {i j a} : .invoke j ∈ actions g img i → Emits g img j a → Emits g img i a
+
+structure Spec where
+  bodies : List Nat
+  globals : List String
+  templates : List String
+
+def Spec.permits (p : Spec) : Action → Bool
+  | .store n => p.globals.contains n
+  | .assembly t => p.templates.contains t
+  | .invoke j => p.bodies.contains j
+  | .unknown => false
+
+def check (g : Graph) (img : ReadOnly.Image) (a : Installation) (p : Spec) : Bool :=
+  (a.entries.all fun e => p.bodies.contains e.implementation) &&
+    p.bodies.all fun i => (actions g img i).all p.permits
+
+theorem sound {g img a p} (ok : check g img a p = true) {i event}
+    (hit : Emits g img i event) (mem : i ∈ p.bodies) :
+    (∃ n ∈ p.globals, event = .store n) ∨ (∃ t ∈ p.templates, event = .assembly t) := by
+  have allowed := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2
+  induction hit with
+  | store h => exact .inl ⟨_, List.contains_iff_mem.mp (List.all_eq_true.mp (allowed _ mem) _ h), rfl⟩
+  | assembly h => exact .inr ⟨_, List.contains_iff_mem.mp (List.all_eq_true.mp (allowed _ mem) _ h), rfl⟩
+  | unknown h =>
+    have bad : false = true := List.all_eq_true.mp (allowed _ mem) _ h
+    contradiction
+  | nested h _ ih => exact ih (List.contains_iff_mem.mp (List.all_eq_true.mp (allowed _ mem) _ h))
+
+/-- Follow ordinary store instructions through direct calls, independently
+of the proposed global set and of the event classifier. -/
+inductive Store (img : ReadOnly.Image) : Nat → Ty → Val → Prop where
+  | here {i b block dst ty ptr value align}
+      (body : img.lookup i = some b) (atBlock : block ∈ b.fn.blocks)
+      (st : ⟨dst, .store ty ptr value align⟩ ∈ block.body) : Store img i ty ptr
+  | call {i b block dst c j ty ptr}
+      (body : img.lookup i = some b) (atBlock : block ∈ b.fn.blocks)
+      (st : ⟨dst, .call c⟩ ∈ block.body) (external : (scalarCall c).isSome = false)
+      (selected : j ∈ b.targets c) (child : Store img j ty ptr) : Store img i ty ptr
+
+private theorem permitted {g img a p i b block st} (ok : check g img a p = true)
+    (mem : i ∈ p.bodies) (body : img.lookup i = some b) (atBlock : block ∈ b.fn.blocks)
+    (here : st ∈ block.body) :
+    ∃ r, ∀ e, classify img r b st = some e → p.permits e = true := by
+  have all := List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).2 _ mem
+  rw [actions, body] at all
+  cases row : g.lookup i with
+  | none => simp [row, Spec.permits] at all
+  | some r =>
+    refine ⟨r, fun e h => ?_⟩
+    rw [row] at all
+    dsimp only at all
+    split at all
+    · have each := List.all_eq_true.mp all
+      cases ht : Effect.localTerm block.term with
+      | true =>
+        apply each
+        refine List.mem_flatMap.mpr ⟨block, atBlock, ?_⟩
+        simp only [ht, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+        exact List.mem_filterMap.mpr ⟨st, here, h⟩
+      | false =>
+        have bad := each .unknown (List.mem_flatMap.mpr ⟨block, atBlock, by simp [ht]⟩)
+        contradiction
+    · simp [Spec.permits] at all
+
+theorem store {g img a p i ty ptr} (ok : check g img a p = true)
+    (hit : Store img i ty ptr) (mem : i ∈ p.bodies) :
+    ∃ n ∈ p.globals, ptr = .glob n := by
+  induction hit with
+  | @here _ _ _ _ _ ptr _ _ body blk st =>
+    obtain ⟨r, allowed⟩ := permitted ok mem body blk st
+    cases ptr <;> first
+      | exact ⟨_, List.contains_iff_mem.mp (allowed _ rfl), rfl⟩
+      | have bad : false = true := allowed .unknown rfl; contradiction
+  | @call i b block dst c j ty ptr body blk st ext selected _ ih =>
+    obtain ⟨r, allowed⟩ := permitted ok mem body blk st
+    apply ih
+    cases hc : c.callee with
+    | fn n =>
+      simp only [classify, ext, Bool.false_eq_true, ↓reduceIte, hc] at allowed
+      cases targets : b.targets c with
+      | nil => simp [targets] at selected
+      | cons k ks =>
+        cases ks with
+        | nil =>
+          have eq : j = k := by simpa [targets] using selected
+          subst k
+          simp only [targets] at allowed
+          split at allowed
+          · exact List.contains_iff_mem.mp (allowed _ rfl)
+          · have bad : false = true := allowed _ rfl
+            contradiction
+        | cons =>
+          have bad : false = true := allowed .unknown (by simp [targets])
+          contradiction
+    | asm => simp [ReadOnly.Body.targets, hc] at selected
+    | indirect =>
+      have bad : false = true := allowed .unknown (by simp [classify, ext, hc])
+      contradiction
+
+/-- Every successful shared store resolves at a listed global. This also
+covers poison stores. The address map may change between accesses. -/
+def Confined (img : ReadOnly.Image) (i : Nat) (p : Spec) : Prop :=
+  ∀ ty ptr, Store img i ty ptr → ∀ (resolve : Effect.Resolve) rt pa w,
+    Effect.access resolve rt ty ptr = some (pa, w) →
+      ∃ n ∈ p.globals, resolve rt (rt.globalAddr n) w = some pa
+
+theorem confined {g img a p i} (ok : check g img a p = true) (mem : i ∈ p.bodies) :
+    Confined img i p := by
+  intro ty ptr hit resolve rt pa w acc
+  obtain ⟨n, hn, rfl⟩ := store ok hit mem
+  refine ⟨n, hn, ?_⟩
+  simp [Effect.access, evalVal, evalScalar, Scalar.concrete, Option.bind_eq_some_iff] at acc
+  grind
+
+def Closed (g : Graph) (img : ReadOnly.Image) (u : Use) (p : Spec) : Prop :=
+  ∃ r abi t w c, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.candidate abi t w c) ∧
+    ∀ i ∈ t.targets, Confined img i p ∧ ∀ event, Emits g img i event →
+      (∃ n ∈ p.globals, event = .store n) ∨ (∃ text ∈ p.templates, event = .assembly text)
+
+theorem closed {g img obj linked a u p}
+    (binding : Use.Bound g img obj linked a u) (ok : check g img a p = true) : Closed g img u p := by
+  obtain ⟨r, abi, t, w, c, row, site, exactSet⟩ := binding.targets
+  refine ⟨r, abi, t, w, c, row, site, ?_⟩
+  intro i mem
+  obtain ⟨e, he, rfl, _⟩ := (exactSet i).mp mem
+  have body := List.contains_iff_mem.mp (List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).1 _ he)
+  exact ⟨confined ok body, fun _ hit => sound ok hit body⟩
+
+end Footprint
 
 end Solver.CallGraph.Relocation

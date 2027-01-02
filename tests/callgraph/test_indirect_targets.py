@@ -575,6 +575,7 @@ install:
             site, = result["identities"]["indirect"]["sites"]
             self.assertEqual(site["targets"], [0, 1])
             self.assertEqual(site["family"], "install+8")
+            self.assertTrue(site["closed_footprint"])
             self.assertTrue(site["own_steps"])
             self.assertTrue(site["write_frame"])
             records = result["rows"][site["row"]]["sites"][0]["installation"]["records"]
@@ -605,6 +606,9 @@ install:
                     self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
 
             check(proof)
+            # Both choices must be in the checked import closure.
+            self.assertIn("Footprint.Spec := ⟨[0, 1], [], []⟩", proof)
+            check(proof.replace("Footprint.Spec := ⟨[0, 1]", "Footprint.Spec := ⟨[0]"), "Footprint.check")
             # The graph keeps every effect of the unknown call, although
             # neither candidate body has one, and callers inherit them.
             def drop(code, row, effect):

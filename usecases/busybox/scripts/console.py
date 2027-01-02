@@ -64,15 +64,40 @@ def fragment(libc, symbol, resume):
     raise ValueError(f"no move sequence ending in a syscall in {symbol}")
 
 
-def route(libc, start, stop, bias):
-    """Propose a direct-control path. Lean checks fetch, decoding and effects."""
-    listing = run("objdump", "-dw", libc, text=True, capture_output=True).stdout
+def instructions(libc, symbol=None):
+    """Propose instruction boundaries, optionally within a single symbol."""
+    options = [] if symbol is None else [f"--disassemble={symbol}"]
+    listing = run("objdump", "-dw", *options, libc, text=True, capture_output=True).stdout
     code = {}
     for line in listing.splitlines():
         fields = line.split("\t")
         if len(fields) >= 3 and re.fullmatch(r"\s*[0-9a-f]+:", fields[0]):
             pc = int(fields[0].strip()[:-1], 16)
             code[pc] = bytes.fromhex(fields[1]), fields[2].split()
+    return code
+
+
+def return_edges(code, caller, callee, resume, finish, bias):
+    """Propose two installed edges, never infer a RET target from file order."""
+    start = resume - bias
+    if start not in code:
+        raise ValueError("missing resumed instruction")
+    # Only consider the exit caller and the exit function itself. An
+    # arbitrary reference elsewhere in the library need not be on this path.
+    direct = [pc for pc, (_, fields) in caller.items()
+              if fields[0] in ("call", "jmp") and len(fields) > 1
+              and re.fullmatch("[0-9a-f]+", fields[1]) and int(fields[1], 16) == finish]
+    previous = [pc for pc, (raw, fields) in callee.items()
+                if pc + len(raw) == finish and fields[0] not in ("call", "ret", "syscall")
+                and not fields[0].startswith(("j", "nop"))]
+    if not direct and not previous:
+        raise ValueError("missing transfer to exit fragment")
+    transfer, = direct or previous
+    return [(bias + pc, list(code[pc][0])) for pc in (start, transfer)]
+
+
+def route(code, start, stop, bias):
+    """Propose a direct-control path. Lean checks fetch, decoding and effects."""
     pending = deque([start])
     parent = {start: None}
     while pending:
@@ -157,7 +182,11 @@ def certificate(image, libc, ir, payload, output, finish, site, layout, ports):
     bias = output["bias"]
     if bias != finish["bias"] or bias % 4096:
         raise ValueError("write and exit do not share an aligned load bias")
-    cuts = route(libc, row["pc"], output["pc"], bias)
+    code = instructions(libc)
+    cuts = route(code, row["pc"], output["pc"], bias)
+    edges = return_edges(code, instructions(libc, "exit"), instructions(libc, "_Exit"),
+                         output["resume"], finish["pc"], bias)
+    ends = ", ".join(f"⟨{pc}, {raw}⟩" for pc, raw in edges)
     path = ", ".join(f"⟨{pc}, {raw}⟩" for pc, raw in cuts)
     fields = ("pc", "text", "slot", "record", "kind", "target", "table", "index", "offset")
     coords = ", ".join(str(site[k]) for k in fields)
@@ -181,6 +210,7 @@ theorem copied : UserCopy.Receipt binary copySite :=
 def mapping : FullWrite.Layout := ⟨{params}⟩
 def bias : Nat := {bias}
 def wrapperCuts : List Solver.Binary.Slice := [{path}]
+def returning : ReturnRoute := ⟨{ends}⟩
 def sources : Inputs := ⟨.rsi, .rdx, .rcx, .r8⟩
 def device : Solver.Machine.PolledOutput.Config :=
   ⟨.pio {ports['data']} {ports['status']}, {ports['mask']}⟩
@@ -215,7 +245,7 @@ theorem console :
     copyFunction.matches binary true = true ∧
     copyFunction.addr ≤ copySite.pc ∧ copySite.pc + 2 ≤ copyFunction.addr + copyFunction.size ∧
     LinkedWrite.Certificate Client.binary Provider.binary binary Client.image
-      Client.arrayObject Client.destinations position [row0] row0 copySite bias sources invocation device mapping wrapperCuts := by
+      Client.arrayObject Client.destinations position [row0] row0 copySite bias sources invocation device mapping wrapperCuts returning := by
   refine ⟨by decide +kernel, by decide +kernel, by decide +kernel,
     by decide +kernel, by decide +kernel, by decide +kernel, by decide +kernel, ?_⟩
   have checked : Imports Client.binary Provider.binary [row0] := .cons match0 .nil
@@ -223,7 +253,7 @@ theorem console :
     (installed checked (by decide +kernel)) (by simp) match0 copied
     ⟨by decide +kernel, by decide +kernel, by decide +kernel, rfl⟩
     ⟨by decide +kernel, by decide +kernel, by decide +kernel, rfl⟩
-    (by decide +kernel) ?_ ?_ (by decide +kernel) (by decide +kernel) physParsed ?_ ?_ ?_ ?_ ?_ ?_
+    (by decide +kernel) ?_ ?_ (by decide +kernel) (by decide +kernel) physParsed ?_ ?_ ?_ ?_ ?_ ?_ ?_ ?_
   · intro a
     change (X86.Value.trunc .q (a.isa.regs.get .rsi), X86.Value.trunc .q (a.isa.regs.get .rdx),
       X86.Value.trunc .q (a.isa.regs.get .rcx), X86.Value.trunc .q (a.isa.regs.get .r8)) = sources.read a
@@ -255,11 +285,20 @@ theorem console :
       simp
     · change X86.Value.trunc .q (X86.Value.trunc .q (a.regs.get .rdx)) = _
       simp
+  · unfold installedCuts TranslatedBlock.Maps
+    decide +kernel
+  · refine ⟨by decide +kernel, ⟨_, rfl⟩, ?_⟩
+    intro a
+    refine ⟨_, rfl, ?_⟩
+    first
+    | exact ⟨rfl, rfl⟩
+    | simp only [X86.step, X86.Cpu.stopped, Option.isSome, Bool.false_eq_true, ↓reduceIte]
+      exact ⟨rfl, rfl⟩
 run_cmd unless Klean.constantOk (← Lean.getEnv) ``console do throwError "console audit failed"
 """
     return proof, dict(dispatch=targets[idx], slot=idx, ir_sha256=ir_hash, relocation=row,
-                       output=output, finish=finish, wrapper_cuts=cuts, copy_site=site,
-                       layout=layout, ports=ports), names
+                       output=output, finish=finish, wrapper_cuts=cuts, return_edges=edges,
+                       copy_site=site, layout=layout, ports=ports), names
 
 
 def replay(image, libc, kernel, ir, work):
@@ -286,6 +325,9 @@ def replay(image, libc, kernel, ir, work):
                              ClosedForProperty=0),
                   wrapper=dict(instructions=len(evidence["wrapper_cuts"]), witness="zero TLS",
                                forwarding="kernel checked", runtime_path="conditional"),
+                  continuation=dict(resume="first instruction checked",
+                                    transfer="destination and liveness checked",
+                                    middle="conditional", status="conditional"),
                   residual=[
                       "Runtime dispatch and installation, application and library control paths, "
                       "descriptor, initial payload and runtime branch choices",
@@ -293,7 +335,7 @@ def replay(image, libc, kernel, ir, work):
                       "execution between handler sites, saved registers and returned count",
                       "Synchronous port contract, proposed readiness "
                       "schedule and physical delivery",
-                      "Caller comparison, live exit PC and process termination"])
+                      "Intervening caller path, status comparison and process termination"])
     (work / "console.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

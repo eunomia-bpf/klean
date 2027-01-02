@@ -28,6 +28,7 @@ inductive Action where
   | swap (wide : Bool) (dst : GPR)
   | widen (k : CextKind)
   | multiply (wide : Bool) (dst : GPR) (src : Operand) (imm : Option Val)
+  | multiply16 (dst : GPR) (src : Operand) (imm : Option Val)
   | rotate (k : RotKind) (z : Size) (dst : GPR) (amt : ShiftAmt)
   | nop (src : Option Operand)
   | exit
@@ -50,6 +51,7 @@ def Action.op : Action → Op
   | .swap w d => .bswap (X64.width w) d
   | .widen k => .cext k
   | .multiply w d x imm => .imulr (X64.width w) d x imm
+  | .multiply16 d x imm => .imulr .w d x imm
   | .rotate k z d n => .rot k z (.reg d) n
   | .nop x => .nop x
   | .exit => X64.operation .exit
@@ -83,6 +85,7 @@ def classify : Op → Option Action
   | .cext k => some (.widen k)
   | .imulr .d d x imm => some (.multiply false d x imm)
   | .imulr .q d x imm => some (.multiply true d x imm)
+  | .imulr .w d x imm => some (.multiply16 d x imm)
   | .rot k z (.reg d false) n => some (.rotate k z d n)
   | .nop x => some (.nop x)
   | .ret => some .exit
@@ -151,6 +154,7 @@ theorem Action.frame (a : Action) (n : Nat) (s : Cpu) (live : s.stopped = false)
   case unary k z d => exact scalar d (.unary k z false) rfl rfl
   case shift k z d amt => exact scalar d (.shift k z amt) rfl rfl
   case multiply w d x imm => exact scalar d (.multiply (X64.width w) x imm) rfl (by cases w <;> rfl)
+  case multiply16 d x imm => exact scalar d (.multiply .w x imm) rfl rfl
   case rotate k z d amt => exact scalar d (.rotate k z amt) rfl rfl
   case nop src => exact scalar .rax (.nop src) rfl rfl
   all_goals simp only [run, X86.step, live, legal, Bool.false_eq_true, ite_false]

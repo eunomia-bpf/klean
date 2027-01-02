@@ -46,11 +46,12 @@ def writeFree : List String :=
 
 /-- A call with no own effect to account for before it returns. Inline assembly
 and other LLVM intrinsics are effects of the calling function, so they are
-excluded. The exceptions are the `writeFree` intrinsics and a blank assembly
-template, which executes no instruction. -/
+excluded. The exceptions are the `writeFree` intrinsics, lifetime markers and a
+blank assembly template, which execute no instruction that writes. -/
 def external (c : Call) : Bool :=
   match c.callee with
-  | .fn n => !"llvm.".toList.isPrefixOf n.toList || writeFree.contains n
+  | .fn n => !"llvm.".toList.isPrefixOf n.toList || writeFree.contains n ||
+      (lifetimeMarker c).isSome
   | .indirect _ => true
   | .asm t _ => t.toList.all Char.isWhitespace
 

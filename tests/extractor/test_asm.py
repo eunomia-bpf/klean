@@ -37,6 +37,14 @@ class AsmTest(unittest.TestCase):
             (r"lock\0Aaddl $$1,(%rax)", "x86LockRmw"),
             (r"\09cli", "x86Cli"), (r"\0Acli", "x86Cli"),
             (r"lock\09addl $$1,(%rax)", "x86LockRmw"),
+            # CR and CRLF end an assembly statement as well: a second
+            # instruction follows the LOCK operand instead of joining it.
+            (r"lock addl $$1,(%rax)\0Dsti", "unknown"),
+            (r"lock addl $$1,(%rax)\0D\0Asti", "unknown"),
+            (r"lock addl $$1,(%rax)\0D", "x86LockRmw"),
+            (r"lock\0D\0Aaddl $$1,(%rax)", "x86LockRmw"),
+            (r"lock\0Daddl $$1,(%rax)", "x86LockRmw"),
+            (r"lock\0D\0A\09xaddl $0,$1", "x86LockXadd"),
         ]:
             with self.subTest(template=template):
                 self.assertEqual(kind(template), expected)
@@ -111,11 +119,27 @@ class AsmTest(unittest.TestCase):
         # already unknown; the tab control keeps its counter kind.
         inc = (f'call void asm "incq %gs:$0", "=*m,*m"'
                '(ptr elementtype(i64) @depth, ptr elementtype(i64) @depth)')
+        rules = K.asm_global_rules({"depth": "preempt"})
         malformed = inc.replace("incq ", r"incq\A0")
         self.assertEqual(classify(malformed), "unknown")
         self.assertEqual(classify(inc.replace("incq ", r"incq\09")), "preemptInc")
         self.assertEqual(classify(inc.replace("incq ", r"incq\01")), "unknown")
-        rules = K.asm_global_rules({"depth": "preempt"})
+        # CR, LF and CRLF end the instruction before the GS operand.
+        for split in (r"incq\0D", r"incq\0A", r"incq\0D\0A", r"incq\0D ",
+                      r"incq\0A\09"):
+            broken = inc.replace("incq ", split)
+            self.assertEqual(classify(broken), "unknown")
+            fn, = K.asm_sites(next(iter(K.iter_functions(
+                f'target triple = "{X86}"\ndefine void @f() {{\n  {broken}\n  ret void\n}}\n',
+                asm_rules=rules))))
+            self.assertIn(split.split("incq")[1], fn["text"])
+        add = ('%v = call i64 asm "addq $2, %gs:$1", "=r,=*m,r,*m"'
+               '(ptr @depth, i64 1, ptr @depth)')
+        self.assertEqual(classify(add), "preemptAdd")
+        self.assertEqual(classify(add.replace("addq $2", r"addq\0D$2")), "unknown")
+        self.assertEqual(classify(add.replace("addq $2", r"addq\0A$2")), "unknown")
+        self.assertEqual(classify(add.replace("addq $2", r"addq\0D\0A$2")), "unknown")
+        self.assertEqual(classify(add.replace("addq $2", r"addq\09$2")), "preemptAdd")
         ir = f'target triple = "{X86}"\ndefine void @f() {{\n  {malformed}\n  ret void\n}}\n'
         bad, = K.asm_sites(next(iter(K.iter_functions(ir, asm_rules=rules))))
         self.assertIn(r"\A0", bad["text"])

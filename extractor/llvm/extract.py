@@ -449,11 +449,13 @@ def asm_selector(site):
         if "*" not in constraint or not (symbol := re.search(rf" @({SYMBOL})$", operand)):
             continue
         mem = rf"%gs:\${i}"
-        if m := re.fullmatch(rf"(inc|dec)[lq]\s+{mem}", text):
+        # CR, LF and CRLF end an assembly statement: only space/tab keep
+        # the mnemonic and its GS operand in one instruction.
+        if m := re.fullmatch(rf"(inc|dec)[lq][ \t]+{mem}", text):
             op = m[1]
-        elif m := re.fullmatch(rf"(add|sub|xadd|cmpxchg|and|or)[lq]\s+[^,;\n]+,\s*{mem}", text):
+        elif m := re.fullmatch(rf"(add|sub|xadd|cmpxchg|and|or)[lq][ \t]+[^,;\r\n]+,[ \t]*{mem}", text):
             op = m[1]
-        elif re.fullmatch(rf"mov[lq]\s+{mem},\s*\$\d+", text):
+        elif re.fullmatch(rf"mov[lq][ \t]+{mem},[ \t]*\$\d+", text):
             op = "read"
         else:
             continue
@@ -485,9 +487,11 @@ def asm_kind(site):
         simple = {"cli": "x86Cli", "sti": "x86Sti", "mfence": "x86Mfence"}
         if text in simple:
             return simple[text]
+        # The operand ends at CR, LF or a comment: a second instruction
+        # after CR/LF/CRLF is not part of this template.
         locked = re.fullmatch(
             r"lock(?:\s*;\s*|\s+)(?:(cmpxchg)(?:8b|16b|[bwlq])?|"
-            r"(xadd|add|sub|inc|dec|and|or|xor|bts|btr|btc)[bwlq]?)[ \t]+[^;\n#]+", text)
+            r"(xadd|add|sub|inc|dec|and|or|xor|bts|btr|btc)[bwlq]?)[ \t]+[^;\r\n#]+", text)
         if locked:
             return {"xadd": "x86LockXadd", "cmpxchg": "x86LockCmpxchg"}.get(
                 locked[1] or locked[2], "x86LockRmw")

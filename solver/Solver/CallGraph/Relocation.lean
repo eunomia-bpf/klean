@@ -305,8 +305,13 @@ def Column.reads (rs : List Read) (c : Column) : Bool :=
 
 -- No extra implementation may enter a relocation-backed target set.
 def exactSite (js : List Nat) : Site → Bool
-  | .unknown .. => false
+  | .unknown .. | .candidate .. => false
   | .known _ t => (t.updates.isEmpty && t.initial == js) && t.targets.all js.contains
+
+-- The same coverage for a site whose installation is not established.
+def exactCandidate (js : List Nat) : Site → Bool
+  | .candidate _ t .. => (t.updates.isEmpty && t.initial == js) && t.targets.all js.contains
+  | _ => false
 
 def Column.agrees (g : Graph) (rs : List Read) (c : Column) : Bool :=
   c.reads rs && !c.entries.isEmpty &&
@@ -449,13 +454,13 @@ def Use.check (g : Graph) (img : ReadOnly.Image) (a : Installation) (u : Use) : 
   (g.lookup u.caller).any fun r => (img.lookup u.caller).any fun b =>
     r.implementation == b.implementation && readsField b.fn u.ordinal a.field &&
     (r.sites[u.ordinal]?).any fun site =>
-      checkSite g r site && exactSite (a.entries.map Entry.implementation) site
+      checkSite g r site && exactCandidate (a.entries.map Entry.implementation) site
 
 def Use.Bound (g : Graph) (img : ReadOnly.Image) (obj linked : File)
     (a : Installation) (u : Use) : Prop :=
   a.Bound g img obj linked ∧ u.check g img a = true ∧
   ∀ e ∈ a.entries, e.named g img = true ∧ e.immediate obj linked = true ∧
-    ∃ r abi t, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.known abi t) ∧
+    ∃ r abi t w c, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.candidate abi t w c) ∧
       e.implementation ∈ t.targets
 
 theorem Use.bound {g img obj linked a u}
@@ -465,11 +470,12 @@ theorem Use.bound {g img obj linked a u}
   simp only [check, Option.any_eq_true, Bool.and_eq_true] at ok
   obtain ⟨r, hr, _, _, _, site, hs, good, exactMatch⟩ := ok
   cases site with
-  | unknown => simp [exactSite] at exactMatch
-  | known abi t =>
-    refine ⟨r, abi, t, hr, hs, ?_⟩
+  | unknown => simp [exactCandidate] at exactMatch
+  | known => simp [exactCandidate] at exactMatch
+  | candidate abi t w c =>
+    refine ⟨r, abi, t, w, c, hr, hs, ?_⟩
     have all := List.all_eq_true.mp (Bool.and_eq_true_iff.mp
-      (Bool.and_eq_true_iff.mp good).1).2
+      (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp good).1).2).2
     have eq := beq_iff_eq.mp (Bool.and_eq_true_iff.mp
       (Bool.and_eq_true_iff.mp exactMatch).1).2
     exact of_decide_eq_true (all _ (List.mem_append_left _ (eq.symm ▸ List.mem_map_of_mem mem)))
@@ -478,21 +484,22 @@ theorem Use.bound {g img obj linked a u}
 This transfers an all-target property without treating one good arm as a
 proof for the other implementations. -/
 theorem Use.Bound.targets {g img obj linked a u} (binding : Use.Bound g img obj linked a u) :
-    ∃ r abi t, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.known abi t) ∧
+    ∃ r abi t w c, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.candidate abi t w c) ∧
       ∀ j, j ∈ t.targets ↔ ∃ e ∈ a.entries, e.implementation = j ∧
         e.named g img = true ∧ e.immediate obj linked = true := by
   have ok := binding.2.1
   simp only [Use.check, Option.any_eq_true, Bool.and_eq_true] at ok
   obtain ⟨r, hr, _, _, _, site, hs, good, same⟩ := ok
   cases site with
-  | unknown => simp [exactSite] at same
-  | known abi t =>
-    refine ⟨r, abi, t, hr, hs, fun j => ⟨fun hit => ?_, ?_⟩⟩
+  | unknown => simp [exactCandidate] at same
+  | known => simp [exactCandidate] at same
+  | candidate abi t w c =>
+    refine ⟨r, abi, t, w, c, hr, hs, fun j => ⟨fun hit => ?_, ?_⟩⟩
     · have mem := List.all_eq_true.mp (Bool.and_eq_true_iff.mp same).2 j hit
       obtain ⟨e, he, rfl⟩ := List.mem_map.mp (List.contains_iff_mem.mp mem)
       exact ⟨e, he, rfl, binding.1.2 e he⟩
     · rintro ⟨e, he, rfl, _, _⟩
-      obtain ⟨_, _, row, _, _, hrow, hsite, ht⟩ := binding.2.2 e he
+      obtain ⟨_, _, row, _, _, _, _, hrow, hsite, ht⟩ := binding.2.2 e he
       rw [hr] at hrow
       cases Option.some.inj hrow
       rw [hs] at hsite

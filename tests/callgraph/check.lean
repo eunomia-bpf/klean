@@ -22,6 +22,27 @@ example : check (.leaf 0 ⟨0, 0, 1, [], [target 0], []⟩) = false := by decide
 example : check (.leaf 0 ⟨0, 0, 0, [], [target 1], []⟩) = false := by decide +kernel
 example : check (pair ⟨0, 0, 0, [], [target 1], []⟩ ⟨0, 1, 0, [], [], []⟩) = false := by decide +kernel
 
+-- A candidate keeps every fallback effect, whatever its listed targets do.
+private def installed (effects : List Effect) (target : Site := .candidate 0 ⟨[0], [], [0]⟩ true true) :
+    Graph := pair ⟨0, 0, 0, [], [], []⟩ ⟨0, 0, 0, [], [target], effects⟩
+
+example : Verified (installed [.result, .write, .resource]) := verified (by decide +kernel)
+example : [[.write, .resource], [.result, .resource], [.result, .write]].all
+    (fun effects => !check (installed effects)) = true := by decide +kernel
+-- The same rows pass once the targets are the whole of a known site.
+example : check (installed [] (.known 0 ⟨[0], [], [0]⟩)) = true := by decide +kernel
+-- Its table is still checked.
+example : check (installed [.result, .write, .resource]
+    (.candidate 1 ⟨[0], [], [0]⟩ true true)) = false := by decide +kernel
+example : check (installed [.result, .write, .resource]
+    (.candidate 0 ⟨[0], [], []⟩ true true)) = false := by decide +kernel
+
+-- Imports admit a known list, but not one which a candidate site shares.
+example : ReadOnly.admits ⟨0, 0, 0, [], [target 0], []⟩ [0] (fun _ => true) = true := by
+  decide +kernel
+example : ReadOnly.admits ⟨0, 0, 0, [], [target 0, .candidate 0 ⟨[0], [], [0]⟩ false false], []⟩ [0]
+    (fun _ => true) = false := by decide +kernel
+
 -- Missing an initial field or an allowed replacement invalidates inclusion.
 example : Table.check ⟨[0, 1], [], [0]⟩ = false := by decide +kernel
 example : Table.check ⟨[0], [1], [0]⟩ = false := by decide +kernel

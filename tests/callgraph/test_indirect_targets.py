@@ -605,6 +605,35 @@ install:
                     self.assertNotRegex(log.lower(), "out of memory|killed|stack overflow|unknown identifier")
 
             check(proof)
+            # The graph keeps every effect of the unknown call, although
+            # neither candidate body has one, and callers inherit them.
+            def drop(code, row, effect):
+                found = re.findall(row, code)
+                self.assertEqual(len(found), 1, code)
+                effects = found[0][1].split(", ")
+                self.assertCountEqual(effects, [".result", ".write", ".resource"])
+                effects.remove(effect)
+                return re.sub(row, lambda m: m[1] + ", ".join(effects) + "]⟩", code)
+
+            invoke = r"(\[\.candidate \d+ ⟨[^⟩]*⟩ true true\], \[)([^\]]*)\]⟩"
+            for effect in (".result", ".write", ".resource"):
+                with self.subTest(dropped=effect):
+                    check(drop(proof, invoke, effect), "checkPart graph")
+            caller = ir + """
+define void @root(ptr %p) {
+entry:
+  call void @invoke(ptr %p)
+  ret void
+}
+"""
+            data_root = replay.scc.snapshot_inputs({"a.ll": caller}, (obj, image))
+            names = [r["name"] for r in data_root[0]]
+            graph_proof = dict(replay.scc.snapshot_modules(*data_root, (obj, image)))["GraphProof"]
+            check(graph_proof)
+            root = rf"(\[singletonSite \d+ {names.index('invoke')}\], \[)([^\]]*)\]⟩"
+            for effect in (".result", ".write", ".resource"):
+                with self.subTest(caller_dropped=effect):
+                    check(drop(graph_proof, root, effect), "checkPart graph")
             receiver = 'args := [(Val.reg "p")]'
             self.assertEqual(proof.count(receiver), 1)
             check(proof.replace(receiver, 'args := [(Val.reg "slot")]'), "Use.check")

@@ -1356,9 +1356,12 @@ def render(rows):
     callbacks = []
 
     def call(site):
-        if not site["targets"]:
-            flags = [str(e in site["fallback"]).lower() for e in ("write", "resource")]
-            return ".unknown " + " ".join(flags)
+        if "installation" in site or not site["targets"]:
+            flags = " ".join(str(e in site["fallback"]).lower() for e in ("write", "resource"))
+            if "installation" not in site:
+                return ".unknown " + flags
+            return (f'.candidate {site["abi"]} ⟨{site["initial"]}, {site["updates"]}, '
+                    f'{site["targets"]}⟩ {flags}')
         if not site["indirect"]:
             return f'singletonSite {site["abi"]} {site["targets"][0]}'
         if "callback_inputs" in site:
@@ -1674,7 +1677,9 @@ def snapshot_inputs(units, elf):
     if not elf:
         return rows, components, bodies, ranked
     indirect.relocation_slots(*elf, rows, indirect.installed_fields(units, rows))
-    graph = {i: sorted({j for s in r["sites"] for j in s["targets"]}) for i, r in enumerate(rows)}
+    # A candidate is not a call edge: its caller keeps the unknown-call effects.
+    graph = {i: sorted({j for s in r["sites"] if "installation" not in s for j in s["targets"]})
+             for i, r in enumerate(rows)}
     needed = set()
     for i, r in enumerate(rows):
         for key in ("rank", "component_height", "effects"):

@@ -61,7 +61,7 @@ def stmtOK (g : Graph) (code : Code) (r : Row) (b : Entry) (st : Stmt) : Bool :=
   | .extram .. => false
   | .call a =>
     let js := b.targets a
-    let compatible := r.sites.any fun site => ReadOnly.matchesSite js site && checkSite g r site
+    let compatible := ReadOnly.admits r js (checkSite g r)
     localCall a || ((!js.isEmpty && compatible) &&
       js.all fun j => (g.lookup j).any fun dest => decide (dest.rank < r.rank) &&
         (code.lookup j).any fun callee => match a.callee with

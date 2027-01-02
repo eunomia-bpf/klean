@@ -36,15 +36,24 @@ def choices (img : Image) (i : Nat) (a : Call) : List Nat :=
   ((img.lookup i).map fun b => b.targets a).getD []
 
 def matchesSite (js : List Nat) : Site → Bool
-  | .unknown .. => false
+  | .unknown .. | .candidate .. => false
   | .known _ t => t.updates.isEmpty && t.initial == js
+
+def candidateFor (js : List Nat) : Site → Bool
+  | .candidate _ t .. => t.initial == js
+  | _ => false
+
+/-- A list shared with a candidate site does not say which call it belongs
+to, so it admits neither. -/
+def admits (r : Row) (js : List Nat) (good : Site → Bool) : Bool :=
+  !r.sites.any (candidateFor js) && r.sites.any fun site => matchesSite js site && good site
 
 def accepts (img : Image) (i : Nat) (r : Row) (st : Stmt) : Bool :=
   match st.body with
   | .call a =>
     localCall a ||
     let js := choices img i a
-    r.sites.any (matchesSite js) && js.all fun j =>
+    admits r js (fun _ => true) && js.all fun j =>
       (img.lookup j).any fun b => match a.callee with
         | .fn name => b.fn.name == name && js.length == 1
         | .indirect (.reg _) => true
@@ -94,9 +103,11 @@ theorem resolveCall (graph : check g = true) (row : g.lookup i = some r)
       ∃ b target, img.lookup j = some b ∧ g.lookup j = some target ∧ .write ∉ target.effects := by
   simp only [accepts, external, Bool.false_or] at site
   obtain ⟨existsSite, bodies⟩ := Bool.and_eq_true_iff.mp site
-  obtain ⟨s, mem, eq⟩ := List.any_eq_true.mp existsSite
+  obtain ⟨s, mem, eq⟩ := List.any_eq_true.mp (Bool.and_eq_true_iff.mp existsSite).2
+  replace eq := (Bool.and_eq_true_iff.mp eq).1
   cases s with
   | unknown => contradiction
+  | candidate => contradiction
   | known abi t =>
     have same := beq_iff_eq.mp (Bool.and_eq_true_iff.mp eq).2
     have calls := (Bool.and_eq_true_iff.mp (List.all_eq_true.mp graph r (Graph.member row))).2
@@ -376,7 +387,7 @@ structure Use where
   slots : List Nat
 
 def ready (g : Graph) (img : Image) (u : Use) : Bool :=
-  ((g.lookup u.caller).any fun caller => caller.sites.any (matchesSite u.slots)) &&
+  ((g.lookup u.caller).any fun caller => admits caller u.slots fun _ => true) &&
     (!u.slots.isEmpty && u.slots.all fun j => (img.lookup j).isSome)
 
 def Discharged (img : Image) (uses : List Use) : Prop :=

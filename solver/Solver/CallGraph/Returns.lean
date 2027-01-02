@@ -59,7 +59,7 @@ def Group.lookup (q : Group g) (j : Nat) :=
   (q.bodies.find? (fun a => a.val.index == j)).map Subtype.val
 
 def Group.matchesSite (q : Group g) : Site → Bool
-  | .unknown .. => false
+  | .unknown .. | .candidate .. => false
   | .known abi t => abi == q.abi && t.initial == q.slots.initial &&
       t.updates == q.slots.updates && t.targets == q.slots.targets
 
@@ -85,6 +85,7 @@ theorem supplies (ok : q.check = true) : Supplies q := by
     refine ⟨r, found, ?_⟩
     cases s with
     | unknown => contradiction
+    | candidate => contradiction
     | known abi t =>
       obtain ⟨i, u, ts⟩ := t
       simp [Group.matchesSite] at eq

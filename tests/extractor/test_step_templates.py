@@ -116,21 +116,44 @@ class StepTemplates(unittest.TestCase):
             return row, rows
 
     def reconcile(self, work, report, units):
-        """Recompute every published digest and total from the stream bytes."""
-        streams = {p.stem.replace("-", "_"): p.read_bytes() for p in work.glob("*.jsonl")}
+        """Recompute each published row from the bytes of its own stream."""
+        paths = {key: (key,) for key in ssa.PROPERTIES}
+        paths.update({key: (base, "returning_calls") for key, base in ssa.RETURNING.items()})
+        paths.update({key: (base, "private_slots_returning" if returning else "private_slots")
+                      for key, (base, returning) in ssa.PRIVATE.items()})
+        paths.update({
+            "reduced_stores": ("defined_stores", "reduced_product"),
+            ssa.LOOPS: ("step_bounds", "loops"),
+            ssa.RETURNING_LOOPS: ("step_bounds", "returning_loops"),
+            ssa.GOTOS: ("step_bounds", "asm_goto"),
+            ssa.TEMPLATES: ("read_only", "read_templates"),
+            ssa.STEP_TEMPLATES: ("step_bounds", "straight_templates"),
+        })
 
-        def published(node):
-            if isinstance(node, dict):
-                if "receipts_sha256" in node:
-                    yield node["receipts_sha256"]
-                for value in node.values():
-                    yield from published(value)
+        def published(node, path=()):
+            if "receipts_sha256" in node:
+                yield path
+            for name, value in node.items():
+                if isinstance(value, dict):
+                    yield from published(value, (*path, name))
 
-        digests = sorted(published(report))
-        self.assertEqual(digests, sorted(sha256(b).hexdigest() for b in streams.values()))
-        for key, raw in streams.items():
+        # The mapping exhausts both the report rows and the stream files.
+        self.assertEqual(sorted(published(report)), sorted(paths.values()))
+        files = {key: work / (key.replace("_", "-") + ".jsonl") for key in paths}
+        self.assertEqual(sorted(work.glob("*.jsonl")), sorted(files.values()))
+        for key, path in paths.items():
+            row = report
+            for name in path:
+                row = row[name]
+            raw = files[key].read_bytes()
             rows = [json.loads(line) for line in raw.decode().splitlines()]
             closed = sum(not r["residual"] for r in rows)
+            self.assertEqual(row["receipts_sha256"], sha256(raw).hexdigest(), key)
+            tiers = row["tiers"]
+            # The reduced-product row counts its closed receipts at every tier.
+            checked = closed if key == "reduced_stores" else len(rows)
+            self.assertEqual((tiers["LocallyCertified"], tiers["ConditionallyMachineVerified"],
+                              tiers["ClosedForProperty"]), (checked, checked, closed), key)
             scope = units["unit.ll"].get(key, {})
             self.assertEqual((scope.get("checked", 0), scope.get("closed", 0)),
                              (len(rows), closed), key)

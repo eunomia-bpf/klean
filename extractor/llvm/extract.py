@@ -503,7 +503,12 @@ def parse_inline_asm(body, result, triple, callbr=False):
     end = closing_paren(body, match.end())
     if end is None:
         return {"result": result, "op": "extram", "raw": body}
-    operands = [a.strip() for a in split_top(body[match.end():end]) if a.strip()]
+    # An empty top-level slot is malformed IR, not a dropped operand: a
+    # genuinely empty `()` has one blank field and stays zero arguments.
+    parts = split_top(body[match.end():end])
+    if len(parts) > 1 and any(not p.strip() for p in parts):
+        return {"result": result, "op": "extram", "raw": body}
+    operands = [a.strip() for a in parts if a.strip()]
     flags = match[1].split()
     text, constraints = match[2][1:-1], match[3][1:-1]
     site = {
@@ -586,7 +591,14 @@ def parse_call(body, result, op):
             if end is None:
                 break
         direct = operand.startswith("@")
-        inputs = [a.strip() for a in split_top(body[start:end]) if a.strip()]
+        # An empty top-level slot is malformed IR, not a dropped operand: a
+        # genuinely empty `()` has one blank field and stays zero arguments.
+        # This runs before the checked-intrinsic arity test, so an empty
+        # slot cannot collapse a three-field list into a two-operand call.
+        parts = split_top(body[start:end])
+        if len(parts) > 1 and any(not p.strip() for p in parts):
+            return {"result": result, "op": "extram", "raw": body}
+        inputs = [a.strip() for a in parts if a.strip()]
         args = [read_val(a, 0)[0][0] for a in inputs]
         call = dict(result=result, op=op, callee=operand[1:] if direct else None,
                     indirect=not direct, operand=operand, args=args,
@@ -897,7 +909,7 @@ def with_bundles(ins, text):
 
 def parse_one_insn(text, triple="", *, abi=None):
     """Parse one instruction (all continuation lines joined). Returns dict or None."""
-    s = " ".join(x.strip() for x in text.split("\n"))
+    s = " ".join(x.strip() for x in strip_comment(text).split("\n"))
     s = strip_meta(s)
     result = None
     m = re.match(rf"^(%{SYMBOL})\s*=\s*(.*)$", s)
@@ -1156,12 +1168,39 @@ def aggregate_operands(s, kw):
     return {"members": values, "member": int(parts[count - 1])}
 
 
+def strip_comment(s):
+    """Drop the unquoted semicolon comment suffix from each line.
+
+    A semicolon inside a double-quoted string (for example a metadata
+    name) is data, not a comment; escaped quotes do not end a string.
+    """
+    out = []
+    for line in s.split("\n"):
+        inq = False
+        esc = False
+        for n, c in enumerate(line):
+            if inq:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    inq = False
+            elif c == '"':
+                inq = True
+            elif c == ";":
+                line = line[:n]
+                break
+        out.append(line)
+    return "\n".join(out)
+
+
 def balanced(s):
     """True when brackets are balanced outside double-quoted strings."""
     d = []
     inq = False
     esc = False
-    for c in s:
+    for c in strip_comment(s):
         if inq:
             if esc:
                 esc = False
@@ -1181,7 +1220,8 @@ def balanced(s):
     return not d and not inq
 
 
-LABEL_RE = re.compile(rf"^(%?{SYMBOL}):(\s|$)")
+# LLVM needs no space after the colon, and an instruction may follow it.
+LABEL_RE = re.compile(rf"^(%?{SYMBOL}):")
 
 
 def callee_sets(text):
@@ -1220,8 +1260,8 @@ INSTRUCTION = re.compile(
 
 def incomplete(buf):
     """True when a balanced instruction still continues on the next line."""
-    code = re.sub(QUOTED, '""', buf)
-    if re.sub(r";[^\n]*", "", code).rstrip().endswith(","):
+    code = strip_comment(re.sub(QUOTED, '""', buf))
+    if code.rstrip().endswith(","):
         return True
     head = INSTRUCTION.match(code)
     if not head or head[2] not in ("invoke", "callbr"):
@@ -1293,7 +1333,9 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
                 ended = False
                 if lbl.isdigit():
                     slot = int(lbl) + 1
-                continue
+                st = st[m.end():].lstrip()
+                if not st or st.startswith((";", "#")):
+                    continue
         buf = st if buf is None else buf + "\n" + st
         if balanced(buf) and not incomplete(buf):
             push_insn(buf)
@@ -2186,10 +2228,17 @@ def iter_functions(text, *, asm_rules=None, expand_addresses=False):
                     vp = strip_attrs(piece[k:].strip())
                     vm = re.match(rf"^([%@]{SYMBOL})", vp)
                     ptypes.append(str(ty))
-                    pnames.append(vm.group(1) if vm else "")
-                    if vm and vm[1][1:].isdigit():
-                        next_slot = int(vm[1][1:]) + 1
-                    elif not vp and piece != "...":
+                    if piece == "...":
+                        pnames.append("")
+                    elif vm:
+                        pnames.append(vm.group(1))
+                        if vm[1].startswith("%") and vm[1][1:].isdigit():
+                            next_slot = int(vm[1][1:]) + 1
+                    else:
+                        # An omitted fixed formal is an unnamed SSA value and
+                        # takes the next numbered slot, which is also how
+                        # references inside the body spell it.
+                        pnames.append(f"%{next_slot}")
                         next_slot += 1
             if expand_addresses:
                 body = explicit_addresses(body, line, abi)
@@ -2567,6 +2616,22 @@ def assumption(ins):
     return not ins["indirect"] and ins.get("callee") == "llvm.assume"
 
 
+MEMORY_INTRINSIC = re.compile(
+    r"llvm\.(?:(memset)(?:\.inline)?\.p0|(?:memcpy(?:\.inline)?|memmove)\.p0\.p0)\.(i32|i64)")
+
+
+def mistyped_memory_call(ins):
+    """A byte-modeled memory intrinsic whose declared operand types differ
+    from its overload. The emitted operands no longer carry a register's
+    type, so this is the last place to see them. The evaluator itself
+    rejects a wrong argument count."""
+    match = not ins["indirect"] and MEMORY_INTRINSIC.fullmatch(ins["callee"])
+    if not match or len(ins["arg_tys"]) != 4:
+        return False
+    types = ["ptr" if ty == "ptr addrspace(0)" else ty for ty in ins["arg_tys"]]
+    return types != ["ptr", "i8" if match[1] else "ptr", match[2], "i1"]
+
+
 def lean_call(ins):
     if ins["indirect"]:
         callee = f"Callee.indirect {lean_val(ins['operand'])}"
@@ -2843,6 +2908,9 @@ def emit_insn(ins, entry_slot=None):
         # Runs no code. Dropping the condition keeps every defined execution,
         # and a result-free step keeps statement positions.
         res, body = "none", "Instr.binop .add {} 32 (Val.int 32 0) (Val.int 32 0)"
+    elif op == "call" and mistyped_memory_call(ins):
+        # Not a call either: no summary or external response may continue it.
+        body = 'Instr.extram "memory intrinsic signature" 0 Val.undef Val.undef'
     elif op == "call":
         body = "Instr.call " + lean_call(ins)
     elif op == "call_asm":

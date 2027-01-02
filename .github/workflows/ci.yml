@@ -209,6 +209,7 @@ jobs:
           lake env lean -DwarningAsError=true tests/resource/NegativeTraces.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeZeroAndRestore.lean
           lake env lean -DwarningAsError=true tests/resource/NegativeRestoreEdges.lean
+          lake env lean -DwarningAsError=true tests/resource/NegativeSet.lean
           python3 tests/extractor/test_negative_ptrtoint.py
       - name: Grace period checks
         run: lake env lean -DwarningAsError=true tests/quiescence/Grace.lean

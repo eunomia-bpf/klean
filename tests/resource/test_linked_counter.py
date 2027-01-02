@@ -134,6 +134,42 @@ class CounterTest(unittest.TestCase):
             for events in (["je", "inc", "dec"], ["jne", "inc"], ["jne", "dec", "inc"]):
                 self.assertIsNone(linked_counter.route(view, row, obj, key, events, 0))
 
+    def test_repeated_condition_assignments(self):
+        body = IR[IR.index("define"):IR.index("!0 =")].replace(
+            "void @invoke_pair()", "void @invoke_pair(i1 %p)").replace(
+            '  call void asm "incq', 'pair:\n  call void asm "incq')
+
+        def route(prefix, events):
+            text = (IR[:IR.index("define")] + body.replace(
+                "entry:", "entry:\n" + prefix, 1) + IR[IR.index("!0 ="):])
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "pair.ll").write_text(text)
+                pack = root / "pair.toml"
+                pack.write_text((ROOT / "tests/extractor/preempt.toml").read_text().replace(
+                    "__preempt_count", "depth"))
+                _, [(row, (obj, key, fn))] = linked_counter.candidates(
+                    root, linked_counter.summary.load_pack(pack))
+                return linked_counter.route(boolean_branches(fn), row, obj, key, events, 0)
+
+        same = ("  br i1 %p, label %second, label %done\n"
+                "second:\n  br i1 %p, label %pair, label %done")
+        opposite = ("  br i1 %p, label %second, label %done\n"
+                    "second:\n  br i1 %p, label %done, label %pair")
+        reconverge = ("  br i1 %p, label %second, label %other\n"
+                      "second:\n  br i1 %p, label %pair, label %done\n"
+                      "other:\n  br i1 %p, label %pair, label %done")
+        # Same-arm repetition reaches the pair with a repeated truth value.
+        self.assertEqual(route(same, ["jne", "jne", "inc", "dec"]), ([0, 1, 2], [4]))
+        self.assertIsNone(route(same, ["jne", "je", "inc", "dec"]))
+        # Opposite arms of one SSA value cannot both be taken.
+        self.assertIsNone(route(opposite, ["jne", "je", "inc", "dec"]))
+        self.assertIsNone(route(opposite, ["jne", "jne", "inc", "dec"]))
+        # Pruning one path's assignment keeps the feasible alternative.
+        self.assertEqual(route(reconverge, ["jne", "jne", "inc", "dec"]), ([0, 1, 3], [5]))
+        self.assertIsNone(route(reconverge, ["jne", "je", "inc", "dec"]))
+        self.assertIsNone(route(reconverge, ["je", "jne", "inc", "dec"]))
+
     def test_switch_and_unknown_effects(self):
         text = IR.replace("invoke_pair()", "invoke_pair(i32 %n)").replace(
             "entry:", "entry:\n  switch i32 %n, label %take [ i32 3, label %done\n"

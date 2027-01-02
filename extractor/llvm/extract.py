@@ -909,7 +909,7 @@ def with_bundles(ins, text):
 
 def parse_one_insn(text, triple="", *, abi=None):
     """Parse one instruction (all continuation lines joined). Returns dict or None."""
-    s = " ".join(x.strip() for x in text.split("\n"))
+    s = " ".join(x.strip() for x in strip_comment(text).split("\n"))
     s = strip_meta(s)
     result = None
     m = re.match(rf"^(%{SYMBOL})\s*=\s*(.*)$", s)
@@ -1168,12 +1168,39 @@ def aggregate_operands(s, kw):
     return {"members": values, "member": int(parts[count - 1])}
 
 
+def strip_comment(s):
+    """Drop the unquoted semicolon comment suffix from each line.
+
+    A semicolon inside a double-quoted string (for example a metadata
+    name) is data, not a comment; escaped quotes do not end a string.
+    """
+    out = []
+    for line in s.split("\n"):
+        inq = False
+        esc = False
+        for n, c in enumerate(line):
+            if inq:
+                if esc:
+                    esc = False
+                elif c == "\\":
+                    esc = True
+                elif c == '"':
+                    inq = False
+            elif c == '"':
+                inq = True
+            elif c == ";":
+                line = line[:n]
+                break
+        out.append(line)
+    return "\n".join(out)
+
+
 def balanced(s):
     """True when brackets are balanced outside double-quoted strings."""
     d = []
     inq = False
     esc = False
-    for c in s:
+    for c in strip_comment(s):
         if inq:
             if esc:
                 esc = False
@@ -1193,7 +1220,8 @@ def balanced(s):
     return not d and not inq
 
 
-LABEL_RE = re.compile(rf"^(%?{SYMBOL}):(\s|$)")
+# LLVM needs no space after the colon, and an instruction may follow it.
+LABEL_RE = re.compile(rf"^(%?{SYMBOL}):")
 
 
 def callee_sets(text):
@@ -1232,8 +1260,8 @@ INSTRUCTION = re.compile(
 
 def incomplete(buf):
     """True when a balanced instruction still continues on the next line."""
-    code = re.sub(QUOTED, '""', buf)
-    if re.sub(r";[^\n]*", "", code).rstrip().endswith(","):
+    code = strip_comment(re.sub(QUOTED, '""', buf))
+    if code.rstrip().endswith(","):
         return True
     head = INSTRUCTION.match(code)
     if not head or head[2] not in ("invoke", "callbr"):
@@ -1305,7 +1333,9 @@ def parse_fn_body(lines, triple="", callees=None, *, abi=None, first_slot=0):
                 ended = False
                 if lbl.isdigit():
                     slot = int(lbl) + 1
-                continue
+                st = st[m.end():].lstrip()
+                if not st or st.startswith((";", "#")):
+                    continue
         buf = st if buf is None else buf + "\n" + st
         if balanced(buf) and not incomplete(buf):
             push_insn(buf)

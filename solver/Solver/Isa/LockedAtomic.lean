@@ -438,6 +438,8 @@ open _root_.X86
 
 inductive Update where
   | inc | dec
+  | xchg (src : GPR)
+  | arith (subtract : Bool) (src : Operand)
   | xadd (src : GPR)
   | cmpxchg (src : GPR)
   | bit (set : Bool) (index : Val)
@@ -445,6 +447,8 @@ inductive Update where
 def Update.op (sz : Size) (e : Ea) : Update → Op
   | .inc => .un .inc sz (.mem e)
   | .dec => .un .dec sz (.mem e)
+  | .xchg r => .xchg sz (.mem e) (.reg r)
+  | .arith sub src => .bin (if sub then .sub else .add) sz (.mem e) src
   | .xadd r => .xadd sz (.mem e) r
   | .cmpxchg r => .cmpxchg sz (.mem e) r
   | .bit set i => .bit (if set then .bts else .btr) sz (.mem e) (.imm i)
@@ -456,6 +460,11 @@ def Update.result (k : Update) (sz : Size) (e : Ea) (len : Nat) (s : Cpu) : Cpu 
   let t := match k with
     | .inc => (s.setFlags (Flags.inc sz old s.flags)).writeMem sz a (Flags.addResult sz old 1)
     | .dec => (s.setFlags (Flags.dec sz old s.flags)).writeMem sz a (Flags.subResult sz old 1)
+    | .xchg r => (s.writeMem sz a (s.getReg sz r)).setReg sz r old
+    | .arith sub src =>
+      let v := s.readOperand sz (s.rip + BitVec.ofNat 64 len) src
+      if sub then (s.setFlags (Flags.sub sz old v s.flags)).writeMem sz a (Flags.subResult sz old v)
+      else (s.setFlags (Flags.add sz old v s.flags)).writeMem sz a (Flags.addResult sz old v)
     | .xadd r =>
       let v := s.getReg sz r
       let t := (s.setFlags (Flags.add sz old v s.flags)).setReg sz r old
@@ -480,6 +489,19 @@ theorem Update.effect (k : Update) (sz : Size) (e : Ea) (len : Nat) (s : Cpu)
     step ⟨k.op sz e, len⟩ s = k.result sz e len s ∧
     (k.result sz e len s).stopped = false := by
   cases k with
+  | xchg r =>
+    simp [op, supported] at ok
+    refine ⟨?_, live⟩
+    simp [op, result, step, live, Op.lockIllegal, Op.anyLocked, Op.lockable,
+      Operand.locked, Operand.isMem, Operand.isImm, wellFormed2, ok, Cpu.readOperand,
+      Cpu.writeOperand, Cpu.advance, Cpu.setRip]
+    <;> rfl
+  | arith sub src =>
+    cases sub <;> cases src <;> simp [op, supported, Operand.isMem] at ok <;>
+      refine ⟨?_, live⟩ <;>
+      simp [op, result, step, live, Op.lockIllegal, Op.anyLocked, Op.lockable,
+        Operand.locked, Operand.isMem, wellFormed2, ok, Cpu.readOperand,
+        Cpu.writeOperand, addr_setFlags, Cpu.advance, Cpu.setRip]
   | xadd r =>
     simp [op, supported] at ok
     have moved : ∀ (f : Flags) (v : Val) (nr : Val),

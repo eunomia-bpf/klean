@@ -629,6 +629,7 @@ entry:
         # twice. The second site reads a different column in the same caller.
         ir = """target triple = "x86_64-unknown-linux-gnu"
 target datalayout = "e-p:64:64"
+@pad = internal constant [1 x ptr] [ptr @left]
 @ops = internal constant [3 x ptr] [ptr @left, ptr @right, ptr @left]
 @alt = internal constant [2 x ptr] [ptr @right, ptr @right]
 @twin = internal constant [2 x ptr] [ptr @right, ptr @right]
@@ -717,11 +718,72 @@ entry:
                 changed = bytearray(original)
                 size, = struct.unpack_from("<Q", original, header + 32)
                 spare = start + size - 24
-                self.assertEqual(size // 24, 8)
+                self.assertEqual(size // 24, 9)
                 changed[spare:spare + 8] = original[record:record + 8]
                 obj.write_bytes(changed)
                 self.assertNotEqual(check().returncode, 0)
+            # Both premises of the ordered-section proof reject a kind of
+            # unknown width: `sole` for the trailing record, which has no
+            # right neighbour, and `spacing` for the others.
+            size, = struct.unpack_from("<Q", original, header + 32)
+            spare = start + size - 24
+            slot, = struct.unpack_from("<Q", original, record)
             obj.write_bytes(original)
+
+            def probe(sole, spaced):
+                replay.write_text(code.split("theorem bound")[0] +
+                    f"example : sole obj {first['rela']} {start} 9 = {sole} := by decide +kernel\n"
+                    f"example : spacing obj {start} 0 8 = {spaced} := by decide +kernel\n"
+                    "end SlotReplay\n")
+                result = check()
+                self.assertEqual(result.returncode, 0, result.stdout)
+
+            probe("true", "true")
+            for position, sole, spaced in [(spare, "false", "true"), (record, "true", "false")]:
+                with self.subTest("unsupported kind in the ordered section", record=position):
+                    changed = bytearray(original)
+                    changed[position + 8:position + 12] = (36).to_bytes(4, "little")  # TLSDESC
+                    obj.write_bytes(changed)
+                    probe(sole, spaced)
+            with self.subTest("unsupported trailing kind"):
+                changed = bytearray(original)
+                changed[spare + 8:spare + 12] = (36).to_bytes(4, "little")
+                obj.write_bytes(changed)
+                replay.write_text(code)
+                self.assertNotEqual(check().returncode, 0)
+
+            # A second RELA section applied to the same data section.
+            def second(offset, kind, entsize=24):
+                changed = bytearray(original)
+                changed += bytes(-len(changed) % 8)
+                records = len(changed)
+                changed += struct.pack("<QQq", offset, kind, 0)
+                count, = struct.unpack_from("<H", original, 60)
+                extra = bytearray(original[header:header + 64])
+                struct.pack_into("<QQ", extra, 24, records, 24)
+                struct.pack_into("<Q", extra, 56, entsize)
+                table = len(changed)
+                changed += original[shoff:shoff + 64 * count] + extra
+                struct.pack_into("<Q", changed, 40, table)
+                struct.pack_into("<H", changed, 60, count + 1)
+                obj.write_bytes(changed)
+
+            # The bytes just below the first slot belong to no column.
+            self.assertEqual(slot, 16)  # 16-byte alignment leaves a gap
+            replay.write_text(code)
+            with self.subTest("second section, four bytes ending at the slot"):
+                second(slot - 4, 10)  # R_X86_64_32
+                accepted = check()
+                self.assertEqual(accepted.returncode, 0, accepted.stdout)
+            for name, args in [("one byte into the slot", (slot - 3, 10)),
+                               ("eight bytes from the same place", (slot - 4, 1)),
+                               ("unsupported kind", (slot - 4, 36)),
+                               ("entry size", (slot - 4, 10, 16))]:
+                with self.subTest("second section", case=name):
+                    second(*args)
+                    self.assertNotEqual(check().returncode, 0)
+            obj.write_bytes(original)
+            replay.write_text(code)
             with self.subTest("missing read binding"):
                 replay.write_text(re.sub(r"^def reads : .*", "def reads : List Read := []", code, flags=re.M))
                 self.assertNotEqual(check().returncode, 0)

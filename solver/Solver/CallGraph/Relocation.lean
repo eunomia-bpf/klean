@@ -499,7 +499,7 @@ def Use.Bound (g : Graph) (img : ReadOnly.Image) (obj linked : File)
     (a : Installation) (u : Use) : Prop :=
   a.Bound g img obj linked ∧ u.check g img a = true ∧
   ∀ e ∈ a.entries, e.named g img = true ∧ e.immediate obj linked = true ∧
-    ∃ r abi t, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.known _ _ abi t) ∧
+    ∃ r b i abi t, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.known b i abi t) ∧
       e.implementation ∈ t.targets
 
 theorem Use.bound {g img obj linked a u}
@@ -510,8 +510,8 @@ theorem Use.bound {g img obj linked a u}
   obtain ⟨r, hr, _, _, _, site, hs, good, exactMatch⟩ := ok
   cases site with
   | unknown => simp [exactSite] at exactMatch
-  | known _ _ abi t =>
-    refine ⟨r, abi, t, hr, hs, ?_⟩
+  | known blk ix abi t =>
+    refine ⟨r, blk, ix, abi, t, hr, hs, ?_⟩
     have all := List.all_eq_true.mp (Bool.and_eq_true_iff.mp
       (Bool.and_eq_true_iff.mp good).1).2
     have eq := beq_iff_eq.mp (Bool.and_eq_true_iff.mp
@@ -522,7 +522,7 @@ theorem Use.bound {g img obj linked a u}
 This transfers an all-target property without treating one good arm as a
 proof for the other implementations. -/
 theorem Use.Bound.targets {g img obj linked a u} (binding : Use.Bound g img obj linked a u) :
-    ∃ r abi t, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.known _ _ abi t) ∧
+    ∃ r b i abi t, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.known b i abi t) ∧
       ∀ j, j ∈ t.targets ↔ ∃ e ∈ a.entries, e.implementation = j ∧
         e.named g img = true ∧ e.immediate obj linked = true := by
   have ok := binding.2.1
@@ -531,7 +531,7 @@ theorem Use.Bound.targets {g img obj linked a u} (binding : Use.Bound g img obj 
   cases site with
   | unknown => simp [exactSite] at same
   | known _ _ abi t =>
-    refine ⟨r, abi, t, hr, hs, fun j => ⟨fun hit => ?_, ?_⟩⟩
+    refine ⟨r, _, _, abi, t, hr, hs, fun j => ⟨fun hit => ?_, ?_⟩⟩
     · have mem := List.all_eq_true.mp (Bool.and_eq_true_iff.mp same).2 j hit
       obtain ⟨e, he, rfl⟩ := List.mem_map.mp (List.contains_iff_mem.mp mem)
       exact ⟨e, he, rfl, binding.1.2 e he⟩
@@ -706,16 +706,16 @@ theorem confined {g img a p i} (ok : check g img a p = true) (mem : i ∈ p.bodi
   grind
 
 def Closed (g : Graph) (img : ReadOnly.Image) (u : Use) (p : Spec) : Prop :=
-  ∃ r abi t, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.known _ _ abi t) ∧
-    ∀ i ∈ t.targets, Confined img i p ∧ ∀ event, Emits g img i event →
+  ∃ r b i abi t, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.known b i abi t) ∧
+    ∀ j ∈ t.targets, Confined img j p ∧ ∀ event, Emits g img j event →
       (∃ n ∈ p.globals, event = .store n) ∨ (∃ text ∈ p.templates, event = .assembly text)
 
 theorem closed {g img obj linked a u p}
     (binding : Use.Bound g img obj linked a u) (ok : check g img a p = true) : Closed g img u p := by
-  obtain ⟨r, abi, t, row, site, exactSet⟩ := binding.targets
-  refine ⟨r, abi, t, row, site, ?_⟩
-  intro i mem
-  obtain ⟨e, he, rfl, _⟩ := (exactSet i).mp mem
+  obtain ⟨r, b, i, abi, t, row, site, exactSet⟩ := binding.targets
+  refine ⟨r, b, i, abi, t, row, site, ?_⟩
+  intro j mem
+  obtain ⟨e, he, rfl, _⟩ := (exactSet j).mp mem
   have body := List.contains_iff_mem.mp (List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).1 _ he)
   exact ⟨confined ok body, fun _ hit => sound ok hit body⟩
 

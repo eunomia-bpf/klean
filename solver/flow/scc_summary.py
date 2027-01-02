@@ -1460,6 +1460,16 @@ def dispatch_main(ap, args, paths, rules):
     print(json.dumps(stats))
 
 
+def siteTerm(site):
+    if not site["targets"]:
+        flags = [str(e in site["fallback"]).lower() for e in ("write", "resource")]
+        return ".unknown " + f'{site["block"]} {site["index"]} ' + " ".join(flags)
+    if not site["indirect"]:
+        return f'singletonSite {site["block"]} {site["index"]} {site["abi"]} {site["targets"][0]}'
+    return (f'.known {site["block"]} {site["index"]} {site["abi"]} ⟨{site["initial"]}, {site["updates"]}, '
+            f'{site["targets"]}⟩')
+
+
 def render(rows):
     def effects(names):
         if not set(names) <= {"write", "resource", "result"}:
@@ -1469,17 +1479,11 @@ def render(rows):
     callbacks = []
 
     def call(site):
-        if not site["targets"]:
-            flags = [str(e in site["fallback"]).lower() for e in ("write", "resource")]
-            return ".unknown " + f'{site["block"]} {site["index"]} ' + " ".join(flags)
-        if not site["indirect"]:
-            return f'singletonSite {site["block"]} {site["index"]} {site["abi"]} {site["targets"][0]}'
         if "callback_inputs" in site:
             name = f"callback{len(callbacks)}"
             callbacks.append(object_frame.render(site, name))
             return f'.known {site["block"]} {site["index"]} {site["abi"]} {name}'
-        return (f'.known {site["block"]} {site["index"]} {site["abi"]} ⟨{site["initial"]}, {site["updates"]}, '
-                f'{site["targets"]}⟩')
+        return siteTerm(site)
 
     def body(row):
         # The checker uses site membership, so repeated identical effects

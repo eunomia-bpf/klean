@@ -607,7 +607,7 @@ install:
 
             check(proof)
             # A graph-only site would shift the ordinal of the actual load.
-            call = ".known 0 ⟨[0, 1], [], [0, 1]⟩"
+            call = ".known 0 2 0 ⟨[0, 1], [], [0, 1]⟩"
             self.assertEqual(proof.count(call), 1)
             check(proof.replace(call, f"{call}, {call}"), "Use.check")
 
@@ -773,7 +773,7 @@ entry:
             original, code = obj.read_bytes(), replay.read_text()
             with self.subTest("extra ABI-compatible target not backed by any entry"):
                 alt = caller["sites"][1]
-                old = f'.known {alt["abi"]} ⟨{alt["initial"]}, [], {alt["targets"]}⟩'
+                old = f'.known {alt["block"]} {alt["index"]} {alt["abi"]} ⟨{alt["initial"]}, [], {alt["targets"]}⟩'
                 extra = caller["sites"][0]["targets"]
                 forged = old.replace(f', [], {alt["targets"]}⟩', f', [], {extra}⟩')
                 self.assertIn(old, code)
@@ -876,9 +876,10 @@ entry:
                 self.assertNotEqual(check().returncode, 0)
             with self.subTest("site has a different signature"):
                 abi = caller["sites"][0]["abi"]
-                site = f'.known {abi} ⟨{caller["sites"][0]["initial"]},'
+                first = caller["sites"][0]
+                site = f'.known {first["block"]} {first["index"]} {abi} ⟨{first["initial"]},'
                 self.assertIn(site, code)
-                replay.write_text(code.replace(site, site.replace(f".known {abi}", f".known {abi+1}"), 1))
+                replay.write_text(code.replace(site, site.replace(f"{first['index']} {abi}", f"{first['index']} {abi+1}"), 1))
                 failed = check()
                 self.assertNotEqual(failed.returncode, 0)
                 proof_line = next(n for n, line in enumerate(code.splitlines(), 1) if "Column.bound (" in line)

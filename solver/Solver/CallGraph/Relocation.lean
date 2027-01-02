@@ -306,11 +306,11 @@ def Column.reads (rs : List Read) (c : Column) : Bool :=
 -- No extra implementation may enter a relocation-backed target set.
 def exactSite (js : List Nat) : Site → Bool
   | .unknown .. | .candidate .. => false
-  | .known _ t => (t.updates.isEmpty && t.initial == js) && t.targets.all js.contains
+  | .known _ _ _ t => (t.updates.isEmpty && t.initial == js) && t.targets.all js.contains
 
 -- The same coverage for a site whose installation is not established.
 def exactCandidate (js : List Nat) : Site → Bool
-  | .candidate _ t .. => (t.updates.isEmpty && t.initial == js) && t.targets.all js.contains
+  | .candidate _ _ _ t .. => (t.updates.isEmpty && t.initial == js) && t.targets.all js.contains
   | _ => false
 
 def Column.agrees (g : Graph) (rs : List Read) (c : Column) : Bool :=
@@ -439,34 +439,59 @@ theorem Installation.bound {g img obj linked a}
 -- (the row's `sites` include them) without being a plain call. The ordinal
 -- assignment must match extraction's site list so a receipt cannot name a
 -- later call while the graph row names an earlier terminator site.
-private def siteCall (c : Call) : Option (Option Call) :=
-  match c.callee with
-  | .asm .. => none
-  | _ => if Effect.localCall c then none else some (some c)
+private def callPositions (f : Fn) : List (Nat × Nat × Call) :=
+  (List.range f.blocks.length).flatMap fun b =>
+    (List.range ((f.blocks[b]?).map (·.body.length) |>.getD 0)).flatMap fun i =>
+      match (f.blocks[b]?).bind (·.body[i]?) with
+      | some s => (match s.body with
+          | .call c => match c.callee with
+            | .asm .. => []
+            | _ => if Effect.localCall c then [] else [(b, i, c)]
+          | _ => [])
+      | none => []
 
-private def blockSites (b : Block) : List (Option Call) :=
-  (b.body.filterMap fun s =>
-    match s.body with
-    | .call c => siteCall c
-    | .extram "invoke" .. => some none
-    | _ => none)
-  ++ (match b.term with
-      | .callbr c _ _ =>
-        match c.callee with
-        | .asm .. => []
-        | _ => [none]
-      | _ => [])
+/-- Every graph site denotes, by its carried `(block, index)`, exactly
+the `k`-th emitted call statement, and vice versa. A prepended
+terminator slot (`invoke` / `callbr`) plus an appended unmatched call
+cancel in a length check, so the pairing is checked statement by
+statement, not by cardinality. Terminator slots have no graph `Site`;
+the ordinal still counts them, so `readsField` indexes the full slot
+list after `sitesMatch` fixes the ordinary positions. -/
+def sitesMatch (f : Fn) (sites : List Site) : Bool :=
+  let positions := callPositions f
+  positions.length == sites.length &&
+    (sites.zip positions).all fun (site, ⟨b, i, _⟩) =>
+      match site with
+      | .known sb si _ _ => sb == b && si == i
+      | .unknown sb si _ _ => sb == b && si == i
+      | .candidate sb si _ _ _ _ => sb == b && si == i
+
+private def slotPositions (f : Fn) : List (Option Call) :=
+  f.blocks.flatMap fun b =>
+    (b.body.filterMap fun s =>
+      match s.body with
+      | .call c => match c.callee with
+        | .asm .. => none
+        | _ => if Effect.localCall c then none else some (some c)
+      | .extram "invoke" .. => some none
+      | _ => none)
+    ++ (match b.term with
+        | .callbr c _ _ =>
+          match c.callee with
+          | .asm .. => []
+          | _ => [none]
+        | _ => [])
 
 -- Re-read the indirect instruction at the graph ordinal, counting every
 -- imported call site in extraction order: ordinary calls, `invoke` and
 -- non-assembly `callbr`. Local instructions and inline assembly are skipped.
 -- Only an ordinary indirect call can satisfy the field-read receipt.
-def readsField (f : Fn) (index field : Nat) (passesBase := true)
+def readsField (f : Fn) (sites : List Site) (index field : Nat) (passesBase := true)
     (siteCount : Option Nat := none) : Bool := Option.isSome do
-  let sites := f.blocks.flatMap blockSites
-  -- The graph row and the extracted body must number the same call slots.
-  guard (siteCount.all (· == sites.length))
-  let entry ← sites[index]?
+  guard (sitesMatch f sites)
+  let slots := slotPositions f
+  guard (siteCount.all (· == slots.length))
+  let entry ← slots[index]?
   let c ← entry
   let .indirect (.reg reg) := c.callee | none
   let .load .ptr addr _ ← definition f reg | none
@@ -478,17 +503,19 @@ def readsField (f : Fn) (index field : Nat) (passesBase := true)
 the caller as well as every relocation in the column. Which table object
 the receiver designates, and persistence until dispatch, remain external. -/
 def Column.receiver (g : Graph) (f : Fn) (id field : Nat) (c : Column) : Bool :=
-  ((g.lookup c.caller).any fun r => r.implementation == id) &&
-    readsField f c.ordinal field false && c.entries.all (·.offset == field)
+  ((g.lookup c.caller).any fun r =>
+    r.implementation == id && readsField f r.sites c.ordinal field false) &&
+    c.entries.all (·.offset == field)
 
 theorem Column.selected {g img rs obj linked f id field c}
     (bound : Column.Bound g img rs obj linked c)
     (ok : c.receiver g f id field = true) :
-    c.Bound g img rs obj linked ∧ readsField f c.ordinal field false = true ∧
-      (∃ r, g.lookup c.caller = some r ∧ r.implementation = id) ∧
+    c.Bound g img rs obj linked ∧
+      (∃ r, g.lookup c.caller = some r ∧ r.implementation = id ∧
+        readsField f r.sites c.ordinal field false = true) ∧
       ∀ e ∈ c.entries, e.offset = field := by
   simp only [receiver, Bool.and_eq_true, Option.any_eq_true, beq_iff_eq, List.all_eq_true] at ok
-  exact ⟨bound, ok.1.2, ok.1.1, ok.2⟩
+  exact ⟨bound, ok.1, ok.2⟩
 
 structure Use where
   caller : Nat
@@ -497,7 +524,7 @@ structure Use where
 def Use.check (g : Graph) (img : ReadOnly.Image) (a : Installation) (u : Use) : Bool :=
   (g.lookup u.caller).any fun r => (img.lookup u.caller).any fun b =>
     r.implementation == b.implementation &&
-    readsField b.fn u.ordinal a.field true (some r.sites.length) &&
+    readsField b.fn r.sites u.ordinal a.field true (some r.sites.length) &&
     (r.sites[u.ordinal]?).any fun site =>
       checkSite g r site && exactCandidate (a.entries.map Entry.implementation) site
 
@@ -505,7 +532,7 @@ def Use.Bound (g : Graph) (img : ReadOnly.Image) (obj linked : File)
     (a : Installation) (u : Use) : Prop :=
   a.Bound g img obj linked ∧ u.check g img a = true ∧
   ∀ e ∈ a.entries, e.named g img = true ∧ e.immediate obj linked = true ∧
-    ∃ r abi t w c, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.candidate abi t w c) ∧
+    ∃ r block index abi t w c, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.candidate block index abi t w c) ∧
       e.implementation ∈ t.targets
 
 theorem Use.bound {g img obj linked a u}
@@ -517,8 +544,8 @@ theorem Use.bound {g img obj linked a u}
   cases site with
   | unknown => simp [exactCandidate] at exactMatch
   | known => simp [exactCandidate] at exactMatch
-  | candidate abi t w c =>
-    refine ⟨r, abi, t, w, c, hr, hs, ?_⟩
+  | candidate b i abi t w c =>
+    refine ⟨r, b, i, abi, t, w, c, hr, hs, ?_⟩
     have all := List.all_eq_true.mp (Bool.and_eq_true_iff.mp
       (Bool.and_eq_true_iff.mp (Bool.and_eq_true_iff.mp good).1).2).2
     have eq := beq_iff_eq.mp (Bool.and_eq_true_iff.mp
@@ -529,7 +556,7 @@ theorem Use.bound {g img obj linked a u}
 This transfers an all-target property without treating one good arm as a
 proof for the other implementations. -/
 theorem Use.Bound.targets {g img obj linked a u} (binding : Use.Bound g img obj linked a u) :
-    ∃ r abi t w c, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.candidate abi t w c) ∧
+    ∃ r block index abi t w c, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.candidate block index abi t w c) ∧
       ∀ j, j ∈ t.targets ↔ ∃ e ∈ a.entries, e.implementation = j ∧
         e.named g img = true ∧ e.immediate obj linked = true := by
   have ok := binding.2.1
@@ -538,13 +565,13 @@ theorem Use.Bound.targets {g img obj linked a u} (binding : Use.Bound g img obj 
   cases site with
   | unknown => simp [exactCandidate] at same
   | known => simp [exactCandidate] at same
-  | candidate abi t w c =>
-    refine ⟨r, abi, t, w, c, hr, hs, fun j => ⟨fun hit => ?_, ?_⟩⟩
+  | candidate b i abi t w c =>
+    refine ⟨r, b, i, abi, t, w, c, hr, hs, fun j => ⟨fun hit => ?_, ?_⟩⟩
     · have mem := List.all_eq_true.mp (Bool.and_eq_true_iff.mp same).2 j hit
       obtain ⟨e, he, rfl⟩ := List.mem_map.mp (List.contains_iff_mem.mp mem)
       exact ⟨e, he, rfl, binding.1.2 e he⟩
     · rintro ⟨e, he, rfl, _, _⟩
-      obtain ⟨_, _, row, _, _, _, _, hrow, hsite, ht⟩ := binding.2.2 e he
+      obtain ⟨_, _, row, _, _, abi, t, w, c, hrow, hsite, ht⟩ := binding.2.2 e he
       rw [hr] at hrow
       cases Option.some.inj hrow
       rw [hs] at hsite
@@ -714,14 +741,14 @@ theorem confined {g img a p i} (ok : check g img a p = true) (mem : i ∈ p.bodi
   grind
 
 def Closed (g : Graph) (img : ReadOnly.Image) (u : Use) (p : Spec) : Prop :=
-  ∃ r abi t w c, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.candidate abi t w c) ∧
+  ∃ r block index abi t w c, g.lookup u.caller = some r ∧ r.sites[u.ordinal]? = some (.candidate block index abi t w c) ∧
     ∀ i ∈ t.targets, Confined img i p ∧ ∀ event, Emits g img i event →
       (∃ n ∈ p.globals, event = .store n) ∨ (∃ text ∈ p.templates, event = .assembly text)
 
 theorem closed {g img obj linked a u p}
     (binding : Use.Bound g img obj linked a u) (ok : check g img a p = true) : Closed g img u p := by
-  obtain ⟨r, abi, t, w, c, row, site, exactSet⟩ := binding.targets
-  refine ⟨r, abi, t, w, c, row, site, ?_⟩
+  obtain ⟨r, b, i, abi, t, w, c, row, site, exactSet⟩ := binding.targets
+  refine ⟨r, b, i, abi, t, w, c, row, site, ?_⟩
   intro i mem
   obtain ⟨e, he, rfl, _⟩ := (exactSet i).mp mem
   have body := List.contains_iff_mem.mp (List.all_eq_true.mp (Bool.and_eq_true_iff.mp ok).1 _ he)

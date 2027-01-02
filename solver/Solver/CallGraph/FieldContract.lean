@@ -378,15 +378,15 @@ theorem importExtension {obj img : File} {e : Relocation.Entry}
 /-- Any indirect load with checked SSA provenance at the same field
 inherits the guarantee for all future links. -/
 def SiteSafe (k : FieldContract f Target Unit) (w : World Target)
-    (g : FieldId) (fn : Fn) (siteCount ordinal : Nat) : Prop :=
-  Relocation.readsField fn ordinal g.offset false (some siteCount) = true ∧ g = f ∧
+    (g : FieldId) (fn : Fn) (sites : List Solver.CallGraph.Site) (siteCount ordinal : Nat) : Prop :=
+  Relocation.readsField fn sites ordinal g.offset false (some siteCount) = true ∧ g = f ∧
   ∀ d, WorldExtension k w d → ∀ (P : Platform) (M : MachineSemantics P) init read,
     Binding k (w.link d) M init read → ∀ s i x, Reachable M init s →
     read s i g = some x → Satisfies k (w.link d) x
 
-theorem siteSafe {g fn siteCount ordinal} (base : WorldInv (spec f limit) world)
-    (load : Relocation.readsField fn ordinal g.offset false (some siteCount) = true) (same : g = f) :
-    SiteSafe (spec f limit) world g fn siteCount ordinal :=
+theorem siteSafe {g fn sites siteCount ordinal} (base : WorldInv (spec f limit) world)
+    (load : Relocation.readsField fn sites ordinal g.offset false (some siteCount) = true) (same : g = f) :
+    SiteSafe (spec f limit) world g fn sites siteCount ordinal :=
   ⟨load, same, fun _ ext _ _ _ _ binding _ _ _ reach hit =>
     writer_coverage (ext.preserve base) binding reach same hit⟩
 

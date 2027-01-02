@@ -37,10 +37,10 @@ def choices (img : Image) (i : Nat) (a : Call) : List Nat :=
 
 def matchesSite (js : List Nat) : Site → Bool
   | .unknown .. | .candidate .. => false
-  | .known _ t => t.updates.isEmpty && t.initial == js
+  | .known _ _ _ t => t.updates.isEmpty && t.initial == js
 
 def candidateFor (js : List Nat) : Site → Bool
-  | .candidate _ t .. => t.initial == js
+  | .candidate _ _ _ t .. => t.initial == js
   | _ => false
 
 /-- A list shared with a candidate site does not say which call it belongs
@@ -108,7 +108,7 @@ theorem resolveCall (graph : check g = true) (row : g.lookup i = some r)
   cases s with
   | unknown => contradiction
   | candidate => contradiction
-  | known abi t =>
+  | known _ _ abi t =>
     have same := beq_iff_eq.mp (Bool.and_eq_true_iff.mp eq).2
     have calls := (Bool.and_eq_true_iff.mp (List.all_eq_true.mp graph r (Graph.member row))).2
     obtain ⟨table, edges⟩ := Bool.and_eq_true_iff.mp (List.all_eq_true.mp calls _ mem)

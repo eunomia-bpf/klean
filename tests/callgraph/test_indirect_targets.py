@@ -607,7 +607,7 @@ install:
 
             check(proof)
             # A graph-only site would shift the ordinal of the actual load.
-            call, = re.findall(r"\.candidate \d+ ⟨\[0, 1\], \[\], \[0, 1\]⟩ \w+ \w+", proof)
+            call, = re.findall(r"\.candidate \d+ \d+ \d+ ⟨\[0, 1\], \[\], \[0, 1\]⟩ \w+ \w+", proof)
             check(proof.replace(call, f"{call}, {call}"), "Use.check")
 
             # No static relocation column is needed for an installation.
@@ -630,7 +630,7 @@ install:
                 effects.remove(effect)
                 return re.sub(row, lambda m: m[1] + ", ".join(effects) + "]⟩", code)
 
-            invoke = r"(\[\.candidate \d+ ⟨[^⟩]*⟩ true true\], \[)([^\]]*)\]⟩"
+            invoke = r"(\[\.candidate \d+ \d+ \d+ ⟨[^⟩]*⟩ true true\], \[)([^\]]*)\]⟩"
             for effect in (".result", ".write", ".resource"):
                 with self.subTest(dropped=effect):
                     check(drop(proof, invoke, effect), "checkPart graph")
@@ -645,7 +645,7 @@ entry:
             names = [r["name"] for r in data_root[0]]
             graph_proof = dict(replay.scc.snapshot_modules(*data_root, (obj, image)))["GraphProof"]
             check(graph_proof)
-            root = rf"(\[singletonSite \d+ {names.index('invoke')}\], \[)([^\]]*)\]⟩"
+            root = rf"(\[singletonSite \d+ \d+ \d+ {names.index('invoke')}\], \[)([^\]]*)\]⟩"
             for effect in (".result", ".write", ".resource"):
                 with self.subTest(caller_dropped=effect):
                     check(drop(graph_proof, root, effect), "checkPart graph")
@@ -982,7 +982,7 @@ entry:
             original, code = obj.read_bytes(), replay.read_text()
             with self.subTest("extra ABI-compatible target not backed by any entry"):
                 alt = caller["sites"][1]
-                old = f'.known {alt["abi"]} ⟨{alt["initial"]}, [], {alt["targets"]}⟩'
+                old = f'.known {alt["block"]} {alt["index"]} {alt["abi"]} ⟨{alt["initial"]}, [], {alt["targets"]}⟩'
                 extra = caller["sites"][0]["targets"]
                 forged = old.replace(f', [], {alt["targets"]}⟩', f', [], {extra}⟩')
                 self.assertIn(old, code)
@@ -1085,9 +1085,9 @@ entry:
                 self.assertNotEqual(check().returncode, 0)
             with self.subTest("site has a different signature"):
                 abi = caller["sites"][0]["abi"]
-                site = f'.known {abi} ⟨{caller["sites"][0]["initial"]},'
+                site = f'.known {caller["sites"][0]["block"]} {caller["sites"][0]["index"]} {abi} ⟨{caller["sites"][0]["initial"]},'
                 self.assertIn(site, code)
-                replay.write_text(code.replace(site, site.replace(f".known {abi}", f".known {abi+1}"), 1))
+                replay.write_text(code.replace(site, site.replace(f"{abi} ⟨", f"{abi+1} ⟨"), 1))
                 failed = check()
                 self.assertNotEqual(failed.returncode, 0)
                 proof_line = next(n for n, line in enumerate(code.splitlines(), 1) if "Column.bound (" in line)

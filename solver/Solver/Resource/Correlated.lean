@@ -89,18 +89,18 @@ structure GState where
 
 inductive GStep (t : Tree) (ss : List Split) : GState → GState → Prop where
   /-- A counter action, with the same effect as in the summary machine. -/
-  | act {c c' fl f b a r k ρ} :
-      Step t ⟨c, false, [⟨f, b, a :: r⟩]⟩ ⟨c', fl, [⟨f, b, r⟩]⟩ →
-      GStep t ss ⟨c, false, (⟨f, b, a :: r⟩, ρ) :: k⟩ ⟨c', fl, (⟨f, b, r⟩, ρ) :: k⟩
-  | call {c f b r k g G B ρ ρ₀} : original t ss g = some G → G[0]? = some B →
-      GStep t ss ⟨c, false, (⟨f, b, .call g :: r⟩, ρ) :: k⟩
-        ⟨c, false, (⟨g, 0, B.acts⟩, ρ₀) :: (⟨f, b, r⟩, ρ) :: k⟩
-  | jump {c f b j cond k G B N ρ ρ'} : original t ss f = some G → G[b]? = some B →
+  | act {c c' fl f b a r v v' k ρ} :
+      Step t ⟨c, false, [⟨f, b, a :: r, v⟩]⟩ ⟨c', fl, [⟨f, b, r, v'⟩]⟩ →
+      GStep t ss ⟨c, false, (⟨f, b, a :: r, v⟩, ρ) :: k⟩ ⟨c', fl, (⟨f, b, r, v'⟩, ρ) :: k⟩
+  | call {c f b r v k g G B ρ ρ₀} : original t ss g = some G → G[0]? = some B →
+      GStep t ss ⟨c, false, (⟨f, b, .call g :: r, v⟩, ρ) :: k⟩
+        ⟨c, false, (⟨g, 0, B.acts, none⟩, ρ₀) :: (⟨f, b, r, v⟩, ρ) :: k⟩
+  | jump {c f b v j cond k G B N ρ ρ'} : original t ss f = some G → G[b]? = some B →
       (j, cond) ∈ B.succ → G[j]? = some N → (∀ v, v ∉ B.defs → ρ' v = ρ v) →
       (∀ p, cond = some p → ρ' p.1 = p.2) →
-      GStep t ss ⟨c, false, (⟨f, b, []⟩, ρ) :: k⟩ ⟨c, false, (⟨f, j, N.acts⟩, ρ') :: k⟩
-  | ret {c f b k G B ρ} : original t ss f = some G → G[b]? = some B → B.ret = true →
-      GStep t ss ⟨c, false, (⟨f, b, []⟩, ρ) :: k⟩ ⟨c, false, k⟩
+      GStep t ss ⟨c, false, (⟨f, b, [], v⟩, ρ) :: k⟩ ⟨c, false, (⟨f, j, N.acts, v⟩, ρ') :: k⟩
+  | ret {c f b v k G B ρ} : original t ss f = some G → G[b]? = some B → B.ret = true →
+      GStep t ss ⟨c, false, (⟨f, b, [], v⟩, ρ) :: k⟩ ⟨c, false, k⟩
 
 inductive GSteps (t : Tree) (ss : List Split) : GState → GState → Prop where
   | refl (s) : GSteps t ss s s
@@ -200,6 +200,7 @@ private theorem refines (ok : check t = true) (sp : checkSplits t ss = true) {f 
 private structure Rel (t : Tree) (ss : List Split) (g : Frame × Val) (fr : Frame) : Prop where
   fn : g.1.fn = fr.fn
   rest : g.1.rest = fr.rest
+  mark : g.1.mark = fr.mark
   known : ∃ facts, originOf ss fr.fn fr.block = some (g.1.block, facts) ∧ Holds g.2 facts
   here : ∃ F B', t.lookup fr.fn = some F ∧ F.blocks[fr.block]? = some B'
 
@@ -207,66 +208,76 @@ private inductive Stack (t : Tree) (ss : List Split) : List (Frame × Val) → L
   | nil : Stack t ss [] []
   | cons {g fr gs frs} : Rel t ss g fr → Stack t ss gs frs → Stack t ss (g :: gs) (fr :: frs)
 
+/-- An action of one frame does not read the block index or the callers. -/
+private theorem lift_act {c c' : Nat} {fl : Bool} {f b : Nat} {a : Act} {r : List Act}
+    {v v' : Option Nat} (h : Step t ⟨c, false, [⟨f, b, a :: r, v⟩]⟩ ⟨c', fl, [⟨f, b, r, v'⟩]⟩)
+    (n : Nat) (k : List Frame) :
+    Step t ⟨c, false, ⟨f, n, a :: r, v⟩ :: k⟩ ⟨c', fl, ⟨f, n, r, v'⟩ :: k⟩ := by
+  cases h with
+  | acq => exact .acq
+  | rel le => exact .rel le
+  | relShort short => exact .relShort short
+  | need => exact .need
+  | needZero => exact .needZero
+  | save => exact .save
+  | restore => exact .restore
+  | restoreUnset => exact .restoreUnset
+  | set => exact .set
+
 private theorem simulate (ok : check t = true) (sp : checkSplits t ss = true) {s u : GState}
     (step : GStep t ss s u) {frs : List Frame} (stack : Stack t ss s.stack frs) :
     ∃ frs', Steps t ⟨s.count, s.failed, frs⟩ ⟨u.count, u.failed, frs'⟩ ∧
       Stack t ss u.stack frs' := by
   have one : ∀ {a b : State}, Step t a b → Steps t a b := fun h => .tail (.refl _) h
   cases step with
-  | @act c c' fl f b a r k ρ h =>
+  | @act c c' fl f b a r v v' k ρ h =>
     cases stack with
     | @cons _ fr _ frs rel below =>
-      obtain ⟨hfn, hrest, known, here⟩ := rel
-      obtain ⟨f', n, r'⟩ := fr
-      dsimp only at hfn hrest known here
-      subst hfn hrest
-      refine ⟨⟨f, n, r⟩ :: frs, one ?_, .cons ⟨rfl, rfl, known, here⟩ below⟩
-      cases h with
-      | acq => exact .acq
-      | rel le => exact .rel le
-      | relShort short => exact .relShort short
-      | need => exact .need
-      | needZero => exact .needZero
-  | @call c f b r k g G B ρ ρ₀ hg hB =>
+      obtain ⟨hfn, hrest, hmark, known, here⟩ := rel
+      obtain ⟨f', n, r', v''⟩ := fr
+      dsimp only at hfn hrest hmark known here
+      subst hfn hrest hmark
+      exact ⟨⟨f, n, r, v'⟩ :: frs, one (lift_act h n frs), .cons ⟨rfl, rfl, rfl, known, here⟩ below⟩
+  | @call c f b r v k g G B ρ ρ₀ hg hB =>
     cases stack with
     | @cons _ fr _ frs rel below =>
-      obtain ⟨hfn, hrest, known, here⟩ := rel
-      obtain ⟨f', n, r'⟩ := fr
-      dsimp only at hfn hrest known here
-      subst hfn hrest
+      obtain ⟨hfn, hrest, hmark, known, here⟩ := rel
+      obtain ⟨f', n, r', v'⟩ := fr
+      dsimp only at hfn hrest hmark known here
+      subst hfn hrest hmark
       obtain ⟨F, hF, ref⟩ := refines ok sp hg
       obtain ⟨B', h0, origin, acts⟩ := ref.entry B hB
-      refine ⟨⟨g, 0, B'.acts⟩ :: ⟨f, n, r⟩ :: frs, one (.call hF h0),
-        .cons ⟨rfl, acts.symm, ⟨[], origin, by simp [Holds]⟩, F, B', hF, h0⟩
-          (.cons ⟨rfl, rfl, known, here⟩ below)⟩
-  | @jump c f b j cond k G B N ρ ρ' hg hB mem hN same taken =>
+      refine ⟨⟨g, 0, B'.acts, none⟩ :: ⟨f, n, r, v⟩ :: frs, one (.call hF h0),
+        .cons ⟨rfl, acts.symm, rfl, ⟨[], origin, by simp [Holds]⟩, F, B', hF, h0⟩
+          (.cons ⟨rfl, rfl, rfl, known, here⟩ below)⟩
+  | @jump c f b v j cond k G B N ρ ρ' hg hB mem hN same taken =>
     cases stack with
     | @cons _ fr _ frs rel below =>
-      obtain ⟨hfn, hrest, ⟨facts, origin, holds⟩, F, B', hF, hn⟩ := rel
-      obtain ⟨f', n, r'⟩ := fr
-      dsimp only at hfn hrest origin holds hF hn
-      subst hfn hrest
+      obtain ⟨hfn, hrest, hmark, ⟨facts, origin, holds⟩, F, B', hF, hn⟩ := rel
+      obtain ⟨f', n, r', v'⟩ := fr
+      dsimp only at hfn hrest hmark origin holds hF hn
+      subst hfn hrest hmark
       obtain ⟨F', hF', ref⟩ := refines ok sp hg
       rw [hF] at hF'
       cases hF'
       obtain ⟨m, mm, N', fs, hm, acts, origin', holds'⟩ :=
         (ref.block n b facts B' B hn origin hB).2 j cond N mem hN ρ ρ' holds same taken
-      exact ⟨⟨f, m, N'.acts⟩ :: frs, one (.jump hF hn mm hm),
-        .cons ⟨rfl, acts.symm, ⟨fs, origin', holds'⟩, F, N', hF, hm⟩ below⟩
-  | @ret c f b k G B ρ hg hB hr =>
+      exact ⟨⟨f, m, N'.acts, v⟩ :: frs, one (.jump hF hn mm hm),
+        .cons ⟨rfl, acts.symm, rfl, ⟨fs, origin', holds'⟩, F, N', hF, hm⟩ below⟩
+  | @ret c f b v k G B ρ hg hB hr =>
     cases stack with
     | @cons _ fr _ frs rel below =>
-      obtain ⟨hfn, hrest, ⟨facts, origin, _⟩, F, B', hF, hn⟩ := rel
-      obtain ⟨f', n, r'⟩ := fr
-      dsimp only at hfn hrest origin hF hn
-      subst hfn hrest
+      obtain ⟨hfn, hrest, hmark, ⟨facts, origin, _⟩, F, B', hF, hn⟩ := rel
+      obtain ⟨f', n, r', v'⟩ := fr
+      dsimp only at hfn hrest hmark origin hF hn
+      subst hfn hrest hmark
       obtain ⟨F', hF', ref⟩ := refines ok sp hg
       rw [hF] at hF'
       cases hF'
       exact ⟨frs, one (.ret hF hn ((ref.block n b facts B' B hn origin hB).1 hr)), below⟩
 
 def ginitial (f : Nat) (B : GBlock) (c₀ : Nat) (ρ : Val) : GState :=
-  ⟨c₀, false, [(⟨f, 0, B.acts⟩, ρ)]⟩
+  ⟨c₀, false, [(⟨f, 0, B.acts, none⟩, ρ)]⟩
 
 def GState.view (u : GState) : State := ⟨u.count, u.failed, u.stack.map Prod.fst⟩
 
@@ -283,7 +294,8 @@ theorem sound_correlated (ok : check t = true) (sp : checkSplits t ss = true) {f
       Stack t ss u.stack frs := by
     induction run with
     | refl =>
-      exact ⟨_, .refl _, .cons ⟨rfl, acts.symm, ⟨[], origin, by simp [Holds]⟩, F, B', hf, h0⟩ .nil⟩
+      exact ⟨_, .refl _,
+        .cons ⟨rfl, acts.symm, rfl, ⟨[], origin, by simp [Holds]⟩, F, B', hf, h0⟩ .nil⟩
     | tail _ step ih =>
       obtain ⟨frs, before, stack⟩ := ih
       obtain ⟨frs', after, stack'⟩ := simulate ok sp step stack

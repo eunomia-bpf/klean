@@ -29,8 +29,74 @@ def define(name, body):
 INC, DEC = site("incq"), site("decq")
 
 
+FLAG = -9223372036854775808
+READ = 'call i64 asm "movq %gs:$1, $0", "=r,*m"(ptr elementtype(i64) @__preempt_count)'
+
+
+def write_back(name, source="%saved", mask=9223372036854775807, before="", after="",
+               done="%ok, label %out, label %retry"):
+    """Read, call a function which keeps a unit, and write the read value back."""
+    ptr = "ptr elementtype(i64) @__preempt_count"
+    return define(name, f"""  %saved = {READ}
+{before}  call void @lock(i1 true, i64 0)
+  %first = {READ}
+  %wide = shl i64 {source}, 32
+  %low = ashr exact i64 %wide, 32
+  %value = and i64 %low, {mask}
+  br label %retry
+retry:
+  %old = phi i64 [ %first, %0 ], [ %seen, %retry ]
+  %flags = and i64 %old, {FLAG}
+  %new = or disjoint i64 %flags, %value
+  %pair = call {{ i8, i64 }} asm "cmpxchgq $3, %gs:$2", "={{@ccz}},={{ax}},=*m,r,1,*m,~{{memory}}"({ptr}, i64 %new, i64 %old, {ptr})
+  %seen = extractvalue {{ i8, i64 }} %pair, 1
+  %zf = extractvalue {{ i8, i64 }} %pair, 0
+  %ok = trunc nuw i8 %zf to i1
+  call void @llvm.assume(i1 %ok)
+{after}  br i1 {done}
+out:
+  ret void
+""")
+
+
+def reset(name, new, done="%ok, label %out, label %retry", before=""):
+    """Replace the counter bits of whatever value the exchange finds."""
+    ptr = "ptr elementtype(i64) @__preempt_count"
+    return define(name, f"""{before}  %first = {READ}
+  br label %retry
+retry:
+  %old = phi i64 [ %first, %0 ], [ %seen, %retry ]
+  %flags = and i64 %old, {FLAG}
+  %other = or disjoint i64 %flags, 2
+  %pair = call {{ i8, i64 }} asm "cmpxchgq $3, %gs:$2", "={{@ccz}},={{ax}},=*m,r,1,*m,~{{memory}}"({ptr}, i64 {new}, i64 %old, {ptr})
+  %seen = extractvalue {{ i8, i64 }} %pair, 1
+  %zf = extractvalue {{ i8, i64 }} %pair, 0
+  %ok = trunc nuw i8 %zf to i1
+  br i1 {done}
+out:
+  ret void
+""")
+
+
 def call(name):
     return f"  call void @{name}(i1 true, i64 0)\n"
+
+
+def raw_exchange(name, template, new, done="%ok, label %out, label %retry"):
+    """A cmpxchg retry block with a caller-chosen template and new value."""
+    ptr = "ptr elementtype(i64) @__preempt_count"
+    return define(name, f"""  %first = {READ}
+  br label %retry
+retry:
+  %old = phi i64 [ %first, %0 ], [ %seen, %retry ]
+  %pair = call {{ i8, i64 }} asm "{template}", "={{@ccz}},={{ax}},=*m,r,1,*m,~{{memory}}"({ptr}, i64 {new}, i64 %old, {ptr})
+  %seen = extractvalue {{ i8, i64 }} %pair, 1
+  %zf = extractvalue {{ i8, i64 }} %pair, 0
+  %ok = trunc nuw i8 %zf to i1
+  br i1 {done}
+out:
+  ret void
+""")
 
 
 def flag_site(op, value):
@@ -93,6 +159,25 @@ UNITS = {
                        "  %b = load volatile i64, ptr addrspace(256) @__preempt_count\n")
             + straight("other", "  store i64 0, ptr @__preempt_count.copy\n",
                        '  store i64 0, ptr @"__preempt_count copy"\n'),
+    # Only a value read earlier in the same invocation restores the counter.
+    "f.ll": write_back("restores") + straight("restoring", call("restores"), call("unlock"))
+            + write_back("argument", source="%v")
+            + write_back("elsewhere", source="%g",
+                         before="  %g = load i64, ptr @stash\n")
+            + write_back("keeps_flags", mask=-1)
+            # Leaving on failure keeps the unit, so both net changes remain.
+            + write_back("on_failure", done="%ok, label %retry, label %out")
+            + write_back("later", after="  call void @lock(i1 true, i64 0)\n")
+            + write_back("unchecked", done="%c, label %out, label %retry"),
+    # An exchange may write a constant next to the flag bits.
+    "g.ll": reset("to_two", "%other") + reset("to_zero", "%flags")
+            + straight("after_reset", call("to_two"), DEC)
+            + straight("too_far", call("to_zero"), DEC)
+            + reset("kept", "%other", before=INC)
+            + reset("unknown", "%v")
+            # The failure edge writes nothing.
+            + reset("one_try", "%other", done="%ok, label %out, label %quit\nquit:\n  ret void\n"
+                    "dead:\n  br i1 %c, label %out, label %retry"),
     # The same flag guards the acquisition and the release.
     "e.ll": define("guarded", "  br i1 %c, label %take, label %mid\ntake:\n" + INC
                    + "  br label %mid\nmid:\n  br i1 %c, label %drop, label %out\ndrop:\n"
@@ -187,10 +272,17 @@ class ResourceTest(unittest.TestCase):
                                   cwd=ROOT, text=True, capture_output=True)
 
     def test_replay(self):
-        code, report = self.run_tool("--root", "nested")
+        code, report = self.run_tool("--root", "nested", "--flag-mask", "0x8000000000000000")
         self.assertEqual(code, 0)
         self.assertTrue(report["stats"]["replayed"])
-        found = {f["name"]: (f["req"], f["peak"], f["deltas"]) for f in report["functions"]}
+        found = {f["name"]: (f["req"], f["peak"], f["deltas"]) for f in report["functions"]
+                 if f["unit"] != "g.ll"}
+        fixed = {f["name"]: (f["req"], f["peak"], f["deltas"], f["consts"])
+                 for f in report["functions"] if f["unit"] == "g.ll"}
+        self.assertEqual(fixed, {
+            "to_two": (0, 2, [], [2]), "to_zero": (0, 0, [], [0]),
+            "after_reset": (0, 2, [], [1]), "kept": (0, 2, [], [2]),
+            "one_try": (0, 2, [0], [2])})
         # Both linked candidates keep their own summary.
         self.assertEqual(sorted(f["peak"] for f in report["functions"] if f["name"] == "either"), [0, 1])
         del found["either"]
@@ -202,7 +294,9 @@ class ResourceTest(unittest.TestCase):
             "reads": (0, 0, [0]), "other": (0, 0, [0]),
             "handler_fn": (0, 1, [0]), "nonhandler_fn": (0, 1, [1]),
             "via_indirect": (0, 0, [0]), "via_undefined": (0, 0, [0]),
-            "via_asm": (0, 0, [0]), "namesake": (0, 0, [0])})
+            "via_asm": (0, 0, [0]), "namesake": (0, 0, [0]),
+            # The unit kept by `lock` is gone again.
+            "restores": (0, 1, [0]), "restoring": (1, 1, [-1]), "on_failure": (0, 1, [0, 1])})
         self.assertEqual(sorted(f["name"] for f in report["functions"] if f["split"]),
                          ["guarded", "looped"])
         self.assertEqual(
@@ -210,16 +304,16 @@ class ResourceTest(unittest.TestCase):
             {"deeper": (0, [0]), "over": (0, [0])})
         # Handler-eligible: entry requirement 0 and no nonzero net change.
         # nested, guarded, usesguarded, looped, weighted, again, reads, other,
-        # handler_fn, and both either summaries qualify; lock, refreshed and
-        # nonhandler_fn do not. Among the qualifying, those resting on assumed
-        # callees are the via_* and namesake functions.
-        self.assertEqual(report["stats"]["interrupt_handlers"], 14)
+        # handler_fn, restores, and both either summaries qualify; lock, refreshed
+        # and nonhandler_fn do not. Among the qualifying, those resting on assumed
+        # callees are restores, the via_* and namesake functions.
+        self.assertEqual(report["stats"]["interrupt_handlers"], 15)
         self.assertEqual(report["stats"]["interrupt_handlers_without_assumed_callees"], 10)
         self.assertEqual(report["stats"]["unsummarized"], {
-            "unmodeled counter update": 14, "callee without summary": 3, "unbounded height": 2,
-            "no fixed point": 1})
+            "unmodeled counter update": 20, "callee without summary": 3, "unbounded height": 2,
+            "no fixed point": 1, "release below a constant": 1})
         # Root-cause blockers, largest blast radius first. `opaque` leaves
-        # `above` behind and `quoted` leaves `indirectly`; the other 12
+        # `above` behind and `quoted` leaves `indirectly`; the other
         # root failures have no defined caller reaching them. Inference
         # failures (`grows`, `deeper`) are not blockers.
         self.assertEqual(report["stats"]["unsummarized_blockers"], [
@@ -227,7 +321,11 @@ class ResourceTest(unittest.TestCase):
             {"unit": "d.ll", "name": "quoted", "reason": "unmodeled counter update", "affected": 1},
             *[{"unit": "d.ll", "name": n, "reason": "unmodeled counter update", "affected": 0}
               for n in ("escaped", "escapes", "fills", "immediate", "named", "offset",
-                        "rmw", "segment", "shifted", "spelled", "stores", "swaps")]])
+                        "rmw", "segment", "shifted", "spelled", "stores", "swaps")],
+            # Constant writes that stay rejected.
+            *[{"unit": u, "name": n, "reason": "unmodeled counter update", "affected": 0}
+              for u, n in (("f.ll", "argument"), ("f.ll", "elsewhere"), ("f.ll", "keeps_flags"),
+                           ("f.ll", "later"), ("f.ll", "unchecked"), ("g.ll", "unknown"))]])
         # Per-kind premises: via_indirect/via_undefined/via_asm and their caller.
         by_name = {f["name"]: f for f in report["functions"]}
         self.assertEqual(by_name["via_indirect"]["assumptions"], ["indirect"])
@@ -237,17 +335,17 @@ class ResourceTest(unittest.TestCase):
         self.assertEqual(by_name["twice"]["assumptions"], [])
         self.assertEqual(by_name["namesake"]["assumptions"], ["assembly"])
         self.assertEqual(report["stats"]["assumed_callees_by_kind"],
-                         {"assembly": 2, "indirect": 1, "undefined": 1})
-        # The via_* and namesake functions carry no counter action, so none is active.
-        self.assertEqual(report["stats"]["active_assumed_callees_by_kind"], {})
-        self.assertEqual(report["stats"]["largest_assumed_premise"], ["assembly", 2])
+                         {"assembly": 2, "indirect": 1, "undefined": 4})
+        # Of the assumed callees, only the three save/restore fixtures count.
+        self.assertEqual(report["stats"]["active_assumed_callees_by_kind"], {"undefined": 3})
+        self.assertEqual(report["stats"]["largest_assumed_premise"], ["undefined", 4])
         # The replay lists exactly the keys that require nothing and net zero.
         listed = self.listed_handlers()
         keys = {f["key"]: f["name"] for f in report["functions"]}
         self.assertEqual({keys[k] for k in listed if k in keys},
                          {"nested", "guarded", "usesguarded", "looped", "weighted", "again",
                           "reads", "other", "namesake", "handler_fn",
-                          "via_indirect", "via_undefined", "via_asm", "either"})
+                          "via_indirect", "via_undefined", "via_asm", "either", "restores"})
         # Lean rejects a list which names a function with a net change.
         lock = next(k for k, name in keys.items() if name == "lock")
         forged = re.sub(r"(def handlers0 : List Nat := \[)", rf"\g<1>{lock}, ", self.source)
@@ -331,6 +429,40 @@ class ResourceTest(unittest.TestCase):
         found = {f["name"]: (f["req"], f["peak"], f["deltas"]) for f in report["functions"]}
         self.assertEqual(found, {"lock": (0, 1, [1]), "flag_set": (0, 0, [0])})
         self.assertEqual(report["stats"]["flag_mask"], 9223372036854775808)
+
+    def test_cmpxchg_recognition(self):
+        # An unrecognized cmpxchg before a recognized one in the same block
+        # must not be silently skipped: the function gets no summary.
+        ptr = "ptr elementtype(i64) @__preempt_count"
+        bad_first = define("bad_first", f"""  %first = {READ}
+  %pair0 = call {{ i8, i64 }} asm "cmpxchgq $3, %gs:$2", "={{@ccz}},={{ax}},=*m,r,1,*m,~{{memory}}"({ptr}, i64 7, i64 %first, {ptr})
+  br label %retry
+retry:
+  %old = phi i64 [ %first, %0 ], [ %seen, %retry ]
+  %pair = call {{ i8, i64 }} asm "cmpxchgq $3, %gs:$2", "={{@ccz}},={{ax}},=*m,r,1,*m,~{{memory}}"({ptr}, i64 2, i64 %old, {ptr})
+  %seen = extractvalue {{ i8, i64 }} %pair, 1
+  %zf = extractvalue {{ i8, i64 }} %pair, 0
+  %ok = trunc nuw i8 %zf to i1
+  br i1 %ok, label %out, label %retry
+out:
+  ret void
+""")
+        units = {"x.ll": bad_first
+                 + raw_exchange("swapped", "cmpxchgq $2, %gs:$3", 2)
+                 + raw_exchange("narrow", "cmpxchgl $3, %gs:$2", 2)
+                 # Pack flag bit 63 set: still a counter constant of 2.
+                 + raw_exchange("flagged", "cmpxchgq $3, %gs:$2",
+                                -9223372036854775806)}
+        code, report = self.run_tool("--propose-only", units=units)
+        self.assertEqual(code, 0)
+        found = {f["name"]: f for f in report["functions"]}
+        self.assertEqual(found["flagged"]["consts"], [2])
+        # Rejected functions leave the summary list; their root cause is a
+        # blocker in the statistics instead.
+        self.assertTrue({b["name"] for b in report["stats"]["unsummarized_blockers"]}
+                        >= {"bad_first", "swapped", "narrow"})
+        self.assertFalse({"bad_first", "swapped", "narrow"} & set(found))
+        self.assertEqual(report["stats"]["unsummarized"], {"unmodeled counter update": 3})
 
     def test_flag_masks_validation(self):
         with tempfile.TemporaryDirectory() as tmp:

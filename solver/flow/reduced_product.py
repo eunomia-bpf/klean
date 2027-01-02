@@ -424,6 +424,25 @@ def successors(term):
     return [l.lstrip("%") for l in names + [l for _, l in term.get("cases", [])]]
 
 
+def switch_successors(term, env):
+    """Mirror Reduced.switchTargets, including the emitted narrowing of a
+    narrow register selector."""
+    s = read(env, term["v"], 64)
+    bits = int(term["ty"][1:])
+    if s is not None and bits < 64 and term["v"].startswith("%"):
+        s = s.truncate(64, bits, {})
+    if s is None or s.hi is None:
+        return successors(term)
+    mask = (1 << 64) - 1
+    listed = [(c & mask, l.lstrip("%")) for c, l in term["cases"]]
+    labels = [l for c, l in listed if s.lo <= c <= s.hi]
+    values = {c for c, _ in listed}
+    if (s.hi - s.lo < len(listed) and
+            all(x in values for x in range(s.lo, s.hi + 1))):
+        return labels
+    return [term["default"].lstrip("%")] + labels
+
+
 def signed_guard(s, width, cut, below):
     """Intersect in each sign half before joining in unsigned order."""
     sign = 1 << (width - 1)
@@ -535,8 +554,10 @@ def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None, st
             return None
         name = ins.get("result")
         value = None
-        if ins["op"] == "extractvalue" and "idx" in ins:
-            if pair and ins["v"] == pair[0] and ins["idx"] in (0, 1):
+        if ins["op"] == "extractvalue":
+            # Member-form extracts (no `idx`) lower to Instr.extractvalue,
+            # which keeps the pair source; only idx-form extracts project it.
+            if pair and "idx" in ins and ins["v"] == pair[0] and ins["idx"] in (0, 1):
                 value = Span(0, (1 << pair[1]) - 1 if ins["idx"] == 0 else 1)
         else:
             pair = None
@@ -561,13 +582,24 @@ def transfer(body, pred, slot, snapshot, calls, *, check=False, returns=None, st
     if returns is not None and term["op"] == "ret":
         width, values = returns
         values.append(read(env, term["v"], width) if term["v"] else Span(0, 0))
-    edges = [(l, env) for l in successors(term)]
+    targets = switch_successors(term, env) if term["op"] == "switch" else successors(term)
+    edges = [(l, env) for l in targets]
+    taken = feasible(term, read(env, selector, 1)) if term["op"] == "cbr" else None
     if term["op"] == "cbr" and len(body) > 1:
         bounds = guard_bounds(body[-2], selector, env)
         if bounds:
             reg, yes, no = bounds
             edges = [(edges[0][0], {**env, reg: yes}), (edges[1][0], {**env, reg: no})]
+    if taken is not None:
+        edges = [edge for edge in edges if edge[0] == taken][:1]
     return edges
+
+
+def feasible(term, span):
+    """The only successor a singleton selector can reach, as in Reduced.exitOK."""
+    if span is None or span.lo != span.hi:
+        return None
+    return (term["t"] if span.lo else term["f"]).lstrip("%")
 
 
 def live_inputs(blocks, *, stores=False):
@@ -690,7 +722,7 @@ def infer(fn, calls=None, results=None, *, selectors=True, stores=False, paramet
         for key in cuts:
             for dest, env in visit(key):
                 image[dest] = join(image[dest], env) if dest in image else env
-        if any(join(cuts[k], v) != cuts[k] for k, v in image.items()):
+        if any(k not in cuts or join(cuts[k], v) != cuts[k] for k, v in image.items()):
             return None
         if image == cuts or iteration == len(blocks):
             break

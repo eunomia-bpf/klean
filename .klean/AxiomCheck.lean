@@ -12,7 +12,6 @@ import Solver.Certificate.InductiveBound
 import Solver.Certificate.LinkedPort
 import Solver.EndToEnd.TranslatedPort
 import Solver.Certificate.LinkedRead
-import Solver.Certificate.LinkedArrayPartial
 import Solver.Certificate.LinkedFrame
 import Solver.Certificate.LinkedCopy
 import Solver.Certificate.LinkedStack
@@ -49,10 +48,10 @@ import Solver.EndToEnd.LinkedRange
 import Solver.EndToEnd.LinkedWrites
 import Solver.Flow
 import Solver.Flow.SSA
-import Solver.EndToEnd.Instruction
 import Solver.EndToEnd.LinkedInline
 import Solver.Certificate.TestByte
 import Solver.Certificate.LockCmpxchg
+import Solver.Isa.LockedAtomic
 import Solver.Flow.ReadOnly
 import Solver.EndToEnd.AsmReadOnly
 import Solver.Flow.StepBound
@@ -115,10 +114,11 @@ import Solver.Isa.Counter
 import Solver.Isa.MsrStatus
 import Solver.Isa.Debug
 import Solver.Isa.FaultMove
+import Solver.Isa.FaultUpdate
 import Solver.Isa.RepeatStore
 import Solver.Isa.Jit.Elf
 import Solver.Binary.LinkedCfg
-import Solver.EndToEnd.LinkedBlock
+import Solver.Certificate.LinkedBlock
 import Solver.EndToEnd.LinkedExit
 import Solver.EndToEnd.SerialTrace
 import Solver.Machine.Device.PolledReplay
@@ -265,6 +265,12 @@ run_meta do
     ``Solver.Isa.FaultMove.success,
     ``Solver.Isa.FaultMove.denied,
     ``Solver.Isa.FaultMove.precise,
+    ``Solver.Isa.FaultMove.refused,
+    ``Solver.Isa.FaultUpdate.Update.checked,
+    ``Solver.Isa.FaultUpdate.simulation,
+    ``Solver.Isa.FaultUpdate.success,
+    ``Solver.Isa.FaultUpdate.precise,
+    ``Solver.Isa.FaultUpdate.effect,
     ``Solver.Isa.FaultMove.resume,
     ``Solver.Isa.FaultMove.effect,
     ``Klean.Flow.balanceStepK_release_sound,
@@ -311,6 +317,14 @@ run_meta do
     ``Solver.EndToEnd.LinkedWrite.bindCuts,
     ``Solver.EndToEnd.LinkedWrite.bindText,
     ``Solver.EndToEnd.LinkedWrite.linked,
+    ``Solver.EndToEnd.UserSegment.opAt_decode,
+    ``Solver.EndToEnd.UserSegment.run_one,
+    ``Solver.EndToEnd.UserSegment.pushes,
+    ``Solver.EndToEnd.UserSegment.pops,
+    ``Solver.EndToEnd.FullWrite.Handler.restores,
+    ``Solver.EndToEnd.FullWrite.Handler.loaded,
+    ``Solver.EndToEnd.FullWrite.Handled.ready,
+    ``Solver.EndToEnd.FullWrite.Handled.iff_ready,
     -- These three re-exports are defined outside the audited modules.
     ``Solver.EndToEnd.LinkedBlock.mirror_fetch,
     ``Solver.EndToEnd.LinkedBlock.fetched,
@@ -453,6 +467,10 @@ run_meta do
     ``Solver.Certificate.LockCmpxchg.sub_zero,
     ``Solver.Certificate.LockCmpxchg.result,
     ``Solver.Certificate.LockCmpxchg.replay,
+    ``Solver.Isa.LockedAtomic.atomic,
+    ``Solver.Isa.LockedAtomic.realizable,
+    ``Solver.Isa.LockedAtomic.step_mem,
+    ``Solver.Isa.LockedAtomic.receipt,
     ``Solver.Isa.ReadTemplate.frame,
     ``Solver.Isa.ReadTemplate.witness_encodes,
     ``Solver.Isa.ReadTemplate.EncodesList_witness,
@@ -1395,6 +1413,8 @@ run_meta do
     ``Solver.Machine.Memory.Lock.satisfied,
     ``Klean.Llvm.Poison.binary,
     ``Klean.Llvm.Poison.scalarOp,
+    ``Klean.Llvm.compareInt_signed_of_sameSign,
+    ``Klean.Llvm.Poison.sameSign_below_icmp,
     ``Klean.Llvm.Poison.apply_below,
     ``Klean.Llvm.Poison.run_below,
     ``Klean.Llvm.Poison.result_independent,
@@ -1435,6 +1455,7 @@ run_meta do
     ``Klean.Llvm.Reduced.test_sound,
     ``Klean.Llvm.Reduced.preserve,
     ``Klean.Llvm.Reduced.represented,
+    ``Klean.Llvm.Reduced.switchTargets_sound,
     ``Klean.Llvm.Reduced.verified,
     ``Klean.Llvm.Reduced.verifiedStores,
     ``Klean.Llvm.Reduced.exactDivOK_sound,
@@ -1644,7 +1665,11 @@ run_meta do
   let cs := [``Klean.Llvm.Symbolic.Closed.walkState_sound,
     ``Klean.Llvm.Symbolic.Reader.Fields.verified,
     ``Solver.CallGraph.ObjectFrame.fieldPath,
-    ``Solver.CallGraph.ObjectFrame.fieldCall]
+    ``Klean.Llvm.Symbolic.Reader.Fields.written,
+    ``Klean.Llvm.Symbolic.Reader.Fields.entry,
+    ``Solver.CallGraph.ObjectFrame.fieldCallWith,
+    ``Solver.CallGraph.ObjectFrame.fieldCall,
+    ``Solver.CallGraph.ObjectFrame.closeWhole]
   let bad := Klean.badAxiomsOf (← getEnv) cs
   if !bad.isEmpty then panic! s!"bad axioms: {bad}"
   IO.println s!"AxiomGate ok ({cs.length} private field statements)"
@@ -1780,6 +1805,18 @@ run_meta do
     ``Solver.Certificate.Translation.Symbolic.arithmeticShift,
     ``Solver.Certificate.Translation.Symbolic.offsetBV,
     ``Solver.Certificate.Translation.Symbolic.reduceOffset,
+    ``Solver.Certificate.Translation.SSA.validFor,
+    ``Solver.Certificate.Translation.transfer_observed,
+    ``Solver.Certificate.Translation.Symbolic.lowProduct,
+    ``Solver.Certificate.Translation.Symbolic.guarded_sound,
+    ``Solver.Certificate.Translation.Symbolic.pointerWord,
+    ``Solver.Certificate.Translation.Symbolic.observed_return,
+    ``Solver.Certificate.Translation.Symbolic.Load.deterministic,
+    ``Solver.Certificate.Translation.Symbolic.Load.request_eq,
+    ``Solver.Certificate.Translation.Symbolic.Load.readReturn_sound,
+    ``Solver.Certificate.Translation.Symbolic.Load.sound,
+    ``Solver.Certificate.Translation.Symbolic.Spill.frame_prefix,
+    ``Solver.Certificate.Translation.Symbolic.Spill.sound,
     ``Solver.Certificate.Translation.Symbolic.sound,
     ``Solver.Certificate.Translation.transfer_return_contract,
     ``Solver.Certificate.Translation.transfer_readonly,

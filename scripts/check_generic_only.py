@@ -2,7 +2,9 @@
 """Enforce DECISIONS.md architectural boundaries in CI."""
 
 from pathlib import Path
+import json
 import re
+import subprocess
 import sys
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -394,6 +396,107 @@ def check_no_new_regex():
                         "pyelftools, capstone, structured JSON/ASTs) and "
                         "ratchet legacy files down to 0")
 
+
+
+# Imported dependency proof-policy closure (issue #1301).  `edsl` is a Lake
+# package now, not repository source, so the scan above would miss forbidden
+# constructs in transitive EDSL imports.  Resolve the pinned checkout from
+# lake-manifest.json, walk the EDSL.* import closure from the repository
+# entry points, and run the same comment-aware proof-policy scan over every
+# imported module.  Unimported upstream files (tests, corpus, fixtures)
+# are deliberately out of scope.
+_EDSL_PACKAGE = "edsl"
+_EDSL_SEED_ROOTS = ("solver", "extractor", "EnvSpec", "Klean", ".klean")
+_IMPORT_RE = re.compile(r"\bimport\s+(?:all\s+)?([A-Za-z_][\w.]*)")
+
+
+def _edsl_package_record(manifest):
+    for pkg in manifest.get("packages", []):
+        if pkg.get("name") == _EDSL_PACKAGE:
+            return pkg
+    return None
+
+
+def _git_head(repo):
+    """Return the checked-out commit of `repo`, or None if it has no .git."""
+    if not (repo / ".git").exists():
+        return None
+    try:
+        out = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True, text=True, check=True)
+        return out.stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+def _imported_modules(lines):
+    code = "\n".join(c for _, c in lean_code_lines(lines))
+    return [m.group(1) for m in _IMPORT_RE.finditer(code)]
+
+
+def edsl_closure_errors(root=ROOT):
+    """Scan the pinned `edsl` EDSL.* import closure for proof-policy violations."""
+    errors = []
+    manifest_path = root / "lake-manifest.json"
+    if not manifest_path.exists():
+        return [f"missing lake-manifest.json at {manifest_path}"]
+    try:
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        return [f"unreadable lake-manifest.json: {exc}"]
+    record = _edsl_package_record(manifest)
+    if record is None:
+        return ["lake-manifest.json has no edsl package pin"]
+    packages_dir = root / manifest.get("packagesDir", ".lake/packages")
+    package_dir = packages_dir / _EDSL_PACKAGE
+    if not package_dir.is_dir():
+        return [f"missing EDSL source directory {package_dir}"]
+    pinned = record.get("rev")
+    head = _git_head(package_dir)
+    if pinned and head is not None and head != pinned:
+        errors.append(
+            f"edsl pin mismatch: lake-manifest.json pins {pinned}, "
+            f"checkout is at {head}")
+
+    seeds = set()
+    for top in _EDSL_SEED_ROOTS:
+        base = root / top
+        if not base.exists():
+            continue
+        for lean_file in sorted(base.rglob("*.lean")):
+            seeds.update(m for m in _imported_modules(
+                lean_file.read_text(encoding="utf-8").splitlines())
+                if m.startswith("EDSL"))
+    visited = set()
+    stack = sorted(seeds)
+    while stack:
+        module = stack.pop()
+        if module in visited:
+            continue
+        visited.add(module)
+        source = package_dir / (module.replace(".", "/") + ".lean")
+        if not source.is_file():
+            rel = source.relative_to(package_dir).as_posix()
+            errors.append(f"missing EDSL source for import {module}: {rel}")
+            continue
+        source_lines = source.read_text(encoding="utf-8").splitlines()
+        rel = source.relative_to(package_dir).as_posix()
+        for lineno, code in lean_code_lines(source_lines):
+            if bad_kw.search(code):
+                errors.append(
+                    f"forbidden Lean construct in EDSL closure {rel}:{lineno}: "
+                    f"{source_lines[lineno - 1].strip()}")
+        for lineno, keyword in find_decl_keywords(source_lines):
+            errors.append(
+                f"forbidden Lean construct in EDSL closure {rel}:{lineno}: "
+                f"{source_lines[lineno - 1].strip()}")
+        stack.extend(m for m in _imported_modules(source_lines)
+                     if m.startswith("EDSL") and m not in visited)
+    return errors
+
+
+ERRORS.extend(edsl_closure_errors())
 
 check_no_new_regex()
 

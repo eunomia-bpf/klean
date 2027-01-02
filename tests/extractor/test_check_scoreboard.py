@@ -953,6 +953,51 @@ class ConsolidationAudit(unittest.TestCase):
         errors = cs.check_consolidation_audit(self.path, pin=self.pin[:8])
         self.assertTrue(any("no #1015 audit table" in e for e in errors), errors)
 
+    def test_non_delimiter_separator_fails(self):
+        # #1935: a prose line merely containing `---` after the audit
+        # header is not a Markdown separator row.
+        self.write(self.pin, rows=self.measured_rows())
+        lines = self.path.read_text(encoding="utf-8").splitlines(keepends=True)
+        for i, line in enumerate(lines):
+            if line.startswith("| Scope at "):
+                lines[i + 1] = "| --- this is not a table delimiter ---\n"
+                break
+        self.path.write_text("".join(lines), encoding="utf-8")
+        errors = cs.check_consolidation_audit(self.path, pin=self.pin[:8],
+                                              base=self.base[:8])
+        self.assertTrue(any("separator row" in e for e in errors), errors)
+
+    def test_decoy_subtotal_above_table_does_not_mask_stale(self):
+        # #1939: a correctly-valued subtotal sentence above the table
+        # must not hide a stale host count under the table.
+        subtotal = self.measured_subtotal(self.pin)
+        self.write(self.pin, rows=self.measured_rows(),
+                   subtotal=(subtotal[0], subtotal[1], subtotal[2] + 1))
+        decoy = (f"The audit follows {subtotal[0]} relocated sources "
+                 f"({subtotal[1]:,} lines) into hosts now containing "
+                 f"{subtotal[2]:,} lines.\n\n")
+        text = self.path.read_text(encoding="utf-8")
+        self.path.write_text(decoy + text, encoding="utf-8")
+        errors = cs.check_consolidation_audit(self.path, pin=self.pin[:8],
+                                              base=self.base[:8])
+        self.assertTrue(any("relocation subtotal" in e
+                            and "host lines" in e
+                            and f": {subtotal[2]:,}" in e for e in errors),
+                        errors)
+
+    def test_renamed_header_fails_require_ledger(self):
+        # #1923: renaming `Scope at` to `Scope as of` must reach the
+        # audit through check_scoreboard(require_ledger=True), not be
+        # skipped because _parse_audit_table found no header.
+        self.write(self.pin, rows=self.measured_rows())
+        text = self.path.read_text(encoding="utf-8").replace(
+            "| Scope at ", "| Scope as of ", 1)
+        self.path.write_text(text, encoding="utf-8")
+        report = cs.check_scoreboard(self.path, require_ledger=True)
+        self.assertFalse(report["ok"], report)
+        self.assertTrue(any("no #1015 audit table" in e
+                            for e in report["errors"]), report["errors"])
+
 
 class RequireLedgerCanonical(unittest.TestCase):
     """End-to-end require_ledger on a canonical-layout fixture tree."""

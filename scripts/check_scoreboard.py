@@ -143,6 +143,17 @@ AUDIT_HEADER_RE = re.compile(
     r"^\|\s*Scope at `([0-9a-f]{7,12})`\s*\|\s*Files\s*\|\s*Physical lines"
     r"\s*\|\s*Delta\s*\|\s*Reduction\s*\|$")
 AUDIT_DELTA_RE = re.compile(r"^(?:([+−-])|(\+))?(\d[\d,]*)$")
+# Loose recogniser for an attempted #1015 audit table header (any
+# `Scope ...` label), used only to decide whether the strict audit
+# is owed at all: a renamed `Scope at` header must reach the audit
+# and fail there, not skip it by failing to parse.
+AUDIT_HEADER_ATTEMPT_RE = re.compile(
+    r"^\|\s*Scope\b.*\|\s*Files\s*\|\s*Physical lines\s*\|"
+    r"\s*Delta\s*\|\s*Reduction\s*\|$", re.IGNORECASE)
+# A Markdown separator row for the five-column #1015 audit table:
+# exactly five `---`/`---:`/`---` cells, nothing else on the line.
+AUDIT_SEPARATOR_RE = re.compile(
+    r"^\|\s*:?-+:?\s*(?:\|\s*:?-+:?\s*){4}\|$")
 # (label, key in check_consolidation_loc.compare, has_reduction)
 AUDIT_SCOPES = (
     ("Direct EndToEnd/*.lean", "end_to_end", True),
@@ -769,7 +780,7 @@ def _audit_pair(cell, what, lineno):
         return f"line {lineno}: audit {what} cell {cell!r}: {exc}"
 
 
-def _parse_relocation_subtotal(text):
+def _parse_relocation_subtotal(text, after_lineno=None, before_lineno=None):
     """Return ``(lineno, count, source_loc, host_loc)`` for the prose
     relocation subtotal, or None when it is absent.
 
@@ -779,9 +790,14 @@ def _parse_relocation_subtotal(text):
     subtotal returns None; a present one is parsed from prose
     outside fenced code only, so a quoted example cannot hide a
     stale figure. The reported line is the prose line carrying
-    ``follows``.
+    ``follows``. When ``after_lineno``/``before_lineno`` bound a
+    line range, only prose strictly inside it is searched, so a
+    correctly-valued sentence elsewhere cannot mask a stale
+    subtotal under the table.
     """
-    lines = list(prose_lines(text))
+    lines = [(no, line) for no, line in prose_lines(text)
+             if (after_lineno is None or no > after_lineno)
+             and (before_lineno is None or no < before_lineno)]
     match = RELOCATION_SUBTOTAL_RE.search("\n".join(line for _no, line in lines))
     if not match:
         return None
@@ -805,9 +821,11 @@ def _parse_audit_table(text):
         header = AUDIT_HEADER_RE.match(line)
         if not header:
             continue
-        if i + 1 >= len(lines) or "---" not in lines[i + 1][1]:
+        if i + 1 >= len(lines) or not AUDIT_SEPARATOR_RE.match(lines[i + 1][1]):
             return (header.group(1), [(
-                lineno, "header", "missing separator row",
+                lineno, "header",
+                f"line {lineno}: #1015 audit table header is not followed "
+                "by a valid five-column Markdown separator row",
                 None, None, None)])
         rows = []
         j = i + 2
@@ -879,6 +897,12 @@ def check_consolidation_audit(path, text=None, pin=None, base=None):
                 "| Files | Physical lines | Delta | Reduction |`): the "
                 "canonical ledger must publish the audit table"]
     table_pin, rows = parsed
+    for row in rows:
+        if row[1] == "header":
+            # Bad separator: rows after it cannot be trusted as parsed.
+            return [row[2] if isinstance(row[2], str)
+                    else f"line {row[0]}: #1015 audit table separator "
+                         "row is invalid"]
     if table_pin != pin:
         return [f"{path}: #1015 audit table is measured at `{table_pin}` "
                 f"but the consolidation revision is `{pin}`"]
@@ -898,9 +922,7 @@ def check_consolidation_audit(path, text=None, pin=None, base=None):
                           f"{label!r} rows (lines {lines}): each scope "
                           "must appear exactly once")
     for row in rows:
-        # The missing-separator pseudo-row is reported by the
-        # parse-error loop below, not as an unrecognized scope.
-        if row[1] != "header" and row[1] not in recognized:
+        if row[1] not in recognized:
             errors.append(f"{path} line {row[0]}: #1015 audit table has "
                           f"unrecognized scope {row[1]!r}: the table must "
                           "contain exactly the scopes declared in "
@@ -962,7 +984,15 @@ def check_consolidation_audit(path, text=None, pin=None, base=None):
                           "annotation and the measured 100% reduction, "
                           f"got {row[5]!r} / measured "
                           f"{want['reduction_pct']}%")
-    subtotal = _parse_relocation_subtotal(text)
+    # The subtotal is the sentence under the audit table, before the
+    # next heading: a correctly-valued statement elsewhere must not
+    # mask a stale one in its place.
+    table_end = max(r[0] for r in rows) if rows else None
+    next_heading = next((no for no, line in prose_lines(text)
+                         if table_end is not None and no > table_end
+                         and line.startswith("#")), None)
+    subtotal = _parse_relocation_subtotal(
+        text, after_lineno=table_end, before_lineno=next_heading)
     if subtotal is None:
         errors.append(f"{path}: #1015 audit prose is missing the "
                       "relocation subtotal (`follows N relocated sources "
@@ -1086,7 +1116,12 @@ def check_scoreboard(path, check_git_flag=False, require_git_ok=False,
             # testing the declaration checks alone.
             declarations = find_consolidation_declarations(text)
             if len({sha for _form, sha, _lineno in declarations}) == 1 \
-                    and _parse_audit_table(text) is not None:
+                    and (any(AUDIT_HEADER_ATTEMPT_RE.match(line)
+                             for _no, line in prose_lines(text))
+                         or _parse_audit_table(text) is not None):
+                # The canonical ledger publishes a #1015 section; a
+                # renamed/missing audit table must fail here, not be
+                # skipped because _parse_audit_table found no header.
                 errors += check_consolidation_audit(path, text,
                                                     declarations[0][1])
     git = {"checked": check_git_flag, "status": "skipped",

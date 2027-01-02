@@ -1286,6 +1286,23 @@ def parse_one_insn(text, triple="", *, abi=None):
     return {"result": result, "op": "extram", "raw": s[:200]}
 
 
+def bounded_decimal(text, limit):
+    """A decimal value below `limit`, or `None` when it is not one.
+
+    Leading zeros carry no magnitude, so strip them before any numeric
+    conversion: an overlong zero-padded spelling stays readable without
+    raising on Python's digit-conversion limit, and only a value with
+    more significant digits than the limit needs converting. The limit
+    itself is checked by digit count, so an out-of-domain spelling is
+    rejected without converting it.
+    """
+    digits = text.lstrip("0") or "0"
+    if len(digits) > len(str(limit - 1)):
+        return None
+    value = int(digits)
+    return value if value < limit else None
+
+
 def aggregate_operands(s, kw):
     """Read the operands and first index of an aggregate member operation.
 
@@ -1298,13 +1315,17 @@ def aggregate_operands(s, kw):
     # not be silently dropped, leaving a shorter path than the source.
     if len(parts) != count or not re.fullmatch(r"[0-9]+", parts[count - 1]):
         return None
+    # LLVM indexes are 32-bit: an out-of-domain index is unsupported,
+    # and a zero-padded one must not trip the digit-conversion limit.
+    if (member := bounded_decimal(parts[count - 1], 1 << 32)) is None:
+        return None
     values = []
     for part in parts[:count - 1]:
         _, end = read_ty(part, 0)
         values.append(part[end:].strip())
     if not all(values):
         return None
-    return {"members": values, "member": int(parts[count - 1])}
+    return {"members": values, "member": member}
 
 
 def strip_comment(s):
@@ -2782,7 +2803,20 @@ def lean_val(x, bits=64):
     mnum = re.match(r"^(-?[0-9]+)\b", x)
     if mnum:
         # LLVM decimal literals are base ten even with a leading zero.
-        return f"(Val.int {bits} ({int(mnum.group(1), 10)}))"
+        # Strip leading zeros before conversion so a zero-padded
+        # literal does not trip Python's digit-conversion limit. A
+        # literal with more significant digits than the conversion
+        # limit folds digit by digit modulo the 64-bit word instead
+        # of aborting extraction.
+        token = mnum.group(1)
+        sign = "-" if token.startswith("-") else ""
+        digits = token.lstrip("+-").lstrip("0") or "0"
+        if len(digits) > 4300:
+            value = 0
+            for digit in digits:
+                value = (value * 10 + int(digit)) % (1 << 64)
+            return f"(Val.int {bits} ({'-' if sign else ''}{value}))"
+        return f"(Val.int {bits} ({int(sign + digits, 10)}))"
     # Metadata arguments annotate a call and carry no run-time value.
     if x.startswith("metadata "):
         return "Val.undef"

@@ -46,7 +46,9 @@ def initializer(ir, name):
     return digest, names
 
 
-def symbols(elf, wanted):
+def symbols(elf, wanted, *, strict=True):
+    """A sweep may skip unresolved names, but never pick a duplicate."""
+    rejected = set()
     result = {}
     for table, section in enumerate(elf.sections):
         if section[1] != 2:  # SHT_SYMTAB
@@ -60,8 +62,13 @@ def symbols(elf, wanted):
             if name not in wanted:
                 continue
             if name in result or info & 15 != wanted[name]:
-                raise ValueError(f"ambiguous or unexpected symbol: {name}")
+                if strict:
+                    raise ValueError(f"ambiguous or unexpected symbol: {name}")
+                rejected.add(name)
+                continue
             result[name] = dict(name=name, table=table, index=index, addr=addr, size=size)
+    if not strict:
+        return {name: sym for name, sym in result.items() if name not in rejected}
     if missing := wanted.keys() - result.keys():
         raise ValueError(f"missing ELF symbols: {sorted(missing)}")
     return result

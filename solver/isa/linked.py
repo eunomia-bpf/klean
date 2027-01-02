@@ -304,6 +304,23 @@ def replay_allocated(elf, work, ranges, insns, raw):
                            ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
 
 
+def checked_theorem(out, name, claim, proof):
+    print(f"theorem {name} : {claim} := {proof}", file=out)
+    print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+          'throwError "axiom audit failed"', file=out)
+
+
+def closed_tiers(total, count):
+    return dict(Extracted=total, LocallyCertified=count,
+                ConditionallyMachineVerified=count, ClosedForProperty=count)
+
+
+def receipt_report(proof, ledger, rows, total, **details):
+    ledger.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
+    return dict(receipts_sha256=digest(ledger), proof_sha256=digest(proof),
+                tiers=closed_tiers(total, len(rows)), **details)
+
+
 def replay(elf, work, *, ports_only=False, saves_only=False):
     elf, work = elf.resolve(), work.resolve()
     work.mkdir(parents=True, exist_ok=False)
@@ -338,7 +355,7 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
     rows = []
     writes = {}
     ranked = {}
-    checked_sources, checked_landings = {}, {}
+    checked_sources, checked_landings, exclusions = {}, {}, {}
     counts = Counter()
     proof = work / "LinkedReplay.lean"
     with proof.open("w") as out:
@@ -350,6 +367,14 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
             pc, (kind, (detail, chunks)) = json.loads(line)
             parts = list(map(bytes, chunks))
             raw = b"".join(parts)
+            if kind == "exclusion":
+                key = pc, detail
+                if sources[key] != parts or key in exclusions:
+                    raise ValueError("inconsistent conditional graph")
+                # A shorter first-transfer prefix has its own receipt.
+                if key not in proposals or proposals[key] == parts:
+                    exclusions[key] = chunks
+                continue
             if kind == "source":
                 if sources.pop((pc, detail)) != parts:
                     raise ValueError("inconsistent branch source")
@@ -377,25 +402,18 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
                 raise ValueError("disassembly disagrees with executable load bytes")
             name = f"block{len(rows)}"
             module = "LinkedBlock" if linear else "LinkedGraph"
-            print(f"theorem {name} : {module}.Receipt {pc} {list(raw)} {chunks} := "
-                  f"{module}.replay (by decide +kernel) (by decide +kernel)", file=out)
-            print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
-                  'throwError "axiom audit failed"', file=out)
+            checked_theorem(out, name, f"{module}.Receipt {pc} {list(raw)} {chunks}",
+                            f"{module}.replay (by decide +kernel) (by decide +kernel)")
             extra = {}
             if bounded:
                 bound = f"{name}_bound"
-                proof_term = f"{name}.bounded" if linear else f"{name}.bounded (by decide +kernel)"
-                print(f"theorem {bound} : {module}.Bounded {pc} {chunks} := {proof_term}",
-                      file=out)
-                print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{bound} do "
-                      'throwError "axiom audit failed"', file=out)
-                extra = dict(bound_theorem=bound, steps=len(parts))
+                checked_theorem(out, bound, f"{module}.Bounded {pc} {chunks}",
+                                f"{name}.bounded" + ("" if linear else " (by decide +kernel)"))
+                extra.update(bound_theorem=bound, steps=len(parts))
             if linear:
                 selected = f"{name}_selected"
-                print(f"theorem {selected} : LinkedBlock.SelectedBounded {pc} {chunks} := "
-                      f"{name}.selectedBounded", file=out)
-                print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{selected} do "
-                      'throwError "axiom audit failed"', file=out)
+                checked_theorem(out, selected, f"LinkedBlock.SelectedBounded {pc} {chunks}",
+                                f"{name}.selectedBounded")
                 extra.update(selected_theorem=selected, selected_steps=len(parts))
             end = "return" if parts[-1] == b"\xc3" else "direct_jump"
             payload = len(parts) - 1 - int(parts[0] == bytes.fromhex("f30f1efa"))
@@ -411,7 +429,8 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
             rows.append(dict(pc=hex(pc), size=len(raw), symbols=sorted(ranges[key]),
                              widths=list(map(len, parts)), bytes=raw.hex(), exit=end,
                              theorem=name, residual=[], **extra))
-    conditional = replay_exits(elf, work, ranges, edges, checked_sources, checked_landings)
+    conditional, external = replay_exits(
+        elf, work, ranges, edges, checked_sources, checked_landings, exclusions)
     write_report = replay_symbols(elf, work, ranges, writes, bounds=False)
     range_report = replay_symbols(elf, work, ranges, ranked, bounds=True)
     subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", proof], cwd=ROOT, check=True)
@@ -420,38 +439,31 @@ def replay(elf, work, *, ports_only=False, saves_only=False):
         elf, work, ranges, rows, digest, exchanges, len(ports))
     if digest(elf) != original:
         raise ValueError("ELF changed during replay")
-    receipts = work / "linked.jsonl"
-    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
-    report = dict(elf_sha256=original, receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-                  translated=instruction_fetch, writes=write_report, interleaved=interleaved,
-                  range_bound=range_report, conditional_targets=conditional,
-                  property="Sequential memory preservation through first return or direct jump",
-                  unit="distinct nonempty STT_FUNC range", exits=counts,
-                  open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)),
-                  tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
-                             ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+    report = receipt_report(
+        proof, work / "linked.jsonl", rows, len(ranges), elf_sha256=original,
+        translated=instruction_fetch, writes=write_report, interleaved=interleaved,
+        range_bound=range_report, conditional_targets=conditional, conditional_write_exclusion=external,
+        property="Sequential memory preservation through first return or direct jump",
+        unit="distinct nonempty STT_FUNC range", exits=counts,
+        open_ranges=dict(no_complete_proposal=pending, rejected=len(proposals)))
     port_report["trace"] = translated.port_trace(elf, work, port_report, digest)
     if digest(elf) != original:
         raise ValueError("ELF changed during trace replay")
     report["pointers"] = pointers.replay(elf, work, ranges, rows, original)
     report["ports"] = port_report
-    steps = [row["steps"] for row in rows if "steps" in row]
-    report["step_bound"] = dict(
-        property="At most the recorded instruction count, without interference",
-        largest=max(steps, default=0),
-        tiers=dict(Extracted=len(ranges), LocallyCertified=len(steps),
-                   ConditionallyMachineVerified=len(steps), ClosedForProperty=len(steps)))
-    selected = [row["selected_steps"] for row in rows if "selected_steps" in row]
-    report["selected_step_bound"] = dict(
-        property="At most the recorded count of selected CPU steps under interference",
-        largest=max(selected, default=0),
-        tiers=dict(Extracted=len(ranges), LocallyCertified=len(selected),
-                   ConditionallyMachineVerified=len(selected), ClosedForProperty=len(selected)))
+    for key, field, prop in (
+        ("step_bound", "steps", "At most the recorded instruction count, without interference"),
+        ("selected_step_bound", "selected_steps",
+         "At most the recorded count of selected CPU steps under interference"),
+    ):
+        steps = [row[field] for row in rows if field in row]
+        report[key] = dict(property=prop, largest=max(steps, default=0),
+                           tiers=closed_tiers(len(ranges), len(steps)))
     (work / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 
 
-def replay_exits(elf, work, ranges, edges, sources, landings):
+def replay_exits(elf, work, ranges, edges, sources, landings, exclusions):
     """Count each taken edge once, retaining alias names on both ranges."""
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
@@ -497,7 +509,7 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
         groups[source, src[0], dst[0]].append((pc, branch, dest, first))
 
     proof = work / "ConditionalTargets.lean"
-    rows = []
+    rows, graphs = [], []
     with proof.open("w") as out:
         print("import Solver.EndToEnd.LinkedExit", "import Solver.AxiomGate",
               "open Solver.Machine.Image Solver.Binary.Artifact Solver.EndToEnd.LinkedExit",
@@ -524,19 +536,34 @@ def replay_exits(elf, work, ranges, edges, sources, landings):
                   "(by decide +kernel) (by decide +kernel) (by decide +kernel)",
                   f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
                   'throwError "conditional exit audit failed"', sep="\n", file=out)
+        for key, chunks in exclusions.items():
+            text = pointers.locate(loads, *key)
+            if not text or not text[2] & 1 or key not in symbols:
+                continue
+            segment, off, _ = text
+            pc, size = key
+            name = f"exclusion{len(graphs)}"
+            print(f"theorem {name} : Exclusion binary image {entry(key)} {chunks} :=",
+                  f"  exclusion parsed ok{segment} mem{segment} (by decide +kernel)",
+                  f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
+                  'throwError "conditional graph audit failed"', sep="\n", file=out)
+            graphs.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]),
+                               source_symbol=symbols[key], offset=off, widths=list(map(len, chunks)),
+                               bytes=raw[off:off+size].hex(), theorem=name, residual=[]))
     subprocess.run(["lake", "env", "lean", "-j2", "-s65536", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
-    receipts = work / "conditional-targets.jsonl"
-    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
-    count = len(rows)
-    return dict(property="Taken conditional RIP and first decoded instruction at an executable entry",
-                unit="distinct external conditional edge (branch address, target address)",
-                targets=len({r["target"] for r in rows}), missed=missed,
-                negative=sum(r["displacement"] < 0 for r in rows),
-                positive=sum(r["displacement"] > 0 for r in rows),
-                receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-                tiers=dict(Extracted=len(edges), LocallyCertified=count,
-                           ConditionallyMachineVerified=count, ClosedForProperty=count))
+    targets = receipt_report(
+        proof, work / "conditional-targets.jsonl", rows, len(edges),
+        property="Taken conditional RIP and first decoded instruction at an executable entry",
+        unit="distinct external conditional edge (branch address, target address)",
+        targets=len({r["target"] for r in rows}), missed=missed,
+        negative=sum(r["displacement"] < 0 for r in rows),
+        positive=sum(r["displacement"] > 0 for r in rows))
+    return targets, receipt_report(
+        proof, work / "conditional-write-exclusion.jsonl", graphs,
+        len({key for origins in edges.values() for key in origins}),
+        property="Sequential memory preservation through RET, direct JMP or taken external Jcc",
+        unit="distinct STT_FUNC range with an external conditional edge")
 
 
 def replay_symbols(elf, work, ranges, candidates, *, bounds):
@@ -550,7 +577,6 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
     raw = elf.read_bytes()
     loads, header = pointers.load_map(raw, elf)
     _, symbols = pointers.inventory(raw, {})
-    audit = "range" if bounds else "store"
     proof = work / f"{stem}.lean"
     rows = []
     with proof.open("w") as out:
@@ -577,28 +603,21 @@ def replay_symbols(elf, work, ranges, candidates, *, bounds):
                 if size < extent:
                     details["extent"] = extent
             row = f"⟨{table}, {slot}, {pc}, {chunks}, {values}, {claim}⟩"
-            print(f"theorem {name} : Receipt binary image {row} := replay parsed ok{segment} "
-                  f"mem{segment} (by decide +kernel)", file=out)
-            print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{name} do "
-                  f'throwError "{audit} audit failed"', file=out)
+            evidence = f"parsed ok{segment} mem{segment} (by decide +kernel)"
+            checked_theorem(out, name, f"Receipt binary image {row}", f"replay {evidence}")
             if not bounds:
                 count = f"{name}_count"
-                print(f"theorem {count} : Bounded image {row} := bounded parsed ok{segment} "
-                      f"mem{segment} (by decide +kernel) (by decide +kernel)", file=out)
-                print(f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``{count} do "
-                      'throwError "step count audit failed"', file=out)
+                checked_theorem(out, count, f"Bounded image {row}",
+                                f"bounded {evidence} (by decide +kernel)")
                 details.update(count_theorem=count, steps=len(chunks))
             rows.append(dict(pc=hex(pc), size=size, symbols=sorted(ranges[key]),
                              table=table, symbol=slot, offset=off, widths=list(map(len, chunks)),
                              bytes=raw[off:off+size].hex(), theorem=name, residual=[], **details))
     subprocess.run(["lake", "env", "lean", "-j2", "-DwarningAsError=true", proof],
                    cwd=ROOT, check=True)
-    receipts = work / ("range-bounds.jsonl" if bounds else "writes.jsonl")
-    receipts.write_text("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows))
-    report = dict(property=prop, unit="distinct nonempty STT_FUNC range",
-                  receipts_sha256=digest(receipts), proof_sha256=digest(proof),
-                  tiers=dict(Extracted=len(ranges), LocallyCertified=len(rows),
-                             ConditionallyMachineVerified=len(rows), ClosedForProperty=len(rows)))
+    ledger = work / ("range-bounds.jsonl" if bounds else "writes.jsonl")
+    report = receipt_report(proof, ledger, rows, len(ranges), property=prop,
+                            unit="distinct nonempty STT_FUNC range")
     if bounds:
         report["unit"] += " containing an internal direct jump"
         report["largest"] = max((r["steps"] for r in rows), default=0)

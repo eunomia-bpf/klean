@@ -1,6 +1,7 @@
 """Exercise linked replay on assembled ranges, including aliases and rejected stores."""
 import json
 import os
+import re
 import struct
 from pathlib import Path
 import subprocess
@@ -48,6 +49,8 @@ zero_fill: .zero 1
     result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                      cwd=ROOT, text=True)
     summary = json.loads(result)
+    graph, = map(json.loads, (out / "conditional-write-exclusion.jsonl").read_text().splitlines())
+    assert graph["symbols"] == ["outward", "outward_alias"] and not graph["residual"]
     exits = summary["conditional_targets"]
     assert exits["tiers"] == dict(Extracted=6, LocallyCertified=2,
                                   ConditionallyMachineVerified=2, ClosedForProperty=2), exits
@@ -86,10 +89,40 @@ zero_fill: .zero 1
     assert rejected.returncode and "is false" in rejected.stdout, rejected.stdout
 
 
+def check_halt_windows(work):
+    source, elf, out = work / "idle.S", work / "idle", work / "halt"
+    source.write_text(""".text
+.globl _start
+_start: sti; hlt; cli; hlt; sti; nop; ret
+""")
+    subprocess.run(["clang", "-nostdlib", "-no-pie", source, "-o", elf], check=True)
+    report = json.loads(subprocess.check_output(
+        [SOLVE, "linked", "--shadow", elf, "--work-dir", out], cwd=ROOT, text=True))
+    assert report["halt_wake"]["tiers"]["ClosedForProperty"] == 1, report
+    assert report["closed_by_opcode"] == {"sti": 1} and report["open_windows"] == {"successor": 1}
+    row, = map(json.loads, (out / "halt-wake.jsonl").read_text().splitlines())
+    assert row["bytes"] == "fbf4"
+    # The byte check rejects CLI, and a mapping which ends before HLT.
+    pc = int(row["pc"], 16)
+    proof = (out / "ShadowReplay.lean").read_text()
+    base = re.search(r"noncomputable def text(\d+)", proof).group(1)
+    checks = work / "HaltRejects.lean"
+    checks.write_text(proof + f"""
+example : haltCheck binary text{base} {pc} = true := by decide +kernel
+example : haltCheck binary text{base} {pc + 2} = false := by decide +kernel
+example : haltCheck binary {{ text{base} with len := {pc + 1} - {base} }} {pc} = false := by
+  decide +kernel
+""")
+    subprocess.run(["lake", "env", "lean", "-s131072", checks], cwd=ROOT, check=True,
+                   stdout=subprocess.DEVNULL,
+                   env=dict(os.environ, KLEAN_ELF=str(elf), KLEAN_SPANS=str(out / "spans.txt")))
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         check_range_bounds(work)
+        check_halt_windows(work)
         elf = work / "image"
         source = work / "ranges.S"
         transfers = []
@@ -112,6 +145,9 @@ def main():
             "branch_store": "endbr64; test %ecx,%ecx; je 1f; movl $1, (%rsi); 1: ret",
             "mid_instruction": "je 1f+1; 1: movl $1,%eax; ret",
             "outside": "jne read; ret",
+            "mixed_middle": "jne read; je 1f+1; 1: movl $1,%eax; ret",
+            "fall_store": "je read; movl %eax,(%rsi); ret",
+            "fall_past_end": "jne read",
             "byte_store": "sete (%rdi); ret",
             "arithmetic": ("cmpb $0, (%rdi); addq %rax, (%rdi); adcl $1, 2(%rdi); "
                            "subw %cx, (%rdi); sbbb $1, (%rdi); testb %al, (%rdi); "
@@ -193,7 +229,14 @@ def main():
         result = subprocess.check_output([SOLVE, "linked", elf, "--work-dir", out],
                                          cwd=ROOT, text=True)
         report = json.loads(result)
-        assert report["conditional_targets"]["tiers"]["ClosedForProperty"] == 1
+        # All four external edges land at an entry. Only one source is write-free
+        # with valid internal boundaries on every path.
+        assert report["conditional_targets"]["tiers"]["ClosedForProperty"] == 4
+        assert report["conditional_write_exclusion"]["tiers"] == dict(
+            Extracted=4, LocallyCertified=1, ConditionallyMachineVerified=1, ClosedForProperty=1)
+        graph, = map(json.loads, (out / "conditional-write-exclusion.jsonl").read_text().splitlines())
+        assert graph["symbols"] == ["outside"] and graph["widths"] in ([2, 1], [6, 1]), graph
+        assert image[graph["offset"]:graph["offset"] + graph["size"]].hex() == graph["bytes"]
         totals = report["tiers"]
         assert totals["Extracted"] == range_count and totals["ClosedForProperty"] == 7
         linked = [json.loads(line) for line in (out / "linked.jsonl").read_text().splitlines()]

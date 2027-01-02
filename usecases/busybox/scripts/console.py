@@ -63,7 +63,25 @@ def fragment(libc, symbol, resume):
     raise ValueError(f"no move sequence ending in a syscall in {symbol}")
 
 
-def copy_site(kernel, work):
+def handler_layout(raw, loads, entry, size, count):
+    """Propose two sites in one executable range and scratch beyond all PT_LOADs."""
+    seg = translated.executable(loads, entry, size)
+    if seg is None:
+        raise ValueError("syscall handler outside executable file bytes")
+    off, va, pa, *_ = loads[seg]
+    start = off + entry - va
+    body = raw[start:start + size]
+    ret = bytes.fromhex("48 0f 07")
+    if not body.startswith(pointers.LANDING) or body.count(ret) != 1:
+        raise ValueError("expected ENDBR64 and one SYSRETQ in the syscall handler")
+    scratch = max(base + mem for _, _, base, _, mem, _ in loads)
+    if va + scratch - pa + count > 2**64 or scratch + count > 2**64:
+        raise ValueError("scratch window wraps")
+    return dict(segment=seg, va=va, pa=pa, limit=scratch + count, scratch=scratch,
+                entry=entry, leave=entry + body.index(ret))
+
+
+def copy_site(kernel, work, count):
     elf = linked_array.Elf(kernel)
     header, loads, _ = translated.layout(elf.data)
     policy = tomllib.loads((PACKS / "user-copy.toml").read_text())["fixup"]
@@ -71,8 +89,12 @@ def copy_site(kernel, work):
     symbol = linked_array.symbols(elf, {"_copy_from_user": 2})["_copy_from_user"]
     start, length = symbol["addr"], symbol["size"]
     site, = [row for row in rows if start <= row["pc"] and row["pc"] + 2 <= start + length]
+    symbols = run("nm", "-S", "--defined-only", kernel, text=True, capture_output=True).stdout
+    handler, = [fields for line in symbols.splitlines()
+                if len(fields := line.split()) == 4 and fields[-1] == "entry_SYSCALL_64"]
+    layout = handler_layout(elf.data, loads, int(handler[0], 16), int(handler[1], 16), count)
     translated.compile_image(kernel, work, header, loads)
-    return dict(site, symbol=symbol)
+    return dict(site, symbol=symbol), layout
 
 
 def port_config():
@@ -87,7 +109,7 @@ def port_config():
     return dict(data=data["address"], status=status["address"], mask=mask)
 
 
-def certificate(image, libc, ir, payload, output, finish, site, ports):
+def certificate(image, libc, ir, payload, output, finish, site, layout, ports):
     elf = linked_array.Elf(image)
     ir_hash, names = linked_array.initializer(ir, "applet_main")
     idx, = [i for i, name in enumerate(names) if name == "echo_main"]
@@ -101,6 +123,8 @@ def certificate(image, libc, ir, payload, output, finish, site, ports):
     fields = ("pc", "text", "slot", "record", "kind", "target", "table", "index", "offset")
     coords = ", ".join(str(site[k]) for k in fields)
     j = site["segment"]
+    k = layout["segment"]
+    params = ", ".join(str(layout[key]) for key in ("va", "pa", "limit", "scratch", "entry", "leave"))
     # The only proposed installation here is the output relocation.
     proof = "import ElfData\nimport Solver.EndToEnd.LinkedWrite\n" + imports.certificate(
         image, libc, [row])
@@ -115,6 +139,7 @@ def copyFunction : Symbol := {linked_array.literal(site['symbol'])}
 theorem copied : UserCopy.Receipt binary copySite :=
   UserCopy.replay virtParsed physParsed virt{j}Valid virt{j}Mem phys{j}Valid phys{j}Mem
     (by decide +kernel) (by decide +kernel) (by decide +kernel) (by decide +kernel)
+def mapping : FullWrite.Layout := ⟨{params}⟩
 def bias : Nat := {bias}
 def sources : Inputs := ⟨.rsi, .rdx, .rcx, .r8⟩
 def device : Solver.Machine.PolledOutput.Config :=
@@ -130,7 +155,7 @@ theorem console :
     copyFunction.matches binary true = true ∧
     copyFunction.addr ≤ copySite.pc ∧ copySite.pc + 2 ≤ copyFunction.addr + copyFunction.size ∧
     LinkedWrite.Certificate Client.binary Provider.binary binary Client.image
-      Client.arrayObject Client.destinations position [row0] row0 copySite bias sources invocation device := by
+      Client.arrayObject Client.destinations position [row0] row0 copySite bias sources invocation device mapping := by
   refine ⟨by decide +kernel, by decide +kernel, by decide +kernel,
     by decide +kernel, by decide +kernel, ?_⟩
   have checked : Imports Client.binary Provider.binary [row0] := .cons match0 .nil
@@ -138,17 +163,27 @@ theorem console :
     (installed checked (by decide +kernel)) (by simp) match0 copied
     ⟨by decide +kernel, by decide +kernel, by decide +kernel, rfl⟩
     ⟨by decide +kernel, by decide +kernel, by decide +kernel, rfl⟩
-    (by decide +kernel) ?_ ?_ (by decide +kernel) (by decide +kernel)
+    (by decide +kernel) ?_ ?_ (by decide +kernel) (by decide +kernel) physParsed ?_ ?_ ?_ ?_
   · intro a
     change (X86.Value.trunc .q (a.isa.regs.get .rsi), X86.Value.trunc .q (a.isa.regs.get .rdx),
       X86.Value.trunc .q (a.isa.regs.get .rcx), X86.Value.trunc .q (a.isa.regs.get .r8)) = sources.read a
     simp [sources, Inputs.read]
   · intro a
     exact ⟨rfl, rfl⟩
+  · intro before
+    exact (FullWrite.Layout.loaded (l := mapping) virtParsed physParsed
+      virt{k}Valid virt{k}Mem phys{k}Valid phys{k}Mem
+      (by decide +kernel) (by decide +kernel) (by decide +kernel) before).1
+  · unfold FullWrite.Layout.Valid TranslatedBlock.Maps
+    decide +kernel
+  · unfold installedText TranslatedBlock.Maps
+    decide +kernel
+  · unfold installedText TranslatedBlock.Maps
+    decide +kernel
 run_cmd unless Klean.constantOk (← Lean.getEnv) ``console do throwError "console audit failed"
 """
     return proof, dict(dispatch=targets[idx], slot=idx, ir_sha256=ir_hash, relocation=row,
-                       output=output, finish=finish, copy_site=site, ports=ports), names
+                       output=output, finish=finish, copy_site=site, layout=layout, ports=ports), names
 
 
 def replay(image, libc, kernel, ir, work):
@@ -158,8 +193,9 @@ def replay(image, libc, kernel, ir, work):
     payload, (write_ip, exit_ip) = capture(image, libc, work)
     output = fragment(libc, "__syscall_cp_asm", write_ip)
     finish = fragment(libc, "_Exit", exit_ip)
-    site = copy_site(kernel, work)
-    proof, evidence, entries = certificate(image, libc, ir, payload, output, finish, site, port_config())
+    site, layout = copy_site(kernel, work, len(payload))
+    proof, evidence, entries = certificate(
+        image, libc, ir, payload, output, finish, site, layout, port_config())
     path = work / "Console.lean"
     path.write_text(proof)
     translated.check_proof(work, path)
@@ -175,11 +211,11 @@ def replay(image, libc, kernel, ir, work):
                   residual=[
                       "Runtime dispatch and installation, application and library control paths, "
                       "descriptor, initial payload and register forwarding",
-                      "Translated text, virtual/physical data coherence, handler routing, "
-                      "copy bounds, destination mapping, sender alias, "
-                      "saved frame and count at SYSRET",
-                      "Synchronous port contract and proposed readiness schedule, physical delivery",
-                      "Caller comparison, live exit PC and translated exit text, process termination"])
+                      "Launch configuration and direct map, virtual/physical data coherence, "
+                      "live write stub, execution between handler sites, saved registers and returned count",
+                      "Initially empty device bus, synchronous port contract, proposed readiness "
+                      "schedule and physical delivery",
+                      "Caller comparison, live exit PC and process termination"])
     (work / "console.json").write_text(json.dumps(report, indent=2) + "\n")
     return report
 

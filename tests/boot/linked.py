@@ -281,11 +281,86 @@ datum: .quad 0
         rejected(proof)
 
 
+def check_indirect_calls(work):
+    source, elf, out = work / "indirect.S", work / "indirect", work / "calls"
+    source.write_text(""".text
+.globl _start
+.type _start,@function
+_start: call *%rax; call *%r11; call *(%r14); call *-8(%rsp); call *slot(%rip)
+    call *%gs:16; call *24(%rax,%rbx,8); call helper; jmp *%rax
+.size _start,.-_start
+helper: ret
+.data
+slot: .quad helper
+""")
+    subprocess.run(["clang", "-nostdlib", "-no-pie", source, "-o", elf], check=True)
+    result = json.loads(subprocess.check_output(
+        [SOLVE, "linked", "--indirect-calls", elf, "--work-dir", out],
+        cwd=ROOT, text=True))["indirect_calls"]
+
+    def tiers(n):
+        return dict(Extracted=n, LocallyCertified=n, ConditionallyMachineVerified=n,
+                    ClosedForProperty=n)
+
+    # The direct CALL and the indirect JMP are outside the unit.
+    assert result["tiers"] == tiers(7), result
+    assert result["operands"] == dict(register=tiers(2), memory=tiers(5)), result
+    rows = [json.loads(line)
+            for line in (out / "indirect-calls.jsonl").read_text().splitlines()]
+    assert [row["bytes"] for row in rows][:4] == ["ffd0", "41ffd3", "41ff16", "ff5424f8"], rows
+    proof = (out / "IndirectCalls.lean").read_text()
+
+    def rejected(text, reason="is false"):
+        bad = work / "WrongCall.lean"
+        bad.write_text(text)
+        stale = subprocess.run(["lake", "env", "lean", bad], cwd=ROOT,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        assert stale.returncode and reason in stale.stdout, stale.stdout
+
+    # Direct CALL and indirect JMP bytes have no operand; an operand read from
+    # the slot about to hold the continuation yields the value from before the push.
+    unit = work / "Operands.lean"
+    unit.write_text("""import Solver.EndToEnd.IndirectCall
+open Solver.EndToEnd.IndirectCall X86
+example : operand [0xe8, 0, 0, 0, 0] = none := by decide +kernel
+example : operand [0xff, 0xe0] = none := by decide +kernel
+example : operand [0xf0, 0xff, 0xd0] = none := by decide +kernel
+example : operand [0xff, 0xd0, 0x90] = none := by decide +kernel
+example (a b : Cpu) (ea : Ea) (pc : Nat)
+    (decoded : operand [0xff, 0x54, 0x24, 0xf8] = some (.mem ea))
+    (done : Transferred ⟨pc, [0xff, 0x54, 0x24, 0xf8]⟩ (.mem ea) a b) :
+    b.rip = a.readMem .q (a.regs.get .rsp - 8) ∧
+    b.readMem .q (a.regs.get .rsp - 8) = Site.next ⟨pc, [0xff, 0x54, 0x24, 0xf8]⟩ := by
+  have shape : operand [0xff, 0x54, 0x24, 0xf8] =
+      some (.mem { base := some .rsp, disp := -8 }) := by decide +kernel
+  cases shape.symm.trans decoded
+  refine ⟨?_, done.saved⟩
+  rw [done.rip, BitVec.sub_eq_add_neg]
+  simp [Site.target, Cpu.readOperand, Ea.addr, Ea.offset]
+""")
+    subprocess.run(["lake", "env", "lean", "-DwarningAsError=true", unit], cwd=ROOT, check=True)
+
+    # A direct CALL substituted for a site, then a segment without execute permission.
+    assert proof.count(", [255, 208]⟩") == 1
+    rejected(proof.replace(", [255, 208]⟩", ", [232, 0, 0, 0, 0]⟩"))
+    text, = re.findall(r"batch parsed ok(\d+) mem\1", proof)
+    data = re.findall(r"theorem mem(\d+) : seg\d+\.segment binary false", proof)
+    assert data, proof
+    rejected(proof.replace(f"ok{text} mem{text} (", f"ok{data[-1]} mem{data[-1]} ("),
+             "ype mismatch")
+    # The same receipts must fail after a site changes on disk.
+    image, before = elf.read_bytes(), bytes.fromhex("41ff16")
+    assert image.count(before) == 1
+    elf.write_bytes(image.replace(before, bytes.fromhex("41ff17")))
+    rejected(proof)
+
+
 def main():
     with tempfile.TemporaryDirectory() as tmp:
         work = Path(tmp)
         check_continuations(work)
         check_addresses(work)
+        check_indirect_calls(work)
         check_range_bounds(work)
         check_halt_windows(work)
         elf = work / "image"

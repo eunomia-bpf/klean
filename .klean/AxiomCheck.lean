@@ -134,6 +134,7 @@ import Solver.EndToEnd.LinkedWrite
 import Solver.EndToEnd.WritePath
 import Solver.EndToEnd.LinkedInterleave
 import Solver.EndToEnd.LinkedCounter
+import Solver.EndToEnd.IndirectCall
 import Solver.Certificate.CounterSchedule
 import Solver.Resource.CounterSchedule
 import Solver.Tactics.BitArith
@@ -402,6 +403,8 @@ run_meta do
     ``Solver.EndToEnd.LinkedPointer.batchExits,
     ``Solver.EndToEnd.LinkedPointer.loads_exact,
     ``Solver.EndToEnd.LinkedPointer.addressBatch,
+    ``Solver.EndToEnd.IndirectCall.outcome,
+    ``Solver.EndToEnd.IndirectCall.batch,
     ``Solver.EndToEnd.PolledReturn.ready_count,
     ``Solver.Binary.LinkedCfg.retire_iff,
     ``Solver.Binary.LinkedCfg.Rule.simulation,

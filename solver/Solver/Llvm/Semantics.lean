@@ -266,6 +266,15 @@ Registers and arguments are held unmasked, so this masks them as literals are. -
 def controlWord (r : Rt) (bits : Nat) (v : Val) : Option Word :=
   (evalVal r bits v).map (maskU bits)
 
+/- A comparison or overflow bit is already within the i1 width. Generated
+branch proofs rely on `simp` to drop the mask from such a guard. -/
+@[simp] theorem boolWord_mod_two (p : Prop) [Decidable p] :
+    (if p then 1 else 0 : Nat) % 2 = if p then 1 else 0 := by
+  split <;> rfl
+
+@[simp] theorem boolToNat_mod_two (b : Bool) : b.toNat % 2 = b.toNat := by
+  cases b <;> rfl
+
 /-- A word already within the width is read as it is. -/
 theorem controlWord_of_lt {r : Rt} {bits : Nat} {v : Val} {x : Word}
     (run : evalVal r bits v = some x) (small : x < 2 ^ bits) :

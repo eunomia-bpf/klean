@@ -584,6 +584,8 @@ run_meta do
     ``Klean.Llvm.applyInstr_wf,
     ``Klean.Llvm.applyInstr_voidCall,
     ``Klean.Llvm.controlWord_of_lt,
+    ``Klean.Llvm.boolWord_mod_two,
+    ``Klean.Llvm.boolToNat_mod_two,
     ``Klean.Llvm.applyInstr_varList,
     ``Klean.Llvm.runBlock_wf,
     ``Klean.Llvm.store_writes,

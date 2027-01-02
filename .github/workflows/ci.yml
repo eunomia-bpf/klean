@@ -263,6 +263,8 @@ jobs:
           python3 tests/extractor/test_negative_phi_edge.py
           python3 tests/extractor/test_negative_exception_shapes.py
           python3 tests/extractor/test_negative_callbr_shape.py
+          python3 tests/extractor/test_indirectbr.py
+          python3 tests/extractor/test_negative_indirectbr_shape.py
           python3 tests/extractor/test_negative_switch_widths.py
           python3 tests/extractor/test_negative_dangling.py
           python3 tests/extractor/test_negative_loop_bound.py

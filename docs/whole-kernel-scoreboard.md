@@ -1146,19 +1146,32 @@ The sweep cross-checks these counts against Clang IR. It separately
 finds zero `load atomic` and zero `store atomic` instructions in this build.
 The LLVM counter excludes inline instructions.
 Of 3,455 locked x86 templates, 3,453 have sequential instruction
-proofs and two `cmpxchg16b` sites use the system interface. Concurrent
-atomicity and ordering remain open.
+proofs and two `cmpxchg16b` sites use the system interface. The same 3,453
+also have atomicity receipts in the x86-TSO word model. Ordering between
+cells and closed atomicity remain open.
 
 The sweep groups the locked templates by extracted instruction kind.
 The same sites have different proof obligations in the two rows below.
 The sequential receipts cover 2,337 read-modify-write, 584 compare-exchange
-and 534 exchange-and-add sites. None establishes atomicity under interference.
-These counts are subsets of the 22,069 sites and do not increase that total.
+and 534 exchange-and-add sites. None of them alone establishes atomicity under
+interference. These counts are subsets of the 22,069 sites and do not increase that total.
 
 | Property on locked inline sites | Extracted | LocallyCertified | ConditionallyMachineVerified | ClosedForProperty |
 | --- | ---: | ---: | ---: | ---: |
 | Canonical sequential effects | 3,455 | 3,455 | 3,453 | 0 |
-| Concurrent atomicity | 3,455 | 0 | 0 | 0 |
+| Concurrent atomicity | 3,455 | 3,453 | 3,453 | 0 |
+
+`Solver.Isa.LockedAtomic.receipt` covers 2,337 read-modify-write, 582
+compare-exchange and 534 exchange-and-add sites through 30 instruction
+receipts. For every interleaving of other processors between LOCK and unlock,
+the value read is the one in shared memory when the lock was taken, and shared
+memory changes only by the store the decoded instruction computes from it.
+Peers may keep buffering stores while the lock is held. The status is
+conditional on two assumptions: processors implement LOCK as the
+[x86-TSO](https://www.cl.cam.ac.uk/~pes20/weakmemory/x86tso-paper.tphols.pdf)
+model does, and accesses to one cell all use its address and width. Accesses
+that overlap at other widths, page translation and device memory are outside
+the model. No source-level lock or ordering property follows.
 
 Of 12,308 sites with a memory clobber, 4,427 are empty compiler barriers,
 7,743 have other local certificates and 138 remain unresolved. Of the

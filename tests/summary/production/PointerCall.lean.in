@@ -1,0 +1,39 @@
+
+namespace PointerCall
+open Klean.Llvm.Effect Solver.Certificate Solver.Certificate.LoopBound
+open Solver.Certificate.LoopBound.Direct
+
+-- The source call returns a pointer. Its emitted request accepts a
+-- 64-bit reply. Only fitting pointers round-trip through this interface.
+def binds (caller leaf : Fn) : Bool :=
+  (leaf.ret matches .ptr) && caller.blocks.all fun b => b.body.all fun st =>
+    match st.body with
+    | .call c => localCall c || match c.callee, c.ret with
+      | .fn n, some (.i 64) => n == leaf.name
+      | _, _ => false
+    | _ => true
+
+def ExactReply : Prop :=
+  ∀ (f : Frame) (resolve : Resolve) (key name : String) (c : Call) rest (w : Nat),
+    f.block.body = ⟨some key, .call c⟩ :: rest → c.callee = .fn name →
+    localCall c = false → c.ret = some (.i 64) → w < 2^64 →
+    ∃ k, next resolve f = .vis (.call name) k ∧
+      k (.word w.toUInt64) = resume f rest (f.rt.bindResult (some key) (.word w))
+
+def Verified (fn leaf : Fn) (limit : Nat) :=
+  directBody fn = true ∧ binds fn leaf = true ∧ Cutpoint.internalBody leaf = true ∧
+    ExactReply ∧ ∀ args rt, ∃ x, enter fn args rt = some x ∧ ∀ n, Prefix leaf x n → n ≤ limit
+
+private theorem verified {fn leaf : Fn} {limit cost : Nat} (caller : Responding fn limit)
+    (names : binds fn leaf = true) (inside : Cutpoint.internalBody leaf = true)
+    (callee : Entry leaf cost) : Verified fn leaf (limit * (cost+2)) := by
+  refine ⟨caller.1, names, inside, ?_, ?_⟩
+  · intro f resolve key name c rest w body callee external ret fits
+    have exactWord : w.toUInt64.toNat = w := UInt64.toNat_ofNat_of_lt' fits
+    have same : maskU 64 w = w := Nat.mod_eq_of_lt fits
+    simp only [next, body, internal, external, callee, ret, Bool.false_eq_true, ↓reduceIte]
+    exact ⟨_, rfl, by simp only [Ty.bits, exactWord, same]⟩
+  · intro args rt
+    obtain ⟨x, start, init⟩ := caller.2.2 args rt
+    exact ⟨x, start, fun _ path => path.bound callee init⟩
+end PointerCall

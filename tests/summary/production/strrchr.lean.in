@@ -1,0 +1,119 @@
+
+private def IncomingLast (r : Rt) (x : Word) :=
+  (r.pred = "entry" ∧ r.phiSource.get "0" = some (.word x)) ∨
+  (r.pred = "4" ∧ r.phiSource.get "10" = some (.word x) ∧
+    r.phiSource.get "9" = some (.word 0))
+
+private theorem lastStep {r : Rt} {x v : Word}
+    (input : IncomingLast r x) (needle : r.get "3" = some (.word 0))
+    (h : byte r.mem r.privateBlocks x = some v) :
+    ∃ t, Loop.visit fn_strrchr "4" r = some (.goto (if v = 0 then "12" else "4") t) ∧
+      t.get "9" = some (.word (if v = 0 then x else 0)) ∧ t.mem = r.mem ∧
+      t.privateBlocks = r.privateBlocks ∧ t.get "3" = some (.word 0) ∧
+      (v ≠ 0 → IncomingLast t (successor x)) := by
+  let a := { r.set "5" (.word x) with phiRegs := some r.phiSource.regs }
+  let b := { a.set "6" (.word 0) with phiRegs := some r.phiSource.regs }
+  have first : applyInstr r (some "5") (.phi .ptr [(.reg "0","entry"),(.reg "10","4")]) =
+      some a := by
+    rcases input with ⟨p, val⟩ | ⟨p, val, _⟩ <;>
+      simp [applyInstr, p, evalScalar, val, a, Rt.bindResult]
+  have second : applyInstr a (some "6") (.phi .ptr [(.null,"entry"),(.reg "9","4")]) =
+      some b := by
+    have same : a.phiSource = r.phiSource := rfl
+    have pred : a.pred = r.pred := rfl
+    rcases input with ⟨p, _⟩ | ⟨p, _, val⟩ <;>
+      simp [applyInstr, evalScalar, *, b, Rt.bindResult]
+  have cur : b.get "5" = some (.word x) := rfl
+  obtain ⟨priv, read, normal⟩ := loadAt (dst := "7") cur (v := v) h
+  let c := b.set "7" (.word v)
+  change applyInstr b (some "7") (.load (.i 8) (.reg "5") 0) = some c at read
+  let flag := Scalar.word (if v = 0 then 1 else 0)
+  let d := c.set "8" flag
+  let e := d.set "9" (.word (if v = 0 then x else 0))
+  let f := e.set "10" (.word (successor x))
+  let g := f.set "11" flag
+  have keep : c.get "3" = some (.word 0) :=
+    (Loop.get_set_ne _ _ (by decide : "3" ≠ "7")).trans
+      ((Loop.get_set_ne _ _ (by decide : "3" ≠ "6")).trans
+        ((Loop.get_set_ne _ _ (by decide : "3" ≠ "5")).trans needle))
+  have matchByte : applyInstr c (some "8") (.icmp .eq 8 (.reg "7") (.reg "3")) = some d := by
+    simp only [applyInstr, evalScalar, show c.get "7" = some (.word v) from rfl,
+      keep, Option.bind_eq_bind, Option.bind_some]
+    change some (c.set "8" (.word (if maskU 8 v == 0 then 1 else 0))) = _
+    simp [normal, d, flag]
+  have d5 : d.get "5" = some (.word x) :=
+    (Loop.get_set_ne _ _ (by decide : "5" ≠ "8")).trans
+      ((Loop.get_set_ne _ _ (by decide : "5" ≠ "7")).trans cur)
+  have d6 : d.get "6" = some (.word 0) :=
+    (Loop.get_set_ne _ _ (by decide : "6" ≠ "8")).trans
+      ((Loop.get_set_ne _ _ (by decide : "6" ≠ "7")).trans (Loop.get_set_self ..))
+  have choose : applyInstr d (some "9") (.select (.reg "8") .ptr (.reg "5") (.reg "6")) =
+      some e := by
+    simp only [applyInstr, evalScalar, show d.get "8" = some flag from rfl,
+      d5, d6,
+      Option.bind_eq_bind, Option.bind_some]
+    unfold e flag
+    by_cases z : v = 0 <;> simp only [z, ↓reduceIte] <;> rfl
+
+  have inc : applyInstr e (some "10") (.gep (.i 8) (.reg "5") [⟨.i 64,.int 64 1⟩]) =
+      some f := incrementAt (v := v) ((Loop.get_set_ne _ _ (by decide : "5" ≠ "9")).trans d5) h
+  have f7 : f.get "7" = some (.word v) :=
+    (Loop.get_set_ne _ _ (by decide : "7" ≠ "10")).trans
+      ((Loop.get_set_ne _ _ (by decide : "7" ≠ "9")).trans
+        ((Loop.get_set_ne _ _ (by decide : "7" ≠ "8")).trans (Loop.get_set_self ..)))
+  have test : applyInstr f (some "11") (.icmp .eq 8 (.reg "7") (.int 8 0)) = some g := by
+    simp only [applyInstr, evalScalar, f7,
+      Option.bind_eq_bind, Option.bind_some]
+    change some (f.set "11" (.word (if maskU 8 v == 0 then 1 else 0))) = _
+    simp [normal, g, flag]
+  have ret : g.get "9" = some (.word (if v = 0 then x else 0)) :=
+    (Loop.get_set_ne _ _ (by decide : "9" ≠ "11")).trans
+      ((Loop.get_set_ne _ _ (by decide : "9" ≠ "10")).trans (Loop.get_set_self ..))
+  refine ⟨g.arrive "4", ?_, ret, rfl, rfl, ?_, ?_⟩
+  · let blk := fn_strrchr.blocks[1]?.getD ⟨"", [], .unreachable⟩
+    have run : runInternal r blk.body = some g :=
+      consRun first rfl (consRun second rfl (consRun read priv (consRun matchByte rfl
+        (consRun choose rfl (consRun inc rfl (consRun test rfl (rest := []) rfl))))))
+    rw [Loop.visit_body (blk := blk) rfl rfl run]
+    change (finish g _ (.cbr (.reg "11") "12" "4")).map _ = _
+    have cond : g.get "11" = some flag := Loop.get_set_self ..
+    simp only [finish, controlWord, evalVal, evalScalar, cond, flag, Scalar.concrete,
+      Option.bind_eq_bind, Option.bind_some]
+    by_cases z : v = 0 <;> simp only [z, ↓reduceIte] <;> rfl
+  · exact (Loop.get_set_ne _ _ (by decide : "3" ≠ "11")).trans
+      ((Loop.get_set_ne _ _ (by decide : "3" ≠ "10")).trans
+        ((Loop.get_set_ne _ _ (by decide : "3" ≠ "9")).trans
+          ((Loop.get_set_ne _ _ (by decide : "3" ≠ "8")).trans keep)))
+  · intro nz
+    rw [ite_eq_right nz] at ret
+    exact Or.inr ⟨rfl, (Loop.get_set_ne _ _ (by decide : "10" ≠ "11")).trans
+      (Loop.get_set_self ..), ret⟩
+
+private theorem lastTail {r : Rt} {x n : Nat} (input : IncomingLast r x)
+    (needle : r.get "3" = some (.word 0))
+    (layout : terminated r.mem r.privateBlocks x n = true) :
+    runLocal fn_strrchr (n+2) r "4" = some (.word (endPtr x n)) := by
+  induction n generalizing r x with
+  | zero =>
+    have z := beq_iff_eq.mp (show (byte r.mem r.privateBlocks x == some 0) = true from layout)
+    obtain ⟨t, step, got, _⟩ := lastStep input needle z
+    rw [ite_eq_left rfl] at step got
+    unfold runLocal
+    rw [Loop.run_succ, step]
+    change runLocal fn_strrchr 1 t "12" = _
+    simp [runLocal, runLocalFrame, fn_strrchr, localTerm, guard, runInternal, finish, evalScalar, got, endPtr]
+  | succ n ih =>
+    simp only [terminated, Bool.and_eq_true, Option.any_eq_true, bne_iff_ne] at layout
+    obtain ⟨⟨v, read, ne⟩, rest⟩ := layout
+    obtain ⟨t, step, _, mem, priv, keep, more⟩ := lastStep input needle read
+    rw [ite_eq_right ne] at step
+    rw [← mem, ← priv] at rest
+    unfold runLocal
+    rw [Loop.run_succ, step]
+    exact ih (more ne) keep rest
+
+theorem cert_0 (r : Rt) (x n : Nat) (ok : terminated r.mem r.privateBlocks x n = true) :
+    runLocal fn_strrchr (n+3) (entryState fn_strrchr [x,0] r) "entry" =
+      some (.word (endPtr x n)) := by
+  let a := ((entryState fn_strrchr [x,0] r).set "3" (.word 0)).arrive "entry"
+  exact lastTail (r := a) (Or.inl ⟨rfl, rfl⟩) rfl ok

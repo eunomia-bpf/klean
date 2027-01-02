@@ -589,27 +589,30 @@ def _inline_asm_current(text):
 
 
 def _report_current_machine_tier(report):
-    """Current ``ConditionallyMachineVerified`` value from the companion report.
+    """Newest ``ConditionallyMachineVerified`` value from the companion report.
 
     Returns ``(value, lineno)`` when a table with a ``Current`` column
-    carries a ``ConditionallyMachineVerified`` row, ``None`` when the
-    report uses no such table (the cross-check does not apply), or a
-    line-specific diagnostic string when the table format is present
-    but the row is missing, ambiguous, or unparseable. Only the
-    ``Current`` column is read: historical columns legitimately hold
-    superseded totals.
+    (or, when the report publishes a fresher replay, a ``This replay``
+    column) carries a ``ConditionallyMachineVerified`` row, ``None``
+    when the report uses no such table (the cross-check does not
+    apply), or a line-specific diagnostic string when the table
+    format is present but the row is missing, ambiguous, or
+    unparseable. Only the newest column is read: historical columns
+    legitimately hold superseded totals. A ``This replay`` column
+    supersedes the ``Current`` column when both are present.
     """
     lines = list(prose_lines(report))
     for i, (lineno, line) in enumerate(lines):
         if not line.startswith("|"):
             continue
         header = _cells(line)
-        if "Current" not in header:
+        if "Current" not in header and "This replay" not in header:
             continue
         if i + 1 >= len(lines) or "---" not in lines[i + 1][1]:
             return (f"line {lineno}: table with a `Current` column has no "
                     "separator row")
-        current_idx = header.index("Current")
+        current_idx = header.index("This replay") \
+            if "This replay" in header else header.index("Current")
         matches = []
         j = i + 2
         while j < len(lines) and lines[j][1].startswith("|"):

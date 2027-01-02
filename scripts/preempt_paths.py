@@ -78,12 +78,12 @@ def witness(table, pcs, slot):
             return args, sorted(memory.items())
 
 
-def walker(table, symbols, slot):
+def walker(table, symbols, slot, *, scheduled=False):
     """Reverse distances to a return, then try short, feasible prefixes first.
 
     State 0 precedes acquisition, 1 holds the word, 2 follows the guarded
-    release. A callee must return to 0. A complete walk is never evidence
-    until symbolWalk, domain, the original Flow invariant and replay pass.
+    release. In scheduled mode a pair may span sibling calls within
+    one segment. The replay checks nesting and every return address.
     """
     @cache
     def graph(entry, depth, outer):
@@ -100,7 +100,9 @@ def walker(table, symbols, slot):
             raw, words = table[pc]
             op = words[0]
             edges[node] = []
-            if op in ("cli", "pushf", "sti", "popf", "ud2", "int3", "hlt", "rep", "repz",
+            if not scheduled and op in ("cli", "pushf", "sti", "popf"):
+                continue
+            if op in ("ud2", "int3", "hlt", "rep", "repz",
                       "repnz", "out", "in", "rdmsr", "wrmsr", "pause", "rdtsc", "rdtscp",
                       "mul", "div", "shrd", "btrq", "btsq", "lfence", "mfence"):
                 continue
@@ -112,7 +114,9 @@ def walker(table, symbols, slot):
             if op == "lock" and words[1].startswith(("btr", "bts", "btc")):
                 continue
             weight = 1
-            if op == "call":
+            tail = (scheduled and op == "jmp" and not words[1].startswith("*")
+                    and not entry <= int(words[1], 16) < end)
+            if op == "call" or tail:
                 if not depth or words[1].startswith("*"):
                     continue
                 target = int(words[1], 16)
@@ -120,7 +124,12 @@ def walker(table, symbols, slot):
                 if (target, 0) not in callee:
                     continue
                 weight += callee[target, 0]
-            event = linked.counter_op(raw, pc, slot)
+                if tail:
+                    if state == (2 if outer else 0):
+                        distance[node] = weight
+                        edges[node] = None
+                    continue
+            event = linked.counter_op(raw, pc, slot) if outer or not scheduled else None
             if event == "inc":
                 if state != 0:
                     continue
@@ -138,7 +147,7 @@ def walker(table, symbols, slot):
             for nxt in edges[node]:
                 previous[nxt].append((node, weight))
                 queue.append(nxt)
-        heap = sorted((1, node) for node in distance)
+        heap = sorted((cost, node) for node, cost in distance.items())
         while heap:
             cost, node = heappop(heap)
             for prev, weight in previous[node]:
@@ -163,7 +172,7 @@ def walker(table, symbols, slot):
         while todo:
             _, _, node, prior, stack, current, check = heappop(todo)
             pc, _ = node
-            if pc in prior:
+            if pc in prior and (not scheduled or prior.count(pc) >= 2):
                 continue
             pcs = prior + (pc,)
             if check:
@@ -180,6 +189,12 @@ def walker(table, symbols, slot):
                     push(nxt, pcs, stack[:-1], parent, False)
                 elif seed := witness(table, pcs, slot):
                     yield pcs, seed
+                continue
+            if edges[node] is None:
+                # A tail jump keeps the current continuation.
+                target = int(words[1], 16)
+                sub = graph(target, depth - len(stack) - 1, False)
+                push((target, 0), pcs, stack, sub, False)
                 continue
             children = [x for x in edges[node] if x in distance]
             if not children:
@@ -394,3 +409,106 @@ def match_route(source, row, obj, key, events, stores, spills, zeros=()):
                     if pos == start and widths[b] > len(events) - len(short):
                         return path
                     pos += 1
+
+
+def interrupt_site(site):
+    """Identify exact flag-save and interrupt templates, including clobbers."""
+    if site["callbr"] or site["flags"] != ["sideeffect"] or site["operands"]:
+        return
+    text = site["text"]
+    clobbers = "~{memory},~{dirflag},~{fpsr},~{flags}"
+    if text in ("cli", "sti") and site["signature"] == "void" and site["constraints"] == clobbers:
+        return text
+    if (site["signature"] == "i64" and site["constraints"] == "=r," + clobbers
+            and re.fullmatch(r"# [\w.]+\\0A\\09pushf ; pop \$0", text)):
+        return "pushf"
+
+
+def interrupt_view(source):
+    """Match each interrupt event in caller order, just like a direct call."""
+    blocks = []
+    for name, body in source["blocks"]:
+        view = []
+        for ins in body:
+            if "site" in ins and (event := interrupt_site(ins["site"])):
+                ins = dict(op="call", callee="\0" + event)
+            view.append(ins)
+        blocks.append((name, view))
+    return dict(source, blocks=blocks)
+
+
+def scheduled_events(table, pcs, fn, symbols, slot):
+    """Follow named tail transfers without pushing another return address."""
+    if not pcs or pcs[0] != fn["addr"] or table[pcs[-1]][1][0] != "ret":
+        return
+    stack, targets, calls, cuts, events, nested = [], [], [], [], [], []
+    owner, caller = fn, True
+    depth = stores = spills = 0
+    zeros = set()
+    for k, pc in enumerate(pcs):
+        raw, words = table[pc]
+        op = words[0]
+        lo = owner["addr"]
+        end = lo + owner["size"]
+        if not lo <= pc < pc + len(raw) <= end:
+            return
+        if op == "ret":
+            if stack:
+                owner, caller = stack.pop()
+            elif k != len(pcs) - 1:
+                return
+            continue
+        if op in ("jmp", "call"):
+            if words[1].startswith("*"):
+                return
+            addr = int(words[1], 16)
+            if op == "jmp" and lo <= addr < end:
+                continue
+            if addr not in symbols or k + 1 == len(pcs) or pcs[k+1] != addr:
+                return
+            if op == "call":
+                stack.append((owner, caller))
+            owner = symbols[addr]
+            targets.append(owner)
+            calls.append(dict(pc=hex(pc), entry=hex(addr), callee=owner["name"],
+                              tail=op == "jmp", held=len(cuts) == 1))
+            if caller:
+                events.append(("call", owner["name"]))
+            caller = False
+            continue
+        if event := linked.counter_op(raw, pc, slot):
+            if caller:
+                if depth:
+                    return
+                cuts.append(k)
+                events.append(event)
+            else:
+                depth += 1 if event == "inc" else -1
+                if depth < 0:
+                    return
+                nested.append(hex(pc))
+            continue
+        if not caller:
+            continue
+        if len(cuts) == 2 and k == cuts[1] + 1:
+            if op not in ("je", "jne") or (pcs[k+1] == pc + len(raw)) != (op == "je"):
+                return
+        elif op.startswith("j"):
+            if op not in linked.INVERSE:
+                return
+            events.append(linked.INVERSE[op] if pcs[k+1] == pc + len(raw) else op)
+        elif op in ("cli", "sti", "pushf"):
+            if op == "pushf" and table[pcs[k+1]][1][0] != "pop":
+                return
+            events.append(("call", "\0" + op))
+        elif op in ("lock", "xchg", "cmpxchg", "xadd"):
+            stores += 1
+        elif re.fullmatch(r"(mov|inc|dec|add|sub|or|and|xor|neg|not)[bwlq]?", op):
+            dst = re.split(r",(?![^()]*\))", words[1])[-1]
+            if not dst.startswith("%") or ":" in dst:
+                stores += 1
+                spills += op.startswith("mov") and dst.endswith("(%rsp)")
+                if op == "movq" and (zero := re.fullmatch(r"\$0x0,(0x[0-9a-f]+)\(%\w+\)", words[1])):
+                    zeros.add(int(zero[1], 16))
+    if len(cuts) == 2 and not stack and not depth and cuts[1] + 2 < len(pcs):
+        return cuts, targets, calls, nested, (events, stores, spills, zeros)

@@ -19,101 +19,140 @@
   },
   "bounds": {
     "all": {
-      "open": 2664,
-      "direct": 1049,
-      "comparable": 1408,
-      "expanded": 2347,
-      "localCycles": 851,
-      "nested": 153,
-      "internal": 359,
-      "returning": 939
+      "direct": 1423,
+      "comparable": 1874,
+      "expanded": 3688,
+      "localCycles": 1080,
+      "nested": 194,
+      "returning": 1814,
+      "open": 1323,
+      "internal": 451
     },
     "busybox": {
-      "open": 123,
-      "direct": 54,
-      "comparable": 84,
-      "expanded": 101,
-      "localCycles": 45,
+      "direct": 78,
+      "comparable": 113,
+      "expanded": 135,
+      "localCycles": 54,
       "nested": 5,
-      "internal": 30,
-      "returning": 17
+      "returning": 22,
+      "open": 89,
+      "internal": 35
     },
     "linux": {
-      "open": 2330,
-      "internal": 290,
-      "comparable": 1198,
-      "expanded": 2095,
-      "localCycles": 732,
-      "nested": 135,
-      "returning": 897,
-      "direct": 908
+      "open": 1099,
+      "internal": 374,
+      "comparable": 1591,
+      "expanded": 3326,
+      "localCycles": 940,
+      "nested": 173,
+      "returning": 1735,
+      "direct": 1217
     },
     "musl": {
-      "open": 211,
-      "internal": 39,
-      "comparable": 126,
-      "expanded": 151,
-      "localCycles": 74,
-      "nested": 13,
-      "direct": 87,
-      "returning": 25
+      "open": 135,
+      "internal": 42,
+      "comparable": 170,
+      "expanded": 227,
+      "localCycles": 86,
+      "nested": 16,
+      "direct": 128,
+      "returning": 57
     }
   },
   "priorReplay": 262,
-  "identicalInternal": 261,
+  "identicalInternal": 260,
   "byteTransfers": {
-    "direct": 25,
-    "comparable": 40,
-    "expanded": 50,
-    "localCycles": 27,
-    "nested": 42,
-    "internal": 15,
-    "returning": 10
+    "direct": 37,
+    "comparable": 73,
+    "expanded": 95,
+    "localCycles": 49,
+    "nested": 67,
+    "returning": 22,
+    "internal": 36
+  },
+  "moveTransfers": {
+    "internal": 3,
+    "comparable": 3,
+    "expanded": 3,
+    "localCycles": 3,
+    "nested": 0
   },
   "unlowered": {
-    "direct": 1024,
-    "comparable": 1368,
-    "expanded": 2297,
-    "localCycles": 824,
-    "nested": 111,
-    "internal": 344,
-    "returning": 929
+    "direct": 1386,
+    "comparable": 1801,
+    "expanded": 3593,
+    "localCycles": 1031,
+    "nested": 127,
+    "returning": 1792,
+    "internal": 415
+  },
+  "explicitAddresses": {
+    "direct": 434,
+    "comparable": 544,
+    "expanded": 1361,
+    "localCycles": 260,
+    "nested": 30,
+    "returning": 817,
+    "internal": 110
+  },
+  "edgePricing": {
+    "direct": 392,
+    "comparable": 473,
+    "expanded": 1293,
+    "localCycles": 220,
+    "nested": 29,
+    "returning": 820,
+    "internal": 81
   },
   "invariantOnly": {
-    "direct": 417,
-    "comparable": 496,
-    "expanded": 1067,
-    "localCycles": 285,
+    "direct": 772,
+    "comparable": 932,
+    "expanded": 2351,
+    "localCycles": 502,
     "nested": 0,
-    "internal": 79,
-    "returning": 571
+    "returning": 1419,
+    "internal": 160
   },
   "invariantWithRank": {
-    "direct": 40,
-    "comparable": 44,
-    "expanded": 64,
-    "localCycles": 16,
-    "nested": 2,
-    "returning": 20,
-    "internal": 4
+    "direct": 64,
+    "comparable": 74,
+    "expanded": 118,
+    "localCycles": 25,
+    "nested": 40,
+    "returning": 44,
+    "internal": 10
   },
   "ranked": {
-    "direct": 632,
-    "comparable": 912,
-    "expanded": 1280,
-    "localCycles": 566,
-    "nested": 153,
-    "internal": 280,
-    "returning": 368
+    "direct": 651,
+    "comparable": 942,
+    "expanded": 1337,
+    "localCycles": 578,
+    "nested": 194,
+    "internal": 291,
+    "returning": 395
   },
-  "replayOpen": [],
-  "completion": 12,
-  "generalCompletion": 1,
+  "replayOpen": [
+    [
+      "linux/lib_zstd_decompress_huf_decompress.c.ll",
+      "HUF_decompress4X1_usingDTable_internal_bmi2"
+    ]
+  ],
+  "completion": 18,
+  "generalCompletion": 5,
   "exitOnly": 2,
-  "pairs": 21,
-  "witnessed": 15,
+  "mutableTraversal": 2,
+  "pairs": 32,
+  "witnessed": 24,
+  "callerBodies": 41,
+  "fromEntry": 9,
+  "cyclicFromEntry": 3,
+  "matchedArguments": 9,
+  "repeatedVisits": 8,
+  "completed": 6,
+  "cyclicCompleted": 2,
   "historicalRoots": 201,
   "rootMatches": 0,
-  "reuse": 3,
-  "sharedStepRows": 3
+  "reuse": 12,
+  "sharedStepRows": 12,
+  "sharedLoopRows": 3
 }

@@ -8,6 +8,7 @@ import argparse
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
+import sys
 from pathlib import Path
 import tempfile
 
@@ -73,7 +74,9 @@ def replay(image, ir, prefix, guide=None, jobs=1, proposals=None):
                 try:
                     receipts = future.result()
                 except RuntimeError as err:
-                    failures.append(f"{futures[future][0]['name']}: {err}")
+                    names = ", ".join(r["name"] for r in futures[future])
+                    print(f"Replay failed for {names}: {err}", file=sys.stderr, flush=True)
+                    failures.append(names)
                     continue
                 for receipt in receipts:
                     if "bounds" not in receipt:
@@ -83,7 +86,7 @@ def replay(image, ir, prefix, guide=None, jobs=1, proposals=None):
                 strict.flush()
                 body.flush()
             if failures:
-                raise RuntimeError("\n".join(failures))
+                raise RuntimeError("Failed replay batches:\n" + "\n".join(failures))
     accepted = set(proofs(prefix))
     if hints - accepted:
         raise ValueError(f"missing proposed proofs: {sorted(hints - accepted)}")
@@ -144,6 +147,60 @@ def reconcile(image, prefixes):
     return sets, totals
 
 
+def verify_ledger(path, prefixes, sets, results, overall, changes):
+    """Check the latest replay alone, or every bit with the archived streams."""
+    ledger = json.loads(path.read_text())
+    labels = ledger["membership"]
+    if list(sets) == labels:
+        start = 0
+        if changes != ledger["changes"]:
+            raise ValueError("ledger retention differs")
+    elif list(sets) == ["0." + label.split(".", 1)[1] for label in labels[-4:]]:
+        start = len(labels) - 4
+    else:
+        raise ValueError("compare either the current or the full sequence of receipts")
+    if results.keys() != ledger["images"].keys():
+        raise ValueError("ledger image set differs")
+    revision = next(reversed(overall)).split(".")[0]
+    for scope in ("strict", "body"):
+        if dict(overall[revision + "." + scope]) != ledger[scope]:
+            raise ValueError(f"{scope} totals differ")
+    expected = [set() for _ in labels]
+    for image, last in prefixes.items():
+        rows = json.loads(Path(last + ".projection").read_text())
+        entries = {(r["pc"], r["table"], r["slot"]): r["name"] for r in rows}
+        evidence = ledger["images"][image]
+        if encode(rows, set(proofs(last))) != evidence["proposals"]:
+            raise ValueError(f"{image} proposal mismatch")
+        for scope in ("strict", "body"):
+            if results[image][revision + "." + scope] != evidence[scope]:
+                raise ValueError(f"{image} {scope} totals differ")
+        seen = set()
+        counts = [0] * len(labels)
+        for address, table, slot, bits in evidence["identities"]:
+            pc = int(address, 16)
+            if pc in seen or len(bits) != len(labels) or set(bits) - {"0", "1"}:
+                raise ValueError(f"{image} invalid identity at {address}")
+            seen.add(pc)
+            name = entries[pc, table, slot]
+            for index, bit in enumerate(bits):
+                if bit == "1":
+                    expected[index].add((image, pc, name))
+                    counts[index] += 1
+        if counts != evidence["counts"]:
+            raise ValueError(f"{image} membership totals differ")
+        if len(seen) != len(rows):
+            raise ValueError(f"{image} incomplete projection")
+    if [len(group) for group in expected] != ledger["counts"]:
+        raise ValueError("ledger membership totals differ")
+    for eligible, proved in zip(expected[::2], expected[1::2]):
+        if not proved <= eligible:
+            raise ValueError("proof outside candidate population")
+    for (label, actual), recorded in zip(sets.items(), expected[start:], strict=True):
+        if actual != recorded:
+            raise ValueError(f"{label} identity difference: {sorted(actual ^ recorded)}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_mutually_exclusive_group(required=True)
@@ -155,7 +212,10 @@ def main():
     hints.add_argument("--proposals", help="recheck a printed hex proposal without repeating speculative search")
     hints.add_argument("--guide", help="prior receipt prefix for replay hints, all proofs are rechecked")
     parser.add_argument("--identities", type=Path, help="write every identity and its membership mask")
+    parser.add_argument("--verify-ledger", type=Path, help="compare current or full history to a saved ledger")
     args = parser.parse_args()
+    if args.verify_ledger and not args.compare:
+        parser.error("--verify-ledger requires --compare")
     if args.replay:
         image, ir, prefix = args.replay
         replay(Path(image).resolve(), Path(ir).resolve(), prefix, args.guide, args.jobs, args.proposals)
@@ -185,6 +245,9 @@ def main():
         for left, right in zip(history, history[1:]):
             a, b = sets[left], sets[right]
             changes[left + " -> " + right] = dict(kept=len(a & b), gained=len(b - a), lost=sorted(a - b))
+    if args.verify_ledger:
+        prefixes = {image: seq[-1] for image, *seq in args.compare}
+        verify_ledger(args.verify_ledger, prefixes, sets, results, overall, changes)
     print(json.dumps(dict(images=results, total=overall, membership=list(sets), disjoint=masks,
                           changes=changes), indent=2))
 

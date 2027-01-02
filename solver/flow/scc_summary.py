@@ -710,8 +710,6 @@ def structural_plan(fn, cfg):
     for _, block in fn["blocks"]:
         count = 0
         for ins in block:
-            if ins["op"] == "store":
-                return None
             if ins.get("result"):
                 defs[ins["result"]] = ins
             if self_call(fn["name"], ins.get("callee")):
@@ -736,6 +734,69 @@ def structural_plan(fn, cfg):
             fields = [child(a[i], base) for a in calls]
             if None not in fields:
                 return dict(arg=i, measure="structural", fields=fields, order=[c[0] for c in parts])
+
+    # A recursive descent on one child, followed by an optimized tail
+    # descent on another. Remove only the checked latch-to-header edge.
+    for label, body in fn["blocks"]:
+        for phi in body:
+            if phi["op"] != "phi" or phi["ty"] != "ptr" or len(phi["incoming"]) != 2:
+                continue
+            entry = fn["entry_slot"] or "%entry"
+            pairs = dict((b, v) for v, b in phi["incoming"])
+            if len(pairs) != 2 or pairs.get(entry) not in fn["pnames"]:
+                continue
+            arg = fn["pnames"].index(pairs.pop(entry))
+            if fn["ptypes"][arg] != "ptr" or not calls or any(arg >= len(call) for call in calls):
+                continue
+            cursor = phi["result"]
+            fields = [child(call[arg], cursor) for call in calls]
+            if None in fields:
+                continue
+            (pred, value), = pairs.items()
+            latch = pred[1:]
+            if label not in graph.get(latch, ()) or label not in graph["entry"]:
+                continue
+            tail = child(value, cursor)
+            if tail is not None:
+                offsets = [tail]
+            else:
+                load = defs.get(value, {})
+                if load.get("op") != "load" or not (p := extract.memory_operands(load["raw"])) or p[0] != "ptr":
+                    continue
+                addr = defs.get(p[2], {})
+                if addr.get("base") != cursor or addr.get("elem") != "i8" or len(addr["steps"]) != 1:
+                    continue
+                index = defs.get(addr["steps"][0][1], {})
+                if index.get("op") != "phi" or index["ty"] != "i64" or not all(
+                        v.isdigit() and int(v) < 2**63 for v, _ in index["incoming"]):
+                    continue
+                offsets = [int(v) for v, _ in index["incoming"]]
+            dag = {b: [d for d in out if (b, d) != (latch, label)] for b, out in graph.items()}
+            parts = list(tarjan(dag))
+            if any(len(c) != 1 or c[0] in dag[c[0]] for c in parts):
+                continue
+            plan = dict(arg=arg, measure="structural", fields=fields, order=[c[0] for c in parts],
+                        tail=[label, latch, cursor[1:]], tail_fields=offsets)
+            # Try a one-node input: initialize the switch tag to take a
+            # recursive arm and both child pointers to null. Lean executes
+            # the emitted definition, including the child and continuation.
+            term = body[-1]
+            if term["op"] == "switch" and term["ty"] == "i32":
+                load = defs.get(term["v"], {})
+                if load.get("op") == "load" and (p := extract.memory_operands(load["raw"])):
+                    tag = indirect.byte_field(defs.get(p[2], {}), cursor)
+                    branches = {b for b, bb in fn["blocks"] if any(self_call(fn["name"], a.get("callee")) for a in bb)}
+                    key = next((n for n, b in term["cases"] if b[1:] in branches and 0 <= n < 2**32), None)
+                    if tag is not None and key is not None:
+                        size = max(tag + 4, max(fields + offsets) + 8)
+                        if size <= sum(len(bb) for _, bb in fn["blocks"]) * 8:
+                            data = bytearray(size)
+                            data[tag:tag+4] = key.to_bytes(4, "little")
+                            args = [0] * len(fn["pnames"])
+                            args[arg] = 2**64
+                            plan["sample"] = dict(args=args, data=list(data),
+                                                   fuel=2 * sum(len(bb) + 1 for _, bb in fn["blocks"]))
+            return plan
 
 
 def recursion_plan(fn, cfg):
@@ -848,14 +909,66 @@ def recursion_plan(fn, cfg):
                         positive=sorted(blocks.keys() - seen), order=labels, loop=loop)
 
 
+def return_memory(data):
+    return f'⟨2, [(1, ⟨{data}, List.replicate {len(data)} true, List.replicate {len(data)} false⟩)]⟩'
+
+
+def propose_returns(rows, bodies, ranked):
+    """Discover concrete results before emitting the independent kernel proof.
+    Failure of an input to return leaves the rank certificate unchanged."""
+    lines = ["import Solver.CallGraph.SccSummary", "open Klean.Llvm Solver.CallGraph.RecursiveReturn"]
+    proposals = []
+    for i, plan in sorted(ranked.items()):
+        source, cfg = bodies[i]
+        cases = []
+        if sample := plan.get("sample"):
+            cases.append(sample)
+        if plan["measure"] == "isNull" and rows[i]["abi"]:
+            # Null selects the recursive arm. Supply one writable pointer
+            # cell for a possible output parameter, with zero lengths.
+            params = rows[i]["abi"][1][2:]
+            for j, (ty, _) in enumerate(params):
+                if ty == "ptr" and j != plan["arg"]:
+                    args = [0] * len(params)
+                    args[j] = 2**64
+                    cases.append(dict(args=args, data=[0] * 8, fuel=3 * sum(n for _, n, _ in cfg)))
+        if not cases:
+            continue
+        lines.append(f"namespace Probe{i}\n{source}")
+        name = f'fn_{extract.lean_symbol(rows[i]["name"])}'
+        for case in cases:
+            mem = return_memory(case["data"])
+            lines.append(f'#eval ((start {name} {case["args"]} {mem}).bind (run {case["fuel"]})).toList')
+            proposals.append((i, case))
+        lines.append(f"end Probe{i}")
+    if not proposals:
+        return
+    probe = subprocess.run(["lake", "env", "lean", "-j1", "-M6144", "-DwarningAsError=true", "--stdin"],
+                           input="\n".join(lines), text=True, stdout=subprocess.PIPE, cwd=ROOT)
+    if probe.returncode:
+        raise ValueError(probe.stdout)
+    for (i, case), result in zip(proposals, probe.stdout.splitlines(), strict=True):
+        if values := json.loads(result):
+            ranked[i].setdefault("witness", dict(case, result=values[0]))
+
+
 def render_ranked(rows, ranked):
     if not ranked:
         return ""
     lines = ["namespace Recursion", "open Solver.CallGraph.Ranked"]
     for i, plan in ranked.items():
         name = f'Input{i}.fn_{extract.lean_symbol(rows[i]["name"])}'
+        if w := plan.get("witness"):
+            mem = return_memory(w["data"])
+            lines.extend([f"theorem returns{i} : Solver.CallGraph.RecursiveReturn.Successful {name} "
+                          f'{w["args"]} {mem} {w["result"]} :=',
+                          f'  Solver.CallGraph.RecursiveReturn.successful {w["fuel"]} (by decide +kernel)',
+                          f"run_cmd unless Klean.constantOk (← Lean.getEnv) ``returns{i} do",
+                          '  throwError "recursive return failed"'])
         if plan["measure"] == "structural":
             cert = f'{plan["arg"]} {json.dumps(plan["order"])}'
+            if tail := plan.get("tail"):
+                cert += f' (some ⟨{", ".join(map(json.dumps, tail))}⟩)'
             prop, proof = "Verified", "verified"
             if not plan["order"]:
                 prop, proof, cert = "DepthVerified", "depthVerified", str(plan["arg"])
@@ -1561,8 +1674,11 @@ def slot_targets(rows, definitions):
                 targets.update(site["initial"])
     for i, row in enumerate(rows):
         for site in row["sites"]:
+            if "receiver_type" in site:
+                targets.add(i)
             if binding := site.get("installation"):
                 targets.update((i, binding["writer"], *site["initial"]))
+                targets.update(site.get("footprint", {}).get("bodies", []))
     return sorted(targets)
 
 
@@ -1574,12 +1690,16 @@ def render_targets(rows):
     return target_image(rows, indices, "targets")
 
 
-def target_image(rows, indices, label):
+def target_image(rows, indices, label, *, imports=False):
     def tree(lo, hi):
         if hi - lo == 1:
             i = indices[lo]
             name = f'Input{i}.fn_{extract.lean_symbol(rows[i]["name"])}'
-            return f'(.leaf {i} ⟨0x{rows[i]["implementation"]}, {name}, []⟩)'
+            links = []
+            if imports:
+                links = [f'({json.dumps(s["operand"])}, {s["targets"]})' for s in rows[i]["sites"]
+                         if not s["indirect"] and s["targets"]]
+            return f'(.leaf {i} ⟨0x{rows[i]["implementation"]}, {name}, [{", ".join(links)}]⟩)'
         mid = (lo + hi) // 2
         return f"(.fork {indices[mid]} {tree(lo, mid)}\n{tree(mid, hi)})"
 
@@ -1617,6 +1737,73 @@ def render_relocations(rows, paths):
     return "\n".join(lines) if count else ""
 
 
+def installed_footprints(rows, units):
+    """Follow the entire direct-import closure of each installer family.
+    Propose a finite set of global stores and opaque template effects."""
+    groups = defaultdict(list)
+    for row in rows:
+        for site in row["sites"]:
+            if "installation" in site:
+                groups[tuple(site["targets"])].append(site)
+    for roots, sites in groups.items():
+        pending, seen = list(roots), set()
+        while pending:
+            i = pending.pop()
+            if i in seen:
+                continue
+            seen.add(i)
+            if any(s["indirect"] or len(s["targets"]) != 1 for s in rows[i]["sites"]):
+                break
+            pending.extend(s["targets"][0] for s in rows[i]["sites"])
+        else:
+            names, templates = set(), set()
+            missing = defaultdict(dict)
+            for j in seen:
+                missing[rows[j]["unit"]][rows[j]["name"]] = j
+            valid = True
+            for unit, functions in missing.items():
+                for fn in extract.iter_functions(units[unit]):
+                    if fn["name"] not in functions:
+                        continue
+                    for _, _, ins in extract.instructions(fn):
+                        if ins["op"] == "call_asm":
+                            templates.add(ins["text"])
+                        elif ins["op"] == "store":
+                            p = extract.memory_operands(ins["raw"])
+                            if not p or not p[2].startswith("@"):
+                                valid = False
+                            else:
+                                names.add(p[2][1:])
+                        elif ins["op"] in ("extram", "callbr", "atomicrmw", "cmpxchg", "invoke"):
+                            valid = False
+            if valid:
+                for site in sites:
+                    site["footprint"] = dict(bodies=sorted(seen), globals=sorted(names),
+                                             templates=sorted(templates))
+                yield from seen
+
+
+def receiver_module(rows, inputs):
+    lines = [f"import {inputs}", "import SlotProof", "namespace SlotReplay",
+             "open Solver.CallGraph.Relocation", "set_option maxRecDepth 100000", "set_option maxHeartbeats 0"]
+    for i, row in enumerate(rows):
+        for k, site in enumerate(row["sites"]):
+            if "receiver_type" not in site:
+                continue
+            name = f'Input{i}.fn_{extract.lean_symbol(row["name"])}'
+            key = f"{i}_{k}"
+            field = site["slots"][0][1]
+            lines.append(f'theorem field{key} : column{key}.receiver graph {name} '
+                         f'0x{row["implementation"]} {field} = true := by decide +kernel')
+            lines.append(f'theorem selected{key} : column{key}.Bound graph targets reads obj linked ∧ '
+                         f'readsField {name} {k} {field} false = true ∧ '
+                         f'(∃ r, graph.lookup {i} = some r ∧ r.implementation = 0x{row["implementation"]}) ∧ '
+                         f'∀ e ∈ column{key}.entries, e.offset = {field} := '
+                         f'Column.selected bound{key} field{key}')
+    if len(lines) > 6:
+        yield "ReceiverProof", "\n".join(lines) + "\nend SlotReplay\n"
+
+
 def installed_modules(rows, inputs):
     """Share the installer proof across all reads of one field."""
     groups = defaultdict(list)
@@ -1626,11 +1813,12 @@ def installed_modules(rows, inputs):
             if a := s.get("installation"):
                 groups[a["writer"], a["phi"], a["field"]].append((i, k, s))
                 indices.update((i, a["writer"], *s["initial"]))
+                indices.update(s.get("footprint", {}).get("bodies", []))
     if not groups:
         return
     prelude = ("open Solver.CallGraph.Relocation\nnamespace SlotReplay\n"
                "set_option maxRecDepth 100000\nset_option maxHeartbeats 0\n")
-    lines = [f"import {inputs}\nimport Images\n" + prelude, target_image(rows, sorted(indices), "installed")]
+    lines = [f"import {inputs}\nimport Images\n" + prelude, target_image(rows, sorted(indices), "installed", imports=True)]
     uses = []
     for number, ((writer, reg, field), sites) in enumerate(groups.items()):
         site = sites[0][2]
@@ -1640,9 +1828,18 @@ def installed_modules(rows, inputs):
                      f'⟨{writer}, {json.dumps(reg)}, {field}, [{", ".join(entries)}]⟩')
         lines.append(f"theorem stored{number} : family{number}.Bound graph installed obj linked := "
                      "Installation.bound (by decide +kernel)")
+        footprint = site.get("footprint")
+        if footprint:
+            args = ", ".join(json.dumps(footprint[key]) for key in ("bodies", "globals", "templates"))
+            lines.append(f"def footprint{number} : Footprint.Spec := ⟨{args}⟩")
+            lines.append(f"theorem effects{number} : Footprint.check graph installed family{number} "
+                         f"footprint{number} = true := by decide +kernel")
         for i, k, _ in sites:
             uses.append(f"theorem use{i}_{k} : Use.Bound graph installed obj linked family{number} "
                         f"⟨{i}, {k}⟩ := Use.bound stored{number} (by decide +kernel)")
+            if footprint:
+                uses.append(f"theorem closed{i}_{k} : Footprint.Closed graph installed ⟨{i}, {k}⟩ "
+                            f"footprint{number} := Footprint.closed use{i}_{k} effects{number}")
     yield "InstallProof", "\n".join(lines) + "\nend SlotReplay\n"
     for i in range(0, len(uses), 32):
         yield f"UseProof{i}", ("import InstallProof\n" + prelude +
@@ -1664,21 +1861,56 @@ def check_module(output, name, code):
                    env={**os.environ, "LEAN_PATH": str(output)}, cwd=ROOT, check=True)
 
 
+def structural_imports(units, rows, components, bodies, ranked):
+    """Recursion projects foreign calls, including straight-line assembly,
+    atomically. Keep these inputs out of the execution closures."""
+    pending = defaultdict(dict)
+    for c in components:
+        if c["recursive"] and len(c["members"]) == 1:
+            i, = c["members"]
+            if i not in bodies:
+                pending[rows[i]["unit"]][rows[i]["name"]] = i
+    import forward
+
+    for unit, names in pending.items():
+        for fn in extract.iter_functions(units[unit]):
+            if fn["name"] not in names or any(not b or b[-1]["op"] not in
+                    ("ret", "br", "cbr", "switch", "unreachable") for _, b in fn["blocks"]):
+                continue
+            cfg = [(label, len(block), sorted(forward.edges(block[-1]))) for label, block in fn["blocks"]]
+            if not (plan := structural_plan(fn, cfg)):
+                continue
+            out = StringIO()
+            extract.emit_lean_fn(out, fn)
+            definition = out.getvalue().split("\ndef asmSites_")[0]
+            if not extract.has_extram(definition) and not extract.open_operand(definition):
+                i = names[fn["name"]]
+                ranked[i] = plan
+                bodies[i] = (definition, [])
+                rows[i]["binding_only"] = True
+
+
 def snapshot_inputs(units, elf):
     """Reuse the partitioned replay's graph, static discovery and rankings."""
     from solver.Solver.CallGraph import replay as modules
 
     rows, components, bodies, ranked = modules.propose(units, None)
     if not elf:
+        structural_imports(units, rows, components, bodies, ranked)
         return rows, components, bodies, ranked
-    indirect.relocation_slots(*elf, rows, indirect.installed_fields(units, rows))
+    closed = (set(read_only_plan(rows, components, bodies)),
+              set(step_plan(rows, components, {i: b[1] for i, b in bodies.items()})))
+    indirect.relocation_slots(*elf, rows, indirect.installed_fields(units, rows),
+                              indirect.receiver_fields(units, rows, closed))
     graph = {i: sorted({j for s in r["sites"] for j in s["targets"]}) for i, r in enumerate(rows)}
-    needed = set()
+    needed = set(installed_footprints(rows, units))
     for i, r in enumerate(rows):
         for key in ("rank", "component_height", "effects"):
             del r[key]
         for s in r["sites"]:
             s.pop("call_abi", None)
+            if "receiver_type" in s:
+                needed.add(i)
             if "installation" in s:
                 needed.update((i, s["installation"]["writer"]))
             if "installation" in s or "relocations" in s:
@@ -1688,6 +1920,8 @@ def snapshot_inputs(units, elf):
         components, _ = infer(rows, graph, VERSION, db)
     single = {c["members"][0] for c in components if c["recursive"] and len(c["members"]) == 1}
     ranked = {i: plan for i, plan in ranked.items() if i in single}
+
+    structural_imports(units, rows, components, bodies, ranked)
 
     # Identity evidence can use extracted definitions with assembly and
     # unsupported statements. Never put them into an execution closure.
@@ -1746,7 +1980,8 @@ def identities(rows, ranked):
                            frame="projected effects under table, external and execution bindings"),
                 recursive=[dict(row=i, name=rows[i]["name"], unit=rows[i]["unit"],
                                 implementation=rows[i]["implementation"], measure=p["measure"],
-                                fields=p.get("fields"), block_bound=bool(p["order"]),
+                                fields=p.get("fields"), tail_fields=p.get("tail_fields"),
+                                block_bound=bool(p["order"]), return_witness=p.get("witness"),
                                 theorem=("Solver.CallGraph.Structural.depthVerified"
                                          if p["measure"] == "structural" and not p["order"]
                                          else "Solver.CallGraph.Structural.verified" if p["measure"] == "structural"
@@ -1763,6 +1998,9 @@ def snapshot_modules(rows, components, bodies, ranked, elf):
     for name, code in modules.replay_modules(rows, components, bodies, ranked, elf):
         if name.startswith("Inputs"):
             inputs = name
+            # Receiver evidence can include substantially larger callers
+            # than the closed functions. Use the proof modules' depth here.
+            code = code.replace("open Klean.Llvm\n", "open Klean.Llvm\nset_option maxRecDepth 100000\n", 1)
         if name == "Images":
             images = True
         yield name, code
@@ -1773,6 +2011,7 @@ def snapshot_modules(rows, components, bodies, ranked, elf):
                          f"noncomputable def obj : File := load_map% {json.dumps(str(obj.resolve()))}\n"
                          f"noncomputable def linked : File := load_map% {json.dumps(str(linked.resolve()))}\n"
                          "end SlotReplay\n")
+    yield from receiver_module(rows, inputs)
     yield from installed_modules(rows, inputs)
     yield "OwnProof", own_properties(rows, bodies, inputs)
 
@@ -1786,6 +2025,7 @@ def snapshot_report(rows, components, ranked):
     stats = report["stats"]
     stats["indirect_properties"] = totals
     stats["elf_bound_sites"] = totals["initializer"]["sites"] + totals["installed"]["sites"]
+    stats["ranked"]["returns"] = sum("witness" in p for p in ranked.values())
     stats["ranked"]["structural"] = sum(p["measure"] == "structural" for p in ranked.values())
     return report
 
@@ -1795,6 +2035,7 @@ def snapshot_main(args, paths):
     units = {unit: path.read_text() for unit, path in paths}
     rows, components, bodies, ranked = snapshot_inputs(units, args.slot_elf)
     del units
+    propose_returns(rows, bodies, ranked)
     if not rows:
         raise ValueError("no definitions in input")
     with tempfile.TemporaryDirectory() as tmp:

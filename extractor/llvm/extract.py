@@ -1050,11 +1050,24 @@ def parse_one_insn(text, triple="", *, abi=None):
     if kw == "alloca":
         return {"result": result, "op": "alloca", "raw": s, **parse_alloca(s[len("alloca"):].strip())}
     if kw == "getelementptr":
-        # getelementptr [inbounds] [nuw] [nusw] elemty, base, idx...
+        # getelementptr [inbounds] [nuw] [nusw] [inrange(lo, hi)] elemty,
+        # base, idx...  Flags may appear in any order and more than one
+        # may be present, and `inrange` carries its bounds in parens, so
+        # strip leading flag tokens repeatedly.  Only an `inrange` with
+        # integer bounds is a flag; any other spelling falls through to
+        # the element-type check below and degrades as an unrecognised
+        # type instead of being silently accepted.
         body = s[len("getelementptr"):].strip()
-        for f in ("inbounds", "nuw", "nusw", "inrange"):
-            if body.startswith(f + " "):
-                body = body[len(f) + 1:].strip()
+        while True:
+            m = re.match(r"(?:inbounds|nuw|nusw)\s+", body)
+            if m:
+                body = body[m.end():].strip()
+                continue
+            m = re.match(r"inrange\(\s*-?\d+\s*,\s*-?\d+\s*\)\s+", body)
+            if m:
+                body = body[m.end():].strip()
+                continue
+            break
         parts = split_top(body)
         # A gep needs an element type, a base and at least one index, and
         # every index needs a value; a step-less gep is not a pointer
@@ -1114,12 +1127,16 @@ def parse_one_insn(text, triple="", *, abi=None):
         # not be dropped and trailing tokens must not shift the target.
         if len(split_top(after)) != 1:
             return {"result": result, "op": "extram", "raw": s[:200]}
-        mto = re.match(r"^(.*?)\s+to\s+(.*)$", after)
-        if not mto:
+        # The separator is the only `to` outside quotes and brackets; a
+        # quoted name or a constant expression may spell another inside.
+        words = split_top(after.replace("\t", " "), " ")
+        if words.count("to") != 1:
             return {"result": result, "op": "extram", "raw": s[:200]}
-        v = flow_operand(mto.group(1), abi, ty1)
-        ty2, k = read_ty(mto.group(2), 0)
-        if not ty2 or mto.group(2)[k:].strip():
+        at = words.index("to")
+        operand, target = " ".join(words[:at]).strip(), " ".join(words[at + 1:]).strip()
+        v = flow_operand(operand, abi, ty1)
+        ty2, k = read_ty(target, 0)
+        if not operand or not ty2 or target[k:].strip():
             return {"result": result, "op": "extram", "raw": s[:200]}
         cast = {"result": result, "op": kw, "from": ty1, "to": ty2, "v": v}
         if flags:
